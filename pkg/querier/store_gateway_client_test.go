@@ -117,6 +117,10 @@ func (*mockStoreGatewayServer) SampleQueryCost(context.Context, *cost.SamplingRe
 	return nil, status.Error(codes.Unimplemented, "method SampleQueryCost not implemented")
 }
 
+func (m *mockStoreGatewayServer) MetricNameCounts(context.Context, *storegatewaypb.MetricNameCountsRequest) (*storegatewaypb.MetricNameCountsResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method MetricNameCounts not implemented")
+}
+
 func (m *mockStoreGatewayServer) SearchLabelNames(_ *storepb.SearchLabelNamesRequest, _ storegatewaypb.StoreGateway_SearchLabelNamesServer) error {
 	return status.Errorf(codes.Unimplemented, "method SearchLabelNames not implemented")
 }
