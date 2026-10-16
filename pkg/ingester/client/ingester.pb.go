@@ -6,6 +6,7 @@
 package client
 
 import (
+	bytes "bytes"
 	context "context"
 	encoding_binary "encoding/binary"
 	fmt "fmt"
@@ -14,7 +15,6 @@ import (
 	github_com_gogo_protobuf_sortkeys "github.com/gogo/protobuf/sortkeys"
 	github_com_grafana_mimir_pkg_mimirpb "github.com/grafana/mimir/pkg/mimirpb"
 	mimirpb "github.com/grafana/mimir/pkg/mimirpb"
-	cost "github.com/grafana/mimir/pkg/storage/cost"
 	grpc "google.golang.org/grpc"
 	codes "google.golang.org/grpc/codes"
 	status "google.golang.org/grpc/status"
@@ -129,7 +129,7 @@ var ActiveSeriesRequest_RequestType_value = map[string]int32{
 }
 
 func (ActiveSeriesRequest_RequestType) EnumDescriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{8, 0}
+	return fileDescriptor_60f6df4f3586b478, []int{11, 0}
 }
 
 type SearchFilter_FuzzAlg int32
@@ -160,7 +160,7 @@ var SearchFilter_FuzzAlg_value = map[string]int32{
 }
 
 func (SearchFilter_FuzzAlg) EnumDescriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{9, 0}
+	return fileDescriptor_60f6df4f3586b478, []int{12, 0}
 }
 
 type LabelNamesAndValuesRequest struct {
@@ -308,6 +308,260 @@ func (m *LabelValues) GetValues() []string {
 	return nil
 }
 
+type SeriesCountsRequest struct {
+	// Series to count. Empty means every series.
+	Matchers []*LabelMatcher `protobuf:"bytes,1,rep,name=matchers,proto3" json:"matchers,omitempty"`
+	// Window in milliseconds, [start_timestamp_ms, end_timestamp_ms). A series counts if one of its chunks overlaps it.
+	StartTimestampMs int64 `protobuf:"varint,2,opt,name=start_timestamp_ms,json=startTimestampMs,proto3" json:"start_timestamp_ms,omitempty"`
+	EndTimestampMs   int64 `protobuf:"varint,3,opt,name=end_timestamp_ms,json=endTimestampMs,proto3" json:"end_timestamp_ms,omitempty"`
+	// If set, the window is cut into buckets of this width and each group gets one count per bucket.
+	StepMs int64 `protobuf:"varint,4,opt,name=step_ms,json=stepMs,proto3" json:"step_ms,omitempty"`
+	// Label to group by. Empty means __name__.
+	GroupBy string `protobuf:"bytes,5,opt,name=group_by,json=groupBy,proto3" json:"group_by,omitempty"`
+	// If set, each group carries its series' label-set hashes instead of a count. Not allowed with step_ms.
+	Hashes bool `protobuf:"varint,6,opt,name=hashes,proto3" json:"hashes,omitempty"`
+	// With hashes, a group with more series than this carries a HyperLogLog sketch instead. 0 means always hashes.
+	SketchAbove int64 `protobuf:"varint,7,opt,name=sketch_above,json=sketchAbove,proto3" json:"sketch_above,omitempty"`
+	// Fail with ResourceExhausted rather than walk the series when the matching series, priced at an estimated
+	// series entry size, come to more than this many bytes. 0 means no limit.
+	MaxIndexBytes int64 `protobuf:"varint,8,opt,name=max_index_bytes,json=maxIndexBytes,proto3" json:"max_index_bytes,omitempty"`
+}
+
+func (m *SeriesCountsRequest) Reset()      { *m = SeriesCountsRequest{} }
+func (*SeriesCountsRequest) ProtoMessage() {}
+func (*SeriesCountsRequest) Descriptor() ([]byte, []int) {
+	return fileDescriptor_60f6df4f3586b478, []int{3}
+}
+func (m *SeriesCountsRequest) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *SeriesCountsRequest) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_SeriesCountsRequest.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *SeriesCountsRequest) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_SeriesCountsRequest.Merge(m, src)
+}
+func (m *SeriesCountsRequest) XXX_Size() int {
+	return m.Size()
+}
+func (m *SeriesCountsRequest) XXX_DiscardUnknown() {
+	xxx_messageInfo_SeriesCountsRequest.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_SeriesCountsRequest proto.InternalMessageInfo
+
+func (m *SeriesCountsRequest) GetMatchers() []*LabelMatcher {
+	if m != nil {
+		return m.Matchers
+	}
+	return nil
+}
+
+func (m *SeriesCountsRequest) GetStartTimestampMs() int64 {
+	if m != nil {
+		return m.StartTimestampMs
+	}
+	return 0
+}
+
+func (m *SeriesCountsRequest) GetEndTimestampMs() int64 {
+	if m != nil {
+		return m.EndTimestampMs
+	}
+	return 0
+}
+
+func (m *SeriesCountsRequest) GetStepMs() int64 {
+	if m != nil {
+		return m.StepMs
+	}
+	return 0
+}
+
+func (m *SeriesCountsRequest) GetGroupBy() string {
+	if m != nil {
+		return m.GroupBy
+	}
+	return ""
+}
+
+func (m *SeriesCountsRequest) GetHashes() bool {
+	if m != nil {
+		return m.Hashes
+	}
+	return false
+}
+
+func (m *SeriesCountsRequest) GetSketchAbove() int64 {
+	if m != nil {
+		return m.SketchAbove
+	}
+	return 0
+}
+
+func (m *SeriesCountsRequest) GetMaxIndexBytes() int64 {
+	if m != nil {
+		return m.MaxIndexBytes
+	}
+	return 0
+}
+
+type SeriesCountGroup struct {
+	Value string `protobuf:"bytes,1,opt,name=value,proto3" json:"value,omitempty"`
+	// One count per bucket, or a single count when there is no step.
+	Counts []int64  `protobuf:"varint,2,rep,packed,name=counts,proto3" json:"counts,omitempty"`
+	Hashes []uint64 `protobuf:"varint,3,rep,packed,name=hashes,proto3" json:"hashes,omitempty"`
+	// A marshalled axiomhq/hyperloglog sketch of the group's label-set hashes, set instead of hashes above sketch_above.
+	Sketch []byte `protobuf:"bytes,4,opt,name=sketch,proto3" json:"sketch,omitempty"`
+}
+
+func (m *SeriesCountGroup) Reset()      { *m = SeriesCountGroup{} }
+func (*SeriesCountGroup) ProtoMessage() {}
+func (*SeriesCountGroup) Descriptor() ([]byte, []int) {
+	return fileDescriptor_60f6df4f3586b478, []int{4}
+}
+func (m *SeriesCountGroup) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *SeriesCountGroup) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_SeriesCountGroup.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *SeriesCountGroup) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_SeriesCountGroup.Merge(m, src)
+}
+func (m *SeriesCountGroup) XXX_Size() int {
+	return m.Size()
+}
+func (m *SeriesCountGroup) XXX_DiscardUnknown() {
+	xxx_messageInfo_SeriesCountGroup.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_SeriesCountGroup proto.InternalMessageInfo
+
+func (m *SeriesCountGroup) GetValue() string {
+	if m != nil {
+		return m.Value
+	}
+	return ""
+}
+
+func (m *SeriesCountGroup) GetCounts() []int64 {
+	if m != nil {
+		return m.Counts
+	}
+	return nil
+}
+
+func (m *SeriesCountGroup) GetHashes() []uint64 {
+	if m != nil {
+		return m.Hashes
+	}
+	return nil
+}
+
+func (m *SeriesCountGroup) GetSketch() []byte {
+	if m != nil {
+		return m.Sketch
+	}
+	return nil
+}
+
+type SeriesCountsResponse struct {
+	Groups []*SeriesCountGroup `protobuf:"bytes,1,rep,name=groups,proto3" json:"groups,omitempty"`
+	// Series walked: the series the matchers selected, counted or not.
+	SeriesWalked  int64 `protobuf:"varint,2,opt,name=series_walked,json=seriesWalked,proto3" json:"series_walked,omitempty"`
+	SeriesCounted int64 `protobuf:"varint,3,opt,name=series_counted,json=seriesCounted,proto3" json:"series_counted,omitempty"`
+	// The head's time range when the count was taken. Samples before head_min_time_ms are in the ingester's
+	// compacted blocks, which this count does not read.
+	HeadMinTimeMs int64 `protobuf:"varint,4,opt,name=head_min_time_ms,json=headMinTimeMs,proto3" json:"head_min_time_ms,omitempty"`
+	HeadMaxTimeMs int64 `protobuf:"varint,5,opt,name=head_max_time_ms,json=headMaxTimeMs,proto3" json:"head_max_time_ms,omitempty"`
+}
+
+func (m *SeriesCountsResponse) Reset()      { *m = SeriesCountsResponse{} }
+func (*SeriesCountsResponse) ProtoMessage() {}
+func (*SeriesCountsResponse) Descriptor() ([]byte, []int) {
+	return fileDescriptor_60f6df4f3586b478, []int{5}
+}
+func (m *SeriesCountsResponse) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *SeriesCountsResponse) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_SeriesCountsResponse.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *SeriesCountsResponse) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_SeriesCountsResponse.Merge(m, src)
+}
+func (m *SeriesCountsResponse) XXX_Size() int {
+	return m.Size()
+}
+func (m *SeriesCountsResponse) XXX_DiscardUnknown() {
+	xxx_messageInfo_SeriesCountsResponse.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_SeriesCountsResponse proto.InternalMessageInfo
+
+func (m *SeriesCountsResponse) GetGroups() []*SeriesCountGroup {
+	if m != nil {
+		return m.Groups
+	}
+	return nil
+}
+
+func (m *SeriesCountsResponse) GetSeriesWalked() int64 {
+	if m != nil {
+		return m.SeriesWalked
+	}
+	return 0
+}
+
+func (m *SeriesCountsResponse) GetSeriesCounted() int64 {
+	if m != nil {
+		return m.SeriesCounted
+	}
+	return 0
+}
+
+func (m *SeriesCountsResponse) GetHeadMinTimeMs() int64 {
+	if m != nil {
+		return m.HeadMinTimeMs
+	}
+	return 0
+}
+
+func (m *SeriesCountsResponse) GetHeadMaxTimeMs() int64 {
+	if m != nil {
+		return m.HeadMaxTimeMs
+	}
+	return 0
+}
+
 type LabelValuesCardinalityRequest struct {
 	LabelNames  []string        `protobuf:"bytes,1,rep,name=label_names,json=labelNames,proto3" json:"label_names,omitempty"`
 	Matchers    []*LabelMatcher `protobuf:"bytes,2,rep,name=matchers,proto3" json:"matchers,omitempty"`
@@ -317,7 +571,7 @@ type LabelValuesCardinalityRequest struct {
 func (m *LabelValuesCardinalityRequest) Reset()      { *m = LabelValuesCardinalityRequest{} }
 func (*LabelValuesCardinalityRequest) ProtoMessage() {}
 func (*LabelValuesCardinalityRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{3}
+	return fileDescriptor_60f6df4f3586b478, []int{6}
 }
 func (m *LabelValuesCardinalityRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -374,7 +628,7 @@ type LabelValuesCardinalityResponse struct {
 func (m *LabelValuesCardinalityResponse) Reset()      { *m = LabelValuesCardinalityResponse{} }
 func (*LabelValuesCardinalityResponse) ProtoMessage() {}
 func (*LabelValuesCardinalityResponse) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{4}
+	return fileDescriptor_60f6df4f3586b478, []int{7}
 }
 func (m *LabelValuesCardinalityResponse) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -418,7 +672,7 @@ type LabelValueSeriesCount struct {
 func (m *LabelValueSeriesCount) Reset()      { *m = LabelValueSeriesCount{} }
 func (*LabelValueSeriesCount) ProtoMessage() {}
 func (*LabelValueSeriesCount) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{5}
+	return fileDescriptor_60f6df4f3586b478, []int{8}
 }
 func (m *LabelValueSeriesCount) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -472,7 +726,7 @@ type QueryRequest struct {
 func (m *QueryRequest) Reset()      { *m = QueryRequest{} }
 func (*QueryRequest) ProtoMessage() {}
 func (*QueryRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{6}
+	return fileDescriptor_60f6df4f3586b478, []int{9}
 }
 func (m *QueryRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -538,7 +792,7 @@ type ExemplarQueryRequest struct {
 func (m *ExemplarQueryRequest) Reset()      { *m = ExemplarQueryRequest{} }
 func (*ExemplarQueryRequest) ProtoMessage() {}
 func (*ExemplarQueryRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{7}
+	return fileDescriptor_60f6df4f3586b478, []int{10}
 }
 func (m *ExemplarQueryRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -596,7 +850,7 @@ type ActiveSeriesRequest struct {
 func (m *ActiveSeriesRequest) Reset()      { *m = ActiveSeriesRequest{} }
 func (*ActiveSeriesRequest) ProtoMessage() {}
 func (*ActiveSeriesRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{8}
+	return fileDescriptor_60f6df4f3586b478, []int{11}
 }
 func (m *ActiveSeriesRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -656,31 +910,12 @@ type SearchFilter struct {
 	// matching Prometheus PR #18573's fuzz_threshold URL param. The server
 	// divides by 100 to compare against the matcher's [0,1] score.
 	FuzzThreshold int32 `protobuf:"varint,4,opt,name=fuzz_threshold,json=fuzzThreshold,proto3" json:"fuzz_threshold,omitempty"`
-	// Expression is an optional boolean search expression (AND/OR/NOT, quoting,
-	// parentheses) as an alternative to terms. Mutually exclusive with terms;
-	// validated by the receiving server before use.
-	Expression string `protobuf:"bytes,5,opt,name=expression,proto3" json:"expression,omitempty"`
-	// ResumeAfter is the last value of the previous page of a cursor search.
-	// Empty means no cursor. Before the server applies the limit, it drops
-	// every value that sorts at or before resume_after in the request ordering.
-	// A cursor is only valid for a request with the same parameters as the one
-	// that returned the previous page: the same filter and ordering, and the
-	// same label name, matchers and time range where the request has them.
-	// The server cannot check that, so whoever hands out cursors must bind
-	// each one to those parameters and reject it for any other request.
-	// SearchMetricsMetadata applies resume_after to the metric name.
-	ResumeAfter string `protobuf:"bytes,6,opt,name=resume_after,json=resumeAfter,proto3" json:"resume_after,omitempty"`
-	// ScoreAfter is the score of resume_after, for an ORDER_BY_SCORE_DESC
-	// cursor. It must be in [0,1], and it must be 0 when resume_after is empty.
-	// Proto3 reads an absent value as 0, so a score cursor must always set it.
-	// Value orderings do not use it, but the server still validates it.
-	ScoreAfter float64 `protobuf:"fixed64,7,opt,name=score_after,json=scoreAfter,proto3" json:"score_after,omitempty"`
 }
 
 func (m *SearchFilter) Reset()      { *m = SearchFilter{} }
 func (*SearchFilter) ProtoMessage() {}
 func (*SearchFilter) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{9}
+	return fileDescriptor_60f6df4f3586b478, []int{12}
 }
 func (m *SearchFilter) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -737,27 +972,6 @@ func (m *SearchFilter) GetFuzzThreshold() int32 {
 	return 0
 }
 
-func (m *SearchFilter) GetExpression() string {
-	if m != nil {
-		return m.Expression
-	}
-	return ""
-}
-
-func (m *SearchFilter) GetResumeAfter() string {
-	if m != nil {
-		return m.ResumeAfter
-	}
-	return ""
-}
-
-func (m *SearchFilter) GetScoreAfter() float64 {
-	if m != nil {
-		return m.ScoreAfter
-	}
-	return 0
-}
-
 type SearchLabelNamesRequest struct {
 	StartTimestampMs int64           `protobuf:"varint,1,opt,name=start_timestamp_ms,json=startTimestampMs,proto3" json:"start_timestamp_ms,omitempty"`
 	EndTimestampMs   int64           `protobuf:"varint,2,opt,name=end_timestamp_ms,json=endTimestampMs,proto3" json:"end_timestamp_ms,omitempty"`
@@ -771,7 +985,7 @@ type SearchLabelNamesRequest struct {
 func (m *SearchLabelNamesRequest) Reset()      { *m = SearchLabelNamesRequest{} }
 func (*SearchLabelNamesRequest) ProtoMessage() {}
 func (*SearchLabelNamesRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{10}
+	return fileDescriptor_60f6df4f3586b478, []int{13}
 }
 func (m *SearchLabelNamesRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -856,7 +1070,7 @@ type SearchLabelValuesRequest struct {
 func (m *SearchLabelValuesRequest) Reset()      { *m = SearchLabelValuesRequest{} }
 func (*SearchLabelValuesRequest) ProtoMessage() {}
 func (*SearchLabelValuesRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{11}
+	return fileDescriptor_60f6df4f3586b478, []int{14}
 }
 func (m *SearchLabelValuesRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -934,94 +1148,19 @@ func (m *SearchLabelValuesRequest) GetLimit() int64 {
 	return 0
 }
 
-type SearchMetricsMetadataRequest struct {
-	// Filter must use FUZZ_ALG_SUBSTRING and carry terms or an expression. No
-	// term may contain a newline. The server matches the filter against one
-	// text per metric: the metric name and every HELP text of the metric,
-	// separated by newlines. So a NOT term excludes a metric when any of its
-	// HELP texts holds the term.
-	Filter *SearchFilter `protobuf:"bytes,1,opt,name=filter,proto3" json:"filter,omitempty"`
-	// Ordering must be ORDER_BY_VALUE_ASC or ORDER_BY_VALUE_DESC. Every
-	// FUZZ_ALG_SUBSTRING match scores 1.0, so the server rejects
-	// ORDER_BY_SCORE_DESC.
-	Ordering SearchOrdering `protobuf:"varint,2,opt,name=ordering,proto3,enum=cortex.SearchOrdering" json:"ordering,omitempty"`
-	// Limit caps the number of accepted results; 0 means no limit.
-	Limit int64 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
-}
-
-func (m *SearchMetricsMetadataRequest) Reset()      { *m = SearchMetricsMetadataRequest{} }
-func (*SearchMetricsMetadataRequest) ProtoMessage() {}
-func (*SearchMetricsMetadataRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{12}
-}
-func (m *SearchMetricsMetadataRequest) XXX_Unmarshal(b []byte) error {
-	return m.Unmarshal(b)
-}
-func (m *SearchMetricsMetadataRequest) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
-	if deterministic {
-		return xxx_messageInfo_SearchMetricsMetadataRequest.Marshal(b, m, deterministic)
-	} else {
-		b = b[:cap(b)]
-		n, err := m.MarshalToSizedBuffer(b)
-		if err != nil {
-			return nil, err
-		}
-		return b[:n], nil
-	}
-}
-func (m *SearchMetricsMetadataRequest) XXX_Merge(src proto.Message) {
-	xxx_messageInfo_SearchMetricsMetadataRequest.Merge(m, src)
-}
-func (m *SearchMetricsMetadataRequest) XXX_Size() int {
-	return m.Size()
-}
-func (m *SearchMetricsMetadataRequest) XXX_DiscardUnknown() {
-	xxx_messageInfo_SearchMetricsMetadataRequest.DiscardUnknown(m)
-}
-
-var xxx_messageInfo_SearchMetricsMetadataRequest proto.InternalMessageInfo
-
-func (m *SearchMetricsMetadataRequest) GetFilter() *SearchFilter {
-	if m != nil {
-		return m.Filter
-	}
-	return nil
-}
-
-func (m *SearchMetricsMetadataRequest) GetOrdering() SearchOrdering {
-	if m != nil {
-		return m.Ordering
-	}
-	return ORDER_BY_VALUE_ASC
-}
-
-func (m *SearchMetricsMetadataRequest) GetLimit() int64 {
-	if m != nil {
-		return m.Limit
-	}
-	return 0
-}
-
 // SearchResultBatch carries one batch of (value, score) pairs in a streaming
-// reply. SearchLabelNames, SearchLabelValues and SearchMetricsMetadata use
-// this shape. Warnings, when present, accompany the final batch of a stream
-// and carry annotations produced by the underlying Searcher.
+// reply. Both SearchLabel{Names,Values} use this shape. Warnings, when
+// present, accompany the final batch of a stream and carry annotations
+// produced by the underlying Searcher.
 type SearchResultBatch struct {
 	Results  []SearchResultBatch_Result `protobuf:"bytes,1,rep,name=results,proto3" json:"results"`
 	Warnings []string                   `protobuf:"bytes,2,rep,name=warnings,proto3" json:"warnings,omitempty"`
-	// CursorApplied is set on every batch of a response to a request with a
-	// resume_after cursor, once the server dropped the values of previous
-	// pages. A server that predates cursors ignores resume_after and returns
-	// the first page again without this flag, so a caller that sent a cursor
-	// must reject a result batch that lacks it. An empty response is correct
-	// either way: when the first page is empty, so is every later page.
-	CursorApplied bool `protobuf:"varint,3,opt,name=cursor_applied,json=cursorApplied,proto3" json:"cursor_applied,omitempty"`
 }
 
 func (m *SearchResultBatch) Reset()      { *m = SearchResultBatch{} }
 func (*SearchResultBatch) ProtoMessage() {}
 func (*SearchResultBatch) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{13}
+	return fileDescriptor_60f6df4f3586b478, []int{15}
 }
 func (m *SearchResultBatch) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1064,13 +1203,6 @@ func (m *SearchResultBatch) GetWarnings() []string {
 	return nil
 }
 
-func (m *SearchResultBatch) GetCursorApplied() bool {
-	if m != nil {
-		return m.CursorApplied
-	}
-	return false
-}
-
 type SearchResultBatch_Result struct {
 	Value string  `protobuf:"bytes,1,opt,name=value,proto3" json:"value,omitempty"`
 	Score float64 `protobuf:"fixed64,2,opt,name=score,proto3" json:"score,omitempty"`
@@ -1079,7 +1211,7 @@ type SearchResultBatch_Result struct {
 func (m *SearchResultBatch_Result) Reset()      { *m = SearchResultBatch_Result{} }
 func (*SearchResultBatch_Result) ProtoMessage() {}
 func (*SearchResultBatch_Result) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{13, 0}
+	return fileDescriptor_60f6df4f3586b478, []int{15, 0}
 }
 func (m *SearchResultBatch_Result) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1139,7 +1271,7 @@ type QueryStreamResponse struct {
 func (m *QueryStreamResponse) Reset()      { *m = QueryStreamResponse{} }
 func (*QueryStreamResponse) ProtoMessage() {}
 func (*QueryStreamResponse) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{14}
+	return fileDescriptor_60f6df4f3586b478, []int{16}
 }
 func (m *QueryStreamResponse) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1197,7 +1329,7 @@ type QueryStreamSeries struct {
 func (m *QueryStreamSeries) Reset()      { *m = QueryStreamSeries{} }
 func (*QueryStreamSeries) ProtoMessage() {}
 func (*QueryStreamSeries) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{15}
+	return fileDescriptor_60f6df4f3586b478, []int{17}
 }
 func (m *QueryStreamSeries) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1241,7 +1373,7 @@ type QueryStreamSeriesChunks struct {
 func (m *QueryStreamSeriesChunks) Reset()      { *m = QueryStreamSeriesChunks{} }
 func (*QueryStreamSeriesChunks) ProtoMessage() {}
 func (*QueryStreamSeriesChunks) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{16}
+	return fileDescriptor_60f6df4f3586b478, []int{18}
 }
 func (m *QueryStreamSeriesChunks) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1294,7 +1426,7 @@ type ExemplarQueryResponse struct {
 func (m *ExemplarQueryResponse) Reset()      { *m = ExemplarQueryResponse{} }
 func (*ExemplarQueryResponse) ProtoMessage() {}
 func (*ExemplarQueryResponse) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{17}
+	return fileDescriptor_60f6df4f3586b478, []int{19}
 }
 func (m *ExemplarQueryResponse) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1341,7 +1473,7 @@ type LabelValuesRequest struct {
 func (m *LabelValuesRequest) Reset()      { *m = LabelValuesRequest{} }
 func (*LabelValuesRequest) ProtoMessage() {}
 func (*LabelValuesRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{18}
+	return fileDescriptor_60f6df4f3586b478, []int{20}
 }
 func (m *LabelValuesRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1412,7 +1544,7 @@ type LabelValuesResponse struct {
 func (m *LabelValuesResponse) Reset()      { *m = LabelValuesResponse{} }
 func (*LabelValuesResponse) ProtoMessage() {}
 func (*LabelValuesResponse) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{19}
+	return fileDescriptor_60f6df4f3586b478, []int{21}
 }
 func (m *LabelValuesResponse) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1458,7 +1590,7 @@ type LabelNamesRequest struct {
 func (m *LabelNamesRequest) Reset()      { *m = LabelNamesRequest{} }
 func (*LabelNamesRequest) ProtoMessage() {}
 func (*LabelNamesRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{20}
+	return fileDescriptor_60f6df4f3586b478, []int{22}
 }
 func (m *LabelNamesRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1522,7 +1654,7 @@ type LabelNamesResponse struct {
 func (m *LabelNamesResponse) Reset()      { *m = LabelNamesResponse{} }
 func (*LabelNamesResponse) ProtoMessage() {}
 func (*LabelNamesResponse) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{21}
+	return fileDescriptor_60f6df4f3586b478, []int{23}
 }
 func (m *LabelNamesResponse) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1565,7 +1697,7 @@ type UserStatsRequest struct {
 func (m *UserStatsRequest) Reset()      { *m = UserStatsRequest{} }
 func (*UserStatsRequest) ProtoMessage() {}
 func (*UserStatsRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{22}
+	return fileDescriptor_60f6df4f3586b478, []int{24}
 }
 func (m *UserStatsRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1611,7 +1743,7 @@ type UserStatsResponse struct {
 func (m *UserStatsResponse) Reset()      { *m = UserStatsResponse{} }
 func (*UserStatsResponse) ProtoMessage() {}
 func (*UserStatsResponse) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{23}
+	return fileDescriptor_60f6df4f3586b478, []int{25}
 }
 func (m *UserStatsResponse) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1676,7 +1808,7 @@ type UserIDStatsResponse struct {
 func (m *UserIDStatsResponse) Reset()      { *m = UserIDStatsResponse{} }
 func (*UserIDStatsResponse) ProtoMessage() {}
 func (*UserIDStatsResponse) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{24}
+	return fileDescriptor_60f6df4f3586b478, []int{26}
 }
 func (m *UserIDStatsResponse) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1726,7 +1858,7 @@ type UsersStatsResponse struct {
 func (m *UsersStatsResponse) Reset()      { *m = UsersStatsResponse{} }
 func (*UsersStatsResponse) ProtoMessage() {}
 func (*UsersStatsResponse) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{25}
+	return fileDescriptor_60f6df4f3586b478, []int{27}
 }
 func (m *UsersStatsResponse) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1772,7 +1904,7 @@ type MetricsForLabelMatchersRequest struct {
 func (m *MetricsForLabelMatchersRequest) Reset()      { *m = MetricsForLabelMatchersRequest{} }
 func (*MetricsForLabelMatchersRequest) ProtoMessage() {}
 func (*MetricsForLabelMatchersRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{26}
+	return fileDescriptor_60f6df4f3586b478, []int{28}
 }
 func (m *MetricsForLabelMatchersRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1839,7 +1971,7 @@ type MetricsForLabelMatchersResponse struct {
 func (m *MetricsForLabelMatchersResponse) Reset()      { *m = MetricsForLabelMatchersResponse{} }
 func (*MetricsForLabelMatchersResponse) ProtoMessage() {}
 func (*MetricsForLabelMatchersResponse) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{27}
+	return fileDescriptor_60f6df4f3586b478, []int{29}
 }
 func (m *MetricsForLabelMatchersResponse) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1892,7 +2024,7 @@ type MetricsMetadataRequest struct {
 func (m *MetricsMetadataRequest) Reset()      { *m = MetricsMetadataRequest{} }
 func (*MetricsMetadataRequest) ProtoMessage() {}
 func (*MetricsMetadataRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{28}
+	return fileDescriptor_60f6df4f3586b478, []int{30}
 }
 func (m *MetricsMetadataRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1956,7 +2088,7 @@ type MetricsMetadataResponse struct {
 func (m *MetricsMetadataResponse) Reset()      { *m = MetricsMetadataResponse{} }
 func (*MetricsMetadataResponse) ProtoMessage() {}
 func (*MetricsMetadataResponse) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{29}
+	return fileDescriptor_60f6df4f3586b478, []int{31}
 }
 func (m *MetricsMetadataResponse) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -2005,7 +2137,7 @@ type ActiveSeriesResponse struct {
 func (m *ActiveSeriesResponse) Reset()      { *m = ActiveSeriesResponse{} }
 func (*ActiveSeriesResponse) ProtoMessage() {}
 func (*ActiveSeriesResponse) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{30}
+	return fileDescriptor_60f6df4f3586b478, []int{32}
 }
 func (m *ActiveSeriesResponse) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -2058,7 +2190,7 @@ type Chunk struct {
 func (m *Chunk) Reset()      { *m = Chunk{} }
 func (*Chunk) ProtoMessage() {}
 func (*Chunk) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{31}
+	return fileDescriptor_60f6df4f3586b478, []int{33}
 }
 func (m *Chunk) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -2115,7 +2247,7 @@ type LabelMatchers struct {
 func (m *LabelMatchers) Reset()      { *m = LabelMatchers{} }
 func (*LabelMatchers) ProtoMessage() {}
 func (*LabelMatchers) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{32}
+	return fileDescriptor_60f6df4f3586b478, []int{34}
 }
 func (m *LabelMatchers) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -2160,7 +2292,7 @@ type LabelMatcher struct {
 func (m *LabelMatcher) Reset()      { *m = LabelMatcher{} }
 func (*LabelMatcher) ProtoMessage() {}
 func (*LabelMatcher) Descriptor() ([]byte, []int) {
-	return fileDescriptor_60f6df4f3586b478, []int{33}
+	return fileDescriptor_60f6df4f3586b478, []int{35}
 }
 func (m *LabelMatcher) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -2219,6 +2351,9 @@ func init() {
 	proto.RegisterType((*LabelNamesAndValuesRequest)(nil), "cortex.LabelNamesAndValuesRequest")
 	proto.RegisterType((*LabelNamesAndValuesResponse)(nil), "cortex.LabelNamesAndValuesResponse")
 	proto.RegisterType((*LabelValues)(nil), "cortex.LabelValues")
+	proto.RegisterType((*SeriesCountsRequest)(nil), "cortex.SeriesCountsRequest")
+	proto.RegisterType((*SeriesCountGroup)(nil), "cortex.SeriesCountGroup")
+	proto.RegisterType((*SeriesCountsResponse)(nil), "cortex.SeriesCountsResponse")
 	proto.RegisterType((*LabelValuesCardinalityRequest)(nil), "cortex.LabelValuesCardinalityRequest")
 	proto.RegisterType((*LabelValuesCardinalityResponse)(nil), "cortex.LabelValuesCardinalityResponse")
 	proto.RegisterType((*LabelValueSeriesCount)(nil), "cortex.LabelValueSeriesCount")
@@ -2229,7 +2364,6 @@ func init() {
 	proto.RegisterType((*SearchFilter)(nil), "cortex.SearchFilter")
 	proto.RegisterType((*SearchLabelNamesRequest)(nil), "cortex.SearchLabelNamesRequest")
 	proto.RegisterType((*SearchLabelValuesRequest)(nil), "cortex.SearchLabelValuesRequest")
-	proto.RegisterType((*SearchMetricsMetadataRequest)(nil), "cortex.SearchMetricsMetadataRequest")
 	proto.RegisterType((*SearchResultBatch)(nil), "cortex.SearchResultBatch")
 	proto.RegisterType((*SearchResultBatch_Result)(nil), "cortex.SearchResultBatch.Result")
 	proto.RegisterType((*QueryStreamResponse)(nil), "cortex.QueryStreamResponse")
@@ -2257,150 +2391,156 @@ func init() {
 func init() { proto.RegisterFile("ingester.proto", fileDescriptor_60f6df4f3586b478) }
 
 var fileDescriptor_60f6df4f3586b478 = []byte{
-	// 2285 bytes of a gzipped FileDescriptorProto
+	// 2382 bytes of a gzipped FileDescriptorProto
 	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xcc, 0x59, 0x4b, 0x6f, 0x1b, 0xc9,
-	0xf1, 0xe7, 0xf0, 0x25, 0xaa, 0x28, 0xc9, 0xa3, 0xd6, 0x8b, 0xa6, 0x6c, 0x4a, 0x3b, 0xff, 0xbf,
-	0x77, 0xb5, 0x8e, 0x23, 0xf9, 0x95, 0x8d, 0xd7, 0xd9, 0x00, 0xa1, 0x68, 0xca, 0xa6, 0x56, 0x14,
-	0xed, 0x21, 0xe5, 0xcd, 0x1a, 0x59, 0x0c, 0x46, 0x64, 0x8b, 0x1a, 0x78, 0x38, 0xc3, 0x4c, 0x37,
-	0x37, 0x96, 0x4e, 0x41, 0x0e, 0x41, 0x8e, 0x01, 0x02, 0xe4, 0x92, 0x5c, 0x72, 0x4b, 0x72, 0x0e,
-	0x92, 0x4b, 0x3e, 0x80, 0x2f, 0x01, 0x7c, 0xc8, 0x61, 0x91, 0x83, 0x11, 0xcb, 0x97, 0x1c, 0xf7,
-	0x23, 0x04, 0xfd, 0x98, 0xe1, 0x0c, 0x1f, 0x7a, 0x2c, 0xe0, 0x45, 0x4e, 0x9c, 0xae, 0xfa, 0x55,
-	0x4d, 0x55, 0x4d, 0x75, 0x55, 0x75, 0x13, 0x66, 0x2c, 0xa7, 0x8d, 0x09, 0xc5, 0xde, 0x7a, 0xd7,
-	0x73, 0xa9, 0x8b, 0xd2, 0x4d, 0xd7, 0xa3, 0xf8, 0x45, 0xfe, 0x66, 0xdb, 0xa2, 0x87, 0xbd, 0xfd,
-	0xf5, 0xa6, 0xdb, 0xd9, 0x68, 0x7b, 0xe6, 0x81, 0xe9, 0x98, 0x1b, 0x1d, 0xab, 0x63, 0x79, 0x1b,
-	0xdd, 0xe7, 0x6d, 0xf1, 0xd4, 0xdd, 0x17, 0xbf, 0x42, 0x32, 0x7f, 0xef, 0x54, 0x09, 0x42, 0x5d,
-	0xcf, 0x6c, 0xe3, 0x8d, 0xa6, 0x4b, 0xe8, 0x06, 0x31, 0x3b, 0x5d, 0xdb, 0x72, 0xda, 0x52, 0x72,
-	0xbe, 0xed, 0xb6, 0x5d, 0xfe, 0xb8, 0xc1, 0x9e, 0x04, 0x55, 0xfb, 0xa5, 0x02, 0xf9, 0x1d, 0x73,
-	0x1f, 0xdb, 0xbb, 0x66, 0x07, 0x93, 0xa2, 0xd3, 0x7a, 0x6a, 0xda, 0x3d, 0x4c, 0x74, 0xfc, 0xd3,
-	0x1e, 0x26, 0x14, 0xdd, 0x84, 0x4c, 0xc7, 0xa4, 0xcd, 0x43, 0xec, 0x91, 0x9c, 0xb2, 0x9a, 0x58,
-	0xcb, 0xde, 0x9e, 0x5f, 0x17, 0xb6, 0xaf, 0x73, 0xa9, 0xaa, 0x60, 0xea, 0x01, 0x0a, 0x7d, 0x04,
-	0x53, 0x4d, 0xb7, 0xe7, 0x50, 0xa3, 0x83, 0xe9, 0xa1, 0xdb, 0xca, 0xc5, 0x57, 0x95, 0xb5, 0x99,
-	0xdb, 0x73, 0xbe, 0x54, 0x89, 0xf1, 0xaa, 0x9c, 0xa5, 0x67, 0x9b, 0xfd, 0x85, 0xf6, 0x08, 0x96,
-	0x47, 0xda, 0x41, 0xba, 0xae, 0x43, 0x30, 0xfa, 0x10, 0x52, 0x16, 0xc5, 0x1d, 0xdf, 0x8a, 0xb9,
-	0x88, 0x15, 0x12, 0x2b, 0x10, 0xda, 0x03, 0xc8, 0x86, 0xa8, 0xe8, 0x2a, 0x80, 0xcd, 0x96, 0x86,
-	0x63, 0x76, 0x70, 0x4e, 0x59, 0x55, 0xd6, 0x26, 0xf5, 0x49, 0xdb, 0x7f, 0x15, 0x5a, 0x84, 0xf4,
-	0x97, 0x1c, 0x98, 0x8b, 0xaf, 0x26, 0xd6, 0x26, 0x75, 0xb9, 0xd2, 0xfe, 0xac, 0xc0, 0xd5, 0x90,
-	0x9a, 0x92, 0xe9, 0xb5, 0x2c, 0xc7, 0xb4, 0x2d, 0x7a, 0xe4, 0xc7, 0x66, 0x05, 0xb2, 0x7d, 0xc5,
-	0xc2, 0xb0, 0x49, 0x1d, 0x02, 0xcd, 0x24, 0x12, 0xbc, 0xf8, 0x37, 0x0a, 0x5e, 0xe2, 0x9c, 0xc1,
-	0xdb, 0x83, 0xc2, 0x38, 0x5b, 0x65, 0xfc, 0xee, 0x44, 0xe3, 0x77, 0x75, 0x38, 0x7e, 0x75, 0xec,
-	0x59, 0x98, 0xf0, 0x57, 0xf8, 0x91, 0x7c, 0xad, 0xc0, 0xc2, 0x48, 0xc0, 0x59, 0x41, 0x35, 0x01,
-	0x09, 0x36, 0x0f, 0xa6, 0x41, 0xb8, 0xa4, 0x8c, 0xc1, 0x9d, 0x53, 0x5f, 0x3d, 0x44, 0x2d, 0x3b,
-	0xd4, 0x3b, 0xd2, 0x55, 0x7b, 0x80, 0x9c, 0x2f, 0xc1, 0xc2, 0x48, 0x28, 0x52, 0x21, 0xf1, 0x1c,
-	0x1f, 0x49, 0x9b, 0xd8, 0x23, 0x9a, 0x87, 0x14, 0xb7, 0x83, 0xe7, 0x62, 0x52, 0x17, 0x8b, 0xfb,
-	0xf1, 0x7b, 0x8a, 0xf6, 0x56, 0x81, 0xa9, 0x27, 0x3d, 0xec, 0x05, 0xdf, 0xf4, 0x06, 0x20, 0x42,
-	0x4d, 0x8f, 0x1a, 0xd4, 0xea, 0x60, 0x42, 0xcd, 0x4e, 0xd7, 0xe0, 0x31, 0x53, 0xd6, 0x12, 0xba,
-	0xca, 0x39, 0x0d, 0x9f, 0x51, 0x25, 0x68, 0x0d, 0x54, 0xec, 0xb4, 0xa2, 0xd8, 0x38, 0xc7, 0xce,
-	0x60, 0xa7, 0x15, 0x46, 0x86, 0x53, 0x21, 0x71, 0xae, 0x54, 0xf8, 0x21, 0x2c, 0x13, 0xea, 0x61,
-	0xb3, 0x63, 0x39, 0x6d, 0xa3, 0x79, 0xd8, 0x73, 0x9e, 0x13, 0x63, 0x9f, 0x31, 0x0d, 0x62, 0x1d,
-	0xe3, 0x5c, 0x8b, 0xbb, 0x92, 0x0b, 0x20, 0x25, 0x8e, 0xd8, 0x64, 0x80, 0xba, 0x75, 0x8c, 0xb7,
-	0x93, 0x99, 0xa4, 0x9a, 0xda, 0x4e, 0x66, 0x52, 0x6a, 0x5a, 0xfb, 0x83, 0x02, 0xf3, 0xe5, 0x17,
-	0xb8, 0xd3, 0xb5, 0x4d, 0xef, 0x5b, 0xf1, 0xf6, 0xd6, 0x90, 0xb7, 0x0b, 0xa3, 0xbc, 0x25, 0x7d,
-	0x77, 0xb5, 0xbf, 0x2b, 0x30, 0x57, 0x6c, 0x52, 0xeb, 0x4b, 0xf9, 0x2d, 0xbf, 0x79, 0x01, 0xfa,
-	0x01, 0x24, 0xe9, 0x51, 0x17, 0xcb, 0xc2, 0xf3, 0x81, 0x8f, 0x1e, 0xa1, 0x7c, 0x5d, 0xfe, 0x36,
-	0x8e, 0xba, 0x58, 0xe7, 0x42, 0xda, 0x47, 0x90, 0x0d, 0x11, 0x11, 0x40, 0xba, 0x5e, 0xd6, 0x2b,
-	0xe5, 0xba, 0x1a, 0x43, 0xcb, 0xb0, 0xb4, 0x5b, 0x6c, 0x54, 0x9e, 0x96, 0x8d, 0x47, 0x95, 0x7a,
-	0xa3, 0xf6, 0x50, 0x2f, 0x56, 0x0d, 0xc9, 0x54, 0xb4, 0x5f, 0x25, 0x60, 0xaa, 0x8e, 0x4d, 0xaf,
-	0x79, 0xb8, 0x65, 0xd9, 0x14, 0x7b, 0x2c, 0xe7, 0x28, 0xf6, 0x3a, 0x7e, 0x59, 0x10, 0x0b, 0xf4,
-	0x21, 0xa8, 0x4d, 0x93, 0x60, 0xc3, 0x72, 0x08, 0x76, 0x88, 0xc5, 0x2c, 0xe2, 0x76, 0x66, 0xf4,
-	0x4b, 0x8c, 0x5e, 0xe9, 0x93, 0xd1, 0xf7, 0x21, 0x73, 0xd0, 0x3b, 0x3e, 0x36, 0x4c, 0xbb, 0x2d,
-	0xcb, 0xc0, 0x15, 0xdf, 0x95, 0xf0, 0x8b, 0xd6, 0xb7, 0x7a, 0xc7, 0xc7, 0x45, 0xbb, 0xad, 0x4f,
-	0x1c, 0x88, 0x07, 0x74, 0x0d, 0x66, 0xb8, 0x20, 0x3d, 0xf4, 0x30, 0x39, 0x74, 0xed, 0x56, 0x2e,
-	0xb9, 0xaa, 0xac, 0xa5, 0xf4, 0x69, 0x46, 0x6d, 0xf8, 0x44, 0x54, 0x00, 0xc0, 0x2f, 0xba, 0x1e,
-	0x26, 0xc4, 0x72, 0x9d, 0x5c, 0x8a, 0xef, 0x96, 0x10, 0x05, 0xbd, 0x07, 0x53, 0x1e, 0x26, 0xbd,
-	0x0e, 0x36, 0xcc, 0x03, 0x8a, 0xbd, 0x5c, 0x9a, 0x23, 0xb2, 0x82, 0x56, 0x64, 0x24, 0x56, 0x00,
-	0x49, 0xd3, 0xf5, 0x7c, 0xc4, 0xc4, 0xaa, 0xb2, 0xa6, 0xe8, 0xc0, 0x49, 0x1c, 0xa0, 0x11, 0x98,
-	0x90, 0xe6, 0xa1, 0x1c, 0xcc, 0x6f, 0xed, 0x3d, 0x7b, 0x66, 0x14, 0x77, 0x1e, 0x1a, 0xf5, 0xbd,
-	0xcd, 0x7a, 0xf9, 0xc9, 0x5e, 0x79, 0xb7, 0x54, 0x56, 0x63, 0xe8, 0x32, 0x2c, 0x04, 0x9c, 0xed,
-	0xa2, 0x5e, 0x33, 0x3e, 0xab, 0xec, 0x7e, 0xba, 0x53, 0xd6, 0x55, 0x85, 0x85, 0x3c, 0x22, 0xd4,
-	0xd0, 0x2b, 0xbb, 0x0f, 0x8d, 0x9d, 0xf2, 0x56, 0x43, 0x8d, 0xa3, 0x45, 0x40, 0xc3, 0x4c, 0x35,
-	0xa1, 0xfd, 0x2e, 0x0e, 0x4b, 0x22, 0x42, 0xfd, 0x7e, 0xf2, 0xbf, 0xb7, 0xbd, 0x6f, 0x40, 0xfa,
-	0x80, 0x7f, 0x40, 0xfe, 0x75, 0x42, 0xf8, 0xf0, 0xc7, 0xd5, 0x25, 0x06, 0xdd, 0x86, 0x8c, 0xeb,
-	0xb5, 0xb0, 0x67, 0x39, 0x6d, 0xfe, 0xa9, 0x66, 0x6e, 0x2f, 0x46, 0xf1, 0x35, 0xc9, 0xd5, 0x03,
-	0x1c, 0xcb, 0x40, 0xdb, 0xea, 0x58, 0x94, 0x7f, 0xb9, 0x84, 0x2e, 0x16, 0xda, 0x5f, 0xe3, 0x90,
-	0x0b, 0x45, 0x27, 0xda, 0xed, 0xdf, 0x55, 0x78, 0x10, 0x24, 0x79, 0x9f, 0x48, 0xf0, 0x1c, 0xe2,
-	0xcf, 0x91, 0x90, 0x25, 0x2f, 0x18, 0xb2, 0xd4, 0x05, 0x43, 0x96, 0xbe, 0x68, 0xc8, 0x26, 0x42,
-	0x21, 0xdb, 0x4e, 0x66, 0x32, 0xea, 0xa4, 0xf6, 0x5b, 0x05, 0xae, 0x08, 0xc1, 0x2a, 0xa6, 0x9e,
-	0xd5, 0x24, 0x55, 0x4c, 0xcd, 0x96, 0x49, 0xcd, 0x7e, 0xf0, 0x7c, 0xf3, 0x94, 0x0b, 0x9a, 0x17,
-	0xbf, 0xa8, 0x79, 0x89, 0xf0, 0x17, 0xfd, 0xa7, 0x02, 0xb3, 0x42, 0x44, 0xc7, 0xa4, 0x67, 0x53,
-	0xde, 0x03, 0xd0, 0x8f, 0x60, 0xc2, 0xe3, 0x4b, 0xbf, 0x6c, 0xae, 0x46, 0xd5, 0x87, 0xb0, 0xeb,
-	0xf2, 0x39, 0xf9, 0xf2, 0xf5, 0x4a, 0x4c, 0xf7, 0xc5, 0x50, 0x1e, 0x32, 0x3f, 0x33, 0x3d, 0xc7,
-	0x72, 0xda, 0xfe, 0x68, 0x14, 0xac, 0x59, 0x8d, 0x69, 0xf6, 0x3c, 0xe2, 0x7a, 0x86, 0xd9, 0xed,
-	0xda, 0x16, 0x16, 0x93, 0x4a, 0x46, 0x9f, 0x16, 0xd4, 0xa2, 0x20, 0xe6, 0xef, 0x43, 0x5a, 0xe8,
-	0xee, 0xb7, 0x60, 0xd1, 0x96, 0xc5, 0x82, 0x51, 0x79, 0xb5, 0xe0, 0x11, 0x50, 0x74, 0xb1, 0xd8,
-	0x4e, 0x66, 0x12, 0x6a, 0x52, 0xfb, 0x45, 0x1c, 0xe6, 0x78, 0xb3, 0xaa, 0xf3, 0x16, 0x17, 0x0c,
-	0x32, 0xdb, 0xa0, 0xf6, 0xfb, 0xa2, 0x1c, 0x2c, 0xc4, 0x96, 0xbb, 0xec, 0x7b, 0x18, 0x12, 0x13,
-	0xf5, 0x5e, 0xba, 0x76, 0x29, 0x10, 0x14, 0x64, 0x74, 0x17, 0x96, 0x2c, 0x62, 0xb0, 0x24, 0x76,
-	0x0f, 0xa4, 0x2e, 0x43, 0x60, 0xf8, 0xae, 0xcc, 0xe8, 0x73, 0x16, 0x29, 0x3b, 0xad, 0xda, 0x81,
-	0xc0, 0x0b, 0x95, 0xe8, 0x0b, 0x58, 0x1a, 0xb4, 0x40, 0x36, 0xe8, 0x5c, 0x8a, 0x1b, 0xb2, 0x32,
-	0xd6, 0x10, 0xd9, 0xa5, 0x85, 0x39, 0x0b, 0x03, 0xe6, 0x08, 0xe6, 0x76, 0x32, 0xa3, 0xa8, 0xf1,
-	0xed, 0x64, 0x26, 0xae, 0x26, 0xb4, 0xdf, 0x2b, 0x30, 0x3b, 0xa4, 0x04, 0x1d, 0x40, 0x9a, 0x8f,
-	0x43, 0x83, 0xc3, 0x70, 0x77, 0x5f, 0x6c, 0x9d, 0xc7, 0xa6, 0xe5, 0x6d, 0x7e, 0xcc, 0xde, 0xf1,
-	0xaf, 0xd7, 0x2b, 0xb7, 0xce, 0x73, 0xc4, 0x10, 0x72, 0xc5, 0x96, 0xd9, 0xe5, 0x39, 0x2a, 0xb4,
-	0xb3, 0xfa, 0xce, 0xfd, 0x32, 0xf8, 0xa8, 0x29, 0xf7, 0x36, 0x70, 0x12, 0x9f, 0xd5, 0x34, 0x0b,
-	0x96, 0xc6, 0xb8, 0xc8, 0xda, 0x87, 0x0c, 0x8d, 0xe5, 0xb4, 0xf0, 0x0b, 0xfe, 0xdd, 0x93, 0x7a,
-	0x56, 0xd0, 0x2a, 0x8c, 0x84, 0xbe, 0x03, 0x69, 0x19, 0x36, 0x31, 0x18, 0x4e, 0x07, 0x63, 0x2e,
-	0xa3, 0xca, 0x20, 0x49, 0x88, 0x56, 0x87, 0x85, 0x81, 0x11, 0x46, 0xe6, 0xc3, 0x7d, 0x00, 0x5e,
-	0x81, 0x44, 0x26, 0x44, 0x47, 0x84, 0xee, 0xfe, 0x3a, 0x2b, 0x43, 0x91, 0x24, 0x08, 0xa1, 0xd9,
-	0xd6, 0x41, 0x23, 0xca, 0xe0, 0x19, 0xc3, 0xed, 0xe8, 0x2a, 0x19, 0xbf, 0x40, 0x95, 0x4c, 0x9c,
-	0x39, 0x35, 0x89, 0xa6, 0x70, 0xd6, 0xd4, 0xd4, 0xaf, 0x08, 0xa9, 0x70, 0x45, 0xb8, 0x07, 0x73,
-	0x11, 0xaf, 0x64, 0xa4, 0xde, 0x83, 0xa9, 0xd0, 0x50, 0xee, 0x4f, 0x26, 0xd9, 0xfe, 0x64, 0x4d,
-	0xb4, 0xbf, 0x28, 0x30, 0xfb, 0xed, 0x75, 0xcd, 0xe8, 0x98, 0x78, 0x31, 0x87, 0x93, 0x61, 0x87,
-	0xbf, 0x07, 0x28, 0x6c, 0xb5, 0xf4, 0xf7, 0xac, 0xf3, 0x99, 0xb6, 0x0d, 0xea, 0x1e, 0xc1, 0x5e,
-	0x9d, 0x9a, 0x34, 0xf0, 0x75, 0xf0, 0x04, 0xa6, 0x9c, 0xf3, 0x04, 0xf6, 0x37, 0x05, 0x66, 0x43,
-	0xca, 0xa4, 0x09, 0xd7, 0xfc, 0x93, 0xbf, 0xe5, 0x3a, 0x86, 0x67, 0x52, 0x91, 0x4d, 0x8a, 0x3e,
-	0x1d, 0x50, 0x75, 0x93, 0x62, 0x96, 0x70, 0x4e, 0xaf, 0xd3, 0x3f, 0x26, 0xb1, 0xad, 0x32, 0xe9,
-	0xf4, 0xfc, 0xfd, 0x7e, 0x03, 0x90, 0xd9, 0xb5, 0x8c, 0x01, 0x4d, 0x09, 0xae, 0x49, 0x35, 0xbb,
-	0x56, 0x25, 0xa2, 0x6c, 0x1d, 0xe6, 0xbc, 0x9e, 0x8d, 0x07, 0xe1, 0x49, 0x0e, 0x9f, 0x65, 0xac,
-	0x08, 0x5e, 0xfb, 0x02, 0xe6, 0x98, 0xe1, 0x95, 0x07, 0x51, 0xd3, 0x97, 0x60, 0xa2, 0x47, 0xb0,
-	0x67, 0x58, 0x2d, 0xb9, 0x03, 0xd2, 0x6c, 0x59, 0x69, 0xa1, 0xef, 0x42, 0x92, 0xb5, 0x3d, 0x6e,
-	0x66, 0xa8, 0xe8, 0x0e, 0x39, 0xaf, 0x73, 0x98, 0xf6, 0x10, 0x10, 0x63, 0x91, 0xa8, 0xf6, 0x5b,
-	0x90, 0x22, 0x8c, 0x20, 0x37, 0xec, 0x72, 0x58, 0xcb, 0x80, 0x25, 0xba, 0x40, 0x6a, 0x2f, 0x15,
-	0x28, 0xc8, 0xd6, 0xbb, 0xe5, 0x7a, 0xd1, 0x04, 0x79, 0xc7, 0x89, 0x7a, 0x0f, 0xa6, 0xfc, 0x0c,
-	0x34, 0x08, 0xa6, 0xa7, 0x9f, 0x69, 0xb2, 0x3e, 0xb4, 0x8e, 0xe9, 0x98, 0x7c, 0xfd, 0x14, 0x56,
-	0xc6, 0x7a, 0x22, 0x03, 0xb4, 0x06, 0xe9, 0x0e, 0x87, 0xc8, 0x08, 0xa9, 0xfd, 0x92, 0x26, 0x44,
-	0x75, 0xc9, 0xd7, 0x7e, 0xa3, 0xc0, 0xe2, 0x98, 0x91, 0x24, 0x78, 0x3b, 0x0b, 0xc1, 0xac, 0x7c,
-	0x3b, 0xf3, 0x9b, 0x3f, 0x18, 0x5d, 0xec, 0x19, 0xf2, 0x25, 0x71, 0x0e, 0x98, 0xe1, 0xf4, 0xc7,
-	0xd8, 0x13, 0xfa, 0xd8, 0xdd, 0x88, 0xe4, 0x8b, 0xc9, 0x4d, 0xae, 0x58, 0x25, 0x11, 0x4f, 0x72,
-	0x6b, 0x25, 0x45, 0x25, 0x11, 0x34, 0xb1, 0xb7, 0x6a, 0xb0, 0x34, 0x64, 0x94, 0x74, 0xed, 0x2e,
-	0x64, 0x3a, 0x92, 0x26, 0x9d, 0xcb, 0x0d, 0x3a, 0x17, 0xc8, 0x04, 0x48, 0xad, 0x09, 0xf3, 0xd1,
-	0x23, 0xdc, 0x45, 0x03, 0xc5, 0xac, 0xde, 0xef, 0x35, 0x9f, 0x63, 0x1a, 0xf4, 0xb3, 0x04, 0x6b,
-	0x49, 0x82, 0x26, 0x1a, 0xda, 0x3f, 0x14, 0x48, 0xf1, 0xee, 0xf3, 0xce, 0x52, 0x29, 0x0f, 0x19,
-	0xec, 0x34, 0xdd, 0x16, 0x9b, 0xfb, 0x12, 0xfc, 0x5c, 0x16, 0xac, 0xd1, 0x63, 0xb9, 0xb3, 0x58,
-	0xae, 0x4c, 0x6d, 0x7e, 0x22, 0x1b, 0xf8, 0xdd, 0x73, 0x35, 0xf0, 0x3d, 0x87, 0x98, 0x07, 0x78,
-	0xf3, 0x88, 0xe2, 0xba, 0x6d, 0x35, 0xfd, 0xcd, 0x57, 0x84, 0xe9, 0x48, 0x7a, 0x5d, 0xfc, 0x38,
-	0xad, 0x19, 0x30, 0x15, 0xe6, 0xa0, 0x6b, 0xf2, 0x78, 0x2d, 0x0a, 0xe3, 0xac, 0x2f, 0xcd, 0xd9,
-	0xfd, 0x83, 0x74, 0x30, 0xf2, 0xc7, 0x43, 0x23, 0x7f, 0x30, 0x04, 0x26, 0x42, 0x43, 0xe0, 0xf5,
-	0x35, 0xc8, 0x86, 0xaa, 0x2a, 0x9a, 0x86, 0xc9, 0xca, 0xae, 0x51, 0x2d, 0x57, 0x6b, 0xfa, 0xe7,
-	0x6a, 0x8c, 0x9d, 0xc0, 0x8b, 0x25, 0x76, 0xea, 0x56, 0x95, 0xeb, 0xcf, 0x60, 0x26, 0x3a, 0x1b,
-	0xb3, 0x33, 0x60, 0x4d, 0x7f, 0x50, 0xd6, 0x8d, 0xcd, 0xcf, 0x8d, 0xa7, 0xc5, 0x9d, 0xbd, 0xb2,
-	0x51, 0xac, 0x97, 0xd4, 0x18, 0x5a, 0x82, 0xb9, 0x01, 0xfa, 0x83, 0x72, 0xbd, 0xa4, 0x2a, 0x11,
-	0x46, 0xbd, 0x54, 0xd3, 0x25, 0x23, 0x7e, 0x7d, 0x1b, 0x26, 0x03, 0x17, 0xd0, 0x24, 0xa4, 0xca,
-	0x4f, 0xf6, 0x8a, 0x3b, 0x6a, 0x8c, 0x99, 0xb3, 0x5b, 0x6b, 0x18, 0x62, 0xa9, 0xa0, 0x4b, 0x90,
-	0xd5, 0xcb, 0x0f, 0xcb, 0x3f, 0x36, 0xaa, 0xc5, 0x46, 0xe9, 0x91, 0x1a, 0x47, 0x08, 0x66, 0x04,
-	0x61, 0xb7, 0x26, 0x69, 0x89, 0xdb, 0x7f, 0x02, 0xc8, 0x54, 0xe4, 0x85, 0x2f, 0xda, 0x84, 0x4b,
-	0x75, 0x76, 0x11, 0x8b, 0xf9, 0xd8, 0x52, 0x72, 0x09, 0x45, 0xac, 0x70, 0x10, 0xba, 0x5e, 0x97,
-	0xf7, 0xb3, 0x72, 0xb7, 0xe6, 0x17, 0x07, 0xc9, 0x22, 0xc3, 0xb5, 0x18, 0xfa, 0x18, 0x92, 0x8f,
-	0x7b, 0xe4, 0x10, 0x2d, 0xf6, 0x73, 0xfb, 0x33, 0xcf, 0xa2, 0xd8, 0x97, 0x5c, 0x1a, 0xa2, 0x07,
-	0xa2, 0x0f, 0x20, 0x1b, 0x1a, 0xd1, 0xd0, 0x7c, 0x64, 0x34, 0xf5, 0xe5, 0x97, 0x47, 0x0c, 0xac,
-	0x7d, 0x1d, 0x37, 0x15, 0x54, 0x83, 0x19, 0xce, 0xf2, 0x47, 0x30, 0x82, 0x82, 0xcb, 0x88, 0x51,
-	0x17, 0x4b, 0xf9, 0xab, 0x63, 0xb8, 0x81, 0x59, 0x8f, 0xa2, 0x77, 0xb4, 0xf9, 0x51, 0xd7, 0xb9,
-	0x83, 0xc6, 0x8d, 0x98, 0x69, 0xb4, 0x18, 0x2a, 0x03, 0xf4, 0x7b, 0x3f, 0xba, 0x1c, 0x01, 0x87,
-	0xa7, 0x98, 0x7c, 0x7e, 0x14, 0x2b, 0x50, 0xb3, 0x09, 0x93, 0x41, 0x07, 0x43, 0xb9, 0x11, 0x4d,
-	0x4d, 0x28, 0x19, 0xdf, 0xee, 0xb4, 0x18, 0xda, 0x82, 0xa9, 0xa2, 0x6d, 0x9f, 0x47, 0x4d, 0x3e,
-	0xcc, 0x21, 0x83, 0x7a, 0x6c, 0x58, 0x1a, 0xd3, 0x1e, 0xd0, 0xfb, 0xc1, 0x7e, 0x3b, 0xb5, 0x13,
-	0xe6, 0x3f, 0x38, 0x13, 0x17, 0xbc, 0xad, 0x01, 0x97, 0x06, 0x2a, 0x35, 0x2a, 0x0c, 0x48, 0x0f,
-	0xf4, 0x95, 0xfc, 0xca, 0x58, 0x7e, 0xa0, 0x75, 0x1f, 0xe6, 0xfa, 0x71, 0x0e, 0xae, 0xf3, 0x91,
-	0x36, 0xfc, 0x11, 0x06, 0xff, 0x73, 0xc8, 0xff, 0xdf, 0xa9, 0x98, 0x50, 0x56, 0x3e, 0x87, 0xc5,
-	0xd1, 0xb7, 0xde, 0xe8, 0xda, 0x88, 0x9c, 0x19, 0xbe, 0xc1, 0xcf, 0xbf, 0x7f, 0x16, 0x2c, 0xf4,
-	0xb2, 0x2a, 0x4c, 0x85, 0xfb, 0x0f, 0x5a, 0x3e, 0xe5, 0x62, 0x31, 0x7f, 0x65, 0x34, 0x33, 0xa4,
-	0x4e, 0x07, 0x75, 0xf0, 0x92, 0x0a, 0xad, 0x44, 0x8f, 0xe8, 0xc3, 0x29, 0x7c, 0x79, 0xec, 0x19,
-	0x9e, 0xeb, 0x6c, 0xc0, 0x6c, 0x48, 0x52, 0x46, 0x7c, 0x75, 0x84, 0xd2, 0x68, 0xbc, 0xcf, 0xd0,
-	0xfa, 0x13, 0x58, 0x18, 0x79, 0xef, 0x81, 0xfe, 0x3f, 0x2a, 0x37, 0x26, 0x57, 0x4e, 0xd7, 0xbe,
-	0xf9, 0xc9, 0xab, 0x37, 0x85, 0xd8, 0x57, 0x6f, 0x0a, 0xb1, 0xaf, 0xdf, 0x14, 0x94, 0x9f, 0x9f,
-	0x14, 0x94, 0x3f, 0x9e, 0x14, 0x94, 0x97, 0x27, 0x05, 0xe5, 0xd5, 0x49, 0x41, 0xf9, 0xf7, 0x49,
-	0x41, 0xf9, 0xcf, 0x49, 0x21, 0xf6, 0xf5, 0x49, 0x41, 0xf9, 0xf5, 0xdb, 0x42, 0xec, 0xd5, 0xdb,
-	0x42, 0xec, 0xab, 0xb7, 0x85, 0xd8, 0xb3, 0x74, 0xd3, 0xb6, 0xb0, 0x43, 0xf7, 0xd3, 0xfc, 0x4f,
-	0xac, 0x3b, 0xff, 0x1d, 0x00, 0x5c, 0x36, 0xa4, 0x8c, 0x60, 0x1b, 0x00, 0x00,
+	0xf1, 0xe7, 0xf0, 0x25, 0xb2, 0x48, 0xc9, 0xa3, 0xa6, 0x24, 0xd2, 0xd4, 0x9a, 0xd2, 0xce, 0xc2,
+	0x6b, 0xad, 0xff, 0xfe, 0xcb, 0xcf, 0x6c, 0xbc, 0xce, 0x06, 0x08, 0x25, 0x53, 0x32, 0x65, 0x51,
+	0xb4, 0x87, 0x94, 0x9d, 0x35, 0xb0, 0x18, 0x0c, 0xc9, 0x16, 0x39, 0x10, 0x39, 0x64, 0xa6, 0x87,
+	0x5e, 0x49, 0xa7, 0x20, 0x87, 0x9c, 0x03, 0xe4, 0x98, 0x5c, 0x02, 0xe4, 0x10, 0x04, 0xc8, 0x2d,
+	0x48, 0x2e, 0xf9, 0x00, 0xbe, 0x04, 0xf0, 0x61, 0x0f, 0x8b, 0x1c, 0x8c, 0x58, 0x06, 0x82, 0x1c,
+	0xf7, 0x23, 0x04, 0xfd, 0x98, 0x17, 0x1f, 0xb6, 0xb4, 0x81, 0x17, 0x39, 0x71, 0xba, 0xea, 0xd7,
+	0xd5, 0xd5, 0xd5, 0xf5, 0xea, 0x26, 0xcc, 0x19, 0x66, 0x1b, 0x13, 0x1b, 0x5b, 0xeb, 0x03, 0xab,
+	0x6f, 0xf7, 0x51, 0xbc, 0xd9, 0xb7, 0x6c, 0x7c, 0x94, 0xbf, 0xd1, 0x36, 0xec, 0xce, 0xb0, 0xb1,
+	0xde, 0xec, 0xf7, 0xae, 0xb7, 0x2d, 0xfd, 0x40, 0x37, 0xf5, 0xeb, 0x3d, 0xa3, 0x67, 0x58, 0xd7,
+	0x07, 0x87, 0x6d, 0xfe, 0x35, 0x68, 0xf0, 0x5f, 0x3e, 0x33, 0xbf, 0xd0, 0xee, 0xb7, 0xfb, 0xec,
+	0xf3, 0x3a, 0xfd, 0xe2, 0x54, 0xe5, 0x97, 0x12, 0xe4, 0x77, 0xf5, 0x06, 0xee, 0xee, 0xe9, 0x3d,
+	0x4c, 0x8a, 0x66, 0xeb, 0x89, 0xde, 0x1d, 0x62, 0xa2, 0xe2, 0x9f, 0x0d, 0x31, 0xb1, 0xd1, 0x0d,
+	0x48, 0xf4, 0x74, 0xbb, 0xd9, 0xc1, 0x16, 0xc9, 0x49, 0xab, 0x91, 0xb5, 0xd4, 0xad, 0x85, 0x75,
+	0xae, 0xc1, 0x3a, 0x9b, 0x55, 0xe1, 0x4c, 0xd5, 0x45, 0xa1, 0x4f, 0x21, 0xdd, 0xec, 0x0f, 0x4d,
+	0x5b, 0xeb, 0x61, 0xbb, 0xd3, 0x6f, 0xe5, 0xc2, 0xab, 0xd2, 0xda, 0xdc, 0xad, 0x8c, 0x33, 0x6b,
+	0x93, 0xf2, 0x2a, 0x8c, 0xa5, 0xa6, 0x9a, 0xde, 0x40, 0x79, 0x00, 0xcb, 0x13, 0xf5, 0x20, 0x83,
+	0xbe, 0x49, 0x30, 0xfa, 0x04, 0x62, 0x86, 0x8d, 0x7b, 0x8e, 0x16, 0x99, 0x80, 0x16, 0x02, 0xcb,
+	0x11, 0xca, 0x7d, 0x48, 0xf9, 0xa8, 0xe8, 0x12, 0x40, 0x97, 0x0e, 0x35, 0x53, 0xef, 0xe1, 0x9c,
+	0xb4, 0x2a, 0xad, 0x25, 0xd5, 0x64, 0xd7, 0x59, 0x0a, 0x2d, 0x41, 0xfc, 0x39, 0x03, 0xe6, 0xc2,
+	0xab, 0x91, 0xb5, 0xa4, 0x2a, 0x46, 0xca, 0x5f, 0xc2, 0x90, 0xa9, 0x61, 0xcb, 0xc0, 0x84, 0xa9,
+	0xfc, 0x5f, 0x58, 0xe4, 0x1a, 0x20, 0x62, 0xeb, 0x96, 0xad, 0xd9, 0x46, 0x0f, 0x13, 0x5b, 0xef,
+	0x0d, 0xb4, 0x1e, 0x61, 0x76, 0x89, 0xa8, 0x32, 0xe3, 0xd4, 0x1d, 0x46, 0x85, 0xa0, 0x35, 0x90,
+	0xb1, 0xd9, 0x0a, 0x62, 0x23, 0x0c, 0x3b, 0x87, 0xcd, 0x96, 0x1f, 0x99, 0x85, 0x19, 0x62, 0x63,
+	0x06, 0x88, 0x32, 0x40, 0x9c, 0x0e, 0x2b, 0x04, 0x5d, 0x84, 0x44, 0xdb, 0xea, 0x0f, 0x07, 0x5a,
+	0xe3, 0x38, 0x17, 0x63, 0xfb, 0x9d, 0x61, 0xe3, 0x8d, 0x63, 0xba, 0xdb, 0x8e, 0x4e, 0x3a, 0x98,
+	0xe4, 0xe2, 0xab, 0xd2, 0x5a, 0x42, 0x15, 0x23, 0xf4, 0x21, 0xa4, 0xc9, 0x21, 0xb6, 0x9b, 0x1d,
+	0x4d, 0x6f, 0xf4, 0x9f, 0xe3, 0xdc, 0x0c, 0x13, 0x98, 0xe2, 0xb4, 0x22, 0x25, 0xa1, 0x8f, 0xe1,
+	0x42, 0x4f, 0x3f, 0xd2, 0x0c, 0xb3, 0x85, 0x8f, 0xb4, 0xc6, 0xb1, 0x8d, 0x49, 0x2e, 0xc1, 0x50,
+	0xb3, 0x3d, 0xfd, 0xa8, 0x4c, 0xa9, 0x1b, 0x94, 0xa8, 0x0c, 0x40, 0xf6, 0xd9, 0x6d, 0x9b, 0x2e,
+	0x8c, 0x16, 0x20, 0xc6, 0xcc, 0x2a, 0xcc, 0xcf, 0x07, 0x54, 0x19, 0xe6, 0x01, 0xdc, 0xf4, 0x11,
+	0x55, 0x8c, 0x7c, 0x4a, 0x46, 0x56, 0x23, 0x6b, 0x51, 0x57, 0xc9, 0x25, 0x88, 0x73, 0x85, 0xd8,
+	0x7e, 0xd3, 0xaa, 0x18, 0x29, 0xff, 0x92, 0x60, 0x21, 0x78, 0x54, 0xc2, 0x69, 0x6e, 0x40, 0x9c,
+	0x6d, 0xdc, 0x39, 0xa9, 0x9c, 0x73, 0x52, 0xa3, 0x0a, 0xaa, 0x02, 0x87, 0x3e, 0x82, 0x59, 0xc2,
+	0x78, 0xda, 0x57, 0x7a, 0xf7, 0x10, 0xb7, 0xc4, 0x31, 0xa5, 0x39, 0xf1, 0x29, 0xa3, 0xa1, 0xcb,
+	0x30, 0x27, 0x40, 0x4c, 0x61, 0xdc, 0x12, 0x07, 0x34, 0x4b, 0x3c, 0xb1, 0xb8, 0x85, 0xae, 0x80,
+	0xdc, 0xc1, 0x7a, 0x4b, 0xeb, 0x19, 0x26, 0x3b, 0x4e, 0xef, 0xa0, 0x66, 0x29, 0xbd, 0x62, 0x98,
+	0xf4, 0x34, 0x2b, 0xc4, 0x03, 0xea, 0x47, 0x2e, 0x30, 0xe6, 0x03, 0xea, 0x47, 0x1c, 0xa8, 0xfc,
+	0x51, 0x82, 0x4b, 0x3e, 0xd7, 0xde, 0xd4, 0xad, 0x96, 0x61, 0xea, 0x5d, 0xc3, 0x3e, 0x76, 0xbc,
+	0x73, 0x05, 0x52, 0x9e, 0xb3, 0xf3, 0x6d, 0x27, 0x55, 0x70, 0xbd, 0x9d, 0x04, 0xdc, 0x37, 0xfc,
+	0x9d, 0x02, 0x3a, 0x72, 0xc6, 0x80, 0xde, 0x87, 0xc2, 0x34, 0x5d, 0xc5, 0xf1, 0xdc, 0x0e, 0xc6,
+	0xf4, 0xa5, 0xf1, 0x98, 0xf6, 0x9d, 0x93, 0x13, 0xdd, 0xaf, 0x24, 0x58, 0x9c, 0x08, 0x78, 0x57,
+	0xa0, 0xeb, 0x80, 0x38, 0x9b, 0x39, 0x9f, 0xc6, 0xcf, 0x4a, 0xd8, 0xe0, 0xf6, 0x5b, 0x97, 0x1e,
+	0xa3, 0x96, 0x4c, 0xdb, 0x3a, 0x56, 0xe5, 0xee, 0x08, 0x39, 0xbf, 0x09, 0x8b, 0x13, 0xa1, 0x48,
+	0x86, 0xc8, 0x21, 0x3e, 0x16, 0x3a, 0xd1, 0x4f, 0x2f, 0x22, 0xa8, 0x83, 0x45, 0x45, 0x44, 0xdc,
+	0x0b, 0xdf, 0x95, 0x94, 0x37, 0x12, 0xa4, 0x1f, 0x0f, 0xb1, 0xe5, 0x9e, 0xe9, 0xe4, 0xfc, 0x21,
+	0x9d, 0x23, 0x7f, 0x84, 0x27, 0xe6, 0x0f, 0xbf, 0x2b, 0x44, 0xce, 0xe4, 0x0a, 0x3f, 0x86, 0x65,
+	0x62, 0x5b, 0x58, 0xef, 0x19, 0x66, 0x5b, 0x6b, 0x76, 0x86, 0xe6, 0x21, 0xd1, 0x1a, 0x94, 0xa9,
+	0x11, 0xe3, 0x04, 0xe7, 0x5a, 0x6c, 0x2b, 0x39, 0x17, 0xb2, 0xc9, 0x10, 0x1b, 0x14, 0x50, 0x33,
+	0x4e, 0xf0, 0x4e, 0x34, 0x11, 0x95, 0x63, 0x3b, 0xd1, 0x44, 0x4c, 0x8e, 0x2b, 0xbf, 0x93, 0x60,
+	0xa1, 0x74, 0x84, 0x7b, 0x83, 0xae, 0x6e, 0x7d, 0x2f, 0xbb, 0xbd, 0x39, 0xb6, 0xdb, 0xc5, 0x49,
+	0xbb, 0x25, 0xde, 0x76, 0x95, 0xbf, 0x49, 0x90, 0x29, 0x36, 0x6d, 0xe3, 0xb9, 0x38, 0xcb, 0xef,
+	0x5e, 0x02, 0x7e, 0x04, 0x51, 0xfb, 0x78, 0x80, 0x45, 0x31, 0xbc, 0xe2, 0xa0, 0x27, 0x08, 0x5f,
+	0x17, 0xbf, 0xf5, 0xe3, 0x01, 0x56, 0xd9, 0x24, 0xe5, 0x53, 0x48, 0xf9, 0x88, 0x08, 0x20, 0x5e,
+	0x2b, 0xa9, 0xe5, 0x52, 0x4d, 0x0e, 0xa1, 0x65, 0xc8, 0xee, 0x15, 0xeb, 0xe5, 0x27, 0x25, 0xed,
+	0x41, 0xb9, 0x56, 0xaf, 0x6e, 0xab, 0xc5, 0x8a, 0x26, 0x98, 0x92, 0xf2, 0xfb, 0x30, 0xa4, 0x6b,
+	0x58, 0xb7, 0x9a, 0x9d, 0x2d, 0xa3, 0x6b, 0x63, 0x8b, 0xfa, 0x9c, 0x8d, 0xad, 0x9e, 0x93, 0x16,
+	0xf8, 0x00, 0x7d, 0x02, 0x72, 0x53, 0x27, 0x58, 0x33, 0x4c, 0x82, 0x4d, 0x62, 0x50, 0x8d, 0x98,
+	0x9e, 0x09, 0xf5, 0x02, 0xa5, 0x97, 0x3d, 0x32, 0xfa, 0x21, 0x24, 0x0e, 0x86, 0x27, 0x27, 0x9a,
+	0xde, 0x6d, 0x8b, 0x34, 0xf0, 0x81, 0x97, 0x51, 0xbd, 0x85, 0xd6, 0xb7, 0x86, 0x27, 0x27, 0xc5,
+	0x6e, 0x5b, 0x9d, 0x39, 0xe0, 0x1f, 0x34, 0x63, 0xb2, 0x89, 0x76, 0xc7, 0xc2, 0xa4, 0xd3, 0xef,
+	0xb6, 0x58, 0x22, 0x8c, 0xa9, 0xb3, 0x94, 0x5a, 0x77, 0x88, 0x0a, 0x81, 0x19, 0x31, 0x15, 0xe5,
+	0x60, 0x61, 0x6b, 0xff, 0xd9, 0x33, 0xad, 0xb8, 0xbb, 0xad, 0xd5, 0xf6, 0x37, 0x6a, 0xa5, 0xc7,
+	0xfb, 0xa5, 0xbd, 0xcd, 0x92, 0x1c, 0x42, 0x17, 0x61, 0xd1, 0xe5, 0xec, 0x14, 0xd5, 0xaa, 0xf6,
+	0xb4, 0xbc, 0xf7, 0x70, 0xb7, 0xa4, 0xca, 0x12, 0x35, 0x47, 0x60, 0x52, 0x5d, 0x2d, 0xef, 0x6d,
+	0x6b, 0xbb, 0xa5, 0xad, 0xba, 0x1c, 0x46, 0x4b, 0x80, 0xc6, 0x99, 0x72, 0x44, 0xf9, 0x4d, 0x18,
+	0xb2, 0x5c, 0x7b, 0xaf, 0xff, 0xf8, 0xdf, 0x0b, 0xbd, 0x6b, 0x10, 0x3f, 0x60, 0xc6, 0x65, 0x96,
+	0xf3, 0xe1, 0xfd, 0x86, 0x57, 0x05, 0x06, 0xdd, 0x82, 0x44, 0xdf, 0x6a, 0x61, 0xcb, 0x30, 0xdb,
+	0xac, 0x92, 0xcc, 0xdd, 0x5a, 0x0a, 0xe2, 0xab, 0x82, 0xab, 0xba, 0x38, 0xea, 0x1d, 0x5d, 0xa3,
+	0x67, 0xd8, 0xac, 0x33, 0x88, 0xa8, 0x7c, 0x40, 0xdb, 0xa0, 0x9c, 0xcf, 0x3a, 0xc1, 0xee, 0xf0,
+	0x7d, 0x99, 0x07, 0x41, 0x94, 0xe5, 0xf0, 0x08, 0xcb, 0x97, 0xec, 0x3b, 0x60, 0xb2, 0xe8, 0x39,
+	0x4d, 0x16, 0x3b, 0xa7, 0xc9, 0xe2, 0xe7, 0x35, 0xd9, 0x8c, 0xcf, 0x64, 0x3b, 0xd1, 0x44, 0x42,
+	0x4e, 0x2a, 0x7f, 0x92, 0x60, 0x9e, 0x4f, 0x54, 0x31, 0x19, 0x76, 0x6d, 0x96, 0x06, 0xd1, 0x4f,
+	0x60, 0xc6, 0x62, 0x43, 0x27, 0x73, 0xac, 0x06, 0x17, 0xf1, 0x61, 0xd7, 0xc5, 0x77, 0xf4, 0xc5,
+	0xab, 0x95, 0x90, 0xea, 0x4c, 0x43, 0x79, 0x48, 0x7c, 0xa5, 0x5b, 0xa6, 0x61, 0xb6, 0x9d, 0x8e,
+	0xd5, 0x1d, 0xe7, 0xef, 0x41, 0x9c, 0x4f, 0x9a, 0xd2, 0x70, 0x2d, 0x40, 0x8c, 0x34, 0xfb, 0x16,
+	0x8f, 0x6f, 0x49, 0xe5, 0x83, 0x9d, 0x68, 0x22, 0x22, 0x47, 0x95, 0x5f, 0x84, 0x21, 0xc3, 0x12,
+	0x71, 0x8d, 0xa5, 0x6f, 0xb7, 0x48, 0xef, 0x80, 0xec, 0xe5, 0x7c, 0x51, 0x34, 0xb9, 0xcb, 0x5e,
+	0x74, 0x54, 0xf7, 0x4d, 0xe3, 0xb9, 0x4c, 0xe8, 0x7c, 0xc1, 0x9d, 0xc8, 0xc9, 0xe8, 0x0e, 0x64,
+	0x0d, 0xa2, 0x51, 0x27, 0xe8, 0x1f, 0x08, 0x59, 0x1a, 0xc7, 0x30, 0xaf, 0x4e, 0xa8, 0x19, 0x83,
+	0x94, 0xcc, 0x56, 0xf5, 0x80, 0xe3, 0xb9, 0x48, 0xf4, 0x25, 0x64, 0x47, 0x35, 0x10, 0xc5, 0x27,
+	0x17, 0x63, 0x8a, 0xac, 0x4c, 0x55, 0x44, 0x54, 0x20, 0xae, 0xce, 0xe2, 0x88, 0x3a, 0x9c, 0xb9,
+	0x13, 0x4d, 0x48, 0x72, 0x78, 0x27, 0x9a, 0x08, 0xcb, 0x11, 0xe5, 0xb7, 0x12, 0xcc, 0x8f, 0x09,
+	0x41, 0x07, 0x10, 0x67, 0xa5, 0x7e, 0xf4, 0xf2, 0x31, 0x68, 0x70, 0xd7, 0x7b, 0xa4, 0x1b, 0xd6,
+	0xc6, 0x67, 0x74, 0x8d, 0x7f, 0xbc, 0x5a, 0xb9, 0x79, 0x96, 0x8b, 0x19, 0x9f, 0x57, 0x6c, 0xe9,
+	0x03, 0xe6, 0x82, 0x5c, 0x3a, 0x6d, 0xde, 0xd8, 0xbe, 0x78, 0x5b, 0x29, 0x62, 0x03, 0x18, 0x89,
+	0xf5, 0x21, 0x8a, 0x01, 0xd9, 0x29, 0x5b, 0x64, 0x0d, 0x3c, 0x37, 0x0d, 0x6b, 0xd0, 0xd9, 0xb9,
+	0x47, 0xd5, 0x14, 0xa7, 0xb1, 0xee, 0x1c, 0xfd, 0x1f, 0xc4, 0x85, 0xd9, 0x78, 0xd3, 0x33, 0xeb,
+	0xb6, 0x70, 0x94, 0x2a, 0x8c, 0x24, 0x20, 0x4a, 0x0d, 0x16, 0x47, 0xca, 0xb3, 0xf0, 0x87, 0x7b,
+	0x00, 0x2c, 0x82, 0xb9, 0x27, 0x04, 0xcb, 0xdf, 0xa0, 0xb1, 0x4e, 0xc3, 0x38, 0xe0, 0x04, 0x3e,
+	0xb4, 0xf2, 0xb5, 0x04, 0x68, 0x42, 0x1a, 0x79, 0x47, 0xe3, 0xf6, 0xbe, 0xee, 0x4f, 0x37, 0x03,
+	0x19, 0x45, 0x3a, 0x43, 0x47, 0xe0, 0x05, 0x7c, 0xcc, 0x9f, 0x23, 0xef, 0x42, 0x26, 0xb0, 0x2b,
+	0x61, 0xa9, 0x0f, 0x21, 0xed, 0x6b, 0x38, 0x9d, 0xaa, 0x9b, 0xf2, 0xba, 0x46, 0xa2, 0xfc, 0x59,
+	0x82, 0xf9, 0xef, 0xaf, 0xea, 0x04, 0x5b, 0xa0, 0xf3, 0x6d, 0x38, 0xea, 0xdf, 0xf0, 0x0f, 0x00,
+	0xf9, 0xb5, 0x16, 0xfb, 0x7d, 0xd7, 0xdd, 0x43, 0xd9, 0x01, 0x79, 0x9f, 0x60, 0xab, 0x66, 0xeb,
+	0xde, 0x75, 0x7a, 0xf4, 0x76, 0x21, 0x9d, 0xf1, 0x76, 0xf1, 0x57, 0x09, 0xe6, 0x7d, 0xc2, 0x84,
+	0x0a, 0x97, 0x9d, 0xf7, 0x12, 0xa3, 0x6f, 0x6a, 0x96, 0x6e, 0x73, 0x6f, 0x92, 0xd4, 0x59, 0x97,
+	0xaa, 0xea, 0x36, 0xa6, 0x0e, 0x67, 0x0e, 0x7b, 0xde, 0x15, 0x80, 0x86, 0x4a, 0xd2, 0x1c, 0x3a,
+	0xf1, 0x7e, 0x0d, 0x90, 0x3e, 0x30, 0xb4, 0x11, 0x49, 0x11, 0x26, 0x49, 0xd6, 0x07, 0x46, 0x39,
+	0x20, 0x6c, 0x1d, 0x32, 0xd6, 0xb0, 0x8b, 0x47, 0xe1, 0x51, 0x06, 0x9f, 0xa7, 0xac, 0x00, 0x5e,
+	0xf9, 0x12, 0x32, 0x54, 0xf1, 0xf2, 0xfd, 0xa0, 0xea, 0x59, 0x98, 0x19, 0x12, 0x6c, 0x69, 0x46,
+	0x4b, 0x44, 0x40, 0x9c, 0x0e, 0xcb, 0x2d, 0xf4, 0xff, 0x10, 0x6d, 0xe9, 0xb6, 0xce, 0xd4, 0xf4,
+	0x25, 0xdd, 0xb1, 0xcd, 0xab, 0x0c, 0xa6, 0x6c, 0x03, 0xa2, 0x2c, 0x12, 0x94, 0x7e, 0x13, 0x62,
+	0x84, 0x12, 0x44, 0xc0, 0x2e, 0xfb, 0xa5, 0x8c, 0x68, 0xa2, 0x72, 0xa4, 0xf2, 0x42, 0x82, 0x42,
+	0x05, 0xdb, 0x96, 0xd1, 0x24, 0x5b, 0x7d, 0x2b, 0xe8, 0x20, 0xef, 0xd9, 0x51, 0xef, 0x42, 0xda,
+	0xf1, 0x40, 0x8d, 0x60, 0xfb, 0xed, 0xfd, 0x7a, 0xca, 0x81, 0xd6, 0xb0, 0x3d, 0xc5, 0x5f, 0x1f,
+	0xc2, 0xca, 0xd4, 0x9d, 0x08, 0x03, 0xad, 0x41, 0xbc, 0xc7, 0x20, 0xc2, 0x42, 0xb2, 0x97, 0xd2,
+	0xf8, 0x54, 0x55, 0xf0, 0x95, 0x5f, 0x4b, 0xb0, 0x24, 0xa4, 0x55, 0xb0, 0xad, 0x53, 0xa3, 0x3b,
+	0xf6, 0x70, 0x57, 0xa7, 0x26, 0x98, 0x17, 0xab, 0xd3, 0x7d, 0xb3, 0x0f, 0x6d, 0x80, 0x2d, 0x4d,
+	0x2c, 0x12, 0x66, 0x80, 0x39, 0x46, 0x7f, 0x84, 0x2d, 0x2e, 0x8f, 0x3e, 0x70, 0x08, 0x3e, 0xef,
+	0x7c, 0xc4, 0x88, 0x66, 0x12, 0xfe, 0x25, 0x42, 0x2b, 0xca, 0x33, 0x09, 0xa7, 0xf1, 0xd8, 0xaa,
+	0x42, 0x76, 0x4c, 0x29, 0xb1, 0xb5, 0x3b, 0x90, 0xe8, 0x09, 0xda, 0xc8, 0x3b, 0x88, 0xbb, 0x39,
+	0x77, 0x8e, 0x8b, 0x54, 0x9a, 0xb0, 0x10, 0xbc, 0x9e, 0x9c, 0xd7, 0x50, 0x54, 0xeb, 0xc6, 0xb0,
+	0x79, 0x88, 0x6d, 0xb7, 0x9e, 0xd1, 0xc7, 0x9c, 0x14, 0xa7, 0xf1, 0x82, 0xf6, 0x77, 0x09, 0x62,
+	0xac, 0xfa, 0xbc, 0x37, 0x57, 0xca, 0x43, 0x02, 0x9b, 0xcd, 0x7e, 0x8b, 0xb6, 0x75, 0x11, 0x76,
+	0xe7, 0x70, 0xc7, 0xe8, 0x91, 0x88, 0x2c, 0xf6, 0x9a, 0xb4, 0xf1, 0xb9, 0x28, 0xe0, 0x77, 0xce,
+	0x54, 0xc0, 0xf7, 0x4d, 0xa2, 0x1f, 0x60, 0xfa, 0xe2, 0x55, 0xeb, 0x1a, 0x4d, 0x27, 0xf8, 0x8a,
+	0x30, 0x1b, 0x70, 0xaf, 0xf3, 0x5f, 0x15, 0x15, 0x0d, 0xd2, 0x7e, 0x0e, 0xba, 0x2c, 0xae, 0x8e,
+	0x3c, 0x31, 0xce, 0x3b, 0xb3, 0x19, 0xdb, 0xbb, 0x24, 0xba, 0x2d, 0x73, 0xd8, 0xd7, 0x32, 0xbb,
+	0x4d, 0x60, 0xc4, 0xd7, 0x04, 0x5e, 0x5d, 0x83, 0x94, 0x2f, 0xab, 0xa2, 0x59, 0x48, 0x96, 0xf7,
+	0xb4, 0x4a, 0xa9, 0x52, 0x55, 0xbf, 0x90, 0x43, 0xf4, 0x76, 0x59, 0xdc, 0xa4, 0x37, 0x4a, 0x59,
+	0xba, 0xfa, 0x0c, 0xe6, 0x82, 0xad, 0x2f, 0xbd, 0x43, 0x55, 0xd5, 0xfb, 0x25, 0x55, 0xdb, 0xf8,
+	0x42, 0x7b, 0x52, 0xdc, 0xdd, 0x2f, 0x69, 0xc5, 0xda, 0xa6, 0x1c, 0x42, 0x59, 0xc8, 0x8c, 0xd0,
+	0xef, 0x97, 0x6a, 0x9b, 0xb2, 0x14, 0x60, 0xd4, 0x36, 0xab, 0xaa, 0x60, 0x84, 0xaf, 0xee, 0x40,
+	0xd2, 0xdd, 0x02, 0x4a, 0x42, 0xac, 0xf4, 0x78, 0xbf, 0xb8, 0x2b, 0x87, 0xa8, 0x3a, 0x7b, 0xd5,
+	0xba, 0xc6, 0x87, 0x12, 0xba, 0x00, 0x29, 0xb5, 0xb4, 0x5d, 0xfa, 0xa9, 0x56, 0x29, 0xd6, 0x37,
+	0x1f, 0xc8, 0x61, 0x84, 0x60, 0x8e, 0x13, 0xf6, 0xaa, 0x82, 0x16, 0xb9, 0xf5, 0x75, 0x12, 0x12,
+	0x65, 0xf1, 0x4c, 0x8e, 0x3e, 0x83, 0xe8, 0xa3, 0x21, 0xe9, 0xa0, 0x25, 0xcf, 0x2f, 0x9f, 0x5a,
+	0x86, 0x8d, 0x45, 0x8c, 0xe6, 0xb3, 0x63, 0x74, 0xee, 0xd8, 0x4a, 0x08, 0xdd, 0x87, 0x94, 0xaf,
+	0xbd, 0x42, 0x0b, 0x81, 0xb6, 0xd2, 0x99, 0xbf, 0x3c, 0xa1, 0xd9, 0xf4, 0x64, 0xdc, 0x90, 0x50,
+	0x15, 0xe6, 0x18, 0xcb, 0x69, 0x9f, 0x08, 0x72, 0x2f, 0xc9, 0x93, 0x1e, 0x3c, 0xf2, 0x97, 0xa6,
+	0x70, 0x5d, 0xb5, 0x1e, 0x04, 0xdf, 0xb3, 0xf3, 0x93, 0x9e, 0xbe, 0x47, 0x95, 0x9b, 0xd0, 0x8f,
+	0x28, 0x21, 0x54, 0x02, 0xf0, 0xea, 0x36, 0xba, 0x18, 0x00, 0xfb, 0x3b, 0x90, 0x7c, 0x7e, 0x12,
+	0xcb, 0x15, 0xb3, 0x01, 0x49, 0xb7, 0xfa, 0xa0, 0xdc, 0x84, 0x82, 0xc4, 0x85, 0x4c, 0x2f, 0x55,
+	0x4a, 0x08, 0x6d, 0x41, 0xba, 0xd8, 0xed, 0x9e, 0x45, 0x4c, 0xde, 0xcf, 0x21, 0xa3, 0x72, 0xba,
+	0x90, 0x9d, 0x92, 0xda, 0xd1, 0xc7, 0x6e, 0xac, 0xbc, 0xb5, 0x8a, 0xe5, 0xaf, 0xbc, 0x13, 0xe7,
+	0xae, 0x56, 0x87, 0x0b, 0x23, 0x59, 0x16, 0x15, 0x46, 0x66, 0x8f, 0xd4, 0x84, 0xfc, 0xca, 0x54,
+	0xbe, 0x2b, 0xb5, 0x01, 0x19, 0xcf, 0xce, 0xee, 0x5f, 0x1f, 0x48, 0x19, 0x3f, 0x84, 0xd1, 0xff,
+	0x67, 0xf2, 0x1f, 0xbd, 0x15, 0xe3, 0xf3, 0xca, 0x43, 0x58, 0x9a, 0xfc, 0x1a, 0x8b, 0x2e, 0x4f,
+	0xf0, 0x99, 0xf1, 0x97, 0xe5, 0xfc, 0xc7, 0xef, 0x82, 0xf9, 0x16, 0x7b, 0x08, 0x69, 0x5e, 0x35,
+	0xf8, 0x7b, 0x3c, 0x5a, 0x9e, 0xf0, 0xee, 0xee, 0x6e, 0xe1, 0x83, 0xc9, 0x4c, 0xd7, 0x3a, 0x15,
+	0x48, 0xfb, 0x0b, 0x91, 0x27, 0x6c, 0xc2, 0xeb, 0x59, 0xfe, 0x83, 0xc9, 0x4c, 0x9f, 0x6e, 0x2a,
+	0xc8, 0x3c, 0xa9, 0xf9, 0x22, 0x61, 0x25, 0x78, 0x09, 0x1f, 0x8f, 0x87, 0x8b, 0x53, 0x6f, 0xe9,
+	0x4c, 0x66, 0x1d, 0xe6, 0x7d, 0x33, 0xc5, 0xf1, 0xad, 0x4e, 0x10, 0x1a, 0x3c, 0xbc, 0xb7, 0x4b,
+	0xdd, 0xf8, 0xfc, 0xe5, 0xeb, 0x42, 0xe8, 0x9b, 0xd7, 0x85, 0xd0, 0xb7, 0xaf, 0x0b, 0xd2, 0xcf,
+	0x4f, 0x0b, 0xd2, 0x1f, 0x4e, 0x0b, 0xd2, 0x8b, 0xd3, 0x82, 0xf4, 0xf2, 0xb4, 0x20, 0xfd, 0xf3,
+	0xb4, 0x20, 0xfd, 0xfb, 0xb4, 0x10, 0xfa, 0xf6, 0xb4, 0x20, 0xfd, 0xea, 0x4d, 0x21, 0xf4, 0xf2,
+	0x4d, 0x21, 0xf4, 0xcd, 0x9b, 0x42, 0xe8, 0x59, 0xbc, 0xd9, 0x35, 0xb0, 0x69, 0x37, 0xe2, 0xec,
+	0xff, 0xbd, 0xdb, 0xff, 0x19, 0x00, 0x3e, 0x36, 0x9b, 0xcf, 0x41, 0x1c, 0x00, 0x00,
 }
 
 func (x CountMethod) String() string {
@@ -2528,6 +2668,140 @@ func (this *LabelValues) Equal(that interface{}) bool {
 		if this.Values[i] != that1.Values[i] {
 			return false
 		}
+	}
+	return true
+}
+func (this *SeriesCountsRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*SeriesCountsRequest)
+	if !ok {
+		that2, ok := that.(SeriesCountsRequest)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if len(this.Matchers) != len(that1.Matchers) {
+		return false
+	}
+	for i := range this.Matchers {
+		if !this.Matchers[i].Equal(that1.Matchers[i]) {
+			return false
+		}
+	}
+	if this.StartTimestampMs != that1.StartTimestampMs {
+		return false
+	}
+	if this.EndTimestampMs != that1.EndTimestampMs {
+		return false
+	}
+	if this.StepMs != that1.StepMs {
+		return false
+	}
+	if this.GroupBy != that1.GroupBy {
+		return false
+	}
+	if this.Hashes != that1.Hashes {
+		return false
+	}
+	if this.SketchAbove != that1.SketchAbove {
+		return false
+	}
+	if this.MaxIndexBytes != that1.MaxIndexBytes {
+		return false
+	}
+	return true
+}
+func (this *SeriesCountGroup) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*SeriesCountGroup)
+	if !ok {
+		that2, ok := that.(SeriesCountGroup)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if this.Value != that1.Value {
+		return false
+	}
+	if len(this.Counts) != len(that1.Counts) {
+		return false
+	}
+	for i := range this.Counts {
+		if this.Counts[i] != that1.Counts[i] {
+			return false
+		}
+	}
+	if len(this.Hashes) != len(that1.Hashes) {
+		return false
+	}
+	for i := range this.Hashes {
+		if this.Hashes[i] != that1.Hashes[i] {
+			return false
+		}
+	}
+	if !bytes.Equal(this.Sketch, that1.Sketch) {
+		return false
+	}
+	return true
+}
+func (this *SeriesCountsResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*SeriesCountsResponse)
+	if !ok {
+		that2, ok := that.(SeriesCountsResponse)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if len(this.Groups) != len(that1.Groups) {
+		return false
+	}
+	for i := range this.Groups {
+		if !this.Groups[i].Equal(that1.Groups[i]) {
+			return false
+		}
+	}
+	if this.SeriesWalked != that1.SeriesWalked {
+		return false
+	}
+	if this.SeriesCounted != that1.SeriesCounted {
+		return false
+	}
+	if this.HeadMinTimeMs != that1.HeadMinTimeMs {
+		return false
+	}
+	if this.HeadMaxTimeMs != that1.HeadMaxTimeMs {
+		return false
 	}
 	return true
 }
@@ -2773,15 +3047,6 @@ func (this *SearchFilter) Equal(that interface{}) bool {
 	if this.FuzzThreshold != that1.FuzzThreshold {
 		return false
 	}
-	if this.Expression != that1.Expression {
-		return false
-	}
-	if this.ResumeAfter != that1.ResumeAfter {
-		return false
-	}
-	if this.ScoreAfter != that1.ScoreAfter {
-		return false
-	}
 	return true
 }
 func (this *SearchLabelNamesRequest) Equal(that interface{}) bool {
@@ -2875,36 +3140,6 @@ func (this *SearchLabelValuesRequest) Equal(that interface{}) bool {
 	}
 	return true
 }
-func (this *SearchMetricsMetadataRequest) Equal(that interface{}) bool {
-	if that == nil {
-		return this == nil
-	}
-
-	that1, ok := that.(*SearchMetricsMetadataRequest)
-	if !ok {
-		that2, ok := that.(SearchMetricsMetadataRequest)
-		if ok {
-			that1 = &that2
-		} else {
-			return false
-		}
-	}
-	if that1 == nil {
-		return this == nil
-	} else if this == nil {
-		return false
-	}
-	if !this.Filter.Equal(that1.Filter) {
-		return false
-	}
-	if this.Ordering != that1.Ordering {
-		return false
-	}
-	if this.Limit != that1.Limit {
-		return false
-	}
-	return true
-}
 func (this *SearchResultBatch) Equal(that interface{}) bool {
 	if that == nil {
 		return this == nil
@@ -2939,9 +3174,6 @@ func (this *SearchResultBatch) Equal(that interface{}) bool {
 		if this.Warnings[i] != that1.Warnings[i] {
 			return false
 		}
-	}
-	if this.CursorApplied != that1.CursorApplied {
-		return false
 	}
 	return true
 }
@@ -3644,6 +3876,54 @@ func (this *LabelValues) GoString() string {
 	s = append(s, "}")
 	return strings.Join(s, "")
 }
+func (this *SeriesCountsRequest) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 12)
+	s = append(s, "&client.SeriesCountsRequest{")
+	if this.Matchers != nil {
+		s = append(s, "Matchers: "+fmt.Sprintf("%#v", this.Matchers)+",\n")
+	}
+	s = append(s, "StartTimestampMs: "+fmt.Sprintf("%#v", this.StartTimestampMs)+",\n")
+	s = append(s, "EndTimestampMs: "+fmt.Sprintf("%#v", this.EndTimestampMs)+",\n")
+	s = append(s, "StepMs: "+fmt.Sprintf("%#v", this.StepMs)+",\n")
+	s = append(s, "GroupBy: "+fmt.Sprintf("%#v", this.GroupBy)+",\n")
+	s = append(s, "Hashes: "+fmt.Sprintf("%#v", this.Hashes)+",\n")
+	s = append(s, "SketchAbove: "+fmt.Sprintf("%#v", this.SketchAbove)+",\n")
+	s = append(s, "MaxIndexBytes: "+fmt.Sprintf("%#v", this.MaxIndexBytes)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *SeriesCountGroup) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 8)
+	s = append(s, "&client.SeriesCountGroup{")
+	s = append(s, "Value: "+fmt.Sprintf("%#v", this.Value)+",\n")
+	s = append(s, "Counts: "+fmt.Sprintf("%#v", this.Counts)+",\n")
+	s = append(s, "Hashes: "+fmt.Sprintf("%#v", this.Hashes)+",\n")
+	s = append(s, "Sketch: "+fmt.Sprintf("%#v", this.Sketch)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *SeriesCountsResponse) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 9)
+	s = append(s, "&client.SeriesCountsResponse{")
+	if this.Groups != nil {
+		s = append(s, "Groups: "+fmt.Sprintf("%#v", this.Groups)+",\n")
+	}
+	s = append(s, "SeriesWalked: "+fmt.Sprintf("%#v", this.SeriesWalked)+",\n")
+	s = append(s, "SeriesCounted: "+fmt.Sprintf("%#v", this.SeriesCounted)+",\n")
+	s = append(s, "HeadMinTimeMs: "+fmt.Sprintf("%#v", this.HeadMinTimeMs)+",\n")
+	s = append(s, "HeadMaxTimeMs: "+fmt.Sprintf("%#v", this.HeadMaxTimeMs)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
 func (this *LabelValuesCardinalityRequest) GoString() string {
 	if this == nil {
 		return "nil"
@@ -3739,15 +4019,12 @@ func (this *SearchFilter) GoString() string {
 	if this == nil {
 		return "nil"
 	}
-	s := make([]string, 0, 11)
+	s := make([]string, 0, 8)
 	s = append(s, "&client.SearchFilter{")
 	s = append(s, "Terms: "+fmt.Sprintf("%#v", this.Terms)+",\n")
 	s = append(s, "CaseInsensitive: "+fmt.Sprintf("%#v", this.CaseInsensitive)+",\n")
 	s = append(s, "FuzzAlg: "+fmt.Sprintf("%#v", this.FuzzAlg)+",\n")
 	s = append(s, "FuzzThreshold: "+fmt.Sprintf("%#v", this.FuzzThreshold)+",\n")
-	s = append(s, "Expression: "+fmt.Sprintf("%#v", this.Expression)+",\n")
-	s = append(s, "ResumeAfter: "+fmt.Sprintf("%#v", this.ResumeAfter)+",\n")
-	s = append(s, "ScoreAfter: "+fmt.Sprintf("%#v", this.ScoreAfter)+",\n")
 	s = append(s, "}")
 	return strings.Join(s, "")
 }
@@ -3790,25 +4067,11 @@ func (this *SearchLabelValuesRequest) GoString() string {
 	s = append(s, "}")
 	return strings.Join(s, "")
 }
-func (this *SearchMetricsMetadataRequest) GoString() string {
-	if this == nil {
-		return "nil"
-	}
-	s := make([]string, 0, 7)
-	s = append(s, "&client.SearchMetricsMetadataRequest{")
-	if this.Filter != nil {
-		s = append(s, "Filter: "+fmt.Sprintf("%#v", this.Filter)+",\n")
-	}
-	s = append(s, "Ordering: "+fmt.Sprintf("%#v", this.Ordering)+",\n")
-	s = append(s, "Limit: "+fmt.Sprintf("%#v", this.Limit)+",\n")
-	s = append(s, "}")
-	return strings.Join(s, "")
-}
 func (this *SearchResultBatch) GoString() string {
 	if this == nil {
 		return "nil"
 	}
-	s := make([]string, 0, 7)
+	s := make([]string, 0, 6)
 	s = append(s, "&client.SearchResultBatch{")
 	if this.Results != nil {
 		vs := make([]SearchResultBatch_Result, len(this.Results))
@@ -3818,7 +4081,6 @@ func (this *SearchResultBatch) GoString() string {
 		s = append(s, "Results: "+fmt.Sprintf("%#v", vs)+",\n")
 	}
 	s = append(s, "Warnings: "+fmt.Sprintf("%#v", this.Warnings)+",\n")
-	s = append(s, "CursorApplied: "+fmt.Sprintf("%#v", this.CursorApplied)+",\n")
 	s = append(s, "}")
 	return strings.Join(s, "")
 }
@@ -4123,8 +4385,6 @@ const _ = grpc.SupportPackageIsVersion4
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://godoc.org/google.golang.org/grpc#ClientConn.NewStream.
 type IngesterClient interface {
-	// SampleQueryCost returns bounded sample-density and point-size measurements.
-	SampleQueryCost(ctx context.Context, in *cost.SamplingRequest, opts ...grpc.CallOption) (*cost.SamplingResponse, error)
 	Push(ctx context.Context, in *mimirpb.WriteRequest, opts ...grpc.CallOption) (*mimirpb.WriteResponse, error)
 	QueryStream(ctx context.Context, in *QueryRequest, opts ...grpc.CallOption) (Ingester_QueryStreamClient, error)
 	QueryExemplars(ctx context.Context, in *ExemplarQueryRequest, opts ...grpc.CallOption) (*ExemplarQueryResponse, error)
@@ -4141,15 +4401,14 @@ type IngesterClient interface {
 	// that match the matchers.
 	// The listing order of the labels is not guaranteed.
 	LabelValuesCardinality(ctx context.Context, in *LabelValuesCardinalityRequest, opts ...grpc.CallOption) (Ingester_LabelValuesCardinalityClient, error)
+	// SeriesCounts counts the head's series that match the matchers and have a chunk in the window, grouped by one
+	// label, from the series' chunk metas without reading samples. Experimental.
+	SeriesCounts(ctx context.Context, in *SeriesCountsRequest, opts ...grpc.CallOption) (*SeriesCountsResponse, error)
 	ActiveSeries(ctx context.Context, in *ActiveSeriesRequest, opts ...grpc.CallOption) (Ingester_ActiveSeriesClient, error)
 	// SearchLabelNames streams label names matching the search filter.
 	SearchLabelNames(ctx context.Context, in *SearchLabelNamesRequest, opts ...grpc.CallOption) (Ingester_SearchLabelNamesClient, error)
 	// SearchLabelValues streams label values for the given label name matching the search filter.
 	SearchLabelValues(ctx context.Context, in *SearchLabelValuesRequest, opts ...grpc.CallOption) (Ingester_SearchLabelValuesClient, error)
-	// SearchMetricsMetadata streams the names of metrics whose name and HELP
-	// text match the search filter. It has no time range and no label matchers,
-	// because the ingester keys metric metadata by metric name only.
-	SearchMetricsMetadata(ctx context.Context, in *SearchMetricsMetadataRequest, opts ...grpc.CallOption) (Ingester_SearchMetricsMetadataClient, error)
 }
 
 type ingesterClient struct {
@@ -4158,15 +4417,6 @@ type ingesterClient struct {
 
 func NewIngesterClient(cc *grpc.ClientConn) IngesterClient {
 	return &ingesterClient{cc}
-}
-
-func (c *ingesterClient) SampleQueryCost(ctx context.Context, in *cost.SamplingRequest, opts ...grpc.CallOption) (*cost.SamplingResponse, error) {
-	out := new(cost.SamplingResponse)
-	err := c.cc.Invoke(ctx, "/cortex.Ingester/SampleQueryCost", in, out, opts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 func (c *ingesterClient) Push(ctx context.Context, in *mimirpb.WriteRequest, opts ...grpc.CallOption) (*mimirpb.WriteResponse, error) {
@@ -4337,6 +4587,15 @@ func (x *ingesterLabelValuesCardinalityClient) Recv() (*LabelValuesCardinalityRe
 	return m, nil
 }
 
+func (c *ingesterClient) SeriesCounts(ctx context.Context, in *SeriesCountsRequest, opts ...grpc.CallOption) (*SeriesCountsResponse, error) {
+	out := new(SeriesCountsResponse)
+	err := c.cc.Invoke(ctx, "/cortex.Ingester/SeriesCounts", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *ingesterClient) ActiveSeries(ctx context.Context, in *ActiveSeriesRequest, opts ...grpc.CallOption) (Ingester_ActiveSeriesClient, error) {
 	stream, err := c.cc.NewStream(ctx, &_Ingester_serviceDesc.Streams[3], "/cortex.Ingester/ActiveSeries", opts...)
 	if err != nil {
@@ -4433,42 +4692,8 @@ func (x *ingesterSearchLabelValuesClient) Recv() (*SearchResultBatch, error) {
 	return m, nil
 }
 
-func (c *ingesterClient) SearchMetricsMetadata(ctx context.Context, in *SearchMetricsMetadataRequest, opts ...grpc.CallOption) (Ingester_SearchMetricsMetadataClient, error) {
-	stream, err := c.cc.NewStream(ctx, &_Ingester_serviceDesc.Streams[6], "/cortex.Ingester/SearchMetricsMetadata", opts...)
-	if err != nil {
-		return nil, err
-	}
-	x := &ingesterSearchMetricsMetadataClient{stream}
-	if err := x.ClientStream.SendMsg(in); err != nil {
-		return nil, err
-	}
-	if err := x.ClientStream.CloseSend(); err != nil {
-		return nil, err
-	}
-	return x, nil
-}
-
-type Ingester_SearchMetricsMetadataClient interface {
-	Recv() (*SearchResultBatch, error)
-	grpc.ClientStream
-}
-
-type ingesterSearchMetricsMetadataClient struct {
-	grpc.ClientStream
-}
-
-func (x *ingesterSearchMetricsMetadataClient) Recv() (*SearchResultBatch, error) {
-	m := new(SearchResultBatch)
-	if err := x.ClientStream.RecvMsg(m); err != nil {
-		return nil, err
-	}
-	return m, nil
-}
-
 // IngesterServer is the server API for Ingester service.
 type IngesterServer interface {
-	// SampleQueryCost returns bounded sample-density and point-size measurements.
-	SampleQueryCost(context.Context, *cost.SamplingRequest) (*cost.SamplingResponse, error)
 	Push(context.Context, *mimirpb.WriteRequest) (*mimirpb.WriteResponse, error)
 	QueryStream(*QueryRequest, Ingester_QueryStreamServer) error
 	QueryExemplars(context.Context, *ExemplarQueryRequest) (*ExemplarQueryResponse, error)
@@ -4485,24 +4710,20 @@ type IngesterServer interface {
 	// that match the matchers.
 	// The listing order of the labels is not guaranteed.
 	LabelValuesCardinality(*LabelValuesCardinalityRequest, Ingester_LabelValuesCardinalityServer) error
+	// SeriesCounts counts the head's series that match the matchers and have a chunk in the window, grouped by one
+	// label, from the series' chunk metas without reading samples. Experimental.
+	SeriesCounts(context.Context, *SeriesCountsRequest) (*SeriesCountsResponse, error)
 	ActiveSeries(*ActiveSeriesRequest, Ingester_ActiveSeriesServer) error
 	// SearchLabelNames streams label names matching the search filter.
 	SearchLabelNames(*SearchLabelNamesRequest, Ingester_SearchLabelNamesServer) error
 	// SearchLabelValues streams label values for the given label name matching the search filter.
 	SearchLabelValues(*SearchLabelValuesRequest, Ingester_SearchLabelValuesServer) error
-	// SearchMetricsMetadata streams the names of metrics whose name and HELP
-	// text match the search filter. It has no time range and no label matchers,
-	// because the ingester keys metric metadata by metric name only.
-	SearchMetricsMetadata(*SearchMetricsMetadataRequest, Ingester_SearchMetricsMetadataServer) error
 }
 
 // UnimplementedIngesterServer can be embedded to have forward compatible implementations.
 type UnimplementedIngesterServer struct {
 }
 
-func (*UnimplementedIngesterServer) SampleQueryCost(ctx context.Context, req *cost.SamplingRequest) (*cost.SamplingResponse, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method SampleQueryCost not implemented")
-}
 func (*UnimplementedIngesterServer) Push(ctx context.Context, req *mimirpb.WriteRequest) (*mimirpb.WriteResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Push not implemented")
 }
@@ -4536,6 +4757,9 @@ func (*UnimplementedIngesterServer) LabelNamesAndValues(req *LabelNamesAndValues
 func (*UnimplementedIngesterServer) LabelValuesCardinality(req *LabelValuesCardinalityRequest, srv Ingester_LabelValuesCardinalityServer) error {
 	return status.Errorf(codes.Unimplemented, "method LabelValuesCardinality not implemented")
 }
+func (*UnimplementedIngesterServer) SeriesCounts(ctx context.Context, req *SeriesCountsRequest) (*SeriesCountsResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SeriesCounts not implemented")
+}
 func (*UnimplementedIngesterServer) ActiveSeries(req *ActiveSeriesRequest, srv Ingester_ActiveSeriesServer) error {
 	return status.Errorf(codes.Unimplemented, "method ActiveSeries not implemented")
 }
@@ -4545,30 +4769,9 @@ func (*UnimplementedIngesterServer) SearchLabelNames(req *SearchLabelNamesReques
 func (*UnimplementedIngesterServer) SearchLabelValues(req *SearchLabelValuesRequest, srv Ingester_SearchLabelValuesServer) error {
 	return status.Errorf(codes.Unimplemented, "method SearchLabelValues not implemented")
 }
-func (*UnimplementedIngesterServer) SearchMetricsMetadata(req *SearchMetricsMetadataRequest, srv Ingester_SearchMetricsMetadataServer) error {
-	return status.Errorf(codes.Unimplemented, "method SearchMetricsMetadata not implemented")
-}
 
 func RegisterIngesterServer(s *grpc.Server, srv IngesterServer) {
 	s.RegisterService(&_Ingester_serviceDesc, srv)
-}
-
-func _Ingester_SampleQueryCost_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(cost.SamplingRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(IngesterServer).SampleQueryCost(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: "/cortex.Ingester/SampleQueryCost",
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(IngesterServer).SampleQueryCost(ctx, req.(*cost.SamplingRequest))
-	}
-	return interceptor(ctx, in, info, handler)
 }
 
 func _Ingester_Push_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -4778,6 +4981,24 @@ func (x *ingesterLabelValuesCardinalityServer) Send(m *LabelValuesCardinalityRes
 	return x.ServerStream.SendMsg(m)
 }
 
+func _Ingester_SeriesCounts_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SeriesCountsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(IngesterServer).SeriesCounts(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/cortex.Ingester/SeriesCounts",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(IngesterServer).SeriesCounts(ctx, req.(*SeriesCountsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Ingester_ActiveSeries_Handler(srv interface{}, stream grpc.ServerStream) error {
 	m := new(ActiveSeriesRequest)
 	if err := stream.RecvMsg(m); err != nil {
@@ -4841,35 +5062,10 @@ func (x *ingesterSearchLabelValuesServer) Send(m *SearchResultBatch) error {
 	return x.ServerStream.SendMsg(m)
 }
 
-func _Ingester_SearchMetricsMetadata_Handler(srv interface{}, stream grpc.ServerStream) error {
-	m := new(SearchMetricsMetadataRequest)
-	if err := stream.RecvMsg(m); err != nil {
-		return err
-	}
-	return srv.(IngesterServer).SearchMetricsMetadata(m, &ingesterSearchMetricsMetadataServer{stream})
-}
-
-type Ingester_SearchMetricsMetadataServer interface {
-	Send(*SearchResultBatch) error
-	grpc.ServerStream
-}
-
-type ingesterSearchMetricsMetadataServer struct {
-	grpc.ServerStream
-}
-
-func (x *ingesterSearchMetricsMetadataServer) Send(m *SearchResultBatch) error {
-	return x.ServerStream.SendMsg(m)
-}
-
 var _Ingester_serviceDesc = grpc.ServiceDesc{
 	ServiceName: "cortex.Ingester",
 	HandlerType: (*IngesterServer)(nil),
 	Methods: []grpc.MethodDesc{
-		{
-			MethodName: "SampleQueryCost",
-			Handler:    _Ingester_SampleQueryCost_Handler,
-		},
 		{
 			MethodName: "Push",
 			Handler:    _Ingester_Push_Handler,
@@ -4902,6 +5098,10 @@ var _Ingester_serviceDesc = grpc.ServiceDesc{
 			MethodName: "MetricsMetadata",
 			Handler:    _Ingester_MetricsMetadata_Handler,
 		},
+		{
+			MethodName: "SeriesCounts",
+			Handler:    _Ingester_SeriesCounts_Handler,
+		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
@@ -4932,11 +5132,6 @@ var _Ingester_serviceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "SearchLabelValues",
 			Handler:       _Ingester_SearchLabelValues_Handler,
-			ServerStreams: true,
-		},
-		{
-			StreamName:    "SearchMetricsMetadata",
-			Handler:       _Ingester_SearchMetricsMetadata_Handler,
 			ServerStreams: true,
 		},
 	},
@@ -5057,6 +5252,216 @@ func (m *LabelValues) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 		i = encodeVarintIngester(dAtA, i, uint64(len(m.LabelName)))
 		i--
 		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *SeriesCountsRequest) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *SeriesCountsRequest) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *SeriesCountsRequest) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.MaxIndexBytes != 0 {
+		i = encodeVarintIngester(dAtA, i, uint64(m.MaxIndexBytes))
+		i--
+		dAtA[i] = 0x40
+	}
+	if m.SketchAbove != 0 {
+		i = encodeVarintIngester(dAtA, i, uint64(m.SketchAbove))
+		i--
+		dAtA[i] = 0x38
+	}
+	if m.Hashes {
+		i--
+		if m.Hashes {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x30
+	}
+	if len(m.GroupBy) > 0 {
+		i -= len(m.GroupBy)
+		copy(dAtA[i:], m.GroupBy)
+		i = encodeVarintIngester(dAtA, i, uint64(len(m.GroupBy)))
+		i--
+		dAtA[i] = 0x2a
+	}
+	if m.StepMs != 0 {
+		i = encodeVarintIngester(dAtA, i, uint64(m.StepMs))
+		i--
+		dAtA[i] = 0x20
+	}
+	if m.EndTimestampMs != 0 {
+		i = encodeVarintIngester(dAtA, i, uint64(m.EndTimestampMs))
+		i--
+		dAtA[i] = 0x18
+	}
+	if m.StartTimestampMs != 0 {
+		i = encodeVarintIngester(dAtA, i, uint64(m.StartTimestampMs))
+		i--
+		dAtA[i] = 0x10
+	}
+	if len(m.Matchers) > 0 {
+		for iNdEx := len(m.Matchers) - 1; iNdEx >= 0; iNdEx-- {
+			{
+				size, err := m.Matchers[iNdEx].MarshalToSizedBuffer(dAtA[:i])
+				if err != nil {
+					return 0, err
+				}
+				i -= size
+				i = encodeVarintIngester(dAtA, i, uint64(size))
+			}
+			i--
+			dAtA[i] = 0xa
+		}
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *SeriesCountGroup) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *SeriesCountGroup) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *SeriesCountGroup) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if len(m.Sketch) > 0 {
+		i -= len(m.Sketch)
+		copy(dAtA[i:], m.Sketch)
+		i = encodeVarintIngester(dAtA, i, uint64(len(m.Sketch)))
+		i--
+		dAtA[i] = 0x22
+	}
+	if len(m.Hashes) > 0 {
+		dAtA2 := make([]byte, len(m.Hashes)*10)
+		var j1 int
+		for _, num := range m.Hashes {
+			for num >= 1<<7 {
+				dAtA2[j1] = uint8(uint64(num)&0x7f | 0x80)
+				num >>= 7
+				j1++
+			}
+			dAtA2[j1] = uint8(num)
+			j1++
+		}
+		i -= j1
+		copy(dAtA[i:], dAtA2[:j1])
+		i = encodeVarintIngester(dAtA, i, uint64(j1))
+		i--
+		dAtA[i] = 0x1a
+	}
+	if len(m.Counts) > 0 {
+		dAtA4 := make([]byte, len(m.Counts)*10)
+		var j3 int
+		for _, num1 := range m.Counts {
+			num := uint64(num1)
+			for num >= 1<<7 {
+				dAtA4[j3] = uint8(uint64(num)&0x7f | 0x80)
+				num >>= 7
+				j3++
+			}
+			dAtA4[j3] = uint8(num)
+			j3++
+		}
+		i -= j3
+		copy(dAtA[i:], dAtA4[:j3])
+		i = encodeVarintIngester(dAtA, i, uint64(j3))
+		i--
+		dAtA[i] = 0x12
+	}
+	if len(m.Value) > 0 {
+		i -= len(m.Value)
+		copy(dAtA[i:], m.Value)
+		i = encodeVarintIngester(dAtA, i, uint64(len(m.Value)))
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *SeriesCountsResponse) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *SeriesCountsResponse) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *SeriesCountsResponse) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.HeadMaxTimeMs != 0 {
+		i = encodeVarintIngester(dAtA, i, uint64(m.HeadMaxTimeMs))
+		i--
+		dAtA[i] = 0x28
+	}
+	if m.HeadMinTimeMs != 0 {
+		i = encodeVarintIngester(dAtA, i, uint64(m.HeadMinTimeMs))
+		i--
+		dAtA[i] = 0x20
+	}
+	if m.SeriesCounted != 0 {
+		i = encodeVarintIngester(dAtA, i, uint64(m.SeriesCounted))
+		i--
+		dAtA[i] = 0x18
+	}
+	if m.SeriesWalked != 0 {
+		i = encodeVarintIngester(dAtA, i, uint64(m.SeriesWalked))
+		i--
+		dAtA[i] = 0x10
+	}
+	if len(m.Groups) > 0 {
+		for iNdEx := len(m.Groups) - 1; iNdEx >= 0; iNdEx-- {
+			{
+				size, err := m.Groups[iNdEx].MarshalToSizedBuffer(dAtA[:i])
+				if err != nil {
+					return 0, err
+				}
+				i -= size
+				i = encodeVarintIngester(dAtA, i, uint64(size))
+			}
+			i--
+			dAtA[i] = 0xa
+		}
 	}
 	return len(dAtA) - i, nil
 }
@@ -5359,26 +5764,6 @@ func (m *SearchFilter) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
-	if m.ScoreAfter != 0 {
-		i -= 8
-		encoding_binary.LittleEndian.PutUint64(dAtA[i:], uint64(math.Float64bits(float64(m.ScoreAfter))))
-		i--
-		dAtA[i] = 0x39
-	}
-	if len(m.ResumeAfter) > 0 {
-		i -= len(m.ResumeAfter)
-		copy(dAtA[i:], m.ResumeAfter)
-		i = encodeVarintIngester(dAtA, i, uint64(len(m.ResumeAfter)))
-		i--
-		dAtA[i] = 0x32
-	}
-	if len(m.Expression) > 0 {
-		i -= len(m.Expression)
-		copy(dAtA[i:], m.Expression)
-		i = encodeVarintIngester(dAtA, i, uint64(len(m.Expression)))
-		i--
-		dAtA[i] = 0x2a
-	}
 	if m.FuzzThreshold != 0 {
 		i = encodeVarintIngester(dAtA, i, uint64(m.FuzzThreshold))
 		i--
@@ -5556,51 +5941,6 @@ func (m *SearchLabelValuesRequest) MarshalToSizedBuffer(dAtA []byte) (int, error
 	return len(dAtA) - i, nil
 }
 
-func (m *SearchMetricsMetadataRequest) Marshal() (dAtA []byte, err error) {
-	size := m.Size()
-	dAtA = make([]byte, size)
-	n, err := m.MarshalToSizedBuffer(dAtA[:size])
-	if err != nil {
-		return nil, err
-	}
-	return dAtA[:n], nil
-}
-
-func (m *SearchMetricsMetadataRequest) MarshalTo(dAtA []byte) (int, error) {
-	size := m.Size()
-	return m.MarshalToSizedBuffer(dAtA[:size])
-}
-
-func (m *SearchMetricsMetadataRequest) MarshalToSizedBuffer(dAtA []byte) (int, error) {
-	i := len(dAtA)
-	_ = i
-	var l int
-	_ = l
-	if m.Limit != 0 {
-		i = encodeVarintIngester(dAtA, i, uint64(m.Limit))
-		i--
-		dAtA[i] = 0x18
-	}
-	if m.Ordering != 0 {
-		i = encodeVarintIngester(dAtA, i, uint64(m.Ordering))
-		i--
-		dAtA[i] = 0x10
-	}
-	if m.Filter != nil {
-		{
-			size, err := m.Filter.MarshalToSizedBuffer(dAtA[:i])
-			if err != nil {
-				return 0, err
-			}
-			i -= size
-			i = encodeVarintIngester(dAtA, i, uint64(size))
-		}
-		i--
-		dAtA[i] = 0xa
-	}
-	return len(dAtA) - i, nil
-}
-
 func (m *SearchResultBatch) Marshal() (dAtA []byte, err error) {
 	size := m.Size()
 	dAtA = make([]byte, size)
@@ -5621,16 +5961,6 @@ func (m *SearchResultBatch) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
-	if m.CursorApplied {
-		i--
-		if m.CursorApplied {
-			dAtA[i] = 1
-		} else {
-			dAtA[i] = 0
-		}
-		i--
-		dAtA[i] = 0x18
-	}
 	if len(m.Warnings) > 0 {
 		for iNdEx := len(m.Warnings) - 1; iNdEx >= 0; iNdEx-- {
 			i -= len(m.Warnings[iNdEx])
@@ -6395,20 +6725,20 @@ func (m *ActiveSeriesResponse) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	var l int
 	_ = l
 	if len(m.BucketCount) > 0 {
-		dAtA8 := make([]byte, len(m.BucketCount)*10)
-		var j7 int
+		dAtA11 := make([]byte, len(m.BucketCount)*10)
+		var j10 int
 		for _, num := range m.BucketCount {
 			for num >= 1<<7 {
-				dAtA8[j7] = uint8(uint64(num)&0x7f | 0x80)
+				dAtA11[j10] = uint8(uint64(num)&0x7f | 0x80)
 				num >>= 7
-				j7++
+				j10++
 			}
-			dAtA8[j7] = uint8(num)
-			j7++
+			dAtA11[j10] = uint8(num)
+			j10++
 		}
-		i -= j7
-		copy(dAtA[i:], dAtA8[:j7])
-		i = encodeVarintIngester(dAtA, i, uint64(j7))
+		i -= j10
+		copy(dAtA[i:], dAtA11[:j10])
+		i = encodeVarintIngester(dAtA, i, uint64(j10))
 		i--
 		dAtA[i] = 0x12
 	}
@@ -6619,6 +6949,101 @@ func (m *LabelValues) Size() (n int) {
 	return n
 }
 
+func (m *SeriesCountsRequest) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if len(m.Matchers) > 0 {
+		for _, e := range m.Matchers {
+			l = e.Size()
+			n += 1 + l + sovIngester(uint64(l))
+		}
+	}
+	if m.StartTimestampMs != 0 {
+		n += 1 + sovIngester(uint64(m.StartTimestampMs))
+	}
+	if m.EndTimestampMs != 0 {
+		n += 1 + sovIngester(uint64(m.EndTimestampMs))
+	}
+	if m.StepMs != 0 {
+		n += 1 + sovIngester(uint64(m.StepMs))
+	}
+	l = len(m.GroupBy)
+	if l > 0 {
+		n += 1 + l + sovIngester(uint64(l))
+	}
+	if m.Hashes {
+		n += 2
+	}
+	if m.SketchAbove != 0 {
+		n += 1 + sovIngester(uint64(m.SketchAbove))
+	}
+	if m.MaxIndexBytes != 0 {
+		n += 1 + sovIngester(uint64(m.MaxIndexBytes))
+	}
+	return n
+}
+
+func (m *SeriesCountGroup) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	l = len(m.Value)
+	if l > 0 {
+		n += 1 + l + sovIngester(uint64(l))
+	}
+	if len(m.Counts) > 0 {
+		l = 0
+		for _, e := range m.Counts {
+			l += sovIngester(uint64(e))
+		}
+		n += 1 + sovIngester(uint64(l)) + l
+	}
+	if len(m.Hashes) > 0 {
+		l = 0
+		for _, e := range m.Hashes {
+			l += sovIngester(uint64(e))
+		}
+		n += 1 + sovIngester(uint64(l)) + l
+	}
+	l = len(m.Sketch)
+	if l > 0 {
+		n += 1 + l + sovIngester(uint64(l))
+	}
+	return n
+}
+
+func (m *SeriesCountsResponse) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if len(m.Groups) > 0 {
+		for _, e := range m.Groups {
+			l = e.Size()
+			n += 1 + l + sovIngester(uint64(l))
+		}
+	}
+	if m.SeriesWalked != 0 {
+		n += 1 + sovIngester(uint64(m.SeriesWalked))
+	}
+	if m.SeriesCounted != 0 {
+		n += 1 + sovIngester(uint64(m.SeriesCounted))
+	}
+	if m.HeadMinTimeMs != 0 {
+		n += 1 + sovIngester(uint64(m.HeadMinTimeMs))
+	}
+	if m.HeadMaxTimeMs != 0 {
+		n += 1 + sovIngester(uint64(m.HeadMaxTimeMs))
+	}
+	return n
+}
+
 func (m *LabelValuesCardinalityRequest) Size() (n int) {
 	if m == nil {
 		return 0
@@ -6763,17 +7188,6 @@ func (m *SearchFilter) Size() (n int) {
 	if m.FuzzThreshold != 0 {
 		n += 1 + sovIngester(uint64(m.FuzzThreshold))
 	}
-	l = len(m.Expression)
-	if l > 0 {
-		n += 1 + l + sovIngester(uint64(l))
-	}
-	l = len(m.ResumeAfter)
-	if l > 0 {
-		n += 1 + l + sovIngester(uint64(l))
-	}
-	if m.ScoreAfter != 0 {
-		n += 9
-	}
 	return n
 }
 
@@ -6843,25 +7257,6 @@ func (m *SearchLabelValuesRequest) Size() (n int) {
 	return n
 }
 
-func (m *SearchMetricsMetadataRequest) Size() (n int) {
-	if m == nil {
-		return 0
-	}
-	var l int
-	_ = l
-	if m.Filter != nil {
-		l = m.Filter.Size()
-		n += 1 + l + sovIngester(uint64(l))
-	}
-	if m.Ordering != 0 {
-		n += 1 + sovIngester(uint64(m.Ordering))
-	}
-	if m.Limit != 0 {
-		n += 1 + sovIngester(uint64(m.Limit))
-	}
-	return n
-}
-
 func (m *SearchResultBatch) Size() (n int) {
 	if m == nil {
 		return 0
@@ -6879,9 +7274,6 @@ func (m *SearchResultBatch) Size() (n int) {
 			l = len(s)
 			n += 1 + l + sovIngester(uint64(l))
 		}
-	}
-	if m.CursorApplied {
-		n += 2
 	}
 	return n
 }
@@ -7324,6 +7716,60 @@ func (this *LabelValues) String() string {
 	}, "")
 	return s
 }
+func (this *SeriesCountsRequest) String() string {
+	if this == nil {
+		return "nil"
+	}
+	repeatedStringForMatchers := "[]*LabelMatcher{"
+	for _, f := range this.Matchers {
+		repeatedStringForMatchers += strings.Replace(f.String(), "LabelMatcher", "LabelMatcher", 1) + ","
+	}
+	repeatedStringForMatchers += "}"
+	s := strings.Join([]string{`&SeriesCountsRequest{`,
+		`Matchers:` + repeatedStringForMatchers + `,`,
+		`StartTimestampMs:` + fmt.Sprintf("%v", this.StartTimestampMs) + `,`,
+		`EndTimestampMs:` + fmt.Sprintf("%v", this.EndTimestampMs) + `,`,
+		`StepMs:` + fmt.Sprintf("%v", this.StepMs) + `,`,
+		`GroupBy:` + fmt.Sprintf("%v", this.GroupBy) + `,`,
+		`Hashes:` + fmt.Sprintf("%v", this.Hashes) + `,`,
+		`SketchAbove:` + fmt.Sprintf("%v", this.SketchAbove) + `,`,
+		`MaxIndexBytes:` + fmt.Sprintf("%v", this.MaxIndexBytes) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *SeriesCountGroup) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&SeriesCountGroup{`,
+		`Value:` + fmt.Sprintf("%v", this.Value) + `,`,
+		`Counts:` + fmt.Sprintf("%v", this.Counts) + `,`,
+		`Hashes:` + fmt.Sprintf("%v", this.Hashes) + `,`,
+		`Sketch:` + fmt.Sprintf("%v", this.Sketch) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *SeriesCountsResponse) String() string {
+	if this == nil {
+		return "nil"
+	}
+	repeatedStringForGroups := "[]*SeriesCountGroup{"
+	for _, f := range this.Groups {
+		repeatedStringForGroups += strings.Replace(f.String(), "SeriesCountGroup", "SeriesCountGroup", 1) + ","
+	}
+	repeatedStringForGroups += "}"
+	s := strings.Join([]string{`&SeriesCountsResponse{`,
+		`Groups:` + repeatedStringForGroups + `,`,
+		`SeriesWalked:` + fmt.Sprintf("%v", this.SeriesWalked) + `,`,
+		`SeriesCounted:` + fmt.Sprintf("%v", this.SeriesCounted) + `,`,
+		`HeadMinTimeMs:` + fmt.Sprintf("%v", this.HeadMinTimeMs) + `,`,
+		`HeadMaxTimeMs:` + fmt.Sprintf("%v", this.HeadMaxTimeMs) + `,`,
+		`}`,
+	}, "")
+	return s
+}
 func (this *LabelValuesCardinalityRequest) String() string {
 	if this == nil {
 		return "nil"
@@ -7437,9 +7883,6 @@ func (this *SearchFilter) String() string {
 		`CaseInsensitive:` + fmt.Sprintf("%v", this.CaseInsensitive) + `,`,
 		`FuzzAlg:` + fmt.Sprintf("%v", this.FuzzAlg) + `,`,
 		`FuzzThreshold:` + fmt.Sprintf("%v", this.FuzzThreshold) + `,`,
-		`Expression:` + fmt.Sprintf("%v", this.Expression) + `,`,
-		`ResumeAfter:` + fmt.Sprintf("%v", this.ResumeAfter) + `,`,
-		`ScoreAfter:` + fmt.Sprintf("%v", this.ScoreAfter) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -7485,18 +7928,6 @@ func (this *SearchLabelValuesRequest) String() string {
 	}, "")
 	return s
 }
-func (this *SearchMetricsMetadataRequest) String() string {
-	if this == nil {
-		return "nil"
-	}
-	s := strings.Join([]string{`&SearchMetricsMetadataRequest{`,
-		`Filter:` + strings.Replace(this.Filter.String(), "SearchFilter", "SearchFilter", 1) + `,`,
-		`Ordering:` + fmt.Sprintf("%v", this.Ordering) + `,`,
-		`Limit:` + fmt.Sprintf("%v", this.Limit) + `,`,
-		`}`,
-	}, "")
-	return s
-}
 func (this *SearchResultBatch) String() string {
 	if this == nil {
 		return "nil"
@@ -7509,7 +7940,6 @@ func (this *SearchResultBatch) String() string {
 	s := strings.Join([]string{`&SearchResultBatch{`,
 		`Results:` + repeatedStringForResults + `,`,
 		`Warnings:` + fmt.Sprintf("%v", this.Warnings) + `,`,
-		`CursorApplied:` + fmt.Sprintf("%v", this.CursorApplied) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -8090,6 +8520,665 @@ func (m *LabelValues) Unmarshal(dAtA []byte) error {
 			}
 			m.Values = append(m.Values, string(dAtA[iNdEx:postIndex]))
 			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipIngester(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthIngester
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *SeriesCountsRequest) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowIngester
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: SeriesCountsRequest: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: SeriesCountsRequest: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Matchers", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowIngester
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthIngester
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthIngester
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Matchers = append(m.Matchers, &LabelMatcher{})
+			if err := m.Matchers[len(m.Matchers)-1].Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field StartTimestampMs", wireType)
+			}
+			m.StartTimestampMs = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowIngester
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.StartTimestampMs |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 3:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field EndTimestampMs", wireType)
+			}
+			m.EndTimestampMs = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowIngester
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.EndTimestampMs |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field StepMs", wireType)
+			}
+			m.StepMs = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowIngester
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.StepMs |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 5:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field GroupBy", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowIngester
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthIngester
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthIngester
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.GroupBy = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 6:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Hashes", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowIngester
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.Hashes = bool(v != 0)
+		case 7:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SketchAbove", wireType)
+			}
+			m.SketchAbove = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowIngester
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.SketchAbove |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 8:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field MaxIndexBytes", wireType)
+			}
+			m.MaxIndexBytes = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowIngester
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.MaxIndexBytes |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		default:
+			iNdEx = preIndex
+			skippy, err := skipIngester(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthIngester
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *SeriesCountGroup) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowIngester
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: SeriesCountGroup: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: SeriesCountGroup: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Value", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowIngester
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthIngester
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthIngester
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Value = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 2:
+			if wireType == 0 {
+				var v int64
+				for shift := uint(0); ; shift += 7 {
+					if shift >= 64 {
+						return ErrIntOverflowIngester
+					}
+					if iNdEx >= l {
+						return io.ErrUnexpectedEOF
+					}
+					b := dAtA[iNdEx]
+					iNdEx++
+					v |= int64(b&0x7F) << shift
+					if b < 0x80 {
+						break
+					}
+				}
+				m.Counts = append(m.Counts, v)
+			} else if wireType == 2 {
+				var packedLen int
+				for shift := uint(0); ; shift += 7 {
+					if shift >= 64 {
+						return ErrIntOverflowIngester
+					}
+					if iNdEx >= l {
+						return io.ErrUnexpectedEOF
+					}
+					b := dAtA[iNdEx]
+					iNdEx++
+					packedLen |= int(b&0x7F) << shift
+					if b < 0x80 {
+						break
+					}
+				}
+				if packedLen < 0 {
+					return ErrInvalidLengthIngester
+				}
+				postIndex := iNdEx + packedLen
+				if postIndex < 0 {
+					return ErrInvalidLengthIngester
+				}
+				if postIndex > l {
+					return io.ErrUnexpectedEOF
+				}
+				var elementCount int
+				var count int
+				for _, integer := range dAtA[iNdEx:postIndex] {
+					if integer < 128 {
+						count++
+					}
+				}
+				elementCount = count
+				if elementCount != 0 && len(m.Counts) == 0 {
+					m.Counts = make([]int64, 0, elementCount)
+				}
+				for iNdEx < postIndex {
+					var v int64
+					for shift := uint(0); ; shift += 7 {
+						if shift >= 64 {
+							return ErrIntOverflowIngester
+						}
+						if iNdEx >= l {
+							return io.ErrUnexpectedEOF
+						}
+						b := dAtA[iNdEx]
+						iNdEx++
+						v |= int64(b&0x7F) << shift
+						if b < 0x80 {
+							break
+						}
+					}
+					m.Counts = append(m.Counts, v)
+				}
+			} else {
+				return fmt.Errorf("proto: wrong wireType = %d for field Counts", wireType)
+			}
+		case 3:
+			if wireType == 0 {
+				var v uint64
+				for shift := uint(0); ; shift += 7 {
+					if shift >= 64 {
+						return ErrIntOverflowIngester
+					}
+					if iNdEx >= l {
+						return io.ErrUnexpectedEOF
+					}
+					b := dAtA[iNdEx]
+					iNdEx++
+					v |= uint64(b&0x7F) << shift
+					if b < 0x80 {
+						break
+					}
+				}
+				m.Hashes = append(m.Hashes, v)
+			} else if wireType == 2 {
+				var packedLen int
+				for shift := uint(0); ; shift += 7 {
+					if shift >= 64 {
+						return ErrIntOverflowIngester
+					}
+					if iNdEx >= l {
+						return io.ErrUnexpectedEOF
+					}
+					b := dAtA[iNdEx]
+					iNdEx++
+					packedLen |= int(b&0x7F) << shift
+					if b < 0x80 {
+						break
+					}
+				}
+				if packedLen < 0 {
+					return ErrInvalidLengthIngester
+				}
+				postIndex := iNdEx + packedLen
+				if postIndex < 0 {
+					return ErrInvalidLengthIngester
+				}
+				if postIndex > l {
+					return io.ErrUnexpectedEOF
+				}
+				var elementCount int
+				var count int
+				for _, integer := range dAtA[iNdEx:postIndex] {
+					if integer < 128 {
+						count++
+					}
+				}
+				elementCount = count
+				if elementCount != 0 && len(m.Hashes) == 0 {
+					m.Hashes = make([]uint64, 0, elementCount)
+				}
+				for iNdEx < postIndex {
+					var v uint64
+					for shift := uint(0); ; shift += 7 {
+						if shift >= 64 {
+							return ErrIntOverflowIngester
+						}
+						if iNdEx >= l {
+							return io.ErrUnexpectedEOF
+						}
+						b := dAtA[iNdEx]
+						iNdEx++
+						v |= uint64(b&0x7F) << shift
+						if b < 0x80 {
+							break
+						}
+					}
+					m.Hashes = append(m.Hashes, v)
+				}
+			} else {
+				return fmt.Errorf("proto: wrong wireType = %d for field Hashes", wireType)
+			}
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Sketch", wireType)
+			}
+			var byteLen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowIngester
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				byteLen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if byteLen < 0 {
+				return ErrInvalidLengthIngester
+			}
+			postIndex := iNdEx + byteLen
+			if postIndex < 0 {
+				return ErrInvalidLengthIngester
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Sketch = append(m.Sketch[:0], dAtA[iNdEx:postIndex]...)
+			if m.Sketch == nil {
+				m.Sketch = []byte{}
+			}
+			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipIngester(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthIngester
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *SeriesCountsResponse) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowIngester
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: SeriesCountsResponse: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: SeriesCountsResponse: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Groups", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowIngester
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthIngester
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthIngester
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Groups = append(m.Groups, &SeriesCountGroup{})
+			if err := m.Groups[len(m.Groups)-1].Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SeriesWalked", wireType)
+			}
+			m.SeriesWalked = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowIngester
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.SeriesWalked |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 3:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SeriesCounted", wireType)
+			}
+			m.SeriesCounted = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowIngester
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.SeriesCounted |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field HeadMinTimeMs", wireType)
+			}
+			m.HeadMinTimeMs = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowIngester
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.HeadMinTimeMs |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 5:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field HeadMaxTimeMs", wireType)
+			}
+			m.HeadMaxTimeMs = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowIngester
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.HeadMaxTimeMs |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := skipIngester(dAtA[iNdEx:])
@@ -9010,81 +10099,6 @@ func (m *SearchFilter) Unmarshal(dAtA []byte) error {
 					break
 				}
 			}
-		case 5:
-			if wireType != 2 {
-				return fmt.Errorf("proto: wrong wireType = %d for field Expression", wireType)
-			}
-			var stringLen uint64
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowIngester
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				stringLen |= uint64(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-			intStringLen := int(stringLen)
-			if intStringLen < 0 {
-				return ErrInvalidLengthIngester
-			}
-			postIndex := iNdEx + intStringLen
-			if postIndex < 0 {
-				return ErrInvalidLengthIngester
-			}
-			if postIndex > l {
-				return io.ErrUnexpectedEOF
-			}
-			m.Expression = string(dAtA[iNdEx:postIndex])
-			iNdEx = postIndex
-		case 6:
-			if wireType != 2 {
-				return fmt.Errorf("proto: wrong wireType = %d for field ResumeAfter", wireType)
-			}
-			var stringLen uint64
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowIngester
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				stringLen |= uint64(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-			intStringLen := int(stringLen)
-			if intStringLen < 0 {
-				return ErrInvalidLengthIngester
-			}
-			postIndex := iNdEx + intStringLen
-			if postIndex < 0 {
-				return ErrInvalidLengthIngester
-			}
-			if postIndex > l {
-				return io.ErrUnexpectedEOF
-			}
-			m.ResumeAfter = string(dAtA[iNdEx:postIndex])
-			iNdEx = postIndex
-		case 7:
-			if wireType != 1 {
-				return fmt.Errorf("proto: wrong wireType = %d for field ScoreAfter", wireType)
-			}
-			var v uint64
-			if (iNdEx + 8) > l {
-				return io.ErrUnexpectedEOF
-			}
-			v = uint64(encoding_binary.LittleEndian.Uint64(dAtA[iNdEx:]))
-			iNdEx += 8
-			m.ScoreAfter = float64(math.Float64frombits(v))
 		default:
 			iNdEx = preIndex
 			skippy, err := skipIngester(dAtA[iNdEx:])
@@ -9530,130 +10544,6 @@ func (m *SearchLabelValuesRequest) Unmarshal(dAtA []byte) error {
 	}
 	return nil
 }
-func (m *SearchMetricsMetadataRequest) Unmarshal(dAtA []byte) error {
-	l := len(dAtA)
-	iNdEx := 0
-	for iNdEx < l {
-		preIndex := iNdEx
-		var wire uint64
-		for shift := uint(0); ; shift += 7 {
-			if shift >= 64 {
-				return ErrIntOverflowIngester
-			}
-			if iNdEx >= l {
-				return io.ErrUnexpectedEOF
-			}
-			b := dAtA[iNdEx]
-			iNdEx++
-			wire |= uint64(b&0x7F) << shift
-			if b < 0x80 {
-				break
-			}
-		}
-		fieldNum := int32(wire >> 3)
-		wireType := int(wire & 0x7)
-		if wireType == 4 {
-			return fmt.Errorf("proto: SearchMetricsMetadataRequest: wiretype end group for non-group")
-		}
-		if fieldNum <= 0 {
-			return fmt.Errorf("proto: SearchMetricsMetadataRequest: illegal tag %d (wire type %d)", fieldNum, wire)
-		}
-		switch fieldNum {
-		case 1:
-			if wireType != 2 {
-				return fmt.Errorf("proto: wrong wireType = %d for field Filter", wireType)
-			}
-			var msglen int
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowIngester
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				msglen |= int(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-			if msglen < 0 {
-				return ErrInvalidLengthIngester
-			}
-			postIndex := iNdEx + msglen
-			if postIndex < 0 {
-				return ErrInvalidLengthIngester
-			}
-			if postIndex > l {
-				return io.ErrUnexpectedEOF
-			}
-			if m.Filter == nil {
-				m.Filter = &SearchFilter{}
-			}
-			if err := m.Filter.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
-				return err
-			}
-			iNdEx = postIndex
-		case 2:
-			if wireType != 0 {
-				return fmt.Errorf("proto: wrong wireType = %d for field Ordering", wireType)
-			}
-			m.Ordering = 0
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowIngester
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				m.Ordering |= SearchOrdering(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-		case 3:
-			if wireType != 0 {
-				return fmt.Errorf("proto: wrong wireType = %d for field Limit", wireType)
-			}
-			m.Limit = 0
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowIngester
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				m.Limit |= int64(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-		default:
-			iNdEx = preIndex
-			skippy, err := skipIngester(dAtA[iNdEx:])
-			if err != nil {
-				return err
-			}
-			if (skippy < 0) || (iNdEx+skippy) < 0 {
-				return ErrInvalidLengthIngester
-			}
-			if (iNdEx + skippy) > l {
-				return io.ErrUnexpectedEOF
-			}
-			iNdEx += skippy
-		}
-	}
-
-	if iNdEx > l {
-		return io.ErrUnexpectedEOF
-	}
-	return nil
-}
 func (m *SearchResultBatch) Unmarshal(dAtA []byte) error {
 	l := len(dAtA)
 	iNdEx := 0
@@ -9749,26 +10639,6 @@ func (m *SearchResultBatch) Unmarshal(dAtA []byte) error {
 			}
 			m.Warnings = append(m.Warnings, string(dAtA[iNdEx:postIndex]))
 			iNdEx = postIndex
-		case 3:
-			if wireType != 0 {
-				return fmt.Errorf("proto: wrong wireType = %d for field CursorApplied", wireType)
-			}
-			var v int
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowIngester
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				v |= int(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-			m.CursorApplied = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := skipIngester(dAtA[iNdEx:])
