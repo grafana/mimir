@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/grafana/dskit/grpcutil"
 	"github.com/grafana/dskit/httpgrpc"
@@ -15,6 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/grafana/mimir/pkg/api"
+	"github.com/grafana/mimir/pkg/distributor"
 )
 
 type pushReceiver interface {
@@ -33,14 +35,21 @@ type ingesterReceiver interface {
 
 // pushReceiver function must be pure, returning the same value on each call.
 // if getIngester or getDistributor functions are nil, those specific checks are not used.
-func newGrpcInflightMethodLimiter(getIngester func() ingesterReceiver, getDistributor func() pushReceiver) *grpcInflightMethodLimiter {
-	return &grpcInflightMethodLimiter{getIngester: getIngester, getDistributor: getDistributor}
+func newGrpcInflightMethodLimiter(getIngester func() ingesterReceiver, getDistributor func() pushReceiver, otlpGRPCEndpointEnabled bool) *grpcInflightMethodLimiter {
+	l := &grpcInflightMethodLimiter{getIngester: getIngester, getDistributor: getDistributor}
+	l.otlpGRPCEndpointEnabled.Store(otlpGRPCEndpointEnabled)
+	return l
 }
 
 // grpcInflightMethodLimiter implements gRPC TapHandle and gRPC stats.Handler.
 type grpcInflightMethodLimiter struct {
 	getIngester    func() ingesterReceiver
 	getDistributor func() pushReceiver
+	// otlpGRPCEndpointEnabled mirrors whether the OTLP metrics service is registered. Calls to an unregistered
+	// service must not be counted, because no stats.End event is emitted to release them.
+	otlpGRPCEndpointEnabled atomic.Bool
+	// otlpRetryCfg is the retry configuration reported to OTLP clients whose export is rejected early.
+	otlpRetryCfg distributor.RetryConfig
 }
 
 type ctxKey int
@@ -82,6 +91,22 @@ func (g *grpcInflightMethodLimiter) RPCCallStarting(ctx context.Context, methodN
 			return ctx, status.Error(codes.Unavailable, err.Error())
 		}
 		return context.WithValue(ctx, rpcCallCtxKey, rpcCallCtxValue), nil
+	}
+
+	if g.getDistributor != nil && g.otlpGRPCEndpointEnabled.Load() && methodName == distributor.OTLPGRPCExportMethod {
+		dist := g.getDistributor()
+		if dist == nil {
+			return ctx, errNoDistributor
+		}
+
+		// The request size isn't known before the message is read. The distributor checks the decoded size.
+		ctx, err := dist.StartPushRequest(ctx, 0)
+		if err != nil {
+			// Like the errors of the receiver, tell the client when to retry if that's enabled.
+			return ctx, distributor.NewOTLPGRPCError(g.otlpRetryCfg, codes.Unavailable, err.Error())
+		}
+
+		return context.WithValue(ctx, rpcCallCtxKey, rpcCallDistributorPush), nil
 	}
 
 	if g.getDistributor != nil && methodName == httpgrpcHandleMethod {

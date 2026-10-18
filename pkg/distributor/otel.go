@@ -27,7 +27,6 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/pierrec/lz4/v4"
 	"github.com/pkg/errors"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/otlptranslator"
 	"github.com/prometheus/prometheus/config"
@@ -46,7 +45,6 @@ import (
 	"github.com/grafana/mimir/pkg/util"
 	utillog "github.com/grafana/mimir/pkg/util/log"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
-	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 const (
@@ -95,11 +93,8 @@ func OTLPHandler(
 	OTLPPushMiddlewares []OTLPPushMiddleware,
 	push PushFunc,
 	pushMetrics *PushMetrics,
-	reg prometheus.Registerer,
 	logger log.Logger,
 ) http.Handler {
-	discardedDueToOtelParseError := validation.DiscardedSamplesCounter(reg, otelParseError)
-
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		logger := utillog.WithContext(ctx, logger)
@@ -116,7 +111,7 @@ func OTLPHandler(
 		parser := newOTLPParser(
 			allowTranslationHeaders,
 			limits, resourceAttributePromotionConfig, keepIdentifyingOTelResourceAttributesConfig,
-			otlpConverter, pushMetrics, discardedDueToOtelParseError,
+			otlpConverter, pushMetrics,
 			OTLPPushMiddlewares,
 			&schemeOverride,
 		)
@@ -172,33 +167,13 @@ func OTLPHandler(
 			// Translate from Mimir to OTel domain terminology
 			pushErr = newValidationError(otelAttributeValueTooLongError{labelValueTooLongErr})
 		}
-		var (
-			httpCode int
-			grpcCode codes.Code
-			errorMsg string
-		)
-		if st, ok := grpcutil.ErrorToStatus(pushErr); ok {
-			grpcCode = st.Code()
-			errorMsg = st.Message()
-
-			// This code is needed for a correct handling of errors returned by the supplier function.
-			// These errors are usually created by using the httpgrpc package.
-			// However, distributor's write path is complex and has a lot of dependencies, so sometimes it's not.
-			if util.IsHTTPStatusCode(grpcCode) {
-				httpCode = httpRetryableToOTLPRetryable(int(grpcCode))
-			} else {
-				httpCode = http.StatusServiceUnavailable
-			}
-		} else {
-			var isSoft bool
-			grpcCode, httpCode, isSoft = toOtlpGRPCHTTPStatus(pushErr)
-			if isSoft {
-				handlePartialOTLPPush(pushErr, w, r, req, logger)
-				return
-			}
-
-			errorMsg = pushErr.Error()
+		pushError := classifyOTLPPushError(pushErr)
+		if pushError.isSoft {
+			handlePartialOTLPPush(pushErr, int64(otlpConverter.RejectedDataPoints())+otlpConverter.PushRejectedDataPoints(pushErr), w, r, req, logger)
+			return
 		}
+		grpcCode, errorMsg := pushError.grpcCode, pushError.msg
+		httpCode := httpRetryableToOTLPRetryable(pushError.httpCode)
 		if httpCode != 202 {
 			// This error message is consistent with error message in Prometheus remote-write handler, and ingester's ingest-storage pushToStorage method.
 			msgs := []interface{}{"msg", "detected an error while ingesting OTLP metrics request (the request may have been partially ingested)", "httpCode", httpCode, "err", pushErr}
@@ -214,19 +189,7 @@ func OTLPHandler(
 	})
 }
 
-func handlePartialOTLPPush(pushErr error, w http.ResponseWriter, r *http.Request, req *Request, logger log.Logger) {
-	var rejectedDataPoints int64
-	var ingPushErr ingesterPushError
-	var asErr activeSeriesLimitedError
-	var vErr validationError
-	if errors.As(pushErr, &ingPushErr) {
-		rejectedDataPoints = ingPushErr.rejectedSamples
-	} else if errors.As(pushErr, &asErr) {
-		rejectedDataPoints = asErr.rejectedSamples
-	} else if errors.As(pushErr, &vErr) {
-		rejectedDataPoints = vErr.rejectedSamples
-	}
-
+func handlePartialOTLPPush(pushErr error, rejectedDataPoints int64, w http.ResponseWriter, r *http.Request, req *Request, logger log.Logger) {
 	expResp := colmetricpb.ExportMetricsServiceResponse{
 		PartialSuccess: &colmetricpb.ExportMetricsPartialSuccess{
 			RejectedDataPoints: rejectedDataPoints,
@@ -235,6 +198,20 @@ func handlePartialOTLPPush(pushErr error, w http.ResponseWriter, r *http.Request
 	}
 	addSuccessHeaders(w, req.artificialDelay)
 	writeOTLPResponse(r, w, http.StatusOK, &expResp, logger)
+}
+
+// scaledDataPoints returns the number of source data points which are rejected when rejectedSamples out of the
+// totalSamples samples and histograms of a group of series are. dataPoints is the number of source data points of
+// that group. It is exact when every sample is a data point (dataPoints == totalSamples) or none is, and an
+// estimate otherwise, which never exceeds dataPoints and which counts at least one data point for any rejection.
+func scaledDataPoints(rejectedSamples, totalSamples, dataPoints int) int {
+	switch {
+	case rejectedSamples <= 0 || totalSamples <= 0 || dataPoints <= 0:
+		return 0
+	case rejectedSamples >= totalSamples:
+		return dataPoints
+	}
+	return (rejectedSamples*dataPoints + totalSamples - 1) / totalSamples
 }
 
 // inspectOTLPResourceMetrics observes ResourceMetrics/ScopeMetrics/Metrics
@@ -271,16 +248,13 @@ func newOTLPParser(
 	keepIdentifyingOTelResourceAttributesConfig KeepIdentifyingOTelResourceAttributesConfig,
 	otlpConverter *otlpMimirConverter,
 	pushMetrics *PushMetrics,
-	discardedDueToOtelParseError *prometheus.CounterVec,
 	OTLPPushMiddlewares []OTLPPushMiddleware,
 	schemeOverride **model.ValidationScheme,
 ) parserFunc {
-	if resourceAttributePromotionConfig == nil {
-		resourceAttributePromotionConfig = limits
-	}
-	if keepIdentifyingOTelResourceAttributesConfig == nil {
-		keepIdentifyingOTelResourceAttributesConfig = limits
-	}
+	convert := newOTLPConvertFunc(
+		allowTranslationHeaders, limits, resourceAttributePromotionConfig, keepIdentifyingOTelResourceAttributesConfig,
+		otlpConverter, pushMetrics, OTLPPushMiddlewares, schemeOverride,
+	)
 	return func(ctx context.Context, r *http.Request, maxRecvMsgSize int, buffers *util.RequestBuffers, req *mimirpb.PreallocWriteRequest, logger log.Logger) (int, error) {
 		contentType := r.Header.Get("Content-Type")
 		contentEncoding := r.Header.Get("Content-Encoding")
@@ -391,6 +365,48 @@ func newOTLPParser(
 
 		level.Debug(spanLogger).Log("msg", "decoding complete, starting conversion")
 
+		return convert(ctx, otlpReq, otlpConvertParams{
+			contentType:          contentType,
+			contentLength:        r.ContentLength,
+			uncompressedBodySize: uncompressedBodySize,
+			strategyHeader:       r.Header.Get(otlpTranslationStrategyHeader),
+			suffixesHeader:       r.Header.Get(otlpAddSuffixesHeader),
+		}, req, logger, spanLogger)
+	}
+}
+
+// otlpConvertParams holds the transport-specific details of a decoded OTLP request.
+type otlpConvertParams struct {
+	contentType          string
+	contentLength        int64
+	uncompressedBodySize int
+	// strategyHeader and suffixesHeader are the values of the translation headers, if any were sent.
+	strategyHeader string
+	suffixesHeader string
+}
+
+// otlpConvertFunc converts a decoded OTLP request into a Mimir write request. It is shared by the HTTP and gRPC receivers.
+type otlpConvertFunc func(ctx context.Context, otlpReq pmetricotlp.ExportRequest, params otlpConvertParams, req *mimirpb.PreallocWriteRequest, logger log.Logger, spanLogger *spanlogger.SpanLogger) (int, error)
+
+func newOTLPConvertFunc(
+	allowTranslationHeaders bool,
+	limits OTLPHandlerLimits,
+	resourceAttributePromotionConfig OTelResourceAttributePromotionConfig,
+	keepIdentifyingOTelResourceAttributesConfig KeepIdentifyingOTelResourceAttributesConfig,
+	otlpConverter *otlpMimirConverter,
+	pushMetrics *PushMetrics,
+	OTLPPushMiddlewares []OTLPPushMiddleware,
+	schemeOverride **model.ValidationScheme,
+) otlpConvertFunc {
+	if resourceAttributePromotionConfig == nil {
+		resourceAttributePromotionConfig = limits
+	}
+	if keepIdentifyingOTelResourceAttributesConfig == nil {
+		keepIdentifyingOTelResourceAttributesConfig = limits
+	}
+	return func(ctx context.Context, otlpReq pmetricotlp.ExportRequest, params otlpConvertParams, req *mimirpb.PreallocWriteRequest, logger log.Logger, spanLogger *spanlogger.SpanLogger) (int, error) {
+		contentType, uncompressedBodySize := params.contentType, params.uncompressedBodySize
+
 		for _, middleware := range OTLPPushMiddlewares {
 			err := middleware(ctx, &otlpReq)
 			if err != nil {
@@ -413,8 +429,7 @@ func newOTLPParser(
 		limitsKey := tenantMd.WithTenant(tenantID)
 		translationStrategy := limits.OTelTranslationStrategy(limitsKey)
 		if allowTranslationHeaders {
-			strategyHeader := r.Header.Get(otlpTranslationStrategyHeader)
-			suffixesHeader := r.Header.Get(otlpAddSuffixesHeader)
+			strategyHeader, suffixesHeader := params.strategyHeader, params.suffixesHeader
 			if strategyHeader != "" || suffixesHeader != "" {
 				var err error
 				translationStrategy, err = applyTranslationHeaders(strategyHeader, suffixesHeader, limits, limitsKey)
@@ -433,7 +448,7 @@ func newOTLPParser(
 		}
 
 		pushMetrics.IncOTLPRequest(tenantID)
-		pushMetrics.ObserveRequestBodySize(tenantID, "otlp", int64(uncompressedBodySize), r.ContentLength)
+		pushMetrics.ObserveRequestBodySize(tenantID, "otlp", int64(uncompressedBodySize), params.contentLength)
 		pushMetrics.IncOTLPContentType(contentType)
 		if inspectOTLPResourceMetrics(pushMetrics, otlpReq) {
 			pushMetrics.IncOTLPRequestWithJobOrInstanceResourceAttribute(tenantID)
@@ -461,7 +476,7 @@ func newOTLPParser(
 			spanLogger,
 		)
 		if metricsDropped > 0 {
-			discardedDueToOtelParseError.WithLabelValues(tenantID, "").Add(float64(metricsDropped)) // "group" label is empty here as metrics couldn't be parsed
+			pushMetrics.AddOTLPParseErrorDiscardedSamples(tenantID, int(metricsDropped))
 		}
 		if err != nil {
 			convSpan.SetTag("metrics_dropped", metricsDropped)
@@ -548,24 +563,47 @@ func applyTranslationHeaders(strategyHeader, suffixesHeader string, limits OTLPH
 	return strategy, nil
 }
 
-// toOtlpGRPCHTTPStatus is utilized by the OTLP endpoint.
-func toOtlpGRPCHTTPStatus(pushErr error) (codes.Code, int, bool) {
+// otlpPushError is a failed push, classified for the OTLP HTTP and gRPC receivers.
+type otlpPushError struct {
+	// grpcCode is the gRPC code of the error.
+	grpcCode codes.Code
+	// httpCode is the HTTP status of the error, before httpRetryableToOTLPRetryable maps it.
+	httpCode int
+	// msg is the error message to report to the client.
+	msg string
+	// isSoft is true if only some of the data points were rejected.
+	isSoft bool
+}
+
+// classifyOTLPPushError classifies a push error the same way for the OTLP HTTP and gRPC receivers. Callers that
+// respond with HTTP map httpCode with httpRetryableToOTLPRetryable.
+func classifyOTLPPushError(pushErr error) otlpPushError {
+	// Errors returned by the supplier function are usually created with the httpgrpc package, and carry an HTTP status
+	// code. However, distributor's write path is complex and has a lot of dependencies, so sometimes they don't.
+	if st, ok := grpcutil.ErrorToStatus(pushErr); ok {
+		httpCode := http.StatusServiceUnavailable
+		if util.IsHTTPStatusCode(st.Code()) {
+			httpCode = int(st.Code())
+		}
+		return otlpPushError{grpcCode: st.Code(), httpCode: httpCode, msg: st.Message()}
+	}
+
 	var distributorErr Error
 	if errors.Is(pushErr, context.DeadlineExceeded) || !errors.As(pushErr, &distributorErr) {
-		return codes.Internal, http.StatusServiceUnavailable, false
+		return otlpPushError{grpcCode: codes.Internal, httpCode: http.StatusServiceUnavailable, msg: pushErr.Error()}
 	}
 
-	grpcStatusCode := errorCauseToGRPCStatusCode(distributorErr.Cause())
-
-	var httpStatusCode int
+	httpCode := errorCauseToHTTPStatusCode(distributorErr.Cause())
 	var httpStatusErr ErrorWithHTTPStatusCode
 	if errors.As(pushErr, &httpStatusErr) {
-		httpStatusCode = httpStatusErr.HTTPStatusCode()
-	} else {
-		httpStatusCode = errorCauseToHTTPStatusCode(distributorErr.Cause())
+		httpCode = httpStatusErr.HTTPStatusCode()
 	}
-
-	return grpcStatusCode, httpRetryableToOTLPRetryable(httpStatusCode), distributorErr.IsSoft()
+	return otlpPushError{
+		grpcCode: errorCauseToGRPCStatusCode(distributorErr.Cause()),
+		httpCode: httpCode,
+		msg:      pushErr.Error(),
+		isSoft:   distributorErr.IsSoft(),
+	}
 }
 
 // httpRetryableToOTLPRetryable maps non-retryable 5xx HTTP status codes according
@@ -716,6 +754,14 @@ type otlpMimirConverter struct {
 	// droppedByWarning counts metrics dropped for an unsupported temporality, which the translator reports as warnings rather than errors.
 	// Metrics sharing a name count once, because annotations are keyed by message.
 	droppedByWarning int
+	// rejectedDataPoints counts the data points of the metrics the converter discarded entirely.
+	rejectedDataPoints int
+	// convertedSamples and convertedDataPoints count the samples and histograms of the converted series, and the
+	// OTLP data points they stem from. Their ratio estimates how many data points the samples rejected by ingesters
+	// stand for, which ingesters can't tell.
+	convertedSamples, convertedDataPoints int
+	// warningMsgs holds up to 5 messages of the warnings counted in droppedByWarning.
+	warningMsgs []string
 }
 
 func newOTLPMimirConverter(appender *otlpappender.MimirAppender) *otlpMimirConverter {
@@ -735,20 +781,28 @@ func (c *otlpMimirConverter) ToSeriesAndMetadata(ctx context.Context, md pmetric
 	// Count only invalid-temporality warnings, since that's the only warning category known to discard samples.
 	// The other categories either keep the data or, for empty data points, drop a metric that has no samples.
 	c.droppedByWarning = prometheusremotewrite.CountWarningsByCategory(annots)[prometheusremotewrite.WarningCategoryInvalidTemporality]
+	if c.droppedByWarning > 0 || c.err != nil {
+		c.rejectedDataPoints = countRejectedDataPoints(md, settings)
+	}
 	if c.droppedByWarning > 0 {
-		var dropped []string
+		c.warningMsgs = c.warningMsgs[:0]
 		for msg, err := range annots {
 			if prometheusremotewrite.WarningCategoryOf(err) == prometheusremotewrite.WarningCategoryInvalidTemporality {
-				dropped = append(dropped, msg)
-				if len(dropped) == 5 {
+				c.warningMsgs = append(c.warningMsgs, msg)
+				if len(c.warningMsgs) == 5 {
 					break
 				}
 			}
 		}
-		level.Warn(logger).Log("msg", "dropped OTLP metrics with unsupported temporality", "count", c.droppedByWarning, "warnings", strings.Join(dropped, "; "))
+		level.Warn(logger).Log("msg", "dropped OTLP metrics with unsupported temporality", "count", c.droppedByWarning, "warnings", strings.Join(c.warningMsgs, "; "))
 	}
 
 	timeseries, metadata := c.appender.GetResult()
+	c.convertedSamples, c.convertedDataPoints = 0, 0
+	for _, ts := range timeseries {
+		c.convertedSamples += len(ts.Samples) + len(ts.Histograms)
+		c.convertedDataPoints += ts.SourceDataPoints
+	}
 	return timeseries, metadata
 }
 
@@ -765,6 +819,106 @@ func (c *otlpMimirConverter) Err() error {
 		return fmt.Errorf("otlp parse error: %s", truncatedErrorMessage(c.err, maxErrMsgLen))
 	}
 	return nil
+}
+
+// RejectedDataPoints returns the number of OTLP data points the converter discarded. Metrics dropped for an unsupported
+// temporality or an invalid name count all of their data points. Other conversion errors can't be attributed to a
+// metric, so they count as one data point each at least. Warnings don't count on their own, because the data points
+// of the metrics they drop are counted already, and a dropped metric may have none.
+func (c *otlpMimirConverter) RejectedDataPoints() int {
+	if c.err == nil {
+		return c.rejectedDataPoints
+	}
+	return max(c.rejectedDataPoints, len(multierr.Errors(c.err)))
+}
+
+// PushRejectedDataPoints returns the number of OTLP data points which a soft push error rejected after the conversion.
+// Rejections by the distributor are counted per data point. Ingesters only report rejected samples, and a
+// data point may expand into several of them (e.g. a classic histogram), so these are scaled to data points
+// by the ratio of data points to samples of the converted request. That estimate is capped by the data points the
+// distributor forwarded, so that the total never exceeds the data points of the converted request.
+func (c *otlpMimirConverter) PushRejectedDataPoints(pushErr error) int64 {
+	var ingPushErr ingesterPushError
+	var asErr activeSeriesLimitedError
+	var vErr validationError
+	switch {
+	case errors.As(pushErr, &ingPushErr):
+		forwarded := max(int64(c.convertedDataPoints)-ingPushErr.rejectedDataPoints, 0)
+		scaled := int64(scaledDataPoints(int(ingPushErr.rejectedSamples), c.convertedSamples, c.convertedDataPoints))
+		return ingPushErr.rejectedDataPoints + min(scaled, forwarded)
+	case errors.As(pushErr, &asErr):
+		return asErr.rejectedDataPoints
+	case errors.As(pushErr, &vErr):
+		return vErr.rejectedDataPoints
+	}
+	return 0
+}
+
+// countRejectedDataPoints counts the data points of the metrics which the translator discards entirely, mirroring
+// its checks for temporality and metric name.
+func countRejectedDataPoints(md pmetric.Metrics, settings prometheusremotewrite.Settings) int {
+	namer := otlptranslator.MetricNamer{
+		Namespace:          settings.Namespace,
+		WithMetricSuffixes: settings.AddMetricSuffixes,
+		UTF8Allowed:        settings.AllowUTF8,
+	}
+	rejected := 0
+	rms := md.ResourceMetrics()
+	for i := range rms.Len() {
+		sms := rms.At(i).ScopeMetrics()
+		for j := range sms.Len() {
+			ms := sms.At(j).Metrics()
+			for k := range ms.Len() {
+				m := ms.At(k)
+				var points int
+				var temporality pmetric.AggregationTemporality
+				hasTemporality := true
+				switch m.Type() {
+				case pmetric.MetricTypeGauge:
+					points, hasTemporality = m.Gauge().DataPoints().Len(), false
+				case pmetric.MetricTypeSummary:
+					points, hasTemporality = m.Summary().DataPoints().Len(), false
+				case pmetric.MetricTypeSum:
+					points, temporality = m.Sum().DataPoints().Len(), m.Sum().AggregationTemporality()
+				case pmetric.MetricTypeHistogram:
+					points, temporality = m.Histogram().DataPoints().Len(), m.Histogram().AggregationTemporality()
+				case pmetric.MetricTypeExponentialHistogram:
+					points, temporality = m.ExponentialHistogram().DataPoints().Len(), m.ExponentialHistogram().AggregationTemporality()
+				default:
+					continue
+				}
+				validTemporality := !hasTemporality ||
+					temporality == pmetric.AggregationTemporalityCumulative ||
+					(settings.AllowDeltaTemporality && temporality == pmetric.AggregationTemporalityDelta)
+				if !validTemporality {
+					rejected += points
+					continue
+				}
+				if _, err := namer.Build(prometheusremotewrite.TranslatorMetricFromOtelMetric(m)); err != nil {
+					rejected += points
+				}
+			}
+		}
+	}
+	return rejected
+}
+
+// DropMessage describes everything the converter dropped, including temporality warnings.
+// It returns an empty string when nothing was dropped.
+func (c *otlpMimirConverter) DropMessage() string {
+	var parts []string
+	if err := c.Err(); err != nil {
+		parts = append(parts, err.Error())
+	}
+	if len(c.warningMsgs) > 0 {
+		// Warnings quote client-supplied metric names, so the number of messages doesn't bound their size.
+		warnings := "dropped metrics with unsupported temporality: " + strings.Join(c.warningMsgs, "; ")
+		if len(warnings) > maxErrMsgLen {
+			warnings = warnings[:maxErrMsgLen]
+		}
+		parts = append(parts, warnings)
+	}
+	return strings.Join(parts, "; ")
 }
 
 // truncatedErrorMessage returns the same message as err.Error(), truncated to maxLen bytes.
