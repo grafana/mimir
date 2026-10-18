@@ -11,6 +11,8 @@ import (
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
+	"google.golang.org/grpc/mem"
 
 	"github.com/grafana/mimir/pkg/util/test"
 )
@@ -343,4 +345,42 @@ func TestAddSourceBufferHolder_AfterFreeBuffer(t *testing.T) {
 
 	// The sourceBufferHolders map should remain nil (not initialized)
 	assert.Nil(t, destReq.sourceBufferHolders)
+}
+
+func TestCodecV2_SelfMarshalingMessages(t *testing.T) {
+	// The OTLP pdata messages encode and decode themselves. They aren't gogo or protobuf-go messages, so the codec
+	// must handle them directly instead of panicking.
+	req := pmetricotlp.NewExportRequest()
+	metric := req.Metrics().ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	metric.SetName("foo")
+	metric.SetEmptyGauge().DataPoints().AppendEmpty().SetDoubleValue(1)
+
+	data, err := globalCodec.Marshal(req)
+	require.NoError(t, err)
+	defer data.Free()
+
+	decoded := pmetricotlp.NewExportRequest()
+	require.NoError(t, globalCodec.Unmarshal(data, &decoded))
+	require.Equal(t, 1, decoded.Metrics().ResourceMetrics().Len())
+	require.Equal(t, "foo", decoded.Metrics().ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Name())
+
+	// A payload split over several buffers decodes too, and its metric name doesn't alias the released buffers.
+	raw := data.Materialize()
+	half := len(raw) / 2
+	first, second := append([]byte(nil), raw[:half]...), append([]byte(nil), raw[half:]...)
+	split := mem.BufferSlice{mem.SliceBuffer(first), mem.SliceBuffer(second)}
+	decoded = pmetricotlp.NewExportRequest()
+	require.NoError(t, globalCodec.Unmarshal(split, &decoded))
+	for i := range first {
+		first[i] = 'x'
+	}
+	for i := range second {
+		second[i] = 'x'
+	}
+	require.Equal(t, "foo", decoded.Metrics().ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Name())
+
+	// Responses are encoded too.
+	respData, err := globalCodec.Marshal(pmetricotlp.NewExportResponse())
+	require.NoError(t, err)
+	respData.Free()
 }

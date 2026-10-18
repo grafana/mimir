@@ -465,6 +465,30 @@ func TestDistributor_prePushMergeMiddleware_InterleavedDuplicates(t *testing.T) 
 	}
 }
 
+// TestDistributor_prePushMergeMiddleware_SumsSourceDataPoints pins that a merged
+// timeseries accounts for the source data points of every object merged into it,
+// and that an object which isn't merged keeps its own count.
+func TestDistributor_prePushMergeMiddleware_SumsSourceDataPoints(t *testing.T) {
+	d := newMergeTestDistributor(t, true)
+
+	lbls := []string{model.MetricNameLabel, "series_1"}
+	first := makeTimeseries(lbls, makeSamples(10, 1), nil, nil)
+	first.SourceDataPoints = 1
+	second := makeTimeseries(lbls, makeSamples(20, 2), nil, nil)
+	second.SourceDataPoints = 2
+	// A different created timestamp prevents the merge.
+	third := makeTimeseriesWithCT(lbls, makeSamples(30, 3), 5)
+	third.SourceDataPoints = 4
+
+	got := runPrePushMerge(t, d, &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{first, second, third}})
+
+	require.Len(t, got.Timeseries, 2)
+	assert.Equal(t, []int64{10, 20}, sampleTimestamps(got.Timeseries[0]))
+	assert.Equal(t, 3, got.Timeseries[0].SourceDataPoints)
+	assert.Equal(t, []int64{30}, sampleTimestamps(got.Timeseries[1]))
+	assert.Equal(t, 4, got.Timeseries[1].SourceDataPoints)
+}
+
 // collidingLabelSets returns n DIFFERENT label sets that all produce the same
 // mimirpb.NonStableHash. NonStableHash joins label names and values with an
 // unescaped 0xff and the write request decoder does not validate label bytes, so
