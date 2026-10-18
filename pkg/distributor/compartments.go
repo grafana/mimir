@@ -62,7 +62,7 @@ func readCompartmentRequestsError(errs []error, totalSeries int) error {
 		case errors.As(err, &compartmentLimitErr):
 			limited = true
 			limitErr.rejectedSeriesFromThisRequest += compartmentLimitErr.rejectedSeriesFromThisRequest
-			limitErr.rejectedSamples += compartmentLimitErr.rejectedSamples
+			limitErr.rejectedDataPoints += compartmentLimitErr.rejectedDataPoints
 			limitErr.httpStatusCode = compartmentLimitErr.httpStatusCode
 		default:
 			writeErrs = append(writeErrs, err)
@@ -75,7 +75,7 @@ func readCompartmentRequestsError(errs []error, totalSeries int) error {
 	case len(writeErrs) > 1:
 		return stderrors.Join(writeErrs...)
 	case limited:
-		return newActiveSeriesLimitedInReadCompartmentsError(totalSeries, limitErr.rejectedSeriesFromThisRequest, limitErr.httpStatusCode, limitErr.rejectedSamples)
+		return newActiveSeriesLimitedInReadCompartmentsError(totalSeries, limitErr.rejectedSeriesFromThisRequest, limitErr.httpStatusCode, limitErr.rejectedDataPoints)
 	}
 	return nil
 }

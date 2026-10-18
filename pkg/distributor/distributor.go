@@ -277,6 +277,9 @@ type Config struct {
 	RetryConfig     retryafter.Config `yaml:"retry_after_header"`
 	HATrackerConfig HATrackerConfig   `yaml:"ha_tracker"`
 
+	// OTLPGRPCEndpointEnabled serves the OTLP metrics service on the main gRPC server.
+	OTLPGRPCEndpointEnabled bool `yaml:"otlp_grpc_endpoint_enabled" category:"experimental"`
+
 	MaxRecvMsgSize           int           `yaml:"max_recv_msg_size" category:"advanced"`
 	MaxOTLPRequestSize       int           `yaml:"max_otlp_request_size" category:"experimental"`
 	MaxInfluxRequestSize     int           `yaml:"max_influx_request_size" category:"experimental" doc:"hidden"`
@@ -378,6 +381,7 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 	cfg.HATrackerConfig.RegisterFlags(f)
 	cfg.DistributorRing.RegisterFlags(f, logger)
 	cfg.RetryConfig.RegisterFlagsWithPrefix("distributor.retry-after-header.", f, true, "429/5xx errors")
+	f.BoolVar(&cfg.OTLPGRPCEndpointEnabled, "distributor.otlp-grpc-endpoint-enabled", false, "Whether the OTLP metrics service is served on the main gRPC server (the -server.grpc-listen-port port), in addition to the OTLP HTTP endpoint. Clients send the same data to the gRPC port; the request size is limited by -distributor.max-otlp-request-size, and retry information follows -distributor.retry-after-header.*.")
 	cfg.UsageTrackerClient.RegisterFlagsWithPrefix("distributor.usage-tracker-client.", f)
 	cfg.ReactiveLimiter.RegisterFlagsWithPrefixAndRejectionFactors("distributor.reactive-limiter.", f, 1.0, 2.0)
 
@@ -438,6 +442,8 @@ type PushMetrics struct {
 	otlpRequestsWithJobOrInstanceResourceAttribute *prometheus.CounterVec
 	// Temporary to better understand which array (ResourceMetrics/ScopeMetrics/Metrics) is usually large
 	otlpArrayLengths *prometheus.HistogramVec
+	// Shared by the OTLP HTTP and gRPC receivers.
+	discardedDueToOTLPParseError *prometheus.CounterVec
 }
 
 func newPushMetrics(reg prometheus.Registerer) *PushMetrics {
@@ -486,6 +492,15 @@ func newPushMetrics(reg prometheus.Registerer) *PushMetrics {
 			NativeHistogramMinResetDuration: 1 * time.Hour,
 			NativeHistogramMaxBucketNumber:  100,
 		}, []string{"field"}),
+		discardedDueToOTLPParseError: validation.DiscardedSamplesCounter(reg, otelParseError),
+	}
+}
+
+// AddOTLPParseErrorDiscardedSamples tracks samples dropped because they couldn't be parsed from an OTLP request.
+func (m *PushMetrics) AddOTLPParseErrorDiscardedSamples(user string, count int) {
+	if m != nil {
+		// The "group" label is empty as the metrics couldn't be parsed.
+		m.discardedDueToOTLPParseError.WithLabelValues(user, "").Add(float64(count))
 	}
 }
 
@@ -540,6 +555,7 @@ func (m *PushMetrics) deleteUserMetrics(user string) {
 	m.otlpRequestCounter.DeleteLabelValues(user)
 	m.otlpRequestsWithJobOrInstanceResourceAttribute.DeleteLabelValues(user)
 	m.uncompressedBodySize.DeleteLabelValues(user)
+	m.discardedDueToOTLPParseError.DeletePartialMatch(prometheus.Labels{"user": user})
 }
 
 // New constructs a new Distributor
@@ -1578,6 +1594,8 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 				req.Timeseries[targetIdx].Samples = append(req.Timeseries[targetIdx].Samples, ts.Samples...)
 				req.Timeseries[targetIdx].Histograms = append(req.Timeseries[targetIdx].Histograms, ts.Histograms...)
 				req.Timeseries[targetIdx].Exemplars = append(req.Timeseries[targetIdx].Exemplars, ts.Exemplars...)
+				// Keep the data point accounting in line with the merged samples.
+				req.Timeseries[targetIdx].SourceDataPoints += ts.SourceDataPoints
 				// Invalidate the marshal cache after merging — without this,
 				// Size()/Marshal() return stale pre-merge bytes and drop the
 				// merged histograms/exemplars.
@@ -1684,7 +1702,7 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 		countDroppedNativeHistograms := !d.limits.NativeHistogramsIngestionEnabled(userID)
 		var droppedNativeHistograms int
 
-		var rejectedSamplesCount int64
+		var rejectedDataPointsCount int64
 		var seriesRes validationResult
 		var removeIndexes []int
 		totalSamples, totalExemplars := 0, 0
@@ -1706,10 +1724,14 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 
 			// Note that validateSeries may drop some data in ts.
 			seriesRes.resetCounters()
+			seriesSamples := len(ts.Samples) + len(ts.Histograms)
 			valid := validator.validateSeries(&seriesRes, &req.Timeseries[tsIdx])
 			d.sampleValidationMetrics.update(seriesRes.discardedSamplesByReason, userID, pushReq.group)
 			d.updateCostAttribution(ts.Labels, userID, seriesRes.discardedSamplesByReason, now)
-			rejectedSamplesCount += int64(seriesRes.rejectedSamples)
+			// Keep the data point accounting of the series in line with what is left of it.
+			rejectedDataPoints := scaledDataPoints(seriesRes.rejectedSamples, seriesSamples, ts.SourceDataPoints)
+			rejectedDataPointsCount += int64(rejectedDataPoints)
+			req.Timeseries[tsIdx].SourceDataPoints -= rejectedDataPoints
 
 			if countDroppedNativeHistograms {
 				droppedNativeHistograms += len(ts.Histograms)
@@ -1831,18 +1853,18 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 			// only the downstream cause; per-reason rejection breakdowns are
 			// available via cortex_discarded_samples_total.
 			//
-			// TODO: if a future soft Error type carries a rejectedSamples count
+			// TODO: if a future soft Error type carries a rejected data points count
 			// (e.g., a soft variant of partitionPushError for ingest-storage Kafka),
 			// add a parallel branch here so its count is also combined.
-			if rejectedSamplesCount > 0 {
+			if rejectedDataPointsCount > 0 {
 				var ingErr ingesterPushError
 				if errors.As(err, &ingErr) && ingErr.IsSoft() {
-					ingErr.rejectedSamples += rejectedSamplesCount
+					ingErr.rejectedDataPoints += rejectedDataPointsCount
 					return ingErr
 				}
 				var asErr activeSeriesLimitedError
 				if errors.As(err, &asErr) && asErr.IsSoft() {
-					asErr.rejectedSamples += rejectedSamplesCount
+					asErr.rejectedDataPoints += rejectedDataPointsCount
 					return asErr
 				}
 			}
@@ -1850,7 +1872,7 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 		}
 
 		if seriesRes.Error() != nil && validatedSamples > 0 {
-			return newSoftValidationError(seriesRes.Error(), rejectedSamplesCount)
+			return newSoftValidationError(seriesRes.Error(), rejectedDataPointsCount)
 		}
 
 		return firstValidationError(seriesRes.Error(), firstMetadataErr)
@@ -2089,13 +2111,13 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 
 		// User is close to limit, the series were tracked synchronously.
 		var (
-			discardedSamples       int
-			activeSeriesLimitedErr error
+			discardedSamples, discardedDataPoints int
+			activeSeriesLimitedErr                error
 		)
 		if len(rejectedHashes) > 0 {
-			discardedSamples = filterOutRejectedSeries(req, seriesHashes, rejectedHashes)
+			discardedSamples, discardedDataPoints = filterOutRejectedSeries(req, seriesHashes, rejectedHashes)
 			d.discardedSamplesPerUserSeriesLimit.WithLabelValues(userID, pushReq.group).Add(float64(discardedSamples))
-			activeSeriesLimitedErr = newActiveSeriesLimitedError(totalTimeseries, len(rejectedHashes), d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedSamples))
+			activeSeriesLimitedErr = newActiveSeriesLimitedError(totalTimeseries, len(rejectedHashes), d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedDataPoints))
 		}
 
 		if len(req.Timeseries) == 0 && len(req.Metadata) == 0 {
@@ -2107,10 +2129,10 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 		if err := next(ctx, pushReq); err != nil {
 			if len(rejectedHashes) > 0 {
 				// The ingester also returned an error. If it's a soft ingesterPushError,
-				// combine the pre-filtered discardedSamples with the ingester's rejected count.
+				// combine the pre-filtered discardedDataPoints with the ingester's rejected count.
 				var ingErr ingesterPushError
 				if errors.As(err, &ingErr) && ingErr.IsSoft() {
-					ingErr.rejectedSamples += int64(discardedSamples)
+					ingErr.rejectedDataPoints += int64(discardedDataPoints)
 					return ingErr
 				}
 			}
@@ -2148,10 +2170,11 @@ func (d *Distributor) ObserveAsyncUsageTrackerRejection(userID string) {
 
 var _ usagetrackerclient.UsageTrackerRejectionObserver = (*Distributor)(nil)
 
-// filterOutRejectedSeries filters out time series from the WriteRequest based on rejected hashes and returns discarded samples count.
+// filterOutRejectedSeries filters out time series from the WriteRequest based on rejected hashes and returns the discarded
+// samples count and the discarded source data points count.
 // It updates the WriteRequest in place and optimizes memory by reusing preallocated time series.
 // seriesHashes should contain the hashes of req.Timeseries in the same order.
-func filterOutRejectedSeries(req *mimirpb.WriteRequest, seriesHashes []uint64, rejectedHashes []uint64) int {
+func filterOutRejectedSeries(req *mimirpb.WriteRequest, seriesHashes []uint64, rejectedHashes []uint64) (discardedSamples, discardedDataPoints int) {
 	// Build a map of rejected hashes so that it's easier to lookup.
 	rejectedHashesMap := make(map[uint64]struct{}, len(rejectedHashes))
 	for _, hash := range rejectedHashes {
@@ -2159,7 +2182,6 @@ func filterOutRejectedSeries(req *mimirpb.WriteRequest, seriesHashes []uint64, r
 	}
 
 	// Filter out rejected series.
-	discardedSamples := 0
 	o := 0
 	for i := 0; i < len(req.Timeseries); i++ {
 		seriesHash := seriesHashes[i]
@@ -2173,13 +2195,14 @@ func filterOutRejectedSeries(req *mimirpb.WriteRequest, seriesHashes []uint64, r
 
 		// Keep track of the discarded samples and histograms.
 		discardedSamples += len(req.Timeseries[i].Samples) + len(req.Timeseries[i].Histograms)
+		discardedDataPoints += req.Timeseries[i].SourceDataPoints
 
 		// This series has been rejected and filtered out from the WriteRequest. We can reuse its memory.
 		mimirpb.ReusePreallocTimeseries(&req.Timeseries[i])
 	}
 
 	req.Timeseries = req.Timeseries[:o]
-	return discardedSamples
+	return discardedSamples, discardedDataPoints
 }
 
 // metricsMiddleware updates metrics which are expected to account for all received data,
@@ -2379,7 +2402,7 @@ func (d *Distributor) startPushRequest(ctx context.Context, httpgrpcRequestSize 
 
 	// If we know the httpgrpcRequestSize, we can check it.
 	if httpgrpcRequestSize > 0 {
-		if err := d.checkHttpgrpcRequestSize(rs, httpgrpcRequestSize); err != nil {
+		if err := d.checkHttpgrpcRequestSize(rs, httpgrpcRequestSize, decompressionEstMultiplier); err != nil {
 			return ctx, nil, err
 		}
 	}
@@ -2390,14 +2413,16 @@ func (d *Distributor) startPushRequest(ctx context.Context, httpgrpcRequestSize 
 	return ctx, rs, nil
 }
 
-func (d *Distributor) checkHttpgrpcRequestSize(rs *requestState, httpgrpcRequestSize int64) error {
+// checkHttpgrpcRequestSize accounts for the request size and checks it against the inflight bytes limit.
+// estMultiplier estimates the additional memory needed to decompress the request; it must be 0 if the size is already decoded.
+func (d *Distributor) checkHttpgrpcRequestSize(rs *requestState, httpgrpcRequestSize, estMultiplier int64) error {
 	// If httpgrpcRequestSize was already checked, don't check it again.
 	if rs.httpgrpcRequestSize > 0 {
 		return nil
 	}
 	rs.httpgrpcRequestSize = httpgrpcRequestSize
 	inflightBytes := d.inflightPushRequestsBytes.Add(httpgrpcRequestSize)
-	return d.checkInflightBytes(inflightBytes + decompressionEstMultiplier*httpgrpcRequestSize)
+	return d.checkInflightBytes(inflightBytes + estMultiplier*httpgrpcRequestSize)
 }
 
 func (d *Distributor) checkWriteRequestSize(rs *requestState, writeRequestSize int64) error {
@@ -2449,7 +2474,15 @@ func (d *Distributor) decreaseInflightPushRequestCounters(rs *requestState) {
 // limitsMiddleware checks for instance limits and rejects request if this instance cannot process it at the moment.
 func (d *Distributor) limitsMiddleware(next PushFunc) PushFunc {
 	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) (retErr error) {
-		ctx, rs, err := d.startPushRequest(ctx, pushReq.contentLength)
+		// A decoded size is checked below, without the decompression estimate applied to compressed bodies.
+		startSize := pushReq.contentLength
+		estMultiplier := int64(decompressionEstMultiplier)
+		if pushReq.contentLengthDecoded {
+			startSize = 0
+			estMultiplier = 0
+		}
+
+		ctx, rs, err := d.startPushRequest(ctx, startSize)
 		if err != nil {
 			return middleware.DoNotLogError{Err: err}
 		}
@@ -2459,6 +2492,15 @@ func (d *Distributor) limitsMiddleware(next PushFunc) PushFunc {
 		pushReq.AddCleanup(func() {
 			d.decreaseInflightPushRequestCounters(rs)
 		})
+
+		// A decoded request may have been started earlier without knowing its size (e.g. by a gRPC tap handle, before the
+		// message was read), in which case startPushRequest didn't check it. Check it now, before the request is
+		// converted into a WriteRequest. Other requests keep their admission unchanged.
+		if pushReq.contentLengthDecoded && pushReq.contentLength > 0 {
+			if err := d.checkHttpgrpcRequestSize(rs, pushReq.contentLength, estMultiplier); err != nil {
+				return middleware.DoNotLogError{Err: err}
+			}
+		}
 
 		reactiveLimiterCleanup, reactiveLimiterErr := d.acquireReactiveLimiterPermit(ctx)
 		if reactiveLimiterErr != nil {
@@ -2596,7 +2638,11 @@ func (d *Distributor) push(ctx context.Context, pushReq *Request) error {
 	// that may outlive this call. Ingest storage can release decoded data earlier.
 	cleanupInDefer = false
 
-	return d.sendWriteRequestToBackends(ctx, userID, req, ingestersSubring, partitionSubring, topic, pushReq.releaseWriteRequest, pushReq.CleanUp)
+	// The backends only own the cleanup once sendWriteRequestToBackends has set up what guarantees it runs.
+	// Until then, a panic must still find the request not owned, so that its recovery can clean it up.
+	backendsOwnCleanup := func() { pushReq.cleanupOwnedByBackend = true }
+
+	return d.sendWriteRequestToBackends(ctx, userID, req, ingestersSubring, partitionSubring, topic, pushReq.releaseWriteRequest, pushReq.CleanUp, backendsOwnCleanup)
 }
 
 // sendWriteRequestToBackends sends the input req data to backends. The backends could be:
@@ -2604,8 +2650,10 @@ func (d *Distributor) push(ctx context.Context, pushReq *Request) error {
 // - Ingest storage partitions of topic, when partitionSubring is not nil
 //
 // The input cleanup function is guaranteed to be called after all requests to all backends have completed.
+// backendsOwnCleanup is called once that guarantee holds, that is right before the first backend request starts.
+// Until then, cleanup has not been handed over, and a panic leaves it to the caller.
 // When ingest storage is the only backend, releaseRequest is called once req has been serialized.
-func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID string, req *mimirpb.WriteRequest, ingestersSubring ring.DoBatchRing, partitionSubring *ring.ActivePartitionBatchRing, topic string, releaseRequest, cleanup func()) error {
+func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID string, req *mimirpb.WriteRequest, ingestersSubring ring.DoBatchRing, partitionSubring *ring.ActivePartitionBatchRing, topic string, releaseRequest, cleanup, backendsOwnCleanup func()) error {
 	var (
 		wg            = sync.WaitGroup{}
 		partitionsErr error
@@ -2668,14 +2716,17 @@ func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID s
 		Go:            d.doBatchPushWorkers,
 	}
 
+	keys, initialMetadataIndex := getSeriesAndMetadataTokens(tenantID, req)
+
+	// Nothing above can leave requests in flight. From here on the backends run cleanup.
+	backendsOwnCleanup()
+
 	// Keep it easy if there's only 1 backend to write to.
 	if partitionSubring == nil {
-		keys, initialMetadataIndex := getSeriesAndMetadataTokens(tenantID, req)
 		return d.sendWriteRequestToIngesters(ctx, ingestersSubring, req, keys, initialMetadataIndex, remoteRequestContext, batchOptions)
 	}
 
 	if ingestersSubring == nil {
-		keys, initialMetadataIndex := getSeriesAndMetadataTokens(tenantID, req)
 		return d.sendWriteRequestToPartitions(ctx, tenantID, partitionSubring, topic, req, keys, initialMetadataIndex, partitionsRequestContext, releaseRequest, batchOptions.Cleanup)
 	}
 
@@ -2686,8 +2737,6 @@ func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID s
 			batchCleanup()
 		}
 	}
-
-	keys, initialMetadataIndex := getSeriesAndMetadataTokens(tenantID, req)
 
 	// Write both to ingesters and partitions.
 	wg.Add(2)

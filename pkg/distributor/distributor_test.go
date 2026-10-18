@@ -9202,6 +9202,8 @@ func TestDistributor_StartFinishRequest(t *testing.T) {
 		disableDistributorService bool
 		externalCheck             bool  // Start request "externally", from outside of distributor.
 		httpgrpcRequestSize       int64 // only used for external check.
+		contentLength             int64
+		contentLengthDecoded      bool
 
 		reactiveLimiterEnabled       bool
 		reactiveLimiterCanAcquire    bool
@@ -9300,6 +9302,35 @@ func TestDistributor_StartFinishRequest(t *testing.T) {
 			expectedStartError:             errMaxInflightRequestsBytesReached,
 			expectedPushError:              errMaxInflightRequestsBytesReached,
 			skipDecompress:                 true,
+		},
+
+		// A decoded content length (e.g. gRPC OTLP) is counted as is, without the decompression estimate.
+		"decoded content length is not multiplied by the decompression estimate": {
+			contentLength:        inflightBytesLimit / 4,
+			contentLengthDecoded: true,
+		},
+
+		// Admission of other requests doesn't change: a request started externally without a size isn't checked
+		// against the inflight bytes limit again, unless its content length has been decoded.
+		"request started externally without size, not decoded: content length is not checked": {
+			externalCheck:                  true,
+			contentLength:                  100,
+			inflightRequestsSizeBeforePush: inflightBytesLimit - 200,
+		},
+
+		// The gRPC tap handle starts the request without a size, as OTLP clients don't send one. The decoded size is
+		// then counted before the request is converted, without the decompression estimate.
+		"decoded content length is counted as is, started externally without size": {
+			externalCheck:        true,
+			contentLength:        inflightBytesLimit / 4,
+			contentLengthDecoded: true,
+		},
+
+		"decoded content length above the inflight bytes limit is rejected, started externally without size": {
+			externalCheck:        true,
+			contentLength:        inflightBytesLimit + 1,
+			contentLengthDecoded: true,
+			expectedPushError:    errMaxInflightRequestsBytesReached,
 		},
 
 		"too many inflight bytes requests, external with httpgrpc size outside limit": {
@@ -9424,6 +9455,9 @@ func TestDistributor_StartFinishRequest(t *testing.T) {
 			if tc.skipDecompress {
 				ctx = context.WithValue(ctx, expectedInflightBytesKey, tc.inflightRequestsSizeBeforePush+tc.httpgrpcRequestSize)
 			}
+			if tc.contentLengthDecoded {
+				ctx = context.WithValue(ctx, expectedInflightBytesKey, tc.inflightRequestsSizeBeforePush+tc.contentLength+int64(pushReq.Size()))
+			}
 
 			if tc.externalCheck {
 				var err error
@@ -9442,7 +9476,10 @@ func TestDistributor_StartFinishRequest(t *testing.T) {
 				}
 			}
 
-			err := wrappedPush(ctx, NewParsedRequest(pushReq, pushReq.Size()))
+			req := NewParsedRequest(pushReq, pushReq.Size())
+			req.contentLength = tc.contentLength
+			req.contentLengthDecoded = tc.contentLengthDecoded
+			err := wrappedPush(ctx, req)
 			if tc.expectedPushError == nil {
 				require.NoError(t, err)
 			} else {
@@ -10226,4 +10263,64 @@ func (m *MockTimeSource) Sleep(d time.Duration) {
 
 func (m *MockTimeSource) Add(d time.Duration) {
 	m.CurrentTime = m.CurrentTime.Add(d)
+}
+
+func TestDistributor_sendWriteRequestToBackends_PanicBeforeBackendsStart(t *testing.T) {
+	// The backends only own the request cleanup once they're about to start. A panic before that must leave the
+	// cleanup to the caller, or the request is never released.
+	tests := map[string]struct {
+		req      *mimirpb.WriteRequest
+		ring     ring.DoBatchRing
+		expected string
+	}{
+		"missing subring": {
+			req:      &mimirpb.WriteRequest{},
+			expected: "no tenant subring has been provided to sendWriteRequestToBackends()",
+		},
+		"panic computing the series tokens": {
+			// A series without a TimeSeries makes reading its labels dereference nil.
+			req:  &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{{}}},
+			ring: emptyDoBatchRing{},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			handedOff := false
+			d := &Distributor{}
+
+			send := func() {
+				_ = d.sendWriteRequestToBackends(t.Context(), "user", tc.req, tc.ring, nil, "topic", nil, func() {}, func() { handedOff = true })
+			}
+			if tc.expected != "" {
+				require.PanicsWithValue(t, tc.expected, send)
+			} else {
+				require.Panics(t, send)
+			}
+			require.False(t, handedOff, "the backends must not own the cleanup when no backend request has started")
+		})
+	}
+}
+
+// emptyDoBatchRing has no instances, so ring.DoBatchWithOptions runs the cleanup and fails without sending anything.
+type emptyDoBatchRing struct{}
+
+func (emptyDoBatchRing) Get(uint32, ring.Operation, []ring.InstanceDesc, []string, []string) (ring.ReplicationSet, error) {
+	return ring.ReplicationSet{}, errors.New("unexpected Get")
+}
+func (emptyDoBatchRing) ReplicationFactor() int { return 1 }
+func (emptyDoBatchRing) InstancesCount() int    { return 0 }
+
+func TestDistributor_sendWriteRequestToBackends_HandsOffBeforeBackendCleanup(t *testing.T) {
+	// The handoff must happen exactly once, before the backends can run the cleanup, because from then on
+	// nobody else may clean up the request.
+	var events []string
+	d := &Distributor{}
+
+	err := d.sendWriteRequestToBackends(t.Context(), "user", &mimirpb.WriteRequest{}, emptyDoBatchRing{}, nil, "topic", nil,
+		func() { events = append(events, "cleanup") },
+		func() { events = append(events, "handoff") },
+	)
+	require.ErrorContains(t, err, "InstancesCount <= 0")
+	require.Equal(t, []string{"handoff", "cleanup"}, events)
 }
