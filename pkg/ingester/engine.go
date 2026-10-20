@@ -22,6 +22,7 @@ import (
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	mimir_storage "github.com/grafana/mimir/pkg/storage"
+	"github.com/grafana/mimir/pkg/storage/sharding"
 	util_log "github.com/grafana/mimir/pkg/util/log"
 	"github.com/grafana/mimir/pkg/util/validation"
 	"github.com/grafana/mimir/pkg/util/workerpool"
@@ -187,7 +188,7 @@ type activeSeriesTracking interface {
 
 // Engines own the lifetime of their readers until the last response is sent.
 type engineQueries interface {
-	queryStream(hints *storage.SelectHints, matchers []*labels.Matcher, unordered bool, batchSize uint64, stream client.Ingester_QueryStreamServer) (streamStats, error)
+	queryStream(hints *storage.SelectHints, matchers []*labels.Matcher, shard *sharding.ShardSelector, unordered bool, batchSize uint64, stream client.Ingester_QueryStreamServer) (streamStats, error)
 	queryActiveSeries(ctx context.Context, matchers []*labels.Matcher, histograms bool, stream client.Ingester_ActiveSeriesServer) error
 	queryLabelNamesAndValues(matchers []*labels.Matcher, activeOnly bool, stream client.Ingester_LabelNamesAndValuesServer) error
 	queryLabelValuesCardinality(names []string, matchers []*labels.Matcher, activeOnly bool, srv client.Ingester_LabelValuesCardinalityServer) error
