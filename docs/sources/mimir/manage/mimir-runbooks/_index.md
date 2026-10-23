@@ -3482,6 +3482,7 @@ How it **works**:
 
 - The query-frontend implements a middleware responsible for assessing whether the query should be limited and whether it has been run within the last allowed frequency.
 - To configure the limit, set the block `limited_queries` in the `limits`. Refer to [Rate limit queries](../../configure/configure-blocked-queries/#rate-limit-queries).
+- If you enable `-query-frontend.retry-after-header.enabled`, the response includes a `Retry-After` header. The header value is `allowed_frequency` in whole seconds, rounded up.
 
 How to **fix** it:
 
