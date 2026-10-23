@@ -106,6 +106,9 @@ func typeForCode(code codes.Code, err error, fallback Type) Type {
 type APIError struct {
 	Type    Type
 	Message string
+
+	retryAfter    time.Duration
+	hasRetryAfter bool
 }
 
 func (e *APIError) Error() string {
@@ -191,13 +194,19 @@ func Newf(typ Type, tmpl string, args ...interface{}) *APIError {
 // A wait of 0 or less lets the server calculate the Retry-After value from its backoff config.
 // A wait above 0 is the Retry-After value, rounded up to whole seconds.
 func (e *APIError) WithRetryAfter(wait time.Duration) *APIError {
+	e.retryAfter = wait
+	e.hasRetryAfter = true
 	return e
 }
 
 // RetryAfter returns the wait that WithRetryAfter set on the APIError in err.
 // ok is false if err holds no APIError, or if WithRetryAfter was not called on it.
 func RetryAfter(err error) (wait time.Duration, ok bool) {
-	return 0, false
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return 0, false
+	}
+	return apiErr.retryAfter, apiErr.hasRetryAfter
 }
 
 // IsAPIError returns true if the error provided is an apiError.
