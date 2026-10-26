@@ -1909,6 +1909,12 @@ label_values_count:
 # sampled according to -ingester.error-sample-rate.
 # CLI flag: -ingester.log-series-with-floats-and-histograms
 [log_series_with_floats_and_histograms: <boolean> | default = false]
+# (experimental) Maximum number of cardinality estimate count walks
+# (SeriesCounts) an ingester runs at once, across all tenants. A request over it
+# is refused as unavailable; the distributor asks another zone when there is
+# one. These requests also pass the ingester's read limits. 0 means no limit.
+# CLI flag: -ingester.cardinality-estimate-max-concurrent
+[cardinality_estimate_max_concurrent: <int> | default = 8]
 ```
 
 ### querier
