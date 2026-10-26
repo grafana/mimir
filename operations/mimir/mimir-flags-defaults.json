@@ -171,7 +171,6 @@
   "querier.query-engine": "mimir",
   "querier.enable-query-engine-fallback": true,
   "querier.query-cost-estimated-scrape-interval": 60000000000,
-  "querier.cardinality-estimate.max-dedup-series": 10000000,
   "querier.cardinality-estimate.max-metric-names": 10000000,
   "querier.cardinality-estimate.trust-compacted-blocks-after": 0,
   "querier.max-concurrent-remote-read-queries": 2,
