@@ -2565,8 +2565,9 @@ func TestExtractAdditionalQueueDimensions(t *testing.T) {
 			rangeHTTPReq := makeRangeHTTPRequest(ctx, testData.start, testData.end, 60)
 			rangeCostHTTPReq := withQueryCostPath(makeRangeHTTPRequest(ctx, testData.start, testData.end, 60))
 			labelValuesHTTPReq := makeLabelValuesHTTPRequest(ctx, &testData.start, &testData.end)
+			estimateHTTPReq := makeCardinalityEstimateHTTPRequest(ctx, fmt.Sprintf("start=%d&end=%d", testData.start.Unix(), testData.end.Unix()))
 
-			reqs := []*http.Request{rangeHTTPReq, rangeCostHTTPReq, labelValuesHTTPReq}
+			reqs := []*http.Request{rangeHTTPReq, rangeCostHTTPReq, labelValuesHTTPReq, estimateHTTPReq}
 
 			for _, req := range reqs {
 				httpgrpcReq, err := httpgrpc.FromHTTPRequest(req)
@@ -2624,6 +2625,18 @@ func TestExtractAdditionalQueueDimensions(t *testing.T) {
 		})
 	}
 
+	t.Run("cardinality estimate with times that don't parse is queued as touching both components", func(t *testing.T) {
+		ctx := user.InjectOrgID(context.Background(), "tenant-0")
+		for _, query := range []string{"", "start=now&end=later"} {
+			httpgrpcReq, err := httpgrpc.FromHTTPRequest(makeCardinalityEstimateHTTPRequest(ctx, query))
+			require.NoError(t, err)
+
+			additionalQueueDimensions, err := frontend.extractTouchedQueryComponentsForHTTPRequest(ctx, httpgrpcReq, now)
+			require.NoError(t, err)
+			require.Equal(t, []string{ingesterAndStoreGatewayQueryComponent}, additionalQueueDimensions, query)
+		}
+	})
+
 	t.Run("query cost requests with invalid parameters fail with bad data", func(t *testing.T) {
 		ctx := user.InjectOrgID(context.Background(), "tenant-0")
 		for _, target := range []string{"/api/v1/query_cost?query=sum(", "/api/v1/query_range_cost?query=up&start=0&end=60"} {
@@ -2639,6 +2652,12 @@ func TestExtractAdditionalQueueDimensions(t *testing.T) {
 			require.Equal(t, apierror.TypeBadData, apiErr.Type, target)
 		}
 	})
+}
+
+func makeCardinalityEstimateHTTPRequest(ctx context.Context, query string) *http.Request {
+	req, _ := http.NewRequestWithContext(ctx, "GET", "/prometheus/api/v1/cardinality/estimate?"+query, bytes.NewReader([]byte{}))
+	req.RequestURI = req.URL.RequestURI()
+	return req
 }
 
 // withQueryCostPath changes the path of a query request to the matching query cost endpoint.
