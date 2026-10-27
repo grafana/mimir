@@ -205,6 +205,9 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 			return i.createBlockChunkQuerier(userID, b, mint, maxt)
 		},
 	}
+	if i.idleTSDBStateMetrics != nil {
+		userDB.idleState = newIdleTSDBStateTracker(udir, userLogger, i.idleTSDBStateMetrics)
+	}
 	engine, err := i.engineFactory.open(tenantEngineOpenOptions{
 		computeWorkerPool: i.computeWorkerPool,
 		costTracker:       i.costAttributionMgr.ActiveSeriesTracker(userID),
@@ -224,6 +227,11 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 	userDB.pendingSeriesRemovals.Store(0)
 
 	userDB.db = engine
+	if userDB.idleState != nil && engine.Head().NumSeries() == 0 {
+		if err := userDB.idleState.observeEmpty(engine.BlockIDs()); err != nil {
+			level.Warn(userLogger).Log("msg", "unable to persist empty TSDB idle state", "err", err)
+		}
+	}
 	// We set the limiter here because we don't want to limit
 	// series during WAL replay.
 	userDB.limiter = i.limiter
@@ -572,6 +580,12 @@ func (i *Ingester) closeAndDeleteUserTSDBIfIdle(userID string) tsdbCloseCheckRes
 	if !userDB.engine().BlockShippingEnabled() && !i.cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBWhenShippingDisabled {
 		// We will not delete local data when not using shipping to storage unless explicitly configured.
 		return tsdbShippingDisabled
+	}
+	if !userDB.deletionMarkFound.Load() {
+		if err := userDB.observeEmptyTSDB(); err != nil {
+			level.Warn(i.logger).Log("msg", "unable to persist empty TSDB idle state", "user", userID, "err", err)
+			return tsdbCheckFailed
+		}
 	}
 
 	if result := userDB.shouldCloseTSDB(i.cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBTimeout); !result.shouldClose() {
