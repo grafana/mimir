@@ -8,31 +8,42 @@ package ruler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/test"
+	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/rulefmt"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/notifier"
+	"github.com/prometheus/prometheus/promql"
 	promRules "github.com/prometheus/prometheus/rules"
+	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/util/teststorage"
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
 	"go.yaml.in/yaml/v3"
 
+	"github.com/grafana/mimir/pkg/mimirpb"
 	rulernotifier "github.com/grafana/mimir/pkg/ruler/notifier"
 	"github.com/grafana/mimir/pkg/ruler/rulespb"
+	util_log "github.com/grafana/mimir/pkg/util/log"
 	testutil "github.com/grafana/mimir/pkg/util/test"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
@@ -487,6 +498,333 @@ func waitForAlertmanagerToBeDiscovered(t *testing.T, notifier *notifier.Manager)
 	require.Eventually(t, func() bool {
 		return len(notifier.Alertmanagers()) > 0
 	}, 10*time.Second, 100*time.Millisecond, "gave up waiting for static Alertmanager URL to be discovered")
+}
+
+func TestDefaultMultiTenantManager_SyncRuleGroups_ShouldNotWriteStaleMarkersForRuleGroupsOwnedByAnotherRuler(t *testing.T) {
+	const (
+		user1 = "user-1"
+		// user-2 has rule groups with the same namespaces and names.
+		// Its rule groups stay on this ruler.
+		user2 = "user-2"
+	)
+
+	for _, partialSync := range []bool{false, true} {
+		// The second namespace needs url path escaping.
+		// It has only group-b.
+		// So its rule file goes away when group-b leaves.
+		for _, namespaceB := range []string{"namespace", "team/b%c d"} {
+			// moved names the loaded rule groups of user-1 that move to another ruler in the second sync.
+			for _, moved := range []string{"none", "group-b", "all"} {
+				name := fmt.Sprintf("partial sync: %t, group-b namespace: %q, moved: %s", partialSync, namespaceB, moved)
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+
+					synctest.Test(t, func(t *testing.T) {
+						const interval = time.Second
+						var (
+							ctx       = t.Context()
+							cfg       = defaultRulerConfig(t)
+							options   = applyPrepareOptions(t, cfg.Ring.Common.InstanceID)
+							reg       = prometheus.NewRegistry()
+							fs        = afero.NewMemMapFs()
+							queryable = newMockQueryable()
+							pusher    = &staleMarkerPusher{sampleCount: map[string]int{}, staleCount: map[string]int{}}
+							eng       = promql.NewEngine(promql.EngineOpts{
+								MaxSamples:         1e6,
+								ActiveQueryTracker: newTestActiveQueryTracker(t, util_log.SlogFromGoKit(log.NewNopLogger())),
+								Timeout:            time.Minute,
+							})
+						)
+						ruleGroup := func(userID, namespace, name, record string) *rulespb.RuleGroupDesc {
+							return &rulespb.RuleGroupDesc{User: userID, Namespace: namespace, Name: name, Interval: interval, Rules: []*rulespb.RuleDesc{{Record: record, Expr: "1"}}}
+						}
+						var (
+							groupA1 = ruleGroup(user1, "namespace", "group-a", "a")
+							groupB1 = ruleGroup(user1, namespaceB, "group-b", "b")
+							// This rule group has the same name as groupB1, in another namespace.
+							// It stays on this ruler, except in the all case.
+							groupB1Other = ruleGroup(user1, "other", "group-b", "b2")
+							// This ruler never loads group-c.
+							groupC1 = ruleGroup(user1, "namespace", "group-c", "c")
+							// group-e leaves both maps in the second sync, as a deleted rule group does.
+							groupE1 = ruleGroup(user1, "namespace", "group-e", "e")
+							groupA2 = ruleGroup(user2, "namespace", "group-a", "a")
+							groupB2 = ruleGroup(user2, namespaceB, "group-b", "b")
+							// user-2 gets group-d in the second sync.
+							// So the rules manager of user-2 also runs Update in that sync.
+							groupD2 = ruleGroup(user2, "namespace", "group-d", "d")
+						)
+
+						factory := DefaultTenantManagerFactory(cfg, pusher, queryable, promRules.EngineQueryFunc(eng, queryable), fs, &NoopMultiTenantConcurrencyController{}, options.limits, nil)
+						m, err := NewDefaultMultiTenantManager(cfg, factory, reg, options.logger, nil, options.limits, fs)
+						require.NoError(t, err)
+						t.Cleanup(m.Stop)
+
+						syncRuleGroups := func(ownedByUser, ownedElsewhereByUser map[string]rulespb.RuleGroupList) {
+							if partialSync {
+								m.SyncPartialRuleGroups(ctx, ownedByUser, ownedElsewhereByUser)
+							} else {
+								m.SyncFullRuleGroups(ctx, ownedByUser, ownedElsewhereByUser)
+							}
+						}
+
+						syncRuleGroups(map[string]rulespb.RuleGroupList{
+							user1: {groupA1, groupB1, groupB1Other, groupE1},
+							user2: {groupA2, groupB2},
+						}, nil)
+						m.Start()
+
+						// Wait until all groups have written a sample.
+						// Then all groups have series to mark stale.
+						time.Sleep(3 * interval)
+						synctest.Wait()
+						for _, record := range []string{"a", "b", "b2", "e"} {
+							require.Positive(t, pusher.samples(user1, record))
+						}
+						for _, record := range []string{"a", "b"} {
+							require.Positive(t, pusher.samples(user2, record))
+						}
+						// Two rule groups of user-1 have the same name, so the test indexes the rule groups by key.
+						groupsByKey := func(userID string) map[string]*promRules.Group {
+							groups := map[string]*promRules.Group{}
+							for _, g := range m.GetRules(userID) {
+								groups[promRules.GroupKey(g.File(), g.Name())] = g
+							}
+							return groups
+						}
+						loaded1, loaded2 := groupsByKey(user1), groupsByKey(user2)
+						require.Len(t, loaded1, 4)
+						require.Len(t, loaded2, 2)
+
+						// Another ruler always owns group-c of user-1.
+						// The counter must count only the rule groups that this ruler stops.
+						ownedByUser := map[string]rulespb.RuleGroupList{user2: {groupA2, groupB2, groupD2}}
+						ownedElsewhereByUser := map[string]rulespb.RuleGroupList{user1: {groupC1}}
+						expectedUnloaded := 0
+						switch moved {
+						case "none":
+							ownedByUser[user1] = rulespb.RuleGroupList{groupA1, groupB1Other}
+						case "group-b":
+							ownedByUser[user1] = rulespb.RuleGroupList{groupA1, groupB1Other}
+							ownedElsewhereByUser[user1] = append(ownedElsewhereByUser[user1], groupB1)
+							expectedUnloaded = 1
+						case "all":
+							// A full sync does not list a user with no owned rule groups.
+							// A partial sync lists such a user with no rule groups.
+							if partialSync {
+								ownedByUser[user1] = nil
+							}
+							ownedElsewhereByUser[user1] = append(ownedElsewhereByUser[user1], groupA1, groupB1, groupB1Other)
+						}
+						syncRuleGroups(ownedByUser, ownedElsewhereByUser)
+
+						// The manager of a removed user stops in the background.
+						// After the wait, the sample counts of the stopped rule groups of user-1 are final.
+						synctest.Wait()
+						samplesA, samplesB := pusher.samples(user1, "a"), pusher.samples(user1, "b")
+
+						// A removed group writes its stale markers 2 intervals after it stops.
+						time.Sleep(4 * interval)
+						synctest.Wait()
+
+						if moved == "none" {
+							require.Positive(t, pusher.staleMarkers(user1, "b"))
+						} else {
+							require.Zero(t, pusher.staleMarkers(user1, "b"))
+						}
+						require.Zero(t, pusher.staleMarkers(user1, "a"))
+						require.Zero(t, pusher.staleMarkers(user1, "b2"))
+						// In the all case, the rules manager of user-1 stops without stale markers, also for group-e.
+						if moved == "all" {
+							require.Zero(t, pusher.staleMarkers(user1, "e"))
+						} else {
+							require.Positive(t, pusher.staleMarkers(user1, "e"))
+						}
+						require.Equal(t, samplesB, pusher.samples(user1, "b"))
+
+						expectedMetrics := `
+							# HELP cortex_ruler_rule_groups_unloaded_total Total number of rule groups that this ruler stopped without stale markers because another ruler owns them now, while the user keeps other rule groups on this ruler.
+							# TYPE cortex_ruler_rule_groups_unloaded_total counter
+						`
+						if moved == "all" {
+							// The manager of user-1 stops without stale markers.
+							// Its counter series goes away.
+							require.Empty(t, m.GetRules(user1))
+							require.Equal(t, samplesA, pusher.samples(user1, "a"))
+						} else {
+							// group-b and group-e leave the rules manager.
+							// The rules manager keeps the same group-a and the same group-b of the other namespace.
+							// So these rule groups keep their state.
+							groups := groupsByKey(user1)
+							require.Len(t, groups, 2)
+							for key, g := range groups {
+								require.Same(t, loaded1[key], g)
+							}
+							expectedMetrics += fmt.Sprintf("cortex_ruler_rule_groups_unloaded_total{user=%q} %d\n", user1, expectedUnloaded)
+						}
+
+						// The rule groups of user-2 stay loaded and write no stale markers.
+						groups := groupsByKey(user2)
+						require.Len(t, groups, 3)
+						for key, g := range groups {
+							if g.Name() != groupD2.Name {
+								require.Same(t, loaded2[key], g)
+							}
+						}
+						require.Zero(t, pusher.staleMarkers(user2, "a"))
+						require.Zero(t, pusher.staleMarkers(user2, "b"))
+						expectedMetrics += fmt.Sprintf("cortex_ruler_rule_groups_unloaded_total{user=%q} 0\n", user2)
+
+						require.NoError(t, promtest.GatherAndCompare(reg, strings.NewReader(expectedMetrics), "cortex_ruler_rule_groups_unloaded_total"))
+					})
+				})
+			}
+		}
+	}
+}
+
+// staleMarkerPusher counts the samples and the stale markers that it receives for each user and metric name.
+type staleMarkerPusher struct {
+	mtx         sync.Mutex
+	sampleCount map[string]int
+	staleCount  map[string]int
+}
+
+func (p *staleMarkerPusher) Push(ctx context.Context, req *mimirpb.WriteRequest) (*mimirpb.WriteResponse, error) {
+	userID, err := user.ExtractOrgID(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	p.mtx.Lock()
+	defer p.mtx.Unlock()
+
+	for _, ts := range req.Timeseries {
+		key := userID + "/" + mimirpb.FromLabelAdaptersToLabels(ts.Labels).Get(model.MetricNameLabel)
+		for _, s := range ts.Samples {
+			if value.IsStaleNaN(s.Value) {
+				p.staleCount[key]++
+			} else {
+				p.sampleCount[key]++
+			}
+		}
+	}
+	return &mimirpb.WriteResponse{}, nil
+}
+
+func (p *staleMarkerPusher) samples(userID, name string) int {
+	p.mtx.Lock()
+	defer p.mtx.Unlock()
+	return p.sampleCount[userID+"/"+name]
+}
+
+func (p *staleMarkerPusher) staleMarkers(userID, name string) int {
+	p.mtx.Lock()
+	defer p.mtx.Unlock()
+	return p.staleCount[userID+"/"+name]
+}
+
+func TestDefaultMultiTenantManager_SyncRuleGroups_ShouldKeepTheForStateOfAlertsThatMoveToAnotherRuler(t *testing.T) {
+	t.Parallel()
+
+	const (
+		interval = time.Second
+		userID   = "user-1"
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			ctx    = t.Context()
+			st     = teststorage.New(t)
+			pusher = &storagePusher{st: st}
+			eng    = promql.NewEngine(promql.EngineOpts{
+				MaxSamples:         1e6,
+				ActiveQueryTracker: newTestActiveQueryTracker(t, util_log.SlogFromGoKit(log.NewNopLogger())),
+				Timeout:            time.Minute,
+			})
+			alerts = &rulespb.RuleGroupDesc{User: userID, Namespace: "namespace", Name: "alerts", Interval: interval, Rules: []*rulespb.RuleDesc{{Alert: "alert", Expr: "1", For: 3 * interval}}}
+			// The user keeps this rule group on the old ruler, so the rules manager of the user keeps running there.
+			keep = &rulespb.RuleGroupDesc{User: userID, Namespace: "namespace", Name: "keep", Interval: interval, Rules: []*rulespb.RuleDesc{{Record: "keep", Expr: "1"}}}
+		)
+		startRuler := func() *DefaultMultiTenantManager {
+			cfg := defaultRulerConfig(t)
+			options := applyPrepareOptions(t, cfg.Ring.Common.InstanceID)
+			fs := afero.NewMemMapFs()
+			factory := DefaultTenantManagerFactory(cfg, pusher, st, promRules.EngineQueryFunc(eng, st), fs, &NoopMultiTenantConcurrencyController{}, options.limits, nil)
+			m, err := NewDefaultMultiTenantManager(cfg, factory, prometheus.NewRegistry(), options.logger, nil, options.limits, fs)
+			require.NoError(t, err)
+			t.Cleanup(m.Stop)
+			m.Start()
+			return m
+		}
+		activeAlert := func(m *DefaultMultiTenantManager) *promRules.Alert {
+			for _, g := range m.GetRules(userID) {
+				if g.Name() == alerts.Name {
+					active := g.AlertingRules()[0].ActiveAlerts()
+					require.Len(t, active, 1)
+					return active[0]
+				}
+			}
+			require.FailNow(t, "the ruler has no rule group "+alerts.Name)
+			return nil
+		}
+		oldRuler, newRuler := startRuler(), startRuler()
+
+		oldRuler.SyncFullRuleGroups(ctx, map[string]rulespb.RuleGroupList{userID: {alerts, keep}}, nil)
+		time.Sleep(10 * interval)
+		synctest.Wait()
+		before := activeAlert(oldRuler)
+		require.Equal(t, promRules.StateFiring, before.State)
+
+		// The new ruler restores the `for` state of the alerts after its second evaluation of the rule group. It
+		// writes no ALERTS_FOR_STATE sample before the restore. A stale marker from the old ruler comes two intervals
+		// after the stop. So with this delay, such a marker is the newest sample of the series when the new ruler
+		// restores.
+		oldRuler.SyncFullRuleGroups(ctx, map[string]rulespb.RuleGroupList{userID: {keep}}, map[string]rulespb.RuleGroupList{userID: {alerts}})
+		time.Sleep(2 * interval)
+		newRuler.SyncFullRuleGroups(ctx, map[string]rulespb.RuleGroupList{userID: {alerts}}, nil)
+		time.Sleep(5 * interval)
+		synctest.Wait()
+
+		// ALERTS_FOR_STATE has a precision of one second.
+		require.Equal(t, before.ActiveAt.Unix(), activeAlert(newRuler).ActiveAt.Unix(), "the new ruler should restore the active time of the alert")
+		require.Empty(t, pusher.appendErrors())
+	})
+}
+
+// storagePusher writes the samples that it receives to a storage that the rulers also query.
+type storagePusher struct {
+	st storage.Storage
+
+	mtx  sync.Mutex
+	errs []error
+}
+
+func (p *storagePusher) Push(ctx context.Context, req *mimirpb.WriteRequest) (*mimirpb.WriteResponse, error) {
+	var errs []error
+	app := p.st.Appender(ctx)
+	for _, ts := range req.Timeseries {
+		lbls := mimirpb.FromLabelAdaptersToLabels(ts.Labels)
+		for _, s := range ts.Samples {
+			if _, err := app.Append(0, lbls, s.TimestampMs, s.Value); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	if err := app.Commit(); err != nil {
+		errs = append(errs, err)
+	}
+
+	p.mtx.Lock()
+	defer p.mtx.Unlock()
+	p.errs = append(p.errs, errs...)
+	return &mimirpb.WriteResponse{}, nil
+}
+
+func (p *storagePusher) appendErrors() []error {
+	p.mtx.Lock()
+	defer p.mtx.Unlock()
+	return p.errs
 }
 
 func getManager(m *DefaultMultiTenantManager, user string) RulesManager {
