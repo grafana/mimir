@@ -1461,6 +1461,88 @@ func TestBlocksStoreQuerier_Select(t *testing.T) {
 					cortex_querier_blocks_consistency_checks_total 1
 			`,
 		},
+		"no blocks are filtered out for subset label shards": {
+			finderResult: bucketindex.Blocks{
+				{ID: block1, CompactorShardID: "1_of_4"},
+				{ID: block2, CompactorShardID: "2_of_4"},
+				{ID: block3, CompactorShardID: "3_of_4"},
+				{ID: block4, CompactorShardID: "4_of_4"},
+			},
+			queryShardID: "2_of_4_by_job",
+			storeSetResponses: []interface{}{
+				map[BlocksStoreClient][][]ulid.ULID{
+					&storeGatewayClientMock{remoteAddr: "1.1.1.1", mockedSeriesResponses: newSeriesResponseBuilder().
+						addValue(metricNameLabel, minT, 1).
+						addValue(metricNameLabel, minT+1, 2).
+						addBlocks(block1, block2, block3, block4).
+						build(),
+					}: {{block1, block2, block3, block4}},
+				},
+			},
+			limits:       &blocksStoreLimitsMock{},
+			queryLimiter: noOpQueryLimiter,
+			expectedSeries: []seriesResult{
+				{
+					lbls: metricNameLabel,
+					values: []valueResult{
+						{t: minT, v: 1},
+						{t: minT + 1, v: 2},
+					},
+				},
+			},
+			expectedMetrics: `
+					# HELP cortex_querier_blocks_found_total Number of blocks found based on query time range.
+					# TYPE cortex_querier_blocks_found_total counter
+					cortex_querier_blocks_found_total 4
+
+					# HELP cortex_querier_blocks_queried_total Number of blocks queried to satisfy query. Compared to blocks found, some blocks may have been filtered out thanks to query and compactor sharding.
+					# TYPE cortex_querier_blocks_queried_total counter
+					cortex_querier_blocks_queried_total 4
+
+					# HELP cortex_querier_blocks_with_compactor_shard_but_incompatible_query_shard_total Blocks that couldn't be checked for query and compactor sharding optimization due to incompatible shard counts.
+					# TYPE cortex_querier_blocks_with_compactor_shard_but_incompatible_query_shard_total counter
+					cortex_querier_blocks_with_compactor_shard_but_incompatible_query_shard_total 0
+
+					# HELP cortex_querier_storegateway_instances_hit_per_query Number of store-gateway instances hit for a single query.
+					# TYPE cortex_querier_storegateway_instances_hit_per_query histogram
+					cortex_querier_storegateway_instances_hit_per_query_bucket{le="0"} 0
+					cortex_querier_storegateway_instances_hit_per_query_bucket{le="1"} 1
+					cortex_querier_storegateway_instances_hit_per_query_bucket{le="2"} 1
+					cortex_querier_storegateway_instances_hit_per_query_bucket{le="4"} 1
+					cortex_querier_storegateway_instances_hit_per_query_bucket{le="8"} 1
+					cortex_querier_storegateway_instances_hit_per_query_bucket{le="16"} 1
+					cortex_querier_storegateway_instances_hit_per_query_bucket{le="32"} 1
+					cortex_querier_storegateway_instances_hit_per_query_bucket{le="64"} 1
+					cortex_querier_storegateway_instances_hit_per_query_bucket{le="128"} 1
+					cortex_querier_storegateway_instances_hit_per_query_bucket{le="256"} 1
+					cortex_querier_storegateway_instances_hit_per_query_bucket{le="512"} 1
+					cortex_querier_storegateway_instances_hit_per_query_bucket{le="1024"} 1
+					cortex_querier_storegateway_instances_hit_per_query_bucket{le="2048"} 1
+					cortex_querier_storegateway_instances_hit_per_query_bucket{le="+Inf"} 1
+					cortex_querier_storegateway_instances_hit_per_query_sum 1
+					cortex_querier_storegateway_instances_hit_per_query_count 1
+
+					# HELP cortex_querier_storegateway_refetches_per_query Number of re-fetches attempted while querying store-gateway instances due to missing blocks.
+					# TYPE cortex_querier_storegateway_refetches_per_query histogram
+					cortex_querier_storegateway_refetches_per_query_bucket{le="0"} 1
+					cortex_querier_storegateway_refetches_per_query_bucket{le="1"} 1
+					cortex_querier_storegateway_refetches_per_query_bucket{le="2"} 1
+					cortex_querier_storegateway_refetches_per_query_bucket{le="+Inf"} 1
+					cortex_querier_storegateway_refetches_per_query_sum 0
+					cortex_querier_storegateway_refetches_per_query_count 1
+					# HELP cortex_querier_query_storegateway_chunks_total Number of chunks received from store gateways at query time.
+					# TYPE cortex_querier_query_storegateway_chunks_total counter
+					cortex_querier_query_storegateway_chunks_total 2
+
+					# HELP cortex_querier_blocks_consistency_checks_failed_total Total number of queries that failed consistency checks. A failed consistency check means that some of at least one block which had to be queried wasn't present in any of the store-gateways.
+					# TYPE cortex_querier_blocks_consistency_checks_failed_total counter
+					cortex_querier_blocks_consistency_checks_failed_total 0
+
+					# HELP cortex_querier_blocks_consistency_checks_total Total number of queries that needed to run with consistency checks. A consistency check is required when querying blocks from store-gateways to make sure that all blocks are queried.
+					# TYPE cortex_querier_blocks_consistency_checks_total counter
+					cortex_querier_blocks_consistency_checks_total 1
+			`,
+		},
 		"all blocks are queried if shards don't match": {
 			finderResult: bucketindex.Blocks{
 				{ID: block1, CompactorShardID: "1_of_4"},
