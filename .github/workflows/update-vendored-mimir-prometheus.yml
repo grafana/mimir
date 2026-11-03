@@ -197,11 +197,9 @@ jobs:
           if [[ ! "$MIMIR_BRANCH" =~ ^(main|release[^/]*|r[0-9]{3})$ ]]; then
             not_synced "the target branch is not a protected branch, so its code is not run here"
           fi
-          if [ ! -d "$tool" ]; then
-            not_synced "the target branch doesn't have the sync tool"
-          fi
+          # Also fails if the target branch doesn't have the tool.
           if ! deps=$(go list -deps -f '{{if not .Standard}}{{.ImportPath}}{{end}}' "./$tool"); then
-            not_synced "could not check the sync tool's dependencies, see the [workflow run]($RUN_URL)"
+            not_synced "could not check the sync tool's dependencies (the target branch may not have the tool), see the [workflow run]($RUN_URL)"
           fi
           # Dots escaped so that only Mimir's own path matches. Blank lines are ignored, as they name no package.
           if grep -qvE '^(github\.com/grafana/mimir/|$)' <<<"$deps"; then
