@@ -322,6 +322,9 @@ type QueryShardingOptions struct {
 	// TotalQueries is the number of time splits sharing the downstream query budget.
 	// Zero means one query.
 	TotalQueries int32
+	// SubsetLabelSharding enables supported rewrites that partition the whole
+	// expression by a subset of labels before falling back to ordinary sharding.
+	SubsetLabelSharding bool
 }
 
 // NewQuerySharder creates a sharder that owns limits, the rewrite timeout, and accounting.
@@ -366,15 +369,23 @@ func (s *QuerySharder) Shard(ctx context.Context, tenantIDs []string, expr parse
 		return nil, err
 	}
 
-	analysis, err := astmapper.NewShardingAnalyzer(s.logger).Analyze(expr)
-	if err != nil {
-		return nil, err
+	var byLabels []string
+	if options.SubsetLabelSharding {
+		byLabels = astmapper.SubsetShardingLabels(expr)
 	}
-	if !analysis.WillShardAllSelectors || analysis.ShardedSelectors == 0 {
-		return nil, nil
+	legsPerShard := 1
+	if len(byLabels) == 0 {
+		analysis, err := astmapper.NewShardingAnalyzer(s.logger).Analyze(expr)
+		if err != nil {
+			return nil, err
+		}
+		if !analysis.WillShardAllSelectors || analysis.ShardedSelectors == 0 {
+			return nil, nil
+		}
+		legsPerShard = analysis.ShardedSelectors
 	}
 
-	totalShards, err = s.shardCount(ctx, tenantIDs, expr, totalShards, analysis.ShardedSelectors, options, log)
+	totalShards, err := s.shardCount(ctx, tenantIDs, expr, totalShards, legsPerShard, options, log)
 	if err != nil {
 		log.DebugLog("msg", "calculating the number of shards for the query failed", "err", err)
 		return nil, err
@@ -389,10 +400,17 @@ func (s *QuerySharder) Shard(ctx context.Context, tenantIDs []string, expr parse
 		"total shards", totalShards,
 	)
 
-	mapperStats := astmapper.NewMapperStats()
-	mapper := astmapper.NewQueryShardSummer(totalShards, s.squasher, s.logger, mapperStats)
-	shardedExpr, err := mapper.Map(ctx, expr)
-	shardedQueries := mapperStats.GetShardedQueries()
+	var shardedExpr parser.Expr
+	var shardedQueries int
+	if len(byLabels) > 0 {
+		shardedExpr, err = astmapper.ShardByLabels(ctx, expr, byLabels, totalShards, s.squasher)
+		shardedQueries = totalShards
+	} else {
+		mapperStats := astmapper.NewMapperStats()
+		mapper := astmapper.NewQueryShardSummer(totalShards, s.squasher, s.logger, mapperStats)
+		shardedExpr, err = mapper.Map(ctx, expr)
+		shardedQueries = mapperStats.GetShardedQueries()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -485,8 +503,10 @@ func (s *QuerySharder) shardCount(ctx context.Context, tenantIDs []string, expr 
 		}
 	}
 
-	// Round up to a power of two to mesh with compactor shards and let the querier
-	// prune blocks. Apply this last, after all per-query adjustments.
+	// Preserve power-of-two shard counts for both rewrites. Ordinary sharding needs
+	// this to mesh with compactor shards and let the querier prune blocks. Subset-label
+	// sharding cannot use that pruning, but keeps the same shard-count policy.
+	// Apply this last, after all per-query adjustments.
 	if totalShards > 1 {
 		prevTotalShards := totalShards
 		totalShards = util_math.NextPowerTwo(totalShards)
