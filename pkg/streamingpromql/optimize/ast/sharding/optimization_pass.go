@@ -93,7 +93,13 @@ func (o *OptimizationPass) shard(ctx context.Context, tenantIDs []string, origin
 		}
 	}
 
-	shardedExpr, err := o.sharder.Shard(ctx, tenantIDs, expr, originalExpression, timeRange, lookbackDelta, requestedShardCount, totalQueries)
+	shardedExpr, err := o.sharder.Shard(ctx, tenantIDs, expr, querymiddleware.QueryShardingOptions{
+		OriginalExpression:  originalExpression,
+		TimeRange:           timeRange,
+		LookbackDelta:       lookbackDelta,
+		RequestedShardCount: requestedShardCount,
+		TotalQueries:        totalQueries,
+	})
 	if err != nil {
 		return nil, err
 	}

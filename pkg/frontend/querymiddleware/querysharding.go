@@ -134,7 +134,13 @@ func (s *querySharding) Do(ctx context.Context, r MetricsQueryRequest) (Response
 	// current hints for this request, so it is correct to replace them. Only the non-MQE cardinality
 	// estimation middleware puts an estimate in the hints, so only that approach needs this.
 	shardingCtx := ContextWithRequestHints(ctx, r.GetHints())
-	shardedQuery, err := s.sharder.Shard(shardingCtx, tenantIDs, queryExpr, r.GetQuery(), timeRange, r.GetLookbackDelta(), requestedShardCount, totalQueries)
+	shardedQuery, err := s.sharder.Shard(shardingCtx, tenantIDs, queryExpr, QueryShardingOptions{
+		OriginalExpression:  r.GetQuery(),
+		TimeRange:           timeRange,
+		LookbackDelta:       r.GetLookbackDelta(),
+		RequestedShardCount: requestedShardCount,
+		TotalQueries:        totalQueries,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -306,6 +312,19 @@ type ShardingLimits interface {
 	QueryShardingMaxShardedQueries(userID string) int
 }
 
+// QueryShardingOptions contains the per-query inputs used to select and size a rewrite.
+type QueryShardingOptions struct {
+	RequestedShardCount int
+	// OriginalExpression, TimeRange and LookbackDelta are passed to the sharder's cardinality estimator.
+	OriginalExpression string
+	TimeRange          types.QueryTimeRange
+	LookbackDelta      time.Duration
+	// TotalQueries is the number of time splits sharing the downstream query budget.
+	// Zero means one query.
+	TotalQueries int32
+}
+
+// NewQuerySharder creates a sharder that owns limits, the rewrite timeout, and accounting.
 func NewQuerySharder(
 	squasher astmapper.Squasher,
 	limit ShardingLimits,
@@ -328,21 +347,38 @@ func NewQuerySharder(
 //
 // expr may be modified in place, including if an error is returned.
 //
-// Shard passes originalExpression, timeRange and lookbackDelta to the sharder's estimator. Shard calls
+// Shard passes options.OriginalExpression, options.TimeRange and options.LookbackDelta to the sharder's estimator. Shard calls
 // the estimator only if expr can be sharded, because the shard count needs no estimate otherwise.
 //
 // If the query can't be sharded, Shard returns nil and no error, and expr is unchanged.
-func (s *QuerySharder) Shard(ctx context.Context, tenantIDs []string, expr parser.Expr, originalExpression string, timeRange types.QueryTimeRange, lookbackDelta time.Duration, requestedShardCount int, totalQueries int32) (parser.Expr, error) {
+func (s *QuerySharder) Shard(ctx context.Context, tenantIDs []string, expr parser.Expr, options QueryShardingOptions) (parser.Expr, error) {
 	log := spanlogger.FromContext(ctx, s.logger)
 	log.DebugLog("msg", "attempting query sharding", "query", expr)
 	s.metrics.shardingAttempts.Inc()
+	ctx, cancel := context.WithTimeoutCause(ctx, shardingTimeout, fmt.Errorf("%w: %s", context.DeadlineExceeded, "timeout while rewriting the input query into a shardable query"))
+	defer cancel()
 
-	totalShards, err := s.getShardsForQuery(ctx, tenantIDs, expr, originalExpression, timeRange, lookbackDelta, requestedShardCount, totalQueries, log)
+	totalShards := validation.SmallestPositiveIntPerTenant(tenantIDs, s.limit.QueryShardingTotalShards)
+	if totalShards <= 1 || !s.withinRegexpLimit(tenantIDs, expr, log) {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	analysis, err := astmapper.NewShardingAnalyzer(s.logger).Analyze(expr)
+	if err != nil {
+		return nil, err
+	}
+	if !analysis.WillShardAllSelectors || analysis.ShardedSelectors == 0 {
+		return nil, nil
+	}
+
+	totalShards, err = s.shardCount(ctx, tenantIDs, expr, totalShards, analysis.ShardedSelectors, options, log)
 	if err != nil {
 		log.DebugLog("msg", "calculating the number of shards for the query failed", "err", err)
 		return nil, err
 	}
-
 	if totalShards <= 1 {
 		log.DebugLog("msg", "query sharding is disabled for this query or tenant")
 		return nil, nil
@@ -353,56 +389,31 @@ func (s *QuerySharder) Shard(ctx context.Context, tenantIDs []string, expr parse
 		"total shards", totalShards,
 	)
 
-	shardedExpr, shardingStats, err := s.shardQuery(ctx, expr, totalShards)
+	mapperStats := astmapper.NewMapperStats()
+	mapper := astmapper.NewQueryShardSummer(totalShards, s.squasher, s.logger, mapperStats)
+	shardedExpr, err := mapper.Map(ctx, expr)
+	shardedQueries := mapperStats.GetShardedQueries()
 	if err != nil {
 		return nil, err
 	}
 
-	if shardingStats.GetShardedQueries() == 0 {
+	if shardedExpr == nil || shardedQueries == 0 {
 		// The query can't be sharded, fallback to execute it via queriers.
 		log.DebugLog("msg", "query is not supported for being rewritten into a shardable query")
 		return nil, nil
 	}
 
-	log.DebugLog("msg", "query has been rewritten into a shardable query", "rewritten", shardedExpr, "sharded_queries", shardingStats.GetShardedQueries())
+	log.DebugLog("msg", "query has been rewritten into a shardable query", "rewritten", shardedExpr, "sharded_queries", shardedQueries)
 
-	// Update metrics.
 	s.metrics.shardingSuccesses.Inc()
-	s.metrics.shardedQueries.Add(float64(shardingStats.GetShardedQueries()))
-	s.metrics.shardedQueriesPerQuery.Observe(float64(shardingStats.GetShardedQueries()))
-
-	// Update query stats.
-	queryStats := stats.FromContext(ctx)
-	queryStats.AddShardedQueries(uint32(shardingStats.GetShardedQueries()))
+	s.metrics.shardedQueries.Add(float64(shardedQueries))
+	s.metrics.shardedQueriesPerQuery.Observe(float64(shardedQueries))
+	stats.FromContext(ctx).AddShardedQueries(uint32(shardedQueries))
 	return shardedExpr, nil
 }
 
-// shardQuery attempts to rewrite the input query in a shardable way. Returns the rewritten query
-// to be executed by PromQL engine with shardedQueryable or an empty string if the input query
-// can't be sharded.
-func (s *QuerySharder) shardQuery(ctx context.Context, expr parser.Expr, totalShards int) (parser.Expr, *astmapper.MapperStats, error) {
-	stats := astmapper.NewMapperStats()
-	ctx, cancel := context.WithTimeoutCause(ctx, shardingTimeout, fmt.Errorf("%w: %s", context.DeadlineExceeded, "timeout while rewriting the input query into a shardable query"))
-	defer cancel()
-
-	summer := astmapper.NewQueryShardSummer(totalShards, s.squasher, s.logger, stats)
-	shardedQuery, err := summer.Map(ctx, expr)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	return shardedQuery, stats, nil
-}
-
-// getShardsForQuery calculates and return the number of shards that should be used to run the query.
-func (s *QuerySharder) getShardsForQuery(ctx context.Context, tenantIDs []string, queryExpr parser.Expr, originalExpression string, timeRange types.QueryTimeRange, lookbackDelta time.Duration, requestedShardCount int, totalQueries int32, spanLog *spanlogger.SpanLogger) (int, error) {
-	// Check the default number of shards configured for the given tenant.
-	totalShards := validation.SmallestPositiveIntPerTenant(tenantIDs, s.limit.QueryShardingTotalShards)
-	if totalShards <= 1 {
-		return 1, nil
-	}
-
-	// Ensure there's no regexp matcher longer than the configured limit.
+// withinRegexpLimit reports whether the query's regexp matchers permit sharding.
+func (s *QuerySharder) withinRegexpLimit(tenantIDs []string, queryExpr parser.Expr, spanLog *spanlogger.SpanLogger) bool {
 	maxRegexpSizeBytes := validation.SmallestPositiveNonZeroIntPerTenant(tenantIDs, s.limit.QueryShardingMaxRegexpSizeBytes)
 	if maxRegexpSizeBytes > 0 {
 		if longest := longestRegexpMatcherBytes(queryExpr); longest > maxRegexpSizeBytes {
@@ -412,10 +423,17 @@ func (s *QuerySharder) getShardsForQuery(ctx context.Context, tenantIDs []string
 				"limit bytes", maxRegexpSizeBytes,
 			)
 
-			return 1, nil
+			return false
 		}
 	}
+	return true
+}
 
+// shardCount applies the per-query adjustments to the tenant's shard count.
+// legsPerShard is the number of downstream queries the selected rewrite produces per shard.
+func (s *QuerySharder) shardCount(ctx context.Context, tenantIDs []string, expr parser.Expr, totalShards, legsPerShard int, options QueryShardingOptions, spanLog *spanlogger.SpanLogger) (int, error) {
+	requestedShardCount := options.RequestedShardCount
+	totalQueries := max(options.TotalQueries, 1)
 	if requestedShardCount > 0 {
 		spanLog.DebugLog(
 			"msg", "number of shards has been adjusted to match the requested shard count",
@@ -425,28 +443,10 @@ func (s *QuerySharder) getShardsForQuery(ctx context.Context, tenantIDs []string
 		totalShards = requestedShardCount
 	}
 
-	// Calculate how many legs are shardable.
-	analyzer := astmapper.NewShardingAnalyzer(s.logger)
-	result, err := analyzer.Analyze(queryExpr)
-	if err != nil {
-		return 0, err
-	}
-
-	spanLog.DebugLog(
-		"msg", "computed number of shardable legs for the query",
-		"shardable legs", result.ShardedSelectors,
-		"can shard all selectors", result.WillShardAllSelectors,
-	)
-
-	if !result.WillShardAllSelectors || result.ShardedSelectors == 0 {
-		// If we can't shard all selectors, then we won't shard the query at all.
-		return 1, nil
-	}
-
-	// Get the estimate only after the checks above, and only if more than one shard is possible,
-	// because a query that runs unsharded doesn't need it.
+	// Get the estimate only after the eligibility checks in Shard, and only if more than one shard is
+	// possible, because a query that runs unsharded doesn't need it.
 	if totalShards > 1 && s.estimator != nil && s.maxSeriesPerShard > 0 {
-		seriesCount, err := s.estimator.EstimateSeriesCount(ctx, originalExpression, queryExpr, timeRange, lookbackDelta)
+		seriesCount, err := s.estimator.EstimateSeriesCount(ctx, options.OriginalExpression, expr, options.TimeRange, options.LookbackDelta)
 		if err != nil {
 			return 0, err
 		}
@@ -468,13 +468,11 @@ func (s *QuerySharder) getShardsForQuery(ctx context.Context, tenantIDs []string
 		}
 	}
 
-	numShardableLegs := result.ShardedSelectors
-
 	// If total queries is provided through hints, then we adjust the number of shards for the query
 	// based on the configured max sharded queries limit.
 	if maxShardedQueries := validation.SmallestPositiveIntPerTenant(tenantIDs, s.limit.QueryShardingMaxShardedQueries); maxShardedQueries > 0 {
 		prevTotalShards := totalShards
-		totalShards = max(1, min(totalShards, (maxShardedQueries/int(totalQueries))/numShardableLegs))
+		totalShards = max(1, min(totalShards, (maxShardedQueries/int(totalQueries))/legsPerShard))
 
 		if prevTotalShards != totalShards {
 			spanLog.DebugLog(
@@ -482,16 +480,13 @@ func (s *QuerySharder) getShardsForQuery(ctx context.Context, tenantIDs []string
 				"updated total shards", totalShards,
 				"previous total shards", prevTotalShards,
 				"max sharded queries", maxShardedQueries,
-				"shardable legs", numShardableLegs,
+				"shardable legs", legsPerShard,
 				"total queries", totalQueries)
 		}
 	}
 
-	// Round the final shard count up to the next power of two so it always meshes with
-	// (is a divisor or multiple of) the compactor shard count, which is itself enforced to be a
-	// power of two. This is what allows the querier to prune blocks that cannot possibly hold a
-	// given query shard. It's applied last so that whatever value the adjustments above produced
-	// ends up being a power of two.
+	// Round up to a power of two to mesh with compactor shards and let the querier
+	// prune blocks. Apply this last, after all per-query adjustments.
 	if totalShards > 1 {
 		prevTotalShards := totalShards
 		totalShards = util_math.NextPowerTwo(totalShards)
