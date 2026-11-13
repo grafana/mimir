@@ -36,6 +36,7 @@
 ### Tools
 
 * [ENHANCEMENT] query-tee: Proxy the experimental `/api/v1/search/metadata` endpoint to all backends. #17613
+* [BUGFIX] query-tee: Stream preferred responses and discard secondary response bodies when no response comparator is active, avoiding buffering large response bodies in memory. Requests sent only to the preferred backend also stream. #17341
 
 
 ## 3.3.0-rc.0
