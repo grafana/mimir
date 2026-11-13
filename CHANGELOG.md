@@ -362,6 +362,7 @@
 
 * [ENHANCEMENT] query-tee: Add per-backend `include_tenants` option to the `-backend.config-file` configuration. Only requests whose `X-Scope-OrgID` tenants are all included are sent to that backend, while the preferred backend always receives all traffic. #16879
 * [ENHANCEMENT] query-tee: Proxy the `/api/v1/format_query` and `/api/v1/search/*` endpoints to all backends. #16879 #17067
+* [ENHANCEMENT] query-tee: Restore mirroring of the `/api/v1/cardinality/*` endpoints. With a preferred backend configured, preferred response bodies stream to the client and secondary response bodies are discarded without buffering.
 * [ENHANCEMENT] query-tee: Add support for pprof profiling endpoints (`/debug/pprof/*`). These are exposed on the metrics port (`-server.metrics-port`). #17090 #17159 #17160
 * [ENHANCEMENT] kafkatool: Cap the ApiVersions request at version 4, so the tool keeps working with Kafka-compatible backends that close the connection on ApiVersions v5, such as WarpStream. #17560
 * [BUGFIX] query-tee: Don't serve the `/debug/pprof/*` endpoints from the preferred backend when `-proxy.passthrough-non-registered-routes` is enabled. #17090 #17159
