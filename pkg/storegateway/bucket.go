@@ -117,6 +117,8 @@ type BucketStore struct {
 	countGate gate.Gate
 	// countBlockConcurrency is how many blocks one count request reads at once.
 	countBlockConcurrency int
+	// countPostingsPlansMaxBytes is defaultCountPostingsPlansMaxBytes, lowered by tests.
+	countPostingsPlansMaxBytes int64
 
 	// cardinalityEstimateMaxIndexBytes, when set, returns the tenant's limit on the index bytes one estimate may read.
 	cardinalityEstimateMaxIndexBytes func() int64
@@ -277,6 +279,29 @@ func NewBucketStore(
 		userID:                 userID,
 		maxSeriesPerBatch:      bucketStoreConfig.StreamingBatchSize,
 		postingsStrategy:       postingsStrategy,
+		logger:                      log.NewNopLogger(),
+		bkt:                         bkt,
+		bucketIndexMeta:             bucketIndexMeta,
+		fetcher:                     fetcher,
+		dir:                         dir,
+		indexCache:                  noopCache{},
+		blockSet:                    newBucketBlockSet(),
+		blockSyncConcurrency:        bucketStoreConfig.BlockSyncConcurrency,
+		queryGate:                   gate.NewNoop(),
+		lazyLoadingGate:             gate.NewNoop(),
+		countGate:                   gate.NewNoop(),
+		countBlockConcurrency:       max(1, bucketStoreConfig.CardinalityEstimateBlockConcurrency),
+		countPostingsPlansMaxBytes:  defaultCountPostingsPlansMaxBytes,
+		chunksLimiterFactory:        chunksLimiterFactory,
+		seriesLimiterFactory:        seriesLimiterFactory,
+		partitioners:                partitioners,
+		postingOffsetsInMemSampling: bucketStoreConfig.PostingOffsetsInMemSampling,
+		indexHeaderCfg:              bucketStoreConfig.IndexHeader,
+		seriesHashCache:             seriesHashCache,
+		metrics:                     metrics,
+		userID:                      userID,
+		maxSeriesPerBatch:           bucketStoreConfig.StreamingBatchSize,
+		postingsStrategy:            postingsStrategy,
 	}
 
 	for _, option := range options {
