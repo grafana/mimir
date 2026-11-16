@@ -77,8 +77,6 @@ type Config struct {
 	// ExperimentalQueryCostAPIEnabled gates the query cost estimation endpoints.
 	ExperimentalQueryCostAPIEnabled  bool          `yaml:"experimental_query_cost_api_enabled" category:"experimental"`
 	QueryCostEstimatedScrapeInterval time.Duration `yaml:"query_cost_estimated_scrape_interval" category:"experimental"`
-	// CardinalityEstimate configures the experimental /api/v1/cardinality/estimate route.
-	CardinalityEstimate CardinalityEstimateConfig `yaml:"cardinality_estimate" category:"experimental"`
 
 	// MaxConcurrentRemoteReadQueries limits the number of remote read queries that execute concurrently.
 	// 0 or negative values mean unlimited concurrency.
@@ -126,7 +124,6 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 	f.BoolVar(&cfg.ExperimentalQueryCostAPIEnabled, "querier.experimental-query-cost-api-enabled", false, "Enable the experimental /api/v1/query_cost and /api/v1/query_range_cost endpoints to estimate query storage input without evaluating the query.")
 	f.DurationVar(&cfg.QueryCostEstimatedScrapeInterval, "querier.query-cost-estimated-scrape-interval", time.Minute, "Assumed scrape interval for experimental query cost estimates. Mimir cannot determine the actual scrape interval or native histogram size through bounded storage sampling.")
 
-	cfg.CardinalityEstimate.RegisterFlags(f)
 	cfg.EngineConfig.RegisterFlags(f)
 }
 
