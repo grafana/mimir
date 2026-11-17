@@ -346,7 +346,7 @@ require (
 // version Mimir imports. Coordinate version bumps with the Grafana Alerting team.
 replace github.com/prometheus/alertmanager => github.com/prometheus/alertmanager v0.34.1
 
-replace github.com/prometheus/prometheus => github.com/grafana/mimir-prometheus v1.8.2-0.20261220204703-89397bb8f94e
+replace github.com/prometheus/prometheus => github.com/karlskewes/mimir-prometheus v1.8.2-0.20261223060550-280f2d8f107e
 
 // Replace memberlist with our fork which includes some changes that haven't been
 // merged upstream yet for years and we don't expect to change anytime soon.
