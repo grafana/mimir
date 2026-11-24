@@ -232,6 +232,7 @@
 * [BUGFIX] Ingester: Update the utilization-based limiter's reason when it changes while limiting is already enabled, so `cortex_ingester_utilization_limited_read_requests_total` no longer counts memory-based rejections as `cpu`. #17571
 * [BUGFIX] Usage-tracker: Don't fail start-up when Kafka reports lost records while loading the snapshot or events. The usage-tracker logs a warning, loads the newest remaining snapshot record if it's recent enough, and stops waiting for events that Kafka lost. #17564
 * [BUGFIX] Querier: Return the same value for a series every time when two samples of the series have the same timestamp but different values and come from different store-gateways, or from ingesters and store-gateways. Previously, the value depended on which response arrived first. #17249
+* [BUGFIX] Ingest storage: Retry Kafka writer connections closed before the first response without waiting for a metadata refresh. #17475
 
 ### Mixin
 
