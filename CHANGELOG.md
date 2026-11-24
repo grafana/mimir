@@ -26,6 +26,7 @@
 * [BUGFIX] Query-frontend, querier and store-gateway: Reject `NaN`, infinite and out of range numeric values in timestamp and duration request parameters such as `start`, `end`, `time`, `step` and `lookback_delta`. Previously they were silently parsed as an unrelated timestamp or duration, for example `time=NaN` evaluated an instant query at the Unix epoch. #17519
 * [BUGFIX] Distributor: Validate structural properties of native histograms before ingesting them. #17676
 * [BUGFIX] MQE: Fix incorrect results for queries that use `or` between expressions without selectors, such as `day_of_week() == 0 or day_of_week() == 1`, when delayed name removal is enabled. #17772
+* [BUGFIX] Ingest storage: Retry Kafka writer connections closed before the first response without waiting for a metadata refresh. #17475
 
 ### Mixin
 
