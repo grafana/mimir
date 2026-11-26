@@ -218,6 +218,7 @@
 * [BUGFIX] Mimirtool: Stop `mimirtool rules get` from printing the API request path to stdout before the rule group, which made the output invalid YAML. #17440
 * [BUGFIX] Distributor: Preserve rule outputs with HA labels when the ruler writes through a remote distributor. For outputs whose replica label was previously removed, instant queries can see both series identities during the upgrade and the query lookback window that follows. #17552
 * [BUGFIX] Ingester, block-builder: Fix per-tenant TSDBs reloading blocks and m-mapping head chunks every second instead of every minute, which increased CPU usage since Mimir 3.1.0. #17555
+* [BUGFIX] Mimirtool: Include metrics selected with a `__name__` matcher, such as `{__name__="foo"}`, in the output of `mimirtool analyze ruler` and `mimirtool analyze rule-file`. Previously only metrics written as `foo{...}` were reported, so these metrics could be wrongly considered unused. #17441
 
 ### Mixin
 
