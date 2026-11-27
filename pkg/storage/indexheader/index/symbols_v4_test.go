@@ -3,9 +3,12 @@
 package index
 
 import (
+	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -17,6 +20,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/encoding"
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/stretchr/testify/require"
+	"github.com/thanos-io/objstore"
 
 	streamencoding "github.com/grafana/mimir/pkg/storage/indexheader/encoding"
 	"github.com/grafana/mimir/pkg/util/filepool"
@@ -133,13 +137,20 @@ func TestSparseValuesFromV4SymbolsTableCorruption(t *testing.T) {
 			return b
 		}, want: streamencoding.ErrInvalidSize},
 		{name: "count-too-small", mutate: func(b []byte) []byte { binary.BigEndian.PutUint32(b[8:], 32); return b }, message: "invalid symbol directory length"},
+		{name: "count-too-small-checksum", mutate: func(b []byte) []byte { binary.BigEndian.PutUint32(b[8:], 32); return b }, checksum: true, want: streamencoding.ErrInvalidChecksum},
 		{name: "count-too-large", mutate: func(b []byte) []byte { binary.BigEndian.PutUint32(b[8:], 34); return b }, want: streamencoding.ErrInvalidSize},
 		{name: "symbol-tail", mutate: func(b []byte) []byte { b[payloadEnd-5] = 3; return b }, message: "invalid symbol count"},
 		{name: "count-overflow", mutate: func(b []byte) []byte { binary.BigEndian.PutUint32(b[8:], math.MaxUint32); return b }, want: streamencoding.ErrInvalidSize},
+		{name: "count-overflow-checksum", mutate: func(b []byte) []byte { binary.BigEndian.PutUint32(b[8:], math.MaxUint32); return b }, checksum: true, want: streamencoding.ErrInvalidChecksum},
 		{name: "extra-directory-bytes", endDelta: -1, want: streamencoding.ErrInvalidSize},
 		{name: "truncated-file", endDelta: 1, want: streamencoding.ErrInvalidSize},
 		{name: "symbol-crosses-boundary", mutate: func(b []byte) []byte { b[payloadEnd-5] = 127; return b }, want: streamencoding.ErrInvalidSize},
-		{name: "sample-order", mutate: func(b []byte) []byte { copy(b[13:17], "9999"); return b }, message: "unsorted sampled symbols"},
+		{name: "unsampled-duplicate", mutate: func(b []byte) []byte {
+			// Duplicate the first symbol at ordinal 1. Both sampled values remain ordered.
+			copy(b[18:22], b[13:17])
+			binary.BigEndian.PutUint32(b[payloadEnd:], crc32.Checksum(b[8:payloadEnd], castagnoliTable))
+			return b
+		}, checksum: true, message: "unsorted symbols"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := slices.Clone(original)
@@ -162,6 +173,18 @@ func TestSparseValuesFromV4SymbolsTableCorruption(t *testing.T) {
 		data, _ := makeV4SymbolSection([]string{"a", "c", "b"})
 		_, _, err := SparseValuesFromV4SymbolsTable(t.Context(), v4SymbolFactory(t, data), 0, len(data), true)
 		require.EqualError(t, err, "unsorted symbols")
+	})
+	t.Run("empty-payload-checksum", func(t *testing.T) {
+		data, _ := makeV4SymbolSection(nil)
+		data[12] ^= 1
+		_, _, err := SparseValuesFromV4SymbolsTable(t.Context(), v4SymbolFactory(t, data), 0, len(data), true)
+		require.ErrorIs(t, err, streamencoding.ErrInvalidChecksum)
+	})
+	t.Run("context-canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, _, err := SparseValuesFromV4SymbolsTable(ctx, v4SymbolFactory(t, original), 0, len(original), true)
+		require.ErrorIs(t, err, context.Canceled)
 	})
 }
 
@@ -220,4 +243,43 @@ func TestSparseValuesFromV4SymbolsTableWideOffsets(t *testing.T) {
 			require.Equal(t, expected, offsets)
 		})
 	}
+}
+
+// Record reads crossing the interior of the payload, excluding framing, read-ahead
+// and the final group. Running directory loading alone excludes label-name lookups.
+type symbolPayloadReadCounter struct {
+	objstore.BucketReader
+	start, end, bytesRead int64
+}
+
+func (b *symbolPayloadReadCounter) GetRange(ctx context.Context, name string, off, length int64) (io.ReadCloser, error) {
+	b.bytesRead += max(0, min(off+length, b.end)-max(off, b.start))
+	return b.BucketReader.GetRange(ctx, name, off, length)
+}
+
+func TestSparseValuesFromV4SymbolsTable_PayloadReads(t *testing.T) {
+	symbols := make([]string, 1024)
+	for i := range symbols {
+		symbols[i] = fmt.Sprintf("%04096d", i)
+	}
+	section, offsets := makeV4SymbolSection(symbols)
+	bkt := objstore.NewInMemBucket()
+	require.NoError(t, bkt.Upload(t.Context(), "symbols", bytes.NewReader(section)))
+	ranges := &symbolPayloadReadCounter{
+		BucketReader: bkt,
+		start:        streamencoding.ReadBufferSize,
+		end:          int64(offsets[len(offsets)-1]),
+	}
+	require.Greater(t, ranges.end-ranges.start, int64(streamencoding.ReadBufferSize))
+	factory := streamencoding.NewBucketDecbufFactory(ranges, "symbols")
+	_, _, err := SparseValuesFromV4SymbolsTable(t.Context(), factory, 0, len(section), true)
+	require.NoError(t, err)
+	require.Equal(t, ranges.end-ranges.start, ranges.bytesRead)
+
+	ranges.bytesRead = 0
+	count, loaded, err := SparseValuesFromV4SymbolsTable(t.Context(), factory, 0, len(section), false)
+	require.NoError(t, err)
+	require.Equal(t, len(symbols), count)
+	require.Equal(t, offsets, loaded)
+	require.Zero(t, ranges.bytesRead)
 }

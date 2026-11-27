@@ -141,13 +141,28 @@ func (d *Decbuf) UnsafeUvarintBytes() []byte {
 		return nil
 	}
 
-	// If the length of this uvarint slice is greater than the size of buffer used
+	return d.UnsafeBytes(int(l))
+}
+
+// UnsafeBytes reads n bytes into a byte slice consuming them without allocating when n fits
+// in the underlying buffer. The bytes returned are NO LONGER VALID after subsequent reads
+// from the Decbuf. If E is non-nil, this method returns nil.
+func (d *Decbuf) UnsafeBytes(n int) []byte {
+	if d.E != nil {
+		return nil
+	}
+	if n < 0 || n > d.r.Len() {
+		d.E = ErrInvalidSize
+		return nil
+	}
+
+	// If the length of this slice is greater than the size of buffer used
 	// by our reader, we can't Peek() it. Instead, we have to use the Read() method
 	// which will allocate its own slice to hold the results. We prefer to use Peek()
 	// when possible for performance but can't rely on slices always being less than
 	// the size of our buffer.
-	if l > uint64(d.r.Size()) {
-		b, err := d.r.Read(int(l))
+	if n > d.r.Size() {
+		b, err := d.r.Read(n)
 		if err != nil {
 			d.E = err
 			return nil
@@ -156,13 +171,13 @@ func (d *Decbuf) UnsafeUvarintBytes() []byte {
 		return b
 	}
 
-	b, err := d.r.Peek(int(l))
+	b, err := d.r.Peek(n)
 	if err != nil {
 		d.E = err
 		return nil
 	}
 
-	if len(b) != int(l) {
+	if len(b) != n {
 		d.E = ErrInvalidSize
 		return nil
 	}
