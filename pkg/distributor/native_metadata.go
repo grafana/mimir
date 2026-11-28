@@ -36,7 +36,7 @@ type NativeMetricMetadataResult struct {
 
 // NativeResourcesResult is a lookup of native resources, merged over the ingesters.
 type NativeResourcesResult struct {
-	// The series, or targets, in label order.
+	// The series, or targets, in label order, but for NativeSeriesResources'.
 	Series []ingester_client.NativeResourcesSeries
 	// Whether more series, or targets, matched than the limit let through.
 	Limited bool
@@ -95,23 +95,26 @@ func (d *Distributor) NativeMetricMetadata(ctx context.Context, matcherSets [][]
 // matcher sets, or with groupByTarget, of their targets, in the ingesters, and merges their answers. It fails like
 // NativeMetricMetadata does.
 func (d *Distributor) NativeResources(ctx context.Context, matcherSets [][]*labels.Matcher, start, end int64, limit int, groupByTarget bool) (NativeResourcesResult, error) {
-	result, _, err := d.nativeResources(ctx, matcherSets, start, end, limit, groupByTarget, nil)
+	result, _, err := d.nativeResources(ctx, matcherSets, start, end, limit, groupByTarget, nil, false)
 	return result, err
 }
 
 // NativeSeriesResources is NativeResources by series, whose answers count against the query's memory tracker, from
 // ctx, as each ingester's response arrives, so that the query's memory limit sees them before they're all held. Its
-// caller calls release once it no longer needs them; on an error they're already released.
+// caller calls release once it no longer needs them; on an error they're already released. The series are in no
+// particular order, as its caller finds them by their labels: sorting a query's tens of thousands of inner series
+// was most of the merge's result.
 func (d *Distributor) NativeSeriesResources(ctx context.Context, matcherSets [][]*labels.Matcher, start, end int64) (result NativeResourcesResult, release func(), err error) {
 	tracker, err := limiter.MemoryConsumptionTrackerFromContext(ctx)
 	if err != nil {
 		return NativeResourcesResult{}, nil, err
 	}
-	return d.nativeResources(ctx, matcherSets, start, end, 0, false, tracker)
+	return d.nativeResources(ctx, matcherSets, start, end, 0, false, tracker, true)
 }
 
-// nativeResources is NativeResources, whose answers count against tracker when it's set, until release.
-func (d *Distributor) nativeResources(ctx context.Context, matcherSets [][]*labels.Matcher, start, end int64, limit int, groupByTarget bool, tracker *limiter.MemoryConsumptionTracker) (NativeResourcesResult, func(), error) {
+// nativeResources is NativeResources, whose answers count against tracker when it's set, until release, and whose
+// series are in no particular order when unsorted and without a limit.
+func (d *Distributor) nativeResources(ctx context.Context, matcherSets [][]*labels.Matcher, start, end int64, limit int, groupByTarget bool, tracker *limiter.MemoryConsumptionTracker, unsorted bool) (NativeResourcesResult, func(), error) {
 	req := &ingester_client.NativeResourcesRequest{StartTimestampMs: start, EndTimestampMs: end, Limit: int64(limit), GroupByTarget: groupByTarget}
 	var err error
 	if req.MatcherSets, err = toLabelMatcherSets(matcherSets); err != nil {
@@ -119,6 +122,7 @@ func (d *Distributor) nativeResources(ctx context.Context, matcherSets [][]*labe
 	}
 	merge := newNativeLookupMerge[ingester_client.NativeResourceVersion]()
 	merge.tracker = tracker
+	merge.unsorted = unsorted
 	err = d.nativeLookup(ctx, "Distributor.NativeResources", matcherSets, func(ctx context.Context, client ingester_client.IngesterClient) error {
 		stream, err := client.NativeResources(ctx, req)
 		if err != nil {
@@ -209,6 +213,9 @@ type nativeLookupMerge[V any] struct {
 	// The memory tracker the responses count against, if any, and how many bytes of them it holds.
 	tracker *limiter.MemoryConsumptionTracker
 	counted uint64
+	// Whether the result leaves the series in no particular order, for a caller that finds them by their labels. A
+	// limit, which keeps the first series in label order, sorts them anyway.
+	unsorted bool
 }
 
 type mergedNativeSeries[V any] struct {
@@ -284,11 +291,19 @@ func (m *nativeLookupMerge[V]) release() {
 	}
 }
 
-// result is the merged series in label order, at most limit of them when positive, whether more matched, here or in
-// an ingester, and when the lookup covers the series' changes from.
+// result is the merged series in label order, unless the merge is unsorted, at most limit of them when positive,
+// whether more matched, here or in an ingester, and when the lookup covers the series' changes from.
 func (m *nativeLookupMerge[V]) result(limit int, mergeVersions func([][]V) []V) ([]*mergedNativeSeries[V], bool, int64) {
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
+	if m.unsorted && limit <= 0 {
+		out := make([]*mergedNativeSeries[V], 0, len(m.series))
+		for _, s := range m.series {
+			s.versions = mergeVersions(s.answers)
+			out = append(out, s)
+		}
+		return out, m.limited, m.coverageStart
+	}
 	// Each series' labels are converted once for the sort: converting them in the comparison would convert them about
 	// log2(n) times each, which for a lookup by series of a query's tens of thousands of inner series was most of it.
 	type labeled struct {

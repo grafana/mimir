@@ -82,6 +82,7 @@ type NativeInfoResources interface {
 
 // NativeSeriesResources is a lookup by series' answer.
 type NativeSeriesResources struct {
+	// The series, in no particular order.
 	Series []NativeSeriesResource
 	// When the lookup covers the series' changes from: before it, the stored target_info is in force.
 	CoverageStart int64

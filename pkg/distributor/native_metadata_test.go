@@ -139,8 +139,39 @@ func TestNativeLookupMerge_CountsResponsesAgainstTheTracker(t *testing.T) {
 	require.Zero(t, tracker.CurrentEstimatedMemoryConsumptionBytes())
 }
 
+// A lookup by series' merge leaves its series unsorted, since its caller finds them by their labels: its result is
+// every series, each with its answers' versions merged, in any order.
+func TestNativeLookupMerge_Unsorted(t *testing.T) {
+	pod := func(name string) []mimirpb.LabelAdapter {
+		return []mimirpb.LabelAdapter{{Name: "__name__", Value: "up"}, {Name: "pod", Value: name}}
+	}
+	merge := newNativeLookupMerge[ingester_client.NativeResourceVersion]()
+	merge.unsorted = true
+	require.NoError(t, merge.addResponse(t.Context(), 100, false, 1_000, 2))
+	merge.addSeries(pod("pod-b"), []ingester_client.NativeResourceVersion{{MinTimeMs: 1_000, MaxTimeMs: 2_000}}, false, false)
+	merge.addSeries(pod("pod-a"), []ingester_client.NativeResourceVersion{{MinTimeMs: 1_000, MaxTimeMs: 1_500}}, false, false)
+	// Another ingester of pod-a's partition, which saw its series for longer.
+	require.NoError(t, merge.addResponse(t.Context(), 100, false, 1_000, 1))
+	merge.addSeries(pod("pod-a"), []ingester_client.NativeResourceVersion{{MinTimeMs: 1_000, MaxTimeMs: 2_500}}, false, false)
+	merge.close()
+
+	merged, limited, coverageStart := merge.result(0, ingester_client.MergeNativeResourceVersions)
+	require.False(t, limited)
+	require.Equal(t, int64(1_000), coverageStart)
+	got := map[string][]ingester_client.NativeResourceVersion{}
+	for _, s := range merged {
+		got[mimirpb.FromLabelAdaptersToLabels(s.labels).String()] = s.versions
+	}
+	require.Equal(t, map[string][]ingester_client.NativeResourceVersion{
+		// The two answers merge: the version lasts until the newer answer's newest sample.
+		`{__name__="up", pod="pod-a"}`: {{MinTimeMs: 1_000, MaxTimeMs: 2_500}},
+		`{__name__="up", pod="pod-b"}`: {{MinTimeMs: 1_000, MaxTimeMs: 2_000}},
+	}, got)
+}
+
 // The merge's result at the size of a lookup by series for a query's inner series: about 26k series of 20 labels each,
-// one answer each, in arrival order, which the result sorts by labels.
+// one answer each, in arrival order, which the result sorts by labels unless the merge is unsorted, as a lookup by
+// series' is.
 func BenchmarkNativeLookupMerge_Result(b *testing.B) {
 	const series = 26_000
 	answers := make([][]mimirpb.LabelAdapter, 0, series)
@@ -152,17 +183,22 @@ func BenchmarkNativeLookupMerge_Result(b *testing.B) {
 		answers = append(answers, lbls)
 	}
 	versions := []ingester_client.NativeResourceVersion{{MinTimeMs: 1_000, MaxTimeMs: 2_000}}
-	for b.Loop() {
-		b.StopTimer()
-		merge := newNativeLookupMerge[ingester_client.NativeResourceVersion]()
-		for _, lbls := range answers {
-			merge.addSeries(lbls, versions, false, false)
-		}
-		merge.close()
-		b.StartTimer()
-		merged, _, _ := merge.result(0, ingester_client.MergeNativeResourceVersions)
-		if len(merged) != series {
-			b.Fatalf("merged %d series", len(merged))
-		}
+	for name, unsorted := range map[string]bool{"in label order": false, "unsorted": true} {
+		b.Run(name, func(b *testing.B) {
+			for b.Loop() {
+				b.StopTimer()
+				merge := newNativeLookupMerge[ingester_client.NativeResourceVersion]()
+				merge.unsorted = unsorted
+				for _, lbls := range answers {
+					merge.addSeries(lbls, versions, false, false)
+				}
+				merge.close()
+				b.StartTimer()
+				merged, _, _ := merge.result(0, ingester_client.MergeNativeResourceVersions)
+				if len(merged) != series {
+					b.Fatalf("merged %d series", len(merged))
+				}
+			}
+		})
 	}
 }
