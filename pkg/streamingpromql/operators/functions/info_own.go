@@ -119,13 +119,16 @@ func (f *InfoFunction) startOwnMode(ctx context.Context, innerMetadata []types.S
 	byLabels := make(map[string]int, len(res.Series))
 	byLabelsWithoutName := make(map[string]int, len(res.Series))
 	const merged = -1
+	// The keys share one buffer: a lookup by the buffer as a string doesn't copy it, so only the maps' keys are copies.
+	var key []byte
 	for j, s := range res.Series {
-		byLabels[string(s.Labels.Bytes(nil))] = j
-		key := string(s.Labels.BytesWithoutLabels(nil, model.MetricNameLabel))
-		if _, exists := byLabelsWithoutName[key]; exists {
-			byLabelsWithoutName[key] = merged
+		key = s.Labels.Bytes(key[:0])
+		byLabels[string(key)] = j
+		key = s.Labels.BytesWithoutLabels(key[:0], model.MetricNameLabel)
+		if _, exists := byLabelsWithoutName[string(key)]; exists {
+			byLabelsWithoutName[string(key)] = merged
 		} else {
-			byLabelsWithoutName[key] = j
+			byLabelsWithoutName[string(key)] = j
 		}
 	}
 	notReturned, mergedCount := 0, 0
@@ -134,9 +137,10 @@ func (f *InfoFunction) startOwnMode(ctx context.Context, innerMetadata []types.S
 		lbls := innerMetadata[i].Labels
 		var j int
 		var found bool
+		key = lbls.Bytes(key[:0])
 		if lbls.Has(model.MetricNameLabel) {
-			j, found = byLabels[string(lbls.Bytes(nil))]
-		} else if j, found = byLabelsWithoutName[string(lbls.Bytes(nil))]; found && j == merged {
+			j, found = byLabels[string(key)]
+		} else if j, found = byLabelsWithoutName[string(key)]; found && j == merged {
 			mergedCount++
 			continue
 		}
