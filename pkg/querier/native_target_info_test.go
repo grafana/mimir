@@ -5,6 +5,8 @@ package querier
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"testing"
 	"time"
 
@@ -65,6 +67,32 @@ func TestAppendTargetInfoSamples(t *testing.T) {
 	require.Equal(t, []int64{600, 900}, times(appendTargetInfoSamples(nil, 0, 1000, 450, 950, 300)))
 	// A version that ends where it starts has the one sample.
 	require.Equal(t, []int64{500}, times(appendTargetInfoSamples(nil, 500, 500, 0, 2000, 300)))
+}
+
+// A version's resource key shares one conversion to labels between the versions of a resource, so equal attributes
+// must give equal keys, whatever order the maps iterate in, and different ones different keys: an attribute that moves
+// between identifying and descriptive changes the labels the conversion writes, and names and values that concatenate
+// to the same bytes are still different attributes.
+func TestAppendResourceKey(t *testing.T) {
+	key := func(identifying, descriptive map[string]string) string {
+		b, _ := appendResourceKey(nil, ingester_client.NativeResourceVersion{Identifying: identifying, Descriptive: descriptive}, nil)
+		return string(b)
+	}
+	identifying := map[string]string{"service.name": "api", "service.instance.id": "a"}
+	descriptive := map[string]string{"host.name": "node-1", "os.type": "linux"}
+
+	t.Run("equal attributes", func(t *testing.T) {
+		// Maps of their own, as two series' answers decode them.
+		require.Equal(t, key(identifying, descriptive), key(maps.Clone(identifying), maps.Clone(descriptive)))
+	})
+	t.Run("an attribute that moved", func(t *testing.T) {
+		moved := maps.Clone(descriptive)
+		moved["service.instance.id"] = "a"
+		require.NotEqual(t, key(identifying, descriptive), key(map[string]string{"service.name": "api"}, moved))
+	})
+	t.Run("a boundary that moved", func(t *testing.T) {
+		require.NotEqual(t, key(identifying, map[string]string{"ab": "c"}), key(identifying, map[string]string{"a": "bc"}))
+	})
 }
 
 // fakeNativeLookups answers NativeResources with resources, or err.
@@ -331,4 +359,42 @@ func TestNativeTargetInfoQuerier_OwnMode(t *testing.T) {
 			})
 		}
 	})
+}
+
+// The querier's conversion of a lookup by series as large as a query's over a cell's nodes: 26k inner series of 551
+// nodes' resources, one version each. A node's series have equal versions, but each with maps of its own, as each
+// ingester's answer decodes its own.
+func BenchmarkNativeTargetInfoQuerier_NativeSeriesResources(b *testing.B) {
+	const seriesCount, nodes = 26_000, 551
+	result := distributor.NativeResourcesResult{Series: make([]ingester_client.NativeResourcesSeries, 0, seriesCount)}
+	for n := range seriesCount {
+		node := fmt.Sprintf("node-%03d", n%nodes)
+		descriptive := map[string]string{}
+		for a := range 16 {
+			descriptive[fmt.Sprintf("k8s.attribute_%02d", a)] = fmt.Sprintf("value-%02d-of-%s", a, node)
+		}
+		result.Series = append(result.Series, ingester_client.NativeResourcesSeries{
+			Labels: []mimirpb.LabelAdapter{{Name: "__name__", Value: "container_memory_working_set_bytes"}, {Name: "container", Value: fmt.Sprintf("container-%d", n)}, {Name: "instance", Value: node}, {Name: "job", Value: "cadvisor"}},
+			Versions: []ingester_client.NativeResourceVersion{{
+				MinTimeMs: 0, MaxTimeMs: 900_000,
+				Identifying: map[string]string{"service.name": "cadvisor", "service.instance.id": node},
+				Descriptive: descriptive,
+			}},
+		})
+	}
+	limits := validation.Limits{}
+	limits.NativeResourcesEnabled = true
+	limits.NativeInfoOwnResourcesEnabled = true
+	q, err := NewNativeTargetInfoQueryable(&storedQueryable{}, &fakeNativeLookups{seriesResources: result}, validation.NewOverrides(limits, nil), 5*time.Minute, NewNativeTargetInfoMetrics(prometheus.NewRegistry())).Querier(0, 900_000)
+	require.NoError(b, err)
+	own := q.(querierapi.NativeInfoResources)
+	ctx := user.InjectOrgID(b.Context(), "tenant")
+	hints := &storage.SelectHints{Start: 0, End: 900_000}
+	job := labels.MustNewMatcher(labels.MatchEqual, "job", "cadvisor")
+	for b.Loop() {
+		resources, ok, err := own.NativeSeriesResources(ctx, hints, job)
+		if err != nil || !ok || len(resources.Series) != seriesCount {
+			b.Fatalf("got %d series, %v, %v", len(resources.Series), ok, err)
+		}
+	}
 }

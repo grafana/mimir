@@ -4,9 +4,8 @@ package querier
 
 import (
 	"context"
-	"fmt"
+	"encoding/binary"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/grafana/dskit/tenant"
@@ -211,12 +210,15 @@ func (q *nativeTargetInfoQuerier) NativeSeriesResources(ctx context.Context, hin
 	keepIdentifying := q.limits.OTelKeepIdentifyingResourceAttributes(tenantID)
 	// A resource's versions repeat over its series, and each takes a conversion to label.
 	labeled := map[string]labels.Labels{}
+	// Each version's key, in one buffer: a lookup by the buffer as a string doesn't copy it.
+	var key []byte
+	var names []string
 	out := make([]querierapi.NativeSeriesResource, 0, len(res.Series))
 	for _, s := range res.Series {
 		versions := make([]querierapi.NativeSeriesResourceVersion, 0, len(s.Versions))
 		for _, v := range s.Versions {
-			key := resourceKey(v)
-			lbls, ok := labeled[key]
+			key, names = appendResourceKey(key[:0], v, names)
+			lbls, ok := labeled[string(key)]
 			if !ok {
 				l, written, err := distributor.TargetInfoLabels(ctx, v.Identifying, v.Descriptive, keepIdentifying, translation)
 				if err != nil {
@@ -226,7 +228,7 @@ func (q *nativeTargetInfoQuerier) NativeSeriesResources(ctx context.Context, hin
 				if !written {
 					l = labels.EmptyLabels()
 				}
-				labeled[key], lbls = l, l
+				labeled[string(key)], lbls = l, l
 			}
 			versions = append(versions, querierapi.NativeSeriesResourceVersion{MinTime: v.MinTimeMs, MaxTime: v.MaxTimeMs, Labels: lbls})
 		}
@@ -294,6 +296,8 @@ func (q *nativeTargetInfoQuerier) nativeTargetInfo(ctx context.Context, tenantID
 	keepIdentifying := q.limits.OTelKeepIdentifyingResourceAttributes(tenantID)
 	// Versions repeat over targets and time, and each takes a conversion to label.
 	labeled := map[string]labels.Labels{}
+	var key []byte
+	var names []string
 	out := map[string]*nativeTargetInfoSeries{}
 	// Native samples start at the cutover: the stored target_info is in force before it.
 	from := max(hints.Start, res.CoverageStart)
@@ -302,8 +306,8 @@ func (q *nativeTargetInfoQuerier) nativeTargetInfo(ctx context.Context, tenantID
 			if v.MaxTimeMs < from || v.MinTimeMs > hints.End {
 				continue
 			}
-			key := resourceKey(v)
-			lbls, ok := labeled[key]
+			key, names = appendResourceKey(key[:0], v, names)
+			lbls, ok := labeled[string(key)]
 			if !ok {
 				l, written, err := distributor.TargetInfoLabels(ctx, v.Identifying, v.Descriptive, keepIdentifying, translation)
 				if err != nil {
@@ -312,7 +316,7 @@ func (q *nativeTargetInfoQuerier) nativeTargetInfo(ctx context.Context, tenantID
 				if !written {
 					l = labels.EmptyLabels()
 				}
-				labeled[key], lbls = l, l
+				labeled[string(key)], lbls = l, l
 			}
 			if lbls.IsEmpty() || !matchesAll(dataLabels, lbls) {
 				continue
@@ -419,19 +423,27 @@ func matchesAll(matchers []*labels.Matcher, lbls labels.Labels) bool {
 	return true
 }
 
-// resourceKey identifies a version's resource by its attributes.
-func resourceKey(v ingester_client.NativeResourceVersion) string {
-	var b strings.Builder
-	for _, attrs := range []map[string]string{v.Identifying, v.Descriptive} {
-		keys := make([]string, 0, len(attrs))
-		for k := range attrs {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		for _, k := range keys {
-			fmt.Fprintf(&b, "%q=%q,", k, attrs[k])
-		}
-		b.WriteByte('|')
+// appendResourceKey appends a key of a version's resource, by its attributes, to b, using names to sort each map's
+// names. Each map's count of attributes, and each name's and value's length, comes before them, so that two different
+// resources never share a key, whatever their names and values contain.
+func appendResourceKey(b []byte, v ingester_client.NativeResourceVersion, names []string) ([]byte, []string) {
+	b, names = appendAttributesKey(b, v.Identifying, names)
+	return appendAttributesKey(b, v.Descriptive, names)
+}
+
+func appendAttributesKey(b []byte, attributes map[string]string, names []string) ([]byte, []string) {
+	names = names[:0]
+	for name := range attributes {
+		names = append(names, name)
 	}
-	return b.String()
+	slices.Sort(names)
+	b = binary.AppendUvarint(b, uint64(len(attributes)))
+	for _, name := range names {
+		value := attributes[name]
+		b = binary.AppendUvarint(b, uint64(len(name)))
+		b = append(b, name...)
+		b = binary.AppendUvarint(b, uint64(len(value)))
+		b = append(b, value...)
+	}
+	return b, names
 }
