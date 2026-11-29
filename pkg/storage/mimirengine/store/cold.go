@@ -840,8 +840,8 @@ type coldValueIndex struct {
 // maxColdValueIndexes is how many labels' values a tenant's table of a block keeps: at this many they are all dropped.
 const maxColdValueIndexes = 16
 
-// valueIndex returns the label's values in the tenant's table with their series, built on the first lookup from every
-// series' labels, or nil when the label has too many values.
+// valueIndex returns the label's values in the tenant's table with their series, built on the first lookup from the
+// label's postings, or nil when the label has too many values.
 func (b *coldBlock) valueIndex(table *coldTenantIndex, name string) *coldValueIndex {
 	local, ok := b.localIDs[name]
 	if !ok {
@@ -858,28 +858,39 @@ func (b *coldBlock) valueIndex(table *coldTenantIndex, name string) *coldValueIn
 	}
 	table.valueIndexesLock.Unlock()
 	index.building.Do(func() {
-		positions := map[string]int{}
-		for at := range table.seriesCount {
-			series := b.seriesIn(table, at)
+		// From the label's postings, not every series of the block: a block keeps few indexes, so a client walking every
+		// label name rebuilds one per request. A posting is by the value's hash, so one of its series has its value.
+		low, high := b.nameRange(table, local)
+		if high-low > maxValuesByPostings {
+			index.tooMany = true
+			return
+		}
+		total := 0
+		for at := low; at < high; at++ {
+			_, _, offset := b.entry(table, at)
+			total += len(b.postingData(table, offset)) / 4
+		}
+		slab := make([]uint32, 0, total)
+		index.values = make([]string, 0, high-low)
+		index.series = make([][]uint32, 0, high-low)
+		for at := low; at < high; at++ {
+			_, _, offset := b.entry(table, at)
+			list := b.postingData(table, offset)
+			if len(list) == 0 {
+				continue
+			}
+			series := b.seriesIn(table, int(binary.LittleEndian.Uint32(list)))
 			value, ok := series.lookupLocal(local)
 			if !ok {
 				continue
 			}
-			position, seen := positions[string(value)]
-			if !seen {
-				if len(index.values) >= maxValuesByPostings {
-					// Field by field: the index holds the Once that is running this.
-					index.values, index.series, index.tooMany = nil, nil, true
-					return
-				}
-				// The index can outlive the mapping.
-				owned := string(value)
-				position = len(index.values)
-				positions[owned] = position
-				index.values = append(index.values, owned)
-				index.series = append(index.series, nil)
+			first := len(slab)
+			for ; len(list) > 0; list = list[4:] {
+				slab = append(slab, binary.LittleEndian.Uint32(list))
 			}
-			index.series[position] = append(index.series[position], uint32(at))
+			// The index can outlive the mapping.
+			index.values = append(index.values, string(value))
+			index.series = append(index.series, slab[first:len(slab):len(slab)])
 		}
 	})
 	if index.tooMany {
