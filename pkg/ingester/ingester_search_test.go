@@ -23,6 +23,7 @@ import (
 
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
+	"github.com/grafana/mimir/pkg/streaminglabelvalues"
 	util_test "github.com/grafana/mimir/pkg/util/test"
 )
 
@@ -54,6 +55,7 @@ func TestIngesterSearchLabelNames(t *testing.T) {
 		caseInsens  bool
 		ordering    client.SearchOrdering
 		limit       int64
+		resumeAfter string
 		wantValues  []string
 	}{
 		{name: "no filter returns all", wantValues: []string{"__name__", "env", "status"}},
@@ -61,13 +63,15 @@ func TestIngesterSearchLabelNames(t *testing.T) {
 		{name: "case-insensitive 'ENV' matches", filterTerms: []string{"ENV"}, caseInsens: true, wantValues: []string{"env"}},
 		{name: "limit 1", limit: 1, wantValues: []string{"__name__"}},
 		{name: "value desc", ordering: client.ORDER_BY_VALUE_DESC, wantValues: []string{"status", "env", "__name__"}},
+		{name: "resume after", resumeAfter: "env", wantValues: []string{"status"}},
+		{name: "resume after value desc applies before the limit", ordering: client.ORDER_BY_VALUE_DESC, resumeAfter: "status", limit: 1, wantValues: []string{"env"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			req := &client.SearchLabelNamesRequest{
 				StartTimestampMs: 0,
 				EndTimestampMs:   200_000,
-				Filter:           &client.SearchFilter{Terms: tc.filterTerms, CaseInsensitive: tc.caseInsens},
+				Filter:           &client.SearchFilter{Terms: tc.filterTerms, CaseInsensitive: tc.caseInsens, ResumeAfter: tc.resumeAfter},
 				Ordering:         tc.ordering,
 				Limit:            tc.limit,
 			}
@@ -76,6 +80,9 @@ func TestIngesterSearchLabelNames(t *testing.T) {
 
 			var got []string
 			for _, b := range s.sent {
+				// Every batch says whether the server applied the cursor, so a
+				// caller can tell it from a server that predates cursors.
+				assert.Equal(t, tc.resumeAfter != "", b.CursorApplied)
 				for _, r := range b.Results {
 					got = append(got, r.Value)
 				}
@@ -117,6 +124,8 @@ func TestIngesterSearchLabelValues(t *testing.T) {
 		fuzzThreshold int32
 		ordering      client.SearchOrdering
 		limit         int64
+		resumeAfter   string
+		scoreAfter    float64
 		want          []string
 	}{
 		{name: "all status values", labelName: "status", want: []string{"200", "300", "500"}},
@@ -125,6 +134,12 @@ func TestIngesterSearchLabelValues(t *testing.T) {
 		{name: "limit 2", labelName: "status", limit: 2, want: []string{"200", "300"}},
 		{name: "value desc", labelName: "status", ordering: client.ORDER_BY_VALUE_DESC, want: []string{"500", "300", "200"}},
 		{name: "missing label returns empty", labelName: "missing"},
+		{name: "resume after skips values at or before the cursor", labelName: "status", resumeAfter: "200", want: []string{"300", "500"}},
+		{name: "resume after applies before the limit", labelName: "status", resumeAfter: "200", limit: 1, want: []string{"300"}},
+		{name: "resume after value desc", labelName: "status", ordering: client.ORDER_BY_VALUE_DESC, resumeAfter: "500", want: []string{"300", "200"}},
+		{name: "resume after score desc", labelName: "status", ordering: client.ORDER_BY_SCORE_DESC, resumeAfter: "200", scoreAfter: 1, want: []string{"300", "500"}},
+		{name: "resume after value desc applies before the limit", labelName: "status", ordering: client.ORDER_BY_VALUE_DESC, resumeAfter: "500", limit: 1, want: []string{"300"}},
+		{name: "resume after score desc applies before the limit", labelName: "status", ordering: client.ORDER_BY_SCORE_DESC, resumeAfter: "200", scoreAfter: 1, limit: 1, want: []string{"300"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -137,6 +152,8 @@ func TestIngesterSearchLabelValues(t *testing.T) {
 					CaseInsensitive: tc.caseInsens,
 					FuzzAlg:         tc.fuzzAlg,
 					FuzzThreshold:   tc.fuzzThreshold,
+					ResumeAfter:     tc.resumeAfter,
+					ScoreAfter:      tc.scoreAfter,
 				},
 				Ordering: tc.ordering,
 				Limit:    tc.limit,
@@ -146,6 +163,9 @@ func TestIngesterSearchLabelValues(t *testing.T) {
 
 			var got []string
 			for _, b := range s.sent {
+				// Every batch says whether the server applied the cursor, so a
+				// caller can tell it from a server that predates cursors.
+				assert.Equal(t, tc.resumeAfter != "", b.CursorApplied)
 				for _, r := range b.Results {
 					got = append(got, r.Value)
 				}
@@ -153,6 +173,81 @@ func TestIngesterSearchLabelValues(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// TestIngesterSearchLabelValuesWithFilterAndMatchers covers searches that
+// have both a filter and a matcher for another label. Only these searches let
+// TSDB drop the values that the filter rejects before it intersects postings.
+func TestIngesterSearchLabelValuesWithFilterAndMatchers(t *testing.T) {
+	series := []util_test.Series{
+		{Labels: labels.FromStrings(model.MetricNameLabel, "metric_a", "status", "200"), Samples: []util_test.Sample{{TS: 100000, Val: 1}}},
+		{Labels: labels.FromStrings(model.MetricNameLabel, "metric_a", "status", "201"), Samples: []util_test.Sample{{TS: 100000, Val: 1}}},
+		{Labels: labels.FromStrings(model.MetricNameLabel, "metric_a", "status", "500"), Samples: []util_test.Sample{{TS: 100000, Val: 1}}},
+		{Labels: labels.FromStrings(model.MetricNameLabel, "metric_b", "status", "202"), Samples: []util_test.Sample{{TS: 100000, Val: 1}}},
+		{Labels: labels.FromStrings(model.MetricNameLabel, "metric_b", "status", "404"), Samples: []util_test.Sample{{TS: 100000, Val: 1}}},
+	}
+	i := requireActiveIngesterWithBlocksStorage(t, defaultIngesterTestConfig(t), prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), "test")
+	require.NoError(t, pushSeriesToIngester(ctx, t, i, series))
+
+	metricA := &client.LabelMatcher{Type: client.EQUAL, Name: model.MetricNameLabel, Value: "metric_a"}
+	tests := []struct {
+		name        string
+		filterTerms []string
+		matchers    []*client.LabelMatcher
+		ordering    client.SearchOrdering
+		limit       int64
+		resumeAfter string
+		want        []string
+	}{
+		{name: "no filter", matchers: []*client.LabelMatcher{metricA}, want: []string{"200", "201", "500"}},
+		{name: "filter and matcher each reject values", filterTerms: []string{"20"}, matchers: []*client.LabelMatcher{metricA}, want: []string{"200", "201"}},
+		{name: "matcher selects other series", filterTerms: []string{"20"}, matchers: []*client.LabelMatcher{{Type: client.EQUAL, Name: model.MetricNameLabel, Value: "metric_b"}}, want: []string{"202"}},
+		{name: "not-equal matcher", filterTerms: []string{"20"}, matchers: []*client.LabelMatcher{{Type: client.NOT_EQUAL, Name: model.MetricNameLabel, Value: "metric_a"}}, want: []string{"202"}},
+		{name: "filter accepts only values of unmatched series", filterTerms: []string{"40"}, matchers: []*client.LabelMatcher{metricA}},
+		{name: "filter rejects every value", filterTerms: []string{"9"}, matchers: []*client.LabelMatcher{metricA}},
+		{name: "matcher for the searched label too", filterTerms: []string{"1"}, matchers: []*client.LabelMatcher{metricA, {Type: client.REGEX_MATCH, Name: "status", Value: "2.."}}, want: []string{"201"}},
+		{name: "score desc", filterTerms: []string{"20"}, matchers: []*client.LabelMatcher{metricA}, ordering: client.ORDER_BY_SCORE_DESC, want: []string{"200", "201"}},
+		{name: "value desc applies the filter before the limit", filterTerms: []string{"20"}, matchers: []*client.LabelMatcher{metricA}, ordering: client.ORDER_BY_VALUE_DESC, limit: 1, want: []string{"201"}},
+		{name: "resume after", matchers: []*client.LabelMatcher{metricA}, resumeAfter: "200", want: []string{"201", "500"}},
+	}
+
+	runAll := func(t *testing.T) {
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				req := &client.SearchLabelValuesRequest{
+					StartTimestampMs: 0,
+					EndTimestampMs:   200_000,
+					Name:             "status",
+					Matchers:         tc.matchers,
+					Filter:           &client.SearchFilter{Terms: tc.filterTerms, ResumeAfter: tc.resumeAfter},
+					Ordering:         tc.ordering,
+					Limit:            tc.limit,
+				}
+				s := &mockSearchLabelValuesStream{ctx: ctx}
+				require.NoError(t, i.SearchLabelValues(req, s))
+
+				var got []string
+				for _, b := range s.sent {
+					for _, r := range b.Results {
+						got = append(got, r.Value)
+					}
+				}
+				assert.Equal(t, tc.want, got)
+			})
+		}
+	}
+
+	// The head and a persistent block read label values through different
+	// index readers.
+	t.Run("head", runAll)
+
+	i.compactBlocks(t.Context(), true, math.MaxInt64, nil)
+	db := i.getTSDB("test")
+	require.Equal(t, uint64(0), db.Head().NumSeries())
+	require.Len(t, db.Blocks(), 1)
+
+	t.Run("block", runAll)
 }
 
 // fakeSearchResultSet is a test SearchResultSet backed by an in-memory slice
@@ -229,7 +324,7 @@ func TestStreamSearchResultsPropagatesWarnings(t *testing.T) {
 				sent = append(sent, b)
 				return nil
 			}
-			require.NoError(t, streamSearchResults(context.Background(), rs, send))
+			require.NoError(t, streamSearchResults(context.Background(), rs, false, send))
 			assert.Equal(t, tc.wantSent, sent)
 		})
 	}
@@ -262,7 +357,7 @@ func TestStreamSearchResultsPropagatesErrInsteadOfWarnings(t *testing.T) {
 		sent = append(sent, &client.SearchResultBatch{Results: out, Warnings: b.Warnings})
 		return nil
 	}
-	require.ErrorIs(t, streamSearchResults(context.Background(), rs, send), want)
+	require.ErrorIs(t, streamSearchResults(context.Background(), rs, false, send), want)
 	require.Len(t, sent, 1, "trailer batch carrying warnings must be suppressed when rs.Err() is non-nil")
 	assert.Len(t, sent[0].Results, searchBatchSize, "the mid-iteration flush carried the full batch")
 	assert.Empty(t, sent[0].Warnings, "warnings must never ride on mid-iteration batches")
@@ -289,7 +384,7 @@ func TestStreamSearchResultsBatching(t *testing.T) {
 		sent = append(sent, &client.SearchResultBatch{Results: results, Warnings: b.Warnings})
 		return nil
 	}
-	require.NoError(t, streamSearchResults(context.Background(), rs, send))
+	require.NoError(t, streamSearchResults(context.Background(), rs, false, send))
 	require.Len(t, sent, 2, "257 results must split into 2 batches at the searchBatchSize=256 boundary")
 	assert.Len(t, sent[0].Results, searchBatchSize, "first batch is full")
 	assert.Len(t, sent[1].Results, 1, "second batch carries the remainder")
@@ -326,6 +421,338 @@ func TestIngesterSearchLabelValuesRejectsInvalidFuzzThresholdAsInvalidArgument(t
 	assert.Equal(t, codes.InvalidArgument, st.Code(), "wire-shape errors must surface as codes.InvalidArgument, not codes.Internal")
 }
 
+func TestIngesterSearchLabelValuesRejectsUnknownFuzzAlgAsInvalidArgument(t *testing.T) {
+	series := []util_test.Series{
+		{Labels: labels.FromStrings(model.MetricNameLabel, "metric"), Samples: []util_test.Sample{{TS: 100000, Val: 1}}},
+	}
+	i := requireActiveIngesterWithBlocksStorage(t, defaultIngesterTestConfig(t), prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), "test")
+	require.NoError(t, pushSeriesToIngester(ctx, t, i, series))
+
+	req := &client.SearchLabelValuesRequest{
+		StartTimestampMs: 0,
+		EndTimestampMs:   200_000,
+		Name:             "status",
+		Filter:           &client.SearchFilter{Terms: []string{"x"}, FuzzAlg: client.SearchFilter_FuzzAlg(99)},
+	}
+	s := &mockSearchLabelValuesStream{ctx: ctx}
+	err := i.SearchLabelValues(req, s)
+	require.Error(t, err)
+	st, ok := grpcutil.ErrorToStatus(err)
+	require.True(t, ok, "expected gRPC status error, got %T: %v", err, err)
+	assert.Equal(t, codes.InvalidArgument, st.Code())
+	assert.Equal(t, "unknown fuzz algorithm 99", st.Message())
+}
+
+// TestIngesterSearchRejectsInvalidCursorAsInvalidArgument also covers a value
+// ordering, because the server validates score_after for every ordering.
+func TestIngesterSearchRejectsInvalidCursorAsInvalidArgument(t *testing.T) {
+	i := requireActiveIngesterWithBlocksStorage(t, defaultIngesterTestConfig(t), prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), "test")
+	filter := &client.SearchFilter{ResumeAfter: "200", ScoreAfter: 1.5}
+
+	for name, search := range map[string]func() error{
+		"label names": func() error {
+			req := &client.SearchLabelNamesRequest{Filter: filter, Ordering: client.ORDER_BY_VALUE_ASC}
+			return i.SearchLabelNames(req, &mockSearchLabelNamesStream{ctx: ctx})
+		},
+		"label values": func() error {
+			req := &client.SearchLabelValuesRequest{Name: "status", Filter: filter, Ordering: client.ORDER_BY_SCORE_DESC}
+			return i.SearchLabelValues(req, &mockSearchLabelValuesStream{ctx: ctx})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st, ok := grpcutil.ErrorToStatus(search())
+			require.True(t, ok, "expected gRPC status error")
+			assert.Equal(t, codes.InvalidArgument, st.Code())
+			assert.Equal(t, "score after 1.5 out of [0,1]", st.Message())
+		})
+	}
+}
+
+type mockSearchMetricsMetadataStream struct {
+	client.Ingester_SearchMetricsMetadataServer
+	ctx  context.Context
+	sent []*client.SearchResultBatch
+}
+
+func (m *mockSearchMetricsMetadataStream) Send(b *client.SearchResultBatch) error {
+	m.sent = append(m.sent, b)
+	return nil
+}
+func (m *mockSearchMetricsMetadataStream) Context() context.Context { return m.ctx }
+
+func (m *mockSearchMetricsMetadataStream) values() []string {
+	var values []string
+	for _, b := range m.sent {
+		for _, r := range b.Results {
+			values = append(values, r.Value)
+		}
+	}
+	return values
+}
+
+func pushMetadataToIngester(ctx context.Context, t testing.TB, i *Ingester, metadata []*mimirpb.MetricMetadata) {
+	t.Helper()
+	_, err := i.Push(ctx, mimirpb.ToWriteRequest(nil, nil, nil, metadata, mimirpb.API))
+	require.NoError(t, err)
+}
+
+func TestIngesterSearchMetricsMetadata(t *testing.T) {
+	i := requireActiveIngesterWithBlocksStorage(t, defaultIngesterTestConfig(t), prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), "test")
+	pushMetadataToIngester(ctx, t, i, []*mimirpb.MetricMetadata{
+		{MetricFamilyName: "compression_ratio", Help: "Compression ratio of requests.", Type: mimirpb.HISTOGRAM},
+		{MetricFamilyName: "discarded_series_ratio", Help: "Ratio of dropped series in the ingester.", Type: mimirpb.HISTOGRAM},
+		{MetricFamilyName: "discarded_series_ratio", Help: "Deprecated: ratio of dropped series.", Type: mimirpb.HISTOGRAM},
+		{MetricFamilyName: "sync_duration_seconds", Help: "Duration of the sync operations.", Type: mimirpb.HISTOGRAM},
+	})
+
+	tests := map[string]struct {
+		filter   *client.SearchFilter
+		ordering client.SearchOrdering
+		limit    int64
+		want     []string
+	}{
+		"term matches inside a word": {
+			filter: &client.SearchFilter{Terms: []string{"ratio"}, CaseInsensitive: true},
+			want:   []string{"compression_ratio", "discarded_series_ratio", "sync_duration_seconds"},
+		},
+		"case-sensitive term matches a HELP word in the same case": {
+			filter: &client.SearchFilter{Terms: []string{"Deprecated"}},
+			want:   []string{"discarded_series_ratio"},
+		},
+		"case-sensitive term does not match a HELP word in another case": {
+			filter: &client.SearchFilter{Terms: []string{"deprecated"}},
+		},
+		"term matches the metric name": {
+			filter: &client.SearchFilter{Terms: []string{"seconds"}},
+			want:   []string{"sync_duration_seconds"},
+		},
+		"AND across name and HELP": {
+			filter: &client.SearchFilter{Expression: "compression AND requests", CaseInsensitive: true},
+			want:   []string{"compression_ratio"},
+		},
+		"NOT rejects a metric when any of its HELP texts holds the term": {
+			filter: &client.SearchFilter{Expression: "ratio AND NOT deprecated", CaseInsensitive: true},
+			want:   []string{"compression_ratio", "sync_duration_seconds"},
+		},
+		"descending with limit": {
+			filter:   &client.SearchFilter{Terms: []string{"of"}},
+			ordering: client.ORDER_BY_VALUE_DESC,
+			limit:    2,
+			want:     []string{"sync_duration_seconds", "discarded_series_ratio"},
+		},
+		"no match": {
+			filter: &client.SearchFilter{Terms: []string{"absent"}},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			tc.filter.FuzzAlg = client.FUZZ_ALG_SUBSTRING
+			s := &mockSearchMetricsMetadataStream{ctx: ctx}
+			require.NoError(t, i.SearchMetricsMetadata(&client.SearchMetricsMetadataRequest{Filter: tc.filter, Ordering: tc.ordering, Limit: tc.limit}, s))
+			assert.Equal(t, tc.want, s.values())
+			for _, b := range s.sent {
+				assert.False(t, b.CursorApplied)
+			}
+		})
+	}
+}
+
+func TestIngesterSearchMetricsMetadataCursorPagination(t *testing.T) {
+	i := requireActiveIngesterWithBlocksStorage(t, defaultIngesterTestConfig(t), prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), "test")
+	pushMetadataToIngester(ctx, t, i, []*mimirpb.MetricMetadata{
+		{MetricFamilyName: "metric_a", Help: "alpha help", Type: mimirpb.COUNTER},
+		{MetricFamilyName: "metric_b", Help: "beta help", Type: mimirpb.COUNTER},
+		{MetricFamilyName: "metric_c", Help: "gamma", Type: mimirpb.COUNTER},
+		{MetricFamilyName: "metric_d", Help: "delta help", Type: mimirpb.COUNTER},
+	})
+
+	for ordering, want := range map[client.SearchOrdering][]string{
+		client.ORDER_BY_VALUE_ASC:  {"metric_a", "metric_b", "metric_d"},
+		client.ORDER_BY_VALUE_DESC: {"metric_d", "metric_b", "metric_a"},
+	} {
+		t.Run(ordering.String(), func(t *testing.T) {
+			var got []string
+			resumeAfter := ""
+			for {
+				req := &client.SearchMetricsMetadataRequest{
+					Filter:   &client.SearchFilter{Terms: []string{"help"}, FuzzAlg: client.FUZZ_ALG_SUBSTRING, ResumeAfter: resumeAfter},
+					Ordering: ordering,
+					Limit:    1,
+				}
+				s := &mockSearchMetricsMetadataStream{ctx: ctx}
+				require.NoError(t, i.SearchMetricsMetadata(req, s))
+				page := s.values()
+				if len(page) == 0 {
+					break
+				}
+				require.Len(t, page, 1)
+				for _, b := range s.sent {
+					assert.Equal(t, resumeAfter != "", b.CursorApplied)
+				}
+				got = append(got, page...)
+				resumeAfter = page[0]
+			}
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
+func TestIngesterSearchMetricsMetadataRejectsInvalidRequestsAsInvalidArgument(t *testing.T) {
+	i := requireActiveIngesterWithBlocksStorage(t, defaultIngesterTestConfig(t), prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), "test")
+	pushMetadataToIngester(ctx, t, i, []*mimirpb.MetricMetadata{
+		{MetricFamilyName: "cpu_seconds_total", Help: "Total CPU time", Type: mimirpb.COUNTER},
+	})
+	const noTerms = "metric metadata search requires search terms or an expression"
+
+	tests := map[string]struct {
+		req     *client.SearchMetricsMetadataRequest
+		wantMsg string
+	}{
+		"score ordering": {
+			req:     &client.SearchMetricsMetadataRequest{Filter: &client.SearchFilter{Terms: []string{"cpu"}, FuzzAlg: client.FUZZ_ALG_SUBSTRING}, Ordering: client.ORDER_BY_SCORE_DESC},
+			wantMsg: "ORDER_BY_SCORE_DESC is not supported by metric metadata search, because every match scores 1.0",
+		},
+		"unknown ordering": {
+			req:     &client.SearchMetricsMetadataRequest{Filter: &client.SearchFilter{Terms: []string{"cpu"}, FuzzAlg: client.FUZZ_ALG_SUBSTRING}, Ordering: client.SearchOrdering(99)},
+			wantMsg: "unknown search ordering 99",
+		},
+		"other fuzz algorithm": {
+			req:     &client.SearchMetricsMetadataRequest{Filter: &client.SearchFilter{Terms: []string{"cpu"}, FuzzAlg: client.FUZZ_ALG_JARO_WINKLER}},
+			wantMsg: "metric metadata search requires fuzz algorithm FUZZ_ALG_SUBSTRING, got FUZZ_ALG_JARO_WINKLER",
+		},
+		"unknown fuzz algorithm": {
+			req:     &client.SearchMetricsMetadataRequest{Filter: &client.SearchFilter{Terms: []string{"cpu"}, FuzzAlg: client.SearchFilter_FuzzAlg(99)}},
+			wantMsg: "metric metadata search requires fuzz algorithm FUZZ_ALG_SUBSTRING, got 99",
+		},
+		"nil filter": {
+			req:     &client.SearchMetricsMetadataRequest{},
+			wantMsg: "metric metadata search requires fuzz algorithm FUZZ_ALG_SUBSTRING, got FUZZ_ALG_SUBSEQUENCE",
+		},
+		"no terms": {
+			req:     &client.SearchMetricsMetadataRequest{Filter: &client.SearchFilter{FuzzAlg: client.FUZZ_ALG_SUBSTRING}},
+			wantMsg: noTerms,
+		},
+		"cursor only": {
+			req:     &client.SearchMetricsMetadataRequest{Filter: &client.SearchFilter{FuzzAlg: client.FUZZ_ALG_SUBSTRING, ResumeAfter: "a"}},
+			wantMsg: noTerms,
+		},
+		"terms and expression": {
+			req:     &client.SearchMetricsMetadataRequest{Filter: &client.SearchFilter{Terms: []string{"cpu"}, Expression: "cpu", FuzzAlg: client.FUZZ_ALG_SUBSTRING}},
+			wantMsg: "invalid search parameters: " + streaminglabelvalues.ErrTermsAndExpression.Error(),
+		},
+		"term with a newline": {
+			req:     &client.SearchMetricsMetadataRequest{Filter: &client.SearchFilter{Expression: "cpu AND NOT \"a\nb\"", FuzzAlg: client.FUZZ_ALG_SUBSTRING}},
+			wantMsg: "a metric metadata search term must not contain a newline",
+		},
+		"negative limit": {
+			req:     &client.SearchMetricsMetadataRequest{Filter: &client.SearchFilter{Terms: []string{"cpu"}, FuzzAlg: client.FUZZ_ALG_SUBSTRING}, Limit: -1},
+			wantMsg: "limit must be >= 0, got -1",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			s := &mockSearchMetricsMetadataStream{ctx: ctx}
+			st, ok := grpcutil.ErrorToStatus(i.SearchMetricsMetadata(tc.req, s))
+			require.True(t, ok, "expected gRPC status error")
+			assert.Equal(t, codes.InvalidArgument, st.Code())
+			assert.Equal(t, tc.wantMsg, st.Message())
+			assert.Empty(t, s.sent)
+		})
+	}
+}
+
+func TestIngesterSearchMetricsMetadataWithoutMetadataReturnsEmptyStream(t *testing.T) {
+	series := []util_test.Series{
+		{Labels: labels.FromStrings(model.MetricNameLabel, "metric_a"), Samples: []util_test.Sample{{TS: 100000, Val: 1}}},
+	}
+	i := requireActiveIngesterWithBlocksStorage(t, defaultIngesterTestConfig(t), prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), "test")
+	require.NoError(t, pushSeriesToIngester(ctx, t, i, series))
+
+	req := &client.SearchMetricsMetadataRequest{Filter: &client.SearchFilter{Terms: []string{"metric"}, FuzzAlg: client.FUZZ_ALG_SUBSTRING}}
+	s := &mockSearchMetricsMetadataStream{ctx: ctx}
+	require.NoError(t, i.SearchMetricsMetadata(req, s))
+	assert.Empty(t, s.sent)
+}
+
+func TestProtoToParamsFuzzAlg(t *testing.T) {
+	tests := []struct {
+		wire client.SearchFilter_FuzzAlg
+		want streaminglabelvalues.FuzzAlg
+	}{
+		{wire: client.FUZZ_ALG_SUBSEQUENCE, want: streaminglabelvalues.FuzzAlgSubsequence},
+		{wire: client.FUZZ_ALG_JARO_WINKLER, want: streaminglabelvalues.FuzzAlgJaroWinkler},
+		{wire: client.FUZZ_ALG_SUBSTRING_LEFT, want: streaminglabelvalues.FuzzAlgSubstringLeft},
+		{wire: client.FUZZ_ALG_SUBSTRING, want: streaminglabelvalues.FuzzAlgSubstring},
+	}
+	require.Len(t, tests, len(client.SearchFilter_FuzzAlg_name), "every wire FuzzAlg value must have a case")
+	for _, tc := range tests {
+		t.Run(tc.wire.String(), func(t *testing.T) {
+			params, err := protoToParams(&client.SearchFilter{Terms: []string{"foo"}, FuzzAlg: tc.wire})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, params.FuzzAlg)
+		})
+	}
+
+	t.Run("unknown value is rejected", func(t *testing.T) {
+		_, err := protoToParams(&client.SearchFilter{Terms: []string{"foo"}, FuzzAlg: client.SearchFilter_FuzzAlg(99)})
+		require.EqualError(t, err, "unknown fuzz algorithm 99")
+	})
+}
+
+func TestProtoToParamsExpression(t *testing.T) {
+	t.Run("expression is decoded", func(t *testing.T) {
+		params, err := protoToParams(&client.SearchFilter{
+			Expression:      "kube AND NOT test",
+			CaseInsensitive: true,
+			FuzzAlg:         client.FUZZ_ALG_SUBSTRING,
+			FuzzThreshold:   10,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, params)
+		assert.Empty(t, params.Terms)
+		assert.False(t, params.CaseSensitive)
+		assert.Equal(t, streaminglabelvalues.FuzzAlgSubstring, params.FuzzAlg)
+		assert.Equal(t, 10, params.FuzzThreshold)
+
+		filter, err := streaminglabelvalues.BuildFilter(params)
+		require.NoError(t, err)
+		accepted, _ := filter.Accept("KUBE-prod")
+		assert.True(t, accepted)
+		accepted, _ = filter.Accept("kube-test")
+		assert.False(t, accepted)
+	})
+
+	t.Run("terms and expression together are rejected", func(t *testing.T) {
+		params, err := protoToParams(&client.SearchFilter{Terms: []string{"foo"}, Expression: "bar"})
+		require.ErrorIs(t, err, streaminglabelvalues.ErrTermsAndExpression)
+		require.EqualError(t, err, "invalid search parameters: search terms and search expression are mutually exclusive")
+		assert.Nil(t, params)
+	})
+
+	t.Run("expression with an unknown fuzz algorithm is rejected", func(t *testing.T) {
+		_, err := protoToParams(&client.SearchFilter{Expression: "foo", FuzzAlg: client.SearchFilter_FuzzAlg(99)})
+		require.EqualError(t, err, "unknown fuzz algorithm 99")
+	})
+
+	t.Run("expression keeps the cursor", func(t *testing.T) {
+		params, err := protoToParams(&client.SearchFilter{Expression: "foo AND bar", ResumeAfter: "foo_bar", ScoreAfter: 0.5})
+		require.NoError(t, err)
+		assert.Equal(t, "foo_bar", params.ResumeAfter)
+		assert.Equal(t, 0.5, params.ScoreAfter)
+	})
+
+	t.Run("expression with an invalid cursor is rejected", func(t *testing.T) {
+		_, err := protoToParams(&client.SearchFilter{Expression: "foo", ScoreAfter: 0.5})
+		require.EqualError(t, err, "score after 0.5 requires resume after")
+	})
+}
+
 // TestStreamSearchResults covers streamSearchResults' batching and warnings
 // behaviour.
 func TestStreamSearchResults(t *testing.T) {
@@ -343,7 +770,7 @@ func TestStreamSearchResults(t *testing.T) {
 			sent = append(sent, &client.SearchResultBatch{Results: out, Warnings: b.Warnings})
 			return nil
 		}
-		require.NoError(t, streamSearchResults(context.Background(), rs, send))
+		require.NoError(t, streamSearchResults(context.Background(), rs, false, send))
 		require.Len(t, sent, 2)
 		require.Len(t, sent[0].Results, searchBatchSize)
 		require.Len(t, sent[1].Results, 1)
@@ -356,7 +783,7 @@ func TestStreamSearchResults(t *testing.T) {
 			sent = append(sent, &client.SearchResultBatch{Results: append([]client.SearchResultBatch_Result(nil), b.Results...), Warnings: b.Warnings})
 			return nil
 		}
-		require.NoError(t, streamSearchResults(context.Background(), rs, send))
+		require.NoError(t, streamSearchResults(context.Background(), rs, false, send))
 		require.Len(t, sent, 1)
 		assert.Empty(t, sent[0].Results)
 		assert.Equal(t, []string{"all clamped"}, sent[0].Warnings)
@@ -375,7 +802,7 @@ func TestStreamSearchResultsHonoursCtxCancellation(t *testing.T) {
 	rs := &fakeSearchResultSet{results: results}
 	send := func(_ *client.SearchResultBatch) error { return nil }
 	cancel()
-	err := streamSearchResults(ctx, rs, send)
+	err := streamSearchResults(ctx, rs, false, send)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -430,7 +857,6 @@ func prepareSearchBenchmarkIngester(b *testing.B) (*Ingester, context.Context) {
 	in := prepareHealthyIngester(b, nil)
 	ctx := user.InjectOrgID(context.Background(), searchBenchUserID)
 
-	samples := []mimirpb.Sample{{TimestampMs: 1_000, Value: 1}}
 	writeReq := &mimirpb.WriteRequest{Source: mimirpb.API}
 	for s := 0; s < searchBenchNumSeries; s++ {
 		writeReq.Timeseries = append(writeReq.Timeseries, mimirpb.PreallocTimeseries{
@@ -440,7 +866,9 @@ func prepareSearchBenchmarkIngester(b *testing.B) (*Ingester, context.Context) {
 					"mod_10", strconv.Itoa(s%(2*5)),
 					"mod_77", strconv.Itoa(s%(7*11)),
 					"mod_4199", strconv.Itoa(s%(13*17*19)))),
-				Samples: samples,
+				// Make a new slice for each series: Push returns the series to a pool that keeps their slices for reuse,
+				// so the series must not share a backing array.
+				Samples: []mimirpb.Sample{{TimestampMs: 1_000, Value: 1}},
 			},
 		})
 	}
@@ -676,4 +1104,111 @@ func BenchmarkIngester_LegacyVsSearchLabelValues(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestIngesterSearchWithExpression(t *testing.T) {
+	series := []util_test.Series{
+		{Labels: labels.FromStrings(model.MetricNameLabel, "metric", "status", "200"), Samples: []util_test.Sample{{TS: 100000, Val: 1}}},
+		{Labels: labels.FromStrings(model.MetricNameLabel, "metric", "status", "300"), Samples: []util_test.Sample{{TS: 110000, Val: 1}}},
+		{Labels: labels.FromStrings(model.MetricNameLabel, "metric", "status", "500", "env", "prod"), Samples: []util_test.Sample{{TS: 120000, Val: 1}}},
+	}
+	i := requireActiveIngesterWithBlocksStorage(t, defaultIngesterTestConfig(t), prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), "test")
+	require.NoError(t, pushSeriesToIngester(ctx, t, i, series))
+
+	collect := func(sent []*client.SearchResultBatch) []string {
+		var got []string
+		for _, b := range sent {
+			for _, r := range b.Results {
+				got = append(got, r.Value)
+			}
+		}
+		return got
+	}
+
+	t.Run("label values", func(t *testing.T) {
+		tests := []struct {
+			name       string
+			expression string
+			want       []string
+		}{
+			{name: "AND NOT excludes a value", expression: "0 AND NOT 3", want: []string{"200", "500"}},
+			{name: "OR matches either term", expression: "20 OR 50", want: []string{"200", "500"}},
+			{name: "AND needs both terms", expression: "2 AND 0", want: []string{"200"}},
+			{name: "no match returns empty", expression: "9 AND 0"},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				req := &client.SearchLabelValuesRequest{
+					StartTimestampMs: 0,
+					EndTimestampMs:   200_000,
+					Name:             "status",
+					Filter:           &client.SearchFilter{Expression: tc.expression, FuzzAlg: client.FUZZ_ALG_SUBSTRING},
+				}
+				s := &mockSearchLabelValuesStream{ctx: ctx}
+				require.NoError(t, i.SearchLabelValues(req, s))
+				assert.Equal(t, tc.want, collect(s.sent))
+			})
+		}
+	})
+
+	t.Run("label names", func(t *testing.T) {
+		tests := []struct {
+			name       string
+			expression string
+			caseInsens bool
+			want       []string
+		}{
+			{name: "OR matches either term", expression: "env OR stat", want: []string{"env", "status"}},
+			{name: "AND NOT excludes a name", expression: "a AND NOT n", want: []string{"status"}},
+			{name: "case-insensitive expression", expression: "ENV OR STAT", caseInsens: true, want: []string{"env", "status"}},
+			{name: "case-sensitive expression misses a case difference", expression: "ENV OR STAT"},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				req := &client.SearchLabelNamesRequest{
+					StartTimestampMs: 0,
+					EndTimestampMs:   200_000,
+					Filter:           &client.SearchFilter{Expression: tc.expression, CaseInsensitive: tc.caseInsens, FuzzAlg: client.FUZZ_ALG_SUBSTRING},
+				}
+				s := &mockSearchLabelNamesStream{ctx: ctx}
+				require.NoError(t, i.SearchLabelNames(req, s))
+				assert.Equal(t, tc.want, collect(s.sent))
+			})
+		}
+	})
+
+	t.Run("invalid filters are rejected as InvalidArgument", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			filter  *client.SearchFilter
+			wantMsg string
+		}{
+			{
+				name:    "unparseable expression",
+				filter:  &client.SearchFilter{Expression: "foo AND"},
+				wantMsg: "search expression: expected term or (, got end of expression at position 7",
+			},
+			{
+				name:    "terms and expression together",
+				filter:  &client.SearchFilter{Terms: []string{"foo"}, Expression: "bar"},
+				wantMsg: "invalid search parameters: search terms and search expression are mutually exclusive",
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				errs := map[string]error{
+					"label names":  i.SearchLabelNames(&client.SearchLabelNamesRequest{EndTimestampMs: 200_000, Filter: tc.filter}, &mockSearchLabelNamesStream{ctx: ctx}),
+					"label values": i.SearchLabelValues(&client.SearchLabelValuesRequest{EndTimestampMs: 200_000, Name: "status", Filter: tc.filter}, &mockSearchLabelValuesStream{ctx: ctx}),
+				}
+				for rpc, err := range errs {
+					require.Error(t, err, rpc)
+					st, ok := grpcutil.ErrorToStatus(err)
+					require.True(t, ok, "%s: expected gRPC status error, got %T: %v", rpc, err, err)
+					assert.Equal(t, codes.InvalidArgument, st.Code(), rpc)
+					assert.Equal(t, tc.wantMsg, st.Message(), rpc)
+				}
+			})
+		}
+	})
 }

@@ -27,7 +27,6 @@ import (
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 	"github.com/grafana/mimir/pkg/storage/tsdb/bucketcache"
 	"github.com/grafana/mimir/pkg/util/atomicfs"
-	"github.com/grafana/mimir/pkg/util/filepool"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 )
 
@@ -71,11 +70,10 @@ func LoadSparseIndexHeaderFromDisk(
 	ctx context.Context,
 	blockID ulid.ULID,
 	dir string,
-	sparseSampleFactor int,
+	sampling streamindex.SamplingConfig,
 	l log.Logger,
 ) (
-	allSymbolsCount int,
-	sparseSymbolsOffsets []int,
+	sparseSymbols streamindex.SparseSymbols,
 	sparsePostingsOffsets map[string]*streamindex.SparseTableOffsetsForLabel,
 	err error,
 ) {
@@ -91,36 +89,48 @@ func LoadSparseIndexHeaderFromDisk(
 			"msg", "sparse index-header does not exist on disk",
 			"err", err,
 		)
-		return 0, nil, nil, err
+		return streamindex.SparseSymbols{}, nil, err
+	}
+
+	sparseSymbols, sparsePostingsOffsets, err = loadSparseHeader(gzipSparseHeaderBytes, sampling, l)
+	if err != nil {
+		level.Error(spanLog).Log(
+			"msg", "failed to load sparse index-header from disk",
+			"err", err,
+		)
+		return streamindex.SparseSymbols{}, nil, err
+	}
+	return sparseSymbols, sparsePostingsOffsets, nil
+}
+
+// loadSparseHeader converts the gzipped protobuf encoding of the sparse index-header
+// into the in-memory representation used by index-header readers.
+func loadSparseHeader(gzipSparseHeaderBytes []byte, sampling streamindex.SamplingConfig, l log.Logger) (
+	sparseSymbols streamindex.SparseSymbols,
+	sparsePostingsOffsets map[string]*streamindex.SparseTableOffsetsForLabel,
+	err error,
+) {
+	sparseHeaderBytes, err := unzipSparseHeader(gzipSparseHeaderBytes, l)
+	if err != nil {
+		return streamindex.SparseSymbols{}, nil, fmt.Errorf("failed to unzip sparse index-header file: %w", err)
 	}
 
 	sparseHeaderProto := &indexheaderpb.Sparse{}
-	if sparseHeaderBytes, err := unzipSparseHeader(gzipSparseHeaderBytes, l); err != nil {
-		level.Error(spanLog).Log(
-			"msg", "failed to unzip sparse index-header file",
-			"err", err,
-		)
-		return 0, nil, nil, err
-	} else if err := sparseHeaderProto.Unmarshal(sparseHeaderBytes); err != nil {
-		level.Error(spanLog).Log(
-			"msg", "failed to unmarshall zipped sparse index-header to proto",
-			"err", err,
-		)
-		return 0, nil, nil, err
+	if err := sparseHeaderProto.Unmarshal(sparseHeaderBytes); err != nil {
+		return streamindex.SparseSymbols{}, nil, fmt.Errorf("failed to unmarshall zipped sparse index-header to proto: %w", err)
 	}
 
-	allSymbolsCount, sparseSymbolsOffsets = streamindex.SparseSymbolsFromProto(sparseHeaderProto.Symbols)
+	sparseSymbols, err = streamindex.SparseSymbolsFromProto(sparseHeaderProto.Symbols)
+	if err != nil {
+		return streamindex.SparseSymbols{}, nil, fmt.Errorf("failed to initialize in-memory sparse symbols from proto: %w", err)
+	}
 	sparsePostingsOffsets, err = streamindex.SparsePostingsOffsetsTableFromProto(
-		sparseHeaderProto.PostingsOffsetTable, sparseSampleFactor,
+		sparseHeaderProto.PostingsOffsetTable, sampling,
 	)
 	if err != nil {
-		level.Error(spanLog).Log(
-			"msg", "failed to initialize in-memory sparse index-header from proto",
-			"err", err,
-		)
-		return 0, nil, nil, err
+		return streamindex.SparseSymbols{}, nil, fmt.Errorf("failed to initialize in-memory sparse index-header from proto: %w", err)
 	}
-	return allSymbolsCount, sparseSymbolsOffsets, sparsePostingsOffsets, nil
+	return sparseSymbols, sparsePostingsOffsets, nil
 }
 
 // DownloadAndLoadSparseHeader unmarshalls gzipped proto sparse index-header to the in-memory representation,
@@ -136,11 +146,10 @@ func DownloadAndLoadSparseHeader(
 	blockID ulid.ULID,
 	bkt objstore.InstrumentedBucketReader,
 	dir string,
-	sparseSampleFactor int,
+	sampling streamindex.SamplingConfig,
 	l log.Logger,
 ) (
-	allSymbolsCount int,
-	sparseSymbolsOffsets []int,
+	sparseSymbols streamindex.SparseSymbols,
 	sparsePostingsOffsets map[string]*streamindex.SparseTableOffsetsForLabel,
 	err error,
 ) {
@@ -170,7 +179,7 @@ func DownloadAndLoadSparseHeader(
 					"err", err,
 				)
 			}
-			return 0, nil, nil, err
+			return streamindex.SparseSymbols{}, nil, err
 		}
 
 		// Successfully read gzipped proto bytes from bucket; attempt to write to disk.
@@ -183,35 +192,17 @@ func DownloadAndLoadSparseHeader(
 		}
 	}
 
-	// If we reach this point, we got the zipped sparse header from disk or bucket. Unmarshall the proto.
-	sparseHeaderProto := &indexheaderpb.Sparse{}
-	if sparseHeaderBytes, err := unzipSparseHeader(gzipSparseHeaderBytes, l); err != nil {
-		level.Error(spanLog).Log(
-			"msg", "failed to unzip sparse index-header file",
-			"err", err,
-		)
-		return 0, nil, nil, err
-	} else if err := sparseHeaderProto.Unmarshal(sparseHeaderBytes); err != nil {
-		level.Error(spanLog).Log(
-			"msg", "failed to unmarshall zipped sparse index-header to proto",
-			"err", err,
-		)
-		return 0, nil, nil, err
-	}
-
-	// Finally, convert from proto to the in-memory representation used by index-header readers.
-	allSymbolsCount, sparseSymbolsOffsets = streamindex.SparseSymbolsFromProto(sparseHeaderProto.Symbols)
-	sparsePostingsOffsets, err = streamindex.SparsePostingsOffsetsTableFromProto(
-		sparseHeaderProto.PostingsOffsetTable, sparseSampleFactor,
-	)
+	// If we reach this point, we got the zipped sparse header from disk or bucket.
+	// Convert it to the in-memory representation used by index-header readers.
+	sparseSymbols, sparsePostingsOffsets, err = loadSparseHeader(gzipSparseHeaderBytes, sampling, l)
 	if err != nil {
 		level.Error(spanLog).Log(
-			"msg", "failed to initialize in-memory sparse index-header from proto",
+			"msg", "failed to load sparse index-header",
 			"err", err,
 		)
-		return 0, nil, nil, err
+		return streamindex.SparseSymbols{}, nil, err
 	}
-	return allSymbolsCount, sparseSymbolsOffsets, sparsePostingsOffsets, nil
+	return sparseSymbols, sparsePostingsOffsets, nil
 }
 
 // getBucketSparseHeaderBytes reads the raw sparse header bytes from object storage.
@@ -271,13 +262,11 @@ func BuildAndWriteSparseHeaderFromTSDBIndex(
 	sparseSampleFactor int,
 	l log.Logger,
 ) (err error) {
-	metrics := filepool.NewFilePoolMetrics(nil)
-
 	blockDir := filepath.Join(dir, blockID.String())
 	indexPath := filepath.Join(blockDir, block.IndexFilename)
 	sparseHeaderPath := filepath.Join(blockDir, block.SparseIndexHeaderFilename)
 
-	filePoolDecbufFactory := streamencoding.NewFilePoolDecbufFactory(indexPath, 0, metrics)
+	filePoolDecbufFactory := streamencoding.NewFileDecbufFactory(indexPath)
 	defer runutil.CloseWithErrCapture(&err, filePoolDecbufFactory, "build sparse index header")
 
 	indexTOC, err := tocFromDiskTSDBIndex(blockID, dir)
@@ -285,7 +274,7 @@ func BuildAndWriteSparseHeaderFromTSDBIndex(
 		return err
 	}
 
-	allSymbolsCount, sparseSymbolsOffsets, sparsePostingsOffsets, err := buildInMemorySparseHeaderFromIndexHeader(
+	sparseSymbols, sparsePostingsOffsets, err := buildInMemorySparseHeaderFromIndexHeader(
 		ctx, sectionSource{indexTOC, filePoolDecbufFactory}, sectionSource{indexTOC, filePoolDecbufFactory}, sparseSampleFactor, false, l,
 	)
 	if err != nil {
@@ -293,7 +282,7 @@ func BuildAndWriteSparseHeaderFromTSDBIndex(
 	}
 
 	sparseHeaderProto := &indexheaderpb.Sparse{
-		Symbols:             streamindex.SparseSymbolsToProto(allSymbolsCount, sparseSymbolsOffsets),
+		Symbols:             streamindex.SparseSymbolsToProto(sparseSymbols),
 		PostingsOffsetTable: streamindex.SparsePostingsOffsetsTableToProto(sparsePostingsOffsets, sparseSampleFactor),
 	}
 
@@ -317,8 +306,7 @@ func buildInMemorySparseHeaderFromIndexHeader(
 	doChecksum bool,
 	l log.Logger,
 ) (
-	allSymbolsCount int,
-	sparseSymbolsOffsets []int,
+	sparseSymbols streamindex.SparseSymbols,
 	sparsePostingsOffsets map[string]*streamindex.SparseTableOffsetsForLabel,
 	err error,
 ) {
@@ -330,19 +318,19 @@ func buildInMemorySparseHeaderFromIndexHeader(
 	}()
 	level.Info(l).Log("msg", "creating sparse index-header from full index-header")
 
-	allSymbolsCount, sparseSymbolsOffsets, err = streamindex.SparseValuesFromSymbolsTable(
+	sparseSymbols, err = streamindex.SparseValuesFromSymbolsTable(
 		ctx, symbols.decbufFactory, int(symbols.toc.Symbols), doChecksum,
 	)
 	if err != nil {
-		return -1, nil, nil, err
+		return streamindex.SparseSymbols{}, nil, err
 	}
 
 	sparsePostingsOffsets, err = streamindex.SparseValuesFromPostingsOffsetsTable(ctx, postingsOffsets.decbufFactory, int(postingsOffsets.toc.PostingsOffsetTable), postingsOffsets.toc.PostingsListEnd, sparseSampleFactor, doChecksum)
 	if err != nil {
-		return -1, nil, nil, err
+		return streamindex.SparseSymbols{}, nil, err
 	}
 
-	return allSymbolsCount, sparseSymbolsOffsets, sparsePostingsOffsets, nil
+	return sparseSymbols, sparsePostingsOffsets, nil
 }
 
 func writeSparseHeaderProtoToDisk(path string, sparseHeaders *indexheaderpb.Sparse, l log.Logger) (err error) {
@@ -354,20 +342,30 @@ func writeSparseHeaderProtoToDisk(path string, sparseHeaders *indexheaderpb.Spar
 	}()
 	level.Info(l).Log("msg", "writing sparse index-header to disk in protobuf format")
 
+	gzipped, err := gzipSparseHeaderProto(sparseHeaders)
+	if err != nil {
+		return err
+	}
+
+	return atomicfs.CreateFile(path, gzipped)
+}
+
+// gzipSparseHeaderProto serializes the sparse index-header proto the way it is stored on disk.
+func gzipSparseHeaderProto(sparseHeaders *indexheaderpb.Sparse) (*bytes.Buffer, error) {
 	out, err := sparseHeaders.Marshal()
 	if err != nil {
-		return fmt.Errorf("failed to marshall sparse index-header: %w", err)
+		return nil, fmt.Errorf("failed to marshall sparse index-header: %w", err)
 	}
 
 	gzipped := &bytes.Buffer{}
 	gzipWriter := gzip.NewWriter(gzipped)
 
 	if _, err := gzipWriter.Write(out); err != nil {
-		return fmt.Errorf("failed to gzip sparse index-header: %w", err)
+		return nil, fmt.Errorf("failed to gzip sparse index-header: %w", err)
 	}
 	if err := gzipWriter.Close(); err != nil {
-		return fmt.Errorf("failed to close sparse index-header gzip writer: %w", err)
+		return nil, fmt.Errorf("failed to close sparse index-header gzip writer: %w", err)
 	}
 
-	return atomicfs.CreateFile(path, gzipped)
+	return gzipped, nil
 }
