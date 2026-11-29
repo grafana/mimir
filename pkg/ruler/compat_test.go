@@ -289,6 +289,18 @@ func TestPusherErrors(t *testing.T) {
 			expectedFailures:      1,
 			expectedFailureReason: failureReasonClientError,
 		},
+		"a REPLICAS_DID_NOT_MATCH push error is reported as client failure": {
+			returnedError:         mustStatusWithMessageAndDetails(codes.AlreadyExists, "replicas did not match, rejecting sample: replica=replica-2, elected=replica-1", mimirpb.ERROR_CAUSE_REPLICAS_DID_NOT_MATCH).Err(),
+			expectedWrites:        1,
+			expectedFailures:      1,
+			expectedFailureReason: failureReasonClientError,
+		},
+		"a TOO_MANY_CLUSTERS push error is reported as client failure": {
+			returnedError:         mustStatusWithDetails(codes.FailedPrecondition, mimirpb.ERROR_CAUSE_TOO_MANY_CLUSTERS).Err(),
+			expectedWrites:        1,
+			expectedFailures:      1,
+			expectedFailureReason: failureReasonClientError,
+		},
 		"a forwarded ingester REQUEST_RATE_LIMITED push error is reported as failure": {
 			// Ingester overload shares the request-rate cause, and the distributor forwards it as
 			// ResourceExhausted. Only the missing tenant error ID tells it apart from a tenant limit.
@@ -1262,6 +1274,16 @@ func TestRulerErrorClassifier_ErrorClassificationDuringRuleEvaluation(t *testing
 		},
 		"ACTIVE_SERIES_LIMITED push error during write (user)": {
 			writeError:             mustStatusWithDetails(codes.ResourceExhausted, mimirpb.ERROR_CAUSE_ACTIVE_SERIES_LIMITED).Err(),
+			expectedOperatorFailed: false,
+			expectedUserFailed:     true,
+		},
+		"REPLICAS_DID_NOT_MATCH push error during write (user)": {
+			writeError:             mustStatusWithMessageAndDetails(codes.AlreadyExists, "replicas did not match, rejecting sample: replica=replica-2, elected=replica-1", mimirpb.ERROR_CAUSE_REPLICAS_DID_NOT_MATCH).Err(),
+			expectedOperatorFailed: false,
+			expectedUserFailed:     true,
+		},
+		"TOO_MANY_CLUSTERS push error during write (user)": {
+			writeError:             mustStatusWithDetails(codes.FailedPrecondition, mimirpb.ERROR_CAUSE_TOO_MANY_CLUSTERS).Err(),
 			expectedOperatorFailed: false,
 			expectedUserFailed:     true,
 		},

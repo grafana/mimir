@@ -119,7 +119,8 @@ func isRulerClientPushError(err error) bool {
 		for _, details := range status.Details() {
 			if errDetails, ok := details.(*mimirpb.ErrorDetails); ok {
 				switch errDetails.GetCause() {
-				case mimirpb.ERROR_CAUSE_INGESTION_RATE_LIMITED, mimirpb.ERROR_CAUSE_ACTIVE_SERIES_LIMITED:
+				case mimirpb.ERROR_CAUSE_INGESTION_RATE_LIMITED, mimirpb.ERROR_CAUSE_ACTIVE_SERIES_LIMITED,
+					mimirpb.ERROR_CAUSE_REPLICAS_DID_NOT_MATCH, mimirpb.ERROR_CAUSE_TOO_MANY_CLUSTERS:
 					return true
 				case mimirpb.ERROR_CAUSE_REQUEST_RATE_LIMITED:
 					// Ingester overload shares this cause. Only the immutable tenant error ID
