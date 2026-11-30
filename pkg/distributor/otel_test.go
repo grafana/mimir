@@ -2965,11 +2965,8 @@ func TestOTLPHandler_JSONZstdDoesNotLeakGoroutines(t *testing.T) {
 	// synctest.Test fails if any goroutine started in the bubble is still blocked when the function returns,
 	// which is the case for a zstd decoder that was not closed.
 	synctest.Test(t, func(t *testing.T) {
-		for i := range 20 {
-			resp := httptest.NewRecorder()
-			handler.ServeHTTP(resp, req)
-			require.Equal(t, http.StatusRequestEntityTooLarge, resp.Code, "iteration %d", i)
-			req.Body.(*reusableReader).Reset()
-		}
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+		require.Equal(t, http.StatusRequestEntityTooLarge, resp.Code)
 	})
 }

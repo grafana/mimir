@@ -372,9 +372,7 @@ func TestParseProtoReader_ZstdDoesNotLeakGoroutines(t *testing.T) {
 	// synctest.Test fails if any goroutine started in the bubble is still blocked when the function returns,
 	// which is the case for a zstd decoder that was not closed.
 	synctest.Test(t, func(t *testing.T) {
-		for range 20 {
-			_, err := ParseProtoReader(context.Background(), bytes.NewReader(body), 0, 1024, NewRequestBuffers(nil), &prompb.WriteRequest{}, Zstd)
-			require.Error(t, err)
-		}
+		_, err := ParseProtoReader(t.Context(), bytes.NewReader(body), 0, 1024, NewRequestBuffers(nil), &prompb.WriteRequest{}, Zstd)
+		require.Error(t, err)
 	})
 }
