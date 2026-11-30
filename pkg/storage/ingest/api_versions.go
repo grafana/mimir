@@ -28,6 +28,7 @@ func kafkaMaxVersions(apiVersionsMaxVersion int) *kversion.Versions {
 	// Mimir 3.1 and earlier doesn't fully support the newest Kafka protocols, resulting in failures to commit the offsets.
 	// As a workaround, we cap the maximum Kafka protocol version to negotiate with the broker to the older one.
 	// Ref to https://github.com/grafana/mimir/issues/15319
+	// ApiVersions is set separately below.
 	versions := kversion.V3_9_0()
 
 	apiVersions := supportedAPIVersionsMaxVersion()
