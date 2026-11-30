@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,7 +19,9 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/util/annotations"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/atomic"
 
 	"github.com/grafana/mimir/pkg/distributor"
 	ingester_client "github.com/grafana/mimir/pkg/ingester/client"
@@ -473,6 +476,88 @@ func TestNativeTargetInfoQuerier_NativeSeriesResourcesByReference(t *testing.T) 
 	require.Equal(t, 1.0, testutil.ToFloat64(metrics.fallbacks.WithLabelValues(nativeTargetInfoFallbackInline)))
 	require.Equal(t, uint64(1), queryStats.LoadNativeTargetInfoFallbacks())
 	require.Equal(t, 1, lookups.released)
+}
+
+// Lookups by reference share the querier's cache, as a query's shards on one querier do: concurrent lookups of the same
+// resource fetch its values once, whichever order they claim, wait and read the cache in. A lookup cancelled during its
+// fetch gives back its answers and its claim, so that the next lookup fetches the resource rather than wait for it.
+func TestNativeTargetInfoQuerier_NativeSeriesResourcesByReferenceFetch(t *testing.T) {
+	attributes := []mimirpb.ResourceAttribute{{Key: "service.name", StringValue: "api"}, {Key: "service.instance.id", StringValue: "a"}, {Key: "host.name", StringValue: "node-1"}}
+	identity, description := store.EncodeResourceAttributes(attributes, true), store.EncodeResourceAttributes(attributes, false)
+	identityHash, descriptionHash := store.HashResourceValue(store.ResourceIdentity, identity), store.HashResourceValue(store.ResourceDescription, description)
+	// fetch answers the resource's values, after before.
+	result := func(fetches *atomic.Int64, before func(ctx context.Context) error) distributor.NativeResourcesResult {
+		return distributor.NativeResourcesResult{
+			Series: []ingester_client.NativeResourcesSeries{{LabelsHash: 1, Versions: []ingester_client.NativeResourceVersion{{MinTimeMs: 0, MaxTimeMs: 900_000, Identity: identityHash.Bytes(), Description: descriptionHash.Bytes()}}}},
+			Fetch: func(ctx context.Context, _, _ [][]byte) (distributor.NativeResourceValues, error) {
+				fetches.Add(1)
+				if err := before(ctx); err != nil {
+					return distributor.NativeResourceValues{}, err
+				}
+				return distributor.NativeResourceValues{
+					Identities:   map[string][]byte{string(identityHash.Bytes()): identity},
+					Descriptions: map[string][]byte{string(descriptionHash.Bytes()): description},
+				}, nil
+			},
+		}
+	}
+	// The fake lookups record without a lock, so each lookup has its own, and shares only the cache.
+	lookup := func(ctx context.Context, cache *NativeResourceLabelsCache, res distributor.NativeResourcesResult) (*fakeNativeLookups, querierapi.NativeSeriesResources, error) {
+		limits := validation.Limits{}
+		limits.NativeResourcesEnabled = true
+		limits.NativeInfoOwnResourcesEnabled = true
+		limits.NativeResourcesLookupByReference = true
+		lookups := &fakeNativeLookups{seriesResources: res}
+		q, err := NewNativeTargetInfoQueryable(&storedQueryable{}, lookups, validation.NewOverrides(limits, nil), 5*time.Minute, NewNativeTargetInfoMetrics(prometheus.NewRegistry()), cache).Querier(0, 900_000)
+		require.NoError(t, err)
+		resources, _, err := q.(querierapi.NativeInfoResources).NativeSeriesResources(user.InjectOrgID(ctx, "tenant"), &storage.SelectHints{Start: 0, End: 900_000}, labels.MustNewMatcher(labels.MatchEqual, "job", "api"))
+		return lookups, resources, err
+	}
+	described := labels.FromStrings("__name__", "target_info", "host_name", "node-1", "instance", "a", "job", "api")
+
+	t.Run("concurrent lookups fetch a resource once", func(t *testing.T) {
+		cache := NewNativeResourceLabelsCache(1<<20, nil)
+		var fetches atomic.Int64
+		res := result(&fetches, func(context.Context) error { return nil })
+		const lookups = 8
+		var wg sync.WaitGroup
+		got := make([]labels.Labels, lookups)
+		for i := range lookups {
+			wg.Go(func() {
+				_, resources, err := lookup(t.Context(), cache, res)
+				if assert.NoError(t, err) && assert.Len(t, resources.Series, 1) {
+					got[i] = resources.Series[0].Versions[0].Labels
+				}
+			})
+		}
+		wg.Wait()
+		require.Equal(t, int64(1), fetches.Load())
+		for _, lbls := range got {
+			require.Equal(t, described, lbls)
+		}
+	})
+
+	t.Run("a lookup cancelled during its fetch gives back its answers and its claim", func(t *testing.T) {
+		cache := NewNativeResourceLabelsCache(1<<20, nil)
+		var fetches atomic.Int64
+		ctx, cancel := context.WithCancel(t.Context())
+		tracker := limiter.NewMemoryConsumptionTracker(ctx, 0, nil, "")
+		cancelled, _, err := lookup(limiter.AddMemoryTrackerToContext(ctx, tracker), cache, result(&fetches, func(ctx context.Context) error {
+			cancel()
+			return ctx.Err()
+		}))
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 1, cancelled.released)
+		require.Zero(t, tracker.CurrentEstimatedMemoryConsumptionBytes())
+
+		// Without the claim given back, this lookup would wait for the cancelled one until its own deadline.
+		ctx, cancelNext := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancelNext()
+		_, resources, err := lookup(ctx, cache, result(&fetches, func(context.Context) error { return nil }))
+		require.NoError(t, err)
+		require.Equal(t, int64(2), fetches.Load())
+		require.Equal(t, described, resources.Series[0].Versions[0].Labels)
+	})
 }
 
 // The cache holds converted labels by tenant, settings and hashes, the least recently used out past its bytes. A key
