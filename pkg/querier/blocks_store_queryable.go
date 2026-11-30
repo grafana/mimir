@@ -49,6 +49,7 @@ import (
 	"github.com/grafana/mimir/pkg/storegateway"
 	"github.com/grafana/mimir/pkg/storegateway/storegatewaypb"
 	"github.com/grafana/mimir/pkg/storegateway/storepb"
+	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/chunkinfologger"
 	"github.com/grafana/mimir/pkg/util/globalerror"
@@ -855,8 +856,11 @@ func (q *blocksStoreQuerier) forEachCompartment(ctx context.Context, targets []i
 	for _, c := range targets {
 		g.Go(func() error {
 			if err := q.wrapCompartmentError(c, fn(ctx, q.compartments[c])); err != nil {
+				// A sibling can fail from this cancel, in any form, and reach the errgroup first.
+				// Only the first cancel sets the cause: the first compartment error, or the cause of a query cancel.
+				// Each failed compartment returns that cause.
 				cancel(err)
-				return err
+				return context.Cause(ctx)
 			}
 			return nil
 		})
@@ -1210,10 +1214,11 @@ func (q *blocksStoreQuerier) fetchSeriesFromStores(
 						seriesSets = append(seriesSets, series.NewConcreteSeriesSetFromSortedSeries(noChunkSeries))
 					} else {
 						seriesSets = append(seriesSets, &blockStreamingQuerierSeriesSet{
-							series:        myStreamingSeriesLabels,
-							streamReader:  streamReader,
-							chunkInfo:     chunkInfo,
-							remoteAddress: c.RemoteAddress(),
+							series:                 myStreamingSeriesLabels,
+							collectStartTimestamps: requestoptions.CollectStartTimestampsFromContext(ctx),
+							streamReader:           streamReader,
+							chunkInfo:              chunkInfo,
+							remoteAddress:          c.RemoteAddress(),
 						})
 						streamReaders = append(streamReaders, streamReader)
 					}

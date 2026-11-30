@@ -78,6 +78,7 @@ const (
 	AggregationGroup
 	BufferedQuerierResponses
 	CachedResponses
+	BinaryOperationOutputSeries
 	StartTimestampSlices
 	memoryConsumptionSourceCount = StartTimestampSlices + 1
 )
@@ -138,6 +139,8 @@ func (s MemoryConsumptionSource) String() string {
 		return "buffered querier responses"
 	case CachedResponses:
 		return "cached responses"
+	case BinaryOperationOutputSeries:
+		return "binary operation output series"
 	case StartTimestampSlices:
 		return "[]int64 (start timestamps)"
 	default:
