@@ -29,6 +29,7 @@ import (
 	"github.com/grafana/mimir/pkg/querier/api"
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/storage/ingest"
+	"github.com/grafana/mimir/pkg/storage/ingest/kmeta"
 	"github.com/grafana/mimir/pkg/util/limiter"
 )
 
@@ -901,5 +902,65 @@ func TestDistributor_getIngesterReplicationSetsForQuery_StrongReadConsistencyUnk
 				`, expectedRequestsWithUnknownPartitions)), "cortex_distributor_query_strong_read_consistency_unknown_partition_requests_total"))
 			})
 		}
+	}
+}
+
+func TestDistributor_getIngesterReplicationSetsForQuery_StrongReadConsistencyUnknownPartitionsInMultipleCompartments(t *testing.T) {
+	const tenantID = "user"
+
+	// Both targeted compartments have unknown partitions in the offsets.
+	offsets := api.EncodeOffsetsV2(map[int]kmeta.PartitionsOffsets{
+		0: {0: kmeta.NewSingleClusterPartitionOffsets(10), 5: kmeta.NewSingleClusterPartitionOffsets(20)},
+		1: {1: kmeta.NewSingleClusterPartitionOffsets(10), 6: kmeta.NewSingleClusterPartitionOffsets(20)},
+	})
+
+	for _, rejectionEnabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("rejection enabled: %t", rejectionEnabled), func(t *testing.T) {
+			cfg := prepConfig{
+				numDistributors:         1,
+				ingestStorageEnabled:    true,
+				ingestStoragePartitions: 2,
+				ingesterStateByZone: map[string]ingesterZoneState{
+					"zone-a": {states: []ingesterState{ingesterStateHappy, ingesterStateHappy}},
+				},
+				replicationFactor:           1,
+				limits:                      prepareDefaultLimits(),
+				numCompartments:             2,
+				compartmentActivePartitions: map[int][]int32{0: {0}, 1: {1}},
+			}
+			cfg.configure = func(config *Config) {
+				config.IngestStorageConfig.Query.RejectUnknownPartitionsInStrongConsistencyOffsets = rejectionEnabled
+				config.Compartments.Enabled = true
+				config.Compartments.Read.NumCompartments = 2
+				config.IngestStorageConfig.KafkaConfig.Topic = compartmentsTestTopicFormat
+			}
+
+			distributors, _, regs, _ := prepare(t, cfg)
+			require.Len(t, distributors, 1)
+
+			for c := range 2 {
+				test.Poll(t, 5*time.Second, 1, func() any {
+					return distributors[0].partitionInstanceRings.Get(c).PartitionRing().PartitionsCount()
+				})
+			}
+
+			ctx := user.InjectOrgID(t.Context(), tenantID)
+			ctx = api.ContextWithReadConsistencyLevel(ctx, api.ReadConsistencyStrong)
+			ctx = api.ContextWithReadConsistencyEncodedOffsets(ctx, offsets)
+
+			_, err := distributors[0].getIngesterReplicationSetsForQuery(ctx, nil)
+			if rejectionEnabled {
+				require.ErrorIs(t, err, errUnknownPartitionForStrongReadConsistency)
+			} else {
+				require.NoError(t, err)
+			}
+
+			// The request is counted once, even though two compartments have unknown partitions.
+			require.NoError(t, testutil.GatherAndCompare(regs[0], strings.NewReader(`
+				# HELP cortex_distributor_query_strong_read_consistency_unknown_partition_requests_total Total number of strongly consistent requests received with an offset for a partition that the querier has not observed in the partition ring.
+				# TYPE cortex_distributor_query_strong_read_consistency_unknown_partition_requests_total counter
+				cortex_distributor_query_strong_read_consistency_unknown_partition_requests_total 1
+			`), "cortex_distributor_query_strong_read_consistency_unknown_partition_requests_total"))
+		})
 	}
 }

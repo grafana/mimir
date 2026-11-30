@@ -159,11 +159,11 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, ma
 			targets := d.compartmentRouter.CompartmentsForMatchers(userID, matchers)
 			var replicationSets []ring.ReplicationSet
 
-			for _, c := range targets {
-				if err := d.checkStrongReadConsistencyPartitionsKnown(ctx, userID, c); err != nil {
-					return nil, err
-				}
+			if err := d.checkStrongReadConsistencyPartitionsKnown(ctx, userID, targets); err != nil {
+				return nil, err
+			}
 
+			for _, c := range targets {
 				r, err := d.partitionInstanceRings.Get(c).ShuffleShardWithLookback(userID, shardSize, lookbackPeriod, now)
 				if err != nil {
 					return nil, errors.Wrapf(err, "read compartment %d", c)
@@ -184,7 +184,7 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, ma
 		}
 
 		// Compartments are disabled.
-		if err := d.checkStrongReadConsistencyPartitionsKnown(ctx, userID, 0); err != nil {
+		if err := d.checkStrongReadConsistencyPartitionsKnown(ctx, userID, []int{0}); err != nil {
 			return nil, err
 		}
 
@@ -214,13 +214,15 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, ma
 }
 
 // checkStrongReadConsistencyPartitionsKnown returns an error if the query requires strong read consistency and
-// the offsets sent with it include a partition of the given read compartment that this querier's partition ring
-// doesn't know about.
+// the offsets sent with it include a partition, in any of the given read compartments, that this querier's
+// partition ring doesn't know about.
 //
 // This happens when a partition has been added to the ring (and so is known to the query-frontend, which
 // computed the offsets) but this querier hasn't observed it yet. Data written to that partition would be
 // silently missing from the query result, breaking the strong consistency guarantee.
-func (d *Distributor) checkStrongReadConsistencyPartitionsKnown(ctx context.Context, userID string, readCompartment int) error {
+//
+// A request with unknown partitions is counted once, regardless of how many compartments are affected.
+func (d *Distributor) checkStrongReadConsistencyPartitionsKnown(ctx context.Context, userID string, readCompartments []int) error {
 	// Resolve the level the same way the ingester does: the level in the context, if any, otherwise the tenant's default.
 	level, ok := api.ReadConsistencyLevelFromContext(ctx)
 	if !ok {
@@ -236,27 +238,29 @@ func (d *Distributor) checkStrongReadConsistencyPartitionsKnown(ctx context.Cont
 		return nil
 	}
 
-	// The partition ring contains partitions in all states. We don't require the partition to be pending or
-	// active: inactive partitions are legitimately present in the offsets, and have already been observed
-	// as pending or active before becoming inactive.
-	partitionRing := d.partitionInstanceRings.Get(readCompartment).PartitionRing()
+	for _, readCompartment := range readCompartments {
+		// The partition ring contains partitions in all states. We don't require the partition to be pending or
+		// active: inactive partitions are legitimately present in the offsets, and have already been observed
+		// as pending or active before becoming inactive.
+		partitionRing := d.partitionInstanceRings.Get(readCompartment).PartitionRing()
 
-	knownPartitionIDs := partitionRing.PartitionIDs()
+		knownPartitionIDs := partitionRing.PartitionIDs()
 
-	for id := range encoded.PartitionIDs(readCompartment) {
-		if _, found := slices.BinarySearch(knownPartitionIDs, id); found {
-			continue
+		for id := range encoded.PartitionIDs(readCompartment) {
+			if _, found := slices.BinarySearch(knownPartitionIDs, id); found {
+				continue
+			}
+
+			d.strongReadConsistencyUnknownPartitionRequests.Inc()
+
+			if !d.cfg.IngestStorageConfig.Query.RejectUnknownPartitionsInStrongConsistencyOffsets {
+				// If -ingest-storage.query.reject-unknown-partitions-in-strong-consistency-offsets is disabled, such requests are
+				// still counted but not rejected.
+				return nil
+			}
+
+			return errors.Wrapf(errUnknownPartitionForStrongReadConsistency, "partition %d of read compartment %d", id, readCompartment)
 		}
-
-		d.strongReadConsistencyUnknownPartitionRequests.Inc()
-
-		if !d.cfg.IngestStorageConfig.Query.RejectUnknownPartitionsInStrongConsistencyOffsets {
-			// If -ingest-storage.query.reject-unknown-partitions-in-strong-consistency-offsets is disabled, such requests are
-			// still counted but not rejected.
-			return nil
-		}
-
-		return errors.Wrapf(errUnknownPartitionForStrongReadConsistency, "partition %d of read compartment %d", id, readCompartment)
 	}
 
 	return nil
