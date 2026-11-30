@@ -6631,13 +6631,15 @@ func TestIngester_QueryStream(t *testing.T) {
 		t.Cleanup(func() {
 			i.utilizationBasedLimiter = origLimiter
 		})
-		i.utilizationBasedLimiter = &fakeUtilizationBasedLimiter{limitingReason: "cpu"}
+		for _, reason := range []string{"cpu", "memory"} {
+			i.utilizationBasedLimiter = &fakeUtilizationBasedLimiter{limitingReason: reason}
 
-		_, err := i.StartReadRequest(context.Background())
-		stat, ok := grpcutil.ErrorToStatus(err)
-		require.True(t, ok)
-		require.Equal(t, codes.ResourceExhausted, stat.Code())
-		require.Equal(t, ingesterTooBusyMsg, stat.Message())
+			_, err := i.StartReadRequest(context.Background())
+			stat, ok := grpcutil.ErrorToStatus(err)
+			require.True(t, ok)
+			require.Equal(t, codes.ResourceExhausted, stat.Code())
+			require.Equal(t, ingesterTooBusyMsg, stat.Message())
+		}
 		verifyUtilizationLimitedRequestsMetric(t, registry)
 	})
 }
@@ -12248,6 +12250,7 @@ func verifyUtilizationLimitedRequestsMetric(t *testing.T, reg *prometheus.Regist
 				# HELP cortex_ingester_utilization_limited_read_requests_total Total number of times read requests have been rejected due to utilization based limiting.
 				# TYPE cortex_ingester_utilization_limited_read_requests_total counter
 				cortex_ingester_utilization_limited_read_requests_total{reason="cpu"} 1
+				cortex_ingester_utilization_limited_read_requests_total{reason="memory"} 1
 				`
 	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(expMetrics),
 		"cortex_ingester_utilization_limited_read_requests_total"))
