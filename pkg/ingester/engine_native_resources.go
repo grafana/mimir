@@ -4,12 +4,9 @@ package ingester
 
 import (
 	"context"
-	"encoding/base64"
-	"strconv"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
-	"go.opentelemetry.io/collector/pdata/pcommon"
 
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/seriesstore/store"
@@ -22,23 +19,6 @@ type resourceStep interface {
 	resource(entry *mimirpb.ResourceEntry, ref storage.SeriesRef) *storage.ResourceContext
 }
 
-// resourceAttributeString is an attribute's value as a string, as OTLP's AsString gives it, which is how #17740 stores
-// values.
-func resourceAttributeString(a mimirpb.ResourceAttribute) string {
-	switch a.Type {
-	case mimirpb.RESOURCE_ATTRIBUTE_BOOL:
-		return strconv.FormatBool(a.BoolValue)
-	case mimirpb.RESOURCE_ATTRIBUTE_INT:
-		return strconv.FormatInt(a.IntValue, 10)
-	case mimirpb.RESOURCE_ATTRIBUTE_DOUBLE:
-		return pcommon.NewValueDouble(a.DoubleValue).AsString()
-	case mimirpb.RESOURCE_ATTRIBUTE_BYTES:
-		return base64.StdEncoding.EncodeToString(a.BytesValue)
-	default:
-		return a.StringValue
-	}
-}
-
 // nativeResourcesEngine is a tenantEngine that keeps native resources: the OTel resource attributes of each series, as
 // versions over time.
 type nativeResourcesEngine interface {
@@ -48,6 +28,9 @@ type nativeResourcesEngine interface {
 	// more series with resources than that match. opts are the tenant's optional paths of the lookup, which an engine
 	// may not have: with Unsorted and no limit, the series may come in any order.
 	nativeResources(ctx context.Context, matcherSets [][]*labels.Matcher, mint, maxt int64, limit, maxSeries int, opts store.NativeResourcesOptions) (nativeResourcesResult, error)
+	// nativeResourceValue returns the canonical encoding of the native resource value of kind with hash, as a lookup by
+	// reference answered it, if the engine still holds it.
+	nativeResourceValue(kind store.ResourceKind, hash store.ResourceHash) (string, bool)
 }
 
 var _ nativeResourcesEngine = seriesstoreEngine{}
@@ -117,7 +100,7 @@ func (e seriesstoreEngine) nativeResources(ctx context.Context, matcherSets [][]
 		return nativeResourcesResult{SeriesVisited: visited}, err
 	}
 	result := nativeResourcesResult{Series: make([]nativeResourcesSeries, 0, len(series)), Limited: limited, CoverageStart: e.NativeResourcesCoverageStart(), SeriesVisited: visited}
-	asStrings := resourceAttributesAsStrings
+	asStrings := store.ResourceAttributesAsStrings
 	if opts.Memo {
 		// The engine's memo has the versions of one value share its attributes: they share their maps too, which
 		// nothing changes downstream.
@@ -129,7 +112,7 @@ func (e seriesstoreEngine) nativeResources(ctx context.Context, matcherSets [][]
 			if m, ok := maps[&attributes[0]]; ok {
 				return m
 			}
-			m := resourceAttributesAsStrings(attributes)
+			m := store.ResourceAttributesAsStrings(attributes)
 			maps[&attributes[0]] = m
 			return m
 		}
@@ -159,14 +142,6 @@ func (e seriesstoreEngine) nativeResources(ctx context.Context, matcherSets [][]
 	return result, nil
 }
 
-// resourceAttributesAsStrings is attributes as #17740 keeps them, with values as strings; nil without any.
-func resourceAttributesAsStrings(attributes []mimirpb.ResourceAttribute) map[string]string {
-	if len(attributes) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(attributes))
-	for _, a := range attributes {
-		out[a.Key] = resourceAttributeString(a)
-	}
-	return out
+func (e seriesstoreEngine) nativeResourceValue(kind store.ResourceKind, hash store.ResourceHash) (string, bool) {
+	return e.NativeResourceValue(kind, hash)
 }

@@ -52,6 +52,10 @@ service Ingester {
   // matcher sets, or of their targets. Experimental, for the native metadata prototype.
   rpc NativeResources(NativeResourcesRequest) returns (stream NativeResourcesResponse) {}
 
+  // NativeResourceValues streams native resource values by their hashes, as a NativeResources lookup by reference
+  // answered them. Experimental, for the native metadata prototype.
+  rpc NativeResourceValues(NativeResourceValuesRequest) returns (stream NativeResourceValuesResponse) {}
+
   // When adding more read-path methods here, please update ingester_read_path_routes_regex in operations/mimir-mixin/config.libsonnet as well.
 }
 
@@ -434,4 +438,24 @@ message NativeResourceVersion {
   // the high half first, and absent when the version has no such value, as an unknown resource or description.
   bytes identity = 5;
   bytes description = 6;
+}
+
+// A NativeResourceValuesRequest asks for native resource values by their 16-byte hashes, as a lookup by reference
+// answered them: of identities, and of descriptions.
+message NativeResourceValuesRequest {
+  repeated bytes identities = 1;
+  repeated bytes descriptions = 2;
+}
+
+// A NativeResourceValuesResponse is a batch of the values the ingester holds of those asked for, each by its hash. A
+// value it no longer holds is left out.
+message NativeResourceValuesResponse {
+  repeated NativeResourceValue identities = 1 [(gogoproto.nullable) = false];
+  repeated NativeResourceValue descriptions = 2 [(gogoproto.nullable) = false];
+}
+
+// A NativeResourceValue is a value's hash, and its canonical encoding, which hashes to it.
+message NativeResourceValue {
+  bytes hash = 1;
+  bytes encoded = 2;
 }

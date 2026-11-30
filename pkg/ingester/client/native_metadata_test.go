@@ -86,6 +86,15 @@ func TestMergeNativeResourceVersions(t *testing.T) {
 			},
 			want: []NativeResourceVersion{version(100, 300, "a")},
 		},
+		// By reference, versions carry their values' hashes and no attributes: a change of description is a change of
+		// hash, which the merge keeps, rather than one version of nil attributes, and the newest sample still wins.
+		"by reference": {
+			answers: [][]NativeResourceVersion{
+				{{MinTimeMs: 100, MaxTimeMs: 199, Identity: []byte{1}, Description: []byte{2}}, {MinTimeMs: 200, MaxTimeMs: 300, Identity: []byte{1}, Description: []byte{3}}},
+				{{MinTimeMs: 100, MaxTimeMs: 250, Identity: []byte{1}, Description: []byte{2}}},
+			},
+			want: []NativeResourceVersion{{MinTimeMs: 100, MaxTimeMs: 199, Identity: []byte{1}, Description: []byte{2}}, {MinTimeMs: 200, MaxTimeMs: 300, Identity: []byte{1}, Description: []byte{3}}},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Equal(t, tc.want, MergeNativeResourceVersions(tc.answers))
@@ -116,6 +125,13 @@ func TestMergeNativeVersions_AnyOrder(t *testing.T) {
 		hosts := []string{"a", "b", "c"}
 		requireMergeIndependentOfOrder(t, MergeNativeResourceVersions, func(r *rand.Rand, minTime, maxTime int64) NativeResourceVersion {
 			return NativeResourceVersion{MinTimeMs: minTime, MaxTimeMs: maxTime, Identifying: map[string]string{"service.name": "api"}, Descriptive: map[string]string{"host.name": hosts[r.Intn(len(hosts))]}}
+		})
+	})
+	// By reference, versions are told apart by their values' hashes alone, since they carry no attributes.
+	t.Run("resources by reference", func(t *testing.T) {
+		descriptions := [][]byte{{1}, {2}, {3}}
+		requireMergeIndependentOfOrder(t, MergeNativeResourceVersions, func(r *rand.Rand, minTime, maxTime int64) NativeResourceVersion {
+			return NativeResourceVersion{MinTimeMs: minTime, MaxTimeMs: maxTime, Identity: []byte{9}, Description: descriptions[r.Intn(len(descriptions))]}
 		})
 	})
 	t.Run("metric metadata", func(t *testing.T) {

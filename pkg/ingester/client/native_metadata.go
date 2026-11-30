@@ -3,6 +3,7 @@
 package client
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"maps"
@@ -88,15 +89,19 @@ var nativeMetricMetadataVersionOps = versionOps[NativeMetricMetadataVersion]{
 	},
 }
 
+// A version by reference has its values' hashes and no attributes, and one inline the reverse, so comparing both
+// compares either. By reference, the least content is the least hashes.
 var nativeResourceVersionOps = versionOps[NativeResourceVersion]{
 	minTime: func(v *NativeResourceVersion) int64 { return v.MinTimeMs },
 	maxTime: func(v *NativeResourceVersion) int64 { return v.MaxTimeMs },
 	setTime: func(v *NativeResourceVersion, minTime, maxTime int64) { v.MinTimeMs, v.MaxTimeMs = minTime, maxTime },
 	same: func(a, b *NativeResourceVersion) bool {
-		return maps.Equal(a.Identifying, b.Identifying) && maps.Equal(a.Descriptive, b.Descriptive)
+		return bytes.Equal(a.Identity, b.Identity) && bytes.Equal(a.Description, b.Description) &&
+			maps.Equal(a.Identifying, b.Identifying) && maps.Equal(a.Descriptive, b.Descriptive)
 	},
 	compare: func(a, b *NativeResourceVersion) int {
-		return cmp.Or(compareAttributes(a.Identifying, b.Identifying), compareAttributes(a.Descriptive, b.Descriptive))
+		return cmp.Or(bytes.Compare(a.Identity, b.Identity), bytes.Compare(a.Description, b.Description),
+			compareAttributes(a.Identifying, b.Identifying), compareAttributes(a.Descriptive, b.Descriptive))
 	},
 }
 

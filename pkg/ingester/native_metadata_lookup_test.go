@@ -4,7 +4,6 @@ package ingester
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"math"
 	"math/rand"
@@ -219,9 +218,10 @@ func TestIngester_NativeResources(t *testing.T) {
 }
 
 // A lookup by reference answers what the lookup by labels does once its values are resolved by their hashes through
-// the engine: each series by the hashes of its labels that the querier computes, Prometheus' StableHash of them all and
-// without the metric name, each version by its values' 16-byte hashes, and the first batch says so. It takes neither a
-// limit nor grouping by target, which need the series' labels.
+// NativeResourceValues: each series by the hashes of its labels that the querier computes, Prometheus' StableHash of
+// them all and without the metric name, each version by its values' 16-byte hashes, and the first batch says so. It
+// takes neither a limit nor grouping by target, which need the series' labels. NativeResourceValues answers each value
+// it holds with an encoding that hashes to it, leaves out one it doesn't, and refuses a malformed hash and too many.
 func TestIngester_NativeResourcesByReference(t *testing.T) {
 	skipIfSeriesstore(t, "it sets the engine itself")
 	base := time.Now().Truncate(time.Minute).Add(-time.Hour).UnixMilli()
@@ -248,15 +248,43 @@ func TestIngester_NativeResourcesByReference(t *testing.T) {
 	require.False(t, byLabels[0].ByReference)
 	require.True(t, byReference[0].ByReference)
 
-	engine := ingester.getTSDB("tenant").nativeResources.(seriesstoreEngine)
+	fetch := func(req *client.NativeResourceValuesRequest) ([]*client.NativeResourceValuesResponse, error) {
+		stream := &mockNativeResourceValuesServer{ctx: ctx}
+		err := ingester.NativeResourceValues(req, stream)
+		return stream.responses, err
+	}
+	// Every hash the answers refer to, and one the ingester never held.
+	unknown := store.HashResourceValue(store.ResourceDescription, []byte("never interned")).Bytes()
+	request := &client.NativeResourceValuesRequest{Descriptions: [][]byte{unknown}}
+	for _, s := range allSeries(byReference) {
+		for _, v := range s.Versions {
+			if v.Identity != nil {
+				request.Identities = append(request.Identities, v.Identity)
+			}
+			if v.Description != nil {
+				request.Descriptions = append(request.Descriptions, v.Description)
+			}
+		}
+	}
+	responses, err := fetch(request)
+	require.NoError(t, err)
+	values := map[store.ResourceKind]map[string]string{store.ResourceIdentity: {}, store.ResourceDescription: {}}
+	for _, r := range responses {
+		for kind, answered := range map[store.ResourceKind][]client.NativeResourceValue{store.ResourceIdentity: r.Identities, store.ResourceDescription: r.Descriptions} {
+			for _, v := range answered {
+				require.Equal(t, v.Hash, store.HashResourceValue(kind, v.Encoded).Bytes(), "a value's encoding hashes to its hash")
+				values[kind][string(v.Hash)] = string(v.Encoded)
+			}
+		}
+	}
+	require.NotContains(t, values[store.ResourceDescription], string(unknown), "a value the ingester doesn't hold is left out")
 	resolve := func(kind store.ResourceKind, hash []byte) map[string]string {
 		if hash == nil {
 			return nil
 		}
-		require.Len(t, hash, 16)
-		encoded, ok := engine.NativeResourceValue(kind, store.ResourceHash{Hi: binary.BigEndian.Uint64(hash), Lo: binary.BigEndian.Uint64(hash[8:])})
+		encoded, ok := values[kind][string(hash)]
 		require.True(t, ok)
-		return resourceAttributesAsStrings(store.DecodeResourceAttributes(encoded))
+		return store.ResourceAttributesAsStrings(store.DecodeResourceAttributes(encoded))
 	}
 	resolved := map[uint64]client.NativeResourcesSeries{}
 	for _, s := range allSeries(byReference) {
@@ -287,6 +315,26 @@ func TestIngester_NativeResourcesByReference(t *testing.T) {
 		_, err := lookup(req)
 		require.Equal(t, codes.InvalidArgument, status.Code(err), err)
 	}
+	for _, req := range []*client.NativeResourceValuesRequest{
+		{Identities: [][]byte{{1, 2, 3}}},
+		{Descriptions: make([][]byte, nativeResourceValuesMaxHashes+1)},
+	} {
+		_, err := fetch(req)
+		require.Equal(t, codes.InvalidArgument, status.Code(err), err)
+	}
+}
+
+type mockNativeResourceValuesServer struct {
+	client.Ingester_NativeResourceValuesServer
+	ctx       context.Context
+	responses []*client.NativeResourceValuesResponse
+}
+
+func (s *mockNativeResourceValuesServer) Context() context.Context { return s.ctx }
+
+func (s *mockNativeResourceValuesServer) Send(resp *client.NativeResourceValuesResponse) error {
+	s.responses = append(s.responses, resp)
+	return nil
 }
 
 // An engine whose native resources haven't started holds back the querier's cutover only if it visits series with

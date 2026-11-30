@@ -3,7 +3,6 @@
 package ingester
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -171,6 +170,72 @@ func (i *Ingester) NativeResources(req *client.NativeResourcesRequest, stream cl
 	return stream.Send(resp)
 }
 
+// nativeResourceValuesMaxHashes bounds the values a NativeResourceValues request asks for, so that one request holds the
+// dictionaries for a bounded time: a querier asks for more in several.
+const nativeResourceValuesMaxHashes = 100_000
+
+// NativeResourceValues implements the NativeResourceValues RPC: the native resource values the ingester holds of those
+// the request asks for by their hashes, each with its canonical encoding, as a lookup by reference answered them. A
+// value it no longer holds is left out. A value never changes under its hash, so the ingester doesn't wait for its
+// partition's consistency first, as a lookup does.
+func (i *Ingester) NativeResourceValues(req *client.NativeResourceValuesRequest, stream client.Ingester_NativeResourceValuesServer) (err error) {
+	defer func() { err = i.mapNativeLookupError(err) }()
+
+	spanlog, ctx := spanlogger.New(stream.Context(), i.logger, tracer, "Ingester.NativeResourceValues")
+	defer spanlog.Finish()
+
+	userID, err := tenant.TenantID(ctx)
+	if err != nil {
+		return err
+	}
+	if n := len(req.Identities) + len(req.Descriptions); n > nativeResourceValuesMaxHashes {
+		return status.Errorf(codes.InvalidArgument, "a native resource values request asks for %d values, more than %d", n, nativeResourceValuesMaxHashes)
+	}
+	if !i.limits.NativeResourcesEnabled(userID) {
+		return client.ErrNativeMetadataDisabled
+	}
+	db := i.getTSDB(userID)
+	if db == nil {
+		return stream.Send(&client.NativeResourceValuesResponse{})
+	}
+	if db.nativeResources == nil {
+		return client.ErrNativeMetadataDisabled
+	}
+
+	resp := &client.NativeResourceValuesResponse{}
+	size := 0
+	for _, kind := range []store.ResourceKind{store.ResourceIdentity, store.ResourceDescription} {
+		hashes := req.Identities
+		if kind == store.ResourceDescription {
+			hashes = req.Descriptions
+		}
+		for _, b := range hashes {
+			hash, ok := store.ResourceHashFromBytes(b)
+			if !ok {
+				return status.Error(codes.InvalidArgument, "a native resource value's hash has 16 bytes")
+			}
+			encoded, ok := db.nativeResources.nativeResourceValue(kind, hash)
+			if !ok {
+				continue
+			}
+			v := client.NativeResourceValue{Hash: b, Encoded: []byte(encoded)}
+			if size > 0 && size+v.Size() > nativeLookupMaxBatchBytes {
+				if err := stream.Send(resp); err != nil {
+					return fmt.Errorf("error sending response: %w", err)
+				}
+				resp, size = &client.NativeResourceValuesResponse{}, 0
+			}
+			if kind == store.ResourceIdentity {
+				resp.Identities = append(resp.Identities, v)
+			} else {
+				resp.Descriptions = append(resp.Descriptions, v)
+			}
+			size += v.Size()
+		}
+	}
+	return stream.Send(resp)
+}
+
 // lookupCoverageStart is when a lookup's answer covers the series' changes from: the engine's start, whatever the
 // lookup's range found, since before it the stored target_info is in force. An engine that hasn't started, at
 // math.MaxInt64, and visited none of the matching series with native metadata, has nothing for the querier's cutover
@@ -258,22 +323,13 @@ func nativeResourceVersions(versions []nativeResourceVersion, newestSample int64
 			Descriptive: v.Descriptive,
 		}
 		if v.HasIdentity {
-			out[n].Identity = nativeResourceHashBytes(v.IdentityHash)
+			out[n].Identity = v.IdentityHash.Bytes()
 		}
 		if v.HasDescription {
-			out[n].Description = nativeResourceHashBytes(v.DescriptionHash)
+			out[n].Description = v.DescriptionHash.Bytes()
 		}
 	}
 	return out
-}
-
-// nativeResourceHashBytes is a native resource value's hash as a lookup by reference answers it: 16 bytes, big-endian,
-// the high half first.
-func nativeResourceHashBytes(h store.ResourceHash) []byte {
-	b := make([]byte, 16)
-	binary.BigEndian.PutUint64(b, h.Hi)
-	binary.BigEndian.PutUint64(b[8:], h.Lo)
-	return b
 }
 
 // groupNativeResourcesByTarget merges the series' resources by their target, its job and instance, into one entry

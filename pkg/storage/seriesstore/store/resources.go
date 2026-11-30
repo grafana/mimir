@@ -4,9 +4,11 @@ package store
 
 import (
 	"cmp"
+	"encoding/base64"
 	"encoding/binary"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +17,7 @@ import (
 	"github.com/RoaringBitmap/roaring/roaring64"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/zeebo/xxh3"
+	"go.opentelemetry.io/collector/pdata/pcommon"
 
 	"github.com/grafana/mimir/pkg/mimirpb"
 )
@@ -175,6 +178,22 @@ const resourceHashVersion = 1
 func HashResourceValue(kind ResourceKind, encoded []byte) ResourceHash {
 	h := xxh3.Hash128Seed(encoded, resourceHashSeed(kind))
 	return ResourceHash{Hi: h.Hi, Lo: h.Lo}
+}
+
+// Bytes is the hash as a lookup by reference answers it: 16 bytes, big-endian, the high half first.
+func (h ResourceHash) Bytes() []byte {
+	b := make([]byte, 16)
+	binary.BigEndian.PutUint64(b, h.Hi)
+	binary.BigEndian.PutUint64(b[8:], h.Lo)
+	return b
+}
+
+// ResourceHashFromBytes is the hash b holds, as Bytes gives it, and whether b is one.
+func ResourceHashFromBytes(b []byte) (ResourceHash, bool) {
+	if len(b) != 16 {
+		return ResourceHash{}, false
+	}
+	return ResourceHash{Hi: binary.BigEndian.Uint64(b), Lo: binary.BigEndian.Uint64(b[8:])}, true
 }
 
 func hashResourceValueString(kind ResourceKind, encoded string) ResourceHash {
@@ -1275,6 +1294,35 @@ func (e *Engine) NativeResourceValue(kind ResourceKind, hash ResourceHash) (stri
 // DecodeResourceAttributes decodes a native resource value's canonical encoding, as NativeResourceValue returns it.
 func DecodeResourceAttributes(encoded string) []mimirpb.ResourceAttribute {
 	return decodeResourceAttributes(encoded, nil)
+}
+
+// ResourceAttributeString is an attribute's value as a string, as OTLP's AsString gives it, which is how #17740 stores
+// values, and the lookups answer them.
+func ResourceAttributeString(a mimirpb.ResourceAttribute) string {
+	switch a.Type {
+	case mimirpb.RESOURCE_ATTRIBUTE_BOOL:
+		return strconv.FormatBool(a.BoolValue)
+	case mimirpb.RESOURCE_ATTRIBUTE_INT:
+		return strconv.FormatInt(a.IntValue, 10)
+	case mimirpb.RESOURCE_ATTRIBUTE_DOUBLE:
+		return pcommon.NewValueDouble(a.DoubleValue).AsString()
+	case mimirpb.RESOURCE_ATTRIBUTE_BYTES:
+		return base64.StdEncoding.EncodeToString(a.BytesValue)
+	default:
+		return a.StringValue
+	}
+}
+
+// ResourceAttributesAsStrings is attributes as #17740 keeps them, with values as strings; nil without any.
+func ResourceAttributesAsStrings(attributes []mimirpb.ResourceAttribute) map[string]string {
+	if len(attributes) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(attributes))
+	for _, a := range attributes {
+		out[a.Key] = ResourceAttributeString(a)
+	}
+	return out
 }
 
 // ResourceStats returns the engine's native resources as its metrics report them.

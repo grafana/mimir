@@ -96,3 +96,8 @@ func (m *IngesterServerMock) NativeResources(req *NativeResourcesRequest, srv In
 	args := m.Called(req, srv)
 	return args.Error(0)
 }
+
+func (m *IngesterServerMock) NativeResourceValues(req *NativeResourceValuesRequest, srv Ingester_NativeResourceValuesServer) error {
+	args := m.Called(req, srv)
+	return args.Error(0)
+}

@@ -1,5 +1,5 @@
 diff --git a/pkg/ingester/client/ingester.pb.go b/pkg/ingester/client/ingester.pb.go
-index 28d241cdee..b4c7fbbdca 100644
+index 8958122c8b..5d5f02cd47 100644
 --- a/pkg/ingester/client/ingester.pb.go
 +++ b/pkg/ingester/client/ingester.pb.go
 @@ -1006,9 +1006,6 @@ func (m *SearchResultBatch_Result) GetScore() float64 {

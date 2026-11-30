@@ -80,6 +80,15 @@ func (s nativeResourcesStream) Context() context.Context {
 	return s.ctx
 }
 
+type nativeResourceValuesStream struct {
+	ctx context.Context
+	client.Ingester_NativeResourceValuesServer
+}
+
+func (s nativeResourceValuesStream) Context() context.Context {
+	return s.ctx
+}
+
 type searchLabelValuesStream struct {
 	ctx context.Context
 	client.Ingester_SearchLabelValuesServer
@@ -482,4 +491,18 @@ func (i *ProfilingWrapper) NativeResources(request *client.NativeResourcesReques
 	}
 
 	return i.ing.NativeResources(request, server)
+}
+
+func (i *ProfilingWrapper) NativeResourceValues(request *client.NativeResourceValuesRequest, server client.Ingester_NativeResourceValuesServer) error {
+	ctx := server.Context()
+	if isTraceSampled(ctx) {
+		userID, _ := tenant.TenantID(ctx)
+		labels := pprof.Labels("userID", userID)
+		defer pprof.SetGoroutineLabels(ctx)
+		ctx = pprof.WithLabels(ctx, labels)
+		pprof.SetGoroutineLabels(ctx)
+		server = nativeResourceValuesStream{ctx, server}
+	}
+
+	return i.ing.NativeResourceValues(request, server)
 }

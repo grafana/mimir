@@ -348,3 +348,12 @@ func (i *ActivityTrackerWrapper) NativeResources(request *client.NativeResources
 
 	return i.ing.NativeResources(request, server)
 }
+
+func (i *ActivityTrackerWrapper) NativeResourceValues(request *client.NativeResourceValuesRequest, server client.Ingester_NativeResourceValuesServer) error {
+	ix := i.tracker.Insert(func() string {
+		return requestActivity(server.Context(), "Ingester/NativeResourceValues", request)
+	})
+	defer i.tracker.Delete(ix)
+
+	return i.ing.NativeResourceValues(request, server)
+}
