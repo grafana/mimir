@@ -328,6 +328,7 @@ type TSDBConfig struct {
 
 		StatisticsChangeCheckFrequency time.Duration `yaml:"statistics_change_check_frequency" category:"experimental"`
 		StatisticsChangeRatio          float64       `yaml:"statistics_change_ratio" category:"experimental"`
+		StatisticsChangeMinSeries      uint64        `yaml:"statistics_change_min_series" category:"experimental"`
 	} `yaml:"index_lookup_planning" category:"experimental"`
 
 	OffsetCatalogue struct {
@@ -385,6 +386,9 @@ func (cfg *TSDBConfig) RegisterFlags(f *flag.FlagSet) {
 	f.BoolVar(&cfg.BiggerOutOfOrderBlocksForOldSamples, "blocks-storage.tsdb.bigger-out-of-order-blocks-for-old-samples", false, "When enabled, ingester produces 24h blocks for out-of-order data that is before the current day, instead of the usual 2h blocks.")
 	f.BoolVar(&cfg.IndexLookupPlanning.Enabled, "blocks-storage.tsdb.index-lookup-planning.enabled", false, "Controls the collection of statistics and whether to defer some vector selector matchers to sequential scans. This leads to better performance.")
 	f.DurationVar(&cfg.IndexLookupPlanning.StatisticsCollectionFrequency, "blocks-storage.tsdb.index-lookup-planning.statistics-collection-frequency", time.Hour, "How frequently to collect block statistics, which are used in query execution optimization. 0 to disable.")
+	f.DurationVar(&cfg.IndexLookupPlanning.StatisticsChangeCheckFrequency, "blocks-storage.tsdb.index-lookup-planning.statistics-change-check-frequency", 0, "How frequently to check whether a tenant's head series count has changed enough since its statistics were last collected to collect them again. 0 to disable.")
+	f.Float64Var(&cfg.IndexLookupPlanning.StatisticsChangeRatio, "blocks-storage.tsdb.index-lookup-planning.statistics-change-ratio", 0.5, "Change of the head series count since the last statistics collection, as a ratio, at or above which statistics are collected again. The ratio applies to growth and to shrinkage. For example, 0.5 collects again when the head grows to 1.5 times its size, or shrinks to two thirds of its size.")
+	f.Uint64Var(&cfg.IndexLookupPlanning.StatisticsChangeMinSeries, "blocks-storage.tsdb.index-lookup-planning.statistics-change-min-series", 0, "Minimum change of the head series count since the last statistics collection for the change check to collect statistics. 0 for no minimum.")
 	f.Float64Var(&cfg.IndexLookupPlanning.ComparisonPortion, "blocks-storage.tsdb.index-lookup-planning.comparison-portion", 0.0, "Portion of queries where a mirrored chunk querier compares results with and without index lookup planning. Value between 0 (disabled) and 1 (all queries).")
 	cfg.IndexLookupPlanning.RegisterFlags(f, "blocks-storage.tsdb.index-lookup-planning.")
 
@@ -443,6 +447,12 @@ func (cfg *TSDBConfig) Validate(activeSeriesCfg activeseries.Config) error {
 		}
 		if cfg.IndexLookupPlanning.StatisticsCollectionFrequency <= 0 {
 			return errors.Errorf("head statistics collection frequency must be a non-negative duration. 0 to disable")
+		}
+		if cfg.IndexLookupPlanning.StatisticsChangeCheckFrequency < 0 {
+			return errInvalidStatisticsChangeCheckFrequency
+		}
+		if cfg.IndexLookupPlanning.StatisticsChangeCheckFrequency > 0 && cfg.IndexLookupPlanning.StatisticsChangeRatio <= 0 {
+			return errInvalidStatisticsChangeRatio
 		}
 	}
 
