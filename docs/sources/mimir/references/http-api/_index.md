@@ -1392,12 +1392,13 @@ API (enabled with `-alertmanager.enable-api`), not the Alertmanager "list
 firing alerts" API.
 
 {{< admonition type="caution" >}}
-Do not confuse this path with Alertmanager's own HTTP API under
-`<alertmanager-http-prefix>` (default `/alertmanager`). Paths such as
-`/alertmanager/api/v1/alerts` are the upstream Alertmanager API; v1 was removed
-and returns HTTP 410. For live alerts and silences, use the Alertmanager **v2**
-routes under that prefix, or the Ruler's
-`<prometheus-http-prefix>/api/v1/alerts` for Prometheus-format alerts.
+When `-alertmanager.enable-api` is enabled, Mimir also serves the tenant
+configuration API at `<alertmanager-http-prefix>/api/v1/alerts` (default
+`/alertmanager/api/v1/alerts`). Both paths return configuration, **not** live
+alerts. Use the Alertmanager **v2** routes under that prefix to query live alerts
+and silences, or the Ruler's `<prometheus-http-prefix>/api/v1/alerts` for
+Prometheus-format alerts. An external Prometheus Alertmanager does not expose
+Mimir's tenant configuration API.
 {{< /admonition >}}
 
 This endpoint doesn't accept any URL query parameter and returns `200` on success.
@@ -1417,8 +1418,9 @@ POST /api/v1/alerts
 ```
 
 This is the multi-tenant configuration endpoint (same path family as
-[Get Alertmanager configuration](#get-alertmanager-configuration)), not the
-Alertmanager API under `<alertmanager-http-prefix>`.
+[Get Alertmanager configuration](#get-alertmanager-configuration)). It is also
+available under `<alertmanager-http-prefix>/api/v1/alerts` when the configuration
+API is enabled; it is not the Alertmanager v2 alerts API.
 
 Stores or updates the Alertmanager configuration for the authenticated tenant. The Alertmanager configuration is stored in the configured backend object storage.
 
@@ -1468,8 +1470,9 @@ DELETE /api/v1/alerts
 ```
 
 This is the multi-tenant configuration endpoint (same path family as
-[Get Alertmanager configuration](#get-alertmanager-configuration)), not the
-Alertmanager API under `<alertmanager-http-prefix>`.
+[Get Alertmanager configuration](#get-alertmanager-configuration)). It is also
+available under `<alertmanager-http-prefix>/api/v1/alerts` when the configuration
+API is enabled; it is not the Alertmanager v2 alerts API.
 
 Deletes the Alertmanager configuration for the authenticated tenant.
 
