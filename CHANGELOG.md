@@ -306,6 +306,21 @@
 * [ENHANCEMENT] kafkatool: Cap the ApiVersions request at version 4, so the tool keeps working with Kafka-compatible backends that close the connection on ApiVersions v5, such as WarpStream. #17560
 * [BUGFIX] query-tee: Don't serve the `/debug/pprof/*` endpoints from the preferred backend when `-proxy.passthrough-non-registered-routes` is enabled. #17090 #17159
 * [BUGFIX] query-tee: Forward the `Server-Timing` response header from the backend whose response is returned, so clients get the query stats the query-frontend reports. #17502
+## 3.2.7
+
+### Grafana Mimir
+
+* [BUGFIX] Alertmanager: Fix tenants without a configuration getting no Alertmanager when the fallback configuration (`-alertmanager.configs.fallback`) fails validation. For example, the fallback loads files or has an SNS receiver without explicit credentials. The load-time validation added in #17320 now checks tenant configuration only. #17435
+* [BUGFIX] Ingester, block-builder: Fix per-tenant TSDBs reloading blocks and m-mapping head chunks every second instead of every minute, which increased CPU usage since Mimir 3.1.0. #17555
+
+## 3.2.6
+
+### Grafana Mimir
+
+* [BUGFIX] Upgrade Go to 1.26.11 to address [CVE-2026-97054](https://pkg.go.dev/vuln/GO-2026-6859). #17376
+* [BUGFIX] Update `github.com/klauspost/compress` to v1.20.2 to address [CVE-2026-116591](https://pkg.go.dev/vuln/GO-2026-6865). #17209
+* [BUGFIX] Update the OpenTelemetry libraries to v1.47.0 to address [CVE-2026-81871](https://nvd.nist.gov/vuln/detail/CVE-2026-81871), [CVE-2026-81872](https://pkg.go.dev/vuln/GO-2026-6615), and [CVE-2026-128085](https://github.com/advisories/GHSA-q7gw-24fr-5p69). #17394
+
 ## 3.2.5
 
 ### Grafana Mimir
