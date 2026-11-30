@@ -3136,65 +3136,48 @@ func TestPartitionCommitter(t *testing.T) {
 
 	t.Run("should keep trying to commit offset if the last commit failed, even if the offset has not been incremented", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			var vnet kfake.VirtualNetwork
+			cfg := KafkaConfig{}
+			flagext.DefaultValues(&cfg)
+			cfg.Topic = topicName
 
-			cluster, clusterAddr := testkafka.CreateClusterWithoutCustomConsumerGroupsSupport(t, partitionID+1, topicName, testkafka.WithVirtualNetwork(&vnet))
-
-			// Mock the cluster to control OffsetCommit request.
 			commitRequestsCount := atomic.NewInt64(0)
 			commitRequestsShouldFail := atomic.NewBool(true)
-
-			cluster.ControlKey(kmsg.OffsetCommit.Int16(), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
-				cluster.KeepControl()
+			var committedOffsets []int64
+			adm := adminClientFunc(func(_ context.Context, _ string, offsets kadm.Offsets) (kadm.OffsetResponses, error) {
 				commitRequestsCount.Inc()
-
-				res := kreq.ResponseKind().(*kmsg.OffsetCommitResponse)
-				res.Default()
-
-				if commitRequestsShouldFail.Load() {
-					res.Topics = []kmsg.OffsetCommitResponseTopic{
-						{Topic: topicName, TopicID: cluster.TopicInfo(topicName).TopicID, Partitions: []kmsg.OffsetCommitResponseTopicPartition{{Partition: partitionID, ErrorCode: kerr.InvalidCommitOffsetSize.Code}}},
-					}
-				} else {
-					res.Topics = []kmsg.OffsetCommitResponseTopic{
-						{Topic: topicName, TopicID: cluster.TopicInfo(topicName).TopicID, Partitions: []kmsg.OffsetCommitResponseTopicPartition{{Partition: partitionID}}},
-					}
+				offset, ok := offsets.Lookup(topicName, partitionID)
+				if !ok {
+					return nil, errors.New("missing partition offset")
 				}
-
-				return res, nil, true
+				committedOffsets = append(committedOffsets, offset.At)
+				response := kadm.OffsetResponse{Offset: offset}
+				if commitRequestsShouldFail.Load() {
+					response.Err = kerr.InvalidCommitOffsetSize
+				}
+				return kadm.OffsetResponses{topicName: {partitionID: response}}, nil
 			})
 
-			logger := mimirtest.NewTestingLogger(t)
-			cfg := createTestKafkaConfig(clusterAddr, topicName)
-			cfg.Dialer = vnet.DialContext
-			client, err := kgo.NewClient(commonKafkaClientOptions(cfg, nil, logger)...)
-			require.NoError(t, err)
-			t.Cleanup(client.Close)
-
-			adm := kadm.NewClient(client)
 			reg := prometheus.NewPedanticRegistry()
 			offsetFile := newOffsetFile(filepath.Join(t.TempDir(), "offset.json"), partitionID, log.NewNopLogger())
-
-			committer := newPartitionCommitter(cfg, adm, partitionID, consumerGroup, &NoOpPreCommitNotifier{}, offsetFile, logger, reg)
+			committer := newPartitionCommitter(cfg, adm, partitionID, consumerGroup, &NoOpPreCommitNotifier{}, offsetFile, log.NewNopLogger(), reg)
 			require.NoError(t, services.StartAndAwaitRunning(t.Context(), committer))
 			t.Cleanup(func() {
 				require.NoError(t, services.StopAndAwaitTerminated(context.Background(), committer))
 			})
 
+			// Running is signaled before run() has necessarily started its ticker.
+			// Wait for the ticker to be ready before advancing the virtual clock.
+			synctest.Wait()
 			committer.enqueueOffset(123)
 
-			// Since we mocked the Kafka cluster to fail the OffsetCommit requests, we wait until the
-			// first failure is tracked by the partition committer.
-			require.Eventually(t, func() bool {
-				return promtest.ToFloat64(committer.commitFailuresTotal) > 0
-			}, 5*time.Second, 10*time.Millisecond)
-
-			// At least 1 commit failed. Now we unblock it.
+			// Allow the first scheduled commit to fail and settle before accepting retries.
+			synctest.Sleep(cfg.ConsumerGroupOffsetCommitInterval)
+			require.Equal(t, float64(1), promtest.ToFloat64(committer.commitFailuresTotal))
 			commitRequestsShouldFail.Store(false)
 
-			// Now we expect the commit to succeed, once the committer will trigger the commit the next interval.
-			test.Poll(t, 10*cfg.ConsumerGroupOffsetCommitInterval, nil, func() interface{} {
-				return promtest.GatherAndCompare(reg, strings.NewReader(`
+			// The next interval must retry the same offset and commit it successfully.
+			synctest.Sleep(cfg.ConsumerGroupOffsetCommitInterval)
+			assert.NoError(t, promtest.GatherAndCompare(reg, strings.NewReader(`
 					# HELP cortex_ingest_storage_reader_last_committed_offset The last consumed offset successfully committed by the partition reader. Set to -1 if not offset has been committed yet.
 					# TYPE cortex_ingest_storage_reader_last_committed_offset gauge
 					cortex_ingest_storage_reader_last_committed_offset{partition="1"} 123
@@ -3207,15 +3190,15 @@ func TestPartitionCommitter(t *testing.T) {
 					# TYPE cortex_ingest_storage_reader_offset_commit_requests_total counter
 					cortex_ingest_storage_reader_offset_commit_requests_total{partition="1"} 2
 				`),
-					"cortex_ingest_storage_reader_offset_commit_requests_total",
-					"cortex_ingest_storage_reader_offset_commit_failures_total",
-					"cortex_ingest_storage_reader_last_committed_offset")
-			})
+				"cortex_ingest_storage_reader_offset_commit_requests_total",
+				"cortex_ingest_storage_reader_offset_commit_failures_total",
+				"cortex_ingest_storage_reader_last_committed_offset"))
 
-			// Since we haven't enqueued any other offset and the last enqueued one has been successfully committed,
-			// we expect the committer to not issue any other request in the future.
+			require.Equal(t, []int64{123, 123}, committedOffsets)
+
+			// No more commits should be attempted once the offset is committed.
 			expectedRequestsCount := commitRequestsCount.Load()
-			time.Sleep(3 * cfg.ConsumerGroupOffsetCommitInterval)
+			synctest.Sleep(3 * cfg.ConsumerGroupOffsetCommitInterval)
 			assert.Equal(t, expectedRequestsCount, commitRequestsCount.Load())
 		})
 	})
@@ -4100,6 +4083,13 @@ func (t *testPreCommitNotifier) NotifyPreCommit(_ context.Context) error {
 		t.onNotify()
 	}
 	return t.err
+}
+
+// adminClientFunc lets tests exercise the committer's retry loop without Kafka I/O.
+type adminClientFunc func(context.Context, string, kadm.Offsets) (kadm.OffsetResponses, error)
+
+func (f adminClientFunc) CommitOffsets(ctx context.Context, group string, offsets kadm.Offsets) (kadm.OffsetResponses, error) {
+	return f(ctx, group, offsets)
 }
 
 type mockAdminClient struct {
