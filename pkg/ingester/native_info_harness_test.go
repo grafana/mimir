@@ -229,10 +229,12 @@ func newNativeInfoHarness(t testing.TB, engine string, partitions int, limits va
 	// As the querier's, which accounts for the series' labels in the query's memory.
 	h.queryable = querier.NewMemoryTrackingQueryable(querier.NewDistributorQueryable(h.distributor, h.limits, stats.NewQueryMetrics(nil), logger), nil)
 	h.nativeMetrics = querier.NewNativeTargetInfoMetrics(h.reg)
+	// As the querier's, one across queries, for lookups by reference.
+	nativeCache := querier.NewNativeResourceLabelsCache(64<<20, h.reg)
 	opts := streamingpromql.NewTestEngineOpts()
 	opts.CommonOpts.LookbackDelta = h.lookbackDelta
 	opts.InfoSeriesQueryable = func(q storage.Queryable) storage.Queryable {
-		return querier.NewNativeTargetInfoQueryable(q, h.distributor, h.limits, h.lookbackDelta, h.nativeMetrics)
+		return querier.NewNativeTargetInfoQueryable(q, h.distributor, h.limits, h.lookbackDelta, h.nativeMetrics, nativeCache)
 	}
 	planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
 	require.NoError(t, err)
