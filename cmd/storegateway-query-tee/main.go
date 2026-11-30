@@ -50,7 +50,7 @@ func main() {
 	cfg.Server.GRPCOptions = append(
 		cfg.Server.GRPCOptions,
 		// The frame codec, handles messages as raw bytes.
-		grpc.ForceServerCodec(grpctee.FrameCodec{}),
+		grpc.ForceServerCodecV2(grpctee.FrameCodec{}),
 		// The server registers no services, so every call goes to the tee handler.
 		grpc.UnknownServiceHandler(tee.Handle),
 	)
