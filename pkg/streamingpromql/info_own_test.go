@@ -25,6 +25,8 @@ type fakeOwnResources struct {
 	ownMode     bool
 	unavailable bool
 	resources   querierapi.NativeSeriesResources
+	// byReference answers resources' series by their labels' hashes, as a lookup by reference does.
+	byReference bool
 	// lookupStarted, if set, is closed when the lookup starts.
 	lookupStarted chan struct{}
 
@@ -69,6 +71,13 @@ func (q ownResourcesQuerier) NativeSeriesResources(_ context.Context, _ *storage
 	}
 	res := q.fake.resources
 	res.Release = func() { q.fake.released++ }
+	if q.fake.byReference {
+		res.ByReference = true
+		res.Series = make([]querierapi.NativeSeriesResource, 0, len(q.fake.resources.Series))
+		for _, s := range q.fake.resources.Series {
+			res.Series = append(res.Series, querierapi.NativeSeriesResource{LabelsHash: labels.StableHash(s.Labels), LabelsHashWithoutName: labels.StableHash(s.Labels.DropMetricName()), Versions: s.Versions})
+		}
+	}
 	return res, true, nil
 }
 
@@ -91,6 +100,9 @@ func TestInfoFunction_OwnMode(t *testing.T) {
 			target_info{job="a", instance="x", host_name="stored-a"} 1x20
 			target_info{job="b", instance="y", host_name="stored-b"} 1x20
 			build_info{job="a", instance="x", version="1"} 1x20
+			old_up{job="c", instance="z"} 1x9
+			new_up{job="c", instance="z"} _x15 1x5
+			target_info{job="c", instance="z", host_name="stored-c"} 1x20
 	`)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	upA := labels.FromStrings("__name__", "up", "instance", "x", "job", "a")
@@ -228,6 +240,37 @@ func TestInfoFunction_OwnMode(t *testing.T) {
 			require.Equal(t, map[string]int{tc.source: 2}, fake.observed)
 		})
 	}
+
+	t.Run("by reference, inner series match the lookup's by their labels' hashes", func(t *testing.T) {
+		// An inner series that kept its name matches by the full hash; one that lost it, to abs, by the hash without
+		// the name. Either way it takes its own resource, as by labels.
+		for _, query := range []string{`info(up)`, `info(abs(up))`} {
+			byLabels := &fakeOwnResources{ownMode: true, resources: ownA(math.MinInt64, version(0, 10, "own-1"), last(10, "own-2"))}
+			byReference := &fakeOwnResources{ownMode: true, resources: byLabels.resources, byReference: true}
+			require.Equal(t, run(t, byLabels, query), run(t, byReference, query), query)
+			require.Equal(t, map[string]int{querierapi.NativeInfoSourceOwn: 1, querierapi.NativeInfoSourceNotReturned: 1}, byReference.observed, query)
+		}
+	})
+
+	t.Run("a renamed metric's inner series takes the join", func(t *testing.T) {
+		// old_up's and new_up's series lose their names to abs, and as they don't overlap, deduplication merges them
+		// into one inner series: the lookup returns both, which share its labels, and it can't tell which one's
+		// resource is in force.
+		query := `info(abs({__name__=~"old_up|new_up"}))`
+		ownC := func(name string) querierapi.NativeSeriesResource {
+			return querierapi.NativeSeriesResource{
+				Labels:   labels.FromStrings("__name__", name, "instance", "z", "job", "c"),
+				Versions: []querierapi.NativeSeriesResourceVersion{{MinTime: 0, MaxTime: 20 * minute, Labels: labels.FromStrings("__name__", "target_info", "host_name", "own-c", "instance", "z", "job", "c")}},
+			}
+		}
+		join := run(t, &fakeOwnResources{}, query)
+		require.Len(t, join, 1)
+		for _, byReference := range []bool{false, true} {
+			fake := &fakeOwnResources{ownMode: true, resources: querierapi.NativeSeriesResources{CoverageStart: math.MinInt64, Series: []querierapi.NativeSeriesResource{ownC("old_up"), ownC("new_up")}}, byReference: byReference}
+			require.Equal(t, join, run(t, fake, query))
+			require.Equal(t, map[string]int{querierapi.NativeInfoSourceMerged: 1}, fake.observed)
+		}
+	})
 
 	t.Run("a lookup no inner series needs is released", func(t *testing.T) {
 		// The lookup starts before the inner select, so it's made even though the inner selector matches nothing.

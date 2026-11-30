@@ -115,11 +115,12 @@ type NativeSeriesResourceVersion struct {
 const (
 	NativeInfoSourceOwn = "own"
 	// The join's reasons: the inner expression doesn't map one selector's series one to one; the data-label selector
-	// doesn't select target_info; more than one stored series maps to the inner series; the lookup didn't return the
-	// series; or the lookup couldn't answer.
+	// doesn't select target_info; more than one stored series maps to the inner series; by reference, another inner
+	// series' labels have the same hash; the lookup didn't return the series; or the lookup couldn't answer.
 	NativeInfoSourceShape         = "shape"
 	NativeInfoSourceNotTargetInfo = "not_target_info"
 	NativeInfoSourceMerged        = "merged"
+	NativeInfoSourceCollision     = "collision"
 	NativeInfoSourceNotReturned   = "not_returned"
 	NativeInfoSourceUnavailable   = "unavailable"
 )

@@ -189,37 +189,50 @@ func (f *InfoFunction) startOwnMode(ctx context.Context, innerMetadata []types.S
 
 	// An inner series that kept its name, as with delayed name removal, is a stored series by its labels; one that
 	// lost it, by its labels without the name, unless more than one stored series has those, which deduplication
-	// merges into one inner series.
-	byLabels := make(map[string]int, len(res.Series))
-	byLabelsWithoutName := make(map[string]int, len(res.Series))
-	const merged = -1
-	// The keys share one buffer: a lookup by the buffer as a string doesn't copy it, so only the maps' keys are copies.
-	var key []byte
-	for j, s := range res.Series {
-		key = s.Labels.Bytes(key[:0])
-		byLabels[string(key)] = j
-		key = s.Labels.BytesWithoutLabels(key[:0], model.MetricNameLabel)
-		if _, exists := byLabelsWithoutName[string(key)]; exists {
-			byLabelsWithoutName[string(key)] = merged
-		} else {
-			byLabelsWithoutName[string(key)] = j
+	// merges into one inner series. By reference, the lookup's series come by those labels' hashes instead.
+	var match func(i int) (j int, found bool)
+	if res.ByReference {
+		match = ownMatchByHash(res.Series, innerMetadata, enrichable, labels.StableHash)
+	} else {
+		byLabels := make(map[string]int, len(res.Series))
+		byLabelsWithoutName := make(map[string]int, len(res.Series))
+		// The keys share one buffer: a lookup by the buffer as a string doesn't copy it, so only the maps' keys are
+		// copies.
+		var key []byte
+		for j, s := range res.Series {
+			key = s.Labels.Bytes(key[:0])
+			byLabels[string(key)] = j
+			key = s.Labels.BytesWithoutLabels(key[:0], model.MetricNameLabel)
+			if _, exists := byLabelsWithoutName[string(key)]; exists {
+				byLabelsWithoutName[string(key)] = ownMatchMerged
+			} else {
+				byLabelsWithoutName[string(key)] = j
+			}
+		}
+		match = func(i int) (int, bool) {
+			lbls := innerMetadata[i].Labels
+			key = lbls.Bytes(key[:0])
+			if lbls.Has(model.MetricNameLabel) {
+				j, found := byLabels[string(key)]
+				return j, found
+			}
+			j, found := byLabelsWithoutName[string(key)]
+			return j, found
 		}
 	}
-	notReturned, mergedCount := 0, 0
+	notReturned, mergedCount, collidedCount := 0, 0, 0
 	lookback := selector.LookbackDelta.Milliseconds()
 	for _, i := range enrichable {
-		lbls := innerMetadata[i].Labels
-		var j int
-		var found bool
-		key = lbls.Bytes(key[:0])
-		if lbls.Has(model.MetricNameLabel) {
-			j, found = byLabels[string(key)]
-		} else if j, found = byLabelsWithoutName[string(key)]; found && j == merged {
+		j, found := match(i)
+		switch {
+		case !found:
+			notReturned++
+			continue
+		case j == ownMatchMerged:
 			mergedCount++
 			continue
-		}
-		if !found {
-			notReturned++
+		case j == ownMatchCollided:
+			collidedCount++
 			continue
 		}
 		m.isOwn[i] = true
@@ -230,12 +243,63 @@ func (f *InfoFunction) startOwnMode(ctx context.Context, innerMetadata []types.S
 	queryStats := stats.FromContext(ctx)
 	queryStats.AddNativeInfoOwnSeries(uint64(m.ownCount))
 	queryStats.AddNativeInfoJoinSeries(uint64(m.joinCount))
-	for source, count := range map[string]int{querierapi.NativeInfoSourceOwn: m.ownCount, querierapi.NativeInfoSourceNotReturned: notReturned, querierapi.NativeInfoSourceMerged: mergedCount} {
+	for source, count := range map[string]int{querierapi.NativeInfoSourceOwn: m.ownCount, querierapi.NativeInfoSourceNotReturned: notReturned, querierapi.NativeInfoSourceMerged: mergedCount, querierapi.NativeInfoSourceCollision: collidedCount} {
 		if count > 0 {
 			resources.ObserveNativeInfoInnerSeries(source, count)
 		}
 	}
 	return m, nil
+}
+
+// What a match of an inner series to a looked-up series finds instead of one: more than one looked-up series, which
+// deduplication merged into the inner series; or, by reference, another inner series with the same labels' hash.
+const (
+	ownMatchMerged   = -1
+	ownMatchCollided = -2
+)
+
+// ownMatchByHash matches inner series to a lookup by reference's series, as startOwnMode does by labels: an inner series
+// that kept its name by its labels' hash, and one that lost it by the hash without the name, unless more than one
+// looked-up series has that. Distinct inner series whose hashes collide take the join, since a hash can't tell which of
+// them a looked-up series is. A collision with a looked-up series that isn't an inner one goes unseen, at 64-bit odds.
+// hash is labels.StableHash, as the ingesters', or a test's colliding one.
+func ownMatchByHash(series []querierapi.NativeSeriesResource, innerMetadata []types.SeriesMetadata, enrichable []int, hash func(labels.Labels) uint64) func(i int) (int, bool) {
+	byHash := make(map[uint64]int, len(series))
+	byHashWithoutName := make(map[uint64]int, len(series))
+	for j, s := range series {
+		byHash[s.LabelsHash] = j
+		if _, exists := byHashWithoutName[s.LabelsHashWithoutName]; exists {
+			byHashWithoutName[s.LabelsHashWithoutName] = ownMatchMerged
+		} else {
+			byHashWithoutName[s.LabelsHashWithoutName] = j
+		}
+	}
+	// An inner series' hash is of its labels as they are, so of them without the name when it lost it.
+	type innerHash struct {
+		hash  uint64
+		named bool
+	}
+	hashes := make([]innerHash, len(innerMetadata))
+	counts := make(map[innerHash]int, len(enrichable))
+	for _, i := range enrichable {
+		lbls := innerMetadata[i].Labels
+		h := innerHash{hash: hash(lbls), named: lbls.Has(model.MetricNameLabel)}
+		hashes[i] = h
+		counts[h]++
+	}
+	return func(i int) (int, bool) {
+		h := hashes[i]
+		switch {
+		case counts[h] > 1:
+			return ownMatchCollided, true
+		case h.named:
+			j, found := byHash[h.hash]
+			return j, found
+		default:
+			j, found := byHashWithoutName[h.hash]
+			return j, found
+		}
+	}
 }
 
 // visibleOwnVersions returns the versions of a series' own resource that count, and when each is visible: a version
