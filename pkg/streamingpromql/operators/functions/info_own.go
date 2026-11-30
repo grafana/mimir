@@ -50,20 +50,101 @@ type ownVersion struct {
 	labels   labels.Labels
 }
 
-// startOwnMode decides on own mode for the query, once, and if it applies, looks up the inner series' own resources
-// and finds which inner series take them. It returns nil when own mode doesn't apply.
-func (f *InfoFunction) startOwnMode(ctx context.Context, innerMetadata []types.SeriesMetadata, ignoreSeries map[int]struct{}) (*ownMode, error) {
+// ownLookup is own mode's lookup by series for one query. It's started before the inner select and runs beside it,
+// since it needs only the plan's matchers and the data-label selector's range, not the inner series.
+type ownLookup struct {
+	querier           storage.Querier
+	resources         querierapi.NativeInfoResources
+	dataLabelMatchers []*labels.Matcher
+	// reason is why no lookup is made, when none is. startOwnMode records it once it knows which inner series could
+	// take their own resources.
+	reason string
+
+	cancel context.CancelFunc
+	// done is closed once res, found and err are set.
+	done  chan struct{}
+	res   querierapi.NativeSeriesResources
+	found bool
+	err   error
+	// taken is whether startOwnMode has taken res's release over.
+	taken  bool
+	closed bool
+}
+
+// startOwnLookup decides on own mode for the query, once, and if it applies, starts the lookup of the inner series'
+// own resources, unless the plan rules them out. It returns nil when own mode doesn't apply.
+func (f *InfoFunction) startOwnLookup(ctx context.Context) (*ownLookup, error) {
 	selector := f.Info.Selector
 	start, end := selectors.ComputeQueriedTimeRange(selector.TimeRange, selector.Timestamp, 0, selector.Offset, selector.LookbackDelta, false, false)
 	q, err := selector.Queryable.Querier(start, end)
 	if err != nil {
 		return nil, err
 	}
-	defer q.Close()
 	resources, ok := q.(querierapi.NativeInfoResources)
 	if !ok || !resources.NativeInfoOwnMode(ctx) {
+		_ = q.Close()
 		return nil, nil
 	}
+	dataLabelMatchers, err := toPrometheusMatchers(selector.Matchers)
+	if err != nil {
+		_ = q.Close()
+		return nil, err
+	}
+
+	l := &ownLookup{querier: q, resources: resources, dataLabelMatchers: dataLabelMatchers}
+	switch {
+	case f.Info.OwnResourcesMatchers == nil:
+		l.reason = querierapi.NativeInfoSourceShape
+	case !selectsTargetInfo(dataLabelMatchers):
+		l.reason = querierapi.NativeInfoSourceNotTargetInfo
+	default:
+		// Cancelled when the inner series need no lookup, or when the query fails before startOwnMode waits for it.
+		// Its answers count against the query's memory tracker from the lookup's own goroutines already, under the
+		// tracker's lock.
+		var lookupCtx context.Context
+		lookupCtx, l.cancel = context.WithCancel(ctx)
+		l.done = make(chan struct{})
+		go func() {
+			defer close(l.done)
+			l.res, l.found, l.err = resources.NativeSeriesResources(lookupCtx, &storage.SelectHints{Start: start, End: end}, f.Info.OwnResourcesMatchers...)
+		}()
+	}
+	return l, nil
+}
+
+// wait waits for the lookup and takes its answers over, which the caller then releases.
+func (l *ownLookup) wait() (querierapi.NativeSeriesResources, bool, error) {
+	<-l.done
+	l.taken = true
+	return l.res, l.found, l.err
+}
+
+// close cancels the lookup if it's still running, waits for it, and releases its answers unless they were taken. It's
+// a no-op on nil and after the first call.
+func (l *ownLookup) close() {
+	if l == nil || l.closed {
+		return
+	}
+	l.closed = true
+	if l.done != nil {
+		l.cancel()
+		<-l.done
+		if !l.taken && l.res.Release != nil {
+			l.res.Release()
+		}
+	}
+	_ = l.querier.Close()
+}
+
+// startOwnMode finds which inner series take their own resources, from lookup's answers, and closes lookup. It returns
+// nil when own mode doesn't apply, as with a nil lookup.
+func (f *InfoFunction) startOwnMode(ctx context.Context, innerMetadata []types.SeriesMetadata, ignoreSeries map[int]struct{}, lookup *ownLookup) (*ownMode, error) {
+	if lookup == nil {
+		return nil, nil
+	}
+	defer lookup.close()
+	selector := f.Info.Selector
+	resources, dataLabelMatchers := lookup.resources, lookup.dataLabelMatchers
 
 	m := &ownMode{release: func() {}, cutover: math.MaxInt64, isOwn: make([]bool, len(innerMetadata)), versions: make([][]ownVersion, len(innerMetadata))}
 	var enrichable []int
@@ -72,23 +153,16 @@ func (f *InfoFunction) startOwnMode(ctx context.Context, innerMetadata []types.S
 			enrichable = append(enrichable, i)
 		}
 	}
-	dataLabelMatchers, err := toPrometheusMatchers(selector.Matchers)
-	if err != nil {
-		return nil, err
+	if len(enrichable) == 0 {
+		return m, nil
 	}
 
-	reason := ""
+	reason := lookup.reason
 	var res querierapi.NativeSeriesResources
-	switch {
-	case len(enrichable) == 0:
-		return m, nil
-	case f.Info.OwnResourcesMatchers == nil:
-		reason = querierapi.NativeInfoSourceShape
-	case !selectsTargetInfo(dataLabelMatchers):
-		reason = querierapi.NativeInfoSourceNotTargetInfo
-	default:
+	if reason == "" {
 		var found bool
-		res, found, err = resources.NativeSeriesResources(ctx, &storage.SelectHints{Start: start, End: end}, f.Info.OwnResourcesMatchers...)
+		var err error
+		res, found, err = lookup.wait()
 		if err != nil {
 			return nil, err
 		}

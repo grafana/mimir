@@ -308,6 +308,14 @@ func NewInfoFunction(
 }
 
 func (f *InfoFunction) SeriesMetadata(ctx context.Context, matchers types.Matchers) ([]types.SeriesMetadata, error) {
+	// Own mode's lookup runs beside the inner select. startOwnMode closes it once it has the answers, and this, if the
+	// query doesn't get there.
+	lookup, err := f.startOwnLookup(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer lookup.close()
+
 	innerMetadata, err := f.Inner.SeriesMetadata(ctx, filterInfoInnerMatchers(matchers, f.Info.Selector.Matchers))
 	if err != nil {
 		return nil, err
@@ -329,7 +337,7 @@ func (f *InfoFunction) SeriesMetadata(ctx context.Context, matchers types.Matche
 		if syntheticMatcher := syntheticInfoNameMatcher(f.Info.Selector.Matchers); syntheticMatcher != nil {
 			infoMatchers = append(infoMatchers, *syntheticMatcher)
 		}
-		if f.own, err = f.startOwnMode(ctx, innerMetadata, ignoreSeries); err != nil {
+		if f.own, err = f.startOwnMode(ctx, innerMetadata, ignoreSeries, lookup); err != nil {
 			return nil, err
 		}
 	}

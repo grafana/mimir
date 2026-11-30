@@ -4,6 +4,7 @@ package streamingpromql
 
 import (
 	"context"
+	"errors"
 	"math"
 	"testing"
 	"time"
@@ -24,6 +25,8 @@ type fakeOwnResources struct {
 	ownMode     bool
 	unavailable bool
 	resources   querierapi.NativeSeriesResources
+	// lookupStarted, if set, is closed when the lookup starts.
+	lookupStarted chan struct{}
 
 	lookups       [][]*labels.Matcher
 	observed      map[string]int
@@ -58,6 +61,9 @@ func (q ownResourcesQuerier) NativeInfoOwnMode(context.Context) bool { return q.
 
 func (q ownResourcesQuerier) NativeSeriesResources(_ context.Context, _ *storage.SelectHints, matchers ...*labels.Matcher) (querierapi.NativeSeriesResources, bool, error) {
 	q.fake.lookups = append(q.fake.lookups, matchers)
+	if q.fake.lookupStarted != nil {
+		close(q.fake.lookupStarted)
+	}
 	if q.fake.unavailable {
 		return querierapi.NativeSeriesResources{}, false, nil
 	}
@@ -223,6 +229,14 @@ func TestInfoFunction_OwnMode(t *testing.T) {
 		})
 	}
 
+	t.Run("a lookup no inner series needs is released", func(t *testing.T) {
+		// The lookup starts before the inner select, so it's made even though the inner selector matches nothing.
+		fake := &fakeOwnResources{ownMode: true, resources: ownA(math.MinInt64, last(0, "own-1"))}
+		require.Empty(t, run(t, fake, `info(up{job="none"})`))
+		require.Len(t, fake.lookups, 1, "the lookup starts before the inner series are known")
+		require.Equal(t, 1, fake.released)
+	})
+
 	t.Run("own mode off makes no lookup", func(t *testing.T) {
 		fake := &fakeOwnResources{resources: ownA(math.MinInt64, last(0, "own-1"))}
 		run(t, fake, `info(up)`)
@@ -275,6 +289,67 @@ func TestInfoFunction_OwnModeCollidingStoredTargetInfo(t *testing.T) {
 	// failed query gives back every info series' samples once: own mode holds them, not its signatures.
 	_, err = query(&fakeOwnResources{ownMode: true, resources: querierapi.NativeSeriesResources{CoverageStart: math.MinInt64}})
 	require.ErrorContains(t, err, "found duplicate series for info metric", "own mode's join")
+}
+
+// The lookup by series needs only the plan, not the inner series, so it runs beside the inner select rather than after
+// it. Here the inner select waits for the lookup to start, which a lookup after the inner select never would.
+func TestInfoFunction_OwnModeLookupBesideInnerSelect(t *testing.T) {
+	store := promqltest.LoadedStorage(t, `
+		load 1m
+			up{job="a", instance="x"} 1x20
+	`)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	upA := labels.FromStrings("__name__", "up", "instance", "x", "job", "a")
+	own := labels.FromStrings("__name__", "target_info", "host_name", "own", "instance", "x", "job", "a")
+	fake := &fakeOwnResources{ownMode: true, lookupStarted: make(chan struct{}), resources: querierapi.NativeSeriesResources{
+		CoverageStart: math.MinInt64,
+		Series:        []querierapi.NativeSeriesResource{{Labels: upA, Versions: []querierapi.NativeSeriesResourceVersion{{MinTime: 0, MaxTime: 20 * time.Minute.Milliseconds(), Labels: own}}}},
+	}}
+	opts := NewTestEngineOpts()
+	opts.InfoSeriesQueryable = func(q storage.Queryable) storage.Queryable { return ownResourcesQueryable{Queryable: q, fake: fake} }
+	planner, err := NewQueryPlanner(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
+	require.NoError(t, err)
+	engine, err := NewEngine(opts, stats.NewQueryMetrics(nil), planner)
+	require.NoError(t, err)
+	queryable := waitingQueryable{Queryable: store, wait: fake.lookupStarted}
+	q, err := engine.NewRangeQuery(t.Context(), queryable, nil, `info(up)`, time.UnixMilli(0), time.UnixMilli(20*time.Minute.Milliseconds()), time.Minute)
+	require.NoError(t, err)
+	defer q.Close()
+	res := q.Exec(t.Context())
+	require.NoError(t, res.Err)
+	matrix, err := res.Matrix()
+	require.NoError(t, err)
+	require.Len(t, matrix, 1)
+	require.Equal(t, "own", matrix[0].Metric.Get("host_name"))
+	require.Equal(t, 1, fake.released)
+}
+
+// waitingQueryable's selects wait for wait to be closed, and fail after a while rather than hang the test.
+type waitingQueryable struct {
+	storage.Queryable
+	wait chan struct{}
+}
+
+func (q waitingQueryable) Querier(mint, maxt int64) (storage.Querier, error) {
+	querier, err := q.Queryable.Querier(mint, maxt)
+	if err != nil {
+		return nil, err
+	}
+	return waitingQuerier{Querier: querier, wait: q.wait}, nil
+}
+
+type waitingQuerier struct {
+	storage.Querier
+	wait chan struct{}
+}
+
+func (q waitingQuerier) Select(ctx context.Context, sortSeries bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
+	select {
+	case <-q.wait:
+	case <-time.After(10 * time.Second):
+		return storage.ErrSeriesSet(errors.New("the select waited for the lookup in vain"))
+	}
+	return q.Querier.Select(ctx, sortSeries, hints, matchers...)
 }
 
 func stepsByLabels(matrix promql.Matrix) map[string][]int64 {
