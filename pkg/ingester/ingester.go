@@ -725,6 +725,10 @@ func (i *Ingester) generateHeadStatisticsForAllUsers(context.Context) error {
 	return nil
 }
 
+func shouldRefreshHeadStatistics(currentSeries, previousSeries, minSeries, minSeriesChange uint64, ratio float64) bool {
+	return false
+}
+
 func (i *Ingester) starting(ctx context.Context) (err error) {
 
 	defer func() {

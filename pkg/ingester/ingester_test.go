@@ -7263,6 +7263,50 @@ func mockWriteRequest(t testing.TB, lbls labels.Labels, value float64, timestamp
 	return req
 }
 
+func TestShouldRefreshHeadStatistics(t *testing.T) {
+	tests := map[string]struct {
+		current         uint64
+		last            uint64
+		minSeries       uint64
+		minSeriesChange uint64
+		ratio           float64
+		expected        bool
+	}{
+		"below threshold":                      {current: 9_999, last: 0, minSeries: 10_000, ratio: 0.5, expected: false},
+		"first crossing from empty head":       {current: 10_000, last: 0, minSeries: 10_000, ratio: 0.5, expected: true},
+		"crossing from below threshold":        {current: 10_000, last: 5_000, minSeries: 10_000, ratio: 0.5, expected: true},
+		"crossing down below threshold":        {current: 9_999, last: 10_000, minSeries: 10_000, ratio: 0.5, expected: true},
+		"both below threshold, growth":         {current: 9_999, last: 5_000, minSeries: 10_000, ratio: 0.5, expected: false},
+		"both below threshold, shrink":         {current: 5_000, last: 9_999, minSeries: 10_000, ratio: 0.5, expected: false},
+		"growth below ratio":                   {current: 29_999, last: 20_000, minSeries: 10_000, ratio: 0.5, expected: false},
+		"growth at ratio":                      {current: 30_000, last: 20_000, minSeries: 10_000, ratio: 0.5, expected: true},
+		"no change":                            {current: 20_000, last: 20_000, minSeries: 10_000, ratio: 0.5, expected: false},
+		"shrink below ratio":                   {current: 20_001, last: 30_000, minSeries: 10_000, ratio: 0.5, expected: false},
+		"shrink at ratio":                      {current: 20_000, last: 30_000, minSeries: 10_000, ratio: 0.5, expected: true},
+		"growth below small ratio":             {current: 109_999, last: 100_000, minSeries: 10_000, ratio: 0.1, expected: false},
+		"growth at small ratio":                {current: 110_000, last: 100_000, minSeries: 10_000, ratio: 0.1, expected: true},
+		"shrink below small ratio":             {current: 100_001, last: 110_000, minSeries: 10_000, ratio: 0.1, expected: false},
+		"shrink at small ratio":                {current: 100_000, last: 110_000, minSeries: 10_000, ratio: 0.1, expected: true},
+		"zero threshold, empty head":           {current: 0, last: 0, minSeries: 0, ratio: 0.5, expected: false},
+		"zero threshold, no change":            {current: 100, last: 100, minSeries: 0, ratio: 0.5, expected: false},
+		"zero threshold, first series":         {current: 1, last: 0, minSeries: 0, ratio: 0.5, expected: true},
+		"zero threshold, shrink at ratio":      {current: 100, last: 150, minSeries: 0, ratio: 0.5, expected: true},
+		"zero threshold, empty again":          {current: 0, last: 100, minSeries: 0, ratio: 0.5, expected: true},
+		"growth at ratio below minimum change": {current: 30_000, last: 20_000, minSeries: 10_000, minSeriesChange: 10_001, ratio: 0.5, expected: false},
+		"growth at ratio and minimum change":   {current: 30_000, last: 20_000, minSeries: 10_000, minSeriesChange: 10_000, ratio: 0.5, expected: true},
+		"shrink at ratio below minimum change": {current: 20_000, last: 30_000, minSeries: 10_000, minSeriesChange: 10_001, ratio: 0.5, expected: false},
+		"crossing below minimum change":        {current: 10_001, last: 9_999, minSeries: 10_000, minSeriesChange: 100, ratio: 0.5, expected: false},
+		"crossing at minimum change":           {current: 10_099, last: 9_999, minSeries: 10_000, minSeriesChange: 100, ratio: 0.5, expected: true},
+		"crossing down below minimum change":   {current: 9_999, last: 10_001, minSeries: 10_000, minSeriesChange: 100, ratio: 0.5, expected: false},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, shouldRefreshHeadStatistics(tc.current, tc.last, tc.minSeries, tc.minSeriesChange, tc.ratio))
+		})
+	}
+}
+
 func prepareHealthyIngester(b testing.TB, mutateLimits func(*validation.Limits)) *Ingester {
 	cfg := defaultIngesterTestConfig(b)
 	limits := defaultLimitsTestConfig()
