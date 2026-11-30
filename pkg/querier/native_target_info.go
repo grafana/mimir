@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/grafana/dskit/tenant"
@@ -24,6 +25,8 @@ import (
 	querierapi "github.com/grafana/mimir/pkg/querier/api"
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/storage/series"
+	"github.com/grafana/mimir/pkg/storage/seriesstore/store"
+	"github.com/grafana/mimir/pkg/util/limiter"
 	"github.com/grafana/mimir/pkg/util/propagation"
 )
 
@@ -54,6 +57,7 @@ type NativeTargetInfoLimits interface {
 	OTelLabelNameUnderscoreSanitization(userID string) bool
 	OTelLabelNamePreserveMultipleUnderscores(userID string) bool
 	NativeInfoOwnResourcesEnabled(userID string) bool
+	NativeResourcesLookupByReference(userID string) bool
 }
 
 // The reasons a query with native target_info falls back to the join, by the fallback counter's reason label.
@@ -62,6 +66,8 @@ const (
 	nativeTargetInfoFallbackLimited   = "limited"
 	nativeTargetInfoFallbackCap       = "cap"
 	nativeTargetInfoFallbackUnbounded = "unbounded"
+	// A lookup by reference that an ingester of an older build answered by labels.
+	nativeTargetInfoFallbackInline = "inline"
 )
 
 // NativeTargetInfoMetrics count native target_info's lookups and fallbacks.
@@ -72,6 +78,8 @@ type NativeTargetInfoMetrics struct {
 	synthesized prometheus.Counter
 	// info() inner series in own mode, by what enriched them.
 	innerSeries *prometheus.CounterVec
+	// The series of lookups by reference left out, as no ingester held one of their values any more.
+	unresolvedSeries prometheus.Counter
 }
 
 func NewNativeTargetInfoMetrics(reg prometheus.Registerer) *NativeTargetInfoMetrics {
@@ -92,19 +100,24 @@ func NewNativeTargetInfoMetrics(reg prometheus.Registerer) *NativeTargetInfoMetr
 			Name: "cortex_querier_native_info_inner_series_total",
 			Help: "Inner series of info() in own mode, by source: own, for those enriched from their own native resources, or the reason they took the stored target_info instead.",
 		}, []string{"source"}),
+		unresolvedSeries: promauto.With(reg).NewCounter(prometheus.CounterOpts{
+			Name: "cortex_querier_native_resources_unresolved_series_total",
+			Help: "Series of lookups of native resources by reference left out, as no ingester held one of their resource values any more, so that their inner series took the stored target_info.",
+		}),
 	}
 }
 
 // NewNativeTargetInfoQueryable returns a Queryable for info() function's info series: target_info from the ingesters'
 // native resources, for tenants with native resources, unless the request asks for the join, and every other info
-// series from next. Before the lookup's coverage starts, target_info is next's.
-func NewNativeTargetInfoQueryable(next storage.Queryable, d NativeMetadataDistributor, limits NativeTargetInfoLimits, lookbackDelta time.Duration, metrics *NativeTargetInfoMetrics) storage.Queryable {
+// series from next. Before the lookup's coverage starts, target_info is next's. The cache holds the labels lookups by
+// reference resolve, across the querier's queries.
+func NewNativeTargetInfoQueryable(next storage.Queryable, d NativeMetadataDistributor, limits NativeTargetInfoLimits, lookbackDelta time.Duration, metrics *NativeTargetInfoMetrics, cache *NativeResourceLabelsCache) storage.Queryable {
 	return storage.QueryableFunc(func(mint, maxt int64) (storage.Querier, error) {
 		querier, err := next.Querier(mint, maxt)
 		if err != nil {
 			return nil, err
 		}
-		return &nativeTargetInfoQuerier{Querier: querier, distributor: d, limits: limits, interval: lookbackDelta / 2, metrics: metrics}, nil
+		return &nativeTargetInfoQuerier{Querier: querier, distributor: d, limits: limits, interval: lookbackDelta / 2, metrics: metrics, cache: cache}, nil
 	})
 }
 
@@ -116,6 +129,7 @@ type nativeTargetInfoQuerier struct {
 	// finds one.
 	interval time.Duration
 	metrics  *NativeTargetInfoMetrics
+	cache    *NativeResourceLabelsCache
 }
 
 const targetInfoMetricName = "target_info"
@@ -180,13 +194,15 @@ func (q *nativeTargetInfoQuerier) NativeInfoOwnMode(ctx context.Context) bool {
 // NativeSeriesResources looks up the native resources of the series matchers select, over hints' range, and converts
 // each version to the labels of the target_info series the OTLP conversion writes for it. A lookup the ingesters
 // refuse, disabled or over a cap, counts as a fallback, as Select's does, and isn't ok. Its answers count against the
-// query's memory until the returned resources' Release.
+// query's memory until the returned resources' Release. With the tenant's switch, the lookup is by reference, and so
+// is its answer's every series; one that an ingester answers by labels instead falls back too.
 func (q *nativeTargetInfoQuerier) NativeSeriesResources(ctx context.Context, hints *storage.SelectHints, matchers ...*labels.Matcher) (querierapi.NativeSeriesResources, bool, error) {
 	tenantID, err := tenant.TenantID(ctx)
 	if err != nil {
 		return querierapi.NativeSeriesResources{}, false, err
 	}
-	res, release, err := q.distributor.NativeSeriesResources(ctx, [][]*labels.Matcher{matchers}, hints.Start, hints.End, false)
+	byReference := q.limits.NativeResourcesLookupByReference(tenantID)
+	res, release, err := q.distributor.NativeSeriesResources(ctx, [][]*labels.Matcher{matchers}, hints.Start, hints.End, byReference)
 	fallback := func(reason string) (querierapi.NativeSeriesResources, bool, error) {
 		q.metrics.fallbacks.WithLabelValues(reason).Inc()
 		stats.FromContext(ctx).AddNativeTargetInfoFallbacks(1)
@@ -200,6 +216,11 @@ func (q *nativeTargetInfoQuerier) NativeSeriesResources(ctx context.Context, hin
 	case err != nil:
 		return querierapi.NativeSeriesResources{}, false, err
 	}
+	if res.Inline {
+		// An ingester of an older build answered by labels, which doesn't merge with the others' answers by reference.
+		release()
+		return fallback(nativeTargetInfoFallbackInline)
+	}
 	q.metrics.lookups.Inc()
 
 	translation := distributor.TargetInfoTranslation{
@@ -208,6 +229,9 @@ func (q *nativeTargetInfoQuerier) NativeSeriesResources(ctx context.Context, hin
 		PreserveMultipleUnderscores: q.limits.OTelLabelNamePreserveMultipleUnderscores(tenantID),
 	}
 	keepIdentifying := q.limits.OTelKeepIdentifyingResourceAttributes(tenantID)
+	if byReference {
+		return q.resolveByReference(ctx, tenantID, res, release, translation, keepIdentifying)
+	}
 	// A resource's versions repeat over its series, and each takes a conversion to label.
 	labeled := map[string]labels.Labels{}
 	// Each version's key, in one buffer: a lookup by the buffer as a string doesn't copy it.
@@ -235,6 +259,199 @@ func (q *nativeTargetInfoQuerier) NativeSeriesResources(ctx context.Context, hin
 		out = append(out, querierapi.NativeSeriesResource{Labels: mimirpb.FromLabelAdaptersToLabels(s.Labels), Versions: versions})
 	}
 	return querierapi.NativeSeriesResources{Series: out, CoverageStart: res.CoverageStart, Release: release}, true, nil
+}
+
+// resolveByReference converts a lookup by reference's versions to target_info labels: each distinct resource's from the
+// cache, or else from its values, which it fetches by their hashes, converts once, and adds to the cache. A query
+// waits for another one already converting a resource, rather than fetch its values too. The labels a query resolves
+// count against its memory until its release, as the inline answers' maps did. A series one of whose values no
+// ingester holds any more is left out, counted, so that its inner series takes the join.
+func (q *nativeTargetInfoQuerier) resolveByReference(ctx context.Context, tenantID string, res distributor.NativeResourcesResult, release func(), translation distributor.TargetInfoTranslation, keepIdentifying bool) (querierapi.NativeSeriesResources, bool, error) {
+	settings := nativeResourceLabelsSettings(translation, keepIdentifying)
+	// A version's resource, which has no key without an identity: an unknown resource, which has no labels.
+	keyOf := func(v ingester_client.NativeResourceVersion) (nativeResourceLabelsKey, bool) {
+		identity, ok := store.ResourceHashFromBytes(v.Identity)
+		if !ok {
+			return nativeResourceLabelsKey{}, false
+		}
+		key := nativeResourceLabelsKey{tenant: tenantID, settings: settings, identity: identity}
+		key.description, key.hasDescription = store.ResourceHashFromBytes(v.Description)
+		return key, true
+	}
+	resolved := map[nativeResourceLabelsKey]labels.Labels{}
+	var missing []nativeResourceLabelsKey
+	seen := map[nativeResourceLabelsKey]struct{}{}
+	for _, s := range res.Series {
+		for _, v := range s.Versions {
+			key, ok := keyOf(v)
+			if !ok {
+				continue
+			}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			if lbls, ok := q.cache.get(key); ok {
+				resolved[key] = lbls
+			} else {
+				missing = append(missing, key)
+			}
+		}
+	}
+	fail := func(err error) (querierapi.NativeSeriesResources, bool, error) {
+		release()
+		return querierapi.NativeSeriesResources{}, false, err
+	}
+	claimed, waits := q.cache.claim(missing)
+	converted, err := convertNativeResourceValues(ctx, res.Fetch, claimed, translation, keepIdentifying)
+	q.cache.finish(claimed, converted)
+	if err != nil {
+		return fail(err)
+	}
+	for key, lbls := range converted {
+		resolved[key] = lbls
+	}
+	if err := waitForNativeResourceLabels(ctx, waits); err != nil {
+		return fail(err)
+	}
+	// The resources another query was converting are in the cache now, unless that one couldn't convert them: then
+	// this query tries itself, without the cache.
+	claimedSet := make(map[nativeResourceLabelsKey]struct{}, len(claimed))
+	for _, key := range claimed {
+		claimedSet[key] = struct{}{}
+	}
+	var again []nativeResourceLabelsKey
+	for _, key := range missing {
+		if _, ok := resolved[key]; ok {
+			continue
+		}
+		if _, ok := claimedSet[key]; ok {
+			continue
+		}
+		if lbls, ok := q.cache.get(key); ok {
+			resolved[key] = lbls
+		} else {
+			again = append(again, key)
+		}
+	}
+	converted, err = convertNativeResourceValues(ctx, res.Fetch, again, translation, keepIdentifying)
+	if err != nil {
+		return fail(err)
+	}
+	for key, lbls := range converted {
+		resolved[key] = lbls
+	}
+
+	out := make([]querierapi.NativeSeriesResource, 0, len(res.Series))
+	counted := map[nativeResourceLabelsKey]struct{}{}
+	var bytes uint64
+	unresolved := 0
+series:
+	for _, s := range res.Series {
+		versions := make([]querierapi.NativeSeriesResourceVersion, 0, len(s.Versions))
+		for _, v := range s.Versions {
+			lbls := labels.EmptyLabels()
+			if key, ok := keyOf(v); ok {
+				if lbls, ok = resolved[key]; !ok {
+					unresolved++
+					continue series
+				}
+				if _, ok := counted[key]; !ok {
+					counted[key] = struct{}{}
+					bytes += uint64(lbls.ByteSize())
+				}
+			}
+			versions = append(versions, querierapi.NativeSeriesResourceVersion{MinTime: v.MinTimeMs, MaxTime: v.MaxTimeMs, Labels: lbls})
+		}
+		out = append(out, querierapi.NativeSeriesResource{LabelsHash: s.LabelsHash, LabelsHashWithoutName: s.LabelsHashWithoutName, Versions: versions})
+	}
+	if unresolved > 0 {
+		q.metrics.unresolvedSeries.Add(float64(unresolved))
+	}
+	if tracker, err := limiter.MemoryConsumptionTrackerFromContext(ctx); err == nil && bytes > 0 {
+		if err := tracker.IncreaseMemoryConsumption(bytes, limiter.NativeLookupResponses); err != nil {
+			return fail(err)
+		}
+		lookupRelease := release
+		var once sync.Once
+		release = func() {
+			once.Do(func() {
+				lookupRelease()
+				tracker.DecreaseMemoryConsumption(bytes, limiter.NativeLookupResponses)
+			})
+		}
+	}
+	return querierapi.NativeSeriesResources{Series: out, CoverageStart: res.CoverageStart, Release: release, ByReference: true}, true, nil
+}
+
+// convertNativeResourceValues fetches the values of resources by their hashes, and converts each resource whose values
+// it got to target_info labels. A value whose encoding doesn't hash to its hash is left out, as is a resource one of
+// whose values is.
+func convertNativeResourceValues(ctx context.Context, fetch func(context.Context, [][]byte, [][]byte) (distributor.NativeResourceValues, error), keys []nativeResourceLabelsKey, translation distributor.TargetInfoTranslation, keepIdentifying bool) (map[nativeResourceLabelsKey]labels.Labels, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	var identities, descriptions [][]byte
+	seenIdentities, seenDescriptions := map[store.ResourceHash]struct{}{}, map[store.ResourceHash]struct{}{}
+	for _, key := range keys {
+		if _, ok := seenIdentities[key.identity]; !ok {
+			seenIdentities[key.identity] = struct{}{}
+			identities = append(identities, key.identity.Bytes())
+		}
+		if _, ok := seenDescriptions[key.description]; key.hasDescription && !ok {
+			seenDescriptions[key.description] = struct{}{}
+			descriptions = append(descriptions, key.description.Bytes())
+		}
+	}
+	values, err := fetch(ctx, identities, descriptions)
+	if err != nil {
+		return nil, err
+	}
+	value := func(kind store.ResourceKind, hash store.ResourceHash) (map[string]string, bool) {
+		of := values.Descriptions
+		if kind == store.ResourceIdentity {
+			of = values.Identities
+		}
+		encoded, ok := of[string(hash.Bytes())]
+		if !ok || store.HashResourceValue(kind, encoded) != hash {
+			return nil, false
+		}
+		return store.ResourceAttributesAsStrings(store.DecodeResourceAttributes(string(encoded))), true
+	}
+	out := make(map[nativeResourceLabelsKey]labels.Labels, len(keys))
+	for _, key := range keys {
+		identifying, ok := value(store.ResourceIdentity, key.identity)
+		if !ok {
+			continue
+		}
+		var descriptive map[string]string
+		if key.hasDescription {
+			if descriptive, ok = value(store.ResourceDescription, key.description); !ok {
+				continue
+			}
+		}
+		lbls, written, err := distributor.TargetInfoLabels(ctx, identifying, descriptive, keepIdentifying, translation)
+		if err != nil {
+			return nil, err
+		}
+		if !written {
+			lbls = labels.EmptyLabels()
+		}
+		out[key] = lbls
+	}
+	return out, nil
+}
+
+// nativeResourceLabelsSettings is the tenant's settings that the conversion to target_info labels depends on, as a byte
+// of the cache's key: every field of TargetInfoTranslation, and whether identifying attributes are kept.
+func nativeResourceLabelsSettings(translation distributor.TargetInfoTranslation, keepIdentifying bool) uint8 {
+	var settings uint8
+	for i, set := range []bool{translation.AllowUTF8, translation.UnderscoreSanitization, translation.PreserveMultipleUnderscores, keepIdentifying} {
+		if set {
+			settings |= 1 << i
+		}
+	}
+	return settings
 }
 
 // ObserveNativeInfoInnerSeries counts count of info()'s inner series in own mode by what enriched them.

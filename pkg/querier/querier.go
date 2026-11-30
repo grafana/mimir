@@ -79,6 +79,10 @@ type Config struct {
 	// 0 or negative values mean unlimited concurrency.
 	MaxConcurrentRemoteReadQueries int `yaml:"max_concurrent_remote_read_queries" category:"advanced"`
 
+	// The native metadata prototype's cache of the target_info labels that lookups of native resources by reference
+	// resolve.
+	NativeResourceLabelsCacheMaxBytes int64 `yaml:"native_resource_labels_cache_max_bytes" category:"experimental"`
+
 	// PromQL engine config.
 	EngineConfig engine.Config `yaml:",inline"`
 
@@ -116,6 +120,7 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 	f.BoolVar(&cfg.EnableQueryEngineFallback, "querier.enable-query-engine-fallback", true, "If set to true and the Mimir query engine is in use, fall back to using the Prometheus query engine for any queries not supported by the Mimir query engine.")
 
 	f.IntVar(&cfg.MaxConcurrentRemoteReadQueries, "querier.max-concurrent-remote-read-queries", 2, "Maximum number of remote read queries that can be executed concurrently. 0 or negative values mean unlimited concurrency.")
+	f.Int64Var(&cfg.NativeResourceLabelsCacheMaxBytes, "querier.native-resource-labels-cache-max-bytes", 256<<20, "Bytes of target_info labels, converted from native resource values, that the querier holds across tenants for info()'s lookups by reference, so that each distinct resource converts once rather than once per query. 0 holds none.")
 
 	f.BoolVar(&cfg.ExperimentalSearchAPIEnabled, "querier.experimental-search-api-enabled", false, "If set to true, enables the experimental streaming label/value search HTTP endpoints (/api/v1/search/{metric_names,label_names,label_values}). Mirrors Prometheus's experimental.search-api feature gate.")
 
@@ -215,9 +220,10 @@ func New(
 		// The native metadata prototype's native target_info, for info() function's info series.
 		if native, ok := distributor.(NativeMetadataDistributor); ok {
 			nativeMetrics := NewNativeTargetInfoMetrics(reg)
+			nativeCache := NewNativeResourceLabelsCache(cfg.NativeResourceLabelsCacheMaxBytes, reg)
 			lookbackDelta := streamingpromql.DetermineLookbackDelta(opts.CommonOpts)
 			opts.InfoSeriesQueryable = func(q storage.Queryable) storage.Queryable {
-				return NewNativeTargetInfoQueryable(q, native, limits, lookbackDelta, nativeMetrics)
+				return NewNativeTargetInfoQueryable(q, native, limits, lookbackDelta, nativeMetrics, nativeCache)
 			}
 		}
 		var err error

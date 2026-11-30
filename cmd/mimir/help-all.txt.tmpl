@@ -2675,6 +2675,10 @@ Usage of ./cmd/mimir/mimir:
     	Delay before initiating requests to further ingesters when request minimization is enabled and the initially selected set of ingesters have not all responded. Set to 0 to disable hedging. Ignored if -querier.minimize-ingester-requests is not enabled.
   -querier.native-info-own-resources-enabled
     	[experimental] Enrich each of the tenant's info() inner series that is a stored series with a native resource from that series' own resource, which a lookup by series with the inner selector's matchers finds, and every other inner series from the stored target_info, rather than from target_info built from the ingesters' native resources by target. Takes effect for queries that read target_info natively. Read on every query.
+  -querier.native-resource-labels-cache-max-bytes int
+    	[experimental] Bytes of target_info labels, converted from native resource values, that the querier holds across tenants for info()'s lookups by reference, so that each distinct resource converts once rather than once per query. 0 holds none. (default 268435456)
+  -querier.native-resources-lookup-by-reference-enabled
+    	[experimental] Have info()'s lookups of the tenant's series' own native resources answer by reference: each series by its labels' hashes, and each resource's values by their hashes, which the querier resolves from a cache, fetching the values it lacks from the ingesters. Turn it on only once every ingester answers by reference: a lookup that an ingester answers by labels instead falls back to the stored target_info. Read on every lookup.
   -querier.prefer-availability-zones comma-separated-list-of-strings
     	[experimental] Comma-separated list of availability zones to prefer when querying ingesters and store-gateways. All zones in the list are given equal priority.
   -querier.query-engine string

@@ -26,6 +26,8 @@ import (
 	querierapi "github.com/grafana/mimir/pkg/querier/api"
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/storage/series"
+	"github.com/grafana/mimir/pkg/storage/seriesstore/store"
+	"github.com/grafana/mimir/pkg/util/limiter"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
 
@@ -103,6 +105,8 @@ type fakeNativeLookups struct {
 	seriesResources distributor.NativeResourcesResult
 	seriesErr       error
 	released        int
+	// Whether each lookup by series was by reference.
+	byReference []bool
 }
 
 func (f *fakeNativeLookups) NativeMetricMetadata(context.Context, [][]*labels.Matcher, int) (distributor.NativeMetricMetadataResult, error) {
@@ -113,7 +117,8 @@ func (f *fakeNativeLookups) NativeResources(context.Context, [][]*labels.Matcher
 	return f.resources, f.err
 }
 
-func (f *fakeNativeLookups) NativeSeriesResources(context.Context, [][]*labels.Matcher, int64, int64, bool) (distributor.NativeResourcesResult, func(), error) {
+func (f *fakeNativeLookups) NativeSeriesResources(_ context.Context, _ [][]*labels.Matcher, _, _ int64, byReference bool) (distributor.NativeResourcesResult, func(), error) {
+	f.byReference = append(f.byReference, byReference)
 	if f.seriesErr != nil {
 		return distributor.NativeResourcesResult{}, nil, f.seriesErr
 	}
@@ -198,7 +203,7 @@ func TestNativeTargetInfoQuerier_Select(t *testing.T) {
 	selectWith := func(t *testing.T, ctx context.Context, lookups *fakeNativeLookups, matchers ...*labels.Matcher) (map[string][]int64, *storedQueryable, *NativeTargetInfoMetrics) {
 		next := &storedQueryable{series: stored}
 		metrics := NewNativeTargetInfoMetrics(prometheus.NewRegistry())
-		q, err := NewNativeTargetInfoQueryable(next, lookups, overrides, 5*time.Minute, metrics).Querier(hints.Start, hints.End)
+		q, err := NewNativeTargetInfoQueryable(next, lookups, overrides, 5*time.Minute, metrics, NewNativeResourceLabelsCache(0, nil)).Querier(hints.Start, hints.End)
 		require.NoError(t, err)
 		return samplesOf(t, q.Select(ctx, true, hints, matchers...)), next, metrics
 	}
@@ -270,7 +275,7 @@ func TestNativeTargetInfoQuerier_OwnMode(t *testing.T) {
 		limits.NativeInfoOwnResourcesEnabled = ownResources
 		next := &storedQueryable{series: stored}
 		metrics := NewNativeTargetInfoMetrics(prometheus.NewRegistry())
-		q, err := NewNativeTargetInfoQueryable(next, lookups, validation.NewOverrides(limits, nil), 5*time.Minute, metrics).Querier(hints.Start, hints.End)
+		q, err := NewNativeTargetInfoQueryable(next, lookups, validation.NewOverrides(limits, nil), 5*time.Minute, metrics, NewNativeResourceLabelsCache(0, nil)).Querier(hints.Start, hints.End)
 		require.NoError(t, err)
 		own, ok := q.(querierapi.NativeInfoResources)
 		require.True(t, ok, "info() finds own mode through the querier of its info series")
@@ -361,6 +366,154 @@ func TestNativeTargetInfoQuerier_OwnMode(t *testing.T) {
 	})
 }
 
+// With the tenant's switch, the lookup by series is by reference, and its versions resolve to the labels the inline
+// answer's maps give: from the resources' values, which it fetches by their hashes and converts once, and then from the
+// querier's cache, across lookups. A version without an identity, an unknown resource, has no labels, and a series one
+// of whose values no ingester holds any more is left out, counted. The labels the lookup resolves count against the
+// query's memory until its release. The cache keys a resource by the tenant's translation settings too, so that a change
+// of them converts it again. A lookup an ingester answered by labels falls back.
+func TestNativeTargetInfoQuerier_NativeSeriesResourcesByReference(t *testing.T) {
+	attributes := []mimirpb.ResourceAttribute{{Key: "service.name", StringValue: "api"}, {Key: "service.instance.id", StringValue: "a"}, {Key: "host.name", StringValue: "node-1"}}
+	identity, description := store.EncodeResourceAttributes(attributes, true), store.EncodeResourceAttributes(attributes, false)
+	identityHash, descriptionHash := store.HashResourceValue(store.ResourceIdentity, identity), store.HashResourceValue(store.ResourceDescription, description)
+	reclaimedHash := store.HashResourceValue(store.ResourceDescription, []byte("reclaimed"))
+	var fetches []distributor.NativeResourceValues // what each fetch asked for
+	result := distributor.NativeResourcesResult{
+		CoverageStart: 300_000,
+		Series: []ingester_client.NativeResourcesSeries{
+			{LabelsHash: 1, LabelsHashWithoutName: 11, Versions: []ingester_client.NativeResourceVersion{
+				{MinTimeMs: 300_000, MaxTimeMs: 599_999, Identity: identityHash.Bytes(), Description: descriptionHash.Bytes()},
+				// No description: only identifying attributes, for which the conversion writes no target_info.
+				{MinTimeMs: 600_000, MaxTimeMs: 900_000, Identity: identityHash.Bytes()},
+			}},
+			{LabelsHash: 2, LabelsHashWithoutName: 22, Versions: []ingester_client.NativeResourceVersion{{MinTimeMs: 300_000, MaxTimeMs: 900_000}}},
+			{LabelsHash: 3, LabelsHashWithoutName: 33, Versions: []ingester_client.NativeResourceVersion{{MinTimeMs: 300_000, MaxTimeMs: 900_000, Identity: identityHash.Bytes(), Description: reclaimedHash.Bytes()}}},
+		},
+		Fetch: func(_ context.Context, identities, descriptions [][]byte) (distributor.NativeResourceValues, error) {
+			asked := distributor.NativeResourceValues{Identities: map[string][]byte{}, Descriptions: map[string][]byte{}}
+			for _, h := range identities {
+				asked.Identities[string(h)] = nil
+			}
+			for _, h := range descriptions {
+				asked.Descriptions[string(h)] = nil
+			}
+			fetches = append(fetches, asked)
+			return distributor.NativeResourceValues{
+				Identities:   map[string][]byte{string(identityHash.Bytes()): identity},
+				Descriptions: map[string][]byte{string(descriptionHash.Bytes()): description},
+			}, nil
+		},
+	}
+	cache := NewNativeResourceLabelsCache(1<<20, nil)
+	querierWith := func(t *testing.T, keepIdentifying bool, lookups *fakeNativeLookups) (querierapi.NativeInfoResources, *NativeTargetInfoMetrics) {
+		limits := validation.Limits{}
+		limits.NativeResourcesEnabled = true
+		limits.NativeInfoOwnResourcesEnabled = true
+		limits.NativeResourcesLookupByReference = true
+		limits.OTelKeepIdentifyingResourceAttributes = keepIdentifying
+		metrics := NewNativeTargetInfoMetrics(prometheus.NewRegistry())
+		q, err := NewNativeTargetInfoQueryable(&storedQueryable{}, lookups, validation.NewOverrides(limits, nil), 5*time.Minute, metrics, cache).Querier(0, 900_000)
+		require.NoError(t, err)
+		return q.(querierapi.NativeInfoResources), metrics
+	}
+	tracker := limiter.NewMemoryConsumptionTracker(t.Context(), 0, nil, "")
+	ctx := limiter.AddMemoryTrackerToContext(user.InjectOrgID(t.Context(), "tenant"), tracker)
+	hints := &storage.SelectHints{Start: 0, End: 900_000}
+	job := labels.MustNewMatcher(labels.MatchEqual, "job", "api")
+	described := labels.FromStrings("__name__", "target_info", "host_name", "node-1", "instance", "a", "job", "api")
+
+	lookups := &fakeNativeLookups{seriesResources: result}
+	own, metrics := querierWith(t, false, lookups)
+	resources, ok, err := own.NativeSeriesResources(ctx, hints, job)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, []bool{true}, lookups.byReference)
+	require.True(t, resources.ByReference)
+	require.Equal(t, []querierapi.NativeSeriesResource{
+		{LabelsHash: 1, LabelsHashWithoutName: 11, Versions: []querierapi.NativeSeriesResourceVersion{
+			{MinTime: 300_000, MaxTime: 599_999, Labels: described},
+			{MinTime: 600_000, MaxTime: 900_000, Labels: labels.EmptyLabels()},
+		}},
+		{LabelsHash: 2, LabelsHashWithoutName: 22, Versions: []querierapi.NativeSeriesResourceVersion{{MinTime: 300_000, MaxTime: 900_000, Labels: labels.EmptyLabels()}}},
+	}, resources.Series, "series 3, whose description is reclaimed, is left out")
+	require.Equal(t, 1.0, testutil.ToFloat64(metrics.unresolvedSeries))
+	require.Len(t, fetches, 1)
+	require.Equal(t, map[string][]byte{string(identityHash.Bytes()): nil}, fetches[0].Identities, "each value once")
+	require.Equal(t, map[string][]byte{string(descriptionHash.Bytes()): nil, string(reclaimedHash.Bytes()): nil}, fetches[0].Descriptions)
+	require.Equal(t, uint64(described.ByteSize()), tracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.NativeLookupResponses), "each distinct label set once")
+	resources.Release()
+	resources.Release()
+	require.Zero(t, tracker.CurrentEstimatedMemoryConsumptionBytes())
+	require.Equal(t, 1, lookups.released)
+
+	// The next lookup takes the resources it resolved from the cache, and fetches only the one it couldn't.
+	_, ok, err = own.NativeSeriesResources(ctx, hints, job)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, fetches, 2)
+	require.Equal(t, map[string][]byte{string(reclaimedHash.Bytes()): nil}, fetches[1].Descriptions)
+
+	// Keeping identifying attributes gives other labels, so the same values convert again.
+	own, _ = querierWith(t, true, &fakeNativeLookups{seriesResources: result})
+	resources, ok, err = own.NativeSeriesResources(ctx, hints, job)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, fetches, 3)
+	require.NotEqual(t, described, resources.Series[0].Versions[0].Labels)
+	require.Equal(t, "api", resources.Series[0].Versions[0].Labels.Get("service_name"))
+
+	inline := result
+	inline.Inline = true
+	queryStats, ctx := stats.ContextWithEmptyStats(ctx)
+	lookups = &fakeNativeLookups{seriesResources: inline}
+	own, metrics = querierWith(t, false, lookups)
+	_, ok, err = own.NativeSeriesResources(ctx, hints, job)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Equal(t, 1.0, testutil.ToFloat64(metrics.fallbacks.WithLabelValues(nativeTargetInfoFallbackInline)))
+	require.Equal(t, uint64(1), queryStats.LoadNativeTargetInfoFallbacks())
+	require.Equal(t, 1, lookups.released)
+}
+
+// The cache holds converted labels by tenant, settings and hashes, the least recently used out past its bytes. A key
+// one query has claimed makes the others wait for it, and then find its labels, or none if it couldn't convert them.
+func TestNativeResourceLabelsCache(t *testing.T) {
+	key := func(tenant string, n uint64) nativeResourceLabelsKey {
+		return nativeResourceLabelsKey{tenant: tenant, identity: store.ResourceHash{Lo: n}}
+	}
+	lbls := labels.FromStrings("__name__", "target_info", "job", "api")
+	entryBytes := int64(lbls.ByteSize()) + int64(len("a")) + nativeResourceLabelsEntryOverhead
+	cache := NewNativeResourceLabelsCache(2*entryBytes, nil)
+
+	claimed, waits := cache.claim([]nativeResourceLabelsKey{key("a", 1), key("a", 2)})
+	require.Len(t, claimed, 2)
+	require.Empty(t, waits)
+	again, waits := cache.claim([]nativeResourceLabelsKey{key("a", 1), key("b", 1)})
+	require.Equal(t, []nativeResourceLabelsKey{key("b", 1)}, again, "another tenant's key is its own")
+	require.Len(t, waits, 1)
+	// Key 2 couldn't be converted, as when no ingester holds a value: it's released, and not held.
+	cache.finish(claimed, map[nativeResourceLabelsKey]labels.Labels{key("a", 1): lbls})
+	require.NoError(t, waitForNativeResourceLabels(t.Context(), waits))
+	got, ok := cache.get(key("a", 1))
+	require.True(t, ok)
+	require.Equal(t, lbls, got)
+	_, ok = cache.get(key("a", 2))
+	require.False(t, ok)
+
+	// A third entry evicts the least recently used: key b/1 is added after a/1, and a/1 was used since.
+	cache.finish(again, map[nativeResourceLabelsKey]labels.Labels{key("b", 1): lbls})
+	_, _ = cache.get(key("a", 1))
+	claimed, _ = cache.claim([]nativeResourceLabelsKey{key("a", 3)})
+	cache.finish(claimed, map[nativeResourceLabelsKey]labels.Labels{key("a", 3): lbls})
+	_, ok = cache.get(key("b", 1))
+	require.False(t, ok, "evicted")
+	for _, k := range []nativeResourceLabelsKey{key("a", 1), key("a", 3)} {
+		_, ok := cache.get(k)
+		require.True(t, ok)
+	}
+	require.Equal(t, 1.0, testutil.ToFloat64(cache.evictions))
+}
+
 // The querier's conversion of a lookup by series as large as a query's over a cell's nodes: 26k inner series of 551
 // nodes' resources, one version each. A node's series have equal versions, but each with maps of its own, as each
 // ingester's answer decodes its own.
@@ -385,7 +538,7 @@ func BenchmarkNativeTargetInfoQuerier_NativeSeriesResources(b *testing.B) {
 	limits := validation.Limits{}
 	limits.NativeResourcesEnabled = true
 	limits.NativeInfoOwnResourcesEnabled = true
-	q, err := NewNativeTargetInfoQueryable(&storedQueryable{}, &fakeNativeLookups{seriesResources: result}, validation.NewOverrides(limits, nil), 5*time.Minute, NewNativeTargetInfoMetrics(prometheus.NewRegistry())).Querier(0, 900_000)
+	q, err := NewNativeTargetInfoQueryable(&storedQueryable{}, &fakeNativeLookups{seriesResources: result}, validation.NewOverrides(limits, nil), 5*time.Minute, NewNativeTargetInfoMetrics(prometheus.NewRegistry()), NewNativeResourceLabelsCache(0, nil)).Querier(0, 900_000)
 	require.NoError(b, err)
 	own := q.(querierapi.NativeInfoResources)
 	ctx := user.InjectOrgID(b.Context(), "tenant")

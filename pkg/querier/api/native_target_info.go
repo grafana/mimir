@@ -89,12 +89,17 @@ type NativeSeriesResources struct {
 	// Release gives back the memory the answers were counted for, once they're no longer needed. It's safe to call
 	// more than once.
 	Release func()
+	// Whether the lookup was by reference, so that its series come by their labels' hashes rather than their labels.
+	ByReference bool
 }
 
 // NativeSeriesResource is a series' versions of its resource, oldest first.
 type NativeSeriesResource struct {
-	Labels   labels.Labels
-	Versions []NativeSeriesResourceVersion
+	// The series' labels, or by reference, their hashes instead: Prometheus' labels.StableHash of them, and of them
+	// without the metric name, for an inner series that dropped its name.
+	Labels                            labels.Labels
+	LabelsHash, LabelsHashWithoutName uint64
+	Versions                          []NativeSeriesResourceVersion
 }
 
 // NativeSeriesResourceVersion is a version of a series' resource, from MinTime until MaxTime, the next version's start

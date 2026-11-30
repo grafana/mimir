@@ -1291,6 +1291,13 @@ func (e *Engine) NativeResourceValue(kind ResourceKind, hash ResourceHash) (stri
 	return "", false
 }
 
+// EncodeResourceAttributes returns the canonical encoding of the attributes that are identifying, or not: the value a
+// dictionary holds, and its hash is of, as for a test of a resolver of lookups by reference.
+func EncodeResourceAttributes(attributes []mimirpb.ResourceAttribute, identifying bool) []byte {
+	encoded, _ := encodeResourceAttributes(nil, attributes, identifying, nil)
+	return encoded
+}
+
 // DecodeResourceAttributes decodes a native resource value's canonical encoding, as NativeResourceValue returns it.
 func DecodeResourceAttributes(encoded string) []mimirpb.ResourceAttribute {
 	return decodeResourceAttributes(encoded, nil)

@@ -2555,6 +2555,17 @@
         },
         {
           "kind": "field",
+          "name": "native_resource_labels_cache_max_bytes",
+          "required": false,
+          "desc": "Bytes of target_info labels, converted from native resource values, that the querier holds across tenants for info()'s lookups by reference, so that each distinct resource converts once rather than once per query. 0 holds none.",
+          "fieldValue": null,
+          "fieldDefaultValue": 268435456,
+          "fieldFlag": "querier.native-resource-labels-cache-max-bytes",
+          "fieldType": "int",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
           "name": "max_concurrent",
           "required": false,
           "desc": "The number of workers running in each querier process. This setting limits the maximum number of concurrent queries in each querier. The minimum value is four; lower values are ignored and set to the minimum",
@@ -6314,6 +6325,17 @@
           "fieldValue": null,
           "fieldDefaultValue": false,
           "fieldFlag": "querier.native-info-own-resources-enabled",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
+          "name": "native_resources_lookup_by_reference_enabled",
+          "required": false,
+          "desc": "Have info()'s lookups of the tenant's series' own native resources answer by reference: each series by its labels' hashes, and each resource's values by their hashes, which the querier resolves from a cache, fetching the values it lacks from the ingesters. Turn it on only once every ingester answers by reference: a lookup that an ingester answers by labels instead falls back to the stored target_info. Read on every lookup.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "querier.native-resources-lookup-by-reference-enabled",
           "fieldType": "boolean",
           "fieldCategory": "experimental"
         },

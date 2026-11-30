@@ -2140,6 +2140,13 @@ store_gateway_client:
 # CLI flag: -querier.max-concurrent-remote-read-queries
 [max_concurrent_remote_read_queries: <int> | default = 2]
 
+# (experimental) Bytes of target_info labels, converted from native resource
+# values, that the querier holds across tenants for info()'s lookups by
+# reference, so that each distinct resource converts once rather than once per
+# query. 0 holds none.
+# CLI flag: -querier.native-resource-labels-cache-max-bytes
+[native_resource_labels_cache_max_bytes: <int> | default = 268435456]
+
 # The number of workers running in each querier process. This setting limits the
 # maximum number of concurrent queries in each querier. The minimum value is
 # four; lower values are ignored and set to the minimum
@@ -4983,6 +4990,15 @@ The `limits` block configures default and per-tenant limits imposed by component
 # read target_info natively. Read on every query.
 # CLI flag: -querier.native-info-own-resources-enabled
 [native_info_own_resources_enabled: <boolean> | default = false]
+
+# (experimental) Have info()'s lookups of the tenant's series' own native
+# resources answer by reference: each series by its labels' hashes, and each
+# resource's values by their hashes, which the querier resolves from a cache,
+# fetching the values it lacks from the ingesters. Turn it on only once every
+# ingester answers by reference: a lookup that an ingester answers by labels
+# instead falls back to the stored target_info. Read on every lookup.
+# CLI flag: -querier.native-resources-lookup-by-reference-enabled
+[native_resources_lookup_by_reference_enabled: <boolean> | default = false]
 
 # (experimental) Encoding used for float chunks written for this tenant by the
 # ingester and block-builder, and by the compactor when it re-encodes
