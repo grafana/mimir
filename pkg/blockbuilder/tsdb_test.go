@@ -13,10 +13,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/flagext"
+	dskit_metrics "github.com/grafana/dskit/metrics"
 	"github.com/grafana/dskit/user"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/client_golang/prometheus"
@@ -1187,4 +1189,43 @@ func blockFloatChunkEncodings(t *testing.T, db *tsdb.DB) []chunkenc.Encoding {
 	}
 	require.NoError(t, ss.Err())
 	return encs
+}
+
+// TestTSDBBuilder_BlockReloadInterval protects the per-tenant TSDB from reloading blocks and m-mapping head chunks
+// every second. Some TSDB versions, such as those vendored by Mimir 3.1 and 3.2, raise an unset BlockReloadInterval
+// to its 1s minimum instead of the 1m default, which multiplies the CPU spent in its background loop by 60 for every
+// tenant in a job.
+func TestTSDBBuilder_BlockReloadInterval(t *testing.T) {
+	// The fake clock lets the TSDB background loop run for a full minute without the test waiting for it.
+	synctest.Test(t, func(t *testing.T) {
+		const userID = "user1"
+
+		config, overrides := blockBuilderConfig(t, "kafka:9092", nil)
+		logger := log.NewNopLogger()
+		reg := prometheus.NewPedanticRegistry()
+		builder := NewTSDBBuilder(0, config, overrides, logger, newTSDBBuilderMetrics(prometheus.NewPedanticRegistry()), mimir_tsdb.NewTSDBMetrics(reg, logger))
+		// Close inside the bubble, so the TSDB background loop exits before synctest.Test returns.
+		t.Cleanup(func() { require.NoError(t, builder.Close()) })
+
+		// The first push for a tenant opens its TSDB.
+		req := createWriteRequest("", floatSample(time.Now().UnixMilli(), 1), nil)
+		require.NoError(t, builder.PushToStorageAndReleaseRequest(user.InjectOrgID(t.Context(), userID), &req))
+
+		reloads := func() float64 {
+			metrics, err := dskit_metrics.NewMetricFamilyMapFromGatherer(reg)
+			require.NoError(t, err)
+			return metrics.SumCounters("tsdb_reloads_total")
+		}
+		// Opening the TSDB reloads its blocks, so only count reloads after that.
+		initial := reloads()
+
+		time.Sleep(time.Minute - time.Second)
+		synctest.Wait()
+		require.Equal(t, initial, reloads(), "blocks must not be reloaded before a minute has passed")
+
+		// Make sure the test observes the background loop's reloads, so that the assertion above can't pass vacuously.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.Equal(t, initial+1, reloads(), "blocks must be reloaded once a minute has passed")
+	})
 }
