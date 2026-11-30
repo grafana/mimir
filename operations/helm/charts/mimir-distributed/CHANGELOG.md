@@ -29,6 +29,7 @@ Entries should include a reference to the Pull Request that introduced the chang
 
 ## main / unreleased
 
+* [ENHANCEMENT] Gateway: add `gateway.nginx.config.mainSnippet` to inject custom directives into the main block of the bundled NGINX configuration. #17544
 * [CHANGE] Emit `grafana.com/min-time-between-zones-downscale` as a StatefulSet annotation instead of a label for ingesters and store-gateways. #17308
 * [CHANGE] Deprecate and move the chart to the community-maintained [grafana-community/helm-charts](https://github.com/grafana-community/helm-charts) repository. #17114
   * Refer to [#17112](https://github.com/grafana/mimir/issues/17112) for details.
