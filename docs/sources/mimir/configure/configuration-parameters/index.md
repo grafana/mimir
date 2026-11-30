@@ -1521,15 +1521,15 @@ partition_ring:
   # CLI flag: -ingester.partition-ring.delete-inactive-partition-after
   [delete_inactive_partition_after: <duration> | default = 13h]
 
-  # (experimental) When the ingester creates its partition, create it with
-  # tokens that are derived from the partition ID instead of storing the tokens
-  # in the partition ring. Only ingesters, which create partitions, read this
-  # flag. Before you enable it, ensure that
+  # (experimental) Use tokens that are derived from the partition ID instead of
+  # storing the tokens in the partition ring. At startup, the ingester switches
+  # its partition to the configured token scheme. Only ingesters, which manage
+  # partitions, read this flag. Before you enable it, ensure that
   # -ingester.partition-ring.max-derived-token-partitions is applied to all
   # partition ring readers and ingesters, with a value higher than the highest
   # partition ID.
-  # CLI flag: -ingester.partition-ring.create-partitions-with-derived-tokens
-  [create_partitions_with_derived_tokens: <boolean> | default = false]
+  # CLI flag: -ingester.partition-ring.use-derived-tokens
+  [use_derived_tokens: <boolean> | default = false]
 
   # (experimental) Partitions with an ID lower than this value can use derived
   # tokens. Set it on all partition ring readers and ingesters. Components that
