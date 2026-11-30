@@ -1,7 +1,7 @@
 local derivedTokensConfig = {
   _config+:: {
     ingest_storage_partition_ring_max_derived_token_partitions: 32,
-    ingest_storage_partition_ring_create_partitions_with_derived_tokens: true,
+    ingest_storage_partition_ring_use_derived_tokens: true,
   },
 };
 
@@ -27,9 +27,9 @@ local derivedTokensErrors(env) =
     for w in readers
     if !std.member(containerArgs(w), '-ingester.partition-ring.max-derived-token-partitions=32')
   ] + [
-    '%s: creates partitions with derived tokens: %s' % [w.metadata.name, std.member(containerArgs(w), '-ingester.partition-ring.create-partitions-with-derived-tokens=true')]
+    '%s: uses derived tokens: %s' % [w.metadata.name, std.member(containerArgs(w), '-ingester.partition-ring.use-derived-tokens=true')]
     for w in readers
-    if std.member(containerArgs(w), '-ingester.partition-ring.create-partitions-with-derived-tokens=true') != std.member(ingesters, w)
+    if std.member(containerArgs(w), '-ingester.partition-ring.use-derived-tokens=true') != std.member(ingesters, w)
   ];
 
 local env = (import 'test-ingest-storage-autoscaling-one-trigger.jsonnet') + derivedTokensConfig;

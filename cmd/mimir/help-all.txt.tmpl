@@ -1983,8 +1983,6 @@ Usage of ./cmd/mimir/mimir:
     	Burst size used in rate limit. Values less than 1 are treated as 1. (default 1)
   -ingester.partition-ring.consul.watch-rate-limit float
     	Rate limit when watching key or prefix in Consul, in requests per second. 0 disables the rate limit. (default 1)
-  -ingester.partition-ring.create-partitions-with-derived-tokens
-    	[experimental] When the ingester creates its partition, create it with tokens that are derived from the partition ID instead of storing the tokens in the partition ring. Only ingesters, which create partitions, read this flag. Before you enable it, ensure that -ingester.partition-ring.max-derived-token-partitions is applied to all partition ring readers and ingesters, with a value higher than the highest partition ID.
   -ingester.partition-ring.delete-inactive-partition-after duration
     	How long to wait before an INACTIVE partition is eligible for deletion. The partition is deleted only if it has been in INACTIVE state for at least the configured duration and it has no owners registered. A value of 0 disables partitions deletion. (default 13h0m0s)
   -ingester.partition-ring.etcd.dial-timeout duration
@@ -2031,6 +2029,8 @@ Usage of ./cmd/mimir/mimir:
     	The prefix for the keys in the store. Should end with a /. (default "collectors/")
   -ingester.partition-ring.store string
     	Backend storage to use for the ring. Supported values are: consul, etcd, inmemory, memberlist, multi. (default "memberlist")
+  -ingester.partition-ring.use-derived-tokens
+    	[experimental] Use tokens that are derived from the partition ID instead of storing the tokens in the partition ring. At startup, the ingester switches its partition to the configured token scheme. Only ingesters, which manage partitions, read this flag. Before you enable it, ensure that -ingester.partition-ring.max-derived-token-partitions is applied to all partition ring readers and ingesters, with a value higher than the highest partition ID.
   -ingester.push-circuit-breaker.cooldown-period duration
     	[experimental] How long the circuit breaker will stay in the open state before allowing some requests (default 10s)
   -ingester.push-circuit-breaker.enabled

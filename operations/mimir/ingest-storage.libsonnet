@@ -25,7 +25,7 @@
 
     // When true, ingesters create their partition with derived tokens instead of storing the tokens in the ring.
     // Roll out ingest_storage_partition_ring_max_derived_token_partitions to every component before enabling it.
-    ingest_storage_partition_ring_create_partitions_with_derived_tokens: false,
+    ingest_storage_partition_ring_use_derived_tokens: false,
 
     // Kafka is a single cluster shared across availability zones, so its address is intentionally
     // non-zonal. Exclude it from the multi-zone config validation, which would otherwise flag it on
@@ -51,7 +51,7 @@
 
   assert !$._config.ingest_storage_enabled || $._config.ruler_remote_evaluation_enabled : 'ingest storage requires ruler remote evaluation',
   assert $._config.ingest_storage_enabled || $._config.ingest_storage_ingester_ring_tokens_enabled : 'do not disable ingester ring tokens in Mimir clusters running the classic architecture',
-  assert !$._config.ingest_storage_partition_ring_create_partitions_with_derived_tokens || $._config.ingest_storage_partition_ring_max_derived_token_partitions > 0 : 'ingest_storage_partition_ring_create_partitions_with_derived_tokens requires ingest_storage_partition_ring_max_derived_token_partitions > 0',
+  assert !$._config.ingest_storage_partition_ring_use_derived_tokens || $._config.ingest_storage_partition_ring_max_derived_token_partitions > 0 : 'ingest_storage_partition_ring_use_derived_tokens requires ingest_storage_partition_ring_max_derived_token_partitions > 0',
 
   // Returns an error if any of maxReplicas exceeds a derived tokens maximum that is set, or null otherwise.
   validateMaxDerivedTokenPartitions(name, maxReplicas, maxDerivedTokenPartitions)::
@@ -188,8 +188,8 @@
     // Apply per-component overrides to Kafka client ID.
     'ingest-storage.kafka.client-id': $.mimirKafkaClientID($.ingest_storage_ingester_kafka_client_id_settings),
   } + (
-    if !$._config.ingest_storage_partition_ring_create_partitions_with_derived_tokens then {} else {
-      'ingester.partition-ring.create-partitions-with-derived-tokens': true,
+    if !$._config.ingest_storage_partition_ring_use_derived_tokens then {} else {
+      'ingester.partition-ring.use-derived-tokens': true,
     }
   ),
 

@@ -12,12 +12,12 @@ import (
 
 func TestPartitionRingConfig_ToLifecyclerConfig(t *testing.T) {
 	cfg := PartitionRingConfig{
-		MinOwnersCount:                    2,
-		MinOwnersDuration:                 time.Minute,
-		DeleteInactivePartitionAfter:      time.Hour,
-		CreatePartitionsWithDerivedTokens: true,
-		MaxDerivedTokenPartitions:         128,
-		lifecyclerPollingInterval:         time.Second,
+		MinOwnersCount:               2,
+		MinOwnersDuration:            time.Minute,
+		DeleteInactivePartitionAfter: time.Hour,
+		UseDerivedTokens:             true,
+		MaxDerivedTokenPartitions:    128,
+		lifecyclerPollingInterval:    time.Second,
 	}
 
 	expected := ring.PartitionInstanceLifecyclerConfig{
