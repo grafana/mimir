@@ -4,6 +4,7 @@ package distributor
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"math"
@@ -42,6 +43,12 @@ type NativeResourcesResult struct {
 	Limited bool
 	// When every ingester's native resources have started, which is when the lookup covers the series' changes.
 	CoverageStart int64
+	// For a lookup by reference: whether an ingester answered by labels instead, as one of an older build does, which
+	// leaves the lookup's series unusable, since answers by labels and by reference don't merge.
+	Inline bool
+	// For a lookup by reference, Fetch fetches the values its versions refer to by their hashes, from the ingesters that
+	// answered with them. The fetched responses count against the query's memory, until the lookup's release.
+	Fetch func(ctx context.Context, identities, descriptions [][]byte) (NativeResourceValues, error)
 }
 
 // NativeMetricMetadata looks up the native metric metadata of the series matching any of the matcher sets, in the
@@ -95,7 +102,7 @@ func (d *Distributor) NativeMetricMetadata(ctx context.Context, matcherSets [][]
 // matcher sets, or with groupByTarget, of their targets, in the ingesters, and merges their answers. It fails like
 // NativeMetricMetadata does.
 func (d *Distributor) NativeResources(ctx context.Context, matcherSets [][]*labels.Matcher, start, end int64, limit int, groupByTarget bool) (NativeResourcesResult, error) {
-	result, _, err := d.nativeResources(ctx, matcherSets, start, end, limit, groupByTarget, nil, false)
+	result, _, err := d.nativeResources(ctx, matcherSets, start, end, limit, groupByTarget, nil, false, false)
 	return result, err
 }
 
@@ -104,18 +111,31 @@ func (d *Distributor) NativeResources(ctx context.Context, matcherSets [][]*labe
 // caller calls release once it no longer needs them; on an error they're already released. The series are in no
 // particular order, as its caller finds them by their labels: sorting a query's tens of thousands of inner series
 // was most of the merge's result.
-func (d *Distributor) NativeSeriesResources(ctx context.Context, matcherSets [][]*labels.Matcher, start, end int64) (result NativeResourcesResult, release func(), err error) {
+//
+// By reference, each series comes by its labels' hashes, with and without the metric name, and each version by its
+// values' hashes, which the result's Fetch resolves.
+func (d *Distributor) NativeSeriesResources(ctx context.Context, matcherSets [][]*labels.Matcher, start, end int64, byReference bool) (result NativeResourcesResult, release func(), err error) {
 	tracker, err := limiter.MemoryConsumptionTrackerFromContext(ctx)
 	if err != nil {
 		return NativeResourcesResult{}, nil, err
 	}
-	return d.nativeResources(ctx, matcherSets, start, end, 0, false, tracker, true)
+	return d.nativeResources(ctx, matcherSets, start, end, 0, false, tracker, true, byReference)
 }
 
 // nativeResources is NativeResources, whose answers count against tracker when it's set, until release, and whose
-// series are in no particular order when unsorted and without a limit.
-func (d *Distributor) nativeResources(ctx context.Context, matcherSets [][]*labels.Matcher, start, end int64, limit int, groupByTarget bool, tracker *limiter.MemoryConsumptionTracker, unsorted bool) (NativeResourcesResult, func(), error) {
+// series are in no particular order when unsorted and without a limit. By reference, which takes neither a limit nor
+// grouping by target, the series come by their labels' hashes, merged by them, unsorted.
+func (d *Distributor) nativeResources(ctx context.Context, matcherSets [][]*labels.Matcher, start, end int64, limit int, groupByTarget bool, tracker *limiter.MemoryConsumptionTracker, unsorted, byReference bool) (NativeResourcesResult, func(), error) {
 	req := &ingester_client.NativeResourcesRequest{StartTimestampMs: start, EndTimestampMs: end, Limit: int64(limit), GroupByTarget: groupByTarget}
+	if byReference {
+		if limit > 0 || groupByTarget {
+			return NativeResourcesResult{}, nil, errors.New("a native resources lookup by reference takes neither a limit nor grouping by target")
+		}
+		// Always with the hash without the metric name: the lookup starts before the inner series it's matched to, which
+		// tell whether they kept their names, and it costs about 9 bytes a series.
+		req.ByReference, req.LabelsHashWithoutName = true, true
+		unsorted = true
+	}
 	var err error
 	if req.MatcherSets, err = toLabelMatcherSets(matcherSets); err != nil {
 		return NativeResourcesResult{}, nil, err
@@ -123,41 +143,86 @@ func (d *Distributor) nativeResources(ctx context.Context, matcherSets [][]*labe
 	merge := newNativeLookupMerge[ingester_client.NativeResourceVersion]()
 	merge.tracker = tracker
 	merge.unsorted = unsorted
+	sources := newNativeValueSources()
 	err = d.nativeLookup(ctx, "Distributor.NativeResources", matcherSets, func(ctx context.Context, client ingester_client.IngesterClient) error {
 		stream, err := client.NativeResources(ctx, req)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = util.CloseAndExhaust[*ingester_client.NativeResourcesResponse](stream) }()
-		for {
-			msg, err := stream.Recv()
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			if err := merge.addResponse(ctx, msg.Size(), msg.Limited, msg.CoverageStartMs, msg.SeriesVisited); err != nil {
-				return err
-			}
-			for _, s := range msg.Series {
-				merge.addSeries(s.Labels, s.Versions, false, s.Coalesced)
-			}
-			// As for the metadata, the merge has copied the labels.
-			msg.FreeBuffer()
-		}
+		return readNativeResources(ctx, stream, client, merge, sources, byReference)
 	})
 	merge.close()
+	sources.close()
 	if err != nil {
 		merge.release()
 		return NativeResourcesResult{}, nil, err
 	}
 	merged, limited, coverageStart := merge.result(limit, ingester_client.MergeNativeResourceVersions)
-	result := NativeResourcesResult{Series: make([]ingester_client.NativeResourcesSeries, 0, len(merged)), Limited: limited, CoverageStart: coverageStart}
+	result := NativeResourcesResult{Series: make([]ingester_client.NativeResourcesSeries, 0, len(merged)), Limited: limited, CoverageStart: coverageStart, Inline: merge.isInline()}
 	for _, s := range merged {
-		result.Series = append(result.Series, ingester_client.NativeResourcesSeries{Labels: s.labels, Versions: s.versions, Coalesced: s.coalesced})
+		result.Series = append(result.Series, ingester_client.NativeResourcesSeries{Labels: s.labels, LabelsHash: s.labelsHash, LabelsHashWithoutName: s.labelsHashWithoutName, Versions: s.versions, Coalesced: s.coalesced})
 	}
-	return result, merge.release, nil
+	release := merge.release
+	if byReference {
+		fetched := &countedBytes{}
+		result.Fetch = func(ctx context.Context, identities, descriptions [][]byte) (NativeResourceValues, error) {
+			return sources.fetch(ctx, d.log, identities, descriptions, tracker, fetched)
+		}
+		release = func() {
+			merge.release()
+			fetched.release(tracker)
+		}
+	}
+	return result, release, nil
+}
+
+// readNativeResources reads one ingester's answer to a native resources lookup into the merge. By reference, the
+// ingester becomes a source of the values its answer refers to, once its answer is complete; and an ingester whose
+// first batch isn't by reference, as one of an older build answers whatever the request asked, marks the lookup inline,
+// and its series are left out.
+func readNativeResources(ctx context.Context, stream ingester_client.Ingester_NativeResourcesClient, client ingester_client.IngesterClient, merge *nativeLookupMerge[ingester_client.NativeResourceVersion], sources *nativeValueSources, byReference bool) error {
+	var answered map[string]struct{}
+	if byReference {
+		answered = map[string]struct{}{}
+	}
+	for first := true; ; first = false {
+		msg, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			if byReference {
+				sources.add(client, answered)
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if first && byReference && !msg.ByReference {
+			merge.setInline()
+			msg.FreeBuffer()
+			return nil
+		}
+		if err := merge.addResponse(ctx, msg.Size(), msg.Limited, msg.CoverageStartMs, msg.SeriesVisited); err != nil {
+			return err
+		}
+		for _, s := range msg.Series {
+			if !byReference {
+				merge.addSeries(s.Labels, s.Versions, false, s.Coalesced)
+				continue
+			}
+			merge.addSeriesByReference(s.LabelsHash, s.LabelsHashWithoutName, s.Versions, s.Coalesced)
+			for _, v := range s.Versions {
+				if v.Identity != nil {
+					answered[nativeValueKey(true, v.Identity)] = struct{}{}
+				}
+				if v.Description != nil {
+					answered[nativeValueKey(false, v.Description)] = struct{}{}
+				}
+			}
+		}
+		// As for the metadata, the merge has copied the labels; the versions' hashes are copies already.
+		msg.FreeBuffer()
+	}
 }
 
 // nativeLookup runs lookup on the ingesters of every partition, or replication set, that the matcher sets' series may
@@ -205,8 +270,10 @@ func toLabelMatcherSets(matcherSets [][]*labels.Matcher) ([]*ingester_client.Lab
 // points. It's closed when the lookup returns: the requests the quorum cancelled may still be answering, since
 // DoUntilQuorum doesn't wait for them, and their answers would otherwise change the merge while its result is taken.
 type nativeLookupMerge[V any] struct {
-	mtx           sync.Mutex
-	closed        bool
+	mtx    sync.Mutex
+	closed bool
+	// Whether an ingester answered a lookup by reference by labels.
+	inline        bool
 	series        map[string]*mergedNativeSeries[V]
 	limited       bool
 	coverageStart int64
@@ -219,10 +286,12 @@ type nativeLookupMerge[V any] struct {
 }
 
 type mergedNativeSeries[V any] struct {
-	labels               []mimirpb.LabelAdapter
-	answers              [][]V
-	versions             []V
-	truncated, coalesced bool
+	labels []mimirpb.LabelAdapter
+	// By reference, the labels' hashes instead.
+	labelsHash, labelsHashWithoutName uint64
+	answers                           [][]V
+	versions                          []V
+	truncated, coalesced              bool
 }
 
 func newNativeLookupMerge[V any]() *nativeLookupMerge[V] {
@@ -271,6 +340,38 @@ func (m *nativeLookupMerge[V]) addSeries(lbls []mimirpb.LabelAdapter, versions [
 	s.answers = append(s.answers, versions)
 	s.truncated = s.truncated || truncated
 	s.coalesced = s.coalesced || coalesced
+}
+
+// addSeriesByReference is addSeries for a lookup by reference, whose series come by their labels' hashes, which they
+// merge by.
+func (m *nativeLookupMerge[V]) addSeriesByReference(hash, hashWithoutName uint64, versions []V, coalesced bool) {
+	key := string(binary.BigEndian.AppendUint64(nil, hash))
+	m.mtx.Lock()
+	defer m.mtx.Unlock()
+	if m.closed {
+		return
+	}
+	s, ok := m.series[key]
+	if !ok {
+		s = &mergedNativeSeries[V]{labelsHash: hash, labelsHashWithoutName: hashWithoutName}
+		m.series[key] = s
+	}
+	s.answers = append(s.answers, versions)
+	s.coalesced = s.coalesced || coalesced
+}
+
+func (m *nativeLookupMerge[V]) setInline() {
+	m.mtx.Lock()
+	defer m.mtx.Unlock()
+	if !m.closed {
+		m.inline = true
+	}
+}
+
+func (m *nativeLookupMerge[V]) isInline() bool {
+	m.mtx.Lock()
+	defer m.mtx.Unlock()
+	return m.inline
 }
 
 // close stops the merge from taking answers.

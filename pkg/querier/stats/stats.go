@@ -402,6 +402,40 @@ func (s *SafeStats) LoadNativeInfoJoinSeries() uint64 {
 	return atomic.LoadUint64(&s.NativeInfoJoinSeries)
 }
 
+// AddNativeLookupValuesFetched counts native resource values that a lookup by reference fetched from the ingesters.
+func (s *SafeStats) AddNativeLookupValuesFetched(values uint64) {
+	if s == nil {
+		return
+	}
+
+	atomic.AddUint64(&s.NativeLookupValuesFetched, values)
+}
+
+func (s *SafeStats) LoadNativeLookupValuesFetched() uint64 {
+	if s == nil {
+		return 0
+	}
+
+	return atomic.LoadUint64(&s.NativeLookupValuesFetched)
+}
+
+// AddNativeLookupValueBytesFetched counts the bytes of the responses that fetched native resource values.
+func (s *SafeStats) AddNativeLookupValueBytesFetched(bytes uint64) {
+	if s == nil {
+		return
+	}
+
+	atomic.AddUint64(&s.NativeLookupValueBytesFetched, bytes)
+}
+
+func (s *SafeStats) LoadNativeLookupValueBytesFetched() uint64 {
+	if s == nil {
+		return 0
+	}
+
+	return atomic.LoadUint64(&s.NativeLookupValueBytesFetched)
+}
+
 // AddSeenSelectorCardinality records the cardinality of a single selector.
 //
 // The caller must not mutate sc, or any slice or string it references, after calling this method.
@@ -495,6 +529,8 @@ func (s *SafeStats) Merge(other *SafeStats) {
 	s.AddNativeTargetInfoFallbacks(other.LoadNativeTargetInfoFallbacks())
 	s.AddNativeInfoOwnSeries(other.LoadNativeInfoOwnSeries())
 	s.AddNativeInfoJoinSeries(other.LoadNativeInfoJoinSeries())
+	s.AddNativeLookupValuesFetched(other.LoadNativeLookupValuesFetched())
+	s.AddNativeLookupValueBytesFetched(other.LoadNativeLookupValueBytesFetched())
 
 	for _, sc := range other.LoadSeenSelectorCardinalities() {
 		s.AddSeenSelectorCardinality(sc)

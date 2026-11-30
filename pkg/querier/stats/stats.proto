@@ -84,6 +84,10 @@ message Stats {
   // join instead, for the native metadata prototype.
   uint64 native_info_own_series = 24;
   uint64 native_info_join_series = 25;
+  // The native resource values that lookups by reference fetched from the ingesters, and the bytes of the responses
+  // they came in, for the native metadata prototype.
+  uint64 native_lookup_values_fetched = 26;
+  uint64 native_lookup_value_bytes_fetched = 27;
 }
 
 // SelectorCardinality records the number of series selected by a single selector over a time range,

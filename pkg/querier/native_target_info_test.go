@@ -113,7 +113,7 @@ func (f *fakeNativeLookups) NativeResources(context.Context, [][]*labels.Matcher
 	return f.resources, f.err
 }
 
-func (f *fakeNativeLookups) NativeSeriesResources(context.Context, [][]*labels.Matcher, int64, int64) (distributor.NativeResourcesResult, func(), error) {
+func (f *fakeNativeLookups) NativeSeriesResources(context.Context, [][]*labels.Matcher, int64, int64, bool) (distributor.NativeResourcesResult, func(), error) {
 	if f.seriesErr != nil {
 		return distributor.NativeResourcesResult{}, nil, f.seriesErr
 	}

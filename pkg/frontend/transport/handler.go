@@ -472,6 +472,9 @@ func (f *Handler) reportQueryStats(
 	if own, join := stats.LoadNativeInfoOwnSeries(), stats.LoadNativeInfoJoinSeries(); own > 0 || join > 0 {
 		logMessage = append(logMessage, "native_info_own_series", own, "native_info_join_series", join)
 	}
+	if fetched := stats.LoadNativeLookupValuesFetched(); fetched > 0 {
+		logMessage = append(logMessage, "native_lookup_values_fetched", fetched, "native_lookup_value_bytes_fetched", stats.LoadNativeLookupValueBytesFetched())
+	}
 	if fields.fetchedSeries {
 		logMessage = append(logMessage, fetchedSeriesCount, numSeries)
 	}
@@ -844,6 +847,9 @@ func getResponseQueryStats(queryResponseTime time.Duration, contentLengthBytes i
 	}
 	if own, join := stats.LoadNativeInfoOwnSeries(), stats.LoadNativeInfoJoinSeries(); own > 0 || join > 0 {
 		statsResponse = append(statsResponse, statsValue("native_info_own_series", own), statsValue("native_info_join_series", join))
+	}
+	if fetched := stats.LoadNativeLookupValuesFetched(); fetched > 0 {
+		statsResponse = append(statsResponse, statsValue("native_lookup_values_fetched", fetched), statsValue("native_lookup_value_bytes_fetched", stats.LoadNativeLookupValueBytesFetched()))
 	}
 
 	return statsResponse

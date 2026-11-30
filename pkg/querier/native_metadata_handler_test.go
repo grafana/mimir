@@ -38,7 +38,7 @@ func (f *fakeNativeMetadataDistributor) NativeResources(_ context.Context, match
 	return f.resources, f.err
 }
 
-func (f *fakeNativeMetadataDistributor) NativeSeriesResources(context.Context, [][]*labels.Matcher, int64, int64) (distributor.NativeResourcesResult, func(), error) {
+func (f *fakeNativeMetadataDistributor) NativeSeriesResources(context.Context, [][]*labels.Matcher, int64, int64, bool) (distributor.NativeResourcesResult, func(), error) {
 	return distributor.NativeResourcesResult{}, func() {}, nil
 }
 

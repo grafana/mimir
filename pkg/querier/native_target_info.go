@@ -186,7 +186,7 @@ func (q *nativeTargetInfoQuerier) NativeSeriesResources(ctx context.Context, hin
 	if err != nil {
 		return querierapi.NativeSeriesResources{}, false, err
 	}
-	res, release, err := q.distributor.NativeSeriesResources(ctx, [][]*labels.Matcher{matchers}, hints.Start, hints.End)
+	res, release, err := q.distributor.NativeSeriesResources(ctx, [][]*labels.Matcher{matchers}, hints.Start, hints.End, false)
 	fallback := func(reason string) (querierapi.NativeSeriesResources, bool, error) {
 		q.metrics.fallbacks.WithLabelValues(reason).Inc()
 		stats.FromContext(ctx).AddNativeTargetInfoFallbacks(1)

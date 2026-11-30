@@ -33,8 +33,11 @@ const (
 type NativeMetadataDistributor interface {
 	NativeMetricMetadata(ctx context.Context, matcherSets [][]*labels.Matcher, limit int) (distributor.NativeMetricMetadataResult, error)
 	NativeResources(ctx context.Context, matcherSets [][]*labels.Matcher, start, end int64, limit int, groupByTarget bool) (distributor.NativeResourcesResult, error)
-	NativeSeriesResources(ctx context.Context, matcherSets [][]*labels.Matcher, start, end int64) (distributor.NativeResourcesResult, func(), error)
+	NativeSeriesResources(ctx context.Context, matcherSets [][]*labels.Matcher, start, end int64, byReference bool) (distributor.NativeResourcesResult, func(), error)
 }
+
+// The queriers find the distributor's lookups by asserting this interface at runtime, so a change to either is caught here.
+var _ NativeMetadataDistributor = (*distributor.Distributor)(nil)
 
 type nativeLookupResponse[R any] struct {
 	Results []R `json:"results"`
