@@ -726,7 +726,26 @@ func (i *Ingester) generateHeadStatisticsForAllUsers(context.Context) error {
 }
 
 func shouldRefreshHeadStatistics(currentSeries, previousSeries, minSeries, minSeriesChange uint64, ratio float64) bool {
-	return false
+	if currentSeries == previousSeries {
+		return false
+	}
+	// Ignore small changes, for example a head series count that moves back and forth around the minimum.
+	if max(currentSeries, previousSeries)-min(currentSeries, previousSeries) < minSeriesChange {
+		return false
+	}
+	// Crossing the minimum switches the head between the no-op planner and the cost-based planner.
+	if (currentSeries >= minSeries) != (previousSeries >= minSeries) {
+		return true
+	}
+	// Below the minimum, the planner factory uses the no-op planner, so new statistics would change nothing.
+	if currentSeries < minSeries {
+		return false
+	}
+	// Divide by the smaller count, so that growth and shrinkage by the same factor are treated the same.
+	if currentSeries > previousSeries {
+		return float64(currentSeries-previousSeries)/float64(previousSeries) >= ratio
+	}
+	return float64(previousSeries-currentSeries)/float64(currentSeries) >= ratio
 }
 
 func (i *Ingester) starting(ctx context.Context) (err error) {
