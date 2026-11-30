@@ -215,6 +215,7 @@
 * [BUGFIX] Ingester: Fix the partition reader logging an error and waiting for the full backoff when the Kafka client reports that a broker connection died. This error is now retried immediately, as intended. #17495
 * [BUGFIX] Mimirtool: Stop `mimirtool rules get` from printing the API request path to stdout before the rule group, which made the output invalid YAML. #17440
 * [BUGFIX] Distributor: Preserve rule outputs with HA labels when the ruler writes through a remote distributor. For outputs whose replica label was previously removed, instant queries can see both series identities during the upgrade and the query lookback window that follows. #17552
+* [BUGFIX] Ingester, block-builder: Fix per-tenant TSDBs reloading blocks and m-mapping head chunks every second instead of every minute, which increased CPU usage since Mimir 3.1.0. #17555
 
 ### Mixin
 
