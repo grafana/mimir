@@ -4,6 +4,7 @@ package grpctee
 
 import (
 	"context"
+	"net"
 	"net/http"
 
 	"github.com/grafana/dskit/grpcutil"
@@ -24,7 +25,7 @@ func NewTeeServer(tee *Tee) *TeeServer {
 	return &TeeServer{tee: tee}
 }
 
-// Init is a simplified version of Mimir modules initServer
+// Init is a simplified version of Mimir modules initServer.
 func (t *TeeServer) Init(cfg Config) (services.Service, error) {
 	var err error
 
@@ -62,4 +63,9 @@ func (t *TeeServer) Init(cfg Config) (services.Service, error) {
 	grpc_health_v1.RegisterHealthServer(t.srv.GRPC, grpcutil.NewHealthCheckFrom(isRunning))
 
 	return s, nil
+}
+
+// GRPCListenAddr returns the address of the gRPC listener. Call it after Init.
+func (t *TeeServer) GRPCListenAddr() net.Addr {
+	return t.srv.GRPCListenAddr()
 }
