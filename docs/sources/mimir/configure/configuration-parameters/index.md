@@ -4868,9 +4868,9 @@ The `limits` block configures default and per-tenant limits imposed by component
 # CLI flag: -ingester.early-head-compaction-min-estimated-series-reduction-percentage
 [early_head_compaction_min_estimated_series_reduction_percentage: <int> | default = 15]
 
-# (experimental) Enable ingestion of native histogram samples. If false, native
-# histogram samples are ignored without an error. To query native histograms
-# with query-sharding enabled make sure to set
+# Enable ingestion of native histogram samples. If false, native histogram
+# samples are ignored without an error. To query native histograms with
+# query-sharding enabled make sure to set
 # -query-frontend.query-result-response-format to 'protobuf'.
 # CLI flag: -ingester.native-histograms-ingestion-enabled
 [native_histograms_ingestion_enabled: <boolean> | default = true]
