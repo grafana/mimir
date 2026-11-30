@@ -6273,6 +6273,9 @@ type prepConfig struct {
 	searchLabelNamesHook func(ingesterIdx int, req *client.SearchLabelNamesRequest) []*client.SearchResultBatch
 	// searchLabelValuesHook is the analogous hook for SearchLabelValues.
 	searchLabelValuesHook func(ingesterIdx int, req *client.SearchLabelValuesRequest) []*client.SearchResultBatch
+	// searchMetricsMetadataHook is the analogous hook for SearchMetricsMetadata.
+	// A non-nil error is returned by Recv after the batches, in place of io.EOF.
+	searchMetricsMetadataHook func(ingesterIdx int, req *client.SearchMetricsMetadataRequest) ([]*client.SearchResultBatch, error)
 
 	replicationFactor                  int
 	enableTracker                      bool
@@ -6450,6 +6453,13 @@ func prepareIngesterZone(t testing.TB, zone string, state ingesterZoneState, cfg
 			ingesterIdx := i
 			hook := cfg.searchLabelValuesHook
 			ingester.searchLabelValuesHook = func(req *client.SearchLabelValuesRequest) []*client.SearchResultBatch {
+				return hook(ingesterIdx, req)
+			}
+		}
+		if cfg.searchMetricsMetadataHook != nil {
+			ingesterIdx := i
+			hook := cfg.searchMetricsMetadataHook
+			ingester.searchMetricsMetadataHook = func(req *client.SearchMetricsMetadataRequest) ([]*client.SearchResultBatch, error) {
 				return hook(ingesterIdx, req)
 			}
 		}
@@ -7127,6 +7137,8 @@ type mockIngester struct {
 	searchLabelNamesHook func(req *client.SearchLabelNamesRequest) []*client.SearchResultBatch
 	// searchLabelValuesHook is the analogous hook for SearchLabelValues.
 	searchLabelValuesHook func(req *client.SearchLabelValuesRequest) []*client.SearchResultBatch
+	// searchMetricsMetadataHook is the analogous hook for SearchMetricsMetadata.
+	searchMetricsMetadataHook func(req *client.SearchMetricsMetadataRequest) ([]*client.SearchResultBatch, error)
 }
 
 func (i *mockIngester) registerBeforePushHook(fn func(ctx context.Context, req *mimirpb.WriteRequest) (*mimirpb.WriteResponse, error, bool)) {
@@ -7839,13 +7851,39 @@ func (i *mockIngester) SearchLabelValues(ctx context.Context, req *client.Search
 	return &mockSearchStream{batches: batches}, nil
 }
 
-// mockSearchStream satisfies both Ingester_SearchLabelNamesClient and
-// Ingester_SearchLabelValuesClient — both share the same Recv signature
-// and embed grpc.ClientStream.
+func (i *mockIngester) SearchMetricsMetadata(ctx context.Context, req *client.SearchMetricsMetadataRequest, _ ...grpc.CallOption) (client.Ingester_SearchMetricsMetadataClient, error) {
+	i.trackCall("SearchMetricsMetadata", ctx, req)
+
+	if err := i.enforceReadConsistency(ctx); err != nil {
+		return nil, err
+	}
+
+	i.Lock()
+	defer i.Unlock()
+
+	if !i.happy {
+		return nil, errFail
+	}
+
+	var (
+		batches []*client.SearchResultBatch
+		err     error
+	)
+	if i.searchMetricsMetadataHook != nil {
+		batches, err = i.searchMetricsMetadataHook(req)
+	}
+	return &mockSearchStream{batches: batches, err: err}, nil
+}
+
+// mockSearchStream satisfies Ingester_SearchLabelNamesClient,
+// Ingester_SearchLabelValuesClient and Ingester_SearchMetricsMetadataClient,
+// which share the same Recv signature and embed grpc.ClientStream.
 type mockSearchStream struct {
 	grpc.ClientStream
 	batches []*client.SearchResultBatch
 	i       int
+	// err is returned after the batches in place of io.EOF.
+	err error
 }
 
 func (*mockSearchStream) CloseSend() error {
@@ -7854,6 +7892,9 @@ func (*mockSearchStream) CloseSend() error {
 
 func (s *mockSearchStream) Recv() (*client.SearchResultBatch, error) {
 	if s.i >= len(s.batches) {
+		if s.err != nil {
+			return nil, s.err
+		}
 		return nil, io.EOF
 	}
 	batch := s.batches[s.i]
