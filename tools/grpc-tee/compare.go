@@ -11,9 +11,9 @@ import (
 // It logs when the two frames of a pair differ in length, or when one side has no frame.
 func comparePair(logger log.Logger, fullMethod string, pair ResponseFramePair) {
 	switch {
-	case pair.primary == nil:
+	case !pair.hasPrimary:
 		level.Warn(logger).Log("msg", "secondary frame has no primary frame", "method", fullMethod, "secondary_bytes", len(pair.secondary))
-	case pair.secondary == nil:
+	case !pair.hasSecondary:
 		level.Warn(logger).Log("msg", "primary frame has no secondary frame", "method", fullMethod, "primary_bytes", len(pair.primary))
 	case len(pair.primary) != len(pair.secondary):
 		level.Warn(logger).Log("msg", "frame length mismatch", "method", fullMethod, "primary_bytes", len(pair.primary), "secondary_bytes", len(pair.secondary))

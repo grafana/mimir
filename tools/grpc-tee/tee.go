@@ -4,15 +4,11 @@ package grpctee
 
 import (
 	"context"
-	"errors"
-	"io"
-	"slices"
 	"sync"
 	"time"
 
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
-	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -60,12 +56,12 @@ func (t *Tee) Stop() {
 	t.wg.Wait()
 }
 
-// Handle forwards the inbound call to the primary backend and returns the primary response.
+// Handle forwards the inbound stream to the primary backend and returns the primary response.
 // It copies the request frames to the secondary backend.
 // It pushes the response frames of both backends into one ResponseCollector.
-// The secondary backend can neither delay nor cancel the primary call.
-// The primary call does not cancel the secondary call.
-// Handle returns when the primary call is finished. The secondary call can finish later.
+// The secondary stream can neither delay nor cancel the primary stream.
+// Handle returns when the response side of the primary stream ends. The secondary stream can end later.
+// See Tee for the meaning of the terms.
 func (t *Tee) Handle(_ any, serverStream grpc.ServerStream) error {
 	fullMethod, ok := grpc.MethodFromServerStream(serverStream)
 	if !ok {
@@ -76,208 +72,156 @@ func (t *Tee) Handle(_ any, serverStream grpc.ServerStream) error {
 	}
 	logger := log.With(t.logger, "method", fullMethod)
 
-	primaryStream, primaryCancel, err := openPrimaryBackendStream(
+	primaryStream, _, err := openPrimaryBackendStream(
 		serverStream, fullMethod, nil, t.primaryBackend,
 	)
 	if err != nil {
-		// The error of NewStream is a gRPC status error, so the client gets the same code.
+		// The error from NewStream is a gRPC status error, so the client gets the same code.
 		return err
 	}
-	defer primaryCancel(callFinishedError{})
 
-	secondary := &xsecondaryCall{cancel: func(error) {}}
-	secondaryStream, secondaryCancel, err := openSecondaryBackendStream(
+	secondaryStream, _, err := openSecondaryBackendStream(
 		serverStream, fullMethod, nil, t.secondaryBackend,
 	)
 	if err != nil {
 		// The secondary backend never fails the inbound call.
 		msg := "failed to open secondary backend stream; continue with primary backend only"
 		level.Warn(logger).Log("msg", msg, "err", err)
-		//} else {
-		//	secondary = &secondaryCall{
-		//		stream: secondaryStream,
-		//		cancel: secondaryCancel,
-		//		queue:  make(chan Frame, max(t.cfg.SecondaryRequestBufferSize, 1)),
-		//	}
 	}
 
-	err = t.Tee(
-		serverStream, primaryStream, primaryCancel, secondaryStream, secondaryCancel,
-	)
+	return t.Tee(logger, fullMethod, serverStream, primaryStream, secondaryStream)
+}
 
-	// The collector context does not depend on the inbound call.
+// Tee runs one inbound stream through the collector, the primary stream, and the secondary stream.
+// The secondary stream is nil if the tee could not open it. Then the tee uses the primary stream only.
+// It returns the result of the primary stream when the response side of the primary stream ends.
+// The secondary stream, the collector, and the compare loop end later, and Tee.Stop waits for them.
+//
+// Terms:
+//   - The inbound stream runs between the client and the tee. Its Go value is serverStream.
+//   - The primary stream runs between the tee and the primary backend.
+//     The secondary stream does the same for the secondary backend.
+//   - Each stream has a request side and a response side.
+//     The request side carries the request frames toward the backend. The response side carries the frames back.
+//   - The request side of the inbound stream ends when the client calls CloseSend. RecvMsg then returns io.EOF.
+//   - The response side of the primary stream ends when RecvMsg on it returns io.EOF or an error.
+//     That error is the final status of the primary backend.
+//   - The inbound stream ends when Handle returns.
+//
+// There are 3 concurrent operations to be concerned with:
+// * The primary stream & its contexts
+// * The secondary stream & its contexts
+// * The collection & comparison.
+//
+// Rules which must be satisfied by the contexts, their cancel funcs, and the handling of context.Err:
+//  1. The primary stream must always be allowed to complete as long as the context of the inbound stream is not done.
+//  2. If the context of the inbound stream ends (client cancel or timeout), the tee cancels the secondary stream.
+//     (This may be revisited later).
+//  3. If the context of the inbound stream ends, the tee closes the primary side of the collection & comparison
+//     with an error.
+//  4. If the secondary stream is canceled, the tee closes only the secondary side of the collection & comparison
+//     with an error.
+//     i. The primary side of the collection & comparison continues if it is not already closed.
+//  5. If the primary stream ends without a cancel or timeout, the collection & comparison continues.
+//  6. If the response side of the primary stream ends before the request side of the inbound stream ends,
+//     the tee treats this as an error. It cancels the secondary stream.
+//
+// Plain english version:
+// If the primary stream ends successfully, the collection & comparison always gets a result,
+// whatever happens to the secondary stream.
+// Then the result records any secondary failure.
+// If the inbound stream is canceled or times out, the tee cancels the secondary stream.
+// Then the result records the primary failure
+// and a note that the tee canceled the secondary stream because of the primary failure.
+func (t *Tee) Tee(
+	logger log.Logger,
+	fullMethod string,
+	serverStream grpc.ServerStream,
+	primaryStream grpc.ClientStream,
+	secondaryStream grpc.ClientStream,
+	// secondaryCancel context.CancelCauseFunc,
+) error {
+	// The collector context does not depend on the inbound stream.
 	// The collector must see every frame, also after the client canceled.
+	// Each side of the collector closes itself, so this context only releases resources at the end.
 	collector := NewResponseCollector()
 	collectCtx, stopCollect := context.WithCancel(context.Background())
 
-	t.wg.Add(2)
-	go func() {
-		defer t.wg.Done()
+	// Start response collector and add to Tee's waitgroup;
+	// it can outlive the actual gRPC call lifecycle response.
+	t.wg.Go(func() {
 		collector.RunCollect(collectCtx)
-	}()
-	compareDone := make(chan struct{})
-	go func() {
-		defer t.wg.Done()
-		defer close(compareDone)
-		for {
-			pair, ok := collector.PopSync()
-			if !ok {
-				return
-			}
-			t.compare(logger, fullMethod, pair)
-		}
-	}()
+	})
 
-	var secondaryWG sync.WaitGroup
-	if secondary.stream != nil {
-		secondaryWG.Add(2)
-		go func() {
-			defer secondaryWG.Done()
-			secondary.sendRequests(logger)
-		}()
-		go func() {
-			defer secondaryWG.Done()
-			secondary.receiveResponses(logger, collector)
-		}()
-	}
+	// TODO: start comparator (impl is TODO; TBD if it will be separate from collect lifecycle).
+
+	// Start the secondary call lifecycle to forward request frames and collect response frames.
+	var secondaryCall *SecondaryCall
+	secondaryCancel := func(_ error) {}
 	secondaryDone := make(chan struct{})
-	go func() {
-		secondaryWG.Wait()
-		close(secondaryDone)
-	}()
+	if secondaryStream != nil {
+		secondaryCall = NewSecondaryCall(secondaryStream, secondaryCancel, collector, t.cfg, logger)
+		secondaryCancel = func(cause error) { secondaryCall.CancelStream(cause) }
+		t.wg.Go(func() {
+			// SecondaryCall.Run only returns unexpected errors from the secondary gRPC send/recv.
+			// An error from the secondary backend must not affect the primary backend or inbound call.
+			err := secondaryCall.Run()
+			if err == nil {
+				err = secondaryCall.CancelCause()
+			}
+			collector.CloseSecondary(err)
+			close(secondaryDone)
+		})
+	} else {
+		collector.CloseSecondary(ErrSecondaryNotOpened)
+	}
 
-	// The pump ends when the inbound call ends. Handle does not wait for it.
-	go t.pumpRequests(logger, fullMethod, serverStream, primaryStream, secondary)
+	// Start the request forwarding with channel to report completion with the error if any.
+	forwardRequestsErr := make(chan error, 1)
+	t.wg.Go(func() {
+		err := t.forwardRequests(serverStream, primaryStream, secondaryCall)
+		if err != nil {
+			level.Debug(logger).Log("msg", "the forward requests loop ended with an error", "err", err)
+		}
+		forwardRequestsErr <- err
+	})
 
-	err = forwardPrimaryResponses(serverStream, primaryStream, collector)
+	// TODO look at forwardPrimaryResponses lifecycle & errors
+	err := forwardPrimaryResponses(serverStream, primaryStream, collector, logger)
 
-	// The primary call is finished, so nothing pushes primary frames anymore.
-	// Give the secondary call a limited time to finish, then stop the collector.
-	t.wg.Add(1)
-	go func() {
-		defer t.wg.Done()
+	// Handle has not returned yet, so gRPC has not ended the context of the inbound stream for a normal end.
+	// If this context is done and the primary stream failed, the client canceled or the stream timed out.
+	if err != nil && serverStream.Context().Err() != nil {
+		secondaryCancel(InboundCallCanceledErr{cause: err})
+	}
+	// The response side of the primary stream ended, so nothing pushes primary frames anymore.
+	collector.ClosePrimary(err)
+
+	// TODO wait on the error channels created for the lifecycles above.
+	// Give the secondary stream a limited time to end.
+	t.wg.Go(func() {
+		defer stopCollect()
 
 		timer := time.NewTimer(t.cfg.SecondaryDrainTimeout)
 		defer timer.Stop()
 		select {
 		case <-secondaryDone:
 		case <-timer.C:
-			level.Warn(logger).Log("msg", "the secondary call did not finish in time, canceling it", "timeout", t.cfg.SecondaryDrainTimeout)
-			secondary.cancel(secondaryDrainTimeoutError{timeout: t.cfg.SecondaryDrainTimeout})
+			level.Warn(logger).Log("msg", "the secondary stream did not end in time, canceling it", "timeout", t.cfg.SecondaryDrainTimeout)
+			secondaryCancel(SecondaryDrainTimeoutErr{timeout: t.cfg.SecondaryDrainTimeout})
 		case <-t.stopCtx.Done():
-			secondary.cancel(teeStoppedError{})
+			secondaryCancel(teeStoppedError{})
 		}
-		// Both secondary goroutines return after the cancel.
+		// Both secondary loops return after the cancel.
 		<-secondaryDone
-		// This releases the context of the secondary call. It has no effect on a canceled call.
-		secondary.cancel(callFinishedError{})
+		// This releases the context of the secondary stream. It has no effect on a canceled stream.
+		secondaryCancel(nil)
 
-		// Both receivers are done, so nothing pushes frames anymore.
-		stopCollect()
-		<-compareDone
-	}()
+		// Both sides of the collector are closed, so the compare loop ends after the last pair.
+		//<-compareDone
+	})
 
 	return err
-}
-
-func (t *Tee) Tee(
-	serverStream grpc.ServerStream,
-	primaryStream grpc.ClientStream,
-	primaryCancel context.CancelCauseFunc,
-	secondaryStream grpc.ClientStream,
-	secondaryCancel context.CancelCauseFunc,
-) error {
-	// Start one context to handle the full lifecycle of teeing a call,
-	// independent of the client or server gRPC stream contexts.
-	// callTeeCancel
-	callTeeCtx, _ := context.WithCancelCause(context.Background())
-
-	// The zero-value errgroup does not stop when one of the goroutines errors.
-	// The individual goroutine runs are handled with their cancel and close logic.
-	callTeeGrp := errgroup.Group{}
-
-	resCollector := NewResponseCollector()
-	// Run response collector with the callTeeCtx independent of gRPC stream contexts.
-	callTeeGrp.Go(func() error {
-		resCollector.RunCollect(callTeeCtx)
-		return nil
-	})
-
-	// Start secondary call loop to forward pushed request frames to secondary backend
-	// and forward response frames from the secondary backend to the collector.
-	secondaryCall := NewSecondaryCall(
-		secondaryStream, secondaryCancel, resCollector, t.cfg,
-	)
-	// This run only stops early if secondary context is canceled or times out.
-	callTeeGrp.Go(func() error {
-		// TODO capture and log error;
-		// the errgroup Wait only returns the first error encountered
-		// we do not want issues with the secondary to hide errors with primary.
-		_ = secondaryCall.Run()
-		return nil
-	})
-
-	// Read request frames from the inbound call in parallel with the response loops.
-	callTeeGrp.Go(func() error {
-		return forwardRequests(serverStream, primaryStream, secondaryCall)
-	})
-
-	return nil
-}
-
-// forwardRequests reads request frames from the inbound call
-// and tees them to the primary stream and to the secondary call.
-// It returns nil after the last request frame, or the error of the inbound call.
-// It is safe to run in its own goroutine.
-func forwardRequests(
-	serverStream grpc.ServerStream,
-	primaryStream grpc.ClientStream,
-	secondaryCall *SecondaryCall,
-) error {
-	// Nothing pushes request frames after this function returns.
-	// Signal SecondaryCall to CloseSend on the gRPC stream
-	// after forwarding all enqueued request frames.
-	defer secondaryCall.FinishAndCloseSend()
-
-	secondaryOK := true
-	for {
-		var frame Frame // Allocate fresh on each loop for now to minimize memory management.
-		if err := serverStream.RecvMsg(&frame); err != nil {
-			if errors.Is(err, io.EOF) {
-				// The inbound call sent its last request frame.
-				// The primary stream is a client stream, so it needs an explicit CloseSend.
-				if err := primaryStream.CloseSend(); err != nil {
-					return PrimaryBackendSendErr{cause: err}
-				}
-				return nil // Done
-			}
-			// Inbound call failed; cancel the secondary call loop.
-			recvErr := InboundCallRecvErr{cause: err}
-			secondaryCall.CancelStream(recvErr)
-			return recvErr
-		}
-
-		// Request frame modification is not supported at this point,
-		// so the primary and the secondary could share one frame.
-		// Copy the frame for the secondary anyway so it never shares memory with the primary stream.
-		secondaryFrame := slices.Clone(frame)
-
-		if err := primaryStream.SendMsg(&frame); err != nil {
-			// Outbound send to primary failed; cancel the secondary call loop.
-			secondaryCall.CancelStream(PrimaryBackendSendErr{cause: err})
-		}
-
-		// PushReqFrame does not block - it only enqueues the frame to an internal buffer.
-		// It only fails if the secondary backend could not keep with reading request frames
-		// and the SecondaryCall's request frame buffer filled up.
-		// In that case, cancel the secondary call and continue on only with the primary.
-		if secondaryOK {
-			if err := secondaryCall.PushReqFrame(&secondaryFrame); err != nil {
-				secondaryOK = false
-				secondaryCall.CancelStream(err)
-			}
-		}
-	}
 }
 
 var backendClientStreamDesc = &grpc.StreamDesc{
@@ -366,5 +310,5 @@ func openBackendStream(
 	fullMethod string,
 ) (grpc.ClientStream, error) {
 	// The backend streams must use the frame codec, so SendMsg and RecvMsg handle *Frame as raw bytes.
-	return conn.NewStream(ctx, backendClientStreamDesc, fullMethod, grpc.ForceCodec(FrameCodec{}))
+	return conn.NewStream(ctx, backendClientStreamDesc, fullMethod, grpc.ForceCodecV2(FrameCodec{}))
 }

@@ -8,7 +8,27 @@ import (
 	"time"
 )
 
-// InboundCallRecvErr marks that the server stream failed to receive a request frame from the inbound caller.
+// InboundCallCanceledErr marks that the server stream was canceled or timed out.
+type InboundCallCanceledErr struct {
+	cause error
+}
+
+func (e InboundCallCanceledErr) Error() string {
+	return fmt.Sprintf("inbound call was canceled or timed out: %v", e.cause)
+}
+
+func (e InboundCallCanceledErr) Unwrap() error { return e.cause }
+
+// Is matches any InboundCallCanceledErr, regardless of `cause` value.
+// Allows callers to use errors.Is on any InboundCallCanceledErr value.
+func (InboundCallCanceledErr) Is(target error) bool {
+	var e InboundCallCanceledErr
+	ok := errors.As(target, &e)
+	return ok
+}
+
+// InboundCallRecvErr marks that the receive side of the server stream failed
+// to receive a request frame from the inbound caller, with a non-EOF error.
 type InboundCallRecvErr struct {
 	cause error
 }
@@ -27,7 +47,7 @@ func (InboundCallRecvErr) Is(target error) bool {
 	return ok
 }
 
-// PrimaryBackendSendErr marks a failure to send a request frame to the primary backend.
+// PrimaryBackendSendErr marks that the gRPC tee failed to send a request frame to the primary backend.
 type PrimaryBackendSendErr struct {
 	cause error
 }
@@ -38,7 +58,7 @@ func (e PrimaryBackendSendErr) Error() string {
 
 func (e PrimaryBackendSendErr) Unwrap() error { return e.cause }
 
-// SecondaryBackendSendErr marks a secondary call which failed to send a request frame to the backend.
+// SecondaryBackendSendErr marks that the gRPC tee failed to send a request frame to the secondary backend.
 type SecondaryBackendSendErr struct {
 	cause error
 }
@@ -49,7 +69,7 @@ func (e SecondaryBackendSendErr) Error() string {
 
 func (e SecondaryBackendSendErr) Unwrap() error { return e.cause }
 
-// SecondaryBackendRecvErr marks a failure to send a request frame to the secondary backend.
+// SecondaryBackendRecvErr marks that the gRPC tee failed to receive a response frame from the secondary backend.
 type SecondaryBackendRecvErr struct {
 	cause error
 }
@@ -60,7 +80,7 @@ func (e SecondaryBackendRecvErr) Error() string {
 
 func (e SecondaryBackendRecvErr) Unwrap() error { return e.cause }
 
-// SecondaryReqBufferFullErr marks a failure by the secondary backend to keep up with request frames.
+// SecondaryReqBufferFullErr marks that the secondary backend failed to keep up with receiving request frames.
 type SecondaryReqBufferFullErr struct {
 	queueCap int
 }
@@ -70,7 +90,7 @@ func (e SecondaryReqBufferFullErr) Error() string {
 }
 
 // Is matches any SecondaryReqBufferFullErr, regardless of `timeout` value.
-// Allow callers to use errors.Is on any SecondaryReqBufferFullErr value.
+// Allows callers to use errors.Is on any SecondaryReqBufferFullErr value.
 func (SecondaryReqBufferFullErr) Is(target error) bool {
 	var e SecondaryReqBufferFullErr
 	ok := errors.As(target, &e)
@@ -86,3 +106,7 @@ type SecondaryDrainTimeoutErr struct {
 func (e SecondaryDrainTimeoutErr) Error() string {
 	return fmt.Sprintf("secondary call did not finish within %s after the primary call", e.timeout)
 }
+
+// ErrSecondaryNotOpened is the reason for the secondary side of the collector
+// when the tee could not open the secondary stream.
+var ErrSecondaryNotOpened = errors.New("secondary call was not opened")

@@ -7,43 +7,44 @@ import (
 	"google.golang.org/grpc/mem"
 )
 
-// Frame holds the raw bytes of one gRPC message.
-// The frame codec fills it without any decoding.
+// Frame holds the opaque raw bytes of one gRPC message.
+// FrameCodec copies received gRPC message bytes into a Frame without decoding.
 type Frame []byte
 
 // FrameCodec handles messages as raw bytes.
 type FrameCodec struct{}
 
+var _ encoding.CodecV2 = FrameCodec{}
+
 func (FrameCodec) Name() string { return "proto" }
-func (FrameCodec) Marshal(v any) ([]byte, error) {
+
+func (FrameCodec) Marshal(v any) (mem.BufferSlice, error) {
 	if f, ok := v.(*Frame); ok {
-		return *f, nil
+		// SliceBuffer does not take the frame from a pool, so the Free call of gRPC after the send has no effect.
+		return mem.BufferSlice{mem.SliceBuffer(*f)}, nil
 	}
-	data, err := encoding.GetCodecV2("proto").Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	defer data.Free()
-	return data.Materialize(), nil
+	return encoding.GetCodecV2("proto").Marshal(v)
 }
 
-func (FrameCodec) Unmarshal(data []byte, v any) error {
+// Unmarshal implements the V2 gRPC codec, so `data` refers to pooled gRPC buffers.
+// gRPC returns the `data` buffer to the pool after Unmarshal returns.
+// BufferSlice.Materialize copies the bytes into a new slice so a Frame never refers to a pooled buffer.
+// The Tee collects request and response frames for later comparison,
+// so the slice must remain valid beyond the request/response lifecycle.
+//
+// Note: use len() of the `v` Unmarshal target to test for empty frame if needed.
+// BufferSlice.Materialize returns nil byte slices for empty gRPC messages.
+// The gRPC wire format does not distinguish an empty message from a nil message.
+// Both nil and empty gRPC messages are encoded upon send as a zero-length message.
+// For a protobuf codec, empty messages decode as all default values for the protobuf type.
+// The FrameCodec's opaque Frame type is a byte slice and Go's default slice is nil
+// so this mirrors the "default value of the type" pattern.
+func (FrameCodec) Unmarshal(data mem.BufferSlice, v any) error {
 	if f, ok := v.(*Frame); ok {
-		// Unmarshal reuses the backing array of *f.
-		// A caller that keeps a frame must not reuse its Frame variable for the next message.
-		*f = append((*f)[:0], data...)
+		*f = data.Materialize()
 		return nil
 	}
-	return encoding.GetCodecV2("proto").Unmarshal(mem.BufferSlice{mem.SliceBuffer(data)}, v)
+	// Fallback: gRPC services which are not part of the Tee path such as the gRPC health checks
+	// have their own generated handlers which pass non-Frame message types as v.
+	return encoding.GetCodecV2("proto").Unmarshal(data, v)
 }
-
-// Alternate impl - use shared gRPC buffers and always copy out the data?
-//func (c *frameCodec) Unmarshal(data mem.BufferSlice, v any) error {
-//	f, ok := v.(*frame)
-//	if !ok {
-//		return c.parent.Unmarshal(data, v)
-//	}
-//	// Materialize copies the data, so the payload does not refer to a pooled gRPC buffer.
-//	f.payload = data.Materialize()
-//	return nil
-//}
