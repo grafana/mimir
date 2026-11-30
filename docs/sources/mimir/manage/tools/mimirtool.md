@@ -117,11 +117,14 @@ The following sections outline the commands that you can run against Grafana Mim
 The following commands interact with Grafana Mimir Alertmanager configuration and alert template files.
 
 {{< admonition type="note" >}}
-The Mimir Alertmanager exposes the configuration API based on the path that you set via the `-server.path-prefix` flag; it doesn't use the path of the `-http.alertmanager-http-prefix` flag.
-
-If you run Mimir with the default configuration, `-server.path-prefix`, where the default value is `/`, then only set the hostname for the `--address` flag of the `mimirtool` command; do not set a path-specific address.
-
-For example, `/` is correct, and `/alertmanager` is incorrect.
+The Mimir Alertmanager configuration API is available at the base URL determined by
+`-server.path-prefix` and also under `-http.alertmanager-http-prefix` (default
+`/alertmanager`) when `-alertmanager.enable-api` is enabled. With the default
+`-server.path-prefix=/`, either the Mimir hostname or the hostname followed by
+`/alertmanager` can be used for `--address`, provided the proxy forwards the
+path to Mimir without rewriting it. An external Prometheus Alertmanager does
+not provide this configuration API. The `alertmanager get` command retrieves
+configuration, not a list of live alerts; use Alertmanager's v2 API for those.
 {{< /admonition >}}
 
 #### Get Alertmanager configuration
