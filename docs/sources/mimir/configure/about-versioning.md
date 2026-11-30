@@ -352,7 +352,7 @@ The following features are currently experimental:
   - `-memberlist.cas-retry-min-backoff`
   - `-memberlist.cas-retry-max-backoff`
 - Derived partition tokens in the ingester partition ring
-  - `-ingester.partition-ring.create-partitions-with-derived-tokens`
+  - `-ingester.partition-ring.use-derived-tokens`
   - `-ingester.partition-ring.max-derived-token-partitions`
 - Template of the ingester links on the ingester ring status page
   - `-ingester.ring.status-page-ingester-link-template`
