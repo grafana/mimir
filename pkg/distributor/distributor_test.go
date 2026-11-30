@@ -12,6 +12,8 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -1011,6 +1013,82 @@ func TestDistributor_PushHAInstances(t *testing.T) {
 
 			if tc.expectedError != nil {
 				checkGRPCError(t, tc.expectedError, tc.expectedDetails, err)
+			}
+		})
+	}
+}
+
+func TestDistributor_Push_RulerHADedupe(t *testing.T) {
+	const tenantID = "test"
+	const cluster = "cluster"
+	const electedReplica = "replica-b"
+	const previousReplica = "replica-a"
+
+	for _, tc := range []struct {
+		name            string
+		perSampleDedupe bool
+	}{
+		{name: "per-request deduplication"},
+		{name: "per-sample deduplication", perSampleDedupe: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limits := prepareDefaultLimits()
+			limits.AcceptHASamples = true
+			limits.HATrackerPerSampleDedupe = tc.perSampleDedupe
+			distributors, ingesters, _, _ := prepare(t, prepConfig{
+				numIngesters:      1,
+				happyIngesters:    1,
+				numDistributors:   1,
+				limits:            limits,
+				enableTracker:     true,
+				replicationFactor: 1,
+			})
+			d := distributors[0]
+			ctx := user.InjectOrgID(t.Context(), tenantID)
+
+			// Establish the election state after failover. The rule can still return
+			// a series with the previous replica's label alongside the current one.
+			now := time.Now()
+			require.NoError(t, d.HATracker.checkReplica(ctx, tenantID, cluster, electedReplica, now, now))
+
+			previousLabels := labelSetGenWithReplicaAndCluster(previousReplica, cluster)(0)
+			electedLabels := labelSetGenWithReplicaAndCluster(electedReplica, cluster)(0)
+			ruleLabels := [][]mimirpb.LabelAdapter{previousLabels, electedLabels}
+			sample := mimirpb.Sample{Value: 1, TimestampMs: now.UnixMilli()}
+			ruleWrite := mimirpb.ToWriteRequest(ruleLabels, []mimirpb.Sample{sample, sample}, nil, nil, mimirpb.RULE)
+
+			rulerCtx := metadata.NewIncomingContext(ctx, metadata.Pairs("client-id", "ruler"))
+			_, err := d.Push(rulerCtx, ruleWrite)
+			require.NoError(t, err)
+
+			replicaMismatch := newReplicasDidNotMatchError(previousReplica, electedReplica).Error()
+
+			// A non-rule gRPC write must deduplicate even when it carries the ruler marker.
+			apiWrite := mimirpb.ToWriteRequest(ruleLabels[:1], []mimirpb.Sample{sample}, nil, nil, mimirpb.API)
+			_, err = d.Push(rulerCtx, apiWrite)
+			checkGRPCError(t, status.New(codes.AlreadyExists, replicaMismatch), &mimirpb.ErrorDetails{Cause: mimirpb.ERROR_CAUSE_REPLICAS_DID_NOT_MATCH}, err)
+
+			// The HTTP path must still deduplicate even when the request carries a
+			// rule source in its body and a client ID in its headers.
+			remoteWrite := mimirpb.ToWriteRequest(ruleLabels[:1], []mimirpb.Sample{sample}, nil, nil, mimirpb.RULE)
+			defer mimirpb.ReuseSlice(remoteWrite.Timeseries)
+			body, err := remoteWrite.Marshal()
+			require.NoError(t, err)
+			httpReq := createRequest(t, body).WithContext(ctx)
+			httpReq.Header.Set("client-id", "ruler")
+			response := httptest.NewRecorder()
+			handler := Handler(100000, nil, nil, false, false, d.limits, RetryConfig{}, d.PushWithMiddlewares, nil, log.NewNopLogger())
+			handler.ServeHTTP(response, httpReq)
+			require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
+			require.Contains(t, response.Body.String(), replicaMismatch)
+
+			series := ingesters[0].series()
+			require.Len(t, series, 2)
+			for _, seriesLabels := range ruleLabels {
+				stored, ok := series[mimirpb.ShardByAllLabelAdapters(tenantID, seriesLabels)]
+				require.True(t, ok, "rule labels missing from stored series: %v", seriesLabels)
+				require.Equal(t, seriesLabels, stored.Labels)
+				require.Equal(t, []mimirpb.Sample{sample}, stored.Samples)
 			}
 		})
 	}
