@@ -24,6 +24,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
@@ -70,7 +71,7 @@ func (s *testIngester) Push(context.Context, *mimirpb.WriteRequest) (*mimirpb.Wr
 	return &mimirpb.WriteResponse{}, nil
 }
 
-func testConnection(t *testing.T, srv *grpc.Server) *grpc.ClientConn {
+func testConnection(t testing.TB, srv *grpc.Server) *grpc.ClientConn {
 	t.Helper()
 	lis := bufconn.Listen(1 << 20)
 	done := make(chan error, 1)
@@ -82,7 +83,7 @@ func testConnection(t *testing.T, srv *grpc.Server) *grpc.ClientConn {
 	return conn
 }
 
-func testBackend(t *testing.T, backend *testIngester) *grpc.ClientConn {
+func testBackend(t testing.TB, backend *testIngester) *grpc.ClientConn {
 	t.Helper()
 	srv := grpc.NewServer()
 	client.RegisterIngesterServer(srv, backend)
@@ -94,7 +95,7 @@ func testProxy(t *testing.T, primary, shadow *testIngester, cfg Config) (*Proxy,
 	return testProxyWithLogger(t, primary, shadow, cfg, log.NewNopLogger())
 }
 
-func testProxyWithLogger(t *testing.T, primary, shadow *testIngester, cfg Config, logger log.Logger, otherShadows ...*testIngester) (*Proxy, client.IngesterClient) {
+func testProxyWithLogger(t testing.TB, primary, shadow *testIngester, cfg Config, logger log.Logger, otherShadows ...*testIngester) (*Proxy, client.IngesterClient) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
@@ -105,7 +106,7 @@ func testProxyWithLogger(t *testing.T, primary, shadow *testIngester, cfg Config
 	p, err := New(ctx, cfg, testBackend(t, primary), shadows, prometheus.NewRegistry(), logger)
 	require.NoError(t, err)
 	rpcLog := middleware.GRPCServerLog{Log: log.NewNopLogger(), DisableRequestSuccessLog: true}
-	srv := grpc.NewServer(grpc.ForceServerCodec(WireCodec{}), grpc.UnknownServiceHandler(p.Handler), grpc.StreamInterceptor(rpcLog.StreamServerInterceptor))
+	srv := grpc.NewServer(grpc.ForceServerCodecV2(WireCodec{}), grpc.UnknownServiceHandler(p.Handler), grpc.StreamInterceptor(rpcLog.StreamServerInterceptor))
 	return p, client.NewIngesterClient(testConnection(t, srv))
 }
 
@@ -410,15 +411,24 @@ func TestProxyLimitsAndWrites(t *testing.T) {
 func TestWireCodecTypedFallbackAndOwnership(t *testing.T) {
 	c := WireCodec{}
 	msg := &grpc_health_v1.HealthCheckResponse{Status: grpc_health_v1.HealthCheckResponse_SERVING}
-	data, err := c.Marshal(msg)
+	encoded, err := c.Marshal(msg)
 	require.NoError(t, err)
+	data := encoded.Materialize()
+	// gRPC hands Unmarshal messages split over several buffers.
+	split := mem.BufferSlice{mem.SliceBuffer(data[:1]), mem.SliceBuffer(data[1:])}
 	var decoded grpc_health_v1.HealthCheckResponse
-	require.NoError(t, c.Unmarshal(data, &decoded))
+	require.NoError(t, c.Unmarshal(split, &decoded))
 	require.Equal(t, msg.Status, decoded.Status)
-	var f frame
-	require.NoError(t, c.Unmarshal(data, &f))
+	f := frame("a longer previous frame")
+	require.NoError(t, c.Unmarshal(split, &f))
+	require.Equal(t, data, []byte(f))
 	data[0] = 0
 	require.NotEqual(t, data, []byte(f))
+	var d discard
+	require.NoError(t, c.Unmarshal(split, &d))
+	marshaled, err := c.Marshal(&f)
+	require.NoError(t, err)
+	require.Equal(t, []byte(f), marshaled.Materialize())
 }
 
 func TestProxyCallerCancellation(t *testing.T) {
@@ -723,7 +733,10 @@ func TestProxyQueryStreamMismatchRetries(t *testing.T) {
 			require.ErrorIs(t, err, io.EOF)
 			awaitOutcome(t, p, "QueryStream", tc.result)
 			if tc.result == "mismatch" {
-				require.Contains(t, logs.String(), "retries=2 persistent_missing_from_shadow=1 persistent_extra_in_shadow=0 persistent_different_values=0")
+				// The outcome is counted before it's logged.
+				require.Eventually(t, func() bool {
+					return strings.Contains(logs.String(), "retries=2 persistent_missing_from_shadow=1 persistent_extra_in_shadow=0 persistent_different_values=0")
+				}, 5*time.Second, time.Millisecond)
 				require.Contains(t, logs.String(), "difference=")
 			}
 		})
@@ -970,4 +983,48 @@ func TestProxySlowResponseLogsHaveTheRequestOfEveryRead(t *testing.T) {
 	require.Eventually(t, func() bool { return strings.Contains(logs.String(), "method=LabelNames slowest_backend=shadow") }, 5*time.Second, time.Millisecond, logs.String())
 	require.Contains(t, logs.String(), "tenant_id=tenant-1")
 	require.Contains(t, logs.String(), `limit`)
+}
+
+// Copies of a read are most of what a tee receives: at -amplification=4 with two shadows, 9 of 12 responses.
+func BenchmarkProxyAmplifiedQueryStream(b *testing.B) {
+	times := make([]int64, 120)
+	for i := range times {
+		times[i] = int64(i) * 15_000
+	}
+	frames := streamFrames(b, floatChunk(b, times, make([]float64, len(times))))
+	backend := func() *testIngester {
+		return &testIngester{query: func(_ *client.QueryRequest, stream client.Ingester_QueryStreamServer) error {
+			for range 50 {
+				for _, f := range frames {
+					var msg client.QueryStreamResponse
+					if err := msg.Unmarshal(f); err != nil {
+						return err
+					}
+					if err := stream.Send(&msg); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}}
+	}
+	cfg := testConfig()
+	cfg.SampleRate = 0
+	cfg.Amplification = 4
+	cfg.ShadowAddresses = []string{"shadow", "shadow2"}
+	p, cli := testProxyWithLogger(b, backend(), backend(), cfg, log.NewNopLogger(), backend())
+	b.ReportAllocs()
+	for b.Loop() {
+		s, err := cli.QueryStream(b.Context(), &client.QueryRequest{StartTimestampMs: 0, EndTimestampMs: times[len(times)-1]})
+		require.NoError(b, err)
+		for err == nil {
+			_, err = s.Recv()
+		}
+		require.ErrorIs(b, err, io.EOF)
+	}
+	// Include the copies, which the caller doesn't wait for.
+	want := float64(3 * b.N)
+	require.Eventually(b, func() bool {
+		return testutil.ToFloat64(p.copies.WithLabelValues("QueryStream", "shadow2", "success")) >= want
+	}, time.Minute, time.Millisecond)
 }

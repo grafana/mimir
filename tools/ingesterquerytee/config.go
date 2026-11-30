@@ -30,6 +30,14 @@ type Config struct {
 	Amplification      float64
 	AmplificationDelay time.Duration
 
+	AdaptiveTargetCPU   float64
+	PrimaryMetricsURL   string
+	AdaptiveInterval    time.Duration
+	AdaptiveWindow      time.Duration
+	AdaptiveSamples     int
+	AdaptiveMaxRate     float64
+	AdaptiveMaxInFlight int
+
 	PodIndex       int
 	ShadowPodCount int
 
@@ -50,6 +58,13 @@ func (c *Config) RegisterFlags(f *flag.FlagSet) {
 	f.DurationVar(&c.MismatchRetryDelay, "mismatch-retry-delay", 70*time.Second, "How long to wait before each of -mismatch-retries.")
 	f.Float64Var(&c.Amplification, "amplification", 1, "How many times each read is sent to all ingesters, on average, to load them above the read traffic: 1 sends it once, and 2.5 adds one or two copies. Each copy goes to the primary and every shadow at the same time, so they all see the same load. Copies are timed but never compared, and the caller's response doesn't wait for them. A copy of a read hits what the ingesters cached from it, so copies load them less than as many other reads would.")
 	f.DurationVar(&c.AmplificationDelay, "amplification-delay", 0, "Copies of a read are sent after a random delay between 0 and this, so they spread over time instead of arriving with the read.")
+	f.Float64Var(&c.AdaptiveTargetCPU, "amplification-target-cpu", 0, "Instead of -amplification, replay reads sampled from the last -amplification-window to all backends at the rate that keeps the primary ingester's CPU at this many cores, read from -primary-metrics-url every -amplification-interval. Replays load the backends like -amplification's copies do. 0 disables.")
+	f.StringVar(&c.PrimaryMetricsURL, "primary-metrics-url", "", "URL of the primary ingester's metrics, whose process_cpu_seconds_total -amplification-target-cpu reads.")
+	f.DurationVar(&c.AdaptiveInterval, "amplification-interval", 15*time.Second, "How often -amplification-target-cpu reads the primary's CPU and adjusts the replay rate.")
+	f.DurationVar(&c.AdaptiveWindow, "amplification-window", 5*time.Minute, "How old the reads -amplification-target-cpu replays can be.")
+	f.IntVar(&c.AdaptiveSamples, "amplification-samples", 4096, "How many of the latest reads -amplification-target-cpu keeps to replay.")
+	f.Float64Var(&c.AdaptiveMaxRate, "amplification-max-rate", 5000, "The most reads a second -amplification-target-cpu replays.")
+	f.IntVar(&c.AdaptiveMaxInFlight, "amplification-max-in-flight", 512, "The most replays -amplification-target-cpu has in flight; it skips the others.")
 	f.DurationVar(&c.LogSlowResponseThreshold, "log-slow-response-threshold", 0, "The minimum difference in response time between the slower and the faster backend over which to log a mirrored read, compared or not, at most 10 a second. With -log-mismatched-queries, logs include the tenant and the request. 0 to disable.")
 	f.IntVar(&c.PodIndex, "pod-index", -1, "Index of the pod the tee runs in, such as a statefulset's pod index, for -shadow-pod-count.")
 	f.IntVar(&c.ShadowPodCount, "shadow-pod-count", 0, "Only the tees of pods whose -pod-index is below this mirror, amplify and compare reads, so a shadow can cover only the first partitions; the others pass reads to the primary alone. 0 means every pod.")
@@ -95,6 +110,20 @@ func (c Config) Validate() error {
 	}
 	if c.AmplificationDelay < 0 {
 		return fmt.Errorf("amplification-delay must be nonnegative")
+	}
+	if math.IsNaN(c.AdaptiveTargetCPU) || c.AdaptiveTargetCPU < 0 {
+		return fmt.Errorf("amplification-target-cpu must be nonnegative")
+	}
+	if c.AdaptiveTargetCPU > 0 {
+		if c.Amplification != 1 {
+			return fmt.Errorf("amplification-target-cpu replaces amplification, which must be 1")
+		}
+		if c.PrimaryMetricsURL == "" {
+			return fmt.Errorf("amplification-target-cpu requires primary-metrics-url")
+		}
+		if c.AdaptiveInterval <= 0 || c.AdaptiveWindow <= 0 || c.AdaptiveSamples <= 0 || c.AdaptiveMaxInFlight <= 0 || !(c.AdaptiveMaxRate >= 1) {
+			return fmt.Errorf("amplification-interval, -window, -samples and -max-in-flight must be positive, and amplification-max-rate at least 1")
+		}
 	}
 	return nil
 }

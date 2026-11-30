@@ -193,6 +193,17 @@ The delay and `-shadow-timeout` bound how many copies a tee holds at its read ra
 Copies are never compared, and the caller's response doesn't wait for them.
 A copy of a read hits what the ingesters cached when answering the read, so copies load them less than as many different reads would.
 
+### Hold the ingesters at a CPU target
+
+Instead of a fixed `-amplification`, set `-amplification-target-cpu` to the cores the primary ingester should use. The tee replays reads sampled from the last few minutes to all backends, at the rate that holds the primary's CPU at the target:
+
+- `-primary-metrics-url`: the primary ingester's metrics endpoint, whose `process_cpu_seconds_total` the tee reads. Required.
+- `-amplification-interval`: how often the tee reads the CPU and adjusts the replay rate; defaults to `15s`.
+- `-amplification-window`: how old replayed reads can be; defaults to `5m`. The tee keeps the latest `-amplification-samples` reads, `4096` by default.
+- `-amplification-max-rate` and `-amplification-max-in-flight`: the most replays a second, `5000` by default, and in flight, `512` by default.
+
+Each step moves the rate by the CPU's distance to the target, at most doubling or halving it. Like copies, replays go to the primary and every shadow at once and are never compared, so the shadows' CPU at the same load compares with the primary's. `-amplification` must be `1`.
+
 ## Shadow some pods only
 
 When the shadow covers only some partitions, such as a shadow statefulset with fewer replicas than the primary's, set `-pod-index` to the tee's pod index and `-shadow-pod-count` to the number of shadowed pods.
@@ -215,7 +226,9 @@ No comparison is reported as a match when either backend fails or a comparison l
 `ingester_query_tee_mirrored_requests_total{method,backend,result}` counts completed shadow attempts, including requests not compared.
 The result is `success` when the full response has been consumed, `unavailable` for availability errors or timeouts, and `shadow_error` for other failures.
 
-`ingester_query_tee_copies_total{method,backend,result}` counts the copies of `-amplification`, for each backend. The result is `success`, `unavailable`, or `error`.
+`ingester_query_tee_copies_total{method,backend,result}` counts the copies of `-amplification` and the replays of `-amplification-target-cpu`, for each backend. The result is `success`, `unavailable`, or `error`.
+
+`ingester_query_tee_adaptive_replay_rate` and `ingester_query_tee_adaptive_primary_cpu` show the replay rate and the primary's CPU it holds at the target. `ingester_query_tee_adaptive_replays_total{result}` counts replays `sent`, skipped with `no_sample` of the last window, or `dropped` at `-amplification-max-in-flight`.
 
 `ingester_query_tee_backend_duration_seconds{method,backend}` measures the time to consume each backend response. The `backend` label identifies the primary or a shadow, with a `_copy` suffix for amplified requests.
 QueryStream mismatch logs include primary/shadow series, label-pair and sample counts, missing/extra series and samples, and the number of differing sample values. Counts reflect normalized samples after the requested time range and recent-sample exclusion. Other RPCs report response item counts.

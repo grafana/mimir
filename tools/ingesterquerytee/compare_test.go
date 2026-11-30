@@ -17,14 +17,14 @@ import (
 	"github.com/grafana/mimir/pkg/mimirpb"
 )
 
-func wire(t *testing.T, msg proto.Message) frame {
+func wire(t testing.TB, msg proto.Message) frame {
 	t.Helper()
 	b, err := proto.Marshal(msg)
 	require.NoError(t, err)
 	return b
 }
 
-func floatChunk(t *testing.T, times []int64, values []float64) client.Chunk {
+func floatChunk(t testing.TB, times []int64, values []float64) client.Chunk {
 	t.Helper()
 	c := chunkenc.NewXORChunk()
 	a, err := c.Appender()
@@ -35,7 +35,7 @@ func floatChunk(t *testing.T, times []int64, values []float64) client.Chunk {
 	return client.Chunk{Encoding: 4, Data: c.Bytes(), StartTimestampMs: times[0], EndTimestampMs: times[len(times)-1]}
 }
 
-func streamFrames(t *testing.T, chunks ...client.Chunk) []frame {
+func streamFrames(t testing.TB, chunks ...client.Chunk) []frame {
 	t.Helper()
 	return []frame{
 		wire(t, &client.QueryStreamResponse{StreamingSeries: []client.QueryStreamSeries{{Labels: []mimirpb.LabelAdapter{{Name: "__name__", Value: "test"}}, ChunkCount: int64(len(chunks))}}, IsEndOfSeriesStream: true}),

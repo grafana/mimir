@@ -90,7 +90,7 @@ func run() error {
 	serverCfg.MetricsNamespace = "ingester_query_tee"
 	// Backend errors and RPC middleware fields can contain tenant data; the proxy emits safe comparison logs.
 	serverCfg.Log = log.NewNopLogger()
-	serverCfg.GRPCOptions = append(serverCfg.GRPCOptions, grpc.ForceServerCodec(ingesterquerytee.WireCodec{}), grpc.UnknownServiceHandler(proxy.Handler))
+	serverCfg.GRPCOptions = append(serverCfg.GRPCOptions, grpc.ForceServerCodecV2(ingesterquerytee.WireCodec{}), grpc.UnknownServiceHandler(proxy.Handler))
 	srv, err := server.New(serverCfg)
 	if err != nil {
 		return err

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,29 +33,35 @@ import (
 var errResponseLimit = errors.New("response exceeds comparison limit")
 
 // WireCodec keeps pass-through RPCs independent of protobuf API changes and avoids
-// retaining strings backed by the ingester client's pooled decode buffers.
+// retaining strings backed by the ingester client's pooled decode buffers. It's a CodecV2: as a Codec, gRPC first
+// copied every message out of its buffers, before Unmarshal copied it again.
 type WireCodec struct{}
 
 type frame []byte
 
+// discard receives a response nothing reads, without copying it out of gRPC's buffers.
+type discard struct{}
+
 func (WireCodec) Name() string { return "proto" }
-func (WireCodec) Marshal(v any) ([]byte, error) {
+func (WireCodec) Marshal(v any) (mem.BufferSlice, error) {
 	if f, ok := v.(*frame); ok {
-		return *f, nil
+		// Frames aren't modified once received, so gRPC can write from them without a copy.
+		return mem.BufferSlice{mem.SliceBuffer(*f)}, nil
 	}
-	data, err := encoding.GetCodecV2("proto").Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	defer data.Free()
-	return data.Materialize(), nil
+	return encoding.GetCodecV2("proto").Marshal(v)
 }
-func (WireCodec) Unmarshal(data []byte, v any) error {
-	if f, ok := v.(*frame); ok {
-		*f = append((*f)[:0], data...)
+func (WireCodec) Unmarshal(data mem.BufferSlice, v any) error {
+	switch f := v.(type) {
+	case *discard:
+		return nil
+	case *frame:
+		// gRPC reuses data's buffers once this returns.
+		n := data.Len()
+		*f = slices.Grow((*f)[:0], n)[:n]
+		data.CopyTo(*f)
 		return nil
 	}
-	return encoding.GetCodecV2("proto").Unmarshal(mem.BufferSlice{mem.SliceBuffer(data)}, v)
+	return encoding.GetCodecV2("proto").Unmarshal(data, v)
 }
 
 type response struct {
@@ -106,6 +113,7 @@ type Proxy struct {
 	diagnosticLogs *rate.Limiter
 	slowLogs       *rate.Limiter
 	hostname       string
+	adaptive       *adaptiveReplay
 }
 
 func New(ctx context.Context, cfg Config, primary grpc.ClientConnInterface, shadows []grpc.ClientConnInterface, reg prometheus.Registerer, logger log.Logger) (*Proxy, error) {
@@ -139,8 +147,14 @@ func New(ctx context.Context, cfg Config, primary grpc.ClientConnInterface, shad
 	p.duration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name: "ingester_query_tee_backend_duration_seconds", Help: "Time to consume each backend response: primary or shadow, with a _copy suffix for -amplification's copies.", Buckets: prometheus.DefBuckets,
 	}, []string{"method", "backend"})
+	collectors := []prometheus.Collector{p.comparisons, p.mirrored, p.copies, p.duration}
+	if cfg.AdaptiveTargetCPU > 0 && cfg.shadowed() {
+		var adaptiveCollectors []prometheus.Collector
+		p.adaptive, adaptiveCollectors = newAdaptiveReplay(p)
+		collectors = append(collectors, adaptiveCollectors...)
+	}
 	var registered []prometheus.Collector
-	for _, c := range []prometheus.Collector{p.comparisons, p.mirrored, p.copies, p.duration} {
+	for _, c := range collectors {
 		if err := reg.Register(c); err != nil {
 			for _, r := range registered {
 				reg.Unregister(r)
@@ -148,6 +162,9 @@ func New(ctx context.Context, cfg Config, primary grpc.ClientConnInterface, shad
 			return nil, err
 		}
 		registered = append(registered, c)
+	}
+	if p.adaptive != nil {
+		go p.adaptive.run(ctx)
 	}
 	return p, nil
 }
@@ -163,7 +180,7 @@ func incomingMetadata(ctx context.Context) metadata.MD {
 }
 
 func openStream(ctx context.Context, conn grpc.ClientConnInterface, method string, req *frame) (grpc.ClientStream, error) {
-	s, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, method, grpc.ForceCodec(WireCodec{}))
+	s, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, method, grpc.ForceCodecV2(WireCodec{}))
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +259,11 @@ func (p *Proxy) Handler(_ any, downstream grpc.ServerStream) (retErr error) {
 		for i, shadow := range p.shadows {
 			go p.mirror(shadow, i+1, fullMethod, method, req, md, captured, start, timing)
 		}
-		p.amplify(fullMethod, method, req, md)
+		if p.adaptive != nil {
+			p.adaptive.record(fullMethod, method, req, md)
+		} else {
+			p.amplify(fullMethod, method, req, md)
+		}
 	}
 	ctx, cancel := context.WithCancelCause(outgoingContext(downstream.Context()))
 	defer cancel(nil)
@@ -537,26 +558,33 @@ func (p *Proxy) amplify(fullMethod, method string, req frame, md metadata.MD) {
 		copies++
 	}
 	for range copies {
-		go p.sendCopy(fullMethod, method, req, md)
+		p.scheduleCopy(fullMethod, method, req, md)
 	}
 }
 
-// sendCopy sends a copy of the read to all backends at once, after a random delay up to -amplification-delay, and
-// drains their responses. The delay and the shadow timeout bound how many copies a tee holds, at its read rate.
-func (p *Proxy) sendCopy(fullMethod, method string, req frame, md metadata.MD) {
-	if p.cfg.AmplificationDelay > 0 {
-		fraction, _ := randomFraction()
-		select {
-		case <-time.After(time.Duration(fraction * float64(p.cfg.AmplificationDelay))):
-		case <-p.ctx.Done():
-			return
-		}
+// scheduleCopy sends a copy of the read after a random delay up to -amplification-delay. A timer holds it until then
+// rather than a sleeping goroutine: the GC scans every goroutine's stack, and a tee held its read rate times the delay
+// of them. The delay and the shadow timeout bound how many copies a tee holds, at its read rate.
+func (p *Proxy) scheduleCopy(fullMethod, method string, req frame, md metadata.MD) {
+	if p.cfg.AmplificationDelay <= 0 {
+		go p.sendCopy(fullMethod, method, req, md)
+		return
 	}
+	fraction, _ := randomFraction()
+	time.AfterFunc(time.Duration(fraction*float64(p.cfg.AmplificationDelay)), func() {
+		if p.ctx.Err() == nil {
+			p.sendCopy(fullMethod, method, req, md)
+		}
+	})
+}
+
+// sendCopy sends a copy of the read to all backends at once and drains their responses.
+func (p *Proxy) sendCopy(fullMethod, method string, req frame, md metadata.MD) {
 	var wg sync.WaitGroup
-	wg.Go(func() { p.drainCopy(p.primary, "primary", fullMethod, method, req, md) })
 	for _, backend := range p.shadows {
 		wg.Go(func() { p.drainCopy(backend.conn, backend.name, fullMethod, method, req, md) })
 	}
+	p.drainCopy(p.primary, "primary", fullMethod, method, req, md)
 	wg.Wait()
 }
 
@@ -568,10 +596,10 @@ func (p *Proxy) drainCopy(conn grpc.ClientConnInterface, backend, fullMethod, me
 	ctx = metadata.NewOutgoingContext(ctx, md)
 	upstream, err := openStream(ctx, conn, fullMethod, &req)
 	if err == nil {
-		// One buffer for every frame: nothing compares a copy's response.
-		var f frame
+		// Nothing compares a copy's response.
+		var d discard
 		for err == nil {
-			err = upstream.RecvMsg(&f)
+			err = upstream.RecvMsg(&d)
 		}
 	}
 	if errors.Is(err, io.EOF) {
