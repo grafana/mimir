@@ -6127,8 +6127,7 @@
           "fieldValue": null,
           "fieldDefaultValue": true,
           "fieldFlag": "ingester.native-histograms-ingestion-enabled",
-          "fieldType": "boolean",
-          "fieldCategory": "experimental"
+          "fieldType": "boolean"
         },
         {
           "kind": "field",
