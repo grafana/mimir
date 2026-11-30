@@ -10,12 +10,20 @@
     ingest_storage_ingester_autoscaling_min_replicas_per_zone: error 'you must set ingest_storage_ingester_autoscaling_min_replicas_per_zone in the _config in namespace %s' % $._config.namespace,
     ingest_storage_ingester_autoscaling_max_replicas_per_zone: error 'you must set ingest_storage_ingester_autoscaling_max_replicas_per_zone in the _config in namespace %s' % $._config.namespace,
 
+    // HPA tolerance for scaling up and down, as a fraction (for example 0.05 for 5%).
+    // When null, the tolerance is not set on the HPA and the cluster default applies (0.1 in Kubernetes).
+    // Configurable tolerance requires Kubernetes 1.35+ (or the HPAConfigurableTolerance feature gate on older versions).
+    ingest_storage_ingester_autoscaling_tolerance: null,
+
     // The target max of owned series across all ingesters.
-    // Our ideal max series per ingester is 2/3 of the instance limit, but we target 90% of that to account for scaling delays and the 10% HPA tolerance.
-    ingest_storage_ingester_autoscaling_max_owned_series_threshold: if $._config.ingester_instance_limits != null && std.objectHas($._config.ingester_instance_limits, 'max_series') then
-      0.9 * $._config.ingester_instance_limits.max_series * (2 / 3)
-    else
-      1800000,
+    // Our ideal max series per ingester is 2/3 of the instance limit, but we target (1 - HPA tolerance) of that,
+    // so that the HPA scales up before the ideal max is exceeded.
+    ingest_storage_ingester_autoscaling_max_owned_series_threshold:
+      local tolerance = if $._config.ingest_storage_ingester_autoscaling_tolerance != null then $._config.ingest_storage_ingester_autoscaling_tolerance else 0.1;
+      if $._config.ingester_instance_limits != null && std.objectHas($._config.ingester_instance_limits, 'max_series') then
+        (1 - tolerance) * $._config.ingester_instance_limits.max_series * (2 / 3)
+      else
+        (1 - tolerance) * 2000000,
 
     // How long to wait before terminating an ingester after it has been notified about the scale down.
     ingest_storage_ingester_downscale_delay: if 'querier.query-ingesters-within' in $.querier_args then
@@ -165,6 +173,12 @@
       triggers: std.mapWithIndex(function(ix, tr) formatTrigger(ix, tr, indexMetrics || std.length(triggers) > 1), triggers),
     };
 
+    // The HPA tolerance is a Kubernetes quantity: the CRD accepts an integer or a string, not a float.
+    // Use %g because std.toString(0.05) gives "0.050000000000000003".
+    local tolerance = if $._config.ingest_storage_ingester_autoscaling_tolerance == null then {} else {
+      tolerance: std.format('%g', $._config.ingest_storage_ingester_autoscaling_tolerance),
+    };
+
     self.newScaledObject(primaryZone, $._config.namespace, scaledObjectConfig, apiVersion=targetResource.apiVersion, kind=targetResource.kind) +
     {
       spec+: {
@@ -182,7 +196,7 @@
                 ],
                 selectPolicy: 'Min',  // This would only have effect if there were multiple policies.
                 stabilizationWindowSeconds: $._config.ingest_storage_ingester_autoscaling_scale_up_stabilization_window_seconds,
-              },
+              } + tolerance,
               // Allow 15% downscaling of pods every 30 minutes to the max value of desired replicas over the stabilization window.
               scaleDown: {
                 policies: [{
@@ -192,7 +206,7 @@
                 }],
                 selectPolicy: 'Max',  // This would only have effect if there were multiple policies.
                 stabilizationWindowSeconds: $._config.ingest_storage_ingester_autoscaling_scale_down_stabilization_window_seconds,
-              },
+              } + tolerance,
             } + $._config.ingest_storage_ingester_hpa_behavior,
           },
         },
