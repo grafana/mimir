@@ -31,6 +31,7 @@ mimir {
     autoscaling_distributor_enabled: true,
     autoscaling_distributor_min_replicas_per_zone: 3,
     autoscaling_distributor_max_replicas_per_zone: 30,
+    autoscaling_distributor_predictive_scaling_enabled: true,
 
     autoscaling_query_frontend_enabled: true,
     autoscaling_query_frontend_min_replicas_per_zone: 3,

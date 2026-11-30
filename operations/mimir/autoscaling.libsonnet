@@ -46,6 +46,9 @@
     autoscaling_distributor_max_replicas_per_zone: error 'you must set autoscaling_distributor_max_replicas_per_zone in the _config',
     autoscaling_distributor_cpu_target_utilization: 1,
     autoscaling_distributor_memory_target_utilization: 1,
+    autoscaling_distributor_predictive_scaling_enabled: false,  // Keep at least the replicas that the CPU usage from the past needed, so a temporary traffic drop doesn't cause a scale down.
+    autoscaling_distributor_predictive_scaling_period: '6d23h30m',  // The period to consider when considering past CPU usage for predictive scaling. This is usually slightly lower than the period of the repeating traffic to give scaling up lead time.
+    autoscaling_distributor_predictive_scaling_lookback: '30m',  // The time range to consider when considering past CPU usage for predictive scaling. For example: if lookback is 30m and period is 6d23h30m, the distributor will scale based on the maximum CPU usage between 6d23h30m and 7d0h0m ago.
 
     autoscaling_ruler_enabled: false,
     autoscaling_ruler_min_replicas_per_zone: error 'you must set autoscaling_ruler_min_replicas_per_zone in the _config',
@@ -862,14 +865,17 @@
   //
 
   newDistributorScaledObject(name, extra_matchers='', weight=1)::
+    local cpu_requests = $.distributor_container.resources.requests.cpu;
+    local cpu_target_utilization = $._config.autoscaling_distributor_cpu_target_utilization;
+
     $.newResourceScaledObject(
       name=name,
       container_name='distributor',
-      cpu_requests=$.distributor_container.resources.requests.cpu,
+      cpu_requests=cpu_requests,
       memory_requests=$.distributor_container.resources.requests.memory,
       min_replicas=$._config.autoscaling_distributor_min_replicas_per_zone,
       max_replicas=$._config.autoscaling_distributor_max_replicas_per_zone,
-      cpu_target_utilization=$._config.autoscaling_distributor_cpu_target_utilization,
+      cpu_target_utilization=cpu_target_utilization,
       memory_target_utilization=$._config.autoscaling_distributor_memory_target_utilization,
       with_cortex_prefix=true,
       with_ready_trigger=true,
@@ -877,6 +883,39 @@
       with_memory_trigger=!$._config.distributor_gomemlimit_enabled,
       with_oom_scale_out_trigger=$._config.autoscaling_distributor_oom_scale_out_enabled,
       weight=weight,
+      extra_triggers=if !$._config.autoscaling_distributor_predictive_scaling_enabled then [] else [
+        {
+          // The name must not contain "_cpu_hpa_", which identifies the CPU trigger.
+          metric_name: 'cortex_%s_cpu_predictive_hpa_%s' % [std.strReplace(name, '-', '_'), $._config.namespace],
+
+          // Scale distributors to the CPU usage of the ready pods $period ago, so that a temporary traffic drop doesn't
+          // scale them down before the traffic comes back. The query uses CPU usage, not replicas, so the result follows
+          // changes of the CPU requests. The max over the lookback is similar to the scale down stabilization window.
+          // It uses rate() even with autoscaling_cpu_hpa_use_irate, because the max over the lookback hides failed scrapes.
+          //
+          // or vector(0) makes the trigger inactive when there is no CPU usage $period ago, for example for a new
+          // Deployment. Without it, KEDA returns an error and the HPA doesn't scale down.
+          query: queryWithWeight(|||
+            max_over_time(
+              sum(
+                sum by (pod) (rate(container_cpu_usage_seconds_total{container="distributor",namespace="%(namespace)s"%(extra_matchers)s}[5m]))
+                and
+                max by (pod) (min_over_time(kube_pod_status_ready{namespace="%(namespace)s",condition="true"%(extra_matchers)s}[1m])) > 0
+              )[%(lookback)s:1m] offset %(period)s
+            ) * 1000
+            or vector(0)
+          ||| % {
+            namespace: $._config.namespace,
+            extra_matchers: if extra_matchers == '' then '' else ',%s' % extra_matchers,
+            lookback: $._config.autoscaling_distributor_predictive_scaling_lookback,
+            period: $._config.autoscaling_distributor_predictive_scaling_period,
+          }, weight),
+
+          // Same threshold as the CPU trigger.
+          threshold: std.toString(std.floor(cpuToMilliCPUInt(cpu_requests) * cpu_target_utilization)),
+          ignore_null_values: false,
+        },
+      ],
     ) + (
       {
         spec+: {
