@@ -5906,6 +5906,15 @@ kafka:
   # CLI flag: -ingest-storage.kafka.write-timeout-overhead
   [write_timeout_overhead: <duration> | default = 2s]
 
+  # (experimental) The highest ApiVersions request version the Kafka client
+  # sends, up to the highest version the client supports. The default of 4 keeps
+  # the client compatible with Kafka-compatible backends that close the
+  # connection on ApiVersions v5, such as WarpStream. 0 removes the cap, so the
+  # client sends the highest version it supports. All other requests stay capped
+  # at Kafka 3.9.
+  # CLI flag: -ingest-storage.kafka.api-versions-max-version
+  [api_versions_max_version: <int> | default = 4]
+
   # (experimental) Mark an agent as slow when its window-average latency exceeds
   # this multiple of the cluster baseline. Only applies when
   # -ingest-storage.kafka.backend=warpstream.

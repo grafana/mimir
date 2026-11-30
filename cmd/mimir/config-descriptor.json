@@ -9938,6 +9938,17 @@
             },
             {
               "kind": "field",
+              "name": "api_versions_max_version",
+              "required": false,
+              "desc": "The highest ApiVersions request version the Kafka client sends, up to the highest version the client supports. The default of 4 keeps the client compatible with Kafka-compatible backends that close the connection on ApiVersions v5, such as WarpStream. 0 removes the cap, so the client sends the highest version it supports. All other requests stay capped at Kafka 3.9.",
+              "fieldValue": null,
+              "fieldDefaultValue": 4,
+              "fieldFlag": "ingest-storage.kafka.api-versions-max-version",
+              "fieldType": "int",
+              "fieldCategory": "experimental"
+            },
+            {
+              "kind": "field",
               "name": "warpstream_health_check_slow_multiplier",
               "required": false,
               "desc": "Mark an agent as slow when its window-average latency exceeds this multiple of the cluster baseline. Only applies when -ingest-storage.kafka.backend=warpstream.",

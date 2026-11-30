@@ -135,6 +135,7 @@
 * [ENHANCEMENT] Ingester: Add the experimental `-ingester.log-series-with-floats-and-histograms` flag. When enabled, the ingester logs at info level the tenant and labels of series in write requests that have both float samples and native histograms, sampled according to `-ingester.error-sample-rate`. #17504
 * [ENHANCEMENT] All: Reduce the CPU time that YAML encoding uses, for example in the ruler list rules API. #17522
 * [ENHANCEMENT] Usage-tracker: Reuse the temporary series buffer when loading snapshots, instead of allocating one for every tenant in every snapshot. #14904
+* [ENHANCEMENT] Ingest storage: Add the experimental `-ingest-storage.kafka.api-versions-max-version` flag to set the highest ApiVersions request version the Kafka client sends. It defaults to 4, so the client keeps working with Kafka-compatible backends that close the connection on ApiVersions v5, such as WarpStream. #17560
 * [BUGFIX] Ruler: Count write requests rejected by the tenant request-rate, ingestion-rate or active-series limits as `client_error` in `cortex_ruler_write_requests_failed_total`, so they no longer trigger `MimirRulerTooManyFailedPushes`. Ingester overload is still counted as `server_error`. #17302
 * [BUGFIX] Usage-tracker: Reject invalid tenant IDs when accepting tracking requests, skip invalid IDs when replaying events and loading snapshots, and log metric collection errors without panicking on invalid tenant labels. #16850
 * [BUGFIX] Distributor: When a tenant has OTLP native delta ingestion disabled, drop only the delta metrics from an OTLP request and log a warning, instead of rejecting the whole request. #17506
@@ -302,6 +303,7 @@
 * [ENHANCEMENT] query-tee: Add per-backend `include_tenants` option to the `-backend.config-file` configuration. Only requests whose `X-Scope-OrgID` tenants are all included are sent to that backend, while the preferred backend always receives all traffic. #16879
 * [ENHANCEMENT] query-tee: Proxy the `/api/v1/format_query` and `/api/v1/search/*` endpoints to all backends. #16879 #17067
 * [ENHANCEMENT] query-tee: Add support for pprof profiling endpoints (`/debug/pprof/*`). These are exposed on the metrics port (`-server.metrics-port`). #17090 #17159 #17160
+* [ENHANCEMENT] kafkatool: Cap the ApiVersions request at version 4, so the tool keeps working with Kafka-compatible backends that close the connection on ApiVersions v5, such as WarpStream. #17560
 * [BUGFIX] query-tee: Don't serve the `/debug/pprof/*` endpoints from the preferred backend when `-proxy.passthrough-non-registered-routes` is enabled. #17090 #17159
 * [BUGFIX] query-tee: Forward the `Server-Timing` response header from the backend whose response is returned, so clients get the query stats the query-frontend reports. #17502
 ## 3.2.5
