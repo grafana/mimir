@@ -1432,3 +1432,29 @@ func BenchmarkIngester_ReplayFromKafka_Dump(b *testing.B) {
 		})
 	}
 }
+
+func TestIngester_PartitionRingDeleteInactivePartitionAfterMetric(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.IngesterPartitionRing.DeleteInactivePartitionAfter = 10 * time.Minute
+	cfg.IngestStorageConfig.Query.IncludeInactivePartitionsOffsetDuration = 5 * time.Minute
+
+	limits := defaultLimitsTestConfig()
+	limits.QueryIngestersWithin = model.Duration(time.Hour)
+	overrides := validation.NewOverrides(limits, nil)
+
+	reg := prometheus.NewPedanticRegistry()
+	i, _, _ := createTestIngesterWithIngestStorage(t, &cfg, overrides, nil, reg, nil)
+	t.Cleanup(func() {
+		// The ingester is never started: start it with a canceled context so that it fails and releases its resources.
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.NoError(t, i.StartAsync(canceledCtx))
+		require.Error(t, services.StopAndAwaitTerminated(context.Background(), i))
+	})
+
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP cortex_ingester_partition_ring_delete_inactive_partition_after_seconds How long a partition must have been inactive before this ingester can delete it from the partition ring, in seconds. 0 means inactive partitions are never deleted.
+		# TYPE cortex_ingester_partition_ring_delete_inactive_partition_after_seconds gauge
+		cortex_ingester_partition_ring_delete_inactive_partition_after_seconds 4500
+	`), "cortex_ingester_partition_ring_delete_inactive_partition_after_seconds"))
+}

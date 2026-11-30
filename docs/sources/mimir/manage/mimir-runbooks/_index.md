@@ -2190,6 +2190,22 @@ How to **investigate**:
 
 - We expect query-frontend to fetch the last produced offsets and then propagate it down to ingesters. If it's not happening, then it's likely we introduced a bug in Mimir that's breaking the propagation of offsets from query-frontend to ingester. You should investigate the Mimir code changes and fix it.
 
+### MimirIngesterPartitionDeletionBeforeQueryFrontendCutoff
+
+This alert fires when ingesters may delete an inactive partition from the partition ring before query-frontends stop including that partition's offset in strongly consistent queries.
+
+How it **works**:
+
+- For strongly consistent queries, the query-frontend sends the offsets of partitions, including inactive ones, to the queriers. It stops including an inactive partition once it has been inactive for longer than the longest `-querier.query-ingesters-within` (including any per-tenant overrides) plus `-ingest-storage.query.include-inactive-partitions-offset-duration`. The `cortex_query_frontend_read_consistency_max_inactive_partition_age_seconds` metric reports this value, and `0` means there is no limit.
+- Ingesters delete an inactive partition after the same duration plus `-ingester.partition-ring.delete-inactive-partition-after`. The `cortex_ingester_partition_ring_delete_inactive_partition_after_seconds` metric reports this value, and `0` means ingesters never delete partitions.
+- Query-frontends and ingesters each compute their value from their own flags and runtime configuration. If the query-frontend value isn't less than the ingester value, a query-frontend can send the offset of a partition that queriers have already seen deleted. Queriers reject such requests, and `cortex_distributor_query_strong_read_consistency_unknown_partition_requests_total` increases.
+
+How to **investigate**:
+
+- Compare the two metrics above to see which components have the mismatch.
+- Check that query-frontends and ingesters use the same values of `-querier.query-ingesters-within` and `-ingest-storage.query.include-inactive-partitions-offset-duration`, and the same per-tenant `query_ingesters_within` overrides.
+- Check that `-ingester.partition-ring.delete-inactive-partition-after` is greater than `0`.
+
 ### MimirKafkaClientProduceBufferHigh
 
 This alert fires when the Kafka client buffer, used to write incoming write requests to Kafka, is getting full.

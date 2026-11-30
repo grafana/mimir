@@ -1725,6 +1725,25 @@ groups:
           for: 15m
           labels:
             severity: critical
+        - alert: MimirIngesterPartitionDeletionBeforeQueryFrontendCutoff
+          annotations:
+            message: Mimir ingesters in {{ $labels.cluster }}/{{ $labels.namespace }} may delete inactive partitions before query-frontends stop including them in strongly consistent queries.
+            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterpartitiondeletionbeforequeryfrontendcutoff
+          expr: |
+            (
+              min by (cluster, namespace) (cortex_ingester_partition_ring_delete_inactive_partition_after_seconds > 0)
+                <=
+              on (cluster, namespace) max by (cluster, namespace) (cortex_query_frontend_read_consistency_max_inactive_partition_age_seconds)
+            )
+              or
+            (
+              min by (cluster, namespace) (cortex_ingester_partition_ring_delete_inactive_partition_after_seconds > 0)
+                and on (cluster, namespace)
+              (min by (cluster, namespace) (cortex_query_frontend_read_consistency_max_inactive_partition_age_seconds) == 0)
+            )
+          for: 15m
+          labels:
+            severity: warning
     - name: mimir_continuous_test
       rules:
         - alert: MimirContinuousTestNotRunningOnWrites

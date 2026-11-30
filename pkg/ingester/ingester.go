@@ -648,6 +648,13 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 		if err != nil {
 			return nil, errors.Wrap(err, "creating ingester partition lifecycler")
 		}
+		// Expose the computed wait so operators can verify it exceeds the query-frontend's offsets cutoff.
+		promauto.With(registerer).NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "cortex_ingester_partition_ring_delete_inactive_partition_after_seconds",
+			Help: "How long a partition must have been inactive before this ingester can delete it from the partition ring, in seconds. 0 means inactive partitions are never deleted.",
+		}, func() float64 {
+			return i.cfg.IngesterPartitionRing.deleteInactivePartitionAfter(limits, ingestCfg.Query.IncludeInactivePartitionsOffsetDuration).Seconds()
+		})
 		i.ingestPartitionLifecycler.BasicService = i.ingestPartitionLifecycler.WithName("partition-instance-lifecycler")
 
 		limiterStrategy = newPartitionRingLimiterStrategy(partitionRingWatcher, i.limits.EffectiveIngestionPartitionsTenantWriteShardSize)

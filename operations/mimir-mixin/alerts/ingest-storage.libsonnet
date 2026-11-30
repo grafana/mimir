@@ -424,6 +424,33 @@ local utils = import 'mixin-utils/utils.libsonnet';
                        //   - Mimir / Reads (mimir-reads.json)
                        + $.dashboardURLAnnotation('mimir-writes.json'),
         },
+
+        // Alert firing if ingesters may delete an inactive partition before the query-frontends stop including its offset in
+        // strongly consistent queries. Queriers reject such queries, because they don't know about the deleted partition.
+        // A query-frontend value of 0 means there is no limit, and an ingester value of 0 means partitions are never deleted.
+        {
+          alert: $.alertName('IngesterPartitionDeletionBeforeQueryFrontendCutoff'),
+          expr: |||
+            (
+              min by (%(alert_aggregation_labels)s) (cortex_ingester_partition_ring_delete_inactive_partition_after_seconds > 0)
+                <=
+              on (%(alert_aggregation_labels)s) max by (%(alert_aggregation_labels)s) (cortex_query_frontend_read_consistency_max_inactive_partition_age_seconds)
+            )
+              or
+            (
+              min by (%(alert_aggregation_labels)s) (cortex_ingester_partition_ring_delete_inactive_partition_after_seconds > 0)
+                and on (%(alert_aggregation_labels)s)
+              (min by (%(alert_aggregation_labels)s) (cortex_query_frontend_read_consistency_max_inactive_partition_age_seconds) == 0)
+            )
+          ||| % $._config,
+          'for': '15m',
+          labels: {
+            severity: 'warning',
+          },
+          annotations: {
+            message: '%(product)s ingesters in %(alert_aggregation_variables)s may delete inactive partitions before query-frontends stop including them in strongly consistent queries.' % $._config,
+          },
+        },
       ],
     },
   ],

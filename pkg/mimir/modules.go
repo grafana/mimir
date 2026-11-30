@@ -29,6 +29,7 @@ import (
 	"github.com/prometheus/alertmanager/featurecontrol"
 	"github.com/prometheus/alertmanager/matcher/compat"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/common/config"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
@@ -913,6 +914,14 @@ func (t *Mimir) initQueryFrontendTopicOffsetsReaders() (services.Service, error)
 			return partitionIDsForReadConsistencyOffsets(t.IngesterPartitionRingWatchers.Watcher(readCompartmentID).PartitionRing(), time.Now(), maxInactivePartitionAge), nil
 		}
 	}
+
+	// Expose the cutoff so operators can verify it's less than the ingesters' partition deletion wait.
+	promauto.With(t.Registerer).NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "cortex_query_frontend_read_consistency_max_inactive_partition_age_seconds",
+		Help: "How long after becoming inactive a partition's offset is still included in strongly consistent queries, in seconds. 0 means there is no limit.",
+	}, func() float64 {
+		return maxInactivePartitionAgeForReadConsistencyOffsets(t.Overrides, t.Cfg.IngestStorage.Query.IncludeInactivePartitionsOffsetDuration).Seconds()
+	})
 
 	var reader querymiddleware.ReadConsistencyOffsetsReader
 
