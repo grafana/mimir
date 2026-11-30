@@ -3,6 +3,7 @@
 package ingester
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -83,7 +84,8 @@ func (i *Ingester) NativeMetricMetadata(req *client.NativeMetricMetadataRequest,
 }
 
 // NativeResources implements the NativeResources RPC: the series' OTel resources, as versions over time, of the series
-// matching any of the request's matcher sets, or with group_by_target, of their targets.
+// matching any of the request's matcher sets, or with group_by_target, of their targets. With by_reference, each series
+// comes by its labels' hashes and each version by its values' hashes.
 func (i *Ingester) NativeResources(req *client.NativeResourcesRequest, stream client.Ingester_NativeResourcesServer) (err error) {
 	defer func() { err = i.mapNativeLookupError(err) }()
 
@@ -97,6 +99,11 @@ func (i *Ingester) NativeResources(req *client.NativeResourcesRequest, stream cl
 	matcherSets, err := nativeLookupMatcherSets(req.MatcherSets)
 	if err != nil {
 		return err
+	}
+	// Grouping by target needs each series' job and instance, and a limit keeps the first series by labels, which a
+	// lookup by reference answers neither.
+	if req.ByReference && (req.GroupByTarget || req.Limit > 0) {
+		return status.Error(codes.InvalidArgument, "a native resources lookup by reference takes neither a limit nor grouping by target")
 	}
 	if !i.limits.NativeResourcesEnabled(userID) {
 		return client.ErrNativeMetadataDisabled
@@ -120,18 +127,26 @@ func (i *Ingester) NativeResources(req *client.NativeResourcesRequest, stream cl
 	// The tenant's switches are read on every lookup, so that turning one off takes effect at once. A lookup by series
 	// keeps its label order.
 	setMatching, unsorted, memo := i.limits.NativeResourcesLookupOptions(userID)
-	opts := store.NativeResourcesOptions{SetMatching: setMatching, Unsorted: unsorted && req.GroupByTarget, Memo: memo}
+	opts := store.NativeResourcesOptions{
+		SetMatching:     setMatching,
+		Unsorted:        unsorted && req.GroupByTarget,
+		Memo:            memo,
+		ByReference:     req.ByReference,
+		HashWithoutName: req.ByReference && req.LabelsHashWithoutName,
+	}
 	result, err := db.nativeResources.nativeResources(ctx, matcherSets, req.StartTimestampMs, req.EndTimestampMs, limit, maxSeries, opts)
 	if err != nil {
 		return nativeLookupEngineError(err, maxSeries)
 	}
 	series := make([]client.NativeResourcesSeries, 0, len(result.Series))
 	for _, s := range result.Series {
-		series = append(series, client.NativeResourcesSeries{
-			Labels:    mimirpb.FromLabelsToLabelAdapters(s.Labels),
-			Versions:  nativeResourceVersions(s.Versions, s.NewestSample),
-			Coalesced: s.Coalesced,
-		})
+		answer := client.NativeResourcesSeries{Versions: nativeResourceVersions(s.Versions, s.NewestSample), Coalesced: s.Coalesced}
+		if req.ByReference {
+			answer.LabelsHash, answer.LabelsHashWithoutName = s.LabelsHash, s.LabelsHashWithoutName
+		} else {
+			answer.Labels = mimirpb.FromLabelsToLabelAdapters(s.Labels)
+		}
+		series = append(series, answer)
 	}
 	limited := result.Limited
 	if req.GroupByTarget {
@@ -141,7 +156,7 @@ func (i *Ingester) NativeResources(req *client.NativeResourcesRequest, stream cl
 		}
 	}
 
-	resp := &client.NativeResourcesResponse{Limited: limited, CoverageStartMs: lookupCoverageStart(result.CoverageStart, result.SeriesVisited), SeriesVisited: int64(result.SeriesVisited)}
+	resp := &client.NativeResourcesResponse{Limited: limited, CoverageStartMs: lookupCoverageStart(result.CoverageStart, result.SeriesVisited), SeriesVisited: int64(result.SeriesVisited), ByReference: req.ByReference}
 	size := 0
 	for _, s := range series {
 		if size > 0 && size+s.Size() > nativeLookupMaxBatchBytes {
@@ -242,8 +257,23 @@ func nativeResourceVersions(versions []nativeResourceVersion, newestSample int64
 			Identifying: v.Identifying,
 			Descriptive: v.Descriptive,
 		}
+		if v.HasIdentity {
+			out[n].Identity = nativeResourceHashBytes(v.IdentityHash)
+		}
+		if v.HasDescription {
+			out[n].Description = nativeResourceHashBytes(v.DescriptionHash)
+		}
 	}
 	return out
+}
+
+// nativeResourceHashBytes is a native resource value's hash as a lookup by reference answers it: 16 bytes, big-endian,
+// the high half first.
+func nativeResourceHashBytes(h store.ResourceHash) []byte {
+	b := make([]byte, 16)
+	binary.BigEndian.PutUint64(b, h.Hi)
+	binary.BigEndian.PutUint64(b[8:], h.Lo)
+	return b
 }
 
 // groupNativeResourcesByTarget merges the series' resources by their target, its job and instance, into one entry

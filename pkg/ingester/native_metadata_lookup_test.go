@@ -4,6 +4,7 @@ package ingester
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/rand"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/grafana/dskit/services"
 	"github.com/grafana/dskit/user"
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -213,6 +215,77 @@ func TestIngester_NativeResources(t *testing.T) {
 			require.Zero(t, stream.responses[0].SeriesVisited)
 			require.Equal(t, base, stream.responses[0].CoverageStartMs)
 		})
+	}
+}
+
+// A lookup by reference answers what the lookup by labels does once its values are resolved by their hashes through
+// the engine: each series by the hashes of its labels that the querier computes, Prometheus' StableHash of them all and
+// without the metric name, each version by its values' 16-byte hashes, and the first batch says so. It takes neither a
+// limit nor grouping by target, which need the series' labels.
+func TestIngester_NativeResourcesByReference(t *testing.T) {
+	skipIfSeriesstore(t, "it sets the engine itself")
+	base := time.Now().Truncate(time.Minute).Add(-time.Hour).UnixMilli()
+	limits := defaultLimitsTestConfig()
+	limits.NativeResourcesEnabled = true
+	ingester := nativeLookupIngester(t, mimir_tsdb.EngineSeriesstore, limits, nativeLookupData(base))
+	ctx := user.InjectOrgID(t.Context(), "tenant")
+	lookup := func(req *client.NativeResourcesRequest) ([]*client.NativeResourcesResponse, error) {
+		stream := &mockNativeResourcesServer{ctx: ctx}
+		err := ingester.NativeResources(req, stream)
+		return stream.responses, err
+	}
+	allSeries := func(responses []*client.NativeResourcesResponse) []client.NativeResourcesSeries {
+		var out []client.NativeResourcesSeries
+		for _, r := range responses {
+			out = append(out, r.Series...)
+		}
+		return out
+	}
+	byLabels, err := lookup(&client.NativeResourcesRequest{MatcherSets: nativeLookupMatchers(requestsTotal), StartTimestampMs: base, EndTimestampMs: base + 75_000})
+	require.NoError(t, err)
+	byReference, err := lookup(&client.NativeResourcesRequest{MatcherSets: nativeLookupMatchers(requestsTotal), StartTimestampMs: base, EndTimestampMs: base + 75_000, ByReference: true, LabelsHashWithoutName: true})
+	require.NoError(t, err)
+	require.False(t, byLabels[0].ByReference)
+	require.True(t, byReference[0].ByReference)
+
+	engine := ingester.getTSDB("tenant").nativeResources.(seriesstoreEngine)
+	resolve := func(kind store.ResourceKind, hash []byte) map[string]string {
+		if hash == nil {
+			return nil
+		}
+		require.Len(t, hash, 16)
+		encoded, ok := engine.NativeResourceValue(kind, store.ResourceHash{Hi: binary.BigEndian.Uint64(hash), Lo: binary.BigEndian.Uint64(hash[8:])})
+		require.True(t, ok)
+		return resourceAttributesAsStrings(store.DecodeResourceAttributes(encoded))
+	}
+	resolved := map[uint64]client.NativeResourcesSeries{}
+	for _, s := range allSeries(byReference) {
+		require.Empty(t, s.Labels, "a lookup by reference answers no labels")
+		for i, v := range s.Versions {
+			require.Nil(t, v.Identifying)
+			require.Nil(t, v.Descriptive)
+			s.Versions[i] = client.NativeResourceVersion{MinTimeMs: v.MinTimeMs, MaxTimeMs: v.MaxTimeMs, Identifying: resolve(store.ResourceIdentity, v.Identity), Descriptive: resolve(store.ResourceDescription, v.Description)}
+		}
+		resolved[s.LabelsHash] = s
+	}
+	inline := allSeries(byLabels)
+	require.NotEmpty(t, inline)
+	require.Len(t, resolved, len(inline))
+	for _, s := range inline {
+		lbls := mimirpb.FromLabelAdaptersToLabels(s.Labels)
+		got, ok := resolved[labels.StableHash(lbls)]
+		require.True(t, ok, lbls.String())
+		require.Equal(t, labels.StableHash(lbls.DropMetricName()), got.LabelsHashWithoutName)
+		require.Equal(t, s.Versions, got.Versions, lbls.String())
+		require.Equal(t, s.Coalesced, got.Coalesced)
+	}
+
+	for _, req := range []*client.NativeResourcesRequest{
+		{MatcherSets: nativeLookupMatchers(requestsTotal), ByReference: true, Limit: 1},
+		{MatcherSets: nativeLookupMatchers(requestsTotal), ByReference: true, GroupByTarget: true},
+	} {
+		_, err := lookup(req)
+		require.Equal(t, codes.InvalidArgument, status.Code(err), err)
 	}
 }
 

@@ -66,8 +66,10 @@ type nativeResourcesResult struct {
 
 // nativeResourcesSeries is a series' resource versions as change points, oldest first.
 type nativeResourcesSeries struct {
-	Labels   labels.Labels
-	Versions []nativeResourceVersion
+	// The series' labels, or by reference their hashes instead, as store.NativeResourcesSeries has them.
+	Labels                            labels.Labels
+	LabelsHash, LabelsHashWithoutName uint64
+	Versions                          []nativeResourceVersion
 	// Coalesced reports that changes over the seriesstore engine's limits were merged into a range of unknown
 	// resource.
 	Coalesced bool
@@ -76,10 +78,13 @@ type nativeResourcesSeries struct {
 	NewestSample int64
 }
 
-// nativeResourceVersion is a resource's attributes from a sample time on, with values as strings.
+// nativeResourceVersion is a resource's attributes from a sample time on, with values as strings, or by reference
+// their values' hashes instead, as store.ResourceVersion has them.
 type nativeResourceVersion struct {
-	EffectiveFrom            int64
-	Identifying, Descriptive map[string]string
+	EffectiveFrom                 int64
+	Identifying, Descriptive      map[string]string
+	IdentityHash, DescriptionHash store.ResourceHash
+	HasIdentity, HasDescription   bool
 }
 
 // seriesstoreResources is the seriesstore engine's resource step: its appender takes a series' resource with its types,
@@ -130,13 +135,23 @@ func (e seriesstoreEngine) nativeResources(ctx context.Context, matcherSets [][]
 		}
 	}
 	for _, s := range series {
-		out := nativeResourcesSeries{Labels: s.Labels, Versions: make([]nativeResourceVersion, 0, len(s.Versions)), NewestSample: s.NewestSample}
+		out := nativeResourcesSeries{
+			Labels:                s.Labels,
+			LabelsHash:            s.LabelsHash,
+			LabelsHashWithoutName: s.LabelsHashWithoutName,
+			Versions:              make([]nativeResourceVersion, 0, len(s.Versions)),
+			NewestSample:          s.NewestSample,
+		}
 		for _, v := range s.Versions {
 			out.Coalesced = out.Coalesced || v.Coalesced
 			out.Versions = append(out.Versions, nativeResourceVersion{
-				EffectiveFrom: v.EffectiveFrom,
-				Identifying:   asStrings(v.Identifying),
-				Descriptive:   asStrings(v.Descriptive),
+				EffectiveFrom:   v.EffectiveFrom,
+				Identifying:     asStrings(v.Identifying),
+				Descriptive:     asStrings(v.Descriptive),
+				IdentityHash:    v.IdentityHash,
+				DescriptionHash: v.DescriptionHash,
+				HasIdentity:     v.HasIdentity,
+				HasDescription:  v.HasDescription,
 			})
 		}
 		result.Series = append(result.Series, out)

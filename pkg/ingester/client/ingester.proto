@@ -384,10 +384,16 @@ message NativeResourcesRequest {
   int64 limit = 4;
   // Whether to answer with one entry per target, its job and instance, with the versions of all its series.
   bool group_by_target = 5;
+  // Whether to answer each series by its labels' hash rather than its labels, and each version by its values' hashes
+  // rather than their attributes, in no order. It takes neither a limit nor group_by_target.
+  bool by_reference = 6;
+  // With by_reference, whether to answer each series by its labels' hash without the metric name too.
+  bool labels_hash_without_name = 7;
 }
 
-// A NativeResourcesResponse is a batch of the lookup's series, or targets, in label order. The first batch has the
-// lookup's limited, coverage_start_ms and series_visited, and is sent even without series.
+// A NativeResourcesResponse is a batch of the lookup's series, or targets, in label order, or in no order by reference.
+// The first batch has the lookup's limited, coverage_start_ms, series_visited and by_reference, and is sent even
+// without series.
 message NativeResourcesResponse {
   repeated NativeResourcesSeries series = 1 [(gogoproto.nullable) = false];
   // Whether more series, or targets, matched than the limit let through.
@@ -396,10 +402,13 @@ message NativeResourcesResponse {
   int64 coverage_start_ms = 3;
   // How many series with native resources matched, whatever the limit let through.
   int64 series_visited = 4;
+  // Whether the series are by reference, as the request asked: an ingester of an older build answers by labels and
+  // attributes, whatever the request asked.
+  bool by_reference = 5;
 }
 
 message NativeResourcesSeries {
-  // The series' labels, or a target's job and instance.
+  // The series' labels, or a target's job and instance; none by reference.
   repeated cortexpb.LabelPair labels = 1 [
     (gogoproto.nullable) = false,
     (gogoproto.customtype) = "github.com/grafana/mimir/pkg/mimirpb.LabelAdapter"
@@ -408,6 +417,10 @@ message NativeResourcesSeries {
   repeated NativeResourceVersion versions = 2 [(gogoproto.nullable) = false];
   // Whether a version stands for changes over the ingester's limits, a range of unknown resource.
   bool coalesced = 3;
+  // By reference, Prometheus' labels.StableHash of the series' labels, by which queries shard, and when asked for, of
+  // its labels without the metric name.
+  fixed64 labels_hash = 4;
+  fixed64 labels_hash_without_name = 5;
 }
 
 // A NativeResourceVersion is in force over [min_time_ms, max_time_ms]: until the next version's start, or for the last
@@ -417,4 +430,8 @@ message NativeResourceVersion {
   int64 max_time_ms = 2;
   map<string, string> identifying = 3;
   map<string, string> descriptive = 4;
+  // By reference, rather than the maps: the 16-byte hashes of the identity's and the description's values, big-endian,
+  // the high half first, and absent when the version has no such value, as an unknown resource or description.
+  bytes identity = 5;
+  bytes description = 6;
 }

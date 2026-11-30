@@ -1,8 +1,8 @@
 diff --git a/pkg/ingester/client/ingester.pb.go b/pkg/ingester/client/ingester.pb.go
-index 08d4ff0b1a..8f6eee0b61 100644
+index 28d241cdee..b4c7fbbdca 100644
 --- a/pkg/ingester/client/ingester.pb.go
 +++ b/pkg/ingester/client/ingester.pb.go
-@@ -1005,9 +1005,6 @@ func (m *SearchResultBatch_Result) GetScore() float64 {
+@@ -1006,9 +1006,6 @@ func (m *SearchResultBatch_Result) GetScore() float64 {
  //
  // Only one of these two options will be populated.
  type QueryStreamResponse struct {
@@ -12,7 +12,7 @@ index 08d4ff0b1a..8f6eee0b61 100644
  	StreamingSeries       []QueryStreamSeries       `protobuf:"bytes,3,rep,name=streaming_series,json=streamingSeries,proto3" json:"streaming_series"`
  	IsEndOfSeriesStream   bool                      `protobuf:"varint,4,opt,name=is_end_of_series_stream,json=isEndOfSeriesStream,proto3" json:"is_end_of_series_stream,omitempty"`
  	StreamingSeriesChunks []QueryStreamSeriesChunks `protobuf:"bytes,5,rep,name=streaming_series_chunks,json=streamingSeriesChunks,proto3" json:"streaming_series_chunks"`
-@@ -1162,9 +1159,6 @@ func (m *QueryStreamSeriesChunks) GetChunks() []Chunk {
+@@ -1163,9 +1160,6 @@ func (m *QueryStreamSeriesChunks) GetChunks() []Chunk {
  }
  
  type ExemplarQueryResponse struct {
@@ -22,7 +22,7 @@ index 08d4ff0b1a..8f6eee0b61 100644
  	Timeseries []mimirpb.TimeSeries `protobuf:"bytes,1,rep,name=timeseries,proto3" json:"timeseries"`
  }
  
-@@ -1707,9 +1701,6 @@ func (m *MetricsForLabelMatchersRequest) GetLimit() int64 {
+@@ -1708,9 +1702,6 @@ func (m *MetricsForLabelMatchersRequest) GetLimit() int64 {
  }
  
  type MetricsForLabelMatchersResponse struct {
@@ -32,7 +32,7 @@ index 08d4ff0b1a..8f6eee0b61 100644
  	Metric []*mimirpb.Metric `protobuf:"bytes,1,rep,name=metric,proto3" json:"metric,omitempty"`
  }
  
-@@ -1870,9 +1861,6 @@ func (m *MetricsMetadataResponse) GetMetadata() []*mimirpb.MetricMetadata {
+@@ -1871,9 +1862,6 @@ func (m *MetricsMetadataResponse) GetMetadata() []*mimirpb.MetricMetadata {
  }
  
  type ActiveSeriesResponse struct {
@@ -42,7 +42,7 @@ index 08d4ff0b1a..8f6eee0b61 100644
  	Metric []*mimirpb.Metric `protobuf:"bytes,1,rep,name=metric,proto3" json:"metric,omitempty"`
  	// bucket_count is only used when the request type was NATIVE_HISTOGRAM_SERIES.
  	// bucket_count contains the native histogram active buckets count for each series in "metric" above.
-@@ -2142,9 +2130,6 @@ func (m *NativeMetricMetadataRequest) GetLimit() int64 {
+@@ -2143,9 +2131,6 @@ func (m *NativeMetricMetadataRequest) GetLimit() int64 {
  // A NativeMetricMetadataResponse is a batch of the lookup's series, in label order. The first batch has the lookup's
  // limited, coverage_start_ms and series_visited, and is sent even without series.
  type NativeMetricMetadataResponse struct {
@@ -52,9 +52,9 @@ index 08d4ff0b1a..8f6eee0b61 100644
  	Series []NativeMetricMetadataSeries `protobuf:"bytes,1,rep,name=series,proto3" json:"series"`
  	// Whether more series matched than the limit let through.
  	Limited bool `protobuf:"varint,2,opt,name=limited,proto3" json:"limited,omitempty"`
-@@ -2435,9 +2420,6 @@ func (m *NativeResourcesRequest) GetGroupByTarget() bool {
- // A NativeResourcesResponse is a batch of the lookup's series, or targets, in label order. The first batch has the
- // lookup's limited, coverage_start_ms and series_visited, and is sent even without series.
+@@ -2456,9 +2441,6 @@ func (m *NativeResourcesRequest) GetLabelsHashWithoutName() bool {
+ // The first batch has the lookup's limited, coverage_start_ms, series_visited and by_reference, and is sent even
+ // without series.
  type NativeResourcesResponse struct {
 -	// Keep reference to buffer for unsafe references.
 -	mimirpb.BufferHolder
