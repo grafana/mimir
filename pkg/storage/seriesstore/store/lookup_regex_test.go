@@ -17,6 +17,8 @@ import (
 	"github.com/prometheus/common/model"
 	promlabels "github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/require"
+
+	"github.com/grafana/mimir/pkg/mimirpb"
 )
 
 // Which patterns a native resources lookup matches against a set: large alternations of literals, such as info()'s,
@@ -222,12 +224,10 @@ func TestNativeResourcesCapped_Unsorted(t *testing.T) {
 	require.Equal(t, after, limited, "a positive limit sorts")
 }
 
-// The memo answers as the per-series path does, over what a lookup meets: series sharing an identity, descriptions
-// changing past the limit, which coalesces them and changes the latest version in place, identity changes, past their
-// limit too, and a series without a resource. The memo is per lookup and keyed by the encoded
-// values, not their ids, so an id that a trim reclaims and another value takes, between shards or between lookups,
-// finds no entry of the value it had.
-func TestNativeResourcesCapped_Memo(t *testing.T) {
+// changingResourcesEngine is an engine with what a lookup meets: series sharing an identity, descriptions changing past
+// the limit, which coalesces them and changes the latest version in place, identity changes, past their limit too,
+// and a series without a resource. It returns the matcher set of its series, and the ranges its lookups compare over.
+func changingResourcesEngine(t *testing.T) (*Engine, [][]*promlabels.Matcher, [][2]int64) {
 	var series []promlabels.Labels
 	for n := range 12 {
 		series = append(series, promlabels.FromStrings(model.MetricNameLabel, "up", "instance", fmt.Sprint(n%4), "pod", fmt.Sprint(n)))
@@ -244,13 +244,10 @@ func TestNativeResourcesCapped_Memo(t *testing.T) {
 		}
 	}
 	all := [][]*promlabels.Matcher{{promlabels.MustNewMatcher(promlabels.MatchEqual, model.MetricNameLabel, "up")}}
-	lookup := func(mint, maxt int64, memo bool) []NativeResourcesSeries {
-		found, _, _, err := e.NativeResourcesCapped(context.Background(), all, mint, maxt, 0, 0, NativeResourcesOptions{Memo: memo})
-		require.NoError(t, err)
-		return found
-	}
+	found, _, _, err := e.NativeResourcesCapped(context.Background(), all, math.MinInt64, math.MaxInt64, 0, 0, NativeResourcesOptions{})
+	require.NoError(t, err)
 	coalesced, identityChanged := false, false
-	for _, s := range lookup(math.MinInt64, math.MaxInt64, false) {
+	for _, s := range found {
 		for i, v := range s.Versions {
 			coalesced = coalesced || v.Coalesced
 			identityChanged = identityChanged || (i > 0 && !reflect.DeepEqual(v.Identifying, s.Versions[i-1].Identifying))
@@ -258,7 +255,69 @@ func TestNativeResourcesCapped_Memo(t *testing.T) {
 	}
 	require.True(t, coalesced, "the data has coalesced versions")
 	require.True(t, identityChanged, "the data has identity changes")
-	for _, r := range [][2]int64{{math.MinInt64, math.MaxInt64}, {3_000, 4_500}, {6_000, 7_000}} {
+	return e, all, [][2]int64{{math.MinInt64, math.MaxInt64}, {3_000, 4_500}, {6_000, 7_000}}
+}
+
+// The memo answers as the per-series path does, over changingResourcesEngine's data. The memo is per lookup and keyed
+// by the encoded values, not their ids, so an id that a trim reclaims and another value takes, between shards or
+// between lookups, finds no entry of the value it had.
+func TestNativeResourcesCapped_Memo(t *testing.T) {
+	e, all, ranges := changingResourcesEngine(t)
+	lookup := func(mint, maxt int64, memo bool) []NativeResourcesSeries {
+		found, _, _, err := e.NativeResourcesCapped(context.Background(), all, mint, maxt, 0, 0, NativeResourcesOptions{Memo: memo})
+		require.NoError(t, err)
+		return found
+	}
+	for _, r := range ranges {
 		require.Equal(t, lookup(r[0], r[1], false), lookup(r[0], r[1], true), "[%d, %d]", r[0], r[1])
 	}
+}
+
+// A lookup by reference answers what the inline lookup does once its values are resolved by their hashes through the
+// engine, over changingResourcesEngine's data: an unknown resource or description has no hash, rather than one for
+// nothing. Each series comes by the hashes the querier computes from its labels, Prometheus' StableHash of them all
+// and of them without the metric name, rather than by its labels.
+func TestNativeResourcesCapped_ByReference(t *testing.T) {
+	e, all, ranges := changingResourcesEngine(t)
+	lookup := func(mint, maxt int64, opts NativeResourcesOptions) []NativeResourcesSeries {
+		found, _, _, err := e.NativeResourcesCapped(t.Context(), all, mint, maxt, 0, 0, opts)
+		require.NoError(t, err)
+		return found
+	}
+	resolve := func(kind ResourceKind, hash ResourceHash, has bool) []mimirpb.ResourceAttribute {
+		if !has {
+			return nil
+		}
+		encoded, ok := e.NativeResourceValue(kind, hash)
+		require.True(t, ok)
+		return DecodeResourceAttributes(encoded)
+	}
+	for _, r := range ranges {
+		resolved := map[uint64]NativeResourcesSeries{}
+		for _, s := range lookup(r[0], r[1], NativeResourcesOptions{ByReference: true, HashWithoutName: true}) {
+			require.True(t, s.Labels.IsEmpty(), "a lookup by reference answers no labels")
+			versions := make([]ResourceVersion, len(s.Versions))
+			for i, v := range s.Versions {
+				versions[i] = ResourceVersion{
+					EffectiveFrom: v.EffectiveFrom,
+					Identifying:   resolve(ResourceIdentity, v.IdentityHash, v.HasIdentity),
+					Descriptive:   resolve(ResourceDescription, v.DescriptionHash, v.HasDescription),
+					Coalesced:     v.Coalesced,
+				}
+			}
+			resolved[s.LabelsHash] = NativeResourcesSeries{LabelsHashWithoutName: s.LabelsHashWithoutName, Versions: versions, NewestSample: s.NewestSample}
+		}
+		inline := lookup(r[0], r[1], NativeResourcesOptions{})
+		require.Len(t, resolved, len(inline), "[%d, %d]", r[0], r[1])
+		for _, s := range inline {
+			got, ok := resolved[promlabels.StableHash(s.Labels)]
+			require.True(t, ok, "[%d, %d] %s", r[0], r[1], s.Labels)
+			require.Equal(t, promlabels.StableHash(s.Labels.DropMetricName()), got.LabelsHashWithoutName)
+			require.Equal(t, s.Versions, got.Versions, "[%d, %d] %s", r[0], r[1], s.Labels)
+			require.Equal(t, s.NewestSample, got.NewestSample)
+		}
+	}
+
+	_, _, _, err := e.NativeResourcesCapped(t.Context(), all, math.MinInt64, math.MaxInt64, 1, 0, NativeResourcesOptions{ByReference: true})
+	require.ErrorIs(t, err, errLookupByReferenceLimit)
 }

@@ -242,8 +242,8 @@ type resourceDictionaryImage struct {
 // imageLocked is the dictionary's image, for a caller holding its lock.
 func (d *resourceDictionary) imageLocked() resourceDictionaryImage {
 	values := make(map[uint32]string, len(d.ids))
-	for encoded, id := range d.ids {
-		values[id] = encoded
+	for _, id := range d.ids {
+		values[id] = d.entry(id).encoded
 	}
 	return resourceDictionaryImage{next: d.next, values: values}
 }
@@ -644,7 +644,8 @@ func (d *metricMetadataDictionary) restore(next uint32, values map[uint32]metada
 }
 
 // restore takes the values of a snapshot's dictionary, like the metric metadata dictionary's restore, with their
-// bytes in total.
+// bytes in total. The snapshot has no hashes: they're computed again, as intern computes them, so that its format
+// stays as it was.
 func (d *resourceDictionary) restore(img resourceDictionaryImage, total *atomic.Int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -654,8 +655,10 @@ func (d *resourceDictionary) restore(img resourceDictionaryImage, total *atomic.
 	}
 	d.pages.Store(&pages)
 	for id, encoded := range img.values {
-		d.entry(id).encoded = encoded
-		d.ids[encoded] = id
+		value := d.entry(id)
+		value.encoded = encoded
+		value.hash = hashResourceValueString(d.kind, encoded)
+		d.ids[value.hash] = id
 		d.values.Add(1)
 		d.bytes.Add(int64(len(encoded)))
 		total.Add(int64(len(encoded)))

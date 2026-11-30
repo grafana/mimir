@@ -4,10 +4,12 @@ package store
 
 import (
 	"context"
+	"errors"
 	"math"
 	"slices"
 	"sync/atomic"
 
+	"github.com/prometheus/common/model"
 	promlabels "github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 
@@ -66,14 +68,21 @@ type ResourceVersion struct {
 	EffectiveFrom int64
 	// The resource's attributes, the identifying ones first, each by key; nil for an unknown resource.
 	Identifying, Descriptive []mimirpb.ResourceAttribute
+	// With a lookup by reference, the attributes' values by their hashes instead, each set when the version has the
+	// value: an unknown resource has neither, and an unknown description no description.
+	IdentityHash, DescriptionHash ResourceHash
+	HasIdentity, HasDescription   bool
 	// Whether the version stands for changes over a limit, with the latest of their values, or none if unknown.
 	Coalesced bool
 }
 
 // NativeResourcesSeries is a head series' native resources.
 type NativeResourcesSeries struct {
-	Labels   promlabels.Labels
-	Versions []ResourceVersion
+	// The series' labels; empty with a lookup by reference, which answers their hashes instead: Prometheus'
+	// labels.StableHash, by which queries shard, and, when asked for, the same of the labels but the metric name.
+	Labels                            promlabels.Labels
+	LabelsHash, LabelsHashWithoutName uint64
+	Versions                          []ResourceVersion
 	// The timestamp of the series' newest sample the engine holds, which its last version lasts until, or
 	// math.MinInt64 when it holds none.
 	NewestSample int64
@@ -97,6 +106,33 @@ type NativeResourcesOptions struct {
 	// Memo decodes each attribute value once per lookup, outside the resources' lock, rather than once per series
 	// under it. The versions of one value then share its attributes, which callers mustn't change.
 	Memo bool
+	// ByReference answers each series by its labels' hashes rather than its labels, and each version by its values'
+	// hashes rather than their attributes, in shard order, for a caller that merges and matches series by their
+	// hashes and resolves the values itself. It takes no limit, which would keep the first series in label order.
+	ByReference bool
+	// HashWithoutName answers each series by reference with its labels' hash without the metric name too.
+	HashWithoutName bool
+}
+
+// errLookupByReferenceLimit is a lookup by reference's error with a limit.
+var errLookupByReferenceLimit = errors.New("a native resources lookup by reference takes no limit")
+
+// withoutMetricName is a series' labels but its metric name, for their hash.
+type withoutMetricName struct{ labels.LabelSet }
+
+func (l withoutMetricName) Get(name string) string {
+	if name == model.MetricNameLabel {
+		return ""
+	}
+	return l.LabelSet.Get(name)
+}
+
+func (l withoutMetricName) Range(visit func(name, value string)) {
+	l.LabelSet.Range(func(name, value string) {
+		if name != model.MetricNameLabel {
+			visit(name, value)
+		}
+	})
 }
 
 // nativeResourcesPaths counts the lookups that took each optional path, for tests of the switches that choose them.
@@ -113,6 +149,9 @@ func NativeResourcesPaths() (set, unsorted, memo uint64) {
 // set's query shard keeps the series of that shard, as a select's does, so that a sharded query's lookup by series
 // looks up the series its shard selects.
 func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*promlabels.Matcher, mint, maxt int64, limit, maxSeries int, opts NativeResourcesOptions) ([]NativeResourcesSeries, bool, int, error) {
+	if opts.ByReference && limit > 0 {
+		return nil, false, 0, errLookupByReferenceLimit
+	}
 	compiled := make([][]compiledMatcher, 0, len(matcherSets))
 	// The matcher sets without their shards, which the shadow check pairs with the compiled matchers.
 	unsharded := make([][]*promlabels.Matcher, 0, len(matcherSets))
@@ -140,9 +179,10 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 		nativeResourcesPaths.set.Add(1)
 	}
 	type selected struct {
-		labels   labels.Labels
-		versions []ResourceVersion
-		newest   int64
+		labels                labels.Labels
+		hash, hashWithoutName uint64
+		versions              []ResourceVersion
+		newest                int64
 	}
 	var all []selected
 	seen := map[uint64]struct{}{}
@@ -174,9 +214,12 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 					return false
 				}
 				var versions []ResourceVersion
-				if memo != nil {
+				switch {
+				case opts.ByReference:
+					versions = e.resourceVersionsByReference(t.nativeResources, &entry.series, mint, maxt, nil)
+				case memo != nil:
 					versions = e.resourceVersionsMemoized(t.nativeResources, &entry.series, mint, maxt, nil, memo, &scratch)
-				} else {
+				default:
 					versions = e.resourceVersionsLocked(t.nativeResources, &entry.series, mint, maxt, nil)
 				}
 				if len(versions) > 0 {
@@ -184,7 +227,16 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 					if !ok {
 						newest = math.MinInt64
 					}
-					all = append(all, selected{labels: entry.labels, versions: versions, newest: newest})
+					s := selected{versions: versions, newest: newest}
+					if opts.ByReference {
+						s.hash = entry.series.shardHash
+						if opts.HashWithoutName {
+							s.hashWithoutName = labels.StableHash(withoutMetricName{entry.labels})
+						}
+					} else {
+						s.labels = entry.labels
+					}
+					all = append(all, s)
 				}
 				return true
 			})
@@ -199,9 +251,12 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 	if usesSet {
 		e.shadowCheckSets(ctx, unsharded, compiled)
 	}
-	if opts.Unsorted && limit <= 0 {
+	switch {
+	case opts.ByReference:
+		// Its caller merges and matches series by their hashes, so they keep their shard order.
+	case opts.Unsorted && limit <= 0:
 		nativeResourcesPaths.unsorted.Add(1)
-	} else {
+	default:
 		slices.SortFunc(all, func(a, b selected) int { return labels.Compare(a.labels, b.labels) })
 	}
 	limited := limit > 0 && len(all) > limit
@@ -211,7 +266,11 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 	out := make([]NativeResourcesSeries, 0, len(all))
 	var builder promlabels.ScratchBuilder
 	for _, s := range all {
-		out = append(out, NativeResourcesSeries{Labels: toPromLabels(s.labels, &builder), Versions: s.versions, NewestSample: s.newest})
+		series := NativeResourcesSeries{LabelsHash: s.hash, LabelsHashWithoutName: s.hashWithoutName, Versions: s.versions, NewestSample: s.newest}
+		if !opts.ByReference {
+			series.Labels = toPromLabels(s.labels, &builder)
+		}
+		out = append(out, series)
 	}
 	return out, limited, len(seen), nil
 }

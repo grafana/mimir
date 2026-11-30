@@ -14,6 +14,7 @@ import (
 
 	"github.com/RoaringBitmap/roaring/roaring64"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/zeebo/xxh3"
 
 	"github.com/grafana/mimir/pkg/mimirpb"
 )
@@ -24,8 +25,8 @@ import (
 // series' runs hold references to their identities, and an identity's versions to their descriptions.
 
 // encodeResourceAttributes appends to into the canonical encoding of the attributes that are identifying, or not:
-// sorted by key, each its key, type and value. It's the dictionaries' key, which compares exactly, and what their
-// values decode from. order is scratch.
+// sorted by key, each its key, type and value. Its hash is the dictionaries' key, and it's what their values decode
+// from. order is scratch.
 func encodeResourceAttributes(into []byte, attributes []mimirpb.ResourceAttribute, identifying bool, order []int) ([]byte, []int) {
 	order = order[:0]
 	for i := range attributes {
@@ -152,12 +153,47 @@ func decodeResourceAttribute(encoded []byte, a *mimirpb.ResourceAttribute) bool 
 	return true
 }
 
+// ResourceHash is a native resource value's reference: the 128-bit xxh3 hash of its canonical encoding, seeded by its
+// kind and the encoding's version. A value of one kind has the same hash on every ingester, and an engine's
+// dictionary holds one value at most under a hash, so that a lookup can answer by reference.
+type ResourceHash struct{ Hi, Lo uint64 }
+
+// ResourceKind is a native resource value's kind, which seeds its hash.
+type ResourceKind uint8
+
+const (
+	ResourceIdentity ResourceKind = iota + 1
+	ResourceDescription
+)
+
+// resourceHashVersion is the version of the canonical encoding, and of the split of a resource's attributes into
+// identifying and descriptive ones, that the hashes are of. A change to either changes the version, so that the values
+// it encodes otherwise get other hashes rather than colliding with those of the old.
+const resourceHashVersion = 1
+
+// HashResourceValue returns the hash of a native resource value of kind, encoded canonically.
+func HashResourceValue(kind ResourceKind, encoded []byte) ResourceHash {
+	h := xxh3.Hash128Seed(encoded, resourceHashSeed(kind))
+	return ResourceHash{Hi: h.Hi, Lo: h.Lo}
+}
+
+func hashResourceValueString(kind ResourceKind, encoded string) ResourceHash {
+	h := xxh3.HashString128Seed(encoded, resourceHashSeed(kind))
+	return ResourceHash{Hi: h.Hi, Lo: h.Lo}
+}
+
+func resourceHashSeed(kind ResourceKind) uint64 {
+	return resourceHashVersion<<8 | uint64(kind)
+}
+
 // resourceDictionary holds an engine's distinct values of one kind, identities or descriptions, each once as its
 // canonical encoding, by id: like the metric metadata dictionary, ids are handed out with a reference, and a value
-// with none left goes at the next compaction.
+// with none left goes at the next compaction. Values are indexed by their hash, so that intern, a lookup by reference
+// and a fetch of values by their hashes share one index.
 type resourceDictionary struct {
 	mu   sync.Mutex
-	ids  map[string]uint32
+	kind ResourceKind
+	ids  map[ResourceHash]uint32
 	free []uint32
 	// The next id never given out; 0 is no value.
 	next  uint32
@@ -173,6 +209,7 @@ type resourcePage [resourcePageSize]resourceValue
 
 type resourceValue struct {
 	encoded string
+	hash    ResourceHash
 	refs    atomic.Int64
 }
 
@@ -180,8 +217,8 @@ type resourceValue struct {
 // the latest value's, or 0 when it's unknown.
 const resourceUnknown = uint32(1) << 31
 
-func newResourceDictionary() *resourceDictionary {
-	d := &resourceDictionary{ids: map[string]uint32{}, next: 1}
+func newResourceDictionary(kind ResourceKind) *resourceDictionary {
+	d := &resourceDictionary{kind: kind, ids: map[ResourceHash]uint32{}, next: 1}
 	d.pages.Store(&[]*resourcePage{})
 	return d
 }
@@ -193,13 +230,20 @@ func (d *resourceDictionary) entry(id uint32) *resourceValue {
 }
 
 // intern returns the id of the value encoded, with a reference that the caller releases, and whether it's new. A new
-// value isn't taken past maxBytes of the dictionaries' values, which total counts, or when allowNew refuses it: its id
-// is then 0.
+// value isn't taken past maxBytes of the dictionaries' values, which total counts, when allowNew refuses it, or when
+// another value has its hash: its id is then 0.
 func (d *resourceDictionary) intern(encoded []byte, total *atomic.Int64, maxBytes int64, allowNew func() bool) (uint32, bool) {
+	hash := HashResourceValue(d.kind, encoded)
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if id, ok := d.ids[string(encoded)]; ok {
-		d.entry(id).refs.Add(1)
+	if id, ok := d.ids[hash]; ok {
+		value := d.entry(id)
+		if value.encoded != string(encoded) {
+			// A reference has to name one value, so the other is refused, as over a limit. At 128 bits, that takes a
+			// crafted collision rather than a chance one.
+			return 0, false
+		}
+		value.refs.Add(1)
 		return id, false
 	}
 	if maxBytes > 0 && total.Load()+int64(len(encoded)) > maxBytes || allowNew != nil && !allowNew() {
@@ -222,8 +266,9 @@ func (d *resourceDictionary) intern(encoded []byte, total *atomic.Int64, maxByte
 	value := d.entry(id)
 	// Copied, so that it refers to nothing of the request or record it came from.
 	value.encoded = string(encoded)
+	value.hash = hash
 	value.refs.Store(1)
-	d.ids[value.encoded] = id
+	d.ids[hash] = id
 	d.values.Add(1)
 	d.bytes.Add(int64(len(encoded)))
 	total.Add(int64(len(encoded)))
@@ -249,12 +294,33 @@ func (d *resourceDictionary) value(id uint32) string {
 	return d.entry(id).encoded
 }
 
+// hashOf returns the hash of the value id, and false for no value, for a caller that keeps the value from being
+// reclaimed, as a reference does.
+func (d *resourceDictionary) hashOf(id uint32) (ResourceHash, bool) {
+	if id&^resourceUnknown == 0 {
+		return ResourceHash{}, false
+	}
+	return d.entry(id).hash, true
+}
+
+// byHash returns the encoding of the value with hash, if the dictionary holds it. It's read under the lock, since a
+// reclaim can hand the value's id to another value after; the encoding itself never changes.
+func (d *resourceDictionary) byHash(hash ResourceHash) (string, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	id, ok := d.ids[hash]
+	if !ok {
+		return "", false
+	}
+	return d.entry(id).encoded, true
+}
+
 // reclaim drops the values without references, calling dropped with each one's id first, and returns how many.
 func (d *resourceDictionary) reclaim(total *atomic.Int64, dropped func(id uint32)) int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	reclaimed := 0
-	for encoded, id := range d.ids {
+	for hash, id := range d.ids {
 		value := d.entry(id)
 		if value.refs.Load() > 0 {
 			continue
@@ -262,10 +328,10 @@ func (d *resourceDictionary) reclaim(total *atomic.Int64, dropped func(id uint32
 		if dropped != nil {
 			dropped(id)
 		}
-		delete(d.ids, encoded)
+		delete(d.ids, hash)
 		d.free = append(d.free, id)
-		d.bytes.Add(-int64(len(encoded)))
-		total.Add(-int64(len(encoded)))
+		d.bytes.Add(-int64(len(value.encoded)))
+		total.Add(-int64(len(value.encoded)))
 		*value = resourceValue{}
 		reclaimed++
 	}
@@ -377,7 +443,7 @@ type resources struct {
 // newResources returns an engine's native resources, whose reverse index has the indexed descriptive attributes, and
 // which call onLimited, if set, with each change over a limit.
 func newResources(indexed []string, onLimited func(ResourceLimit)) *resources {
-	r := &resources{identities: newResourceDictionary(), descriptions: newResourceDictionary(), state: newResourceIdentities()}
+	r := &resources{identities: newResourceDictionary(ResourceIdentity), descriptions: newResourceDictionary(ResourceDescription), state: newResourceIdentities()}
 	set := make(map[string]struct{}, len(indexed))
 	for _, name := range indexed {
 		set[name] = struct{}{}
@@ -1139,6 +1205,76 @@ func (e *Engine) resourceVersionsMemoized(m *shardResources, series *Series, min
 	}
 	*scratch = copied
 	return into
+}
+
+// resourceVersionsByReference is resourceVersionsLocked with each version's values by their hashes, which it copies
+// under the resources' lock, as resourceVersionsMemoized copies their encodings, rather than decoding them. The
+// series' runs and the identities' versions keep the values from being reclaimed while the lock is held.
+func (e *Engine) resourceVersionsByReference(m *shardResources, series *Series, mint, maxt int64, into []ResourceVersion) []ResourceVersion {
+	var buf [8]resourceRun
+	runs := m.runsOf(series, buf[:0])
+	r := e.resources
+	r.state.mu.Lock()
+	defer r.state.mu.Unlock()
+	for i, run := range runs {
+		end := int64(math.MaxInt64)
+		if i+1 < len(runs) {
+			end = runs[i+1].from
+		}
+		if run.from > maxt || end <= mint {
+			continue
+		}
+		identity, hasIdentity := r.identities.hashOf(run.id)
+		if !hasIdentity {
+			into = append(into, ResourceVersion{EffectiveFrom: run.from, Coalesced: true})
+			continue
+		}
+		versions := r.state.versions[run.id&^resourceUnknown]
+		if len(versions) == 0 {
+			into = append(into, ResourceVersion{EffectiveFrom: run.from, IdentityHash: identity, HasIdentity: true, Coalesced: run.id&resourceUnknown != 0})
+			continue
+		}
+		for j, v := range versions {
+			// As in resourceVersionsLocked.
+			from, to := run.from, end
+			if j > 0 {
+				from = max(from, v.from)
+			}
+			if j+1 < len(versions) {
+				to = min(to, versions[j+1].from)
+			}
+			if from >= to || from > maxt || to <= mint {
+				continue
+			}
+			description, hasDescription := r.descriptions.hashOf(v.id)
+			into = append(into, ResourceVersion{
+				EffectiveFrom:   from,
+				IdentityHash:    identity,
+				HasIdentity:     true,
+				DescriptionHash: description,
+				HasDescription:  hasDescription,
+				Coalesced:       run.id&resourceUnknown != 0 || v.id&resourceUnknown != 0,
+			})
+		}
+	}
+	return into
+}
+
+// NativeResourceValue returns the canonical encoding of the engine's native resource value of kind with hash, as a
+// lookup by reference answers it, if the engine still holds it. DecodeResourceAttributes decodes it.
+func (e *Engine) NativeResourceValue(kind ResourceKind, hash ResourceHash) (string, bool) {
+	switch kind {
+	case ResourceIdentity:
+		return e.resources.identities.byHash(hash)
+	case ResourceDescription:
+		return e.resources.descriptions.byHash(hash)
+	}
+	return "", false
+}
+
+// DecodeResourceAttributes decodes a native resource value's canonical encoding, as NativeResourceValue returns it.
+func DecodeResourceAttributes(encoded string) []mimirpb.ResourceAttribute {
+	return decodeResourceAttributes(encoded, nil)
 }
 
 // ResourceStats returns the engine's native resources as its metrics report them.

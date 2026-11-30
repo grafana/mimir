@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/prometheus/common/model"
@@ -307,6 +308,45 @@ func TestResourcesAreReleased(t *testing.T) {
 	require.Empty(t, r.state.versions)
 	require.Zero(t, m.series)
 	require.Zero(t, m.runs)
+}
+
+// A dictionary finds a value by its hash, which its kind seeds, until a reclaim drops it; the freed id then goes to
+// another value, which only its own hash finds. A dictionary restored from a snapshot's image, which keeps no hashes,
+// hashes its values as intern did.
+func TestResourceDictionary_ByHash(t *testing.T) {
+	encode := func(service string) []byte {
+		encoded, _ := encodeResourceAttributes(nil, []mimirpb.ResourceAttribute{{Key: "service.name", StringValue: service}}, true, nil)
+		return encoded
+	}
+	hashA, hashB := HashResourceValue(ResourceIdentity, encode("a")), HashResourceValue(ResourceIdentity, encode("b"))
+	require.NotEqual(t, hashA, HashResourceValue(ResourceDescription, encode("a")), "a value's kind seeds its hash")
+	var total atomic.Int64
+	d := newResourceDictionary(ResourceIdentity)
+	id, _ := d.intern(encode("a"), &total, 0, nil)
+	found, ok := d.byHash(hashA)
+	require.True(t, ok)
+	require.Equal(t, string(encode("a")), found)
+
+	d.mu.Lock()
+	image := d.imageLocked()
+	d.mu.Unlock()
+	restored := newResourceDictionary(ResourceIdentity)
+	restored.restore(image, &atomic.Int64{})
+	found, ok = restored.byHash(hashA)
+	require.True(t, ok)
+	require.Equal(t, string(encode("a")), found)
+
+	d.release(id)
+	require.Equal(t, 1, d.reclaim(&total, nil))
+	_, ok = d.byHash(hashA)
+	require.False(t, ok, "a reclaimed value isn't found")
+	reused, _ := d.intern(encode("b"), &total, 0, nil)
+	require.Equal(t, id, reused, "the precondition: the reclaimed id is the next value's")
+	_, ok = d.byHash(hashA)
+	require.False(t, ok, "the old hash doesn't find the id's new value")
+	found, ok = d.byHash(hashB)
+	require.True(t, ok)
+	require.Equal(t, string(encode("b")), found)
 }
 
 // Ingesting, looking up, evicting series and reclaiming values at once keep every reference count right.
