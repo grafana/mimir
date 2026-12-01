@@ -17,6 +17,7 @@
 * [CHANGE] Compactor: Stabilize `-compactor.first-level-compaction-skip-future-max-time` to `true` and `-compactor.first-level-compaction-ooo-wait-period` to 5 minutes, both of which have been shown to improve batching during the split phase and reduce the total volume of L2 blocks in deployments with lots of out-of-order writes. #16464
 * [CHANGE] Compactor: Sparse index-header generation for compacted blocks is now required. A failure to build a block's sparse index-header now fails the compaction job, instead of just skipping the upload of that block's sparse index-header. #16657
 * [CHANGE] Querier, Store-gateway: Remove support for opaque GRPC hint types between queriers and store-gateways. Note that this change requires upgrading from Mimir 3.2. See associated release notes for more information. #16481
+* [CHANGE] Ingester: `-ingester.native-histograms-ingestion-enabled` is no longer experimental. #17550
 * [CHANGE] Ingester: Rename experimental index lookup planning metrics from `cortex_ingester_lookup_planning_*` to `cortex_tsdb_index_lookup_planning_*` to reflect they are component-agnostic. #16665
   [CHANGE] Query-frontend: Deprecate the flag `-query-frontend.log-queries-longer-than` since it is redundant with query stats logging. #16655
 * [CHANGE] Query-frontend: The `query stats` log line no longer includes stats that an endpoint never sets. For example, label values requests no longer log `fetched_series_count` or `sharded_queries`. As a result, the fetched series and fetched chunks panels of the `Mimir / Slow queries` dashboard no longer include zero values from these requests. #16760
@@ -59,7 +60,7 @@
 * [FEATURE] Ingester, distributor: Add experimental per-tenant threshold `-ingester.label-value-bytes-metric-threshold` on the total size of a label name's distinct values held in memory. Ingesters report label names over the threshold through the `cortex_ingester_label_value_bytes_over_threshold` metric, and don't reject anything themselves. The distributor rejects series with a value for a label name listed in `-validation.blocked-label-names-for-label-value-bytes`. Disabled by default. #16714
 * [FEATURE] MQE: Add experimental functionality to expose per-selector query cost information. Cost information is only exposed when MQE remote execution is enabled, MQE is used for query sharding, MQE is used for splitting and caching, for JSON responses from the query-frontend. #16613 #16619 #16652 #16653 #16692 #17023
 * [FEATURE] Alertmanager: Add Jira as a supported integration. #16870
-* [FEATURE] Ingester: Add the experimental `-ingester.partition-ring.create-partitions-with-derived-tokens` and `-ingester.partition-ring.max-derived-token-partitions` flags, allowing ingesters to create partitions with tokens derived from the partition ID instead of storing them in the partition ring, which reduces the size of the memberlist state. Before you enable `-ingester.partition-ring.create-partitions-with-derived-tokens` on the ingesters, ensure that `-ingester.partition-ring.max-derived-token-partitions` is applied to all partition ring readers and ingesters, with a value higher than the highest partition ID. Partition IDs at or above the maximum are rejected, and readers that don't have the maximum yet fail when an ingester creates a partition with derived tokens. #16763
+* [FEATURE] Ingester: Add the experimental `-ingester.partition-ring.use-derived-tokens` and `-ingester.partition-ring.max-derived-token-partitions` flags, allowing ingesters to configure partitions with tokens derived from the partition ID instead of storing them in the partition ring, which reduces the size of the memberlist state. Before you enable `-ingester.partition-ring.use-derived-tokens` on the ingesters, ensure that `-ingester.partition-ring.max-derived-token-partitions` is applied to all partition ring readers and ingesters, with a value higher than the highest partition ID. Partition IDs at or above the maximum are rejected, and readers that don't have the maximum yet fail when an ingester creates a partition with derived tokens. #16763 #17563
 * [FEATURE] Memcached: Add experimental `-<prefix>.memcached.free-list-shards` flag to optionally stripe the free connection list over multiple shards to reduce lock contention. #17293
 * [FEATURE] Mimirtool: Add the experimental `--partition.derived-tokens` flag to `mimirtool partition-ring add-partition` to add partitions with tokens derived from the partition ID instead of stored in the ring. #16763
 * [FEATURE] Ingester, Block-builder: Add the experimental `-blocks-storage.tsdb.histogram-chunk-encoding` flag (per-tenant `histogram_chunk_encoding` limit) to select the encoding used for new native histogram chunks (`histogram` or `histogram_st`). `histogram_st` selects the start-timestamp-capable encodings for both integer and float histogram chunks. The overrides-exporter can export it as a numeric value (`5` for `histogram`, `8` for `histogram_st`) when `histogram_chunk_encoding` is added to `-overrides-exporter.enabled-metrics`. #16705
@@ -135,10 +136,12 @@
 * [ENHANCEMENT] All: Reduce the CPU time that YAML encoding uses, for example in the ruler list rules API. #17522
 * [ENHANCEMENT] Usage-tracker: Reuse the temporary series buffer when loading snapshots, instead of allocating one for every tenant in every snapshot. #14904
 * [ENHANCEMENT] Ruler: Add the experimental `-ruler.list-rules-encode-concurrency` flag. When the value is more than 1, the list rule groups API encodes up to that number of namespaces at the same time. This reduces the encode time for tenants with many namespaces. The response body does not change. Disabled (`0`) by default. #17393
+* [ENHANCEMENT] Ingest storage: Add the experimental `-ingest-storage.kafka.api-versions-max-version` flag to set the highest ApiVersions request version the Kafka client sends. It defaults to 4, so the client keeps working with Kafka-compatible backends that close the connection on ApiVersions v5, such as WarpStream. #17560
 * [BUGFIX] Ruler: Count write requests rejected by the tenant request-rate, ingestion-rate or active-series limits as `client_error` in `cortex_ruler_write_requests_failed_total`, so they no longer trigger `MimirRulerTooManyFailedPushes`. Ingester overload is still counted as `server_error`. #17302
 * [BUGFIX] Usage-tracker: Reject invalid tenant IDs when accepting tracking requests, skip invalid IDs when replaying events and loading snapshots, and log metric collection errors without panicking on invalid tenant labels. #16850
 * [BUGFIX] Distributor: When a tenant has OTLP native delta ingestion disabled, drop only the delta metrics from an OTLP request and log a warning, instead of rejecting the whole request. #17506
 * [BUGFIX] Store-gateway: Allow cancelling prepare-shutdown when the sync directory does not exist. #16049
+* [BUGFIX] Distributor: Close zstd decoders after reading zstd-compressed write and OTLP requests, fixing a goroutine leak. #17466
 * [BUGFIX] Distributor: Fix the Influx push endpoint writing a gRPC status code (for example `14` for `Unavailable`) as the HTTP response status when a push fails with a plain gRPC error, which produced an invalid response or a panic. Such errors are mapped to HTTP 503 instead. #16851
 * [BUGFIX] Block-builder: Write the start timestamp zero sample injected for native histograms with the series' `Schema`, `ZeroThreshold` and `CustomValues`, so that queries whose range covers it keep the series' bucket resolution. #16693
 * [BUGFIX] Compactor: Honor the per-tenant `float_chunk_encoding` limit (`-ingester.float-chunk-encoding`) when re-encoding float chunks during compaction. Previously the compactor was built without a float chunk encoding, so every float chunk it re-encoded was written back as `xor`, undoing `xor2` for tenants that had it enabled. Only chunks that overlap in time are re-encoded, so compacted blocks can stay mixed-encoding, and blocks already compacted are not repaired. #16488
@@ -206,6 +209,7 @@
 * [BUGFIX] MQE: Fix an issue where only part of a query that couldn't return results was optimized, resulting in trying to remotely execute an invalid query plan. #17152
 * [BUGFIX] Alertmanager: Fix tenants without a configuration getting no Alertmanager when the fallback configuration (`-alertmanager.configs.fallback`) fails validation. For example, the fallback loads files or has an SNS receiver without explicit credentials. The load-time validation added in #17315 now checks tenant configuration only. #17399
 * [BUGFIX] Admin: Use relative links for the config, runtime config and ingester links in the administration web UI, so that they work when the UI is served behind a reverse proxy that adds a path prefix. #17271
+* [BUGFIX] MQE: Fix "could not find selector for node" errors when planning an instant query with a spun-off subquery whose expression has no selectors after optimization, such as `(sum(foo{a="1",a="2"}) or vector(0))`, when subquery spin-off runs inside the Mimir query engine with remote execution enabled. #17453
 * [BUGFIX] MQE: Fix queries failing with `has conflicting drop name values in different ranges / extents` when splitting and caching inside MQE is enabled with delayed name removal, and a series without a metric name comes from a name-dropping expression in only some of the split ranges, for example from different sides of `or`. #17454
 * [BUGFIX] MQE: Fix `quantile`, `quantile_over_time` and `mad_over_time` returning a value with a rounding error, or `0` for very small values, when the quantile falls between two identical values. MQE now returns that value exactly, the same as the Prometheus engine. #17444
 * [BUGFIX] Query-frontend: Fix retried POST requests to the label names, label values, series, cardinality and active series endpoints being sent without their body. Retries dropped the parameters sent in the body, such as `match[]`, so a retried label names or label values request could return results for all series. #17445
@@ -213,6 +217,8 @@
 * [BUGFIX] Ruler: Fix rule groups running on two rulers, or on no ruler, when rulers start together, for example in a rollout. This lasted up to `-ruler.poll-interval`. A new ruler now syncs again if the ring changed during its start-up or another ruler is still `JOINING`, with `reason="first-run"` in `cortex_ruler_sync_rules_total`. It skips this sync while most rulers are `JOINING`, to avoid a loop of out-of-memory restarts on many rulers in a cold start. #17513
 * [BUGFIX] Ingester: Fix the partition reader logging an error and waiting for the full backoff when the Kafka client reports that a broker connection died. This error is now retried immediately, as intended. #17495
 * [BUGFIX] Mimirtool: Stop `mimirtool rules get` from printing the API request path to stdout before the rule group, which made the output invalid YAML. #17440
+* [BUGFIX] Distributor: Preserve rule outputs with HA labels when the ruler writes through a remote distributor. For outputs whose replica label was previously removed, instant queries can see both series identities during the upgrade and the query lookback window that follows. #17552
+* [BUGFIX] Ingester, block-builder: Fix per-tenant TSDBs reloading blocks and m-mapping head chunks every second instead of every minute, which increased CPU usage since Mimir 3.1.0. #17555
 
 ### Mixin
 
@@ -227,6 +233,7 @@
 * [CHANGE] Use cAdvisor container counters for Kubernetes disk read and write panels, so namespace filters apply directly and rates reflect workload I/O. (#17030)
 * [FEATURE] Block-builder: add jsonnet for deploying the experimental block-builder and block-builder-scheduler. Enable with `block_builder.enabled: true`. #16175 #16337
 * [FEATURE] Alerts: Add `MimirBlockedQueryRuleExpired` and `MimirLimitedQueryRuleExpired`, firing when a `blocked_queries`/`limited_queries` rule's `expires_at` has passed. #16395
+* [FEATURE] Alerts: Add `MimirIngesterPartitionsNearDerivedTokensMax`, firing when the IDs of ingester partitions using derived tokens are close to the lowest `-ingester.partition-ring.max-derived-token-partitions`. #17047
 * [FEATURE] Dashboards: Add a "Query blocking and rate limiting" row to the `Mimir / Queries` dashboard, showing blocked and limited queries by tenant and expired blocked/limited-query rules by tenant. #16395
 * [FEATURE] Dashboards: Add "Rule group sync" and "Rule group ownership" rows to the `Mimir / Ruler` dashboard, showing what triggered each sync and how rule groups are spread across replicas. #16677
 * [ENHANCEMENT] Add the `compactor_standalone_enabled` config option (enabled by default) to hide standalone-mode compactor panels and alerts, and stop collapsing scheduler-mode dashboard rows. #16239
@@ -266,6 +273,7 @@
 * [FEATURE] Allow common (`mimirComponentAnnotations`) and per-component annotations (`<component>_annotations`) to be set on each Mimir component. #17143
 * [FEATURE] Add the optional `memcached-cardinality` cache for query-frontend cardinality estimates. Set `cache_cardinality_enabled: true` to deploy it. Requires `cache_frontend_enabled`. #17173
 * [FEATURE] Add the experimental usage-tracker. Set `usage_tracker_enabled: true` and `usage_tracker_snapshots_bucket_name` to deploy it. Requires `ingest_storage_enabled`. Set `usage_tracker_hpa_enabled: true` to autoscale it with KEDA, and `usage_tracker_deletion_protection_enabled: true` to protect its StatefulSets from deletion. With `multi_zone_write_path_enabled`, each usage-tracker zone runs in its own availability zone. #17387
+* [FEATURE] Add the `ingest_storage_partition_ring_max_derived_token_partitions` and `ingest_storage_partition_ring_use_derived_tokens` config options to configure derived partition tokens in the ingester partition ring. #17047
 * [ENHANCEMENT] Add `multi_zone_ingester_zpdb_cross_zone_eviction_delay` config option to set `crossZoneEvictionDelay` on the ingester `ZoneAwarePodDisruptionBudget`. Defaults to `20m` when `ingest_storage_enabled` is true, and to unset otherwise. #16271
 * [ENHANCEMENT] Compactor: Allow the drain autoscaler's speed estimates to be read from recording rules. #16283
 * [ENHANCEMENT] Updated rollout-operator jsonnet library to v0.39.0. #16440
@@ -296,8 +304,24 @@
 * [ENHANCEMENT] query-tee: Add per-backend `include_tenants` option to the `-backend.config-file` configuration. Only requests whose `X-Scope-OrgID` tenants are all included are sent to that backend, while the preferred backend always receives all traffic. #16879
 * [ENHANCEMENT] query-tee: Proxy the `/api/v1/format_query` and `/api/v1/search/*` endpoints to all backends. #16879 #17067
 * [ENHANCEMENT] query-tee: Add support for pprof profiling endpoints (`/debug/pprof/*`). These are exposed on the metrics port (`-server.metrics-port`). #17090 #17159 #17160
+* [ENHANCEMENT] kafkatool: Cap the ApiVersions request at version 4, so the tool keeps working with Kafka-compatible backends that close the connection on ApiVersions v5, such as WarpStream. #17560
 * [BUGFIX] query-tee: Don't serve the `/debug/pprof/*` endpoints from the preferred backend when `-proxy.passthrough-non-registered-routes` is enabled. #17090 #17159
 * [BUGFIX] query-tee: Forward the `Server-Timing` response header from the backend whose response is returned, so clients get the query stats the query-frontend reports. #17502
+## 3.2.7
+
+### Grafana Mimir
+
+* [BUGFIX] Alertmanager: Fix tenants without a configuration getting no Alertmanager when the fallback configuration (`-alertmanager.configs.fallback`) fails validation. For example, the fallback loads files or has an SNS receiver without explicit credentials. The load-time validation added in #17320 now checks tenant configuration only. #17435
+* [BUGFIX] Ingester, block-builder: Fix per-tenant TSDBs reloading blocks and m-mapping head chunks every second instead of every minute, which increased CPU usage since Mimir 3.1.0. #17555
+
+## 3.2.6
+
+### Grafana Mimir
+
+* [BUGFIX] Upgrade Go to 1.26.11 to address [CVE-2026-97054](https://pkg.go.dev/vuln/GO-2026-6859). #17376
+* [BUGFIX] Update `github.com/klauspost/compress` to v1.20.2 to address [CVE-2026-116591](https://pkg.go.dev/vuln/GO-2026-6865). #17209
+* [BUGFIX] Update the OpenTelemetry libraries to v1.47.0 to address [CVE-2026-81871](https://nvd.nist.gov/vuln/detail/CVE-2026-81871), [CVE-2026-81872](https://pkg.go.dev/vuln/GO-2026-6615), and [CVE-2026-128085](https://github.com/advisories/GHSA-q7gw-24fr-5p69). #17394
+
 ## 3.2.5
 
 ### Grafana Mimir

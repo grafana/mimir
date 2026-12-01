@@ -44,6 +44,32 @@ func TestConfig_Validate(t *testing.T) {
 				cfg.KafkaConfig.Topic = "test"
 			},
 		},
+		"should pass if the ApiVersions max version is 0": {
+			setup: func(cfg *Config) {
+				cfg.Enabled = true
+				cfg.KafkaConfig.Address = flagext.StringSliceCSV{"localhost"}
+				cfg.KafkaConfig.Topic = "test"
+				cfg.KafkaConfig.APIVersionsMaxVersion = 0
+			},
+		},
+		"should fail if the ApiVersions max version is negative": {
+			setup: func(cfg *Config) {
+				cfg.Enabled = true
+				cfg.KafkaConfig.Address = flagext.StringSliceCSV{"localhost"}
+				cfg.KafkaConfig.Topic = "test"
+				cfg.KafkaConfig.APIVersionsMaxVersion = -1
+			},
+			expectedErr: ErrInvalidAPIVersionsMaxVersion,
+		},
+		"should fail if the ApiVersions max version is higher than the Kafka client supports": {
+			setup: func(cfg *Config) {
+				cfg.Enabled = true
+				cfg.KafkaConfig.Address = flagext.StringSliceCSV{"localhost"}
+				cfg.KafkaConfig.Topic = "test"
+				cfg.KafkaConfig.APIVersionsMaxVersion = supportedAPIVersionsMaxVersion() + 1
+			},
+			expectedErr: ErrInvalidAPIVersionsMaxVersion,
+		},
 		"should pass if backend is explicitly set to warpstream": {
 			setup: func(cfg *Config) {
 				cfg.Enabled = true

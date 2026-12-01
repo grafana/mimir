@@ -171,6 +171,7 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 	oooTW := i.limits.OutOfOrderTimeWindow(userID)
 	engine := &prometheusEngine{
 		blockDuration:     blockRanges[0],
+		logger:            userLogger,
 		blockMinRetention: i.cfg.BlocksStorageConfig.TSDB.Retention,
 	}
 
@@ -179,6 +180,7 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 		RetentionDuration:                    i.cfg.BlocksStorageConfig.TSDB.Retention.Milliseconds(),
 		MinBlockDuration:                     blockRanges[0],
 		MaxBlockDuration:                     blockRanges[len(blockRanges)-1],
+		BlockReloadInterval:                  time.Minute, // Set explicitly, since some TSDB versions raise an unset interval to 1s instead of defaulting to 1m.
 		NoLockfile:                           true,
 		StripeSize:                           i.cfg.BlocksStorageConfig.TSDB.StripeSize,
 		HeadChunksWriteBufferSize:            i.cfg.BlocksStorageConfig.TSDB.HeadChunksWriteBufferSize,
@@ -260,8 +262,6 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 		}
 	}
 	userDB.setLastUpdate(lastUpdateTime)
-
-	engine.shippingLogger = userLogger
 
 	// Create a new shipper for this database
 	if i.cfg.BlocksStorageConfig.TSDB.IsBlocksShippingEnabled() {
@@ -634,7 +634,7 @@ func (i *Ingester) closeAndDeleteUserTSDBIfIdle(userID string) tsdbCloseCheckRes
 	// We need to remove these series from series count.
 	i.seriesCount.Sub(int64(userDB.Head().NumSeries()))
 
-	dir := userDB.prometheusDB().Dir()
+	dir := i.cfg.BlocksStorageConfig.TSDB.BlocksDir(userID)
 
 	if err := userDB.Close(); err != nil {
 		level.Error(i.logger).Log("msg", "failed to close idle TSDB", "user", userID, "err", err)

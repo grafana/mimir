@@ -241,6 +241,8 @@ The following features are currently experimental:
     - all flags beginning with `-ingest-storage.kafka.warpstream-`
   - Kafka write request timeout overhead
     - `-ingest-storage.kafka.write-timeout-overhead`
+  - Highest Kafka ApiVersions request version
+    - `-ingest-storage.kafka.api-versions-max-version`
 - Querier
   - [Query cost estimation HTTP endpoints](../../references/http-api/#query-cost) `/api/v1/query_cost` and `/api/v1/query_range_cost`
     - `-querier.experimental-query-cost-api-enabled`
@@ -353,7 +355,7 @@ The following features are currently experimental:
   - `-memberlist.cas-retry-min-backoff`
   - `-memberlist.cas-retry-max-backoff`
 - Derived partition tokens in the ingester partition ring
-  - `-ingester.partition-ring.create-partitions-with-derived-tokens`
+  - `-ingester.partition-ring.use-derived-tokens`
   - `-ingester.partition-ring.max-derived-token-partitions`
 - Template of the ingester links on the ingester ring status page
   - `-ingester.ring.status-page-ingester-link-template`

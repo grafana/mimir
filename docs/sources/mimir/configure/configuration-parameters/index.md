@@ -1521,15 +1521,15 @@ partition_ring:
   # CLI flag: -ingester.partition-ring.delete-inactive-partition-after
   [delete_inactive_partition_after: <duration> | default = 13h]
 
-  # (experimental) When the ingester creates its partition, create it with
-  # tokens that are derived from the partition ID instead of storing the tokens
-  # in the partition ring. Only ingesters, which create partitions, read this
-  # flag. Before you enable it, ensure that
+  # (experimental) Use tokens that are derived from the partition ID instead of
+  # storing the tokens in the partition ring. At startup, the ingester switches
+  # its partition to the configured token scheme. Only ingesters, which manage
+  # partitions, read this flag. Before you enable it, ensure that
   # -ingester.partition-ring.max-derived-token-partitions is applied to all
   # partition ring readers and ingesters, with a value higher than the highest
   # partition ID.
-  # CLI flag: -ingester.partition-ring.create-partitions-with-derived-tokens
-  [create_partitions_with_derived_tokens: <boolean> | default = false]
+  # CLI flag: -ingester.partition-ring.use-derived-tokens
+  [use_derived_tokens: <boolean> | default = false]
 
   # (experimental) Partitions with an ID lower than this value can use derived
   # tokens. Set it on all partition ring readers and ingesters. Components that
@@ -4874,9 +4874,9 @@ The `limits` block configures default and per-tenant limits imposed by component
 # CLI flag: -ingester.early-head-compaction-min-estimated-series-reduction-percentage
 [early_head_compaction_min_estimated_series_reduction_percentage: <int> | default = 15]
 
-# (experimental) Enable ingestion of native histogram samples. If false, native
-# histogram samples are ignored without an error. To query native histograms
-# with query-sharding enabled make sure to set
+# Enable ingestion of native histogram samples. If false, native histogram
+# samples are ignored without an error. To query native histograms with
+# query-sharding enabled make sure to set
 # -query-frontend.query-result-response-format to 'protobuf'.
 # CLI flag: -ingester.native-histograms-ingestion-enabled
 [native_histograms_ingestion_enabled: <boolean> | default = true]
@@ -5911,6 +5911,15 @@ kafka:
   # latency.
   # CLI flag: -ingest-storage.kafka.write-timeout-overhead
   [write_timeout_overhead: <duration> | default = 2s]
+
+  # (experimental) The highest ApiVersions request version the Kafka client
+  # sends, up to the highest version the client supports. The default of 4 keeps
+  # the client compatible with Kafka-compatible backends that close the
+  # connection on ApiVersions v5, such as WarpStream. 0 removes the cap, so the
+  # client sends the highest version it supports. All other requests stay capped
+  # at Kafka 3.9.
+  # CLI flag: -ingest-storage.kafka.api-versions-max-version
+  [api_versions_max_version: <int> | default = 4]
 
   # (experimental) Mark an agent as slow when its window-average latency exceeds
   # this multiple of the cluster baseline. Only applies when

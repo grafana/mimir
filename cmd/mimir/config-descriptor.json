@@ -4805,12 +4805,12 @@
             },
             {
               "kind": "field",
-              "name": "create_partitions_with_derived_tokens",
+              "name": "use_derived_tokens",
               "required": false,
-              "desc": "When the ingester creates its partition, create it with tokens that are derived from the partition ID instead of storing the tokens in the partition ring. Only ingesters, which create partitions, read this flag. Before you enable it, ensure that -ingester.partition-ring.max-derived-token-partitions is applied to all partition ring readers and ingesters, with a value higher than the highest partition ID.",
+              "desc": "Use tokens that are derived from the partition ID instead of storing the tokens in the partition ring. At startup, the ingester switches its partition to the configured token scheme. Only ingesters, which manage partitions, read this flag. Before you enable it, ensure that -ingester.partition-ring.max-derived-token-partitions is applied to all partition ring readers and ingesters, with a value higher than the highest partition ID.",
               "fieldValue": null,
               "fieldDefaultValue": false,
-              "fieldFlag": "ingester.partition-ring.create-partitions-with-derived-tokens",
+              "fieldFlag": "ingester.partition-ring.use-derived-tokens",
               "fieldType": "boolean",
               "fieldCategory": "experimental"
             },
@@ -6127,8 +6127,7 @@
           "fieldValue": null,
           "fieldDefaultValue": true,
           "fieldFlag": "ingester.native-histograms-ingestion-enabled",
-          "fieldType": "boolean",
-          "fieldCategory": "experimental"
+          "fieldType": "boolean"
         },
         {
           "kind": "field",
@@ -9935,6 +9934,17 @@
               "fieldDefaultValue": 2000000000,
               "fieldFlag": "ingest-storage.kafka.write-timeout-overhead",
               "fieldType": "duration",
+              "fieldCategory": "experimental"
+            },
+            {
+              "kind": "field",
+              "name": "api_versions_max_version",
+              "required": false,
+              "desc": "The highest ApiVersions request version the Kafka client sends, up to the highest version the client supports. The default of 4 keeps the client compatible with Kafka-compatible backends that close the connection on ApiVersions v5, such as WarpStream. 0 removes the cap, so the client sends the highest version it supports. All other requests stay capped at Kafka 3.9.",
+              "fieldValue": null,
+              "fieldDefaultValue": 4,
+              "fieldFlag": "ingest-storage.kafka.api-versions-max-version",
+              "fieldType": "int",
               "fieldCategory": "experimental"
             },
             {
