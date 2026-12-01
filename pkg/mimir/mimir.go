@@ -298,6 +298,10 @@ func (c *Config) Validate(log log.Logger) error {
 	if err := c.Compartments.Validate(); err != nil {
 		return errors.Wrap(err, "invalid compartments config")
 	}
+
+	if err := c.validateQueryStoreAfterAndIgnoreBlocksWithin(); err != nil {
+		return err
+	}
 	if c.Compartments.Enabled {
 		if !c.IngestStorage.Enabled {
 			return errors.New("compartments require ingest storage to be enabled")

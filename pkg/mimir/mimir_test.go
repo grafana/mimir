@@ -1029,6 +1029,50 @@ func TestConfig_ValidateLimits(t *testing.T) {
 	}
 }
 
+// validateQueryStoreAfterAndIgnoreBlocksWithin validates that the
+// -querier.query-store-after and -blocks-storage.bucket-store.ignore-blocks-within
+// flags are set consistently when running in monolithic (single binary) mode.
+//
+// In monolithic mode a single process runs the query-frontend, querier and
+// store-gateway. The query-frontend must not query blocks newer than the ones
+// the store-gateway is allowed to load, otherwise queries fail with
+// "consistency check failed". This validation catches the misconfiguration at
+// startup instead of surfacing it as a runtime query error.
+func (c *Config) validateQueryStoreAfterAndIgnoreBlocksWithin() error {
+	// Only relevant in monolithic mode, where a single process runs both the
+	// querier and the store-gateway.
+	if !c.isAnyModuleExplicitlyTargeted() || c.Target == nil {
+		return nil
+	}
+
+	isQuerierEnabled := false
+	isStoreGatewayEnabled := false
+	for _, t := range c.Target {
+		if t == Querier {
+			isQuerierEnabled = true
+		}
+		if t == StoreGateway {
+			isStoreGatewayEnabled = true
+		}
+	}
+
+	if !isQuerierEnabled || !isStoreGatewayEnabled {
+		return nil
+	}
+
+	queryStoreAfter := c.Querier.QueryStoreAfter
+	ignoreBlocksWithin := c.BlocksStorage.BucketStore.IgnoreBlocksWithin
+
+	if queryStoreAfter > 0 && ignoreBlocksWithin > 0 && queryStoreAfter < ignoreBlocksWithin {
+		return fmt.Errorf(
+			"invalid configuration: -querier.query-store-after (querier.query_store_after = %s) must be greater than or equal to -blocks-storage.bucket-store.ignore-blocks-within (blocks_storage.bucket_store.ignore_blocks_within = %s) when running in monolithic mode",
+			queryStoreAfter, ignoreBlocksWithin,
+		)
+	}
+
+	return nil
+}
+
 func TestConfig_validateFilesystemPaths(t *testing.T) {
 	cwd, err := os.Getwd()
 	require.NoError(t, err)
