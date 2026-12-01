@@ -1611,6 +1611,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Max size of the pooled buffers used for marshaling write requests. If 0, no max size is enforced.
   -distributor.merge-duplicate-timeseries
     	[experimental] Merge timeseries that share the same label set and created timestamp within a single write request, so that duplicate samples within that same request are deduplicated and counted in cortex_discarded_samples_total instead of being silently dropped by ingesters.
+  -distributor.nhcb-to-classic-conversion-label string
+    	[experimental] Label name that marks series for native histogram with custom buckets (NHCB) to classic histogram conversion. When set, the label is removed from every series that carries it, and NHCB samples of those series are converted into classic histogram _bucket, _count and _sum series. Empty disables the conversion.
   -distributor.otel-convert-histograms-to-nhcb
     	[experimental] Whether to convert OTel explicit histograms into native histograms with custom buckets.
   -distributor.otel-created-timestamp-zero-ingestion-enabled
