@@ -181,6 +181,11 @@ func HashResourceValue(kind ResourceKind, encoded []byte) ResourceHash {
 }
 
 // Bytes is the hash as a lookup by reference answers it: 16 bytes, big-endian, the high half first.
+// AppendBytes appends the hash's 16 bytes, as Bytes has them, to b.
+func (h ResourceHash) AppendBytes(b []byte) []byte {
+	return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(b, h.Hi), h.Lo)
+}
+
 func (h ResourceHash) Bytes() []byte {
 	b := make([]byte, 16)
 	binary.BigEndian.PutUint64(b, h.Hi)

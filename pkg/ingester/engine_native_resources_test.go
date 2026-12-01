@@ -35,7 +35,8 @@ func testResourceEntry(service, host string) mimirpb.ResourceEntry {
 }
 
 // The seriesstore engine stores each series' resource from records, with the sequential and the parallel pusher,
-// which keep the series' resources when they rebatch them, and serves them through the engine.
+// which keep the series' resources when they rebatch them, and serves them through the engine, each series' versions
+// a sub-slice of one slab, capped at their length.
 func TestSeriesstoreEngineServesNativeResources(t *testing.T) {
 	skipIfSeriesstore(t, "it sets the engine itself")
 	for _, test := range []struct {
@@ -101,6 +102,7 @@ func TestSeriesstoreEngineServesNativeResources(t *testing.T) {
 				}
 				for n, series := range result.Series {
 					require.Equal(t, fmt.Sprintf("pod-%02d", n), series.Labels.Get("pod"))
+					require.Equal(t, len(series.Versions), cap(series.Versions))
 					if n%2 == 0 {
 						require.Equal(t, []nativeResourceVersion{
 							{EffectiveFrom: base, Identifying: frontend, Descriptive: map[string]string{"host.name": "node-1", "host.cores": "8"}},

@@ -66,6 +66,39 @@ func MergeNativeResourceVersions(answers [][]NativeResourceVersion) []NativeReso
 	return mergeVersions(answers, nativeResourceVersionOps)
 }
 
+// MergeNativeResourceVersionsByReference is MergeNativeResourceVersions for a lookup by reference, whose series mostly
+// have one answer, already merged as an ingester answers: that one is kept rather than merged into new versions.
+func MergeNativeResourceVersionsByReference(answers [][]NativeResourceVersion) []NativeResourceVersion {
+	if len(answers) == 1 && isMerged(answers[0], nativeResourceVersionOps) {
+		return answers[0]
+	}
+	return mergeVersions(answers, nativeResourceVersionOps)
+}
+
+// isMerged reports whether versions are what mergeVersions makes of them alone: their starts strictly increase, no
+// neighbours are the same, and each ends where mergeVersions would end it, the last at its own end. So an answer from
+// another build, or a test's, isn't kept unmerged.
+func isMerged[V any](versions []V, ops versionOps[V]) bool {
+	if len(versions) == 0 {
+		return false
+	}
+	for i := range versions {
+		v := &versions[i]
+		end := ops.maxTime(v)
+		if i+1 < len(versions) {
+			next := &versions[i+1]
+			if ops.minTime(next) <= ops.minTime(v) || ops.same(v, next) {
+				return false
+			}
+			end = ops.minTime(next) - 1
+		}
+		if ops.maxTime(v) != max(end, ops.minTime(v)) {
+			return false
+		}
+	}
+	return true
+}
+
 type versionOps[V any] struct {
 	minTime func(*V) int64
 	maxTime func(*V) int64

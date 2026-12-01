@@ -3,6 +3,7 @@
 package distributor
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"sync"
@@ -171,7 +172,8 @@ func TestNativeLookupMerge_Unsorted(t *testing.T) {
 
 // The merge's result at the size of a lookup by series for a query's inner series: about 26k series of 20 labels each,
 // one answer each, in arrival order, which the result sorts by labels unless the merge is unsorted, as a lookup by
-// series' is.
+// series' is. By reference, the series come by their labels' hashes, each answer as an ingester's handler merged it,
+// and the answers' adding, by the hashes, is measured with the result.
 func BenchmarkNativeLookupMerge_Result(b *testing.B) {
 	const series = 26_000
 	answers := make([][]mimirpb.LabelAdapter, 0, series)
@@ -201,4 +203,22 @@ func BenchmarkNativeLookupMerge_Result(b *testing.B) {
 			}
 		})
 	}
+	b.Run("by reference", func(b *testing.B) {
+		versions := []ingester_client.NativeResourceVersion{
+			{MinTimeMs: 1_000, MaxTimeMs: 1_499, Identity: bytes.Repeat([]byte{1}, 16), Description: bytes.Repeat([]byte{2}, 16)},
+			{MinTimeMs: 1_500, MaxTimeMs: 2_000, Identity: bytes.Repeat([]byte{1}, 16), Description: bytes.Repeat([]byte{3}, 16)},
+		}
+		for b.Loop() {
+			merge := newNativeLookupMerge[ingester_client.NativeResourceVersion]()
+			merge.unsorted = true
+			for n := range series {
+				merge.addSeriesByReference(uint64(n)*0x9e3779b97f4a7c15, uint64(n), versions, false)
+			}
+			merge.close()
+			merged, _, _ := merge.result(0, ingester_client.MergeNativeResourceVersionsByReference)
+			if len(merged) != series {
+				b.Fatalf("merged %d series", len(merged))
+			}
+		}
+	})
 }

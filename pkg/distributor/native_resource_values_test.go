@@ -3,6 +3,7 @@
 package distributor
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"sync"
@@ -25,7 +26,7 @@ import (
 // whatever the request asked: its first batch says so, which marks the lookup inline, and its series are left out.
 func TestReadNativeResources_ByReference(t *testing.T) {
 	version := func(minTime, maxTime int64, identity, description byte) ingester_client.NativeResourceVersion {
-		return ingester_client.NativeResourceVersion{MinTimeMs: minTime, MaxTimeMs: maxTime, Identity: []byte{identity}, Description: []byte{description}}
+		return ingester_client.NativeResourceVersion{MinTimeMs: minTime, MaxTimeMs: maxTime, Identity: testValueHash(identity), Description: testValueHash(description)}
 	}
 	merge := newNativeLookupMerge[ingester_client.NativeResourceVersion]()
 	merge.unsorted = true
@@ -53,9 +54,9 @@ func TestReadNativeResources_ByReference(t *testing.T) {
 		1: {version(1_000, 1_999, 'i', 'x'), version(2_000, 3_000, 'i', 'y')},
 		2: {version(1_000, 3_000, 'j', 'z')},
 	}, got)
-	require.Equal(t, []ingester_client.IngesterClient{a, b}, sources.clients[nativeValueKey(false, []byte{'x'})], "both answered with x")
-	require.Equal(t, []ingester_client.IngesterClient{b}, sources.clients[nativeValueKey(false, []byte{'y'})])
-	require.Equal(t, []ingester_client.IngesterClient{b}, sources.clients[nativeValueKey(true, []byte{'j'})])
+	require.Equal(t, []ingester_client.IngesterClient{a, b}, sources.clients[testValueKey(false, testValueHash('x'))], "both answered with x")
+	require.Equal(t, []ingester_client.IngesterClient{b}, sources.clients[testValueKey(false, testValueHash('y'))])
+	require.Equal(t, []ingester_client.IngesterClient{b}, sources.clients[testValueKey(true, testValueHash('j'))])
 
 	require.NoError(t, readNativeResources(t.Context(), &fakeResourcesStream{msgs: []*ingester_client.NativeResourcesResponse{
 		{CoverageStartMs: 1_000, Series: []ingester_client.NativeResourcesSeries{{Versions: []ingester_client.NativeResourceVersion{{MinTimeMs: 1_000, MaxTimeMs: 3_000}}}}},
@@ -70,21 +71,21 @@ func TestReadNativeResources_ByReference(t *testing.T) {
 // out, and so is one an ingester answers without being asked. Its responses count against the query's memory and its
 // stats, and the release gives the memory back.
 func TestNativeValueSources_Fetch(t *testing.T) {
-	hash := func(b byte) []byte { return []byte{b} }
-	a := &fakeValuesClient{held: map[string][]byte{
-		nativeValueKey(true, hash(1)):  []byte("identity 1"),
-		nativeValueKey(false, hash(9)): []byte("unasked"),
+	hash := testValueHash
+	a := &fakeValuesClient{held: map[nativeValueKey][]byte{
+		testValueKey(true, hash(1)):  []byte("identity 1"),
+		testValueKey(false, hash(9)): []byte("unasked"),
 	}, answersUnasked: true}
-	b := &fakeValuesClient{held: map[string][]byte{
-		nativeValueKey(true, hash(1)):  []byte("identity 1 again"),
-		nativeValueKey(false, hash(2)): []byte("description 2"),
-		nativeValueKey(false, hash(3)): []byte("description 3"),
+	b := &fakeValuesClient{held: map[nativeValueKey][]byte{
+		testValueKey(true, hash(1)):  []byte("identity 1 again"),
+		testValueKey(false, hash(2)): []byte("description 2"),
+		testValueKey(false, hash(3)): []byte("description 3"),
 	}}
 	old := &fakeValuesClient{err: status.Error(codes.Unimplemented, "unknown method NativeResourceValues")}
 	sources := newNativeValueSources()
-	sources.add(a, keysOf(nativeValueKey(true, hash(1)), nativeValueKey(false, hash(3)), nativeValueKey(false, hash(4))))
-	sources.add(b, keysOf(nativeValueKey(true, hash(1)), nativeValueKey(false, hash(2)), nativeValueKey(false, hash(3))))
-	sources.add(old, keysOf(nativeValueKey(false, hash(5))))
+	sources.add(a, keysOf(testValueKey(true, hash(1)), testValueKey(false, hash(3)), testValueKey(false, hash(4))))
+	sources.add(b, keysOf(testValueKey(true, hash(1)), testValueKey(false, hash(2)), testValueKey(false, hash(3))))
+	sources.add(old, keysOf(testValueKey(false, hash(5))))
 	sources.close()
 
 	queryStats, ctx := stats.ContextWithEmptyStats(t.Context())
@@ -98,8 +99,8 @@ func TestNativeValueSources_Fetch(t *testing.T) {
 		// a no longer holds description 3, so b answers it.
 		string(hash(3)): []byte("description 3"),
 	}, values.Descriptions, "neither 4, which its only source no longer holds, nor 5, whose source fails, nor the unasked 9")
-	require.Equal(t, 1, b.requestsFor(nativeValueKey(false, hash(3))), "asked of b after a")
-	require.Equal(t, 0, b.requestsFor(nativeValueKey(true, hash(1))), "not asked of b, since a answered it")
+	require.Equal(t, 1, b.requestsFor(testValueKey(false, hash(3))), "asked of b after a")
+	require.Equal(t, 0, b.requestsFor(testValueKey(true, hash(1))), "not asked of b, since a answered it")
 
 	require.Equal(t, uint64(4), queryStats.LoadNativeLookupValuesFetched(), "a's two, b's two")
 	require.NotZero(t, queryStats.LoadNativeLookupValueBytesFetched())
@@ -108,8 +109,19 @@ func TestNativeValueSources_Fetch(t *testing.T) {
 	require.Zero(t, tracker.CurrentEstimatedMemoryConsumptionBytes())
 }
 
-func keysOf(keys ...string) map[string]struct{} {
-	out := make(map[string]struct{}, len(keys))
+// testValueHash is a value's 16-byte hash of b's.
+func testValueHash(b byte) []byte { return bytes.Repeat([]byte{b}, 16) }
+
+func testValueKey(identity bool, hash []byte) nativeValueKey {
+	key, ok := nativeValueKeyOf(identity, hash)
+	if !ok {
+		panic("not a value's hash")
+	}
+	return key
+}
+
+func keysOf(keys ...nativeValueKey) map[nativeValueKey]struct{} {
+	out := make(map[nativeValueKey]struct{}, len(keys))
 	for _, k := range keys {
 		out[k] = struct{}{}
 	}
@@ -120,29 +132,29 @@ func keysOf(keys ...string) map[string]struct{} {
 // answersUnasked, every one it holds whether asked or not.
 type fakeValuesClient struct {
 	ingester_client.IngesterClient
-	held           map[string][]byte
+	held           map[nativeValueKey][]byte
 	answersUnasked bool
 	err            error
 
 	mtx   sync.Mutex
-	asked map[string]int
+	asked map[nativeValueKey]int
 }
 
 func (c *fakeValuesClient) NativeResourceValues(_ context.Context, req *ingester_client.NativeResourceValuesRequest, _ ...grpc.CallOption) (ingester_client.Ingester_NativeResourceValuesClient, error) {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 	if c.asked == nil {
-		c.asked = map[string]int{}
+		c.asked = map[nativeValueKey]int{}
 	}
 	// The values this request asks for; c.asked counts every request's, for the test.
-	thisRequest := map[string]struct{}{}
+	thisRequest := map[nativeValueKey]struct{}{}
 	for _, h := range req.Identities {
-		c.asked[nativeValueKey(true, h)]++
-		thisRequest[nativeValueKey(true, h)] = struct{}{}
+		c.asked[testValueKey(true, h)]++
+		thisRequest[testValueKey(true, h)] = struct{}{}
 	}
 	for _, h := range req.Descriptions {
-		c.asked[nativeValueKey(false, h)]++
-		thisRequest[nativeValueKey(false, h)] = struct{}{}
+		c.asked[testValueKey(false, h)]++
+		thisRequest[testValueKey(false, h)] = struct{}{}
 	}
 	if c.err != nil {
 		return nil, c.err
@@ -152,7 +164,7 @@ func (c *fakeValuesClient) NativeResourceValues(_ context.Context, req *ingester
 		if _, asked := thisRequest[key]; !asked && !c.answersUnasked {
 			continue
 		}
-		v := ingester_client.NativeResourceValue{Hash: []byte(key[1:]), Encoded: encoded}
+		v := ingester_client.NativeResourceValue{Hash: bytes.Clone(key[1:]), Encoded: encoded}
 		if key[0] == 'i' {
 			resp.Identities = append(resp.Identities, v)
 		} else {
@@ -162,7 +174,7 @@ func (c *fakeValuesClient) NativeResourceValues(_ context.Context, req *ingester
 	return &fakeValuesStream{msgs: []*ingester_client.NativeResourceValuesResponse{resp}}, nil
 }
 
-func (c *fakeValuesClient) requestsFor(key string) int {
+func (c *fakeValuesClient) requestsFor(key nativeValueKey) int {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 	return c.asked[key]

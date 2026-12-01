@@ -276,7 +276,8 @@ func TestNativeResourcesCapped_Memo(t *testing.T) {
 // A lookup by reference answers what the inline lookup does once its values are resolved by their hashes through the
 // engine, over changingResourcesEngine's data: an unknown resource or description has no hash, rather than one for
 // nothing. Each series comes by the hashes the querier computes from its labels, Prometheus' StableHash of them all
-// and of them without the metric name, rather than by its labels.
+// and of them without the metric name, rather than by its labels. Its versions are a sub-slice of the answer's one
+// slab, capped at their length, so that nothing appended to them writes over the next series'.
 func TestNativeResourcesCapped_ByReference(t *testing.T) {
 	e, all, ranges := changingResourcesEngine(t)
 	lookup := func(mint, maxt int64, opts NativeResourcesOptions) []NativeResourcesSeries {
@@ -296,6 +297,7 @@ func TestNativeResourcesCapped_ByReference(t *testing.T) {
 		resolved := map[uint64]NativeResourcesSeries{}
 		for _, s := range lookup(r[0], r[1], NativeResourcesOptions{ByReference: true, HashWithoutName: true}) {
 			require.True(t, s.Labels.IsEmpty(), "a lookup by reference answers no labels")
+			require.Equal(t, len(s.Versions), cap(s.Versions))
 			versions := make([]ResourceVersion, len(s.Versions))
 			for i, v := range s.Versions {
 				versions[i] = ResourceVersion{

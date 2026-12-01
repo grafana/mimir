@@ -324,6 +324,78 @@ func TestIngester_NativeResourcesByReference(t *testing.T) {
 	}
 }
 
+// The handler sends a lookup's series in batches of at most nativeLookupMaxBatchBytes, or of one series larger by
+// itself: together they're the unbatched answer, whose lookup-wide fields only the first batch has. Each batch's series
+// are a sub-slice of the answer's, capped at its end, and so are each series' versions and each version's hashes of
+// their slabs, but for the versions grouping by target merges anew, so that nothing appended to one writes over the
+// next.
+func TestIngester_NativeResourcesBatches(t *testing.T) {
+	skipIfSeriesstore(t, "it sets the engine itself")
+	base := time.Now().Truncate(time.Minute).Add(-time.Hour).UnixMilli()
+	limits := defaultLimitsTestConfig()
+	limits.NativeResourcesEnabled = true
+	ingester := nativeLookupIngester(t, mimir_tsdb.EngineSeriesstore, limits, nativeLookupData(base))
+	ctx := user.InjectOrgID(t.Context(), "tenant")
+	lookup := func(req *client.NativeResourcesRequest) []*client.NativeResourcesResponse {
+		stream := &mockNativeResourcesServer{ctx: ctx}
+		require.NoError(t, ingester.NativeResources(req, stream))
+		return stream.responses
+	}
+	request := func(change func(*client.NativeResourcesRequest)) *client.NativeResourcesRequest {
+		req := &client.NativeResourcesRequest{MatcherSets: nativeLookupMatchers(requestsTotal), StartTimestampMs: base, EndTimestampMs: base + 75_000}
+		change(req)
+		return req
+	}
+	for name, tc := range map[string]struct {
+		req *client.NativeResourcesRequest
+		// Whether the series' versions are the handler's own slab's.
+		capped bool
+	}{
+		"by reference":       {req: request(func(r *client.NativeResourcesRequest) { r.ByReference, r.LabelsHashWithoutName = true, true }), capped: true},
+		"by labels, limited": {req: request(func(r *client.NativeResourcesRequest) { r.Limit = 3 }), capped: true},
+		"by target":          {req: request(func(r *client.NativeResourcesRequest) { r.GroupByTarget = true })},
+	} {
+		t.Run(name, func(t *testing.T) {
+			unbatched := lookup(tc.req)
+			require.Len(t, unbatched, 1)
+			// A bound of the largest series' size makes a batch of each, as no two of the data's fit in one.
+			bound := 0
+			for _, s := range unbatched[0].Series {
+				bound = max(bound, s.Size())
+			}
+			defer func(was int) { nativeLookupMaxBatchBytes = was }(nativeLookupMaxBatchBytes)
+			nativeLookupMaxBatchBytes = bound
+
+			batches := lookup(tc.req)
+			require.Len(t, batches, len(unbatched[0].Series))
+			var series []client.NativeResourcesSeries
+			for n, batch := range batches {
+				size := 0
+				for _, s := range batch.Series {
+					size += s.Size()
+					if !tc.capped {
+						continue
+					}
+					require.Equal(t, len(s.Versions), cap(s.Versions))
+					for _, v := range s.Versions {
+						require.Equal(t, len(v.Identity), cap(v.Identity))
+						require.Equal(t, len(v.Description), cap(v.Description))
+					}
+				}
+				require.LessOrEqual(t, size, bound)
+				require.Equal(t, len(batch.Series), cap(batch.Series))
+				if n > 0 {
+					require.Equal(t, client.NativeResourcesResponse{Series: batch.Series}, *batch, "only the first batch has the lookup's fields")
+				}
+				series = append(series, batch.Series...)
+			}
+			first := *batches[0]
+			first.Series = series
+			require.Equal(t, *unbatched[0], first)
+		})
+	}
+}
+
 type mockNativeResourceValuesServer struct {
 	client.Ingester_NativeResourceValuesServer
 	ctx       context.Context

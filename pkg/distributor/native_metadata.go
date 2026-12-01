@@ -4,7 +4,6 @@ package distributor
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"io"
 	"math"
@@ -158,7 +157,11 @@ func (d *Distributor) nativeResources(ctx context.Context, matcherSets [][]*labe
 		merge.release()
 		return NativeResourcesResult{}, nil, err
 	}
-	merged, limited, coverageStart := merge.result(limit, ingester_client.MergeNativeResourceVersions)
+	mergeVersions := ingester_client.MergeNativeResourceVersions
+	if byReference {
+		mergeVersions = ingester_client.MergeNativeResourceVersionsByReference
+	}
+	merged, limited, coverageStart := merge.result(limit, mergeVersions)
 	result := NativeResourcesResult{Series: make([]ingester_client.NativeResourcesSeries, 0, len(merged)), Limited: limited, CoverageStart: coverageStart, Inline: merge.isInline()}
 	for _, s := range merged {
 		result.Series = append(result.Series, ingester_client.NativeResourcesSeries{Labels: s.labels, LabelsHash: s.labelsHash, LabelsHashWithoutName: s.labelsHashWithoutName, Versions: s.versions, Coalesced: s.coalesced})
@@ -182,9 +185,9 @@ func (d *Distributor) nativeResources(ctx context.Context, matcherSets [][]*labe
 // first batch isn't by reference, as one of an older build answers whatever the request asked, marks the lookup inline,
 // and its series are left out.
 func readNativeResources(ctx context.Context, stream ingester_client.Ingester_NativeResourcesClient, client ingester_client.IngesterClient, merge *nativeLookupMerge[ingester_client.NativeResourceVersion], sources *nativeValueSources, byReference bool) error {
-	var answered map[string]struct{}
+	var answered map[nativeValueKey]struct{}
 	if byReference {
-		answered = map[string]struct{}{}
+		answered = map[nativeValueKey]struct{}{}
 	}
 	for first := true; ; first = false {
 		msg, err := stream.Recv()
@@ -212,11 +215,11 @@ func readNativeResources(ctx context.Context, stream ingester_client.Ingester_Na
 			}
 			merge.addSeriesByReference(s.LabelsHash, s.LabelsHashWithoutName, s.Versions, s.Coalesced)
 			for _, v := range s.Versions {
-				if v.Identity != nil {
-					answered[nativeValueKey(true, v.Identity)] = struct{}{}
+				if key, ok := nativeValueKeyOf(true, v.Identity); ok {
+					answered[key] = struct{}{}
 				}
-				if v.Description != nil {
-					answered[nativeValueKey(false, v.Description)] = struct{}{}
+				if key, ok := nativeValueKeyOf(false, v.Description); ok {
+					answered[key] = struct{}{}
 				}
 			}
 		}
@@ -273,8 +276,10 @@ type nativeLookupMerge[V any] struct {
 	mtx    sync.Mutex
 	closed bool
 	// Whether an ingester answered a lookup by reference by labels.
-	inline        bool
-	series        map[string]*mergedNativeSeries[V]
+	inline bool
+	series map[string]*mergedNativeSeries[V]
+	// By reference, which is unsorted and takes no limit, the series by their labels' hashes instead.
+	byHash        map[uint64]*mergedNativeSeries[V]
 	limited       bool
 	coverageStart int64
 	// The memory tracker the responses count against, if any, and how many bytes of them it holds.
@@ -295,7 +300,7 @@ type mergedNativeSeries[V any] struct {
 }
 
 func newNativeLookupMerge[V any]() *nativeLookupMerge[V] {
-	return &nativeLookupMerge[V]{series: map[string]*mergedNativeSeries[V]{}, coverageStart: math.MinInt64}
+	return &nativeLookupMerge[V]{series: map[string]*mergedNativeSeries[V]{}, byHash: map[uint64]*mergedNativeSeries[V]{}, coverageStart: math.MinInt64}
 }
 
 // addResponse adds a response's lookup-wide fields, and counts its bytes and the series its ingester visited for the
@@ -345,16 +350,15 @@ func (m *nativeLookupMerge[V]) addSeries(lbls []mimirpb.LabelAdapter, versions [
 // addSeriesByReference is addSeries for a lookup by reference, whose series come by their labels' hashes, which they
 // merge by.
 func (m *nativeLookupMerge[V]) addSeriesByReference(hash, hashWithoutName uint64, versions []V, coalesced bool) {
-	key := string(binary.BigEndian.AppendUint64(nil, hash))
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
 	if m.closed {
 		return
 	}
-	s, ok := m.series[key]
+	s, ok := m.byHash[hash]
 	if !ok {
 		s = &mergedNativeSeries[V]{labelsHash: hash, labelsHashWithoutName: hashWithoutName}
-		m.series[key] = s
+		m.byHash[hash] = s
 	}
 	s.answers = append(s.answers, versions)
 	s.coalesced = s.coalesced || coalesced
@@ -398,8 +402,12 @@ func (m *nativeLookupMerge[V]) result(limit int, mergeVersions func([][]V) []V) 
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
 	if m.unsorted && limit <= 0 {
-		out := make([]*mergedNativeSeries[V], 0, len(m.series))
+		out := make([]*mergedNativeSeries[V], 0, len(m.series)+len(m.byHash))
 		for _, s := range m.series {
+			s.versions = mergeVersions(s.answers)
+			out = append(out, s)
+		}
+		for _, s := range m.byHash {
 			s.versions = mergeVersions(s.answers)
 			out = append(out, s)
 		}

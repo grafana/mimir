@@ -179,12 +179,16 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 		nativeResourcesPaths.set.Add(1)
 	}
 	type selected struct {
-		labels                labels.Labels
-		hash, hashWithoutName uint64
-		versions              []ResourceVersion
-		newest                int64
+		labels   labels.Labels
+		versions []ResourceVersion
+		newest   int64
 	}
 	var all []selected
+	// A lookup by reference, which isn't sorted, writes its answer directly, and its series' versions into slabs, each
+	// series' a sub-slice capped at its length, so that nothing appended later writes over it.
+	var direct []NativeResourcesSeries
+	var slab []ResourceVersion
+	slabbed := 0
 	seen := map[uint64]struct{}{}
 	var err error
 	var memo lookupAttributesMemo
@@ -232,7 +236,11 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 				var versions []ResourceVersion
 				switch {
 				case opts.ByReference:
-					versions = e.resourceVersionsByReference(t.nativeResources, &entry.series, mint, maxt, nil)
+					slab = lookupSlab(slab, slabbed)
+					start := len(slab)
+					slab = e.resourceVersionsByReference(t.nativeResources, &entry.series, mint, maxt, slab)
+					versions = slab[start:len(slab):len(slab)]
+					slabbed += len(versions)
 				case memo != nil:
 					versions = e.resourceVersionsMemoized(t.nativeResources, &entry.series, mint, maxt, nil, memo, &scratch)
 				default:
@@ -243,16 +251,15 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 					if !ok {
 						newest = math.MinInt64
 					}
-					s := selected{versions: versions, newest: newest}
 					if opts.ByReference {
-						s.hash = entry.series.shardHash
+						s := NativeResourcesSeries{LabelsHash: entry.series.shardHash, Versions: versions, NewestSample: newest}
 						if opts.HashWithoutName {
-							s.hashWithoutName = labels.StableHash(withoutMetricName{entry.labels})
+							s.LabelsHashWithoutName = labels.StableHash(withoutMetricName{entry.labels})
 						}
-					} else {
-						s.labels = entry.labels
+						direct = append(direct, s)
+						return true
 					}
-					all = append(all, s)
+					all = append(all, selected{labels: entry.labels, versions: versions, newest: newest})
 				}
 				return true
 			})
@@ -295,7 +302,11 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 				var versions []ResourceVersion
 				switch {
 				case opts.ByReference:
-					versions = e.resourceVersionsByReferenceOfRuns(record.runs, mint, maxt, nil)
+					slab = lookupSlab(slab, slabbed)
+					start := len(slab)
+					slab = e.resourceVersionsByReferenceOfRuns(record.runs, mint, maxt, slab)
+					versions = slab[start:len(slab):len(slab)]
+					slabbed += len(versions)
 				case memo != nil:
 					versions = e.resourceVersionsMemoizedOfRuns(record.runs, mint, maxt, nil, memo, &scratch)
 				default:
@@ -304,17 +315,16 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 				if len(versions) == 0 {
 					return
 				}
-				s := selected{versions: versions, newest: record.newest}
-				// The labels are copied out of the block, which a compaction may unmap once the shard is unlocked.
 				if opts.ByReference {
-					s.hash = stable
+					s := NativeResourcesSeries{LabelsHash: stable, Versions: versions, NewestSample: record.newest}
 					if opts.HashWithoutName {
-						s.hashWithoutName = labels.StableHash(withoutMetricName{series.labels()})
+						s.LabelsHashWithoutName = labels.StableHash(withoutMetricName{series.labels()})
 					}
-				} else {
-					s.labels = series.labels()
+					direct = append(direct, s)
+					return
 				}
-				all = append(all, s)
+				// The labels are copied out of the block, which a compaction may unmap once the shard is unlocked.
+				all = append(all, selected{labels: series.labels(), versions: versions, newest: record.newest})
 			})
 			if err != nil {
 				return
@@ -327,9 +337,11 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 	if usesSet {
 		e.shadowCheckSets(ctx, unsharded, compiled)
 	}
+	if opts.ByReference {
+		// Its caller merges and matches series by their hashes, so they keep their shard order, and it takes no limit.
+		return direct, false, len(seen) + len(seenIdle), nil
+	}
 	switch {
-	case opts.ByReference:
-		// Its caller merges and matches series by their hashes, so they keep their shard order.
 	case opts.Unsorted && limit <= 0:
 		nativeResourcesPaths.unsorted.Add(1)
 	default:
@@ -342,13 +354,21 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 	out := make([]NativeResourcesSeries, 0, len(all))
 	var builder promlabels.ScratchBuilder
 	for _, s := range all {
-		series := NativeResourcesSeries{LabelsHash: s.hash, LabelsHashWithoutName: s.hashWithoutName, Versions: s.versions, NewestSample: s.newest}
-		if !opts.ByReference {
-			series.Labels = toPromLabels(s.labels, &builder)
-		}
-		out = append(out, series)
+		out = append(out, NativeResourcesSeries{Labels: toPromLabels(s.labels, &builder), Versions: s.versions, NewestSample: s.newest})
 	}
 	return out, limited, len(seen) + len(seenIdle), nil
+}
+
+// lookupSlab returns slab while it has room for a few more versions, and otherwise a new one as large as the versions
+// slabbed so far, within bounds: a small lookup takes little, and a large one at most a slab more than its versions,
+// where doubling one slab allocated about as much again as the answer's versions. Earlier series' sub-slices keep the
+// older slabs.
+func lookupSlab(slab []ResourceVersion, slabbed int) []ResourceVersion {
+	const minSlab, maxSlab, room = 16, 1024, 8
+	if cap(slab)-len(slab) >= room {
+		return slab
+	}
+	return make([]ResourceVersion, 0, min(maxSlab, max(minSlab, slabbed)))
 }
 
 // nativeResourcesLookupHook runs once a lookup by series read the head's min valid time, before it walks the shards, for

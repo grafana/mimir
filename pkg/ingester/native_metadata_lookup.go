@@ -20,8 +20,9 @@ import (
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 )
 
-// nativeLookupMaxBatchBytes bounds each message of a native metadata lookup's stream, as the active series' are.
-const nativeLookupMaxBatchBytes = activeSeriesMaxSizeBytes
+// nativeLookupMaxBatchBytes bounds each message of a native metadata lookup's stream, as the active series' are. Tests
+// lower it to make several.
+var nativeLookupMaxBatchBytes = activeSeriesMaxSizeBytes
 
 // NativeMetricMetadata implements the NativeMetricMetadata RPC: the series' own metric metadata, as versions over
 // time, of the series matching any of the request's matcher sets.
@@ -137,9 +138,23 @@ func (i *Ingester) NativeResources(req *client.NativeResourcesRequest, stream cl
 	if err != nil {
 		return nativeLookupEngineError(err, maxSeries)
 	}
+	// Every series' versions go in one slab, and by reference their hashes in another, each sized once, and each
+	// series' versions and each hash a sub-slice capped at its length. Every series is converted before the first
+	// send, so nothing a batch refers to changes once it's sent, as gRPC requires.
+	total := 0
+	for _, s := range result.Series {
+		total += len(s.Versions)
+	}
+	versions := make([]client.NativeResourceVersion, 0, total)
+	var hashes []byte
+	if req.ByReference {
+		hashes = make([]byte, 0, 2*16*total)
+	}
 	series := make([]client.NativeResourcesSeries, 0, len(result.Series))
 	for _, s := range result.Series {
-		answer := client.NativeResourcesSeries{Versions: nativeResourceVersions(s.Versions, s.NewestSample), Coalesced: s.Coalesced}
+		start := len(versions)
+		versions, hashes = appendNativeResourceVersions(versions, hashes, s.Versions, s.NewestSample)
+		answer := client.NativeResourcesSeries{Versions: versions[start:len(versions):len(versions)], Coalesced: s.Coalesced}
 		if req.ByReference {
 			answer.LabelsHash, answer.LabelsHashWithoutName = s.LabelsHash, s.LabelsHashWithoutName
 		} else {
@@ -156,17 +171,19 @@ func (i *Ingester) NativeResources(req *client.NativeResourcesRequest, stream cl
 	}
 
 	resp := &client.NativeResourcesResponse{Limited: limited, CoverageStartMs: lookupCoverageStart(result.CoverageStart, result.SeriesVisited), SeriesVisited: int64(result.SeriesVisited), ByReference: req.ByReference}
-	size := 0
-	for _, s := range series {
+	// Each batch is a sub-slice of the series, capped at its end.
+	from, size := 0, 0
+	for to, s := range series {
 		if size > 0 && size+s.Size() > nativeLookupMaxBatchBytes {
+			resp.Series = series[from:to:to]
 			if err := stream.Send(resp); err != nil {
 				return fmt.Errorf("error sending response: %w", err)
 			}
-			resp, size = &client.NativeResourcesResponse{}, 0
+			resp, from, size = &client.NativeResourcesResponse{}, to, 0
 		}
-		resp.Series = append(resp.Series, s)
 		size += s.Size()
 	}
+	resp.Series = series[from:len(series):len(series)]
 	return stream.Send(resp)
 }
 
@@ -308,28 +325,34 @@ func nativeMetricMetadataVersions(versions []nativeMetricMetadataVersion, newest
 	return out
 }
 
-// nativeResourceVersions are the engine's change points as versions, like nativeMetricMetadataVersions'.
-func nativeResourceVersions(versions []nativeResourceVersion, newestSample int64) []client.NativeResourceVersion {
-	out := make([]client.NativeResourceVersion, len(versions))
+// appendNativeResourceVersions appends the engine's change points as versions, like nativeMetricMetadataVersions', to
+// into, and their hashes to hashes, each version's a sub-slice of it capped at its end.
+func appendNativeResourceVersions(into []client.NativeResourceVersion, hashes []byte, versions []nativeResourceVersion, newestSample int64) ([]client.NativeResourceVersion, []byte) {
+	hash := func(h store.ResourceHash) []byte {
+		start := len(hashes)
+		hashes = h.AppendBytes(hashes)
+		return hashes[start:len(hashes):len(hashes)]
+	}
 	for n, v := range versions {
 		end := newestSample
 		if n+1 < len(versions) {
 			end = versions[n+1].EffectiveFrom - 1
 		}
-		out[n] = client.NativeResourceVersion{
+		out := client.NativeResourceVersion{
 			MinTimeMs:   v.EffectiveFrom,
 			MaxTimeMs:   max(end, v.EffectiveFrom),
 			Identifying: v.Identifying,
 			Descriptive: v.Descriptive,
 		}
 		if v.HasIdentity {
-			out[n].Identity = v.IdentityHash.Bytes()
+			out.Identity = hash(v.IdentityHash)
 		}
 		if v.HasDescription {
-			out[n].Description = v.DescriptionHash.Bytes()
+			out.Description = hash(v.DescriptionHash)
 		}
+		into = append(into, out)
 	}
-	return out
+	return into, hashes
 }
 
 // groupNativeResourcesByTarget merges the series' resources by their target, its job and instance, into one entry

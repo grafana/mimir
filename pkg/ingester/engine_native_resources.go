@@ -100,6 +100,12 @@ func (e seriesstoreEngine) nativeResources(ctx context.Context, matcherSets [][]
 		return nativeResourcesResult{SeriesVisited: visited}, err
 	}
 	result := nativeResourcesResult{Series: make([]nativeResourcesSeries, 0, len(series)), Limited: limited, CoverageStart: e.NativeResourcesCoverageStart(), SeriesVisited: visited}
+	// Every series' versions go in one slab, sized once, each series' a sub-slice capped at its length.
+	total := 0
+	for _, s := range series {
+		total += len(s.Versions)
+	}
+	slab := make([]nativeResourceVersion, 0, total)
 	asStrings := store.ResourceAttributesAsStrings
 	if opts.Memo {
 		// The engine's memo has the versions of one value share its attributes: they share their maps too, which
@@ -122,12 +128,12 @@ func (e seriesstoreEngine) nativeResources(ctx context.Context, matcherSets [][]
 			Labels:                s.Labels,
 			LabelsHash:            s.LabelsHash,
 			LabelsHashWithoutName: s.LabelsHashWithoutName,
-			Versions:              make([]nativeResourceVersion, 0, len(s.Versions)),
 			NewestSample:          s.NewestSample,
 		}
+		start := len(slab)
 		for _, v := range s.Versions {
 			out.Coalesced = out.Coalesced || v.Coalesced
-			out.Versions = append(out.Versions, nativeResourceVersion{
+			slab = append(slab, nativeResourceVersion{
 				EffectiveFrom:   v.EffectiveFrom,
 				Identifying:     asStrings(v.Identifying),
 				Descriptive:     asStrings(v.Descriptive),
@@ -137,6 +143,7 @@ func (e seriesstoreEngine) nativeResources(ctx context.Context, matcherSets [][]
 				HasDescription:  v.HasDescription,
 			})
 		}
+		out.Versions = slab[start:len(slab):len(slab)]
 		result.Series = append(result.Series, out)
 	}
 	return result, nil

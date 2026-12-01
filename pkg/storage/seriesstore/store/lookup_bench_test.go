@@ -61,6 +61,8 @@ func BenchmarkNativeResourcesCapped(b *testing.B) {
 		"unsorted": {Unsorted: true},
 		"memo":     {Memo: true},
 		"all":      {SetMatching: true, Unsorted: true, Memo: true},
+		// The values by their hashes, as info()'s own mode looks them up.
+		"by reference": {ByReference: true, HashWithoutName: true},
 	} {
 		b.Run(name, func(b *testing.B) {
 			setBefore, _, _ := NativeResourcesPaths()

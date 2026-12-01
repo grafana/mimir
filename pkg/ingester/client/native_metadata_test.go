@@ -102,6 +102,32 @@ func TestMergeNativeResourceVersions(t *testing.T) {
 	}
 }
 
+// A lookup by reference's series mostly have one answer, which the ingester's handler has merged already: that one is
+// kept as it is, as the merge would make it, rather than merged into new versions. One that isn't, as with neighbours
+// of the same hashes, which an answer has when a run's unknown flag flips, an end short of the next start, or starts out
+// of order, as from another build, is merged.
+func TestMergeNativeResourceVersionsByReference(t *testing.T) {
+	version := func(minTime, maxTime int64, description byte) NativeResourceVersion {
+		return NativeResourceVersion{MinTimeMs: minTime, MaxTimeMs: maxTime, Identity: []byte{1}, Description: []byte{description}}
+	}
+	for name, tc := range map[string]struct {
+		answer []NativeResourceVersion
+		kept   bool
+	}{
+		"merged":                         {answer: []NativeResourceVersion{version(100, 199, 2), version(200, 300, 3)}, kept: true},
+		"neighbours of the same hashes":  {answer: []NativeResourceVersion{version(100, 199, 2), version(200, 300, 2)}},
+		"an end short of the next start": {answer: []NativeResourceVersion{version(100, 150, 2), version(200, 300, 3)}},
+		// Its first version ends where the merge would end it, so only its order tells.
+		"starts out of order": {answer: []NativeResourceVersion{version(200, 200, 3), version(100, 300, 2)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := MergeNativeResourceVersionsByReference([][]NativeResourceVersion{tc.answer})
+			require.Equal(t, MergeNativeResourceVersions([][]NativeResourceVersion{tc.answer}), got)
+			require.Equal(t, tc.kept, &got[0] == &tc.answer[0], "the answer kept as it is")
+		})
+	}
+}
+
 // Metric metadata merges like resources, by its type, unit and help.
 func TestMergeNativeMetricMetadataVersions(t *testing.T) {
 	requests := NativeMetricMetadataVersion{Type: mimirpb.COUNTER, Help: "Requests.", Unit: "requests"}

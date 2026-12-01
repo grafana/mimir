@@ -37,25 +37,34 @@ const (
 type nativeValueSources struct {
 	mtx     sync.Mutex
 	closed  bool
-	clients map[string][]ingester_client.IngesterClient
+	clients map[nativeValueKey][]ingester_client.IngesterClient
 }
 
 func newNativeValueSources() *nativeValueSources {
-	return &nativeValueSources{clients: map[string][]ingester_client.IngesterClient{}}
+	return &nativeValueSources{clients: map[nativeValueKey][]ingester_client.IngesterClient{}}
 }
 
-// nativeValueKey is a value's key among the sources: its kind's byte, and its hash.
-func nativeValueKey(identity bool, hash []byte) string {
-	kind := byte('d')
-	if identity {
-		kind = 'i'
+// nativeValueKey is a value's key among the sources: its kind's byte, and its 16-byte hash.
+type nativeValueKey [17]byte
+
+// nativeValueKeyOf is the key of an identity's or a description's value with hash, if hash is 16 bytes: no other is a
+// value's, as the querier's resolution skips it too.
+func nativeValueKeyOf(identity bool, hash []byte) (nativeValueKey, bool) {
+	var key nativeValueKey
+	if len(hash) != len(key)-1 {
+		return key, false
 	}
-	return string(append([]byte{kind}, hash...))
+	key[0] = 'd'
+	if identity {
+		key[0] = 'i'
+	}
+	copy(key[1:], hash)
+	return key, true
 }
 
 // add records that client answered with the values of keys, once its answer is complete. Like the merge, the sources
 // take nothing once closed, as a request the quorum cancelled may still be answering.
-func (s *nativeValueSources) add(client ingester_client.IngesterClient, keys map[string]struct{}) {
+func (s *nativeValueSources) add(client ingester_client.IngesterClient, keys map[nativeValueKey]struct{}) {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	if s.closed {
@@ -81,19 +90,23 @@ func (s *nativeValueSources) fetch(ctx context.Context, logger log.Logger, ident
 	type wanted struct {
 		identity bool
 		hash     []byte
-		key      string
+		key      nativeValueKey
 	}
 	pending := make([]wanted, 0, len(identities)+len(descriptions))
 	// The values asked for: only those are taken from the answers, so that an ingester can't make the querier hold
 	// more than it needs.
 	wantedIdentities, wantedDescriptions := make(map[string]struct{}, len(identities)), make(map[string]struct{}, len(descriptions))
 	for _, h := range identities {
-		pending = append(pending, wanted{identity: true, hash: h, key: nativeValueKey(true, h)})
-		wantedIdentities[string(h)] = struct{}{}
+		if key, ok := nativeValueKeyOf(true, h); ok {
+			pending = append(pending, wanted{identity: true, hash: h, key: key})
+			wantedIdentities[string(h)] = struct{}{}
+		}
 	}
 	for _, h := range descriptions {
-		pending = append(pending, wanted{hash: h, key: nativeValueKey(false, h)})
-		wantedDescriptions[string(h)] = struct{}{}
+		if key, ok := nativeValueKeyOf(false, h); ok {
+			pending = append(pending, wanted{hash: h, key: key})
+			wantedDescriptions[string(h)] = struct{}{}
+		}
 	}
 	s.mtx.Lock()
 	sources := s.clients
