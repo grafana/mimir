@@ -8,6 +8,7 @@ package stats
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -414,7 +415,8 @@ func TestStats_Copy(t *testing.T) {
 			},
 		},
 
-		selectorCardinalitiesMtx: sync.Mutex{},
+		selectorCardinalitiesMtx:       sync.Mutex{},
+		cardinalityEstimationAttempted: atomic.Bool{},
 	}
 	s2 := s1.Copy()
 	assert.NotSame(t, s1, s2)
