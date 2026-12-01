@@ -604,8 +604,41 @@ func TestCardinalityStoringPostProcessor(t *testing.T) {
 	newCtxWithStats := func() (context.Context, *stats.SafeStats) {
 		ctx := user.InjectOrgID(context.Background(), userID)
 		qs, ctx := stats.ContextWithEmptyStats(ctx)
+		qs.SetCardinalityEstimationAttempted()
 		return ctx, qs
 	}
+
+	t.Run("writes nothing when the query did not look up an estimate", func(t *testing.T) {
+		c, cfg := setupCardinalityEstimationTest()
+		_, ctx := stats.ContextWithEmptyStats(user.InjectOrgID(context.Background(), userID))
+		qs := stats.FromContext(ctx)
+		qs.AddSeenSelectorCardinality(stats.SelectorCardinality{Matchers: fooMatchers(), MinT: minT, MaxT: maxT, SeriesCount: 1234})
+
+		require.NoError(t, NewCardinalityStoringPostProcessor(cfg, log.NewNopLogger()).PostProcess(ctx, originalExpression))
+		require.Zero(t, c.SetCount)
+
+		require.Nil(t, estimateFoo(t, cfg))
+	})
+
+	t.Run("writes after the estimator looked up an estimate in the same query", func(t *testing.T) {
+		c, cfg := setupCardinalityEstimationTest()
+		_, ctx := stats.ContextWithEmptyStats(user.InjectOrgID(context.Background(), userID))
+		expr, err := promqlext.NewPromQLParser().ParseExpr(originalExpression)
+		require.NoError(t, err)
+
+		result, err := NewCacheCardinalityEstimator(cfg, log.NewNopLogger()).EstimateSeriesCount(ctx, originalExpression, expr, timeRange, lookbackDelta)
+		require.NoError(t, err)
+		require.Nil(t, result)
+		require.True(t, stats.FromContext(ctx).LoadCardinalityEstimationAttempted())
+
+		stats.FromContext(ctx).AddSeenSelectorCardinality(stats.SelectorCardinality{Matchers: fooMatchers(), MinT: minT, MaxT: maxT, SeriesCount: 1234})
+		require.NoError(t, NewCardinalityStoringPostProcessor(cfg, log.NewNopLogger()).PostProcess(ctx, originalExpression))
+		require.Equal(t, 1, c.SetCount)
+
+		result = estimateFoo(t, cfg)
+		require.NotNil(t, result)
+		require.Equal(t, uint64(1234), result.EstimatedSeriesCount)
+	})
 
 	t.Run("writes nothing when there are no reported cardinalities", func(t *testing.T) {
 		c, cfg := setupCardinalityEstimationTest()
@@ -963,6 +996,7 @@ func TestCardinalityEstimationCacheKeyMetrics(t *testing.T) {
 	postProcess := func(t *testing.T, cfg streamingpromql.CardinalityEstimationConfig, expression string, minT, maxT int64, existingEstimates []stats.SelectorCardinality) {
 		ctx := user.InjectOrgID(context.Background(), userID)
 		qs, ctx := stats.ContextWithEmptyStats(ctx)
+		qs.SetCardinalityEstimationAttempted()
 		for _, shard := range []string{"1_of_2", "2_of_2"} {
 			qs.AddSeenSelectorCardinality(stats.SelectorCardinality{
 				Matchers: []stats.LabelMatcher{

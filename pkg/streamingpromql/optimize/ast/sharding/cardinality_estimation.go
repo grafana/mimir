@@ -82,6 +82,9 @@ func (e *cacheCardinalityEstimator) EstimateSeriesCount(ctx context.Context, ori
 	spanLogger.SetTag("originalExpression", originalExpression)
 
 	queryStats := stats.FromContext(ctx)
+	// The cardinality-storing post-processor writes estimates only for queries that get here.
+	queryStats.SetCardinalityEstimationAttempted()
+
 	selectors, keys, err := e.determineSelectorsToUseForEstimation(ctx, originalExpression, expr, timeRange, lookbackDelta, spanLogger)
 	if err != nil {
 		return nil, err
@@ -336,6 +339,13 @@ func (p *cardinalityStoringPostProcessor) PostProcess(ctx context.Context, origi
 	spanLogger.SetTag("originalExpression", originalExpression)
 
 	queryStats := stats.FromContext(ctx)
+	if !queryStats.LoadCardinalityEstimationAttempted() {
+		// The sharding pass skips the estimate when the query can't be sharded or sharding is disabled for this
+		// query or tenant. A later run of the same query skips it too unless those conditions change, so skip the write.
+		spanLogger.DebugLog("msg", "query did not look up a cardinality estimate, not storing selector cardinalities")
+		return nil
+	}
+
 	seenCardinalities := queryStats.LoadSeenSelectorCardinalities()
 	if len(seenCardinalities) == 0 {
 		spanLogger.DebugLog("msg", "query stats reports no seen selector cardinalities")

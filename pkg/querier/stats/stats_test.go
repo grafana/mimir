@@ -31,6 +31,30 @@ func TestStats_WallTime(t *testing.T) {
 	})
 }
 
+func TestStats_CardinalityEstimationAttempted(t *testing.T) {
+	t.Run("set and load", func(t *testing.T) {
+		stats, _ := ContextWithEmptyStats(context.Background())
+		assert.False(t, stats.LoadCardinalityEstimationAttempted())
+
+		stats.SetCardinalityEstimationAttempted()
+		assert.True(t, stats.LoadCardinalityEstimationAttempted())
+	})
+
+	t.Run("set and load nil receiver", func(t *testing.T) {
+		var stats *SafeStats
+		stats.SetCardinalityEstimationAttempted()
+
+		assert.False(t, stats.LoadCardinalityEstimationAttempted())
+	})
+
+	t.Run("merge does not copy it", func(t *testing.T) {
+		stats, _ := ContextWithEmptyStats(context.Background())
+		stats.SetCardinalityEstimationAttempted()
+
+		assert.False(t, stats.Copy().LoadCardinalityEstimationAttempted())
+	})
+}
+
 func TestStats_AddFetchedSeries(t *testing.T) {
 	t.Run("add and load series", func(t *testing.T) {
 		stats, _ := ContextWithEmptyStats(context.Background())

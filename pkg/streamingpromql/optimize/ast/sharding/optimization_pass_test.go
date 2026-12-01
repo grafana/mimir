@@ -4,6 +4,7 @@ package sharding
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -164,6 +165,105 @@ func TestOptimizationPass_EvaluationRoots(t *testing.T) {
 			require.Equal(t, testCase.expectedOutput, output.String())
 		})
 	}
+}
+
+func TestOptimizationPass_EstimatesCardinalityOnlyForShardableExpressions(t *testing.T) {
+	testCases := map[string]struct {
+		input                 string
+		totalShards           int
+		regexpSizeBytes       int
+		expectedEstimateCalls int
+	}{
+		"unshardable vector selector": {
+			input:                 `foo{instance=~"(?i:a|b)"}`,
+			totalShards:           4,
+			expectedEstimateCalls: 0,
+		},
+		"unshardable range vector function": {
+			input:                 `quantile_over_time(0.95, foo[1d])`,
+			totalShards:           4,
+			expectedEstimateCalls: 0,
+		},
+		"unshardable binary operation with one shardable side": {
+			input:                 `sum(foo) or bar`,
+			totalShards:           4,
+			expectedEstimateCalls: 0,
+		},
+		"shardable expression with sharding disabled for the tenant": {
+			input:                 `sum(foo)`,
+			totalShards:           1,
+			expectedEstimateCalls: 0,
+		},
+		"shardable expression with a regexp longer than the limit": {
+			input:                 `sum(foo{bar=~"aaaaaaaaaa"})`,
+			totalShards:           4,
+			regexpSizeBytes:       5,
+			expectedEstimateCalls: 0,
+		},
+		"shardable expression": {
+			input:                 `sum(foo)`,
+			totalShards:           4,
+			expectedEstimateCalls: 1,
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			limits := &mockLimits{totalShards: testCase.totalShards, regexpSizeBytes: testCase.regexpSizeBytes}
+			estimator := &countingCardinalityEstimator{}
+			pass := NewOptimizationPass(limits, 1000, estimator, prometheus.NewPedanticRegistry(), log.NewNopLogger())
+
+			expr, err := promqlext.NewPromQLParser().ParseExpr(testCase.input)
+			require.NoError(t, err)
+
+			ctx := user.InjectOrgID(context.Background(), "tenant-1")
+			_, err = pass.Apply(ctx, expr, &planning.QueryParameters{OriginalExpression: testCase.input, TimeRange: types.NewInstantQueryTimeRange(time.Now())})
+			require.NoError(t, err)
+			require.Equal(t, testCase.expectedEstimateCalls, estimator.calls)
+		})
+	}
+}
+
+func TestOptimizationPass_ReturnsCardinalityEstimationError(t *testing.T) {
+	estimationErr := errors.New("cache lookup failed")
+
+	testCases := map[string]struct {
+		input       string
+		expectedErr error
+	}{
+		"shardable expression returns the error": {
+			input:       `sum(foo)`,
+			expectedErr: estimationErr,
+		},
+		"unshardable expression does not look up the estimate": {
+			input:       `foo`,
+			expectedErr: nil,
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			estimator := &countingCardinalityEstimator{err: estimationErr}
+			pass := NewOptimizationPass(&mockLimits{totalShards: 4}, 1000, estimator, prometheus.NewPedanticRegistry(), log.NewNopLogger())
+
+			expr, err := promqlext.NewPromQLParser().ParseExpr(testCase.input)
+			require.NoError(t, err)
+
+			ctx := user.InjectOrgID(context.Background(), "tenant-1")
+			_, err = pass.Apply(ctx, expr, &planning.QueryParameters{OriginalExpression: testCase.input, TimeRange: types.NewInstantQueryTimeRange(time.Now())})
+			require.ErrorIs(t, err, testCase.expectedErr)
+		})
+	}
+}
+
+type countingCardinalityEstimator struct {
+	calls int
+	err   error
+}
+
+func (e *countingCardinalityEstimator) EstimateSeriesCount(context.Context, string, parser.Expr, types.QueryTimeRange, time.Duration) (*querymiddleware.EstimatedSeriesCount, error) {
+	e.calls++
+	return nil, e.err
 }
 
 type mockLimits struct {

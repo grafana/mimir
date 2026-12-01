@@ -82,14 +82,11 @@ func (o *OptimizationPass) Apply(ctx context.Context, expr parser.Expr, params *
 func (o *OptimizationPass) shard(ctx context.Context, tenantIDs []string, originalExpression string, expr parser.Expr, timeRange types.QueryTimeRange, lookbackDelta time.Duration, options requestoptions.Options) (parser.Expr, error) {
 	requestedShardCount := int(options.TotalShards)
 	totalQueries := int32(1)
-	var seriesCount *querymiddleware.EstimatedSeriesCount
+	var estimateSeriesCount querymiddleware.SeriesCountEstimateFunc
 
 	if o.estimator != nil {
-		var err error
-		seriesCount, err = o.estimator.EstimateSeriesCount(ctx, originalExpression, expr, timeRange, lookbackDelta)
-
-		if err != nil {
-			return nil, err
+		estimateSeriesCount = func() (*querymiddleware.EstimatedSeriesCount, error) {
+			return o.estimator.EstimateSeriesCount(ctx, originalExpression, expr, timeRange, lookbackDelta)
 		}
 	}
 
@@ -105,7 +102,7 @@ func (o *OptimizationPass) shard(ctx context.Context, tenantIDs []string, origin
 		}
 	}
 
-	shardedExpr, err := o.sharder.Shard(ctx, tenantIDs, expr, requestedShardCount, seriesCount, totalQueries)
+	shardedExpr, err := o.sharder.Shard(ctx, tenantIDs, expr, requestedShardCount, estimateSeriesCount, totalQueries)
 	if err != nil {
 		return nil, err
 	}
