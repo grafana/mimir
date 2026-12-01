@@ -156,5 +156,5 @@ func TestSeriesstoreResourceMetrics(t *testing.T) {
 	`), "seriesstore_native_resources_memo_hits_total", "seriesstore_native_resources_series"))
 	count, err := testutil.GatherAndCount(reg)
 	require.NoError(t, err)
-	require.Equal(t, 13, count)
+	require.Equal(t, 16, count)
 }

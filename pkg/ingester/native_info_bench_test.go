@@ -107,3 +107,132 @@ func BenchmarkNativeInfo(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkNativeInfo_OwnModeSteps measures info()'s own mode, by reference, against the join as a range query's steps
+// grow, over data shaped like a node's containers: many series a resource. Own mode walks a signature for each own
+// series at every step, where the join walks one for each target, so if that walk dominates, own mode's cost over the
+// join's grows with the steps. The range stays an hour while the step shrinks, so every query reads the same samples.
+func BenchmarkNativeInfo_OwnModeSteps(b *testing.B) {
+	const (
+		targets          = 40
+		seriesPerTarget  = 50
+		minutes          = 60
+		benchmarkedQuery = `sum by (host_name) (info(requests))`
+	)
+	limits := defaultLimitsTestConfig()
+	limits.NativeResourcesEnabled = true
+	limits.NativeInfoOwnResourcesEnabled = true
+	limits.NativeResourcesLookupByReference = true
+	h := newNativeInfoHarness(b, mimir_tsdb.EngineSeriesstore, 2, limits)
+	base := time.Now().Truncate(time.Minute).Add(-(minutes + 10) * time.Minute)
+	for minute := range minutes {
+		pushed := make([]otlpTarget, 0, targets)
+		for target := range targets {
+			pushed = append(pushed, otlpTarget{instance: fmt.Sprintf("instance-%d", target),
+				descriptive: map[string]string{"host.name": fmt.Sprintf("node-%d", target)}, pods: seriesPerTarget})
+		}
+		h.pushOTLP(b, otlpPush(base.Add(time.Duration(minute)*time.Minute), pushed...))
+	}
+	start, end := base, base.Add((minutes-1)*time.Minute)
+	// Once the ingesters have caught up, the queries don't wait for them.
+	h.rangeQuery(b, false, `count(requests)`, end, end, time.Minute)
+
+	for _, step := range []time.Duration{time.Hour, 4 * time.Minute, time.Minute} {
+		steps := int(end.Sub(start)/step) + 1
+		for _, mode := range []string{"join", "own"} {
+			b.Run(fmt.Sprintf("steps=%d/mode=%s", steps, mode), func(b *testing.B) {
+				b.ReportAllocs()
+				own := mode == "own"
+				var ownSeries, joinSeries uint64
+				for b.Loop() {
+					queryStats, ctx := querier_stats.ContextWithEmptyStats(h.eventualQueryContext(own))
+					q, err := h.engine.NewRangeQuery(ctx, h.queryable, nil, benchmarkedQuery, start, end, step)
+					require.NoError(b, err)
+					res := q.Exec(ctx)
+					require.NoError(b, res.Err)
+					q.Close()
+					ownSeries += queryStats.LoadNativeInfoOwnSeries()
+					joinSeries += queryStats.LoadNativeInfoJoinSeries()
+				}
+				// Own mode's runs measure only own mode when every inner series takes its own resource.
+				if own {
+					require.Equal(b, uint64(b.N*targets*seriesPerTarget), ownSeries)
+					require.Zero(b, joinSeries)
+				}
+				require.Zero(b, h.fallbacks(b))
+			})
+		}
+	}
+}
+
+// BenchmarkNativeInfo_OwnModeIdleTargets measures info()'s own mode, by reference, against the join over a range whose
+// inner series include series the engine evicted for being idle, which own mode answers from their idle records, and
+// with cold blocks holding many series already past the head, which the lookup walks under each shard's lock without
+// answering them. The data is four hours of 40 targets of 50 series a minute, of which a quarter stop 40 minutes before
+// the end, and 40 more targets of 50 series that stop after half an hour: the compaction then truncates the head past
+// them. The query is the last hour's, a minute a step.
+func BenchmarkNativeInfo_OwnModeIdleTargets(b *testing.B) {
+	const (
+		targets          = 40
+		seriesPerTarget  = 50
+		minutes          = 240
+		idleFrom         = 200
+		churnedUntil     = 30
+		benchmarkedQuery = `sum by (host_name) (info(requests))`
+	)
+	// The engines open with the ingester's idle eviction, which the package's tests otherwise turn off.
+	testNoIdleEviction = false
+	b.Cleanup(func() { testNoIdleEviction = true })
+	limits := defaultLimitsTestConfig()
+	limits.NativeResourcesEnabled = true
+	limits.NativeInfoOwnResourcesEnabled = true
+	limits.NativeResourcesLookupByReference = true
+	h := newNativeInfoHarness(b, mimir_tsdb.EngineSeriesstore, 2, limits)
+	base := time.Now().Truncate(time.Minute).Add(-(minutes + 10) * time.Minute)
+	for minute := range minutes {
+		pushed := make([]otlpTarget, 0, 2*targets)
+		for target := range targets {
+			if target%4 == 0 && minute >= idleFrom {
+				continue
+			}
+			pushed = append(pushed, otlpTarget{instance: fmt.Sprintf("instance-%d", target),
+				descriptive: map[string]string{"host.name": fmt.Sprintf("node-%d", target)}, pods: seriesPerTarget})
+			if minute < churnedUntil {
+				pushed = append(pushed, otlpTarget{instance: fmt.Sprintf("churned-%d", target),
+					descriptive: map[string]string{"host.name": fmt.Sprintf("node-%d", target)}, pods: seriesPerTarget})
+			}
+		}
+		h.pushOTLP(b, otlpPush(base.Add(time.Duration(minute)*time.Minute), pushed...))
+	}
+	end := base.Add((minutes - 1) * time.Minute)
+	start := end.Add(-time.Hour)
+	// Once the ingesters have caught up, their engines' compaction truncates the head and evicts the idle series.
+	h.rangeQuery(b, false, `count(requests)`, end, end, time.Minute)
+	for _, ing := range h.ingesters {
+		if db := ing.ingester.getTSDB(h.tenantLimits.tenant); db != nil {
+			require.NoError(b, db.db.Compact(b.Context()))
+		}
+	}
+
+	for _, mode := range []string{"join", "own"} {
+		b.Run("mode="+mode, func(b *testing.B) {
+			b.ReportAllocs()
+			own := mode == "own"
+			var ownSeries, joinSeries uint64
+			for b.Loop() {
+				queryStats, ctx := querier_stats.ContextWithEmptyStats(h.eventualQueryContext(own))
+				q, err := h.engine.NewRangeQuery(ctx, h.queryable, nil, benchmarkedQuery, start, end, time.Minute)
+				require.NoError(b, err)
+				res := q.Exec(ctx)
+				require.NoError(b, res.Err)
+				q.Close()
+				ownSeries += queryStats.LoadNativeInfoOwnSeries()
+				joinSeries += queryStats.LoadNativeInfoJoinSeries()
+			}
+			n := float64(b.N)
+			b.ReportMetric(float64(ownSeries)/n, "own-series/op")
+			b.ReportMetric(float64(joinSeries)/n, "join-series/op")
+			require.Zero(b, h.fallbacks(b))
+		})
+	}
+}

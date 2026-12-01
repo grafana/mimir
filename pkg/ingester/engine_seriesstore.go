@@ -177,6 +177,7 @@ func registerSeriesstoreResources(reg prometheus.Registerer, engine *store.Engin
 		{"seriesstore_native_resources_descriptions", "Number of distinct resource descriptions the engine keeps.", func(s store.ResourceStats) float64 { return float64(s.Descriptions) }},
 		{"seriesstore_native_resources_versions", "Number of versions of the resource identities' descriptions.", func(s store.ResourceStats) float64 { return float64(s.Versions) }},
 		{"seriesstore_native_resources_dictionary_bytes", "Bytes of the resource attributes the engine keeps.", func(s store.ResourceStats) float64 { return float64(s.Bytes) }},
+		{"seriesstore_native_resources_idle_records", "Number of series evicted for being idle whose native resources the engine keeps while its emulation of the head covers them.", func(s store.ResourceStats) float64 { return float64(s.IdleRecords) }},
 	} {
 		c.add(gauge.name, gauge.help, prometheus.GaugeValue, gauge.of)
 	}
@@ -191,6 +192,8 @@ func registerSeriesstoreResources(reg prometheus.Registerer, engine *store.Engin
 		{"seriesstore_native_resources_memo_hits_total", "Total number of resources found in a batch's memo.", func(s store.ResourceStats) float64 { return float64(s.MemoHits) }},
 		{"seriesstore_native_resources_memo_misses_total", "Total number of resources a batch's memo didn't have yet.", func(s store.ResourceStats) float64 { return float64(s.MemoMisses) }},
 		{"seriesstore_native_resources_evictions_total", "Total number of resource runs and versions evicted by the per-series cap.", func(s store.ResourceStats) float64 { return float64(s.Evictions) }},
+		{"seriesstore_native_resources_idle_taken_back_total", "Total number of idle-evicted series' native resources that their series took back on taking samples again.", func(s store.ResourceStats) float64 { return float64(s.IdleTakenBack) }},
+		{"seriesstore_native_resources_idle_expired_total", "Total number of idle-evicted series' native resources that expired as the head's min time passed their series.", func(s store.ResourceStats) float64 { return float64(s.IdleExpired) }},
 	} {
 		c.add(counter.name, counter.help, prometheus.CounterValue, counter.of)
 	}
