@@ -588,15 +588,21 @@ func TestRecomputeOwnedSeries(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, tsdbDB.Close()) })
 
 		app := tsdbDB.AppenderV2(context.Background())
-		_, err = app.Append(0, labels.FromStrings("__name__", "metric_a"), 0, 100, 1.0, nil, nil, storage.AOptions{})
+		lbls := labels.FromStrings("__name__", "metric_a")
+		ref, err := app.Append(0, lbls, 0, 100, 1.0, nil, nil, storage.AOptions{})
 		require.NoError(t, err)
 		require.NoError(t, app.Commit())
 
 		db := &userTSDB{cfg: &Config{EarlyCompactionNonOwnedSeriesEnabled: true}, db: &prometheusEngine{db: tsdbDB}, activeSeries: newActiveSeries(), ownedTokenRanges: nil}
+		now := time.Now()
+		db.activeSeries.UpdateSeries(lbls, ref, now, -1, false, nil)
+		require.True(t, db.activeSeries.ContainsRef(ref))
+
 		count := db.computeOwnedSeries()
 
 		require.Equal(t, 0, count)
-		require.Len(t, db.takePendingNonOwnedRefs(time.Now().Add(time.Hour)), 1)
+		require.Equal(t, []storage.SeriesRef{ref}, db.takePendingNonOwnedRefs(now.Add(time.Hour)))
+		require.False(t, db.activeSeries.ContainsRef(ref))
 		require.Equal(t, uint64(1), tsdbDB.Head().NumSeries())
 	})
 
@@ -647,9 +653,9 @@ func TestRecomputeOwnedSeries(t *testing.T) {
 		labelsB := labels.FromStrings("__name__", "metric_b")
 
 		app := tsdbDB.AppenderV2(context.Background())
-		_, err = app.Append(0, labelsA, 0, 100, 1.0, nil, nil, storage.AOptions{})
+		refA, err := app.Append(0, labelsA, 0, 100, 1.0, nil, nil, storage.AOptions{})
 		require.NoError(t, err)
-		_, err = app.Append(0, labelsB, 0, 200, 2.0, nil, nil, storage.AOptions{})
+		refB, err := app.Append(0, labelsB, 0, 200, 2.0, nil, nil, storage.AOptions{})
 		require.NoError(t, err)
 		require.NoError(t, app.Commit())
 
@@ -659,12 +665,23 @@ func TestRecomputeOwnedSeries(t *testing.T) {
 
 		// Own only the series with the lower hash; the other is non-owned.
 		minHash := min(hashA, hashB)
+		ownedRef, nonOwnedRef := refA, refB
+		if hashB < hashA {
+			ownedRef, nonOwnedRef = refB, refA
+		}
 		db := &userTSDB{cfg: &Config{EarlyCompactionNonOwnedSeriesEnabled: true}, db: &prometheusEngine{db: tsdbDB}, activeSeries: newActiveSeries(), ownedTokenRanges: ring.TokenRanges{0, minHash}}
+		now := time.Now()
+		db.activeSeries.UpdateSeries(labelsA, refA, now, -1, false, nil)
+		db.activeSeries.UpdateSeries(labelsB, refB, now, -1, false, nil)
+		require.True(t, db.activeSeries.ContainsRef(ownedRef))
+		require.True(t, db.activeSeries.ContainsRef(nonOwnedRef))
 
 		count := db.computeOwnedSeries()
 
 		require.Equal(t, 1, count)
-		require.Len(t, db.takePendingNonOwnedRefs(time.Now().Add(time.Hour)), 1)
+		require.Equal(t, []storage.SeriesRef{nonOwnedRef}, db.takePendingNonOwnedRefs(now.Add(time.Hour)))
+		require.True(t, db.activeSeries.ContainsRef(ownedRef))
+		require.False(t, db.activeSeries.ContainsRef(nonOwnedRef))
 		require.Equal(t, uint64(2), tsdbDB.Head().NumSeries())
 	})
 }
