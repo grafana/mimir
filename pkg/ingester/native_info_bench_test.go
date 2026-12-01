@@ -7,10 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
+	"github.com/grafana/mimir/pkg/mimirpb"
 	querier_stats "github.com/grafana/mimir/pkg/querier/stats"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 )
@@ -232,6 +234,80 @@ func BenchmarkNativeInfo_OwnModeIdleTargets(b *testing.B) {
 			n := float64(b.N)
 			b.ReportMetric(float64(ownSeries)/n, "own-series/op")
 			b.ReportMetric(float64(joinSeries)/n, "join-series/op")
+			require.Zero(b, h.fallbacks(b))
+		})
+	}
+}
+
+// BenchmarkNativeInfo_OwnModeJoiningTargets measures info()'s own mode, by reference, against the join when a few
+// targets' series take the join: 40 targets of 50 series a minute come by OTLP and take their own resources, and 4 of
+// 50 come by Remote Write, with a stored target_info and no resource. Own mode's main select reads only those that take
+// the join, which the fetched series show; with every target's series taking it, the select would keep every target.
+func BenchmarkNativeInfo_OwnModeJoiningTargets(b *testing.B) {
+	const (
+		targets          = 40
+		joiningTargets   = 4
+		seriesPerTarget  = 50
+		minutes          = 60
+		benchmarkedQuery = `sum by (host_name) (info(requests))`
+	)
+	limits := defaultLimitsTestConfig()
+	limits.NativeResourcesEnabled = true
+	limits.NativeInfoOwnResourcesEnabled = true
+	limits.NativeResourcesLookupByReference = true
+	h := newNativeInfoHarness(b, mimir_tsdb.EngineSeriesstore, 2, limits)
+	base := time.Now().Truncate(time.Minute).Add(-(minutes + 10) * time.Minute)
+	for minute := range minutes {
+		at := base.Add(time.Duration(minute) * time.Minute)
+		pushed := make([]otlpTarget, 0, targets)
+		for target := range targets {
+			pushed = append(pushed, otlpTarget{instance: fmt.Sprintf("instance-%d", target),
+				descriptive: map[string]string{"host.name": fmt.Sprintf("node-%d", target)}, pods: seriesPerTarget})
+		}
+		h.pushOTLP(b, otlpPush(at, pushed...))
+		// The job is the OTLP targets' too, so that the join's matchers differ only by instance.
+		series := make([]mimirpb.PreallocTimeseries, 0, joiningTargets*(seriesPerTarget+1))
+		sample := []mimirpb.Sample{{TimestampMs: at.UnixMilli(), Value: float64(minute)}}
+		for target := range joiningTargets {
+			instance := fmt.Sprintf("remote-write-%d", target)
+			series = append(series, mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{
+				Labels:  mimirpb.FromLabelsToLabelAdapters(labels.FromStrings("__name__", "target_info", "host_name", fmt.Sprintf("remote-write-node-%d", target), "instance", instance, "job", "api")),
+				Samples: sample,
+			}})
+			for pod := range seriesPerTarget {
+				series = append(series, mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{
+					Labels:  mimirpb.FromLabelsToLabelAdapters(labels.FromStrings("__name__", "requests", "instance", instance, "job", "api", "pod", fmt.Sprintf("pod-%d", pod))),
+					Samples: sample,
+				}})
+			}
+		}
+		h.pushRemoteWrite(b, series...)
+	}
+	start, end := base, base.Add((minutes-1)*time.Minute)
+	// Once the ingesters have caught up, the queries don't wait for them.
+	h.rangeQuery(b, false, `count(requests)`, end, end, time.Minute)
+
+	for _, mode := range []string{"join", "own"} {
+		b.Run("mode="+mode, func(b *testing.B) {
+			b.ReportAllocs()
+			own := mode == "own"
+			var ownSeries, joinSeries, fetchedSeries uint64
+			for b.Loop() {
+				queryStats, ctx := querier_stats.ContextWithEmptyStats(h.eventualQueryContext(own))
+				q, err := h.engine.NewRangeQuery(ctx, h.queryable, nil, benchmarkedQuery, start, end, time.Minute)
+				require.NoError(b, err)
+				res := q.Exec(ctx)
+				require.NoError(b, res.Err)
+				q.Close()
+				ownSeries += queryStats.LoadNativeInfoOwnSeries()
+				joinSeries += queryStats.LoadNativeInfoJoinSeries()
+				fetchedSeries += queryStats.LoadFetchedSeries()
+			}
+			if own {
+				require.Equal(b, uint64(b.N*targets*seriesPerTarget), ownSeries)
+				require.Equal(b, uint64(b.N*joiningTargets*seriesPerTarget), joinSeries)
+			}
+			b.ReportMetric(float64(fetchedSeries)/float64(b.N), "fetched-series/op")
 			require.Zero(b, h.fallbacks(b))
 		})
 	}

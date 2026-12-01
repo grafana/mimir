@@ -251,6 +251,21 @@ func (f *InfoFunction) startOwnMode(ctx context.Context, innerMetadata []types.S
 	return m, nil
 }
 
+// notJoining is the inner series that don't take the join: ignoreSeries, the info series among them, and those that
+// take their own resources.
+func (m *ownMode) notJoining(ignoreSeries map[int]struct{}) map[int]struct{} {
+	out := make(map[int]struct{}, len(ignoreSeries)+m.ownCount)
+	for i := range ignoreSeries {
+		out[i] = struct{}{}
+	}
+	for i, own := range m.isOwn {
+		if own {
+			out[i] = struct{}{}
+		}
+	}
+	return out
+}
+
 // What a match of an inner series to a looked-up series finds instead of one: more than one looked-up series, which
 // deduplication merged into the inner series; or, by reference, another inner series with the same labels' hash.
 const (

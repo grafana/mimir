@@ -34,6 +34,7 @@ type fakeOwnResources struct {
 	observed      map[string]int
 	released      int
 	ownModeSelect []bool
+	selects       [][]*labels.Matcher
 }
 
 type ownResourcesQueryable struct {
@@ -56,6 +57,7 @@ type ownResourcesQuerier struct {
 
 func (q ownResourcesQuerier) Select(ctx context.Context, sortSeries bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
 	q.fake.ownModeSelect = append(q.fake.ownModeSelect, querierapi.NativeInfoOwnModeFromContext(ctx))
+	q.fake.selects = append(q.fake.selects, matchers)
 	return q.Querier.Select(ctx, sortSeries, hints, matchers...)
 }
 
@@ -149,6 +151,26 @@ func TestInfoFunction_OwnMode(t *testing.T) {
 		}
 		return out
 	}
+	// The job matchers of the selects that can read target_info, in the order they run: the main select, then the
+	// second.
+	targetInfoSelectJobs := func(fake *fakeOwnResources) []string {
+		var out []string
+		for _, matchers := range fake.selects {
+			var name, job *labels.Matcher
+			for _, m := range matchers {
+				switch m.Name {
+				case "__name__":
+					name = m
+				case "job":
+					job = m
+				}
+			}
+			if name != nil && name.Matches("target_info") && job != nil {
+				out = append(out, job.String())
+			}
+		}
+		return out
+	}
 	// info() keeps the inner series' name.
 	enriched := func(job, instance, host string, extra ...string) string {
 		return labels.FromStrings(append([]string{"__name__", "up", "host_name", host, "instance", instance, "job", job}, extra...)...).String()
@@ -200,6 +222,37 @@ func TestInfoFunction_OwnMode(t *testing.T) {
 		require.Equal(t, steps(0, 13), got[enriched("a", "x", "stored-a")])
 		require.Equal(t, steps(14, 20), got[upA.String()])
 		require.NotContains(t, got, enriched("a", "x", "own-1"))
+	})
+
+	t.Run("the main select takes only the targets of the series that take the join", func(t *testing.T) {
+		// a's up takes its own resource, and b's, which the lookup didn't return, takes the join. With the whole range
+		// after the cutover, there's no second select, so only b's target_info is read; the join reads both.
+		join, own := &fakeOwnResources{}, &fakeOwnResources{ownMode: true, resources: ownA(math.MinInt64, last(0, "own-1"))}
+		run(t, join, `info(up)`)
+		run(t, own, `info(up)`)
+		require.Equal(t, []string{`job=~"(a|b)"`}, targetInfoSelectJobs(join))
+		require.Equal(t, []string{`job="b"`}, targetInfoSelectJobs(own))
+	})
+
+	t.Run("the second select takes every target beside the narrowed main select", func(t *testing.T) {
+		// The resources cover from 10m on: a's stored target_info before then comes from the second select, which
+		// keeps a's target, while b's comes from the main select, narrowed to b's.
+		fake := &fakeOwnResources{ownMode: true, resources: ownA(10*minute, last(12, "own-1"))}
+		got := run(t, fake, `info(up)`)
+		require.Equal(t, []string{`job="b"`, `job=~"(a|b)"`}, targetInfoSelectJobs(fake))
+		require.Equal(t, map[string][]int64{
+			enriched("a", "x", "stored-a"): steps(0, 11),
+			enriched("a", "x", "own-1"):    steps(12, 20),
+			enriched("b", "y", "stored-b"): steps(0, 20),
+		}, got)
+	})
+
+	t.Run("a data-label selector of other info metrics keeps every target in the main select", func(t *testing.T) {
+		// a's up takes build_info from the main select, beside its own resource, so a's target stays in it. The case
+		// above checks the answer.
+		fake := &fakeOwnResources{ownMode: true, resources: ownA(math.MinInt64, last(0, "own-1"))}
+		run(t, fake, `info(up, {__name__=~".+_info"})`)
+		require.Equal(t, []string{`job=~"(a|b)"`}, targetInfoSelectJobs(fake))
 	})
 
 	t.Run("an offset shifts the version change", func(t *testing.T) {

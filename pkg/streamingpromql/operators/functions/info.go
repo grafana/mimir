@@ -348,12 +348,16 @@ func (f *InfoFunction) SeriesMetadata(ctx context.Context, matchers types.Matche
 	ownMatchers := infoMatchers
 	if f.own != nil {
 		infoCtx = querierapi.ContextWithNativeInfoOwnMode(ctx)
-		if f.own.joinCount == 0 {
-			if selectsOnlyTargetInfo(f.Info.Selector.Matchers) {
-				skipMainSelect = true
-			} else {
-				infoMatchers = append(slices.Clone(infoMatchers), types.Matcher{Type: labels.MatchNotEqual, Name: model.MetricNameLabel, Value: targetInfoMetricName})
-			}
+		switch {
+		case f.own.joinCount == 0 && selectsOnlyTargetInfo(f.Info.Selector.Matchers):
+			skipMainSelect = true
+		case f.own.joinCount == 0:
+			infoMatchers = append(slices.Clone(infoMatchers), types.Matcher{Type: labels.MatchNotEqual, Name: model.MetricNameLabel, Value: targetInfoMetricName})
+		case selectsOnlyTargetInfo(f.Info.Selector.Matchers):
+			// Only the inner series that take the join read the main select then: the own series' bases take only the
+			// other info metrics from it, of which there are none. So it selects their targets alone, however many take
+			// their own resources. The second select keeps every inner series' targets.
+			infoMatchers, _ = f.generateInfoMatchers(innerMetadata, f.own.notJoining(ignoreSeries))
 		}
 	}
 	var infoMetadata []types.SeriesMetadata
