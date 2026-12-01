@@ -1772,6 +1772,9 @@ local utils = import 'mixin-utils/utils.libsonnet';
           the querier is expected to fetch data from to service the query.
         </p><p>
           Queries which have not had an expected query component determined are labeled 'unknown'.
+        </p><p>
+          Queries in the strong-read-consistency queue have 'strong-read-consistency'
+          after their query component, for example 'ingester:strong-read-consistency'.
         </p>
       |||;
       local metricName = 'cortex_query_scheduler_queue_duration_seconds';

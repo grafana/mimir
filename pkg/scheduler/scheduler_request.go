@@ -91,13 +91,14 @@ func requestLogFields(userID string, queryID uint64, rootQueryID string) []any {
 // It returns the strong read consistency queue dimension when the second queue dimension is
 // strong-read-consistency, so the request goes to the strong read consistency queue.
 func (sr *SchedulerRequest) ExpectedQueryComponentName() string {
-	if len(sr.AdditionalQueueDimensions) > 1 && sr.AdditionalQueueDimensions[1] == strongReadConsistencyQueueDimension {
-		return sr.AdditionalQueueDimensions[1]
+	component, strong := sr.ExpectedTargetQueryComponentNameWithConsistency()
+	switch {
+	case strong:
+		return strongReadConsistencyQueueDimension
+	case component == "":
+		return queue.UnknownDimension
 	}
-	if len(sr.AdditionalQueueDimensions) > 0 {
-		return sr.AdditionalQueueDimensions[0]
-	}
-	return queue.UnknownDimension
+	return component
 }
 
 // ExpectedTargetQueryComponentNameWithConsistency returns the query component that the request reads,

@@ -2497,7 +2497,8 @@ The `frontend` block configures the query-frontend.
 # CLI flag: -query-frontend.queue-reservation-enabled
 [queue_reservation_enabled: <boolean> | default = false]
 
-# (experimental) Send requests with strong read consistency to their own
+# (experimental) Send range, instant, query cost, label names, label values and
+# MQE remote execution requests with strong read consistency to their own
 # query-scheduler queue, unless they query only store-gateways. Enable it only
 # after every querier runs with -querier.strong-read-consistency-queue-enabled.
 # CLI flag: -query-frontend.strong-read-consistency-queue-enabled

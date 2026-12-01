@@ -94,3 +94,62 @@ func TestSchedulerQueue_EnqueueIntoReservation_AppliesMaxQueriersPerTenant(t *te
 	}
 	require.Len(t, receivers, 1, "every sub-request must go to the tenant's only querier, got %v", receivers)
 }
+
+func TestSchedulerQueue_StrongReadConsistencyRequestGoesToItsOwnQueueNode(t *testing.T) {
+	enqueuePaths := map[string]func(t *testing.T, sq *schedulerQueue, reqs ...*SchedulerRequest){
+		"Enqueue": func(t *testing.T, sq *schedulerQueue, reqs ...*SchedulerRequest) {
+			for _, req := range reqs {
+				require.NoError(t, sq.Enqueue(req, func() {}))
+			}
+		},
+		"EnqueueIntoReservation": func(t *testing.T, sq *schedulerQueue, reqs ...*SchedulerRequest) {
+			key := queue.ReservationKey{Owner: "frontend-1", ID: "1"}
+			require.NoError(t, sq.OpenReservation(key, "tenant-a", "", len(reqs), time.Now()))
+			for _, req := range reqs {
+				require.NoError(t, sq.EnqueueIntoReservation(key, req, time.Now(), func(*queue.Reservation) {}))
+			}
+			t.Cleanup(func() {
+				_, err := sq.CompleteReservation(key)
+				require.NoError(t, err)
+			})
+		},
+	}
+	for name, enqueue := range enqueuePaths {
+		t.Run(name, func(t *testing.T) {
+			sq := newTestSchedulerQueueWithLimits(t, &limits{queriers: 0})
+
+			// Register two querier-worker connections. The second one has WorkerID 1.
+			var conns []*queue.ConsumerWorkerConn
+			for range 2 {
+				conn := queue.NewUnregisteredConsumerWorkerConn(t.Context(), "querier-1")
+				require.NoError(t, sq.AwaitRegisterQuerierWorkerConn(conn))
+				conns = append(conns, conn)
+			}
+			t.Cleanup(func() {
+				for _, conn := range conns {
+					sq.SubmitUnregisterQuerierWorkerConn(conn)
+				}
+			})
+			require.Equal(t, 1, conns[1].WorkerID)
+
+			strong := &SchedulerRequest{UserID: "tenant-a", QueryID: 1, AdditionalQueueDimensions: []string{ingesterQueueDimension, strongReadConsistencyQueueDimension}}
+			eventual := &SchedulerRequest{UserID: "tenant-a", QueryID: 2, AdditionalQueueDimensions: []string{ingesterQueueDimension}}
+			enqueue(t, sq, strong, eventual)
+
+			// The query component nodes take their order from their creation: strong-read-consistency, then ingester.
+			// The querier-worker with WorkerID 1 starts at the ingester node, so it receives the eventual request first.
+			// If both requests were in the ingester node, it would receive the strong request first.
+			// Dequeue both requests before the check, so that a failed check leaves the queue empty and the queue can stop.
+			idx := queue.FirstTenant()
+			var received []queue.Item
+			for range 2 {
+				item, next, err := sq.AwaitRequestForQuerier(queue.NewConsumerWorkerDequeueRequest(conns[1], idx))
+				require.NoError(t, err)
+				received = append(received, item)
+				idx = next
+			}
+			require.Same(t, eventual, received[0])
+			require.Same(t, strong, received[1])
+		})
+	}
+}

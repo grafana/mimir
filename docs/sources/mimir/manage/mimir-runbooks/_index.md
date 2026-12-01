@@ -1195,7 +1195,8 @@ sum by (job) (
 # 99th percentile of inflight requests on querier connections, per query component.
 # A request counts in each query component that it reads. A strong read consistency
 # request also counts in the strong-read-consistency component. Do not add the components.
-# If one component equals the total querier concurrency, queriers are saturated.
+# If one component equals the total querier concurrency, that component holds every querier slot.
+# This check does not find a load that splits across components, because the metric has no series for the total.
 sum by (job, query_component) (
     cortex_query_scheduler_querier_inflight_requests{namespace="<namespace>", quantile="0.99"}
 )

@@ -1047,7 +1047,7 @@
             "panels": [
                {
                   "datasource": "$datasource",
-                  "description": "### p99 queue latency\n<p>\n  The query-scheduler creates subqueues\n  broken out by which query components (ingester, store-gateway, or both)\n  the querier is expected to fetch data from to service the query.\n</p><p>\n  Queries which have not had an expected query component determined are labeled 'unknown'.\n</p>\n\n",
+                  "description": "### p99 queue latency\n<p>\n  The query-scheduler creates subqueues\n  broken out by which query components (ingester, store-gateway, or both)\n  the querier is expected to fetch data from to service the query.\n</p><p>\n  Queries which have not had an expected query component determined are labeled 'unknown'.\n</p><p>\n  Queries in the strong-read-consistency queue have 'strong-read-consistency'\n  after their query component, for example 'ingester:strong-read-consistency'.\n</p>\n\n",
                   "fieldConfig": {
                      "defaults": {
                         "custom": {
@@ -1103,7 +1103,7 @@
                },
                {
                   "datasource": "$datasource",
-                  "description": "### p50 queue latency\n<p>\n  The query-scheduler creates subqueues\n  broken out by which query components (ingester, store-gateway, or both)\n  the querier is expected to fetch data from to service the query.\n</p><p>\n  Queries which have not had an expected query component determined are labeled 'unknown'.\n</p>\n\n",
+                  "description": "### p50 queue latency\n<p>\n  The query-scheduler creates subqueues\n  broken out by which query components (ingester, store-gateway, or both)\n  the querier is expected to fetch data from to service the query.\n</p><p>\n  Queries which have not had an expected query component determined are labeled 'unknown'.\n</p><p>\n  Queries in the strong-read-consistency queue have 'strong-read-consistency'\n  after their query component, for example 'ingester:strong-read-consistency'.\n</p>\n\n",
                   "fieldConfig": {
                      "defaults": {
                         "custom": {
@@ -1159,7 +1159,7 @@
                },
                {
                   "datasource": "$datasource",
-                  "description": "### Mean queue latency\n<p>\n  The query-scheduler creates subqueues\n  broken out by which query components (ingester, store-gateway, or both)\n  the querier is expected to fetch data from to service the query.\n</p><p>\n  Queries which have not had an expected query component determined are labeled 'unknown'.\n</p>\n\n",
+                  "description": "### Mean queue latency\n<p>\n  The query-scheduler creates subqueues\n  broken out by which query components (ingester, store-gateway, or both)\n  the querier is expected to fetch data from to service the query.\n</p><p>\n  Queries which have not had an expected query component determined are labeled 'unknown'.\n</p><p>\n  Queries in the strong-read-consistency queue have 'strong-read-consistency'\n  after their query component, for example 'ingester:strong-read-consistency'.\n</p>\n\n",
                   "fieldConfig": {
                      "defaults": {
                         "custom": {

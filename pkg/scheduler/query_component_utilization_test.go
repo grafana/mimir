@@ -240,6 +240,9 @@ func TestSchedulerRequest_ExpectedQueryComponentName(t *testing.T) {
 			dims:               []string{ingesterAndStoreGatewayQueueDimension, strongReadConsistencyQueueDimension},
 			wantQueueDimension: strongReadConsistencyQueueDimension, wantTargetComponent: ingesterAndStoreGatewayQueueDimension, wantStrongConsistency: true,
 		},
+		"empty first queue dimension": {
+			dims: []string{""}, wantQueueDimension: queue.UnknownDimension, wantTargetComponent: "", wantStrongConsistency: false,
+		},
 		"unrecognised second queue dimension": {
 			dims:               []string{ingesterQueueDimension, "garbage"},
 			wantQueueDimension: ingesterQueueDimension, wantTargetComponent: ingesterQueueDimension, wantStrongConsistency: false,

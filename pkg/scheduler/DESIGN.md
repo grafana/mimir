@@ -514,6 +514,17 @@ for the fifth `strong-read-consistency` node.
 Before a query-frontend enables `-query-frontend.strong-read-consistency-queue-enabled`,
 every querier must run with `-querier.strong-read-consistency-queue-enabled`.
 
+##### Strong Read Consistency Requests Share One Query Component Node
+
+The `strong-read-consistency` node holds the strong read consistency requests that read only ingesters.
+It also holds the strong read consistency requests that read ingesters and store-gateways.
+When store-gateways are slow, a strong ingester-only request can wait behind strong requests that read store-gateways.
+Without `-query-frontend.strong-read-consistency-queue-enabled`, the `ingester` node keeps ingester-only requests
+apart from the requests that read store-gateways.
+A tenant with strong as its default read consistency sends every request that reads ingesters to this node.
+A separate strong node for the ingester-and-store-gateway requests is a possible follow-up.
+It adds a sixth node, so the querier minimum per query-scheduler becomes 6.
+
 ##### Uneven Distribution Querier-Worker Connections Across Query Component Nodes
 
 When the total number of querier-worker connections is not evenly divisible by the number of query component nodes,

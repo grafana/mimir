@@ -9070,7 +9070,7 @@
           "kind": "field",
           "name": "strong_read_consistency_queue_enabled",
           "required": false,
-          "desc": "Send requests with strong read consistency to their own query-scheduler queue, unless they query only store-gateways. Enable it only after every querier runs with -querier.strong-read-consistency-queue-enabled.",
+          "desc": "Send range, instant, query cost, label names, label values and MQE remote execution requests with strong read consistency to their own query-scheduler queue, unless they query only store-gateways. Enable it only after every querier runs with -querier.strong-read-consistency-queue-enabled.",
           "fieldValue": null,
           "fieldDefaultValue": false,
           "fieldFlag": "query-frontend.strong-read-consistency-queue-enabled",
