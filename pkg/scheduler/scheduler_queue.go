@@ -42,6 +42,7 @@ func newSchedulerQueue(
 	enqueueDuration prometheus.Histogram,
 	querierInflightRequestsMetric *prometheus.SummaryVec,
 	reservationMetrics *queue.ReservationMetrics,
+	queryComponentQueueMetrics *queue.DimensionMetrics,
 ) (*schedulerQueue, error) {
 	q, err := queue.New(
 		logger,
@@ -52,6 +53,7 @@ func newSchedulerQueue(
 		discardedRequests,
 		enqueueDuration,
 		reservationMetrics,
+		queryComponentQueueMetrics,
 	)
 	if err != nil {
 		return nil, err
