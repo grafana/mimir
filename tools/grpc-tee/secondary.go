@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"sync"
 
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
@@ -14,38 +13,74 @@ import (
 	"google.golang.org/grpc"
 )
 
-type SecondaryCall struct {
+type SecondaryCall interface {
+	Run() error
+	PushReqFrame(frame *Frame) error
+	Cancel(cause error)
+	Close()
+}
+
+func NewSecondaryCall(
+	serverStream grpc.ServerStream,
+	fullMethod string,
+	secondaryBackend Backend,
+	mdTransform metadataTransform,
+	resCollector *ResponseCollector,
+	teeCfg TeeConfig,
+	l log.Logger,
+) SecondaryCall {
+	secondaryStream, secondaryStreamCancel, err := openSecondaryBackendStream(
+		serverStream, fullMethod, nil, secondaryBackend,
+	)
+	if err != nil {
+		msg := "failed to open secondary backend stream; continue with primary backend only"
+		level.Warn(l).Log("msg", msg, "err", err)
+		return NoOpSecondaryCall{}
+	}
+	return newActiveSecondaryCall(
+		secondaryStream, secondaryStreamCancel, resCollector, teeCfg, l,
+	)
+}
+
+// NoOpSecondaryCall allows the tee to use a SecondaryCall everywhere without nil checks.
+type NoOpSecondaryCall struct{}
+
+func (NoOpSecondaryCall) Run() error { return nil }
+
+func (NoOpSecondaryCall) PushReqFrame(_ *Frame) error { return nil }
+
+func (NoOpSecondaryCall) Close() {}
+
+func (NoOpSecondaryCall) Cancel(_ error) {}
+
+type ActiveSecondaryCall struct {
 	teeCfg         TeeConfig
 	stream         grpc.ClientStream
 	streamCancel   context.CancelCauseFunc
 	reqFrameBuffer chan *Frame
 	resCollector   *ResponseCollector
 	l              log.Logger
-
-	// cancelCause is the first error that CancelStream got.
-	cancelMu    sync.Mutex
-	cancelCause error
 }
 
-func NewSecondaryCall(
+func newActiveSecondaryCall(
 	stream grpc.ClientStream,
 	cancel context.CancelCauseFunc,
 	resCollector *ResponseCollector,
 	teeCfg TeeConfig,
-	logger log.Logger,
-) *SecondaryCall {
-	return &SecondaryCall{
+	l log.Logger,
+) *ActiveSecondaryCall {
+	return &ActiveSecondaryCall{
 		stream:         stream,
 		streamCancel:   cancel,
 		reqFrameBuffer: make(chan *Frame, teeCfg.SecondaryRequestBufferSize),
 		resCollector:   resCollector,
-		l:              logger,
+		l:              l,
 	}
 }
 
 // PushReqFrame enqueues a request frame to send to the secondary backend.
 // Caller is responsible for copying frame before push if necessary to prevent concurrent access.
-func (sc *SecondaryCall) PushReqFrame(frame *Frame) error {
+func (sc *ActiveSecondaryCall) PushReqFrame(frame *Frame) error {
 	if sc.stream.Context().Err() != nil {
 		// Stream/Context errors will bubble up from the Run funcs
 		return nil
@@ -60,29 +95,31 @@ func (sc *SecondaryCall) PushReqFrame(frame *Frame) error {
 }
 
 // Run only returns errors from gRPC send/recv errors on the actual call.
-func (sc *SecondaryCall) Run() error {
-	// Not using a WithContext for now;
-	// Context propagation and cancellation is limited to this struct's stream context.
+func (sc *ActiveSecondaryCall) Run() error {
+	var err error
+	defer func() { sc.streamCancel(err) }()
+
 	errGrp := errgroup.Group{}
-	errGrp.Go(sc.RunSend)
-	errGrp.Go(sc.RunRecv)
-	return errGrp.Wait()
+	errGrp.Go(sc.runSend)
+	errGrp.Go(sc.runRecv)
+	err = errGrp.Wait()
+	if err != nil {
+		if cause := context.Cause(sc.stream.Context()); cause != nil {
+			// A cancel caused the error; take the cause as it has more detail.
+			// Wrap to keep any send/recv gRPC errors.
+			err = errors.Join(cause, err)
+		}
+	}
+	return err
 }
 
-func (sc *SecondaryCall) RunSend() error {
-	ctx := sc.stream.Context()
-
+func (sc *ActiveSecondaryCall) runSend() error {
 	for {
 		select {
-		case <-ctx.Done():
-			// The secondary gRPC call is done:
-			// successful completion, canceled, or deadline exceeded.
+		case <-sc.stream.Context().Done():
+			// The secondary gRPC call is done: completed, canceled, or deadline exceeded.
 			// Only the stream's SendMsg or RecvMsg will have the full error value if one exists;
 			// exit cleanly and let any error bubble up from the RecvMsg call in RunRecv.
-			level.Debug(sc.l).Log(
-				"msg", "the secondary request stream is done",
-				"cause", context.Cause(ctx),
-			)
 			return nil
 		case reqFrame, ok := <-sc.reqFrameBuffer:
 			if !ok {
@@ -98,29 +135,21 @@ func (sc *SecondaryCall) RunSend() error {
 			if sendErr == nil {
 				continue
 			}
-
 			if errors.Is(sendErr, io.EOF) {
 				return nil
 			}
 
-			// Otherwise sendErr should be caused by the gRPC send stream with the secondary backend.
-			// No need to close the send stream; the gRPC stream is already closed on error.
 			level.Warn(sc.l).Log(
-				"msg", "failed to send a request frame to the secondary backend",
-				"err", sendErr,
-				//"cause", cause,
+				"msg", "failed to send a request frame to the secondary backend", "err", sendErr,
 			)
 			return SecondaryBackendSendErr{cause: sendErr}
 		}
 	}
 }
 
-func (sc *SecondaryCall) RunRecv() error {
-	//ctx := sc.stream.Context()
-
+func (sc *ActiveSecondaryCall) runRecv() error {
 	for {
-		//var frame Frame // Allocate fresh on each loop for now to minimize memory management.
-		frame := Frame{}
+		var frame Frame // Allocate fresh on each loop for now to minimize memory management.
 		recvErr := sc.stream.RecvMsg(&frame)
 		if recvErr == nil {
 			sc.resCollector.PushSecondary(frame)
@@ -130,34 +159,18 @@ func (sc *SecondaryCall) RunRecv() error {
 			return nil
 		}
 
-		// Otherwise recvErr should be caused by the gRPC receive stream with the secondary backend.
 		level.Warn(sc.l).Log(
-			"msg", "failed to receive a response frame from the secondary backend",
-			"err", recvErr,
-			//"cause", cause,
+			"msg", "failed to receive a response frame from the secondary backend", "err", recvErr,
 		)
 		return SecondaryBackendRecvErr{cause: recvErr}
 	}
 }
 
-// CancelStream cancels the secondary stream with err as the cause.
-func (sc *SecondaryCall) CancelStream(err error) {
-	sc.cancelMu.Lock()
-	if sc.cancelCause == nil {
-		sc.cancelCause = err
-	}
-	sc.cancelMu.Unlock()
-	sc.streamCancel(err)
+func (sc *ActiveSecondaryCall) Cancel(cause error) {
+	sc.streamCancel(cause)
 }
 
-// CancelCause returns the first error that CancelStream got, or nil if nobody canceled the stream.
-func (sc *SecondaryCall) CancelCause() error {
-	sc.cancelMu.Lock()
-	defer sc.cancelMu.Unlock()
-	return sc.cancelCause
-}
-
-func (sc *SecondaryCall) FinishAndCloseSend() {
+func (sc *ActiveSecondaryCall) Close() {
 	close(sc.reqFrameBuffer)
 }
 

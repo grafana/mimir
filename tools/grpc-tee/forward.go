@@ -19,16 +19,17 @@ func (teeStoppedError) Error() string { return "tee stopped" }
 func (t *Tee) forwardRequests(
 	serverStream grpc.ServerStream,
 	primaryStream grpc.ClientStream,
-	secondaryCall *SecondaryCall,
-	// secondaryCancel func(cause error),
+	secondaryCall SecondaryCall,
 ) error {
+	// TODO no need to do all this since a call without a backend gets the NoOpSecondary
+	// instead of a nil SecondaryCall, and the NoOp is safe to cancel on.
 	secondaryCancel := func(_ error) {}
 	if secondaryCall != nil {
-		secondaryCancel = func(cause error) { secondaryCall.CancelStream(cause) }
+		secondaryCancel = func(cause error) { secondaryCall.Cancel(cause) }
 		// Nothing pushes request frames after this function returns.
 		// Signal SecondaryCall to CloseSend on the gRPC stream
 		// after forwarding all enqueued request frames.
-		defer secondaryCall.FinishAndCloseSend()
+		defer secondaryCall.Close()
 	}
 
 	secondaryOK := secondaryCall != nil
@@ -38,7 +39,9 @@ func (t *Tee) forwardRequests(
 		if err := serverStream.RecvMsg(&frame); err != nil {
 			if errors.Is(err, io.EOF) {
 				if err := primaryStream.CloseSend(); err != nil { //nolint:forbidigo // The tee allows client request streaming.
-					return PrimaryBackendSendErr{cause: err}
+					err = PrimaryBackendSendErr{cause: err}
+					secondaryCancel(err)
+					return err
 				}
 				return nil // Done
 			}

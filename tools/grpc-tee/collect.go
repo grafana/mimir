@@ -3,7 +3,6 @@
 package grpctee
 
 import (
-	"context"
 	"sync"
 )
 
@@ -110,19 +109,13 @@ func (rc *ResponseCollector) AwaitResponseFramePair() (ResponseFramePair, bool) 
 //
 // If one side still has unpaired frames after the other side is closed and drained,
 // the frames are pushed into the `pairs` queue with a flag to indicate the other side is not present.
-func (rc *ResponseCollector) RunCollect(ctx context.Context) {
+func (rc *ResponseCollector) RunCollect() {
+	defer rc.pairs.Close() // Signal to collection queue that we are done pushing pairs.
+
 	// Launch goroutines to read from the recv queues and push to the internal chans.
 	// Each goroutine closes its internal chan after its queue is closed and empty.
 	go runRcv(rc.recvPrimary, rc.internalPrimary)
 	go runRcv(rc.recvSecondary, rc.internalSecondary)
-
-	closeCollect := context.AfterFunc(ctx, func() {
-		rc.pairs.Close() // Signal to collection queue that we are done pushing pairs.
-		cause := context.Cause(ctx)
-		rc.ClosePrimary(cause)
-		rc.CloseSecondary(cause)
-	})
-	defer closeCollect()
 
 	// Start by binding the loop channel variables to the ResponseCollector channels;
 	// the loop channel variables will be set to nil once the collector channels are closed.
