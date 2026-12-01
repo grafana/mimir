@@ -24,9 +24,11 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v3"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/grafana/mimir/integration/e2emimir"
+	mimiralertmanager "github.com/grafana/mimir/pkg/alertmanager"
 	"github.com/grafana/mimir/pkg/alertmanager/alertspb"
 	"github.com/grafana/mimir/pkg/storage/bucket/s3"
 )
@@ -313,8 +315,22 @@ func TestAlertmanagerV1Deprecated(t *testing.T) {
 	)
 	require.NoError(t, s.StartAndWaitReady(alertmanager))
 
+	// The prefixed alerts endpoint serves the tenant config API instead of the removed v1 API.
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%s/alertmanager/api/v1/alerts", alertmanager.HTTPEndpoint()), nil)
+	require.NoError(t, err)
+	req.Header.Set("X-Scope-OrgID", "user-1")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	res, err := http.DefaultClient.Do(req.WithContext(ctx))
+	require.NoError(t, err)
+	defer res.Body.Close()
+	require.Equal(t, http.StatusOK, res.StatusCode)
+	require.Equal(t, "application/yaml", res.Header.Get("Content-Type"))
+	var config mimiralertmanager.UserConfig
+	require.NoError(t, yaml.NewDecoder(res.Body).Decode(&config))
+	require.YAMLEq(t, mimirAlertmanagerUserConfigYaml, config.AlertmanagerConfig)
+
 	endpoints := []string{
-		"alerts",
 		"receivers",
 		"silence/id",
 		"silences",
