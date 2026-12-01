@@ -328,6 +328,11 @@ func (h *nativeInfoHarness) synthesized(t testing.TB) float64 {
 	return h.counter(t, "cortex_querier_native_target_info_series_synthesized_total")
 }
 
+// ownSignatures is how many signatures info()'s own mode built for its own inner series.
+func (h *nativeInfoHarness) ownSignatures(t testing.TB) float64 {
+	return h.counter(t, "cortex_querier_native_info_own_signatures_total")
+}
+
 func (h *nativeInfoHarness) counter(t testing.TB, name string) float64 {
 	families, err := h.reg.Gather()
 	require.NoError(t, err)

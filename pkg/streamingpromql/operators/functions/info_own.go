@@ -4,6 +4,7 @@ package functions
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"slices"
@@ -31,12 +32,14 @@ const targetInfoMetricName = "target_info"
 
 // ownMode is info()'s own mode for one query.
 type ownMode struct {
+	// resources is the querier's side of own mode, which counts what it did.
+	resources querierapi.NativeInfoResources
 	// release gives back the memory the lookup's answers were counted for.
 	release func()
 	// cutover is the lookup's coverage start: math.MaxInt64 without a lookup.
 	cutover int64
 	// isOwn and versions are indexed by inner series: whether it takes its own resource, and its versions that are
-	// visible, in the data-label selector's time.
+	// visible, in the data-label selector's time, each series' a sub-slice of one slab capped at its length.
 	isOwn    []bool
 	versions [][]ownVersion
 	ownCount int
@@ -48,6 +51,7 @@ type ownMode struct {
 type ownVersion struct {
 	from, to int64
 	labels   labels.Labels
+	key      querierapi.NativeResourceKey
 }
 
 // ownLookup is own mode's lookup by series for one query. It's started before the inner select and runs beside it,
@@ -146,7 +150,7 @@ func (f *InfoFunction) startOwnMode(ctx context.Context, innerMetadata []types.S
 	selector := f.Info.Selector
 	resources, dataLabelMatchers := lookup.resources, lookup.dataLabelMatchers
 
-	m := &ownMode{release: func() {}, cutover: math.MaxInt64, isOwn: make([]bool, len(innerMetadata)), versions: make([][]ownVersion, len(innerMetadata))}
+	m := &ownMode{resources: resources, release: func() {}, cutover: math.MaxInt64, isOwn: make([]bool, len(innerMetadata)), versions: make([][]ownVersion, len(innerMetadata))}
 	var enrichable []int
 	for i, metadata := range innerMetadata {
 		if _, ignore := ignoreSeries[i]; !ignore && hasAnyIdentifyingLabel(metadata.Labels) {
@@ -222,6 +226,8 @@ func (f *InfoFunction) startOwnMode(ctx context.Context, innerMetadata []types.S
 	}
 	notReturned, mergedCount, collidedCount := 0, 0, 0
 	lookback := selector.LookbackDelta.Milliseconds()
+	// Mostly a version a series.
+	slab := make([]ownVersion, 0, len(enrichable))
 	for _, i := range enrichable {
 		j, found := match(i)
 		switch {
@@ -236,7 +242,7 @@ func (f *InfoFunction) startOwnMode(ctx context.Context, innerMetadata []types.S
 			continue
 		}
 		m.isOwn[i] = true
-		m.versions[i] = visibleOwnVersions(res.Series[j].Versions, m.cutover, lookback, dataLabelMatchers)
+		slab, m.versions[i] = visibleOwnVersions(slab, res.Series[j].Versions, m.cutover, lookback, dataLabelMatchers)
 		m.ownCount++
 	}
 	m.joinCount = len(enrichable) - m.ownCount
@@ -321,15 +327,17 @@ func ownMatchByHash(series []querierapi.NativeSeriesResource, innerMetadata []ty
 // that converts to labels, that the data-label selector's matchers accept, and that ends at or after the cutover, as
 // today's native path skips the others, whose tails after the cutover come from the stored target_info. Each is
 // visible from the later of its start and the cutover until its end plus the lookback, as its synthesized samples
-// would be, and the newest visible version wins.
-func visibleOwnVersions(versions []querierapi.NativeSeriesResourceVersion, cutover, lookback int64, dataLabelMatchers []*labels.Matcher) []ownVersion {
-	var counting []ownVersion
+// would be, and the newest visible version wins. It appends them to slab, and returns slab and the series' sub-slice of
+// it, capped at its length, so that the next series' appends write only past it.
+func visibleOwnVersions(slab []ownVersion, versions []querierapi.NativeSeriesResourceVersion, cutover, lookback int64, dataLabelMatchers []*labels.Matcher) ([]ownVersion, []ownVersion) {
+	start := len(slab)
 	for _, v := range versions {
 		if v.Labels.IsEmpty() || v.MaxTime < cutover || !matchesAllLabels(dataLabelMatchers, v.Labels) {
 			continue
 		}
-		counting = append(counting, ownVersion{from: max(v.MinTime, cutover), to: v.MaxTime + lookback, labels: v.Labels})
+		slab = append(slab, ownVersion{from: max(v.MinTime, cutover), to: v.MaxTime + lookback, labels: v.Labels, key: v.Key})
 	}
+	counting := slab[start:]
 	out := counting[:0]
 	for k := range counting {
 		if k+1 < len(counting) {
@@ -339,7 +347,7 @@ func visibleOwnVersions(versions []querierapi.NativeSeriesResourceVersion, cutov
 			out = append(out, counting[k])
 		}
 	}
-	return out
+	return slab[:start+len(out)], out[:len(out):len(out)]
 }
 
 // processSamplesOwnMode is processSamplesFromInfoSeries in own mode. The inner series that take the join have
@@ -438,15 +446,38 @@ func (f *InfoFunction) processSamplesOwnMode(ctx context.Context, infoMetadata, 
 		hashByID[id] = hash
 	}
 	f.ownSignatures = make([]*infoSignature, len(innerMetadata))
+	// Own series share a signature when it'd be the same: the same base, and the same visible versions at the same
+	// steps. A node's containers are scraped together, so those of a resource mostly do.
+	shared := map[string]*infoSignature{}
+	var sharedKey []byte
+	built := 0
 	for i, metadata := range innerMetadata {
 		if !m.isOwn[i] {
 			continue
 		}
 		var base *infoSignature
+		baseIndex := -1
 		if index, exists := ownBaseIndexes[infoSignatureKey(f.signatureKey(metadata.Labels))]; exists {
 			base = &ownBases[index]
+			baseIndex = index
 		}
-		f.ownSignatures[i] = f.ownSignature(m.versions[i], base, hashIDs, &hashByID)
+		var shareable bool
+		sharedKey, shareable = f.ownSignatureKey(sharedKey[:0], baseIndex, m.versions[i])
+		if shareable {
+			if s, exists := shared[string(sharedKey)]; exists {
+				f.ownSignatures[i] = s
+				continue
+			}
+		}
+		s := f.ownSignature(m.versions[i], base, hashIDs, &hashByID)
+		built++
+		if shareable {
+			shared[string(sharedKey)] = s
+		}
+		f.ownSignatures[i] = s
+	}
+	if built > 0 {
+		m.resources.ObserveNativeInfoOwnSignatures(built)
 	}
 	// The versions are in the own signatures now.
 	m.release()
@@ -538,6 +569,34 @@ func (f *InfoFunction) ownSignature(versions []ownVersion, base *infoSignature, 
 		}
 	}
 	return s
+}
+
+// ownSignatureKey appends to key what ownSignature reads of an own series: its base's index, and each version visible
+// at some step, by its steps and its resource's key, which stands for its labels. Not by the versions' own times, which
+// differ by when each series appeared, while their steps agree. A series with a version without a key, as from a
+// lookup by labels, isn't shareable: its labels would have to be compared.
+func (f *InfoFunction) ownSignatureKey(key []byte, baseIndex int, versions []ownVersion) ([]byte, bool) {
+	key = binary.LittleEndian.AppendUint64(key, uint64(baseIndex))
+	for _, v := range versions {
+		from, to := f.ownStepRange(v)
+		if from >= to {
+			continue
+		}
+		if !v.key.HasIdentity {
+			return key, false
+		}
+		key = binary.LittleEndian.AppendUint64(key, uint64(from))
+		key = binary.LittleEndian.AppendUint64(key, uint64(to))
+		for _, h := range [...]uint64{v.key.Identity[0], v.key.Identity[1], v.key.Description[0], v.key.Description[1]} {
+			key = binary.LittleEndian.AppendUint64(key, h)
+		}
+		if v.key.HasDescription {
+			key = append(key, 1)
+		} else {
+			key = append(key, 0)
+		}
+	}
+	return key, true
 }
 
 // ownStepRange returns the steps, [from, to), at which a version is visible: the data-label selector evaluates step T

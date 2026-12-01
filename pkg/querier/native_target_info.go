@@ -80,6 +80,8 @@ type NativeTargetInfoMetrics struct {
 	innerSeries *prometheus.CounterVec
 	// The series of lookups by reference left out, as no ingester held one of their values any more.
 	unresolvedSeries prometheus.Counter
+	// The signatures info()'s own mode built for its own inner series.
+	ownSignatures prometheus.Counter
 }
 
 func NewNativeTargetInfoMetrics(reg prometheus.Registerer) *NativeTargetInfoMetrics {
@@ -103,6 +105,10 @@ func NewNativeTargetInfoMetrics(reg prometheus.Registerer) *NativeTargetInfoMetr
 		unresolvedSeries: promauto.With(reg).NewCounter(prometheus.CounterOpts{
 			Name: "cortex_querier_native_resources_unresolved_series_total",
 			Help: "Series of lookups of native resources by reference left out, as no ingester held one of their resource values any more, so that their inner series took the stored target_info.",
+		}),
+		ownSignatures: promauto.With(reg).NewCounter(prometheus.CounterOpts{
+			Name: "cortex_querier_native_info_own_signatures_total",
+			Help: "Signatures info() built in own mode for the inner series enriched from their own native resources, which those whose versions agree at every step share.",
 		}),
 	}
 }
@@ -351,6 +357,7 @@ series:
 		versions := make([]querierapi.NativeSeriesResourceVersion, 0, len(s.Versions))
 		for _, v := range s.Versions {
 			lbls := labels.EmptyLabels()
+			var resource querierapi.NativeResourceKey
 			if key, ok := keyOf(v); ok {
 				if lbls, ok = resolved[key]; !ok {
 					unresolved++
@@ -360,8 +367,9 @@ series:
 					counted[key] = struct{}{}
 					bytes += uint64(lbls.ByteSize())
 				}
+				resource = key.resource()
 			}
-			versions = append(versions, querierapi.NativeSeriesResourceVersion{MinTime: v.MinTimeMs, MaxTime: v.MaxTimeMs, Labels: lbls})
+			versions = append(versions, querierapi.NativeSeriesResourceVersion{MinTime: v.MinTimeMs, MaxTime: v.MaxTimeMs, Labels: lbls, Key: resource})
 		}
 		out = append(out, querierapi.NativeSeriesResource{LabelsHash: s.LabelsHash, LabelsHashWithoutName: s.LabelsHashWithoutName, Versions: versions})
 	}
@@ -454,9 +462,24 @@ func nativeResourceLabelsSettings(translation distributor.TargetInfoTranslation,
 	return settings
 }
 
+// resource is the key's resource, without the tenant and settings, as MQE takes it.
+func (k nativeResourceLabelsKey) resource() querierapi.NativeResourceKey {
+	return querierapi.NativeResourceKey{
+		Identity:       [2]uint64{k.identity.Hi, k.identity.Lo},
+		Description:    [2]uint64{k.description.Hi, k.description.Lo},
+		HasIdentity:    true,
+		HasDescription: k.hasDescription,
+	}
+}
+
 // ObserveNativeInfoInnerSeries counts count of info()'s inner series in own mode by what enriched them.
 func (q *nativeTargetInfoQuerier) ObserveNativeInfoInnerSeries(source string, count int) {
 	q.metrics.innerSeries.WithLabelValues(source).Add(float64(count))
+}
+
+// ObserveNativeInfoOwnSignatures counts count signatures info()'s own mode built for its own inner series.
+func (q *nativeTargetInfoQuerier) ObserveNativeInfoOwnSignatures(count int) {
+	q.metrics.ownSignatures.Add(float64(count))
 }
 
 // selectsMetricName reports whether matchers select series named name, and whether only those.

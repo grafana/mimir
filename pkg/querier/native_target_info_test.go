@@ -432,10 +432,14 @@ func TestNativeTargetInfoQuerier_NativeSeriesResourcesByReference(t *testing.T) 
 	require.True(t, ok)
 	require.Equal(t, []bool{true}, lookups.byReference)
 	require.True(t, resources.ByReference)
+	// Each version of a known resource carries its key, for info()'s own mode to share signatures by.
+	identityKey := querierapi.NativeResourceKey{Identity: [2]uint64{identityHash.Hi, identityHash.Lo}, HasIdentity: true}
+	describedKey := identityKey
+	describedKey.Description, describedKey.HasDescription = [2]uint64{descriptionHash.Hi, descriptionHash.Lo}, true
 	require.Equal(t, []querierapi.NativeSeriesResource{
 		{LabelsHash: 1, LabelsHashWithoutName: 11, Versions: []querierapi.NativeSeriesResourceVersion{
-			{MinTime: 300_000, MaxTime: 599_999, Labels: described},
-			{MinTime: 600_000, MaxTime: 900_000, Labels: labels.EmptyLabels()},
+			{MinTime: 300_000, MaxTime: 599_999, Labels: described, Key: describedKey},
+			{MinTime: 600_000, MaxTime: 900_000, Labels: labels.EmptyLabels(), Key: identityKey},
 		}},
 		{LabelsHash: 2, LabelsHashWithoutName: 22, Versions: []querierapi.NativeSeriesResourceVersion{{MinTime: 300_000, MaxTime: 900_000, Labels: labels.EmptyLabels()}}},
 	}, resources.Series, "series 3, whose description is reclaimed, is left out")

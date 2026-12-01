@@ -146,6 +146,7 @@ func BenchmarkNativeInfo_OwnModeSteps(b *testing.B) {
 				b.ReportAllocs()
 				own := mode == "own"
 				var ownSeries, joinSeries uint64
+				signatures := h.ownSignatures(b)
 				for b.Loop() {
 					queryStats, ctx := querier_stats.ContextWithEmptyStats(h.eventualQueryContext(own))
 					q, err := h.engine.NewRangeQuery(ctx, h.queryable, nil, benchmarkedQuery, start, end, step)
@@ -156,6 +157,7 @@ func BenchmarkNativeInfo_OwnModeSteps(b *testing.B) {
 					ownSeries += queryStats.LoadNativeInfoOwnSeries()
 					joinSeries += queryStats.LoadNativeInfoJoinSeries()
 				}
+				b.ReportMetric((h.ownSignatures(b)-signatures)/float64(b.N), "own-signatures/op")
 				// Own mode's runs measure only own mode when every inner series takes its own resource.
 				if own {
 					require.Equal(b, uint64(b.N*targets*seriesPerTarget), ownSeries)
@@ -164,6 +166,64 @@ func BenchmarkNativeInfo_OwnModeSteps(b *testing.B) {
 				require.Zero(b, h.fallbacks(b))
 			})
 		}
+	}
+}
+
+// BenchmarkNativeInfo_OwnModeStaggeredStarts is BenchmarkNativeInfo_OwnModeSteps' own mode at a minute a step, with the
+// series of each target starting at different times before the query's range, as a node's containers do: their
+// versions' starts differ, while the steps they're visible at agree. The data is 100 minutes, in whose first 30 each
+// target's 50 series start, a few at a time, and the query is the last hour's.
+func BenchmarkNativeInfo_OwnModeStaggeredStarts(b *testing.B) {
+	const (
+		targets          = 40
+		seriesPerTarget  = 50
+		minutes          = 100
+		startsOver       = 30
+		benchmarkedQuery = `sum by (host_name) (info(requests))`
+	)
+	limits := defaultLimitsTestConfig()
+	limits.NativeResourcesEnabled = true
+	limits.NativeInfoOwnResourcesEnabled = true
+	limits.NativeResourcesLookupByReference = true
+	h := newNativeInfoHarness(b, mimir_tsdb.EngineSeriesstore, 2, limits)
+	base := time.Now().Truncate(time.Minute).Add(-(minutes + 10) * time.Minute)
+	for minute := range minutes {
+		pushed := make([]otlpTarget, 0, targets)
+		for target := range targets {
+			// otlpPush pushes a target's first pods series, so that each starts at its first push.
+			pods := min(seriesPerTarget, seriesPerTarget*(minute+1)/startsOver)
+			pushed = append(pushed, otlpTarget{instance: fmt.Sprintf("instance-%d", target),
+				descriptive: map[string]string{"host.name": fmt.Sprintf("node-%d", target)}, pods: pods})
+		}
+		h.pushOTLP(b, otlpPush(base.Add(time.Duration(minute)*time.Minute), pushed...))
+	}
+	end := base.Add((minutes - 1) * time.Minute)
+	start := end.Add(-time.Hour)
+	require.True(b, start.After(base.Add(startsOver*time.Minute)), "every series starts before the query's range")
+	// Once the ingesters have caught up, the queries don't wait for them.
+	h.rangeQuery(b, false, `count(requests)`, end, end, time.Minute)
+
+	for _, mode := range []string{"join", "own"} {
+		b.Run("mode="+mode, func(b *testing.B) {
+			b.ReportAllocs()
+			own := mode == "own"
+			var ownSeries uint64
+			signatures := h.ownSignatures(b)
+			for b.Loop() {
+				queryStats, ctx := querier_stats.ContextWithEmptyStats(h.eventualQueryContext(own))
+				q, err := h.engine.NewRangeQuery(ctx, h.queryable, nil, benchmarkedQuery, start, end, time.Minute)
+				require.NoError(b, err)
+				res := q.Exec(ctx)
+				require.NoError(b, res.Err)
+				q.Close()
+				ownSeries += queryStats.LoadNativeInfoOwnSeries()
+			}
+			if own {
+				require.Equal(b, uint64(b.N*targets*seriesPerTarget), ownSeries)
+			}
+			b.ReportMetric((h.ownSignatures(b)-signatures)/float64(b.N), "own-signatures/op")
+			require.Zero(b, h.fallbacks(b))
+		})
 	}
 }
 

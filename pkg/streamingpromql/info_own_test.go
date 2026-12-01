@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -25,8 +26,11 @@ type fakeOwnResources struct {
 	ownMode     bool
 	unavailable bool
 	resources   querierapi.NativeSeriesResources
-	// byReference answers resources' series by their labels' hashes, as a lookup by reference does.
+	// byReference answers resources' series by their labels' hashes, as a lookup by reference does, and keys each
+	// version with labels by their hash, unless noKeys: distinct labels are distinct resources, as a real key's are at
+	// 128-bit odds.
 	byReference bool
+	noKeys      bool
 	// lookupStarted, if set, is closed when the lookup starts.
 	lookupStarted chan struct{}
 
@@ -35,6 +39,7 @@ type fakeOwnResources struct {
 	released      int
 	ownModeSelect []bool
 	selects       [][]*labels.Matcher
+	ownSignatures int
 }
 
 type ownResourcesQueryable struct {
@@ -77,11 +82,19 @@ func (q ownResourcesQuerier) NativeSeriesResources(_ context.Context, _ *storage
 		res.ByReference = true
 		res.Series = make([]querierapi.NativeSeriesResource, 0, len(q.fake.resources.Series))
 		for _, s := range q.fake.resources.Series {
-			res.Series = append(res.Series, querierapi.NativeSeriesResource{LabelsHash: labels.StableHash(s.Labels), LabelsHashWithoutName: labels.StableHash(s.Labels.DropMetricName()), Versions: s.Versions})
+			versions := slices.Clone(s.Versions)
+			for k := range versions {
+				if !versions[k].Labels.IsEmpty() && !q.fake.noKeys {
+					versions[k].Key = querierapi.NativeResourceKey{Identity: [2]uint64{labels.StableHash(versions[k].Labels)}, HasIdentity: true}
+				}
+			}
+			res.Series = append(res.Series, querierapi.NativeSeriesResource{LabelsHash: labels.StableHash(s.Labels), LabelsHashWithoutName: labels.StableHash(s.Labels.DropMetricName()), Versions: versions})
 		}
 	}
 	return res, true, nil
 }
+
+func (q ownResourcesQuerier) ObserveNativeInfoOwnSignatures(count int) { q.fake.ownSignatures += count }
 
 func (q ownResourcesQuerier) ObserveNativeInfoInnerSeries(source string, count int) {
 	if q.fake.observed == nil {
@@ -302,6 +315,46 @@ func TestInfoFunction_OwnMode(t *testing.T) {
 			byReference := &fakeOwnResources{ownMode: true, resources: byLabels.resources, byReference: true}
 			require.Equal(t, run(t, byLabels, query), run(t, byReference, query), query)
 			require.Equal(t, map[string]int{querierapi.NativeInfoSourceOwn: 1, querierapi.NativeInfoSourceNotReturned: 1}, byReference.observed, query)
+		}
+	})
+
+	t.Run("own series share a signature when their versions agree at every step", func(t *testing.T) {
+		// a's up and up_too take their own resources from the cutover at 2m on, and b's up the join. up's versions
+		// start before the query's start and up_too's after it, both before the cutover, and up_too's newest sample is
+		// 10s before up's, within the step. Each changes from own-1 to another version, up's at 10m.
+		upTooA := labels.FromStrings("__name__", "up_too", "instance", "x", "job", "a")
+		second := time.Second.Milliseconds()
+		query := `info({__name__=~"up|up_too"})`
+		for name, tc := range map[string]struct {
+			// up_too's change, and its second version's host.
+			upTooChange int64
+			upTooHost   string
+			noKeys      bool
+			// The signatures own mode builds by reference; by labels, it builds one a series.
+			signatures int
+		}{
+			"a change within the same step":   {upTooChange: 9*minute + 40*second, upTooHost: "own-2", signatures: 1},
+			"a change at another step":        {upTooChange: 10*minute + 30*second, upTooHost: "own-2", signatures: 2},
+			"a change to another resource":    {upTooChange: 10 * minute, upTooHost: "own-3", signatures: 2},
+			"versions with labels and no key": {upTooChange: 10 * minute, upTooHost: "own-2", noKeys: true, signatures: 2},
+		} {
+			t.Run(name, func(t *testing.T) {
+				res := querierapi.NativeSeriesResources{CoverageStart: 2 * minute, Series: []querierapi.NativeSeriesResource{
+					{Labels: upA, Versions: []querierapi.NativeSeriesResourceVersion{
+						{MinTime: -10 * minute, MaxTime: 10*minute - 1, Labels: targetInfoA("own-1")},
+						{MinTime: 10 * minute, MaxTime: 15 * minute, Labels: targetInfoA("own-2")},
+					}},
+					{Labels: upTooA, Versions: []querierapi.NativeSeriesResourceVersion{
+						{MinTime: minute, MaxTime: tc.upTooChange - 1, Labels: targetInfoA("own-1")},
+						{MinTime: tc.upTooChange, MaxTime: 15*minute - 10*second, Labels: targetInfoA(tc.upTooHost)},
+					}},
+				}}
+				byLabels := &fakeOwnResources{ownMode: true, resources: res}
+				byReference := &fakeOwnResources{ownMode: true, resources: res, byReference: true, noKeys: tc.noKeys}
+				require.Equal(t, run(t, byLabels, query), run(t, byReference, query))
+				require.Equal(t, 2, byLabels.ownSignatures, "a lookup by labels shares none")
+				require.Equal(t, tc.signatures, byReference.ownSignatures)
+			})
 		}
 	})
 

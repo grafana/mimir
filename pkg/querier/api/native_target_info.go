@@ -78,6 +78,10 @@ type NativeInfoResources interface {
 	// ObserveNativeInfoInnerSeries counts count inner series that took their own resources, with source
 	// NativeInfoSourceOwn, or the join, with the reason.
 	ObserveNativeInfoInnerSeries(source string, count int)
+
+	// ObserveNativeInfoOwnSignatures counts count signatures built for the inner series that took their own
+	// resources, which those whose versions agree at every step share.
+	ObserveNativeInfoOwnSignatures(count int)
 }
 
 // NativeSeriesResources is a lookup by series' answer.
@@ -109,6 +113,16 @@ type NativeSeriesResourceVersion struct {
 	// The labels of the target_info series the OTLP conversion writes for the version's resource, or none when it
 	// writes none: for an unknown resource, or one of only identifying attributes.
 	Labels labels.Labels
+	// Key is the version's resource, in a lookup by reference: two versions of one lookup with the same key have the
+	// same labels. A lookup by labels sets none, nor does an unknown resource.
+	Key NativeResourceKey
+}
+
+// NativeResourceKey is a resource by the 128-bit hashes of its identity and description, without the tenant and the
+// translation settings, which are a lookup's. Its zero value is no key.
+type NativeResourceKey struct {
+	Identity, Description       [2]uint64
+	HasIdentity, HasDescription bool
 }
 
 // The sources of NativeInfoResources.ObserveNativeInfoInnerSeries.
