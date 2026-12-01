@@ -271,16 +271,19 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 		if len(m.idle) == 0 || cold == nil {
 			return
 		}
+		// Any with samples since the head's min time, as the head's emulation reads them, and since mint. A record's series
+		// takes no samples, so with its newest before mint, none of its versions is in force in the range: the lookup's
+		// callers end a series' last version at its newest sample. Answering it would cost without answering a step, as
+		// for an instant query at the head's end, which no series idle for the idle timeout reaches.
+		since := max(headMin, mint)
 		for _, split := range idleMatchers {
-			// Any with samples since the head's min time, as the head's emulation reads them: its versions decide, as a series'
-			// in memory do, whatever its samples' times.
-			coldView(cold.blocks).matchingIndexed(e.tenantID, split.labels, headMin, math.MaxInt64, func(table *coldTenantIndex, index int, series *coldSeries) {
+			coldView(cold.blocks).matchingIndexed(e.tenantID, split.labels, since, math.MaxInt64, func(table *coldTenantIndex, index int, series *coldSeries) {
 				if err != nil {
 					return
 				}
 				hash := series.block.labelsHash(table, index)
 				record, ok := m.idle[hash]
-				if !ok || record.newest < headMin {
+				if !ok || record.newest < since {
 					return
 				}
 				stable := series.block.shardHash(table, index)

@@ -22,7 +22,8 @@ import (
 
 // The tests of the native resources of series the engine evicts for being idle compare an engine that evicts series
 // idle for half an hour with one that doesn't, fed the same pushes: while the head's emulation covers an evicted series,
-// the first's lookups by series answer what the second's do, whose series stay in memory.
+// the first's lookups by series answer what the second's do, whose series stay in memory, over a range that reaches the
+// series' newest sample.
 
 const idleMinute = int64(60_000)
 
@@ -153,6 +154,37 @@ func TestNativeResourcesCapped_IdleEvictedSeries(t *testing.T) {
 		[2]int64{math.MinInt64, math.MaxInt64},
 		[2]int64{idleBase + 3*idleMinute, idleBase + 6*idleMinute},
 		[2]int64{idleBase + 9*idleMinute, idleBase + 60*idleMinute})
+}
+
+// An idle-evicted series isn't answered over a range that starts after its newest sample, by labels, through the memo
+// or by reference: it takes no samples, and the lookup's callers end its last version at its newest, so none of its
+// versions is in force there, as for an instant query at the head's end. The engine that doesn't evict answers the
+// series from memory, with versions its callers drop, and otherwise answers the same.
+func TestNativeResourcesCapped_IdleEvictedSeriesBeforeTheRange(t *testing.T) {
+	p := newIdlePair(t, 4)
+	gone, live := upOf("gone"), upOf("live")
+	for minute := range int64(11) {
+		p.push(t, minute, "api", "node-1", gone)
+	}
+	for minute := range int64(61) {
+		p.push(t, minute, "live", "node-1", live)
+	}
+	p.compact(t)
+	require.Equal(t, int64(1), p.evicting.ResourceStats().IdleRecords, "the series that stopped at minute 10 was evicted")
+	newest := idleBase + 10*idleMinute
+	end := idleBase + 60*idleMinute
+
+	// From its newest sample on, it's answered as before.
+	p.requireSameLookups(t, upSeries, [2]int64{newest, end})
+
+	// From just after, the engine that doesn't evict still has it, and the evicting one has the rest.
+	keeping := idleLookups(t, p.keeping, upSeries, newest+1, end)
+	for name, bySeries := range keeping {
+		require.Contains(t, bySeries, promlabels.StableHash(gone), "%s: the engine that doesn't evict answers the series", name)
+		delete(bySeries, promlabels.StableHash(gone))
+		require.Contains(t, bySeries, promlabels.StableHash(live), name)
+	}
+	require.Equal(t, keeping, idleLookups(t, p.evicting, upSeries, newest+1, end))
 }
 
 // A series that takes samples again takes its resource back from its idle record: its versions go on, a coalesced

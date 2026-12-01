@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/promql"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -232,7 +233,8 @@ func BenchmarkNativeInfo_OwnModeStaggeredStarts(b *testing.B) {
 // with cold blocks holding many series already past the head, which the lookup walks under each shard's lock without
 // answering them. The data is four hours of 40 targets of 50 series a minute, of which a quarter stop 40 minutes before
 // the end, and 40 more targets of 50 series that stop after half an hour: the compaction then truncates the head past
-// them. The query is the last hour's, a minute a step.
+// them. The queries are the last hour's, a minute a step, and an instant one at the end, whose lookup's range the idle
+// series' newest samples precede, so that the lookup doesn't answer them.
 func BenchmarkNativeInfo_OwnModeIdleTargets(b *testing.B) {
 	const (
 		targets          = 40
@@ -276,26 +278,38 @@ func BenchmarkNativeInfo_OwnModeIdleTargets(b *testing.B) {
 		}
 	}
 
-	for _, mode := range []string{"join", "own"} {
-		b.Run("mode="+mode, func(b *testing.B) {
-			b.ReportAllocs()
-			own := mode == "own"
-			var ownSeries, joinSeries uint64
-			for b.Loop() {
-				queryStats, ctx := querier_stats.ContextWithEmptyStats(h.eventualQueryContext(own))
-				q, err := h.engine.NewRangeQuery(ctx, h.queryable, nil, benchmarkedQuery, start, end, time.Minute)
-				require.NoError(b, err)
-				res := q.Exec(ctx)
-				require.NoError(b, res.Err)
-				q.Close()
-				ownSeries += queryStats.LoadNativeInfoOwnSeries()
-				joinSeries += queryStats.LoadNativeInfoJoinSeries()
-			}
-			n := float64(b.N)
-			b.ReportMetric(float64(ownSeries)/n, "own-series/op")
-			b.ReportMetric(float64(joinSeries)/n, "join-series/op")
-			require.Zero(b, h.fallbacks(b))
-		})
+	for _, query := range []string{"range", "instant"} {
+		for _, mode := range []string{"join", "own"} {
+			b.Run(fmt.Sprintf("query=%s/mode=%s", query, mode), func(b *testing.B) {
+				b.ReportAllocs()
+				own := mode == "own"
+				var ownSeries, joinSeries, lookupBytes, seriesVisited uint64
+				for b.Loop() {
+					queryStats, ctx := querier_stats.ContextWithEmptyStats(h.eventualQueryContext(own))
+					var q promql.Query
+					var err error
+					if query == "instant" {
+						q, err = h.engine.NewInstantQuery(ctx, h.queryable, nil, benchmarkedQuery, end)
+					} else {
+						q, err = h.engine.NewRangeQuery(ctx, h.queryable, nil, benchmarkedQuery, start, end, time.Minute)
+					}
+					require.NoError(b, err)
+					res := q.Exec(ctx)
+					require.NoError(b, res.Err)
+					q.Close()
+					ownSeries += queryStats.LoadNativeInfoOwnSeries()
+					joinSeries += queryStats.LoadNativeInfoJoinSeries()
+					lookupBytes += queryStats.LoadNativeLookupResponseBytes()
+					seriesVisited += queryStats.LoadNativeLookupSeriesVisited()
+				}
+				n := float64(b.N)
+				b.ReportMetric(float64(ownSeries)/n, "own-series/op")
+				b.ReportMetric(float64(joinSeries)/n, "join-series/op")
+				b.ReportMetric(float64(lookupBytes)/n, "lookup-bytes/op")
+				b.ReportMetric(float64(seriesVisited)/n, "lookup-series-visited/op")
+				require.Zero(b, h.fallbacks(b))
+			})
+		}
 	}
 }
 
