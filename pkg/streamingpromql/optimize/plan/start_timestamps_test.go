@@ -12,7 +12,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
-	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/streamingpromql"
@@ -241,7 +241,7 @@ func describeMatrixSelectors(root planning.Node) []string {
 
 			description := ""
 			for _, m := range ms.Matchers {
-				if m.Name == labels.MetricName {
+				if m.Name == model.MetricNameLabel {
 					description = m.Value
 				}
 			}
