@@ -44,11 +44,11 @@ type ShardingLimits interface {
 	StoreGatewayTenantShardSizePerZone(userID string) int
 }
 
-// SecondaryShardingLimits is the interface that should be implemented by the limits provider of the store-gateway
+// TwoStageShardingLimits is the interface that should be implemented by the limits provider of the store-gateway
 // sharding strategy. Queriers only need ShardingLimits, because they only use the primary shard.
-type SecondaryShardingLimits interface {
-	ShardingLimits
-
+type TwoStageShardingLimits interface {
+	ShardingLimits // stage one
+	// stage two
 	StoreGatewayTenantShardSizeSecondary(userID string) int
 	StoreGatewayTenantShardSizePerZoneSecondary(userID string) int
 }
@@ -60,12 +60,12 @@ type ShuffleShardingStrategy struct {
 	instanceID         string
 	instanceAddr       string
 	dynamicReplication DynamicReplication
-	limits             SecondaryShardingLimits
+	limits             TwoStageShardingLimits
 	logger             log.Logger
 }
 
 // NewShuffleShardingStrategy makes a new ShuffleShardingStrategy.
-func NewShuffleShardingStrategy(r *ring.Ring, instanceID, instanceAddr string, dynamicReplication DynamicReplication, limits SecondaryShardingLimits, logger log.Logger) *ShuffleShardingStrategy {
+func NewShuffleShardingStrategy(r *ring.Ring, instanceID, instanceAddr string, dynamicReplication DynamicReplication, limits TwoStageShardingLimits, logger log.Logger) *ShuffleShardingStrategy {
 	return &ShuffleShardingStrategy{
 		r:                  r,
 		instanceID:         instanceID,
@@ -213,7 +213,7 @@ func GetShuffleShardingSubring(ring *ring.Ring, userID string, limits ShardingLi
 
 // secondaryShuffleShardingSubring returns the subring of the secondary shard of a given user, or nil if the user
 // has no secondary shard. Unlike for the primary shard, a size of 0 means there is no secondary shard.
-func secondaryShuffleShardingSubring(ring *ring.Ring, userID string, limits SecondaryShardingLimits) ring.ReadRing {
+func secondaryShuffleShardingSubring(ring *ring.Ring, userID string, limits TwoStageShardingLimits) ring.ReadRing {
 	shardSize := limits.StoreGatewayTenantShardSizeSecondary(userID)
 	if shardSizePerZone := limits.StoreGatewayTenantShardSizePerZoneSecondary(userID); shardSizePerZone > 0 {
 		shardSize = shardSizePerZone * zonesCount(ring)

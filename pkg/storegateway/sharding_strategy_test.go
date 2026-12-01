@@ -62,7 +62,7 @@ func TestShuffleShardingStrategy(t *testing.T) {
 	tests := map[string]struct {
 		replicationFactor  int
 		dynamicReplication bool
-		limits             SecondaryShardingLimits
+		limits             TwoStageShardingLimits
 		setupRing          func(*ring.Desc)
 		prevLoadedBlocks   map[string]map[ulid.ULID]struct{}
 		expectedUsers      []usersExpectation
@@ -1071,7 +1071,7 @@ func createBlockMetas(withDynamicReplication bool, blocks []ulid.ULID) map[ulid.
 }
 
 // captureState captures the state for all instances.
-func captureState(t *testing.T, ctx context.Context, r *ring.Ring, instances []instanceDef, replicationFactor int, limits SecondaryShardingLimits, userIDs []string, blocks []ulid.ULID, dynamicReplication bool) map[string]instanceState {
+func captureState(t *testing.T, ctx context.Context, r *ring.Ring, instances []instanceDef, replicationFactor int, limits TwoStageShardingLimits, userIDs []string, blocks []ulid.ULID, dynamicReplication bool) map[string]instanceState {
 	t.Helper()
 
 	state := make(map[string]instanceState)
