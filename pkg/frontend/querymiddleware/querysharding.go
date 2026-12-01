@@ -28,6 +28,7 @@ import (
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/storage/lazyquery"
+	"github.com/grafana/mimir/pkg/streamingpromql/types"
 	"github.com/grafana/mimir/pkg/util"
 	util_math "github.com/grafana/mimir/pkg/util/math"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
@@ -84,7 +85,7 @@ func newQueryShardingMiddleware(
 	maxSeriesPerShard uint64,
 	reg prometheus.Registerer,
 ) MetricsQueryMiddleware {
-	sharder := NewQuerySharder(astmapper.EmbeddedQueriesSquasher, limit, maxSeriesPerShard, reg, logger)
+	sharder := NewQuerySharder(astmapper.EmbeddedQueriesSquasher, limit, maxSeriesPerShard, NewRequestHintsCardinalityEstimator(), reg, logger)
 
 	return MetricsQueryMiddlewareFunc(func(next MetricsQueryHandler) MetricsQueryHandler {
 		return &querySharding{
@@ -106,13 +107,8 @@ func (s *querySharding) Do(ctx context.Context, r MetricsQueryRequest) (Response
 	}
 
 	requestedShardCount := int(r.GetOptions().TotalShards) // Honor the number of shards specified in the request (if any).
-	var estimateSeriesCount SeriesCountEstimateFunc
 	totalQueries := int32(1)
 	if hints := r.GetHints(); hints != nil {
-		if seriesCount := hints.GetCardinalityEstimate(); seriesCount != nil {
-			estimateSeriesCount = StaticSeriesCountEstimate(seriesCount)
-		}
-
 		// If the total number of queries (e.g. after time splitting) is unknown, then assume there was no splitting,
 		// and we just have 1 query. The hints may not be populated for instant queries, and defaulting to 1 makes
 		// this logic work for instant queries too.
@@ -126,7 +122,16 @@ func (s *querySharding) Do(ctx context.Context, r MetricsQueryRequest) (Response
 		return nil, apierror.New(apierror.TypeBadData, err.Error())
 	}
 
-	shardedQuery, err := s.sharder.Shard(ctx, tenantIDs, queryExpr, requestedShardCount, estimateSeriesCount, totalQueries)
+	var timeRange types.QueryTimeRange
+	if r.GetStep() == 0 {
+		timeRange = types.NewInstantQueryTimeRange(time.UnixMilli(r.GetStart()))
+	} else {
+		timeRange = types.NewRangeQueryTimeRange(time.UnixMilli(r.GetStart()), time.UnixMilli(r.GetEnd()), time.Duration(r.GetStep())*time.Millisecond)
+	}
+
+	// The sharder's estimator reads the cardinality estimate from the request hints in the context.
+	shardingCtx := ContextWithRequestHints(ctx, r.GetHints())
+	shardedQuery, err := s.sharder.Shard(shardingCtx, tenantIDs, queryExpr, r.GetQuery(), timeRange, r.GetLookbackDelta(), requestedShardCount, totalQueries)
 	if err != nil {
 		return nil, err
 	}
@@ -258,8 +263,38 @@ type QuerySharder struct {
 	squasher          astmapper.Squasher
 	limit             ShardingLimits
 	maxSeriesPerShard uint64
+	estimator         CardinalityEstimator
 	logger            log.Logger
 	metrics           queryShardingMetrics
+}
+
+// CardinalityEstimator estimates the number of series that will be selected by a query, so that the
+// query sharder can limit the number of shards accordingly.
+type CardinalityEstimator interface {
+	// EstimateSeriesCount returns an estimate of the number of series selected by expr over timeRange
+	// with the given lookback delta, or nil if no estimate is available.
+	// originalExpression must be the original expression provided in the request. This is used to
+	// ensure that requests containing selectors narrowed due to binop narrowing use accurate
+	// estimates.
+	EstimateSeriesCount(ctx context.Context, originalExpression string, expr parser.Expr, timeRange types.QueryTimeRange, lookbackDelta time.Duration) (*EstimatedSeriesCount, error)
+}
+
+// requestHintsCardinalityEstimator returns the cardinality estimate carried on the request hints,
+// which are populated by the cardinality-estimation middleware.
+type requestHintsCardinalityEstimator struct{}
+
+// NewRequestHintsCardinalityEstimator returns a CardinalityEstimator that reads the estimate from
+// the request hints (as populated by the cardinality-estimation middleware).
+func NewRequestHintsCardinalityEstimator() CardinalityEstimator {
+	return requestHintsCardinalityEstimator{}
+}
+
+func (requestHintsCardinalityEstimator) EstimateSeriesCount(ctx context.Context, _ string, _ parser.Expr, _ types.QueryTimeRange, _ time.Duration) (*EstimatedSeriesCount, error) {
+	if hints := RequestHintsFromContext(ctx); hints != nil {
+		return hints.GetCardinalityEstimate(), nil
+	}
+
+	return nil, nil
 }
 
 type ShardingLimits interface {
@@ -272,6 +307,7 @@ func NewQuerySharder(
 	squasher astmapper.Squasher,
 	limit ShardingLimits,
 	maxSeriesPerShard uint64,
+	estimator CardinalityEstimator,
 	reg prometheus.Registerer,
 	logger log.Logger,
 ) *QuerySharder {
@@ -279,18 +315,9 @@ func NewQuerySharder(
 		squasher:          squasher,
 		limit:             limit,
 		maxSeriesPerShard: maxSeriesPerShard,
+		estimator:         estimator,
 		metrics:           newQueryShardingMetrics(reg),
 		logger:            logger,
-	}
-}
-
-// SeriesCountEstimateFunc returns the estimated series count of a query, or nil if no estimate is available.
-type SeriesCountEstimateFunc func() (*EstimatedSeriesCount, error)
-
-// StaticSeriesCountEstimate returns a SeriesCountEstimateFunc that always returns seriesCount.
-func StaticSeriesCountEstimate(seriesCount *EstimatedSeriesCount) SeriesCountEstimateFunc {
-	return func() (*EstimatedSeriesCount, error) {
-		return seriesCount, nil
 	}
 }
 
@@ -298,16 +325,16 @@ func StaticSeriesCountEstimate(seriesCount *EstimatedSeriesCount) SeriesCountEst
 //
 // expr may be modified in place, including if an error is returned.
 //
-// estimateSeriesCount may be nil. Shard calls it only if expr can be sharded, because an estimate
-// can require a cache lookup.
+// Shard passes originalExpression, timeRange and lookbackDelta to the sharder's estimator. Shard calls
+// the estimator only if expr can be sharded, because an estimate can require a cache lookup.
 //
 // If the query can't be sharded, Shard returns nil and no error, and expr is unchanged.
-func (s *QuerySharder) Shard(ctx context.Context, tenantIDs []string, expr parser.Expr, requestedShardCount int, estimateSeriesCount SeriesCountEstimateFunc, totalQueries int32) (parser.Expr, error) {
+func (s *QuerySharder) Shard(ctx context.Context, tenantIDs []string, expr parser.Expr, originalExpression string, timeRange types.QueryTimeRange, lookbackDelta time.Duration, requestedShardCount int, totalQueries int32) (parser.Expr, error) {
 	log := spanlogger.FromContext(ctx, s.logger)
 	log.DebugLog("msg", "attempting query sharding", "query", expr)
 	s.metrics.shardingAttempts.Inc()
 
-	totalShards, err := s.getShardsForQuery(ctx, tenantIDs, expr, requestedShardCount, estimateSeriesCount, totalQueries, log)
+	totalShards, err := s.getShardsForQuery(ctx, tenantIDs, expr, originalExpression, timeRange, lookbackDelta, requestedShardCount, totalQueries, log)
 	if err != nil {
 		log.DebugLog("msg", "calculating the number of shards for the query failed", "err", err)
 		return nil, err
@@ -365,7 +392,7 @@ func (s *QuerySharder) shardQuery(ctx context.Context, expr parser.Expr, totalSh
 }
 
 // getShardsForQuery calculates and return the number of shards that should be used to run the query.
-func (s *QuerySharder) getShardsForQuery(ctx context.Context, tenantIDs []string, queryExpr parser.Expr, requestedShardCount int, estimateSeriesCount SeriesCountEstimateFunc, totalQueries int32, spanLog *spanlogger.SpanLogger) (int, error) {
+func (s *QuerySharder) getShardsForQuery(ctx context.Context, tenantIDs []string, queryExpr parser.Expr, originalExpression string, timeRange types.QueryTimeRange, lookbackDelta time.Duration, requestedShardCount int, totalQueries int32, spanLog *spanlogger.SpanLogger) (int, error) {
 	// Check the default number of shards configured for the given tenant.
 	totalShards := validation.SmallestPositiveIntPerTenant(tenantIDs, s.limit.QueryShardingTotalShards)
 	if totalShards <= 1 {
@@ -416,8 +443,8 @@ func (s *QuerySharder) getShardsForQuery(ctx context.Context, tenantIDs []string
 	numShardableLegs := result.ShardedSelectors
 
 	// Get the estimate only after the checks above, so that a query that can't be sharded doesn't look it up.
-	if estimateSeriesCount != nil && s.maxSeriesPerShard > 0 {
-		seriesCount, err := estimateSeriesCount()
+	if s.estimator != nil && s.maxSeriesPerShard > 0 {
+		seriesCount, err := s.estimator.EstimateSeriesCount(ctx, originalExpression, queryExpr, timeRange, lookbackDelta)
 		if err != nil {
 			return 0, err
 		}

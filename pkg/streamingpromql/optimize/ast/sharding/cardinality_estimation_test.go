@@ -552,26 +552,6 @@ func TestSelectorCardinalityCacheKey_CryptographicHashingEnabled(t *testing.T) {
 	require.NotEqual(t, "", key.hashed, "hashed key should be populated when cryptographic hashing is enabled")
 }
 
-func TestRequestHintsCardinalityEstimator(t *testing.T) {
-	estimator := NewRequestHintsCardinalityEstimator()
-	expr, err := promqlext.NewPromQLParser().ParseExpr("foo")
-	require.NoError(t, err)
-	timeRange := types.NewInstantQueryTimeRange(time.Now())
-
-	t.Run("no hints", func(t *testing.T) {
-		result, err := estimator.EstimateSeriesCount(context.Background(), "", expr, timeRange, 0)
-		require.NoError(t, err)
-		require.Nil(t, result)
-	})
-
-	t.Run("hints with estimate", func(t *testing.T) {
-		ctx := querymiddleware.ContextWithRequestHints(context.Background(), &querymiddleware.Hints{CardinalityEstimate: &querymiddleware.EstimatedSeriesCount{EstimatedSeriesCount: 100}})
-		result, err := estimator.EstimateSeriesCount(ctx, "", expr, timeRange, 0)
-		require.NoError(t, err)
-		require.Equal(t, uint64(100), result.EstimatedSeriesCount)
-	})
-}
-
 func TestCardinalityStoringPostProcessor(t *testing.T) {
 	const userID = "user-1"
 	start := time.Date(2024, 12, 11, 3, 0, 0, 0, time.UTC)

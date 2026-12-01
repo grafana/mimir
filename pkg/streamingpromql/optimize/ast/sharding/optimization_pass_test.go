@@ -87,7 +87,7 @@ func TestOptimizationPass(t *testing.T) {
 				maxShardedQueries:   6,
 				splitAndMergeShards: 1,
 			}
-			pass := NewOptimizationPass(limits, seriesPerShard, NewRequestHintsCardinalityEstimator(), reg, logger)
+			pass := NewOptimizationPass(limits, seriesPerShard, querymiddleware.NewRequestHintsCardinalityEstimator(), reg, logger)
 
 			ctx := user.InjectOrgID(context.Background(), "tenant-1")
 			afterRewrite, err := rewriteForSubquerySpinoff(ctx, testCase.input)
@@ -153,7 +153,7 @@ func TestOptimizationPass_EvaluationRoots(t *testing.T) {
 				maxShardedQueries:   6,
 				splitAndMergeShards: 1,
 			}
-			pass := NewOptimizationPass(limits, seriesPerShard, NewRequestHintsCardinalityEstimator(), reg, logger)
+			pass := NewOptimizationPass(limits, seriesPerShard, querymiddleware.NewRequestHintsCardinalityEstimator(), reg, logger)
 
 			input, err := promqlext.NewPromQLParser().ParseExpr(testCase.input)
 			require.NoError(t, err)
@@ -217,9 +217,17 @@ func TestOptimizationPass_EstimatesCardinalityOnlyForShardableExpressions(t *tes
 			require.NoError(t, err)
 
 			ctx := user.InjectOrgID(context.Background(), "tenant-1")
-			_, err = pass.Apply(ctx, expr, &planning.QueryParameters{OriginalExpression: testCase.input, TimeRange: types.NewInstantQueryTimeRange(time.Now())})
+			timeRange := types.NewInstantQueryTimeRange(time.Now())
+			lookbackDelta := 7 * time.Minute
+			_, err = pass.Apply(ctx, expr, &planning.QueryParameters{OriginalExpression: testCase.input, TimeRange: timeRange, LookbackDelta: lookbackDelta})
 			require.NoError(t, err)
 			require.Equal(t, testCase.expectedEstimateCalls, estimator.calls)
+
+			if testCase.expectedEstimateCalls > 0 {
+				require.Equal(t, testCase.input, estimator.lastOriginalExpression)
+				require.Equal(t, timeRange, estimator.lastTimeRange)
+				require.Equal(t, lookbackDelta, estimator.lastLookbackDelta)
+			}
 		})
 	}
 }
@@ -259,10 +267,17 @@ func TestOptimizationPass_ReturnsCardinalityEstimationError(t *testing.T) {
 type countingCardinalityEstimator struct {
 	calls int
 	err   error
+
+	lastOriginalExpression string
+	lastTimeRange          types.QueryTimeRange
+	lastLookbackDelta      time.Duration
 }
 
-func (e *countingCardinalityEstimator) EstimateSeriesCount(context.Context, string, parser.Expr, types.QueryTimeRange, time.Duration) (*querymiddleware.EstimatedSeriesCount, error) {
+func (e *countingCardinalityEstimator) EstimateSeriesCount(_ context.Context, originalExpression string, _ parser.Expr, timeRange types.QueryTimeRange, lookbackDelta time.Duration) (*querymiddleware.EstimatedSeriesCount, error) {
 	e.calls++
+	e.lastOriginalExpression = originalExpression
+	e.lastTimeRange = timeRange
+	e.lastLookbackDelta = lookbackDelta
 	return nil, e.err
 }
 

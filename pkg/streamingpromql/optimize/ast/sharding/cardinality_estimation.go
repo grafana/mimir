@@ -29,35 +29,6 @@ import (
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 )
 
-// CardinalityEstimator estimates the number of series that will be selected by a query, so that the
-// sharding optimization pass can limit the number of shards accordingly.
-type CardinalityEstimator interface {
-	// EstimateSeriesCount returns an estimate of the number of series selected by expr over timeRange
-	// with the given lookback delta, or nil if no estimate is available.
-	// originalExpression must be the original expression provided in the request. This is used to
-	// ensure that requests containing selectors narrowed due to binop narrowing use accurate
-	// estimates.
-	EstimateSeriesCount(ctx context.Context, originalExpression string, expr parser.Expr, timeRange types.QueryTimeRange, lookbackDelta time.Duration) (*querymiddleware.EstimatedSeriesCount, error)
-}
-
-// requestHintsCardinalityEstimator returns the cardinality estimate carried on the request hints,
-// which are populated by the cardinality-estimation middleware.
-type requestHintsCardinalityEstimator struct{}
-
-// NewRequestHintsCardinalityEstimator returns a CardinalityEstimator that reads the estimate from
-// the request hints (as populated by the cardinality-estimation middleware).
-func NewRequestHintsCardinalityEstimator() CardinalityEstimator {
-	return requestHintsCardinalityEstimator{}
-}
-
-func (requestHintsCardinalityEstimator) EstimateSeriesCount(ctx context.Context, _ string, _ parser.Expr, _ types.QueryTimeRange, _ time.Duration) (*querymiddleware.EstimatedSeriesCount, error) {
-	if hints := querymiddleware.RequestHintsFromContext(ctx); hints != nil {
-		return hints.GetCardinalityEstimate(), nil
-	}
-
-	return nil, nil
-}
-
 // cacheCardinalityEstimator estimates a query's cardinality from the per-selector cardinality cache
 // entries written by the cardinality-storing query post-processor.
 type cacheCardinalityEstimator struct {
@@ -67,7 +38,7 @@ type cacheCardinalityEstimator struct {
 
 // NewCacheCardinalityEstimator returns a CardinalityEstimator that estimates a query's cardinality
 // from the per-selector cardinality cache.
-func NewCacheCardinalityEstimator(cfg streamingpromql.CardinalityEstimationConfig, logger log.Logger) CardinalityEstimator {
+func NewCacheCardinalityEstimator(cfg streamingpromql.CardinalityEstimationConfig, logger log.Logger) querymiddleware.CardinalityEstimator {
 	return &cacheCardinalityEstimator{
 		cfg:    cfg,
 		logger: logger,
