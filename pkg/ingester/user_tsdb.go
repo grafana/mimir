@@ -97,6 +97,8 @@ type userTSDB struct {
 	db             tenantEngine
 	userID         string
 	activeSeries   *activeseries.ActiveSeries
+	nativeActive   activeSeriesHead
+	activeAsOf     atomic.Int64
 	seriesInMetric *metricCounter
 	limiter        *Limiter
 
@@ -666,6 +668,9 @@ func (u *userTSDB) computeOwnedSeries() int {
 	if len(u.ownedTokenRanges) == 0 {
 		// Clearing all active series needs no per-series deactivation.
 		u.activeSeries.Clear()
+		if u.nativeActive != nil {
+			u.nativeActive.DeactivateAll()
+		}
 		if trackNonOwned {
 			head := u.Head()
 			nonOwnedRefs := make(map[storage.SeriesRef]struct{}, head.NumSeries())
@@ -678,20 +683,34 @@ func (u *userTSDB) computeOwnedSeries() int {
 	}
 
 	head := u.Head()
-	idx := mustIndex(head)
-	defer idx.Close()
+	var idx tsdb.IndexReader
+	if u.trackerActive() {
+		idx = mustIndex(head)
+		defer idx.Close()
+	}
 
 	// Build the non-owned snapshot as a map so reconciliation need not re-hash a slice under the lock.
 	var nonOwnedRefs map[storage.SeriesRef]struct{}
 	if trackNonOwned {
 		nonOwnedRefs = make(map[storage.SeriesRef]struct{})
 	}
+
+	var deactivate []storage.SeriesRef
 	count := head.Ownership(u.ownedTokenRanges, func(ref storage.SeriesRef) {
-		u.activeSeries.Delete(chunks.HeadSeriesRef(ref), idx)
+		if idx != nil {
+			u.activeSeries.Delete(chunks.HeadSeriesRef(ref), idx)
+		}
+		if u.nativeActive != nil {
+			deactivate = append(deactivate, ref)
+		}
 		if trackNonOwned {
 			nonOwnedRefs[ref] = struct{}{}
 		}
 	})
+
+	if len(deactivate) > 0 {
+		u.nativeActive.DeactivateSeries(deactivate)
+	}
 	if trackNonOwned {
 		u.addPendingNonOwnedRefs(nonOwnedRefs)
 	}
