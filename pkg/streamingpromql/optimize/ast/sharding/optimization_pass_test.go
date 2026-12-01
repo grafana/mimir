@@ -169,67 +169,67 @@ func TestOptimizationPass_EvaluationRoots(t *testing.T) {
 
 func TestOptimizationPass_EstimatesCardinalityOnlyForShardableExpressions(t *testing.T) {
 	testCases := map[string]struct {
-		input                 string
-		totalShards           int
-		regexpSizeBytes       int
-		maxShardedQueries     int
-		requestedShardCount   int32
-		expectedEstimateCalls int
+		input               string
+		totalShards         int
+		regexpSizeBytes     int
+		maxShardedQueries   int
+		requestedShardCount int32
+		expectEstimate      bool
 	}{
 		"unshardable vector selector": {
-			input:                 `foo{instance=~"(?i:a|b)"}`,
-			totalShards:           4,
-			expectedEstimateCalls: 0,
+			input:          `foo{instance=~"(?i:a|b)"}`,
+			totalShards:    4,
+			expectEstimate: false,
 		},
 		"unshardable range vector function": {
-			input:                 `quantile_over_time(0.95, foo[1d])`,
-			totalShards:           4,
-			expectedEstimateCalls: 0,
+			input:          `quantile_over_time(0.95, foo[1d])`,
+			totalShards:    4,
+			expectEstimate: false,
 		},
 		"unshardable binary operation with one shardable side": {
-			input:                 `sum(foo) or bar`,
-			totalShards:           4,
-			expectedEstimateCalls: 0,
+			input:          `sum(foo) or bar`,
+			totalShards:    4,
+			expectEstimate: false,
 		},
 		"shardable expression with sharding disabled for the tenant": {
-			input:                 `sum(foo)`,
-			totalShards:           1,
-			expectedEstimateCalls: 0,
+			input:          `sum(foo)`,
+			totalShards:    1,
+			expectEstimate: false,
 		},
 		"shardable expression with a regexp longer than the limit": {
-			input:                 `sum(foo{bar=~"aaaaaaaaaa"})`,
-			totalShards:           4,
-			regexpSizeBytes:       5,
-			expectedEstimateCalls: 0,
+			input:           `sum(foo{bar=~"aaaaaaaaaa"})`,
+			totalShards:     4,
+			regexpSizeBytes: 5,
+			expectEstimate:  false,
 		},
 		"shardable expression with a requested shard count of 1": {
-			input:                 `sum(foo)`,
-			totalShards:           4,
-			requestedShardCount:   1,
-			expectedEstimateCalls: 0,
+			input:               `sum(foo)`,
+			totalShards:         4,
+			requestedShardCount: 1,
+			expectEstimate:      false,
 		},
 		"shardable expression with a requested shard count of 2": {
-			input:                 `sum(foo)`,
-			totalShards:           4,
-			requestedShardCount:   2,
-			expectedEstimateCalls: 1,
+			input:               `sum(foo)`,
+			totalShards:         4,
+			requestedShardCount: 2,
+			expectEstimate:      true,
 		},
 		"shardable expression with a max sharded queries limit of 1": {
-			input:                 `sum(foo)`,
-			totalShards:           4,
-			maxShardedQueries:     1,
-			expectedEstimateCalls: 1,
+			input:             `sum(foo)`,
+			totalShards:       4,
+			maxShardedQueries: 1,
+			expectEstimate:    true,
 		},
 		"shardable expression with a max sharded queries limit of 2": {
-			input:                 `sum(foo)`,
-			totalShards:           4,
-			maxShardedQueries:     2,
-			expectedEstimateCalls: 1,
+			input:             `sum(foo)`,
+			totalShards:       4,
+			maxShardedQueries: 2,
+			expectEstimate:    true,
 		},
 		"shardable expression": {
-			input:                 `sum(foo)`,
-			totalShards:           4,
-			expectedEstimateCalls: 1,
+			input:          `sum(foo)`,
+			totalShards:    4,
+			expectEstimate: true,
 		},
 	}
 
@@ -248,13 +248,16 @@ func TestOptimizationPass_EstimatesCardinalityOnlyForShardableExpressions(t *tes
 			lookbackDelta := 7 * time.Minute
 			_, err = pass.Apply(ctx, expr, &planning.QueryParameters{OriginalExpression: testCase.input, TimeRange: timeRange, LookbackDelta: lookbackDelta})
 			require.NoError(t, err)
-			require.Equal(t, testCase.expectedEstimateCalls, estimator.calls)
 
-			if testCase.expectedEstimateCalls > 0 {
-				require.Equal(t, testCase.input, estimator.lastOriginalExpression)
-				require.Equal(t, timeRange, estimator.lastTimeRange)
-				require.Equal(t, lookbackDelta, estimator.lastLookbackDelta)
+			if !testCase.expectEstimate {
+				require.Zero(t, estimator.calls)
+				return
 			}
+
+			require.Equal(t, 1, estimator.calls)
+			require.Equal(t, testCase.input, estimator.lastOriginalExpression)
+			require.Equal(t, timeRange, estimator.lastTimeRange)
+			require.Equal(t, lookbackDelta, estimator.lastLookbackDelta)
 		})
 	}
 }
