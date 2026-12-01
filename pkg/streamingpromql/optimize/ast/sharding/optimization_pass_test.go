@@ -218,7 +218,7 @@ func TestOptimizationPass_EstimatesCardinalityOnlyForShardableExpressions(t *tes
 			input:                 `sum(foo)`,
 			totalShards:           4,
 			maxShardedQueries:     1,
-			expectedEstimateCalls: 0,
+			expectedEstimateCalls: 1,
 		},
 		"shardable expression with a max sharded queries limit of 2": {
 			input:                 `sum(foo)`,
