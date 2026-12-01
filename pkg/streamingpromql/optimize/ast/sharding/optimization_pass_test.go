@@ -172,6 +172,7 @@ func TestOptimizationPass_EstimatesCardinalityOnlyForShardableExpressions(t *tes
 		input                 string
 		totalShards           int
 		regexpSizeBytes       int
+		requestedShardCount   int32
 		expectedEstimateCalls int
 	}{
 		"unshardable vector selector": {
@@ -200,6 +201,18 @@ func TestOptimizationPass_EstimatesCardinalityOnlyForShardableExpressions(t *tes
 			regexpSizeBytes:       5,
 			expectedEstimateCalls: 0,
 		},
+		"shardable expression with a requested shard count of 1": {
+			input:                 `sum(foo)`,
+			totalShards:           4,
+			requestedShardCount:   1,
+			expectedEstimateCalls: 0,
+		},
+		"shardable expression with a requested shard count of 2": {
+			input:                 `sum(foo)`,
+			totalShards:           4,
+			requestedShardCount:   2,
+			expectedEstimateCalls: 1,
+		},
 		"shardable expression": {
 			input:                 `sum(foo)`,
 			totalShards:           4,
@@ -217,6 +230,7 @@ func TestOptimizationPass_EstimatesCardinalityOnlyForShardableExpressions(t *tes
 			require.NoError(t, err)
 
 			ctx := user.InjectOrgID(context.Background(), "tenant-1")
+			ctx = requestoptions.ContextWithOptions(ctx, requestoptions.Options{TotalShards: testCase.requestedShardCount})
 			timeRange := types.NewInstantQueryTimeRange(time.Now())
 			lookbackDelta := 7 * time.Minute
 			_, err = pass.Apply(ctx, expr, &planning.QueryParameters{OriginalExpression: testCase.input, TimeRange: timeRange, LookbackDelta: lookbackDelta})

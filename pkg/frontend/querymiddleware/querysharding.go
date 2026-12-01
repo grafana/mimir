@@ -442,8 +442,9 @@ func (s *QuerySharder) getShardsForQuery(ctx context.Context, tenantIDs []string
 
 	numShardableLegs := result.ShardedSelectors
 
-	// Get the estimate only after the checks above, so that a query that can't be sharded doesn't look it up.
-	if s.estimator != nil && s.maxSeriesPerShard > 0 {
+	// Get the estimate only after the checks above, and only if more than one shard is possible, so that
+	// a query that runs unsharded doesn't look it up. A request can ask for one shard.
+	if totalShards > 1 && s.estimator != nil && s.maxSeriesPerShard > 0 {
 		seriesCount, err := s.estimator.EstimateSeriesCount(ctx, originalExpression, queryExpr, timeRange, lookbackDelta)
 		if err != nil {
 			return 0, err
