@@ -193,7 +193,7 @@ func NewBucketStores(cfg tsdb.BlocksStorageConfig, cacheBucketID string, shardin
 	})
 	u.syncLastSuccessStart = promauto.With(reg).NewGauge(prometheus.GaugeOpts{
 		Name: "cortex_bucket_stores_blocks_last_successful_sync_start_timestamp_seconds",
-		Help: "Unix timestamp of the start of the last successful blocks sync. The sync used the sharding configuration in effect at that time or later.",
+		Help: "Unix timestamp of when the last successful blocks sync started. Only updated when a sync completes successfully.",
 	})
 	u.tenantsDiscovered = promauto.With(reg).NewGauge(prometheus.GaugeOpts{
 		Name: "cortex_bucket_stores_tenants_discovered",
@@ -267,7 +267,6 @@ func (u *BucketStores) syncUsersBlocksWithRetries(ctx context.Context, f func(co
 
 	var lastErr error
 	for retries.Ongoing() {
-		// The start is taken before the owned users are resolved, because that's when the shard sizes are first read.
 		start := time.Now()
 
 		userIDs, err := u.ownedUsers(ctx)
