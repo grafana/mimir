@@ -6,7 +6,6 @@
 package integration
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -25,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/integration/e2ehistograms"
 	"github.com/grafana/mimir/integration/e2emimir"
 )
 
@@ -34,26 +34,32 @@ import (
 // If MIMIR_PREVIOUS_IMAGES is set to a JSON, it supports mapping flags for those versions,
 // see TestParsePreviousImageVersionOverrides for the JSON format to use.
 func previousVersionImages(t *testing.T) map[string]e2emimir.FlagMapper {
-	return imageVersionsFromEnv(t, "MIMIR_PREVIOUS_IMAGES")
-}
-
-// downgradeVersionImages returns the target older image versions to test N -> older
-// downgrades against. Configured separately from MIMIR_PREVIOUS_IMAGES via
-// MIMIR_DOWNGRADE_IMAGES so downstream suites (e.g. GEM weekly compatibility) can
-// enforce a narrower rollback window (e.g. N-1/N-2) than their upgrade window.
-func downgradeVersionImages(t *testing.T) map[string]e2emimir.FlagMapper {
-	return imageVersionsFromEnv(t, "MIMIR_DOWNGRADE_IMAGES")
-}
-
-func imageVersionsFromEnv(t *testing.T, envVar string) map[string]e2emimir.FlagMapper {
-	if overrides, overridesSet := imageVersionOverridesFromEnv(t, envVar); len(overrides) > 0 || overridesSet {
-		for key, mapper := range overrides {
-			overrides[key] = e2emimir.ChainFlagMappers(mapper, defaultPreviousVersionGlobalOverrides)
-		}
-		return overrides
+	if images, set := imageVersionsFromEnv(t, "MIMIR_PREVIOUS_IMAGES"); set {
+		return images
 	}
-
 	return DefaultPreviousVersionImages
+}
+
+// downgradeVersionImages returns the older images that the downgrade tests start on state written by the
+// image under test. MIMIR_DOWNGRADE_IMAGES accepts the same formats as MIMIR_PREVIOUS_IMAGES.
+// When MIMIR_DOWNGRADE_IMAGES is unset but MIMIR_PREVIOUS_IMAGES is set, the caller tests its own release
+// line, so the default downgrade images don't apply and no downgrade test runs.
+func downgradeVersionImages(t *testing.T) map[string]e2emimir.FlagMapper {
+	if images, set := imageVersionsFromEnv(t, "MIMIR_DOWNGRADE_IMAGES"); set {
+		return images
+	}
+	if _, set := os.LookupEnv("MIMIR_PREVIOUS_IMAGES"); set {
+		return nil
+	}
+	return DefaultDowngradeVersionImages
+}
+
+func imageVersionsFromEnv(t *testing.T, envVar string) (map[string]e2emimir.FlagMapper, bool) {
+	images, set := imageVersionOverridesFromEnv(t, envVar)
+	for key, mapper := range images {
+		images[key] = e2emimir.ChainFlagMappers(mapper, defaultPreviousVersionGlobalOverrides)
+	}
+	return images, set
 }
 
 func TestBackwardCompatibility(t *testing.T) {
@@ -182,6 +188,13 @@ func runIngesterSwapBackwardCompatibilityTest(t *testing.T, previousImage string
 	require.NoError(t, ingester.WaitSumMetrics(e2e.Equals(3), "cortex_ingester_memory_series_created_total"))
 	require.NoError(t, ingester.WaitSumMetrics(e2e.Equals(2), "cortex_ingester_memory_series_removed_total"))
 
+	// Native histograms use their own WAL record types. On replay, TSDB skips record types it doesn't know without an error.
+	histogramSeries, expectedHistogramVector, _ := e2ehistograms.GenerateHistogramSeries("histogram_series_3", series3Timestamp)
+	res, err = c.Push(histogramSeries)
+	require.NoError(t, err)
+	require.Equal(t, 200, res.StatusCode)
+	require.NoError(t, ingester.WaitSumMetrics(e2e.Equals(2), "cortex_ingester_memory_series"))
+
 	// Swap the ingester to the target version, reusing the shared TSDB dir (WAL + head + blocks).
 	require.NoError(t, s.Stop(ingester))
 
@@ -191,8 +204,15 @@ func runIngesterSwapBackwardCompatibilityTest(t *testing.T, previousImage string
 	// Wait until the distributor has updated the ring.
 	// The distributor should have 512 tokens for the ingester ring and 1 for the distributor ring
 	require.NoError(t, distributor.WaitSumMetrics(e2e.Equals(512+1), "cortex_ring_tokens_total"))
-	// Ensure series_3 was restored from the WAL by the swapped ingester.
-	require.NoError(t, ingester.WaitSumMetrics(e2e.Equals(1), "cortex_ingester_memory_series"))
+	// Ensure series_3 and histogram_series_3 were restored from the WAL by the swapped ingester.
+	require.NoError(t, ingester.WaitSumMetrics(e2e.Equals(2), "cortex_ingester_memory_series"))
+
+	// The swapped ingester must also accept appends to a series it restored from the WAL.
+	series3AppendTimestamp := series3Timestamp.Add(time.Second)
+	series3Append, expectedVector3Append, _ := generateFloatSeries("series_3", series3AppendTimestamp, prompb.Label{Name: "label_3", Value: "label_3"})
+	res, err = c.Push(series3Append)
+	require.NoError(t, err)
+	require.Equal(t, 200, res.StatusCode)
 
 	// Start the compactor to have the bucket index created before querying.
 	compactor := e2emimir.NewCompactor("compactor", consul.NetworkHTTPEndpoint(), flags, compactorOpts...)
@@ -207,6 +227,9 @@ func runIngesterSwapBackwardCompatibilityTest(t *testing.T, previousImage string
 			storeGatewayOptions:   oldOpts,
 		}
 	}
+
+	series3Timeseries := vectorToPrompbTimeseries(expectedVector3)
+	series3Timeseries[0].Samples = append(series3Timeseries[0].Samples, vectorToPrompbTimeseries(expectedVector3Append)[0].Samples...)
 
 	// series_1 and series_2 have been shipped to the storage as 2 distinct blocks (series_3 is still
 	// in the ingester), so the store-gateway is expected to load at least 2 blocks before querying.
@@ -224,6 +247,14 @@ func runIngesterSwapBackwardCompatibilityTest(t *testing.T, previousImage string
 				expr:           "series_3",
 				time:           series3Timestamp,
 				expectedVector: expectedVector3,
+			}, {
+				expr:           "series_3",
+				time:           series3AppendTimestamp,
+				expectedVector: expectedVector3Append,
+			}, {
+				expr:           "histogram_series_3",
+				time:           series3Timestamp,
+				expectedVector: expectedHistogramVector,
 			},
 		},
 		[]remoteReadRequestTest{
@@ -241,7 +272,7 @@ func runIngesterSwapBackwardCompatibilityTest(t *testing.T, previousImage string
 				metricName:         "series_3",
 				startTime:          series3Timestamp.Add(-time.Minute),
 				endTime:            series3Timestamp.Add(time.Minute),
-				expectedTimeseries: vectorToPrompbTimeseries(expectedVector3),
+				expectedTimeseries: series3Timeseries,
 			},
 		},
 	)
@@ -296,7 +327,12 @@ func runReplicationBackwardCompatibilityTest(t *testing.T, previousImage string,
 	require.NoError(t, err)
 	require.Equal(t, 200, res.StatusCode)
 
-	queryCases := mixedVersionQueryCases(previousImage, oldFlagsMapper)
+	// A 200 only proves a write quorum (2 of 3), so check that every replica ingested the sample.
+	for _, ingester := range []*e2emimir.MimirService{ingester1, ingester2, ingester3} {
+		require.NoError(t, ingester.WaitSumMetrics(e2e.Equals(1), "cortex_ingester_ingested_samples_total"))
+	}
+
+	var queryCases map[string]queryPathCase
 	if downgrade {
 		queryCases = map[string]queryPathCase{
 			"old query-scheduler, query-frontend, querier and store-gateway": {
@@ -307,6 +343,8 @@ func runReplicationBackwardCompatibilityTest(t *testing.T, previousImage string,
 			},
 			"new query-scheduler, query-frontend, querier and store-gateway": {},
 		}
+	} else {
+		queryCases = mixedVersionQueryCases(previousImage, oldFlagsMapper)
 	}
 
 	checkQueriesWithCases(t, consul, flags, s, 3, 0, queryCases, []instantQueryTest{{
@@ -338,7 +376,7 @@ func runAlertmanagerDowngradeTest(t *testing.T, previousImage string, oldFlagsMa
 	require.NoError(t, amNew.WaitSumMetrics(e2e.Equals(1), "cortex_alertmanager_tenants_owned"))
 	require.NoError(t, amNew.WaitSumMetrics(e2e.Equals(1), "cortex_alertmanager_config_last_reload_successful"))
 
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now()
 	cNew, err := e2emimir.NewClient("", "", amNew.HTTPEndpoint(), "", "user-1")
 	require.NoError(t, err)
@@ -364,10 +402,15 @@ func runAlertmanagerDowngradeTest(t *testing.T, previousImage string, oldFlagsMa
 	}
 	require.NoError(t, amNew.WaitSumMetrics(e2e.Equals(float64(len(wantSilences))), "cortex_alertmanager_silences"))
 
-	// Wait for two additional persist cycles so at least one full cycle runs strictly after creation.
-	persistsAfterCreate, err := amNew.SumMetrics([]string{"cortex_alertmanager_state_persist_total"}, e2e.SkipMissingMetrics)
+	// The persist counter is incremented when a cycle starts, so the first cycle after this point snapshots the
+	// silences, and it has finished once a second cycle has started. Persist cycles run one at a time, so if
+	// the failure counter hasn't changed by then, the snapshot holding the silences was uploaded.
+	persistMetrics := []string{"cortex_alertmanager_state_persist_total", "cortex_alertmanager_state_persist_failed_total"}
+	beforePersist, err := amNew.SumMetrics(persistMetrics, e2e.SkipMissingMetrics)
 	require.NoError(t, err)
-	require.NoError(t, amNew.WaitSumMetrics(e2e.GreaterOrEqual(persistsAfterCreate[0]+2), "cortex_alertmanager_state_persist_total"))
+	require.NoError(t, amNew.WaitSumMetricsWithOptions(func(sums ...float64) bool {
+		return sums[0] >= beforePersist[0]+2 && sums[1] == beforePersist[1]
+	}, persistMetrics, e2e.SkipMissingMetrics))
 	require.NoError(t, s.Stop(amNew))
 
 	amOld := e2emimir.NewAlertmanager(
@@ -411,42 +454,40 @@ func runAlertmanagerDowngradeTest(t *testing.T, previousImage string, oldFlagsMa
 		require.NoError(t, cOld.SendAlertToAlermanager(ctx, &model.Alert{Labels: ls, StartsAt: now, EndsAt: now.Add(time.Hour)}))
 	}
 
-	type alertV2 struct {
-		Labels map[string]string `json:"labels"`
-		Status struct {
-			State      string   `json:"state"`
-			SilencedBy []string `json:"silencedBy"`
-		} `json:"status"`
+	type alertStatus struct {
+		State      string
+		SilencedBy []string
 	}
-	wantAlerts := map[string]struct {
-		state      string
-		silencedBy []string
-	}{
-		"SilencedAlert":      {state: "suppressed", silencedBy: []string{wantSilences[0].id}},
-		"RegexSilencedAlert": {state: "suppressed", silencedBy: []string{wantSilences[1].id}},
-		"ActiveAlert":        {state: "active"},
+	wantAlerts := map[string]alertStatus{
+		"SilencedAlert":      {State: "suppressed", SilencedBy: []string{wantSilences[0].id}},
+		"RegexSilencedAlert": {State: "suppressed", SilencedBy: []string{wantSilences[1].id}},
+		"ActiveAlert":        {State: "active", SilencedBy: []string{}},
 	}
 
-	require.Eventually(t, func() bool {
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		raw, err := cOld.GetAlertmanager(ctx, "api/v2/alerts")
-		if err != nil {
-			return false
+		require.NoError(c, err)
+		var alerts []struct {
+			Labels map[string]string `json:"labels"`
+			Status struct {
+				State      string   `json:"state"`
+				SilencedBy []string `json:"silencedBy"`
+			} `json:"status"`
 		}
-		var alerts []alertV2
-		if err := json.Unmarshal([]byte(raw), &alerts); err != nil || len(alerts) != len(wantAlerts) {
-			return false
-		}
+		require.NoError(c, json.Unmarshal([]byte(raw), &alerts))
+
+		gotAlerts := make(map[string]alertStatus, len(alerts))
 		for _, a := range alerts {
-			want, ok := wantAlerts[a.Labels["alertname"]]
-			if !ok || a.Status.State != want.state || !assert.ObjectsAreEqual(want.silencedBy, a.Status.SilencedBy) {
-				if len(want.silencedBy) == 0 && len(a.Status.SilencedBy) == 0 && a.Status.State == want.state {
-					continue
-				}
-				return false
+			name := a.Labels["alertname"]
+			require.NotContains(c, gotAlerts, name, "duplicate alert")
+			silencedBy := a.Status.SilencedBy
+			if silencedBy == nil {
+				silencedBy = []string{}
 			}
+			gotAlerts[name] = alertStatus{State: a.Status.State, SilencedBy: silencedBy}
 		}
-		return true
-	}, 15*time.Second, 250*time.Millisecond, "restored silences did not match expected suppressed/active alert states after downgrade")
+		assert.Equal(c, wantAlerts, gotAlerts)
+	}, 15*time.Second, 250*time.Millisecond, "restored silences don't suppress exactly the matching alerts after the downgrade")
 }
 
 type queryPathCase struct {
@@ -678,5 +719,52 @@ func TestParsePreviousImageVersionOverrides(t *testing.T) {
 
 		require.NotNil(t, overrides["second"])
 		require.Equal(t, inputFlags, overrides["second"](inputFlags))
+	})
+}
+
+func TestDowngradeVersionImages(t *testing.T) {
+	setEnv := func(t *testing.T, previous, downgrade *string) {
+		for name, value := range map[string]*string{"MIMIR_PREVIOUS_IMAGES": previous, "MIMIR_DOWNGRADE_IMAGES": downgrade} {
+			t.Setenv(name, "")
+			if value == nil {
+				require.NoError(t, os.Unsetenv(name))
+			} else {
+				t.Setenv(name, *value)
+			}
+		}
+	}
+	str := func(s string) *string { return &s }
+	imageNames := func(images map[string]e2emimir.FlagMapper) []string {
+		names := make([]string, 0, len(images))
+		for name := range images {
+			names = append(names, name)
+		}
+		return names
+	}
+
+	t.Run("defaults when neither variable is set", func(t *testing.T) {
+		setEnv(t, nil, nil)
+		require.ElementsMatch(t, imageNames(DefaultDowngradeVersionImages), imageNames(downgradeVersionImages(t)))
+	})
+
+	t.Run("no images when only MIMIR_PREVIOUS_IMAGES is set", func(t *testing.T) {
+		setEnv(t, str("{}"), nil)
+		require.Empty(t, downgradeVersionImages(t))
+
+		setEnv(t, str("grafana/mimir:1.0.0"), nil)
+		require.Empty(t, downgradeVersionImages(t))
+	})
+
+	t.Run("MIMIR_DOWNGRADE_IMAGES wins", func(t *testing.T) {
+		setEnv(t, str("{}"), str("grafana/mimir:1.0.0,grafana/mimir:1.1.0"))
+		require.ElementsMatch(t, []string{"grafana/mimir:1.0.0", "grafana/mimir:1.1.0"}, imageNames(downgradeVersionImages(t)))
+
+		setEnv(t, nil, str("{}"))
+		require.Empty(t, downgradeVersionImages(t))
+	})
+
+	t.Run("upgrade images ignore MIMIR_DOWNGRADE_IMAGES", func(t *testing.T) {
+		setEnv(t, nil, str("grafana/mimir:1.0.0"))
+		require.ElementsMatch(t, imageNames(DefaultPreviousVersionImages), imageNames(previousVersionImages(t)))
 	})
 }
