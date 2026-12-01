@@ -141,6 +141,15 @@ func TestTSDBMetrics(t *testing.T) {
 			# HELP cortex_ingester_seriesstore_native_resources_identities Number of distinct resource identities the engine keeps.
 			# TYPE cortex_ingester_seriesstore_native_resources_identities gauge
 			cortex_ingester_seriesstore_native_resources_identities 0
+			# HELP cortex_ingester_seriesstore_native_resources_idle_expired_total Total number of idle-evicted series' native resources that expired as the head's min time passed their series.
+			# TYPE cortex_ingester_seriesstore_native_resources_idle_expired_total counter
+			cortex_ingester_seriesstore_native_resources_idle_expired_total 0
+			# HELP cortex_ingester_seriesstore_native_resources_idle_records Number of series evicted for being idle whose native resources the engine keeps while its emulation of the head covers them.
+			# TYPE cortex_ingester_seriesstore_native_resources_idle_records gauge
+			cortex_ingester_seriesstore_native_resources_idle_records 0
+			# HELP cortex_ingester_seriesstore_native_resources_idle_taken_back_total Total number of idle-evicted series' native resources that their series took back on taking samples again.
+			# TYPE cortex_ingester_seriesstore_native_resources_idle_taken_back_total counter
+			cortex_ingester_seriesstore_native_resources_idle_taken_back_total 0
 			# HELP cortex_ingester_seriesstore_native_resources_memo_hits_total Total number of resources found in a batch's memo.
 			# TYPE cortex_ingester_seriesstore_native_resources_memo_hits_total counter
 			cortex_ingester_seriesstore_native_resources_memo_hits_total 0
@@ -446,6 +455,15 @@ func TestTSDBMetricsWithRemoval(t *testing.T) {
 			# HELP cortex_ingester_seriesstore_native_resources_identities Number of distinct resource identities the engine keeps.
 			# TYPE cortex_ingester_seriesstore_native_resources_identities gauge
 			cortex_ingester_seriesstore_native_resources_identities 0
+			# HELP cortex_ingester_seriesstore_native_resources_idle_expired_total Total number of idle-evicted series' native resources that expired as the head's min time passed their series.
+			# TYPE cortex_ingester_seriesstore_native_resources_idle_expired_total counter
+			cortex_ingester_seriesstore_native_resources_idle_expired_total 0
+			# HELP cortex_ingester_seriesstore_native_resources_idle_records Number of series evicted for being idle whose native resources the engine keeps while its emulation of the head covers them.
+			# TYPE cortex_ingester_seriesstore_native_resources_idle_records gauge
+			cortex_ingester_seriesstore_native_resources_idle_records 0
+			# HELP cortex_ingester_seriesstore_native_resources_idle_taken_back_total Total number of idle-evicted series' native resources that their series took back on taking samples again.
+			# TYPE cortex_ingester_seriesstore_native_resources_idle_taken_back_total counter
+			cortex_ingester_seriesstore_native_resources_idle_taken_back_total 0
 			# HELP cortex_ingester_seriesstore_native_resources_memo_hits_total Total number of resources found in a batch's memo.
 			# TYPE cortex_ingester_seriesstore_native_resources_memo_hits_total counter
 			cortex_ingester_seriesstore_native_resources_memo_hits_total 0

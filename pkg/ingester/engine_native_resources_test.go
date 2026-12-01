@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-kit/log"
 	"github.com/grafana/dskit/services"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -132,7 +133,9 @@ func TestSeriesstoreEngineServesNativeResources(t *testing.T) {
 	}
 }
 
-// The seriesstore engine's native resources metrics come from its ResourceStats.
+// The seriesstore engine's native resources metrics come from its ResourceStats, and the ingester exports every one of
+// them: through the TSDB metrics' sum over the tenants, which lists them by name, so that one it doesn't list, as the
+// idle records' were at first, is registered for the tenant and never exported.
 func TestSeriesstoreResourceMetrics(t *testing.T) {
 	engine, err := store.OpenEngine(t.TempDir(), "tenant", store.EngineOptions{Shards: 1})
 	require.NoError(t, err)
@@ -159,4 +162,14 @@ func TestSeriesstoreResourceMetrics(t *testing.T) {
 	count, err := testutil.GatherAndCount(reg)
 	require.NoError(t, err)
 	require.Equal(t, 16, count)
+
+	exported := prometheus.NewPedanticRegistry()
+	mimir_tsdb.NewTSDBMetrics(exported, log.NewNopLogger()).SetRegistryForTenant("tenant", reg)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		n, err := testutil.GatherAndCount(exported, family.GetName())
+		require.NoError(t, err)
+		require.Equal(t, 1, n, "%s is exported", family.GetName())
+	}
 }

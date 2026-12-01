@@ -361,6 +361,7 @@ func newSeriesstoreResourcesMetrics() []seriesstoreResourcesMetric {
 		{"seriesstore_native_resources_descriptions", "Number of distinct resource descriptions the engine keeps.", false},
 		{"seriesstore_native_resources_versions", "Number of versions of the resource identities' descriptions.", false},
 		{"seriesstore_native_resources_dictionary_bytes", "Bytes of the resource attributes the engine keeps.", false},
+		{"seriesstore_native_resources_idle_records", "Number of series evicted for being idle whose native resources the engine keeps while its emulation of the head covers them.", false},
 		{"seriesstore_native_resources_coalesced_identity_changes_total", "Total number of ranges of unknown resource, for identity changes over the limit.", true},
 		{"seriesstore_native_resources_coalesced_versions_total", "Total number of coalesced versions, for description changes over the limit.", true},
 		{"seriesstore_native_resources_refused_total", "Total number of resource values the limits on new identities and bytes refused.", true},
@@ -368,6 +369,8 @@ func newSeriesstoreResourcesMetrics() []seriesstoreResourcesMetric {
 		{"seriesstore_native_resources_memo_hits_total", "Total number of resources found in a batch's memo.", true},
 		{"seriesstore_native_resources_memo_misses_total", "Total number of resources a batch's memo didn't have yet.", true},
 		{"seriesstore_native_resources_evictions_total", "Total number of resource runs and versions evicted by the per-series cap.", true},
+		{"seriesstore_native_resources_idle_taken_back_total", "Total number of idle-evicted series' native resources that their series took back on taking samples again.", true},
+		{"seriesstore_native_resources_idle_expired_total", "Total number of idle-evicted series' native resources that expired as the head's min time passed their series.", true},
 	} {
 		out = append(out, seriesstoreResourcesMetric{name: m.name, desc: prometheus.NewDesc(m.name, m.help, nil, nil), counter: m.counter})
 	}
