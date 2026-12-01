@@ -201,6 +201,7 @@ type Limits struct {
 	AcceptHASamples               bool    `yaml:"accept_ha_samples" json:"accept_ha_samples"`
 	HATrackerPerSampleDedupe      bool    `yaml:"ha_tracker_per_sample_dedupe" json:"ha_tracker_per_sample_dedupe" category:"experimental"`
 	MergeDuplicateTimeseries      bool    `yaml:"merge_duplicate_timeseries" json:"merge_duplicate_timeseries" category:"experimental"`
+	NHCBToClassicConversionLabel  string  `yaml:"nhcb_to_classic_conversion_label" json:"nhcb_to_classic_conversion_label" category:"experimental"`
 	HAClusterLabel                string  `yaml:"ha_cluster_label" json:"ha_cluster_label"`
 	HAReplicaLabel                string  `yaml:"ha_replica_label" json:"ha_replica_label"`
 	HAMaxClusters                 int     `yaml:"ha_max_clusters" json:"ha_max_clusters"`
@@ -437,6 +438,7 @@ func (l *Limits) RegisterFlags(f *flag.FlagSet) {
 	f.BoolVar(&l.AcceptHASamples, "distributor.ha-tracker.enable-for-all-users", false, "Flag to enable, for all tenants, handling of samples with external labels identifying replicas in an HA Prometheus setup.")
 	f.BoolVar(&l.HATrackerPerSampleDedupe, "distributor.ha-tracker.per-sample-dedupe", false, "Experimental: evaluate HA deduplication per timeseries within a write request instead of applying the first series' decision to the whole request. Enables correct behavior for mixed-label requests such as Prometheus federation or metrics proxies.")
 	f.BoolVar(&l.MergeDuplicateTimeseries, "distributor.merge-duplicate-timeseries", false, "Merge timeseries that share the same label set and created timestamp within a single write request, so that duplicate samples within that same request are deduplicated and counted in cortex_discarded_samples_total instead of being silently dropped by ingesters.")
+	f.StringVar(&l.NHCBToClassicConversionLabel, "distributor.nhcb-to-classic-conversion-label", "", "Label name that marks series for native histogram with custom buckets (NHCB) to classic histogram conversion. When set, the label is removed from every series that carries it, and NHCB samples of those series are converted into classic histogram _bucket, _count and _sum series. Empty disables the conversion.")
 	f.StringVar(&l.HAClusterLabel, "distributor.ha-tracker.cluster", "cluster", "Prometheus label to look for in samples to identify a Prometheus HA cluster.")
 	f.StringVar(&l.HAReplicaLabel, "distributor.ha-tracker.replica", "__replica__", "Prometheus label to look for in samples to identify a Prometheus HA replica.")
 	l.HATrackerUpdateTimeout = model.Duration(15 * time.Second)
@@ -1032,6 +1034,13 @@ func (o *Overrides) HATrackerPerSampleDedupe(userID string) bool {
 // single timeseries for this user.
 func (o *Overrides) MergeDuplicateTimeseries(userID string) bool {
 	return o.getOverridesForUser(userID).MergeDuplicateTimeseries
+}
+
+// NHCBToClassicConversionLabel returns the label name that marks series whose
+// native histograms with custom buckets are converted to classic histograms.
+// Empty means the conversion is disabled.
+func (o *Overrides) NHCBToClassicConversionLabel(userID string) string {
+	return o.getOverridesForUser(userID).NHCBToClassicConversionLabel
 }
 
 // HAClusterLabel returns the cluster label to look for when deciding whether to accept a sample from a Prometheus HA replica.

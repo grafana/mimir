@@ -140,6 +140,8 @@ The following features are currently experimental:
     - `-distributor.ha-tracker.per-sample-dedupe`
   - Merge timeseries that share the same label set and created timestamp within a single write request, so that duplicate samples within that same request are deduplicated and counted instead of being silently dropped by ingesters
     - `-distributor.merge-duplicate-timeseries`
+  - Convert native histograms with custom buckets (NHCB) into classic histograms for series that carry a configured label, and remove that label
+    - `-distributor.nhcb-to-classic-conversion-label`
 - Ingester
   - `cortex_ingester_tsdb_head_chunks_max_mmapped` metric. Reports the maximum, across all per-tenant TSDBs, of the maximum number of head chunks memory-mapped for any individual series during the last memory-mapping pass. Temporary measurement metric; will be removed once we have collected enough data.
   - Add variance to chunks end time to spread writing across time (`-blocks-storage.tsdb.head-chunks-end-time-variance`)
