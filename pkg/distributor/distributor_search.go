@@ -451,11 +451,10 @@ func buildSearchLabelValuesRequest(from, to model.Time, name string, params *str
 // request does not fan out.
 //
 // Unlike paramsToProto, it sends the cursor: an ingester that serves
-// SearchMetricsMetadata always applies it. It cannot send an expression yet,
-// because Params does not keep the expression source.
+// SearchMetricsMetadata always applies it.
 func buildSearchMetricsMetadataRequest(params *streaminglabelvalues.Params, hints *storage.SearchHints) (*ingester_client.SearchMetricsMetadataRequest, error) {
-	if params == nil || len(params.Terms) == 0 {
-		return nil, errors.New("metric metadata search requires search terms")
+	if params == nil || (len(params.Terms) == 0 && params.Expression() == "") {
+		return nil, errors.New("metric metadata search requires search terms or an expression")
 	}
 	if params.FuzzAlg != streaminglabelvalues.FuzzAlgSubstring {
 		return nil, fmt.Errorf("metric metadata search requires the substring fuzz algorithm, got fuzz algorithm %d", params.FuzzAlg)
@@ -473,6 +472,7 @@ func buildSearchMetricsMetadataRequest(params *streaminglabelvalues.Params, hint
 	req := &ingester_client.SearchMetricsMetadataRequest{
 		Filter: &ingester_client.SearchFilter{
 			Terms:           params.Terms,
+			Expression:      params.Expression(),
 			CaseInsensitive: !params.CaseSensitive,
 			FuzzAlg:         ingester_client.FUZZ_ALG_SUBSTRING,
 			FuzzThreshold:   int32(params.FuzzThreshold),
@@ -487,19 +487,22 @@ func buildSearchMetricsMetadataRequest(params *streaminglabelvalues.Params, hint
 	return req, nil
 }
 
-// paramsToProto returns nil for nil/empty Params — the ingester treats a
-// nil filter as accept-all. An unknown FuzzAlg is an error, so that an
-// algorithm with no wire value is not sent as subsequence.
+// paramsToProto returns nil for nil Params and for Params with neither terms
+// nor an expression — the ingester treats a nil filter as accept-all. An
+// unknown FuzzAlg is an error, so that an algorithm with no wire value is not
+// sent as subsequence.
 //
 // It does not send the cursor of p yet, because an ingester that predates
 // cursors would ignore it. The change that sends it must also send a filter
-// for Params without terms, since a cursor search can have none.
+// for Params without terms or an expression, since a cursor search can have
+// neither.
 func paramsToProto(p *streaminglabelvalues.Params) (*ingester_client.SearchFilter, error) {
-	if p == nil || len(p.Terms) == 0 {
+	if p == nil || (len(p.Terms) == 0 && p.Expression() == "") {
 		return nil, nil
 	}
 	wf := &ingester_client.SearchFilter{
 		Terms:           p.Terms,
+		Expression:      p.Expression(),
 		CaseInsensitive: !p.CaseSensitive,
 		FuzzThreshold:   int32(p.FuzzThreshold),
 	}
