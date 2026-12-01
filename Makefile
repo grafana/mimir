@@ -804,8 +804,13 @@ check-reference-help: reference-help
 		cmd/mimir/help.txt.tmpl \
 		cmd/mimir/help-all.txt.tmpl \
 		cmd/mimir/config-descriptor.json \
+		cmd/mimir/format-versions.json \
 		operations/mimir/mimir-flags-defaults.json \
 	|| (echo "Please update generated reference documentation by running 'make reference-help' and committing the changes" && false)
+
+.PHONY: check-format-versions
+check-format-versions: ## Check persisted format versions are compatible with the previous weekly releases.
+	@go run ./tools/format-versions -check
 
 # Tool is developed in the grafana/technical-documentation repository:
 # https://github.com/grafana/technical-documentation/tree/main/tools/doc-validator
@@ -820,6 +825,7 @@ reference-help: cmd/mimir/mimir tools/config-inspector/config-inspector
 	@(./cmd/mimir/mimir -help-all || true) > cmd/mimir/help-all.txt.tmpl
 	@(./tools/config-inspector/config-inspector || true) > cmd/mimir/config-descriptor.json
 	@jq -f ./tools/config-descriptor-extract-flag-defaults.jq cmd/mimir/config-descriptor.json > operations/mimir/mimir-flags-defaults.json
+	@go run ./tools/format-versions > cmd/mimir/format-versions.json
 
 clean-white-noise: ## Clean the white noise in the markdown files.
 	@find . -path ./.pkg -prune -o -path ./.cache -prune -o -path "*/vendor/*" -prune -or -type f -name "*.md" -print | \
