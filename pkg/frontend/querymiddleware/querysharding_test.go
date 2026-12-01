@@ -1094,6 +1094,30 @@ func TestQuerySharding_ShouldUseCardinalityEstimate(t *testing.T) {
 	}
 }
 
+func TestQuerySharding_ShouldNotPanicForStepTooLargeForDuration(t *testing.T) {
+	// 2^58 milliseconds wraps to 0 when converted to time.Duration.
+	// The query can't be sharded, so the middleware sends the request downstream unchanged.
+	req := &PrometheusRangeQueryRequest{
+		path:      "/query_range",
+		start:     0,
+		end:       1000,
+		step:      int64(1) << 58,
+		queryExpr: parseQuery(t, "foo"),
+	}
+
+	runForEngines(t, func(t *testing.T, opts promql.EngineOpts, eng promql.QueryEngine) {
+		shardingware := newQueryShardingMiddleware(log.NewNopLogger(), eng, mockLimits{totalShards: 16}, 10_000, nil)
+		downstream := &mockHandler{}
+		downstream.On("Do", mock.Anything, mock.Anything).Return(&PrometheusResponse{Status: statusSuccess, Data: &PrometheusData{ResultType: string(parser.ValueTypeMatrix)}}, nil)
+
+		require.NotPanics(t, func() {
+			_, err := shardingware.Wrap(downstream).Do(user.InjectOrgID(t.Context(), "test"), req)
+			require.NoError(t, err)
+		})
+		downstream.AssertNumberOfCalls(t, "Do", 1)
+	})
+}
+
 func TestRequestHintsCardinalityEstimator(t *testing.T) {
 	estimator := NewRequestHintsCardinalityEstimator()
 	expr := parseQuery(t, "foo")

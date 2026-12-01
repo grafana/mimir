@@ -172,6 +172,7 @@ func TestOptimizationPass_EstimatesCardinalityOnlyForShardableExpressions(t *tes
 		input                 string
 		totalShards           int
 		regexpSizeBytes       int
+		maxShardedQueries     int
 		requestedShardCount   int32
 		expectedEstimateCalls int
 	}{
@@ -213,6 +214,18 @@ func TestOptimizationPass_EstimatesCardinalityOnlyForShardableExpressions(t *tes
 			requestedShardCount:   2,
 			expectedEstimateCalls: 1,
 		},
+		"shardable expression with a max sharded queries limit of 1": {
+			input:                 `sum(foo)`,
+			totalShards:           4,
+			maxShardedQueries:     1,
+			expectedEstimateCalls: 0,
+		},
+		"shardable expression with a max sharded queries limit of 2": {
+			input:                 `sum(foo)`,
+			totalShards:           4,
+			maxShardedQueries:     2,
+			expectedEstimateCalls: 1,
+		},
 		"shardable expression": {
 			input:                 `sum(foo)`,
 			totalShards:           4,
@@ -222,7 +235,7 @@ func TestOptimizationPass_EstimatesCardinalityOnlyForShardableExpressions(t *tes
 
 	for name, testCase := range testCases {
 		t.Run(name, func(t *testing.T) {
-			limits := &mockLimits{totalShards: testCase.totalShards, regexpSizeBytes: testCase.regexpSizeBytes}
+			limits := &mockLimits{totalShards: testCase.totalShards, regexpSizeBytes: testCase.regexpSizeBytes, maxShardedQueries: testCase.maxShardedQueries}
 			estimator := &countingCardinalityEstimator{}
 			pass := NewOptimizationPass(limits, 1000, estimator, prometheus.NewPedanticRegistry(), log.NewNopLogger())
 

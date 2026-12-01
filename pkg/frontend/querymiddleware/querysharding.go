@@ -126,7 +126,7 @@ func (s *querySharding) Do(ctx context.Context, r MetricsQueryRequest) (Response
 	if r.GetStep() == 0 {
 		timeRange = types.NewInstantQueryTimeRange(time.UnixMilli(r.GetStart()))
 	} else {
-		timeRange = types.NewRangeQueryTimeRange(time.UnixMilli(r.GetStart()), time.UnixMilli(r.GetEnd()), time.Duration(r.GetStep())*time.Millisecond)
+		timeRange = types.NewRangeQueryTimeRangeFromMilliseconds(r.GetStart(), r.GetEnd(), r.GetStep())
 	}
 
 	// The sharder's estimator reads the cardinality estimate from the request hints in the context.
@@ -442,8 +442,26 @@ func (s *QuerySharder) getShardsForQuery(ctx context.Context, tenantIDs []string
 
 	numShardableLegs := result.ShardedSelectors
 
-	// Get the estimate only after the checks above, and only if more than one shard is possible, so that
-	// a query that runs unsharded doesn't look it up. A request can ask for one shard.
+	// If total queries is provided through hints, then we adjust the number of shards for the query
+	// based on the configured max sharded queries limit.
+	if maxShardedQueries := validation.SmallestPositiveIntPerTenant(tenantIDs, s.limit.QueryShardingMaxShardedQueries); maxShardedQueries > 0 {
+		prevTotalShards := totalShards
+		totalShards = max(1, min(totalShards, (maxShardedQueries/int(totalQueries))/numShardableLegs))
+
+		if prevTotalShards != totalShards {
+			spanLog.DebugLog(
+				"msg", "number of shards has been adjusted to honor the max sharded queries limit",
+				"updated total shards", totalShards,
+				"previous total shards", prevTotalShards,
+				"max sharded queries", maxShardedQueries,
+				"shardable legs", numShardableLegs,
+				"total queries", totalQueries)
+		}
+	}
+
+	// Get the estimate only after the checks and the limit above, and only if more than one shard is
+	// possible, so that a query that runs unsharded doesn't look it up. The estimate can only reduce
+	// the shard count, so the limit gives the same result before or after it.
 	if totalShards > 1 && s.estimator != nil && s.maxSeriesPerShard > 0 {
 		seriesCount, err := s.estimator.EstimateSeriesCount(ctx, originalExpression, queryExpr, timeRange, lookbackDelta)
 		if err != nil {
@@ -464,23 +482,6 @@ func (s *QuerySharder) getShardsForQuery(ctx context.Context, tenantIDs []string
 					"estimated series count", seriesCount.EstimatedSeriesCount,
 				)
 			}
-		}
-	}
-
-	// If total queries is provided through hints, then we adjust the number of shards for the query
-	// based on the configured max sharded queries limit.
-	if maxShardedQueries := validation.SmallestPositiveIntPerTenant(tenantIDs, s.limit.QueryShardingMaxShardedQueries); maxShardedQueries > 0 {
-		prevTotalShards := totalShards
-		totalShards = max(1, min(totalShards, (maxShardedQueries/int(totalQueries))/numShardableLegs))
-
-		if prevTotalShards != totalShards {
-			spanLog.DebugLog(
-				"msg", "number of shards has been adjusted to honor the max sharded queries limit",
-				"updated total shards", totalShards,
-				"previous total shards", prevTotalShards,
-				"max sharded queries", maxShardedQueries,
-				"shardable legs", numShardableLegs,
-				"total queries", totalQueries)
 		}
 	}
 
