@@ -5774,6 +5774,17 @@
         },
         {
           "kind": "field",
+          "name": "nhcb_to_classic_conversion_label",
+          "required": false,
+          "desc": "Label name that marks series for native histogram with custom buckets (NHCB) to classic histogram conversion. When set, the label is removed from every series that carries it, and NHCB samples of those series are converted into classic histogram _bucket, _count and _sum series. Empty disables the conversion.",
+          "fieldValue": null,
+          "fieldDefaultValue": "",
+          "fieldFlag": "distributor.nhcb-to-classic-conversion-label",
+          "fieldType": "string",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
           "name": "ha_cluster_label",
           "required": false,
           "desc": "Prometheus label to look for in samples to identify a Prometheus HA cluster.",
