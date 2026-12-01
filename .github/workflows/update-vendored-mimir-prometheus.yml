@@ -74,6 +74,13 @@ jobs:
           set-safe-directory: '*'
           persist-credentials: false
 
+      # git commit fails without a name and email, so this sets them for the commits made below.
+      # They aren't in the PR: create-pull-request makes new, signed commits through the GitHub API, as the app.
+      - name: Configure git identity
+        run: |
+          git config user.name 'mimir-vendoring[bot]'
+          git config user.email 'mimir-vendoring[bot]@users.noreply.github.com'
+
       - name: Set up Go
         uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
@@ -144,7 +151,6 @@ jobs:
 
       # Commit dependency updates here, and separately commit the re-synced test cases
       # in a later step.
-      # create-pull-request recreates both commits as signed commits by the app, so the identity used here is replaced.
       - name: Commit the dependency update
         env:
           SHORT_HASH: ${{ steps.get-commit-info.outputs.short_hash }}
@@ -153,8 +159,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "No dependency changes to commit."
           else
-            git -c user.name='mimir-vendoring[bot]' -c user.email='mimir-vendoring[bot]@users.noreply.github.com' \
-              commit -q -m "Update mimir-prometheus to \`$SHORT_HASH\`"
+            git commit -q -m "Update mimir-prometheus to \`$SHORT_HASH\`"
           fi
 
       # Vendoring often changes the upstream PromQL test cases, which then makes the PR fail
@@ -230,8 +235,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "No re-synced test cases to commit."
           else
-            git -c user.name='mimir-vendoring[bot]' -c user.email='mimir-vendoring[bot]@users.noreply.github.com' \
-              commit -q -m "Re-sync upstream PromQL test cases"
+            git commit -q -m "Re-sync upstream PromQL test cases"
           fi
 
       - name: Create Pull Request
