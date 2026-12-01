@@ -68,7 +68,7 @@ func (cfg *PartitionRingConfig) ToLifecyclerConfig(partitionID int32, instanceID
 		WaitOwnersDurationOnPending:          cfg.MinOwnersDuration,
 		DeleteInactivePartitionAfterDuration: cfg.DeleteInactivePartitionAfter,
 		PollingInterval:                      cfg.lifecyclerPollingInterval,
-		CreatePartitionsWithDerivedTokens:    cfg.UseDerivedTokens,
+		UseDerivedTokens:                     cfg.UseDerivedTokens,
 		MaxDerivedTokenPartitions:            int32(cfg.MaxDerivedTokenPartitions),
 	}
 }

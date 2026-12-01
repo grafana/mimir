@@ -27,7 +27,7 @@ func TestPartitionRingConfig_ToLifecyclerConfig(t *testing.T) {
 		WaitOwnersDurationOnPending:          time.Minute,
 		DeleteInactivePartitionAfterDuration: time.Hour,
 		PollingInterval:                      time.Second,
-		CreatePartitionsWithDerivedTokens:    true,
+		UseDerivedTokens:                     true,
 		MaxDerivedTokenPartitions:            128,
 	}
 	assert.Equal(t, expected, cfg.ToLifecyclerConfig(3, "ingester-zone-a-3"))
