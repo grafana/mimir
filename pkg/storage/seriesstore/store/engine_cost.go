@@ -96,6 +96,55 @@ func (t *tenant) release(entry *seriesEntry, builder *promlabels.ScratchBuilder)
 	}
 }
 
+// idleCoverage is what the head's emulation covers of the series the engine evicts for being idle: the idle blocks that
+// end after the head's min valid time, as forEachIdleEvictedIn reads them. A release site reads them from the home shard
+// before it locks a shard, since the home shard is one of those it locks.
+type idleCoverage struct {
+	blocks  []emulatedBlock
+	headMin int64
+}
+
+// idleCoverageOf is the coverage of blocks, the home shard's, with headMin, its head's min valid time.
+func idleCoverageOf(blocks []emulatedBlock, headMin int64) *idleCoverage {
+	c := &idleCoverage{headMin: headMin}
+	for _, block := range blocks {
+		if block.idleEvicted && block.maxTime > headMin {
+			c.blocks = append(c.blocks, block)
+		}
+	}
+	return c
+}
+
+// covers reports whether the head's emulation still covers the series with hash, its labels' hash, whose newest sample
+// is newest, if it has one: an idle block ending after the head's min time holds it, and it has a sample since then.
+func (c *idleCoverage) covers(hash uint64, newest int64, ok bool) bool {
+	if c == nil || !ok || newest < c.headMin {
+		return false
+	}
+	for index := range c.blocks {
+		if c.blocks[index].holds(hash) {
+			return true
+		}
+	}
+	return false
+}
+
+// releaseCovered is release, but a series with a resource that coverage covers keeps its resource as an idle record,
+// for lookups of its samples while the head's emulation reads them. A nil coverage covers nothing.
+func (t *tenant) releaseCovered(entry *seriesEntry, builder *promlabels.ScratchBuilder, coverage *idleCoverage) {
+	if m := t.nativeResources; coverage != nil && m != nil && m.has(&entry.series) {
+		if newest, ok := m.newestOf(&entry.series); coverage.covers(entry.hash, newest, ok) {
+			t.uncount(entry, builder)
+			if t.nativeMetadata != nil {
+				t.nativeMetadata.drop(&entry.series)
+			}
+			m.detach(&entry.series, entry.hash, newest)
+			return
+		}
+	}
+	t.release(entry, builder)
+}
+
 // uncount tells the cost attribution that a series that is leaving the index isn't active any more.
 func (t *tenant) uncount(entry *seriesEntry, builder *promlabels.ScratchBuilder) {
 	if t.cost == nil || !entry.series.counted {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"math"
 	"math/bits"
 	"os"
@@ -322,7 +323,188 @@ func (e *Engine) encodeState() []byte {
 		}
 	}
 	home.RUnlock()
+	buf = e.appendIdleRecords(buf)
 	return binary.LittleEndian.AppendUint32(buf, crc32.ChecksumIEEE(buf))
+}
+
+// idleRecordsMagic opens the engine state's section of idle records, after the out-of-order compactions, where an older
+// engine's restoreState stops reading: one rolled back to restores the rest of the state as it did.
+const idleRecordsMagic = "SSIDLE1"
+
+// appendIdleRecords appends each shard's idle records to the engine state, a shard at a time under its read lock, after
+// encodeState released the home shard's: the home shard's read lock taken again inside it would wait behind a queued
+// writer, as a checkpoint runs beside ingestion. A record is its labels' hash and StableHash, its newest sample, its
+// changes, if any, and its runs.
+func (e *Engine) appendIdleRecords(buf []byte) []byte {
+	buf = append(buf, idleRecordsMagic...)
+	buf = binary.AppendUvarint(buf, uint64(len(e.store.shards)))
+	for index, shard := range e.store.shards {
+		shard.RLock()
+		var idle map[uint64]*idleRecord
+		if t := e.tenant(index); t != nil && t.nativeResources != nil {
+			idle = t.nativeResources.idle
+		}
+		buf = binary.AppendUvarint(buf, uint64(len(idle)))
+		for hash, record := range idle {
+			buf = binary.LittleEndian.AppendUint64(buf, hash)
+			buf = binary.LittleEndian.AppendUint64(buf, record.stableHash)
+			buf = binary.AppendVarint(buf, record.newest)
+			if record.hasChanges {
+				buf = append(buf, 1)
+				buf = binary.AppendVarint(buf, record.changes.window)
+				buf = binary.AppendVarint(buf, record.changes.coalescedEnd)
+				buf = binary.AppendUvarint(buf, uint64(record.changes.count))
+			} else {
+				buf = append(buf, 0)
+			}
+			buf = binary.AppendUvarint(buf, uint64(len(record.runs)))
+			for _, run := range record.runs {
+				buf = binary.AppendVarint(buf, run.from)
+				buf = binary.AppendUvarint(buf, uint64(run.id))
+			}
+		}
+		shard.RUnlock()
+	}
+	return buf
+}
+
+// shardIdleRecord is an idle record of the engine state, as read before any is attached.
+type shardIdleRecord struct {
+	hash   uint64
+	record idleRecord
+}
+
+// readIdleRecords reads the engine state's idle records, by shard, from what follows its out-of-order compactions.
+func readIdleRecords(r *bytes.Reader, shards int) ([][]shardIdleRecord, error) {
+	magic := make([]byte, len(idleRecordsMagic))
+	if _, err := io.ReadFull(r, magic); err != nil || string(magic) != idleRecordsMagic {
+		return nil, errors.New("bad magic")
+	}
+	count, err := binary.ReadUvarint(r)
+	if err != nil {
+		return nil, err
+	}
+	if count != uint64(shards) {
+		return nil, fmt.Errorf("%d shards, not %d", count, shards)
+	}
+	out := make([][]shardIdleRecord, shards)
+	for index := range out {
+		count, err := binary.ReadUvarint(r)
+		if err != nil {
+			return nil, err
+		}
+		// A record takes at least the two hashes' bytes.
+		if count > uint64(r.Len())/16 {
+			return nil, errors.New("truncated")
+		}
+		for range count {
+			var raw [16]byte
+			if _, err := io.ReadFull(r, raw[:]); err != nil {
+				return nil, err
+			}
+			idle := shardIdleRecord{hash: binary.LittleEndian.Uint64(raw[:8])}
+			record := &idle.record
+			record.stableHash = binary.LittleEndian.Uint64(raw[8:])
+			if record.newest, err = binary.ReadVarint(r); err != nil {
+				return nil, err
+			}
+			hasChanges, err := r.ReadByte()
+			if err != nil {
+				return nil, err
+			}
+			if record.hasChanges = hasChanges == 1; record.hasChanges {
+				if record.changes.window, err = binary.ReadVarint(r); err != nil {
+					return nil, err
+				}
+				if record.changes.coalescedEnd, err = binary.ReadVarint(r); err != nil {
+					return nil, err
+				}
+				changes, err := binary.ReadUvarint(r)
+				if err != nil {
+					return nil, err
+				}
+				record.changes.count = int(min(changes, math.MaxInt32))
+			}
+			runs, err := binary.ReadUvarint(r)
+			if err != nil {
+				return nil, err
+			}
+			// A run takes at least two bytes, and a record has its current run.
+			if runs == 0 || runs > uint64(r.Len())/2 {
+				return nil, errors.New("truncated runs")
+			}
+			record.runs = make([]resourceRun, runs)
+			for i := range record.runs {
+				if record.runs[i].from, err = binary.ReadVarint(r); err != nil {
+					return nil, err
+				}
+				id, err := binary.ReadUvarint(r)
+				if err != nil {
+					return nil, err
+				}
+				if id > math.MaxUint32 {
+					return nil, errors.New("invalid id")
+				}
+				record.runs[i].id = uint32(id)
+			}
+			out[index] = append(out[index], idle)
+		}
+	}
+	return out, nil
+}
+
+// attachIdleRecords gives each shard the idle records of the engine state, once adoptRestoredNative restored the
+// dictionaries and the series' runs, which the snapshot's check covered: these it checks itself.
+//   - A record with an identity the dictionary lacks is dropped: its id could be another value's, or past the
+//     dictionary.
+//   - A record whose series is in the restored head is dropped, and the series' own runs win: the series took it back
+//     while the snapshot wrote its series, after the records were encoded.
+//
+// The shard's base is lowered below the kept records' current runs, as a series' is below its first observation, so
+// that a record taken back starts where it did.
+func (e *Engine) attachIdleRecords(records [][]shardIdleRecord) {
+	oooWindow := e.oooWindow.Load()
+	dropped := 0
+	for index, shard := range e.store.shards {
+		if len(records[index]) == 0 {
+			continue
+		}
+		shard.Lock()
+		t := shard.createTenant()
+		inMemory := make(map[uint64]struct{}, t.series.len)
+		t.series.forEach(func(entry *seriesEntry) { inMemory[entry.hash] = struct{}{} })
+		kept := records[index][:0]
+		oldest := int64(math.MaxInt64)
+		for _, idle := range records[index] {
+			if _, ok := inMemory[idle.hash]; ok || !e.resources.knownRuns(idle.record.runs) {
+				dropped++
+				continue
+			}
+			kept = append(kept, idle)
+			oldest = min(oldest, idle.record.runs[len(idle.record.runs)-1].from)
+		}
+		if len(kept) > 0 {
+			if t.nativeResources == nil {
+				t.nativeResources = newShardResources(e.resources)
+			}
+			m := t.nativeResources
+			m.lowerBase(t, satSub(oldest, metadataBaseMargin(oooWindow)))
+			if m.idle == nil {
+				m.idle = make(map[uint64]*idleRecord, len(kept))
+			}
+			for _, idle := range kept {
+				for _, run := range idle.record.runs {
+					e.resources.identities.acquire(run.id)
+				}
+				record := idle.record
+				m.idle[idle.hash] = &record
+			}
+		}
+		shard.Unlock()
+	}
+	if dropped > 0 {
+		fmt.Fprintf(os.Stderr, "phase=idle_records_dropped tenant=%s records=%d\n", e.tenantID, dropped)
+	}
 }
 
 // takeState reads and removes the state file older engines wrote beside the store's snapshot: like the snapshot, it
@@ -460,16 +642,29 @@ func (e *Engine) restoreState(buf []byte) error {
 			}
 		}
 	}
+	// The idle records follow, from an engine that keeps them. They're decoded whole before any takes its references, and
+	// a section that doesn't decode is dropped rather than failing the open: without them, the series idle at the
+	// snapshot miss their resources until the head's collection, as before the engine kept them.
+	var records [][]shardIdleRecord
+	if withDataEnds && r.Len() > 0 {
+		if records, err = readIdleRecords(r, len(e.oooWatermarks)); err != nil {
+			fmt.Fprintf(os.Stderr, "phase=idle_records_unreadable tenant=%s error=%v\n", e.tenantID, err)
+			records = nil
+		}
+	}
 	if enabled == 1 {
 		e.oooWasEnabled.Store(true)
 	}
 	copy(e.oooWatermarks, watermarks)
 	home, t := e.home()
 	home.Lock()
-	defer home.Unlock()
 	t.blocks = blocks
 	t.oooCompactions = compactions
 	t.minOOOTime, t.maxOOOTime = minOOOTime, maxOOOTime
+	home.Unlock()
+	if records != nil {
+		e.attachIdleRecords(records)
+	}
 	return nil
 }
 

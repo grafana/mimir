@@ -110,8 +110,9 @@ func (p *pendingFreeze) build(directory string) *coldBlock {
 
 // installFreeze adds the block and drops its series from memory, with the shard locked. If any
 // of them took samples since it was prepared, the block is discarded and they all stay in
-// memory, for the next freeze: the block would miss the new samples.
-func installFreeze(state *shardState, pending *pendingFreeze, block *coldBlock, scope *freezeScope) (removed map[uint64]struct{}) {
+// memory, for the next freeze: the block would miss the new samples. A series that coverage
+// covers keeps its native resource as an idle record.
+func installFreeze(state *shardState, pending *pendingFreeze, block *coldBlock, scope *freezeScope, coverage *idleCoverage) (removed map[uint64]struct{}) {
 	if pending.keys == nil {
 		return nil
 	}
@@ -150,7 +151,7 @@ func installFreeze(state *shardState, pending *pendingFreeze, block *coldBlock, 
 			}
 			_, gone := pending.keys[entry.labels]
 			if gone {
-				t.release(entry, &builder)
+				t.releaseCovered(entry, &builder, coverage)
 				if ref := entry.series.ref; ref != 0 {
 					t.byRef.delete(ref)
 					removed[ref] = struct{}{}

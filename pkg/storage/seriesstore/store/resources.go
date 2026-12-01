@@ -306,6 +306,21 @@ func (d *resourceDictionary) release(id uint32) {
 	}
 }
 
+// hasValue reports whether id is one of the dictionary's values, or none, which a run of unknown resource has.
+func (d *resourceDictionary) hasValue(id uint32) bool {
+	id &^= resourceUnknown
+	if id == 0 {
+		return true
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if id >= d.next || int(id/resourcePageSize) >= len(*d.pages.Load()) {
+		return false
+	}
+	got, ok := d.ids[d.entry(id).hash]
+	return ok && got == id
+}
+
 func (d *resourceDictionary) value(id uint32) string {
 	if id&^resourceUnknown == 0 {
 		return ""
@@ -373,6 +388,8 @@ type resourceStats struct {
 	memoHits, memoMisses atomic.Uint64
 	// The older runs and versions evicted past maxResourceRunsPerSeries.
 	evictions atomic.Uint64
+	// The idle records that series took back, and those that expired.
+	idleTakenBack, idleExpired atomic.Uint64
 	// Called with each change over a limit, once set at the engine's open.
 	onLimited func(ResourceLimit)
 }
@@ -674,6 +691,11 @@ type shardResources struct {
 	changes map[uint64]resourceChanges
 	// The series with an identity, and the older runs of all of them.
 	series, runs int
+	// The resources of the shard's series the engine evicted for being idle, while the head's emulation still covers
+	// them, by their labels' hash; and the newest samples that the series that took theirs back carried from them, by
+	// ref, until their own reach them.
+	idle    map[uint64]*idleRecord
+	carried map[uint64]int64
 }
 
 // seriesResource is a series' current identity: its id, or 0 for none, and the start of its run.
@@ -873,6 +895,7 @@ func (m *shardResources) trim(series *Series, minTime int64) {
 
 // drop gives up series' resources, as the series leaves the engine's memory.
 func (m *shardResources) drop(series *Series) {
+	delete(m.carried, series.ref)
 	if series.resourceID == 0 {
 		return
 	}
@@ -900,6 +923,148 @@ func (m *shardResources) runsOf(series *Series, into []resourceRun) []resourceRu
 	}
 	into = append(into, m.older[series.ref]...)
 	return append(into, resourceRun{from: m.start(series), id: series.resourceID})
+}
+
+// idleRecord is a series' native resources once the engine evicted it for being idle, detached from it while the
+// head's emulation still covers the series, so that a lookup of its samples finds its resource: its runs, oldest first,
+// the last its current run, all with absolute starts; its changes, which a coalesced current run needs; and its newest
+// sample. It holds its runs' references to their identities, but isn't in the reverse index, which has the series in
+// memory only.
+type idleRecord struct {
+	runs       []resourceRun
+	changes    resourceChanges
+	hasChanges bool
+	newest     int64
+	// The series' labels' StableHash, which tells the series from another whose labels' Hash, the record's key,
+	// collides with its.
+	stableHash uint64
+}
+
+// newestOf is the series' newest sample: the later of its own and the one it carried back from its idle record.
+func (m *shardResources) newestOf(series *Series) (int64, bool) {
+	newest, ok := series.newestSample()
+	if len(m.carried) == 0 {
+		return newest, ok
+	}
+	if carried, has := m.carried[series.ref]; has && (!ok || carried > newest) {
+		return carried, true
+	}
+	return newest, ok
+}
+
+// detach takes the series' resources off it into an idle record under hash, its labels' hash, as the engine evicts it
+// while the head's emulation covers it: the runs keep their references, newest is the series' newest sample, and the
+// series leaves the reverse index. A record under hash already, of a series whose labels' hash collides, is released.
+func (m *shardResources) detach(series *Series, hash uint64, newest int64) {
+	if series.resourceID == 0 {
+		return
+	}
+	runs := m.runsOf(series, nil)
+	for _, run := range runs {
+		m.r.removeSeries(run.id, series.ref)
+	}
+	changes, hasChanges := m.changes[series.ref]
+	if carried, ok := m.carried[series.ref]; ok {
+		newest = max(newest, carried)
+		delete(m.carried, series.ref)
+	}
+	m.runs -= len(m.older[series.ref])
+	delete(m.older, series.ref)
+	delete(m.changes, series.ref)
+	series.resourceID, series.resourceStart = 0, 0
+	m.series--
+	if m.idle == nil {
+		m.idle = map[uint64]*idleRecord{}
+	}
+	if old, ok := m.idle[hash]; ok {
+		m.releaseRecord(old)
+	}
+	m.idle[hash] = &idleRecord{runs: slices.Clip(runs), changes: changes, hasChanges: hasChanges, newest: newest, stableHash: series.shardHash}
+}
+
+// releaseRecord gives up an idle record's references to its runs' identities.
+func (m *shardResources) releaseRecord(record *idleRecord) {
+	for _, run := range record.runs {
+		m.r.identities.release(run.id)
+	}
+}
+
+// takeBack gives a series just created, without a resource yet, the resources that its idle record under hash, its
+// labels' hash, kept since the engine evicted it, if its StableHash tells the record is the series': the runs become
+// the series' again with their references, the record's newest sample is carried until the series' own reaches it, and
+// the record goes.
+func (m *shardResources) takeBack(series *Series, hash uint64, oooWindowMs int64) {
+	record, ok := m.idle[hash]
+	if !ok || record.stableHash != series.shardHash || series.resourceID != 0 {
+		return
+	}
+	delete(m.idle, hash)
+	for _, run := range record.runs {
+		m.r.addSeries(run.id, series.ref)
+	}
+	last := record.runs[len(record.runs)-1]
+	series.resourceID, series.resourceStart = last.id, m.offset(last.from, oooWindowMs)
+	m.series++
+	if older := record.runs[:len(record.runs)-1]; len(older) > 0 {
+		m.older[series.ref] = slices.Clip(older)
+		m.runs += len(older)
+	}
+	if record.hasChanges {
+		m.changes[series.ref] = record.changes
+	}
+	if m.carried == nil {
+		m.carried = map[uint64]int64{}
+	}
+	m.carried[series.ref] = record.newest
+	m.r.stats.idleTakenBack.Add(1)
+}
+
+// trimRecord drops the idle record's older runs that end at or before minTime, as trim does a series'.
+func (m *shardResources) trimRecord(record *idleRecord, minTime int64) {
+	keep := 0
+	for keep+1 < len(record.runs) && record.runs[keep+1].from <= minTime {
+		m.r.identities.release(record.runs[keep].id)
+		keep++
+	}
+	if keep > 0 {
+		record.runs = slices.Clone(record.runs[keep:])
+	}
+}
+
+// lowerBase moves the shard's base down to base, or sets it if it isn't set, shifting the series' current run starts by
+// the difference so that they start where they did: trimResourcesLocked's rebase, downwards. A start the shift takes
+// past the offsets' range clamps to it, counted as offset counts its clamps.
+func (m *shardResources) lowerBase(t *tenant, base int64) {
+	if !m.baseSet {
+		m.base, m.baseSet = base, true
+		return
+	}
+	if base >= m.base {
+		return
+	}
+	delta := m.base - base
+	t.series.forEach(func(entry *seriesEntry) {
+		if series := &entry.series; series.resourceID != 0 {
+			start := int64(series.resourceStart) + delta
+			if start > math.MaxUint32 {
+				start = math.MaxUint32
+				m.r.stats.clamped.Add(1)
+			}
+			series.resourceStart = uint32(start)
+		}
+	})
+	m.base = base
+}
+
+// knownRuns reports whether every identity the runs have is a value of the identities' dictionary, or none, as a
+// restored snapshot's check accepts them.
+func (r *resources) knownRuns(runs []resourceRun) bool {
+	for _, run := range runs {
+		if !r.identities.hasValue(run.id) {
+			return false
+		}
+	}
+	return true
 }
 
 // resourceObservation is a batch's resource: its identity and description ids, which the memo holds a reference to,
@@ -1060,7 +1225,8 @@ func (e *Engine) observeResourceLocked(t *tenant, series *Series, o *resourceObs
 
 // trimResourcesLocked drops the older runs of the shard's series that end by minTime, and rebases the shard's run
 // starts onto minTime once the head's max time nears the end of the offsets' range, for a caller holding the shard's
-// lock.
+// lock. Its idle records whose series' newest sample is before minTime expire, as the head's collection would drop the
+// series, and the others are trimmed as series are; the carried newest samples that the series' own reached go.
 func (e *Engine) trimResourcesLocked(t *tenant, minTime, maxTime int64) {
 	m := t.nativeResources
 	if m == nil {
@@ -1069,6 +1235,25 @@ func (e *Engine) trimResourcesLocked(t *tenant, minTime, maxTime int64) {
 	for ref := range m.older {
 		if entry, ok := e.lookupLocked(t, ref); ok {
 			m.trim(&entry.series, minTime)
+		}
+	}
+	for hash, record := range m.idle {
+		if record.newest < minTime {
+			m.releaseRecord(record)
+			delete(m.idle, hash)
+			m.r.stats.idleExpired.Add(1)
+			continue
+		}
+		m.trimRecord(record, minTime)
+	}
+	for ref, carried := range m.carried {
+		entry, ok := e.lookupLocked(t, ref)
+		if !ok {
+			delete(m.carried, ref)
+			continue
+		}
+		if newest, has := entry.series.newestSample(); has && newest >= carried {
+			delete(m.carried, ref)
 		}
 	}
 	if !m.baseSet || maxTime-m.base < metadataRebaseAfter {
@@ -1081,6 +1266,14 @@ func (e *Engine) trimResourcesLocked(t *tenant, minTime, maxTime int64) {
 			if series := &entries[index].series; series.resourceID != 0 {
 				series.resourceStart = uint32(max(0, m.base+int64(series.resourceStart)-base))
 			}
+		}
+	}
+	// A record's runs are absolute, but its current run becomes an offset from the base when its series takes it back:
+	// it starts at the base at the earliest, as a series' current run does. Its older runs end after minTime, as the
+	// trim above left them, so they start before the clamped one.
+	for _, record := range m.idle {
+		if last := &record.runs[len(record.runs)-1]; last.from < base {
+			last.from = base
 		}
 	}
 	m.base = base
@@ -1097,7 +1290,11 @@ func (e *Engine) SetResourceLimits(limits ResourceLimits) {
 // identity runs with their identities' versions, for a caller holding its shard's lock.
 func (e *Engine) resourceVersionsLocked(m *shardResources, series *Series, mint, maxt int64, into []ResourceVersion) []ResourceVersion {
 	var buf [8]resourceRun
-	runs := m.runsOf(series, buf[:0])
+	return e.resourceVersionsOfRuns(m.runsOf(series, buf[:0]), mint, maxt, into)
+}
+
+// resourceVersionsOfRuns is resourceVersionsLocked of runs, a series' or an idle record's.
+func (e *Engine) resourceVersionsOfRuns(runs []resourceRun, mint, maxt int64, into []ResourceVersion) []ResourceVersion {
 	r := e.resources
 	r.state.mu.Lock()
 	defer r.state.mu.Unlock()
@@ -1175,7 +1372,11 @@ type encodedVersion struct {
 // from being reclaimed while the lock is held. scratch is the copies' room, reused between series.
 func (e *Engine) resourceVersionsMemoized(m *shardResources, series *Series, mint, maxt int64, into []ResourceVersion, memo lookupAttributesMemo, scratch *[]encodedVersion) []ResourceVersion {
 	var buf [8]resourceRun
-	runs := m.runsOf(series, buf[:0])
+	return e.resourceVersionsMemoizedOfRuns(m.runsOf(series, buf[:0]), mint, maxt, into, memo, scratch)
+}
+
+// resourceVersionsMemoizedOfRuns is resourceVersionsMemoized of runs, a series' or an idle record's.
+func (e *Engine) resourceVersionsMemoizedOfRuns(runs []resourceRun, mint, maxt int64, into []ResourceVersion, memo lookupAttributesMemo, scratch *[]encodedVersion) []ResourceVersion {
 	r := e.resources
 	copied := (*scratch)[:0]
 	r.state.mu.Lock()
@@ -1231,7 +1432,11 @@ func (e *Engine) resourceVersionsMemoized(m *shardResources, series *Series, min
 // series' runs and the identities' versions keep the values from being reclaimed while the lock is held.
 func (e *Engine) resourceVersionsByReference(m *shardResources, series *Series, mint, maxt int64, into []ResourceVersion) []ResourceVersion {
 	var buf [8]resourceRun
-	runs := m.runsOf(series, buf[:0])
+	return e.resourceVersionsByReferenceOfRuns(m.runsOf(series, buf[:0]), mint, maxt, into)
+}
+
+// resourceVersionsByReferenceOfRuns is resourceVersionsByReference of runs, a series' or an idle record's.
+func (e *Engine) resourceVersionsByReferenceOfRuns(runs []resourceRun, mint, maxt int64, into []ResourceVersion) []ResourceVersion {
 	r := e.resources
 	r.state.mu.Lock()
 	defer r.state.mu.Unlock()
@@ -1346,6 +1551,8 @@ func (e *Engine) ResourceStats() ResourceStats {
 		MemoHits:                 r.stats.memoHits.Load(),
 		MemoMisses:               r.stats.memoMisses.Load(),
 		Evictions:                r.stats.evictions.Load(),
+		IdleTakenBack:            r.stats.idleTakenBack.Load(),
+		IdleExpired:              r.stats.idleExpired.Load(),
 	}
 	r.state.mu.Lock()
 	for _, versions := range r.state.versions {
@@ -1357,6 +1564,7 @@ func (e *Engine) ResourceStats() ResourceStats {
 		if t := e.tenant(index); t != nil && t.nativeResources != nil {
 			stats.Series += int64(t.nativeResources.series)
 			stats.Runs += int64(t.nativeResources.series + t.nativeResources.runs)
+			stats.IdleRecords += int64(len(t.nativeResources.idle))
 		}
 		state.RUnlock()
 	}

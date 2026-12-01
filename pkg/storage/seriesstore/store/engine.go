@@ -896,6 +896,9 @@ func (e *Engine) headGC() {
 	home, t := e.home()
 	home.RLock()
 	blocks := t.blocks
+	// The series the collection takes while the head's emulation still covers them keep their resources. It's the head's
+	// min valid time, as forEachIdleEvictedIn reads it, not its min time, which appends can lower.
+	coverage := idleCoverageOf(blocks, t.headMin)
 	home.RUnlock()
 	actualMint, minOOOTime := int64(math.MaxInt64), int64(math.MaxInt64)
 	deleted := map[tsdbchunks.HeadSeriesRef]promlabels.Labels{}
@@ -959,7 +962,7 @@ func (e *Engine) headGC() {
 			}
 			entry.series.inHead = false
 		}
-		e.freezeLeaving(shard, t, leaving, deleted, &builder)
+		e.freezeLeaving(shard, t, leaving, deleted, &builder, coverage)
 		e.trimMetadataLocked(t, mint, headMaxt)
 		e.trimResourcesLocked(t, mint, headMaxt)
 		shard.Unlock()
@@ -1057,7 +1060,10 @@ var headGCShardHook func(shard int)
 // freezeLeaving moves the tenant's series leaving to a cold block, with the shard locked, and
 // records the ones that left in deleted. The shard is unlocked while the block is written, so
 // queries and appends don't wait on it; the compaction lock keeps other freezes out.
-func (e *Engine) freezeLeaving(shard *shardState, t *tenant, leaving map[uint64]labels.Labels, deleted map[tsdbchunks.HeadSeriesRef]promlabels.Labels, builder *promlabels.ScratchBuilder) {
+//
+// A leaving series that coverage covers keeps its native resource as an idle record, while the head's emulation reads
+// its samples; a nil coverage covers nothing.
+func (e *Engine) freezeLeaving(shard *shardState, t *tenant, leaving map[uint64]labels.Labels, deleted map[tsdbchunks.HeadSeriesRef]promlabels.Labels, builder *promlabels.ScratchBuilder, coverage *idleCoverage) {
 	if len(leaving) == 0 {
 		return
 	}
@@ -1078,7 +1084,7 @@ func (e *Engine) freezeLeaving(shard *shardState, t *tenant, leaving map[uint64]
 	}
 	shard.Lock()
 	shard.as(phaseFreeze)
-	removed := installFreeze(shard, pending, block, scope)
+	removed := installFreeze(shard, pending, block, scope, coverage)
 	for ref, stored := range leaving {
 		if _, gone := removed[ref]; gone {
 			deleted[tsdbchunks.HeadSeriesRef(ref)] = toPromLabels(stored, builder)
@@ -1170,6 +1176,15 @@ func (e *Engine) compactSelectedLocked(refs []storage.SeriesRef, idle bool) erro
 			return ok && inOrderIn(series, blockMin, blockMax-1, minTime)
 		})
 	}
+	// Idle series keep their resources while the head's emulation covers them, as the idle blocks just written do; the
+	// early compactions of selected series release theirs, as Prometheus's head drops those series.
+	var coverage *idleCoverage
+	if idle {
+		home, ht := e.home()
+		home.RLock()
+		coverage = idleCoverageOf(ht.blocks, ht.headMin)
+		home.RUnlock()
+	}
 	deleted := map[tsdbchunks.HeadSeriesRef]promlabels.Labels{}
 	var builder promlabels.ScratchBuilder
 	for index, shard := range e.store.shards {
@@ -1252,7 +1267,7 @@ func (e *Engine) compactSelectedLocked(refs []storage.SeriesRef, idle bool) erro
 				}
 			})
 		}
-		e.freezeLeaving(shard, t, leaving, deleted, &builder)
+		e.freezeLeaving(shard, t, leaving, deleted, &builder, coverage)
 		shard.Unlock()
 	}
 	if len(deleted) > 0 {

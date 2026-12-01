@@ -193,7 +193,23 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 		memo = lookupAttributesMemo{}
 		nativeResourcesPaths.memo.Add(1)
 	}
-	e.perShard(phaseNativeResources, func(_ int, t *tenant, _ *chunks.DiskMapper, _ *coldState) {
+	// The series the engine evicted for being idle answer from their idle records while the head's emulation covers
+	// them: by the record, which an eviction installs with the series' cold block, and the head's min valid time, read
+	// once so that every shard's walk decides alike. They're found among the shard's cold series, in the shard's same
+	// read-locked section as its series in memory, so that none leaves or comes back between the two walks.
+	headMin := int64(math.MinInt64)
+	if home, ht := e.home(); ht != nil {
+		home.RLock()
+		headMin = ht.headMin
+		home.RUnlock()
+	}
+	idleMatchers := splitShardMatchers(compiled)
+	// A series evicted twice is in two cold blocks.
+	seenIdle := map[uint64]struct{}{}
+	if nativeResourcesLookupHook != nil {
+		nativeResourcesLookupHook()
+	}
+	e.perShard(phaseNativeResources, func(_ int, t *tenant, _ *chunks.DiskMapper, cold *coldState) {
 		if err != nil {
 			return
 		}
@@ -223,7 +239,7 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 					versions = e.resourceVersionsLocked(t.nativeResources, &entry.series, mint, maxt, nil)
 				}
 				if len(versions) > 0 {
-					newest, ok := entry.series.newestSample()
+					newest, ok := t.nativeResources.newestOf(&entry.series)
 					if !ok {
 						newest = math.MinInt64
 					}
@@ -244,9 +260,69 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 				return
 			}
 		}
+		m := t.nativeResources
+		if len(m.idle) == 0 || cold == nil {
+			return
+		}
+		for _, split := range idleMatchers {
+			// Any with samples since the head's min time, as the head's emulation reads them: its versions decide, as a series'
+			// in memory do, whatever its samples' times.
+			coldView(cold.blocks).matchingIndexed(e.tenantID, split.labels, headMin, math.MaxInt64, func(table *coldTenantIndex, index int, series *coldSeries) {
+				if err != nil {
+					return
+				}
+				hash := series.block.labelsHash(table, index)
+				record, ok := m.idle[hash]
+				if !ok || record.newest < headMin {
+					return
+				}
+				stable := series.block.shardHash(table, index)
+				if stable != record.stableHash || !inQueryShard(stable, split.shards) {
+					return
+				}
+				if _, ok := seenIdle[hash]; ok {
+					return
+				}
+				// One that came back is answered as the series in memory it is again.
+				if t.series.hasHash(series.Get(metricNameLabel), hash) {
+					return
+				}
+				seenIdle[hash] = struct{}{}
+				if maxSeries > 0 && len(seen)+len(seenIdle) > maxSeries {
+					err = ErrLookupTooManySeries
+					return
+				}
+				var versions []ResourceVersion
+				switch {
+				case opts.ByReference:
+					versions = e.resourceVersionsByReferenceOfRuns(record.runs, mint, maxt, nil)
+				case memo != nil:
+					versions = e.resourceVersionsMemoizedOfRuns(record.runs, mint, maxt, nil, memo, &scratch)
+				default:
+					versions = e.resourceVersionsOfRuns(record.runs, mint, maxt, nil)
+				}
+				if len(versions) == 0 {
+					return
+				}
+				s := selected{versions: versions, newest: record.newest}
+				// The labels are copied out of the block, which a compaction may unmap once the shard is unlocked.
+				if opts.ByReference {
+					s.hash = stable
+					if opts.HashWithoutName {
+						s.hashWithoutName = labels.StableHash(withoutMetricName{series.labels()})
+					}
+				} else {
+					s.labels = series.labels()
+				}
+				all = append(all, s)
+			})
+			if err != nil {
+				return
+			}
+		}
 	})
 	if err != nil {
-		return nil, false, len(seen), err
+		return nil, false, len(seen) + len(seenIdle), err
 	}
 	if usesSet {
 		e.shadowCheckSets(ctx, unsharded, compiled)
@@ -272,7 +348,34 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 		}
 		out = append(out, series)
 	}
-	return out, limited, len(seen), nil
+	return out, limited, len(seen) + len(seenIdle), nil
+}
+
+// nativeResourcesLookupHook runs once a lookup by series read the head's min valid time, before it walks the shards, for
+// tests.
+var nativeResourcesLookupHook func()
+
+// shardSplitMatchers is a matcher set's label matchers and its query shard matchers apart: cold series are matched by
+// their labels, and put in a query shard by the hash their block keeps, as selectRaw does, rather than by hashing their
+// labels again.
+type shardSplitMatchers struct {
+	labels, shards []compiledMatcher
+}
+
+func splitShardMatchers(sets [][]compiledMatcher) []shardSplitMatchers {
+	out := make([]shardSplitMatchers, 0, len(sets))
+	for _, set := range sets {
+		var split shardSplitMatchers
+		for _, matcher := range set {
+			if matcher.kind == kindShard {
+				split.shards = append(split.shards, matcher)
+			} else {
+				split.labels = append(split.labels, matcher)
+			}
+		}
+		out = append(out, split)
+	}
+	return out
 }
 
 // resourceObservedAt records that a series' resource was first observed at timestamp.
@@ -297,4 +400,8 @@ type ResourceStats struct {
 	// The ranges coalesced over each limit, the values the limits refused, the runs whose start clamped to their
 	// shard's base, the batches' memo lookups, and the runs and versions evicted past the cap on them.
 	CoalescedIdentityChanges, CoalescedVersions, Refused, Clamped, MemoHits, MemoMisses, Evictions uint64
+	// The idle records, the resources of series the engine evicted for being idle that the head's emulation still
+	// covers; and the ones their series took back, and the ones that expired.
+	IdleRecords                int64
+	IdleTakenBack, IdleExpired uint64
 }

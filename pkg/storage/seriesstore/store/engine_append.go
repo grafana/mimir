@@ -234,6 +234,11 @@ func (e *Engine) create(lset promlabels.Labels, hash uint64, scratch *[][2]strin
 	if e.opts.SecondaryHashFunction != nil {
 		entry.series.ownedHash = e.opts.SecondaryHashFunction(lset)
 	}
+	// A series the engine evicted for being idle, back while the head's emulation still covers it, takes its resources
+	// back from its idle record, so that its versions go on from before it left.
+	if m := t.nativeResources; m != nil && len(m.idle) > 0 {
+		m.takeBack(&entry.series, hash, e.oooWindow.Load())
+	}
 	groupID := t.series.names[lset.Get(metricNameLabel)]
 	t.byRef.set(ref, refLocation{groupID, int32(len(t.series.groups[groupID].entries) - 1)})
 	return ref, true
