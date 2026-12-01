@@ -44,6 +44,7 @@ type tenantEngine interface {
 
 	// Flush moves in-order samples through upTo (inclusive, in milliseconds) and all
 	// out-of-order samples out of memory, along with series that have nothing newer.
+	// Samples ingested meanwhile in the range being moved are ingested as out-of-order or rejected as too old.
 	Flush(ctx context.Context, upTo int64) error
 
 	// Evict persists selected series before removing them from the head.

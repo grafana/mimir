@@ -370,16 +370,14 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 			// We want to compact the entire TSDB head.
 			//
 			// However, when a partition switches from INACTIVE back to ACTIVE while the ingester
-			// is compacting idle TSDBs, consumption from Kafka can be paused (effectively fail
-			// and the gets retried). This happens if incoming samples have timestamps that overlap
-			// with the forced compaction interval.
+			// is compacting idle TSDBs, consumption from Kafka would be paused (effectively fail
+			// and then get retried) if all writes were rejected, as they are when compacting up to
+			// math.MaxInt64.
 			//
-			// To reduce the likelihood of this, we force compaction only up to the maximum sample
-			// timestamp currently in the TSDB head, instead of using a higher value (for example,
-			// math.MaxInt64). This still compacts all samples in the head, but in practice the
-			// maximum compacted timestamp is roughly HeadCompactionIdleTimeout old (1h by default).
-			// As a result, it’s unlikely that Kafka consumption will be paused, since newly
-			// ingested samples are expected to be much newer.
+			// To avoid this, we force compaction only up to the maximum sample timestamp currently
+			// in the TSDB head, which still compacts all samples in the head. While the compaction
+			// is in progress, samples up to this timestamp (in practice roughly HeadCompactionIdleTimeout
+			// old, 1h by default) are appended as out-of-order or rejected as too old.
 			bounds := userDB.Head().TimeBounds()
 			userMaxTime := max(bounds.MaxTime, bounds.MaxOOOTime)
 			if userMaxTime > math.MinInt64 {

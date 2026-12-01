@@ -30,6 +30,9 @@ type prometheusEngine struct {
 	db            *tsdb.DB
 	blockDuration int64
 
+	// flushMtx is read-locked by Ingest and write-locked by Flush to pick each range while no append is in flight.
+	flushMtx sync.RWMutex
+
 	blockMinRetention  time.Duration
 	blockDeletionReady atomic.Bool
 
@@ -148,6 +151,9 @@ func (e *prometheusEngine) ExemplarQuerier(ctx context.Context) (storage.Exempla
 }
 
 func (e *prometheusEngine) Ingest(ctx *ingestContext, timeseries []mimirpb.PreallocTimeseries) error {
+	e.flushMtx.RLock()
+	defer e.flushMtx.RUnlock()
+
 	i, userID, startAppend, stats := ctx.i, ctx.userID, ctx.startAppend, ctx.stats
 	spanlog := spanlogger.FromContext(ctx, i.logger)
 	app := e.db.AppenderV2(ctx).(extendedAppender)
@@ -211,12 +217,13 @@ func (e *prometheusEngine) Compact(ctx context.Context) error {
 func (e *prometheusEngine) Flush(ctx context.Context, upTo int64) error {
 	h := e.db.Head()
 	for {
-		blockMinTime, blockMaxTime, isValid, isLast := nextForcedHeadCompactionRange(e.blockDuration, h.MinTime(), h.MaxTime(), upTo)
+		blockMinTime, blockMaxTime, isValid, isLast, restoreMinValidTime := e.nextFlushRange(upTo)
 		if !isValid {
 			break
 		}
 
 		if err := e.db.CompactHead(tsdb.NewRangeHead(h, blockMinTime, blockMaxTime)); err != nil {
+			restoreMinValidTime()
 			return err
 		}
 
@@ -227,6 +234,35 @@ func (e *prometheusEngine) Flush(ctx context.Context, upTo int64) error {
 	}
 
 	return e.db.CompactOOOHead(ctx)
+}
+
+// nextFlushRange returns the next head range to flush, like nextForcedHeadCompactionRange. It waits for in-flight
+// appends and raises the head min valid time above the range, so that samples in the range are no longer appended
+// to the in-order head, but to the out-of-order head, or rejected as too old. If the range is not compacted, the
+// returned function must be called to lower the head min valid time back.
+func (e *prometheusEngine) nextFlushRange(upTo int64) (minTime, maxTime int64, isValid, isLast bool, restoreMinValidTime func()) {
+	e.flushMtx.Lock()
+	defer e.flushMtx.Unlock()
+
+	h := e.db.Head()
+	minTime, maxTime, isValid, isLast = nextForcedHeadCompactionRange(e.blockDuration, h.MinTime(), h.MaxTime(), upTo)
+	if !isValid {
+		return minTime, maxTime, isValid, isLast, func() {}
+	}
+
+	// The appendable min valid time never decreases before the head is truncated, so it can be restored instead of the head one.
+	prevMinValidTime, _ := h.AppendableMinValidTime()
+	if prevMinValidTime > maxTime {
+		return minTime, maxTime, isValid, isLast, func() {}
+	}
+
+	h.SetMinValidTime(maxTime + 1)
+	return minTime, maxTime, isValid, isLast, func() {
+		// Compacting the range may fail after the head has been truncated.
+		if h.MinTime() <= maxTime {
+			h.SetMinValidTime(prevMinValidTime)
+		}
+	}
 }
 
 func (e *prometheusEngine) Evict(ctx context.Context, refs []storage.SeriesRef) error {
