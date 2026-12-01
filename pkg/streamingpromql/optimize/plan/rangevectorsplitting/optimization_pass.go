@@ -63,8 +63,11 @@ func (o *OptimizationPass) Apply(ctx context.Context, plan *planning.QueryPlan, 
 	// only guaranteed from V21 onwards.
 	enableSubquerySplitting := o.enableSubquerySplitting && maximumSupportedQueryPlanVersion >= planning.QueryPlanV21
 
+	// This must match the condition under which the start timestamps optimization pass marks selectors.
+	startTimestampsEnabled := plan.Parameters.StartTimestampsEnabled(maximumSupportedQueryPlanVersion)
+
 	var err error
-	plan.Root, err = o.wrapSplitRangeVectorFunctions(ctx, plan.Root, plan.Parameters.TimeRange, enableSubquerySplitting)
+	plan.Root, err = o.wrapSplitRangeVectorFunctions(ctx, plan.Root, plan.Parameters.TimeRange, enableSubquerySplitting, startTimestampsEnabled)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +75,7 @@ func (o *OptimizationPass) Apply(ctx context.Context, plan *planning.QueryPlan, 
 	return plan, nil
 }
 
-func (o *OptimizationPass) wrapSplitRangeVectorFunctions(ctx context.Context, n planning.Node, timeRange types.QueryTimeRange, enableSubquerySplitting bool) (planning.Node, error) {
+func (o *OptimizationPass) wrapSplitRangeVectorFunctions(ctx context.Context, n planning.Node, timeRange types.QueryTimeRange, enableSubquerySplitting, startTimestampsEnabled bool) (planning.Node, error) {
 	logger := spanlogger.FromContext(ctx, o.logger)
 
 	// Skip processing children of subqueries - range vectors inside subqueries
@@ -83,7 +86,7 @@ func (o *OptimizationPass) wrapSplitRangeVectorFunctions(ctx context.Context, n 
 
 	if functionCall, isFunctionCall := n.(*core.FunctionCall); isFunctionCall {
 		o.functionNodesInspected.Inc()
-		wrappedNode, notAppliedReason, err := o.trySplitFunction(functionCall, timeRange, enableSubquerySplitting)
+		wrappedNode, notAppliedReason, err := o.trySplitFunction(functionCall, timeRange, enableSubquerySplitting, startTimestampsEnabled)
 		if err != nil {
 			o.functionNodesUnsplit.WithLabelValues("error").Inc()
 			return nil, err
@@ -100,7 +103,7 @@ func (o *OptimizationPass) wrapSplitRangeVectorFunctions(ctx context.Context, n 
 
 	for i := range n.ChildCount() {
 		child := n.Child(i)
-		newChild, err := o.wrapSplitRangeVectorFunctions(ctx, child, timeRange, enableSubquerySplitting)
+		newChild, err := o.wrapSplitRangeVectorFunctions(ctx, child, timeRange, enableSubquerySplitting, startTimestampsEnabled)
 		if err != nil {
 			return nil, err
 		}
@@ -116,13 +119,14 @@ func (o *OptimizationPass) wrapSplitRangeVectorFunctions(ctx context.Context, n 
 
 // trySplitFunction decides whether a function call is eligible to be wrapped with query splitting for intermediate
 // result caching, based on structural properties known at planning time (the query is instant, the function is
-// supported, the inner node is splittable, and the range is longer than the split interval).
+// supported, the inner node is splittable, the range is longer than the split interval, and the function doesn't
+// need start timestamps).
 //
 // The concrete split ranges - including out-of-order-window-based cacheability - are NOT computed here. They are
 // computed at materialize time (see Materializer.computeRanges), because they depend on the querier's current time and
 // the tenant's out-of-order window, as well as the exact time range being evaluated (which can vary if splitting
 // and caching applies).
-func (o *OptimizationPass) trySplitFunction(functionCall *core.FunctionCall, timeRange types.QueryTimeRange, enableSubquerySplitting bool) (planning.Node, string, error) {
+func (o *OptimizationPass) trySplitFunction(functionCall *core.FunctionCall, timeRange types.QueryTimeRange, enableSubquerySplitting, startTimestampsEnabled bool) (planning.Node, string, error) {
 	// For now, only support instant queries (range queries are more complex)
 	if !timeRange.IsInstant {
 		return nil, "range_query", nil
@@ -168,6 +172,13 @@ func (o *OptimizationPass) trySplitFunction(functionCall *core.FunctionCall, tim
 
 	if inner.GetRangeParams().Range.Milliseconds() <= o.splitInterval.Milliseconds() {
 		return nil, "too_short_interval", nil
+	}
+
+	// The start timestamps optimization pass marks the selector to collect start timestamps, but split rate and
+	// increase combine RateIntermediate values, which don't carry start timestamps yet. Subqueries are unaffected:
+	// their output has no start timestamps.
+	if _, isMatrixSelector := inner.(*core.MatrixSelector); isMatrixSelector && startTimestampsEnabled && core.ReadsStartTimestamps(functionCall.GetFunction()) {
+		return nil, "start_timestamps", nil
 	}
 
 	n := &SplitFunctionCall{

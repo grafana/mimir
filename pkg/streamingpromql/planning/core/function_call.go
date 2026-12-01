@@ -151,3 +151,16 @@ func (f *FunctionCall) ExpressionPosition() (posrange.PositionRange, error) {
 func (f *FunctionCall) MinimumRequiredPlanVersion(types.QueryTimeRange) (planning.QueryPlanVersion, error) {
 	return planning.QueryPlanVersionZero, nil
 }
+
+// ReadsStartTimestamps returns true if f reads the sample start timestamps of a range vector selector passed
+// directly to it, when the query uses start timestamps.
+//
+// These are the functions for which the Prometheus engine collects start timestamps.
+func ReadsStartTimestamps(f functions.Function) bool {
+	switch f {
+	case functions.FUNCTION_RATE, functions.FUNCTION_INCREASE, functions.FUNCTION_IRATE, functions.FUNCTION_RESETS:
+		return true
+	default:
+		return false
+	}
+}

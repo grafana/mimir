@@ -129,13 +129,30 @@ type QueryParameters struct {
 	TimeRange                types.QueryTimeRange
 	EnableDelayedNameRemoval bool
 	LookbackDelta            time.Duration
-	// NOTE: UseStartTimestamps is not yet used by the streaming engine.
+	// UseStartTimestamps is the query's override of whether PromQL functions use sample start timestamps,
+	// or nil if the query has none. MQE uses it to decide which selectors collect start timestamps, but its
+	// functions don't read them yet.
 	UseStartTimestamps *bool
 	Explain            []types.ExplainValue
 
 	// CacheDisabled reflects the request's Cache-Control: no-store option, carried in the plan so the
 	// querier's splitting/caching passes can honour it.
 	CacheDisabled bool
+}
+
+// StartTimestampsRequested returns true if the query asked for PromQL functions to use sample start timestamps.
+//
+// MQE has no engine-wide default for this setting yet, so a query without an override doesn't use start timestamps.
+func (p *QueryParameters) StartTimestampsRequested() bool {
+	return p != nil && p.UseStartTimestamps != nil && *p.UseStartTimestamps
+}
+
+// StartTimestampsEnabled returns true if the query asked for sample start timestamps and every querier
+// supports a plan that asks selectors to collect them.
+//
+// Optimization passes that change a plan because of start timestamps use it, so that they all agree.
+func (p *QueryParameters) StartTimestampsEnabled(maximumSupportedQueryPlanVersion QueryPlanVersion) bool {
+	return p.StartTimestampsRequested() && maximumSupportedQueryPlanVersion >= QueryPlanV22
 }
 
 // Node represents a node in the query plan graph.

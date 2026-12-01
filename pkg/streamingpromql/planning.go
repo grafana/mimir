@@ -133,6 +133,10 @@ func NewQueryPlanner(opts EngineOpts, versionProvider QueryPlanVersionProvider) 
 	// This optimization pass must be registered before common subexpression elimination, if that is enabled.
 	planner.RegisterQueryPlanOptimizationPass(plan.NewSkipHistogramDecodingOptimizationPass())
 
+	// This optimization pass must be registered after range vector splitting, which leaves the functions it marks
+	// unsplit, and before common subexpression elimination, if that is enabled, which merges its hint.
+	planner.RegisterQueryPlanOptimizationPass(plan.NewStartTimestampsOptimizationPass(opts.CommonOpts.Reg))
+
 	if opts.EnableSubsetSelectorElimination && !opts.EnableCommonSubexpressionElimination {
 		return nil, errors.New("cannot enable subset selector elimination without common subexpression elimination")
 	}
@@ -315,10 +319,9 @@ func (p *QueryPlanner) NewQueryPlan(ctx context.Context, qs string, timeRange ty
 		OriginalExpression:       qs,
 		EnableDelayedNameRemoval: enableDelayedNameRemoval,
 		LookbackDelta:            lookbackDelta,
-		// NOTE: UseStartTimestamps is not yet used by the streaming engine.
-		UseStartTimestamps: useStartTimestamps,
-		CacheDisabled:      requestoptions.OptionsFromContext(ctx).CacheDisabled,
-		Explain:            explain,
+		UseStartTimestamps:       useStartTimestamps,
+		CacheDisabled:            requestoptions.OptionsFromContext(ctx).CacheDisabled,
+		Explain:                  explain,
 	}
 
 	expr, err := p.ParseAndApplyASTOptimizationPasses(ctx, params, observer)
