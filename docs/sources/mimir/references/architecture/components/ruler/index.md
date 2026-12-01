@@ -198,6 +198,8 @@ Local storage is a read-only backend that doesn't support the creation and delet
 When all rulers have the same rule files, local storage supports ruler sharding.
 To facilitate sharding in Kubernetes, mount a [Kubernetes ConfigMap](https://kubernetes.io/docs/concepts/configuration/configmap/) into every ruler pod.
 
+When deploying with Jsonnet, the Jsonnet can deploy that ConfigMap for you: set `ruler_storage_backend` to `local` and `ruler_rules` to a map of tenant IDs to namespaces to rule groups, and the Jsonnet deploys a `ruler-rules` ConfigMap and mounts it into every ruler pod. The ruler picks up rule changes from the mounted files on its next sync, without a restart.
+
 The following example shows a local storage definition:
 
 ```

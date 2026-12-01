@@ -1,5 +1,32 @@
 {
+  local configMap = $.core.v1.configMap,
   local container = $.core.v1.container,
+  local volume = $.core.v1.volume,
+  local volumeMount = $.core.v1.volumeMount,
+
+  local hasRulerRules = std.length($._config.ruler_rules) > 0,
+  local rulerRulesEnabled = hasRulerRules && $._config.ruler_storage_backend == 'local',
+
+  local ruleFileContent(rules) =
+    if std.isString(rules) then rules
+    else $.util.manifestYaml(rules),
+
+  ruler_rule_files:: [
+    {
+      key: tenant + '.' + namespace,
+      path: tenant + '/' + namespace,
+      content: ruleFileContent($._config.ruler_rules[tenant][namespace]),
+    }
+    for tenant in std.objectFields($._config.ruler_rules)
+    for namespace in std.objectFields($._config.ruler_rules[tenant])
+  ],
+
+  assert std.length([f.key for f in $.ruler_rule_files]) == std.length(std.set([f.key for f in $.ruler_rule_files])) : 'ruler_rules must not map two rule files to the same ConfigMap key',
+
+  ruler_rules_config_map:
+    if !rulerRulesEnabled then {} else
+      configMap.new('ruler-rules') +
+      configMap.withData({ [f.key]: f.content for f in $.ruler_rule_files }),
 
   ruler_args::
     $._config.commonConfig +
@@ -38,11 +65,12 @@
 
       // Increased from 2s to 10s in order to accommodate writing large rule results ot he ingester.
       'distributor.remote-timeout': '10s',
-    } + if $._config.ingest_storage_enabled then {
-      // Set the max buffered bytes in the Kafka client used by the ruler based on the expected max rule evaluation response size,
-      // clamping it between 1 GB (default) and 4 GB.
-      'ingest-storage.kafka.producer-max-buffered-bytes': std.clamp(10 * $._config.ruler_remote_evaluation_max_query_response_size_bytes, 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024),
-    } else {},
+    } + (if $._config.ingest_storage_enabled then {
+           // Set the max buffered bytes in the Kafka client used by the ruler based on the expected max rule evaluation response size,
+           // clamping it between 1 GB (default) and 4 GB.
+           'ingest-storage.kafka.producer-max-buffered-bytes': std.clamp(10 * $._config.ruler_remote_evaluation_max_query_response_size_bytes, 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024),
+         } else {}) +
+    (if hasRulerRules && $._config.ruler_storage_backend != 'local' then error "ruler_rules requires ruler_storage_backend to be 'local'" else {}),
 
   ruler_env_map:: {},
 
@@ -56,6 +84,7 @@
     container.withPorts($.util.defaultPorts) +
     container.withArgsMixin($.util.mapToFlags(args)) +
     (if std.length(envVarMap) > 0 then container.withEnvMap(std.prune(envVarMap)) else {}) +
+    (if rulerRulesEnabled then container.withVolumeMountsMixin([volumeMount.new('ruler-rules', $._config.ruler_local_directory)]) else {}) +
     $.util.resourcesRequests('1', '6Gi') +
     $.util.resourcesLimits('16', '16Gi') +
     $.util.readinessProbe +
@@ -80,7 +109,8 @@
     deployment.mixin.spec.template.spec.withTerminationGracePeriodSeconds($.ruler_termination_grace_period_seconds) +
     $.newMimirSpreadTopology(name, $._config.ruler_querier_topology_spread_max_skew) +
     $.mimirVolumeMounts +
-    $.mimirActivityTrackerMount,
+    $.mimirActivityTrackerMount +
+    (if rulerRulesEnabled then deployment.mixin.spec.template.spec.withVolumesMixin([volume.fromConfigMap('ruler-rules', 'ruler-rules', [{ key: f.key, path: f.path } for f in $.ruler_rule_files])]) else {}),
 
   ruler_deployment: if !$._config.ruler_enabled then null else
     $.newRulerDeployment('ruler', $.ruler_container, $.ruler_node_affinity_matchers),

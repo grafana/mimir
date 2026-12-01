@@ -111,3 +111,49 @@ func TestClient_LoadRuleGroups(t *testing.T) {
 		require.ErrorIs(t, err, rulestore.ErrGroupNotFound)
 	})
 }
+
+func TestClient_ListAllUsers(t *testing.T) {
+	dir := t.TempDir()
+
+	ruleGroups := rulefmt.RuleGroups{
+		Groups: []rulefmt.RuleGroup{
+			{
+				Name:     "rule",
+				Interval: model.Duration(100 * time.Second),
+				Rules: []rulefmt.Rule{
+					{
+						Record: "test_rule",
+						Expr:   "up",
+					},
+				},
+			},
+		},
+	}
+
+	b, err := yaml.Marshal(ruleGroups)
+	require.NoError(t, err)
+
+	err = os.MkdirAll(path.Join(dir, "user"), 0777)
+	require.NoError(t, err)
+
+	err = os.WriteFile(path.Join(dir, "user", "ns"), b, 0777)
+	require.NoError(t, err)
+
+	err = os.Mkdir(path.Join(dir, "..20261202_030000.123456789"), 0777)
+	require.NoError(t, err)
+
+	err = os.WriteFile(path.Join(dir, "..20261202_030000.123456789", "user.ns"), b, 0777)
+	require.NoError(t, err)
+
+	err = os.Symlink("..20261202_030000.123456789", path.Join(dir, "..data"))
+	require.NoError(t, err)
+
+	client, err := NewLocalRulesClient(rulestore.LocalStoreConfig{
+		Directory: dir,
+	})
+	require.NoError(t, err)
+
+	users, err := client.ListAllUsers(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []string{"user"}, users)
+}
