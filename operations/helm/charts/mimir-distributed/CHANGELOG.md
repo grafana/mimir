@@ -29,6 +29,7 @@ Entries should include a reference to the Pull Request that introduced the chang
 
 ## main / unreleased
 
+* [ENHANCEMENT] Add `persistentVolume.selector` to the alertmanager, compactor, ingester and store-gateway `persistentVolume` sections so the generated PersistentVolumeClaim can set a label selector to bind to a specific PersistentVolume. The default is `{}` and the rendered output does not change. #6023
 * [CHANGE] Emit `grafana.com/min-time-between-zones-downscale` as a StatefulSet annotation instead of a label for ingesters and store-gateways. #17308
 * [CHANGE] Deprecate and move the chart to the community-maintained [grafana-community/helm-charts](https://github.com/grafana-community/helm-charts) repository. #17114
   * Refer to [#17112](https://github.com/grafana/mimir/issues/17112) for details.

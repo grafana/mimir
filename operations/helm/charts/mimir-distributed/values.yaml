@@ -582,6 +582,12 @@ alertmanager:
     #
     labels: {}
 
+    # Selector to match an existing Persistent Volume.
+    # When set, the created Persistent Volume Claim uses this label selector
+    # to bind to a specific Persistent Volume. Empty by default.
+    #
+    selector: {}
+
     # Alertmanager data Persistent Volume access modes
     # Must match those of existing PV or dynamic provisioner
     # Ref: http://kubernetes.io/docs/user-guide/persistent-volumes/
@@ -1015,6 +1021,12 @@ ingester:
     # Ingester data Persistent Volume Claim labels
     #
     labels: {}
+
+    # Selector to match an existing Persistent Volume.
+    # When set, the created Persistent Volume Claim uses this label selector
+    # to bind to a specific Persistent Volume. Empty by default.
+    #
+    selector: {}
 
     # Ingester data Persistent Volume access modes
     # Must match those of existing PV or dynamic provisioner
@@ -2260,6 +2272,12 @@ store_gateway:
     #
     labels: {}
 
+    # Selector to match an existing Persistent Volume.
+    # When set, the created Persistent Volume Claim uses this label selector
+    # to bind to a specific Persistent Volume. Empty by default.
+    #
+    selector: {}
+
     # Store-gateway data Persistent Volume access modes
     # Must match those of existing PV or dynamic provisioner
     # Ref: http://kubernetes.io/docs/user-guide/persistent-volumes/
@@ -2533,6 +2551,12 @@ compactor:
     # compactor data Persistent Volume Claim labels
     #
     labels: {}
+
+    # Selector to match an existing Persistent Volume.
+    # When set, the created Persistent Volume Claim uses this label selector
+    # to bind to a specific Persistent Volume. Empty by default.
+    #
+    selector: {}
 
     # compactor data Persistent Volume access modes
     # Must match those of existing PV or dynamic provisioner

@@ -851,6 +851,10 @@ accessModes:
 {{- else }}
   {{- toYaml $pv.accessModes | nindent 2 }}
 {{- end }}
+{{- if $pv.selector }}
+selector:
+  {{- toYaml $pv.selector | nindent 2 }}
+{{- end }}
 resources:
   requests:
     storage: "{{ index $pv $storageSizeKey }}"
