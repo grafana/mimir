@@ -364,6 +364,9 @@ type Limits struct {
 	StoreGatewayTenantShardSize        int `yaml:"store_gateway_tenant_shard_size" json:"store_gateway_tenant_shard_size"`
 	StoreGatewayTenantShardSizePerZone int `yaml:"store_gateway_tenant_shard_size_per_zone" json:"store_gateway_tenant_shard_size_per_zone" category:"experimental"`
 
+	StoreGatewayTenantShardSizeSecondary        int `yaml:"store_gateway_tenant_shard_size_secondary" json:"store_gateway_tenant_shard_size_secondary" category:"experimental"`
+	StoreGatewayTenantShardSizePerZoneSecondary int `yaml:"store_gateway_tenant_shard_size_per_zone_secondary" json:"store_gateway_tenant_shard_size_per_zone_secondary" category:"experimental"`
+
 	// Compactor.
 	CompactorBlocksRetentionPeriod        model.Duration `yaml:"compactor_blocks_retention_period" json:"compactor_blocks_retention_period"`
 	CompactorSplitAndMergeShards          int            `yaml:"compactor_split_and_merge_shards" json:"compactor_split_and_merge_shards"`
@@ -607,6 +610,8 @@ func (l *Limits) RegisterFlags(f *flag.FlagSet) {
 	// Store-gateway.
 	f.IntVar(&l.StoreGatewayTenantShardSize, "store-gateway.tenant-shard-size", 0, "The tenant's shard size, used when store-gateway sharding is enabled. Value of 0 disables shuffle sharding for the tenant, that is all tenant blocks are sharded across all store-gateway replicas.")
 	f.IntVar(&l.StoreGatewayTenantShardSizePerZone, "store-gateway.tenant-shard-size-per-zone", 0, "The tenant's shard size per availability zone when zone-awareness is enabled, used when store-gateway sharding is enabled. The total shard size is computed as this value multiplied by the number of zones. This option takes precedence over -store-gateway.tenant-shard-size.")
+	f.IntVar(&l.StoreGatewayTenantShardSizeSecondary, "store-gateway.tenant-shard-size-secondary", 0, "The tenant's secondary shard size. Store-gateways also load the blocks they own in the secondary shard, while queriers only use the primary shard. This allows changing the tenant's shard size without queriers querying store-gateways that haven't loaded the blocks yet: set the new shard size as the secondary one, wait for the store-gateways to sync, then swap the primary and secondary shard sizes, and finally remove the secondary one. Value of 0 means there is no secondary shard. To include all store-gateways, use a value greater than or equal to their number.")
+	f.IntVar(&l.StoreGatewayTenantShardSizePerZoneSecondary, "store-gateway.tenant-shard-size-per-zone-secondary", 0, "The tenant's secondary shard size per availability zone when zone-awareness is enabled. The total secondary shard size is computed as this value multiplied by the number of zones. This option takes precedence over -store-gateway.tenant-shard-size-secondary.")
 
 	// Alertmanager.
 	f.Var(&l.AlertmanagerReceiversBlockCIDRNetworks, "alertmanager.receivers-firewall-block-cidr-networks", "Comma-separated list of network CIDRs to block in Alertmanager receiver integrations.")
@@ -1668,6 +1673,16 @@ func (o *Overrides) StoreGatewayTenantShardSize(userID string) int {
 // StoreGatewayTenantShardSizePerZone returns the store-gateway shard size per zone for a given user.
 func (o *Overrides) StoreGatewayTenantShardSizePerZone(userID string) int {
 	return o.getOverridesForUser(userID).StoreGatewayTenantShardSizePerZone
+}
+
+// StoreGatewayTenantShardSizeSecondary returns the store-gateway secondary shard size for a given user.
+func (o *Overrides) StoreGatewayTenantShardSizeSecondary(userID string) int {
+	return o.getOverridesForUser(userID).StoreGatewayTenantShardSizeSecondary
+}
+
+// StoreGatewayTenantShardSizePerZoneSecondary returns the store-gateway secondary shard size per zone for a given user.
+func (o *Overrides) StoreGatewayTenantShardSizePerZoneSecondary(userID string) int {
+	return o.getOverridesForUser(userID).StoreGatewayTenantShardSizePerZoneSecondary
 }
 
 // MaxHAClusters returns maximum number of clusters that HA tracker will track for a user.

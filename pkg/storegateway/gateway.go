@@ -48,6 +48,8 @@ var (
 	// Validation errors.
 	errInvalidTenantShardSize              = errors.New("shard size value must be greater or equal to 0")
 	errTenantShardSizeWithShardSizePerZone = errors.New("tenant shard size must be 0 when tenant shard size per zone is set")
+
+	errTenantSecondaryShardSizeWithShardSizePerZone = errors.New("tenant secondary shard size must be 0 when tenant secondary shard size per zone is set")
 )
 
 var tracer = otel.Tracer("pkg/storegateway")
@@ -91,6 +93,16 @@ func (cfg *Config) Validate(limits validation.Limits, compartmentsCfg compartmen
 	// We can remove this logic, after we deprecate and remove global (non-per-zone) shard size.
 	if limits.StoreGatewayTenantShardSizePerZone > 0 && limits.StoreGatewayTenantShardSize > 0 {
 		return errTenantShardSizeWithShardSizePerZone
+	}
+
+	if limits.StoreGatewayTenantShardSizeSecondary < 0 {
+		return fmt.Errorf("invalid tenant secondary shard size: %w", errInvalidTenantShardSize)
+	}
+	if limits.StoreGatewayTenantShardSizePerZoneSecondary < 0 {
+		return fmt.Errorf("invalid tenant secondary shard size per zone: %w", errInvalidTenantShardSize)
+	}
+	if limits.StoreGatewayTenantShardSizePerZoneSecondary > 0 && limits.StoreGatewayTenantShardSizeSecondary > 0 {
+		return errTenantSecondaryShardSizeWithShardSizePerZone
 	}
 
 	if err := cfg.DynamicReplication.Validate(); err != nil {

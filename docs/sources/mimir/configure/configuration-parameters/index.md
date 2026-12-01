@@ -5621,6 +5621,24 @@ ruler_alertmanager_client_config:
 # CLI flag: -store-gateway.tenant-shard-size-per-zone
 [store_gateway_tenant_shard_size_per_zone: <int> | default = 0]
 
+# (experimental) The tenant's secondary shard size. Store-gateways also load the
+# blocks they own in the secondary shard, while queriers only use the primary
+# shard. This allows changing the tenant's shard size without queriers querying
+# store-gateways that haven't loaded the blocks yet: set the new shard size as
+# the secondary one, wait for the store-gateways to sync, then swap the primary
+# and secondary shard sizes, and finally remove the secondary one. Value of 0
+# means there is no secondary shard. To include all store-gateways, use a value
+# greater than or equal to their number.
+# CLI flag: -store-gateway.tenant-shard-size-secondary
+[store_gateway_tenant_shard_size_secondary: <int> | default = 0]
+
+# (experimental) The tenant's secondary shard size per availability zone when
+# zone-awareness is enabled. The total secondary shard size is computed as this
+# value multiplied by the number of zones. This option takes precedence over
+# -store-gateway.tenant-shard-size-secondary.
+# CLI flag: -store-gateway.tenant-shard-size-per-zone-secondary
+[store_gateway_tenant_shard_size_per_zone_secondary: <int> | default = 0]
+
 # Delete blocks containing samples older than the specified retention period.
 # Also used by query-frontend to avoid querying beyond the retention period by
 # instant, range or remote read queries. 0 to disable.
