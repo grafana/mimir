@@ -106,7 +106,3 @@ type SecondaryDrainTimeoutErr struct {
 func (e SecondaryDrainTimeoutErr) Error() string {
 	return fmt.Sprintf("secondary call did not finish within %s after the primary call", e.timeout)
 }
-
-// ErrSecondaryNotOpened is the reason for the secondary side of the collector
-// when the tee could not open the secondary stream.
-var ErrSecondaryNotOpened = errors.New("secondary call was not opened")
