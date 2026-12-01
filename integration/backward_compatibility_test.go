@@ -6,6 +6,7 @@
 package integration
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/grafana/e2e"
 	e2edb "github.com/grafana/e2e/db"
+	amlabels "github.com/prometheus/alertmanager/pkg/labels"
+	amsilence "github.com/prometheus/alertmanager/silence"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/prompb"
@@ -25,13 +28,25 @@ import (
 	"github.com/grafana/mimir/integration/e2emimir"
 )
 
-// previousVersionImages returns a list of previous image version to test backwards compatibility against.
-// If MIMIR_PREVIOUS_IMAGES is set to a comma separted list of image versions,
+// previousVersionImages returns a list of previous image versions to test upgrade backwards compatibility against.
+// If MIMIR_PREVIOUS_IMAGES is set to a comma separated list of image versions,
 // then those will be used instead of the default versions.
 // If MIMIR_PREVIOUS_IMAGES is set to a JSON, it supports mapping flags for those versions,
 // see TestParsePreviousImageVersionOverrides for the JSON format to use.
 func previousVersionImages(t *testing.T) map[string]e2emimir.FlagMapper {
-	if overrides, overridesSet := previousImageVersionOverrides(t); len(overrides) > 0 || overridesSet {
+	return imageVersionsFromEnv(t, "MIMIR_PREVIOUS_IMAGES")
+}
+
+// downgradeVersionImages returns the target older image versions to test N -> older
+// downgrades against. Configured separately from MIMIR_PREVIOUS_IMAGES via
+// MIMIR_DOWNGRADE_IMAGES so downstream suites (e.g. GEM weekly compatibility) can
+// enforce a narrower rollback window (e.g. N-1/N-2) than their upgrade window.
+func downgradeVersionImages(t *testing.T) map[string]e2emimir.FlagMapper {
+	return imageVersionsFromEnv(t, "MIMIR_DOWNGRADE_IMAGES")
+}
+
+func imageVersionsFromEnv(t *testing.T, envVar string) map[string]e2emimir.FlagMapper {
+	if overrides, overridesSet := imageVersionOverridesFromEnv(t, envVar); len(overrides) > 0 || overridesSet {
 		for key, mapper := range overrides {
 			overrides[key] = e2emimir.ChainFlagMappers(mapper, defaultPreviousVersionGlobalOverrides)
 		}
@@ -44,7 +59,15 @@ func previousVersionImages(t *testing.T) map[string]e2emimir.FlagMapper {
 func TestBackwardCompatibility(t *testing.T) {
 	for previousImage, oldFlagsMapper := range previousVersionImages(t) {
 		t.Run(fmt.Sprintf("Backward compatibility upgrading from %s", previousImage), func(t *testing.T) {
-			runBackwardCompatibilityTest(t, previousImage, oldFlagsMapper)
+			runIngesterSwapBackwardCompatibilityTest(t, previousImage, oldFlagsMapper, false)
+		})
+	}
+}
+
+func TestDowngradeCompatibility(t *testing.T) {
+	for previousImage, oldFlagsMapper := range downgradeVersionImages(t) {
+		t.Run(fmt.Sprintf("Downgrade compatibility to %s", previousImage), func(t *testing.T) {
+			runIngesterSwapBackwardCompatibilityTest(t, previousImage, oldFlagsMapper, true)
 		})
 	}
 }
@@ -52,12 +75,28 @@ func TestBackwardCompatibility(t *testing.T) {
 func TestNewDistributorsCanPushToOldIngestersWithReplication(t *testing.T) {
 	for previousImage, oldFlagsMapper := range previousVersionImages(t) {
 		t.Run(fmt.Sprintf("Backward compatibility upgrading from %s", previousImage), func(t *testing.T) {
-			runNewDistributorsCanPushToOldIngestersWithReplication(t, previousImage, oldFlagsMapper)
+			runReplicationBackwardCompatibilityTest(t, previousImage, oldFlagsMapper, false)
 		})
 	}
 }
 
-func runBackwardCompatibilityTest(t *testing.T, previousImage string, oldFlagsMapper e2emimir.FlagMapper) {
+func TestDowngradeCompatibilityOldDistributorsCanPushToNewIngestersWithReplication(t *testing.T) {
+	for previousImage, oldFlagsMapper := range downgradeVersionImages(t) {
+		t.Run(fmt.Sprintf("Downgrade compatibility to %s", previousImage), func(t *testing.T) {
+			runReplicationBackwardCompatibilityTest(t, previousImage, oldFlagsMapper, true)
+		})
+	}
+}
+
+func TestDowngradeCompatibilityAlertmanager(t *testing.T) {
+	for previousImage, oldFlagsMapper := range downgradeVersionImages(t) {
+		t.Run(fmt.Sprintf("Downgrade compatibility alertmanager to %s", previousImage), func(t *testing.T) {
+			runAlertmanagerDowngradeTest(t, previousImage, oldFlagsMapper)
+		})
+	}
+}
+
+func runIngesterSwapBackwardCompatibilityTest(t *testing.T, previousImage string, oldFlagsMapper e2emimir.FlagMapper, downgrade bool) {
 	s, err := e2e.NewScenario(networkName)
 	require.NoError(t, err)
 	defer s.Close()
@@ -75,15 +114,33 @@ func runBackwardCompatibilityTest(t *testing.T, previousImage string, oldFlagsMa
 		},
 	)
 
+	oldOpts := []e2emimir.Option{
+		e2emimir.WithImage(previousImage),
+		e2emimir.WithFlagMapper(oldFlagsMapper),
+	}
+
+	var firstIngesterName, secondIngesterName string
+	var firstIngesterOpts, secondIngesterOpts, compactorOpts []e2emimir.Option
+	if downgrade {
+		firstIngesterName = "ingester-new"
+		secondIngesterName = "ingester-old"
+		secondIngesterOpts = oldOpts
+		compactorOpts = oldOpts
+	} else {
+		firstIngesterName = "ingester-old"
+		secondIngesterName = "ingester-new"
+		firstIngesterOpts = oldOpts
+	}
+
 	// Start dependencies.
 	consul := e2edb.NewConsul()
 	minio := e2edb.NewMinio(9000, flags["-blocks-storage.s3.bucket-name"])
 	require.NoError(t, s.StartAndWaitReady(consul, minio))
 
-	// Start other Mimir components (ingester running on previous version).
-	ingester := e2emimir.NewIngester("ingester-old", consul.NetworkHTTPEndpoint(), flags, e2emimir.WithImage(previousImage), e2emimir.WithFlagMapper(oldFlagsMapper))
+	// Start initial ingester and distributor.
+	ingester := e2emimir.NewIngester(firstIngesterName, consul.NetworkHTTPEndpoint(), flags, firstIngesterOpts...)
 	distributor := e2emimir.NewDistributor("distributor", consul.NetworkHTTPEndpoint(), flags)
-	assert.NoError(t, s.StartAndWaitReady(distributor, ingester))
+	require.NoError(t, s.StartAndWaitReady(distributor, ingester))
 
 	// Wait until the distributor has updated the ring.
 	// The distributor should have 512 tokens for the ingester ring and 1 for the distributor ring
@@ -125,23 +182,35 @@ func runBackwardCompatibilityTest(t *testing.T, previousImage string, oldFlagsMa
 	require.NoError(t, ingester.WaitSumMetrics(e2e.Equals(3), "cortex_ingester_memory_series_created_total"))
 	require.NoError(t, ingester.WaitSumMetrics(e2e.Equals(2), "cortex_ingester_memory_series_removed_total"))
 
-	// Stop ingester on old version
+	// Swap the ingester to the target version, reusing the shared TSDB dir (WAL + head + blocks).
 	require.NoError(t, s.Stop(ingester))
 
-	ingester = e2emimir.NewIngester("ingester-new", consul.NetworkHTTPEndpoint(), flags)
+	ingester = e2emimir.NewIngester(secondIngesterName, consul.NetworkHTTPEndpoint(), flags, secondIngesterOpts...)
 	require.NoError(t, s.StartAndWaitReady(ingester))
 
 	// Wait until the distributor has updated the ring.
 	// The distributor should have 512 tokens for the ingester ring and 1 for the distributor ring
 	require.NoError(t, distributor.WaitSumMetrics(e2e.Equals(512+1), "cortex_ring_tokens_total"))
+	// Ensure series_3 was restored from the WAL by the swapped ingester.
+	require.NoError(t, ingester.WaitSumMetrics(e2e.Equals(1), "cortex_ingester_memory_series"))
 
 	// Start the compactor to have the bucket index created before querying.
-	compactor := e2emimir.NewCompactor("compactor", consul.NetworkHTTPEndpoint(), flags)
+	compactor := e2emimir.NewCompactor("compactor", consul.NetworkHTTPEndpoint(), flags, compactorOpts...)
 	require.NoError(t, s.StartAndWaitReady(compactor))
+
+	queryCases := mixedVersionQueryCases(previousImage, oldFlagsMapper)
+	if downgrade {
+		queryCases["old query-scheduler, query-frontend, querier and store-gateway"] = queryPathCase{
+			querySchedulerOptions: oldOpts,
+			queryFrontendOptions:  oldOpts,
+			querierOptions:        oldOpts,
+			storeGatewayOptions:   oldOpts,
+		}
+	}
 
 	// series_1 and series_2 have been shipped to the storage as 2 distinct blocks (series_3 is still
 	// in the ingester), so the store-gateway is expected to load at least 2 blocks before querying.
-	checkQueries(t, consul, previousImage, flags, oldFlagsMapper, s, 1, 2,
+	checkQueriesWithCases(t, consul, flags, s, 1, 2, queryCases,
 		[]instantQueryTest{
 			{
 				expr:           "series_1",
@@ -179,7 +248,7 @@ func runBackwardCompatibilityTest(t *testing.T, previousImage string, oldFlagsMa
 }
 
 // Check for issues like https://github.com/cortexproject/cortex/issues/2356
-func runNewDistributorsCanPushToOldIngestersWithReplication(t *testing.T, previousImage string, oldFlagsMapper e2emimir.FlagMapper) {
+func runReplicationBackwardCompatibilityTest(t *testing.T, previousImage string, oldFlagsMapper e2emimir.FlagMapper, downgrade bool) {
 	s, err := e2e.NewScenario(networkName)
 	require.NoError(t, err)
 	defer s.Close()
@@ -192,23 +261,31 @@ func runNewDistributorsCanPushToOldIngestersWithReplication(t *testing.T, previo
 		},
 	)
 
-	// Start dependencies.
+	oldOpts := []e2emimir.Option{
+		e2emimir.WithImage(previousImage),
+		e2emimir.WithFlagMapper(oldFlagsMapper),
+	}
+
+	var ingesterOpts, distributorOpts []e2emimir.Option
+	if downgrade {
+		distributorOpts = oldOpts
+	} else {
+		ingesterOpts = oldOpts
+	}
+
 	consul := e2edb.NewConsul()
 	minio := e2edb.NewMinio(9000, flags["-blocks-storage.s3.bucket-name"])
 	require.NoError(t, s.StartAndWaitReady(consul, minio))
 
-	// Start other Mimir components (ingester running on previous version).
-	ingester1 := e2emimir.NewIngester("ingester-1", consul.NetworkHTTPEndpoint(), flags, e2emimir.WithImage(previousImage), e2emimir.WithFlagMapper(oldFlagsMapper))
-	ingester2 := e2emimir.NewIngester("ingester-2", consul.NetworkHTTPEndpoint(), flags, e2emimir.WithImage(previousImage), e2emimir.WithFlagMapper(oldFlagsMapper))
-	ingester3 := e2emimir.NewIngester("ingester-3", consul.NetworkHTTPEndpoint(), flags, e2emimir.WithImage(previousImage), e2emimir.WithFlagMapper(oldFlagsMapper))
-	distributor := e2emimir.NewDistributor("distributor", consul.NetworkHTTPEndpoint(), flags)
+	ingester1 := e2emimir.NewIngester("ingester-1", consul.NetworkHTTPEndpoint(), flags, ingesterOpts...)
+	ingester2 := e2emimir.NewIngester("ingester-2", consul.NetworkHTTPEndpoint(), flags, ingesterOpts...)
+	ingester3 := e2emimir.NewIngester("ingester-3", consul.NetworkHTTPEndpoint(), flags, ingesterOpts...)
+	distributor := e2emimir.NewDistributor("distributor", consul.NetworkHTTPEndpoint(), flags, distributorOpts...)
 	require.NoError(t, s.StartAndWaitReady(distributor, ingester1, ingester2, ingester3))
 
-	// Wait until the distributor has updated the ring.
-	// The distributor should have 512 tokens for each ingester and 1 for the distributor ring
+	// 512 tokens per ingester + 1 for the distributor ring.
 	require.NoError(t, distributor.WaitSumMetrics(e2e.Equals(3*512+1), "cortex_ring_tokens_total"))
 
-	// Push some series to Mimir.
 	now := time.Now()
 	series, expectedVector, _ := generateFloatSeries("series_1", now)
 
@@ -219,73 +296,218 @@ func runNewDistributorsCanPushToOldIngestersWithReplication(t *testing.T, previo
 	require.NoError(t, err)
 	require.Equal(t, 200, res.StatusCode)
 
-	// No blocks have been shipped to the storage: all data is still in the ingesters, so the
-	// store-gateway is not expected to load any block.
-	checkQueries(t, consul, previousImage, flags, oldFlagsMapper, s, 3, 0, []instantQueryTest{{
+	queryCases := mixedVersionQueryCases(previousImage, oldFlagsMapper)
+	if downgrade {
+		queryCases = map[string]queryPathCase{
+			"old query-scheduler, query-frontend, querier and store-gateway": {
+				querySchedulerOptions: oldOpts,
+				queryFrontendOptions:  oldOpts,
+				querierOptions:        oldOpts,
+				storeGatewayOptions:   oldOpts,
+			},
+			"new query-scheduler, query-frontend, querier and store-gateway": {},
+		}
+	}
+
+	checkQueriesWithCases(t, consul, flags, s, 3, 0, queryCases, []instantQueryTest{{
 		time:           now,
 		expr:           "series_1",
 		expectedVector: expectedVector,
 	}}, nil)
 }
 
-func checkQueries(
+func runAlertmanagerDowngradeTest(t *testing.T, previousImage string, oldFlagsMapper e2emimir.FlagMapper) {
+	s, err := e2e.NewScenario(networkName)
+	require.NoError(t, err)
+	defer s.Close()
+
+	consul := e2edb.NewConsul()
+	minio := e2edb.NewMinio(9000, alertsBucketName)
+	require.NoError(t, s.StartAndWaitReady(consul, minio))
+	require.NoError(t, uploadAlertmanagerConfig(minio, alertsBucketName, "user-1", simpleAlertmanagerConfig))
+
+	flags := mergeFlags(
+		AlertmanagerFlags(),
+		AlertmanagerS3Flags(),
+		AlertmanagerShardingFlags(consul.NetworkHTTPEndpoint(), 1),
+		AlertmanagerPersisterFlags("1s"),
+	)
+
+	amNew := e2emimir.NewAlertmanager("alertmanager-new", flags)
+	require.NoError(t, s.StartAndWaitReady(amNew))
+	require.NoError(t, amNew.WaitSumMetrics(e2e.Equals(1), "cortex_alertmanager_tenants_owned"))
+	require.NoError(t, amNew.WaitSumMetrics(e2e.Equals(1), "cortex_alertmanager_config_last_reload_successful"))
+
+	ctx := context.Background()
+	now := time.Now()
+	cNew, err := e2emimir.NewClient("", "", amNew.HTTPEndpoint(), "", "user-1")
+	require.NoError(t, err)
+
+	wantSilences := []struct {
+		id      string
+		matcher amlabels.Matcher
+		comment string
+	}{
+		{matcher: amlabels.Matcher{Name: "alertname", Value: "SilencedAlert", Type: amlabels.MatchEqual}, comment: "exact matcher downgrade test"},
+		{matcher: amlabels.Matcher{Name: "env", Value: "staging|qa", Type: amlabels.MatchRegexp}, comment: "regex matcher downgrade test"},
+	}
+	for i := range wantSilences {
+		id, err := cNew.CreateSilence(ctx, e2emimir.Silence{
+			Matchers:  amlabels.Matchers{&wantSilences[i].matcher},
+			Comment:   wantSilences[i].comment,
+			CreatedBy: "test",
+			StartsAt:  now,
+			EndsAt:    now.Add(time.Hour),
+		})
+		require.NoError(t, err)
+		wantSilences[i].id = id
+	}
+	require.NoError(t, amNew.WaitSumMetrics(e2e.Equals(float64(len(wantSilences))), "cortex_alertmanager_silences"))
+
+	// Wait for two additional persist cycles so at least one full cycle runs strictly after creation.
+	persistsAfterCreate, err := amNew.SumMetrics([]string{"cortex_alertmanager_state_persist_total"}, e2e.SkipMissingMetrics)
+	require.NoError(t, err)
+	require.NoError(t, amNew.WaitSumMetrics(e2e.GreaterOrEqual(persistsAfterCreate[0]+2), "cortex_alertmanager_state_persist_total"))
+	require.NoError(t, s.Stop(amNew))
+
+	amOld := e2emimir.NewAlertmanager(
+		"alertmanager-old",
+		flags,
+		e2emimir.WithImage(previousImage),
+		e2emimir.WithFlagMapper(oldFlagsMapper),
+	)
+	require.NoError(t, s.StartAndWaitReady(amOld))
+	require.NoError(t, amOld.WaitSumMetrics(e2e.Equals(1), "cortex_alertmanager_tenants_owned"))
+	require.NoError(t, amOld.WaitSumMetrics(e2e.Equals(1), "cortex_alertmanager_config_last_reload_successful"))
+	require.NoError(t, amOld.WaitSumMetrics(e2e.Equals(float64(len(wantSilences))), "cortex_alertmanager_silences"))
+
+	cOld, err := e2emimir.NewClient("", "", amOld.HTTPEndpoint(), "", "user-1")
+	require.NoError(t, err)
+
+	silences, err := cOld.GetSilences(ctx)
+	require.NoError(t, err)
+	require.Len(t, silences, len(wantSilences))
+	silencesByID := make(map[string]e2emimir.Silence, len(silences))
+	for _, sil := range silences {
+		silencesByID[sil.ID] = sil
+	}
+	for _, want := range wantSilences {
+		got, ok := silencesByID[want.id]
+		require.True(t, ok, "missing restored silence %s", want.id)
+		assert.Equal(t, amsilence.SilenceStateActive, got.Status.State)
+		assert.Equal(t, want.comment, got.Comment)
+		require.Len(t, got.Matchers, 1)
+		assert.Equal(t, want.matcher.Name, got.Matchers[0].Name)
+		assert.Equal(t, want.matcher.Value, got.Matchers[0].Value)
+		assert.Equal(t, want.matcher.Type, got.Matchers[0].Type)
+	}
+
+	// Verify restored silences suppress only matching alerts.
+	for _, ls := range []model.LabelSet{
+		{"alertname": "SilencedAlert", "env": "prod"},
+		{"alertname": "RegexSilencedAlert", "env": "staging"},
+		{"alertname": "ActiveAlert", "env": "prod"},
+	} {
+		require.NoError(t, cOld.SendAlertToAlermanager(ctx, &model.Alert{Labels: ls, StartsAt: now, EndsAt: now.Add(time.Hour)}))
+	}
+
+	type alertV2 struct {
+		Labels map[string]string `json:"labels"`
+		Status struct {
+			State      string   `json:"state"`
+			SilencedBy []string `json:"silencedBy"`
+		} `json:"status"`
+	}
+	wantAlerts := map[string]struct {
+		state      string
+		silencedBy []string
+	}{
+		"SilencedAlert":      {state: "suppressed", silencedBy: []string{wantSilences[0].id}},
+		"RegexSilencedAlert": {state: "suppressed", silencedBy: []string{wantSilences[1].id}},
+		"ActiveAlert":        {state: "active"},
+	}
+
+	require.Eventually(t, func() bool {
+		raw, err := cOld.GetAlertmanager(ctx, "api/v2/alerts")
+		if err != nil {
+			return false
+		}
+		var alerts []alertV2
+		if err := json.Unmarshal([]byte(raw), &alerts); err != nil || len(alerts) != len(wantAlerts) {
+			return false
+		}
+		for _, a := range alerts {
+			want, ok := wantAlerts[a.Labels["alertname"]]
+			if !ok || a.Status.State != want.state || !assert.ObjectsAreEqual(want.silencedBy, a.Status.SilencedBy) {
+				if len(want.silencedBy) == 0 && len(a.Status.SilencedBy) == 0 && a.Status.State == want.state {
+					continue
+				}
+				return false
+			}
+		}
+		return true
+	}, 15*time.Second, 250*time.Millisecond, "restored silences did not match expected suppressed/active alert states after downgrade")
+}
+
+type queryPathCase struct {
+	querySchedulerOptions []e2emimir.Option
+	queryFrontendOptions  []e2emimir.Option
+	querierOptions        []e2emimir.Option
+	storeGatewayOptions   []e2emimir.Option
+}
+
+func mixedVersionQueryCases(previousImage string, oldFlagsMapper e2emimir.FlagMapper) map[string]queryPathCase {
+	oldOpts := []e2emimir.Option{
+		e2emimir.WithImage(previousImage),
+		e2emimir.WithFlagMapper(oldFlagsMapper),
+	}
+	return map[string]queryPathCase{
+		"old query-frontend, new querier and store-gateway": {
+			queryFrontendOptions: oldOpts,
+		},
+		"new query-frontend and store-gateway, old querier": {
+			querierOptions: oldOpts,
+		},
+		"new query-frontend and querier, old store-gateway": {
+			storeGatewayOptions: oldOpts,
+		},
+	}
+}
+
+func checkQueriesWithCases(
 	t *testing.T,
 	consul *e2e.HTTPService,
-	previousImage string,
 	flags map[string]string,
-	oldFlagsMapper e2emimir.FlagMapper,
 	s *e2e.Scenario,
 	numIngesters int,
 	expectedStoreGatewayBlocks int,
+	cases map[string]queryPathCase,
 	instantQueries []instantQueryTest,
 	remoteReadRequests []remoteReadRequestTest,
 ) {
-	cases := map[string]struct {
-		queryFrontendOptions []e2emimir.Option
-		querierOptions       []e2emimir.Option
-		storeGatewayOptions  []e2emimir.Option
-	}{
-		"old query-frontend, new querier and store-gateway": {
-			queryFrontendOptions: []e2emimir.Option{
-				e2emimir.WithImage(previousImage),
-				e2emimir.WithFlagMapper(oldFlagsMapper),
-			},
-		},
-		"new query-frontend and store-gateway, old querier": {
-			querierOptions: []e2emimir.Option{
-				e2emimir.WithImage(previousImage),
-				e2emimir.WithFlagMapper(oldFlagsMapper),
-			},
-		},
-		"new query-frontend and querier, old store-gateway": {
-			storeGatewayOptions: []e2emimir.Option{
-				e2emimir.WithImage(previousImage),
-				e2emimir.WithFlagMapper(oldFlagsMapper),
-			},
-		},
-	}
-
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
+			caseFlags := mergeFlags(flags)
+
 			// Start the query-scheduler.
-			queryScheduler := e2emimir.NewQueryScheduler("query-scheduler", flags)
+			queryScheduler := e2emimir.NewQueryScheduler("query-scheduler", caseFlags, c.querySchedulerOptions...)
 			defer func() {
 				require.NoError(t, s.Stop(queryScheduler))
 			}()
 			require.NoError(t, s.StartAndWaitReady(queryScheduler))
-			flags["-query-frontend.scheduler-address"] = queryScheduler.NetworkGRPCEndpoint()
-			flags["-querier.scheduler-address"] = queryScheduler.NetworkGRPCEndpoint()
+			caseFlags["-query-frontend.scheduler-address"] = queryScheduler.NetworkGRPCEndpoint()
+			caseFlags["-querier.scheduler-address"] = queryScheduler.NetworkGRPCEndpoint()
 
 			// Start query-frontend.
-			queryFrontend := e2emimir.NewQueryFrontend("query-frontend", consul.NetworkHTTPEndpoint(), flags, c.queryFrontendOptions...)
+			queryFrontend := e2emimir.NewQueryFrontend("query-frontend", consul.NetworkHTTPEndpoint(), caseFlags, c.queryFrontendOptions...)
 			require.NoError(t, s.Start(queryFrontend))
 			defer func() {
 				require.NoError(t, s.Stop(queryFrontend))
 			}()
 
 			// Start querier and store-gateway.
-			querier := e2emimir.NewQuerier("querier", consul.NetworkHTTPEndpoint(), flags, c.querierOptions...)
-			storeGateway := e2emimir.NewStoreGateway("store-gateway", consul.NetworkHTTPEndpoint(), flags, c.storeGatewayOptions...)
+			querier := e2emimir.NewQuerier("querier", consul.NetworkHTTPEndpoint(), caseFlags, c.querierOptions...)
+			storeGateway := e2emimir.NewStoreGateway("store-gateway", consul.NetworkHTTPEndpoint(), caseFlags, c.storeGatewayOptions...)
 
 			require.NoError(t, s.Start(querier, storeGateway))
 			defer func() {
@@ -367,8 +589,8 @@ type remoteReadRequestTest struct {
 
 type testingLogger interface{ Logf(string, ...interface{}) }
 
-func previousImageVersionOverrides(t *testing.T) (overrides map[string]e2emimir.FlagMapper, overridesSet bool) {
-	envVal, present := os.LookupEnv("MIMIR_PREVIOUS_IMAGES")
+func imageVersionOverridesFromEnv(t *testing.T, envVar string) (overrides map[string]e2emimir.FlagMapper, overridesSet bool) {
+	envVal, present := os.LookupEnv(envVar)
 	if !present {
 		return nil, false
 	}
