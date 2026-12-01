@@ -34,6 +34,7 @@ func newTestSchedulerQueueWithLimits(t *testing.T, l Limits) *schedulerQueue {
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{Name: "test_histogram"}),
 		promauto.With(nil).NewSummaryVec(prometheus.SummaryOpts{Name: "test_summary"}, []string{"query_component"}),
 		nil,
+		nil,
 	)
 	require.NoError(t, err)
 	require.NoError(t, services.StartAndAwaitRunning(t.Context(), sq))

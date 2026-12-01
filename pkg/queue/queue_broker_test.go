@@ -66,7 +66,7 @@ func assertExpectedValuesOnDequeue(t *testing.T, qb *queueBroker, lastTenantInde
 // handle queries for any tenant, as tenant queues are added and removed
 
 func TestQueues_NoShuffleSharding(t *testing.T) {
-	qb := newQueueBroker(0, 0)
+	qb := newQueueBroker(0, 0, nil)
 	assert.NotNil(t, qb)
 	assert.NoError(t, isConsistent(qb))
 
@@ -206,7 +206,7 @@ func TestQueues_NoShuffleSharding(t *testing.T) {
 
 func TestQueuesRespectMaxTenantQueueSizeWithSubQueues(t *testing.T) {
 	maxTenantQueueSize := 100
-	qb := newQueueBroker(maxTenantQueueSize, 0)
+	qb := newQueueBroker(maxTenantQueueSize, 0, nil)
 	additionalQueueDimensions := map[int][]string{
 		0: {UnknownDimension},
 		1: {ingesterQueueDimension},
@@ -295,7 +295,7 @@ func TestQueuesRespectMaxTenantQueueSizeWithSubQueues(t *testing.T) {
 }
 
 func TestQueuesOnTerminatingConsumer(t *testing.T) {
-	qb := newQueueBroker(0, 0)
+	qb := newQueueBroker(0, 0, nil)
 	assert.NotNil(t, qb)
 	assert.NoError(t, isConsistent(qb))
 
@@ -372,7 +372,7 @@ func TestQueuesOnTerminatingConsumer(t *testing.T) {
 }
 
 func TestQueues_ConsumerDistribution(t *testing.T) {
-	qb := newQueueBroker(0, 0)
+	qb := newQueueBroker(0, 0, nil)
 	assert.NotNil(t, qb)
 	assert.NoError(t, isConsistent(qb))
 
@@ -450,7 +450,7 @@ func TestQueuesConsistency(t *testing.T) {
 	}
 	for testName, testData := range tests {
 		t.Run(testName, func(t *testing.T) {
-			qb := newQueueBroker(0, testData.forgetDelay)
+			qb := newQueueBroker(0, testData.forgetDelay, nil)
 			assert.NotNil(t, qb)
 			assert.NoError(t, isConsistent(qb))
 
@@ -506,7 +506,7 @@ func TestQueues_ForgetDelay(t *testing.T) {
 	)
 
 	now := time.Now()
-	qb := newQueueBroker(0, forgetDelay)
+	qb := newQueueBroker(0, forgetDelay, nil)
 	assert.NotNil(t, qb)
 	assert.NoError(t, isConsistent(qb))
 
@@ -613,7 +613,7 @@ func TestQueues_ForgetDelay_ShouldCorrectlyHandleConsumerReconnectingBeforeForge
 	)
 
 	now := time.Now()
-	qb := newQueueBroker(0, forgetDelay)
+	qb := newQueueBroker(0, forgetDelay, nil)
 	assert.NotNil(t, qb)
 	assert.NoError(t, isConsistent(qb))
 
@@ -836,7 +836,7 @@ func getNextTenantForConsumer(qb *queueBroker, lastTenantIndex int, consumerID s
 }
 
 func newTestQueueBroker(maxTenantQueueSize int) *queueBroker {
-	return newQueueBroker(maxTenantQueueSize, 0)
+	return newQueueBroker(maxTenantQueueSize, 0, nil)
 }
 
 func TestQueueBroker_ReserveForTenant(t *testing.T) {
