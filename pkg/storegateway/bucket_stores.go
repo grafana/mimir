@@ -88,6 +88,7 @@ type BucketStores struct {
 	// Metrics.
 	syncTimes             prometheus.Histogram
 	syncLastSuccess       prometheus.Gauge
+	syncLastSuccessStart  prometheus.Gauge
 	tenantsDiscovered     prometheus.Gauge
 	tenantsSynced         prometheus.Gauge
 	blocksLoaded          *prometheus.Desc
@@ -190,6 +191,10 @@ func NewBucketStores(cfg tsdb.BlocksStorageConfig, cacheBucketID string, shardin
 		Name: "cortex_bucket_stores_blocks_last_successful_sync_timestamp_seconds",
 		Help: "Unix timestamp of the last successful blocks sync.",
 	})
+	u.syncLastSuccessStart = promauto.With(reg).NewGauge(prometheus.GaugeOpts{
+		Name: "cortex_bucket_stores_blocks_last_successful_sync_start_timestamp_seconds",
+		Help: "Unix timestamp of the start of the last successful blocks sync. The sync used the sharding configuration in effect at that time or later.",
+	})
 	u.tenantsDiscovered = promauto.With(reg).NewGauge(prometheus.GaugeOpts{
 		Name: "cortex_bucket_stores_tenants_discovered",
 		Help: "Number of tenants discovered in the bucket.",
@@ -262,6 +267,9 @@ func (u *BucketStores) syncUsersBlocksWithRetries(ctx context.Context, f func(co
 
 	var lastErr error
 	for retries.Ongoing() {
+		// The start is taken before the owned users are resolved, because that's when the shard sizes are first read.
+		start := time.Now()
+
 		userIDs, err := u.ownedUsers(ctx)
 		if err != nil {
 			lastErr = fmt.Errorf("list owned users: %w", err)
@@ -270,6 +278,7 @@ func (u *BucketStores) syncUsersBlocksWithRetries(ctx context.Context, f func(co
 		}
 		lastErr = u.syncUsersBlocks(ctx, userIDs, f)
 		if lastErr == nil {
+			u.syncLastSuccessStart.Set(float64(start.UnixNano()) / 1e9)
 			return nil
 		}
 
