@@ -53,7 +53,7 @@ local filename = 'mimir-remote-ruler-reads.json';
     )
     .addRowIf(
       $._config.autoscaling.ruler_querier.enabled,
-      $.row('Ruler-querier - autoscaling')
+      $.row($._databases.autoscaling.rows.ruler_querier.spec.title)
       .addPanel(
         $.autoScalingActualReplicas('ruler_querier')
       )

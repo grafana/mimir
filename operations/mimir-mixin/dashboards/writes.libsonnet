@@ -719,7 +719,7 @@ local filename = 'mimir-writes.json';
     )
     .addRowIf(
       $._config.autoscaling.ingester.enabled,
-      $.row('Ingester – autoscaling')
+      $.row($._databases.autoscaling.rows.ingester.spec.title)
       .addPanel(
         $.autoScalingActualReplicas('ingester')
       )

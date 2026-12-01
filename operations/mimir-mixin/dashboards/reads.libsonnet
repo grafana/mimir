@@ -138,11 +138,11 @@ local filename = 'mimir-reads.json';
     )
     .addRowIf(
       $._config.autoscaling.querier.enabled,
-      $.autoScalingRow('Querier – autoscaling', 'querier'),
+      $.autoScalingRow('querier'),
     )
     .addRowIf(
       $._config.autoscaling.store_gateway.enabled,
-      $.row('Store-gateway – autoscaling')
+      $.row($._databases.autoscaling.rows.store_gateway.spec.title)
       .addPanel(
         $.autoScalingActualReplicas('store_gateway')
       )

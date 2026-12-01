@@ -19,6 +19,12 @@ local dblib = import 'grafana-databases-lib/main.libsonnet';
       ruler_querier: cpuAndMemory { queries: { title: 'in-flight queries' } },
     };
 
+    // The title of a component in its autoscaling row, "<title> - autoscaling". Defaults to the
+    // component name in the style of Mimir's other row titles (query_frontend -> Query-frontend).
+    local titles = { block_builder: 'Block builder' };
+    local componentTitle(name) =
+      std.get($._config.autoscaling[name], 'title', std.get(titles, name, $.capitalize(std.strReplace(name, '_', '-'))));
+
     local componentScalers(name) = std.get(scalers, name, {}) + std.get($._config.autoscaling[name], 'scalers', {});
 
     // Series added to a component's replicas panel. The ingester's also show the spec and status
@@ -58,6 +64,7 @@ local dblib = import 'grafana-databases-lib/main.libsonnet';
       axisMin: 0,
       components: {
         [name]: {
+          title: componentTitle(name),
           hpaName: $._config.autoscaling[name].hpa_name,
           scalers: componentScalers(name),
           extraReplicaQueries: std.get(extraReplicaQueries, name, []),
