@@ -4,6 +4,8 @@
 
 ### Grafana Mimir
 
+* [ENHANCEMENT] Helm: Add `gateway.nginx.config.enableDebugEndpoints` to expose the Mimir debug endpoints (`/debug/pprof/*`, `/config`, `/runtime-config`) through the gateway nginx. Disabled by default. #6025
+
 * [CHANGE] Reject empty values for `-blocks-storage.tsdb.float-chunk-encoding` and the per-tenant `float_chunk_encoding` setting. Use `xor` or `xor2`, or omit the per-tenant setting to inherit the global value. #16718
 * [CHANGE] Distributor: `PushWrappers` must finish reading decoded request data before calling `next`. Copy values needed for post-push processing before forwarding the request. #16676
 * [CHANGE] Ingester: `cortex_ingester_ingested_samples_total` no longer counts samples that the TSDB drops at commit time because their series already has a sample at the same timestamp. Previously, every sample accepted at append time was counted as ingested, including these. Samples rejected at commit time for other reasons, such as out-of-order samples, are still counted. The dropped samples still count toward the `-ingester.instance-limits.max-ingestion-rate` limit and user stats, since they cost the full write path. #16347

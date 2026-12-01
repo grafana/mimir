@@ -3530,6 +3530,10 @@ gateway:
       serverSnippet: ""
       # -- Allows appending custom configuration to the http block
       httpSnippet: ""
+      # -- Exposes the Mimir debug endpoints (e.g. /debug/pprof, /config, /runtime-config) on the gateway.
+      # The endpoints are routed to the component that serves them. Disabled by default to avoid
+      # exposing potentially sensitive runtime information through the gateway.
+      enableDebugEndpoints: false
       # -- Allow to set client_max_body_size in the nginx configuration
       clientMaxBodySize: 540M
       # -- Allows to set a custom resolver
@@ -3693,6 +3697,41 @@ gateway:
               set $compactor {{ template "mimir.fullname" . }}-compactor.{{ .Release.Namespace }}.svc.{{ .Values.global.clusterDomain }};
               proxy_pass      http://$compactor:{{ include "mimir.serverHttpListenPort" . }}$request_uri;
             }
+
+            {{- if .Values.gateway.nginx.config.enableDebugEndpoints }}
+            # Debug endpoints. These are routed to the component that serves them.
+            # pprof and the runtime config endpoints are served by every component, so they
+            # are routed to the query-frontend (a stable, always-present component).
+            location = /debug/pprof/ {
+              set $query_frontend {{ template "mimir.fullname" . }}-query-frontend.{{ .Release.Namespace }}.svc.{{ .Values.global.clusterDomain }};
+              proxy_pass      http://$query_frontend:{{ include "mimir.serverHttpListenPort" . }}$request_uri;
+            }
+            location = /debug/pprof/cmdline {
+              set $query_frontend {{ template "mimir.fullname" . }}-query-frontend.{{ .Release.Namespace }}.svc.{{ .Values.global.clusterDomain }};
+              proxy_pass      http://$query_frontend:{{ include "mimir.serverHttpListenPort" . }}$request_uri;
+            }
+            location = /debug/pprof/profile {
+              set $query_frontend {{ template "mimir.fullname" . }}-query-frontend.{{ .Release.Namespace }}.svc.{{ .Values.global.clusterDomain }};
+              proxy_pass      http://$query_frontend:{{ include "mimir.serverHttpListenPort" . }}$request_uri;
+            }
+            location = /debug/pprof/symbol {
+              set $query_frontend {{ template "mimir.fullname" . }}-query-frontend.{{ .Release.Namespace }}.svc.{{ .Values.global.clusterDomain }};
+              proxy_pass      http://$query_frontend:{{ include "mimir.serverHttpListenPort" . }}$request_uri;
+            }
+            location = /debug/pprof/trace {
+              set $query_frontend {{ template "mimir.fullname" . }}-query-frontend.{{ .Release.Namespace }}.svc.{{ .Values.global.clusterDomain }};
+              proxy_pass      http://$query_frontend:{{ include "mimir.serverHttpListenPort" . }}$request_uri;
+            }
+            # Runtime configuration endpoints (served by every component).
+            location = /config {
+              set $query_frontend {{ template "mimir.fullname" . }}-query-frontend.{{ .Release.Namespace }}.svc.{{ .Values.global.clusterDomain }};
+              proxy_pass      http://$query_frontend:{{ include "mimir.serverHttpListenPort" . }}$request_uri;
+            }
+            location = /runtime-config {
+              set $query_frontend {{ template "mimir.fullname" . }}-query-frontend.{{ .Release.Namespace }}.svc.{{ .Values.global.clusterDomain }};
+              proxy_pass      http://$query_frontend:{{ include "mimir.serverHttpListenPort" . }}$request_uri;
+            }
+            {{- end }}
 
             {{- with .Values.gateway.nginx.config.serverSnippet }}
             {{ . | nindent 4 }}
