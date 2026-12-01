@@ -161,7 +161,14 @@ func (s *ShuffleShardingStrategy) FilterBlocks(_ context.Context, userID string,
 
 		// Keep the block if it is owned by the store-gateway in the secondary shard, which queriers don't use yet or anymore.
 		if secondary != nil {
-			if secondarySet, err := secondary.GetWithOptions(key, BlocksOwnerSync, ringOpts...); err == nil && secondarySet.Includes(s.instanceAddr) {
+			secondarySet, err := secondary.GetWithOptions(key, BlocksOwnerSync, ringOpts...)
+			if err != nil {
+				// Like for the primary shard, if an error occurs while checking the ring, we keep the previously loaded blocks.
+				if _, ok := loaded[blockID]; ok {
+					level.Warn(s.logger).Log("msg", "failed to check block owner in the secondary shard but block is kept because was previously loaded", "block", blockID, "err", err)
+					continue
+				}
+			} else if secondarySet.Includes(s.instanceAddr) {
 				continue
 			}
 		}

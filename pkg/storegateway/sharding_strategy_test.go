@@ -441,6 +441,25 @@ func TestShuffleShardingStrategy(t *testing.T) {
 				{instanceID: "instance-2", instanceAddr: "127.0.0.2", blocks: []ulid.ULID{block2, block4}},
 			},
 		},
+		"two ACTIVE instances and a PENDING one in the ring with RF = 1, SS = 1 and secondary SS = 3 (should keep the previously loaded blocks if the owner lookup in the secondary shard fails)": {
+			replicationFactor:  1,
+			dynamicReplication: false,
+			limits:             &shardingLimitsMock{storeGatewayTenantShardSize: 1, storeGatewayTenantShardSizeSecondary: 3},
+			setupRing: func(r *ring.Desc) {
+				r.AddIngester("instance-1", "127.0.0.1", "", []uint32{block1Hash + 1, block3Hash + 1}, ring.ACTIVE, registeredAt, false, time.Time{}, nil)
+				r.AddIngester("instance-2", "127.0.0.2", "", []uint32{block2Hash + 1}, ring.ACTIVE, registeredAt, false, time.Time{}, nil)
+				r.AddIngester("instance-3", "127.0.0.3", "", []uint32{block4Hash + 1}, ring.PENDING, registeredAt, false, time.Time{}, nil)
+			},
+			prevLoadedBlocks: map[string]map[ulid.ULID]struct{}{
+				"instance-2": {block2: {}, block4: {}},
+			},
+			expectedUsers: []usersExpectation{
+				{instanceID: "instance-2", instanceAddr: "127.0.0.2", users: []string{userID}},
+			},
+			expectedBlocks: []blocksExpectation{
+				{instanceID: "instance-2", instanceAddr: "127.0.0.2", blocks: []ulid.ULID{block2, block4}},
+			},
+		},
 		"two ACTIVE instances in the ring with RF = 1 and SS = 1 (should unload the previously loaded blocks once the secondary shard is removed)": {
 			replicationFactor:  1,
 			dynamicReplication: false,
