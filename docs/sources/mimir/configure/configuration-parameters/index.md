@@ -458,6 +458,12 @@ runtime_config:
   # CLI flag: -runtime-config.loader
   [loader: <string> | default = "yaml"]
 
+  # (advanced) If enabled, unknown fields in runtime configuration files are
+  # ignored with a warning log and metric instead of failing the reload. Useful
+  # for safe mixed-version rollouts and N -> N-1 rollbacks.
+  # CLI flag: -runtime-config.ignore-unknown-fields
+  [ignore_unknown_fields: <boolean> | default = false]
+
 # The memberlist block configures the Gossip memberlist.
 [memberlist: <memberlist>]
 

@@ -21919,6 +21919,17 @@
           "fieldFlag": "runtime-config.loader",
           "fieldType": "string",
           "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
+          "name": "ignore_unknown_fields",
+          "required": false,
+          "desc": "If enabled, unknown fields in runtime configuration files are ignored with a warning log and metric instead of failing the reload. Useful for safe mixed-version rollouts and N -\u003e N-1 rollbacks.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "runtime-config.ignore-unknown-fields",
+          "fieldType": "boolean",
+          "fieldCategory": "advanced"
         }
       ],
       "fieldValue": null,
