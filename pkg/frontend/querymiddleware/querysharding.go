@@ -326,7 +326,7 @@ func NewQuerySharder(
 // expr may be modified in place, including if an error is returned.
 //
 // Shard passes originalExpression, timeRange and lookbackDelta to the sharder's estimator. Shard calls
-// the estimator only if expr can be sharded, because an estimate can require a cache lookup.
+// the estimator only if expr can be sharded, because the shard count needs no estimate otherwise.
 //
 // If the query can't be sharded, Shard returns nil and no error, and expr is unchanged.
 func (s *QuerySharder) Shard(ctx context.Context, tenantIDs []string, expr parser.Expr, originalExpression string, timeRange types.QueryTimeRange, lookbackDelta time.Duration, requestedShardCount int, totalQueries int32) (parser.Expr, error) {
@@ -460,7 +460,7 @@ func (s *QuerySharder) getShardsForQuery(ctx context.Context, tenantIDs []string
 	}
 
 	// Get the estimate only after the checks and the limit above, and only if more than one shard is
-	// possible, so that a query that runs unsharded doesn't look it up. The estimate can only reduce
+	// possible, because a query that runs unsharded doesn't need it. The estimate can only reduce
 	// the shard count, so the limit gives the same result before or after it.
 	if totalShards > 1 && s.estimator != nil && s.maxSeriesPerShard > 0 {
 		seriesCount, err := s.estimator.EstimateSeriesCount(ctx, originalExpression, queryExpr, timeRange, lookbackDelta)
