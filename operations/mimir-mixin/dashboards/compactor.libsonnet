@@ -570,6 +570,6 @@ local fixTargetsForTransformations(panel, refIds) = panel {
     )
     .addRowIf(
       $._config.autoscaling.compactor.enabled,
-      $.autoScalingRow('Compactor – autoscaling', 'compactor'),
+      $.autoScalingRow('compactor'),
     ),
 }

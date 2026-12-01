@@ -782,19 +782,15 @@ local utils = import 'mixin-utils/utils.libsonnet';
   autoScalingFailuresPanel(componentName)::
     legacyPanel($._databases.autoscaling.panels[componentName].failures),
 
-  // autoScalingRow builds a row titled `title` holding the standard autoscaling panels of one of
-  // the components defined in $._config.autoscaling: replicas, desired replicas (per scaler for
-  // components scaled on CPU and memory) and failures.
-  autoScalingRow(title, componentName)::
-    std.foldl(
-      function(row, panel) row.addPanel(panel),
-      legacy.rowPanels($._databases.autoscaling.rows[componentName]),
-      $.row(title),
-    ),
+  // autoScalingRow builds the autoscaling row of one of the components defined in
+  // $._config.autoscaling: replicas, desired replicas (per scaler for components scaled on CPU and
+  // memory) and failures. The library titles it, so every dashboard shows the same title for the
+  // component; see databases.libsonnet.
+  autoScalingRow(componentName)::
+    legacy.row($._databases.autoscaling.rows[componentName], $.row),
 
   cpuAndMemoryBasedAutoScalingRow(componentTitle)::
-    local componentName = std.strReplace(std.asciiLower(componentTitle), '-', '_');
-    $.autoScalingRow('%s – autoscaling' % [componentTitle], componentName),
+    $.autoScalingRow(std.strReplace(std.asciiLower(componentTitle), '-', '_')),
 
   // ncSumCountRateStatPanel builds a stat panel that shows the summed rate of a histogram counter.
   ncSumCountRateStatPanel(metric, selectors, thresholds=[], unit='reqps', instant=true)::

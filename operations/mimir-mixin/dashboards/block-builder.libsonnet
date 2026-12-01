@@ -256,7 +256,7 @@ local filename = 'mimir-block-builder.json';
     )
     .addRowIf(
       $._config.autoscaling.block_builder.enabled,
-      $.autoScalingRow('Block builder - autoscaling', 'block_builder'),
+      $.autoScalingRow('block_builder'),
     )
     .addRow(
       $.row('Block-builder-scheduler resources')

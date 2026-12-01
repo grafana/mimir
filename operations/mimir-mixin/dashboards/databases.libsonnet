@@ -19,6 +19,14 @@ local dblib = import 'grafana-databases-lib/main.libsonnet';
       ruler_querier: cpuAndMemory { queries: { title: 'in-flight queries' } },
     };
 
+    // The title of a component in its autoscaling row, "<title> - autoscaling". Defaults to the
+    // component name in the style of Mimir's other row titles (query_frontend -> Query-frontend).
+    local titles = { block_builder: 'Block builder' };
+    local componentTitle(name) =
+      std.get($._config.autoscaling[name], 'title', std.get(titles, name, $.capitalize(std.strReplace(name, '_', '-'))));
+
+    local componentScalers(name) = std.get(scalers, name, {}) + std.get($._config.autoscaling[name], 'scalers', {});
+
     // Series added to a component's replicas panel. The ingester's also show the spec and status
     // replicas of the ReplicaTemplate its HPA scales.
     local replicaTemplateQuery(field) =
@@ -56,8 +64,9 @@ local dblib = import 'grafana-databases-lib/main.libsonnet';
       axisMin: 0,
       components: {
         [name]: {
+          title: componentTitle(name),
           hpaName: $._config.autoscaling[name].hpa_name,
-          scalers: std.get(scalers, name, {}) + std.get($._config.autoscaling[name], 'scalers', {}),
+          scalers: componentScalers(name),
           extraReplicaQueries: std.get(extraReplicaQueries, name, []),
         }
         for name in std.objectFields($._config.autoscaling)
@@ -76,5 +85,14 @@ local dblib = import 'grafana-databases-lib/main.libsonnet';
       Rollout-operator will keep ingester replicas updated based on the ReplicaTemplate spec field, and then update the template's status field once the ingester count changes.
     |||))
     + dblib.autoscaling.withPanelMixin('ingester', 'desiredReplicas', retitle('Desired replicas (ReplicaTemplate)'))
-    + dblib.autoscaling.withPanelMixin('ingester', 'failures', retitle('Autoscaler failures rate (ReplicaTemplate)')),
+    + dblib.autoscaling.withPanelMixin('ingester', 'failures', retitle('Autoscaler failures rate (ReplicaTemplate)'))
+    // Mimir titles a scaler's desired replicas panel like its other panels, with the qualifier last.
+    + std.foldl(
+      function(acc, name) acc + dblib.autoscaling.withPanelMixin(name, 'desiredReplicasByScaler', {
+        [scaler]+: retitle('Desired replicas (%s)' % std.get(componentScalers(name)[scaler], 'title', scaler))
+        for scaler in std.objectFields(componentScalers(name))
+      }),
+      std.objectFields($._config.autoscaling),
+      {},
+    ),
 }

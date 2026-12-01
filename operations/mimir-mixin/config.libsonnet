@@ -753,7 +753,7 @@
 
     // The configured hpa_name can be a regexp to support multiple deployments (e.g. multi-zone deployments).
     // A component can also set `scalers` (name -> { title, match (default '.*<name>.*') }) for one desired
-    // replicas panel per KEDA scaler; see dashboards/databases.libsonnet.
+    // replicas panel per KEDA scaler, and a `title` for its autoscaling row; see dashboards/databases.libsonnet.
     autoscaling: {
       query_frontend: {
         enabled: false,
