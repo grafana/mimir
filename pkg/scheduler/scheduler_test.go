@@ -1420,8 +1420,14 @@ func verifyQueryComponentUtilizationLeft(t *testing.T, scheduler *Scheduler) {
 	test.Poll(t, 2*time.Second, services.Terminated, func() interface{} {
 		return scheduler.State()
 	})
-	require.Zero(t, scheduler.queue.queryComponentUtilization.GetForComponent(Ingester))
-	require.Zero(t, scheduler.queue.queryComponentUtilization.GetForComponent(StoreGateway))
+	// The QuerierLoop handler decrements the utilization after it removes the request from the pending
+	// requests, and the scheduler does not wait for the handler to return when it stops.
+	test.Poll(t, 2*time.Second, 0, func() interface{} {
+		return scheduler.queue.queryComponentUtilization.GetForComponent(Ingester)
+	})
+	test.Poll(t, 2*time.Second, 0, func() interface{} {
+		return scheduler.queue.queryComponentUtilization.GetForComponent(StoreGateway)
+	})
 }
 
 type limits struct {
