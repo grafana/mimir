@@ -86,6 +86,8 @@ type Head struct {
 	lastWALTruncationTime    atomic.Int64
 	lastMemoryTruncationTime atomic.Int64
 	lastSeriesID             atomic.Uint64
+	// walReplaySource is "checkpoint" or "segment" while Init replays the WAL, for assertion details.
+	walReplaySource string
 	// All the ooo m-map chunks should be after this. This is used to truncate old ooo m-map chunks.
 	// This should be typecasted to chunks.ChunkDiskMapperRef after loading.
 	minOOOMmapRef atomic.Uint64
@@ -1067,13 +1069,16 @@ func (h *Head) Init(minValidTime int64) error {
 
 		// A corrupted checkpoint is a hard error for now and requires user
 		// intervention. There's likely little data that can be recovered anyway.
+		h.walReplaySource = "checkpoint"
 		if err := h.loadWAL(wlog.NewReader(sr), syms, multiRef, unknownSeriesRefs, mmappedChunks, oooMmappedChunks, lastMmapRef); err != nil {
 			return fmt.Errorf("backfill checkpoint: %w", err)
 		}
 		h.updateWALReplayStatusRead(startFrom)
 		startFrom++
 		h.logger.Info("WAL checkpoint loaded")
+		h.reachedWALReplayOfCheckpoint(dir)
 	}
+	h.walReplaySource = "segment"
 	checkpointReplayDuration := time.Since(checkpointReplayStart)
 
 	walReplayStart := time.Now()
@@ -1137,6 +1142,7 @@ func (h *Head) Init(minValidTime int64) error {
 				return &errLoadWbl{err}
 			}
 			h.logger.Info("WBL segment loaded", "segment", i, "maxSegment", endAt)
+			h.reachedWBLReplayOfSegment(i)
 			h.updateWALReplayStatusRead(i)
 		}
 	}
@@ -1896,12 +1902,16 @@ func (h *Head) truncateWAL(mint int64) error {
 	}
 
 	h.metrics.checkpointCreationTotal.Inc()
-	if _, err = wlog.Checkpoint(h.logger, h.wal, first, last, h.keepSeriesInWALCheckpointFn(mint), mint, h.opts.EnableSTStorage.Load()); err != nil {
+	stats, err := wlog.Checkpoint(h.logger, h.wal, first, last, h.keepSeriesInWALCheckpointFn(mint), mint, h.opts.EnableSTStorage.Load())
+	if err != nil {
 		h.metrics.checkpointCreationFail.Inc()
 		if _, ok := errors.AsType[*wlog.CorruptionErr](err); ok {
 			h.metrics.walCorruptionsTotal.Inc()
 		}
 		return fmt.Errorf("create checkpoint: %w", err)
+	}
+	if stats.DroppedSeries > 0 {
+		h.reachedCheckpointDroppingSeries(first, last, stats.DroppedSeries, stats.TotalSeries, mint)
 	}
 	if err := h.wal.Truncate(last + 1); err != nil {
 		// If truncating fails, we'll just try again at the next checkpoint.
@@ -2256,6 +2266,9 @@ func (h *Head) gc() (actualInOrderMint, minOOOTime int64, minMmapFile int) {
 	// deleted entirely.
 	deleted, affected, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualInOrderMint, minOOOTime, minMmapFile := h.series.gc(mint, minOOOMmapRef)
 	seriesRemoved := len(deleted)
+	if seriesRemoved > 0 {
+		reachedHeadGCRemovingSeries("gc", seriesRemoved)
+	}
 
 	h.metrics.seriesRemoved.Add(float64(seriesRemoved))
 	h.metrics.chunksRemoved.Add(float64(chunksRemoved))

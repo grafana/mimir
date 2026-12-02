@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/concurrency"
 	"github.com/grafana/dskit/services"
@@ -411,6 +412,12 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 			level.Warn(i.logger).Log("msg", "TSDB blocks compaction for user has failed", "user", userID, "err", err, "compactReason", reason)
 		} else {
 			level.Debug(i.logger).Log("msg", "TSDB blocks compaction completed successfully", "user", userID, "compactReason", reason)
+			switch {
+			case reason == "idle":
+				assert.Reachable("ingester compacted an idle TSDB head", map[string]any{"user": userID})
+			case force && forcedCompactionMaxTime != math.MaxInt64:
+				assert.Reachable("ingester compacted a TSDB head early", map[string]any{"user": userID, "max_time": forcedCompactionMaxTime})
+			}
 		}
 
 		minTimeAfter := userDB.Head().TimeBounds().MinTime

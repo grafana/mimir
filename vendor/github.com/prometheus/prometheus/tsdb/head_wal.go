@@ -532,6 +532,10 @@ Outer:
 
 	if foundSeriesForPriorSegments > 0 {
 		h.logger.Warn("Series reported as missing in prior segments but were found in this WAL segment", "count", foundSeriesForPriorSegments, "segment", r.Segment())
+		h.assertWALReplayFoundPriorSegmentRefs(r.Segment(), toDelete)
+	}
+	if len(multiRef) > 0 {
+		h.reachedWALReplayOfDuplicateSeriesRecords(r.Segment(), len(multiRef))
 	}
 
 	if unknownSampleRefs.Load()+unknownExemplarRefs.Load()+unknownHistogramRefs.Load()+unknownMetadataRefs.Load()+unknownTombstoneRefs.Load() > 0 {
@@ -568,6 +572,9 @@ Outer:
 			delete(unknownSeriesRefs.refs, walRef)
 		}
 		unknownSeriesRefs.mtx.Unlock()
+
+		h.assertWALReplayUnknownRefs(r.Segment(), toDelete, unknownSeriesRefs.refs,
+			unknownSampleRefs.Load(), unknownExemplarRefs.Load(), unknownHistogramRefs.Load(), unknownMetadataRefs.Load(), unknownTombstoneRefs.Load())
 
 		// Merge missing series refs in this segment into the global list.
 		globalMissingSeriesRefs.merge(unknownSeriesRefs.refs)
@@ -1231,6 +1238,7 @@ func (h *Head) loadWBL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[ch
 			"histograms", unknownHistogramRefs.Load(),
 			"mmap_markers", mmapMarkerUnknownRefs.Load(),
 		)
+		h.assertWBLReplayUnknownRefs(unknownSeriesRefs.refs, unknownSampleRefs.Load(), unknownHistogramRefs.Load(), mmapMarkerUnknownRefs.Load())
 
 		counterAddNonZero(h.metrics.wblReplayUnknownRefsTotal, float64(unknownSeriesRefs.count()), "series")
 		counterAddNonZero(h.metrics.wblReplayUnknownRefsTotal, float64(unknownSampleRefs.Load()), "samples")
@@ -2036,6 +2044,7 @@ Outer:
 	h.logger.Info("chunk snapshot loaded", "dir", dir, "num_series", numSeries, "duration", elapsed.String())
 	if unknownRefs > 0 {
 		h.logger.Warn("unknown series references during chunk snapshot replay", "count", unknownRefs)
+		assertChunkSnapshotReplayUnknownRefs(dir, int(unknownRefs))
 	}
 
 	return snapIdx, snapOffset, refSeries, nil

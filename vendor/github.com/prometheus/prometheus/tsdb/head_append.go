@@ -615,6 +615,7 @@ func (a *headAppenderBase) lockForAppend(s *memSeries) (*memSeries, error) {
 		}
 		lset := s.lset // Safe to access; the series is locked.
 		s.Unlock()
+		reachedAppendToGarbageCollectedSeries()
 
 		var err error
 		if s, _, err = a.getOrCreate(lset); err != nil {
@@ -1966,6 +1967,9 @@ func (a *headAppenderBase) Commit() (err error) {
 	}
 	// Release the reservations that protected newly indexed series before their first sample was queued.
 	a.releaseCreatedSeriesReservations()
+	if acc.floatOOORejected+acc.floatTooOldRejected+acc.floatOOBRejected+acc.histoOOORejected+acc.histoTooOldRejected+acc.histoOOBRejected > 0 {
+		reachedCommitRejectingLoggedSamples(acc)
+	}
 
 	h.metrics.outOfOrderSamples.WithLabelValues(sampleMetricTypeFloat).Add(float64(acc.floatOOORejected))
 	h.metrics.outOfOrderSamples.WithLabelValues(sampleMetricTypeHistogram).Add(float64(acc.histoOOORejected))
