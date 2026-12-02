@@ -13,15 +13,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// emptyRegexCache empties the compiled regexes kept, so a test sees only its own, and sets the bounds on them back after
-// it.
+// emptyRegexCache empties the compiled regexes kept, so a test sees only its own, and after it, empties them again and
+// sets the bounds on them back: a test may change a cached set to answer wrongly on purpose, which a later test with
+// the same pattern would otherwise get.
 func emptyRegexCache(t *testing.T) {
-	regexCache.Lock()
-	clear(regexCache.byPattern)
-	regexCache.bytes = 0
-	regexCache.Unlock()
+	empty := func() {
+		regexCache.Lock()
+		clear(regexCache.byPattern)
+		regexCache.bytes = 0
+		regexCache.Unlock()
+	}
+	empty()
 	t.Cleanup(func(total, each int) func() {
-		return func() { maxCachedRegexesBytes, maxCachedRegexBytes = total, each }
+		return func() {
+			empty()
+			maxCachedRegexesBytes, maxCachedRegexBytes = total, each
+		}
 	}(maxCachedRegexesBytes, maxCachedRegexBytes))
 }
 
