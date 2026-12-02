@@ -15,18 +15,19 @@ The package tests check authentication before admission, rejection before reques
 
 `TestQueryFrontendMemoryProtection` combines the production HTTP transport, query middleware, MQE planning, sharding, splitting, remote execution, response encoding, and heap sampler. It starts a fresh process for each query shape and admission setting to isolate its heap from other tests. It does not require Docker. The querier dispatcher executes queries against synthetic in-memory series. A channel carries serialized protobuf messages between the frontend and querier, replacing the scheduler and gRPC transport.
 
-Each case follows the same sequence:
+Each query shape is tested in 3 stages:
 
-1. Verify that a small query succeeds below the threshold.
-2. Admit the selected query shape and two one-hour range queries across two synthetic tenants. Wait until all three have passed admission before allowing execution.
-3. Hold their response bodies before consumption. The production response encoder retains the query results while these requests remain in flight.
-4. Wait for querier execution to finish, collect garbage, and assert that the retained heap exceeds the initial heap plus 8 MiB. Wait for the real sampler to report memory pressure.
-5. Send the selected query shape and a small query from both tenants. With admission enabled, assert four HTTP 429 responses, the memory error ID, the rejection counter, and no new entries into the query pipeline. With admission disabled, assert that all four requests succeed under the same retained load.
-6. Release the original responses and check their series and sample counts. After garbage collection and the next sample, verify that admission reopens and a new query succeeds.
+1. Stage 1: accept requests below the threshold. Verify that `vector(1)` succeeds, then submit the selected query shape and 2 range queries, each spanning 1 hour, across 2 synthetic tenants. All 3 requests pass admission because the sampled heap is below the threshold. A barrier prevents execution from starting until all 3 have been admitted.
+
+2. Stage 2: retain completed results and reject new requests. Allow the 3 queries to finish computing, but hold their response bodies before consumption. Their HTTP requests remain in flight because the responses have not been sent. The production encoder keeps the completed query results in memory. Collect garbage, assert that the retained heap exceeds the initial heap plus 8 MiB, and wait for the heap sampler to report memory pressure.
+
+   While those results are held, submit 1 query of the selected shape and 1 `vector(1)` query from each tenant: 4 new requests across 2 tenants. With admission enabled, all 4 must receive HTTP 429 before entering the query pipeline. Check the memory error ID and that the rejection counter equals 4. With admission disabled, all 4 must succeed under the same retained load. The 3 original requests remain admitted throughout this stage.
+
+3. Stage 3: accept new requests after pressure falls. Release the 3 original responses, require HTTP 200, and check their series and sample counts. Collect garbage and wait for the sampler to observe heap usage below the threshold. Verify that admission has reopened by submitting a new `vector(1)` request and requiring HTTP 200.
 
 The corpus covers nested counts, wide instant vectors, month-long range selectors, label joins, dense subqueries, fine-step range queries with an empty matcher, histogram range queries, and generated expressions. All metric names, labels, and data are synthetic. The data contains 256 primary series with 3,601 samples each, plus information and histogram series. The 30-day selector runs against one hour of data.
 
-This test proves that observed pressure from retained query results rejects new work while admitted requests finish. It deliberately controls response consumption to guarantee overlap. It does not measure each query shape's peak memory, reproduce historical incidents, or establish a safe production threshold. The static dataset and querier share the test process, but the pressure assertion runs after querier execution finishes and garbage collection removes temporary allocations.
+This test checks admission and recovery under pressure from completed query results retained in memory. It deliberately controls response consumption to guarantee overlap. It does not test memory growth during query computation, measure each query shape's peak memory, reproduce historical incidents, or establish a safe production threshold. The static dataset and querier share the test process, but the pressure assertion runs after querier execution finishes and garbage collection removes temporary allocations.
 
 ## Check the deployed service wiring
 
