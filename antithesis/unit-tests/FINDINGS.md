@@ -6,8 +6,8 @@ Compute budget for this task: 300 compute hours.
 
 | Run | Shard | Compute hours | Result |
 | --- | ----- | ------------- | ------ |
-| `3a8456a5f70ba929d918eb2add909c66-67-43` | write | 12 | 75 properties pass, 6 fail: 5 test failures (below), plus the expected `Containers joined the Antithesis network` |
-| `b597a0d724902e71cfec947d2a1c909b-67-43` | read | 24 | in progress |
+| `3a8456a5f70ba929d918eb2add909c66-67-43` | write | 12.3 | 75 properties pass, 6 fail: 5 test failures (below), plus the expected `Containers joined the Antithesis network` |
+| `b597a0d724902e71cfec947d2a1c909b-67-43` | read | 24 | 82 properties pass, 10 fail: 3 test failures (below), 6 `assert.Unreachable` reached on purpose by tests now skipped, and the expected network property |
 
 ## Harness and tooling issues
 
