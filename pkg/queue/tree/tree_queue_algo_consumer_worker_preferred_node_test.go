@@ -16,16 +16,16 @@ const (
 	unknownNode                 = "unknown"
 )
 
-func newConsumerWorkerFixedPriorityAlgoForTest() QueuingAlgorithm {
-	return NewConsumerWorkerFixedPriorityAlgo([]string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode})
+func newConsumerWorkerPreferredNodeAlgoForTest() QueuingAlgorithm {
+	return NewConsumerWorkerPreferredNodeAlgo([]string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode})
 }
 
 // An ingester request completes fast.
 // While the store-gateways are slow, a store-gateway request keeps its consumer-worker for many seconds.
-// A consumer-worker that prioritizes the ingester node must keep dequeuing from it while ingester requests wait.
-// Its priority node must not change when the tree deletes the empty ingester node and creates it again.
-func TestConsumerWorkerFixedPriority_IngesterWorkerStaysOnIngesterNode(t *testing.T) {
-	tree, err := NewTree(newConsumerWorkerFixedPriorityAlgoForTest())
+// A consumer-worker that prefers the ingester node must keep dequeuing from it while ingester requests wait.
+// Its preferred node must not change when the tree deletes the empty ingester node and creates it again.
+func TestConsumerWorkerPreferredNodeAlgo_IngesterWorkerStaysOnIngesterNode(t *testing.T) {
+	tree, err := NewTree(newConsumerWorkerPreferredNodeAlgoForTest())
 	require.NoError(t, err)
 
 	require.NoError(t, tree.EnqueueBackByPath(QueuePath{ingesterNode}, "ing-1"))
@@ -33,7 +33,7 @@ func TestConsumerWorkerFixedPriority_IngesterWorkerStaysOnIngesterNode(t *testin
 		require.NoError(t, tree.EnqueueBackByPath(QueuePath{storeGatewayNode}, obj))
 	}
 
-	// Worker 0 prioritizes the ingester node.
+	// Worker 0 prefers the ingester node.
 	path, obj := tree.Dequeue(&DequeueArgs{WorkerID: 0})
 	require.Equal(t, QueuePath{ingesterNode}, path)
 	require.Equal(t, "ing-1", obj)
@@ -46,16 +46,16 @@ func TestConsumerWorkerFixedPriority_IngesterWorkerStaysOnIngesterNode(t *testin
 	require.Equal(t, QueuePath{ingesterNode}, path, "worker 0 dequeued %v while an ingester request waits", obj)
 	require.Equal(t, "ing-2", obj)
 
-	// Worker 1 prioritizes the store-gateway node.
+	// Worker 1 prefers the store-gateway node.
 	path, obj = tree.Dequeue(&DequeueArgs{WorkerID: 1})
 	require.Equal(t, QueuePath{storeGatewayNode}, path)
 	require.Equal(t, "sg-1", obj)
 }
 
-// A consumer-worker whose priority node does not exist walks over the other nodes.
+// A consumer-worker whose preferred node does not exist walks over the other nodes.
 // The walk starts at WorkerID % the number of other nodes, and does not depend on the dequeues of other workers.
-func TestConsumerWorkerFixedPriority_WalkStartsAtWorkerID(t *testing.T) {
-	tree, err := NewTree(newConsumerWorkerFixedPriorityAlgoForTest())
+func TestConsumerWorkerPreferredNodeAlgo_WalkStartsAtWorkerID(t *testing.T) {
+	tree, err := NewTree(newConsumerWorkerPreferredNodeAlgoForTest())
 	require.NoError(t, err)
 
 	for _, obj := range []string{"ing-1", "ing-2"} {
@@ -65,7 +65,7 @@ func TestConsumerWorkerFixedPriority_WalkStartsAtWorkerID(t *testing.T) {
 		require.NoError(t, tree.EnqueueBackByPath(QueuePath{storeGatewayNode}, obj))
 	}
 
-	// Workers 2 and 3 prioritize the ingester-and-store-gateway node and the unknown node.
+	// Workers 2 and 3 prefer the ingester-and-store-gateway node and the unknown node.
 	// Neither node exists, so 2 other nodes exist.
 	for i, tc := range []struct {
 		workerID     int
@@ -95,15 +95,15 @@ func (a *skipNodeAlgo) dequeueSelectNode(node *Node) *Node {
 	return a.RoundRobinState.dequeueSelectNode(node)
 }
 
-// A consumer-worker whose priority node has nothing to dequeue for it walks to the other nodes.
-func TestConsumerWorkerFixedPriority_WalkAfterPriorityNodeHasNothing(t *testing.T) {
-	tree, err := NewTree(newConsumerWorkerFixedPriorityAlgoForTest(), &skipNodeAlgo{skip: ingesterNode})
+// A consumer-worker whose preferred node has nothing to dequeue for it walks to the other nodes.
+func TestConsumerWorkerPreferredNodeAlgo_WalkAfterPreferredNodeHasNothing(t *testing.T) {
+	tree, err := NewTree(newConsumerWorkerPreferredNodeAlgoForTest(), &skipNodeAlgo{skip: ingesterNode})
 	require.NoError(t, err)
 
 	require.NoError(t, tree.EnqueueBackByPath(QueuePath{ingesterNode, "tenant-1"}, "ing-1"))
 	require.NoError(t, tree.EnqueueBackByPath(QueuePath{storeGatewayNode, "tenant-1"}, "sg-1"))
 
-	// Worker 0 prioritizes the ingester node, which has nothing to dequeue for it.
+	// Worker 0 prefers the ingester node, which has nothing to dequeue for it.
 	path, obj := tree.Dequeue(&DequeueArgs{WorkerID: 0})
 	require.Equal(t, QueuePath{storeGatewayNode, "tenant-1"}, path)
 	require.Equal(t, "sg-1", obj)
@@ -120,10 +120,10 @@ func (a *visitAlgo) dequeueSelectNode(node *Node) *Node {
 	return nil
 }
 
-// The dequeue order is the priority node, if it exists, then the other nodes that exist.
-// The walk takes them in the order of the fixed list, then in the order of their first enqueue.
+// The dequeue order is the preferred node, if it exists, then the other nodes that exist.
+// The walk takes them in the order of preferredNodes, then in the order of their first enqueue.
 // It starts at WorkerID % the number of other nodes.
-func TestConsumerWorkerFixedPriority_DequeueOrder(t *testing.T) {
+func TestConsumerWorkerPreferredNodeAlgo_DequeueOrder(t *testing.T) {
 	const otherNode = "other"
 	for _, tc := range []struct {
 		nodes    []string
@@ -134,7 +134,7 @@ func TestConsumerWorkerFixedPriority_DequeueOrder(t *testing.T) {
 		{nodes: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode}, workerID: 1, expected: []string{storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode, ingesterNode}},
 		{nodes: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode}, workerID: 2, expected: []string{ingesterAndStoreGatewayNode, unknownNode, ingesterNode, storeGatewayNode}},
 		{nodes: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode}, workerID: 3, expected: []string{unknownNode, ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode}},
-		// Worker 4 has the priority node of worker 0, but its walk starts at 4 % 3 = 1.
+		// Worker 4 has the preferred node of worker 0, but its walk starts at 4 % 3 = 1.
 		{nodes: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode}, workerID: 4, expected: []string{ingesterNode, ingesterAndStoreGatewayNode, unknownNode, storeGatewayNode}},
 		{nodes: []string{storeGatewayNode, ingesterAndStoreGatewayNode, ingesterNode}, workerID: 3, expected: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode}},
 		{nodes: []string{storeGatewayNode, ingesterAndStoreGatewayNode, ingesterNode}, workerID: 7, expected: []string{storeGatewayNode, ingesterAndStoreGatewayNode, ingesterNode}},
@@ -145,7 +145,7 @@ func TestConsumerWorkerFixedPriority_DequeueOrder(t *testing.T) {
 		{nodes: []string{otherNode, ingesterNode}, workerID: 3, expected: []string{otherNode, ingesterNode}},
 	} {
 		visits := &visitAlgo{}
-		tree, err := NewTree(newConsumerWorkerFixedPriorityAlgoForTest(), visits)
+		tree, err := NewTree(newConsumerWorkerPreferredNodeAlgoForTest(), visits)
 		require.NoError(t, err)
 		for _, node := range tc.nodes {
 			require.NoError(t, tree.EnqueueBackByPath(QueuePath{node, "tenant-1"}, node))
@@ -157,11 +157,30 @@ func TestConsumerWorkerFixedPriority_DequeueOrder(t *testing.T) {
 	}
 }
 
-// With querier shuffle sharding, the priority node can hold only tenants of other consumers.
+// IsEmpty checks only the node itself, so the tree reports empty only when the algorithm deletes each node
+// that a dequeue empties.
+func TestConsumerWorkerPreferredNodeAlgo_DeletesEmptiedNode(t *testing.T) {
+	tree, err := NewTree(newConsumerWorkerPreferredNodeAlgoForTest(), NewRoundRobinState())
+	require.NoError(t, err)
+	require.NoError(t, tree.EnqueueBackByPath(QueuePath{ingesterNode, "tenant-1"}, "ing-1"))
+	require.NoError(t, tree.EnqueueBackByPath(QueuePath{storeGatewayNode, "tenant-1"}, "sg-1"))
+
+	// Worker 0 prefers ingester.
+	_, v := tree.Dequeue(&DequeueArgs{WorkerID: 0})
+	require.Equal(t, "ing-1", v)
+	require.Nil(t, tree.GetNode(QueuePath{ingesterNode}))
+	require.False(t, tree.IsEmpty())
+
+	_, v = tree.Dequeue(&DequeueArgs{WorkerID: 0})
+	require.Equal(t, "sg-1", v)
+	require.True(t, tree.IsEmpty())
+}
+
+// With querier shuffle sharding, the preferred node can hold only tenants of other consumers.
 // The consumer-worker then walks to a node that has a tenant for its consumer.
-func TestConsumerWorkerFixedPriority_ShuffleSharding(t *testing.T) {
+func TestConsumerWorkerPreferredNodeAlgo_ShuffleSharding(t *testing.T) {
 	tenants := NewTenantConsumerQueuingAlgorithm()
-	tree, err := NewTree(newConsumerWorkerFixedPriorityAlgoForTest(), tenants)
+	tree, err := NewTree(newConsumerWorkerPreferredNodeAlgoForTest(), tenants)
 	require.NoError(t, err)
 
 	require.NoError(t, tree.EnqueueBackByPath(QueuePath{ingesterNode, "tenant-a"}, "ing-a"))
@@ -169,28 +188,28 @@ func TestConsumerWorkerFixedPriority_ShuffleSharding(t *testing.T) {
 	tenants.SetConsumersForTenant("tenant-a", map[ConsumerID]struct{}{"consumer-2": {}})
 	tenants.SetConsumersForTenant("tenant-b", map[ConsumerID]struct{}{"consumer-1": {}})
 
-	// Worker 0 of consumer-1 prioritizes the ingester node, which has only a tenant of consumer-2.
+	// Worker 0 of consumer-1 prefers the ingester node, which has only a tenant of consumer-2.
 	path, obj := tree.Dequeue(&DequeueArgs{ConsumerID: "consumer-1", WorkerID: 0, LastTenantIndex: -1})
 	require.Equal(t, QueuePath{storeGatewayNode, "tenant-b"}, path)
 	require.Equal(t, "sg-b", obj)
 }
 
-// BenchmarkConsumerWorkerFixedPriorityAlgo_Dequeue compares a dequeue with today's root algorithm and with fixed priority.
+// BenchmarkConsumerWorkerPreferredNodeAlgo_Dequeue compares a dequeue with the queue priority algorithm and with the preferred node algorithm.
 // Each dequeue is for worker 0 of consumer-1.
-// Worker 0 has the ingester node as its fixed priority node.
-func BenchmarkConsumerWorkerFixedPriorityAlgo_Dequeue(b *testing.B) {
+// Worker 0 has the ingester node as its preferred node.
+func BenchmarkConsumerWorkerPreferredNodeAlgo_Dequeue(b *testing.B) {
 	roots := []struct {
 		name    string
 		newAlgo func() QueuingAlgorithm
 	}{
-		{name: "today", newAlgo: func() QueuingAlgorithm { return NewConsumerWorkerQueuePriorityAlgo() }},
-		{name: "fixed", newAlgo: newConsumerWorkerFixedPriorityAlgoForTest},
+		{name: "queue_priority", newAlgo: func() QueuingAlgorithm { return NewConsumerWorkerQueuePriorityAlgo() }},
+		{name: "preferred_node", newAlgo: newConsumerWorkerPreferredNodeAlgoForTest},
 	}
 	dequeueArgs := &DequeueArgs{ConsumerID: "consumer-1", WorkerID: 0, LastTenantIndex: newConsumerTenantIndex}
 
 	for _, root := range roots {
 		// The ingester queue is empty, so the tree has no ingester node.
-		b.Run(root.name+"/priority_node_empty", func(b *testing.B) {
+		b.Run(root.name+"/preferred_node_empty", func(b *testing.B) {
 			tree, err := NewTree(root.newAlgo(), NewRoundRobinState())
 			require.NoError(b, err)
 			for i := range 100 {
@@ -199,7 +218,7 @@ func BenchmarkConsumerWorkerFixedPriorityAlgo_Dequeue(b *testing.B) {
 			benchmarkDequeue(b, tree, dequeueArgs)
 		})
 
-		b.Run(root.name+"/priority_node_has_requests", func(b *testing.B) {
+		b.Run(root.name+"/preferred_node_has_requests", func(b *testing.B) {
 			tree, err := NewTree(root.newAlgo(), NewRoundRobinState())
 			require.NoError(b, err)
 			for i := range 100 {
@@ -211,9 +230,9 @@ func BenchmarkConsumerWorkerFixedPriorityAlgo_Dequeue(b *testing.B) {
 
 		// With querier shuffle sharding, the ingester node holds only tenants of consumer-2.
 		// The only tenant of consumer-1 is in the store-gateway node.
-		// Today's root algorithm does not walk, so its dequeue finds nothing.
+		// The queue priority algorithm does not walk, so its dequeue finds nothing.
 		for _, tenants := range []int{10, 100, 1000} {
-			b.Run(fmt.Sprintf("%s/priority_node_other_consumers_%d_tenants", root.name, tenants), func(b *testing.B) {
+			b.Run(fmt.Sprintf("%s/preferred_node_other_consumers_%d_tenants", root.name, tenants), func(b *testing.B) {
 				tenantAlgo := NewTenantConsumerQueuingAlgorithm()
 				tree, err := NewTree(root.newAlgo(), tenantAlgo)
 				require.NoError(b, err)

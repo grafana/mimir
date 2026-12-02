@@ -14,14 +14,11 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/go-kit/log"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 )
 
-// simulationEnvPrefix is the prefix of the environment variables that configure TestQueueSimulation_FixedPriorityQueueDimensions.
+// simulationEnvPrefix is the prefix of the environment variables that configure TestQueueSimulation_PreferredQueueDimensions.
 const simulationEnvPrefix = "MIMIR_QUEUE_SIMULATION"
 
 type simulationComponent struct {
@@ -48,8 +45,8 @@ func simulationUniform(lo, hi time.Duration) func(r *rand.Rand) time.Duration {
 	return func(r *rand.Rand) time.Duration { return lo + time.Duration(r.Float64()*float64(hi-lo)) }
 }
 
-// TestQueueSimulation_FixedPriorityQueueDimensions compares the queue wait per query component
-// with and without fixed priority queue dimensions.
+// TestQueueSimulation_PreferredQueueDimensions compares the queue wait per query component
+// with and without preferred queue dimensions.
 // Requests for each query component arrive as a Poisson process, and the consumers run in fake time.
 // The values below are for this simulation only.
 // They are not production values.
@@ -57,11 +54,10 @@ func simulationUniform(lo, hi time.Duration) func(r *rand.Rand) time.Duration {
 // The test runs only when MIMIR_QUEUE_SIMULATION=true, because each run takes several seconds.
 // Environment variables MIMIR_QUEUE_SIMULATION_<NAME> change the values, for example MIMIR_QUEUE_SIMULATION_QUERIERS=64.
 // MIMIR_QUEUE_SIMULATION_SCENARIOS selects scenarios by name, separated by commas.
-func TestQueueSimulation_FixedPriorityQueueDimensions(t *testing.T) {
+func TestQueueSimulation_PreferredQueueDimensions(t *testing.T) {
 	if os.Getenv(simulationEnvPrefix) != "true" {
 		t.Skip("set " + simulationEnvPrefix + "=true to run the simulation")
 	}
-	fixed := []string{ingesterQueueDimension, storeGatewayQueueDimension, ingesterAndStoreGatewayQueueDimension, UnknownDimension}
 	queriers := int(simulationEnvFloat("QUERIERS", 32))
 	workersPerQuerier := int(simulationEnvFloat("WORKERS_PER_QUERIER", 4))
 	// MIMIR_QUEUE_SIMULATION_SCALE_TO_QUERIERS adds queriers at MIMIR_QUEUE_SIMULATION_SCALE_AT_SECONDS, as querier autoscaling does.
@@ -136,12 +132,12 @@ func TestQueueSimulation_FixedPriorityQueueDimensions(t *testing.T) {
 			{dim: UnknownDimension, rate: rate(UnknownDimension, unknownRate), service: sc.unknown, serviceFactor: serviceFactor(UnknownDimension)},
 		}
 		for _, algo := range []struct {
-			name                         string
-			fixedPriorityQueueDimensions []string
-		}{{"today", nil}, {"fixed priority", fixed}} {
+			name                     string
+			preferredQueueDimensions []string
+		}{{"queue_priority", nil}, {"preferred_node", testPreferredQueueDimensions}} {
 			for seed := int64(1); seed <= seeds; seed++ {
 				synctest.Test(t, func(t *testing.T) {
-					waits, served, windows := runQueueSimulation(t, algo.fixedPriorityQueueDimensions, components, queriers, workersPerQuerier, scaleTo, scaleAt, horizon, warmup, seed)
+					waits, served, windows := runQueueSimulation(t, algo.preferredQueueDimensions, components, queriers, workersPerQuerier, scaleTo, scaleAt, horizon, warmup, seed)
 					line := fmt.Sprintf("%s, %d workers, %s, seed %d", sc.name, queriers*workersPerQuerier, algo.name, seed)
 					if scaleTo > queriers {
 						line = fmt.Sprintf("%s, %d to %d workers at %s, %s, seed %d", sc.name, queriers*workersPerQuerier, scaleTo*workersPerQuerier, scaleAt, algo.name, seed)
@@ -175,7 +171,7 @@ const simulationWindow = 10 * time.Second
 // The third result holds the queue waits of all requests, by query component and by arrival window of simulationWindow.
 // Arrivals do not slow down when a queue grows.
 // So under overload, only the served counts and the waits of the fast query components are comparable.
-func runQueueSimulation(t *testing.T, fixedPriorityQueueDimensions []string, components []simulationComponent, queriers, workersPerQuerier, scaleTo int, scaleAt, horizon, warmup time.Duration, seed int64) (map[string][]float64, map[string]int, map[string]map[int][]float64) {
+func runQueueSimulation(t *testing.T, preferredQueueDimensions []string, components []simulationComponent, queriers, workersPerQuerier, scaleTo int, scaleAt, horizon, warmup time.Duration, seed int64) (map[string][]float64, map[string]int, map[string]map[int][]float64) {
 	const tenantID = "0"
 	rng := rand.New(rand.NewSource(seed))
 
@@ -193,19 +189,7 @@ func runQueueSimulation(t *testing.T, fixedPriorityQueueDimensions []string, com
 	}
 	slices.SortFunc(arrivals, func(a, b arrival) int { return int(a.at - b.at) })
 
-	queue, err := New(
-		log.NewNopLogger(),
-		len(arrivals)+1,
-		0,
-		promauto.With(nil).NewGaugeVec(prometheus.GaugeOpts{}, []string{"user"}),
-		nil,
-		promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"user"}),
-		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
-		nil,
-		nil,
-		fixedPriorityQueueDimensions,
-	)
-	require.NoError(t, err)
+	queue, _ := newUnstartedTestQueueWith(t, len(arrivals)+1, testQueueOptions{preferredQueueDimensions: preferredQueueDimensions})
 	require.NoError(t, queue.starting(t.Context()))
 
 	var mu sync.Mutex

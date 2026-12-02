@@ -131,8 +131,8 @@ type Config struct {
 	QueueReservationEnabled     bool          `yaml:"queue_reservation_enabled" category:"experimental"`
 	QueueReservationTimeout     time.Duration `yaml:"queue_reservation_timeout" category:"experimental"`
 
-	FixedQueryComponentPriorityEnabled                      bool `yaml:"fixed_query_component_priority_enabled" category:"experimental"`
-	FixedQueryComponentPriorityStrongReadConsistencyEnabled bool `yaml:"fixed_query_component_priority_strong_read_consistency_enabled" category:"experimental"`
+	PreferredQueryComponentEnabled                      bool `yaml:"preferred_query_component_enabled" category:"experimental"`
+	PreferredQueryComponentStrongReadConsistencyEnabled bool `yaml:"preferred_query_component_strong_read_consistency_enabled" category:"experimental"`
 
 	GRPCClientConfig grpcclient.Config         `yaml:"grpc_client_config" doc:"description=This configures the gRPC client used to report errors back to the query-frontend."`
 	ServiceDiscovery schedulerdiscovery.Config `yaml:",inline"`
@@ -144,8 +144,8 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 	f.BoolVar(&cfg.QueueMaxWaitMetricEnabled, "query-scheduler.queue-max-wait-metric-enabled", true, "Enable the cortex_query_scheduler_queue_max_wait_seconds metric, which reports how long the oldest request still waiting in the queue has been waiting. Disabling it skips the per-tick scan over inflight requests.")
 	f.BoolVar(&cfg.MaxQueueLengthMetricEnabled, "query-scheduler.max-queue-length-metric-enabled", false, "Enable the cortex_query_scheduler_max_queue_length metric, which reports the per-tenant peak queue length observed since the last scrape. Disabling it skips per-tenant peak tracking on enqueue and dequeue.")
 	f.BoolVar(&cfg.QueueReservationEnabled, "query-scheduler.queue-reservation-enabled", false, "Enable queue reservation: a query-frontend that supports it reserves queue slots for a group of sub-requests before it sends them. The query-scheduler admits or rejects each reservation as a whole. An admitted sub-request uses an idle slot of its reservation, so the per-tenant limit does not reject it. A dequeue returns the slot to the reservation. Requires a query-frontend that also supports queue reservation; has no effect otherwise.")
-	f.BoolVar(&cfg.FixedQueryComponentPriorityEnabled, "query-scheduler.fixed-query-component-priority-enabled", false, "Give each querier worker connection a fixed query component to dequeue from first. The worker ID modulo 4 selects ingester, store-gateway, ingester-and-store-gateway or unknown. When its query component has no request for it, the worker tries the other query components in an order set by its worker ID. When disabled, the query component of a worker changes when a query component queue becomes empty or gets its first request. With -query-scheduler.fixed-query-component-priority-strong-read-consistency-enabled, the modulo is 5 and strong-read-consistency comes before unknown.")
-	f.BoolVar(&cfg.FixedQueryComponentPriorityStrongReadConsistencyEnabled, "query-scheduler.fixed-query-component-priority-strong-read-consistency-enabled", false, "Add strong-read-consistency before unknown to the fixed query components of -query-scheduler.fixed-query-component-priority-enabled. The worker ID modulo 5 then selects ingester, store-gateway, ingester-and-store-gateway, strong-read-consistency or unknown. Enable it only after every querier runs with -querier.strong-read-consistency-queue-enabled, which opens a 5th connection to each query-scheduler. Without the 5th connection, no worker of the querier dequeues from unknown first. Only applies when -query-scheduler.fixed-query-component-priority-enabled is true.")
+	f.BoolVar(&cfg.PreferredQueryComponentEnabled, "query-scheduler.preferred-query-component-enabled", false, "Give each querier worker connection a preferred query component to dequeue from first. The worker ID modulo 4 selects ingester, store-gateway, ingester-and-store-gateway or unknown. When its query component has no request for it, the worker tries the other query components. The worker ID and the queues that exist set the order. When disabled, the query component of a worker changes when a query component queue becomes empty or gets its first request. With -query-scheduler.preferred-query-component-strong-read-consistency-enabled, the modulo is 5 and strong-read-consistency comes before unknown. If -query-frontend.strong-read-consistency-queue-enabled is already on, enable both query-scheduler flags together.")
+	f.BoolVar(&cfg.PreferredQueryComponentStrongReadConsistencyEnabled, "query-scheduler.preferred-query-component-strong-read-consistency-enabled", false, "Add strong-read-consistency before unknown to the preferred query components of -query-scheduler.preferred-query-component-enabled. The worker ID modulo 5 then selects ingester, store-gateway, ingester-and-store-gateway, strong-read-consistency or unknown. Enable it only after every querier runs with -querier.strong-read-consistency-queue-enabled, which raises the minimum to 5 connections to each query-scheduler. With 4 connections, no worker of the querier dequeues from unknown first. Enable it before -query-frontend.strong-read-consistency-queue-enabled. Otherwise the strong-read-consistency queue has no worker that dequeues from it first. Only applies when -query-scheduler.preferred-query-component-enabled is true.")
 	f.DurationVar(&cfg.QueueReservationTimeout, "query-scheduler.queue-reservation-timeout", 5*time.Second, "Time after which the query-scheduler closes an open reservation and releases its idle queue slots, when no sub-request of the reservation is queued or running and none was inserted or finished in that time. Only applies when -query-scheduler.queue-reservation-enabled is true.")
 
 	cfg.GRPCClientConfig.CustomCompressors = []string{s2.Name}
@@ -238,16 +238,16 @@ func NewScheduler(cfg Config, limits Limits, log log.Logger, registerer promethe
 	queryComponentQueueMetrics := &queue.DimensionMetrics{
 		Dequeues: promauto.With(registerer).NewCounterVec(prometheus.CounterOpts{
 			Name: "cortex_query_scheduler_query_component_queue_dequeues_total",
-			Help: "Total number of times that querier workers dequeued a request, per query component queue. With -query-scheduler.fixed-query-component-priority-enabled, priority_query_component is the fixed priority query component of the worker. The outcome is priority when the request came from that query component, and walk when it came from another query component.",
-		}, []string{"query_component", "priority_query_component", "outcome"}),
+			Help: "Total number of times that querier workers dequeued a request, per query component queue. With -query-scheduler.preferred-query-component-enabled, preferred_query_component is the preferred query component of the worker. The outcome is preferred for a dequeue from the queue of that query component, and walk for a dequeue from another queue. Without the flag, both labels are empty.",
+		}, []string{"query_component", "preferred_query_component", "outcome"}),
 		NodeDeletions: promauto.With(registerer).NewCounterVec(prometheus.CounterOpts{
 			Name: "cortex_query_scheduler_query_component_queue_deletions_total",
 			Help: "Total number of times that a dequeue emptied a query component queue and deleted it.",
 		}, []string{"query_component"}),
 	}
 	for _, queryComponent := range []string{ingesterQueueDimension, storeGatewayQueueDimension, ingesterAndStoreGatewayQueueDimension, queue.UnknownDimension} {
-		// With fixed priority, the queue creates the priority series of each fixed priority query component.
-		if !cfg.FixedQueryComponentPriorityEnabled {
+		// With preferred query components, the queue creates the preferred series of each preferred query component.
+		if !cfg.PreferredQueryComponentEnabled {
 			queryComponentQueueMetrics.Dequeues.WithLabelValues(queryComponent, "", "")
 		}
 		queryComponentQueueMetrics.NodeDeletions.WithLabelValues(queryComponent)
@@ -318,20 +318,19 @@ func NewScheduler(cfg Config, limits Limits, log log.Logger, registerer promethe
 		NativeHistogramMinResetDuration: 1 * time.Hour,
 		NativeHistogramMaxBucketNumber:  100,
 	}, []string{"user", "additional_queue_dimensions"})
-	if dims := s.queue.fixedPriorityQueueDimensions; len(dims) > 0 {
-		// With fixed priority, the query_component label is the fixed priority query component of the connections.
+	connectedQuerierClientsOpts := prometheus.GaugeOpts{
+		Name: "cortex_query_scheduler_connected_querier_clients",
+		Help: "Number of querier worker clients currently connected to the query-scheduler.",
+	}
+	if dims := s.queue.preferredQueueDimensions; len(dims) > 0 {
+		// With preferred query components, the preferred_query_component label is the preferred query component of the connections.
 		for _, dim := range dims {
-			promauto.With(registerer).NewGaugeFunc(prometheus.GaugeOpts{
-				Name:        "cortex_query_scheduler_connected_querier_clients",
-				Help:        "Number of querier worker clients currently connected to the query-scheduler.",
-				ConstLabels: prometheus.Labels{"query_component": dim},
-			}, func() float64 { return s.queue.GetConnectedQuerierWorkersByFixedPriorityMetric(dim) })
+			opts := connectedQuerierClientsOpts
+			opts.ConstLabels = prometheus.Labels{"preferred_query_component": dim}
+			promauto.With(registerer).NewGaugeFunc(opts, func() float64 { return s.queue.GetConnectedQuerierWorkersByPreferredQueryComponentMetric(dim) })
 		}
 	} else {
-		s.connectedQuerierClients = promauto.With(registerer).NewGaugeFunc(prometheus.GaugeOpts{
-			Name: "cortex_query_scheduler_connected_querier_clients",
-			Help: "Number of querier worker clients currently connected to the query-scheduler.",
-		}, s.queue.GetConnectedQuerierWorkersMetric)
+		s.connectedQuerierClients = promauto.With(registerer).NewGaugeFunc(connectedQuerierClientsOpts, s.queue.GetConnectedQuerierWorkersMetric)
 	}
 	s.connectedFrontendClients = promauto.With(registerer).NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "cortex_query_scheduler_connected_frontend_clients",

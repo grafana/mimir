@@ -54,17 +54,18 @@ type queueBroker struct {
 
 	dimensionMetrics *DimensionMetrics
 	// countersByDimension holds the counters of dimensionMetrics, resolved at the first dequeue of
-	// each queue dimension and fixed priority queue dimension.
+	// each pair of queue dimension and preferred queue dimension. newQueueBroker resolves the
+	// preferred series of each preferred queue dimension at once.
 	countersByDimension map[dimensionCountersKey]dimensionCounters
-	// fixedPriorityQueueDimensions is nil without fixed priority.
-	fixedPriorityQueueDimensions []string
+	// preferredQueueDimensions is empty without preferred queue dimensions.
+	preferredQueueDimensions []string
 }
 
-// dimensionCountersKey holds the queue dimension of a dequeue and the fixed priority queue dimension of
-// the consumer-worker. The fixed priority queue dimension is empty without fixed priority.
+// dimensionCountersKey holds the queue dimension of a dequeue and the preferred queue dimension of
+// the consumer-worker. The preferred queue dimension is empty without preferred queue dimensions.
 type dimensionCountersKey struct {
-	dimension         string
-	priorityDimension string
+	dimension          string
+	preferredDimension string
 }
 
 type dimensionCounters struct {
@@ -73,21 +74,21 @@ type dimensionCounters struct {
 }
 
 // newQueueBroker returns a queueBroker. A nil dimensionMetrics turns the dimension counters off.
-// With empty fixedPriorityQueueDimensions, the root algorithm maps worker IDs to the queue dimensions that exist.
-// Otherwise each worker ID gets a fixed priority queue dimension from fixedPriorityQueueDimensions.
+// With empty preferredQueueDimensions, the root algorithm maps worker IDs to the queue dimensions that exist.
+// Otherwise each worker ID gets a preferred queue dimension from preferredQueueDimensions.
 func newQueueBroker(
 	maxTenantQueueSize int,
 	forgetDelay time.Duration,
 	dimensionMetrics *DimensionMetrics,
-	fixedPriorityQueueDimensions []string,
+	preferredQueueDimensions []string,
 ) *queueBroker {
 	qc := newConsumerConnections(forgetDelay)
 	tqas := newTenantConsumerAssignments()
 	var treeQueue tree.Tree
 	var err error
 	var rootAlgo tree.QueuingAlgorithm = tree.NewConsumerWorkerQueuePriorityAlgo()
-	if len(fixedPriorityQueueDimensions) > 0 {
-		rootAlgo = tree.NewConsumerWorkerFixedPriorityAlgo(fixedPriorityQueueDimensions)
+	if len(preferredQueueDimensions) > 0 {
+		rootAlgo = tree.NewConsumerWorkerPreferredNodeAlgo(preferredQueueDimensions)
 	}
 	algos := []tree.QueuingAlgorithm{
 		rootAlgo,              // root; algorithm selects query component based on worker ID
@@ -108,11 +109,11 @@ func newQueueBroker(
 		dimensionMetrics:          dimensionMetrics,
 		countersByDimension:       map[dimensionCountersKey]dimensionCounters{},
 
-		fixedPriorityQueueDimensions: fixedPriorityQueueDimensions,
+		preferredQueueDimensions: preferredQueueDimensions,
 	}
 	if dimensionMetrics != nil {
-		for _, dim := range fixedPriorityQueueDimensions {
-			qb.dimensionCounters(dimensionCountersKey{dimension: dim, priorityDimension: dim})
+		for _, dim := range preferredQueueDimensions {
+			qb.dimensionCounters(dimensionCountersKey{dimension: dim, preferredDimension: dim})
 		}
 	}
 
@@ -125,15 +126,15 @@ func (qb *queueBroker) dimensionCounters(key dimensionCountersKey) dimensionCoun
 		return counters
 	}
 	var outcome string
-	switch key.priorityDimension {
+	switch key.preferredDimension {
 	case "":
 	case key.dimension:
-		outcome = "priority"
+		outcome = "preferred"
 	default:
 		outcome = "walk"
 	}
 	counters := dimensionCounters{
-		dequeues:      qb.dimensionMetrics.Dequeues.WithLabelValues(key.dimension, key.priorityDimension, outcome),
+		dequeues:      qb.dimensionMetrics.Dequeues.WithLabelValues(key.dimension, key.preferredDimension, outcome),
 		nodeDeletions: qb.dimensionMetrics.NodeDeletions.WithLabelValues(key.dimension),
 	}
 	qb.countersByDimension[key] = counters
@@ -306,8 +307,8 @@ func (qb *queueBroker) dequeueItemForConsumer(
 	// empties it.
 	if qb.dimensionMetrics != nil {
 		counters := qb.dimensionCounters(dimensionCountersKey{
-			dimension:         queuePath[0],
-			priorityDimension: tree.FixedPriorityNode(qb.fixedPriorityQueueDimensions, dequeueReq.WorkerID),
+			dimension:          queuePath[0],
+			preferredDimension: tree.PreferredNode(qb.preferredQueueDimensions, dequeueReq.WorkerID),
 		})
 		counters.dequeues.Inc()
 		if qb.tree.GetNode(queuePath[:1]) == nil {

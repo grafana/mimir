@@ -3,16 +3,11 @@
 package queue
 
 import (
-	"context"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/go-kit/log"
-	"github.com/grafana/dskit/services"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 )
@@ -20,12 +15,10 @@ import (
 // While one query component is slow, its queue does not empty.
 // Requests for the other query component arrive in bursts.
 // Their queue empties between bursts.
-// With and without fixed priority queue dimensions, the queue must dequeue every request.
+// With and without preferred queue dimensions, the queue must dequeue every request.
 // The test logs the mean queue wait of the fast query component for each algorithm.
 // It does not compare the means, because they change from run to run.
-func TestQueue_FixedPriorityQueueDimensions_FastQueueWaitWhileOtherQueryComponentIsSlow(t *testing.T) {
-	fixedPriorityQueueDimensions := []string{ingesterQueueDimension, storeGatewayQueueDimension, ingesterAndStoreGatewayQueueDimension, UnknownDimension}
-
+func TestQueue_PreferredQueueDimensions_FastQueueWaitWhileOtherQueryComponentIsSlow(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
 		fastQueueDimension string
@@ -40,16 +33,16 @@ func TestQueue_FixedPriorityQueueDimensions_FastQueueWaitWhileOtherQueryComponen
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				dynamicWaits := fastQueueWaitsWhileOtherQueryComponentIsSlow(t, nil, tc.fastQueueDimension, tc.slowQueueDimension, tc.sparseEvery)
-				fixedWaits := fastQueueWaitsWhileOtherQueryComponentIsSlow(t, fixedPriorityQueueDimensions, tc.fastQueueDimension, tc.slowQueueDimension, tc.sparseEvery)
+				preferredWaits := fastQueueWaitsWhileOtherQueryComponentIsSlow(t, testPreferredQueueDimensions, tc.fastQueueDimension, tc.slowQueueDimension, tc.sparseEvery)
 
-				t.Logf("fast queue wait mean: dynamic priority %.4fs, fixed priority %.4fs", mean(dynamicWaits), mean(fixedWaits))
+				t.Logf("fast queue wait mean: queue priority algorithm %.4fs, preferred node algorithm %.4fs", mean(dynamicWaits), mean(preferredWaits))
 			})
 		})
 	}
 }
 
 // fastQueueWaitsWhileOtherQueryComponentIsSlow returns the queue wait in seconds of each request for fastQueueDimension.
-func fastQueueWaitsWhileOtherQueryComponentIsSlow(t *testing.T, fixedPriorityQueueDimensions []string, fastQueueDimension, slowQueueDimension string, sparseEvery int) []float64 {
+func fastQueueWaitsWhileOtherQueryComponentIsSlow(t *testing.T, preferredQueueDimensions []string, fastQueueDimension, slowQueueDimension string, sparseEvery int) []float64 {
 	const (
 		tenantID     = "0"
 		numConsumers = 4
@@ -71,19 +64,7 @@ func fastQueueWaitsWhileOtherQueryComponentIsSlow(t *testing.T, fixedPriorityQue
 		slowBacklog = 2 * numWorkers * int(numBursts*burstInterval/slowLatency)
 	)
 
-	queue, err := New(
-		log.NewNopLogger(),
-		slowBacklog+numBursts*burstSize+numSparse,
-		0,
-		promauto.With(nil).NewGaugeVec(prometheus.GaugeOpts{}, []string{"user"}),
-		nil,
-		promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"user"}),
-		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
-		nil,
-		nil,
-		fixedPriorityQueueDimensions,
-	)
-	require.NoError(t, err)
+	queue, _ := newUnstartedTestQueueWith(t, slowBacklog+numBursts*burstSize+numSparse, testQueueOptions{preferredQueueDimensions: preferredQueueDimensions})
 	require.NoError(t, queue.starting(t.Context()))
 
 	fastDimension := func(string) []string { return []string{fastQueueDimension} }
@@ -153,32 +134,14 @@ func fastQueueWaitsWhileOtherQueryComponentIsSlow(t *testing.T, fixedPriorityQue
 	return fastWaits
 }
 
-// With fixed priority, the queue counts the connected consumer-workers by their fixed priority queue dimension.
-func TestQueue_FixedPriorityQueueDimensions_ConnectedConsumerWorkers(t *testing.T) {
-	dimensions := []string{ingesterQueueDimension, storeGatewayQueueDimension, ingesterAndStoreGatewayQueueDimension, UnknownDimension}
-	queue, err := New(
-		log.NewNopLogger(),
-		1,
-		0,
-		promauto.With(nil).NewGaugeVec(prometheus.GaugeOpts{}, []string{"user"}),
-		nil,
-		promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"user"}),
-		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
-		nil,
-		nil,
-		dimensions,
-	)
-	require.NoError(t, err)
-	require.NoError(t, services.StartAndAwaitRunning(t.Context(), queue))
-	t.Cleanup(func() {
-		// t.Context() is already canceled when cleanup runs, so stop with a background context.
-		require.NoError(t, services.StopAndAwaitTerminated(context.Background(), queue))
-	})
+// With preferred queue dimensions, the queue counts the connected consumer-workers by their preferred queue dimension.
+func TestQueue_PreferredQueueDimensions_ConnectedConsumerWorkers(t *testing.T) {
+	queue, _ := newTestQueueWith(t, 1, testQueueOptions{preferredQueueDimensions: testPreferredQueueDimensions})
 
 	connected := func() map[string]float64 {
 		m := map[string]float64{}
-		for _, dim := range dimensions {
-			m[dim] = queue.GetConnectedConsumerWorkersByFixedPriorityMetric(dim)
+		for _, dim := range testPreferredQueueDimensions {
+			m[dim] = queue.GetConnectedConsumerWorkersByPreferredQueueDimensionMetric(dim)
 		}
 		return m
 	}
@@ -194,7 +157,7 @@ func TestQueue_FixedPriorityQueueDimensions_ConnectedConsumerWorkers(t *testing.
 	// The queue unregisters a connection asynchronously.
 	queue.SubmitUnregisterConsumerWorkerConn(conns[0])
 	require.Eventually(t, func() bool {
-		return queue.GetConnectedConsumerWorkersByFixedPriorityMetric(ingesterQueueDimension) == 1
+		return queue.GetConnectedConsumerWorkersByPreferredQueueDimensionMetric(ingesterQueueDimension) == 1
 	}, time.Second, time.Millisecond)
 	require.Equal(t, map[string]float64{ingesterQueueDimension: 1, storeGatewayQueueDimension: 2, ingesterAndStoreGatewayQueueDimension: 1, UnknownDimension: 1}, connected())
 }

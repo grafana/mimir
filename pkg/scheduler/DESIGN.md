@@ -614,11 +614,13 @@ gantt
 
 ```
 
-### Experimental: Fixed Query Component Priority per Querier-Worker
+### Experimental: Preferred Query Component per Querier-Worker
 
-Set `-query-scheduler.fixed-query-component-priority-enabled=true` to use this algorithm.
+Set `-query-scheduler.preferred-query-component-enabled=true` to use this algorithm.
 It is experimental and disabled by default.
-Set `-query-scheduler.fixed-query-component-priority-strong-read-consistency-enabled=true` as well to add the `strong-read-consistency` entry, see Strong Read Consistency Entry.
+The algorithm of the querier-worker partition above is the queue priority algorithm, `ConsumerWorkerQueuePriorityAlgo`.
+The algorithm of this section is the preferred node algorithm, `ConsumerWorkerPreferredNodeAlgo`.
+Set `-query-scheduler.preferred-query-component-strong-read-consistency-enabled=true` as well to add the `strong-read-consistency` entry, see Strong Read Consistency Entry.
 
 #### Problem: the Worker ID Mapping Changes with the Node Set
 
@@ -647,21 +649,21 @@ IEEE 802.1p marks each Ethernet frame with a priority, for example so that a swi
 A Frame Relay circuit has a committed information rate (CIR).
 The network also carries traffic above the CIR, up to an excess rate, when it has spare capacity.
 
-| Network                                                    | Query-scheduler with fixed priority                                    |
-| ---------------------------------------------------------- | ---------------------------------------------------------------------- |
-| Traffic class, marked with an IEEE 802.1p priority         | Query component queue dimension                                        |
-| Committed information rate (CIR) of a class                | Priority node of a quarter of the worker IDs                           |
-| Traffic above the CIR, when the network has spare capacity | A worker with no request on its priority node walks to the other nodes |
-| Packet drops make TCP senders slow down                    | Querier autoscaling adds workers                                       |
+| Network                                                    | Query-scheduler with preferred query components                         |
+| ---------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Traffic class, marked with an IEEE 802.1p priority         | Query component queue dimension                                         |
+| Committed information rate (CIR) of a class                | Preferred node of a quarter of the worker IDs                           |
+| Traffic above the CIR, when the network has spare capacity | A worker with no request on its preferred node walks to the other nodes |
+| Packet drops make TCP senders slow down                    | Querier autoscaling adds workers                                        |
 
 The model differs in these ways:
 
-- A CIR is a rate over time, but fixed priority commits a number of workers.
-  A worker goes back to its priority node after each request, so the two are close while request times are similar.
+- A CIR is a rate over time, but the preferred node algorithm commits a number of workers.
+  A worker goes back to its preferred node after each request, so the two are close while request times are similar.
 - Frame Relay marks traffic above the CIR as discard eligible, and drops it first in congestion.
-  Fixed priority drops nothing.
+  The preferred node algorithm drops nothing.
   A worker that walks keeps its request until the request completes.
-  So a walk to a slow queue keeps the worker away from its priority node for a long time.
+  So a walk to a slow queue keeps the worker away from its preferred node for a long time.
 - On slow links, a large frame delayed the small frames behind it.
   Link fragmentation and interleaving, for example FRF.12 for Frame Relay, split large frames so that voice frames could go between the fragments.
   A worker cannot split a request that it has.
@@ -670,39 +672,39 @@ The model differs in these ways:
 
 #### Algorithm
 
-The worker ID modulo 4 gives each querier-worker connection a fixed priority node from the fixed list
+The worker ID modulo 4 gives each querier-worker connection a preferred node from the preferred node list
 `[ingester, store-gateway, ingester-and-store-gateway, unknown]`.
-With the strong read consistency entry, the fixed list has 5 entries and the modulo is 5.
+With the strong read consistency entry, the preferred node list has 5 entries and the modulo is 5.
 The mapping does not depend on which nodes exist.
 So it does not change when the queue deletes or adds a node.
 
-1. The worker dequeues from its priority node first.
-1. When its priority node does not exist, or has no request for the worker, the worker walks over the other nodes that exist.
-1. The walk takes the other nodes in the order of the fixed list, from position `WorkerID % <number of other nodes>`.
-1. For its next request, the worker starts at its priority node again.
+1. The worker dequeues from its preferred node first.
+1. When its preferred node is missing or has no request for the worker, the worker walks over the other nodes that exist.
+1. The walk takes the other nodes in the order of the preferred node list, from position `WorkerID % <number of other nodes>`.
+1. For its next request, the worker starts at its preferred node again.
 
 The walk depends only on the worker ID and on the nodes that exist.
 Workers share no walk state.
 
-##### Diagram: Query Component Selection with Fixed Priority
+##### Diagram: Query Component Selection with Preferred Nodes
 
 ```mermaid
 ---
-title: Query Component Selection with Fixed Priority
+title: Query Component Selection with Preferred Nodes
 config:
   theme: default
 ---
 
 graph TB
     ask(["querier-worker asks for a request"])
-    priority["priority node = fixed list [WorkerID % length of the fixed list]"]
-    hasRequest{"priority node exists and has a request for the worker?"}
-    walk["walk = other nodes that exist, in fixed list order, from position WorkerID % their count"]
+    preferred["preferred node = preferred node list [WorkerID % length of the preferred node list]"]
+    hasRequest{"preferred node exists and has a request for the worker?"}
+    walk["walk = other nodes that exist, in preferred node list order, from position WorkerID % their count"]
     next{"next node in the walk has a request for the worker?"}
     dequeue(["select tenant by global tenant rotation, then dequeue"])
     wait(["no request for the worker"])
 
-    ask --> priority --> hasRequest
+    ask --> preferred --> hasRequest
     hasRequest -- yes --> dequeue
     hasRequest -- no --> walk --> next
     next -- yes --> dequeue
@@ -717,52 +719,55 @@ The worker IDs are those of one querier with 4 connections to this query-schedul
 The `store-gateway` and `ingester-and-store-gateway` queues have a backlog, and the `unknown` queue is empty.
 The `ingester` queue empties and gets new requests many times.
 
-| Nodes that exist, in node order                                                    | Worker IDs that try `ingester` first, today | Worker IDs that try `ingester` first, fixed priority |
-| ---------------------------------------------------------------------------------- | ------------------------------------------- | ---------------------------------------------------- |
-| `ingester`, `store-gateway`, `ingester-and-store-gateway`                          | 0, 3                                        | 0, 3                                                 |
-| `store-gateway`, `ingester-and-store-gateway` (the `ingester` queue is empty)      | none                                        | none                                                 |
-| `store-gateway`, `ingester`, `ingester-and-store-gateway` (`ingester` added again) | 1                                           | 0, 3                                                 |
-| `store-gateway`, `ingester-and-store-gateway`, `ingester` (`ingester` added again) | 2                                           | 0, 3                                                 |
+| Nodes that exist, in node order                                                    | Worker IDs that try `ingester` first, queue priority algorithm | Worker IDs that try `ingester` first, preferred node algorithm |
+| ---------------------------------------------------------------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------- |
+| `ingester`, `store-gateway`, `ingester-and-store-gateway`                          | 0, 3                                                           | 0, 3                                                           |
+| `store-gateway`, `ingester-and-store-gateway` (the `ingester` queue is empty)      | none                                                           | none                                                           |
+| `store-gateway`, `ingester`, `ingester-and-store-gateway` (`ingester` added again) | 1                                                              | 0, 3                                                           |
+| `store-gateway`, `ingester-and-store-gateway`, `ingester` (`ingester` added again) | 2                                                              | 0, 3                                                           |
 
-With fixed priority, worker 0 has `ingester` as its priority node.
-Worker 3 has `unknown` as its priority node.
+With preferred query components, worker 0 has `ingester` as its preferred node.
+Worker 3 has `unknown` as its preferred node.
 That node does not exist, so worker 3 walks, and its walk starts at `ingester`.
-Today, after the queue adds `ingester` again, the worker IDs that map to it depend on the index of the last dequeue.
+When `ingester` gets a new request, the queue adds its node again.
+With the queue priority algorithm, the worker IDs that map to it then depend on the index of the last dequeue.
 Those workers can hold slow requests for many seconds.
 
 ##### Cost of a Dequeue
 
-The tree deletes an empty node, so a check of an empty priority node is one map lookup.
-Fixed priority also builds the walk order on each dequeue.
-`BenchmarkConsumerWorkerFixedPriorityAlgo_Dequeue` in `pkg/queue/tree` measures the time per dequeue for one worker.
+The tree deletes an empty node, so a check of an empty preferred node is one map lookup.
+The preferred node algorithm also builds the walk order on each dequeue.
+`BenchmarkConsumerWorkerPreferredNodeAlgo_Dequeue` in `pkg/queue/tree` measures the time per dequeue for one worker.
 These are the ranges of 3 runs of 200,000 dequeues each, on a 10-core arm64 machine:
 
-| Priority node                                      | Today                        | Fixed priority                   |
+| Preferred node                                     | Queue priority algorithm     | Preferred node algorithm         |
 | -------------------------------------------------- | ---------------------------- | -------------------------------- |
 | Empty, so the queue deleted it                     | 0.29 to 0.66 µs              | 0.35 to 0.46 µs                  |
 | Has requests                                       | 0.64 µs                      | 0.36 to 0.44 µs                  |
 | Holds only tenants of other queriers, 1000 tenants | 114 to 117 µs, finds nothing | 48 µs, walks and finds a request |
 
-Fixed priority is not slower than today for an empty node or for a node with requests.
+The preferred node algorithm is not slower than the queue priority algorithm for an empty node or for a node with requests.
 Both times are small next to the time that a querier takes for a request.
 With querier shuffle sharding, the costly case is a node that holds only tenants of other queriers.
 The tenant algorithm then scans the shared tenant order, so the cost grows with the number of queued tenants.
 That cost is also on main.
 
-If the tree kept empty nodes, fixed priority would behave the same, because a worker would find its priority node empty and walk.
+If the tree kept empty nodes, the preferred node algorithm would behave the same, because a worker would find its preferred node empty and walk.
 A kept empty node adds one step to each walk that reaches it: the tree enters the node and returns at its `IsEmpty()` check.
 That step is not measured.
-The tree would also need an item count.
-`IsEmpty()` is non-recursive only while the tree deletes empty nodes, and the dispatcher loop in `pkg/queue/queue.go` runs while the tree is not empty.
-Without an item count, kept empty nodes would make the dispatcher try dequeues that find nothing.
-Today's algorithm with kept empty nodes would keep its mapping, but a worker that maps to an empty node would get no request.
-It would need a walk, and a fixed node order with a walk is fixed priority.
-So fixed priority keeps the deletion.
+`IsEmpty()` checks only the node itself, so its result is correct only while the tree deletes empty nodes.
+The dispatch loop in `pkg/queue/queue.go` runs while the tree is not empty.
+With kept empty nodes, that loop would need `ItemCount()`, which walks the whole tree, or a new item counter.
+Otherwise the loop would keep trying dequeues while all nodes are empty.
+With kept empty nodes, the queue priority algorithm would keep its mapping.
+But a worker that maps to an empty node would get no request.
+It would need a walk, and a fixed node order with a walk is the preferred node algorithm.
+So the preferred node algorithm keeps the deletion.
 
 #### Worker Connections per Query-Scheduler
 
 Each querier opens at least 4 connections to each query-scheduler.
-So each query component is the priority node of at least 1 worker of each querier.
+So each query component is the preferred node of at least 1 worker of each querier.
 The querier opens `max(-querier.max-concurrent, 4 × query-schedulers in use) / query-schedulers in use` connections to each query-scheduler in use.
 When the division has a remainder, some query-schedulers get one more connection.
 A query-scheduler that is not in use gets 4 connections.
@@ -773,10 +778,10 @@ A query-scheduler that is not in use gets 4 connections.
 | 12                        | 12                       | 6        | 4          | 4        |
 | 16                        | 16                       | 8        | 6, 5 and 5 | 4        |
 
-More connections give more priority workers, in the order of the fixed list.
-With 6 connections, `ingester` and `store-gateway` get 2 priority workers each, see Workers per Querier.
+More connections give more workers that prefer a query component, in the order of the preferred node list.
+With 6 connections, 2 workers prefer `ingester` and 2 prefer `store-gateway`, see Workers per Querier.
 
-4 or more contiguous worker IDs give each query component a priority worker.
+4 or more contiguous worker IDs, or 5 or more with `-query-scheduler.preferred-query-component-strong-read-consistency-enabled`, give each query component a worker that prefers it.
 A disconnect can leave a gap in the worker IDs of a querier, until a new connection takes the lowest free worker ID:
 
 - A connection that fails connects again after 250 ms to 2 s, and takes the lowest free worker ID.
@@ -791,7 +796,7 @@ A disconnect can leave a gap in the worker IDs of a querier, until a new connect
   A new connection takes worker ID 3, because it is the lowest free worker ID.
   So the gap stays until the querier opens a new connection to that query-scheduler, or until the connection with worker ID 4 connects again.
 
-Priority workers of each query component:
+Workers that prefer each query component:
 
 | Connections of one querier to a query-scheduler | `ingester` | `store-gateway` | `ingester-and-store-gateway` | `unknown` |
 | ----------------------------------------------- | ---------- | --------------- | ---------------------------- | --------- |
@@ -800,37 +805,37 @@ Priority workers of each query component:
 | 8                                               | 2          | 2               | 2                            | 2         |
 | 4, with the worker IDs 0, 1, 2 and 4            | 2          | 1               | 1                            | 0         |
 
-A query component with fewer priority workers depends more on walks.
-A query component with no priority worker gets requests only from walks, so it can starve while the other queues have a backlog.
+A query component that fewer workers prefer depends more on walks.
+A query component that no worker prefers gets requests only from walks, so it can starve while the other queues have a backlog.
 
-With fixed priority, the `cortex_query_scheduler_connected_querier_clients` metric has a `query_component` label.
-The label is the fixed priority query component of the connections.
+With preferred query components, the `cortex_query_scheduler_connected_querier_clients` metric has a `preferred_query_component` label.
+The label is the preferred query component of the connections.
 
-With fixed priority, the `cortex_query_scheduler_query_component_queue_dequeues_total` metric has 2 more labels:
+With preferred query components, the `cortex_query_scheduler_query_component_queue_dequeues_total` metric has 2 more labels:
 
-- `priority_query_component` is the fixed priority query component of the worker.
-- `outcome` is `priority` when the request came from that query component, and `walk` when it came from another query component.
+- `preferred_query_component` is the preferred query component of the worker.
+- `outcome` is `preferred` for a dequeue from the queue of that query component, and `walk` for a dequeue from another queue.
 
-Without fixed priority, both labels are empty.
+Without preferred query components, both labels are empty.
 
 #### Strong Read Consistency Entry
 
 With `-query-frontend.strong-read-consistency-queue-enabled`, the query-frontend sends some strong read consistency requests to the `strong-read-consistency` queue.
-That queue dimension is not in the fixed list of 4 entries, so it is the priority node of no worker, see Caveats.
+That queue dimension is outside the preferred node list of 4 entries, so workers dequeue from it only in a walk, see Caveats.
 A querier with `-querier.strong-read-consistency-queue-enabled` opens at least 5 connections to each query-scheduler, and its worker 4 maps to `ingester`.
 
-`-query-scheduler.fixed-query-component-priority-strong-read-consistency-enabled` puts `strong-read-consistency` before `unknown` in the fixed list:
+`-query-scheduler.preferred-query-component-strong-read-consistency-enabled` puts `strong-read-consistency` before `unknown` in the preferred node list:
 `[ingester, store-gateway, ingester-and-store-gateway, strong-read-consistency, unknown]`.
-The worker ID modulo 5 then selects the priority node.
+The worker ID modulo 5 then selects the preferred node.
 
 The entry goes before `unknown` because of the walk start.
 The `unknown` queue is often empty.
 Assume that `unknown` has no request for worker 4, and that the other 4 nodes exist.
 The walk of worker 4 then starts at position 4 % 4 = 0, which is `ingester`.
-With `strong-read-consistency` after `unknown`, worker 3 has `unknown` as its priority node.
+With `strong-read-consistency` after `unknown`, worker 3 has `unknown` as its preferred node.
 Its walk then starts at position 3 % 4 = 3, which is `strong-read-consistency`.
 
-Priority workers of each query component, with the strong read consistency entry:
+Workers that prefer each query component, with the strong read consistency entry:
 
 | Connections of one querier to a query-scheduler | `ingester` | `store-gateway` | `ingester-and-store-gateway` | `strong-read-consistency` | `unknown` |
 | ----------------------------------------------- | ---------- | --------------- | ---------------------------- | ------------------------- | --------- |
@@ -843,10 +848,15 @@ Enable the flags in this order:
 
 1. `-querier.strong-read-consistency-queue-enabled` on every querier.
    Each querier then opens at least 5 connections to each query-scheduler.
-   With 4 connections, `unknown` gets no priority worker.
+   After step 2, a querier with 4 connections has no worker that prefers `unknown`.
+1. `-query-scheduler.preferred-query-component-strong-read-consistency-enabled` on every query-scheduler.
+   Before the next step, the `strong-read-consistency` queue gets no requests, so worker 3 always walks.
 1. `-query-frontend.strong-read-consistency-queue-enabled` on every query-frontend.
-   Before this step, the `strong-read-consistency` queue gets no requests, so worker 3 always walks.
-1. `-query-scheduler.fixed-query-component-priority-strong-read-consistency-enabled` on every query-scheduler.
+   If this step comes before step 2 while preferred query components are on, the `strong-read-consistency` queue gets workers only from walks.
+   It can then starve while the other queues have a backlog.
+
+If the query-frontend flag is already on, do step 1 first.
+Then enable `-query-scheduler.preferred-query-component-enabled` and `-query-scheduler.preferred-query-component-strong-read-consistency-enabled` together.
 
 #### Simulation
 
@@ -854,7 +864,7 @@ The simulation runs the real `Queue` code with fake time (`testing/synctest`).
 Requests for each query component arrive as a Poisson process.
 Each querier has 4 workers.
 The values below are for this simulation only.
-The test `TestQueueSimulation_FixedPriorityQueueDimensions` in `pkg/queue/queue_simulation_test.go` runs the simulation when the environment variable `MIMIR_QUEUE_SIMULATION` is `true`.
+The test `TestQueueSimulation_PreferredQueueDimensions` in `pkg/queue/queue_simulation_test.go` runs the simulation when the environment variable `MIMIR_QUEUE_SIMULATION` is `true`.
 Set `MIMIR_QUEUE_SIMULATION_SEEDS=10` for 10 runs, and `MIMIR_QUEUE_SIMULATION_QUERIERS=64` for 256 workers.
 
 | Query component              | Requests per second | Normal request time      | Slow request time   |
@@ -864,10 +874,11 @@ Set `MIMIR_QUEUE_SIMULATION_SEEDS=10` for 10 runs, and `MIMIR_QUEUE_SIMULATION_Q
 | `ingester-and-store-gateway` | 20                  | exponential, mean 200 ms | uniform, 10 to 40 s |
 | `unknown`                    | 5                   | exponential, mean 100 ms | uniform, 10 to 40 s |
 
-Each run lasts 120 s of fake time.
+Requests arrive for 120 s of fake time.
+The run then continues until the workers serve every request.
 The results ignore the requests of the first 30 s.
 Each value is the mean of 10 runs with different seeds.
-The results of today's algorithm vary more from run to run than the results of fixed priority.
+The results of the queue priority algorithm vary more from run to run than the results of the preferred node algorithm.
 Arrivals do not slow down when a queue grows.
 So a slow queue grows for the whole run, and the tables show `backlog` for its wait.
 In production, querier autoscaling adds workers, the fast queues drain, and the free workers then help to burn down the slow queue.
@@ -877,37 +888,37 @@ The simulation does not model either effect.
 Mean queue wait with 128 workers.
 I is `ingester`, SG is `store-gateway`, I+SG is `ingester-and-store-gateway` and U is `unknown`.
 
-| Slow queues    | Today, I | Today, SG | Today, I+SG | Today, U | Fixed, I | Fixed, SG | Fixed, I+SG | Fixed, U |
-| -------------- | -------- | --------- | ----------- | -------- | -------- | --------- | ----------- | -------- |
-| I and I+SG     | backlog  | 6.16 s    | backlog     | 0.38 s   | backlog  | 1.13 s    | backlog     | 0.80 s   |
-| SG and I+SG    | 17.9 s   | backlog   | backlog     | 0.60 s   | 2.90 s   | backlog   | backlog     | 0.002 s  |
-| I, SG and I+SG | backlog  | backlog   | backlog     | 0.73 s   | backlog  | backlog   | backlog     | 0.73 s   |
-| I+SG only      | 11.5 s   | 2.48 s    | backlog     | 0.06 s   | 16.4 s   | 1.20 s    | backlog     | 0.12 s   |
-| U only         | 13.0 s   | 2.16 s    | 0.83 s      | backlog  | 19.7 s   | 0.54 s    | 0.68 s      | backlog  |
+| Slow queues    | Queue priority, I | Queue priority, SG | Queue priority, I+SG | Queue priority, U | Preferred, I | Preferred, SG | Preferred, I+SG | Preferred, U |
+| -------------- | ----------------- | ------------------ | -------------------- | ----------------- | ------------ | ------------- | --------------- | ------------ |
+| I and I+SG     | backlog           | 6.16 s             | backlog              | 0.38 s            | backlog      | 1.13 s        | backlog         | 0.80 s       |
+| SG and I+SG    | 17.9 s            | backlog            | backlog              | 0.60 s            | 2.90 s       | backlog       | backlog         | 0.002 s      |
+| I, SG and I+SG | backlog           | backlog            | backlog              | 0.73 s            | backlog      | backlog       | backlog         | 0.73 s       |
+| I+SG only      | 11.5 s            | 2.48 s             | backlog              | 0.06 s            | 16.4 s       | 1.20 s        | backlog         | 0.12 s       |
+| U only         | 13.0 s            | 2.16 s             | 0.83 s               | backlog           | 19.7 s       | 0.54 s        | 0.68 s          | backlog      |
 
 Queue wait of the fast query component that each case puts at risk.
 The range of the run means is in brackets.
 
-| Slow queues | Wait of | Workers | Today, mean           | Today, p99 | Fixed priority, mean  | Fixed priority, p99 |
-| ----------- | ------- | ------- | --------------------- | ---------- | --------------------- | ------------------- |
-| I and I+SG  | SG      | 128     | 6.16 s (1.40 to 22.8) | 15.6 s     | 1.13 s (0.84 to 1.58) | 3.66 s              |
-| I and I+SG  | SG      | 256     | 3.25 s (0.96 to 5.49) | 10.3 s     | 0.42 s (0.31 to 0.48) | 1.55 s              |
-| SG and I+SG | I       | 128     | 17.9 s (11.0 to 26.5) | 36.2 s     | 2.90 s (2.15 to 4.52) | 10.1 s              |
-| SG and I+SG | I       | 256     | 4.97 s (1.82 to 13.4) | 10.8 s     | 0.33 s (0.22 to 0.60) | 1.62 s              |
-| I+SG only   | I       | 128     | 11.5 s (6.00 to 18.8) | 14.9 s     | 16.4 s (13.7 to 19.8) | 21.4 s              |
-| I+SG only   | I       | 256     | 3.28 s (2.03 to 4.41) | 8.44 s     | 0.81 s (0.41 to 1.26) | 4.86 s              |
-| U only      | I       | 128     | 13.0 s (9.37 to 17.2) | 16.8 s     | 19.7 s (17.0 to 22.0) | 26.2 s              |
-| U only      | I       | 256     | 0 s                   | 0 s        | 0 s                   | 0 s                 |
+| Slow queues | Wait of | Workers | Queue priority, mean  | Queue priority, p99 | Preferred, mean       | Preferred, p99 |
+| ----------- | ------- | ------- | --------------------- | ------------------- | --------------------- | -------------- |
+| I and I+SG  | SG      | 128     | 6.16 s (1.40 to 22.8) | 15.6 s              | 1.13 s (0.84 to 1.58) | 3.66 s         |
+| I and I+SG  | SG      | 256     | 3.25 s (0.96 to 5.49) | 10.3 s              | 0.42 s (0.31 to 0.48) | 1.55 s         |
+| SG and I+SG | I       | 128     | 17.9 s (11.0 to 26.5) | 36.2 s              | 2.90 s (2.15 to 4.52) | 10.1 s         |
+| SG and I+SG | I       | 256     | 4.97 s (1.82 to 13.4) | 10.8 s              | 0.33 s (0.22 to 0.60) | 1.62 s         |
+| I+SG only   | I       | 128     | 11.5 s (6.00 to 18.8) | 14.9 s              | 16.4 s (13.7 to 19.8) | 21.4 s         |
+| I+SG only   | I       | 256     | 3.28 s (2.03 to 4.41) | 8.44 s              | 0.81 s (0.41 to 1.26) | 4.86 s         |
+| U only      | I       | 128     | 13.0 s (9.37 to 17.2) | 16.8 s              | 19.7 s (17.0 to 22.0) | 26.2 s         |
+| U only      | I       | 256     | 0 s                   | 0 s                 | 0 s                   | 0 s            |
 
 Slow requests served from 30 s to 120 s with 128 workers:
 
-| Slow queues | Requests of     | Today | Fixed priority |
-| ----------- | --------------- | ----- | -------------- |
-| I and I+SG  | `ingester`      | 251   | 227            |
-| SG and I+SG | `store-gateway` | 202   | 154            |
+| Slow queues | Requests of     | Queue priority | Preferred |
+| ----------- | --------------- | -------------- | --------- |
+| I and I+SG  | `ingester`      | 251            | 227       |
+| SG and I+SG | `store-gateway` | 202            | 154       |
 
 The `store-gateway` needs few workers: 40 requests per second at 200 ms keep about 8 workers busy.
-A quarter of the workers have `store-gateway` as their priority node.
+A quarter of the workers have `store-gateway` as their preferred node.
 So the order of the walk has little effect on the `store-gateway` wait.
 The `ingester` needs about 40 busy workers.
 With 128 workers, that is more than its quarter, so it also needs the workers that walk to it.
@@ -915,36 +926,38 @@ With 128 workers, that is more than its quarter, so it also needs the workers th
 When only the `ingester-and-store-gateway` queue or only the `unknown` queue is slow, the walk start can send those workers to the slow queue first.
 For example, the `store-gateway` queue empties often.
 Worker 3 then sees only `ingester` and `ingester-and-store-gateway`, and its walk starts at `ingester-and-store-gateway`.
-With 128 workers, the `ingester` wait is then longer than today.
-With 256 workers, the `ingester` needs less than its quarter, and fixed priority is better than or equal to today in all cases.
+With 128 workers, the `ingester` wait is then longer than with the queue priority algorithm.
+With 256 workers, the `ingester` needs less than its quarter.
+The preferred node algorithm is then better than or equal to the queue priority algorithm in all cases.
 Querier autoscaling adds these workers, see Querier Autoscaling.
 A growing `ingester` queue also drives querier autoscaling.
-The Mimir jsonnet scales queriers on `cortex_query_scheduler_inflight_requests`, which counts the queued requests.
+The Mimir jsonnet scales queriers on `cortex_query_scheduler_inflight_requests`, which counts the queued requests and the requests in processing.
 
-More workers stay on the fast queues, so fixed priority completes fewer slow requests in the run.
+More workers stay on the fast queues, so the preferred node algorithm completes fewer slow requests in the run.
 
 Across query components, neither algorithm serves requests in enqueue order.
 A later request can go ahead of an earlier request to another query component.
 This happens when the next free worker tries the later request's query component first.
-With fixed priority, that worker is a priority worker of that query component, or a worker that walks to it first.
+With preferred query components, that worker prefers that query component, or walks to it first.
 
 ##### Workers per Querier
 
-The regression depends on how many workers have `ingester` as their priority node.
-With 5 workers per querier, workers 0 and 4 have `ingester` as their priority node.
+The regression depends on how many workers have `ingester` as their preferred node.
+With 5 workers per querier, workers 0 and 4 have `ingester` as their preferred node.
 With 6, workers 0 and 4 have `ingester`, and workers 1 and 5 have `store-gateway`.
 Set `MIMIR_QUEUE_SIMULATION_WORKERS_PER_QUERIER=5` and `MIMIR_QUEUE_SIMULATION_QUERIERS=26` for 130 workers.
 Set `MIMIR_QUEUE_SIMULATION_WORKERS_PER_QUERIER=6` and `MIMIR_QUEUE_SIMULATION_QUERIERS=21` for 126 workers.
 
 `ingester` queue wait with 126 to 130 workers, mean of 10 runs, range of the run means in brackets:
 
-| Slow queues | Today, 4 per querier  | Fixed, 4 per querier  | Today, 5 per querier  | Fixed, 5 per querier  | Today, 6 per querier  | Fixed, 6 per querier  |
-| ----------- | --------------------- | --------------------- | --------------------- | --------------------- | --------------------- | --------------------- |
-| I+SG only   | 10.6 s (6.10 to 18.4) | 16.4 s (12.2 to 19.8) | 20.2 s (8.31 to 30.9) | 0.76 s (0.20 to 2.28) | 38.2 s (35.6 to 42.6) | 6.14 s (2.98 to 8.69) |
-| U only      | 14.6 s (9.65 to 18.8) | 19.9 s (17.2 to 24.1) | 14.2 s (10.4 to 18.2) | 1.27 s (0.34 to 2.98) | 25.3 s (21.4 to 27.3) | 5.34 s (2.67 to 6.72) |
+| Slow queues | Queue priority, 4 per querier | Preferred, 4 per querier | Queue priority, 5 per querier | Preferred, 5 per querier | Queue priority, 6 per querier | Preferred, 6 per querier |
+| ----------- | ----------------------------- | ------------------------ | ----------------------------- | ------------------------ | ----------------------------- | ------------------------ |
+| I+SG only   | 10.6 s (6.10 to 18.4)         | 16.4 s (12.2 to 19.8)    | 20.2 s (8.31 to 30.9)         | 0.76 s (0.20 to 2.28)    | 38.2 s (35.6 to 42.6)         | 6.14 s (2.98 to 8.69)    |
+| U only      | 14.6 s (9.65 to 18.8)         | 19.9 s (17.2 to 24.1)    | 14.2 s (10.4 to 18.2)         | 1.27 s (0.34 to 2.98)    | 25.3 s (21.4 to 27.3)         | 5.34 s (2.67 to 6.72)    |
 
-With 6 workers per querier, `unknown` has 1 priority worker of 6.
-When `ingester`, `store-gateway` and `ingester-and-store-gateway` are all slow, the `unknown` wait is then 1.28 s (0.98 to 2.21), against 1.07 s (0.81 to 1.25) today.
+With 6 workers per querier, 1 worker of 6 prefers `unknown`.
+When `ingester`, `store-gateway` and `ingester-and-store-gateway` are all slow, the `unknown` wait is then 1.28 s (0.98 to 2.21).
+With the queue priority algorithm, it is 1.07 s (0.81 to 1.25).
 
 ##### Querier Autoscaling
 
@@ -957,16 +970,16 @@ The table gives the queue wait of the fast query component that each case puts a
 The runs start with 128 workers and have 256 workers from 60 s.
 The values are the mean of 5 runs:
 
-| Slow queues    | Wait of | Today, 30 to 60 s | Today, 60 to 90 s | Today, 90 to 120 s | Today, 150 to 180 s | Fixed, 30 to 60 s | Fixed, 60 to 90 s | Fixed, 90 to 120 s | Fixed, 150 to 180 s |
-| -------------- | ------- | ----------------- | ----------------- | ------------------ | ------------------- | ----------------- | ----------------- | ------------------ | ------------------- |
-| SG and I+SG    | I       | 7.66 s            | 8.95 s            | 6.77 s             | 11.6 s              | 4.43 s            | 0.54 s            | 0.27 s             | 0.19 s              |
-| I and I+SG     | SG      | 2.63 s            | 3.49 s            | 2.97 s             | 3.08 s              | 0.61 s            | 0.61 s            | 0.50 s             | 0.39 s              |
-| I, SG and I+SG | U       | 0.66 s            | 0.54 s            | 0.37 s             | 0.44 s              | 0.70 s            | 0.57 s            | 0.34 s             | 0.39 s              |
-| I+SG only      | I       | 9.36 s            | 7.31 s            | 3.26 s             | 0.87 s              | 11.6 s            | 2.69 s            | 0.45 s             | 0.24 s              |
-| U only         | I       | 10.1 s            | 1.20 s            | 0 s                | 0 s                 | 11.1 s            | 1.58 s            | 0 s                | 0 s                 |
+| Slow queues    | Wait of | Queue priority, 30 to 60 s | Queue priority, 60 to 90 s | Queue priority, 90 to 120 s | Queue priority, 150 to 180 s | Preferred, 30 to 60 s | Preferred, 60 to 90 s | Preferred, 90 to 120 s | Preferred, 150 to 180 s |
+| -------------- | ------- | -------------------------- | -------------------------- | --------------------------- | ---------------------------- | --------------------- | --------------------- | ---------------------- | ----------------------- |
+| SG and I+SG    | I       | 7.66 s                     | 8.95 s                     | 6.77 s                      | 11.6 s                       | 4.43 s                | 0.54 s                | 0.27 s                 | 0.19 s                  |
+| I and I+SG     | SG      | 2.63 s                     | 3.49 s                     | 2.97 s                      | 3.08 s                       | 0.61 s                | 0.61 s                | 0.50 s                 | 0.39 s                  |
+| I, SG and I+SG | U       | 0.66 s                     | 0.54 s                     | 0.37 s                      | 0.44 s                       | 0.70 s                | 0.57 s                | 0.34 s                 | 0.39 s                  |
+| I+SG only      | I       | 9.36 s                     | 7.31 s                     | 3.26 s                      | 0.87 s                       | 11.6 s                | 2.69 s                | 0.45 s                 | 0.24 s                  |
+| U only         | I       | 10.1 s                     | 1.20 s                     | 0 s                         | 0 s                          | 11.1 s                | 1.58 s                | 0 s                    | 0 s                     |
 
-After the scale-up, fixed priority drains the fast queue faster than today, except when only `unknown` is slow.
-With today's algorithm and slow store-gateways, the `ingester` wait stays above 6 s until the end of the run.
+After the scale-up, the preferred node algorithm drains the fast queue faster than the queue priority algorithm, except when only `unknown` is slow.
+With the queue priority algorithm and slow store-gateways, the `ingester` wait stays above 6 s until the end of the run.
 
 In the `flood` scenario, every arrival rate is 3 times higher from 30 s for 30 s, and no request is slow.
 With 128 workers, the `ingester` wait was 3.05 s at the mean and 7.58 s at p99 with both algorithms.
@@ -975,7 +988,7 @@ The simulation does not use querier shuffle sharding.
 Without it, both algorithms keep every worker busy while any queue has work.
 So a flood with no slow query component gives the same wait.
 
-The unit test `TestQueue_FixedPriorityQueueDimensions_FastQueueWaitWhileOtherQueryComponentIsSlow` runs a small version of both cases.
+The unit test `TestQueue_PreferredQueueDimensions_FastQueueWaitWhileOtherQueryComponentIsSlow` runs a small version of both cases.
 It logs the mean wait of the fast query component for both algorithms.
 It does not compare them, because the means change from run to run.
 
@@ -985,18 +998,19 @@ It does not compare them, because the means change from run to run.
   The position moved past each node that a walk dequeued from.
   So a worker that walked from the fast node often went to a slow node.
   A prototype of this walk is not in the repository.
-  In the unit test with 2 nodes, the prototype made the fast queue wait 3 to 5 times longer than today.
+  In the unit test with 2 nodes, the prototype made the fast queue wait 3 to 5 times longer than the queue priority algorithm.
 - **One walk cursor per worker.**
   The cursor moved past each node that the worker walked to, so the worker took one request from each node in turn.
   That gives each node an equal number of requests.
   It does not give each node an equal time.
   A worker that takes one 50 ms request and then one 25 s request spends almost all its time on the slow node.
   A prototype of this walk is not in the repository.
-  In the simulation with slow store-gateways and 128 workers, the prototype made the mean `ingester` wait about 2 times the mean of today's algorithm.
+  The simulation used slow store-gateways and 128 workers.
+  There, the mean `ingester` wait of the prototype was about 2 times that of the queue priority algorithm.
 - **A walk that always tries `ingester` first.**
   This gives the most workers to the `ingester` when the store-gateways are slow.
   When the ingesters are slow, every worker that walks goes to the slow `ingester` first.
-  The `ingester-and-store-gateway` queue then gets only the workers that have it as their priority node.
+  The `ingester-and-store-gateway` queue then gets only the workers that have it as their preferred node.
 
 #### Caveats
 
@@ -1004,17 +1018,16 @@ It does not compare them, because the means change from run to run.
   In the example, worker 3 walks to `ingester` first because 3 other nodes exist.
   With 2 other nodes, worker 3 walks to the second of them first.
   The same walk start makes the `ingester` wait longer when only `ingester-and-store-gateway` or only `unknown` is slow, see Simulation.
-- A worker still leaves its priority node when that node has no request at the time of the dequeue.
+- A worker still leaves its preferred node when that node has no request at the time of the dequeue.
   The worker can then hold a slow request for a long time.
-  Fixed priority makes the worker go back to its priority node after that request.
+  The preferred node algorithm makes the worker go back to its preferred node after that request.
   It does not keep the worker on the node.
 - With querier shuffle sharding, a node can hold only tenants of other queriers.
-  Today's algorithm then dequeues nothing for the worker, even when another node has a request for its querier.
-  Fixed priority walks to the other nodes.
-  So with shuffle sharding, fixed priority also keeps more workers busy.
+  The queue priority algorithm then dequeues nothing for the worker, even when another node has a request for its querier.
+  The preferred node algorithm walks to the other nodes.
+  So with shuffle sharding, the preferred node algorithm also keeps more workers busy.
   The simulation does not measure this.
-- A queue dimension that is not in the fixed list is the priority node of no worker.
-  Workers dequeue from it only in a walk.
+- Workers dequeue from a queue dimension outside the preferred node list only in a walk.
   While the other queues have a backlog, a walk finds a request before it reaches that queue, so the queue can starve.
   Without the strong read consistency entry, `strong-read-consistency` is such a queue dimension.
 - With ingest storage, a request with strong read consistency waits in the ingester.
@@ -1023,14 +1036,14 @@ It does not compare them, because the means change from run to run.
   The ingester does this in `enforceReadConsistency` in `pkg/ingester/ingester_query.go`.
   Without `-query-frontend.strong-read-consistency-queue-enabled`, the query-frontend picks the queue dimension from the request path and time range only.
   So these requests are in the `ingester`, `ingester-and-store-gateway` and `unknown` queues.
-  When ingesters lag, slow strong-consistency requests and fast eventual requests are in the same queues, and fixed priority does not separate them.
-  The `store-gateway` queue keeps its priority workers.
+  When ingesters lag, slow strong-consistency requests and fast eventual requests are in the same queues, and the preferred node algorithm does not separate them.
+  The `store-gateway` queue keeps the workers that prefer it.
   With the flag, the query-frontend sends some requests with strong read consistency to the `strong-read-consistency` queue.
   These are range, instant, query cost, label names, label values and MQE remote execution requests.
   A request that reads only store-gateways stays in the `store-gateway` queue.
   Other requests with strong read consistency stay in their query component queue.
   For example, series requests and remote read requests are in the `unknown` queue.
-  The strong read consistency entry gives the `strong-read-consistency` queue its own priority workers, see Strong Read Consistency Entry.
+  The strong read consistency entry gives the `strong-read-consistency` queue workers that prefer it, see Strong Read Consistency Entry.
 
 ### Benchmarks and Simulation
 

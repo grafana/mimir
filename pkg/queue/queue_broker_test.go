@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -1102,10 +1104,10 @@ func TestQueueBroker_RejectedPlainEnqueueDoesNotDuplicateTenantOrderEntry(t *tes
 	require.Equal(t, 1, count, "tenant-a must appear in the tenant order exactly once")
 }
 
-// With fixed priority queue dimensions, a worker keeps its priority queue dimension
+// With preferred queue dimensions, a worker keeps its preferred queue dimension
 // when the tree deletes the empty node of that dimension and creates it again.
-func TestQueueBroker_FixedPriorityQueueDimensions(t *testing.T) {
-	qb := newQueueBroker(10, 0, nil, []string{"ingester", "store-gateway", "ingester-and-store-gateway", UnknownDimension})
+func TestQueueBroker_PreferredQueueDimensions(t *testing.T) {
+	qb := newQueueBroker(10, 0, nil, testPreferredQueueDimensions)
 	qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1"))
 
 	enqueue := func(queueDimension, obj string) {
@@ -1131,46 +1133,88 @@ func TestQueueBroker_FixedPriorityQueueDimensions(t *testing.T) {
 	require.Equal(t, "sg-1", dequeue(1))
 }
 
-// An empty list of fixed priority queue dimensions selects the default root algorithm, as nil does.
-func TestQueueBroker_EmptyFixedPriorityQueueDimensions(t *testing.T) {
+// An empty list of preferred queue dimensions selects the default root algorithm, as nil does.
+func TestQueueBroker_EmptyPreferredQueueDimensions(t *testing.T) {
 	qb := newQueueBroker(10, 0, nil, []string{})
 	qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1"))
 
+	enqueue := func(queueDimension, obj string) {
+		require.NoError(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-1", queueDimension: queueDimension, item: obj}, 0))
+	}
+	dequeue := func(workerID int) Item {
+		item, _, _, err := qb.dequeueItemForConsumer(&ConsumerWorkerDequeueRequest{
+			ConsumerWorkerConn: &ConsumerWorkerConn{ConsumerID: "consumer-1", WorkerID: workerID},
+			lastTenantIndex:    TenantIndex{-1},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, item)
+		return item.item
+	}
+
+	enqueue("ingester", "ing-1")
+	enqueue("store-gateway", "sg-1")
+	enqueue("store-gateway", "sg-2")
+	require.Equal(t, "ing-1", dequeue(0))
+
+	// The default root algorithm puts the new ingester node after store-gateway, so worker 0 gets sg-1.
+	// With preferred queue dimensions, worker 0 would get ing-2.
+	enqueue("ingester", "ing-2")
+	require.Equal(t, "sg-1", dequeue(0))
+}
+
+// The dequeue counter labels a dequeue with the preferred queue dimension of the worker that dequeued it.
+func TestQueueBroker_DequeueCounterUsesThePreferredQueueDimensionOfTheWorker(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	metrics := &DimensionMetrics{
+		Dequeues:      promauto.With(reg).NewCounterVec(prometheus.CounterOpts{Name: "test_dimension_dequeues", Help: "Dequeues."}, []string{"dimension", "preferred_dimension", "outcome"}),
+		NodeDeletions: promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension"}),
+	}
+	qb := newQueueBroker(10, 0, metrics, []string{"ingester", "store-gateway"})
+	qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1"))
+
+	// Worker 1 has store-gateway as its preferred queue dimension, so it walks to ingester.
 	require.NoError(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-1", queueDimension: "ingester", item: "ing-1"}, 0))
 	item, _, _, err := qb.dequeueItemForConsumer(&ConsumerWorkerDequeueRequest{
-		ConsumerWorkerConn: &ConsumerWorkerConn{ConsumerID: "consumer-1", WorkerID: 0},
+		ConsumerWorkerConn: &ConsumerWorkerConn{ConsumerID: "consumer-1", WorkerID: 1},
 		lastTenantIndex:    TenantIndex{-1},
 	})
 	require.NoError(t, err)
 	require.NotNil(t, item)
 	require.Equal(t, "ing-1", item.item)
+
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP test_dimension_dequeues Dequeues.
+		# TYPE test_dimension_dequeues counter
+		test_dimension_dequeues{dimension="ingester",outcome="preferred",preferred_dimension="ingester"} 0
+		test_dimension_dequeues{dimension="ingester",outcome="walk",preferred_dimension="store-gateway"} 1
+		test_dimension_dequeues{dimension="store-gateway",outcome="preferred",preferred_dimension="store-gateway"} 0
+	`), "test_dimension_dequeues"))
 }
 
 // BenchmarkQueueBroker_DequeueDimensionCounters measures a dequeue with the dimension counters off and on.
 // Each dequeued item goes back to the queue, so the tree keeps its shape.
 func BenchmarkQueueBroker_DequeueDimensionCounters(b *testing.B) {
-	fixedPriority := []string{"ingester", "store-gateway", "ingester-and-store-gateway", UnknownDimension}
 	for _, tc := range []struct {
-		name          string
-		counters      bool
-		fixedPriority []string
-		dimension     string
+		name                string
+		counters            bool
+		preferredDimensions []string
+		dimension           string
 	}{
 		{name: "counters=off", dimension: "ingester"},
 		{name: "counters=on", counters: true, dimension: "ingester"},
-		// Worker 0 has ingester as its fixed priority queue dimension.
-		{name: "counters=on/fixed_priority/priority", counters: true, fixedPriority: fixedPriority, dimension: "ingester"},
-		{name: "counters=on/fixed_priority/walk", counters: true, fixedPriority: fixedPriority, dimension: "store-gateway"},
+		// Worker 0 has ingester as its preferred queue dimension.
+		{name: "counters=on/preferred/preferred", counters: true, preferredDimensions: testPreferredQueueDimensions, dimension: "ingester"},
+		{name: "counters=on/preferred/walk", counters: true, preferredDimensions: testPreferredQueueDimensions, dimension: "store-gateway"},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			var metrics *DimensionMetrics
 			if tc.counters {
 				metrics = &DimensionMetrics{
-					Dequeues:      promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension", "priority_dimension", "outcome"}),
+					Dequeues:      promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension", "preferred_dimension", "outcome"}),
 					NodeDeletions: promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension"}),
 				}
 			}
-			qb := newQueueBroker(1<<30, 0, metrics, tc.fixedPriority)
+			qb := newQueueBroker(1<<30, 0, metrics, tc.preferredDimensions)
 			qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(b.Context(), "consumer-1"))
 			for i := range 100 {
 				require.NoError(b, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-1", queueDimension: tc.dimension, item: i}, 0))

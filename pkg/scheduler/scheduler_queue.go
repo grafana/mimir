@@ -29,8 +29,8 @@ type schedulerQueue struct {
 	queue                     *queue.Queue
 	queryComponentUtilization *QueryComponentUtilization
 	limits                    Limits
-	// fixedPriorityQueueDimensions is nil without fixed priority.
-	fixedPriorityQueueDimensions []string
+	// preferredQueueDimensions is nil without preferred queue dimensions.
+	preferredQueueDimensions []string
 
 	subservicesWatcher *services.FailureWatcher
 }
@@ -47,13 +47,13 @@ func newSchedulerQueue(
 	reservationMetrics *queue.ReservationMetrics,
 	queryComponentQueueMetrics *queue.DimensionMetrics,
 ) (*schedulerQueue, error) {
-	var fixedPriorityQueueDimensions []string
-	if cfg.FixedQueryComponentPriorityEnabled {
-		fixedPriorityQueueDimensions = []string{ingesterQueueDimension, storeGatewayQueueDimension, ingesterAndStoreGatewayQueueDimension}
-		if cfg.FixedQueryComponentPriorityStrongReadConsistencyEnabled {
-			fixedPriorityQueueDimensions = append(fixedPriorityQueueDimensions, strongReadConsistencyQueueDimension)
+	var preferredQueueDimensions []string
+	if cfg.PreferredQueryComponentEnabled {
+		preferredQueueDimensions = []string{ingesterQueueDimension, storeGatewayQueueDimension, ingesterAndStoreGatewayQueueDimension}
+		if cfg.PreferredQueryComponentStrongReadConsistencyEnabled {
+			preferredQueueDimensions = append(preferredQueueDimensions, strongReadConsistencyQueueDimension)
 		}
-		fixedPriorityQueueDimensions = append(fixedPriorityQueueDimensions, queue.UnknownDimension)
+		preferredQueueDimensions = append(preferredQueueDimensions, queue.UnknownDimension)
 	}
 	q, err := queue.New(
 		logger,
@@ -65,7 +65,7 @@ func newSchedulerQueue(
 		enqueueDuration,
 		reservationMetrics,
 		queryComponentQueueMetrics,
-		fixedPriorityQueueDimensions,
+		preferredQueueDimensions,
 	)
 	if err != nil {
 		return nil, err
@@ -82,7 +82,7 @@ func newSchedulerQueue(
 		limits:                    limits,
 		subservicesWatcher:        services.NewFailureWatcher(),
 
-		fixedPriorityQueueDimensions: fixedPriorityQueueDimensions,
+		preferredQueueDimensions: preferredQueueDimensions,
 	}
 	sq.Service = services.NewBasicService(sq.starting, sq.running, sq.stopping).WithName("scheduler queue")
 	return sq, nil
@@ -201,8 +201,8 @@ func (sq *schedulerQueue) GetConnectedQuerierWorkersMetric() float64 {
 	return sq.queue.GetConnectedConsumerWorkersMetric()
 }
 
-func (sq *schedulerQueue) GetConnectedQuerierWorkersByFixedPriorityMetric(queryComponent string) float64 {
-	return sq.queue.GetConnectedConsumerWorkersByFixedPriorityMetric(queryComponent)
+func (sq *schedulerQueue) GetConnectedQuerierWorkersByPreferredQueryComponentMetric(queryComponent string) float64 {
+	return sq.queue.GetConnectedConsumerWorkersByPreferredQueueDimensionMetric(queryComponent)
 }
 
 func (sq *schedulerQueue) IsEmpty() bool {

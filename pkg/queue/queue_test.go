@@ -42,6 +42,10 @@ const (
 	ingesterAndStoreGatewayQueueDimension = "ingester-and-store-gateway"
 )
 
+// testPreferredQueueDimensions is the list of preferred queue dimensions that the scheduler uses without the strong read
+// consistency entry.
+var testPreferredQueueDimensions = []string{ingesterQueueDimension, storeGatewayQueueDimension, ingesterAndStoreGatewayQueueDimension, UnknownDimension}
+
 var secondQueueDimensionOptions = []string{
 	ingesterQueueDimension,
 	storeGatewayQueueDimension,
@@ -943,7 +947,7 @@ func TestQueue_trySendNextItemForConsumer_CountsEachDequeueOfAReEnqueuedItem(t *
 		require.NoError(t, testutil.GatherAndCompare(m.reg, strings.NewReader(fmt.Sprintf(`
 			# HELP test_dimension_dequeues
 			# TYPE test_dimension_dequeues counter
-			test_dimension_dequeues{dimension="ingester",outcome="",priority_dimension=""} %[1]d
+			test_dimension_dequeues{dimension="ingester",outcome="",preferred_dimension=""} %[1]d
 			# HELP test_dimension_node_deletions
 			# TYPE test_dimension_node_deletions counter
 			test_dimension_node_deletions{dimension="ingester"} %[1]d
