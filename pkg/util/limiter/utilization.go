@@ -35,8 +35,17 @@ type utilizationScanner interface {
 
 // combinedScanner scans /proc for CPU utilization and Go runtime for heap size.
 type combinedScanner struct {
-	proc              procfs.Proc
+	proc procfs.Proc
+	heapScanner
+}
+
+type heapScanner struct {
 	memoryTotalSample []metrics.Sample
+}
+
+func (s heapScanner) Scan() (float64, uint64, error) {
+	metrics.Read(s.memoryTotalSample)
+	return 0, s.memoryTotalSample[0].Value.Uint64(), nil
 }
 
 func (s combinedScanner) Scan() (float64, uint64, error) {
@@ -45,16 +54,15 @@ func (s combinedScanner) Scan() (float64, uint64, error) {
 		return 0, 0, fmt.Errorf("failed to get process stats: %w", err)
 	}
 
-	metrics.Read(s.memoryTotalSample)
-
-	return ps.CPUTime(), s.memoryTotalSample[0].Value.Uint64(), nil
+	_, heapSize, err := s.heapScanner.Scan()
+	return ps.CPUTime(), heapSize, err
 }
 
 func newCombinedScanner() (combinedScanner, error) {
 	p, err := procfs.Self()
 	return combinedScanner{
-		proc:              p,
-		memoryTotalSample: []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}},
+		proc:        p,
+		heapScanner: heapScanner{memoryTotalSample: []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}},
 	}, err
 }
 
@@ -130,6 +138,13 @@ func (l *UtilizationBasedLimiter) LimitingReason() string {
 }
 
 func (l *UtilizationBasedLimiter) starting(_ context.Context) error {
+	if l.cpuLimit == 0 {
+		// Memory-only limiting does not need /proc and must not fail open when CPU stats are unavailable.
+		l.utilizationScanner = heapScanner{memoryTotalSample: []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}}
+		l.compute(time.Now)
+		return nil
+	}
+
 	var err error
 	l.utilizationScanner, err = newCombinedScanner()
 	if err != nil {

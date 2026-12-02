@@ -1101,14 +1101,33 @@ func (t *Mimir) initQueryFrontend() (serv services.Service, err error) {
 		// required for WrapTripperware to see the policy set when computing the cache key.
 		wrappedHandler = querier_labelaccess.NewLabelAccessMiddleware(util_log.Logger).Wrap(wrappedHandler)
 	}
-	t.API.RegisterQueryFrontendHandler(wrappedHandler, t.BuildInfoHandler, t.Cfg.Frontend.Handler.MaxBodySize)
+
+	frontendServices := []services.Service{frontend}
+	var admission middleware.Interface
+	if t.Cfg.Frontend.MemoryUtilizationLimit > 0 {
+		memoryLimiter := limiter.NewUtilizationBasedLimiter(0, t.Cfg.Frontend.MemoryUtilizationLimit, false,
+			util_log.Logger, prometheus.WrapRegistererWithPrefix("cortex_query_frontend_", t.Registerer))
+		frontendServices = append(frontendServices, memoryLimiter)
+		admission = transport.NewMemoryLimitMiddleware(memoryLimiter, t.Registerer)
+	}
+
+	t.API.RegisterQueryFrontendHandler(wrappedHandler, t.BuildInfoHandler, t.Cfg.Frontend.Handler.MaxBodySize, admission)
+
+	manager, err := services.NewManager(frontendServices...)
+	if err != nil {
+		return nil, err
+	}
 
 	w := services.NewFailureWatcher()
+	w.WatchManager(manager)
 	return services.NewBasicService(func(_ context.Context) error {
-		w.WatchService(frontend)
 		// Note that we pass an independent context to the service, since we want to
 		// delay stopping it until in-flight requests are waited on.
-		return services.StartAndAwaitRunning(context.Background(), frontend)
+		if err := services.StartManagerAndAwaitHealthy(context.Background(), manager); err != nil {
+			manager.StopAsync()
+			return err
+		}
+		return nil
 	}, func(serviceContext context.Context) error {
 		select {
 		case <-serviceContext.Done():
@@ -1118,7 +1137,7 @@ func (t *Mimir) initQueryFrontend() (serv services.Service, err error) {
 		}
 	}, func(_ error) error {
 		handler.Stop()
-		return services.StopAndAwaitTerminated(context.Background(), frontend)
+		return services.StopManagerAndAwaitStopped(context.Background(), manager)
 	}), nil
 }
 

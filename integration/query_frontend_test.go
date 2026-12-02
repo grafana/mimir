@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -42,11 +43,33 @@ type queryFrontendTestConfig struct {
 	setup                       func(t *testing.T, s *e2e.Scenario) (configFile string, flags map[string]string)
 	withHistograms              bool
 	remoteExecutionEnabled      bool
+	memoryUtilizationLimit      uint64
+	queryWorkload               func(t *testing.T, distributor, frontend *e2emimir.MimirService)
+	shardedQueries              bool
+	disableResultsCache         bool
 
 	// useMQEForSplittingAndCaching runs time-splitting, results caching and subquery spin-off inside the
 	// Mimir query engine (MQE) instead of in the query-frontend middleware. It requires remote execution
 	// and sharding inside MQE, both of which are enabled automatically when this is set.
 	useMQEForSplittingAndCaching bool
+}
+
+func TestQueryFrontendMemoryUtilizationLimit(t *testing.T) {
+	for _, limit := range []uint64{0, 1, 1 << 40} {
+		t.Run(strconv.FormatUint(limit, 10), func(t *testing.T) {
+			runQueryFrontendTest(t, queryFrontendTestConfig{
+				memoryUtilizationLimit:       limit,
+				remoteExecutionEnabled:       true,
+				useMQEForSplittingAndCaching: true,
+				setup: func(t *testing.T, s *e2e.Scenario) (string, map[string]string) {
+					flags := mergeFlags(BlocksStorageFlags(), BlocksStorageS3Flags())
+					minio := e2edb.NewMinio(9000, flags["-blocks-storage.s3.bucket-name"])
+					require.NoError(t, s.StartAndWaitReady(minio))
+					return "", flags
+				},
+			})
+		})
+	}
 }
 
 func TestQueryFrontendWithBlocksStorageViaCommonFlags(t *testing.T) {
@@ -291,12 +314,13 @@ func runQueryFrontendTest(t *testing.T, cfg queryFrontendTestConfig) {
 	configFile, flags := cfg.setup(t, s)
 
 	flags = mergeFlags(flags, map[string]string{
+		"-query-frontend.memory-utilization-limit":                                 strconv.FormatUint(cfg.memoryUtilizationLimit, 10),
 		"-querier.max-partial-query-length":                                        "30d",
-		"-query-frontend.cache-results":                                            "true",
+		"-query-frontend.cache-results":                                            strconv.FormatBool(!cfg.disableResultsCache),
 		"-query-frontend.results-cache.backend":                                    "memcached",
 		"-query-frontend.results-cache.memcached.addresses":                        "dns+" + memcached.NetworkEndpoint(e2ecache.MemcachedPort),
 		"-query-frontend.query-stats-enabled":                                      strconv.FormatBool(cfg.queryStatsEnabled),
-		"-query-frontend.parallelize-shardable-queries":                            "false",
+		"-query-frontend.parallelize-shardable-queries":                            strconv.FormatBool(cfg.shardedQueries),
 		"-query-frontend.subquery-spin-off-enabled":                                "true",
 		"-query-frontend.enable-remote-execution":                                  strconv.FormatBool(cfg.remoteExecutionEnabled),
 		"-query-frontend.use-mimir-query-engine-for-sharding":                      strconv.FormatBool(cfg.remoteExecutionEnabled), // If remote execution isn't enabled, we can't run sharding inside MQE either.
@@ -331,9 +355,38 @@ func runQueryFrontendTest(t *testing.T, cfg queryFrontendTestConfig) {
 	require.NoError(t, s.StartAndWaitReady(querier, ingester, distributor))
 	require.NoError(t, s.WaitReady(queryFrontend))
 
-	// Check if we're discovering memcache or not.
-	require.NoError(t, queryFrontend.WaitSumMetrics(e2e.Equals(1), "thanos_cache_dns_provider_results"))
-	require.NoError(t, queryFrontend.WaitSumMetrics(e2e.Greater(0), "thanos_cache_dns_lookups_total"))
+	if cfg.memoryUtilizationLimit == 1 {
+		client := &http.Client{Timeout: 10 * time.Second}
+		for _, endpoint := range []string{"query", "query_range", "read", "series", "labels", "label/job/values", "metadata", "cardinality/active_series"} {
+			method := http.MethodGet
+			if endpoint == "read" {
+				method = http.MethodPost
+			}
+			req, err := http.NewRequestWithContext(t.Context(), method, "http://"+queryFrontend.HTTPEndpoint()+"/prometheus/api/v1/"+endpoint, nil)
+			require.NoError(t, err)
+			req.Header.Set("X-Scope-OrgID", "synthetic-memory-test")
+			if endpoint == "read" {
+				// An empty protobuf request would fail activity tracking if it ran before admission.
+				req.Header.Set("Content-Type", "application/x-protobuf")
+			}
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, resp.Body.Close())
+			require.NoError(t, err)
+			require.Equal(t, http.StatusTooManyRequests, resp.StatusCode, "%s: %s", endpoint, body)
+			require.Contains(t, string(body), "err-mimir-query-frontend-memory-utilization-limited")
+		}
+		require.NoError(t, queryFrontend.WaitSumMetrics(e2e.Equals(8), "cortex_query_frontend_memory_rejected_requests_total"))
+		require.NoError(t, queryFrontend.WaitSumMetrics(e2e.Greater(0), "cortex_query_frontend_utilization_limiter_current_memory_usage_bytes"))
+		require.NoError(t, s.WaitReady(queryFrontend))
+		return
+	}
+
+	if !cfg.disableResultsCache {
+		require.NoError(t, queryFrontend.WaitSumMetrics(e2e.Equals(1), "thanos_cache_dns_provider_results"))
+		require.NoError(t, queryFrontend.WaitSumMetrics(e2e.Greater(0), "thanos_cache_dns_lookups_total"))
+	}
 
 	// Wait until distributor and querier have updated the ingesters ring.
 	require.NoError(t, distributor.WaitSumMetricsWithOptions(e2e.Equals(1), []string{"cortex_ring_members"}, e2e.WithLabelMatchers(
@@ -357,6 +410,11 @@ func runQueryFrontendTest(t *testing.T, cfg queryFrontendTestConfig) {
 	}
 
 	// Push a series for each user to Mimir.
+	if cfg.queryWorkload != nil {
+		cfg.queryWorkload(t, distributor, queryFrontend)
+		return
+	}
+
 	now := time.Now()
 	expectedVectors := make([]model.Vector, numUsers)
 

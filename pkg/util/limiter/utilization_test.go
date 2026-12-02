@@ -4,6 +4,7 @@ package limiter
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math"
 	"strings"
@@ -11,11 +12,23 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/grafana/dskit/services"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestUtilizationBasedLimiter_MemoryOnlyStartup(t *testing.T) {
+	lim := NewUtilizationBasedLimiter(0, 1, false, log.NewNopLogger(), prometheus.NewPedanticRegistry())
+	require.NoError(t, services.StartAndAwaitRunning(t.Context(), lim))
+	t.Cleanup(func() {
+		require.NoError(t, services.StopAndAwaitTerminated(context.Background(), lim))
+	})
+
+	require.Equal(t, "memory", lim.LimitingReason(), "the first sample must be taken before the service becomes ready")
+	require.IsType(t, heapScanner{}, lim.utilizationScanner)
+}
 
 func TestUtilizationBasedLimiter(t *testing.T) {
 	const gigabyte = 1024 * 1024 * 1024

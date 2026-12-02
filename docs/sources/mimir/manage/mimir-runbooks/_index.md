@@ -3210,6 +3210,19 @@ How to **fix** it:
 - Consider increasing the global limit by using the `-querier.max-fetched-chunk-bytes-per-query` option.
 - Consider increasing the limit on a per-tenant basis by using the `max_fetched_chunk_bytes_per_query` per-tenant override in the runtime configuration.
 
+### err-mimir-query-frontend-memory-utilization-limited
+
+The query-frontend returns HTTP 429 when its sampled Go heap usage reaches `-query-frontend.memory-utilization-limit`.
+This experimental limit is disabled by default and applies across all tenants and query API requests in the process.
+In monolithic mode, other components in the process also contribute to this memory usage.
+
+Retry the request with backoff. If rejections persist, reduce query concurrency or increase query-frontend capacity.
+Use `cortex_query_frontend_memory_rejected_requests_total` to monitor rejections and `cortex_query_frontend_utilization_limiter_current_memory_usage_bytes` to inspect the sampled heap usage.
+
+Set the threshold below the container memory limit, leaving room for in-flight requests to grow, allocations between the one-second samples, and memory outside the Go heap.
+This is an admission check, not a hard memory cap. It does not cancel requests already admitted, and a single large request or a burst can still exhaust memory.
+Tune the threshold with representative load tests and monitor container memory, completed requests, latency, and retries alongside rejections.
+
 ### err-mimir-max-estimated-memory-consumption-per-query
 
 This error occurs when execution of a query exceeds the limit on the maximum estimated memory consumed by a single query.
