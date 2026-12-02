@@ -708,6 +708,9 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 	return i, nil
 }
 
+func (i *Ingester) refreshHeadStatisticsForAllUsers(context.Context, bool) {
+}
+
 // generateHeadStatisticsForAllUsers iterates over all user TSDBs and generates head statistics.
 func (i *Ingester) generateHeadStatisticsForAllUsers(context.Context) error {
 	for _, userID := range i.getTSDBUsers() {
