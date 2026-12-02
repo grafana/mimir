@@ -142,16 +142,20 @@ func TestQueryFrontendMemoryProtection(t *testing.T) {
 				if enabled {
 					name = "reject new queries while admitted queries retain results"
 				}
+
 				t.Run(name, func(t *testing.T) {
 					// A separate heap keeps unrelated tests and their pooled buffers out of admission decisions.
 					if os.Getenv("MIMIR_MEMORY_PROTECTION_CHILD") != "1" {
 						cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.v", "-test.timeout=90s")
 						cmd.Env = append(os.Environ(), "MIMIR_MEMORY_PROTECTION_CHILD=1")
+
 						output, err := cmd.CombinedOutput()
 						require.NoError(t, err, "%s", output)
 						t.Log(string(output))
+
 						return
 					}
+
 					runQueryFrontendMemoryProtection(t, query, enabled)
 				})
 			}
@@ -166,20 +170,30 @@ func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery,
 	reg := prometheus.NewPedanticRegistry()
 	rt, backend := newMemoryProtectionFrontend(t, reg)
 
+	// Separate barriers control when admitted queries execute and when their responses are sent.
 	const requests = 3
 	admitted := make(chan struct{}, requests)
 	retained := make(chan struct{}, requests)
 	execute := make(chan struct{})
 	release := make(chan struct{})
-	start := sync.OnceFunc(func() { close(execute) })
-	finish := sync.OnceFunc(func() { close(release) })
+
+	start := sync.OnceFunc(func() {
+		close(execute)
+	})
+	finish := sync.OnceFunc(func() {
+		close(release)
+	})
+
+	// Rejected requests must not reach this counter inside the query pipeline.
 	var entered atomic.Int64
 
 	controlled := querymiddleware.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		entered.Add(1)
+
 		hold := r.Header.Get("X-Test-Hold-Response") == "true"
 		if hold {
 			admitted <- struct{}{}
+
 			select {
 			case <-execute:
 			case <-r.Context().Done():
@@ -194,6 +208,7 @@ func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery,
 
 		// The production codec retains the query result until this streaming body is consumed.
 		retained <- struct{}{}
+
 		select {
 		case <-release:
 			return response, nil
@@ -201,26 +216,35 @@ func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery,
 			return nil, errors.Join(r.Context().Err(), response.Body.Close())
 		}
 	})
+
 	handler := transport.NewHandler(transport.HandlerConfig{}, controlled, log.NewNopLogger(), reg)
 	defer handler.Stop()
 
+	// Two collections clear sync.Pool buffers before measuring the baseline heap.
 	runtime.GC()
 	runtime.GC()
 	baseline := memoryProtectionHeap()
 	threshold := baseline + (8 << 20)
+
+	// Observe pressure even with admission disabled, so both cases check the same condition.
 	lim := limiter.NewUtilizationBasedLimiter(0, threshold, false, log.NewNopLogger(), reg)
 	require.NoError(t, services.StartAndAwaitRunning(ctx, lim))
+
 	defer func() {
 		require.NoError(t, services.StopAndAwaitTerminated(context.Background(), lim))
 	}()
+
 	require.Empty(t, lim.LimitingReason())
 
 	var h http.Handler = handler
 	if enabled {
 		h = transport.NewMemoryLimitMiddleware(lim, reg).Wrap(h)
 	}
+
 	frontend := httptest.NewServer(middleware.AuthenticateUser.Wrap(h))
 	defer frontend.Close()
+
+	// Unblock requests before closing the server if an assertion fails.
 	defer finish()
 	defer start()
 
@@ -232,6 +256,8 @@ func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery,
 		body   string
 		err    error
 	}
+
+	// Keep successful response data out of the results channel so it can be collected.
 	request := func(q memoryProtectionQuery, tenant string, hold bool) result {
 		values := url.Values{"query": {q.expression}, "time": {"3600"}}
 		path := "/api/v1/query"
@@ -241,22 +267,27 @@ func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery,
 			values.Set("end", "3600")
 			values.Set("step", "1")
 		}
+
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, frontend.URL+path+"?"+values.Encode(), nil)
 		if err != nil {
 			return result{err: err}
 		}
+
 		req.Header.Set("X-Scope-OrgID", tenant)
 		if hold {
 			req.Header.Set("X-Test-Hold-Response", "true")
 		}
+
 		resp, err := client.Do(req)
 		if err != nil {
 			return result{err: err}
 		}
+
 		body, readErr := io.ReadAll(resp.Body)
 		if err := errors.Join(readErr, resp.Body.Close()); err != nil {
 			return result{err: err}
 		}
+
 		if resp.StatusCode != http.StatusOK {
 			return result{status: resp.StatusCode, body: string(body)}
 		}
@@ -268,18 +299,22 @@ func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery,
 				Result     json.RawMessage `json:"result"`
 			} `json:"data"`
 		}
+
 		if err := json.Unmarshal(body, &decoded); err != nil {
 			return result{err: err}
 		}
+
 		if decoded.Status != "success" {
 			return result{err: fmt.Errorf("query failed: %s", body)}
 		}
+
 		switch decoded.Data.ResultType {
 		case "vector":
 			var vector model.Vector
 			if err := json.Unmarshal(decoded.Data.Result, &vector); err != nil {
 				return result{err: err}
 			}
+
 			if len(vector) != q.series {
 				return result{err: fmt.Errorf("expected %d series, got %d", q.series, len(vector))}
 			}
@@ -288,9 +323,11 @@ func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery,
 			if err := json.Unmarshal(decoded.Data.Result, &matrix); err != nil {
 				return result{err: err}
 			}
+
 			if len(matrix) != q.series {
 				return result{err: fmt.Errorf("expected %d series, got %d", q.series, len(matrix))}
 			}
+
 			for _, series := range matrix {
 				if len(series.Values) != q.samples {
 					return result{err: fmt.Errorf("expected %d samples for %s, got %d", q.samples, series.Metric, len(series.Values))}
@@ -299,14 +336,17 @@ func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery,
 		default:
 			return result{err: fmt.Errorf("unexpected result type: %s", decoded.Data.ResultType)}
 		}
+
 		return result{status: resp.StatusCode}
 	}
 
+	// Stage 1: admit the selected query and 2 heavy range queries below the threshold.
 	cheap := memoryProtectionQuery{
 		expression: "vector(1)",
 		series:     1,
 		samples:    1,
 	}
+
 	healthy := request(cheap, "synthetic-a", false)
 	require.NoError(t, healthy.err)
 	require.Equal(t, http.StatusOK, healthy.status)
@@ -319,12 +359,19 @@ func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery,
 		series:     256,
 		samples:    3601,
 	}
-	go func() { results <- request(query, "synthetic-a", true) }()
+
+	go func() {
+		results <- request(query, "synthetic-a", true)
+	}()
 	for range requests - 1 {
-		go func() { results <- request(background, "synthetic-b", true) }()
+		go func() {
+			results <- request(background, "synthetic-b", true)
+		}()
 	}
+
 	wait := func(events <-chan struct{}) {
 		t.Helper()
+
 		for range requests {
 			select {
 			case <-events:
@@ -335,23 +382,34 @@ func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery,
 			}
 		}
 	}
+
 	wait(admitted)
+
+	// Stage 2: hold completed results in memory and reject new requests under pressure.
 	start()
 	wait(retained)
 	require.Equal(t, int64(requests), entered.Load())
-	require.Eventually(t, func() bool { return backend.active.Load() == 0 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		return backend.active.Load() == 0
+	}, 5*time.Second, 10*time.Millisecond)
 
+	// Measure retained results after querier execution and temporary allocations have been cleared.
 	runtime.GC()
 	runtime.GC()
 	retainedHeap := memoryProtectionHeap()
 	require.Greater(t, retainedHeap, threshold, "live query results must exceed the heap threshold")
-	require.Eventually(t, func() bool { return lim.LimitingReason() == "memory" }, 5*time.Second, 10*time.Millisecond)
+
+	require.Eventually(t, func() bool {
+		return lim.LimitingReason() == "memory"
+	}, 5*time.Second, 10*time.Millisecond)
 	require.Empty(t, results, "admitted queries must still be in flight")
 
+	// Each tenant sends the selected query and vector(1), for 4 new requests in total.
 	for _, tenant := range []string{"synthetic-a", "synthetic-b"} {
 		for _, incoming := range []memoryProtectionQuery{query, cheap} {
 			response := request(incoming, tenant, false)
 			require.NoError(t, response.err)
+
 			if enabled {
 				require.Equal(t, http.StatusTooManyRequests, response.status)
 				require.Contains(t, response.body, string(globalerror.QueryFrontendMemoryUtilizationLimited))
@@ -360,22 +418,28 @@ func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery,
 			}
 		}
 	}
+
 	if enabled {
 		require.Equal(t, int64(requests), entered.Load(), "rejected queries must not enter the query pipeline")
+
 		families, err := reg.Gather()
 		require.NoError(t, err)
+
 		var rejected float64
 		for _, family := range families {
 			if family.GetName() == "cortex_query_frontend_memory_rejected_requests_total" {
 				rejected = family.Metric[0].GetCounter().GetValue()
 			}
 		}
+
 		require.Equal(t, float64(4), rejected)
 	} else {
 		require.Equal(t, int64(requests+4), entered.Load())
 	}
+
 	require.Empty(t, results)
 
+	// Stage 3: release the admitted requests and verify admission recovers as pressure falls.
 	finish()
 	for range requests {
 		select {
@@ -386,28 +450,36 @@ func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery,
 			t.Fatal(ctx.Err())
 		}
 	}
+
 	require.Eventually(t, func() bool {
 		runtime.GC()
 		return lim.LimitingReason() == ""
 	}, 10*time.Second, 50*time.Millisecond)
+
 	recovered := request(cheap, "synthetic-a", false)
 	require.NoError(t, recovered.err)
 	require.Equal(t, http.StatusOK, recovered.status)
+
 	t.Logf("limiting enabled=%t baseline heap=%d threshold=%d retained heap=%d", enabled, baseline, threshold, retainedHeap)
 }
 
 func memoryProtectionHeap() uint64 {
 	samples := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
 	metrics.Read(samples)
+
 	return samples[0].Value.Uint64()
 }
 
 func newMemoryProtectionFrontend(t *testing.T, reg *prometheus.Registry) (http.RoundTripper, *memoryProtectionBackend) {
 	t.Helper()
+
 	logger := log.NewNopLogger()
+
+	// The querier evaluates the synthetic data through its production dispatcher and MQE.
 	opts := streamingpromql.NewTestEngineOpts()
 	backendPlanner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
 	require.NoError(t, err)
+
 	backendEngine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(opts.CommonOpts.Reg), backendPlanner)
 	require.NoError(t, err)
 
@@ -415,48 +487,91 @@ func newMemoryProtectionFrontend(t *testing.T, reg *prometheus.Registry) (http.R
 	from, to := time.Unix(0, 0), time.Unix(3600, 0)
 	for i := range 256 {
 		data = append(data,
-			testdatagen.NewSeries(labels.FromStrings("__name__", "synthetic_memory_samples", "replica", strconv.Itoa(i%2), "series", strconv.Itoa(i)), from, to, time.Second, testdatagen.ArithmeticSequence(0)),
-			testdatagen.NewSeries(labels.FromStrings("__name__", "synthetic_memory_info", "group", strconv.Itoa(i%8), "series", strconv.Itoa(i)), from, to, time.Minute, func(int64) float64 { return 1 }),
+			testdatagen.NewSeries(
+				labels.FromStrings("__name__", "synthetic_memory_samples", "replica", strconv.Itoa(i%2), "series", strconv.Itoa(i)),
+				from, to, time.Second, testdatagen.ArithmeticSequence(0),
+			),
+			testdatagen.NewSeries(
+				labels.FromStrings("__name__", "synthetic_memory_info", "group", strconv.Itoa(i%8), "series", strconv.Itoa(i)),
+				from, to, time.Minute, func(int64) float64 {
+					return 1
+				},
+			),
 		)
 	}
+
 	for i := range 16 {
 		for bucketIndex, le := range []string{"0.1", "0.5", "1", "+Inf"} {
-			data = append(data, testdatagen.NewSeries(labels.FromStrings("__name__", "synthetic_memory_duration_seconds_bucket", "le", le, "service", strconv.Itoa(i)), from, to, time.Second, testdatagen.Factor(float64(bucketIndex+1))))
+			data = append(data, testdatagen.NewSeries(
+				labels.FromStrings("__name__", "synthetic_memory_duration_seconds_bucket", "le", le, "service", strconv.Itoa(i)),
+				from, to, time.Second, testdatagen.Factor(float64(bucketIndex+1)),
+			))
 		}
 	}
+
 	queryable := memoryProtectionQueryable{Queryable: testdatagen.StorageSeriesQueryable(data)}
 	backendReg := prometheus.NewPedanticRegistry()
 	backend := &memoryProtectionBackend{
-		ctx:        t.Context(),
-		dispatcher: querier.NewDispatcher(backendEngine, queryable, querier.NewRequestMetrics(backendReg), server.NewServerMetrics(server.Config{Registerer: backendReg}), &propagation.NoopExtractor{}, logger),
+		ctx: t.Context(),
+		dispatcher: querier.NewDispatcher(
+			backendEngine,
+			queryable,
+			querier.NewRequestMetrics(backendReg),
+			server.NewServerMetrics(server.Config{Registerer: backendReg}),
+			&propagation.NoopExtractor{},
+			logger,
+		),
 	}
 
+	// Keep sharding and splitting inside the frontend's MQE, with results caching disabled.
 	var limits validation.Limits
 	var cfg querymiddleware.Config
 	var remoteCfg frontendv2.Config
 	flagext.DefaultValues(&limits, &cfg, &remoteCfg)
 	limits.QueryShardingTotalShards = 4
 	overrides := validation.NewOverrides(limits, nil)
+
 	opts = streamingpromql.NewTestEngineOpts()
 	opts.CommonOpts.Reg = reg
 	opts.MemoryConsumptionTrackerFactory = limiter.NewInflightMemoryConsumptionTracker(nil, nil)
 	opts.RangeQuerySplittingAndCaching.SplitEnabled = true
 	opts.RangeQuerySplittingAndCaching.SplitInterval = 30 * time.Minute
+
 	planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
 	require.NoError(t, err)
 	planner.RegisterASTOptimizationPass(sharding.NewOptimizationPass(overrides, 0, nil, reg, logger))
 	planner.RegisterQueryPlanOptimizationPass(remoteexec.NewOptimizationPass())
+
 	engine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(reg), planner)
 	require.NoError(t, err)
 	require.NoError(t, frontendv2.RegisterRemoteExecutionMaterializers(engine, backend, remoteCfg))
+
 	codec := querymiddleware.NewCodec(reg, 5*time.Minute, "json", nil, &propagation.NoopInjector{}, logger)
 	cfg.CacheResults = false
 	cfg.ShardedQueries = true
 	cfg.EnableRemoteExecution = true
 	cfg.UseMQEForSharding = true
 	cfg.UseMQEForSplittingAndCachingResults = true
-	tw, err := querymiddleware.NewTripperware(cfg, logger, overrides, opts.Limits, codec, nil, nil, engine, opts.CommonOpts, nil, true, false, engine, reg, opts.MemoryConsumptionTrackerFactory)
+
+	tw, err := querymiddleware.NewTripperware(
+		cfg,
+		logger,
+		overrides,
+		opts.Limits,
+		codec,
+		nil,
+		nil,
+		engine,
+		opts.CommonOpts,
+		nil,
+		true,
+		false,
+		engine,
+		reg,
+		opts.MemoryConsumptionTrackerFactory,
+	)
 	require.NoError(t, err)
+
 	return tw(querymiddleware.RoundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("unexpected HTTP request to backend")
 	})), backend
@@ -481,6 +596,7 @@ func (b *memoryProtectionBackend) DoProtobufRequest(ctx context.Context, req pro
 	if err != nil {
 		return nil, err
 	}
+
 	tenantID, err := user.ExtractOrgID(ctx)
 	if err != nil {
 		return nil, err
@@ -490,6 +606,7 @@ func (b *memoryProtectionBackend) DoProtobufRequest(ctx context.Context, req pro
 	backendCtx, cancel := context.WithCancel(user.InjectOrgID(b.ctx, tenantID))
 	stop := context.AfterFunc(ctx, cancel)
 	_, backendCtx = stats.ContextWithEmptyStats(backendCtx)
+
 	stream := &memoryProtectionStream{
 		messages: make(chan *frontendv2pb.QueryResultStreamRequest),
 		cancel: func() {
@@ -497,12 +614,15 @@ func (b *memoryProtectionBackend) DoProtobufRequest(ctx context.Context, req pro
 			cancel()
 		},
 	}
+
 	b.active.Add(1)
 	go func() {
 		defer b.active.Add(-1)
 		defer close(stream.messages)
+
 		b.dispatcher.HandleProtobuf(backendCtx, encoded, propagation.MapCarrier{}, stream)
 	}()
+
 	return stream, nil
 }
 
@@ -517,10 +637,12 @@ func (s *memoryProtectionStream) Write(ctx context.Context, message *frontendv2p
 	if err != nil {
 		return err
 	}
+
 	decoded := &frontendv2pb.QueryResultStreamRequest{}
 	if err := proto.Unmarshal(encoded, decoded); err != nil {
 		return err
 	}
+
 	select {
 	case s.messages <- decoded:
 		return nil
@@ -535,6 +657,7 @@ func (s *memoryProtectionStream) Next(ctx context.Context) (*frontendv2pb.QueryR
 		if !ok {
 			return nil, io.EOF
 		}
+
 		return message, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
