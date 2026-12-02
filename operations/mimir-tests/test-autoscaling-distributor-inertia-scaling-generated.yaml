@@ -2174,8 +2174,14 @@ spec:
   - metadata:
       ignoreNullValues: "false"
       metricName: cortex_distributor_cpu_inertia_1d_hpa_default
-      query: quantile_over_time(0.04167, (namespace_deployment:distributor_cpu_usage:p95_15m{namespace="default",deployment="distributor"})[1d:300s])
-        * 1000
+      query: |-
+        quantile_over_time(0.04167, (quantile_over_time(0.95,
+          sum(
+            sum by (pod) (rate(container_cpu_usage_seconds_total{container="distributor",namespace="default",pod=~"distributor-[a-z0-9]+-[a-z0-9]+"}[5m]))
+            and
+            max by (pod) (min_over_time(kube_pod_status_ready{namespace="default",condition="true",pod=~"distributor-[a-z0-9]+-[a-z0-9]+"}[1m])) > 0
+          )[15m:1m]
+        ))[1d:300s]) * 1000
       serverAddress: http://prometheus.default:9090/prometheus
       threshold: "2000"
     name: cortex_distributor_cpu_inertia_1d_hpa_default
@@ -2183,8 +2189,14 @@ spec:
   - metadata:
       ignoreNullValues: "false"
       metricName: cortex_distributor_cpu_inertia_7d_hpa_default
-      query: quantile_over_time(0.03571, (namespace_deployment:distributor_cpu_usage:p95_15m{namespace="default",deployment="distributor"})[7d:1800s])
-        * 1000
+      query: |-
+        quantile_over_time(0.03571, (quantile_over_time(0.95,
+          sum(
+            sum by (pod) (rate(container_cpu_usage_seconds_total{container="distributor",namespace="default",pod=~"distributor-[a-z0-9]+-[a-z0-9]+"}[5m]))
+            and
+            max by (pod) (min_over_time(kube_pod_status_ready{namespace="default",condition="true",pod=~"distributor-[a-z0-9]+-[a-z0-9]+"}[1m])) > 0
+          )[15m:1m]
+        ))[7d:1800s]) * 1000
       serverAddress: http://prometheus.default:9090/prometheus
       threshold: "2000"
     name: cortex_distributor_cpu_inertia_7d_hpa_default

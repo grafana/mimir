@@ -57,9 +57,10 @@
       { window: '1d', hold: '1h' },
       { window: '7d', hold: '6h' },
     ],
-    // A PromQL query that returns one series: the CPU usage, in cores, that the CPU trigger of the Deployment
-    // %(deployment)s in the namespace %(namespace)s uses. It is required with inertia scaling, and should select a
-    // recording rule, because the triggers evaluate it over each window at every poll. For example, record
+    // A PromQL query that returns one series: the CPU usage, in cores, of the ready pods of the Deployment
+    // %(deployment)s in the namespace %(namespace)s, as the CPU trigger measures it. The default computes it from the
+    // raw metrics. The triggers evaluate it at every step of each window at every poll, which costs hundreds of times
+    // more than the CPU trigger. To make it cheap, record the same expression for all Deployments, for example as
     // namespace_deployment:distributor_cpu_usage:p95_15m with:
     //
     //   quantile_over_time(0.95,
@@ -76,7 +77,15 @@
     // and set this to:
     //
     //   'namespace_deployment:distributor_cpu_usage:p95_15m{namespace="%(namespace)s",deployment="%(deployment)s"}'
-    autoscaling_distributor_inertia_scaling_cpu_query: '',
+    autoscaling_distributor_inertia_scaling_cpu_query: |||
+      quantile_over_time(0.95,
+        sum(
+          sum by (pod) (rate(container_cpu_usage_seconds_total{container="distributor",namespace="%(namespace)s",pod=~"%(deployment)s-[a-z0-9]+-[a-z0-9]+"}[5m]))
+          and
+          max by (pod) (min_over_time(kube_pod_status_ready{namespace="%(namespace)s",condition="true",pod=~"%(deployment)s-[a-z0-9]+-[a-z0-9]+"}[1m])) > 0
+        )[15m:1m]
+      )
+    |||,
 
     autoscaling_ruler_enabled: false,
     autoscaling_ruler_min_replicas_per_zone: error 'you must set autoscaling_ruler_min_replicas_per_zone in the _config',
@@ -128,8 +137,6 @@
 
   assert !$._config.autoscaling_distributor_oom_scale_out_enabled || $._config.autoscaling_oom_protection_enabled
          : 'autoscaling_distributor_oom_scale_out_enabled requires autoscaling_oom_protection_enabled',
-  assert !$._config.autoscaling_distributor_inertia_scaling_enabled || $._config.autoscaling_distributor_inertia_scaling_cpu_query != ''
-         : 'autoscaling_distributor_inertia_scaling_enabled requires autoscaling_distributor_inertia_scaling_cpu_query',
 
   // Utility used to override a field only if exists in super.
   local overrideSuperIfExists(name, override) = if !( name in super) || super[name] == null || super[name] == {} then null else
@@ -910,12 +917,12 @@
 
         // The subquery step is 1/12 of the hold, so the hold is accurate to about 8%.
         //
-        // There is no "or vector(0)": if the query returns nothing, for example because its recording rule is missing,
-        // KEDA returns an error, and the HPA doesn't scale the Deployment down. The query weight isn't applied, because
-        // the query already returns the CPU usage of this Deployment.
+        // There is no "or vector(0)": if the query returns nothing, for example because a recording rule that it selects
+        // is missing, KEDA returns an error, and the HPA doesn't scale the Deployment down. The query weight isn't
+        // applied, because the query already returns the CPU usage of this Deployment only.
         query: 'quantile_over_time(%g, (%s)[%s:%ds]) * 1000' % [
           hold_seconds / window_seconds,
-          $._config.autoscaling_distributor_inertia_scaling_cpu_query % { namespace: $._config.namespace, deployment: name },
+          std.rstripChars($._config.autoscaling_distributor_inertia_scaling_cpu_query % { namespace: $._config.namespace, deployment: name }, '\n'),
           w.window,
           std.max(60, std.floor(hold_seconds / 12)),
         ],
