@@ -5,6 +5,8 @@
 # task's compute budget before each launch.
 #
 # Usage: scripts/launch.sh <shard> <max compute hours>
+# Environment:
+#   SKIP_IMAGE  Set to 1 to launch the image already built by scripts/image.sh.
 set -euo pipefail
 
 DIR=$(cd "$(dirname "$0")/.." && pwd)
@@ -12,7 +14,9 @@ SHARD=${1:?usage: scripts/launch.sh <shard> <max compute hours>}
 HOURS=${2:?usage: scripts/launch.sh <shard> <max compute hours>}
 PLUGIN_VERSION=0.2.4
 
-"${DIR}/scripts/image.sh" "${SHARD}"
+if [ "${SKIP_IMAGE:-0}" != 1 ]; then
+    "${DIR}/scripts/image.sh" "${SHARD}"
+fi
 # Validate a copy whose container has its own name, so it can't clash with another workload's
 # local "driver" container.
 VALIDATE=$(mktemp -d)
