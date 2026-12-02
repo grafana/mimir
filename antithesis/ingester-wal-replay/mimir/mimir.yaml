@@ -48,8 +48,8 @@ blocks_storage:
     # -blocks-storage.tsdb.ship-interval.
     ship_interval: 0s
     head_compaction_interval: 10s
-    head_compaction_idle_timeout: 1m
-    close_idle_tsdb_timeout: 2m
+    head_compaction_idle_timeout: 30s
+    close_idle_tsdb_timeout: 1m
     close_idle_tsdb_when_shipping_disabled: true
     wal_segment_size_bytes: 65536
     out_of_order_capacity_max: 8

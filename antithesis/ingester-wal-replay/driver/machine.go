@@ -373,6 +373,11 @@ func (m *machine) RuleChurn(tc hegel.TestCase) {
 	}
 	t := m.drawTenant(tc)
 	t.mu.Lock()
+	if time.Now().Before(t.dormantUntil) {
+		t.mu.Unlock()
+		skip()
+		return
+	}
 	t.gen++
 	gen := t.gen
 	t.mu.Unlock()
@@ -399,12 +404,12 @@ func (m *machine) RuleChurn(tc hegel.TestCase) {
 	}
 }
 
-// RuleDormancy stops or resumes the writes to a tenant, so that its TSDB goes idle: ingesters
+// RuleDormancy stops the writes to a tenant for a while, so that its TSDB goes idle: ingesters
 // compact idle heads, and close and delete idle TSDBs.
 func (m *machine) RuleDormancy(tc hegel.TestCase) {
 	m.waitIfEventually()
 	defer skip()
-	if !hegel.Draw(tc, hegel.WeightedBooleans(0.05)) {
+	if !hegel.Draw(tc, hegel.WeightedBooleans(0.01)) {
 		return
 	}
 	// The first tenant is never dormant, so that some tenant always takes writes.
@@ -413,8 +418,6 @@ func (m *machine) RuleDormancy(tc hegel.TestCase) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if time.Now().Before(t.dormantUntil) {
-		t.dormantUntil = time.Time{}
-		log.Printf("dormancy: tenant %s resumes", t.id)
 		return
 	}
 	t.dormantUntil = time.Now().Add(d)
@@ -462,7 +465,7 @@ func (m *machine) RuleRestart(tc hegel.TestCase) {
 	}
 	ing := m.drawIngester(tc)
 	signal := hegel.Draw(tc, hegel.SampledFrom([]string{"KILL", "KILL", "TERM"}))
-	cooldown := hegel.Draw(tc, hegel.SampledFrom([]time.Duration{2 * time.Second, 15 * time.Second, 45 * time.Second, 2 * time.Minute}))
+	cooldown := hegel.Draw(tc, hegel.SampledFrom([]time.Duration{2 * time.Second, 15 * time.Second, 45 * time.Second, 2 * time.Minute, 5 * time.Minute}))
 
 	ing.mu.Lock()
 	if time.Since(ing.lastRestart) < ing.cooldown {
