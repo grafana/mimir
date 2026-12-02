@@ -63,3 +63,34 @@ Compute budget for this task: 300 compute hours.
    one extra decay lets a push through that the test expects to be rate limited. Proven by
    setting the ticker to 1 ms: the same subtest fails 3/3. The fix lets tests set the ticker's
    period (an unexported `Config` field, like the ingester's), and this test sets it to an hour.
+
+4. **ingester: circuit breaker tests timed a real push against a short timeout** (fixed).
+   `TestIngester_IngestStorage_PushToStorageAndReleaseRequest_CircuitBreaker/deadline_exceeded_with_initial_delay_disabled`,
+   run `3a8456a5…-67-43`, `GOMAXPROCS=8`. The test slows later pushes with `testRequestDelay`, but
+   its first push, which creates the tenant's TSDB, has no delay and was judged against the real
+   100 ms `RequestTimeout`. A slow first push counted as a timeout, so the breaker opened a request
+   early (`success` 0 instead of 1, `circuit_breaker_open` 3 instead of 2). Proven with a 150 ms
+   sleep at the start of `PushWithCleanup`. `TestIngester_Push_CircuitBreaker_DeadlineExceeded` had
+   the same assumption with 1 s and got the same fix.
+
+5. **distributor: HA tracker tests leaked state through the process-wide `inmemory` KV store**
+   (fixed). `TestHATrackerCheckReplicaMultiCluster` failed in 3 shuffled whole-package runs:
+   `TestHATrackerCheckReplicaMultiClusterTimeout` leaves replica2 elected for user/c1, and the
+   tracker syncs that state at start. Deterministic: shuffle seeds that order the two tests that
+   way fail every time, and `-count=3` of the test alone fails from the 2nd iteration. Normal CI
+   runs them in the other order. Each test run now gets its own key prefix.
+
+6. **store-gateway: RF migration tests' ring expired after a minute** (fixed).
+   `TestShuffleShardingStrategy_RFMigration`, run `3a8456a5…-67-43`, `GOMAXPROCS=2`. The tests
+   write ring instances once and never heartbeat them, so once a slow run passed the 1-minute
+   heartbeat timeout every instance was unhealthy (`store-gateway is unhealthy in the ring`).
+   Proven with a 61 s sleep before step 3. The heartbeat timeout of these static rings is now the
+   maximum.
+
+7. **ingester: owned series test helper accepted a stale ring** (fixed).
+   `TestOwnedSeriesServiceWithIngesterRing/shard_size_=_1,_scale_ingesters_up_and_down,_series_move_to_new_ingester`,
+   run `3a8456a5…-67-43`, `GOMAXPROCS=4`. `updateRingAndWaitForWatcherToReadUpdate` returned when
+   the ring watcher delivered any value, but a lifecycler heartbeat written just before the test's
+   update can be delivered after it, leaving the ring client without the update. Proven with a
+   150 ms delay in the watch callback: 3/3 failures before, 3/3 passes after. The helper now waits
+   for a delivered ring that includes its update.
