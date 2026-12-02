@@ -407,6 +407,8 @@ func runQueryFrontendMemoryProtection(t *testing.T, queryShape memoryProtectionQ
 			require.NoError(t, response.err)
 
 			if enabled {
+				// Even vector(1) is rejected: the memory limit is process-wide
+				// and checked before query execution.
 				require.Equal(t, http.StatusTooManyRequests, response.status)
 				require.Contains(t, response.body, string(globalerror.QueryFrontendMemoryUtilizationLimited))
 			} else {
