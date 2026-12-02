@@ -84,7 +84,7 @@ func TestQueryFrontendMemoryProtection(t *testing.T) {
 		branches[i] = fmt.Sprintf(`synthetic_memory_samples{series="%d"}`, i)
 	}
 
-	for _, query := range []memoryProtectionQuery{
+	for _, queryShape := range []memoryProtectionQuery{
 		{
 			name:       "nested aggregation",
 			expression: "count(count without(replica)(synthetic_memory_samples))",
@@ -136,7 +136,7 @@ func TestQueryFrontendMemoryProtection(t *testing.T) {
 			samples:    1,
 		},
 	} {
-		t.Run(query.name, func(t *testing.T) {
+		t.Run(queryShape.name, func(t *testing.T) {
 			for _, enabled := range []bool{false, true} {
 				name := "memory limiting disabled"
 				if enabled {
@@ -156,14 +156,14 @@ func TestQueryFrontendMemoryProtection(t *testing.T) {
 						return
 					}
 
-					runQueryFrontendMemoryProtection(t, query, enabled)
+					runQueryFrontendMemoryProtection(t, queryShape, enabled)
 				})
 			}
 		})
 	}
 }
 
-func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery, enabled bool) {
+func runQueryFrontendMemoryProtection(t *testing.T, queryShape memoryProtectionQuery, enabled bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 
@@ -340,7 +340,7 @@ func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery,
 		return result{status: resp.StatusCode}
 	}
 
-	// Stage 1: admit the selected query and 2 heavy range queries below the threshold.
+	// This health check completes before the 3 workload requests are submitted.
 	cheap := memoryProtectionQuery{
 		expression: "vector(1)",
 		series:     1,
@@ -350,6 +350,8 @@ func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery,
 	healthy := request(cheap, "synthetic-a", false)
 	require.NoError(t, healthy.err)
 	require.Equal(t, http.StatusOK, healthy.status)
+
+	// Stage 1: admit the selected query shape and 2 heavy range queries below the threshold.
 	entered.Store(0)
 
 	results := make(chan result, requests)
@@ -361,7 +363,7 @@ func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery,
 	}
 
 	go func() {
-		results <- request(query, "synthetic-a", true)
+		results <- request(queryShape, "synthetic-a", true)
 	}()
 	for range requests - 1 {
 		go func() {
@@ -406,7 +408,7 @@ func runQueryFrontendMemoryProtection(t *testing.T, query memoryProtectionQuery,
 
 	// Each tenant sends the selected query and vector(1), for 4 new requests in total.
 	for _, tenant := range []string{"synthetic-a", "synthetic-b"} {
-		for _, incoming := range []memoryProtectionQuery{query, cheap} {
+		for _, incoming := range []memoryProtectionQuery{queryShape, cheap} {
 			response := request(incoming, tenant, false)
 			require.NoError(t, response.err)
 
