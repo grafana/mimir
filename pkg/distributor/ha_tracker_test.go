@@ -31,6 +31,7 @@ import (
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/atomic"
 
 	"github.com/grafana/mimir/pkg/mimirpb"
 	utiltest "github.com/grafana/mimir/pkg/util/test"
@@ -506,13 +507,21 @@ func TestHATrackerWatchPrefixAssignment(t *testing.T) {
 	checkReplicaTimestamp(t, 2*time.Second, c, "user", cluster, replica, now, now)
 }
 
+var inmemoryKVPrefixID atomic.Int64
+
+// inmemoryKVConfig returns a config for the "inmemory" KV store with a prefix unique to this test run,
+// because the "inmemory" store is shared by the whole process and would otherwise leak state between tests.
+func inmemoryKVConfig(t *testing.T) kv.Config {
+	return kv.Config{Store: "inmemory", Prefix: fmt.Sprintf("%s-%d/", t.Name(), inmemoryKVPrefixID.Inc())}
+}
+
 func TestHATrackerCheckReplicaOverwriteTimeout(t *testing.T) {
 	replica1 := "replica1"
 	replica2 := "replica2"
 
 	c, err := newHaTracker(HATrackerConfig{
 		EnableHATracker: true,
-		KVStore:         kv.Config{Store: "inmemory"},
+		KVStore:         inmemoryKVConfig(t),
 	}, trackerLimits{
 		maxClusters:            100,
 		updateTimeout:          100 * time.Millisecond,
@@ -562,7 +571,7 @@ func TestHATrackerCheckReplicaMultiCluster(t *testing.T) {
 	reg := prometheus.NewPedanticRegistry()
 	c, err := newHaTracker(HATrackerConfig{
 		EnableHATracker: true,
-		KVStore:         kv.Config{Store: "inmemory"},
+		KVStore:         inmemoryKVConfig(t),
 	}, trackerLimits{
 		maxClusters:            100,
 		updateTimeout:          100 * time.Millisecond,
@@ -614,7 +623,7 @@ func TestHATrackerCheckReplicaMultiClusterTimeout(t *testing.T) {
 	reg := prometheus.NewPedanticRegistry()
 	c, err := newHaTracker(HATrackerConfig{
 		EnableHATracker: true,
-		KVStore:         kv.Config{Store: "inmemory"},
+		KVStore:         inmemoryKVConfig(t),
 	}, trackerLimits{
 		maxClusters:            100,
 		updateTimeout:          100 * time.Millisecond,
