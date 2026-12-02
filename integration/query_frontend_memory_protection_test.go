@@ -86,16 +86,14 @@ func TestQueryFrontendMemoryProtection(t *testing.T) {
 
 	for _, queryShape := range []memoryProtectionQuery{
 		{
-			name:                 "nested aggregation",
-			expression:           "count(count without(replica)(synthetic_memory_samples))",
-			wantSeries:           1,
-			wantSamplesPerSeries: 1,
+			name:       "nested aggregation",
+			expression: "count(count without(replica)(synthetic_memory_samples))",
+			wantSeries: 1,
 		},
 		{
-			name:                 "wide vector",
-			expression:           "synthetic_memory_samples",
-			wantSeries:           256,
-			wantSamplesPerSeries: 1,
+			name:       "wide vector",
+			expression: "synthetic_memory_samples",
+			wantSeries: 256,
 		},
 		{
 			name:                 "month range vector",
@@ -104,16 +102,14 @@ func TestQueryFrontendMemoryProtection(t *testing.T) {
 			wantSamplesPerSeries: 3601,
 		},
 		{
-			name:                 "label join",
-			expression:           "synthetic_memory_samples * on(series) group_left(group) synthetic_memory_info",
-			wantSeries:           256,
-			wantSamplesPerSeries: 1,
+			name:       "label join",
+			expression: "synthetic_memory_samples * on(series) group_left(group) synthetic_memory_info",
+			wantSeries: 256,
 		},
 		{
-			name:                 "dense subquery",
-			expression:           "sum_over_time((sum by(series)(synthetic_memory_samples))[1h:1s])",
-			wantSeries:           256,
-			wantSamplesPerSeries: 1,
+			name:       "dense subquery",
+			expression: "sum_over_time((sum by(series)(synthetic_memory_samples))[1h:1s])",
+			wantSeries: 256,
 		},
 		{
 			name:                 "fine step range with empty matcher",
@@ -130,10 +126,9 @@ func TestQueryFrontendMemoryProtection(t *testing.T) {
 			wantSamplesPerSeries: 3600,
 		},
 		{
-			name:                 "generated expression",
-			expression:           strings.Join(branches, " or "),
-			wantSeries:           64,
-			wantSamplesPerSeries: 1,
+			name:       "generated expression",
+			expression: strings.Join(branches, " or "),
+			wantSeries: 64,
 		},
 	} {
 		t.Run(queryShape.name, func(t *testing.T) {
@@ -342,9 +337,8 @@ func runQueryFrontendMemoryProtection(t *testing.T, queryShape memoryProtectionQ
 
 	// This health check completes before the 3 workload requests are submitted.
 	cheap := memoryProtectionQuery{
-		expression:           "vector(1)",
-		wantSeries:           1,
-		wantSamplesPerSeries: 1,
+		expression: "vector(1)",
+		wantSeries: 1,
 	}
 
 	healthy := request(cheap, "synthetic-a", false)
