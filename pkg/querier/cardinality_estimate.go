@@ -168,7 +168,7 @@ func (e *CardinalityEstimator) blocksOnly(ctx context.Context, tenantID string, 
 	}
 	if len(blocks) == 0 {
 		// No block is listed, so the empty table is a lower bound.
-		return CardinalityEstimateResult{Source: SourceBlocks, Read: ReadFullIndex, Counts: map[string][]int64{}, LowerBound: true, CoverageGap: true}, nil
+		return CardinalityEstimateResult{Source: SourceBlocks, Read: ReadFullIndex, Counts: map[string]int64{}, LowerBound: true, CoverageGap: true}, nil
 	}
 	covered := blocksCover(blocks, req.MinT, req.MaxT)
 	res, err := e.blocks.cardinalityEstimate(ctx, tenantID, req)
@@ -194,7 +194,7 @@ func (e *CardinalityEstimator) blocksAndHeadCounts(ctx context.Context, tenantID
 	}
 
 	// Both sides are asked at once, and the first to fail cancels the other. The merger is not safe for concurrent use, so the ingesters' groups are added once the store-gateways' are in.
-	res := CardinalityEstimateResult{Counts: map[string][]int64{}}
+	res := CardinalityEstimateResult{Counts: map[string]int64{}}
 	var sr distributor.SeriesCountsResult
 	// The ingesters' answers are charged to the memory tracker until merged, or until the store-gateways fail.
 	defer func() { sr.Release() }()
@@ -227,7 +227,7 @@ func (e *CardinalityEstimator) blocksAndHeadCounts(ctx context.Context, tenantID
 	ingestersMinT := int64(0)
 	for _, resp := range sr.Responses {
 		for _, g := range resp.Groups {
-			if err := m.add("ingester", g.Value, g.Counts, g.Hashes); err != nil {
+			if err := m.add(g.Value, g.Count, g.Hashes); err != nil {
 				return CardinalityEstimateResult{}, err
 			}
 		}
@@ -272,12 +272,12 @@ func (e *CardinalityEstimator) headCounts(ctx context.Context, req *CardinalityE
 
 	// The answers are charged to the memory tracker until merged.
 	defer sr.Release()
-	res := CardinalityEstimateResult{Source: SourceHead, Read: ReadHeadChunkMetas, Counts: map[string][]int64{}, Dedup: sr.Hashed, UpperBound: sr.UpperBound}
+	res := CardinalityEstimateResult{Source: SourceHead, Read: ReadHeadChunkMetas, Counts: map[string]int64{}, Dedup: sr.Hashed, UpperBound: sr.UpperBound}
 	m := newEstimateMerger(ctx, sr.Hashed)
 	var headMinT int64
 	for _, resp := range sr.Responses {
 		for _, g := range resp.Groups {
-			if err := m.add("ingester", g.Value, g.Counts, g.Hashes); err != nil {
+			if err := m.add(g.Value, g.Count, g.Hashes); err != nil {
 				return CardinalityEstimateResult{}, err
 			}
 		}

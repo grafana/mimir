@@ -758,7 +758,7 @@ func TestBucketStores_SeriesCounts(t *testing.T) {
 	srv := &seriesCountsServerMock{ctx: userCtx("user-2")}
 	require.NoError(t, stores.SeriesCounts(req("user-2"), srv))
 	require.Len(t, srv.sent, 1)
-	assert.Equal(t, map[string][]int64{"series_2": {1}}, countsByGroup(srv.sent[0]))
+	assert.Equal(t, map[string]int64{"series_2": 1}, countsByGroup(srv.sent[0]))
 	assert.Equal(t, blockIDs("user-2"), srv.sent[0].BlockIds)
 
 	srv = &seriesCountsServerMock{ctx: userCtx("user-3")}

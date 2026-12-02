@@ -180,7 +180,7 @@ func TestDistributor_SeriesCounts_ChargesAnswersToTheMemoryTracker(t *testing.T)
 			res, err := ds[0].SeriesCounts(limiter.AddMemoryTrackerToContext(ctx, tracker), nil, req())
 			require.NoError(t, err)
 			// Each of the 20 groups is held at least once, with its value and one hash.
-			assert.GreaterOrEqual(t, held(tracker), uint64(20*(seriesCountsGroupBytes+len("test_0")+8)))
+			assert.GreaterOrEqual(t, held(tracker), uint64(20*(seriesCountsGroupBytes+len("test_0"))))
 			res.Release()
 			assert.Zero(t, held(tracker))
 			res.Release()
@@ -204,7 +204,7 @@ func seriesCountsAnswerBytes(responses []*client.SeriesCountsResponse) uint64 {
 	var b uint64
 	for _, resp := range responses {
 		for _, g := range resp.Groups {
-			b += uint64(seriesCountsGroupBytes + len(g.Value) + 8*len(g.Counts) + 8*len(g.Hashes))
+			b += uint64(seriesCountsGroupBytes + len(g.Value) + 8*len(g.Hashes))
 		}
 	}
 	return b
@@ -485,61 +485,6 @@ func TestDistributor_SeriesCounts_HashesSplitAcrossMessages(t *testing.T) {
 	assert.Equal(t, union(whole), union(split))
 }
 
-// A zone that answers a group with more than one count is a failed replica:
-// the other zone answers. When every zone does, the request fails and says why.
-func TestDistributor_SeriesCounts_GroupWithSeveralCounts(t *testing.T) {
-	ds, ingesters, _, _ := prepare(t, prepConfig{numIngesters: 2, happyIngesters: 2, numDistributors: 1, ingestStorageEnabled: true, ingestStoragePartitions: 1, ingesterZones: []string{"zone-a", "zone-b"}, limits: prepareDefaultLimits()})
-	ctx := user.InjectOrgID(context.Background(), "series-counts")
-	ctx = api.ContextWithReadConsistencyLevel(ctx, api.ReadConsistencyStrong)
-	_, err := ds[0].Push(ctx, mockWriteRequest(labelAdapters(model.MetricNameLabel, "test_1"), 1, 100000))
-	require.NoError(t, err)
-	req := &client.SeriesCountsRequest{StartMs: 0, EndMs: 300000}
-
-	// Calls that returned at quorum may still have requests running.
-	ingesters[0].Lock()
-	ingesters[0].seriesCountsTwoCounts = true
-	ingesters[0].Unlock()
-	res, err := ds[0].SeriesCounts(ctx, nil, req)
-	require.NoError(t, err)
-	require.NotEmpty(t, res.Responses)
-	for _, resp := range res.Responses {
-		for _, g := range resp.Groups {
-			assert.Len(t, g.Counts, 1, "the zone with two counts per group is left out")
-		}
-	}
-
-	for _, ing := range ingesters {
-		ing.Lock()
-		ing.seriesCountsTwoCounts = true
-		ing.Unlock()
-	}
-	_, err = ds[0].SeriesCounts(ctx, nil, req)
-	require.ErrorContains(t, err, `returned 2 counts for "test_1" instead of one`)
-	for _, ing := range ingesters {
-		assert.NotContains(t, err.Error(), ing.address(), "the error names the kind of component, not its address")
-	}
-}
-
-// A group with no counts is a malformed answer, which the distributor
-// refuses rather than passing on as an empty group.
-func TestDistributor_SeriesCounts_GroupWithoutCounts(t *testing.T) {
-	ds, ingesters, _, _ := prepare(t, prepConfig{numIngesters: 2, happyIngesters: 2, numDistributors: 1, ingestStorageEnabled: true, ingestStoragePartitions: 1, ingesterZones: []string{"zone-a", "zone-b"}, limits: prepareDefaultLimits()})
-	ctx := user.InjectOrgID(context.Background(), "series-counts")
-	ctx = api.ContextWithReadConsistencyLevel(ctx, api.ReadConsistencyStrong)
-	_, err := ds[0].Push(ctx, mockWriteRequest(labelAdapters(model.MetricNameLabel, "test_1"), 1, 100000))
-	require.NoError(t, err)
-	for _, ing := range ingesters {
-		ing.Lock()
-		ing.seriesCountsNoCounts = true
-		ing.Unlock()
-	}
-	_, err = ds[0].SeriesCounts(ctx, nil, &client.SeriesCountsRequest{StartMs: 0, EndMs: 300000})
-	require.ErrorContains(t, err, `an ingester returned 0 counts for "test_1" instead of one`)
-	for _, ing := range ingesters {
-		assert.NotContains(t, err.Error(), ing.address(), "the error names the kind of component, not its address")
-	}
-}
-
 // When a replication set can't reach quorum and one of the failed owners is
 // too old for the request, the set fails with the older-version error,
 // whatever failed with it and in whatever order, so the querier answers 422.
@@ -802,14 +747,14 @@ func TestDistributor_SeriesCounts_FanOutSpan(t *testing.T) {
 // for the tenant, reporting 0, is left out.
 func TestMaxOverZones_MinTime(t *testing.T) {
 	up := func(n int64) []*cardinalitypb.SeriesCountGroup {
-		return []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{n}}}
+		return []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: n}}
 	}
 	out := maxOverZones(map[string][]*client.SeriesCountsResponse{
 		"zone-a": {{Groups: up(1), MinTimeMs: 50}, {Groups: up(1), MinTimeMs: 90}, {MinTimeMs: 0}},
 		"zone-b": {{Groups: up(2), MinTimeMs: 70}},
 	})
 	assert.Equal(t, int64(90), out.MinTimeMs, "zone-a holds everything only from 90")
-	assert.Equal(t, []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{2}}}, out.Groups)
+	assert.Equal(t, []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 2}}, out.Groups)
 
 	out = maxOverZones(map[string][]*client.SeriesCountsResponse{
 		"zone-a": {{MinTimeMs: 0}},
@@ -819,19 +764,18 @@ func TestMaxOverZones_MinTime(t *testing.T) {
 }
 
 // Zones that hold different series, or whose ingesters add up differently,
-// merge to the largest count per group and bucket, with every group of
-// every zone kept.
+// merge to the largest count per group, with every group of every zone kept.
 func TestMaxOverZones_DifferentZones(t *testing.T) {
-	g := func(v string, counts ...int64) *cardinalitypb.SeriesCountGroup {
-		return &cardinalitypb.SeriesCountGroup{Value: v, Counts: counts}
+	g := func(v string, count int64) *cardinalitypb.SeriesCountGroup {
+		return &cardinalitypb.SeriesCountGroup{Value: v, Count: count}
 	}
 	out := maxOverZones(map[string][]*client.SeriesCountsResponse{
 		// One ingester, with a group zone-b does not have.
-		"zone-a": {{Groups: []*cardinalitypb.SeriesCountGroup{g("errors", 1, 0), g("up", 3, 1)}, SeriesCounted: 5}},
-		// Two ingesters whose counts add up to up 2,5.
-		"zone-b": {{Groups: []*cardinalitypb.SeriesCountGroup{g("up", 2, 4)}, SeriesCounted: 6}, {Groups: []*cardinalitypb.SeriesCountGroup{g("up", 0, 1)}, SeriesCounted: 1}},
+		"zone-a": {{Groups: []*cardinalitypb.SeriesCountGroup{g("errors", 1), g("up", 3)}, SeriesCounted: 5}},
+		// Two ingesters whose counts add up to up 5.
+		"zone-b": {{Groups: []*cardinalitypb.SeriesCountGroup{g("up", 4)}, SeriesCounted: 6}, {Groups: []*cardinalitypb.SeriesCountGroup{g("up", 1)}, SeriesCounted: 1}},
 	})
-	assert.Equal(t, []*cardinalitypb.SeriesCountGroup{g("errors", 1, 0), g("up", 3, 5)}, out.Groups)
+	assert.Equal(t, []*cardinalitypb.SeriesCountGroup{g("errors", 1), g("up", 5)}, out.Groups)
 	assert.Equal(t, int64(7), out.SeriesCounted, "the largest zone's series")
 }
 
@@ -851,7 +795,7 @@ func combineSeriesCounts(res SeriesCountsResult) map[string]int64 {
 				}
 				continue
 			}
-			out[g.Value] += g.Counts[0]
+			out[g.Value] += g.Count
 		}
 	}
 	for v, set := range sets {

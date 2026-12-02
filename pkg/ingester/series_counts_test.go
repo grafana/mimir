@@ -65,32 +65,32 @@ func TestIngester_SeriesCounts_NativeHistograms(t *testing.T) {
 			require.NoError(t, err)
 		}
 	}
-	countsOf := func(resp *client.SeriesCountsResponse) map[string][]int64 {
-		out := map[string][]int64{}
+	countsOf := func(resp *client.SeriesCountsResponse) map[string]int64 {
+		out := map[string]int64{}
 		for _, g := range resp.Groups {
-			out[g.Value] = g.Counts
+			out[g.Value] = g.Count
 		}
 		return out
 	}
 
 	resp, walked, err := i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: 0, EndMs: 2 * hour})
 	require.NoError(t, err)
-	assert.Equal(t, map[string][]int64{"h": {2}, "f": {1}}, countsOf(resp))
+	assert.Equal(t, map[string]int64{"h": 2, "f": 1}, countsOf(resp))
 	assert.Equal(t, int64(3), walked)
 
 	resp, _, err = i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: 0, EndMs: hour, GroupBy: "kind"})
 	require.NoError(t, err)
-	assert.Equal(t, map[string][]int64{"int": {1}, "float": {1}, "": {1}}, countsOf(resp))
+	assert.Equal(t, map[string]int64{"int": 1, "float": 1, "": 1}, countsOf(resp))
 	resp, _, err = i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: hour, EndMs: 2 * hour, GroupBy: "kind"})
 	require.NoError(t, err)
-	assert.Equal(t, map[string][]int64{"float": {1}}, countsOf(resp), "a histogram series' chunk ends at its last sample")
+	assert.Equal(t, map[string]int64{"float": 1}, countsOf(resp), "a histogram series' chunk ends at its last sample")
 
 	// The window starts after every chunk's first sample, so each open
 	// chunk's end is read from its last sample: the integer histogram's at
 	// 20m, the float histogram's at 70m and the float series' at 10m.
 	resp, _, err = i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: 15 * minute, EndMs: 2 * hour, GroupBy: "kind"})
 	require.NoError(t, err)
-	assert.Equal(t, map[string][]int64{"int": {1}, "float": {1}}, countsOf(resp))
+	assert.Equal(t, map[string]int64{"int": 1, "float": 1}, countsOf(resp))
 }
 
 func TestIngester_SeriesCounts(t *testing.T) {
@@ -122,10 +122,10 @@ func TestIngester_SeriesCounts(t *testing.T) {
 		}
 	}
 
-	countsOf := func(resp *client.SeriesCountsResponse) map[string][]int64 {
-		out := map[string][]int64{}
+	countsOf := func(resp *client.SeriesCountsResponse) map[string]int64 {
+		out := map[string]int64{}
 		for _, g := range resp.Groups {
-			out[g.Value] = g.Counts
+			out[g.Value] = g.Count
 		}
 		return out
 	}
@@ -136,7 +136,7 @@ func TestIngester_SeriesCounts(t *testing.T) {
 	t.Run("one count per metric over the window", func(t *testing.T) {
 		resp, walked, err := i.seriesCounts(ctx, &client.SeriesCountsRequest{Matchers: everySeries, StartMs: 0, EndMs: 2 * hour})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"a": {2}, "b": {1}}, countsOf(resp))
+		assert.Equal(t, map[string]int64{"a": 2, "b": 1}, countsOf(resp))
 		assert.Equal(t, int64(3), walked)
 		assert.Equal(t, int64(3), resp.SeriesCounted)
 	})
@@ -144,14 +144,14 @@ func TestIngester_SeriesCounts(t *testing.T) {
 	t.Run("the head is walked even when it sits inside the window", func(t *testing.T) {
 		resp, walked, err := i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: 0, EndMs: 2 * hour})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"a": {2}, "b": {1}}, countsOf(resp))
+		assert.Equal(t, map[string]int64{"a": 2, "b": 1}, countsOf(resp))
 		assert.Equal(t, int64(3), walked)
 	})
 
 	t.Run("a series whose chunks end before the window is not counted", func(t *testing.T) {
 		resp, _, err := i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: hour, EndMs: 2 * hour})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"a": {1}, "b": {1}}, countsOf(resp), "a{pod=1} has samples only before 1h")
+		assert.Equal(t, map[string]int64{"a": 1, "b": 1}, countsOf(resp), "a{pod=1} has samples only before 1h")
 	})
 
 	t.Run("grouped by pod, with matchers", func(t *testing.T) {
@@ -160,7 +160,7 @@ func TestIngester_SeriesCounts(t *testing.T) {
 			StartMs:  0, EndMs: hour, GroupBy: "pod",
 		})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"1": {1}}, countsOf(resp))
+		assert.Equal(t, map[string]int64{"1": 1}, countsOf(resp))
 		assert.Equal(t, int64(2), walked)
 	})
 
@@ -219,10 +219,10 @@ func TestIngester_SeriesCounts_LocalBlocksAndHead(t *testing.T) {
 	push(a1, 3*hour)
 	push(a2, 3*hour)
 
-	countsOf := func(resp *client.SeriesCountsResponse) map[string][]int64 {
-		out := map[string][]int64{}
+	countsOf := func(resp *client.SeriesCountsResponse) map[string]int64 {
+		out := map[string]int64{}
 		for _, g := range resp.Groups {
-			out[g.Value] = g.Counts
+			out[g.Value] = g.Count
 		}
 		return out
 	}
@@ -230,7 +230,7 @@ func TestIngester_SeriesCounts_LocalBlocksAndHead(t *testing.T) {
 	t.Run("a series in the block and the head counts once", func(t *testing.T) {
 		resp, walked, err := i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: 0, EndMs: 4 * hour})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"a": {2}, "b": {1}}, countsOf(resp))
+		assert.Equal(t, map[string]int64{"a": 2, "b": 1}, countsOf(resp))
 		assert.Equal(t, int64(4), walked, "two series in the block, two in the head")
 		assert.Equal(t, int64(3), resp.SeriesCounted)
 		assert.Equal(t, 10*minute, resp.MinTimeMs)
@@ -264,13 +264,13 @@ func TestIngester_SeriesCounts_LocalBlocksAndHead(t *testing.T) {
 	t.Run("a window over the block takes each series from every source", func(t *testing.T) {
 		resp, _, err := i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: 0, EndMs: 2 * hour})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"a": {1}, "b": {1}}, countsOf(resp))
+		assert.Equal(t, map[string]int64{"a": 1, "b": 1}, countsOf(resp))
 	})
 
 	t.Run("a window after the block reads only the head", func(t *testing.T) {
 		resp, walked, err := i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: 2 * hour, EndMs: 4 * hour})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"a": {2}}, countsOf(resp))
+		assert.Equal(t, map[string]int64{"a": 2}, countsOf(resp))
 		assert.Equal(t, int64(2), walked)
 	})
 
@@ -279,7 +279,7 @@ func TestIngester_SeriesCounts_LocalBlocksAndHead(t *testing.T) {
 		// only the block.
 		resp, walked, err := i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: 0, EndMs: 10*minute + 1, GroupBy: "pod"})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"1": {2}}, countsOf(resp))
+		assert.Equal(t, map[string]int64{"1": 2}, countsOf(resp))
 		assert.Zero(t, walked, "only the block overlaps the window")
 		assert.Equal(t, int64(2), resp.SeriesCounted)
 
@@ -371,7 +371,7 @@ func TestIngester_SeriesCounts_LocalBlocksAndHead(t *testing.T) {
 		// The window holds the whole head and nothing else, so only walking the head keeps the series out.
 		resp, walked, err := i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: 10*minute + 1, EndMs: 4 * hour})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"a": {2}}, countsOf(resp))
+		assert.Equal(t, map[string]int64{"a": 2}, countsOf(resp))
 		assert.Equal(t, int64(3), walked, "the head's two series and the rolled-back one")
 	})
 }
@@ -426,10 +426,10 @@ func TestIngester_SeriesCounts_ManyChunksPerSeries(t *testing.T) {
 	assert.Greater(t, chunksOf["1"], 4, "a{pod=1} has many head chunks")
 	assert.Greater(t, chunksOf["2"], 1)
 
-	countsOf := func(resp *client.SeriesCountsResponse) map[string][]int64 {
-		out := map[string][]int64{}
+	countsOf := func(resp *client.SeriesCountsResponse) map[string]int64 {
+		out := map[string]int64{}
 		for _, g := range resp.Groups {
-			out[g.Value] = g.Counts
+			out[g.Value] = g.Count
 		}
 		return out
 	}
@@ -437,15 +437,15 @@ func TestIngester_SeriesCounts_ManyChunksPerSeries(t *testing.T) {
 	// a{pod=2} in [2h, 4h) and [8h, 10h).
 	resp, _, err := i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: 2 * hour, EndMs: 4 * hour})
 	require.NoError(t, err)
-	assert.Equal(t, map[string][]int64{"a": {2}}, countsOf(resp))
+	assert.Equal(t, map[string]int64{"a": 2}, countsOf(resp))
 	resp, _, err = i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: 6 * hour, EndMs: 8 * hour})
 	require.NoError(t, err)
-	assert.Equal(t, map[string][]int64{"a": {1}}, countsOf(resp))
+	assert.Equal(t, map[string]int64{"a": 1}, countsOf(resp))
 	// One count over the window, by count and by hash, and a window the
 	// series' chunks are all outside.
 	resp, _, err = i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: 0, EndMs: 10 * hour})
 	require.NoError(t, err)
-	assert.Equal(t, map[string][]int64{"a": {2}, "b": {1}}, countsOf(resp))
+	assert.Equal(t, map[string]int64{"a": 2, "b": 1}, countsOf(resp))
 	assert.Equal(t, int64(3), resp.SeriesCounted)
 	resp, _, err = i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: 0, EndMs: 10 * hour, Hashes: true})
 	require.NoError(t, err)
@@ -480,18 +480,18 @@ func TestIngester_SeriesCounts_OutOfOrderHead(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 10*minute, i.getTSDB("test").db.Head().MinOOOTime())
 
-	counts := func(t *testing.T, start, end int64) map[string][]int64 {
+	counts := func(t *testing.T, start, end int64) map[string]int64 {
 		resp, _, err := i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: start, EndMs: end})
 		require.NoError(t, err)
-		out := map[string][]int64{}
+		out := map[string]int64{}
 		for _, g := range resp.Groups {
-			out[g.Value] = g.Counts
+			out[g.Value] = g.Count
 		}
 		return out
 	}
-	assert.Equal(t, map[string][]int64{"a": {1}}, counts(t, 20*minute, 40*minute), "a's only sample in the window is out of order")
-	assert.Equal(t, map[string][]int64{"b": {1}}, counts(t, 0, 20*minute), "a window before the in-order head")
-	assert.Equal(t, map[string][]int64{"a": {1}, "b": {1}}, counts(t, 0, 120*minute), "in order and out of order, once each")
+	assert.Equal(t, map[string]int64{"a": 1}, counts(t, 20*minute, 40*minute), "a's only sample in the window is out of order")
+	assert.Equal(t, map[string]int64{"b": 1}, counts(t, 0, 20*minute), "a window before the in-order head")
+	assert.Equal(t, map[string]int64{"a": 1, "b": 1}, counts(t, 0, 120*minute), "in order and out of order, once each")
 
 	resp, _, err := i.seriesCounts(ctx, &client.SeriesCountsRequest{StartMs: 0, EndMs: 120 * minute})
 	require.NoError(t, err)

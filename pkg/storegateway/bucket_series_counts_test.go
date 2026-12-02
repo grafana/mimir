@@ -117,10 +117,10 @@ func prepareSeriesCountsStoreFromSpecs(t *testing.T, bkt objstore.Bucket, dir st
 	return s.store, ids
 }
 
-func countsByGroup(resp *storegatewaypb.SeriesCountsResponse) map[string][]int64 {
-	out := map[string][]int64{}
+func countsByGroup(resp *storegatewaypb.SeriesCountsResponse) map[string]int64 {
+	out := map[string]int64{}
 	for _, g := range resp.Groups {
-		out[g.Value] = g.Counts
+		out[g.Value] = g.Count
 	}
 	return out
 }
@@ -141,24 +141,24 @@ func testBucketStoreSeriesCounts(t *testing.T, opts ...prepareStoreConfigOption)
 	t.Run("a block inside the window is counted from postings", func(t *testing.T) {
 		resp, err := store.countSeries(ctx, &storegatewaypb.SeriesCountsRequest{BlockIds: []string{b1.String()}, StartMs: 0, EndMs: 4 * hourMs})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"up": {3}, "errors_total": {1}}, countsByGroup(resp))
+		assert.Equal(t, map[string]int64{"up": 3, "errors_total": 1}, countsByGroup(resp))
 		assert.Equal(t, []string{b1.String()}, resp.BlockIds)
 		assert.Equal(t, int64(1), resp.BlocksFromPostings)
 		assert.Zero(t, resp.SeriesFetchedBytes, "no series entry is read")
 
 		byPod, err := store.countSeries(ctx, &storegatewaypb.SeriesCountsRequest{BlockIds: []string{b1.String()}, Matchers: up, StartMs: 0, EndMs: 4 * hourMs, GroupBy: "pod"})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"p1": {1}, "p2": {1}, "p3": {1}}, countsByGroup(byPod), "each pod's postings intersected with up")
+		assert.Equal(t, map[string]int64{"p1": 1, "p2": 1, "p3": 1}, countsByGroup(byPod), "each pod's postings intersected with up")
 		assert.Equal(t, int64(1), byPod.BlocksFromPostings)
 		assert.Zero(t, byPod.SeriesFetchedBytes)
 
 		noLabel, err := store.countSeries(ctx, &storegatewaypb.SeriesCountsRequest{BlockIds: []string{b1.String()}, Matchers: up, StartMs: 0, EndMs: 4 * hourMs, GroupBy: "job"})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"": {3}}, countsByGroup(noLabel), "series without the label count under the empty value")
+		assert.Equal(t, map[string]int64{"": 3}, countsByGroup(noLabel), "series without the label count under the empty value")
 
 		allPods, err := store.countSeries(ctx, &storegatewaypb.SeriesCountsRequest{BlockIds: []string{b1.String()}, StartMs: 0, EndMs: 4 * hourMs, GroupBy: "pod"})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"p1": {2}, "p2": {1}, "p3": {1}}, countsByGroup(allPods), "without matchers the offsets alone give the counts")
+		assert.Equal(t, map[string]int64{"p1": 2, "p2": 1, "p3": 1}, countsByGroup(allPods), "without matchers the offsets alone give the counts")
 		assert.Zero(t, allPods.SeriesFetchedBytes)
 	})
 
@@ -175,7 +175,7 @@ func testBucketStoreSeriesCounts(t *testing.T, opts ...prepareStoreConfigOption)
 		}
 		all, err := store.countSeries(ctx, &storegatewaypb.SeriesCountsRequest{BlockIds: []string{b1.String()}, StartMs: 0, EndMs: 4 * hourMs, GroupBy: "job"})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"": {4}}, countsByGroup(all), "series without the label are counted from the series count alone")
+		assert.Equal(t, map[string]int64{"": 4}, countsByGroup(all), "series without the label are counted from the series count alone")
 	})
 
 	t.Run("the series count from the offsets table is the length of the all-postings list", func(t *testing.T) {
@@ -199,7 +199,7 @@ func testBucketStoreSeriesCounts(t *testing.T, opts ...prepareStoreConfigOption)
 	t.Run("a window that cuts through the block reads series entries", func(t *testing.T) {
 		resp, err := store.countSeries(ctx, &storegatewaypb.SeriesCountsRequest{BlockIds: []string{b1.String()}, StartMs: 0, EndMs: 4*hourMs - 1})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"up": {3}, "errors_total": {1}}, countsByGroup(resp))
+		assert.Equal(t, map[string]int64{"up": 3, "errors_total": 1}, countsByGroup(resp))
 		assert.Zero(t, resp.BlocksFromPostings)
 		assert.Positive(t, resp.SeriesFetchedBytes, "the first read of a block comes from the bucket")
 		// The bucket read is a whole partition, so on a block this small it's
@@ -231,7 +231,7 @@ func testBucketStoreSeriesCounts(t *testing.T, opts ...prepareStoreConfigOption)
 		}
 		resp, err := lazyStore.countSeries(ctx, &storegatewaypb.SeriesCountsRequest{BlockIds: []string{lb1.String()}, Matchers: upOnP1P2, StartMs: 0, EndMs: 4 * hourMs, GroupBy: "pod"})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"p1": {1}, "p2": {1}}, countsByGroup(resp), "p3 is filtered out by the pending matcher")
+		assert.Equal(t, map[string]int64{"p1": 1, "p2": 1}, countsByGroup(resp), "p3 is filtered out by the pending matcher")
 		assert.Equal(t, int64(2), resp.SeriesCounted)
 	})
 
@@ -240,13 +240,13 @@ func testBucketStoreSeriesCounts(t *testing.T, opts ...prepareStoreConfigOption)
 		// has a gap over it. errA is in hour 2.
 		resp, err := store.countSeries(ctx, &storegatewaypb.SeriesCountsRequest{BlockIds: []string{b1.String()}, StartMs: hourMs, EndMs: 3 * hourMs})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"up": {1}, "errors_total": {1}}, countsByGroup(resp))
+		assert.Equal(t, map[string]int64{"up": 1, "errors_total": 1}, countsByGroup(resp))
 	})
 
 	t.Run("group by another label", func(t *testing.T) {
 		resp, err := store.countSeries(ctx, &storegatewaypb.SeriesCountsRequest{BlockIds: []string{b1.String()}, Matchers: up, StartMs: 0, EndMs: 4 * hourMs, GroupBy: "pod"})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"p1": {1}, "p2": {1}, "p3": {1}}, countsByGroup(resp))
+		assert.Equal(t, map[string]int64{"p1": 1, "p2": 1, "p3": 1}, countsByGroup(resp))
 	})
 
 	t.Run("hashes dedup a series repeated across blocks", func(t *testing.T) {
@@ -256,7 +256,7 @@ func testBucketStoreSeriesCounts(t *testing.T, opts ...prepareStoreConfigOption)
 		assert.Equal(t, "up", resp.Groups[0].Value)
 		assert.Len(t, resp.Groups[0].Hashes, 4, "upA is in both blocks and counts once")
 		assert.Contains(t, resp.Groups[0].Hashes, labels.StableHash(labels.FromStrings("__name__", "up", "pod", "p1")))
-		assert.Empty(t, resp.Groups[0].Counts)
+		assert.Zero(t, resp.Groups[0].Count)
 	})
 
 	t.Run("unknown blocks are skipped", func(t *testing.T) {
@@ -313,15 +313,15 @@ func TestBucketStore_SeriesCountsNativeHistograms(t *testing.T) {
 
 			resp, err := store.countSeries(ctx, &storegatewaypb.SeriesCountsRequest{BlockIds: []string{id}, StartMs: 0, EndMs: 3 * hourMs})
 			require.NoError(t, err)
-			assert.Equal(t, map[string][]int64{"h": {2}, "f": {1}}, countsByGroup(resp), "the whole block, from postings")
+			assert.Equal(t, map[string]int64{"h": 2, "f": 1}, countsByGroup(resp), "the whole block, from postings")
 
 			resp, err = store.countSeries(ctx, &storegatewaypb.SeriesCountsRequest{BlockIds: []string{id}, Matchers: h, StartMs: 0, EndMs: hourMs, GroupBy: "kind"})
 			require.NoError(t, err)
-			assert.Equal(t, map[string][]int64{"int": {1}}, countsByGroup(resp), "hour 0, from the chunk metas")
+			assert.Equal(t, map[string]int64{"int": 1}, countsByGroup(resp), "hour 0, from the chunk metas")
 
 			resp, err = store.countSeries(ctx, &storegatewaypb.SeriesCountsRequest{BlockIds: []string{id}, StartMs: hourMs, EndMs: 3 * hourMs, GroupBy: "kind"})
 			require.NoError(t, err)
-			assert.Equal(t, map[string][]int64{"float": {1}, "": {1}}, countsByGroup(resp), "a window that cuts the block leaves out the histogram outside it")
+			assert.Equal(t, map[string]int64{"float": 1, "": 1}, countsByGroup(resp), "a window that cuts the block leaves out the histogram outside it")
 		})
 	}
 }
@@ -414,7 +414,7 @@ func TestAllPostingsCount_SmallBlocks(t *testing.T) {
 			// A one-series block inside the window is counted without its postings.
 			resp, err := store.countSeries(ctx, &storegatewaypb.SeriesCountsRequest{BlockIds: []string{ids[0].String()}, StartMs: 0, EndMs: 4 * hourMs})
 			require.NoError(t, err)
-			assert.Equal(t, map[string][]int64{"up": {1}}, countsByGroup(resp))
+			assert.Equal(t, map[string]int64{"up": 1}, countsByGroup(resp))
 			assert.Zero(t, resp.PostingsFetchedBytes)
 		})
 
@@ -430,7 +430,7 @@ func TestAllPostingsCount_SmallBlocks(t *testing.T) {
 
 			resp, err := store.countSeries(t.Context(), &storegatewaypb.SeriesCountsRequest{BlockIds: []string{ids[0].String()}, StartMs: 0, EndMs: 4 * hourMs, GroupBy: "pod"})
 			require.NoError(t, err)
-			assert.Equal(t, map[string][]int64{long: {1}}, countsByGroup(resp))
+			assert.Equal(t, map[string]int64{long: 1}, countsByGroup(resp))
 			assert.Zero(t, resp.BlocksFromPostings, "the block was walked")
 			assert.Positive(t, resp.PostingsFetchedBytes, "the all-postings list was fetched after all")
 			assert.Positive(t, resp.SeriesFetchedBytes)
@@ -854,7 +854,7 @@ func testBucketStoreSeriesCountsNameTable(t *testing.T, opts ...prepareStoreConf
 	counts := map[string]int64{}
 	for _, msg := range srv.sent {
 		for _, g := range msg.Groups {
-			counts[g.Value] = g.Counts[0]
+			counts[g.Value] = g.Count
 		}
 	}
 	assert.Equal(t, map[string]int64{"up": 3, "requests_total": 1}, counts)

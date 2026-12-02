@@ -255,7 +255,7 @@ func perBlockGateway(addr string, counts map[ulid.ULID]map[string]int64, got **s
 		resp := &storegatewaypb.SeriesCountsResponse{BlockIds: req.BlockIds, BlocksFromOffsetsTable: int64(len(req.BlockIds))}
 		for _, id := range req.BlockIds {
 			for v, n := range counts[ulid.MustParse(id)] {
-				resp.Groups = append(resp.Groups, &cardinalitypb.SeriesCountGroup{Value: v, Counts: []int64{n}, BlockId: id})
+				resp.Groups = append(resp.Groups, &cardinalitypb.SeriesCountGroup{Value: v, Count: n, BlockId: id})
 			}
 		}
 		return resp, nil

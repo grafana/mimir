@@ -195,7 +195,7 @@ func (d *Distributor) seriesCountsCall(ctx context.Context, desc *ring.InstanceD
 	resp, err := cardinalitypb.ReceiveGroups(stream.Recv, func(msg *ingester_client.SeriesCountsResponse) error {
 		var b uint64
 		for _, g := range msg.Groups {
-			b += uint64(seriesCountsGroupBytes + len(g.Value) + 8*len(g.Counts) + 8*len(g.Hashes))
+			b += uint64(seriesCountsGroupBytes + len(g.Value) + 8*len(g.Hashes))
 		}
 		if err := charge.add(b); err != nil {
 			return fmt.Errorf("%w: %w", ErrSeriesCountsOverMemoryLimit, err)
@@ -210,23 +210,6 @@ func (d *Distributor) seriesCountsCall(ctx context.Context, desc *ring.InstanceD
 		}
 		return seriesCountsAnswer{}, err
 	}
-	// A check that fails below gives the charge back.
-	checked := false
-	defer func() {
-		if !checked {
-			charge.sub(answer.charged)
-		}
-	}()
-	// A group of counts without one count is malformed.
-	if !req.Hashes {
-		for _, g := range resp.Groups {
-			if len(g.Counts) != 1 {
-				level.Warn(spanlogger.FromContext(ctx, d.log)).Log("msg", "ingester returned a group without one count in a series counts answer", "ingester", desc.Addr, "group", g.Value, "counts", len(g.Counts))
-				return seriesCountsAnswer{}, fmt.Errorf("an ingester returned %d counts for %q instead of one", len(g.Counts), g.Value)
-			}
-		}
-	}
-	checked = true
 	answer.resp = resp
 	return answer, nil
 }
@@ -398,34 +381,20 @@ func answersByZone(answers []seriesCountsAnswer) map[string][]*ingester_client.S
 // per group, since a zone can only miss series. min_time_ms is the
 // latest start reported, ignoring ingesters that report 0 (nothing held).
 func maxOverZones(byZone map[string][]*ingester_client.SeriesCountsResponse) *ingester_client.SeriesCountsResponse {
-	merged := map[string][]int64{}
+	merged := map[string]int64{}
 	out := &ingester_client.SeriesCountsResponse{}
 	for _, resps := range byZone {
-		zone := map[string][]int64{}
+		zone := map[string]int64{}
 		var counted, minT int64
 		for _, r := range resps {
 			for _, g := range r.Groups {
-				sum := zone[g.Value]
-				if sum == nil {
-					sum = make([]int64, len(g.Counts))
-					zone[g.Value] = sum
-				}
-				for i := 0; i < len(sum) && i < len(g.Counts); i++ {
-					sum[i] += g.Counts[i]
-				}
+				zone[g.Value] += g.Count
 			}
 			counted += r.SeriesCounted
 			minT = max(minT, r.MinTimeMs)
 		}
 		for v, sum := range zone {
-			into := merged[v]
-			if into == nil {
-				merged[v] = sum
-				continue
-			}
-			for i := range into {
-				into[i] = max(into[i], sum[i])
-			}
+			merged[v] = max(merged[v], sum)
 		}
 		out.SeriesCounted = max(out.SeriesCounted, counted)
 		out.MinTimeMs = max(out.MinTimeMs, minT)
@@ -436,7 +405,7 @@ func maxOverZones(byZone map[string][]*ingester_client.SeriesCountsResponse) *in
 	}
 	slices.Sort(values)
 	for _, v := range values {
-		out.Groups = append(out.Groups, &cardinalitypb.SeriesCountGroup{Value: v, Counts: merged[v]})
+		out.Groups = append(out.Groups, &cardinalitypb.SeriesCountGroup{Value: v, Count: merged[v]})
 	}
 	return out
 }

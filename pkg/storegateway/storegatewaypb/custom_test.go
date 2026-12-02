@@ -53,7 +53,7 @@ func TestSendSeriesCountsResponse(t *testing.T) {
 	t.Run("groups are sent in order, in batches of at most cardinalitypb.MessageGroups, the other fields on the first", func(t *testing.T) {
 		resp := &SeriesCountsResponse{BlockIds: []string{"a"}, SeriesCounted: 7}
 		for i := range 2*cardinalitypb.MessageGroups + 1 {
-			resp.Groups = append(resp.Groups, &cardinalitypb.SeriesCountGroup{Value: fmt.Sprintf("v%06d", i), Counts: []int64{1}})
+			resp.Groups = append(resp.Groups, &cardinalitypb.SeriesCountGroup{Value: fmt.Sprintf("v%06d", i), Count: 1})
 		}
 		s := &seriesCountsStreamMock{}
 		require.NoError(t, SendSeriesCountsResponse(s, resp))

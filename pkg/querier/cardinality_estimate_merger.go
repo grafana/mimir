@@ -4,8 +4,6 @@ package querier
 
 import (
 	"context"
-	"fmt"
-	"strings"
 
 	"github.com/grafana/mimir/pkg/cardinality"
 	"github.com/grafana/mimir/pkg/util/limiter"
@@ -21,7 +19,7 @@ const (
 type estimateMerger struct {
 	dedup  bool
 	held   int64
-	counts map[string][]int64
+	counts map[string]int64
 	hashes map[string]map[uint64]struct{}
 
 	hashBytes int64
@@ -36,7 +34,7 @@ func newEstimateMerger(ctx context.Context, dedup bool) *estimateMerger {
 	return &estimateMerger{
 		tracker: tracker,
 		dedup:   dedup,
-		counts:  map[string][]int64{},
+		counts:  map[string]int64{},
 		hashes:  map[string]map[uint64]struct{}{},
 	}
 }
@@ -52,8 +50,8 @@ func (m *estimateMerger) charge(b uint64) error {
 	return nil
 }
 
-// add merges one group from source.
-func (m *estimateMerger) add(source, value string, counts []int64, hashes []uint64) error {
+// add merges one group.
+func (m *estimateMerger) add(value string, count int64, hashes []uint64) error {
 	if m.dedup {
 		m.hashBytes += 8 * int64(len(hashes))
 		set := m.hashes[value]
@@ -75,44 +73,29 @@ func (m *estimateMerger) add(source, value string, counts []int64, hashes []uint
 		}
 		return m.charge(uint64(added * estimateHashBytes))
 	}
-	// A group of counts carries one.
-	if len(counts) != 1 {
-		return fmt.Errorf("%s returned %d counts for %q instead of one", aSource(source), len(counts), value)
-	}
-	sum := m.counts[value]
-	if sum == nil {
-		if err := m.charge(uint64(estimateGroupBytes + len(value) + 8*len(counts))); err != nil {
+	if _, ok := m.counts[value]; !ok {
+		if err := m.charge(uint64(estimateGroupBytes + len(value))); err != nil {
 			return err
 		}
-		sum = make([]int64, len(counts))
-		m.counts[value] = sum
 	}
-	sum[0] += counts[0]
+	m.counts[value] += count
 	return nil
 }
 
 // finish writes the merged counts into res.
 func (m *estimateMerger) finish(res *CardinalityEstimateResult) error {
 	if res.Counts == nil {
-		res.Counts = map[string][]int64{}
+		res.Counts = map[string]int64{}
 	}
 	for v, c := range m.counts {
 		res.Counts[v] = c
 	}
 	for v, set := range m.hashes {
-		res.Counts[v] = []int64{int64(len(set))}
+		res.Counts[v] = int64(len(set))
 	}
 	res.HashBytes += m.hashBytes
 	if m.dedup {
 		res.DedupHashes = max(res.DedupHashes, m.held)
 	}
 	return nil
-}
-
-// aSource names one source of a kind, such as "a store-gateway", without its address.
-func aSource(kind string) string {
-	if strings.HasPrefix(kind, "i") {
-		return "an " + kind
-	}
-	return "a " + kind
 }

@@ -32,7 +32,7 @@ func TestIngester_SeriesCounts_TenantMemoryLimit(t *testing.T) {
 
 	// Two series in a local block and two in the head, one of them in both.
 	const refs, gathered = 4, 3
-	counts := func(t *testing.T, maxMemoryBytes uint64, req *client.SeriesCountsRequest) (map[string]int, error) {
+	counts := func(t *testing.T, maxMemoryBytes uint64, req *client.SeriesCountsRequest) (map[string]int64, error) {
 		limits := defaultLimitsTestConfig()
 		limits.CardinalityEstimateMaxMemoryBytes = maxMemoryBytes
 		i, r, err := prepareIngesterWithBlocksStorageAndLimits(t, defaultIngesterTestConfig(t), limits, nil, "", prometheus.NewRegistry())
@@ -54,9 +54,9 @@ func TestIngester_SeriesCounts_TenantMemoryLimit(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		out := map[string]int{}
+		out := map[string]int64{}
 		for _, g := range resp.Groups {
-			out[g.Value] = len(g.Counts)
+			out[g.Value] = g.Count
 		}
 		return out, nil
 	}
@@ -75,12 +75,12 @@ func TestIngester_SeriesCounts_TenantMemoryLimit(t *testing.T) {
 	t.Run("no limit", func(t *testing.T) {
 		got, err := counts(t, 0, whole())
 		require.NoError(t, err)
-		assert.Equal(t, map[string]int{"a": 1, "b": 1}, got)
+		assert.Equal(t, map[string]int64{"a": 2, "b": 1}, got)
 	})
 	t.Run("what the walk holds fits", func(t *testing.T) {
 		got, err := counts(t, held+groups, whole())
 		require.NoError(t, err)
-		assert.Equal(t, map[string]int{"a": 1, "b": 1}, got)
+		assert.Equal(t, map[string]int64{"a": 2, "b": 1}, got)
 	})
 	t.Run("the last group counted does not fit", func(t *testing.T) {
 		_, err := counts(t, held+groups-1, whole())
@@ -99,7 +99,7 @@ func TestIngester_SeriesCounts_TenantMemoryLimit(t *testing.T) {
 		fit := uint64(2*seriesRefBytes + countedGroupBytes + 1)
 		got, err := counts(t, fit, req)
 		require.NoError(t, err)
-		assert.Equal(t, map[string]int{"a": 1}, got)
+		assert.Equal(t, map[string]int64{"a": 2}, got)
 		_, err = counts(t, fit-1, req)
 		requireRefusedByMemory(t, err)
 	})

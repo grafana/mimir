@@ -132,7 +132,7 @@ func NewCardinalityEstimateHandler(e *CardinalityEstimator, cfg CardinalityEstim
 			return
 		}
 		// A window the tenant's queries can't read is answered empty, as a query over it is.
-		res := CardinalityEstimateResult{Source: SourceBlocks, Read: ReadFullIndex, Counts: map[string][]int64{}}
+		res := CardinalityEstimateResult{Source: SourceBlocks, Read: ReadFullIndex, Counts: map[string]int64{}}
 		if e.clampToLookback(spanlogger.FromContext(ctx, q.logger), tenantID, &req) {
 			res, err = e.Estimate(ctx, tenantID, &req)
 		}
@@ -151,8 +151,8 @@ func NewCardinalityEstimateHandler(e *CardinalityEstimator, cfg CardinalityEstim
 			Dedup: res.Dedup, GroupCount: len(res.Counts),
 			Groups: make([]estimateGroup, 0, len(res.Counts)),
 		}
-		for v, counts := range res.Counts {
-			g := estimateGroup{Value: v, Count: counts[0]}
+		for v, count := range res.Counts {
+			g := estimateGroup{Value: v, Count: count}
 			out.Total += g.Count
 			if g.Count < opts.minCount {
 				continue

@@ -22,7 +22,7 @@ type CardinalityEstimateRequest struct {
 	MaxGroups int64
 }
 
-// CardinalityEstimateResult holds the count of each group, as its one entry.
+// CardinalityEstimateResult holds the count of each group.
 type CardinalityEstimateResult struct {
 	// Read is how the sources were read, one of the Read values.
 	Read string
@@ -32,7 +32,7 @@ type CardinalityEstimateResult struct {
 	CoverageGap bool
 	// HeadMinTime, when set, is when every ingester starts to hold data, after the window's start.
 	HeadMinTime int64
-	Counts      map[string][]int64
+	Counts      map[string]int64
 	// Dedup is set when the counts come from a union of label-set hashes.
 	Dedup  bool
 	Blocks []ulid.ULID

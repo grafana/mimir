@@ -622,10 +622,10 @@ func countFromPostings(ctx context.Context, idx tsdb.IndexReader, groupBy string
 			return err
 		}
 		withLabel += n
-		groups = append(groups, &cardinalitypb.SeriesCountGroup{Value: v, Counts: []int64{n}})
+		groups = append(groups, &cardinalitypb.SeriesCountGroup{Value: v, Count: n})
 	}
 	if without := all - withLabel; without > 0 {
-		groups[0] = &cardinalitypb.SeriesCountGroup{Value: "", Counts: []int64{without}}
+		groups[0] = &cardinalitypb.SeriesCountGroup{Value: "", Count: without}
 	} else {
 		groups = groups[1:]
 	}

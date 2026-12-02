@@ -38,7 +38,7 @@ func TestBlocksStoreQueryable_CardinalityEstimate_NameTable(t *testing.T) {
 			}
 			resp := &storegatewaypb.SeriesCountsResponse{BlockIds: req.BlockIds, BlocksFromOffsetsTable: 1}
 			for name, n := range counts {
-				resp.Groups = append(resp.Groups, &cardinalitypb.SeriesCountGroup{Value: name, Counts: []int64{n}})
+				resp.Groups = append(resp.Groups, &cardinalitypb.SeriesCountGroup{Value: name, Count: n})
 			}
 			return resp, nil
 		}
@@ -60,7 +60,7 @@ func TestBlocksStoreQueryable_CardinalityEstimate_NameTable(t *testing.T) {
 	t.Run("sums the shards across store-gateways", func(t *testing.T) {
 		res, err := estimate(newQueryable(shards, twoGateways))
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"up": {5}, "errors_total": {1}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 5, "errors_total": 1}, res.Counts)
 		assert.ElementsMatch(t, []ulid.ULID{b1, b2}, res.Blocks)
 		assert.Equal(t, 2, res.StoreGateways)
 		assert.Equal(t, ReadIndexHeader, res.Read)
@@ -75,7 +75,7 @@ func TestBlocksStoreQueryable_CardinalityEstimate_NameTable(t *testing.T) {
 		}
 		res, err := estimate(newQueryable(shards, oneCounted))
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"up": {3}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 3}, res.Counts)
 		assert.Equal(t, []ulid.ULID{b1}, res.Blocks)
 		assert.Equal(t, []ulid.ULID{b2}, res.MissingBlocks)
 		assert.True(t, res.LowerBound)
@@ -87,7 +87,7 @@ func TestBlocksStoreQueryable_CardinalityEstimate_NameTable(t *testing.T) {
 		}
 		res, err := estimate(newQueryable(shards[:1], oneShard))
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"up": {3}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 3}, res.Counts)
 		assert.Empty(t, res.MissingBlocks)
 		assert.Equal(t, []missingShard{{Shard: "2_of_2", MinTime: minT, MaxTime: maxT}}, res.MissingShards)
 		assert.True(t, res.LowerBound)
@@ -140,7 +140,7 @@ func TestBlocksStoreQueryable_CardinalityEstimate_SkipsBlocksMarkedForDeletion(t
 	var asked [][]string
 	gateway := &storeGatewayClientMock{remoteAddr: "1.1.1.1", mockedSeriesCounts: func(req *storegatewaypb.SeriesCountsRequest) (*storegatewaypb.SeriesCountsResponse, error) {
 		asked = append(asked, req.BlockIds)
-		return &storegatewaypb.SeriesCountsResponse{BlockIds: req.BlockIds, BlocksFromOffsetsTable: int64(len(req.BlockIds)), Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{2}}}}, nil
+		return &storegatewaypb.SeriesCountsResponse{BlockIds: req.BlockIds, BlocksFromOffsetsTable: int64(len(req.BlockIds)), Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 2}}}, nil
 	}}
 	newQueryable := func(marked map[ulid.ULID]struct{}) *BlocksStoreQueryable {
 		inner := &blocksFinderMock{}
@@ -155,7 +155,7 @@ func TestBlocksStoreQueryable_CardinalityEstimate_SkipsBlocksMarkedForDeletion(t
 		res, err := newQueryable(map[ulid.ULID]struct{}{src1: {}, src2: {}}).cardinalityEstimate(context.Background(), "user-1", &req)
 		require.NoError(t, err)
 		assert.Equal(t, ReadIndexHeader, res.Read)
-		assert.Equal(t, map[string][]int64{"up": {2}}, res.Counts, "one answer for the one request holding both shards")
+		assert.Equal(t, map[string]int64{"up": 2}, res.Counts, "one answer for the one request holding both shards")
 		assert.ElementsMatch(t, []ulid.ULID{shard1, shard2}, res.Blocks)
 		require.Len(t, asked, 1)
 		assert.ElementsMatch(t, []string{shard1.String(), shard2.String()}, asked[0])
@@ -178,7 +178,7 @@ func TestBlocksStoreQueryable_CardinalityEstimate_KeepsMarkedSourcesOfRecentBloc
 			{ID: shard2, MinTime: minT, MaxTime: maxT, CompactorShardID: "2_of_2", CompactionLevel: 2, UploadedAt: shardsUploadedAt.Unix()},
 		}
 		gateway := &storeGatewayClientMock{remoteAddr: "1.1.1.1", mockedSeriesCounts: func(req *storegatewaypb.SeriesCountsRequest) (*storegatewaypb.SeriesCountsResponse, error) {
-			g := &cardinalitypb.SeriesCountGroup{Value: "up", Counts: []int64{2}}
+			g := &cardinalitypb.SeriesCountGroup{Value: "up", Count: 2}
 			if req.Hashes {
 				g = &cardinalitypb.SeriesCountGroup{Value: "up", Hashes: []uint64{1, 2}}
 			}
@@ -201,7 +201,7 @@ func TestBlocksStoreQueryable_CardinalityEstimate_KeepsMarkedSourcesOfRecentBloc
 		res, err := estimate(time.Now().Add(-time.Minute), []ulid.ULID{src1, src2})
 		require.NoError(t, err)
 		assert.True(t, res.Dedup)
-		assert.Equal(t, map[string][]int64{"up": {2}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 2}, res.Counts)
 		assert.ElementsMatch(t, []ulid.ULID{src1, src2}, res.Blocks)
 		assert.False(t, res.LowerBound, "the sources hold every series of the shards")
 		assert.Empty(t, res.MissingBlocks)
@@ -237,8 +237,8 @@ func TestBlocksStoreQueryable_CardinalityEstimate_NameTableSumsAndMaxGroups(t *t
 			*got = append(*got, req)
 			gotMtx.Unlock()
 			return []*storegatewaypb.SeriesCountsResponse{
-				{BlockIds: req.BlockIds, BlocksFromOffsetsTable: int64(len(req.BlockIds)), Groups: []*cardinalitypb.SeriesCountGroup{{Value: "a", Counts: []int64{1}}}, PostingsOffsetsTableBytes: table},
-				{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "b", Counts: []int64{1}}}},
+				{BlockIds: req.BlockIds, BlocksFromOffsetsTable: int64(len(req.BlockIds)), Groups: []*cardinalitypb.SeriesCountGroup{{Value: "a", Count: 1}}, PostingsOffsetsTableBytes: table},
+				{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "b", Count: 1}}},
 			}, nil
 		}}
 	}
@@ -249,7 +249,7 @@ func TestBlocksStoreQueryable_CardinalityEstimate_NameTableSumsAndMaxGroups(t *t
 		res, err := seriesCountsQueryable(0, dayMs, shards, clients).cardinalityEstimate(context.Background(), "user-1", &req)
 		require.NoError(t, err)
 		assert.Equal(t, ReadIndexHeader, res.Read)
-		assert.Equal(t, map[string][]int64{"a": {2}, "b": {2}}, res.Counts)
+		assert.Equal(t, map[string]int64{"a": 2, "b": 2}, res.Counts)
 		assert.Equal(t, int64(100), res.PostingsOffsetsTableBytes, "the tables both store-gateways walked")
 		assert.Len(t, got, 2)
 	})
@@ -358,7 +358,7 @@ func TestBlocksStoreQueryable_SeriesCounts_UnprovenShardsAreDeduplicated(t *test
 			res, err := seriesCountsQueryable(0, dayMs, blocks, clients).seriesCountsInWindow(context.Background(), "user-1", CardinalityEstimateRequest{MinT: 0, MaxT: dayMs})
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantDedup, res.Dedup)
-			assert.Equal(t, map[string][]int64{"up": {tc.want}}, res.Counts)
+			assert.Equal(t, map[string]int64{"up": tc.want}, res.Counts)
 		})
 	}
 }
@@ -372,7 +372,7 @@ func gatewayHoldingSeries(addr string, hashes ...uint64) *storeGatewayClientMock
 		if req.Hashes {
 			g.Hashes = hashes
 		} else {
-			g.Counts = []int64{int64(len(hashes))}
+			g.Count = int64(len(hashes))
 		}
 		return &storegatewaypb.SeriesCountsResponse{BlockIds: req.BlockIds, Groups: []*cardinalitypb.SeriesCountGroup{g}}, nil
 	}}

@@ -29,13 +29,12 @@ message LabelMatcher {
 }
 
 // SeriesCountGroup is one group of a series count answer: the series of one value of the group-by label, as the
-// store-gateway's and the ingester's SeriesCounts stream it. Exactly one of counts and hashes is set. A group with
-// hashes may be split across messages, each part carrying some of its hashes under the same value, so the receiver
-// unions the parts of a value.
+// store-gateway's and the ingester's SeriesCounts stream it. count is set when the request did not ask for hashes,
+// hashes when it did. A group with hashes may be split across messages, each part carrying some of its hashes under
+// the same value, so the receiver unions the parts of a value.
 message SeriesCountGroup {
   string value = 1;
-  // The group's count, as the one entry.
-  repeated int64 counts = 2;
+  int64 count = 2;
   // The label-set hashes of the group's series, sorted within each part, when the request asked for hashes.
   repeated uint64 hashes = 3;
   // The block the count is of, as a ULID string, in an answer counted per block. Empty otherwise.

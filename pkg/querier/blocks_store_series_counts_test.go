@@ -75,7 +75,7 @@ func TestBlocksStoreQueryable_SeriesCounts_ChargesEachMessage(t *testing.T) {
 			msg.BlockIds = []string{b1.String()}
 		}
 		for j := range perMessage {
-			msg.Groups = append(msg.Groups, &cardinalitypb.SeriesCountGroup{Value: fmt.Sprintf("m%02d_%02d", i, j), Counts: []int64{1}})
+			msg.Groups = append(msg.Groups, &cardinalitypb.SeriesCountGroup{Value: fmt.Sprintf("m%02d_%02d", i, j), Count: 1})
 		}
 		msgs = append(msgs, msg)
 	}
@@ -85,7 +85,7 @@ func TestBlocksStoreQueryable_SeriesCounts_ChargesEachMessage(t *testing.T) {
 	}}
 	q := seriesCountsQueryable(0, dayMs, blocks, map[BlocksStoreClient][][]ulid.ULID{gw: {{b1}}})
 	q.metrics = newBlocksStoreQueryableMetrics(compartments.Config{}, prometheus.NewPedanticRegistry())
-	messageBytes := uint64(perMessage * (estimateGroupBytes + len("m00_00") + 8))
+	messageBytes := uint64(perMessage * (estimateGroupBytes + len("m00_00")))
 	tracker := limiter.NewMemoryConsumptionTracker(context.Background(), 2*messageBytes+messageBytes/2, prometheus.NewCounter(prometheus.CounterOpts{Name: "rejected"}), "test")
 	ctx := limiter.AddMemoryTrackerToContext(context.Background(), tracker)
 
@@ -106,7 +106,7 @@ func TestBlocksStoreQueryable_SeriesCounts_ChargesEachMessage(t *testing.T) {
 	assert.Len(t, res.Counts, 5*perMessage)
 	assert.Equal(t, int32(5), recvs.Load())
 	assert.GreaterOrEqual(t, tracker.PeakEstimatedMemoryConsumptionBytes(), 5*messageBytes, "the whole reply was charged while held")
-	assert.Equal(t, uint64(5*perMessage*(estimateGroupBytes+len("m00_00")+8)), tracker.CurrentEstimatedMemoryConsumptionBytes(), "only the merged groups stay charged")
+	assert.Equal(t, uint64(5*perMessage*(estimateGroupBytes+len("m00_00"))), tracker.CurrentEstimatedMemoryConsumptionBytes(), "only the merged groups stay charged")
 }
 
 func TestBlocksStoreQueryable_SeriesCounts(t *testing.T) {
@@ -120,32 +120,20 @@ func TestBlocksStoreQueryable_SeriesCounts(t *testing.T) {
 		}
 		var got *storegatewaypb.SeriesCountsRequest
 		clients := map[BlocksStoreClient][][]ulid.ULID{
-			gatewayAnswering("1.1.1.1", &got, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{1}}}, SeriesFetchedBytes: 10}): {{b1}},
-			gatewayAnswering("2.2.2.2", nil, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{3}}}, SeriesFetchedBytes: 5}):   {{b2}},
+			gatewayAnswering("1.1.1.1", &got, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 1}}, SeriesFetchedBytes: 10}): {{b1}},
+			gatewayAnswering("2.2.2.2", nil, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 3}}, SeriesFetchedBytes: 5}):   {{b2}},
 		}
 		q := seriesCountsQueryable(0, 2*60*60*1000, shards, clients)
 		res, err := q.seriesCountsInWindow(context.Background(), "user-1", CardinalityEstimateRequest{Matchers: up, MinT: 0, MaxT: 2 * 60 * 60 * 1000, GroupBy: "__name__"})
 		require.NoError(t, err)
 		assert.False(t, res.Dedup)
-		assert.Equal(t, map[string][]int64{"up": {4}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 4}, res.Counts)
 		assert.Equal(t, int64(15), res.SeriesFetchedBytes)
 		assert.Equal(t, 2, res.StoreGateways)
 		require.NotNil(t, got)
 		assert.False(t, got.Hashes)
 		require.Len(t, got.Matchers, 1)
 		assert.Equal(t, "up", got.Matchers[0].Value)
-	})
-
-	t.Run("fails on a store-gateway answer without one count per group", func(t *testing.T) {
-		shards := bucketindex.Blocks{{ID: b1, MinTime: 0, MaxTime: dayMs}}
-		const hour = 60 * 60 * 1000
-		req := CardinalityEstimateRequest{Matchers: up, MinT: 0, MaxT: 3 * hour, GroupBy: "__name__"}
-		malformed := gatewayAnswering("2.2.2.2", nil, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{6, 1}}}})
-		_, err := seriesCountsQueryable(0, 3*hour, shards, map[BlocksStoreClient][][]ulid.ULID{malformed: {{b1}}}).seriesCountsInWindow(context.Background(), "user-1", req)
-		require.ErrorContains(t, err, "a store-gateway returned 2 counts for \"up\" instead of one")
-		assert.NotContains(t, err.Error(), "2.2.2.2")
-		assert.Equal(t, "2.2.2.2", estimateSourceAddr(err))
-		assert.Equal(t, http.StatusInternalServerError, estimateHTTPStatus(err))
 	})
 
 	t.Run("unions hashes across block ranges", func(t *testing.T) {
@@ -161,7 +149,7 @@ func TestBlocksStoreQueryable_SeriesCounts(t *testing.T) {
 		res, err := seriesCountsQueryable(0, 2*dayMs, days, clients).seriesCountsInWindow(context.Background(), "user-1", CardinalityEstimateRequest{MinT: 0, MaxT: 2 * dayMs})
 		require.NoError(t, err)
 		assert.True(t, res.Dedup)
-		assert.Equal(t, map[string][]int64{"up": {3}, "x": {1}}, res.Counts, "series 2 is in both days")
+		assert.Equal(t, map[string]int64{"up": 3, "x": 1}, res.Counts, "series 2 is in both days")
 		assert.True(t, got.Hashes)
 	})
 
@@ -180,7 +168,7 @@ func TestBlocksStoreQueryable_SeriesCounts(t *testing.T) {
 		}
 		res, err := seriesCountsQueryable(0, 2*dayMs, days, clients).seriesCountsInWindow(context.Background(), "user-1", CardinalityEstimateRequest{MinT: 0, MaxT: 2 * dayMs})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"up": {4}, "down": {1}}, res.Counts, "four distinct up series, one shared")
+		assert.Equal(t, map[string]int64{"up": 4, "down": 1}, res.Counts, "four distinct up series, one shared")
 		assert.Equal(t, int64(48), res.HashBytes, "six hashes of 8 bytes")
 	})
 
@@ -198,18 +186,18 @@ func TestBlocksStoreQueryable_SeriesCounts(t *testing.T) {
 		down := &storeGatewayClientMock{remoteAddr: "1.1.1.1", mockedSeriesCounts: func(*storegatewaypb.SeriesCountsRequest) (*storegatewaypb.SeriesCountsResponse, error) {
 			return nil, status.Error(codes.Unavailable, "connection refused")
 		}}
-		up := gatewayAnswering("2.2.2.2", nil, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{2}}}, IndexBytes: 100, PostingsOffsetsTableBytes: 50})
+		up := gatewayAnswering("2.2.2.2", nil, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 2}}, IndexBytes: 100, PostingsOffsetsTableBytes: 50})
 		q := seriesCountsQueryable(0, dayMs, blocks, nil)
 		q.dynamicReplication = storegateway.NewNopDynamicReplication(3)
 		var gotRetry *storegatewaypb.SeriesCountsRequest
-		replica := gatewayAnswering("3.3.3.3", &gotRetry, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{5}}}, IndexBytes: 100})
+		replica := gatewayAnswering("3.3.3.3", &gotRetry, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 5}}, IndexBytes: 100})
 		q.compartments[0].stores = &blocksStoreSetMock{mockedResponses: []interface{}{
 			map[BlocksStoreClient][][]ulid.ULID{down: {{b1}}, up: {{b2}}},
 			map[BlocksStoreClient][][]ulid.ULID{replica: {{b1}}},
 		}}
 		res, err := q.seriesCountsInWindow(context.Background(), "user-1", CardinalityEstimateRequest{MinT: 0, MaxT: dayMs})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"up": {7}}, res.Counts, "b1 counted once, by the replica")
+		assert.Equal(t, map[string]int64{"up": 7}, res.Counts, "b1 counted once, by the replica")
 		assert.False(t, res.LowerBound)
 		assert.Equal(t, 1, res.Retries)
 		assert.Equal(t, 3, res.StoreGateways)
@@ -223,7 +211,7 @@ func TestBlocksStoreQueryable_SeriesCounts(t *testing.T) {
 			return nil, cardinality.Busyf("the store-gateway runs as many counts as it is allowed to")
 		}}
 		var gotRetry *storegatewaypb.SeriesCountsRequest
-		replica := gatewayAnswering("3.3.3.3", &gotRetry, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{5}}}})
+		replica := gatewayAnswering("3.3.3.3", &gotRetry, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 5}}})
 		q := seriesCountsQueryable(0, dayMs, blocks, nil)
 		q.dynamicReplication = storegateway.NewNopDynamicReplication(3)
 		q.compartments[0].stores = &blocksStoreSetMock{mockedResponses: []interface{}{
@@ -232,7 +220,7 @@ func TestBlocksStoreQueryable_SeriesCounts(t *testing.T) {
 		}}
 		res, err := q.seriesCountsInWindow(context.Background(), "user-1", CardinalityEstimateRequest{MinT: 0, MaxT: dayMs})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"up": {5}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 5}, res.Counts)
 		assert.False(t, res.LowerBound)
 		assert.Equal(t, 1, res.Retries)
 		require.NotNil(t, gotRetry)
@@ -262,19 +250,19 @@ func TestBlocksStoreQueryable_SeriesCounts(t *testing.T) {
 		// Asked for both blocks, this store-gateway answers for b2 alone, as
 		// one whose index-header for b1 did not load does.
 		partial := &storeGatewayClientMock{remoteAddr: "1.1.1.1", mockedSeriesCounts: func(*storegatewaypb.SeriesCountsRequest) (*storegatewaypb.SeriesCountsResponse, error) {
-			return &storegatewaypb.SeriesCountsResponse{BlockIds: []string{b2.String()}, Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{2}}}}, nil
+			return &storegatewaypb.SeriesCountsResponse{BlockIds: []string{b2.String()}, Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 2}}}, nil
 		}}
 		q := seriesCountsQueryable(0, dayMs, blocks, nil)
 		q.dynamicReplication = storegateway.NewNopDynamicReplication(3)
 		var gotRetry *storegatewaypb.SeriesCountsRequest
-		replica := gatewayAnswering("3.3.3.3", &gotRetry, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{5}}}})
+		replica := gatewayAnswering("3.3.3.3", &gotRetry, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 5}}})
 		q.compartments[0].stores = &blocksStoreSetMock{mockedResponses: []interface{}{
 			map[BlocksStoreClient][][]ulid.ULID{partial: {{b1, b2}}},
 			map[BlocksStoreClient][][]ulid.ULID{replica: {{b1}}},
 		}}
 		res, err := q.seriesCountsInWindow(context.Background(), "user-1", CardinalityEstimateRequest{MinT: 0, MaxT: dayMs})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"up": {7}}, res.Counts, "b1 counted once, by the replica")
+		assert.Equal(t, map[string]int64{"up": 7}, res.Counts, "b1 counted once, by the replica")
 		assert.False(t, res.LowerBound)
 		assert.Empty(t, res.MissingBlocks)
 		assert.Equal(t, 1, res.Retries)
@@ -287,7 +275,7 @@ func TestBlocksStoreQueryable_SeriesCounts(t *testing.T) {
 		down := &storeGatewayClientMock{remoteAddr: "1.1.1.1", mockedSeriesCounts: func(*storegatewaypb.SeriesCountsRequest) (*storegatewaypb.SeriesCountsResponse, error) {
 			return nil, status.Error(codes.Unavailable, "connection refused")
 		}}
-		up := gatewayAnswering("2.2.2.2", nil, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{2}}}})
+		up := gatewayAnswering("2.2.2.2", nil, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 2}}})
 		q := seriesCountsQueryable(0, dayMs, blocks, nil)
 		q.dynamicReplication = storegateway.NewNopDynamicReplication(2)
 		q.compartments[0].stores = &blocksStoreSetMock{mockedResponses: []interface{}{
@@ -298,7 +286,7 @@ func TestBlocksStoreQueryable_SeriesCounts(t *testing.T) {
 		q.logger = log.NewLogfmtLogger(&logs)
 		res, err := q.seriesCountsInWindow(context.Background(), "user-1", CardinalityEstimateRequest{MinT: 0, MaxT: dayMs})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"up": {2}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 2}, res.Counts)
 		assert.True(t, res.LowerBound)
 		assert.Equal(t, []ulid.ULID{b1}, res.MissingBlocks)
 		assert.Equal(t, []ulid.ULID{b2}, res.Blocks)
@@ -317,15 +305,15 @@ func TestBlocksStoreQueryable_SeriesCounts(t *testing.T) {
 		}
 		var got *storegatewaypb.SeriesCountsRequest
 		clients := map[BlocksStoreClient][][]ulid.ULID{
-			gatewayAnswering("1.1.1.1", &got, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{2}}}}): {{b1}},
-			gatewayAnswering("2.2.2.2", nil, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{3}}}}):  {{b2}},
+			gatewayAnswering("1.1.1.1", &got, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 2}}}): {{b1}},
+			gatewayAnswering("2.2.2.2", nil, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 3}}}):  {{b2}},
 		}
 		res, err := seriesCountsQueryable(0, dayMs, blocks, clients).seriesCountsInWindow(context.Background(), "user-1", CardinalityEstimateRequest{Matchers: up, MinT: 0, MaxT: dayMs})
 		require.NoError(t, err)
 		assert.False(t, res.Dedup, "the shards present share no series, so they are added up")
 		require.NotNil(t, got)
 		assert.False(t, got.Hashes)
-		assert.Equal(t, map[string][]int64{"up": {5}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 5}, res.Counts)
 		assert.True(t, res.LowerBound)
 		assert.Equal(t, []missingShard{{Shard: "2_of_3", MinTime: 0, MaxTime: dayMs}}, res.MissingShards)
 		assert.Empty(t, res.MissingBlocks)
@@ -340,9 +328,9 @@ func TestBlocksStoreQueryable_SeriesCounts_MemoryRefusalWhileReceivingIsNotRetri
 	blocks := bucketindex.Blocks{{ID: b1, MinTime: 0, MaxTime: dayMs, CompactorShardID: "1_of_2"}, {ID: b2, MinTime: 0, MaxTime: dayMs, CompactorShardID: "2_of_2"}}
 	var big []*cardinalitypb.SeriesCountGroup
 	for i := range 500 {
-		big = append(big, &cardinalitypb.SeriesCountGroup{Value: fmt.Sprintf("metric_%04d", i), Counts: []int64{1}})
+		big = append(big, &cardinalitypb.SeriesCountGroup{Value: fmt.Sprintf("metric_%04d", i), Count: 1})
 	}
-	small := gatewayAnswering("1.1.1.1", nil, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{2}}}})
+	small := gatewayAnswering("1.1.1.1", nil, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 2}}})
 	large := gatewayAnswering("2.2.2.2", nil, storegatewaypb.SeriesCountsResponse{Groups: big})
 	var gotRetry *storegatewaypb.SeriesCountsRequest
 	replica := gatewayAnswering("3.3.3.3", &gotRetry, storegatewaypb.SeriesCountsResponse{Groups: big})
@@ -393,12 +381,12 @@ func TestBlocksStoreQueryable_SeriesCounts_StreamFailingPartway(t *testing.T) {
 	b1 := ulid.MustNew(1, nil)
 	blocks := bucketindex.Blocks{{ID: b1, MinTime: 0, MaxTime: dayMs}}
 	partway := &storeGatewayClientMock{remoteAddr: "1.1.1.1", mockedSeriesCountsStream: func(req *storegatewaypb.SeriesCountsRequest) ([]*storegatewaypb.SeriesCountsResponse, error) {
-		return []*storegatewaypb.SeriesCountsResponse{{BlockIds: req.BlockIds, Groups: []*cardinalitypb.SeriesCountGroup{{Value: "a", Counts: []int64{5}}}}}, status.Error(codes.Unavailable, "connection reset")
+		return []*storegatewaypb.SeriesCountsResponse{{BlockIds: req.BlockIds, Groups: []*cardinalitypb.SeriesCountGroup{{Value: "a", Count: 5}}}}, status.Error(codes.Unavailable, "connection reset")
 	}}
 	whole := &storeGatewayClientMock{remoteAddr: "2.2.2.2", mockedSeriesCountsStream: func(req *storegatewaypb.SeriesCountsRequest) ([]*storegatewaypb.SeriesCountsResponse, error) {
 		return []*storegatewaypb.SeriesCountsResponse{
-			{BlockIds: req.BlockIds, Groups: []*cardinalitypb.SeriesCountGroup{{Value: "a", Counts: []int64{2}}}},
-			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "b", Counts: []int64{1}}}},
+			{BlockIds: req.BlockIds, Groups: []*cardinalitypb.SeriesCountGroup{{Value: "a", Count: 2}}},
+			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "b", Count: 1}}},
 		}, nil
 	}}
 	q := seriesCountsQueryable(0, dayMs, blocks, nil)
@@ -409,7 +397,7 @@ func TestBlocksStoreQueryable_SeriesCounts_StreamFailingPartway(t *testing.T) {
 	}}
 	res, err := q.seriesCountsInWindow(context.Background(), "user-1", CardinalityEstimateRequest{MinT: 0, MaxT: dayMs})
 	require.NoError(t, err)
-	assert.Equal(t, map[string][]int64{"a": {2}, "b": {1}}, res.Counts, "the groups of every message, and none of the failed stream's")
+	assert.Equal(t, map[string]int64{"a": 2, "b": 1}, res.Counts, "the groups of every message, and none of the failed stream's")
 	assert.Equal(t, 1, res.Retries)
 }
 
@@ -466,7 +454,7 @@ func TestCardinalityEstimateHandler(t *testing.T) {
 	blocks := bucketindex.Blocks{{ID: b1, MinTime: 0, MaxTime: dayMs}}
 	clients := map[BlocksStoreClient][][]ulid.ULID{
 		gatewayAnswering("1.1.1.1", nil, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{
-			{Value: "a", Counts: []int64{1}}, {Value: "b", Counts: []int64{4}}, {Value: "c", Counts: []int64{2}},
+			{Value: "a", Count: 1}, {Value: "b", Count: 4}, {Value: "c", Count: 2},
 		}, IndexBytes: 300, PostingsOffsetsTableBytes: 40}): {{b1}},
 	}
 	q := seriesCountsQueryable(0, dayMs, blocks, clients)
@@ -538,7 +526,7 @@ func TestCardinalityEstimateHandler_MissingShard(t *testing.T) {
 	gateway := &storeGatewayClientMock{
 		remoteAddr: "1.1.1.1",
 		mockedSeriesCounts: func(req *storegatewaypb.SeriesCountsRequest) (*storegatewaypb.SeriesCountsResponse, error) {
-			return &storegatewaypb.SeriesCountsResponse{BlockIds: req.BlockIds, BlocksFromOffsetsTable: int64(len(req.BlockIds)), Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{3}}}}, nil
+			return &storegatewaypb.SeriesCountsResponse{BlockIds: req.BlockIds, BlocksFromOffsetsTable: int64(len(req.BlockIds)), Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 3}}}, nil
 		},
 	}
 	q := seriesCountsQueryable(0, dayMs, blocks, map[BlocksStoreClient][][]ulid.ULID{gateway: {{b1}}})
@@ -566,7 +554,7 @@ func TestCardinalityEstimateHandler_EveryNameIsNoMatcher(t *testing.T) {
 	gateway := &storeGatewayClientMock{
 		remoteAddr: "1.1.1.1",
 		mockedSeriesCounts: func(req *storegatewaypb.SeriesCountsRequest) (*storegatewaypb.SeriesCountsResponse, error) {
-			return &storegatewaypb.SeriesCountsResponse{BlockIds: req.BlockIds, BlocksFromOffsetsTable: int64(len(req.BlockIds)), Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{3}}}}, nil
+			return &storegatewaypb.SeriesCountsResponse{BlockIds: req.BlockIds, BlocksFromOffsetsTable: int64(len(req.BlockIds)), Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 3}}}, nil
 		},
 	}
 	q := seriesCountsQueryable(0, dayMs, blocks, map[BlocksStoreClient][][]ulid.ULID{gateway: {{b1}}})
@@ -588,9 +576,9 @@ func TestBlocksStoreQueryable_CardinalityEstimate_PicksTheRead(t *testing.T) {
 		// offsets table, anything else from series entries.
 		mockedSeriesCounts: func(req *storegatewaypb.SeriesCountsRequest) (*storegatewaypb.SeriesCountsResponse, error) {
 			if len(req.Matchers) == 0 && req.EndMs-req.StartMs == dayMs {
-				return &storegatewaypb.SeriesCountsResponse{BlockIds: req.BlockIds, BlocksFromOffsetsTable: int64(len(req.BlockIds)), Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{3}}}}, nil
+				return &storegatewaypb.SeriesCountsResponse{BlockIds: req.BlockIds, BlocksFromOffsetsTable: int64(len(req.BlockIds)), Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 3}}}, nil
 			}
-			return &storegatewaypb.SeriesCountsResponse{BlockIds: req.BlockIds, Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{2}}}}, nil
+			return &storegatewaypb.SeriesCountsResponse{BlockIds: req.BlockIds, Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 2}}}, nil
 		},
 	}
 	queryable := func(windows ...[2]int64) *BlocksStoreQueryable {
@@ -606,12 +594,12 @@ func TestBlocksStoreQueryable_CardinalityEstimate_PicksTheRead(t *testing.T) {
 	for name, tc := range map[string]struct {
 		req    CardinalityEstimateRequest
 		read   string
-		counts map[string][]int64
+		counts map[string]int64
 	}{
-		"every name over one block range": {CardinalityEstimateRequest{MinT: 0, MaxT: dayMs, GroupBy: "__name__"}, ReadIndexHeader, map[string][]int64{"up": {3}}},
-		"a matcher":                       {CardinalityEstimateRequest{MinT: 0, MaxT: dayMs, Matchers: up}, ReadFullIndex, map[string][]int64{"up": {2}}},
-		"a window inside the block":       {CardinalityEstimateRequest{MinT: 0, MaxT: dayMs / 2}, ReadFullIndex, map[string][]int64{"up": {2}}},
-		"grouped by another label":        {CardinalityEstimateRequest{MinT: 0, MaxT: dayMs, GroupBy: "job"}, ReadIndexHeader, map[string][]int64{"up": {3}}},
+		"every name over one block range": {CardinalityEstimateRequest{MinT: 0, MaxT: dayMs, GroupBy: "__name__"}, ReadIndexHeader, map[string]int64{"up": 3}},
+		"a matcher":                       {CardinalityEstimateRequest{MinT: 0, MaxT: dayMs, Matchers: up}, ReadFullIndex, map[string]int64{"up": 2}},
+		"a window inside the block":       {CardinalityEstimateRequest{MinT: 0, MaxT: dayMs / 2}, ReadFullIndex, map[string]int64{"up": 2}},
+		"grouped by another label":        {CardinalityEstimateRequest{MinT: 0, MaxT: dayMs, GroupBy: "job"}, ReadIndexHeader, map[string]int64{"up": 3}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			req := tc.req
@@ -648,10 +636,10 @@ func TestBlocksStoreQueryable_SeriesCounts_RetriesAnyStoreGatewayFailure(t *test
 		t.Run(code.String()+" is retried", func(t *testing.T) {
 			var failed int
 			var gotRetry *storegatewaypb.SeriesCountsRequest
-			replica := gatewayAnswering("2.2.2.2", &gotRetry, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{5}}}})
+			replica := gatewayAnswering("2.2.2.2", &gotRetry, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 5}}})
 			res, err := queryable(failing(&failed, status.Error(code, "block 01ABC: expanded postings: boom")), replica).seriesCountsInWindow(context.Background(), "user-1", CardinalityEstimateRequest{MinT: 0, MaxT: dayMs})
 			require.NoError(t, err)
-			assert.Equal(t, map[string][]int64{"up": {5}}, res.Counts)
+			assert.Equal(t, map[string]int64{"up": 5}, res.Counts)
 			assert.False(t, res.LowerBound)
 			assert.Equal(t, 1, failed)
 			assert.Equal(t, 1, res.Retries)
@@ -693,10 +681,10 @@ func TestBlocksStoreQueryable_SeriesCounts_RetriesAnyStoreGatewayFailure(t *test
 func TestBlocksStoreQueryable_SeriesCounts_IgnoresBlockIDsNotAskedFor(t *testing.T) {
 	b1, b2 := ulid.MustNew(1, nil), ulid.MustNew(2, nil)
 	blocks := bucketindex.Blocks{{ID: b1, MinTime: 0, MaxTime: dayMs, CompactorShardID: "1_of_2"}, {ID: b2, MinTime: 0, MaxTime: dayMs, CompactorShardID: "2_of_2"}}
-	overReporting := gatewayAnswering("1.1.1.1", nil, storegatewaypb.SeriesCountsResponse{BlockIds: []string{b1.String(), b2.String()}, Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{2}}}})
+	overReporting := gatewayAnswering("1.1.1.1", nil, storegatewaypb.SeriesCountsResponse{BlockIds: []string{b1.String(), b2.String()}, Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 2}}})
 	leavingOut := gatewayAnswering("2.2.2.2", nil, storegatewaypb.SeriesCountsResponse{BlockIds: []string{}})
 	var gotRetry *storegatewaypb.SeriesCountsRequest
-	replica := gatewayAnswering("3.3.3.3", &gotRetry, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{5}}}})
+	replica := gatewayAnswering("3.3.3.3", &gotRetry, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 5}}})
 	q := seriesCountsQueryable(0, dayMs, blocks, nil)
 	q.dynamicReplication = storegateway.NewNopDynamicReplication(2)
 	q.compartments[0].stores = &blocksStoreSetMock{mockedResponses: []interface{}{
@@ -707,6 +695,6 @@ func TestBlocksStoreQueryable_SeriesCounts_IgnoresBlockIDsNotAskedFor(t *testing
 	require.NoError(t, err)
 	require.NotNil(t, gotRetry, "b2 is retried")
 	assert.Equal(t, []string{b2.String()}, gotRetry.BlockIds)
-	assert.Equal(t, map[string][]int64{"up": {7}}, res.Counts)
+	assert.Equal(t, map[string]int64{"up": 7}, res.Counts)
 	assert.False(t, res.LowerBound)
 }

@@ -102,7 +102,7 @@ func TestCardinalityEstimator_Routing(t *testing.T) {
 	newEstimator := func(blocks bucketindex.Blocks, ing *ingestersMock) *CardinalityEstimator {
 		finder := &blocksFinderMock{}
 		finder.On("GetBlocks", mock.Anything, "user-1", mock.Anything, mock.Anything).Return(blocks, &bucketindex.Metadata{}, nil)
-		gw := gatewayAnswering("1.1.1.1", nil, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{3}}}})
+		gw := gatewayAnswering("1.1.1.1", nil, storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 3}}})
 		q := &BlocksStoreQueryable{compartments: []blocksStoreCompartment{{finder: finder, stores: &blocksStoreSetMock{mockedResponses: []interface{}{
 			map[BlocksStoreClient][][]ulid.ULID{gw: {{b1}}},
 		}}}}, queryStoreAfter: 12 * time.Hour}
@@ -121,14 +121,14 @@ func TestCardinalityEstimator_Routing(t *testing.T) {
 		res, err := newEstimator(day, ing).Estimate(context.Background(), "user-1", &CardinalityEstimateRequest{Matchers: up, MinT: 52 * hour, MaxT: 76 * hour})
 		require.NoError(t, err)
 		assert.Equal(t, SourceBlocks, res.Source)
-		assert.Equal(t, map[string][]int64{"up": {3}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 3}, res.Counts)
 		assert.Nil(t, ing.gotSeriesCounts, "the ingesters are not asked")
 	})
 
 	t.Run("a recent window with no block is counted from the heads' chunk metas", func(t *testing.T) {
 		ing := &ingestersMock{seriesCounts: distributor.SeriesCountsResult{Responses: []*client.SeriesCountsResponse{
-			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{2}}}, SeriesCounted: 2, MinTimeMs: 98 * hour},
-			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{1}}, {Value: "errors_total", Counts: []int64{1}}}, SeriesCounted: 2, MinTimeMs: 97 * hour},
+			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 2}}, SeriesCounted: 2, MinTimeMs: 98 * hour},
+			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 1}, {Value: "errors_total", Count: 1}}, SeriesCounted: 2, MinTimeMs: 97 * hour},
 		}}}
 		job := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "job", "a")}
 		res, err := newEstimator(nil, ing).Estimate(context.Background(), "user-1", &CardinalityEstimateRequest{Matchers: job, MinT: 98 * hour, MaxT: 100 * hour, GroupBy: "__name__"})
@@ -136,7 +136,7 @@ func TestCardinalityEstimator_Routing(t *testing.T) {
 		assert.Equal(t, SourceHead, res.Source)
 		assert.Equal(t, ReadHeadChunkMetas, res.Read)
 		assert.False(t, res.LowerBound, "every head starts by the window start")
-		assert.Equal(t, map[string][]int64{"up": {3}, "errors_total": {1}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 3, "errors_total": 1}, res.Counts)
 		require.NotNil(t, ing.gotSeriesCounts)
 		assert.Equal(t, "__name__", ing.gotSeriesCounts.GroupBy)
 		assert.Equal(t, []cardinalitypb.LabelMatcher{{Type: labels.MatchEqual, Name: "job", Value: "a"}}, ing.gotSeriesCounts.Matchers)
@@ -147,12 +147,12 @@ func TestCardinalityEstimator_Routing(t *testing.T) {
 		// cover the whole range before all of its data is in.
 		building := bucketindex.Blocks{{ID: b1, MinTime: 98 * hour, MaxTime: 102 * hour}}
 		ing := &ingestersMock{seriesCounts: distributor.SeriesCountsResult{Responses: []*client.SeriesCountsResponse{
-			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{7}}}, MinTimeMs: 98 * hour},
+			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 7}}, MinTimeMs: 98 * hour},
 		}}}
 		res, err := newEstimator(building, ing).Estimate(context.Background(), "user-1", &CardinalityEstimateRequest{MinT: 99 * hour, MaxT: 100 * hour})
 		require.NoError(t, err)
 		assert.Equal(t, SourceHead, res.Source)
-		assert.Equal(t, map[string][]int64{"up": {7}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 7}, res.Counts)
 	})
 
 	t.Run("hashes from replicas in one zone are unioned", func(t *testing.T) {
@@ -163,14 +163,14 @@ func TestCardinalityEstimator_Routing(t *testing.T) {
 		res, err := newEstimator(nil, ing).Estimate(context.Background(), "user-1", &CardinalityEstimateRequest{MinT: 99 * hour, MaxT: 100 * hour})
 		require.NoError(t, err)
 		assert.True(t, res.Dedup)
-		assert.Equal(t, map[string][]int64{"up": {3}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 3}, res.Counts)
 	})
 
 	t.Run("a tenant with no data before the window's start is not a lower bound", func(t *testing.T) {
 		// The ingesters keep the last 13h, so nothing missing from them after
 		// 87h was ever written.
 		ing := &ingestersMock{seriesCounts: distributor.SeriesCountsResult{Responses: []*client.SeriesCountsResponse{
-			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{1}}}, MinTimeMs: 99 * hour},
+			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 1}}, MinTimeMs: 99 * hour},
 			{}, // an ingester without the tenant
 		}}}
 		res, err := newEstimator(nil, ing).Estimate(context.Background(), "user-1", &CardinalityEstimateRequest{MinT: 90 * hour, MaxT: 100 * hour})
@@ -181,7 +181,7 @@ func TestCardinalityEstimator_Routing(t *testing.T) {
 
 	t.Run("a window starting before what the ingesters keep is a lower bound", func(t *testing.T) {
 		ing := &ingestersMock{seriesCounts: distributor.SeriesCountsResult{Responses: []*client.SeriesCountsResponse{
-			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{1}}}, MinTimeMs: 95 * hour},
+			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 1}}, MinTimeMs: 95 * hour},
 		}}}
 		e := newEstimator(nil, ing)
 		// The ingesters are asked only for the last 10h, less than
@@ -198,8 +198,8 @@ func TestCardinalityEstimator_Routing(t *testing.T) {
 		// Both start before what the ingesters are asked for (90h), so the
 		// cover reaches back to the later of the two, not the earlier.
 		ing := &ingestersMock{seriesCounts: distributor.SeriesCountsResult{Responses: []*client.SeriesCountsResponse{
-			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{1}}}, MinTimeMs: 85 * hour},
-			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{1}}}, MinTimeMs: 88*hour + hour/2},
+			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 1}}, MinTimeMs: 85 * hour},
+			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 1}}, MinTimeMs: 88*hour + hour/2},
 			{}, // holds nothing for the tenant
 		}}}
 		e := newEstimator(nil, ing)
@@ -217,7 +217,7 @@ func TestCardinalityEstimator_Routing(t *testing.T) {
 
 	t.Run("the ingesters are sent the max_groups cap and their refusal on it is 422", func(t *testing.T) {
 		ing := &ingestersMock{seriesCounts: distributor.SeriesCountsResult{Responses: []*client.SeriesCountsResponse{
-			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{1}}}, MinTimeMs: 99 * hour},
+			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 1}}, MinTimeMs: 99 * hour},
 		}}}
 		e := newEstimator(nil, ing)
 		e.limits = maxGroupsLimit{ingestersWithinLimit: ingestersWithinLimit(13 * time.Hour), groups: 5}
@@ -271,7 +271,7 @@ func TestCardinalityEstimator_Routing(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, SourceBlocksAndHead, res.Source)
 		assert.True(t, res.Dedup)
-		assert.Equal(t, map[string][]int64{"up": {3}, "new": {1}}, res.Counts, "series 2 is in a block and an ingester")
+		assert.Equal(t, map[string]int64{"up": 3, "new": 1}, res.Counts, "series 2 is in a block and an ingester")
 		assert.False(t, res.LowerBound, "the block ends where the ingesters' data starts")
 		require.NotNil(t, gotBlocks)
 		assert.True(t, gotBlocks.Hashes)
@@ -292,7 +292,7 @@ func TestCardinalityEstimator_Routing(t *testing.T) {
 		e.now = func() time.Time { return now }
 		res, err := e.Estimate(context.Background(), "user-1", &CardinalityEstimateRequest{MinT: 52 * hour, MaxT: 100 * hour})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"up": {2}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 2}, res.Counts)
 		assert.True(t, res.LowerBound)
 		assert.True(t, res.CoverageGap, "nothing holds [76h, 90h)")
 	})
@@ -322,7 +322,7 @@ func TestCardinalityEstimator_Routing(t *testing.T) {
 		// A head-only window starting before what they report is a lower
 		// bound too.
 		ing.seriesCounts = distributor.SeriesCountsResult{Responses: []*client.SeriesCountsResponse{
-			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{1}}}, MinTimeMs: 95 * hour},
+			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 1}}, MinTimeMs: 95 * hour},
 		}}
 		res, err = e.Estimate(context.Background(), "user-1", &CardinalityEstimateRequest{MinT: 89 * hour, MaxT: 100 * hour})
 		require.NoError(t, err)
@@ -358,24 +358,15 @@ func TestCardinalityEstimator_Routing(t *testing.T) {
 
 	t.Run("head counts added up across partitions are an upper value", func(t *testing.T) {
 		ing := &ingestersMock{seriesCounts: distributor.SeriesCountsResult{UpperBound: true, Responses: []*client.SeriesCountsResponse{
-			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{2}}}, SeriesCounted: 2, MinTimeMs: 98 * hour},
-			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{1}}}, SeriesCounted: 1, MinTimeMs: 98 * hour},
+			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 2}}, SeriesCounted: 2, MinTimeMs: 98 * hour},
+			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 1}}, SeriesCounted: 1, MinTimeMs: 98 * hour},
 		}}}
 		res, err := newEstimator(nil, ing).Estimate(context.Background(), "user-1", &CardinalityEstimateRequest{MinT: 98 * hour, MaxT: 100 * hour})
 		require.NoError(t, err)
-		assert.Equal(t, map[string][]int64{"up": {3}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 3}, res.Counts)
 		assert.True(t, res.UpperBound)
 		assert.False(t, res.LowerBound)
 		assert.False(t, res.Dedup)
-	})
-
-	t.Run("an ingester answer without one count per group fails the estimate", func(t *testing.T) {
-		ing := &ingestersMock{seriesCounts: distributor.SeriesCountsResult{Responses: []*client.SeriesCountsResponse{
-			{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{3, 1}}}, SeriesCounted: 3, MinTimeMs: 98 * hour},
-		}}}
-		_, err := newEstimator(nil, ing).Estimate(context.Background(), "user-1", &CardinalityEstimateRequest{MinT: 98 * hour, MaxT: 100 * hour, GroupBy: "__name__"})
-		require.ErrorContains(t, err, "ingester returned 2 counts for \"up\" instead of one")
-		assert.Equal(t, http.StatusInternalServerError, estimateHTTPStatus(err))
 	})
 
 	t.Run("an ingester failure leaves the transport error's address out of the error text", func(t *testing.T) {
@@ -462,7 +453,7 @@ func TestCardinalityEstimator_BlocksAndHeadAskedConcurrently(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Equal(t, SourceBlocksAndHead, res.Source)
-		assert.Equal(t, map[string][]int64{"up": {4}}, res.Counts, "a series in both sides counts once")
+		assert.Equal(t, map[string]int64{"up": 4}, res.Counts, "a series in both sides counts once")
 	})
 
 	t.Run("a store-gateway's refusal ends the ingesters' call and is the error returned", func(t *testing.T) {
@@ -526,7 +517,7 @@ func TestCardinalityEstimator_ReleasesIngesterAnswers(t *testing.T) {
 			}
 			require.NoError(t, tracker.IncreaseMemoryConsumption(answerBytes, limiter.CardinalityEstimateGroups))
 			release := sync.OnceFunc(func() { tracker.DecreaseMemoryConsumption(answerBytes, limiter.CardinalityEstimateGroups) })
-			group := &cardinalitypb.SeriesCountGroup{Value: "up", Counts: []int64{2}}
+			group := &cardinalitypb.SeriesCountGroup{Value: "up", Count: 2}
 			if req.Hashes {
 				group = &cardinalitypb.SeriesCountGroup{Value: "up", Hashes: []uint64{3, 4}}
 			}
@@ -600,7 +591,7 @@ func TestCardinalityEstimator_MemoryLimit(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, map[string][]int64{"up": {100}}, res.Counts)
+			assert.Equal(t, map[string]int64{"up": 100}, res.Counts)
 		})
 	}
 }

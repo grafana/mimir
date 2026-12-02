@@ -40,7 +40,7 @@ func (q *BlocksStoreQueryable) seriesCounts(ctx context.Context, tenantID string
 
 // seriesCountsInto sends req to the store-gateways for the blocks in parts and adds every group they return to m. The result carries everything but the counts, which m.finish writes.
 func (q *BlocksStoreQueryable) seriesCountsInto(ctx context.Context, tenantID string, req CardinalityEstimateRequest, parts []estimatePart, all bucketindex.Blocks, dedup bool, m *estimateMerger) (CardinalityEstimateResult, error) {
-	res := CardinalityEstimateResult{Counts: map[string][]int64{}, Dedup: dedup}
+	res := CardinalityEstimateResult{Counts: map[string]int64{}, Dedup: dedup}
 	pbMatchers := cardinalitypb.ToLabelMatchers(req.Matchers)
 	tracker, _ := limiter.MemoryConsumptionTrackerFromContext(ctx)
 	var mtx sync.Mutex
@@ -48,7 +48,7 @@ func (q *BlocksStoreQueryable) seriesCountsInto(ctx context.Context, tenantID st
 		mtx.Lock()
 		defer mtx.Unlock()
 		for _, g := range resp.Groups {
-			if err := m.add("store-gateway", g.Value, g.Counts, g.Hashes); err != nil {
+			if err := m.add(g.Value, g.Count, g.Hashes); err != nil {
 				return withSourceAddr(addr, err)
 			}
 		}
@@ -123,7 +123,7 @@ func receiveSeriesCounts(s storegatewaypb.StoreGateway_SeriesCountsClient, track
 		}
 		var b uint64
 		for _, g := range msg.Groups {
-			b += uint64(estimateGroupBytes + len(g.Value) + 8*len(g.Counts) + 8*len(g.Hashes))
+			b += uint64(estimateGroupBytes + len(g.Value) + 8*len(g.Hashes))
 		}
 		if err := tracker.IncreaseMemoryConsumption(b, limiter.CardinalityEstimateGroups); err != nil {
 			return refusedByLimit(refusedByMemory, "the store-gateway replies this estimate holds in the querier: %w", err)

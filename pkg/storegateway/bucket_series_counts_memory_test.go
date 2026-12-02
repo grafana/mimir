@@ -76,7 +76,7 @@ func TestBucketStore_SeriesCountsMemoryLimit(t *testing.T) {
 				store, id := newStore(t, opts...)
 				resp, err := store.countSeries(t.Context(), &storegatewaypb.SeriesCountsRequest{BlockIds: []string{id.String()}, StartMs: 0, EndMs: 4 * hourMs})
 				require.NoError(t, err)
-				assert.Equal(t, map[string][]int64{"m": {series}}, countsByGroup(resp))
+				assert.Equal(t, map[string]int64{"m": series}, countsByGroup(resp))
 				assert.Equal(t, int64(1), resp.BlocksFromOffsetsTable)
 				assert.Zero(t, fetched(store, "postings"))
 			})
@@ -86,7 +86,7 @@ func TestBucketStore_SeriesCountsMemoryLimit(t *testing.T) {
 				store.countMaxMemoryBytes = func() uint64 { return 0 }
 				resp, err := store.countSeries(t.Context(), &storegatewaypb.SeriesCountsRequest{BlockIds: []string{id.String()}, StartMs: 0, EndMs: 4*hourMs - 1})
 				require.NoError(t, err)
-				assert.Equal(t, map[string][]int64{"m": {series}}, countsByGroup(resp))
+				assert.Equal(t, map[string]int64{"m": series}, countsByGroup(resp))
 			})
 
 			t.Run("the hashes a walk holds are charged as they are counted", func(t *testing.T) {

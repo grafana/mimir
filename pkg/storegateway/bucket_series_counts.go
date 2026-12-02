@@ -875,7 +875,7 @@ func (s *BucketStore) countPerBlock(ctx context.Context, c *seriesCountsState, l
 					continue
 				}
 				held += uint64(countGroupBytes + len(v) + len(id))
-				groups = append(groups, &cardinalitypb.SeriesCountGroup{Value: v, Counts: []int64{n}, BlockId: id})
+				groups = append(groups, &cardinalitypb.SeriesCountGroup{Value: v, Count: n, BlockId: id})
 			}
 			if err := c.mem.take(held, fmt.Sprintf("the %d groups of block %s", len(groups), id)); err != nil {
 				return err

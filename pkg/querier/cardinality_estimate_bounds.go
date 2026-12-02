@@ -430,13 +430,13 @@ func (e *CardinalityEstimator) blocksBounds(ctx context.Context, tenantID string
 		perBlock := map[ulid.ULID]map[string]int64{}
 		for _, grp := range resp.Groups {
 			id, err := ulid.Parse(grp.BlockId)
-			if err != nil || !asked[id] || len(grp.Counts) != 1 {
-				return nil, withSourceAddr(c.client.RemoteAddress(), fmt.Errorf("a store-gateway answered a per-block count with a group for block %q and %d counts", grp.BlockId, len(grp.Counts)))
+			if err != nil || !asked[id] {
+				return nil, withSourceAddr(c.client.RemoteAddress(), fmt.Errorf("a store-gateway answered a per-block count with a group for block %q", grp.BlockId))
 			}
 			if perBlock[id] == nil {
 				perBlock[id] = map[string]int64{}
 			}
-			perBlock[id][grp.Value] += grp.Counts[0]
+			perBlock[id][grp.Value] += grp.Count
 		}
 		mtx.Lock()
 		defer mtx.Unlock()

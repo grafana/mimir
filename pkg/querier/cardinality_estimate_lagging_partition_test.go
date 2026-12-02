@@ -72,13 +72,13 @@ func TestCardinalityEstimator_CompactedBlocksWithLaggingPartition(t *testing.T) 
 	t.Run("a compacted block that misses the lagging partition is not counted alone", func(t *testing.T) {
 		res, ing := estimate(t, compactedOnly)
 		assert.NotNil(t, ing.gotSeriesCounts)
-		assert.Equal(t, map[string][]int64{"up": {5}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 5}, res.Counts)
 	})
 
 	t.Run("once the late block is in the index the ingesters are still asked", func(t *testing.T) {
 		withLate := append(bucketindex.Blocks{{ID: b2, MinTime: 96 * hour, MaxTime: 98 * hour, CompactionLevel: 1}}, compactedOnly...)
 		res, ing := estimate(t, withLate)
 		assert.NotNil(t, ing.gotSeriesCounts)
-		assert.Equal(t, map[string][]int64{"up": {5}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 5}, res.Counts)
 	})
 }

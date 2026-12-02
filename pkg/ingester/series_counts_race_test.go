@@ -44,15 +44,15 @@ func TestIngester_SeriesCounts_HeadCompactionBetweenReads(t *testing.T) {
 		require.Empty(t, i.getTSDB(userID).Blocks())
 		return i, ctx
 	}
-	countsOf := func(resp *client.SeriesCountsResponse) map[string][]int64 {
-		out := map[string][]int64{}
+	countsOf := func(resp *client.SeriesCountsResponse) map[string]int64 {
+		out := map[string]int64{}
 		for _, g := range resp.Groups {
-			out[g.Value] = g.Counts
+			out[g.Value] = g.Count
 		}
 		return out
 	}
 	req := &client.SeriesCountsRequest{StartMs: 0, EndMs: 5 * hour}
-	want := map[string][]int64{"a": {1}, "b": {1}}
+	want := map[string]int64{"a": 1, "b": 1}
 
 	t.Run("control: compaction before the request", func(t *testing.T) {
 		i, ctx := setup(t)
@@ -154,16 +154,16 @@ func TestIngester_SeriesCounts_OutOfOrderHeadCompactionDuringTheWalk(t *testing.
 		if earlierBlock {
 			names = append(names, "c")
 		}
-		want := map[string][]int64{}
+		want := map[string]int64{}
 		for _, name := range names {
-			want[name] = []int64{1}
+			want[name] = 1
 			if req.Hashes {
-				want[name] = nil
+				want[name] = 0
 			}
 		}
-		got := map[string][]int64{}
+		got := map[string]int64{}
 		for _, g := range resp.Groups {
-			got[g.Value] = g.Counts
+			got[g.Value] = g.Count
 		}
 		assert.Equal(t, want, got)
 		assert.Equal(t, int64(len(names)), resp.SeriesCounted)

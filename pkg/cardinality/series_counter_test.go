@@ -28,7 +28,7 @@ func TestSeriesCounter(t *testing.T) {
 		assert.False(t, c.Add(b1, []ChunkRange{{MinTime: 200, MaxTime: 250}}), "the window end is excluded")
 		assert.False(t, c.Add(b1, nil))
 		groups := c.Groups()
-		assert.Equal(t, []*cardinalitypb.SeriesCountGroup{{Value: "a", Counts: []int64{2}}}, groups)
+		assert.Equal(t, []*cardinalitypb.SeriesCountGroup{{Value: "a", Count: 2}}, groups)
 		assert.Equal(t, int64(2), c.Counted())
 		assert.Equal(t, 1, c.GroupCount())
 	})
@@ -40,7 +40,7 @@ func TestSeriesCounter(t *testing.T) {
 			c.Add(l, []ChunkRange{{MinTime: 0, MaxTime: 5}})
 		}
 		groups := c.Groups()
-		assert.Equal(t, []*cardinalitypb.SeriesCountGroup{{Value: "1", Counts: []int64{2}}, {Value: "2", Counts: []int64{1}}}, groups)
+		assert.Equal(t, []*cardinalitypb.SeriesCountGroup{{Value: "1", Count: 2}, {Value: "2", Count: 1}}, groups)
 	})
 
 	t.Run("a chunk overlaps the window when it ends at or after its start and starts before its end", func(t *testing.T) {
@@ -57,7 +57,7 @@ func TestSeriesCounter(t *testing.T) {
 		require.NoError(t, c.AddCount("a", 3))
 		require.NoError(t, c.AddCount("a", 2))
 		require.NoError(t, c.AddCount("b", 0))
-		assert.Equal(t, []*cardinalitypb.SeriesCountGroup{{Value: "a", Counts: []int64{5}}}, c.Groups())
+		assert.Equal(t, []*cardinalitypb.SeriesCountGroup{{Value: "a", Count: 5}}, c.Groups())
 		assert.Equal(t, int64(5), c.Counted())
 		hashes, err := NewSeriesCounter(CounterOptions{MinT: 0, MaxT: 10, Hashes: true})
 		require.NoError(t, err)

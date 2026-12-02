@@ -7205,11 +7205,6 @@ type mockIngester struct {
 	// calls is a map from a methodName to list the method's invocations; each invocation is a list of the call's arguments.
 	calls map[string][][]any
 	zone  string
-	// seriesCountsTwoCounts has SeriesCounts answer each group of counts with two.
-	seriesCountsTwoCounts bool
-	// seriesCountsNoCounts has SeriesCounts answer each group with no
-	// counts, a malformed answer.
-	seriesCountsNoCounts bool
 	// seriesCountsErr, when set, is what SeriesCounts fails with, after
 	// seriesCountsDelay.
 	seriesCountsErr   error
@@ -7982,14 +7977,7 @@ func (i *mockIngester) seriesCounts(ctx context.Context, req *client.SeriesCount
 		}
 	}
 	for v, n := range counts {
-		switch {
-		case i.seriesCountsNoCounts:
-			resp.Groups = append(resp.Groups, &cardinalitypb.SeriesCountGroup{Value: v})
-		case i.seriesCountsTwoCounts:
-			resp.Groups = append(resp.Groups, &cardinalitypb.SeriesCountGroup{Value: v, Counts: []int64{n, n}})
-		default:
-			resp.Groups = append(resp.Groups, &cardinalitypb.SeriesCountGroup{Value: v, Counts: []int64{n}})
-		}
+		resp.Groups = append(resp.Groups, &cardinalitypb.SeriesCountGroup{Value: v, Count: n})
 	}
 	for v, h := range hashes {
 		resp.Groups = append(resp.Groups, &cardinalitypb.SeriesCountGroup{Value: v, Hashes: h})

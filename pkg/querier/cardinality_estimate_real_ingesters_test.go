@@ -69,10 +69,10 @@ func TestCardinalityEstimator_TwoRealIngestersHoldingOneSeries(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		groupBy string
-		want    map[string][]int64
+		want    map[string]int64
 	}{
-		"by metric name": {want: map[string][]int64{"up": {2}}},
-		"by pod":         {groupBy: "pod", want: map[string][]int64{"a": {1}, "b": {1}}},
+		"by metric name": {want: map[string]int64{"up": 2}},
+		"by pod":         {groupBy: "pod", want: map[string]int64{"a": 1, "b": 1}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			res, err := e.Estimate(ctx, "user-1", &CardinalityEstimateRequest{MinT: start, MaxT: end, GroupBy: tc.groupBy})
@@ -88,7 +88,7 @@ func TestCardinalityEstimator_TwoRealIngestersHoldingOneSeries(t *testing.T) {
 			for i, resp := range ingesters.got {
 				hashes := map[uint64]int{}
 				for _, g := range resp.Groups {
-					assert.Empty(t, g.Counts, "an answer with hashes has no counts")
+					assert.Zero(t, g.Count, "an answer with hashes has no count")
 					for _, h := range g.Hashes {
 						hashes[h]++
 					}
@@ -105,7 +105,7 @@ func TestCardinalityEstimator_TwoRealIngestersHoldingOneSeries(t *testing.T) {
 		res, err := e.Estimate(ctx, "user-1", &CardinalityEstimateRequest{MinT: start, MaxT: end})
 		require.NoError(t, err)
 		assert.False(t, res.Dedup)
-		assert.Equal(t, map[string][]int64{"up": {3}}, res.Counts)
+		assert.Equal(t, map[string]int64{"up": 3}, res.Counts)
 	})
 
 	// Across the cut, the blocks' hashes are unioned with the ingesters'.
@@ -124,7 +124,7 @@ func TestCardinalityEstimator_TwoRealIngestersHoldingOneSeries(t *testing.T) {
 		res, err := e.Estimate(ctx, "user-1", &CardinalityEstimateRequest{MinT: blockStart, MaxT: end})
 		require.NoError(t, err)
 		assert.Equal(t, SourceBlocksAndHead, res.Source)
-		assert.Equal(t, map[string][]int64{"up": {2}}, res.Counts, "the shared series is in the block and both ingesters")
+		assert.Equal(t, map[string]int64{"up": 2}, res.Counts, "the shared series is in the block and both ingesters")
 	})
 }
 

@@ -33,8 +33,7 @@ func TestBucketStore_SeriesCountsPerBlock(t *testing.T) {
 					if out[g.BlockId] == nil {
 						out[g.BlockId] = map[string]int64{}
 					}
-					require.Len(t, g.Counts, 1)
-					out[g.BlockId][g.Value] = g.Counts[0]
+					out[g.BlockId][g.Value] = g.Count
 				}
 				return out
 			}
@@ -91,5 +90,5 @@ func TestBucketStore_SeriesCountsFromPostingsWithoutTheGroupByLabel(t *testing.T
 	up := []cardinalitypb.LabelMatcher{{Type: labels.MatchEqual, Name: "__name__", Value: "up"}}
 	resp, err := store.countSeries(t.Context(), &storegatewaypb.SeriesCountsRequest{BlockIds: []string{b1.String()}, Matchers: up, StartMs: 0, EndMs: 4 * hourMs, GroupBy: "absent"})
 	require.NoError(t, err)
-	assert.Equal(t, map[string][]int64{"": {3}}, countsByGroup(resp))
+	assert.Equal(t, map[string]int64{"": 3}, countsByGroup(resp))
 }

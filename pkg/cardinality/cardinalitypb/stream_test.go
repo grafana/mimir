@@ -71,12 +71,12 @@ func TestSendGroups_SplitsAGroupOfHashesOverTheMessageSize(t *testing.T) {
 }
 
 func TestSendGroups_NeverSplitsCounts(t *testing.T) {
-	resp := &storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Counts: []int64{7}}}}
+	resp := &storegatewaypb.SeriesCountsResponse{Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Count: 7}}}
 	var sent []*storegatewaypb.SeriesCountsResponse
 	require.NoError(t, cardinalitypb.SendGroups(func(m *storegatewaypb.SeriesCountsResponse) error {
 		sent = append(sent, m)
 		return nil
 	}, resp, 100, 1))
 	require.Len(t, sent, 1)
-	assert.Equal(t, []int64{7}, sent[0].Groups[0].Counts)
+	assert.Equal(t, int64(7), sent[0].Groups[0].Count)
 }

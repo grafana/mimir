@@ -128,12 +128,12 @@ func (c *SeriesCounter) HashesHeld() int64 { return c.hashes }
 // GroupCount is the number of distinct group-by values so far.
 func (c *SeriesCounter) GroupCount() int { return len(c.counts) + len(c.sets) }
 
-// Groups returns every group sorted by value. Exactly one of Counts and Hashes
-// is set on each; Counts holds one count.
+// Groups returns every group sorted by value, each with Count or, when counting
+// hashes, Hashes.
 func (c *SeriesCounter) Groups() []*cardinalitypb.SeriesCountGroup {
 	out := make([]*cardinalitypb.SeriesCountGroup, 0, len(c.counts)+len(c.sets))
 	for v, n := range c.counts {
-		out = append(out, &cardinalitypb.SeriesCountGroup{Value: v, Counts: []int64{n}})
+		out = append(out, &cardinalitypb.SeriesCountGroup{Value: v, Count: n})
 	}
 	for v, set := range c.sets {
 		g := &cardinalitypb.SeriesCountGroup{Value: v, Hashes: make([]uint64, 0, len(set))}
