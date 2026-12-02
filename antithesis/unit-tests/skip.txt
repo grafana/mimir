@@ -1,3 +1,7 @@
 # Tests the driver never runs: "<package> <test or *>  # reason". Only tests that can't pass in
-# the Antithesis environment belong here, such as ones that need the internet; a test that fails
-# because of a bug stays in, so its property keeps failing until the bug is fixed.
+# the Antithesis environment belong here, such as ones that need the internet, or that reach one
+# of Mimir's assert.Unreachable on purpose; a test that fails because of a bug stays in, so its
+# property keeps failing until the bug is fixed.
+pkg/streamingpromql/types TestRingBuffer_ViewBetweenSearchingBackwards  # checks that minT > maxT panics, past an assert.Unreachable
+pkg/streamingpromql/optimize/plan TestRemoveStaticallyEmptyExpressions_IsAlwaysEmptyFunctionCall_UnknownFunctionsHandled  # reaches assert.Unreachable("unexpected function call") on purpose
+pkg/streamingpromql/optimize/plan TestRemoveStaticallyEmptyExpressions_IsAlwaysEmptyFunctionCall_AllKnownFunctionsHandled  # calls every function without arguments, past the assert.Unreachable argument checks

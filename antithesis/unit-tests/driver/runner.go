@@ -137,6 +137,8 @@ func (r *runner) args(sel selection) []string {
 	args := []string{"-test.count=1", "-test.timeout=" + timeout.String()}
 	if sel.test != "" {
 		args = append(args, "-test.run=^"+regexp.QuoteMeta(sel.test)+"$")
+	} else if len(sel.pkg.skipped) > 0 {
+		args = append(args, "-test.skip=^("+strings.Join(sel.pkg.skipped, "|")+")$")
 	}
 	if sel.shuffle != 0 {
 		args = append(args, fmt.Sprintf("-test.shuffle=%d", sel.shuffle))

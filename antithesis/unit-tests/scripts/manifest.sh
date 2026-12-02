@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # Prints manifest.tsv for the test binaries in .build/bin. Each line is a package's import path,
-# its directory, its binary and its top-level tests, comma-separated, minus the tests that
-# skip.txt lists. Test files are selected with the same GOOS, GOARCH, cgo, race and tags as the
-# binaries, so a test excluded from a binary isn't listed.
+# its directory, its binary, its top-level tests minus the ones skip.txt lists, and those skipped
+# tests, both comma-separated. Test files are selected with the same GOOS, GOARCH, cgo, race and
+# tags as the binaries, so a test excluded from a binary isn't listed.
 set -euo pipefail
 
 DIR=$(cd "$(dirname "$0")/.." && pwd)
@@ -28,9 +28,11 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=1 GOFLAGS="-mod=vendor -race -tags=${TAGS}" 
         fi
         # shellcheck disable=SC2086
         # Tests, and fuzz targets, whose seed corpus runs as a test.
-        tests=$({ grep -hoE '^func (Test|Fuzz)([A-Z0-9_][A-Za-z0-9_]*)?\([A-Za-z_][A-Za-z0-9_]* \*testing\.[TF]\)' ${files} || true; } |
-            sed -E 's/^func ((Test|Fuzz)[A-Za-z0-9_]*)\(.*/\1/' | sort -u |
-            while read -r t; do grep -qx "${short} ${t}" <<<"${skips}" || echo "${t}"; done | paste -sd, -)
+        # shellcheck disable=SC2086
+        all=$({ grep -hoE '^func (Test|Fuzz)([A-Z0-9_][A-Za-z0-9_]*)?\([A-Za-z_][A-Za-z0-9_]* \*testing\.[TF]\)' ${files} || true; } |
+            sed -E 's/^func ((Test|Fuzz)[A-Za-z0-9_]*)\(.*/\1/' | sort -u)
+        tests=$(while read -r t; do [ -z "${t}" ] || grep -qx "${short} ${t}" <<<"${skips}" || echo "${t}"; done <<<"${all}" | paste -sd, -)
+        skipped=$(while read -r t; do { [ -n "${t}" ] && grep -qx "${short} ${t}" <<<"${skips}" && echo "${t}"; } || true; done <<<"${all}" | paste -sd, -)
         [ -n "${tests}" ] || continue
-        printf '%s\t%s\t%s\t%s\n' "${pkg}" "${dir#"${ROOT}"/}" "${binary}" "${tests}"
+        printf '%s\t%s\t%s\t%s\t%s\n' "${pkg}" "${dir#"${ROOT}"/}" "${binary}" "${tests}" "${skipped}"
     done

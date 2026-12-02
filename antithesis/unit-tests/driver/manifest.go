@@ -12,12 +12,13 @@ import (
 )
 
 // testPackage is one line of manifest.tsv: a package, its directory in the source tree, its
-// compressed test binary, and its top-level tests.
+// compressed test binary, its top-level tests, and the ones skip.txt excludes from them.
 type testPackage struct {
-	name   string // import path without the module prefix, such as pkg/ingester
-	dir    string // relative to the source root
-	binary string // file name in the tests directory
-	tests  []string
+	name    string // import path without the module prefix, such as pkg/ingester
+	dir     string // relative to the source root
+	binary  string // file name in the tests directory
+	tests   []string
+	skipped []string
 }
 
 type manifest struct {
@@ -84,12 +85,15 @@ func readManifest(testsDir string) (*manifest, error) {
 			continue
 		}
 		fields := strings.Split(text, "\t")
-		if len(fields) != 4 {
-			return nil, fmt.Errorf("manifest.tsv:%d: want 4 tab-separated fields, got %d", line, len(fields))
+		if len(fields) != 5 {
+			return nil, fmt.Errorf("manifest.tsv:%d: want 5 tab-separated fields, got %d", line, len(fields))
 		}
 		pkg := &testPackage{name: shortName(fields[0]), dir: fields[1], binary: fields[2]}
 		if fields[3] != "" {
 			pkg.tests = strings.Split(fields[3], ",")
+		}
+		if fields[4] != "" {
+			pkg.skipped = strings.Split(fields[4], ",")
 		}
 		m.packages = append(m.packages, pkg)
 	}
