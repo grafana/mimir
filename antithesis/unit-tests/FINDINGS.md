@@ -94,3 +94,9 @@ Compute budget for this task: 300 compute hours.
    update can be delivered after it, leaving the ring client without the update. Proven with a
    150 ms delay in the watch callback: 3/3 failures before, 3/3 passes after. The helper now waits
    for a delivered ring that includes its update.
+
+8. **querymiddleware: results cache fuzz test hit the engine's query timeout** (fixed).
+   `TestSplitAndCacheMiddlewareAndMQEImplementations_ResultsCacheFuzzy`, run `b597a0d7…-67-43`,
+   `GOMAXPROCS=4`: `context deadline exceeded: query timed out` after 112 s. Its reference phase runs
+   10 concurrent range queries over 1,000 series and takes about 100 s natively with `-race`, right
+   at the test engine's 100 s `Timeout`. Its engines now get an hour.
