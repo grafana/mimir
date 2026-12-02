@@ -353,10 +353,10 @@ func (p *partitionHandler) loadLastSnapshotRecordAndGetEventsOffset(ctx context.
 	return snapshot.LastEventOffsetPublishedBeforeSnapshot, nil
 }
 
-// pollLastSnapshotRecord returns the last snapshot record that the reader returns. If Kafka lost records, the client
-// returns the error without records and resumes at ErrDataLoss.ResetTo, usually the new end of the log, so it wouldn't
-// read the records before it. pollLastSnapshotRecord then reads the last record that still exists instead, and returns
-// false if no recent record is left.
+// pollLastSnapshotRecord returns the newest record the snapshots reader gets. If Kafka lost records, the client returns
+// the error without records and resumes at ErrDataLoss.ResetTo, usually the new end of the log, so it wouldn't read the
+// records before it. pollLastSnapshotRecord then reads the last record that still exists instead. It returns false only
+// after data loss, when no recent record is left.
 func (p *partitionHandler) pollLastSnapshotRecord(ctx context.Context) (*kgo.Record, bool, error) {
 	snapshotsTopic := p.cfg.SnapshotsMetadataReader.Topic
 
@@ -1052,8 +1052,9 @@ func (p *partitionHandler) publishSnapshot(ctx context.Context) error {
 	return nil
 }
 
-// splitDataLossFromFetchErrors returns the last *kgo.ErrDataLoss in fetches, which it logs, and the first other fetch error.
-// After data loss the client resumes consuming at ErrDataLoss.ResetTo by itself, so it isn't returned as an error.
+// splitDataLossFromFetchErrors returns the last *kgo.ErrDataLoss in fetches and the first other fetch error, and logs
+// every data loss error. Data loss is returned separately because it doesn't stop consuming: the client resumes at
+// ErrDataLoss.ResetTo by itself.
 func splitDataLossFromFetchErrors(fetches kgo.Fetches, logger log.Logger) (dataLoss *kgo.ErrDataLoss, firstErr error) {
 	fetches.EachError(func(topic string, partition int32, err error) {
 		var errDataLoss *kgo.ErrDataLoss

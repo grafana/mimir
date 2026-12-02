@@ -628,10 +628,11 @@ func TestPartitionHandler(t *testing.T) {
 		h.limiter[tenantID] = 3
 		publishTwoSnapshotRecordsAndKeepTheLast(ctx, t, h, tenantID)
 
-		// The new partition handler reads the snapshot record at offset 1. Kafka reports that the log now ends before it,
-		// at offset 0, where the client resumes. The record is still there, but the client wouldn't read it by itself:
-		// reads from before offset 1 get no records, as if offset 0 were the end. So the code must read offset 1 again.
+		// Fake data loss. kfake can't drop records from the end of a log, so instead it tells the client that record 1
+		// was lost: the client reports ErrDataLoss and resumes at offset 0.
 		dataLoss := h.injectDataLoss(snapshotsMetadataTopic, 1, 0, nil)
+		// Record 1 really still exists. It plays the part of the last record left after real data loss. Reads from
+		// offset 0 get no records, so the snapshot only loads if the code reads offset 1 (end - 1) itself.
 		h.cluster.ControlKey(kmsg.Fetch.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
 			if !dataLoss.answeredEpoch.Load() {
 				return nil, nil, false
@@ -643,8 +644,7 @@ func TestPartitionHandler(t *testing.T) {
 			return resp, nil, ok
 		})
 
-		// A long idle timeout makes the startup timeout longer than the test timeout, so waiting at offset 0 would
-		// fail the test.
+		// New partitionHandler with a long idle timeout, so waiting for the snapshot record would exceed the test timeout.
 		ph := h.newHandler(t, func(cfg *Config) { cfg.IdleTimeout = time.Hour })
 		require.NoError(t, services.StartAndAwaitRunning(ctx, ph))
 		dataLoss.requireInjected(t)
@@ -726,8 +726,7 @@ func TestPartitionHandler(t *testing.T) {
 		// After reading offset 0, Kafka reports that the log now ends at offset 0, so offsets 1 to 5 never arrive.
 		dataLoss := h.injectDataLoss(eventsTopic, 1, 0, nil)
 
-		// A long idle timeout makes the startup timeout longer than the test timeout, so waiting for the lost
-		// offsets would fail the test.
+		// New partitionHandler with a long idle timeout, so waiting for the lost events would exceed the test timeout.
 		ph := h.newHandler(t, func(cfg *Config) { cfg.IdleTimeout = time.Hour })
 		require.NoError(t, services.StartAndAwaitRunning(ctx, ph))
 		require.True(t, listedEndOffset.Load(), "the first end offset lookup should have been answered")
