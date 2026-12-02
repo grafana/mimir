@@ -184,6 +184,7 @@ func (u *userTSDB) generateHeadStatistics() error {
 
 	// Generate statistics
 	u.plannerProvider.generateAndStorePlanner(blockMeta, indexReader)
+	u.headSeriesAtLastStatsCollection = blockMeta.Stats.NumSeries
 	return nil
 }
 

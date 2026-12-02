@@ -686,7 +686,7 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 
 	// Init head statistics generation service if enabled
 	if cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled {
-		i.statisticsService = services.NewTimerService(cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsCollectionFrequency, nil, i.generateHeadStatisticsForAllUsers, nil)
+		i.statisticsService = services.NewBasicService(nil, i.statisticsServiceRunning, nil).WithName("ingester-statistics")
 		i.subservicesWatcher.WatchService(i.statisticsService)
 	}
 
@@ -708,24 +708,76 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 	return i, nil
 }
 
-func (i *Ingester) refreshHeadStatisticsForAllUsers(context.Context, bool) {
+// statisticsServiceRunning generates head statistics for all user TSDBs every collection frequency, and for user TSDBs
+// whose head series count changed enough every change check frequency. It is the only goroutine that generates
+// statistics for a published TSDB.
+func (i *Ingester) statisticsServiceRunning(ctx context.Context) error {
+	cfg := i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning
+
+	collectionTicker := time.NewTicker(cfg.StatisticsCollectionFrequency)
+	defer collectionTicker.Stop()
+
+	var changeCheck <-chan time.Time
+	if cfg.StatisticsChangeCheckFrequency > 0 {
+		changeCheckTicker := time.NewTicker(cfg.StatisticsChangeCheckFrequency)
+		defer changeCheckTicker.Stop()
+		changeCheck = changeCheckTicker.C
+	}
+
+	for {
+		select {
+		case <-collectionTicker.C:
+			i.refreshHeadStatisticsForAllUsers(ctx, false)
+		case <-changeCheck:
+			i.refreshHeadStatisticsForAllUsers(ctx, true)
+		case <-ctx.Done():
+			return nil
+		}
+	}
 }
 
-// generateHeadStatisticsForAllUsers iterates over all user TSDBs and generates head statistics.
-func (i *Ingester) generateHeadStatisticsForAllUsers(context.Context) error {
+// refreshHeadStatisticsForAllUsers generates head statistics for each user TSDB. With onlyChanged, it skips user TSDBs
+// whose head series count did not change enough since the last generation.
+func (i *Ingester) refreshHeadStatisticsForAllUsers(ctx context.Context, onlyChanged bool) {
+	cfg := i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning
+
 	for _, userID := range i.getTSDBUsers() {
+		if ctx.Err() != nil {
+			return
+		}
+
 		userDB := i.getTSDB(userID)
 		if userDB == nil {
 			// A race with a user TSDB being removed, just skip it.
 			continue
 		}
-		err := userDB.generateHeadStatistics()
-		if err != nil {
-			level.Warn(i.logger).Log("msg", "failed to generate head statistics; previous statistics will be used for queries if have been computed since startup", "user", userID, "err", err)
+
+		if !onlyChanged {
+			i.generateHeadStatisticsForUser(userID, userDB)
 			continue
 		}
+
+		// Both counts are the head series count, which the planner factory compares with the minimum series count. The
+		// statistics can count slightly more or fewer series, because the index walk reads a head that keeps changing.
+		previousSeries := userDB.headSeriesAtLastStatsCollection
+		currentSeries := userDB.Head().NumSeries()
+		if !shouldRefreshHeadStatistics(currentSeries, previousSeries, cfg.MinSeriesPerBlockForQueryPlanning, cfg.StatisticsChangeMinSeries, cfg.StatisticsChangeRatio) {
+			continue
+		}
+		if i.generateHeadStatisticsForUser(userID, userDB) {
+			i.metrics.headStatisticsChangeRefreshes.Inc()
+			level.Debug(i.logger).Log("msg", "head series count changed, regenerated head statistics", "user", userID, "previous_series", previousSeries, "current_series", currentSeries)
+		}
 	}
-	return nil
+}
+
+// generateHeadStatisticsForUser returns whether the head statistics were generated.
+func (i *Ingester) generateHeadStatisticsForUser(userID string, userDB *userTSDB) bool {
+	if err := userDB.generateHeadStatistics(); err != nil {
+		level.Warn(i.logger).Log("msg", "failed to generate head statistics; previous statistics will be used for queries if they have been computed since startup", "user", userID, "err", err)
+		return false
+	}
+	return true
 }
 
 func shouldRefreshHeadStatistics(currentSeries, previousSeries, minSeries, minSeriesChange uint64, ratio float64) bool {
