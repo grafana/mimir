@@ -23,8 +23,12 @@ env:
   MQE_USERS: charleskorn 56quarters lamida zenador tcp13equals2
 
 concurrency:
-  # Two runs on the same branch would race on its head; queue them rather than cancel one mid-commit.
-  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch }}
+  # Two runs on the same branch would race on its head; queue them rather than cancel one mid-commit. A
+  # group holds only one pending run, and a new one cancels it, so the group is also per actor: otherwise
+  # someone else's runs on the same branch could cancel the run for a real request. Runs by different actors
+  # can then overlap, but only the one whose actor added the label last gets past the checks, and the commit
+  # step fails rather than overwrites if the branch moved.
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch }}-${{ github.event.workflow_run.actor.login }}
   cancel-in-progress: false
 
 jobs:
