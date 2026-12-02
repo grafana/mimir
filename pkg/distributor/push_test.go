@@ -840,7 +840,7 @@ func TestHandler_HandleRetryAfterHeader(t *testing.T) {
 		expectedRetryAfter string
 	}{
 		{
-			name:               "Request canceled, HTTP 499, no Retry-After",
+			name:               "Request timeout, HTTP 408, no Retry-After",
 			responseCode:       http.StatusRequestTimeout,
 			retryCfg:           retryafter.Config{Enabled: true, MinBackoff: 3 * time.Second, MaxBackoff: 3 * time.Second},
 			expectedRetryAfter: "",
