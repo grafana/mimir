@@ -15,6 +15,7 @@ import (
 	"github.com/grafana/dskit/grpcutil"
 	"github.com/grafana/dskit/runutil"
 	"github.com/oklog/ulid/v2"
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/index"
@@ -338,12 +339,7 @@ func (s *BucketStore) countSeries(ctx context.Context, req *storegatewaypb.Serie
 		}
 	}()
 	planSpan.SetAttributes(attribute.Int("blocks", len(blocks)))
-	if req.PerBlock {
-		// It reads no postings, so nothing is checked before the index-headers load.
-		if len(c.matchers) > 0 || c.opts.Hashes {
-			return nil, status.Error(codes.InvalidArgument, "a per-block count takes no matchers and no hashes")
-		}
-	} else if err := c.checkBeforeLoad(blocks, s.countBlockConcurrency); err != nil {
+	if err := c.checkBeforeLoad(blocks, s.countBlockConcurrency); err != nil {
 		return nil, err
 	}
 	loaded, err := s.loadCountBlocks(planCtx, c, blocks)
@@ -351,9 +347,6 @@ func (s *BucketStore) countSeries(ctx context.Context, req *storegatewaypb.Serie
 		return nil, err
 	}
 	planSpan.SetAttributes(attribute.Int("blocks_loaded", len(loaded)))
-	if req.PerBlock {
-		return s.countPerBlock(planCtx, c, loaded)
-	}
 	if err := c.boundGroups(planCtx, loaded); err != nil {
 		return nil, err
 	}
@@ -830,10 +823,67 @@ func countsFromOffsets(b *bucketBlock, label string, offsets []streamindex.Posti
 	return counts, sum, nil
 }
 
-// countPerBlock answers a per_block request: every loaded block counted on its own from the group-by
-// label's postings offsets table, its groups tagged with its ID. It reads no postings and no series
-// entries, so only the groups are charged to the request's memory.
-func (s *BucketStore) countPerBlock(ctx context.Context, c *seriesCountsState, loaded []countBlock) (*storegatewaypb.SeriesCountsResponse, error) {
+// BlockSeriesCounts implements the storegatewaypb.StoreGatewayServer interface.
+func (s *BucketStore) BlockSeriesCounts(req *storegatewaypb.BlockSeriesCountsRequest, srv storegatewaypb.StoreGateway_BlockSeriesCountsServer) error {
+	resps, err := s.countBlockSeries(srv.Context(), req)
+	if err != nil {
+		return err
+	}
+	return storegatewaypb.SendBlockSeriesCountsResponses(srv, resps)
+}
+
+// countBlockSeries answers a BlockSeriesCounts request, one response per block counted, or one empty response when
+// none is; every refusal comes before anything is sent.
+func (s *BucketStore) countBlockSeries(ctx context.Context, req *storegatewaypb.BlockSeriesCountsRequest) (_ []*storegatewaypb.BlockSeriesCountsResponse, returnErr error) {
+	if req.MaxGroups < 0 {
+		return nil, status.Error(codes.InvalidArgument, "max_groups can't be negative")
+	}
+	groupBy := req.GroupBy
+	if groupBy == "" {
+		groupBy = model.MetricNameLabel
+	}
+	c := &seriesCountsState{opts: cardinality.CounterOptions{GroupBy: groupBy}, maxGroups: req.MaxGroups, stats: newSafeQueryStats()}
+	if s.countMaxMemoryBytes != nil {
+		c.mem.limit = s.countMaxMemoryBytes()
+	}
+	done, err := s.startCount(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	blocks, err := s.openCountBlocks(req.BlockIds)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		for _, o := range blocks {
+			runutil.CloseWithLogOnErr(o.b.logger, o.indexr, "close block index reader")
+		}
+	}()
+	defer func() {
+		st := c.stats.export()
+		s.recordCountFetchedBytes(int64(st.postingsFetchedSizeSum), int64(st.seriesFetchedSizeSum), c.tableBytes.Load())
+	}()
+	ctx, span := tracer.Start(ctx, "BucketStore.BlockSeriesCounts")
+	defer span.End()
+	defer func() {
+		if returnErr != nil {
+			span.RecordError(returnErr)
+		}
+	}()
+	span.SetAttributes(attribute.Int("blocks", len(blocks)))
+	// It reads no postings, so nothing is checked before the index-headers load.
+	loaded, err := s.loadCountBlocks(ctx, c, blocks)
+	if err != nil {
+		return nil, err
+	}
+	span.SetAttributes(attribute.Int("blocks_loaded", len(loaded)))
+	return s.countPerBlock(ctx, c, loaded)
+}
+
+// countPerBlock counts every loaded block on its own from the group-by label's postings offsets table.
+// It reads no postings and no series entries, so only the groups are charged to the request's memory.
+func (s *BucketStore) countPerBlock(ctx context.Context, c *seriesCountsState, loaded []countBlock) ([]*storegatewaypb.BlockSeriesCountsResponse, error) {
 	perBlock := make([][]*cardinalitypb.SeriesCountGroup, len(loaded))
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(s.countBlockConcurrency)
@@ -869,17 +919,16 @@ func (s *BucketStore) countPerBlock(ctx context.Context, c *seriesCountsState, l
 			if n := int64(len(counts)); c.maxGroups > 0 && n > c.maxGroups {
 				return cardinality.MaxGroupsRefusal(fmt.Sprintf("block %s holds", o.b.meta.ULID), n, c.opts.GroupBy, c.maxGroups)
 			}
-			id := o.b.meta.ULID.String()
 			groups := make([]*cardinalitypb.SeriesCountGroup, 0, len(counts))
 			var held uint64
 			for v, n := range counts {
 				if n <= 0 {
 					continue
 				}
-				held += uint64(countGroupBytes + len(v) + len(id))
-				groups = append(groups, &cardinalitypb.SeriesCountGroup{Value: v, Count: n, BlockId: id})
+				held += uint64(countGroupBytes + len(v))
+				groups = append(groups, &cardinalitypb.SeriesCountGroup{Value: v, Count: n})
 			}
-			if err := c.mem.take(held, fmt.Sprintf("the %d groups of block %s", len(groups), id)); err != nil {
+			if err := c.mem.take(held, fmt.Sprintf("the %d groups of block %s", len(groups), o.b.meta.ULID)); err != nil {
 				return err
 			}
 			slices.SortFunc(groups, func(a, b *cardinalitypb.SeriesCountGroup) int { return strings.Compare(a.Value, b.Value) })
@@ -890,15 +939,19 @@ func (s *BucketStore) countPerBlock(ctx context.Context, c *seriesCountsState, l
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-	resp := &storegatewaypb.SeriesCountsResponse{}
+	resps := make([]*storegatewaypb.BlockSeriesCountsResponse, 0, max(1, len(loaded)))
+	var series int64
 	for i, o := range loaded {
-		resp.Groups = append(resp.Groups, perBlock[i]...)
-		resp.BlockIds = append(resp.BlockIds, o.b.meta.ULID.String())
-		resp.SeriesCounted += o.seriesCount
+		resps = append(resps, &storegatewaypb.BlockSeriesCountsResponse{BlockId: o.b.meta.ULID.String(), Groups: perBlock[i]})
+		series += o.seriesCount
 	}
-	resp.BlocksFromOffsetsTable = int64(len(loaded))
-	resp.PostingsOffsetsTableBytes = c.tableBytes.Load()
-	return resp, nil
+	if len(resps) == 0 {
+		resps = append(resps, &storegatewaypb.BlockSeriesCountsResponse{})
+	}
+	resps[0].SeriesCounted = series
+	resps[0].BlocksFromOffsetsTable = int64(len(loaded))
+	resps[0].PostingsOffsetsTableBytes = c.tableBytes.Load()
+	return resps, nil
 }
 
 // countIntersectionCheckEvery is how many steps countIntersection takes between context checks.

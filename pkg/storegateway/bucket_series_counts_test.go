@@ -726,6 +726,18 @@ func (m *seriesCountsServerMock) Send(r *storegatewaypb.SeriesCountsResponse) er
 }
 func (m *seriesCountsServerMock) Context() context.Context { return m.ctx }
 
+type blockSeriesCountsServerMock struct {
+	storegatewaypb.StoreGateway_BlockSeriesCountsServer
+	ctx  context.Context
+	sent []*storegatewaypb.BlockSeriesCountsResponse
+}
+
+func (m *blockSeriesCountsServerMock) Send(r *storegatewaypb.BlockSeriesCountsResponse) error {
+	m.sent = append(m.sent, r)
+	return nil
+}
+func (m *blockSeriesCountsServerMock) Context() context.Context { return m.ctx }
+
 // max_groups caps the groups of an answer for any group_by: before any
 // postings offsets table is walked when, with no matchers, one block inside
 // the window already holds more values than the cap, and after counting.

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"sync"
 
@@ -394,21 +395,22 @@ func (e *CardinalityEstimator) blocksBounds(ctx context.Context, tenantID string
 		markedCounts = map[ulid.ULID]map[string]int64{}
 	)
 	cov, err := q.runSeriesCountsCalls(ctx, tenantID, parts, func(ctx context.Context, c estimateCall) ([]ulid.ULID, error) {
-		stream, err := c.client.SeriesCounts(ctx, &storegatewaypb.SeriesCountsRequest{
+		asked := make(map[ulid.ULID]bool, len(c.ids))
+		for _, id := range c.ids {
+			asked[id] = true
+		}
+		stream, err := c.client.BlockSeriesCounts(ctx, &storegatewaypb.BlockSeriesCountsRequest{
 			BlockIds:  convertULIDsToString(c.ids),
-			StartMs:   req.MinT,
-			EndMs:     storeMaxT,
 			GroupBy:   req.GroupBy,
 			MaxGroups: req.MaxGroups,
-			PerBlock:  true,
 		})
 		// The whole answer is read before any of it is folded, so a retried call is not counted twice.
 		var (
-			resp    *storegatewaypb.SeriesCountsResponse
+			resp    blockSeriesCounts
 			release func()
 		)
 		if err == nil {
-			resp, release, err = receiveSeriesCounts(stream, tracker)
+			resp, release, err = receiveBlockSeriesCounts(c.client.RemoteAddress(), stream, asked, tracker)
 		}
 		if err != nil {
 			if own := (estimateError{}); errors.As(err, &own) {
@@ -417,29 +419,14 @@ func (e *CardinalityEstimator) blocksBounds(ctx context.Context, tenantID string
 			return nil, classifyStoreGatewayError(c.client.RemoteAddress(), err)
 		}
 		defer release()
-		ids, err := parseBlockIDs(c.client.RemoteAddress(), resp.BlockIds)
-		if err != nil {
-			return nil, err
-		}
-		asked := make(map[ulid.ULID]bool, len(c.ids))
-		for _, id := range c.ids {
-			asked[id] = true
-		}
-		perBlock := map[ulid.ULID]map[string]int64{}
-		for _, grp := range resp.Groups {
-			id, err := ulid.Parse(grp.BlockId)
-			if err != nil || !asked[id] {
-				return nil, withSourceAddr(c.client.RemoteAddress(), fmt.Errorf("a store-gateway answered a per-block count with a group for block %q", grp.BlockId))
-			}
-			if perBlock[id] == nil {
-				perBlock[id] = map[string]int64{}
-			}
-			perBlock[id][grp.Value] += grp.Count
-		}
+		perBlock := resp.perBlock
 		mtx.Lock()
 		defer mtx.Unlock()
 		var answered []ulid.ULID
-		for _, id := range ids {
+		for _, id := range c.ids {
+			if _, ok := perBlock[id]; !ok {
+				continue
+			}
 			bb := byID[id]
 			if bb == nil || !asked[id] || counted[id] {
 				continue
@@ -461,8 +448,8 @@ func (e *CardinalityEstimator) blocksBounds(ctx context.Context, tenantID string
 			counted[id] = true
 			answered = append(answered, id)
 		}
-		res.SeriesCounted += resp.SeriesCounted
-		res.Add(resp.SeriesCountsStats)
+		res.SeriesCounted += resp.seriesCounted
+		res.Add(resp.stats)
 		return answered, nil
 	})
 	if err != nil {
@@ -513,4 +500,77 @@ func headBounds(ctx context.Context, hc headCardinality, groupBy string, tracker
 		return nil, err
 	}
 	return head, nil
+}
+
+// blockSeriesCounts is one store-gateway's BlockSeriesCounts answer.
+type blockSeriesCounts struct {
+	// perBlock holds the counts of each block counted, also of a block without groups.
+	perBlock      map[ulid.ULID]map[string]int64
+	seriesCounted int64
+	stats         storegatewaypb.SeriesCountsStats
+}
+
+// receiveBlockSeriesCounts reads every message of a BlockSeriesCounts stream, charging each message's groups to
+// tracker (which may be nil) as they arrive. A message for a block not in asked, or groups without a block, fail the
+// answer. On success the caller gives the charge back with release once the counts are folded; on an error nothing
+// stays charged.
+func receiveBlockSeriesCounts(addr string, s storegatewaypb.StoreGateway_BlockSeriesCountsClient, asked map[ulid.ULID]bool, tracker *limiter.MemoryConsumptionTracker) (blockSeriesCounts, func(), error) {
+	var charged uint64
+	release := func() {
+		if tracker != nil && charged > 0 {
+			tracker.DecreaseMemoryConsumption(charged, limiter.CardinalityEstimateGroups)
+		}
+		charged = 0
+	}
+	out := blockSeriesCounts{perBlock: map[ulid.ULID]map[string]int64{}}
+	first := true
+	for {
+		msg, err := s.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			release()
+			return blockSeriesCounts{}, nil, err
+		}
+		if first {
+			out.seriesCounted, out.stats = msg.SeriesCounted, msg.SeriesCountsStats
+			first = false
+		}
+		if msg.BlockId == "" {
+			if len(msg.Groups) > 0 {
+				release()
+				return blockSeriesCounts{}, nil, withSourceAddr(addr, errors.New("a store-gateway answered a per-block count with groups of no block"))
+			}
+			continue
+		}
+		id, err := ulid.Parse(msg.BlockId)
+		if err != nil || !asked[id] {
+			release()
+			return blockSeriesCounts{}, nil, withSourceAddr(addr, fmt.Errorf("a store-gateway answered a per-block count for block %q, which was not asked", msg.BlockId))
+		}
+		if tracker != nil {
+			var b uint64
+			for _, g := range msg.Groups {
+				b += uint64(estimateGroupBytes + len(g.Value))
+			}
+			if err := tracker.IncreaseMemoryConsumption(b, limiter.CardinalityEstimateGroups); err != nil {
+				release()
+				return blockSeriesCounts{}, nil, refusedByLimit(refusedByMemory, "the store-gateway replies this estimate holds in the querier: %w", err)
+			}
+			charged += b
+		}
+		counts := out.perBlock[id]
+		if counts == nil {
+			counts = map[string]int64{}
+			out.perBlock[id] = counts
+		}
+		for _, g := range msg.Groups {
+			counts[g.Value] += g.Count
+		}
+	}
+	if first {
+		return blockSeriesCounts{}, nil, errors.New("BlockSeriesCounts stream ended without a message")
+	}
+	return out, release, nil
 }

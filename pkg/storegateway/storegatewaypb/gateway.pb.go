@@ -38,10 +38,6 @@ type SeriesCountsRequest struct {
 	cardinalitypb.CountQuery `protobuf:"bytes,1,opt,name=query,proto3,embedded=query" json:"query"`
 	// Blocks to count, as ULID strings. Blocks this store-gateway does not hold are left out of the response's block_ids.
 	BlockIds []string `protobuf:"bytes,2,rep,name=block_ids,json=blockIds,proto3" json:"block_ids,omitempty"`
-	// If set, every block is counted on its own from the group-by label's postings offsets table alone, whatever the
-	// window, and each group carries its block_id. No postings and no series entries are read. Not allowed with
-	// matchers or hashes; max_groups then applies to each block.
-	PerBlock bool `protobuf:"varint,3,opt,name=per_block,json=perBlock,proto3" json:"per_block,omitempty"`
 }
 
 func (m *SeriesCountsRequest) Reset()      { *m = SeriesCountsRequest{} }
@@ -81,13 +77,6 @@ func (m *SeriesCountsRequest) GetBlockIds() []string {
 		return m.BlockIds
 	}
 	return nil
-}
-
-func (m *SeriesCountsRequest) GetPerBlock() bool {
-	if m != nil {
-		return m.PerBlock
-	}
-	return false
 }
 
 type SeriesCountsResponse struct {
@@ -234,60 +223,193 @@ func (m *SeriesCountsStats) GetBlocksFromOffsetsTable() int64 {
 	return 0
 }
 
+type BlockSeriesCountsRequest struct {
+	// Blocks to count, as ULID strings. Blocks this store-gateway does not hold are left out of the response.
+	BlockIds []string `protobuf:"bytes,1,rep,name=block_ids,json=blockIds,proto3" json:"block_ids,omitempty"`
+	// Label to group by. Empty means __name__.
+	GroupBy string `protobuf:"bytes,2,opt,name=group_by,json=groupBy,proto3" json:"group_by,omitempty"`
+	// The most distinct values of group_by one block may hold. 0 means no limit.
+	MaxGroups int64 `protobuf:"varint,3,opt,name=max_groups,json=maxGroups,proto3" json:"max_groups,omitempty"`
+}
+
+func (m *BlockSeriesCountsRequest) Reset()      { *m = BlockSeriesCountsRequest{} }
+func (*BlockSeriesCountsRequest) ProtoMessage() {}
+func (*BlockSeriesCountsRequest) Descriptor() ([]byte, []int) {
+	return fileDescriptor_f1a937782ebbded5, []int{3}
+}
+func (m *BlockSeriesCountsRequest) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *BlockSeriesCountsRequest) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_BlockSeriesCountsRequest.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *BlockSeriesCountsRequest) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_BlockSeriesCountsRequest.Merge(m, src)
+}
+func (m *BlockSeriesCountsRequest) XXX_Size() int {
+	return m.Size()
+}
+func (m *BlockSeriesCountsRequest) XXX_DiscardUnknown() {
+	xxx_messageInfo_BlockSeriesCountsRequest.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_BlockSeriesCountsRequest proto.InternalMessageInfo
+
+func (m *BlockSeriesCountsRequest) GetBlockIds() []string {
+	if m != nil {
+		return m.BlockIds
+	}
+	return nil
+}
+
+func (m *BlockSeriesCountsRequest) GetGroupBy() string {
+	if m != nil {
+		return m.GroupBy
+	}
+	return ""
+}
+
+func (m *BlockSeriesCountsRequest) GetMaxGroups() int64 {
+	if m != nil {
+		return m.MaxGroups
+	}
+	return 0
+}
+
+type BlockSeriesCountsResponse struct {
+	// Groups of the block block_id.
+	Groups []*cardinalitypb.SeriesCountGroup `protobuf:"bytes,1,rep,name=groups,proto3" json:"groups,omitempty"`
+	// The series of every counted block, on the first message.
+	SeriesCounted int64 `protobuf:"varint,2,opt,name=series_counted,json=seriesCounted,proto3" json:"series_counted,omitempty"`
+	// The block the groups are of, as a ULID string.
+	BlockId string `protobuf:"bytes,3,opt,name=block_id,json=blockId,proto3" json:"block_id,omitempty"`
+	// What the request read, on the first message.
+	SeriesCountsStats `protobuf:"bytes,4,opt,name=stats,proto3,embedded=stats" json:"stats"`
+}
+
+func (m *BlockSeriesCountsResponse) Reset()      { *m = BlockSeriesCountsResponse{} }
+func (*BlockSeriesCountsResponse) ProtoMessage() {}
+func (*BlockSeriesCountsResponse) Descriptor() ([]byte, []int) {
+	return fileDescriptor_f1a937782ebbded5, []int{4}
+}
+func (m *BlockSeriesCountsResponse) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *BlockSeriesCountsResponse) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_BlockSeriesCountsResponse.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *BlockSeriesCountsResponse) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_BlockSeriesCountsResponse.Merge(m, src)
+}
+func (m *BlockSeriesCountsResponse) XXX_Size() int {
+	return m.Size()
+}
+func (m *BlockSeriesCountsResponse) XXX_DiscardUnknown() {
+	xxx_messageInfo_BlockSeriesCountsResponse.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_BlockSeriesCountsResponse proto.InternalMessageInfo
+
+func (m *BlockSeriesCountsResponse) GetGroups() []*cardinalitypb.SeriesCountGroup {
+	if m != nil {
+		return m.Groups
+	}
+	return nil
+}
+
+func (m *BlockSeriesCountsResponse) GetSeriesCounted() int64 {
+	if m != nil {
+		return m.SeriesCounted
+	}
+	return 0
+}
+
+func (m *BlockSeriesCountsResponse) GetBlockId() string {
+	if m != nil {
+		return m.BlockId
+	}
+	return ""
+}
+
 func init() {
 	proto.RegisterType((*SeriesCountsRequest)(nil), "gatewaypb.SeriesCountsRequest")
 	proto.RegisterType((*SeriesCountsResponse)(nil), "gatewaypb.SeriesCountsResponse")
 	proto.RegisterType((*SeriesCountsStats)(nil), "gatewaypb.SeriesCountsStats")
+	proto.RegisterType((*BlockSeriesCountsRequest)(nil), "gatewaypb.BlockSeriesCountsRequest")
+	proto.RegisterType((*BlockSeriesCountsResponse)(nil), "gatewaypb.BlockSeriesCountsResponse")
 }
 
 func init() { proto.RegisterFile("gateway.proto", fileDescriptor_f1a937782ebbded5) }
 
 var fileDescriptor_f1a937782ebbded5 = []byte{
-	// 702 bytes of a gzipped FileDescriptorProto
-	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x84, 0x54, 0x4f, 0x4f, 0x13, 0x4d,
-	0x18, 0xef, 0x50, 0x20, 0x65, 0x0a, 0xbc, 0x2f, 0xf3, 0x16, 0xd2, 0x16, 0x32, 0x6d, 0x48, 0xde,
-	0xa4, 0xa7, 0x5d, 0x82, 0x26, 0x4a, 0x34, 0xd1, 0x14, 0x03, 0x9a, 0x18, 0x95, 0xad, 0xf1, 0xe0,
-	0xa5, 0x99, 0xdd, 0x4e, 0xb7, 0x1b, 0xda, 0x9d, 0x65, 0x66, 0x1a, 0xed, 0xcd, 0xb3, 0x27, 0xbd,
-	0xf9, 0x11, 0xfc, 0x28, 0x1c, 0xeb, 0x8d, 0x13, 0x91, 0x72, 0xf1, 0xc8, 0x47, 0x30, 0x3b, 0x33,
-	0x4b, 0x77, 0x2b, 0xe0, 0x6d, 0x9f, 0xe7, 0xf7, 0x67, 0x7f, 0xf3, 0xec, 0x33, 0x0b, 0x57, 0x7c,
-	0x22, 0xe9, 0x07, 0x32, 0xb2, 0x22, 0xce, 0x24, 0x43, 0x4b, 0xa6, 0x8c, 0xdc, 0xea, 0x73, 0x3f,
-	0x90, 0xbd, 0xa1, 0x6b, 0x79, 0x6c, 0x60, 0xfb, 0x9c, 0x74, 0x49, 0x48, 0xec, 0x41, 0x30, 0x08,
-	0xb8, 0x1d, 0x1d, 0xfb, 0xb6, 0x47, 0x78, 0x27, 0x08, 0x49, 0x3f, 0x90, 0xa3, 0xf4, 0x73, 0xe4,
-	0xa6, 0x2b, 0x6d, 0x5a, 0x7d, 0x78, 0xa7, 0x93, 0x90, 0x8c, 0x13, 0x9f, 0xda, 0x1e, 0x13, 0xd2,
-	0x16, 0x64, 0x10, 0xf5, 0x83, 0xd0, 0x37, 0xca, 0x47, 0x7f, 0x55, 0x52, 0x13, 0x58, 0x17, 0x91,
-	0x6b, 0xf3, 0xc8, 0x33, 0xe2, 0x92, 0xcf, 0x7c, 0xa6, 0x1e, 0xed, 0xf8, 0x49, 0x77, 0xb7, 0x3f,
-	0x03, 0xf8, 0x5f, 0x8b, 0xf2, 0x80, 0x8a, 0x7d, 0x36, 0x0c, 0xa5, 0x70, 0xe8, 0xc9, 0x90, 0x0a,
-	0x89, 0xf6, 0xe0, 0xc2, 0xc9, 0x90, 0xf2, 0x51, 0x19, 0xd4, 0x41, 0xa3, 0xb8, 0x5b, 0xb1, 0x32,
-	0xa7, 0xb2, 0x14, 0xf9, 0x28, 0x26, 0x34, 0x0b, 0xa7, 0xe7, 0xb5, 0xdc, 0xf8, 0xbc, 0x06, 0x1c,
-	0xad, 0x40, 0x9b, 0x70, 0xc9, 0xed, 0x33, 0xef, 0xb8, 0x1d, 0x74, 0x44, 0x79, 0xae, 0x9e, 0x6f,
-	0x2c, 0x39, 0x05, 0xd5, 0x78, 0xd1, 0x11, 0x31, 0x18, 0x51, 0xde, 0x56, 0x75, 0x39, 0x5f, 0x07,
-	0x8d, 0x82, 0x53, 0x88, 0x28, 0x6f, 0xc6, 0xf5, 0xf6, 0x0f, 0x00, 0x4b, 0xd9, 0x30, 0x22, 0x62,
-	0xa1, 0xa0, 0xe8, 0x01, 0x5c, 0xf4, 0x39, 0x1b, 0x46, 0xa2, 0x0c, 0xea, 0xf9, 0x46, 0x71, 0xb7,
-	0x36, 0x13, 0x27, 0x25, 0x3a, 0x8c, 0x79, 0x8e, 0xa1, 0xa3, 0xff, 0xe1, 0xaa, 0x50, 0x58, 0xdb,
-	0x8b, 0x41, 0xda, 0x29, 0xcf, 0xd5, 0x41, 0x23, 0xef, 0xac, 0x88, 0xa9, 0x82, 0x76, 0xb2, 0x91,
-	0xf3, 0x33, 0x91, 0x1f, 0xc3, 0x05, 0x21, 0x89, 0x14, 0xe5, 0x79, 0x35, 0x8a, 0x2d, 0xeb, 0x7a,
-	0x29, 0xd2, 0xef, 0x15, 0xad, 0x98, 0x93, 0x9e, 0x86, 0x12, 0x6d, 0x7f, 0x9b, 0x83, 0x6b, 0x7f,
-	0xd0, 0xd0, 0x7d, 0xb8, 0x11, 0x31, 0x21, 0x83, 0xd0, 0x17, 0xed, 0x2e, 0x95, 0x5e, 0x8f, 0x76,
-	0xda, 0xee, 0x48, 0x52, 0xa1, 0xe6, 0x9d, 0x77, 0x4a, 0x09, 0x7a, 0xa0, 0xc1, 0x66, 0x8c, 0xa1,
-	0x1d, 0x58, 0x32, 0xa7, 0xc9, 0x6a, 0xf4, 0x99, 0x90, 0xc6, 0x32, 0x8a, 0x1a, 0x2c, 0x06, 0x61,
-	0x87, 0x7e, 0x34, 0xc4, 0xbc, 0x22, 0x42, 0xd5, 0xd2, 0x84, 0x27, 0x70, 0xeb, 0x3a, 0x08, 0xeb,
-	0x76, 0x05, 0x95, 0xa2, 0x2d, 0x89, 0xdb, 0xa7, 0x46, 0x31, 0xaf, 0x14, 0x95, 0x84, 0xf3, 0x5a,
-	0x53, 0xde, 0xc6, 0x0c, 0x6d, 0xb0, 0x07, 0x2b, 0x6a, 0x52, 0xa2, 0xdd, 0xe5, 0x6c, 0x90, 0xf5,
-	0x28, 0x2f, 0x28, 0xf5, 0x86, 0x26, 0x1c, 0x70, 0x36, 0x48, 0xeb, 0x77, 0xbf, 0xce, 0xc3, 0xe5,
-	0x56, 0xbc, 0xa7, 0x87, 0x7a, 0xa0, 0xe8, 0x29, 0xfc, 0xa7, 0x15, 0x6f, 0x3c, 0x55, 0x9b, 0xb5,
-	0xcf, 0x84, 0x44, 0xeb, 0x56, 0x7c, 0x11, 0xac, 0x96, 0xb9, 0x08, 0x66, 0x3d, 0xab, 0x1b, 0xb3,
-	0x6d, 0xb3, 0x28, 0x7b, 0x70, 0x51, 0x0f, 0x1b, 0xad, 0x5b, 0xb2, 0x47, 0x42, 0x26, 0xcc, 0x37,
-	0x9a, 0x0a, 0x67, 0xda, 0x5a, 0xb8, 0x03, 0xd0, 0x3e, 0x84, 0x2f, 0x89, 0x4b, 0xfb, 0xaf, 0xc8,
-	0x80, 0x0a, 0x54, 0x49, 0x78, 0xd3, 0x5e, 0x62, 0x51, 0xbd, 0x09, 0x32, 0xef, 0x3f, 0x80, 0x45,
-	0xd5, 0x7d, 0x47, 0xfa, 0x43, 0x2a, 0x50, 0x96, 0xaa, 0x9b, 0x89, 0xcd, 0xe6, 0x8d, 0x98, 0xf1,
-	0x79, 0x03, 0xff, 0x6d, 0x51, 0xc2, 0xbd, 0x5e, 0x2a, 0x52, 0x6d, 0x1a, 0x3d, 0x8b, 0x24, 0x8e,
-	0x95, 0x2c, 0xc1, 0xa1, 0x62, 0xd8, 0x97, 0x4d, 0x22, 0xbd, 0xde, 0x0e, 0x40, 0x0e, 0x5c, 0xd3,
-	0xed, 0x74, 0xbe, 0xfa, 0x0d, 0x96, 0xd9, 0x94, 0x77, 0x7a, 0x1e, 0xc1, 0xe5, 0xf4, 0x6a, 0x23,
-	0x7c, 0xcb, 0xd5, 0x48, 0xcc, 0x6a, 0xb7, 0xe2, 0xc9, 0x57, 0x68, 0x3e, 0x1b, 0x5f, 0xe0, 0xdc,
-	0xd9, 0x05, 0xce, 0x5d, 0x5d, 0x60, 0xf0, 0x69, 0x82, 0xc1, 0xf7, 0x09, 0x06, 0xa7, 0x13, 0x0c,
-	0xc6, 0x13, 0x0c, 0x7e, 0x4e, 0x30, 0xf8, 0x35, 0xc1, 0xb9, 0xab, 0x09, 0x06, 0x5f, 0x2e, 0x71,
-	0x6e, 0x7c, 0x89, 0x73, 0x67, 0x97, 0x38, 0xf7, 0x7e, 0x35, 0xfd, 0xef, 0x8b, 0x5c, 0x77, 0x51,
-	0xfd, 0xdc, 0xee, 0xfd, 0x1e, 0x00, 0x66, 0x91, 0x20, 0xb6, 0xcf, 0x05, 0x00, 0x00,
+	// 778 bytes of a gzipped FileDescriptorProto
+	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xbc, 0x55, 0x4f, 0x4f, 0xe3, 0x46,
+	0x14, 0xcf, 0x10, 0xfe, 0x24, 0x13, 0xa0, 0x65, 0x1a, 0x50, 0x1c, 0xa8, 0x13, 0xa5, 0xad, 0x94,
+	0x93, 0x8d, 0x68, 0xa5, 0x16, 0xb5, 0x52, 0xab, 0x50, 0x41, 0x2b, 0x55, 0x6d, 0x71, 0xaa, 0x1e,
+	0x7a, 0x71, 0xc7, 0xce, 0xc4, 0xb1, 0x88, 0x3d, 0xc6, 0x33, 0x51, 0xc9, 0xad, 0x1f, 0x61, 0x8f,
+	0xfb, 0x11, 0xf6, 0xa3, 0x70, 0xcc, 0x4a, 0x7b, 0xe0, 0x84, 0x96, 0x70, 0xd9, 0x23, 0xd2, 0x7e,
+	0x81, 0x95, 0x67, 0xc6, 0xc4, 0x0e, 0x81, 0x3d, 0xac, 0xb4, 0x37, 0xcf, 0xfb, 0xfd, 0x79, 0xef,
+	0xcd, 0x7b, 0xb6, 0xe1, 0x86, 0x87, 0x39, 0xf9, 0x0f, 0x8f, 0x8d, 0x28, 0xa6, 0x9c, 0xa2, 0xb2,
+	0x3a, 0x46, 0x4e, 0xfd, 0x17, 0xcf, 0xe7, 0x83, 0x91, 0x63, 0xb8, 0x34, 0x30, 0xbd, 0x18, 0xf7,
+	0x71, 0x88, 0xcd, 0xc0, 0x0f, 0xfc, 0xd8, 0x8c, 0xce, 0x3c, 0xd3, 0xc5, 0x71, 0xcf, 0x0f, 0xf1,
+	0xd0, 0xe7, 0xe3, 0xec, 0x73, 0xe4, 0x64, 0x4f, 0xd2, 0xb4, 0xfe, 0xdd, 0x93, 0x4e, 0x8c, 0xd3,
+	0x18, 0x7b, 0xc4, 0x74, 0x29, 0xe3, 0x26, 0xc3, 0x41, 0x34, 0xf4, 0x43, 0x4f, 0x29, 0xbf, 0x7f,
+	0xaf, 0x92, 0xa8, 0x82, 0xe5, 0x21, 0x72, 0xcc, 0x38, 0x72, 0x95, 0xb8, 0xea, 0x51, 0x8f, 0x8a,
+	0x47, 0x33, 0x79, 0x92, 0xd1, 0x56, 0x00, 0x3f, 0xeb, 0x92, 0xd8, 0x27, 0xec, 0x88, 0x8e, 0x42,
+	0xce, 0x2c, 0x72, 0x3e, 0x22, 0x8c, 0xa3, 0x43, 0xb8, 0x72, 0x3e, 0x22, 0xf1, 0xb8, 0x06, 0x9a,
+	0xa0, 0x5d, 0x39, 0xd0, 0x8c, 0x5c, 0x53, 0x86, 0x20, 0x9f, 0x26, 0x84, 0x4e, 0xe9, 0xf2, 0xba,
+	0x51, 0x98, 0x5c, 0x37, 0x80, 0x25, 0x15, 0x68, 0x17, 0x96, 0x9d, 0x21, 0x75, 0xcf, 0x6c, 0xbf,
+	0xc7, 0x6a, 0x4b, 0xcd, 0x62, 0xbb, 0x6c, 0x95, 0x44, 0xe0, 0xd7, 0x1e, 0x6b, 0xbd, 0x04, 0xb0,
+	0x9a, 0xcf, 0xc7, 0x22, 0x1a, 0x32, 0x82, 0xbe, 0x85, 0xab, 0x5e, 0x4c, 0x47, 0x11, 0xab, 0x81,
+	0x66, 0xb1, 0x5d, 0x39, 0x68, 0xcc, 0x65, 0xcc, 0x88, 0x4e, 0x12, 0x9e, 0xa5, 0xe8, 0xe8, 0x2b,
+	0xb8, 0xc9, 0x04, 0x66, 0xbb, 0x09, 0x48, 0x7a, 0xb5, 0xa5, 0x26, 0x68, 0x17, 0xad, 0x0d, 0x36,
+	0x53, 0x90, 0x5e, 0xbe, 0xaa, 0x62, 0xbe, 0x2a, 0xf4, 0x03, 0x5c, 0x61, 0x1c, 0x73, 0x56, 0x5b,
+	0x16, 0xdd, 0xee, 0x19, 0xf7, 0x63, 0xcf, 0xe6, 0x65, 0xdd, 0x84, 0x93, 0x6d, 0x58, 0x88, 0x5a,
+	0xcf, 0x97, 0xe0, 0xd6, 0x03, 0x1a, 0xfa, 0x06, 0xee, 0x44, 0x94, 0x71, 0x3f, 0xf4, 0x98, 0xdd,
+	0x27, 0xdc, 0x1d, 0x90, 0x9e, 0xed, 0x8c, 0x39, 0x61, 0xe2, 0x4a, 0x8b, 0x56, 0x35, 0x45, 0x8f,
+	0x25, 0xd8, 0x49, 0x30, 0xb4, 0x0f, 0xab, 0xaa, 0x9b, 0xbc, 0x46, 0xf6, 0x84, 0x24, 0x96, 0x53,
+	0x34, 0x60, 0xc5, 0x0f, 0x7b, 0xe4, 0x42, 0x11, 0x8b, 0x82, 0x08, 0x45, 0x48, 0x12, 0x7e, 0x84,
+	0x7b, 0xf7, 0x85, 0xd0, 0x7e, 0x9f, 0x11, 0xce, 0x6c, 0x8e, 0x9d, 0x21, 0x51, 0x8a, 0x65, 0xa1,
+	0xd0, 0x52, 0xce, 0x1f, 0x92, 0xf2, 0x57, 0xc2, 0x90, 0x06, 0x87, 0x50, 0x13, 0x37, 0xc5, 0xec,
+	0x7e, 0x4c, 0x83, 0xbc, 0x47, 0x6d, 0x45, 0xa8, 0x77, 0x24, 0xe1, 0x38, 0xa6, 0x41, 0x56, 0xdf,
+	0x3a, 0x87, 0xb5, 0x4e, 0x82, 0x2c, 0x5a, 0xb1, 0xdc, 0x44, 0xc0, 0xdc, 0x44, 0x34, 0x58, 0x12,
+	0xf3, 0xb5, 0x9d, 0xb1, 0xe8, 0xbd, 0x6c, 0xad, 0x89, 0x73, 0x67, 0x8c, 0x3e, 0x87, 0x30, 0xc0,
+	0x17, 0xb6, 0xda, 0x16, 0xd9, 0x6f, 0x39, 0xc0, 0x17, 0x62, 0x2d, 0x58, 0xeb, 0x15, 0x80, 0xda,
+	0x82, 0x9c, 0x1f, 0x69, 0xcd, 0x34, 0x58, 0x4a, 0x9b, 0x12, 0xa5, 0x95, 0xad, 0x35, 0xd5, 0xd3,
+	0x87, 0x2d, 0xd9, 0xc1, 0xdb, 0x65, 0xb8, 0xde, 0x4d, 0xde, 0xe9, 0x13, 0xa9, 0x42, 0x3f, 0xc1,
+	0x4f, 0xba, 0xc9, 0xd7, 0x81, 0x88, 0xd7, 0xf0, 0x88, 0x32, 0x8e, 0xb6, 0x8d, 0xe4, 0xa3, 0x61,
+	0x74, 0xd5, 0x47, 0x43, 0x5d, 0x74, 0x7d, 0x67, 0x3e, 0xac, 0xee, 0xe2, 0x10, 0xae, 0xca, 0xc4,
+	0x68, 0xdb, 0xe0, 0x03, 0x1c, 0x52, 0xa6, 0x0a, 0x99, 0x09, 0xe7, 0xc2, 0x52, 0xb8, 0x0f, 0xd0,
+	0x11, 0x84, 0xbf, 0x61, 0x87, 0x0c, 0x7f, 0xc7, 0x01, 0x61, 0x48, 0x4b, 0x79, 0xb3, 0x58, 0x6a,
+	0x51, 0x5f, 0x04, 0xa9, 0xfc, 0xc7, 0xb0, 0x22, 0xa2, 0x7f, 0xe3, 0xe1, 0x88, 0x30, 0x94, 0xa7,
+	0xca, 0x60, 0x6a, 0xb3, 0xbb, 0x10, 0x53, 0x3e, 0x7f, 0xc2, 0x4f, 0xbb, 0x04, 0xc7, 0xee, 0x20,
+	0x53, 0x52, 0x63, 0x56, 0x7a, 0x1e, 0x49, 0x1d, 0xb5, 0x3c, 0xc1, 0x22, 0x6c, 0x34, 0xe4, 0x1d,
+	0xcc, 0xdd, 0xc1, 0x3e, 0x40, 0x16, 0xdc, 0x92, 0xe1, 0x6c, 0x7d, 0xcd, 0x05, 0x96, 0xf9, 0x2a,
+	0x9f, 0xf4, 0x3c, 0x85, 0xeb, 0xd9, 0x31, 0x23, 0xfd, 0x91, 0xf9, 0xa7, 0x66, 0x8d, 0x47, 0xf1,
+	0xfb, 0x29, 0xfc, 0x0b, 0xb7, 0x1e, 0x6c, 0x3a, 0xfa, 0x22, 0xa3, 0x7b, 0xec, 0xdd, 0xab, 0x7f,
+	0xf9, 0x34, 0x29, 0xcd, 0xd0, 0xf9, 0x79, 0x72, 0xa3, 0x17, 0xae, 0x6e, 0xf4, 0xc2, 0xdd, 0x8d,
+	0x0e, 0xfe, 0x9f, 0xea, 0xe0, 0xc5, 0x54, 0x07, 0x97, 0x53, 0x1d, 0x4c, 0xa6, 0x3a, 0x78, 0x3d,
+	0xd5, 0xc1, 0x9b, 0xa9, 0x5e, 0xb8, 0x9b, 0xea, 0xe0, 0xd9, 0xad, 0x5e, 0x98, 0xdc, 0xea, 0x85,
+	0xab, 0x5b, 0xbd, 0xf0, 0xcf, 0x66, 0xf6, 0x4f, 0x14, 0x39, 0xce, 0xaa, 0xf8, 0xd5, 0x7c, 0xfd,
+	0x6e, 0x00, 0xa9, 0xf9, 0xd3, 0xd6, 0x5d, 0x07, 0x00, 0x00,
 }
 
 func (this *SeriesCountsRequest) Equal(that interface{}) bool {
@@ -319,9 +441,6 @@ func (this *SeriesCountsRequest) Equal(that interface{}) bool {
 		if this.BlockIds[i] != that1.BlockIds[i] {
 			return false
 		}
-	}
-	if this.PerBlock != that1.PerBlock {
-		return false
 	}
 	return true
 }
@@ -404,15 +523,87 @@ func (this *SeriesCountsStats) Equal(that interface{}) bool {
 	}
 	return true
 }
+func (this *BlockSeriesCountsRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*BlockSeriesCountsRequest)
+	if !ok {
+		that2, ok := that.(BlockSeriesCountsRequest)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if len(this.BlockIds) != len(that1.BlockIds) {
+		return false
+	}
+	for i := range this.BlockIds {
+		if this.BlockIds[i] != that1.BlockIds[i] {
+			return false
+		}
+	}
+	if this.GroupBy != that1.GroupBy {
+		return false
+	}
+	if this.MaxGroups != that1.MaxGroups {
+		return false
+	}
+	return true
+}
+func (this *BlockSeriesCountsResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	that1, ok := that.(*BlockSeriesCountsResponse)
+	if !ok {
+		that2, ok := that.(BlockSeriesCountsResponse)
+		if ok {
+			that1 = &that2
+		} else {
+			return false
+		}
+	}
+	if that1 == nil {
+		return this == nil
+	} else if this == nil {
+		return false
+	}
+	if len(this.Groups) != len(that1.Groups) {
+		return false
+	}
+	for i := range this.Groups {
+		if !this.Groups[i].Equal(that1.Groups[i]) {
+			return false
+		}
+	}
+	if this.SeriesCounted != that1.SeriesCounted {
+		return false
+	}
+	if this.BlockId != that1.BlockId {
+		return false
+	}
+	if !this.SeriesCountsStats.Equal(&that1.SeriesCountsStats) {
+		return false
+	}
+	return true
+}
 func (this *SeriesCountsRequest) GoString() string {
 	if this == nil {
 		return "nil"
 	}
-	s := make([]string, 0, 7)
+	s := make([]string, 0, 6)
 	s = append(s, "&storegatewaypb.SeriesCountsRequest{")
 	s = append(s, "CountQuery: "+strings.Replace(this.CountQuery.GoString(), `&`, ``, 1)+",\n")
 	s = append(s, "BlockIds: "+fmt.Sprintf("%#v", this.BlockIds)+",\n")
-	s = append(s, "PerBlock: "+fmt.Sprintf("%#v", this.PerBlock)+",\n")
 	s = append(s, "}")
 	return strings.Join(s, "")
 }
@@ -442,6 +633,33 @@ func (this *SeriesCountsStats) GoString() string {
 	s = append(s, "IndexBytes: "+fmt.Sprintf("%#v", this.IndexBytes)+",\n")
 	s = append(s, "PostingsOffsetsTableBytes: "+fmt.Sprintf("%#v", this.PostingsOffsetsTableBytes)+",\n")
 	s = append(s, "BlocksFromOffsetsTable: "+fmt.Sprintf("%#v", this.BlocksFromOffsetsTable)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *BlockSeriesCountsRequest) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 7)
+	s = append(s, "&storegatewaypb.BlockSeriesCountsRequest{")
+	s = append(s, "BlockIds: "+fmt.Sprintf("%#v", this.BlockIds)+",\n")
+	s = append(s, "GroupBy: "+fmt.Sprintf("%#v", this.GroupBy)+",\n")
+	s = append(s, "MaxGroups: "+fmt.Sprintf("%#v", this.MaxGroups)+",\n")
+	s = append(s, "}")
+	return strings.Join(s, "")
+}
+func (this *BlockSeriesCountsResponse) GoString() string {
+	if this == nil {
+		return "nil"
+	}
+	s := make([]string, 0, 8)
+	s = append(s, "&storegatewaypb.BlockSeriesCountsResponse{")
+	if this.Groups != nil {
+		s = append(s, "Groups: "+fmt.Sprintf("%#v", this.Groups)+",\n")
+	}
+	s = append(s, "SeriesCounted: "+fmt.Sprintf("%#v", this.SeriesCounted)+",\n")
+	s = append(s, "BlockId: "+fmt.Sprintf("%#v", this.BlockId)+",\n")
+	s = append(s, "SeriesCountsStats: "+strings.Replace(this.SeriesCountsStats.GoString(), `&`, ``, 1)+",\n")
 	s = append(s, "}")
 	return strings.Join(s, "")
 }
@@ -488,11 +706,20 @@ type StoreGatewayClient interface {
 	// grouped by one label. A block inside the window with no matchers or hashes is counted from
 	// its postings offsets table alone when that table is cheaper than reading its series entries; otherwise it reads
 	// postings and series entries. The groups are streamed in value
-	// order, in batches; the first message carries every other field, and a response always has one. With no matchers,
-	// or with per_block, a request over max_groups is refused with ResourceExhausted before any postings offsets table
-	// is walked when one block (inside the window, unless per_block) holds more distinct values of group_by, from the
-	// index-header's samples; and after counting when the groups are more. Experimental.
+	// order, in batches; the first message carries every other field, and a response has at least one message. With
+	// no matchers, a request over max_groups is refused with ResourceExhausted before any postings offsets table is
+	// walked when one block inside the window holds more distinct values of group_by, from the index-header's samples;
+	// and after counting when the groups are more. Experimental.
 	SeriesCounts(ctx context.Context, in *SeriesCountsRequest, opts ...grpc.CallOption) (StoreGateway_SeriesCountsClient, error)
+	// BlockSeriesCounts counts the series of each value of group_by in each given block on its own, from the label's
+	// postings offsets table alone, whatever the block's time range. No postings and no series entries are read. A
+	// request is refused with ResourceExhausted before a block's offsets are read when the block holds more than
+	// max_groups distinct values from the index-header's samples, and after reading when it holds more. Each message
+	// carries the groups of one block, in value order; a block whose groups do not fit in one message is sent as
+	// several messages with the same block_id, and a block without groups as one message. The first message also
+	// carries series_counted and stats; its block_id is empty when this store-gateway holds none of the blocks.
+	// Experimental.
+	BlockSeriesCounts(ctx context.Context, in *BlockSeriesCountsRequest, opts ...grpc.CallOption) (StoreGateway_BlockSeriesCountsClient, error)
 }
 
 type storeGatewayClient struct {
@@ -658,6 +885,38 @@ func (x *storeGatewaySeriesCountsClient) Recv() (*SeriesCountsResponse, error) {
 	return m, nil
 }
 
+func (c *storeGatewayClient) BlockSeriesCounts(ctx context.Context, in *BlockSeriesCountsRequest, opts ...grpc.CallOption) (StoreGateway_BlockSeriesCountsClient, error) {
+	stream, err := c.cc.NewStream(ctx, &_StoreGateway_serviceDesc.Streams[4], "/gatewaypb.StoreGateway/BlockSeriesCounts", opts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &storeGatewayBlockSeriesCountsClient{stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+type StoreGateway_BlockSeriesCountsClient interface {
+	Recv() (*BlockSeriesCountsResponse, error)
+	grpc.ClientStream
+}
+
+type storeGatewayBlockSeriesCountsClient struct {
+	grpc.ClientStream
+}
+
+func (x *storeGatewayBlockSeriesCountsClient) Recv() (*BlockSeriesCountsResponse, error) {
+	m := new(BlockSeriesCountsResponse)
+	if err := x.ClientStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 // StoreGatewayServer is the server API for StoreGateway service.
 type StoreGatewayServer interface {
 	// SampleQueryCost returns bounded sample-density and point-size measurements.
@@ -682,11 +941,20 @@ type StoreGatewayServer interface {
 	// grouped by one label. A block inside the window with no matchers or hashes is counted from
 	// its postings offsets table alone when that table is cheaper than reading its series entries; otherwise it reads
 	// postings and series entries. The groups are streamed in value
-	// order, in batches; the first message carries every other field, and a response always has one. With no matchers,
-	// or with per_block, a request over max_groups is refused with ResourceExhausted before any postings offsets table
-	// is walked when one block (inside the window, unless per_block) holds more distinct values of group_by, from the
-	// index-header's samples; and after counting when the groups are more. Experimental.
+	// order, in batches; the first message carries every other field, and a response has at least one message. With
+	// no matchers, a request over max_groups is refused with ResourceExhausted before any postings offsets table is
+	// walked when one block inside the window holds more distinct values of group_by, from the index-header's samples;
+	// and after counting when the groups are more. Experimental.
 	SeriesCounts(*SeriesCountsRequest, StoreGateway_SeriesCountsServer) error
+	// BlockSeriesCounts counts the series of each value of group_by in each given block on its own, from the label's
+	// postings offsets table alone, whatever the block's time range. No postings and no series entries are read. A
+	// request is refused with ResourceExhausted before a block's offsets are read when the block holds more than
+	// max_groups distinct values from the index-header's samples, and after reading when it holds more. Each message
+	// carries the groups of one block, in value order; a block whose groups do not fit in one message is sent as
+	// several messages with the same block_id, and a block without groups as one message. The first message also
+	// carries series_counted and stats; its block_id is empty when this store-gateway holds none of the blocks.
+	// Experimental.
+	BlockSeriesCounts(*BlockSeriesCountsRequest, StoreGateway_BlockSeriesCountsServer) error
 }
 
 // UnimplementedStoreGatewayServer can be embedded to have forward compatible implementations.
@@ -713,6 +981,9 @@ func (*UnimplementedStoreGatewayServer) SearchLabelValues(req *storepb.SearchLab
 }
 func (*UnimplementedStoreGatewayServer) SeriesCounts(req *SeriesCountsRequest, srv StoreGateway_SeriesCountsServer) error {
 	return status.Errorf(codes.Unimplemented, "method SeriesCounts not implemented")
+}
+func (*UnimplementedStoreGatewayServer) BlockSeriesCounts(req *BlockSeriesCountsRequest, srv StoreGateway_BlockSeriesCountsServer) error {
+	return status.Errorf(codes.Unimplemented, "method BlockSeriesCounts not implemented")
 }
 
 func RegisterStoreGatewayServer(s *grpc.Server, srv StoreGatewayServer) {
@@ -857,6 +1128,27 @@ func (x *storeGatewaySeriesCountsServer) Send(m *SeriesCountsResponse) error {
 	return x.ServerStream.SendMsg(m)
 }
 
+func _StoreGateway_BlockSeriesCounts_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(BlockSeriesCountsRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(StoreGatewayServer).BlockSeriesCounts(m, &storeGatewayBlockSeriesCountsServer{stream})
+}
+
+type StoreGateway_BlockSeriesCountsServer interface {
+	Send(*BlockSeriesCountsResponse) error
+	grpc.ServerStream
+}
+
+type storeGatewayBlockSeriesCountsServer struct {
+	grpc.ServerStream
+}
+
+func (x *storeGatewayBlockSeriesCountsServer) Send(m *BlockSeriesCountsResponse) error {
+	return x.ServerStream.SendMsg(m)
+}
+
 var _StoreGateway_serviceDesc = grpc.ServiceDesc{
 	ServiceName: "gatewaypb.StoreGateway",
 	HandlerType: (*StoreGatewayServer)(nil),
@@ -895,6 +1187,11 @@ var _StoreGateway_serviceDesc = grpc.ServiceDesc{
 			Handler:       _StoreGateway_SeriesCounts_Handler,
 			ServerStreams: true,
 		},
+		{
+			StreamName:    "BlockSeriesCounts",
+			Handler:       _StoreGateway_BlockSeriesCounts_Handler,
+			ServerStreams: true,
+		},
 	},
 	Metadata: "gateway.proto",
 }
@@ -919,16 +1216,6 @@ func (m *SeriesCountsRequest) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
-	if m.PerBlock {
-		i--
-		if m.PerBlock {
-			dAtA[i] = 1
-		} else {
-			dAtA[i] = 0
-		}
-		i--
-		dAtA[i] = 0x18
-	}
 	if len(m.BlockIds) > 0 {
 		for iNdEx := len(m.BlockIds) - 1; iNdEx >= 0; iNdEx-- {
 			i -= len(m.BlockIds[iNdEx])
@@ -1060,6 +1347,109 @@ func (m *SeriesCountsStats) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	return len(dAtA) - i, nil
 }
 
+func (m *BlockSeriesCountsRequest) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *BlockSeriesCountsRequest) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *BlockSeriesCountsRequest) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.MaxGroups != 0 {
+		i = encodeVarintGateway(dAtA, i, uint64(m.MaxGroups))
+		i--
+		dAtA[i] = 0x18
+	}
+	if len(m.GroupBy) > 0 {
+		i -= len(m.GroupBy)
+		copy(dAtA[i:], m.GroupBy)
+		i = encodeVarintGateway(dAtA, i, uint64(len(m.GroupBy)))
+		i--
+		dAtA[i] = 0x12
+	}
+	if len(m.BlockIds) > 0 {
+		for iNdEx := len(m.BlockIds) - 1; iNdEx >= 0; iNdEx-- {
+			i -= len(m.BlockIds[iNdEx])
+			copy(dAtA[i:], m.BlockIds[iNdEx])
+			i = encodeVarintGateway(dAtA, i, uint64(len(m.BlockIds[iNdEx])))
+			i--
+			dAtA[i] = 0xa
+		}
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *BlockSeriesCountsResponse) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *BlockSeriesCountsResponse) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *BlockSeriesCountsResponse) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	{
+		size, err := m.SeriesCountsStats.MarshalToSizedBuffer(dAtA[:i])
+		if err != nil {
+			return 0, err
+		}
+		i -= size
+		i = encodeVarintGateway(dAtA, i, uint64(size))
+	}
+	i--
+	dAtA[i] = 0x22
+	if len(m.BlockId) > 0 {
+		i -= len(m.BlockId)
+		copy(dAtA[i:], m.BlockId)
+		i = encodeVarintGateway(dAtA, i, uint64(len(m.BlockId)))
+		i--
+		dAtA[i] = 0x1a
+	}
+	if m.SeriesCounted != 0 {
+		i = encodeVarintGateway(dAtA, i, uint64(m.SeriesCounted))
+		i--
+		dAtA[i] = 0x10
+	}
+	if len(m.Groups) > 0 {
+		for iNdEx := len(m.Groups) - 1; iNdEx >= 0; iNdEx-- {
+			{
+				size, err := m.Groups[iNdEx].MarshalToSizedBuffer(dAtA[:i])
+				if err != nil {
+					return 0, err
+				}
+				i -= size
+				i = encodeVarintGateway(dAtA, i, uint64(size))
+			}
+			i--
+			dAtA[i] = 0xa
+		}
+	}
+	return len(dAtA) - i, nil
+}
+
 func encodeVarintGateway(dAtA []byte, offset int, v uint64) int {
 	offset -= sovGateway(v)
 	base := offset
@@ -1084,9 +1474,6 @@ func (m *SeriesCountsRequest) Size() (n int) {
 			l = len(s)
 			n += 1 + l + sovGateway(uint64(l))
 		}
-	}
-	if m.PerBlock {
-		n += 2
 	}
 	return n
 }
@@ -1141,6 +1528,52 @@ func (m *SeriesCountsStats) Size() (n int) {
 	return n
 }
 
+func (m *BlockSeriesCountsRequest) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if len(m.BlockIds) > 0 {
+		for _, s := range m.BlockIds {
+			l = len(s)
+			n += 1 + l + sovGateway(uint64(l))
+		}
+	}
+	l = len(m.GroupBy)
+	if l > 0 {
+		n += 1 + l + sovGateway(uint64(l))
+	}
+	if m.MaxGroups != 0 {
+		n += 1 + sovGateway(uint64(m.MaxGroups))
+	}
+	return n
+}
+
+func (m *BlockSeriesCountsResponse) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if len(m.Groups) > 0 {
+		for _, e := range m.Groups {
+			l = e.Size()
+			n += 1 + l + sovGateway(uint64(l))
+		}
+	}
+	if m.SeriesCounted != 0 {
+		n += 1 + sovGateway(uint64(m.SeriesCounted))
+	}
+	l = len(m.BlockId)
+	if l > 0 {
+		n += 1 + l + sovGateway(uint64(l))
+	}
+	l = m.SeriesCountsStats.Size()
+	n += 1 + l + sovGateway(uint64(l))
+	return n
+}
+
 func sovGateway(x uint64) (n int) {
 	return (math_bits.Len64(x|1) + 6) / 7
 }
@@ -1154,7 +1587,6 @@ func (this *SeriesCountsRequest) String() string {
 	s := strings.Join([]string{`&SeriesCountsRequest{`,
 		`CountQuery:` + strings.Replace(strings.Replace(fmt.Sprintf("%v", this.CountQuery), "CountQuery", "cardinalitypb.CountQuery", 1), `&`, ``, 1) + `,`,
 		`BlockIds:` + fmt.Sprintf("%v", this.BlockIds) + `,`,
-		`PerBlock:` + fmt.Sprintf("%v", this.PerBlock) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -1187,6 +1619,36 @@ func (this *SeriesCountsStats) String() string {
 		`IndexBytes:` + fmt.Sprintf("%v", this.IndexBytes) + `,`,
 		`PostingsOffsetsTableBytes:` + fmt.Sprintf("%v", this.PostingsOffsetsTableBytes) + `,`,
 		`BlocksFromOffsetsTable:` + fmt.Sprintf("%v", this.BlocksFromOffsetsTable) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *BlockSeriesCountsRequest) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&BlockSeriesCountsRequest{`,
+		`BlockIds:` + fmt.Sprintf("%v", this.BlockIds) + `,`,
+		`GroupBy:` + fmt.Sprintf("%v", this.GroupBy) + `,`,
+		`MaxGroups:` + fmt.Sprintf("%v", this.MaxGroups) + `,`,
+		`}`,
+	}, "")
+	return s
+}
+func (this *BlockSeriesCountsResponse) String() string {
+	if this == nil {
+		return "nil"
+	}
+	repeatedStringForGroups := "[]*SeriesCountGroup{"
+	for _, f := range this.Groups {
+		repeatedStringForGroups += strings.Replace(fmt.Sprintf("%v", f), "SeriesCountGroup", "cardinalitypb.SeriesCountGroup", 1) + ","
+	}
+	repeatedStringForGroups += "}"
+	s := strings.Join([]string{`&BlockSeriesCountsResponse{`,
+		`Groups:` + repeatedStringForGroups + `,`,
+		`SeriesCounted:` + fmt.Sprintf("%v", this.SeriesCounted) + `,`,
+		`BlockId:` + fmt.Sprintf("%v", this.BlockId) + `,`,
+		`SeriesCountsStats:` + strings.Replace(strings.Replace(this.SeriesCountsStats.String(), "SeriesCountsStats", "SeriesCountsStats", 1), `&`, ``, 1) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -1293,26 +1755,6 @@ func (m *SeriesCountsRequest) Unmarshal(dAtA []byte) error {
 			}
 			m.BlockIds = append(m.BlockIds, string(dAtA[iNdEx:postIndex]))
 			iNdEx = postIndex
-		case 3:
-			if wireType != 0 {
-				return fmt.Errorf("proto: wrong wireType = %d for field PerBlock", wireType)
-			}
-			var v int
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowGateway
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				v |= int(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-			m.PerBlock = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGateway(dAtA[iNdEx:])
@@ -1626,6 +2068,307 @@ func (m *SeriesCountsStats) Unmarshal(dAtA []byte) error {
 					break
 				}
 			}
+		default:
+			iNdEx = preIndex
+			skippy, err := skipGateway(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthGateway
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *BlockSeriesCountsRequest) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowGateway
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: BlockSeriesCountsRequest: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: BlockSeriesCountsRequest: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field BlockIds", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGateway
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGateway
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGateway
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.BlockIds = append(m.BlockIds, string(dAtA[iNdEx:postIndex]))
+			iNdEx = postIndex
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field GroupBy", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGateway
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGateway
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGateway
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.GroupBy = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 3:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field MaxGroups", wireType)
+			}
+			m.MaxGroups = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGateway
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.MaxGroups |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		default:
+			iNdEx = preIndex
+			skippy, err := skipGateway(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthGateway
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *BlockSeriesCountsResponse) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowGateway
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: BlockSeriesCountsResponse: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: BlockSeriesCountsResponse: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Groups", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGateway
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGateway
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGateway
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Groups = append(m.Groups, &cardinalitypb.SeriesCountGroup{})
+			if err := m.Groups[len(m.Groups)-1].Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SeriesCounted", wireType)
+			}
+			m.SeriesCounted = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGateway
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.SeriesCounted |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field BlockId", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGateway
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGateway
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGateway
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.BlockId = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SeriesCountsStats", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGateway
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGateway
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGateway
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if err := m.SeriesCountsStats.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGateway(dAtA[iNdEx:])

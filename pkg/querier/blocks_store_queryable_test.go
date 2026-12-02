@@ -3321,6 +3321,8 @@ type storeGatewayClientMock struct {
 	// mockedSeriesCountsStream, when set, answers SeriesCounts with these
 	// messages, then err.
 	mockedSeriesCountsStream func(*storegatewaypb.SeriesCountsRequest) ([]*storegatewaypb.SeriesCountsResponse, error)
+	// mockedBlockSeriesCounts, when set, answers BlockSeriesCounts with these messages.
+	mockedBlockSeriesCounts func(*storegatewaypb.BlockSeriesCountsRequest) ([]*storegatewaypb.BlockSeriesCountsResponse, error)
 	// seriesCountsRecvs, when set, counts the messages read from the
 	// SeriesCounts streams this mock opened.
 	seriesCountsRecvs         *atomic.Int32
@@ -3372,6 +3374,32 @@ func (m *storeGatewayClientMock) SeriesCounts(_ context.Context, req *storegatew
 		return nil, err
 	}
 	return &seriesCountsClientMock{resps: []*storegatewaypb.SeriesCountsResponse{resp}, recvs: m.seriesCountsRecvs}, nil
+}
+
+// BlockSeriesCounts streams mockedBlockSeriesCounts' messages, then EOF.
+func (m *storeGatewayClientMock) BlockSeriesCounts(_ context.Context, req *storegatewaypb.BlockSeriesCountsRequest, _ ...grpc.CallOption) (storegatewaypb.StoreGateway_BlockSeriesCountsClient, error) {
+	if m.mockedBlockSeriesCounts == nil {
+		return nil, status.Errorf(codes.Unimplemented, "method BlockSeriesCounts not implemented")
+	}
+	resps, err := m.mockedBlockSeriesCounts(req)
+	if err != nil {
+		return nil, err
+	}
+	return &blockSeriesCountsClientMock{resps: resps}, nil
+}
+
+type blockSeriesCountsClientMock struct {
+	grpc.ClientStream
+	resps []*storegatewaypb.BlockSeriesCountsResponse
+}
+
+func (m *blockSeriesCountsClientMock) Recv() (*storegatewaypb.BlockSeriesCountsResponse, error) {
+	if len(m.resps) == 0 {
+		return nil, io.EOF
+	}
+	r := m.resps[0]
+	m.resps = m.resps[1:]
+	return r, nil
 }
 
 type seriesCountsClientMock struct {
@@ -3504,6 +3532,10 @@ func (m *cancelerStoreGatewayClientMock) SearchLabelNames(context.Context, *stor
 
 func (m *cancelerStoreGatewayClientMock) SeriesCounts(context.Context, *storegatewaypb.SeriesCountsRequest, ...grpc.CallOption) (storegatewaypb.StoreGateway_SeriesCountsClient, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SeriesCounts not implemented")
+}
+
+func (m *cancelerStoreGatewayClientMock) BlockSeriesCounts(context.Context, *storegatewaypb.BlockSeriesCountsRequest, ...grpc.CallOption) (storegatewaypb.StoreGateway_BlockSeriesCountsClient, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method BlockSeriesCounts not implemented")
 }
 
 func (m *cancelerStoreGatewayClientMock) SearchLabelValues(context.Context, *storepb.SearchLabelValuesRequest, ...grpc.CallOption) (storegatewaypb.StoreGateway_SearchLabelValuesClient, error) {

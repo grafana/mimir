@@ -120,3 +120,29 @@ func TestSeriesCountsStats_Add(t *testing.T) {
 	s.Add(SeriesCountsStats{PostingsFetchedBytes: 10, SeriesFetchedBytes: 20, IndexBytes: 30, PostingsOffsetsTableBytes: 40, BlocksFromOffsetsTable: 50})
 	assert.Equal(t, SeriesCountsStats{PostingsFetchedBytes: 11, SeriesFetchedBytes: 22, IndexBytes: 33, PostingsOffsetsTableBytes: 44, BlocksFromOffsetsTable: 55}, s)
 }
+
+// Every message of a block carries its block_id, a block without groups still sends one, and the totals go on the
+// first message only.
+func TestSendBlockSeriesCounts(t *testing.T) {
+	g := func(v string) *cardinalitypb.SeriesCountGroup {
+		return &cardinalitypb.SeriesCountGroup{Value: v, Count: 1}
+	}
+	var sent []*BlockSeriesCountsResponse
+	err := sendBlockSeriesCounts(func(m *BlockSeriesCountsResponse) error {
+		sent = append(sent, m)
+		return nil
+	}, []*BlockSeriesCountsResponse{
+		{BlockId: "b1", Groups: []*cardinalitypb.SeriesCountGroup{g("a"), g("b"), g("c")}, SeriesCounted: 3, SeriesCountsStats: SeriesCountsStats{BlocksFromOffsetsTable: 2}},
+		{BlockId: "b2"},
+	}, 2, 1<<20)
+	require.NoError(t, err)
+	require.Len(t, sent, 3)
+	assert.Equal(t, []string{"b1", "b1", "b2"}, []string{sent[0].BlockId, sent[1].BlockId, sent[2].BlockId})
+	assert.Len(t, sent[0].Groups, 2)
+	assert.Len(t, sent[1].Groups, 1)
+	assert.Empty(t, sent[2].Groups)
+	assert.Equal(t, int64(3), sent[0].SeriesCounted)
+	assert.Equal(t, int64(2), sent[0].BlocksFromOffsetsTable)
+	assert.Zero(t, sent[1].SeriesCounted)
+	assert.Zero(t, sent[2].BlocksFromOffsetsTable)
+}

@@ -125,6 +125,10 @@ func (m *mockStoreGatewayServer) SeriesCounts(*storegatewaypb.SeriesCountsReques
 	return status.Error(codes.Unimplemented, "not implemented")
 }
 
+func (m *mockStoreGatewayServer) BlockSeriesCounts(*storegatewaypb.BlockSeriesCountsRequest, storegatewaypb.StoreGateway_BlockSeriesCountsServer) error {
+	return status.Error(codes.Unimplemented, "not implemented")
+}
+
 func (m *mockStoreGatewayServer) SearchLabelNames(_ *storepb.SearchLabelNamesRequest, _ storegatewaypb.StoreGateway_SearchLabelNamesServer) error {
 	return status.Errorf(codes.Unimplemented, "method SearchLabelNames not implemented")
 }

@@ -41,11 +41,21 @@ service StoreGateway {
   // grouped by one label. A block inside the window with no matchers or hashes is counted from
   // its postings offsets table alone when that table is cheaper than reading its series entries; otherwise it reads
   // postings and series entries. The groups are streamed in value
-  // order, in batches; the first message carries every other field, and a response always has one. With no matchers,
-  // or with per_block, a request over max_groups is refused with ResourceExhausted before any postings offsets table
-  // is walked when one block (inside the window, unless per_block) holds more distinct values of group_by, from the
-  // index-header's samples; and after counting when the groups are more. Experimental.
+  // order, in batches; the first message carries every other field, and a response has at least one message. With
+  // no matchers, a request over max_groups is refused with ResourceExhausted before any postings offsets table is
+  // walked when one block inside the window holds more distinct values of group_by, from the index-header's samples;
+  // and after counting when the groups are more. Experimental.
   rpc SeriesCounts(SeriesCountsRequest) returns (stream SeriesCountsResponse);
+
+  // BlockSeriesCounts counts the series of each value of group_by in each given block on its own, from the label's
+  // postings offsets table alone, whatever the block's time range. No postings and no series entries are read. A
+  // request is refused with ResourceExhausted before a block's offsets are read when the block holds more than
+  // max_groups distinct values from the index-header's samples, and after reading when it holds more. Each message
+  // carries the groups of one block, in value order; a block whose groups do not fit in one message is sent as
+  // several messages with the same block_id, and a block without groups as one message. The first message also
+  // carries series_counted and stats; its block_id is empty when this store-gateway holds none of the blocks.
+  // Experimental.
+  rpc BlockSeriesCounts(BlockSeriesCountsRequest) returns (stream BlockSeriesCountsResponse);
 
   // When adding more read-path methods here, please update store_gateway_read_path_routes_regex in operations/mimir-mixin/config.libsonnet as well as needed.
 }
@@ -59,10 +69,6 @@ message SeriesCountsRequest {
   ];
   // Blocks to count, as ULID strings. Blocks this store-gateway does not hold are left out of the response's block_ids.
   repeated string block_ids = 2;
-  // If set, every block is counted on its own from the group-by label's postings offsets table alone, whatever the
-  // window, and each group carries its block_id. No postings and no series entries are read. Not allowed with
-  // matchers or hashes; max_groups then applies to each block.
-  bool per_block = 3;
 }
 
 message SeriesCountsResponse {
@@ -90,4 +96,27 @@ message SeriesCountsStats {
   int64 postings_offsets_table_bytes = 4;
   // Blocks counted from the postings offsets table alone, reading no postings and no series entries.
   int64 blocks_from_offsets_table = 5;
+}
+
+message BlockSeriesCountsRequest {
+  // Blocks to count, as ULID strings. Blocks this store-gateway does not hold are left out of the response.
+  repeated string block_ids = 1;
+  // Label to group by. Empty means __name__.
+  string group_by = 2;
+  // The most distinct values of group_by one block may hold. 0 means no limit.
+  int64 max_groups = 3;
+}
+
+message BlockSeriesCountsResponse {
+  // Groups of the block block_id.
+  repeated cardinalitypb.SeriesCountGroup groups = 1;
+  // The series of every counted block, on the first message.
+  int64 series_counted = 2;
+  // The block the groups are of, as a ULID string.
+  string block_id = 3;
+  // What the request read, on the first message.
+  SeriesCountsStats stats = 4 [
+    (gogoproto.embed) = true,
+    (gogoproto.nullable) = false
+  ];
 }

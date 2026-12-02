@@ -18,8 +18,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/grafana/mimir/pkg/cardinality"
 	"github.com/grafana/mimir/pkg/cardinality/cardinalitypb"
@@ -27,6 +25,7 @@ import (
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 	"github.com/grafana/mimir/pkg/storage/tsdb/bucketindex"
 	"github.com/grafana/mimir/pkg/storegateway/storegatewaypb"
+	"github.com/grafana/mimir/pkg/util/limiter"
 )
 
 // boundsOf plans blocks, folds each counted block's counts and finishes the ranges.
@@ -246,19 +245,22 @@ func (m *headMock) LabelValuesCardinality(_ context.Context, names []model.Label
 
 func (m *headMock) IngestStorageEnabled() bool { return m.ingestStorage }
 
-// perBlockGateway answers a per-block count from fixed counts per block.
-func perBlockGateway(addr string, counts map[ulid.ULID]map[string]int64, got **storegatewaypb.SeriesCountsRequest) *storeGatewayClientMock {
-	return &storeGatewayClientMock{remoteAddr: addr, mockedSeriesCounts: func(req *storegatewaypb.SeriesCountsRequest) (*storegatewaypb.SeriesCountsResponse, error) {
+// perBlockGateway answers a BlockSeriesCounts request from fixed counts per block, one message per block.
+func perBlockGateway(addr string, counts map[ulid.ULID]map[string]int64, got **storegatewaypb.BlockSeriesCountsRequest) *storeGatewayClientMock {
+	return &storeGatewayClientMock{remoteAddr: addr, mockedBlockSeriesCounts: func(req *storegatewaypb.BlockSeriesCountsRequest) ([]*storegatewaypb.BlockSeriesCountsResponse, error) {
 		if got != nil {
 			*got = req
 		}
-		resp := &storegatewaypb.SeriesCountsResponse{BlockIds: req.BlockIds, BlocksFromOffsetsTable: int64(len(req.BlockIds))}
+		var resps []*storegatewaypb.BlockSeriesCountsResponse
 		for _, id := range req.BlockIds {
+			resp := &storegatewaypb.BlockSeriesCountsResponse{BlockId: id}
 			for v, n := range counts[ulid.MustParse(id)] {
-				resp.Groups = append(resp.Groups, &cardinalitypb.SeriesCountGroup{Value: v, Count: n, BlockId: id})
+				resp.Groups = append(resp.Groups, &cardinalitypb.SeriesCountGroup{Value: v, Count: n})
 			}
+			resps = append(resps, resp)
 		}
-		return resp, nil
+		resps[0].BlocksFromOffsetsTable = int64(len(req.BlockIds))
+		return resps, nil
 	}}
 }
 
@@ -270,8 +272,8 @@ func TestCardinalityEstimateHandler_Bounds(t *testing.T) {
 	blocks := bucketindex.Blocks{s1, s2, o1}
 	counts := map[ulid.ULID]map[string]int64{s1.ID: {"up": 3, "rare": 1}, s2.ID: {"up": 2}, o1.ID: {"up": 1}}
 
-	serve := func(t *testing.T, ing estimateIngesters, minT, maxT int64, query string) (*http.Response, boundsResponse, *storegatewaypb.SeriesCountsRequest) {
-		var got *storegatewaypb.SeriesCountsRequest
+	serve := func(t *testing.T, ing estimateIngesters, minT, maxT int64, query string) (*http.Response, boundsResponse, *storegatewaypb.BlockSeriesCountsRequest) {
+		var got *storegatewaypb.BlockSeriesCountsRequest
 		finder := &blocksFinderMock{}
 		finder.On("GetBlocks", mock.Anything, "user-1", mock.Anything, mock.Anything).Return(blocks, &bucketindex.Metadata{}, nil)
 		q := &BlocksStoreQueryable{compartments: []blocksStoreCompartment{{finder: finder, stores: &blocksStoreSetMock{mockedResponses: []interface{}{
@@ -292,8 +294,7 @@ func TestCardinalityEstimateHandler_Bounds(t *testing.T) {
 		rec, out, got := serve(t, nil, 50*hour, 60*hour, "")
 		require.Equal(t, http.StatusOK, rec.StatusCode)
 		require.NotNil(t, got)
-		assert.True(t, got.PerBlock)
-		assert.Empty(t, got.Matchers)
+		assert.ElementsMatch(t, []string{s1.ID.String(), s2.ID.String(), o1.ID.String()}, got.BlockIds)
 		require.Len(t, out.Ranges, 1)
 		r := out.Ranges[0]
 		assert.Equal(t, 48*hour, r.Start)
@@ -349,7 +350,7 @@ func TestCardinalityEstimateHandler_Bounds(t *testing.T) {
 	t.Run("a store-gateway refusal is 422", func(t *testing.T) {
 		finder := &blocksFinderMock{}
 		finder.On("GetBlocks", mock.Anything, "user-1", mock.Anything, mock.Anything).Return(blocks, &bucketindex.Metadata{}, nil)
-		refusing := &storeGatewayClientMock{remoteAddr: "1.1.1.1", mockedSeriesCounts: func(*storegatewaypb.SeriesCountsRequest) (*storegatewaypb.SeriesCountsResponse, error) {
+		refusing := &storeGatewayClientMock{remoteAddr: "1.1.1.1", mockedBlockSeriesCounts: func(*storegatewaypb.BlockSeriesCountsRequest) ([]*storegatewaypb.BlockSeriesCountsResponse, error) {
 			return nil, cardinality.MaxGroupsRefusal("block x holds", 11, "__name__", 10)
 		}}
 		q := &BlocksStoreQueryable{compartments: []blocksStoreCompartment{{finder: finder, stores: &blocksStoreSetMock{mockedResponses: []interface{}{
@@ -364,8 +365,9 @@ func TestCardinalityEstimateHandler_Bounds(t *testing.T) {
 	t.Run("an older store-gateway is refused, not answered with exact counts", func(t *testing.T) {
 		finder := &blocksFinderMock{}
 		finder.On("GetBlocks", mock.Anything, "user-1", mock.Anything, mock.Anything).Return(blocks, &bucketindex.Metadata{}, nil)
+		// It does not know BlockSeriesCounts.
 		older := &storeGatewayClientMock{remoteAddr: "1.1.1.1", mockedSeriesCounts: func(*storegatewaypb.SeriesCountsRequest) (*storegatewaypb.SeriesCountsResponse, error) {
-			return nil, status.Error(codes.Unimplemented, "unknown method")
+			return &storegatewaypb.SeriesCountsResponse{}, nil
 		}}
 		q := &BlocksStoreQueryable{compartments: []blocksStoreCompartment{{finder: finder, stores: &blocksStoreSetMock{mockedResponses: []interface{}{
 			map[BlocksStoreClient][][]ulid.ULID{older: {{s1.ID, s2.ID, o1.ID}}},
@@ -385,4 +387,61 @@ func httpRecord(t *testing.T, h http.Handler, query string) *http.Response {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, r)
 	return rec.Result()
+}
+
+func TestReceiveBlockSeriesCounts(t *testing.T) {
+	b1, b2, b3 := ulid.MustNew(1, nil), ulid.MustNew(2, nil), ulid.MustNew(3, nil)
+	asked := map[ulid.ULID]bool{b1: true, b2: true}
+	group := func(v string, n int64) *cardinalitypb.SeriesCountGroup {
+		return &cardinalitypb.SeriesCountGroup{Value: v, Count: n}
+	}
+	receive := func(tracker *limiter.MemoryConsumptionTracker, resps ...*storegatewaypb.BlockSeriesCountsResponse) (blockSeriesCounts, func(), error) {
+		return receiveBlockSeriesCounts("1.1.1.1", &blockSeriesCountsClientMock{resps: resps}, asked, tracker)
+	}
+
+	t.Run("a block split across messages is one block, a block without groups is counted", func(t *testing.T) {
+		tracker := limiter.NewMemoryConsumptionTracker(context.Background(), 0, nil, "test")
+		got, release, err := receive(tracker,
+			&storegatewaypb.BlockSeriesCountsResponse{BlockId: b1.String(), Groups: []*cardinalitypb.SeriesCountGroup{group("a", 1)}, SeriesCounted: 6, SeriesCountsStats: storegatewaypb.SeriesCountsStats{BlocksFromOffsetsTable: 2, PostingsOffsetsTableBytes: 9}},
+			&storegatewaypb.BlockSeriesCountsResponse{BlockId: b1.String(), Groups: []*cardinalitypb.SeriesCountGroup{group("b", 2)}},
+			&storegatewaypb.BlockSeriesCountsResponse{BlockId: b2.String()},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, map[ulid.ULID]map[string]int64{b1: {"a": 1, "b": 2}, b2: {}}, got.perBlock)
+		assert.Equal(t, int64(6), got.seriesCounted)
+		assert.Equal(t, storegatewaypb.SeriesCountsStats{BlocksFromOffsetsTable: 2, PostingsOffsetsTableBytes: 9}, got.stats)
+		assert.Equal(t, uint64(2*estimateGroupBytes+2), tracker.CurrentEstimatedMemoryConsumptionBytes(), "the groups stay charged until released")
+		release()
+		assert.Zero(t, tracker.CurrentEstimatedMemoryConsumptionBytes())
+	})
+
+	t.Run("a store-gateway holding none of the blocks answers one empty message", func(t *testing.T) {
+		got, _, err := receive(nil, &storegatewaypb.BlockSeriesCountsResponse{})
+		require.NoError(t, err)
+		assert.Empty(t, got.perBlock)
+	})
+
+	t.Run("fails", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			resps []*storegatewaypb.BlockSeriesCountsResponse
+			want  string
+		}{
+			"on groups without a block":        {resps: []*storegatewaypb.BlockSeriesCountsResponse{{Groups: []*cardinalitypb.SeriesCountGroup{group("a", 1)}}}, want: "groups of no block"},
+			"on a block not asked":             {resps: []*storegatewaypb.BlockSeriesCountsResponse{{BlockId: b3.String()}}, want: "which was not asked"},
+			"on a block ID that doesn't parse": {resps: []*storegatewaypb.BlockSeriesCountsResponse{{BlockId: "x"}}, want: "which was not asked"},
+			"on a stream without a message":    {want: "without a message"},
+		} {
+			t.Run(name, func(t *testing.T) {
+				tracker := limiter.NewMemoryConsumptionTracker(context.Background(), 0, nil, "test")
+				var resps []*storegatewaypb.BlockSeriesCountsResponse
+				if tc.resps != nil {
+					// A good block first, so the failure gives back what was charged.
+					resps = append([]*storegatewaypb.BlockSeriesCountsResponse{{BlockId: b1.String(), Groups: []*cardinalitypb.SeriesCountGroup{group("a", 1)}}}, tc.resps...)
+				}
+				_, _, err := receive(tracker, resps...)
+				require.ErrorContains(t, err, tc.want)
+				assert.Zero(t, tracker.CurrentEstimatedMemoryConsumptionBytes(), "nothing stays charged")
+			})
+		}
+	})
 }

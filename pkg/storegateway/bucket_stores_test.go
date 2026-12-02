@@ -775,6 +775,22 @@ func TestBucketStores_SeriesCounts(t *testing.T) {
 	require.Equal(t, codes.FailedPrecondition, status.Code(err), err)
 	assert.Contains(t, err.Error(), "cardinality estimate is disabled for the tenant: user-4")
 	assert.Empty(t, srv.sent, "a tenant that has not enabled the estimate is refused before anything is counted")
+
+	bsrv := &blockSeriesCountsServerMock{ctx: userCtx("user-2")}
+	require.NoError(t, stores.BlockSeriesCounts(&storegatewaypb.BlockSeriesCountsRequest{BlockIds: blockIDs("user-2")}, bsrv))
+	require.Len(t, bsrv.sent, len(blockIDs("user-2")))
+	assert.Equal(t, blockIDs("user-2")[0], bsrv.sent[0].BlockId)
+	assert.Equal(t, int64(1), bsrv.sent[0].SeriesCounted)
+
+	bsrv = &blockSeriesCountsServerMock{ctx: userCtx("user-3")}
+	require.NoError(t, stores.BlockSeriesCounts(&storegatewaypb.BlockSeriesCountsRequest{BlockIds: blockIDs("user-2")}, bsrv))
+	require.Len(t, bsrv.sent, 1, "a tenant with no store gets one empty response")
+	assert.Empty(t, bsrv.sent[0].BlockId)
+
+	bsrv = &blockSeriesCountsServerMock{ctx: userCtx("user-4")}
+	err = stores.BlockSeriesCounts(&storegatewaypb.BlockSeriesCountsRequest{BlockIds: blockIDs("user-2")}, bsrv)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), err)
+	assert.Empty(t, bsrv.sent)
 }
 
 func querySeries(t *testing.T, stores *BucketStores, userID, metricName string, minT, maxT int64) ([]*storeTestSeries, annotations.Annotations, error) {

@@ -466,6 +466,30 @@ func (u *BucketStores) SeriesCounts(req *storegatewaypb.SeriesCountsRequest, srv
 	return storegatewaypb.SendSeriesCountsResponse(srv, resp)
 }
 
+// BlockSeriesCounts implements the storegatewaypb.StoreGatewayServer interface.
+func (u *BucketStores) BlockSeriesCounts(req *storegatewaypb.BlockSeriesCountsRequest, srv storegatewaypb.StoreGateway_BlockSeriesCountsServer) error {
+	spanLog, ctx := spanlogger.New(srv.Context(), u.logger, tracer, "BucketStores.BlockSeriesCounts")
+	defer spanLog.Finish()
+
+	userID := getUserIDFromGRPCContext(ctx)
+	if userID == "" {
+		return fmt.Errorf("no userID")
+	}
+	// The querier also checks this, but the count runs here, whoever calls.
+	if !u.limits.CardinalityEstimateEnabled(userID) {
+		return status.Error(codes.FailedPrecondition, cardinality.DisabledError(userID))
+	}
+
+	resps := []*storegatewaypb.BlockSeriesCountsResponse{{}}
+	if store := u.getStore(userID); store != nil {
+		var err error
+		if resps, err = store.countBlockSeries(ctx, req); err != nil {
+			return err
+		}
+	}
+	return storegatewaypb.SendBlockSeriesCountsResponses(srv, resps)
+}
+
 // SearchLabelNames implements the storegatewaypb.StoreGatewayServer interface.
 func (u *BucketStores) SearchLabelNames(req *storepb.SearchLabelNamesRequest, srv storegatewaypb.StoreGateway_SearchLabelNamesServer) error {
 	spanLog, ctx := spanlogger.New(srv.Context(), u.logger, tracer, "BucketStores.SearchLabelNames")

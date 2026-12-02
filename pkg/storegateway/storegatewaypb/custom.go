@@ -92,6 +92,52 @@ func (c *customSeriesCountsClient) Recv() (*SeriesCountsResponse, error) {
 	return res, globalerror.WrapGRPCErrorWithContextError(c.Context(), err)
 }
 
+// BlockSeriesCounts implements StoreGatewayClient.
+func (c *customStoreGatewayClient) BlockSeriesCounts(ctx context.Context, in *BlockSeriesCountsRequest, opts ...grpc.CallOption) (StoreGateway_BlockSeriesCountsClient, error) {
+	client, err := c.wrapped.BlockSeriesCounts(ctx, in, opts...)
+	if err != nil {
+		return client, globalerror.WrapGRPCErrorWithContextError(ctx, err)
+	}
+	return &customBlockSeriesCountsClient{customClientStream: &customClientStream{client}, wrapped: client}, nil
+}
+
+// customBlockSeriesCountsClient translates raw gRPC status errors into context errors in Recv, like customSeriesClient.
+type customBlockSeriesCountsClient struct {
+	*customClientStream
+
+	wrapped StoreGateway_BlockSeriesCountsClient
+}
+
+func (c *customBlockSeriesCountsClient) Recv() (*BlockSeriesCountsResponse, error) {
+	res, err := c.wrapped.Recv()
+	return res, globalerror.WrapGRPCErrorWithContextError(c.Context(), err)
+}
+
+// SetGroups replaces the response's groups, for cardinalitypb's streaming helpers.
+func (m *BlockSeriesCountsResponse) SetGroups(groups []*cardinalitypb.SeriesCountGroup) {
+	m.Groups = groups
+}
+
+// SendBlockSeriesCountsResponses streams one response per block on s, each in batches that all carry its block_id.
+// The first response's series_counted and stats go on the first message only. responses must not be empty.
+func SendBlockSeriesCountsResponses(s StoreGateway_BlockSeriesCountsServer, responses []*BlockSeriesCountsResponse) error {
+	return sendBlockSeriesCounts(s.Send, responses, cardinalitypb.MessageGroups, cardinalitypb.MessageBytes)
+}
+
+func sendBlockSeriesCounts(send func(*BlockSeriesCountsResponse) error, responses []*BlockSeriesCountsResponse, maxGroups, maxBytes int) error {
+	for _, resp := range responses {
+		id := resp.BlockId
+		err := cardinalitypb.SendGroups(func(msg *BlockSeriesCountsResponse) error {
+			msg.BlockId = id
+			return send(msg)
+		}, resp, maxGroups, maxBytes)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Add adds o to s.
 func (s *SeriesCountsStats) Add(o SeriesCountsStats) {
 	s.PostingsFetchedBytes += o.PostingsFetchedBytes
