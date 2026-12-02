@@ -89,6 +89,9 @@ type nhcbToClassicConverter struct {
 	// series in the added series, for the series being converted.
 	bucketIdx map[float64]int
 	buf       []float64
+	// h and fh are reused to avoid allocating a histogram per NHCB sample.
+	h  histogram.Histogram
+	fh histogram.FloatHistogram
 }
 
 // convert moves the valid NHCB samples of ts into classic histogram series,
@@ -128,9 +131,11 @@ func (c *nhcbToClassicConverter) convert(ts *mimirpb.PreallocTimeseries, added [
 
 		var nhcb any
 		if h.IsFloatHistogram() {
-			nhcb = mimirpb.FromFloatHistogramProtoToFloatHistogram(&h)
+			mimirpb.FromFloatHistogramProtoToFloatHistogramInto(&h, &c.fh)
+			nhcb = &c.fh
 		} else {
-			nhcb = mimirpb.FromHistogramProtoToHistogram(&h)
+			mimirpb.FromHistogramProtoToHistogramInto(&h, &c.h)
+			nhcb = &c.h
 		}
 		buckets, count, sum, err := histogram.ClassicBucketCounts(nhcb, c.buf)
 		if err != nil {
