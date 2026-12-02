@@ -61,6 +61,23 @@ type memoryProtectionQuery struct {
 	samples    int
 }
 
+// TestQueryFrontendMemoryProtection checks admission and recovery under pressure
+// from retained query results. Each case uses the production frontend pipeline,
+// MQE, and heap sampler in an isolated process with synthetic data and an in-process
+// protobuf transport.
+//
+// Each query shape is tested in 3 stages:
+//  1. Admit the selected query and 2 heavy range queries while the sampled heap is
+//     below the threshold. Wait until all 3 are admitted before starting execution.
+//  2. Hold their completed results in memory before sending responses, keeping all
+//     3 HTTP requests in flight. Once the heap sampler detects pressure, send the
+//     selected query and vector(1) from each of 2 tenants: 4 new requests. Require
+//     HTTP 429 before pipeline entry with limiting enabled, or HTTP 200 when disabled.
+//  3. Release the original responses and check their results. After garbage collection
+//     and a sample below the threshold, require a new vector(1) request to succeed.
+//
+// This models memory retained after computation. It does not test memory growth
+// during computation or establish a safe production threshold.
 func TestQueryFrontendMemoryProtection(t *testing.T) {
 	branches := make([]string, 64)
 	for i := range branches {
