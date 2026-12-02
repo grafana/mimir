@@ -103,8 +103,11 @@ echo "writing manifest.tsv"
 "${DIR}/scripts/manifest.sh" >"${BUILD}/manifest.tsv"
 
 echo "writing src.tar"
-git ls-files -co --exclude-standard | grep -v -e '^vendor/' -e '^antithesis/unit-tests/.build/' |
-    while read -r f; do [ -f "${f}" ] && printf '%s\n' "${f}"; done >"${BUILD}/src.files"
+# Of vendor/, tests read only Prometheus's sources, such as its API and PromQL test files.
+{
+    git ls-files -co --exclude-standard | grep -v -e '^vendor/' -e '^antithesis/unit-tests/.build/'
+    git ls-files 'vendor/github.com/prometheus/prometheus/*'
+} | while read -r f; do [ -f "${f}" ] && printf '%s\n' "${f}"; done >"${BUILD}/src.files"
 COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf "${BUILD}/src.tar" -T "${BUILD}/src.files"
 
 echo "done: $(find "${BUILD}/bin" -name '*.test.zst' | wc -l | tr -d ' ') binaries, $(du -sh "${BUILD}/bin" | cut -f1) compressed"

@@ -6,6 +6,7 @@ Compute budget for this task: 300 compute hours.
 
 | Run | Shard | Compute hours | Result |
 | --- | ----- | ------------- | ------ |
+| `3a8456a5f70ba929d918eb2add909c66-67-43` | write | 12 | in progress |
 
 ## Harness and tooling issues
 
