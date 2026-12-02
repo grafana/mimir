@@ -31,7 +31,6 @@ import (
 	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 	"github.com/grafana/mimir/pkg/storage/tsdb/bucketcache"
-	"github.com/grafana/mimir/pkg/util/filepool"
 )
 
 const (
@@ -99,61 +98,105 @@ func WriteBinary(ctx context.Context, bkt objstore.BucketReader, id ulid.ULID, b
 	// This also will control the size of the file writer buffer.
 	buf := make([]byte, 32*1024)
 
-	return writeIndexHeaderFile(ctx, blockDir, version, indexVersion, ir.toc.LabelIndicesTable, buf, ir.CopySymbols, copyPostingsOffsets)
+	return writeIndexHeaderFile(ctx, blockDir, version, indexVersion, ir.toc.LabelIndicesTable, buf, ir.openSymbols, copyPostingsOffsets)
 }
 
-// sectionCopyFunc copies a section of an index-header (Symbols or Postings Offsets) into w,
+// sectionCopyFunc copies a section of an index-header into w,
 // from whatever underlying source (bucket or file on disk) the caller has bound it to.
 type sectionCopyFunc func(w io.Writer, buf []byte) error
 
-var errLocalHeaderInvalid = errors.New("invalid local index-header")
+// sectionSourceFunc opens a section stream of known exact length.
+type sectionSourceFunc func() (io.ReadCloser, int64, error)
+
+var (
+	errLocalHeaderInvalid = errors.New("invalid local index-header")
+	errShortCopySource    = errors.New("short copy source")
+)
+
+// exactReader reads exactly remaining bytes from src while checking ctx.Err() between reads.
+// Early EOF from src wraps both errShortCopySource and io.ErrUnexpectedEOF.
+type exactReader struct {
+	ctx       context.Context
+	src       io.Reader
+	remaining int64
+}
+
+const maxConsecutiveEmptyReads = 100
+
+func (r *exactReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+	for range maxConsecutiveEmptyReads {
+		if err := r.ctx.Err(); err != nil {
+			return 0, err
+		}
+		n, err := r.src.Read(p)
+		if n > 0 {
+			r.remaining -= int64(n)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if r.remaining == 0 {
+					return n, io.EOF
+				}
+				return n, fmt.Errorf("%w: %w", errShortCopySource, io.ErrUnexpectedEOF)
+			}
+			return n, err
+		}
+		if n > 0 {
+			return n, nil
+		}
+	}
+	return 0, io.ErrNoProgress
+}
 
 // copyExactContext copies exactly n bytes from src to dst using buf, checking ctx.Err()
-// between chunks. Source read failures (including early EOF) are returned as readErr;
-// destination write failures are returned as writeErr.
-func copyExactContext(ctx context.Context, dst io.Writer, src io.Reader, n int64, buf []byte) (readErr, writeErr error) {
+// between chunks. Early EOF from src wraps both errShortCopySource and io.ErrUnexpectedEOF.
+func copyExactContext(ctx context.Context, dst io.Writer, src io.Reader, n int64, buf []byte) error {
 	if n < 0 {
-		return streamencoding.ErrInvalidSize, nil
+		return streamencoding.ErrInvalidSize
 	}
-	remaining := n
-	for remaining > 0 {
-		if err := ctx.Err(); err != nil {
-			return err, nil
-		}
-		chunk := buf
-		if int64(len(chunk)) > remaining {
-			chunk = buf[:remaining]
-		}
-		nr, rerr := src.Read(chunk)
-		if nr > 0 {
-			nw, werr := dst.Write(chunk[:nr])
-			if werr != nil {
-				return nil, werr
-			}
-			if nw != nr {
-				return nil, io.ErrShortWrite
-			}
-			remaining -= int64(nr)
-		}
-		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
-				if remaining == 0 {
-					return nil, nil
-				}
-				return io.ErrUnexpectedEOF, nil
-			}
-			return rerr, nil
-		}
-		if nr == 0 {
-			return io.ErrNoProgress, nil
-		}
+	if n == 0 {
+		return ctx.Err()
 	}
-	return nil, nil
+	if len(buf) == 0 {
+		buf = nil
+	}
+	_, err := io.CopyBuffer(dst, &exactReader{ctx: ctx, src: src, remaining: n}, buf)
+	return err
+}
+
+func copyAndValidateSymbols(ctx context.Context, dst io.Writer, indexVersion int, buf []byte, openSymbols sectionSourceFunc) (err error) {
+	rc, length, err := openSymbols()
+	if err != nil {
+		return err
+	}
+	defer runutil.CloseWithErrCapture(&err, rc, "close symbol reader")
+
+	if indexVersion == index.FormatV4 {
+		// Validate symbols while streaming so corrupt symbols fail before downloading V1 postings offsets.
+		tee := io.TeeReader(&exactReader{ctx: ctx, src: rc, remaining: length}, dst)
+		if _, _, err := streamindex.ValidateV4Symbols(ctx, tee, length); err != nil {
+			return fmt.Errorf("validate V4 index-header symbols: %w", err)
+		}
+		return nil
+	}
+	if err := copyExactContext(ctx, dst, rc, length, buf); err != nil {
+		return fmt.Errorf("copy symbols: %w", err)
+	}
+	return nil
 }
 
 // writeIndexHeaderFile writes an index-header of the given version to a temp file in blockDir,
 // then atomically renames it into place.
-// copySymbols and copyPostingsOffsets supply the content of their respective sections;
+// openSymbols and copyPostingsOffsets supply the content of their respective sections;
 // For BinaryFormatV2, copyPostingsOffsets is nil because postings offsets will be read from the bucket.
 func writeIndexHeaderFile(
 	ctx context.Context,
@@ -162,7 +205,7 @@ func writeIndexHeaderFile(
 	indexVersion int,
 	postingsListEnd uint64,
 	buf []byte,
-	copySymbols sectionCopyFunc,
+	openSymbols sectionSourceFunc,
 	copyPostingsOffsets sectionCopyFunc,
 ) error {
 	filename := indexHeaderPath(blockDir, version)
@@ -180,17 +223,8 @@ func writeIndexHeaderFile(
 		if err := bw.AddIndexMeta(indexVersion, postingsListEnd); err != nil {
 			return errors.Wrap(err, "add index meta")
 		}
-		if err := copySymbols(bw.SymbolsWriter(), buf); err != nil {
+		if err := copyAndValidateSymbols(ctx, bw.SymbolsWriter(), indexVersion, buf, openSymbols); err != nil {
 			return err
-		}
-		if indexVersion == index.FormatV4 {
-			// Validate symbols on the private copy before downloading V1 postings offsets.
-			if err := bw.f.Flush(); err != nil {
-				return fmt.Errorf("flush: %w", err)
-			}
-			if err := validateV4SymbolsRange(ctx, f.Name(), bw.toc.Symbols, bw.f.Pos()); err != nil {
-				return fmt.Errorf("validate V4 index-header symbols: %w", err)
-			}
 		}
 		if copyPostingsOffsets != nil {
 			if err := copyPostingsOffsets(bw.PostingOffsetsWriter(), buf); err != nil {
@@ -207,14 +241,18 @@ func writeIndexHeaderFile(
 	})
 }
 
-// Validate and publish the same private copy that will be installed by rename. Concurrent
-// builders cannot overwrite each other's inputs or publish an unvalidated header.
 func publishIndexHeader(filename string, write func(*os.File) error) error {
-	f, err := os.CreateTemp(filepath.Dir(filename), filepath.Base(filename)+"-*.tmp")
+	tmpFilename := filename + ".tmp"
+	f, err := os.OpenFile(tmpFilename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpFilename)
+		}
+	}()
 
 	if err := func() (err error) {
 		defer runutil.CloseWithErrCapture(&err, f, "close index-header")
@@ -228,22 +266,11 @@ func publishIndexHeader(filename string, write func(*os.File) error) error {
 	}(); err != nil {
 		return err
 	}
-	if err := fileutil.Rename(f.Name(), filename); err != nil {
+	if err := fileutil.Rename(tmpFilename, filename); err != nil {
 		return fmt.Errorf("rename index header into place: %w", err)
 	}
+	renamed = true
 	return nil
-}
-
-var validationFilePoolMetrics = filepool.NewFilePoolMetrics(nil)
-
-func validateV4SymbolsRange(ctx context.Context, path string, symbolsStart, symbolsEnd uint64) (err error) {
-	if symbolsStart > math.MaxInt || symbolsEnd > math.MaxInt {
-		return streamencoding.ErrInvalidSize
-	}
-	factory := streamencoding.NewFilePoolDecbufFactory(path, 0, validationFilePoolMetrics)
-	defer runutil.CloseWithErrCapture(&err, factory, "close index-header validation reader")
-	_, _, err = streamindex.SparseValuesFromV4SymbolsTable(ctx, factory, int(symbolsStart), int(symbolsEnd), true)
-	return err
 }
 
 // buildRequiredIndexHeader builds an index-header of requiredVersion at localBlockDir.
@@ -324,18 +351,8 @@ func buildV2FromV1File(ctx context.Context, v1Path, blockDir string, l log.Logge
 
 	symbolsLen := int64(symbolsEnd - v1TOC.Symbols)
 	symbolsReader := io.NewSectionReader(v1File, int64(v1TOC.Symbols), symbolsLen)
-	copySymbols := func(w io.Writer, buf []byte) error {
-		readErr, writeErr := copyExactContext(ctx, w, symbolsReader, symbolsLen, buf)
-		if writeErr != nil {
-			return fmt.Errorf("copy symbols from v1 index-header: %w", writeErr)
-		}
-		if readErr != nil {
-			if ctx.Err() == nil && errors.Is(readErr, io.ErrUnexpectedEOF) {
-				return fmt.Errorf("%w: copy symbols from v1 index-header: %w", errLocalHeaderInvalid, readErr)
-			}
-			return fmt.Errorf("copy symbols from v1 index-header: %w", readErr)
-		}
-		return nil
+	openSymbols := func() (io.ReadCloser, int64, error) {
+		return io.NopCloser(symbolsReader), symbolsLen, nil
 	}
 
 	// Buffer for copying and encbuffers.
@@ -343,8 +360,8 @@ func buildV2FromV1File(ctx context.Context, v1Path, blockDir string, l log.Logge
 	buf := make([]byte, 32*1024)
 
 	// BinaryFormatV2 has no Postings Offsets section, so copyPostingsOffsets is nil.
-	if err := writeIndexHeaderFile(ctx, blockDir, BinaryFormatV2, v1TOC.IndexVersion, v1TOC.PostingsListEnd, buf, copySymbols, nil); err != nil {
-		if ctx.Err() == nil && streamindex.IsV4SymbolsFormatError(err) {
+	if err := writeIndexHeaderFile(ctx, blockDir, BinaryFormatV2, v1TOC.IndexVersion, v1TOC.PostingsListEnd, buf, openSymbols, nil); err != nil {
+		if ctx.Err() == nil && (errors.Is(err, errShortCopySource) || streamindex.IsV4SymbolsFormatError(err)) {
 			return fmt.Errorf("%w: %w", errLocalHeaderInvalid, err)
 		}
 		return err
@@ -443,26 +460,16 @@ func (r *chunkedIndexReader) readTOC() (*index.TOC, error) {
 	return toc, nil
 }
 
-func (r *chunkedIndexReader) CopySymbols(w io.Writer, buf []byte) (err error) {
+func (r *chunkedIndexReader) openSymbols() (io.ReadCloser, int64, error) {
 	if r.toc.Series < r.toc.Symbols || r.toc.Series > r.size || r.toc.Series-r.toc.Symbols > math.MaxInt64 {
-		return fmt.Errorf("invalid symbols section bounds: %w", streamencoding.ErrInvalidSize)
+		return nil, 0, fmt.Errorf("invalid symbols section bounds: %w", streamencoding.ErrInvalidSize)
 	}
 	length := int64(r.toc.Series - r.toc.Symbols)
 	rc, err := r.bkt.GetRange(r.ctx, r.path, int64(r.toc.Symbols), length)
 	if err != nil {
-		return errors.Wrapf(err, "get symbols from object storage of %s", r.path)
+		return nil, 0, errors.Wrapf(err, "get symbols from object storage of %s", r.path)
 	}
-	defer runutil.CloseWithErrCapture(&err, rc, "close symbol reader")
-
-	readErr, writeErr := copyExactContext(r.ctx, w, rc, length, buf)
-	if writeErr != nil {
-		return errors.Wrap(writeErr, "copy symbols")
-	}
-	if readErr != nil {
-		return errors.Wrap(readErr, "copy symbols")
-	}
-
-	return nil
+	return rc, length, nil
 }
 
 func (r *chunkedIndexReader) CopyPostingsOffsets(w io.Writer, buf []byte) (err error) {
@@ -485,12 +492,8 @@ func (r *chunkedIndexReader) CopyPostingsOffsets(w io.Writer, buf []byte) (err e
 	}
 	defer runutil.CloseWithErrCapture(&err, rc, "close posting offsets reader")
 
-	readErr, writeErr := copyExactContext(r.ctx, w, rc, length, buf)
-	if writeErr != nil {
-		return errors.Wrap(writeErr, "copy posting offsets")
-	}
-	if readErr != nil {
-		return errors.Wrap(readErr, "copy posting offsets")
+	if err := copyExactContext(r.ctx, w, rc, length, buf); err != nil {
+		return fmt.Errorf("copy posting offsets: %w", err)
 	}
 
 	return nil

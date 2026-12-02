@@ -37,6 +37,9 @@ func (d *Decbuf) Be32int() int { return int(d.Be32()) }
 // comparing the contents with the CRC32 checksum stored in the last four bytes.
 // CheckCrc32 consumes the contents of this Decbuf.
 func (d *Decbuf) CheckCrc32(castagnoliTable *crc32.Table) {
+	if d.E != nil {
+		return
+	}
 	if d.r.Len() <= 4 {
 		d.E = ErrInvalidSize
 		return
@@ -70,6 +73,9 @@ func (d *Decbuf) CheckCrc32(castagnoliTable *crc32.Table) {
 
 	actual := hash.Sum32()
 	expected := d.Be32()
+	if d.E != nil {
+		return
+	}
 
 	if actual != expected {
 		d.E = ErrInvalidChecksum
@@ -141,28 +147,13 @@ func (d *Decbuf) UnsafeUvarintBytes() []byte {
 		return nil
 	}
 
-	return d.UnsafeBytes(int(l))
-}
-
-// UnsafeBytes reads n bytes into a byte slice consuming them without allocating when n fits
-// in the underlying buffer. The bytes returned are NO LONGER VALID after subsequent reads
-// from the Decbuf. If E is non-nil, this method returns nil.
-func (d *Decbuf) UnsafeBytes(n int) []byte {
-	if d.E != nil {
-		return nil
-	}
-	if n < 0 || n > d.r.Len() {
-		d.E = ErrInvalidSize
-		return nil
-	}
-
-	// If the length of this slice is greater than the size of buffer used
+	// If the length of this uvarint slice is greater than the size of buffer used
 	// by our reader, we can't Peek() it. Instead, we have to use the Read() method
 	// which will allocate its own slice to hold the results. We prefer to use Peek()
 	// when possible for performance but can't rely on slices always being less than
 	// the size of our buffer.
-	if n > d.r.Size() {
-		b, err := d.r.Read(n)
+	if l > uint64(d.r.Size()) {
+		b, err := d.r.Read(int(l))
 		if err != nil {
 			d.E = err
 			return nil
@@ -171,13 +162,13 @@ func (d *Decbuf) UnsafeBytes(n int) []byte {
 		return b
 	}
 
-	b, err := d.r.Peek(n)
+	b, err := d.r.Peek(int(l))
 	if err != nil {
 		d.E = err
 		return nil
 	}
 
-	if len(b) != n {
+	if len(b) != int(l) {
 		d.E = ErrInvalidSize
 		return nil
 	}
@@ -232,6 +223,14 @@ func (d *Decbuf) Bytes(n int) []byte {
 	b, err := d.r.Read(n)
 	d.E = err
 	return b
+}
+
+// ReadInto reads len(dst) bytes into dst and consumes them.
+func (d *Decbuf) ReadInto(dst []byte) {
+	if d.E != nil {
+		return
+	}
+	d.E = d.r.ReadInto(dst)
 }
 
 func (d *Decbuf) Be64() uint64 {

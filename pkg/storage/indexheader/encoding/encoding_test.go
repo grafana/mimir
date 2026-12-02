@@ -821,6 +821,63 @@ func TestDecbuf_Crc32(t *testing.T) {
 			require.ErrorIs(t, dec.Err(), ErrInvalidSize)
 		})
 	})
+
+	t.Run("preserves existing error", func(t *testing.T) {
+		dec := Decbuf{E: context.Canceled}
+		dec.CheckCrc32(table)
+		require.ErrorIs(t, dec.Err(), context.Canceled)
+	})
+
+	t.Run("preserves error reading trailing checksum", func(t *testing.T) {
+		dec := Decbuf{r: &failingChecksumPeekReader{payload: []byte("hello"), peekErr: context.Canceled}}
+		dec.CheckCrc32(table)
+		require.ErrorIs(t, dec.Err(), context.Canceled)
+	})
+}
+
+type failingChecksumPeekReader struct {
+	payload []byte
+	off     int
+	peekErr error
+}
+
+func (r *failingChecksumPeekReader) Reset() error             { r.off = 0; return nil }
+func (r *failingChecksumPeekReader) ResetAt(off int) error    { r.off = off; return nil }
+func (r *failingChecksumPeekReader) Skip(l int) error         { r.off += l; return nil }
+func (r *failingChecksumPeekReader) Peek(int) ([]byte, error) { return nil, r.peekErr }
+func (r *failingChecksumPeekReader) Read(n int) ([]byte, error) {
+	b := make([]byte, n)
+	return b, r.ReadInto(b)
+}
+func (r *failingChecksumPeekReader) ReadInto(dst []byte) error {
+	copy(dst, r.payload[r.off:])
+	r.off += len(dst)
+	return nil
+}
+func (r *failingChecksumPeekReader) Size() int     { return len(r.payload) + 4 }
+func (r *failingChecksumPeekReader) Len() int      { return len(r.payload) + 4 - r.off }
+func (r *failingChecksumPeekReader) Offset() int   { return r.off }
+func (r *failingChecksumPeekReader) Buffered() int { return r.Len() }
+func (r *failingChecksumPeekReader) Close() error  { return nil }
+
+func TestDecbuf_ReadInto(t *testing.T) {
+	tb := test.NewTB(t)
+	runAllBufReaderTypes(tb, "", []byte("abcdef"), func(tb test.TB, dec Decbuf) {
+		dst := make([]byte, 4)
+		dec.ReadInto(dst)
+		require.NoError(tb, dec.Err())
+		require.Equal(tb, []byte("abcd"), dst)
+		require.Equal(tb, 2, dec.Len())
+
+		dec.ReadInto(make([]byte, 3))
+		require.ErrorIs(tb, dec.Err(), ErrInvalidSize)
+
+		// Subsequent ReadInto must be a no-op once E is set.
+		dst = []byte("zzzz")
+		dec.ReadInto(dst)
+		require.Equal(tb, []byte("zzzz"), dst)
+		require.ErrorIs(tb, dec.Err(), ErrInvalidSize)
+	})
 }
 
 func runAllBufReaderTypes(tb test.TB, caseName string, bytes []byte, testFn func(tb test.TB, dec Decbuf)) {

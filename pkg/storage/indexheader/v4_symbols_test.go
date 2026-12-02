@@ -25,6 +25,7 @@ import (
 	"github.com/thanos-io/objstore"
 
 	streamencoding "github.com/grafana/mimir/pkg/storage/indexheader/encoding"
+	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 )
 
@@ -72,9 +73,32 @@ func (b *rangeRecordingBucket) GetRange(ctx context.Context, name string, off, l
 }
 
 // shortRangeBucket truncates GetRange responses starting at truncateOffset by 1 byte.
+// If trailingErr is non-nil, it returns that error instead of io.EOF when reaching the cutoff.
 type shortRangeBucket struct {
 	objstore.BucketReader
 	truncateOffset int64
+	trailingErr    error
+}
+
+type trailingErrReader struct {
+	r         io.Reader
+	remaining int64
+	err       error
+}
+
+func (r *trailingErrReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, r.err
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+	n, err := r.r.Read(p)
+	r.remaining -= int64(n)
+	if err != nil {
+		return n, err
+	}
+	return n, nil
 }
 
 func (b *shortRangeBucket) GetRange(ctx context.Context, name string, off, length int64) (io.ReadCloser, error) {
@@ -82,11 +106,15 @@ func (b *shortRangeBucket) GetRange(ctx context.Context, name string, off, lengt
 	if err != nil || off != b.truncateOffset || length <= 1 {
 		return rc, err
 	}
+	var reader io.Reader = io.LimitReader(rc, length-1)
+	if b.trailingErr != nil {
+		reader = &trailingErrReader{r: rc, remaining: length - 1, err: b.trailingErr}
+	}
 	return struct {
 		io.Reader
 		io.Closer
 	}{
-		Reader: io.LimitReader(rc, length-1),
+		Reader: reader,
 		Closer: rc,
 	}, nil
 }
@@ -150,12 +178,37 @@ func TestWriteBinary_V4SymbolValidationBeforePublication(t *testing.T) {
 				for _, rng := range recorded.ranges {
 					require.NotEqual(t, int64(toc.PostingsTable), rng[0])
 				}
+				require.NoFileExists(t, path+".tmp")
 				onDisk, err := os.ReadFile(path)
 				require.NoError(t, err)
 				require.Equal(t, admitted, onDisk)
 			})
 		}
 	}
+
+	t.Run("short symbols copy fails before publication", func(t *testing.T) {
+		bkt := objstore.NewInMemBucket()
+		require.NoError(t, bkt.Upload(ctx, id.String()+"/index", bytes.NewReader(raw)))
+		blockDir := t.TempDir()
+		shortBkt := &shortRangeBucket{BucketReader: bkt, truncateOffset: int64(toc.Symbols)}
+		err := WriteBinary(ctx, shortBkt, id, blockDir, BinaryFormatV1)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.False(t, streamindex.IsV4SymbolsFormatError(err))
+		require.NoFileExists(t, indexHeaderPath(blockDir, BinaryFormatV1))
+		require.NoFileExists(t, indexHeaderPath(blockDir, BinaryFormatV1)+".tmp")
+	})
+
+	t.Run("dropped symbols stream returning bare io.ErrUnexpectedEOF is not misclassified as format error", func(t *testing.T) {
+		bkt := objstore.NewInMemBucket()
+		require.NoError(t, bkt.Upload(ctx, id.String()+"/index", bytes.NewReader(raw)))
+		blockDir := t.TempDir()
+		shortBkt := &shortRangeBucket{BucketReader: bkt, truncateOffset: int64(toc.Symbols), trailingErr: io.ErrUnexpectedEOF}
+		err := WriteBinary(ctx, shortBkt, id, blockDir, BinaryFormatV1)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.False(t, streamindex.IsV4SymbolsFormatError(err))
+		require.NoFileExists(t, indexHeaderPath(blockDir, BinaryFormatV1))
+		require.NoFileExists(t, indexHeaderPath(blockDir, BinaryFormatV1)+".tmp")
+	})
 
 	t.Run("short postings copy fails before publication", func(t *testing.T) {
 		bkt := objstore.NewInMemBucket()
@@ -165,6 +218,7 @@ func TestWriteBinary_V4SymbolValidationBeforePublication(t *testing.T) {
 		err := WriteBinary(ctx, shortBkt, id, blockDir, BinaryFormatV1)
 		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 		require.NoFileExists(t, indexHeaderPath(blockDir, BinaryFormatV1))
+		require.NoFileExists(t, indexHeaderPath(blockDir, BinaryFormatV1)+".tmp")
 	})
 
 	t.Run("empty symbol table builds and reloads", func(t *testing.T) {
@@ -234,6 +288,14 @@ func TestLazyBinaryReader_V4SymbolValidationSurvivesReload(t *testing.T) {
 			require.NoError(t, fresh.Close())
 			cfg.VerifyOnLoad = true
 			_, err = factory(ctx)
+			require.ErrorContains(t, err, "unsorted symbols")
+
+			// Restore symbol 96 and corrupt only the payload checksum to confirm VerifyOnLoad checks CRC too.
+			data[sample] = '0'
+			payloadCRC := HeaderLen + 8 + binary.BigEndian.Uint64(data[HeaderLen:])
+			data[payloadCRC] ^= 1
+			require.NoError(t, os.WriteFile(path, data, 0600))
+			_, err = factory(ctx)
 			require.ErrorIs(t, err, streamencoding.ErrInvalidChecksum)
 		})
 	}
@@ -299,6 +361,44 @@ func TestBuildRequiredIndexHeader_V4V1ToV2(t *testing.T) {
 		err = buildRequiredIndexHeader(ctx, recorded, id, blockDir, BinaryFormatV2, headers, log.NewNopLogger())
 		require.ErrorIs(t, err, os.ErrPermission)
 		require.Zero(t, recorded.calls.Load())
+	})
+}
+
+type intermittentEmptyReader struct {
+	data         []byte
+	emptyBetween int
+	emptiesLeft  int
+}
+
+func (r *intermittentEmptyReader) Read(p []byte) (int, error) {
+	if r.emptiesLeft > 0 {
+		r.emptiesLeft--
+		return 0, nil
+	}
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[:min(len(p), 3)])
+	r.data = r.data[n:]
+	r.emptiesLeft = r.emptyBetween
+	return n, nil
+}
+
+func TestCopyExactContext_EmptyReadsAndEmptyBuffer(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("tolerates transient zero-byte reads", func(t *testing.T) {
+		src := &intermittentEmptyReader{data: []byte("hello world"), emptyBetween: 3, emptiesLeft: 3}
+		var dst bytes.Buffer
+		require.NoError(t, copyExactContext(ctx, &dst, src, int64(len("hello world")), nil))
+		require.Equal(t, "hello world", dst.String())
+	})
+
+	t.Run("fails with ErrNoProgress on sustained zero-byte reads", func(t *testing.T) {
+		src := &intermittentEmptyReader{data: []byte("hello"), emptiesLeft: maxConsecutiveEmptyReads + 1}
+		var dst bytes.Buffer
+		err := copyExactContext(ctx, &dst, src, 5, make([]byte, 16))
+		require.ErrorIs(t, err, io.ErrNoProgress)
 	})
 }
 

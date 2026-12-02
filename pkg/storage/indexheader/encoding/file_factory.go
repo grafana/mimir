@@ -97,14 +97,6 @@ func (df *FilePoolDecbufFactory) NewDecbufInSection(_ context.Context, _, _, _ i
 }
 
 func (df *FilePoolDecbufFactory) NewRawDecbuf(_ context.Context) Decbuf {
-	return df.newRawDecbuf(NewFileReader)
-}
-
-func (df *FilePoolDecbufFactory) newSequentialRawDecbuf(_ context.Context) Decbuf {
-	return df.newRawDecbuf(newSequentialFileReader)
-}
-
-func (df *FilePoolDecbufFactory) newRawDecbuf(newReader func(*os.File, int, int, filepool.FilePoolCloser) (*FileReader, error)) Decbuf {
 	f, err := df.files.Get()
 	if err != nil {
 		return Decbuf{E: errors.Wrap(err, "open file for decbuf")}
@@ -125,7 +117,7 @@ func (df *FilePoolDecbufFactory) newRawDecbuf(newReader func(*os.File, int, int,
 	}
 
 	fileSize := stat.Size()
-	reader, err := newReader(f, 0, int(fileSize), df.files)
+	reader, err := NewFileReader(f, 0, int(fileSize), df.files)
 	if err != nil {
 		return Decbuf{E: errors.Wrap(err, "file reader for decbuf")}
 	}

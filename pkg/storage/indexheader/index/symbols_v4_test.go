@@ -137,11 +137,11 @@ func TestSparseValuesFromV4SymbolsTableCorruption(t *testing.T) {
 			return b
 		}, want: streamencoding.ErrInvalidSize},
 		{name: "count-too-small", mutate: func(b []byte) []byte { binary.BigEndian.PutUint32(b[8:], 32); return b }, message: "invalid symbol directory length"},
-		{name: "count-too-small-checksum", mutate: func(b []byte) []byte { binary.BigEndian.PutUint32(b[8:], 32); return b }, checksum: true, want: streamencoding.ErrInvalidChecksum},
+		{name: "count-too-small-checksum", mutate: func(b []byte) []byte { binary.BigEndian.PutUint32(b[8:], 32); return b }, checksum: true, message: "invalid symbol count"},
 		{name: "count-too-large", mutate: func(b []byte) []byte { binary.BigEndian.PutUint32(b[8:], 34); return b }, want: streamencoding.ErrInvalidSize},
 		{name: "symbol-tail", mutate: func(b []byte) []byte { b[payloadEnd-5] = 3; return b }, message: "invalid symbol count"},
 		{name: "count-overflow", mutate: func(b []byte) []byte { binary.BigEndian.PutUint32(b[8:], math.MaxUint32); return b }, want: streamencoding.ErrInvalidSize},
-		{name: "count-overflow-checksum", mutate: func(b []byte) []byte { binary.BigEndian.PutUint32(b[8:], math.MaxUint32); return b }, checksum: true, want: streamencoding.ErrInvalidChecksum},
+		{name: "count-overflow-checksum", mutate: func(b []byte) []byte { binary.BigEndian.PutUint32(b[8:], math.MaxUint32); return b }, checksum: true, want: streamencoding.ErrInvalidSize},
 		{name: "extra-directory-bytes", endDelta: -1, want: streamencoding.ErrInvalidSize},
 		{name: "truncated-file", endDelta: 1, want: streamencoding.ErrInvalidSize},
 		{name: "symbol-crosses-boundary", mutate: func(b []byte) []byte { b[payloadEnd-5] = 127; return b }, want: streamencoding.ErrInvalidSize},
@@ -282,4 +282,208 @@ func TestSparseValuesFromV4SymbolsTable_PayloadReads(t *testing.T) {
 	require.Equal(t, len(symbols), count)
 	require.Equal(t, offsets, loaded)
 	require.Zero(t, ranges.bytesRead)
+}
+
+type chunkedReader struct {
+	data      []byte
+	chunkSize int
+}
+
+func (r *chunkedReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), r.chunkSize, len(r.data))
+	copy(p, r.data[:n])
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func TestValidateV4Symbols(t *testing.T) {
+	validateChunked := func(data []byte, size int64, chunkSize int) (int, []int, error) {
+		return ValidateV4Symbols(t.Context(), &chunkedReader{data: data, chunkSize: chunkSize}, size)
+	}
+
+	t.Run("valid sections across chunk sizes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			symbols []string
+		}{
+			{name: "empty", symbols: nil},
+			{name: "single-empty-symbol", symbols: []string{""}},
+			{name: "empty-first-and-multi-byte-varint", symbols: []string{"", "a", strings.Repeat("b", 200), strings.Repeat("c", 5000)}},
+			{name: "multi-group", symbols: func() []string {
+				s := make([]string, 65)
+				for i := range s {
+					s[i] = fmt.Sprintf("%04d-%s", i, strings.Repeat("x", i*5))
+				}
+				return s
+			}()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				data, expected := makeV4SymbolSection(tc.symbols)
+				for _, chunkSize := range []int{1, 2, 3, 7, 13, 64, 4096} {
+					count, offsets, err := validateChunked(data, int64(len(data)), chunkSize)
+					require.NoError(t, err, "chunkSize=%d", chunkSize)
+					require.Equal(t, len(tc.symbols), count)
+					require.Equal(t, expected, offsets)
+				}
+			})
+		}
+	})
+
+	t.Run("truncated at every prefix", func(t *testing.T) {
+		symbols := make([]string, 33)
+		for i := range symbols {
+			symbols[i] = fmt.Sprintf("%04d", i)
+		}
+		data, _ := makeV4SymbolSection(symbols)
+		for prefix := range len(data) {
+			_, _, err := validateChunked(data[:prefix], int64(len(data)), 7)
+			require.ErrorIs(t, err, streamencoding.ErrInvalidSize, "prefix=%d", prefix)
+		}
+	})
+
+	t.Run("trailing byte after directory", func(t *testing.T) {
+		data, _ := makeV4SymbolSection([]string{"a", "b"})
+		data = append(data, 0)
+		_, _, err := validateChunked(data, int64(len(data)), 3)
+		require.ErrorIs(t, err, streamencoding.ErrInvalidSize)
+	})
+
+	t.Run("directory checksum precedes corrupted interval", func(t *testing.T) {
+		data, _ := makeV4SymbolSection([]string{"a", "b"})
+		payloadEnd := 8 + int(binary.BigEndian.Uint64(data))
+		directory := payloadEnd + 4
+		data[directory+4] ^= 1
+		_, _, err := validateChunked(data, int64(len(data)), 2)
+		require.ErrorIs(t, err, streamencoding.ErrInvalidChecksum)
+	})
+
+	t.Run("empty count with trailing payload bytes", func(t *testing.T) {
+		data, _ := makeV4SymbolSection(nil)
+		bad := make([]byte, 0, len(data)+1)
+		bad = binary.BigEndian.AppendUint64(bad, 5)
+		bad = binary.BigEndian.AppendUint32(bad, 0)
+		bad = append(bad, 0)
+		bad = binary.BigEndian.AppendUint32(bad, crc32.Checksum(bad[8:], castagnoliTable))
+		bad = append(bad, data[16:]...)
+		_, _, err := validateChunked(bad, int64(len(bad)), 2)
+		require.EqualError(t, err, "invalid symbol count")
+	})
+
+	t.Run("trailing bytes inside directory body", func(t *testing.T) {
+		data, _ := makeV4SymbolSection(nil)
+		dirStart := 16
+		dirBody := append(slices.Clone(data[dirStart+4:len(data)-4]), 0x01)
+		var bad []byte
+		bad = append(bad, data[:dirStart]...)
+		bad = binary.BigEndian.AppendUint32(bad, uint32(len(dirBody)))
+		bad = append(bad, dirBody...)
+		bad = binary.BigEndian.AppendUint32(bad, crc32.Checksum(dirBody, castagnoliTable))
+		_, _, err := validateChunked(bad, int64(len(bad)), 1)
+		require.EqualError(t, err, "invalid symbol directory length")
+	})
+
+	t.Run("bare io.ErrUnexpectedEOF is preserved and not misclassified as format error", func(t *testing.T) {
+		symbols := make([]string, 33)
+		for i := range symbols {
+			symbols[i] = fmt.Sprintf("%04d", i)
+		}
+		data, _ := makeV4SymbolSection(symbols)
+		payloadEnd := 8 + int(binary.BigEndian.Uint64(data))
+		// Fail with bare io.ErrUnexpectedEOF in header, symbol payload, payload CRC,
+		// directory length, directory body, and directory CRC.
+		for _, failAt := range []int{0, 4, 10, 20, payloadEnd + 2, payloadEnd + 6, payloadEnd + 10, len(data) - 2} {
+			r := &errAfterReader{data: data[:failAt], err: io.ErrUnexpectedEOF}
+			_, _, err := ValidateV4Symbols(t.Context(), r, int64(len(data)))
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF, "failAt=%d", failAt)
+			require.False(t, IsV4SymbolsFormatError(err), "failAt=%d err=%v", failAt, err)
+		}
+
+		// Mimic net/http returning (n, io.ErrUnexpectedEOF) followed by (0, io.EOF)
+		// at payloadEnd, end of directory body, and mid-directory with a bad interval.
+		for _, tc := range []struct {
+			name   string
+			failAt int
+			badDir bool
+		}{
+			{name: "payload-end", failAt: payloadEnd},
+			{name: "dir-end", failAt: len(data) - 4},
+			{name: "mid-dir-with-bad-interval", failAt: payloadEnd + 12, badDir: true},
+			{name: "dir-end-with-bad-interval", failAt: len(data) - 4, badDir: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				buf := slices.Clone(data)
+				if tc.badDir {
+					buf[payloadEnd+8] ^= 1
+				}
+				r := &oneShotErrReader{data: buf[:tc.failAt], err: io.ErrUnexpectedEOF}
+				_, _, err := ValidateV4Symbols(t.Context(), r, int64(len(buf)))
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				require.False(t, IsV4SymbolsFormatError(err))
+			})
+		}
+	})
+
+	t.Run("large symbol above reusable cap validates and truncated huge symbol does not over-allocate", func(t *testing.T) {
+		large := strings.Repeat("b", maxReusableSymbolCap+4096)
+		symbols := []string{"a", large, "c"}
+		data, expected := makeV4SymbolSection(symbols)
+		count, offsets, err := validateChunked(data, int64(len(data)), 4096)
+		require.NoError(t, err)
+		require.Equal(t, len(symbols), count)
+		require.Equal(t, expected, offsets)
+
+		// Also verify the fast-path final group handles symbols > maxReusableSymbolCap.
+		count, offsets, err = SparseValuesFromV4SymbolsTable(t.Context(), v4SymbolFactory(t, data), 0, len(data), false)
+		require.NoError(t, err)
+		require.Equal(t, len(symbols), count)
+		require.Equal(t, expected, offsets)
+
+		// Truncated stream claiming a 100 MiB symbol inside a 100 MiB+ section fails without allocating 100 MiB.
+		const hugeLen = 100 << 20
+		var truncated []byte
+		truncated = binary.BigEndian.AppendUint64(truncated, hugeLen+16)
+		truncated = binary.BigEndian.AppendUint32(truncated, 1)
+		truncated = binary.AppendUvarint(truncated, hugeLen)
+		truncated = append(truncated, make([]byte, 1024)...)
+		_, _, err = ValidateV4Symbols(t.Context(), bytes.NewReader(truncated), int64(hugeLen+40))
+		require.ErrorIs(t, err, streamencoding.ErrInvalidSize)
+	})
+}
+
+type errAfterReader struct {
+	data []byte
+	err  error
+}
+
+func (r *errAfterReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// oneShotErrReader mimics Go's net/http body on a dropped Content-Length stream:
+// the final non-empty read returns (n, err) and all subsequent reads return (0, io.EOF).
+type oneShotErrReader struct {
+	data []byte
+	err  error
+	done bool
+}
+
+func (r *oneShotErrReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) == 0 {
+		r.done = true
+		return n, r.err
+	}
+	return n, nil
 }

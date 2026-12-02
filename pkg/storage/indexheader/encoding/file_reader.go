@@ -15,57 +15,36 @@ import (
 
 // readerBufferSize is the size of the buffer used for reading index-header files. This
 // value is arbitrary and will likely change in the future based on profiling results.
-const (
-	readerBufferSize           = 4096
-	sequentialReaderBufferSize = 64 * 1024
-)
+const readerBufferSize = 4096
 
 type FileReader struct {
 	file   *os.File
 	closer filepool.FilePoolCloser
 	buf    *bufio.Reader
-	pool   *sync.Pool
 	base   int
 	length int
 	off    int
 }
 
-var (
-	bufferPool = sync.Pool{
-		New: func() any {
-			return bufio.NewReaderSize(nil, readerBufferSize)
-		},
-	}
-	sequentialBufferPool = sync.Pool{
-		New: func() any {
-			return bufio.NewReaderSize(nil, sequentialReaderBufferSize)
-		},
-	}
-)
+var bufferPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, readerBufferSize)
+	},
+}
 
 // NewFileReader creates a new FileReader for the segment of file beginning at base bytes,
 // extending length bytes, and closing the handle with closer.
 func NewFileReader(file *os.File, base, length int, closer filepool.FilePoolCloser) (*FileReader, error) {
-	return newFileReaderWithPool(file, base, length, closer, &bufferPool)
-}
-
-func newSequentialFileReader(file *os.File, base, length int, closer filepool.FilePoolCloser) (*FileReader, error) {
-	return newFileReaderWithPool(file, base, length, closer, &sequentialBufferPool)
-}
-
-func newFileReaderWithPool(file *os.File, base, length int, closer filepool.FilePoolCloser, pool *sync.Pool) (*FileReader, error) {
 	f := &FileReader{
 		file:   file,
 		closer: closer,
-		buf:    pool.Get().(*bufio.Reader),
-		pool:   pool,
+		buf:    bufferPool.Get().(*bufio.Reader),
 		base:   base,
 		length: length,
 	}
 
 	err := f.Reset()
 	if err != nil {
-		pool.Put(f.buf)
 		return nil, err
 	}
 
@@ -165,7 +144,7 @@ func (f *FileReader) Buffered() int {
 // Close cleans up the underlying resources used by this FileReader.
 func (f *FileReader) Close() error {
 	// No need to clean up buffer, we reset when we retrieve it from the pool.
-	f.pool.Put(f.buf)
+	bufferPool.Put(f.buf)
 	// File handles are pooled, so we don't actually close the handle here, just return it.
 	return f.closer.Put(f.file)
 }

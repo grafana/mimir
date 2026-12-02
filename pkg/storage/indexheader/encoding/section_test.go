@@ -3,14 +3,12 @@
 package encoding
 
 import (
-	"context"
 	"encoding/binary"
 	"hash/crc32"
 	"math"
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -127,114 +125,4 @@ func TestSectionReaderNegativeOffsets(t *testing.T) {
 	require.ErrorIs(t, r.Skip(-1), ErrInvalidSize)
 	_, err := r.Peek(-1)
 	require.ErrorIs(t, err, ErrInvalidSize)
-}
-
-func TestNewDecbufAt64Hashing(t *testing.T) {
-	makeFile := func(t *testing.T, payload []byte, corruptCRC bool) *FilePoolDecbufFactory {
-		t.Helper()
-		const prefix = 5
-		data := make([]byte, prefix+8+len(payload)+crc32.Size+3)
-		binary.BigEndian.PutUint64(data[prefix:], uint64(len(payload)))
-		copy(data[prefix+8:], payload)
-		sum := crc32.Checksum(payload, table)
-		if corruptCRC {
-			sum ^= 1
-		}
-		binary.BigEndian.PutUint32(data[prefix+8+len(payload):], sum)
-		file := filepath.Join(t.TempDir(), "section")
-		require.NoError(t, os.WriteFile(file, data, 0600))
-		factory := NewFilePoolDecbufFactory(file, 0, filepool.NewFilePoolMetrics(nil))
-		t.Cleanup(func() { require.NoError(t, factory.Close()) })
-		return factory
-	}
-
-	t.Run("repeated peek then skip hashes each consumed byte once", func(t *testing.T) {
-		payload := []byte("0123456789abcdef")
-		factory := makeFile(t, payload, false)
-		d, verify := NewDecbufAt64Hashing(t.Context(), factory, 5, table)
-		defer func() { require.NoError(t, d.Close()) }()
-		require.NoError(t, d.Err())
-		require.Equal(t, len(payload), d.Len())
-
-		// Peek overlapping prefixes multiple times before consuming via Skip.
-		b, err := d.r.Peek(10)
-		require.NoError(t, err)
-		require.Equal(t, []byte("0123456789"), b)
-		b, err = d.r.Peek(4)
-		require.NoError(t, err)
-		require.Equal(t, []byte("0123"), b)
-		require.NoError(t, d.r.Skip(2))
-
-		// Second Peek + Skip advances through the next bytes.
-		b, err = d.r.Peek(4)
-		require.NoError(t, err)
-		require.Equal(t, []byte("2345"), b)
-		require.NoError(t, d.r.Skip(3))
-
-		// Skip without preceding Peek uses the read-and-hash fallback.
-		require.NoError(t, d.r.Skip(3))
-
-		// Read via UnsafeBytes and Bytes, then confirm clamping at payloadEnd.
-		require.Equal(t, []byte("89ab"), d.UnsafeBytes(4))
-		require.Equal(t, []byte("cdef"), d.Bytes(4))
-		require.NoError(t, d.Err())
-		require.Zero(t, d.Len())
-
-		// Cannot peek, skip, or read past payloadEnd into trailing CRC bytes.
-		b, err = d.r.Peek(4)
-		require.NoError(t, err)
-		require.Empty(t, b)
-		require.ErrorIs(t, d.r.Skip(1), ErrInvalidSize)
-		_, err = d.r.Read(1)
-		require.ErrorIs(t, err, ErrInvalidSize)
-
-		require.NoError(t, verify(t.Context()))
-	})
-
-	t.Run("large read and partial drain verify CRC", func(t *testing.T) {
-		payload := []byte(strings.Repeat("a", sequentialReaderBufferSize+128) + "tail-data")
-		factory := makeFile(t, payload, false)
-		d, verify := NewDecbufAt64Hashing(t.Context(), factory, 5, table)
-		defer func() { require.NoError(t, d.Close()) }()
-		require.NoError(t, d.Err())
-		got := d.UnsafeBytes(sequentialReaderBufferSize + 128)
-		require.NoError(t, d.Err())
-		require.Equal(t, payload[:sequentialReaderBufferSize+128], got)
-		require.NoError(t, verify(t.Context()))
-	})
-
-	t.Run("corrupt CRC detected on drain and empty payload", func(t *testing.T) {
-		for _, payload := range [][]byte{nil, []byte("abcdef")} {
-			factory := makeFile(t, payload, true)
-			d, verify := NewDecbufAt64Hashing(t.Context(), factory, 5, table)
-			defer func() { require.NoError(t, d.Close()) }()
-			require.NoError(t, d.Err())
-			require.ErrorIs(t, verify(t.Context()), ErrInvalidChecksum)
-		}
-	})
-
-	t.Run("valid empty payload", func(t *testing.T) {
-		factory := makeFile(t, nil, false)
-		d, verify := NewDecbufAt64Hashing(t.Context(), factory, 5, table)
-		defer func() { require.NoError(t, d.Close()) }()
-		require.NoError(t, d.Err())
-		require.Zero(t, d.Len())
-		require.NoError(t, verify(t.Context()))
-	})
-
-	t.Run("nil crc32 table returns error", func(t *testing.T) {
-		d, verify := NewDecbufAt64Hashing(t.Context(), nil, 0, nil)
-		require.EqualError(t, d.Err(), "nil crc32 table")
-		require.Nil(t, verify)
-	})
-
-	t.Run("context cancellation during verify drain", func(t *testing.T) {
-		factory := makeFile(t, []byte(strings.Repeat("x", 64*1024)), false)
-		d, verify := NewDecbufAt64Hashing(t.Context(), factory, 5, table)
-		defer func() { require.NoError(t, d.Close()) }()
-		require.NoError(t, d.Err())
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		require.ErrorIs(t, verify(ctx), context.Canceled)
-	})
 }
