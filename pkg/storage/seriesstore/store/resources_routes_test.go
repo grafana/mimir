@@ -276,7 +276,7 @@ func TestNativeResourcesMatchersRangeAndLimit(t *testing.T) {
 	}
 	require.Equal(t, []int64{2_000}, inForce(2_000, 2_999))
 	require.Equal(t, []int64{2_000, 3_000}, inForce(2_500, 3_000))
-	require.Equal(t, []int64{3_000}, inForce(10_000, 20_000), "the last version is in force from then on")
+	require.Equal(t, []int64{3_000}, inForce(3_000, 20_000), "the last version is in force until the series' newest sample")
 }
 
 // With the switch off, nothing is kept; metric metadata and resources are switched apart; a reopened engine, restored

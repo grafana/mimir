@@ -144,8 +144,8 @@ func NativeResourcesPaths() (set, unsorted, memo uint64) {
 	return nativeResourcesPaths.set.Load(), nativeResourcesPaths.unsorted.Load(), nativeResourcesPaths.memo.Load()
 }
 
-// NativeResourcesCapped is NativeResources that also returns how many series with resources matched, and with a
-// positive maxSeries, fails with ErrLookupTooManySeries as soon as more than that many do, with opts' paths. A matcher
+// NativeResourcesCapped is NativeResources that also returns how many series with resources matched, but those whose
+// newest sample precedes mint, and with a positive maxSeries, fails with ErrLookupTooManySeries as soon as more than that many do, with opts' paths. A matcher
 // set's query shard keeps the series of that shard, as a select's does, so that a sharded query's lookup by series
 // looks up the series its shard selects.
 func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*promlabels.Matcher, mint, maxt int64, limit, maxSeries int, opts NativeResourcesOptions) ([]NativeResourcesSeries, bool, int, error) {
@@ -225,6 +225,15 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 				if !t.nativeResources.has(&entry.series) {
 					return true
 				}
+				// One whose newest sample precedes mint has none of its versions in force in the range: the lookup's
+				// callers end a series' last version at its newest sample. Answering it would cost without answering
+				// a step, as for an instant query over a series that stopped more than a lookback ago.
+				newest, ok := t.nativeResources.newestOf(&entry.series)
+				if !ok {
+					newest = math.MinInt64
+				} else if newest < mint {
+					return true
+				}
 				if _, ok := seen[entry.series.ref]; ok {
 					return true
 				}
@@ -247,10 +256,6 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 					versions = e.resourceVersionsLocked(t.nativeResources, &entry.series, mint, maxt, nil)
 				}
 				if len(versions) > 0 {
-					newest, ok := t.nativeResources.newestOf(&entry.series)
-					if !ok {
-						newest = math.MinInt64
-					}
 					if opts.ByReference {
 						s := NativeResourcesSeries{LabelsHash: entry.series.shardHash, Versions: versions, NewestSample: newest}
 						if opts.HashWithoutName {
@@ -271,10 +276,9 @@ func (e *Engine) NativeResourcesCapped(ctx context.Context, matcherSets [][]*pro
 		if len(m.idle) == 0 || cold == nil {
 			return
 		}
-		// Any with samples since the head's min time, as the head's emulation reads them, and since mint. A record's series
-		// takes no samples, so with its newest before mint, none of its versions is in force in the range: the lookup's
-		// callers end a series' last version at its newest sample. Answering it would cost without answering a step, as
-		// for an instant query at the head's end, which no series idle for the idle timeout reaches.
+		// Any with samples since the head's min time, as the head's emulation reads them, and since mint, as a series in
+		// memory: a record's newest is its series' newest sample, and an instant query at the head's end reaches none
+		// idle for the idle timeout.
 		since := max(headMin, mint)
 		for _, split := range idleMatchers {
 			coldView(cold.blocks).matchingIndexed(e.tenantID, split.labels, since, math.MaxInt64, func(table *coldTenantIndex, index int, series *coldSeries) {

@@ -22,8 +22,7 @@ import (
 
 // The tests of the native resources of series the engine evicts for being idle compare an engine that evicts series
 // idle for half an hour with one that doesn't, fed the same pushes: while the head's emulation covers an evicted series,
-// the first's lookups by series answer what the second's do, whose series stay in memory, over a range that reaches the
-// series' newest sample.
+// the first's lookups by series answer what the second's do, whose series stay in memory.
 
 const idleMinute = int64(60_000)
 
@@ -156,11 +155,11 @@ func TestNativeResourcesCapped_IdleEvictedSeries(t *testing.T) {
 		[2]int64{idleBase + 9*idleMinute, idleBase + 60*idleMinute})
 }
 
-// An idle-evicted series isn't answered over a range that starts after its newest sample, by labels, through the memo
-// or by reference: it takes no samples, and the lookup's callers end its last version at its newest, so none of its
-// versions is in force there, as for an instant query at the head's end. The engine that doesn't evict answers the
-// series from memory, with versions its callers drop, and otherwise answers the same.
-func TestNativeResourcesCapped_IdleEvictedSeriesBeforeTheRange(t *testing.T) {
+// A series isn't answered over a range that starts after its newest sample, by labels, through the memo or by
+// reference, nor counted against the lookup's cap, whether idle-evicted or in memory: the lookup's callers end its
+// last version at its newest, so none of its versions is in force there, as for an instant query over a series that
+// stopped more than a lookback ago.
+func TestNativeResourcesCapped_SeriesBeforeTheRange(t *testing.T) {
 	p := newIdlePair(t, 4)
 	gone, live := upOf("gone"), upOf("live")
 	for minute := range int64(11) {
@@ -174,17 +173,27 @@ func TestNativeResourcesCapped_IdleEvictedSeriesBeforeTheRange(t *testing.T) {
 	newest := idleBase + 10*idleMinute
 	end := idleBase + 60*idleMinute
 
-	// From its newest sample on, it's answered as before.
+	// From its newest sample on, it's answered, and counted.
 	p.requireSameLookups(t, upSeries, [2]int64{newest, end})
+	for name, bySeries := range idleLookups(t, p.keeping, upSeries, newest, end) {
+		require.Contains(t, bySeries, promlabels.StableHash(gone), name)
+	}
+	for _, e := range p.engines() {
+		_, _, _, err := e.NativeResourcesCapped(t.Context(), upSeries, newest, end, 0, 1, NativeResourcesOptions{})
+		require.ErrorIs(t, err, ErrLookupTooManySeries)
+	}
 
-	// From just after, the engine that doesn't evict still has it, and the evicting one has the rest.
-	keeping := idleLookups(t, p.keeping, upSeries, newest+1, end)
-	for name, bySeries := range keeping {
-		require.Contains(t, bySeries, promlabels.StableHash(gone), "%s: the engine that doesn't evict answers the series", name)
-		delete(bySeries, promlabels.StableHash(gone))
+	// From just after, only the other is.
+	p.requireSameLookups(t, upSeries, [2]int64{newest + 1, end})
+	for name, bySeries := range idleLookups(t, p.keeping, upSeries, newest+1, end) {
+		require.NotContains(t, bySeries, promlabels.StableHash(gone), name)
 		require.Contains(t, bySeries, promlabels.StableHash(live), name)
 	}
-	require.Equal(t, keeping, idleLookups(t, p.evicting, upSeries, newest+1, end))
+	for _, e := range p.engines() {
+		_, _, visited, err := e.NativeResourcesCapped(t.Context(), upSeries, newest+1, end, 0, 1, NativeResourcesOptions{})
+		require.NoError(t, err)
+		require.Equal(t, 1, visited)
+	}
 }
 
 // A series that takes samples again takes its resource back from its idle record: its versions go on, a coalesced

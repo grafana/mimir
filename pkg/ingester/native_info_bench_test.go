@@ -232,15 +232,17 @@ func BenchmarkNativeInfo_OwnModeStaggeredStarts(b *testing.B) {
 // inner series include series the engine evicted for being idle, which own mode answers from their idle records, and
 // with cold blocks holding many series already past the head, which the lookup walks under each shard's lock without
 // answering them. The data is four hours of 40 targets of 50 series a minute, of which a quarter stop 40 minutes before
-// the end, and 40 more targets of 50 series that stop after half an hour: the compaction then truncates the head past
-// them. The queries are the last hour's, a minute a step, and an instant one at the end, whose lookup's range the idle
-// series' newest samples precede, so that the lookup doesn't answer them.
+// the end, past the idle timeout, and another quarter 15 minutes before it, within the timeout, and 40 more targets of
+// 50 series that stop after half an hour: the compaction then truncates the head past them. The queries are the last
+// hour's, a minute a step, and an instant one at the end, whose lookup's range the stopped series' newest samples
+// precede, idle-evicted or in memory, so that the lookup doesn't answer them.
 func BenchmarkNativeInfo_OwnModeIdleTargets(b *testing.B) {
 	const (
 		targets          = 40
 		seriesPerTarget  = 50
 		minutes          = 240
 		idleFrom         = 200
+		staleFrom        = 225
 		churnedUntil     = 30
 		benchmarkedQuery = `sum by (host_name) (info(requests))`
 	)
@@ -256,7 +258,7 @@ func BenchmarkNativeInfo_OwnModeIdleTargets(b *testing.B) {
 	for minute := range minutes {
 		pushed := make([]otlpTarget, 0, 2*targets)
 		for target := range targets {
-			if target%4 == 0 && minute >= idleFrom {
+			if (target%4 == 0 && minute >= idleFrom) || (target%4 == 2 && minute >= staleFrom) {
 				continue
 			}
 			pushed = append(pushed, otlpTarget{instance: fmt.Sprintf("instance-%d", target),
