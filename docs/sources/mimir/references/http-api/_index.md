@@ -845,7 +845,7 @@ All three endpoints accept the following parameters, supplied either as URL quer
 
 - **label** - _mandatory for `search/label_values` only; not used by the other endpoints_ - the name of the label whose values are returned.
 - **search[]** - _optional_ - a fuzzy search term to match candidate names or values against. Repeat the parameter to supply multiple terms, which are combined with `OR` semantics. A maximum of 32 terms is allowed per request. When no term or `search_expr` is supplied, all candidates that match the other parameters are returned.
-- **search_expr** - _optional_ - a [search expression](#search-expressions) to match candidate names or values against. You can't use it together with a non-empty `search[]` value. An empty value counts as absent. A value with only spaces isn't empty, so Mimir returns an error for it. If the request repeats `search_expr`, Mimir uses only the first value. In a `POST` request, the values in the body come before the values in the URL. Upgrade ingesters and store-gateways before queriers. An ingester or store-gateway from a version without `search_expr` support ignores the expression and returns unfiltered results.
+- **search_expr** - _optional_ - a [search expression](#search-expressions) to match candidate names or values against. You can't use it together with a non-empty `search[]` value. An empty value counts as absent. A value with only spaces isn't empty, so Mimir returns an error for it. If the request repeats `search_expr`, Mimir uses only the first value.
 - **match[]** - _optional_ - a PromQL series selector that restricts the candidates to those present in matching series. Repeat the parameter to supply multiple selectors, which are combined with `OR` semantics.
 - **start** - _optional_ - the start of the time range to search, as a Unix timestamp (in seconds, with optional decimal places) or RFC 3339 timestamp. Defaults to one hour before the current time. If you set the `-querier.metadata-default-time-range` per-tenant limit, the default is `end` minus the limit. The response trailer then includes a warning that shows the default range.
 - **end** - _optional_ - the end of the time range to search, in the same formats as `start`. Defaults to the current time. The value must not be before `start`.
@@ -855,9 +855,6 @@ All three endpoints accept the following parameters, supplied either as URL quer
   - `jarowinkler` - a fuzzy match by Jaro-Winkler similarity.
   - `substring` - a candidate matches when it contains the term. Every match scores `1`.
   - `substring_left` - a candidate matches when it contains the term. A match nearer the start of the candidate scores higher.
-
-  Upgrade ingesters and store-gateways before queriers. An ingester or store-gateway from a version without support for these values uses `subsequence` instead.
-
 - **fuzz_threshold** - _optional_ - the minimum match score a candidate must reach to be returned, as an integer between `0` and `100`. Defaults to `0`. A higher score indicates a better relevance match. `100` is an exact match. The `substring` and `substring_left` algorithms ignore this parameter.
 - **sort_by** - _optional_ - the result ordering. Either `alpha` (the default), which sorts alphabetically, or `score`, which sorts by descending relevance score. Using `score` requires at least one `search[]` term or a `search_expr`.
 - **sort_dir** - _optional_ - the sort direction when `sort_by=alpha`. Either `asc` (the default) or `dsc`. Cannot be combined with `sort_by=score`.
