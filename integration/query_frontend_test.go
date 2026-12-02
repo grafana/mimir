@@ -55,10 +55,26 @@ type queryFrontendTestConfig struct {
 }
 
 func TestQueryFrontendMemoryUtilizationLimit(t *testing.T) {
-	for _, limit := range []uint64{0, 1, 1 << 40} {
-		t.Run(strconv.FormatUint(limit, 10), func(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit uint64
+	}{
+		{
+			name:  "accept requests when memory limiting is disabled",
+			limit: 0,
+		},
+		{
+			name:  "reject requests when heap usage exceeds the limit",
+			limit: 1,
+		},
+		{
+			name:  "accept requests when heap usage is below the limit",
+			limit: 1 << 40,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			runQueryFrontendTest(t, queryFrontendTestConfig{
-				memoryUtilizationLimit:       limit,
+				memoryUtilizationLimit:       tc.limit,
 				remoteExecutionEnabled:       true,
 				useMQEForSplittingAndCaching: true,
 				setup: func(t *testing.T, s *e2e.Scenario) (string, map[string]string) {
