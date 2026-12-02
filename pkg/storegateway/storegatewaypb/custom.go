@@ -92,6 +92,15 @@ func (c *customSeriesCountsClient) Recv() (*SeriesCountsResponse, error) {
 	return res, globalerror.WrapGRPCErrorWithContextError(c.Context(), err)
 }
 
+// Add adds o to s.
+func (s *SeriesCountsStats) Add(o SeriesCountsStats) {
+	s.PostingsFetchedBytes += o.PostingsFetchedBytes
+	s.SeriesFetchedBytes += o.SeriesFetchedBytes
+	s.IndexBytes += o.IndexBytes
+	s.PostingsOffsetsTableBytes += o.PostingsOffsetsTableBytes
+	s.BlocksFromOffsetsTable += o.BlocksFromOffsetsTable
+}
+
 // SetGroups replaces the response's groups, for cardinalitypb's streaming helpers.
 func (m *SeriesCountsResponse) SetGroups(groups []*cardinalitypb.SeriesCountGroup) { m.Groups = groups }
 

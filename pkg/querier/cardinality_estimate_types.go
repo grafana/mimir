@@ -7,6 +7,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 
 	"github.com/grafana/mimir/pkg/storage/tsdb/bucketindex"
+	"github.com/grafana/mimir/pkg/storegateway/storegatewaypb"
 )
 
 // CardinalityEstimateRequest asks for series counts over [MinT, MaxT), see
@@ -46,19 +47,11 @@ type CardinalityEstimateResult struct {
 	// missingReason is the last store-gateway failure, for the log line.
 	missingReason error
 	// Retries is the number of attempts after the first.
-	Retries              int
-	StoreGateways        int
-	SeriesCounted        int64
-	PostingsFetchedBytes int64
-	SeriesFetchedBytes   int64
-	// IndexBytes is the postings and series bytes the store-gateways read, cached or not.
-	IndexBytes int64
-	// PostingsOffsetsTableBytes is the postings offsets table the store-gateways walked.
-	PostingsOffsetsTableBytes int64
-	// BlocksFromPostings counts blocks answered from postings alone,
-	// BlocksFromOffsetsTable from the offsets table alone.
-	BlocksFromPostings     int64
-	BlocksFromOffsetsTable int64
+	Retries       int
+	StoreGateways int
+	SeriesCounted int64
+	// SeriesCountsStats is what the store-gateways read.
+	storegatewaypb.SeriesCountsStats
 	// HashBytes is the dedup payload received.
 	HashBytes int64
 	// DedupHashes is the distinct label-set hashes held to deduplicate.

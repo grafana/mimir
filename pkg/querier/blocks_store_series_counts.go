@@ -53,12 +53,7 @@ func (q *BlocksStoreQueryable) seriesCountsInto(ctx context.Context, tenantID st
 			}
 		}
 		res.SeriesCounted += resp.SeriesCounted
-		res.PostingsFetchedBytes += resp.PostingsFetchedBytes
-		res.SeriesFetchedBytes += resp.SeriesFetchedBytes
-		res.IndexBytes += resp.IndexBytes
-		res.PostingsOffsetsTableBytes += resp.PostingsOffsetsTableBytes
-		res.BlocksFromPostings += resp.BlocksFromPostings
-		res.BlocksFromOffsetsTable += resp.BlocksFromOffsetsTable
+		res.Add(resp.SeriesCountsStats)
 		return nil
 	}
 

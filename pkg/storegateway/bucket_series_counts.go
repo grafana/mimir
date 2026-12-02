@@ -371,12 +371,12 @@ func (s *BucketStore) countSeries(ctx context.Context, req *storegatewaypb.Serie
 	walkCtx, walkSpan := tracer.Start(ctx, "BucketStore.SeriesCounts walk")
 	defer walkSpan.End()
 	current = walkSpan
-	resp, err := s.walkCountBlocks(walkCtx, c, loaded)
+	resp, fromPostings, err := s.walkCountBlocks(walkCtx, c, loaded)
 	if err != nil {
 		return nil, err
 	}
 	c.finishResponse(resp)
-	walkSpan.SetAttributes(attribute.Int("blocks", len(loaded)), attribute.Int64("blocks_from_postings", resp.BlocksFromPostings), attribute.Int64("series_walked", resp.SeriesCounted))
+	walkSpan.SetAttributes(attribute.Int("blocks", len(loaded)), attribute.Int64("blocks_from_postings", fromPostings), attribute.Int64("series_walked", resp.SeriesCounted))
 	return resp, nil
 }
 
@@ -670,16 +670,18 @@ func (c *seriesCountsState) hashesLowerBound(loaded []countBlock) int64 {
 	return matching
 }
 
-// walkCountBlocks counts the blocks and returns the response with the block IDs counted.
-func (s *BucketStore) walkCountBlocks(ctx context.Context, c *seriesCountsState, loaded []countBlock) (*storegatewaypb.SeriesCountsResponse, error) {
+// walkCountBlocks counts the blocks and returns the response with the block IDs counted, and how many blocks were
+// counted from the group-by label's postings.
+func (s *BucketStore) walkCountBlocks(ctx context.Context, c *seriesCountsState, loaded []countBlock) (*storegatewaypb.SeriesCountsResponse, int64, error) {
 	resp := &storegatewaypb.SeriesCountsResponse{}
+	var fromPostings int64
 	var mtx sync.Mutex
 	sg, sctx := errgroup.WithContext(ctx)
 	sg.SetLimit(s.countBlockConcurrency)
 	for i := range loaded {
 		o := &loaded[i]
 		if o.groupOffsets != nil {
-			resp.BlocksFromPostings++
+			fromPostings++
 			// With no matchers this reads only the offsets table.
 			if len(c.matchers) == 0 {
 				resp.BlocksFromOffsetsTable++
@@ -720,9 +722,9 @@ func (s *BucketStore) walkCountBlocks(ctx context.Context, c *seriesCountsState,
 		resp.BlockIds = append(resp.BlockIds, o.b.meta.ULID.String())
 	}
 	if err := sg.Wait(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return resp, nil
+	return resp, fromPostings, nil
 }
 
 // finishResponse fills resp.

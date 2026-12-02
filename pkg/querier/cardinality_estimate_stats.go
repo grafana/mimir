@@ -126,7 +126,6 @@ func estimateResultAttributes(res CardinalityEstimateResult) []attribute.KeyValu
 		attribute.Int64("postings_offsets_table_bytes", res.PostingsOffsetsTableBytes),
 		attribute.Int64("postings_fetched_bytes", res.PostingsFetchedBytes),
 		attribute.Int64("series_fetched_bytes", res.SeriesFetchedBytes),
-		attribute.Int64("blocks_from_postings", res.BlocksFromPostings),
 		attribute.Int64("hash_bytes", res.HashBytes),
 	}
 }

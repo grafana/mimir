@@ -114,3 +114,9 @@ func TestSendSeriesCountsResponse(t *testing.T) {
 }
 
 func ioEOF() error { return io.EOF }
+
+func TestSeriesCountsStats_Add(t *testing.T) {
+	s := SeriesCountsStats{PostingsFetchedBytes: 1, SeriesFetchedBytes: 2, IndexBytes: 3, PostingsOffsetsTableBytes: 4, BlocksFromOffsetsTable: 5}
+	s.Add(SeriesCountsStats{PostingsFetchedBytes: 10, SeriesFetchedBytes: 20, IndexBytes: 30, PostingsOffsetsTableBytes: 40, BlocksFromOffsetsTable: 50})
+	assert.Equal(t, SeriesCountsStats{PostingsFetchedBytes: 11, SeriesFetchedBytes: 22, IndexBytes: 33, PostingsOffsetsTableBytes: 44, BlocksFromOffsetsTable: 55}, s)
+}

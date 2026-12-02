@@ -71,20 +71,23 @@ message SeriesCountsResponse {
   int64 series_counted = 2;
   // Blocks that were fully counted.
   repeated string block_ids = 3;
+  SeriesCountsStats stats = 4 [
+    (gogoproto.embed) = true,
+    (gogoproto.nullable) = false
+  ];
+}
+
+// SeriesCountsStats is what a count read from a store-gateway's blocks.
+message SeriesCountsStats {
   // Bytes of postings and series entries read from the bucket, not from a cache.
-  int64 postings_fetched_bytes = 4;
-  int64 series_fetched_bytes = 5;
+  int64 postings_fetched_bytes = 1;
+  int64 series_fetched_bytes = 2;
   // Postings and series bytes read, cached or not: for postings the larger of the bytes touched and the bytes
   // fetched from the bucket, for series the bytes of the entries processed.
-  int64 index_bytes = 6;
-  // Blocks counted from the group-by label's postings, without reading series entries, because they sit inside
-  // the window and the postings were the cheaper read.
-  int64 blocks_from_postings = 7;
+  int64 index_bytes = 3;
   // Bytes of the postings offsets tables walked, for the group-by label and for planning the matchers, priced from
   // the index-header's samples. With index-header version 2 the table is read from object storage.
-  int64 postings_offsets_table_bytes = 8;
-  // Blocks counted from the postings offsets table alone, reading no postings and no series entries: blocks
-  // inside the window with no matchers or hashes whose table is cheaper than their series
-  // entries.
-  int64 blocks_from_offsets_table = 9;
+  int64 postings_offsets_table_bytes = 4;
+  // Blocks counted from the postings offsets table alone, reading no postings and no series entries.
+  int64 blocks_from_offsets_table = 5;
 }

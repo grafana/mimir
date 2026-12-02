@@ -143,13 +143,12 @@ func testBucketStoreSeriesCounts(t *testing.T, opts ...prepareStoreConfigOption)
 		require.NoError(t, err)
 		assert.Equal(t, map[string]int64{"up": 3, "errors_total": 1}, countsByGroup(resp))
 		assert.Equal(t, []string{b1.String()}, resp.BlockIds)
-		assert.Equal(t, int64(1), resp.BlocksFromPostings)
+		assert.Equal(t, int64(1), resp.BlocksFromOffsetsTable)
 		assert.Zero(t, resp.SeriesFetchedBytes, "no series entry is read")
 
 		byPod, err := store.countSeries(ctx, &storegatewaypb.SeriesCountsRequest{BlockIds: []string{b1.String()}, Matchers: up, StartMs: 0, EndMs: 4 * hourMs, GroupBy: "pod"})
 		require.NoError(t, err)
 		assert.Equal(t, map[string]int64{"p1": 1, "p2": 1, "p3": 1}, countsByGroup(byPod), "each pod's postings intersected with up")
-		assert.Equal(t, int64(1), byPod.BlocksFromPostings)
 		assert.Zero(t, byPod.SeriesFetchedBytes)
 
 		noLabel, err := store.countSeries(ctx, &storegatewaypb.SeriesCountsRequest{BlockIds: []string{b1.String()}, Matchers: up, StartMs: 0, EndMs: 4 * hourMs, GroupBy: "job"})
@@ -169,7 +168,7 @@ func testBucketStoreSeriesCounts(t *testing.T, opts ...prepareStoreConfigOption)
 		} {
 			resp, err := store.countSeries(ctx, req)
 			require.NoError(t, err, name)
-			assert.Equal(t, int64(1), resp.BlocksFromPostings, name)
+			assert.Equal(t, int64(1), resp.BlocksFromOffsetsTable, name)
 			assert.Zero(t, resp.PostingsFetchedBytes, name)
 			assert.Zero(t, resp.IndexBytes, "%s: no postings list and no series entry is read", name)
 		}
@@ -200,7 +199,7 @@ func testBucketStoreSeriesCounts(t *testing.T, opts ...prepareStoreConfigOption)
 		resp, err := store.countSeries(ctx, &storegatewaypb.SeriesCountsRequest{BlockIds: []string{b1.String()}, StartMs: 0, EndMs: 4*hourMs - 1})
 		require.NoError(t, err)
 		assert.Equal(t, map[string]int64{"up": 3, "errors_total": 1}, countsByGroup(resp))
-		assert.Zero(t, resp.BlocksFromPostings)
+		assert.Zero(t, resp.BlocksFromOffsetsTable)
 		assert.Positive(t, resp.SeriesFetchedBytes, "the first read of a block comes from the bucket")
 		// The bucket read is a whole partition, so on a block this small it's
 		// far larger than the series entries actually decoded.
@@ -431,7 +430,7 @@ func TestAllPostingsCount_SmallBlocks(t *testing.T) {
 			resp, err := store.countSeries(t.Context(), &storegatewaypb.SeriesCountsRequest{BlockIds: []string{ids[0].String()}, StartMs: 0, EndMs: 4 * hourMs, GroupBy: "pod"})
 			require.NoError(t, err)
 			assert.Equal(t, map[string]int64{long: 1}, countsByGroup(resp))
-			assert.Zero(t, resp.BlocksFromPostings, "the block was walked")
+			assert.Zero(t, resp.BlocksFromOffsetsTable, "the block was walked")
 			assert.Positive(t, resp.PostingsFetchedBytes, "the all-postings list was fetched after all")
 			assert.Positive(t, resp.SeriesFetchedBytes)
 		})
@@ -997,7 +996,7 @@ func TestBucketStore_SeriesCountsReleasesBlockStateAfterTheWalk(t *testing.T) {
 			for _, o := range loaded {
 				require.True(t, o.postings != nil || o.groupOffsets != nil, "the block resolved something to hold")
 			}
-			resp, err := store.walkCountBlocks(ctx, c, loaded)
+			resp, _, err := store.walkCountBlocks(ctx, c, loaded)
 			require.NoError(t, err)
 			require.Len(t, resp.BlockIds, 2)
 			for _, o := range loaded {

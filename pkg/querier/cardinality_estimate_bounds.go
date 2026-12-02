@@ -42,14 +42,12 @@ type BoundsResult struct {
 	// Head is nil when the window does not reach the ingesters.
 	Head *BoundsHead
 
-	StoreGateways             int
-	Retries                   int
-	SeriesCounted             int64
-	IndexBytes                int64
-	PostingsOffsetsTableBytes int64
-	PostingsFetchedBytes      int64
-	SeriesFetchedBytes        int64
-	PeakMemoryBytes           uint64
+	StoreGateways int
+	Retries       int
+	SeriesCounted int64
+	// SeriesCountsStats is what the store-gateways read.
+	storegatewaypb.SeriesCountsStats
+	PeakMemoryBytes uint64
 }
 
 // BoundsRange is one block range of a bounds answer. For each group, Lower <= the series with a
@@ -464,10 +462,7 @@ func (e *CardinalityEstimator) blocksBounds(ctx context.Context, tenantID string
 			answered = append(answered, id)
 		}
 		res.SeriesCounted += resp.SeriesCounted
-		res.IndexBytes += resp.IndexBytes
-		res.PostingsOffsetsTableBytes += resp.PostingsOffsetsTableBytes
-		res.PostingsFetchedBytes += resp.PostingsFetchedBytes
-		res.SeriesFetchedBytes += resp.SeriesFetchedBytes
+		res.Add(resp.SeriesCountsStats)
 		return answered, nil
 	})
 	if err != nil {
