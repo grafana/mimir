@@ -1666,6 +1666,16 @@ func (h *Head) ChunkSnapshot() (*ChunkSnapshotStats, error) {
 		h.series.locks[i].RUnlock()
 	}
 
+	// Declare the deleted series that the WBL can still hold records of, without data, so that a
+	// restart from the snapshot finds them.
+	h.wblPinnedSeriesRefsMtx.Lock()
+	for ref, s := range h.wblDeletedSeries {
+		start := len(buf)
+		buf = (&memSeries{ref: ref, lset: s.lset}).encodeToSnapshotRecord(buf)
+		recs = append(recs, buf[start:])
+	}
+	h.wblPinnedSeriesRefsMtx.Unlock()
+
 	// Add tombstones to the snapshot.
 	tombstonesReader, err := h.Tombstones()
 	if err != nil {
