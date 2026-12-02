@@ -147,3 +147,29 @@ mimir-prometheus commit that Mimir vendors (`6a42cfadc`).
   without data, so a restart recreates them and replays their WBL records (as for any WBL record
   of already compacted data). If a live series has the same labels under another reference, the
   snapshot is skipped, as for finding 3.
+
+## 6. A WAL checkpoint keeps samples of a deleted series without its series record (fixed)
+
+- **Found by:** Antithesis run `147f6ded1149bf49973e4b416653008a-67-43` (build with fixes 1–4),
+  property "WAL replay found samples of series without a series record" (5 counterexamples, one
+  history): on ingester-zone-a-0, tenant-0, the replay of `checkpoint.00000006` found two histograms
+  of ref 236, whose series record no segment held anymore. The previous replay had found no unknown
+  reference; the checkpoint written in between, with mint 1796250241704, dropped 114 series records.
+- **Mechanism:** when the head GC deletes a series, it keeps the series record in WAL checkpoints
+  only while the WAL holds data through `actualInOrderMint`, the lowest in-order time of the series
+  that stay in the head (`Head.gc`), and overwrote any expiry set before. That time is undefined
+  (`math.MinInt64`) while a series in the head has only out-of-order data (`memSeries.minTime`),
+  and the WAL also holds the out-of-order samples of the deleted series, which out-of-order
+  compaction wrote to blocks and which can be newer than the next checkpoint's mint. The checkpoint
+  then keeps those samples (it keeps every sample at or after mint) and drops the record, and every
+  later replay finds them as unknown references. WAL replay can also drop a series' samples when a
+  duplicate series record resets it (`resetSeriesWithMMappedChunks`), and the series then has no
+  chunks to tell the GC how long the WAL holds its samples. The samples are in blocks, but the
+  warning repeats until a checkpoint with a higher mint drops them.
+- **Reproduction:** `TestWALCheckpoint_KeepsSeriesRecordOfGarbageCollectedOOOSeries` (a deleted
+  out-of-order-only series while another out-of-order-only series stays in the head, then a WAL
+  checkpoint below the deleted series' sample) in `tsdb/head_wal_expiry_test.go` (mimir-prometheus).
+  With finding 5's fix alone it passes until the next out-of-order compaction releases the series.
+- **Fix:** the GC keeps a deleted series' record at least through its newest sample, in-order or
+  out-of-order (`memSeries.maxTimeWithOOO`), and never lowers an expiry; WAL replay keeps the record
+  of a series that a duplicate record reset through the samples it dropped.
