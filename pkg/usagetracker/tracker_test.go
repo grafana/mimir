@@ -934,6 +934,35 @@ func TestConfig_ValidateNumShards(t *testing.T) {
 	}
 }
 
+func TestConfig_ValidateIdleTimeout(t *testing.T) {
+	cluster := fakeKafkaCluster(t)
+	for _, tc := range []struct {
+		idleTimeout time.Duration
+		expectedErr string
+	}{
+		{idleTimeout: time.Nanosecond},
+		{idleTimeout: 20 * time.Minute},
+		{idleTimeout: time.Hour - time.Nanosecond},
+		{idleTimeout: 0, expectedErr: `invalid usage-tracker idle timeout "0s", should be greater than 0 and less than 1 hour`},
+		{idleTimeout: -time.Minute, expectedErr: `invalid usage-tracker idle timeout "-1m0s", should be greater than 0 and less than 1 hour`},
+		// clock.Minutes only order values less than an hour apart, so cleanup with an idle timeout of an hour would
+		// remove a series tracked while it runs.
+		{idleTimeout: time.Hour, expectedErr: `invalid usage-tracker idle timeout "1h0m0s", should be greater than 0 and less than 1 hour`},
+	} {
+		t.Run(tc.idleTimeout.String(), func(t *testing.T) {
+			cfg := newTestUsageTrackerConfig(t, "usage-tracker-zone-a-0", "zone-a", nil, nil, cluster)
+			cfg.IdleTimeout = tc.idleTimeout
+
+			err := cfg.ValidateForUsageTracker()
+			if tc.expectedErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tc.expectedErr)
+		})
+	}
+}
+
 func fakeKafkaCluster(tb testing.TB, topicsToSeed ...string) *kfake.Cluster {
 	tb.Helper()
 	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(testPartitionsCount, topicsToSeed...))

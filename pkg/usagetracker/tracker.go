@@ -217,7 +217,7 @@ func (c *Config) ValidateForUsageTracker() error {
 		return err
 	}
 
-	if c.IdleTimeout <= 0 || c.IdleTimeout > time.Hour {
+	if c.IdleTimeout <= 0 || c.IdleTimeout >= time.Hour {
 		return fmt.Errorf("invalid usage-tracker idle timeout %q, should be greater than 0 and less than 1 hour", c.IdleTimeout)
 	}
 
