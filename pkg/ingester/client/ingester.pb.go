@@ -309,8 +309,7 @@ func (m *LabelValues) GetValues() []string {
 }
 
 type SeriesCountsRequest struct {
-	// What to count. The ingester refuses a walk that would hold more than the tenant's cardinality estimate memory
-	// limit in series refs, gathered series, groups and hashes.
+	// What to count.
 	cardinalitypb.CountQuery `protobuf:"bytes,1,opt,name=query,proto3,embedded=query" json:"query"`
 }
 
@@ -4142,10 +4141,11 @@ type IngesterClient interface {
 	// The listing order of the labels is not guaranteed.
 	LabelValuesCardinality(ctx context.Context, in *LabelValuesCardinalityRequest, opts ...grpc.CallOption) (Ingester_LabelValuesCardinalityClient, error)
 	// SeriesCounts counts the series in the head and the ingester's local blocks that match the matchers and have a
-	// chunk in the window, grouped by one label, from the series' chunk metas without reading samples. A request over
-	// max_groups is refused with ResourceExhausted before counting when one local block inside the window, with no
-	// matchers, already holds more values, and while counting once the groups pass it. The answer is streamed: the
-	// first message carries every field, the next ones only more groups. Experimental.
+	// chunk in the window, grouped by one label, from the series' chunk metas without reading samples. A request is
+	// refused with ResourceExhausted over max_groups, before counting when one local block inside the window, with no
+	// matchers, already holds more values, and while counting once the groups pass it; and when the walk would hold
+	// more than the tenant's cardinality estimate memory limit in series refs, gathered series, groups and hashes. The
+	// answer is streamed: the first message carries every field, the next ones only more groups. Experimental.
 	SeriesCounts(ctx context.Context, in *SeriesCountsRequest, opts ...grpc.CallOption) (Ingester_SeriesCountsClient, error)
 	ActiveSeries(ctx context.Context, in *ActiveSeriesRequest, opts ...grpc.CallOption) (Ingester_ActiveSeriesClient, error)
 	// SearchLabelNames streams label names matching the search filter.
@@ -4477,10 +4477,11 @@ type IngesterServer interface {
 	// The listing order of the labels is not guaranteed.
 	LabelValuesCardinality(*LabelValuesCardinalityRequest, Ingester_LabelValuesCardinalityServer) error
 	// SeriesCounts counts the series in the head and the ingester's local blocks that match the matchers and have a
-	// chunk in the window, grouped by one label, from the series' chunk metas without reading samples. A request over
-	// max_groups is refused with ResourceExhausted before counting when one local block inside the window, with no
-	// matchers, already holds more values, and while counting once the groups pass it. The answer is streamed: the
-	// first message carries every field, the next ones only more groups. Experimental.
+	// chunk in the window, grouped by one label, from the series' chunk metas without reading samples. A request is
+	// refused with ResourceExhausted over max_groups, before counting when one local block inside the window, with no
+	// matchers, already holds more values, and while counting once the groups pass it; and when the walk would hold
+	// more than the tenant's cardinality estimate memory limit in series refs, gathered series, groups and hashes. The
+	// answer is streamed: the first message carries every field, the next ones only more groups. Experimental.
 	SeriesCounts(*SeriesCountsRequest, Ingester_SeriesCountsServer) error
 	ActiveSeries(*ActiveSeriesRequest, Ingester_ActiveSeriesServer) error
 	// SearchLabelNames streams label names matching the search filter.

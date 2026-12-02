@@ -38,19 +38,21 @@ service StoreGateway {
   rpc SearchLabelValues(thanos.SearchLabelValuesRequest) returns (stream thanos.SearchResultBatch);
 
   // SeriesCounts counts the series in the given blocks that match the matchers and have a chunk in the window,
-  // grouped by one label. A block inside the window with no matchers or hashes is counted from
-  // its postings offsets table alone when that table is cheaper than reading its series entries; otherwise it reads
-  // postings and series entries. The groups are streamed in value
-  // order, in batches; the first message carries every other field, and a response has at least one message. With
-  // no matchers, a request over max_groups is refused with ResourceExhausted before any postings offsets table is
-  // walked when one block inside the window holds more distinct values of group_by, from the index-header's samples;
-  // and after counting when the groups are more. Experimental.
+  // grouped by one label. A block inside the window with no matchers or hashes is counted from its postings offsets
+  // table alone when that table is cheaper than reading its series entries; otherwise it reads postings and series
+  // entries. The groups are streamed in value order, in batches; the first message carries every other field, and a
+  // response has at least one message. A request is refused with ResourceExhausted over max_groups, with no matchers
+  // before any postings offsets table is walked when one block inside the window holds more distinct values of
+  // group_by, from the index-header's samples, and after counting when the groups are more; and before the memory is
+  // taken when it would hold more than the tenant's cardinality estimate memory limit in expanded postings, groups
+  // and hashes. Experimental.
   rpc SeriesCounts(SeriesCountsRequest) returns (stream SeriesCountsResponse);
 
   // BlockSeriesCounts counts the series of each value of group_by in each given block on its own, from the label's
   // postings offsets table alone, whatever the block's time range. No postings and no series entries are read. A
   // request is refused with ResourceExhausted before a block's offsets are read when the block holds more than
-  // max_groups distinct values from the index-header's samples, and after reading when it holds more. Each message
+  // max_groups distinct values from the index-header's samples, and after reading when it holds more; and when the
+  // offsets and groups would hold more than the tenant's cardinality estimate memory limit. Each message
   // carries the groups of one block, in value order; a block whose groups do not fit in one message is sent as
   // several messages with the same block_id, and a block without groups as one message. The first message also
   // carries series_counted and stats; its block_id is empty when this store-gateway holds none of the blocks.
@@ -61,8 +63,7 @@ service StoreGateway {
 }
 
 message SeriesCountsRequest {
-  // What to count. The store-gateway refuses a request that would hold more than the tenant's cardinality estimate
-  // memory limit in expanded postings, groups and hashes, before the memory is taken.
+  // What to count.
   cardinalitypb.CountQuery query = 1 [
     (gogoproto.embed) = true,
     (gogoproto.nullable) = false
