@@ -1,0 +1,36 @@
+# Local overrides for scripts/run-local.sh: every process writes its Antithesis assertions to
+# .local/sdk, and the driver's eventually only runs when EVENTUALLY_AFTER_SECONDS is set.
+x-sdk: &sdk
+  volumes:
+    - ../.local/sdk:/sdk
+
+services:
+  distributor:
+    <<: *sdk
+    environment:
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /sdk/distributor.jsonl
+  ingester-zone-a-0:
+    volumes:
+      - ingester-zone-a-0:/data
+      - blocks:/blocks
+      - ../.local/sdk:/sdk
+    environment:
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /sdk/ingester-zone-a-0.jsonl
+  ingester-zone-a-1:
+    volumes:
+      - ingester-zone-a-1:/data
+      - ../.local/sdk:/sdk
+    environment:
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /sdk/ingester-zone-a-1.jsonl
+  ingester-zone-a-2:
+    volumes:
+      - ingester-zone-a-2:/data
+      - ../.local/sdk:/sdk
+    environment:
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /sdk/ingester-zone-a-2.jsonl
+  driver:
+    <<: *sdk
+    environment:
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /sdk/driver.jsonl
+      EVENTUALLY_DISABLED: ${EVENTUALLY_DISABLED:-1}
+      EVENTUALLY_AFTER_SECONDS: ${EVENTUALLY_AFTER_SECONDS:-0}

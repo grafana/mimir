@@ -1,0 +1,109 @@
+# The ingester-wal-replay workload: Mimir with ingest storage, a distributor and three ingesters,
+# one per Kafka partition, and the driver. Each ingester runs Mimir under a supervisor that the
+# driver asks to kill or stop Mimir, which then replays its WAL. The ingesters vary the settings
+# that change how the WAL is written and replayed. Images are built by scripts/build.sh.
+name: ingester-wal-replay
+
+x-mimir: &mimir
+  image: walrp-mimir:latest
+  platform: linux/amd64
+  depends_on:
+    kafka:
+      condition: service_healthy
+
+services:
+  kafka:
+    image: confluentinc/cp-kafka:8.3.2
+    container_name: kafka
+    hostname: kafka
+    platform: linux/amd64
+    environment:
+      CLUSTER_ID: zH1GDqcNTzGMDCXm5VZQdg
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_DEFAULT_REPLICATION_FACTOR: "1"
+      KAFKA_NUM_PARTITIONS: "3"
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+      KAFKA_LOG4J_ROOT_LOGLEVEL: WARN
+      KAFKA_LOG4J_LOGGERS: kafka=WARN,kafka.controller=WARN,state.change.logger=WARN,org.apache.kafka=WARN
+    healthcheck:
+      test: kafka-broker-api-versions --bootstrap-server localhost:9092 || exit 1
+      start_period: 10s
+      interval: 5s
+      timeout: 10s
+      retries: 60
+
+  distributor:
+    <<: *mimir
+    container_name: distributor
+    hostname: distributor
+    entrypoint: ["/usr/local/bin/mimir"]
+    command: ["-config.file=/etc/mimir/mimir.yaml", "-target=distributor", "-log.level=warn"]
+
+  # Ships blocks to the bucket, with one-page WAL segments, replayed by one goroutine.
+  ingester-zone-a-0:
+    <<: *mimir
+    container_name: ingester-zone-a-0
+    hostname: ingester-zone-a-0
+    command:
+      - /usr/local/bin/mimir
+      - -config.file=/etc/mimir/mimir.yaml
+      - -target=ingester
+      - -blocks-storage.tsdb.ship-interval=15s
+      - -blocks-storage.tsdb.wal-segment-size-bytes=32768
+      - -blocks-storage.tsdb.wal-replay-concurrency=1
+    volumes:
+      - ingester-zone-a-0:/data
+      - blocks:/blocks
+
+  # Compresses the WAL, and writes a chunk snapshot when it stops gracefully.
+  ingester-zone-a-1:
+    <<: *mimir
+    container_name: ingester-zone-a-1
+    hostname: ingester-zone-a-1
+    command:
+      - /usr/local/bin/mimir
+      - -config.file=/etc/mimir/mimir.yaml
+      - -target=ingester
+      - -blocks-storage.tsdb.wal-compression-enabled=true
+      - -blocks-storage.tsdb.memory-snapshot-on-shutdown=true
+    volumes:
+      - ingester-zone-a-1:/data
+
+  # Compacts the head as soon as a block range can no longer be appended to.
+  ingester-zone-a-2:
+    <<: *mimir
+    container_name: ingester-zone-a-2
+    hostname: ingester-zone-a-2
+    command:
+      - /usr/local/bin/mimir
+      - -config.file=/etc/mimir/mimir.yaml
+      - -target=ingester
+      - -blocks-storage.tsdb.timely-head-compaction-enabled=true
+      - -blocks-storage.tsdb.wal-segment-size-bytes=131072
+    volumes:
+      - ingester-zone-a-2:/data
+
+  driver:
+    image: walrp-driver:latest
+    container_name: driver
+    hostname: driver
+    platform: linux/amd64
+    depends_on:
+      - distributor
+      - ingester-zone-a-0
+      - ingester-zone-a-1
+      - ingester-zone-a-2
+
+volumes:
+  blocks:
+  ingester-zone-a-0:
+  ingester-zone-a-1:
+  ingester-zone-a-2:

@@ -1,0 +1,85 @@
+# Mimir with ingest storage for the ingester-wal-replay workload: a distributor and three
+# ingesters, one per Kafka partition. The TSDB settings make the head and WAL lifecycle happen
+# within minutes, so that short timelines reach compactions, WAL checkpoints, head GC, idle
+# compactions and idle TSDB closing between restarts. docker-compose.yaml varies the WAL and
+# shipping settings per ingester.
+multitenancy_enabled: true
+
+common:
+  storage:
+    backend: filesystem
+    filesystem:
+      dir: /blocks
+
+ingest_storage:
+  enabled: true
+  kafka:
+    address: kafka:9092
+    topic: mimir-ingest
+    auto_create_topic_default_partitions: 3
+    last_produced_offset_poll_interval: 500ms
+    consumer_group_offset_commit_interval: 1s
+    # Appends of each tenant and source run on several shards with small batches, so that
+    # the series of one fetch are appended concurrently.
+    ingestion_concurrency_max: 4
+    ingestion_concurrency_batch_size: 5
+    ingestion_concurrency_estimated_bytes_per_sample: 1
+    ingestion_concurrency_target_flushes_per_shard: 1
+    ingestion_concurrency_queue_capacity: 3
+
+ingester:
+  push_grpc_method_enabled: false
+  active_series_metrics_idle_timeout: 1m
+  use_ingester_owned_series_for_limits: true
+  ring:
+    num_tokens: 1
+    replication_factor: 1
+  partition_ring:
+    min_partition_owners_count: 1
+    min_partition_owners_duration: 5s
+    delete_inactive_partition_after: 1h
+
+blocks_storage:
+  tsdb:
+    dir: /data/tsdb
+    block_ranges_period: [1m]
+    retention_period: 3m
+    # Ingesters don't ship blocks, as with block-builders, unless docker-compose.yaml sets
+    # -blocks-storage.tsdb.ship-interval.
+    ship_interval: 0s
+    head_compaction_interval: 5s
+    head_compaction_idle_timeout: 1m
+    close_idle_tsdb_timeout: 2m
+    close_idle_tsdb_when_shipping_disabled: true
+    wal_segment_size_bytes: 65536
+    out_of_order_capacity_max: 8
+    early_head_compaction_min_in_memory_series: 600
+    early_head_compaction_min_estimated_series_reduction_percentage: 10
+
+querier:
+  query_store_after: 1m
+
+memberlist:
+  join_members:
+    - distributor
+    - ingester-zone-a-0
+    - ingester-zone-a-1
+    - ingester-zone-a-2
+  rejoin_interval: 10s
+
+limits:
+  native_histograms_ingestion_enabled: true
+  ingestion_rate: 10000000
+  ingestion_burst_size: 20000000
+  max_global_series_per_user: 0
+  max_global_series_per_metric: 0
+  max_global_exemplars_per_user: 2000
+  out_of_order_time_window: 5m
+  early_head_compaction_owned_series_threshold: 300
+  early_head_compaction_min_estimated_series_reduction_percentage: 10
+
+server:
+  log_level: info
+
+usage_stats:
+  enabled: false

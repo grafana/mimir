@@ -1,0 +1,9 @@
+*
+!go.mod
+!go.sum
+!vendor
+!cmd/mimir
+!pkg
+!antithesis/ingester-wal-replay/go.mod
+!antithesis/ingester-wal-replay/go.sum
+!antithesis/ingester-wal-replay/mimir
