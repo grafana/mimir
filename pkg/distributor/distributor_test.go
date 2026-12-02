@@ -898,6 +898,9 @@ func TestDistributor_PushInstanceLimits(t *testing.T) {
 					config.DefaultLimits.MaxIngestionRate = testData.ingestionRateLimit
 					config.DefaultLimits.MaxInflightPushRequests = testData.inflightLimit
 					config.DefaultLimits.MaxInflightPushRequestsBytes = testData.inflightBytesLimit
+					// The test ticks the ingestion rate itself and expects exact rates, so a tick
+					// from the running distributor between its pushes would break them.
+					config.ingestionRateTickPeriod = time.Hour
 				},
 			})
 
