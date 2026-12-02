@@ -222,6 +222,7 @@
 * [BUGFIX] Mimirtool: Stop `mimirtool rules get` from printing the API request path to stdout before the rule group, which made the output invalid YAML. #17440
 * [BUGFIX] Distributor: Preserve rule outputs with HA labels when the ruler writes through a remote distributor. For outputs whose replica label was previously removed, instant queries can see both series identities during the upgrade and the query lookback window that follows. #17552
 * [BUGFIX] Ingester, block-builder: Fix per-tenant TSDBs reloading blocks and m-mapping head chunks every second instead of every minute, which increased CPU usage since Mimir 3.1.0. #17555
+* [BUGFIX] Ruler: Fix the restoration of the `for` state of alerts failing with `attempted to read series at index N from ingester chunks stream, but the stream has series with index M`, which caused alerts to lose their original activation time after a ruler restart or rule group move. The series of `ALERTS_FOR_STATE` are now read in the order they are streamed by the ingesters. #17388
 
 ### Mixin
 
