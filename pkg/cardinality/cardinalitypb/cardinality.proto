@@ -15,14 +15,11 @@ message CountQuery {
   // Window in milliseconds, [start_ms, end_ms). A series counts if one of its chunks overlaps it.
   int64 start_ms = 2;
   int64 end_ms = 3;
-  reserved 4, 5;
   // Label to group by. Empty means __name__.
-  string group_by = 6;
+  string group_by = 4;
   // If set, each group carries its series' label-set hashes instead of a count, so the caller can union them across
   // sources that share series.
-  bool hashes = 7;
-  reserved 8;
-  reserved 9, 10;
+  bool hashes = 5;
 }
 
 message LabelMatcher {
@@ -41,7 +38,6 @@ message SeriesCountGroup {
   repeated int64 counts = 2;
   // The label-set hashes of the group's series, sorted within each part, when the request asked for hashes.
   repeated uint64 hashes = 3;
-  reserved 4;
   // The block the count is of, as a ULID string, in an answer counted per block. Empty otherwise.
-  string block_id = 5;
+  string block_id = 4;
 }
