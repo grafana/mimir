@@ -148,10 +148,19 @@ jobs:
         run: make BUILD_IN_CONTAINER=false check-mixin-mimirtool-rules
       - name: Check Jsonnet Manifests
         run: make BUILD_IN_CONTAINER=false check-jsonnet-manifests
+      - uses: ./.github/actions/install-rustanka
       - name: Check Jsonnet Getting Started
+        env:
+          TANKA_BIN: rtk
+          # The runner captures stdout, so enable rendering without a terminal.
+          TANKA_DANGEROUS_ALLOW_REDIRECT: "true"
         run: make BUILD_IN_CONTAINER=false check-jsonnet-getting-started
       - name: Check Jsonnet Tests
-        run: make BUILD_IN_CONTAINER=false check-jsonnet-tests
+        env:
+          TANKA_BIN: rtk
+        run: |
+          make BUILD_IN_CONTAINER=false jsonnet-conftest-test
+          python3 operations/mimir-tests/check-generated.py
 
   lint-helm:
     runs-on: ubuntu-x64
