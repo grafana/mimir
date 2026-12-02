@@ -228,6 +228,11 @@ func (t *trackerStore) loadSnapshot(data []byte, now time.Time) error {
 			if err := snapshot.Err(); err != nil {
 				return fmt.Errorf("failed to read series timestamp %d: %w", i, err)
 			}
+			// clock.ToMinutes never returns 2 hours or more. A series with such a timestamp would never expire, or
+			// make the shard panic when it is stored.
+			if snapshotTs >= 2*60 {
+				return fmt.Errorf("invalid snapshot format, series timestamp %s out of bounds", snapshotTs)
+			}
 			if expirationWatermark.GreaterThan(snapshotTs) {
 				// We're not interested in this series, it was about to be evicted.
 				continue
