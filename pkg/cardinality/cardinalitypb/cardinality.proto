@@ -20,6 +20,8 @@ message CountQuery {
   // If set, each group carries its series' label-set hashes instead of a count, so the caller can union them across
   // sources that share series.
   bool hashes = 5;
+  // The most distinct values of group_by, so groups, the answer may hold. 0 means no limit.
+  int64 max_groups = 6;
 }
 
 message LabelMatcher {

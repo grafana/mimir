@@ -15,9 +15,9 @@ import (
 // would read as an ordinary label that no series has.
 var ErrQueryShard = errors.New("a cardinality estimate can't select a query shard (" + sharding.ShardLabel + ")")
 
-// CounterForQuery validates q and the max_groups of the request that carries it. It returns the options q counts
-// with, the group-by label filled in, a counter for them and q's matchers.
-func CounterForQuery(q *cardinalitypb.CountQuery, maxGroups int64) (CounterOptions, *SeriesCounter, []*labels.Matcher, error) {
+// CounterForQuery validates q. It returns the options q counts with, the group-by label filled in, a counter for
+// them and q's matchers.
+func CounterForQuery(q *cardinalitypb.CountQuery) (CounterOptions, *SeriesCounter, []*labels.Matcher, error) {
 	opts := CounterOptions{
 		MinT:    q.StartMs,
 		MaxT:    q.EndMs,
@@ -29,7 +29,7 @@ func CounterForQuery(q *cardinalitypb.CountQuery, maxGroups int64) (CounterOptio
 		return opts, nil, nil, err
 	}
 	opts.GroupBy = counter.GroupBy()
-	if maxGroups < 0 {
+	if q.MaxGroups < 0 {
 		return opts, nil, nil, errors.New("max_groups can't be negative")
 	}
 	matchers, err := cardinalitypb.FromLabelMatchers(q.Matchers)

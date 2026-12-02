@@ -41,7 +41,10 @@ service StoreGateway {
   // grouped by one label. A block inside the window with no matchers or hashes is counted from
   // its postings offsets table alone when that table is cheaper than reading its series entries; otherwise it reads
   // postings and series entries. The groups are streamed in value
-  // order, in batches; the first message carries every other field, and a response always has one. Experimental.
+  // order, in batches; the first message carries every other field, and a response always has one. With no matchers,
+  // or with per_block, a request over max_groups is refused with ResourceExhausted before any postings offsets table
+  // is walked when one block (inside the window, unless per_block) holds more distinct values of group_by, from the
+  // index-header's samples; and after counting when the groups are more. Experimental.
   rpc SeriesCounts(SeriesCountsRequest) returns (stream SeriesCountsResponse);
 
   // When adding more read-path methods here, please update store_gateway_read_path_routes_regex in operations/mimir-mixin/config.libsonnet as well as needed.
@@ -56,15 +59,10 @@ message SeriesCountsRequest {
   ];
   // Blocks to count, as ULID strings. Blocks this store-gateway does not hold are left out of the response's block_ids.
   repeated string block_ids = 2;
-  // The most groups the answer may have. With no matchers, or with per_block, a request is refused with
-  // ResourceExhausted before any postings offsets table is walked when one block (inside the window, unless per_block) holds more
-  // distinct values of group_by than this, from the index-header's samples; and after counting when the groups are
-  // more. 0 means no limit.
-  int64 max_groups = 3;
   // If set, every block is counted on its own from the group-by label's postings offsets table alone, whatever the
   // window, and each group carries its block_id. No postings and no series entries are read. Not allowed with
   // matchers or hashes; max_groups then applies to each block.
-  bool per_block = 4;
+  bool per_block = 3;
 }
 
 message SeriesCountsResponse {

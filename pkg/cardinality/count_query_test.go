@@ -18,8 +18,8 @@ func TestCounterForQuery(t *testing.T) {
 		labels.MustNewMatcher(labels.MatchEqual, "job", "a"),
 		labels.MustNewMatcher(labels.MatchNotRegexp, "pod", "p.+"),
 	}
-	q := &cardinalitypb.CountQuery{Matchers: cardinalitypb.ToLabelMatchers(want), StartMs: 10, EndMs: 70}
-	opts, counter, matchers, err := CounterForQuery(q, 5)
+	q := &cardinalitypb.CountQuery{Matchers: cardinalitypb.ToLabelMatchers(want), StartMs: 10, EndMs: 70, MaxGroups: 5}
+	opts, counter, matchers, err := CounterForQuery(q)
 	require.NoError(t, err)
 	assert.Equal(t, CounterOptions{MinT: 10, MaxT: 70, GroupBy: model.MetricNameLabel}, opts)
 	assert.Equal(t, model.MetricNameLabel, counter.GroupBy())
@@ -29,18 +29,17 @@ func TestCounterForQuery(t *testing.T) {
 	}
 
 	for name, tc := range map[string]struct {
-		q         cardinalitypb.CountQuery
-		maxGroups int64
-		want      string
+		q    cardinalitypb.CountQuery
+		want string
 	}{
 		"an empty window":            {q: cardinalitypb.CountQuery{StartMs: 10, EndMs: 10}, want: "must be after its start"},
-		"negative max_groups":        {q: cardinalitypb.CountQuery{EndMs: 10}, maxGroups: -1, want: "max_groups can't be negative"},
+		"negative max_groups":        {q: cardinalitypb.CountQuery{EndMs: 10, MaxGroups: -1}, want: "max_groups can't be negative"},
 		"an unknown matcher type":    {q: cardinalitypb.CountQuery{EndMs: 10, Matchers: []cardinalitypb.LabelMatcher{{Type: 7, Name: "job"}}}, want: "invalid matcher type 7"},
 		"a query shard":              {q: cardinalitypb.CountQuery{EndMs: 10, Matchers: []cardinalitypb.LabelMatcher{{Type: labels.MatchEqual, Name: "__query_shard__", Value: "1_of_2"}}}, want: "can't select a query shard"},
 		"a regex that doesn't parse": {q: cardinalitypb.CountQuery{EndMs: 10, Matchers: []cardinalitypb.LabelMatcher{{Type: labels.MatchRegexp, Name: "job", Value: "("}}}, want: "missing closing"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, _, _, err := CounterForQuery(&tc.q, tc.maxGroups)
+			_, _, _, err := CounterForQuery(&tc.q)
 			assert.ErrorContains(t, err, tc.want)
 		})
 	}

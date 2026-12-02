@@ -121,7 +121,7 @@ type seriesCountsState struct {
 }
 
 func newSeriesCountsState(req *storegatewaypb.SeriesCountsRequest, maxMemoryBytes uint64) (*seriesCountsState, error) {
-	opts, counter, matchers, err := cardinality.CounterForQuery(&req.CountQuery, req.MaxGroups)
+	opts, counter, matchers, err := cardinality.CounterForQuery(&req.CountQuery)
 	if err != nil {
 		return nil, err
 	}

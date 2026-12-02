@@ -293,7 +293,7 @@ func (w *seriesCountsWalk) hold(b uint64) error {
 
 // newSeriesCountsWalk validates req. max_groups is the caller's to set: the querier bounds it by the tenant's.
 func (i *Ingester) newSeriesCountsWalk(userID string, req *client.SeriesCountsRequest) (*seriesCountsWalk, error) {
-	counterOpts, counter, matchers, err := cardinality.CounterForQuery(&req.CountQuery, req.MaxGroups)
+	counterOpts, counter, matchers, err := cardinality.CounterForQuery(&req.CountQuery)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}

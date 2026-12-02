@@ -41,8 +41,10 @@ service Ingester {
   rpc LabelValuesCardinality(LabelValuesCardinalityRequest) returns (stream LabelValuesCardinalityResponse) {}
 
   // SeriesCounts counts the series in the head and the ingester's local blocks that match the matchers and have a
-  // chunk in the window, grouped by one label, from the series' chunk metas without reading samples. The answer is streamed: the first message carries
-  // every field, the next ones only more groups. Experimental.
+  // chunk in the window, grouped by one label, from the series' chunk metas without reading samples. A request over
+  // max_groups is refused with ResourceExhausted before counting when one local block inside the window, with no
+  // matchers, already holds more values, and while counting once the groups pass it. The answer is streamed: the
+  // first message carries every field, the next ones only more groups. Experimental.
   rpc SeriesCounts(SeriesCountsRequest) returns (stream SeriesCountsResponse) {}
 
   rpc ActiveSeries(ActiveSeriesRequest) returns (stream ActiveSeriesResponse) {}
@@ -87,10 +89,6 @@ message SeriesCountsRequest {
     (gogoproto.embed) = true,
     (gogoproto.nullable) = false
   ];
-  // The most distinct values of group_by, so groups, the answer may hold. The request is refused with
-  // ResourceExhausted before counting when one local block inside the window, with no matchers, already holds more
-  // values, and while counting once the groups pass it. 0 means no limit.
-  int64 max_groups = 2;
 }
 
 message SeriesCountsResponse {
