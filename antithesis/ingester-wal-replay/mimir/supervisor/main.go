@@ -4,9 +4,9 @@
 // driver can make an ingester replay its WAL at any time. It is the container's main process.
 //
 // POST /restart?signal=KILL|TERM signals the child and starts it again once it exits. A child
-// that exits without being asked to is started again too, and reported. SIGTERM and SIGINT are
-// passed on to the child, and the supervisor exits once the child does, so the container stops
-// cleanly when Antithesis or Docker stops it.
+// that exits without being asked to is started again too, and reported if it crashed. SIGTERM and
+// SIGINT are passed on to the child, and the supervisor exits once the child does, so the
+// container stops cleanly when Antithesis or Docker stops it.
 package main
 
 import (
@@ -70,10 +70,16 @@ func main() {
 	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
 		sig := <-signals
-		log.Printf("supervisor: received %s, stopping the child", sig)
 		s.mu.Lock()
 		s.stopping = true
+		exiting := s.requested
 		s.mu.Unlock()
+		if exiting {
+			// Mimir handles only the first SIGTERM: another one would kill it during its graceful shutdown.
+			log.Printf("supervisor: received %s, waiting for the child that is already exiting", sig)
+			return
+		}
+		log.Printf("supervisor: received %s, stopping the child", sig)
 		s.signal(sig.(syscall.Signal))
 	}()
 
@@ -112,6 +118,9 @@ func (s *supervisor) run() int {
 		err := cmd.Wait()
 		close(exited)
 		code := cmd.ProcessState.ExitCode()
+		if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			code = 128 + int(status.Signal())
+		}
 
 		s.mu.Lock()
 		requested, stopping, uptime := s.requested, s.stopping, time.Since(s.started)
@@ -119,18 +128,18 @@ func (s *supervisor) run() int {
 		log.Printf("supervisor: child pid %d exited after %s: %v (requested: %t)", cmd.Process.Pid, uptime.Round(time.Millisecond), err, requested)
 
 		if stopping {
-			if code < 0 {
-				code = 1
-			}
 			return code
 		}
 		if !requested {
-			assert.Unreachable("ingester process exited without being asked to", map[string]any{
-				"host":      hostname(),
-				"exit_code": code,
-				"error":     fmt.Sprint(err),
-				"uptime_s":  uptime.Seconds(),
-			})
+			// Mimir exits with status 1 when it fails to start, for example while Kafka is down,
+			// and expects to be restarted. Go exits with status 2 on a panic or a fatal runtime error.
+			if code == 2 {
+				assert.Unreachable("Mimir crashed with a Go panic or fatal error", map[string]any{
+					"host":     hostname(),
+					"error":    fmt.Sprint(err),
+					"uptime_s": uptime.Seconds(),
+				})
+			}
 			// Don't spin if the process can't start.
 			time.Sleep(time.Second)
 		}

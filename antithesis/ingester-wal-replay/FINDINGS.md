@@ -29,7 +29,22 @@ mimir-prometheus commit that Mimir vendors (`6a42cfadc`).
   logged. An appender that adds a sample, exemplar or metadata record for a series with the flag,
   that it didn't create, logs the series record too, before its own records
   (`declareIfRecordNotLogged`). Whichever appender logs first declares the series. WAL replay
-  skips a second record of a series it already knows under the same reference, instead of mapping
-  the reference to itself and resetting the series. As a side effect, a series whose creator failed
+  skips a second record of a series that the replay itself already declared under the same
+  reference, instead of mapping the reference to itself and resetting the series; series loaded
+  from a chunk snapshot keep the previous handling. As a side effect, a series whose creator failed
   to log its record (the error case described in `Commit`) gets declared by the next appender that
-  appends to it.
+  appends to it. The `tsdb` test suite passes with the fix, and the head tests pass with `-race`.
+
+## 2. A crash while an idle TSDB is deleted leaves a partial TSDB that the next startup opens (fixed)
+
+- **Found by:** code reading while designing the workload's idle-tenant actions.
+- **Mechanism:** `closeAndDeleteUserTSDBIfIdle` closes an idle tenant's TSDB and deletes its
+  directory with `os.RemoveAll`, which removes entries in directory order. A crash in the middle
+  leaves part of the directory, and `findUserIDsWithTSDBOnFilesystem` opens any non-empty tenant
+  directory at the next startup. WAL segments left without the checkpoint before them replay
+  samples of series that only the checkpoint declared, which are unknown series references; a gap
+  between segments makes the TSDB, and so the ingester, fail to start.
+- **Fix (Mimir):** `deleteTSDBDir` renames the directory to `<tenant>~deleting`, syncs the parent
+  directory, then deletes it. Tenant IDs can't contain `~`, so the name can't be a tenant's.
+  At startup, `findUserIDsWithTSDBOnFilesystem` deletes such directories instead of opening them.
+  `TestIngester_DeletedIdleTSDBIsNotReopenedAfterCrash` fails without the fix.

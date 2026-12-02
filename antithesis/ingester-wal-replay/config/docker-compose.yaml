@@ -40,12 +40,12 @@ services:
       timeout: 10s
       retries: 60
 
+  # Under the supervisor too, which restarts Mimir when it fails to start while Kafka is down.
   distributor:
     <<: *mimir
     container_name: distributor
     hostname: distributor
-    entrypoint: ["/usr/local/bin/mimir"]
-    command: ["-config.file=/etc/mimir/mimir.yaml", "-target=distributor", "-log.level=warn"]
+    command: ["/usr/local/bin/mimir", "-config.file=/etc/mimir/mimir.yaml", "-target=distributor", "-log.level=warn"]
 
   # Ships blocks to the bucket, with one-page WAL segments, replayed by one goroutine.
   ingester-zone-a-0:

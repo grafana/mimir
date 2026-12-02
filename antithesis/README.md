@@ -11,7 +11,9 @@ lost from its head.
 
 `config/docker-compose.yaml`: Mimir with ingest storage (Kafka), a distributor, and three ingesters,
 one per partition, plus the driver. Each ingester runs Mimir under `mimir/supervisor`, which kills
-or stops Mimir when the driver asks and starts it again, so that it replays its WAL. The TSDB
+or stops Mimir when the driver asks and starts it again, so that it replays its WAL. The
+supervisor also restarts Mimir when it exits by itself, as it does when it can't reach Kafka at
+startup; the distributor runs under it for that reason. The TSDB
 settings in `mimir/mimir.yaml` make the head and WAL lifecycle happen within minutes: 1m blocks,
 small WAL segments, 10s head compaction checks, 1m idle compaction, idle TSDB closing, early
 compaction, and a 5m out-of-order window. The ingesters differ in WAL segment size, replay
@@ -38,7 +40,8 @@ at each place the TSDB reports unknown references:
 | WAL replay found the series record of an earlier segment's unknown series | Unreachable |
 | WBL replay found records of series without a series record | Unreachable |
 | chunk snapshot replay found records of series without a series record | Unreachable |
-| ingester process exited without being asked to | Unreachable (supervisor) |
+| Mimir crashed with a Go panic or fatal error | Unreachable (supervisor) |
+| ingester failed to open an existing TSDB | Unreachable (ingester) |
 | ingesters serve again after faults stop and a final restart | Always (driver's eventually) |
 
 Exploration assertions in the TSDB, the ingester and the driver mark the situations that lead
