@@ -118,6 +118,7 @@ func (m *CountQuery) GetMaxGroups() int64 {
 }
 
 type LabelMatcher struct {
+	// The values are labels.MatchType.
 	Type  github_com_prometheus_prometheus_model_labels.MatchType `protobuf:"varint,1,opt,name=type,proto3,casttype=github.com/prometheus/prometheus/model/labels.MatchType" json:"type,omitempty"`
 	Name  string                                                  `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	Value string                                                  `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`

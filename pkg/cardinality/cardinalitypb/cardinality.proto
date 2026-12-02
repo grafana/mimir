@@ -25,6 +25,7 @@ message CountQuery {
 }
 
 message LabelMatcher {
+  // The values are labels.MatchType.
   int64 type = 1 [(gogoproto.casttype) = "github.com/prometheus/prometheus/model/labels.MatchType"];
   string name = 2;
   string value = 3;
