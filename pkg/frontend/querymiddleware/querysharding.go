@@ -129,7 +129,10 @@ func (s *querySharding) Do(ctx context.Context, r MetricsQueryRequest) (Response
 		timeRange = types.NewRangeQueryTimeRangeFromMilliseconds(r.GetStart(), r.GetEnd(), r.GetStep())
 	}
 
-	// The sharder's estimator reads the cardinality estimate from the request hints in the context.
+	// The sharder's estimator reads the cardinality estimate from the request hints in the context,
+	// but the hints aren't in the context yet. If the context already has hints, r's hints are the
+	// current hints for this request, so it is correct to replace them. Only the non-MQE cardinality
+	// estimation middleware puts an estimate in the hints, so only that approach needs this.
 	shardingCtx := ContextWithRequestHints(ctx, r.GetHints())
 	shardedQuery, err := s.sharder.Shard(shardingCtx, tenantIDs, queryExpr, r.GetQuery(), timeRange, r.GetLookbackDelta(), requestedShardCount, totalQueries)
 	if err != nil {
