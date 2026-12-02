@@ -121,3 +121,29 @@ mimir-prometheus commit that Mimir vendors (`6a42cfadc`).
   replays the WAL instead. The head GC removes a series from the references index only if the
   reference resolves to that series, so that WALs written by earlier versions don't lose the
   second series.
+
+## 5. WBL records of series deleted after out-of-order compaction (fixed, no data loss)
+
+- **Found by:** Antithesis run `147f6ded1149bf49973e4b416653008a-67-43` (build with fixes 1–4),
+  property "WBL replay found records of series without a series record", on ingester-zone-a-1 in
+  two independent histories, at restarts from chunk snapshots.
+- **Mechanism:** the out-of-order compaction (`NewOOOCompactionHead`) cuts a new WBL segment
+  before it m-maps each series' out-of-order head chunk, so samples appended in between are in the
+  compacted block and in the WBL segment that the compaction keeps. The head GC then deletes series
+  whose out-of-order data was compacted and that have no in-order data. Until the next compaction
+  truncates that segment, a restart can find WBL records of a series it doesn't know: from a chunk
+  snapshot, which holds only live series, or after a WAL checkpoint that dropped the series record
+  (it runs before the WBL truncation in the same compaction cycle). The skipped samples are in a
+  block already, so nothing is lost; the warning is noise that hides real unknown references.
+- **Evidence:** WBL segment 3 of tenant-0 begins with records under refs 277, 281 and 288, whose
+  series the head deleted after the compaction that cut it; the snapshot holds the series again
+  under new refs only. In the other history, refs 61, 74, 86 and 113 have a single series record and
+  aren't in the snapshot. Every skipped sample is in an out-of-order block.
+- **Reproduction:** `TestWBLReplay_FindsSeriesGarbageCollectedAfterOOOCompaction`, with a WAL
+  checkpoint and with a chunk snapshot (mimir-prometheus).
+- **Fix:** the head GC remembers the series it deletes that had out-of-order data, with the WBL
+  segment that was current, until the WBL truncation removes that segment
+  (`wblDeletedSeries`). WAL checkpoints keep their series records, and chunk snapshots declare them
+  without data, so a restart recreates them and replays their WBL records (as for any WBL record
+  of already compacted data). If a live series has the same labels under another reference, the
+  snapshot is skipped, as for finding 3.
