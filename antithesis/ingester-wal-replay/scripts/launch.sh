@@ -17,7 +17,7 @@ DESCRIPTION=${2:-ingester WAL replay}
 
 DIR=$(cd "$(dirname "$0")/.." && pwd)
 "${DIR}/scripts/build.sh"
-snouty validate "${DIR}/config"
+snouty validate --timeout 10m "${DIR}/config"
 snouty launch --launcher basic_test \
     --config "${DIR}/config" \
     --test-name ingester-wal-replay \
