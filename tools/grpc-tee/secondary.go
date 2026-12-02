@@ -17,7 +17,7 @@ type SecondaryCall interface {
 	Run() error
 	PushReqFrame(frame *Frame) error
 	Cancel(cause error)
-	Close()
+	CloseSend()
 }
 
 func NewSecondaryCall(
@@ -49,7 +49,7 @@ func (NoOpSecondaryCall) Run() error { return nil }
 
 func (NoOpSecondaryCall) PushReqFrame(_ *Frame) error { return nil }
 
-func (NoOpSecondaryCall) Close() {}
+func (NoOpSecondaryCall) CloseSend() {}
 
 func (NoOpSecondaryCall) Cancel(_ error) {}
 
@@ -81,10 +81,6 @@ func newActiveSecondaryCall(
 // PushReqFrame enqueues a request frame to send to the secondary backend.
 // Caller is responsible for copying frame before push if necessary to prevent concurrent access.
 func (sc *ActiveSecondaryCall) PushReqFrame(frame *Frame) error {
-	if sc.stream.Context().Err() != nil {
-		// Stream/Context errors will bubble up from the Run funcs
-		return nil
-	}
 	select {
 	case sc.reqFrameBuffer <- frame:
 	default:
@@ -119,7 +115,7 @@ func (sc *ActiveSecondaryCall) runSend() error {
 		case <-sc.stream.Context().Done():
 			// The secondary gRPC call is done: completed, canceled, or deadline exceeded.
 			// Only the stream's SendMsg or RecvMsg will have the full error value if one exists;
-			// exit cleanly and let any error bubble up from the RecvMsg call in RunRecv.
+			// exit cleanly and let any error bubble up from the RecvMsg call in runRecv.
 			return nil
 		case reqFrame, ok := <-sc.reqFrameBuffer:
 			if !ok {
@@ -149,7 +145,7 @@ func (sc *ActiveSecondaryCall) runSend() error {
 
 func (sc *ActiveSecondaryCall) runRecv() error {
 	for {
-		var frame Frame // Allocate fresh on each loop for now to minimize memory management.
+		var frame Frame
 		recvErr := sc.stream.RecvMsg(&frame)
 		if recvErr == nil {
 			sc.resCollector.PushSecondary(frame)
@@ -170,20 +166,6 @@ func (sc *ActiveSecondaryCall) Cancel(cause error) {
 	sc.streamCancel(cause)
 }
 
-func (sc *ActiveSecondaryCall) Close() {
+func (sc *ActiveSecondaryCall) CloseSend() {
 	close(sc.reqFrameBuffer)
-}
-
-// isInternalCancel reports whether the cancel cause comes from the lifecycle logic of the tee.
-// The Run funcs end without an error for these causes.
-func isInternalCancel(cause error) bool {
-	if cause == nil {
-		return false
-	}
-	var drainTimeoutErr SecondaryDrainTimeoutErr
-	return errors.Is(cause, SecondaryReqBufferFullErr{}) ||
-		errors.Is(cause, InboundCallRecvErr{}) ||
-		errors.Is(cause, InboundCallCanceledErr{}) ||
-		errors.As(cause, &drainTimeoutErr) ||
-		errors.Is(cause, teeStoppedError{})
 }
