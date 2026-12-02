@@ -1104,7 +1104,7 @@ func TestSchedulerQueryComponentQueueMetrics(t *testing.T) {
 	const (
 		dequeuesName   = "cortex_query_scheduler_query_component_queue_dequeues_total"
 		dequeuesHeader = `
-			# HELP cortex_query_scheduler_query_component_queue_dequeues_total Total number of times that querier workers dequeued a request, per query component queue.
+			# HELP cortex_query_scheduler_query_component_queue_dequeues_total Total number of times that querier workers dequeued a request, per query component queue. With -query-scheduler.fixed-query-component-priority-enabled, priority_query_component is the fixed priority query component of the worker. The outcome is priority when the request came from that query component, and walk when it came from another query component.
 			# TYPE cortex_query_scheduler_query_component_queue_dequeues_total counter
 `
 		deletionsName   = "cortex_query_scheduler_query_component_queue_deletions_total"
@@ -1126,10 +1126,10 @@ func TestSchedulerQueryComponentQueueMetrics(t *testing.T) {
 
 	// The scheduler's query components have series before the first dequeue.
 	requireCounters(`
-		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="ingester"} 0
-		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="ingester-and-store-gateway"} 0
-		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="store-gateway"} 0
-		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="unknown"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",priority_query_component="",query_component="ingester"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",priority_query_component="",query_component="ingester-and-store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",priority_query_component="",query_component="store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",priority_query_component="",query_component="unknown"} 0
 	`, `
 		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester"} 0
 		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester-and-store-gateway"} 0
@@ -1144,10 +1144,10 @@ func TestSchedulerQueryComponentQueueMetrics(t *testing.T) {
 	enqueue("tenant-a", storeGatewayQueueDimension)
 	drainScheduler(t, scheduler)
 	requireCounters(`
-		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="ingester"} 2
-		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="ingester-and-store-gateway"} 0
-		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="store-gateway"} 1
-		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="unknown"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",priority_query_component="",query_component="ingester"} 2
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",priority_query_component="",query_component="ingester-and-store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",priority_query_component="",query_component="store-gateway"} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",priority_query_component="",query_component="unknown"} 0
 	`, `
 		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester"} 1
 		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester-and-store-gateway"} 0
@@ -1163,11 +1163,11 @@ func TestSchedulerQueryComponentQueueMetrics(t *testing.T) {
 	enqueue("tenant-b", "other")
 	drainScheduler(t, scheduler)
 	requireCounters(`
-		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="ingester"} 3
-		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="ingester-and-store-gateway"} 0
-		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="other"} 1
-		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="store-gateway"} 1
-		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="unknown"} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",priority_query_component="",query_component="ingester"} 3
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",priority_query_component="",query_component="ingester-and-store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",priority_query_component="",query_component="other"} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",priority_query_component="",query_component="store-gateway"} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",priority_query_component="",query_component="unknown"} 1
 	`, `
 		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester"} 2
 		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester-and-store-gateway"} 0
@@ -1175,6 +1175,40 @@ func TestSchedulerQueryComponentQueueMetrics(t *testing.T) {
 		cortex_query_scheduler_query_component_queue_deletions_total{query_component="store-gateway"} 1
 		cortex_query_scheduler_query_component_queue_deletions_total{query_component="unknown"} 1
 	`)
+}
+
+// With fixed priority, the dequeue counter has the fixed priority query component of the worker, and whether the
+// request came from that query component or from a walk.
+func TestSchedulerQueryComponentQueueMetrics_FixedQueryComponentPriority(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	s, _, _ := setupScheduler(t, reg, func(cfg *Config) { cfg.FixedQueryComponentPriorityEnabled = true })
+
+	for i, dim := range []string{ingesterQueueDimension, storeGatewayQueueDimension} {
+		require.NoError(t, s.queue.Enqueue(&SchedulerRequest{UserID: "tenant-a", QueryID: uint64(i), AdditionalQueueDimensions: []string{dim}}, func() {}))
+	}
+	conn := queue.NewUnregisteredConsumerWorkerConn(t.Context(), "querier-1")
+	require.NoError(t, s.queue.AwaitRegisterQuerierWorkerConn(conn))
+	t.Cleanup(func() { s.queue.SubmitUnregisterQuerierWorkerConn(conn) })
+
+	// Worker 0 has ingester as its fixed priority query component.
+	// It dequeues the ingester request first, then walks to store-gateway.
+	idx := queue.FirstTenant()
+	for range 2 {
+		_, next, err := s.queue.AwaitRequestForQuerier(queue.NewConsumerWorkerDequeueRequest(conn, idx))
+		require.NoError(t, err)
+		idx = next
+	}
+
+	// Each fixed priority query component has a priority series before its first dequeue.
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP cortex_query_scheduler_query_component_queue_dequeues_total Total number of times that querier workers dequeued a request, per query component queue. With -query-scheduler.fixed-query-component-priority-enabled, priority_query_component is the fixed priority query component of the worker. The outcome is priority when the request came from that query component, and walk when it came from another query component.
+		# TYPE cortex_query_scheduler_query_component_queue_dequeues_total counter
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="priority",priority_query_component="ingester",query_component="ingester"} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="priority",priority_query_component="ingester-and-store-gateway",query_component="ingester-and-store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="priority",priority_query_component="store-gateway",query_component="store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="priority",priority_query_component="unknown",query_component="unknown"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="walk",priority_query_component="ingester",query_component="store-gateway"} 1
+	`), "cortex_query_scheduler_query_component_queue_dequeues_total"))
 }
 
 func TestSchedulerMaxQueueLengthMetric(t *testing.T) {
@@ -2533,4 +2567,48 @@ func TestSchedulerQueueDurationLabelJoinsTheQueueDimensions(t *testing.T) {
 		}
 	}
 	require.Equal(t, []string{ingesterQueueDimension + ":" + strongReadConsistencyQueueDimension}, labelValues)
+}
+
+// With fixed priority, cortex_query_scheduler_connected_querier_clients counts the querier worker connections
+// by their fixed priority query component.
+func TestScheduler_FixedQueryComponentPriority_ConnectedQuerierClients(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	s, _, _ := setupScheduler(t, reg, func(cfg *Config) { cfg.FixedQueryComponentPriorityEnabled = true })
+
+	for range 6 {
+		require.NoError(t, s.queue.AwaitRegisterQuerierWorkerConn(queue.NewUnregisteredConsumerWorkerConn(t.Context(), "querier-1")))
+	}
+
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP cortex_query_scheduler_connected_querier_clients Number of querier worker clients currently connected to the query-scheduler.
+		# TYPE cortex_query_scheduler_connected_querier_clients gauge
+		cortex_query_scheduler_connected_querier_clients{query_component="ingester"} 2
+		cortex_query_scheduler_connected_querier_clients{query_component="ingester-and-store-gateway"} 1
+		cortex_query_scheduler_connected_querier_clients{query_component="store-gateway"} 2
+		cortex_query_scheduler_connected_querier_clients{query_component="unknown"} 1
+	`), "cortex_query_scheduler_connected_querier_clients"))
+}
+
+// With the strong read consistency entry, cortex_query_scheduler_connected_querier_clients also counts the querier worker
+// connections that have strong-read-consistency as their fixed priority query component.
+func TestScheduler_FixedQueryComponentPriorityStrongReadConsistency_ConnectedQuerierClients(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	s, _, _ := setupScheduler(t, reg, func(cfg *Config) {
+		cfg.FixedQueryComponentPriorityEnabled = true
+		cfg.FixedQueryComponentPriorityStrongReadConsistencyEnabled = true
+	})
+
+	for range 6 {
+		require.NoError(t, s.queue.AwaitRegisterQuerierWorkerConn(queue.NewUnregisteredConsumerWorkerConn(t.Context(), "querier-1")))
+	}
+
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP cortex_query_scheduler_connected_querier_clients Number of querier worker clients currently connected to the query-scheduler.
+		# TYPE cortex_query_scheduler_connected_querier_clients gauge
+		cortex_query_scheduler_connected_querier_clients{query_component="ingester"} 2
+		cortex_query_scheduler_connected_querier_clients{query_component="ingester-and-store-gateway"} 1
+		cortex_query_scheduler_connected_querier_clients{query_component="store-gateway"} 1
+		cortex_query_scheduler_connected_querier_clients{query_component="strong-read-consistency"} 1
+		cortex_query_scheduler_connected_querier_clients{query_component="unknown"} 1
+	`), "cortex_query_scheduler_connected_querier_clients"))
 }

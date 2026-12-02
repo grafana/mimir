@@ -4,6 +4,7 @@ package scheduler
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"sync"
 	"testing"
@@ -23,7 +24,10 @@ func newTestSchedulerQueueWithLimits(t *testing.T, l Limits) *schedulerQueue {
 	cfg := Config{}
 	flagext.DefaultValues(&cfg)
 	cfg.MaxOutstandingPerTenant = 5
+	return newTestSchedulerQueueWithConfig(t, cfg, l)
+}
 
+func newTestSchedulerQueueWithConfig(t *testing.T, cfg Config, l Limits) *schedulerQueue {
 	sq, err := newSchedulerQueue(
 		cfg,
 		l,
@@ -151,6 +155,98 @@ func TestSchedulerQueue_StrongReadConsistencyRequestGoesToItsOwnQueueNode(t *tes
 			}
 			require.Same(t, eventual, received[0])
 			require.Same(t, strong, received[1])
+		})
+	}
+}
+
+// With -query-scheduler.fixed-query-component-priority-enabled, worker 0 of a querier dequeues from the ingester queue first.
+// Without it, worker 0 dequeues from the queue that the tree created first.
+func TestSchedulerQueue_FixedQueryComponentPriority(t *testing.T) {
+	for _, tc := range []struct {
+		enabled  bool
+		expected string
+	}{
+		{enabled: false, expected: storeGatewayQueueDimension},
+		{enabled: true, expected: ingesterQueueDimension},
+	} {
+		t.Run(fmt.Sprintf("enabled=%t", tc.enabled), func(t *testing.T) {
+			cfg := Config{}
+			flagext.DefaultValues(&cfg)
+			cfg.MaxOutstandingPerTenant = 5
+			cfg.FixedQueryComponentPriorityEnabled = tc.enabled
+			sq := newTestSchedulerQueueWithConfig(t, cfg, &limits{})
+
+			for i, dim := range []string{storeGatewayQueueDimension, ingesterQueueDimension} {
+				require.NoError(t, sq.Enqueue(&SchedulerRequest{UserID: "tenant-a", QueryID: uint64(i), AdditionalQueueDimensions: []string{dim}}, func() {}))
+			}
+			conn := queue.NewUnregisteredConsumerWorkerConn(t.Context(), "querier-1")
+			require.NoError(t, sq.AwaitRegisterQuerierWorkerConn(conn))
+			t.Cleanup(func() { sq.SubmitUnregisterQuerierWorkerConn(conn) })
+
+			// Dequeue both requests, because the queue does not stop while it holds a request.
+			var dequeued []string
+			idx := queue.FirstTenant()
+			for range 2 {
+				item, next, err := sq.AwaitRequestForQuerier(queue.NewConsumerWorkerDequeueRequest(conn, idx))
+				require.NoError(t, err)
+				req, ok := item.(*SchedulerRequest)
+				require.True(t, ok)
+				dequeued = append(dequeued, req.ExpectedQueryComponentName())
+				idx = next
+			}
+			require.Equal(t, tc.expected, dequeued[0])
+		})
+	}
+}
+
+// With -query-scheduler.fixed-query-component-priority-strong-read-consistency-enabled, worker 3 of a querier dequeues
+// from the strong-read-consistency queue first, and worker 4 dequeues from the unknown queue first.
+func TestSchedulerQueue_FixedQueryComponentPriority_StrongReadConsistency(t *testing.T) {
+	for _, tc := range []struct {
+		workerID int
+		expected string
+	}{
+		{workerID: 3, expected: strongReadConsistencyQueueDimension},
+		{workerID: 4, expected: queue.UnknownDimension},
+	} {
+		t.Run(fmt.Sprintf("worker=%d", tc.workerID), func(t *testing.T) {
+			cfg := Config{}
+			flagext.DefaultValues(&cfg)
+			cfg.MaxOutstandingPerTenant = 5
+			cfg.FixedQueryComponentPriorityEnabled = true
+			cfg.FixedQueryComponentPriorityStrongReadConsistencyEnabled = true
+			sq := newTestSchedulerQueueWithConfig(t, cfg, &limits{})
+
+			requestDimensions := [][]string{{ingesterQueueDimension}, {ingesterQueueDimension, strongReadConsistencyQueueDimension}, nil}
+			for i, dims := range requestDimensions {
+				require.NoError(t, sq.Enqueue(&SchedulerRequest{UserID: "tenant-a", QueryID: uint64(i), AdditionalQueueDimensions: dims}, func() {}))
+			}
+			var conns []*queue.ConsumerWorkerConn
+			for range tc.workerID + 1 {
+				conn := queue.NewUnregisteredConsumerWorkerConn(t.Context(), "querier-1")
+				require.NoError(t, sq.AwaitRegisterQuerierWorkerConn(conn))
+				conns = append(conns, conn)
+			}
+			t.Cleanup(func() {
+				for _, conn := range conns {
+					sq.SubmitUnregisterQuerierWorkerConn(conn)
+				}
+			})
+			worker := conns[tc.workerID]
+			require.Equal(t, tc.workerID, worker.WorkerID)
+
+			// Dequeue all requests, because the queue does not stop while it holds a request.
+			var dequeued []string
+			idx := queue.FirstTenant()
+			for range requestDimensions {
+				item, next, err := sq.AwaitRequestForQuerier(queue.NewConsumerWorkerDequeueRequest(worker, idx))
+				require.NoError(t, err)
+				req, ok := item.(*SchedulerRequest)
+				require.True(t, ok)
+				dequeued = append(dequeued, req.ExpectedQueryComponentName())
+				idx = next
+			}
+			require.Equal(t, tc.expected, dequeued[0])
 		})
 	}
 }

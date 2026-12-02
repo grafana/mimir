@@ -70,9 +70,10 @@ func newUnstartedTestQueueWith(tb testing.TB, maxOutstandingPerTenant int, opts 
 		m.enqueueDuration,
 		&ReservationMetrics{Slots: m.reservationSlots, Rejected: m.rejectedReservations, IdleSlots: m.idleSlots},
 		&DimensionMetrics{
-			Dequeues:      f.NewCounterVec(prometheus.CounterOpts{Name: "test_dimension_dequeues"}, []string{"dimension"}),
+			Dequeues:      f.NewCounterVec(prometheus.CounterOpts{Name: "test_dimension_dequeues"}, []string{"dimension", "priority_dimension", "outcome"}),
 			NodeDeletions: f.NewCounterVec(prometheus.CounterOpts{Name: "test_dimension_node_deletions"}, []string{"dimension"}),
 		},
+		nil,
 	)
 	require.NoError(tb, err)
 	return q, m

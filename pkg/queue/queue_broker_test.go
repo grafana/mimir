@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -66,7 +68,7 @@ func assertExpectedValuesOnDequeue(t *testing.T, qb *queueBroker, lastTenantInde
 // handle queries for any tenant, as tenant queues are added and removed
 
 func TestQueues_NoShuffleSharding(t *testing.T) {
-	qb := newQueueBroker(0, 0, nil)
+	qb := newQueueBroker(0, 0, nil, nil)
 	assert.NotNil(t, qb)
 	assert.NoError(t, isConsistent(qb))
 
@@ -206,7 +208,7 @@ func TestQueues_NoShuffleSharding(t *testing.T) {
 
 func TestQueuesRespectMaxTenantQueueSizeWithSubQueues(t *testing.T) {
 	maxTenantQueueSize := 100
-	qb := newQueueBroker(maxTenantQueueSize, 0, nil)
+	qb := newQueueBroker(maxTenantQueueSize, 0, nil, nil)
 	additionalQueueDimensions := map[int][]string{
 		0: {UnknownDimension},
 		1: {ingesterQueueDimension},
@@ -295,7 +297,7 @@ func TestQueuesRespectMaxTenantQueueSizeWithSubQueues(t *testing.T) {
 }
 
 func TestQueuesOnTerminatingConsumer(t *testing.T) {
-	qb := newQueueBroker(0, 0, nil)
+	qb := newQueueBroker(0, 0, nil, nil)
 	assert.NotNil(t, qb)
 	assert.NoError(t, isConsistent(qb))
 
@@ -372,7 +374,7 @@ func TestQueuesOnTerminatingConsumer(t *testing.T) {
 }
 
 func TestQueues_ConsumerDistribution(t *testing.T) {
-	qb := newQueueBroker(0, 0, nil)
+	qb := newQueueBroker(0, 0, nil, nil)
 	assert.NotNil(t, qb)
 	assert.NoError(t, isConsistent(qb))
 
@@ -450,7 +452,7 @@ func TestQueuesConsistency(t *testing.T) {
 	}
 	for testName, testData := range tests {
 		t.Run(testName, func(t *testing.T) {
-			qb := newQueueBroker(0, testData.forgetDelay, nil)
+			qb := newQueueBroker(0, testData.forgetDelay, nil, nil)
 			assert.NotNil(t, qb)
 			assert.NoError(t, isConsistent(qb))
 
@@ -506,7 +508,7 @@ func TestQueues_ForgetDelay(t *testing.T) {
 	)
 
 	now := time.Now()
-	qb := newQueueBroker(0, forgetDelay, nil)
+	qb := newQueueBroker(0, forgetDelay, nil, nil)
 	assert.NotNil(t, qb)
 	assert.NoError(t, isConsistent(qb))
 
@@ -613,7 +615,7 @@ func TestQueues_ForgetDelay_ShouldCorrectlyHandleConsumerReconnectingBeforeForge
 	)
 
 	now := time.Now()
-	qb := newQueueBroker(0, forgetDelay, nil)
+	qb := newQueueBroker(0, forgetDelay, nil, nil)
 	assert.NotNil(t, qb)
 	assert.NoError(t, isConsistent(qb))
 
@@ -836,7 +838,7 @@ func getNextTenantForConsumer(qb *queueBroker, lastTenantIndex int, consumerID s
 }
 
 func newTestQueueBroker(maxTenantQueueSize int) *queueBroker {
-	return newQueueBroker(maxTenantQueueSize, 0, nil)
+	return newQueueBroker(maxTenantQueueSize, 0, nil, nil)
 }
 
 func TestQueueBroker_ReserveForTenant(t *testing.T) {
@@ -1098,4 +1100,97 @@ func TestQueueBroker_RejectedPlainEnqueueDoesNotDuplicateTenantOrderEntry(t *tes
 		}
 	}
 	require.Equal(t, 1, count, "tenant-a must appear in the tenant order exactly once")
+}
+
+// With fixed priority queue dimensions, a worker keeps its priority queue dimension
+// when the tree deletes the empty node of that dimension and creates it again.
+func TestQueueBroker_FixedPriorityQueueDimensions(t *testing.T) {
+	qb := newQueueBroker(10, 0, nil, []string{"ingester", "store-gateway", "ingester-and-store-gateway", UnknownDimension})
+	qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1"))
+
+	enqueue := func(queueDimension, obj string) {
+		require.NoError(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-1", queueDimension: queueDimension, item: obj}, 0))
+	}
+	dequeue := func(workerID int) Item {
+		item, _, _, err := qb.dequeueItemForConsumer(&ConsumerWorkerDequeueRequest{
+			ConsumerWorkerConn: &ConsumerWorkerConn{ConsumerID: "consumer-1", WorkerID: workerID},
+			lastTenantIndex:    TenantIndex{-1},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, item)
+		return item.item
+	}
+
+	enqueue("ingester", "ing-1")
+	enqueue("store-gateway", "sg-1")
+	enqueue("store-gateway", "sg-2")
+	require.Equal(t, "ing-1", dequeue(0))
+
+	enqueue("ingester", "ing-2")
+	require.Equal(t, "ing-2", dequeue(0))
+	require.Equal(t, "sg-1", dequeue(1))
+}
+
+// An empty list of fixed priority queue dimensions selects the default root algorithm, as nil does.
+func TestQueueBroker_EmptyFixedPriorityQueueDimensions(t *testing.T) {
+	qb := newQueueBroker(10, 0, nil, []string{})
+	qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1"))
+
+	require.NoError(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-1", queueDimension: "ingester", item: "ing-1"}, 0))
+	item, _, _, err := qb.dequeueItemForConsumer(&ConsumerWorkerDequeueRequest{
+		ConsumerWorkerConn: &ConsumerWorkerConn{ConsumerID: "consumer-1", WorkerID: 0},
+		lastTenantIndex:    TenantIndex{-1},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, item)
+	require.Equal(t, "ing-1", item.item)
+}
+
+// BenchmarkQueueBroker_DequeueDimensionCounters measures a dequeue with the dimension counters off and on.
+// Each dequeued item goes back to the queue, so the tree keeps its shape.
+func BenchmarkQueueBroker_DequeueDimensionCounters(b *testing.B) {
+	fixedPriority := []string{"ingester", "store-gateway", "ingester-and-store-gateway", UnknownDimension}
+	for _, tc := range []struct {
+		name          string
+		counters      bool
+		fixedPriority []string
+		dimension     string
+	}{
+		{name: "counters=off", dimension: "ingester"},
+		{name: "counters=on", counters: true, dimension: "ingester"},
+		// Worker 0 has ingester as its fixed priority queue dimension.
+		{name: "counters=on/fixed_priority/priority", counters: true, fixedPriority: fixedPriority, dimension: "ingester"},
+		{name: "counters=on/fixed_priority/walk", counters: true, fixedPriority: fixedPriority, dimension: "store-gateway"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var metrics *DimensionMetrics
+			if tc.counters {
+				metrics = &DimensionMetrics{
+					Dequeues:      promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension", "priority_dimension", "outcome"}),
+					NodeDeletions: promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension"}),
+				}
+			}
+			qb := newQueueBroker(1<<30, 0, metrics, tc.fixedPriority)
+			qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(b.Context(), "consumer-1"))
+			for i := range 100 {
+				require.NoError(b, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-1", queueDimension: tc.dimension, item: i}, 0))
+			}
+			req := &ConsumerWorkerDequeueRequest{
+				ConsumerWorkerConn: &ConsumerWorkerConn{ConsumerID: "consumer-1", WorkerID: 0},
+				lastTenantIndex:    TenantIndex{-1},
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				item, _, _, err := qb.dequeueItemForConsumer(req)
+				if err != nil || item == nil {
+					b.Fatalf("dequeue: item %v, error %v", item, err)
+				}
+				if err := qb.enqueueItemBack(item, 0); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

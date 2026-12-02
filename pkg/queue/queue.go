@@ -18,6 +18,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.uber.org/atomic"
+
+	"github.com/grafana/mimir/pkg/queue/tree"
 )
 
 const (
@@ -64,13 +66,16 @@ type ReservationMetrics struct {
 }
 
 // DimensionMetrics holds the metrics of the first-layer queue nodes. Both counter vectors are
-// required, and each must have exactly one label. The queue sets that label to the queue dimension
-// of the node.
+// required. The queue sets the first label of each to the queue dimension of the node.
 type DimensionMetrics struct {
 	// Dequeues counts the dequeues, per queue dimension. An item that goes back to the queue after a
-	// failed dispatch counts again at its next dequeue.
+	// failed dispatch counts again at its next dequeue. It must have 3 labels. The second label is the
+	// fixed priority queue dimension of the consumer-worker. The third label is priority for a dequeue
+	// from that queue dimension, and walk for a dequeue from another queue dimension. Without fixed
+	// priority, both labels are empty.
 	Dequeues *prometheus.CounterVec
-	// NodeDeletions counts the dequeues that emptied and deleted the node of a queue dimension.
+	// NodeDeletions counts the dequeues that emptied and deleted the node of a queue dimension. It
+	// must have exactly one label.
 	NodeDeletions *prometheus.CounterVec
 }
 
@@ -104,6 +109,10 @@ type Queue struct {
 
 	// metrics for reporting
 	connectedConsumerWorkers *atomic.Int64
+	// fixedPriorityQueueDimensions is nil without fixed priority.
+	fixedPriorityQueueDimensions []string
+	// connectedConsumerWorkersByFixedPriority counts the connected consumer-workers by their fixed priority queue dimension.
+	connectedConsumerWorkersByFixedPriority map[string]*atomic.Int64
 	// metrics are broken out with "user" label for backwards compat, despite update to "tenant" terminology
 	queueLength       *prometheus.GaugeVec   // per user
 	discardedRequests *prometheus.CounterVec // per user
@@ -246,6 +255,9 @@ type producerOpResult struct {
 // A caller that never reserves slots can pass a nil reservationMetrics. The queue then uses
 // reservation metrics that no registry exposes. A nil dimensionMetrics turns the dimension
 // counters off.
+//
+// With an empty fixedPriorityQueueDimensions, a consumer-worker's priority queue dimension depends on the queue dimensions that exist.
+// Otherwise WorkerID % len(fixedPriorityQueueDimensions) selects it.
 func New(
 	log log.Logger,
 	maxOutstandingPerTenant int,
@@ -256,6 +268,7 @@ func New(
 	enqueueDuration prometheus.Histogram,
 	reservationMetrics *ReservationMetrics,
 	dimensionMetrics *DimensionMetrics,
+	fixedPriorityQueueDimensions []string,
 ) (*Queue, error) {
 	if reservationMetrics == nil {
 		reservationMetrics = &ReservationMetrics{
@@ -294,7 +307,14 @@ func New(
 		waitingDequeueRequestsToDispatch:      list.New(),
 		waitingDequeueRequestsToDispatchCount: atomic.NewInt64(0),
 
-		queueBroker: newQueueBroker(maxOutstandingPerTenant, forgetDelay, dimensionMetrics),
+		queueBroker: newQueueBroker(maxOutstandingPerTenant, forgetDelay, dimensionMetrics, fixedPriorityQueueDimensions),
+	}
+	if len(fixedPriorityQueueDimensions) > 0 {
+		q.fixedPriorityQueueDimensions = fixedPriorityQueueDimensions
+		q.connectedConsumerWorkersByFixedPriority = make(map[string]*atomic.Int64, len(fixedPriorityQueueDimensions))
+		for _, dim := range fixedPriorityQueueDimensions {
+			q.connectedConsumerWorkersByFixedPriority[dim] = atomic.NewInt64(0)
+		}
 	}
 
 	q.Service = services.NewBasicService(q.starting, q.running, q.stop).WithName("request queue")
@@ -744,6 +764,15 @@ func (q *Queue) GetConnectedConsumerWorkersMetric() float64 {
 	return float64(q.connectedConsumerWorkers.Load())
 }
 
+// GetConnectedConsumerWorkersByFixedPriorityMetric returns the number of connected consumer-workers
+// with queueDimension as their fixed priority queue dimension.
+func (q *Queue) GetConnectedConsumerWorkersByFixedPriorityMetric(queueDimension string) float64 {
+	if c, ok := q.connectedConsumerWorkersByFixedPriority[queueDimension]; ok {
+		return float64(c.Load())
+	}
+	return 0
+}
+
 func (q *Queue) AwaitRegisterConsumerWorkerConn(conn *ConsumerWorkerConn) error {
 	return q.awaitConsumerWorkerOperation(conn, registerConnection)
 }
@@ -835,11 +864,19 @@ func (q *Queue) processConsumerWorkerOperation(consumerWorkerOp *consumerWorkerO
 
 func (q *Queue) processRegisterConsumerWorkerConn(conn *ConsumerWorkerConn) (resharded bool) {
 	q.connectedConsumerWorkers.Inc()
-	return q.queueBroker.addConsumerWorkerConn(conn)
+	resharded = q.queueBroker.addConsumerWorkerConn(conn)
+	// addConsumerWorkerConn sets the WorkerID.
+	if len(q.fixedPriorityQueueDimensions) > 0 {
+		q.connectedConsumerWorkersByFixedPriority[tree.FixedPriorityNode(q.fixedPriorityQueueDimensions, conn.WorkerID)].Inc()
+	}
+	return resharded
 }
 
 func (q *Queue) processUnregisterConsumerWorkerConn(conn *ConsumerWorkerConn) (resharded bool) {
 	q.connectedConsumerWorkers.Dec()
+	if len(q.fixedPriorityQueueDimensions) > 0 {
+		q.connectedConsumerWorkersByFixedPriority[tree.FixedPriorityNode(q.fixedPriorityQueueDimensions, conn.WorkerID)].Dec()
+	}
 	return q.queueBroker.removeConsumerWorkerConn(conn, time.Now())
 }
 

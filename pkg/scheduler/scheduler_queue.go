@@ -29,6 +29,8 @@ type schedulerQueue struct {
 	queue                     *queue.Queue
 	queryComponentUtilization *QueryComponentUtilization
 	limits                    Limits
+	// fixedPriorityQueueDimensions is nil without fixed priority.
+	fixedPriorityQueueDimensions []string
 
 	subservicesWatcher *services.FailureWatcher
 }
@@ -45,6 +47,14 @@ func newSchedulerQueue(
 	reservationMetrics *queue.ReservationMetrics,
 	queryComponentQueueMetrics *queue.DimensionMetrics,
 ) (*schedulerQueue, error) {
+	var fixedPriorityQueueDimensions []string
+	if cfg.FixedQueryComponentPriorityEnabled {
+		fixedPriorityQueueDimensions = []string{ingesterQueueDimension, storeGatewayQueueDimension, ingesterAndStoreGatewayQueueDimension}
+		if cfg.FixedQueryComponentPriorityStrongReadConsistencyEnabled {
+			fixedPriorityQueueDimensions = append(fixedPriorityQueueDimensions, strongReadConsistencyQueueDimension)
+		}
+		fixedPriorityQueueDimensions = append(fixedPriorityQueueDimensions, queue.UnknownDimension)
+	}
 	q, err := queue.New(
 		logger,
 		cfg.MaxOutstandingPerTenant,
@@ -55,6 +65,7 @@ func newSchedulerQueue(
 		enqueueDuration,
 		reservationMetrics,
 		queryComponentQueueMetrics,
+		fixedPriorityQueueDimensions,
 	)
 	if err != nil {
 		return nil, err
@@ -70,6 +81,8 @@ func newSchedulerQueue(
 		queryComponentUtilization: qcu,
 		limits:                    limits,
 		subservicesWatcher:        services.NewFailureWatcher(),
+
+		fixedPriorityQueueDimensions: fixedPriorityQueueDimensions,
 	}
 	sq.Service = services.NewBasicService(sq.starting, sq.running, sq.stopping).WithName("scheduler queue")
 	return sq, nil
@@ -186,6 +199,10 @@ func (sq *schedulerQueue) SubmitNotifyQuerierShutdown(ctx context.Context, queri
 
 func (sq *schedulerQueue) GetConnectedQuerierWorkersMetric() float64 {
 	return sq.queue.GetConnectedConsumerWorkersMetric()
+}
+
+func (sq *schedulerQueue) GetConnectedQuerierWorkersByFixedPriorityMetric(queryComponent string) float64 {
+	return sq.queue.GetConnectedConsumerWorkersByFixedPriorityMetric(queryComponent)
 }
 
 func (sq *schedulerQueue) IsEmpty() bool {
