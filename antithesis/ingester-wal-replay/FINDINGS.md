@@ -91,3 +91,33 @@ mimir-prometheus commit that Mimir vendors (`6a42cfadc`).
   (`aliasedMmapMaxFile`, cleared once those files are truncated). The next start then replays the
   whole WAL. Persisting the mapping in the snapshot would keep snapshots in those cases, but
   changes the snapshot format.
+
+## 4. A restart from a chunk snapshot reuses series references (fixed)
+
+- **Found by:** Antithesis run `0c0cd18d8b39e9fbbb2b82aedf163dfb-67-37`, property "chunk snapshot
+  replay found records of series without a series record" (3 counterexamples, ingester-zone-a-1,
+  tenant-0). The 3 unknown references were exemplars, but the cause loses samples.
+- **Mechanism:** a restart from a chunk snapshot set the last series reference to the highest
+  reference among the snapshot's series, and replays the WAL only from the snapshot onward. Series
+  that the head garbage collected before the snapshot can have higher references, and their series
+  records are still in older WAL segments and checkpoints, so new series got their references. A
+  later WAL checkpoint kept both series records of each reused reference
+  (`keepSeriesInWALCheckpointFn` keeps a record when any head series has its reference). A WAL
+  replay then created both series under one reference: samples went to the second series, and the
+  head GC after the replay removed the empty first series, and with it the second series from the
+  references index (`stripeSeries.gc` deleted the reference without checking which series it
+  resolved to). The second series lost all its samples, and the snapshot written next omitted it.
+- **Evidence:** `checkpoint.00000010` of tenant-0 had two different series records for each of 29
+  references, such as ref 686 for `walrp_latency_seconds{gen="19",idx="10"}` and then
+  `walrp_requests_total{gen="32",idx="4"}` with its samples and exemplars. About 25 series lost
+  about 50 samples newer than every block. In the same history, the TSDB of tenant-2 failed to open
+  (`out-of-order series added` while writing a block), which failed the ingester's startup.
+- **Reproduction:** `TestChunkSnapshot_DoesNotReuseSeriesRefs` (a new series gets the reference of a
+  garbage collected one, and a later full WAL replay loses its sample) and
+  `TestHead_WALReplayOfReusedSeriesRefKeepsTheNewSeries` (a WAL with two series under one reference)
+  in `tsdb/head_snapshot_series_ref_test.go` (mimir-prometheus).
+- **Fix:** the chunk snapshot records the head's last series reference in a new record type, which
+  a restart loads; a version that doesn't know the record type fails to load the snapshot and
+  replays the WAL instead. The head GC removes a series from the references index only if the
+  reference resolves to that series, so that WALs written by earlier versions don't lose the
+  second series.
