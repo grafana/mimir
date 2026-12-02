@@ -285,7 +285,7 @@ func (i *Ingester) PushWithCleanup(ctx context.Context, req *mimirpb.WriteReques
 		return wrapOrAnnotateWithUser(err, userID)
 	}
 
-	lockState, err := db.acquireAppendLock(req.MinTimestamp())
+	lockState, err := db.acquireAppendLock()
 	if err != nil {
 		return wrapOrAnnotateWithUser(err, userID)
 	}

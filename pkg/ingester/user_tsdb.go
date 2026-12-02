@@ -15,7 +15,6 @@ import (
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/ring"
-	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -81,7 +80,6 @@ func (r tsdbCloseCheckResult) shouldClose() bool {
 
 var (
 	errTSDBForcedCompaction = newTSDBUnavailableError("TSDB Head forced compaction in progress and no write request is currently allowed")
-	errTSDBEarlyCompaction  = newTSDBUnavailableError("TSDB Head early compaction in progress and the write request contains samples overlapping with it")
 	errTSDBClosing          = newTSDBUnavailableError("TSDB is closing")
 	errTSDBNotActive        = newTSDBUnavailableError("TSDB is not active")
 )
@@ -307,8 +305,7 @@ func (u *userTSDB) compactHead(forcedCompactionMaxTime int64) error {
 
 	// Ingestion of samples with a time range overlapping with forced compaction can lead to overlapping blocks.
 	// For this reason, we wait for existing in-flight requests to finish, except the ones that have been intentionally
-	// allowed while forced compaction was in progress because they append samples newer than forcedMaxTime
-	// (requests appending samples older than forcedMaxTime will fail until forced compaction is completed).
+	// allowed while forced compaction was in progress because forcedMaxTime is not math.MaxInt64.
 	u.inFlightAppendsStartedBeforeForcedCompaction.Wait()
 
 	return u.engine().Flush(context.Background(), forcedCompactionMaxTime)
@@ -465,10 +462,8 @@ func (u *userTSDB) shouldCloseTSDB(idleTimeout time.Duration) tsdbCloseCheckResu
 	return tsdbIdle
 }
 
-// acquireAppendLock acquires a lock to append to the per-tenant TSDB. The minTimestamp
-// parameter must specify the lowest timestamp value that is going to be appended to
-// TSDB while the lock is held.
-func (u *userTSDB) acquireAppendLock(minTimestamp int64) (tsdbState, error) {
+// acquireAppendLock acquires a lock to append to the per-tenant TSDB.
+func (u *userTSDB) acquireAppendLock() (tsdbState, error) {
 	u.stateMtx.RLock()
 	defer u.stateMtx.RUnlock()
 
@@ -479,9 +474,6 @@ func (u *userTSDB) acquireAppendLock(minTimestamp int64) (tsdbState, error) {
 	case forceCompacting:
 		if u.forcedCompactionMaxTime == math.MaxInt64 {
 			return u.state, errTSDBForcedCompaction
-		}
-		if minTimestamp <= u.forcedCompactionMaxTime {
-			return u.state, errors.Wrapf(errTSDBEarlyCompaction, "request_min_timestamp: %s allowed_min_timestamp: %s", time.UnixMilli(minTimestamp).String(), time.UnixMilli(u.forcedCompactionMaxTime+1).String())
 		}
 	case closing:
 		return u.state, errTSDBClosing

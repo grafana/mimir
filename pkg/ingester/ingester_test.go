@@ -8713,7 +8713,7 @@ func TestIngester_closeAllTSDB_waitsForInFlightAppends(t *testing.T) {
 	require.NotNil(t, db)
 
 	// Simulate an in-flight append by acquiring the append lock.
-	state, err := db.acquireAppendLock(0)
+	state, err := db.acquireAppendLock()
 	require.NoError(t, err)
 	require.Equal(t, active, state)
 
@@ -9022,7 +9022,7 @@ func TestIngesterNoFlushWithInFlightRequest(t *testing.T) {
 
 	// This mocks a request in flight.
 	db := i.getTSDB(userID)
-	lockState, err := db.acquireAppendLock(0)
+	lockState, err := db.acquireAppendLock()
 	require.NoError(t, err)
 
 	// Flush handler only triggers compactions, but doesn't wait for them to finish. We cannot use ?wait=true here,

@@ -12,6 +12,8 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/ring"
+	"github.com/grafana/dskit/user"
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -22,38 +24,40 @@ import (
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
 	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
 	"github.com/grafana/mimir/pkg/mimirpb"
+	util_test "github.com/grafana/mimir/pkg/util/test"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 func TestUserTSDB_acquireAppendLock(t *testing.T) {
-	t.Run("should allow to acquire the lock during forced compaction if not conflicting with the compaction time range", func(t *testing.T) {
+	t.Run("should allow to acquire the lock during forced compaction, unless compacting the whole head", func(t *testing.T) {
 		db := &userTSDB{}
-
-		state, err := db.acquireAppendLock(20)
-		require.NoError(t, err)
-		db.releaseAppendLock(state)
 
 		ok, _ := db.changeStateToForcedCompaction(active, 20)
 		require.True(t, ok)
 
-		_, err = db.acquireAppendLock(20)
-		require.ErrorIs(t, err, errTSDBEarlyCompaction)
-
-		state, err = db.acquireAppendLock(21)
+		state, err := db.acquireAppendLock()
 		require.NoError(t, err)
 		db.releaseAppendLock(state)
+
+		ok, _ = db.changeState(forceCompacting, active)
+		require.True(t, ok)
+		ok, _ = db.changeStateToForcedCompaction(active, math.MaxInt64)
+		require.True(t, ok)
+
+		_, err = db.acquireAppendLock()
+		require.ErrorIs(t, err, errTSDBForcedCompaction)
 	})
 
 	t.Run("should count all acquired locks in the inflight appends", func(t *testing.T) {
 		db := &userTSDB{}
 
-		stateActive, err := db.acquireAppendLock(20)
+		stateActive, err := db.acquireAppendLock()
 		require.NoError(t, err)
 
 		ok, _ := db.changeStateToForcedCompaction(active, 20)
 		require.True(t, ok)
 
-		stateForcedCompaction, err := db.acquireAppendLock(21)
+		stateForcedCompaction, err := db.acquireAppendLock()
 		require.NoError(t, err)
 
 		// Start a goroutine that will signal once in-flight appends are done.
@@ -83,13 +87,13 @@ func TestUserTSDB_acquireAppendLock(t *testing.T) {
 	t.Run("should count only locks acquired while not force compacting in the inflight appends started before forced compaction", func(t *testing.T) {
 		db := &userTSDB{}
 
-		stateActive, err := db.acquireAppendLock(20)
+		stateActive, err := db.acquireAppendLock()
 		require.NoError(t, err)
 
 		ok, _ := db.changeStateToForcedCompaction(active, 20)
 		require.True(t, ok)
 
-		stateForcedCompaction, err := db.acquireAppendLock(21)
+		stateForcedCompaction, err := db.acquireAppendLock()
 		require.NoError(t, err)
 
 		// Start a goroutine that will signal once in-flight appends are done.
@@ -109,6 +113,98 @@ func TestUserTSDB_acquireAppendLock(t *testing.T) {
 
 		db.releaseAppendLock(stateForcedCompaction)
 	})
+}
+
+func TestPrometheusEngine_nextFlushRange(t *testing.T) {
+	ingester, r, err := prepareIngesterWithBlocksStorage(t, defaultIngesterTestConfig(t), nil, nil)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, ingester, r)
+
+	db, err := ingester.getOrCreateTSDB(userID)
+	require.NoError(t, err)
+	engine := db.prometheus()
+
+	app := engine.db.Appender(t.Context())
+	for _, ts := range []int64{10, 100} {
+		_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "metric_1"), ts, 1)
+		require.NoError(t, err)
+	}
+	require.NoError(t, app.Commit())
+
+	minValidTimeBefore, ok := db.Head().MinInOrderAppendTime()
+	require.True(t, ok)
+
+	// An in-flight append may append samples in the next range to the in-order head.
+	engine.flushMtx.RLock()
+
+	var (
+		done                = make(chan struct{})
+		minTime, maxTime    int64
+		isValid, isLast     bool
+		restoreMinValidTime func()
+	)
+	func() {
+		defer engine.flushMtx.RUnlock()
+
+		go func() {
+			defer close(done)
+			minTime, maxTime, isValid, isLast, restoreMinValidTime = engine.nextFlushRange(300)
+		}()
+
+		select {
+		case <-done:
+			require.FailNow(t, "next range computed while an append is in-flight")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}()
+	<-done
+
+	require.Equal(t, int64(10), minTime)
+	require.Equal(t, int64(100), maxTime)
+	require.True(t, isValid)
+	require.True(t, isLast)
+
+	// Samples in the range, but not after it, can no longer be appended to the in-order head.
+	minValidTime, ok := db.Head().MinInOrderAppendTime()
+	require.True(t, ok)
+	require.Equal(t, int64(101), minValidTime)
+
+	// Samples in the range can be appended to the in-order head again if the range is not compacted.
+	restoreMinValidTime()
+	minValidTime, ok = db.Head().MinInOrderAppendTime()
+	require.True(t, ok)
+	require.Equal(t, minValidTimeBefore, minValidTime)
+}
+
+func TestPrometheusEngine_IngestShouldWaitWhileFlushPicksARange(t *testing.T) {
+	ingester, r, err := prepareIngesterWithBlocksStorage(t, defaultIngesterTestConfig(t), nil, nil)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, ingester, r)
+
+	db, err := ingester.getOrCreateTSDB(userID)
+	require.NoError(t, err)
+	engine := db.prometheus()
+
+	ingested := make(chan error, 1)
+	func() {
+		// Flush holds this lock while it picks a range and raises the head min valid time.
+		engine.flushMtx.Lock()
+		defer engine.flushMtx.Unlock()
+
+		go func() {
+			ingested <- pushSeriesToIngester(user.InjectOrgID(t.Context(), userID), t, ingester, []util_test.Series{{
+				Labels:  labels.FromStrings(model.MetricNameLabel, "metric_1"),
+				Samples: []util_test.Sample{{TS: 10, Val: 1}},
+			}})
+		}()
+
+		select {
+		case err := <-ingested:
+			require.FailNow(t, "ingested while flush is picking a range", "err: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}()
+	require.NoError(t, <-ingested)
 }
 
 func refSet(refs ...storage.SeriesRef) map[storage.SeriesRef]struct{} {

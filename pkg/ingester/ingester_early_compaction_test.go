@@ -499,6 +499,127 @@ func TestIngester_compactBlocksToReduceInMemorySeries_ShouldFailIngestingSamples
 	}}))
 }
 
+func TestIngester_compactBlocksToReduceInMemorySeries_ShouldIngestSamplesOverlappingAnInProgressEarlyCompaction(t *testing.T) {
+	var (
+		ctx         = t.Context()
+		ctxWithUser = user.InjectOrgID(ctx, userID)
+	)
+
+	cfg := defaultIngesterTestConfig(t)
+	cfg.ActiveSeriesMetrics.Enabled = true
+	cfg.ActiveSeriesMetrics.IdleTimeout = 20 * time.Minute
+	cfg.BlocksStorageConfig.TSDB.HeadCompactionInterval = time.Hour // Do not trigger it during the test, so that we trigger it manually.
+	cfg.BlocksStorageConfig.TSDB.EarlyHeadCompactionMinInMemorySeries = 1
+	cfg.BlocksStorageConfig.TSDB.EarlyHeadCompactionMinEstimatedSeriesReductionPercentage = 0
+
+	ingester, r, err := prepareIngesterWithBlocksStorage(t, cfg, nil, nil)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, ingester, r)
+
+	startTime, err := time.Parse(time.RFC3339, "2023-06-24T00:00:00Z")
+	require.NoError(t, err)
+
+	require.NoError(t, pushSeriesToIngester(ctxWithUser, t, ingester, []util_test.Series{{
+		Labels:  labels.FromStrings(model.MetricNameLabel, "metric_1"),
+		Samples: []util_test.Sample{{TS: startTime.UnixMilli(), Val: 1.0}},
+	}}))
+	require.NoError(t, pushSeriesToIngester(ctxWithUser, t, ingester, []util_test.Series{{
+		Labels:  labels.FromStrings(model.MetricNameLabel, "metric_1"),
+		Samples: []util_test.Sample{{TS: startTime.Add(20 * time.Minute).UnixMilli(), Val: 2.0}},
+	}}))
+
+	// Hold an append lock acquired before the early compaction starts, so that the compaction waits for it.
+	db := ingester.getTSDB(userID)
+	lockState, err := db.acquireAppendLock()
+	require.NoError(t, err)
+
+	// TSDB Head early compaction up until startTime + 10m.
+	compactionDone := make(chan struct{})
+	go func() {
+		defer close(compactionDone)
+		ingester.compactBlocksToReduceInMemorySeries(ctx, startTime.Add(30*time.Minute))
+	}()
+
+	func() {
+		defer db.releaseAppendLock(lockState)
+
+		require.Eventually(t, func() bool {
+			db.stateMtx.RLock()
+			defer db.stateMtx.RUnlock()
+			return db.state == forceCompacting
+		}, 5*time.Second, 10*time.Millisecond)
+
+		// Push a sample overlapping the early compaction while it's in progress.
+		require.NoError(t, pushSeriesToIngester(ctxWithUser, t, ingester, []util_test.Series{{
+			Labels:  labels.FromStrings(model.MetricNameLabel, "metric_2"),
+			Samples: []util_test.Sample{{TS: startTime.Add(5 * time.Minute).UnixMilli(), Val: 1.0}},
+		}}))
+	}()
+	<-compactionDone
+
+	// The sample pushed during the early compaction should have been compacted too.
+	userBlocksDir := filepath.Join(ingester.cfg.BlocksStorageConfig.TSDB.Dir, userID)
+	blockIDs := listBlocksInDir(t, userBlocksDir)
+	require.Len(t, blockIDs, 1)
+	assert.Equal(t, model.Matrix{
+		{
+			Metric: map[model.LabelName]model.LabelValue{model.MetricNameLabel: "metric_2"},
+			Values: []model.SamplePair{
+				{Timestamp: model.Time(startTime.Add(5 * time.Minute).UnixMilli()), Value: 1.0},
+			},
+		},
+	}, readMetricSamplesFromBlockDir(t, filepath.Join(userBlocksDir, blockIDs[0].String()), "metric_2"))
+}
+
+func TestIngester_compactBlocksToReduceInMemorySeries_ShouldIngestSamplesInTheRangeOfAFailedEarlyCompaction(t *testing.T) {
+	var (
+		ctx         = t.Context()
+		ctxWithUser = user.InjectOrgID(ctx, userID)
+	)
+
+	cfg := defaultIngesterTestConfig(t)
+	cfg.ActiveSeriesMetrics.Enabled = true
+	cfg.ActiveSeriesMetrics.IdleTimeout = 20 * time.Minute
+	cfg.BlocksStorageConfig.TSDB.HeadCompactionInterval = time.Hour // Do not trigger it during the test, so that we trigger it manually.
+	cfg.BlocksStorageConfig.TSDB.EarlyHeadCompactionMinInMemorySeries = 1
+	cfg.BlocksStorageConfig.TSDB.EarlyHeadCompactionMinEstimatedSeriesReductionPercentage = 0
+
+	ingester, r, err := prepareIngesterWithBlocksStorage(t, cfg, nil, nil)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, ingester, r)
+
+	startTime, err := time.Parse(time.RFC3339, "2023-06-24T00:00:00Z")
+	require.NoError(t, err)
+
+	require.NoError(t, pushSeriesToIngester(ctxWithUser, t, ingester, []util_test.Series{{
+		Labels:  labels.FromStrings(model.MetricNameLabel, "metric_1"),
+		Samples: []util_test.Sample{{TS: startTime.UnixMilli(), Val: 1.0}},
+	}}))
+	require.NoError(t, pushSeriesToIngester(ctxWithUser, t, ingester, []util_test.Series{{
+		Labels:  labels.FromStrings(model.MetricNameLabel, "metric_1"),
+		Samples: []util_test.Sample{{TS: startTime.Add(20 * time.Minute).UnixMilli(), Val: 2.0}},
+	}}))
+
+	// Make the compaction fail: a block that can't be opened makes the TSDB fail to reload blocks after writing the compacted one.
+	userBlocksDir := filepath.Join(ingester.cfg.BlocksStorageConfig.TSDB.Dir, userID)
+	corruptedBlockID := ulid.Make()
+	corruptedBlockDir := filepath.Join(userBlocksDir, corruptedBlockID.String())
+	require.NoError(t, os.Mkdir(corruptedBlockDir, os.ModePerm))
+	require.NoError(t, os.WriteFile(filepath.Join(corruptedBlockDir, "meta.json"), []byte(fmt.Sprintf(`{"ulid":%q,"minTime":0,"maxTime":1,"version":1}`, corruptedBlockID.String())), os.ModePerm))
+
+	// TSDB Head early compaction up until startTime + 10m.
+	ingester.compactBlocksToReduceInMemorySeries(ctx, startTime.Add(30*time.Minute))
+
+	require.NoError(t, os.RemoveAll(corruptedBlockDir))
+	require.Empty(t, listBlocksInDir(t, userBlocksDir))
+
+	// Samples in the range of the failed compaction should be accepted.
+	require.NoError(t, pushSeriesToIngester(ctxWithUser, t, ingester, []util_test.Series{{
+		Labels:  labels.FromStrings(model.MetricNameLabel, "metric_2"),
+		Samples: []util_test.Sample{{TS: startTime.Add(5 * time.Minute).UnixMilli(), Val: 1.0}},
+	}}))
+}
+
 func TestIngester_compactBlocksToReduceInMemorySeries_Concurrency(t *testing.T) {
 	util_test.VerifyNoLeak(t)
 
@@ -541,7 +662,11 @@ func TestIngester_compactBlocksToReduceInMemorySeries_Concurrency(t *testing.T) 
 			cfg.BlocksStorageConfig.TSDB.EarlyHeadCompactionMinInMemorySeries = 1
 			cfg.BlocksStorageConfig.TSDB.EarlyHeadCompactionMinEstimatedSeriesReductionPercentage = 0
 
-			ingester, ring, err := prepareIngesterWithBlocksStorage(t, cfg, nil, nil)
+			// Enable out-of-order ingestion, so that samples overlapping an early compaction are always accepted.
+			limits := defaultLimitsTestConfig()
+			limits.OutOfOrderTimeWindow = model.Duration(time.Hour)
+
+			ingester, ring, err := prepareIngesterWithBlocksStorageAndLimits(t, cfg, limits, nil, "", nil)
 			require.NoError(t, err)
 			startAndWaitHealthy(t, ingester, ring)
 
@@ -591,6 +716,34 @@ func TestIngester_compactBlocksToReduceInMemorySeries_Concurrency(t *testing.T) 
 					}
 				}(i)
 			}
+
+			// Start a writer of samples overlapping the early compactions, which compact up until the lowest timestamp
+			// written by the other writers. Each sample is written to a new series.
+			lateSamples := map[string]int64{}
+
+			writers.Go(func() {
+				for sampleIdx := range numSamplesPerSeries {
+					writerTimesMx.Lock()
+					lowestWriterTimeMilli := slices.Min(writerTimes)
+					writerTimesMx.Unlock()
+
+					// Ensure all writers have written at least 1 batch of samples.
+					if lowestWriterTimeMilli > 0 {
+						metricName := fmt.Sprintf("late_series_%05d", sampleIdx)
+						timestamp := lowestWriterTimeMilli - 50
+
+						require.NoErrorf(t, pushSeriesToIngester(ctxWithUser, t, ingester, []util_test.Series{{
+							Labels:  labels.FromStrings(model.MetricNameLabel, metricName),
+							Samples: []util_test.Sample{{TS: timestamp, Val: float64(sampleIdx)}},
+						}}), "series: %s sample timestamp: %d (%s)", metricName, timestamp, time.UnixMilli(timestamp).String())
+
+						lateSamples[metricName] = timestamp
+					}
+
+					// Throttle.
+					time.Sleep(time.Millisecond)
+				}
+			})
 
 			// Start readers (each reader reads all series).
 			readersAndEarlyCompaction := sync.WaitGroup{}
@@ -710,6 +863,23 @@ func TestIngester_compactBlocksToReduceInMemorySeries_Concurrency(t *testing.T) 
 					require.Equalf(t, expectedValue, sample.Value, "response entry: %d series: %s sample idx: %d", entryIdx, entry.Metric.String(), sampleIdx)
 				}
 			}
+
+			// We expect to read back all samples written overlapping the early compactions. We read them from the
+			// TSDB, because the test stream keeps only the last batch of a QueryStream response.
+			q, err := ingester.getTSDB(userID).Querier(math.MinInt64, math.MaxInt64)
+			require.NoError(t, err)
+
+			actualLateSamples := map[string]int64{}
+			set := q.Select(ctx, false, nil, labels.MustNewMatcher(labels.MatchRegexp, model.MetricNameLabel, "late_series_.*"))
+			for set.Next() {
+				samples, err := storage.ExpandSamples(set.At().Iterator(nil), nil)
+				require.NoError(t, err)
+				require.Lenf(t, samples, 1, "series: %s", set.At().Labels().String())
+				actualLateSamples[set.At().Labels().Get(model.MetricNameLabel)] = samples[0].T()
+			}
+			require.NoError(t, set.Err())
+			require.NoError(t, q.Close())
+			require.Equal(t, lateSamples, actualLateSamples)
 		})
 	}
 }
