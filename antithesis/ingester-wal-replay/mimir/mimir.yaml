@@ -47,7 +47,7 @@ blocks_storage:
     # Ingesters don't ship blocks, as with block-builders, unless docker-compose.yaml sets
     # -blocks-storage.tsdb.ship-interval.
     ship_interval: 0s
-    head_compaction_interval: 5s
+    head_compaction_interval: 10s
     head_compaction_idle_timeout: 1m
     close_idle_tsdb_timeout: 2m
     close_idle_tsdb_when_shipping_disabled: true
@@ -65,7 +65,7 @@ memberlist:
     - ingester-zone-a-0
     - ingester-zone-a-1
     - ingester-zone-a-2
-  rejoin_interval: 10s
+  rejoin_interval: 1m
 
 limits:
   native_histograms_ingestion_enabled: true
@@ -77,6 +77,9 @@ limits:
   out_of_order_time_window: 5m
   early_head_compaction_owned_series_threshold: 300
   early_head_compaction_min_estimated_series_reduction_percentage: 10
+
+runtime_config:
+  file: /etc/mimir/runtime.yaml
 
 server:
   log_level: info

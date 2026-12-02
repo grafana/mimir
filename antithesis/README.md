@@ -13,7 +13,7 @@ lost from its head.
 one per partition, plus the driver. Each ingester runs Mimir under `mimir/supervisor`, which kills
 or stops Mimir when the driver asks and starts it again, so that it replays its WAL. The TSDB
 settings in `mimir/mimir.yaml` make the head and WAL lifecycle happen within minutes: 1m blocks,
-small WAL segments, 5s head compaction checks, 1m idle compaction, idle TSDB closing, early
+small WAL segments, 10s head compaction checks, 1m idle compaction, idle TSDB closing, early
 compaction, and a 5m out-of-order window. The ingesters differ in WAL segment size, replay
 concurrency, WAL compression, block shipping, chunk snapshots on shutdown and timely compaction.
 

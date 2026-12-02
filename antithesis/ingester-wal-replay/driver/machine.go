@@ -96,6 +96,21 @@ func newMachine(c *cluster, tenantIDs []string, eventuallyOn bool) *machine {
 	return m
 }
 
+// waitIfEventually blocks a rule for good once an eventually started. The eventually exits the
+// driver, and rules that returned at once would make the engine spin.
+func (m *machine) waitIfEventually() {
+	if m.inEventually.Load() {
+		select {}
+	}
+}
+
+// skip is how a rule that decides not to act returns. The engine starts the next round as soon as
+// every worker's rule returns, so rounds where no rule waits for the system would spin, and use
+// the CPU that the system needs.
+func skip() {
+	time.Sleep(25 * time.Millisecond)
+}
+
 // logFailure logs a failure at most once a minute per key, so that a down component doesn't
 // flood the log.
 func (m *machine) logFailure(key, format string, args ...any) {
@@ -204,14 +219,13 @@ func drawSource(tc hegel.TestCase) int {
 // RulePush writes samples of the tenant's current series, and sometimes of series of earlier
 // generations, which the head may have dropped already.
 func (m *machine) RulePush(tc hegel.TestCase) {
-	if m.inEventually.Load() {
-		return
-	}
+	m.waitIfEventually()
 	t := m.drawTenant(tc)
 	t.mu.Lock()
 	gen, dormant := t.gen, time.Now().Before(t.dormantUntil)
 	t.mu.Unlock()
 	if dormant {
+		skip()
 		return
 	}
 
@@ -287,14 +301,13 @@ func (m *machine) RulePush(tc hegel.TestCase) {
 // append the writes of each source with their own appenders, so the series is appended by two
 // appenders concurrently, one of which creates it.
 func (m *machine) RulePushFromTwoSources(tc hegel.TestCase) {
-	if m.inEventually.Load() {
-		return
-	}
+	m.waitIfEventually()
 	t := m.drawTenant(tc)
 	t.mu.Lock()
 	dormant := time.Now().Before(t.dormantUntil)
 	t.mu.Unlock()
 	if dormant {
+		skip()
 		return
 	}
 	pairs := [][2]int{{sourceAPI, sourceOTLP}, {sourceAPI, sourceRule}, {sourceOTLP, sourceRule}}
@@ -353,7 +366,9 @@ func (m *machine) RulePushFromTwoSources(tc hegel.TestCase) {
 // RuleChurn starts a new generation of a tenant's series, and marks some of the previous
 // generation's series stale, as Prometheus does when targets go away.
 func (m *machine) RuleChurn(tc hegel.TestCase) {
-	if m.inEventually.Load() || !hegel.Draw(tc, hegel.WeightedBooleans(0.2)) {
+	m.waitIfEventually()
+	if !hegel.Draw(tc, hegel.WeightedBooleans(0.2)) {
+		skip()
 		return
 	}
 	t := m.drawTenant(tc)
@@ -376,6 +391,7 @@ func (m *machine) RuleChurn(tc hegel.TestCase) {
 	}
 	log.Printf("churn: tenant %s starts generation %d, marks %d series of generation %d stale", t.id, gen, len(req.series), gen-1)
 	if len(req.series) == 0 {
+		skip()
 		return
 	}
 	if status, msg, err := push(context.Background(), m.c.client, m.c.pushURL(), t.id, req); err != nil || status/100 != 2 {
@@ -386,6 +402,8 @@ func (m *machine) RuleChurn(tc hegel.TestCase) {
 // RuleDormancy stops or resumes the writes to a tenant, so that its TSDB goes idle: ingesters
 // compact idle heads, and close and delete idle TSDBs.
 func (m *machine) RuleDormancy(tc hegel.TestCase) {
+	m.waitIfEventually()
+	defer skip()
 	if !hegel.Draw(tc, hegel.WeightedBooleans(0.05)) {
 		return
 	}
@@ -406,7 +424,9 @@ func (m *machine) RuleDormancy(tc hegel.TestCase) {
 
 // RuleFlush asks an ingester to compact heads and ship blocks now.
 func (m *machine) RuleFlush(tc hegel.TestCase) {
-	if m.inEventually.Load() || !hegel.Draw(tc, hegel.WeightedBooleans(0.1)) {
+	m.waitIfEventually()
+	if !hegel.Draw(tc, hegel.WeightedBooleans(0.1)) {
+		skip()
 		return
 	}
 	ing := m.drawIngester(tc)
@@ -417,6 +437,7 @@ func (m *machine) RuleFlush(tc hegel.TestCase) {
 	ing.mu.Lock()
 	if time.Since(ing.lastFlush) < 15*time.Second {
 		ing.mu.Unlock()
+		skip()
 		return
 	}
 	ing.lastFlush = time.Now()
@@ -434,7 +455,9 @@ func (m *machine) RuleFlush(tc hegel.TestCase) {
 // so that the ingester replays its WAL. A restart can land at any point: during appends, a
 // compaction, a checkpoint, the replay of the previous restart, or the closing of an idle TSDB.
 func (m *machine) RuleRestart(tc hegel.TestCase) {
-	if m.inEventually.Load() || !hegel.Draw(tc, hegel.WeightedBooleans(0.2)) {
+	m.waitIfEventually()
+	if !hegel.Draw(tc, hegel.WeightedBooleans(0.2)) {
+		skip()
 		return
 	}
 	ing := m.drawIngester(tc)
@@ -444,6 +467,7 @@ func (m *machine) RuleRestart(tc hegel.TestCase) {
 	ing.mu.Lock()
 	if time.Since(ing.lastRestart) < ing.cooldown {
 		ing.mu.Unlock()
+		skip()
 		return
 	}
 	ing.lastRestart = time.Now()
@@ -468,6 +492,8 @@ func (m *machine) RuleRestart(tc hegel.TestCase) {
 
 // RuleObserveIngesters notes the ingesters that are ready again after a restart.
 func (m *machine) RuleObserveIngesters(tc hegel.TestCase) {
+	m.waitIfEventually()
+	defer skip()
 	for _, ing := range m.ings {
 		ing.mu.Lock()
 		restarted, since := ing.restarted, time.Since(ing.lastRestart)
@@ -476,8 +502,13 @@ func (m *machine) RuleObserveIngesters(tc hegel.TestCase) {
 			continue
 		}
 		ing.mu.Lock()
+		observed := ing.restarted
 		ing.restarted = false
 		ing.mu.Unlock()
+		if !observed {
+			// Another worker noted it.
+			continue
+		}
 		log.Printf("ready: %s, %s after its restart", ing.host, since.Round(time.Second))
 		assert.Reachable("an ingester was ready again after a restart", map[string]any{"host": ing.host, "after_s": since.Seconds()})
 	}
@@ -485,7 +516,9 @@ func (m *machine) RuleObserveIngesters(tc hegel.TestCase) {
 
 // RuleEventually rarely ends the timeline with an eventually.
 func (m *machine) RuleEventually(tc hegel.TestCase) {
-	if !m.eventuallyOn || !hegel.Draw(tc, hegel.WeightedBooleans(0.002)) {
+	m.waitIfEventually()
+	if !m.eventuallyOn || !hegel.Draw(tc, hegel.WeightedBooleans(0.0005)) {
+		skip()
 		return
 	}
 	m.eventually()

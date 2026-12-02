@@ -6,7 +6,6 @@ package main
 import (
 	"context"
 	"log"
-	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -105,10 +104,12 @@ func main() {
 		}()
 	}
 
+	// The engine's memory grows with each step of a test case, so each test case runs a bounded
+	// number of steps, and Workload starts the next one on the same machine, without end.
 	hegel.Workload(func(tc hegel.TestCase) {
 		hegel.RunStateful(tc, m,
 			hegel.WithBoundedConcurrency(4),
-			hegel.WithStatefulStepCount(math.MaxInt),
+			hegel.WithStatefulStepCount(1000),
 		)
 	},
 		hegel.WithPhases(hegel.PhaseGenerate),

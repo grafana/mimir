@@ -1,0 +1,8 @@
+# Two tenants don't accept out-of-order samples, so that the head rejects samples at commit that
+# it accepted when they were appended: out of order with a sample of the same series committed in
+# between.
+overrides:
+  tenant-3:
+    out_of_order_time_window: 0s
+  tenant-4:
+    out_of_order_time_window: 0s

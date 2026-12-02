@@ -8,21 +8,23 @@ FROM --platform=$BUILDPLATFORM golang:1-trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross \
     && rm -rf /var/lib/apt/lists/*
 RUN go install github.com/antithesishq/antithesis-sdk-go/tools/antithesis-go-toolexec@v0.9.0
-# Mimir vendors the SDK without its instrumentation package, so the toolexec builds that package
-# from a copy of the SDK version that Mimir pins.
-RUN dir=$(cd /tmp && go mod download -json github.com/antithesishq/antithesis-sdk-go@v0.9.0-default-no-op | sed -n 's/.*"Dir": "\(.*\)".*/\1/p') \
-    && cp -r "$dir" /sdk && chmod -R u+w /sdk
 
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY vendor vendor
 COPY cmd/mimir cmd/mimir
 COPY pkg pkg
+# Mimir vendors the SDK without the instrumentation package that the toolexec links in. Vendor it
+# from the SDK version that Mimir pins, so that it's compiled with the rest of the vendored SDK.
+RUN dir=$(cd /tmp && go mod download -json github.com/antithesishq/antithesis-sdk-go@v0.9.0-default-no-op | sed -n 's/.*"Dir": "\(.*\)".*/\1/p') \
+    && cp -r "$dir/instrumentation" vendor/github.com/antithesishq/antithesis-sdk-go/ \
+    && chmod -R u+w vendor/github.com/antithesishq/antithesis-sdk-go/instrumentation \
+    && sed -i 's|^github.com/antithesishq/antithesis-sdk-go/internal/json$|&\ngithub.com/antithesishq/antithesis-sdk-go/instrumentation|' vendor/modules.txt \
+    && grep -q '^github.com/antithesishq/antithesis-sdk-go/instrumentation$' vendor/modules.txt
 ENV CGO_ENABLED=1 GOOS=linux GOARCH=amd64 CC=x86_64-linux-gnu-gcc
 # Coverage and assertion catalogs for the ingester, the ingest storage consumer and the TSDB.
-RUN --mount=type=cache,id=walrp-mimir-gocache,target=/root/.cache/go-build \
+RUN --mount=type=cache,id=walrp-mimir-gocache-v2,target=/root/.cache/go-build \
     GOFLAGS=-tags=netgo,stringlabels,enable_antithesis_sdk \
-    ANTITHESIS_SDK_MODULE_DIR=/sdk \
     ANTITHESIS_INSTRUMENT=github.com/grafana/mimir/pkg/ingester,github.com/grafana/mimir/pkg/storage/ingest,github.com/grafana/mimir/pkg/storage/tsdb,github.com/prometheus/prometheus/tsdb \
     go build -mod=vendor -toolexec=antithesis-go-toolexec -o /out/mimir ./cmd/mimir
 
@@ -41,7 +43,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/mimir /out/supervisor /usr/local/bin/
 COPY --from=build /symbols /symbols
-COPY antithesis/ingester-wal-replay/mimir/mimir.yaml /etc/mimir/mimir.yaml
+COPY antithesis/ingester-wal-replay/mimir/mimir.yaml antithesis/ingester-wal-replay/mimir/runtime.yaml /etc/mimir/
 RUN mkdir -p /data /blocks
 ENTRYPOINT ["/usr/local/bin/supervisor", "--"]
 CMD ["/usr/local/bin/mimir", "-config.file=/etc/mimir/mimir.yaml", "-target=ingester"]
