@@ -581,6 +581,9 @@ func (p *partitionHandler) loadEvents(ctx context.Context, eventsOffset int64) e
 				return errors.Wrapf(endOffsetErr, "failed to find end offset for topic %s", p.cfg.EventsStorageReader.Topic)
 			}
 			lastExpectedEventOffset = min(lastExpectedEventOffset, newEndOffset-1)
+			// The client resumes at ResetTo and won't read the offsets before it. Without this, if no event was read yet
+			// and nothing is left to read, lastEventOffset would stay -1 and start-up would wait until the timeout.
+			lastEventOffset = max(lastEventOffset, dataLoss.ResetTo-1)
 		}
 		// The 1 s poll timed out: poll again. Any other fetch error fails start-up.
 		if err != nil {

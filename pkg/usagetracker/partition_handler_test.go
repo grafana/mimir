@@ -736,6 +736,69 @@ func TestPartitionHandler(t *testing.T) {
 		require.NoError(t, services.StopAndAwaitTerminated(ctx, ph))
 	})
 
+	t.Run("startup doesn't wait for events that Kafka lost before the first event was read", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		h := newPartitionHandlerTestHelper(t)
+		h.limiter[tenantID] = 10
+
+		// Publish three series created events, at offsets 0, 1 and 2, and no snapshot.
+		ph1 := h.newHandler(t)
+		require.NoError(t, services.StartAndAwaitRunning(ctx, ph1))
+		for _, series := range []uint64{1, 2, 3} {
+			requireTrackSeries(t, ph1, tenantID, []uint64{series}, noRejected)
+			h.expectEvents(t, expectedSeriesCreatedEvent{tenantID, []uint64{series}})
+		}
+		require.NoError(t, services.StopAndAwaitTerminated(ctx, ph1))
+		// Close the helper's reader: it's at offset 3 and would get the injected data loss instead of the new handler.
+		h.eventsKafkaReader.Close()
+
+		// The idle timeout lookups say loading starts at offset 2. Then Kafka reports that the log ends at offset 1, so
+		// the client resumes at offset 1 before any event was read, and offsets 1 and 2 never arrive.
+		dataLoss := h.injectDataLoss(eventsTopic, 2, 1, nil)
+		topicID := h.cluster.TopicInfo(eventsTopic).TopicID
+		h.cluster.ControlKey(kmsg.Fetch.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			h.cluster.KeepControl()
+			if !dataLoss.answeredEpoch.Load() {
+				return nil, nil, false
+			}
+			resp, ok := noRecordsFetchResponse(req.(*kmsg.FetchRequest), eventsTopic, topicID, func(offset int64) bool { return offset >= 1 })
+			return resp, nil, ok
+		})
+		var listedOffsetAfter, listedEndOffsetAfterDataLoss atomic.Bool
+		h.cluster.ControlKey(kmsg.ListOffsets.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			h.cluster.KeepControl()
+			listReq := req.(*kmsg.ListOffsetsRequest)
+			if len(listReq.Topics) != 1 || listReq.Topics[0].Topic != eventsTopic {
+				return nil, nil, false
+			}
+			switch timestamp := listReq.Topics[0].Partitions[0].Timestamp; {
+			case timestamp >= 0:
+				listedOffsetAfter.Store(true)
+				resp := listOffsetsResponse(listReq, 2)
+				// The client needs the leader epoch to detect data loss.
+				resp.Topics[0].Partitions[0].LeaderEpoch = 0
+				return resp, nil, true
+			case timestamp == -1 && dataLoss.answeredEpoch.Load():
+				listedEndOffsetAfterDataLoss.Store(true)
+				return listOffsetsResponse(listReq, 1), nil, true
+			}
+			return nil, nil, false
+		})
+
+		// New partitionHandler with a long idle timeout, so waiting for the lost events would exceed the test timeout.
+		ph := h.newHandler(t, func(cfg *Config) { cfg.IdleTimeout = time.Hour })
+		require.NoError(t, services.StartAndAwaitRunning(ctx, ph))
+		require.True(t, listedOffsetAfter.Load(), "the offset after idle timeout lookups should have been answered")
+		dataLoss.requireInjected(t)
+		require.True(t, listedEndOffsetAfterDataLoss.Load(), "the end offset lookup after the data loss should have been answered")
+		require.Equal(t, float64(0), testutil.ToFloat64(ph.snapshotLoadFailedAtStartup))
+		require.NoError(t, services.StopAndAwaitTerminated(ctx, ph))
+	})
+
 	t.Run("startup doesn't wait for snapshot records that were deleted by retention", func(t *testing.T) {
 		t.Parallel()
 
