@@ -8,6 +8,7 @@ package stats
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,30 @@ func TestStats_WallTime(t *testing.T) {
 		stats.AddWallTime(time.Second)
 
 		assert.Equal(t, time.Duration(0), stats.LoadWallTime())
+	})
+}
+
+func TestStats_CardinalityEstimationAttempted(t *testing.T) {
+	t.Run("set and load", func(t *testing.T) {
+		stats, _ := ContextWithEmptyStats(context.Background())
+		assert.False(t, stats.LoadCardinalityEstimationAttempted())
+
+		stats.SetCardinalityEstimationAttempted()
+		assert.True(t, stats.LoadCardinalityEstimationAttempted())
+	})
+
+	t.Run("set and load nil receiver", func(t *testing.T) {
+		var stats *SafeStats
+		stats.SetCardinalityEstimationAttempted()
+
+		assert.False(t, stats.LoadCardinalityEstimationAttempted())
+	})
+
+	t.Run("merge does not copy it", func(t *testing.T) {
+		stats, _ := ContextWithEmptyStats(context.Background())
+		stats.SetCardinalityEstimationAttempted()
+
+		assert.False(t, stats.Copy().LoadCardinalityEstimationAttempted())
 	})
 }
 
@@ -390,7 +415,8 @@ func TestStats_Copy(t *testing.T) {
 			},
 		},
 
-		selectorCardinalitiesMtx: sync.Mutex{},
+		selectorCardinalitiesMtx:       sync.Mutex{},
+		cardinalityEstimationAttempted: atomic.Bool{},
 	}
 	s2 := s1.Copy()
 	assert.NotSame(t, s1, s2)

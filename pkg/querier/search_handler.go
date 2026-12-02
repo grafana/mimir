@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -51,6 +52,29 @@ const (
 	// a single request may carry; matches the 32-term upstream cap.
 	maxSearchTermsPerRequest = 32
 )
+
+// searchRequestParams lists every parameter parseSearchRequest reads. The handlers ignore any other parameter, and
+// name it in a trailer warning or in the HTTP 400 error. LLM agents that call the search API can send a misspelled
+// or invented parameter, such as search_expression. Without the warning, the agent gets results that ignore that
+// parameter, and has no signal to correct the request. The handlers do not reject an unknown parameter, because the
+// Grafana Prometheus data source adds its custom query parameters to every request.
+var searchRequestParams = map[string]struct{}{
+	"search[]":         {},
+	"search_expr":      {},
+	"case_sensitive":   {},
+	"fuzz_alg":         {},
+	"fuzz_threshold":   {},
+	"sort_by":          {},
+	"sort_dir":         {},
+	"limit":            {},
+	"batch_size":       {},
+	"include_score":    {},
+	"include_metadata": {},
+	"start":            {},
+	"end":              {},
+	"match[]":          {},
+	"label":            {},
+}
 
 // Per-(endpoint × score) pools for the per-request batch envelope. The
 // pool stores the envelope wrapper (not just the slice) so the
@@ -164,8 +188,8 @@ type searchErrorEnvelope struct {
 	Status    string `json:"status"`
 	ErrorType string `json:"errorType"`
 	Error     string `json:"error"`
-	// Warnings holds the metadata default time range warning when iteration fails after a batch, because the client
-	// already has results from that range.
+	// Warnings holds the request warnings, for the metadata default time range and for unknown parameters, when
+	// iteration fails after a batch, because the client already has results from that request.
 	Warnings []string `json:"warnings,omitempty"`
 }
 
@@ -188,8 +212,10 @@ type searchRequest struct {
 	endMs   int64
 	// rangeWarning is set when the per-tenant metadata default time range replaced a missing start or end.
 	rangeWarning error
-	batchSize    int
-	includeScore bool
+	// unknownParamsWarning is set when the request has a parameter that is not in searchRequestParams.
+	unknownParamsWarning error
+	batchSize            int
+	includeScore         bool
 	// includeMetadata specifies whether the response should include per-metric
 	// metadata. Always parsed, but only the metric-names handler acts on it.
 	includeMetadata bool
@@ -198,16 +224,42 @@ type searchRequest struct {
 }
 
 // parseSearchRequest reads the HTTP request and builds a searchRequest.
-// requireLabelName is true for the label-values endpoint where the `label`
-// parameter is mandatory. defaultTimeRange is the per-tenant metadata default
-// time range; 0 keeps the one hour default. Returns a wrapped error suitable
-// for surfacing as HTTP 400.
-func parseSearchRequest(r *http.Request, requireLabelName bool, defaultTimeRange time.Duration) (*searchRequest, error) {
+// labelValues is true for the label-values endpoint, where the `label`
+// parameter is mandatory and search[] and search_expr are optional.
+// defaultTimeRange is the per-tenant metadata default time range; 0 keeps the
+// one hour default. Returns a wrapped error suitable for surfacing as HTTP 400.
+func parseSearchRequest(r *http.Request, labelValues bool, defaultTimeRange time.Duration) (_ *searchRequest, err error) {
 	if err := r.ParseForm(); err != nil {
 		return nil, fmt.Errorf("parse form: %w", err)
 	}
 
 	q := r.Form
+
+	var unknownParams []string
+	for name := range q {
+		if _, ok := searchRequestParams[name]; !ok {
+			unknownParams = append(unknownParams, name)
+		}
+	}
+	var unknownParamsWarning error
+	if len(unknownParams) > 0 {
+		// Sort, because map order changes between requests.
+		slices.Sort(unknownParams)
+		var names []byte
+		for i, name := range unknownParams {
+			if i > 0 {
+				names = append(names, ", "...)
+			}
+			names = strconv.AppendQuote(names, name)
+		}
+		unknownParamsWarning = fmt.Errorf("ignored unknown parameters: %s", names)
+		// A 400 response has no trailer, and a misspelled parameter can cause the error.
+		defer func() {
+			if err != nil {
+				err = fmt.Errorf("%w; %w", err, unknownParamsWarning)
+			}
+		}()
+	}
 
 	// Search terms (search[]). Capped at maxSearchTermsPerRequest to bound
 	// per-request filter construction cost; matches Prometheus PR #18573.
@@ -216,21 +268,42 @@ func parseSearchRequest(r *http.Request, requireLabelName bool, defaultTimeRange
 		return nil, fmt.Errorf("too many search[] terms: got %d, maximum is %d", len(terms), maxSearchTermsPerRequest)
 	}
 
+	// Only the first search_expr value counts, and an empty one counts as
+	// absent. Matches Prometheus PR #20460.
+	expression := q.Get("search_expr")
+	if expression != "" {
+		// Prometheus skips empty search[] terms, so they do not conflict.
+		if slices.ContainsFunc(terms, func(t string) bool { return t != "" }) {
+			return nil, errors.New("search[] and search_expr are mutually exclusive")
+		}
+		terms = nil
+	}
+	// Without a search, metric_names and label_names would list every
+	// candidate, so a misspelled search parameter would look like a search.
+	if !labelValues && len(terms) == 0 && expression == "" {
+		return nil, errors.New("a search[] or search_expr parameter is required")
+	}
+
 	// Case sensitivity defaults to true per Prometheus URL polarity.
 	caseSensitive, err := parseBoolParam(q, "case_sensitive", true)
 	if err != nil {
 		return nil, err
 	}
 
-	// Fuzz algorithm (default subsequence).
+	// Fuzz algorithm (default subsequence). Prometheus PR #20460 has no
+	// substring or substring_left.
 	alg := streaminglabelvalues.FuzzAlgSubsequence
 	switch q.Get("fuzz_alg") {
 	case "", "subsequence":
 		// keep default
 	case "jarowinkler":
 		alg = streaminglabelvalues.FuzzAlgJaroWinkler
+	case "substring":
+		alg = streaminglabelvalues.FuzzAlgSubstring
+	case "substring_left":
+		alg = streaminglabelvalues.FuzzAlgSubstringLeft
 	default:
-		return nil, fmt.Errorf("invalid fuzz_alg %q (allowed: subsequence, jarowinkler)", q.Get("fuzz_alg"))
+		return nil, fmt.Errorf("invalid fuzz_alg %q (allowed: subsequence, jarowinkler, substring, substring_left)", q.Get("fuzz_alg"))
 	}
 
 	// Fuzz threshold (int 0-100, default 0).
@@ -252,10 +325,10 @@ func parseSearchRequest(r *http.Request, requireLabelName bool, defaultTimeRange
 		sortBy = "alpha"
 	}
 	// sort_by=score sorts by relevance score, which is only meaningful when
-	// at least one search[] term has been supplied to produce the scores.
-	// Matches Prometheus PR #18573.
-	if sortBy == "score" && len(terms) == 0 {
-		return nil, errors.New("sort_by=score requires search[] to be set")
+	// search[] terms or a search_expr produce the scores. Matches Prometheus
+	// PR #20460.
+	if sortBy == "score" && len(terms) == 0 && expression == "" {
+		return nil, errors.New("sort_by=score requires search[] or search_expr to be set")
 	}
 	sortDir := q.Get("sort_dir")
 	if sortDir == "" {
@@ -336,14 +409,19 @@ func parseSearchRequest(r *http.Request, requireLabelName bool, defaultTimeRange
 		return nil, err
 	}
 
-	params, err := streaminglabelvalues.NewParams(terms, caseSensitive, alg, threshold)
+	// The handler validates every other field above, so with an expression
+	// only the expression can fail here.
+	params, err := streaminglabelvalues.NewTermsOrExpressionParams(terms, expression, caseSensitive, alg, threshold)
 	if err != nil {
+		if expression != "" {
+			return nil, fmt.Errorf("invalid search_expr: %w", err)
+		}
 		return nil, fmt.Errorf("invalid search params: %w", err)
 	}
 
 	// URL param is "label"; required by the label-values endpoint.
 	labelName := q.Get("label")
-	if requireLabelName && labelName == "" {
+	if labelValues && labelName == "" {
 		return nil, errors.New(`missing required parameter "label"`)
 	}
 
@@ -363,17 +441,18 @@ func parseSearchRequest(r *http.Request, requireLabelName bool, defaultTimeRange
 	}
 
 	return &searchRequest{
-		params:          params,
-		matchers:        matchers,
-		hints:           &storage.SearchHints{OrderBy: order, Limit: hintsLimit},
-		limit:           limit,
-		startMs:         startMs,
-		endMs:           endMs,
-		rangeWarning:    rangeWarning,
-		batchSize:       batchSize,
-		includeScore:    includeScore,
-		includeMetadata: includeMetadata,
-		labelName:       labelName,
+		params:               params,
+		matchers:             matchers,
+		hints:                &storage.SearchHints{OrderBy: order, Limit: hintsLimit},
+		limit:                limit,
+		startMs:              startMs,
+		endMs:                endMs,
+		rangeWarning:         rangeWarning,
+		unknownParamsWarning: unknownParamsWarning,
+		batchSize:            batchSize,
+		includeScore:         includeScore,
+		includeMetadata:      includeMetadata,
+		labelName:            labelName,
 	}, nil
 }
 
@@ -767,7 +846,10 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 				Error:     err.Error(),
 			}
 			if req.rangeWarning != nil {
-				errEnv.Warnings = []string{req.rangeWarning.Error()}
+				errEnv.Warnings = append(errEnv.Warnings, req.rangeWarning.Error())
+			}
+			if req.unknownParamsWarning != nil {
+				errEnv.Warnings = append(errEnv.Warnings, req.unknownParamsWarning.Error())
 			}
 			_ = enc.Encode(errEnv)
 			if flusher != nil {
@@ -789,6 +871,9 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 	trailer := searchTrailerEnvelope{Status: "success", Returned: emitted}
 	if req.rangeWarning != nil {
 		trailer.Warnings = append(trailer.Warnings, req.rangeWarning.Error())
+	}
+	if req.unknownParamsWarning != nil {
+		trailer.Warnings = append(trailer.Warnings, req.unknownParamsWarning.Error())
 	}
 	// clampEnforcedMin tracks the smallest post-clamp cap observed across
 	// per-source warnings. -1 means "no clamp fired".

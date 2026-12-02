@@ -327,6 +327,27 @@ func TestQueryTimeRange(t *testing.T) {
 	}
 }
 
+func TestNewRangeQueryTimeRangeFromMilliseconds(t *testing.T) {
+	t.Run("same result as NewRangeQueryTimeRange", func(t *testing.T) {
+		startTime := time.Date(2020, 1, 2, 3, 4, 5, 678000000, time.UTC)
+		endTime := startTime.Add(time.Hour)
+		interval := 15 * time.Minute
+
+		expected := NewRangeQueryTimeRange(startTime, endTime, interval)
+		actual := NewRangeQueryTimeRangeFromMilliseconds(timestamp.FromTime(startTime), timestamp.FromTime(endTime), interval.Milliseconds())
+		require.Equal(t, expected, actual)
+	})
+
+	t.Run("interval too large for time.Duration", func(t *testing.T) {
+		// 2^58 milliseconds wraps to 0 when converted to time.Duration.
+		intervalMilliseconds := int64(1) << 58
+
+		timeRange := NewRangeQueryTimeRangeFromMilliseconds(0, 1000, intervalMilliseconds)
+		require.Equal(t, intervalMilliseconds, timeRange.IntervalMilliseconds)
+		require.Equal(t, 1, timeRange.StepCount)
+	})
+}
+
 func TestQueryTimeRange_StepIndexing_RangeQuery(t *testing.T) {
 	// Steps at t = 0, 2, 4, 6, 8, 10 minutes (6 steps, 2-minute interval).
 	step := 2 * time.Minute

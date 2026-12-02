@@ -1014,6 +1014,13 @@ func TestParamsToSGProto(t *testing.T) {
 			in:   &streaminglabelvalues.Params{Terms: []string{"foo"}, CaseSensitive: true, FuzzAlg: streaminglabelvalues.FuzzAlgSubstring, FuzzThreshold: 100},
 			want: &storepb.SearchFilter{Terms: []string{"foo"}, CaseInsensitive: false, FuzzAlg: storepb.FUZZ_ALG_SUBSTRING, FuzzThreshold: 100},
 		},
+		{
+			// Params without terms must still send its expression, or the
+			// store-gateway returns every value.
+			name: "expression without terms",
+			in:   mustSGExpressionParams(t, "foo AND NOT bar", false, streaminglabelvalues.FuzzAlgSubstringLeft),
+			want: &storepb.SearchFilter{Expression: "foo AND NOT bar", CaseInsensitive: true, FuzzAlg: storepb.FUZZ_ALG_SUBSTRING_LEFT},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1022,6 +1029,13 @@ func TestParamsToSGProto(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func mustSGExpressionParams(t *testing.T, expression string, caseSensitive bool, alg streaminglabelvalues.FuzzAlg) *streaminglabelvalues.Params {
+	t.Helper()
+	p, err := streaminglabelvalues.NewExpressionParams(expression, caseSensitive, alg, 0)
+	require.NoError(t, err)
+	return p
 }
 
 // TestParamsToSGProtoEncodesEveryValidFuzzAlg fails when NewParams accepts an
