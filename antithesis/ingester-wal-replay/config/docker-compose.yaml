@@ -56,6 +56,7 @@ services:
       - /usr/local/bin/mimir
       - -config.file=/etc/mimir/mimir.yaml
       - -target=ingester
+      - -blocks-storage.tsdb.close-idle-tsdb-interval=30s
       - -blocks-storage.tsdb.ship-interval=15s
       - -blocks-storage.tsdb.wal-segment-size-bytes=32768
       - -blocks-storage.tsdb.wal-replay-concurrency=1
@@ -72,6 +73,7 @@ services:
       - /usr/local/bin/mimir
       - -config.file=/etc/mimir/mimir.yaml
       - -target=ingester
+      - -blocks-storage.tsdb.close-idle-tsdb-interval=30s
       - -blocks-storage.tsdb.wal-compression-enabled=true
       - -blocks-storage.tsdb.memory-snapshot-on-shutdown=true
     volumes:
@@ -86,6 +88,7 @@ services:
       - /usr/local/bin/mimir
       - -config.file=/etc/mimir/mimir.yaml
       - -target=ingester
+      - -blocks-storage.tsdb.close-idle-tsdb-interval=30s
       - -blocks-storage.tsdb.timely-head-compaction-enabled=true
       - -blocks-storage.tsdb.wal-segment-size-bytes=131072
     volumes:

@@ -15,7 +15,7 @@ or stops Mimir when the driver asks and starts it again, so that it replays its 
 supervisor also restarts Mimir when it exits by itself, as it does when it can't reach Kafka at
 startup; the distributor runs under it for that reason. The TSDB
 settings in `mimir/mimir.yaml` make the head and WAL lifecycle happen within minutes: 1m blocks,
-small WAL segments, 10s head compaction checks, 1m idle compaction, idle TSDB closing, early
+small WAL segments, 10s head compaction checks, 1m idle compaction, idle TSDB closing (checked every 30s, with a test-only flag), early
 compaction, and a 5m out-of-order window. The ingesters differ in WAL segment size, replay
 concurrency, WAL compression, block shipping, chunk snapshots on shutdown and timely compaction.
 
