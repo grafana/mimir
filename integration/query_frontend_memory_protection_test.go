@@ -54,11 +54,11 @@ import (
 )
 
 type memoryProtectionQuery struct {
-	name       string
-	expression string
-	rangeQuery bool
-	series     int
-	samples    int
+	name                 string
+	expression           string
+	rangeQuery           bool
+	wantSeries           int
+	wantSamplesPerSeries int
 }
 
 // TestQueryFrontendMemoryProtection checks admission and recovery under pressure
@@ -86,54 +86,54 @@ func TestQueryFrontendMemoryProtection(t *testing.T) {
 
 	for _, queryShape := range []memoryProtectionQuery{
 		{
-			name:       "nested aggregation",
-			expression: "count(count without(replica)(synthetic_memory_samples))",
-			series:     1,
-			samples:    1,
+			name:                 "nested aggregation",
+			expression:           "count(count without(replica)(synthetic_memory_samples))",
+			wantSeries:           1,
+			wantSamplesPerSeries: 1,
 		},
 		{
-			name:       "wide vector",
-			expression: "synthetic_memory_samples",
-			series:     256,
-			samples:    1,
+			name:                 "wide vector",
+			expression:           "synthetic_memory_samples",
+			wantSeries:           256,
+			wantSamplesPerSeries: 1,
 		},
 		{
-			name:       "month range vector",
-			expression: "synthetic_memory_samples[30d]",
-			series:     256,
-			samples:    3601,
+			name:                 "month range vector",
+			expression:           "synthetic_memory_samples[30d]",
+			wantSeries:           256,
+			wantSamplesPerSeries: 3601,
 		},
 		{
-			name:       "label join",
-			expression: "synthetic_memory_samples * on(series) group_left(group) synthetic_memory_info",
-			series:     256,
-			samples:    1,
+			name:                 "label join",
+			expression:           "synthetic_memory_samples * on(series) group_left(group) synthetic_memory_info",
+			wantSeries:           256,
+			wantSamplesPerSeries: 1,
 		},
 		{
-			name:       "dense subquery",
-			expression: "sum_over_time((sum by(series)(synthetic_memory_samples))[1h:1s])",
-			series:     256,
-			samples:    1,
+			name:                 "dense subquery",
+			expression:           "sum_over_time((sum by(series)(synthetic_memory_samples))[1h:1s])",
+			wantSeries:           256,
+			wantSamplesPerSeries: 1,
 		},
 		{
-			name:       "fine step range with empty matcher",
-			expression: `synthetic_memory_samples{host=""}`,
-			rangeQuery: true,
-			series:     256,
-			samples:    3601,
+			name:                 "fine step range with empty matcher",
+			expression:           `synthetic_memory_samples{host=""}`,
+			rangeQuery:           true,
+			wantSeries:           256,
+			wantSamplesPerSeries: 3601,
 		},
 		{
-			name:       "histogram range",
-			expression: "histogram_quantile(0.9, sum by(le, service)(rate(synthetic_memory_duration_seconds_bucket[1m])))",
-			rangeQuery: true,
-			series:     16,
-			samples:    3600,
+			name:                 "histogram range",
+			expression:           "histogram_quantile(0.9, sum by(le, service)(rate(synthetic_memory_duration_seconds_bucket[1m])))",
+			rangeQuery:           true,
+			wantSeries:           16,
+			wantSamplesPerSeries: 3600,
 		},
 		{
-			name:       "generated expression",
-			expression: strings.Join(branches, " or "),
-			series:     64,
-			samples:    1,
+			name:                 "generated expression",
+			expression:           strings.Join(branches, " or "),
+			wantSeries:           64,
+			wantSamplesPerSeries: 1,
 		},
 	} {
 		t.Run(queryShape.name, func(t *testing.T) {
@@ -315,8 +315,8 @@ func runQueryFrontendMemoryProtection(t *testing.T, queryShape memoryProtectionQ
 				return result{err: err}
 			}
 
-			if len(vector) != q.series {
-				return result{err: fmt.Errorf("expected %d series, got %d", q.series, len(vector))}
+			if len(vector) != q.wantSeries {
+				return result{err: fmt.Errorf("expected %d series, got %d", q.wantSeries, len(vector))}
 			}
 		case "matrix":
 			var matrix model.Matrix
@@ -324,13 +324,13 @@ func runQueryFrontendMemoryProtection(t *testing.T, queryShape memoryProtectionQ
 				return result{err: err}
 			}
 
-			if len(matrix) != q.series {
-				return result{err: fmt.Errorf("expected %d series, got %d", q.series, len(matrix))}
+			if len(matrix) != q.wantSeries {
+				return result{err: fmt.Errorf("expected %d series, got %d", q.wantSeries, len(matrix))}
 			}
 
 			for _, series := range matrix {
-				if len(series.Values) != q.samples {
-					return result{err: fmt.Errorf("expected %d samples for %s, got %d", q.samples, series.Metric, len(series.Values))}
+				if len(series.Values) != q.wantSamplesPerSeries {
+					return result{err: fmt.Errorf("expected %d samples for %s, got %d", q.wantSamplesPerSeries, series.Metric, len(series.Values))}
 				}
 			}
 		default:
@@ -342,9 +342,9 @@ func runQueryFrontendMemoryProtection(t *testing.T, queryShape memoryProtectionQ
 
 	// This health check completes before the 3 workload requests are submitted.
 	cheap := memoryProtectionQuery{
-		expression: "vector(1)",
-		series:     1,
-		samples:    1,
+		expression:           "vector(1)",
+		wantSeries:           1,
+		wantSamplesPerSeries: 1,
 	}
 
 	healthy := request(cheap, "synthetic-a", false)
@@ -356,10 +356,10 @@ func runQueryFrontendMemoryProtection(t *testing.T, queryShape memoryProtectionQ
 
 	results := make(chan result, requests)
 	background := memoryProtectionQuery{
-		expression: "synthetic_memory_samples",
-		rangeQuery: true,
-		series:     256,
-		samples:    3601,
+		expression:           "synthetic_memory_samples",
+		rangeQuery:           true,
+		wantSeries:           256,
+		wantSamplesPerSeries: 3601,
 	}
 
 	go func() {
