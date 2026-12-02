@@ -605,6 +605,7 @@ Outer:
 // resetSeriesWithMMappedChunks is only used during the WAL replay.
 func (h *Head) resetSeriesWithMMappedChunks(mSeries *memSeries, mmc, oooMmc []*mmappedChunk, walSeriesRef chunks.HeadSeriesRef, lastMmapRef chunks.ChunkDiskMapperRef) (overlapped bool) {
 	if mSeries.ref != walSeriesRef {
+		h.noteAliasedMmappedChunks(mmc, oooMmc)
 		// Checking if the new m-mapped chunks overlap with the already existing ones.
 		if len(mSeries.mmappedChunks) > 0 && len(mmc) > 0 {
 			if overlapsClosedInterval(
@@ -1579,6 +1580,16 @@ func (h *Head) ChunkSnapshot() (*ChunkSnapshotStats, error) {
 	defer h.chunkSnapshotMtx.Unlock()
 
 	stats := &ChunkSnapshotStats{}
+
+	if h.dependsOnWALReferenceMapping() {
+		// A restart from the snapshot doesn't replay the WAL before it, and would lose that data.
+		// Delete older snapshots too, so that the next start replays the whole WAL.
+		h.logger.Info("skipping chunk snapshot: the WBL or head chunks reference series under references that only the WAL maps")
+		if err := DeleteChunkSnapshots(h.opts.ChunkDirRoot, math.MaxInt, math.MaxInt); err != nil {
+			return stats, fmt.Errorf("delete chunk snapshots: %w", err)
+		}
+		return stats, nil
+	}
 
 	wlast, woffset, err := h.wal.LastSegmentAndOffset()
 	if err != nil && !errors.Is(err, record.ErrNotFound) {

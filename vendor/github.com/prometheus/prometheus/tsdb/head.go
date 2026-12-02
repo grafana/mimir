@@ -134,6 +134,11 @@ type Head struct {
 	// out-of-order compaction writes the WBL into a block.
 	wblPinnedSeriesRefs map[chunks.HeadSeriesRef]struct{}
 
+	// aliasedMmapMaxFile is the highest head chunk file holding m-mapped chunks that WAL replay
+	// attached to a series that the head holds under a different reference, or -1. Like the WBL
+	// references above, the chunks are found only through the WAL's series records.
+	aliasedMmapMaxFile atomic.Int64
+
 	// TODO(codesome): Extend MemPostings to return only OOOPostings, Set OOOStatus, ... Like an additional map of ooo postings.
 	postings *index.MemPostings // Postings lists for terms.
 	pfmc     *PostingsForMatchersCache
@@ -547,6 +552,7 @@ func (h *Head) resetInMemoryState() error {
 	h.tombstones = tombstones.NewMemTombstones()
 	h.walExpiries = map[chunks.HeadSeriesRef]int64{}
 	h.wblPinnedSeriesRefs = map[chunks.HeadSeriesRef]struct{}{}
+	h.aliasedMmapMaxFile.Store(-1)
 	h.chunkRange.Store(h.opts.ChunkRange)
 	h.minTime.Store(math.MaxInt64)
 	h.maxTime.Store(math.MinInt64)
@@ -2013,7 +2019,36 @@ func (h *Head) truncateSeriesAndChunkDiskMapper(caller string) error {
 	if err := h.chunkDiskMapper.Truncate(uint32(minMmapFile)); err != nil {
 		return fmt.Errorf("truncate chunks.HeadReadWriter by file number: %w", err)
 	}
+	if aliased := h.aliasedMmapMaxFile.Load(); aliased >= 0 && aliased < int64(minMmapFile) {
+		h.aliasedMmapMaxFile.CompareAndSwap(aliased, -1)
+	}
 	return nil
+}
+
+// noteAliasedMmappedChunks records that WAL replay attached chunks to a series under a reference
+// that differs from the one the chunks were written with.
+func (h *Head) noteAliasedMmappedChunks(chunks ...[]*mmappedChunk) {
+	for _, chks := range chunks {
+		for _, c := range chks {
+			seq, _ := c.ref.Unpack()
+			for {
+				current := h.aliasedMmapMaxFile.Load()
+				if int64(seq) <= current || h.aliasedMmapMaxFile.CompareAndSwap(current, int64(seq)) {
+					break
+				}
+			}
+		}
+	}
+}
+
+// dependsOnWALReferenceMapping reports whether data on disk outside the WAL, in the WBL or in head
+// chunk files, references series under references that only a replay of the WAL's series records
+// maps onto the series of the head. A chunk snapshot doesn't store that mapping.
+func (h *Head) dependsOnWALReferenceMapping() bool {
+	h.wblPinnedSeriesRefsMtx.Lock()
+	pinned := len(h.wblPinnedSeriesRefs)
+	h.wblPinnedSeriesRefsMtx.Unlock()
+	return pinned > 0 || h.aliasedMmapMaxFile.Load() >= 0
 }
 
 type Stats struct {
