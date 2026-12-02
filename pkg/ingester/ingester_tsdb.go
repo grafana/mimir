@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
+
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/concurrency"
 	"github.com/grafana/dskit/tenant"
@@ -443,6 +445,7 @@ func (i *Ingester) openExistingTSDB(ctx context.Context) error {
 			for userID := range queue {
 				db, err := i.createTSDB(userID, tsdbWALReplayConcurrency, false)
 				if err != nil {
+					assert.Unreachable("ingester failed to open an existing TSDB", map[string]any{"user": userID, "err": err.Error()})
 					level.Error(i.logger).Log("msg", "unable to open TSDB", "err", err, "user", userID)
 					return errors.Wrapf(err, "unable to open TSDB for user %s", userID)
 				}
@@ -451,10 +454,14 @@ func (i *Ingester) openExistingTSDB(ctx context.Context) error {
 				i.tsdbsMtx.Lock()
 				i.tsdbs[userID] = db
 				if uncleanlyRestored(db.engine()) {
+					assert.Reachable("MimirEngine opened a tenant without a snapshot after an unclean shutdown", map[string]any{"user": userID})
 					unclean = append(unclean, userID)
 				}
 				if checkpoint := restoredCheckpoint(db.engine()); checkpoint != nil {
+					assert.Reachable("MimirEngine restored a tenant from a checkpoint taken while ingesting", map[string]any{"user": userID})
 					checkpoints = append(checkpoints, checkpoint)
+				} else if _, ok := db.engine().(mimirengineEngine); ok && !uncleanlyRestored(db.engine()) {
+					assert.Reachable("MimirEngine restored a tenant from its shutdown snapshot", map[string]any{"user": userID})
 				}
 				i.tsdbsMtx.Unlock()
 				i.metrics.memUsers.Inc()
@@ -716,6 +723,9 @@ func (i *Ingester) closeAndDeleteUserTSDBIfIdle(userID string) tsdbCloseCheckRes
 		return tsdbTenantMarkedForDeletion
 	}
 
+	if i.cfg.BlocksStorageConfig.TSDB.Engine == mimir_tsdb.EngineMimirEngine {
+		assert.Reachable("an ingester closed and deleted an idle MimirEngine tenant", map[string]any{"user": userID})
+	}
 	level.Info(i.logger).Log("msg", "deleted local TSDB, due to being idle", "user", userID, "dir", dir)
 	return tsdbIdleClosed
 }

@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
+
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/backoff"
@@ -622,6 +624,8 @@ func (r *SingleClusterPartitionReader) consumeFetches(ctx context.Context, fetch
 
 	logger := spanlogger.FromContext(ctx, r.logger)
 
+	firstFailure := time.Time{}
+	reported := false
 	for boff.Ongoing() {
 		// We instantiate the consumer on each iteration because it is stateful, and we can't reuse it after closing.
 		consumer := r.newConsumer.consumer()
@@ -644,6 +648,14 @@ func (r *SingleClusterPartitionReader) consumeFetches(ctx context.Context, fetch
 			"record_max_offset", maxOffset,
 			"num_retries", boff.NumRetries(),
 		)
+		if firstFailure.IsZero() {
+			firstFailure = time.Now()
+		} else if !reported && time.Since(firstFailure) > 90*time.Second {
+			reported = true
+			assert.Unreachable("an ingester kept failing to consume the same Kafka records for 90 seconds", map[string]any{
+				"partition": r.partitionID, "err": err.Error(), "record_min_offset": minOffset, "record_max_offset": maxOffset, "num_retries": boff.NumRetries(),
+			})
+		}
 		boff.Wait()
 	}
 	// Because boff is set to retry forever, the only error here is when the context is cancelled.

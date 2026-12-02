@@ -20,6 +20,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
+
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/kv"
@@ -831,6 +833,9 @@ func (i *Ingester) starting(ctx context.Context) (err error) {
 			// A clean-shutdown snapshot is consumed during restore. Write a reusable checkpoint
 			// before becoming active so a crash can recover even before the first periodic round.
 			if err := i.snapshotMimirEngineHeads(ctx, 0); err != nil {
+				if ctx.Err() == nil {
+					assert.Unreachable("an ingester failed to checkpoint its MimirEngine heads after replaying Kafka", map[string]any{"error": err.Error()})
+				}
 				return errors.Wrap(err, "failed to checkpoint MimirEngine after Kafka replay")
 			}
 		}

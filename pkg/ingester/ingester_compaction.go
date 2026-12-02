@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
+
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/concurrency"
 	"github.com/grafana/dskit/services"
@@ -366,6 +368,9 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 		case i.compactionIdleTimeout > 0 && userDB.isIdle(time.Now(), i.compactionIdleTimeout):
 			reason = "idle"
 			level.Info(i.logger).Log("msg", "TSDB is idle, forcing compaction", "user", userID)
+			if _, ok := userDB.engine().(mimirengineEngine); ok && i.State() == services.Starting {
+				assert.Reachable("an ingester compacted an idle MimirEngine head while starting", map[string]any{"user": userID})
+			}
 
 			// We want to compact the entire TSDB head.
 			//

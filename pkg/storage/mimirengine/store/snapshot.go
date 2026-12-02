@@ -19,6 +19,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
+
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/mimirengine/chunks"
 	"github.com/grafana/mimir/pkg/storage/mimirengine/exemplars"
@@ -844,6 +846,7 @@ func restore(chunkDir, tenantID string, keepCheckpoint bool) (*Restored, error) 
 		}
 	}
 	if readErr != nil {
+		assert.Unreachable("MimirEngine found a head snapshot it couldn't read", map[string]any{"tenant": tenantID, "error": readErr.Error()})
 		fmt.Fprintf(os.Stderr, "phase=head_snapshot_invalid error=%v\n", readErr)
 		return nil, nil
 	}

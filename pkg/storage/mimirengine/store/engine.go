@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
+
 	"github.com/oklog/ulid/v2"
 	promlabels "github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -639,6 +641,7 @@ func (e *Engine) retainLocked() error {
 	}
 	home.RUnlock()
 	if expired {
+		assert.Reachable("MimirEngine expired data past its retention", map[string]any{"tenant": e.tenantID})
 		fmt.Fprintf(os.Stderr, "phase=retention tenant=%s cutoff_ms=%d previous_cutoff_ms=%d series_cutoffs=%d blocks=%d in_order_blocks=%d\n", e.tenantID, cutoff, previous.cutoff, len(bySeries), blocks, inOrder)
 		return e.prune(kept, deadline)
 	}
@@ -713,6 +716,7 @@ func (e *Engine) compactOOOHead() {
 		visit := func(entry *seriesEntry) {
 			series := &entry.series
 			if err := flushOutOfOrder(series, shard.disk); err != nil {
+				assert.Unreachable("MimirEngine failed to compact a series' chunks", map[string]any{"tenant": e.tenantID, "phase": "ooo_flush", "error": err.Error()})
 				fmt.Fprintf(os.Stderr, "phase=ooo_flush_error tenant=%s error=%v\n", e.tenantID, err)
 				failed = true
 			}
@@ -723,6 +727,7 @@ func (e *Engine) compactOOOHead() {
 				}
 				return nil
 			}); err != nil {
+				assert.Unreachable("MimirEngine failed to compact a series' chunks", map[string]any{"tenant": e.tenantID, "phase": "ooo_split", "error": err.Error()})
 				fmt.Fprintf(os.Stderr, "phase=ooo_split_error tenant=%s error=%v\n", e.tenantID, err)
 				failed = true
 			}
@@ -937,6 +942,7 @@ func (e *Engine) headGC() {
 				}
 				return nil
 			}); err != nil {
+				assert.Unreachable("MimirEngine failed to compact a series' chunks", map[string]any{"tenant": e.tenantID, "phase": "chunk_split", "error": err.Error()})
 				fmt.Fprintf(os.Stderr, "phase=chunk_split_error tenant=%s error=%v\n", e.tenantID, err)
 			}
 			if !classify(series) {
@@ -1114,6 +1120,9 @@ func (e *Engine) evictIdleLocked() error {
 			})
 		}
 		shard.RUnlock()
+	}
+	if len(refs) > 0 {
+		assert.Reachable("MimirEngine evicted idle series from its head", map[string]any{"tenant": e.tenantID, "series": len(refs)})
 	}
 	return e.compactSelectedLocked(refs, true)
 }

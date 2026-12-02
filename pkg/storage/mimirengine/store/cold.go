@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
+
 	"github.com/grafana/mimir/pkg/storage/mimirengine/internal/mmap"
 	"github.com/grafana/mimir/pkg/storage/mimirengine/labels"
 )
@@ -1336,6 +1338,7 @@ func (c *coldState) mergeSmallBlocks() {
 			return
 		}
 		if err := c.merge(start, start+coldMergeFanout); err != nil {
+			assert.Unreachable("MimirEngine failed to merge cold blocks", map[string]any{"error": err.Error()})
 			fmt.Fprintf(os.Stderr, "phase=cold_block_merge_error error=%v\n", err)
 			return
 		}

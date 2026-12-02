@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
+
 	"github.com/grafana/mimir/pkg/storage/mimirengine/chunks"
 	"github.com/grafana/mimir/pkg/storage/mimirengine/labels"
 )
@@ -325,12 +327,15 @@ func queryRawChunks(series *Series, stored, coldChunks []ChunkMeta, disk *chunks
 						anyOutOfOrder = true
 					}
 				}
+			} else {
+				assert.Unreachable("MimirEngine left a series' out-of-order head samples out of a query because they failed to encode", map[string]any{"error": err.Error()})
 			}
 		}
 	}
 	if anyOutOfOrder {
 		merged, err := chunks.MergeOverlapping(candidates)
 		if err != nil {
+			assert.Unreachable("MimirEngine left a series' head chunks out of a query because they failed to merge", map[string]any{"error": err.Error()})
 			return out
 		}
 		return append(out, merged...)

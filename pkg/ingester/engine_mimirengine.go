@@ -15,6 +15,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
+
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/ring"
 	"github.com/prometheus/client_golang/prometheus"
@@ -403,6 +405,7 @@ func (i *Ingester) resetKafkaOffsetsAfterUncleanShutdown(unclean []string) error
 			return err
 		}
 	}
+	assert.Reachable("an ingester replays Kafka from the retention period because a MimirEngine tenant had no snapshot", map[string]any{"tenants": len(unclean), "offset_files": len(files)})
 	level.Warn(i.logger).Log("msg", "tenants weren't restored from a snapshot, replaying Kafka from the retention period", "tenants", len(unclean), "example_tenant", unclean[0], "removed_offset_files", len(files))
 	return nil
 }
@@ -515,6 +518,7 @@ func (i *Ingester) snapshotMimirEngineHeadsPaced(ctx context.Context, duty float
 				return ctx.Err()
 			}
 			failures++
+			assert.Reachable("a MimirEngine head snapshot failed", map[string]any{"user": userID, "error": err.Error()})
 			i.metrics.mimirengineSnapshots.WithLabelValues(snapshotOutcomeFailure).Inc()
 			level.Warn(i.logger).Log("msg", "failed to snapshot the head", "user", userID, "err", err)
 			snapshotErr = errors.Join(snapshotErr, fmt.Errorf("snapshot head for tenant %s: %w", userID, err))
@@ -598,6 +602,7 @@ func (i *Ingester) rewindKafkaOffsetsToCheckpoints(checkpoints [][]byte) error {
 		if err := ingest.WriteOffsetFile(file, i.ingestPartitionID, oldest, i.logger); err != nil {
 			return err
 		}
+		assert.Reachable("an ingester rewound its Kafka offset to the oldest MimirEngine checkpoint", map[string]any{"offset": oldest, "committed_offset": current, "checkpoints": len(checkpoints)})
 		level.Warn(i.logger).Log("msg", "tenants were restored from snapshots taken while ingesting, replaying Kafka from the oldest", "file", file, "offset", oldest, "committed_offset", current, "snapshots", len(checkpoints))
 	}
 	return nil

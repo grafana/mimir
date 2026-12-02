@@ -11,6 +11,8 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
+
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
 	promlabels "github.com/prometheus/prometheus/model/labels"
@@ -640,6 +642,7 @@ func (a *engineAppender) Commit() error {
 				entry, ok = a.e.lookupLocked(t, sample.ref)
 			}
 			if !ok {
+				assert.Unreachable("MimirEngine dropped an appended sample at commit because its series left the head", map[string]any{"tenant": a.e.tenantID, "ref": sample.ref})
 				continue
 			}
 			inOrder, ooo, err := a.commitSample(&entry.series, state, sample)

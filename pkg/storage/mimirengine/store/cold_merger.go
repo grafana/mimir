@@ -8,6 +8,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/antithesishq/antithesis-sdk-go/assert"
 )
 
 // coldMergeDuty is the share of the time the background merges run while they keep up. Every ingester compacts all of
@@ -219,6 +221,7 @@ func (e *Engine) mergeColdShard(index int, kept *retained) (time.Duration, bool)
 	started := time.Now()
 	block, err := buildMergedBlock(directory, id, run, kept, index)
 	if err != nil {
+		assert.Unreachable("MimirEngine failed to merge cold blocks", map[string]any{"tenant": e.tenantID, "error": err.Error()})
 		fmt.Fprintf(os.Stderr, "phase=cold_block_merge_error tenant=%s error=%v\n", e.tenantID, err)
 		return time.Since(started), false
 	}
@@ -228,6 +231,7 @@ func (e *Engine) mergeColdShard(index int, kept *retained) (time.Duration, bool)
 	blocks := len(shard.cold.blocks)
 	shard.Unlock()
 	took := time.Since(started)
+	assert.Reachable("MimirEngine merged cold blocks", map[string]any{"tenant": e.tenantID, "merged": len(run)})
 	fmt.Fprintf(os.Stderr, "phase=cold_blocks_merged tenant=%s merged=%d blocks=%d duration_ms=%d\n", e.tenantID, len(run), blocks, took.Milliseconds())
 	return took, true
 }

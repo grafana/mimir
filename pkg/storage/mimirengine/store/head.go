@@ -9,6 +9,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
+
 	promlabels "github.com/prometheus/prometheus/model/labels"
 
 	"github.com/grafana/mimir/pkg/storage/mimirengine/labels"
@@ -74,6 +76,7 @@ func prepareFreeze(state *shardState, tenantID string, scope *freezeScope) *pend
 			err = flushOutOfOrder(series, state.disk)
 		}
 		if err != nil {
+			assert.Unreachable("MimirEngine failed to freeze a series for a cold block", map[string]any{"tenant": tenantID, "error": err.Error()})
 			fmt.Fprintf(os.Stderr, "phase=cold_freeze_error tenant=%s error=%v\n", tenantID, err)
 			return
 		}
@@ -101,6 +104,7 @@ func (p *pendingFreeze) build(directory string) *coldBlock {
 	}
 	block, err := buildColdBlock(directory, p.id, p.frozen)
 	if err != nil {
+		assert.Unreachable("MimirEngine failed to write a cold block", map[string]any{"error": err.Error()})
 		fmt.Fprintf(os.Stderr, "phase=cold_block_error id=%d error=%v\n", p.id, err)
 		p.keys = nil
 		return block
@@ -128,6 +132,7 @@ func installFreeze(state *shardState, pending *pendingFreeze, block *coldBlock, 
 		}
 	})
 	if unchanged != len(pending.keys) {
+		assert.Reachable("MimirEngine discarded a cold block because its series changed while it was written", map[string]any{"series": len(pending.keys), "changed": len(pending.keys) - unchanged})
 		fmt.Fprintf(os.Stderr, "phase=cold_block_discarded id=%d series=%d changed=%d\n", pending.id, len(pending.keys), len(pending.keys)-unchanged)
 		if block != nil {
 			discardColdBlock(block)
@@ -160,6 +165,7 @@ func installFreeze(state *shardState, pending *pendingFreeze, block *coldBlock, 
 		})
 		reindexGroups(t, changed)
 	}
+	assert.Reachable("MimirEngine moved series to a cold block", map[string]any{"series": len(pending.keys)})
 	fmt.Fprintf(os.Stderr, "phase=cold_block_written id=%d series=%d duration_ms=%d\n", pending.id, len(pending.keys), time.Since(pending.started).Milliseconds())
 	return removed
 }
