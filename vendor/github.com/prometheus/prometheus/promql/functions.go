@@ -44,8 +44,10 @@ import (
 // Vector, scalars a Vector with one series whose value is the scalar
 // value, and nil for strings.
 //
-// Scalar vectors passed to range-vector functions may be reused between series
-// and steps. Function implementations must not retain or modify them.
+// Scalar vectors, matrixVals sample slices (Floats, Histograms), and
+// enh.StartTimestamps slices passed to range-vector functions may be reused
+// between series and steps. Function implementations must copy any data they
+// need to keep and must not retain or modify those slices.
 //
 // args are the original arguments to the function, where you can access
 // matrixSelectors, vectorSelectors, and StringLiterals.
@@ -695,6 +697,29 @@ func extrapolatedRate(vals Matrix, args parser.Expressions, enh *EvalNodeHelper,
 		// Handle counter resets:
 		if enh.StartTimestamps != nil {
 			startTimestamps = enh.StartTimestamps.Floats
+		}
+		if s := enh.floatWinScan; s != nil {
+			if fromSeq, toSeq, ok := s.advance(samples.Floats); ok {
+				// Scan only newly appended adjacent pairs and evict reset indices that slid out of the window.
+				w := &s.win
+				for seq := fromSeq; seq < toSeq; seq++ {
+					i := seq - w.startSeq
+					prevPoint, currPoint := samples.Floats[i], samples.Floats[i+1]
+					if i+1 < len(startTimestamps) && checkStartTimeOverlap(startTimestamps[i], prevPoint.T, startTimestamps[i+1]) {
+						s.lastOverlapCurrSeq = seq + 1
+					}
+					if currPoint.F < prevPoint.F || (i+1 < len(startTimestamps) && isStartTimestampReset(startTimestamps[i], prevPoint.T, startTimestamps[i+1], currPoint.T)) {
+						s.appendEvent(seq)
+					}
+				}
+				if s.lastOverlapCurrSeq > w.startSeq && s.lastOverlapCurrSeq < w.endSeq {
+					annos.Add(annotations.NewStartTimeOverlapWarning(getMetricName(samples.Metric), args[0].PositionRange()))
+				}
+				for _, rSeq := range s.eventSeqs[s.eventOff:] {
+					resultFloat += samples.Floats[rSeq-w.startSeq].F
+				}
+				break
+			}
 		}
 		var overlapDetected bool
 		for i, currPoint := range samples.Floats[1:] {
@@ -1659,18 +1684,18 @@ func funcMadOverTime(_ []Vector, matrixVal Matrix, args parser.Expressions, enh 
 		annos.Add(annotations.NewHistogramIgnoredInMixedRangeInfo(getMetricName(samples.Metric), args[0].PositionRange()))
 	}
 	return aggrOverTime(matrixVal, enh, func(s Series) float64 {
-		values := make(vectorByValueHeap, 0, len(s.Floats))
+		values := make([]float64, 0, len(s.Floats))
 		for _, f := range s.Floats {
 			// A NaN sample makes the median, and therefore the deviation,
 			// undefined, so propagate NaN rather than silently dropping it.
 			if math.IsNaN(f.F) {
 				return math.NaN()
 			}
-			values = append(values, Sample{F: f.F})
+			values = append(values, f.F)
 		}
 		median := quantile(0.5, values)
 		for i := range values {
-			values[i].F = math.Abs(values[i].F - median)
+			values[i] = math.Abs(values[i] - median)
 		}
 		return quantile(0.5, values)
 	}), annos
@@ -2027,9 +2052,13 @@ func funcQuantileOverTime(vectorVals []Vector, matrixVal Matrix, args parser.Exp
 	if len(el.Histograms) > 0 {
 		annos.Add(annotations.NewHistogramIgnoredInMixedRangeInfo(getMetricName(el.Metric), args[0].PositionRange()))
 	}
-	values := make(vectorByValueHeap, 0, len(el.Floats))
-	for _, f := range el.Floats {
-		values = append(values, Sample{F: f.F})
+	// Preserve the input sample order when quantile sorts its working slice.
+	if cap(enh.quantileValues) < len(el.Floats) {
+		enh.quantileValues = slices.Grow(enh.quantileValues[:0], len(el.Floats))
+	}
+	values := enh.quantileValues[:len(el.Floats)]
+	for i, f := range el.Floats {
+		values[i] = f.F
 	}
 	return append(enh.Out, Sample{F: quantile(q, values)}), annos
 }
@@ -2673,6 +2702,19 @@ func funcResets(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *Eval
 		floatSTs = sts.Floats
 		histogramSTs = sts.Histograms
 	}
+	if s := enh.floatWinScan; s != nil && len(histograms) == 0 {
+		if fromSeq, toSeq, ok := s.advance(floats); ok {
+			startSeq := s.win.startSeq
+			for seq := fromSeq; seq < toSeq; seq++ {
+				i := seq - startSeq
+				prevPoint, curPoint := floats[i], floats[i+1]
+				if curPoint.F < prevPoint.F || (i+1 < len(floatSTs) && isStartTimestampReset(floatSTs[i], prevPoint.T, floatSTs[i+1], curPoint.T)) {
+					s.appendEvent(seq)
+				}
+			}
+			return append(enh.Out, Sample{F: float64(len(s.eventSeqs) - s.eventOff)}), nil
+		}
+	}
 	firstFloat, firstHistogram, found := pickFirstSampleIndices(floats, histograms, args, enh)
 	if !found {
 		return enh.Out, nil
@@ -2734,6 +2776,19 @@ func funcChanges(_ []Vector, matrixVal Matrix, args parser.Expressions, enh *Eva
 	changes := 0
 	if len(floats) == 0 && len(histograms) == 0 {
 		return enh.Out, nil
+	}
+	if s := enh.floatWinScan; s != nil && len(histograms) == 0 {
+		if fromSeq, toSeq, ok := s.advance(floats); ok {
+			startSeq := s.win.startSeq
+			for seq := fromSeq; seq < toSeq; seq++ {
+				i := seq - startSeq
+				prevF, curF := floats[i].F, floats[i+1].F
+				if curF != prevF && !(math.IsNaN(curF) && math.IsNaN(prevF)) {
+					s.appendEvent(seq)
+				}
+			}
+			return append(enh.Out, Sample{F: float64(len(s.eventSeqs) - s.eventOff)}), nil
+		}
 	}
 
 	var prevSample, curSample Sample

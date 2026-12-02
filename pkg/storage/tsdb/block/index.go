@@ -590,8 +590,8 @@ type indexReader interface {
 	SortedLabelValues(ctx context.Context, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, error)
 	LabelValues(ctx context.Context, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, error)
 	Postings(ctx context.Context, name string, values ...string) (index.Postings, error)
-	SortedPostings(index.Postings) index.Postings
-	ShardedPostings(p index.Postings, shardIndex, shardCount uint64) index.Postings
+	SortedPostings(ctx context.Context, p index.Postings) index.Postings
+	ShardedPostings(ctx context.Context, p index.Postings, shardIndex, shardCount uint64) index.Postings
 	Series(ref storage.SeriesRef, builder *labels.ScratchBuilder, chks *[]chunks.Meta) error
 	LabelNames(ctx context.Context, matchers ...*labels.Matcher) ([]string, error)
 	LabelNamesFor(ctx context.Context, p index.Postings) ([]string, error)
@@ -624,7 +624,7 @@ func rewrite(
 	if err != nil {
 		return errors.Wrap(err, "postings")
 	}
-	all = indexr.SortedPostings(all)
+	all = indexr.SortedPostings(ctx, all)
 
 	// We fully rebuild the postings list index from merged series.
 	var (
