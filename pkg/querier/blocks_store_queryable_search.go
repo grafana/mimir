@@ -573,14 +573,21 @@ func blockIDsToBlockMatchers(blockIDs []ulid.ULID) []storepb.LabelMatcher {
 	}
 }
 
-// paramsToSGProto returns nil for nil/empty Params. An unknown FuzzAlg is an
-// error, so that an algorithm with no wire value is not sent as subsequence.
+// paramsToSGProto returns nil for nil Params and for Params with neither terms
+// nor an expression. An unknown FuzzAlg is an error, so that an algorithm with
+// no wire value is not sent as subsequence.
+//
+// It does not send the cursor of p yet, because a store-gateway that predates
+// cursors would ignore it. The change that sends it must also send a filter
+// for Params without terms or an expression, since a cursor search can have
+// neither.
 func paramsToSGProto(p *streaminglabelvalues.Params) (*storepb.SearchFilter, error) {
-	if p == nil || len(p.Terms) == 0 {
+	if p == nil || (len(p.Terms) == 0 && p.Expression() == "") {
 		return nil, nil
 	}
 	wf := &storepb.SearchFilter{
 		Terms:           p.Terms,
+		Expression:      p.Expression(),
 		CaseInsensitive: !p.CaseSensitive,
 		FuzzThreshold:   int32(p.FuzzThreshold),
 	}

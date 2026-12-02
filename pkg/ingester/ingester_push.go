@@ -7,14 +7,15 @@ package ingester
 
 import (
 	"context"
+	"errors"
 	"math"
 	"time"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
 	"github.com/failsafe-go/failsafe-go/adaptivelimiter"
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/middleware"
 	"github.com/grafana/dskit/tenant"
-	"github.com/pkg/errors"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -36,6 +37,9 @@ type extendedAppender interface {
 	storage.AppenderV2
 	storage.GetRef
 	storage.ExemplarAppenderV2
+	// Part of extendedAppender so a wrapper that fails to forward it breaks loudly
+	// at appender creation instead of silently zeroing the duplicate accounting.
+	storage.CommitStatsReporter
 }
 
 type pushStats struct {
@@ -48,10 +52,17 @@ type pushStats struct {
 	sampleTooOldCount           int
 	sampleTooFarInFutureCount   int
 	newValueForTimestampCount   int
+	sameValueForTimestampCount  int
 	perUserSeriesLimitCount     int
 	perMetricSeriesLimitCount   int
 	invalidNativeHistogramCount int
 	labelsNotSortedCount        int
+
+	seriesWithFloatsAndHistogramsCount int
+
+	// commitDroppedSamples reports samples the engine accepted at Append but dropped at commit.
+	// Its series labels are only valid until the request returns.
+	commitDroppedSamples storage.DiscardedSampleStats
 }
 
 type ctxKey int
@@ -389,67 +400,61 @@ func (i *Ingester) PushWithCleanup(ctx context.Context, req *mimirpb.WriteReques
 		)
 	)
 
-	// Walk the samples, appending them to the users database
-	app := db.Appender(ctx).(extendedAppender)
-	spanlog.DebugLog("event", "got appender for timeseries", "series", len(req.Timeseries))
-
 	var activeSeries *activeseries.ActiveSeries
 	if i.cfg.ActiveSeriesMetrics.Enabled {
 		activeSeries = db.activeSeries
 	}
 
-	minAppendTime, minAppendTimeAvailable := db.Head().AppendableMinValidTime()
-
-	if pushSamplesToAppenderErr := i.pushSamplesToAppender(
-		userID,
-		req.Timeseries,
-		app,
-		startAppend,
-		&stats,
-		&errProcessor,
-		updateFirstPartial,
-		activeSeries,
-		i.limits.OutOfOrderTimeWindow(userID),
-		minAppendTimeAvailable,
-		minAppendTime,
-		req.Source == mimirpb.OTLP,
-	); pushSamplesToAppenderErr != nil {
-		if err := app.Rollback(); err != nil {
-			level.Warn(i.logger).Log("msg", "failed to rollback appender on error", "user", userID, "err", err)
-		}
-
-		return wrapOrAnnotateWithUser(pushSamplesToAppenderErr, userID)
-	}
-
-	// At this point all samples have been added to the appender, so we can track the time it took.
-	i.metrics.appenderAddDuration.Observe(time.Since(startAppend).Seconds())
-
-	spanlog.DebugLog(
-		"event", "start commit",
-		"succeededSamplesCount", stats.succeededSamplesCount,
-		"failedSamplesCount", stats.failedSamplesCount,
-		"succeededExemplarsCount", stats.succeededExemplarsCount,
-		"failedExemplarsCount", stats.failedExemplarsCount,
-	)
-
-	startCommit := time.Now()
-	if err := app.Commit(); err != nil {
+	if err := db.engine().Ingest(&ingestContext{
+		Context:            ctx,
+		i:                  i,
+		userID:             userID,
+		startAppend:        startAppend,
+		stats:              &stats,
+		errProcessor:       &errProcessor,
+		updateFirstPartial: updateFirstPartial,
+		activeSeries:       activeSeries,
+		isOTLP:             req.Source == mimirpb.OTLP,
+	}, req.Timeseries); err != nil {
 		return wrapOrAnnotateWithUser(err, userID)
 	}
 
-	commitDuration := time.Since(startCommit)
-	i.metrics.appenderCommitDuration.Observe(commitDuration.Seconds())
-	spanlog.DebugLog("event", "complete commit", "commitDuration", commitDuration.String())
+	// Same-timestamp duplicates pass Append but are silently dropped at commit:
+	// count them as discarded. They stay in succeededSamplesCount so that the
+	// ingestion rate limit and user stats keep accounting for their write-path
+	// cost; only ingestedSamples reports the stored count.
+	dropped := stats.commitDroppedSamples
+	droppedNewValue := dropped.TotalDifferentValue()
+	droppedSameValue := dropped.TotalSameValue()
+	stats.newValueForTimestampCount += droppedNewValue
+	stats.sameValueForTimestampCount += droppedSameValue
+
+	if cast != nil && droppedNewValue+droppedSameValue > 0 {
+		for _, d := range dropped.SameTimestampDifferentValue {
+			cast.IncrementDiscardedSamples(mimirpb.FromLabelsToLabelAdapters(d.Labels), float64(d.Count), reasonNewValueForTimestamp, startAppend)
+		}
+		for _, d := range dropped.SameTimestampSameValue {
+			cast.IncrementDiscardedSamples(mimirpb.FromLabelsToLabelAdapters(d.Labels), float64(d.Count), reasonSameValueForTimestamp, startAppend)
+		}
+	}
 
 	// If only invalid samples are pushed, don't change "last update", as TSDB was not modified.
 	if stats.succeededSamplesCount > 0 {
 		db.setLastUpdate(time.Now())
 	}
 
+	if stats.succeededSamplesCount < droppedNewValue+droppedSameValue {
+		assert.Unreachable("commit-time drops exceed samples accepted at Append", map[string]any{
+			"succeeded":          stats.succeededSamplesCount,
+			"dropped_new_value":  droppedNewValue,
+			"dropped_same_value": droppedSameValue,
+		})
+	}
+
 	// Increment metrics only if the samples have been successfully committed.
 	// If the code didn't reach this point, it means that we returned an error
 	// which will be converted into an HTTP 5xx and the client should/will retry.
-	i.metrics.ingestedSamples.WithLabelValues(userID).Add(float64(stats.succeededSamplesCount))
+	i.metrics.ingestedSamples.WithLabelValues(userID).Add(float64(stats.succeededSamplesCount - droppedNewValue - droppedSameValue))
 	i.metrics.ingestedSamplesFail.WithLabelValues(userID).Add(float64(stats.failedSamplesCount))
 	i.metrics.ingestedExemplars.Add(float64(stats.succeededExemplarsCount))
 	i.metrics.ingestedExemplarsFail.Add(float64(stats.failedExemplarsCount))
@@ -487,6 +492,9 @@ func (i *Ingester) updateMetricsFromPushStats(userID string, group string, stats
 	if stats.newValueForTimestampCount > 0 {
 		discarded.newValueForTimestamp.WithLabelValues(userID, group).Add(float64(stats.newValueForTimestampCount))
 	}
+	if stats.sameValueForTimestampCount > 0 {
+		discarded.sameValueForTimestamp.WithLabelValues(userID, group).Add(float64(stats.sameValueForTimestampCount))
+	}
 	if stats.perUserSeriesLimitCount > 0 {
 		discarded.perUserSeriesLimit.WithLabelValues(userID, group).Add(float64(stats.perUserSeriesLimitCount))
 	}
@@ -498,6 +506,9 @@ func (i *Ingester) updateMetricsFromPushStats(userID string, group string, stats
 	}
 	if stats.labelsNotSortedCount > 0 {
 		discarded.labelsNotSorted.WithLabelValues(userID, group).Add(float64(stats.labelsNotSortedCount))
+	}
+	if stats.seriesWithFloatsAndHistogramsCount > 0 {
+		i.metrics.seriesWithFloatsAndHistograms.WithLabelValues(userID).Add(float64(stats.seriesWithFloatsAndHistogramsCount))
 	}
 	if stats.succeededSamplesCount > 0 {
 		i.ingestionRate.Add(int64(stats.succeededSamplesCount))
@@ -541,14 +552,23 @@ func (i *Ingester) pushSamplesToAppender(
 	var nonCopiedLabels labels.Labels
 
 	// idx is used to decrease active series count in case of error for cost attribution.
-	idx := i.getTSDB(userID).Head().MustIndex()
+	idx := mustIndex(i.getTSDB(userID).Head())
 	defer idx.Close()
 
 	appOptions := storage.AppendV2Options{}
 	// Zero samples for created timestamps must never go into the out-of-order head.
 	zeroSampleOptions := storage.AppendV2Options{RejectOutOfOrder: true}
+	// Reused across series, since AppendExemplars must not retain the slice it's given.
+	var exemplarBuf []exemplar.Exemplar
 
 	for _, ts := range timeseries {
+		if len(ts.Samples) > 0 && len(ts.Histograms) > 0 {
+			stats.seriesWithFloatsAndHistogramsCount++
+			if sampler := i.errorSamplers.seriesWithFloatsAndHistograms; i.cfg.LogSeriesWithFloatsAndHistograms && (sampler == nil || sampler.Sample()) {
+				level.Info(i.logger).Log("msg", "series has both float samples and histograms", "user", userID, "series", mimirpb.FromLabelAdaptersToString(ts.Labels))
+			}
+		}
+
 		// Fast path in case we only have samples and they are all out of bound
 		// and out-of-order support is not enabled.
 		// TODO(jesus.vazquez) If we had too many old samples we might want to
@@ -733,7 +753,7 @@ func (i *Ingester) pushSamplesToAppender(
 					copiedLabels = mimirpb.CopyLabels(nonCopiedLabels)
 
 					// Retain the reference in case there are multiple samples for the series.
-					if ref, err = app.Append(ref, copiedLabels, 0, h.Timestamp, 0, ih, fh, appOptions); err == nil {
+					if ref, err = app.Append(0, copiedLabels, 0, h.Timestamp, 0, ih, fh, appOptions); err == nil {
 						stats.succeededSamplesCount++
 						continue
 					}
@@ -768,8 +788,38 @@ func (i *Ingester) pushSamplesToAppender(
 				})
 				stats.failedExemplarsCount += len(ts.Exemplars)
 			} else { // Note that else is explicit, rather than a continue in the above if, in case of additional logic post exemplar processing.
+				// Append the exemplars within the accepted time range in one call. TSDB validates each one on
+				// its own, and reports failures by their index in the appended slice.
+				exemplarBuf = exemplarBuf[:0]
+				for _, ex := range ts.Exemplars {
+					if ex.TimestampMs > maxTimestampMs || ex.TimestampMs < minTimestampMs {
+						continue
+					}
+					exemplarBuf = append(exemplarBuf, exemplar.Exemplar{
+						Value:  ex.Value,
+						Ts:     ex.TimestampMs,
+						HasTs:  true,
+						Labels: mimirpb.FromLabelAdaptersToLabelsWithCopy(ex.Labels),
+					})
+				}
+				var appendErr error
+				var exemplarErrs []error // Indexed like exemplarBuf, only allocated if some exemplars failed.
+				if len(exemplarBuf) > 0 {
+					_, appendErr = app.AppendExemplars(ref, labels.EmptyLabels(), exemplarBuf)
+				}
+				if partialErr, ok := errors.AsType[*storage.AppendPartialError](appendErr); ok {
+					appendErr = nil
+					exemplarErrs = make([]error, len(exemplarBuf))
+					for _, exErr := range partialErr.ExemplarErrors {
+						if exemplarErrs[exErr.Index] == nil {
+							exemplarErrs[exErr.Index] = exErr.Err
+						}
+					}
+				}
+
+				// Go through the exemplars in request order, so the error reported is that of the first one to fail.
 				outOfOrderExemplars := 0
-				exemplars := make([]exemplar.Exemplar, 1)
+				appendedIdx := 0
 				for _, ex := range ts.Exemplars {
 					if ex.TimestampMs > maxTimestampMs {
 						stats.failedExemplarsCount++
@@ -785,21 +835,13 @@ func (i *Ingester) pushSamplesToAppender(
 						continue
 					}
 
-					e := exemplar.Exemplar{
-						Value:  ex.Value,
-						Ts:     ex.TimestampMs,
-						HasTs:  true,
-						Labels: mimirpb.FromLabelAdaptersToLabelsWithCopy(ex.Labels),
+					// An error that isn't partial applies to every appended exemplar.
+					err := appendErr
+					if exemplarErrs != nil {
+						err = exemplarErrs[appendedIdx]
 					}
-					exemplars[0] = e
-
-					var err error
-					// TODO(krajorama): this is not taking advantage of passing
-					// all exemplars to the appender at the same time, however
-					// without getting the index of failed exemplars in the
-					// returned partial error, we cannot report errors
-					// correctly. Also this is the minimal change as first step.
-					if _, err = app.AppendExemplars(ref, labels.EmptyLabels(), exemplars); err == nil {
+					appendedIdx++
+					if err == nil {
 						stats.succeededExemplarsCount++
 						continue
 					}
@@ -807,11 +849,6 @@ func (i *Ingester) pushSamplesToAppender(
 					// We track the failed exemplars ingestion, whatever is the reason. This way, the sum of successfully
 					// and failed ingested exemplars is equal to the total number of processed ones.
 					stats.failedExemplarsCount++
-
-					var partialErr *storage.AppendPartialError
-					if errors.As(err, &partialErr) && len(partialErr.ExemplarErrors) == 1 {
-						err = partialErr.ExemplarErrors[0]
-					}
 
 					isOOOExemplar := errors.Is(err, storage.ErrOutOfOrderExemplar)
 					if isOOOExemplar {

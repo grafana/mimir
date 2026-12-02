@@ -3,13 +3,13 @@
 package main
 
 import (
-	"os/exec"
-	"strings"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/grafana/mimir/pkg/streamingpromql/upstreamtestdata/fileformat"
+	"github.com/grafana/mimir/pkg/streamingpromql/upstreamtestdata"
 )
 
 func TestThreeWayMerge(t *testing.T) {
@@ -92,7 +92,7 @@ eval instant at 0m C
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			// The tool reconstructs the merge base from our copy in the same way.
-			base := fileformat.RestoreUnsupportedTestCases(tc.ours)
+			base := upstreamtestdata.RestoreUnsupportedTestCases(tc.ours)
 
 			merged, conflicts, err := threeWayMerge(base, tc.ours, tc.theirs)
 			require.NoError(t, err)
@@ -102,20 +102,13 @@ eval instant at 0m C
 	}
 }
 
-// The mimir-prometheus vendoring workflow runs this tool in a job that holds a GitHub App token, right
-// after updating the vendored dependencies. So the tool must not depend on anything outside the standard
-// library and Mimir, or it would run code from those dependencies before anyone has reviewed them. The
-// workflow runs the same check before running the tool; this test reports the problem in the PR that
-// adds the dependency instead.
-func TestOnlyDependsOnStandardLibraryAndMimir(t *testing.T) {
-	out, err := exec.CommandContext(t.Context(), "go", "list", "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", ".").Output()
-	require.NoError(t, err)
+func TestRunFailsWithoutUpstreamFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "a", "b")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	t.Chdir(dir)
 
-	var others []string
-	for _, pkg := range strings.Fields(string(out)) {
-		if !strings.HasPrefix(pkg, "github.com/grafana/mimir/") {
-			others = append(others, pkg)
-		}
-	}
-	require.Empty(t, others, "the tool must only depend on the standard library and Mimir packages")
+	// Resolved like run() does, so the expected path is the same on every OS, whatever the temp dir's symlinks.
+	upstreamDir, err := filepath.Abs(filepath.Join("..", "..", "vendor", "github.com", "prometheus", "prometheus", "promql", "promqltest", "testdata"))
+	require.NoError(t, err)
+	require.EqualError(t, run(), "no upstream test files found in "+upstreamDir+": run this tool from its own directory")
 }

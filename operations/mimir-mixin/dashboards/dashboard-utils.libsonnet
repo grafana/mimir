@@ -757,7 +757,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
       $.qpsPanelNativeHistogram('cortex_kv_request_duration_seconds', '%s, kv_name=~"%s"' % [$.jobMatcher($._config.job_names[jobName]), kvName])
     )
     .addPanel(
-      $.timeseriesPanel('Latency') +
+      $.timeseriesPanel('Request latency') +
       $.ncLatencyPanel('cortex_kv_request_duration_seconds', '%s, kv_name=~"%s"' % [$.jobMatcher($._config.job_names[jobName]), kvName])
     ),
 
@@ -838,7 +838,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
 
   // The provided componentName should be the name of a component among the ones defined in $._config.autoscaling.
   autoScalingDesiredReplicasByAverageValueScalingMetricPanel(componentName, scalingMetricName, scalingMetricID)::
-    local title = if scalingMetricName != '' then 'Scaling metric (%s): Desired replicas' % scalingMetricName else 'Desired replicas';
+    local title = if scalingMetricName != '' then 'Desired replicas (%s)' % scalingMetricName else 'Desired replicas';
     local scalerSelector = if scalingMetricID != '' then ('.*%s.*' % scalingMetricID) else '.+';
 
     $.timeseriesPanel(title) +
@@ -888,7 +888,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
 
   // The provided componentName should be the name of a component among the ones defined in $._config.autoscaling.
   autoScalingDesiredReplicasByValueScalingMetricPanel(componentName, scalingMetricName, scalingMetricID)::
-    local title = if scalingMetricName != '' then 'Scaling metric (%s): Desired replicas' % scalingMetricName else 'Desired replicas';
+    local title = if scalingMetricName != '' then 'Desired replicas (%s)' % scalingMetricName else 'Desired replicas';
     local scalerSelector = if scalingMetricID != '' then ('.*%s.*' % scalingMetricID) else '.+';
 
     $.timeseriesPanel(title) +
@@ -1309,27 +1309,27 @@ local utils = import 'mixin-utils/utils.libsonnet';
       { fieldConfig: { defaults: { noValue: '0', unit: 'percentunit', min: 0, max: 1 } } }
     )
     .addPanel(
-      $.timeseriesPanel('Latency of op: Attributes') +
+      $.timeseriesPanel('Attributes latency') +
       $.ncLatencyPanel('thanos_objstore_bucket_operation_duration_seconds', '%s,component=~"%s",operation="attributes"' % [$.namespaceMatcher(), component]),
     )
     .addPanel(
-      $.timeseriesPanel('Latency of op: Exists') +
+      $.timeseriesPanel('Exists latency') +
       $.ncLatencyPanel('thanos_objstore_bucket_operation_duration_seconds', '%s,component=~"%s",operation="exists"' % [$.namespaceMatcher(), component]),
     )
     .addPanel(
-      $.timeseriesPanel('Latency of op: Get') +
+      $.timeseriesPanel('Get latency') +
       $.ncLatencyPanel('thanos_objstore_bucket_operation_duration_seconds', '%s,component=~"%s",operation="get"' % [$.namespaceMatcher(), component]),
     )
     .addPanel(
-      $.timeseriesPanel('Latency of op: GetRange') +
+      $.timeseriesPanel('GetRange latency') +
       $.ncLatencyPanel('thanos_objstore_bucket_operation_duration_seconds', '%s,component=~"%s",operation="get_range"' % [$.namespaceMatcher(), component]),
     )
     .addPanel(
-      $.timeseriesPanel('Latency of op: Upload') +
+      $.timeseriesPanel('Upload latency') +
       $.ncLatencyPanel('thanos_objstore_bucket_operation_duration_seconds', '%s,component=~"%s",operation="upload"' % [$.namespaceMatcher(), component]),
     )
     .addPanel(
-      $.timeseriesPanel('Latency of op: Delete') +
+      $.timeseriesPanel('Delete latency') +
       $.ncLatencyPanel('thanos_objstore_bucket_operation_duration_seconds', '%s,component=~"%s",operation="delete"' % [$.namespaceMatcher(), component]),
     )
     .splitIntoLines([4, 4]),
@@ -1360,7 +1360,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
       { fieldConfig+: { defaults+: { unit: 'ops' } } }
     )
     .addPanel(
-      $.timeseriesPanel('Latency (getmulti)') +
+      $.timeseriesPanel('GetMulti latency') +
       $.ncLatencyPanel(
         'thanos_cache_operation_duration_seconds',
         |||
@@ -1540,7 +1540,8 @@ local utils = import 'mixin-utils/utils.libsonnet';
     |||
       sum by(%(aggregation_labels)s, metric, scaledObject, scaler) (
         label_replace(
-          rate(keda_scaler_errors[$__rate_interval]),
+          # Prefer the modern counter, with a fallback for KEDA versions before 2.14.
+          (rate(keda_scaler_detail_errors_total[$__rate_interval]) or rate(keda_scaler_errors[$__rate_interval])),
           "namespace", "$1", "exported_namespace", "(.+)"
         )
       ) +
@@ -1721,11 +1722,11 @@ local utils = import 'mixin-utils/utils.libsonnet';
         $.qpsPanelNativeHistogram($.queries.query_frontend.requestsPerSecondMetric, utils.toPrometheusSelectorNaked($.jobSelector(queryFrontendJobName) + [utils.selector.re('route', queryRoutesRegex)]))
       )
       .addPanel(
-        $.timeseriesPanel('Latency') +
+        $.timeseriesPanel('Request latency') +
         $.latencyRecordingRulePanelNativeHistogram($.queries.query_frontend.requestsPerSecondMetric, $.jobSelector(queryFrontendJobName) + [utils.selector.re('route', queryRoutesRegex)])
       )
       .addPanel(
-        $.timeseriesPanel('Per %s p99 latency' % $._config.per_instance_label) +
+        $.timeseriesPanel('Per %s p99 request latency' % $._config.per_instance_label) +
         $.perInstanceLatencyPanelNativeHistogram('0.99', $.queries.query_frontend.requestsPerSecondMetric, $.jobSelector(queryFrontendJobName) + [utils.selector.re('route', queryRoutesRegex)])
       ),
       $.row($.capitalize(rowTitlePrefix + 'query-scheduler'))
@@ -1745,7 +1746,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
         { fieldConfig+: { defaults+: { unit: 'reqps' } } },
       )
       .addPanel(
-        local title = 'Latency (Time in Queue)';
+        local title = 'Queue latency';
         $.timeseriesPanel(title) +
         $.ncLatencyPanel('cortex_query_scheduler_queue_duration_seconds', $.jobMatcher(querySchedulerJobName))
       )
@@ -1771,6 +1772,9 @@ local utils = import 'mixin-utils/utils.libsonnet';
           the querier is expected to fetch data from to service the query.
         </p><p>
           Queries which have not had an expected query component determined are labeled 'unknown'.
+        </p><p>
+          Queries in the strong-read-consistency queue have 'strong-read-consistency'
+          after their query component, for example 'ingester:strong-read-consistency'.
         </p>
       |||;
       local metricName = 'cortex_query_scheduler_queue_duration_seconds';
@@ -1785,9 +1789,9 @@ local utils = import 'mixin-utils/utils.libsonnet';
           regex: '^$',
         },
       ];
-      $.row($.capitalize(rowTitlePrefix + 'query-scheduler Latency (Time in Queue) Breakout by Expected Query Component'))
+      $.row($.capitalize(rowTitlePrefix + 'query-scheduler – queue latency by expected query component'))
       .addPanel(
-        local title = '99th Percentile Latency by Expected Query Component';
+        local title = 'p99 queue latency';
         $.timeseriesPanel(title) +
         $.panelDescription(title, description) +
         $.latencyPanelLabelBreakout(
@@ -1800,7 +1804,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
         )
       )
       .addPanel(
-        local title = '50th Percentile Latency by Expected Query Component';
+        local title = 'p50 queue latency';
         $.timeseriesPanel(title) +
         $.panelDescription(title, description) +
         $.latencyPanelLabelBreakout(
@@ -1813,7 +1817,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
         )
       )
       .addPanel(
-        local title = 'Average Latency by Expected Query Component';
+        local title = 'Mean queue latency';
         $.timeseriesPanel(title) +
         $.panelDescription(title, description) +
         $.latencyPanelLabelBreakout(
@@ -1835,6 +1839,9 @@ local utils = import 'mixin-utils/utils.libsonnet';
           Queries which require data from both ingesters and store-gateways
           are counted in each category, so the sum of the two categories
           may exceed the true total number of queries inflight.
+        </p><p>
+          Queries in the strong-read-consistency queue are also counted
+          in the strong-read-consistency category.
         </p>
       |||;
       local metricName = 'cortex_query_scheduler_querier_inflight_requests';
@@ -1849,9 +1856,9 @@ local utils = import 'mixin-utils/utils.libsonnet';
           regex: '^$',
         },
       ];
-      $.row($.capitalize(rowTitlePrefix + 'query-scheduler <-> Querier Inflight Requests'))
+      $.row($.capitalize(rowTitlePrefix + 'query-scheduler – inflight requests by query component'))
       .addPanel(
-        local title = $.capitalize('99th Percentile Inflight Requests by Query Component vs. Total Connected Queriers');
+        local title = 'p99 inflight requests vs. connected queriers';
         $.timeseriesPanel(title) +
         $.panelDescription(title, description) +
         $.queryPanel(
@@ -1874,7 +1881,16 @@ local utils = import 'mixin-utils/utils.libsonnet';
           'query-frontend',
           'frontend-cache'
         ),
-      ]
+      ] + (
+        if !$._config.cache_cardinality_enabled then [] else [
+          $.thanosMemcachedCache(
+            'Memcached – cardinality estimates',
+            queryFrontendJobName,
+            'query-frontend',
+            'frontend-cardinality-cache'
+          ),
+        ]
+      )
     ) + [
       $.row($.capitalize(rowTitlePrefix + 'querier'))
       .addPanel(
@@ -1882,11 +1898,11 @@ local utils = import 'mixin-utils/utils.libsonnet';
         $.qpsPanelNativeHistogram('cortex_querier_request_duration_seconds', '%s, route=~"%s"' % [$.jobMatcher(querierJobName), $.queries.querier_read_routes_regex])
       )
       .addPanel(
-        $.timeseriesPanel('Latency') +
+        $.timeseriesPanel('Request latency') +
         $.latencyRecordingRulePanelNativeHistogram('cortex_querier_request_duration_seconds', $.jobSelector(querierJobName) + [utils.selector.re('route', $.queries.querier_read_routes_regex)])
       )
       .addPanel(
-        $.timeseriesPanel('Per %s p99 latency' % $._config.per_instance_label) +
+        $.timeseriesPanel('Per %s p99 request latency' % $._config.per_instance_label) +
         $.perInstanceLatencyPanelNativeHistogram(
           '0.99',
           'cortex_querier_request_duration_seconds',
@@ -1937,13 +1953,13 @@ local utils = import 'mixin-utils/utils.libsonnet';
       $.qpsPanelNativeHistogram(ingesterStoreGatewayRequestsPerSecondMetric, ingesterStoreGatewayRequestsPerSecondSelector)
     )
     .addPanel(
-      $.timeseriesPanel('Latency') +
-      $.panelDescription('Latency', description) +
+      $.timeseriesPanel('Request latency') +
+      $.panelDescription('Request latency', description) +
       $.latencyRecordingRulePanelNativeHistogram(ingesterStoreGatewayRequestsPerSecondMetric, $.jobSelector(ingesterStoreGatewayJobNames) + [utils.selector.re('route', ingesterStoreGatewayRoutesRegex)])
     )
     .addPanel(
-      $.timeseriesPanel('Per %s %s p99 latency' % [ingesterStoreGatewayComponentName, $._config.per_instance_label]) +
-      $.panelDescription('Per %s %s p99 latency' % [ingesterStoreGatewayComponentName, $._config.per_instance_label], description) +
+      $.timeseriesPanel('Per %s p99 request latency' % $._config.per_instance_label) +
+      $.panelDescription('Per %s p99 request latency' % $._config.per_instance_label, description) +
       $.perInstanceLatencyPanelNativeHistogram(
         '0.99',
         ingesterStoreGatewayRequestsPerSecondMetric,
@@ -1965,13 +1981,13 @@ local utils = import 'mixin-utils/utils.libsonnet';
       $.qpsPanelNativeHistogram(querierRequestsPerSecondMetric, utils.toPrometheusSelectorNaked(selectors))
     )
     .addPanel(
-      $.timeseriesPanel('Latency') +
-      $.panelDescription('Latency', description) +
+      $.timeseriesPanel('Request latency') +
+      $.panelDescription('Request latency', description) +
       $.ncLatencyPanel(querierRequestsPerSecondMetric, utils.toPrometheusSelectorNaked(selectors))
     )
     .addPanel(
-      $.timeseriesPanel('Per querier %s p99 latency' % $._config.per_instance_label) +
-      $.panelDescription('Per querier %s p99 latency' % $._config.per_instance_label, description) +
+      $.timeseriesPanel('Per querier %s p99 request latency' % $._config.per_instance_label) +
+      $.panelDescription('Per querier %s p99 request latency' % $._config.per_instance_label, description) +
       $.perInstanceLatencyPanelNativeHistogram('0.99', querierRequestsPerSecondMetric, selectors),
     ),
   ],
@@ -2067,7 +2083,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
     };
     $.timeseriesPanel('Kafka 100th percentile end-to-end latency when ingesters are running (outliers)') +
     $.panelDescription(
-      'Kafka 100th percentile end-to-end latency when ingesters are running (outliers only)',
+      'Kafka 100th percentile end-to-end latency when ingesters are running (outliers)',
       |||
         The 100th percentile of the time between writing request by distributor to Kafka and reading the record by ingester,
         when ingesters are running. This panel only shows ingester outliers, to easily spot if the high end-to-end latency
@@ -2404,7 +2420,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
       } + $.aliasColors($.multiZoneSeriesColors(multiZoneQpsSeriesColorFamilies))
     ),
 
-  // A "Latency per zone" panel, showing the per-zone p99 and p50 latency of a write path
+  // A "By zone request latency" panel, showing the per-zone p99 and p50 latency of a write path
   // component. It complements the aggregate "Latency" panel, and it's built from the same
   // recording rules.
   multiZoneLatencyPanel(metric, jobNameFormats, routeRegex)::
@@ -2414,7 +2430,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
     local shownPercentiles = ['99th percentile', '50th percentile'];
     local zoneTargets(zone) =
       $.latencyRecordingRulePanelNativeHistogram(metric, $.multiZoneJobSelector(jobNameFormats, zone, routeRegex)).targets;
-    $.timeseriesPanel('Latency per zone') +
+    $.timeseriesPanel('By zone request latency') +
     $.latencyRecordingRulePanelNativeHistogram(metric, $.multiZoneJobSelector(jobNameFormats, zones[0], routeRegex)) +
     {
       // Targets are ordered percentile-first, so that the same percentile from different zones is
@@ -2469,9 +2485,9 @@ local utils = import 'mixin-utils/utils.libsonnet';
     ];
     local zoneTargets(zone) =
       $.ingestStorageKafkaProducedRecordsLatencyPanel($.jobMatcher($.multiZoneJobNames(jobNameFormats, zone))).targets;
-    $.timeseriesPanel('Kafka produced records latency per zone') +
+    $.timeseriesPanel('By zone Kafka record production latency') +
     $.panelDescription(
-      'Kafka produced records latency per zone',
+      'By zone Kafka record production latency',
       'Latency of records synchronously produced to Kafka, broken down by availability zone.',
     ) +
     {

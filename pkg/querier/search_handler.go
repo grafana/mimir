@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -52,10 +53,28 @@ const (
 	maxSearchTermsPerRequest = 32
 )
 
-// defaultSuccessTrailer is the byte-for-byte JSON output for the common
-// "no warnings, has_more=false" trailer, written verbatim to skip the
-// json.Encoder reflection round-trip for the most frequent request shape.
-var defaultSuccessTrailer = []byte(`{"status":"success","has_more":false}` + "\n")
+// searchRequestParams lists every parameter parseSearchRequest reads. The handlers ignore any other parameter, and
+// name it in a trailer warning or in the HTTP 400 error. LLM agents that call the search API can send a misspelled
+// or invented parameter, such as search_expression. Without the warning, the agent gets results that ignore that
+// parameter, and has no signal to correct the request. The handlers do not reject an unknown parameter, because the
+// Grafana Prometheus data source adds its custom query parameters to every request.
+var searchRequestParams = map[string]struct{}{
+	"search[]":         {},
+	"search_expr":      {},
+	"case_sensitive":   {},
+	"fuzz_alg":         {},
+	"fuzz_threshold":   {},
+	"sort_by":          {},
+	"sort_dir":         {},
+	"limit":            {},
+	"batch_size":       {},
+	"include_score":    {},
+	"include_metadata": {},
+	"start":            {},
+	"end":              {},
+	"match[]":          {},
+	"label":            {},
+}
 
 // Per-(endpoint × score) pools for the per-request batch envelope. The
 // pool stores the envelope wrapper (not just the slice) so the
@@ -154,17 +173,24 @@ type searchBatchEnvelope[T any] struct {
 
 // searchTrailerEnvelope is the final NDJSON line on a successful stream.
 type searchTrailerEnvelope struct {
-	Status   string   `json:"status"`
-	HasMore  bool     `json:"has_more"`
+	Status  string `json:"status"`
+	HasMore bool   `json:"has_more"`
+	// Returned is the number of records in this response. It excludes the
+	// limit+1 has_more probe record.
+	Returned int      `json:"returned"`
 	Warnings []string `json:"warnings,omitempty"`
 }
 
 // searchErrorEnvelope is the final NDJSON line when iteration fails after at
-// least one batch has been flushed. Mirrors Prometheus's error trailer shape.
+// least one batch has been flushed. It has the fields of the Prometheus error
+// trailer, and also Warnings, which Prometheus does not have.
 type searchErrorEnvelope struct {
 	Status    string `json:"status"`
 	ErrorType string `json:"errorType"`
 	Error     string `json:"error"`
+	// Warnings holds the request warnings, for the metadata default time range and for unknown parameters, when
+	// iteration fails after a batch, because the client already has results from that request.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // searchRequest holds the parsed, validated query parameters for one search
@@ -181,11 +207,15 @@ type searchRequest struct {
 	// which allows for an easy determination of has_more.
 	// limit==0 means "no limit" (Prometheus convention) and hints.Limit
 	// is left at 0 to pass that through.
-	limit        int
-	startMs      int64
-	endMs        int64
-	batchSize    int
-	includeScore bool
+	limit   int
+	startMs int64
+	endMs   int64
+	// rangeWarning is set when the per-tenant metadata default time range replaced a missing start or end.
+	rangeWarning error
+	// unknownParamsWarning is set when the request has a parameter that is not in searchRequestParams.
+	unknownParamsWarning error
+	batchSize            int
+	includeScore         bool
 	// includeMetadata specifies whether the response should include per-metric
 	// metadata. Always parsed, but only the metric-names handler acts on it.
 	includeMetadata bool
@@ -194,15 +224,42 @@ type searchRequest struct {
 }
 
 // parseSearchRequest reads the HTTP request and builds a searchRequest.
-// requireLabelName is true for the label-values endpoint where the `label`
-// parameter is mandatory. Returns a wrapped error suitable for surfacing as
-// HTTP 400.
-func parseSearchRequest(r *http.Request, requireLabelName bool) (*searchRequest, error) {
+// labelValues is true for the label-values endpoint, where the `label`
+// parameter is mandatory and search[] and search_expr are optional.
+// defaultTimeRange is the per-tenant metadata default time range; 0 keeps the
+// one hour default. Returns a wrapped error suitable for surfacing as HTTP 400.
+func parseSearchRequest(r *http.Request, labelValues bool, defaultTimeRange time.Duration) (_ *searchRequest, err error) {
 	if err := r.ParseForm(); err != nil {
 		return nil, fmt.Errorf("parse form: %w", err)
 	}
 
 	q := r.Form
+
+	var unknownParams []string
+	for name := range q {
+		if _, ok := searchRequestParams[name]; !ok {
+			unknownParams = append(unknownParams, name)
+		}
+	}
+	var unknownParamsWarning error
+	if len(unknownParams) > 0 {
+		// Sort, because map order changes between requests.
+		slices.Sort(unknownParams)
+		var names []byte
+		for i, name := range unknownParams {
+			if i > 0 {
+				names = append(names, ", "...)
+			}
+			names = strconv.AppendQuote(names, name)
+		}
+		unknownParamsWarning = fmt.Errorf("ignored unknown parameters: %s", names)
+		// A 400 response has no trailer, and a misspelled parameter can cause the error.
+		defer func() {
+			if err != nil {
+				err = fmt.Errorf("%w; %w", err, unknownParamsWarning)
+			}
+		}()
+	}
 
 	// Search terms (search[]). Capped at maxSearchTermsPerRequest to bound
 	// per-request filter construction cost; matches Prometheus PR #18573.
@@ -211,21 +268,42 @@ func parseSearchRequest(r *http.Request, requireLabelName bool) (*searchRequest,
 		return nil, fmt.Errorf("too many search[] terms: got %d, maximum is %d", len(terms), maxSearchTermsPerRequest)
 	}
 
+	// Only the first search_expr value counts, and an empty one counts as
+	// absent. Matches Prometheus PR #20460.
+	expression := q.Get("search_expr")
+	if expression != "" {
+		// Prometheus skips empty search[] terms, so they do not conflict.
+		if slices.ContainsFunc(terms, func(t string) bool { return t != "" }) {
+			return nil, errors.New("search[] and search_expr are mutually exclusive")
+		}
+		terms = nil
+	}
+	// Without a search, metric_names and label_names would list every
+	// candidate, so a misspelled search parameter would look like a search.
+	if !labelValues && len(terms) == 0 && expression == "" {
+		return nil, errors.New("a search[] or search_expr parameter is required")
+	}
+
 	// Case sensitivity defaults to true per Prometheus URL polarity.
 	caseSensitive, err := parseBoolParam(q, "case_sensitive", true)
 	if err != nil {
 		return nil, err
 	}
 
-	// Fuzz algorithm (default subsequence).
+	// Fuzz algorithm (default subsequence). Prometheus PR #20460 has no
+	// substring or substring_left.
 	alg := streaminglabelvalues.FuzzAlgSubsequence
 	switch q.Get("fuzz_alg") {
 	case "", "subsequence":
 		// keep default
 	case "jarowinkler":
 		alg = streaminglabelvalues.FuzzAlgJaroWinkler
+	case "substring":
+		alg = streaminglabelvalues.FuzzAlgSubstring
+	case "substring_left":
+		alg = streaminglabelvalues.FuzzAlgSubstringLeft
 	default:
-		return nil, fmt.Errorf("invalid fuzz_alg %q (allowed: subsequence, jarowinkler)", q.Get("fuzz_alg"))
+		return nil, fmt.Errorf("invalid fuzz_alg %q (allowed: subsequence, jarowinkler, substring, substring_left)", q.Get("fuzz_alg"))
 	}
 
 	// Fuzz threshold (int 0-100, default 0).
@@ -247,10 +325,10 @@ func parseSearchRequest(r *http.Request, requireLabelName bool) (*searchRequest,
 		sortBy = "alpha"
 	}
 	// sort_by=score sorts by relevance score, which is only meaningful when
-	// at least one search[] term has been supplied to produce the scores.
-	// Matches Prometheus PR #18573.
-	if sortBy == "score" && len(terms) == 0 {
-		return nil, errors.New("sort_by=score requires search[] to be set")
+	// search[] terms or a search_expr produce the scores. Matches Prometheus
+	// PR #20460.
+	if sortBy == "score" && len(terms) == 0 && expression == "" {
+		return nil, errors.New("sort_by=score requires search[] or search_expr to be set")
 	}
 	sortDir := q.Get("sort_dir")
 	if sortDir == "" {
@@ -295,20 +373,29 @@ func parseSearchRequest(r *http.Request, requireLabelName bool) (*searchRequest,
 	// Time range. Defaults match Prometheus PR #18573: start defaults to one
 	// hour before now, end defaults to now. Keeps the default window narrow
 	// enough that searches over an unspecified range stay cheap.
+	// A non-zero defaultTimeRange (-querier.metadata-default-time-range)
+	// replaces these defaults.
 	now := model.Now()
 	startMs := int64(now.Add(-time.Hour))
-	if v := q.Get("start"); v != "" {
-		startMs, err = util.ParseTime(v)
+	hasStart := q.Get("start") != ""
+	if hasStart {
+		startMs, err = util.ParseTime(q.Get("start"))
 		if err != nil {
 			return nil, fmt.Errorf("invalid start: %w", err)
 		}
 	}
 	endMs := int64(now)
-	if v := q.Get("end"); v != "" {
-		endMs, err = util.ParseTime(v)
+	hasEnd := q.Get("end") != ""
+	if hasEnd {
+		endMs, err = util.ParseTime(q.Get("end"))
 		if err != nil {
 			return nil, fmt.Errorf("invalid end: %w", err)
 		}
+	}
+	var rangeWarning error
+	if defaultTimeRange > 0 && (!hasStart || !hasEnd) {
+		startMs, endMs = applyMetadataDefaultTimeRange(startMs, endMs, hasStart, hasEnd, int64(now), defaultTimeRange)
+		rangeWarning = newMetadataDefaultTimeRangeWarning(startMs, endMs)
 	}
 	// end == start is permitted (zero-duration snapshot); only strictly
 	// inverted ranges are rejected, mirroring Prometheus PR #18573.
@@ -322,14 +409,19 @@ func parseSearchRequest(r *http.Request, requireLabelName bool) (*searchRequest,
 		return nil, err
 	}
 
-	params, err := streaminglabelvalues.NewParams(terms, caseSensitive, alg, threshold)
+	// The handler validates every other field above, so with an expression
+	// only the expression can fail here.
+	params, err := streaminglabelvalues.NewTermsOrExpressionParams(terms, expression, caseSensitive, alg, threshold)
 	if err != nil {
+		if expression != "" {
+			return nil, fmt.Errorf("invalid search_expr: %w", err)
+		}
 		return nil, fmt.Errorf("invalid search params: %w", err)
 	}
 
 	// URL param is "label"; required by the label-values endpoint.
 	labelName := q.Get("label")
-	if requireLabelName && labelName == "" {
+	if labelValues && labelName == "" {
 		return nil, errors.New(`missing required parameter "label"`)
 	}
 
@@ -349,16 +441,18 @@ func parseSearchRequest(r *http.Request, requireLabelName bool) (*searchRequest,
 	}
 
 	return &searchRequest{
-		params:          params,
-		matchers:        matchers,
-		hints:           &storage.SearchHints{OrderBy: order, Limit: hintsLimit},
-		limit:           limit,
-		startMs:         startMs,
-		endMs:           endMs,
-		batchSize:       batchSize,
-		includeScore:    includeScore,
-		includeMetadata: includeMetadata,
-		labelName:       labelName,
+		params:               params,
+		matchers:             matchers,
+		hints:                &storage.SearchHints{OrderBy: order, Limit: hintsLimit},
+		limit:                limit,
+		startMs:              startMs,
+		endMs:                endMs,
+		rangeWarning:         rangeWarning,
+		unknownParamsWarning: unknownParamsWarning,
+		batchSize:            batchSize,
+		includeScore:         includeScore,
+		includeMetadata:      includeMetadata,
+		labelName:            labelName,
 	}, nil
 }
 
@@ -438,13 +532,13 @@ func dispatchSearchOverMatcherSets(matcherSets [][]*labels.Matcher, hints *stora
 }
 
 // SearchLabelNamesHandler returns the handler for GET/POST /api/v1/search/label_names.
-func SearchLabelNamesHandler(queryable storage.Queryable, querierCfg Config, _ *validation.Overrides) http.Handler {
+func SearchLabelNamesHandler(queryable storage.Queryable, querierCfg Config, limits *validation.Overrides) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !querierCfg.ExperimentalSearchAPIEnabled {
 			writeSearchFeatureDisabled(w)
 			return
 		}
-		req, err := parseSearchRequest(r, false)
+		req, err := parseSearchRequest(r, false, MetadataDefaultTimeRange(r.Context(), limits))
 		if err != nil {
 			writeSearchBadRequest(w, err)
 			return
@@ -476,13 +570,13 @@ func SearchLabelNamesHandler(queryable storage.Queryable, querierCfg Config, _ *
 }
 
 // SearchLabelValuesHandler returns the handler for GET/POST /api/v1/search/label_values.
-func SearchLabelValuesHandler(queryable storage.Queryable, querierCfg Config, _ *validation.Overrides) http.Handler {
+func SearchLabelValuesHandler(queryable storage.Queryable, querierCfg Config, limits *validation.Overrides) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !querierCfg.ExperimentalSearchAPIEnabled {
 			writeSearchFeatureDisabled(w)
 			return
 		}
-		req, err := parseSearchRequest(r, true)
+		req, err := parseSearchRequest(r, true, MetadataDefaultTimeRange(r.Context(), limits))
 		if err != nil {
 			writeSearchBadRequest(w, err)
 			return
@@ -514,14 +608,14 @@ func SearchLabelValuesHandler(queryable storage.Queryable, querierCfg Config, _ 
 }
 
 // SearchMetricNamesHandler returns the handler for /api/v1/search/metric_names.
-func SearchMetricNamesHandler(queryable storage.Queryable, querierCfg Config, _ *validation.Overrides, logger log.Logger) http.Handler {
+func SearchMetricNamesHandler(queryable storage.Queryable, querierCfg Config, limits *validation.Overrides, logger log.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !querierCfg.ExperimentalSearchAPIEnabled {
 			writeSearchFeatureDisabled(w)
 			return
 		}
 
-		req, err := parseSearchRequest(r, false)
+		req, err := parseSearchRequest(r, false, MetadataDefaultTimeRange(r.Context(), limits))
 		if err != nil {
 			writeSearchBadRequest(w, err)
 			return
@@ -693,7 +787,10 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 	env.Results = env.Results[:0]
 
 	flushedAny := false
+	// emitted counts the records written to the wire. probeHit records that
+	// the iterator produced the (req.limit+1)-th has_more probe record.
 	emitted := 0
+	probeHit := false
 	flushBatch := func() error {
 		if len(env.Results) == 0 {
 			return nil
@@ -714,15 +811,16 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 	}
 
 	for rs.Next() {
-		emitted++
 		// req.hints.Limit was set to req.limit+1 to probe for has_more.
 		// When the iterator returns that (limit+1)-th record we now know
 		// data extends past the user's limit — record the signal and drop
 		// the probe record so we never emit more than req.limit to the
 		// wire.
-		if req.limit > 0 && emitted > req.limit {
+		if req.limit > 0 && emitted == req.limit {
+			probeHit = true
 			break
 		}
+		emitted++
 		env.Results = append(env.Results, build(rs.At()))
 		if len(env.Results) >= req.batchSize {
 			if err := flushBatch(); err != nil {
@@ -742,11 +840,18 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 	// Prometheus' respondPreStreamSearchError.
 	if err := rs.Err(); err != nil {
 		if flushedAny {
-			_ = enc.Encode(searchErrorEnvelope{
+			errEnv := searchErrorEnvelope{
 				Status:    "error",
 				ErrorType: searchErrorType(err),
 				Error:     err.Error(),
-			})
+			}
+			if req.rangeWarning != nil {
+				errEnv.Warnings = append(errEnv.Warnings, req.rangeWarning.Error())
+			}
+			if req.unknownParamsWarning != nil {
+				errEnv.Warnings = append(errEnv.Warnings, req.unknownParamsWarning.Error())
+			}
+			_ = enc.Encode(errEnv)
 			if flusher != nil {
 				flusher.Flush()
 			}
@@ -756,27 +861,19 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 		return
 	}
 
-	// has_more uses two signals OR'd together:
-	//   1. emitted > req.limit. We asked the iterator for req.limit+1
-	//      records as a probe; if it produced the extra one we know the
-	//      data extends past the user's limit. This avoids the false
-	//      positive that "emitted >= limit" would have when the data
-	//      exactly fills req.limit.
-	//   2. A per-source clamp warning (*MaxLimitError on the search
-	//      label-{names,values} flags) AND the iterator actually
-	//      saturated the post-clamp cap. The clamp warning fires when the
-	//      effective limit was cut (e.g. limit=0 raised to the tenant
-	//      ceiling), but iteration may still finish below the cap with
-	//      no truncation. Requiring emitted >= enforced avoids the false
-	//      positive that "clamp fired" alone would have for limit=0
-	//      requests against tenants with a positive ceiling.
-	trailer := searchTrailerEnvelope{Status: "success"}
 	// If no batches were flushed (e.g. the result set is empty), ensure the
 	// NDJSON content type and the internal streaming header are still set
 	// before writing the trailer so clients see the expected Content-Type.
 	if !flushedAny {
 		w.Header().Set("Content-Type", searchAPIContentType)
 		w.Header().Set(worker.ResponseStreamingEnabledHeader, "true")
+	}
+	trailer := searchTrailerEnvelope{Status: "success", Returned: emitted}
+	if req.rangeWarning != nil {
+		trailer.Warnings = append(trailer.Warnings, req.rangeWarning.Error())
+	}
+	if req.unknownParamsWarning != nil {
+		trailer.Warnings = append(trailer.Warnings, req.unknownParamsWarning.Error())
 	}
 	// clampEnforcedMin tracks the smallest post-clamp cap observed across
 	// per-source warnings. -1 means "no clamp fired".
@@ -789,21 +886,22 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 			}
 		}
 	}
-	switch {
-	case req.limit > 0 && emitted > req.limit:
-		trailer.HasMore = true
-	case clampEnforcedMin >= 0 && emitted >= clampEnforcedMin:
-		trailer.HasMore = true
-	}
-	// Fast path for the common case: success trailer with no warnings and
-	// no has_more flag. Bypassing json.Encoder skips one bytes allocation
-	// per request and is the only trailer shape the encoder would have
-	// emitted byte-for-byte identical to defaultSuccessTrailer anyway.
-	if !trailer.HasMore && len(trailer.Warnings) == 0 {
-		_, _ = w.Write(defaultSuccessTrailer)
-	} else {
-		_ = enc.Encode(trailer)
-	}
+	// has_more uses two signals OR'd together:
+	//   1. probeHit. We asked the iterator for req.limit+1 records as a
+	//      probe; if it produced the extra one we know the data extends
+	//      past the user's limit. This avoids the false positive that
+	//      "emitted >= limit" would have when the data exactly fills
+	//      req.limit.
+	//   2. A per-source clamp warning (*MaxLimitError on the search
+	//      label-{names,values} flags) AND the iterator actually
+	//      saturated the post-clamp cap. The clamp warning fires when the
+	//      effective limit was cut (e.g. limit=0 raised to the tenant
+	//      ceiling), but iteration may still finish below the cap with
+	//      no truncation. Requiring emitted >= enforced avoids the false
+	//      positive that "clamp fired" alone would have for limit=0
+	//      requests against tenants with a positive ceiling.
+	trailer.HasMore = probeHit || (clampEnforcedMin >= 0 && emitted >= clampEnforcedMin)
+	_ = enc.Encode(trailer)
 	if flusher != nil {
 		flusher.Flush()
 	}

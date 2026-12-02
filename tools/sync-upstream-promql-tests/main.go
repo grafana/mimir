@@ -17,7 +17,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/grafana/mimir/pkg/streamingpromql/upstreamtestdata/fileformat"
+	"github.com/grafana/mimir/pkg/streamingpromql/upstreamtestdata"
 )
 
 func main() {
@@ -41,6 +41,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// The paths are relative to the working directory, and Glob returns no error for a missing directory.
+	// Without this, running the tool from the wrong directory would silently do nothing.
+	if len(upstreamFiles) == 0 {
+		return fmt.Errorf("no upstream test files found in %s: run this tool from its own directory", upstreamDir)
+	}
 	ourFiles, err := filepath.Glob(filepath.Join(ourDir, "*.test*"))
 	if err != nil {
 		return err
@@ -59,8 +64,8 @@ func run() error {
 			return err
 		}
 		// Normalize trailing whitespace (the in-sync test ignores it) so re-syncing is a no-op.
-		upstream := fileformat.StripLineTrailingWhitespace(string(upstreamBytes))
-		header := fileformat.LicenseHeader(name)
+		upstream := upstreamtestdata.StripLineTrailingWhitespace(string(upstreamBytes))
+		header := upstreamtestdata.LicenseHeader(name)
 
 		ourEnabled := filepath.Join(ourDir, name)
 		ourDisabled := ourEnabled + ".disabled"
@@ -86,10 +91,10 @@ func run() error {
 			if err != nil {
 				return err
 			}
-			ours := fileformat.StripLineTrailingWhitespace(strings.TrimPrefix(string(ourBytes), header))
+			ours := upstreamtestdata.StripLineTrailingWhitespace(strings.TrimPrefix(string(ourBytes), header))
 			// restore(ours) equals the previously-vendored upstream (the in-sync test guarantees it),
 			// so it serves as the merge base - no need for the old vendor.
-			base := fileformat.RestoreUnsupportedTestCases(ours)
+			base := upstreamtestdata.RestoreUnsupportedTestCases(ours)
 
 			merged, conflicts, err := threeWayMerge(base, ours, upstream)
 			if err != nil {

@@ -337,5 +337,5 @@ To merge a release branch `release-X.Y` into `main`:
 
 - Create `merge-release-X.Y-to-main` branch **from the upstream `main` branch** locally
 - Merge the `release-X.Y` branch into your `merge-release-X.Y-to-main` branch and resolve conflicts
-  - Keep the `main`'s `VERSION` file contents
+  - Set the `VERSION` file to the release branch's version, so that `main` reports the latest release
 - Make a PR for merging your `merge-release-X.Y-to-main` branch into `main`

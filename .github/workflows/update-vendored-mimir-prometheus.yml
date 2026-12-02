@@ -74,6 +74,13 @@ jobs:
           set-safe-directory: '*'
           persist-credentials: false
 
+      # git commit fails without a name and email, so this sets them for the commits made below.
+      # They aren't in the PR: create-pull-request makes new, signed commits through the GitHub API, as the app.
+      - name: Configure git identity
+        run: |
+          git config user.name 'mimir-vendoring[bot]'
+          git config user.email 'mimir-vendoring[bot]@users.noreply.github.com'
+
       - name: Set up Go
         uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
@@ -142,8 +149,8 @@ jobs:
           
           echo "Dependencies updated successfully"
 
-      # Committed here so that the re-synced test cases below get a commit of their own. create-pull-request
-      # recreates both commits as signed commits by the app, so the identity used here is replaced.
+      # Commit dependency updates here, and separately commit the re-synced test cases
+      # in a later step.
       - name: Commit the dependency update
         env:
           SHORT_HASH: ${{ steps.get-commit-info.outputs.short_hash }}
@@ -152,20 +159,20 @@ jobs:
           if git diff --cached --quiet; then
             echo "No dependency changes to commit."
           else
-            git -c user.name='mimir-vendoring[bot]' -c user.email='mimir-vendoring[bot]@users.noreply.github.com' \
-              commit -q -m "Update mimir-prometheus to \`$SHORT_HASH\`"
+            git commit -q -m "Update mimir-prometheus to \`$SHORT_HASH\`"
           fi
 
       # Vendoring often changes the upstream PromQL test cases, which then makes the PR fail
       # TestOurUpstreamTestCasesAreInSyncWithUpstream until our copies are re-synced. This re-syncs them before
       # the PR is created, so its first CI run sees them in sync. Disabling cases that then fail is left to
-      # the MQE team (see trigger-disable-failing-upstream-promql-tests.yml).
+      # the MQE team. On main's vendoring PRs they can comment to have the bot do it (see
+      # trigger-disable-failing-upstream-promql-tests.yml), otherwise they do it locally (see
+      # tools/sync-upstream-promql-tests/README.md).
       #
-      # This job holds the app token, so it must only run code that has been reviewed:
-      # - only from branches that need an approved PR to change, and
-      # - only if the sync tool depends on nothing but the standard library and Mimir, as anything else may
-      #   have just been updated by the vendoring above. The tool's tests check this too.
-      # Neither `go list` nor the checks run any code from the repository.
+      # This job holds the app token, so the tool is built from this workflow's own commit, with that commit's
+      # vendored dependencies. It then runs no code that isn't as trusted as this workflow file: not the target
+      # branch's code, and not the dependencies the vendoring above just updated. It only reads the target
+      # branch's test files.
       - name: Re-sync upstream PromQL test cases
         id: sync
         env:
@@ -193,20 +200,22 @@ jobs:
             finish
           }
 
-          # Matches the branch protection rules (main, release*, r[0-9][0-9][0-9]).
-          if [[ ! "$MIMIR_BRANCH" =~ ^(main|release[^/]*|r[0-9]{3})$ ]]; then
-            not_synced "the target branch is not a protected branch, so its code is not run here"
+          # Built in a separate worktree, so that nothing from it gets into the PR. The checkout above fetches all
+          # branches, so the commit is normally there already, unless its branch changed since this run started.
+          trusted="$RUNNER_TEMP/workflow-commit"
+          bin="$RUNNER_TEMP/sync-upstream-promql-tests"
+          if ! { git cat-file -e "$GITHUB_WORKFLOW_SHA^{commit}" 2>/dev/null || git fetch -q --no-tags origin "$GITHUB_WORKFLOW_SHA"; } ||
+            ! git worktree add -q --detach "$trusted" "$GITHUB_WORKFLOW_SHA" ||
+            ! go build -C "$trusted/$tool" -o "$bin" .; then
+            not_synced "the sync tool could not be built, see the [workflow run]($RUN_URL)"
           fi
-          # Also fails if the target branch doesn't have the tool.
-          if ! deps=$(go list -deps -f '{{if not .Standard}}{{.ImportPath}}{{end}}' "./$tool"); then
-            not_synced "could not check the sync tool's dependencies (the target branch may not have the tool), see the [workflow run]($RUN_URL)"
-          fi
-          # Dots escaped so that only Mimir's own path matches. Blank lines are ignored, as they name no package.
-          if grep -qvE '^(github\.com/grafana/mimir/|$)' <<<"$deps"; then
-            not_synced "the sync tool depends on packages outside the standard library and Mimir, see the [workflow run]($RUN_URL)"
-          fi
+          # The binary is all that is needed. Leaving the worktree behind does no harm, so this mustn't fail the step.
+          git worktree remove --force "$trusted" || true
 
-          if ! (cd "$tool" && go run .); then
+          # The tool finds the test files relative to its own directory, which older branches may not have.
+          # Git doesn't track empty directories, so this adds nothing to the PR.
+          mkdir -p "$tool"
+          if ! (cd "$tool" && "$bin"); then
             # Don't commit a partial sync.
             git checkout -q -- "$testdata"
             git clean -fdq -- "$testdata"
@@ -220,17 +229,29 @@ jobs:
               # Only the main branch's vendoring PRs can have failing cases disabled by the bot.
               if [ "$MIMIR_BRANCH" = main ]; then
                 cat <<'EOF'
-          If `TestUpstreamTestCases` now fails, someone on the MQE team can preview which cases would be disabled with `make disable-failing-upstream-promql-tests MIMIR_SYNC_BASELINE_REF=origin/main` on this branch, and if that is acceptable, comment `/disable-failing-upstream-promql-tests` on this PR to have the bot disable them.
+          If `TestUpstreamTestCases` now fails, someone on the MQE team can preview which cases would be disabled with `make disable-failing-upstream-promql-tests MIMIR_SYNC_BASELINE_REF=$(git merge-base HEAD origin/main)` on this branch, and if that is acceptable, comment `/disable-failing-upstream-promql-tests` on this PR to have the bot disable them.
           EOF
+                printf "See [Fixing a failing mimir-prometheus vendoring PR](%s).\n" "$readme"
+              else
+                printf "If \`TestUpstreamTestCases\` now fails, see [Fixing a failing mimir-prometheus vendoring PR](%s).\n" "$readme"
               fi
-              printf 'See [Fixing a failing mimir-prometheus vendoring PR](%s).\n' "$readme"
             } > "$summary"
           fi
           finish
 
+      # Its own commit so that reviewers can see the test case changes apart from the dependency update.
+      - name: Commit the re-synced test cases
+        run: |
+          git add -- pkg/streamingpromql/testdata/upstream
+          if git diff --cached --quiet; then
+            echo "No re-synced test cases to commit."
+          else
+            git commit -q -m "Re-sync upstream PromQL test cases"
+          fi
+
       - name: Create Pull Request
         id: create_pull_request
-        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
           token: ${{ steps.app-token.outputs.token }}
           sign-commits: true
@@ -247,8 +268,6 @@ jobs:
             - **Changes**: ${{ format('[`{0}...{1}`](https://github.com/grafana/mimir-prometheus/compare/{0}...{1})', steps.get-commit-info.outputs.old_hash, steps.get-commit-info.outputs.new_hash) }}
 
             ${{ steps.sync.outputs.summary }}
-          # The dependency update is already committed, so this is only used for the re-synced test cases.
-          commit-message: Re-sync upstream PromQL test cases
           branch: bot/${{ steps.branch-names.outputs.mimir_branch }}/update-mimir-prometheus-${{ steps.get-commit-info.outputs.short_hash }}-${{ steps.get-commit-info.outputs.timestamp }}
           base: ${{ steps.branch-names.outputs.mimir_branch }}
           labels: vendored-mimir-prometheus-update

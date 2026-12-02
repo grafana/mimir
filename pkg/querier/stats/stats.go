@@ -8,7 +8,7 @@ package stats
 import (
 	"context"
 	"sync"
-	"sync/atomic" //lint:ignore faillint we can't use go.uber.org/atomic with a protobuf struct without wrapping it.
+	"sync/atomic"
 	"time"
 
 	"github.com/grafana/dskit/httpgrpc"
@@ -50,6 +50,9 @@ type SafeStats struct {
 	// selectorCardinalitiesMtx guards access to Stats.SeenSelectorCardinalities and Stats.EstimatedSelectorCardinalities, which are slices and
 	// therefore cannot be mutated safely with the atomic operations used for the scalar fields.
 	selectorCardinalitiesMtx sync.Mutex
+
+	// cardinalityEstimationAttempted is local to this process: Merge does not copy it and it is not serialized.
+	cardinalityEstimationAttempted atomic.Bool
 }
 
 // AddWallTime adds some time to the counter.
@@ -318,6 +321,24 @@ func (s *SafeStats) LoadRetries() uint32 {
 	}
 
 	return atomic.LoadUint32(&s.Retries)
+}
+
+// SetCardinalityEstimationAttempted records that the query planner looked up a cardinality estimate for this query.
+func (s *SafeStats) SetCardinalityEstimationAttempted() {
+	if s == nil {
+		return
+	}
+
+	s.cardinalityEstimationAttempted.Store(true)
+}
+
+// LoadCardinalityEstimationAttempted returns true if SetCardinalityEstimationAttempted was called.
+func (s *SafeStats) LoadCardinalityEstimationAttempted() bool {
+	if s == nil {
+		return false
+	}
+
+	return s.cardinalityEstimationAttempted.Load()
 }
 
 // AddSeenSelectorCardinality records the cardinality of a single selector.

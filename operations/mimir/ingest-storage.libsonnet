@@ -18,6 +18,15 @@
     // The version of the Kafka record wire format. Versions 0, 1, and 2 are stable.
     ingest_storage_kafka_producer_record_version: 2,
 
+    // Max (exclusive) ID for ingester partitions using derived tokens.
+    // Applied to every partition ring reader, because each reader pre-generates the tokens for IDs below this value.
+    // 0 disables derived tokens.
+    ingest_storage_partition_ring_max_derived_token_partitions: 0,
+
+    // When true, ingesters create their partition with derived tokens instead of storing the tokens in the ring.
+    // Roll out ingest_storage_partition_ring_max_derived_token_partitions to every component before enabling it.
+    ingest_storage_partition_ring_use_derived_tokens: false,
+
     // Kafka is a single cluster shared across availability zones, so its address is intentionally
     // non-zonal. Exclude it from the multi-zone config validation, which would otherwise flag it on
     // zone-aware deployments (e.g. multi-AZ ingesters).
@@ -42,6 +51,24 @@
 
   assert !$._config.ingest_storage_enabled || $._config.ruler_remote_evaluation_enabled : 'ingest storage requires ruler remote evaluation',
   assert $._config.ingest_storage_enabled || $._config.ingest_storage_ingester_ring_tokens_enabled : 'do not disable ingester ring tokens in Mimir clusters running the classic architecture',
+  assert !$._config.ingest_storage_partition_ring_use_derived_tokens || $._config.ingest_storage_partition_ring_max_derived_token_partitions > 0 : 'ingest_storage_partition_ring_use_derived_tokens requires ingest_storage_partition_ring_max_derived_token_partitions > 0',
+
+  // Returns an error if any of maxReplicas exceeds a derived tokens maximum that is set, or null otherwise.
+  validateMaxDerivedTokenPartitions(name, maxReplicas, maxDerivedTokenPartitions)::
+    if maxDerivedTokenPartitions <= 0 || std.all([replicas <= maxDerivedTokenPartitions for replicas in maxReplicas]) then null
+    else '%s must not have more max replicas than ingest_storage_partition_ring_max_derived_token_partitions (%d)' % [name, maxDerivedTokenPartitions],
+
+  local partitionIngesterStatefulSetFields =
+    ['ingester_partition_zone_a_statefulset', 'ingester_partition_zone_b_statefulset', 'ingester_partition_zone_c_statefulset'] +
+    if !$._config.ingest_storage_enabled then [] else
+      ['ingester_statefulset', 'ingester_zone_a_statefulset', 'ingester_zone_b_statefulset', 'ingester_zone_c_statefulset'],
+  local partitionIngesterStatefulSets = [std.get($, field) for field in partitionIngesterStatefulSetFields],
+  local statefulSetsMaxDerivedTokenPartitionsError = $.validateMaxDerivedTokenPartitions(
+    'ingester StatefulSets',
+    [sts.spec.replicas for sts in partitionIngesterStatefulSets if sts != null && std.objectHas(sts.spec, 'replicas')],
+    $._config.ingest_storage_partition_ring_max_derived_token_partitions,
+  ),
+  assert statefulSetsMaxDerivedTokenPartitionsError == null : statefulSetsMaxDerivedTokenPartitionsError,
 
   // The generic ingest storage config that should be applied to every component.
   ingest_storage_args::
@@ -160,12 +187,20 @@
 
     // Apply per-component overrides to Kafka client ID.
     'ingest-storage.kafka.client-id': $.mimirKafkaClientID($.ingest_storage_ingester_kafka_client_id_settings),
-  },
+  } + (
+    if !$._config.ingest_storage_partition_ring_use_derived_tokens then {} else {
+      'ingester.partition-ring.use-derived-tokens': true,
+    }
+  ),
 
   ingest_storage_partition_ring_client_args+:: {
     // Set no key prefix for the partition ring, like we do for all other hash rings.
     'ingester.partition-ring.prefix': '',
-  },
+  } + (
+    if $._config.ingest_storage_partition_ring_max_derived_token_partitions <= 0 then {} else {
+      'ingester.partition-ring.max-derived-token-partitions': $._config.ingest_storage_partition_ring_max_derived_token_partitions,
+    }
+  ),
 
   ingest_storage_ingester_ring_client_args+:: $.ingest_storage_partition_ring_client_args + (
     if !$._config.ingest_storage_ingester_instance_ring_dedicated_prefix_enabled then {} else {
@@ -259,8 +294,9 @@
 + {
   _config+:: {
     // When true and ingest storage is enabled, automatically set -ingest-storage.kafka.client-rack
-    // on each ingester zone to its zone name. This enables Kafka rack-aware consumption so that
-    // ingesters prefer reading from Kafka replicas in the same availability zone, reducing cross-AZ traffic.
+    // on each ingester zone to its zone name. The rack is ignored while
+    // -ingest-storage.kafka.fetch-concurrency-max is greater than 0, because concurrent fetching
+    // always reads from the partition leader.
     ingest_storage_set_client_rack: true,
   },
 

@@ -1,6 +1,6 @@
 name: Commit synced upstream PromQL test cases
 
-# Second half of sync-upstream-promql-tests.yml, which disables failing upstream test cases on a
+# Second half of disable-failing-upstream-promql-tests.yml, which disables failing upstream test cases on a
 # mimir-prometheus vendoring PR without write access, when the MQE team asks for it (see
 # trigger-disable-failing-upstream-promql-tests.yml). This runs from main after it completes, checks that
 # the PR is the vendoring bot's own and unchanged since the tool ran, and pushes the generated test cases
@@ -8,7 +8,7 @@ name: Commit synced upstream PromQL test cases
 
 on:
   workflow_run: # zizmor: ignore[dangerous-triggers] no code from the PR or the artifacts is run, and the artifacts are validated before being committed
-    workflows: [Sync upstream PromQL test cases]
+    workflows: [Disable failing upstream PromQL test cases]
     types: [completed]
     branches: ['bot/main/update-mimir-prometheus-*']
 
@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   commit:
-    # The sync workflow's job is skipped for PRs that aren't from the vendoring bot, which completes it
+    # The disabling workflow's job is skipped for PRs that aren't from the vendoring bot, which completes it
     # with a "skipped" conclusion; there is nothing to do then.
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      # To download the sync workflow's artifacts.
+      # To download the disabling workflow's artifacts.
       actions: read
       # For the compare API and checking out the test cases.
       contents: read
@@ -257,7 +257,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           PR: ${{ steps.check.outputs.pr }}
-          SYNC_RUN_URL: ${{ github.event.workflow_run.html_url }}
+          DISABLE_RUN_URL: ${{ github.event.workflow_run.html_url }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          gh pr comment "$PR" --body "Disabling the failing upstream PromQL test cases failed, see $SYNC_RUN_URL and $RUN_URL. If it failed before pushing anything, comment /disable-failing-upstream-promql-tests again. Otherwise, or if the PR has other commits, run the tools locally as described in tools/sync-upstream-promql-tests/README.md."
+          gh pr comment "$PR" --body "Disabling the failing upstream PromQL test cases failed, see $DISABLE_RUN_URL and $RUN_URL. If it failed before pushing anything, comment /disable-failing-upstream-promql-tests again. Otherwise, or if the PR has other commits, run the tools locally as described in tools/sync-upstream-promql-tests/README.md."

@@ -112,7 +112,7 @@
       ruler_query_frontend: ['ruler-query-frontend.*'],  // Match also custom and per-zone ruler-query-frontend deployments.
       query_scheduler: ['query-scheduler.*', 'cortex', 'mimir'],  // Match also custom and per-zone query-scheduler deployments.
       ruler_query_scheduler: ['ruler-query-scheduler.*'],  // Not part of single-binary. Match also custom and per-zone ruler-query-scheduler deployments.
-      ring_members: ['admin-api', 'alertmanager', 'compactor.*', 'distributor.*', 'ingester.*', 'query-frontend.*', 'querier.*', 'ruler|ruler-zone-.*', 'ruler-querier.*', 'store-gateway.*', 'cortex', 'mimir'],
+      ring_members: ['admin-api', 'alertmanager', 'compactor.*', 'distributor.*', 'ingester.*', 'query-frontend.*', 'querier.*', 'ruler|ruler-zone-.*', 'ruler-querier.*', 'store-gateway.*', 'query-scheduler.*', 'ruler-query-scheduler.*', 'ruler-query-frontend.*', 'usage-tracker.*', 'memberlist-bridge.*', 'cortex', 'mimir'],
       store_gateway: ['store-gateway.*', 'cortex', 'mimir'],  // Match also per-zone store-gateway deployments.
       gateway: ['gateway', 'cortex-gw.*'],  // Match also custom and per-zone gateway deployments.
       compactor: ['compactor.*', 'cortex', 'mimir'],  // Match also custom compactor deployments.
@@ -120,6 +120,7 @@
       alertmanager: ['alertmanager', 'cortex', 'mimir'],
       overrides_exporter: ['overrides-exporter'],
       usage_tracker: ['usage-tracker.*'],
+      memcached_cardinality: ['memcached-cardinality'],
 
       // The following are job matchers used to select all components in the read path.
       main_read_path: std.uniq(std.sort(self.query_frontend + self.query_scheduler + self.querier)),
@@ -297,6 +298,12 @@
 
     // Whether mimir compactor scheduler is enabled (experimental)
     compactor_scheduler_enabled: false,
+
+    // Whether the query-frontend dedicated cardinality estimation cache is enabled (experimental)
+    cache_cardinality_enabled: false,
+
+    // Whether queue reservation between query-frontends and query-schedulers is enabled (experimental)
+    queue_reservation_enabled: false,
 
     // Whether mimir compactors run in standalone mode (not pulling jobs from the scheduler)
     compactor_standalone_enabled: true,
@@ -804,7 +811,7 @@
     ],
 
     // All query methods from IngesterServer interface. Basically everything except Push.
-    ingester_read_path_routes_regex: '/cortex.Ingester/(QueryStream|QueryExemplars|LabelValues|LabelNames|UserStats|AllUserStats|MetricsForLabelMatchers|MetricsMetadata|LabelNamesAndValues|LabelValuesCardinality|ActiveSeries|SearchLabelNames|SearchLabelValues)',
+    ingester_read_path_routes_regex: '/cortex.Ingester/(SampleQueryCost|QueryStream|QueryExemplars|LabelValues|LabelNames|UserStats|AllUserStats|MetricsForLabelMatchers|MetricsMetadata|LabelNamesAndValues|LabelValuesCardinality|ActiveSeries|SearchLabelNames|SearchLabelValues|SearchMetricsMetadata)',
 
     // All query methods from StoregatewayServer interface.
     store_gateway_read_path_routes_regex: '/gatewaypb.StoreGateway/.*',

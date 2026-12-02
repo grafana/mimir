@@ -3,7 +3,7 @@ name: Trigger disabling failing upstream PromQL test cases
 # Lets the MQE team have the bot disable the upstream PromQL test cases that still fail on a
 # mimir-prometheus vendoring PR after the automatic re-sync, by commenting
 # "/disable-failing-upstream-promql-tests" on the PR. This only checks who asked and adds the
-# run-disable-failing-upstream-promql-tests label as the vendoring bot. sync-upstream-promql-tests.yml then
+# run-disable-failing-upstream-promql-tests label as the vendoring bot. disable-failing-upstream-promql-tests.yml then
 # runs the disabling tool without write access, and commit-synced-upstream-promql-tests.yml commits the
 # result. Nothing from the PR or the comment is run here.
 
