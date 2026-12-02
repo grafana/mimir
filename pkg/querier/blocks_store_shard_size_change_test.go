@@ -54,7 +54,7 @@ func TestBlocksStoreQuerier_ChangingTheTenantShardSize(t *testing.T) {
 				env.syncStoreGateways(t, env.allStoreGateways())
 				require.NoError(t, env.query(t))
 
-				env.gatewayLimits.storeGatewayTenantShardSize = testData.toShardSize
+				env.storeGatewayLimits.storeGatewayTenantShardSize = testData.toShardSize
 				env.querierLimits.storeGatewayTenantShardSize = testData.toShardSize
 
 				var consistencyErr *storeConsistencyCheckFailedErr
@@ -73,7 +73,7 @@ func TestBlocksStoreQuerier_ChangingTheTenantShardSize(t *testing.T) {
 				previousOwners := env.storeGatewaysWithBlocks()
 
 				// 1. Add the new shard size as the secondary one. Queriers keep using the primary shard.
-				env.gatewayLimits.storeGatewayTenantShardSizeSecondary = secondaryShardSize(testData.toShardSize)
+				env.storeGatewayLimits.storeGatewayTenantShardSizeSecondary = secondaryShardSize(testData.toShardSize)
 				require.NoError(t, env.query(t))
 
 				// 2. Wait for the store-gateways to sync. They load the blocks of the new shard, and keep the blocks of the
@@ -86,8 +86,8 @@ func TestBlocksStoreQuerier_ChangingTheTenantShardSize(t *testing.T) {
 				}
 
 				// 3. Swap the primary and the secondary shard sizes. Store-gateways own the same blocks as before.
-				env.gatewayLimits.storeGatewayTenantShardSize = testData.toShardSize
-				env.gatewayLimits.storeGatewayTenantShardSizeSecondary = secondaryShardSize(testData.fromShardSize)
+				env.storeGatewayLimits.storeGatewayTenantShardSize = testData.toShardSize
+				env.storeGatewayLimits.storeGatewayTenantShardSizeSecondary = secondaryShardSize(testData.fromShardSize)
 
 				// 4. Queriers pick up the new limits at different times. Both the ones which did and the ones which didn't
 				// can read all the blocks, without any store-gateway syncing in between.
@@ -97,7 +97,7 @@ func TestBlocksStoreQuerier_ChangingTheTenantShardSize(t *testing.T) {
 				require.Len(t, env.lastQueryAttempts, 1)
 
 				// 5. Remove the secondary shard size. Store-gateways only drop the blocks they don't own anymore.
-				env.gatewayLimits.storeGatewayTenantShardSizeSecondary = 0
+				env.storeGatewayLimits.storeGatewayTenantShardSizeSecondary = 0
 				env.syncStoreGateways(t, env.allStoreGateways())
 				require.NoError(t, env.query(t))
 				require.Len(t, env.lastQueryAttempts, 1)
@@ -143,8 +143,8 @@ type shardSizeChangeEnv struct {
 	finder        *blocksFinderMock
 
 	// Store-gateways and queriers don't pick up limits changes at the same time.
-	gatewayLimits *shardSizeChangeLimits
-	querierLimits *shardSizeChangeLimits
+	storeGatewayLimits *shardSizeChangeLimits
+	querierLimits      *shardSizeChangeLimits
 
 	// lastQueryAttempts records, for each query to store-gateways of the last request, the store-gateway each block was sent to.
 	lastQueryAttempts []map[ulid.ULID]string
@@ -171,10 +171,10 @@ func newShardSizeChangeEnv(t *testing.T, shardSize int) *shardSizeChangeEnv {
 	ctx := t.Context()
 	logger := log.NewNopLogger()
 	env := &shardSizeChangeEnv{
-		userID:        "user-1",
-		storeGateways: map[string]*simulatedStoreGateway{},
-		gatewayLimits: &shardSizeChangeLimits{blocksStoreLimitsMock: blocksStoreLimitsMock{storeGatewayTenantShardSize: shardSize}},
-		querierLimits: &shardSizeChangeLimits{blocksStoreLimitsMock: blocksStoreLimitsMock{storeGatewayTenantShardSize: shardSize}},
+		userID:             "user-1",
+		storeGateways:      map[string]*simulatedStoreGateway{},
+		storeGatewayLimits: &shardSizeChangeLimits{blocksStoreLimitsMock: blocksStoreLimitsMock{storeGatewayTenantShardSize: shardSize}},
+		querierLimits:      &shardSizeChangeLimits{blocksStoreLimitsMock: blocksStoreLimitsMock{storeGatewayTenantShardSize: shardSize}},
 	}
 	for i := 0; i < numBlocks; i++ {
 		env.blockIDs = append(env.blockIDs, ulid.MustNew(uint64(i+1), nil))
@@ -215,7 +215,7 @@ func newShardSizeChangeEnv(t *testing.T, shardSize int) *shardSizeChangeEnv {
 
 	dynamicReplication := storegateway.NewNopDynamicReplication(replicationFactor)
 	for _, g := range env.storeGateways {
-		g.strategy = storegateway.NewShuffleShardingStrategy(env.ring, g.id, g.addr, dynamicReplication, env.gatewayLimits, logger)
+		g.strategy = storegateway.NewShuffleShardingStrategy(env.ring, g.id, g.addr, dynamicReplication, env.storeGatewayLimits, logger)
 	}
 
 	reg := prometheus.NewPedanticRegistry()
