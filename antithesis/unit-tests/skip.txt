@@ -1,0 +1,3 @@
+# Tests the driver never runs: "<package> <test or *>  # reason". Only tests that can't pass in
+# the Antithesis environment belong here, such as ones that need the internet; a test that fails
+# because of a bug stays in, so its property keeps failing until the bug is fixed.

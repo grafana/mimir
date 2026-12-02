@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Builds a shard's image, validates its config and launches an Antithesis run of it. Check the
+# task's compute budget before each launch.
+#
+# Usage: scripts/launch.sh <shard> <max compute hours>
+set -euo pipefail
+
+DIR=$(cd "$(dirname "$0")/.." && pwd)
+SHARD=${1:?usage: scripts/launch.sh <shard> <max compute hours>}
+HOURS=${2:?usage: scripts/launch.sh <shard> <max compute hours>}
+PLUGIN_VERSION=0.2.4
+
+"${DIR}/scripts/image.sh" "${SHARD}"
+snouty validate "${DIR}/config/${SHARD}"
+snouty launch --launcher basic_test --config "${DIR}/config/${SHARD}" \
+    --test-name "mimir-unit-tests-${SHARD}" \
+    --description "Mimir unit tests, ${SHARD} shard, with -race and coverage instrumentation" \
+    --source "mimir-unit-tests-${SHARD}" \
+    --max-compute-hours "${HOURS}" \
+    --fault-tolerance resilient \
+    --fault-exclusions '^driver$' \
+    --param "attrs.plugin_version=${PLUGIN_VERSION}" \
+    --param attrs.workload=unit-tests \
+    --param "attrs.shard=${SHARD}"
