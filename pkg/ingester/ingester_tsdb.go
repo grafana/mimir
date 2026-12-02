@@ -105,7 +105,7 @@ func (i *Ingester) getOrCreateTSDB(userID string) (*userTSDB, error) {
 	}
 
 	// Create the database and a shipper for a user
-	db, err := i.createTSDB(userID, 0)
+	db, err := i.createTSDB(userID, 0, true)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +118,7 @@ func (i *Ingester) getOrCreateTSDB(userID string) (*userTSDB, error) {
 }
 
 // createTSDB creates a TSDB for a given userID, and returns the created db.
-func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSDB, error) {
+func (i *Ingester) createTSDB(userID string, walReplayConcurrency int, checkpointOnCreate bool) (*userTSDB, error) {
 	tsdbPromReg := prometheus.NewRegistry()
 	udir := i.cfg.BlocksStorageConfig.TSDB.BlocksDir(userID)
 	userLogger := util_log.WithUserID(userID, i.logger)
@@ -209,13 +209,14 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 		},
 	}
 	engine, err := i.engineFactory.open(tenantEngineOpenOptions{
-		userDB:   userDB,
-		dir:      udir,
-		logger:   userLogger,
-		registry: tsdbPromReg,
-		tsdb:     tsdbOpts,
-		bucket:   i.bucket,
-		limits:   i.limits,
+		userDB:             userDB,
+		dir:                udir,
+		logger:             userLogger,
+		registry:           tsdbPromReg,
+		tsdb:               tsdbOpts,
+		bucket:             i.bucket,
+		limits:             i.limits,
+		checkpointOnCreate: checkpointOnCreate,
 	})
 	if err != nil {
 		return nil, err
@@ -364,6 +365,9 @@ func (i *Ingester) openExistingTSDB(ctx context.Context) error {
 	queue := make(chan string)
 	group, groupCtx := errgroup.WithContext(ctx)
 
+	// Startup records recovered offsets under the same lock used to register each tenant.
+	var unclean []string
+	var checkpoints [][]byte
 	userIDs, err := i.findUserIDsWithTSDBOnFilesystem()
 	if err != nil {
 		level.Error(i.logger).Log("msg", "error while finding existing TSDBs", "err", err)
@@ -380,7 +384,7 @@ func (i *Ingester) openExistingTSDB(ctx context.Context) error {
 	for n := 0; n < tsdbOpenConcurrency; n++ {
 		group.Go(func() error {
 			for userID := range queue {
-				db, err := i.createTSDB(userID, tsdbWALReplayConcurrency)
+				db, err := i.createTSDB(userID, tsdbWALReplayConcurrency, false)
 				if err != nil {
 					level.Error(i.logger).Log("msg", "unable to open TSDB", "err", err, "user", userID)
 					return errors.Wrapf(err, "unable to open TSDB for user %s", userID)
@@ -389,6 +393,12 @@ func (i *Ingester) openExistingTSDB(ctx context.Context) error {
 				// Add the database to the map of user databases
 				i.tsdbsMtx.Lock()
 				i.tsdbs[userID] = db
+				if uncleanlyRestored(db.engine()) {
+					unclean = append(unclean, userID)
+				}
+				if checkpoint := restoredCheckpoint(db.engine()); checkpoint != nil {
+					checkpoints = append(checkpoints, checkpoint)
+				}
 				i.tsdbsMtx.Unlock()
 				i.metrics.memUsers.Inc()
 			}
@@ -419,6 +429,14 @@ func (i *Ingester) openExistingTSDB(ctx context.Context) error {
 	if err != nil {
 		level.Error(i.logger).Log("msg", "error while opening existing TSDBs", "err", err)
 		return err
+	}
+
+	if len(unclean) > 0 {
+		if err := i.resetKafkaOffsetsAfterUncleanShutdown(unclean); err != nil {
+			return errors.Wrap(err, "resetting the Kafka offsets after an unclean shutdown")
+		}
+	} else if err := i.rewindKafkaOffsetsToCheckpoints(checkpoints); err != nil {
+		return errors.Wrap(err, "rewinding the Kafka offsets to the MimirEngine snapshots")
 	}
 
 	// Update the usage statistics once all TSDBs have been opened.

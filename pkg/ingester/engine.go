@@ -29,13 +29,14 @@ type tenantEngineFactory interface {
 }
 
 type tenantEngineOpenOptions struct {
-	userDB   *userTSDB
-	dir      string
-	logger   log.Logger
-	registry prometheus.Registerer
-	tsdb     *tsdb.Options
-	bucket   objstore.Bucket
-	limits   *validation.Overrides
+	userDB             *userTSDB
+	dir                string
+	logger             log.Logger
+	registry           prometheus.Registerer
+	tsdb               *tsdb.Options
+	bucket             objstore.Bucket
+	limits             *validation.Overrides
+	checkpointOnCreate bool
 }
 
 type tenantEngine interface {
