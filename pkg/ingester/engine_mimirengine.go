@@ -590,6 +590,7 @@ func (i *Ingester) rewindKafkaOffsetsToCheckpoints(checkpoints [][]byte) error {
 			oldest = min(oldest, offset)
 		}
 		if !covered {
+			assert.Reachable("a MimirEngine checkpoint had no offset for a Kafka offset file, so the ingester replays it from the retention period", map[string]any{"file": filepath.Base(file), "committed_offset": current, "checkpoints": len(checkpoints)})
 			if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
 				return err
 			}
