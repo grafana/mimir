@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -539,6 +540,15 @@ func (i *Ingester) findUserIDsWithTSDBOnFilesystem() ([]string, error) {
 
 		// Top level directories are assumed to be user TSDBs
 		userID := info.Name()
+		if strings.HasSuffix(userID, deletingTSDBDirSuffix) {
+			// What a crash left of a TSDB that was being deleted. See deleteTSDBDir.
+			if err := os.RemoveAll(path); err != nil {
+				level.Warn(i.logger).Log("msg", "failed to delete the rest of a deleted TSDB", "path", path, "err", err)
+			} else {
+				level.Info(i.logger).Log("msg", "deleted the rest of a deleted TSDB", "path", path)
+			}
+			return filepath.SkipDir
+		}
 		f, err := os.Open(path)
 		if err != nil {
 			level.Error(i.logger).Log("msg", "unable to open TSDB dir", "err", err, "user", userID, "path", path)
@@ -700,7 +710,7 @@ func (i *Ingester) closeAndDeleteUserTSDBIfIdle(userID string) tsdbCloseCheckRes
 	i.computeWorkerPool.RemoveTenant(userID)
 
 	// And delete local data.
-	if err := os.RemoveAll(dir); err != nil {
+	if err := deleteTSDBDir(dir); err != nil {
 		level.Error(i.logger).Log("msg", "failed to delete local TSDB", "user", userID, "err", err)
 		return tsdbDataRemovalFailed
 	}
@@ -713,6 +723,36 @@ func (i *Ingester) closeAndDeleteUserTSDBIfIdle(userID string) tsdbCloseCheckRes
 	level.Info(i.logger).Log("msg", "deleted local TSDB, due to being idle", "user", userID, "dir", dir)
 	assert.Reachable("ingester closed and deleted an idle TSDB", map[string]any{"user": userID})
 	return tsdbIdleClosed
+}
+
+// deletingTSDBDirSuffix is the suffix of a TSDB directory that is being deleted. Tenant IDs can't
+// contain '~', so it can't be the directory of a tenant.
+const deletingTSDBDirSuffix = "~deleting"
+
+// deleteTSDBDir deletes a TSDB directory, so that a crash can't leave part of it to be opened as a
+// TSDB at the next startup, such as WAL segments without the checkpoint before them. It renames the
+// directory, durably, before deleting it, and findUserIDsWithTSDBOnFilesystem deletes renamed
+// directories that a crash left behind.
+func deleteTSDBDir(dir string) error {
+	deleting := dir + deletingTSDBDirSuffix
+	if err := os.RemoveAll(deleting); err != nil {
+		return err
+	}
+	if err := os.Rename(dir, deleting); err != nil {
+		return err
+	}
+	parent, err := os.Open(filepath.Dir(dir))
+	if err != nil {
+		return err
+	}
+	err = parent.Sync()
+	if closeErr := parent.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(deleting)
 }
 
 func (i *Ingester) RemoveGroupMetricsForUser(userID, group string) {

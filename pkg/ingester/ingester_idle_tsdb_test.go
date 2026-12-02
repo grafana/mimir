@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -196,4 +197,58 @@ func headSeriesRefsForTest(t *testing.T, db *userTSDB) []storage.SeriesRef {
 	}
 	require.NoError(t, p.Err())
 	return refs
+}
+
+// TestIngester_DeletedIdleTSDBIsNotReopenedAfterCrash verifies that a crash while an idle TSDB is
+// deleted can't leave part of it to be opened at the next startup. A TSDB directory left partly
+// deleted can hold WAL segments without the checkpoint that declares their series, so that the WAL
+// replay finds samples of unknown series, or a gap between segments, so that the TSDB can't be
+// opened at all.
+func TestIngester_DeletedIdleTSDBIsNotReopenedAfterCrash(t *testing.T) {
+	dataDir := t.TempDir()
+	limits := defaultLimitsTestConfig()
+	newConfig := func() Config {
+		cfg := defaultIngesterTestConfig(t)
+		cfg.BlocksStorageConfig.TSDB.Dir = dataDir
+		cfg.BlocksStorageConfig.TSDB.ShipInterval = 0
+		cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBWhenShippingDisabled = true
+		cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBTimeout = time.Hour
+		cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBInterval = time.Hour  // The test closes idle TSDBs itself.
+		cfg.BlocksStorageConfig.TSDB.HeadCompactionInterval = time.Hour // The test runs compactions itself.
+		return cfg
+	}
+	ctx := user.InjectOrgID(context.Background(), userID)
+
+	i, r, err := prepareIngesterWithBlocksStorageAndLimits(t, newConfig(), limits, nil, dataDir, prometheus.NewRegistry())
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+
+	_, err = i.Push(ctx, mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "test"), 1, time.Now().Add(-time.Hour).UnixMilli()))
+	require.NoError(t, err)
+	db := i.getTSDB(userID)
+	require.NotNil(t, db)
+	dir := db.db.Dir()
+
+	i.compactBlocks(context.Background(), true, math.MaxInt64, nil)
+	db.setLastUpdate(time.Now().Add(-2 * time.Hour))
+	require.Equal(t, tsdbIdleClosed, i.closeAndDeleteUserTSDBIfIdle(userID))
+	for _, d := range []string{dir, dir + deletingTSDBDirSuffix} {
+		_, err := os.Stat(d)
+		require.True(t, os.IsNotExist(err), "%s should have been deleted: %v", d, err)
+	}
+	require.NoError(t, services.StopAndAwaitTerminated(context.Background(), i))
+
+	// What a crash during the deletion leaves: part of the TSDB, under the name it was renamed to.
+	leftover := dir + deletingTSDBDirSuffix
+	require.NoError(t, os.MkdirAll(filepath.Join(leftover, "wal"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(leftover, "wal", "00000003"), []byte("partial"), 0o644))
+
+	i, r, err = prepareIngesterWithBlocksStorageAndLimits(t, newConfig(), limits, nil, dataDir, prometheus.NewRegistry())
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+	t.Cleanup(func() { require.NoError(t, services.StopAndAwaitTerminated(context.Background(), i)) })
+
+	require.Empty(t, i.getTSDBUsers(), "no TSDB should be opened from what's left of a deleted TSDB")
+	_, err = os.Stat(leftover)
+	require.True(t, os.IsNotExist(err), "the startup should delete what's left of a deleted TSDB: %v", err)
 }
