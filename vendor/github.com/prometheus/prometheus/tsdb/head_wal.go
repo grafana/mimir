@@ -679,6 +679,10 @@ func (h *Head) resetSeriesWithMMappedChunks(mSeries *memSeries, mmc, oooMmc []*m
 	// Any samples replayed till now would already be compacted. Resetting the head chunk.
 	// We do not reset oooHeadChunk because that is being replayed from a different WAL
 	// and has not been replayed here.
+	if mSeries.headChunks != nil && h.wal != nil {
+		// The WAL still holds the dropped samples, so it must keep the series record as long.
+		h.updateWALExpiry(mSeries.ref, mSeries.headChunks.maxTime)
+	}
 	mSeries.nextAt = 0
 	if mSeries.headChunkCount.Load() >= 2 {
 		h.series.decMmapReady(mSeries.ref)

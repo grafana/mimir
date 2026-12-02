@@ -2366,7 +2366,13 @@ func (h *Head) gc() (actualInOrderMint, minOOOTime int64, minMmapFile int) {
 
 	// Drop old chunks and remember series IDs and hashes if they can be
 	// deleted entirely.
-	deleted, affected, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualInOrderMint, minOOOTime, minMmapFile, deletedWithOOO := h.series.gc(mint, minOOOMmapRef)
+	deleted, affected, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualInOrderMint, minOOOTime, minMmapFile, deletedSeries := h.series.gc(mint, minOOOMmapRef)
+	deletedWithOOO := map[chunks.HeadSeriesRef]labels.Labels{}
+	for ref, s := range deletedSeries {
+		if s.hadOOO {
+			deletedWithOOO[ref] = s.lset
+		}
+	}
 	h.addWBLDeletedSeries(deletedWithOOO)
 	seriesRemoved := len(deleted)
 	if seriesRemoved > 0 {
@@ -2391,11 +2397,13 @@ func (h *Head) gc() (actualInOrderMint, minOOOTime int64, minMmapFile int) {
 	if h.wal != nil {
 		h.walExpiriesMtx.Lock()
 		// Samples for deleted series are likely still in the WAL, so flag that the deleted series records should be kept during
-		// WAL checkpointing while the WAL contains data through actualInOrderMint.
+		// WAL checkpointing while the WAL contains data through actualInOrderMint, or through the newest sample of the
+		// series, in-order or out-of-order: actualInOrderMint is undefined (math.MinInt64) while a series in the head has
+		// only out-of-order data, and the WAL also holds the out-of-order samples that out-of-order compaction wrote to blocks.
 		// If we didn't keep these series records then on start up when we replay the WAL, or any other code that reads the WAL,
 		// wouldn't be able to use those samples since we would have no labels for that ref ID.
-		for ref := range deleted {
-			h.walExpiries[chunks.HeadSeriesRef(ref)] = actualInOrderMint
+		for ref, s := range deletedSeries {
+			h.walExpiries[ref] = max(h.walExpiries[ref], actualInOrderMint, s.maxTime)
 		}
 		h.walExpiriesMtx.Unlock()
 	}
@@ -2895,9 +2903,17 @@ func newStripeSeries(stripeSize int, seriesCallback SeriesLifecycleCallback) *st
 // but the returned map goes into postings.Delete() which expects a map[storage.SeriesRef]struct
 // and there's no easy way to cast maps.
 // minMmapFile is the min mmap file number seen in the series (in-order and out-of-order) after gc'ing the series.
-// deletedWithOOO are the deleted series that had out-of-order chunks before this call.
-func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (_ map[storage.SeriesRef]struct{}, _ map[labels.Label]struct{}, _, _, _, _ int, _, _ int64, minMmapFile int, deletedWithOOO map[chunks.HeadSeriesRef]labels.Labels) {
-	deletedWithOOO = map[chunks.HeadSeriesRef]labels.Labels{}
+// gcDeletedSeries describes a series that stripeSeries.gc deleted, as it was before the call.
+type gcDeletedSeries struct {
+	lset labels.Labels
+	// maxTime is the newest sample of the series' chunks, in-order or out-of-order.
+	maxTime int64
+	hadOOO  bool
+}
+
+// deletedSeries describes the deleted series, as they were before this call.
+func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (_ map[storage.SeriesRef]struct{}, _ map[labels.Label]struct{}, _, _, _, _ int, _, _ int64, minMmapFile int, deletedSeries map[chunks.HeadSeriesRef]gcDeletedSeries) {
+	deletedSeries = map[chunks.HeadSeriesRef]gcDeletedSeries{}
 	var (
 		deleted                       = map[storage.SeriesRef]struct{}{}
 		affected                      = map[labels.Label]struct{}{}
@@ -2917,6 +2933,7 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 
 		wasMmapReady := series.headChunkCount.Load() >= 2
 		hadOOO := series.ooo != nil
+		maxTime := series.maxTimeWithOOO()
 		rmChunks += series.truncateChunksBefore(mint, minOOOMmapRef)
 		if wasMmapReady && series.headChunkCount.Load() < 2 {
 			s.decMmapReady(series.ref)
@@ -2982,9 +2999,7 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 		}
 
 		deleted[storage.SeriesRef(series.ref)] = struct{}{}
-		if hadOOO {
-			deletedWithOOO[series.ref] = series.lset
-		}
+		deletedSeries[series.ref] = gcDeletedSeries{lset: series.lset, maxTime: maxTime, hadOOO: hadOOO}
 		series.setGCed()
 		series.lset.Range(func(l labels.Label) { affected[l] = struct{}{} })
 		s.hashes[hashShard].del(hash, series.ref)
@@ -2998,7 +3013,7 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 		actualMint = mint
 	}
 
-	return deleted, affected, rmChunks, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualMint, minOOOTime, minMmapFile, deletedWithOOO
+	return deleted, affected, rmChunks, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualMint, minOOOTime, minMmapFile, deletedSeries
 }
 
 // gcSeries removes eligible series from the head index and updates head metrics,
@@ -3604,6 +3619,21 @@ func (s *memSeries) maxTime() int64 {
 		return s.mmappedChunks[len(s.mmappedChunks)-1].maxTime
 	}
 	return math.MinInt64
+}
+
+// maxTimeWithOOO returns the newest sample of the series' chunks, in-order or out-of-order, or
+// math.MinInt64 if it has none. Must be called with the series lock held.
+func (s *memSeries) maxTimeWithOOO() int64 {
+	maxTime := s.maxTime()
+	if s.ooo != nil {
+		for _, c := range s.ooo.oooMmappedChunks {
+			maxTime = max(maxTime, c.maxTime)
+		}
+		if s.ooo.oooHeadChunk != nil {
+			maxTime = max(maxTime, s.ooo.oooHeadChunk.maxTime)
+		}
+	}
+	return maxTime
 }
 
 // pushHeadChunk prepends chk to the head-chunk list, keeping headChunkCount in
