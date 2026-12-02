@@ -154,14 +154,14 @@ func TestQueryFrontendMemoryProtection(t *testing.T) {
 				}
 
 				t.Run(name, func(t *testing.T) {
-					runQueryFrontendMemoryProtection(t, s, consul, flags, queryShape, enabled, now)
+					runQueryFrontendWithMemoryProtection(t, s, consul, flags, queryShape, enabled, now)
 				})
 			}
 		})
 	}
 }
 
-func runQueryFrontendMemoryProtection(t *testing.T, s *e2e.Scenario, consul *e2e.HTTPService, flags map[string]string, queryShape memoryProtectionQuery, enabled bool, now time.Time) {
+func runQueryFrontendWithMemoryProtection(t *testing.T, s *e2e.Scenario, consul *e2e.HTTPService, flags map[string]string, queryShape memoryProtectionQuery, enabled bool, now time.Time) {
 	t.Helper()
 
 	// A fresh frontend isolates each case from earlier queries and their pools.
