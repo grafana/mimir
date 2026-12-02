@@ -79,7 +79,7 @@ func counterAddNonZero(v *prometheus.CounterVec, value float64, lvs ...string) {
 	}
 }
 
-func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[chunks.HeadSeriesRef]chunks.HeadSeriesRef, globalMissingSeriesRefs *seriesRefSet, mmappedChunks, oooMmappedChunks map[chunks.HeadSeriesRef][]*mmappedChunk, lastMmapRef chunks.ChunkDiskMapperRef) (err error) {
+func (h *Head) loadWAL(r *wlog.Reader, syms *labels.SymbolTable, multiRef map[chunks.HeadSeriesRef]chunks.HeadSeriesRef, snapshotSeries map[chunks.HeadSeriesRef]*memSeries, globalMissingSeriesRefs *seriesRefSet, mmappedChunks, oooMmappedChunks map[chunks.HeadSeriesRef][]*mmappedChunk, lastMmapRef chunks.ChunkDiskMapperRef) (err error) {
 	// Track number of missing series records that were referenced by other records.
 	unknownSeriesRefs := &seriesRefSet{refs: make(map[chunks.HeadSeriesRef]struct{}), mtx: sync.Mutex{}}
 	// Track number of different records that referenced a series we don't know about
@@ -270,6 +270,13 @@ Outer:
 
 				if chunks.HeadSeriesRef(h.lastSeriesID.Load()) < walSeries.Ref {
 					h.lastSeriesID.Store(uint64(walSeries.Ref))
+				}
+				if _, fromSnapshot := snapshotSeries[walSeries.Ref]; !created && mSeries.ref == walSeries.Ref && !fromSnapshot {
+					// A second record of a series that this replay already declared, logged by an
+					// appender that wrote records of the series before the appender that created it
+					// logged its record (see declareIfRecordNotLogged). Resetting the series would drop
+					// the samples replayed since the first record.
+					continue
 				}
 				if !created {
 					multiRef[walSeries.Ref] = mSeries.ref

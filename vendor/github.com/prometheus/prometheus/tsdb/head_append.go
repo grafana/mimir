@@ -421,9 +421,15 @@ type headAppenderBase struct {
 	headMaxt      int64 // We track it here to not take the lock for every sample appended.
 	oooTimeWindow int64 // Use the same for the entire append, and don't load the atomic for each sample.
 
-	seriesRefs []record.RefSeries // New series records held by this appender.
-	series     []*memSeries       // New series held by this appender (using corresponding slices indexes from seriesRefs)
+	seriesRefs []record.RefSeries // Series records held by this appender: of the series it created, and of redeclaredSeries.
+	series     []*memSeries       // New series created by this appender.
 	batches    []*appendBatch     // Holds all the other data to append. (In regular cases, there should be only one of these.)
+
+	// redeclaredSeries are series created by other appenders that haven't logged their records yet,
+	// whose records this appender logs, after the records of the series it created, in seriesRefs.
+	redeclaredSeries []*memSeries
+	// recordRefs are the refs of the series whose records this appender logs.
+	recordRefs map[chunks.HeadSeriesRef]struct{}
 
 	typesInBatch map[chunks.HeadSeriesRef]sampleType // Which (one) sample type each series holds in the most recent batch.
 
@@ -595,8 +601,33 @@ func (a *headAppenderBase) getOrCreate(lset labels.Labels) (s *memSeries, create
 			Labels: lset,
 		})
 		a.series = append(a.series, s)
+		a.addRecordRef(s.ref)
 	}
 	return s, created, nil
+}
+
+func (a *headAppenderBase) addRecordRef(ref chunks.HeadSeriesRef) {
+	if a.recordRefs == nil {
+		a.recordRefs = map[chunks.HeadSeriesRef]struct{}{}
+	}
+	a.recordRefs[ref] = struct{}{}
+}
+
+// declareIfRecordNotLogged makes the appender log the series record of s, if the appender that
+// created s hasn't logged it yet. Call it before adding any record that references s: the
+// creating appender only logs the record when it commits or rolls back, which may be after this
+// appender commits. Must be called with s locked.
+func (a *headAppenderBase) declareIfRecordNotLogged(s *memSeries) {
+	if !s.isRecordNotLogged() {
+		return
+	}
+	if _, ok := a.recordRefs[s.ref]; ok {
+		return
+	}
+	a.addRecordRef(s.ref)
+	a.seriesRefs = append(a.seriesRefs, record.RefSeries{Ref: s.ref, Labels: s.lset})
+	a.redeclaredSeries = append(a.redeclaredSeries, s)
+	reachedRedeclaredSeriesRecord()
 }
 
 // lockForAppend locks s and returns it, ready to be marked as pending commit.
@@ -611,6 +642,7 @@ func (a *headAppenderBase) lockForAppend(s *memSeries) (*memSeries, error) {
 	for {
 		s.Lock()
 		if !s.isGCed() {
+			a.declareIfRecordNotLogged(s)
 			return s, nil
 		}
 		lset := s.lset // Safe to access; the series is locked.
@@ -924,6 +956,9 @@ func (a *headAppender) AppendExemplar(ref storage.SeriesRef, lset labels.Labels,
 	}
 
 	b := a.getCurrentBatch(stNone, chunks.HeadSeriesRef(ref))
+	s.Lock()
+	a.declareIfRecordNotLogged(s)
+	s.Unlock()
 	// Protect the series from ordinary compaction before the exemplar is committed.
 	s.updateExemplarTimestamp(e.Ts)
 	b.exemplars = append(b.exemplars, exemplarWithSeriesRef{ref, e})
@@ -1161,6 +1196,9 @@ func (a *headAppender) UpdateMetadata(ref storage.SeriesRef, lset labels.Labels,
 
 	s.Lock()
 	hasNewMetadata := metadata.IsZeroHandle(s.meta) || s.meta.Value() != meta
+	if hasNewMetadata {
+		a.declareIfRecordNotLogged(s)
+	}
 	s.Unlock()
 
 	if hasNewMetadata {
@@ -1849,10 +1887,24 @@ func commitMetadata(b *appendBatch) {
 	}
 }
 
-func (a *headAppenderBase) releaseCreatedSeriesReservations() {
+// releaseCreatedSeriesReservations releases the reservation of each series the appender created.
+// If recordsLogged, the appender logged its series records, and other appenders no longer need
+// to log them.
+func (a *headAppenderBase) releaseCreatedSeriesReservations(recordsLogged bool) {
 	for _, s := range a.series {
 		s.Lock()
 		a.releasePendingCommit(s)
+		if recordsLogged {
+			s.setRecordLogged()
+		}
+		s.Unlock()
+	}
+	if !recordsLogged {
+		return
+	}
+	for _, s := range a.redeclaredSeries {
+		s.Lock()
+		s.setRecordLogged()
 		s.Unlock()
 	}
 }
@@ -1966,7 +2018,7 @@ func (a *headAppenderBase) Commit() (err error) {
 		commitMetadata(b)
 	}
 	// Release the reservations that protected newly indexed series before their first sample was queued.
-	a.releaseCreatedSeriesReservations()
+	a.releaseCreatedSeriesReservations(true)
 	if acc.floatOOORejected+acc.floatTooOldRejected+acc.floatOOBRejected+acc.histoOOORejected+acc.histoTooOldRejected+acc.histoOOBRejected > 0 {
 		reachedCommitRejectingLoggedSamples(acc)
 	}
@@ -2481,7 +2533,7 @@ func (a *headAppenderBase) Rollback() (err error) {
 	}
 	h := a.head
 	defer func() {
-		a.releaseCreatedSeriesReservations()
+		a.releaseCreatedSeriesReservations(err == nil)
 		h.iso.closeAppend(a.appendID)
 		h.metrics.activeAppenders.Dec()
 		a.closed = true

@@ -151,6 +151,10 @@ func reachedAppendToGarbageCollectedSeries() {
 	assert.Reachable("an appender recreated a series that GC removed after its lookup", nil)
 }
 
+func reachedRedeclaredSeriesRecord() {
+	assert.Reachable("an appender logged the series record of a series another appender created", nil)
+}
+
 func reachedHeadGCRemovingSeries(caller string, removed int) {
 	assert.Reachable("head GC removed series", map[string]any{"caller": caller, "removed": removed})
 }

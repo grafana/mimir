@@ -1070,7 +1070,7 @@ func (h *Head) Init(minValidTime int64) error {
 		// A corrupted checkpoint is a hard error for now and requires user
 		// intervention. There's likely little data that can be recovered anyway.
 		h.walReplaySource = "checkpoint"
-		if err := h.loadWAL(wlog.NewReader(sr), syms, multiRef, unknownSeriesRefs, mmappedChunks, oooMmappedChunks, lastMmapRef); err != nil {
+		if err := h.loadWAL(wlog.NewReader(sr), syms, multiRef, refSeries, unknownSeriesRefs, mmappedChunks, oooMmappedChunks, lastMmapRef); err != nil {
 			return fmt.Errorf("backfill checkpoint: %w", err)
 		}
 		h.updateWALReplayStatusRead(startFrom)
@@ -1106,7 +1106,7 @@ func (h *Head) Init(minValidTime int64) error {
 		if err != nil {
 			return fmt.Errorf("segment reader (offset=%d): %w", offset, err)
 		}
-		err = h.loadWAL(wlog.NewReader(sr), syms, multiRef, unknownSeriesRefs, mmappedChunks, oooMmappedChunks, lastMmapRef)
+		err = h.loadWAL(wlog.NewReader(sr), syms, multiRef, refSeries, unknownSeriesRefs, mmappedChunks, oooMmappedChunks, lastMmapRef)
 		if err := sr.Close(); err != nil {
 			h.logger.Warn("Error while closing the wal segments reader", "err", err)
 		}
@@ -3349,10 +3349,23 @@ type memSeries struct {
 // the series lock held. Every pending-commit reservation must be released exactly
 // once, and a series with a non-zero count must not be garbage collected.
 const (
-	seriesPendingCommitMask                    uint32 = (1 << 30) - 1
+	seriesPendingCommitMask                    uint32 = (1 << 29) - 1
+	seriesRecordNotLoggedFlag                         = 1 << 29
 	seriesHistogramChunkHasComputedEndTimeFlag        = 1 << 30
 	seriesGCedFlag                                    = 1 << 31
 )
+
+// isRecordNotLogged reports whether the appender that created the series hasn't logged its
+// series record to the WAL yet. Another appender that writes a record referencing the series
+// must log the series record itself first, or the WAL would reference the series before
+// declaring it.
+func (s *memSeries) isRecordNotLogged() bool {
+	return s.state&seriesRecordNotLoggedFlag != 0
+}
+
+func (s *memSeries) setRecordLogged() {
+	s.state &^= seriesRecordNotLoggedFlag
+}
 
 func (s *memSeries) hasPendingCommit() bool {
 	return s.pendingCommitCount() != 0
@@ -3433,7 +3446,9 @@ func newMemSeries(lset labels.Labels, id chunks.HeadSeriesRef, shardHash uint64,
 		secondaryHash:        secondaryHash,
 	}
 	if pendingCommit {
+		// The series is created by an appender, which logs its record when it commits or rolls back.
 		s.markPendingCommit()
+		s.state |= seriesRecordNotLoggedFlag
 	}
 	if !isolationDisabled {
 		s.txs = newTxRing(0)

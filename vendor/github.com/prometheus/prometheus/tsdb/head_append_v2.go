@@ -229,6 +229,9 @@ func (a *headAppenderV2) Append(ref storage.SeriesRef, ls labels.Labels, st, t i
 	if a.head.opts.EnableMetadataWALRecords && !opts.Metadata.IsEmpty() {
 		s.Lock()
 		metaChanged := metadata.IsZeroHandle(s.meta) || !s.meta.Value().Equals(opts.Metadata)
+		if metaChanged {
+			a.declareIfRecordNotLogged(s)
+		}
 		s.Unlock()
 		if metaChanged {
 			b := a.getCurrentBatch(stNone, s.ref)
@@ -380,6 +383,9 @@ func (a *headAppenderV2) appendExemplars(s *memSeries, exemplars []exemplar.Exem
 			continue
 		}
 		b := a.getCurrentBatch(stNone, s.ref)
+		s.Lock()
+		a.declareIfRecordNotLogged(s)
+		s.Unlock()
 		// Protect the series from compaction before the exemplar is committed.
 		s.updateExemplarTimestamp(e.Ts)
 		b.exemplars = append(b.exemplars, exemplarWithSeriesRef{storage.SeriesRef(s.ref), e})
