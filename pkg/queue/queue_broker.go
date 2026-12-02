@@ -82,7 +82,7 @@ func newQueueBroker(
 	dimensionMetrics *DimensionMetrics,
 	preferredQueueDimensions []string,
 ) *queueBroker {
-	qc := newConsumerConnections(forgetDelay)
+	qc := newConsumerConnections(forgetDelay, len(preferredQueueDimensions) > 0)
 	tqas := newTenantConsumerAssignments()
 	var treeQueue tree.Tree
 	var err error
@@ -342,12 +342,13 @@ func (qb *queueBroker) addConsumerWorkerConn(conn *ConsumerWorkerConn) (resharde
 	return false
 }
 
-func (qb *queueBroker) removeConsumerWorkerConn(conn *ConsumerWorkerConn, now time.Time) (resharded bool) {
+func (qb *queueBroker) removeConsumerWorkerConn(conn *ConsumerWorkerConn, now time.Time) (resharded bool, freedWorkerID int) {
 	// if we're removing the last active connection for the consumer, the consumer may need to be removed
-	if removedConsumer := qb.consumerConnections.removeConsumerWorkerConn(conn, now); removedConsumer {
-		return qb.tenantConsumerAssignments.removeConsumers(conn.ConsumerID)
+	removedConsumer, freedWorkerID := qb.consumerConnections.removeConsumerWorkerConn(conn, now)
+	if removedConsumer {
+		return qb.tenantConsumerAssignments.removeConsumers(conn.ConsumerID), freedWorkerID
 	}
-	return false
+	return false, freedWorkerID
 }
 
 // notifyConsumerShutdown handles a graceful shutdown notification from a consumer.

@@ -874,10 +874,13 @@ func (q *Queue) processRegisterConsumerWorkerConn(conn *ConsumerWorkerConn) (res
 
 func (q *Queue) processUnregisterConsumerWorkerConn(conn *ConsumerWorkerConn) (resharded bool) {
 	q.connectedConsumerWorkers.Dec()
+	resharded, freedWorkerID := q.queueBroker.removeConsumerWorkerConn(conn, time.Now())
+	// With preferred queue dimensions, freedWorkerID is the highest worker ID of the consumer before the removal.
+	// It can differ from the worker ID of conn.
 	if len(q.preferredQueueDimensions) > 0 {
-		q.connectedConsumerWorkersByPreferredQueueDimension[tree.PreferredNode(q.preferredQueueDimensions, conn.WorkerID)].Dec()
+		q.connectedConsumerWorkersByPreferredQueueDimension[tree.PreferredNode(q.preferredQueueDimensions, freedWorkerID)].Dec()
 	}
-	return q.queueBroker.removeConsumerWorkerConn(conn, time.Now())
+	return resharded
 }
 
 func (q *Queue) processForgetDisconnectedConsumers() (resharded bool) {

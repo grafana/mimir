@@ -136,28 +136,34 @@ func fastQueueWaitsWhileOtherQueryComponentIsSlow(t *testing.T, preferredQueueDi
 
 // With preferred queue dimensions, the queue counts the connected consumer-workers by their preferred queue dimension.
 func TestQueue_PreferredQueueDimensions_ConnectedConsumerWorkers(t *testing.T) {
-	queue, _ := newTestQueueWith(t, 1, testQueueOptions{preferredQueueDimensions: testPreferredQueueDimensions})
+	synctest.Test(t, func(t *testing.T) {
+		queue, _ := newTestQueueWith(t, 1, testQueueOptions{preferredQueueDimensions: testPreferredQueueDimensions})
 
-	connected := func() map[string]float64 {
-		m := map[string]float64{}
-		for _, dim := range testPreferredQueueDimensions {
-			m[dim] = queue.GetConnectedConsumerWorkersByPreferredQueueDimensionMetric(dim)
+		connected := func() map[string]float64 {
+			m := map[string]float64{}
+			for _, dim := range testPreferredQueueDimensions {
+				m[dim] = queue.GetConnectedConsumerWorkersByPreferredQueueDimensionMetric(dim)
+			}
+			return m
 		}
-		return m
-	}
 
-	var conns []*ConsumerWorkerConn
-	for range 6 {
-		conn := NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1")
-		require.NoError(t, queue.AwaitRegisterConsumerWorkerConn(conn))
-		conns = append(conns, conn)
-	}
-	require.Equal(t, map[string]float64{ingesterQueueDimension: 2, storeGatewayQueueDimension: 2, ingesterAndStoreGatewayQueueDimension: 1, UnknownDimension: 1}, connected())
+		var conns []*ConsumerWorkerConn
+		for range 6 {
+			conn := NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1")
+			require.NoError(t, queue.AwaitRegisterConsumerWorkerConn(conn))
+			conns = append(conns, conn)
+		}
+		require.Equal(t, map[string]float64{ingesterQueueDimension: 2, storeGatewayQueueDimension: 2, ingesterAndStoreGatewayQueueDimension: 1, UnknownDimension: 1}, connected())
 
-	// The queue unregisters a connection asynchronously.
-	queue.SubmitUnregisterConsumerWorkerConn(conns[0])
-	require.Eventually(t, func() bool {
-		return queue.GetConnectedConsumerWorkersByPreferredQueueDimensionMetric(ingesterQueueDimension) == 1
-	}, time.Second, time.Millisecond)
-	require.Equal(t, map[string]float64{ingesterQueueDimension: 1, storeGatewayQueueDimension: 2, ingesterAndStoreGatewayQueueDimension: 1, UnknownDimension: 1}, connected())
+		// The queue unregisters a connection asynchronously. synctest.Wait returns after the dispatcher loop removes it.
+		// The closed connection has the highest worker ID, 5, so no connection moves.
+		queue.SubmitUnregisterConsumerWorkerConn(conns[5])
+		synctest.Wait()
+		require.Equal(t, map[string]float64{ingesterQueueDimension: 2, storeGatewayQueueDimension: 1, ingesterAndStoreGatewayQueueDimension: 1, UnknownDimension: 1}, connected())
+
+		// The queue moves the connection with the highest worker ID, 4, to the worker ID of the closed connection, 1.
+		queue.SubmitUnregisterConsumerWorkerConn(conns[1])
+		synctest.Wait()
+		require.Equal(t, map[string]float64{ingesterQueueDimension: 1, storeGatewayQueueDimension: 1, ingesterAndStoreGatewayQueueDimension: 1, UnknownDimension: 1}, connected())
+	})
 }

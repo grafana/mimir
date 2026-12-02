@@ -1133,6 +1133,30 @@ func TestQueueBroker_PreferredQueueDimensions(t *testing.T) {
 	require.Equal(t, "sg-1", dequeue(1))
 }
 
+// With preferred queue dimensions, the worker IDs of a consumer stay contiguous when the consumer
+// closes a connection that does not have the highest worker ID. So each preferred queue dimension keeps at least one worker.
+// A querier opens and closes connections to a query-scheduler when the query-schedulers in use change.
+func TestQueueBroker_PreferredQueueDimensions_WorkerIDsStayContiguous(t *testing.T) {
+	qb := newQueueBroker(10, 0, nil, testPreferredQueueDimensions)
+
+	var conns []*ConsumerWorkerConn
+	for range 6 {
+		conn := NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1")
+		qb.addConsumerWorkerConn(conn)
+		conns = append(conns, conn)
+	}
+	qb.removeConsumerWorkerConn(conns[1], time.Now())
+	qb.removeConsumerWorkerConn(conns[3], time.Now())
+
+	require.ElementsMatch(t, []int{0, 1, 2, 3}, []int{conns[0].WorkerID, conns[2].WorkerID, conns[4].WorkerID, conns[5].WorkerID})
+
+	// A moved connection closes as any other connection. After the last one, the broker removes the consumer.
+	for _, conn := range []*ConsumerWorkerConn{conns[0], conns[2], conns[4], conns[5]} {
+		qb.removeConsumerWorkerConn(conn, time.Now())
+	}
+	require.Empty(t, qb.consumerConnections.consumersByID)
+}
+
 // An empty list of preferred queue dimensions selects the default root algorithm, as nil does.
 func TestQueueBroker_EmptyPreferredQueueDimensions(t *testing.T) {
 	qb := newQueueBroker(10, 0, nil, []string{})

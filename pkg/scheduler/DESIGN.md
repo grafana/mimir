@@ -782,19 +782,26 @@ More connections give more workers that prefer a query component, in the order o
 With 6 connections, 2 workers prefer `ingester` and 2 prefer `store-gateway`, see Workers per Querier.
 
 4 or more contiguous worker IDs, or 5 or more with `-query-scheduler.preferred-query-component-strong-read-consistency-enabled`, give each query component a worker that prefers it.
-A disconnect can leave a gap in the worker IDs of a querier, until a new connection takes the lowest free worker ID:
+With preferred query components, the worker IDs of a querier stay contiguous from 0:
 
-- A connection that fails connects again after 250 ms to 2 s, and takes the lowest free worker ID.
-  So this gap is short.
 - The querier changes its number of connections when the query-schedulers in use change.
   To lower the number, it closes its oldest connections first.
   The querier starts its connections in parallel, so they can register with the query-scheduler in any order.
-  A connection that connects again also takes the lowest free worker ID at that time.
   So the oldest connections do not always have the lowest worker IDs.
-  For example, a querier that goes from 6 to 4 connections can keep the worker IDs 0, 1, 2 and 4.
-  The last row of the table below shows this case.
-  A new connection takes worker ID 3, because it is the lowest free worker ID.
-  So the gap stays until the querier opens a new connection to that query-scheduler, or until the connection with worker ID 4 connects again.
+- When a connection closes, the query-scheduler moves another connection of that querier to its worker ID.
+  The moved connection is the one with the highest worker ID.
+  The moved connection then prefers the query component of its new worker ID.
+- A new connection takes the next worker ID.
+
+For example, with the preferred node list of 4 entries, a querier goes from 6 to 4 connections.
+It closes the connection with worker ID 1, then the connection with worker ID 3.
+The query-scheduler moves the connection with worker ID 5 to worker ID 1, then the connection with worker ID 4 to worker ID 3.
+The querier keeps 4 connections with the worker IDs 0 to 3, so each query component has a worker that prefers it.
+Without the move, the querier keeps the worker IDs 0, 2, 4 and 5, which map to `ingester` twice, `ingester-and-store-gateway` and `store-gateway`.
+So `unknown` gets workers only from walks.
+
+The query-scheduler moves connections only with preferred query components.
+Without them, a new connection of the querier takes the lowest free worker ID.
 
 Workers that prefer each query component:
 
@@ -803,7 +810,6 @@ Workers that prefer each query component:
 | 4                                               | 1          | 1               | 1                            | 1         |
 | 6                                               | 2          | 2               | 1                            | 1         |
 | 8                                               | 2          | 2               | 2                            | 2         |
-| 4, with the worker IDs 0, 1, 2 and 4            | 2          | 1               | 1                            | 0         |
 
 A query component that fewer workers prefer depends more on walks.
 A query component that no worker prefers gets requests only from walks, so it can starve while the other queues have a backlog.
