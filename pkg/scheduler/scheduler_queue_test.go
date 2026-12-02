@@ -36,9 +36,9 @@ func newTestSchedulerQueueWithLimits(t *testing.T, l Limits) *schedulerQueue {
 		nil,
 	)
 	require.NoError(t, err)
-	require.NoError(t, services.StartAndAwaitRunning(t.Context(), sq))
+	// Go cancels t.Context() before it runs the cleanups, and the cleanups use the queue.
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), sq))
 	t.Cleanup(func() {
-		// t.Context() is already canceled when cleanup runs, so stop with a background context.
 		require.NoError(t, services.StopAndAwaitTerminated(context.Background(), sq))
 	})
 	return sq
