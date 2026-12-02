@@ -44,9 +44,6 @@ type queryFrontendTestConfig struct {
 	withHistograms              bool
 	remoteExecutionEnabled      bool
 	memoryUtilizationLimit      uint64
-	queryWorkload               func(t *testing.T, distributor, frontend *e2emimir.MimirService)
-	shardedQueries              bool
-	disableResultsCache         bool
 
 	// useMQEForSplittingAndCaching runs time-splitting, results caching and subquery spin-off inside the
 	// Mimir query engine (MQE) instead of in the query-frontend middleware. It requires remote execution
@@ -332,11 +329,11 @@ func runQueryFrontendTest(t *testing.T, cfg queryFrontendTestConfig) {
 	flags = mergeFlags(flags, map[string]string{
 		"-query-frontend.memory-utilization-limit":                                 strconv.FormatUint(cfg.memoryUtilizationLimit, 10),
 		"-querier.max-partial-query-length":                                        "30d",
-		"-query-frontend.cache-results":                                            strconv.FormatBool(!cfg.disableResultsCache),
+		"-query-frontend.cache-results":                                            "true",
 		"-query-frontend.results-cache.backend":                                    "memcached",
 		"-query-frontend.results-cache.memcached.addresses":                        "dns+" + memcached.NetworkEndpoint(e2ecache.MemcachedPort),
 		"-query-frontend.query-stats-enabled":                                      strconv.FormatBool(cfg.queryStatsEnabled),
-		"-query-frontend.parallelize-shardable-queries":                            strconv.FormatBool(cfg.shardedQueries),
+		"-query-frontend.parallelize-shardable-queries":                            "false",
 		"-query-frontend.subquery-spin-off-enabled":                                "true",
 		"-query-frontend.enable-remote-execution":                                  strconv.FormatBool(cfg.remoteExecutionEnabled),
 		"-query-frontend.use-mimir-query-engine-for-sharding":                      strconv.FormatBool(cfg.remoteExecutionEnabled), // If remote execution isn't enabled, we can't run sharding inside MQE either.
@@ -399,10 +396,8 @@ func runQueryFrontendTest(t *testing.T, cfg queryFrontendTestConfig) {
 		return
 	}
 
-	if !cfg.disableResultsCache {
-		require.NoError(t, queryFrontend.WaitSumMetrics(e2e.Equals(1), "thanos_cache_dns_provider_results"))
-		require.NoError(t, queryFrontend.WaitSumMetrics(e2e.Greater(0), "thanos_cache_dns_lookups_total"))
-	}
+	require.NoError(t, queryFrontend.WaitSumMetrics(e2e.Equals(1), "thanos_cache_dns_provider_results"))
+	require.NoError(t, queryFrontend.WaitSumMetrics(e2e.Greater(0), "thanos_cache_dns_lookups_total"))
 
 	// Wait until distributor and querier have updated the ingesters ring.
 	require.NoError(t, distributor.WaitSumMetricsWithOptions(e2e.Equals(1), []string{"cortex_ring_members"}, e2e.WithLabelMatchers(
@@ -426,11 +421,6 @@ func runQueryFrontendTest(t *testing.T, cfg queryFrontendTestConfig) {
 	}
 
 	// Push a series for each user to Mimir.
-	if cfg.queryWorkload != nil {
-		cfg.queryWorkload(t, distributor, queryFrontend)
-		return
-	}
-
 	now := time.Now()
 	expectedVectors := make([]model.Vector, numUsers)
 

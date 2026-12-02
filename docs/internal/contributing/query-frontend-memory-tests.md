@@ -8,65 +8,45 @@ The threshold is a process-wide admission check. It does not reserve memory, can
 
 ```sh
 go test -race ./pkg/api ./pkg/util/limiter ./pkg/frontend/transport ./pkg/frontend ./pkg/mimir
+go test -race -v ./integration -run '^TestQueryFrontendMemoryProtection$' -count=1 -timeout=10m
 ```
 
-These tests check authentication before admission, rejection before request-body parsing and activity tracking, the error response and rejection counter, recovery, concurrent requests, and completion of admitted requests. Readiness, metrics, and build information remain available during rejection.
+The package tests check authentication before admission, rejection before request-body parsing and activity tracking, the error response and rejection counter, recovery, concurrent requests, and completion of admitted requests. Readiness, metrics, and build information remain available during rejection.
 
-`TestMemoryLimitedHandler_HeapPressure` starts a fresh process for each scenario so unrelated test allocations do not affect admission. It uses the real HTTP transport handler, runtime heap scanner, timer service, and garbage collector. Its downstream round tripper allocates synthetic buffers and retains them until the test releases the requests. It does not execute PromQL or reproduce a historical incident.
+`TestQueryFrontendMemoryProtection` combines the production HTTP transport, query middleware, MQE planning, sharding, splitting, remote execution, response encoding, and heap sampler. It starts a fresh process for each query shape and admission setting to isolate its heap from other tests. It does not require Docker. The querier dispatcher executes queries against synthetic in-memory series. A channel carries serialized protobuf messages between the frontend and querier, replacing the scheduler and gRPC transport.
 
-| Scenario  | Allocation schedule                                                                          | What it tests                                                                |
-| --------- | -------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| Staggered | Admit two requests, wait until the sampler sees their retained buffers, then submit six more | New work is rejected after pressure is observed. Existing requests complete. |
-| Burst     | Admit eight requests before allowing any of them to allocate                                 | An admission gate cannot reserve capacity for later allocations.             |
-| Growth    | One admitted request allocates eight buffers, 1.1 seconds apart                              | Closing admission does not stop memory growth within an admitted request.    |
+Each case follows the same sequence:
 
-Each ordinary test buffer is 8 MiB. The threshold is the initial process heap plus 1.5 buffers. The tests report accepted and rejected requests, elapsed time, the threshold, and the heap sampled before releasing results. That final heap reading is not a continuous peak measurement. The elapsed time includes deliberate coordination and garbage collection, so it is not a query-latency benchmark.
+1. Verify that a small query succeeds below the threshold.
+2. Admit the selected query shape and two one-hour range queries across two synthetic tenants. Wait until all three have passed admission before allowing execution.
+3. Hold their response bodies before consumption. The production response encoder retains the query results while these requests remain in flight.
+4. Wait for querier execution to finish, collect garbage, and assert that the retained heap exceeds the initial heap plus 8 MiB. Wait for the real sampler to report memory pressure.
+5. Send the selected query shape and a small query from both tenants. With admission enabled, assert four HTTP 429 responses, the memory error ID, the rejection counter, and no new entries into the query pipeline. With admission disabled, assert that all four requests succeed under the same retained load.
+6. Release the original responses and check their series and sample counts. After garbage collection and the next sample, verify that admission reopens and a new query succeeds.
 
-## Run the PromQL workload corpus
+The corpus covers nested counts, wide instant vectors, month-long range selectors, label joins, dense subqueries, fine-step range queries with an empty matcher, histogram range queries, and generated expressions. All metric names, labels, and data are synthetic. The data contains 256 primary series with 3,601 samples each, plus information and histogram series. The 30-day selector runs against one hour of data.
+
+This test proves that observed pressure from retained query results rejects new work while admitted requests finish. It deliberately controls response consumption to guarantee overlap. It does not measure each query shape's peak memory, reproduce historical incidents, or establish a safe production threshold. The static dataset and querier share the test process, but the pressure assertion runs after querier execution finishes and garbage collection removes temporary allocations.
+
+## Check the deployed service wiring
 
 Build the changed Mimir image as described in [How integration tests work](how-integration-tests-work.md), then run:
 
 ```sh
-go test -v ./integration -run '^TestQueryFrontendMemory(UtilizationLimit|Workloads)$' -count=1 -timeout=15m
+go test -v ./integration -run '^TestQueryFrontendMemoryUtilizationLimit$' -count=1 -timeout=15m
 ```
 
-`TestQueryFrontendMemoryUtilizationLimit` checks disabled admission, rejection at a one-byte threshold, and successful queries with a high threshold. It exercises query, range-query, remote-read, series, label, metadata, and cardinality endpoints.
+This Docker test checks disabled admission, rejection at a one-byte threshold, and successful queries with a high threshold. It exercises query, range-query, remote-read, series, label, metadata, and cardinality endpoints.
 
-`TestQueryFrontendMemoryWorkloads` runs through real frontends, schedulers, queriers, and ingesters. It uses two synthetic tenants and sends six overlapping requests for each expression. It runs with admission disabled and with a 1 GiB threshold, query sharding configured for four shards, MQE splitting, and results caching disabled.
+## Earlier buffer-only replay
 
-The corpus covers nested counts, wide instant vectors, month-long range selectors, label joins, dense subqueries, fine-step range queries with an empty matcher, histogram range queries, and generated expressions. All metric names, labels, and data are synthetic. The data volume is bounded for routine tests: 256 primary series with 128 samples each, plus metadata and histogram series. A 30-day selector therefore tests the query shape, not 30 days of dense data. The tests verify result cardinality under healthy admission. They do not establish production memory costs or a safe threshold.
+The replaced transport replay allocated synthetic buffers instead of executing PromQL. In a separate experiment, it used eight 32 MiB buffers, a threshold of initial heap plus 48 MiB, and a 192 MiB container limit. Each outcome below was reproduced in three runs. These are historical results from the removed harness, not results from `TestQueryFrontendMemoryProtection`.
 
-## Reproduce container OOM kills
+| Scenario  | Admission | OOM kills | Observed behavior                                                 |
+| --------- | --------- | --------- | ----------------------------------------------------------------- |
+| Staggered | Disabled  | 3/3       | Later requests continued allocating after pressure rose.          |
+| Staggered | Enabled   | 0/3       | Two requests completed and six were rejected.                     |
+| Burst     | Enabled   | 3/3       | Eight requests passed admission before allocating.                |
+| Growth    | Enabled   | 3/3       | One admitted request continued allocating after admission closed. |
 
-The controlled replay can run inside an isolated container with a hard memory limit. Build a test-only image for the Docker server's architecture:
-
-```sh
-memory_replay_dir=$(mktemp -d)
-memory_replay_arch=$(docker version --format '{{.Server.Arch}}')
-CGO_ENABLED=0 GOOS=linux GOARCH="$memory_replay_arch" go test -c -tags netgo,stringlabels \
-  -o "$memory_replay_dir/memory.test" ./pkg/frontend/transport
-cat > "$memory_replay_dir/Dockerfile" <<'DOCKERFILE'
-FROM scratch
-COPY memory.test /memory.test
-ENTRYPOINT ["/memory.test"]
-DOCKERFILE
-docker build -t mimir-memory-replay:local "$memory_replay_dir"
-```
-
-Run one scenario at a time. Exit code 137 is expected for an OOM kill. Check `OOMKilled` explicitly because other causes can also produce exit code 137.
-
-```sh
-docker run --name mimir-memory-replay --network none \
-  --memory 192m --memory-swap 192m \
-  -e MIMIR_MEMORY_REPLAY_SCENARIO=staggered \
-  -e MIMIR_MEMORY_REPLAY_ENABLED=true \
-  -e MIMIR_MEMORY_REPLAY_MIB=32 \
-  mimir-memory-replay:local \
-  -test.run='^TestMemoryLimitedHandler_ReplayProcess$' -test.v -test.timeout=1m
-docker inspect --format '{{json .State}}' mimir-memory-replay
-docker rm mimir-memory-replay
-```
-
-Repeat with admission disabled, then with the `burst` and `growth` scenarios enabled. With 32 MiB buffers and a 192 MiB container limit, the staggered replay completed with two accepted requests and six rejections when admission was enabled. The same replay was OOM-killed when disabled. Both the burst and growth scenarios were OOM-killed with admission enabled. Each outcome was reproduced in three runs.
-
-These results demonstrate protection when pressure is observed before more work is admitted. They also demonstrate that this proposal alone cannot prevent all OOM kills. Threshold calibration must allow for allocations between samples, growth of admitted requests, and memory outside the Go heap. Evaluate completed work, rejection and retry rates, and latency under representative load before choosing a deployment threshold.
+An admission gate alone cannot prevent all OOM kills. Threshold calibration must allow for allocations between samples, growth of admitted requests, and memory outside the Go heap. Evaluate completed work, rejection and retry rates, and latency under representative load before choosing a deployment threshold.
