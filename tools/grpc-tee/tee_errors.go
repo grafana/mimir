@@ -89,7 +89,7 @@ func (e SecondaryReqBufferFullErr) Error() string {
 	return fmt.Sprintf("secondary request frame buffer is full at capacity: %d", e.queueCap)
 }
 
-// Is matches any SecondaryReqBufferFullErr, regardless of `timeout` value.
+// Is matches any SecondaryReqBufferFullErr, regardless of `queueCap` value.
 // Allows callers to use errors.Is on any SecondaryReqBufferFullErr value.
 func (SecondaryReqBufferFullErr) Is(target error) bool {
 	var e SecondaryReqBufferFullErr
@@ -105,4 +105,24 @@ type SecondaryDrainTimeoutErr struct {
 
 func (e SecondaryDrainTimeoutErr) Error() string {
 	return fmt.Sprintf("secondary call did not finish within %s after the primary call", e.timeout)
+}
+
+// Is matches any SecondaryDrainTimeoutErr, regardless of `timeout` value.
+// Allows callers to use errors.Is on any SecondaryDrainTimeoutErr value.
+func (SecondaryDrainTimeoutErr) Is(target error) bool {
+	var e SecondaryDrainTimeoutErr
+	ok := errors.As(target, &e)
+	return ok
+}
+
+// isInternalCancel reports whether the cancel cause comes from the lifecycle logic of the tee.
+// The Run funcs end without an error for these causes.
+func isInternalCancel(cause error) bool {
+	if cause == nil {
+		return false
+	}
+	return errors.Is(cause, SecondaryReqBufferFullErr{}) ||
+		errors.Is(cause, InboundCallRecvErr{}) ||
+		errors.Is(cause, InboundCallCanceledErr{}) ||
+		errors.Is(cause, SecondaryDrainTimeoutErr{})
 }

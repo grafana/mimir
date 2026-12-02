@@ -10,7 +10,6 @@ import (
 )
 
 var (
-	ErrCollectQueueClosed  = errors.New("collect side of queue is closed")
 	ErrCollectQueueDrained = errors.New("collect queue is closed and drained")
 )
 

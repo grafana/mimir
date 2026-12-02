@@ -14,20 +14,29 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// Tee configures and runs all tee operations.
+//
+// The `Handle` method implements the gRPC server `StreamHandler` interface
+// to proxy requests/responses between the inbound caller and primary and secondary backends.
+//
+// The inbound gRPC call lifecycle ends when `Handle` returns.
+// Tasks which may outlive the inbound caller <-> primary backend lifecycle must not be block Handle;
+// these tasks are added to the Tee's waitgroup to be awaited during shutdown and avoid goroutine leaks in tests.
 type Tee struct {
 	cfg              TeeConfig
 	backendType      *BackendType
 	primaryBackend   Backend
 	secondaryBackend Backend
-	l                log.Logger
+
 	// compare receives every pair of response frames. Tests replace it.
 	compare func(logger log.Logger, fullMethod string, pair ResponseFramePair)
 
+	wg sync.WaitGroup
 	// stopCtx ends when Stop is called. It cancels the secondary calls that still run.
 	stopCtx context.Context
 	stop    context.CancelFunc
-	// wg tracks the goroutines that finish a call after Handle has returned.
-	wg sync.WaitGroup
+
+	logger log.Logger
 }
 
 func NewTee(cfg TeeConfig, backendType *BackendType, logger log.Logger) *Tee {
@@ -35,7 +44,7 @@ func NewTee(cfg TeeConfig, backendType *BackendType, logger log.Logger) *Tee {
 	return &Tee{
 		cfg:         cfg,
 		backendType: backendType,
-		l:           logger,
+		logger:      logger,
 		compare:     comparePair,
 		stopCtx:     stopCtx,
 		stop:        stop,
@@ -55,23 +64,20 @@ func (t *Tee) Stop() {
 	t.wg.Wait()
 }
 
-func (t *Tee) Handle(_ any, serverStream grpc.ServerStream) error {
-	fullMethod, ok := grpc.MethodFromServerStream(serverStream)
+func (t *Tee) Handle(_ any, inboundStream grpc.ServerStream) error {
+	fullMethod, ok := grpc.MethodFromServerStream(inboundStream)
 	if !ok {
-		return status.Errorf(codes.Internal, "ServerTransportStream not found in context")
+		return status.Errorf(codes.Internal, "method not found in server stream context")
 	}
 	if t.primaryBackend == nil || t.secondaryBackend == nil {
 		return status.Errorf(codes.FailedPrecondition, "tee backends are not configured")
 	}
-	l := log.With(t.l, "method", fullMethod)
+	callLogger := log.With(t.logger, "method", fullMethod)
 
-	// Start response collector and add to Tee's waitgroup;
-	// it can outlive the inbound gRPC call lifecycle.
 	resCollector := NewResponseCollector()
-	//t.wg.Go(func() { resCollector.RunCollect() })
 
 	primaryStream, _, err := openPrimaryBackendStream(
-		serverStream, fullMethod, nil, t.primaryBackend,
+		inboundStream, fullMethod, nil, t.primaryBackend,
 	)
 	if err != nil {
 		// The error from NewStream is a gRPC status error, so the client gets the same code.
@@ -79,20 +85,13 @@ func (t *Tee) Handle(_ any, serverStream grpc.ServerStream) error {
 	}
 
 	secondaryCall := NewSecondaryCall(
-		serverStream, fullMethod, t.secondaryBackend, nil, resCollector, t.cfg, l,
+		inboundStream, fullMethod, t.secondaryBackend, nil, resCollector, t.cfg, callLogger,
 	)
 
-	//return t.Tee(l, fullMethod, serverStream, primaryStream, secondaryStream, secondaryStreamCancel)
-	return t.ProxyAll(
-		serverStream, primaryStream, secondaryCall, resCollector, l,
-	)
+	return t.ProxyAll(inboundStream, primaryStream, secondaryCall, resCollector, callLogger)
 }
 
-// ProxyAll runs and manages lifecycles for all Tee operations
-// The inbound gRPC call lifecycle ends when `Handle` returns.
-// Tasks which may last longer than the inbound call must not be awaited before ProxyAll returns.
-// These tasks should be added to the Tee's waitgroup
-// so they can be awaited during shutdown and avoid goroutine leaks in tests.
+// ProxyAll runs and manages lifecycles for all Tee operations.
 func (t *Tee) ProxyAll(
 	inboundStream grpc.ServerStream,
 	primaryStream grpc.ClientStream,
@@ -101,7 +100,8 @@ func (t *Tee) ProxyAll(
 	callLogger log.Logger,
 ) error {
 
-	// Start response collector.
+	// Start response collector and add to Tee's waitgroup;
+	// it can outlive the inbound gRPC call lifecycle.
 	t.wg.Go(func() { resCollector.RunCollect() })
 
 	// Start the secondary call lifecycle to forward request frames and collect response frames.
@@ -112,19 +112,19 @@ func (t *Tee) ProxyAll(
 		close(secondaryDone)
 	})
 
-	// Start the request forwarding with channel to report completion with the error if any.
-	// Channel reports errors only for proxying requests between inbound call and primary backend.
-	//proxyRequestsPrimaryDone := make(chan error, 1)
+	// Start the request forwarding to primary and secondary backends.
+	// This is not awaited - response forwarding is awaited later.
+	// Request forwarding returns errors only for inbound call -> primary backend proxy.
+	// Proxy to secondary backend is async - secondary backend errors are reported to collector.
 	t.wg.Go(func() {
 		err := t.forwardRequests(inboundStream, primaryStream, secondaryCall)
 		if err != nil {
 			level.Error(callLogger).Log(
-				"msg", "the request forwarding to primary backend ended with an error",
+				"msg", "failed to forward requests from inbound caller to primary backend",
 				"err", err,
 			)
+			secondaryCall.Cancel(err)
 		}
-		// TODO - is this the only place where we don't cancel secondary on error?
-		//proxyRequestsPrimaryDone <- err
 	})
 
 	// Start a watcher goroutine to handle the extended timeout for a secondary call
@@ -138,19 +138,28 @@ func (t *Tee) ProxyAll(
 		select {
 		case <-secondaryDone:
 		case <-timer.C:
-			level.Warn(t.l).Log("msg", "the secondary stream did not end in time, canceling it", "timeout", t.cfg.SecondaryDrainTimeout)
+			level.Warn(callLogger).Log(
+				"msg", "secondary backend failed to complete within drain timeout; canceling",
+				"timeout", t.cfg.SecondaryDrainTimeout,
+			)
 			secondaryCall.Cancel(SecondaryDrainTimeoutErr{timeout: t.cfg.SecondaryDrainTimeout})
 		}
 	})
 
 	// Forward responses from primary backend to inbound client.
 	// This is the only operation which is awaited before return.
-	err := forwardPrimaryResponses(inboundStream, primaryStream, resCollector, callLogger)
+	// This err contains the actual backend failure and is returned by Handle to the client
+	err := forwardPrimaryResponses(inboundStream, primaryStream, resCollector)
 	if err != nil {
-		// This error has the most detail from receiving from primary or forwarding to inbound client.
+		// This error covers any failure by the primary backend.
+		level.Error(callLogger).Log(
+			"msg", "failed to forward responses from primary backend to inbound caller",
+			"err", err,
+		)
 		secondaryCall.Cancel(err)
 	} else if inboundStream.Context().Err() != nil {
-		// Inbound context failed after final response message was successfully buffered to send.
+		// Rare case where backend completed successfully but inbound context has error:
+		// Inbound canceled/failed after final response message was already buffered to grpc Send.
 		err = context.Cause(inboundStream.Context())
 		secondaryCall.Cancel(InboundCallCanceledErr{cause: err})
 	}
