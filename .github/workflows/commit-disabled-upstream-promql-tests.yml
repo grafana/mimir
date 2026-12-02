@@ -58,8 +58,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          # The user whose label started the disabling run. A re-run keeps it.
+          RUN_ACTOR: ${{ github.event.workflow_run.actor.login }}
         run: |
           set -euo pipefail
+
+          # Only a run that an MQE team member's label started is accepted. Someone with write access could
+          # otherwise open another PR from the same head branch, with a changed copy of the disabling workflow
+          # on its base, and have its results committed here. Checked before the PR is known, so that a refused
+          # run doesn't comment on the PR or remove the label of a real request.
+          read -ra users <<<"$MQE_USERS"
+          is_mqe=false
+          for user in "${users[@]}"; do
+            if [ "$user" = "$RUN_ACTOR" ]; then is_mqe=true; fi
+          done
+          if [ "$is_mqe" != true ]; then
+            echo "::error::The disabling run was started by '$RUN_ACTOR', who is not on the MQE team list."
+            exit 1
+          fi
 
           # The exact format the vendoring workflow creates, so no unexpected input reaches the API calls
           # below or the commit steps.
@@ -108,18 +124,12 @@ jobs:
             exit 1
           fi
 
-          # Anyone who can triage can add a label. The disabling workflow checks who added it, but this checks
-          # again from main, from the PR's events rather than from the run, in case the label was added again
-          # by someone else while the tool ran.
+          # Anyone who can triage can add a label. Whoever started the run must also be whoever added it to this
+          # PR most recently, so that the run is for this request.
           adder=$(gh api --paginate "repos/$REPO/issues/$number/events" \
             | jq -rs --arg label "$TRIGGER_LABEL" '[.[][] | select(.event == "labeled" and .label.name == $label)] | last | .actor.login // ""')
-          read -ra users <<<"$MQE_USERS"
-          is_mqe=false
-          for user in "${users[@]}"; do
-            if [ "$user" = "$adder" ]; then is_mqe=true; fi
-          done
-          if [ "$is_mqe" != true ]; then
-            echo "::error::The $TRIGGER_LABEL label was last added by '$adder', who is not on the MQE team list."
+          if [ "$adder" != "$RUN_ACTOR" ]; then
+            echo "::error::The $TRIGGER_LABEL label was last added by '$adder', but the disabling run was started by '$RUN_ACTOR'."
             exit 1
           fi
 
