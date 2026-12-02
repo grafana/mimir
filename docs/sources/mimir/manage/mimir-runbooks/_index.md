@@ -1192,10 +1192,13 @@ sum by (job) (
 **Step 3: Check querier saturation (inflight requests)**
 
 ```promql
-# Inflight requests being processed by queriers right now.
-# If this equals the total querier concurrency, queriers are saturated.
-sum by (job) (
-    cortex_query_scheduler_querier_inflight_requests{namespace="<namespace>"}
+# 99th percentile of inflight requests on querier connections, per query component.
+# A request counts in each query component that it reads. A strong read consistency
+# request also counts in the strong-read-consistency component. Do not add the components.
+# If one component equals the total querier concurrency, that component holds every querier slot.
+# This check does not find a load that splits across components, because the metric has no series for the total.
+sum by (job, query_component) (
+    cortex_query_scheduler_querier_inflight_requests{namespace="<namespace>", quantile="0.99"}
 )
 ```
 
@@ -3450,9 +3453,9 @@ How it **works**:
 
 - The distributor shards a write request into N partitions, where N is the tenant partitions shard size.
 - For each partition, the write request data is encoded into one or more Kafka records.
-- The maximum size of a Kafka record is hardcoded, so the per-partition write request data is automatically split into multiple Kafka records in order to ingest large write requests.
+- The producer automatically splits per-partition write request data into Kafka records, targeting `-ingest-storage.kafka.producer-max-record-size-bytes`. The batch and complete Produce request sizes are bounded by `-ingest-storage.kafka.producer-max-batch-size-bytes` and `-ingest-storage.kafka.producer-max-request-size-bytes`. Refer to [Producer size limits](../../configure/configure-kafka-backend/#producer-size-limits) for configuration guidance.
 - A single timeseries or metadata is the smallest splittable unit, which means that a single timeseries or metadata entry can't be split into multiple Kafka records.
-- If the write request contains a single timeseries or metadata entry whose size is bigger than the Kafka record size limit, then the ingestion of the write request will fail and the distributor will return a 4xx HTTP status code. The 4xx status code is used to ensure the client will not retry a request which will consistently fail.
+- A single timeseries or metadata entry can exceed the record size target if it still fits in a batch accepted by the producer and the broker. If the entry is too large to fit, the distributor rejects the write request with a 4xx HTTP status code so the client does not retry a request that will consistently fail.
 
 How to **fix** it:
 
