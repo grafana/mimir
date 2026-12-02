@@ -580,6 +580,15 @@ func (jt *JobTracker) OfferJobs(planID string, jobs []TrackedJob, planJobEpoch i
 	}
 	// Each plan job only replaces and conflicts with the jobs it planned, so planning and backfill phase planning for a tenant don't interfere
 	ps := jt.plannerState(planID)
+	// Verify that jobs belong to this planner to ensure consistency.
+	if ps == nil {
+		return 0, true, nil, fmt.Errorf("job %s is not a plan job", planID)
+	}
+	for _, j := range jobs {
+		if jt.plannedBy(j) != ps {
+			return 0, true, nil, fmt.Errorf("job %s not planned by expected planner %s", j.ID(), ps.id)
+		}
+	}
 
 	if hints.unchanged {
 		if err := jt.finishPlanJob(planJob, ps, nil, ps.completeJobsWith()); err != nil {
