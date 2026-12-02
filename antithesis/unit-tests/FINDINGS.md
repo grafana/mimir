@@ -100,3 +100,22 @@ Compute budget for this task: 300 compute hours.
    `GOMAXPROCS=4`: `context deadline exceeded: query timed out` after 112 s. Its reference phase runs
    10 concurrent range queries over 1,000 series and takes about 100 s natively with `-race`, right
    at the test engine's 100 s `Timeout`. Its engines now get an hour.
+
+9. **scheduler: utilization check raced the querier handler** (fixed).
+   `TestSchedulerBasicEnqueue_ProtobufPayload`, run `b597a0d7…-67-43`, `GOMAXPROCS=4`:
+   `scheduler_test.go:1423: Should be zero, but was 1`. `forwardRequestToQuerier` removes the
+   request from the pending requests before it decrements the query component utilization (two
+   deferred calls), and the scheduler doesn't wait for the handler to return when it stops, so the
+   test read the counter in between. Proven with a 200 ms sleep between the two deferred calls. The
+   helper now polls until it reaches zero. Swapping the two deferred calls in `scheduler.go` would
+   also make `verifyNoPendingRequestsLeft` a barrier for it; not changed.
+
+10. **querier worker: response stream cancellation test spun and raced** (fixed).
+    `TestSchedulerProcessor_ResponseStream/should_abort_streaming_if_query_is_cancelled`, run
+    `b597a0d7…-67-43`, 4 failures in two modes. With `GOMAXPROCS=1` (`Condition never satisfied`),
+    the `QuerierLoop` mock returned `Canceled` on every reconnect after the simulated cancellation,
+    so the worker reconnected 3,000+ times in a tight loop and starved the streaming goroutines
+    (it failed 2/5 natively at `-cpu=1`). With `GOMAXPROCS=4` (`"4194305" is not less than
+    "4194305"`), the test assumed the asynchronous cancellation reached the query before the
+    5-chunk body was sent. The mock now blocks after the cancellation, and the test holds each body
+    chunk until the query's context is done; a mutant that ignores cancellation still fails it.
