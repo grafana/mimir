@@ -1089,6 +1089,139 @@ func TestParseSearchRequest_ParamRoundTrip(t *testing.T) {
 	assert.Equal(t, "prom", req.matchers[0][0].Value)
 }
 
+func TestParseSearchRequest_FuzzAlg(t *testing.T) {
+	for value, want := range map[string]streaminglabelvalues.FuzzAlg{
+		"":               streaminglabelvalues.FuzzAlgSubsequence,
+		"subsequence":    streaminglabelvalues.FuzzAlgSubsequence,
+		"jarowinkler":    streaminglabelvalues.FuzzAlgJaroWinkler,
+		"substring":      streaminglabelvalues.FuzzAlgSubstring,
+		"substring_left": streaminglabelvalues.FuzzAlgSubstringLeft,
+	} {
+		t.Run(value, func(t *testing.T) {
+			r := newSearchHandlerRequest(t, "/api/v1/search/label_names?"+url.Values{"search[]": {"foo"}, "fuzz_alg": {value}}.Encode())
+			req, err := parseSearchRequest(r, false, 0)
+			require.NoError(t, err)
+			assert.Equal(t, want, req.params.FuzzAlg)
+		})
+	}
+
+	r := newSearchHandlerRequest(t, "/api/v1/search/label_names?fuzz_alg=banana")
+	_, err := parseSearchRequest(r, false, 0)
+	require.EqualError(t, err, `invalid fuzz_alg "banana" (allowed: subsequence, jarowinkler, substring, substring_left)`)
+}
+
+func TestParseSearchRequest_SearchExpr(t *testing.T) {
+	tests := map[string]struct {
+		query          url.Values
+		wantTerms      []string
+		wantExpression string
+		wantOrder      storage.Ordering
+	}{
+		"expression": {
+			query:          url.Values{"search_expr": {"foo AND NOT bar"}},
+			wantExpression: "foo AND NOT bar",
+		},
+		"empty search[] values do not conflict": {
+			query:          url.Values{"search[]": {"", ""}, "search_expr": {"foo"}},
+			wantExpression: "foo",
+		},
+		"empty search_expr counts as absent": {
+			query:     url.Values{"search[]": {"foo"}, "search_expr": {""}},
+			wantTerms: []string{"foo"},
+		},
+		"only the first search_expr counts": {
+			query:          url.Values{"search_expr": {"foo", "("}},
+			wantExpression: "foo",
+		},
+		"sort_by=score accepts search_expr": {
+			query:          url.Values{"search_expr": {"foo OR bar"}, "sort_by": {"score"}},
+			wantExpression: "foo OR bar",
+			wantOrder:      storage.OrderByScoreDesc,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			req, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?"+tc.query.Encode()), false, 0)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantTerms, req.params.Terms)
+			assert.Equal(t, tc.wantExpression, req.params.Expression())
+			assert.Equal(t, tc.wantOrder, req.hints.OrderBy)
+		})
+	}
+}
+
+func TestParseSearchRequest_SearchExprPOSTBodyBeforeURL(t *testing.T) {
+	body := strings.NewReader(url.Values{"search_expr": {"from_body"}}.Encode())
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/search/label_names?search_expr=from_url", body)
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r = r.WithContext(user.InjectOrgID(r.Context(), "test"))
+
+	req, err := parseSearchRequest(r, false, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "from_body", req.params.Expression())
+}
+
+func TestParseSearchRequest_SearchExprErrors(t *testing.T) {
+	tests := map[string]struct {
+		query   url.Values
+		wantErr string
+	}{
+		"search[] and search_expr": {
+			query:   url.Values{"search[]": {"", "foo"}, "search_expr": {"bar"}},
+			wantErr: "search[] and search_expr are mutually exclusive",
+		},
+		"only a negated term": {
+			query:   url.Values{"search_expr": {"NOT go"}},
+			wantErr: "invalid search_expr: search expression: every accepting path must require a positive term",
+		},
+		"parse error": {
+			query:   url.Values{"search_expr": {"foo AND"}},
+			wantErr: "invalid search_expr: search expression: expected term or (, got end of expression at position 7",
+		},
+		"only spaces": {
+			query:   url.Values{"search_expr": {"  "}},
+			wantErr: "invalid search_expr: search expression is empty",
+		},
+		"sort_by=score without search[] or search_expr": {
+			query:   url.Values{"sort_by": {"score"}},
+			wantErr: "sort_by=score requires search[] or search_expr to be set",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?"+tc.query.Encode()), false, 0)
+			require.EqualError(t, err, tc.wantErr)
+		})
+	}
+}
+
+// TestSearchLabelNamesHandler_InvalidSearchExprReturns400BeforeQuerier proves
+// that the handler rejects an invalid expression before it opens a querier.
+func TestSearchLabelNamesHandler_InvalidSearchExprReturns400BeforeQuerier(t *testing.T) {
+	h := SearchLabelNamesHandler(&erroringQueryable{err: errors.New("querier must not be opened")}, enabledSearchConfig(), validation.MockDefaultOverrides())
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/label_names?"+url.Values{"search_expr": {"NOT go"}}.Encode()))
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	lines := drainNDJSON(t, w.Body.String())
+	require.Len(t, lines, 1)
+	assert.Equal(t, "bad_data", lines[0]["errorType"])
+	assert.Equal(t, "invalid search_expr: search expression: every accepting path must require a positive term", lines[0]["error"])
+}
+
+func TestSearchLabelValuesHandler_ForwardsSearchExpr(t *testing.T) {
+	mq := &searchMockQuerier{}
+	h := SearchLabelValuesHandler(newSearchMockQueryable(mq), enabledSearchConfig(), validation.MockDefaultOverrides())
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/label_values?"+url.Values{"label": {"job"}, "search_expr": {"api AND NOT test"}, "fuzz_alg": {"substring"}}.Encode()))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NotNil(t, mq.lastParams)
+	assert.Empty(t, mq.lastParams.Terms)
+	assert.Equal(t, "api AND NOT test", mq.lastParams.Expression())
+	assert.Equal(t, streaminglabelvalues.FuzzAlgSubstring, mq.lastParams.FuzzAlg)
+}
+
 // TestParseSearchRequest_BatchSizeZeroKeepsDefault pins the post-rename
 // contract: batch_size=0 means "server-determined" and falls back to
 // searchDefaultBatchSize. Previously Mimir rejected 0; upstream accepts it.

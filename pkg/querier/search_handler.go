@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -216,21 +217,37 @@ func parseSearchRequest(r *http.Request, requireLabelName bool, defaultTimeRange
 		return nil, fmt.Errorf("too many search[] terms: got %d, maximum is %d", len(terms), maxSearchTermsPerRequest)
 	}
 
+	// Only the first search_expr value counts, and an empty one counts as
+	// absent. Matches Prometheus PR #20460.
+	expression := q.Get("search_expr")
+	if expression != "" {
+		// Prometheus skips empty search[] terms, so they do not conflict.
+		if slices.ContainsFunc(terms, func(t string) bool { return t != "" }) {
+			return nil, errors.New("search[] and search_expr are mutually exclusive")
+		}
+		terms = nil
+	}
+
 	// Case sensitivity defaults to true per Prometheus URL polarity.
 	caseSensitive, err := parseBoolParam(q, "case_sensitive", true)
 	if err != nil {
 		return nil, err
 	}
 
-	// Fuzz algorithm (default subsequence).
+	// Fuzz algorithm (default subsequence). Prometheus PR #20460 has no
+	// substring or substring_left.
 	alg := streaminglabelvalues.FuzzAlgSubsequence
 	switch q.Get("fuzz_alg") {
 	case "", "subsequence":
 		// keep default
 	case "jarowinkler":
 		alg = streaminglabelvalues.FuzzAlgJaroWinkler
+	case "substring":
+		alg = streaminglabelvalues.FuzzAlgSubstring
+	case "substring_left":
+		alg = streaminglabelvalues.FuzzAlgSubstringLeft
 	default:
-		return nil, fmt.Errorf("invalid fuzz_alg %q (allowed: subsequence, jarowinkler)", q.Get("fuzz_alg"))
+		return nil, fmt.Errorf("invalid fuzz_alg %q (allowed: subsequence, jarowinkler, substring, substring_left)", q.Get("fuzz_alg"))
 	}
 
 	// Fuzz threshold (int 0-100, default 0).
@@ -252,10 +269,10 @@ func parseSearchRequest(r *http.Request, requireLabelName bool, defaultTimeRange
 		sortBy = "alpha"
 	}
 	// sort_by=score sorts by relevance score, which is only meaningful when
-	// at least one search[] term has been supplied to produce the scores.
-	// Matches Prometheus PR #18573.
-	if sortBy == "score" && len(terms) == 0 {
-		return nil, errors.New("sort_by=score requires search[] to be set")
+	// search[] terms or a search_expr produce the scores. Matches Prometheus
+	// PR #20460.
+	if sortBy == "score" && len(terms) == 0 && expression == "" {
+		return nil, errors.New("sort_by=score requires search[] or search_expr to be set")
 	}
 	sortDir := q.Get("sort_dir")
 	if sortDir == "" {
@@ -336,8 +353,13 @@ func parseSearchRequest(r *http.Request, requireLabelName bool, defaultTimeRange
 		return nil, err
 	}
 
-	params, err := streaminglabelvalues.NewParams(terms, caseSensitive, alg, threshold)
+	// The handler validates every other field above, so with an expression
+	// only the expression can fail here.
+	params, err := streaminglabelvalues.NewTermsOrExpressionParams(terms, expression, caseSensitive, alg, threshold)
 	if err != nil {
+		if expression != "" {
+			return nil, fmt.Errorf("invalid search_expr: %w", err)
+		}
 		return nil, fmt.Errorf("invalid search params: %w", err)
 	}
 

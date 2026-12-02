@@ -459,6 +459,13 @@ func TestParamsToProto(t *testing.T) {
 			in:   &streaminglabelvalues.Params{Terms: []string{"foo"}, CaseSensitive: true, FuzzThreshold: 50},
 			want: &client.SearchFilter{Terms: []string{"foo"}, CaseInsensitive: false, FuzzAlg: client.FUZZ_ALG_SUBSEQUENCE, FuzzThreshold: 50},
 		},
+		{
+			// Params without terms must still send its expression, or the
+			// ingester returns every value.
+			name: "expression without terms",
+			in:   mustExpressionParams(t, "foo AND NOT bar", false, streaminglabelvalues.FuzzAlgSubstringLeft, 0),
+			want: &client.SearchFilter{Expression: "foo AND NOT bar", CaseInsensitive: true, FuzzAlg: client.FUZZ_ALG_SUBSTRING_LEFT},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -467,6 +474,13 @@ func TestParamsToProto(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func mustExpressionParams(t *testing.T, expression string, caseSensitive bool, alg streaminglabelvalues.FuzzAlg, threshold int) *streaminglabelvalues.Params {
+	t.Helper()
+	p, err := streaminglabelvalues.NewExpressionParams(expression, caseSensitive, alg, threshold)
+	require.NoError(t, err)
+	return p
 }
 
 // TestParamsToProtoEncodesEveryValidFuzzAlg fails when NewParams accepts an
@@ -608,7 +622,7 @@ func TestDistributor_SearchMetricsMetadata_InvalidRequestDoesNotFanOut(t *testin
 
 	rs := ds[0].SearchMetricsMetadata(user.InjectOrgID(t.Context(), "user-1"), nil, nil)
 	require.False(t, rs.Next())
-	require.EqualError(t, rs.Err(), "metric metadata search requires search terms")
+	require.EqualError(t, rs.Err(), "metric metadata search requires search terms or an expression")
 	require.NoError(t, rs.Close())
 	for _, ing := range ingesters {
 		assert.Zero(t, ing.countCalls("SearchMetricsMetadata"))
@@ -696,15 +710,22 @@ func TestBuildSearchMetricsMetadataRequest(t *testing.T) {
 		wantErr string
 	}{
 		"nil params": {
-			wantErr: "metric metadata search requires search terms",
+			wantErr: "metric metadata search requires search terms or an expression",
 		},
-		"no terms": {
+		"no terms and no expression": {
 			params:  &streaminglabelvalues.Params{FuzzAlg: streaminglabelvalues.FuzzAlgSubstring},
-			wantErr: "metric metadata search requires search terms",
+			wantErr: "metric metadata search requires search terms or an expression",
 		},
-		"expression without terms": {
-			params:  mustParams(streaminglabelvalues.NewExpressionParams("http", true, streaminglabelvalues.FuzzAlgSubstring, 0)),
-			wantErr: "metric metadata search requires search terms",
+		"expression term with a newline": {
+			params:  mustParams(streaminglabelvalues.NewExpressionParams("http AND \"a\nb\"", true, streaminglabelvalues.FuzzAlgSubstring, 0)),
+			wantErr: "a metric metadata search term must not contain a newline",
+		},
+		"expression is sent": {
+			params: mustParams(streaminglabelvalues.NewExpressionParams("http AND NOT bucket", true, streaminglabelvalues.FuzzAlgSubstring, 0)),
+			want: &client.SearchMetricsMetadataRequest{
+				Filter:   &client.SearchFilter{Expression: "http AND NOT bucket", FuzzAlg: client.FUZZ_ALG_SUBSTRING},
+				Ordering: client.ORDER_BY_VALUE_ASC,
+			},
 		},
 		"fuzz algorithm other than substring": {
 			params:  mustParams(streaminglabelvalues.NewParams([]string{"http"}, true, streaminglabelvalues.FuzzAlgSubsequence, 0)),
