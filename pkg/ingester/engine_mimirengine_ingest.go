@@ -17,6 +17,7 @@ import (
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/ingest"
 	"github.com/grafana/mimir/pkg/storage/mimirengine/store"
+	"github.com/grafana/mimir/pkg/util/globalerror"
 )
 
 func (e mimirengineEngine) Ingest(ctx *ingestContext, timeseries []mimirpb.PreallocTimeseries) error {
@@ -181,7 +182,10 @@ func (s mimirengineFloatSink) close() {
 }
 
 func (s mimirengineFloatSink) Error(index int, err error, timestampMs int64) bool {
-	return s.ctx.errProcessor.ProcessErr(err, timestampMs, s.labels(index))
+	soft := s.ctx.errProcessor.ProcessErr(err, timestampMs, s.labels(index))
+	// Like pushSamplesToAppender, drop a sample older than the past grace period without failing the push, though the
+	// processor has no case for it: as a server error, the partition would retry the record forever.
+	return soft || errors.Is(err, globalerror.SampleTooFarInPast)
 }
 
 func (s mimirengineFloatSink) NeedsLabels() bool { return s.ctx.activeSeries != nil }

@@ -500,3 +500,66 @@ func TestIngester_MimirEngineIngestsAnExistingAndNewSeriesFromOneRecord(t *testi
 		require.NoError(t, set.Err())
 	}
 }
+
+// A sample can be within the past grace period when it is written, and older than it when an ingester ingests it, as
+// when it replays Kafka after a restart. Like the Prometheus TSDB, the MimirEngine drops it and ingests the rest: as a
+// server error, the partition would retry the record forever.
+func TestIngester_MimirEngineDropsSamplesOlderThanThePastGracePeriod(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.BlocksStorageConfig.TSDB.Engine = mimir_tsdb.EngineMimirEngine
+	limits := defaultLimitsTestConfig()
+	limits.PastGracePeriod = model.Duration(10 * time.Minute)
+	i, ring, err := prepareIngesterWithBlocksStorageAndLimits(t, cfg, limits, nil, t.TempDir(), nil)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, ring)
+
+	ctx := user.InjectOrgID(t.Context(), "synthetic-tenant")
+	now := time.Now().UnixMilli()
+	tooOld := now - (11 * time.Minute).Milliseconds()
+	makeSeries := func(name string, timestamps ...int64) mimirpb.PreallocTimeseries {
+		series := &mimirpb.TimeSeries{Labels: []mimirpb.LabelAdapter{{Name: "__name__", Value: name}}}
+		for _, ts := range timestamps {
+			series.Samples = append(series.Samples, mimirpb.Sample{TimestampMs: ts, Value: 1})
+		}
+		return mimirpb.PreallocTimeseries{TimeSeries: series}
+	}
+	// The series exist, so the floats take the engine's fast path.
+	initial := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{makeSeries("first", now), makeSeries("second", now)}}
+	initialBytes, err := initial.Marshal()
+	require.NoError(t, err)
+	require.NoError(t, i.IngestRecord(ctx, initialBytes, 1))
+
+	decoded := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{makeSeries("first", tooOld), makeSeries("second", now+1)}}
+	decodedBytes, err := decoded.Marshal()
+	require.NoError(t, err)
+	require.NoError(t, i.IngestRecord(ctx, decodedBytes, 1))
+
+	direct := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{makeSeries("first", tooOld+1), makeSeries("second", now+2)}}
+	rw2, err := mimirpb.FromWriteRequestToRW2Request(direct, ingest.V2CommonSymbols, ingest.V2RecordSymbolOffset)
+	require.NoError(t, err)
+	directBytes, err := rw2.Marshal()
+	require.NoError(t, err)
+	require.NotNil(t, i.getTSDB("synthetic-tenant").engine().(directIngestEngine).ReadRecord(directBytes, 2))
+	require.NoError(t, i.IngestRecord(ctx, directBytes, 2))
+
+	q, err := i.getTSDB("synthetic-tenant").ChunkQuerier(tooOld, now+2)
+	require.NoError(t, err)
+	defer q.Close()
+	for name, expected := range map[string][]int64{"first": {now}, "second": {now, now + 1, now + 2}} {
+		set := q.Select(ctx, false, nil, labels.MustNewMatcher(labels.MatchEqual, "__name__", name))
+		require.True(t, set.Next())
+		chunks := set.At().Iterator(nil)
+		var timestamps []int64
+		for chunks.Next() {
+			it := chunks.At().Chunk.Iterator(nil)
+			for it.Next() == chunkenc.ValFloat {
+				ts, _ := it.At()
+				timestamps = append(timestamps, ts)
+			}
+			require.NoError(t, it.Err())
+		}
+		require.NoError(t, chunks.Err())
+		require.Equal(t, expected, timestamps, name)
+		require.False(t, set.Next())
+	}
+}
