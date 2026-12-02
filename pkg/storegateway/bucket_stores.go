@@ -189,7 +189,7 @@ func NewBucketStores(cfg tsdb.BlocksStorageConfig, cacheBucketID string, shardin
 	})
 	u.syncLastSuccess = promauto.With(reg).NewGauge(prometheus.GaugeOpts{
 		Name: "cortex_bucket_stores_blocks_last_successful_sync_timestamp_seconds",
-		Help: "Unix timestamp of the last successful blocks sync.",
+		Help: "Unix timestamp of when the last successful blocks sync completed.",
 	})
 	u.syncLastSuccessStart = promauto.With(reg).NewGauge(prometheus.GaugeOpts{
 		Name: "cortex_bucket_stores_blocks_last_successful_sync_start_timestamp_seconds",
