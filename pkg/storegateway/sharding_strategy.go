@@ -47,8 +47,10 @@ type ShardingLimits interface {
 // TwoStageShardingLimits is the interface that should be implemented by the limits provider of the store-gateway
 // sharding strategy. Queriers only need ShardingLimits, because they only use the primary shard.
 type TwoStageShardingLimits interface {
-	ShardingLimits // stage one
-	// stage two
+	// Limits used by queries
+	ShardingLimits 
+	
+	// Alternative limits used during shard size changes
 	StoreGatewayTenantShardSizeSecondary(userID string) int
 	StoreGatewayTenantShardSizePerZoneSecondary(userID string) int
 }
