@@ -2914,7 +2914,7 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 		series.setGCed()
 		series.lset.Range(func(l labels.Label) { affected[l] = struct{}{} })
 		s.hashes[hashShard].del(hash, series.ref)
-		delete(s.series[stripe], series.ref)
+		s.deleteByID(stripe, series)
 		deletedForCallback[series.ref] = series.lset // OK to access lset; series is locked at the top of this function.
 	}
 
@@ -3149,7 +3149,7 @@ func (s *stripeSeries) gcSeries(seriesRefs []storage.SeriesRef, maxt int64, shou
 		// The stripe lock is held, so a series with these labels can only be created after this call.
 		s.pendingTombstones.add(hash)
 		s.hashes[hashShard].del(hash, series.ref)
-		delete(s.series[stripe], series.ref)
+		s.deleteByID(stripe, series)
 		deletedForCallback[series.ref] = series.lset // OK to access lset; series is locked at the top of this function.
 	}
 
@@ -3185,6 +3185,16 @@ func (s *stripeSeries) iterForDeletion(checkDeletedFunc func(int, uint64, *memSe
 		seriesSetFromPrevStripe = len(seriesSet)
 	}
 	return totalDeletedSeries
+}
+
+// deleteByID removes series from the references index, unless another series took its reference.
+// A WAL written by a version that reused the references of garbage collected series after a restart
+// from a chunk snapshot can declare two series under one reference. Must be called with the lock of
+// the stripe held.
+func (s *stripeSeries) deleteByID(stripe int, series *memSeries) {
+	if s.series[stripe][series.ref] == series {
+		delete(s.series[stripe], series.ref)
+	}
 }
 
 // refStripe returns the stripe index for the given series ref.
