@@ -103,6 +103,29 @@ func TestScanOutputBoundsTheExcerpt(t *testing.T) {
 	require.LessOrEqual(t, len(r.excerpt), maxExcerptBytes+len("\n[truncated]"))
 }
 
+func TestScanOutputKeepsAssertionsBehindLogs(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("--- FAIL: TestBlockBuilder (2.01s)\n")
+	for range 5000 {
+		b.WriteString("    logger.go:41: level=info msg=\"fetched records\" " + strings.Repeat("y", 200) + "\n")
+	}
+	b.WriteString("    blockbuilder_test.go:321:\n")
+	b.WriteString("        \tError Trace:\tblockbuilder_test.go:321\n")
+	b.WriteString("        \tError:      \tNot equal:\n")
+	b.WriteString("        \t            \texpected: 30\n")
+	b.WriteString("        \t            \tactual  : 29\n")
+	b.WriteString("    gateway_test.go:778: expected 2, got 1\n")
+	b.WriteString("FAIL\n")
+	path := filepath.Join(t.TempDir(), "out.log")
+	require.NoError(t, os.WriteFile(path, []byte(b.String()), 0o644))
+	r := result{outputPath: path, kinds: map[kind]bool{}}
+	r.scanOutput()
+
+	for _, want := range []string{"Error:      \tNot equal:", "expected: 30", "actual  : 29", "gateway_test.go:778: expected 2, got 1"} {
+		require.Contains(t, r.excerpt, want)
+	}
+}
+
 func TestDrawAreaWeights(t *testing.T) {
 	m := &manifest{packages: []*testPackage{
 		{name: "pkg/streamingpromql/a", tests: []string{"TestA"}},

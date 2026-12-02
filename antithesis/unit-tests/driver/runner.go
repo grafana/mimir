@@ -53,11 +53,13 @@ const (
 	// Output of failed runs is kept for debugging at the failing moment.
 	maxKeptOutputs = 10
 	// Bounds on what a failure reports in its assertion details and in the log.
-	maxExcerptBytes = 6000
-	maxBlockLines   = 60
-	maxTailLines    = 30
-	maxLineBytes    = 2000
-	maxFailedTests  = 20
+	maxExcerptBytes   = 6000
+	maxWholeLines     = 80
+	maxAssertionLines = 30
+	maxBlockLines     = 40
+	maxTailLines      = 20
+	maxLineBytes      = 1000
+	maxFailedTests    = 20
 	// How long past -test.timeout the driver waits before killing the test's process group.
 	killGrace = 3 * time.Minute
 )
@@ -343,8 +345,24 @@ func (r result) details(sel selection) map[string]any {
 	return d
 }
 
-// scanOutput classifies the run from its output and builds the excerpt: the first block of
-// each kind of failure, then the last lines.
+// testErrorLine matches what t.Error and t.Fatal print, such as "    foo_test.go:12: expected 2, got 1".
+var testErrorLine = regexp.MustCompile(`^\s+\S+_test\.go:\d+: \S`)
+
+// isAssertionLine reports whether line is part of a failed assertion: a t.Error line, or a key
+// line of a testify failure, which can be preceded by many lines of test logs.
+func isAssertionLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	for _, key := range []string{"Error:", "Messages:", "Test:", "expected:", "actual  :"} {
+		if strings.HasPrefix(trimmed, key) {
+			return true
+		}
+	}
+	return testErrorLine.MatchString(line)
+}
+
+// scanOutput classifies the run from its output and builds the excerpt: the whole output if it's
+// short, and otherwise the assertion lines, the first block of each kind of failure, and the last
+// lines.
 func (r *result) scanOutput() {
 	f, err := os.Open(r.outputPath)
 	if err != nil {
@@ -353,12 +371,14 @@ func (r *result) scanOutput() {
 	defer f.Close()
 
 	var (
-		blocks  []string
-		current []string
-		inBlock bool
-		inRace  bool
-		seen    = map[kind]bool{}
-		tail    []string
+		whole      []string
+		assertions []string
+		blocks     []string
+		current    []string
+		inBlock    bool
+		inRace     bool
+		seen       = map[kind]bool{}
+		tail       []string
 	)
 	flush := func() {
 		if len(current) > 0 {
@@ -396,6 +416,12 @@ func (r *result) scanOutput() {
 				flush()
 			}
 		}
+		if len(assertions) < maxAssertionLines && isAssertionLine(line) {
+			assertions = append(assertions, line)
+		}
+		if len(whole) <= maxWholeLines {
+			whole = append(whole, line)
+		}
 		tail = append(tail, line)
 		if len(tail) > maxTailLines {
 			tail = tail[1:]
@@ -404,11 +430,19 @@ func (r *result) scanOutput() {
 	flush()
 
 	var b strings.Builder
-	for _, block := range blocks {
-		b.WriteString(block)
-		b.WriteString("\n...\n")
+	if len(whole) <= maxWholeLines {
+		b.WriteString(strings.Join(whole, "\n"))
+	} else {
+		if len(assertions) > 0 {
+			b.WriteString(strings.Join(assertions, "\n"))
+			b.WriteString("\n...\n")
+		}
+		for _, block := range blocks {
+			b.WriteString(block)
+			b.WriteString("\n...\n")
+		}
+		b.WriteString(strings.Join(tail, "\n"))
 	}
-	b.WriteString(strings.Join(tail, "\n"))
 	r.excerpt = b.String()
 	if len(r.excerpt) > maxExcerptBytes {
 		r.excerpt = r.excerpt[:maxExcerptBytes] + "\n[truncated]"
