@@ -452,6 +452,7 @@ func (i *Ingester) openExistingTSDB(ctx context.Context) error {
 			for userID := range queue {
 				db, err := i.createTSDB(userID, tsdbWALReplayConcurrency)
 				if err != nil {
+					assert.Unreachable("ingester failed to open an existing TSDB", map[string]any{"user": userID, "err": err.Error()})
 					level.Error(i.logger).Log("msg", "unable to open TSDB", "err", err, "user", userID)
 					return errors.Wrapf(err, "unable to open TSDB for user %s", userID)
 				}
