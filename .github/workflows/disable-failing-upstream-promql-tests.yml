@@ -3,13 +3,13 @@ name: Disable failing upstream PromQL test cases
 # The vendoring workflow (update-vendored-mimir-prometheus.yml) re-syncs pkg/streamingpromql/testdata/upstream
 # with the vendored upstream test cases before it opens a "[main] Update mimir-prometheus to ..." PR. Cases
 # that then fail TestUpstreamTestCases are not disabled automatically: someone on the MQE team decides, and
-# can have them disabled by commenting "/disable-failing-upstream-promql-tests" on the PR.
-# trigger-disable-failing-upstream-promql-tests.yml then adds the run-disable-failing-upstream-promql-tests
-# label, which runs this workflow to disable them. See tools/sync-upstream-promql-tests/README.md.
+# can have them disabled by adding the run-disable-failing-upstream-promql-tests label to the PR, which runs
+# this workflow. See tools/sync-upstream-promql-tests/README.md.
 #
-# This runs code from the PR (including newly vendored upstream code), so it has read-only access and no
-# secrets, and only uploads the results. commit-synced-upstream-promql-tests.yml then runs from main,
-# checks the results and pushes them to the PR.
+# The generate job runs code from the PR (including newly vendored upstream code), so it has read-only access
+# and no secrets, and only uploads the results. commit-disabled-upstream-promql-tests.yml then runs from main,
+# checks the results and pushes them to the PR. The other jobs here run nothing from the PR, so they can reply
+# on the PR and remove the label.
 
 on:
   pull_request:
@@ -18,17 +18,50 @@ on:
 
 permissions: {}
 
+env:
+  TRIGGER_LABEL: run-disable-failing-upstream-promql-tests
+  # Who may ask for disabling. Keep in sync with MQE_USERS in commit-disabled-upstream-promql-tests.yml.
+  MQE_USERS: charleskorn 56quarters lamida zenador tcp13equals2
+
 jobs:
-  generate:
+  # Anyone with triage access can add a label. This refuses, before any code from the PR runs, if they aren't
+  # on the MQE team. It fails then, so that the commit workflow, which only runs after a successful run, doesn't
+  # run. The commit workflow checks again who added the label.
+  authorize:
     # Only the vendoring bot's PRs, from the branches the vendoring workflow creates for main (release
-    # branches may not have these tools). Of the labels, only the one the trigger workflow adds (as the
-    # vendoring bot) starts a run; the commit workflow checks again who added it.
+    # branches may not have these tools), and only for the trigger label.
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login == 'mimir-vendoring[bot]' &&
       startsWith(github.event.pull_request.head.ref, 'bot/main/update-mimir-prometheus-') &&
-      github.event.label.name == 'run-disable-failing-upstream-promql-tests' &&
-      github.event.sender.login == 'mimir-vendoring[bot]'
+      github.event.label.name == 'run-disable-failing-upstream-promql-tests'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # For replying on the PR and removing the label.
+      pull-requests: write
+    steps:
+      - name: Check who added the label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SENDER: ${{ github.event.sender.login }}
+        run: |
+          set -euo pipefail
+          read -ra users <<<"$MQE_USERS"
+          for user in "${users[@]}"; do
+            if [ "$user" = "$SENDER" ]; then exit 0; fi
+          done
+          echo "::error::$SENDER is not on the MQE team list."
+          # Reply rather than fail silently, so a mistake is noticed. The label is removed, so that the MQE team
+          # can add it again. Without naming (and so notifying) the team members each time.
+          gh pr comment "$PR" --body "Not run: only the MQE team can add the \`$TRIGGER_LABEL\` label to have failing upstream PromQL test cases disabled."
+          gh api -X DELETE "repos/$GH_REPO/issues/$PR/labels/$TRIGGER_LABEL" >/dev/null || echo "The label was already removed."
+          exit 1
+
+  generate:
+    needs: authorize
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -74,3 +107,25 @@ jobs:
           name: sync-report
           path: ${{ runner.temp }}/report
           retention-days: 1
+
+  # The commit workflow only runs after a successful run, so this tells whoever asked that disabling failed.
+  report-failure:
+    needs: generate
+    # Only when the tool failed, not when authorize refused (which skips generate, and replied already).
+    if: failure() && needs.generate.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # For replying on the PR and removing the label.
+      pull-requests: write
+    steps:
+      - name: Comment on the PR that disabling failed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh pr comment "$PR" --body "Disabling the failing upstream PromQL test cases failed, see $RUN_URL. To try again, add the \`$TRIGGER_LABEL\` label again. Otherwise, run the tools locally as described in tools/sync-upstream-promql-tests/README.md."
+          # So that disabling can be asked for again.
+          gh api -X DELETE "repos/$GH_REPO/issues/$PR/labels/$TRIGGER_LABEL" >/dev/null || echo "The label was already removed."

@@ -1,10 +1,10 @@
-name: Commit synced upstream PromQL test cases
+name: Commit disabled upstream PromQL test cases
 
 # Second half of disable-failing-upstream-promql-tests.yml, which disables failing upstream test cases on a
-# mimir-prometheus vendoring PR without write access, when the MQE team asks for it (see
-# trigger-disable-failing-upstream-promql-tests.yml). This runs from main after it completes, checks that
-# the PR is the vendoring bot's own and unchanged since the tool ran, and pushes the generated test cases
-# to it as a verified commit. It never runs code from the PR or from the artifacts.
+# mimir-prometheus vendoring PR without write access, when the MQE team adds its trigger label. This runs
+# from main after it succeeds, checks that the PR is the vendoring bot's own and unchanged since the tool
+# ran, and pushes the generated test cases to it as a verified commit. It never runs code from the PR or
+# from the artifacts.
 
 on:
   workflow_run: # zizmor: ignore[dangerous-triggers] no code from the PR or the artifacts is run, and the artifacts are validated before being committed
@@ -18,8 +18,8 @@ env:
   # Until this has been seen working on a real vendoring PR, only comment what would be committed.
   DRY_RUN: 'true'
   TRIGGER_LABEL: run-disable-failing-upstream-promql-tests
-  # Keep in sync with ALLOWED_USERS in trigger-disable-failing-upstream-promql-tests.yml, and with
-  # test-build-deploy.yml's notify-streamingpromql-failures.
+  # Who may ask for disabling, and who is mentioned when cases are disabled. Keep in sync with MQE_USERS in
+  # disable-failing-upstream-promql-tests.yml, and with test-build-deploy.yml's notify-streamingpromql-failures.
   MQE_USERS: charleskorn 56quarters lamida zenador tcp13equals2
 
 concurrency:
@@ -29,12 +29,12 @@ concurrency:
 
 jobs:
   commit:
-    # The disabling workflow's job is skipped for PRs that aren't from the vendoring bot, which completes it
-    # with a "skipped" conclusion; there is nothing to do then.
+    # Only after a successful run. The disabling workflow's jobs are skipped for other labels and PRs, and it
+    # fails when it refuses or the tool fails, after it has replied on the PR itself.
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
-      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -82,7 +82,7 @@ jobs:
 
           # The trigger label is removed at the end of each run, so it must still be on the PR.
           if ! jq -e --arg label "$TRIGGER_LABEL" 'any(.labels[]; .name == $label)' <<<"$pr" >/dev/null; then
-            echo "::error::The $TRIGGER_LABEL label is not on the PR any more. Comment /disable-failing-upstream-promql-tests on the PR to ask for disabling again."
+            echo "::error::The $TRIGGER_LABEL label is not on the PR any more. Add it again to ask for disabling again."
             exit 1
           fi
 
@@ -108,20 +108,20 @@ jobs:
             exit 1
           fi
 
-          # Anyone who can triage can add a label. Only the trigger workflow, which checks who asked, adds
-          # it as the vendoring bot, so the most recent time it was added must have been by the bot.
+          # Anyone who can triage can add a label. The disabling workflow checks who added it, but this checks
+          # again from main, from the PR's events rather than from the run, in case the label was added again
+          # by someone else while the tool ran.
           adder=$(gh api --paginate "repos/$REPO/issues/$number/events" \
             | jq -rs --arg label "$TRIGGER_LABEL" '[.[][] | select(.event == "labeled" and .label.name == $label)] | last | .actor.login // ""')
-          if [ "$adder" != "mimir-vendoring[bot]" ]; then
-            echo "::error::The $TRIGGER_LABEL label was last added by '$adder', not by the trigger workflow. Comment /disable-failing-upstream-promql-tests on the PR instead."
+          read -ra users <<<"$MQE_USERS"
+          is_mqe=false
+          for user in "${users[@]}"; do
+            if [ "$user" = "$adder" ]; then is_mqe=true; fi
+          done
+          if [ "$is_mqe" != true ]; then
+            echo "::error::The $TRIGGER_LABEL label was last added by '$adder', who is not on the MQE team list."
             exit 1
           fi
-
-      - name: Stop if disabling failed
-        if: github.event.workflow_run.conclusion != 'success'
-        run: |
-          echo "::error::The disabling workflow failed, so there is nothing to commit."
-          exit 1
 
       - name: Download test cases
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
@@ -260,4 +260,4 @@ jobs:
           DISABLE_RUN_URL: ${{ github.event.workflow_run.html_url }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          gh pr comment "$PR" --body "Disabling the failing upstream PromQL test cases failed, see $DISABLE_RUN_URL and $RUN_URL. If it failed before pushing anything, comment /disable-failing-upstream-promql-tests again. Otherwise, or if the PR has other commits, run the tools locally as described in tools/sync-upstream-promql-tests/README.md."
+          gh pr comment "$PR" --body "Disabling the failing upstream PromQL test cases failed, see $DISABLE_RUN_URL and $RUN_URL. If it failed before pushing anything, add the \`$TRIGGER_LABEL\` label again. Otherwise, or if the PR has other commits, run the tools locally as described in tools/sync-upstream-promql-tests/README.md."
