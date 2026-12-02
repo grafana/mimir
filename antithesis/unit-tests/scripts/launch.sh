@@ -13,7 +13,13 @@ HOURS=${2:?usage: scripts/launch.sh <shard> <max compute hours>}
 PLUGIN_VERSION=0.2.4
 
 "${DIR}/scripts/image.sh" "${SHARD}"
-snouty validate "${DIR}/config/${SHARD}"
+# Validate a copy whose container has its own name, so it can't clash with another workload's
+# local "driver" container.
+VALIDATE=$(mktemp -d)
+trap 'rm -rf "${VALIDATE}"' EXIT
+sed 's/container_name: driver$/container_name: driver-unit-tests/' "${DIR}/config/${SHARD}/docker-compose.yaml" \
+    >"${VALIDATE}/docker-compose.yaml"
+snouty validate "${VALIDATE}"
 snouty launch --launcher basic_test --config "${DIR}/config/${SHARD}" \
     --test-name "mimir-unit-tests-${SHARD}" \
     --description "Mimir unit tests, ${SHARD} shard, with -race and coverage instrumentation" \
