@@ -1,9 +1,14 @@
 name: Install Rustanka
 description: Install a checksum-verified Rustanka release
+outputs:
+  binary-path:
+    description: Path to the verified Rustanka binary
+    value: ${{ steps.download.outputs.binary-path }}
 runs:
   using: composite
   steps:
     - name: Download Rustanka
+      id: download
       shell: bash
       env:
         RTK_VERSION: v0.3.1
@@ -17,4 +22,4 @@ runs:
         printf '%s  %s\n' "${RTK_SHA256}" "${rtk_bin}" | sha256sum --check --strict
         chmod +x "${rtk_bin}"
         "${rtk_bin}" --version
-        echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+        printf 'binary-path=%s\n' "${rtk_bin}" >> "${GITHUB_OUTPUT}"
