@@ -2423,6 +2423,13 @@ The `frontend` block configures the query-frontend.
 # CLI flag: -query-frontend.query-stats-enabled
 [query_stats_enabled: <boolean> | default = true]
 
+# (experimental) Include process-wide Go heap and runtime memory snapshots
+# before and after each query in query stats logs and histograms. Requires
+# -query-frontend.query-stats-enabled. These snapshots are not per-query
+# allocations or peak memory usage.
+# CLI flag: -query-frontend.query-stats-memory-tracking-enabled
+[query_stats_memory_tracking_enabled: <boolean> | default = false]
+
 # (experimental) Timeout for writing active series responses. 0 means the value
 # from `-server.http-write-timeout` is used.
 # CLI flag: -query-frontend.active-series-write-timeout
