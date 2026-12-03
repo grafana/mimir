@@ -1218,8 +1218,13 @@ func (t *Mimir) Run() error {
 	}()
 
 	// Start all services. This can really only fail if some service is already
-	// in other state than New, which should not be the case.
+	// in other state than New, which happens when sm.StopAsync() is called while
+	// services are being started. If a shutdown signal called it, that is a requested
+	// shutdown, not a failure, and we wait for the services that were started to stop.
 	err = sm.StartAsync(context.Background())
+	if err != nil && shutdownRequested.Load() {
+		err = nil
+	}
 	if err == nil {
 		// Wait until service manager stops. It can stop in two ways:
 		// 1) Signal is received and manager is stopped.
