@@ -112,6 +112,8 @@ func NewMetadataHandler(m MetadataSupplier) http.Handler {
 			if !ok {
 				if limit >= 0 && len(metrics) >= int(limit) {
 					// A later response can still hold a record that orders before the record of a selected family.
+					// This doesn't make the record fixed: with a limit, each ingester picks its families in map order,
+					// so an ingester can leave out a selected family on one request and send it on the next.
 					if limitPerMetric == 1 {
 						continue
 					}
