@@ -3,6 +3,7 @@
 package storegateway
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -878,13 +879,90 @@ func (s *BucketStore) countBlockSeries(ctx context.Context, req *storegatewaypb.
 		return nil, err
 	}
 	span.SetAttributes(attribute.Int("blocks_loaded", len(loaded)))
-	return s.countPerBlock(ctx, c, loaded)
+	return s.countPerBlock(ctx, c, loaded, req.TopK)
+}
+
+// topKPerBlock writes into resp a block's topK values with the most series, holding only topK of them
+// while it reads the offsets. The heap's root is the worst value kept: the smallest count and, among
+// equal counts, the largest value, so every block keeps the same values on ties.
+func topKPerBlock(c *seriesCountsState, o *countBlock, offsets []streamindex.PostingListOffset, topK int64, resp *storegatewaypb.BlockSeriesCountsResponse) error {
+	if n := int64(len(offsets)); c.maxGroups > 0 && n > c.maxGroups {
+		return cardinality.MaxGroupsRefusal(fmt.Sprintf("block %s holds", o.b.meta.ULID), n, c.opts.GroupBy, c.maxGroups)
+	}
+	h := &topKHeap{}
+	var total, values int64
+	add := func(v string, n int64) {
+		if n <= 0 {
+			return
+		}
+		values++
+		total += n
+		if int64(len(*h)) < topK {
+			heap.Push(h, &cardinalitypb.SeriesCountGroup{Value: v, Count: n})
+			return
+		}
+		if worst := (*h)[0]; n > worst.Count || (n == worst.Count && v < worst.Value) {
+			(*h)[0] = &cardinalitypb.SeriesCountGroup{Value: v, Count: n}
+			heap.Fix(h, 0)
+		}
+	}
+	var inGroups int64
+	for _, off := range offsets {
+		size := off.Off.End - off.Off.Start - 4
+		if size < 0 || size%4 != 0 {
+			return status.Errorf(codes.Internal, "block %s: postings range for %s=%q spans %d bytes, which is not a count field plus 4-byte entries",
+				o.b.meta.ULID, c.opts.GroupBy, off.LabelValue, off.Off.End-off.Off.Start)
+		}
+		inGroups += size / 4
+	}
+	// The series without the label are the value "".
+	add("", o.seriesCount-inGroups)
+	for _, off := range offsets {
+		add(off.LabelValue, (off.Off.End-off.Off.Start-4)/4)
+	}
+	groups := []*cardinalitypb.SeriesCountGroup(*h)
+	var held uint64
+	var sent int64
+	for _, g := range groups {
+		held += uint64(countGroupBytes + len(g.Value))
+		sent += g.Count
+	}
+	if err := c.mem.take(held, fmt.Sprintf("the %d groups of block %s", len(groups), o.b.meta.ULID)); err != nil {
+		return err
+	}
+	if values > int64(len(groups)) {
+		resp.KthCount = (*h)[0].Count
+		resp.GroupsLeftOut = values - int64(len(groups))
+		resp.SeriesLeftOut = total - sent
+	}
+	slices.SortFunc(groups, func(a, b *cardinalitypb.SeriesCountGroup) int { return strings.Compare(a.Value, b.Value) })
+	resp.Groups = groups
+	return nil
+}
+
+// topKHeap is a min-heap of groups by count, then by value descending.
+type topKHeap []*cardinalitypb.SeriesCountGroup
+
+func (h topKHeap) Len() int { return len(h) }
+func (h topKHeap) Less(i, j int) bool {
+	if h[i].Count != h[j].Count {
+		return h[i].Count < h[j].Count
+	}
+	return h[i].Value > h[j].Value
+}
+func (h topKHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *topKHeap) Push(x any)   { *h = append(*h, x.(*cardinalitypb.SeriesCountGroup)) }
+func (h *topKHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
 }
 
 // countPerBlock counts every loaded block on its own from the group-by label's postings offsets table.
 // It reads no postings and no series entries, so only the groups are charged to the request's memory.
-func (s *BucketStore) countPerBlock(ctx context.Context, c *seriesCountsState, loaded []countBlock) ([]*storegatewaypb.BlockSeriesCountsResponse, error) {
-	perBlock := make([][]*cardinalitypb.SeriesCountGroup, len(loaded))
+func (s *BucketStore) countPerBlock(ctx context.Context, c *seriesCountsState, loaded []countBlock, topK int64) ([]*storegatewaypb.BlockSeriesCountsResponse, error) {
+	perBlock := make([]storegatewaypb.BlockSeriesCountsResponse, len(loaded))
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(s.countBlockConcurrency)
 	for i := range loaded {
@@ -909,6 +987,9 @@ func (s *BucketStore) countPerBlock(ctx context.Context, c *seriesCountsState, l
 				return status.Errorf(codes.Internal, "block %s: %s offsets: %v", o.b.meta.ULID, c.opts.GroupBy, err)
 			}
 			c.tableBytes.Add(labelStats.OffsetsTableBytes)
+			if topK > 0 {
+				return topKPerBlock(c, o, offsets, topK, &perBlock[i])
+			}
 			counts, inGroups, err := countsFromOffsets(o.b, c.opts.GroupBy, offsets)
 			if err != nil {
 				return err
@@ -932,7 +1013,7 @@ func (s *BucketStore) countPerBlock(ctx context.Context, c *seriesCountsState, l
 				return err
 			}
 			slices.SortFunc(groups, func(a, b *cardinalitypb.SeriesCountGroup) int { return strings.Compare(a.Value, b.Value) })
-			perBlock[i] = groups
+			perBlock[i].Groups = groups
 			return nil
 		})
 	}
@@ -942,7 +1023,9 @@ func (s *BucketStore) countPerBlock(ctx context.Context, c *seriesCountsState, l
 	resps := make([]*storegatewaypb.BlockSeriesCountsResponse, 0, max(1, len(loaded)))
 	var series int64
 	for i, o := range loaded {
-		resps = append(resps, &storegatewaypb.BlockSeriesCountsResponse{BlockId: o.b.meta.ULID.String(), Groups: perBlock[i]})
+		resp := &perBlock[i]
+		resp.BlockId = o.b.meta.ULID.String()
+		resps = append(resps, resp)
 		series += o.seriesCount
 	}
 	if len(resps) == 0 {
