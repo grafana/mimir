@@ -90,9 +90,15 @@ func (h *hashIndex) rebuild(slots int, entries []seriesEntry) {
 	}
 }
 
-// reset empties the table, sized for count hashes.
+// reset empties the table, sized for count hashes. A group that lost a few series keeps its table's size, and the
+// table: idle series leave groups at every compaction, which allocated each of their tables again.
 func (h *hashIndex) reset(count int) {
-	h.slots, h.used = make([]hashSlot, tableSlotsFor(count)), 0
+	if slots := tableSlotsFor(count); slots != len(h.slots) {
+		h.slots = make([]hashSlot, slots)
+	} else {
+		clear(h.slots)
+	}
+	h.used = 0
 }
 
 // refIndex finds where each series ref of an engine's shard is. Refs are never zero.
