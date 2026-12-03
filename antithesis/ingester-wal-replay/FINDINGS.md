@@ -16,6 +16,7 @@ on the worktree branch.
 | 6 | Checkpoint keeps samples of a deleted series without its record | TSDB GC expiries | No (data in blocks) | `052105ab8` |
 | 7 | Restart loads a snapshot that the WAL was checkpointed past | TSDB snapshot | Yes: records under unknown references | `223b1384f` |
 | 8 | Restart from a snapshot forgets WAL expiries | TSDB snapshot | Yes: samples | `93c88d7dc` |
+| 9 | WAL expiry ignores out-of-order samples compacted before the series is deleted | TSDB GC expiries | No (data in blocks) | `468fb39e1` |
 
 Findings 3, 4, 7 and 8 only affect ingesters with `-blocks-storage.tsdb.memory-snapshot-on-shutdown`.
 
@@ -230,6 +231,31 @@ Findings 3, 4, 7 and 8 only affect ingesters with `-blocks-storage.tsdb.memory-s
   finding 4's record type, a version that doesn't know it replays the WAL instead of loading the
   snapshot.
 
+## 9. The WAL expiry of a deleted series ignores its compacted out-of-order samples (fixed, no data loss)
+
+- **Found by:** the long Antithesis run `7cb3bea13ec1b5d25987b8fe099df7d2-67-43` (build with fixes
+  1–8), property "WAL replay found samples of series without a series record" (18 counterexamples
+  in two histories) on ingester-zone-a-0, which doesn't write snapshots, in WAL segment replays.
+- **Mechanism:** a sample ahead of the clock moved the head's max time forward, so later samples of
+  some series were out of order while newer than the series' in-order data. Out-of-order compaction
+  wrote them to a block and removed the series' out-of-order chunks (`truncateChunksBefore` sets
+  `s.ooo` to nil), but the series stayed in the head for its in-order data. A later head truncation
+  deleted the series; fix 6's expiry only covered the chunks the series still had, its in-order data,
+  and the lowest in-order time of the head was undefined because of series with only out-of-order
+  data. The next WAL checkpoint dropped the series record, while a WAL segment after it held the
+  out-of-order samples. Finding 5's tracking didn't apply, as the series had no out-of-order chunks
+  anymore when it was deleted.
+- **Evidence:** refs 21 and 30 (`walrp_requests_total{gen="0",idx="18"}`, `walrp_gauge{gen="0",idx="4"}`)
+  of tenant-2: their in-order data ends at …319035 and …307970, their out-of-order samples
+  (…353757, …354934, …355075) are in WAL segment 2 and in out-of-order block
+  `01M8WV5T49Q2Z18A1JFPAA1EBX`, and the checkpoint with mint 1796264340000 dropped their records. The
+  other history (refs 589, 599 and 687, segment 22) is the same. No fault was involved.
+- **Reproduction:** `TestWALCheckpoint_KeepsSeriesRecordOfSeriesDeletedAfterItsOOOChunks` in
+  `tsdb/head_wal_expiry_test.go` (mimir-prometheus).
+- **Fix:** when the head GC removes out-of-order chunks of a series that stays in the head, it
+  extends the series' WAL expiry through their newest sample, which the expiry set when the series is
+  deleted keeps.
+
 ## Run history
 
 | Run | Build | Compute hours | Result |
@@ -239,6 +265,6 @@ Findings 3, 4, 7 and 8 only affect ingesters with `-blocks-storage.tsdb.memory-s
 | `af389c20d37a71499586863a4c126a98-67-43` | Fixes 1–6 | 24.0 | Finding 7 (and a supervisor restart race) |
 | `932c131a2c3c9140a5b55fe98383dbfb-67-43` | Fixes 1–7 | 24 | Every guarantee passes |
 | `f3f0dc8e73eda4f08fbf783324eea83f-67-43` | Fixes 1–7 | 50.5 (cancelled) | Finding 8 after an hour; all 28 counterexamples on the snapshot ingester, in checkpoint replays |
-| `7cb3bea13ec1b5d25987b8fe099df7d2-67-43` | Fixes 1–8 | 96 | Long run, in progress |
+| `7cb3bea13ec1b5d25987b8fe099df7d2-67-43` | Fixes 1–8 | 96 | Finding 9 |
 
 Two other runs were cancelled during setup, after changes to the workload.
