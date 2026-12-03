@@ -163,7 +163,8 @@ tracer providers, goroutines), and resource use beyond small machines (memory, d
 
 ### Open
 
-11. **blockbuilder: `TestBlockBuilder/with_concurrent_fetchers/*` failed 3 times, cause unknown.**
+11. **blockbuilder: `TestBlockBuilder/with_concurrent_fetchers/*` failed 3 times** (resolved: the
+    disk filled up, see finding 20).
     Whole-package runs in run `3a8456a5…-67-43` (`GOMAXPROCS=1` and `8`). The failing assertion was
     cut off by the excerpt logic of that run's driver, and ~2,000 local runs under heavy scheduling
     perturbation didn't reproduce it. Consumption completed normally in both failing logs, so it
