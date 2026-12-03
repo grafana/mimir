@@ -164,3 +164,29 @@ Compute budget for this task: 300 compute hours.
     scheduler, it sends `SHUTTING_DOWN` and ends the stream before the test's `Send`. Proven with
     a 500 ms sleep after the INIT reply plus a 1 s sleep before the test's `Send`. The test now
     accepts `io.EOF` from `Send`; `Recv` still returns `SHUTTING_DOWN` either way.
+
+14. **continuoustest: `TestManager_PeriodicRun` counted ticks in a fixed window** (fixed).
+    Shuffled package run in `49af8364…-67-43`, `GOMAXPROCS=1`: `"4" is not greater than or equal to
+    "5"`. It expected 5 runs of a 10 ms ticker within 50 ms; tickers drop ticks when the receiver
+    is slow. Proven with a 25 ms sleep before the ticker starts. It now cancels after the 5th run.
+
+15. **usagestats: long-failure skip test assumed exactly 10 checks per interval** (fixed).
+    `TestReporter_SendReportShouldSkipToNextReportOnLongFailure`, 2 shuffled package runs in
+    `49af8364…-67-43`: the second report was 1 s after the first instead of at least 2 s. The mock
+    failed exactly 10 requests, but a late tick gives the 1 s interval an 11th check, which
+    succeeded before the reporter skipped the report. Proven by delaying the check that straddles
+    the report time. The mock now rejects every attempt to send that interval's report.
+    Not fixed: `TestReporter_SendReportPeriodically` can fail similarly and has an index-out-of-range
+    path; the reporter's schedule compares wall-clock times (the seed's `CreatedAt` comes from JSON,
+    without a monotonic reading), so clock jumps can skip or repeat a report.
+
+16. **mimirtool: ring removal discarded after a backward clock step** (fixed).
+    `TestRemovePartitionCommand/operates_on_the_partition_ring_identified_by_the_custom_ring_key`,
+    run `9661de0b…-67-43`. The timeline has a `clock/skip offset=-0.34s` fault 1.6 s into the test.
+    The test created partition 0 and the command removed it within the same second; dskit's merge
+    keeps the change with the later second-resolution timestamp, so the seed discarded the
+    removal for good. Proven by stamping the partition 2 s ahead (3/3 failures, 3/3 passes after
+    the fix). The remove tests now create their entries an hour in the past (8 subtests). The
+    command itself is fine; the general last-writer-wins clock-skew caveat in dskit remains: an
+    operator whose clock is behind the cluster can have a removal silently dropped while the CLI
+    reports success.
