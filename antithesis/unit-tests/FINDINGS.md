@@ -419,3 +419,11 @@ Compute budget for this task: 300 compute hours. Used through the verification r
     like `TestMimirServerShutdownWhileModuleIsStarting` already did. Not fixed (production): a
     SIGTERM in the first moments of startup, before that goroutine registers, kills Mimir without a
     graceful shutdown.
+
+37. **mimir: `TestOnlyValidRuntimeConfigIsLoaded` slept instead of waiting for reloads** (fixed).
+    Shuffled package run in `a67664c5…-67-43`, `GOMAXPROCS=8`: `expected 20h, actual 15h`. After
+    each write the test slept 2 × the 100 ms reload period and assumed the reload had happened.
+    Proven by delaying non-initial reloads by 500 ms in the vendored runtime-config manager: the old
+    test (with free ports) fails at the reload metric check, the new one passes. The test now polls
+    for each reload's outcome, replaces the file atomically (an `os.WriteFile` truncation could be
+    read as a valid empty config), and binds free ports instead of 8080/9095.
