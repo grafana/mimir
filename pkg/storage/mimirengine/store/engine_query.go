@@ -506,6 +506,8 @@ func sortByLabels(selected []rawSeries) {
 		}
 		keys[index] = sortKey{start: uint32(start), end: uint32(len(buffer)), index: uint32(index)}
 	}
+	// Interned values make keys longer than the labels the size is guessed from: what appending grew is kept.
+	scratch.buffer = buffer
 	// The buffer holds every key, so it is never reallocated under the keys read from it.
 	sortKeys(buffer, keys, 0)
 	scratch.series = append(scratch.series[:0], selected...)
