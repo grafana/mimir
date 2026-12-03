@@ -30,6 +30,9 @@ type sizeCountingLabelValuesCardinalityServer struct {
 	values   int
 	messages int
 	counts   map[string]uint64
+	// last is the last sorted value received for each label name, to check the order.
+	last map[string]string
+	err  error
 }
 
 func (s *sizeCountingLabelValuesCardinalityServer) Send(resp *client.LabelValuesCardinalityResponse) error {
@@ -40,11 +43,27 @@ func (s *sizeCountingLabelValuesCardinalityServer) Send(resp *client.LabelValues
 	s.bytes += len(data)
 	s.messages++
 	for _, item := range resp.Items {
-		s.values += len(item.LabelValueSeries)
+		s.values += len(item.LabelValueSeries) + len(item.SortedValues)
 		if s.counts != nil {
 			for v, c := range item.LabelValueSeries {
 				s.counts[v] += c
 			}
+			for i, v := range item.SortedValues {
+				s.counts[v] += item.SortedCounts[i]
+			}
+		}
+		if s.last != nil && len(item.SortedValues) > 0 {
+			if len(item.SortedValues) != len(item.SortedCounts) {
+				s.err = fmt.Errorf("%d values but %d counts", len(item.SortedValues), len(item.SortedCounts))
+			}
+			prev, seen := s.last[item.LabelName]
+			for _, v := range item.SortedValues {
+				if seen && v <= prev && s.err == nil {
+					s.err = fmt.Errorf("value %q after %q", v, prev)
+				}
+				prev, seen = v, true
+			}
+			s.last[item.LabelName] = prev
 		}
 	}
 	return nil
@@ -141,16 +160,21 @@ func BenchmarkIngester_LabelValuesCardinality_MetricNames(b *testing.B) {
 		require.Equal(b, uint64(want), stats.NumSeries, "head series for %s", method)
 	}
 
-	for _, method := range []client.CountMethod{client.IN_MEMORY, client.ACTIVE} {
+	for _, bc := range []struct {
+		method client.CountMethod
+		sorted bool
+	}{{client.IN_MEMORY, false}, {client.ACTIVE, false}, {client.ACTIVE, true}} {
+		method := bc.method
 		if churn > 0 && method == client.IN_MEMORY {
 			continue // The in-memory answer includes the churned series, so it does not match the fixture.
 		}
-		b.Run(fmt.Sprintf("names=%d/series=%d/inactive=%d/method=%s", names, series, inactive, method), func(b *testing.B) {
-			req := &client.LabelValuesCardinalityRequest{LabelNames: []string{model.MetricNameLabel}, CountMethod: method}
+		b.Run(fmt.Sprintf("names=%d/series=%d/inactive=%d/method=%s/sorted=%t", names, series, inactive, method, bc.sorted), func(b *testing.B) {
+			req := &client.LabelValuesCardinalityRequest{LabelNames: []string{model.MetricNameLabel}, CountMethod: method, Sorted: bc.sorted}
 
 			// Check the answer once against the fixture.
-			check := &sizeCountingLabelValuesCardinalityServer{ctx: ctx, counts: map[string]uint64{}}
+			check := &sizeCountingLabelValuesCardinalityServer{ctx: ctx, counts: map[string]uint64{}, last: map[string]string{}}
 			require.NoError(b, i.LabelValuesCardinality(req, check))
+			require.NoError(b, check.err)
 			require.Len(b, check.counts, names)
 			for _, c := range tenant.ByPartition[0] {
 				require.Equal(b, uint64(c.Series), check.counts[tenant.Name(c.Name)])
@@ -174,6 +198,33 @@ func BenchmarkIngester_LabelValuesCardinality_MetricNames(b *testing.B) {
 				workers = runtime.GOMAXPROCS(0)
 			}
 			b.ReportMetric(float64(workers), "compute-workers")
+		})
+	}
+}
+
+func TestIngester_LabelValuesCardinality_Sorted(t *testing.T) {
+	const userID = "test"
+	cfg := cardinalityfixture.DefaultConfig()
+	cfg.Names, cfg.Partitions = 5_000, 4
+	cfg.Anchors = []cardinalityfixture.Anchor{{Rank: 1, Series: 2_000}, {Rank: 100, Series: 20}, {Rank: 2_000, Series: 1}}
+	tenant, err := cardinalityfixture.Generate(cfg)
+	require.NoError(t, err)
+
+	i := prepareHealthyIngester(t, nil)
+	ctx := user.InjectOrgID(context.Background(), userID)
+	pushFixturePartition(t, i, ctx, tenant, 0)
+
+	for _, method := range []client.CountMethod{client.IN_MEMORY, client.ACTIVE} {
+		t.Run(method.String(), func(t *testing.T) {
+			labelNames := []string{model.MetricNameLabel, "job"}
+			want := &sizeCountingLabelValuesCardinalityServer{ctx: ctx, counts: map[string]uint64{}}
+			require.NoError(t, i.LabelValuesCardinality(&client.LabelValuesCardinalityRequest{LabelNames: labelNames, CountMethod: method}, want))
+
+			got := &sizeCountingLabelValuesCardinalityServer{ctx: ctx, counts: map[string]uint64{}, last: map[string]string{}}
+			require.NoError(t, i.LabelValuesCardinality(&client.LabelValuesCardinalityRequest{LabelNames: labelNames, CountMethod: method, Sorted: true}, got))
+			require.NoError(t, got.err)
+			require.Equal(t, want.counts, got.counts)
+			require.Greater(t, got.messages, 1, "the answer must be split into several messages")
 		})
 	}
 }
