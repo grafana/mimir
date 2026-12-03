@@ -253,10 +253,19 @@ func FromHistogramProtoToHistogram(hp *Histogram) *histogram.Histogram {
 	if hp == nil {
 		return nil
 	}
+	h := &histogram.Histogram{}
+	FromHistogramProtoToHistogramInto(hp, h)
+	return h
+}
+
+// FromHistogramProtoToHistogramInto is like FromHistogramProtoToHistogram, but
+// overwrites h instead of allocating a new histogram. The slices of h reference
+// the slices of hp.
+func FromHistogramProtoToHistogramInto(hp *Histogram, h *histogram.Histogram) {
 	if hp.IsFloatHistogram() {
 		panic("FromHistogramProtoToHistogram called on float histogram")
 	}
-	return &histogram.Histogram{
+	*h = histogram.Histogram{
 		CounterResetHint: histogram.CounterResetHint(hp.ResetHint),
 		Schema:           hp.Schema,
 		ZeroThreshold:    hp.ZeroThreshold,
@@ -307,10 +316,19 @@ func FromFloatHistogramProtoToFloatHistogram(hp *Histogram) *histogram.FloatHist
 	if hp == nil {
 		return nil
 	}
+	fh := &histogram.FloatHistogram{}
+	FromFloatHistogramProtoToFloatHistogramInto(hp, fh)
+	return fh
+}
+
+// FromFloatHistogramProtoToFloatHistogramInto is like
+// FromFloatHistogramProtoToFloatHistogram, but overwrites fh instead of
+// allocating a new histogram. The slices of fh reference the slices of hp.
+func FromFloatHistogramProtoToFloatHistogramInto(hp *Histogram, fh *histogram.FloatHistogram) {
 	if !hp.IsFloatHistogram() {
 		panic("FromFloatHistogramProtoToFloatHistogram called on integer histogram")
 	}
-	return &histogram.FloatHistogram{
+	*fh = histogram.FloatHistogram{
 		CounterResetHint: histogram.CounterResetHint(hp.ResetHint),
 		Schema:           hp.Schema,
 		ZeroThreshold:    hp.ZeroThreshold,
