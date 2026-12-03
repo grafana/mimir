@@ -15,8 +15,9 @@ on the worktree branch.
 | 5 | WBL records of series deleted after out-of-order compaction | TSDB GC, checkpoint, snapshot | No | `d4942218b` |
 | 6 | Checkpoint keeps samples of a deleted series without its record | TSDB GC expiries | No (data in blocks) | `052105ab8` |
 | 7 | Restart loads a snapshot that the WAL was checkpointed past | TSDB snapshot | Yes: records under unknown references | `223b1384f` |
+| 8 | Restart from a snapshot forgets WAL expiries | TSDB snapshot | Yes: samples | `93c88d7dc` |
 
-Findings 3, 4 and 7 only affect ingesters with `-blocks-storage.tsdb.memory-snapshot-on-shutdown`.
+Findings 3, 4, 7 and 8 only affect ingesters with `-blocks-storage.tsdb.memory-snapshot-on-shutdown`.
 
 ## 1. Samples of a series created by a concurrent appender are lost on replay (fixed)
 
@@ -208,6 +209,27 @@ Findings 3, 4 and 7 only affect ingesters with `-blocks-storage.tsdb.memory-snap
   WAL instead. Snapshots written at a graceful shutdown are still loaded at the next start, since no
   checkpoint can be taken in between.
 
+## 8. A restart from a chunk snapshot forgets WAL expiries (fixed)
+
+- **Found by:** the long Antithesis run `f3f0dc8e73eda4f08fbf783324eea83f-67-43` (build with fixes
+  1–7), property "WAL replay found samples of series without a series record" (3 counterexamples,
+  one event) on ingester-zone-a-1, tenant-2, after an hour of fuzzing.
+- **Mechanism:** WAL checkpoints keep the series records of duplicate series records, and of deleted
+  series, through WAL expiries (`walExpiries`, checked by `keepSeriesInWALCheckpointFn`), which only
+  live in memory: a WAL replay rebuilds them, but a restart from a chunk snapshot replays only the WAL
+  after the snapshot. The next checkpoint dropped the duplicate records, which were in a segment
+  before the snapshot, and kept their samples (at or after its mint).
+- **Evidence:** refs 159, 160 and 163 were duplicate records of refs 82, 74 and 90, in WAL segment 2.
+  A process replayed the WAL, mapped them, and wrote `chunk_snapshot.000004.0000032768` at a graceful
+  stop; the next process started from it and wrote `checkpoint.00000004`, which kept 3 samples of
+  the duplicates and none of their records. A later full replay dropped those 3 samples, which are
+  newer than every block.
+- **Reproduction:** `TestChunkSnapshot_KeepsWALExpiries` in
+  `tsdb/head_snapshot_wal_expiries_test.go` (mimir-prometheus).
+- **Fix:** chunk snapshots hold the WAL expiries in a new record type, which a restart loads. Like
+  finding 4's record type, a version that doesn't know it replays the WAL instead of loading the
+  snapshot.
+
 ## Run history
 
 | Run | Build | Compute hours | Result |
@@ -216,6 +238,6 @@ Findings 3, 4 and 7 only affect ingesters with `-blocks-storage.tsdb.memory-snap
 | `147f6ded1149bf49973e4b416653008a-67-43` | Fixes 1, 2, 3, 4 | 24.3 | Findings 5, 6 |
 | `af389c20d37a71499586863a4c126a98-67-43` | Fixes 1–6 | 24.0 | Finding 7 (and a supervisor restart race) |
 | `932c131a2c3c9140a5b55fe98383dbfb-67-43` | Fixes 1–7 | 24 | Every guarantee passes |
-| `f3f0dc8e73eda4f08fbf783324eea83f-67-43` | Fixes 1–7 | 96 | Long run, in progress |
+| `f3f0dc8e73eda4f08fbf783324eea83f-67-43` | Fixes 1–7 | 96 | Finding 8 after an hour |
 
 Two other runs were cancelled during setup, after changes to the workload.
