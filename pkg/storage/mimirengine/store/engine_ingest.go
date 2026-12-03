@@ -91,9 +91,12 @@ func (s adapterSource) pairs(index int, into [][2]string) ([][2]string, string) 
 
 func (s adapterSource) samples(index int) []mimirpb.Sample { return s[index].Samples }
 
-// preparedFloatSource resolves symbols once and builds only the identity needed for a known series.
+// preparedFloatSource hashes a series without expanding its labels into pairs, which the known-series path never
+// reads, and compares it with an entry's labels.
 type preparedFloatSource interface {
-	prepare(index int, keys, hashBytes []byte) (encoded, hashInput []byte, name string, hash uint64, known bool)
+	// prepare returns the series' hash and metric name, or known false when the engine can't have the series.
+	prepare(index int, hashBytes []byte) (hashInput []byte, name string, hash uint64, known bool)
+	matches(index int, l labels.Labels) bool
 }
 
 // keySource encodes labels for a single byte comparison instead of resolving every name in EqPairs.
@@ -102,8 +105,14 @@ type keySource interface {
 	key(index int, into []byte) ([]byte, bool)
 }
 
+// preparedKey is the keyTo of a series that preparedFloatSource prepared, which it compares.
+const preparedKey = -2
+
 // sameLabels reports whether l are the labels of series.
-func sameLabels(l labels.Labels, series *floatSeries, keys []byte, pairs [][2]string) bool {
+func sameLabels(l labels.Labels, series *floatSeries, keys []byte, pairs [][2]string, source preparedFloatSource) bool {
+	if series.keyTo == preparedKey {
+		return source.matches(series.index, l)
+	}
 	if series.keyTo >= 0 {
 		return string(l) == string(keys[series.keyAt:series.keyTo])
 	}
@@ -144,17 +153,15 @@ func (e *Engine) appendFloats(source floatSource, indices []int, minTimestampMs,
 	hashBytes := buffers.hashBytes[:0]
 	for _, index := range indices {
 		if preparedSource != nil && adapterHashMatches() {
-			keyAt := len(keys)
 			var name string
 			var hash uint64
 			var ok bool
-			keys, hashBytes, name, hash, ok = preparedSource.prepare(index, keys, hashBytes[:0])
+			hashBytes, name, hash, ok = preparedSource.prepare(index, hashBytes[:0])
 			if ok {
-				prepared = append(prepared, floatSeries{index: index, hash: hash, name: name, pairsAt: -1, pairsTo: -1, keyAt: int32(keyAt), keyTo: int32(len(keys))})
+				prepared = append(prepared, floatSeries{index: index, hash: hash, name: name, pairsAt: -1, pairsTo: -1, keyTo: preparedKey})
 				counts[shardFor(hash, shards)+1]++
 				continue
 			}
-			keys = keys[:keyAt]
 		}
 		at := len(pairs)
 		var name string
@@ -313,19 +320,19 @@ func (e *Engine) appendFloats(source floatSource, indices []int, minTimestampMs,
 					)
 					if nextIndex >= 0 && prep.name == nextName {
 						if entries := t.series.groups[nextGroup].entries; nextIndex < len(entries) {
-							if candidate := &entries[nextIndex]; candidate.hash == prep.hash && sameLabels(candidate.labels, &prep, keys, pairs) {
+							if candidate := &entries[nextIndex]; candidate.hash == prep.hash && sameLabels(candidate.labels, &prep, keys, pairs, preparedSource) {
 								entry, foundGroup, foundIndex = candidate, nextGroup, nextIndex
 							}
 						}
 					}
-					if candidate := candidates[k]; entry == nil && candidate.entry != nil && sameLabels(candidate.entry.labels, &prep, keys, pairs) {
+					if candidate := candidates[k]; entry == nil && candidate.entry != nil && sameLabels(candidate.entry.labels, &prep, keys, pairs, preparedSource) {
 						entry, foundGroup, foundIndex = candidate.entry, candidate.group, candidate.index
 					}
 					if entry == nil {
 						// Where the series was last found is one read; its name group and the group's table are more.
 						t.series.locs.findAll(prep.hash, func(group uint32, index int) bool {
 							if entries := t.series.groups[group].entries; index < len(entries) {
-								if candidate := &entries[index]; candidate.hash == prep.hash && sameLabels(candidate.labels, &prep, keys, pairs) {
+								if candidate := &entries[index]; candidate.hash == prep.hash && sameLabels(candidate.labels, &prep, keys, pairs, preparedSource) {
 									entry, foundGroup, foundIndex = candidate, group, index
 									return true
 								}
@@ -337,7 +344,7 @@ func (e *Engine) appendFloats(source floatSource, indices []int, minTimestampMs,
 						if groupID, ok := t.series.names[prep.name]; ok {
 							g := &t.series.groups[groupID]
 							for index, ok := g.first.get(prep.hash, g.entries); ok && index >= 0; index = g.entries[index].next {
-								if candidate := &g.entries[index]; candidate.hash == prep.hash && sameLabels(candidate.labels, &prep, keys, pairs) {
+								if candidate := &g.entries[index]; candidate.hash == prep.hash && sameLabels(candidate.labels, &prep, keys, pairs, preparedSource) {
 									entry, foundGroup, foundIndex = candidate, groupID, int(index)
 									t.series.locs.remember(prep.hash, groupID, int(index), t.series.len)
 									break
