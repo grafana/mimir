@@ -374,11 +374,16 @@ func writeShard(w *snapshotWriter, shard *shardState, tenantID string, plan snap
 		if err := w.str(tenantID); err != nil {
 			return err
 		}
+		// An append while the series are written can raise the max time with a sample of a series already written,
+		// which the replay of the records after the checkpoint must accept again.
+		shard.RLock()
+		maxTime := t.maxTime
+		shard.RUnlock()
 		if err := writeTenantSeries(w, shard, pace); err != nil {
 			return err
 		}
 		shard.RLock()
-		err := writeTenantState(w, t)
+		err := writeTenantState(w, t, maxTime)
 		shard.RUnlock()
 		if err != nil {
 			return err
@@ -438,11 +443,11 @@ func writeTenantSeries(w *snapshotWriter, shard *shardState, pace func(series in
 	}
 }
 
-// writeTenantState writes the tenant's times and metadata, after its series: appends moved them on while those were
-// written.
-func writeTenantState(w *snapshotWriter, t *tenant) error {
+// writeTenantState writes the tenant's times and metadata, after its series: appends moved its min time on while those
+// were written. maxTime is the head's max time from before its series.
+func writeTenantState(w *snapshotWriter, t *tenant, maxTime int64) error {
 	// A restarted Go head resumes from its WAL with its min time and evictions.
-	if err := errors.Join(w.i64(t.maxTime), w.i64(t.headMin), w.i64(t.truncatedTo), w.i64(t.minTime)); err != nil {
+	if err := errors.Join(w.i64(maxTime), w.i64(t.headMin), w.i64(t.truncatedTo), w.i64(t.minTime)); err != nil {
 		return err
 	}
 	total := 0
