@@ -10,6 +10,7 @@ Compute budget for this task: 300 compute hours.
 | `b597a0d724902e71cfec947d2a1c909b-67-43` | read | 24 | 82 properties pass, 10 fail: 3 test failures (below), 6 `assert.Unreachable` reached on purpose by tests now skipped, and the expected network property |
 | `f48670b5ee823d225eaed1100d7e254e-67-43` | write | 24 | in progress, with all fixes so far |
 | `49af83642ab3ca7722cfb6b03b2ee0ed-67-43` | rest | 24 | in progress |
+| `9661de0beb966fe0a526dbe53776e69d-67-43` | tools | 24 | in progress |
 
 ## Harness and tooling issues
 
