@@ -802,9 +802,13 @@ func newReadyTestUsageTracker(t *testing.T, limits map[string]*validation.Limits
 	waitUntilAllTrackersSeeAllInstancesInTheirZones(t, map[string]*UsageTracker{"a0": tracker})
 	require.NoError(t, tracker.reconcilePartitions(t.Context()))
 
-	require.EventuallyWithT(t, func(t *assert.CollectT) {
-		require.Equal(t, testPartitionsCount, tracker.partitionRing.PartitionRing().ActivePartitionsCount())
-	}, 5*time.Second, 100*time.Millisecond, "All partitions should be active now.")
+	// Activate the partitions synchronously rather than waiting for each lifecycler to do it on a later poll.
+	withRLock(&tracker.partitionsMtx, func() {
+		for _, p := range tracker.partitions {
+			require.NoError(t, p.partitionLifecycler.ChangePartitionState(t.Context(), ring.PartitionActive))
+		}
+	})
+	require.Len(t, getPartitionRing(t, pkv).ActivePartitionIDs(), testPartitionsCount, "All partitions should be active now.")
 
 	return tracker
 }
