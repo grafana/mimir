@@ -17,6 +17,9 @@ Compute budget for this task: 300 compute hours. Used through the verification r
 | `fc0b66f0beaba5cf2a7ee70ba9dab66a-67-43` | query | 12.3 | verification round: 51 pass, 3 fail: frontend/v2, scheduler (both fixed after this build), and setup properties |
 | `5c66760d6261df1f55ffa03d598442f6-67-43` | tools | 12.3 | verification round: no test failures (57 pass; the only failures were the network property and the since-removed "a unit test run fails") |
 | `8aba2c4b2242b9e544bc5b61ec128c94-67-43` | read | 12.3 | verification round: no test failures (63 pass, same two non-test failures) |
+| `29ca11a5d942c1fa591696987bdbf8a8-67-43` | write | 24 | final round, all fixes: in progress |
+| `a67664c532874c9c76d89eba1742a3ea-67-43` | rest | 24 | final round: in progress |
+| `6e892fdd80bc568e681744dd903ebeff-67-43` | query | 12 | final round: in progress |
 
 ## Harness and tooling issues
 
