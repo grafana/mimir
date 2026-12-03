@@ -396,3 +396,15 @@ Compute budget for this task: 300 compute hours. Used through the verification r
     poll every second. Not verified, found while reading the code: a partition handler whose startup
     deadline expires before its events reader is assigned starts without ever consuming the other
     zone's events, so its series counts drift; a failed handler start leaks its two Kafka clients.
+
+35. **blockbuilder: a nil-pointer panic when the context is done before creating fetchers**
+    (fixed, `pkg/blockbuilder/blockbuilder.go`). Production bug, found by
+    `TestConsumeJob_FailsWhenAClusterFetchFails` (panic in `(*ConcurrentFetchers).Start` on a nil
+    receiver, run `29ca11a5…-67-43`, `GOMAXPROCS=4`). `newFetchers` loops `for boff.Ongoing()`, so
+    with a context that is already done it makes no attempt and returns `(nil, nil)`, and
+    `consumePartitionSection` calls `Start` on the nil fetchers. On the multi-cluster merge path,
+    one cluster's failure cancels the shared context, so another cluster's goroutine that hasn't
+    created its fetchers yet crashes the whole block-builder instead of failing the job; a job
+    context cancelled just before (e.g. on shutdown) does the same on the single-cluster path.
+    New test `TestConsumePartitionSection_FailsWhenTheContextIsCancelledBeforeCreatingFetchers`
+    panics before the fix every time. `newFetchers` now returns the backoff's cause.
