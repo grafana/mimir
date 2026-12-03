@@ -230,6 +230,7 @@
 * [BUGFIX] Ingester, block-builder: Fix per-tenant TSDBs reloading blocks and m-mapping head chunks every second instead of every minute, which increased CPU usage since Mimir 3.1.0. #17555
 * [BUGFIX] Ingester: Update the utilization-based limiter's reason when it changes while limiting is already enabled, so `cortex_ingester_utilization_limited_read_requests_total` no longer counts memory-based rejections as `cpu`. #17571
 * [BUGFIX] Usage-tracker: Don't fail start-up when Kafka reports lost records while loading the snapshot or events. The usage-tracker logs a warning, loads the newest remaining snapshot record if it's recent enough, and stops waiting for events that Kafka lost. #17564
+* [BUGFIX] Usage-tracker: Keep consuming events after start-up when the events topic ends at or before the events offset of the loaded snapshot, because Kafka lost the events after it. Previously the events partition wasn't added to the reader, so the usage-tracker got no events from the other replicas until it restarted, and when the topic ended right after that offset, start-up waited for the next event. #17618
 * [BUGFIX] Querier: Return the same value for a series every time when two samples of the series have the same timestamp but different values and come from different store-gateways, or from ingesters and store-gateways. Previously, the value depended on which response arrived first. #17249
 
 ### Mixin

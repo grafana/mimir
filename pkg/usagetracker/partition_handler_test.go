@@ -799,6 +799,94 @@ func TestPartitionHandler(t *testing.T) {
 		require.NoError(t, services.StopAndAwaitTerminated(ctx, ph))
 	})
 
+	// The events topic ends at or before the snapshot's events offset when Kafka lost the events published after it,
+	// the snapshot events included. There are no events to load, but the events published after start-up must still be
+	// consumed. The end offset is faked because kfake can't drop records from the end of a log.
+	for name, fakeEndOffset := range map[string]int64{
+		"events topic is empty":                                      0,
+		"events topic ends before the snapshot's events offset":      1,
+		"events topic ends right after the snapshot's events offset": 2,
+	} {
+		t.Run("events are consumed after startup when Kafka lost the events after the snapshot: "+name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			h := newPartitionHandlerTestHelper(t)
+			h.limiter[tenantID] = 10
+
+			// Publish two series created events, at offsets 0 and 1, and a snapshot. Its events offset is 1, and its
+			// snapshot event is at offset 2.
+			ph1 := h.newHandler(t)
+			require.NoError(t, services.StartAndAwaitRunning(ctx, ph1))
+			for _, series := range []uint64{1, 2} {
+				requireTrackSeries(t, ph1, tenantID, []uint64{series}, noRejected)
+				h.expectEvents(t, expectedSeriesCreatedEvent{tenantID, []uint64{series}})
+			}
+			// The snapshot takes its events offset from the produce callbacks, which run after the events reach Kafka.
+			require.Eventually(t, func() bool { return ph1.lastPublishedEventOffset.Load() == 1 }, 5*time.Second, 10*time.Millisecond, "the second event should be recorded as published")
+			require.NoError(t, ph1.publishSnapshot(ctx))
+			h.expectEvents(t, expectedSnapshotEvent{})
+			require.NoError(t, services.StopAndAwaitTerminated(ctx, ph1))
+
+			// The first end offset lookup on the events topic, which loadEvents does before reading, says the topic ends
+			// at fakeEndOffset, as if Kafka lost the events from there on. Later lookups get the real answer.
+			var listedEndOffset atomic.Bool
+			h.cluster.ControlKey(kmsg.ListOffsets.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
+				listReq := req.(*kmsg.ListOffsetsRequest)
+				if len(listReq.Topics) != 1 || listReq.Topics[0].Topic != eventsTopic || listReq.Topics[0].Partitions[0].Timestamp != -1 {
+					return nil, nil, false
+				}
+				listedEndOffset.Store(true)
+				return listOffsetsResponse(listReq, fakeEndOffset), nil, true
+			})
+			// Until start-up is over, fetches from fakeEndOffset on get no records, as fetches from the end of a log do.
+			var started atomic.Bool
+			topicID := h.cluster.TopicInfo(eventsTopic).TopicID
+			h.cluster.ControlKey(kmsg.Fetch.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
+				if started.Load() {
+					return nil, nil, false
+				}
+				h.cluster.KeepControl()
+				resp, ok := noRecordsFetchResponse(req.(*kmsg.FetchRequest), eventsTopic, topicID, func(offset int64) bool { return offset >= fakeEndOffset })
+				return resp, nil, ok
+			})
+
+			// New partitionHandler with a long idle timeout: waiting for an event at start-up would exceed the test timeout.
+			ph := h.newHandler(t, func(cfg *Config) { cfg.IdleTimeout = time.Hour })
+			consumedEvents := make(chan string, 10)
+			ph.onConsumeEvent = func(typ string) { consumedEvents <- typ }
+			require.NoError(t, services.StartAndAwaitRunning(ctx, ph))
+			started.Store(true)
+			require.True(t, listedEndOffset.Load(), "the first end offset lookup should have been answered")
+			require.Equal(t, float64(0), testutil.ToFloat64(ph.snapshotLoadFailedAtStartup))
+			requirePerTenantSeries(t, ph, map[string]uint64{tenantID: 2})
+
+			// Another instance creates a series. ph must receive its event.
+			ph2 := h.newHandler(t, func(cfg *Config) {
+				cfg.InstanceRing.InstanceID = "usage-tracker-zone-b-1"
+				cfg.InstanceRing.InstanceZone = "zone-b"
+			})
+			require.NoError(t, services.StartAndAwaitRunning(ctx, ph2))
+			requireTrackSeries(t, ph2, tenantID, []uint64{3}, noRejected)
+			h.expectEvents(t, expectedSeriesCreatedEvent{tenantID, []uint64{3}})
+			select {
+			case typ := <-consumedEvents:
+				require.Equal(t, eventTypeSeriesCreated, typ)
+			case <-time.After(10 * time.Second):
+				t.Fatal("timeout waiting for ph to consume the series created event")
+			}
+			requirePerTenantSeries(t, ph, map[string]uint64{tenantID: 3})
+			// The snapshot's last snapshot event offset is 2, past the faked end. Snapshot events published from now on
+			// get lower offsets, so they must not be ignored.
+			require.Equal(t, fakeEndOffset-1, ph.ignoreSnapshotEventsUntil)
+
+			require.NoError(t, services.StopAndAwaitTerminated(ctx, ph2))
+			require.NoError(t, services.StopAndAwaitTerminated(ctx, ph))
+		})
+	}
+
 	t.Run("startup doesn't wait for snapshot records that were deleted by retention", func(t *testing.T) {
 		t.Parallel()
 
