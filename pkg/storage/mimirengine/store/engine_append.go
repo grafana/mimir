@@ -19,6 +19,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb"
 
 	"github.com/grafana/mimir/pkg/mimirpb"
+	"github.com/grafana/mimir/pkg/storage/mimirengine/chunks"
 	"github.com/grafana/mimir/pkg/storage/mimirengine/exemplars"
 	"github.com/grafana/mimir/pkg/storage/mimirengine/labels"
 )
@@ -176,7 +177,7 @@ func (a *engineAppender) getOrCreate(ref storage.SeriesRef, lset promlabels.Labe
 	if err := a.e.callback.PreCreation(lset); err != nil {
 		return 0, err
 	}
-	created, isNew := a.e.create(lset, hash, &a.pairs)
+	created, isNew := a.e.create(lset, hash, &a.pairs, a.minValidTime, a.e.idleEvicted(hash, a.minValidTime))
 	if isNew {
 		a.created = append(a.created, created)
 		// The callback may keep the labels: give it the engine's own copy.
@@ -202,8 +203,32 @@ func (e *Engine) exists(ref uint64) bool {
 	return ok
 }
 
-// create adds the series with lset, unless another appender just did.
-func (e *Engine) create(lset promlabels.Labels, hash uint64, scratch *[][2]string) (uint64, bool) {
+// diskOf is the chunk files of the series ref's shard.
+func (e *Engine) diskOf(ref uint64) *chunks.DiskMapper {
+	return e.store.shards[refShard(ref)].disk
+}
+
+// idleEvicted reports whether the engine evicted the series with hash for being idle with samples at or after
+// minValidTime, which Prometheus's head would still have, unlike a series an early compaction took out of it.
+func (e *Engine) idleEvicted(hash uint64, minValidTime int64) bool {
+	home, t := e.home()
+	if t == nil {
+		return false
+	}
+	home.RLock()
+	blocks := t.blocks
+	home.RUnlock()
+	for index := range blocks {
+		if block := &blocks[index]; block.idleEvicted && block.maxTime > minValidTime && block.holds(hash) {
+			return true
+		}
+	}
+	return false
+}
+
+// create adds the series with lset, unless another appender just did. A series the engine evicted for being idle
+// starts with the newest of its cold samples at or after minValidTime as its last, as Prometheus's head still has it.
+func (e *Engine) create(lset promlabels.Labels, hash uint64, scratch *[][2]string, minValidTime int64, idleEvicted bool) (uint64, bool) {
 	pairs := pairsOf(lset, scratch)
 	index := shardFor(hash, len(e.store.shards))
 	shard := e.store.shards[index]
@@ -228,6 +253,13 @@ func (e *Engine) create(lset promlabels.Labels, hash uint64, scratch *[][2]strin
 	}
 	groupID := t.series.names[lset.Get(metricNameLabel)]
 	t.byRef.set(ref, refLocation{groupID, int32(len(t.series.groups[groupID].entries) - 1)})
+	if idleEvicted && shard.cold.overlaps(minValidTime, math.MaxInt64) {
+		if meta, ok := coldView(shard.cold.blocks).newestInOrderOf(e.tenantID, entry.labels, pairs, hash, minValidTime); ok {
+			if last := lastInChunk(meta, shard.disk); last.ok {
+				entry.series.setColdLast(last)
+			}
+		}
+	}
 	return ref, true
 }
 
@@ -271,7 +303,10 @@ type lastInOrder struct {
 	h      *mimirpb.Histogram
 }
 
-func lastOf(series *Series) lastInOrder {
+// lastOf is the series' newest in-order sample, with its shard locked: its open chunks', or, without one, that of its
+// newest in-order chunk, as a series cut out of the head for a cold block has until the block is installed, or the one
+// create found in its cold chunks.
+func lastOf(series *Series, disk *chunks.DiskMapper) lastInOrder {
 	var last lastInOrder
 	if fh := series.floatHead; fh != nil {
 		last.t, last.ok = fh.lastTimestamp(), true
@@ -283,6 +318,15 @@ func lastOf(series *Series) lastInOrder {
 			last = lastInOrder{t: h.Timestamp, ok: true, isHist: true, h: h}
 		}
 	}
+	if last.ok {
+		return last
+	}
+	if meta, ok := newestInOrder(series.chunks.iter(), math.MinInt64); ok {
+		if last = lastInChunk(meta, disk); last.ok {
+			return last
+		}
+	}
+	last, _ = series.coldLastValue()
 	return last
 }
 
@@ -378,7 +422,7 @@ func (a *engineAppender) appendFloat(ref storage.SeriesRef, lset promlabels.Labe
 	var isOOO bool
 	var err error
 	check := func(series *Series) {
-		isOOO, err = appendableFloat(lastOf(series), t, v, a.headMaxt, a.minValidTime, a.oooWindow)
+		isOOO, err = appendableFloat(lastOf(series, a.e.diskOf(series.ref)), t, v, a.headMaxt, a.minValidTime, a.oooWindow)
 	}
 	id := uint64(ref)
 	stale := value.IsStaleNaN(v)
@@ -469,7 +513,7 @@ func (a *engineAppender) appendHistogram(ref storage.SeriesRef, lset promlabels.
 	}
 	var isOOO bool
 	location, _ := a.e.withSeriesAt(id, func(series *Series) {
-		isOOO, err = appendableHistogram(lastOf(series), t, h, fh, a.headMaxt, a.minValidTime, a.oooWindow)
+		isOOO, err = appendableHistogram(lastOf(series, a.e.diskOf(series.ref)), t, h, fh, a.headMaxt, a.minValidTime, a.oooWindow)
 	})
 	if isOOO && rejectOOO {
 		return 0, storage.ErrOutOfOrderSample
@@ -671,7 +715,7 @@ func (a *engineAppender) Commit() error {
 // commitSample applies one sample, reporting whether it went in order or out of order. A storage
 // failure is the only error.
 func (a *engineAppender) commitSample(series *Series, state *shardState, sample *pendingSample) (bool, bool, error) {
-	last := lastOf(series)
+	last := lastOf(series, state.disk)
 	switch sample.kind {
 	case sampleFloat:
 		// A staleness marker follows the type of the series' last sample.
@@ -692,6 +736,9 @@ func (a *engineAppender) commitSample(series *Series, state *shardState, sample 
 		case isOOO:
 			result, err := insertOutOfOrder(series, state.disk, oooSample{T: sample.t, F: sample.v})
 			return false, err == nil && !result.noop, err
+		case last.ok && sample.t == last.t:
+			// The last sample again, which a series without an open chunk would otherwise store again.
+			return false, false, nil
 		}
 		v := sample.v
 		if math.Float64bits(v) == value.QuietZeroNaN {

@@ -110,6 +110,9 @@ type seriesExtra struct {
 	countedBuckets int32
 	// How many of the out-of-order samples are histograms, which a query merges as they are when none is.
 	oooHistograms int32
+	// The newest in-order sample of the series' cold chunks that appenders still accept samples as old as, for a series
+	// created again after it left the head, until it takes one of its own: Prometheus's head still has the series.
+	coldLast *lastInOrder
 }
 
 func (s *Series) histogram() *chunks.HistogramAppender {
@@ -276,9 +279,31 @@ func (s *Series) setCountedBucketCount(buckets int) {
 	s.dropEmptyExtra()
 }
 
+func (s *Series) coldLastValue() (lastInOrder, bool) {
+	if s.extra == nil || s.extra.coldLast == nil {
+		return lastInOrder{}, false
+	}
+	return *s.extra.coldLast, true
+}
+
+func (s *Series) setColdLast(last lastInOrder) {
+	if s.extra == nil {
+		s.extra = &seriesExtra{}
+	}
+	s.extra.coldLast = &last
+}
+
+// dropColdLast forgets the cold chunks' last sample once the series has an in-order sample of its own, which is newer.
+func (s *Series) dropColdLast() {
+	if s.extra != nil && s.extra.coldLast != nil {
+		s.extra.coldLast = nil
+		s.dropEmptyExtra()
+	}
+}
+
 // dropEmptyExtra frees the extra state once a series has none of it, as a histogram series that went idle.
 func (s *Series) dropEmptyExtra() {
-	if e := s.extra; e.histogramHead == nil && e.histogramNextAt == 0 && !e.histogramEndComputed && len(e.outOfOrder) == 0 && e.countedBuckets == 0 {
+	if e := s.extra; e.histogramHead == nil && e.histogramNextAt == 0 && !e.histogramEndComputed && len(e.outOfOrder) == 0 && e.countedBuckets == 0 && e.coldLast == nil {
 		s.extra = nil
 	}
 }
