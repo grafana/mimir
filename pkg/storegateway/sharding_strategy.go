@@ -48,8 +48,8 @@ type ShardingLimits interface {
 // sharding strategy. Queriers only need ShardingLimits, because they only use the primary shard.
 type TwoStageShardingLimits interface {
 	// Limits used by queries
-	ShardingLimits 
-	
+	ShardingLimits
+
 	// Alternative limits used during shard size changes
 	StoreGatewayTenantShardSizeSecondary(userID string) int
 	StoreGatewayTenantShardSizePerZoneSecondary(userID string) int
