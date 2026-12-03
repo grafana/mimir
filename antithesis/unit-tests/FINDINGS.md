@@ -408,3 +408,14 @@ Compute budget for this task: 300 compute hours. Used through the verification r
     context cancelled just before (e.g. on shutdown) does the same on the single-cluster path.
     New test `TestConsumePartitionSection_FailsWhenTheContextIsCancelledBeforeCreatingFetchers`
     panics before the fix every time. `newFetchers` now returns the backoff's cause.
+
+36. **mimir: shutdown test's SIGINT could arrive before Mimir's signal handler listened** (fixed).
+    A shuffled `pkg/mimir` package run in `a67664c5…-67-43` (`GOMAXPROCS=1`) was killed by
+    `signal=interrupt` right after "Application stopped". `Run()` registers its signal handler
+    (`signal.Notify` inside dskit's `Handler.Loop`) in a goroutine, which `/ready` doesn't wait for;
+    `TestMimirServerShutdownWithActivityTrackerEnabled` sent SIGINT once `/ready` returned 200, so a
+    paused handler goroutine let Go's default action kill the test binary. Proven with a 3 s sleep
+    before `handler.Loop()`. The test now catches SIGINT itself and resends it until Mimir stops,
+    like `TestMimirServerShutdownWhileModuleIsStarting` already did. Not fixed (production): a
+    SIGTERM in the first moments of startup, before that goroutine registers, kills Mimir without a
+    graceful shutdown.
