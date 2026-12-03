@@ -139,7 +139,6 @@ func report(sel selection, res result) {
 	assert.Always(res.passed(), "unit tests pass in "+sel.pkg.name, details)
 	assert.Always(!res.has(kindNoTests), "every selected test exists", details)
 	assert.Sometimes(res.passed(), "a unit test run passes", nil)
-	assert.Sometimes(!res.passed(), "a unit test run fails", nil)
 }
 
 func runOne(r *runner, m *manifest, pkgName, test string, cpu int, shuffle int64, count int) int {

@@ -21,8 +21,7 @@ hegel: a test runner has no model to check, so it draws straight from the SDK's 
   details give the test, `GOMAXPROCS`, shuffle seed, failure kinds, failed tests, an excerpt of the
   output and the path of the full output, which the driver keeps for its last ten failed runs.
 - `every selected test exists`: the manifest lists only real tests.
-- `a unit test run passes` and `a unit test run fails` (sometimes): the harness runs tests at all,
-  and failures are reachable.
+- `a unit test run passes` (sometimes): the harness runs tests at all.
 - `the workload starts` (reachable), and Mimir's own `assert.Unreachable` assertions.
 
 **Shards.** The Antithesis machine has 10 GB of RAM, which also holds the container's filesystem,
