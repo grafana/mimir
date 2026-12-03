@@ -30,7 +30,16 @@ type Evaluator struct {
 
 	MemoryConsumptionTracker *limiter.MemoryConsumptionTracker
 
+	// ResponseStats is optional and is populated by the remote evaluation response writer.
+	ResponseStats *EvaluationResponseStats
+
 	cancel context.CancelCauseFunc
+}
+
+// EvaluationResponseStats counts series and samples in successfully written remote evaluation responses.
+type EvaluationResponseStats struct {
+	SeriesCount  uint64
+	SamplesCount uint64
 }
 
 func NewEvaluator(nodeRequests []NodeEvaluationRequest, params *planning.OperatorParameters, engine *Engine, originalExpression string) (*Evaluator, error) {
@@ -102,7 +111,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, observer EvaluationObserver) (
 
 // logEvaluationStats logs the stats for this evaluation and records its peak memory consumption.
 func (e *Evaluator) logEvaluationStats(logger *spanlogger.SpanLogger, rootQueryID string, err error) {
-	msg := make([]interface{}, 0, 2*(6+4+2+1)) // 3 fields for all query types, plus worst case of 4 fields for range queries, 2 fields for a failed query and 1 for the root query ID
+	msg := make([]interface{}, 0, 2*(4+4+2+1+2)) // Base fields, time range, status and error, root query ID, and response counts.
 
 	msg = append(msg,
 		"msg", "evaluation stats",
@@ -111,6 +120,13 @@ func (e *Evaluator) logEvaluationStats(logger *spanlogger.SpanLogger, rootQueryI
 	)
 
 	msg = rootqueryid.AppendLogFields(msg, rootQueryID)
+
+	if e.ResponseStats != nil {
+		msg = append(msg,
+			"response_series_count", e.ResponseStats.SeriesCount,
+			"response_samples_count", e.ResponseStats.SamplesCount,
+		)
+	}
 
 	if len(e.nodeRequests) == 1 {
 		timeRange := e.nodeRequests[0].TimeRange

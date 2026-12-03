@@ -6432,6 +6432,8 @@ func TestEvaluationStatsReportsRootQueryID(t *testing.T) {
 			require.NoError(t, res.Err)
 
 			require.Contains(t, logs.String(), `msg="evaluation stats"`)
+			require.NotContains(t, logs.String(), "response_series_count")
+			require.NotContains(t, logs.String(), "response_samples_count")
 
 			if withRootQueryID {
 				require.Contains(t, logs.String(), "root_query_id="+rootQueryID)

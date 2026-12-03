@@ -4148,6 +4148,13 @@ When looking at `msg="evaluation stats"` consider the following attributes;
 - start, end, step - the query time range and step interval
 - timeRangeType - instant vs range query
 - estimatedPeakMemoryConsumption - estimated peak heap bytes used during evaluation of this query
+- response_series_count - series metadata entries successfully written to the query-frontend during remote evaluation on a querier. Each scalar or string result counts as one series.
+- response_samples_count - float and native histogram samples successfully written to the query-frontend during remote evaluation on a querier. Each native histogram counts as one sample, regardless of its bucket count. Scalar values count as samples, and a string result counts as one sample.
+
+Sum the response counts from querier `evaluation stats` lines with the same `root_query_id` to measure the response volume across remote evaluations.
+The counts include repeated series across evaluated nodes and samples repeated across overlapping range-vector steps.
+Failed evaluations report the counts written before the failure. Evaluations that terminate without logging, such as when a querier is killed, are missing from the sum.
+These counts measure response volume, not distinct series or peak query-frontend memory usage.
 
 **Ingester or Store-Gateway Issues**
 

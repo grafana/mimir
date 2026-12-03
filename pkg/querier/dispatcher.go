@@ -178,6 +178,8 @@ func (d *Dispatcher) evaluateQuery(ctx context.Context, body []byte, resp *query
 
 	defer e.Close()
 
+	e.ResponseStats = &resp.responseStats
+
 	observer := &evaluationObserver{
 		w:                              resp,
 		nodeIndices:                    nodeToIndexMap,
@@ -217,6 +219,7 @@ type queryResponseWriter struct {
 	querierMetrics *RequestMetrics
 	serverMetrics  *server.Metrics
 	logger         *spanlogger.SpanLogger
+	responseStats  streamingpromql.EvaluationResponseStats
 
 	querierInflightRequests     prometheus.Gauge
 	serverInflightRequests      prometheus.Gauge
@@ -287,6 +290,23 @@ func (w *queryResponseWriter) Write(ctx context.Context, r querierpb.EvaluateQue
 		}
 
 		return err
+	}
+
+	switch m := r.Message.(type) {
+	case *querierpb.EvaluateQueryResponse_SeriesMetadata:
+		w.responseStats.SeriesCount += uint64(len(m.SeriesMetadata.Series))
+	case *querierpb.EvaluateQueryResponse_InstantVectorSeriesData:
+		for _, series := range m.InstantVectorSeriesData.Series {
+			w.responseStats.SamplesCount += uint64(len(series.Floats) + len(series.Histograms))
+		}
+	case *querierpb.EvaluateQueryResponse_RangeVectorStepData:
+		w.responseStats.SamplesCount += uint64(len(m.RangeVectorStepData.Floats) + len(m.RangeVectorStepData.Histograms))
+	case *querierpb.EvaluateQueryResponse_ScalarValue:
+		w.responseStats.SeriesCount++
+		w.responseStats.SamplesCount += uint64(len(m.ScalarValue.Values))
+	case *querierpb.EvaluateQueryResponse_StringValue:
+		w.responseStats.SeriesCount++
+		w.responseStats.SamplesCount++
 	}
 
 	return nil
