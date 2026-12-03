@@ -327,6 +327,9 @@ func (l Labels) AppendSortKey(dst []byte, ranks []uint32) ([]byte, bool) {
 		// Almost every name id and value length fits in one varint byte: this runs for every series a large query sorts.
 		if c, d := s[i], s[i+1]; c < 0x80 && d < 0x80 {
 			name, size, i = uint64(c), uint64(d), i+2
+		} else if e := s[i+2]; c < 0x80 && e < 0x80 {
+			// An interned value's id of up to 2^13, most of a large label's.
+			name, size, i = uint64(c), uint64(d&0x7f)|uint64(e)<<7, i+3
 		} else {
 			rest := s[i:]
 			name = takeVarintString(&rest)
@@ -335,14 +338,15 @@ func (l Labels) AppendSortKey(dst []byte, ranks []uint32) ([]byte, bool) {
 		}
 		var value string
 		if size&1 != 0 {
+			// Interned values have no zero byte.
 			value = sharedValue(uint32(name), size>>1)
 			size = 0
 		} else {
 			size >>= 1
 			value = s[i : i+int(size)]
-		}
-		if strings.IndexByte(value, 0) >= 0 {
-			return dst[:start], false
+			if strings.IndexByte(value, 0) >= 0 {
+				return dst[:start], false
+			}
 		}
 		rank := ranks[name]
 		for shift := 8 * (width - 1); shift >= 0; shift -= 8 {

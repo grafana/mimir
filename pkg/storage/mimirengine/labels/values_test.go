@@ -45,28 +45,73 @@ func TestSharedValuesRemainCanonical(t *testing.T) {
 	}
 }
 
-func TestSharedValuesAdmissionStopsAtLimit(t *testing.T) {
-	name := Intern("dictionary_limit_test")
+func TestSharedValuesAdmissionStopsForUnsharedValues(t *testing.T) {
+	checkedFrom := valueUsesCheckedFrom
+	valueUsesCheckedFrom = 64
+	t.Cleanup(func() { valueUsesCheckedFrom = checkedFrom })
+
+	// Each value is one series': the name stops taking values once it has valueUsesCheckedFrom.
+	name := Intern("dictionary_unshared_test")
 	var first Labels
-	for i := range maxValuesPerName + 2 {
-		value := fmt.Sprintf("dictionary-limit-value-%05d", i)
-		stored := FromSorted([][2]string{{"dictionary_limit_test", value}})
+	for i := range 64 + 2 {
+		value := fmt.Sprintf("dictionary-unshared-value-%05d", i)
+		stored := FromSorted([][2]string{{"dictionary_unshared_test", value}})
 		if i == 0 {
 			first = stored
 		}
-		if stored.Get("dictionary_limit_test") != value {
+		if stored.Get("dictionary_unshared_test") != value {
 			t.Fatal("value changed")
 		}
-		if stored != FromSorted([][2]string{{"dictionary_limit_test", value}}) {
-			t.Fatal("admission changed canonical encoding")
+	}
+	table := valueTableOf(name)
+	if table.count != 64 || !table.closed.Load() {
+		t.Fatalf("dictionary has %d values, closed %v", table.count, table.closed.Load())
+	}
+	for i := range 64 + 2 {
+		value := fmt.Sprintf("dictionary-unshared-value-%05d", i)
+		stored := FromSorted([][2]string{{"dictionary_unshared_test", value}})
+		var key []byte
+		key = AppendKnownPair(key, name, value)
+		if string(stored) != string(key) {
+			t.Fatalf("value %d: wire lookup key differs from stored labels", i)
+		}
+		if _, interned := knownValue(name, value); interned != (i < 64) {
+			t.Fatalf("value %d interned %v", i, interned)
 		}
 	}
-	table := valueTables.Load().tables[name]
-	if len(table.values) != maxValuesPerName {
-		t.Fatalf("dictionary has %d values", len(table.values))
-	}
-	if first.Get("dictionary_limit_test") != "dictionary-limit-value-00000" {
+	if first.Get("dictionary_unshared_test") != "dictionary-unshared-value-00000" {
 		t.Fatal("old ID changed")
+	}
+
+	// Each value is enough series': the name keeps taking values past the check.
+	name = Intern("dictionary_shared_test")
+	for i := range 3 * 64 {
+		for range 1 + minUsesPerValue {
+			FromSorted([][2]string{{"dictionary_shared_test", fmt.Sprintf("dictionary-shared-value-%05d", i)}})
+		}
+	}
+	if table := valueTableOf(name); table.count != 3*64 || table.closed.Load() {
+		t.Fatalf("dictionary has %d values, closed %v", table.count, table.closed.Load())
+	}
+}
+
+func TestSharedValuesKnownAsAdded(t *testing.T) {
+	name := Intern("dictionary_pending_test")
+	for i := range 1000 {
+		value := fmt.Sprintf("dictionary-pending-value-%05d", i)
+		stored := FromSorted([][2]string{{"dictionary_pending_test", value}})
+		if string(stored) != string(AppendKnownPair(nil, name, value)) {
+			t.Fatalf("value %d: wire lookup key differs from stored labels", i)
+		}
+		if stored.Get("dictionary_pending_test") != value {
+			t.Fatal("value changed")
+		}
+	}
+	for i := range 1000 {
+		value := fmt.Sprintf("dictionary-pending-value-%05d", i)
+		if id, ok := knownValue(name, value); !ok || sharedValue(name, uint64(id)) != value {
+			t.Fatalf("value %d not found", i)
+		}
 	}
 }
 
@@ -91,5 +136,37 @@ func TestSharedValuesConcurrentReaders(t *testing.T) {
 	close(failures)
 	for value := range failures {
 		t.Errorf("changed value %s", value)
+	}
+}
+
+// Writers adding values and folding them race with lookups: every encoding of a value must be the same.
+func TestSharedValuesConcurrentWriters(t *testing.T) {
+	const values = 5000
+	var wg sync.WaitGroup
+	var encodings sync.Map
+	failures := make(chan string, 8)
+	for worker := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range values {
+				value := fmt.Sprintf("dictionary-writers-value-%05d", (worker*values/8+i)%values)
+				pairs := [][2]string{{"dictionary_writers_test", value}}
+				stored := FromSorted(pairs)
+				if first, loaded := encodings.LoadOrStore(value, stored); loaded && first.(Labels) != stored {
+					failures <- value
+					return
+				}
+				if stored.Get("dictionary_writers_test") != value {
+					failures <- value
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(failures)
+	for value := range failures {
+		t.Errorf("value %s has different encodings", value)
 	}
 }
