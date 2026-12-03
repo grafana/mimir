@@ -1197,7 +1197,7 @@ func (f *Frontend) extractTouchedQueryComponentsForHTTPRequest(
 		if err != nil {
 			return []string{ingesterAndStoreGatewayQueryComponent}, nil
 		}
-		return f.queryComponentQueueDimensionFromTimeParams(tenantIDs, start, end, now), nil
+		return f.queryComponentQueueDimensionFromTimeParams(tenantIDs, start, end, now, useStrongConsistentReadQueue), nil
 	default:
 		// no query time params to parse; cannot infer query component
 		level.Debug(f.log).Log("msg", "unsupported request type for additional queue dimensions", "query", httpRequest.URL)
