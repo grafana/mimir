@@ -9,8 +9,10 @@ thread pausing, CPU modulation and clock skips. Every failure was root-caused, m
 deterministic local reproduction (an injected delay, clock offset or test order), and fixed in a
 separate commit on this branch, except where noted.
 
-Production bugs fixed (5):
+Production bugs fixed (6):
 - **store-gateway** (1): a ring change right after start could be missed until the next periodic sync.
+- **compactor scheduler** (41): right after start, it rejected workers' plan and job updates as
+  Unavailable while already reporting itself Running.
 - **alertmanager** (18): stopping leaked the gRPC connections to peer alertmanagers.
 - **usagetrackerclient** (21): the async batcher could drop its size-triggered flush.
 - **mimir** (26): a shutdown signal during startup made `Run()` exit non-zero without waiting for
@@ -46,7 +48,7 @@ tracer providers, goroutines), and resource use beyond small machines (memory, d
 | `29ca11a5d942c1fa591696987bdbf8a8-67-43` | write | 24.3 | final round: blockbuilder (production crash), compactor cleaner, distributor rate limiter, mimirpb ref leaks (all fixed after this build) |
 | `a67664c532874c9c76d89eba1742a3ea-67-43` | rest | 24.3 | final round: mimir runtime config and SIGINT tests (both fixed after this build) |
 | `6e892fdd80bc568e681744dd903ebeff-67-43` | query | 12.3 | final round: no test failures (52 pass) |
-| `520076283a94f1218571b1a4ce083c6a-67-43` | write | 12 | confirmation of the last fixes: in progress |
+| `520076283a94f1218571b1a4ce083c6a-67-43` | write | 12 | confirmation round: blockbuilder, compactor cleaner and distributor rate limiter didn't recur; 3 new failures: compactor scheduler, ingester compartments, mimirpb pool (fixed after this build, verified locally; no budget left for another run) |
 
 ## Harness and tooling issues
 
@@ -478,3 +480,28 @@ tracer providers, goroutines), and resource use beyond small machines (memory, d
     mapping one page right after `FreeBuffer`: the identical assertion fails. The test now checks
     the fault with a codec that keeps freed pages mapped with `PROT_NONE` (as production's 2 m
     default does) and the metrics with a codec of its own, which also makes it pass `-count>1`.
+
+41. **compactor scheduler: rejected requests between reporting Running and calling `run()`**
+    (fixed, `pkg/compactor/scheduler/scheduler.go`). Production bug, found by
+    `TestScheduler_JobLifecycleMetrics` (`compactor scheduler is not currently running`, shuffled
+    package run in `52007628…-67-43`, `GOMAXPROCS=2`). The scheduler set its `running` flag in
+    `run()`, but dskit marks the service Running, which releases `StartAndAwaitRunning`, before it
+    calls `run()`. In between, the guarded handlers (`PlannedJobs`, `UpdatePlanJob`,
+    `UpdateCompactionJob`, ...) returned Unavailable; `LeaseJob` has no guard, which is why the
+    test's lease succeeded and its plan update failed. Same pattern as finding 1. Proven with a
+    200 ms sleep at the top of `run()`: the test fails every time, and passes with the fix and the
+    sleep. The flag is now set at the end of `start()`; dskit still calls `stop()`, which clears it,
+    if the context is cancelled before Running. Workers retry Unavailable, so the impact was
+    spurious errors and retries at startup.
+
+42. **ingester: startup replay tests gave replay one second from the Fetch request** (fixed).
+    `TestIngester_Compartments_ShouldConsumeReadCompartmentTopicAtStartup` (`52007628…-67-43`,
+    `GOMAXPROCS=2`): `Condition never satisfied`. After seeing a Fetch request on each fake Kafka
+    cluster, the test gave `compactionsTriggered > 0` one second, which also had to cover the
+    response, decoding, creating the tenant's TSDB (slow under `-race`) and a 100 ms compaction
+    tick; in the failing timeline the TSDB was still being opened 0.8 s after the Fetch. Proven
+    with a 1.5 s sleep in `createTSDB`, which reproduces the exact failure. The tests now wait for
+    the replayed series to reach the head before the 1 s checks. The non-compartment twin,
+    `TestIngester_ShouldReplayPartitionAtStartupAndThenJoinTheRings`, failed the same way under
+    that sleep and got the same fix. The failure excerpt had no line number because testify's
+    `Error Trace:` line wasn't kept; the driver now keeps it.
