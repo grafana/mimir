@@ -26,7 +26,7 @@ hegel: a test runner has no model to check, so it draws straight from the SDK's 
 - `the workload starts` (reachable), and Mimir's own `assert.Unreachable` assertions.
 
 **Shards.** The Antithesis machine has 10 GB of RAM, which also holds the container's filesystem,
-so the binaries can't all go in one image. `shards.txt` splits the packages into shards; each has
+so the binaries can't all go in one image. `shards.txt` splits the packages into five shards of at most about 0.7 GB; each has
 its own image, `mimir-unit-tests:<shard>`, and config directory, `config/<shard>`. Binaries are
 stored zstd-compressed, and the driver decompresses only the ones it is running.
 
