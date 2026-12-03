@@ -38,7 +38,7 @@ func (e mimirengineEngine) Ingest(ctx *ingestContext, timeseries []mimirpb.Preal
 	if len(floats) > 0 {
 		sink := newMimirEngineFloatSink(ctx, func(index int) []mimirpb.LabelAdapter { return timeseries[index].Labels })
 		defer sink.close()
-		leftover, ingested, err := e.AppendFloats(timeseries, floats, minTime, maxTime, ctx.startAppend.UnixMilli(), ctx.isOTLP, sink)
+		leftover, ingested, err := e.AppendFloats(timeseries, floats, remaining, minTime, maxTime, ctx.startAppend.UnixMilli(), ctx.isOTLP, sink)
 		ctx.stats.succeededSamplesCount += ingested
 		if err != nil {
 			return err

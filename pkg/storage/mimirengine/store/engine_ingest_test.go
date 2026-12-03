@@ -115,7 +115,7 @@ func TestEngineAppendFloatsMatchesAppender(t *testing.T) {
 	for n := range indices {
 		indices[n] = n
 	}
-	leftover, ingested, err := viaFloats.AppendFloats(request, indices, 0, 50_000_000, 123, true, floatsSink)
+	leftover, ingested, err := viaFloats.AppendFloats(request, indices, nil, 0, 50_000_000, 123, true, floatsSink)
 	require.NoError(t, err)
 	require.Equal(t, indices[30:], leftover, "the series the engine doesn't have are left over")
 	require.Greater(t, ingested, 0)
@@ -252,7 +252,7 @@ func BenchmarkEngineIngestBatch(b *testing.B) {
 							}
 						default:
 							sink := &countingFloatSink{}
-							leftover, _, err := engine.AppendFloats(batch, indices, 0, math.MaxInt64, 0, false, sink)
+							leftover, _, err := engine.AppendFloats(batch, indices, nil, 0, math.MaxInt64, 0, false, sink)
 							if err != nil || len(leftover) > 0 || sink.errors > 0 {
 								b.Error(err, len(leftover), sink.errors)
 								return
@@ -484,7 +484,7 @@ func TestEngineActiveSeries(t *testing.T) {
 		request[n] = mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{Labels: adapters, Samples: []mimirpb.Sample{{TimestampMs: 20_000, Value: 2}}}}
 		indices[n] = n
 	}
-	leftover, _, err := engine.AppendFloats(request, indices, 0, math.MaxInt64, 100, true, &recordingFloatSink{})
+	leftover, _, err := engine.AppendFloats(request, indices, nil, 0, math.MaxInt64, 100, true, &recordingFloatSink{})
 	require.NoError(t, err)
 	require.Empty(t, leftover)
 	engine.MarkIngested([]IngestedSeries{{Ref: refs[6], HistogramBuckets: 7}, {Ref: refs[7], HistogramBuckets: -1}}, 200, false)
@@ -736,7 +736,7 @@ func BenchmarkEngineIngestScattered(b *testing.B) {
 				batch[n].Samples[0] = mimirpb.Sample{TimestampMs: ts, Value: float64(i)}
 			}
 			sink := &countingFloatSink{}
-			if _, _, err := engine.AppendFloats(batch, indices, 0, math.MaxInt64, 0, false, sink); err != nil {
+			if _, _, err := engine.AppendFloats(batch, indices, nil, 0, math.MaxInt64, 0, false, sink); err != nil {
 				b.Error(err)
 				return
 			}

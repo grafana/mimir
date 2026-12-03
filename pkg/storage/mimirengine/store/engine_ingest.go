@@ -64,8 +64,10 @@ type floatIngested struct {
 // yet, and series with a staleness marker, whose type follows the series' last sample. Samples are appended and
 // visible when it returns, and the series that got samples are marked ingested at ingestedAtMs. It takes each store shard's lock once, where an appender takes it for every sample
 // twice. Series need floats and no histograms or exemplars, and the head needs to have its first sample.
-func (e *Engine) AppendFloats(timeseries []mimirpb.PreallocTimeseries, indices []int, minTimestampMs, maxTimestampMs, ingestedAtMs int64, otlp bool, sink FloatSink) (leftover []int, ingested int, err error) {
-	return e.appendFloats(adapterSource(timeseries), indices, minTimestampMs, maxTimestampMs, ingestedAtMs, otlp, sink)
+// A request may have a series in more than one entry, which are appended in order: deferred are the indices of the
+// series the caller appends another way, and an entry after a deferred or leftover one of its series is a leftover too.
+func (e *Engine) AppendFloats(timeseries []mimirpb.PreallocTimeseries, indices, deferred []int, minTimestampMs, maxTimestampMs, ingestedAtMs int64, otlp bool, sink FloatSink) (leftover []int, ingested int, err error) {
+	return e.appendFloats(adapterSource(timeseries), indices, deferred, minTimestampMs, maxTimestampMs, ingestedAtMs, otlp, sink)
 }
 
 // floatSource is the series appendFloats ingests, by their index.
@@ -119,7 +121,7 @@ func sameLabels(l labels.Labels, series *floatSeries, keys []byte, pairs [][2]st
 	return l.EqPairs(pairs[series.pairsAt:series.pairsTo])
 }
 
-func (e *Engine) appendFloats(source floatSource, indices []int, minTimestampMs, maxTimestampMs, ingestedAtMs int64, otlp bool, sink FloatSink) (leftover []int, ingested int, err error) {
+func (e *Engine) appendFloats(source floatSource, indices, deferred []int, minTimestampMs, maxTimestampMs, ingestedAtMs int64, otlp bool, sink FloatSink) (leftover []int, ingested int, err error) {
 	minTime, maxTime, minValid := e.headTimes()
 	if minTime == math.MaxInt64 {
 		return indices, 0, nil
@@ -151,6 +153,24 @@ func (e *Engine) appendFloats(source floatSource, indices []int, minTimestampMs,
 	keyed, _ := source.(keySource)
 	preparedSource, _ := source.(preparedFloatSource)
 	hashBytes := buffers.hashBytes[:0]
+	// The first entry of each series that isn't appended here, by the series' hash: its later entries aren't either. A
+	// shard's entries are appended in the order of the request, and a series' entries are all in one shard.
+	var after map[uint64]int
+	for _, index := range deferred {
+		if after == nil {
+			after = make(map[uint64]int, len(deferred))
+		}
+		buffers.labelPairs, _ = source.pairs(index, buffers.labelPairs[:0])
+		var hash uint64
+		if adapterHashMatches() {
+			hash = labels.HashPairs(buffers.labelPairs)
+		} else {
+			hash = pairsLabels(&builder, buffers.labelPairs).Hash()
+		}
+		if at, ok := after[hash]; !ok || index < at {
+			after[hash] = index
+		}
+	}
 	for _, index := range indices {
 		if preparedSource != nil && adapterHashMatches() {
 			var name string
@@ -364,6 +384,10 @@ func (e *Engine) appendFloats(source floatSource, indices []int, minTimestampMs,
 						}
 						layout[chunkAt+k] = location
 					}
+					if at, ok := after[prep.hash]; ok && at < prep.index {
+						leftover = append(leftover, prep.index)
+						continue
+					}
 					if entry == nil || entry.series.ref == 0 || hasStaleMarker(seriesSamples) {
 						switch {
 						case entry == nil:
@@ -372,6 +396,11 @@ func (e *Engine) appendFloats(source floatSource, indices []int, minTimestampMs,
 							e.leftovers[1].Add(1)
 						default:
 							e.leftovers[2].Add(1)
+							// A series' later entries are unknown or without a reference too, but may have no marker.
+							if after == nil {
+								after = make(map[uint64]int)
+							}
+							after[prep.hash] = prep.index
 						}
 						leftover = append(leftover, prep.index)
 						continue
