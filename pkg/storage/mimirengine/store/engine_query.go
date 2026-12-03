@@ -865,19 +865,34 @@ func (q *engineQuerier) Select(_ context.Context, _ bool, hints *storage.SelectH
 // chunks. A series both in memory and in a cold block is in them once: sorted, its copies are next to each other.
 func (e *Engine) selectLabels(start, end int64, compiled []compiledMatcher) []rawSeries {
 	selected := takeSelection()
-	e.perShard(func(_ int, t *tenant, _ *chunks.DiskMapper, cold *coldState) {
+	kept := e.store.retained.Load()
+	e.perShard(func(shard int, t *tenant, _ *chunks.DiskMapper, cold *coldState) {
 		t.series.matching(compiled, func(entry *seriesEntry) bool {
 			if entry.series.hasChunkIn(start, end) {
 				selected = append(selected, rawSeries{stored: entry.labels})
 			}
 			return true
 		})
-		cold.matching(e.tenantID, compiled, start, end, func(series *coldSeries) {
-			selected = append(selected, rawSeries{stored: series.labels()})
+		coldView(cold.blocks).matchingIndexed(e.tenantID, compiled, start, end, func(table *coldTenantIndex, index int, series *coldSeries) {
+			// A cold block keeps the chunks retention dropped until it is written again, as the sample queries skip.
+			if kept == retainedEverything || retainedIn(series, kept, shard, series.block.labelsHash(table, index), start, end) {
+				selected = append(selected, rawSeries{stored: series.labels()})
+			}
 		})
 	})
 	sortByLabels(selected)
 	return slices.CompactFunc(selected, func(x, y rawSeries) bool { return x.stored == y.stored })
+}
+
+// retainedIn reports whether the cold series has a chunk in [start, end] that retention keeps.
+func retainedIn(series *coldSeries, kept *retained, shard int, hash uint64, start, end int64) bool {
+	it := series.chunkIter()
+	for chunk, more := it.next(); more; chunk, more = it.next() {
+		if chunk.MinTime <= end && chunk.MaxTime >= start && kept.keepsSeries(chunk, shard, hash) {
+			return true
+		}
+	}
+	return false
 }
 
 func (q *engineQuerier) SearchLabelNames(ctx context.Context, hints *storage.SearchHints, matchers ...*promlabels.Matcher) storage.SearchResultSet {

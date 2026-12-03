@@ -1290,21 +1290,11 @@ func newColdState(directory string) (*coldState, error) {
 	return &coldState{directory: directory}, nil
 }
 
-// matching calls visit for the tenant's cold series that match matchers with data in
-// [start, end], block by block.
-func (c *coldState) matching(tenant string, matchers []compiledMatcher, start, end int64, visit func(*coldSeries)) {
-	coldView(c.blocks).matching(tenant, matchers, start, end, visit)
-}
-
 // coldView is a shard's cold blocks as of a moment, which a read of a snapshot reads without the shard's lock.
 type coldView []*coldBlock
 
-// matching is coldState.matching over the blocks.
-func (blocks coldView) matching(tenant string, matchers []compiledMatcher, start, end int64, visit func(*coldSeries)) {
-	blocks.matchingIndexed(tenant, matchers, start, end, func(_ *coldTenantIndex, _ int, series *coldSeries) { visit(series) })
-}
-
-// matchingIndexed is matching, with each series' tenant table and index in its block.
+// matchingIndexed calls visit for the tenant's cold series that match matchers with data in [start, end], block by
+// block, with each series' tenant table and index in its block.
 func (blocks coldView) matchingIndexed(tenant string, matchers []compiledMatcher, start, end int64, visit func(*coldTenantIndex, int, *coldSeries)) {
 	nameHash, byName := metricNameHash(matchers)
 	// One for every series, as visit gets its address and so it lives on the heap: made at the first candidate, as most
