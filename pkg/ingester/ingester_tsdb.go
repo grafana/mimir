@@ -415,9 +415,14 @@ func (i *Ingester) closeAllTSDB() {
 
 // openExistingTSDB walks the user tsdb dir, and opens a tsdb for each user. This may start a WAL replay, so we limit the number of
 // concurrently opening TSDB.
-func (i *Ingester) openExistingTSDB(ctx context.Context) error {
+func (i *Ingester) openExistingTSDB(ctx context.Context) (err error) {
 	level.Info(i.logger).Log("msg", "opening existing TSDBs")
 	startTime := time.Now()
+	defer func() {
+		if err != nil {
+			i.abandonUnreplayedMimirEngines()
+		}
+	}()
 
 	queue := make(chan string)
 	group, groupCtx := errgroup.WithContext(ctx)
@@ -425,7 +430,8 @@ func (i *Ingester) openExistingTSDB(ctx context.Context) error {
 	// Startup records recovered offsets under the same lock used to register each tenant.
 	var unclean []string
 	var checkpoints [][]byte
-	userIDs, err := i.findUserIDsWithTSDBOnFilesystem()
+	var userIDs []string
+	userIDs, err = i.findUserIDsWithTSDBOnFilesystem()
 	if err != nil {
 		level.Error(i.logger).Log("msg", "error while finding existing TSDBs", "err", err)
 		return err
@@ -502,6 +508,25 @@ func (i *Ingester) openExistingTSDB(ctx context.Context) error {
 	i.metrics.openExistingTSDB.Add(time.Since(startTime).Seconds())
 	level.Info(i.logger).Log("msg", "successfully opened existing TSDBs")
 	return nil
+}
+
+// abandonUnreplayedMimirEngines closes the MimirEngine tenants restored from a checkpoint or opened without a snapshot,
+// which miss records until the Kafka offsets are rewound or reset for them, without the shutdown snapshot that would
+// pass for a whole head: the next start finds them as this one did.
+func (i *Ingester) abandonUnreplayedMimirEngines() {
+	i.tsdbsMtx.Lock()
+	defer i.tsdbsMtx.Unlock()
+	for userID, db := range i.tsdbs {
+		engine, ok := db.engine().(mimirengineEngine)
+		if !ok || (engine.Restored() && engine.RestoredCheckpoint() == nil) {
+			continue
+		}
+		if err := engine.Abandon(); err != nil {
+			level.Warn(i.logger).Log("msg", "unable to close TSDB", "err", err, "user", userID)
+		}
+		delete(i.tsdbs, userID)
+		i.metrics.memUsers.Dec()
+	}
 }
 
 func getOpenTSDBsConcurrencyConfig(tsdbConfig mimir_tsdb.TSDBConfig, userCount int) (tsdbOpenConcurrency, tsdbWALReplayConcurrency int) {
