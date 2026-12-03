@@ -29,6 +29,10 @@ type haDedupeStrategy interface {
 // per-replica minimum.
 func (d *Distributor) prePushHaDedupeMiddleware(next PushFunc) PushFunc {
 	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		req, err := pushReq.WriteRequest()
 		if err != nil {
 			return err

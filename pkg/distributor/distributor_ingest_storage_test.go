@@ -1767,3 +1767,51 @@ func readAllMetricNamesByPartitionFromKafka(t testing.TB, kafkaAddresses []strin
 
 	return actualSeriesByPartition
 }
+
+func TestDistributor_SendWriteRequestToPartitions_ContextCanceledBeforeProduce(t *testing.T) {
+	cluster, _ := testkafka.CreateCluster(t, 1, kafkaTopic)
+	ds, _, _, _ := prepare(t, prepConfig{
+		numDistributors:         1,
+		ingestStorageEnabled:    true,
+		ingestStoragePartitions: 1,
+		ingestStorageKafka:      cluster,
+		limits:                  prepareDefaultLimits(),
+	})
+	d := ds[0]
+
+	produceCalls := atomic.NewInt32(0)
+	cluster.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
+		produceCalls.Inc()
+		return nil, nil, false
+	})
+
+	req := mockWriteRequest([]mimirpb.LabelAdapter{{Name: "__name__", Value: "cancel_before_produce"}}, 1, time.Now().UnixMilli())
+	subring, err := d.ingesterPartitionRings.PartitionRing(0).ShuffleShard("user", 1)
+	require.NoError(t, err)
+	tenantRing := ring.NewActivePartitionBatchRing(subring)
+	keys, initialMetadataIndex := getSeriesAndMetadataTokens("user", req)
+
+	for name, failAfter := range map[string]int64{
+		"canceled before Serialize": 1, // allow GetKeysByPartition (i==0), fail before Serialize
+		"canceled before Produce":   2, // allow GetKeysByPartition and before-Serialize check, fail before Produce
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := newErrAfterNCallsContext(user.InjectOrgID(context.Background(), "user"), failAfter, context.Canceled, true)
+			cleanedUp := false
+			err := d.sendWriteRequestToPartitions(
+				ctx,
+				"user",
+				tenantRing,
+				req,
+				keys,
+				initialMetadataIndex,
+				func() context.Context { return context.Background() },
+				func() {},
+				func() { cleanedUp = true },
+			)
+			require.ErrorIs(t, err, context.Canceled)
+			require.True(t, cleanedUp)
+			require.Zero(t, produceCalls.Load())
+		})
+	}
+}

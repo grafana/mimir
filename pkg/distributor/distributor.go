@@ -104,6 +104,10 @@ const (
 	ingestionRateLimitCleanupInterval = time.Hour
 	// duration after which ingestion rate limiters are considered stale.
 	ingestionRateLimitStalenessDuration = 24 * time.Hour
+
+	// prePushContextCheckInterval is how often per-timeseries loops in pre-push
+	// middlewares check ctx.Err(). Must be a power of two so modulo is a bitmask.
+	prePushContextCheckInterval = 1024
 )
 
 type usageTrackerGenericClient interface {
@@ -248,12 +252,22 @@ type Distributor struct {
 	reactiveLimiter reactivelimiter.ReactiveLimiter
 
 	// For testing functionality that relies on timing without having to sleep in unit tests.
-	sleep func(time.Duration)
+	sleep func(context.Context, time.Duration)
 	now   func() time.Time
 }
 
-func defaultSleep(d time.Duration) { time.Sleep(d) }
-func defaultNow() time.Time        { return time.Now() }
+func defaultSleep(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+func defaultNow() time.Time { return time.Now() }
 
 // OTelResourceAttributePromotionConfig contains methods for configuring OTel resource attribute promotion.
 type OTelResourceAttributePromotionConfig interface {
@@ -1244,6 +1258,10 @@ func (d *Distributor) wrapPushWithMiddlewares(next PushFunc) PushFunc {
 
 func (d *Distributor) prePushRelabelMiddleware(next PushFunc) PushFunc {
 	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		req, err := pushReq.WriteRequest()
 		if err != nil {
 			return err
@@ -1264,6 +1282,12 @@ func (d *Distributor) prePushRelabelMiddleware(next PushFunc) PushFunc {
 		var removeTsIndexes []int
 		lb := labels.NewBuilder(labels.EmptyLabels())
 		for tsIdx := 0; tsIdx < len(req.Timeseries); tsIdx++ {
+			if tsIdx&(prePushContextCheckInterval-1) == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+
 			ts := req.Timeseries[tsIdx]
 
 			if len(relabelConfigs) > 0 {
@@ -1303,6 +1327,10 @@ func (d *Distributor) prePushRelabelMiddleware(next PushFunc) PushFunc {
 // filtering empty values. This is a protection mechanism for ingesters.
 func (d *Distributor) prePushSortAndFilterMiddleware(next PushFunc) PushFunc {
 	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		req, err := pushReq.WriteRequest()
 		if err != nil {
 			return err
@@ -1310,6 +1338,12 @@ func (d *Distributor) prePushSortAndFilterMiddleware(next PushFunc) PushFunc {
 
 		var removeTsIndexes []int
 		for tsIdx := 0; tsIdx < len(req.Timeseries); tsIdx++ {
+			if tsIdx&(prePushContextCheckInterval-1) == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+
 			ts := req.Timeseries[tsIdx]
 
 			// Prometheus strips empty values before storing; drop them now, before sharding to ingesters.
@@ -1428,6 +1462,10 @@ func reusePrePushMergeSeen(seen map[prePushMergeSeenKey]prePushMergeSeenEntry) {
 // middleware is a no-op.
 func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		req, err := pushReq.WriteRequest()
 		if err != nil {
 			return err
@@ -1468,6 +1506,15 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 		kept := 0
 
 		for tsIdx := 0; tsIdx < len(req.Timeseries); tsIdx++ {
+			if tsIdx&(prePushContextCheckInterval-1) == 0 {
+				if err := ctx.Err(); err != nil {
+					// Clear the dead gap [kept:tsIdx] so Cleanup's ReuseSlice does not
+					// double-pool timeseries that were already reused or compacted into [:kept].
+					clear(req.Timeseries[kept:tsIdx])
+					return err
+				}
+			}
+
 			ts := req.Timeseries[tsIdx]
 			key := prePushMergeSeenKey{
 				labelsHash:       mimirpb.NonStableHash(ts.Labels),
@@ -1542,6 +1589,10 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 
 func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		req, err := pushReq.WriteRequest()
 		if err != nil {
 			return err
@@ -1619,6 +1670,12 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 		var valueTooLongSummaries labelValueTooLongSummaries
 
 		for tsIdx, ts := range req.Timeseries {
+			if tsIdx&(prePushContextCheckInterval-1) == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+
 			totalSamples += len(ts.Samples)
 			totalExemplars += len(ts.Exemplars)
 			if len(ts.Labels) == 0 {
@@ -1724,6 +1781,10 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 
 		if validatedSamples == 0 && validatedMetadata == 0 {
 			return firstValidationError(seriesRes.Error(), firstMetadataErr)
+		}
+
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
 		totalN := validatedSamples + validatedExemplars + validatedMetadata
@@ -1833,6 +1894,10 @@ func (d *Distributor) logLabelValueTooLongSummaries(userID string, valueTooLongS
 // prePushMaxSeriesLimitMiddleware enforces the per-tenant max series limit when the usage-tracker service is enabled.
 func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		// If the usage-tracker client hasn't been created it means usage-tracker is disabled
 		// for this instance.
 		if d.usageTrackerClient == nil {
@@ -1865,8 +1930,18 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 		)
 
 		for idx, series := range req.Timeseries {
+			if idx&(prePushContextCheckInterval-1) == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+
 			mimirpb.FromLabelAdaptersOverwriteLabels(&builder, series.Labels, &nonCopiedLabels)
 			seriesHashes[idx] = labels.StableHash(nonCopiedLabels)
+		}
+
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
 		// Track the series and check if anyone should be rejected because over the limit.
@@ -2027,6 +2102,10 @@ func filterOutRejectedSeries(req *mimirpb.WriteRequest, seriesHashes []uint64, r
 // including data that later gets modified or dropped.
 func (d *Distributor) metricsMiddleware(next PushFunc) PushFunc {
 	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		req, err := pushReq.WriteRequest()
 		if err != nil {
 			return err
@@ -2072,6 +2151,9 @@ func (d *Distributor) outerMaybeDelayMiddleware(next PushFunc) PushFunc {
 		start := d.now()
 		// Execute the whole middleware chain.
 		err := next(ctx, pushReq)
+		if ctx.Err() != nil {
+			return err
+		}
 
 		userID, userErr := tenant.TenantID(ctx) // Log tenant ID if available.
 		if userErr == nil {
@@ -2081,7 +2163,7 @@ func (d *Distributor) outerMaybeDelayMiddleware(next PushFunc) PushFunc {
 				if delay = delay - d.now().Sub(start); delay > 0 {
 					// Delay is configured but request is taking less than the delay
 					pushReq.artificialDelay = util.DurationWithJitter(delay, 0.10)
-					d.sleep(pushReq.artificialDelay)
+					d.sleep(ctx, pushReq.artificialDelay)
 				} else {
 					// Delay is configured but request is already taking longer than the delay
 					pushReq.artificialDelay = 0
@@ -2290,6 +2372,10 @@ func (d *Distributor) decreaseInflightPushRequestCounters(rs *requestState) {
 // limitsMiddleware checks for instance limits and rejects request if this instance cannot process it at the moment.
 func (d *Distributor) limitsMiddleware(next PushFunc) PushFunc {
 	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) (retErr error) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		ctx, rs, err := d.startPushRequest(ctx, pushReq.contentLength)
 		if err != nil {
 			return middleware.DoNotLogError{Err: err}
@@ -2329,6 +2415,10 @@ func (d *Distributor) limitsMiddleware(next PushFunc) PushFunc {
 
 		req, err := pushReq.WriteRequest()
 		if err != nil {
+			return err
+		}
+
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 
@@ -2382,6 +2472,10 @@ func (d *Distributor) push(ctx context.Context, pushReq *Request) error {
 			pushReq.CleanUp()
 		}
 	}()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	req, err := pushReq.WriteRequest()
 	if err != nil {
@@ -2609,13 +2703,20 @@ func (d *Distributor) sendWriteRequestToPartitions(ctx context.Context, tenantID
 		})
 	}
 
+	if err := ctx.Err(); err != nil {
+		return errors.Wrap(err, "send data to partitions")
+	}
+
 	// Write all partitions in a single ProduceSync call.
-	writeCtx := remoteRequestContext()
 	write, err := d.ingestStorageWriter.Serialize(d.cfg.IngestStorageConfig.KafkaConfig.Topic, tenantID, partitionRequests)
 	if err == nil {
 		if releaseRequest != nil {
 			releaseRequest()
 		}
+		if err = ctx.Err(); err != nil {
+			return errors.Wrap(err, "send data to partitions")
+		}
+		writeCtx := remoteRequestContext()
 		err = d.ingestStorageWriter.Produce(writeCtx, write)
 	}
 	err = wrapPartitionsPushError(err)
@@ -2633,11 +2734,6 @@ func (d *Distributor) sendWriteRequestToCompartments(ctx context.Context, tenant
 	defer cleanup()
 
 	cts, initialMetadataIndex := getCompartmentTokensForWriteRequest(d.compartmentRouter, tenantID, req)
-
-	// errgroup.WithContext cancels writeCtx as soon as any compartment returns a hard error, so the
-	// remaining compartments stop waiting on their in-flight ProduceSync instead of blocking until the
-	// remote timeout.
-	g, writeCtx := errgroup.WithContext(remoteRequestContext())
 
 	// Every compartment reads the decoded request, so serialize all of them before releasing it.
 	writes := make([]ingest.SerializedWrite, 0, len(cts))
@@ -2658,6 +2754,10 @@ func (d *Distributor) sendWriteRequestToCompartments(ctx context.Context, tenant
 			})
 		}
 
+		if err := ctx.Err(); err != nil {
+			return errors.Wrap(err, "send data to partitions")
+		}
+
 		write, err := d.ingestStorageWriter.Serialize(ct.topic, tenantID, partitionRequests)
 		if err != nil {
 			return errors.Wrap(wrapPartitionsPushError(err), "send data to partitions")
@@ -2665,6 +2765,15 @@ func (d *Distributor) sendWriteRequestToCompartments(ctx context.Context, tenant
 		writes = append(writes, write)
 	}
 	releaseRequest()
+
+	if err := ctx.Err(); err != nil {
+		return errors.Wrap(err, "send data to partitions")
+	}
+
+	// errgroup.WithContext cancels writeCtx as soon as any compartment returns a hard error, so the
+	// remaining compartments stop waiting on their in-flight ProduceSync instead of blocking until the
+	// remote timeout.
+	g, writeCtx := errgroup.WithContext(remoteRequestContext())
 
 	var (
 		softErrsMu sync.Mutex

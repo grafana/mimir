@@ -126,9 +126,11 @@ func OTLPHandler(
 			var req mimirpb.PreallocWriteRequest
 			uncompressedSize, err := parser(ctx, r, maxRecvMsgSize, rb, &req, logger)
 			if err != nil {
-				// Check for httpgrpc error, default to client error if parsing failed
-				if _, ok := httpgrpc.HTTPResponseFromError(err); !ok {
-					err = httpgrpc.Error(http.StatusBadRequest, err.Error())
+				if !isContextErr(err) {
+					// Check for httpgrpc error, default to client error if parsing failed
+					if _, ok := httpgrpc.HTTPResponseFromError(err); !ok {
+						err = httpgrpc.Error(http.StatusBadRequest, err.Error())
+					}
 				}
 
 				rb.CleanUp()
@@ -148,11 +150,18 @@ func OTLPHandler(
 			req.nameValidationSchemeOverride = schemeOverride
 		}
 
-		pushErr := push(ctx, req)
+		pushErr := ctx.Err()
+		if pushErr == nil {
+			pushErr = push(ctx, req)
+		}
 		if pushErr == nil {
 			if otlpErr := otlpConverter.Err(); otlpErr != nil {
-				// Push was successful, but OTLP converter left out some samples. We let the client know about it by replying with 4xx (and an insight log).
-				pushErr = httpgrpc.Error(http.StatusBadRequest, otlpErr.Error())
+				if isContextErr(otlpErr) {
+					pushErr = otlpErr
+				} else {
+					// Push was successful, but OTLP converter left out some samples. We let the client know about it by replying with 4xx (and an insight log).
+					pushErr = httpgrpc.Error(http.StatusBadRequest, otlpErr.Error())
+				}
 			} else {
 				// Respond as per spec:
 				// https://opentelemetry.io/docs/specs/otlp/#otlphttp-response.
@@ -383,6 +392,10 @@ func newOTLPParser(
 		spanLogger.SetTag("content_type", contentType)
 		spanLogger.SetTag("content_encoding", contentEncoding)
 		spanLogger.SetTag("content_length", r.ContentLength)
+
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 
 		otlpReq, uncompressedBodySize, err := decoderFunc(r.Body)
 		if err != nil {
@@ -737,6 +750,10 @@ func otelMetricsToSeriesAndMetadata(
 	converter.appender.EnableCreatedTimestampZeroIngestion = opts.enableCTZeroIngestion
 	mimirTS, metadata := converter.ToSeriesAndMetadata(ctx, md, settings, logger)
 
+	if err := converter.Err(); isContextErr(err) {
+		return nil, nil, 0, err
+	}
+
 	dropped := converter.DroppedTotal()
 	if len(mimirTS) == 0 && dropped > 0 {
 		return nil, nil, dropped, converter.Err()
@@ -744,10 +761,24 @@ func otelMetricsToSeriesAndMetadata(
 	return mimirTS, metadata, dropped, nil
 }
 
+func isContextErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func contextErr(err error, ctx context.Context) error {
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	return ctx.Err()
+}
+
 type otlpMimirConverter struct {
 	appender  *otlpappender.MimirAppender
 	converter *prometheusremotewrite.PrometheusConverter
-	// err holds OTLP parse errors
+	// err holds OTLP parse errors or a context cancellation/deadline error.
 	err error
 	// droppedByWarning counts metrics dropped for an unsupported temporality, which the translator reports as warnings rather than errors.
 	// Metrics sharing a name count once, because annotations are keyed by message.
@@ -765,9 +796,17 @@ func (c *otlpMimirConverter) ToSeriesAndMetadata(ctx context.Context, md pmetric
 	if c.err != nil {
 		return nil, nil
 	}
+	if err := ctx.Err(); err != nil {
+		c.err = err
+		return nil, nil
+	}
 
 	var annots annotations.Annotations
 	annots, c.err = c.converter.FromMetrics(ctx, md, settings)
+	if ctxErr := contextErr(c.err, ctx); ctxErr != nil {
+		c.err = ctxErr
+		return nil, nil
+	}
 	// Count only invalid-temporality warnings, since that's the only warning category known to discard samples.
 	// The other categories either keep the data or, for empty data points, drop a metric that has no samples.
 	c.droppedByWarning = prometheusremotewrite.CountWarningsByCategory(annots)[prometheusremotewrite.WarningCategoryInvalidTemporality]
@@ -789,6 +828,9 @@ func (c *otlpMimirConverter) ToSeriesAndMetadata(ctx context.Context, md pmetric
 }
 
 func (c *otlpMimirConverter) DroppedTotal() int {
+	if isContextErr(c.err) {
+		return 0
+	}
 	dropped := c.droppedByWarning
 	if c.err != nil {
 		dropped += len(multierr.Errors(c.err))
@@ -797,6 +839,9 @@ func (c *otlpMimirConverter) DroppedTotal() int {
 }
 
 func (c *otlpMimirConverter) Err() error {
+	if isContextErr(c.err) {
+		return c.err
+	}
 	if c.err != nil {
 		return fmt.Errorf("otlp parse error: %s", truncatedErrorMessage(c.err, maxErrMsgLen))
 	}

@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -30,6 +32,7 @@ import (
 	"github.com/pierrec/lz4/v4"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/otlptranslator"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -3058,4 +3061,274 @@ func TestOTLPHandler_JSONZstdDoesNotLeakGoroutines(t *testing.T) {
 		handler.ServeHTTP(resp, req)
 		require.Equal(t, http.StatusRequestEntityTooLarge, resp.Code)
 	})
+}
+
+// errAfterNCallsContext wraps a Context and returns targetErr from Err() once armed
+// and Err() has been called more than failAfter times.
+type errAfterNCallsContext struct {
+	context.Context
+	armed     atomic.Bool
+	failAfter atomic.Int64
+	calls     atomic.Int64
+	targetErr error
+	doneOnce  sync.Once
+	doneCh    chan struct{}
+}
+
+func newErrAfterNCallsContext(parent context.Context, failAfter int64, targetErr error, armed bool) *errAfterNCallsContext {
+	c := &errAfterNCallsContext{
+		Context:   parent,
+		targetErr: targetErr,
+		doneCh:    make(chan struct{}),
+	}
+	c.failAfter.Store(failAfter)
+	if armed {
+		c.arm(failAfter)
+	}
+	return c
+}
+
+func (c *errAfterNCallsContext) arm(failAfter int64) {
+	c.calls.Store(0)
+	c.failAfter.Store(failAfter)
+	c.armed.Store(true)
+	if failAfter == 0 {
+		c.doneOnce.Do(func() { close(c.doneCh) })
+	}
+}
+
+func (c *errAfterNCallsContext) Done() <-chan struct{} {
+	return c.doneCh
+}
+
+func (c *errAfterNCallsContext) Err() error {
+	if !c.armed.Load() {
+		return c.Context.Err()
+	}
+	if c.calls.Add(1) > c.failAfter.Load() {
+		c.doneOnce.Do(func() { close(c.doneCh) })
+		return c.targetErr
+	}
+	return c.Context.Err()
+}
+
+func makeOTLPGaugeMetrics(count int) pmetric.Metrics {
+	md := pmetric.NewMetrics()
+	metrics := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics()
+	now := pcommon.NewTimestampFromTime(time.Now())
+	for i := range count {
+		m := metrics.AppendEmpty()
+		m.SetName(fmt.Sprintf("test_gauge_%d", i))
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(now)
+		dp.SetDoubleValue(float64(i))
+	}
+	return md
+}
+
+func TestOTelMetricsToSeriesAndMetadata_ContextError(t *testing.T) {
+	for name, targetErr := range map[string]error{
+		"context canceled":          context.Canceled,
+		"context deadline exceeded": context.DeadlineExceeded,
+	} {
+		t.Run(name+"/before conversion", func(t *testing.T) {
+			md := makeOTLPGaugeMetrics(10)
+			converter := newOTLPMimirConverter(otlpappender.NewCombinedAppender())
+			ctx := newErrAfterNCallsContext(context.Background(), 0, targetErr, true)
+
+			mimirTS, metadata, dropped, err := otelMetricsToSeriesAndMetadata(ctx, converter, md, conversionOptions{}, log.NewNopLogger())
+			require.ErrorIs(t, err, targetErr)
+			require.Nil(t, mimirTS)
+			require.Nil(t, metadata)
+			require.Zero(t, dropped)
+			require.Zero(t, converter.DroppedTotal())
+			require.ErrorIs(t, converter.Err(), targetErr)
+
+			appended, _ := converter.appender.GetResult()
+			require.Empty(t, appended)
+		})
+
+		t.Run(name+"/mid conversion after partial series converted", func(t *testing.T) {
+			const totalMetrics = 300
+			md := makeOTLPGaugeMetrics(totalMetrics)
+			// Prepend a delta sum metric (unsupported temporality when allowDeltaTemporality=false)
+			// to ensure even prior warnings do not cause DroppedTotal > 0 on context abort.
+			badMetric := md.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().AppendEmpty()
+			badMetric.SetName("unsupported_delta_sum")
+			badMetric.SetEmptySum().SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+			badDP := badMetric.Sum().DataPoints().AppendEmpty()
+			badDP.SetTimestamp(pcommon.NewTimestampFromTime(time.Now()))
+			badDP.SetDoubleValue(1)
+
+			converter := newOTLPMimirConverter(otlpappender.NewCombinedAppender())
+			// Allow 1 Err() call (entry check in ToSeriesAndMetadata), then fail on the first
+			// periodic checkContext() inside FromMetrics (after ~63 series have been appended).
+			ctx := newErrAfterNCallsContext(context.Background(), 1, targetErr, true)
+
+			mimirTS, metadata, dropped, err := otelMetricsToSeriesAndMetadata(ctx, converter, md, conversionOptions{}, log.NewNopLogger())
+			require.ErrorIs(t, err, targetErr)
+			require.Nil(t, mimirTS)
+			require.Nil(t, metadata)
+			require.Zero(t, dropped)
+			require.Zero(t, converter.DroppedTotal())
+			require.ErrorIs(t, converter.Err(), targetErr)
+
+			appended, _ := converter.appender.GetResult()
+			require.NotEmpty(t, appended, "expected some series to be converted before context cancellation")
+			require.Less(t, len(appended), totalMetrics, "expected conversion to abort before processing all metrics")
+		})
+	}
+}
+
+func TestOTLPHandler_ContextError(t *testing.T) {
+	testCases := []struct {
+		name               string
+		targetErr          error
+		expectedHTTPStatus int
+		expectedGRPCCode   codes.Code
+	}{
+		{
+			name:               "context canceled",
+			targetErr:          context.Canceled,
+			expectedHTTPStatus: statusClientClosedRequest,
+			expectedGRPCCode:   codes.Canceled,
+		},
+		{
+			name:               "context deadline exceeded",
+			targetErr:          context.DeadlineExceeded,
+			expectedHTTPStatus: http.StatusServiceUnavailable,
+			expectedGRPCCode:   codes.Internal,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name+"/before handler", func(t *testing.T) {
+			reg := prometheus.NewPedanticRegistry()
+			limits := validation.MockDefaultOverrides()
+			pushMetrics := newPushMetrics(reg)
+
+			pushCalled := false
+			pushFunc := func(_ context.Context, pushReq *Request) error {
+				pushCalled = true
+				_, err := pushReq.WriteRequest()
+				pushReq.CleanUp()
+				return err
+			}
+
+			handler := OTLPHandler(
+				10<<20, nil, nil, false, limits, nil, nil,
+				RetryConfig{}, nil, pushFunc, pushMetrics, reg, log.NewNopLogger(),
+			)
+
+			req := createOTLPProtoRequest(t, pmetricotlp.NewExportRequestFromMetrics(makeOTLPGaugeMetrics(10)), "")
+			ctx := newErrAfterNCallsContext(req.Context(), 0, tc.targetErr, true)
+			req = req.WithContext(ctx)
+
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, req)
+
+			require.Equal(t, tc.expectedHTTPStatus, resp.Code)
+			require.False(t, pushCalled, "push must not be called when context is already done")
+
+			respStatus := &status.Status{}
+			require.NoError(t, proto.Unmarshal(resp.Body.Bytes(), respStatus))
+			require.Equal(t, int32(tc.expectedGRPCCode), respStatus.GetCode())
+
+			require.NoError(t, promtestutil.GatherAndCompare(reg, strings.NewReader(""), "cortex_discarded_samples_total"))
+		})
+
+		t.Run(tc.name+"/before conversion", func(t *testing.T) {
+			reg := prometheus.NewPedanticRegistry()
+			limits := validation.MockDefaultOverrides()
+			pushMetrics := newPushMetrics(reg)
+
+			req := createOTLPProtoRequest(t, pmetricotlp.NewExportRequestFromMetrics(makeOTLPGaugeMetrics(10)), "")
+			ctx := newErrAfterNCallsContext(req.Context(), 0, tc.targetErr, false)
+			req = req.WithContext(ctx)
+
+			// Cancel right before conversion starts so decoding succeeds and len(mimirTS) == 0.
+			otlpMiddlewares := []OTLPPushMiddleware{
+				func(_ context.Context, _ *pmetricotlp.ExportRequest) error {
+					ctx.arm(0)
+					return nil
+				},
+			}
+
+			downstreamPushed := false
+			pushFunc := func(_ context.Context, pushReq *Request) error {
+				defer pushReq.CleanUp()
+				_, err := pushReq.WriteRequest()
+				if err != nil {
+					return err
+				}
+				downstreamPushed = true
+				return nil
+			}
+
+			handler := OTLPHandler(
+				10<<20, nil, nil, false, limits, nil, nil,
+				RetryConfig{}, otlpMiddlewares, pushFunc, pushMetrics, reg, log.NewNopLogger(),
+			)
+
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, req)
+
+			require.Equal(t, tc.expectedHTTPStatus, resp.Code)
+			require.False(t, downstreamPushed, "downstream push must not be called when conversion is canceled")
+
+			respStatus := &status.Status{}
+			require.NoError(t, proto.Unmarshal(resp.Body.Bytes(), respStatus))
+			require.Equal(t, int32(tc.expectedGRPCCode), respStatus.GetCode())
+
+			require.NoError(t, promtestutil.GatherAndCompare(reg, strings.NewReader(""), "cortex_discarded_samples_total"))
+		})
+
+		t.Run(tc.name+"/mid conversion with partial batch", func(t *testing.T) {
+			reg := prometheus.NewPedanticRegistry()
+			limits := validation.MockDefaultOverrides()
+			pushMetrics := newPushMetrics(reg)
+
+			req := createOTLPProtoRequest(t, pmetricotlp.NewExportRequestFromMetrics(makeOTLPGaugeMetrics(300)), "")
+			ctx := newErrAfterNCallsContext(req.Context(), 1, tc.targetErr, false)
+			req = req.WithContext(ctx)
+
+			// Arm right before conversion: allow the entry ctx.Err() check in ToSeriesAndMetadata,
+			// then fail on the first periodic checkContext() inside FromMetrics after partial series are converted.
+			otlpMiddlewares := []OTLPPushMiddleware{
+				func(_ context.Context, _ *pmetricotlp.ExportRequest) error {
+					ctx.arm(1)
+					return nil
+				},
+			}
+
+			downstreamPushed := false
+			pushFunc := func(_ context.Context, pushReq *Request) error {
+				defer pushReq.CleanUp()
+				_, err := pushReq.WriteRequest()
+				if err != nil {
+					return err
+				}
+				downstreamPushed = true
+				return nil
+			}
+
+			handler := OTLPHandler(
+				10<<20, nil, nil, false, limits, nil, nil,
+				RetryConfig{}, otlpMiddlewares, pushFunc, pushMetrics, reg, log.NewNopLogger(),
+			)
+
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, req)
+
+			require.Equal(t, tc.expectedHTTPStatus, resp.Code)
+			require.False(t, downstreamPushed, "partial batch must not be pushed when context is canceled mid-conversion")
+			require.GreaterOrEqual(t, ctx.calls.Load(), int64(2), "expected conversion to reach mid-conversion context check")
+
+			respStatus := &status.Status{}
+			require.NoError(t, proto.Unmarshal(resp.Body.Bytes(), respStatus))
+			require.Equal(t, int32(tc.expectedGRPCCode), respStatus.GetCode())
+
+			require.NoError(t, promtestutil.GatherAndCompare(reg, strings.NewReader(""), "cortex_discarded_samples_total"))
+		})
+	}
 }
