@@ -1180,7 +1180,7 @@ func TestQueueBroker_PreferredQueueDimensions_OtherDimensionGoesToUnknown(t *tes
 			t.Run(name+"/"+queueDimension, func(t *testing.T) {
 				reg := prometheus.NewPedanticRegistry()
 				metrics := &DimensionMetrics{
-					Dequeues:      promauto.With(reg).NewCounterVec(prometheus.CounterOpts{Name: "test_dimension_dequeues", Help: "Dequeues."}, []string{"dimension", "preferred_dimension", "outcome"}),
+					Dequeues:      promauto.With(reg).NewCounterVec(prometheus.CounterOpts{Name: "test_dimension_dequeues", Help: "Dequeues."}, []string{"dimension", "preferred_dimension", "walks"}),
 					NodeDeletions: promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension"}),
 				}
 				qb := newQueueBroker(10, 0, metrics, testPreferredQueueDimensions)
@@ -1212,10 +1212,10 @@ func TestQueueBroker_PreferredQueueDimensions_OtherDimensionGoesToUnknown(t *tes
 				require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
 					# HELP test_dimension_dequeues Dequeues.
 					# TYPE test_dimension_dequeues counter
-					test_dimension_dequeues{dimension="ingester",outcome="preferred",preferred_dimension="ingester"} 2
-					test_dimension_dequeues{dimension="ingester-and-store-gateway",outcome="preferred",preferred_dimension="ingester-and-store-gateway"} 0
-					test_dimension_dequeues{dimension="store-gateway",outcome="preferred",preferred_dimension="store-gateway"} 0
-					test_dimension_dequeues{dimension="unknown",outcome="preferred",preferred_dimension="unknown"} 1
+					test_dimension_dequeues{dimension="ingester",preferred_dimension="ingester",walks="0"} 2
+					test_dimension_dequeues{dimension="ingester-and-store-gateway",preferred_dimension="ingester-and-store-gateway",walks="0"} 0
+					test_dimension_dequeues{dimension="store-gateway",preferred_dimension="store-gateway",walks="0"} 0
+					test_dimension_dequeues{dimension="unknown",preferred_dimension="unknown",walks="0"} 1
 				`), "test_dimension_dequeues"))
 			})
 		}
@@ -1251,17 +1251,19 @@ func TestQueueBroker_EmptyPreferredQueueDimensions(t *testing.T) {
 	require.Equal(t, "sg-1", dequeue(0))
 }
 
-// The dequeue counter labels a dequeue with the preferred queue dimension of the worker that dequeued it.
+// The dequeue counter labels a dequeue with the preferred queue dimension of the worker that dequeued it,
+// and with the position of the queue in the walk of the worker.
+// With preferred queue dimensions, the tree keeps the node that a dequeue empties, so the deletion counter stays at 0.
 func TestQueueBroker_DequeueCounterUsesThePreferredQueueDimensionOfTheWorker(t *testing.T) {
 	reg := prometheus.NewPedanticRegistry()
 	metrics := &DimensionMetrics{
-		Dequeues:      promauto.With(reg).NewCounterVec(prometheus.CounterOpts{Name: "test_dimension_dequeues", Help: "Dequeues."}, []string{"dimension", "preferred_dimension", "outcome"}),
+		Dequeues:      promauto.With(reg).NewCounterVec(prometheus.CounterOpts{Name: "test_dimension_dequeues", Help: "Dequeues."}, []string{"dimension", "preferred_dimension", "walks"}),
 		NodeDeletions: promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension"}),
 	}
 	qb := newQueueBroker(10, 0, metrics, []string{"ingester", "store-gateway"})
 	qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1"))
 
-	// Worker 1 has store-gateway as its preferred queue dimension, so it walks to ingester.
+	// Worker 1 has store-gateway as its preferred queue dimension, so it walks to ingester, the first queue of its walk.
 	require.NoError(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-1", queueDimension: "ingester", item: "ing-1"}, 0))
 	item, _, _, err := qb.dequeueItemForConsumer(&ConsumerWorkerDequeueRequest{
 		ConsumerWorkerConn: &ConsumerWorkerConn{ConsumerID: "consumer-1", WorkerID: 1},
@@ -1274,10 +1276,11 @@ func TestQueueBroker_DequeueCounterUsesThePreferredQueueDimensionOfTheWorker(t *
 	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
 		# HELP test_dimension_dequeues Dequeues.
 		# TYPE test_dimension_dequeues counter
-		test_dimension_dequeues{dimension="ingester",outcome="preferred",preferred_dimension="ingester"} 0
-		test_dimension_dequeues{dimension="ingester",outcome="walk",preferred_dimension="store-gateway"} 1
-		test_dimension_dequeues{dimension="store-gateway",outcome="preferred",preferred_dimension="store-gateway"} 0
+		test_dimension_dequeues{dimension="ingester",preferred_dimension="ingester",walks="0"} 0
+		test_dimension_dequeues{dimension="ingester",preferred_dimension="store-gateway",walks="1"} 1
+		test_dimension_dequeues{dimension="store-gateway",preferred_dimension="store-gateway",walks="0"} 0
 	`), "test_dimension_dequeues"))
+	require.Equal(t, 0.0, testutil.ToFloat64(metrics.NodeDeletions.WithLabelValues("ingester")))
 }
 
 // BenchmarkQueueBroker_DequeueDimensionCounters measures a dequeue with the dimension counters off and on.
@@ -1299,7 +1302,7 @@ func BenchmarkQueueBroker_DequeueDimensionCounters(b *testing.B) {
 			var metrics *DimensionMetrics
 			if tc.counters {
 				metrics = &DimensionMetrics{
-					Dequeues:      promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension", "preferred_dimension", "outcome"}),
+					Dequeues:      promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension", "preferred_dimension", "walks"}),
 					NodeDeletions: promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension"}),
 				}
 			}

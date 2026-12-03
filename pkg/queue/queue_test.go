@@ -947,7 +947,7 @@ func TestQueue_trySendNextItemForConsumer_CountsEachDequeueOfAReEnqueuedItem(t *
 		require.NoError(t, testutil.GatherAndCompare(m.reg, strings.NewReader(fmt.Sprintf(`
 			# HELP test_dimension_dequeues
 			# TYPE test_dimension_dequeues counter
-			test_dimension_dequeues{dimension="ingester",outcome="",preferred_dimension=""} %[1]d
+			test_dimension_dequeues{dimension="ingester",preferred_dimension="",walks=""} %[1]d
 			# HELP test_dimension_node_deletions
 			# TYPE test_dimension_node_deletions counter
 			test_dimension_node_deletions{dimension="ingester"} %[1]d

@@ -120,9 +120,9 @@ func (a *visitAlgo) dequeueSelectNode(node *Node) *Node {
 	return nil
 }
 
-// The dequeue order is the preferred node, if it exists, then the other nodes that exist.
-// The walk takes them in nodeOrder.
-// It starts at WorkerID % the number of other nodes.
+// The dequeue order is the preferred node, if it exists, then the walk.
+// The walk takes the other entries of nodeOrder from position WorkerID % (len(nodeOrder) - 1), with wrap.
+// It skips the nodes that do not exist.
 func TestConsumerWorkerPreferredNodeAlgo_DequeueOrder(t *testing.T) {
 	for _, tc := range []struct {
 		nodes    []string
@@ -138,7 +138,10 @@ func TestConsumerWorkerPreferredNodeAlgo_DequeueOrder(t *testing.T) {
 		{nodes: []string{storeGatewayNode, ingesterAndStoreGatewayNode, ingesterNode}, workerID: 3, expected: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode}},
 		{nodes: []string{storeGatewayNode, ingesterAndStoreGatewayNode, ingesterNode}, workerID: 7, expected: []string{storeGatewayNode, ingesterAndStoreGatewayNode, ingesterNode}},
 		{nodes: []string{storeGatewayNode, ingesterAndStoreGatewayNode}, workerID: 0, expected: []string{storeGatewayNode, ingesterAndStoreGatewayNode}},
-		{nodes: []string{storeGatewayNode, ingesterAndStoreGatewayNode}, workerID: 3, expected: []string{ingesterAndStoreGatewayNode, storeGatewayNode}},
+		// Worker 3 has unknown as its preferred node. Its walk is ingester, store-gateway, ingester-and-store-gateway.
+		{nodes: []string{storeGatewayNode, ingesterAndStoreGatewayNode}, workerID: 3, expected: []string{storeGatewayNode, ingesterAndStoreGatewayNode}},
+		// Worker 1 has store-gateway as its preferred node. Its walk is ingester-and-store-gateway, unknown, ingester.
+		{nodes: []string{ingesterAndStoreGatewayNode, unknownNode}, workerID: 1, expected: []string{ingesterAndStoreGatewayNode, unknownNode}},
 		{nodes: []string{storeGatewayNode}, workerID: 0, expected: []string{storeGatewayNode}},
 	} {
 		visits := &visitAlgo{}
@@ -163,9 +166,9 @@ func TestConsumerWorkerPreferredNodeAlgo_ChildOutsideNodeOrderPanics(t *testing.
 	})
 }
 
-// IsEmpty checks only the node itself, so the tree reports empty only when the algorithm deletes each node
-// that a dequeue empties.
-func TestConsumerWorkerPreferredNodeAlgo_DeletesEmptiedNode(t *testing.T) {
+// The algorithm keeps a node that a dequeue empties.
+// The tree reports empty when every node of the first layer is empty.
+func TestConsumerWorkerPreferredNodeAlgo_KeepsEmptiedNode(t *testing.T) {
 	tree, err := NewTree(newConsumerWorkerPreferredNodeAlgoForTest(), NewRoundRobinState())
 	require.NoError(t, err)
 	require.NoError(t, tree.EnqueueBackByPath(QueuePath{ingesterNode, "tenant-1"}, "ing-1"))
@@ -174,11 +177,12 @@ func TestConsumerWorkerPreferredNodeAlgo_DeletesEmptiedNode(t *testing.T) {
 	// Worker 0 prefers ingester.
 	_, v := tree.Dequeue(&DequeueArgs{WorkerID: 0})
 	require.Equal(t, "ing-1", v)
-	require.Nil(t, tree.GetNode(QueuePath{ingesterNode}))
+	require.NotNil(t, tree.GetNode(QueuePath{ingesterNode}))
 	require.False(t, tree.IsEmpty())
 
 	_, v = tree.Dequeue(&DequeueArgs{WorkerID: 0})
 	require.Equal(t, "sg-1", v)
+	require.NotNil(t, tree.GetNode(QueuePath{storeGatewayNode}))
 	require.True(t, tree.IsEmpty())
 }
 

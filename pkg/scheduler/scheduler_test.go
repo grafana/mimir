@@ -1104,12 +1104,12 @@ func TestSchedulerQueryComponentQueueMetrics(t *testing.T) {
 	const (
 		dequeuesName   = "cortex_query_scheduler_query_component_queue_dequeues_total"
 		dequeuesHeader = `
-			# HELP cortex_query_scheduler_query_component_queue_dequeues_total Total number of times that querier workers dequeued a request, per query component queue. With -query-scheduler.preferred-query-component-enabled, preferred_query_component is the preferred query component of the worker. The outcome is preferred for a dequeue from the queue of that query component, and walk for a dequeue from another queue. Without the flag, both labels are empty.
+			# HELP cortex_query_scheduler_query_component_queue_dequeues_total Total number of times that querier workers dequeued a request, per query component queue. With -query-scheduler.preferred-query-component-enabled, preferred_query_component is the preferred query component of the worker. walks is the position of the queue in the walk of the worker. It is 0 for the queue of the preferred query component, 1 for the first queue of the walk, 2 for the second, and so on. Without the flag, both labels are empty.
 			# TYPE cortex_query_scheduler_query_component_queue_dequeues_total counter
 `
 		deletionsName   = "cortex_query_scheduler_query_component_queue_deletions_total"
 		deletionsHeader = `
-			# HELP cortex_query_scheduler_query_component_queue_deletions_total Total number of times that a dequeue emptied a query component queue and deleted it.
+			# HELP cortex_query_scheduler_query_component_queue_deletions_total Total number of times that a dequeue emptied a query component queue and deleted it. With -query-scheduler.preferred-query-component-enabled, the query-scheduler keeps the query component queues, so this counter stays at 0.
 			# TYPE cortex_query_scheduler_query_component_queue_deletions_total counter
 `
 	)
@@ -1126,10 +1126,10 @@ func TestSchedulerQueryComponentQueueMetrics(t *testing.T) {
 
 	// The scheduler's query components have series before the first dequeue.
 	requireCounters(`
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",preferred_query_component="",query_component="ingester"} 0
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",preferred_query_component="",query_component="ingester-and-store-gateway"} 0
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",preferred_query_component="",query_component="store-gateway"} 0
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",preferred_query_component="",query_component="unknown"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="ingester",walks=""} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="ingester-and-store-gateway",walks=""} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="store-gateway",walks=""} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="unknown",walks=""} 0
 	`, `
 		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester"} 0
 		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester-and-store-gateway"} 0
@@ -1144,10 +1144,10 @@ func TestSchedulerQueryComponentQueueMetrics(t *testing.T) {
 	enqueue("tenant-a", storeGatewayQueueDimension)
 	drainScheduler(t, scheduler)
 	requireCounters(`
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",preferred_query_component="",query_component="ingester"} 2
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",preferred_query_component="",query_component="ingester-and-store-gateway"} 0
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",preferred_query_component="",query_component="store-gateway"} 1
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",preferred_query_component="",query_component="unknown"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="ingester",walks=""} 2
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="ingester-and-store-gateway",walks=""} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="store-gateway",walks=""} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="unknown",walks=""} 0
 	`, `
 		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester"} 1
 		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester-and-store-gateway"} 0
@@ -1163,11 +1163,11 @@ func TestSchedulerQueryComponentQueueMetrics(t *testing.T) {
 	enqueue("tenant-b", "other")
 	drainScheduler(t, scheduler)
 	requireCounters(`
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",preferred_query_component="",query_component="ingester"} 3
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",preferred_query_component="",query_component="ingester-and-store-gateway"} 0
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",preferred_query_component="",query_component="other"} 1
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",preferred_query_component="",query_component="store-gateway"} 1
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="",preferred_query_component="",query_component="unknown"} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="ingester",walks=""} 3
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="ingester-and-store-gateway",walks=""} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="other",walks=""} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="store-gateway",walks=""} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="unknown",walks=""} 1
 	`, `
 		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester"} 2
 		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester-and-store-gateway"} 0
@@ -1177,8 +1177,8 @@ func TestSchedulerQueryComponentQueueMetrics(t *testing.T) {
 	`)
 }
 
-// With preferred query components, the dequeue counter has the preferred query component of the worker, and whether the
-// request came from that query component or from a walk.
+// With preferred query components, the dequeue counter has the preferred query component of the worker, and the position
+// of the queue in the walk of the worker.
 func TestSchedulerQueryComponentQueueMetrics_PreferredQueryComponent(t *testing.T) {
 	reg := prometheus.NewPedanticRegistry()
 	s, _, _ := setupScheduler(t, reg, func(cfg *Config) { cfg.PreferredQueryComponentEnabled = true })
@@ -1201,13 +1201,13 @@ func TestSchedulerQueryComponentQueueMetrics_PreferredQueryComponent(t *testing.
 
 	// Each preferred query component has a preferred series before its first dequeue.
 	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
-		# HELP cortex_query_scheduler_query_component_queue_dequeues_total Total number of times that querier workers dequeued a request, per query component queue. With -query-scheduler.preferred-query-component-enabled, preferred_query_component is the preferred query component of the worker. The outcome is preferred for a dequeue from the queue of that query component, and walk for a dequeue from another queue. Without the flag, both labels are empty.
+		# HELP cortex_query_scheduler_query_component_queue_dequeues_total Total number of times that querier workers dequeued a request, per query component queue. With -query-scheduler.preferred-query-component-enabled, preferred_query_component is the preferred query component of the worker. walks is the position of the queue in the walk of the worker. It is 0 for the queue of the preferred query component, 1 for the first queue of the walk, 2 for the second, and so on. Without the flag, both labels are empty.
 		# TYPE cortex_query_scheduler_query_component_queue_dequeues_total counter
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="preferred",preferred_query_component="ingester",query_component="ingester"} 1
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="preferred",preferred_query_component="ingester-and-store-gateway",query_component="ingester-and-store-gateway"} 0
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="preferred",preferred_query_component="store-gateway",query_component="store-gateway"} 0
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="preferred",preferred_query_component="unknown",query_component="unknown"} 0
-		cortex_query_scheduler_query_component_queue_dequeues_total{outcome="walk",preferred_query_component="ingester",query_component="store-gateway"} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="ingester",query_component="ingester",walks="0"} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="ingester-and-store-gateway",query_component="ingester-and-store-gateway",walks="0"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="store-gateway",query_component="store-gateway",walks="0"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="unknown",query_component="unknown",walks="0"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="ingester",query_component="store-gateway",walks="1"} 1
 	`), "cortex_query_scheduler_query_component_queue_dequeues_total"))
 }
 
