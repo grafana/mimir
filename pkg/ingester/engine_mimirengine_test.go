@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/stretchr/testify/require"
@@ -561,6 +563,139 @@ func TestIngester_MimirEngineDropsSamplesOlderThanThePastGracePeriod(t *testing.
 		require.NoError(t, chunks.Err())
 		require.Equal(t, expected, timestamps, name)
 		require.False(t, set.Next())
+	}
+}
+
+// A request can have a series in more than one entry, which the Prometheus TSDB appends in order. The MimirEngine appends
+// some entries on its fast path and the others through an appender after: a series' later entry must not be appended
+// before an earlier one, whose samples would then be out of order.
+func TestIngester_MimirEngineAppendsTheEntriesOfASeriesInRequestOrder(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.BlocksStorageConfig.TSDB.Engine = mimir_tsdb.EngineMimirEngine
+	limits := defaultLimitsTestConfig()
+	limits.MaxGlobalExemplarsPerUser = 100
+	limits.NativeHistogramsIngestionEnabled = true
+	require.Zero(t, limits.OutOfOrderTimeWindow)
+	i, ring, err := prepareIngesterWithBlocksStorageAndLimits(t, cfg, limits, nil, t.TempDir(), nil)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, ring)
+
+	now := time.Now().UnixMilli()
+	floats := func(name string, ts int64, v float64) mimirpb.PreallocTimeseries {
+		return mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{
+			Labels:  []mimirpb.LabelAdapter{{Name: "__name__", Value: name}},
+			Samples: []mimirpb.Sample{{TimestampMs: ts, Value: v}},
+		}}
+	}
+	withExemplar := func(series mimirpb.PreallocTimeseries) mimirpb.PreallocTimeseries {
+		series.Exemplars = []mimirpb.Exemplar{{Labels: []mimirpb.LabelAdapter{{Name: "trace_id", Value: "1"}}, TimestampMs: series.Samples[0].TimestampMs, Value: 1}}
+		return series
+	}
+	withCreatedTimestamp := func(series mimirpb.PreallocTimeseries, ct int64) mimirpb.PreallocTimeseries {
+		series.CreatedTimestamp = ct
+		return series
+	}
+	histogramAt := func(name string, ts int64) mimirpb.PreallocTimeseries {
+		return mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{
+			Labels:     []mimirpb.LabelAdapter{{Name: "__name__", Value: name}},
+			Histograms: []mimirpb.Histogram{mimirpb.FromHistogramToHistogramProto(ts, streamTestHistogram(1))},
+		}}
+	}
+	stale := math.Float64frombits(value.StaleNaN)
+
+	for name, testCase := range map[string]struct {
+		// Whether the series has a sample before the request, so that its later entry takes the fast path.
+		existing bool
+		entries  func(series string) []mimirpb.PreallocTimeseries
+		expected []int64
+	}{
+		"earlier entry with an exemplar": {
+			existing: true,
+			entries: func(series string) []mimirpb.PreallocTimeseries {
+				return []mimirpb.PreallocTimeseries{withExemplar(floats(series, now+1, 1)), floats(series, now+2, 2)}
+			},
+			expected: []int64{now, now + 1, now + 2},
+		},
+		"earlier entry with a stale marker": {
+			existing: true,
+			entries: func(series string) []mimirpb.PreallocTimeseries {
+				return []mimirpb.PreallocTimeseries{floats(series, now+1, stale), floats(series, now+2, 2)}
+			},
+			expected: []int64{now, now + 1, now + 2},
+		},
+		"earlier entry with a created timestamp": {
+			existing: true,
+			entries: func(series string) []mimirpb.PreallocTimeseries {
+				return []mimirpb.PreallocTimeseries{withCreatedTimestamp(floats(series, now+2, 1), now+1), floats(series, now+3, 2)}
+			},
+			expected: []int64{now, now + 1, now + 2, now + 3},
+		},
+		"earlier entry with a histogram": {
+			existing: true,
+			entries: func(series string) []mimirpb.PreallocTimeseries {
+				return []mimirpb.PreallocTimeseries{histogramAt(series, now+1), floats(series, now+2, 2)}
+			},
+			expected: []int64{now, now + 1, now + 2},
+		},
+		"new series with an exemplar in its earlier entry": {
+			entries: func(series string) []mimirpb.PreallocTimeseries {
+				return []mimirpb.PreallocTimeseries{withExemplar(floats(series, now+1, 1)), floats(series, now+2, 2)}
+			},
+			expected: []int64{now + 1, now + 2},
+		},
+		"new series": {
+			entries: func(series string) []mimirpb.PreallocTimeseries {
+				return []mimirpb.PreallocTimeseries{floats(series, now+1, 1), floats(series, now+2, 2)}
+			},
+			expected: []int64{now + 1, now + 2},
+		},
+	} {
+		for _, version := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s, record version %d", name, version), func(t *testing.T) {
+				tenant := fmt.Sprintf("tenant-%s-%d", strings.ReplaceAll(name, " ", "-"), version)
+				ctx := user.InjectOrgID(t.Context(), tenant)
+				// Another series gives the head its first sample, which the fast path needs.
+				initial := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{floats("other", now, 1)}}
+				if testCase.existing {
+					initial.Timeseries = append(initial.Timeseries, floats("series", now, 1))
+				}
+				initialBytes, err := initial.Marshal()
+				require.NoError(t, err)
+				require.NoError(t, i.IngestRecord(ctx, initialBytes, 1))
+
+				req := &mimirpb.WriteRequest{Timeseries: testCase.entries("series")}
+				content, err := req.Marshal()
+				require.NoError(t, err)
+				if version == 2 {
+					rw2, err := mimirpb.FromWriteRequestToRW2Request(req, ingest.V2CommonSymbols, ingest.V2RecordSymbolOffset)
+					require.NoError(t, err)
+					content, err = rw2.Marshal()
+					require.NoError(t, err)
+					record := i.getTSDB(tenant).engine().(directIngestEngine).ReadRecord(content, 2)
+					require.NotNil(t, record)
+					record.Release()
+				}
+				require.NoError(t, i.IngestRecord(ctx, content, version))
+
+				q, err := i.getTSDB(tenant).ChunkQuerier(now, now+10)
+				require.NoError(t, err)
+				defer q.Close()
+				set := q.Select(ctx, false, nil, labels.MustNewMatcher(labels.MatchEqual, "__name__", "series"))
+				require.True(t, set.Next())
+				chunks := set.At().Iterator(nil)
+				var timestamps []int64
+				for chunks.Next() {
+					it := chunks.At().Chunk.Iterator(nil)
+					for it.Next() != chunkenc.ValNone {
+						timestamps = append(timestamps, it.AtT())
+					}
+					require.NoError(t, it.Err())
+				}
+				require.NoError(t, chunks.Err())
+				require.Equal(t, testCase.expected, timestamps)
+				require.False(t, set.Next())
+			})
+		}
 	}
 }
 

@@ -447,8 +447,8 @@ func (r *RW2Record) subsetFields(indices []int, visit func(raw []byte)) {
 }
 
 // AppendRW2 is AppendFloats for the series of a record. Series are identified by their index in the record; leftover
-// has the ones it didn't handle, which the caller decodes and appends another way, those with more than floats among
-// them. Series with nothing to append are neither.
+// has the ones it didn't handle, which the caller decodes and appends another way, those with more than floats and the
+// later entries of their series among them. Series with nothing to append are neither.
 func (e *Engine) AppendRW2(record *RW2Record, minTimestampMs, maxTimestampMs, ingestedAtMs int64, otlp bool, sink FloatSink) (leftover []int, ingested int, err error) {
 	source := record.source
 	fast := make([]int, 0, len(source.series))
@@ -460,7 +460,7 @@ func (e *Engine) AppendRW2(record *RW2Record, minTimestampMs, maxTimestampMs, in
 			fast = append(fast, index)
 		}
 	}
-	rest, ingested, err := e.appendFloats(source, fast, minTimestampMs, maxTimestampMs, ingestedAtMs, otlp, sink)
+	rest, ingested, err := e.appendFloats(source, fast, leftover, minTimestampMs, maxTimestampMs, ingestedAtMs, otlp, sink)
 	if len(leftover) == 0 {
 		return rest, ingested, err
 	}
