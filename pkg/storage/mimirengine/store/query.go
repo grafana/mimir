@@ -130,19 +130,55 @@ func (s *Store) selectCold(tenantID string, cold *coldState, compiled, coldLabel
 	if len(coldParts) > 0 {
 		selector.verified = &coldParts[0]
 	}
-	for _, block := range cold.blocks {
-		table := block.tenant(tenantID)
+	// The blocks with series of the name, found at once, rather than block by block.
+	layout := cold.layoutOf(tenantID)
+	mask := ^uint64(0)
+	if layout != nil && byName {
+		mask = layout.names[nameHash]
+	}
+	blocks := cold.blocks
+	// What the layout keeps of the selector, found at the first block the select reads.
+	var layoutKept *layoutSelector
+	collided := false
+	for position := 0; position < len(blocks); position++ {
+		var table *coldTenantIndex
+		if layout != nil {
+			rest := mask >> position
+			if rest == 0 {
+				break
+			}
+			position += bits.TrailingZeros64(rest)
+			table = layout.tables[position]
+		}
+		block := blocks[position]
+		if layout == nil {
+			table = block.tenant(tenantID)
+		}
 		if table == nil || table.minTime > end || table.maxTime < start {
 			continue
 		}
-		if byName && !block.mayHaveName(table, nameHash) {
+		if layout == nil && byName && !block.mayHaveName(table, nameHash) {
 			continue
 		}
 		// For each label matcher that accepts the empty value, the series with its label when few
 		// are: the others match it without reading their labels.
 		var sets [][]uint32
 		setsComputed := false
-		candidates, hit, matchedBits, labelsChecked := block.matchedCachedIn(table, tenantID, &selector, compiled)
+		var (
+			candidates         []uint32
+			hit, labelsChecked bool
+			matchedBits        uint64
+		)
+		if layout != nil && layoutKept == nil && !collided {
+			if layoutKept = layout.selector(&selector); layoutKept == nil {
+				collided = true
+			}
+		}
+		if layoutKept != nil {
+			candidates, hit, matchedBits, labelsChecked = layoutKept.candidates(position, block, table, tenantID, &selector, compiled)
+		} else {
+			candidates, hit, matchedBits, labelsChecked = block.matchedCachedIn(table, tenantID, &selector, compiled)
+		}
 		if hit {
 			hits++
 		} else {

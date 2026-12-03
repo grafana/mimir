@@ -1176,6 +1176,9 @@ type coldState struct {
 	// Read held by the reads of a snapshot, which release the shard's lock before reading the blocks: closing the
 	// retired blocks only tries it, so it waits for no read and no read waits for it.
 	readers sync.RWMutex
+	// The blocks' layout as of their last change, which the first select after it makes, under layoutBuild.
+	layout      atomic.Pointer[coldLayout]
+	layoutBuild sync.Mutex
 }
 
 // changed records that the blocks changed, with their span.
