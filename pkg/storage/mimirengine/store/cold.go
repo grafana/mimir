@@ -1043,6 +1043,50 @@ func roomFor(room *[]uint32, size int) ([]uint32, bool) {
 	return (*room)[:0], true
 }
 
+// newestInOrderOf is the in-order chunk ending last, at or after from, of the tenant's series with lset in the blocks,
+// whose labels' hash is hash and pairs are lset's.
+func (blocks coldView) newestInOrderOf(tenant string, lset labels.Labels, pairs [][2]string, hash uint64, from int64) (newest ChunkMeta, found bool) {
+	var (
+		candidates []uint32
+		encoded    []byte
+	)
+	for _, block := range blocks {
+		if !block.overlaps(tenant, from, math.MaxInt64) {
+			continue
+		}
+		table := block.tenant(tenant)
+		// The series are in the posting list of each of the labels: the shortest is read.
+		var offset uint32
+		shortest := -1
+		for _, pair := range pairs {
+			at, count := block.postingRef(table, pair[0], pair[1])
+			if shortest < 0 || count < shortest {
+				offset, shortest = at, count
+			}
+			if count == 0 {
+				break
+			}
+		}
+		if shortest <= 0 {
+			continue
+		}
+		candidates = block.list(table, offset, candidates[:0])
+		for _, index := range candidates {
+			if block.labelsHash(table, int(index)) != hash {
+				continue
+			}
+			series := block.seriesIn(table, int(index))
+			if encoded = series.appendLabels(encoded[:0]); string(encoded) != string(lset) {
+				continue
+			}
+			if meta, ok := newestInOrder(series.chunkIter(), from); ok && (!found || meta.MaxTime > newest.MaxTime) {
+				newest, found = meta, true
+			}
+		}
+	}
+	return newest, found
+}
+
 // labelsHash returns the labels hash of the series at index, like the head's series hash.
 func (b *coldBlock) labelsHash(table *coldTenantIndex, index int) uint64 {
 	return binary.LittleEndian.Uint64(b.data[table.hashesTable+index*16:])

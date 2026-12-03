@@ -57,6 +57,7 @@ func appendFloatInOrder(series *Series, disk *chunks.DiskMapper, timestamp int64
 		return appended{noop: true}, nil
 	}
 	fh.appender.Append(timestamp, value)
+	series.dropColdLast()
 	return appended{opened: opened}, nil
 }
 
@@ -69,6 +70,7 @@ func appendHistogramInOrder(series *Series, disk *chunks.DiskMapper, h *mimirpb.
 		}
 	}
 	timestamp := h.Timestamp
+	series.dropColdLast()
 	// Prometheus's `histogramsAppendPreprocessor`: cut on the estimated end time or twice the
 	// target size, with at least a few samples unless a new block range starts.
 	if hh := series.histogram(); hh != nil {
@@ -114,6 +116,30 @@ func appendHistogramInOrder(series *Series, disk *chunks.DiskMapper, h *mimirpb.
 	series.setHistogramNextAt(rangeEnd(timestamp))
 	series.setHistogramEndComputed(false)
 	return appended{opened: true}, nil
+}
+
+// newestInOrder is the in-order chunk ending last of those it lists that end at or after from.
+func newestInOrder(it chunkIter, from int64) (newest ChunkMeta, found bool) {
+	for meta, more := it.next(); more; meta, more = it.next() {
+		if !meta.OutOfOrder && meta.MaxTime >= from && (!found || meta.MaxTime > newest.MaxTime) {
+			newest, found = meta, true
+		}
+	}
+	return newest, found
+}
+
+// lastInChunk is the chunk's last sample, like Prometheus's head reads a memory-mapped chunk back; a chunk that doesn't
+// decode has none.
+func lastInChunk(meta ChunkMeta, disk *chunks.DiskMapper) lastInOrder {
+	samples, err := chunks.Decode(int32(meta.Encoding), disk.Read(meta.Ref, meta.Len))
+	if err != nil || len(samples) == 0 {
+		return lastInOrder{}
+	}
+	last := samples[len(samples)-1]
+	if last.H != nil {
+		return lastInOrder{t: last.T, ok: true, isHist: true, h: last.H}
+	}
+	return lastInOrder{t: last.T, ok: true, float: last.F}
 }
 
 func cutFloatHead(series *Series, disk *chunks.DiskMapper) error {

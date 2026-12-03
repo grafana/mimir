@@ -371,7 +371,7 @@ func (e *Engine) appendFloats(source floatSource, indices []int, minTimestampMs,
 					oldIngested := ingested
 					// Every sample is checked against what the series held before the batch, as an appender does at
 					// Append, and the ones that passed are applied in order, as it does at Commit.
-					last := lastOf(&entry.series)
+					last := lastOf(&entry.series, state.disk)
 					accepted = accepted[:0]
 					acceptedInOrder := true
 					for _, sample := range seriesSamples {
@@ -387,7 +387,7 @@ func (e *Engine) appendFloats(source floatSource, indices []int, minTimestampMs,
 							failures = append(failures, floatError{prep.index, appendErr, sample.TimestampMs})
 							continue
 						}
-						acceptedInOrder = acceptedInOrder && !isOOO && math.Float64bits(sample.Value) != value.QuietZeroNaN && !last.isHist
+						acceptedInOrder = acceptedInOrder && !isOOO && math.Float64bits(sample.Value) != value.QuietZeroNaN && !last.isHist && (!last.ok || sample.TimestampMs != last.t)
 						accepted = append(accepted, sample)
 					}
 					ingested += len(accepted)
