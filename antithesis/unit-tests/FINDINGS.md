@@ -301,3 +301,15 @@ Compute budget for this task: 300 compute hours.
     [grafana/mimir#9299](https://github.com/grafana/mimir/issues/9299) added debugging for.
     Proven by stalling every fake-Kafka fetch for 1.5 s. The helpers now list the end offsets and
     read until each partition reaches them.
+
+26. **mimir: a shutdown signal during startup made `Run()` fail and skip stopping services**
+    (fixed, `pkg/mimir/mimir.go`). Production bug, found by `TestMimirServerShutdownWhileModuleIsStarting`
+    (`invalid service state: Terminated, expected: New`, single-test run in `871f3a2a…-67-43`,
+    `GOMAXPROCS=2`). If SIGTERM/SIGINT arrives while `Run()` is in `sm.StartAsync`, the signal
+    handler's `sm.StopAsync()` moves services still in `New` to `Terminated`, so starting the next
+    one fails. `Run()` returned that error without `sm.AwaitStopped`: `cmd/mimir` exits with status
+    1 for a routine restart, and services already started don't finish stopping. Proven by pausing
+    the start loop for 1 s after the first module. `Run()` now treats it as a requested shutdown
+    and waits for the services to stop. Needs a CHANGELOG entry with the PR. Not fixed: a module
+    failing during the start loop (the `serviceFailed` listener also calls `StopAsync`) still
+    returns the misleading `invalid service state` error without waiting for started services.
