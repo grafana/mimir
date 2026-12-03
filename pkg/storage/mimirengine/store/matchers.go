@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"regexp/syntax"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -443,14 +442,6 @@ func anchoredRegex(pattern string) (*compiledRegex, error) {
 func compileMatchers(matchers []LabelMatcher) ([]compiledMatcher, error) {
 	compiled := make([]compiledMatcher, 0, len(matchers))
 	for _, matcher := range matchers {
-		if matcher.Name == shardLabel && matcher.Type == MatchEqual {
-			index, count, err := parseShard(matcher.Value)
-			if err != nil {
-				return nil, err
-			}
-			compiled = append(compiled, compiledMatcher{kind: kindShard, shardIndex: index, shardCount: count})
-			continue
-		}
 		switch matcher.Type {
 		case MatchEqual:
 			compiled = append(compiled, compiledMatcher{kind: kindEqual, name: matcher.Name, value: matcher.Value})
@@ -471,27 +462,6 @@ func compileMatchers(matchers []LabelMatcher) ([]compiledMatcher, error) {
 		}
 	}
 	return compiled, nil
-}
-
-const shardLabel = "__query_shard__"
-
-func parseShard(value string) (uint64, uint64, error) {
-	parts := strings.Split(value, "_")
-	if len(parts) != 3 || parts[1] != "of" {
-		return 0, 0, fmt.Errorf("invalid shard ID %q", value)
-	}
-	oneBased, err := strconv.ParseUint(parts[0], 10, 64)
-	if err != nil {
-		return 0, 0, fmt.Errorf("invalid shard ID %q: %w", value, err)
-	}
-	count, err := strconv.ParseUint(parts[2], 10, 64)
-	if err != nil {
-		return 0, 0, fmt.Errorf("invalid shard ID %q: %w", value, err)
-	}
-	if oneBased == 0 || count == 0 || oneBased > count {
-		return 0, 0, fmt.Errorf("invalid shard ID %q", value)
-	}
-	return oneBased - 1, count, nil
 }
 
 // matches checks every matcher against labels, which read missing labels as empty.
