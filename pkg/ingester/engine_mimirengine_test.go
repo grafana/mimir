@@ -247,11 +247,11 @@ func TestIngester_MimirEngineCheckpointsAfterStartupReplay(t *testing.T) {
 
 	db := restarted.getTSDB(userID)
 	require.NotNil(t, db)
-	require.JSONEq(t, `{"kafka-offset.json":0}`, string(restoredCheckpoint(db.db)))
+	require.JSONEq(t, `{"kafka-offset.json":1}`, string(restoredCheckpoint(db.db)), "the checkpoint records the offset the replay consumed to")
 	require.Equal(t, uint64(2), db.Head().NumSeries(), "the checkpoint includes the replayed series")
 	offset, ok := ingest.ReadOffsetFile(filepath.Join(crashDir, offsetFile), restarted.ingestPartitionID, restarted.logger)
 	require.True(t, ok, "the recovered head should keep a Kafka resume offset")
-	require.Zero(t, offset)
+	require.Equal(t, int64(1), offset)
 }
 
 // An ingester stopped while it replays Kafka at startup still closes its mimirengine TSDBs, so
@@ -562,4 +562,54 @@ func TestIngester_MimirEngineDropsSamplesOlderThanThePastGracePeriod(t *testing.
 		require.Equal(t, expected, timestamps, name)
 		require.False(t, set.Next())
 	}
+}
+
+// After an unclean shutdown without a snapshot, the ingester replays Kafka from the retention period. Its checkpoint after
+// the replay records the offset it replayed to, so that a crash before the next periodic snapshot resumes from there
+// rather than replaying the retention period again.
+func TestIngester_MimirEngineCheckpointsTheReplayedOffsetAfterAnUncleanShutdown(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.BlocksStorageConfig.TSDB.Engine = mimir_tsdb.EngineMimirEngine
+	cfg.BlocksStorageConfig.TSDB.MimirEngineSnapshotInterval = time.Hour
+	cfg.BlocksStorageConfig.TSDB.Dir = t.TempDir()
+	cfg.IngestStorageConfig.KafkaConfig.ConsumerGroupOffsetCommitFileEnforced = true
+	// The committer doesn't write the offset file before the checkpoint after the replay.
+	cfg.IngestStorageConfig.KafkaConfig.ConsumerGroupOffsetCommitInterval = time.Hour
+	offsetFile := "kafka-offset.json"
+
+	// The tenant's data files are there, but no snapshot of its head.
+	engine, err := store.OpenEngine(filepath.Join(cfg.BlocksStorageConfig.TSDB.Dir, userID), userID, store.EngineOptions{Shards: 2})
+	require.NoError(t, err)
+	app := engine.Appender(t.Context())
+	_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "first"), 0, time.Now().UnixMilli(), 1, nil, nil, storage.AppendV2Options{})
+	require.NoError(t, err)
+	require.NoError(t, app.Commit())
+
+	ingester, _, _ := createTestIngesterWithIngestStorage(t, &cfg, validation.NewOverrides(defaultLimitsTestConfig(), nil), nil, nil, nil)
+	writer := ingest.NewWriter(cfg.IngestStorageConfig.KafkaConfig, log.NewNopLogger(), nil)
+	require.NoError(t, services.StartAndAwaitRunning(t.Context(), writer))
+	t.Cleanup(func() { require.NoError(t, services.StopAndAwaitTerminated(context.Background(), writer)) })
+	now := time.Now().UnixMilli()
+	for _, name := range []string{"first", "second"} {
+		req := mimirpb.ToWriteRequest([][]mimirpb.LabelAdapter{{{Name: model.MetricNameLabel, Value: name}}}, []mimirpb.Sample{{TimestampMs: now, Value: 1}}, nil, nil, mimirpb.API)
+		require.NoError(t, writer.WriteSync(t.Context(), cfg.IngestStorageConfig.KafkaConfig.Topic, ingester.ingestPartitionID, userID, req))
+	}
+	require.NoError(t, ingest.WriteOffsetFile(filepath.Join(cfg.BlocksStorageConfig.TSDB.Dir, offsetFile), ingester.ingestPartitionID, 1, ingester.logger))
+	require.NoError(t, services.StartAndAwaitRunning(t.Context(), ingester))
+	t.Cleanup(func() { require.NoError(t, services.StopAndAwaitTerminated(context.Background(), ingester)) })
+	require.Equal(t, uint64(2), ingester.getTSDB(userID).Head().NumSeries(), "the ingester replayed the partition from its start")
+
+	// Copy the live files to simulate a crash before either a periodic snapshot or a clean shutdown.
+	crashDir := t.TempDir()
+	require.NoError(t, os.CopyFS(crashDir, os.DirFS(cfg.BlocksStorageConfig.TSDB.Dir)))
+	restartCfg := defaultIngesterTestConfig(t)
+	restartCfg.BlocksStorageConfig.TSDB.Engine = mimir_tsdb.EngineMimirEngine
+	restarted, ring, err := prepareIngesterWithBlocksStorageAndLimits(t, restartCfg, defaultLimitsTestConfig(), nil, crashDir, nil)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, restarted, ring)
+	t.Cleanup(func() { require.NoError(t, services.StopAndAwaitTerminated(context.Background(), restarted)) })
+
+	db := restarted.getTSDB(userID)
+	require.NotNil(t, db)
+	require.JSONEq(t, `{"kafka-offset.json":1}`, string(restoredCheckpoint(db.db)), "the checkpoint records the replayed offset")
 }
