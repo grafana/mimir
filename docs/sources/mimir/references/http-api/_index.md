@@ -823,7 +823,7 @@ A metric family name that already ends with `_total` or `_info` isn't matched fo
 
 The returned `type`, `help`, and `unit` describe the metric family, not the individual series. For example, `http_request_duration_seconds_bucket` is reported with type `histogram`.
 
-When a metric family has more than one metadata record, Mimir uses one record for the family, and picks the same record for every request. A record whose type supports a suffix in the preceding list comes first. Then the record with the alphabetically first `help`, then `type`, then `unit` comes first. A suffixed metric name doesn't match when the record that Mimir picks has a type that doesn't support the suffix.
+When a metric family has more than one metadata record, Mimir uses one record for the family, and picks the same record for every request. A record whose type supports a suffix in the preceding list comes first. Then a record with a `help` comes before a record without one, and a record with a `unit` comes before a record without one. Then the record with the alphabetically first `help`, then `type`, then `unit` comes first. A suffixed metric name doesn't match when the record that Mimir picks has a type that doesn't support the suffix.
 
 If Mimir can't fetch the metadata, the results don't have metadata, and the response trailer includes a warning. With tenant federation, if Mimir can't fetch the metadata of a tenant, the results still have the metadata of the other tenants.
 

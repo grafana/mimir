@@ -951,6 +951,18 @@ func TestCompareMetricMetadata(t *testing.T) {
 			first:  metadata.Metadata{Type: model.MetricTypeCounter, Help: "b"},
 			second: metadata.Metadata{Type: model.MetricTypeGauge, Help: "a"},
 		},
+		"a type with suffixes before a help": {
+			first:  metadata.Metadata{Type: model.MetricTypeCounter},
+			second: metadata.Metadata{Type: model.MetricTypeGauge, Help: "a"},
+		},
+		"a help before an empty help": {
+			first:  metadata.Metadata{Type: model.MetricTypeCounter, Help: "b"},
+			second: metadata.Metadata{Type: model.MetricTypeCounter, Unit: "seconds"},
+		},
+		"a unit before an empty unit": {
+			first:  metadata.Metadata{Type: model.MetricTypeCounter, Help: "b", Unit: "seconds"},
+			second: metadata.Metadata{Type: model.MetricTypeCounter, Help: "a"},
+		},
 		"smaller help": {
 			first:  metadata.Metadata{Type: model.MetricTypeCounter, Help: "a"},
 			second: metadata.Metadata{Type: model.MetricTypeCounter, Help: "b"},

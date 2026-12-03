@@ -146,7 +146,7 @@ func TestUserMetricsMetadataRequest_LimitPerMetricOnePicksTheSameRecord(t *testi
 	}
 
 	// The set is a map with a random iteration order, so repeat the request.
-	want := []*mimirpb.MetricMetadata{{Type: mimirpb.COUNTER, MetricFamilyName: "x", Help: "b"}}
+	want := []*mimirpb.MetricMetadata{{Type: mimirpb.COUNTER, MetricFamilyName: "x", Help: "b", Unit: "seconds"}}
 	for range 100 {
 		require.Equal(t, want, mm.toClientMetadata(&client.MetricsMetadataRequest{Limit: 1, LimitPerMetric: 1, MetricNames: []string{"x"}}))
 	}
