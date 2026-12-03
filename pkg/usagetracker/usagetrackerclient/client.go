@@ -894,7 +894,8 @@ func newPartitionBatcher(partition int32, maxSeriesPerBatch int, logger log.Logg
 		userSeries:  nil,
 		seriesCount: 0,
 
-		flushChan:    make(chan struct{}),
+		// Buffered so a flush signal sent while the worker isn't waiting on it is not lost.
+		flushChan:    make(chan struct{}, 1),
 		stoppingChan: stopping,
 
 		trackerClient: trackerClient,
