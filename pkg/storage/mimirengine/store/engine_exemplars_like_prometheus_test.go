@@ -62,6 +62,35 @@ func TestEngineExemplarSameTimestampTieBreakMatchesPrometheus(t *testing.T) {
 	}
 }
 
+// Prometheus's exemplar storage rejects an exemplar with a label name twice, which the distributor doesn't check.
+func TestEngineExemplarDuplicateLabelNamesMatchesPrometheus(t *testing.T) {
+	const ts = int64(10) * 3_600_000
+	ctx := context.Background()
+	opts := differentialOptions{maxExemplars: 100}
+	engine := openEngine(t, t.TempDir(), opts, nil)
+	t.Cleanup(func() { require.NoError(t, engine.Close()) })
+	reference := openPrometheus(t, t.TempDir(), opts, nil)
+	t.Cleanup(func() { require.NoError(t, reference.db.Close()) })
+	lset := promlabels.FromStrings("__name__", "metric")
+	var builder promlabels.ScratchBuilder
+	builder.Add("trace_id", "a")
+	builder.Add("trace_id", "b")
+	duplicated := builder.Labels()
+	_, dup := duplicated.HasDuplicateLabelNames()
+	require.True(t, dup)
+	var errs [2]string
+	for side, head := range [2]headUnderTest{reference, engine} {
+		app := head.Appender(ctx)
+		ref, err := app.Append(0, lset, 0, ts, 1, nil, nil, storage.AppendV2Options{})
+		require.NoError(t, err)
+		_, err = app.AppendExemplars(ref, lset, []exemplar.Exemplar{{Labels: duplicated, Value: 1, Ts: ts, HasTs: true}})
+		errs[side] = fmt.Sprint(err)
+		require.NoError(t, app.Commit())
+	}
+	assert.Equal(t, errs[0], errs[1], "the exemplar append's error")
+	assert.Equal(t, storedExemplars(t, reference), storedExemplars(t, engine), "the stored exemplars")
+}
+
 func storedExemplars(t *testing.T, head headUnderTest) []string {
 	q, err := head.ExemplarQuerier(context.Background())
 	require.NoError(t, err)

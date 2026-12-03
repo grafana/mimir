@@ -586,6 +586,9 @@ func (a *engineAppender) AppendExemplars(ref storage.SeriesRef, lset promlabels.
 func (a *engineAppender) appendExemplar(id uint64, e exemplar.Exemplar) error {
 	a.startAt(e.Ts)
 	e.Labels = e.Labels.WithoutEmpty()
+	if l, dup := e.Labels.HasDuplicateLabelNames(); dup {
+		return fmt.Errorf("label name %q is not unique: %w", l, tsdb.ErrInvalidExemplar)
+	}
 	stored := toStoreExemplar(e)
 	hash, ok := a.e.hashOf(id)
 	if !ok {
