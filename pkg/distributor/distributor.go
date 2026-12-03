@@ -106,7 +106,7 @@ const (
 	ingestionRateLimitStalenessDuration = 24 * time.Hour
 
 	// prePushContextCheckInterval is how often per-timeseries loops in pre-push
-	// middlewares check ctx.Err(). Must be a power of two so modulo is a bitmask.
+	// middlewares check ctx.Err().
 	prePushContextCheckInterval = 1024
 )
 
@@ -1282,7 +1282,7 @@ func (d *Distributor) prePushRelabelMiddleware(next PushFunc) PushFunc {
 		var removeTsIndexes []int
 		lb := labels.NewBuilder(labels.EmptyLabels())
 		for tsIdx := 0; tsIdx < len(req.Timeseries); tsIdx++ {
-			if tsIdx&(prePushContextCheckInterval-1) == 0 {
+			if tsIdx%prePushContextCheckInterval == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -1338,7 +1338,7 @@ func (d *Distributor) prePushSortAndFilterMiddleware(next PushFunc) PushFunc {
 
 		var removeTsIndexes []int
 		for tsIdx := 0; tsIdx < len(req.Timeseries); tsIdx++ {
-			if tsIdx&(prePushContextCheckInterval-1) == 0 {
+			if tsIdx%prePushContextCheckInterval == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -1506,7 +1506,7 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 		kept := 0
 
 		for tsIdx := 0; tsIdx < len(req.Timeseries); tsIdx++ {
-			if tsIdx&(prePushContextCheckInterval-1) == 0 {
+			if tsIdx%prePushContextCheckInterval == 0 {
 				if err := ctx.Err(); err != nil {
 					// Clear the dead gap [kept:tsIdx] so Cleanup's ReuseSlice does not
 					// double-pool timeseries that were already reused or compacted into [:kept].
@@ -1670,7 +1670,7 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 		var valueTooLongSummaries labelValueTooLongSummaries
 
 		for tsIdx, ts := range req.Timeseries {
-			if tsIdx&(prePushContextCheckInterval-1) == 0 {
+			if tsIdx%prePushContextCheckInterval == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -1930,7 +1930,7 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 		)
 
 		for idx, series := range req.Timeseries {
-			if idx&(prePushContextCheckInterval-1) == 0 {
+			if idx%prePushContextCheckInterval == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
