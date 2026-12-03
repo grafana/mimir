@@ -45,7 +45,15 @@ func TestGenerate(t *testing.T) {
 	require.Len(t, names, cfg.Names)
 	require.InDelta(t, 40, float64(totalLen)/float64(cfg.Names), 2)
 
+	tenant.SortPartitionsByName()
+	for _, p := range tenant.ByPartition {
+		for i := 1; i < len(p); i++ {
+			require.Less(t, tenant.Name(p[i-1].Name), tenant.Name(p[i].Name))
+		}
+	}
+
 	again, err := Generate(cfg)
+	again.SortPartitionsByName()
 	require.NoError(t, err)
 	require.Equal(t, tenant.ByPartition, again.ByPartition, "same seed, same tenant")
 }

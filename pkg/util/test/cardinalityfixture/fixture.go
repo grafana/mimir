@@ -156,8 +156,7 @@ const filler = "abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz_abcdefghij
 // Name returns the metric name of the name at index i. Names are distinct, valid metric names, their sort order is
 // unrelated to rank, and their mean length is about MeanNameLen.
 func (t *Tenant) Name(i uint32) string {
-	// i*a mod 1e9 is a bijection on [0, 1e9) because a is coprime with 1e9.
-	prefix := fmt.Sprintf("m%09d_", (uint64(i)*387_420_489)%1_000_000_000)
+	prefix := fmt.Sprintf("m%09d_", nameKey(i))
 	mean := max(t.Config.MeanNameLen, len(prefix)+1)
 	spread := min(mean-len(prefix)-1, mean/3)
 	n := mean
@@ -171,6 +170,17 @@ func (t *Tenant) Name(i uint32) string {
 		b.WriteString(filler[:min(len(filler), n-b.Len())])
 	}
 	return b.String()
+}
+
+// nameKey orders names: names sort as their keys do, because the key is the fixed-width start of the name.
+// i*a mod 1e9 is a bijection on [0, 1e9) because a is coprime with 1e9.
+func nameKey(i uint32) uint64 { return (uint64(i) * 387_420_489) % 1_000_000_000 }
+
+// SortPartitionsByName sorts each partition's counts by name, as an ingester lists label values.
+func (t *Tenant) SortPartitionsByName() {
+	for _, p := range t.ByPartition {
+		sort.Slice(p, func(a, b int) bool { return nameKey(p[a].Name) < nameKey(p[b].Name) })
+	}
 }
 
 // TotalSeries returns the tenant's series count.
