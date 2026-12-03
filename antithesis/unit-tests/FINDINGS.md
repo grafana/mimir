@@ -119,3 +119,19 @@ Compute budget for this task: 300 compute hours.
     "4194305"`), the test assumed the asynchronous cancellation reached the query before the
     5-chunk body was sent. The mock now blocks after the cancellation, and the test holds each body
     chunk until the query's context is done; a mutant that ignores cancellation still fails it.
+
+### Open
+
+11. **blockbuilder: `TestBlockBuilder/with_concurrent_fetchers/*` failed 3 times, cause unknown.**
+    Whole-package runs in run `3a8456a5…-67-43` (`GOMAXPROCS=1` and `8`). The failing assertion was
+    cut off by the excerpt logic of that run's driver, and ~2,000 local runs under heavy scheduling
+    perturbation didn't reproduce it. Consumption completed normally in both failing logs, so it
+    fails during compaction, upload or the checks after them. The next write-shard run, with
+    assertion lines first in excerpts, should show it. Two things found while reading the code,
+    neither linked to the failure:
+    - `consumePartitionSection` (`pkg/blockbuilder/blockbuilder.go`) doesn't wait for its prefetch
+      goroutine to exit: the deferred `<-fetches` takes one value, after which the goroutine can
+      call `PollFetches` again while `Stop()` runs, a possible data race on `lastReturnedOffset`.
+    - `uploadBlocks` returns at the first block with no samples instead of skipping it, so it
+      would skip the tenant's remaining blocks. Unreachable in practice as far as we can tell:
+      `metas` come from `db.Blocks()` after compaction, and the TSDB compactor deletes empty blocks.
