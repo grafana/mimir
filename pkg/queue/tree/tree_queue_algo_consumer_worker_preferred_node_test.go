@@ -157,6 +157,30 @@ func TestConsumerWorkerPreferredNodeAlgo_DequeueOrder(t *testing.T) {
 	}
 }
 
+// When every node exists, WalkPosition gives the position of each node in the dequeue order of the worker.
+func TestWalkPosition(t *testing.T) {
+	for _, nodeOrder := range [][]string{
+		{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode},
+		{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, "strong-read-consistency", unknownNode},
+	} {
+		for workerID := range 12 {
+			visits := &visitAlgo{}
+			tree, err := NewTree(NewConsumerWorkerPreferredNodeAlgo(nodeOrder), visits)
+			require.NoError(t, err)
+			for _, node := range nodeOrder {
+				require.NoError(t, tree.EnqueueBackByPath(QueuePath{node, "tenant-1"}, node))
+			}
+
+			_, obj := tree.Dequeue(&DequeueArgs{WorkerID: workerID})
+			require.Nil(t, obj)
+			require.Len(t, visits.visits, len(nodeOrder))
+			for position, node := range visits.visits {
+				require.Equal(t, position, WalkPosition(nodeOrder, workerID, node), "node order %v, worker %d, node %s", nodeOrder, workerID, node)
+			}
+		}
+	}
+}
+
 // A child node outside nodeOrder would never be dequeued, so the algorithm panics for it.
 func TestConsumerWorkerPreferredNodeAlgo_ChildOutsideNodeOrderPanics(t *testing.T) {
 	tree, err := NewTree(newConsumerWorkerPreferredNodeAlgoForTest(), NewRoundRobinState())

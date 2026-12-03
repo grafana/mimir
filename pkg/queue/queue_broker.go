@@ -8,6 +8,7 @@ package queue
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -63,11 +64,13 @@ type queueBroker struct {
 	preferredQueueDimensions []string
 }
 
-// dimensionCountersKey holds the queue dimension of a dequeue and the preferred queue dimension of
-// the consumer-worker. The preferred queue dimension is empty without preferred queue dimensions.
+// dimensionCountersKey holds the queue dimension of a dequeue, the preferred queue dimension of the
+// consumer-worker, and the position of the queue dimension in the walk of the consumer-worker.
+// The preferred queue dimension and the walk position are empty without preferred queue dimensions.
 type dimensionCountersKey struct {
 	dimension          string
 	preferredDimension string
+	walks              string
 }
 
 type dimensionCounters struct {
@@ -115,7 +118,7 @@ func newQueueBroker(
 	}
 	if dimensionMetrics != nil {
 		for _, dim := range preferredQueueDimensions {
-			qb.dimensionCounters(dimensionCountersKey{dimension: dim, preferredDimension: dim})
+			qb.dimensionCounters(dimensionCountersKey{dimension: dim, preferredDimension: dim, walks: "0"})
 		}
 	}
 
@@ -127,16 +130,8 @@ func (qb *queueBroker) dimensionCounters(key dimensionCountersKey) dimensionCoun
 	if counters, ok := qb.countersByDimension[key]; ok {
 		return counters
 	}
-	var outcome string
-	switch key.preferredDimension {
-	case "":
-	case key.dimension:
-		outcome = "preferred"
-	default:
-		outcome = "walk"
-	}
 	counters := dimensionCounters{
-		dequeues:      qb.dimensionMetrics.Dequeues.WithLabelValues(key.dimension, key.preferredDimension, outcome),
+		dequeues:      qb.dimensionMetrics.Dequeues.WithLabelValues(key.dimension, key.preferredDimension, key.walks),
 		nodeDeletions: qb.dimensionMetrics.NodeDeletions.WithLabelValues(key.dimension),
 	}
 	qb.countersByDimension[key] = counters
@@ -307,13 +302,15 @@ func (qb *queueBroker) dequeueItemForConsumer(
 	item := queueElement.(*tenantItem)
 	tenantID := item.tenantID
 
-	// queuePath[0] is the queue dimension. The tree deletes the dimension's node when the dequeue
-	// empties it.
+	// queuePath[0] is the queue dimension. Without preferred queue dimensions, the tree deletes the
+	// dimension's node when the dequeue empties it.
 	if qb.dimensionMetrics != nil {
-		counters := qb.dimensionCounters(dimensionCountersKey{
-			dimension:          queuePath[0],
-			preferredDimension: tree.PreferredNode(qb.preferredQueueDimensions, dequeueReq.WorkerID),
-		})
+		key := dimensionCountersKey{dimension: queuePath[0]}
+		if len(qb.preferredQueueDimensions) > 0 {
+			key.preferredDimension = tree.PreferredNode(qb.preferredQueueDimensions, dequeueReq.WorkerID)
+			key.walks = strconv.Itoa(tree.WalkPosition(qb.preferredQueueDimensions, dequeueReq.WorkerID, queuePath[0]))
+		}
+		counters := qb.dimensionCounters(key)
 		counters.dequeues.Inc()
 		if qb.tree.GetNode(queuePath[:1]) == nil {
 			counters.nodeDeletions.Inc()

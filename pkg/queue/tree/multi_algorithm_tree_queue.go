@@ -68,8 +68,19 @@ func (t *MultiAlgorithmTreeQueue) ItemCount() int {
 	return t.rootNode.ItemCount()
 }
 
+// IsEmpty reports whether the tree holds no item. It checks the root and the nodes of the first layer.
+// The first layer can hold empty nodes, because ConsumerWorkerPreferredNodeAlgo keeps them.
+// The other algorithms delete a node when a dequeue empties it.
 func (t *MultiAlgorithmTreeQueue) IsEmpty() bool {
-	return t.rootNode.IsEmpty()
+	if t.rootNode.isLeaf() {
+		return t.rootNode.IsEmpty()
+	}
+	for _, child := range t.rootNode.queueMap {
+		if !child.IsEmpty() {
+			return false
+		}
+	}
+	return true
 }
 
 // Dequeue removes and returns an item from the front of the next appropriate Node in the MultiAlgorithmTreeQueue,

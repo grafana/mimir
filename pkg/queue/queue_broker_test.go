@@ -1105,7 +1105,7 @@ func TestQueueBroker_RejectedPlainEnqueueDoesNotDuplicateTenantOrderEntry(t *tes
 }
 
 // With preferred queue dimensions, a worker keeps its preferred queue dimension
-// when the tree deletes the empty node of that dimension and creates it again.
+// when the node of that dimension empties and gets requests again.
 func TestQueueBroker_PreferredQueueDimensions(t *testing.T) {
 	qb := newQueueBroker(10, 0, nil, testPreferredQueueDimensions)
 	qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1"))

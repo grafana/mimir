@@ -1104,7 +1104,7 @@ func TestSchedulerQueryComponentQueueMetrics(t *testing.T) {
 	const (
 		dequeuesName   = "cortex_query_scheduler_query_component_queue_dequeues_total"
 		dequeuesHeader = `
-			# HELP cortex_query_scheduler_query_component_queue_dequeues_total Total number of times that querier workers dequeued a request, per query component queue. With -query-scheduler.preferred-query-component-enabled, preferred_query_component is the preferred query component of the worker. walks is the position of the queue in the walk of the worker. It is 0 for the queue of the preferred query component, 1 for the first queue of the walk, 2 for the second, and so on. Without the flag, both labels are empty.
+			# HELP cortex_query_scheduler_query_component_queue_dequeues_total Total number of times that querier workers dequeued a request, per query component queue. With -query-scheduler.preferred-query-component-enabled, preferred_query_component is the preferred query component of the worker. walks is the position of the queue in the walk of the worker. It is 0 for the queue of the preferred query component, 1 for the first queue of the walk, and so on. Without the flag, both labels are empty.
 			# TYPE cortex_query_scheduler_query_component_queue_dequeues_total counter
 `
 		deletionsName   = "cortex_query_scheduler_query_component_queue_deletions_total"
@@ -1201,7 +1201,7 @@ func TestSchedulerQueryComponentQueueMetrics_PreferredQueryComponent(t *testing.
 
 	// Each preferred query component has a preferred series before its first dequeue.
 	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
-		# HELP cortex_query_scheduler_query_component_queue_dequeues_total Total number of times that querier workers dequeued a request, per query component queue. With -query-scheduler.preferred-query-component-enabled, preferred_query_component is the preferred query component of the worker. walks is the position of the queue in the walk of the worker. It is 0 for the queue of the preferred query component, 1 for the first queue of the walk, 2 for the second, and so on. Without the flag, both labels are empty.
+		# HELP cortex_query_scheduler_query_component_queue_dequeues_total Total number of times that querier workers dequeued a request, per query component queue. With -query-scheduler.preferred-query-component-enabled, preferred_query_component is the preferred query component of the worker. walks is the position of the queue in the walk of the worker. It is 0 for the queue of the preferred query component, 1 for the first queue of the walk, and so on. Without the flag, both labels are empty.
 		# TYPE cortex_query_scheduler_query_component_queue_dequeues_total counter
 		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="ingester",query_component="ingester",walks="0"} 1
 		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="ingester-and-store-gateway",query_component="ingester-and-store-gateway",walks="0"} 0

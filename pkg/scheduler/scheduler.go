@@ -238,11 +238,11 @@ func NewScheduler(cfg Config, limits Limits, log log.Logger, registerer promethe
 	queryComponentQueueMetrics := &queue.DimensionMetrics{
 		Dequeues: promauto.With(registerer).NewCounterVec(prometheus.CounterOpts{
 			Name: "cortex_query_scheduler_query_component_queue_dequeues_total",
-			Help: "Total number of times that querier workers dequeued a request, per query component queue. With -query-scheduler.preferred-query-component-enabled, preferred_query_component is the preferred query component of the worker. The outcome is preferred for a dequeue from the queue of that query component, and walk for a dequeue from another queue. Without the flag, both labels are empty.",
-		}, []string{"query_component", "preferred_query_component", "outcome"}),
+			Help: "Total number of times that querier workers dequeued a request, per query component queue. With -query-scheduler.preferred-query-component-enabled, preferred_query_component is the preferred query component of the worker. walks is the position of the queue in the walk of the worker. It is 0 for the queue of the preferred query component, 1 for the first queue of the walk, and so on. Without the flag, both labels are empty.",
+		}, []string{"query_component", "preferred_query_component", "walks"}),
 		NodeDeletions: promauto.With(registerer).NewCounterVec(prometheus.CounterOpts{
 			Name: "cortex_query_scheduler_query_component_queue_deletions_total",
-			Help: "Total number of times that a dequeue emptied a query component queue and deleted it.",
+			Help: "Total number of times that a dequeue emptied a query component queue and deleted it. With -query-scheduler.preferred-query-component-enabled, the query-scheduler keeps the query component queues, so this counter stays at 0.",
 		}, []string{"query_component"}),
 	}
 	for _, queryComponent := range []string{ingesterQueueDimension, storeGatewayQueueDimension, ingesterAndStoreGatewayQueueDimension, queue.UnknownDimension} {

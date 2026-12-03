@@ -72,11 +72,13 @@ type DimensionMetrics struct {
 	// Dequeues counts the dequeues, per queue dimension. An item that goes back to the queue after a
 	// failed dispatch counts again at its next dequeue. It must have 3 labels with either root algorithm.
 	// With preferred queue dimensions, the second label is the preferred queue dimension of the
-	// consumer-worker. The third label is preferred for a dequeue from that queue dimension, and walk for
-	// a dequeue from another queue dimension. With the queue priority algorithm, both labels are empty.
+	// consumer-worker. The third label is the position of the queue dimension in the walk of the
+	// consumer-worker: 0 for its preferred queue dimension, 1 for the first queue dimension of the walk,
+	// and so on. With the queue priority algorithm, both labels are empty.
 	Dequeues *prometheus.CounterVec
 	// NodeDeletions counts the dequeues that emptied and deleted the node of a queue dimension. It
-	// must have exactly one label.
+	// must have exactly one label. With preferred queue dimensions, the tree keeps the nodes, so it
+	// stays at 0.
 	NodeDeletions *prometheus.CounterVec
 }
 
