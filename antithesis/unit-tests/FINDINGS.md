@@ -442,3 +442,12 @@ Compute budget for this task: 300 compute hours. Used through the verification r
     a 1 h delay. In production a backward skip only keeps partial blocks longer (the safe
     direction); deleting a block still being uploaded would need hours of skew against the 4 h
     minimum delay.
+
+40. **mimirpb: ref leak test assumed a freed buffer's address isn't reused** (fixed).
+    `TestInstrumentRefLeaks`, shuffled package run in `29ca11a5…-67-43`, `GOMAXPROCS=1`: the read of
+    a reference into a freed buffer didn't fault. In tests the global codec unmaps freed buffers
+    immediately (`BeforeReusePeriod: 0`), so another mapping from any thread (instrumented buffers of
+    leftover goroutines, the race runtime) can reuse the address before the read. Proven on Linux by
+    mapping one page right after `FreeBuffer`: the identical assertion fails. The test now checks
+    the fault with a codec that keeps freed pages mapped with `PROT_NONE` (as production's 2 m
+    default does) and the metrics with a codec of its own, which also makes it pass `-count>1`.
