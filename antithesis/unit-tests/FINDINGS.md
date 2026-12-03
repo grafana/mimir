@@ -1,6 +1,6 @@
 # Findings from running the unit tests in Antithesis
 
-Compute budget for this task: 300 compute hours.
+Compute budget for this task: 300 compute hours. Used through the verification round: 219.3.
 
 ## Runs
 
@@ -12,11 +12,11 @@ Compute budget for this task: 300 compute hours.
 | `49af83642ab3ca7722cfb6b03b2ee0ed-67-43` | rest | 24.3 | 66 pass, 8 fail: alertmanager, continuoustest, mimir, ruler, usagestats (all fixed), limiter tests reaching `assert.Unreachable` on purpose (now skipped), and setup properties |
 | `9661de0beb966fe0a526dbe53776e69d-67-43` | tools | 24.3 | 55 pass, 4 fail: mimirtool (fixed), sync-upstream-promql-tests (needed git, now installed), and setup properties |
 | `471eca382f8c9704e596333f7b22c196-67-43` | query | ~24 | 50 pass, 4 fail: queue, scheduler (both fixed after this build), and setup properties |
-| `297f97a1560fc319db9c8de32582a46c-67-43` | write | 24 | verification round, all fixes so far: in progress |
-| `871f3a2a1e5f3a9c22e4f5693ebb99d0-67-43` | rest | 24 | verification round: in progress |
-| `fc0b66f0beaba5cf2a7ee70ba9dab66a-67-43` | query | 12 | verification round: in progress |
-| `5c66760d6261df1f55ffa03d598442f6-67-43` | tools | 12 | verification round: in progress |
-| `8aba2c4b2242b9e544bc5b61ec128c94-67-43` | read | 12 | verification round: in progress |
+| `297f97a1560fc319db9c8de32582a46c-67-43` | write | 24.3 | verification round: 76 pass, 5 fail: compactor, distributor (Kafka helper), ingester, usagetracker (all fixed after this build) |
+| `871f3a2a1e5f3a9c22e4f5693ebb99d0-67-43` | rest | 24.3 | verification round: api, mimir, ruler, usagestats failures (all fixed after this build) |
+| `fc0b66f0beaba5cf2a7ee70ba9dab66a-67-43` | query | 12.3 | verification round: 51 pass, 3 fail: frontend/v2, scheduler (both fixed after this build), and setup properties |
+| `5c66760d6261df1f55ffa03d598442f6-67-43` | tools | 12.3 | verification round: no test failures (57 pass; the only failures were the network property and the since-removed "a unit test run fails") |
+| `8aba2c4b2242b9e544bc5b61ec128c94-67-43` | read | 12.3 | verification round: no test failures (63 pass, same two non-test failures) |
 
 ## Harness and tooling issues
 
