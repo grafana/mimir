@@ -1,6 +1,6 @@
 # Findings from running the unit tests in Antithesis
 
-Compute budget for this task: 300 compute hours; about 293 used across 15 runs.
+Compute budget for this task: 300 compute hours; about 292 used across 15 runs (280.2 for the first 14, and the 12-hour cap of the last, whose usage wasn't posted yet).
 
 ## Summary
 
