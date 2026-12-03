@@ -60,6 +60,8 @@ type rw2Source struct {
 	// labels with a few symbols, which are looked up once rather than for every series.
 	nameIDs   []uint32
 	valueTags []uint64
+	// The series AppendRW2 appends the floats of.
+	fast []int
 }
 
 // absentName is a symbol no label name has: no series has a label of that name.
@@ -451,7 +453,8 @@ func (r *RW2Record) subsetFields(indices []int, visit func(raw []byte)) {
 // them. Series with nothing to append are neither.
 func (e *Engine) AppendRW2(record *RW2Record, minTimestampMs, maxTimestampMs, ingestedAtMs int64, otlp bool, sink FloatSink) (leftover []int, ingested int, err error) {
 	source := record.source
-	fast := make([]int, 0, len(source.series))
+	// Pooled with the source: a record's own slice was most of what appending its floats allocated.
+	fast := slices.Grow(source.fast[:0], len(source.series))
 	for index := range source.series {
 		switch series := &source.series[index]; {
 		case series.other:
@@ -461,6 +464,11 @@ func (e *Engine) AppendRW2(record *RW2Record, minTimestampMs, maxTimestampMs, in
 		}
 	}
 	rest, ingested, err := e.appendFloats(source, fast, minTimestampMs, maxTimestampMs, ingestedAtMs, otlp, sink)
+	source.fast = fast[:0]
+	if len(rest) > 0 && &rest[0] == &fast[0] {
+		// The leftover may outlive the record, whose source goes back to the pool.
+		rest = slices.Clone(rest)
+	}
 	if len(leftover) == 0 {
 		return rest, ingested, err
 	}
