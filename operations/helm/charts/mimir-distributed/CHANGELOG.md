@@ -55,6 +55,15 @@ Entries should include a reference to the Pull Request that introduced the chang
 * [BUGFIX] Kafka: set `KAFKA_MESSAGE_MAX_BYTES` to `16000000` on the bundled broker, as recommended in the Kafka backend documentation. Previously the broker used Kafka's 1 MB default, so it rejected records and batches larger than that with `MESSAGE_TOO_LARGE`, while Mimir produces up to about 16 MB. The value can be overridden through `kafka.env`. #16804
 * [BUGFIX] Ingester, store-gateway: fix scaling down one zone immediately scaling down the later zones. The chart now only derives the `grafana.com/rollout-downscale-leader` annotation from the previous zone when both zones set `prepareDownscale: true` and `rollout_operator.webhooks.enabled` is true. Previously, zones overridden without `prepareDownscale`, or with webhooks disabled, also got a leader and copied its downscales with no delay. Zones without a leader scale independently, including for scale-ups. To keep zone-by-zone downscaling, set `prepareDownscale: true` on every zone you override. If you run the rollout-operator outside this chart (`rollout_operator.enabled: false`) with its webhooks, set `rollout_operator.webhooks.enabled: true`. #16899
 
+## 6.2.3
+
+* [CHANGE] Upgrade Mimir to [3.2.7](https://github.com/grafana/mimir/releases/tag/mimir-3.2.7) for security and bug fixes. #17569
+* [BUGFIX] Ingester, store-gateway: fix scaling down one zone immediately scaling down the later zones. The chart now only derives the `grafana.com/rollout-downscale-leader` annotation from the previous zone when both zones set `prepareDownscale: true` and `rollout_operator.webhooks.enabled` is true. Previously, zones overridden without `prepareDownscale`, or with webhooks disabled, also got a leader and copied its downscales with no delay. Zones without a leader scale independently, including for scale-ups. To keep zone-by-zone downscaling, set `prepareDownscale: true` on every zone you override. If you run the rollout-operator outside this chart (`rollout_operator.enabled: false`) with its webhooks, set `rollout_operator.webhooks.enabled: true`. #16899
+
+## 6.2.2
+
+* [CHANGE] Upgrade Mimir to [3.2.3](https://github.com/grafana/mimir/releases/tag/mimir-3.2.3) for security fixes. #16976
+
 ## 6.2.1
 
 * [CHANGE] Upgrade Mimir to [3.2.1](https://github.com/grafana/mimir/blob/release-3.2/CHANGELOG.md). #16803

@@ -2579,7 +2579,7 @@
           "kind": "field",
           "name": "max_concurrent",
           "required": false,
-          "desc": "The number of workers running in each querier process. This setting limits the maximum number of concurrent queries in each querier. The minimum value is four; lower values are ignored and set to the minimum",
+          "desc": "The number of workers running in each querier process. This setting limits the maximum number of concurrent queries in each querier. The minimum value is four per in-use query-scheduler, or five when -querier.strong-read-consistency-queue-enabled is true; lower values are ignored and set to the minimum",
           "fieldValue": null,
           "fieldDefaultValue": 8,
           "fieldFlag": "querier.max-concurrent",
@@ -4805,12 +4805,12 @@
             },
             {
               "kind": "field",
-              "name": "create_partitions_with_derived_tokens",
+              "name": "use_derived_tokens",
               "required": false,
-              "desc": "When the ingester creates its partition, create it with tokens that are derived from the partition ID instead of storing the tokens in the partition ring. Only ingesters, which create partitions, read this flag. Before you enable it, ensure that -ingester.partition-ring.max-derived-token-partitions is applied to all partition ring readers and ingesters, with a value higher than the highest partition ID.",
+              "desc": "Use tokens that are derived from the partition ID instead of storing the tokens in the partition ring. At startup, the ingester switches its partition to the configured token scheme. Only ingesters, which manage partitions, read this flag. Before you enable it, ensure that -ingester.partition-ring.max-derived-token-partitions is applied to all partition ring readers and ingesters, with a value higher than the highest partition ID.",
               "fieldValue": null,
               "fieldDefaultValue": false,
-              "fieldFlag": "ingester.partition-ring.create-partitions-with-derived-tokens",
+              "fieldFlag": "ingester.partition-ring.use-derived-tokens",
               "fieldType": "boolean",
               "fieldCategory": "experimental"
             },
@@ -5667,6 +5667,17 @@
           "fieldFlag": "ingester.label-churn-enabled",
           "fieldType": "boolean",
           "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
+          "name": "log_series_with_floats_and_histograms",
+          "required": false,
+          "desc": "When enabled, the ingester logs the tenant and labels of series in write requests that have both float samples and native histograms. Logs are sampled according to -ingester.error-sample-rate.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "ingester.log-series-with-floats-and-histograms",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
         }
       ],
       "fieldValue": null,
@@ -6116,8 +6127,7 @@
           "fieldValue": null,
           "fieldDefaultValue": true,
           "fieldFlag": "ingester.native-histograms-ingestion-enabled",
-          "fieldType": "boolean",
-          "fieldCategory": "experimental"
+          "fieldType": "boolean"
         },
         {
           "kind": "field",
@@ -8564,6 +8574,17 @@
           ],
           "fieldValue": null,
           "fieldDefaultValue": null
+        },
+        {
+          "kind": "field",
+          "name": "strong_read_consistency_queue_enabled",
+          "required": false,
+          "desc": "Open at least 5 querier-worker connections to each query-scheduler, up from 4, so that the strong read consistency queue of each query-scheduler has a prioritized querier-worker. Enable it on every querier before you enable -query-frontend.strong-read-consistency-queue-enabled.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "querier.strong-read-consistency-queue-enabled",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
         }
       ],
       "fieldValue": null,
@@ -9037,10 +9058,21 @@
           "kind": "field",
           "name": "queue_reservation_enabled",
           "required": false,
-          "desc": "Reserve query-scheduler queue slots for the remote execution sub-requests of a query evaluation, before the query-frontend sends them. A reservation holds the smaller of -querier.max-query-parallelism and the number of sub-requests. Requires -query-frontend.enable-remote-execution and -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results, and -query-frontend.use-mimir-query-engine-for-sharding when sharding is enabled. A sub-request that waits for -querier.max-query-parallelism can fail the query when the query-frontend reads the response of another sub-request for longer than -query-scheduler.queue-reservation-timeout. Set the timeout longer than the longest such read. Only query-schedulers with -query-scheduler.queue-reservation-enabled receive reservations.",
+          "desc": "Reserve query-scheduler queue slots for the remote execution sub-requests of a query evaluation, before the query-frontend sends them. A reservation holds the smaller of -querier.max-query-parallelism and the number of sub-requests. An evaluation with one sub-request does not reserve, and its sub-request uses the plain enqueue. Requires -query-frontend.enable-remote-execution and -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results, and -query-frontend.use-mimir-query-engine-for-sharding when sharding is enabled. A sub-request that waits for -querier.max-query-parallelism can fail the query when the query-frontend reads the response of another sub-request for longer than -query-scheduler.queue-reservation-timeout. Set the timeout longer than the longest such read. Only query-schedulers with -query-scheduler.queue-reservation-enabled receive reservations.",
           "fieldValue": null,
           "fieldDefaultValue": false,
           "fieldFlag": "query-frontend.queue-reservation-enabled",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
+          "name": "strong_read_consistency_queue_enabled",
+          "required": false,
+          "desc": "Send range, instant, query cost, label names, label values and MQE remote execution requests with strong read consistency to their own query-scheduler queue, unless they query only store-gateways. Enable it only after every querier runs with -querier.strong-read-consistency-queue-enabled.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "query-frontend.strong-read-consistency-queue-enabled",
           "fieldType": "boolean",
           "fieldCategory": "experimental"
         },
@@ -9928,6 +9960,17 @@
             },
             {
               "kind": "field",
+              "name": "api_versions_max_version",
+              "required": false,
+              "desc": "The highest ApiVersions request version the Kafka client sends, up to the highest version the client supports. The default of 4 keeps the client compatible with Kafka-compatible backends that close the connection on ApiVersions v5, such as WarpStream. 0 removes the cap, so the client sends the highest version it supports. All other requests stay capped at Kafka 3.9.",
+              "fieldValue": null,
+              "fieldDefaultValue": 4,
+              "fieldFlag": "ingest-storage.kafka.api-versions-max-version",
+              "fieldType": "int",
+              "fieldCategory": "experimental"
+            },
+            {
+              "kind": "field",
               "name": "warpstream_health_check_slow_multiplier",
               "required": false,
               "desc": "Mark an agent as slow when its window-average latency exceeds this multiple of the cluster baseline. Only applies when -ingest-storage.kafka.backend=warpstream.",
@@ -10365,11 +10408,33 @@
               "kind": "field",
               "name": "producer_max_record_size_bytes",
               "required": false,
-              "desc": "The maximum size of a Kafka record data that should be generated by the producer. An incoming write request larger than this size is split into multiple Kafka records. We strongly recommend to not change this setting unless for testing purposes.",
+              "desc": "The target maximum size of Kafka record data generated by the producer. Larger write requests are split between timeseries and metadata items. An individual item cannot be split and may exceed this target. Reserve at least 16384 bytes below producer-max-batch-size-bytes for Kafka framing.",
               "fieldValue": null,
               "fieldDefaultValue": 15983616,
               "fieldFlag": "ingest-storage.kafka.producer-max-record-size-bytes",
               "fieldType": "int"
+            },
+            {
+              "kind": "field",
+              "name": "producer_max_batch_size_bytes",
+              "required": false,
+              "desc": "The maximum uncompressed size of a Kafka record batch for one topic-partition. Reserve at least 16384 bytes below producer-max-request-size-bytes for Kafka request framing.",
+              "fieldValue": null,
+              "fieldDefaultValue": 16000000,
+              "fieldFlag": "ingest-storage.kafka.producer-max-batch-size-bytes",
+              "fieldType": "int",
+              "fieldCategory": "advanced"
+            },
+            {
+              "kind": "field",
+              "name": "producer_max_request_size_bytes",
+              "required": false,
+              "desc": "The maximum size of a Kafka Produce request, including batches for multiple partitions. Configure this below the broker's request size limit. Only supported with the kafka backend; leave the default with warpstream.",
+              "fieldValue": null,
+              "fieldDefaultValue": 104857600,
+              "fieldFlag": "ingest-storage.kafka.producer-max-request-size-bytes",
+              "fieldType": "int",
+              "fieldCategory": "advanced"
             },
             {
               "kind": "field",
@@ -13211,12 +13276,12 @@
                   "kind": "field",
                   "name": "max_idle_file_handles",
                   "required": false,
-                  "desc": "Maximum number of idle file handles the store-gateway keeps open for each index-header file.",
+                  "desc": "Maximum number of idle file handles the store-gateway keeps open for each index-header file. Deprecated: has no effect (the store-gateway keeps a single shared file handle open for each loaded index-header).",
                   "fieldValue": null,
                   "fieldDefaultValue": 1,
                   "fieldFlag": "blocks-storage.bucket-store.index-header.max-idle-file-handles",
                   "fieldType": "int",
-                  "fieldCategory": "advanced"
+                  "fieldCategory": "deprecated"
                 },
                 {
                   "kind": "field",
@@ -18318,6 +18383,17 @@
           "fieldDefaultValue": true,
           "fieldFlag": "ruler.rule-evaluation-write-enabled",
           "fieldType": "boolean",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
+          "name": "list_rules_encode_concurrency",
+          "required": false,
+          "desc": "Maximum number of namespaces that one list rule groups API request encodes at the same time. Each request that runs at the same time uses its own workers. A value of 1 or less encodes all namespaces in one pass.",
+          "fieldValue": null,
+          "fieldDefaultValue": 0,
+          "fieldFlag": "ruler.list-rules-encode-concurrency",
+          "fieldType": "int",
           "fieldCategory": "experimental"
         }
       ],

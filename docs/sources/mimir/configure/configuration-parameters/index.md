@@ -1521,15 +1521,15 @@ partition_ring:
   # CLI flag: -ingester.partition-ring.delete-inactive-partition-after
   [delete_inactive_partition_after: <duration> | default = 13h]
 
-  # (experimental) When the ingester creates its partition, create it with
-  # tokens that are derived from the partition ID instead of storing the tokens
-  # in the partition ring. Only ingesters, which create partitions, read this
-  # flag. Before you enable it, ensure that
+  # (experimental) Use tokens that are derived from the partition ID instead of
+  # storing the tokens in the partition ring. At startup, the ingester switches
+  # its partition to the configured token scheme. Only ingesters, which manage
+  # partitions, read this flag. Before you enable it, ensure that
   # -ingester.partition-ring.max-derived-token-partitions is applied to all
   # partition ring readers and ingesters, with a value higher than the highest
   # partition ID.
-  # CLI flag: -ingester.partition-ring.create-partitions-with-derived-tokens
-  [create_partitions_with_derived_tokens: <boolean> | default = false]
+  # CLI flag: -ingester.partition-ring.use-derived-tokens
+  [use_derived_tokens: <boolean> | default = false]
 
   # (experimental) Partitions with an ID lower than this value can use derived
   # tokens. Set it on all partition ring readers and ingesters. Components that
@@ -1903,6 +1903,12 @@ label_values_count:
 # label name that shows how many new series the new values of the label create.
 # CLI flag: -ingester.label-churn-enabled
 [label_churn_enabled: <boolean> | default = false]
+
+# (experimental) When enabled, the ingester logs the tenant and labels of series
+# in write requests that have both float samples and native histograms. Logs are
+# sampled according to -ingester.error-sample-rate.
+# CLI flag: -ingester.log-series-with-floats-and-histograms
+[log_series_with_floats_and_histograms: <boolean> | default = false]
 ```
 
 ### querier
@@ -2154,7 +2160,9 @@ store_gateway_client:
 
 # The number of workers running in each querier process. This setting limits the
 # maximum number of concurrent queries in each querier. The minimum value is
-# four; lower values are ignored and set to the minimum
+# four per in-use query-scheduler, or five when
+# -querier.strong-read-consistency-queue-enabled is true; lower values are
+# ignored and set to the minimum
 # CLI flag: -querier.max-concurrent
 [max_concurrent: <int> | default = 8]
 
@@ -2476,7 +2484,9 @@ The `frontend` block configures the query-frontend.
 # (experimental) Reserve query-scheduler queue slots for the remote execution
 # sub-requests of a query evaluation, before the query-frontend sends them. A
 # reservation holds the smaller of -querier.max-query-parallelism and the number
-# of sub-requests. Requires -query-frontend.enable-remote-execution and
+# of sub-requests. An evaluation with one sub-request does not reserve, and its
+# sub-request uses the plain enqueue. Requires
+# -query-frontend.enable-remote-execution and
 # -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results, and
 # -query-frontend.use-mimir-query-engine-for-sharding when sharding is enabled.
 # A sub-request that waits for -querier.max-query-parallelism can fail the query
@@ -2486,6 +2496,13 @@ The `frontend` block configures the query-frontend.
 # -query-scheduler.queue-reservation-enabled receive reservations.
 # CLI flag: -query-frontend.queue-reservation-enabled
 [queue_reservation_enabled: <boolean> | default = false]
+
+# (experimental) Send range, instant, query cost, label names, label values and
+# MQE remote execution requests with strong read consistency to their own
+# query-scheduler queue, unless they query only store-gateways. Enable it only
+# after every querier runs with -querier.strong-read-consistency-queue-enabled.
+# CLI flag: -query-frontend.strong-read-consistency-queue-enabled
+[strong_read_consistency_queue_enabled: <boolean> | default = false]
 
 # (advanced) Split range queries by an interval and execute in parallel. You
 # should use a multiple of 24 hours to optimize querying blocks. 0 to disable
@@ -3313,6 +3330,12 @@ tenant_federation:
 # false.
 # CLI flag: -ruler.rule-evaluation-write-enabled
 [rule_evaluation_write_enabled: <boolean> | default = true]
+
+# (experimental) Maximum number of namespaces that one list rule groups API
+# request encodes at the same time. Each request that runs at the same time uses
+# its own workers. A value of 1 or less encodes all namespaces in one pass.
+# CLI flag: -ruler.list-rules-encode-concurrency
+[list_rules_encode_concurrency: <int> | default = 0]
 ```
 
 ### ruler_storage
@@ -4150,6 +4173,13 @@ grpc_client_config:
 # query-scheduler.
 # The CLI flags prefix for this block configuration is: querier.scheduler-client
 [query_scheduler_grpc_client_config: <grpc_client>]
+
+# (experimental) Open at least 5 querier-worker connections to each
+# query-scheduler, up from 4, so that the strong read consistency queue of each
+# query-scheduler has a prioritized querier-worker. Enable it on every querier
+# before you enable -query-frontend.strong-read-consistency-queue-enabled.
+# CLI flag: -querier.strong-read-consistency-queue-enabled
+[strong_read_consistency_queue_enabled: <boolean> | default = false]
 ```
 
 ### etcd
@@ -4860,9 +4890,9 @@ The `limits` block configures default and per-tenant limits imposed by component
 # CLI flag: -ingester.early-head-compaction-min-estimated-series-reduction-percentage
 [early_head_compaction_min_estimated_series_reduction_percentage: <int> | default = 15]
 
-# (experimental) Enable ingestion of native histogram samples. If false, native
-# histogram samples are ignored without an error. To query native histograms
-# with query-sharding enabled make sure to set
+# Enable ingestion of native histogram samples. If false, native histogram
+# samples are ignored without an error. To query native histograms with
+# query-sharding enabled make sure to set
 # -query-frontend.query-result-response-format to 'protobuf'.
 # CLI flag: -ingester.native-histograms-ingestion-enabled
 [native_histograms_ingestion_enabled: <boolean> | default = true]
@@ -5898,6 +5928,15 @@ kafka:
   # CLI flag: -ingest-storage.kafka.write-timeout-overhead
   [write_timeout_overhead: <duration> | default = 2s]
 
+  # (experimental) The highest ApiVersions request version the Kafka client
+  # sends, up to the highest version the client supports. The default of 4 keeps
+  # the client compatible with Kafka-compatible backends that close the
+  # connection on ApiVersions v5, such as WarpStream. 0 removes the cap, so the
+  # client sends the highest version it supports. All other requests stay capped
+  # at Kafka 3.9.
+  # CLI flag: -ingest-storage.kafka.api-versions-max-version
+  [api_versions_max_version: <int> | default = 4]
+
   # (experimental) Mark an agent as slow when its window-average latency exceeds
   # this multiple of the cluster baseline. Only applies when
   # -ingest-storage.kafka.backend=warpstream.
@@ -6169,12 +6208,25 @@ kafka:
   # CLI flag: -ingest-storage.kafka.auto-create-topic-default-partitions
   [auto_create_topic_default_partitions: <int> | default = -1]
 
-  # The maximum size of a Kafka record data that should be generated by the
-  # producer. An incoming write request larger than this size is split into
-  # multiple Kafka records. We strongly recommend to not change this setting
-  # unless for testing purposes.
+  # The target maximum size of Kafka record data generated by the producer.
+  # Larger write requests are split between timeseries and metadata items. An
+  # individual item cannot be split and may exceed this target. Reserve at least
+  # 16384 bytes below producer-max-batch-size-bytes for Kafka framing.
   # CLI flag: -ingest-storage.kafka.producer-max-record-size-bytes
   [producer_max_record_size_bytes: <int> | default = 15983616]
+
+  # (advanced) The maximum uncompressed size of a Kafka record batch for one
+  # topic-partition. Reserve at least 16384 bytes below
+  # producer-max-request-size-bytes for Kafka request framing.
+  # CLI flag: -ingest-storage.kafka.producer-max-batch-size-bytes
+  [producer_max_batch_size_bytes: <int> | default = 16000000]
+
+  # (advanced) The maximum size of a Kafka Produce request, including batches
+  # for multiple partitions. Configure this below the broker's request size
+  # limit. Only supported with the kafka backend; leave the default with
+  # warpstream.
+  # CLI flag: -ingest-storage.kafka.producer-max-request-size-bytes
+  [producer_max_request_size_bytes: <int> | default = 104857600]
 
   # The maximum size of (uncompressed) buffered and unacknowledged produced
   # records sent to Kafka. The produce request fails once this limit is reached.
@@ -6612,8 +6664,10 @@ bucket_store:
   [postings_offsets_in_mem_sampling_cardinality_threshold: <int> | default = 0]
 
   index_header:
-    # (advanced) Maximum number of idle file handles the store-gateway keeps
-    # open for each index-header file.
+    # (deprecated) Maximum number of idle file handles the store-gateway keeps
+    # open for each index-header file. Deprecated: has no effect (the
+    # store-gateway keeps a single shared file handle open for each loaded
+    # index-header).
     # CLI flag: -blocks-storage.bucket-store.index-header.max-idle-file-handles
     [max_idle_file_handles: <int> | default = 1]
 

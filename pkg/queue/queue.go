@@ -63,6 +63,17 @@ type ReservationMetrics struct {
 	IdleSlots *IdleSlotsGauge
 }
 
+// DimensionMetrics holds the metrics of the first-layer queue nodes. Both counter vectors are
+// required, and each must have exactly one label. The queue sets that label to the queue dimension
+// of the node.
+type DimensionMetrics struct {
+	// Dequeues counts the dequeues, per queue dimension. An item that goes back to the queue after a
+	// failed dispatch counts again at its next dequeue.
+	Dequeues *prometheus.CounterVec
+	// NodeDeletions counts the dequeues that emptied and deleted the node of a queue dimension.
+	NodeDeletions *prometheus.CounterVec
+}
+
 // Item is the opaque type the queue dispatches between producers and
 // consumers. Callers cast to the concrete type they enqueued.
 type Item interface{}
@@ -233,7 +244,8 @@ type producerOpResult struct {
 // items plus idle slots exceed maxOutstandingPerTenant.
 //
 // A caller that never reserves slots can pass a nil reservationMetrics. The queue then uses
-// reservation metrics that no registry exposes.
+// reservation metrics that no registry exposes. A nil dimensionMetrics turns the dimension
+// counters off.
 func New(
 	log log.Logger,
 	maxOutstandingPerTenant int,
@@ -243,6 +255,7 @@ func New(
 	discardedRequests *prometheus.CounterVec,
 	enqueueDuration prometheus.Histogram,
 	reservationMetrics *ReservationMetrics,
+	dimensionMetrics *DimensionMetrics,
 ) (*Queue, error) {
 	if reservationMetrics == nil {
 		reservationMetrics = &ReservationMetrics{
@@ -281,7 +294,7 @@ func New(
 		waitingDequeueRequestsToDispatch:      list.New(),
 		waitingDequeueRequestsToDispatchCount: atomic.NewInt64(0),
 
-		queueBroker: newQueueBroker(maxOutstandingPerTenant, forgetDelay),
+		queueBroker: newQueueBroker(maxOutstandingPerTenant, forgetDelay, dimensionMetrics),
 	}
 
 	q.Service = services.NewBasicService(q.starting, q.running, q.stop).WithName("request queue")
