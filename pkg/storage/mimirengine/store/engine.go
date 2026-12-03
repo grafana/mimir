@@ -364,6 +364,19 @@ func (e *Engine) Close() error {
 	return errors.Join(err, e.store.Close())
 }
 
+// Abandon releases the engine's files without writing a head snapshot, which leaves its directory to the next Open as
+// this one found it: a head restored from a checkpoint, or opened without a snapshot, misses records until they are
+// replayed, and a shutdown snapshot of it would pass for whole.
+func (e *Engine) Abandon() error {
+	if !e.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	coldMerges.remove(e)
+	e.lockCompaction(nil)
+	defer e.compactionLock.Unlock()
+	return e.store.Close()
+}
+
 // errEngineClosed stops a Checkpoint of an engine Close was called for.
 var errEngineClosed = errors.New("engine closed")
 
