@@ -206,11 +206,12 @@ func (s *Scheduler) start(ctx context.Context) error {
 	if err := s.subservicesManager.AwaitHealthy(ctx); err != nil {
 		return fmt.Errorf("compactor scheduler subservices not healthy: %w", err)
 	}
+	// The service reports Running as soon as start returns, before run is called.
+	s.running.Store(true)
 	return nil
 }
 
 func (s *Scheduler) run(ctx context.Context) error {
-	s.running.Store(true)
 	<-ctx.Done()
 	return nil
 }
