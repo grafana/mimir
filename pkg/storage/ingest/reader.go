@@ -336,6 +336,13 @@ func (r *SingleClusterPartitionReader) start(ctx context.Context) (returnErr err
 		}
 	}
 
+	// Commit what startup consumed now rather than at the committer's next tick: the offset file may not exist, as
+	// after an unclean shutdown of a MimirEngine ingester, which checkpoints its heads with the file's offset as soon
+	// as the reader is running.
+	if offset := r.committer.toCommit.Load(); offset >= 0 {
+		_ = r.committer.commit(ctx, offset)
+	}
+
 	return nil
 }
 
