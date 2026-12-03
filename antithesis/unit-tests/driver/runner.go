@@ -356,7 +356,7 @@ var testErrorLine = regexp.MustCompile(`^\s+\S+_test\.go:\d+: \S`)
 // line of a testify failure, which can be preceded by many lines of test logs.
 func isAssertionLine(line string) bool {
 	trimmed := strings.TrimSpace(line)
-	for _, key := range []string{"Error:", "Messages:", "Test:", "expected:", "actual  :"} {
+	for _, key := range []string{"Error Trace:", "Error:", "Messages:", "Test:", "expected:", "actual  :"} {
 		if strings.HasPrefix(trimmed, key) {
 			return true
 		}

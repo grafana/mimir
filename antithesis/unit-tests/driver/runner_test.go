@@ -133,7 +133,7 @@ func TestScanOutputKeepsAssertionsBehindLogs(t *testing.T) {
 	r := result{outputPath: path, kinds: map[kind]bool{}}
 	r.scanOutput()
 
-	for _, want := range []string{"Error:      \tNot equal:", "expected: 30", "actual  : 29", "gateway_test.go:778: expected 2, got 1"} {
+	for _, want := range []string{"Error Trace:\tblockbuilder_test.go:321", "Error:      \tNot equal:", "expected: 30", "actual  : 29", "gateway_test.go:778: expected 2, got 1"} {
 		require.Contains(t, r.excerpt, want)
 	}
 }
