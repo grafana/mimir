@@ -5,6 +5,8 @@ package tree
 import (
 	"fmt"
 	"slices"
+
+	"github.com/antithesishq/antithesis-sdk-go/assert"
 )
 
 // ConsumerWorkerPreferredNodeAlgo implements QueuingAlgorithm with a preferred node per consumer-worker.
@@ -65,6 +67,10 @@ func (qa *ConsumerWorkerPreferredNodeAlgo) setup(dequeueArgs *DequeueArgs) {
 
 func (qa *ConsumerWorkerPreferredNodeAlgo) addChildNode(parent, child *Node) {
 	if !slices.Contains(qa.nodeOrder, child.Name()) {
+		assert.Unreachable("child node is outside the node order", map[string]any{
+			"child":      child.Name(),
+			"node_order": qa.nodeOrder,
+		})
 		panic(fmt.Sprintf("child node %q is outside the node order %v", child.Name(), qa.nodeOrder))
 	}
 	parent.queueMap[child.Name()] = child
