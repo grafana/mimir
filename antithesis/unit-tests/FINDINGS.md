@@ -11,6 +11,7 @@ Compute budget for this task: 300 compute hours.
 | `f48670b5ee823d225eaed1100d7e254e-67-43` | write | 24 | in progress, with all fixes so far |
 | `49af83642ab3ca7722cfb6b03b2ee0ed-67-43` | rest | 24 | in progress |
 | `9661de0beb966fe0a526dbe53776e69d-67-43` | tools | 24 | in progress |
+| `471eca382f8c9704e596333f7b22c196-67-43` | query | 24 | in progress, with all fixes so far |
 
 ## Harness and tooling issues
 
