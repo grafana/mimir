@@ -735,6 +735,41 @@ func compareHeads(t *testing.T, heads [2]headUnderTest, callbacks [2]*recordingC
 	require.Equal(t, found[0], found[1], "exemplars, %s", msg)
 }
 
+// dropExemplarOnlySeries evicts from the Prometheus head the series it keeps without data, for the WAL replay of their
+// exemplars, once the engine collected them: the engine keeps exemplars apart from its series (see
+// TestEngineSelectedSeriesWithExemplars). Prometheus keeps them also for an exemplar its appender rolled back.
+func dropExemplarOnlySeries(t *testing.T, heads [2]headUnderTest) {
+	ctx := context.Background()
+	engineIndex, err := heads[1].Index()
+	require.NoError(t, err)
+	defer engineIndex.Close()
+	all, err := engineIndex.Postings(ctx, "", "")
+	require.NoError(t, err)
+	held := map[string]struct{}{}
+	for _, name := range refLabels(t, heads[1], all) {
+		held[name] = struct{}{}
+	}
+	ix := tsdb.NewHeadAndOOOIndexReader(heads[0].(prometheusHead).db.Head(), math.MinInt64, math.MinInt64, math.MaxInt64, 0)
+	p, err := ix.Postings(ctx, "", "")
+	require.NoError(t, err)
+	var (
+		refs    []storage.SeriesRef
+		builder promlabels.ScratchBuilder
+		chks    []tsdbchunks.Meta
+	)
+	for p.Next() {
+		require.NoError(t, ix.Series(p.At(), &builder, &chks))
+		name := builder.Labels().String()
+		_, inEngine := held[name]
+		_, hasExemplar := conflicts.exemplars[name]
+		if !inEngine && hasExemplar && len(chks) == 0 {
+			refs = append(refs, p.At())
+		}
+	}
+	require.NoError(t, p.Err())
+	require.NoError(t, heads[0].CompactSelectedSeries(refs))
+}
+
 func TestEngineMatchesPrometheusHead(t *testing.T) {
 	for _, opts := range []differentialOptions{
 		{},
@@ -836,6 +871,7 @@ func TestEngineMatchesPrometheusHead(t *testing.T) {
 						if traceSeries != "" {
 							t.Logf("round %d: blocks %d/%d", round, len(heads[0].(prometheusHead).db.Blocks()), len(heads[1].(*Engine).store.headView().blocks))
 						}
+						dropExemplarOnlySeries(t, heads)
 						compareHeads(t, heads, callbacks, series, round)
 					}
 				})
