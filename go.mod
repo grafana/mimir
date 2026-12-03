@@ -36,7 +36,7 @@ require (
 	github.com/grafana/e2e v0.1.2-0.20261026011823-81b51f5a0481
 	github.com/grafana/gomemcache v0.0.0-20261125152902-0d86d0d01144
 	github.com/grafana/regexp v0.0.0-20261125153703-2a302228d4e4
-	github.com/grafana/warpstream-go v1.0.0
+	github.com/grafana/warpstream-go v1.1.0
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/hashicorp/vault/api v1.23.0
 	github.com/hashicorp/vault/api/auth/approle v0.12.0
