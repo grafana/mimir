@@ -337,3 +337,12 @@ Compute budget for this task: 300 compute hours.
     shard-aware deduplication filter breaks ties between blocks with as many sources by ULID, so
     after a backward clock step and a crash before marking the original for deletion, an original
     block could be split again (wasted work, not data loss, as far as we can tell).
+
+29. **frontend v2: failed-cancellation test slept instead of waiting for the enqueue** (fixed).
+    `TestFrontendFailedCancellation` (single-test run in `fc0b66f0…-67-43`, `GOMAXPROCS=8`, `expected 1,
+    actual 0` messages at the scheduler). The test removed the only scheduler worker 100 ms after
+    starting the query, assuming it was enqueued by then; the log shows the worker removed before
+    "enqueuing request attempt=1". Proven with a 300 ms sleep at the start of
+    `enqueueRequestWithRetries`. It now waits for the `enqueued` counter. Not confirmed: a CANCEL
+    taken off a worker's `cancelCh` by a stream whose `Send` then fails is lost, and the worker's
+    other streams keep the scheduler from cancelling the query on disconnect.
