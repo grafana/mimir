@@ -1524,7 +1524,7 @@ func (t *Mimir) initBackfillAPI() (serv services.Service, err error) {
 	}
 
 	// Expose HTTP endpoints.
-	t.API.RegisterBackfill(backfill.NewAPI(t.Overrides, bucketClient, util_log.Logger, t.Registerer))
+	t.API.RegisterBackfill(backfill.NewAPI(t.Cfg.BackfillAPI, t.Overrides, bucketClient, util_log.Logger, t.Registerer))
 	return nil, nil
 }
 

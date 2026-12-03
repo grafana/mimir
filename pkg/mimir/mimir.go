@@ -51,6 +51,7 @@ import (
 	"github.com/grafana/mimir/pkg/blockbuilder"
 	blockbuilderscheduler "github.com/grafana/mimir/pkg/blockbuilder/scheduler"
 	"github.com/grafana/mimir/pkg/compactor"
+	"github.com/grafana/mimir/pkg/compactor/backfill"
 	compactorscheduler "github.com/grafana/mimir/pkg/compactor/scheduler"
 	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/continuoustest"
@@ -134,6 +135,7 @@ type Config struct {
 	BlocksStorage                  tsdb.BlocksStorageConfig        `yaml:"blocks_storage"`
 	Compactor                      compactor.Config                `yaml:"compactor"`
 	CompactorScheduler             compactorscheduler.Config       `yaml:"compactor_scheduler"`
+	BackfillAPI                    backfill.Config                 `yaml:"backfill_api"`
 	StoreGateway                   storegateway.Config             `yaml:"store_gateway"`
 	TenantFederation               tenantfederation.Config         `yaml:"tenant_federation"`
 	ActivityTracker                activitytracker.Config          `yaml:"activity_tracker"`
@@ -211,6 +213,7 @@ func (c *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 	c.BlocksStorage.RegisterFlags(f)
 	c.Compactor.RegisterFlags(f, logger)
 	c.CompactorScheduler.RegisterFlags(f)
+	c.BackfillAPI.RegisterFlags(f)
 	c.StoreGateway.RegisterFlags(f, logger)
 	c.TenantFederation.RegisterFlags(f)
 	c.Ruler.RegisterFlags(f, logger)
@@ -389,6 +392,9 @@ func (c *Config) Validate(log log.Logger) error {
 	}
 	if err := c.CompactorScheduler.Validate(); err != nil {
 		return errors.Wrap(err, "invalid compactor-scheduler config")
+	}
+	if err := c.BackfillAPI.Validate(); err != nil {
+		return errors.Wrap(err, "invalid backfill-api config")
 	}
 	if err := c.AlertmanagerStorage.Validate(); err != nil {
 		return errors.Wrap(err, "invalid alertmanager storage config")

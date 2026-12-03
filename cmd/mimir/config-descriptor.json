@@ -15452,6 +15452,27 @@
     },
     {
       "kind": "block",
+      "name": "backfill_api",
+      "required": false,
+      "desc": "",
+      "blockEntries": [
+        {
+          "kind": "field",
+          "name": "block_request_check_interval",
+          "required": false,
+          "desc": "How often a block upload request checks that its backfill still accepts blocks. The request is canceled when the backfill no longer accepts blocks or when the check fails.",
+          "fieldValue": null,
+          "fieldDefaultValue": 60000000000,
+          "fieldFlag": "backfill-api.block-request-check-interval",
+          "fieldType": "duration",
+          "fieldCategory": "experimental"
+        }
+      ],
+      "fieldValue": null,
+      "fieldDefaultValue": null
+    },
+    {
+      "kind": "block",
       "name": "store_gateway",
       "required": false,
       "desc": "",

@@ -1092,6 +1092,7 @@
   "compactor-scheduler.bbolt.shard-count": 16,
   "compactor-scheduler.lane-policy.policy": "simple",
   "compactor-scheduler.discovery-polls": "blocks",
+  "backfill-api.block-request-check-interval": 60000000000,
   "store-gateway.sharding-ring.store": "memberlist",
   "store-gateway.sharding-ring.prefix": "collectors/",
   "store-gateway.sharding-ring.consul.hostname": "localhost:8500",

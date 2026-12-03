@@ -63,6 +63,8 @@ The following features are currently experimental:
     - `-cost-attribution.cleanup-interval`
 - Alertmanager
   - Health check grace period for connections to other replicas (`-alertmanager.alertmanager-client.health-check-grace-period`)
+- Backfill API
+  - How often a block upload request checks that its backfill still accepts blocks (`-backfill-api.block-request-check-interval`)
 - Block-builder
   - Verify blocks before uploading them to object storage (`-block-builder.verify-blocks-before-upload`)
 - Compactor
