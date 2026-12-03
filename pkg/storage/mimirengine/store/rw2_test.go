@@ -85,7 +85,7 @@ func appendDecoded(t testing.TB, engine *Engine, content []byte, sink FloatSink)
 	for i := range indices {
 		indices[i] = i
 	}
-	leftover, ingested, err := engine.AppendFloats(req.Timeseries, indices, 0, 1<<62, 0, false, sink)
+	leftover, ingested, err := engine.AppendFloats(req.Timeseries, indices, nil, 0, 1<<62, 0, false, sink)
 	require.NoError(t, err)
 	mimirpb.ReuseSlice(req.Timeseries)
 	return leftover, ingested
