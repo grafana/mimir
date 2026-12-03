@@ -277,6 +277,56 @@ func (c *locationCache) candidate(hash uint64, groups []group) locationCandidate
 	return locationCandidate{}
 }
 
+// candidatesOf appends candidate of each hash of the batch to into, reading what candidate reads level by level for
+// the whole batch: the slots, the groups, the entries, then their labels and heads. A level's reads, cache misses for a
+// large tenant, are then in flight together, where candidate's wait on its previous level's, which the
+// processor overlaps with another hash's only as far as its reorder window reaches.
+func (c *locationCache) candidatesOf(hashes *[lookupBatch]uint64, count int, groups []group, into []locationCandidate) []locationCandidate {
+	if len(c.slots) == 0 {
+		for range count {
+			into = append(into, locationCandidate{})
+		}
+		return into
+	}
+	var found [lookupBatch]locationSlot
+	for k := range count {
+		hash := hashes[k]
+		at := (hash & c.mask) &^ (locationBucket - 1)
+		tag := locationTag(hash)
+		for _, slot := range c.slots[at : at+locationBucket] {
+			if slot.index == 0 {
+				break
+			}
+			if slot.groupTag&(1<<locationTagBits-1) == tag {
+				found[k] = slot
+				break
+			}
+		}
+	}
+	var entries [lookupBatch]*seriesEntry
+	for k := range count {
+		if slot := found[k]; slot.index != 0 {
+			if group := groups[slot.groupTag>>locationTagBits].entries; int(slot.index) <= len(group) {
+				entries[k] = &group[slot.index-1]
+			}
+		}
+	}
+	for k := range count {
+		if entry := entries[k]; entry != nil && entry.hash != hashes[k] {
+			entries[k] = nil
+		}
+	}
+	for k := range count {
+		if entry := entries[k]; entry != nil {
+			into = append(into, prefetchCandidate(entry, found[k].groupTag>>locationTagBits, int(found[k].index)-1))
+			continue
+		}
+		// Another slot of the bucket, with the same tag, may have the hash.
+		into = append(into, c.candidate(hashes[k], groups))
+	}
+	return into
+}
+
 // remember records where the series with hash is, in the first slot of its bucket: the oldest slot goes when it is
 // full.
 func (c *locationCache) remember(hash uint64, group uint32, index int, series int) {

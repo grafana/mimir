@@ -305,9 +305,11 @@ func (e *Engine) appendFloats(source floatSource, indices []int, minTimestampMs,
 						candidates = append(candidates, candidate)
 					}
 				} else {
-					for _, position := range chunk {
-						candidates = append(candidates, t.series.locs.candidate(prepared[position].hash, t.series.groups))
+					var hashes [lookupBatch]uint64
+					for k, position := range chunk {
+						hashes[k] = prepared[position].hash
 					}
+					candidates = t.series.locs.candidatesOf(&hashes, len(chunk), t.series.groups, candidates)
 				}
 				buffers.candidates = candidates
 				for k, position := range chunk {
