@@ -238,6 +238,7 @@ Findings 3, 4, 7 and 8 only affect ingesters with `-blocks-storage.tsdb.memory-s
 | `147f6ded1149bf49973e4b416653008a-67-43` | Fixes 1, 2, 3, 4 | 24.3 | Findings 5, 6 |
 | `af389c20d37a71499586863a4c126a98-67-43` | Fixes 1–6 | 24.0 | Finding 7 (and a supervisor restart race) |
 | `932c131a2c3c9140a5b55fe98383dbfb-67-43` | Fixes 1–7 | 24 | Every guarantee passes |
-| `f3f0dc8e73eda4f08fbf783324eea83f-67-43` | Fixes 1–7 | 96 | Finding 8 after an hour |
+| `f3f0dc8e73eda4f08fbf783324eea83f-67-43` | Fixes 1–7 | 50.5 (cancelled) | Finding 8 after an hour; all 28 counterexamples on the snapshot ingester, in checkpoint replays |
+| `7cb3bea13ec1b5d25987b8fe099df7d2-67-43` | Fixes 1–8 | 96 | Long run, in progress |
 
 Two other runs were cancelled during setup, after changes to the workload.
