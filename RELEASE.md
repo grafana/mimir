@@ -270,7 +270,7 @@ To publish a stable release:
 1. Do not change the release branch directly; make a PR to the `release-X.Y` branch with VERSION and any CHANGELOG changes.
    1. Ensure the `VERSION` file has **no** `-rc.X` suffix
    1. Update the Mimir version in the following locations:
-      - `operations/mimir/images.libsonnet` (`_images.mimir` and `_images.query_tee` fields)
+      - `operations/mimir/images.libsonnet`  (`_images.mimir`, `_images.query_tee` and `_images.mimirtool` fields)
       - `operations/mimir-rules-action/Dockerfile` (`grafana/mimirtool` image tag)
    1. Update Jsonnet tests: `make build-jsonnet-tests`
    1. Commit updated tests
@@ -301,6 +301,29 @@ To publish a stable release:
 ## How to Cut an Individual Patch Release
 
 TODO - reference https://github.com/grafana/mimir/issues/17373 and reformat steps to match existing doc.
+
+```markdown
+**Prepare**
+- [ ] Update `CHANGELOG.md`. It is important to keep the changelog updated across all current release branches.
+  This is typically done with a PR to `main`, which is then backported to the release branches,
+  but any order is acceptable as long as `main` and all current release branches receive the changes.
+  - [ ] Run `./tools/release/check-changelog.sh LAST-RELEASE-TAG...main` and add missing PRs to CHANGELOG
+  - [ ] Ensure CHANGELOG entries are [sorted by type](https://github.com/grafana/mimir/blob/main/docs/internal/contributing/README.md#changelog)
+  - [ ] Add a new section for the new patch release titled `## <major>.<minor>.<patch>`.
+    The `## main / unreleased` section at the top will be blank after moving the change list to the patch release.
+  - [ ] Merge the PR after approval and ensure changes are applied to all current release branches.
+- [ ] Run `./tools/release/notify-changelog-cut.sh CHANGELOG.md`
+- [ ] Create a branch from the current minor release branch (`release-<major>.<minor>`).
+    The `release-` branch prefix is reserved, but patterns such as `patch-release-<major>.<minor>.<patch>` work.
+- [ ] Update version in the new branch release-<version> branch with a find and replace.
+  Some files to check:
+    - [ ] VERSION
+    - [ ] CHANGELOG
+    - [ ] `operations/mimir/images.libsonnet` (`_images.mimir`, `_images.query_tee` and `_images.mimirtool` fields)
+    - [ ] `operations/mimir-rules-action/Dockerfile` (`grafana/mimirtool` image tag)
+    - [ ] Run `make build-jsonnet-tests`
+    - [ ] Commit changes and merge the PR after approval
+```
 
 ## Tools and Workflows
 
