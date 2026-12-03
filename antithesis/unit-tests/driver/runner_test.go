@@ -5,6 +5,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -70,6 +71,16 @@ panic: runtime error: index out of range [3] with length 3
 			output: "testing: warning: no tests to run\nPASS\n",
 			kinds:  []string{"no-tests"},
 		},
+		"disk full": {
+			output: `level=error msg="failed to consume job" err="write chunks: preallocate: no space left on device"
+--- FAIL: TestBlockBuilder (1.57s)
+    blockbuilder_test.go:321: expected job completion
+FAIL
+`,
+			kinds:       []string{"disk-full", "fail"},
+			failedTests: []string{"TestBlockBuilder"},
+			excerpt:     []string{"no space left on device", "expected job completion"},
+		},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -83,7 +94,8 @@ panic: runtime error: index out of range [3] with length 3
 			for _, want := range c.excerpt {
 				require.Contains(t, r.excerpt, want)
 			}
-			require.Equal(t, len(c.kinds) == 0 || c.kinds[0] == "no-tests", r.passed())
+			failing := slices.ContainsFunc(c.kinds, func(k string) bool { return k != "no-tests" && k != "disk-full" })
+			require.Equal(t, !failing, r.passed())
 		})
 	}
 }

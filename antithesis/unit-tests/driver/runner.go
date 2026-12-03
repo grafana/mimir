@@ -283,6 +283,7 @@ const (
 	kindExit     kind = "exit"            // a non-zero exit with none of the above
 	kindStart    kind = "start"           // the binary couldn't be prepared or started
 	kindNoTests  kind = "no-tests"        // the selected test doesn't exist
+	kindDiskFull kind = "disk-full"       // the output mentions ENOSPC: the container's RAM-backed disk filled up
 )
 
 type result struct {
@@ -299,16 +300,17 @@ type result struct {
 
 func (r result) has(k kind) bool { return r.kinds[k] }
 
+// hasFailureKind ignores the kinds that only annotate a run: kindNoTests, which "every selected
+// test exists" reports on its own, and kindDiskFull, which a passing test can log too.
 func (r result) hasFailureKind() bool {
 	for k := range r.kinds {
-		if k != kindNoTests {
+		if k != kindNoTests && k != kindDiskFull {
 			return true
 		}
 	}
 	return false
 }
 
-// passed ignores kindNoTests, which "every selected test exists" reports on its own.
 func (r result) passed() bool {
 	return r.exitCode == 0 && r.err == nil && !r.hasFailureKind()
 }
@@ -465,6 +467,8 @@ func classifyLine(line string) kind {
 		return kindTSan
 	case strings.Contains(line, "testing: warning: no tests to run"):
 		return kindNoTests
+	case strings.Contains(line, "no space left on device"):
+		return kindDiskFull
 	case strings.Contains(line, "--- FAIL: "):
 		return kindFail
 	}

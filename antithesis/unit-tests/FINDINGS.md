@@ -226,3 +226,15 @@ Compute budget for this task: 300 compute hours.
     with backoff forever. Suggested fix: add the dskit pool to the subservices, as
     `pkg/ruler/client_pool.go` does, after checking that health checks against alertmanagers
     succeed.
+
+20. **blockbuilder: `TestBlockBuilder` needed ~6 GiB of transient disk** (fixed; was open item 11).
+    The rerun `f48670b5…-67-43`, with assertion lines first, showed `Condition never satisfied:
+    expected job completion` in all four `with_concurrent_fetchers` subtests after ~0.5 s of real
+    time. The full output, read with `snouty runs exec` at the failing moment, had `write chunks:
+    preallocate: no space left on device`: writing a block preallocates a 512 MiB chunk segment, and
+    the parallel subtests each compacted three tenants at once (`ShipConcurrency` 10), while the
+    container's RAM-backed disk had 4.7 GB free. The failed job never completed, every goroutine in
+    the synctest bubble went idle, and the fake clock reached the `Eventually` deadline. Reproduced
+    on a 2.8 GiB disk image; the test now compacts one tenant at a time. In production, a block
+    builder needs `ShipConcurrency` × 512 MiB of transient disk while compacting. The driver now
+    tags runs whose output mentions ENOSPC with `disk-full`.
