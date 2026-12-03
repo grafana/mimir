@@ -381,3 +381,15 @@ Compute budget for this task: 300 compute hours. Used through the verification r
     `util.CloseAndExhaust` waits only 200 ms. Proven with a 500 ms sleep in `forwardErrorToFrontend`.
     A test helper now waits for the stream's context to end; used at all 13 call sites. Not fixed:
     `TestSchedulerQuerierMetrics` gives a metric 1 s to drop after cancelling a stream.
+
+34. **usagetracker: tests' 50 ms lifecycler polling starved the fake Kafka broker** (fixed).
+    `TestUsageTracker_PartitionAssignment` (single-test run in `297f97a1…-67-43`, `GOMAXPROCS=1`):
+    `unable to load events in reasonable amount of time` from a partition handler's start. The
+    failing call was a Kafka Metadata request, which ran out of franz-go's retries; the
+    10-minute startup deadline never fired. With 13 parallel subtests, hundreds of lifecyclers
+    polled every 50 ms (production: 5 s), each decoding the partition ring, starving the in-process
+    broker. Proven by stalling the events-topic Metadata requests; unmodified, `-race -cpu=1` timed
+    out after 15 minutes with 419 Kafka i/o timeouts, and passes in 28 s with the fix. Tests now
+    poll every second. Not verified, found while reading the code: a partition handler whose startup
+    deadline expires before its events reader is assigned starts without ever consuming the other
+    zone's events, so its series counts drift; a failed handler start leaks its two Kafka clients.
