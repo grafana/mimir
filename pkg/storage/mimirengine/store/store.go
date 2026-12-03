@@ -65,10 +65,39 @@ type tenant struct {
 	blocks []emulatedBlock
 	// The engine's out-of-order compactions retention still keeps the chunks of, oldest first.
 	oooCompactions []outOfOrderCompaction
-	// An engine's series of this shard that appenders created, by how many of them haven't committed or rolled back:
-	// without samples until then, the head's garbage collection would take them, and their appender's samples with
-	// them, like Prometheus's memSeries.pendingCommit keeps them.
-	created map[uint64]int32
+	// An engine's series of this shard that open appenders created or have samples for, by how many creations and
+	// samples: the head's garbage collection, the idle eviction and retention would take them, and the appenders'
+	// samples with them, like Prometheus's memSeries.pendingCommit keeps them. Changed with the shard write-locked, or
+	// read-locked by an appender's sample and pendingLock held.
+	pending     map[uint64]int32
+	pendingLock sync.Mutex
+}
+
+// pin keeps the series ref in the head until unpinned, with its shard locked.
+func (t *tenant) pin(ref uint64) {
+	t.pendingLock.Lock()
+	if t.pending == nil {
+		t.pending = map[uint64]int32{}
+	}
+	t.pending[ref]++
+	t.pendingLock.Unlock()
+}
+
+// unpin lets the series ref go once nothing else pins it, with its shard locked.
+func (t *tenant) unpin(ref uint64) {
+	t.pendingLock.Lock()
+	if t.pending[ref]--; t.pending[ref] <= 0 {
+		delete(t.pending, ref)
+	}
+	t.pendingLock.Unlock()
+}
+
+// pinned reports whether an appender that created the series ref or has a sample for it hasn't committed or rolled
+// back yet, with its shard locked.
+func (t *tenant) pinned(ref uint64) bool {
+	t.pendingLock.Lock()
+	defer t.pendingLock.Unlock()
+	return t.pending[ref] > 0
 }
 
 func newTenant() *tenant {
