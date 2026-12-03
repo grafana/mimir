@@ -213,14 +213,25 @@ func coldDir(directory string, shard int) string {
 	return filepath.Join(directory, "cold", fmt.Sprintf("shard-%03d", shard))
 }
 
-// Close unmaps the chunk files and cold blocks.
+// Close unmaps the chunk files and cold blocks once the queriers that may still read them are closed.
 func (s *Store) Close() error {
-	var errs []error
+	var (
+		mu   sync.Mutex
+		errs []error
+	)
 	for _, shard := range s.shards {
 		shard.Lock()
-		errs = append(errs, shard.disk.Close(), shard.cold.close())
+		disk, cold := shard.disk, shard.cold
+		s.reads.release(func() {
+			err := errors.Join(disk.Close(), cold.close())
+			mu.Lock()
+			errs = append(errs, err)
+			mu.Unlock()
+		})
 		shard.Unlock()
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	return errors.Join(errs...)
 }
 
