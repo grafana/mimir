@@ -21,6 +21,8 @@ type CardinalityEstimateRequest struct {
 	Bounds bool
 	// MaxGroups caps the distinct group_by values in the answer, 0 for none.
 	MaxGroups int64
+	// TopK, in bounds mode, asks each block for only its TopK values with the most series, 0 for all.
+	TopK int64
 }
 
 // CardinalityEstimateResult holds the count of each group.

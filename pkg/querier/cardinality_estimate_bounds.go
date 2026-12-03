@@ -60,6 +60,12 @@ type BoundsRange struct {
 	MainSet                 bool
 	MainBlocks, OtherBlocks int
 	Lower, Upper            map[string]int64
+	// LowerTotal and UpperTotal bound the range's series, also those of values left out by TopK.
+	LowerTotal, UpperTotal int64
+	// TopKError is set when a block sent only its top K values: the most series a value missing from
+	// Upper can have, and the most a value's Lower can be short. Upper already counts it for the blocks
+	// that left the value out.
+	TopKError int64
 	// LowerBound is set when a block of the range or a shard of its main set was not counted.
 	LowerBound    bool
 	MissingBlocks []ulid.ULID
@@ -94,6 +100,16 @@ type boundsPlanRange struct {
 	// one block.
 	mainSum, other, single map[string]int64
 	blocks                 []*boundsBlock
+	// What the folded blocks that sent only their top K left out: the sum of their K-th counts, that sum
+	// over the blocks that sent each value, and the series left out by the main set and by all of them.
+	kthSum               int64
+	kthSent              map[string]int64
+	mainLeftOut, leftOut int64
+}
+
+// blockTopK is what a block that sent only its top K values left out.
+type blockTopK struct {
+	kthCount, seriesLeftOut int64
 }
 
 // isOutOfOrderBlock reports whether b holds out-of-order samples, as the compactor groups blocks: it
@@ -138,7 +154,7 @@ func planBounds(blocks bucketindex.Blocks, marked map[ulid.ULID]struct{}) ([]*bo
 	for i, s := range merged {
 		ranges[i] = &boundsPlanRange{
 			out:     &BoundsRange{MinT: s.minT, MaxT: s.maxT},
-			mainSum: map[string]int64{}, other: map[string]int64{}, single: map[string]int64{},
+			mainSum: map[string]int64{}, other: map[string]int64{}, single: map[string]int64{}, kthSent: map[string]int64{},
 		}
 	}
 	byID := make(map[ulid.ULID]*boundsBlock, len(blocks))
@@ -180,21 +196,41 @@ func planBounds(blocks bucketindex.Blocks, marked map[ulid.ULID]struct{}) ([]*bo
 	return ranges, byID
 }
 
-// fold adds one block's counts to its range. A marked block's counts are kept apart until finish
-// knows whether the blocks that replaced it were counted.
-func (bb *boundsBlock) fold(counts map[string]int64, markedCounts map[ulid.ULID]map[string]int64) {
+// markedBlock is a counted marked block, kept apart until finish knows whether the blocks that
+// replaced it were counted.
+type markedBlock struct {
+	counts map[string]int64
+	topK   blockTopK
+}
+
+// fold adds one block's counts, and what its top K left out, to its range.
+func (bb *boundsBlock) fold(counts map[string]int64, tk blockTopK, marked map[ulid.ULID]markedBlock) {
 	if bb.marked {
-		markedCounts[bb.b.ID] = counts
+		marked[bb.b.ID] = markedBlock{counts: counts, topK: tk}
 		return
 	}
 	r := bb.rng
 	into := r.other
 	if bb.main {
 		into = r.mainSum
+		r.mainLeftOut += tk.seriesLeftOut
 	}
+	r.addTopK(counts, tk)
 	for v, n := range counts {
 		into[v] += n
 		r.single[v] = max(r.single[v], n)
+	}
+}
+
+// addTopK adds a block's K-th count to the range's error and to each value the block sent.
+func (r *boundsPlanRange) addTopK(counts map[string]int64, tk blockTopK) {
+	r.leftOut += tk.seriesLeftOut
+	if tk.kthCount == 0 {
+		return
+	}
+	r.kthSum += tk.kthCount
+	for v := range counts {
+		r.kthSent[v] += tk.kthCount
 	}
 }
 
@@ -202,7 +238,7 @@ func (bb *boundsBlock) fold(counts map[string]int64, markedCounts map[ulid.ULID]
 // when the counted unmarked blocks of its kind that hold its series cover its time range; otherwise
 // it adds to Upper. An uncounted block flags its range, unless counted marked blocks of its kind that
 // hold its series cover it: they are its sources.
-func finishBounds(ranges []*boundsPlanRange, counted map[ulid.ULID]bool, markedCounts map[ulid.ULID]map[string]int64) []*BoundsRange {
+func finishBounds(ranges []*boundsPlanRange, counted map[ulid.ULID]bool, marked map[ulid.ULID]markedBlock) []*BoundsRange {
 	out := make([]*BoundsRange, 0, len(ranges))
 	for _, r := range ranges {
 		kept := map[string]int64{}
@@ -212,7 +248,9 @@ func finishBounds(ranges []*boundsPlanRange, counted map[ulid.ULID]bool, markedC
 				if heldBy(r, bb, false, counted) {
 					continue
 				}
-				for v, n := range markedCounts[bb.b.ID] {
+				m := marked[bb.b.ID]
+				r.addTopK(m.counts, m.topK)
+				for v, n := range m.counts {
 					kept[v] += n
 					r.single[v] = max(r.single[v], n)
 				}
@@ -231,11 +269,19 @@ func finishBounds(ranges []*boundsPlanRange, counted map[ulid.ULID]bool, markedC
 			}
 		}
 		lower := r.mainSum
-		if !r.out.MainSet {
+		r.out.LowerTotal, r.out.UpperTotal = 0, r.leftOut
+		if r.out.MainSet {
+			r.out.LowerTotal = r.mainLeftOut
+		} else {
 			lower = r.single
 		}
-		for v := range r.out.Upper {
+		r.out.TopKError = r.kthSum
+		for v, n := range r.out.Upper {
 			r.out.Lower[v] = lower[v]
+			r.out.LowerTotal += lower[v]
+			r.out.UpperTotal += n
+			// A block that left v out holds at most its K-th count of v's series.
+			r.out.Upper[v] = n + r.kthSum - r.kthSent[v]
 		}
 		out = append(out, r.out)
 	}
@@ -392,8 +438,14 @@ func (e *CardinalityEstimator) blocksBounds(ctx context.Context, tenantID string
 	var (
 		mtx          sync.Mutex
 		counted      = map[ulid.ULID]bool{}
-		markedCounts = map[ulid.ULID]map[string]int64{}
+		markedBlocks = map[ulid.ULID]markedBlock{}
 	)
+	// The range's tables, while folding and in the answer, hold up to six entries per value, seven
+	// with the top K's per-value error.
+	entriesPerValue := uint64(6)
+	if req.TopK > 0 {
+		entriesPerValue = 7
+	}
 	cov, err := q.runSeriesCountsCalls(ctx, tenantID, parts, func(ctx context.Context, c estimateCall) ([]ulid.ULID, error) {
 		asked := make(map[ulid.ULID]bool, len(c.ids))
 		for _, id := range c.ids {
@@ -403,6 +455,7 @@ func (e *CardinalityEstimator) blocksBounds(ctx context.Context, tenantID string
 			BlockIds:  convertULIDsToString(c.ids),
 			GroupBy:   req.GroupBy,
 			MaxGroups: req.MaxGroups,
+			TopK:      req.TopK,
 		})
 		// The whole answer is read before any of it is folded, so a retried call is not counted twice.
 		var (
@@ -432,11 +485,10 @@ func (e *CardinalityEstimator) blocksBounds(ctx context.Context, tenantID string
 				continue
 			}
 			counts := perBlock[id]
-			// The range's tables, while folding and in the answer, hold up to six entries per value.
 			var b uint64
 			for v := range counts {
 				if _, ok := bb.rng.single[v]; !ok {
-					b += 6 * uint64(estimateGroupBytes+len(v))
+					b += entriesPerValue * uint64(estimateGroupBytes+len(v))
 				}
 			}
 			if tracker != nil && b > 0 {
@@ -444,7 +496,7 @@ func (e *CardinalityEstimator) blocksBounds(ctx context.Context, tenantID string
 					return nil, refusedByLimit(refusedByMemory, "the bounds this estimate holds in the querier: %w", err)
 				}
 			}
-			bb.fold(counts, markedCounts)
+			bb.fold(counts, resp.topK[id], markedBlocks)
 			counted[id] = true
 			answered = append(answered, id)
 		}
@@ -459,7 +511,7 @@ func (e *CardinalityEstimator) blocksBounds(ctx context.Context, tenantID string
 		return errNothingCounted(len(all), cov)
 	}
 	res.StoreGateways, res.Retries = cov.StoreGateways, cov.Retries
-	res.Ranges = finishBounds(ranges, counted, markedCounts)
+	res.Ranges = finishBounds(ranges, counted, markedBlocks)
 	return nil
 }
 
@@ -505,7 +557,9 @@ func headBounds(ctx context.Context, hc headCardinality, groupBy string, tracker
 // blockSeriesCounts is one store-gateway's BlockSeriesCounts answer.
 type blockSeriesCounts struct {
 	// perBlock holds the counts of each block counted, also of a block without groups.
-	perBlock      map[ulid.ULID]map[string]int64
+	perBlock map[ulid.ULID]map[string]int64
+	// topK holds what each block that sent only its top K values left out.
+	topK          map[ulid.ULID]blockTopK
 	seriesCounted int64
 	stats         storegatewaypb.SeriesCountsStats
 }
@@ -522,7 +576,7 @@ func receiveBlockSeriesCounts(addr string, s storegatewaypb.StoreGateway_BlockSe
 		}
 		charged = 0
 	}
-	out := blockSeriesCounts{perBlock: map[ulid.ULID]map[string]int64{}}
+	out := blockSeriesCounts{perBlock: map[ulid.ULID]map[string]int64{}, topK: map[ulid.ULID]blockTopK{}}
 	first := true
 	for {
 		msg, err := s.Recv()
@@ -564,6 +618,10 @@ func receiveBlockSeriesCounts(addr string, s storegatewaypb.StoreGateway_BlockSe
 		if counts == nil {
 			counts = map[string]int64{}
 			out.perBlock[id] = counts
+		}
+		// Only the block's first message carries what its top K left out.
+		if msg.KthCount > 0 || msg.SeriesLeftOut > 0 {
+			out.topK[id] = blockTopK{kthCount: msg.KthCount, seriesLeftOut: msg.SeriesLeftOut}
 		}
 		for _, g := range msg.Groups {
 			counts[g.Value] += g.Count

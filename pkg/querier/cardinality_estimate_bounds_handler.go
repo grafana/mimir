@@ -38,11 +38,17 @@ type boundsRangeResponse struct {
 	LowerBound    bool           `json:"lower_bound"`
 	MissingBlocks []string       `json:"missing_blocks,omitempty"`
 	MissingShards []missingShard `json:"missing_shards,omitempty"`
-	GroupCount    int            `json:"group_count"`
-	LowerTotal    int64          `json:"lower_total"`
-	UpperTotal    int64          `json:"upper_total"`
-	HasMore       bool           `json:"has_more"`
-	Groups        []boundsGroup  `json:"groups"`
+	// GroupCount is the values the range's table holds; with top_k, blocks may hold more.
+	GroupCount int   `json:"group_count"`
+	LowerTotal int64 `json:"lower_total"`
+	UpperTotal int64 `json:"upper_total"`
+	// TopK is the values each block was asked for, when limit asked for a top N.
+	TopK int64 `json:"top_k,omitempty"`
+	// TopKError is set when a block left values out: the most series a value missing from the
+	// table can have, and the most a value's lower can be short. Each upper already allows for it.
+	TopKError int64         `json:"top_k_error,omitempty"`
+	HasMore   bool          `json:"has_more"`
+	Groups    []boundsGroup `json:"groups"`
 }
 
 type boundsHeadGroup struct {
@@ -72,14 +78,22 @@ type boundsResponse struct {
 	Head       *boundsHeadResponse `json:"head,omitempty"`
 }
 
-// serveBounds answers a bounds request. Each row set is sorted by upper value, then by value, groups
-// with an upper value below min_count are left out, and limit cuts each row set.
+// boundsTopKPerLimit is how many values each block is asked for per value a limit keeps.
+const boundsTopKPerLimit = 2
+
+// serveBounds answers a bounds request. Each block range's rows are sorted by lower value, then upper
+// value, then value, and the head rows by in-memory series; groups with an upper value below
+// min_count are left out, and limit cuts each row set. With a limit, each block sends only its
+// boundsTopKPerLimit x limit largest values.
 func (e *CardinalityEstimator) serveBounds(ctx context.Context, w http.ResponseWriter, r *http.Request, tenantID string, req CardinalityEstimateRequest, opts estimateRequestOptions, start time.Time, timedOut func(error) error) {
 	q := e.blocks
 	var (
 		res BoundsResult
 		err error
 	)
+	if opts.limit > 0 {
+		req.TopK = boundsTopKPerLimit * int64(opts.limit)
+	}
 	if e.clampToLookback(spanlogger.FromContext(ctx, q.logger), tenantID, &req) {
 		res, err = e.Bounds(ctx, tenantID, &req)
 	}
@@ -104,17 +118,20 @@ func (e *CardinalityEstimator) serveBounds(ctx context.Context, w http.ResponseW
 		ro := boundsRangeResponse{
 			Start: rng.MinT, End: rng.MaxT, MainSet: rng.MainSet, MainBlocks: rng.MainBlocks, OtherBlocks: rng.OtherBlocks,
 			LowerBound: rng.LowerBound, MissingBlocks: convertULIDsToString(rng.MissingBlocks), MissingShards: rng.MissingShards,
-			GroupCount: len(rng.Upper), Groups: []boundsGroup{},
+			GroupCount: len(rng.Upper), LowerTotal: rng.LowerTotal, UpperTotal: rng.UpperTotal,
+			TopK: req.TopK, TopKError: rng.TopKError, HasMore: rng.TopKError > 0, Groups: []boundsGroup{},
 		}
 		for v, upper := range rng.Upper {
-			lower := rng.Lower[v]
-			ro.LowerTotal += lower
-			ro.UpperTotal += upper
 			if upper >= opts.minCount {
-				ro.Groups = append(ro.Groups, boundsGroup{Value: v, Lower: lower, Upper: upper})
+				ro.Groups = append(ro.Groups, boundsGroup{Value: v, Lower: rng.Lower[v], Upper: upper})
 			}
 		}
-		slices.SortFunc(ro.Groups, func(a, b boundsGroup) int { return compareByUpper(a.Upper, b.Upper, a.Value, b.Value) })
+		slices.SortFunc(ro.Groups, func(a, b boundsGroup) int {
+			if a.Lower != b.Lower {
+				return compareByUpper(a.Lower, b.Lower, a.Value, b.Value)
+			}
+			return compareByUpper(a.Upper, b.Upper, a.Value, b.Value)
+		})
 		if opts.limit > 0 && opts.limit < len(ro.Groups) {
 			ro.Groups, ro.HasMore = ro.Groups[:opts.limit], true
 		}

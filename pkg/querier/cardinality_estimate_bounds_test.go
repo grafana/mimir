@@ -32,12 +32,12 @@ import (
 func boundsOf(blocks bucketindex.Blocks, marked map[ulid.ULID]struct{}, counts map[ulid.ULID]map[string]int64) []*BoundsRange {
 	ranges, byID := planBounds(blocks, marked)
 	counted := map[ulid.ULID]bool{}
-	markedCounts := map[ulid.ULID]map[string]int64{}
+	markedBlocks := map[ulid.ULID]markedBlock{}
 	for id, c := range counts {
-		byID[id].fold(c, markedCounts)
+		byID[id].fold(c, blockTopK{}, markedBlocks)
 		counted[id] = true
 	}
-	return finishBounds(ranges, counted, markedCounts)
+	return finishBounds(ranges, counted, markedBlocks)
 }
 
 // hourMs is an hour in milliseconds.
