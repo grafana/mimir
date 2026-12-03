@@ -82,7 +82,8 @@ type partitionHandler struct {
 	snapshotsBucket      objstore.Bucket
 	snapshotsFromEvents  chan *usagetrackerpb.SnapshotEvent
 
-	// ignoreSnapshotEventsUntil is the offset of the last snapshot event that was included in the snapshot we loaded at startup.
+	// ignoreSnapshotEventsUntil is the offset of the last snapshot event that was included in the snapshot we loaded at startup,
+	// or a lower one when Kafka lost events, see loadEvents. Snapshot events up to it are ignored.
 	ignoreSnapshotEventsUntil int64
 	lastPublishedEventOffset  atomic.Int64
 	// loadedLastSnapshotTimestamp is the timestamp of the last snapshot we loaded at startup.
@@ -503,7 +504,7 @@ func (p *partitionHandler) loadSnapshotIntoBufferWithBackoff(ctx context.Context
 // In this method:
 // eventsOffset:
 // - Is the offset of the last event published before the loaded snapshot was taken.
-// - If it's zero, then no snapshot was loaded. If it's non-zero, we should start consuming events from that offset.
+// - If it's zero, then no snapshot was loaded. If it's non-zero, we should start consuming events from that offset, unless Kafka lost the events after it.
 // endOffset:
 // - Is the end offset of the events topic, which is the offset of the next record that will be published.
 // lastExpectedEventOffset:
@@ -534,6 +535,7 @@ func (p *partitionHandler) loadEvents(ctx context.Context, eventsOffset int64) e
 	}
 	// The loaded snapshot's snapshot events were in the topic before its record was written. If the last of them is past
 	// the end of the topic, Kafka lost events, and the snapshot events published from now on reuse those offsets.
+	lostSnapshotEvents := p.ignoreSnapshotEventsUntil > lastExpectedEventOffset
 	p.ignoreSnapshotEventsUntil = min(p.ignoreSnapshotEventsUntil, lastExpectedEventOffset)
 
 	// Choose where to start reading: without a snapshot, from the idle timeout; with one, after its events offset, or from
@@ -559,19 +561,21 @@ func (p *partitionHandler) loadEvents(ctx context.Context, eventsOffset int64) e
 
 		level.Info(p.logger).Log("msg", "events offset from snapshot was zero, starting consumption at idle timeout", "topic", p.cfg.EventsStorageReader.Topic, "first_offset_after_idle_timeout", firstOffsetAfterIdleTimeout, "end_offset", endOffset)
 	case lastExpectedEventOffset <= eventsOffset:
-		// The snapshot's instance published its snapshot events after eventsOffset, so the topic ending at or before it
-		// means Kafka lost those events, and maybe more. Read the events from the snapshot's time on: the snapshot may not
-		// hold what the remaining events created, and a series that it holds isn't counted twice.
+		// The snapshot's instance published its snapshot events after the event at eventsOffset, so the topic ending at or
+		// before it means Kafka lost events. Read the events from the snapshot's time on: the snapshot may not hold what
+		// the remaining events created, and a series that it holds isn't counted twice.
 		level.Warn(p.logger).Log("msg", "events topic ends at or before the snapshot's events offset, Kafka lost events; reading the events from the snapshot's time on", "last_expected_event_offset", lastExpectedEventOffset, "snapshot_offset", eventsOffset, "snapshot_timestamp", p.loadedLastSnapshotTimestamp.UTC().Format(time.RFC3339), "topic", p.cfg.EventsStorageReader.Topic)
 		p.eventsKafkaReader.AddConsumePartitions(map[string]map[int32]kgo.Offset{
 			p.cfg.EventsStorageWriter.Topic: {p.partitionID: kgo.NewOffset().AfterMilli(p.loadedLastSnapshotTimestamp.UnixMilli())},
 		})
+		if lostSnapshotEvents {
+			// The loaded snapshot's snapshot events are gone, so the ones in the topic are newer: don't ignore them.
+			p.ignoreSnapshotEventsUntil = -1
+		}
 		firstOffsetAfterSnapshot, err := findOffsetAfter(ctx, p.eventsKafkaReader, p.cfg.EventsStorageReader.Topic, p.partitionID, p.loadedLastSnapshotTimestamp)
 		if err != nil {
 			return errors.Wrapf(err, "failed to find offset after snapshot timestamp for topic %s", p.cfg.EventsStorageReader.Topic)
 		}
-		// None of the loaded snapshot's snapshot events are left, so the ones read from here on are newer: don't ignore them.
-		p.ignoreSnapshotEventsUntil = min(p.ignoreSnapshotEventsUntil, firstOffsetAfterSnapshot-1)
 
 		if firstOffsetAfterSnapshot >= endOffset {
 			level.Info(p.logger).Log("msg", "no events after the snapshot's time, so not loading any event", "topic", p.cfg.EventsStorageReader.Topic, "first_offset_after_snapshot", firstOffsetAfterSnapshot, "end_offset", endOffset)
@@ -606,8 +610,10 @@ func (p *partitionHandler) loadEvents(ctx context.Context, eventsOffset int64) e
 			// The client resumes at ResetTo, and the events from there on replace the lost ones. Continue from there too,
 			// so they're loaded before start-up completes. If there are none, the loop ends.
 			lastEventOffset = dataLoss.ResetTo - 1
-			// Don't ignore the snapshot events among them.
-			p.ignoreSnapshotEventsUntil = min(p.ignoreSnapshotEventsUntil, dataLoss.ResetTo-1)
+			// Don't ignore the snapshot events among them, unless no snapshot should be loaded at start-up.
+			if !p.cfg.SkipSnapshotLoadingAtStartup {
+				p.ignoreSnapshotEventsUntil = min(p.ignoreSnapshotEventsUntil, dataLoss.ResetTo-1)
+			}
 		}
 		// The 1 s poll timed out: poll again. Any other fetch error fails start-up.
 		if err != nil {
