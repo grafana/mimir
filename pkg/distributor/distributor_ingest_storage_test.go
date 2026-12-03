@@ -1345,6 +1345,11 @@ func TestDistributor_LabelValuesCardinality_AvailabilityAndConsistencyWithIngest
 					assert.ElementsMatch(t, expectedRes, res.Items)
 					require.NoError(t, topNErr)
 					assert.ElementsMatch(t, expectedRes, topNAsItems(topN))
+
+					// A label name asked for twice is answered once.
+					_, topN, topNErr = distributors[0].LabelValuesCardinalityTopN(ctx, append(slices.Clone(reqLabelNames), reqLabelNames...), nil, cardinality.InMemoryMethod, 0)
+					require.NoError(t, topNErr)
+					assert.ElementsMatch(t, expectedRes, topNAsItems(topN))
 				})
 			}
 		})

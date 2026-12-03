@@ -216,12 +216,8 @@ func TestMergeSortedLabelValuesCardinality_MatchesMapMerge(t *testing.T) {
 						values[v.Value] = v.SeriesCount
 						total += v.SeriesCount
 					}
+					// Totals that round to 0 are kept, as today's merge keeps them.
 					wantValues := want[res.LabelName]
-					for v, n := range wantValues {
-						if n == 0 {
-							delete(wantValues, v)
-						}
-					}
 					if len(wantValues) == 0 {
 						wantValues = map[string]uint64{}
 					}
@@ -236,9 +232,7 @@ func TestMergeSortedLabelValuesCardinality_MatchesMapMerge(t *testing.T) {
 				for _, res := range got {
 					all := []LabelValueCount{}
 					for v, n := range want[res.LabelName] {
-						if n > 0 {
-							all = append(all, LabelValueCount{Value: v, SeriesCount: n})
-						}
+						all = append(all, LabelValueCount{Value: v, SeriesCount: n})
 					}
 					slices.SortFunc(all, func(a, b LabelValueCount) int {
 						if a.SeriesCount != b.SeriesCount {
@@ -265,6 +259,27 @@ func TestMergeSortedLabelValuesCardinality_Errors(t *testing.T) {
 		_, err := mergeSortedLabelValuesCardinality(context.Background(), []*sortedCardinalitySource{s}, labelNames, 10, maxFromZones[uint64])
 		require.ErrorContains(t, err, "unsorted")
 	})
+
+	outOfOrder := map[string][]*client.LabelValuesCardinalityResponse{
+		"values out of order in a message": {{Items: []*client.LabelValueSeriesCount{{LabelName: "__name__", SortedValues: []string{"b", "a"}, SortedCounts: []uint64{1, 1}}}}},
+		"value repeated in a message":      {{Items: []*client.LabelValueSeriesCount{{LabelName: "__name__", SortedValues: []string{"a", "a"}, SortedCounts: []uint64{1, 1}}}}},
+		"values out of order across messages": {
+			{Items: []*client.LabelValueSeriesCount{{LabelName: "__name__", SortedValues: []string{"b"}, SortedCounts: []uint64{1}}}},
+			{Items: []*client.LabelValueSeriesCount{{LabelName: "__name__", SortedValues: []string{"a"}, SortedCounts: []uint64{1}}}},
+		},
+		"label names out of order": {{Items: []*client.LabelValueSeriesCount{
+			{LabelName: "job", SortedValues: []string{"a"}, SortedCounts: []uint64{1}},
+			{LabelName: "__name__", SortedValues: []string{"b"}, SortedCounts: []uint64{1}},
+		}}},
+	}
+	for name, msgs := range outOfOrder {
+		t.Run(name, func(t *testing.T) {
+			ok := &sortedCardinalitySource{stream: &sliceStream{msgs: sortedMessages(ingesterAnswer{counts: map[string]map[string]uint64{"__name__": {"a": 1, "b": 2}}}, labelNames, 1)}}
+			bad := &sortedCardinalitySource{set: 1, stream: &sliceStream{msgs: msgs}}
+			_, err := mergeSortedLabelValuesCardinality(context.Background(), []*sortedCardinalitySource{ok, bad}, []string{"__name__", "job"}, 10, maxFromZones[uint64])
+			require.ErrorContains(t, err, "out of order")
+		})
+	}
 
 	t.Run("label name not asked for", func(t *testing.T) {
 		s := &sortedCardinalitySource{stream: &sliceStream{msgs: []*client.LabelValuesCardinalityResponse{{Items: []*client.LabelValueSeriesCount{{LabelName: "job", SortedValues: []string{"a"}, SortedCounts: []uint64{1}}}}}}}

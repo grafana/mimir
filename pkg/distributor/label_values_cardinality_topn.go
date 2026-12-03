@@ -85,6 +85,10 @@ func (d *Distributor) labelValuesCardinalityTopN(ctx context.Context, labelNames
 	if !d.cfg.IngestStorageConfig.Enabled && len(replicationSets) == 1 && replicationSets[0].ZoneCount() == 1 {
 		replicationSets[0].MaxErrors = 0
 	}
+	// The ingesters answer each label name of the request in turn, so a repeated name would restart its values.
+	labelNames = slices.Clone(labelNames)
+	slices.Sort(labelNames)
+	labelNames = slices.Compact(labelNames)
 	req, err := toLabelValuesCardinalityRequest(labelNames, matchers, countMethod)
 	if err != nil {
 		return nil, err
@@ -131,6 +135,11 @@ type sortedCardinalitySource struct {
 	pos      int
 	labelIdx int
 	done     bool
+
+	// The previous (label, value), to check that the answer is in order.
+	started   bool
+	prevLabel int
+	prevValue string
 }
 
 func (s *sortedCardinalitySource) close() {
@@ -161,6 +170,11 @@ func (s *sortedCardinalitySource) advance(labelIdx map[string]int, first bool) e
 					if !ok {
 						return fmt.Errorf("ingester sent label name %q, which was not asked for", it.LabelName)
 					}
+					v := it.SortedValues[s.pos]
+					if s.started && (idx < s.prevLabel || idx == s.prevLabel && v <= s.prevValue) {
+						return fmt.Errorf("ingester sent label values cardinality out of order: %q after %q", v, s.prevValue)
+					}
+					s.started, s.prevLabel, s.prevValue = true, idx, v
 					s.labelIdx = idx
 					return nil
 				}
@@ -265,7 +279,7 @@ func mergeSortedLabelValuesCardinality(ctx context.Context, sources []*sortedCar
 			}
 		}
 		same = append(same[:0], heap.Pop(&h).(*sortedCardinalitySource))
-		for h.Len() > 0 && !same[0].less(h[0]) {
+		for h.Len() > 0 && same[0].labelIdx == h[0].labelIdx && same[0].value() == h[0].value() {
 			same = append(same, heap.Pop(&h).(*sortedCardinalitySource))
 		}
 		lbl, value := same[0].labelIdx, same[0].value()
@@ -291,21 +305,20 @@ func mergeSortedLabelValuesCardinality(ctx context.Context, sources []*sortedCar
 			i = j
 		}
 
-		// Clone the value: the message it points into is dropped when its source moves on.
-		if total > 0 {
-			r := &results[lbl]
-			r.ValuesCount++
-			r.SeriesCount += total
-			v := LabelValueCount{SeriesCount: total}
-			switch {
-			case limit <= 0 || tops[lbl].Len() < limit:
-				v.Value = strings.Clone(value)
-				heap.Push(&tops[lbl], v)
-			case worse(tops[lbl][0], LabelValueCount{Value: value, SeriesCount: total}):
-				v.Value = strings.Clone(value)
-				tops[lbl][0] = v
-				heap.Fix(&tops[lbl], 0)
-			}
+		// A total that rounds to 0 on the classic ring is kept, as toResponse keeps it. Kept values are cloned because
+		// the message they point into is dropped when its source moves on.
+		r := &results[lbl]
+		r.ValuesCount++
+		r.SeriesCount += total
+		v := LabelValueCount{SeriesCount: total}
+		switch {
+		case limit <= 0 || tops[lbl].Len() < limit:
+			v.Value = strings.Clone(value)
+			heap.Push(&tops[lbl], v)
+		case worse(tops[lbl][0], LabelValueCount{Value: value, SeriesCount: total}):
+			v.Value = strings.Clone(value)
+			tops[lbl][0] = v
+			heap.Fix(&tops[lbl], 0)
 		}
 
 		for _, s := range same {
