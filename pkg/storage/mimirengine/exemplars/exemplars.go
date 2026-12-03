@@ -300,16 +300,25 @@ func (t *TenantExemplars[L]) InInsertionOrder() []Inserted[L] {
 	return out
 }
 
-// labelHash orders exemplars with the same timestamp and value, like Prometheus's labels.Hash.
+// labelHash orders exemplars with the same timestamp and value, like Prometheus's labels.Hash in the stringlabels
+// build Mimir uses: the hash of each name and value after its length.
 func labelHash(e *Exemplar) uint64 {
 	var b []byte
 	for _, label := range e.Labels {
-		b = append(b, label.Name...)
-		b = append(b, 0xff)
-		b = append(b, label.Value...)
-		b = append(b, 0xff)
+		b = appendSized(b, label.Name)
+		b = appendSized(b, label.Value)
 	}
 	return xxhash.Sum64(b)
+}
+
+// appendSized appends s after its length, as stringlabels encodes it: one byte below 255, else 255 and three bytes.
+func appendSized(b []byte, s string) []byte {
+	if n := len(s); n < 255 {
+		b = append(b, byte(n))
+	} else {
+		b = append(b, 255, byte(n), byte(n>>8), byte(n>>16))
+	}
+	return append(b, s...)
 }
 
 // detached copies the labels: decoded labels share their Kafka record's buffer, which a stored
