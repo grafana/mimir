@@ -28,6 +28,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kmsg"
+	"go.uber.org/atomic"
 	"google.golang.org/grpc"
 
 	"github.com/grafana/mimir/pkg/ingester/client"
@@ -747,4 +748,104 @@ func TestIngester_MimirEngineCheckpointsTheReplayedOffsetAfterAnUncleanShutdown(
 	db := restarted.getTSDB(userID)
 	require.NotNil(t, db)
 	require.JSONEq(t, `{"kafka-offset.json":1}`, string(restoredCheckpoint(db.db)), "the checkpoint records the replayed offset")
+}
+
+// A head restored from a checkpoint misses the records after its offset until the startup replay brings them back, and
+// an ingester down longer than the head compaction idle timeout restores it idle. Flushing it then would reject the
+// replayed samples older than its max time as out of bounds, even those in order for their series, which the ingester
+// had accepted before the crash.
+func TestIngester_MimirEngineKeepsTheSamplesReplayedAfterACheckpointWhenTheRestoredHeadIsIdle(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.BlocksStorageConfig.TSDB.Engine = mimir_tsdb.EngineMimirEngine
+	cfg.BlocksStorageConfig.TSDB.MimirEngineSnapshotInterval = time.Hour
+	cfg.BlocksStorageConfig.TSDB.HeadCompactionIdleTimeout = time.Hour
+	// The test runs the compaction itself: the compaction loop must not tick in the meantime.
+	cfg.BlocksStorageConfig.TSDB.HeadCompactionInterval = time.Hour
+	cfg.BlocksStorageConfig.TSDB.HeadCompactionIntervalWhileStarting = time.Hour
+	cfg.BlocksStorageConfig.TSDB.Dir = t.TempDir()
+	cfg.IngestStorageConfig.KafkaConfig.ConsumerGroupOffsetCommitFileEnforced = true
+	limits := defaultLimitsTestConfig()
+	require.Zero(t, limits.OutOfOrderTimeWindow)
+
+	// Older than the idle timeout and its jitter.
+	base := time.Now().Add(-2 * time.Hour).UnixMilli()
+	series := func(name string, ts int64) mimirpb.PreallocTimeseries {
+		return mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{
+			Labels:  []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: name}},
+			Samples: []mimirpb.Sample{{TimestampMs: ts, Value: 1}},
+		}}
+	}
+	checkpointed := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{series("a", base-10_000), series("b", base+10_000)}}
+	// In order for its series, and within the hour before the head's max time that the ingester accepted it in.
+	afterCheckpoint := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{series("a", base)}}
+
+	// The head of the crashed ingester, checkpointed with the first record.
+	crashed, err := store.OpenEngine(t.TempDir(), userID, store.EngineOptions{Shards: 2, Checkpoints: true})
+	require.NoError(t, err)
+	app := crashed.Appender(t.Context())
+	for _, s := range checkpointed.Timeseries {
+		_, err = app.Append(0, mimirpb.FromLabelAdaptersToLabels(s.Labels), 0, s.Samples[0].TimestampMs, s.Samples[0].Value, nil, nil, storage.AppendV2Options{})
+		require.NoError(t, err)
+	}
+	require.NoError(t, app.Commit())
+	require.NoError(t, crashed.Checkpoint(t.Context(), []byte(`{"kafka-offset.json":0}`), 0))
+	require.NoError(t, os.CopyFS(filepath.Join(cfg.BlocksStorageConfig.TSDB.Dir, userID), os.DirFS(crashed.Dir())))
+	require.NoError(t, crashed.Close())
+
+	ingester, kafkaCluster, _ := createTestIngesterWithIngestStorage(t, &cfg, validation.NewOverrides(limits, nil), nil, nil, nil)
+	writer := ingest.NewWriter(cfg.IngestStorageConfig.KafkaConfig, log.NewNopLogger(), nil)
+	require.NoError(t, services.StartAndAwaitRunning(t.Context(), writer))
+	t.Cleanup(func() { require.NoError(t, services.StopAndAwaitTerminated(context.Background(), writer)) })
+	for _, req := range []*mimirpb.WriteRequest{checkpointed, afterCheckpoint} {
+		require.NoError(t, writer.WriteSync(t.Context(), cfg.IngestStorageConfig.KafkaConfig.Topic, ingester.ingestPartitionID, userID, req))
+	}
+	// The crashed ingester had consumed both records.
+	require.NoError(t, ingest.WriteOffsetFile(filepath.Join(cfg.BlocksStorageConfig.TSDB.Dir, "kafka-offset.json"), ingester.ingestPartitionID, 1, ingester.logger))
+
+	// Hold the replay until the compaction ran.
+	failFetch := atomic.NewBool(true)
+	kafkaCluster.ControlKey(int16(kmsg.Fetch), func(kmsg.Request) (kmsg.Response, error, bool) {
+		kafkaCluster.KeepControl()
+		if failFetch.Load() {
+			return nil, errors.New("mocked error"), true
+		}
+		return nil, nil, false
+	})
+	require.NoError(t, ingester.StartAsync(context.Background()))
+	t.Cleanup(func() { require.NoError(t, services.StopAndAwaitTerminated(context.Background(), ingester)) })
+	test.Poll(t, 10*time.Second, services.Starting, func() interface{} { return ingester.ingestReader.State() })
+
+	db := ingester.getTSDB(userID)
+	require.NotNil(t, db)
+	require.JSONEq(t, `{"kafka-offset.json":0}`, string(restoredCheckpoint(db.db)))
+	require.True(t, db.isIdle(time.Now(), ingester.compactionIdleTimeout), "the restored head is idle")
+	require.Equal(t, services.Starting, ingester.State())
+	ingester.compactBlocks(t.Context(), false, 0, nil)
+
+	failFetch.Store(false)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	require.NoError(t, ingester.AwaitRunning(ctx))
+
+	q, err := db.ChunkQuerier(base-time.Hour.Milliseconds(), base+time.Hour.Milliseconds())
+	require.NoError(t, err)
+	defer q.Close()
+	for name, expected := range map[string][]int64{"a": {base - 10_000, base}, "b": {base + 10_000}} {
+		set := q.Select(t.Context(), false, nil, labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, name))
+		require.True(t, set.Next(), name)
+		chunks := set.At().Iterator(nil)
+		var timestamps []int64
+		for chunks.Next() {
+			it := chunks.At().Chunk.Iterator(nil)
+			for it.Next() == chunkenc.ValFloat {
+				ts, _ := it.At()
+				timestamps = append(timestamps, ts)
+			}
+			require.NoError(t, it.Err())
+		}
+		require.NoError(t, chunks.Err())
+		require.Equal(t, expected, timestamps, name)
+		require.False(t, set.Next())
+		require.NoError(t, set.Err())
+	}
 }

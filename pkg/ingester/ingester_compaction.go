@@ -357,6 +357,15 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 
 		minTimeBefore := userDB.Head().TimeBounds().MinTime
 
+		idle := i.compactionIdleTimeout > 0 && userDB.isIdle(time.Now(), i.compactionIdleTimeout)
+		if _, ok := userDB.engine().(mimirengineEngine); ok && idle && !force && i.State() == services.Starting {
+			// A MimirEngine head restored from a checkpoint misses the records after the checkpoint's offset until
+			// the startup replay brings them back. Flushing it would make it reject the replayed samples older than
+			// its max time as out of bounds, even those in order for their series.
+			assert.Reachable("an ingester skipped the idle compaction of a MimirEngine head while starting", map[string]any{"user": userID})
+			idle = false
+		}
+
 		reason := ""
 		switch {
 		case force:
@@ -365,12 +374,9 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 			err = userDB.compactHead(forcedCompactionMaxTime)
 			i.metrics.decreaseForcedCompactions()
 
-		case i.compactionIdleTimeout > 0 && userDB.isIdle(time.Now(), i.compactionIdleTimeout):
+		case idle:
 			reason = "idle"
 			level.Info(i.logger).Log("msg", "TSDB is idle, forcing compaction", "user", userID)
-			if _, ok := userDB.engine().(mimirengineEngine); ok && i.State() == services.Starting {
-				assert.Reachable("an ingester compacted an idle MimirEngine head while starting", map[string]any{"user": userID})
-			}
 
 			// We want to compact the entire TSDB head.
 			//
