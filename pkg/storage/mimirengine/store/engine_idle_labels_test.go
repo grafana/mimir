@@ -169,3 +169,54 @@ func BenchmarkEngineHeadLabelLookups(b *testing.B) {
 		})
 	}
 }
+
+// A series the engine evicted for being idle, took samples again and evicted again is in two cold blocks, and counts once
+// in the in-memory label values cardinality, as it does in Prometheus's head.
+func TestLabelValuesCountsCountASeriesEvictedTwiceOnce(t *testing.T) {
+	ctx := context.Background()
+	const minute = int64(60_000)
+	base := int64(10) * 60 * minute
+	engine, err := OpenEngine(t.TempDir(), "tenant", EngineOptions{Shards: 4, IdleEvictionMs: 30 * minute, SecondaryHashFunction: secondaryHash})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, engine.Close()) })
+	reference := openPrometheus(t, t.TempDir(), differentialOptions{}, nil)
+	t.Cleanup(func() { require.NoError(t, reference.db.Close()) })
+
+	appendBoth := func(lset promlabels.Labels, at int64) {
+		for _, app := range []EngineAppender{engine.Appender(ctx), reference.Appender(ctx)} {
+			_, err := app.Append(0, lset, 0, at, 1, nil, nil, storage.AppendV2Options{})
+			require.NoError(t, err)
+			require.NoError(t, app.Commit())
+		}
+	}
+	lagging := promlabels.FromStrings("__name__", "metric", "pod", "lagging")
+	// The other series keep the head's newest sample more than the idle eviction ahead of the lagging series' samples.
+	appendBoth(lagging, base)
+	appendBoth(promlabels.FromStrings("__name__", "metric", "pod", "current"), base+40*minute)
+	require.NoError(t, engine.Compact(ctx))
+	appendBoth(lagging, base+minute)
+	appendBoth(promlabels.FromStrings("__name__", "metric", "pod", "current"), base+41*minute)
+	require.NoError(t, engine.Compact(ctx))
+	require.Equal(t, uint64(1), engine.NumSeries(), "the engine evicted the lagging series again")
+
+	engineIndex, err := engine.Index()
+	require.NoError(t, err)
+	counts, err := engineIndex.(interface {
+		LabelValuesCounts(context.Context, []string, []*promlabels.Matcher, int64) (map[string]map[string]uint64, error)
+	}).LabelValuesCounts(ctx, []string{"pod"}, nil, math.MinInt64)
+	require.NoError(t, err)
+	referenceIndex, err := reference.Index()
+	require.NoError(t, err)
+	defer referenceIndex.Close()
+	expected := map[string]uint64{}
+	for _, value := range []string{"lagging", "current"} {
+		postings, err := referenceIndex.Postings(ctx, "pod", value)
+		require.NoError(t, err)
+		for postings.Next() {
+			expected[value]++
+		}
+		require.NoError(t, postings.Err())
+	}
+	require.Equal(t, map[string]uint64{"lagging": 1, "current": 1}, expected)
+	require.Equal(t, expected, counts["pod"])
+}

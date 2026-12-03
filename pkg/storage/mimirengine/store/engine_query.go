@@ -1545,11 +1545,16 @@ func (ix *engineIndex) LabelValuesCounts(ctx context.Context, names []string, ma
 	})
 	if cutoffMs == math.MinInt64 {
 		// Prometheus's head still counts the series the engine evicted for being idle, once: those that took samples
-		// again are in memory too.
+		// again are in memory too, and a series evicted more than once is in a cold block for each time.
+		evicted := map[uint64]struct{}{}
 		ix.forEachIdleEvictedIn(compiled, func(series *coldSeries, t *tenant, hash uint64) {
 			if t.series.hasHash(series.Get(metricNameLabel), hash) {
 				return
 			}
+			if _, counted := evicted[hash]; counted {
+				return
+			}
+			evicted[hash] = struct{}{}
 			for _, w := range wanted {
 				if value, ok := series.lookup(labels.Name(w.id)); ok {
 					if _, seen := w.counts[value]; !seen {
