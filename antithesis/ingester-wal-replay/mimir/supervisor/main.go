@@ -90,25 +90,32 @@ func main() {
 	os.Exit(code)
 }
 
+var errStopping = errors.New("stopping")
+
+// start starts a child, unless the supervisor is stopping. The check and the start are atomic with
+// the signal handler's, so that a child started concurrently with SIGTERM gets the signal.
 func (s *supervisor) start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping {
+		return errStopping
+	}
 	cmd := exec.Command(s.args[0], s.args[1:]...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	s.mu.Lock()
 	s.cmd = cmd
 	s.exited = make(chan struct{})
 	s.requested = false
 	s.started = time.Now()
-	s.mu.Unlock()
 	log.Printf("supervisor: started %s, pid %d", s.args[0], cmd.Process.Pid)
 	return nil
 }
 
 // run waits for each child and restarts it, until the supervisor is told to stop. It returns the
-// exit code of the last child.
+// exit code of the supervisor: 0 once it stopped, unless the last child crashed.
 func (s *supervisor) run() int {
 	for {
 		s.mu.Lock()
@@ -127,25 +134,32 @@ func (s *supervisor) run() int {
 		s.mu.Unlock()
 		log.Printf("supervisor: child pid %d exited after %s: %v (requested: %t)", cmd.Process.Pid, uptime.Round(time.Millisecond), err, requested)
 
+		// Mimir exits with status 1 when it fails to start, for example while Kafka is down, and
+		// expects to be restarted. Go exits with status 2 on a panic or a fatal runtime error.
+		if code == 2 {
+			assert.Unreachable("Mimir crashed with a Go panic or fatal error", map[string]any{
+				"host":     hostname(),
+				"error":    fmt.Sprint(err),
+				"uptime_s": uptime.Seconds(),
+			})
+			if stopping {
+				return code
+			}
+		}
 		if stopping {
-			return code
+			return 0
 		}
 		if !requested {
-			// Mimir exits with status 1 when it fails to start, for example while Kafka is down,
-			// and expects to be restarted. Go exits with status 2 on a panic or a fatal runtime error.
-			if code == 2 {
-				assert.Unreachable("Mimir crashed with a Go panic or fatal error", map[string]any{
-					"host":     hostname(),
-					"error":    fmt.Sprint(err),
-					"uptime_s": uptime.Seconds(),
-				})
-			}
 			// Don't spin if the process can't start.
 			time.Sleep(time.Second)
 		}
 
 		for {
-			if err := s.start(); err != nil {
+			err := s.start()
+			if errors.Is(err, errStopping) {
+				return 0
+			}
+			if err != nil {
 				log.Printf("supervisor: restart failed: %v", err)
 				time.Sleep(time.Second)
 				continue
