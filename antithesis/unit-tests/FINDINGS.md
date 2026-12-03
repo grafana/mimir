@@ -367,3 +367,17 @@ Compute budget for this task: 300 compute hours.
     pick). Proven by making both picks return the same port. Test servers now bind port 0 and read
     the address back. Not fixed: `pkg/mimir/mimir_test.go` has the same helper; dskit's `server.New`
     doesn't close its HTTP listener when the gRPC bind fails.
+
+32. **usagestats: `TestCounter` assumed exactly 1 s between reset and rate update** (fixed).
+    3 single-test runs in `871f3a2a…-67-43` (`560 is not >= 590`). The rate is total / time since
+    reset, so 1.07 s gives 560/s. Proven with a 100 ms sleep in `updateRate`. The test now checks
+    the rate against the measured elapsed time. Not fixed: `report.go` reads a counter's value
+    and resets it in separate steps, so an `Inc` in between is lost from the usage report.
+
+33. **scheduler: tests gave the scheduler 200 ms to end a stream** (fixed).
+    `TestSchedulerForwardsErrorToFrontend_ProtobufPayload` (`timed out waiting to exhaust stream
+    after calling CloseSend`, `fc0b66f0…-67-43`). After `CloseSend`, the scheduler forwards the
+    error to the frontend over gRPC (or runs `frontendDisconnected`) before its handler returns, and
+    `util.CloseAndExhaust` waits only 200 ms. Proven with a 500 ms sleep in `forwardErrorToFrontend`.
+    A test helper now waits for the stream's context to end; used at all 13 call sites. Not fixed:
+    `TestSchedulerQuerierMetrics` gives a metric 1 s to drop after cancelling a stream.
