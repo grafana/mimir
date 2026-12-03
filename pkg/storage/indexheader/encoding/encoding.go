@@ -37,6 +37,9 @@ func (d *Decbuf) Be32int() int { return int(d.Be32()) }
 // comparing the contents with the CRC32 checksum stored in the last four bytes.
 // CheckCrc32 consumes the contents of this Decbuf.
 func (d *Decbuf) CheckCrc32(castagnoliTable *crc32.Table) {
+	if d.E != nil {
+		return
+	}
 	if d.r.Len() <= 4 {
 		d.E = ErrInvalidSize
 		return
@@ -70,6 +73,9 @@ func (d *Decbuf) CheckCrc32(castagnoliTable *crc32.Table) {
 
 	actual := hash.Sum32()
 	expected := d.Be32()
+	if d.E != nil {
+		return
+	}
 
 	if actual != expected {
 		d.E = ErrInvalidChecksum
@@ -217,6 +223,14 @@ func (d *Decbuf) Bytes(n int) []byte {
 	b, err := d.r.Read(n)
 	d.E = err
 	return b
+}
+
+// ReadInto reads len(dst) bytes into dst and consumes them.
+func (d *Decbuf) ReadInto(dst []byte) {
+	if d.E != nil {
+		return
+	}
+	d.E = d.r.ReadInto(dst)
 }
 
 func (d *Decbuf) Be64() uint64 {

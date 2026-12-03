@@ -5,6 +5,7 @@ package indexheader
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -112,6 +113,14 @@ func TOCFromBucketTSDBIndex(
 	}, nil
 }
 
+var errInvalidIndexHeaderFormat = errors.New("invalid index-header format")
+
+func isIndexHeaderFormatError(err error) bool {
+	return errors.Is(err, errInvalidIndexHeaderFormat) ||
+		errors.Is(err, streamencoding.ErrInvalidSize) ||
+		errors.Is(err, streamencoding.ErrInvalidChecksum)
+}
+
 // TOCFromIndexHeader builds a TOCCompat from the on-disk Mimir BinaryFormatV1 or BinaryFormatV2.
 // These formats currently only exist on-disk in the store-gateways.
 // The BinaryFormatV1 only has two main sections, which are copies of the Symbols and PostingsOffsets tables,
@@ -126,7 +135,23 @@ func TOCFromIndexHeader(
 ) (toc *TOCCompat, indexHeaderVersion int, err error) {
 	// Create a new raw decoding buffer with access to the entire index-header file to
 	// read initial version information and the table of contents.
-	decbuf := decbufFactory.NewRawDecbuf(ctx)
+	return tocFromIndexHeaderDecbuf(decbufFactory.NewRawDecbuf(ctx), castagnoliTable, l)
+}
+
+func tocFromIndexHeaderFile(
+	f *os.File,
+	size int64,
+	castagnoliTable *crc32.Table,
+	l log.Logger,
+) (*TOCCompat, int, error) {
+	return tocFromIndexHeaderDecbuf(streamencoding.NewRawDecbufFromFile(f, size), castagnoliTable, l)
+}
+
+func tocFromIndexHeaderDecbuf(
+	decbuf streamencoding.Decbuf,
+	castagnoliTable *crc32.Table,
+	l log.Logger,
+) (toc *TOCCompat, indexHeaderVersion int, err error) {
 	defer runutil.CloseWithErrCapture(&err, &decbuf, "index TOC from index header")
 	if err = decbuf.Err(); err != nil {
 		return nil, 0, fmt.Errorf("cannot create decoding buffer: %w", err)
@@ -135,23 +160,36 @@ func TOCFromIndexHeader(
 	// Grab the full length of the index header before we read any of it. This is needed
 	// so that we can skip directly to the table of contents at the end of file.
 	indexHeaderSize := decbuf.Len()
-	if magic := decbuf.Be32(); magic != MagicIndex {
-		return nil, 0, fmt.Errorf("invalid magic number %x", magic)
+	magic := decbuf.Be32()
+	if err = decbuf.Err(); err != nil {
+		return nil, 0, fmt.Errorf("cannot read magic number: %w", err)
+	}
+	if magic != MagicIndex {
+		return nil, 0, fmt.Errorf("%w: invalid magic number %x", errInvalidIndexHeaderFormat, magic)
 	}
 
 	level.Debug(l).Log("msg", "index header file size", "bytes", indexHeaderSize)
 
 	indexHeaderVersion = int(decbuf.Byte())
+	if err = decbuf.Err(); err != nil {
+		return nil, 0, fmt.Errorf("cannot read index header version: %w", err)
+	}
 	switch indexHeaderVersion {
 	case BinaryFormatV1, BinaryFormatV2:
 		indexVersion := int(decbuf.Byte())
+		if err = decbuf.Err(); err != nil {
+			return nil, indexHeaderVersion, fmt.Errorf("cannot read version and index version: %w", err)
+		}
 		if indexVersion != index.FormatV2 && indexVersion != index.FormatV4 {
-			return nil, indexHeaderVersion, fmt.Errorf("unknown or unsupported index format version %d", indexVersion)
+			return nil, indexHeaderVersion, fmt.Errorf("%w: unknown or unsupported index format version %d", errInvalidIndexHeaderFormat, indexVersion)
 		}
 
 		postingsListEnd := decbuf.Be64()
 		if err = decbuf.Err(); err != nil {
 			return nil, indexHeaderVersion, fmt.Errorf("cannot read version and index version: %w", err)
+		}
+		if indexHeaderSize < HeaderLen+BinaryTOCLen {
+			return nil, indexHeaderVersion, streamencoding.ErrInvalidSize
 		}
 
 		indexHeaderTOCOffset := indexHeaderSize - BinaryTOCLen
@@ -173,7 +211,7 @@ func TOCFromIndexHeader(
 		// Index-header version of 2 must have a zero-offset postings offset table,
 		// all other versions must have a non-zero offset postings offset table.
 		if (indexHeaderVersion == BinaryFormatV2) != (postingsOffsetTable == 0) {
-			return nil, indexHeaderVersion, fmt.Errorf("index-header format version %d has offset %d for postings offsets table", indexHeaderVersion, postingsOffsetTable)
+			return nil, indexHeaderVersion, fmt.Errorf("%w: index-header format version %d has offset %d for postings offsets table", errInvalidIndexHeaderFormat, indexHeaderVersion, postingsOffsetTable)
 		}
 
 		var symbolsEnd uint64
@@ -186,6 +224,9 @@ func TOCFromIndexHeader(
 
 		var postingsTableOrigin, postingsStart uint64
 		if indexVersion == index.FormatV4 && postingsOffsetTable != 0 {
+			if postingsOffsetTable > uint64(indexHeaderTOCOffset) || uint64(indexHeaderTOCOffset)-postingsOffsetTable < 16 {
+				return nil, indexHeaderVersion, streamencoding.ErrInvalidSize
+			}
 			decbuf.ResetAt(int(postingsOffsetTable))
 			postingsTableOrigin = decbuf.Be64()
 			postingsStart = decbuf.Be64()
@@ -204,7 +245,7 @@ func TOCFromIndexHeader(
 			PostingsStart:       postingsStart,
 		}, indexHeaderVersion, nil
 	default:
-		return nil, indexHeaderVersion, fmt.Errorf("unknown or unsupported index header format version %d", indexHeaderVersion)
+		return nil, indexHeaderVersion, fmt.Errorf("%w: unknown or unsupported index header format version %d", errInvalidIndexHeaderFormat, indexHeaderVersion)
 	}
 }
 

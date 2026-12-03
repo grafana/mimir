@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"hash"
 	"hash/crc32"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 
 	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/runutil"
 	"github.com/oklog/ulid/v2"
 	"github.com/pkg/errors"
@@ -26,9 +28,9 @@ import (
 	"github.com/thanos-io/objstore"
 
 	streamencoding "github.com/grafana/mimir/pkg/storage/indexheader/encoding"
+	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 	"github.com/grafana/mimir/pkg/storage/tsdb/bucketcache"
-	"github.com/grafana/mimir/pkg/util/filepool"
 )
 
 const (
@@ -96,85 +98,185 @@ func WriteBinary(ctx context.Context, bkt objstore.BucketReader, id ulid.ULID, b
 	// This also will control the size of the file writer buffer.
 	buf := make([]byte, 32*1024)
 
-	return writeIndexHeaderFile(blockDir, version, indexVersion, ir.toc.LabelIndicesTable, buf, ir.CopySymbols, copyPostingsOffsets)
+	return writeIndexHeaderFile(ctx, blockDir, version, indexVersion, ir.toc.LabelIndicesTable, buf, ir.openSymbols, copyPostingsOffsets)
 }
 
-// sectionCopyFunc copies a section of an index-header (Symbols or Postings Offsets) into w,
+// sectionCopyFunc copies a section of an index-header into w,
 // from whatever underlying source (bucket or file on disk) the caller has bound it to.
 type sectionCopyFunc func(w io.Writer, buf []byte) error
 
+// sectionSourceFunc opens a section stream of known exact length.
+type sectionSourceFunc func() (io.ReadCloser, int64, error)
+
+var (
+	errLocalHeaderInvalid = errors.New("invalid local index-header")
+	errShortCopySource    = errors.New("short copy source")
+)
+
+// exactReader reads exactly remaining bytes from src while checking ctx.Err() between reads.
+// Early EOF from src wraps both errShortCopySource and io.ErrUnexpectedEOF.
+type exactReader struct {
+	ctx       context.Context
+	src       io.Reader
+	remaining int64
+}
+
+const maxConsecutiveEmptyReads = 100
+
+func (r *exactReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+	for range maxConsecutiveEmptyReads {
+		if err := r.ctx.Err(); err != nil {
+			return 0, err
+		}
+		n, err := r.src.Read(p)
+		if n > 0 {
+			r.remaining -= int64(n)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if r.remaining == 0 {
+					return n, io.EOF
+				}
+				return n, fmt.Errorf("%w: %w", errShortCopySource, io.ErrUnexpectedEOF)
+			}
+			return n, err
+		}
+		if n > 0 {
+			return n, nil
+		}
+	}
+	return 0, io.ErrNoProgress
+}
+
+// copyExactContext copies exactly n bytes from src to dst using buf, checking ctx.Err()
+// between chunks. Early EOF from src wraps both errShortCopySource and io.ErrUnexpectedEOF.
+func copyExactContext(ctx context.Context, dst io.Writer, src io.Reader, n int64, buf []byte) error {
+	if n < 0 {
+		return streamencoding.ErrInvalidSize
+	}
+	if n == 0 {
+		return ctx.Err()
+	}
+	if len(buf) == 0 {
+		buf = nil
+	}
+	_, err := io.CopyBuffer(dst, &exactReader{ctx: ctx, src: src, remaining: n}, buf)
+	return err
+}
+
+func copyAndValidateSymbols(ctx context.Context, dst io.Writer, indexVersion int, buf []byte, openSymbols sectionSourceFunc) (err error) {
+	rc, length, err := openSymbols()
+	if err != nil {
+		return err
+	}
+	defer runutil.CloseWithErrCapture(&err, rc, "close symbol reader")
+
+	if indexVersion == index.FormatV4 {
+		// Validate symbols while streaming so corrupt symbols fail before downloading V1 postings offsets.
+		tee := io.TeeReader(&exactReader{ctx: ctx, src: rc, remaining: length}, dst)
+		if _, _, err := streamindex.ValidateV4Symbols(ctx, tee, length); err != nil {
+			return fmt.Errorf("validate V4 index-header symbols: %w", err)
+		}
+		return nil
+	}
+	if err := copyExactContext(ctx, dst, rc, length, buf); err != nil {
+		return fmt.Errorf("copy symbols: %w", err)
+	}
+	return nil
+}
+
 // writeIndexHeaderFile writes an index-header of the given version to a temp file in blockDir,
 // then atomically renames it into place.
-// copySymbols and copyPostingsOffsets supply the content of their respective sections;
+// openSymbols and copyPostingsOffsets supply the content of their respective sections;
 // For BinaryFormatV2, copyPostingsOffsets is nil because postings offsets will be read from the bucket.
 func writeIndexHeaderFile(
+	ctx context.Context,
 	blockDir string,
 	version int,
 	indexVersion int,
 	postingsListEnd uint64,
 	buf []byte,
-	copySymbols sectionCopyFunc,
+	openSymbols sectionSourceFunc,
 	copyPostingsOffsets sectionCopyFunc,
-) (err error) {
+) error {
 	filename := indexHeaderPath(blockDir, version)
-	tmpFilename := filename + ".tmp"
-
-	bw, err := newBinaryWriter(tmpFilename, buf, version)
-	if err != nil {
-		return errors.Wrap(err, "new binary index header writer")
-	}
-	defer runutil.CloseWithErrCapture(&err, bw, "close binary writer for %s", tmpFilename)
-
-	// Supported Prometheus index formats share the postings section layout,
-	// in which the end of the Postings list is the beginning of the Label Indices table.
-	// Prometheus block index TOC only contains start offsets for sections, not end offsets,
-	// so we use Label Indices Table offset as the end bound of the Postings List.
-	if err := bw.AddIndexMeta(indexVersion, postingsListEnd); err != nil {
-		return errors.Wrap(err, "add index meta")
-	}
-
-	if err := copySymbols(bw.SymbolsWriter(), buf); err != nil {
-		return err
-	}
-
-	if err := bw.f.Flush(); err != nil {
-		return errors.Wrap(err, "flush")
-	}
-
-	if copyPostingsOffsets != nil {
-		if err := copyPostingsOffsets(bw.PostingOffsetsWriter(), buf); err != nil {
+	return publishIndexHeader(filename, func(f *os.File) error {
+		bw := &binaryWriter{
+			f:     newFileWriter(f, len(buf)),
+			buf:   encoding.Encbuf{B: buf[:0]},
+			crc32: newCRC32(),
+		}
+		bw.buf.PutBE32(MagicIndex)
+		bw.buf.PutByte(byte(version))
+		if err := bw.f.Write(bw.buf.Get()); err != nil {
 			return err
 		}
-
-		if err := bw.f.Flush(); err != nil {
-			return errors.Wrap(err, "flush")
+		if err := bw.AddIndexMeta(indexVersion, postingsListEnd); err != nil {
+			return errors.Wrap(err, "add index meta")
 		}
-	}
+		if err := copyAndValidateSymbols(ctx, bw.SymbolsWriter(), indexVersion, buf, openSymbols); err != nil {
+			return err
+		}
+		if copyPostingsOffsets != nil {
+			if err := copyPostingsOffsets(bw.PostingOffsetsWriter(), buf); err != nil {
+				return err
+			}
+		}
+		if err := bw.WriteTOC(); err != nil {
+			return errors.Wrap(err, "write index header TOC")
+		}
+		if err := bw.f.Flush(); err != nil {
+			return fmt.Errorf("flush: %w", err)
+		}
+		return nil
+	})
+}
 
-	if err := bw.WriteTOC(); err != nil {
-		return errors.Wrap(err, "write index header TOC")
+func publishIndexHeader(filename string, write func(*os.File) error) error {
+	tmpFilename := filename + ".tmp"
+	f, err := os.OpenFile(tmpFilename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
 	}
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpFilename)
+		}
+	}()
 
-	if err := bw.f.Flush(); err != nil {
-		return errors.Wrap(err, "flush")
+	if err := func() (err error) {
+		defer runutil.CloseWithErrCapture(&err, f, "close index-header")
+		if err := write(f); err != nil {
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			return fmt.Errorf("sync: %w", err)
+		}
+		return nil
+	}(); err != nil {
+		return err
 	}
-
-	if err := bw.f.f.Sync(); err != nil {
-		return errors.Wrap(err, "sync")
+	if err := fileutil.Rename(tmpFilename, filename); err != nil {
+		return fmt.Errorf("rename index header into place: %w", err)
 	}
-
-	// Create index-header in atomic way, to avoid partial writes (e.g during restart or crash of store GW).
-	if err := os.Rename(tmpFilename, filename); err != nil {
-		return errors.Wrap(err, "rename index header into place")
-	}
-
+	renamed = true
 	return nil
 }
 
 // buildRequiredIndexHeader builds an index-header of requiredVersion at localBlockDir.
 // When requiredVersion is BinaryFormatV2, it prefers copying the Symbols section locally from an existing,
 // valid BinaryFormatV1 header in headers over re-reading the bucket.
-// It falls back to WriteBinary from the bucket if no usable V1 header is found, or if building from it fails.
+// It falls back to WriteBinary from the bucket if no usable V1 header is found, or if the V1 header is invalid.
 func buildRequiredIndexHeader(
 	ctx context.Context,
 	bkt objstore.BucketReader,
@@ -185,56 +287,72 @@ func buildRequiredIndexHeader(
 	l log.Logger,
 ) error {
 	if requiredVersion == BinaryFormatV2 {
-		if v1Path, v1TOC, ok := usableV1Header(ctx, headers, l); ok {
-			if err := buildV2FromV1(v1Path, localBlockDir, v1TOC); err == nil {
+		for _, h := range headers {
+			if h.Version != BinaryFormatV1 {
+				continue
+			}
+			err := buildV2FromV1File(ctx, h.Path, localBlockDir, l)
+			if err == nil {
 				return nil
 			}
-			// Fall through to building from the bucket below.
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !errors.Is(err, errLocalHeaderInvalid) {
+				return err
+			}
+			level.Warn(l).Log("msg", "local v1 index-header unusable for v2 conversion; falling back to bucket", "path", h.Path, "err", err)
+			break
 		}
 	}
 
 	return WriteBinary(ctx, bkt, id, localBlockDir, requiredVersion)
 }
 
-// usableV1Header verifies that a usable BinaryFormatV1 entry can be found in headers.
-// ok is false if no V1 header is present, or if it fails verification.
-func usableV1Header(ctx context.Context, headers []OnDiskIndexHeader, l log.Logger) (v1Path string, v1TOC *TOCCompat, ok bool) {
-	for _, h := range headers {
-		if h.Version != BinaryFormatV1 {
-			continue
-		}
-
-		factory := streamencoding.NewFilePoolDecbufFactory(h.Path, 1, filepool.NewFilePoolMetrics(nil))
-		toc, version, err := TOCFromIndexHeader(ctx, castagnoliTable, factory, l)
-		closeErr := factory.Close()
-		if err != nil || closeErr != nil || version != BinaryFormatV1 {
-			return "", nil, false
-		}
-
-		return h.Path, toc, true
-	}
-
-	return "", nil, false
-}
-
-// buildV2FromV1 copies the Symbols section directly out of a BinaryFormatV1 index-header at v1Path to build a BinaryFormatV2 index-header,
-// instead of re-reading it from the bucket. It trusts that the validity of the V1 index-header has already been verified,
-// e.g., via usableV1Header.
-func buildV2FromV1(v1Path, blockDir string, v1TOC *TOCCompat) (err error) {
+// buildV2FromV1File opens a BinaryFormatV1 index-header once, validates its TOC on that handle,
+// and copies its Symbols section to build a BinaryFormatV2 index-header.
+func buildV2FromV1File(ctx context.Context, v1Path, blockDir string, l log.Logger) (err error) {
 	v1File, err := os.Open(v1Path)
 	if err != nil {
-		return errors.Wrap(err, "open v1 index-header")
+		if os.IsNotExist(err) {
+			return fmt.Errorf("%w: open v1 index-header: %w", errLocalHeaderInvalid, err)
+		}
+		return fmt.Errorf("open v1 index-header: %w", err)
 	}
 	defer runutil.CloseWithErrCapture(&err, v1File, "close v1 index-header %s", v1Path)
 
-	symbolsLen := int64(v1TOC.PostingsOffsetTable - v1TOC.Symbols)
-	if v1TOC.IndexVersion == index.FormatV4 {
-		symbolsLen -= 16 // Exclude the copied postings table origin and lower bound.
+	stat, err := v1File.Stat()
+	if err != nil {
+		return fmt.Errorf("stat v1 index-header: %w", err)
 	}
+	fileSize := stat.Size()
+	if fileSize < HeaderLen+BinaryTOCLen {
+		return fmt.Errorf("%w: %w", errLocalHeaderInvalid, streamencoding.ErrInvalidSize)
+	}
+
+	v1TOC, version, err := tocFromIndexHeaderFile(v1File, fileSize, castagnoliTable, l)
+	if err != nil {
+		if isIndexHeaderFormatError(err) {
+			return fmt.Errorf("%w: %w", errLocalHeaderInvalid, err)
+		}
+		return err
+	}
+	if version != BinaryFormatV1 {
+		return fmt.Errorf("%w: unexpected v1 index-header version %d", errLocalHeaderInvalid, version)
+	}
+
+	symbolsEnd := v1TOC.PostingsOffsetTable
+	if v1TOC.IndexVersion == index.FormatV4 {
+		symbolsEnd = v1TOC.SymbolsEnd
+	}
+	if v1TOC.Symbols < HeaderLen || symbolsEnd < v1TOC.Symbols || symbolsEnd > uint64(fileSize-BinaryTOCLen) {
+		return fmt.Errorf("%w: %w", errLocalHeaderInvalid, streamencoding.ErrInvalidSize)
+	}
+
+	symbolsLen := int64(symbolsEnd - v1TOC.Symbols)
 	symbolsReader := io.NewSectionReader(v1File, int64(v1TOC.Symbols), symbolsLen)
-	copySymbols := func(w io.Writer, buf []byte) error {
-		_, err := io.CopyBuffer(w, symbolsReader, buf)
-		return errors.Wrap(err, "copy symbols from v1 index-header")
+	openSymbols := func() (io.ReadCloser, int64, error) {
+		return io.NopCloser(symbolsReader), symbolsLen, nil
 	}
 
 	// Buffer for copying and encbuffers.
@@ -242,7 +360,13 @@ func buildV2FromV1(v1Path, blockDir string, v1TOC *TOCCompat) (err error) {
 	buf := make([]byte, 32*1024)
 
 	// BinaryFormatV2 has no Postings Offsets section, so copyPostingsOffsets is nil.
-	return writeIndexHeaderFile(blockDir, BinaryFormatV2, v1TOC.IndexVersion, v1TOC.PostingsListEnd, buf, copySymbols, nil)
+	if err := writeIndexHeaderFile(ctx, blockDir, BinaryFormatV2, v1TOC.IndexVersion, v1TOC.PostingsListEnd, buf, openSymbols, nil); err != nil {
+		if ctx.Err() == nil && (errors.Is(err, errShortCopySource) || streamindex.IsV4SymbolsFormatError(err)) {
+			return fmt.Errorf("%w: %w", errLocalHeaderInvalid, err)
+		}
+		return err
+	}
+	return nil
 }
 
 type chunkedIndexReader struct {
@@ -336,21 +460,22 @@ func (r *chunkedIndexReader) readTOC() (*index.TOC, error) {
 	return toc, nil
 }
 
-func (r *chunkedIndexReader) CopySymbols(w io.Writer, buf []byte) (err error) {
-	rc, err := r.bkt.GetRange(r.ctx, r.path, int64(r.toc.Symbols), int64(r.toc.Series-r.toc.Symbols))
+func (r *chunkedIndexReader) openSymbols() (io.ReadCloser, int64, error) {
+	if r.toc.Series < r.toc.Symbols || r.toc.Series > r.size || r.toc.Series-r.toc.Symbols > math.MaxInt64 {
+		return nil, 0, fmt.Errorf("invalid symbols section bounds: %w", streamencoding.ErrInvalidSize)
+	}
+	length := int64(r.toc.Series - r.toc.Symbols)
+	rc, err := r.bkt.GetRange(r.ctx, r.path, int64(r.toc.Symbols), length)
 	if err != nil {
-		return errors.Wrapf(err, "get symbols from object storage of %s", r.path)
+		return nil, 0, errors.Wrapf(err, "get symbols from object storage of %s", r.path)
 	}
-	defer runutil.CloseWithErrCapture(&err, rc, "close symbol reader")
-
-	if _, err := io.CopyBuffer(w, rc, buf); err != nil {
-		return errors.Wrap(err, "copy symbols")
-	}
-
-	return nil
+	return rc, length, nil
 }
 
 func (r *chunkedIndexReader) CopyPostingsOffsets(w io.Writer, buf []byte) (err error) {
+	if r.toc.PostingsTable > r.size || r.size-r.toc.PostingsTable > math.MaxInt64 {
+		return fmt.Errorf("invalid postings offsets section bounds: %w", streamencoding.ErrInvalidSize)
+	}
 	// V4 page offsets are absolute in the source index. Preserve their origin when copying.
 	if r.version == index.FormatV4 {
 		var origin [16]byte
@@ -360,14 +485,15 @@ func (r *chunkedIndexReader) CopyPostingsOffsets(w io.Writer, buf []byte) (err e
 			return err
 		}
 	}
-	rc, err := r.bkt.GetRange(r.ctx, r.path, int64(r.toc.PostingsTable), int64(r.size-r.toc.PostingsTable))
+	length := int64(r.size - r.toc.PostingsTable)
+	rc, err := r.bkt.GetRange(r.ctx, r.path, int64(r.toc.PostingsTable), length)
 	if err != nil {
 		return errors.Wrapf(err, "get posting offset table from object storage of %s", r.path)
 	}
 	defer runutil.CloseWithErrCapture(&err, rc, "close posting offsets reader")
 
-	if _, err := io.CopyBuffer(w, rc, buf); err != nil {
-		return errors.Wrap(err, "copy posting offsets")
+	if err := copyExactContext(r.ctx, w, rc, length, buf); err != nil {
+		return fmt.Errorf("copy posting offsets: %w", err)
 	}
 
 	return nil
@@ -385,42 +511,6 @@ type binaryWriter struct {
 	crc32 hash.Hash
 }
 
-func newBinaryWriter(fn string, buf []byte, version int) (w *binaryWriter, err error) {
-	df, err := fileutil.OpenDir(filepath.Dir(fn))
-	if err != nil {
-		return nil, err
-	}
-
-	defer runutil.CloseWithErrCapture(&err, df, "dir close")
-
-	if err := os.RemoveAll(fn); err != nil {
-		return nil, errors.Wrap(err, "remove any existing index at path")
-	}
-
-	// We use file writer for buffers not larger than reused one.
-	f, err := NewFileWriter(fn, len(buf))
-	if err != nil {
-		return nil, err
-	}
-	if err := df.Sync(); err != nil {
-		return nil, errors.Wrap(err, "sync dir")
-	}
-
-	w = &binaryWriter{
-		f: f,
-
-		// Reusable memory.
-		buf:   encoding.Encbuf{B: buf},
-		crc32: newCRC32(),
-	}
-
-	w.buf.Reset()
-	w.buf.PutBE32(MagicIndex)
-	w.buf.PutByte(byte(version))
-
-	return w, w.f.Write(w.buf.Get())
-}
-
 type FileWriter struct {
 	f    *os.File
 	fbuf *bufio.Writer
@@ -434,12 +524,16 @@ func NewFileWriter(name string, size int) (*FileWriter, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newFileWriter(f, size), nil
+}
+
+func newFileWriter(f *os.File, size int) *FileWriter {
 	return &FileWriter{
 		f:    f,
 		fbuf: bufio.NewWriterSize(f, size),
 		pos:  0,
-		name: name,
-	}, nil
+		name: f.Name(),
+	}
 }
 
 func (fw *FileWriter) Pos() uint64 {
@@ -538,10 +632,6 @@ func (w *binaryWriter) Write(p []byte) (int, error) {
 	n := w.f.Pos()
 	err := w.f.Write(p)
 	return int(w.f.Pos() - n), err
-}
-
-func (w *binaryWriter) Close() error {
-	return w.f.Close()
 }
 
 const valueSymbolsCacheSize = 1024
