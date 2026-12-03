@@ -202,7 +202,10 @@ Metadata is fetched from the ingesters (keyed by metric name, independent of the
 query time range), so it is always current rather than tied to the searched
 window. It is **best-effort**: metadata is optional per result, so a fetch
 failure, or a metric that no ingester currently holds metadata for, simply leaves
-results un-enriched, exactly like a metric that has no metadata.
+results un-enriched. A fetch failure also adds a warning to the response
+trailer, so the client can tell it from a metric that has no metadata. With
+tenant federation, a failed tenant fetch adds the warning, and the results keep
+the metadata of the other tenants.
 
 The store-gateway has no metric metadata and is not consulted for it.
 

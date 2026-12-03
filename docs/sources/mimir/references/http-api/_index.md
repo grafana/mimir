@@ -821,7 +821,11 @@ Metadata is matched by the exact metric name first, then by the metric family na
 
 A metric family name that already ends with `_total` or `_info` isn't matched for the same suffix again. For example, `requests_total_total` doesn't get the metadata of a `requests_total` counter.
 
-The returned `type`, `help`, and `unit` describe the metric family, not the individual series. For example, `http_request_duration_seconds_bucket` is reported with type `histogram`. When a metric family has metadata with more than one type, only one of them is used, so a suffixed metric name might not match.
+The returned `type`, `help`, and `unit` describe the metric family, not the individual series. For example, `http_request_duration_seconds_bucket` is reported with type `histogram`.
+
+When a metric family has more than one metadata record, Mimir uses one record for the family, and picks the same record for every request. A record whose type supports a suffix in the preceding list comes first. Then the record with the alphabetically first `help`, then `type`, then `unit` comes first. A suffixed metric name doesn't match when the record that Mimir picks has a type that doesn't support the suffix.
+
+If Mimir can't fetch the metadata, the results don't have metadata, and the response trailer includes a warning. With tenant federation, if Mimir can't fetch the metadata of a tenant, the results still have the metadata of the other tenants.
 
 #### Search label names
 
@@ -919,7 +923,7 @@ The stream always ends with a single trailer object reporting the final status:
 - **status** - `success` when iteration completed without error.
 - **has_more** - `true` when more results matched than were returned because the `limit` was reached.
 - **returned** - the number of results in this response, across all `results` batches.
-- **warnings** - _optional_ - an array of non-fatal warning messages. For example, a per-tenant limit clamped the requested `limit`, Mimir applied the `-querier.metadata-default-time-range` default range, or Mimir ignored an unknown parameter.
+- **warnings** - _optional_ - an array of non-fatal warning messages. For example, a per-tenant limit clamped the requested `limit`, Mimir applied the `-querier.metadata-default-time-range` default range, Mimir ignored an unknown parameter, or Mimir couldn't fetch the metric metadata.
 
 #### Search errors
 

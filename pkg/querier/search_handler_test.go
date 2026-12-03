@@ -36,6 +36,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/ingester/client"
+	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/querier/worker"
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
@@ -1840,11 +1841,19 @@ func TestSearchMetricNamesHandler_ShouldFetchMetadataFromIngesters(t *testing.T)
 				matching: map[string]metadata.Metadata{"requests_total_total": {Type: model.MetricTypeGauge, Help: "Independent gauge."}},
 			},
 			{
-				// The ingester returns one record per family, so the first one wins.
+				// A record whose type allows a suffix wins over a smaller HELP.
 				name: "conflicting types with compatible type first",
 				stored: map[string][]metadata.Metadata{"requests": {
 					{Type: model.MetricTypeCounter, Help: "Requests."},
 					{Type: model.MetricTypeGauge, Help: "In-flight requests."},
+				}},
+				matching: map[string]metadata.Metadata{"requests_total": {Type: model.MetricTypeCounter, Help: "Requests."}},
+			},
+			{
+				name: "conflicting types with compatible type last",
+				stored: map[string][]metadata.Metadata{"requests": {
+					{Type: model.MetricTypeGauge, Help: "In-flight requests."},
+					{Type: model.MetricTypeCounter, Help: "Requests."},
 				}},
 				matching: map[string]metadata.Metadata{"requests_total": {Type: model.MetricTypeCounter, Help: "Requests."}},
 			},
@@ -2047,7 +2056,8 @@ func TestSearchMetricNamesHandler_ShouldFetchMetadataFromIngesters(t *testing.T)
 // ingesterMetadataDistributor serves MetricsMetadata the way the ingester's
 // userMetricsMetadata.toClientMetadata does for a MetricNames request: exact
 // lookups by family name, where Limit caps the number of families found and
-// LimitPerMetric caps the records per family.
+// LimitPerMetric caps the records per family. With LimitPerMetric 1, it returns
+// the record that mimirpb.CompareMetricMetadata orders first.
 type ingesterMetadataDistributor struct {
 	*mockDistributor
 	stored   map[string][]scrape.MetricMetadata
@@ -2071,7 +2081,14 @@ func (d *ingesterMetadataDistributor) MetricsMetadata(_ context.Context, req *cl
 		if !ok {
 			continue
 		}
-		if req.LimitPerMetric > 0 && int32(len(mds)) > req.LimitPerMetric {
+		if req.LimitPerMetric == 1 && len(mds) > 1 {
+			mds = []scrape.MetricMetadata{slices.MinFunc(mds, func(a, b scrape.MetricMetadata) int {
+				return mimirpb.CompareMetricMetadata(
+					metadata.Metadata{Type: a.Type, Help: a.Help, Unit: a.Unit},
+					metadata.Metadata{Type: b.Type, Help: b.Help, Unit: b.Unit},
+				)
+			})}
+		} else if req.LimitPerMetric > 0 && int32(len(mds)) > req.LimitPerMetric {
 			mds = mds[:req.LimitPerMetric]
 		}
 		out = append(out, mds...)
