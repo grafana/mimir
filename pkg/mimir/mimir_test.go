@@ -1421,6 +1421,8 @@ overrides:
 	flagext.DefaultValues(&cfg)
 
 	cfg.Target = []string{Overrides}
+	cfg.Server.HTTPListenPort = 0
+	cfg.Server.GRPCListenPort = 0
 
 	cfg.RuntimeConfig.LoadPath = []string{loadPath}
 	cfg.RuntimeConfig.ReloadPeriod = 100 * time.Millisecond
@@ -1457,58 +1459,49 @@ overrides:
 	duration = c.Overrides.QueryIngestersWithin(userID)
 	require.Equal(t, 15*time.Hour, duration)
 
+	lastReloadSuccessful := func() interface{} {
+		metrics, err := dskit_metrics.NewMetricFamilyMapFromGatherer(registry)
+		require.NoError(t, err)
+		metric := metrics["cortex_runtime_config_last_reload_successful"].Metric[0]
+		require.NotNil(t, metric.Gauge.Value)
+		return metric.Gauge.GetValue()
+	}
+	// Replace the file in one step: the reloader could otherwise load it truncated, which is valid and empty.
+	writeRuntimeConfig := func(content string) {
+		tmpPath := loadPath + ".tmp"
+		require.NoError(t, os.WriteFile(tmpPath, []byte(content), 0600))
+		require.NoError(t, os.Rename(tmpPath, loadPath))
+	}
+
 	// check load is successful via metric
-	metrics, err := dskit_metrics.NewMetricFamilyMapFromGatherer(registry)
-	require.NoError(t, err)
-	metric := metrics["cortex_runtime_config_last_reload_successful"].Metric[0]
-	require.NotNil(t, metric.Gauge.Value)
-	require.Equal(t, 1., metric.Gauge.GetValue())
+	require.Equal(t, 1., lastReloadSuccessful())
 
 	// write invalid config with query_ingesters_with < query_store_after
-	configYAML2 := `
+	writeRuntimeConfig(`
 overrides:
   '12345':
     query_ingesters_within: 2h
-`
-	err = os.WriteFile(loadPath, []byte(configYAML2), 0600)
-	require.NoError(t, err)
+`)
 
-	// wait sufficient time for new runtime config to be loaded
-	time.Sleep(cfg.RuntimeConfig.ReloadPeriod * 2)
+	// wait until the reloader has tried to load it, and check the load was unsuccessful via metric
+	test.Poll(t, 10*time.Second, 0., lastReloadSuccessful)
 
 	// invalid config is ignored, still using initialValidConfig
 	duration = c.Overrides.QueryIngestersWithin(userID)
 	require.Equal(t, 15*time.Hour, duration)
 
-	// check load was unsuccessful via metric
-	metrics, err = dskit_metrics.NewMetricFamilyMapFromGatherer(registry)
-	require.NoError(t, err)
-	metric = metrics["cortex_runtime_config_last_reload_successful"].Metric[0]
-	require.NotNil(t, metric.Gauge.Value)
-	require.Equal(t, 0., metric.Gauge.GetValue())
-
 	// write a new valid config
-	anotherValidConfig := `
+	writeRuntimeConfig(`
 overrides:
   '12345':
     query_ingesters_within: 20h
-`
-	err = os.WriteFile(loadPath, []byte(anotherValidConfig), 0600)
-	require.NoError(t, err)
+`)
 
-	// wait sufficient time for new runtime config to be loaded
-	time.Sleep(cfg.RuntimeConfig.ReloadPeriod * 2)
-
-	// check config has been updated to anotherValidConfig
-	duration = c.Overrides.QueryIngestersWithin(userID)
-	require.Equal(t, 20*time.Hour, duration)
-
-	// check load is successful via metric
-	metrics, err = dskit_metrics.NewMetricFamilyMapFromGatherer(registry)
-	require.NoError(t, err)
-	metric = metrics["cortex_runtime_config_last_reload_successful"].Metric[0]
-	require.NotNil(t, metric.Gauge.Value)
-	require.Equal(t, 1., metric.Gauge.GetValue())
+	// check config has been updated to anotherValidConfig, and load is successful via metric
+	test.Poll(t, 10*time.Second, 20*time.Hour, func() interface{} {
+		return c.Overrides.QueryIngestersWithin(userID)
+	})
+	require.Equal(t, 1., lastReloadSuccessful())
 }
 
 // Generates server config, with gRPC listening on random port.
