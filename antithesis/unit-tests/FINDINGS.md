@@ -157,3 +157,10 @@ Compute budget for this task: 300 compute hours.
     between them (fake time in the synctest bubble, so it fails every time). A probe for repeated
     or extra deliveries never fired, so the queue doesn't dequeue twice. Fixed with
     `sync.OnceFunc`.
+
+13. **scheduler: `TestSchedulerShutdown_FrontendLoop` assumed the loop was waiting for a request**
+    (fixed). Shuffled package run in `471eca38…-67-43`, `GOMAXPROCS=1`: the `Send` after stopping
+    the scheduler got `EOF`. If `FrontendLoop` checks `isRunning()` only after the test stopped the
+    scheduler, it sends `SHUTTING_DOWN` and ends the stream before the test's `Send`. Proven with
+    a 500 ms sleep after the INIT reply plus a 1 s sleep before the test's `Send`. The test now
+    accepts `io.EOF` from `Send`; `Recv` still returns `SHUTTING_DOWN` either way.
