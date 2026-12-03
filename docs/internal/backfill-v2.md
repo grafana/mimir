@@ -72,14 +72,14 @@ __mimir_cluster/backfill/<tenant>/
 
 ## Status codes
 
-| Code | When |
-|---|---|
-| 400 | Invalid backfill ID or tenant. |
-| 404 | Unknown backfill (no `backfill` marker). No active backfill for `GET /backfill`. |
-| 409 | Start while a backfill is active. The body has its ID. |
-| 409 | Finish after the backfill ended. Cancel after it failed or succeeded. Cancel returns 200 if it is already canceled. |
-| 422 | A block request after Finish or Cancel. |
-| 500 | A block request that is canceled while it runs. |
+| Code | When                                                                                                                |
+| ---- | ------------------------------------------------------------------------------------------------------------------- |
+| 400  | Invalid backfill ID or tenant.                                                                                      |
+| 404  | Unknown backfill (no `backfill` marker). No active backfill for `GET /backfill`.                                    |
+| 409  | Start while a backfill is active. The body has its ID.                                                              |
+| 409  | Finish after the backfill ended. Cancel after it failed or succeeded. Cancel returns 200 if it is already canceled. |
+| 422  | A block request after Finish or Cancel.                                                                             |
+| 500  | A block request that is canceled while it runs.                                                                     |
 
 ## What the X days protect against
 
@@ -91,16 +91,16 @@ __mimir_cluster/backfill/<tenant>/
 
 ## Races and failures
 
-| Case | Outcome |
-|---|---|
-| Two Starts at the same time | The planner cancels all but the oldest. |
-| Start response lost | The retry gets 409 with the ID, and the client resumes. |
-| Upload in flight during Finish | Its next check, within `H`, sees `validate` and cancels it, before validation starts at `G`. Refer to Open questions for a block left without `meta.json`. |
-| Two planners (expired lease) | Create-only markers give the same phases. The scheduler rejects the stale plan, so `copy` is not written. |
-| Cancel races with `compact → copy` or the last copy | Both markers can exist. Copied blocks stay, and Status shows the outcome by precedence. |
-| Late writes after ending | Covered by the X days. After GC, a directory without markers is deleted. |
-| Crash at any step | Every step is planned again from the markers. |
-| Partitioned compaction worker writes duplicate output | Accepted risk. The tenant's compactor merges the overlap. |
+| Case                                                  | Outcome                                                                                                                                                    |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Two Starts at the same time                           | The planner cancels all but the oldest.                                                                                                                    |
+| Start response lost                                   | The retry gets 409 with the ID, and the client resumes.                                                                                                    |
+| Upload in flight during Finish                        | Its next check, within `H`, sees `validate` and cancels it, before validation starts at `G`. Refer to Open questions for a block left without `meta.json`. |
+| Two planners (expired lease)                          | Create-only markers give the same phases. The scheduler rejects the stale plan, so `copy` is not written.                                                  |
+| Cancel races with `compact → copy` or the last copy   | Both markers can exist. Copied blocks stay, and Status shows the outcome by precedence.                                                                    |
+| Late writes after ending                              | Covered by the X days. After GC, a directory without markers is deleted.                                                                                   |
+| Crash at any step                                     | Every step is planned again from the markers.                                                                                                              |
+| Partitioned compaction worker writes duplicate output | Accepted risk. The tenant's compactor merges the overlap.                                                                                                  |
 
 ## Requirements
 
