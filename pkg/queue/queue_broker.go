@@ -7,6 +7,7 @@ package queue
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -20,6 +21,7 @@ import (
 // exported so callers that need the same "no dimension" bucket the queue uses
 // (notably the scheduler's QueryComponentUtilization) can reference it directly
 // rather than redeclaring the literal.
+// With preferred queue dimensions, the queue also files a queue dimension outside the list under UnknownDimension.
 const UnknownDimension = "unknown"
 
 // tenantItem is the queue's internal wrapper for an enqueued Item.
@@ -260,9 +262,11 @@ func (qb *queueBroker) returnSlotForTenant(tenantID string) {
 // queuePath returns the two-level queue path for an enqueued tenantItem:
 // the first-layer queue dimension (typically a query component name)
 // supplied by the caller, followed by the tenantID.
+// An empty queue dimension goes under UnknownDimension. With preferred queue dimensions,
+// a queue dimension outside the list also goes under UnknownDimension, so every node is in the list.
 func (qb *queueBroker) queuePath(item *tenantItem) tree.QueuePath {
 	dim := item.queueDimension
-	if dim == "" {
+	if dim == "" || (len(qb.preferredQueueDimensions) > 0 && !slices.Contains(qb.preferredQueueDimensions, dim)) {
 		dim = UnknownDimension
 	}
 	return tree.QueuePath{dim, item.tenantID}

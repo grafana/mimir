@@ -42,6 +42,7 @@ and the depth-first traversal provides a familiar pattern for searching for a le
 > The `unknown` query component node and its subtree are omitted from diagrams in this doc for simplicity.
 > When `-query-frontend.strong-read-consistency-queue-enabled` is true, a fifth query component, `strong-read-consistency`,
 > holds the strong read consistency requests that query ingesters. The diagrams omit it too.
+> With preferred query components and without the strong read consistency entry, the `unknown` node holds them.
 
 ```mermaid
 ---
@@ -826,8 +827,8 @@ Without preferred query components, both labels are empty.
 
 #### Strong Read Consistency Entry
 
-With `-query-frontend.strong-read-consistency-queue-enabled`, the query-frontend sends some strong read consistency requests to the `strong-read-consistency` queue.
-That queue dimension is outside the preferred node list of 4 entries, so workers dequeue from it only in a walk, see Caveats.
+With `-query-frontend.strong-read-consistency-queue-enabled`, the query-frontend sends some strong read consistency requests with the `strong-read-consistency` queue dimension.
+With the preferred node list of 4 entries, the query-scheduler files these requests under `unknown`, see Caveats.
 A querier with `-querier.strong-read-consistency-queue-enabled` opens at least 5 connections to each query-scheduler, and its worker 4 maps to `ingester`.
 
 `-query-scheduler.preferred-query-component-strong-read-consistency-enabled` puts `strong-read-consistency` before `unknown` in the preferred node list:
@@ -858,8 +859,8 @@ Enable the flags in this order:
 1. `-query-scheduler.preferred-query-component-strong-read-consistency-enabled` on every query-scheduler.
    Before the next step, the `strong-read-consistency` queue gets no requests, so worker 3 always walks.
 1. `-query-frontend.strong-read-consistency-queue-enabled` on every query-frontend.
-   If this step comes before step 2 while preferred query components are on, the `strong-read-consistency` queue gets workers only from walks.
-   It can then starve while the other queues have a backlog.
+   If this step comes before step 2 while preferred query components are on, the query-scheduler files strong read consistency requests under `unknown`.
+   When ingesters lag, these requests then delay the `unknown` requests.
 
 If the query-frontend flag is already on, do step 1 first.
 Then enable `-query-scheduler.preferred-query-component-enabled` and `-query-scheduler.preferred-query-component-strong-read-consistency-enabled` together.
@@ -1033,9 +1034,11 @@ It does not compare them, because the means change from run to run.
   The preferred node algorithm walks to the other nodes.
   So with shuffle sharding, the preferred node algorithm also keeps more workers busy.
   The simulation does not measure this.
-- Workers dequeue from a queue dimension outside the preferred node list only in a walk.
-  While the other queues have a backlog, a walk finds a request before it reaches that queue, so the queue can starve.
+- The query-scheduler files a queue dimension outside the preferred node list under `unknown`, so every node is in the list.
   Without the strong read consistency entry, `strong-read-consistency` is such a queue dimension.
+  When ingesters lag, these requests then delay the `unknown` requests.
+  The dequeue and node deletion counters count these requests under `unknown`.
+  `cortex_query_scheduler_queue_duration_seconds` and `cortex_query_scheduler_querier_inflight_requests` count them as strong read consistency requests.
 - With ingest storage, a request with strong read consistency waits in the ingester.
   The ingester waits until it consumes up to the offsets in the request, or up to the last produced offset.
   Then it runs the request.
@@ -1044,7 +1047,7 @@ It does not compare them, because the means change from run to run.
   So these requests are in the `ingester`, `ingester-and-store-gateway` and `unknown` queues.
   When ingesters lag, slow strong-consistency requests and fast eventual requests are in the same queues, and the preferred node algorithm does not separate them.
   The `store-gateway` queue keeps the workers that prefer it.
-  With the flag, the query-frontend sends some requests with strong read consistency to the `strong-read-consistency` queue.
+  With the flag, the query-frontend gives some requests with strong read consistency the `strong-read-consistency` queue dimension.
   These are range, instant, query cost, label names, label values and MQE remote execution requests.
   A request that reads only store-gateways stays in the `store-gateway` queue.
   Other requests with strong read consistency stay in their query component queue.

@@ -90,6 +90,7 @@ func requestLogFields(userID string, queryID uint64, rootQueryID string) []any {
 // ExpectedQueryComponentName parses the expected query component from annotations by the frontend.
 // It returns the strong read consistency queue dimension when the second queue dimension is
 // strong-read-consistency, so the request goes to the strong read consistency queue.
+// With preferred query components and no strong-read-consistency entry, the queue files the request under unknown.
 func (sr *SchedulerRequest) ExpectedQueryComponentName() string {
 	component, strong := sr.ExpectedTargetQueryComponentNameWithConsistency()
 	switch {

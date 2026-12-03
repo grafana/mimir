@@ -121,10 +121,9 @@ func (a *visitAlgo) dequeueSelectNode(node *Node) *Node {
 }
 
 // The dequeue order is the preferred node, if it exists, then the other nodes that exist.
-// The walk takes them in the order of preferredNodes, then in the order of their first enqueue.
+// The walk takes them in nodeOrder.
 // It starts at WorkerID % the number of other nodes.
 func TestConsumerWorkerPreferredNodeAlgo_DequeueOrder(t *testing.T) {
-	const otherNode = "other"
 	for _, tc := range []struct {
 		nodes    []string
 		workerID int
@@ -141,8 +140,6 @@ func TestConsumerWorkerPreferredNodeAlgo_DequeueOrder(t *testing.T) {
 		{nodes: []string{storeGatewayNode, ingesterAndStoreGatewayNode}, workerID: 0, expected: []string{storeGatewayNode, ingesterAndStoreGatewayNode}},
 		{nodes: []string{storeGatewayNode, ingesterAndStoreGatewayNode}, workerID: 3, expected: []string{ingesterAndStoreGatewayNode, storeGatewayNode}},
 		{nodes: []string{storeGatewayNode}, workerID: 0, expected: []string{storeGatewayNode}},
-		{nodes: []string{otherNode, ingesterNode}, workerID: 0, expected: []string{ingesterNode, otherNode}},
-		{nodes: []string{otherNode, ingesterNode}, workerID: 3, expected: []string{otherNode, ingesterNode}},
 	} {
 		visits := &visitAlgo{}
 		tree, err := NewTree(newConsumerWorkerPreferredNodeAlgoForTest(), visits)
@@ -155,6 +152,15 @@ func TestConsumerWorkerPreferredNodeAlgo_DequeueOrder(t *testing.T) {
 		require.Nil(t, obj)
 		require.Equal(t, tc.expected, visits.visits, "nodes %v, worker %d", tc.nodes, tc.workerID)
 	}
+}
+
+// A child node outside nodeOrder would never be dequeued, so the algorithm panics for it.
+func TestConsumerWorkerPreferredNodeAlgo_ChildOutsideNodeOrderPanics(t *testing.T) {
+	tree, err := NewTree(newConsumerWorkerPreferredNodeAlgoForTest(), NewRoundRobinState())
+	require.NoError(t, err)
+	require.PanicsWithValue(t, `child node "other" is outside the node order [ingester store-gateway ingester-and-store-gateway unknown]`, func() {
+		require.NoError(t, tree.EnqueueBackByPath(QueuePath{"other", "tenant-1"}, "item"))
+	})
 }
 
 // IsEmpty checks only the node itself, so the tree reports empty only when the algorithm deletes each node

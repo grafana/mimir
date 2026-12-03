@@ -8,6 +8,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/go-kit/log"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 )
@@ -132,6 +135,23 @@ func fastQueueWaitsWhileOtherQueryComponentIsSlow(t *testing.T, preferredQueueDi
 	require.Len(t, fastWaits, numBursts*burstSize)
 	require.Equal(t, numSparseItems, sparseCount)
 	return fastWaits
+}
+
+// The queue files a queue dimension outside the preferred list under unknown, so the list must include unknown.
+func TestNew_PreferredQueueDimensionsWithoutUnknown(t *testing.T) {
+	_, err := New(
+		log.NewNopLogger(),
+		1,
+		0,
+		promauto.With(nil).NewGaugeVec(prometheus.GaugeOpts{}, []string{"user"}),
+		nil,
+		promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"user"}),
+		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
+		nil,
+		nil,
+		[]string{ingesterQueueDimension, storeGatewayQueueDimension},
+	)
+	require.EqualError(t, err, `preferred queue dimensions [ingester store-gateway] must include "unknown"`)
 }
 
 // With preferred queue dimensions, the queue counts the connected consumer-workers by their preferred queue dimension.

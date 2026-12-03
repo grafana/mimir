@@ -1157,6 +1157,71 @@ func TestQueueBroker_PreferredQueueDimensions_WorkerIDsStayContiguous(t *testing
 	require.Empty(t, qb.consumerConnections.consumersByID)
 }
 
+// With preferred queue dimensions, every enqueue path files an item of a queue dimension outside the list under unknown.
+// The worker that prefers unknown dequeues the item first while the ingester queue has a backlog.
+func TestQueueBroker_PreferredQueueDimensions_OtherDimensionGoesToUnknown(t *testing.T) {
+	enqueuePaths := map[string]func(t *testing.T, qb *queueBroker, item *tenantItem){
+		"back": func(t *testing.T, qb *queueBroker, item *tenantItem) {
+			require.NoError(t, qb.enqueueItemBack(item, 0))
+		},
+		// The queue enqueues a dequeued item at the front again when it cannot send the item to the worker.
+		"front": func(t *testing.T, qb *queueBroker, item *tenantItem) {
+			require.NoError(t, qb.enqueueItemFront(item, 0))
+		},
+		"reservation": func(t *testing.T, qb *queueBroker, item *tenantItem) {
+			require.NoError(t, qb.reserveForTenant(item.tenantID, 1))
+			leaked, err := qb.enqueueReservedItemBack(item, 0)
+			require.NoError(t, err)
+			require.False(t, leaked)
+		},
+	}
+	for name, enqueue := range enqueuePaths {
+		for _, queueDimension := range []string{"strong-read-consistency", ""} {
+			t.Run(name+"/"+queueDimension, func(t *testing.T) {
+				reg := prometheus.NewPedanticRegistry()
+				metrics := &DimensionMetrics{
+					Dequeues:      promauto.With(reg).NewCounterVec(prometheus.CounterOpts{Name: "test_dimension_dequeues", Help: "Dequeues."}, []string{"dimension", "preferred_dimension", "outcome"}),
+					NodeDeletions: promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension"}),
+				}
+				qb := newQueueBroker(10, 0, metrics, testPreferredQueueDimensions)
+				qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1"))
+
+				for _, obj := range []string{"ing-1", "ing-2"} {
+					require.NoError(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-1", queueDimension: ingesterQueueDimension, item: obj}, 0))
+				}
+				enqueue(t, qb, &tenantItem{tenantID: "tenant-1", queueDimension: queueDimension, item: "other-1"})
+				if queueDimension != "" {
+					require.Nil(t, qb.tree.GetNode(tree.QueuePath{queueDimension}))
+				}
+
+				dequeue := func(workerID int) Item {
+					item, _, _, err := qb.dequeueItemForConsumer(&ConsumerWorkerDequeueRequest{
+						ConsumerWorkerConn: &ConsumerWorkerConn{ConsumerID: "consumer-1", WorkerID: workerID},
+						lastTenantIndex:    TenantIndex{-1},
+					})
+					require.NoError(t, err)
+					require.NotNil(t, item, "worker %d dequeued nothing, %d items are queued", workerID, qb.itemCount())
+					return item.item
+				}
+				// Worker 3 prefers unknown. Worker 0 prefers ingester.
+				require.Equal(t, "other-1", dequeue(3))
+				require.Equal(t, "ing-1", dequeue(0))
+				require.Equal(t, "ing-2", dequeue(0))
+				require.True(t, qb.isEmpty())
+
+				require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+					# HELP test_dimension_dequeues Dequeues.
+					# TYPE test_dimension_dequeues counter
+					test_dimension_dequeues{dimension="ingester",outcome="preferred",preferred_dimension="ingester"} 2
+					test_dimension_dequeues{dimension="ingester-and-store-gateway",outcome="preferred",preferred_dimension="ingester-and-store-gateway"} 0
+					test_dimension_dequeues{dimension="store-gateway",outcome="preferred",preferred_dimension="store-gateway"} 0
+					test_dimension_dequeues{dimension="unknown",outcome="preferred",preferred_dimension="unknown"} 1
+				`), "test_dimension_dequeues"))
+			})
+		}
+	}
+}
+
 // An empty list of preferred queue dimensions selects the default root algorithm, as nil does.
 func TestQueueBroker_EmptyPreferredQueueDimensions(t *testing.T) {
 	qb := newQueueBroker(10, 0, nil, []string{})

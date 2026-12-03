@@ -2734,9 +2734,10 @@ The `query_scheduler` block configures the query-scheduler.
 # after every querier runs with -querier.strong-read-consistency-queue-enabled,
 # which raises the minimum to 5 connections to each query-scheduler. With 4
 # connections, no worker of the querier dequeues from unknown first. Enable it
-# before -query-frontend.strong-read-consistency-queue-enabled. Otherwise the
-# strong-read-consistency queue has no worker that dequeues from it first. Only
-# applies when -query-scheduler.preferred-query-component-enabled is true.
+# before -query-frontend.strong-read-consistency-queue-enabled. Without this
+# flag, the query-scheduler files strong-read-consistency requests under
+# unknown. Only applies when -query-scheduler.preferred-query-component-enabled
+# is true.
 # CLI flag: -query-scheduler.preferred-query-component-strong-read-consistency-enabled
 [preferred_query_component_strong_read_consistency_enabled: <boolean> | default = false]
 

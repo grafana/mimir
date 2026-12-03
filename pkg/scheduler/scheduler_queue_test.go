@@ -163,6 +163,8 @@ func TestSchedulerQueue_StrongReadConsistencyRequestGoesToItsOwnQueueNode(t *tes
 // -query-scheduler.preferred-query-component-strong-read-consistency-enabled alone changes nothing.
 // With both flags, worker 3 dequeues from the strong-read-consistency queue first, and worker 4 dequeues from the
 // unknown queue first.
+// With only -query-scheduler.preferred-query-component-enabled, the queue files a strong read consistency request under
+// unknown, so worker 3 dequeues it first.
 func TestSchedulerQueue_PreferredQueryComponent(t *testing.T) {
 	storeGatewayThenIngester := [][]string{{storeGatewayQueueDimension}, {ingesterQueueDimension}}
 	withStrongReadConsistency := [][]string{{ingesterQueueDimension}, {ingesterQueueDimension, strongReadConsistencyQueueDimension}, nil}
@@ -179,6 +181,7 @@ func TestSchedulerQueue_PreferredQueryComponent(t *testing.T) {
 		{name: "enabled", enabled: true, requestDimensions: storeGatewayThenIngester, expected: ingesterQueueDimension},
 		{name: "strong read consistency, worker 3", enabled: true, strongReadConsistency: true, requestDimensions: withStrongReadConsistency, workerID: 3, expected: strongReadConsistencyQueueDimension},
 		{name: "strong read consistency, worker 4", enabled: true, strongReadConsistency: true, requestDimensions: withStrongReadConsistency, workerID: 4, expected: queue.UnknownDimension},
+		{name: "enabled, strong read consistency request without its entry, worker 3", enabled: true, requestDimensions: withStrongReadConsistency, workerID: 3, expected: strongReadConsistencyQueueDimension},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sq := newTestSchedulerQueueWithLimits(t, &limits{}, func(cfg *Config) {

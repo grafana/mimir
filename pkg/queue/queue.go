@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/go-kit/log"
@@ -258,6 +259,7 @@ type producerOpResult struct {
 //
 // With an empty preferredQueueDimensions, the root algorithm maps worker IDs to the queue dimensions that exist.
 // Otherwise WorkerID % len(preferredQueueDimensions) selects it.
+// preferredQueueDimensions must then include UnknownDimension, because a queue dimension outside the list goes under UnknownDimension.
 func New(
 	log log.Logger,
 	maxOutstandingPerTenant int,
@@ -270,6 +272,9 @@ func New(
 	dimensionMetrics *DimensionMetrics,
 	preferredQueueDimensions []string,
 ) (*Queue, error) {
+	if len(preferredQueueDimensions) > 0 && !slices.Contains(preferredQueueDimensions, UnknownDimension) {
+		return nil, fmt.Errorf("preferred queue dimensions %v must include %q", preferredQueueDimensions, UnknownDimension)
+	}
 	if reservationMetrics == nil {
 		reservationMetrics = &ReservationMetrics{
 			Slots:     promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
