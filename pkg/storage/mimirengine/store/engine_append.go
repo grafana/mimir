@@ -516,9 +516,7 @@ func (a *engineAppender) release() {
 
 func (a *engineAppender) appendHistogram(ref storage.SeriesRef, lset promlabels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram, rejectOOO bool) (storage.SeriesRef, error) {
 	a.startAt(t)
-	if a.oooWindow == 0 && t < a.minValidTime {
-		return 0, storage.ErrOutOfBounds
-	}
+	// Validated before the bounds, as Prometheus's head does, so that the ingester reports an invalid histogram as one.
 	if h != nil {
 		if err := h.Validate(); err != nil {
 			return 0, err
@@ -528,6 +526,9 @@ func (a *engineAppender) appendHistogram(ref storage.SeriesRef, lset promlabels.
 		if err := fh.Validate(); err != nil {
 			return 0, err
 		}
+	}
+	if a.oooWindow == 0 && t < a.minValidTime {
+		return 0, storage.ErrOutOfBounds
 	}
 	id, err := a.getOrCreate(ref, lset)
 	if err != nil {
