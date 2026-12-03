@@ -2,7 +2,21 @@
 
 Each finding names the bug, how it was found, its mechanism, and its fix. Fixes to the TSDB are on
 the `davidgrant/unknown-series-refs` branch of `~/dev/mimir-prometheus`, based on the
-mimir-prometheus commit that Mimir vendors (`6a42cfadc`).
+mimir-prometheus commit that Mimir vendors (`6a42cfadc`), one commit per finding with its tests;
+the worktree branch `davidgrant/antithesis-wal-replay` vendors them. The Mimir fix (finding 2) is
+on the worktree branch.
+
+| # | Bug | Where | Loses data | Fix |
+| --- | --- | --- | --- | --- |
+| 1 | Series record logged after another appender's samples | TSDB appender, WAL replay | Yes: acknowledged samples | `17b97f2d5` |
+| 2 | Crash during idle TSDB deletion leaves a partial TSDB | Mimir ingester | Yes, or the ingester can't start | Mimir commit `ef1c6514ef` |
+| 3 | Chunk snapshot loses the WAL's duplicate-record mapping | TSDB snapshot | Yes: out-of-order samples | `0219b6a21` |
+| 4 | Series references reused after a snapshot restart | TSDB snapshot, head GC | Yes: samples; a TSDB can fail to open | `4ad0375c4` |
+| 5 | WBL records of series deleted after out-of-order compaction | TSDB GC, checkpoint, snapshot | No | `d4942218b` |
+| 6 | Checkpoint keeps samples of a deleted series without its record | TSDB GC expiries | No (data in blocks) | `052105ab8` |
+| 7 | Restart loads a snapshot that the WAL was checkpointed past | TSDB snapshot | Yes: records under unknown references | `223b1384f` |
+
+Findings 3, 4 and 7 only affect ingesters with `-blocks-storage.tsdb.memory-snapshot-on-shutdown`.
 
 ## 1. Samples of a series created by a concurrent appender are lost on replay (fixed)
 
@@ -193,3 +207,15 @@ mimir-prometheus commit that Mimir vendors (`6a42cfadc`).
 - **Fix:** `Head.Init` deletes a chunk snapshot that the last WAL checkpoint covers, and replays the
   WAL instead. Snapshots written at a graceful shutdown are still loaded at the next start, since no
   checkpoint can be taken in between.
+
+## Run history
+
+| Run | Build | Compute hours | Result |
+| --- | --- | --- | --- |
+| `0c0cd18d8b39e9fbbb2b82aedf163dfb-67-37` | No fixes | 14.7 | Findings 1, 3, 4 (and harness issues: the supervisor's crash assertion, a second SIGTERM) |
+| `147f6ded1149bf49973e4b416653008a-67-43` | Fixes 1, 2, 3, 4 | 24.3 | Findings 5, 6 |
+| `af389c20d37a71499586863a4c126a98-67-43` | Fixes 1–6 | 24.0 | Finding 7 (and a supervisor restart race) |
+| `932c131a2c3c9140a5b55fe98383dbfb-67-43` | Fixes 1–7 | 24 | Every guarantee passes |
+| `f3f0dc8e73eda4f08fbf783324eea83f-67-43` | Fixes 1–7 | 96 | Long run, in progress |
+
+Two other runs were cancelled during setup, after changes to the workload.
