@@ -190,3 +190,15 @@ Compute budget for this task: 300 compute hours.
     command itself is fine; the general last-writer-wins clock-skew caveat in dskit remains: an
     operator whose clock is behind the cluster can have a removal silently dropped while the CLI
     reports success.
+
+17. **ruler: multi-ruler tests raced each ruler's first ring read, and allowed 1 s per sync**
+    (fixed). `TestGetRules/Shuffle_Shard_Size_2_with_1_joining_ruler` and
+    `TestRuler_notifySyncRules_IgnoresLeavingRulers` (2 shuffled package runs in `49af8364…-67-43`):
+    rulers started back to back, and a ruler whose `run()` read the ring after the next one joined
+    did a `first-run` sync, as it should (`TestRuler_RingChangeAfterInitialSync` expects it).
+    `TestRuler_NotifySyncRulesAsync_ShouldTriggerRulesSyncingOnAllRulersWhenEnabled`
+    (`GOMAXPROCS=2`): `verifySyncRulesMetrics` polls for 1 s of wall-clock time, and a sync took
+    over 1.2 s. Proven by yielding in `run()` until another ruler joins, and by CPU-bound work in
+    `api-change` syncs. The tests now wait for each ruler with `synctest.Wait()`, and the async test
+    runs on fake time. Not fixed: other single-ruler tests in `api_test.go` and `ruler_test.go` use
+    the same 1 s `verifySyncRulesMetrics` deadline.
