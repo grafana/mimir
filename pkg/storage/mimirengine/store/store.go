@@ -214,7 +214,8 @@ func pruneRetained(series *Series, hash uint64, kept *retained, shard int) bool 
 	return series.hasSamples()
 }
 
-func nowMs() int64 {
+// nowMs is a variable for benchmarks whose time runs faster than the clock.
+var nowMs = func() int64 {
 	return time.Now().UnixMilli()
 }
 
