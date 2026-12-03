@@ -612,13 +612,18 @@ func TestSchedulerShutdown_FrontendLoop(t *testing.T) {
 	// Stop the scheduler. This will disable receiving new requests from frontends.
 	require.NoError(t, services.StopAndAwaitTerminated(context.Background(), scheduler))
 
-	// We can still send request to scheduler, but we get shutdown error back.
-	require.NoError(t, frontendLoop.Send(&schedulerpb.FrontendToScheduler{
+	// We can still send request to scheduler, but we get shutdown error back. If the frontend loop saw the
+	// scheduler stopped before it waited for a request, it has already sent SHUTTING_DOWN and ended the
+	// stream, so the send gets io.EOF.
+	err := frontendLoop.Send(&schedulerpb.FrontendToScheduler{
 		Type:    schedulerpb.ENQUEUE,
 		QueryID: 1,
 		UserID:  "test",
 		Payload: &schedulerpb.FrontendToScheduler_HttpRequest{HttpRequest: &httpgrpc.HTTPRequest{Method: "GET", Url: "/hello"}},
-	}))
+	})
+	if !errors.Is(err, io.EOF) {
+		require.NoError(t, err)
+	}
 
 	msg, err := frontendLoop.Recv()
 	require.NoError(t, err)
