@@ -498,7 +498,7 @@ func TestStreamBinaryReader_LabelValuesStats_CountLowerBound(t *testing.T) {
 		}
 		for _, rate := range []int{1, 3, 32} {
 			dir := filepath.Join(tmpDir, fmt.Sprintf("rate-%d", rate))
-			r, err := NewStreamBinaryReader(ctx, blockID, bkt, dir, testIndexHeaderV1Config(), rate, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+			r, err := NewStreamBinaryReader(ctx, blockID, bkt, dir, testIndexHeaderV1Config(), streamindex.SamplingConfig{Factor: rate}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
 			require.NoError(t, err)
 			check(r, rate, "built from the index-header")
 			require.NoError(t, r.Close())
