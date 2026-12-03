@@ -1,6 +1,32 @@
 # Findings from running the unit tests in Antithesis
 
-Compute budget for this task: 300 compute hours. Used through the verification round: 219.3.
+Compute budget for this task: 300 compute hours; about 293 used across 15 runs.
+
+## Summary
+
+Every Mimir package with tests (173 packages, 3,824 tests) ran in Antithesis with `-race`, under
+thread pausing, CPU modulation and clock skips. Every failure was root-caused, most with a
+deterministic local reproduction (an injected delay, clock offset or test order), and fixed in a
+separate commit on this branch, except where noted.
+
+Production bugs fixed (5):
+- **store-gateway** (1): a ring change right after start could be missed until the next periodic sync.
+- **alertmanager** (18): stopping leaked the gRPC connections to peer alertmanagers.
+- **usagetrackerclient** (21): the async batcher could drop its size-triggered flush.
+- **mimir** (26): a shutdown signal during startup made `Run()` exit non-zero without waiting for
+  started services to stop.
+- **blockbuilder** (35): a nil-pointer panic crashed the block-builder when another cluster's
+  consumption failed first.
+
+Production issues found but not fixed, for maintainers to judge: the alertmanager client pool is
+never started (19); the store-gateway still misses ring changes during its initial sync (1);
+a usage-tracker partition handler can start without consuming the other zone's events (34);
+a lost CANCEL in the query-frontend worker (29, unconfirmed); an early SIGTERM kills Mimir
+without a graceful shutdown (36); and smaller ones noted under each finding.
+
+Test bugs fixed: the rest, mostly timing assumptions (fixed sleeps, short deadlines, background
+tickers, wall-clock jumps), state leaked between tests (process-wide KV stores, globals, ports,
+tracer providers, goroutines), and resource use beyond small machines (memory, disk).
 
 ## Runs
 
@@ -17,9 +43,10 @@ Compute budget for this task: 300 compute hours. Used through the verification r
 | `fc0b66f0beaba5cf2a7ee70ba9dab66a-67-43` | query | 12.3 | verification round: 51 pass, 3 fail: frontend/v2, scheduler (both fixed after this build), and setup properties |
 | `5c66760d6261df1f55ffa03d598442f6-67-43` | tools | 12.3 | verification round: no test failures (57 pass; the only failures were the network property and the since-removed "a unit test run fails") |
 | `8aba2c4b2242b9e544bc5b61ec128c94-67-43` | read | 12.3 | verification round: no test failures (63 pass, same two non-test failures) |
-| `29ca11a5d942c1fa591696987bdbf8a8-67-43` | write | 24 | final round, all fixes: in progress |
-| `a67664c532874c9c76d89eba1742a3ea-67-43` | rest | 24 | final round: in progress |
-| `6e892fdd80bc568e681744dd903ebeff-67-43` | query | 12 | final round: in progress |
+| `29ca11a5d942c1fa591696987bdbf8a8-67-43` | write | 24.3 | final round: blockbuilder (production crash), compactor cleaner, distributor rate limiter, mimirpb ref leaks (all fixed after this build) |
+| `a67664c532874c9c76d89eba1742a3ea-67-43` | rest | 24.3 | final round: mimir runtime config and SIGINT tests (both fixed after this build) |
+| `6e892fdd80bc568e681744dd903ebeff-67-43` | query | 12.3 | final round: no test failures (52 pass) |
+| `520076283a94f1218571b1a4ce083c6a-67-43` | write | 12 | confirmation of the last fixes: in progress |
 
 ## Harness and tooling issues
 
