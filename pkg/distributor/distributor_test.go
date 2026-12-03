@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/rand"
 	"net/http"
@@ -5209,14 +5210,18 @@ func TestDistributor_LabelValuesCardinality_AvailabilityAndConsistency(t *testin
 					// Fetch label values cardinality.
 					ctx := user.InjectOrgID(context.Background(), "test")
 					_, res, err := distributors[0].LabelValuesCardinality(ctx, reqLabelNames, nil, cardinality.InMemoryMethod)
+					_, topN, topNErr := distributors[0].LabelValuesCardinalityTopN(ctx, reqLabelNames, nil, cardinality.InMemoryMethod, 0)
 
 					if testData.expectedErr != nil {
 						require.ErrorIs(t, err, testData.expectedErr)
+						require.ErrorIs(t, topNErr, testData.expectedErr)
 						return
 					}
 
 					require.NoError(t, err)
 					assert.ElementsMatch(t, expectedRes, res.Items)
+					require.NoError(t, topNErr)
+					assert.ElementsMatch(t, expectedRes, topNAsItems(topN))
 				})
 			}
 		})
@@ -7849,6 +7854,24 @@ func (i *mockIngester) LabelValuesCardinality(ctx context.Context, req *client.L
 				}
 			}
 		}
+	}
+
+	if req.Sorted {
+		// One message per label name, in request order, with values ascending.
+		var results []*client.LabelValuesCardinalityResponse
+		for _, labelName := range req.LabelNames {
+			counts := labelValuesSeriesCount[labelName]
+			if len(counts) == 0 {
+				continue
+			}
+			item := &client.LabelValueSeriesCount{LabelName: labelName}
+			for _, v := range slices.Sorted(maps.Keys(counts)) {
+				item.SortedValues = append(item.SortedValues, v)
+				item.SortedCounts = append(item.SortedCounts, counts[v])
+			}
+			results = append(results, &client.LabelValuesCardinalityResponse{Items: []*client.LabelValueSeriesCount{item}})
+		}
+		return &labelValuesCardinalityStream{results: results}, nil
 	}
 
 	result := &client.LabelValuesCardinalityResponse{}
