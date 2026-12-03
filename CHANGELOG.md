@@ -144,6 +144,7 @@
 * [ENHANCEMENT] Query-scheduler: Add the `cortex_query_scheduler_query_component_queue_dequeues_total` and `cortex_query_scheduler_query_component_queue_deletions_total` counters, per query component. The query-scheduler deletes a query component queue when a dequeue empties it, and creates it again at the next enqueue for that query component. A deletion can change the query component queue that a querier worker tries first. #17579
 * [ENHANCEMENT] Ingest storage: Add the experimental `-ingest-storage.kafka.api-versions-max-version` flag to set the highest ApiVersions request version the Kafka client sends. It defaults to 4, so the client keeps working with Kafka-compatible backends that close the connection on ApiVersions v5, such as WarpStream. #17560
 * [ENHANCEMENT] Querier: The experimental search API endpoints `/api/v1/search/{metric_names,label_names,label_values}` add a trailer warning that names each unknown parameter in the request. Before, the endpoints ignored a misspelled parameter, such as `fuz_alg`, without a warning. #17595
+* [ENHANCEMENT] MQE: Skip decoding native histogram buckets below `timestamp()` and `absent()`, as these functions do not use sample values, for example in `timestamp(some_native_histogram)`. #17584
 * [BUGFIX] Ruler: Count write requests rejected by the tenant request-rate, ingestion-rate or active-series limits as `client_error` in `cortex_ruler_write_requests_failed_total`, so they no longer trigger `MimirRulerTooManyFailedPushes`. Ingester overload is still counted as `server_error`. #17302
 * [BUGFIX] Usage-tracker: Reject invalid tenant IDs when accepting tracking requests, skip invalid IDs when replaying events and loading snapshots, and log metric collection errors without panicking on invalid tenant labels. #16850
 * [BUGFIX] Distributor: When a tenant has OTLP native delta ingestion disabled, drop only the delta metrics from an OTLP request and log a warning, instead of rejecting the whole request. #17506
@@ -229,6 +230,7 @@
 * [BUGFIX] Ingester, block-builder: Fix per-tenant TSDBs reloading blocks and m-mapping head chunks every second instead of every minute, which increased CPU usage since Mimir 3.1.0. #17555
 * [BUGFIX] Ingester: Update the utilization-based limiter's reason when it changes while limiting is already enabled, so `cortex_ingester_utilization_limited_read_requests_total` no longer counts memory-based rejections as `cpu`. #17571
 * [BUGFIX] Usage-tracker: Don't fail start-up when Kafka reports lost records while loading the snapshot or events. The usage-tracker logs a warning, loads the newest remaining snapshot record if it's recent enough, and stops waiting for events that Kafka lost. #17564
+* [BUGFIX] Querier: Return the same value for a series every time when two samples of the series have the same timestamp but different values and come from different store-gateways, or from ingesters and store-gateways. Previously, the value depended on which response arrived first. #17249
 
 ### Mixin
 
