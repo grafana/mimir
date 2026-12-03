@@ -351,13 +351,25 @@ func TestValidateV4Symbols(t *testing.T) {
 		require.ErrorIs(t, err, streamencoding.ErrInvalidSize)
 	})
 
-	t.Run("directory checksum precedes corrupted interval", func(t *testing.T) {
+	t.Run("directory checksum", func(t *testing.T) {
+		data, _ := makeV4SymbolSection([]string{"a", "b"})
+		data[len(data)-1] ^= 1
+		_, _, err := validateChunked(data, int64(len(data)), 2)
+		require.ErrorIs(t, err, streamencoding.ErrInvalidChecksum)
+	})
+
+	t.Run("corrupted directory interval fails immediately", func(t *testing.T) {
 		data, _ := makeV4SymbolSection([]string{"a", "b"})
 		payloadEnd := 8 + int(binary.BigEndian.Uint64(data))
 		directory := payloadEnd + 4
 		data[directory+4] ^= 1
 		_, _, err := validateChunked(data, int64(len(data)), 2)
-		require.ErrorIs(t, err, streamencoding.ErrInvalidChecksum)
+		require.EqualError(t, err, "invalid symbol sampling interval")
+	})
+
+	t.Run("sustained empty reads fail with ErrNoProgress", func(t *testing.T) {
+		_, _, err := ValidateV4Symbols(t.Context(), zeroReader{}, 64)
+		require.ErrorIs(t, err, io.ErrNoProgress)
 	})
 
 	t.Run("empty count with trailing payload bytes", func(t *testing.T) {
@@ -385,7 +397,7 @@ func TestValidateV4Symbols(t *testing.T) {
 		require.EqualError(t, err, "invalid symbol directory length")
 	})
 
-	t.Run("bare io.ErrUnexpectedEOF is preserved and not misclassified as format error", func(t *testing.T) {
+	t.Run("bare io.ErrUnexpectedEOF is preserved", func(t *testing.T) {
 		symbols := make([]string, 33)
 		for i := range symbols {
 			symbols[i] = fmt.Sprintf("%04d", i)
@@ -398,30 +410,21 @@ func TestValidateV4Symbols(t *testing.T) {
 			r := &errAfterReader{data: data[:failAt], err: io.ErrUnexpectedEOF}
 			_, _, err := ValidateV4Symbols(t.Context(), r, int64(len(data)))
 			require.ErrorIs(t, err, io.ErrUnexpectedEOF, "failAt=%d", failAt)
-			require.False(t, IsV4SymbolsFormatError(err), "failAt=%d err=%v", failAt, err)
 		}
 
 		// Mimic net/http returning (n, io.ErrUnexpectedEOF) followed by (0, io.EOF)
-		// at payloadEnd, end of directory body, and mid-directory with a bad interval.
+		// at payloadEnd and end of directory body.
 		for _, tc := range []struct {
 			name   string
 			failAt int
-			badDir bool
 		}{
 			{name: "payload-end", failAt: payloadEnd},
 			{name: "dir-end", failAt: len(data) - 4},
-			{name: "mid-dir-with-bad-interval", failAt: payloadEnd + 12, badDir: true},
-			{name: "dir-end-with-bad-interval", failAt: len(data) - 4, badDir: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				buf := slices.Clone(data)
-				if tc.badDir {
-					buf[payloadEnd+8] ^= 1
-				}
-				r := &oneShotErrReader{data: buf[:tc.failAt], err: io.ErrUnexpectedEOF}
-				_, _, err := ValidateV4Symbols(t.Context(), r, int64(len(buf)))
+				r := &oneShotErrReader{data: data[:tc.failAt], err: io.ErrUnexpectedEOF}
+				_, _, err := ValidateV4Symbols(t.Context(), r, int64(len(data)))
 				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-				require.False(t, IsV4SymbolsFormatError(err))
 			})
 		}
 	})
@@ -486,4 +489,10 @@ func (r *oneShotErrReader) Read(p []byte) (int, error) {
 		return n, r.err
 	}
 	return n, nil
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read([]byte) (int, error) {
+	return 0, nil
 }

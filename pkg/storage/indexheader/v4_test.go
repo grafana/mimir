@@ -134,13 +134,12 @@ func TestV4IndexHeaderRejectsCorruption(t *testing.T) {
 	toc, err := index.NewTOCFromByteSlice(realByteSlice(raw))
 	require.NoError(t, err)
 	directory := binary.BigEndian.Uint64(raw[toc.PostingsTable+8:])
-	symbolDirectory := toc.Symbols + 8 + binary.BigEndian.Uint64(raw[toc.Symbols:]) + 4
 	tests := []struct {
 		name      string
 		mutate    func([]byte)
 		openError bool
 	}{
-		{"symbol-directory-checksum", func(b []byte) { b[symbolDirectory+4] ^= 1 }, true},
+		{"symbol-directory-checksum", func(b []byte) { b[toc.Series-1] ^= 1 }, true},
 		{"header-checksum", func(b []byte) { b[toc.PostingsTable+24] ^= 1 }, true},
 		{"directory-checksum", func(b []byte) { b[directory] ^= 1 }, true},
 		{"directory-bounds", func(b []byte) {

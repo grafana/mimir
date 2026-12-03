@@ -108,20 +108,13 @@ type sectionCopyFunc func(w io.Writer, buf []byte) error
 // sectionSourceFunc opens a section stream of known exact length.
 type sectionSourceFunc func() (io.ReadCloser, int64, error)
 
-var (
-	errLocalHeaderInvalid = errors.New("invalid local index-header")
-	errShortCopySource    = errors.New("short copy source")
-)
-
 // exactReader reads exactly remaining bytes from src while checking ctx.Err() between reads.
-// Early EOF from src wraps both errShortCopySource and io.ErrUnexpectedEOF.
+// Early EOF from src returns io.ErrUnexpectedEOF.
 type exactReader struct {
 	ctx       context.Context
 	src       io.Reader
 	remaining int64
 }
-
-const maxConsecutiveEmptyReads = 100
 
 func (r *exactReader) Read(p []byte) (int, error) {
 	if r.remaining <= 0 {
@@ -130,35 +123,27 @@ func (r *exactReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
 	if int64(len(p)) > r.remaining {
 		p = p[:r.remaining]
 	}
-	for range maxConsecutiveEmptyReads {
-		if err := r.ctx.Err(); err != nil {
-			return 0, err
-		}
-		n, err := r.src.Read(p)
-		if n > 0 {
-			r.remaining -= int64(n)
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				if r.remaining == 0 {
-					return n, io.EOF
-				}
-				return n, fmt.Errorf("%w: %w", errShortCopySource, io.ErrUnexpectedEOF)
-			}
-			return n, err
-		}
-		if n > 0 {
-			return n, nil
-		}
+	n, err := r.src.Read(p)
+	if n > 0 {
+		r.remaining -= int64(n)
 	}
-	return 0, io.ErrNoProgress
+	if errors.Is(err, io.EOF) {
+		if r.remaining == 0 {
+			return n, io.EOF
+		}
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 // copyExactContext copies exactly n bytes from src to dst using buf, checking ctx.Err()
-// between chunks. Early EOF from src wraps both errShortCopySource and io.ErrUnexpectedEOF.
+// between chunks. Early EOF from src returns io.ErrUnexpectedEOF.
 func copyExactContext(ctx context.Context, dst io.Writer, src io.Reader, n int64, buf []byte) error {
 	if n < 0 {
 		return streamencoding.ErrInvalidSize
@@ -276,7 +261,8 @@ func publishIndexHeader(filename string, write func(*os.File) error) error {
 // buildRequiredIndexHeader builds an index-header of requiredVersion at localBlockDir.
 // When requiredVersion is BinaryFormatV2, it prefers copying the Symbols section locally from an existing,
 // valid BinaryFormatV1 header in headers over re-reading the bucket.
-// It falls back to WriteBinary from the bucket if no usable V1 header is found, or if the V1 header is invalid.
+// It falls back to WriteBinary from the bucket if no usable V1 header is found, or if building from it fails
+// (except on context cancellation).
 func buildRequiredIndexHeader(
 	ctx context.Context,
 	bkt objstore.BucketReader,
@@ -286,6 +272,9 @@ func buildRequiredIndexHeader(
 	headers []OnDiskIndexHeader,
 	l log.Logger,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if requiredVersion == BinaryFormatV2 {
 		for _, h := range headers {
 			if h.Version != BinaryFormatV1 {
@@ -298,11 +287,7 @@ func buildRequiredIndexHeader(
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if !errors.Is(err, errLocalHeaderInvalid) {
-				return err
-			}
-			level.Warn(l).Log("msg", "local v1 index-header unusable for v2 conversion; falling back to bucket", "path", h.Path, "err", err)
-			break
+			level.Warn(l).Log("msg", "local v1 index-header unusable for v2 conversion", "path", h.Path, "err", err)
 		}
 	}
 
@@ -314,9 +299,6 @@ func buildRequiredIndexHeader(
 func buildV2FromV1File(ctx context.Context, v1Path, blockDir string, l log.Logger) (err error) {
 	v1File, err := os.Open(v1Path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("%w: open v1 index-header: %w", errLocalHeaderInvalid, err)
-		}
 		return fmt.Errorf("open v1 index-header: %w", err)
 	}
 	defer runutil.CloseWithErrCapture(&err, v1File, "close v1 index-header %s", v1Path)
@@ -327,18 +309,15 @@ func buildV2FromV1File(ctx context.Context, v1Path, blockDir string, l log.Logge
 	}
 	fileSize := stat.Size()
 	if fileSize < HeaderLen+BinaryTOCLen {
-		return fmt.Errorf("%w: %w", errLocalHeaderInvalid, streamencoding.ErrInvalidSize)
+		return streamencoding.ErrInvalidSize
 	}
 
 	v1TOC, version, err := tocFromIndexHeaderFile(v1File, fileSize, castagnoliTable, l)
 	if err != nil {
-		if isIndexHeaderFormatError(err) {
-			return fmt.Errorf("%w: %w", errLocalHeaderInvalid, err)
-		}
 		return err
 	}
 	if version != BinaryFormatV1 {
-		return fmt.Errorf("%w: unexpected v1 index-header version %d", errLocalHeaderInvalid, version)
+		return fmt.Errorf("unexpected v1 index-header version %d", version)
 	}
 
 	symbolsEnd := v1TOC.PostingsOffsetTable
@@ -346,7 +325,7 @@ func buildV2FromV1File(ctx context.Context, v1Path, blockDir string, l log.Logge
 		symbolsEnd = v1TOC.SymbolsEnd
 	}
 	if v1TOC.Symbols < HeaderLen || symbolsEnd < v1TOC.Symbols || symbolsEnd > uint64(fileSize-BinaryTOCLen) {
-		return fmt.Errorf("%w: %w", errLocalHeaderInvalid, streamencoding.ErrInvalidSize)
+		return streamencoding.ErrInvalidSize
 	}
 
 	symbolsLen := int64(symbolsEnd - v1TOC.Symbols)
@@ -360,13 +339,7 @@ func buildV2FromV1File(ctx context.Context, v1Path, blockDir string, l log.Logge
 	buf := make([]byte, 32*1024)
 
 	// BinaryFormatV2 has no Postings Offsets section, so copyPostingsOffsets is nil.
-	if err := writeIndexHeaderFile(ctx, blockDir, BinaryFormatV2, v1TOC.IndexVersion, v1TOC.PostingsListEnd, buf, openSymbols, nil); err != nil {
-		if ctx.Err() == nil && (errors.Is(err, errShortCopySource) || streamindex.IsV4SymbolsFormatError(err)) {
-			return fmt.Errorf("%w: %w", errLocalHeaderInvalid, err)
-		}
-		return err
-	}
-	return nil
+	return writeIndexHeaderFile(ctx, blockDir, BinaryFormatV2, v1TOC.IndexVersion, v1TOC.PostingsListEnd, buf, openSymbols, nil)
 }
 
 type chunkedIndexReader struct {

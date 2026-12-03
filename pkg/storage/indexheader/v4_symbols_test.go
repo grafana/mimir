@@ -25,7 +25,6 @@ import (
 	"github.com/thanos-io/objstore"
 
 	streamencoding "github.com/grafana/mimir/pkg/storage/indexheader/encoding"
-	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 )
 
@@ -168,7 +167,6 @@ func TestWriteBinary_V4SymbolValidationBeforePublication(t *testing.T) {
 				require.NoError(t, bkt.Upload(ctx, object, bytes.NewReader(damaged)))
 				recorded := &rangeRecordingBucket{Bucket: bkt}
 				err = WriteBinary(ctx, recorded, id, blockDir, version)
-				require.NotErrorIs(t, err, errLocalHeaderInvalid)
 				if tc.wantErr != nil {
 					require.ErrorIs(t, err, tc.wantErr)
 				} else {
@@ -193,19 +191,17 @@ func TestWriteBinary_V4SymbolValidationBeforePublication(t *testing.T) {
 		shortBkt := &shortRangeBucket{BucketReader: bkt, truncateOffset: int64(toc.Symbols)}
 		err := WriteBinary(ctx, shortBkt, id, blockDir, BinaryFormatV1)
 		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-		require.False(t, streamindex.IsV4SymbolsFormatError(err))
 		require.NoFileExists(t, indexHeaderPath(blockDir, BinaryFormatV1))
 		require.NoFileExists(t, indexHeaderPath(blockDir, BinaryFormatV1)+".tmp")
 	})
 
-	t.Run("dropped symbols stream returning bare io.ErrUnexpectedEOF is not misclassified as format error", func(t *testing.T) {
+	t.Run("dropped symbols stream returning bare io.ErrUnexpectedEOF is preserved", func(t *testing.T) {
 		bkt := objstore.NewInMemBucket()
 		require.NoError(t, bkt.Upload(ctx, id.String()+"/index", bytes.NewReader(raw)))
 		blockDir := t.TempDir()
 		shortBkt := &shortRangeBucket{BucketReader: bkt, truncateOffset: int64(toc.Symbols), trailingErr: io.ErrUnexpectedEOF}
 		err := WriteBinary(ctx, shortBkt, id, blockDir, BinaryFormatV1)
 		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-		require.False(t, streamindex.IsV4SymbolsFormatError(err))
 		require.NoFileExists(t, indexHeaderPath(blockDir, BinaryFormatV1))
 		require.NoFileExists(t, indexHeaderPath(blockDir, BinaryFormatV1)+".tmp")
 	})
@@ -345,22 +341,58 @@ func TestBuildRequiredIndexHeader_V4V1ToV2(t *testing.T) {
 		require.EqualValues(t, MagicIndex, binary.BigEndian.Uint32(v2Data))
 	})
 
-	t.Run("destination write error does not fall back to bucket", func(t *testing.T) {
+	t.Run("canceled context does not fall back to bucket", func(t *testing.T) {
+		blockDir := t.TempDir()
+		require.NoError(t, WriteBinary(ctx, bkt, id, blockDir, BinaryFormatV1))
+		headers, err := IndexHeadersOnDisk(blockDir)
+		require.NoError(t, err)
+
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+
+		recorded := &rangeRecordingBucket{Bucket: bkt}
+		err = buildRequiredIndexHeader(canceledCtx, recorded, id, blockDir, BinaryFormatV2, headers, log.NewNopLogger())
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, recorded.calls.Load())
+		require.NoFileExists(t, indexHeaderPath(blockDir, BinaryFormatV2))
+	})
+
+	t.Run("missing v1 file falls back to bucket", func(t *testing.T) {
+		blockDir := t.TempDir()
+		require.NoError(t, WriteBinary(ctx, bkt, id, blockDir, BinaryFormatV1))
+		headers, err := IndexHeadersOnDisk(blockDir)
+		require.NoError(t, err)
+		require.NoError(t, os.Remove(indexHeaderPath(blockDir, BinaryFormatV1)))
+
+		recorded := &rangeRecordingBucket{Bucket: bkt}
+		require.NoError(t, buildRequiredIndexHeader(ctx, recorded, id, blockDir, BinaryFormatV2, headers, log.NewNopLogger()))
+		require.Positive(t, recorded.calls.Load())
+
+		v2Data, err := os.ReadFile(indexHeaderPath(blockDir, BinaryFormatV2))
+		require.NoError(t, err)
+		require.EqualValues(t, MagicIndex, binary.BigEndian.Uint32(v2Data))
+	})
+
+	t.Run("unreadable v1 file falls back to bucket", func(t *testing.T) {
 		if os.Geteuid() == 0 {
-			t.Skip("chmod 0500 does not block root writes")
+			t.Skip("chmod 0000 does not block root reads")
 		}
 		blockDir := t.TempDir()
 		require.NoError(t, WriteBinary(ctx, bkt, id, blockDir, BinaryFormatV1))
 		headers, err := IndexHeadersOnDisk(blockDir)
 		require.NoError(t, err)
 
-		require.NoError(t, os.Chmod(blockDir, 0500))
-		t.Cleanup(func() { require.NoError(t, os.Chmod(blockDir, 0700)) })
+		v1Path := indexHeaderPath(blockDir, BinaryFormatV1)
+		require.NoError(t, os.Chmod(v1Path, 0000))
+		t.Cleanup(func() { require.NoError(t, os.Chmod(v1Path, 0600)) })
 
 		recorded := &rangeRecordingBucket{Bucket: bkt}
-		err = buildRequiredIndexHeader(ctx, recorded, id, blockDir, BinaryFormatV2, headers, log.NewNopLogger())
-		require.ErrorIs(t, err, os.ErrPermission)
-		require.Zero(t, recorded.calls.Load())
+		require.NoError(t, buildRequiredIndexHeader(ctx, recorded, id, blockDir, BinaryFormatV2, headers, log.NewNopLogger()))
+		require.Positive(t, recorded.calls.Load())
+
+		v2Data, err := os.ReadFile(indexHeaderPath(blockDir, BinaryFormatV2))
+		require.NoError(t, err)
+		require.EqualValues(t, MagicIndex, binary.BigEndian.Uint32(v2Data))
 	})
 }
 
@@ -384,21 +416,39 @@ func (r *intermittentEmptyReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+type cancelAfterEmptyReadsReader struct {
+	cancelAfter int
+	reads       int
+	cancel      context.CancelFunc
+}
+
+func (r *cancelAfterEmptyReadsReader) Read([]byte) (int, error) {
+	r.reads++
+	if r.reads >= r.cancelAfter {
+		r.cancel()
+	}
+	return 0, nil
+}
+
 func TestCopyExactContext_EmptyReadsAndEmptyBuffer(t *testing.T) {
 	ctx := t.Context()
 
 	t.Run("tolerates transient zero-byte reads", func(t *testing.T) {
 		src := &intermittentEmptyReader{data: []byte("hello world"), emptyBetween: 3, emptiesLeft: 3}
 		var dst bytes.Buffer
-		require.NoError(t, copyExactContext(ctx, &dst, src, int64(len("hello world")), nil))
+		// Hide io.ReaderFrom so io.CopyBuffer uses buf and exercises the len(buf)==0 guard.
+		require.NoError(t, copyExactContext(ctx, struct{ io.Writer }{&dst}, src, int64(len("hello world")), []byte{}))
 		require.Equal(t, "hello world", dst.String())
 	})
 
-	t.Run("fails with ErrNoProgress on sustained zero-byte reads", func(t *testing.T) {
-		src := &intermittentEmptyReader{data: []byte("hello"), emptiesLeft: maxConsecutiveEmptyReads + 1}
+	t.Run("honors context cancellation on sustained zero-byte reads", func(t *testing.T) {
+		cancelCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		src := &cancelAfterEmptyReadsReader{cancelAfter: 5, cancel: cancel}
 		var dst bytes.Buffer
-		err := copyExactContext(ctx, &dst, src, 5, make([]byte, 16))
-		require.ErrorIs(t, err, io.ErrNoProgress)
+		err := copyExactContext(cancelCtx, struct{ io.Writer }{&dst}, src, 5, make([]byte, 16))
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 5, src.reads)
 	})
 }
 

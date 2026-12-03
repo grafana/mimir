@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"sync"
 	"time"
 
@@ -180,13 +179,16 @@ func NewStreamBinaryReader(
 		return err
 	}()
 
-	// If we can't read the index header, or it's an unsupported version for the current config, we need to rebuild it.
+	// If we can't read the index header, or it's an unsupported version for the current config, we need to rebuild it
 	if initialTOCErr != nil || indexHeaderVersion != cfg.Version {
 		rebuildErr := func() error {
 			spanLog, ctx, finish := newSetupSpan(ctx, l, cfg, "indexheader.rebuildIndexHeader")
 			defer finish()
 
-			// TOC read checks CRC32; assume a failure here is due to file corruption or version mismatch.
+			if err = removeIndexHeaders(localBlockDir, headers...); err != nil {
+				return fmt.Errorf("failed to remove other index-header versions: %w", err)
+			}
+			// TOC read checks CRC32; assume a failure here is either due to a file corruption.
 			level.Debug(spanLog).Log(
 				"msg", "failed to read table of contents from index-header on disk; will recreate from bucket block index",
 				"path", localIndexHeaderPath, "indexHeaderVersion", indexHeaderVersion, "err", err,
@@ -199,12 +201,9 @@ func NewStreamBinaryReader(
 				"msg", "created index-header on local disk from bucket block index",
 				"path", localIndexHeaderPath, "elapsed", time.Since(start),
 			)
-			otherHeaders := slices.DeleteFunc(headers, func(h OnDiskIndexHeader) bool { return h.Path == localIndexHeaderPath })
-			if err = removeIndexHeaders(localBlockDir, otherHeaders...); err != nil {
-				return fmt.Errorf("failed to remove other index-header versions: %w", err)
-			}
 
-			// filePoolDecbufFactory may be holding a stale version of the index header, so we close it and open a new one.
+			// filePoolDecbufFactory may be holding a stale version of the index header, so if we're rebuilding,
+			// we close it and open a new one.
 			if err = filePoolDecbufFactory.Close(); err != nil {
 				return fmt.Errorf("failed to close index-header file pool after rebuilding index-header: %w", err)
 			}
@@ -222,9 +221,6 @@ func NewStreamBinaryReader(
 	if err != nil {
 		// Failure after recreating index-header from bucket; assume this is unrecoverable.
 		return nil, fmt.Errorf("failed to read table of contents from index-header on disk after recreate from bucket block index: %w", err)
-	}
-	if indexHeaderVersion != cfg.Version {
-		return nil, fmt.Errorf("unexpected index-header format version %d on disk (expected %d)", indexHeaderVersion, cfg.Version)
 	}
 
 	// Everything is now loaded from bucket or disk.

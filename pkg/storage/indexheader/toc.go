@@ -5,7 +5,6 @@ package indexheader
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -113,14 +112,6 @@ func TOCFromBucketTSDBIndex(
 	}, nil
 }
 
-var errInvalidIndexHeaderFormat = errors.New("invalid index-header format")
-
-func isIndexHeaderFormatError(err error) bool {
-	return errors.Is(err, errInvalidIndexHeaderFormat) ||
-		errors.Is(err, streamencoding.ErrInvalidSize) ||
-		errors.Is(err, streamencoding.ErrInvalidChecksum)
-}
-
 // TOCFromIndexHeader builds a TOCCompat from the on-disk Mimir BinaryFormatV1 or BinaryFormatV2.
 // These formats currently only exist on-disk in the store-gateways.
 // The BinaryFormatV1 only has two main sections, which are copies of the Symbols and PostingsOffsets tables,
@@ -165,7 +156,7 @@ func tocFromIndexHeaderDecbuf(
 		return nil, 0, fmt.Errorf("cannot read magic number: %w", err)
 	}
 	if magic != MagicIndex {
-		return nil, 0, fmt.Errorf("%w: invalid magic number %x", errInvalidIndexHeaderFormat, magic)
+		return nil, 0, fmt.Errorf("invalid magic number %x", magic)
 	}
 
 	level.Debug(l).Log("msg", "index header file size", "bytes", indexHeaderSize)
@@ -181,7 +172,7 @@ func tocFromIndexHeaderDecbuf(
 			return nil, indexHeaderVersion, fmt.Errorf("cannot read version and index version: %w", err)
 		}
 		if indexVersion != index.FormatV2 && indexVersion != index.FormatV4 {
-			return nil, indexHeaderVersion, fmt.Errorf("%w: unknown or unsupported index format version %d", errInvalidIndexHeaderFormat, indexVersion)
+			return nil, indexHeaderVersion, fmt.Errorf("unknown or unsupported index format version %d", indexVersion)
 		}
 
 		postingsListEnd := decbuf.Be64()
@@ -211,7 +202,7 @@ func tocFromIndexHeaderDecbuf(
 		// Index-header version of 2 must have a zero-offset postings offset table,
 		// all other versions must have a non-zero offset postings offset table.
 		if (indexHeaderVersion == BinaryFormatV2) != (postingsOffsetTable == 0) {
-			return nil, indexHeaderVersion, fmt.Errorf("%w: index-header format version %d has offset %d for postings offsets table", errInvalidIndexHeaderFormat, indexHeaderVersion, postingsOffsetTable)
+			return nil, indexHeaderVersion, fmt.Errorf("index-header format version %d has offset %d for postings offsets table", indexHeaderVersion, postingsOffsetTable)
 		}
 
 		var symbolsEnd uint64
@@ -245,7 +236,7 @@ func tocFromIndexHeaderDecbuf(
 			PostingsStart:       postingsStart,
 		}, indexHeaderVersion, nil
 	default:
-		return nil, indexHeaderVersion, fmt.Errorf("%w: unknown or unsupported index header format version %d", errInvalidIndexHeaderFormat, indexHeaderVersion)
+		return nil, indexHeaderVersion, fmt.Errorf("unknown or unsupported index header format version %d", indexHeaderVersion)
 	}
 }
 

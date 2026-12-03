@@ -30,19 +30,6 @@ var (
 	errInvalidSymbolCount           = errors.New("invalid symbol count")
 )
 
-// IsV4SymbolsFormatError reports whether err indicates malformed or corrupted V4 symbol data,
-// as opposed to context cancellation or an underlying I/O failure.
-func IsV4SymbolsFormatError(err error) bool {
-	return errors.Is(err, streamencoding.ErrInvalidSize) ||
-		errors.Is(err, streamencoding.ErrInvalidChecksum) ||
-		errors.Is(err, errInvalidSymbolInterval) ||
-		errors.Is(err, errInvalidFirstSymbolOffset) ||
-		errors.Is(err, errInvalidSymbolDirectoryLength) ||
-		errors.Is(err, errSymbolSampleOrdinalMismatch) ||
-		errors.Is(err, errUnsortedSymbols) ||
-		errors.Is(err, errInvalidSymbolCount)
-}
-
 // ValidateV4Symbols validates a V4 symbols section and its embedded directory
 // in a single streaming pass over size bytes read from r.
 // It checks the payload CRC, strict symbol order, every sample ordinal, and the directory CRC.
@@ -129,50 +116,34 @@ func ValidateV4Symbols(ctx context.Context, r io.Reader, size int64) (int, []int
 	dirHash := crc32.New(castagnoliTable)
 	dirR := bufio.NewReaderSize(io.TeeReader(io.LimitReader(r, int64(dirSize)), dirHash), min(int(dirSize), 32*1024))
 
-	var dirErr error
 	dirPos := uint64(0)
 	if err := readFull(dirR, hdr[:4]); err != nil {
 		return 0, nil, err
 	}
 	dirPos += 4
 	if binary.BigEndian.Uint32(hdr[:4]) != symbolFactor {
-		dirErr = errInvalidSymbolInterval
+		return 0, nil, errInvalidSymbolInterval
 	}
 	var offset uint64
-	for i := 0; dirErr == nil && i < len(offsets); i++ {
+	for i := range offsets {
 		delta, n, err := readUvarint(dirR)
 		if err != nil {
-			if errors.Is(err, streamencoding.ErrInvalidSize) {
-				dirErr = streamencoding.ErrInvalidSize
-				break
-			}
 			return 0, nil, err
 		}
 		dirPos += uint64(n)
 		if delta == 0 || offset >= uint64(payloadEnd) || delta >= uint64(payloadEnd)-offset {
-			dirErr = streamencoding.ErrInvalidSize
-			break
+			return 0, nil, streamencoding.ErrInvalidSize
 		}
 		offset += delta
 		if i == 0 && offset != 12 {
-			dirErr = errInvalidFirstSymbolOffset
-			break
+			return 0, nil, errInvalidFirstSymbolOffset
 		}
 		if offset != uint64(offsets[i]) {
-			dirErr = errSymbolSampleOrdinalMismatch
-			break
+			return 0, nil, errSymbolSampleOrdinalMismatch
 		}
 	}
-	if dirErr == nil && dirPos != dirSize {
-		dirErr = errInvalidSymbolDirectoryLength
-	}
-	if dirErr != nil {
-		// Drain the remaining directory bytes so CRC corruption takes precedence over
-		// structural errors caused by corrupted directory bytes. Hide WriteTo so
-		// io.Copy reads through dirR.Read and surfaces any buffered read error.
-		if _, err := io.Copy(io.Discard, struct{ io.Reader }{dirR}); err != nil {
-			return 0, nil, err
-		}
+	if dirPos != dirSize {
+		return 0, nil, errInvalidSymbolDirectoryLength
 	}
 	if _, err := dirR.Read(nil); err != nil && err != io.EOF {
 		return 0, nil, err
@@ -182,9 +153,6 @@ func ValidateV4Symbols(ctx context.Context, r io.Reader, size int64) (int, []int
 	}
 	if dirHash.Sum32() != binary.BigEndian.Uint32(hdr[:4]) {
 		return 0, nil, streamencoding.ErrInvalidChecksum
-	}
-	if dirErr != nil {
-		return 0, nil, dirErr
 	}
 	return count, offsets, nil
 }
