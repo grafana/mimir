@@ -106,6 +106,9 @@ message BlockSeriesCountsRequest {
   string group_by = 2;
   // The most distinct values of group_by one block may hold. 0 means no limit.
   int64 max_groups = 3;
+  // If above 0, each block answers only its top_k values with the most series, ties going to the
+  // smaller value. 0 means every value.
+  int64 top_k = 4;
 }
 
 message BlockSeriesCountsResponse {
@@ -120,4 +123,9 @@ message BlockSeriesCountsResponse {
     (gogoproto.embed) = true,
     (gogoproto.nullable) = false
   ];
+  // On the block's first message, when top_k left values out: the count of the last value sent,
+  // which no value left out exceeds, and the values and series left out.
+  int64 kth_count = 5;
+  int64 groups_left_out = 6;
+  int64 series_left_out = 7;
 }
