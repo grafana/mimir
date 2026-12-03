@@ -249,7 +249,7 @@ func TestMimir(t *testing.T) {
 }
 
 func TestMimirServerShutdownWithActivityTrackerEnabled(t *testing.T) {
-	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+	setEmptyFlagCommandLine(t)
 
 	cfg := Config{}
 
@@ -261,6 +261,7 @@ func TestMimirServerShutdownWithActivityTrackerEnabled(t *testing.T) {
 
 	cfg.Target = []string{Querier}
 	cfg.Server = getServerConfig(t, dslog.LogfmtFormat, "debug")
+	cfg.MemberlistKV.TCPTransport.BindPort = 0
 
 	cfg.Server.Log = util_log.InitLogger(cfg.Server.LogFormat, cfg.Server.LogLevel, false, util_log.RateLimitedLoggerCfg{})
 
@@ -299,7 +300,7 @@ func TestMimirServerShutdownWithActivityTrackerEnabled(t *testing.T) {
 // before all modules finished starting is not reported as a failure. Cancelling the start
 // context leaves those modules in Failed state, which must not be mistaken for a crash.
 func TestMimirServerShutdownWhileModuleIsStarting(t *testing.T) {
-	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+	setEmptyFlagCommandLine(t)
 
 	cfg := Config{}
 
@@ -308,6 +309,7 @@ func TestMimirServerShutdownWhileModuleIsStarting(t *testing.T) {
 
 	cfg.Target = []string{Querier}
 	cfg.Server = getServerConfig(t, dslog.LogfmtFormat, "debug")
+	cfg.MemberlistKV.TCPTransport.BindPort = 0
 
 	cfg.Server.Log = util_log.InitLogger(cfg.Server.LogFormat, cfg.Server.LogLevel, false, util_log.RateLimitedLoggerCfg{})
 
@@ -1335,7 +1337,7 @@ func TestGrpcAuthMiddleware(t *testing.T) {
 }
 
 func TestFlagDefaults(t *testing.T) {
-	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+	setEmptyFlagCommandLine(t)
 	c := Config{}
 
 	f := flag.NewFlagSet("test", flag.PanicOnError)
@@ -1515,6 +1517,14 @@ func getServerConfig(t *testing.T, logFormat, logLevel string) server.Config {
 	}
 	require.NoError(t, cfg.LogLevel.Set(logLevel))
 	return cfg
+}
+
+// setEmptyFlagCommandLine replaces flag.CommandLine for the duration of the test.
+// The original must be restored because the testing package reads its flags again on every -count iteration.
+func setEmptyFlagCommandLine(t *testing.T) {
+	orig := flag.CommandLine
+	t.Cleanup(func() { flag.CommandLine = orig })
+	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
 }
 
 func getHostnameAndRandomPort(t *testing.T) (string, int) {
