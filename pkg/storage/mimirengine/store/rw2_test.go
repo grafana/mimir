@@ -320,3 +320,112 @@ func BenchmarkReadRW2(b *testing.B) {
 		at = (at + 1) % len(records)
 	}
 }
+
+// steadyLabels is a series of a scrape target's, with ten labels: the target's labels, a metric name of the target's
+// job, and a label that tells the metric's series apart. Target labels repeat over the targets with cardinalities
+// spanning the value interning limits, so series have both interned and literal values.
+func steadyLabels(n int) promlabels.Labels {
+	const perTarget = 64
+	target, metric := n/perTarget, n%perTarget
+	return promlabels.FromStrings(
+		"__name__", fmt.Sprintf("app_family_%d_metric_%d_total", target%20, metric/4),
+		"cluster", fmt.Sprintf("cluster-%d", target%3),
+		"code", fmt.Sprint(200+metric%4),
+		"container", fmt.Sprintf("container-%d", target%50),
+		"endpoint", "http",
+		"instance", fmt.Sprintf("10.%d.%d.%d:8080", target>>16&255, target>>8&255, target&255),
+		"job", fmt.Sprintf("namespace-%d/service-%d", target%120, target%400),
+		"namespace", fmt.Sprintf("namespace-%d", target%120),
+		"node", fmt.Sprintf("node-pool-%d-%04x", target%1500, target%1500*40503&0xffff),
+		"pod", fmt.Sprintf("deployment-%d-%08x", target, uint32(target)*2654435761),
+	)
+}
+
+// BenchmarkIngestRecordSteadyState appends records of series an ingester has, one sample each, as it does in steady
+// state: an ingester of a million series, which a partition's records each carry a random few of, as distributors
+// split pushes by series. Records share their series' values through symbols, as remote write 2 producers do.
+func BenchmarkIngestRecordSteadyState(b *testing.B) {
+	const series = 1_000_000
+	withoutRefLeaksInstrumentation(b)
+	engine, err := OpenEngine(b.TempDir(), "tenant", EngineOptions{Shards: 4, SecondaryHashFunction: secondaryHash})
+	require.NoError(b, err)
+	b.Cleanup(func() { _ = engine.Close() })
+	lsets := make([]promlabels.Labels, series)
+	app := engine.Appender(b.Context())
+	for n := range lsets {
+		lsets[n] = steadyLabels(n)
+		_, err := app.Append(0, lsets[n], 0, 0, 0, nil, nil, storage.AppendV2Options{})
+		require.NoError(b, err)
+	}
+	require.NoError(b, app.Commit())
+	require.Equal(b, uint64(series), engine.NumSeries())
+
+	serializer := ingest.RecordSerializerFromVersion(2)
+	random := rand.New(rand.NewPCG(1, 2))
+	order := make([]int, series)
+	for n := range order {
+		order[n] = n
+	}
+	round := 0
+	// Cold appends each record with nothing of the engine's in the processor's caches, which the queries and other
+	// tenants an ingester serves between a tenant's records evict.
+	var evict []byte
+	for _, caches := range []string{"warm", "cold"} {
+		if caches == "cold" {
+			evict = make([]byte, 64<<20)
+		}
+		for _, batch := range []int{100, 2000} {
+			b.Run(fmt.Sprintf("caches=%s/series_per_record=%d", caches, batch), func(b *testing.B) {
+				// The records of the next part of a round, in which every series gets one sample, later than the round
+				// before's.
+				const recordsPerPart = 1000
+				var records [][]byte
+				at := series
+				nextPart := func() {
+					if at+batch > series {
+						random.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+						round, at = round+1, 0
+					}
+					records = records[:0]
+					for ; len(records) < recordsPerPart && at+batch <= series; at += batch {
+						req := &mimirpb.WriteRequest{}
+						for _, n := range order[at : at+batch] {
+							req.Timeseries = append(req.Timeseries, mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{
+								Labels:  mimirpb.FromLabelsToLabelAdapters(lsets[n]),
+								Samples: []mimirpb.Sample{{TimestampMs: int64(round) * 15_000, Value: float64(round)}},
+							}})
+						}
+						recs, _, err := serializer.ToRecords("ingest", 0, "tenant", req, 64<<20)
+						require.NoError(b, err)
+						require.Len(b, recs, 1)
+						records = append(records, recs[0].Value)
+					}
+				}
+				nextPart()
+				sink := &rw2Sink{}
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := range b.N {
+					if i > 0 && i%len(records) == 0 {
+						b.StopTimer()
+						nextPart()
+						b.StartTimer()
+					}
+					if evict != nil {
+						b.StopTimer()
+						for at := 0; at < len(evict); at += 64 {
+							evict[at]++
+						}
+						b.StartTimer()
+					}
+					if left, _ := appendRW2(b, engine, records[i%len(records)], sink); len(left) != 0 {
+						b.Fatalf("%d series left over", len(left))
+					}
+				}
+				b.StopTimer()
+				require.Zero(b, sink.errors)
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batch), "ns/sample")
+			})
+		}
+	}
+}
