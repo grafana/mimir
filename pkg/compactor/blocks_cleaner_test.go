@@ -813,7 +813,7 @@ func TestBlocksCleaner_ShouldCleanUpFilesWhenNoMoreBlocksRemain(t *testing.T) {
 }
 
 func TestBlocksCleaner_ShouldRemovePartialBlocksOutsideDelayPeriod(t *testing.T) {
-	bucketClient, _ := mimir_testutil.PrepareFilesystemBucket(t)
+	bucketClient, storageDir := mimir_testutil.PrepareFilesystemBucket(t)
 	bucketClient = block.BucketWithGlobalMarkers(bucketClient)
 
 	now := time.Now()
@@ -853,8 +853,8 @@ func TestBlocksCleaner_ShouldRemovePartialBlocksOutsideDelayPeriod(t *testing.T)
 	checkBlock(t, "user-1", bucketClient, block2, true, false)
 
 	// Test that partial block does get marked for deletion
-	// The delay time must be very short since these temporary files were just created
-	cfgProvider.userPartialBlockDelay["user-1"] = 1 * time.Nanosecond
+	setBlockFilesModTime(t, storageDir, "user-1", block1, now.Add(-2*time.Hour))
+	cfgProvider.userPartialBlockDelay["user-1"] = 1 * time.Hour
 
 	require.NoError(t, cleaner.cleanUser(ctx, "user-1", logger))
 
@@ -883,7 +883,7 @@ func TestBlocksCleaner_ShouldRemovePartialBlocksOutsideDelayPeriod(t *testing.T)
 func TestBlocksCleaner_ShouldRemovePartiallyDeletedBlocksWithMarkerOutsideDelayPeriod(t *testing.T) {
 
 	deletionDelay := time.Hour
-	parentClient, _ := mimir_testutil.PrepareFilesystemBucket(t)
+	parentClient, storageDir := mimir_testutil.PrepareFilesystemBucket(t)
 	bucketClient := block.BucketWithGlobalMarkers(parentClient)
 
 	now := time.Now()
@@ -903,7 +903,7 @@ func TestBlocksCleaner_ShouldRemovePartiallyDeletedBlocksWithMarkerOutsideDelayP
 	logger := test.NewTestingLogger(t)
 	reg := prometheus.NewPedanticRegistry()
 	cfgProvider := newMockConfigProvider()
-	cfgProvider.userPartialBlockDelay["user-1"] = 1 * time.Nanosecond
+	cfgProvider.userPartialBlockDelay["user-1"] = 1 * time.Hour
 
 	makeInconsistentBlockDeletionMarkers := func(cl objstore.Bucket, user string, blockID ulid.ULID) {
 		err := cl.Delete(ctx, path.Join(user, blockID.String(), block.DeletionMarkFilename))
@@ -919,6 +919,7 @@ func TestBlocksCleaner_ShouldRemovePartiallyDeletedBlocksWithMarkerOutsideDelayP
 	makeInconsistentBlockDeletionMarkers(parentClient, "user-1", block1)
 	checkBlockDeletionMarker(t, "user-1", parentClient, block1, false)
 	checkBlockDeletionMarker(t, "user-1", bucketClient, block1, false)
+	setBlockFilesModTime(t, storageDir, "user-1", block1, now.Add(-2*time.Hour))
 
 	cleaner := NewBlocksCleaner(cfg, bucketClient, tsdb.AllUsers, cfgProvider, logger, reg)
 	require.NoError(t, cleaner.cleanUser(ctx, "user-1", logger))
@@ -2023,6 +2024,17 @@ func tsOffset(dt time.Time, hours int) int64 {
 
 func checkBlockDeletionMarker(t *testing.T, user string, cl objstore.Bucket, blockID ulid.ULID, deletionMarkerExists bool) {
 	checkBlock(t, user, cl, blockID, true, deletionMarkerExists)
+}
+
+// setBlockFilesModTime sets the modification time of the files of a block stored in a filesystem bucket.
+func setBlockFilesModTime(t *testing.T, storageDir, user string, blockID ulid.ULID, modTime time.Time) {
+	err := filepath.Walk(filepath.Join(storageDir, user, blockID.String()), func(path string, _ os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		return os.Chtimes(path, modTime, modTime)
+	})
+	require.NoError(t, err)
 }
 
 type hookBucket struct {
