@@ -310,6 +310,20 @@ func TestConsumeJob_FailsWhenAClusterFetchFails(t *testing.T) {
 	require.ErrorContains(t, err, "kafka cluster 1")
 }
 
+func TestConsumePartitionSection_FailsWhenTheContextIsCancelledBeforeCreatingFetchers(t *testing.T) {
+	_, kafkaAddr := testkafka.CreateClusterWithoutCustomConsumerGroupsSupport(t, numPartitions, testTopic)
+	bb, _, _ := newMultiClusterBlockBuilder(t, 8, kafkaAddr)
+
+	// On the merge path, another cluster's failure cancels the context before this cluster's
+	// fetchers are created.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	consumer := recordChannelConsumer{records: make(chan *kgo.Record, 1)}
+	err := bb.consumePartitionSection(ctx, test.NewTestingLogger(t), bb.clusters[0], consumer, nil, testTopic, 0, 0, 1)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 // newMultiClusterBlockBuilder builds a compartments-enabled block-builder wired to consume one
 // cluster per addr, each from its own Kafka cluster, ready for consumeJob/consumeMultiCluster to be
 // driven directly. The full service path can't set this up because several distinct broker
