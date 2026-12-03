@@ -6,6 +6,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/querier"
+	"github.com/grafana/mimir/pkg/streaminglabelvalues"
 	"github.com/grafana/mimir/pkg/util/propagation"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
@@ -252,5 +254,36 @@ func TestQuerierHandler_MetadataDefaultTimeRange(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type searchMetadataTestDistributor struct {
+	// Distributor is nil: the test calls only the methods below.
+	Distributor
+	params *streaminglabelvalues.Params
+}
+
+func (d *searchMetadataTestDistributor) SearchMetricsMetadata(_ context.Context, params *streaminglabelvalues.Params, _ *storage.SearchHints) storage.SearchResultSet {
+	d.params = params
+	return storage.EmptySearchResultSet()
+}
+
+func TestQuerierHandler_SearchMetadataRoute(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		t.Run(method, func(t *testing.T) {
+			var cfg querier.Config
+			flagext.DefaultValues(&cfg)
+			cfg.ExperimentalSearchAPIEnabled = true
+			dist := &searchMetadataTestDistributor{}
+			reg := prometheus.NewRegistry()
+			handler := NewQuerierHandler(Config{ServerPrefix: "/mimir", PrometheusHTTPPrefix: "/prometheus"}, cfg, &metadataRangeTestQueryable{}, nil, nil, nil, dist, querier.NewRequestMetrics(reg), reg, log.NewNopLogger(), validation.MockDefaultOverrides(), &propagation.NoopExtractor{})
+
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, costTestRequest(t, method, "search/metadata", url.Values{"search": {"requests"}}))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.NotNil(t, dist.params)
+			require.Equal(t, "requests", dist.params.Expression())
+			require.Equal(t, `{"status":"success","has_more":false,"returned":0}`+"\n", rec.Body.String())
+		})
 	}
 }

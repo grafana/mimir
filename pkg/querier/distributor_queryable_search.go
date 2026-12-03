@@ -80,18 +80,25 @@ func (q *distributorQuerier) SearchLabelValues(
 }
 
 // FetchMetricMetadata fetches metric metadata for the given metric names from
-// the ingesters. When a metric has more than one metadata record, each ingester
-// returns the record that mimirpb.CompareMetricMetadata orders first, and this
-// function uses the same order to pick one of those records, so that every
-// request shows the same record. The distributor reads a quorum of the ingesters, so the record can
-// still change between requests while those ingesters hold different records.
+// the ingesters, as fetchMetricMetadataFromDistributor does.
 //
 // matcherSets are ignored: the ingester metadata store (MetricsMetadataRequest)
 // is keyed by metric name and cannot filter by label matchers. Tenant scoping,
 // when federation is involved, is applied above this leaf by the tenant
 // federation merge querier selecting which tenants to fetch from.
 func (q *distributorQuerier) FetchMetricMetadata(ctx context.Context, names []string, _ [][]*labels.Matcher) (map[string]metadata.Metadata, error) {
-	resp, err := q.distributor.MetricsMetadata(ctx, &client.MetricsMetadataRequest{
+	return fetchMetricMetadataFromDistributor(ctx, q.distributor, names)
+}
+
+// fetchMetricMetadataFromDistributor fetches metric metadata for the given
+// metric names from the ingesters. When a metric has more than one metadata
+// record, each ingester returns the record that mimirpb.CompareMetricMetadata
+// orders first, and this function uses the same order to pick one of those
+// records, so that every request shows the same record. The distributor reads
+// a quorum of the ingesters, so the record can still change between requests
+// while those ingesters hold different records.
+func fetchMetricMetadataFromDistributor(ctx context.Context, d Distributor, names []string) (map[string]metadata.Metadata, error) {
+	resp, err := d.MetricsMetadata(ctx, &client.MetricsMetadataRequest{
 		MetricNames: names,
 		// Bound the response to the number of requested names. With
 		// LimitPerMetric=1 that's the exact number of records we can use. It also

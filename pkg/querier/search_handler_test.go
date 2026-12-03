@@ -982,74 +982,84 @@ func TestParseSearchRequest_UnknownParameters(t *testing.T) {
 	})
 }
 
-// TestSearchRequestParams_MatchParser checks that searchRequestParams lists exactly the parameters that
-// parseSearchRequest reads. Otherwise a new parameter gets the unknown parameter warning, and a parameter that the
-// parser no longer reads is ignored without a warning.
+// TestSearchRequestParams_MatchParser checks that each parameter list holds exactly the parameters that its parser
+// reads. Otherwise a new parameter gets the unknown parameter warning, and a parameter that the parser no longer
+// reads is ignored without a warning.
 func TestSearchRequestParams_MatchParser(t *testing.T) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "search_handler.go", nil, 0)
 	require.NoError(t, err)
-	idx := slices.IndexFunc(f.Decls, func(d ast.Decl) bool {
-		fn, ok := d.(*ast.FuncDecl)
-		return ok && fn.Name.Name == "parseSearchRequest"
-	})
-	require.GreaterOrEqual(t, idx, 0, "parseSearchRequest not found")
-	body := f.Decls[idx].(*ast.FuncDecl).Body
 
-	isQ := func(e ast.Expr) bool {
-		id, ok := e.(*ast.Ident)
-		return ok && id.Name == "q"
-	}
-	read := map[string]struct{}{}
-	addRead := func(e ast.Expr) {
-		lit, ok := e.(*ast.BasicLit)
-		require.True(t, ok && lit.Kind == token.STRING, "parameter name at %s is not a string literal", fset.Position(e.Pos()))
-		name, err := strconv.Unquote(lit.Value)
-		require.NoError(t, err)
-		read[name] = struct{}{}
-	}
-	// Every use of q must be one of the forms below, so that a read through another helper fails the test.
-	recognised := map[*ast.Ident]bool{}
-	var formSelector *ast.SelectorExpr
-	ast.Inspect(body, func(n ast.Node) bool {
-		switch n := n.(type) {
-		case *ast.AssignStmt: // q := r.Form
-			if len(n.Lhs) == 1 && isQ(n.Lhs[0]) {
-				recognised[n.Lhs[0].(*ast.Ident)] = true
-				formSelector, _ = n.Rhs[0].(*ast.SelectorExpr)
-			}
-		case *ast.RangeStmt: // for name := range q
-			if isQ(n.X) {
-				recognised[n.X.(*ast.Ident)] = true
-			}
-		case *ast.IndexExpr: // q["name"]
-			if isQ(n.X) {
-				addRead(n.Index)
-				recognised[n.X.(*ast.Ident)] = true
-			}
-		case *ast.CallExpr:
-			if sel, ok := n.Fun.(*ast.SelectorExpr); ok && isQ(sel.X) && sel.Sel.Name == "Get" { // q.Get("name")
-				addRead(n.Args[0])
-				recognised[sel.X.(*ast.Ident)] = true
-			}
-			if fn, ok := n.Fun.(*ast.Ident); ok && fn.Name == "parseBoolParam" && isQ(n.Args[0]) { // parseBoolParam(q, "name", def)
-				addRead(n.Args[1])
-				recognised[n.Args[0].(*ast.Ident)] = true
-			}
+	formSelectors := map[*ast.SelectorExpr]bool{}
+	for fnName, want := range map[string]map[string]struct{}{
+		"parseSearchRequest":         searchRequestParams,
+		"parseSearchMetadataRequest": searchMetadataRequestParams,
+	} {
+		idx := slices.IndexFunc(f.Decls, func(d ast.Decl) bool {
+			fn, ok := d.(*ast.FuncDecl)
+			return ok && fn.Name.Name == fnName
+		})
+		require.GreaterOrEqual(t, idx, 0, "%s not found", fnName)
+		body := f.Decls[idx].(*ast.FuncDecl).Body
+
+		isQ := func(e ast.Expr) bool {
+			id, ok := e.(*ast.Ident)
+			return ok && id.Name == "q"
 		}
-		return true
-	})
-	ast.Inspect(body, func(n ast.Node) bool {
-		if id, ok := n.(*ast.Ident); ok && id.Name == "q" {
-			assert.True(t, recognised[id], "unrecognised use of q at %s", fset.Position(id.Pos()))
+		read := map[string]struct{}{}
+		addRead := func(e ast.Expr) {
+			lit, ok := e.(*ast.BasicLit)
+			require.True(t, ok && lit.Kind == token.STRING, "parameter name at %s is not a string literal", fset.Position(e.Pos()))
+			name, err := strconv.Unquote(lit.Value)
+			require.NoError(t, err)
+			read[name] = struct{}{}
 		}
-		return true
-	})
-	// The handlers must read parameters only through q, so that a read through the request, in parseSearchRequest or
-	// in a handler, fails the test.
-	require.NotNil(t, formSelector, "q := r.Form not found")
+		// Every use of q must be one of the forms below, so that a read through another helper fails the test.
+		recognised := map[*ast.Ident]bool{}
+		var formSelector *ast.SelectorExpr
+		ast.Inspect(body, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.AssignStmt: // q := r.Form
+				if len(n.Lhs) == 1 && isQ(n.Lhs[0]) {
+					recognised[n.Lhs[0].(*ast.Ident)] = true
+					formSelector, _ = n.Rhs[0].(*ast.SelectorExpr)
+				}
+			case *ast.IndexExpr: // q["name"]
+				if isQ(n.X) {
+					addRead(n.Index)
+					recognised[n.X.(*ast.Ident)] = true
+				}
+			case *ast.CallExpr:
+				if sel, ok := n.Fun.(*ast.SelectorExpr); ok && isQ(sel.X) && sel.Sel.Name == "Get" { // q.Get("name")
+					addRead(n.Args[0])
+					recognised[sel.X.(*ast.Ident)] = true
+				}
+				if fn, ok := n.Fun.(*ast.Ident); ok && fn.Name == "parseBoolParam" && isQ(n.Args[0]) { // parseBoolParam(q, "name", def)
+					addRead(n.Args[1])
+					recognised[n.Args[0].(*ast.Ident)] = true
+				}
+				if fn, ok := n.Fun.(*ast.Ident); ok && fn.Name == "unknownSearchParamsWarning" && isQ(n.Args[0]) { // unknownSearchParamsWarning(q, known)
+					recognised[n.Args[0].(*ast.Ident)] = true
+				}
+			}
+			return true
+		})
+		ast.Inspect(body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == "q" {
+				assert.True(t, recognised[id], "unrecognised use of q in %s at %s", fnName, fset.Position(id.Pos()))
+			}
+			return true
+		})
+		require.NotNil(t, formSelector, "q := r.Form not found in %s", fnName)
+		formSelectors[formSelector] = true
+
+		assert.Equal(t, slices.Sorted(maps.Keys(want)), slices.Sorted(maps.Keys(read)), fnName)
+	}
+
+	// The handlers must read parameters only through q, so that a read through the request, in a parser or in a
+	// handler, fails the test.
 	ast.Inspect(f, func(n ast.Node) bool {
-		if sel, ok := n.(*ast.SelectorExpr); ok && sel != formSelector {
+		if sel, ok := n.(*ast.SelectorExpr); ok && !formSelectors[sel] {
 			switch sel.Sel.Name {
 			case "Form", "PostForm", "MultipartForm", "FormValue", "PostFormValue", "FormFile", "URL":
 				assert.Fail(t, "parameter read outside q", "%s at %s", sel.Sel.Name, fset.Position(sel.Pos()))
@@ -1057,8 +1067,6 @@ func TestSearchRequestParams_MatchParser(t *testing.T) {
 		}
 		return true
 	})
-
-	assert.Equal(t, slices.Sorted(maps.Keys(searchRequestParams)), slices.Sorted(maps.Keys(read)))
 }
 
 func TestSearchHandlers_UnknownParametersWarning(t *testing.T) {
@@ -2271,4 +2279,311 @@ func BenchmarkSearchMetricNamesHandler_MetadataEncoding(b *testing.B) {
 			})
 		}
 	}
+}
+
+func TestSearchMetadataHandler_BadRequest(t *testing.T) {
+	for name, tc := range map[string]struct {
+		query   string
+		wantErr string
+	}{
+		"no search": {
+			query:   "limit=10",
+			wantErr: "a search parameter is required",
+		},
+		"empty search": {
+			query:   "search=",
+			wantErr: "a search parameter is required",
+		},
+		"old search parameters": {
+			query:   "search[]=a&search_expr=a",
+			wantErr: `a search parameter is required; ignored unknown parameters: "search[]", "search_expr"`,
+		},
+		"invalid search": {
+			query:   "search=a%20b",
+			wantErr: `invalid search: search expression: unexpected term "b" at position 2`,
+		},
+		"invalid algorithm": {
+			query:   "search=a&algorithm=subsequence",
+			wantErr: `invalid algorithm "subsequence" (allowed: substring)`,
+		},
+		"score order": {
+			query:   "search=a&sort_by=score",
+			wantErr: "sort_by=score is not supported by metadata search, because every match scores 1.0",
+		},
+		"invalid order": {
+			query:   "search=a&sort_by=x",
+			wantErr: `invalid sort_by "x" (allowed: alpha)`,
+		},
+		"newline in a search term": {
+			query:   "search=" + url.QueryEscape("x AND \"a\nb\""),
+			wantErr: "a metadata search term must not contain a newline",
+		},
+		"invalid case_sensitive": {
+			query:   "search=a&case_sensitive=x",
+			wantErr: `invalid case_sensitive: strconv.ParseBool: parsing "x": invalid syntax`,
+		},
+		"invalid sort_dir": {
+			query:   "search=a&sort_dir=x",
+			wantErr: `invalid sort_dir "x" (allowed: asc, dsc)`,
+		},
+		"invalid limit": {
+			query:   "search=a&limit=x",
+			wantErr: `invalid limit: strconv.Atoi: parsing "x": invalid syntax`,
+		},
+		"negative limit": {
+			query:   "search=a&limit=-1",
+			wantErr: "invalid limit: must be >= 0",
+		},
+		"invalid batch_size": {
+			query:   "search=a&batch_size=x",
+			wantErr: `invalid batch_size "x": must be non-negative integer`,
+		},
+		"batch_size above the maximum": {
+			query:   "search=a&batch_size=10001",
+			wantErr: "batch_size 10001 exceeds maximum 10000",
+		},
+		"bad request and unknown parameters": {
+			query:   "search=a&algorithm=x&fuz_alg=x",
+			wantErr: `invalid algorithm "x" (allowed: substring); ignored unknown parameters: "fuz_alg"`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dist := &mockDistributor{searchMetricsMetadataFn: func(context.Context, *streaminglabelvalues.Params, *storage.SearchHints) storage.SearchResultSet {
+				require.Fail(t, "the handler must not search after a bad request")
+				return storage.EmptySearchResultSet()
+			}}
+			w := httptest.NewRecorder()
+			SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?"+tc.query))
+
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			var got searchErrorEnvelope
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+			assert.Equal(t, searchErrorEnvelope{Status: "error", ErrorType: "bad_data", Error: tc.wantErr}, got)
+		})
+	}
+
+	t.Run("several tenants", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/search/metadata?search=a", nil)
+		r = r.WithContext(user.InjectOrgID(r.Context(), "a|b"))
+		w := httptest.NewRecorder()
+		SearchMetadataHandler(&mockDistributor{}, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, r)
+
+		require.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), `"errorType":"bad_data"`)
+	})
+}
+
+func TestSearchMetadataHandler_FeatureDisabled(t *testing.T) {
+	w := httptest.NewRecorder()
+	SearchMetadataHandler(&mockDistributor{}, Config{}, validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?search=a"))
+
+	require.Equal(t, http.StatusNotFound, w.Code)
+	assert.Contains(t, w.Body.String(), `"errorType":"feature_not_enabled"`)
+}
+
+func TestSearchMetadataHandler_TenantLimitClampsLimit(t *testing.T) {
+	results := []storage.SearchResult{sr("a_total", 1), sr("b_total", 1), sr("c_total", 1)}
+	limits := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
+		defaults.MaxLabelValuesLimit = 2
+	})
+	for name, tc := range map[string]struct {
+		query        string
+		wantReturned int
+		wantWarning  bool
+	}{
+		"no limit":                      {query: "search=a&limit=0", wantReturned: 2, wantWarning: true},
+		"limit above the tenant limit":  {query: "search=a&limit=5", wantReturned: 2, wantWarning: true},
+		"limit within the tenant limit": {query: "search=a&limit=1", wantReturned: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var gotHints *storage.SearchHints
+			dist := &mockDistributor{searchMetricsMetadataFn: func(_ context.Context, _ *streaminglabelvalues.Params, hints *storage.SearchHints) storage.SearchResultSet {
+				gotHints = hints
+				return storage.NewSearchResultSetFromSlice(results[:hints.Limit], nil)
+			}}
+			dist.On("MetricsMetadata", mock.Anything, mock.Anything).Return([]scrape.MetricMetadata(nil), nil)
+			w := httptest.NewRecorder()
+			SearchMetadataHandler(dist, enabledSearchConfig(), limits, log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?"+tc.query))
+
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Equal(t, &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: 2}, gotHints)
+			lines := drainNDJSON(t, w.Body.String())
+			trailer := lines[len(lines)-1]
+			assert.Equal(t, "success", trailer["status"])
+			assert.Equal(t, true, trailer["has_more"])
+			assert.Equal(t, float64(tc.wantReturned), trailer["returned"])
+			if !tc.wantWarning {
+				assert.NotContains(t, trailer, "warnings")
+				return
+			}
+			warnings := trailer["warnings"].([]any)
+			require.Len(t, warnings, 1)
+			assert.Contains(t, warnings[0], validation.MaxLabelValuesLimitFlag)
+		})
+	}
+}
+
+func TestSearchMetadataHandler(t *testing.T) {
+	counter := metadata.Metadata{Type: model.MetricTypeCounter, Help: "Requests.", Unit: "requests"}
+	gauge := metadata.Metadata{Type: model.MetricTypeGauge, Help: "Memory in use."}
+
+	for name, tc := range map[string]struct {
+		query             string
+		results           []string
+		wantExpression    string
+		wantCaseSensitive bool
+		wantHints         *storage.SearchHints
+		wantNames         []string
+		wantHasMore       bool
+		wantMDRequests    int
+	}{
+		"defaults": {
+			query:             "search=requests",
+			results:           []string{"memory_bytes", "requests_total"},
+			wantExpression:    "requests",
+			wantCaseSensitive: true,
+			wantHints:         &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: searchDefaultLimit + 1},
+			wantNames:         []string{"memory_bytes", "requests_total"},
+			wantMDRequests:    1,
+		},
+		"case insensitive, substring, descending, limited": {
+			query:          "search=" + url.QueryEscape("Requests OR memory") + "&case_sensitive=false&algorithm=substring&sort_dir=desc&limit=1",
+			results:        []string{"requests_total", "memory_bytes"},
+			wantExpression: "Requests OR memory",
+			wantHints:      &storage.SearchHints{OrderBy: storage.OrderByValueDesc, Limit: 2},
+			wantNames:      []string{"requests_total"},
+			wantHasMore:    true,
+			wantMDRequests: 1,
+		},
+		"no results": {
+			query:             "search=requests",
+			wantExpression:    "requests",
+			wantCaseSensitive: true,
+			wantHints:         &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: searchDefaultLimit + 1},
+			wantNames:         []string{},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var gotParams *streaminglabelvalues.Params
+			var gotHints *storage.SearchHints
+			dist := &ingesterMetadataDistributor{
+				mockDistributor: &mockDistributor{searchMetricsMetadataFn: func(_ context.Context, params *streaminglabelvalues.Params, hints *storage.SearchHints) storage.SearchResultSet {
+					gotParams, gotHints = params, hints
+					results := make([]storage.SearchResult, 0, len(tc.results))
+					for _, v := range tc.results {
+						results = append(results, sr(v, 1))
+					}
+					return storage.NewSearchResultSetFromSlice(results, nil)
+				}},
+				stored: map[string][]scrape.MetricMetadata{
+					"requests":     {{MetricFamily: "requests", Type: counter.Type, Help: counter.Help, Unit: counter.Unit}},
+					"memory_bytes": {{MetricFamily: "memory_bytes", Type: gauge.Type, Help: gauge.Help}},
+				},
+			}
+			w := httptest.NewRecorder()
+			SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?"+tc.query))
+
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Equal(t, searchAPIContentType, w.Header().Get("Content-Type"))
+			require.NotNil(t, gotParams)
+			assert.Equal(t, tc.wantExpression, gotParams.Expression())
+			assert.Empty(t, gotParams.Terms)
+			assert.Equal(t, tc.wantCaseSensitive, gotParams.CaseSensitive)
+			assert.Equal(t, streaminglabelvalues.FuzzAlgSubstring, gotParams.FuzzAlg)
+			assert.Zero(t, gotParams.FuzzThreshold)
+			assert.Equal(t, tc.wantHints, gotHints)
+			assert.Len(t, dist.requests, tc.wantMDRequests)
+
+			lines := drainNDJSON(t, w.Body.String())
+			require.NotEmpty(t, lines)
+			names := []string{}
+			for _, line := range lines[:len(lines)-1] {
+				for _, r := range line["results"].([]any) {
+					rec := r.(map[string]any)
+					names = append(names, rec["name"].(string))
+					assert.NotContains(t, rec, "score")
+					switch rec["name"] {
+					case "requests_total":
+						assert.Equal(t, map[string]any{"name": "requests_total", "type": "counter", "help": "Requests.", "unit": "requests"}, rec)
+					case "memory_bytes":
+						assert.Equal(t, map[string]any{"name": "memory_bytes", "type": "gauge", "help": "Memory in use."}, rec)
+					}
+				}
+			}
+			assert.Equal(t, tc.wantNames, names)
+			trailer := lines[len(lines)-1]
+			assert.Equal(t, "success", trailer["status"])
+			assert.Equal(t, tc.wantHasMore, trailer["has_more"])
+			assert.Equal(t, float64(len(tc.wantNames)), trailer["returned"])
+			assert.NotContains(t, trailer, "warnings", "metadata search has no default time range warning")
+		})
+	}
+}
+
+func TestSearchMetadataHandler_MetadataFetchFails(t *testing.T) {
+	dist := &mockDistributor{searchMetricsMetadataFn: func(context.Context, *streaminglabelvalues.Params, *storage.SearchHints) storage.SearchResultSet {
+		return storage.NewSearchResultSetFromSlice([]storage.SearchResult{sr("requests_total", 1)}, nil)
+	}}
+	dist.On("MetricsMetadata", mock.Anything, mock.Anything).Return([]scrape.MetricMetadata(nil), errors.New("ingesters unavailable"))
+	w := httptest.NewRecorder()
+	SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?search=requests"))
+
+	require.Equal(t, http.StatusOK, w.Code)
+	lines := drainNDJSON(t, w.Body.String())
+	require.Len(t, lines, 2)
+	assert.Equal(t, []any{map[string]any{"name": "requests_total"}}, lines[0]["results"])
+	assert.Equal(t, []any{errSearchMetadataFetchFailed.Error()}, lines[1]["warnings"])
+}
+
+func TestSearchMetadataHandler_SearchFails(t *testing.T) {
+	dist := &mockDistributor{searchMetricsMetadataFn: func(context.Context, *streaminglabelvalues.Params, *storage.SearchHints) storage.SearchResultSet {
+		return storage.ErrSearchResultSet(errors.New("an ingester does not support metric metadata search"))
+	}}
+	w := httptest.NewRecorder()
+	SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?search=requests"))
+
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	var got searchErrorEnvelope
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	assert.Equal(t, searchErrorEnvelope{Status: "error", ErrorType: "internal", Error: "an ingester does not support metric metadata search"}, got)
+}
+
+func TestSearchMetadataHandler_OtherParametersAreUnknown(t *testing.T) {
+	var gotParams *streaminglabelvalues.Params
+	dist := &ingesterMetadataDistributor{
+		mockDistributor: &mockDistributor{searchMetricsMetadataFn: func(_ context.Context, params *streaminglabelvalues.Params, _ *storage.SearchHints) storage.SearchResultSet {
+			gotParams = params
+			return storage.NewSearchResultSetFromSlice([]storage.SearchResult{sr("requests_total", 1)}, nil)
+		}},
+		stored: map[string][]scrape.MetricMetadata{
+			"requests": {{MetricFamily: "requests", Type: model.MetricTypeCounter, Help: "Requests."}},
+		},
+	}
+	w := httptest.NewRecorder()
+	SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?search=requests&search[]=memory&search_expr=memory&fuzz_alg=jarowinkler"+
+		"&match[]=%7B&start=x&end=x&label=job&include_metadata=x&include_score=true&fuzz_threshold=999"))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NotNil(t, gotParams)
+	assert.Equal(t, "requests", gotParams.Expression())
+	assert.Empty(t, gotParams.Terms)
+	assert.Equal(t, streaminglabelvalues.FuzzAlgSubstring, gotParams.FuzzAlg)
+	assert.Zero(t, gotParams.FuzzThreshold)
+	lines := drainNDJSON(t, w.Body.String())
+	require.Len(t, lines, 2)
+	assert.Equal(t, []any{map[string]any{"name": "requests_total", "type": "counter", "help": "Requests."}}, lines[0]["results"], "include_score must not add a score")
+	assert.Equal(t, []any{`ignored unknown parameters: "end", "fuzz_alg", "fuzz_threshold", "include_metadata", "include_score", "label", "match[]", "search[]", "search_expr", "start"`}, lines[len(lines)-1]["warnings"])
+}
+
+func TestParseSearchRequest_MetadataParameterNamesUnknownOutsideMetadata(t *testing.T) {
+	req, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a&search=b&algorithm=jarowinkler"), false, 0)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a"}, req.params.Terms)
+	assert.Equal(t, streaminglabelvalues.FuzzAlgSubsequence, req.params.FuzzAlg)
+	require.EqualError(t, req.unknownParamsWarning, `ignored unknown parameters: "algorithm", "search"`)
+}
+
+func TestParseSearchRequest_NewlineAllowedOutsideMetadata(t *testing.T) {
+	_, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a%0Ab"), false, 0)
+	require.NoError(t, err)
 }
