@@ -291,3 +291,13 @@ Compute budget for this task: 300 compute hours.
   incompletely." That module is `pkg/querier` recompiled for another package's test binary. It
   only affects coverage attribution for that module; worth reporting to Antithesis with the
   toolexec cataloging issue above.
+
+25. **distributor: test Kafka reader gave up after a 1 s idle poll** (fixed).
+    `TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartment` (7 failures across
+    `f48670b5…` and `297f97a1…`, `expected [metric_c], actual nil`). `readAllRecordsFromKafkaTopics`
+    and `readAllRecordsFromKafka` stopped at the first `PollFetches` that returned nothing within
+    1 s, so a fresh client that took longer to fetch metadata and connect returned no records,
+    though the write had been acknowledged. This is the flake that the public issue
+    [grafana/mimir#9299](https://github.com/grafana/mimir/issues/9299) added debugging for.
+    Proven by stalling every fake-Kafka fetch for 1.5 s. The helpers now list the end offsets and
+    read until each partition reaches them.
