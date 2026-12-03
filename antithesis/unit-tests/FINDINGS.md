@@ -505,3 +505,15 @@ tracer providers, goroutines), and resource use beyond small machines (memory, d
     `TestIngester_ShouldReplayPartitionAtStartupAndThenJoinTheRings`, failed the same way under
     that sleep and got the same fix. The failure excerpt had no line number because testify's
     `Error Trace:` line wasn't kept; the driver now keeps it.
+
+43. **mimirpb: dirty-pool tests left a dirty `TimeSeries` in the global pool** (fixed).
+    `TestRW2Unmarshal/rw2_compatible_produces_expected_WriteRequest` panicked with `pool returned
+    dirty TimeSeries` in a shuffled package run of `52007628…-67-43` (`GOMAXPROCS=4`), four tests
+    after `TestTimeseriesFromPool`. Its "panics if pool returns dirty TimeSeries" subtests put a
+    dirty object into the global pool 100 times, then drained it with 1000 `Get` calls. `Get`
+    can't reach another P's private slot, so if the test goroutine moved to another P after the
+    `Put`s, one dirty object stayed in that slot until a later test on that P took it. Proven by
+    pinning the goroutine to chosen Ps: the old drain left the object 20/20 times, and the
+    original seed then failed 3/3 with the Antithesis stack; with the fix it passed 3/3. The
+    cleanup now runs two GCs, which empty every pool slot. No production code puts dirty objects
+    into the pool, despite what the panic message suggests.
