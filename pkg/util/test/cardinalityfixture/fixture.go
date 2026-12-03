@@ -176,6 +176,9 @@ func (t *Tenant) Name(i uint32) string {
 // i*a mod 1e9 is a bijection on [0, 1e9) because a is coprime with 1e9.
 func nameKey(i uint32) uint64 { return (uint64(i) * 387_420_489) % 1_000_000_000 }
 
+// NameKey returns a key that orders names as the names themselves sort.
+func (t *Tenant) NameKey(i uint32) uint64 { return nameKey(i) }
+
 // SortPartitionsByName sorts each partition's counts by name, as an ingester lists label values.
 func (t *Tenant) SortPartitionsByName() {
 	for _, p := range t.ByPartition {
