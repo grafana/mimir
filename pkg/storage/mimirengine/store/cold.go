@@ -79,9 +79,14 @@ type coldTenantIndex struct {
 }
 
 type coldMetricName struct {
-	name   string
-	series []uint32
+	name string
+	// Where the name's posting list is, which has its series: the mapping has them, where a copy of them for each name of
+	// each block was 4 bytes of heap for every series a block has. The series without a name have namelessList.
+	list uint32
 }
+
+// namelessList is the list of the series without a metric name, which have no posting list of their own.
+const namelessList = math.MaxUint32
 
 // coldBlock is one cold block of a store shard.
 type coldBlock struct {
@@ -605,7 +610,7 @@ func (b *coldBlock) nameMatchesOf(table *coldTenantIndex, matcher *compiledMatch
 			for _, value := range values {
 				index, found := sort.Find(len(names), func(i int) int { return strings.Compare(value, names[i].name) })
 				if found {
-					series = append(series, names[index].series...)
+					series = b.appendNameSeries(table, names[index], series)
 				}
 			}
 			slices.Sort(series)
@@ -625,7 +630,7 @@ func (b *coldBlock) nameMatchesOf(table *coldTenantIndex, matcher *compiledMatch
 	var series []uint32
 	for _, name := range names {
 		if matcher.matchesValue(name.name) {
-			series = append(series, name.series...)
+			series = b.appendNameSeries(table, name, series)
 		}
 	}
 	slices.Sort(series)
@@ -642,24 +647,50 @@ func (b *coldBlock) nameMatchesOf(table *coldTenantIndex, matcher *compiledMatch
 // metricNamesOf returns the tenant's metric names, sorted, each with its series.
 func (b *coldBlock) metricNamesOf(table *coldTenantIndex) []coldMetricName {
 	table.metricNamesOnce.Do(func() {
-		byName := map[string][]uint32{}
-		for index := range table.seriesCount {
-			series := b.seriesIn(table, index)
-			name, _ := series.lookup(metricNameLabel)
-			if list, ok := byName[name]; ok {
-				byName[name] = append(list, uint32(index))
-			} else {
-				byName[strings.Clone(name)] = []uint32{uint32(index)}
+		// From the name's postings, which are by the name's hash: one of a list's series has its name.
+		var names []coldMetricName
+		named := 0
+		if local, ok := b.localIDs[metricNameLabel]; ok {
+			start, end := b.nameRange(table, local)
+			names = make([]coldMetricName, 0, end-start+1)
+			for at := start; at < end; at++ {
+				_, _, offset := b.entry(table, at)
+				list := b.postingData(table, offset)
+				if len(list) == 0 {
+					continue
+				}
+				named += len(list) / 4
+				series := b.seriesIn(table, int(binary.LittleEndian.Uint32(list)))
+				if name, ok := series.lookupLocal(local); ok {
+					// The names can outlive the mapping.
+					names = append(names, coldMetricName{name: string(name), list: offset})
+				}
 			}
 		}
-		names := make([]coldMetricName, 0, len(byName))
-		for name, series := range byName {
-			names = append(names, coldMetricName{name, series})
+		if named < table.seriesCount {
+			names = append(names, coldMetricName{name: "", list: namelessList})
 		}
 		slices.SortFunc(names, func(a, b coldMetricName) int { return strings.Compare(a.name, b.name) })
 		table.metricNames = names
 	})
 	return table.metricNames
+}
+
+// appendNameSeries appends the indexes of the name's series to into, in order.
+func (b *coldBlock) appendNameSeries(table *coldTenantIndex, name coldMetricName, into []uint32) []uint32 {
+	if name.list != namelessList {
+		return b.list(table, name.list, into)
+	}
+	local, ok := b.localIDs[metricNameLabel]
+	for index := range table.seriesCount {
+		series := b.seriesIn(table, index)
+		if !ok {
+			into = append(into, uint32(index))
+		} else if _, named := series.lookupLocal(local); !named {
+			into = append(into, uint32(index))
+		}
+	}
+	return into
 }
 
 // postingRef finds the posting list of name="value": where it is and how many series it has, which needs no copy of it.
@@ -843,8 +874,9 @@ func ColdCandidatesCacheCounts() (hits, misses int64) {
 // coldValueIndex is a label's distinct values in a tenant's table of a block, each with the indexes of its series, or
 // nothing when the label has too many values to look each up.
 type coldValueIndex struct {
-	values   []string
-	series   [][]uint32
+	values []string
+	// By value, where its posting list is: the mapping has its series.
+	lists    []uint32
 	tooMany  bool
 	building sync.Once
 }
@@ -877,14 +909,8 @@ func (b *coldBlock) valueIndex(table *coldTenantIndex, name string) *coldValueIn
 			index.tooMany = true
 			return
 		}
-		total := 0
-		for at := low; at < high; at++ {
-			_, _, offset := b.entry(table, at)
-			total += len(b.postingData(table, offset)) / 4
-		}
-		slab := make([]uint32, 0, total)
 		index.values = make([]string, 0, high-low)
-		index.series = make([][]uint32, 0, high-low)
+		index.lists = make([]uint32, 0, high-low)
 		for at := low; at < high; at++ {
 			_, _, offset := b.entry(table, at)
 			list := b.postingData(table, offset)
@@ -896,13 +922,9 @@ func (b *coldBlock) valueIndex(table *coldTenantIndex, name string) *coldValueIn
 			if !ok {
 				continue
 			}
-			first := len(slab)
-			for ; len(list) > 0; list = list[4:] {
-				slab = append(slab, binary.LittleEndian.Uint32(list))
-			}
 			// The index can outlive the mapping.
 			index.values = append(index.values, string(value))
-			index.series = append(index.series, slab[first:len(slab):len(slab)])
+			index.lists = append(index.lists, offset)
 		}
 	})
 	if index.tooMany {

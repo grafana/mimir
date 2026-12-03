@@ -160,10 +160,6 @@ func (s *Store) selectCold(tenantID string, cold *coldState, compiled, coldLabel
 		if layout == nil && byName && !block.mayHaveName(table, nameHash) {
 			continue
 		}
-		// For each label matcher that accepts the empty value, the series with its label when few
-		// are: the others match it without reading their labels.
-		var sets [][]uint32
-		setsComputed := false
 		var (
 			candidates         []uint32
 			hit, labelsChecked bool
@@ -210,30 +206,13 @@ func (s *Store) selectCold(tenantID string, cold *coldState, compiled, coldLabel
 			if !spans.hasData(verdict, index, series, start, end) {
 				continue
 			}
-			if !setsComputed && !labelsChecked {
-				sets = make([][]uint32, len(coldLabels))
-				for m := range coldLabels {
-					matcher := &coldLabels[m]
-					name, ok := matcher.labelName()
-					if !ok || name == metricNameLabel || !matcher.matchesValue("") {
-						continue
-					}
-					with := block.withLabel(table, name)
-					if len(with)*4 < table.seriesCount {
-						sets[m] = with
-					}
-				}
-				setsComputed = true
-			}
 			matched := true
 			if !labelsChecked {
+				// Each matcher reads the series' label, rather than a list of the series with it: one for each label of
+				// a matcher that accepts the empty value, in each block, kept 4 bytes of heap for each series with the
+				// label, to save a lookup in labels the select decodes anyway.
 				for m := range coldLabels {
 					matcher := &coldLabels[m]
-					if with := sets[m]; with != nil {
-						if _, found := slices.BinarySearch(with, index); !found {
-							continue
-						}
-					}
 					countLabelValueRead()
 					value, _ := series.lookupBytes(matcher.name)
 					if matcher.kind != kindRegex && matcher.kind != kindNotRegex {
@@ -849,7 +828,8 @@ func coldValuesByIndex(block *coldBlock, table *coldTenantIndex, index *coldValu
 		if _, seen := values[value]; seen {
 			continue
 		}
-		for _, at := range index.series[position] {
+		for list := block.postingData(table, index.lists[position]); len(list) > 0; list = list[4:] {
+			at := binary.LittleEndian.Uint32(list)
 			series = block.seriesIn(table, int(at))
 			if accept(block, table, int(at), &series) {
 				values[value] = struct{}{}
