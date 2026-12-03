@@ -139,3 +139,12 @@ Compute budget for this task: 300 compute hours.
     - `uploadBlocks` returns at the first block with no samples instead of skipping it, so it
       would skip the tenant's remaining blocks. Unreachable in practice as far as we can tell:
       `metas` come from `db.Blocks()` after compaction, and the TSDB compactor deletes empty blocks.
+
+## More harness notes
+
+- **`tools/sync-upstream-promql-tests` needs `git`** (`TestThreeWayMerge` runs `git merge-file`);
+  failed 12/20 in run `9661de0b…-67-43`. The image now installs it.
+- **Three `pkg/util/limiter` tests reach `assert.Unreachable` on purpose**
+  (`returning memory to consumption tracker would result in negative number of bytes`, 13 hits in
+  run `49af8364…-67-43`): `TestMemoryConsumptionTracker_Unlimited`, `_Limited` and
+  `_NegativeMemoryConsumptionPanicWithTracing` check that the tracker panics. Now in `skip.txt`.

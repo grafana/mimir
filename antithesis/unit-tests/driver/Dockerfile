@@ -5,7 +5,7 @@
 FROM debian:trixie-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl jq less procps zstd \
+    && apt-get install -y --no-install-recommends ca-certificates curl git jq less procps zstd \
     && rm -rf /var/lib/apt/lists/*
 
 COPY symbols/ /symbols/

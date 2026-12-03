@@ -5,3 +5,6 @@
 pkg/streamingpromql/types TestRingBuffer_ViewBetweenSearchingBackwards  # checks that minT > maxT panics, past an assert.Unreachable
 pkg/streamingpromql/optimize/plan TestRemoveStaticallyEmptyExpressions_IsAlwaysEmptyFunctionCall_UnknownFunctionsHandled  # reaches assert.Unreachable("unexpected function call") on purpose
 pkg/streamingpromql/optimize/plan TestRemoveStaticallyEmptyExpressions_IsAlwaysEmptyFunctionCall_AllKnownFunctionsHandled  # calls every function without arguments, past the assert.Unreachable argument checks
+pkg/util/limiter TestMemoryConsumptionTracker_Unlimited  # checks that returning too much memory panics, past an assert.Unreachable
+pkg/util/limiter TestMemoryConsumptionTracker_Limited  # checks that returning too much memory panics, past an assert.Unreachable
+pkg/util/limiter TestMemoryConsumptionTracker_NegativeMemoryConsumptionPanicWithTracing  # checks that returning too much memory panics, past an assert.Unreachable
