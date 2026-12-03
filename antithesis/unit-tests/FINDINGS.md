@@ -8,10 +8,10 @@ Compute budget for this task: 300 compute hours.
 | --- | ----- | ------------- | ------ |
 | `3a8456a5f70ba929d918eb2add909c66-67-43` | write | 12.3 | 75 properties pass, 6 fail: 5 test failures (below), plus the expected `Containers joined the Antithesis network` |
 | `b597a0d724902e71cfec947d2a1c909b-67-43` | read | 24 | 82 properties pass, 10 fail: 3 test failures (below), 6 `assert.Unreachable` reached on purpose by tests now skipped, and the expected network property |
-| `f48670b5ee823d225eaed1100d7e254e-67-43` | write | 24 | in progress, with all fixes so far |
-| `49af83642ab3ca7722cfb6b03b2ee0ed-67-43` | rest | 24 | in progress |
-| `9661de0beb966fe0a526dbe53776e69d-67-43` | tools | 24 | in progress |
-| `471eca382f8c9704e596333f7b22c196-67-43` | query | 24 | in progress, with all fixes so far |
+| `f48670b5ee823d225eaed1100d7e254e-67-43` | write | 24.3 | 75 pass, 6 fail: blockbuilder (ENOSPC), distributor compartments, storage/ingest trace_id, usagetracker, usagetrackerclient (all fixed but distributor compartments, under investigation), plus the network property |
+| `49af83642ab3ca7722cfb6b03b2ee0ed-67-43` | rest | 24.3 | 66 pass, 8 fail: alertmanager, continuoustest, mimir, ruler, usagestats (all fixed), limiter tests reaching `assert.Unreachable` on purpose (now skipped), and setup properties |
+| `9661de0beb966fe0a526dbe53776e69d-67-43` | tools | 24.3 | 55 pass, 4 fail: mimirtool (fixed), sync-upstream-promql-tests (needed git, now installed), and setup properties |
+| `471eca382f8c9704e596333f7b22c196-67-43` | query | ~24 | 50 pass, 4 fail: queue, scheduler (both fixed after this build), and setup properties |
 
 ## Harness and tooling issues
 
@@ -277,3 +277,12 @@ Compute budget for this task: 300 compute hours.
     default limits and `flag.CommandLine`. Not fixed: `TestOnlyValidRuntimeConfigIsLoaded` uses
     fixed ports 8080/9095 and can read a truncated runtime config file between `os.WriteFile`'s
     truncate and write.
+
+## More tooling notes
+
+- **`No Antithesis session errors` failed in the query, rest and tools runs**: "Module
+  'go-cd1b4715352b' (github.com/grafana/mimir/pkg/querier [github.com/grafana/mimir/pkg/streamingpromql/optimize/plan.test])
+  reported address 0x69b that is not in its symbol catalog: the catalog was extracted
+  incompletely." That module is `pkg/querier` recompiled for another package's test binary. It
+  only affects coverage attribution for that module; worth reporting to Antithesis with the
+  toolexec cataloging issue above.
