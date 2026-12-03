@@ -1244,100 +1244,102 @@ func TestSharding(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			kvStore, closer := consul.NewInMemoryClient(ring.GetCodec(), log.NewNopLogger(), nil)
-			t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+			synctest.Test(t, func(t *testing.T) {
+				kvStore, closer := consul.NewInMemoryClient(ring.GetCodec(), log.NewNopLogger(), nil)
+				t.Cleanup(func() { assert.NoError(t, closer.Close()) })
 
-			setupRuler := func(id string, host string, port int, forceRing *ring.Ring) *Ruler {
-				cfg := Config{
-					Ring: RingConfig{
-						Common: util.CommonRingConfig{
-							InstanceID:   id,
-							InstanceAddr: host,
-							InstancePort: port,
-							KVStore: kv.Config{
-								Mock: kvStore,
+				setupRuler := func(id string, host string, port int, forceRing *ring.Ring) *Ruler {
+					cfg := Config{
+						Ring: RingConfig{
+							Common: util.CommonRingConfig{
+								InstanceID:   id,
+								InstanceAddr: host,
+								InstancePort: port,
+								KVStore: kv.Config{
+									Mock: kvStore,
+								},
+								HeartbeatTimeout: 1 * time.Minute,
 							},
-							HeartbeatTimeout: 1 * time.Minute,
 						},
-					},
-					EnabledTenants:  tc.enabledUsers,
-					DisabledTenants: tc.disabledUsers,
-				}
-
-				r := prepareRuler(t, cfg, newMockRuleStore(allRules), withLimits(validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
-					defaults.RulerEvaluationDelay = 0
-					defaults.RulerTenantShardSize = tc.shuffleShardSize
-				})))
-
-				// Ensure the manager is stopped before leaving the test.
-				t.Cleanup(r.manager.Stop)
-
-				if forceRing != nil {
-					r.ring = forceRing
-				}
-				return r
-			}
-
-			r1 := setupRuler(ruler1, ruler1Host, ruler1Port, nil)
-
-			rulerRing := r1.ring
-
-			// We start ruler's ring, but nothing else (not even lifecycler).
-			if rulerRing != nil {
-				require.NoError(t, services.StartAndAwaitRunning(context.Background(), rulerRing))
-				t.Cleanup(func() {
-					require.NoError(t, services.StopAndAwaitTerminated(context.Background(), rulerRing))
-				})
-			}
-
-			var r2, r3 *Ruler
-			if rulerRing != nil {
-				// Reuse ring from r1.
-				r2 = setupRuler(ruler2, ruler2Host, ruler2Port, rulerRing)
-				r3 = setupRuler(ruler3, ruler3Host, ruler3Port, rulerRing)
-			}
-
-			if tc.setupRing != nil {
-				err := kvStore.CAS(context.Background(), RulerRingKey, func(in interface{}) (out interface{}, retry bool, err error) {
-					d, _ := in.(*ring.Desc)
-					if d == nil {
-						d = ring.NewDesc()
+						EnabledTenants:  tc.enabledUsers,
+						DisabledTenants: tc.disabledUsers,
 					}
 
-					tc.setupRing(d)
+					r := prepareRuler(t, cfg, newMockRuleStore(allRules), withLimits(validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
+						defaults.RulerEvaluationDelay = 0
+						defaults.RulerTenantShardSize = tc.shuffleShardSize
+					})))
 
-					return d, true, nil
-				})
-				require.NoError(t, err)
-				// Wait a bit to make sure ruler's ring is updated.
-				time.Sleep(100 * time.Millisecond)
-			}
+					// Ensure the manager is stopped before leaving the test.
+					t.Cleanup(r.manager.Stop)
 
-			// Always add ruler1 to expected rulers, even if there is no ring (no sharding).
-			loadedRules1, err := r1.listRuleGroupsToSyncForAllUsers(context.Background(), rulerSyncReasonPeriodic, true)
-			require.NoError(t, err)
+					if forceRing != nil {
+						r.ring = forceRing
+					}
+					return r
+				}
 
-			expected := expectedRulesMap{
-				ruler1: loadedRules1,
-			}
+				r1 := setupRuler(ruler1, ruler1Host, ruler1Port, nil)
 
-			addToExpected := func(id string, r *Ruler) {
-				// Only expect rules from other rulers when using ring, and they are present in the ring.
-				if r != nil && rulerRing != nil && rulerRing.HasInstance(id) {
-					loaded, err := r.listRuleGroupsToSyncForAllUsers(context.Background(), rulerSyncReasonPeriodic, true)
+				rulerRing := r1.ring
+
+				// We start ruler's ring, but nothing else (not even lifecycler).
+				if rulerRing != nil {
+					require.NoError(t, services.StartAndAwaitRunning(context.Background(), rulerRing))
+					t.Cleanup(func() {
+						require.NoError(t, services.StopAndAwaitTerminated(context.Background(), rulerRing))
+					})
+				}
+
+				var r2, r3 *Ruler
+				if rulerRing != nil {
+					// Reuse ring from r1.
+					r2 = setupRuler(ruler2, ruler2Host, ruler2Port, rulerRing)
+					r3 = setupRuler(ruler3, ruler3Host, ruler3Port, rulerRing)
+				}
+
+				if tc.setupRing != nil {
+					err := kvStore.CAS(context.Background(), RulerRingKey, func(in interface{}) (out interface{}, retry bool, err error) {
+						d, _ := in.(*ring.Desc)
+						if d == nil {
+							d = ring.NewDesc()
+						}
+
+						tc.setupRing(d)
+
+						return d, true, nil
+					})
 					require.NoError(t, err)
-					// Normalize nil map to empty one.
-					if loaded == nil {
-						loaded = map[string]rulespb.RuleGroupList{}
-					}
-					expected[id] = loaded
+					// Wait until the ruler's ring is updated.
+					synctest.Wait()
 				}
-			}
 
-			addToExpected(ruler2, r2)
-			addToExpected(ruler3, r3)
+				// Always add ruler1 to expected rulers, even if there is no ring (no sharding).
+				loadedRules1, err := r1.listRuleGroupsToSyncForAllUsers(context.Background(), rulerSyncReasonPeriodic, true)
+				require.NoError(t, err)
 
-			require.Equal(t, tc.expectedRules, expected)
+				expected := expectedRulesMap{
+					ruler1: loadedRules1,
+				}
+
+				addToExpected := func(id string, r *Ruler) {
+					// Only expect rules from other rulers when using ring, and they are present in the ring.
+					if r != nil && rulerRing != nil && rulerRing.HasInstance(id) {
+						loaded, err := r.listRuleGroupsToSyncForAllUsers(context.Background(), rulerSyncReasonPeriodic, true)
+						require.NoError(t, err)
+						// Normalize nil map to empty one.
+						if loaded == nil {
+							loaded = map[string]rulespb.RuleGroupList{}
+						}
+						expected[id] = loaded
+					}
+				}
+
+				addToExpected(ruler2, r2)
+				addToExpected(ruler3, r3)
+
+				require.Equal(t, tc.expectedRules, expected)
+			})
 		})
 	}
 }
