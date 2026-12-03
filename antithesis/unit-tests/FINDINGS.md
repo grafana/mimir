@@ -313,3 +313,14 @@ Compute budget for this task: 300 compute hours.
     and waits for the services to stop. Needs a CHANGELOG entry with the PR. Not fixed: a module
     failing during the start loop (the `serviceFailed` listener also calls `StopAsync`) still
     returns the misleading `invalid service state` error without waiting for started services.
+
+27. **ruler: evaluation and sharding tests assumed timing** (fixed).
+    `TestRuler_PrometheusRules_Evaluation/initially_unknown_(before_evaluation)` (2 single-test runs
+    in `871f3a2a…-67-43`): Prometheus schedules a group's first evaluation at a hash-based slot in
+    the interval, and the hash covers the random `t.TempDir()` path, so it landed 6 to 18 ms after
+    the rule manager started, before the test's check (computed from the logs with
+    `EvalTimestamp`). The test now holds the first evaluation in its query until it has checked.
+    `TestSharding/shard_size_2,_three_rulers,_single_enabled_user` (and JOINING-ruler cases): a
+    fixed 100 ms sleep for the ring update; a ruler whose ring was still empty skipped the user
+    silently. Proven by delaying ring watch updates 300 ms. Each case now runs in a synctest bubble
+    and waits with `synctest.Wait()`.
