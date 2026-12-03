@@ -5670,13 +5670,6 @@
         },
         {
           "kind": "field",
-          "name": "log_series_with_floats_and_histograms",
-          "required": false,
-          "desc": "When enabled, the ingester logs the tenant and labels of series in write requests that have both float samples and native histograms. Logs are sampled according to -ingester.error-sample-rate.",
-          "fieldValue": null,
-          "fieldDefaultValue": false,
-          "fieldFlag": "ingester.log-series-with-floats-and-histograms",
-          "fieldType": "boolean",
           "name": "cardinality_estimate_max_concurrent",
           "required": false,
           "desc": "Maximum number of cardinality estimate count walks (SeriesCounts) an ingester runs at once, across all tenants. A request over it is refused as unavailable; the distributor asks another zone when there is one. These requests don't take a permit of the ingester's reactive read limiter. 0 means no limit.",
@@ -5684,6 +5677,17 @@
           "fieldDefaultValue": 8,
           "fieldFlag": "ingester.cardinality-estimate-max-concurrent",
           "fieldType": "int",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
+          "name": "log_series_with_floats_and_histograms",
+          "required": false,
+          "desc": "When enabled, the ingester logs the tenant and labels of series in write requests that have both float samples and native histograms. Logs are sampled according to -ingester.error-sample-rate.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "ingester.log-series-with-floats-and-histograms",
+          "fieldType": "boolean",
           "fieldCategory": "experimental"
         }
       ],

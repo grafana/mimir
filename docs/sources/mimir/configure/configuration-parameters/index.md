@@ -1904,11 +1904,6 @@ label_values_count:
 # CLI flag: -ingester.label-churn-enabled
 [label_churn_enabled: <boolean> | default = false]
 
-# (experimental) When enabled, the ingester logs the tenant and labels of series
-# in write requests that have both float samples and native histograms. Logs are
-# sampled according to -ingester.error-sample-rate.
-# CLI flag: -ingester.log-series-with-floats-and-histograms
-[log_series_with_floats_and_histograms: <boolean> | default = false]
 # (experimental) Maximum number of cardinality estimate count walks
 # (SeriesCounts) an ingester runs at once, across all tenants. A request over it
 # is refused as unavailable; the distributor asks another zone when there is
@@ -1916,6 +1911,12 @@ label_values_count:
 # limiter. 0 means no limit.
 # CLI flag: -ingester.cardinality-estimate-max-concurrent
 [cardinality_estimate_max_concurrent: <int> | default = 8]
+
+# (experimental) When enabled, the ingester logs the tenant and labels of series
+# in write requests that have both float samples and native histograms. Logs are
+# sampled according to -ingester.error-sample-rate.
+# CLI flag: -ingester.log-series-with-floats-and-histograms
+[log_series_with_floats_and_histograms: <boolean> | default = false]
 ```
 
 ### querier
@@ -2159,20 +2160,6 @@ store_gateway_client:
 # through bounded storage sampling.
 # CLI flag: -querier.query-cost-estimated-scrape-interval
 [query_cost_estimated_scrape_interval: <duration> | default = 1m]
-cardinality_estimate:
-  # (experimental) A window that ended at least this long ago and that compacted
-  # blocks cover is counted from those blocks alone, without the ingesters, so a
-  # count for a past day can use the index-headers before
-  # -querier.query-store-after has passed. Data written into that range after it
-  # was compacted, such as late out-of-order samples, is not counted until it is
-  # compacted too. With ingest storage, a compacted block can miss a partition
-  # whose block-builder lags, and the count misses that partition's series
-  # without being marked as a lower bound. It must not be shorter than
-  # -blocks-storage.bucket-store.ignore-blocks-within. 0 disables it, so windows
-  # inside -querier.query-ingesters-within are always counted from the
-  # ingesters.
-  # CLI flag: -querier.cardinality-estimate.trust-compacted-blocks-after
-  [trust_compacted_blocks_after: <duration> | default = 0s]
 
 # (advanced) Maximum number of remote read queries that can be executed
 # concurrently. 0 or negative values mean unlimited concurrency.
