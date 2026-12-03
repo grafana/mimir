@@ -324,3 +324,16 @@ Compute budget for this task: 300 compute hours.
     fixed 100 ms sleep for the ring update; a ruler whose ring was still empty skipped the user
     silently. Proven by delaying ring watch updates 300 ms. Each case now runs in a synctest bubble
     and waits with `synctest.Wait()`.
+
+28. **compactor: tests assumed block ULIDs sort in creation order** (fixed).
+    `TestMultitenantCompactor_ShouldSupportSplitAndMergeCompactor/smaller_compaction_ranges...` and
+    `TestGroupCompactE2E/filesystem`, shuffled package runs in `297f97a1…-67-43`. Both timelines had
+    backward clock skips (−0.54 s and −1.31 s). ULIDs carry the wall-clock creation time, and
+    `Compaction.Sources` is sorted by ULID, so a block created after a backward step sorted earlier;
+    `TestGroupCompactE2E` also picked the highest-ULID block per group, which became a source block
+    marked for deletion instead of the compacted one. Proven by shifting ULID timestamps. Tests now
+    compare sources as sets and skip deletion-marked blocks. Production planning only sees blocks
+    not marked for deletion, so it doesn't depend on ULID order. Not verified: the
+    shard-aware deduplication filter breaks ties between blocks with as many sources by ULID, so
+    after a backward clock step and a crash before marking the original for deletion, an original
+    block could be split again (wasted work, not data loss, as far as we can tell).
