@@ -25,6 +25,13 @@ func HeapObjects() uint64 {
 	return s[0].Value.Uint64()
 }
 
+// HeapAllocated returns the bytes allocated on the heap since the process started.
+func HeapAllocated() uint64 {
+	s := []metrics.Sample{{Name: "/gc/heap/allocs:bytes"}}
+	metrics.Read(s)
+	return s[0].Value.Uint64()
+}
+
 // LiveHeap runs a GC and returns the heap's object bytes, which are then all live.
 func LiveHeap() uint64 {
 	runtime.GC()

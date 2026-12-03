@@ -68,6 +68,7 @@ func TestLabelValuesCardinalityMerge_Memory(t *testing.T) {
 	for _, zones := range []int{1, 2} {
 		t.Run(fmt.Sprintf("zones=%d", zones), func(t *testing.T) {
 			base := cardinalityfixture.LiveHeap()
+			allocStart := cardinalityfixture.HeapAllocated()
 			sampler := cardinalityfixture.StartHeapSampler(time.Millisecond)
 
 			cm := newLabelValuesCardinalityConcurrentMap(cfg.Partitions)
@@ -107,6 +108,7 @@ func TestLabelValuesCardinalityMerge_Memory(t *testing.T) {
 			mergeStart := time.Now()
 			resp := cm.toResponse(maxFromZones[uint64])
 			mergeTime := time.Since(mergeStart)
+			allocated := cardinalityfixture.HeapAllocated() - allocStart
 			mergePeak := sampler.Stop()
 			withTotals := cardinalityfixture.LiveHeap()
 			cm = nil
@@ -120,7 +122,7 @@ func TestLabelValuesCardinalityMerge_Memory(t *testing.T) {
 			}
 
 			mib := func(v uint64) string { return fmt.Sprintf("%.1f MiB", float64(v-min(v, base))/(1<<20)) }
-			t.Logf("zones=%d bytes_received=%d feed=%s merge=%s", zones, sent, feedTime, mergeTime)
+			t.Logf("zones=%d bytes_received=%d feed=%s merge=%s allocated=%.1f MiB", zones, sent, feedTime, mergeTime, float64(allocated)/(1<<20))
 			t.Logf("zones=%d heap over baseline: feed_peak=%s maps_live=%s merge_peak=%s maps_and_totals_live=%s totals_live=%s",
 				zones, mib(feedPeak), mib(mapsLive), mib(mergePeak), mib(withTotals), mib(totalsLive))
 		})
