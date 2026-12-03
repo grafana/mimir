@@ -148,3 +148,12 @@ Compute budget for this task: 300 compute hours.
   (`returning memory to consumption tracker would result in negative number of bytes`, 13 hits in
   run `49af8364…-67-43`): `TestMemoryConsumptionTracker_Unlimited`, `_Limited` and
   `_NegativeMemoryConsumptionPanicWithTracing` check that the tracker panics. Now in `skip.txt`.
+
+12. **queue: test consumers could close the stop channel twice** (fixed).
+    `TestMultiDimensionalQueueAlgorithmSlowConsumerEffects`, shuffled package run in
+    `471eca38…-67-43`, `GOMAXPROCS=2`: `panic: close of closed channel` in
+    `runQueueConsumerUntilEmpty`. Each consumer sends to a shared counter, then closes `stop` if
+    it's full; two consumers paused between those steps both close it. Proven with a 1 ms sleep
+    between them (fake time in the synctest bubble, so it fails every time). A probe for repeated
+    or extra deliveries never fired, so the queue doesn't dequeue twice. Fixed with
+    `sync.OnceFunc`.
