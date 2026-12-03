@@ -67,7 +67,13 @@ func storeMatchers(matchers []*promlabels.Matcher) []LabelMatcher {
 // TSDB's. Out-of-order samples are always merged into the chunks they overlap, so the ordered and
 // unordered queriers are the same.
 func (e *Engine) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
-	q := &engineChunkQuerier{e: e, mint: mint, maxt: maxt, epoch: e.store.reads.enter()}
+	epoch := e.store.reads.enter()
+	// Close only waits for the queriers that entered the read guard before it.
+	if e.closed.Load() {
+		e.store.reads.leave(epoch)
+		return nil, errEngineClosed
+	}
+	q := &engineChunkQuerier{e: e, mint: mint, maxt: maxt, epoch: epoch}
 	q.buffers, q.selections, q.slabs = q.firstBuffers[:0], q.firstSelection[:0], q.firstSlab[:0]
 	return q, nil
 }
