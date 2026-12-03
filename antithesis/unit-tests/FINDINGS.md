@@ -346,3 +346,15 @@ Compute budget for this task: 300 compute hours.
     `enqueueRequestWithRetries`. It now waits for the `enqueued` counter. Not confirmed: a CANCEL
     taken off a worker's `cancelCh` by a stream whose `Send` then fails is lost, and the worker's
     other streams keep the scheduler from cancelling the query on disconnect.
+
+30. **ingester: a test leaked a failure-watcher goroutine, and another compacted after 30 s**
+    (fixed). `TestIngester_compactBlocksToReduceInMemorySeries_Concurrency` failed its leak check in a
+    shuffled package run of `297f97a1…-67-43` (`FailureWatcher.WatchService.func1` stuck on a
+    channel send). The leak came from `TestIngester_Startup_PartitionRingActiveBlocksOnInstanceRingActive`,
+    earlier in that order: it aborts an ingester's start, the lifecycler fails, and nothing reads
+    the ingester's `subservicesWatcher` after `starting()` failed. Deterministic for that test order.
+    The test's cleanup now drains and closes the watcher. Verifying it exposed a second flake:
+    the concurrency test disabled `HeadCompactionInterval`, but the ingester compacts on the 30 s
+    `HeadCompactionIntervalWhileStarting` while starting, which rejected its writes in runs over
+    30 s; disabled too. In production the ingester leaks one goroutine when a subservice fails
+    after it stopped reading the watcher, only when it's already terminal; negligible.
