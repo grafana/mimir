@@ -245,10 +245,7 @@ func (e *Engine) create(lset promlabels.Labels, hash uint64, scratch *[][2]strin
 	ref := e.newRef(index)
 	entry.series.ref = ref
 	entry.series.inHead = true
-	if t.created == nil {
-		t.created = map[uint64]int32{}
-	}
-	t.created[ref]++
+	t.pin(ref)
 	entry.series.shardHash = promlabels.StableHash(lset)
 	if e.opts.SecondaryHashFunction != nil {
 		entry.series.ownedHash = e.opts.SecondaryHashFunction(lset)
@@ -291,6 +288,31 @@ func (e *Engine) withSeriesAt(ref uint64, read func(series *Series)) (refLocatio
 	entry, ok := e.locate(t, ref, location)
 	if ok {
 		read(&entry.series)
+	}
+	return location, ok
+}
+
+// checkSeriesAt is withSeriesAt for an appender's sample: when check takes it, the series stays in the head until the
+// appender commits or rolls back, as Prometheus's head keeps a series pending a commit.
+func (e *Engine) checkSeriesAt(ref uint64, check func(series *Series) bool) (refLocation, bool) {
+	index := refShard(ref)
+	if index >= len(e.store.shards) {
+		return refLocation{}, false
+	}
+	shard := e.store.shards[index]
+	shard.RLock()
+	defer shard.RUnlock()
+	t := e.tenant(index)
+	if t == nil {
+		return refLocation{}, false
+	}
+	location, ok := t.byRef.get(ref)
+	if !ok {
+		return refLocation{}, false
+	}
+	entry, ok := e.locate(t, ref, location)
+	if ok && check(&entry.series) {
+		t.pin(ref)
 	}
 	return location, ok
 }
@@ -423,8 +445,9 @@ func (a *engineAppender) appendFloat(ref storage.SeriesRef, lset promlabels.Labe
 	}
 	var isOOO bool
 	var err error
-	check := func(series *Series) {
+	check := func(series *Series) bool {
 		isOOO, err = appendableFloat(lastOf(series, a.e.diskOf(series.ref)), t, v, a.headMaxt, a.minValidTime, a.oooWindow)
+		return err == nil && !(isOOO && rejectOOO)
 	}
 	id := uint64(ref)
 	stale := value.IsStaleNaN(v)
@@ -432,7 +455,7 @@ func (a *engineAppender) appendFloat(ref storage.SeriesRef, lset promlabels.Labe
 	found := false
 	if ref != 0 && !stale {
 		// The ingester's appends of known series: one lookup.
-		location, found = a.e.withSeriesAt(id, check)
+		location, found = a.e.checkSeriesAt(id, check)
 	}
 	if !found {
 		var createErr error
@@ -447,7 +470,7 @@ func (a *engineAppender) appendFloat(ref storage.SeriesRef, lset promlabels.Labe
 				return a.appendHistogram(storage.SeriesRef(id), lset, t, nil, &histogram.FloatHistogram{Sum: v}, rejectOOO)
 			}
 		}
-		if location, found = a.e.withSeriesAt(id, check); !found {
+		if location, found = a.e.checkSeriesAt(id, check); !found {
 			return 0, fmt.Errorf("series %d disappeared while appending", id)
 		}
 	}
@@ -514,9 +537,13 @@ func (a *engineAppender) appendHistogram(ref storage.SeriesRef, lset promlabels.
 		return storage.SeriesRef(id), nil
 	}
 	var isOOO bool
-	location, _ := a.e.withSeriesAt(id, func(series *Series) {
+	location, found := a.e.checkSeriesAt(id, func(series *Series) bool {
 		isOOO, err = appendableHistogram(lastOf(series, a.e.diskOf(series.ref)), t, h, fh, a.headMaxt, a.minValidTime, a.oooWindow)
+		return err == nil && !(isOOO && rejectOOO)
 	})
+	if !found {
+		return 0, fmt.Errorf("series %d disappeared while appending", id)
+	}
 	if isOOO && rejectOOO {
 		return 0, storage.ErrOutOfOrderSample
 	}
@@ -606,36 +633,44 @@ func toStoreExemplar(e exemplar.Exemplar) exemplars.Exemplar {
 }
 
 func (a *engineAppender) Rollback() error {
-	a.releaseCreated()
+	refs := a.created
+	for index := range a.samples {
+		refs = append(refs, a.samples[index].ref)
+	}
+	a.e.unpin(refs)
+	a.created = a.created[:0]
 	a.release()
 	return nil
 }
 
 // releaseCreated lets the series the appender created go, now that they have its samples or never will.
 func (a *engineAppender) releaseCreated() {
-	if len(a.created) == 0 {
+	a.e.unpin(a.created)
+	a.created = a.created[:0]
+}
+
+// unpin lets the series refs go once nothing else keeps them in the head, a shard at a time.
+func (e *Engine) unpin(refs []uint64) {
+	if len(refs) == 0 {
 		return
 	}
-	slices.SortFunc(a.created, func(x, y uint64) int { return cmp.Compare(refShard(x), refShard(y)) })
-	for start := 0; start < len(a.created); {
-		index := refShard(a.created[start])
+	slices.SortFunc(refs, func(x, y uint64) int { return cmp.Compare(refShard(x), refShard(y)) })
+	for start := 0; start < len(refs); {
+		index := refShard(refs[start])
 		end := start
-		for end < len(a.created) && refShard(a.created[end]) == index {
+		for end < len(refs) && refShard(refs[end]) == index {
 			end++
 		}
-		shard := a.e.store.shards[index]
+		shard := e.store.shards[index]
 		shard.Lock()
 		if t := shard.tenant.Load(); t != nil {
-			for _, ref := range a.created[start:end] {
-				if t.created[ref]--; t.created[ref] <= 0 {
-					delete(t.created, ref)
-				}
+			for _, ref := range refs[start:end] {
+				t.unpin(ref)
 			}
 		}
 		shard.Unlock()
 		start = end
 	}
-	a.created = a.created[:0]
 }
 
 // Commit applies the appender's samples: those that still fit their series, as checked again with
@@ -681,6 +716,7 @@ func (a *engineAppender) Commit() error {
 		}
 		for _, position := range positions {
 			sample := &a.samples[position]
+			t.unpin(sample.ref)
 			entry, ok := a.e.locate(t, sample.ref, sample.location)
 			if !ok {
 				entry, ok = a.e.lookupLocked(t, sample.ref)

@@ -912,7 +912,7 @@ func (e *Engine) headGC() {
 			inOrder, seriesMint := inOrderFrom(series, mint)
 			ooo, oooMint := e.oooState(index, series)
 			if series.headEvicted || (!inOrder && !ooo) {
-				if !series.headEvicted && e.createdLocked(shard, series.ref) {
+				if e.pinnedLocked(shard, series.ref) {
 					series.inHead = true
 					return true
 				}
@@ -1264,13 +1264,13 @@ func (e *Engine) compactSelectedLocked(refs []storage.SeriesRef, idle bool) erro
 }
 
 // canLeave is whether a selected series leaves the head, like Prometheus's: not with samples
-// newer than the head's max time when the compaction started, nor with data in the out-of-order
-// head, which would have no block.
+// newer than the head's max time when the compaction started, nor with an appender's samples
+// pending, nor with data in the out-of-order head, which would have no block.
 func (e *Engine) canLeave(shard int, series *Series, maxt int64) bool {
 	if newest, ok := series.maxTime(); ok && newest > maxt {
 		return false
 	}
-	if e.createdLocked(e.store.shards[shard], series.ref) {
+	if e.pinnedLocked(e.store.shards[shard], series.ref) {
 		return false
 	}
 	ooo, _ := e.oooState(shard, series)
@@ -1290,7 +1290,7 @@ func (e *Engine) prune(kept *retained, deadline int64) error {
 		// only when there are some, and then only for those groups.
 		var removable []uint32
 		_, found := e.scanShard(shard, nil, func(group uint32, entry *seriesEntry) {
-			if !pruneRetained(&entry.series, entry.hash, kept, index) && !e.createdLocked(shard, entry.series.ref) && (len(removable) == 0 || removable[len(removable)-1] != group) {
+			if !pruneRetained(&entry.series, entry.hash, kept, index) && !e.pinnedLocked(shard, entry.series.ref) && (len(removable) == 0 || removable[len(removable)-1] != group) {
 				removable = append(removable, group)
 			}
 		})
@@ -1300,7 +1300,7 @@ func (e *Engine) prune(kept *retained, deadline int64) error {
 		shard.as(phasePrune)
 		if t := shard.tenant.Load(); (t != nil) && len(removable) > 0 {
 			changed := t.series.retainGroups(removable, func(entry *seriesEntry) bool {
-				keep := pruneRetained(&entry.series, entry.hash, kept, index) || e.createdLocked(shard, entry.series.ref)
+				keep := pruneRetained(&entry.series, entry.hash, kept, index) || e.pinnedLocked(shard, entry.series.ref)
 				if !keep {
 					t.uncount(entry, &builder)
 				}
@@ -1340,10 +1340,11 @@ type refLocation struct {
 	index int32
 }
 
-// createdLocked reports whether an appender that created the series ref hasn't committed yet, with its shard locked.
-func (e *Engine) createdLocked(shard *shardState, ref uint64) bool {
+// pinnedLocked reports whether an appender that created the series ref or has a sample for it hasn't committed or
+// rolled back yet, with its shard locked.
+func (e *Engine) pinnedLocked(shard *shardState, ref uint64) bool {
 	t := shard.tenant.Load()
-	return (t != nil) && t.created[ref] > 0
+	return (t != nil) && t.pinned(ref)
 }
 
 // lookupLocked finds the series ref, with its shard locked.

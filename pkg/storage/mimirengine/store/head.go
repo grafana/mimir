@@ -113,13 +113,15 @@ func (p *pendingFreeze) build(directory string) *coldBlock {
 }
 
 // installFreeze adds the block and drops its series from memory, with the shard locked. If any
-// of them took samples since it was prepared, the block is discarded and they all stay in
-// memory, for the next freeze: the block would miss the new samples.
+// of them took samples since it was prepared, or has samples an appender hasn't committed yet,
+// the block is discarded and they all stay in memory, for the next freeze: the block would miss
+// the new samples.
 func installFreeze(state *shardState, pending *pendingFreeze, block *coldBlock, scope *freezeScope) (removed map[uint64]struct{}) {
 	if pending.keys == nil {
 		return nil
 	}
 	unchanged := 0
+	t := state.tenant.Load()
 	scope.forEach(state, func(entry *seriesEntry) {
 		series := &entry.series
 		// Most series stay in the head: no need to hash their labels.
@@ -127,7 +129,7 @@ func installFreeze(state *shardState, pending *pendingFreeze, block *coldBlock, 
 			return
 		}
 		chunks, ok := pending.keys[entry.labels]
-		if ok && series.floatHead == nil && series.histogram() == nil && len(series.ooo()) == 0 && bytes.Equal(series.chunks, chunks) {
+		if ok && series.floatHead == nil && series.histogram() == nil && len(series.ooo()) == 0 && bytes.Equal(series.chunks, chunks) && !t.pinned(series.ref) {
 			unchanged++
 		}
 	})
@@ -147,7 +149,6 @@ func installFreeze(state *shardState, pending *pendingFreeze, block *coldBlock, 
 	}
 	var builder promlabels.ScratchBuilder
 	removed = map[uint64]struct{}{}
-	t := state.tenant.Load()
 	if t != nil {
 		changed := t.series.retainGroups(scope.groupsOf(), func(entry *seriesEntry) bool {
 			if entry.series.inHead {
