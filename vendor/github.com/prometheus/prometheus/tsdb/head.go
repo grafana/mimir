@@ -966,6 +966,17 @@ func (h *Head) Init(minValidTime int64) error {
 					h.logger.Error("Error while deleting snapshot directories", "err", err)
 				}
 			}
+			// A process that started from the snapshot and stopped without writing another one, as
+			// after a crash, can have checkpointed the WAL past it. The checkpoint can have dropped the
+			// series records of series in the snapshot, which would then be in the head without being
+			// declared in the WAL.
+			if _, cpIdx, cpErr := wlog.LastCheckpoint(h.wal.Dir()); loadSnapshot && err == nil && cpErr == nil && cpIdx >= idx {
+				loadSnapshot = false
+				h.logger.Warn("WAL was checkpointed after the last snapshot, removing snapshots", "checkpoint", cpIdx, "snapshot", idx)
+				if err := DeleteChunkSnapshots(h.opts.ChunkDirRoot, math.MaxInt, math.MaxInt); err != nil {
+					h.logger.Error("Error while deleting snapshot directories", "err", err)
+				}
+			}
 		}
 		if loadSnapshot {
 			var err error
