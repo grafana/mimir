@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/pprof"
+	"sync"
 	"testing"
 
 	"github.com/prometheus/prometheus/model/exemplar"
@@ -16,6 +17,7 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/pkg/mimirpb"
 	slabels "github.com/grafana/mimir/pkg/storage/mimirengine/labels"
 )
 
@@ -377,6 +379,47 @@ func BenchmarkEngineHeapPerRealisticSeries(b *testing.B) {
 	}
 }
 
+// BenchmarkEngineHeapPerCrowdedSeries is BenchmarkEngineHeapPerRealisticSeries' scrape in a process whose label value
+// dictionary other tenants' series already filled, as a process holding many tenants has: run it alone, since what it
+// interns stays for the process.
+func BenchmarkEngineHeapPerCrowdedSeries(b *testing.B) {
+	crowdValueDictionary()
+	benchmarkEngineHeapPerSeries(b, scrapeLabels)
+}
+
+var crowdOnce sync.Once
+
+// With MIMIRENGINE_CROWD_VALUES set, every benchmark runs with the dictionary other tenants filled.
+func init() {
+	if os.Getenv("MIMIRENGINE_CROWD_VALUES") != "" {
+		crowdValueDictionary()
+	}
+}
+
+// crowdValueDictionary encodes the labels of other tenants' scrape targets, which name the same labels as scrapeLabels
+// with their own values.
+func crowdValueDictionary() {
+	crowdOnce.Do(func() {
+		const tenants, targets = 32, 1000
+		for tenant := range tenants {
+			for target := range targets {
+				slabels.FromSorted([][2]string{
+					{"__name__", fmt.Sprintf("tenant_%d_metric_%d", tenant, target%100)},
+					{"cluster", fmt.Sprintf("tenant-%d-cluster-%d", tenant, target%3)},
+					{"container", fmt.Sprintf("tenant-%d-container-%d", tenant, target%20)},
+					{"endpoint", fmt.Sprintf("tenant-%d-endpoint", tenant)},
+					{"instance", fmt.Sprintf("10.%d.%d.%d:9100", tenant, target/256, target%256)},
+					{"job", fmt.Sprintf("tenant-%d-namespace-%d/job-%d", tenant, target%40, target%100)},
+					{"namespace", fmt.Sprintf("tenant-%d-namespace-%d", tenant, target%40)},
+					{"node", fmt.Sprintf("tenant-%d-pool-node-%d", tenant, target%200)},
+					{"pod", fmt.Sprintf("tenant-%d-pod-%d-%x", tenant, target, target*2654435761%65536)},
+					{"service", fmt.Sprintf("tenant-%d-service-%d", tenant, target%100)},
+				})
+			}
+		}
+	})
+}
+
 func benchmarkEngineHeapPerSeries(b *testing.B, seriesLabels func(int) promlabels.Labels) {
 	const series = 200_000
 	for range b.N {
@@ -404,6 +447,7 @@ func benchmarkEngineHeapPerSeries(b *testing.B, seriesLabels func(int) promlabel
 		runtime.GC()
 		runtime.ReadMemStats(&after)
 		b.ReportMetric(float64(after.HeapInuse-before.HeapInuse)/series, "unshrunk-heap-bytes/series")
+		b.ReportMetric(float64(engineLabelBytes(engine))/series, "label-bytes/series")
 		// What the head's collection gives back of the room the groups grew with.
 		engine.shrinkEntries()
 		runtime.GC()
@@ -1082,6 +1126,79 @@ func BenchmarkEngineLabelValuesOverADayOfBlocks(b *testing.B) {
 					b.Fatal(err)
 				}
 				_ = q.Close()
+			}
+		})
+	}
+}
+
+// engineLabelBytes is the bytes of the head series' encoded labels.
+func engineLabelBytes(e *Engine) int {
+	total := 0
+	for _, shard := range e.store.shards {
+		shard.Lock()
+		if t := shard.tenant.Load(); t != nil {
+			t.series.forEach(func(entry *seriesEntry) { total += len(entry.labels) })
+		}
+		shard.Unlock()
+	}
+	return total
+}
+
+// BenchmarkScrapeQueryStream selects and streams the labels of series of scrapeLabels, the way QueryStream does, with
+// small selectors of a metric name and a few matchers: reading labels is most of what such a query does past finding its
+// series.
+func BenchmarkScrapeQueryStream(b *testing.B) {
+	const series = 200_000
+	engine, err := OpenEngine(b.TempDir(), "tenant", EngineOptions{Shards: 4, SecondaryHashFunction: secondaryHash})
+	require.NoError(b, err)
+	b.Cleanup(func() { require.NoError(b, engine.Close()) })
+	for sample := range 4 {
+		app := engine.Appender(context.Background())
+		for n := range series {
+			_, err := app.Append(0, scrapeLabels(n), 0, int64(sample)*15_000, float64(sample), nil, nil, storage.AppendV2Options{})
+			require.NoError(b, err)
+		}
+		require.NoError(b, app.Commit())
+	}
+	for _, tc := range []struct {
+		name     string
+		matchers []*promlabels.Matcher
+	}{
+		{"metric-and-pod", []*promlabels.Matcher{
+			promlabels.MustNewMatcher(promlabels.MatchEqual, "__name__", "scrape_metric_42"),
+			promlabels.MustNewMatcher(promlabels.MatchEqual, "pod", scrapeLabels(300*77).Get("pod")),
+		}},
+		{"metric-and-namespace", []*promlabels.Matcher{
+			promlabels.MustNewMatcher(promlabels.MatchEqual, "__name__", "scrape_metric_42"),
+			promlabels.MustNewMatcher(promlabels.MatchEqual, "namespace", "namespace-7"),
+		}},
+		{"metric-and-job-regex", []*promlabels.Matcher{
+			promlabels.MustNewMatcher(promlabels.MatchEqual, "__name__", "scrape_metric_42"),
+			promlabels.MustNewMatcher(promlabels.MatchRegexp, "job", "namespace-7/job-(7|47)"),
+		}},
+		{"metric", []*promlabels.Matcher{promlabels.MustNewMatcher(promlabels.MatchEqual, "__name__", "scrape_metric_42")}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var adapters []mimirpb.LabelAdapter
+			b.ReportAllocs()
+			for b.Loop() {
+				q, err := engine.ChunkQuerier(0, 4*15_000)
+				if err != nil {
+					b.Fatal(err)
+				}
+				got, err := q.(*engineChunkQuerier).SelectStreamed(nil, tc.matchers...)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if len(got) == 0 {
+					b.Fatal("no series")
+				}
+				for index := range got {
+					adapters = got[index].AppendLabels(adapters[:0])
+				}
+				if err = q.Close(); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}
