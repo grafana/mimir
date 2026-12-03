@@ -77,8 +77,8 @@ type sampledOnlyTracer struct {
 	propagator propagation.TextMapPropagator
 }
 
-func newSampledOnlyTracer() *sampledOnlyTracer {
-	return &sampledOnlyTracer{parent: recordsTracer(), propagator: recordsPropagator()}
+func newSampledOnlyTracer(opts ...kotel.TracerOpt) *sampledOnlyTracer {
+	return &sampledOnlyTracer{parent: recordsTracer(opts...), propagator: recordsPropagator()}
 }
 
 func (t *sampledOnlyTracer) OnProduceRecordBuffered(r *kgo.Record) {
@@ -355,8 +355,8 @@ func recordsPropagator() propagation.TextMapPropagator {
 	return propagation.NewCompositeTextMapPropagator(sampledOnlyPropagator{propagation.TraceContext{}})
 }
 
-func recordsTracer() *kotel.Tracer {
-	return kotel.NewTracer(kotel.TracerPropagator(recordsPropagator()))
+func recordsTracer(opts ...kotel.TracerOpt) *kotel.Tracer {
+	return kotel.NewTracer(append([]kotel.TracerOpt{kotel.TracerPropagator(recordsPropagator())}, opts...)...)
 }
 
 // resultPromise is a simple utility to have multiple goroutines waiting for a result from another one.
