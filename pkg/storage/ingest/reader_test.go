@@ -3238,8 +3238,7 @@ func TestPartitionCommitter(t *testing.T) {
 				require.NoError(t, services.StopAndAwaitTerminated(context.Background(), committer))
 			})
 
-			time.Sleep(cfg.ConsumerGroupOffsetCommitInterval + time.Millisecond)
-			synctest.Wait()
+			synctest.Sleep(cfg.ConsumerGroupOffsetCommitInterval + time.Millisecond)
 			assert.Equal(t, int64(1), commits.Load())
 		})
 	})
