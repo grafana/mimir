@@ -178,7 +178,7 @@ func (i *Ingester) seriesCounts(ctx context.Context, req *client.SeriesCountsReq
 	if db == nil {
 		return &client.SeriesCountsResponse{}, 0, nil
 	}
-	head := db.db.Head()
+	head := db.prometheusDB().Head()
 	resp = &client.SeriesCountsResponse{MinTimeMs: oldestHeld(db)}
 	sources, err := i.countSources(db, req.StartMs, req.EndMs)
 	if err != nil {
@@ -672,10 +672,10 @@ func lastSampleTime(chunkr tsdb.ChunkReader, meta chunks.Meta) (int64, error) {
 // oldestHeld is the oldest time db holds for its tenant, or 0 when it holds nothing.
 func oldestHeld(db *userTSDB) int64 {
 	oldest := int64(math.MaxInt64)
-	if head := db.db.Head(); head.NumSeries() > 0 {
+	if head := db.prometheusDB().Head(); head.NumSeries() > 0 {
 		oldest = min(head.MinTime(), head.MinOOOTime())
 	}
-	for _, b := range db.Blocks() {
+	for _, b := range db.prometheusDB().Blocks() {
 		oldest = min(oldest, b.MinTime())
 	}
 	if oldest == math.MaxInt64 {
@@ -714,7 +714,7 @@ func (i *Ingester) countSources(db *userTSDB, minT, maxT int64) (out []*countSou
 	// Read the head first: opening its chunk reader holds back head truncation, so data compacted
 	// into a block not listed below stays in the head until this request is done.
 	var headSrc *countSource
-	head := db.db.Head()
+	head := db.prometheusDB().Head()
 	inOrder := head.MaxTime() >= minT && head.MinTime() < maxT
 	outOfOrder := head.MinOOOTime() < maxT && head.MaxOOOTime() >= minT
 	if head.NumSeries() > 0 && (inOrder || outOfOrder) {
@@ -752,7 +752,7 @@ func (i *Ingester) countSources(db *userTSDB, minT, maxT int64) (out []*countSou
 
 // appendBlockSources appends a source for every local block that overlaps [minT, maxT).
 func appendBlockSources(out []*countSource, db *userTSDB, minT, maxT int64) ([]*countSource, error) {
-	for _, b := range db.Blocks() {
+	for _, b := range db.prometheusDB().Blocks() {
 		if b.MaxTime() <= minT || b.MinTime() >= maxT {
 			continue
 		}

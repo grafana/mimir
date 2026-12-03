@@ -75,7 +75,7 @@ func TestIngester_SeriesCounts_HeadCompactionBetweenReads(t *testing.T) {
 			// for a head reader. Without one it finishes at once; with
 			// one it keeps the head's start where it was until the reader
 			// closes, so it is seen waiting on two polls in a row.
-			head := db.db.Head()
+			head := db.prometheusDB().Head()
 			waitingPolls := 0
 			require.Eventually(t, func() bool {
 				if len(done) > 0 {
