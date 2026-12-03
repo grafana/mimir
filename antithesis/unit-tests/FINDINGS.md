@@ -238,3 +238,42 @@ Compute budget for this task: 300 compute hours.
     on a 2.8 GiB disk image; the test now compacts one tenant at a time. In production, a block
     builder needs `ShipConcurrency` × 512 MiB of transient disk while compacting. The driver now
     tags runs whose output mentions ENOSPC with `disk-full`.
+
+21. **usagetrackerclient: the async batcher could drop its size-triggered flush** (fixed,
+    `pkg/usagetracker/usagetrackerclient/client.go`). Production bug, found by
+    `TestUsageTrackerClient_TrackSeriesBatch/should_flush_batch_when_max_series_count_is_exceeded`
+    (`timed out waiting for flush`, shuffled package run in `f48670b5…-67-43`). `signalFlush`
+    sends to `flushChan` without blocking, and `flushChan` was unbuffered, so the signal was lost
+    whenever the flush worker wasn't waiting on it: before it first reached its `select`, or while
+    it was flushing. The oversized batch then waits for the next timer flush (750 ms by default).
+    Proven with a 200 ms sleep at the top of `flushWorker`. Now buffered, as the sync batcher's is.
+
+22. **usagetracker: test helper gave partitions 5 s to activate** (fixed).
+    `TestUsageTracker_InvalidTenantID` (`expected 16, actual 15: All partitions should be active
+    now`), twice at `GOMAXPROCS=1` in `f48670b5…-67-43`. Each partition lifecycler activates its
+    partition on a later poll, and one paused lifecycler goroutine missed the deadline. Proven by
+    pausing one lifecycler for 6 s. The helper now activates them through the lifecyclers.
+    Not fixed: the same helper's 1 s `waitUntilAllTrackersSeeAllInstancesInTheirZones`, and other
+    5 s/30 s activation waits in `tracker_test.go`.
+
+23. **ingest: tests installed a tracer provider as otel's global** (fixed).
+    `TestPusherConsumer/ingester_{client,server}_error` logged an unexpected `trace_id` in a
+    shuffled package run of `f48670b5…-67-43`. `TestSampledOnlyTracer_FetchHooks` and
+    `_ProduceHooks` set an always-sampling provider as the global and restored the old one, but
+    otel binds tracers created from its default provider (like the package's `tracer`) to the first
+    provider ever set, so restoring doesn't undo it. Deterministic for orders that run a tracer
+    test first. The tests now pass the provider to kotel. Not fixed: `BenchmarkWriter_WriteSync`
+    sets the global too (benchmarks only).
+
+24. **mimir: tests leaked a memberlist KV on port 7946 and the default limits** (fixed).
+    `TestMimirServerShutdownWithActivityTrackerEnabled` (and `...WhileModuleIsStarting`) failed in
+    ~10 shuffled package runs of `49af8364…-67-43`: `TestMultiKVSetup`'s ring clients started a
+    memberlist KV on the default port that nothing stopped, so the shutdown tests' memberlist module
+    failed to bind (`address already in use`) and the server never became ready. The
+    `TestRuntimeConfigLoader_*` failures came from
+    `TestRuntimeConfigLoader_ActiveSeriesCustomTrackersMergingShouldNotInterfereBetweenTenants`
+    changing the process-wide default limits without restoring them. Both deterministic for the
+    right order or `-count=2`. Tests now use free memberlist ports, stop the KV, restore the
+    default limits and `flag.CommandLine`. Not fixed: `TestOnlyValidRuntimeConfigIsLoaded` uses
+    fixed ports 8080/9095 and can read a truncated runtime config file between `os.WriteFile`'s
+    truncate and write.
