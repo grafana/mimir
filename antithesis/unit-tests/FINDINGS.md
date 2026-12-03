@@ -202,3 +202,27 @@ Compute budget for this task: 300 compute hours.
     `api-change` syncs. The tests now wait for each ruler with `synctest.Wait()`, and the async test
     runs on fake time. Not fixed: other single-ruler tests in `api_test.go` and `ruler_test.go` use
     the same 1 s `verifySyncRulesMetrics` deadline.
+
+### Production (continued)
+
+18. **alertmanager: stopping leaked the gRPC connections to peer alertmanagers** (fixed,
+    `pkg/alertmanager/multitenant.go`, `alertmanager_client.go`). `TestDistributor_DistributeRequest`,
+    `TestMultitenantAlertmanager_loadAndSyncConfigs` and `TestApplyConfigStopRace_NoInhibitorLeak`
+    failed together in 7 shuffled package runs of `49af8364…-67-43`: their process-wide
+    `goleak.VerifyNone` found gRPC goroutines left by earlier tests. `MultitenantAlertmanager` dials
+    peers through its client pool for state replication and the initial state sync, and never
+    closed those clients when it stopped. Deterministic: each failing test fails when one of
+    `TestMultitenantAlertmanager_zoneAwareSharding`, `_PerTenantSharding` or
+    `TestAlertmanager_ReplicasPosition` runs before it; all 7 seeds pass with the fix, which
+    closes the pool's clients in `stopping()`. Small impact in practice, since the process usually
+    exits after stopping.
+
+19. **alertmanager: the alertmanager client pool is never started** (not fixed, found while
+    reviewing 18). The pool is a dskit timer service, but it isn't among the
+    `MultitenantAlertmanager` subservices (only the lifecycler, ring and distributor are), and
+    nothing else starts it. So its 10 s health checks and its removal of clients for instances
+    that left the ring never run: `-alertmanager.alertmanager-client.health-check-grace-period`
+    has no effect, and with pod churn, connections to departed alertmanagers pile up, retrying
+    with backoff forever. Suggested fix: add the dskit pool to the subservices, as
+    `pkg/ruler/client_pool.go` does, after checking that health checks against alertmanagers
+    succeed.
