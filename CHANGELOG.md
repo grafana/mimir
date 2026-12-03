@@ -229,6 +229,7 @@
 * [BUGFIX] Distributor: Preserve rule outputs with HA labels when the ruler writes through a remote distributor. For outputs whose replica label was previously removed, instant queries can see both series identities during the upgrade and the query lookback window that follows. #17552
 * [BUGFIX] Ingester, block-builder: Fix per-tenant TSDBs reloading blocks and m-mapping head chunks every second instead of every minute, which increased CPU usage since Mimir 3.1.0. #17555
 * [BUGFIX] Ingester: Update the utilization-based limiter's reason when it changes while limiting is already enabled, so `cortex_ingester_utilization_limited_read_requests_total` no longer counts memory-based rejections as `cpu`. #17571
+* [BUGFIX] Querier: Return the same value for a series every time when two samples of the series have the same timestamp but different values and come from different store-gateways, or from ingesters and store-gateways. Previously, the value depended on which response arrived first. #17249
 
 ### Mixin
 
