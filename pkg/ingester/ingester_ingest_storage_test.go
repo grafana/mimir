@@ -312,6 +312,16 @@ func TestIngester_ShouldReplayPartitionAtStartupAndThenJoinTheRings(t *testing.T
 	assert.Equal(t, services.Running, ingester.metricsUpdaterService.State())
 	assert.Equal(t, services.Running, ingester.metadataPurgerService.State())
 
+	// Wait until the replayed series is in the TSDB Head: the Fetch request above doesn't mean the record has
+	// been consumed yet, and the TSDB Head compaction and the metrics below only see the series after that.
+	test.Poll(t, 5*time.Second, uint64(1), func() interface{} {
+		db := ingester.getTSDB(userID)
+		if db == nil {
+			return uint64(0)
+		}
+		return db.Head().NumSeries()
+	})
+
 	// We expect the TSDB Head compaction to run while replaying from Kafka.
 	assert.Eventually(t, func() bool {
 		return testutil.ToFloat64(ingester.metrics.compactionsTriggered) > 0
