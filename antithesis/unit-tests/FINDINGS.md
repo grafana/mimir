@@ -427,3 +427,18 @@ Compute budget for this task: 300 compute hours. Used through the verification r
     test (with free ports) fails at the reload metric check, the new one passes. The test now polls
     for each reload's outcome, replaces the file atomically (an `os.WriteFile` truncation could be
     read as a valid empty config), and binds free ports instead of 8080/9095.
+
+38. **distributor: rate limiter test relied on no time passing between pushes** (fixed).
+    `TestDistributor_PushIngestionRateLimiter/evenly_share_the_ingestion_limit_across_distributors`
+    (`29ca11a5…-67-43`, `GOMAXPROCS=2`): a push the test expected to be rate limited succeeded.
+    The token bucket refills 5 tokens/s per distributor, and the timeline had a +0.71 s clock skip
+    during the test. Proven with a 1 s sleep before each push. The test now freezes `mtime`.
+
+39. **compactor: partial block deletion tests used a 1 ns delay against just-written files**
+    (fixed). `TestBlocksCleaner_ShouldRemovePartialBlocksOutsideDelayPeriod` (`29ca11a5…-67-43`,
+    `GOMAXPROCS=8`), with a −0.41 s clock skip during the test; the sibling
+    `..._ShouldRemovePartiallyDeletedBlocksWithMarkerOutsideDelayPeriod` has the same pattern. Proven
+    by moving the cleaner's cutoff back 500 ms. The tests now backdate the block files by 2 h and use
+    a 1 h delay. In production a backward skip only keeps partial blocks longer (the safe
+    direction); deleting a block still being uploaded would need hours of skew against the 4 h
+    minimum delay.
