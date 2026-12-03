@@ -282,17 +282,29 @@ func TestMimirServerShutdownWithActivityTrackerEnabled(t *testing.T) {
 		return r.StatusCode == 200
 	})
 
+	// Mimir starts its signal handler in a goroutine, which being ready doesn't wait for, so the first
+	// SIGINT can arrive before the handler listens. This channel keeps it from killing the test binary.
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT)
+	t.Cleanup(func() { signal.Stop(sigs) })
+
 	proc, err := os.FindProcess(os.Getpid())
 	require.NoError(t, err)
 
 	// Mimir reacts on SIGINT and does shutdown.
-	require.NoError(t, proc.Signal(syscall.SIGINT))
+	// Send SIGINT again until Mimir stops, in case Mimir missed it.
+	deadline := time.After(10 * time.Second)
+	for {
+		require.NoError(t, proc.Signal(syscall.SIGINT))
 
-	select {
-	case <-time.After(5 * time.Second):
-		require.Fail(t, "Mimir didn't stop in time")
-	case err := <-errCh:
-		require.NoError(t, err)
+		select {
+		case <-deadline:
+			require.Fail(t, "Mimir didn't stop in time")
+		case err := <-errCh:
+			require.NoError(t, err)
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 }
 
