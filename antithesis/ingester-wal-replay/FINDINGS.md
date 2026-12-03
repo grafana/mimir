@@ -173,3 +173,23 @@ mimir-prometheus commit that Mimir vendors (`6a42cfadc`).
 - **Fix:** the GC keeps a deleted series' record at least through its newest sample, in-order or
   out-of-order (`memSeries.maxTimeWithOOO`), and never lowers an expiry; WAL replay keeps the record
   of a series that a duplicate record reset through the samples it dropped.
+
+## 7. A restart loads a chunk snapshot that the WAL was checkpointed past (fixed)
+
+- **Found by:** Antithesis run `af389c20d37a71499586863a4c126a98-67-43` (build with fixes 1–6),
+  property "WBL replay found records of series without a series record" (7 counterexamples, one
+  history on ingester-zone-a-1, tenant-1, refs 322 and 451).
+- **Mechanism:** a process that started from a chunk snapshot was killed by an Antithesis fault
+  before it wrote a new one, after it had checkpointed the WAL past the snapshot. The checkpoint
+  dropped the series records of series that were in the snapshot but not in its head anymore. The
+  next starts loaded the stale snapshot together with the newer checkpoint (`Head.Init` loads both
+  when the checkpoint is at or after the snapshot), so those series were in the head under the
+  snapshot's references, which no series record in the WAL declared; WAL replay mapped records of
+  the same labels under new references onto them. Records logged under those references, here in
+  the WBL after an early compaction, were unknown to the next start, which replayed the WAL alone
+  because the graceful shutdown in between had skipped and deleted the snapshot (finding 3's fix).
+- **Reproduction:** `TestChunkSnapshot_StaleSnapshotDoesNotDeclareSeriesMissingFromTheWAL` in
+  `tsdb/head_stale_snapshot_test.go` (mimir-prometheus).
+- **Fix:** `Head.Init` deletes a chunk snapshot that the last WAL checkpoint covers, and replays the
+  WAL instead. Snapshots written at a graceful shutdown are still loaded at the next start, since no
+  checkpoint can be taken in between.
