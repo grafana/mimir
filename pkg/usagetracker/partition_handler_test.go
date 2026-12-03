@@ -733,6 +733,8 @@ func TestPartitionHandler(t *testing.T) {
 		dataLoss.requireInjected(t)
 		require.Equal(t, float64(0), testutil.ToFloat64(ph.snapshotLoadFailedAtStartup))
 		requirePerTenantSeries(t, ph, map[string]uint64{tenantID: 2})
+		// The client resumed at offset 0, so the event there was loaded again before start-up completed.
+		require.Equal(t, float64(2), testutil.ToFloat64(ph.seriesCreatedEventsReceived))
 		require.NoError(t, services.StopAndAwaitTerminated(ctx, ph))
 	})
 
@@ -844,10 +846,79 @@ func TestPartitionHandler(t *testing.T) {
 		require.Equal(t, float64(0), testutil.ToFloat64(ph.snapshotLoadFailedAtStartup))
 		requirePerTenantSeries(t, ph, map[string]uint64{tenantID: 2})
 		// The snapshot's last snapshot event offset is 2. The events from offset 2 on replace the lost ones, so the
-		// snapshot events among them must not be ignored.
+		// snapshot event among them is loaded before start-up completes.
 		require.Equal(t, int64(1), ph.ignoreSnapshotEventsUntil)
+		require.Equal(t, float64(1), testutil.ToFloat64(ph.snapshotEventsReceived))
 		require.NoError(t, services.StopAndAwaitTerminated(ctx, ph))
 	})
+
+	// The loaded snapshot's snapshot events are past the end of the events topic when Kafka lost them. The snapshot
+	// events that the topic holds from the snapshot's time on are then newer than the snapshot, and the ones published
+	// later reuse the lost offsets. kfake can't drop records from the end of a log, so the snapshot record is
+	// published again with higher offsets instead, as if it was taken when the topic was longer.
+	for name, tc := range map[string]struct {
+		eventsOffset, lastSnapshotEventOffset int64
+		expectedSnapshotEventsLoaded          float64
+	}{
+		// The topic ends at offset 2, before the events offset: the snapshot event at offset 2 is newer than the snapshot.
+		"topic ends before the snapshot's events offset": {eventsOffset: 10, lastSnapshotEventOffset: 12, expectedSnapshotEventsLoaded: 1},
+		// The topic ends at offset 2, after the events offset: the snapshot event at offset 2 is the snapshot's own.
+		"topic ends before the snapshot's last snapshot event": {eventsOffset: 1, lastSnapshotEventOffset: 5, expectedSnapshotEventsLoaded: 0},
+	} {
+		t.Run("snapshot events aren't ignored after Kafka lost the snapshot's own: "+name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			h := newPartitionHandlerTestHelper(t)
+			h.limiter[tenantID] = 10
+
+			// Publish two series created events, at offsets 0 and 1, and a snapshot. Its events offset is 1, and its
+			// snapshot event is at offset 2.
+			ph1 := h.newHandler(t)
+			require.NoError(t, services.StartAndAwaitRunning(ctx, ph1))
+			for _, series := range []uint64{1, 2} {
+				requireTrackSeries(t, ph1, tenantID, []uint64{series}, noRejected)
+				h.expectEvents(t, expectedSeriesCreatedEvent{tenantID, []uint64{series}})
+			}
+			require.Eventually(t, func() bool { return ph1.lastPublishedEventOffset.Load() == 1 }, 5*time.Second, 10*time.Millisecond, "the second event should be recorded as published")
+			require.NoError(t, ph1.publishSnapshot(ctx))
+			h.expectEvents(t, expectedSnapshotEvent{})
+			require.NoError(t, services.StopAndAwaitTerminated(ctx, ph1))
+
+			// Publish the snapshot record again with the offsets of the test case.
+			snapshotsReader, err := kgo.NewClient(kgo.SeedBrokers(h.cluster.ListenAddrs()...), kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
+				snapshotsMetadataTopic: {0: kgo.NewOffset().AtStart()},
+			}))
+			require.NoError(t, err)
+			defer snapshotsReader.Close()
+			fetches := snapshotsReader.PollFetches(ctx)
+			require.NoError(t, fetches.Err())
+			records := fetches.Records()
+			require.Len(t, records, 1)
+			var snapshot usagetrackerpb.SnapshotRecord
+			require.NoError(t, snapshot.Unmarshal(records[0].Value))
+			require.Equal(t, int64(1), snapshot.LastEventOffsetPublishedBeforeSnapshot)
+			require.Equal(t, int64(2), snapshot.LastSnapshotEventOffset)
+			snapshot.LastEventOffsetPublishedBeforeSnapshot = tc.eventsOffset
+			snapshot.LastSnapshotEventOffset = tc.lastSnapshotEventOffset
+			data, err := snapshot.Marshal()
+			require.NoError(t, err)
+			require.NoError(t, h.snapshotsKafkaWriter.ProduceSync(ctx, &kgo.Record{Topic: snapshotsMetadataTopic, Partition: 0, Headers: records[0].Headers, Value: data}).FirstErr())
+
+			// New partitionHandler with a long idle timeout, so waiting for the lost events would exceed the test timeout.
+			ph := h.newHandler(t, func(cfg *Config) { cfg.IdleTimeout = time.Hour })
+			require.NoError(t, services.StartAndAwaitRunning(ctx, ph))
+			require.Equal(t, float64(0), testutil.ToFloat64(ph.snapshotLoadFailedAtStartup))
+			requirePerTenantSeries(t, ph, map[string]uint64{tenantID: 2})
+			require.Equal(t, tc.expectedSnapshotEventsLoaded, testutil.ToFloat64(ph.snapshotEventsReceived))
+			// The topic ends at offset 2, so no snapshot event published from now on is ignored.
+			require.LessOrEqual(t, ph.ignoreSnapshotEventsUntil, int64(2))
+
+			require.NoError(t, services.StopAndAwaitTerminated(ctx, ph))
+		})
+	}
 
 	// The events topic ends at or before the snapshot's events offset when Kafka lost the events published after it,
 	// the snapshot events included. There are no events to load, but the events published after start-up must still be
@@ -930,7 +1001,7 @@ func TestPartitionHandler(t *testing.T) {
 			requirePerTenantSeries(t, ph, map[string]uint64{tenantID: 3})
 			// The snapshot's last snapshot event offset is 2, past the faked end. Snapshot events published from now on
 			// get lower offsets, so they must not be ignored.
-			require.Equal(t, fakeEndOffset-1, ph.ignoreSnapshotEventsUntil)
+			require.LessOrEqual(t, ph.ignoreSnapshotEventsUntil, fakeEndOffset-1)
 
 			require.NoError(t, services.StopAndAwaitTerminated(ctx, ph2))
 			require.NoError(t, services.StopAndAwaitTerminated(ctx, ph))
