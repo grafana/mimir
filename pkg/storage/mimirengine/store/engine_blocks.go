@@ -142,7 +142,12 @@ func (e *Engine) recordBlock(minTime, maxTime, dataEnd int64, kind byte, hashes 
 		return false
 	}
 	slices.Sort(hashes)
-	block := emulatedBlock{minTime: minTime, maxTime: maxTime, dataEnd: min(dataEnd, maxTime), outOfOrder: kind == blockOutOfOrder, idleEvicted: kind == blockIdleEvicted, selected: kind == blockSelected, series: slices.Compact(hashes), createdMs: nowMs()}
+	hashes = slices.Compact(hashes)
+	// A block's hashes stay for the retention period, so not with the room appending them grew, nor the repeats' room.
+	if cap(hashes) > len(hashes)+len(hashes)/64 {
+		hashes = slices.Clone(hashes)
+	}
+	block := emulatedBlock{minTime: minTime, maxTime: maxTime, dataEnd: min(dataEnd, maxTime), outOfOrder: kind == blockOutOfOrder, idleEvicted: kind == blockIdleEvicted, selected: kind == blockSelected, series: hashes, createdMs: nowMs()}
 	home, t := e.home()
 	home.Lock()
 	defer home.Unlock()
@@ -564,9 +569,10 @@ func inOrderCuts(blocks []emulatedBlock, meta ChunkMeta) []int64 {
 	return slices.Compact(cuts)
 }
 
-// mergeSortedHashes is the union of two sorted lists of hashes, sorted.
+// mergeSortedHashes is the union of two sorted lists of hashes, sorted, sized exactly: the block it is merged for keeps
+// it, and a series leaving it again, as one that comes back and goes idle does, is in both.
 func mergeSortedHashes(a, b []uint64) []uint64 {
-	out := make([]uint64, 0, len(a)+len(b))
+	out := make([]uint64, 0, len(a)+len(b)-countCommonHashes(a, b))
 	for len(a) > 0 && len(b) > 0 {
 		switch {
 		case a[0] < b[0]:
@@ -579,4 +585,33 @@ func mergeSortedHashes(a, b []uint64) []uint64 {
 	}
 	out = append(out, a...)
 	return append(out, b...)
+}
+
+// countCommonHashes is how many hashes two sorted lists of hashes have in common.
+func countCommonHashes(a, b []uint64) int {
+	common := 0
+	// A block of a range idle series keep leaving is merged with the few that left since, each compaction.
+	if len(a) < len(b) {
+		a, b = b, a
+	}
+	if len(b)*16 < len(a) {
+		for _, hash := range b {
+			if containsHash(a, hash) {
+				common++
+			}
+		}
+		return common
+	}
+	for len(a) > 0 && len(b) > 0 {
+		switch {
+		case a[0] < b[0]:
+			a = a[1:]
+		case a[0] > b[0]:
+			b = b[1:]
+		default:
+			common++
+			a, b = a[1:], b[1:]
+		}
+	}
+	return common
 }

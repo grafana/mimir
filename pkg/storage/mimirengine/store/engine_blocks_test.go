@@ -47,6 +47,38 @@ func TestContainsHashAgreesWithABinarySearch(t *testing.T) {
 	}
 }
 
+// A merged block's hashes are kept for hours: the union, with no room for the hashes both lists have.
+func TestMergeSortedHashesIsTheUnionSizedExactly(t *testing.T) {
+	random := rand.New(rand.NewPCG(5, 6))
+	for _, sizes := range [][2]int{{0, 0}, {0, 5}, {5, 0}, {1000, 3}, {3, 1000}, {1000, 1000}, {50_000, 100}} {
+		for _, shared := range []float64{0, 0.5, 1} {
+			a := make([]uint64, sizes[0])
+			for i := range a {
+				a[i] = random.Uint64()
+			}
+			b := make([]uint64, sizes[1])
+			for i := range b {
+				if len(a) > 0 && random.Float64() < shared {
+					b[i] = a[random.IntN(len(a))]
+				} else {
+					b[i] = random.Uint64()
+				}
+			}
+			slices.Sort(a)
+			slices.Sort(b)
+			b = slices.Compact(b)
+			want := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(a), b...))))
+			merged := mergeSortedHashes(a, b)
+			if len(want) == 0 {
+				require.Empty(t, merged)
+				continue
+			}
+			require.Equal(t, want, merged, "sizes=%v shared=%v", sizes, shared)
+			require.Equal(t, len(merged), cap(merged), "sizes=%v shared=%v", sizes, shared)
+		}
+	}
+}
+
 // BenchmarkContainsHash is a lookup in the hashes of a synthetic block, against a binary search.
 func BenchmarkContainsHash(b *testing.B) {
 	random := rand.New(rand.NewPCG(3, 4))
