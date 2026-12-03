@@ -136,6 +136,14 @@ func TestIngester_Startup_PartitionRingActiveBlocksOnInstanceRingActive(t *testi
 	t.Cleanup(func() {
 		err := services.StopAndAwaitTerminated(ctx, i1)
 		require.ErrorContains(t, err, "failed to wait for instance to be active in ring")
+
+		// Aborting the start makes i1's lifecycler fail while it waits to join the ring, and nothing reads
+		// the failure watcher once starting() has failed, so its listener would block forever on the send.
+		go func() {
+			for range i1.subservicesWatcher.Chan() {
+			}
+		}()
+		i1.subservicesWatcher.Close()
 	})
 
 	awaitJoinCtx, awaitJoinCancel := context.WithTimeout(context.Background(), 1*time.Second)
