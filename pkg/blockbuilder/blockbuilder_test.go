@@ -105,6 +105,10 @@ func TestBlockBuilder(t *testing.T) {
 						// Lower FetchMaxWait so concurrent fetchers don't block on speculative reads
 						// past the job's end offset in tests where no further records arrive.
 						cfg.Kafka.FetchMaxWait = 500 * time.Millisecond
+						// Writing a block preallocates a 512MiB chunk segment file, and these subtests run in
+						// parallel. Compacting one tenant at a time keeps the transient disk usage within what
+						// small test machines have; otherwise the job fails with ENOSPC and never completes.
+						cfg.BlocksStorage.TSDB.ShipConcurrency = 1
 
 						expectedSamples := make(map[string][]mimirpb.Sample, 0)
 						var offset int64
