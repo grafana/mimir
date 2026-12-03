@@ -799,6 +799,56 @@ func TestPartitionHandler(t *testing.T) {
 		require.NoError(t, services.StopAndAwaitTerminated(ctx, ph))
 	})
 
+	t.Run("snapshot events aren't ignored after Kafka lost events while loading them", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		h := newPartitionHandlerTestHelper(t)
+		h.limiter[tenantID] = 10
+
+		// Publish two series created events, at offsets 0 and 1, and a snapshot. Its events offset is 1, and its
+		// snapshot event is at offset 2.
+		ph1 := h.newHandler(t)
+		require.NoError(t, services.StartAndAwaitRunning(ctx, ph1))
+		for _, series := range []uint64{1, 2} {
+			requireTrackSeries(t, ph1, tenantID, []uint64{series}, noRejected)
+			h.expectEvents(t, expectedSeriesCreatedEvent{tenantID, []uint64{series}})
+		}
+		require.Eventually(t, func() bool { return ph1.lastPublishedEventOffset.Load() == 1 }, 5*time.Second, 10*time.Millisecond, "the second event should be recorded as published")
+		require.NoError(t, ph1.publishSnapshot(ctx))
+		h.expectEvents(t, expectedSnapshotEvent{})
+		require.NoError(t, services.StopAndAwaitTerminated(ctx, ph1))
+		// Stop the helper's reader, so only the new partition handler fetches the events topic.
+		h.eventsKafkaReader.PauseFetchPartitions(map[string][]int32{eventsTopic: {0}})
+
+		// The first end offset lookup says the log ends at offset 6, as it did before Kafka lost records.
+		var listedEndOffset atomic.Bool
+		h.cluster.ControlKey(kmsg.ListOffsets.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
+			listReq := req.(*kmsg.ListOffsetsRequest)
+			if len(listReq.Topics) != 1 || listReq.Topics[0].Topic != eventsTopic || listReq.Topics[0].Partitions[0].Timestamp != -1 {
+				return nil, nil, false
+			}
+			listedEndOffset.Store(true)
+			return listOffsetsResponse(listReq, 6), nil, true
+		})
+		// After reading offset 2, Kafka reports that the log now ends at offset 2, so the client resumes at offset 2.
+		dataLoss := h.injectDataLoss(eventsTopic, 3, 2, nil)
+
+		// New partitionHandler with a long idle timeout, so waiting for the lost events would exceed the test timeout.
+		ph := h.newHandler(t, func(cfg *Config) { cfg.IdleTimeout = time.Hour })
+		require.NoError(t, services.StartAndAwaitRunning(ctx, ph))
+		require.True(t, listedEndOffset.Load(), "the first end offset lookup should have been answered")
+		dataLoss.requireInjected(t)
+		require.Equal(t, float64(0), testutil.ToFloat64(ph.snapshotLoadFailedAtStartup))
+		requirePerTenantSeries(t, ph, map[string]uint64{tenantID: 2})
+		// The snapshot's last snapshot event offset is 2. The events from offset 2 on replace the lost ones, so the
+		// snapshot events among them must not be ignored.
+		require.Equal(t, int64(1), ph.ignoreSnapshotEventsUntil)
+		require.NoError(t, services.StopAndAwaitTerminated(ctx, ph))
+	})
+
 	// The events topic ends at or before the snapshot's events offset when Kafka lost the events published after it,
 	// the snapshot events included. There are no events to load, but the events published after start-up must still be
 	// consumed. The end offset is faked because kfake can't drop records from the end of a log.

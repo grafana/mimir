@@ -605,6 +605,8 @@ func (p *partitionHandler) loadEvents(ctx context.Context, eventsOffset int64) e
 			// read, and waiting for them would last until the timeout. If it's behind, the records from ResetTo are read
 			// again here, where this instance's own events are processed, instead of in consumeEvents, which skips them.
 			lastEventOffset = dataLoss.ResetTo - 1
+			// The events from ResetTo on replace the lost ones, so don't ignore the snapshot events among them.
+			p.ignoreSnapshotEventsUntil = min(p.ignoreSnapshotEventsUntil, dataLoss.ResetTo-1)
 		}
 		// The 1 s poll timed out: poll again. Any other fetch error fails start-up.
 		if err != nil {
