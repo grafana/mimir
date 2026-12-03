@@ -117,7 +117,7 @@ func TestIngester_SeriesCounts_OutOfOrderHeadCompactionDuringTheWalk(t *testing.
 	compactOutOfOrder := func(t *testing.T, i *Ingester) {
 		db := i.getTSDB(userID)
 		blocks := len(db.Blocks())
-		require.NoError(t, db.db.CompactOOOHead(context.Background()))
+		require.NoError(t, db.prometheusDB().CompactOOOHead(context.Background()))
 		require.Len(t, db.Blocks(), blocks+1)
 	}
 	// In the first 20m, a has an in-order and an out-of-order sample and b
