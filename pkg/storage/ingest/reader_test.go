@@ -3219,6 +3219,30 @@ func TestPartitionCommitter(t *testing.T) {
 			assert.Equal(t, expectedRequestsCount, commitRequestsCount.Load())
 		})
 	})
+
+	t.Run("should commit an offset enqueued before the committer loop has started", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			commits := atomic.NewInt64(0)
+			mockAdmin := &mockAdminClient{onCommit: func() { commits.Inc() }}
+
+			cfg := createTestKafkaConfig("localhost:0", topicName)
+			offsetFile := newOffsetFile(filepath.Join(t.TempDir(), "offset.json"), partitionID, log.NewNopLogger())
+			committer := newPartitionCommitter(cfg, mockAdmin, partitionID, consumerGroup, &NoOpPreCommitNotifier{}, offsetFile, log.NewNopLogger(), prometheus.NewPedanticRegistry())
+
+			// Enqueue the offset before the service's running function is called, which is what
+			// can happen when the caller enqueues right after StartAndAwaitRunning() returns.
+			committer.enqueueOffset(123)
+
+			require.NoError(t, services.StartAndAwaitRunning(t.Context(), committer))
+			t.Cleanup(func() {
+				require.NoError(t, services.StopAndAwaitTerminated(context.Background(), committer))
+			})
+
+			time.Sleep(cfg.ConsumerGroupOffsetCommitInterval + time.Millisecond)
+			synctest.Wait()
+			assert.Equal(t, int64(1), commits.Load())
+		})
+	})
 }
 
 func TestPartitionCommitter_commit(t *testing.T) {

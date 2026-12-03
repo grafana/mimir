@@ -1220,7 +1220,10 @@ func (r *partitionCommitter) run(ctx context.Context) error {
 	commitTicker := time.NewTicker(r.kafkaCfg.ConsumerGroupOffsetCommitInterval)
 	defer commitTicker.Stop()
 
-	previousOffset := r.toCommit.Load()
+	// Start from -1 (the initial value of toCommit, meaning "nothing to commit") instead of
+	// reading toCommit here: an offset may have been enqueued after the service switched
+	// to Running but before this goroutine started, and it must still be committed.
+	previousOffset := int64(-1)
 	for {
 		select {
 		case <-ctx.Done():
