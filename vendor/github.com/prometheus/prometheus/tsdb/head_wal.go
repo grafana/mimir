@@ -1431,6 +1431,10 @@ const (
 	// than those of every series in the snapshot. A version that doesn't know this record type fails
 	// to load the snapshot, and replays the WAL instead.
 	chunkSnapshotRecordTypeLastSeriesID uint8 = 4
+	// chunkSnapshotRecordTypeWALExpiries holds the head's WAL expiries: how long WAL checkpoints must
+	// keep the series records of deleted series and of duplicate records, which can be in WAL segments
+	// before the snapshot, which a restart from it doesn't replay.
+	chunkSnapshotRecordTypeWALExpiries uint8 = 5
 )
 
 type chunkSnapshotRecord struct {
@@ -1643,6 +1647,17 @@ func (h *Head) ChunkSnapshot() (*ChunkSnapshotStats, error) {
 	lastSeriesIDRec.PutByte(chunkSnapshotRecordTypeLastSeriesID)
 	lastSeriesIDRec.PutUvarint64(h.lastSeriesID.Load())
 	recs = append(recs, lastSeriesIDRec.Get())
+
+	walExpiriesRec := encoding.Encbuf{}
+	walExpiriesRec.PutByte(chunkSnapshotRecordTypeWALExpiries)
+	h.walExpiriesMtx.Lock()
+	walExpiriesRec.PutUvarint(len(h.walExpiries))
+	for ref, keepUntil := range h.walExpiries {
+		walExpiriesRec.PutUvarint64(uint64(ref))
+		walExpiriesRec.PutVarint64(keepUntil)
+	}
+	h.walExpiriesMtx.Unlock()
+	recs = append(recs, walExpiriesRec.Get())
 
 	// Add all series to the snapshot.
 	stripeSize := h.series.size
@@ -1990,6 +2005,20 @@ Outer:
 				if current >= lastSeriesID || h.lastSeriesID.CompareAndSwap(current, lastSeriesID) {
 					break
 				}
+			}
+
+		case chunkSnapshotRecordTypeWALExpiries:
+			decbuf := encoding.Decbuf{B: rec[1:]}
+			for n := decbuf.Uvarint(); n > 0 && decbuf.Err() == nil; n-- {
+				ref := chunks.HeadSeriesRef(decbuf.Uvarint64())
+				keepUntil := decbuf.Varint64()
+				if decbuf.Err() == nil {
+					h.updateWALExpiry(ref, keepUntil)
+				}
+			}
+			if err := decbuf.Err(); err != nil {
+				loopErr = fmt.Errorf("decode WAL expiries: %w", err)
+				break Outer
 			}
 
 		case chunkSnapshotRecordTypeSeries:
