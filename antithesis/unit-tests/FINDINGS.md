@@ -358,3 +358,12 @@ Compute budget for this task: 300 compute hours.
     `HeadCompactionIntervalWhileStarting` while starting, which rejected its writes in runs over
     30 s; disabled too. In production the ingester leaks one goroutine when a subservice fails
     after it stopped reading the watcher, only when it's already terminal; negligible.
+
+31. **api: test helper picked a port, released it and bound it again later** (fixed).
+    `TestNewRouteMaxBodySize/form-encoded_body_within_limit:_handler_runs`, 6 failures in shuffled
+    package runs of `871f3a2a…-67-43`: `server.New` failed with `bind: address already in use`
+    before any request. `getHostnameAndRandomPort` listened on port 0, closed it and returned the
+    port, so it could be reused before `server.New` bound it (including by the helper's own second
+    pick). Proven by making both picks return the same port. Test servers now bind port 0 and read
+    the address back. Not fixed: `pkg/mimir/mimir_test.go` has the same helper; dskit's `server.New`
+    doesn't close its HTTP listener when the gRPC bind fails.
