@@ -469,8 +469,9 @@ func (e *Engine) AppendRW2(record *RW2Record, minTimestampMs, maxTimestampMs, in
 	return leftover, ingested, err
 }
 
-// prepare avoids expanding symbol references into pairs that the known-series path never reads.
-func (s *rw2Source) prepare(index int, keys, hashBytes []byte) ([]byte, []byte, string, uint64, bool) {
+// prepare hashes the series' labels without encoding them, which sameLabels compares the entries of its hash with
+// through matches: encoding them looked each value up among the interned values, which most of ingesting was.
+func (s *rw2Source) prepare(index int, hashBytes []byte) ([]byte, string, uint64, bool) {
 	series := &s.series[index]
 	refs := s.refs[series.refsAt:series.refsTo]
 	var metric string
@@ -486,15 +487,62 @@ func (s *rw2Source) prepare(index int, keys, hashBytes []byte) ([]byte, []byte, 
 			s.nameIDs[refs[at]] = id
 		}
 		if id == absentName {
-			return keys, hashBytes, "", 0, false
+			return hashBytes, "", 0, false
 		}
 		if name == metricNameLabel {
 			metric = value
 		}
 		hashBytes = labels.AppendHashPair(hashBytes, name, value)
-		keys = s.appendKey(keys, refs[at+1], id-1, value)
 	}
-	return keys, hashBytes, metric, xxhash.Sum64(hashBytes), true
+	return hashBytes, metric, xxhash.Sum64(hashBytes), true
+}
+
+// matches reports whether l are the labels of the series at index, which prepare found the names of. Raw values
+// compare as bytes, and an interned one by reading it: a symbol found to be one is remembered for the record's other
+// series.
+func (s *rw2Source) matches(index int, l labels.Labels) bool {
+	series := &s.series[index]
+	refs := s.refs[series.refsAt:series.refsTo]
+	rest := string(l)
+	for at := 0; at+1 < len(refs); at += 2 {
+		if len(rest) == 0 {
+			return false
+		}
+		var name uint32
+		var tag uint64
+		name, tag, rest = labels.NextEncoded(rest)
+		if name+1 != s.nameIDs[refs[at]] {
+			return false
+		}
+		value, _ := s.symbol(refs[at+1])
+		if tag&1 == 0 {
+			size := tag >> 1
+			if size != uint64(len(value)) || rest[:size] != value {
+				return false
+			}
+			rest = rest[size:]
+			continue
+		}
+		if !s.isShared(refs[at+1], name, tag, value) {
+			return false
+		}
+	}
+	return len(rest) == 0
+}
+
+// isShared reports whether value, of symbol, is the interned value of name that tag has.
+func (s *rw2Source) isShared(symbol, name uint32, tag uint64, value string) bool {
+	if int(symbol) >= len(s.valueTags) || tag > math.MaxUint32 {
+		return labels.IsSharedValue(name, tag>>1, value)
+	}
+	if cached := s.valueTags[symbol]; uint32(cached>>32) == name+1 {
+		return uint64(uint32(cached)) == tag
+	}
+	if !labels.IsSharedValue(name, tag>>1, value) {
+		return false
+	}
+	s.valueTags[symbol] = uint64(name+1)<<32 | tag
+	return true
 }
 
 func (s *rw2Source) appendKey(dst []byte, symbol, name uint32, value string) []byte {

@@ -100,6 +100,23 @@ func internValue[V ~string | ~[]byte](name uint32, value V) (uint32, bool) {
 }
 func sharedValue(name uint32, id uint64) string { return valueTables.Load().tables[name].values[id] }
 
+// IsSharedValue reports whether value is the interned value id of name: comparing a series' labels with encoded ones
+// then reads the one interned value, where KnownValueTag looks the value up in the name's table.
+func IsSharedValue(name uint32, id uint64, value string) bool {
+	return sharedValue(name, id) == value
+}
+
+// NextEncoded splits the encoded label at the start of rest: its name id, its value's tag, whose low bit tells an
+// interned value's id from a raw value's size, and what follows the tag, which a raw value starts.
+func NextEncoded(rest string) (name uint32, tag uint64, after string) {
+	if len(rest) >= 2 && rest[0] < 0x80 && rest[1] < 0x80 {
+		return uint32(rest[0]), uint64(rest[1]), rest[2:]
+	}
+	name = uint32(takeVarintString(&rest))
+	tag = takeVarintString(&rest)
+	return name, tag, rest
+}
+
 // AppendPairBytes encodes a label without retaining its input, so callers may
 // pass bytes from a mapped block.
 func AppendPairBytes(dst []byte, name string, value []byte) []byte {
