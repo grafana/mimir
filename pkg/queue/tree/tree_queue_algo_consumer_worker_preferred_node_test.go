@@ -79,6 +79,13 @@ func TestConsumerWorkerPreferredNodeAlgo_WalkStartsAfterPreferredNode(t *testing
 		path, _ := tree.Dequeue(&DequeueArgs{WorkerID: tc.workerID})
 		require.Equal(t, tc.expectedPath, path, "dequeue %d", i)
 	}
+
+	// Worker 7 has the preferred node of worker 3, and the same walk: ingester first.
+	require.NoError(t, tree.EnqueueBackByPath(QueuePath{ingesterNode}, "ing-3"))
+	require.NoError(t, tree.EnqueueBackByPath(QueuePath{storeGatewayNode}, "sg-3"))
+	path, obj := tree.Dequeue(&DequeueArgs{WorkerID: 7})
+	require.Equal(t, QueuePath{ingesterNode}, path)
+	require.Equal(t, "ing-3", obj)
 }
 
 // skipNodeAlgo is a RoundRobinState that dequeues nothing from the children of one node.
