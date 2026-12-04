@@ -107,6 +107,14 @@ func (f *alertmanagerClientsPool) GetClientFor(addr string) (Client, error) {
 	return c.(Client), nil
 }
 
+// Close removes all clients from the pool and closes their connections.
+func (f *alertmanagerClientsPool) Close() error {
+	for _, addr := range f.pool.RegisteredAddresses() {
+		f.pool.RemoveClientFor(addr)
+	}
+	return nil
+}
+
 // dialAlertmanagerClient establishes a GRPC connection to an alertmanager that is aware of the the health of the server
 // and collects observations of request durations.
 func dialAlertmanagerClient(cfg grpcclient.Config, inst ring.InstanceDesc, requestDuration *prometheus.HistogramVec, invalidClusterValidation *prometheus.CounterVec, logger log.Logger) (*alertmanagerClient, error) {

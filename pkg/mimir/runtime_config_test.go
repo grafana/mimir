@@ -301,6 +301,7 @@ overrides:
 	cfg.LimitsConfig.ActiveSeriesBaseCustomTrackersConfig = defaultTrackers
 
 	require.NoError(t, cfg.RuntimeConfig.LoadPath.Set(runtimeConfigFile))
+	t.Cleanup(func() { validation.SetDefaultLimitsForYAMLUnmarshalling(getDefaultLimits()) })
 	validation.SetDefaultLimitsForYAMLUnmarshalling(cfg.LimitsConfig)
 
 	manager, err := NewRuntimeManager(&cfg, "test", nil, log.NewNopLogger())

@@ -716,6 +716,10 @@ func TestDistributor_PushIngestionRateLimiter(t *testing.T) {
 
 	for testName, testData := range tests {
 		t.Run(testName, func(t *testing.T) {
+			// The rate limiter refills tokens with the time elapsed between pushes.
+			mtime.NowForce(time.Now())
+			t.Cleanup(mtime.NowReset)
+
 			limits := prepareDefaultLimits()
 			limits.IngestionRate = testData.ingestionRate
 			limits.IngestionBurstSize = testData.ingestionBurstSize
@@ -898,6 +902,9 @@ func TestDistributor_PushInstanceLimits(t *testing.T) {
 					config.DefaultLimits.MaxIngestionRate = testData.ingestionRateLimit
 					config.DefaultLimits.MaxInflightPushRequests = testData.inflightLimit
 					config.DefaultLimits.MaxInflightPushRequestsBytes = testData.inflightBytesLimit
+					// The test ticks the ingestion rate itself and expects exact rates, so a tick
+					// from the running distributor between its pushes would break them.
+					config.ingestionRateTickPeriod = time.Hour
 				},
 			})
 

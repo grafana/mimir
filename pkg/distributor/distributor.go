@@ -345,6 +345,10 @@ type Config struct {
 	UsageTrackerClient  usagetrackerclient.Config `yaml:"usage_tracker_client" doc:"hidden"`
 
 	ReactiveLimiter reactivelimiter.Config `yaml:"reactive_limiter"`
+
+	// How often the running distributor updates its instance ingestion rate; 0 means every
+	// instanceIngestionRateTickInterval. Overridden by tests that update the rate themselves.
+	ingestionRateTickPeriod time.Duration `yaml:"-"`
 }
 
 // PushWrapper wraps around a push. It is similar to middleware.Interface.
@@ -978,7 +982,11 @@ func (d *Distributor) starting(ctx context.Context) error {
 }
 
 func (d *Distributor) running(ctx context.Context) error {
-	ingestionRateTicker := time.NewTicker(instanceIngestionRateTickInterval)
+	tickPeriod := instanceIngestionRateTickInterval
+	if d.cfg.ingestionRateTickPeriod > 0 {
+		tickPeriod = d.cfg.ingestionRateTickPeriod
+	}
+	ingestionRateTicker := time.NewTicker(tickPeriod)
 	defer ingestionRateTicker.Stop()
 
 	for {

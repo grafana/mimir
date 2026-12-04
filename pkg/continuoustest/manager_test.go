@@ -15,8 +15,9 @@ import (
 )
 
 type dummyTest struct {
-	runs int
-	err  error
+	runs  int
+	err   error
+	onRun func(runs int)
 }
 
 // Name implements Test.
@@ -32,6 +33,9 @@ func (d *dummyTest) Init(_ context.Context, _ time.Time) error {
 // Run implements Test.
 func (d *dummyTest) Run(_ context.Context, _ time.Time) error {
 	d.runs++
+	if d.onRun != nil {
+		d.onRun(d.runs)
+	}
 	return d.err
 }
 
@@ -43,16 +47,19 @@ func TestManager_PeriodicRun(t *testing.T) {
 
 	manager := NewManager(cfg, logger)
 
-	dummyTest := &dummyTest{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dummyTest := &dummyTest{onRun: func(runs int) {
+		if runs == 5 {
+			cancel()
+		}
+	}}
 	manager.AddTest(dummyTest)
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*50)
-	defer cancel()
 	err := manager.Run(ctx)
 
 	require.NoError(t, err)
-	// Theoretically the test will run 6 times, but small timing differences may
-	// cause it to run only 5 times.
 	require.GreaterOrEqual(t, dummyTest.runs, 5)
 }
 

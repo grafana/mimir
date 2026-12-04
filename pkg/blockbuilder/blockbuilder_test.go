@@ -105,6 +105,10 @@ func TestBlockBuilder(t *testing.T) {
 						// Lower FetchMaxWait so concurrent fetchers don't block on speculative reads
 						// past the job's end offset in tests where no further records arrive.
 						cfg.Kafka.FetchMaxWait = 500 * time.Millisecond
+						// Writing a block preallocates a 512MiB chunk segment file, and these subtests run in
+						// parallel. Compacting one tenant at a time keeps the transient disk usage within what
+						// small test machines have; otherwise the job fails with ENOSPC and never completes.
+						cfg.BlocksStorage.TSDB.ShipConcurrency = 1
 
 						expectedSamples := make(map[string][]mimirpb.Sample, 0)
 						var offset int64
@@ -304,6 +308,20 @@ func TestConsumeJob_FailsWhenAClusterFetchFails(t *testing.T) {
 	}
 	err := bb.consumeJob(ctx, schedulerpb.JobKey{Id: "fetch-fail", Epoch: 1}, spec)
 	require.ErrorContains(t, err, "kafka cluster 1")
+}
+
+func TestConsumePartitionSection_FailsWhenTheContextIsCancelledBeforeCreatingFetchers(t *testing.T) {
+	_, kafkaAddr := testkafka.CreateClusterWithoutCustomConsumerGroupsSupport(t, numPartitions, testTopic)
+	bb, _, _ := newMultiClusterBlockBuilder(t, 8, kafkaAddr)
+
+	// On the merge path, another cluster's failure cancels the context before this cluster's
+	// fetchers are created.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	consumer := recordChannelConsumer{records: make(chan *kgo.Record, 1)}
+	err := bb.consumePartitionSection(ctx, test.NewTestingLogger(t), bb.clusters[0], consumer, nil, testTopic, 0, 0, 1)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 // newMultiClusterBlockBuilder builds a compartments-enabled block-builder wired to consume one

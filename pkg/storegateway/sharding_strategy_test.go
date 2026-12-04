@@ -8,6 +8,7 @@ package storegateway
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
 	"testing"
 	"time"
@@ -635,6 +636,8 @@ func runRF3toRF4MigrationTest(t *testing.T, shardSize, shardSizePerZone, instanc
 	flagext.DefaultValues(&gatewayCfg)
 	ringCfg := gatewayCfg.ShardingRing.ToRingConfig()
 	ringCfg.ZoneAwarenessEnabled = true
+	// Instances are never heartbeated, so they must stay healthy however long the test takes.
+	ringCfg.HeartbeatTimeout = math.MaxInt64
 	require.Equal(t, 3, ringCfg.ReplicationFactor, "pre-condition check: the initial replication factor must be 3")
 
 	r, err := ring.NewWithStoreClientAndStrategy(ringCfg, RingNameForServer, RingKey, store, ring.NewIgnoreUnhealthyInstancesReplicationStrategy(), nil, log.NewNopLogger())
@@ -836,6 +839,8 @@ func runRF4toRF3MigrationTest(t *testing.T, shardSize, shardSizePerZone, instanc
 	flagext.DefaultValues(&gatewayCfg)
 	ringCfg := gatewayCfg.ShardingRing.ToRingConfig()
 	ringCfg.ZoneAwarenessEnabled = true
+	// Instances are never heartbeated, so they must stay healthy however long the test takes.
+	ringCfg.HeartbeatTimeout = math.MaxInt64
 	ringCfg.ReplicationFactor = 4
 
 	r, err := ring.NewWithStoreClientAndStrategy(ringCfg, RingNameForServer, RingKey, store, ring.NewIgnoreUnhealthyInstancesReplicationStrategy(), nil, log.NewNopLogger())

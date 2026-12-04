@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -32,6 +33,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/rulefmt"
+	"github.com/prometheus/prometheus/promql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
@@ -1276,7 +1278,24 @@ func TestRuler_PrometheusRules_Evaluation(t *testing.T) {
 		},
 	}
 
-	r := prepareRuler(t, cfg, newMockRuleStore(storageRules), withRulerAddrAutomaticMapping(), withLimits(validation.MockDefaultOverrides()), withStart())
+	// The group's first evaluation is scheduled at a hash-based offset within the interval, so it can start
+	// at any moment after the ruler starts. Hold it in its first query until the unevaluated state has been checked.
+	evalStarted := make(chan struct{})
+	signalEvalStarted := sync.OnceFunc(func() { close(evalStarted) })
+	evalReleased := make(chan struct{})
+	releaseEval := sync.OnceFunc(func() { close(evalReleased) })
+	queryFunc := func(ctx context.Context, _ string, _ time.Time) (promql.Vector, error) {
+		signalEvalStarted()
+		select {
+		case <-evalReleased:
+			return nil, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	r := prepareRuler(t, cfg, newMockRuleStore(storageRules), withRulerAddrAutomaticMapping(), withLimits(validation.MockDefaultOverrides()), withManagerQueryFunc(queryFunc), withStart())
+	t.Cleanup(releaseEval)
 
 	// Rules will be synchronized asynchronously, so we wait until the expected number of rule groups has been synched.
 	test.Poll(t, 5*time.Second, 1, func() interface{} {
@@ -1287,6 +1306,8 @@ func TestRuler_PrometheusRules_Evaluation(t *testing.T) {
 		}
 		return len(rls.Groups)
 	})
+
+	<-evalStarted
 
 	a := NewAPI(r, r.store, mimirtest.NewTestingLogger(t))
 	req := requestFor(t, http.MethodGet, "https://localhost:8080/prometheus/api/v1/rules?type=alert", nil, userID)
@@ -1318,6 +1339,8 @@ func TestRuler_PrometheusRules_Evaluation(t *testing.T) {
 		require.Len(t, got.Data.Groups[0].Rules, 1)
 		require.Equal(t, got.Data.Groups[0].Rules[0].State, "unknown")
 	})
+
+	releaseEval()
 
 	// Wait for rule evaluations.
 	test.Poll(t, 5*time.Second, 1, func() interface{} {

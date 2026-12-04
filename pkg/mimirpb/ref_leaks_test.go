@@ -6,18 +6,18 @@ import (
 	"fmt"
 	"runtime/debug"
 	"testing"
+	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/mem"
 )
 
 func TestInstrumentRefLeaks(t *testing.T) {
 	if !refLeaksInstrumentationSupported {
 		t.Skip(errRefLeaksNotAvailable)
 	}
-
-	prev := debug.SetPanicOnFault(true)
-	defer debug.SetPanicOnFault(prev)
 
 	src := WriteRequest{Timeseries: []PreallocTimeseries{{TimeSeries: &TimeSeries{
 		Labels:  []UnsafeMutableLabel{{Name: "labelName", Value: "labelValue"}},
@@ -26,44 +26,60 @@ func TestInstrumentRefLeaks(t *testing.T) {
 	buf, err := src.Marshal()
 	require.NoError(t, err)
 
-	var leakingLabelName UnsafeMutableString
+	t.Run("a reference to a freed buffer faults", func(t *testing.T) {
+		prev := debug.SetPanicOnFault(true)
+		defer debug.SetPanicOnFault(prev)
 
-	var req WriteRequest
-	err = Unmarshal(buf, &req)
-	require.NoError(t, err)
+		// With a reuse period, freed pages stay mapped but inaccessible. Without one they're unmapped
+		// right away, and any other mapping, from any goroutine, can reuse them before the read below.
+		cfg := InstrumentRefLeaksConfig{Percentage: 100, BeforeReusePeriod: time.Hour}
+		cfg.maybeStartFreeingInstrumentedBuffers()
+		codec := CustomCodecConfig{InstrumentRefLeaksConfig: cfg}.codec(prometheus.NewRegistry())
 
-	codec, _ := globalCodec.(*codecV2)
-	require.Equal(t, 1.0, testutil.ToFloat64(codec.instrumentedBuffersTotalMetric))
-	require.NotZero(t, testutil.ToFloat64(codec.inflightInstrumentedBytesMetric))
+		var leakingLabelName UnsafeMutableString
 
-	// Label names are UnsafeMutableStrings pointing to buf. They shouldn't outlive
-	// the call to req.FreeBuffer.
-	leakingLabelName = req.Timeseries[0].Labels[0].Name
+		var req WriteRequest
+		require.NoError(t, codec.Unmarshal(mem.BufferSlice{mem.SliceBuffer(buf)}, &req))
 
-	req.FreeBuffer() // leakingLabelName becomes a leak here
+		// Label names are UnsafeMutableStrings pointing to buf. They shouldn't outlive
+		// the call to req.FreeBuffer.
+		leakingLabelName = req.Timeseries[0].Labels[0].Name
 
-	var recovered any
-	func() {
-		defer func() {
-			recovered = recover()
+		req.FreeBuffer() // leakingLabelName becomes a leak here
+
+		var recovered any
+		func() {
+			defer func() {
+				recovered = recover()
+			}()
+			t.Log(leakingLabelName) // Just forcing a read on leakingLabelName here
 		}()
-		t.Log(leakingLabelName) // Just forcing a read on leakingLabelName here
-	}()
-	require.Equal(t, fmt.Sprint(recovered), "runtime error: invalid memory address or nil pointer dereference")
+		require.Equal(t, fmt.Sprint(recovered), "runtime error: invalid memory address or nil pointer dereference")
+	})
 
-	require.Equal(t, 1.0, testutil.ToFloat64(codec.instrumentedBuffersTotalMetric))
-	require.Zero(t, testutil.ToFloat64(codec.inflightInstrumentedBytesMetric))
+	t.Run("instrumented buffers are measured", func(t *testing.T) {
+		codec := CustomCodecConfig{InstrumentRefLeaksConfig: InstrumentRefLeaksConfig{Percentage: 100}}.codec(prometheus.NewRegistry())
 
-	// Check that a leak-free buffer is measured as instrumented.
-	var req2 WriteRequest
-	err = Unmarshal(buf, &req2)
-	require.NoError(t, err)
+		var req WriteRequest
+		require.NoError(t, codec.Unmarshal(mem.BufferSlice{mem.SliceBuffer(buf)}, &req))
 
-	require.Equal(t, 2.0, testutil.ToFloat64(codec.instrumentedBuffersTotalMetric))
-	require.NotZero(t, testutil.ToFloat64(codec.inflightInstrumentedBytesMetric))
+		require.Equal(t, 1.0, testutil.ToFloat64(codec.instrumentedBuffersTotalMetric))
+		require.NotZero(t, testutil.ToFloat64(codec.inflightInstrumentedBytesMetric))
 
-	req2.FreeBuffer()
+		req.FreeBuffer()
 
-	require.Equal(t, 2.0, testutil.ToFloat64(codec.instrumentedBuffersTotalMetric))
-	require.Zero(t, testutil.ToFloat64(codec.inflightInstrumentedBytesMetric))
+		require.Equal(t, 1.0, testutil.ToFloat64(codec.instrumentedBuffersTotalMetric))
+		require.Zero(t, testutil.ToFloat64(codec.inflightInstrumentedBytesMetric))
+
+		var req2 WriteRequest
+		require.NoError(t, codec.Unmarshal(mem.BufferSlice{mem.SliceBuffer(buf)}, &req2))
+
+		require.Equal(t, 2.0, testutil.ToFloat64(codec.instrumentedBuffersTotalMetric))
+		require.NotZero(t, testutil.ToFloat64(codec.inflightInstrumentedBytesMetric))
+
+		req2.FreeBuffer()
+
+		require.Equal(t, 2.0, testutil.ToFloat64(codec.instrumentedBuffersTotalMetric))
+		require.Zero(t, testutil.ToFloat64(codec.inflightInstrumentedBytesMetric))
+	})
 }

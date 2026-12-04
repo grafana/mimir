@@ -204,7 +204,7 @@ func TestDistributor_Push_ShouldEnforceMaxSeriesLimits(t *testing.T) {
 			usageTracker.AssertNotCalled(t, unexpectedTrackMethod, mock.Anything, mock.Anything, mock.Anything)
 
 			// Ensure the expected series has been correctly written to partitions.
-			actualSeriesByPartition := readAllMetricNamesByPartitionFromKafka(t, kafkaCluster.ListenAddrs(), testConfig.ingestStoragePartitions, time.Second)
+			actualSeriesByPartition := readAllMetricNamesByPartitionFromKafka(t, kafkaCluster.ListenAddrs(), testConfig.ingestStoragePartitions)
 			if len(testData.expectedAcceptedSeries) == 0 {
 				require.Empty(t, actualSeriesByPartition)
 			} else {
@@ -374,8 +374,8 @@ func TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartmen
 				usageTracker.AssertNumberOfCalls(t, "TrackSeriesAsync", 0)
 			}
 
-			recordsA := readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), []string{compartmentTopics[compartmentA]}, numCompartments, time.Second)
-			recordsC := readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), []string{compartmentTopics[compartmentC]}, numCompartments, time.Second)
+			recordsA := readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), []string{compartmentTopics[compartmentA]}, numCompartments)
+			recordsC := readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), []string{compartmentTopics[compartmentC]}, numCompartments)
 			require.Equal(t, testData.expectedAcceptedMetricsA, metricNamesFromRecords(t, recordsA))
 			require.Equal(t, testData.expectedAcceptedMetricsC, metricNamesFromRecords(t, recordsC))
 		})

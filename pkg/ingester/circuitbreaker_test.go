@@ -569,7 +569,8 @@ func TestCircuitBreaker_FinishRequest(t *testing.T) {
 }
 
 func TestIngester_IngestStorage_PushToStorageAndReleaseRequest_CircuitBreaker(t *testing.T) {
-	pushTimeout := 100 * time.Millisecond
+	// Push requests are slowed down only via testRequestDelay, so the timeout must be far above any real push duration.
+	pushTimeout := time.Hour
 	tests := map[string]struct {
 		expectedErrorWhenCircuitBreakerClosed error
 		pushRequestDelay                      time.Duration
@@ -931,7 +932,8 @@ func TestIngester_FinishPushRequest(t *testing.T) {
 }
 
 func TestIngester_Push_CircuitBreaker_DeadlineExceeded(t *testing.T) {
-	pushTimeout := 1 * time.Second
+	// Push requests are slowed down only via testRequestDelay, so the timeout must be far above any real push duration.
+	pushTimeout := time.Hour
 	for initialDelayEnabled, initialDelayStatus := range map[bool]string{false: "disabled", true: "enabled"} {
 		t.Run(fmt.Sprintf("test slow push with initial delay %s", initialDelayStatus), func(t *testing.T) {
 			metricLabelAdapters := [][]mimirpb.LabelAdapter{{{Name: model.MetricNameLabel, Value: "test"}}}

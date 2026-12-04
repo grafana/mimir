@@ -25,7 +25,7 @@ import (
 	"github.com/twmb/franz-go/pkg/sasl"
 	awssasl "github.com/twmb/franz-go/pkg/sasl/aws"
 	"github.com/twmb/franz-go/pkg/sasl/oauth"
-	"go.opentelemetry.io/otel"
+	"github.com/twmb/franz-go/plugin/kotel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -514,22 +514,20 @@ func serveSecretFromSocket(t *testing.T, secret any) string {
 	return socketPath
 }
 
-// setupTestTracerProvider installs a global TracerProvider with a parent-based
-// sampler and a span recorder, restoring the previous provider on cleanup.
-// Tests using it must not run in parallel because the provider is global.
-func setupTestTracerProvider(t testing.TB) *tracetest.SpanRecorder {
+// newTestTracerProvider returns a TracerProvider with a parent-based sampler and
+// a span recorder. It must not be installed as the global provider: otel's default
+// global provider permanently delegates to the first provider ever set, so the
+// package-level tracer would keep creating sampled spans in later tests.
+func newTestTracerProvider(t testing.TB) (*tracetest.SpanRecorder, *sdktrace.TracerProvider) {
 	recorder := tracetest.NewSpanRecorder()
 	tp := sdktrace.NewTracerProvider(
 		sdktrace.WithSpanProcessor(recorder),
 		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.AlwaysSample())),
 	)
-	prev := otel.GetTracerProvider()
-	otel.SetTracerProvider(tp)
 	t.Cleanup(func() {
-		otel.SetTracerProvider(prev)
-		_ = tp.Shutdown(t.Context())
+		_ = tp.Shutdown(context.Background())
 	})
-	return recorder
+	return recorder, tp
 }
 
 // fetchRecordWithTraceparent returns a fetched record carrying a traceparent
@@ -551,8 +549,8 @@ func TestSampledOnlyTracer_FetchHooks(t *testing.T) {
 	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
 
 	t.Run("unsampled record: context carries the remote span context, no span is created", func(t *testing.T) {
-		recorder := setupTestTracerProvider(t)
-		tracer := newSampledOnlyTracer()
+		recorder, tp := newTestTracerProvider(t)
+		tracer := newSampledOnlyTracer(kotel.TracerProvider(tp))
 
 		rec := fetchRecordWithTraceparent(traceID, false)
 		tracer.OnFetchRecordBuffered(rec)
@@ -569,8 +567,8 @@ func TestSampledOnlyTracer_FetchHooks(t *testing.T) {
 	})
 
 	t.Run("sampled record: a receive span is created and ended", func(t *testing.T) {
-		recorder := setupTestTracerProvider(t)
-		tracer := newSampledOnlyTracer()
+		recorder, tp := newTestTracerProvider(t)
+		tracer := newSampledOnlyTracer(kotel.TracerProvider(tp))
 
 		rec := fetchRecordWithTraceparent(traceID, true)
 		tracer.OnFetchRecordBuffered(rec)
@@ -586,8 +584,8 @@ func TestSampledOnlyTracer_FetchHooks(t *testing.T) {
 	})
 
 	t.Run("record without trace headers: context is set, no span is created", func(t *testing.T) {
-		recorder := setupTestTracerProvider(t)
-		tracer := newSampledOnlyTracer()
+		recorder, tp := newTestTracerProvider(t)
+		tracer := newSampledOnlyTracer(kotel.TracerProvider(tp))
 
 		rec := &kgo.Record{Topic: "test-topic"}
 		tracer.OnFetchRecordBuffered(rec)
@@ -603,8 +601,8 @@ func TestSampledOnlyTracer_FetchHooks(t *testing.T) {
 
 func TestSampledOnlyTracer_ProduceHooks(t *testing.T) {
 	t.Run("unsampled context: no span is created", func(t *testing.T) {
-		recorder := setupTestTracerProvider(t)
-		tracer := newSampledOnlyTracer()
+		recorder, tp := newTestTracerProvider(t)
+		tracer := newSampledOnlyTracer(kotel.TracerProvider(tp))
 
 		rec := &kgo.Record{Topic: "test-topic", Context: trace.ContextWithSpanContext(t.Context(), trace.NewSpanContext(trace.SpanContextConfig{
 			TraceID:    trace.TraceID{1},
@@ -620,10 +618,10 @@ func TestSampledOnlyTracer_ProduceHooks(t *testing.T) {
 	})
 
 	t.Run("sampled context: a publish span is created and ended", func(t *testing.T) {
-		recorder := setupTestTracerProvider(t)
-		tracer := newSampledOnlyTracer()
+		recorder, tp := newTestTracerProvider(t)
+		tracer := newSampledOnlyTracer(kotel.TracerProvider(tp))
 
-		ctx, parent := otel.Tracer("test").Start(t.Context(), "request")
+		ctx, parent := tp.Tracer("test").Start(t.Context(), "request")
 		defer parent.End()
 
 		rec := &kgo.Record{Topic: "test-topic", Context: ctx}
@@ -641,10 +639,10 @@ func TestSampledOnlyTracer_ProduceHooks(t *testing.T) {
 // gated sampledOnlyTracer and the raw kotel tracer it wraps.
 func BenchmarkFetchRecordTracing(b *testing.B) {
 	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
-	setupTestTracerProvider(b)
+	_, tp := newTestTracerProvider(b)
 
 	b.Run("sampledOnlyTracer unsampled", func(b *testing.B) {
-		tracer := newSampledOnlyTracer()
+		tracer := newSampledOnlyTracer(kotel.TracerProvider(tp))
 		rec := fetchRecordWithTraceparent(traceID, false)
 		b.ReportAllocs()
 		for b.Loop() {
@@ -655,7 +653,7 @@ func BenchmarkFetchRecordTracing(b *testing.B) {
 	})
 
 	b.Run("kotel unsampled", func(b *testing.B) {
-		tracer := recordsTracer()
+		tracer := recordsTracer(kotel.TracerProvider(tp))
 		rec := fetchRecordWithTraceparent(traceID, false)
 		b.ReportAllocs()
 		for b.Loop() {

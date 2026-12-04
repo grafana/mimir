@@ -238,6 +238,7 @@ func TestMultiKVSetup(t *testing.T) {
 			// Set to 0 to find any free port.
 			cfg.Server.HTTPListenPort = 0
 			cfg.Server.GRPCListenPort = 0
+			cfg.MemberlistKV.TCPTransport.BindPort = 0
 			cfg.Target = []string{target}
 
 			// Must be set, otherwise MultiKV config provider will not be set.
@@ -249,6 +250,13 @@ func TestMultiKVSetup(t *testing.T) {
 			_, err = c.ModuleManager.InitModuleServices(cfg.Target...)
 			require.NoError(t, err)
 			defer c.Server.Stop()
+
+			// Ring clients created during init have already started the memberlist KV,
+			// which is only stopped when its init service stops.
+			require.NoError(t, services.StartAndAwaitRunning(context.Background(), c.MemberlistKV))
+			defer func() {
+				require.NoError(t, services.StopAndAwaitTerminated(context.Background(), c.MemberlistKV))
+			}()
 
 			checkFn(t, c.Cfg)
 		})
