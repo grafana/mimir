@@ -1258,6 +1258,14 @@ How to **investigate**:
   - `other`
     - Check both Mimir and cache logs to find more details
 
+### MimirCacheSetMultiErrors
+
+This alert fires if the Mimir cache client is experiencing a high error rate for items as part of a `setmulti` batch operation against a specific cache.
+
+How to **investigate**:
+
+- _See [`MimirCacheRequestErrors`](#MimirCacheRequestErrors)_
+
 ### MimirProvisioningTooManyWrites
 
 This alert fires if the average number of samples ingested / sec in ingesters is above our target.
