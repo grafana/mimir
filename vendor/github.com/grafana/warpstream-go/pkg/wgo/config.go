@@ -66,6 +66,9 @@ type Config struct {
 	// MetadataRefreshInterval is how often the AgentPool is refreshed in the
 	// background. Each refresh updates the partition assignment strategy and
 	// purges agent-stats entries for agents that have left the cluster.
+	//
+	// Also sets franz-go's MetadataMinAge and MetadataMaxAge. Must be between
+	// 10ms and 1h, inclusive. On-demand AgentPool refreshes use their own schedule.
 	MetadataRefreshInterval time.Duration
 
 	// OnDemandMetadataRefreshInterval is the shortest gap between the start of
@@ -180,8 +183,8 @@ func (c *Config) Validate() error {
 	if c.ClusterStatsTTL <= 0 {
 		return errors.New("cluster stats TTL must be positive")
 	}
-	if c.MetadataRefreshInterval <= 0 {
-		return errors.New("metadata refresh interval must be positive")
+	if c.MetadataRefreshInterval < 10*time.Millisecond || c.MetadataRefreshInterval > time.Hour {
+		return errors.New("metadata refresh interval must be between 10ms and 1h")
 	}
 	if c.OnDemandMetadataRefreshInterval <= 0 {
 		return errors.New("on-demand metadata refresh interval must be positive")
@@ -283,13 +286,18 @@ func WithProduceRequestTimeoutOverhead(d time.Duration) Opt {
 }
 
 // WithHealthCheckSlowMultiplier sets the factor over the cluster baseline
-// latency above which an agent is marked slow. Must be >= 1.
+// latency above which an agent is marked slow. Must be >= 1. Near 1, agents just
+// above the mean count as slow, so normal latency differences can trip
+// MaxSlowFraction and suppress proactive hedging; raise
+// WithHealthCheckMaxSlowFraction with it.
 func WithHealthCheckSlowMultiplier(v float64) Opt {
 	return opt{func(c *Config) { c.HealthCheck.SlowMultiplier = v }}
 }
 
-// WithHealthCheckMaxSlowFraction sets the fraction of slow agents at or above
-// which slow-based action is suppressed.
+// WithHealthCheckMaxSlowFraction sets the fraction of slow agents above which
+// slow-based action is suppressed. The effective threshold is max(v, 1/N) for
+// N agents with a measured latency, so in a small cluster one slow agent never
+// trips it.
 func WithHealthCheckMaxSlowFraction(v float64) Opt {
 	return opt{func(c *Config) { c.HealthCheck.MaxSlowFraction = v }}
 }
@@ -300,8 +308,10 @@ func WithHealthCheckFaultyThreshold(v float64) Opt {
 	return opt{func(c *Config) { c.HealthCheck.FaultyThreshold = v }}
 }
 
-// WithHealthCheckMaxFaultyFraction sets the fraction of faulty agents at or
-// above which faulty-based action is suppressed.
+// WithHealthCheckMaxFaultyFraction sets the fraction of faulty agents above
+// which faulty-based action is suppressed. The effective threshold is
+// max(v, 1/N) for N agents with a request in the window, so in a small cluster
+// one faulty agent never trips it.
 func WithHealthCheckMaxFaultyFraction(v float64) Opt {
 	return opt{func(c *Config) { c.HealthCheck.MaxFaultyFraction = v }}
 }
@@ -330,7 +340,8 @@ func WithClusterStatsTTL(d time.Duration) Opt {
 }
 
 // WithMetadataRefreshInterval sets how often the agent pool is refreshed in the
-// background.
+// background and sets franz-go's minimum and maximum metadata ages. Must be
+// between 10ms and 1h, inclusive.
 func WithMetadataRefreshInterval(d time.Duration) Opt {
 	return opt{func(c *Config) { c.MetadataRefreshInterval = d }}
 }

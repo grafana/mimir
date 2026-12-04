@@ -731,6 +731,7 @@ func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer) (*kg
 		kgo.WithLogger(logger),
 		kgo.DialTimeout(cfg.DialTimeout),
 		kgo.RequestTimeoutOverhead(cfg.WriteTimeout),
+		kgo.MetadataMinAge(cfg.MetadataRefreshInterval),
 		kgo.MetadataMaxAge(cfg.MetadataRefreshInterval),
 
 		// Disable franz-go's own buffered-records / buffered-bytes caps. The
