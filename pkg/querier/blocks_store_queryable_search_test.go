@@ -4,6 +4,7 @@ package querier
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -158,6 +159,7 @@ type searchStoreGatewayClientMock struct {
 	searchLabelValuesHeaderBlock <-chan struct{}
 	queriedBlockIDs              []ulid.ULID
 	lastSearchLabelNamesCtx      context.Context
+	lastSearchLabelNamesReq      *storepb.SearchLabelNamesRequest
 	lastSearchLabelValuesCtx     context.Context
 	lastSearchLabelValuesReq     *storepb.SearchLabelValuesRequest
 	calls                        callCounter
@@ -172,9 +174,10 @@ type callCounter struct {
 
 func (c *callCounter) inc() { c.n++ }
 
-func (m *searchStoreGatewayClientMock) SearchLabelNames(ctx context.Context, _ *storepb.SearchLabelNamesRequest, _ ...grpc.CallOption) (storegatewaypb.StoreGateway_SearchLabelNamesClient, error) {
+func (m *searchStoreGatewayClientMock) SearchLabelNames(ctx context.Context, req *storepb.SearchLabelNamesRequest, _ ...grpc.CallOption) (storegatewaypb.StoreGateway_SearchLabelNamesClient, error) {
 	m.calls.inc()
 	m.lastSearchLabelNamesCtx = ctx
+	m.lastSearchLabelNamesReq = req
 	if m.searchLabelNamesErr != nil {
 		return nil, m.searchLabelNamesErr
 	}
@@ -1130,10 +1133,10 @@ func TestBlocksStoreQuerier_SearchLabelNames_MalformedHeaderBlockHintHardFails(t
 	assert.Contains(t, rs.Err().Error(), "queried block IDs")
 }
 
-// TestBlocksStoreQuerier_SearchLabelValues_Cursor checks that the querier sends
-// the cursor of a search without terms, and fails the search when a
-// store-gateway does not apply it.
-func TestBlocksStoreQuerier_SearchLabelValues_Cursor(t *testing.T) {
+// TestBlocksStoreQuerier_SearchCursor checks that the querier sends the cursor
+// of a search without terms, and fails the search when a store-gateway does
+// not apply it.
+func TestBlocksStoreQuerier_SearchCursor(t *testing.T) {
 	const (
 		minT = int64(10)
 		maxT = int64(20)
@@ -1167,35 +1170,54 @@ func TestBlocksStoreQuerier_SearchLabelValues_Cursor(t *testing.T) {
 		},
 	}
 	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			store := &searchStoreGatewayClientMock{
-				storeGatewayClientMock:   storeGatewayClientMock{remoteAddr: "1.1.1.1"},
-				searchLabelValuesBatches: tc.batches,
-				queriedBlockIDs:          []ulid.ULID{block1},
-			}
-			stores := &blocksStoreSetMock{mockedResponses: []interface{}{
-				map[BlocksStoreClient][][]ulid.ULID{store: {{block1}}},
-			}}
-			finder := &blocksFinderMock{}
-			finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{{ID: block1}}, &bucketindex.Metadata{}, error(nil))
+		for _, labelNames := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/labelNames=%t", name, labelNames), func(t *testing.T) {
+				store := &searchStoreGatewayClientMock{
+					storeGatewayClientMock: storeGatewayClientMock{remoteAddr: "1.1.1.1"},
+					queriedBlockIDs:        []ulid.ULID{block1},
+				}
+				if labelNames {
+					store.searchLabelNamesBatches = tc.batches
+				} else {
+					store.searchLabelValuesBatches = tc.batches
+				}
+				stores := &blocksStoreSetMock{mockedResponses: []interface{}{
+					map[BlocksStoreClient][][]ulid.ULID{store: {{block1}}},
+				}}
+				finder := &blocksFinderMock{}
+				finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{{ID: block1}}, &bucketindex.Metadata{}, error(nil))
 
-			q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
-			rs := q.SearchLabelValues(user.InjectOrgID(t.Context(), "user-1"), "env", params, &storage.SearchHints{Limit: 10})
-			defer rs.Close()
-			var got []string
-			for rs.Next() {
-				got = append(got, rs.At().Value)
-			}
-			if tc.wantErr != nil {
-				require.ErrorIs(t, rs.Err(), tc.wantErr)
-			} else {
-				require.NoError(t, rs.Err())
-			}
-			assert.Equal(t, tc.want, got)
-			require.NotNil(t, store.lastSearchLabelValuesReq)
-			require.NotNil(t, store.lastSearchLabelValuesReq.Filter)
-			assert.Equal(t, "b", store.lastSearchLabelValuesReq.Filter.ResumeAfter)
-			assert.Empty(t, store.lastSearchLabelValuesReq.Filter.Terms)
-		})
+				q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
+				ctx := user.InjectOrgID(t.Context(), "user-1")
+				var rs storage.SearchResultSet
+				if labelNames {
+					rs = q.SearchLabelNames(ctx, params, &storage.SearchHints{Limit: 10})
+				} else {
+					rs = q.SearchLabelValues(ctx, "env", params, &storage.SearchHints{Limit: 10})
+				}
+				defer rs.Close()
+				var got []string
+				for rs.Next() {
+					got = append(got, rs.At().Value)
+				}
+				if tc.wantErr != nil {
+					require.ErrorIs(t, rs.Err(), tc.wantErr)
+				} else {
+					require.NoError(t, rs.Err())
+				}
+				assert.Equal(t, tc.want, got)
+				var filter *storepb.SearchFilter
+				if labelNames {
+					require.NotNil(t, store.lastSearchLabelNamesReq)
+					filter = store.lastSearchLabelNamesReq.Filter
+				} else {
+					require.NotNil(t, store.lastSearchLabelValuesReq)
+					filter = store.lastSearchLabelValuesReq.Filter
+				}
+				require.NotNil(t, filter)
+				assert.Equal(t, "b", filter.ResumeAfter)
+				assert.Empty(t, filter.Terms)
+			})
+		}
 	}
 }

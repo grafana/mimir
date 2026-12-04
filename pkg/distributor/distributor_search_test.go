@@ -1264,56 +1264,70 @@ func TestIngesterSearchResultSet_CursorApplied(t *testing.T) {
 	}
 }
 
-// TestDistributor_SearchLabelValues_Cursor checks that the distributor sends
-// the cursor of a search without terms, and fails the search when an ingester
-// does not apply it.
-func TestDistributor_SearchLabelValues_Cursor(t *testing.T) {
+// TestDistributor_SearchCursor checks that the distributor sends the cursor of
+// a search without terms, and fails the search when an ingester does not apply
+// it.
+func TestDistributor_SearchCursor(t *testing.T) {
 	params, err := streaminglabelvalues.NewParams(nil, true, streaminglabelvalues.FuzzAlgSubsequence, 0)
 	require.NoError(t, err)
 	params, err = params.WithCursor("b", 0)
 	require.NoError(t, err)
 
-	for _, applied := range []bool{true, false} {
-		t.Run(fmt.Sprintf("applied=%t", applied), func(t *testing.T) {
-			var (
-				mtx  sync.Mutex
-				reqs []*client.SearchLabelValuesRequest
-			)
-			ds, _, _, _ := prepare(t, prepConfig{
-				numDistributors:   1,
-				numIngesters:      2,
-				happyIngesters:    2,
-				replicationFactor: 1,
-				searchLabelValuesHook: func(_ int, req *client.SearchLabelValuesRequest) []*client.SearchResultBatch {
+	for _, labelNames := range []bool{true, false} {
+		for _, applied := range []bool{true, false} {
+			t.Run(fmt.Sprintf("labelNames=%t/applied=%t", labelNames, applied), func(t *testing.T) {
+				var (
+					mtx     sync.Mutex
+					filters []*client.SearchFilter
+				)
+				record := func(filter *client.SearchFilter) []*client.SearchResultBatch {
 					mtx.Lock()
-					reqs = append(reqs, req)
+					filters = append(filters, filter)
 					mtx.Unlock()
 					return []*client.SearchResultBatch{{
 						Results:       []client.SearchResultBatch_Result{{Value: "c", Score: 1.0}},
 						CursorApplied: applied,
 					}}
-				},
+				}
+				ds, _, _, _ := prepare(t, prepConfig{
+					numDistributors:   1,
+					numIngesters:      2,
+					happyIngesters:    2,
+					replicationFactor: 1,
+					searchLabelNamesHook: func(_ int, req *client.SearchLabelNamesRequest) []*client.SearchResultBatch {
+						return record(req.Filter)
+					},
+					searchLabelValuesHook: func(_ int, req *client.SearchLabelValuesRequest) []*client.SearchResultBatch {
+						return record(req.Filter)
+					},
+				})
+				ctx := user.InjectOrgID(t.Context(), "user-1")
+				var rs storage.SearchResultSet
+				if labelNames {
+					rs = ds[0].SearchLabelNames(ctx, model.Earliest, model.Latest, params, &storage.SearchHints{Limit: 10}, nil)
+				} else {
+					rs = ds[0].SearchLabelValues(ctx, model.Earliest, model.Latest, "job", params, &storage.SearchHints{Limit: 10}, nil)
+				}
+				defer rs.Close()
+				var got []string
+				for rs.Next() {
+					got = append(got, rs.At().Value)
+				}
+				if applied {
+					require.NoError(t, rs.Err())
+					assert.Equal(t, []string{"c"}, got)
+				} else {
+					require.ErrorIs(t, rs.Err(), errSearchCursorNotApplied)
+				}
+				mtx.Lock()
+				defer mtx.Unlock()
+				require.Len(t, filters, 2)
+				for _, filter := range filters {
+					require.NotNil(t, filter)
+					assert.Equal(t, "b", filter.ResumeAfter)
+					assert.Empty(t, filter.Terms)
+				}
 			})
-			rs := ds[0].SearchLabelValues(user.InjectOrgID(t.Context(), "user-1"), model.Earliest, model.Latest, "job", params, &storage.SearchHints{Limit: 10}, nil)
-			defer rs.Close()
-			var got []string
-			for rs.Next() {
-				got = append(got, rs.At().Value)
-			}
-			if applied {
-				require.NoError(t, rs.Err())
-				assert.Equal(t, []string{"c"}, got)
-			} else {
-				require.ErrorIs(t, rs.Err(), errSearchCursorNotApplied)
-			}
-			mtx.Lock()
-			defer mtx.Unlock()
-			require.Len(t, reqs, 2)
-			for _, req := range reqs {
-				require.NotNil(t, req.Filter)
-				assert.Equal(t, "b", req.Filter.ResumeAfter)
-				assert.Empty(t, req.Filter.Terms)
-			}
-		})
+		}
 	}
 }
