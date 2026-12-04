@@ -1506,15 +1506,6 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 		kept := 0
 
 		for tsIdx := 0; tsIdx < len(req.Timeseries); tsIdx++ {
-			if tsIdx%prePushContextCheckInterval == 0 {
-				if err := ctx.Err(); err != nil {
-					// Clear the dead gap [kept:tsIdx] so Cleanup's ReuseSlice does not
-					// double-pool timeseries that were already reused or compacted into [:kept].
-					clear(req.Timeseries[kept:tsIdx])
-					return err
-				}
-			}
-
 			ts := req.Timeseries[tsIdx]
 			key := prePushMergeSeenKey{
 				labelsHash:       mimirpb.NonStableHash(ts.Labels),
