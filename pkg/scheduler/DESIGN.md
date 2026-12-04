@@ -944,12 +944,27 @@ The range of the run means is in brackets.
 | U only      | I       | 128     | 15.0 s (12.1 to 19.1) | 18.7 s              | 21.1 s (18.1 to 22.9) | 32.0 s         |
 | U only      | I       | 256     | 0 s                   | 0 s                 | 0 s                   | 0 s            |
 
-Slow requests served from 30 s to 120 s with 128 workers:
+Requests served from 30 s to 120 s with 128 workers, mean of 10 runs:
 
-| Slow queues | Requests of     | Queue priority | Preferred |
-| ----------- | --------------- | -------------- | --------- |
-| I and I+SG  | `ingester`      | 248            | 231       |
-| SG and I+SG | `store-gateway` | 210            | 203       |
+| Slow queues    | Slow requests, queue priority | Slow requests, preferred | Fast requests, queue priority | Fast requests, preferred |
+| -------------- | ----------------------------- | ------------------------ | ----------------------------- | ------------------------ |
+| I and I+SG     | 445                           | 438                      | 4094                          | 4096                     |
+| SG and I+SG    | 350                           | 322                      | 63545                         | 77199                    |
+| I, SG and I+SG | 464                           | 465                      | 452                           | 448                      |
+| I+SG only      | 279                           | 294                      | 78867                         | 79419                    |
+| U only         | 281                           | 298                      | 67326                         | 61029                    |
+
+Slow requests served per slow queue, for the cases with 2 or 3 slow queues:
+
+| Slow queues    | Requests of                  | Queue priority | Preferred |
+| -------------- | ---------------------------- | -------------- | --------- |
+| I and I+SG     | `ingester`                   | 249            | 231       |
+| I and I+SG     | `ingester-and-store-gateway` | 196            | 208       |
+| SG and I+SG    | `store-gateway`              | 190            | 202       |
+| SG and I+SG    | `ingester-and-store-gateway` | 159            | 120       |
+| I, SG and I+SG | `ingester`                   | 177            | 230       |
+| I, SG and I+SG | `store-gateway`              | 146            | 118       |
+| I, SG and I+SG | `ingester-and-store-gateway` | 142            | 116       |
 
 The `store-gateway` needs few workers: 40 requests per second at 200 ms keep about 8 workers busy.
 A quarter of the workers have `store-gateway` as their preferred node.
@@ -957,7 +972,7 @@ So the order of the walk has little effect on the `store-gateway` wait.
 The `ingester` needs about 40 busy workers.
 With 128 workers, that is more than its quarter, so it also needs the workers that walk to it.
 
-When only the `unknown` queue is slow, the walks of workers 1 and 2 reach `unknown` before `ingester`.
+When only the `unknown` queue is slow, the walks of the workers that prefer `store-gateway` or `ingester-and-store-gateway` reach `unknown` before `ingester`.
 Worker 1 prefers `store-gateway`. Its walk is `ingester-and-store-gateway`, `unknown`, then `ingester`.
 Worker 2 prefers `ingester-and-store-gateway`. Its walk is `unknown`, `ingester`, then `store-gateway`.
 During the `unknown` backlog, only the workers that prefer `ingester` serve the `ingester` queue.
@@ -972,9 +987,12 @@ Querier autoscaling adds these workers, see Querier Autoscaling.
 A growing `ingester` queue also drives querier autoscaling.
 The Mimir jsonnet scales queriers on `cortex_query_scheduler_inflight_requests`, which counts the queued requests and the requests in processing.
 
-More workers stay on the fast queues.
-So the preferred node algorithm completes slightly fewer slow requests in the run.
-The difference is smaller than the range of the runs.
+With `store-gateway` and `ingester-and-store-gateway` slow, more workers stay on the fast queues.
+The preferred node algorithm then serves more fast requests in place of slow requests.
+With only `unknown` slow, it serves fewer fast requests, because the `ingester` queue grows.
+For each case, the slow totals of the two algorithms are inside the range of the runs.
+The preferred node algorithm also splits the slow requests over the slow queues in another way.
+For example, with `store-gateway` and `ingester-and-store-gateway` slow, it serves more `store-gateway` requests and fewer `ingester-and-store-gateway` requests.
 
 Across query components, neither algorithm serves requests in enqueue order.
 A later request can go ahead of an earlier request to another query component.
@@ -986,18 +1004,32 @@ With preferred query components, that worker prefers that query component, or wa
 The regression depends on how many workers have `ingester` as their preferred node.
 With 5 workers per querier, workers 0 and 4 have `ingester` as their preferred node.
 With 6, workers 0 and 4 have `ingester`, and workers 1 and 5 have `store-gateway`.
+With 8 and 12, a quarter of the workers prefer each query component, as with 4.
 Set `MIMIR_QUEUE_SIMULATION_WORKERS_PER_QUERIER=5` and `MIMIR_QUEUE_SIMULATION_QUERIERS=26` for 130 workers.
 Set `MIMIR_QUEUE_SIMULATION_WORKERS_PER_QUERIER=6` and `MIMIR_QUEUE_SIMULATION_QUERIERS=21` for 126 workers.
+Set `MIMIR_QUEUE_SIMULATION_WORKERS_PER_QUERIER=8` and `MIMIR_QUEUE_SIMULATION_QUERIERS=16` for 128 workers.
+Set `MIMIR_QUEUE_SIMULATION_WORKERS_PER_QUERIER=12` and `MIMIR_QUEUE_SIMULATION_QUERIERS=11` for 132 workers.
 
-`ingester` queue wait with 126 to 130 workers, mean of 10 runs, range of the run means in brackets:
+`ingester` queue wait with 126 to 132 workers, mean of 10 runs, range of the run means in brackets:
 
-| Slow queues | Queue priority, 4 per querier | Preferred, 4 per querier | Queue priority, 5 per querier | Preferred, 5 per querier | Queue priority, 6 per querier | Preferred, 6 per querier |
-| ----------- | ----------------------------- | ------------------------ | ----------------------------- | ------------------------ | ----------------------------- | ------------------------ |
-| I+SG only   | 12.8 s (7.76 to 18.4)         | 1.19 s (0.53 to 2.20)    | 19.4 s (14.5 to 24.2)         | 0.27 s (0.10 to 0.65)    | 38.2 s (34.4 to 41.0)         | 1.02 s (0.56 to 1.64)    |
-| U only      | 15.0 s (12.1 to 19.1)         | 21.1 s (18.1 to 22.9)    | 15.5 s (10.4 to 19.5)         | 1.35 s (0.51 to 4.02)    | 28.1 s (24.7 to 30.8)         | 5.76 s (1.87 to 7.75)    |
+| Slow queues | Workers per querier | Queue priority        | Preferred             |
+| ----------- | ------------------- | --------------------- | --------------------- |
+| I+SG only   | 4                   | 12.8 s (7.76 to 18.4) | 1.19 s (0.53 to 2.20) |
+| I+SG only   | 5                   | 19.4 s (14.5 to 24.2) | 0.33 s (0.13 to 0.73) |
+| I+SG only   | 6                   | 38.2 s (34.4 to 41.0) | 0.98 s (0.41 to 1.41) |
+| I+SG only   | 8                   | 45.2 s (40.2 to 55.7) | 0.91 s (0.38 to 2.25) |
+| I+SG only   | 12                  | 66.6 s (58.2 to 71.9) | 0.96 s (0.45 to 1.35) |
+| U only      | 4                   | 15.0 s (12.1 to 19.1) | 21.1 s (18.1 to 22.9) |
+| U only      | 5                   | 15.5 s (10.4 to 19.5) | 1.08 s (0.67 to 1.53) |
+| U only      | 6                   | 28.1 s (24.7 to 30.8) | 5.65 s (3.68 to 7.92) |
+| U only      | 8                   | 39.0 s (34.7 to 45.3) | 21.1 s (18.8 to 24.8) |
+| U only      | 12                  | 50.5 s (44.0 to 56.1) | 18.5 s (16.0 to 20.9) |
+
+With 8 and 12 workers per querier and only `unknown` slow, the `ingester` queue grows in most runs, as with 4.
+The queue priority algorithm gives a longer `ingester` wait there.
 
 With 6 workers per querier, 1 worker of 6 prefers `unknown`.
-When `ingester`, `store-gateway` and `ingester-and-store-gateway` are all slow, the `unknown` wait is then 1.14 s (0.75 to 1.62).
+When `ingester`, `store-gateway` and `ingester-and-store-gateway` are all slow, the `unknown` wait is then 1.06 s (0.83 to 1.41).
 With the queue priority algorithm, it is 1.01 s (0.83 to 1.48).
 
 ##### Querier Autoscaling
@@ -1057,11 +1089,11 @@ It does not compare them, because the means change from run to run.
 
 #### Caveats
 
-- The walk order depends only on the worker ID.
-  So the workers with the same worker ID in all queriers walk to the same queue first.
-  With 4 workers per querier, workers 1 and 2 reach `unknown` before `ingester`.
+- The walk order depends only on the preferred node.
+  So all workers with the same preferred node walk to the same queue first.
+  The workers that prefer `store-gateway` or `ingester-and-store-gateway` reach `unknown` before `ingester`.
   When only `unknown` is slow, the `ingester` wait is then longer, see Simulation.
-  With the strong read consistency entry, worker 2 walks to `strong-read-consistency` first.
+  With the strong read consistency entry, the workers that prefer `ingester-and-store-gateway` walk to `strong-read-consistency` first.
   Its effect during a strong read consistency stall is not measured.
 - A worker still leaves its preferred node when that node has no request at the time of the dequeue.
   The worker can then hold a slow request for a long time.
