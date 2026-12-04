@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package distributor
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
+	"github.com/grafana/dskit/concurrency"
+	"github.com/grafana/dskit/grpcutil"
+	"github.com/grafana/dskit/ring"
+	"github.com/grafana/dskit/tenant"
+	"github.com/prometheus/prometheus/model/labels"
+	"go.opentelemetry.io/otel/attribute"
+	"google.golang.org/grpc/codes"
+
+	"github.com/grafana/mimir/pkg/cardinality"
+	"github.com/grafana/mimir/pkg/cardinality/cardinalitypb"
+	ingester_client "github.com/grafana/mimir/pkg/ingester/client"
+	"github.com/grafana/mimir/pkg/util/limiter"
+	"github.com/grafana/mimir/pkg/util/spanlogger"
+)
+
+// SeriesCountsResult is what the ingesters answered to a SeriesCounts request.
+// When Hashed is false, adding up the responses' counts gives each series once,
+// apart from what UpperBound says; when true, the responses carry hashes and
+// must be unioned.
+type SeriesCountsResult struct {
+	Responses []*ingester_client.SeriesCountsResponse
+	// Hashed is set when the responses carry hashes, asked for or because counts can't be added up.
+	Hashed bool
+	// UpperBound is set when counts from more than one partition are added up. A change of the
+	// tenant's shard size inside the window can put a series in two partitions, which the ring
+	// does not show, so the sum may count it twice.
+	UpperBound bool
+	// release gives back what the answers are charged to the context's memory tracker.
+	release func()
+}
+
+// NewSeriesCountsResult returns a result whose Release calls release, for a source of answers other
+// than Distributor.SeriesCounts that charges them to the memory consumption tracker itself.
+func NewSeriesCountsResult(responses []*ingester_client.SeriesCountsResponse, hashed bool, release func()) SeriesCountsResult {
+	return SeriesCountsResult{Responses: responses, Hashed: hashed, release: release}
+}
+
+// Release gives back the memory the answers were charged to the memory consumption tracker of the
+// request's context. The caller calls it once it has merged Responses and no longer holds them.
+func (r SeriesCountsResult) Release() {
+	if r.release != nil {
+		r.release()
+	}
+}
+
+// ErrSeriesCountsOverMemoryLimit is wrapped by the error for answers that pass the limit of the context's memory consumption tracker.
+var ErrSeriesCountsOverMemoryLimit = errors.New("the ingester replies held pass the memory limit")
+
+// seriesCountsGroupBytes is what a group of an answer is charged on top of its value, counts and hashes.
+const seriesCountsGroupBytes = 64
+
+// logSeriesCountsFailure logs which ingester a call failed on, unless the request was cancelled or reached quorum.
+func logSeriesCountsFailure(ctx context.Context, logger log.Logger, addr string, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	level.Warn(spanlogger.FromContext(ctx, logger)).Log("msg", "series counts failed on an ingester", "ingester", addr, "err", err)
+}
+
+// SeriesCounts asks the ingesters to count series per value of one label over
+// a window, from their heads' chunk metas, using a query's replication sets.
+// Counts are kept only when each set has a single ingester or, under ingest
+// storage, one ingester per zone and the partitions have been stable since
+// before the window. Otherwise it asks for hashes, which the caller unions.
+//
+// The answers held are charged to the context's memory consumption tracker, if any, as they
+// arrive. The caller gives the charge back with the result's Release.
+func (d *Distributor) SeriesCounts(ctx context.Context, matchers []*labels.Matcher, req *ingester_client.SeriesCountsRequest) (_ SeriesCountsResult, returnErr error) {
+	replicationSets, partitionsStable, err := d.seriesCountsReplicationSets(ctx, matchers, req.StartMs)
+	if err != nil {
+		return SeriesCountsResult{}, err
+	}
+	tracker, _ := limiter.MemoryConsumptionTrackerFromContext(ctx)
+	charge := &seriesCountsCharge{tracker: tracker}
+	defer func() {
+		if returnErr != nil {
+			charge.close()
+		}
+	}()
+	hashed := req.Hashes
+	if !d.seriesCountsAddUp(replicationSets, partitionsStable) && !req.Hashes {
+		hashed = true
+		d.seriesCountsSwitchedToHashes.WithLabelValues("replication_sets").Inc()
+	}
+	shared := *req
+	shared.Hashes = hashed
+	perSet, err := d.seriesCountsFanOut(ctx, replicationSets, &shared, charge)
+	if err != nil {
+		return SeriesCountsResult{}, err
+	}
+
+	out := SeriesCountsResult{Hashed: hashed, UpperBound: !hashed && len(replicationSets) > 1, release: charge.close}
+	for i, answers := range perSet {
+		if out.Hashed || !zoneAware(replicationSets[i]) {
+			// Hashes union to the same count however many replicas sent them.
+			for _, a := range answers {
+				out.Responses = append(out.Responses, a.resp)
+			}
+			continue
+		}
+		out.Responses = append(out.Responses, maxOverZones(answersByZone(answers)))
+	}
+	return out, nil
+}
+
+// seriesCountsFanOut sends req to the replication sets' ingesters, charging the answers to charge.
+func (d *Distributor) seriesCountsFanOut(ctx context.Context, replicationSets []ring.ReplicationSet, req *ingester_client.SeriesCountsRequest, charge *seriesCountsCharge) (_ [][]seriesCountsAnswer, returnErr error) {
+	ctx, span := tracer.Start(ctx, "Distributor.SeriesCounts fan-out")
+	defer func() {
+		if returnErr != nil {
+			span.RecordError(returnErr)
+		}
+		span.End()
+	}()
+	span.SetAttributes(attribute.Int("replication_sets", len(replicationSets)), attribute.Bool("hashes", req.Hashes))
+	quorumConfig := d.queryQuorumConfigForReplicationSets(ctx, replicationSets)
+	// A count walk is slow, so don't hedge it onto another zone.
+	quorumConfig.HedgingDelay = 0
+	// Another owner would refuse the same request.
+	quorumConfig.IsTerminalError = isSeriesCountsRefusal
+	perSet := make([][]seriesCountsAnswer, len(replicationSets))
+	setErrs := make([]error, len(replicationSets))
+	err := concurrency.ForEachJob(ctx, len(replicationSets), 0, func(ctx context.Context, idx int) error {
+		// An older owner fails the whole set, instead of whichever error DoUntilQuorum saw last.
+		var (
+			olderMtx sync.Mutex
+			older    error
+		)
+		answers, err := ring.DoUntilQuorum[seriesCountsAnswer](ctx, replicationSets[idx], quorumConfig, func(ctx context.Context, desc *ring.InstanceDesc) (seriesCountsAnswer, error) {
+			a, err := d.seriesCountsCall(ctx, desc, req, charge)
+			if err != nil && isOlderIngesterError(err) {
+				olderMtx.Lock()
+				if older == nil {
+					older = err
+				}
+				olderMtx.Unlock()
+			}
+			return a, err
+		}, func(a seriesCountsAnswer) { charge.sub(a.charged) })
+		if err != nil && ctx.Err() == nil {
+			olderMtx.Lock()
+			if older != nil {
+				err = older
+			}
+			olderMtx.Unlock()
+		}
+		perSet[idx] = answers
+		setErrs[idx] = err
+		return err
+	})
+	var answered, counted int64
+	for _, answers := range perSet {
+		for _, a := range answers {
+			answered++
+			counted += a.resp.SeriesCounted
+		}
+	}
+	span.SetAttributes(attribute.Int64("ingesters_answered", answered), attribute.Int64("series_counted_summed_over_ingesters", counted))
+	// The first set to fail cancels the others, so a later set's older owner may not be seen.
+	for _, setErr := range setErrs {
+		if setErr != nil && isOlderIngesterError(setErr) {
+			return perSet, setErr
+		}
+	}
+	return perSet, err
+}
+
+// seriesCountsCall sends req to one ingester and checks every group of its answer carries the counts asked for.
+func (d *Distributor) seriesCountsCall(ctx context.Context, desc *ring.InstanceDesc, req *ingester_client.SeriesCountsRequest, charge *seriesCountsCharge) (seriesCountsAnswer, error) {
+	poolClient, err := d.ingesterPool.GetClientForInstance(*desc)
+	if err != nil {
+		return seriesCountsAnswer{}, err
+	}
+	stream, err := poolClient.(ingester_client.IngesterClient).SeriesCounts(ctx, req)
+	if err != nil {
+		logSeriesCountsFailure(ctx, d.log, desc.Addr, err)
+		return seriesCountsAnswer{}, err
+	}
+	// The whole answer is held until the caller merged it, so each message is charged as it arrives.
+	answer := seriesCountsAnswer{zone: desc.Zone}
+	resp, err := cardinalitypb.ReceiveGroups(stream.Recv, func(msg *ingester_client.SeriesCountsResponse) error {
+		var b uint64
+		for _, g := range msg.Groups {
+			b += uint64(seriesCountsGroupBytes + len(g.Value) + 8*len(g.Hashes))
+		}
+		if err := charge.add(b); err != nil {
+			return fmt.Errorf("%w: %w", ErrSeriesCountsOverMemoryLimit, err)
+		}
+		answer.charged += b
+		return nil
+	})
+	if err != nil {
+		charge.sub(answer.charged)
+		if !errors.Is(err, ErrSeriesCountsOverMemoryLimit) {
+			logSeriesCountsFailure(ctx, d.log, desc.Addr, err)
+		}
+		return seriesCountsAnswer{}, err
+	}
+	answer.resp = resp
+	return answer, nil
+}
+
+// isOlderIngesterError reports whether err shows an ingester that doesn't know the RPC.
+func isOlderIngesterError(err error) bool {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if st, ok := grpcutil.ErrorToStatus(e); ok {
+			return st.Code() == codes.Unimplemented
+		}
+	}
+	return false
+}
+
+// isSeriesCountsRefusal reports whether err is a limit refusal, an invalid request or a tenant with the estimate disabled.
+func isSeriesCountsRefusal(err error) bool {
+	if cardinality.RefusedBy(err) != "" || errors.Is(err, ErrSeriesCountsOverMemoryLimit) {
+		return true
+	}
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if st, ok := grpcutil.ErrorToStatus(e); ok {
+			return st.Code() == codes.InvalidArgument || st.Code() == codes.FailedPrecondition
+		}
+	}
+	return false
+}
+
+// seriesCountsAddUp reports whether the counts of the ingesters in sets give
+// each series once: every set has a single instance or, under ingest storage,
+// one instance per zone, each a full copy of its partition, with the partitions
+// adding up only when partitionsStable. With classic replication a write
+// succeeds at quorum, so no zone is a full copy.
+func (d *Distributor) seriesCountsAddUp(sets []ring.ReplicationSet, partitionsStable bool) bool {
+	if len(sets) == 0 {
+		return false
+	}
+	if len(sets) > 1 && (!d.cfg.IngestStorageConfig.Enabled || !partitionsStable) {
+		return false
+	}
+	for _, rs := range sets {
+		if len(rs.Instances) == 1 {
+			continue
+		}
+		if !d.cfg.IngestStorageConfig.Enabled || !zoneAware(rs) || rs.ZoneCount() != len(rs.Instances) {
+			return false
+		}
+	}
+	return true
+}
+
+// partitionChangeSettleTime is how long a partition state change takes to reach every distributor.
+const partitionChangeSettleTime = time.Minute
+
+// seriesCountsReplicationSets returns the replication sets for matchers, and
+// under ingest storage whether the partitions' counts add up over a window
+// starting at startMs: every partition asked has been ACTIVE since before the
+// window (allowing for the creation grace period and ring propagation) and the
+// tenant writes to the partitions it is read from.
+func (d *Distributor) seriesCountsReplicationSets(ctx context.Context, matchers []*labels.Matcher, startMs int64) ([]ring.ReplicationSet, bool, error) {
+	if !d.cfg.IngestStorageConfig.Enabled {
+		sets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+		return sets, false, err
+	}
+	userID, err := tenant.TenantID(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	shardSize, lookbackPeriod := d.partitionShardForQuery(userID)
+	now := time.Now()
+
+	// A read shard larger than the write shard may be moving series between partitions.
+	stable := shardSize <= 0 || max(0, d.limits.EffectiveIngestionPartitionsTenantWriteShardSize(userID)) == shardSize
+	changedBefore := startMs - (d.limits.CreationGracePeriod(userID) + partitionChangeSettleTime).Milliseconds()
+
+	compartmentIDs := []int{0}
+	if d.cfg.Compartments.Enabled {
+		compartmentIDs = d.compartmentRouter.CompartmentsForMatchers(userID, matchers)
+	}
+	var sets []ring.ReplicationSet
+	for _, c := range compartmentIDs {
+		r, err := d.partitionInstanceRings.Get(c).ShuffleShardWithLookback(userID, shardSize, lookbackPeriod, now)
+		if err == nil {
+			for _, p := range r.PartitionRing().Partitions() {
+				// The state timestamp is in seconds.
+				if !p.IsActive() || p.GetStateTimestamp()*1000 >= changedBefore {
+					stable = false
+				}
+			}
+			var cs []ring.ReplicationSet
+			if cs, err = r.GetReplicationSetsForOperation(readNoExtend); err == nil {
+				sets = append(sets, cs...)
+			}
+		}
+		if err != nil {
+			if d.cfg.Compartments.Enabled {
+				return nil, false, fmt.Errorf("read compartment %d: %w", c, err)
+			}
+			return nil, false, err
+		}
+	}
+	return sets, stable, nil
+}
+
+type seriesCountsAnswer struct {
+	zone string
+	resp *ingester_client.SeriesCountsResponse
+	// charged is what resp is charged to the request's seriesCountsCharge.
+	charged uint64
+}
+
+// seriesCountsCharge is what one SeriesCounts request's answers are charged to tracker, which may
+// be nil. A call still running when the request returns finishes later, so after close, when the
+// caller's own accounting goes on, it changes nothing.
+type seriesCountsCharge struct {
+	tracker *limiter.MemoryConsumptionTracker
+
+	mtx    sync.Mutex
+	held   uint64
+	closed bool
+}
+
+func (c *seriesCountsCharge) add(b uint64) error {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	if c.tracker == nil || c.closed {
+		return nil
+	}
+	if err := c.tracker.IncreaseMemoryConsumption(b, limiter.CardinalityEstimateGroups); err != nil {
+		return err
+	}
+	c.held += b
+	return nil
+}
+
+// sub gives back b, which was added before.
+func (c *seriesCountsCharge) sub(b uint64) {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	if c.tracker == nil || c.closed || b == 0 {
+		return
+	}
+	c.tracker.DecreaseMemoryConsumption(b, limiter.CardinalityEstimateGroups)
+	c.held -= b
+}
+
+// close gives back all that is held.
+func (c *seriesCountsCharge) close() {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	if c.closed {
+		return
+	}
+	c.closed = true
+	if c.tracker != nil && c.held > 0 {
+		c.tracker.DecreaseMemoryConsumption(c.held, limiter.CardinalityEstimateGroups)
+	}
+	c.held = 0
+}
+
+func answersByZone(answers []seriesCountsAnswer) map[string][]*ingester_client.SeriesCountsResponse {
+	out := map[string][]*ingester_client.SeriesCountsResponse{}
+	for _, a := range answers {
+		out[a.zone] = append(out[a.zone], a.resp)
+	}
+	return out
+}
+
+// maxOverZones adds up each zone's responses and keeps the largest zone's count
+// per group, since a zone can only miss series. min_time_ms is the
+// latest start reported, ignoring ingesters that report 0 (nothing held).
+func maxOverZones(byZone map[string][]*ingester_client.SeriesCountsResponse) *ingester_client.SeriesCountsResponse {
+	merged := map[string]int64{}
+	out := &ingester_client.SeriesCountsResponse{}
+	for _, resps := range byZone {
+		zone := map[string]int64{}
+		var counted, minT int64
+		for _, r := range resps {
+			for _, g := range r.Groups {
+				zone[g.Value] += g.Count
+			}
+			counted += r.SeriesCounted
+			minT = max(minT, r.MinTimeMs)
+		}
+		for v, sum := range zone {
+			merged[v] = max(merged[v], sum)
+		}
+		out.SeriesCounted = max(out.SeriesCounted, counted)
+		out.MinTimeMs = max(out.MinTimeMs, minT)
+	}
+	values := make([]string, 0, len(merged))
+	for v := range merged {
+		values = append(values, v)
+	}
+	slices.Sort(values)
+	for _, v := range values {
+		out.Groups = append(out.Groups, &cardinalitypb.SeriesCountGroup{Value: v, Count: merged[v]})
+	}
+	return out
+}
+
+func zoneAware(rs ring.ReplicationSet) bool {
+	return rs.ZoneAwarenessEnabled || rs.MaxUnavailableZones > 0
+}
+
+// IngestStorageEnabled reports whether the ingesters read from ingest storage, where a partition
+// is owned by one ingester per zone.
+func (d *Distributor) IngestStorageEnabled() bool {
+	return d.cfg.IngestStorageConfig.Enabled
+}

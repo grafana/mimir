@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package querier
+
+import (
+	"github.com/oklog/ulid/v2"
+	"github.com/prometheus/prometheus/model/labels"
+
+	"github.com/grafana/mimir/pkg/storage/tsdb/bucketindex"
+	"github.com/grafana/mimir/pkg/storegateway/storegatewaypb"
+)
+
+// CardinalityEstimateRequest asks for series counts over [MinT, MaxT), see
+// storegatewaypb.SeriesCountsRequest for the fields.
+type CardinalityEstimateRequest struct {
+	Matchers   []*labels.Matcher
+	MinT, MaxT int64
+	GroupBy    string
+	// Bounds asks for a lower and an upper value per group per block range, from the postings offsets
+	// tables, instead of exact counts. It takes no matchers.
+	Bounds bool
+	// MaxGroups caps the distinct group_by values in the answer, 0 for none.
+	MaxGroups int64
+	// TopK, in bounds mode, asks each block for only its TopK values with the most series, 0 for all.
+	TopK int64
+}
+
+// CardinalityEstimateResult holds the count of each group.
+type CardinalityEstimateResult struct {
+	// Read is how the sources were read, one of the Read values.
+	Read string
+	// Source is where the counts come from, one of the Source values.
+	Source string
+	// CoverageGap is set when neither blocks nor ingesters hold part of the window.
+	CoverageGap bool
+	// HeadMinTime, when set, is when every ingester starts to hold data, after the window's start.
+	HeadMinTime int64
+	Counts      map[string]int64
+	// Dedup is set when the counts come from a union of label-set hashes.
+	Dedup  bool
+	Blocks []ulid.ULID
+	// LowerBound is set when MissingBlocks or MissingShards left out series.
+	LowerBound bool
+	// UpperBound is set when head counts from more than one partition are added up, which counts a
+	// series twice if a change of the tenant's shard size put it in two partitions.
+	UpperBound    bool
+	MissingBlocks []ulid.ULID
+	MissingShards []missingShard
+	// missingReason is the last store-gateway failure, for the log line.
+	missingReason error
+	// Retries is the number of attempts after the first.
+	Retries       int
+	StoreGateways int
+	SeriesCounted int64
+	// SeriesCountsStats is what the store-gateways read.
+	storegatewaypb.SeriesCountsStats
+	// HashBytes is the dedup payload received.
+	HashBytes int64
+	// DedupHashes is the distinct label-set hashes held to deduplicate.
+	DedupHashes int64
+	// PeakMemoryBytes is the most the querier's memory tracker held for the estimate's groups, hashes and held replies.
+	PeakMemoryBytes uint64
+}
+
+// setCoverage records which of the blocks in all were counted. It fails when none was.
+func (r *CardinalityEstimateResult) setCoverage(all bucketindex.Blocks, cov estimateCoverage) error {
+	missing := make(map[ulid.ULID]bool, len(cov.Missing))
+	for _, id := range cov.Missing {
+		missing[id] = true
+	}
+	for _, id := range cov.Awaited {
+		missing[id] = true
+	}
+	if len(all) > 0 && len(missing) == len(all) {
+		return errNothingCounted(len(all), cov)
+	}
+	for _, b := range all {
+		if !missing[b.ID] {
+			r.Blocks = append(r.Blocks, b.ID)
+		}
+	}
+	r.MissingBlocks = cov.Missing
+	if len(cov.Missing) > 0 {
+		r.missingReason = cov.Failure
+	}
+	r.MissingShards = missingShards(all)
+	r.LowerBound = len(cov.Missing) > 0 || len(r.MissingShards) > 0
+	r.StoreGateways = cov.StoreGateways
+	r.Retries = cov.Retries
+	return nil
+}

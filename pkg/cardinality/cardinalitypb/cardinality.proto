@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+syntax = "proto3";
+package cardinalitypb;
+
+import "gogoproto/gogo.proto";
+
+option go_package = "cardinalitypb";
+
+// CountQuery is what a series count asks of a store-gateway or an ingester: the series that match the matchers and
+// have a chunk in the window, grouped by one label. Each source's SeriesCountsRequest carries one.
+message CountQuery {
+  // Series to count. Empty means every series.
+  repeated LabelMatcher matchers = 1 [(gogoproto.nullable) = false];
+  // Window in milliseconds, [start_ms, end_ms). A series counts if one of its chunks overlaps it.
+  int64 start_ms = 2;
+  int64 end_ms = 3;
+  // Label to group by. Empty means __name__.
+  string group_by = 4;
+  // If set, each group carries its series' label-set hashes instead of a count, so the caller can union them across
+  // sources that share series.
+  bool hashes = 5;
+  // The most distinct values of group_by, so groups, the answer may hold. 0 means no limit.
+  int64 max_groups = 6;
+}
+
+message LabelMatcher {
+  // The values are labels.MatchType.
+  int64 type = 1 [(gogoproto.casttype) = "github.com/prometheus/prometheus/model/labels.MatchType"];
+  string name = 2;
+  string value = 3;
+}
+
+// SeriesCountGroup is one group of a series count answer: the series of one value of the group-by label, as the
+// store-gateway's and the ingester's SeriesCounts stream it. count is set when the request did not ask for hashes,
+// hashes when it did. A group with hashes may be split across messages, each part carrying some of its hashes under
+// the same value, so the receiver unions the parts of a value.
+message SeriesCountGroup {
+  string value = 1;
+  int64 count = 2;
+  // The label-set hashes of the group's series, sorted within each part, when the request asked for hashes.
+  repeated uint64 hashes = 3;
+}

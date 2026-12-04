@@ -813,8 +813,8 @@
     // All query methods from IngesterServer interface. Basically everything except Push.
     ingester_read_path_routes_regex: '/cortex.Ingester/(SampleQueryCost|QueryStream|QueryExemplars|LabelValues|LabelNames|UserStats|AllUserStats|MetricsForLabelMatchers|MetricsMetadata|LabelNamesAndValues|LabelValuesCardinality|ActiveSeries|SearchLabelNames|SearchLabelValues|SearchMetricsMetadata)',
 
-    // All query methods from StoregatewayServer interface.
-    store_gateway_read_path_routes_regex: '/gatewaypb.StoreGateway/.*',
+    // All query methods from StoregatewayServer interface, except the cardinality estimate counts.
+    store_gateway_read_path_routes_regex: '/gatewaypb.StoreGateway/(Series|LabelNames|LabelValues|SearchLabelNames|SearchLabelValues)',
 
     // The default datasource used for dashboards.
     dashboard_datasource: 'default',

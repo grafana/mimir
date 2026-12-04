@@ -7,6 +7,8 @@ package client
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"net"
 	"sync"
 	"testing"
@@ -21,6 +23,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
+
+	"github.com/grafana/mimir/pkg/cardinality/cardinalitypb"
 )
 
 func TestSendQueryStream(t *testing.T) {
@@ -87,4 +91,88 @@ func TestSendQueryStream(t *testing.T) {
 
 	// Wait until the assertions in the server mock have completed.
 	wg.Wait()
+}
+
+func TestSendAndReceiveSeriesCountsResponse(t *testing.T) {
+	listen := bufconn.Listen(1024 * 1024)
+	server := grpc.NewServer()
+	// nolint:staticcheck // grpc.DialContext() has been deprecated; we'll address it before upgrading to gRPC 2.
+	conn, err := grpc.DialContext(context.Background(), "bufnet", grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+		return listen.Dial()
+	}), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+
+	want := &SeriesCountsResponse{SeriesCounted: 200, MinTimeMs: 1}
+	for g := range 30 {
+		hashes := make([]uint64, 5_000)
+		for h := range hashes {
+			hashes[h] = math.MaxUint64 - uint64(h)
+		}
+		want.Groups = append(want.Groups, &cardinalitypb.SeriesCountGroup{Value: fmt.Sprintf("metric_%d", g), Hashes: hashes})
+	}
+	var sent []int
+	serverMock := &IngesterServerMock{}
+	serverMock.On("SeriesCounts", mock.Anything, mock.Anything).Return(nil).Run(func(args mock.Arguments) {
+		stream := countingSeriesCountsServer{Ingester_SeriesCountsServer: args.Get(1).(Ingester_SeriesCountsServer), sent: &sent}
+		// About 50 KB a group: about 20 groups to a message of cardinalitypb.MessageBytes.
+		assert.NoError(t, SendSeriesCountsResponse(stream, want))
+	})
+	RegisterIngesterServer(server, serverMock)
+	go func() {
+		require.NoError(t, server.Serve(listen))
+	}()
+	t.Cleanup(server.Stop)
+
+	stream, err := NewIngesterClient(conn).SeriesCounts(context.Background(), &SeriesCountsRequest{})
+	require.NoError(t, err)
+	got, err := ReceiveSeriesCountsResponse(stream)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+	assert.Greater(t, len(sent), 1, "split into several messages")
+	for _, n := range sent {
+		assert.LessOrEqual(t, n, cardinalitypb.MessageBytes)
+	}
+
+	// A group over the message size arrives in parts of its value that hold all its hashes.
+	sent = nil
+	big := make([]uint64, 250_000)
+	for h := range big {
+		big[h] = math.MaxUint64 - uint64(h)
+	}
+	want = &SeriesCountsResponse{SeriesCounted: 250_000, Groups: []*cardinalitypb.SeriesCountGroup{{Value: "up", Hashes: big}}}
+	stream, err = NewIngesterClient(conn).SeriesCounts(context.Background(), &SeriesCountsRequest{})
+	require.NoError(t, err)
+	got, err = ReceiveSeriesCountsResponse(stream)
+	require.NoError(t, err)
+	assert.Greater(t, len(got.Groups), 1)
+	var all []uint64
+	for _, g := range got.Groups {
+		assert.Equal(t, "up", g.Value)
+		all = append(all, g.Hashes...)
+	}
+	assert.Equal(t, big, all)
+	for _, n := range sent {
+		assert.LessOrEqual(t, n, cardinalitypb.MessageBytes)
+	}
+
+	// A response with no groups is still one message.
+	sent = nil
+	want = &SeriesCountsResponse{MinTimeMs: 7}
+	stream, err = NewIngesterClient(conn).SeriesCounts(context.Background(), &SeriesCountsRequest{})
+	require.NoError(t, err)
+	got, err = ReceiveSeriesCountsResponse(stream)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+	assert.Len(t, sent, 1)
+}
+
+type countingSeriesCountsServer struct {
+	Ingester_SeriesCountsServer
+	sent *[]int
+}
+
+func (s countingSeriesCountsServer) Send(m *SeriesCountsResponse) error {
+	*s.sent = append(*s.sent, m.Size())
+	return s.Ingester_SeriesCountsServer.Send(m)
 }

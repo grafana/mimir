@@ -8,6 +8,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
+	"github.com/grafana/mimir/pkg/cardinality/cardinalitypb"
 	"github.com/grafana/mimir/pkg/storage/cost"
 	"github.com/grafana/mimir/pkg/storegateway/storepb"
 	"github.com/grafana/mimir/pkg/util/globalerror"
@@ -68,6 +69,91 @@ func (c *customStoreGatewayClient) SearchLabelValues(ctx context.Context, in *st
 		return client, globalerror.WrapGRPCErrorWithContextError(ctx, err)
 	}
 	return newCustomSearchLabelValuesClient(client), nil
+}
+
+// SeriesCounts implements StoreGatewayClient.
+func (c *customStoreGatewayClient) SeriesCounts(ctx context.Context, in *SeriesCountsRequest, opts ...grpc.CallOption) (StoreGateway_SeriesCountsClient, error) {
+	client, err := c.wrapped.SeriesCounts(ctx, in, opts...)
+	if err != nil {
+		return client, globalerror.WrapGRPCErrorWithContextError(ctx, err)
+	}
+	return &customSeriesCountsClient{customClientStream: &customClientStream{client}, wrapped: client}, nil
+}
+
+// customSeriesCountsClient translates raw gRPC status errors into context errors in Recv, like customSeriesClient.
+type customSeriesCountsClient struct {
+	*customClientStream
+
+	wrapped StoreGateway_SeriesCountsClient
+}
+
+func (c *customSeriesCountsClient) Recv() (*SeriesCountsResponse, error) {
+	res, err := c.wrapped.Recv()
+	return res, globalerror.WrapGRPCErrorWithContextError(c.Context(), err)
+}
+
+// BlockSeriesCounts implements StoreGatewayClient.
+func (c *customStoreGatewayClient) BlockSeriesCounts(ctx context.Context, in *BlockSeriesCountsRequest, opts ...grpc.CallOption) (StoreGateway_BlockSeriesCountsClient, error) {
+	client, err := c.wrapped.BlockSeriesCounts(ctx, in, opts...)
+	if err != nil {
+		return client, globalerror.WrapGRPCErrorWithContextError(ctx, err)
+	}
+	return &customBlockSeriesCountsClient{customClientStream: &customClientStream{client}, wrapped: client}, nil
+}
+
+// customBlockSeriesCountsClient translates raw gRPC status errors into context errors in Recv, like customSeriesClient.
+type customBlockSeriesCountsClient struct {
+	*customClientStream
+
+	wrapped StoreGateway_BlockSeriesCountsClient
+}
+
+func (c *customBlockSeriesCountsClient) Recv() (*BlockSeriesCountsResponse, error) {
+	res, err := c.wrapped.Recv()
+	return res, globalerror.WrapGRPCErrorWithContextError(c.Context(), err)
+}
+
+// SetGroups replaces the response's groups, for cardinalitypb's streaming helpers.
+func (m *BlockSeriesCountsResponse) SetGroups(groups []*cardinalitypb.SeriesCountGroup) {
+	m.Groups = groups
+}
+
+// SendBlockSeriesCountsResponses streams one response per block on s, each in batches that all carry its block_id.
+// The first response's series_counted and stats go on the first message only. responses must not be empty.
+func SendBlockSeriesCountsResponses(s StoreGateway_BlockSeriesCountsServer, responses []*BlockSeriesCountsResponse) error {
+	return sendBlockSeriesCounts(s.Send, responses, cardinalitypb.MessageGroups, cardinalitypb.MessageBytes)
+}
+
+func sendBlockSeriesCounts(send func(*BlockSeriesCountsResponse) error, responses []*BlockSeriesCountsResponse, maxGroups, maxBytes int) error {
+	for _, resp := range responses {
+		id := resp.BlockId
+		err := cardinalitypb.SendGroups(func(msg *BlockSeriesCountsResponse) error {
+			msg.BlockId = id
+			return send(msg)
+		}, resp, maxGroups, maxBytes)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Add adds o to s.
+func (s *SeriesCountsStats) Add(o SeriesCountsStats) {
+	s.PostingsFetchedBytes += o.PostingsFetchedBytes
+	s.SeriesFetchedBytes += o.SeriesFetchedBytes
+	s.IndexBytes += o.IndexBytes
+	s.PostingsOffsetsTableBytes += o.PostingsOffsetsTableBytes
+	s.BlocksFromOffsetsTable += o.BlocksFromOffsetsTable
+}
+
+// SetGroups replaces the response's groups, for cardinalitypb's streaming helpers.
+func (m *SeriesCountsResponse) SetGroups(groups []*cardinalitypb.SeriesCountGroup) { m.Groups = groups }
+
+// SendSeriesCountsResponse streams response on s in batches, every field but the groups on the first message.
+// See cardinalitypb.SendGroups.
+func SendSeriesCountsResponse(s StoreGateway_SeriesCountsServer, response *SeriesCountsResponse) error {
+	return cardinalitypb.SendGroups(s.Send, response, cardinalitypb.MessageGroups, cardinalitypb.MessageBytes)
 }
 
 // customStoreGatewayClient is a custom StoreGateway_SeriesClient which wraps well known gRPC errors into standard golang errors.

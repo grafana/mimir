@@ -6,8 +6,10 @@
 syntax = "proto3";
 package gatewaypb;
 
+import "github.com/grafana/mimir/pkg/cardinality/cardinalitypb/cardinality.proto";
 import "github.com/grafana/mimir/pkg/storage/cost/sampling.proto";
 import "github.com/grafana/mimir/pkg/storegateway/storepb/rpc.proto";
+import "gogoproto/gogo.proto";
 
 option go_package = "storegatewaypb";
 
@@ -35,5 +37,95 @@ service StoreGateway {
   // SearchLabelValues streams label values for the given label name matching the search filter.
   rpc SearchLabelValues(thanos.SearchLabelValuesRequest) returns (stream thanos.SearchResultBatch);
 
+  // SeriesCounts counts the series in the given blocks that match the matchers and have a chunk in the window,
+  // grouped by one label. A block inside the window with no matchers or hashes is counted from its postings offsets
+  // table alone when that table is cheaper than reading its series entries; otherwise it reads postings and series
+  // entries. The groups are streamed in value order, in batches; the first message carries every other field, and a
+  // response has at least one message. A request is refused with ResourceExhausted over max_groups, with no matchers
+  // before any postings offsets table is walked when one block inside the window holds more distinct values of
+  // group_by, from the index-header's samples, and after counting when the groups are more; and before the memory is
+  // taken when it would hold more than the tenant's cardinality estimate memory limit in expanded postings, groups
+  // and hashes. Experimental.
+  rpc SeriesCounts(SeriesCountsRequest) returns (stream SeriesCountsResponse);
+
+  // BlockSeriesCounts counts the series of each value of group_by in each given block on its own, from the label's
+  // postings offsets table alone, whatever the block's time range. No postings and no series entries are read. A
+  // request is refused with ResourceExhausted before a block's offsets are read when the block holds more than
+  // max_groups distinct values from the index-header's samples, and after reading when it holds more; and when the
+  // offsets and groups would hold more than the tenant's cardinality estimate memory limit. Each message
+  // carries the groups of one block, in value order; a block whose groups do not fit in one message is sent as
+  // several messages with the same block_id, and a block without groups as one message. The first message also
+  // carries series_counted and stats; its block_id is empty when this store-gateway holds none of the blocks.
+  // Experimental.
+  rpc BlockSeriesCounts(BlockSeriesCountsRequest) returns (stream BlockSeriesCountsResponse);
+
   // When adding more read-path methods here, please update store_gateway_read_path_routes_regex in operations/mimir-mixin/config.libsonnet as well as needed.
+}
+
+message SeriesCountsRequest {
+  // What to count.
+  cardinalitypb.CountQuery query = 1 [
+    (gogoproto.embed) = true,
+    (gogoproto.nullable) = false
+  ];
+  // Blocks to count, as ULID strings. Blocks this store-gateway does not hold are left out of the response's block_ids.
+  repeated string block_ids = 2;
+}
+
+message SeriesCountsResponse {
+  // The groups, in value order, batched across the stream's messages; see cardinalitypb.SeriesCountGroup.
+  repeated cardinalitypb.SeriesCountGroup groups = 1;
+  int64 series_counted = 2;
+  // Blocks that were fully counted.
+  repeated string block_ids = 3;
+  SeriesCountsStats stats = 4 [
+    (gogoproto.embed) = true,
+    (gogoproto.nullable) = false
+  ];
+}
+
+// SeriesCountsStats is what a count read from a store-gateway's blocks.
+message SeriesCountsStats {
+  // Bytes of postings and series entries read from the bucket, not from a cache.
+  int64 postings_fetched_bytes = 1;
+  int64 series_fetched_bytes = 2;
+  // Postings and series bytes read, cached or not: for postings the larger of the bytes touched and the bytes
+  // fetched from the bucket, for series the bytes of the entries processed.
+  int64 index_bytes = 3;
+  // Bytes of the postings offsets tables walked, for the group-by label and for planning the matchers, priced from
+  // the index-header's samples. With index-header version 2 the table is read from object storage.
+  int64 postings_offsets_table_bytes = 4;
+  // Blocks counted from the postings offsets table alone, reading no postings and no series entries.
+  int64 blocks_from_offsets_table = 5;
+}
+
+message BlockSeriesCountsRequest {
+  // Blocks to count, as ULID strings. Blocks this store-gateway does not hold are left out of the response.
+  repeated string block_ids = 1;
+  // Label to group by. Empty means __name__.
+  string group_by = 2;
+  // The most distinct values of group_by one block may hold. 0 means no limit.
+  int64 max_groups = 3;
+  // If above 0, each block answers only its top_k values with the most series, ties going to the
+  // smaller value. 0 means every value.
+  int64 top_k = 4;
+}
+
+message BlockSeriesCountsResponse {
+  // Groups of the block block_id.
+  repeated cardinalitypb.SeriesCountGroup groups = 1;
+  // The series of every counted block, on the first message.
+  int64 series_counted = 2;
+  // The block the groups are of, as a ULID string.
+  string block_id = 3;
+  // What the request read, on the first message.
+  SeriesCountsStats stats = 4 [
+    (gogoproto.embed) = true,
+    (gogoproto.nullable) = false
+  ];
+  // On the block's first message, when top_k left values out: the count of the last value sent,
+  // which no value left out exceeds, and the values and series left out.
+  int64 kth_count = 5;
+  int64 groups_left_out = 6;
+  int64 series_left_out = 7;
 }

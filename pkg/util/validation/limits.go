@@ -97,6 +97,7 @@ var (
 	errInvalidMaxEstimatedChunksPerQueryMultiplier = fmt.Errorf("invalid value for -%s: must be 0 or greater than or equal to 1", MaxEstimatedChunksPerQueryMultiplierFlag)
 	errNegativeUpdateTimeoutJitterMax              = errors.New("HA tracker max update timeout jitter shouldn't be negative")
 	errNegativeMaxBlocksPerStoreRequest            = fmt.Errorf("-%s must be 0 or greater", MaxBlocksPerStoreRequestFlag)
+	errNegativeCardinalityEstimateMaxGroups        = errors.New("-querier.cardinality-estimate-max-groups must be 0 or greater")
 	errInvalidFloatChunkEncoding                   = fmt.Errorf("invalid float chunk encoding (supported values: %s)", strings.Join(FloatChunkEncodingValues, ", "))
 	errInvalidHistogramChunkEncoding               = fmt.Errorf("invalid histogram chunk encoding (supported values: %s)", strings.Join(HistogramChunkEncodingValues, ", "))
 )
@@ -332,6 +333,11 @@ type Limits struct {
 	CardinalityAnalysisMaxResults                 int  `yaml:"cardinality_analysis_max_results" json:"cardinality_analysis_max_results" category:"experimental"`
 	ActiveSeriesResultsMaxSizeBytes               int  `yaml:"active_series_results_max_size_bytes" json:"active_series_results_max_size_bytes" category:"advanced"`
 
+	// Cardinality estimate
+	CardinalityEstimateEnabled        bool   `yaml:"cardinality_estimate_enabled" json:"cardinality_estimate_enabled" category:"experimental"`
+	CardinalityEstimateMaxMemoryBytes uint64 `yaml:"cardinality_estimate_max_memory_bytes" json:"cardinality_estimate_max_memory_bytes" category:"experimental"`
+	CardinalityEstimateMaxGroups      int64  `yaml:"cardinality_estimate_max_groups" json:"cardinality_estimate_max_groups" category:"experimental"`
+
 	// Cost attribution.
 	// Deprecated: use CostAttributionBaseTrackers instead. If set, it is migrated into CostAttributionBaseTrackers
 	// as a tracker named "cost-attribution" during validation. Cannot be set together with CostAttributionBaseTrackers.
@@ -527,6 +533,9 @@ func (l *Limits) RegisterFlags(f *flag.FlagSet) {
 	f.BoolVar(&l.CardinalityAnalysisEnabled, "querier.cardinality-analysis-enabled", false, "Enables endpoints used for cardinality analysis.")
 	f.IntVar(&l.LabelValuesMaxCardinalityLabelNamesPerRequest, "querier.label-values-max-cardinality-label-names-per-request", 100, "Maximum number of label names allowed to be queried in a single /api/v1/cardinality/label_values API call.")
 	f.IntVar(&l.CardinalityAnalysisMaxResults, "querier.cardinality-api-max-series-limit", 500, "Maximum number of series that can be requested in a single cardinality API request.")
+	f.BoolVar(&l.CardinalityEstimateEnabled, "querier.cardinality-estimate-enabled", false, "Enables the experimental /api/v1/cardinality/estimate endpoint for the tenant.")
+	f.Uint64Var(&l.CardinalityEstimateMaxMemoryBytes, "querier.cardinality-estimate-max-memory-bytes", 256<<20, "Maximum memory, in bytes, that one cardinality estimate may hold: in the querier, the groups and label-set hashes it merges from the store-gateways' and ingesters' answers; in each store-gateway call, the expanded postings, groups and hashes it holds while counting; and in each ingester walk, the series refs, the series gathered across sources, and the groups and hashes. Each component refuses before it takes more, and the estimate fails with 422. When -querier.max-estimated-memory-consumption-per-query is lower, the querier applies that instead. 0 means only that per-query limit applies, in the querier alone.")
+	f.Int64Var(&l.CardinalityEstimateMaxGroups, "querier.cardinality-estimate-max-groups", 10_000_000, "Maximum number of distinct values of the group_by label, metric names by default, in one cardinality estimate. The querier sends it with each call, so each store-gateway and ingester refuses an answer with more, and applies it to the answers merged. A request over it fails with 422. 0 means no limit.")
 
 	_ = l.MaxCacheFreshness.Set("10m")
 	f.Var(&l.MaxCacheFreshness, "query-frontend.max-cache-freshness", "Most recent allowed cacheable result per-tenant, to prevent caching very recent results that might still be in flux.")
@@ -812,6 +821,11 @@ func (l *Limits) Validate() error {
 		return errNegativeMaxBlocksPerStoreRequest
 	}
 
+	// 0 means no limit, so reject negatives instead of silently treating them the same.
+	if l.CardinalityEstimateMaxGroups < 0 {
+		return errNegativeCardinalityEstimateMaxGroups
+	}
+
 	if !slices.Contains(FloatChunkEncodingValues, l.FloatChunkEncoding) {
 		return errInvalidFloatChunkEncoding
 	}
@@ -995,6 +1009,21 @@ func (o *Overrides) ActiveSeriesResultsMaxSizeBytes(userID string) int {
 
 func (o *Overrides) CardinalityAnalysisEnabled(userID string) bool {
 	return o.getOverridesForUser(userID).CardinalityAnalysisEnabled
+}
+
+// CardinalityEstimateEnabled returns whether the cardinality estimate endpoint is enabled for the tenant.
+func (o *Overrides) CardinalityEstimateEnabled(userID string) bool {
+	return o.getOverridesForUser(userID).CardinalityEstimateEnabled
+}
+
+// CardinalityEstimateMaxMemoryBytes returns the most memory one cardinality estimate may hold in the querier for the tenant.
+func (o *Overrides) CardinalityEstimateMaxMemoryBytes(userID string) uint64 {
+	return o.getOverridesForUser(userID).CardinalityEstimateMaxMemoryBytes
+}
+
+// CardinalityEstimateMaxGroups returns the most distinct group_by values one cardinality estimate may answer for the tenant.
+func (o *Overrides) CardinalityEstimateMaxGroups(userID string) int64 {
+	return o.getOverridesForUser(userID).CardinalityEstimateMaxGroups
 }
 
 // LabelValuesMaxCardinalityLabelNamesPerRequest returns the maximum number of label names per cardinality request.

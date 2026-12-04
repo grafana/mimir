@@ -62,6 +62,7 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	"github.com/grafana/mimir/pkg/cardinality"
+	"github.com/grafana/mimir/pkg/cardinality/cardinalitypb"
 	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/costattribution"
 	"github.com/grafana/mimir/pkg/costattribution/costattributionmodel"
@@ -6364,10 +6365,11 @@ type prepConfig struct {
 	timeOut bool
 
 	// Ingest storage specific configuration.
-	ingestStorageEnabled          bool
-	ingestStorageMigrationEnabled bool
-	ingestStoragePartitions       int32 // Number of partitions. Auto-detected from configured ingesters if not explicitly set.
-	ingestStorageKafka            *kfake.Cluster
+	ingestStorageEnabled            bool
+	ingestStorageMigrationEnabled   bool
+	ingestStoragePartitions         int32   // Number of partitions. Auto-detected from configured ingesters if not explicitly set.
+	ingestStorageInactivePartitions []int32 // Partitions added INACTIVE, as of 50 minutes ago, instead of ACTIVE.
+	ingestStorageKafka              *kfake.Cluster
 
 	// Compartments specific configuration. When numCompartments > 0, the partition rings
 	// component is built with that many read compartment rings, each seeded with the active partitions
@@ -6631,6 +6633,12 @@ func preparePartitionsRing(cfg prepConfig, ingesters []*mockIngester) *ring.Part
 
 	// Add all partitions.
 	for partitionID := int32(0); partitionID < cfg.ingestStoragePartitions; partitionID++ {
+		if slices.Contains(cfg.ingestStorageInactivePartitions, partitionID) {
+			// Switched to INACTIVE inside the lookback period, so reads still
+			// include it.
+			desc.AddPartition(partitionID, ring.PartitionInactive, time.Now().Add(-50*time.Minute))
+			continue
+		}
 		desc.AddPartition(partitionID, ring.PartitionActive, timeBeforeShuffleShardingLookbackPeriod)
 	}
 
@@ -7195,8 +7203,18 @@ type mockIngester struct {
 	queryDelay time.Duration
 	pushDelay  time.Duration
 	// calls is a map from a methodName to list the method's invocations; each invocation is a list of the call's arguments.
-	calls                         map[string][][]any
-	zone                          string
+	calls map[string][][]any
+	zone  string
+	// seriesCountsErr, when set, is what SeriesCounts fails with, after
+	// seriesCountsDelay.
+	seriesCountsErr   error
+	seriesCountsDelay time.Duration
+	// seriesCountsSplitHashes has SeriesCounts send every hash of a group in a part of its own, as an
+	// ingester splits a group over the message size.
+	seriesCountsSplitHashes bool
+	// seriesCountsOnCall, when set, runs when SeriesCounts is called,
+	// before it fails or answers.
+	seriesCountsOnCall            func()
 	labelNamesStreamResponseDelay time.Duration
 	timeOut                       bool
 	tokens                        []uint32
@@ -7866,6 +7884,120 @@ func (i *mockIngester) LabelValuesCardinality(ctx context.Context, req *client.L
 	}
 
 	return &labelValuesCardinalityStream{results: []*client.LabelValuesCardinalityResponse{result}}, nil
+}
+
+// SeriesCounts counts the mock's series per value of the request's group_by
+// label. The mock keeps no chunks, so every series counts in the window.
+func (i *mockIngester) SeriesCounts(ctx context.Context, req *client.SeriesCountsRequest, _ ...grpc.CallOption) (client.Ingester_SeriesCountsClient, error) {
+	resp, err := i.seriesCounts(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	i.Lock()
+	split := i.seriesCountsSplitHashes
+	i.Unlock()
+	if split {
+		var msgs []*client.SeriesCountsResponse
+		// A size of one byte puts one hash in each part.
+		if err := cardinalitypb.SendGroups(func(m *client.SeriesCountsResponse) error {
+			msgs = append(msgs, m)
+			return nil
+		}, resp, cardinalitypb.MessageGroups, 1); err != nil {
+			return nil, err
+		}
+		return &seriesCountsStream{results: msgs}, nil
+	}
+	// Two messages when there are groups, as the ingester streams them.
+	msgs := []*client.SeriesCountsResponse{resp}
+	if len(resp.Groups) > 1 {
+		first := *resp
+		first.Groups = resp.Groups[:1]
+		msgs = []*client.SeriesCountsResponse{&first, {Groups: resp.Groups[1:]}}
+	}
+	return &seriesCountsStream{results: msgs}, nil
+}
+
+func (i *mockIngester) seriesCounts(ctx context.Context, req *client.SeriesCountsRequest) (*client.SeriesCountsResponse, error) {
+	i.trackCall("SeriesCounts", ctx, req)
+
+	i.Lock()
+	failWith, delay, onCall := i.seriesCountsErr, i.seriesCountsDelay, i.seriesCountsOnCall
+	i.Unlock()
+	if onCall != nil {
+		onCall()
+	}
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if failWith != nil {
+		return nil, failWith
+	}
+
+	if err := i.enforceReadConsistency(ctx); err != nil {
+		return nil, err
+	}
+
+	i.Lock()
+	defer i.Unlock()
+
+	if !i.happy {
+		return nil, errFail
+	}
+
+	matchers, err := cardinalitypb.FromLabelMatchers(req.GetMatchers())
+	if err != nil {
+		return nil, err
+	}
+	groupBy := req.GroupBy
+	if groupBy == "" {
+		groupBy = model.MetricNameLabel
+	}
+	counts := map[string]int64{}
+	hashes := map[string][]uint64{}
+	if len(i.timeseries) == 0 {
+		// Like an ingester with no TSDB for the tenant.
+		return &client.SeriesCountsResponse{}, nil
+	}
+	resp := &client.SeriesCountsResponse{}
+	for _, ts := range i.timeseries {
+		if !match(ts.Labels, matchers) {
+			continue
+		}
+		lset := mimirpb.FromLabelAdaptersToLabels(ts.Labels)
+		v := lset.Get(groupBy)
+		resp.SeriesCounted++
+		if req.Hashes {
+			hashes[v] = append(hashes[v], labels.StableHash(lset))
+		} else {
+			counts[v]++
+		}
+	}
+	for v, n := range counts {
+		resp.Groups = append(resp.Groups, &cardinalitypb.SeriesCountGroup{Value: v, Count: n})
+	}
+	for v, h := range hashes {
+		resp.Groups = append(resp.Groups, &cardinalitypb.SeriesCountGroup{Value: v, Hashes: h})
+	}
+	return resp, nil
+}
+
+type seriesCountsStream struct {
+	grpc.ClientStream
+	i       int
+	results []*client.SeriesCountsResponse
+}
+
+func (s *seriesCountsStream) Recv() (*client.SeriesCountsResponse, error) {
+	if s.i >= len(s.results) {
+		return nil, io.EOF
+	}
+	r := s.results[s.i]
+	s.i++
+	return r, nil
 }
 
 type labelValuesCardinalityStream struct {
