@@ -8,11 +8,13 @@ import (
 	"math"
 	"math/rand/v2"
 	"os"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1406,7 +1408,7 @@ func TestEngineQuerierKeepsTheChunkFilesItReadMapped(t *testing.T) {
 	e.store.reads.mu.Lock()
 	defer e.store.reads.mu.Unlock()
 	require.Empty(t, e.store.reads.queue)
-	require.Empty(t, e.store.reads.active)
+	require.Empty(t, e.store.reads.retired)
 }
 
 func TestReadGuardReleasesOnceTheQueriesBeforeAreDone(t *testing.T) {
@@ -1425,6 +1427,63 @@ func TestReadGuardReleasesOnceTheQueriesBeforeAreDone(t *testing.T) {
 	// Without queries, a release runs right away.
 	g.release(func() { released++ })
 	require.Equal(t, 3, released)
+}
+
+// Queries that enter and leave while releases come in never have what a release releases while they read it.
+func TestReadGuardUnderConcurrentQueries(t *testing.T) {
+	var g readGuard
+	var registered, released [64]atomic.Bool
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	failed := make(chan string, 1)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				epoch := g.enter()
+				// What is released after the query entered stays until it leaves.
+				var after []int
+				for index := range registered {
+					if !registered[index].Load() {
+						after = append(after, index)
+					}
+				}
+				runtime.Gosched()
+				for _, index := range after {
+					if released[index].Load() {
+						select {
+						case failed <- fmt.Sprintf("release %d ran while a query that entered before it read", index):
+						default:
+						}
+					}
+				}
+				g.leave(epoch)
+			}
+		}()
+	}
+	for index := range released {
+		registered[index].Store(true)
+		g.release(func() { released[index].Store(true) })
+		time.Sleep(100 * time.Microsecond)
+	}
+	close(stop)
+	wg.Wait()
+	select {
+	case message := <-failed:
+		t.Fatal(message)
+	default:
+	}
+	for index := range released {
+		require.True(t, released[index].Load(), "release %d runs once the queries are done", index)
+	}
+	require.Empty(t, g.retired)
+	require.Empty(t, g.queue)
 }
 
 // An index reader answers each value of a label from the postings of all of them once asked for a second, as it

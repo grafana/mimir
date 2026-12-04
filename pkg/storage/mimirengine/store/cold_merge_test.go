@@ -426,7 +426,6 @@ func TestColdMatchMaskAcrossQueryRangesAndShards(t *testing.T) {
 				table := block.tenant(e.tenantID)
 				if table != nil {
 					table.candidatesCache = nil
-					table.candidatesPrevious = nil
 				}
 			}
 		}
@@ -472,7 +471,6 @@ func TestColdMatchMaskConcurrentEviction(t *testing.T) {
 				if worker == 0 && n%3 == 0 {
 					table.candidatesLock.Lock()
 					table.candidatesCache = nil
-					table.candidatesPrevious = nil
 					table.candidatesLock.Unlock()
 				}
 				compiled := first

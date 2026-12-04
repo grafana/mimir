@@ -57,11 +57,12 @@ type coldTenantIndex struct {
 	nameMatchesLock sync.Mutex
 	nameMatches     map[nameMatcherKey][]uint32
 	// The candidates of the selectors that came in again, by their key: the block never changes, and most selectors
-	// have none in most blocks. In two generations: once the current one is full, it becomes the previous one, whose
-	// selectors that come in again move back to the current one, so a burst of new selectors leaves those in use.
-	candidatesLock     sync.RWMutex
-	candidatesCache    map[uint64]cachedCandidates
-	candidatesPrevious map[uint64]cachedCandidates
+	// have none in most blocks. Once full, the ones that came in again since it last was stay and the others make room,
+	// so a burst of new selectors leaves those in use. A select of a kept selector only reads it and marks the entry:
+	// a hot selector's selects come in together, and the table's other selects would wait for them to take the write
+	// lock.
+	candidatesLock  sync.RWMutex
+	candidatesCache map[uint64]*cachedCandidates
 	// Which series the latest label windows see, by window, oldest first.
 	windowsSeenLock sync.Mutex
 	windowsSeen     []*windowSeen
@@ -722,7 +723,7 @@ func (b *coldBlock) listLen(table *coldTenantIndex, offset uint32) int {
 }
 
 // maxCachedCandidates is how many candidates a selector's list can have to be kept, and maxCachedSelectorsPerBlock how many
-// selectors each generation of a block's kept lists has.
+// selectors that came in again a block's kept lists keep when they make room, at twice as many.
 const (
 	maxCachedCandidates        = 64
 	maxCachedSelectorsPerBlock = 128
@@ -731,10 +732,13 @@ const (
 // cachedCandidates is a selector's candidates in a tenant's table of a block, with the selector's matchers, which tell it
 // apart from another of the same id.
 type cachedCandidates struct {
-	parts      []selectorPart
-	list       []uint32
-	matched    uint64
-	matchedSet bool
+	parts []selectorPart
+	list  []uint32
+	// Which candidates match the selector, a bit each, once matchedSet: set by the first select that checked them.
+	matched    atomic.Uint64
+	matchedSet atomic.Bool
+	// Whether a select came in again for it since the candidates last made room.
+	used atomic.Bool
 }
 
 // coldSelector is a query's selector as the blocks' candidates caches keep it. The query makes its parts once, and the
@@ -775,41 +779,51 @@ func (s *coldSelector) keptParts() []selectorPart {
 }
 
 func (b *coldBlock) lookupCandidatesIn(table *coldTenantIndex, tenant string, selector *coldSelector, matchers []compiledMatcher) ([]uint32, bool, uint64, bool) {
-	table.candidatesLock.RLock()
-	cached, ok := table.candidatesCache[selector.id]
-	previous := false
-	if !ok {
-		cached, ok = table.candidatesPrevious[selector.id]
-		previous = ok
+	list, kept := b.keptCandidatesIn(table, tenant, selector, matchers)
+	if kept == nil {
+		return list, false, 0, false
 	}
+	// The bits are set before they are said to be.
+	ready := kept.matchedSet.Load()
+	return list, true, kept.matched.Load(), ready
+}
+
+// keptCandidatesIn returns the selector's candidates in the table, with what is kept of them, or nil when they were not.
+func (b *coldBlock) keptCandidatesIn(table *coldTenantIndex, tenant string, selector *coldSelector, matchers []compiledMatcher) ([]uint32, *cachedCandidates) {
+	table.candidatesLock.RLock()
+	cached := table.candidatesCache[selector.id]
 	table.candidatesLock.RUnlock()
-	if ok && selector.same(cached.parts) {
-		if previous {
-			table.candidatesLock.Lock()
-			table.keepCandidates(selector.id, cached)
-			table.candidatesLock.Unlock()
+	if cached != nil && selector.same(cached.parts) {
+		// Read first: a selector's selects all mark it, which writing every time would bounce between their cores.
+		if !cached.used.Load() {
+			cached.used.Store(true)
 		}
-		return cached.list, true, cached.matched, cached.matchedSet
+		return cached.list, cached
 	}
 	list, _, inRoom := b.candidatesInto(tenant, matchers, selector.room)
-	if !ok && len(list) <= maxCachedCandidates {
+	if cached == nil && len(list) <= maxCachedCandidates {
 		if inRoom {
 			// The next block's candidates go in the room.
 			list = slices.Clone(list)
 		}
 		table.candidatesLock.Lock()
-		table.keepCandidates(selector.id, cachedCandidates{parts: selector.keptParts(), list: list})
+		table.keepCandidates(selector.id, &cachedCandidates{parts: selector.keptParts(), list: list})
 		table.candidatesLock.Unlock()
 	}
-	return list, false, 0, false
+	return list, nil
 }
 
 // Immutable blocks can remember label matches; time and query-shard checks still run per request.
 func (b *coldBlock) matchedCachedIn(table *coldTenantIndex, tenant string, selector *coldSelector, matchers []compiledMatcher) ([]uint32, bool, uint64, bool) {
-	list, hit, matched, ready := b.lookupCandidatesIn(table, tenant, selector, matchers)
+	list, kept := b.keptCandidatesIn(table, tenant, selector, matchers)
+	if kept == nil {
+		return list, false, 0, false
+	}
+	ready := kept.matchedSet.Load()
+	matched := kept.matched.Load()
 	// One bit per candidate avoids keeping a second list of series indexes.
-	if ready || !hit || len(list) > 64 {
-		return list, hit, matched, ready
+	if ready || len(list) > 64 {
+		return list, true, matched, ready
 	}
 	verdicts := newRegexVerdicts(selector.matchers)
 	for i, at := range list {
@@ -818,25 +832,27 @@ func (b *coldBlock) matchedCachedIn(table *coldTenantIndex, tenant string, selec
 			matched |= uint64(1) << i
 		}
 	}
-	table.candidatesLock.Lock()
-	cached, ok := table.candidatesCache[selector.id]
-	if !ok {
-		cached, ok = table.candidatesPrevious[selector.id]
-	}
-	// Eviction and reinsertion may have chosen a different posting list for the same selector.
-	if ok && len(cached.list) == len(list) && (len(list) == 0 || &cached.list[0] == &list[0]) && selector.same(cached.parts) {
-		cached.matched, cached.matchedSet = matched, true
-		table.keepCandidates(selector.id, cached)
-	}
-	table.candidatesLock.Unlock()
-	return list, hit, matched, true
+	// The bits are of the entry's own list: selects that check it at once find the same bits.
+	kept.matched.Store(matched)
+	kept.matchedSet.Store(true)
+	return list, true, matched, true
 }
 
-// keepCandidates keeps a selector's candidates in the current generation, with the table's candidates lock held.
-func (table *coldTenantIndex) keepCandidates(id uint64, cached cachedCandidates) {
-	if table.candidatesCache == nil || len(table.candidatesCache) >= maxCachedSelectorsPerBlock {
-		// Not sized for a generation: most blocks keep a few selectors, which a small map finds in one probe.
-		table.candidatesPrevious, table.candidatesCache = table.candidatesCache, map[uint64]cachedCandidates{}
+// keepCandidates keeps a selector's candidates, with the table's candidates lock held.
+func (table *coldTenantIndex) keepCandidates(id uint64, cached *cachedCandidates) {
+	if len(table.candidatesCache) >= 2*maxCachedSelectorsPerBlock {
+		kept := make(map[uint64]*cachedCandidates, maxCachedSelectorsPerBlock)
+		for key, entry := range table.candidatesCache {
+			if len(kept) < maxCachedSelectorsPerBlock && entry.used.Load() {
+				entry.used.Store(false)
+				kept[key] = entry
+			}
+		}
+		table.candidatesCache = kept
+	}
+	if table.candidatesCache == nil {
+		// Not sized: most blocks keep a few selectors, which a small map finds in one probe.
+		table.candidatesCache = map[uint64]*cachedCandidates{}
 	}
 	table.candidatesCache[id] = cached
 }
