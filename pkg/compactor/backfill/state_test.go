@@ -13,33 +13,38 @@ import (
 	"github.com/thanos-io/objstore"
 )
 
-func TestPhases(t *testing.T) {
+func TestCurrentPhase(t *testing.T) {
 	cases := map[string]struct {
-		phases        []string
-		expectCurrent string
-		expectEnded   bool
-		expectActive  bool
+		markers     []string
+		expectPhase Phase
+		expectFound bool
+		expectFinal bool
 	}{
-		"none":                          {},
-		"uploading":                     {phases: []string{PhaseUpload}, expectCurrent: PhaseUpload, expectActive: true},
-		"copying":                       {phases: []string{PhaseUpload, PhaseValidate, PhaseCompact, PhaseCopy}, expectCurrent: PhaseCopy, expectActive: true},
-		"canceled while copying":        {phases: []string{PhaseUpload, PhaseValidate, PhaseCompact, PhaseCopy, PhaseCanceled}, expectCurrent: PhaseCanceled, expectEnded: true},
-		"failed and canceled":           {phases: []string{PhaseUpload, PhaseValidate, PhaseCanceled, PhaseFailed}, expectCurrent: PhaseFailed, expectEnded: true},
-		"succeeded, failed, canceled":   {phases: []string{PhaseUpload, PhaseCanceled, PhaseFailed, PhaseSucceeded}, expectCurrent: PhaseSucceeded, expectEnded: true},
-		"end marker without backfill":   {phases: []string{PhaseCanceled}, expectCurrent: PhaseCanceled, expectEnded: true},
-		"validate without backfill":     {phases: []string{PhaseValidate}, expectCurrent: PhaseValidate},
-		"unknown marker is not counted": {phases: []string{"other"}},
+		"none":                         {},
+		"uploading":                    {markers: []string{"upload"}, expectPhase: PhaseUpload, expectFound: true},
+		"copying":                      {markers: []string{"upload", "validate", "compact", "copy"}, expectPhase: PhaseCopy, expectFound: true},
+		"canceled while copying":       {markers: []string{"upload", "validate", "compact", "copy", "canceled"}, expectPhase: PhaseCanceled, expectFound: true, expectFinal: true},
+		"failed and canceled":          {markers: []string{"upload", "validate", "canceled", "failed"}, expectPhase: PhaseFailed, expectFound: true, expectFinal: true},
+		"succeeded, failed, canceled":  {markers: []string{"upload", "canceled", "failed", "succeeded"}, expectPhase: PhaseSucceeded, expectFound: true, expectFinal: true},
+		"unknown marker is ignored":    {markers: []string{"upload", "other"}, expectPhase: PhaseUpload, expectFound: true},
+		"later markers without upload": {markers: []string{"validate", "canceled"}},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			phases := Phases{}
-			for _, phase := range tc.phases {
-				phases[phase] = struct{}{}
+			bkt := objstore.NewInMemBucket()
+			id := uuid.Must(uuid.NewV7())
+			for _, marker := range tc.markers {
+				require.NoError(t, bkt.Upload(t.Context(), path.Join(id.String(), phasesPathPrefix, marker), strings.NewReader("{}")))
 			}
-			assert.Equal(t, tc.expectCurrent, phases.Current())
-			assert.Equal(t, tc.expectEnded, phases.Ended())
-			assert.Equal(t, tc.expectActive, phases.Active())
+
+			phase, found, err := CurrentPhase(t.Context(), bkt, id)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectFound, found)
+			if found {
+				assert.Equal(t, tc.expectPhase, phase)
+				assert.Equal(t, tc.expectFinal, phase.IsFinal())
+			}
 		})
 	}
 }
@@ -56,7 +61,7 @@ func TestListBackfills(t *testing.T) {
 		"{" + newer.String() + "}",
 		"not-a-uuid",
 	} {
-		require.NoError(t, bkt.Upload(t.Context(), path.Join(dir, phasesPathPrefix, PhaseUpload), strings.NewReader("")))
+		require.NoError(t, bkt.Upload(t.Context(), path.Join(dir, phasesPathPrefix, PhaseUpload.String()), strings.NewReader("")))
 	}
 	require.NoError(t, bkt.Upload(t.Context(), older.String()+"-file", strings.NewReader("")))
 

@@ -16,15 +16,50 @@ import (
 	"github.com/thanos-io/objstore"
 )
 
+type Phase int
+
 const (
-	PhaseUpload    = "upload"
-	PhaseValidate  = "validate"
-	PhaseCompact   = "compact"
-	PhaseCopy      = "copy"
-	PhaseCanceled  = "canceled"
-	PhaseFailed    = "failed"
-	PhaseSucceeded = "succeeded"
+	PhaseUpload Phase = iota + 1
+	PhaseValidate
+	PhaseCompact
+	PhaseCopy
+	PhaseCanceled
+	PhaseFailed
+	PhaseSucceeded
 )
+
+func (p Phase) String() string {
+	switch p {
+	case PhaseUpload:
+		return "upload"
+	case PhaseValidate:
+		return "validate"
+	case PhaseCompact:
+		return "compact"
+	case PhaseCopy:
+		return "copy"
+	case PhaseCanceled:
+		return "canceled"
+	case PhaseFailed:
+		return "failed"
+	case PhaseSucceeded:
+		return "succeeded"
+	}
+	return "unknown"
+}
+
+func (p Phase) IsFinal() bool {
+	return p >= PhaseCanceled
+}
+
+func parsePhase(name string) (Phase, bool) {
+	for p := PhaseUpload; p <= PhaseSucceeded; p++ {
+		if p.String() == name {
+			return p, true
+		}
+	}
+	return 0, false
+}
 
 const (
 	phasesPathPrefix = "phases"
@@ -36,36 +71,8 @@ type PhaseMarker struct {
 	Reason string    `json:"reason,omitempty"`
 }
 
-type Phases map[string]struct{}
-
-func (p Phases) Current() string {
-	for _, phase := range []string{PhaseSucceeded, PhaseFailed, PhaseCanceled, PhaseCopy, PhaseCompact, PhaseValidate, PhaseUpload} {
-		if _, ok := p[phase]; ok {
-			return phase
-		}
-	}
-	return ""
-}
-
-func (p Phases) Ended() bool {
-	switch p.Current() {
-	case PhaseCanceled, PhaseFailed, PhaseSucceeded:
-		return true
-	}
-	return false
-}
-
-func (p Phases) Started() bool {
-	_, ok := p[PhaseUpload]
-	return ok
-}
-
-func (p Phases) Active() bool {
-	return p.Started() && !p.Ended()
-}
-
-func PhaseMarkerPath(backfillID uuid.UUID, phase string) string {
-	return path.Join(backfillID.String(), phasesPathPrefix, phase)
+func PhaseMarkerPath(backfillID uuid.UUID, phase Phase) string {
+	return path.Join(backfillID.String(), phasesPathPrefix, phase.String())
 }
 
 func DataPrefix(backfillID uuid.UUID) string {
@@ -91,17 +98,22 @@ func ListBackfills(ctx context.Context, bkt objstore.BucketReader) ([]uuid.UUID,
 	return ids, nil
 }
 
-func ListPhases(ctx context.Context, bkt objstore.BucketReader, backfillID uuid.UUID) (Phases, error) {
+func CurrentPhase(ctx context.Context, bkt objstore.BucketReader, backfillID uuid.UUID) (phase Phase, found bool, err error) {
 	prefix := path.Join(backfillID.String(), phasesPathPrefix) + objstore.DirDelim
-	phases := Phases{}
-	err := bkt.Iter(ctx, prefix, func(name string) error {
-		phases[strings.TrimPrefix(name, prefix)] = struct{}{}
+	err = bkt.Iter(ctx, prefix, func(name string) error {
+		p, ok := parsePhase(strings.TrimPrefix(name, prefix))
+		if !ok {
+			return nil
+		}
+		// Markers accumulate, so the upload marker is always there unless a cleanup has started.
+		found = found || p == PhaseUpload
+		phase = max(phase, p)
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to list phase markers: %w", err)
+		return 0, false, fmt.Errorf("failed to list phase markers: %w", err)
 	}
-	return phases, nil
+	return phase, found, nil
 }
 
 func ActiveBackfill(ctx context.Context, bkt objstore.BucketReader) (uuid.UUID, bool, error) {
@@ -110,18 +122,18 @@ func ActiveBackfill(ctx context.Context, bkt objstore.BucketReader) (uuid.UUID, 
 		return uuid.UUID{}, false, err
 	}
 	for _, id := range ids {
-		phases, err := ListPhases(ctx, bkt, id)
+		phase, found, err := CurrentPhase(ctx, bkt, id)
 		if err != nil {
 			return uuid.UUID{}, false, err
 		}
-		if phases.Active() {
+		if found && !phase.IsFinal() {
 			return id, true, nil
 		}
 	}
 	return uuid.UUID{}, false, nil
 }
 
-func ReadPhaseMarker(ctx context.Context, bkt objstore.BucketReader, backfillID uuid.UUID, phase string) (PhaseMarker, bool, error) {
+func ReadPhaseMarker(ctx context.Context, bkt objstore.BucketReader, backfillID uuid.UUID, phase Phase) (PhaseMarker, bool, error) {
 	r, err := bkt.Get(ctx, PhaseMarkerPath(backfillID, phase))
 	if err != nil {
 		if bkt.IsObjNotFoundErr(err) {
@@ -138,7 +150,7 @@ func ReadPhaseMarker(ctx context.Context, bkt objstore.BucketReader, backfillID 
 	return m, true, nil
 }
 
-func CreatePhaseMarker(ctx context.Context, bkt objstore.Bucket, backfillID uuid.UUID, phase string, m PhaseMarker) error {
+func CreatePhaseMarker(ctx context.Context, bkt objstore.Bucket, backfillID uuid.UUID, phase Phase, m PhaseMarker) error {
 	name := PhaseMarkerPath(backfillID, phase)
 	exists, err := bkt.Exists(ctx, name)
 	if err != nil {

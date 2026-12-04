@@ -144,8 +144,8 @@ func (a *API) Finish(w http.ResponseWriter, r *http.Request) {
 	}
 	logger := log.With(b.logger, "operation", "finish backfill")
 
-	if b.phases.Ended() {
-		http.Error(w, fmt.Sprintf("backfill has ended: %s", b.phases.Current()), http.StatusConflict)
+	if b.phase.IsFinal() {
+		http.Error(w, fmt.Sprintf("backfill has ended: %s", b.phase), http.StatusConflict)
 		return
 	}
 
@@ -166,8 +166,8 @@ func (a *API) Cancel(w http.ResponseWriter, r *http.Request) {
 	}
 	logger := log.With(b.logger, "operation", "cancel backfill")
 
-	if current := b.phases.Current(); b.phases.Ended() && current != PhaseCanceled {
-		http.Error(w, fmt.Sprintf("backfill has ended: %s", current), http.StatusConflict)
+	if b.phase.IsFinal() && b.phase != PhaseCanceled {
+		http.Error(w, fmt.Sprintf("backfill has ended: %s", b.phase), http.StatusConflict)
 		return
 	}
 
@@ -192,17 +192,16 @@ func (a *API) Status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	phase := b.phases.Current()
-	m, found, err := ReadPhaseMarker(r.Context(), b.bkt, b.id, phase)
+	m, found, err := ReadPhaseMarker(r.Context(), b.bkt, b.id, b.phase)
 	if err == nil && !found {
-		err = fmt.Errorf("%s marker not found", phase)
+		err = fmt.Errorf("%s marker not found", b.phase)
 	}
 	if err != nil {
 		writeInternalError(w, log.With(b.logger, "operation", "backfill status"), "failed to read phase marker", err)
 		return
 	}
 
-	util.WriteJSONResponse(w, statusResult{Phase: phase, PhaseMarker: m})
+	util.WriteJSONResponse(w, statusResult{Phase: b.phase.String(), PhaseMarker: m})
 }
 
 // StartBlockUpload is accepted only in the upload phase.
@@ -226,7 +225,7 @@ func (a *API) serveBlockRequest(w http.ResponseWriter, r *http.Request, handle f
 	if !ok {
 		return
 	}
-	if b.phases.Current() != PhaseUpload {
+	if b.phase != PhaseUpload {
 		http.Error(w, errNoLongerAcceptingBlocks.Error(), http.StatusGone)
 		return
 	}
@@ -259,9 +258,9 @@ func (a *API) watchBlockRequest(ctx context.Context, cancel context.CancelCauseF
 		}
 
 		checkCtx, cancelCheck := context.WithTimeout(ctx, BlockRequestCheckInterval)
-		phases, err := ListPhases(checkCtx, b.bkt, b.id)
+		phase, found, err := CurrentPhase(checkCtx, b.bkt, b.id)
 		cancelCheck()
-		if err == nil && phases.Current() != PhaseUpload {
+		if err == nil && (!found || phase != PhaseUpload) {
 			err = errNoLongerAcceptingBlocks
 		}
 		if err != nil {
@@ -278,7 +277,7 @@ func (a *API) watchBlockRequest(ctx context.Context, cancel context.CancelCauseF
 type backfillState struct {
 	bkt    objstore.Bucket
 	id     uuid.UUID
-	phases Phases
+	phase  Phase
 	logger log.Logger
 }
 
@@ -296,17 +295,17 @@ func (a *API) loadBackfill(w http.ResponseWriter, r *http.Request) (backfillStat
 	}
 	logger := log.With(util_log.WithContext(ctx, a.logger), "backfill_job", jobID)
 
-	phases, err := ListPhases(ctx, bkt, jobID)
+	phase, found, err := CurrentPhase(ctx, bkt, jobID)
 	if err != nil {
 		writeInternalError(w, logger, "failed to read backfill", err)
 		return backfillState{}, false
 	}
-	if !phases.Started() {
+	if !found {
 		http.Error(w, errBackfillNotFound.Error(), http.StatusNotFound)
 		return backfillState{}, false
 	}
 
-	return backfillState{bkt: bkt, id: jobID, phases: phases, logger: logger}, true
+	return backfillState{bkt: bkt, id: jobID, phase: phase, logger: logger}, true
 }
 
 func (a *API) tenantBucket(ctx context.Context) (objstore.Bucket, error) {
