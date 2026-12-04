@@ -943,12 +943,11 @@ func TestConfig_ValidateIdleTimeout(t *testing.T) {
 	}{
 		{idleTimeout: time.Nanosecond},
 		{idleTimeout: 20 * time.Minute},
-		{idleTimeout: time.Hour - time.Nanosecond},
-		{idleTimeout: 0, expectedErr: `invalid usage-tracker idle timeout "0s", should be greater than 0 and less than 1 hour`},
-		{idleTimeout: -time.Minute, expectedErr: `invalid usage-tracker idle timeout "-1m0s", should be greater than 0 and less than 1 hour`},
-		// clock.Minutes only order values less than an hour apart, so cleanup with an idle timeout of an hour would
-		// remove a series tracked while it runs.
-		{idleTimeout: time.Hour, expectedErr: `invalid usage-tracker idle timeout "1h0m0s", should be greater than 0 and less than 1 hour`},
+		{idleTimeout: 59 * time.Minute},
+		{idleTimeout: 0, expectedErr: `invalid usage-tracker idle timeout "0s", should be greater than 0 and at most 59m0s`},
+		{idleTimeout: -time.Minute, expectedErr: `invalid usage-tracker idle timeout "-1m0s", should be greater than 0 and at most 59m0s`},
+		{idleTimeout: 59*time.Minute + time.Nanosecond, expectedErr: `invalid usage-tracker idle timeout "59m0.000000001s", should be greater than 0 and at most 59m0s`},
+		{idleTimeout: time.Hour, expectedErr: `invalid usage-tracker idle timeout "1h0m0s", should be greater than 0 and at most 59m0s`},
 	} {
 		t.Run(tc.idleTimeout.String(), func(t *testing.T) {
 			cfg := newTestUsageTrackerConfig(t, "usage-tracker-zone-a-0", "zone-a", nil, nil, cluster)
