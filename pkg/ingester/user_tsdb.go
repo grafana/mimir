@@ -15,7 +15,6 @@ import (
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/ring"
-	"github.com/oklog/ulid/v2"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/labels"
@@ -95,7 +94,7 @@ type ownedSeriesState struct {
 
 type userTSDB struct {
 	cfg            *Config
-	db             *tsdb.DB
+	db             tenantEngine
 	userID         string
 	activeSeries   *activeseries.ActiveSeries
 	seriesInMetric *metricCounter
@@ -114,9 +113,6 @@ type userTSDB struct {
 	// Used to detect idle TSDBs.
 	lastUpdate atomic.Int64
 
-	// Thanos shipper used to upload blocks to the storage.
-	shipper BlocksUploader
-
 	// When deletion marker is found for the tenant (checked before shipping),
 	// shipping stops and TSDB is closed before reaching idle timeout time (if enabled).
 	deletionMarkFound atomic.Bool
@@ -127,16 +123,17 @@ type userTSDB struct {
 	// Unix timestamp (milliseconds) of last early head compaction (any type).
 	lastEarlyCompaction atomic.Int64
 
+	// Number of PostDeletion calls since the last compaction completed.
+	pendingSeriesRemovals atomic.Int64
+
+	// Unix timestamp (milliseconds) of the time that the last compaction which removed series completed.
+	lastSeriesRemovalMs atomic.Int64
+
+	seriesRefHistory *seriesRefHistory
+
 	// for statistics
 	ingestedAPISamples  *util_math.EwmaRate
 	ingestedRuleSamples *util_math.EwmaRate
-
-	// Block min retention
-	blockMinRetention time.Duration
-
-	// Cached shipped blocks.
-	shippedBlocksMtx sync.Mutex
-	shippedBlocks    map[ulid.ULID]time.Time
 
 	useOwnedSeriesForLimits bool
 
@@ -171,7 +168,7 @@ type userTSDB struct {
 // generateHeadStatistics generates statistics for this user's head block.
 func (u *userTSDB) generateHeadStatistics() error {
 	// Open head block
-	head := u.db.Head()
+	head := u.prometheusDB().Head()
 	indexReader, err := head.Index()
 	if err != nil {
 		return fmt.Errorf("failed to open TSDB head index reader: %w", err)
@@ -202,45 +199,46 @@ func (u *userTSDB) getIndexLookupPlannerFunc() tsdb.IndexLookupPlannerFunc {
 	}
 }
 
-func (u *userTSDB) Appender(ctx context.Context) storage.AppenderV2 {
-	return u.db.AppenderV2(ctx)
+func (u *userTSDB) engine() tenantEngine {
+	return u.db
+}
+
+// prometheusDB is for callers that still depend on Prometheus TSDB internals.
+func (u *userTSDB) prometheusDB() *tsdb.DB {
+	return u.prometheus().db
+}
+
+func (u *userTSDB) prometheus() *prometheusEngine {
+	return u.db.(*prometheusEngine)
 }
 
 // Querier returns a new querier over the data partition for the given time range.
 func (u *userTSDB) Querier(mint, maxt int64) (storage.Querier, error) {
-	return u.db.Querier(mint, maxt)
+	return u.engine().Querier(mint, maxt)
 }
 
 func (u *userTSDB) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
-	return u.db.ChunkQuerier(mint, maxt)
+	return u.engine().ChunkQuerier(mint, maxt, false)
 }
 
 func (u *userTSDB) UnorderedChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
-	return u.db.UnorderedChunkQuerier(mint, maxt)
+	return u.engine().ChunkQuerier(mint, maxt, true)
 }
 
 func (u *userTSDB) ExemplarQuerier(ctx context.Context) (storage.ExemplarQuerier, error) {
-	return u.db.ExemplarQuerier(ctx)
+	return u.engine().ExemplarQuerier(ctx)
 }
 
-func (u *userTSDB) Head() *tsdb.Head {
+func (u *userTSDB) Head() engineHead {
 	return u.db.Head()
 }
 
-func (u *userTSDB) Blocks() []*tsdb.Block {
-	return u.db.Blocks()
-}
-
 func (u *userTSDB) Close() error {
-	return u.db.Close()
+	return u.engine().Close()
 }
 
 func (u *userTSDB) Compact() error {
-	return u.db.Compact(context.Background())
-}
-
-func (u *userTSDB) StartTime() (int64, error) {
-	return u.db.StartTime()
+	return u.engine().Compact(context.Background())
 }
 
 // changeState atomically compare-and-swap the current state, and returns state after the operation.
@@ -283,13 +281,24 @@ func (u *userTSDB) setClosingState() {
 	}
 }
 
+// updateLastSeriesRemoval sets the last series removal to now when the head removed series since the last call.
+// Call it after each compaction completes, because the head removes postings after it calls PostDeletion.
+// Only the compaction goroutine calls it, thus no PostDeletion call can occur between the load and the reset.
+func (u *userTSDB) updateLastSeriesRemoval() {
+	if u.pendingSeriesRemovals.Load() > 0 {
+		// Store the time before the reset. Thus labelChurn always sees a pending removal or a new time.
+		u.lastSeriesRemovalMs.Store(time.Now().UnixMilli())
+		u.pendingSeriesRemovals.Store(0)
+	}
+}
+
 // compactHead triggers a forced compaction of the TSDB Head. This function compacts the in-order Head
 // block with the specified block duration and the OOO Head block at the chunk range duration, to avoid
 // having huge blocks.
 //
 // The input forcedMaxTime allows to specify the maximum timestamp of samples compacted from the
 // in-order Head. You can pass math.MaxInt64 to compact the entire in-order Head.
-func (u *userTSDB) compactHead(blockDuration, forcedCompactionMaxTime int64) error {
+func (u *userTSDB) compactHead(forcedCompactionMaxTime int64) error {
 	if ok, s := u.changeStateToForcedCompaction(active, forcedCompactionMaxTime); !ok {
 		return fmt.Errorf("TSDB head cannot be compacted because it is not in active state (possibly being closed or blocks shipping in progress): %s", s.String())
 	}
@@ -302,25 +311,7 @@ func (u *userTSDB) compactHead(blockDuration, forcedCompactionMaxTime int64) err
 	// (requests appending samples older than forcedMaxTime will fail until forced compaction is completed).
 	u.inFlightAppendsStartedBeforeForcedCompaction.Wait()
 
-	// Compact the TSDB head.
-	h := u.Head()
-	for {
-		blockMinTime, blockMaxTime, isValid, isLast := nextForcedHeadCompactionRange(blockDuration, h.MinTime(), h.MaxTime(), forcedCompactionMaxTime)
-		if !isValid {
-			break
-		}
-
-		if err := u.db.CompactHead(tsdb.NewRangeHead(h, blockMinTime, blockMaxTime)); err != nil {
-			return err
-		}
-
-		// Do not check again if it was the last range.
-		if isLast {
-			break
-		}
-	}
-
-	return u.db.CompactOOOHead(context.Background())
+	return u.engine().Flush(context.Background(), forcedCompactionMaxTime)
 }
 
 // nextForcedHeadCompactionRange computes the next TSDB head range to compact when a forced compaction
@@ -420,6 +411,9 @@ func (u *userTSDB) PostCreation(metric labels.Labels) {
 // PostDeletion implements tsdb.SeriesLifecycleCallback.
 func (u *userTSDB) PostDeletion(metrics map[chunks.HeadSeriesRef]labels.Labels) {
 	u.instanceSeriesCount.Sub(int64(len(metrics)))
+	if len(metrics) > 0 {
+		u.pendingSeriesRemovals.Inc()
+	}
 
 	for _, lbls := range metrics {
 		metricName, err := extract.MetricNameFromLabels(lbls)
@@ -434,87 +428,6 @@ func (u *userTSDB) PostDeletion(metrics map[chunks.HeadSeriesRef]labels.Labels) 
 	// Instead, we recompute owned series after each compaction.
 
 	u.activeSeries.PostDeletion(metrics)
-}
-
-// blocksToDelete filters the input blocks and returns the blocks which are safe to be deleted from the ingester.
-func (u *userTSDB) blocksToDelete(blocks []*tsdb.Block) map[ulid.ULID]struct{} {
-	if u.db == nil {
-		return nil
-	}
-
-	deletable := tsdb.DefaultBlocksToDelete(u.db)(blocks)
-	result := map[ulid.ULID]struct{}{}
-	deadline := time.Now().Add(-u.blockMinRetention)
-
-	// The shipper enabled case goes first because its common in the way we run the ingesters
-	if u.shipper != nil {
-		shippedBlocks := u.getCachedShippedBlocks()
-
-		for blockID := range deletable {
-			shippedBlockTime, ok := shippedBlocks[blockID]
-			if ok && shippedBlockTime.Before(deadline) {
-				result[blockID] = struct{}{}
-			}
-		}
-		return result
-	}
-
-	for blockID := range deletable {
-		blockCreationTime := time.UnixMilli(int64(blockID.Time()))
-		if blockCreationTime.Before(deadline) {
-			result[blockID] = struct{}{}
-		}
-	}
-
-	return result
-}
-
-// updateCachedShippedBlocks reads the shipper meta file and updates the cached shipped blocks.
-func (u *userTSDB) updateCachedShippedBlocks() error {
-	shippedBlocks, err := readShippedBlocks(u.db.Dir())
-	if err != nil {
-		return err
-	}
-
-	// Cache it.
-	u.shippedBlocksMtx.Lock()
-	u.shippedBlocks = shippedBlocks
-	u.shippedBlocksMtx.Unlock()
-
-	return nil
-}
-
-// getCachedShippedBlocks returns the cached shipped blocks.
-func (u *userTSDB) getCachedShippedBlocks() map[ulid.ULID]time.Time {
-	u.shippedBlocksMtx.Lock()
-	defer u.shippedBlocksMtx.Unlock()
-
-	// It's safe to directly return the map because it's never updated in-place.
-	return u.shippedBlocks
-}
-
-// getOldestUnshippedBlockTime returns the unix timestamp with milliseconds precision of the oldest
-// TSDB block not shipped to the storage yet, or 0 if all blocks have been shipped.
-func (u *userTSDB) getOldestUnshippedBlockTime() uint64 {
-	// When shipping is disabled, always return 0 because the concept of "unshipped" doesn't apply.
-	if u.shipper == nil {
-		return 0
-	}
-
-	shippedBlocks := u.getCachedShippedBlocks()
-	oldestTs := uint64(0)
-
-	for _, b := range u.Blocks() {
-		if _, ok := shippedBlocks[b.Meta().ULID]; ok {
-			continue
-		}
-
-		if oldestTs == 0 || b.Meta().ULID.Time() < oldestTs {
-			oldestTs = b.Meta().ULID.Time()
-		}
-	}
-
-	return oldestTs
 }
 
 func (u *userTSDB) isIdle(now time.Time, idle time.Duration) bool {
@@ -545,7 +458,7 @@ func (u *userTSDB) shouldCloseTSDB(idleTimeout time.Duration) tsdbCloseCheckResu
 	}
 
 	// Ensure that all blocks have been shipped.
-	if oldest := u.getOldestUnshippedBlockTime(); oldest > 0 {
+	if oldest := u.engine().OldestUnshippedBlockTime(); oldest > 0 {
 		return tsdbNotShipped
 	}
 
@@ -764,7 +677,7 @@ func (u *userTSDB) computeOwnedSeries() int {
 		u.activeSeries.Clear()
 	}
 
-	idx := u.Head().MustIndex()
+	idx := u.prometheusDB().Head().MustIndex()
 	defer idx.Close()
 
 	count := 0
@@ -776,7 +689,7 @@ func (u *userTSDB) computeOwnedSeries() int {
 		nonOwnedRefs = make(map[storage.SeriesRef]struct{})
 	}
 
-	u.Head().ForEachSecondaryHash(func(refs []chunks.HeadSeriesRef, secondaryHashes []uint32) {
+	u.prometheusDB().Head().ForEachSecondaryHash(func(refs []chunks.HeadSeriesRef, secondaryHashes []uint32) {
 		// Fast path: when no token range is owned every series in this batch is non-owned.
 		// activeSeries.Clear() above already handled the active-series side.
 		if allNonOwned {

@@ -7,9 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-kit/log"
+	"github.com/grafana/dskit/grpcutil"
 	"github.com/grafana/dskit/user"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
@@ -17,10 +21,17 @@ import (
 	"github.com/prometheus/prometheus/util/annotations"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	tracesdk "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.uber.org/atomic"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
+	"github.com/grafana/mimir/pkg/util/spanlogger"
 )
 
 func TestDistributor_SearchLabelNames_FanOutAndMerge(t *testing.T) {
@@ -448,6 +459,13 @@ func TestParamsToProto(t *testing.T) {
 			in:   &streaminglabelvalues.Params{Terms: []string{"foo"}, CaseSensitive: true, FuzzThreshold: 50},
 			want: &client.SearchFilter{Terms: []string{"foo"}, CaseInsensitive: false, FuzzAlg: client.FUZZ_ALG_SUBSEQUENCE, FuzzThreshold: 50},
 		},
+		{
+			// Params without terms must still send its expression, or the
+			// ingester returns every value.
+			name: "expression without terms",
+			in:   mustExpressionParams(t, "foo AND NOT bar", false, streaminglabelvalues.FuzzAlgSubstringLeft, 0),
+			want: &client.SearchFilter{Expression: "foo AND NOT bar", CaseInsensitive: true, FuzzAlg: client.FUZZ_ALG_SUBSTRING_LEFT},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -456,6 +474,13 @@ func TestParamsToProto(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func mustExpressionParams(t *testing.T, expression string, caseSensitive bool, alg streaminglabelvalues.FuzzAlg, threshold int) *streaminglabelvalues.Params {
+	t.Helper()
+	p, err := streaminglabelvalues.NewExpressionParams(expression, caseSensitive, alg, threshold)
+	require.NoError(t, err)
+	return p
 }
 
 // TestParamsToProtoEncodesEveryValidFuzzAlg fails when NewParams accepts an
@@ -495,6 +520,351 @@ func TestOrderingToProto(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, orderingToProto(tc.hints))
+		})
+	}
+}
+
+func TestDistributor_SearchMetricsMetadata_FanOutAndMerge(t *testing.T) {
+	replicaResponses := map[int][]string{
+		0: {"http_requests_total", "process_cpu_seconds_total"},
+		1: {"http_requests_total", "up_total"},
+		2: {"process_cpu_seconds_total"},
+	}
+	var (
+		reqsMx sync.Mutex
+		reqs   []*client.SearchMetricsMetadataRequest
+	)
+	ds, _, _, _ := prepare(t, prepConfig{
+		numDistributors:   1,
+		numIngesters:      3,
+		happyIngesters:    3,
+		replicationFactor: 1,
+		searchMetricsMetadataHook: func(ingesterIdx int, req *client.SearchMetricsMetadataRequest) ([]*client.SearchResultBatch, error) {
+			reqsMx.Lock()
+			reqs = append(reqs, req)
+			reqsMx.Unlock()
+			return makeSearchBatches(replicaResponses[ingesterIdx]), nil
+		},
+	})
+	params, err := streaminglabelvalues.NewParams([]string{"_total"}, false, streaminglabelvalues.FuzzAlgSubstring, 0)
+	require.NoError(t, err)
+
+	rs := ds[0].SearchMetricsMetadata(user.InjectOrgID(t.Context(), "user-1"), params, &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: 2})
+	var got []string
+	for rs.Next() {
+		got = append(got, rs.At().Value)
+	}
+	require.NoError(t, rs.Err())
+	require.NoError(t, rs.Close())
+
+	assert.Equal(t, []string{"http_requests_total", "process_cpu_seconds_total"}, got)
+	want := &client.SearchMetricsMetadataRequest{
+		Filter:   &client.SearchFilter{Terms: []string{"_total"}, CaseInsensitive: true, FuzzAlg: client.FUZZ_ALG_SUBSTRING},
+		Ordering: client.ORDER_BY_VALUE_ASC,
+		Limit:    2,
+	}
+	require.Len(t, reqs, 3)
+	for _, req := range reqs {
+		assert.Equal(t, want, req)
+	}
+}
+
+func TestDistributor_SearchMetricsMetadata_StreamError(t *testing.T) {
+	unimplemented := status.Error(codes.Unimplemented, "unknown method SearchMetricsMetadata for service cortex.Ingester")
+	internal := status.Error(codes.Internal, "boom")
+
+	for name, tc := range map[string]struct {
+		streamErr   error
+		unsupported bool
+	}{
+		"Unimplemented means the ingester predates the RPC": {streamErr: unimplemented, unsupported: true},
+		"other errors are not wrapped":                      {streamErr: internal},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ds, _, _, _ := prepare(t, prepConfig{
+				numDistributors:   1,
+				numIngesters:      3,
+				happyIngesters:    3,
+				replicationFactor: 1,
+				searchMetricsMetadataHook: func(ingesterIdx int, _ *client.SearchMetricsMetadataRequest) ([]*client.SearchResultBatch, error) {
+					if ingesterIdx == 1 {
+						return nil, tc.streamErr
+					}
+					return makeSearchBatches([]string{"up_total"}), nil
+				},
+			})
+			params, err := streaminglabelvalues.NewParams([]string{"up"}, true, streaminglabelvalues.FuzzAlgSubstring, 0)
+			require.NoError(t, err)
+
+			rs := ds[0].SearchMetricsMetadata(user.InjectOrgID(t.Context(), "user-1"), params, nil)
+			for rs.Next() { //nolint:revive // drain to reach the stream error
+			}
+			err = rs.Err()
+			require.ErrorIs(t, err, tc.streamErr)
+			assert.Equal(t, grpcutil.ErrorToStatusCode(tc.streamErr), grpcutil.ErrorToStatusCode(err))
+			if tc.unsupported {
+				require.ErrorIs(t, err, errMetadataSearchUnsupported)
+			} else {
+				require.NotErrorIs(t, err, errMetadataSearchUnsupported)
+			}
+			require.NoError(t, rs.Close())
+		})
+	}
+}
+
+func TestDistributor_SearchMetricsMetadata_InvalidRequestDoesNotFanOut(t *testing.T) {
+	ds, ingesters, _, _ := prepare(t, prepConfig{
+		numDistributors:   1,
+		numIngesters:      3,
+		happyIngesters:    3,
+		replicationFactor: 1,
+	})
+
+	rs := ds[0].SearchMetricsMetadata(user.InjectOrgID(t.Context(), "user-1"), nil, nil)
+	require.False(t, rs.Next())
+	require.EqualError(t, rs.Err(), "metric metadata search requires search terms or an expression")
+	require.NoError(t, rs.Close())
+	for _, ing := range ingesters {
+		assert.Zero(t, ing.countCalls("SearchMetricsMetadata"))
+	}
+}
+
+// TestDistributor_SearchMetricsMetadata_SpanEndsOnClose replaces the package
+// tracer, not the global TracerProvider. The package tracer delegates only to
+// the first global provider, so a second run in the same process would record
+// no spans.
+func TestDistributor_SearchMetricsMetadata_SpanEndsOnClose(t *testing.T) {
+	const spanName = "Distributor.SearchMetricsMetadata"
+	exporter := tracetest.NewInMemoryExporter()
+	tp := tracesdk.NewTracerProvider(tracesdk.WithSyncer(exporter))
+	prev := tracer
+	tracer = tp.Tracer("pkg/distributor")
+	t.Cleanup(func() {
+		tracer = prev
+		assert.NoError(t, tp.Shutdown(context.Background()))
+	})
+	endedSpans := func() []tracetest.SpanStub {
+		var spans []tracetest.SpanStub
+		for _, s := range exporter.GetSpans() {
+			if s.Name == spanName {
+				spans = append(spans, s)
+			}
+		}
+		return spans
+	}
+
+	unimplemented := status.Error(codes.Unimplemented, "unknown method SearchMetricsMetadata for service cortex.Ingester")
+	for name, tc := range map[string]struct {
+		streamErr  error
+		wantStatus otelcodes.Code
+		wantResult int
+	}{
+		"success":     {wantStatus: otelcodes.Unset, wantResult: 2},
+		"stream fail": {streamErr: unimplemented, wantStatus: otelcodes.Error, wantResult: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			exporter.Reset()
+			ds, _, _, _ := prepare(t, prepConfig{
+				numDistributors:   1,
+				numIngesters:      1,
+				happyIngesters:    1,
+				replicationFactor: 1,
+				searchMetricsMetadataHook: func(int, *client.SearchMetricsMetadataRequest) ([]*client.SearchResultBatch, error) {
+					if tc.streamErr != nil {
+						return nil, tc.streamErr
+					}
+					return makeSearchBatches([]string{"a_total", "b_total"}), nil
+				},
+			})
+			params, err := streaminglabelvalues.NewParams([]string{"_total"}, true, streaminglabelvalues.FuzzAlgSubstring, 0)
+			require.NoError(t, err)
+
+			rs := ds[0].SearchMetricsMetadata(user.InjectOrgID(t.Context(), "user-1"), params, nil)
+			for rs.Next() { //nolint:revive // drain before Close
+			}
+			require.Empty(t, endedSpans(), "the span must stay open until Close")
+			require.NoError(t, rs.Close())
+			require.NoError(t, rs.Close(), "Close must be idempotent")
+
+			spans := endedSpans()
+			require.Len(t, spans, 1)
+			assert.Equal(t, tc.wantStatus, spans[0].Status.Code)
+			assert.Contains(t, spans[0].Attributes, attribute.Int("replication_sets", 1))
+			assert.Contains(t, spans[0].Attributes, attribute.Int("results", tc.wantResult))
+		})
+	}
+}
+
+func TestBuildSearchMetricsMetadataRequest(t *testing.T) {
+	mustParams := func(p *streaminglabelvalues.Params, err error) *streaminglabelvalues.Params {
+		require.NoError(t, err)
+		return p
+	}
+	substring := mustParams(streaminglabelvalues.NewParams([]string{"http"}, true, streaminglabelvalues.FuzzAlgSubstring, 0))
+	withCursor := mustParams(mustParams(streaminglabelvalues.NewParams([]string{"http"}, false, streaminglabelvalues.FuzzAlgSubstring, 50)).WithCursor("http_requests_total", 0))
+
+	cases := map[string]struct {
+		params  *streaminglabelvalues.Params
+		hints   *storage.SearchHints
+		want    *client.SearchMetricsMetadataRequest
+		wantErr string
+	}{
+		"nil params": {
+			wantErr: "metric metadata search requires search terms or an expression",
+		},
+		"no terms and no expression": {
+			params:  &streaminglabelvalues.Params{FuzzAlg: streaminglabelvalues.FuzzAlgSubstring},
+			wantErr: "metric metadata search requires search terms or an expression",
+		},
+		"expression term with a newline": {
+			params:  mustParams(streaminglabelvalues.NewExpressionParams("http AND \"a\nb\"", true, streaminglabelvalues.FuzzAlgSubstring, 0)),
+			wantErr: "a metric metadata search term must not contain a newline",
+		},
+		"expression is sent": {
+			params: mustParams(streaminglabelvalues.NewExpressionParams("http AND NOT bucket", true, streaminglabelvalues.FuzzAlgSubstring, 0)),
+			want: &client.SearchMetricsMetadataRequest{
+				Filter:   &client.SearchFilter{Expression: "http AND NOT bucket", FuzzAlg: client.FUZZ_ALG_SUBSTRING},
+				Ordering: client.ORDER_BY_VALUE_ASC,
+			},
+		},
+		"fuzz algorithm other than substring": {
+			params:  mustParams(streaminglabelvalues.NewParams([]string{"http"}, true, streaminglabelvalues.FuzzAlgSubsequence, 0)),
+			wantErr: "metric metadata search requires the substring fuzz algorithm, got fuzz algorithm 0",
+		},
+		"term with a newline": {
+			params:  mustParams(streaminglabelvalues.NewParams([]string{"http\nrequests"}, true, streaminglabelvalues.FuzzAlgSubstring, 0)),
+			wantErr: "a metric metadata search term must not contain a newline",
+		},
+		"score order": {
+			params:  substring,
+			hints:   &storage.SearchHints{OrderBy: storage.OrderByScoreDesc},
+			wantErr: "metric metadata search does not support score order, because every match scores 1.0",
+		},
+		"negative limit": {
+			params:  substring,
+			hints:   &storage.SearchHints{Limit: -1},
+			wantErr: "metric metadata search limit must be >= 0, got -1",
+		},
+		"unknown order": {
+			params:  substring,
+			hints:   &storage.SearchHints{OrderBy: storage.Ordering(99)},
+			wantErr: "unknown search ordering 99",
+		},
+		"nil hints default to ascending order and no limit": {
+			params: substring,
+			want: &client.SearchMetricsMetadataRequest{
+				Filter:   &client.SearchFilter{Terms: []string{"http"}, FuzzAlg: client.FUZZ_ALG_SUBSTRING},
+				Ordering: client.ORDER_BY_VALUE_ASC,
+			},
+		},
+		"cursor, descending order and limit are sent": {
+			params: withCursor,
+			hints:  &storage.SearchHints{OrderBy: storage.OrderByValueDesc, Limit: 10},
+			want: &client.SearchMetricsMetadataRequest{
+				Filter: &client.SearchFilter{
+					Terms:           []string{"http"},
+					CaseInsensitive: true,
+					FuzzAlg:         client.FUZZ_ALG_SUBSTRING,
+					FuzzThreshold:   50,
+					ResumeAfter:     "http_requests_total",
+				},
+				Ordering: client.ORDER_BY_VALUE_DESC,
+				Limit:    10,
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, err := buildSearchMetricsMetadataRequest(tc.params, tc.hints)
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestWrapMetadataSearchError(t *testing.T) {
+	unimplemented := status.Error(codes.Unimplemented, "unknown method")
+	internal := status.Error(codes.Internal, "boom")
+	plain := errors.New("boom")
+
+	require.NoError(t, wrapMetadataSearchError(nil))
+	require.Same(t, plain, wrapMetadataSearchError(plain))
+	require.Same(t, internal, wrapMetadataSearchError(internal))
+	notUnimplemented := errors.Join(plain, internal)
+	require.Same(t, notUnimplemented, wrapMetadataSearchError(notUnimplemented))
+
+	for name, tc := range map[string]struct {
+		err      error
+		wantCode codes.Code
+	}{
+		"status error":                    {err: unimplemented, wantCode: codes.Unimplemented},
+		"wrapped status error":            {err: fmt.Errorf("ingester 1: %w", unimplemented), wantCode: codes.Unimplemented},
+		"joined with a plain error":       {err: errors.Join(plain, unimplemented), wantCode: codes.Unimplemented},
+		"joined after an Internal status": {err: errors.Join(internal, unimplemented), wantCode: codes.Internal},
+		"joined before an Internal status": {
+			err:      errors.Join(unimplemented, internal),
+			wantCode: codes.Unimplemented,
+		},
+		"nested join": {err: errors.Join(internal, errors.Join(plain, unimplemented)), wantCode: codes.Internal},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := wrapMetadataSearchError(tc.err)
+			require.ErrorIs(t, got, errMetadataSearchUnsupported)
+			require.ErrorIs(t, got, unimplemented)
+			assert.Equal(t, tc.wantCode, grpcutil.ErrorToStatusCode(got))
+		})
+	}
+}
+
+// cancelOnCloseSet reports err while it is open, and err joined with
+// context.Canceled after Close, like an ingester stream that Close cancels
+// while it waits in Recv.
+type cancelOnCloseSet struct {
+	storage.SearchResultSet
+	err    error
+	closed bool
+}
+
+func (s *cancelOnCloseSet) Err() error {
+	if s.closed {
+		return errors.Join(s.err, context.Canceled)
+	}
+	return s.err
+}
+
+func (s *cancelOnCloseSet) Close() error {
+	s.closed = true
+	return nil
+}
+
+func TestMetadataSearchResultSet_ErrAfterCloseIgnoresCancellation(t *testing.T) {
+	unimplemented := status.Error(codes.Unimplemented, "unknown method")
+	for name, searchErr := range map[string]error{
+		"no error before Close": nil,
+		"error before Close":    unimplemented,
+	} {
+		t.Run(name, func(t *testing.T) {
+			spanLog, _ := spanlogger.New(t.Context(), log.NewNopLogger(), tracer, "test")
+			rs := &metadataSearchResultSet{
+				rs:      &cancelOnCloseSet{SearchResultSet: storage.EmptySearchResultSet(), err: searchErr},
+				spanLog: spanLog,
+			}
+			require.NoError(t, rs.Close())
+			require.NoError(t, rs.Close())
+
+			err := rs.Err()
+			require.NotErrorIs(t, err, context.Canceled)
+			if searchErr == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, errMetadataSearchUnsupported)
+			require.ErrorIs(t, err, unimplemented)
 		})
 	}
 }
@@ -761,6 +1131,61 @@ func BenchmarkDistributor_SearchLabelNames(b *testing.B) {
 				rs.Close()
 			}
 		})
+	}
+}
+
+// BenchmarkDistributor_SearchMetricsMetadata mirrors the SearchLabelValues
+// benchmark with the metadata RPC, plus a limit of 100 and a 100k-name case.
+func BenchmarkDistributor_SearchMetricsMetadata(b *testing.B) {
+	params, err := streaminglabelvalues.NewParams([]string{"v"}, true, streaminglabelvalues.FuzzAlgSubstring, 0)
+	require.NoError(b, err)
+
+	for _, numIngesters := range []int{3, 5} {
+		var batchesByIngester [][]*client.SearchResultBatch
+		ds, _, _, _ := prepare(b, prepConfig{
+			numDistributors:   1,
+			numIngesters:      numIngesters,
+			happyIngesters:    numIngesters,
+			replicationFactor: 1,
+			searchMetricsMetadataHook: func(ingesterIdx int, _ *client.SearchMetricsMetadataRequest) ([]*client.SearchResultBatch, error) {
+				return batchesByIngester[ingesterIdx], nil
+			},
+		})
+
+		for _, namesPerIngester := range []int{1000, 10_000, 100_000} {
+			for _, dedup := range []string{"disjoint", "half_overlap", "fully_overlapping"} {
+				streams := generateBenchmarkSearchValues(numIngesters, namesPerIngester, dedup)
+				batchesByIngester = make([][]*client.SearchResultBatch, numIngesters)
+				for k, names := range streams {
+					batchesByIngester[k] = makeSearchBatches(names)
+				}
+
+				for _, limit := range []int{100, 0} {
+					limitName := strconv.Itoa(limit)
+					if limit == 0 {
+						limitName = "none"
+					}
+					name := fmt.Sprintf("ingesters=%d/names=%d/dedup=%s/limit=%s", numIngesters, namesPerIngester, dedup, limitName)
+					b.Run(name, func(b *testing.B) {
+						ctx := user.InjectOrgID(context.Background(), "user-1")
+						hints := &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: limit}
+						b.ReportAllocs()
+						for b.Loop() {
+							rs := ds[0].SearchMetricsMetadata(ctx, params, hints)
+							for rs.Next() {
+								_ = rs.At()
+							}
+							if err := rs.Err(); err != nil {
+								b.Fatal(err)
+							}
+							if err := rs.Close(); err != nil {
+								b.Fatal(err)
+							}
+						}
+					})
+				}
+			}
+		}
 	}
 }
 

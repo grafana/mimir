@@ -29,35 +29,6 @@ import (
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 )
 
-// CardinalityEstimator estimates the number of series that will be selected by a query, so that the
-// sharding optimization pass can limit the number of shards accordingly.
-type CardinalityEstimator interface {
-	// EstimateSeriesCount returns an estimate of the number of series selected by expr over timeRange
-	// with the given lookback delta, or nil if no estimate is available.
-	// originalExpression must be the original expression provided in the request. This is used to
-	// ensure that requests containing selectors narrowed due to binop narrowing use accurate
-	// estimates.
-	EstimateSeriesCount(ctx context.Context, originalExpression string, expr parser.Expr, timeRange types.QueryTimeRange, lookbackDelta time.Duration) (*querymiddleware.EstimatedSeriesCount, error)
-}
-
-// requestHintsCardinalityEstimator returns the cardinality estimate carried on the request hints,
-// which are populated by the cardinality-estimation middleware.
-type requestHintsCardinalityEstimator struct{}
-
-// NewRequestHintsCardinalityEstimator returns a CardinalityEstimator that reads the estimate from
-// the request hints (as populated by the cardinality-estimation middleware).
-func NewRequestHintsCardinalityEstimator() CardinalityEstimator {
-	return requestHintsCardinalityEstimator{}
-}
-
-func (requestHintsCardinalityEstimator) EstimateSeriesCount(ctx context.Context, _ string, _ parser.Expr, _ types.QueryTimeRange, _ time.Duration) (*querymiddleware.EstimatedSeriesCount, error) {
-	if hints := querymiddleware.RequestHintsFromContext(ctx); hints != nil {
-		return hints.GetCardinalityEstimate(), nil
-	}
-
-	return nil, nil
-}
-
 // cacheCardinalityEstimator estimates a query's cardinality from the per-selector cardinality cache
 // entries written by the cardinality-storing query post-processor.
 type cacheCardinalityEstimator struct {
@@ -67,7 +38,7 @@ type cacheCardinalityEstimator struct {
 
 // NewCacheCardinalityEstimator returns a CardinalityEstimator that estimates a query's cardinality
 // from the per-selector cardinality cache.
-func NewCacheCardinalityEstimator(cfg streamingpromql.CardinalityEstimationConfig, logger log.Logger) CardinalityEstimator {
+func NewCacheCardinalityEstimator(cfg streamingpromql.CardinalityEstimationConfig, logger log.Logger) querymiddleware.CardinalityEstimator {
 	return &cacheCardinalityEstimator{
 		cfg:    cfg,
 		logger: logger,
@@ -82,6 +53,9 @@ func (e *cacheCardinalityEstimator) EstimateSeriesCount(ctx context.Context, ori
 	spanLogger.SetTag("originalExpression", originalExpression)
 
 	queryStats := stats.FromContext(ctx)
+	// The cardinality-storing post-processor writes estimates only for queries that get here.
+	queryStats.SetCardinalityEstimationAttempted()
+
 	selectors, keys, err := e.determineSelectorsToUseForEstimation(ctx, originalExpression, expr, timeRange, lookbackDelta, spanLogger)
 	if err != nil {
 		return nil, err
@@ -336,6 +310,13 @@ func (p *cardinalityStoringPostProcessor) PostProcess(ctx context.Context, origi
 	spanLogger.SetTag("originalExpression", originalExpression)
 
 	queryStats := stats.FromContext(ctx)
+	if !queryStats.LoadCardinalityEstimationAttempted() {
+		// The sharding pass skips the estimate when the query can't be sharded or sharding is disabled for this
+		// query or tenant. A later run of the same query skips it too unless those conditions change, so skip the write.
+		spanLogger.DebugLog("msg", "query did not look up a cardinality estimate, not storing selector cardinalities")
+		return nil
+	}
+
 	seenCardinalities := queryStats.LoadSeenSelectorCardinalities()
 	if len(seenCardinalities) == 0 {
 		spanLogger.DebugLog("msg", "query stats reports no seen selector cardinalities")

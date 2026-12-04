@@ -198,23 +198,39 @@ func (c *concreteSeriesIterator) Next() chunkenc.ValueType {
 	return c.atTypeHisto()
 }
 
-func (c *concreteSeriesIterator) AtHistogram(*histogram.Histogram) (int64, *histogram.Histogram) {
+func (c *concreteSeriesIterator) AtHistogram(h *histogram.Histogram) (int64, *histogram.Histogram) {
 	if !c.atHisto {
 		panic(errors.New("concreteSeriesIterator: Calling AtHistogram() when cursor is not at histogram"))
 	}
-	h := c.series.histograms[c.curHisto]
-	return h.Timestamp, mimirpb.FromHistogramProtoToHistogram(&h)
+	hp := &c.series.histograms[c.curHisto]
+	if h == nil {
+		h = &histogram.Histogram{}
+	}
+	// Copy into h instead of returning a view of hp, because callers may reuse
+	// the returned histogram as the destination of another call.
+	var view histogram.Histogram
+	mimirpb.FromHistogramProtoToHistogramInto(hp, &view)
+	view.CopyTo(h)
+	return hp.Timestamp, h
 }
 
-func (c *concreteSeriesIterator) AtFloatHistogram(*histogram.FloatHistogram) (int64, *histogram.FloatHistogram) {
+func (c *concreteSeriesIterator) AtFloatHistogram(fh *histogram.FloatHistogram) (int64, *histogram.FloatHistogram) {
 	if !c.atHisto {
 		panic(errors.New("concreteSeriesIterator: Calling AtFloatHistogram() when cursor is not at histogram"))
 	}
-	h := c.series.histograms[c.curHisto]
-	if h.IsFloatHistogram() {
-		return h.Timestamp, mimirpb.FromFloatHistogramProtoToFloatHistogram(&h)
+	hp := &c.series.histograms[c.curHisto]
+	if !hp.IsFloatHistogram() {
+		var view histogram.Histogram
+		mimirpb.FromHistogramProtoToHistogramInto(hp, &view)
+		return hp.Timestamp, view.ToFloat(fh)
 	}
-	return h.Timestamp, mimirpb.FromHistogramProtoToFloatHistogram(&h)
+	if fh == nil {
+		fh = &histogram.FloatHistogram{}
+	}
+	var view histogram.FloatHistogram
+	mimirpb.FromFloatHistogramProtoToFloatHistogramInto(hp, &view)
+	view.CopyTo(fh)
+	return hp.Timestamp, fh
 }
 
 func (c *concreteSeriesIterator) AtT() int64 {

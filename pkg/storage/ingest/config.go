@@ -65,6 +65,8 @@ var (
 	ErrMissingKafkaTopic                 = errors.New("the Kafka topic has not been configured")
 	ErrInvalidConsumePosition            = errors.New("the configured consume position is invalid")
 	ErrInvalidProducerMaxRecordSizeBytes = fmt.Errorf("the configured producer max record size bytes must be a value between %d and %d", minProducerRecordDataBytesLimit, maxProducerRecordDataBytesLimit)
+	ErrInvalidProducerSizeLimits         = fmt.Errorf("the Kafka producer size limits must reserve at least 16384 bytes between record data, record batch and produce request limits; the batch limit must not exceed %d bytes to leave room for fetch response framing; the request limit must not exceed 1073741824 bytes", kafkaBrokerMaxReadBytes-producerSizeOverheadBytes)
+	ErrUnsupportedWarpstreamRequestSize  = errors.New("producer-max-request-size-bytes cannot be customized with the warpstream backend")
 	ErrInconsistentConsumerLagAtStartup  = fmt.Errorf("the target and max consumer lag at startup must be either both set to 0 or to a value greater than 0")
 	ErrInvalidMaxConsumerLagAtStartup    = fmt.Errorf("the configured max consumer lag at startup must greater or equal than the configured target consumer lag")
 	ErrInconsistentSASLCredentials       = fmt.Errorf("the SASL username and password must be both configured to enable SASL authentication")
@@ -80,6 +82,8 @@ var (
 	ErrInvalidWriteLogsFsyncConcurrency  = errors.New("the configured number of tenants to fsync concurrently before Kafka offsets are committed must be at least 1")
 	ErrInvalidWriteTimeoutOverhead       = fmt.Errorf("ingest-storage.kafka.write-timeout-overhead must be at least %s", MinKafkaRequestTimeoutOverhead)
 	ErrInvalidWarpstreamWriteTimeout     = fmt.Errorf("ingest-storage.kafka.write-timeout must be greater than or equal to twice ingest-storage.kafka.write-timeout-overhead when ingest-storage.kafka.backend=%s", KafkaBackendWarpstream)
+
+	ErrInvalidAPIVersionsMaxVersion = fmt.Errorf("ingest-storage.kafka.api-versions-max-version must be between 0 and %d (0 removes the cap)", supportedAPIVersionsMaxVersion())
 
 	ErrInvalidProducerCompression = fmt.Errorf("the configured Kafka producer compression codec is invalid, must be one of: %s", strings.Join(kafkaProducerCompressionConfigurableOptions, ", "))
 
@@ -119,6 +123,7 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet) {
 	f.IntVar(&cfg.WriteLogsFsyncBeforeKafkaCommitConcurrency, "ingest-storage.write-logs-fsync-before-kafka-commit-concurrency", 4, "Number of tenants to concurrently fsync WAL and WBL before Kafka offsets are committed, must be at least 1.")
 
 	cfg.KafkaConfig.RegisterFlagsWithPrefix("ingest-storage.kafka.", f)
+	cfg.KafkaConfig.Overrides.RegisterFlagsWithPrefix("ingest-storage.kafka.overrides.", f)
 	cfg.Migration.RegisterFlagsWithPrefix("ingest-storage.migration.", f)
 	cfg.OrderedConsumption.RegisterFlagsWithPrefix("ingest-storage.ordered-consumption.", f)
 }
@@ -159,6 +164,8 @@ type KafkaConfig struct {
 	WriteTimeout         time.Duration          `yaml:"write_timeout"`
 	WriteTimeoutOverhead time.Duration          `yaml:"write_timeout_overhead" category:"experimental"`
 
+	APIVersionsMaxVersion int `yaml:"api_versions_max_version" category:"experimental"`
+
 	// Warpstream-only settings, ignored when Backend != KafkaBackendWarpstream.
 	WarpstreamHealthCheckSlowMultiplier    float64 `yaml:"warpstream_health_check_slow_multiplier" category:"experimental"`
 	WarpstreamHealthCheckMaxSlowFraction   float64 `yaml:"warpstream_health_check_max_slow_fraction" category:"experimental"`
@@ -173,6 +180,8 @@ type KafkaConfig struct {
 	SASL       KafkaAuthConfig `yaml:",inline"`
 	TLSEnabled bool            `yaml:"tls_enabled"`
 	TLS        TLSClientConfig `yaml:",inline"`
+
+	Overrides KafkaCompartmentOverridesConfig `yaml:"overrides" category:"experimental" doc:"hidden"`
 
 	ConsumerGroup                         string        `yaml:"consumer_group"`
 	ConsumerGroupOffsetCommitInterval     time.Duration `yaml:"consumer_group_offset_commit_interval"`
@@ -193,9 +202,11 @@ type KafkaConfig struct {
 	AutoCreateTopicEnabled           bool `yaml:"auto_create_topic_enabled"`
 	AutoCreateTopicDefaultPartitions int  `yaml:"auto_create_topic_default_partitions"`
 
-	ProducerMaxRecordSizeBytes int    `yaml:"producer_max_record_size_bytes"`
-	ProducerMaxBufferedBytes   int64  `yaml:"producer_max_buffered_bytes"`
-	ProducerCompression        string `yaml:"producer_compression"`
+	ProducerMaxRecordSizeBytes  int    `yaml:"producer_max_record_size_bytes"`
+	ProducerMaxBatchSizeBytes   int    `yaml:"producer_max_batch_size_bytes" category:"advanced"`
+	ProducerMaxRequestSizeBytes int    `yaml:"producer_max_request_size_bytes" category:"advanced"`
+	ProducerMaxBufferedBytes    int64  `yaml:"producer_max_buffered_bytes"`
+	ProducerCompression         string `yaml:"producer_compression"`
 
 	WaitStrongReadConsistencyTimeout time.Duration `yaml:"wait_strong_read_consistency_timeout"`
 
@@ -264,7 +275,12 @@ func (cfg *KafkaConfig) RegisterFlagsWithPrefix(prefix string, f *flag.FlagSet) 
 	f.StringVar(&cfg.Topic, prefix+"topic", "", "The Kafka topic name.")
 	f.StringVar(&cfg.ClientID, prefix+"client-id", "", "The Kafka client ID.")
 	// The client rack is only supported with the kafka backend because WarpStream does not support rack-aware clients.
-	f.StringVar(&cfg.ClientRack, prefix+"client-rack", "", "The rack identifier for this Kafka client. Corresponds to the Kafka client.rack setting. Only supported when "+prefix+"backend=kafka.")
+	// The rack is also ignored by the consumers that fetch concurrently, because the concurrent fetchers build their own
+	// Fetch requests and always read from the partition leader. See SingleClusterPartitionReader. This config is reused by
+	// components that never build ConcurrentFetchers and read through the client directly, and for those the rack applies
+	// regardless of the concurrency setting, so the flag description is scoped to the consumers that fetch concurrently.
+	f.StringVar(&cfg.ClientRack, prefix+"client-rack", "", "The rack identifier for this Kafka client. Corresponds to the Kafka client.rack setting. Only supported when "+prefix+"backend=kafka. Consumers that fetch concurrently ignore it while "+prefix+"fetch-concurrency-max is greater than 0, because concurrent fetching always reads from the partition leader.")
+	f.IntVar(&cfg.APIVersionsMaxVersion, prefix+"api-versions-max-version", DefaultAPIVersionsMaxVersion, "The highest ApiVersions request version the Kafka client sends, up to the highest version the client supports. The default of 4 keeps the client compatible with Kafka-compatible backends that close the connection on ApiVersions v5, such as WarpStream. 0 removes the cap, so the client sends the highest version it supports. All other requests stay capped at Kafka 3.9.")
 	f.DurationVar(&cfg.DialTimeout, prefix+"dial-timeout", 2*time.Second, "The maximum time allowed to establish the TCP connection to a Kafka broker, including the TLS handshake when TLS is enabled. It does not include the subsequent SASL authentication handshake.")
 	f.DurationVar(&cfg.WriteTimeout, prefix+"write-timeout", 10*time.Second, "How long to wait for an incoming write request to be successfully committed to the Kafka backend.")
 	f.DurationVar(&cfg.WriteTimeoutOverhead, prefix+"write-timeout-overhead", DefaultKafkaRequestTimeoutOverhead, "Additional time added on top of the write timeout, accounting for a write request sitting in the client buffer and travelling over the network before the Kafka backend starts processing it. Lower values fail slow writes faster, at the cost of less tolerance to network and buffer latency.")
@@ -288,7 +304,9 @@ func (cfg *KafkaConfig) RegisterFlagsWithPrefix(prefix string, f *flag.FlagSet) 
 	f.BoolVar(&cfg.AutoCreateTopicEnabled, prefix+"auto-create-topic-enabled", true, "Enable auto-creation of Kafka topic on startup if it doesn't exist. If creating the topic fails and the topic doesn't already exist, Mimir fails to start.")
 	f.IntVar(&cfg.AutoCreateTopicDefaultPartitions, prefix+"auto-create-topic-default-partitions", -1, "When auto-creation of Kafka topic is enabled and this value is positive, Mimir creates the topic with this number of partitions. When the value is -1 the Kafka broker uses the default number of partitions (num.partitions configuration).")
 
-	f.IntVar(&cfg.ProducerMaxRecordSizeBytes, prefix+"producer-max-record-size-bytes", maxProducerRecordDataBytesLimit, "The maximum size of a Kafka record data that should be generated by the producer. An incoming write request larger than this size is split into multiple Kafka records. We strongly recommend to not change this setting unless for testing purposes.")
+	f.IntVar(&cfg.ProducerMaxRecordSizeBytes, prefix+"producer-max-record-size-bytes", maxProducerRecordDataBytesLimit, "The target maximum size of Kafka record data generated by the producer. Larger write requests are split between timeseries and metadata items. An individual item cannot be split and may exceed this target. Reserve at least 16384 bytes below producer-max-batch-size-bytes for Kafka framing.")
+	f.IntVar(&cfg.ProducerMaxBatchSizeBytes, prefix+"producer-max-batch-size-bytes", producerBatchMaxBytes, "The maximum uncompressed size of a Kafka record batch for one topic-partition. Reserve at least 16384 bytes below producer-max-request-size-bytes for Kafka request framing.")
+	f.IntVar(&cfg.ProducerMaxRequestSizeBytes, prefix+"producer-max-request-size-bytes", defaultProducerMaxRequestSizeBytes, "The maximum size of a Kafka Produce request, including batches for multiple partitions. Configure this below the broker's request size limit. Only supported with the kafka backend; leave the default with warpstream.")
 	f.Int64Var(&cfg.ProducerMaxBufferedBytes, prefix+"producer-max-buffered-bytes", 1024*1024*1024, "The maximum size of (uncompressed) buffered and unacknowledged produced records sent to Kafka. The produce request fails once this limit is reached. This limit is per Kafka client. 0 to disable the limit.")
 	f.StringVar(&cfg.ProducerCompression, prefix+"producer-compression", kafkaCompressionDefault, fmt.Sprintf("The compression codec used by the Kafka producer when writing records to the Kafka backend. Supported values: %s. When unset, the franz-go default (snappy with no-compression fallback) is used. Set to %q to disable compression entirely; this is required when targeting Azure Event Hub via its Kafka-compatible endpoint, which does not support compressed produce requests.", strings.Join(kafkaProducerCompressionConfigurableOptions, ", "), kafkaCompressionNone))
 
@@ -322,6 +340,9 @@ func (cfg *KafkaConfig) Validate() error {
 	if cfg.Topic == "" {
 		return ErrMissingKafkaTopic
 	}
+	if cfg.APIVersionsMaxVersion < 0 || cfg.APIVersionsMaxVersion > supportedAPIVersionsMaxVersion() {
+		return ErrInvalidAPIVersionsMaxVersion
+	}
 	if !slices.Contains(consumeFromPositionOptions, cfg.ConsumeFromPositionAtStartup) {
 		return ErrInvalidConsumePosition
 	}
@@ -338,6 +359,16 @@ func (cfg *KafkaConfig) Validate() error {
 	}
 	if cfg.ProducerMaxRecordSizeBytes < minProducerRecordDataBytesLimit || cfg.ProducerMaxRecordSizeBytes > maxProducerRecordDataBytesLimit {
 		return ErrInvalidProducerMaxRecordSizeBytes
+	}
+	// Leave room for fetch response framing so a batch accepted by the producer can be read back.
+	if cfg.ProducerMaxBatchSizeBytes > kafkaBrokerMaxReadBytes-producerSizeOverheadBytes ||
+		cfg.ProducerMaxBatchSizeBytes < cfg.ProducerMaxRecordSizeBytes+producerSizeOverheadBytes ||
+		cfg.ProducerMaxRequestSizeBytes < cfg.ProducerMaxBatchSizeBytes+producerSizeOverheadBytes ||
+		cfg.ProducerMaxRequestSizeBytes > 1<<30 {
+		return ErrInvalidProducerSizeLimits
+	}
+	if cfg.Backend == KafkaBackendWarpstream && cfg.ProducerMaxRequestSizeBytes != defaultProducerMaxRequestSizeBytes {
+		return ErrUnsupportedWarpstreamRequestSize
 	}
 	if !slices.Contains(kafkaProducerCompressionAllOptions, cfg.ProducerCompression) {
 		return ErrInvalidProducerCompression
@@ -382,6 +413,12 @@ func (cfg *KafkaConfig) Validate() error {
 	if err := cfg.SASL.Validate(); err != nil {
 		return err
 	}
+	if cfg.Overrides.WriteCompartment0SASLUsername != "" || cfg.Overrides.WriteCompartment0SASLPassword.String() != "" {
+		writeCompartment0SASL := cfg.WriteCompartmentConfig(0).SASL
+		if err := writeCompartment0SASL.Validate(); err != nil {
+			return fmt.Errorf("invalid SASL config of write compartment 0: %w", err)
+		}
+	}
 
 	if cfg.TLSEnabled {
 		if _, err := cfg.TLS.GetTLSConfig(); err != nil {
@@ -425,7 +462,7 @@ func (cfg *KafkaConfig) ToWarpstreamClientOptions() ([]wgo.Opt, error) {
 		wgo.WithWriteTimeout(cfg.WriteTimeout),
 		wgo.WithSASL(kafkaAuthOptions(cfg.SASL)...),
 		wgo.WithLinger(defaultProducerLinger),
-		wgo.WithBatchMaxBytes(producerBatchMaxBytes),
+		wgo.WithBatchMaxBytes(int32(cfg.ProducerMaxBatchSizeBytes)),
 		wgo.WithHealthCheckSlowMultiplier(cfg.WarpstreamHealthCheckSlowMultiplier),
 		wgo.WithHealthCheckMaxSlowFraction(cfg.WarpstreamHealthCheckMaxSlowFraction),
 		wgo.WithHealthCheckFaultyThreshold(cfg.WarpstreamHealthCheckFaultyThreshold),
@@ -470,8 +507,8 @@ func (cfg *KafkaConfig) GetConsumerGroup(instanceID string, partitionID int32) s
 
 // WriteCompartmentConfig returns a copy of cfg targeting the given write compartment's Kafka cluster:
 // the compartments.WriteCompartmentIDPlaceholder in the Kafka address and SASL username/password is
-// replaced with the write compartment ID. The topic is left unchanged (it is templated by read
-// compartment, not by write compartment).
+// replaced with the write compartment ID. For write compartment 0, the overrides that are set are used
+// instead. The topic is left unchanged (it is templated by read compartment, not by write compartment).
 func (cfg *KafkaConfig) WriteCompartmentConfig(writeCompartmentID int) KafkaConfig {
 	c := *cfg
 
@@ -484,7 +521,48 @@ func (cfg *KafkaConfig) WriteCompartmentConfig(writeCompartmentID int) KafkaConf
 	c.SASL.Username = compartments.ReplaceWriteCompartment(cfg.SASL.Username, writeCompartmentID)
 	c.SASL.Password = flagext.SecretWithValue(compartments.ReplaceWriteCompartment(cfg.SASL.Password.String(), writeCompartmentID))
 
+	if writeCompartmentID == 0 {
+		if len(cfg.Overrides.WriteCompartment0Address) > 0 {
+			c.Address = slices.Clone(cfg.Overrides.WriteCompartment0Address)
+		}
+		if cfg.Overrides.WriteCompartment0SASLUsername != "" {
+			c.SASL.Username = cfg.Overrides.WriteCompartment0SASLUsername
+		}
+		if cfg.Overrides.WriteCompartment0SASLPassword.String() != "" {
+			c.SASL.Password = cfg.Overrides.WriteCompartment0SASLPassword
+		}
+	}
+
 	return c
+}
+
+// ReadCompartmentTopic returns the Kafka topic of the given read compartment.
+func (cfg *KafkaConfig) ReadCompartmentTopic(readCompartmentID int) string {
+	if readCompartmentID == 0 && cfg.Overrides.ReadCompartment0Topic != "" {
+		return cfg.Overrides.ReadCompartment0Topic
+	}
+	return compartments.ReplaceReadCompartment(cfg.Topic, readCompartmentID)
+}
+
+// KafkaCompartmentOverridesConfig holds Kafka settings of compartment 0 that are used instead of the
+// settings that are generated from the compartment ID placeholders.
+type KafkaCompartmentOverridesConfig struct {
+	WriteCompartment0Address      flagext.StringSliceCSV `yaml:"wc_0_address"`
+	WriteCompartment0SASLUsername string                 `yaml:"wc_0_sasl_username"`
+	WriteCompartment0SASLPassword flagext.Secret         `yaml:"wc_0_sasl_password"`
+	ReadCompartment0Topic         string                 `yaml:"rc_0_topic"`
+}
+
+func (cfg *KafkaCompartmentOverridesConfig) RegisterFlagsWithPrefix(prefix string, f *flag.FlagSet) {
+	f.Var(&cfg.WriteCompartment0Address, prefix+"wc-0.address", "Comma-separated list of Kafka seed brokers of write compartment 0. If set, it is used instead of the address that is generated from the write compartment ID placeholder. Requires compartments to be enabled.")
+	f.StringVar(&cfg.WriteCompartment0SASLUsername, prefix+"wc-0.sasl-username", "", "The SASL username of write compartment 0. If set, it is used instead of the username that is generated from the write compartment ID placeholder. Requires compartments to be enabled.")
+	f.Var(&cfg.WriteCompartment0SASLPassword, prefix+"wc-0.sasl-password", "The SASL password of write compartment 0. If set, it is used instead of the password that is generated from the write compartment ID placeholder. Requires compartments to be enabled.")
+	f.StringVar(&cfg.ReadCompartment0Topic, prefix+"rc-0.topic", "", "The Kafka topic of read compartment 0. If set, it is used instead of the topic that is generated from the read compartment ID placeholder. Requires compartments to be enabled.")
+}
+
+// Configured returns whether any override is set.
+func (cfg *KafkaCompartmentOverridesConfig) Configured() bool {
+	return len(cfg.WriteCompartment0Address) > 0 || cfg.WriteCompartment0SASLUsername != "" || cfg.WriteCompartment0SASLPassword.String() != "" || cfg.ReadCompartment0Topic != ""
 }
 
 // WriteCompartmentConfigs returns one KafkaConfig per write compartment, each targeting

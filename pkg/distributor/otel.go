@@ -33,6 +33,7 @@ import (
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/prometheus/prometheus/storage/remote/otlptranslator/prometheusremotewrite"
+	"github.com/prometheus/prometheus/util/annotations"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
@@ -137,6 +138,7 @@ func OTLPHandler(
 			cleanup := func() {
 				mimirpb.ReuseSlice(req.Timeseries)
 				rb.CleanUp()
+				req.WriteRequest = mimirpb.WriteRequest{}
 			}
 			return &req.WriteRequest, cleanup, uncompressedSize, nil
 		}
@@ -336,10 +338,12 @@ func newOTLPParser(
 				case util.Lz4:
 					reader = io.NopCloser(lz4.NewReader(reader))
 				case util.Zstd:
-					reader, err = zstd.NewReader(reader)
+					zstdReader, err := zstd.NewReader(reader)
 					if err != nil {
 						return exportReq, 0, errors.Wrap(err, "create zstd reader")
 					}
+					defer zstdReader.Close()
+					reader = zstdReader
 				}
 
 				reader = http.MaxBytesReader(nil, io.NopCloser(reader), int64(maxRecvMsgSize))
@@ -745,6 +749,9 @@ type otlpMimirConverter struct {
 	converter *prometheusremotewrite.PrometheusConverter
 	// err holds OTLP parse errors
 	err error
+	// droppedByWarning counts metrics dropped for an unsupported temporality, which the translator reports as warnings rather than errors.
+	// Metrics sharing a name count once, because annotations are keyed by message.
+	droppedByWarning int
 }
 
 func newOTLPMimirConverter(appender *otlpappender.MimirAppender) *otlpMimirConverter {
@@ -759,17 +766,34 @@ func (c *otlpMimirConverter) ToSeriesAndMetadata(ctx context.Context, md pmetric
 		return nil, nil
 	}
 
-	_, c.err = c.converter.FromMetrics(ctx, md, settings)
+	var annots annotations.Annotations
+	annots, c.err = c.converter.FromMetrics(ctx, md, settings)
+	// Count only invalid-temporality warnings, since that's the only warning category known to discard samples.
+	// The other categories either keep the data or, for empty data points, drop a metric that has no samples.
+	c.droppedByWarning = prometheusremotewrite.CountWarningsByCategory(annots)[prometheusremotewrite.WarningCategoryInvalidTemporality]
+	if c.droppedByWarning > 0 {
+		var dropped []string
+		for msg, err := range annots {
+			if prometheusremotewrite.WarningCategoryOf(err) == prometheusremotewrite.WarningCategoryInvalidTemporality {
+				dropped = append(dropped, msg)
+				if len(dropped) == 5 {
+					break
+				}
+			}
+		}
+		level.Warn(logger).Log("msg", "dropped OTLP metrics with unsupported temporality", "count", c.droppedByWarning, "warnings", strings.Join(dropped, "; "))
+	}
 
 	timeseries, metadata := c.appender.GetResult()
 	return timeseries, metadata
 }
 
 func (c *otlpMimirConverter) DroppedTotal() int {
+	dropped := c.droppedByWarning
 	if c.err != nil {
-		return len(multierr.Errors(c.err))
+		dropped += len(multierr.Errors(c.err))
 	}
-	return 0
+	return dropped
 }
 
 func (c *otlpMimirConverter) Err() error {
@@ -938,10 +962,11 @@ func translateBucketsLayout(spans []prompb.BucketSpan, deltas []int64) (int32, [
 	deltaIdx := 0
 	currCount := int64(0)
 
-	// set offset of the first span to 0 to simplify translation
-	spans[0].Offset = 0
-	for _, span := range spans {
-		bucketIdx += int(span.Offset)
+	for s, span := range spans {
+		// The offset of the first span is the offset of the OTLP buckets, rather than a gap.
+		if s > 0 {
+			bucketIdx += int(span.Offset)
+		}
 		for i := 0; i < int(span.GetLength()); i++ {
 			currCount += deltas[deltaIdx]
 			buckets[bucketIdx] = uint64(currCount)

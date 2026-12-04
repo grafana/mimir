@@ -326,16 +326,15 @@ func NewBlocksStoreQueryableFromConfig(querierCfg Config, gatewayCfg storegatewa
 		//
 		// With compartments each compartment reads a different bucket but the cache could be shared, so its
 		// keys must be scoped by a compartment-specific ID to avoid collisions and subtle bugs.
-		cacheBucketID := ""
+		cacheBucketID := compartmentsCfg.BlocksCacheBucketID(idx)
 
 		if compartmentsCfg.Enabled {
 			// Each read compartment has its own bucket and store-gateway ring within this single process.
 			// The finder's metrics are scoped by bucket, so all compartments share one "component"; the ring
 			// name/key have no such scope and are suffixed instead.
-			bucketCfg = storageCfg.Bucket.ReadCompartmentConfig(idx)
-			cacheBucketID = compartments.WithReadCompartmentSuffix("blocks", idx)
-			ringName = compartments.WithReadCompartmentSuffix(ringName, idx)
-			ringKey = compartments.WithReadCompartmentSuffix(ringKey, idx)
+			bucketCfg = storageCfg.ReadCompartmentBucketConfig(idx)
+			ringName = compartmentsCfg.ReadCompartmentName(ringName, idx)
+			ringKey = compartmentsCfg.ReadCompartmentName(ringKey, idx)
 		}
 
 		finder, err := newBlocksStoreQueryableFinder(cacheBucketID, metadataCache, bucketCfg, storageCfg, limits, logger, reg)
@@ -679,7 +678,7 @@ func (q *blocksStoreQuerier) selectSorted(ctx context.Context, sp *storage.Selec
 	}
 
 	return series.NewSeriesSetWithWarnings(
-		storage.NewMergeSeriesSet(resSeriesSets, 0, storage.ChainedSeriesMerge),
+		storage.NewMergeSeriesSet(resSeriesSets, 0, deterministicSeriesMerge),
 		resWarnings)
 }
 
@@ -855,8 +854,11 @@ func (q *blocksStoreQuerier) forEachCompartment(ctx context.Context, targets []i
 	for _, c := range targets {
 		g.Go(func() error {
 			if err := q.wrapCompartmentError(c, fn(ctx, q.compartments[c])); err != nil {
+				// A sibling can fail from this cancel, in any form, and reach the errgroup first.
+				// Only the first cancel sets the cause: the first compartment error, or the cause of a query cancel.
+				// Each failed compartment returns that cause.
 				cancel(err)
-				return err
+				return context.Cause(ctx)
 			}
 			return nil
 		})

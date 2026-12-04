@@ -27,6 +27,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/ingester"
 	"github.com/grafana/mimir/pkg/querier/tenantfederation"
 	"github.com/grafana/mimir/pkg/storage/ingest"
@@ -240,10 +241,10 @@ func TestApi_RegisterIngesterPartitionRings(t *testing.T) {
 
 	t.Run("compartments disabled", func(t *testing.T) {
 		api, serverCfg, kvClient := newAPI(t)
-		watcher, err := ingest.NewPartitionRingWatchers(false, 0, ringKey, ringKey, kvClient, nil, log.NewNopLogger(), nil)
+		watcher, err := ingest.NewPartitionRingWatchers(compartments.Config{}, ringKey, ringKey, kvClient, nil, log.NewNopLogger(), nil)
 		require.NoError(t, err)
 
-		api.RegisterIngesterPartitionRings(false, watcher, ringKey, kvClient)
+		api.RegisterIngesterPartitionRings(compartments.Config{}, watcher, ringKey, kvClient)
 
 		// /ingester/partition-ring is the actual ring status page (not the compartments index page):
 		// the status page has the partition table, the index page only lists per-compartment links.
@@ -259,10 +260,11 @@ func TestApi_RegisterIngesterPartitionRings(t *testing.T) {
 
 	t.Run("compartments enabled", func(t *testing.T) {
 		api, serverCfg, kvClient := newAPI(t)
-		watcher, err := ingest.NewPartitionRingWatchers(true, 2, ringKey, ringKey, kvClient, nil, log.NewNopLogger(), nil)
+		compartmentsCfg := compartments.Config{Enabled: true, Read: compartments.ReadConfig{NumCompartments: 2}}
+		watcher, err := ingest.NewPartitionRingWatchers(compartmentsCfg, ringKey, ringKey, kvClient, nil, log.NewNopLogger(), nil)
 		require.NoError(t, err)
 
-		api.RegisterIngesterPartitionRings(true, watcher, ringKey, kvClient)
+		api.RegisterIngesterPartitionRings(compartmentsCfg, watcher, ringKey, kvClient)
 
 		// The index page lists all read compartments.
 		status, body := get(t, serverCfg, "/ingester/partition-ring")
@@ -370,6 +372,30 @@ func TestStaticAssetsRespectPathPrefix(t *testing.T) {
 			require.Equal(t, http.StatusOK, w.Code, "static asset should be served at %s", tc.requestURL)
 			require.NotEmpty(t, w.Body.Bytes(), "response body should contain the asset bytes")
 		})
+	}
+}
+
+func TestIndexPageLinksAreRelative(t *testing.T) {
+	cfg := Config{GzipCompressionLevel: gzip.DefaultCompression}
+	serverCfg := getServerConfig(t)
+	srv, err := server.New(serverCfg)
+	require.NoError(t, err)
+	t.Cleanup(srv.Shutdown)
+
+	api, err := New(cfg, tenantfederation.Config{}, serverCfg, srv, log.NewNopLogger(), nil)
+	require.NoError(t, err)
+	noopHandler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	api.RegisterAPI(&cfg, &cfg, noopHandler)
+	api.RegisterRuntimeConfig(noopHandler, noopHandler)
+	api.RegisterIngester(&MockIngester{})
+	api.RegisterIngesterRing(noopHandler)
+
+	groups := api.indexPage.GetContent()
+	require.NotEmpty(t, groups)
+	for _, group := range groups {
+		for _, link := range group.Links {
+			require.False(t, strings.HasPrefix(link.Path, "/"), "index page link %q in group %q must be relative", link.Path, group.Desc)
+		}
 	}
 }
 

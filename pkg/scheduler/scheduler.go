@@ -230,6 +230,20 @@ func NewScheduler(cfg Config, limits Limits, log log.Logger, registerer promethe
 		},
 		[]string{"query_component"},
 	)
+	queryComponentQueueMetrics := &queue.DimensionMetrics{
+		Dequeues: promauto.With(registerer).NewCounterVec(prometheus.CounterOpts{
+			Name: "cortex_query_scheduler_query_component_queue_dequeues_total",
+			Help: "Total number of times that querier workers dequeued a request, per query component queue.",
+		}, []string{"query_component"}),
+		NodeDeletions: promauto.With(registerer).NewCounterVec(prometheus.CounterOpts{
+			Name: "cortex_query_scheduler_query_component_queue_deletions_total",
+			Help: "Total number of times that a dequeue emptied a query component queue and deleted it.",
+		}, []string{"query_component"}),
+	}
+	for _, queryComponent := range []string{ingesterQueueDimension, storeGatewayQueueDimension, ingesterAndStoreGatewayQueueDimension, queue.UnknownDimension} {
+		queryComponentQueueMetrics.Dequeues.WithLabelValues(queryComponent)
+		queryComponentQueueMetrics.NodeDeletions.WithLabelValues(queryComponent)
+	}
 	s.invalidClusterValidation = util.NewRequestInvalidClusterValidationLabelsTotalCounter(registerer, "query-scheduler", util.GRPCProtocol)
 
 	s.reservationsClosed = promauto.With(registerer).NewCounterVec(prometheus.CounterOpts{
@@ -247,6 +261,10 @@ func NewScheduler(cfg Config, limits Limits, log log.Logger, registerer promethe
 	if cfg.QueueReservationEnabled {
 		queueReservationEnabled.Set(1)
 	}
+	promauto.With(registerer).NewGauge(prometheus.GaugeOpts{
+		Name: "cortex_query_scheduler_max_outstanding_requests_per_tenant",
+		Help: "Maximum number of outstanding requests per tenant on this query-scheduler, set by -query-scheduler.max-outstanding-requests-per-tenant.",
+	}).Set(float64(cfg.MaxOutstandingPerTenant))
 
 	reservationSlots := promauto.With(registerer).NewHistogram(prometheus.HistogramOpts{
 		Name:                            "cortex_query_scheduler_reservation_slots",
@@ -278,6 +296,7 @@ func NewScheduler(cfg Config, limits Limits, log log.Logger, registerer promethe
 			Rejected:  s.rejectedReservations.MustCurryWith(prometheus.Labels{"reason": reservationRejectedPerTenantLimit}),
 			IdleSlots: idleSlots,
 		},
+		queryComponentQueueMetrics,
 	)
 	if err != nil {
 		return nil, err

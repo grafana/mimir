@@ -1455,6 +1455,14 @@ ring:
   # CLI flag: -ingester.ring.spread-minimizing-zones
   [spread_minimizing_zones: <string> | default = ""]
 
+  # (experimental) Template of the link from each ingester on the ingester ring
+  # status page. {host} is replaced with the host of the ingester address in the
+  # ring, in brackets for IPv6 addresses, and {ingester} with the ingester ID.
+  # The default expects that the ingesters serve HTTP on port 8080. An empty
+  # value removes the links.
+  # CLI flag: -ingester.ring.status-page-ingester-link-template
+  [status_page_ingester_link_template: <string> | default = "http://{host}:8080/ingester/tenants"]
+
 partition_ring:
   # The key-value store used to share the hash ring across multiple instances.
   # This option needs be set on ingesters, distributors, queriers, and rulers
@@ -1513,15 +1521,15 @@ partition_ring:
   # CLI flag: -ingester.partition-ring.delete-inactive-partition-after
   [delete_inactive_partition_after: <duration> | default = 13h]
 
-  # (experimental) When the ingester creates its partition, create it with
-  # tokens that are derived from the partition ID instead of storing the tokens
-  # in the partition ring. Only ingesters, which create partitions, read this
-  # flag. Before you enable it, ensure that
+  # (experimental) Use tokens that are derived from the partition ID instead of
+  # storing the tokens in the partition ring. At startup, the ingester switches
+  # its partition to the configured token scheme. Only ingesters, which manage
+  # partitions, read this flag. Before you enable it, ensure that
   # -ingester.partition-ring.max-derived-token-partitions is applied to all
   # partition ring readers and ingesters, with a value higher than the highest
   # partition ID.
-  # CLI flag: -ingester.partition-ring.create-partitions-with-derived-tokens
-  [create_partitions_with_derived_tokens: <boolean> | default = false]
+  # CLI flag: -ingester.partition-ring.use-derived-tokens
+  [use_derived_tokens: <boolean> | default = false]
 
   # (experimental) Partitions with an ID lower than this value can use derived
   # tokens. Set it on all partition ring readers and ingesters. Components that
@@ -1587,6 +1595,13 @@ instance_limits:
   # Additional requests will be rejected. 0 = unlimited.
   # CLI flag: -ingester.instance-limits.max-inflight-push-requests-bytes
   [max_inflight_push_requests_bytes: <int> | default = 0]
+
+  # (experimental) When greater than 0, overrides
+  # -blocks-storage.tsdb.early-head-compaction-min-in-memory-series. Set it in
+  # the runtime configuration to change the early compaction threshold without
+  # restarting the ingester. 0 = use the value of
+  # -blocks-storage.tsdb.early-head-compaction-min-in-memory-series.
+  [early_head_compaction_min_in_memory_series: <int> | default = 0]
 
 # (advanced) Comma-separated list of metric names, for which the
 # -ingester.max-global-series-per-metric limit will be ignored. Does not affect
@@ -1882,6 +1897,18 @@ label_values_count:
   # fairness at the cost of more scheduling overhead.
   # CLI flag: -ingester.label-values-count-chunk-size
   [chunk_size: <int> | default = 32]
+
+# (experimental) Enable label churn detection. The ingester records the newest
+# series reference of each tenant every minute, and returns a score for each
+# label name that shows how many new series the new values of the label create.
+# CLI flag: -ingester.label-churn-enabled
+[label_churn_enabled: <boolean> | default = false]
+
+# (experimental) When enabled, the ingester logs the tenant and labels of series
+# in write requests that have both float samples and native histograms. Logs are
+# sampled according to -ingester.error-sample-rate.
+# CLI flag: -ingester.log-series-with-floats-and-histograms
+[log_series_with_floats_and_histograms: <boolean> | default = false]
 ```
 
 ### querier
@@ -2114,6 +2141,18 @@ store_gateway_client:
 # CLI flag: -querier.experimental-search-api-enabled
 [experimental_search_api_enabled: <boolean> | default = false]
 
+# (experimental) Enable the experimental /api/v1/query_cost and
+# /api/v1/query_range_cost endpoints to estimate query storage input without
+# evaluating the query.
+# CLI flag: -querier.experimental-query-cost-api-enabled
+[experimental_query_cost_api_enabled: <boolean> | default = false]
+
+# (experimental) Assumed scrape interval for experimental query cost estimates.
+# Mimir cannot determine the actual scrape interval or native histogram size
+# through bounded storage sampling.
+# CLI flag: -querier.query-cost-estimated-scrape-interval
+[query_cost_estimated_scrape_interval: <duration> | default = 1m]
+
 # (advanced) Maximum number of remote read queries that can be executed
 # concurrently. 0 or negative values mean unlimited concurrency.
 # CLI flag: -querier.max-concurrent-remote-read-queries
@@ -2121,7 +2160,9 @@ store_gateway_client:
 
 # The number of workers running in each querier process. This setting limits the
 # maximum number of concurrent queries in each querier. The minimum value is
-# four; lower values are ignored and set to the minimum
+# four per in-use query-scheduler, or five when
+# -querier.strong-read-consistency-queue-enabled is true; lower values are
+# ignored and set to the minimum
 # CLI flag: -querier.max-concurrent
 [max_concurrent: <int> | default = 8]
 
@@ -2443,7 +2484,9 @@ The `frontend` block configures the query-frontend.
 # (experimental) Reserve query-scheduler queue slots for the remote execution
 # sub-requests of a query evaluation, before the query-frontend sends them. A
 # reservation holds the smaller of -querier.max-query-parallelism and the number
-# of sub-requests. Requires -query-frontend.enable-remote-execution and
+# of sub-requests. An evaluation with one sub-request does not reserve, and its
+# sub-request uses the plain enqueue. Requires
+# -query-frontend.enable-remote-execution and
 # -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results, and
 # -query-frontend.use-mimir-query-engine-for-sharding when sharding is enabled.
 # A sub-request that waits for -querier.max-query-parallelism can fail the query
@@ -2453,6 +2496,13 @@ The `frontend` block configures the query-frontend.
 # -query-scheduler.queue-reservation-enabled receive reservations.
 # CLI flag: -query-frontend.queue-reservation-enabled
 [queue_reservation_enabled: <boolean> | default = false]
+
+# (experimental) Send range, instant, query cost, label names, label values and
+# MQE remote execution requests with strong read consistency to their own
+# query-scheduler queue, unless they query only store-gateways. Enable it only
+# after every querier runs with -querier.strong-read-consistency-queue-enabled.
+# CLI flag: -query-frontend.strong-read-consistency-queue-enabled
+[strong_read_consistency_queue_enabled: <boolean> | default = false]
 
 # (advanced) Split range queries by an interval and execute in parallel. You
 # should use a multiple of 24 hours to optimize querying blocks. 0 to disable
@@ -3197,6 +3247,14 @@ query_frontend:
   # CLI flag: -ruler.query-frontend.max-retries-rate
   [max_retries_rate: <float> | default = 170]
 
+  # (experimental) Set to true to attach headers identifying the rule being
+  # evaluated to the queries sent to the query-frontend: X-Rule-Name,
+  # X-Rule-Type, X-Rule-Source, X-Rule-Namespace, and X-Rule-Group. Use it
+  # together with -query-frontend.log-query-request-headers to attribute rule
+  # queries in the query-frontend logs.
+  # CLI flag: -ruler.query-frontend.enable-rule-detail-headers
+  [enable_rule_detail_headers: <boolean> | default = false]
+
 distributor:
   # (experimental) gRPC listen address of the distributor(s) to push rule-result
   # series to. If empty, the ruler writes using the internal distributor. Use a
@@ -3249,6 +3307,13 @@ tenant_federation:
 # CLI flag: -ruler.ring-change-max-debounce
 [ring_change_max_debounce: <duration> | default = 15s]
 
+# (experimental) How long the ruler keeps evaluating its rule groups on shutdown
+# after leaving the ring, so other rulers can take them over without skipping an
+# evaluation. Set it longer than the ring check (up to 6s) plus two full rule
+# syncs. 0 to disable.
+# CLI flag: -ruler.shutdown-handover-period
+[shutdown_handover_period: <duration> | default = 0s]
+
 # (experimental) Number of rules rules that don't have dependencies that we
 # allow to be evaluated concurrently across all tenants. 0 to disable.
 # CLI flag: -ruler.max-independent-rule-evaluation-concurrency
@@ -3265,6 +3330,12 @@ tenant_federation:
 # false.
 # CLI flag: -ruler.rule-evaluation-write-enabled
 [rule_evaluation_write_enabled: <boolean> | default = true]
+
+# (experimental) Maximum number of namespaces that one list rule groups API
+# request encodes at the same time. Each request that runs at the same time uses
+# its own workers. A value of 1 or less encodes all namespaces in one pass.
+# CLI flag: -ruler.list-rules-encode-concurrency
+[list_rules_encode_concurrency: <int> | default = 0]
 ```
 
 ### ruler_storage
@@ -3676,6 +3747,18 @@ alertmanager_client:
 # with UTF-8 strict mode.
 # CLI flag: -alertmanager.utf8-migration-logging-enabled
 [utf8_migration_logging: <boolean> | default = false]
+
+# (advanced) If true, SNS receivers must have explicit credentials configured,
+# rather than inheriting any AWS credentials available in the environment. Note
+# that setting this value to false could allow anyone with access to configure
+# SNS receivers to send credentials to an arbitrary endpoint.
+# CLI flag: -alertmanager.require-explicit-sns-credentials
+[require_explicit_sns_credentials: <boolean> | default = true]
+
+# (experimental) List of tenants that are exempt from config validation for
+# existing config. Newly uploaded config will be required to pass validation.
+# CLI flag: -alertmanager.tenants-exempt-from-config-validation-for-existing-config
+[tenants_exempt_from_config_validation_for_existing_config: <list of strings> | default = ]
 ```
 
 ### alertmanager_storage
@@ -4090,6 +4173,13 @@ grpc_client_config:
 # query-scheduler.
 # The CLI flags prefix for this block configuration is: querier.scheduler-client
 [query_scheduler_grpc_client_config: <grpc_client>]
+
+# (experimental) Open at least 5 querier-worker connections to each
+# query-scheduler, up from 4, so that the strong read consistency queue of each
+# query-scheduler has a prioritized querier-worker. Enable it on every querier
+# before you enable -query-frontend.strong-read-consistency-queue-enabled.
+# CLI flag: -querier.strong-read-consistency-queue-enabled
+[strong_read_consistency_queue_enabled: <boolean> | default = false]
 ```
 
 ### etcd
@@ -4800,9 +4890,9 @@ The `limits` block configures default and per-tenant limits imposed by component
 # CLI flag: -ingester.early-head-compaction-min-estimated-series-reduction-percentage
 [early_head_compaction_min_estimated_series_reduction_percentage: <int> | default = 15]
 
-# (experimental) Enable ingestion of native histogram samples. If false, native
-# histogram samples are ignored without an error. To query native histograms
-# with query-sharding enabled make sure to set
+# Enable ingestion of native histogram samples. If false, native histogram
+# samples are ignored without an error. To query native histograms with
+# query-sharding enabled make sure to set
 # -query-frontend.query-result-response-format to 'protobuf'.
 # CLI flag: -ingester.native-histograms-ingestion-enabled
 [native_histograms_ingestion_enabled: <boolean> | default = true]
@@ -4942,6 +5032,21 @@ The `limits` block configures default and per-tenant limits imposed by component
 # to only query data within the allowed time range. 0 to disable.
 # CLI flag: -store.max-labels-query-length
 [max_labels_query_length: <duration> | default = 0s]
+
+# (experimental) Default time range for series, label names, label values and
+# search requests that do not specify both start and end. A request with neither
+# start nor end queries from now minus this value to now. A request with only
+# end queries from end minus this value to end. A request with only start
+# queries from start to now. A request with both start and end does not change.
+# The response to a changed request includes a warning that shows the default
+# range. Other limits, such as -store.max-labels-query-length and
+# -querier.max-query-lookback, can make the queried range shorter. 0 to disable.
+# When disabled, the series, label names and label values endpoints use the
+# earliest possible time for a missing start, and the latest possible time for a
+# missing end. The search endpoints then use a default start of one hour before
+# now and a default end of now.
+# CLI flag: -querier.metadata-default-time-range
+[metadata_default_time_range: <duration> | default = 0s]
 
 # Maximum number of series, the series endpoint queries. This limit is enforced
 # in the querier. If the requested limit is outside of the allowed value, the
@@ -5798,6 +5903,9 @@ kafka:
 
   # The rack identifier for this Kafka client. Corresponds to the Kafka
   # client.rack setting. Only supported when ingest-storage.kafka.backend=kafka.
+  # Consumers that fetch concurrently ignore it while
+  # ingest-storage.kafka.fetch-concurrency-max is greater than 0, because
+  # concurrent fetching always reads from the partition leader.
   # CLI flag: -ingest-storage.kafka.client-rack
   [client_rack: <string> | default = ""]
 
@@ -5819,6 +5927,15 @@ kafka:
   # latency.
   # CLI flag: -ingest-storage.kafka.write-timeout-overhead
   [write_timeout_overhead: <duration> | default = 2s]
+
+  # (experimental) The highest ApiVersions request version the Kafka client
+  # sends, up to the highest version the client supports. The default of 4 keeps
+  # the client compatible with Kafka-compatible backends that close the
+  # connection on ApiVersions v5, such as WarpStream. 0 removes the cap, so the
+  # client sends the highest version it supports. All other requests stay capped
+  # at Kafka 3.9.
+  # CLI flag: -ingest-storage.kafka.api-versions-max-version
+  [api_versions_max_version: <int> | default = 4]
 
   # (experimental) Mark an agent as slow when its window-average latency exceeds
   # this multiple of the cluster baseline. Only applies when
@@ -6091,12 +6208,25 @@ kafka:
   # CLI flag: -ingest-storage.kafka.auto-create-topic-default-partitions
   [auto_create_topic_default_partitions: <int> | default = -1]
 
-  # The maximum size of a Kafka record data that should be generated by the
-  # producer. An incoming write request larger than this size is split into
-  # multiple Kafka records. We strongly recommend to not change this setting
-  # unless for testing purposes.
+  # The target maximum size of Kafka record data generated by the producer.
+  # Larger write requests are split between timeseries and metadata items. An
+  # individual item cannot be split and may exceed this target. Reserve at least
+  # 16384 bytes below producer-max-batch-size-bytes for Kafka framing.
   # CLI flag: -ingest-storage.kafka.producer-max-record-size-bytes
   [producer_max_record_size_bytes: <int> | default = 15983616]
+
+  # (advanced) The maximum uncompressed size of a Kafka record batch for one
+  # topic-partition. Reserve at least 16384 bytes below
+  # producer-max-request-size-bytes for Kafka request framing.
+  # CLI flag: -ingest-storage.kafka.producer-max-batch-size-bytes
+  [producer_max_batch_size_bytes: <int> | default = 16000000]
+
+  # (advanced) The maximum size of a Kafka Produce request, including batches
+  # for multiple partitions. Configure this below the broker's request size
+  # limit. Only supported with the kafka backend; leave the default with
+  # warpstream.
+  # CLI flag: -ingest-storage.kafka.producer-max-request-size-bytes
+  [producer_max_request_size_bytes: <int> | default = 104857600]
 
   # The maximum size of (uncompressed) buffered and unacknowledged produced
   # records sent to Kafka. The produce request fails once this limit is reached.
@@ -6525,9 +6655,19 @@ bucket_store:
   # CLI flag: -blocks-storage.bucket-store.posting-offsets-in-mem-sampling
   [postings_offsets_in_mem_sampling: <int> | default = 32]
 
+  # (experimental) Label cardinality above which the store holds progressively
+  # fewer postings offsets in memory for that label. Above the threshold, the
+  # number of postings offsets in memory grows logarithmically with the label
+  # cardinality, instead of linearly. The label cardinality is estimated as the
+  # number of sampled postings offsets times the sampling ratio. 0 to disable.
+  # CLI flag: -blocks-storage.bucket-store.posting-offsets-in-mem-sampling-cardinality-threshold
+  [postings_offsets_in_mem_sampling_cardinality_threshold: <int> | default = 0]
+
   index_header:
-    # (advanced) Maximum number of idle file handles the store-gateway keeps
-    # open for each index-header file.
+    # (deprecated) Maximum number of idle file handles the store-gateway keeps
+    # open for each index-header file. Deprecated: has no effect (the
+    # store-gateway keeps a single shared file handle open for each loaded
+    # index-header).
     # CLI flag: -blocks-storage.bucket-store.index-header.max-idle-file-handles
     [max_idle_file_handles: <int> | default = 1]
 
@@ -6961,7 +7101,7 @@ The `compactor` block configures the compactor component.
 # the symbol table of a just-compacted block exceeds this threshold, the block
 # is proactively marked as no-compact. 0 = disabled.
 # CLI flag: -compactor.block-symbol-table-size-threshold
-[block_symbol_table_size_threshold: <int> | default = 0]
+[block_symbol_table_size_threshold: <int> | default = 3800000000]
 
 # (advanced) Comma separated list of tenants that can be compacted. If
 # specified, only these tenants will be compacted by the compactor, otherwise
@@ -7403,6 +7543,13 @@ The `memcached` block configures the Memcached-based caching backend. The suppor
 # items are not stored. If set to 0, no maximum size is enforced.
 # CLI flag: -<prefix>.memcached.max-item-size
 [max_item_size: <int> | default = 1048576]
+
+# (experimental) The number of shards to stripe the free list used for
+# connections in the cache client over. Must be a power of 2. Increasing the
+# number of shards reduces lock contention at the cost of higher or wasted
+# memory.
+# CLI flag: -<prefix>.memcached.free-list-shards
+[free_list_shards: <int> | default = 1]
 
 # (advanced) Enable connecting to Memcached with TLS.
 # CLI flag: -<prefix>.memcached.tls-enabled

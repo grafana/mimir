@@ -71,8 +71,8 @@ func (p routedEncodedTopicPartitionRecords) uncompressedWireBytes() int64 {
 	return recordBatchHeaderBytes + p.encodedStats.uncompressedBytes
 }
 
-// splitByMaxBytes returns the item unchanged: an encoded batch is already sized
-// to fit batchMaxBytes.
+// splitByMaxBytes keeps encoded items whole, even when they exceed the budget.
+// Merging can grow a batch beyond its pre-merge admission estimate.
 func (p routedEncodedTopicPartitionRecords) splitByMaxBytes(int32) []routedEncodedTopicPartitionRecords {
 	return []routedEncodedTopicPartitionRecords{p}
 }

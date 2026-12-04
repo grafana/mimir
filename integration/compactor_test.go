@@ -139,7 +139,7 @@ func TestCompactBlocksContainingNativeHistograms(t *testing.T) {
 		all, err := ixReader.Postings(context.Background(), n, v)
 		require.NoError(t, err)
 
-		for p := ixReader.SortedPostings(all); p.Next(); {
+		for p := ixReader.SortedPostings(context.Background(), all); p.Next(); {
 			var lbls labels.ScratchBuilder
 			var chks []chunks.Meta
 

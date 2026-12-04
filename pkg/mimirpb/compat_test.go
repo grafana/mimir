@@ -530,6 +530,12 @@ func TestFromHistogramToHistogramProto(t *testing.T) {
 	h2 := FromHistogramProtoToHistogram(&p)
 	assert.Equal(t, h, h2)
 
+	// Every field of the destination must be overwritten.
+	h3 := test.GenerateTestGaugeHistogram(2)
+	h3.CustomValues = []float64{1}
+	FromHistogramProtoToHistogramInto(&p, h3)
+	assert.Equal(t, h, h3)
+
 	// Also check via JSON encode/decode
 	promP := prompb.FromIntHistogram(ts, h)
 	d, err := promP.Marshal()
@@ -577,6 +583,12 @@ func TestFromFloatHistogramToHistogramProto(t *testing.T) {
 	assert.Equal(t, expected, p)
 	h2 := FromFloatHistogramProtoToFloatHistogram(&p)
 	assert.Equal(t, h, h2)
+
+	// Every field of the destination must be overwritten.
+	h3 := test.GenerateTestGaugeFloatHistogram(2)
+	h3.CustomValues = []float64{1}
+	FromFloatHistogramProtoToFloatHistogramInto(&p, h3)
+	assert.Equal(t, h, h3)
 
 	// Also check via JSON encode/decode
 	promP := prompb.FromFloatHistogram(ts, h)

@@ -277,6 +277,18 @@ func (r *SingleClusterPartitionReader) start(ctx context.Context) (returnErr err
 	}
 
 	if r.kafkaCfg.FetchConcurrencyMax > 0 {
+		if r.kafkaCfg.ClientRack != "" {
+			// commonKafkaClientOptions() passes the rack to the Kafka client, but with concurrent fetching enabled the
+			// client doesn't fetch any record: ConcurrentFetchers builds its own Fetch requests, doesn't send a rack
+			// and always reads from the partition leader. Rack-aware consumption is silently a no-op in this case, and
+			// it's expensive to notice, so tell the operator about it.
+			level.Warn(r.logger).Log(
+				"msg", "the configured Kafka client rack has no effect because concurrent fetching is enabled: records are always fetched from the partition leader, regardless of the configured rack",
+				"client_rack", r.kafkaCfg.ClientRack,
+				"fetch_concurrency_max", r.kafkaCfg.FetchConcurrencyMax,
+			)
+		}
+
 		// When concurrent fetch is enabled we manually fetch from the partition so we don't want the Kafka
 		// client to buffer any record. However, we still want to configure partition consumption so that
 		// the partition metadata is kept updated by the client (our concurrent fetcher requires metadata to
@@ -1121,6 +1133,10 @@ func (r *SingleClusterPartitionReader) PollFetches(ctx context.Context) (result 
 	return r.client.Load().PollFetches(ctx), ctx
 }
 
+// noOffsetToCommit is the partitionCommitter.toCommit value meaning that no offset
+// has been enqueued yet, so there's nothing to commit.
+const noOffsetToCommit int64 = -1
+
 type partitionCommitter struct {
 	services.Service
 
@@ -1129,6 +1145,7 @@ type partitionCommitter struct {
 	consumerGroup string
 
 	// toCommit is the offset scheduled to commit.
+	// It's noOffsetToCommit until an offset is enqueued.
 	toCommit *atomic.Int64
 	// lastCommittedOffset is the last offset successfully committed.
 	lastCommittedOffset *atomic.Int64
@@ -1156,7 +1173,7 @@ func newPartitionCommitter(kafkaCfg KafkaConfig, admClient AdmClient, partitionI
 		kafkaCfg:            kafkaCfg,
 		partitionID:         partitionID,
 		consumerGroup:       consumerGroup,
-		toCommit:            atomic.NewInt64(-1),
+		toCommit:            atomic.NewInt64(noOffsetToCommit),
 		lastCommittedOffset: atomic.NewInt64(-1), // Initialise with -1 to signal no offset has been committed yet (0 is a valid offset).
 		admClient:           admClient,
 		notifier:            notifier,
@@ -1208,7 +1225,10 @@ func (r *partitionCommitter) run(ctx context.Context) error {
 	commitTicker := time.NewTicker(r.kafkaCfg.ConsumerGroupOffsetCommitInterval)
 	defer commitTicker.Stop()
 
-	previousOffset := r.toCommit.Load()
+	// Start from noOffsetToCommit (the initial value of toCommit) instead of
+	// reading toCommit here: an offset may have been enqueued after the service switched
+	// to Running but before this goroutine started, and it must still be committed.
+	previousOffset := noOffsetToCommit
 	for {
 		select {
 		case <-ctx.Done():
