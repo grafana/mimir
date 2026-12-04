@@ -7387,6 +7387,7 @@ func TestIngester_periodicHeadStatisticsCollection(t *testing.T) {
 				db := i.getTSDB("user-1")
 				require.NotNil(t, db)
 				time.Sleep(950 * time.Millisecond)
+				assertHeadStatisticsChangeRefreshes(t, registry, tc.expectedChangeRefreshes)
 
 				// 1 more series is below the ratio, so only the periodic collection at 1s sees 6 series.
 				pushHeadStatisticsSeries(t, i, "user-1", 5, 6)
