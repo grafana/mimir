@@ -5,7 +5,6 @@ package backfill
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,30 +33,16 @@ const (
 	maxBlockRange = 24 * time.Hour
 
 	cancelReasonRequested = "requested"
+
+	BlockRequestCheckInterval = time.Minute
 )
 
 var (
-	errInvalidJobID                     = errors.New("invalid backfill job ID")
-	errBackfillNotFound                 = errors.New("backfill not found")
-	errNoActiveBackfill                 = errors.New("no active backfill")
-	errNoLongerAcceptingBlocks          = errors.New("backfill is no longer accepting blocks")
-	errInvalidBlockRequestCheckInterval = errors.New("block request check interval must be positive")
+	errInvalidJobID            = errors.New("invalid backfill job ID")
+	errBackfillNotFound        = errors.New("backfill not found")
+	errNoActiveBackfill        = errors.New("no active backfill")
+	errNoLongerAcceptingBlocks = errors.New("backfill is no longer accepting blocks")
 )
-
-type Config struct {
-	BlockRequestCheckInterval time.Duration `yaml:"block_request_check_interval" category:"experimental"`
-}
-
-func (cfg *Config) RegisterFlags(f *flag.FlagSet) {
-	f.DurationVar(&cfg.BlockRequestCheckInterval, "backfill-api.block-request-check-interval", time.Minute, "How often a block upload request checks that its backfill still accepts blocks. The request is canceled when the backfill no longer accepts blocks or when the check fails.")
-}
-
-func (cfg *Config) Validate() error {
-	if cfg.BlockRequestCheckInterval <= 0 {
-		return errInvalidBlockRequestCheckInterval
-	}
-	return nil
-}
 
 type Limits interface {
 	blockupload.Limits
@@ -74,18 +59,16 @@ type statusResult struct {
 }
 
 type API struct {
-	cfg          Config
 	bucketClient objstore.Bucket
 	limits       Limits
 	logger       log.Logger
 	upload       *blockupload.BlockUploader
 }
 
-func NewAPI(cfg Config, limits Limits, bucketClient objstore.Bucket, logger log.Logger, registerer prometheus.Registerer) *API {
+func NewAPI(limits Limits, bucketClient objstore.Bucket, logger log.Logger, registerer prometheus.Registerer) *API {
 	logger = log.With(logger, "component", "backfill")
 
 	return &API{
-		cfg:          cfg,
 		bucketClient: bucket.NewPrefixedBucketClient(bucketClient, BucketPrefix),
 		limits:       limits,
 		logger:       logger,
@@ -259,7 +242,7 @@ func (a *API) serveBlockRequest(w http.ResponseWriter, r *http.Request, handle f
 }
 
 func (a *API) watchBlockRequest(ctx context.Context, cancel context.CancelCauseFunc, b backfillState) {
-	ticker := time.NewTicker(a.cfg.BlockRequestCheckInterval)
+	ticker := time.NewTicker(BlockRequestCheckInterval)
 	defer ticker.Stop()
 
 	for {
@@ -269,7 +252,7 @@ func (a *API) watchBlockRequest(ctx context.Context, cancel context.CancelCauseF
 		case <-ticker.C:
 		}
 
-		checkCtx, cancelCheck := context.WithTimeout(ctx, a.cfg.BlockRequestCheckInterval)
+		checkCtx, cancelCheck := context.WithTimeout(ctx, BlockRequestCheckInterval)
 		phases, err := ListPhases(checkCtx, b.bkt, b.id)
 		cancelCheck()
 		if err == nil && phases.Current() != PhaseBackfill {

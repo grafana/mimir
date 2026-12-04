@@ -164,7 +164,7 @@ func TestAPI_Status(t *testing.T) {
 func TestAPI_BlockUpload(t *testing.T) {
 	bkt := objstore.NewInMemBucket()
 	limits := &sseLimits{Overrides: validation.MockDefaultOverrides(), tenants: map[string]struct{}{}}
-	a := NewAPI(testConfig(), limits, bkt, log.NewNopLogger(), nil)
+	a := NewAPI(limits, bkt, log.NewNopLogger(), nil)
 
 	meta := testMeta()
 	metaJSON, err := json.Marshal(meta)
@@ -288,8 +288,7 @@ func TestAPI_watchBlockRequest(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				bkt := &testBucket{InMemBucket: objstore.NewInMemBucket()}
-				cfg := testConfig()
-				a := NewAPI(cfg, validation.MockDefaultOverrides(), bkt, log.NewNopLogger(), nil)
+				a := NewAPI(validation.MockDefaultOverrides(), bkt, log.NewNopLogger(), nil)
 				jobID := uuid.MustParse(startJob(t, a))
 				b := backfillState{bkt: testTenantBucket(t, a), id: jobID, logger: log.NewNopLogger()}
 
@@ -299,12 +298,12 @@ func TestAPI_watchBlockRequest(t *testing.T) {
 					defer close(done)
 					a.watchBlockRequest(ctx, cancel, b)
 				}()
-				time.Sleep(cfg.BlockRequestCheckInterval)
+				time.Sleep(BlockRequestCheckInterval)
 				synctest.Wait()
 				require.NoError(t, context.Cause(ctx))
 
 				tc.change(t, a, bkt, jobID)
-				time.Sleep(2 * cfg.BlockRequestCheckInterval)
+				time.Sleep(2 * BlockRequestCheckInterval)
 				synctest.Wait()
 
 				if tc.expectCause == "" {
@@ -401,11 +400,7 @@ func (l *sseLimits) S3SSEType(tenantID string) string {
 
 func newTestAPI() (*API, *objstore.InMemBucket) {
 	bkt := objstore.NewInMemBucket()
-	return NewAPI(testConfig(), validation.MockDefaultOverrides(), bkt, log.NewNopLogger(), nil), bkt
-}
-
-func testConfig() Config {
-	return Config{BlockRequestCheckInterval: time.Minute}
+	return NewAPI(validation.MockDefaultOverrides(), bkt, log.NewNopLogger(), nil), bkt
 }
 
 func testTenantBucket(t *testing.T, a *API) objstore.Bucket {

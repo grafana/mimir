@@ -40,7 +40,7 @@ __mimir_cluster/backfill/<tenant>/
   - Status reports `succeeded` > `failed` > `canceled`.
 - **Uploads freeze at Finish.**
   - The API accepts a block request only while the backfill has `backfill` and nothing after it.
-  - During the request, the API checks the markers again every `H`. `H` is the `-backfill-api.block-request-check-interval` flag. Each check has a timeout of `H`.
+  - During the request, the API checks the markers again every `H` (a constant). Each check has a timeout of `H`.
   - The API cancels the request if `validate` or an end marker appears, or if the check fails.
   - Validation starts after `validate.at + G`. `G` is the wait before validation. `G ≥ 2H + clock skew margin`, because a check can take up to `H`.
   - A block request that comes after Finish or Cancel gets 422 "no longer accepting blocks". The client decides whether to cancel or continue without that block.

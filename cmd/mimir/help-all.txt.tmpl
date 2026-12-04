@@ -389,8 +389,6 @@ Usage of ./cmd/mimir/mimir:
     	When set to true, incoming HTTP requests must specify tenant ID in HTTP X-Scope-OrgId header. When set to false, tenant ID from -auth.no-auth-tenant is used instead. (default true)
   -auth.no-auth-tenant string
     	Tenant ID to use when multitenancy is disabled. (default "anonymous")
-  -backfill-api.block-request-check-interval duration
-    	[experimental] How often a block upload request checks that its backfill still accepts blocks. The request is canceled when the backfill no longer accepts blocks or when the check fails. (default 1m0s)
   -blocks-storage.azure.account-key string
     	Azure storage account key. If unset, Azure managed identities will be used for authentication instead.
   -blocks-storage.azure.account-name string

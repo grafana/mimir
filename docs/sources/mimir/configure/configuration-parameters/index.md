@@ -297,13 +297,6 @@ compactor_scheduler:
   # CLI flag: -compactor-scheduler.discovery-polls
   [discovery_polls: <string> | default = "blocks"]
 
-backfill_api:
-  # (experimental) How often a block upload request checks that its backfill
-  # still accepts blocks. The request is canceled when the backfill no longer
-  # accepts blocks or when the check fails.
-  # CLI flag: -backfill-api.block-request-check-interval
-  [block_request_check_interval: <duration> | default = 1m]
-
 # The store_gateway block configures the store-gateway component.
 [store_gateway: <store_gateway>]
 
