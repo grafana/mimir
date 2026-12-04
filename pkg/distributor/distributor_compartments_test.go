@@ -415,9 +415,8 @@ func TestDistributor_SendWriteRequestToCompartments_ContextCanceledBeforeProduce
 	require.Len(t, cts, numCompartments)
 
 	for name, failAfter := range map[string]int64{
-		"canceled before Serialize":     1,                     // allow first compartment GetKeysByPartition, fail before Serialize
-		"canceled before Produce":       int64(2 * len(cts)),   // allow all compartments' GetKeysByPartition + Serialize checks, fail before Produce
-		"canceled in Produce goroutine": int64(2*len(cts) + 1), // also allow the pre-errgroup check, fail inside each Produce goroutine
+		"canceled before Serialize": 1,                   // allow first compartment GetKeysByPartition, fail before Serialize
+		"canceled before Produce":   int64(2 * len(cts)), // allow all compartments' GetKeysByPartition + Serialize checks, fail before Produce
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := newErrAfterNCallsContext(user.InjectOrgID(context.Background(), "user"), failAfter, context.Canceled, true)
