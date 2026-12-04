@@ -534,16 +534,21 @@ func TestEngineActiveSeries(t *testing.T) {
 // activeSink keeps which series the cost attribution counts, and fails on a report that doesn't follow the last.
 type activeSink struct {
 	t       *testing.T
+	mu      sync.Mutex
 	counted map[string]int
 }
 
 func (s *activeSink) Increment(lbls promlabels.Labels, _ time.Time, buckets int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	_, found := s.counted[lbls.String()]
 	require.False(s.t, found, "incremented twice: %s", lbls)
 	s.counted[lbls.String()] = buckets
 }
 
 func (s *activeSink) Decrement(lbls promlabels.Labels, buckets int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	was, found := s.counted[lbls.String()]
 	require.True(s.t, found, "decremented without increment: %s", lbls)
 	require.Equal(s.t, was, buckets, "decremented with other buckets: %s", lbls)
