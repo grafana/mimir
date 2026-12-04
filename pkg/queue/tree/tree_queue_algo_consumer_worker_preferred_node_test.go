@@ -121,8 +121,8 @@ func (a *visitAlgo) dequeueSelectNode(node *Node) *Node {
 }
 
 // The dequeue order is the preferred node, if it exists, then the walk.
-// The walk takes the other entries of nodeOrder from position WorkerID % (len(nodeOrder) - 1), with wrap.
-// It skips the nodes that do not exist.
+// The walk takes the entries of nodeOrder after the preferred one, with wrap.
+// Workers with the same preferred node walk in the same order. The walk skips the nodes that do not exist.
 func TestConsumerWorkerPreferredNodeAlgo_DequeueOrder(t *testing.T) {
 	for _, tc := range []struct {
 		nodes    []string
@@ -133,10 +133,13 @@ func TestConsumerWorkerPreferredNodeAlgo_DequeueOrder(t *testing.T) {
 		{nodes: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode}, workerID: 1, expected: []string{storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode, ingesterNode}},
 		{nodes: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode}, workerID: 2, expected: []string{ingesterAndStoreGatewayNode, unknownNode, ingesterNode, storeGatewayNode}},
 		{nodes: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode}, workerID: 3, expected: []string{unknownNode, ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode}},
-		// Worker 4 has the preferred node of worker 0, but its walk starts at 4 % 3 = 1.
-		{nodes: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode}, workerID: 4, expected: []string{ingesterNode, ingesterAndStoreGatewayNode, unknownNode, storeGatewayNode}},
+		// Workers 4 to 7 have the preferred nodes of workers 0 to 3, and the same walks.
+		{nodes: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode}, workerID: 4, expected: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode}},
+		{nodes: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode}, workerID: 5, expected: []string{storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode, ingesterNode}},
+		{nodes: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode}, workerID: 6, expected: []string{ingesterAndStoreGatewayNode, unknownNode, ingesterNode, storeGatewayNode}},
+		{nodes: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode}, workerID: 7, expected: []string{unknownNode, ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode}},
 		{nodes: []string{storeGatewayNode, ingesterAndStoreGatewayNode, ingesterNode}, workerID: 3, expected: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode}},
-		{nodes: []string{storeGatewayNode, ingesterAndStoreGatewayNode, ingesterNode}, workerID: 7, expected: []string{storeGatewayNode, ingesterAndStoreGatewayNode, ingesterNode}},
+		{nodes: []string{storeGatewayNode, ingesterAndStoreGatewayNode, ingesterNode}, workerID: 7, expected: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode}},
 		{nodes: []string{storeGatewayNode, ingesterAndStoreGatewayNode}, workerID: 0, expected: []string{storeGatewayNode, ingesterAndStoreGatewayNode}},
 		// Worker 3 has unknown as its preferred node. Its walk is ingester, store-gateway, ingester-and-store-gateway.
 		{nodes: []string{storeGatewayNode, ingesterAndStoreGatewayNode}, workerID: 3, expected: []string{storeGatewayNode, ingesterAndStoreGatewayNode}},
