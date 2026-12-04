@@ -1021,6 +1021,18 @@ func TestParamsToSGProto(t *testing.T) {
 			in:   mustSGExpressionParams(t, "foo AND NOT bar", false, streaminglabelvalues.FuzzAlgSubstringLeft),
 			want: &storepb.SearchFilter{Expression: "foo AND NOT bar", CaseInsensitive: true, FuzzAlg: storepb.FUZZ_ALG_SUBSTRING_LEFT},
 		},
+		{
+			// A cursor search without terms must still send its cursor, or
+			// the store-gateway returns the first page again.
+			name: "cursor without terms",
+			in:   &streaminglabelvalues.Params{CaseSensitive: true, ResumeAfter: "b"},
+			want: &storepb.SearchFilter{FuzzAlg: storepb.FUZZ_ALG_SUBSEQUENCE, ResumeAfter: "b"},
+		},
+		{
+			name: "cursor with terms",
+			in:   &streaminglabelvalues.Params{Terms: []string{"foo"}, CaseSensitive: true, ResumeAfter: "foo_b", ScoreAfter: 0.5},
+			want: &storepb.SearchFilter{Terms: []string{"foo"}, FuzzAlg: storepb.FUZZ_ALG_SUBSEQUENCE, ResumeAfter: "foo_b", ScoreAfter: 0.5},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1116,4 +1128,74 @@ func TestBlocksStoreQuerier_SearchLabelNames_MalformedHeaderBlockHintHardFails(t
 	assert.False(t, rs.Next())
 	require.Error(t, rs.Err())
 	assert.Contains(t, rs.Err().Error(), "queried block IDs")
+}
+
+// TestBlocksStoreQuerier_SearchLabelValues_Cursor checks that the querier sends
+// the cursor of a search without terms, and fails the search when a
+// store-gateway does not apply it.
+func TestBlocksStoreQuerier_SearchLabelValues_Cursor(t *testing.T) {
+	const (
+		minT = int64(10)
+		maxT = int64(20)
+	)
+	block1 := ulid.MustNew(1, nil)
+	params, err := streaminglabelvalues.NewParams(nil, true, streaminglabelvalues.FuzzAlgSubsequence, 0)
+	require.NoError(t, err)
+	params, err = params.WithCursor("b", 0)
+	require.NoError(t, err)
+
+	cases := map[string]struct {
+		batches []*storepb.SearchResultBatch
+		want    []string
+		wantErr error
+	}{
+		"cursor applied": {
+			batches: []*storepb.SearchResultBatch{{Results: []storepb.SearchResultBatch_Result{{Value: "c", Score: 1.0}}, CursorApplied: true}},
+			want:    []string{"c"},
+		},
+		"cursor not applied": {
+			batches: []*storepb.SearchResultBatch{{Results: []storepb.SearchResultBatch_Result{{Value: "a", Score: 1.0}}}},
+			wantErr: errSearchCursorNotApplied,
+		},
+		"cursor not applied after a warning-only batch": {
+			batches: []*storepb.SearchResultBatch{{Warnings: []string{"w"}}, {Results: []storepb.SearchResultBatch_Result{{Value: "a", Score: 1.0}}}},
+			wantErr: errSearchCursorNotApplied,
+		},
+		// An empty first page means that every later page is empty too.
+		"cursor not applied to an empty response": {
+			batches: []*storepb.SearchResultBatch{{Warnings: []string{"w"}}},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			store := &searchStoreGatewayClientMock{
+				storeGatewayClientMock:   storeGatewayClientMock{remoteAddr: "1.1.1.1"},
+				searchLabelValuesBatches: tc.batches,
+				queriedBlockIDs:          []ulid.ULID{block1},
+			}
+			stores := &blocksStoreSetMock{mockedResponses: []interface{}{
+				map[BlocksStoreClient][][]ulid.ULID{store: {{block1}}},
+			}}
+			finder := &blocksFinderMock{}
+			finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{{ID: block1}}, &bucketindex.Metadata{}, error(nil))
+
+			q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
+			rs := q.SearchLabelValues(user.InjectOrgID(t.Context(), "user-1"), "env", params, &storage.SearchHints{Limit: 10})
+			defer rs.Close()
+			var got []string
+			for rs.Next() {
+				got = append(got, rs.At().Value)
+			}
+			if tc.wantErr != nil {
+				require.ErrorIs(t, rs.Err(), tc.wantErr)
+			} else {
+				require.NoError(t, rs.Err())
+			}
+			assert.Equal(t, tc.want, got)
+			require.NotNil(t, store.lastSearchLabelValuesReq)
+			require.NotNil(t, store.lastSearchLabelValuesReq.Filter)
+			assert.Equal(t, "b", store.lastSearchLabelValuesReq.Filter.ResumeAfter)
+			assert.Empty(t, store.lastSearchLabelValuesReq.Filter.Terms)
+		})
+	}
 }
