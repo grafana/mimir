@@ -436,13 +436,13 @@ func markerPath(jobID, phase string) string {
 }
 
 func testMeta() block.Meta {
-	now := time.Now()
+	start := time.Now().Truncate(time.Hour).Add(-time.Hour)
 	return block.Meta{
 		BlockMeta: tsdb.BlockMeta{
 			ULID:    ulid.MustParse(testBlockID),
 			Version: block.TSDBVersion1,
-			MinTime: now.UnixMilli() - 1000,
-			MaxTime: now.UnixMilli(),
+			MinTime: start.UnixMilli(),
+			MaxTime: start.UnixMilli() + 1000,
 		},
 		Thanos: block.ThanosMeta{
 			Files: []block.File{

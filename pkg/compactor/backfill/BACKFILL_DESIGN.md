@@ -124,3 +124,5 @@ __mimir_cluster/backfill/<tenant>/
 - Copy under a new ULID derived from (backfillID, blockID), and rewrite only `meta.json`.
   - This avoids races on the same ULID in tenant storage with the v1 block-upload API.
   - It also avoids races with the tenant's cleaner while it deletes an old block. The cleaner deletes `meta.json` first, so a block that is being deleted looks "not copied".
+- How users see what went wrong, and progress: which blocks failed validation and why, all failures and not only the first, and how far validate and copy are.
+  - For example, the validate worker also writes `<block>-invalid {reason}` next to `-validated`. Status lists the invalid blocks with their reasons, and counts the blocks per marker.

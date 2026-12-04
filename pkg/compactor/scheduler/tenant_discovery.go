@@ -193,7 +193,7 @@ func (s *TenantDiscoverer) pollTenants(ctx context.Context) (map[string]discover
 
 const backfillTenantsPrefix = backfill.BucketPrefix + objstore.DirDelim
 
-// listBackfillTenants lists the tenants that have any backfill
+// listBackfillTenants lists the tenants that have any backfill.
 func listBackfillTenants(ctx context.Context, bkt objstore.Bucket) (tenants []string, err error) {
 	err = bkt.Iter(ctx, backfillTenantsPrefix, func(entry string) error {
 		tenantID, ok := strings.CutSuffix(strings.TrimPrefix(entry, backfillTenantsPrefix), objstore.DirDelim)
