@@ -51,7 +51,7 @@ func newSchedulerQueue(
 	var preferredQueueDimensions []string
 	if cfg.PreferredQueryComponentEnabled {
 		preferredQueueDimensions = []string{ingesterQueueDimension, storeGatewayQueueDimension, ingesterAndStoreGatewayQueueDimension}
-		if cfg.PreferredQueryComponentStrongReadConsistencyEnabled {
+		if cfg.StrongReadConsistencyQueueEnabled {
 			preferredQueueDimensions = append(preferredQueueDimensions, strongReadConsistencyQueueDimension)
 		}
 		preferredQueueDimensions = append(preferredQueueDimensions, queue.UnknownDimension)

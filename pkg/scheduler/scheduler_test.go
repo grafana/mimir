@@ -2319,7 +2319,7 @@ func TestConfig_StrongReadConsistencyQueueFlag(t *testing.T) {
 	fs.SetOutput(io.Discard)
 	cfg.RegisterFlags(fs, log.NewNopLogger())
 	require.NoError(t, fs.Parse([]string{"-query-scheduler.strong-read-consistency-queue-enabled=true"}))
-	require.True(t, cfg.PreferredQueryComponentStrongReadConsistencyEnabled)
+	require.True(t, cfg.StrongReadConsistencyQueueEnabled)
 }
 
 func TestQueueErrorResponse(t *testing.T) {
@@ -2618,7 +2618,7 @@ func TestScheduler_PreferredQueryComponent_ConnectedQuerierClients(t *testing.T)
 			reg := prometheus.NewPedanticRegistry()
 			s, _, _ := setupScheduler(t, reg, func(cfg *Config) {
 				cfg.PreferredQueryComponentEnabled = true
-				cfg.PreferredQueryComponentStrongReadConsistencyEnabled = tc.strongReadConsistency
+				cfg.StrongReadConsistencyQueueEnabled = tc.strongReadConsistency
 			})
 
 			for range 6 {

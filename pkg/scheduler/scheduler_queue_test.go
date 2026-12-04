@@ -186,7 +186,7 @@ func TestSchedulerQueue_PreferredQueryComponent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sq := newTestSchedulerQueueWithLimits(t, &limits{}, func(cfg *Config) {
 				cfg.PreferredQueryComponentEnabled = tc.enabled
-				cfg.PreferredQueryComponentStrongReadConsistencyEnabled = tc.strongReadConsistency
+				cfg.StrongReadConsistencyQueueEnabled = tc.strongReadConsistency
 			})
 
 			for i, dims := range tc.requestDimensions {
