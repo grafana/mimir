@@ -214,7 +214,6 @@ func (a *API) FinishBlockUpload(w http.ResponseWriter, r *http.Request) {
 	a.serveBlockRequest(w, r, a.upload.FinishBlockUploadWithoutValidation)
 }
 
-// TODO: authorize the request.
 func (a *API) serveBlockRequest(w http.ResponseWriter, r *http.Request, handle func(http.ResponseWriter, *http.Request, objstore.Bucket, log.Logger)) {
 	b, ok := a.loadBackfill(w, r)
 	if !ok {
