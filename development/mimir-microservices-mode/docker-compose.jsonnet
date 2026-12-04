@@ -15,7 +15,23 @@ std.manifestYamlDoc({
     sleep_seconds: 3,
 
     // Whether ruler should use the query-frontend and queriers to execute queries, rather than executing them in-process
-    ruler_use_remote_execution: false,
+    ruler_use_remote_execution: true,
+
+    // The settings below make the query path more like production, to test annotations from remote execution.
+    // If true, a second querier (querier-2) is started, so that remote execution sends work to more than one querier.
+    enable_second_querier: true,
+    // If true, querier-2 runs ./mimir-old instead of ./mimir, to test a query-frontend and queriers on different versions.
+    querier_2_old_binary: false,
+    // If true, the query-frontend runs ./mimir-old instead of ./mimir, to test an older query-frontend with newer queriers.
+    query_frontend_old_binary: false,
+    // If false, the query-frontend sends queries to the queriers' HTTP API instead of using remote execution.
+    query_frontend_remote_execution: true,
+    enable_subquery_spin_off: true,
+    enable_range_vector_splitting: true,
+    // Use split intervals that are shorter than the defaults, because this environment only has recent data.
+    short_split_intervals: true,
+    // Enable the Influx push endpoint on the distributors, to push test data with curl.
+    enable_influx_push: true,
 
     enable_continuous_test: true,
 
@@ -65,13 +81,15 @@ std.manifestYamlDoc({
     (if $._config.enable_query_tee then self.query_tee else {}) +
     {},
 
+  local influxArgs = if $._config.enable_influx_push then ['-distributor.influx-endpoint-enabled=true'] else [],
+
   distributor:: {
     'distributor-1': mimirService({
       name: 'distributor-1',
       target: 'distributor',
       jaegerApp: 'distributor-1',
       httpPort: 8000,
-      extraArguments: ['-distributor.ha-tracker.consul.hostname=consul:8500'],
+      extraArguments: ['-distributor.ha-tracker.consul.hostname=consul:8500'] + influxArgs,
     }),
 
     'distributor-2': mimirService({
@@ -79,7 +97,7 @@ std.manifestYamlDoc({
       target: 'distributor',
       jaegerApp: 'distributor-2',
       httpPort: 8001,
-      extraArguments: ['-distributor.ha-tracker.consul.hostname=consul:8500'],
+      extraArguments: ['-distributor.ha-tracker.consul.hostname=consul:8500'] + influxArgs,
     }),
   },
 
@@ -109,13 +127,38 @@ std.manifestYamlDoc({
     }),
   },
 
+  // Range vector splitting runs in both the query-frontend and the queriers, as in production.
+  local rangeVectorSplittingArgs = if !$._config.enable_range_vector_splitting then [] else [
+    '-querier.mimir-query-engine.range-vector-splitting.enabled=true',
+    '-querier.mimir-query-engine.range-vector-splitting.backend=memcached',
+    '-querier.mimir-query-engine.range-vector-splitting.memcached.addresses=dns+memcached:11211',
+    // Subqueries are split too, to test annotations of expressions nested in a split subquery.
+    '-querier.mimir-query-engine.range-vector-splitting.enable-subquery-splitting=true',
+  ] + (if $._config.short_split_intervals then ['-querier.mimir-query-engine.range-vector-splitting.split-interval=10m'] else []),
+
+  local queryFrontendArgs =
+    rangeVectorSplittingArgs +
+    (if $._config.enable_subquery_spin_off then ['-query-frontend.subquery-spin-off-enabled=true'] else []) +
+    (if $._config.short_split_intervals then ['-query-frontend.split-queries-by-interval=10m'] else []) +
+    (if $._config.query_frontend_remote_execution then [] else ['-query-frontend.enable-remote-execution=false', '-query-frontend.use-mimir-query-engine-for-sharding=false', '-query-frontend.use-mimir-query-engine-for-splitting-and-caching-results=false']),
+
   read_path(prefix='', portOffset=0, extraArgs=[]):: {
     [prefix + 'querier']: mimirService({
       name: prefix + 'querier',
       target: 'querier',
       httpPort: 8005 + portOffset,
       jaegerApp: prefix + 'querier',
-      extraArguments: extraArgs,
+      extraArguments: extraArgs + rangeVectorSplittingArgs,
+    }),
+
+    [if prefix == '' && $._config.enable_second_querier then 'querier-2']: mimirService({
+      name: 'querier-2',
+      target: 'querier',
+      httpPort: 8009,
+      jaegerApp: 'querier-2',
+      extraArguments: extraArgs + rangeVectorSplittingArgs,
+      binary: if $._config.querier_2_old_binary then '/bin/mimir-old' else '/bin/mimir',
+      extraVolumes: if $._config.querier_2_old_binary then ['./mimir-old:/bin/mimir-old:ro'] else [],
     }),
 
     [prefix + 'query-frontend']: mimirService({
@@ -123,7 +166,9 @@ std.manifestYamlDoc({
       target: 'query-frontend',
       httpPort: 8007 + portOffset,
       jaegerApp: prefix + 'query-frontend',
-      extraArguments: extraArgs,
+      extraArguments: extraArgs + queryFrontendArgs,
+      binary: if prefix == '' && $._config.query_frontend_old_binary then '/bin/mimir-old' else '/bin/mimir',
+      extraVolumes: if prefix == '' && $._config.query_frontend_old_binary then ['./mimir-old:/bin/mimir-old:ro'] else [],
     }),
 
     [prefix + 'query-scheduler']: mimirService({
@@ -223,6 +268,8 @@ std.manifestYamlDoc({
       name: error 'missing name',
       target: error 'missing target',
       image: 'mimir',
+      // The binary to run in a local image.
+      binary: '/bin/mimir',
       jaegerApp: self.target,
       httpPort: error 'missing httpPort',
       grpcPort: self.httpPort + 1000,
@@ -262,7 +309,7 @@ std.manifestYamlDoc({
     local command = if isLocalImage then ['/bin/sh', '-c', std.join(' ', [
       // some of the following expressions use "... else null", which std.join seem to ignore.
       (if $._config.sleep_seconds > 0 then 'sleep %d &&' % [$._config.sleep_seconds] else null),
-      (if useDelve then 'exec /bin/dlv exec /bin/mimir --listen=:%(debugPort)d --headless=true --api-version=2 --accept-multiclient --continue -- ' % options else 'exec /bin/mimir'),
+      (if useDelve then 'exec /bin/dlv exec %(binary)s --listen=:%(debugPort)d --headless=true --api-version=2 --accept-multiclient --continue -- ' % options else 'exec %(binary)s' % options),
     ] + flags)] else flags,
 
     build: if isLocalImage then {

@@ -141,7 +141,7 @@ services:
     command:
       - "/bin/sh"
       - "-c"
-      - "sleep 3 && exec /bin/mimir -config.file=/etc/mimir/mimir.yaml -target=distributor -server.http-listen-port=8000 -server.grpc-listen-port=9000 -activity-tracker.filepath=/tmp/activity/distributor-8000 -memberlist.nodename=distributor-1 -memberlist.bind-port=10000 -usage-stats.enabled=false -distributor.ha-tracker.consul.hostname=consul:8500"
+      - "sleep 3 && exec /bin/mimir -config.file=/etc/mimir/mimir.yaml -target=distributor -server.http-listen-port=8000 -server.grpc-listen-port=9000 -activity-tracker.filepath=/tmp/activity/distributor-8000 -memberlist.nodename=distributor-1 -memberlist.bind-port=10000 -usage-stats.enabled=false -distributor.ha-tracker.consul.hostname=consul:8500 -distributor.influx-endpoint-enabled=true"
     depends_on:
       - "minio"
     environment:
@@ -165,7 +165,7 @@ services:
     command:
       - "/bin/sh"
       - "-c"
-      - "sleep 3 && exec /bin/mimir -config.file=/etc/mimir/mimir.yaml -target=distributor -server.http-listen-port=8001 -server.grpc-listen-port=9001 -activity-tracker.filepath=/tmp/activity/distributor-8001 -memberlist.nodename=distributor-2 -memberlist.bind-port=10001 -usage-stats.enabled=false -distributor.ha-tracker.consul.hostname=consul:8500"
+      - "sleep 3 && exec /bin/mimir -config.file=/etc/mimir/mimir.yaml -target=distributor -server.http-listen-port=8001 -server.grpc-listen-port=9001 -activity-tracker.filepath=/tmp/activity/distributor-8001 -memberlist.nodename=distributor-2 -memberlist.bind-port=10001 -usage-stats.enabled=false -distributor.ha-tracker.consul.hostname=consul:8500 -distributor.influx-endpoint-enabled=true"
     depends_on:
       - "minio"
     environment:
@@ -354,7 +354,7 @@ services:
     command:
       - "/bin/sh"
       - "-c"
-      - "sleep 3 && exec /bin/mimir -config.file=/etc/mimir/mimir.yaml -target=querier -server.http-listen-port=8005 -server.grpc-listen-port=9005 -activity-tracker.filepath=/tmp/activity/querier-8005 -memberlist.nodename=querier -memberlist.bind-port=10005 -usage-stats.enabled=false"
+      - "sleep 3 && exec /bin/mimir -config.file=/etc/mimir/mimir.yaml -target=querier -server.http-listen-port=8005 -server.grpc-listen-port=9005 -activity-tracker.filepath=/tmp/activity/querier-8005 -memberlist.nodename=querier -memberlist.bind-port=10005 -usage-stats.enabled=false -querier.mimir-query-engine.range-vector-splitting.enabled=true -querier.mimir-query-engine.range-vector-splitting.backend=memcached -querier.mimir-query-engine.range-vector-splitting.memcached.addresses=dns+memcached:11211 -querier.mimir-query-engine.range-vector-splitting.enable-subquery-splitting=true -querier.mimir-query-engine.range-vector-splitting.split-interval=10m"
     depends_on:
       - "minio"
       - "distributor-1"
@@ -372,6 +372,31 @@ services:
     volumes:
       - "./config:/etc/mimir"
       - "./activity:/tmp/activity"
+  querier-2:
+    build:
+      context: "."
+      dockerfile: "dev.dockerfile"
+    command:
+      - "/bin/sh"
+      - "-c"
+      - "sleep 3 && exec /bin/mimir -config.file=/etc/mimir/mimir.yaml -target=querier -server.http-listen-port=8009 -server.grpc-listen-port=9009 -activity-tracker.filepath=/tmp/activity/querier-8009 -memberlist.nodename=querier-2 -memberlist.bind-port=10009 -usage-stats.enabled=false -querier.mimir-query-engine.range-vector-splitting.enabled=true -querier.mimir-query-engine.range-vector-splitting.backend=memcached -querier.mimir-query-engine.range-vector-splitting.memcached.addresses=dns+memcached:11211 -querier.mimir-query-engine.range-vector-splitting.enable-subquery-splitting=true -querier.mimir-query-engine.range-vector-splitting.split-interval=10m"
+    depends_on:
+      - "minio"
+      - "distributor-1"
+    environment:
+      - "JAEGER_AGENT_HOST=jaeger"
+      - "JAEGER_AGENT_PORT=6831"
+      - "JAEGER_SAMPLER_PARAM=1"
+      - "JAEGER_SAMPLER_TYPE=const"
+      - "JAEGER_TAGS=app=querier-2"
+    hostname: "querier-2"
+    image: "mimir"
+    ports:
+      - "8009:8009"
+      - "10009:10009"
+    volumes:
+      - "./config:/etc/mimir"
+      - "./activity:/tmp/activity"
   query-frontend:
     build:
       context: "."
@@ -379,7 +404,7 @@ services:
     command:
       - "/bin/sh"
       - "-c"
-      - "sleep 3 && exec /bin/mimir -config.file=/etc/mimir/mimir.yaml -target=query-frontend -server.http-listen-port=8007 -server.grpc-listen-port=9007 -activity-tracker.filepath=/tmp/activity/query-frontend-8007 -memberlist.nodename=query-frontend -memberlist.bind-port=10007 -usage-stats.enabled=false"
+      - "sleep 3 && exec /bin/mimir -config.file=/etc/mimir/mimir.yaml -target=query-frontend -server.http-listen-port=8007 -server.grpc-listen-port=9007 -activity-tracker.filepath=/tmp/activity/query-frontend-8007 -memberlist.nodename=query-frontend -memberlist.bind-port=10007 -usage-stats.enabled=false -querier.mimir-query-engine.range-vector-splitting.enabled=true -querier.mimir-query-engine.range-vector-splitting.backend=memcached -querier.mimir-query-engine.range-vector-splitting.memcached.addresses=dns+memcached:11211 -querier.mimir-query-engine.range-vector-splitting.enable-subquery-splitting=true -querier.mimir-query-engine.range-vector-splitting.split-interval=10m -query-frontend.subquery-spin-off-enabled=true -query-frontend.split-queries-by-interval=10m"
     depends_on:
       - "minio"
       - "distributor-1"
@@ -429,7 +454,7 @@ services:
     command:
       - "/bin/sh"
       - "-c"
-      - "sleep 3 && exec /bin/mimir -config.file=/etc/mimir/mimir.yaml -target=ruler -server.http-listen-port=8022 -server.grpc-listen-port=9022 -activity-tracker.filepath=/tmp/activity/ruler-8022 -memberlist.nodename=ruler-1 -memberlist.bind-port=10022 -usage-stats.enabled=false"
+      - "sleep 3 && exec /bin/mimir -config.file=/etc/mimir/mimir.yaml -target=ruler -server.http-listen-port=8022 -server.grpc-listen-port=9022 -activity-tracker.filepath=/tmp/activity/ruler-8022 -memberlist.nodename=ruler-1 -memberlist.bind-port=10022 -usage-stats.enabled=false -ruler.query-frontend.address=dns:///query-frontend:9007"
     depends_on:
       - "minio"
       - "distributor-1"
@@ -454,7 +479,7 @@ services:
     command:
       - "/bin/sh"
       - "-c"
-      - "sleep 3 && exec /bin/mimir -config.file=/etc/mimir/mimir.yaml -target=ruler -server.http-listen-port=8023 -server.grpc-listen-port=9023 -activity-tracker.filepath=/tmp/activity/ruler-8023 -memberlist.nodename=ruler-2 -memberlist.bind-port=10023 -usage-stats.enabled=false"
+      - "sleep 3 && exec /bin/mimir -config.file=/etc/mimir/mimir.yaml -target=ruler -server.http-listen-port=8023 -server.grpc-listen-port=9023 -activity-tracker.filepath=/tmp/activity/ruler-8023 -memberlist.nodename=ruler-2 -memberlist.bind-port=10023 -usage-stats.enabled=false -ruler.query-frontend.address=dns:///query-frontend:9007"
     depends_on:
       - "minio"
       - "distributor-1"
