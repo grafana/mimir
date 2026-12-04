@@ -3220,7 +3220,7 @@ func TestPartitionCommitter(t *testing.T) {
 		})
 	})
 
-	t.Run("should commit an offset enqueued before the committer loop has started", func(t *testing.T) {
+	t.Run("nothing enqueued before loop starts", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			commits := atomic.NewInt64(0)
 			mockAdmin := &mockAdminClient{onCommit: func() { commits.Inc() }}
@@ -3229,17 +3229,37 @@ func TestPartitionCommitter(t *testing.T) {
 			offsetFile := newOffsetFile(filepath.Join(t.TempDir(), "offset.json"), partitionID, log.NewNopLogger())
 			committer := newPartitionCommitter(cfg, mockAdmin, partitionID, consumerGroup, &NoOpPreCommitNotifier{}, offsetFile, log.NewNopLogger(), prometheus.NewPedanticRegistry())
 
-			// Enqueue the offset before the service's running function is called, which is what
-			// can happen when the caller enqueues right after StartAndAwaitRunning() returns.
+			require.NoError(t, services.StartAndAwaitRunning(t.Context(), committer))
+
+			synctest.Sleep(cfg.ConsumerGroupOffsetCommitInterval + time.Millisecond)
+			assert.Equal(t, int64(0), commits.Load())
+
+			require.NoError(t, services.StopAndAwaitTerminated(context.Background(), committer))
+			assert.Equal(t, int64(0), commits.Load())
+		})
+	})
+
+	t.Run("offset enqueued before loop starts", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			commits := atomic.NewInt64(0)
+			mockAdmin := &mockAdminClient{onCommit: func() { commits.Inc() }}
+
+			cfg := createTestKafkaConfig("localhost:0", topicName)
+			offsetFile := newOffsetFile(filepath.Join(t.TempDir(), "offset.json"), partitionID, log.NewNopLogger())
+			committer := newPartitionCommitter(cfg, mockAdmin, partitionID, consumerGroup, &NoOpPreCommitNotifier{}, offsetFile, log.NewNopLogger(), prometheus.NewPedanticRegistry())
+
+			// Enqueue before the service's running function is called, which is what can happen
+			// when the caller enqueues right after StartAndAwaitRunning() returns.
 			committer.enqueueOffset(123)
 
 			require.NoError(t, services.StartAndAwaitRunning(t.Context(), committer))
-			t.Cleanup(func() {
-				require.NoError(t, services.StopAndAwaitTerminated(context.Background(), committer))
-			})
 
 			synctest.Sleep(cfg.ConsumerGroupOffsetCommitInterval + time.Millisecond)
 			assert.Equal(t, int64(1), commits.Load())
+
+			// stop() commits the last enqueued offset again, even if it was already committed.
+			require.NoError(t, services.StopAndAwaitTerminated(context.Background(), committer))
+			assert.Equal(t, int64(2), commits.Load())
 		})
 	})
 }
