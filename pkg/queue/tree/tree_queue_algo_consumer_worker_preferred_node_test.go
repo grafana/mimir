@@ -53,8 +53,8 @@ func TestConsumerWorkerPreferredNodeAlgo_IngesterWorkerStaysOnIngesterNode(t *te
 }
 
 // A consumer-worker whose preferred node does not exist walks over the other nodes.
-// The walk starts at WorkerID % the number of other nodes, and does not depend on the dequeues of other workers.
-func TestConsumerWorkerPreferredNodeAlgo_WalkStartsAtWorkerID(t *testing.T) {
+// The walk starts at the entry after the preferred one, and does not depend on the dequeues of other workers.
+func TestConsumerWorkerPreferredNodeAlgo_WalkStartsAfterPreferredNode(t *testing.T) {
 	tree, err := NewTree(newConsumerWorkerPreferredNodeAlgoForTest())
 	require.NoError(t, err)
 

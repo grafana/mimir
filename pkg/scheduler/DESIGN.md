@@ -681,13 +681,13 @@ The preferred node algorithm also keeps a node when a dequeue empties it.
 
 1. The worker dequeues from its preferred node first.
 1. When its preferred node is missing or has no request for the worker, the worker walks over the other nodes.
-1. The walk takes the other entries of the preferred node list from position `WorkerID % <number of entries - 1>`, with wrap.
+1. The walk takes the entries of the preferred node list after the preferred one, with wrap.
    It skips a node that the queue has not created yet.
 1. For its next request, the worker starts at its preferred node again.
 
-The walk depends only on the worker ID and on the preferred node list.
+The walk depends only on the preferred node and on the preferred node list.
 Workers share no walk state.
-N is the number of entries. For the workers 0 to N-1 of a querier, the walk starts at the entry after the preferred one.
+Workers with the same preferred node walk in the same order, for any number of connections per querier.
 
 ##### Diagram: Query Component Selection with Preferred Nodes
 
@@ -702,7 +702,7 @@ graph TB
     ask(["querier-worker asks for a request"])
     preferred["preferred node = preferred node list [WorkerID % length of the preferred node list]"]
     hasRequest{"preferred node exists and has a request for the worker?"}
-    walk["walk = other entries of the preferred node list, from position WorkerID % (entries - 1), with wrap"]
+    walk["walk = the entries of the preferred node list after the preferred node, with wrap"]
     next{"next node in the walk has a request for the worker?"}
     dequeue(["select tenant by global tenant rotation, then dequeue"])
     wait(["no request for the worker"])
@@ -846,9 +846,9 @@ The worker ID modulo 5 then selects the preferred node.
 The entry goes before `unknown` because of the walk start.
 The `unknown` queue is often empty.
 Assume that `unknown` has no request for worker 4.
-The walk of worker 4 then starts at position 4 % (5 - 1) = 0 of the other entries, which is `ingester`.
+The walk of worker 4 then starts at the entry after `unknown`, with wrap, which is `ingester`.
 With `strong-read-consistency` after `unknown`, worker 3 has `unknown` as its preferred node.
-Its walk then starts at position 3 % (5 - 1) = 3 of the other entries, which is `strong-read-consistency`.
+Its walk then starts at `strong-read-consistency`.
 
 Workers that prefer each query component, with the strong read consistency entry:
 

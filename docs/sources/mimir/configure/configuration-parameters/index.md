@@ -2720,10 +2720,10 @@ The `query_scheduler` block configures the query-scheduler.
 # (experimental) Give each querier worker connection a preferred query component
 # to dequeue from first. The worker ID modulo 4 selects ingester, store-gateway,
 # ingester-and-store-gateway or unknown. When its query component has no request
-# for it, the worker tries the other query components. The worker ID sets the
-# order. When disabled, the query component of a worker changes when a query
-# component queue becomes empty or gets its first request. When the
-# query-scheduler also runs with
+# for it, the worker tries the other query components in that order. It starts
+# at the one after its own, with wrap. When disabled, the query component of a
+# worker changes when a query component queue becomes empty or gets its first
+# request. When the query-scheduler also runs with
 # -query-frontend.strong-read-consistency-queue-enabled, the modulo is 5 and
 # strong-read-consistency comes before unknown. Enable that flag on the
 # query-scheduler only after every querier runs with

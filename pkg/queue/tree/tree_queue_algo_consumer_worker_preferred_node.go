@@ -15,9 +15,9 @@ import (
 //
 // A consumer-worker dequeues from its preferred node first.
 // When its preferred node is missing or has nothing to dequeue for it, the consumer-worker walks over the other nodes.
-// The walk takes the other entries of nodeOrder from position WorkerID % (len(nodeOrder) - 1), with wrap.
-// It skips a node that the tree has not created yet. WalkPosition gives the position of a node in the walk.
-// The walk depends only on the WorkerID and on nodeOrder, so consumer-workers share no walk state.
+// The walk takes the entries of nodeOrder after the preferred one, with wrap.
+// It skips a node that the tree has not created yet. WalkPosition gives the walk steps to a node.
+// The walk depends only on the preferred node and on nodeOrder, so consumer-workers share no walk state.
 //
 // Every child node must be in nodeOrder, because the walk takes only the nodes in nodeOrder.
 // addChildNode panics for any other child. The queue broker files other queue dimensions under unknown.
@@ -39,22 +39,12 @@ func PreferredNode(nodeOrder []string, workerID int) string {
 	return nodeOrder[workerID%len(nodeOrder)]
 }
 
-// WalkPosition returns the position of node in the walk of workerID over nodeOrder.
-// It is 0 for the preferred node of workerID, 1 for the first node of the walk, and so on.
+// WalkPosition returns the number of walk steps of workerID from its preferred node to node.
+// It is 0 for the preferred node of workerID, 1 for the next entry of nodeOrder, and so on, with wrap.
 // node must be in nodeOrder.
 func WalkPosition(nodeOrder []string, workerID int, node string) int {
-	preferred := workerID % len(nodeOrder)
-	index := slices.Index(nodeOrder, node)
-	if index == preferred {
-		return 0
-	}
-	// other is the index of node among the entries other than the preferred one.
-	other := index
-	if index > preferred {
-		other--
-	}
-	others := len(nodeOrder) - 1
-	return (other-workerID%others+others)%others + 1
+	n := len(nodeOrder)
+	return (slices.Index(nodeOrder, node) - workerID%n + n) % n
 }
 
 func NewConsumerWorkerPreferredNodeAlgo(nodeOrder []string) *ConsumerWorkerPreferredNodeAlgo {
@@ -83,18 +73,10 @@ func (qa *ConsumerWorkerPreferredNodeAlgo) dequeueSelectNode(node *Node) *Node {
 	if node.childrenChecked == 0 {
 		qa.dequeueOrder = qa.dequeueOrder[:0]
 		preferred := qa.currentWorkerID % len(qa.nodeOrder)
-		others := len(qa.nodeOrder) - 1
-		for position := range len(qa.nodeOrder) {
-			index := preferred
-			if position > 0 {
-				// The walk takes the entries other than the preferred one, from WorkerID % others, with wrap.
-				index = (qa.currentWorkerID%others + position - 1) % others
-				if index >= preferred {
-					index++
-				}
-			}
-			if _, ok := node.queueMap[qa.nodeOrder[index]]; ok {
-				qa.dequeueOrder = append(qa.dequeueOrder, qa.nodeOrder[index])
+		for step := range len(qa.nodeOrder) {
+			name := qa.nodeOrder[(preferred+step)%len(qa.nodeOrder)]
+			if _, ok := node.queueMap[name]; ok {
+				qa.dequeueOrder = append(qa.dequeueOrder, name)
 			}
 		}
 	}
