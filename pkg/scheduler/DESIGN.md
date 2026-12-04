@@ -758,8 +758,8 @@ The tenant algorithm then scans the shared tenant order, so the cost grows with 
 The queue priority algorithm has that cost too.
 
 The preferred node algorithm keeps a node when a dequeue empties it, so the walk of a worker does not change.
-A kept empty node adds one step to each walk that reaches it: the tree enters the node and returns at its `IsEmpty()` check.
-That step is not measured.
+A kept empty node adds one node check to each walk that reaches it: the tree enters the node and returns at its `IsEmpty()` check.
+That check is not measured.
 `Node.IsEmpty()` checks only the node itself.
 So the tree reports empty when every node of the first layer is empty.
 The tenant algorithm deletes a tenant node when a dequeue empties it.
@@ -827,7 +827,7 @@ With preferred query components, the `cortex_query_scheduler_query_component_que
   It is `0` for a dequeue from the queue of its preferred query component.
   It is `1` for a dequeue from the first queue of the walk, and so on.
   A queue that does not exist still counts as a step.
-  For the workers 0 to N-1 of a querier, it is `(index of query_component - index of preferred_query_component + N) % N` in the preferred node list.
+  With N entries in the preferred node list, it is `(index of query_component - index of preferred_query_component + N) % N`.
 
 Without preferred query components, both labels are empty.
 With preferred query components, `cortex_query_scheduler_query_component_queue_deletions_total` stays at 0, because the queue keeps the nodes.
@@ -1019,8 +1019,9 @@ Set `MIMIR_QUEUE_SIMULATION_WORKERS_PER_QUERIER=12` and `MIMIR_QUEUE_SIMULATION_
 | U only      | 8                   | 39.0 s (34.7 to 45.3) | 21.1 s (18.8 to 24.8) |
 | U only      | 12                  | 50.5 s (44.0 to 56.1) | 18.5 s (16.0 to 20.9) |
 
-With 8 and 12 workers per querier and only `unknown` slow, the `ingester` queue grows in most runs, as with 4.
-The queue priority algorithm gives a longer `ingester` wait there.
+With 8 and 12 workers per querier and only `unknown` slow, the `ingester` queue of the preferred node algorithm grows in most runs, as with 4.
+With 8 and 12, the queue priority algorithm gives a longer `ingester` wait.
+With 4, it gives a shorter wait.
 
 With 6 workers per querier, 1 worker of 6 prefers `unknown`.
 When `ingester`, `store-gateway` and `ingester-and-store-gateway` are all slow, the `unknown` wait is then 1.06 s (0.83 to 1.41).
@@ -1085,10 +1086,11 @@ It does not compare them, because the means change from run to run.
 
 - The walk order depends only on the preferred node.
   So all workers with the same preferred node walk to the same queue first.
-  The workers that prefer `store-gateway` or `ingester-and-store-gateway` reach `unknown` before `ingester`.
+  With the preferred node list of 4 entries, the workers that prefer `store-gateway` or `ingester-and-store-gateway` reach `unknown` before `ingester`.
+  With the strong read consistency entry, the workers that prefer `strong-read-consistency` also do this.
   When only `unknown` is slow, the `ingester` wait is then longer, see Simulation.
   With the strong read consistency entry, the workers that prefer `ingester-and-store-gateway` walk to `strong-read-consistency` first.
-  Its effect during a strong read consistency stall is not measured.
+  The effect of these walks during a strong read consistency stall is not measured.
 - A worker still leaves its preferred node when that node has no request at the time of the dequeue.
   The worker can then hold a slow request for a long time.
   The preferred node algorithm makes the worker go back to its preferred node after that request.

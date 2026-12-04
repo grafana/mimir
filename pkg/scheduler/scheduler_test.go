@@ -2312,7 +2312,7 @@ func TestConfig_Validate_RejectsNonPositiveQueueReservationTimeout(t *testing.T)
 	}
 }
 
-// The strong read consistency entry has its own query-scheduler flag, with the name of the query-frontend flag.
+// The strong read consistency entry has its own query-scheduler flag. Its name has the same suffix as the query-frontend flag.
 func TestConfig_StrongReadConsistencyQueueFlag(t *testing.T) {
 	cfg := Config{}
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)

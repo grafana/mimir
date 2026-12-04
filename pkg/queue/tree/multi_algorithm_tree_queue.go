@@ -197,7 +197,7 @@ func (n *Node) IsEmpty() bool {
 	// We assume this does not occur or is not relevant during normal operation.
 	//
 	// The exception is a node with ConsumerWorkerPreferredNodeAlgo, which keeps its empty child nodes.
-	// Such a node reports false when it holds no item. MultiAlgorithmTreeQueue.IsEmpty checks its child nodes.
+	// Such a node reports false when it holds only empty child nodes. MultiAlgorithmTreeQueue.IsEmpty checks its child nodes.
 	if n.isLeaf() {
 		return n.localQueue.Len() == 0
 	}
