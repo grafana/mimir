@@ -823,8 +823,10 @@ The label is the preferred query component of the connections.
 With preferred query components, the `cortex_query_scheduler_query_component_queue_dequeues_total` metric has 2 more labels:
 
 - `preferred_query_component` is the preferred query component of the worker.
-- `walks` is the position of the queue in the walk of the worker.
-  It is `0` for the queue of its preferred query component, `1` for the first queue of the walk, and so on.
+- `walks` is the number of walk steps before the worker dequeues the request.
+  It is `0` for a dequeue from the queue of its preferred query component.
+  It is `1` for a dequeue from the first queue of the walk, and so on.
+  A queue that does not exist still counts as a step.
   For the workers 0 to N-1 of a querier, it is `(index of query_component - index of preferred_query_component + N) % N` in the preferred node list.
 
 Without preferred query components, both labels are empty.

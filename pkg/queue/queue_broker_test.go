@@ -1252,7 +1252,7 @@ func TestQueueBroker_EmptyPreferredQueueDimensions(t *testing.T) {
 }
 
 // The dequeue counter labels a dequeue with the preferred queue dimension of the worker that dequeued it,
-// and with the position of the queue in the walk of the worker.
+// and with the number of walk steps before the dequeue.
 // With preferred queue dimensions, the tree keeps the node that a dequeue empties, so the deletion counter stays at 0.
 func TestQueueBroker_DequeueCounterUsesThePreferredQueueDimensionOfTheWorker(t *testing.T) {
 	reg := prometheus.NewPedanticRegistry()
@@ -1281,6 +1281,39 @@ func TestQueueBroker_DequeueCounterUsesThePreferredQueueDimensionOfTheWorker(t *
 		test_dimension_dequeues{dimension="store-gateway",preferred_dimension="store-gateway",walks="0"} 0
 	`), "test_dimension_dequeues"))
 	require.Equal(t, 0.0, testutil.ToFloat64(metrics.NodeDeletions.WithLabelValues("ingester")))
+}
+
+// A queue that does not exist still counts as a walk step in the dequeue counter.
+func TestQueueBroker_DequeueCounterCountsAMissingQueueAsAWalkStep(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	metrics := &DimensionMetrics{
+		Dequeues:      promauto.With(reg).NewCounterVec(prometheus.CounterOpts{Name: "test_dimension_dequeues", Help: "Dequeues."}, []string{"dimension", "preferred_dimension", "walks"}),
+		NodeDeletions: promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension"}),
+	}
+	qb := newQueueBroker(10, 0, metrics, testPreferredQueueDimensions)
+	qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1"))
+
+	// Worker 0 prefers ingester and walks store-gateway, ingester-and-store-gateway, then unknown.
+	// The store-gateway queue does not exist, so ingester-and-store-gateway is the second walk step.
+	require.NoError(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-1", queueDimension: "ingester-and-store-gateway", item: "isg-1"}, 0))
+	require.Nil(t, qb.tree.GetNode(tree.QueuePath{"store-gateway"}))
+	item, _, _, err := qb.dequeueItemForConsumer(&ConsumerWorkerDequeueRequest{
+		ConsumerWorkerConn: &ConsumerWorkerConn{ConsumerID: "consumer-1", WorkerID: 0},
+		lastTenantIndex:    TenantIndex{-1},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, item)
+	require.Equal(t, "isg-1", item.item)
+
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP test_dimension_dequeues Dequeues.
+		# TYPE test_dimension_dequeues counter
+		test_dimension_dequeues{dimension="ingester",preferred_dimension="ingester",walks="0"} 0
+		test_dimension_dequeues{dimension="ingester-and-store-gateway",preferred_dimension="ingester",walks="2"} 1
+		test_dimension_dequeues{dimension="ingester-and-store-gateway",preferred_dimension="ingester-and-store-gateway",walks="0"} 0
+		test_dimension_dequeues{dimension="store-gateway",preferred_dimension="store-gateway",walks="0"} 0
+		test_dimension_dequeues{dimension="unknown",preferred_dimension="unknown",walks="0"} 0
+	`), "test_dimension_dequeues"))
 }
 
 // BenchmarkQueueBroker_DequeueDimensionCounters measures a dequeue with the dimension counters off and on.
