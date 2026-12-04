@@ -920,7 +920,11 @@
         // There is no "or vector(0)": if the query returns nothing, for example because a recording rule that it selects
         // is missing, KEDA returns an error, and the HPA doesn't scale the Deployment down. The query weight isn't
         // applied, because the query already returns the CPU usage of this Deployment only.
-        query: 'quantile_over_time(%g, (%s)[%s:%ds]) * 1000' % [
+        //
+        // The quantile has a fixed number of decimals, because Jsonnet evaluators format %g differently below 1: for
+        // example, go-jsonnet formats 1/24 as 0.04167, and Rustanka as 0.0416667. Five decimals keep it accurate to 1%
+        // while the window is less than 2000 times the hold.
+        query: 'quantile_over_time(%.5f, (%s)[%s:%ds]) * 1000' % [
           hold_seconds / window_seconds,
           std.rstripChars($._config.autoscaling_distributor_inertia_scaling_cpu_query % { namespace: $._config.namespace, deployment: name }, '\n'),
           w.window,
