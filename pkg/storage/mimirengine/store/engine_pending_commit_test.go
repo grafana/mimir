@@ -118,4 +118,5 @@ func requireUnpinned(t *testing.T, engine *Engine) {
 			require.Empty(t, tenant.pending)
 		}
 	}
+	require.Empty(t, engine.store.samplePins.open)
 }

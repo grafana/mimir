@@ -65,39 +65,97 @@ type tenant struct {
 	blocks []emulatedBlock
 	// The engine's out-of-order compactions retention still keeps the chunks of, oldest first.
 	oooCompactions []outOfOrderCompaction
-	// An engine's series of this shard that open appenders created or have samples for, by how many creations and
-	// samples: the head's garbage collection, the idle eviction and retention would take them, and the appenders'
-	// samples with them, like Prometheus's memSeries.pendingCommit keeps them. Changed with the shard write-locked, or
-	// read-locked by an appender's sample and pendingLock held.
-	pending     map[uint64]int32
-	pendingLock sync.Mutex
+	// An engine's series of this shard that open appenders created, by how many of them: without samples until then,
+	// the head's garbage collection, the idle eviction and retention would take them, and their appenders' samples
+	// with them, like Prometheus's memSeries.pendingCommit keeps them. Changed with the shard write-locked.
+	pending map[uint64]int32
+	// The series of this shard open appenders have samples for, as of samplePinsAt, which removals build again only
+	// once appenders took or let go of some, with the shard write-locked.
+	samplePins   map[uint64]struct{}
+	samplePinsAt pinsVersion
 }
 
-// pin keeps the series ref in the head until unpinned, with its shard locked.
+// pin keeps the series ref in the head until unpinned, with its shard write-locked.
 func (t *tenant) pin(ref uint64) {
-	t.pendingLock.Lock()
 	if t.pending == nil {
 		t.pending = map[uint64]int32{}
 	}
 	t.pending[ref]++
-	t.pendingLock.Unlock()
 }
 
-// unpin lets the series ref go once nothing else pins it, with its shard locked.
+// unpin lets the series ref go once nothing else pins it, with its shard write-locked.
 func (t *tenant) unpin(ref uint64) {
-	t.pendingLock.Lock()
 	if t.pending[ref]--; t.pending[ref] <= 0 {
 		delete(t.pending, ref)
 	}
-	t.pendingLock.Unlock()
 }
 
-// pinned reports whether an appender that created the series ref or has a sample for it hasn't committed or rolled
-// back yet, with its shard locked.
+// pinned reports whether an appender that created the series ref hasn't committed or rolled back yet, with its shard
+// write-locked.
 func (t *tenant) pinned(ref uint64) bool {
-	t.pendingLock.Lock()
-	defer t.pendingLock.Unlock()
 	return t.pending[ref] > 0
+}
+
+// pinRegistry is the appenders that have samples pending, which keep their series in the head until they commit or
+// roll back. An appender lists a sample's series ref while it holds the series' shard read-locked, where a counter of
+// the series shared by the appenders cost each sample a lock and a map update at Append and again at Commit: a
+// removal, rare and holding the shard write-locked, reads the lists instead.
+type pinRegistry struct {
+	mu   sync.Mutex
+	open []*engineAppender
+	// Bumped as appenders join or leave, between which their lists only grow.
+	version uint64
+}
+
+// pinsVersion identifies what the registry's appenders listed for a shard.
+type pinsVersion struct {
+	version uint64
+	listed  int
+}
+
+func (r *pinRegistry) join(a *engineAppender) {
+	r.mu.Lock()
+	r.open = append(r.open, a)
+	r.version++
+	r.mu.Unlock()
+}
+
+func (r *pinRegistry) leave(a *engineAppender) {
+	r.mu.Lock()
+	if at := slices.Index(r.open, a); at >= 0 {
+		last := len(r.open) - 1
+		r.open[at], r.open[last] = r.open[last], nil
+		r.open = r.open[:last]
+	}
+	r.version++
+	r.mu.Unlock()
+}
+
+// pinnedLocked reports whether an open appender has a sample for the series ref of shard, with the shard write-locked:
+// the appenders list their samples with it read-locked, so none lists one meanwhile.
+func (r *pinRegistry) pinnedLocked(t *tenant, shard int, ref uint64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.open) == 0 {
+		t.samplePins = nil
+		return false
+	}
+	at := pinsVersion{version: r.version}
+	for _, a := range r.open {
+		at.listed += len(a.pinnedRefs[shard])
+	}
+	if t.samplePins == nil || at != t.samplePinsAt {
+		// A removal asks for each of the series it would take: the set is built once for them all.
+		t.samplePins = make(map[uint64]struct{}, at.listed)
+		for _, a := range r.open {
+			for _, pinned := range a.pinnedRefs[shard] {
+				t.samplePins[pinned] = struct{}{}
+			}
+		}
+		t.samplePinsAt = at
+	}
+	_, ok := t.samplePins[ref]
+	return ok
 }
 
 func newTenant() *tenant {
@@ -152,6 +210,9 @@ type Store struct {
 
 	// What retention last kept: cold blocks keep references to chunks it removed.
 	retained atomic.Pointer[retained]
+
+	// The appenders with samples pending, whose series stay in the head until they commit or roll back.
+	samplePins pinRegistry
 }
 
 // newStore creates the shards and their chunk files.

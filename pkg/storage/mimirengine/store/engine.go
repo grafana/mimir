@@ -1084,7 +1084,7 @@ func (e *Engine) freezeLeaving(shard *shardState, t *tenant, leaving map[uint64]
 	}
 	shard.Lock()
 	shard.as(phaseFreeze)
-	removed := installFreeze(shard, pending, block, scope)
+	removed := installFreeze(shard, pending, block, scope, func(ref uint64) bool { return e.pinnedLocked(shard, ref) })
 	for ref, stored := range leaving {
 		if _, gone := removed[ref]; gone {
 			deleted[tsdbchunks.HeadSeriesRef(ref)] = toPromLabels(stored, builder)
@@ -1345,10 +1345,10 @@ type refLocation struct {
 }
 
 // pinnedLocked reports whether an appender that created the series ref or has a sample for it hasn't committed or
-// rolled back yet, with its shard locked.
+// rolled back yet, with its shard write-locked.
 func (e *Engine) pinnedLocked(shard *shardState, ref uint64) bool {
 	t := shard.tenant.Load()
-	return (t != nil) && t.pinned(ref)
+	return (t != nil) && (t.pinned(ref) || e.store.samplePins.pinnedLocked(t, refShard(ref), ref))
 }
 
 // lookupLocked finds the series ref, with its shard locked.

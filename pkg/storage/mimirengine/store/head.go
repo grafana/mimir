@@ -112,7 +112,7 @@ func (p *pendingFreeze) build(directory string) *coldBlock {
 // of them took samples since it was prepared, or has samples an appender hasn't committed yet,
 // the block is discarded and they all stay in memory, for the next freeze: the block would miss
 // the new samples.
-func installFreeze(state *shardState, pending *pendingFreeze, block *coldBlock, scope *freezeScope) (removed map[uint64]struct{}) {
+func installFreeze(state *shardState, pending *pendingFreeze, block *coldBlock, scope *freezeScope, pinned func(ref uint64) bool) (removed map[uint64]struct{}) {
 	if pending.keys == nil {
 		return nil
 	}
@@ -125,7 +125,7 @@ func installFreeze(state *shardState, pending *pendingFreeze, block *coldBlock, 
 			return
 		}
 		chunks, ok := pending.keys[entry.labels]
-		if ok && series.floatHead == nil && series.histogram() == nil && len(series.ooo()) == 0 && bytes.Equal(series.chunks, chunks) && !t.pinned(series.ref) {
+		if ok && series.floatHead == nil && series.histogram() == nil && len(series.ooo()) == 0 && bytes.Equal(series.chunks, chunks) && !pinned(series.ref) {
 			unchanged++
 		}
 	})
