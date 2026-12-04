@@ -6631,13 +6631,15 @@ func TestIngester_QueryStream(t *testing.T) {
 		t.Cleanup(func() {
 			i.utilizationBasedLimiter = origLimiter
 		})
-		i.utilizationBasedLimiter = &fakeUtilizationBasedLimiter{limitingReason: "cpu"}
+		for _, reason := range []string{"cpu", "memory"} {
+			i.utilizationBasedLimiter = &fakeUtilizationBasedLimiter{limitingReason: reason}
 
-		_, err := i.StartReadRequest(context.Background())
-		stat, ok := grpcutil.ErrorToStatus(err)
-		require.True(t, ok)
-		require.Equal(t, codes.ResourceExhausted, stat.Code())
-		require.Equal(t, ingesterTooBusyMsg, stat.Message())
+			_, err := i.StartReadRequest(context.Background())
+			stat, ok := grpcutil.ErrorToStatus(err)
+			require.True(t, ok)
+			require.Equal(t, codes.ResourceExhausted, stat.Code())
+			require.Equal(t, ingesterTooBusyMsg, stat.Message())
+		}
 		verifyUtilizationLimitedRequestsMetric(t, registry)
 	})
 }
@@ -7820,6 +7822,44 @@ func TestIngester_idleCloseEmptyTSDB(t *testing.T) {
 	db, err = i.getOrCreateTSDB(userID)
 	require.NoError(t, err)
 	require.NotNil(t, db)
+}
+
+// TestIngester_createTSDB_BlockReloadInterval protects the per-tenant TSDB from reloading blocks and m-mapping
+// head chunks every second. Some TSDB versions, such as those vendored by Mimir 3.1 and 3.2, raise an unset
+// BlockReloadInterval to its 1s minimum instead of the 1m default, which multiplies the CPU spent in its
+// background loop by 60 for every tenant.
+func TestIngester_createTSDB_BlockReloadInterval(t *testing.T) {
+	// Run the ingester outside the synctest bubble, since its services' goroutines outlive the bubble.
+	// The bubble then holds only the goroutines of the TSDB under test.
+	reg := prometheus.NewPedanticRegistry()
+	i, r, err := prepareIngesterWithBlocksStorage(t, defaultIngesterTestConfig(t), nil, reg)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+
+	// The fake clock lets the TSDB background loop run for a full minute without the test waiting for it.
+	synctest.Test(t, func(t *testing.T) {
+		db, err := i.createTSDB(userID, 0)
+		require.NoError(t, err)
+		// Close inside the bubble, so the TSDB background loop exits before synctest.Test returns.
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+		reloads := func() float64 {
+			metrics, err := dskit_metrics.NewMetricFamilyMapFromGatherer(reg)
+			require.NoError(t, err)
+			return metrics.SumCounters("cortex_ingester_tsdb_reloads_total")
+		}
+		// Opening the TSDB reloads its blocks, so only count reloads after that.
+		initial := reloads()
+
+		time.Sleep(time.Minute - time.Second)
+		synctest.Wait()
+		require.Equal(t, initial, reloads(), "blocks must not be reloaded before a minute has passed")
+
+		// Make sure the test observes the background loop's reloads, so that the assertion above can't pass vacuously.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.Equal(t, initial+1, reloads(), "blocks must be reloaded once a minute has passed")
+	})
 }
 
 type uploaderMock struct {
@@ -12210,6 +12250,7 @@ func verifyUtilizationLimitedRequestsMetric(t *testing.T, reg *prometheus.Regist
 				# HELP cortex_ingester_utilization_limited_read_requests_total Total number of times read requests have been rejected due to utilization based limiting.
 				# TYPE cortex_ingester_utilization_limited_read_requests_total counter
 				cortex_ingester_utilization_limited_read_requests_total{reason="cpu"} 1
+				cortex_ingester_utilization_limited_read_requests_total{reason="memory"} 1
 				`
 	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(expMetrics),
 		"cortex_ingester_utilization_limited_read_requests_total"))

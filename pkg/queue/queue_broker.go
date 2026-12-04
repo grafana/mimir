@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/grafana/mimir/pkg/queue/tree"
 )
 
@@ -49,11 +51,23 @@ type queueBroker struct {
 	// queueTenant field, because a reservation does not create the tenant. So the tenant lifecycle
 	// stays in step with the tree's tenant order.
 	idleSlotsByTenant map[string]int
+
+	dimensionMetrics *DimensionMetrics
+	// countersByDimension holds the counters of dimensionMetrics, resolved at the first dequeue of
+	// each queue dimension.
+	countersByDimension map[string]dimensionCounters
 }
 
+type dimensionCounters struct {
+	dequeues      prometheus.Counter
+	nodeDeletions prometheus.Counter
+}
+
+// newQueueBroker returns a queueBroker. A nil dimensionMetrics turns the dimension counters off.
 func newQueueBroker(
 	maxTenantQueueSize int,
 	forgetDelay time.Duration,
+	dimensionMetrics *DimensionMetrics,
 ) *queueBroker {
 	qc := newConsumerConnections(forgetDelay)
 	tqas := newTenantConsumerAssignments()
@@ -75,6 +89,8 @@ func newQueueBroker(
 		tenantConsumerAssignments: tqas,
 		maxTenantQueueSize:        maxTenantQueueSize,
 		idleSlotsByTenant:         map[string]int{},
+		dimensionMetrics:          dimensionMetrics,
+		countersByDimension:       map[string]dimensionCounters{},
 	}
 
 	return qb
@@ -241,6 +257,24 @@ func (qb *queueBroker) dequeueItemForConsumer(
 	// re-casting to same type it was enqueued as; panic would indicate a bug
 	item := queueElement.(*tenantItem)
 	tenantID := item.tenantID
+
+	// queuePath[0] is the queue dimension. The tree deletes the dimension's node when the dequeue
+	// empties it.
+	if qb.dimensionMetrics != nil {
+		dimension := queuePath[0]
+		counters, ok := qb.countersByDimension[dimension]
+		if !ok {
+			counters = dimensionCounters{
+				dequeues:      qb.dimensionMetrics.Dequeues.WithLabelValues(dimension),
+				nodeDeletions: qb.dimensionMetrics.NodeDeletions.WithLabelValues(dimension),
+			}
+			qb.countersByDimension[dimension] = counters
+		}
+		counters.dequeues.Inc()
+		if qb.tree.GetNode(queuePath[:1]) == nil {
+			counters.nodeDeletions.Inc()
+		}
+	}
 
 	var tenant *queueTenant
 	if tenantID != "" {

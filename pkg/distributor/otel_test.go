@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-kit/log"
@@ -31,6 +32,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/otlptranslator"
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/stretchr/testify/assert"
@@ -2987,6 +2989,37 @@ func TestTruncatedErrorMessage(t *testing.T) {
 	}
 }
 
+func TestTimeseriesToOTLPRequest_DoesNotModifyHistograms(t *testing.T) {
+	series := []prompb.TimeSeries{{
+		Labels: []prompb.Label{{Name: model.MetricNameLabel, Value: "latency"}},
+		Histograms: []prompb.Histogram{prompb.FromIntHistogram(1000, &histogram.Histogram{
+			Schema:          0,
+			Count:           5,
+			Sum:             10,
+			PositiveSpans:   []histogram.Span{{Offset: 3, Length: 1}, {Offset: 2, Length: 1}},
+			PositiveBuckets: []int64{2, 1},
+			NegativeSpans:   []histogram.Span{{Offset: -2, Length: 1}},
+			NegativeBuckets: []int64{2},
+		})},
+	}}
+	original := series[0].Histograms[0]
+	original.PositiveSpans = slices.Clone(original.PositiveSpans)
+	original.NegativeSpans = slices.Clone(original.NegativeSpans)
+
+	first := TimeseriesToOTLPRequest(series, nil)
+	require.Equal(t, original, series[0].Histograms[0], "converting must not modify the input")
+	retry := TimeseriesToOTLPRequest(series, nil)
+
+	for _, req := range []pmetricotlp.ExportRequest{first, retry} {
+		dp := req.Metrics().ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).ExponentialHistogram().DataPoints().At(0)
+		// OTLP bucket i covers Prometheus bucket i+1 at the same scale.
+		require.Equal(t, int32(2), dp.Positive().Offset())
+		require.Equal(t, []uint64{2, 0, 0, 3}, dp.Positive().BucketCounts().AsRaw())
+		require.Equal(t, int32(-3), dp.Negative().Offset())
+		require.Equal(t, []uint64{2}, dp.Negative().BucketCounts().AsRaw())
+	}
+}
+
 func BenchmarkOTLPMimirConverterErr(b *testing.B) {
 	var errs error
 	for i := 0; i < 10000; i++ {
@@ -2998,4 +3031,31 @@ func BenchmarkOTLPMimirConverterErr(b *testing.B) {
 	for b.Loop() {
 		_ = c.Err()
 	}
+}
+
+func TestOTLPHandler_JSONZstdDoesNotLeakGoroutines(t *testing.T) {
+	// The request is larger than the limit, so decoding stops before the end of the zstd stream.
+	// The decoder owns background goroutines that are only released by closing it.
+	body := append([]byte(`{"resourceMetrics":[],"padding":"`), bytes.Repeat([]byte("a"), 8<<20)...)
+	body = append(body, `"}`...)
+	req := createOTLPRequest(t, body, "zstd", "application/json")
+
+	pushFunc := func(_ context.Context, pushReq *Request) error {
+		// The request is parsed lazily, when the write request is first read.
+		_, err := pushReq.WriteRequest()
+		pushReq.CleanUp()
+		return err
+	}
+	handler := OTLPHandler(
+		1024, nil, nil, false, validation.MockDefaultOverrides(), nil, nil,
+		RetryConfig{}, nil, pushFunc, nil, nil, log.NewNopLogger(),
+	)
+
+	// synctest.Test fails if any goroutine started in the bubble is still blocked when the function returns,
+	// which is the case for a zstd decoder that was not closed.
+	synctest.Test(t, func(t *testing.T) {
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+		require.Equal(t, http.StatusRequestEntityTooLarge, resp.Code)
+	})
 }

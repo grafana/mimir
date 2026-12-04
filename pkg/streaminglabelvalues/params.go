@@ -71,8 +71,12 @@ type Params struct {
 	// It must be 0 when ResumeAfter is empty.
 	ScoreAfter float64
 
+	// expression is the source of expressionExpr. The querier sends it on the
+	// wire, and the receiving server parses it again.
+	expression string
 	// expressionExpr is the parsed search expression. It is mutually exclusive
-	// with Terms. NewExpressionParams sets it and nothing changes it afterwards.
+	// with Terms. NewExpressionParams sets it and expression, and nothing changes
+	// them afterwards.
 	expressionExpr searchexpr.Expr
 }
 
@@ -109,12 +113,22 @@ func NewExpressionParams(expression string, caseSensitive bool, alg FuzzAlg, thr
 		CaseSensitive:  caseSensitive,
 		FuzzAlg:        alg,
 		FuzzThreshold:  threshold,
+		expression:     expression,
 		expressionExpr: expr,
 	}
 	if err := p.validate(); err != nil {
 		return nil, err
 	}
 	return p, nil
+}
+
+// Expression returns the source of the search expression of p, or "" when p
+// has no expression. A nil p has no expression.
+func (p *Params) Expression() string {
+	if p == nil {
+		return ""
+	}
+	return p.expression
 }
 
 // NewTermsOrExpressionParams constructs and validates Params from input that

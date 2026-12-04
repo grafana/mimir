@@ -38,12 +38,9 @@ type Config struct {
 	// produce before flushing it; zero flushes as soon as possible.
 	Linger time.Duration
 
-	// BatchMaxBytes caps the uncompressed wire size of a single per-partition
-	// RecordBatch. It must be set at or below the WarpStream agents'
-	// message.max.bytes: the client guarantees no per-partition batch exceeds
-	// this value (splitting oversized partition groups across batches), so as
-	// long as the cap is <= the agent limit the broker never rejects a flush
-	// with MessageTooLarge.
+	// BatchMaxBytes sets the uncompressed record-admission and batching budget.
+	// Merging and intact groups can exceed it; it is not a final wire-size cap.
+	// Keep it <= the effective WarpStream per-record limit for the target topics.
 	BatchMaxBytes int32
 
 	// DirectProducer holds the per-attempt timing enforced at the kgo
@@ -266,8 +263,9 @@ func WithLinger(d time.Duration) Opt {
 	return opt{func(c *Config) { c.Linger = d }}
 }
 
-// WithBatchMaxBytes caps the uncompressed wire size of a single per-partition
-// RecordBatch. Set it at or below the agents' message.max.bytes.
+// WithBatchMaxBytes sets the uncompressed record-admission and batching budget.
+// It does not cap final merged batches or requests. Keep it <= the effective
+// WarpStream per-record limit for the target topics.
 func WithBatchMaxBytes(n int32) Opt {
 	return opt{func(c *Config) { c.BatchMaxBytes = n }}
 }

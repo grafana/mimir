@@ -47,6 +47,46 @@
     autoscaling_distributor_cpu_target_utilization: 1,
     autoscaling_distributor_memory_target_utilization: 1,
 
+    // If true, distributors keep their replicas for some time after a drop of the CPU usage, and the longer the CPU
+    // usage stayed at a level before the drop, the longer they keep it. For each window, a KEDA trigger keeps the
+    // replicas needed by the CPU usage that the Deployment had for all but `hold` of the last `window`. For example,
+    // with the defaults, CPU usage that stayed at a level for the last day keeps the replicas for 1 hour after a drop,
+    // and CPU usage that stayed at a level for the last week keeps them for 6 hours.
+    autoscaling_distributor_inertia_scaling_enabled: false,
+    autoscaling_distributor_inertia_scaling_windows: [
+      { window: '1d', hold: '1h' },
+      { window: '7d', hold: '6h' },
+    ],
+    // A PromQL query that returns one series: the CPU usage, in cores, of the ready pods of the Deployment
+    // %(deployment)s in the namespace %(namespace)s, as the CPU trigger measures it. The default computes it from the
+    // raw metrics. The triggers evaluate it at every step of each window at every poll, which costs hundreds of times
+    // more than the CPU trigger. To make it cheap, record the same expression for all Deployments, for example as
+    // namespace_deployment:distributor_cpu_usage:p95_15m with:
+    //
+    //   quantile_over_time(0.95,
+    //     sum by (namespace, deployment) (
+    //       label_replace(
+    //         sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{container="distributor"}[5m]))
+    //         and on (namespace, pod)
+    //         max by (namespace, pod) (min_over_time(kube_pod_status_ready{condition="true"}[1m])) > 0,
+    //         "deployment", "$1", "pod", "(.+)-[a-z0-9]+-[a-z0-9]+"
+    //       )
+    //     )[15m:1m]
+    //   )
+    //
+    // and set this to:
+    //
+    //   'namespace_deployment:distributor_cpu_usage:p95_15m{namespace="%(namespace)s",deployment="%(deployment)s"}'
+    autoscaling_distributor_inertia_scaling_cpu_query: |||
+      quantile_over_time(0.95,
+        sum(
+          sum by (pod) (rate(container_cpu_usage_seconds_total{container="distributor",namespace="%(namespace)s",pod=~"%(deployment)s-[a-z0-9]+-[a-z0-9]+"}[5m]))
+          and
+          max by (pod) (min_over_time(kube_pod_status_ready{namespace="%(namespace)s",condition="true",pod=~"%(deployment)s-[a-z0-9]+-[a-z0-9]+"}[1m])) > 0
+        )[15m:1m]
+      )
+    |||,
+
     autoscaling_ruler_enabled: false,
     autoscaling_ruler_min_replicas_per_zone: error 'you must set autoscaling_ruler_min_replicas_per_zone in the _config',
     autoscaling_ruler_max_replicas_per_zone: error 'you must set autoscaling_ruler_max_replicas_per_zone in the _config',
@@ -862,14 +902,44 @@
   //
 
   newDistributorScaledObject(name, extra_matchers='', weight=1)::
+    local cpu_requests = $.distributor_container.resources.requests.cpu;
+    local cpu_target_utilization = $._config.autoscaling_distributor_cpu_target_utilization;
+
+    // After a drop, the hold/window quantile of the CPU usage over the window stays at the level before the drop
+    // until the lower samples are more than hold/window of the window, that is, for hold.
+    local inertiaTrigger(w) =
+      local window_seconds = $.util.parseDuration(w.window);
+      local hold_seconds = $.util.parseDuration(w.hold);
+      assert hold_seconds < window_seconds : 'inertia scaling hold %s must be shorter than its window %s' % [w.hold, w.window];
+      {
+        // The name must not contain "_cpu_hpa_", which identifies the CPU trigger.
+        metric_name: 'cortex_%s_cpu_inertia_%s_hpa_%s' % [std.strReplace(name, '-', '_'), w.window, $._config.namespace],
+
+        // The subquery step is 1/12 of the hold, so the hold is accurate to about 8%.
+        //
+        // There is no "or vector(0)": if the query returns nothing, for example because a recording rule that it selects
+        // is missing, KEDA returns an error, and the HPA doesn't scale the Deployment down. The query weight isn't
+        // applied, because the query already returns the CPU usage of this Deployment only.
+        query: 'quantile_over_time(%g, (%s)[%s:%ds]) * 1000' % [
+          hold_seconds / window_seconds,
+          std.rstripChars($._config.autoscaling_distributor_inertia_scaling_cpu_query % { namespace: $._config.namespace, deployment: name }, '\n'),
+          w.window,
+          std.max(60, std.floor(hold_seconds / 12)),
+        ],
+
+        // Same threshold as the CPU trigger.
+        threshold: std.toString(std.floor(cpuToMilliCPUInt(cpu_requests) * cpu_target_utilization)),
+        ignore_null_values: false,
+      };
+
     $.newResourceScaledObject(
       name=name,
       container_name='distributor',
-      cpu_requests=$.distributor_container.resources.requests.cpu,
+      cpu_requests=cpu_requests,
       memory_requests=$.distributor_container.resources.requests.memory,
       min_replicas=$._config.autoscaling_distributor_min_replicas_per_zone,
       max_replicas=$._config.autoscaling_distributor_max_replicas_per_zone,
-      cpu_target_utilization=$._config.autoscaling_distributor_cpu_target_utilization,
+      cpu_target_utilization=cpu_target_utilization,
       memory_target_utilization=$._config.autoscaling_distributor_memory_target_utilization,
       with_cortex_prefix=true,
       with_ready_trigger=true,
@@ -877,6 +947,8 @@
       with_memory_trigger=!$._config.distributor_gomemlimit_enabled,
       with_oom_scale_out_trigger=$._config.autoscaling_distributor_oom_scale_out_enabled,
       weight=weight,
+      extra_triggers=if !$._config.autoscaling_distributor_inertia_scaling_enabled then [] else
+        [inertiaTrigger(w) for w in $._config.autoscaling_distributor_inertia_scaling_windows],
     ) + (
       {
         spec+: {

@@ -101,6 +101,7 @@ The following features are currently experimental:
   - Configure metric and label name validation scheme
     - `-validation.name-validation-scheme`
   - Health check grace period for connections to other replicas (`-ruler.client.health-check-grace-period`)
+  - Encode the namespaces of the list rule groups API response at the same time (`-ruler.list-rules-encode-concurrency`)
 - Distributor
   - Influx ingestion
     - `/api/v1/push/influx/write` endpoint
@@ -240,11 +241,14 @@ The following features are currently experimental:
     - all flags beginning with `-ingest-storage.kafka.warpstream-`
   - Kafka write request timeout overhead
     - `-ingest-storage.kafka.write-timeout-overhead`
+  - Highest Kafka ApiVersions request version
+    - `-ingest-storage.kafka.api-versions-max-version`
 - Querier
   - [Query cost estimation HTTP endpoints](../../references/http-api/#query-cost) `/api/v1/query_cost` and `/api/v1/query_range_cost`
     - `-querier.experimental-query-cost-api-enabled`
     - `-querier.query-cost-estimated-scrape-interval`
   - Streaming label/value search HTTP endpoints `/api/v1/search/{metric_names,label_names,label_values}` returning NDJSON, mirroring the [Prometheus search API](https://github.com/prometheus/prometheus/pull/18573) (`-querier.experimental-search-api-enabled`).
+    - The `search_expr` parameter, and the `substring` and `substring_left` values of the `fuzz_alg` parameter.
   - Default time range for series, label names, label values and search requests that do not specify both start and end (`-querier.metadata-default-time-range`)
   - Max concurrency for tenant federated queries (`-tenant-federation.max-concurrent`)
   - [Mimir query engine](https://grafana.com/docs/mimir/<MIMIR_VERSION>/references/architecture/mimir-query-engine) (`-querier.query-engine` and `-querier.enable-query-engine-fallback`, and all flags beginning with `-querier.mimir-query-engine`)
@@ -256,6 +260,7 @@ The following features are currently experimental:
   - Query-frontend health check grace period (`-querier.frontend-client.health-check-grace-period`)
   - Store-gateway health check grace period (`-querier.store-gateway-client.health-check-grace-period`)
   - Ingester health check grace period (`-distributor.ingester-health-check-grace-period`)
+  - Minimum of 5 querier-worker connections per query-scheduler for the separate strong read consistency queue (`-querier.strong-read-consistency-queue-enabled`)
 - Query-frontend
   - Lower TTL for cache entries overlapping the out-of-order samples ingestion window (re-using `-ingester.out-of-order-time-window` from ingesters)
   - Length-delimited framed format for active series responses between queriers and query-frontends (`-query-frontend.active-series-framed-responses`)
@@ -288,6 +293,7 @@ The following features are currently experimental:
     - `cortex_mimir_query_engine_cardinality_estimation_cache_key_size_bytes`
   - Peak in-flight request count and age metrics: `-query-frontend.max-inflight-metrics-enabled`
   - Queue reservation for the remote execution sub-requests of a query evaluation: `-query-frontend.queue-reservation-enabled`
+  - Separate query-scheduler queue for strong read consistency requests: `-query-frontend.strong-read-consistency-queue-enabled`
 - Query-scheduler
   - `-query-scheduler.querier-forget-delay`
   - `-query-scheduler.queue-max-wait-metric-enabled`
@@ -352,7 +358,7 @@ The following features are currently experimental:
   - `-memberlist.cas-retry-min-backoff`
   - `-memberlist.cas-retry-max-backoff`
 - Derived partition tokens in the ingester partition ring
-  - `-ingester.partition-ring.create-partitions-with-derived-tokens`
+  - `-ingester.partition-ring.use-derived-tokens`
   - `-ingester.partition-ring.max-derived-token-partitions`
 - Template of the ingester links on the ingester ring status page
   - `-ingester.ring.status-page-ingester-link-template`

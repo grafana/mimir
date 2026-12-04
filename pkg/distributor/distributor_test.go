@@ -12,6 +12,8 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -1011,6 +1013,82 @@ func TestDistributor_PushHAInstances(t *testing.T) {
 
 			if tc.expectedError != nil {
 				checkGRPCError(t, tc.expectedError, tc.expectedDetails, err)
+			}
+		})
+	}
+}
+
+func TestDistributor_Push_RulerHADedupe(t *testing.T) {
+	const tenantID = "test"
+	const cluster = "cluster"
+	const electedReplica = "replica-b"
+	const previousReplica = "replica-a"
+
+	for _, tc := range []struct {
+		name            string
+		perSampleDedupe bool
+	}{
+		{name: "per-request deduplication"},
+		{name: "per-sample deduplication", perSampleDedupe: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limits := prepareDefaultLimits()
+			limits.AcceptHASamples = true
+			limits.HATrackerPerSampleDedupe = tc.perSampleDedupe
+			distributors, ingesters, _, _ := prepare(t, prepConfig{
+				numIngesters:      1,
+				happyIngesters:    1,
+				numDistributors:   1,
+				limits:            limits,
+				enableTracker:     true,
+				replicationFactor: 1,
+			})
+			d := distributors[0]
+			ctx := user.InjectOrgID(t.Context(), tenantID)
+
+			// Establish the election state after failover. The rule can still return
+			// a series with the previous replica's label alongside the current one.
+			now := time.Now()
+			require.NoError(t, d.HATracker.checkReplica(ctx, tenantID, cluster, electedReplica, now, now))
+
+			previousLabels := labelSetGenWithReplicaAndCluster(previousReplica, cluster)(0)
+			electedLabels := labelSetGenWithReplicaAndCluster(electedReplica, cluster)(0)
+			ruleLabels := [][]mimirpb.LabelAdapter{previousLabels, electedLabels}
+			sample := mimirpb.Sample{Value: 1, TimestampMs: now.UnixMilli()}
+			ruleWrite := mimirpb.ToWriteRequest(ruleLabels, []mimirpb.Sample{sample, sample}, nil, nil, mimirpb.RULE)
+
+			rulerCtx := metadata.NewIncomingContext(ctx, metadata.Pairs("client-id", "ruler"))
+			_, err := d.Push(rulerCtx, ruleWrite)
+			require.NoError(t, err)
+
+			replicaMismatch := newReplicasDidNotMatchError(previousReplica, electedReplica).Error()
+
+			// A non-rule gRPC write must deduplicate even when it carries the ruler marker.
+			apiWrite := mimirpb.ToWriteRequest(ruleLabels[:1], []mimirpb.Sample{sample}, nil, nil, mimirpb.API)
+			_, err = d.Push(rulerCtx, apiWrite)
+			checkGRPCError(t, status.New(codes.AlreadyExists, replicaMismatch), &mimirpb.ErrorDetails{Cause: mimirpb.ERROR_CAUSE_REPLICAS_DID_NOT_MATCH}, err)
+
+			// The HTTP path must still deduplicate even when the request carries a
+			// rule source in its body and a client ID in its headers.
+			remoteWrite := mimirpb.ToWriteRequest(ruleLabels[:1], []mimirpb.Sample{sample}, nil, nil, mimirpb.RULE)
+			defer mimirpb.ReuseSlice(remoteWrite.Timeseries)
+			body, err := remoteWrite.Marshal()
+			require.NoError(t, err)
+			httpReq := createRequest(t, body).WithContext(ctx)
+			httpReq.Header.Set("client-id", "ruler")
+			response := httptest.NewRecorder()
+			handler := Handler(100000, nil, nil, false, false, d.limits, RetryConfig{}, d.PushWithMiddlewares, nil, log.NewNopLogger())
+			handler.ServeHTTP(response, httpReq)
+			require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
+			require.Contains(t, response.Body.String(), replicaMismatch)
+
+			series := ingesters[0].series()
+			require.Len(t, series, 2)
+			for _, seriesLabels := range ruleLabels {
+				stored, ok := series[mimirpb.ShardByAllLabelAdapters(tenantID, seriesLabels)]
+				require.True(t, ok, "rule labels missing from stored series: %v", seriesLabels)
+				require.Equal(t, seriesLabels, stored.Labels)
+				require.Equal(t, []mimirpb.Sample{sample}, stored.Samples)
 			}
 		})
 	}
@@ -6273,6 +6351,9 @@ type prepConfig struct {
 	searchLabelNamesHook func(ingesterIdx int, req *client.SearchLabelNamesRequest) []*client.SearchResultBatch
 	// searchLabelValuesHook is the analogous hook for SearchLabelValues.
 	searchLabelValuesHook func(ingesterIdx int, req *client.SearchLabelValuesRequest) []*client.SearchResultBatch
+	// searchMetricsMetadataHook is the analogous hook for SearchMetricsMetadata.
+	// A non-nil error is returned by Recv after the batches, in place of io.EOF.
+	searchMetricsMetadataHook func(ingesterIdx int, req *client.SearchMetricsMetadataRequest) ([]*client.SearchResultBatch, error)
 
 	replicationFactor                  int
 	enableTracker                      bool
@@ -6450,6 +6531,13 @@ func prepareIngesterZone(t testing.TB, zone string, state ingesterZoneState, cfg
 			ingesterIdx := i
 			hook := cfg.searchLabelValuesHook
 			ingester.searchLabelValuesHook = func(req *client.SearchLabelValuesRequest) []*client.SearchResultBatch {
+				return hook(ingesterIdx, req)
+			}
+		}
+		if cfg.searchMetricsMetadataHook != nil {
+			ingesterIdx := i
+			hook := cfg.searchMetricsMetadataHook
+			ingester.searchMetricsMetadataHook = func(req *client.SearchMetricsMetadataRequest) ([]*client.SearchResultBatch, error) {
 				return hook(ingesterIdx, req)
 			}
 		}
@@ -7127,6 +7215,8 @@ type mockIngester struct {
 	searchLabelNamesHook func(req *client.SearchLabelNamesRequest) []*client.SearchResultBatch
 	// searchLabelValuesHook is the analogous hook for SearchLabelValues.
 	searchLabelValuesHook func(req *client.SearchLabelValuesRequest) []*client.SearchResultBatch
+	// searchMetricsMetadataHook is the analogous hook for SearchMetricsMetadata.
+	searchMetricsMetadataHook func(req *client.SearchMetricsMetadataRequest) ([]*client.SearchResultBatch, error)
 }
 
 func (i *mockIngester) registerBeforePushHook(fn func(ctx context.Context, req *mimirpb.WriteRequest) (*mimirpb.WriteResponse, error, bool)) {
@@ -7839,13 +7929,39 @@ func (i *mockIngester) SearchLabelValues(ctx context.Context, req *client.Search
 	return &mockSearchStream{batches: batches}, nil
 }
 
-// mockSearchStream satisfies both Ingester_SearchLabelNamesClient and
-// Ingester_SearchLabelValuesClient — both share the same Recv signature
-// and embed grpc.ClientStream.
+func (i *mockIngester) SearchMetricsMetadata(ctx context.Context, req *client.SearchMetricsMetadataRequest, _ ...grpc.CallOption) (client.Ingester_SearchMetricsMetadataClient, error) {
+	i.trackCall("SearchMetricsMetadata", ctx, req)
+
+	if err := i.enforceReadConsistency(ctx); err != nil {
+		return nil, err
+	}
+
+	i.Lock()
+	defer i.Unlock()
+
+	if !i.happy {
+		return nil, errFail
+	}
+
+	var (
+		batches []*client.SearchResultBatch
+		err     error
+	)
+	if i.searchMetricsMetadataHook != nil {
+		batches, err = i.searchMetricsMetadataHook(req)
+	}
+	return &mockSearchStream{batches: batches, err: err}, nil
+}
+
+// mockSearchStream satisfies Ingester_SearchLabelNamesClient,
+// Ingester_SearchLabelValuesClient and Ingester_SearchMetricsMetadataClient,
+// which share the same Recv signature and embed grpc.ClientStream.
 type mockSearchStream struct {
 	grpc.ClientStream
 	batches []*client.SearchResultBatch
 	i       int
+	// err is returned after the batches in place of io.EOF.
+	err error
 }
 
 func (*mockSearchStream) CloseSend() error {
@@ -7854,6 +7970,9 @@ func (*mockSearchStream) CloseSend() error {
 
 func (s *mockSearchStream) Recv() (*client.SearchResultBatch, error) {
 	if s.i >= len(s.batches) {
+		if s.err != nil {
+			return nil, s.err
+		}
 		return nil, io.EOF
 	}
 	batch := s.batches[s.i]

@@ -1100,6 +1100,83 @@ func TestSchedulerQueueMetrics(t *testing.T) {
 	`), "cortex_query_scheduler_queue_length"))
 }
 
+func TestSchedulerQueryComponentQueueMetrics(t *testing.T) {
+	const (
+		dequeuesName   = "cortex_query_scheduler_query_component_queue_dequeues_total"
+		dequeuesHeader = `
+			# HELP cortex_query_scheduler_query_component_queue_dequeues_total Total number of times that querier workers dequeued a request, per query component queue.
+			# TYPE cortex_query_scheduler_query_component_queue_dequeues_total counter
+`
+		deletionsName   = "cortex_query_scheduler_query_component_queue_deletions_total"
+		deletionsHeader = `
+			# HELP cortex_query_scheduler_query_component_queue_deletions_total Total number of times that a dequeue emptied a query component queue and deleted it.
+			# TYPE cortex_query_scheduler_query_component_queue_deletions_total counter
+`
+	)
+	reg := prometheus.NewPedanticRegistry()
+	scheduler, _, _ := setupScheduler(t, reg)
+
+	enqueue := func(tenantID string, queryComponents ...string) {
+		require.NoError(t, scheduler.queue.Enqueue(&SchedulerRequest{UserID: tenantID, AdditionalQueueDimensions: queryComponents}, nil))
+	}
+	requireCounters := func(dequeues, deletions string) {
+		t.Helper()
+		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(dequeuesHeader+dequeues+deletionsHeader+deletions), dequeuesName, deletionsName))
+	}
+
+	// The scheduler's query components have series before the first dequeue.
+	requireCounters(`
+		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="ingester"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="ingester-and-store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="unknown"} 0
+	`, `
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester"} 0
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester-and-store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="unknown"} 0
+	`)
+
+	// Two tenants share the ingester queue. The first dequeue from it deletes only the queue of one
+	// tenant. The second dequeue deletes the ingester queue.
+	enqueue("tenant-a", ingesterQueueDimension)
+	enqueue("tenant-b", ingesterQueueDimension)
+	enqueue("tenant-a", storeGatewayQueueDimension)
+	drainScheduler(t, scheduler)
+	requireCounters(`
+		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="ingester"} 2
+		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="ingester-and-store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="store-gateway"} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="unknown"} 0
+	`, `
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester"} 1
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester-and-store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="store-gateway"} 1
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="unknown"} 0
+	`)
+
+	// An enqueue creates the ingester queue again, and the next drain deletes it again. A request
+	// with no query component goes to the unknown queue. A query component that the scheduler does
+	// not know gets its series at its first dequeue.
+	enqueue("tenant-a", ingesterQueueDimension)
+	enqueue("tenant-b")
+	enqueue("tenant-b", "other")
+	drainScheduler(t, scheduler)
+	requireCounters(`
+		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="ingester"} 3
+		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="ingester-and-store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="other"} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="store-gateway"} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{query_component="unknown"} 1
+	`, `
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester"} 2
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester-and-store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="other"} 1
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="store-gateway"} 1
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="unknown"} 1
+	`)
+}
+
 func TestSchedulerMaxQueueLengthMetric(t *testing.T) {
 	reg := prometheus.NewPedanticRegistry()
 
@@ -2418,4 +2495,42 @@ func (f *rejectingFrontend) QueryResultStream(stream frontendv2pb.FrontendForQue
 	}
 
 	return f.replyErr
+}
+
+func strongEnqueue(queryID uint64) *schedulerpb.FrontendToScheduler {
+	return &schedulerpb.FrontendToScheduler{
+		Type:                      schedulerpb.ENQUEUE,
+		QueryID:                   queryID,
+		UserID:                    "test",
+		AdditionalQueueDimensions: []string{ingesterQueueDimension, strongReadConsistencyQueueDimension},
+		Payload:                   &schedulerpb.FrontendToScheduler_HttpRequest{HttpRequest: &httpgrpc.HTTPRequest{Method: "GET", Url: "/hello"}},
+	}
+}
+
+func TestSchedulerQueueDurationLabelJoinsTheQueueDimensions(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	_, frontendClient, querierClient := setupScheduler(t, reg)
+
+	fl := initFrontendLoop(t, frontendClient, "frontend-1")
+	frontendToScheduler(t, fl, strongEnqueue(1))
+
+	querier := testQuerier{loop: initQuerierLoop(t, querierClient, "querier-1")}
+	require.Equal(t, uint64(1), querier.receive(t))
+
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	var labelValues []string
+	for _, family := range families {
+		if family.GetName() != "cortex_query_scheduler_queue_duration_seconds" {
+			continue
+		}
+		for _, m := range family.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "additional_queue_dimensions" {
+					labelValues = append(labelValues, l.GetValue())
+				}
+			}
+		}
+	}
+	require.Equal(t, []string{ingesterQueueDimension + ":" + strongReadConsistencyQueueDimension}, labelValues)
 }

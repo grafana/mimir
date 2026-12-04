@@ -409,7 +409,7 @@ func (m *mergeQuerier) SearchLabelValues(ctx context.Context, name string, param
 	// and fall back to the full filter when they apply.
 	if name == m.idLabelName {
 		matchedIDs, _ := FilterValuesByMatchers(m.idLabelName, ids, matchers...)
-		return searchSyntheticIDs(ids, matchedIDs, params, hints)
+		return searchSyntheticIDs(ctx, ids, matchedIDs, params, hints)
 	}
 
 	// ensure the name of a retained label gets handled under the original
@@ -501,7 +501,7 @@ func (m *mergeQuerier) FetchMetricMetadata(ctx context.Context, names []string, 
 // authoritative for the filter; any hints.Filter the caller already set is
 // overwritten, matching the per-leaf semantics described on mimirSearcher
 // (params travel separately from the opaque hints.Filter).
-func searchSyntheticIDs(ids []string, matchedIDs map[string]struct{}, params *streaminglabelvalues.Params, hints *storage.SearchHints) storage.SearchResultSet {
+func searchSyntheticIDs(ctx context.Context, ids []string, matchedIDs map[string]struct{}, params *streaminglabelvalues.Params, hints *storage.SearchHints) storage.SearchResultSet {
 	values := make([]string, 0, len(matchedIDs))
 	for _, id := range ids {
 		if _, ok := matchedIDs[id]; ok {
@@ -522,7 +522,11 @@ func searchSyntheticIDs(ids []string, matchedIDs map[string]struct{}, params *st
 		return storage.ErrSearchResultSet(err)
 	}
 	hintsCopy.Filter = filter
-	return storage.NewSearchResultSetFromSlice(storage.ApplySearchHints(values, &hintsCopy), nil)
+	results, err := storage.ApplySearchHints(ctx, values, &hintsCopy)
+	if err != nil {
+		return storage.ErrSearchResultSet(err)
+	}
+	return storage.NewSearchResultSetFromSlice(results, nil)
 }
 
 type stringSliceFunc func(context.Context, string) ([]string, annotations.Annotations, error)
