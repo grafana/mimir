@@ -1,0 +1,20 @@
+[
+  {
+    "name": "ingest-storage-record",
+    "description": "Kafka record written by distributors and read by ingesters and block-builders. The write version is the default of -ingest-storage.kafka.producer-record-version.",
+    "max_read_version": 2,
+    "default_write_version": 2
+  },
+  {
+    "name": "usage-tracker-snapshot",
+    "description": "Per-shard series snapshot written to object storage by the usage-tracker and loaded on startup.",
+    "max_read_version": 2,
+    "default_write_version": 2
+  },
+  {
+    "name": "usage-tracker-received-series-snapshot",
+    "description": "Received series estimation snapshot written to object storage by the usage-tracker and loaded on startup.",
+    "max_read_version": 1,
+    "default_write_version": 1
+  }
+]
