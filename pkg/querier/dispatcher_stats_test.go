@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/gogo/protobuf/proto"
 	prototypes "github.com/gogo/protobuf/types"
 	"github.com/grafana/dskit/concurrency"
 	"github.com/grafana/dskit/user"
@@ -192,6 +193,38 @@ func TestDispatcher_ResponseStats(t *testing.T) {
 			dispatcher := NewDispatcher(engine, storage, requestMetrics, serverMetrics, &propagation.NoopExtractor{}, opts.Logger)
 			dispatcher.HandleProtobuf(ctx, req, nil, stream)
 
+			// Check sizes against serialized payloads accepted by the stream, excluding response wrappers.
+			var expectedSeriesBytes, expectedSamplesBytes uint64
+			for _, message := range stream.messages {
+				var payload proto.Message
+				isSeriesMetadata := false
+
+				switch m := message.GetEvaluateQueryResponse().GetMessage().(type) {
+				case *querierpb.EvaluateQueryResponse_SeriesMetadata:
+					payload = m.SeriesMetadata
+					isSeriesMetadata = true
+				case *querierpb.EvaluateQueryResponse_InstantVectorSeriesData:
+					payload = m.InstantVectorSeriesData
+				case *querierpb.EvaluateQueryResponse_RangeVectorStepData:
+					payload = m.RangeVectorStepData
+				case *querierpb.EvaluateQueryResponse_ScalarValue:
+					payload = m.ScalarValue
+				case *querierpb.EvaluateQueryResponse_StringValue:
+					payload = m.StringValue
+				default:
+					continue
+				}
+
+				encoded, err := proto.Marshal(payload)
+				require.NoError(t, err)
+
+				if isSeriesMetadata {
+					expectedSeriesBytes += uint64(len(encoded))
+				} else {
+					expectedSamplesBytes += uint64(len(encoded))
+				}
+			}
+
 			var evaluationLogs []string
 			for line := range strings.SplitSeq(logs.String(), "\n") {
 				if strings.Contains(line, `msg="evaluation stats"`) {
@@ -202,8 +235,12 @@ func TestDispatcher_ResponseStats(t *testing.T) {
 			require.Len(t, evaluationLogs, 1, logs.String())
 			line := evaluationLogs[0]
 			require.Contains(t, line, "root_query_id=test-root-query-id ")
-			require.Contains(t, line, fmt.Sprintf("response_series_count=%d ", tc.expectedSeries))
-			require.Contains(t, line, fmt.Sprintf("response_samples_count=%d ", tc.expectedSamples))
+			require.Contains(t, line, fmt.Sprintf("remoteResponseSeriesCount=%d ", tc.expectedSeries))
+			require.Contains(t, line, fmt.Sprintf("remoteResponseSamplesCount=%d ", tc.expectedSamples))
+			require.Contains(t, line, fmt.Sprintf("remoteResponseSeriesBytes=%d ", expectedSeriesBytes))
+			require.Contains(t, line, fmt.Sprintf("remoteResponseSamplesBytes=%d ", expectedSamplesBytes))
+			require.NotContains(t, line, "response_series_count")
+			require.NotContains(t, line, "response_samples_count")
 
 			lastMessage := stream.messages[len(stream.messages)-1]
 			if tc.failOnMessage > 0 {
