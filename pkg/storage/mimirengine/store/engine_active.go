@@ -149,9 +149,13 @@ func (e *Engine) DeactivateAll() {
 	}
 }
 
-// ActiveSeries counts the series ingested at or after cutoffMs.
+// ActiveSeries counts the series ingested at or after cutoffMs, and tells the cost attribution which series became
+// active or stopped being since the last time.
 func (e *Engine) ActiveSeries(cutoffMs int64) ActiveCounts {
-	e.syncCost(cutoffMs, time.Now())
+	e.costMu.Lock()
+	defer e.costMu.Unlock()
+	sink := e.cost
+	now := time.Now()
 	timer := startReadTimer(phaseActiveSeries)
 	trackers := e.activeTrackers.Load()
 	count := 0
@@ -165,16 +169,20 @@ func (e *Engine) ActiveSeries(cutoffMs int64) ActiveCounts {
 		go func() {
 			defer wg.Done()
 			counts := ActiveCounts{Trackers: make([]TrackerCounts, count)}
-			var stale []uint64
+			var changes activeChanges
 			var matched []uint16
 			var ages activeAges
 			state := e.store.shards[index]
 			state.RLock()
 			at := timer.held()
 			if t := e.tenant(index); t != nil {
+				changes.sink = sink != nil && t.cost != sink
 				t.series.forEach(func(entry *seriesEntry) {
 					series := &entry.series
 					ages.observe(series, cutoffMs)
+					if sink != nil && series.costChanged(cutoffMs) {
+						changes.cost = append(changes.cost, series.ref)
+					}
 					if !series.isActive(cutoffMs) {
 						return
 					}
@@ -196,7 +204,9 @@ func (e *Engine) ActiveSeries(cutoffMs int64) ActiveCounts {
 					matched = matches
 					if series.trackerGeneration != uint32(trackers.generation) {
 						matches = trackers.Match(toPromLabels(entry.labels, &promlabels.ScratchBuilder{}))
-						stale = append(stale, series.ref)
+						changes.stale = append(changes.stale, series.ref)
+						changes.matches = append(changes.matches, matches...)
+						changes.matchesEnd = append(changes.matchesEnd, len(changes.matches))
 					}
 					for _, match := range matches {
 						counts.Trackers[match].Total++
@@ -207,8 +217,8 @@ func (e *Engine) ActiveSeries(cutoffMs int64) ActiveCounts {
 			}
 			timer.release(at)
 			state.RUnlock()
-			if len(stale) > 0 {
-				e.cacheTrackerMatches(index, trackers, stale)
+			if changes.sink || len(changes.cost) > 0 || len(changes.stale) > 0 {
+				e.applyActiveChanges(index, trackers, sink, &changes, cutoffMs, now)
 			}
 			perShard[index] = counts
 			if index == 0 {
@@ -233,23 +243,51 @@ func (e *Engine) ActiveSeries(cutoffMs int64) ActiveCounts {
 	return total
 }
 
-// cacheTrackerMatches evaluates the trackers for the series, whose matches were stale in the last pass, so the next
-// passes only read them.
-func (e *Engine) cacheTrackerMatches(shard int, trackers *activeTrackerSet, refs []uint64) {
+// activeChanges is what a shard's active series pass found to change, under the read lock: walking every series under
+// the write lock held up the shard's appends and, behind them, its queries.
+type activeChanges struct {
+	// Whether the shard's tenant has to be given the cost attribution.
+	sink bool
+	// The series that costChanged found.
+	cost []uint64
+	// The series whose tracker matches were stale, and their matches, which end at matchesEnd. A series' labels never
+	// change, nor does a ref get reused, so the matches hold until the shard is locked again.
+	stale      []uint64
+	matches    []uint16
+	matchesEnd []int
+}
+
+// applyActiveChanges caches the stale series' tracker matches, so the next passes only read them, and tells the cost
+// attribution about the series whose cost changed.
+func (e *Engine) applyActiveChanges(shard int, trackers *activeTrackerSet, sink CostAttribution, changes *activeChanges, cutoffMs int64, now time.Time) {
 	state := e.store.shards[shard]
 	state.Lock()
 	state.as(phaseActiveSeries)
 	defer state.Unlock()
 	t := e.tenant(shard)
-	if t == nil || e.activeTrackers.Load() != trackers {
+	if t == nil {
 		return
 	}
-	var builder promlabels.ScratchBuilder
-	for _, ref := range refs {
+	if sink != nil {
+		t.cost = sink
+		var builder promlabels.ScratchBuilder
+		for _, ref := range changes.cost {
+			if entry, ok := e.lookupLocked(t, ref); ok {
+				t.syncCost(entry, cutoffMs, now, &builder)
+			}
+		}
+	}
+	if e.activeTrackers.Load() != trackers {
+		return
+	}
+	start := 0
+	for i, ref := range changes.stale {
+		end := changes.matchesEnd[i]
 		if entry, ok := e.lookupLocked(t, ref); ok && entry.series.trackerGeneration != uint32(trackers.generation) {
-			entry.series.setMatchedTrackers(append([]uint16(nil), trackers.Match(toPromLabels(entry.labels, &builder))...))
+			entry.series.setMatchedTrackers(changes.matches[start:end])
 			entry.series.trackerGeneration = uint32(trackers.generation)
 		}
+		start = end
 	}
 }
 
