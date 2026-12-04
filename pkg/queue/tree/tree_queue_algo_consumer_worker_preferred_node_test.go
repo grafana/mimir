@@ -167,8 +167,8 @@ func TestConsumerWorkerPreferredNodeAlgo_DequeueOrder(t *testing.T) {
 	}
 }
 
-// When every node exists, WalkPosition gives the position of each node in the dequeue order of the worker.
-func TestWalkPosition(t *testing.T) {
+// When every node exists, WalkSteps gives the index of each node in the dequeue order of the worker.
+func TestWalkSteps(t *testing.T) {
 	for _, nodeOrder := range [][]string{
 		{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode},
 		{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, "strong-read-consistency", unknownNode},
@@ -184,8 +184,8 @@ func TestWalkPosition(t *testing.T) {
 			_, obj := tree.Dequeue(&DequeueArgs{WorkerID: workerID})
 			require.Nil(t, obj)
 			require.Len(t, visits.visits, len(nodeOrder))
-			for position, node := range visits.visits {
-				require.Equal(t, position, WalkPosition(nodeOrder, workerID, node), "node order %v, worker %d, node %s", nodeOrder, workerID, node)
+			for steps, node := range visits.visits {
+				require.Equal(t, steps, WalkSteps(nodeOrder, workerID, node), "node order %v, worker %d, node %s", nodeOrder, workerID, node)
 			}
 		}
 	}

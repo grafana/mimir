@@ -16,7 +16,7 @@ import (
 // A consumer-worker dequeues from its preferred node first.
 // When its preferred node is missing or has nothing to dequeue for it, the consumer-worker walks over the other nodes.
 // The walk takes the entries of nodeOrder after the preferred one, with wrap.
-// It skips a node that the tree has not created yet. WalkPosition gives the walk steps to a node.
+// It skips a node that the tree has not created yet. WalkSteps gives the walk steps to a node.
 // The walk depends only on the preferred node and on nodeOrder, so consumer-workers share no walk state.
 //
 // Every child node must be in nodeOrder, because the walk takes only the nodes in nodeOrder.
@@ -39,10 +39,10 @@ func PreferredNode(nodeOrder []string, workerID int) string {
 	return nodeOrder[workerID%len(nodeOrder)]
 }
 
-// WalkPosition returns the number of walk steps of workerID from its preferred node to node.
+// WalkSteps returns the number of walk steps of workerID from its preferred node to node.
 // It is 0 for the preferred node of workerID, 1 for the next entry of nodeOrder, and so on, with wrap.
 // node must be in nodeOrder.
-func WalkPosition(nodeOrder []string, workerID int, node string) int {
+func WalkSteps(nodeOrder []string, workerID int, node string) int {
 	n := len(nodeOrder)
 	return (slices.Index(nodeOrder, node) - workerID%n + n) % n
 }

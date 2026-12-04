@@ -308,7 +308,7 @@ func (qb *queueBroker) dequeueItemForConsumer(
 		key := dimensionCountersKey{dimension: queuePath[0]}
 		if len(qb.preferredQueueDimensions) > 0 {
 			key.preferredDimension = tree.PreferredNode(qb.preferredQueueDimensions, dequeueReq.WorkerID)
-			key.walks = strconv.Itoa(tree.WalkPosition(qb.preferredQueueDimensions, dequeueReq.WorkerID, queuePath[0]))
+			key.walks = strconv.Itoa(tree.WalkSteps(qb.preferredQueueDimensions, dequeueReq.WorkerID, queuePath[0]))
 		}
 		counters := qb.dimensionCounters(key)
 		counters.dequeues.Inc()
