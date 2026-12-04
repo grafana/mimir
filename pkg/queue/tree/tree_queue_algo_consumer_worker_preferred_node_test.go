@@ -131,10 +131,13 @@ func (a *visitAlgo) dequeueSelectNode(node *Node) *Node {
 // The walk takes the entries of nodeOrder after the preferred one, with wrap.
 // Workers with the same preferred node walk in the same order. The walk skips the nodes that do not exist.
 func TestConsumerWorkerPreferredNodeAlgo_DequeueOrder(t *testing.T) {
+	strongNodeOrder := []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, "strong-read-consistency", unknownNode}
 	for _, tc := range []struct {
-		nodes    []string
-		workerID int
-		expected []string
+		// nodeOrder is the node order of the algorithm. Without it, the test uses the 4-entry node order.
+		nodeOrder []string
+		nodes     []string
+		workerID  int
+		expected  []string
 	}{
 		{nodes: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode}, workerID: 0, expected: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode}},
 		{nodes: []string{ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode}, workerID: 1, expected: []string{storeGatewayNode, ingesterAndStoreGatewayNode, unknownNode, ingesterNode}},
@@ -153,9 +156,16 @@ func TestConsumerWorkerPreferredNodeAlgo_DequeueOrder(t *testing.T) {
 		// Worker 1 has store-gateway as its preferred node. Its walk is ingester-and-store-gateway, unknown, ingester.
 		{nodes: []string{ingesterAndStoreGatewayNode, unknownNode}, workerID: 1, expected: []string{ingesterAndStoreGatewayNode, unknownNode}},
 		{nodes: []string{storeGatewayNode}, workerID: 0, expected: []string{storeGatewayNode}},
+		// With the strong read consistency entry, worker 3 prefers strong-read-consistency and worker 4 prefers unknown.
+		{nodeOrder: strongNodeOrder, nodes: strongNodeOrder, workerID: 3, expected: []string{"strong-read-consistency", unknownNode, ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode}},
+		{nodeOrder: strongNodeOrder, nodes: strongNodeOrder, workerID: 4, expected: []string{unknownNode, ingesterNode, storeGatewayNode, ingesterAndStoreGatewayNode, "strong-read-consistency"}},
 	} {
 		visits := &visitAlgo{}
-		tree, err := NewTree(newConsumerWorkerPreferredNodeAlgoForTest(), visits)
+		algo := newConsumerWorkerPreferredNodeAlgoForTest()
+		if tc.nodeOrder != nil {
+			algo = NewConsumerWorkerPreferredNodeAlgo(tc.nodeOrder)
+		}
+		tree, err := NewTree(algo, visits)
 		require.NoError(t, err)
 		for _, node := range tc.nodes {
 			require.NoError(t, tree.EnqueueBackByPath(QueuePath{node, "tenant-1"}, node))
