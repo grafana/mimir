@@ -11,11 +11,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
+	"strings"
 
 	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/kv"
 	"github.com/grafana/dskit/runtimeconfig"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.yaml.in/yaml/v3"
 
 	"github.com/grafana/mimir/pkg/distributor"
@@ -37,23 +41,30 @@ const (
 	runtimeConfigLoaderYAML = "yaml"
 )
 
-// RuntimeConfigConfig wraps dskit's runtimeconfig.Config with a Mimir-specific,
-// experimental Loader selector that controls how runtime configuration files
-// are decoded. NewRuntimeManager translates the selector into the appropriate
-// dskit loader (Config.MapLoader or Config.Loader).
+// RuntimeConfigConfig wraps dskit's runtimeconfig.Config with Mimir-specific
+// options controlling how runtime configuration files are decoded.
+// NewRuntimeManager translates them into the appropriate dskit loader
+// (Config.MapLoader or Config.Loader).
 type RuntimeConfigConfig struct {
 	runtimeconfig.Config `yaml:",inline"`
 
 	// Loader selects how runtime configuration files are decoded. Valid values
 	// are runtimeConfigLoaderMap and runtimeConfigLoaderYAML.
 	Loader string `yaml:"loader" category:"experimental"`
+
+	// IgnoreUnknownFields allows reloading runtime configurations that contain
+	// fields unknown to this binary (e.g. during rollouts or N -> N-1 rollbacks
+	// when a dynamic runtime-config producer emits newly added fields). Unknown
+	// fields are logged as a warning and counted in runtime_config_unknown_fields.
+	IgnoreUnknownFields bool `yaml:"ignore_unknown_fields" category:"advanced"`
 }
 
 // RegisterFlags registers the underlying runtimeconfig.Config flags plus the
-// Mimir-specific loader selector.
+// Mimir-specific loader options.
 func (c *RuntimeConfigConfig) RegisterFlags(f *flag.FlagSet) {
 	c.Config.RegisterFlags(f)
 	f.StringVar(&c.Loader, "runtime-config.loader", runtimeConfigLoaderYAML, fmt.Sprintf("Method used to decode the runtime configuration files. Supported values are: %q (decode directly using mapstructure) and %q (decode by round-tripping through YAML).", runtimeConfigLoaderMap, runtimeConfigLoaderYAML))
+	f.BoolVar(&c.IgnoreUnknownFields, "runtime-config.ignore-unknown-fields", false, "If enabled, unknown fields in runtime configuration files are ignored with a warning log and metric instead of failing the reload. Useful for safe mixed-version rollouts and N -> N-1 rollbacks.")
 }
 
 // runtimeConfigValues are values that can be reloaded from configuration file while Mimir is running.
@@ -97,10 +108,44 @@ func (l *runtimeConfigTenantLimits) AllByUserID() map[string]*validation.Limits 
 
 // runtimeConfigLoader loads and validates the per-tenant limits
 type runtimeConfigLoader struct {
-	validate func(limits *validation.Limits) error
+	validate            func(limits *validation.Limits) error
+	ignoreUnknownFields bool
+	logger              log.Logger
+	unknownFieldsGauge  prometheus.Gauge
+}
+
+func (l *runtimeConfigLoader) recordUnknownFields(unknown []string) {
+	slices.Sort(unknown)
+	unknown = slices.Compact(unknown)
+	if l.unknownFieldsGauge != nil {
+		l.unknownFieldsGauge.Set(float64(len(unknown)))
+	}
+	if len(unknown) > 0 && l.logger != nil {
+		level.Warn(l.logger).Log(
+			"msg", "ignoring unknown fields in runtime configuration",
+			"count", len(unknown),
+			"fields", strings.Join(unknown, ","),
+		)
+	}
 }
 
 func (l *runtimeConfigLoader) load(r io.Reader) (interface{}, error) {
+	if l.ignoreUnknownFields {
+		decoder := yaml.NewDecoder(r)
+		var raw map[string]any
+		if err := decoder.Decode(&raw); err != nil {
+			if errors.Is(err, io.EOF) {
+				l.recordUnknownFields(nil)
+				return &runtimeConfigValues{}, nil
+			}
+			return nil, err
+		}
+		if err := decoder.Decode(&map[string]any{}); !errors.Is(err, io.EOF) {
+			return nil, errMultipleDocuments
+		}
+		return l.loadFromMap(raw)
+	}
+
 	var overrides = &runtimeConfigValues{}
 
 	decoder := yaml.NewDecoder(r)
@@ -125,6 +170,18 @@ func (l *runtimeConfigLoader) load(r io.Reader) (interface{}, error) {
 
 func (l *runtimeConfigLoader) loadFromMap(m map[string]interface{}) (interface{}, error) {
 	overrides := &runtimeConfigValues{}
+
+	if l.ignoreUnknownFields {
+		unknown, err := validation.DecodeLimitsMapAllowUnknownFields(m, overrides)
+		if err != nil {
+			return nil, err
+		}
+		if err := l.validateAll(overrides); err != nil {
+			return nil, err
+		}
+		l.recordUnknownFields(unknown)
+		return overrides, nil
+	}
 
 	if err := validation.DecodeLimitsMap(m, overrides); err != nil {
 		return nil, err
@@ -256,7 +313,17 @@ func runtimeConfigHandler(runtimeCfgManager *runtimeconfig.Manager, defaultLimit
 // NewRuntimeManager returns a runtimeconfig.Manager, a services.Service that must be explicitly started to perform any work.
 // cfg is initialized as necessary, before being passed to runtimeconfig.New.
 func NewRuntimeManager(cfg *Config, name string, reg prometheus.Registerer, logger log.Logger) (*runtimeconfig.Manager, error) {
-	loader := runtimeConfigLoader{validate: cfg.ValidateLimits}
+	loader := runtimeConfigLoader{
+		validate:            cfg.ValidateLimits,
+		ignoreUnknownFields: cfg.RuntimeConfig.IgnoreUnknownFields,
+		logger:              logger,
+	}
+	if cfg.RuntimeConfig.IgnoreUnknownFields {
+		loader.unknownFieldsGauge = promauto.With(reg).NewGauge(prometheus.GaugeOpts{
+			Name: "runtime_config_unknown_fields",
+			Help: "Number of distinct unknown fields ignored while loading the current runtime configuration.",
+		})
+	}
 	switch cfg.RuntimeConfig.Loader {
 	case runtimeConfigLoaderMap:
 		cfg.RuntimeConfig.MapLoader = loader.loadFromMap

@@ -23,6 +23,9 @@ import (
 	"github.com/grafana/dskit/clusterutil"
 	"github.com/grafana/dskit/flagext"
 	"github.com/grafana/dskit/services"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -364,6 +367,134 @@ func TestRuntimeConfigHTTPClientClusterValidation(t *testing.T) {
 
 		require.False(t, headerPresent)
 	})
+}
+
+func TestRuntimeConfig_IgnoreUnknownFields(t *testing.T) {
+	const configWithUnknownFields = `
+future_top_level_block:
+  enabled: true
+ingester_limits:
+  max_ingestion_rate: 500
+  future_ingester_limit: 42
+distributor_limits:
+  max_ingestion_rate: 600
+  future_distributor_limit: 99
+overrides:
+  tenant-1: &shared
+    ingestion_rate: 1234
+    future_tenant_override:
+      nested: value
+  tenant-2: *shared
+`
+	const cleanConfig = `
+overrides:
+  tenant-1:
+    ingestion_rate: 4321
+`
+	const invalidKnownFieldConfig = `
+overrides:
+  tenant-1:
+    ingestion_rate: not-a-number
+    future_tenant_override: true
+`
+
+	for _, loaderName := range []string{runtimeConfigLoaderYAML, runtimeConfigLoaderMap} {
+		t.Run("loader="+loaderName, func(t *testing.T) {
+			t.Run("strict default rejects unknown fields", func(t *testing.T) {
+				cfgPath := filepath.Join(t.TempDir(), "runtime.yaml")
+				require.NoError(t, os.WriteFile(cfgPath, []byte(configWithUnknownFields), 0600))
+
+				cfg := Config{}
+				flagext.DefaultValues(&cfg)
+				cfg.RuntimeConfig.Loader = loaderName
+				require.NoError(t, cfg.RuntimeConfig.LoadPath.Set(cfgPath))
+
+				manager, err := NewRuntimeManager(&cfg, "test", nil, log.NewNopLogger())
+				require.NoError(t, err)
+				err = services.StartAndAwaitRunning(context.Background(), manager)
+				require.Error(t, err)
+			})
+
+			t.Run("permissive ignores unknown fields, warns, updates gauge, and resets on clean reload", func(t *testing.T) {
+				cfgPath := filepath.Join(t.TempDir(), "runtime.yaml")
+				require.NoError(t, os.WriteFile(cfgPath, []byte(configWithUnknownFields), 0600))
+
+				var logBuf bytes.Buffer
+				reg := prometheus.NewRegistry()
+
+				cfg := Config{}
+				flagext.DefaultValues(&cfg)
+				cfg.RuntimeConfig.Loader = loaderName
+				cfg.RuntimeConfig.IgnoreUnknownFields = true
+				require.NoError(t, cfg.RuntimeConfig.LoadPath.Set(cfgPath))
+
+				manager, err := NewRuntimeManager(&cfg, "test", reg, log.NewLogfmtLogger(&logBuf))
+				require.NoError(t, err)
+				require.NoError(t, services.StartAndAwaitRunning(context.Background(), manager))
+				t.Cleanup(func() { require.NoError(t, services.StopAndAwaitTerminated(context.Background(), manager)) })
+
+				loaded, ok := manager.GetConfig().(*runtimeConfigValues)
+				require.True(t, ok)
+				require.NotNil(t, loaded)
+				require.Equal(t, float64(1234), loaded.TenantLimits["tenant-1"].IngestionRate)
+				require.Equal(t, float64(1234), loaded.TenantLimits["tenant-2"].IngestionRate)
+				require.Equal(t, float64(500), loaded.IngesterLimits.MaxIngestionRate)
+				require.Equal(t, float64(600), loaded.DistributorLimits.MaxIngestionRate)
+
+				// 4 distinct unknown fields: future_top_level_block, ingester_limits.future_ingester_limit,
+				// distributor_limits.future_distributor_limit, overrides.future_tenant_override.
+				mfs, err := reg.Gather()
+				require.NoError(t, err)
+				var unknownGauge float64
+				found := false
+				for _, mf := range mfs {
+					if mf.GetName() == "runtime_config_unknown_fields" {
+						found = true
+						unknownGauge = mf.GetMetric()[0].GetGauge().GetValue()
+					}
+				}
+				require.True(t, found, "expected runtime_config_unknown_fields metric to be registered")
+				require.Equal(t, float64(4), unknownGauge)
+				require.Contains(t, logBuf.String(), "ignoring unknown fields in runtime configuration")
+				require.Contains(t, logBuf.String(), "future_tenant_override")
+				require.Contains(t, logBuf.String(), "future_top_level_block")
+
+				// Verify clean reload resets the gauge to 0.
+				loader := &runtimeConfigLoader{
+					validate:            cfg.ValidateLimits,
+					ignoreUnknownFields: true,
+					logger:              log.NewNopLogger(),
+					unknownFieldsGauge:  promauto.With(nil).NewGauge(prometheus.GaugeOpts{Name: "test_unknown"}),
+				}
+				loader.unknownFieldsGauge.Set(4)
+				if loaderName == runtimeConfigLoaderYAML {
+					_, err = loader.load(strings.NewReader(cleanConfig))
+				} else {
+					var m map[string]any
+					require.NoError(t, yaml.Unmarshal([]byte(cleanConfig), &m))
+					_, err = loader.loadFromMap(m)
+				}
+				require.NoError(t, err)
+				require.Equal(t, float64(0), testutil.ToFloat64(loader.unknownFieldsGauge))
+			})
+
+			t.Run("permissive still rejects invalid known fields", func(t *testing.T) {
+				cfgPath := filepath.Join(t.TempDir(), "runtime.yaml")
+				require.NoError(t, os.WriteFile(cfgPath, []byte(invalidKnownFieldConfig), 0600))
+
+				cfg := Config{}
+				flagext.DefaultValues(&cfg)
+				cfg.RuntimeConfig.Loader = loaderName
+				cfg.RuntimeConfig.IgnoreUnknownFields = true
+				require.NoError(t, cfg.RuntimeConfig.LoadPath.Set(cfgPath))
+
+				manager, err := NewRuntimeManager(&cfg, "test", nil, log.NewNopLogger())
+				require.NoError(t, err)
+				err = services.StartAndAwaitRunning(context.Background(), manager)
+				require.Error(t, err)
+			})
+		})
+	}
 }
 
 func getDefaultLimits() validation.Limits {
