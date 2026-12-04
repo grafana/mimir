@@ -5365,6 +5365,12 @@ blocked_requests:
 # CLI flag: -querier.cardinality-api-max-series-limit
 [cardinality_analysis_max_results: <int> | default = 500]
 
+# (experimental) Answer /api/v1/cardinality/label_values by merging the
+# ingesters' answers in value order and keeping only the top values, so the
+# querier does not hold every label value.
+# CLI flag: -querier.cardinality-analysis-streamed-top-n
+[cardinality_analysis_streamed_top_n: <boolean> | default = false]
+
 # (advanced) Maximum size of an active series or active native histogram series
 # request result shard in bytes. 0 to disable.
 # CLI flag: -querier.active-series-results-max-size-bytes
