@@ -76,9 +76,10 @@ type DimensionMetrics struct {
 	// consumer-worker: 0 for its preferred queue dimension, 1 for the first queue dimension of the walk,
 	// and so on. With the queue priority algorithm, both labels are empty.
 	Dequeues *prometheus.CounterVec
-	// NodeDeletions counts the dequeues that emptied and deleted the node of a queue dimension. It
-	// must have exactly one label. With preferred queue dimensions, the tree keeps the nodes, so it
-	// stays at 0.
+	// NodeDeletions counts the dequeues that emptied and deleted the node of a queue dimension.
+	// Each deletion can move consumer-workers to another queue dimension. It must have exactly
+	// one label. With preferred queue dimensions, the root algorithm keeps the node of each queue
+	// dimension, so it is always 0.
 	NodeDeletions *prometheus.CounterVec
 }
 
