@@ -137,9 +137,13 @@ var testCasesPropagateMatchersWithData = map[string]string{
 	`absent_over_time(up{foo="bar99"}[5m]) + absent_over_time(down[5m])`: `absent_over_time(up{foo="bar99"}[5m]) + absent_over_time(down[5m])`,
 	`label_join(up{foo="bar"}, "joint", "-", "boo", "faf") + label_join(down{baz="fob"}, "joint", "-", "boo", "faf")`:       `label_join(up{foo="bar"}, "joint", "-", "boo", "faf") + label_join(down{baz="fob"}, "joint", "-", "boo", "faf")`,
 	`label_replace(up{foo="bar"}, "zoo", "$1", "faf", "(.*)") + label_replace(down{baz="fob"}, "zoo", "$1", "faf", "(.*)")`: `label_replace(up{foo="bar"}, "zoo", "$1", "faf", "(.*)") + label_replace(down{baz="fob"}, "zoo", "$1", "faf", "(.*)")`,
-	`info(up{foo="bar"}) + info(down{baz="fob"})`:                                 `info(up{foo="bar"}) + info(down{baz="fob"})`,
-	`sort(up{foo="bar"}) + sort(down{baz="fob"})`:                                 `sort(up{foo="bar"}) + sort(down{baz="fob"})`,
-	`sort_by_label(up{foo="bar"}, "boo") + sort_by_label(down{baz="fob"}, "faf")`: `sort_by_label(up{foo="bar"}, "boo") + sort_by_label(down{baz="fob"}, "faf")`,
+	`info(up{foo="bar"}) + info(down{baz="fob"})`: `info(up{foo="bar"}) + info(down{baz="fob"})`,
+
+	// Sorting functions keep all labels, so matchers propagate through them.
+	`sort(up{foo="bar"}) + sort_desc(down{baz="fob"})`:                                 `sort(up{foo="bar", baz="fob"}) + sort_desc(down{baz="fob", foo="bar"})`,
+	`sort_by_label(up{foo="bar"}, "boo") + sort_by_label_desc(down{baz="fob"}, "faf")`: `sort_by_label(up{foo="bar", baz="fob"}, "boo") + sort_by_label_desc(down{baz="fob", foo="bar"}, "faf")`,
+	`sort(up{foo="bar"} * down) / left`:                                                `sort(up{foo="bar"} * down{foo="bar"}) / left{foo="bar"}`,
+	`up{foo="bar"} + (sort(left) * on() group_left() threshold)`:                       `up{foo="bar"} + (sort(left{foo="bar"}) * on() group_left() threshold)`,
 
 	// Ensure matchers are propagated across different kinds of nested expressions.
 
@@ -155,12 +159,12 @@ var testCasesPropagateMatchersWithData = map[string]string{
 	`up{foo="bar"} / ((left * down) or right{baz="fob"})`: `up{foo="bar"} / ((left * down) or right{baz="fob"})`,
 	// Propagation should work inside unsupported Call args when the Call is nested in a BinaryExpr.
 	`scalar(up{foo="bar"} * down) / left`: `scalar(up{foo="bar"} * down{foo="bar"}) / left`,
-	`sort(up{foo="bar"} * down) / left`:   `sort(up{foo="bar"} * down{foo="bar"}) / left`,
+	`info(up{foo="bar"} * down) / left`:   `info(up{foo="bar"} * down{foo="bar"}) / left`,
 	// Matchers from outside a binary expression with on() or ignoring() should only propagate into it on the labels whose values are kept in the result:
 	// the matching labels on the "one" side (here threshold has no foo label but still matches), and all labels except the included ones on the "many" side.
 	`up{foo="bar"} + (left * on() group_left() threshold)`:                 `up{foo="bar"} + (left{foo="bar"} * on() group_left() threshold)`,
 	`(left * on() group_left() threshold) + up{foo="bar"}`:                 `(left{foo="bar"} * on() group_left() threshold) + up{foo="bar"}`,
-	`up{foo="bar"} + (sort(left) * on() group_left() threshold)`:           `up{foo="bar"} + (sort(left) * on() group_left() threshold)`,
+	`up{foo="bar"} + (info(left) * on() group_left() threshold)`:           `up{foo="bar"} + (info(left) * on() group_left() threshold)`,
 	`up{foo="bar"} + (left * on(foo) group_left() down)`:                   `up{foo="bar"} + (left{foo="bar"} * on(foo) group_left() down{foo="bar"})`,
 	`up{foo="bar"} + (left * on(baz) group_left() down)`:                   `up{foo="bar"} + (left{foo="bar"} * on(baz) group_left() down)`,
 	`up{foo="bar"} + (down * on(baz) group_right() left)`:                  `up{foo="bar"} + (down * on(baz) group_right() left{foo="bar"})`,
@@ -181,10 +185,10 @@ var testCasesPropagateMatchersWithData = map[string]string{
 	`(up{foo="bar"} and down) + left`:    `(up{foo="bar"} and down{foo="bar"}) + left{foo="bar"}`,
 	`up{foo="bar"} + (left unless down)`: `up{foo="bar"} + (left{foo="bar"} unless down{foo="bar"})`,
 	// Matchers from one side of a binary expression should only propagate outwards if they also hold for its result, including when the other side has no vector selectors.
-	`up{foo="bar"} + ignoring(foo) (sort(left) * on() group_left() threshold{baz!~"fob.*"})`: `up{foo="bar"} + ignoring(foo) (sort(left) * on() group_left() threshold{baz!~"fob.*"})`,
-	`up + (sort(left) unless down{foo="bar"})`:                                               `up + (sort(left) unless down{foo="bar"})`,
-	`(sort(up) * on(foo) group_left() down{foo="bar"}) + left`:                               `(sort(up) * on(foo) group_left() down{foo="bar"}) + left{foo="bar"}`,
-	`(up{foo="bar"} * on(baz) group_left() sort(down)) + left`:                               `(up{foo="bar"} * on(baz) group_left() sort(down)) + left{foo="bar"}`,
+	`up{foo="bar"} + ignoring(foo) (info(left) * on() group_left() threshold{baz!~"fob.*"})`: `up{foo="bar"} + ignoring(foo) (info(left) * on() group_left() threshold{baz!~"fob.*"})`,
+	`up + (info(left) unless down{foo="bar"})`:                                               `up + (info(left) unless down{foo="bar"})`,
+	`(info(up) * on(foo) group_left() down{foo="bar"}) + left`:                               `(info(up) * on(foo) group_left() down{foo="bar"}) + left{foo="bar"}`,
+	`(up{foo="bar"} * on(baz) group_left() info(down)) + left`:                               `(up{foo="bar"} * on(baz) group_left() info(down)) + left{foo="bar"}`,
 	// Matchers from the side of a binary expression whose labels are kept in its result also propagate outwards.
 	`(up{foo="bar"} * on(baz) group_left() down) + left`:    `(up{foo="bar"} * on(baz) group_left() down) + left{foo="bar"}`,
 	`left + (down * on(baz) group_right() up{foo="bar"})`:   `left{foo="bar"} + (down * on(baz) group_right() up{foo="bar"})`,
@@ -225,7 +229,7 @@ var testCasesPropagateMatchersWithFillData = map[string]string{
 	`up{foo="bar"} + fill(0) down`: `up{foo="bar"} + fill(0) down`,
 	`up + fill(0) down{foo="bar"}`: `up + fill(0) down{foo="bar"}`,
 	// fill_right uses the fill value in place of the missing RHS for LHS series without a match, so RHS matchers do not hold for the result and must not propagate outwards.
-	`up + (sort(left) + fill_right(0) down{foo="bar"})`: `up + (sort(left) + fill_right(0) down{foo="bar"})`,
+	`up + (info(left) + fill_right(0) down{foo="bar"})`: `up + (info(left) + fill_right(0) down{foo="bar"})`,
 	// fill_right keeps the LHS labels of every result series, so LHS matchers still propagate outwards.
 	`(up{foo="bar"} + fill_right(0) down) + left`: `(up{foo="bar"} + fill_right(0) down) + left{foo="bar"}`,
 	// Series that exist on only one side: up{foo="bar4"} has no match, so fill_right uses the fill value for it, and

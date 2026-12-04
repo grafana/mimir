@@ -39,6 +39,11 @@ var testCasesReorderHistogramAggregation = map[string]string{
 	`3 + (((histogram_sum(sum(foo)))))`:               `3 + (((sum(histogram_sum(foo)))))`,
 	`vector(3) + (((histogram_sum(sum(foo)))))`:       `vector(3) + (((sum(histogram_sum(foo)))))`,
 	`histogram_sum(sum(foo @ 1234 * bar))`:            `sum(histogram_sum(foo @ 1234 * bar))`,
+	// Sorting functions don't change labels, so the histogram function can move below the aggregation and above them.
+	`histogram_sum(sum(sort(foo)))`:                              `sum(histogram_sum(sort(foo)))`,
+	`histogram_count(avg(sort_desc(foo)))`:                       `avg(histogram_count(sort_desc(foo)))`,
+	`histogram_sum(sum(sort_by_label(foo, "job")))`:              `sum(histogram_sum(sort_by_label(foo, "job")))`,
+	`histogram_count(avg(sort_by_label_desc(foo + bar, "job")))`: `avg(histogram_count(sort_by_label_desc(foo + bar, "job")))`,
 
 	// Unsupported aggregations
 	`histogram_sum(max(foo))`:     `histogram_sum(max(foo))`,
@@ -54,6 +59,7 @@ var testCasesReorderHistogramAggregation = map[string]string{
 	`histogram_sum(sum by (__name__) (foo))`:            `histogram_sum(sum by (__name__) (foo))`,
 	`histogram_sum(sum({__name__=~"foo.*"}))`:           `histogram_sum(sum({__name__=~"foo.*"}))`,
 	`histogram_sum(sum(rate({__name__=~"foo.*"}[2m])))`: `histogram_sum(sum(rate({__name__=~"foo.*"}[2m])))`,
+	`histogram_sum(sum(sort({__name__=~"foo.*"})))`:     `histogram_sum(sum(sort({__name__=~"foo.*"})))`,
 }
 
 func TestReorderHistogramAggregation(t *testing.T) {
