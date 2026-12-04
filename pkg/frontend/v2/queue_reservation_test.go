@@ -648,7 +648,7 @@ func TestQueueReservation_TooManyRequestsOnEverySchedulerFails(t *testing.T) {
 
 	ctx, scope := newReservationTestContext(t, 1)
 	defer scope.Close(false)
-	requireStreamError(t, apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests"), doGroupRequests(t, f, ctx, 2))
+	requireStreamError(t, apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfter(0), doGroupRequests(t, f, ctx, 2))
 	// The failed reservation fails each sub-request of the evaluation.
 	verifyEnqueueRequestsMetric(t, reg, map[string]int{"too_many_requests": 2})
 
@@ -679,7 +679,7 @@ func TestQueueReservation_OneGroupTooManyRequestsDoesNotRetryOnAnotherScheduler(
 
 	ctx, scope := newReservationTestContext(t, 1)
 	defer scope.Close(false)
-	requireStreamError(t, apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests"), doGroupRequests(t, f, ctx, 1))
+	requireStreamError(t, apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfter(0), doGroupRequests(t, f, ctx, 1))
 
 	require.Equal(t, 1, totalMessages(schedulerpb.ENQUEUE, first, second), "the plain path must not retry a rejected ENQUEUE")
 	require.Zero(t, totalMessages(schedulerpb.RESERVE, first, second))
@@ -704,7 +704,7 @@ func TestQueueReservation_TooManyRequestsWinsOverLaterFailures(t *testing.T) {
 
 	ctx, scope := newReservationTestContext(t, 1)
 	defer scope.Close(false)
-	requireStreamError(t, apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests"), forceReservedSubRequest(t, f, ctx))
+	requireStreamError(t, apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfter(0), forceReservedSubRequest(t, f, ctx))
 	verifyEnqueueRequestsMetric(t, reg, map[string]int{"too_many_requests": 1})
 
 	require.Len(t, first.messages(schedulerpb.RESERVE), 1)
@@ -771,7 +771,7 @@ func TestQueueReservation_ErrorAfterTooManyRequestsFailsWhenNoOtherSchedulerRema
 
 	ctx, scope := newReservationTestContext(t, 1)
 	defer scope.Close(false)
-	requireStreamError(t, apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests"), forceReservedSubRequest(t, f, ctx))
+	requireStreamError(t, apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfter(0), forceReservedSubRequest(t, f, ctx))
 	verifyEnqueueRequestsMetric(t, reg, map[string]int{"too_many_requests": 1})
 
 	for i, s := range []*reservationTestScheduler{first, second} {
@@ -938,7 +938,7 @@ func TestQueueReservation_TooManyRequestsFailsWhenTheOtherSchedulersHaveNoStream
 	r.run(t.Context())
 
 	require.False(t, r.plainPath)
-	require.Equal(t, apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests"), r.err)
+	require.Equal(t, apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfter(0), r.err)
 	require.Equal(t, "too_many_requests", r.errOutcome)
 	require.Equal(t, 1.0, testutil.ToFloat64(f.queueReservations.WithLabelValues(reservationOutcomeTooManyRequests)))
 	require.Zero(t, testutil.ToFloat64(f.queueReservationRetries), "no retry went out")
