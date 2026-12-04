@@ -24,7 +24,14 @@ func main() {
 	fmt.Println(integration.VaultImage)
 
 	// images from previous releases
+	previous := map[string]struct{}{}
 	for image := range integration.DefaultPreviousVersionImages {
+		previous[image] = struct{}{}
+	}
+	for image := range integration.DefaultDowngradeVersionImages {
+		previous[image] = struct{}{}
+	}
+	for image := range previous {
 		fmt.Println(image)
 	}
 }
