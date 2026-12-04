@@ -104,7 +104,7 @@ func (a *API) Start(w http.ResponseWriter, r *http.Request) {
 		writeInternalError(w, logger, "failed to generate a backfill ID", err)
 		return
 	}
-	if err := CreatePhaseMarker(ctx, bkt, jobID, PhaseBackfill, PhaseMarker{}); err != nil {
+	if err := CreatePhaseMarker(ctx, bkt, jobID, PhaseUpload, PhaseMarker{}); err != nil {
 		writeInternalError(w, logger, "failed to start backfill", err)
 		return
 	}
@@ -219,7 +219,7 @@ func (a *API) serveBlockRequest(w http.ResponseWriter, r *http.Request, handle f
 	if !ok {
 		return
 	}
-	if b.phases.Current() != PhaseBackfill {
+	if b.phases.Current() != PhaseUpload {
 		http.Error(w, errNoLongerAcceptingBlocks.Error(), http.StatusGone)
 		return
 	}
@@ -254,7 +254,7 @@ func (a *API) watchBlockRequest(ctx context.Context, cancel context.CancelCauseF
 		checkCtx, cancelCheck := context.WithTimeout(ctx, BlockRequestCheckInterval)
 		phases, err := ListPhases(checkCtx, b.bkt, b.id)
 		cancelCheck()
-		if err == nil && phases.Current() != PhaseBackfill {
+		if err == nil && phases.Current() != PhaseUpload {
 			err = errNoLongerAcceptingBlocks
 		}
 		if err != nil {

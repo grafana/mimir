@@ -540,7 +540,7 @@ func TestConfig_Validate_BackfillLanePolicy(t *testing.T) {
 
 func uploadBackfillMarker(t *testing.T, bkt objstore.Bucket, tenant string) {
 	t.Helper()
-	marker := path.Join(backfill.BucketPrefix, tenant, backfill.PhaseMarkerPath(uuid.Must(uuid.NewV7()), backfill.PhaseBackfill))
+	marker := path.Join(backfill.BucketPrefix, tenant, backfill.PhaseMarkerPath(uuid.Must(uuid.NewV7()), backfill.PhaseUpload))
 	require.NoError(t, bkt.Upload(t.Context(), marker, strings.NewReader("{}")))
 }
 

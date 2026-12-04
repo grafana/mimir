@@ -21,11 +21,11 @@ func TestPhases(t *testing.T) {
 		expectActive  bool
 	}{
 		"none":                          {},
-		"uploading":                     {phases: []string{PhaseBackfill}, expectCurrent: PhaseBackfill, expectActive: true},
-		"copying":                       {phases: []string{PhaseBackfill, PhaseValidate, PhaseCompact, PhaseCopy}, expectCurrent: PhaseCopy, expectActive: true},
-		"canceled while copying":        {phases: []string{PhaseBackfill, PhaseValidate, PhaseCompact, PhaseCopy, PhaseCanceled}, expectCurrent: PhaseCanceled, expectEnded: true},
-		"failed and canceled":           {phases: []string{PhaseBackfill, PhaseValidate, PhaseCanceled, PhaseFailed}, expectCurrent: PhaseFailed, expectEnded: true},
-		"succeeded, failed, canceled":   {phases: []string{PhaseBackfill, PhaseCanceled, PhaseFailed, PhaseSucceeded}, expectCurrent: PhaseSucceeded, expectEnded: true},
+		"uploading":                     {phases: []string{PhaseUpload}, expectCurrent: PhaseUpload, expectActive: true},
+		"copying":                       {phases: []string{PhaseUpload, PhaseValidate, PhaseCompact, PhaseCopy}, expectCurrent: PhaseCopy, expectActive: true},
+		"canceled while copying":        {phases: []string{PhaseUpload, PhaseValidate, PhaseCompact, PhaseCopy, PhaseCanceled}, expectCurrent: PhaseCanceled, expectEnded: true},
+		"failed and canceled":           {phases: []string{PhaseUpload, PhaseValidate, PhaseCanceled, PhaseFailed}, expectCurrent: PhaseFailed, expectEnded: true},
+		"succeeded, failed, canceled":   {phases: []string{PhaseUpload, PhaseCanceled, PhaseFailed, PhaseSucceeded}, expectCurrent: PhaseSucceeded, expectEnded: true},
 		"end marker without backfill":   {phases: []string{PhaseCanceled}, expectCurrent: PhaseCanceled, expectEnded: true},
 		"validate without backfill":     {phases: []string{PhaseValidate}, expectCurrent: PhaseValidate},
 		"unknown marker is not counted": {phases: []string{"other"}},
@@ -56,7 +56,7 @@ func TestListBackfills(t *testing.T) {
 		"{" + newer.String() + "}",
 		"not-a-uuid",
 	} {
-		require.NoError(t, bkt.Upload(t.Context(), path.Join(dir, phasesPathPrefix, PhaseBackfill), strings.NewReader("")))
+		require.NoError(t, bkt.Upload(t.Context(), path.Join(dir, phasesPathPrefix, PhaseUpload), strings.NewReader("")))
 	}
 	require.NoError(t, bkt.Upload(t.Context(), older.String()+"-file", strings.NewReader("")))
 

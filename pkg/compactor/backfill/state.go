@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	PhaseBackfill  = "backfill"
+	PhaseUpload    = "upload"
 	PhaseValidate  = "validate"
 	PhaseCompact   = "compact"
 	PhaseCopy      = "copy"
@@ -39,7 +39,7 @@ type PhaseMarker struct {
 type Phases map[string]struct{}
 
 func (p Phases) Current() string {
-	for _, phase := range []string{PhaseSucceeded, PhaseFailed, PhaseCanceled, PhaseCopy, PhaseCompact, PhaseValidate, PhaseBackfill} {
+	for _, phase := range []string{PhaseSucceeded, PhaseFailed, PhaseCanceled, PhaseCopy, PhaseCompact, PhaseValidate, PhaseUpload} {
 		if _, ok := p[phase]; ok {
 			return phase
 		}
@@ -56,7 +56,7 @@ func (p Phases) Ended() bool {
 }
 
 func (p Phases) Started() bool {
-	_, ok := p[PhaseBackfill]
+	_, ok := p[PhaseUpload]
 	return ok
 }
 

@@ -11,7 +11,7 @@
 __mimir_cluster/backfill/<tenant>/
 └── <backfillID>/                         UUIDv7
     ├── phases/
-    │   ├── backfill    {}                Start, before any data
+    │   ├── upload      {}                Start, before any data
     │   ├── validate    {at}              Finish. at is the finish time.
     │   ├── compact     {}                planner
     │   ├── copy        {}                planner, after the scheduler accepts the plan
@@ -29,7 +29,7 @@ __mimir_cluster/backfill/<tenant>/
 ## Rules
 
 - **One backfill at a time.**
-  - A backfill is active from `backfill` until it has an end marker.
+  - A backfill is active from `upload` until it has an end marker.
   - Start returns 409 with the active ID if one exists.
   - If two concurrent Starts both get through, the planner keeps the oldest. It writes `canceled {superseded}` on the others.
 - **Resume.** A client that lost its Start response retries. It gets 409 with its ID, and continues with it. `GET /backfill` also returns the active ID.
@@ -39,7 +39,7 @@ __mimir_cluster/backfill/<tenant>/
   - The phase is the current marker, by precedence. A backfill has ended if `canceled`, `failed` or `succeeded` exists.
   - Status reports `succeeded` > `failed` > `canceled`.
 - **Uploads freeze at Finish.**
-  - The API accepts a block request only while the backfill has `backfill` and nothing after it.
+  - The API accepts a block request only while the backfill has `upload` and nothing after it.
   - During the request, the API checks the markers again every `H` (a constant). Each check has a timeout of `H`.
   - The API cancels the request if `validate` or an end marker appears, or if the check fails.
   - Validation starts after `validate.at + G`. `G` is the wait before validation. `G ≥ 2H + clock skew margin`, because a check can take up to `H`.
@@ -57,7 +57,7 @@ __mimir_cluster/backfill/<tenant>/
 - **Copy.**
   - Compact and copy only blocks whose sources all have `-validated`.
   - Files first, then `meta.json`, then `-copied`.
-  - Just before it writes `meta.json`, copy checks that `backfill` exists and that there is no end marker.
+  - Just before it writes `meta.json`, copy checks that `upload` exists and that there is no end marker.
   - If the destination `meta.json` already exists, the job only writes `-copied`.
 - **Ending.**
   - Cancel works in any phase until the backfill fails or succeeds.
@@ -67,15 +67,15 @@ __mimir_cluster/backfill/<tenant>/
   - An ended backfill becomes inactive at its end marker.
   - A backfill that is still uploading becomes inactive at its last block request.
   - GC lists the backfills first, then reads their markers.
-  - GC deletes `data/` first, then the phase markers including `backfill`, with the end marker last. Deleting the end marker before `backfill` would make the backfill active again.
-  - A directory with no `backfill` and no end marker contains only late writes. It is deleted at once.
+  - GC deletes `data/` first, then the phase markers including `upload`, with the end marker last. Deleting the end marker before `upload` would make the backfill active again.
+  - A directory with no `upload` and no end marker contains only late writes. It is deleted at once.
 
 ## Status codes
 
 | Code | When                                                                                                                |
 | ---- | ------------------------------------------------------------------------------------------------------------------- |
 | 400  | Invalid backfill ID or tenant.                                                                                      |
-| 404  | Unknown backfill (no `backfill` marker). No active backfill for `GET /backfill`.                                    |
+| 404  | Unknown backfill (no `upload` marker). No active backfill for `GET /backfill`.                                      |
 | 409  | Start while a backfill is active. The body has its ID.                                                              |
 | 409  | Finish after the backfill ended. Cancel after it failed or succeeded. Cancel returns 200 if it is already canceled. |
 | 409  | A block request for a block that already exists.                                                                    |
