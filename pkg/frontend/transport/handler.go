@@ -284,6 +284,7 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.inflightRequests++
+	inflightRequestsBefore := f.inflightRequests
 	f.mtx.Unlock()
 
 	// Arm the cleanup before tracking below, not after. Anything that panics between the
@@ -369,7 +370,7 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		statusCode := writeError(w, err)
-		f.reportQueryStats(r, params, startTime, queryResponseTime, 0, queryDetails, statusCode, err, memoryBefore)
+		f.reportQueryStats(r, params, startTime, queryResponseTime, 0, queryDetails, statusCode, err, memoryBefore, inflightRequestsBefore)
 		return
 	}
 
@@ -407,7 +408,7 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.reportSlowQuery(r, params, queryResponseTime, queryDetails)
 	}
 	if f.cfg.QueryStatsEnabled {
-		f.reportQueryStats(r, params, startTime, queryResponseTime, queryResponseSize, queryDetails, resp.StatusCode, err, memoryBefore)
+		f.reportQueryStats(r, params, startTime, queryResponseTime, queryResponseSize, queryDetails, resp.StatusCode, err, memoryBefore, inflightRequestsBefore)
 	}
 
 	if err != nil {
@@ -449,11 +450,17 @@ func (f *Handler) reportQueryStats(
 	queryResponseStatusCode int,
 	queryErr error,
 	memoryBefore processMemorySnapshot,
+	inflightRequestsBefore int,
 ) {
 	// Sample before assembling the log line. Response writing has finished or failed,
 	// but deferred response cleanup has not run yet.
 	var memoryAfter processMemorySnapshot
+	var inflightRequestsAfter int
 	if f.readMemorySnapshot != nil {
+		f.mtx.Lock()
+		inflightRequestsAfter = f.inflightRequests
+		f.mtx.Unlock()
+
 		memoryAfter = f.readMemorySnapshot()
 		f.processHeapBytes.WithLabelValues("after").Observe(float64(memoryAfter.heapBytes))
 		f.processRuntimeBytes.WithLabelValues("after").Observe(float64(memoryAfter.runtimeBytes))
@@ -512,6 +519,9 @@ func (f *Handler) reportQueryStats(
 			"process_go_heap_bytes_after", memoryAfter.heapBytes,
 			"process_go_runtime_bytes_before", memoryBefore.runtimeBytes,
 			"process_go_runtime_bytes_after", memoryAfter.runtimeBytes,
+			// The current request is included until deferred cleanup removes it.
+			"inflight_requests_before", inflightRequestsBefore,
+			"inflight_requests_after", inflightRequestsAfter,
 		)
 	}
 

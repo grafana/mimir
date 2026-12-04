@@ -111,6 +111,19 @@ func TestQueryFrontendMemoryTracking(t *testing.T) {
 			}, 5*time.Second, 100*time.Millisecond)
 
 			for _, phase := range []string{"before", "after"} {
+				for _, fields := range stats {
+					field := "inflight_requests_" + phase
+					if tc.enabled {
+						count, ok := fields[field].(float64)
+						require.True(t, ok)
+						// A previous request may still be completing its deferred cleanup.
+						require.GreaterOrEqual(t, count, float64(1))
+						require.LessOrEqual(t, count, float64(len(stats)))
+					} else {
+						require.NotContains(t, fields, field)
+					}
+				}
+
 				for _, memory := range []string{"heap", "runtime"} {
 					field := "process_go_" + memory + "_bytes_" + phase
 					metric := "cortex_query_frontend_process_go_" + memory + "_bytes"

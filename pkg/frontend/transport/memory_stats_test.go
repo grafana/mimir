@@ -4,12 +4,15 @@ package transport
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/flagext"
@@ -99,6 +102,8 @@ func TestHandler_MemoryTracking(t *testing.T) {
 			require.Equal(t, uint64(789), fields["process_go_heap_bytes_after"])
 			require.Equal(t, uint64(456), fields["process_go_runtime_bytes_before"])
 			require.Equal(t, uint64(1024), fields["process_go_runtime_bytes_after"])
+			require.Equal(t, 1, fields["inflight_requests_before"])
+			require.Equal(t, 1, fields["inflight_requests_after"])
 
 			for _, tc := range []struct {
 				histogram prometheus.Observer
@@ -155,6 +160,8 @@ func TestHandler_MemoryTrackingDisabledByDefault(t *testing.T) {
 
 	req := httptest.NewRequestWithContext(user.InjectOrgID(t.Context(), "test-tenant"), http.MethodGet, "/api/v1/query?query=vector(1)", nil)
 	h.ServeHTTP(httptest.NewRecorder(), req)
+	require.NotContains(t, logger.logMessages[0], "inflight_requests_before")
+	require.NotContains(t, logger.logMessages[0], "inflight_requests_after")
 	for key := range logger.logMessages[0] {
 		require.NotContains(t, key, "process_go_")
 	}
@@ -203,6 +210,10 @@ func TestHandler_MemoryTrackingConcurrentQueries(t *testing.T) {
 	// Exercise the real runtime sampler concurrently. Every completed request gets both snapshots.
 	require.Len(t, logger.logMessages, requests)
 	for _, fields := range logger.logMessages {
+		require.Positive(t, fields["inflight_requests_before"].(int))
+		require.LessOrEqual(t, fields["inflight_requests_before"].(int), requests)
+		require.Positive(t, fields["inflight_requests_after"].(int))
+		require.LessOrEqual(t, fields["inflight_requests_after"].(int), requests)
 		for _, phase := range []string{"before", "after"} {
 			heap := fields["process_go_heap_bytes_"+phase].(uint64)
 			runtime := fields["process_go_runtime_bytes_"+phase].(uint64)
@@ -223,6 +234,72 @@ func TestHandler_MemoryTrackingConcurrentQueries(t *testing.T) {
 			require.Equal(t, "phase", metric.Label[0].GetName())
 			require.Equal(t, uint64(requests), metric.GetHistogram().GetSampleCount())
 		}
+	}
+}
+
+func TestHandler_MemoryTrackingInflightRequests(t *testing.T) {
+	// Requests from different tenants contribute to the same frontend-wide count.
+	const requests = 3
+	started := make(chan struct{}, requests)
+	var release [requests]chan struct{}
+	var done [requests]chan struct{}
+	for i := range requests {
+		release[i] = make(chan struct{})
+		done[i] = make(chan struct{})
+	}
+
+	logger := &testLogger{}
+	rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		id, err := strconv.Atoi(r.URL.Query().Get("id"))
+		if err != nil {
+			return nil, err
+		}
+
+		started <- struct{}{}
+
+		select {
+		case <-release[id]:
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+	})
+
+	h := NewHandler(HandlerConfig{QueryStatsEnabled: true, QueryStatsMemoryTrackingEnabled: true}, rt, log.NewSyncLogger(logger), prometheus.NewPedanticRegistry())
+	defer h.Stop()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// Admit one request at a time so their before counts are deterministic.
+	for i := range requests {
+		go func() {
+			defer close(done[i])
+			req := httptest.NewRequestWithContext(user.InjectOrgID(ctx, fmt.Sprintf("tenant-%d", i)), http.MethodGet, fmt.Sprintf("/api/v1/query?query=vector(1)&id=%d", i), nil)
+			h.ServeHTTP(httptest.NewRecorder(), req)
+		}()
+
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+
+	// Wait for each handler's cleanup before releasing the next request.
+	for i := range requests {
+		close(release[i])
+		select {
+		case <-done[i]:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+
+	require.Len(t, logger.logMessages, requests)
+	for i, fields := range logger.logMessages {
+		require.Equal(t, strconv.Itoa(i), fmt.Sprint(fields["param_id"]))
+		require.Equal(t, i+1, fields["inflight_requests_before"])
+		require.Equal(t, requests-i, fields["inflight_requests_after"])
 	}
 }
 
