@@ -1042,3 +1042,33 @@ func BenchmarkEngineSelectNamelessRegexBurst(b *testing.B) {
 	}
 	b.ReportMetric(float64(regexEvaluations.Load()-before)/float64(b.N), "regex-evals/op")
 }
+
+// The float fast path hashes the labels of a request's deferred entries only for the names that pass the filter of
+// their names: a name added always passes, and a filter reused for the next request has none of the last one's.
+func TestNameFilterHasTheNamesAdded(t *testing.T) {
+	var filter nameFilter
+	require.True(t, filter.empty())
+	added := make([]string, 200)
+	for n := range added {
+		added[n] = fmt.Sprintf("histogram_metric_%d", n)
+		filter.add(added[n])
+	}
+	require.False(t, filter.empty())
+	for _, name := range added {
+		require.True(t, filter.mayHave(name), name)
+	}
+	passed := 0
+	for n := range 10_000 {
+		if filter.mayHave(fmt.Sprintf("float_metric_%d", n)) {
+			passed++
+		}
+	}
+	require.Less(t, passed, 10, "names never added that pass")
+
+	filter.reset()
+	require.True(t, filter.empty())
+	require.Equal(t, make([]uint64, nameFilterBits/64), filter.bits)
+	filter.add("other")
+	require.True(t, filter.mayHave("other"))
+	require.False(t, filter.mayHave(added[0]))
+}
