@@ -43,8 +43,8 @@ __mimir_cluster/backfill/<tenant>/
   - During the request, the API checks the markers again every `H` (a constant). Each check has a timeout of `H`.
   - The API cancels the request if `validate` or an end marker appears, or if the check fails.
   - Validation starts after `validate.at + G`. `G` is the wait before validation. `G ≥ 2H + clock skew margin`, because a check can take up to `H`.
-  - A block request that comes after Finish or Cancel gets 422 "no longer accepting blocks". The client decides whether to cancel or continue without that block.
-  - A 422 or an error on a canceled request does not prove that the block was rejected. A PUT can still commit, so the block may be validated and copied.
+  - A block request that comes after Finish or Cancel gets 410 "no longer accepting blocks", also when Finish or Cancel stops it in flight. A retry cannot succeed. The client decides whether to cancel or continue without that block.
+  - A 410 or an error on a canceled request does not prove that the block was rejected. A PUT can still commit, so the block may be validated and copied.
   - Finish does not write `validate` again if it exists, so that retries do not move its time.
 - **Validate.**
   - A block fails validation if its ULID exists or is marked in the tenant's storage.
@@ -78,8 +78,10 @@ __mimir_cluster/backfill/<tenant>/
 | 404  | Unknown backfill (no `backfill` marker). No active backfill for `GET /backfill`.                                    |
 | 409  | Start while a backfill is active. The body has its ID.                                                              |
 | 409  | Finish after the backfill ended. Cancel after it failed or succeeded. Cancel returns 200 if it is already canceled. |
-| 422  | A block request after Finish or Cancel.                                                                             |
-| 500  | A block request that is canceled while it runs.                                                                     |
+| 409  | A block request for a block that already exists.                                                                    |
+| 410  | A block request after Finish or Cancel, or one that Finish or Cancel stops in flight.                               |
+| 422  | A block request for an invalid block: older than retention, longer than 24h, or across a 24h boundary.              |
+| 500  | A block request that is canceled because a check failed or timed out. A retry can succeed.                          |
 
 ## What the X days protect against
 

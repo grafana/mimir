@@ -220,7 +220,7 @@ func (a *API) serveBlockRequest(w http.ResponseWriter, r *http.Request, handle f
 		return
 	}
 	if b.phases.Current() != PhaseBackfill {
-		http.Error(w, errNoLongerAcceptingBlocks.Error(), http.StatusUnprocessableEntity)
+		http.Error(w, errNoLongerAcceptingBlocks.Error(), http.StatusGone)
 		return
 	}
 
@@ -237,7 +237,7 @@ func (a *API) serveBlockRequest(w http.ResponseWriter, r *http.Request, handle f
 
 	r = r.WithContext(ctx)
 	r.Body = cancelableBody{ReadCloser: r.Body, ctx: ctx}
-	handle(w, r, bucket.NewPrefixedBucketClient(b.bkt, DataPrefix(b.id)), b.logger)
+	handle(&blockResponseWriter{ResponseWriter: w, ctx: ctx}, r, bucket.NewPrefixedBucketClient(b.bkt, DataPrefix(b.id)), b.logger)
 }
 
 func (a *API) watchBlockRequest(ctx context.Context, cancel context.CancelCauseFunc, b backfillState) {
@@ -308,6 +308,28 @@ func (a *API) tenantBucket(ctx context.Context) (objstore.Bucket, error) {
 		return nil, err
 	}
 	return bucket.NewUserBucketClient(tenantID, a.bucketClient, a.limits), nil
+}
+
+type blockResponseWriter struct {
+	http.ResponseWriter
+	ctx      context.Context
+	rejected bool
+}
+
+func (w *blockResponseWriter) WriteHeader(code int) {
+	if code >= http.StatusBadRequest && errors.Is(context.Cause(w.ctx), errNoLongerAcceptingBlocks) {
+		w.rejected = true
+		http.Error(w.ResponseWriter, errNoLongerAcceptingBlocks.Error(), http.StatusGone)
+		return
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *blockResponseWriter) Write(b []byte) (int, error) {
+	if w.rejected {
+		return len(b), nil
+	}
+	return w.ResponseWriter.Write(b)
 }
 
 type cancelableBody struct {

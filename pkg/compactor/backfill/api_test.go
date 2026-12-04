@@ -234,7 +234,7 @@ func TestAPI_BlockUpload_RequiresUploadingBackfill(t *testing.T) {
 		},
 		"finished": {
 			markers:      map[string]PhaseMarker{PhaseBackfill: {}, PhaseValidate: {}},
-			expectStatus: http.StatusUnprocessableEntity,
+			expectStatus: http.StatusGone,
 		},
 	}
 
@@ -363,6 +363,20 @@ func TestCancelableBody(t *testing.T) {
 			assert.Equal(t, tc.expectData, string(read))
 		})
 	}
+}
+
+func TestBlockResponseWriter(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(errNoLongerAcceptingBlocks)
+
+	rejected := httptest.NewRecorder()
+	http.Error(&blockResponseWriter{ResponseWriter: rejected, ctx: ctx}, "upload failed", http.StatusInternalServerError)
+	assert.Equal(t, http.StatusGone, rejected.Code)
+	assert.Equal(t, errNoLongerAcceptingBlocks.Error()+"\n", rejected.Body.String())
+
+	stored := httptest.NewRecorder()
+	(&blockResponseWriter{ResponseWriter: stored, ctx: ctx}).WriteHeader(http.StatusOK)
+	assert.Equal(t, http.StatusOK, stored.Code)
 }
 
 type readerFunc func([]byte) (int, error)
