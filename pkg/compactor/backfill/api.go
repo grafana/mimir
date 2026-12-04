@@ -78,6 +78,7 @@ func NewAPI(limits Limits, bucketClient objstore.Bucket, logger log.Logger, regi
 	}
 }
 
+// Start starts a backfill, or returns 409 with the ID of the active one.
 func (a *API) Start(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	logger := log.With(util_log.WithContext(ctx, a.logger), "operation", "start backfill")
@@ -113,6 +114,7 @@ func (a *API) Start(w http.ResponseWriter, r *http.Request) {
 	util.WriteJSONResponse(w, startResult{JobID: jobID.String()})
 }
 
+// Active returns the ID of the active backfill.
 func (a *API) Active(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	bkt, err := a.tenantBucket(ctx)
@@ -134,6 +136,7 @@ func (a *API) Active(w http.ResponseWriter, r *http.Request) {
 	util.WriteJSONResponse(w, startResult{JobID: jobID.String()})
 }
 
+// Finish ends the uploads and returns. Validation starts later, in the background.
 func (a *API) Finish(w http.ResponseWriter, r *http.Request) {
 	b, ok := a.loadBackfill(w, r)
 	if !ok {
@@ -155,6 +158,7 @@ func (a *API) Finish(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// Cancel marks an active backfill as canceled and returns. Pending work stops asynchronously.
 func (a *API) Cancel(w http.ResponseWriter, r *http.Request) {
 	b, ok := a.loadBackfill(w, r)
 	if !ok {
@@ -181,6 +185,7 @@ func (a *API) Reset(w http.ResponseWriter, r *http.Request) {
 	a.logOperation(w, r, "reset backfill", "backfill reset")
 }
 
+// Status returns the current phase of a backfill.
 func (a *API) Status(w http.ResponseWriter, r *http.Request) {
 	b, ok := a.loadBackfill(w, r)
 	if !ok {
@@ -200,10 +205,12 @@ func (a *API) Status(w http.ResponseWriter, r *http.Request) {
 	util.WriteJSONResponse(w, statusResult{Phase: phase, PhaseMarker: m})
 }
 
+// StartBlockUpload is accepted only in the upload phase.
 func (a *API) StartBlockUpload(w http.ResponseWriter, r *http.Request) {
 	a.serveBlockRequest(w, r, a.upload.StartBlockUpload)
 }
 
+// UploadBlockFile is accepted only in the upload phase. Finish or Cancel stops it in flight.
 func (a *API) UploadBlockFile(w http.ResponseWriter, r *http.Request) {
 	a.serveBlockRequest(w, r, a.upload.UploadBlockFile)
 }
