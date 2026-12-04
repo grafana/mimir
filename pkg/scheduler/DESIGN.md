@@ -878,6 +878,20 @@ A query-scheduler with the entry and no strong read consistency requests lets wo
 If the query-frontend flag is already on for the query-frontends, do step 1 first.
 Then enable `-query-scheduler.preferred-query-component-enabled` and `-query-frontend.strong-read-consistency-queue-enabled` together on every query-scheduler.
 
+To roll back, disable the flags in the reverse order:
+
+1. `-query-frontend.strong-read-consistency-queue-enabled` on every query-frontend.
+   The query-frontends then send strong read consistency requests to the queue of their query component.
+   The requests in the `strong-read-consistency` queue stay there until workers dequeue them.
+1. `-query-frontend.strong-read-consistency-queue-enabled` on every query-scheduler.
+   If this step comes before step 1, the query-scheduler files strong read consistency requests under `unknown`.
+1. Optional: `-querier.strong-read-consistency-queue-enabled` on every querier.
+   If this step comes before step 2, a querier with 4 connections has no worker that prefers `unknown`.
+
+To roll back preferred query components, disable `-query-scheduler.preferred-query-component-enabled` on every query-scheduler.
+The query-scheduler then uses the queue priority algorithm.
+That algorithm needs 5 connections from each querier when the `strong-read-consistency` node can exist.
+
 #### Simulation
 
 The simulation runs the real `Queue` code with fake time (`testing/synctest`).
