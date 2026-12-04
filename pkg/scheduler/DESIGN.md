@@ -761,7 +761,7 @@ The preferred node algorithm keeps a node when a dequeue empties it, so the walk
 A kept empty node adds one node check to each walk that reaches it: the tree enters the node and returns at its `IsEmpty()` check.
 That check is not measured.
 `Node.IsEmpty()` checks only the node itself.
-So the tree reports empty when every node of the first layer is empty.
+So `MultiAlgorithmTreeQueue.IsEmpty()` checks each node of the first layer.
 The tenant algorithm deletes a tenant node when a dequeue empties it.
 So a node of the first layer is empty exactly when it has no tenant node.
 The dispatch loop in `pkg/queue/queue.go` runs while the tree is not empty.
@@ -884,7 +884,7 @@ To roll back, disable the flags in the reverse order:
 
 To roll back preferred query components, disable `-query-scheduler.preferred-query-component-enabled` on every query-scheduler.
 The query-scheduler then uses the queue priority algorithm.
-That algorithm needs 5 connections from each querier when the `strong-read-consistency` node can exist.
+That algorithm needs 5 connections from each querier while `-query-frontend.strong-read-consistency-queue-enabled` is on.
 
 #### Simulation
 

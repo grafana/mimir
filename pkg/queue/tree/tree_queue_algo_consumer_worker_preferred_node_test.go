@@ -23,7 +23,7 @@ func newConsumerWorkerPreferredNodeAlgoForTest() QueuingAlgorithm {
 // An ingester request completes fast.
 // While the store-gateways are slow, a store-gateway request keeps its consumer-worker for many seconds.
 // A consumer-worker that prefers the ingester node must keep dequeuing from it while ingester requests wait.
-// Its preferred node must not change when the tree deletes the empty ingester node and creates it again.
+// Its preferred node must not change when the ingester node empties and gets a new request.
 func TestConsumerWorkerPreferredNodeAlgo_IngesterWorkerStaysOnIngesterNode(t *testing.T) {
 	tree, err := NewTree(newConsumerWorkerPreferredNodeAlgoForTest())
 	require.NoError(t, err)
@@ -38,8 +38,8 @@ func TestConsumerWorkerPreferredNodeAlgo_IngesterWorkerStaysOnIngesterNode(t *te
 	require.Equal(t, QueuePath{ingesterNode}, path)
 	require.Equal(t, "ing-1", obj)
 
-	// The tree deleted the empty ingester node.
-	// The next ingester request creates it again.
+	// The tree keeps the empty ingester node.
+	// The next ingester request goes into it.
 	require.NoError(t, tree.EnqueueBackByPath(QueuePath{ingesterNode}, "ing-2"))
 
 	path, obj = tree.Dequeue(&DequeueArgs{WorkerID: 0})

@@ -12,11 +12,13 @@ import (
 // ConsumerWorkerPreferredNodeAlgo implements QueuingAlgorithm with a preferred node per consumer-worker.
 // The integer WorkerID % len(nodeOrder) selects the preferred node of a consumer-worker.
 // The algorithm keeps a node when a dequeue empties it, so neither the mapping nor the walk changes.
+// Use it only as the root algorithm, because MultiAlgorithmTreeQueue.IsEmpty checks only the first layer.
 //
 // A consumer-worker dequeues from its preferred node first.
 // When its preferred node is missing or has nothing to dequeue for it, the consumer-worker walks over the other nodes.
 // The walk takes the entries of nodeOrder after the preferred one, with wrap.
-// It skips a node that the tree has not created yet. WalkSteps gives the walk steps to a node.
+// It skips a node that the tree has not created yet.
+// WalkSteps counts the entries of nodeOrder from the preferred node to a node, including the entries that the walk skips.
 // The walk depends only on the preferred node and on nodeOrder, so consumer-workers share no walk state.
 //
 // Every child node must be in nodeOrder, because the walk takes only the nodes in nodeOrder.
