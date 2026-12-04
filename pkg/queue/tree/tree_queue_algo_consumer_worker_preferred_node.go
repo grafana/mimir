@@ -74,9 +74,10 @@ func (qa *ConsumerWorkerPreferredNodeAlgo) addChildNode(parent, child *Node) {
 func (qa *ConsumerWorkerPreferredNodeAlgo) dequeueSelectNode(node *Node) *Node {
 	if node.childrenChecked == 0 {
 		qa.dequeueOrder = qa.dequeueOrder[:0]
-		preferred := qa.currentWorkerID % len(qa.nodeOrder)
-		for step := range len(qa.nodeOrder) {
-			name := qa.nodeOrder[(preferred+step)%len(qa.nodeOrder)]
+		n := len(qa.nodeOrder)
+		preferred := qa.currentWorkerID % n
+		for step := range n {
+			name := qa.nodeOrder[(preferred+step)%n]
 			if _, ok := node.queueMap[name]; ok {
 				qa.dequeueOrder = append(qa.dequeueOrder, name)
 			}
