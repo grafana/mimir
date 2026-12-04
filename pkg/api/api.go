@@ -158,7 +158,7 @@ func (a *API) RegisterDeprecatedRoute(path string, handler http.Handler, auth, g
 	methods = append([]string{method}, methods...)
 	handler = a.deprecatedHandler(handler)
 	level.Debug(a.logger).Log("msg", "api: registering deprecated route", "methods", strings.Join(methods, ","), "path", path, "auth", auth, "gzip", gzipEnabled)
-	a.newRoute(path, handler, false, auth, gzipEnabled, maxBodySizeIfAny, methods...)
+	a.newRoute(path, handler, false, auth, gzipEnabled, maxBodySizeIfAny, nil, methods...)
 }
 
 func (a *API) deprecatedHandler(next http.Handler) http.Handler {
@@ -173,7 +173,7 @@ func (a *API) deprecatedHandler(next http.Handler) http.Handler {
 func (a *API) RegisterRouteWithMaxBodySize(path string, handler http.Handler, auth, gzipEnabled bool, maxBodySizeIfAny int64, method string, methods ...string) {
 	methods = append([]string{method}, methods...)
 	level.Debug(a.logger).Log("msg", "api: registering route", "methods", strings.Join(methods, ","), "path", path, "auth", auth, "gzip", gzipEnabled)
-	a.newRoute(path, handler, false, auth, gzipEnabled, maxBodySizeIfAny, methods...)
+	a.newRoute(path, handler, false, auth, gzipEnabled, maxBodySizeIfAny, nil, methods...)
 }
 
 // RegisterRoute registers a single route enforcing HTTP methods. A single
@@ -184,15 +184,15 @@ func (a *API) RegisterRoute(path string, handler http.Handler, auth, gzipEnabled
 
 func (a *API) RegisterRoutesWithPrefix(prefix string, handler http.Handler, auth, gzipEnabled bool, maxBodySizeIfAny int64, methods ...string) {
 	level.Debug(a.logger).Log("msg", "api: registering route", "methods", strings.Join(methods, ","), "prefix", prefix, "auth", auth, "gzip", gzipEnabled)
-	a.newRoute(prefix, handler, true, auth, gzipEnabled, maxBodySizeIfAny, methods...)
+	a.newRoute(prefix, handler, true, auth, gzipEnabled, maxBodySizeIfAny, nil, methods...)
 }
 
-func (a *API) newRoute(path string, handler http.Handler, isPrefix, auth, gzip bool, maxBodySizeIfAny int64, methods ...string) (route *mux.Route) {
+func (a *API) newRoute(path string, handler http.Handler, isPrefix, auth, gzip bool, maxBodySizeIfAny int64, admission middleware.Interface, methods ...string) (route *mux.Route) {
 	// Propagate the consistency level on all HTTP routes.
 	// They are not used everywhere, but for consistency and less surprise it's added everywhere.
 	handler = propagation.Middleware(&querierapi.ConsistencyExtractor{}).Wrap(handler)
 
-	if auth {
+	if auth && admission == nil {
 		handler = a.AuthMiddleware.Wrap(handler)
 	}
 	if gzip {
@@ -201,6 +201,14 @@ func (a *API) newRoute(path string, handler http.Handler, isPrefix, auth, gzip b
 
 	if a.activityTracker != nil && maxBodySizeIfAny > 0 {
 		handler = NewActivityTrackingMiddleware(a.activityTracker, a.logger, handler)
+	}
+
+	if admission != nil {
+		// Authenticate and check admission before activity tracking reads the request body.
+		handler = admission.Wrap(handler)
+		if auth {
+			handler = a.AuthMiddleware.Wrap(handler)
+		}
 	}
 
 	if maxBodySizeIfAny > 0 {
@@ -512,27 +520,36 @@ func (a *API) RegisterQueryable(distributor Distributor) {
 
 // RegisterQueryAPI registers the Prometheus API routes with the provided handler.
 func (a *API) RegisterQueryAPI(handler http.Handler, buildInfoHandler http.Handler, maxBodySizeIfAny int64) {
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/read"), handler, true, true, maxBodySizeIfAny, "POST")
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/query"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/query_range"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/query_cost"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/query_range_cost"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/query_exemplars"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/labels"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/label/{name}/values"), handler, true, true, maxBodySizeIfAny, "GET")
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/series"), handler, true, true, maxBodySizeIfAny, "GET", "POST", "DELETE")
+	a.registerQueryAPI(handler, buildInfoHandler, maxBodySizeIfAny, nil)
+}
+
+func (a *API) registerQueryAPI(handler http.Handler, buildInfoHandler http.Handler, maxBodySizeIfAny int64, admission middleware.Interface) {
+	register := func(path string, handler http.Handler, auth, gzip bool, maxBodySize int64, methods ...string) {
+		level.Debug(a.logger).Log("msg", "api: registering route", "methods", strings.Join(methods, ","), "path", path, "auth", auth, "gzip", gzip)
+		a.newRoute(path, handler, false, auth, gzip, maxBodySize, admission, methods...)
+	}
+
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/read"), handler, true, true, maxBodySizeIfAny, "POST")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/query"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/query_range"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/query_cost"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/query_range_cost"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/query_exemplars"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/labels"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/label/{name}/values"), handler, true, true, maxBodySizeIfAny, "GET")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/series"), handler, true, true, maxBodySizeIfAny, "GET", "POST", "DELETE")
 	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/status/buildinfo"), buildInfoHandler, false, true, maxBodySizeIfAny, "GET")
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/metadata"), handler, true, true, maxBodySizeIfAny, "GET")
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/cardinality/label_names"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/cardinality/label_values"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/cardinality/active_series"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/cardinality/active_native_histogram_metrics"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/format_query"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/metadata"), handler, true, true, maxBodySizeIfAny, "GET")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/cardinality/label_names"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/cardinality/label_values"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/cardinality/active_series"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/cardinality/active_native_histogram_metrics"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/format_query"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
 	// Experimental streaming search endpoints, gated by
 	// -querier.experimental-search-api-enabled. Mirrors Prometheus PR #18573.
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/search/metric_names"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/search/label_names"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
-	a.RegisterRouteWithMaxBodySize(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/search/label_values"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/search/metric_names"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/search/label_names"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
+	register(path.Join(a.cfg.PrometheusHTTPPrefix, "/api/v1/search/label_values"), handler, true, true, maxBodySizeIfAny, "GET", "POST")
 }
 
 func (a *API) RegisterQueryAnalysisAPI(handler http.Handler) {
@@ -542,8 +559,8 @@ func (a *API) RegisterQueryAnalysisAPI(handler http.Handler) {
 // RegisterQueryFrontendHandler registers the Prometheus routes supported by the
 // Mimir querier service. Currently, this can not be registered simultaneously
 // with the Querier.
-func (a *API) RegisterQueryFrontendHandler(h http.Handler, buildInfoHandler http.Handler, maxBodySizeIfAny int64) {
-	a.RegisterQueryAPI(h, buildInfoHandler, maxBodySizeIfAny)
+func (a *API) RegisterQueryFrontendHandler(h http.Handler, buildInfoHandler http.Handler, maxBodySizeIfAny int64, admission middleware.Interface) {
+	a.registerQueryAPI(h, buildInfoHandler, maxBodySizeIfAny, admission)
 }
 
 func (a *API) RegisterQueryFrontend2(f *frontendv2.Frontend) {

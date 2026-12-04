@@ -22,6 +22,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/grafana/dskit/kv"
 	"github.com/grafana/dskit/kv/consul"
+	"github.com/grafana/dskit/middleware"
 	"github.com/grafana/dskit/ring"
 	"github.com/grafana/dskit/server"
 	"github.com/prometheus/client_golang/prometheus"
@@ -572,4 +573,77 @@ func TestActivityTrackingNotAppliedToPushRoute(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, w.Code)
 	require.True(t, innerHandlerCalled, "activity tracking middleware must not run on routes registered without a max body size")
+}
+
+func TestQueryFrontendAdmissionBeforeActivityTracking(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	at, err := activitytracker.NewActivityTracker(activitytracker.Config{
+		Filepath:   filepath.Join(t.TempDir(), "activity"),
+		MaxEntries: 16,
+	}, reg)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, at.Close()) })
+
+	srv := &server.Server{HTTP: mux.NewRouter()}
+	a, err := New(Config{
+		PrometheusHTTPPrefix: "/prometheus",
+		GzipCompressionLevel: gzip.DefaultCompression,
+	}, tenantfederation.Config{}, getServerConfig(t), srv, log.NewNopLogger(), at)
+	require.NoError(t, err)
+
+	limited := true
+	admission := middleware.Func(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if limited {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	a.RegisterQueryFrontendHandler(inner, inner, 1024, admission)
+	a.RegisterRoute("/ready", inner, false, false, http.MethodGet)
+	a.RegisterRoute("/metrics", inner, false, false, http.MethodGet)
+
+	for _, tenant := range []string{"", "synthetic"} {
+		for _, endpoint := range []string{"query", "read"} {
+			req := httptest.NewRequest(http.MethodPost, "/prometheus/api/v1/"+endpoint, admissionUnreadBody{})
+			req.ContentLength = 1
+			req.Header.Set("X-Scope-OrgID", tenant)
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			if endpoint == "read" {
+				req.Header.Set("Content-Type", "application/x-protobuf")
+			}
+			w := httptest.NewRecorder()
+			srv.HTTP.ServeHTTP(w, req)
+			expected := http.StatusTooManyRequests
+			if tenant == "" {
+				expected = http.StatusUnauthorized
+			}
+			require.Equal(t, expected, w.Code)
+		}
+	}
+
+	for _, path := range []string{"/ready", "/metrics", "/prometheus/api/v1/status/buildinfo"} {
+		w := httptest.NewRecorder()
+		srv.HTTP.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusNoContent, w.Code)
+	}
+
+	limited = false
+	req := httptest.NewRequest(http.MethodPost, "/prometheus/api/v1/query", strings.NewReader("query=vector(1)"))
+	req.Header.Set("X-Scope-OrgID", "synthetic")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	srv.HTTP.ServeHTTP(w, req)
+	require.Equal(t, http.StatusNoContent, w.Code)
+}
+
+type admissionUnreadBody struct{}
+
+func (admissionUnreadBody) Read([]byte) (int, error) {
+	panic("authentication and admission must run before reading the body")
 }

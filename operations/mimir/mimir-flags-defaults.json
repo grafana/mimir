@@ -661,6 +661,7 @@
   "query-frontend.query-engine": "mimir",
   "query-frontend.enable-query-engine-fallback": true,
   "query-frontend.wait-for-querier-ring-on-startup": true,
+  "query-frontend.memory-utilization-limit": 0,
   "ingest-storage.kafka.backend": "kafka",
   "ingest-storage.kafka.address": "",
   "ingest-storage.kafka.topic": "",
