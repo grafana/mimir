@@ -70,6 +70,23 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expectedErr: ErrInvalidAPIVersionsMaxVersion,
 		},
+		"should pass if the max decompress batch bytes is 0": {
+			setup: func(cfg *Config) {
+				cfg.Enabled = true
+				cfg.KafkaConfig.Address = flagext.StringSliceCSV{"localhost"}
+				cfg.KafkaConfig.Topic = "test"
+				cfg.KafkaConfig.MaxDecompressBatchBytes = 0
+			},
+		},
+		"should fail if the max decompress batch bytes is negative": {
+			setup: func(cfg *Config) {
+				cfg.Enabled = true
+				cfg.KafkaConfig.Address = flagext.StringSliceCSV{"localhost"}
+				cfg.KafkaConfig.Topic = "test"
+				cfg.KafkaConfig.MaxDecompressBatchBytes = -1
+			},
+			expectedErr: ErrInvalidMaxDecompressBatchBytes,
+		},
 		"should pass if backend is explicitly set to warpstream": {
 			setup: func(cfg *Config) {
 				cfg.Enabled = true
