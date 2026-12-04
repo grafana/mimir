@@ -226,7 +226,7 @@ func (w *snapshotWriter) uvarint(value uint64) error {
 // out every name and value was most of a snapshot's size, and of the time it took.
 func (w *snapshotWriter) labels(stored labels.Labels) error {
 	unnamed := 0
-	stored.RangeIDs(func(id uint32, _ string) bool {
+	stored.RangeNameIDs(func(id uint32) bool {
 		if int(id) >= len(w.named) || !w.named[id] {
 			unnamed++
 		}
@@ -238,7 +238,7 @@ func (w *snapshotWriter) labels(stored labels.Labels) error {
 	if unnamed > 0 {
 		names := labels.TakeSnapshot()
 		var err error
-		stored.RangeIDs(func(id uint32, _ string) bool {
+		stored.RangeNameIDs(func(id uint32) bool {
 			if int(id) >= len(w.named) {
 				w.named = append(w.named, make([]bool, int(id)+1-len(w.named))...)
 			}

@@ -170,3 +170,31 @@ func TestSharedValuesConcurrentWriters(t *testing.T) {
 		t.Errorf("value %s has different encodings", value)
 	}
 }
+
+func TestRangeNameIDsMatchesRangeIDs(t *testing.T) {
+	// Names past the first 128 and values of 64 bytes or more take multi-byte varints.
+	for n := range 200 {
+		Intern(fmt.Sprintf("range_name_%03d", n))
+	}
+	pairs := [][2]string{
+		{"__name__", "range_metric"},
+		{"range_name_005", "interned-value"},
+		{"range_name_150", "short"},
+		{"range_name_199", fmt.Sprintf("%0200d", 7)},
+	}
+	for range 2 {
+		// The second encoding finds the interned value in the dictionary.
+		stored := FromSorted(pairs)
+		var want, got []uint32
+		stored.RangeIDs(func(id uint32, _ string) bool { want = append(want, id); return true })
+		stored.RangeNameIDs(func(id uint32) bool { got = append(got, id); return true })
+		if !slices.Equal(want, got) || len(got) != len(pairs) {
+			t.Fatalf("RangeNameIDs = %v, RangeIDs = %v", got, want)
+		}
+		got = got[:0]
+		stored.RangeNameIDs(func(id uint32) bool { got = append(got, id); return len(got) < 2 })
+		if !slices.Equal(want[:2], got) {
+			t.Fatalf("RangeNameIDs didn't stop: %v", got)
+		}
+	}
+}
