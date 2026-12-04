@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	promlabels "github.com/prometheus/prometheus/model/labels"
@@ -97,4 +98,127 @@ func TestEngineShardsOfASelectorKeepTheirOwnSeries(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A kept selector of a name whose group gained and lost series since finds the series it had that are still there and
+// the ones that came, as finding them again from the postings does.
+func TestEngineKeptSelectorFollowsItsGroup(t *testing.T) {
+	ctx := context.Background()
+	engine, err := OpenEngine(t.TempDir(), "tenant", EngineOptions{Shards: 4, SecondaryHashFunction: secondaryHash})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, engine.Close()) })
+	lset := func(n int) promlabels.Labels {
+		return promlabels.FromStrings("__name__", "metric", "job", fmt.Sprintf("job-%d", n%5), "pod", fmt.Sprintf("pod-%d", n))
+	}
+	refs := map[int]storage.SeriesRef{}
+	add := func(from, to int) {
+		app := engine.Appender(ctx)
+		for n := from; n < to; n++ {
+			refs[n], err = app.Append(0, lset(n), 0, 1000, 1, nil, nil, storage.AppendV2Options{})
+			require.NoError(t, err)
+		}
+		require.NoError(t, app.Commit())
+	}
+	selectSeries := func(index, count uint64, matchers ...*promlabels.Matcher) []string {
+		q, err := engine.ChunkQuerier(0, 2000)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, q.Close()) }()
+		set := q.Select(ctx, true, &storage.SelectHints{Start: 0, End: 2000, ShardIndex: index, ShardCount: count}, matchers...)
+		var got []string
+		for set.Next() {
+			got = append(got, set.At().Labels().String())
+		}
+		require.NoError(t, set.Err())
+		return got
+	}
+	expected := func(to int, matches func(n int) bool) []string {
+		var want []string
+		for n := range to {
+			if matches(n) {
+				want = append(want, lset(n).String())
+			}
+		}
+		slices.Sort(want)
+		return want
+	}
+	name := promlabels.MustNewMatcher(promlabels.MatchEqual, "__name__", "metric")
+	job := promlabels.MustNewMatcher(promlabels.MatchEqual, "job", "job-3")
+	pods := promlabels.MustNewMatcher(promlabels.MatchRegexp, "pod", "pod-1.*")
+	for _, tc := range []struct {
+		matchers []*promlabels.Matcher
+		matches  func(n int) bool
+	}{
+		{[]*promlabels.Matcher{name, job}, func(n int) bool { return n%5 == 3 }},
+		{[]*promlabels.Matcher{name, job, pods}, func(n int) bool { return n%5 == 3 && strings.HasPrefix(fmt.Sprint(n), "1") }},
+	} {
+		check := func(to int) {
+			require.Equal(t, expected(to, tc.matches), selectSeries(0, 0, tc.matchers...), "%v", tc.matchers)
+			var union []string
+			for index := range uint64(4) {
+				union = append(union, selectSeries(index, 4, tc.matchers...)...)
+			}
+			slices.Sort(union)
+			require.Equal(t, expected(to, tc.matches), union, "4 shards of %v", tc.matchers)
+		}
+		engine.selectors = selectorCache{}
+		add(0, 400)
+		check(400)
+		// Series that come after what was kept.
+		add(400, 500)
+		check(500)
+		// Series that leave the head for a cold block, which the selects still find, once each.
+		var leaving []storage.SeriesRef
+		for n := 100; n < 300; n += 2 {
+			leaving = append(leaving, refs[n])
+		}
+		require.NoError(t, engine.CompactSelectedSeries(leaving))
+		check(500)
+		add(500, 520)
+		check(520)
+		require.NoError(t, engine.Close())
+		engine, err = OpenEngine(t.TempDir(), "tenant", EngineOptions{Shards: 4, SecondaryHashFunction: secondaryHash})
+		require.NoError(t, err)
+		refs = map[int]storage.SeriesRef{}
+	}
+}
+
+// A regex of more names than are looked up every time finds what it kept of their groups, and the groups of the names
+// that came since.
+func TestEngineNameRegexFindsTheNamesThatCameSince(t *testing.T) {
+	ctx := context.Background()
+	engine, err := OpenEngine(t.TempDir(), "tenant", EngineOptions{Shards: 2, SecondaryHashFunction: secondaryHash})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, engine.Close()) })
+	add := func(names ...string) {
+		app := engine.Appender(ctx)
+		for _, name := range names {
+			for pod := range 10 {
+				_, err := app.Append(0, promlabels.FromStrings("__name__", name, "pod", fmt.Sprintf("pod-%d", pod)), 0, 1000, 1, nil, nil, storage.AppendV2Options{})
+				require.NoError(t, err)
+			}
+		}
+		require.NoError(t, app.Commit())
+	}
+	count := func(matchers ...*promlabels.Matcher) int {
+		q, err := engine.ChunkQuerier(0, 2000)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, q.Close()) }()
+		set := q.Select(ctx, false, nil, matchers...)
+		n := 0
+		for set.Next() {
+			n++
+		}
+		require.NoError(t, set.Err())
+		return n
+	}
+	names := promlabels.MustNewMatcher(promlabels.MatchRegexp, "__name__", "m1|m2|m3|m4|m5|m7")
+	pod := promlabels.MustNewMatcher(promlabels.MatchRegexp, "pod", "pod-[0-4]")
+	add("m0", "m1", "m2", "m3", "m6")
+	for range 2 {
+		require.Equal(t, 30, count(names))
+		require.Equal(t, 15, count(names, pod))
+	}
+	add("m7", "m8")
+	require.Equal(t, 40, count(names))
+	require.Equal(t, 20, count(names, pod))
 }
