@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
 
 	promlabels "github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -59,10 +58,21 @@ func BenchmarkCompactionSteadyState(b *testing.B) {
 
 	for range b.N {
 		// The active series are the ids [first, first+series): each id has the slot id%series, which the id replacing it
-		// at the end of the range takes when the id stops. Their label values are copied into an arena allocated up
+		// at the end of the range takes when the id stops. Their label values are substrings of one string built up
 		// front, and the slots are reused, so the fixture neither grows nor leaves holes in the engine's spans.
 		ids := series + churnPerRound*rounds
-		arena := make([]byte, 0, ids*96)
+		var text strings.Builder
+		text.Grow(ids * 96)
+		ends := make([]int, 0, ids*9)
+		firsts := make([]int, ids)
+		for id := range ids {
+			firsts[id] = len(ends)
+			realisticLabels(id).Range(func(l promlabels.Label) {
+				text.WriteString(l.Value)
+				ends = append(ends, text.Len())
+			})
+		}
+		values := text.String()
 		names := map[string]string{}
 		slots := make([]mimirpb.PreallocTimeseries, series)
 		setSlot := func(id int) {
@@ -71,18 +81,19 @@ func BenchmarkCompactionSteadyState(b *testing.B) {
 				slot.TimeSeries = &mimirpb.TimeSeries{Labels: make([]mimirpb.LabelAdapter, 0, 9), Samples: make([]mimirpb.Sample, 1)}
 			}
 			slot.Labels = slot.Labels[:0]
+			at := firsts[id]
 			realisticLabels(id).Range(func(l promlabels.Label) {
 				name, ok := names[l.Name]
 				if !ok {
 					name = strings.Clone(l.Name)
 					names[name] = name
 				}
-				if len(arena)+len(l.Value) > cap(arena) {
-					b.Fatal("the label arena is too small")
+				start := 0
+				if at > 0 {
+					start = ends[at-1]
 				}
-				arena = append(arena, l.Value...)
-				value := unsafe.String(&arena[len(arena)-len(l.Value)], len(l.Value))
-				slot.Labels = append(slot.Labels, mimirpb.LabelAdapter{Name: name, Value: value})
+				slot.Labels = append(slot.Labels, mimirpb.LabelAdapter{Name: name, Value: values[start:ends[at]]})
+				at++
 			})
 		}
 		for id := range series {
@@ -146,7 +157,7 @@ func BenchmarkCompactionSteadyState(b *testing.B) {
 		runtime.ReadMemStats(&with)
 		inMemory := engine.NumSeries()
 		runtime.KeepAlive(slots)
-		runtime.KeepAlive(arena)
+		runtime.KeepAlive(values)
 		require.NoError(b, engine.Close())
 
 		live := float64(with.HeapAlloc) - float64(base.HeapAlloc)
