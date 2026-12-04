@@ -94,7 +94,7 @@ type engineChunkQuerier struct {
 	roomTaken bool
 	// The epoch of the store's read guard it reads in: the chunk files it returns chunks of stay mapped until it is
 	// closed.
-	epoch  uint64
+	epoch  *guardEpoch
 	closed bool
 }
 
