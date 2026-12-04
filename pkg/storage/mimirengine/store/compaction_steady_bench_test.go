@@ -182,7 +182,7 @@ func compactSteadyAppend(b *testing.B, engine *Engine, slots []mimirpb.PreallocT
 				if len(batch) == 0 {
 					return
 				}
-				leftover, _, err := engine.AppendFloats(batch, indices, math.MinInt64, math.MaxInt64, 0, false, discardSink{})
+				leftover, _, err := engine.AppendFloats(batch, indices, nil, math.MinInt64, math.MaxInt64, 0, false, discardSink{})
 				fail(err)
 				if len(leftover) > 0 {
 					app := engine.Appender(context.Background())

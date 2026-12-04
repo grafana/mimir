@@ -812,7 +812,7 @@ type engineQuerier struct {
 	mint, maxt int64
 	// Whether it entered the read guard, in epoch, and leaves it when closed; a chunk querier's own lookups are in its.
 	guarded bool
-	epoch   uint64
+	epoch   *guardEpoch
 	closed  atomic.Bool
 }
 

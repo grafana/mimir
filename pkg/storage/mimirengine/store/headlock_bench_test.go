@@ -138,7 +138,7 @@ func (f *contentionFixture) ingest(round, consumer int, pace bool) {
 		for i := range indices {
 			indices[i] = i
 		}
-		leftover, _, err := f.engine.AppendFloats(batch, indices, math.MinInt64, math.MaxInt64, 0, false, discardSink{})
+		leftover, _, err := f.engine.AppendFloats(batch, indices, nil, math.MinInt64, math.MaxInt64, 0, false, discardSink{})
 		if err != nil {
 			panic(err)
 		}
