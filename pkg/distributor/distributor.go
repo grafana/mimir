@@ -2782,6 +2782,10 @@ func (d *Distributor) sendWriteRequestToCompartments(ctx context.Context, tenant
 
 	for _, write := range writes {
 		g.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+
 			// Write all partitions of this compartment in a single ProduceSync call to its topic.
 			err := d.ingestStorageWriter.Produce(writeCtx, write)
 			err = wrapPartitionsPushError(err)
