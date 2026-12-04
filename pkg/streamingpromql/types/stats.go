@@ -417,34 +417,29 @@ func (s *OperatorEvaluationStats) ComputeForSubquery(
 		return nil, err
 	}
 
-	lastNewSamplesIdxUsed := -1
 	haveTimestamp := subqueryTimestamp != nil
 
-	for parentIdx := range parentTimeRange.StepCount {
-		parentT := parentTimeRange.IndexTime(int64(parentIdx))
-
-		rangeEnd := parentT
+	// innerStepsForParentStep returns the range of inner steps in (rangeStart, rangeEnd] for the parent step.
+	// Both indices never decrease as parentIdx increases.
+	innerStepsForParentStep := func(parentIdx int) (firstInnerIdx, lastInnerIdx int) {
+		rangeEnd := parentTimeRange.IndexTime(int64(parentIdx))
 		if haveTimestamp {
 			rangeEnd = *subqueryTimestamp
 		}
 		rangeEnd -= subqueryOffsetMilliseconds
 		rangeStart := rangeEnd - subqueryRangeMilliseconds
 
-		// Find the range of inner steps in (rangeStart, rangeEnd].
-		firstInnerIdx := s.timeRange.FirstPointIndexAfter(rangeStart)
-		lastInnerIdx := s.timeRange.LastPointIndexAtOrBefore(rangeEnd)
-		firstNewSamplesInnerIdx := max(lastNewSamplesIdxUsed, firstInnerIdx)
+		return s.timeRange.FirstPointIndexAfter(rangeStart), s.timeRange.LastPointIndexAtOrBefore(rangeEnd)
+	}
 
-		if err = result.allSeries.SetFromSubquery(s.allSeries, parentIdx, firstInnerIdx, firstNewSamplesInnerIdx, lastInnerIdx, haveTimestamp); err != nil {
+	if err = result.allSeries.SetFromSubquery(s.allSeries, parentTimeRange.StepCount, innerStepsForParentStep, haveTimestamp); err != nil {
+		return nil, err
+	}
+
+	for i, subset := range result.subsets {
+		if err = subset.SetFromSubquery(s.subsets[i], parentTimeRange.StepCount, innerStepsForParentStep, haveTimestamp); err != nil {
 			return nil, err
 		}
-
-		for i, subset := range result.subsets {
-			if err = subset.SetFromSubquery(s.subsets[i], parentIdx, firstInnerIdx, firstNewSamplesInnerIdx, lastInnerIdx, haveTimestamp); err != nil {
-				return nil, err
-			}
-		}
-		lastNewSamplesIdxUsed = lastInnerIdx + 1
 	}
 
 	return result, nil
@@ -610,6 +605,15 @@ type subsetStats struct {
 	memoryConsumptionTracker *limiter.MemoryConsumptionTracker
 }
 
+// allNodeSamples returns the stats of all nodes, in the same form as the stats of a single node.
+func (s *subsetStats) allNodeSamples() nodeSamples {
+	return nodeSamples{
+		samplesProcessedPerStep:     s.samplesProcessedPerStep,
+		samplesReadIfSubsequentStep: s.samplesReadIfSubsequentStep,
+		samplesReadIfFirstStep:      s.samplesReadIfFirstStep,
+	}
+}
+
 func newSubsetStats(timeRange QueryTimeRange, memoryConsumptionTracker *limiter.MemoryConsumptionTracker) (*subsetStats, error) {
 	samplesProcessed, err := Int64SlicePool.Get(timeRange.StepCount, memoryConsumptionTracker)
 	if err != nil {
@@ -686,25 +690,10 @@ func (s *subsetStats) Track(pointIndex int64, samplesProcessed int64, samplesRea
 	return nil
 }
 
-func (s *subsetStats) SetFromSubquery(source *subsetStats, parentIdx, firstInnerIdx, firstNewSamplesInnerIdx, lastIdx int, haveTimestamp bool) error {
-	for innerIdx := firstInnerIdx; innerIdx <= lastIdx; innerIdx++ {
-		s.samplesProcessedPerStep[parentIdx] += source.samplesProcessedPerStep[innerIdx]
-	}
-
-	// If the subquery has a fixed timestamp, then subsequent steps would not read any samples.
-	if !haveTimestamp {
-		for innerIdx := firstNewSamplesInnerIdx; innerIdx <= lastIdx; innerIdx++ {
-			s.samplesReadIfSubsequentStep[parentIdx] += source.samplesReadIfSubsequentStep[innerIdx]
-		}
-	}
-
-	for innerIdx := firstInnerIdx; innerIdx <= lastIdx; innerIdx++ {
-		if innerIdx == firstInnerIdx {
-			s.samplesReadIfFirstStep[parentIdx] += source.samplesReadIfFirstStep[innerIdx]
-		} else {
-			s.samplesReadIfFirstStep[parentIdx] += source.samplesReadIfSubsequentStep[innerIdx]
-		}
-	}
+// SetFromSubquery adds the stats of the inner steps that innerStepsForParentStep returns for each of the
+// parentStepCount parent steps to the stats of that parent step.
+func (s *subsetStats) SetFromSubquery(source *subsetStats, parentStepCount int, innerStepsForParentStep func(parentIdx int) (firstInnerIdx, lastInnerIdx int), haveTimestamp bool) error {
+	setStepsFromSubquery(s.allNodeSamples(), source.allNodeSamples(), parentStepCount, innerStepsForParentStep, haveTimestamp)
 
 	for nodeId, sourceSamples := range source.samplesPerNode {
 		ourSamples, err := s.getOrCreateForNode(nodeId)
@@ -712,27 +701,79 @@ func (s *subsetStats) SetFromSubquery(source *subsetStats, parentIdx, firstInner
 			return err
 		}
 
-		for innerIdx := firstInnerIdx; innerIdx <= lastIdx; innerIdx++ {
-			ourSamples.samplesProcessedPerStep[parentIdx] += sourceSamples.samplesProcessedPerStep[innerIdx]
-		}
-
-		// If the subquery has a fixed timestamp, then subsequent steps would not read any samples.
-		if !haveTimestamp {
-			for innerIdx := firstNewSamplesInnerIdx; innerIdx <= lastIdx; innerIdx++ {
-				ourSamples.samplesReadIfSubsequentStep[parentIdx] += sourceSamples.samplesReadIfSubsequentStep[innerIdx]
-			}
-		}
-
-		for innerIdx := firstInnerIdx; innerIdx <= lastIdx; innerIdx++ {
-			if innerIdx == firstInnerIdx {
-				ourSamples.samplesReadIfFirstStep[parentIdx] += sourceSamples.samplesReadIfFirstStep[innerIdx]
-			} else {
-				ourSamples.samplesReadIfFirstStep[parentIdx] += sourceSamples.samplesReadIfSubsequentStep[innerIdx]
-			}
-		}
+		setStepsFromSubquery(*ourSamples, *sourceSamples, parentStepCount, innerStepsForParentStep, haveTimestamp)
 	}
 
 	return nil
+}
+
+// setStepsFromSubquery adds the inner step stats to the parent step stats.
+//
+// The inner step ranges of consecutive parent steps usually overlap. Adding up each range from the start would cost
+// parent steps x inner steps per range, which is a lot for a long subquery range with a short step. So we keep
+// sums of the current ranges and move them forward. The sums are integers, so the result is the same.
+//
+// dest and source are passed by value, because only the elements of their slices change.
+func setStepsFromSubquery(
+	dest, source nodeSamples,
+	parentStepCount int,
+	innerStepsForParentStep func(parentIdx int) (firstInnerIdx, lastInnerIdx int),
+	haveTimestamp bool,
+) {
+	processed := slidingWindowSum{values: source.samplesProcessedPerStep}
+	readIfSubsequentStep := slidingWindowSum{values: source.samplesReadIfSubsequentStep}
+	firstNewSamplesInnerIdx := 0
+
+	for parentIdx := range parentStepCount {
+		firstInnerIdx, lastInnerIdx := innerStepsForParentStep(parentIdx)
+
+		dest.samplesProcessedPerStep[parentIdx] += processed.sumOf(firstInnerIdx, lastInnerIdx+1)
+
+		// If the subquery has a fixed timestamp, then subsequent steps would not read any samples.
+		// Otherwise, each inner step is new for only one parent step, so this loop reads each inner step at most once
+		// over all parent steps.
+		if !haveTimestamp {
+			for innerIdx := max(firstNewSamplesInnerIdx, firstInnerIdx); innerIdx <= lastInnerIdx; innerIdx++ {
+				dest.samplesReadIfSubsequentStep[parentIdx] += source.samplesReadIfSubsequentStep[innerIdx]
+			}
+		}
+
+		// The first inner step reads all samples in its range, and the other inner steps read only their new samples.
+		if firstInnerIdx <= lastInnerIdx {
+			dest.samplesReadIfFirstStep[parentIdx] += source.samplesReadIfFirstStep[firstInnerIdx] + readIfSubsequentStep.sumOf(firstInnerIdx+1, lastInnerIdx+1)
+		}
+
+		firstNewSamplesInnerIdx = lastInnerIdx + 1
+	}
+}
+
+// slidingWindowSum returns the sum of values in a range, for a sequence of ranges whose start and end never decrease.
+type slidingWindowSum struct {
+	values []int64
+	start  int // Index of the first value in sum.
+	end    int // Index after the last value in sum.
+	sum    int64
+}
+
+// sumOf returns the sum of values[start:end].
+// It is fastest when start and end are not less than the start and end of the previous call.
+func (w *slidingWindowSum) sumOf(start, end int) int64 {
+	if start >= w.end || start < w.start || end < w.end {
+		// The new range does not overlap the current range, or it moved backwards and the sum cannot be moved
+		// forward to it, so start again. ComputeForSubquery never moves backwards, but a wrong sum would
+		// not cause an error, so it would be hard to find if a future change did.
+		w.start, w.end, w.sum = start, start, 0
+	}
+
+	for ; w.end < end; w.end++ {
+		w.sum += w.values[w.end]
+	}
+
+	for ; w.start < start; w.start++ {
+		w.sum -= w.values[w.start]
+	}
+
+	return w.sum
 }
 
 func (s *subsetStats) AddSingleStep(destIdx int64, source *subsetStats, sourceIdx int64) error {
