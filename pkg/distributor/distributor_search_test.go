@@ -124,7 +124,7 @@ func TestIngesterSearchResultSet_AtIsIdempotent(t *testing.T) {
 			{Value: "b", Score: 0.9},
 		}},
 	}}
-	rs := newIngesterSearchResultSet(stream, nil, nil)
+	rs := newIngesterSearchResultSet(stream, false, nil, nil)
 	require.True(t, rs.Next())
 	first := rs.At()
 	second := rs.At()
@@ -465,6 +465,18 @@ func TestParamsToProto(t *testing.T) {
 			name: "expression without terms",
 			in:   mustExpressionParams(t, "foo AND NOT bar", false, streaminglabelvalues.FuzzAlgSubstringLeft, 0),
 			want: &client.SearchFilter{Expression: "foo AND NOT bar", CaseInsensitive: true, FuzzAlg: client.FUZZ_ALG_SUBSTRING_LEFT},
+		},
+		{
+			// A cursor search without terms must still send its cursor, or
+			// the ingester returns the first page again.
+			name: "cursor without terms",
+			in:   &streaminglabelvalues.Params{CaseSensitive: true, ResumeAfter: "b"},
+			want: &client.SearchFilter{FuzzAlg: client.FUZZ_ALG_SUBSEQUENCE, ResumeAfter: "b"},
+		},
+		{
+			name: "cursor with terms",
+			in:   &streaminglabelvalues.Params{Terms: []string{"foo"}, CaseSensitive: true, ResumeAfter: "foo_b", ScoreAfter: 0.5},
+			want: &client.SearchFilter{Terms: []string{"foo"}, FuzzAlg: client.FUZZ_ALG_SUBSEQUENCE, ResumeAfter: "foo_b", ScoreAfter: 0.5},
 		},
 	}
 	for _, tc := range cases {
@@ -1199,5 +1211,109 @@ func orderingShortName(o storage.Ordering) string {
 		return "score_desc"
 	default:
 		return "unknown"
+	}
+}
+
+func TestIngesterSearchResultSet_CursorApplied(t *testing.T) {
+	results := []client.SearchResultBatch_Result{{Value: "c", Score: 1.0}}
+	cases := map[string]struct {
+		cursorSent bool
+		batches    []*client.SearchResultBatch
+		want       []string
+		wantErr    error
+	}{
+		"cursor applied": {
+			cursorSent: true,
+			batches:    []*client.SearchResultBatch{{Results: results, CursorApplied: true}},
+			want:       []string{"c"},
+		},
+		"cursor not applied": {
+			cursorSent: true,
+			batches:    []*client.SearchResultBatch{{Results: results}},
+			wantErr:    errSearchCursorNotApplied,
+		},
+		"cursor not applied after a warning-only batch": {
+			cursorSent: true,
+			batches:    []*client.SearchResultBatch{{Warnings: []string{"w"}}, {Results: results}},
+			wantErr:    errSearchCursorNotApplied,
+		},
+		// An empty first page means that every later page is empty too.
+		"cursor not applied to an empty response": {
+			cursorSent: true,
+			batches:    []*client.SearchResultBatch{{Warnings: []string{"w"}}},
+		},
+		"no cursor": {
+			batches: []*client.SearchResultBatch{{Results: results}},
+			want:    []string{"c"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			rs := newIngesterSearchResultSet(&mockSearchStream{batches: tc.batches}, tc.cursorSent, nil, nil)
+			var got []string
+			for rs.Next() {
+				got = append(got, rs.At().Value)
+			}
+			if tc.wantErr != nil {
+				require.ErrorIs(t, rs.Err(), tc.wantErr)
+			} else {
+				require.NoError(t, rs.Err())
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestDistributor_SearchLabelValues_Cursor checks that the distributor sends
+// the cursor of a search without terms, and fails the search when an ingester
+// does not apply it.
+func TestDistributor_SearchLabelValues_Cursor(t *testing.T) {
+	params, err := streaminglabelvalues.NewParams(nil, true, streaminglabelvalues.FuzzAlgSubsequence, 0)
+	require.NoError(t, err)
+	params, err = params.WithCursor("b", 0)
+	require.NoError(t, err)
+
+	for _, applied := range []bool{true, false} {
+		t.Run(fmt.Sprintf("applied=%t", applied), func(t *testing.T) {
+			var (
+				mtx  sync.Mutex
+				reqs []*client.SearchLabelValuesRequest
+			)
+			ds, _, _, _ := prepare(t, prepConfig{
+				numDistributors:   1,
+				numIngesters:      2,
+				happyIngesters:    2,
+				replicationFactor: 1,
+				searchLabelValuesHook: func(_ int, req *client.SearchLabelValuesRequest) []*client.SearchResultBatch {
+					mtx.Lock()
+					reqs = append(reqs, req)
+					mtx.Unlock()
+					return []*client.SearchResultBatch{{
+						Results:       []client.SearchResultBatch_Result{{Value: "c", Score: 1.0}},
+						CursorApplied: applied,
+					}}
+				},
+			})
+			rs := ds[0].SearchLabelValues(user.InjectOrgID(t.Context(), "user-1"), model.Earliest, model.Latest, "job", params, &storage.SearchHints{Limit: 10}, nil)
+			defer rs.Close()
+			var got []string
+			for rs.Next() {
+				got = append(got, rs.At().Value)
+			}
+			if applied {
+				require.NoError(t, rs.Err())
+				assert.Equal(t, []string{"c"}, got)
+			} else {
+				require.ErrorIs(t, rs.Err(), errSearchCursorNotApplied)
+			}
+			mtx.Lock()
+			defer mtx.Unlock()
+			require.Len(t, reqs, 2)
+			for _, req := range reqs {
+				require.NotNil(t, req.Filter)
+				assert.Equal(t, "b", req.Filter.ResumeAfter)
+				assert.Empty(t, req.Filter.Terms)
+			}
+		})
 	}
 }
