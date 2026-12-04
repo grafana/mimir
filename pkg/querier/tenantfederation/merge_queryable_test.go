@@ -1069,6 +1069,8 @@ type searchableTenantQueryable struct {
 	// metadataByTenant, when set, makes the per-tenant querier satisfy the
 	// metric-metadata fetcher so mergeQuerier.FetchMetricMetadata can be tested.
 	metadataByTenant map[string]map[string]metadata.Metadata
+	// metadataErrByTenant makes the metadata fetch of a tenant fail.
+	metadataErrByTenant map[string]error
 
 	// mu guards valueNamesObservedByTenant against concurrent updates
 	// from the federation fan-out goroutines.
@@ -1154,6 +1156,9 @@ func (q *searchableTenantQuerier) SearchLabelValues(ctx context.Context, name st
 
 func (q *searchableTenantQuerier) FetchMetricMetadata(ctx context.Context, names []string, _ [][]*labels.Matcher) (map[string]metadata.Metadata, error) {
 	tenantID, _ := tenant.TenantID(ctx)
+	if err := q.src.metadataErrByTenant[tenantID]; err != nil {
+		return nil, err
+	}
 	tenantMD := q.src.metadataByTenant[tenantID]
 	out := make(map[string]metadata.Metadata, len(names))
 	for _, n := range names {
@@ -1372,6 +1377,29 @@ func TestMergeQueryable_FetchMetricMetadata(t *testing.T) {
 			"shared":  {Type: model.MetricTypeCounter, Help: "from t1"},
 			"only_t2": {Type: model.MetricTypeGauge, Help: "t2 only"},
 		}, got)
+	})
+
+	t.Run("returns the metadata of the other tenants and the error of a failed tenant", func(t *testing.T) {
+		errT1 := errors.New("ingesters unavailable")
+		src := &searchableTenantQueryable{
+			metadataByTenant: map[string]map[string]metadata.Metadata{
+				"t1": {"shared": {Type: model.MetricTypeCounter, Help: "from t1"}},
+				"t2": {"shared": {Type: model.MetricTypeGauge, Help: "from t2"}},
+			},
+			metadataErrByTenant: map[string]error{"t1": errT1},
+		}
+		q := NewQueryable(src, false, defaultConcurrency, prometheus.NewRegistry(), log.NewNopLogger())
+
+		querier, err := q.Querier(0, 1000)
+		require.NoError(t, err)
+		defer querier.Close()
+		f := querier.(querierapi.MetricMetadataFetcher)
+
+		ctx := user.InjectOrgID(t.Context(), "t1|t2")
+		got, err := f.FetchMetricMetadata(ctx, []string{"shared"}, nil)
+		require.ErrorIs(t, err, errT1)
+		require.EqualError(t, err, "tenant t1: ingesters unavailable")
+		assert.Equal(t, map[string]metadata.Metadata{"shared": {Type: model.MetricTypeGauge, Help: "from t2"}}, got)
 	})
 
 	t.Run("forwards straight to the upstream when the request targets a single tenant", func(t *testing.T) {

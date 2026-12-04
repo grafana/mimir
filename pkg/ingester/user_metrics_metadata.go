@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/storage"
 
 	"github.com/grafana/mimir/pkg/ingester/client"
@@ -117,6 +118,23 @@ func (mm *userMetricsMetadata) toClientMetadata(req *client.MetricsMetadataReque
 
 	r := make([]*mimirpb.MetricMetadata, 0, rCap)
 	addMetricMetadataSet := func(set metricMetadataSet) {
+		// The set is a map, so without an order each request could get a different record.
+		// Only a limit of 1 gets an order, because the querier sends 1. The API defines no
+		// record order, so other limits keep the map order and do not pay for a sort.
+		if req.LimitPerMetric == 1 {
+			var first *mimirpb.MetricMetadata
+			var firstMD metadata.Metadata
+			for m := range set {
+				md := metadata.Metadata{Type: mimirpb.MetricMetadataMetricTypeToMetricType(m.Type), Help: m.Help, Unit: m.Unit}
+				if first == nil || mimirpb.CompareMetricMetadata(md, firstMD) < 0 {
+					first, firstMD = &m, md
+				}
+			}
+			if first != nil {
+				r = append(r, first)
+			}
+			return
+		}
 		var lengthPerMetric int32
 		for m := range set {
 			if req.LimitPerMetric > 0 && lengthPerMetric >= req.LimitPerMetric {
