@@ -88,7 +88,10 @@ import (
 	"github.com/grafana/mimir/pkg/vault"
 )
 
-var errInvalidBucketConfig = errors.New("invalid bucket config")
+var (
+	errInvalidBucketConfig         = errors.New("invalid bucket config")
+	errBadIgnoreBlocksWithinConfig = errors.New("the -blocks-storage.bucket-store.ignore-blocks-within setting must be lower than -querier.query-store-after otherwise queries might fail with consistency check errors")
+)
 
 // The design pattern for Mimir is a series of config objects, which are
 // registered for command line flags, and then a series of components that
@@ -363,6 +366,15 @@ func (c *Config) Validate(log log.Logger) error {
 	if c.Querier.EngineConfig.Timeout > c.Server.HTTPServerWriteTimeout {
 		return fmt.Errorf("querier timeout (%s) must be lower than or equal to HTTP server write timeout (%s)",
 			c.Querier.EngineConfig.Timeout, c.Server.HTTPServerWriteTimeout)
+	}
+	// The querier and store-gateway settings can be reliably cross-checked only when both run in the same process,
+	// because in microservices mode each component may not be configured with the other component's settings.
+	if c.isQuerierEnabled() && c.isStoreGatewayEnabled() {
+		queryStoreAfter := c.Querier.QueryStoreAfter
+		ignoreBlocksWithin := c.BlocksStorage.BucketStore.IgnoreBlocksWithin
+		if queryStoreAfter > 0 && ignoreBlocksWithin > 0 && ignoreBlocksWithin >= queryStoreAfter {
+			return errBadIgnoreBlocksWithinConfig
+		}
 	}
 	if err := c.IngesterClient.Validate(); err != nil {
 		return errors.Wrap(err, "invalid ingester_client config")
