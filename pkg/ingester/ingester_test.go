@@ -7263,13 +7263,13 @@ func mockWriteRequest(t testing.TB, lbls labels.Labels, value float64, timestamp
 	return req
 }
 
-func prepareIngesterForHeadStatistics(t *testing.T, minSeries, minSeriesChange uint64, collectionFrequency, changeCheckFrequency time.Duration) (*Ingester, *prometheus.Registry) {
+func prepareIngesterForHeadStatistics(t *testing.T, minSeries, minSeriesChange uint64, changeRatio float64, collectionFrequency, changeCheckFrequency time.Duration) (*Ingester, *prometheus.Registry) {
 	cfg := defaultIngesterTestConfig(t)
 	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled = true
 	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.MinSeriesPerBlockForQueryPlanning = minSeries
 	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsCollectionFrequency = collectionFrequency
 	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsChangeCheckFrequency = changeCheckFrequency
-	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsChangeRatio = 0.5
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsChangeRatio = changeRatio
 	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsChangeMinSeries = minSeriesChange
 
 	registry := prometheus.NewPedanticRegistry()
@@ -7288,7 +7288,7 @@ func pushHeadStatisticsSeries(t testing.TB, i *Ingester, userID string, from, to
 	}
 }
 
-func assertHeadStatisticsChangeRefreshes(t *testing.T, registry *prometheus.Registry, expected int) {
+func assertHeadStatisticsChangeRefreshes(t *testing.T, registry *prometheus.Registry, expected int, msgAndArgs ...any) {
 	t.Helper()
 	const metricName = "cortex_ingester_head_statistics_change_refreshes_total"
 	expectedMetrics := fmt.Sprintf(`
@@ -7296,12 +7296,18 @@ func assertHeadStatisticsChangeRefreshes(t *testing.T, registry *prometheus.Regi
 		# TYPE %[1]s counter
 		%[1]s %[2]d
 	`, metricName, expected)
-	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expectedMetrics), metricName))
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expectedMetrics), metricName), msgAndArgs...)
 }
 
 func TestIngester_refreshHeadStatisticsForAllUsers(t *testing.T) {
-	t.Run("only changed", func(t *testing.T) {
-		i, registry := prepareIngesterForHeadStatistics(t, 10, 0, time.Hour, time.Hour)
+	const (
+		minSeries   = 10
+		changeRatio = 0.5
+		onlyChanged = true
+	)
+
+	t.Run("change check", func(t *testing.T) {
+		i, registry := prepareIngesterForHeadStatistics(t, minSeries, 0, changeRatio, time.Hour, time.Hour)
 
 		pushHeadStatisticsSeries(t, i, "user-1", 0, 5)
 		db := i.getTSDB("user-1")
@@ -7309,32 +7315,35 @@ func TestIngester_refreshHeadStatisticsForAllUsers(t *testing.T) {
 		require.NoError(t, db.generateHeadStatistics())
 		require.Equal(t, uint64(5), db.headSeriesAtLastStatsCollection)
 
-		pushHeadStatisticsSeries(t, i, "user-1", 5, 10)
-		i.refreshHeadStatisticsForAllUsers(t.Context(), true)
-		assertHeadStatisticsChangeRefreshes(t, registry, 1)
-		require.Equal(t, uint64(10), db.headSeriesAtLastStatsCollection)
+		headSeries := 5
+		for _, step := range []struct {
+			name               string
+			headSeries         int
+			expectedRefreshes  int
+			expectedLastSeries uint64
+		}{
+			{name: "crossing the minimum", headSeries: 10, expectedRefreshes: 1, expectedLastSeries: 10},
+			{name: "growth below ratio", headSeries: 14, expectedRefreshes: 1, expectedLastSeries: 10},
+			{name: "growth at ratio", headSeries: 15, expectedRefreshes: 2, expectedLastSeries: 15},
+			{name: "no change", headSeries: 15, expectedRefreshes: 2, expectedLastSeries: 15},
+		} {
+			pushHeadStatisticsSeries(t, i, "user-1", headSeries, step.headSeries)
+			headSeries = step.headSeries
+			i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
+			assertHeadStatisticsChangeRefreshes(t, registry, step.expectedRefreshes, step.name)
+			require.Equal(t, step.expectedLastSeries, db.headSeriesAtLastStatsCollection, step.name)
+		}
 
-		pushHeadStatisticsSeries(t, i, "user-1", 10, 14)
-		i.refreshHeadStatisticsForAllUsers(t.Context(), true)
-		assertHeadStatisticsChangeRefreshes(t, registry, 1)
-		require.Equal(t, uint64(10), db.headSeriesAtLastStatsCollection)
-
-		pushHeadStatisticsSeries(t, i, "user-1", 14, 15)
-		i.refreshHeadStatisticsForAllUsers(t.Context(), true)
-		assertHeadStatisticsChangeRefreshes(t, registry, 2)
-		require.Equal(t, uint64(15), db.headSeriesAtLastStatsCollection)
-
-		i.refreshHeadStatisticsForAllUsers(t.Context(), true)
-		assertHeadStatisticsChangeRefreshes(t, registry, 2)
-
+		// The head can't shrink in this test, so pretend the last collection saw a larger head.
 		db.headSeriesAtLastStatsCollection = 30
-		i.refreshHeadStatisticsForAllUsers(t.Context(), true)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
 		assertHeadStatisticsChangeRefreshes(t, registry, 3)
 		require.Equal(t, uint64(15), db.headSeriesAtLastStatsCollection)
 	})
 
-	t.Run("only changed, minimum change", func(t *testing.T) {
-		i, registry := prepareIngesterForHeadStatistics(t, 10, 10, time.Hour, time.Hour)
+	t.Run("change check, minimum change", func(t *testing.T) {
+		const minSeriesChange = 10
+		i, registry := prepareIngesterForHeadStatistics(t, minSeries, minSeriesChange, changeRatio, time.Hour, time.Hour)
 
 		pushHeadStatisticsSeries(t, i, "user-1", 0, 10)
 		db := i.getTSDB("user-1")
@@ -7342,18 +7351,18 @@ func TestIngester_refreshHeadStatisticsForAllUsers(t *testing.T) {
 		require.NoError(t, db.generateHeadStatistics())
 
 		pushHeadStatisticsSeries(t, i, "user-1", 10, 19)
-		i.refreshHeadStatisticsForAllUsers(t.Context(), true)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
 		assertHeadStatisticsChangeRefreshes(t, registry, 0)
 		require.Equal(t, uint64(10), db.headSeriesAtLastStatsCollection)
 
 		pushHeadStatisticsSeries(t, i, "user-1", 19, 20)
-		i.refreshHeadStatisticsForAllUsers(t.Context(), true)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
 		assertHeadStatisticsChangeRefreshes(t, registry, 1)
 		require.Equal(t, uint64(20), db.headSeriesAtLastStatsCollection)
 	})
 
-	t.Run("all", func(t *testing.T) {
-		i, registry := prepareIngesterForHeadStatistics(t, 10, 0, time.Hour, time.Hour)
+	t.Run("periodic collection ignores the change check", func(t *testing.T) {
+		i, registry := prepareIngesterForHeadStatistics(t, minSeries, 0, changeRatio, time.Hour, time.Hour)
 
 		pushHeadStatisticsSeries(t, i, "user-1", 0, 10)
 		db := i.getTSDB("user-1")
@@ -7362,7 +7371,7 @@ func TestIngester_refreshHeadStatisticsForAllUsers(t *testing.T) {
 		require.Equal(t, uint64(10), db.headSeriesAtLastStatsCollection)
 
 		pushHeadStatisticsSeries(t, i, "user-1", 10, 11)
-		i.refreshHeadStatisticsForAllUsers(t.Context(), false)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), !onlyChanged)
 		assertHeadStatisticsChangeRefreshes(t, registry, 0)
 		require.Equal(t, uint64(11), db.headSeriesAtLastStatsCollection)
 	})
@@ -7419,13 +7428,19 @@ func TestIngester_headStatisticsCollectionFrequency(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				i, registry := prepareIngesterForHeadStatistics(t, 1000, 0, time.Second, changeCheckFrequency)
+				const (
+					collectionFrequency     = time.Second
+					minSeriesAboveTheHead   = 1000
+					changeRatio             = 0.5
+					onePeriodicCollectionIn = collectionFrequency + 400*time.Millisecond
+				)
+				i, registry := prepareIngesterForHeadStatistics(t, minSeriesAboveTheHead, 0, changeRatio, collectionFrequency, changeCheckFrequency)
 
 				pushHeadStatisticsSeries(t, i, "user-1", 0, 5)
 				db := i.getTSDB("user-1")
 				require.NotNil(t, db)
 
-				time.Sleep(1400 * time.Millisecond)
+				time.Sleep(onePeriodicCollectionIn)
 				require.NoError(t, services.StopAndAwaitTerminated(t.Context(), i))
 
 				require.Equal(t, uint64(5), db.headSeriesAtLastStatsCollection)
