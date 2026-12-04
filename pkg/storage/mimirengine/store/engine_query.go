@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/prometheus/prometheus/model/exemplar"
 	promlabels "github.com/prometheus/prometheus/model/labels"
@@ -796,15 +797,31 @@ func chunkEncoding(wire int32) chunkenc.Encoding {
 
 // Querier returns a querier of the head and cold blocks' series in [mint, maxt], like the TSDB's.
 func (e *Engine) Querier(mint, maxt int64) (storage.Querier, error) {
-	return &engineQuerier{e: e, mint: mint, maxt: maxt}, nil
+	// Label lookups read the cold blocks' mapped files like a chunk querier's chunks do: Close leaves them mapped
+	// until the queriers that entered the read guard before it are closed.
+	epoch := e.store.reads.enter()
+	if e.closed.Load() {
+		e.store.reads.leave(epoch)
+		return nil, errEngineClosed
+	}
+	return &engineQuerier{e: e, mint: mint, maxt: maxt, guarded: true, epoch: epoch}, nil
 }
 
 type engineQuerier struct {
 	e          *Engine
 	mint, maxt int64
+	// Whether it entered the read guard, in epoch, and leaves it when closed; a chunk querier's own lookups are in its.
+	guarded bool
+	epoch   uint64
+	closed  atomic.Bool
 }
 
-func (q *engineQuerier) Close() error { return nil }
+func (q *engineQuerier) Close() error {
+	if q.guarded && q.closed.CompareAndSwap(false, true) {
+		q.e.store.reads.leave(q.epoch)
+	}
+	return nil
+}
 
 // limited applies a lookup's limit; like Prometheus, nothing found is nil.
 func limited(values []string, limit int) []string {

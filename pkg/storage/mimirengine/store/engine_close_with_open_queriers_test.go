@@ -70,3 +70,47 @@ func TestEngineCloseKeepsTheChunkFilesOfOpenQueriersMapped(t *testing.T) {
 	require.Equal(t, before, after)
 	require.NoError(t, q.Close())
 }
+
+// Label lookups read the cold blocks' mapped files: closing the engine while a label querier is open, as an ingester
+// that closes its tenants while a label request is served does, must leave them mapped until the querier is closed,
+// and a querier asked for after Close is refused.
+func TestEngineCloseKeepsTheColdBlocksOfOpenLabelQueriersMapped(t *testing.T) {
+	const minute = int64(60_000)
+	base := int64(10) * 60 * minute
+	e, err := OpenEngine(t.TempDir(), "user", EngineOptions{Shards: 1, IdleEvictionMs: 25 * minute, SecondaryHashFunction: secondaryHash})
+	require.NoError(t, err)
+	app := e.Appender(context.Background())
+	_, err = app.Append(0, promlabels.FromStrings("__name__", "metric", "pod", "idle"), 0, base, 1, nil, nil, storage.AppendV2Options{})
+	require.NoError(t, err)
+	_, err = app.Append(0, promlabels.FromStrings("__name__", "metric", "pod", "current"), 0, base+35*minute, 1, nil, nil, storage.AppendV2Options{})
+	require.NoError(t, err)
+	require.NoError(t, app.Commit())
+	require.NoError(t, e.Compact(context.Background()))
+	require.Equal(t, uint64(1), e.NumSeries(), "the idle series is only in a cold block")
+
+	q, err := e.Querier(math.MinInt64, math.MaxInt64)
+	require.NoError(t, err)
+	// A read of an unmapped cold block faults, which would kill the test binary.
+	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+	lookup := func() (values []string, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("looking the label values up: %v", r)
+			}
+		}()
+		values, _, err = q.LabelValues(context.Background(), "pod", nil, promlabels.MustNewMatcher(promlabels.MatchEqual, "__name__", "metric"))
+		return values, err
+	}
+	before, err := lookup()
+	require.NoError(t, err)
+	require.Equal(t, []string{"current", "idle"}, before)
+
+	require.NoError(t, e.Close())
+	after, err := lookup()
+	require.NoError(t, err, "the querier's lookups after the engine closed")
+	require.Equal(t, before, after)
+	require.NoError(t, q.Close())
+
+	_, err = e.Querier(math.MinInt64, math.MaxInt64)
+	require.ErrorIs(t, err, errEngineClosed)
+}
