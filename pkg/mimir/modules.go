@@ -1596,6 +1596,7 @@ func (t *Mimir) initMemberlistKV() (services.Service, error) {
 
 func (t *Mimir) initQueryScheduler() (services.Service, error) {
 	t.Cfg.QueryScheduler.ServiceDiscovery.SchedulerRing.ListenPort = t.Cfg.Server.GRPCListenPort
+	t.Cfg.QueryScheduler.PreferredQueryComponentStrongReadConsistencyEnabled = t.Cfg.Frontend.FrontendV2.StrongReadConsistencyQueueEnabled
 
 	s, err := scheduler.NewScheduler(t.Cfg.QueryScheduler, t.Overrides, util_log.Logger, t.Registerer)
 	if err != nil {

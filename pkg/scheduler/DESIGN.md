@@ -621,7 +621,7 @@ Set `-query-scheduler.preferred-query-component-enabled=true` to use this algori
 It is experimental and disabled by default.
 The algorithm of the querier-worker partition above is the queue priority algorithm, `ConsumerWorkerQueuePriorityAlgo`.
 The algorithm of this section is the preferred node algorithm, `ConsumerWorkerPreferredNodeAlgo`.
-Set `-query-scheduler.preferred-query-component-strong-read-consistency-enabled=true` as well to add the `strong-read-consistency` entry, see Strong Read Consistency Entry.
+Set `-query-frontend.strong-read-consistency-queue-enabled=true` on the query-scheduler as well to add the `strong-read-consistency` entry, see Strong Read Consistency Entry.
 
 #### Problem: the Worker ID Mapping Changes with the Node Set
 
@@ -784,7 +784,7 @@ A query-scheduler that is not in use gets 4 connections.
 More connections give more workers that prefer a query component, in the order of the preferred node list.
 With 6 connections, 2 workers prefer `ingester` and 2 prefer `store-gateway`, see Workers per Querier.
 
-4 or more contiguous worker IDs, or 5 or more with `-query-scheduler.preferred-query-component-strong-read-consistency-enabled`, give each query component a worker that prefers it.
+4 or more contiguous worker IDs, or 5 or more with the strong read consistency entry, give each query component a worker that prefers it.
 With preferred query components, the worker IDs of a querier stay contiguous from 0:
 
 - The querier changes its number of connections when the query-schedulers in use change.
@@ -836,7 +836,8 @@ With `-query-frontend.strong-read-consistency-queue-enabled`, the query-frontend
 With the preferred node list of 4 entries, the query-scheduler files these requests under `unknown`, see Caveats.
 A querier with `-querier.strong-read-consistency-queue-enabled` opens at least 5 connections to each query-scheduler, and its worker 4 maps to `ingester`.
 
-`-query-scheduler.preferred-query-component-strong-read-consistency-enabled` puts `strong-read-consistency` before `unknown` in the preferred node list:
+The query-scheduler also reads `-query-frontend.strong-read-consistency-queue-enabled`.
+With preferred query components, this flag puts `strong-read-consistency` before `unknown` in the preferred node list:
 `[ingester, store-gateway, ingester-and-store-gateway, strong-read-consistency, unknown]`.
 The worker ID modulo 5 then selects the preferred node.
 
@@ -861,14 +862,19 @@ Enable the flags in this order:
 1. `-querier.strong-read-consistency-queue-enabled` on every querier.
    Each querier then opens at least 5 connections to each query-scheduler.
    After step 2, a querier with 4 connections has no worker that prefers `unknown`.
-1. `-query-scheduler.preferred-query-component-strong-read-consistency-enabled` on every query-scheduler.
+1. `-query-frontend.strong-read-consistency-queue-enabled` on every query-scheduler.
    Before the next step, the `strong-read-consistency` queue gets no requests, so worker 3 always walks.
 1. `-query-frontend.strong-read-consistency-queue-enabled` on every query-frontend.
    If this step comes before step 2 while preferred query components are on, the query-scheduler files strong read consistency requests under `unknown`.
    When ingesters lag, these requests then delay the `unknown` requests.
 
-If the query-frontend flag is already on, do step 1 first.
-Then enable `-query-scheduler.preferred-query-component-enabled` and `-query-scheduler.preferred-query-component-strong-read-consistency-enabled` together.
+The Helm chart renders one configuration file for all components.
+When that file sets `frontend.strong_read_consistency_queue_enabled`, the query-schedulers and the query-frontends get it in the same rollout.
+During that rollout, a query-scheduler without the entry files strong read consistency requests under `unknown`.
+A query-scheduler with the entry and no strong read consistency requests lets worker 3 walk.
+
+If the query-frontend flag is already on for the query-frontends, do step 1 first.
+Then enable `-query-scheduler.preferred-query-component-enabled` and `-query-frontend.strong-read-consistency-queue-enabled` together on every query-scheduler.
 
 #### Simulation
 

@@ -160,7 +160,7 @@ func TestSchedulerQueue_StrongReadConsistencyRequestGoesToItsOwnQueueNode(t *tes
 
 // With -query-scheduler.preferred-query-component-enabled, worker 0 of a querier dequeues from the ingester queue first.
 // Without it, worker 0 dequeues from the queue that the tree created first.
-// -query-scheduler.preferred-query-component-strong-read-consistency-enabled alone changes nothing.
+// -query-frontend.strong-read-consistency-queue-enabled alone changes nothing.
 // With both flags, worker 3 dequeues from the strong-read-consistency queue first, and worker 4 dequeues from the
 // unknown queue first.
 // With only -query-scheduler.preferred-query-component-enabled, the queue files a strong read consistency request under
