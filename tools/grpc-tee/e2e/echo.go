@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -34,14 +35,31 @@ func (b *echoBackend) Name() string           { return b.name }
 func (b *echoBackend) Conn() *grpc.ClientConn { return b.conn }
 
 type echoFrameServer struct {
-	recorder callRecorder
+	grpcServer *grpc.Server
+	recorder   callRecorder
+	wg         sync.WaitGroup
+
+	delayMs          int64
+	crashAfterFrames int
 }
 
 func (s *echoFrameServer) RecordedCalls() []recordedCall {
 	return s.recorder.all()
 }
 
+func (s *echoFrameServer) Wait() {
+	s.wg.Wait()
+}
+
+// Crash stops the gRPC server immediately.
+// It cancels active streams and closes the listener.
+func (s *echoFrameServer) Crash() { s.grpcServer.Stop() }
+
 func (s *echoFrameServer) Echo(_ any, stream grpc.ServerStream) error {
+	if s.delayMs > 0 {
+		time.Sleep(time.Duration(s.delayMs) * time.Millisecond)
+	}
+
 	fullMethod, ok := grpc.MethodFromServerStream(stream)
 	if !ok {
 		return status.Errorf(codes.Internal, "ServerTransportStream not found in context")
@@ -76,6 +94,11 @@ func (s *echoFrameServer) Echo(_ any, stream grpc.ServerStream) error {
 			return err
 		}
 		frameCount++
+
+		if s.crashAfterFrames > 0 && frameCount == s.crashAfterFrames {
+			s.wg.Go(func() { s.Crash() }) // Stop in a goroutine so handler can return.
+			return status.Error(codes.Unavailable, "simulated crash")
+		}
 	}
 }
 
