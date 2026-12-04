@@ -4,6 +4,7 @@ package store
 
 import (
 	"cmp"
+	"hash/maphash"
 	"math"
 	"slices"
 	"sync"
@@ -74,6 +75,8 @@ func (e *Engine) AppendFloats(timeseries []mimirpb.PreallocTimeseries, indices, 
 type floatSource interface {
 	// pairs appends the series' label pairs to into, and returns its metric name.
 	pairs(index int, into [][2]string) ([][2]string, string)
+	// metricName is the series' metric name, without its other labels.
+	metricName(index int) string
 	samples(index int) []mimirpb.Sample
 }
 
@@ -89,6 +92,15 @@ func (s adapterSource) pairs(index int, into [][2]string) ([][2]string, string) 
 		}
 	}
 	return into, name
+}
+
+func (s adapterSource) metricName(index int) string {
+	for _, adapter := range s[index].Labels {
+		if adapter.Name == metricNameLabel {
+			return adapter.Value
+		}
+	}
+	return ""
 }
 
 func (s adapterSource) samples(index int) []mimirpb.Sample { return s[index].Samples }
@@ -156,19 +168,29 @@ func (e *Engine) appendFloats(source floatSource, indices, deferred []int, minTi
 	// The first entry of each series that isn't appended here, by the series' hash: its later entries aren't either. A
 	// shard's entries are appended in the order of the request, and a series' entries are all in one shard.
 	var after map[uint64]int
+	// Hashing every deferred entry's labels, for the few requests with a series in more than one entry, made a record
+	// with a histogram in every fourth series a fifth slower to append here (BenchmarkIngestRecordMixed). A series'
+	// entries share its metric name: the labels are hashed only once an entry appended here has a deferred one's name.
+	deferredNames := &buffers.deferredNames
 	for _, index := range deferred {
+		deferredNames.add(source.metricName(index))
+	}
+	afterDeferred := func() {
+		deferredNames.reset()
 		if after == nil {
 			after = make(map[uint64]int, len(deferred))
 		}
-		buffers.labelPairs, _ = source.pairs(index, buffers.labelPairs[:0])
-		var hash uint64
-		if adapterHashMatches() {
-			hash = labels.HashPairs(buffers.labelPairs)
-		} else {
-			hash = pairsLabels(&builder, buffers.labelPairs).Hash()
-		}
-		if at, ok := after[hash]; !ok || index < at {
-			after[hash] = index
+		for _, index := range deferred {
+			buffers.labelPairs, _ = source.pairs(index, buffers.labelPairs[:0])
+			var hash uint64
+			if adapterHashMatches() {
+				hash = labels.HashPairs(buffers.labelPairs)
+			} else {
+				hash = pairsLabels(&builder, buffers.labelPairs).Hash()
+			}
+			if at, ok := after[hash]; !ok || index < at {
+				after[hash] = index
+			}
 		}
 	}
 	for _, index := range indices {
@@ -384,6 +406,9 @@ func (e *Engine) appendFloats(source floatSource, indices, deferred []int, minTi
 						}
 						layout[chunkAt+k] = location
 					}
+					if !deferredNames.empty() && deferredNames.mayHave(prep.name) {
+						afterDeferred()
+					}
 					if at, ok := after[prep.hash]; ok && at < prep.index {
 						leftover = append(leftover, prep.index)
 						continue
@@ -409,7 +434,7 @@ func (e *Engine) appendFloats(source floatSource, indices, deferred []int, minTi
 					oldIngested := ingested
 					// Every sample is checked against what the series held before the batch, as an appender does at
 					// Append, and the ones that passed are applied in order, as it does at Commit.
-					last := lastOf(&entry.series, state.disk)
+					last := lastOf(&entry.series, e.store)
 					accepted = accepted[:0]
 					acceptedInOrder := true
 					for _, sample := range seriesSamples {
@@ -565,6 +590,7 @@ type floatScratch struct {
 	accepted      []mimirpb.Sample
 	touched       []floatIngested
 	pending, busy []int
+	deferredNames nameFilter
 }
 
 func (s *floatScratch) reset() {
@@ -572,6 +598,51 @@ func (s *floatScratch) reset() {
 	clear(s.failures)
 	clear(s.accepted)
 	clear(s.labelPairs)
+	s.deferredNames.reset()
+}
+
+// nameFilter is a Bloom filter of metric names: a lookup is a hash of the name and two bit reads, and it is cleared
+// by clearing the words it set. With two bits of 64Ki per name, a hundred names set let another name pass about once
+// in two hundred thousand.
+type nameFilter struct {
+	bits []uint64
+	set  []uint32
+}
+
+const nameFilterBits = 1 << 16
+
+var nameFilterSeed = maphash.MakeSeed()
+
+func nameFilterBitsOf(name string) (uint32, uint32) {
+	h := maphash.String(nameFilterSeed, name)
+	return uint32(h) % nameFilterBits, uint32(h>>32) % nameFilterBits
+}
+
+func (f *nameFilter) add(name string) {
+	if f.bits == nil {
+		f.bits = make([]uint64, nameFilterBits/64)
+	}
+	first, second := nameFilterBitsOf(name)
+	for _, bit := range [2]uint32{first, second} {
+		if f.bits[bit/64]&(1<<(bit%64)) == 0 {
+			f.bits[bit/64] |= 1 << (bit % 64)
+			f.set = append(f.set, bit/64)
+		}
+	}
+}
+
+func (f *nameFilter) empty() bool { return len(f.set) == 0 }
+
+func (f *nameFilter) mayHave(name string) bool {
+	first, second := nameFilterBitsOf(name)
+	return f.bits[first/64]&(1<<(first%64)) != 0 && f.bits[second/64]&(1<<(second%64)) != 0
+}
+
+func (f *nameFilter) reset() {
+	for _, word := range f.set {
+		f.bits[word] = 0
+	}
+	f.set = f.set[:0]
 }
 
 // lookupBatch is how many series of a shard the float fast path looks up together: about what the processor's

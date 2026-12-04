@@ -83,6 +83,19 @@ func (s *rw2Source) symbol(ref uint32) (string, bool) {
 	return s.symbols[ref], true
 }
 
+func (s *rw2Source) metricName(index int) string {
+	series := &s.series[index]
+	refs := s.refs[series.refsAt:series.refsTo]
+	for at := 0; at+1 < len(refs); at += 2 {
+		// References were checked when the record was read.
+		if labelName, _ := s.symbol(refs[at]); labelName == metricNameLabel {
+			value, _ := s.symbol(refs[at+1])
+			return value
+		}
+	}
+	return ""
+}
+
 func (s *rw2Source) pairs(index int, into [][2]string) ([][2]string, string) {
 	series := &s.series[index]
 	var name string
