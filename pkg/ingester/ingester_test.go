@@ -7263,6 +7263,180 @@ func mockWriteRequest(t testing.TB, lbls labels.Labels, value float64, timestamp
 	return req
 }
 
+func TestIngester_refreshHeadStatisticsForAllUsers(t *testing.T) {
+	const (
+		minSeries       = 10
+		minSeriesChange = 6
+		changeRatio     = 0.5
+		onlyChanged     = true
+	)
+
+	t.Run("change check uses the configured ratio and minimum change", func(t *testing.T) {
+		i, registry := prepareIngesterForHeadStatistics(t, minSeries, minSeriesChange, changeRatio, time.Hour, time.Hour)
+
+		pushHeadStatisticsSeries(t, i, "user-1", 0, 10)
+		db := i.getTSDB("user-1")
+		require.NotNil(t, db)
+		require.NoError(t, db.generateHeadStatistics())
+		require.Equal(t, uint64(10), db.headSeriesAtLastStatsCollection)
+
+		// 15 series, 5 more than at the last collection (0.5): reaches the ratio but not the minimum change, so no collection.
+		pushHeadStatisticsSeries(t, i, "user-1", 10, 15)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
+		assertHeadStatisticsChangeRefreshes(t, registry, 0)
+		require.Equal(t, uint64(10), db.headSeriesAtLastStatsCollection)
+
+		// 16 series, 6 more than at the last collection (0.6): reaches both, so the statistics are collected again.
+		pushHeadStatisticsSeries(t, i, "user-1", 15, 16)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
+		assertHeadStatisticsChangeRefreshes(t, registry, 1)
+		require.Equal(t, uint64(16), db.headSeriesAtLastStatsCollection)
+
+		// 23 series, 7 more than at the last collection (0.44): reaches the minimum change but not the ratio, so no collection.
+		pushHeadStatisticsSeries(t, i, "user-1", 16, 23)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
+		assertHeadStatisticsChangeRefreshes(t, registry, 1)
+		require.Equal(t, uint64(16), db.headSeriesAtLastStatsCollection)
+
+		// 24 series, 8 more than at the last collection (0.5): reaches both, so the statistics are collected again.
+		pushHeadStatisticsSeries(t, i, "user-1", 23, 24)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
+		assertHeadStatisticsChangeRefreshes(t, registry, 2)
+		require.Equal(t, uint64(24), db.headSeriesAtLastStatsCollection)
+	})
+
+	t.Run("periodic collection ignores the change check", func(t *testing.T) {
+		i, registry := prepareIngesterForHeadStatistics(t, minSeries, minSeriesChange, changeRatio, time.Hour, time.Hour)
+
+		pushHeadStatisticsSeries(t, i, "user-1", 0, 10)
+		db := i.getTSDB("user-1")
+		require.NotNil(t, db)
+		require.NoError(t, db.generateHeadStatistics())
+		require.Equal(t, uint64(10), db.headSeriesAtLastStatsCollection)
+
+		pushHeadStatisticsSeries(t, i, "user-1", 10, 11)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), !onlyChanged)
+		assertHeadStatisticsChangeRefreshes(t, registry, 0)
+		require.Equal(t, uint64(11), db.headSeriesAtLastStatsCollection)
+	})
+}
+
+func TestShouldRefreshHeadStatistics(t *testing.T) {
+	tests := map[string]struct {
+		current         uint64
+		last            uint64
+		minSeries       uint64
+		minSeriesChange uint64
+		ratio           float64
+		expected        bool
+	}{
+		"below threshold":                      {current: 9_999, last: 0, minSeries: 10_000, ratio: 0.5, expected: false},
+		"first crossing from empty head":       {current: 10_000, last: 0, minSeries: 10_000, ratio: 0.5, expected: true},
+		"crossing from below threshold":        {current: 10_000, last: 5_000, minSeries: 10_000, ratio: 0.5, expected: true},
+		"crossing down below threshold":        {current: 9_999, last: 10_000, minSeries: 10_000, ratio: 0.5, expected: true},
+		"both below threshold, growth":         {current: 9_999, last: 5_000, minSeries: 10_000, ratio: 0.5, expected: false},
+		"both below threshold, shrink":         {current: 5_000, last: 9_999, minSeries: 10_000, ratio: 0.5, expected: false},
+		"growth below ratio":                   {current: 29_999, last: 20_000, minSeries: 10_000, ratio: 0.5, expected: false},
+		"growth at ratio":                      {current: 30_000, last: 20_000, minSeries: 10_000, ratio: 0.5, expected: true},
+		"no change":                            {current: 20_000, last: 20_000, minSeries: 10_000, ratio: 0.5, expected: false},
+		"shrink below ratio":                   {current: 20_001, last: 30_000, minSeries: 10_000, ratio: 0.5, expected: false},
+		"shrink at ratio":                      {current: 20_000, last: 30_000, minSeries: 10_000, ratio: 0.5, expected: true},
+		"growth below small ratio":             {current: 109_999, last: 100_000, minSeries: 10_000, ratio: 0.1, expected: false},
+		"growth at small ratio":                {current: 110_000, last: 100_000, minSeries: 10_000, ratio: 0.1, expected: true},
+		"shrink below small ratio":             {current: 100_001, last: 110_000, minSeries: 10_000, ratio: 0.1, expected: false},
+		"shrink at small ratio":                {current: 100_000, last: 110_000, minSeries: 10_000, ratio: 0.1, expected: true},
+		"zero threshold, empty head":           {current: 0, last: 0, minSeries: 0, ratio: 0.5, expected: false},
+		"zero threshold, no change":            {current: 100, last: 100, minSeries: 0, ratio: 0.5, expected: false},
+		"zero threshold, first series":         {current: 1, last: 0, minSeries: 0, ratio: 0.5, expected: true},
+		"zero threshold, shrink at ratio":      {current: 100, last: 150, minSeries: 0, ratio: 0.5, expected: true},
+		"zero threshold, empty again":          {current: 0, last: 100, minSeries: 0, ratio: 0.5, expected: true},
+		"growth at ratio below minimum change": {current: 30_000, last: 20_000, minSeries: 10_000, minSeriesChange: 10_001, ratio: 0.5, expected: false},
+		"growth at ratio and minimum change":   {current: 30_000, last: 20_000, minSeries: 10_000, minSeriesChange: 10_000, ratio: 0.5, expected: true},
+		"shrink at ratio below minimum change": {current: 20_000, last: 30_000, minSeries: 10_000, minSeriesChange: 10_001, ratio: 0.5, expected: false},
+		"crossing below minimum change":        {current: 10_001, last: 9_999, minSeries: 10_000, minSeriesChange: 100, ratio: 0.5, expected: false},
+		"crossing at minimum change":           {current: 10_099, last: 9_999, minSeries: 10_000, minSeriesChange: 100, ratio: 0.5, expected: true},
+		"crossing down below minimum change":   {current: 9_999, last: 10_001, minSeries: 10_000, minSeriesChange: 100, ratio: 0.5, expected: false},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, shouldRefreshHeadStatistics(tc.current, tc.last, tc.minSeries, tc.minSeriesChange, tc.ratio))
+		})
+	}
+}
+
+func TestIngester_periodicHeadStatisticsCollection(t *testing.T) {
+	for name, tc := range map[string]struct {
+		changeCheckFrequency    time.Duration
+		expectedChangeRefreshes int
+	}{
+		"runs both on their own schedules":                           {changeCheckFrequency: 900 * time.Millisecond, expectedChangeRefreshes: 1},
+		"runs only the collection when the change check is disabled": {changeCheckFrequency: 0, expectedChangeRefreshes: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const (
+					minSeries           = 5
+					changeRatio         = 0.5
+					collectionFrequency = time.Second
+				)
+				i, registry := prepareIngesterForHeadStatistics(t, minSeries, 0, changeRatio, collectionFrequency, tc.changeCheckFrequency)
+
+				// 5 series cross the minimum, so the change check at 900ms collects the statistics again.
+				pushHeadStatisticsSeries(t, i, "user-1", 0, 5)
+				db := i.getTSDB("user-1")
+				require.NotNil(t, db)
+				time.Sleep(950 * time.Millisecond)
+				assertHeadStatisticsChangeRefreshes(t, registry, tc.expectedChangeRefreshes)
+
+				// 1 more series is below the ratio, so only the periodic collection at 1s sees 6 series.
+				pushHeadStatisticsSeries(t, i, "user-1", 5, 6)
+				time.Sleep(450 * time.Millisecond)
+				require.NoError(t, services.StopAndAwaitTerminated(t.Context(), i))
+
+				assertHeadStatisticsChangeRefreshes(t, registry, tc.expectedChangeRefreshes)
+				require.Equal(t, uint64(6), db.headSeriesAtLastStatsCollection)
+			})
+		})
+	}
+}
+
+func prepareIngesterForHeadStatistics(t *testing.T, minSeries, minSeriesChange uint64, changeRatio float64, collectionFrequency, changeCheckFrequency time.Duration) (*Ingester, *prometheus.Registry) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled = true
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.MinSeriesPerBlockForQueryPlanning = minSeries
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsCollectionFrequency = collectionFrequency
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsChangeCheckFrequency = changeCheckFrequency
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsChangeRatio = changeRatio
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsChangeMinSeries = minSeriesChange
+
+	registry := prometheus.NewPedanticRegistry()
+	i, r, err := prepareIngesterWithBlocksStorage(t, cfg, nil, registry)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+	return i, registry
+}
+
+func pushHeadStatisticsSeries(t testing.TB, i *Ingester, userID string, from, to int) {
+	ctx := user.InjectOrgID(t.Context(), userID)
+	for n := from; n < to; n++ {
+		lbls := labels.FromStrings(model.MetricNameLabel, "test_metric", "series", strconv.Itoa(n))
+		_, err := i.Push(ctx, mockWriteRequest(t, lbls, 1, int64(n)))
+		require.NoError(t, err)
+	}
+}
+
+func assertHeadStatisticsChangeRefreshes(t *testing.T, registry *prometheus.Registry, expected int) {
+	t.Helper()
+	const metricName = "cortex_ingester_head_statistics_change_refreshes_total"
+	expectedMetrics := fmt.Sprintf(`
+		# HELP %[1]s Total number of head statistics collections triggered by a change in the head series count.
+		# TYPE %[1]s counter
+		%[1]s %[2]d
+	`, metricName, expected)
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expectedMetrics), metricName))
+}
+
 func prepareHealthyIngester(b testing.TB, mutateLimits func(*validation.Limits)) *Ingester {
 	cfg := defaultIngesterTestConfig(b)
 	limits := defaultLimitsTestConfig()

@@ -6967,6 +6967,26 @@ tsdb:
     # CLI flag: -blocks-storage.tsdb.index-lookup-planning.statistics-collection-frequency
     [statistics_collection_frequency: <duration> | default = 1h]
 
+    # (experimental) How frequently to check whether a tenant's head series
+    # count has changed enough since its statistics were last collected to
+    # collect them again. 0 to disable.
+    # CLI flag: -blocks-storage.tsdb.index-lookup-planning.statistics-change-check-frequency
+    [statistics_change_check_frequency: <duration> | default = 0s]
+
+    # (experimental) Change of the head series count since the last statistics
+    # collection, as a ratio, at or above which statistics are collected again.
+    # The ratio applies to growth and to shrinkage. For example, 0.5 collects
+    # again when the head grows to 1.5 times its size, or shrinks to two thirds
+    # of its size.
+    # CLI flag: -blocks-storage.tsdb.index-lookup-planning.statistics-change-ratio
+    [statistics_change_ratio: <float> | default = 0.5]
+
+    # (experimental) Minimum change of the head series count since the last
+    # statistics collection for the change check to collect statistics. 0 for no
+    # minimum.
+    # CLI flag: -blocks-storage.tsdb.index-lookup-planning.statistics-change-min-series
+    [statistics_change_min_series: <int> | default = 0]
+
   offset_catalogue:
     # (experimental) Controls the maintaining of kafka offset catalogue per
     # block.
