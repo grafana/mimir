@@ -251,6 +251,10 @@ func TestCases(metricSizes []int) []BenchCase {
 		{
 			Expr: "sum(sum_over_time(a_X[10m:3m]))",
 		},
+		// A long subquery range with a short subquery step, so each parent step covers many inner steps.
+		{
+			Expr: "max_over_time(a_X[1d:1m])",
+		},
 		// Unary operators.
 		{
 			Expr: "-a_X",
