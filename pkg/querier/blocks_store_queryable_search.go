@@ -40,6 +40,11 @@ var errMissingSearchHeader = errors.New("store-gateway omitted the header batch 
 // results on the header batch would be silently dropped.
 var errUnexpectedResultsInSearchHeader = errors.New("store-gateway sent results on the Search* header batch (the header batch must carry only response_hints.queried_blocks)")
 
+// errSearchCursorNotApplied fails a cursor search when a store-gateway returns
+// results without applying the cursor. Such a store-gateway ignores
+// resume_after and returns the first page again.
+var errSearchCursorNotApplied = errors.New("a store-gateway ignored the search cursor, possibly because it runs an older version")
+
 // searchWarning lifts a wire warning string to an error without the per-call
 // allocation of errors.New. Used to feed annotations.Annotations.Add.
 type searchWarning string
@@ -305,7 +310,7 @@ func (q *blocksStoreQuerier) openSearchLabelNamesStream(
 		streamCancel(err)
 		return nil, nil, shouldRetry(err), err
 	}
-	source, myBlocks, retriable, err := readSGSearchHeader(gCtx, stream, streamCancel)
+	source, myBlocks, retriable, err := readSGSearchHeader(gCtx, stream, req.Filter != nil && req.Filter.ResumeAfter != "", streamCancel)
 	if err != nil {
 		return nil, nil, retriable, err
 	}
@@ -334,7 +339,7 @@ func (q *blocksStoreQuerier) openSearchLabelValuesStream(
 		streamCancel(err)
 		return nil, nil, shouldRetry(err), err
 	}
-	source, myBlocks, retriable, err := readSGSearchHeader(gCtx, stream, streamCancel)
+	source, myBlocks, retriable, err := readSGSearchHeader(gCtx, stream, req.Filter != nil && req.Filter.ResumeAfter != "", streamCancel)
 	if err != nil {
 		return nil, nil, retriable, err
 	}
@@ -354,6 +359,7 @@ func (q *blocksStoreQuerier) openSearchLabelValuesStream(
 // live source is constructed, so any results on it would be silently
 // dropped. A header batch may itself carry warnings, which are seeded into
 // the adapter so they are still surfaced to the merger's Warnings().
+// cursorSent tells the live source that the request carries a cursor.
 //
 // gCtx is the errgroup ctx. The pre-Recv check bails without reading when a
 // peer goroutine has already errored. A watcher goroutine then propagates any
@@ -364,7 +370,7 @@ func (q *blocksStoreQuerier) openSearchLabelValuesStream(
 // results would be discarded. On the success path the deferred close exits
 // the watcher before the live source is handed to the caller, so a healthy
 // stream is never cancelled by the watcher.
-func readSGSearchHeader(gCtx context.Context, stream sgSearchStream, streamCancel context.CancelCauseFunc) (storage.SearchResultSet, []ulid.ULID, bool, error) {
+func readSGSearchHeader(gCtx context.Context, stream sgSearchStream, cursorSent bool, streamCancel context.CancelCauseFunc) (storage.SearchResultSet, []ulid.ULID, bool, error) {
 	if err := gCtx.Err(); err != nil {
 		streamCancel(err)
 		return nil, nil, false, err
@@ -396,7 +402,7 @@ func readSGSearchHeader(gCtx context.Context, stream sgSearchStream, streamCance
 		streamCancel(err)
 		return nil, nil, false, errors.Wrap(err, "failed to parse queried block IDs from search header")
 	}
-	source := newSGSearchResultSet(stream, func() { streamCancel(nil) }, headerWarnings(header))
+	source := newSGSearchResultSet(stream, cursorSent, func() { streamCancel(nil) }, headerWarnings(header))
 	return source, myBlocks, false, nil
 }
 
@@ -428,9 +434,13 @@ func closeSearchResultSets(sources []storage.SearchResultSet) {
 // per-batch warnings accumulate across the full stream, including
 // warning-only trailer batches. Not safe for concurrent use; cancel runs on
 // Close to tear down the RPC.
+//
+// When cursorSent is true, a batch with results and without CursorApplied
+// fails the result set with errSearchCursorNotApplied.
 type sgSearchResultSet struct {
-	stream sgSearchStream
-	cancel func()
+	stream     sgSearchStream
+	cursorSent bool
+	cancel     func()
 
 	batch *storepb.SearchResultBatch
 	idx   int
@@ -441,8 +451,8 @@ type sgSearchResultSet struct {
 	done     bool
 }
 
-func newSGSearchResultSet(stream sgSearchStream, cancel func(), warnings annotations.Annotations) *sgSearchResultSet {
-	return &sgSearchResultSet{stream: stream, cancel: cancel, warnings: warnings}
+func newSGSearchResultSet(stream sgSearchStream, cursorSent bool, cancel func(), warnings annotations.Annotations) *sgSearchResultSet {
+	return &sgSearchResultSet{stream: stream, cursorSent: cursorSent, cancel: cancel, warnings: warnings}
 }
 
 // Next advances and caches the result in s.cur so At is idempotent. Mirrors
@@ -471,6 +481,10 @@ func (s *sgSearchResultSet) Next() bool {
 			s.warnings.Add(searchWarning(w))
 		}
 		if len(batch.Results) > 0 {
+			if s.cursorSent && !batch.CursorApplied {
+				s.err = errSearchCursorNotApplied
+				return false
+			}
 			s.batch = batch
 			r := batch.Results[0]
 			s.cur = storage.SearchResult{Value: r.Value, Score: r.Score}
@@ -573,16 +587,12 @@ func blockIDsToBlockMatchers(blockIDs []ulid.ULID) []storepb.LabelMatcher {
 	}
 }
 
-// paramsToSGProto returns nil for nil Params and for Params with neither terms
-// nor an expression. An unknown FuzzAlg is an error, so that an algorithm with
-// no wire value is not sent as subsequence.
-//
-// It does not send the cursor of p yet, because a store-gateway that predates
-// cursors would ignore it. The change that sends it must also send a filter
-// for Params without terms or an expression, since a cursor search can have
-// neither.
+// paramsToSGProto returns nil for nil Params and for Params with no terms, no
+// expression and no cursor. A cursor search can have no terms, so the cursor
+// alone also gets a filter. An unknown FuzzAlg is an error, so that an
+// algorithm with no wire value is not sent as subsequence.
 func paramsToSGProto(p *streaminglabelvalues.Params) (*storepb.SearchFilter, error) {
-	if p == nil || (len(p.Terms) == 0 && p.Expression() == "") {
+	if p == nil || (len(p.Terms) == 0 && p.Expression() == "" && p.ResumeAfter == "") {
 		return nil, nil
 	}
 	wf := &storepb.SearchFilter{
@@ -590,6 +600,8 @@ func paramsToSGProto(p *streaminglabelvalues.Params) (*storepb.SearchFilter, err
 		Expression:      p.Expression(),
 		CaseInsensitive: !p.CaseSensitive,
 		FuzzThreshold:   int32(p.FuzzThreshold),
+		ResumeAfter:     p.ResumeAfter,
+		ScoreAfter:      p.ScoreAfter,
 	}
 	switch p.FuzzAlg {
 	case streaminglabelvalues.FuzzAlgJaroWinkler:
