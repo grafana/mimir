@@ -29,6 +29,7 @@ import (
 	"github.com/prometheus/common/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 
 	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/ingester"
@@ -575,4 +576,25 @@ func TestMimir_CreateQueryFrontendPromQLEngineOptions_CardinalityEstimationUsesC
 
 	assert.Contains(t, mimir.QueryFrontendCardinalityCacheClient.(*cache.MockCache).GetItems(), "key")
 	assert.Empty(t, mimir.QueryFrontendCacheClient.(*cache.MockCache).GetItems())
+}
+
+func TestMimir_InitQueryScheduler_ReadsQueryFrontendStrongReadConsistencyQueueFlag(t *testing.T) {
+	for name, enabled := range map[string]bool{"query-frontend flag disabled": false, "query-frontend flag enabled": true} {
+		t.Run(name, func(t *testing.T) {
+			cfg := newDefaultConfig()
+			cfg.Frontend.FrontendV2.StrongReadConsistencyQueueEnabled = enabled
+
+			mimir := &Mimir{
+				Cfg:        *cfg,
+				Registerer: prometheus.NewPedanticRegistry(),
+				Server:     &server.Server{HTTP: mux.NewRouter(), GRPC: grpc.NewServer()},
+			}
+			_, err := mimir.initAPI()
+			require.NoError(t, err)
+
+			_, err = mimir.initQueryScheduler()
+			require.NoError(t, err)
+			require.Equal(t, enabled, mimir.Cfg.QueryScheduler.PreferredQueryComponentStrongReadConsistencyEnabled)
+		})
+	}
 }
