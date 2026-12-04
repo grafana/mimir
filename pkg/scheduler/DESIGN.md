@@ -621,7 +621,7 @@ Set `-query-scheduler.preferred-query-component-enabled=true` to use this algori
 It is experimental and disabled by default.
 The algorithm of the querier-worker partition above is the queue priority algorithm, `ConsumerWorkerQueuePriorityAlgo`.
 The algorithm of this section is the preferred node algorithm, `ConsumerWorkerPreferredNodeAlgo`.
-Set `-query-frontend.strong-read-consistency-queue-enabled=true` on the query-scheduler as well to add the `strong-read-consistency` entry, see Strong Read Consistency Entry.
+Set `-query-scheduler.strong-read-consistency-queue-enabled=true` as well to add the `strong-read-consistency` entry, see Strong Read Consistency Entry.
 
 #### Problem: the Worker ID Mapping Changes with the Node Set
 
@@ -838,8 +838,7 @@ With `-query-frontend.strong-read-consistency-queue-enabled`, the query-frontend
 With the preferred node list of 4 entries, the query-scheduler files these requests under `unknown`, see Caveats.
 A querier with `-querier.strong-read-consistency-queue-enabled` opens at least 5 connections to each query-scheduler, and its worker 4 maps to `ingester`.
 
-The query-scheduler also reads `-query-frontend.strong-read-consistency-queue-enabled`.
-With preferred query components, this flag puts `strong-read-consistency` before `unknown` in the preferred node list:
+With preferred query components, `-query-scheduler.strong-read-consistency-queue-enabled` puts `strong-read-consistency` before `unknown` in the preferred node list:
 `[ingester, store-gateway, ingester-and-store-gateway, strong-read-consistency, unknown]`.
 The worker ID modulo 5 then selects the preferred node.
 
@@ -864,26 +863,21 @@ Enable the flags in this order:
 1. `-querier.strong-read-consistency-queue-enabled` on every querier.
    Each querier then opens at least 5 connections to each query-scheduler.
    After step 2, a querier with 4 connections has no worker that prefers `unknown`.
-1. `-query-frontend.strong-read-consistency-queue-enabled` on every query-scheduler.
+1. `-query-scheduler.strong-read-consistency-queue-enabled` on every query-scheduler.
    Before the next step, the `strong-read-consistency` queue gets no requests, so worker 3 always walks.
 1. `-query-frontend.strong-read-consistency-queue-enabled` on every query-frontend.
    If this step comes before step 2 while preferred query components are on, the query-scheduler files strong read consistency requests under `unknown`.
    When ingesters lag, these requests then delay the `unknown` requests.
 
-The Helm chart renders one configuration file for all components.
-When that file sets `frontend.strong_read_consistency_queue_enabled`, the query-schedulers and the query-frontends get it in the same rollout.
-During that rollout, a query-scheduler without the entry files strong read consistency requests under `unknown`.
-A query-scheduler with the entry and no strong read consistency requests lets worker 3 walk.
-
 If the query-frontend flag is already on for the query-frontends, do step 1 first.
-Then enable `-query-scheduler.preferred-query-component-enabled` and `-query-frontend.strong-read-consistency-queue-enabled` together on every query-scheduler.
+Then enable `-query-scheduler.preferred-query-component-enabled` and `-query-scheduler.strong-read-consistency-queue-enabled` together on every query-scheduler.
 
 To roll back, disable the flags in the reverse order:
 
 1. `-query-frontend.strong-read-consistency-queue-enabled` on every query-frontend.
    The query-frontends then send strong read consistency requests to the queue of their query component.
    The requests in the `strong-read-consistency` queue stay there until workers dequeue them.
-1. `-query-frontend.strong-read-consistency-queue-enabled` on every query-scheduler.
+1. `-query-scheduler.strong-read-consistency-queue-enabled` on every query-scheduler.
    If this step comes before step 1, the query-scheduler files strong read consistency requests under `unknown`.
 1. Optional: `-querier.strong-read-consistency-queue-enabled` on every querier.
    If this step comes before step 2, a querier with 4 connections has no worker that prefers `unknown`.
