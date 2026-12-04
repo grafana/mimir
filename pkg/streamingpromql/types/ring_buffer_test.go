@@ -1121,6 +1121,96 @@ func TestHPointRingBuffer_EquivalentFloatSampleCountUntil(t *testing.T) {
 	require.Equal(t, 4*equivalentSampleCount, buff.EquivalentFloatSampleCountUntil(45))
 }
 
+// EquivalentFloatSampleCountUntil keeps a sum of the points in the buffer, so check that the sum stays correct when the
+// buffer changes.
+func TestHPointRingBuffer_EquivalentFloatSampleCountUntil_AfterBufferChanges(t *testing.T) {
+	buff := NewHPointRingBuffer(limiter.NewUnlimitedMemoryConsumptionTracker(t.Context()))
+
+	// Use histograms of different sizes, so that the count shows which points are included.
+	h := make([]*histogram.FloatHistogram, 8)
+	c := make([]int64, len(h))
+	for i := range h {
+		bucketCount := uint32(10 * i)
+		h[i] = &histogram.FloatHistogram{
+			PositiveSpans:   []histogram.Span{{Offset: 0, Length: bucketCount}},
+			PositiveBuckets: make([]float64, bucketCount),
+		}
+		c[i] = EquivalentFloatSampleCount(h[i])
+
+		if i > 0 {
+			require.Greater(t, c[i], c[i-1], "expected each histogram to be larger than the previous histogram")
+		}
+	}
+
+	for i := range 4 {
+		require.NoError(t, buff.Append(promql.HPoint{T: int64(10 * (i + 1)), H: h[i]}))
+	}
+	require.Equal(t, c[0]+c[1]+c[2]+c[3], buff.EquivalentFloatSampleCountUntil(40))
+	require.Equal(t, c[0]+c[1], buff.EquivalentFloatSampleCountUntil(25))
+
+	buff.DiscardPointsAtOrBefore(10)
+	require.Equal(t, c[1]+c[2]+c[3], buff.EquivalentFloatSampleCountUntil(40))
+
+	buff.RemoveFirst()
+	require.Equal(t, c[2]+c[3], buff.EquivalentFloatSampleCountUntil(40))
+
+	// The next two points wrap around the end of the underlying slice.
+	require.NoError(t, buff.Append(promql.HPoint{T: 50, H: h[4]}))
+	require.NoError(t, buff.Append(promql.HPoint{T: 60, H: h[5]}))
+	require.Len(t, buff.points, 4)
+	require.Equal(t, 2, buff.firstIndex)
+	require.Equal(t, c[2]+c[3]+c[4]+c[5], buff.EquivalentFloatSampleCountUntil(60))
+	require.Equal(t, c[2]+c[3]+c[4], buff.EquivalentFloatSampleCountUntil(55))
+
+	// The underlying slice is full, so this point makes the buffer expand.
+	require.NoError(t, buff.Append(promql.HPoint{T: 70, H: h[6]}))
+	require.Len(t, buff.points, 8)
+	require.Equal(t, c[2]+c[3]+c[4]+c[5]+c[6], buff.EquivalentFloatSampleCountUntil(70))
+
+	// Remove a point that was included in the count.
+	p, err := buff.NextPoint()
+	require.NoError(t, err)
+	p.T, p.H = 80, h[7]
+	require.Equal(t, c[2]+c[3]+c[4]+c[5]+c[6]+c[7], buff.EquivalentFloatSampleCountUntil(80))
+	buff.RemoveLastPoint()
+	require.Equal(t, c[2]+c[3]+c[4]+c[5]+c[6], buff.EquivalentFloatSampleCountUntil(80))
+
+	// Remove a point that was not included in the count yet.
+	p, err = buff.NextPoint()
+	require.NoError(t, err)
+	p.T, p.H = 80, h[7]
+	buff.RemoveLastPoint()
+	require.Equal(t, c[2]+c[3]+c[4]+c[5]+c[6], buff.EquivalentFloatSampleCountUntil(80))
+
+	buff.DiscardPointsAtOrBefore(100)
+	require.Zero(t, buff.EquivalentFloatSampleCountUntil(100))
+	require.NoError(t, buff.Append(promql.HPoint{T: 110, H: h[0]}))
+	require.Equal(t, c[0], buff.EquivalentFloatSampleCountUntil(110))
+
+	buff.Reset()
+	require.Zero(t, buff.EquivalentFloatSampleCountUntil(110))
+	require.NoError(t, buff.Append(promql.HPoint{T: 10, H: h[1]}))
+	require.Equal(t, c[1], buff.EquivalentFloatSampleCountUntil(10))
+
+	s := make([]promql.HPoint, 2, 4)
+	s[0] = promql.HPoint{T: 10, H: h[2]}
+	s[1] = promql.HPoint{T: 20, H: h[3]}
+	require.NoError(t, buff.Use(s))
+	require.Equal(t, c[2]+c[3], buff.EquivalentFloatSampleCountUntil(20))
+	require.Equal(t, c[2], buff.EquivalentFloatSampleCountUntil(15))
+
+	// Discard points that are in the sum and a point that is not in the sum yet. Then add points that use the
+	// positions of the discarded points in the underlying slice again, before the sum is read.
+	require.NoError(t, buff.Append(promql.HPoint{T: 30, H: h[4]}))
+	require.NoError(t, buff.Append(promql.HPoint{T: 40, H: h[5]}))
+	buff.DiscardPointsAtOrBefore(30)
+	require.NoError(t, buff.Append(promql.HPoint{T: 50, H: h[6]}))
+	require.NoError(t, buff.Append(promql.HPoint{T: 60, H: h[7]}))
+	require.NoError(t, buff.Append(promql.HPoint{T: 70, H: h[0]}))
+	require.Len(t, buff.points, 4)
+	require.Equal(t, c[5]+c[6]+c[7]+c[0], buff.EquivalentFloatSampleCountUntil(70))
+}
+
 func TestHPointRingBuffer_EquivalentFloatSampleCountBetween(t *testing.T) {
 	buff := &hPointRingBufferWrapper{NewHPointRingBuffer(limiter.NewUnlimitedMemoryConsumptionTracker(context.Background()))}
 
