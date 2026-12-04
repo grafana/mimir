@@ -18,15 +18,20 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/flagext"
+	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/prometheus/prometheus/storage"
 	v1 "github.com/prometheus/prometheus/web/api/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/querier"
+	"github.com/grafana/mimir/pkg/querier/stats"
+	"github.com/grafana/mimir/pkg/streamingpromql"
 	"github.com/grafana/mimir/pkg/util/propagation"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
@@ -252,5 +257,58 @@ func TestQuerierHandler_MetadataDefaultTimeRange(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestQuerierHandler_AnnotationsWithoutDetails(t *testing.T) {
+	// The le="1" bucket is larger than the le="+Inf" bucket, so histogram_quantile forces
+	// monotonicity at each step, and the info has details such as the number of samples.
+	testStorage := promqltest.LoadedStorage(t, `
+		load 1m
+			series{le="1"} 2+0x10
+			series{le="+Inf"} 1+0x10
+	`)
+	t.Cleanup(func() { require.NoError(t, testStorage.Close()) })
+
+	mqeOpts := streamingpromql.NewTestEngineOpts()
+	planner, err := streamingpromql.NewQueryPlanner(mqeOpts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+	require.NoError(t, err)
+	mqe, err := streamingpromql.NewEngine(mqeOpts, stats.NewQueryMetrics(mqeOpts.CommonOpts.Reg), planner)
+	require.NoError(t, err)
+
+	engines := map[string]promql.QueryEngine{
+		querier.PrometheusEngine: promql.NewEngine(mqeOpts.CommonOpts),
+		querier.MimirEngine:      mqe,
+	}
+
+	// The query-frontend merges the responses for each split time range by removing copies of the
+	// same string, so the info must be the same for each time range.
+	expectedInfos := []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) (1:25)`}
+
+	for name, engine := range engines {
+		t.Run(name, func(t *testing.T) {
+			reg := prometheus.NewPedanticRegistry()
+			handler := NewQuerierHandler(Config{}, querier.Config{}, testStorage, nil, nil, engine, nil, querier.NewRequestMetrics(reg), reg, log.NewNopLogger(), nil, &propagation.NoopExtractor{})
+
+			for _, timeRange := range [][2]string{{"0", "300"}, {"360", "600"}} {
+				params := url.Values{
+					"query": []string{"histogram_quantile(0.5, series)"},
+					"start": []string{timeRange[0]},
+					"end":   []string{timeRange[1]},
+					"step":  []string{"60"},
+				}
+				req := httptest.NewRequest(http.MethodGet, "/api/v1/query_range?"+params.Encode(), nil)
+				req = req.WithContext(user.InjectOrgID(req.Context(), "test"))
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, req)
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+				var resp struct {
+					Infos []string `json:"infos"`
+				}
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+				require.Equal(t, expectedInfos, resp.Infos)
+			}
+		})
 	}
 }

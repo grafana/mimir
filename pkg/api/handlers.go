@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/dustin/go-humanize"
 	"github.com/go-kit/log"
@@ -293,7 +294,7 @@ func NewQuerierHandler(
 		)
 	}
 
-	api := newAPI(engine, reg, false)
+	api := newAPI(annotationsWithoutDetailsEngine{engine}, reg, false)
 
 	api.InstallCodec(protobufCodec{})
 
@@ -377,6 +378,44 @@ func NewQuerierHandler(
 
 	// Track execution time.
 	return stats.NewWallTimeMiddleware().Wrap(router)
+}
+
+// annotationsWithoutDetailsEngine returns annotations without details, such as sample counts.
+// With remote execution, queriers don't get queries through this API. Only the query-frontend
+// middlewares that are used without remote execution send queries here, and they can only merge
+// the annotations of several responses, for example one for each split time range, by removing
+// copies of the same string. Details are different for each response, so the copies would not
+// be removed, and each copy would only have the details of its own part of the query.
+type annotationsWithoutDetailsEngine struct {
+	promql.QueryEngine
+}
+
+func (e annotationsWithoutDetailsEngine) NewInstantQuery(ctx context.Context, q storage.Queryable, opts promql.QueryOpts, qs string, ts time.Time) (promql.Query, error) {
+	qry, err := e.QueryEngine.NewInstantQuery(ctx, q, opts, qs, ts)
+	if err != nil {
+		return nil, err
+	}
+	return annotationsWithoutDetailsQuery{qry}, nil
+}
+
+func (e annotationsWithoutDetailsEngine) NewRangeQuery(ctx context.Context, q storage.Queryable, opts promql.QueryOpts, qs string, start, end time.Time, interval time.Duration) (promql.Query, error) {
+	qry, err := e.QueryEngine.NewRangeQuery(ctx, q, opts, qs, start, end, interval)
+	if err != nil {
+		return nil, err
+	}
+	return annotationsWithoutDetailsQuery{qry}, nil
+}
+
+type annotationsWithoutDetailsQuery struct {
+	promql.Query
+}
+
+func (q annotationsWithoutDetailsQuery) Exec(ctx context.Context) *promql.Result {
+	res := q.Query.Exec(ctx)
+	if res != nil {
+		res.Warnings = res.Warnings.WithoutDetails()
+	}
+	return res
 }
 
 //go:embed memberlist_status.gohtml

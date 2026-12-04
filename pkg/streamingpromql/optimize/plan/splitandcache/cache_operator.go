@@ -34,7 +34,10 @@ import (
 // cacheVersion is the version of cache entries read and written by this operator.
 // If a backwards-incompatible change is made to the cache entry format, or a bug is discovered that means all existing
 // cache entries should be invalidated, this version number should be incremented.
-const cacheVersion = 1
+//
+// Version 2: entries from version 1 have annotations only as strings that include their position, so they don't merge
+// with the same annotations from newer entries or queriers, and the response would include them twice.
+const cacheVersion = 2
 
 var tracer = otel.Tracer("pkg/streamingpromql/optimize/plan/splitandcache")
 
@@ -1239,7 +1242,11 @@ func (c *cachedExtentReader) Finalize(ctx context.Context) (*types.OperatorEvalu
 		return nil, nil, err
 	}
 
-	return stats, c.extent.Annotations.Decode(), nil
+	// Annotations are cached for the whole extent, not per step. A cached extent can cover more than the desired time
+	// range, and can include steps in the max freshness window that are evaluated again. So details that add up when
+	// annotations are merged, such as sample counts, would be wrong. An annotation without details stays without them
+	// when merged with the same annotation from an evaluated extent.
+	return stats, c.extent.Annotations.Decode(c.parent.logger).WithoutDetails(), nil
 }
 
 func (c *cachedExtentReader) GetEvaluationTimestamp() int64 {

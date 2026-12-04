@@ -729,15 +729,14 @@ func (q *histogramQuantile) getMetricNameForSeries(seriesIndex int) string {
 
 func (q *histogramQuantile) ComputeClassicHistogramResult(pointIndex int, seriesIndex int, buckets promql.Buckets) float64 {
 	ph := q.phValues.Samples[pointIndex].F
-	quantile, forcedMonotonicity, _, _, _, _ := promql.BucketQuantile(ph, buckets)
+	ts := q.phValues.Samples[pointIndex].T
+	quantile, forcedMonotonicity, _, minBucket, maxBucket, maxDiff := promql.BucketQuantile(ph, buckets)
 
 	if forcedMonotonicity {
-		// Set the last few values to 0 to use original version of histogram quantile info
-		// annotations for now until merging annotations is fully supported in MQE.
 		q.annotations.Add(annotations.NewHistogramQuantileForcedMonotonicityInfo(
 			q.getMetricNameForSeries(seriesIndex),
 			q.innerExpressionPosition,
-			0, 0, 0, 0,
+			ts, minBucket, maxBucket, maxDiff,
 		))
 	}
 
@@ -1050,14 +1049,12 @@ func (h *HistogramQuantilesFunction) computeOutputSeriesForLabel(g *bucketGroup,
 			if err != nil || !ok {
 				return 0, ok, err
 			}
-			quantile, forcedMonotonicity, _, _, _, _ := promql.BucketQuantile(phValue, buckets)
+			quantile, forcedMonotonicity, _, minBucket, maxBucket, maxDiff := promql.BucketQuantile(phValue, buckets)
 			if forcedMonotonicity {
-				// Set the last few values to 0 to use original version of histogram quantile info
-				// annotations for now until merging annotations is fully supported in MQE.
 				h.annotations.Add(annotations.NewHistogramQuantileForcedMonotonicityInfo(
 					h.getMetricNameForSeries(g.lastInputSeriesIdx),
 					h.inner.ExpressionPosition(),
-					0, 0, 0, 0,
+					h.timeRange.IndexTime(int64(pointIdx)), minBucket, maxBucket, maxDiff,
 				))
 			}
 			return quantile, true, nil
