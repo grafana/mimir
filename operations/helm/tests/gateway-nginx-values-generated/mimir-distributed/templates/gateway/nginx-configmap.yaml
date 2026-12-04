@@ -13,6 +13,7 @@ metadata:
 data:
   nginx.conf: |
     worker_processes  5;  ## Default: 1
+    variables_hash_max_size 1024;
     error_log  /dev/stderr error;
     pid        /tmp/nginx.pid;
     worker_rlimit_nofile 8192;
