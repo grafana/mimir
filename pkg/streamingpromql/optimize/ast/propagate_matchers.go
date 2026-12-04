@@ -140,7 +140,7 @@ func (s labelSet) filter(matchers []*labels.Matcher) []*labels.Matcher {
 // expressions that contain it can be propagated into it on. These are the labels whose values in
 // the series of the selector are kept in the results of those expressions.
 type enrichedVectorSelector struct {
-	vs           *parser.VectorSelector
+	expr         *parser.VectorSelector
 	propagatable labelSet
 }
 
@@ -211,15 +211,15 @@ func (mapper *propagateMatchers) propagateMatchersInBinaryExpr(e *parser.BinaryE
 // addMatchers adds the matchers to each vector selector, if they are on labels that can be propagated into it.
 func (mapper *propagateMatchers) addMatchers(vss []*enrichedVectorSelector, matchers []*labels.Matcher) {
 	for _, vs := range vss {
-		if newLabelMatchers, changed := combineMatchers(vs.vs.LabelMatchers, matchers, vs.propagatable); changed {
-			vs.vs.LabelMatchers = newLabelMatchers
+		if newLabelMatchers, changed := combineMatchers(vs.expr.LabelMatchers, matchers, vs.propagatable); changed {
+			vs.expr.LabelMatchers = newLabelMatchers
 			mapper.changed = true
 		}
 	}
 }
 
-// keptLabels returns which labels of the series on one side of a binary expression keep their
-// values in its result. lhs is true for the left-hand side.
+// keptLabels returns which labels of the series on the given side of a binary expression (the
+// left-hand side if lhs is true, otherwise the right-hand side) keep their values in its result.
 func keptLabels(e *parser.BinaryExpr, lhs bool) labelSet {
 	matching := e.VectorMatching
 	if matching == nil {
@@ -256,7 +256,7 @@ func (mapper *propagateMatchers) propagateMatchersAndExtractVectorSelectors(expr
 	case *parser.VectorSelector:
 		// Matchers on any label can be propagated into a vector selector. The expressions that
 		// contain it reduce this set with through().
-		return expressionInfo{selectors: []*enrichedVectorSelector{{vs: e, propagatable: allLabels()}}, matchers: e.LabelMatchers}
+		return expressionInfo{selectors: []*enrichedVectorSelector{{expr: e, propagatable: allLabels()}}, matchers: e.LabelMatchers}
 	case *parser.MatrixSelector:
 		return mapper.propagateMatchersAndExtractVectorSelectors(e.VectorSelector)
 	case *parser.ParenExpr:
