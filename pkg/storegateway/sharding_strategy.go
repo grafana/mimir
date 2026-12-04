@@ -44,6 +44,17 @@ type ShardingLimits interface {
 	StoreGatewayTenantShardSizePerZone(userID string) int
 }
 
+// TwoStageShardingLimits is the interface that should be implemented by the limits provider of the store-gateway
+// sharding strategy. Queriers only need ShardingLimits, because they only use the primary shard.
+type TwoStageShardingLimits interface {
+	// Limits used by queries
+	ShardingLimits
+
+	// Alternative limits used during shard size changes
+	StoreGatewayTenantShardSizeSecondary(userID string) int
+	StoreGatewayTenantShardSizePerZoneSecondary(userID string) int
+}
+
 // ShuffleShardingStrategy is a shuffle sharding strategy, based on the hash ring formed by store-gateways,
 // where each tenant blocks are sharded across a subset of store-gateway instances.
 type ShuffleShardingStrategy struct {
@@ -51,12 +62,12 @@ type ShuffleShardingStrategy struct {
 	instanceID         string
 	instanceAddr       string
 	dynamicReplication DynamicReplication
-	limits             ShardingLimits
+	limits             TwoStageShardingLimits
 	logger             log.Logger
 }
 
 // NewShuffleShardingStrategy makes a new ShuffleShardingStrategy.
-func NewShuffleShardingStrategy(r *ring.Ring, instanceID, instanceAddr string, dynamicReplication DynamicReplication, limits ShardingLimits, logger log.Logger) *ShuffleShardingStrategy {
+func NewShuffleShardingStrategy(r *ring.Ring, instanceID, instanceAddr string, dynamicReplication DynamicReplication, limits TwoStageShardingLimits, logger log.Logger) *ShuffleShardingStrategy {
 	return &ShuffleShardingStrategy{
 		r:                  r,
 		instanceID:         instanceID,
@@ -83,8 +94,10 @@ func (s *ShuffleShardingStrategy) FilterUsers(_ context.Context, userIDs []strin
 	for _, userID := range userIDs {
 		subRing := GetShuffleShardingSubring(s.r, userID, s.limits)
 
-		// Include the user only if it belongs to this store-gateway shard.
+		// Include the user only if it belongs to this store-gateway shard, or to its secondary shard.
 		if subRing.HasInstance(s.instanceID) {
+			filteredIDs = append(filteredIDs, userID)
+		} else if secondary := secondaryShuffleShardingSubring(s.r, userID, s.limits); secondary != nil && secondary.HasInstance(s.instanceID) {
 			filteredIDs = append(filteredIDs, userID)
 		}
 	}
@@ -114,6 +127,7 @@ func (s *ShuffleShardingStrategy) FilterBlocks(_ context.Context, userID string,
 	}
 
 	r := GetShuffleShardingSubring(s.r, userID, s.limits)
+	secondary := secondaryShuffleShardingSubring(s.r, userID, s.limits)
 	bufDescs, bufHosts, bufZones := ring.MakeBuffersForGet()
 	bufOption := ring.WithBuffers(bufDescs, bufHosts, bufZones)
 
@@ -147,6 +161,20 @@ func (s *ShuffleShardingStrategy) FilterBlocks(_ context.Context, userID string,
 			continue
 		}
 
+		// Keep the block if it is owned by the store-gateway in the secondary shard, which queriers don't use yet or anymore.
+		if secondary != nil {
+			secondarySet, err := secondary.GetWithOptions(key, BlocksOwnerSync, ringOpts...)
+			if err != nil {
+				// Like for the primary shard, if an error occurs while checking the ring, we keep the previously loaded blocks.
+				if _, ok := loaded[blockID]; ok {
+					level.Warn(s.logger).Log("msg", "failed to check block owner in the secondary shard but block is kept because was previously loaded", "block", blockID, "err", err)
+					continue
+				}
+			} else if secondarySet.Includes(s.instanceAddr) {
+				continue
+			}
+		}
+
 		// The block is not owned by the store-gateway. However, if it's currently loaded
 		// we can safely unload it only once at least 1 authoritative owner is available
 		// for queries.
@@ -178,14 +206,7 @@ func GetShuffleShardingSubring(ring *ring.Ring, userID string, limits ShardingLi
 	// This is useful during zone migrations (e.g., RF 3 -> RF 4) because it ensures the
 	// shard size scales with the number of zones, preventing block reshuffling in existing zones.
 	if shardSizePerZone := limits.StoreGatewayTenantShardSizePerZone(userID); shardSizePerZone > 0 {
-		zonesCount := ring.ZonesCount()
-		if zonesCount == 0 {
-			// ZonesCount() returns 0 only if there are no instances in the ring.
-			// In non-zone-aware setups, ZonesCount() returns 1 because the empty
-			// zone string is counted as a zone.
-			zonesCount = 1
-		}
-		shardSize = shardSizePerZone * zonesCount
+		shardSize = shardSizePerZone * zonesCount(ring)
 	} else {
 		shardSize = limits.StoreGatewayTenantShardSize(userID)
 	}
@@ -197,6 +218,27 @@ func GetShuffleShardingSubring(ring *ring.Ring, userID string, limits ShardingLi
 	}
 
 	return ring.ShuffleShard(userID, shardSize)
+}
+
+// secondaryShuffleShardingSubring returns the subring of the secondary shard of a given user, or nil if the user
+// has no secondary shard. Unlike for the primary shard, a size of 0 means there is no secondary shard.
+func secondaryShuffleShardingSubring(ring *ring.Ring, userID string, limits TwoStageShardingLimits) ring.ReadRing {
+	shardSize := limits.StoreGatewayTenantShardSizeSecondary(userID)
+	if shardSizePerZone := limits.StoreGatewayTenantShardSizePerZoneSecondary(userID); shardSizePerZone > 0 {
+		shardSize = shardSizePerZone * zonesCount(ring)
+	}
+	if shardSize <= 0 {
+		return nil
+	}
+
+	return ring.ShuffleShard(userID, shardSize)
+}
+
+func zonesCount(ring *ring.Ring) int {
+	// ZonesCount() returns 0 only if there are no instances in the ring.
+	// In non-zone-aware setups, ZonesCount() returns 1 because the empty
+	// zone string is counted as a zone.
+	return max(ring.ZonesCount(), 1)
 }
 
 type shardingMetadataFilterAdapter struct {

@@ -259,7 +259,33 @@ You must set this flag on the store-gateway, querier, and ruler.
 
 You can override the store-gateway shard size on a per-tenant basis by setting `store_gateway_tenant_shard_size` in the overrides section of the runtime configuration.
 
-For more information about the store-gateway, refer to [store-gateway](/docs/mimir/<MIMIR_VERSION>/references/architecture/components/store-gateway/).
+#### Change the shard size of a tenant
+
+{{< admonition type="note" >}}
+The secondary shard size is an experimental feature.
+{{< /admonition >}}
+
+When you change the shard size of a tenant, queriers and rulers immediately query the new shard, but the store-gateways in the new shard load the tenant's blocks only at their next sync.
+Until they do, queries can fail the store-consistency check.
+
+To avoid this, set the new shard size as the secondary shard size first.
+Store-gateways load the blocks they own in either the primary or the secondary shard, while queriers and rulers only use the primary shard.
+Use `store_gateway_tenant_shard_size_secondary`, or `store_gateway_tenant_shard_size_per_zone_secondary` if the tenant uses `store_gateway_tenant_shard_size_per_zone`, in the overrides section of the runtime configuration.
+A value of `0` means that the tenant has no secondary shard.
+
+1. Set the secondary shard size of the tenant to the new shard size.
+1. Wait for all store-gateways to complete a sync that started after they picked up the new limits.
+   The `cortex_bucket_stores_blocks_last_successful_sync_start_timestamp_seconds` metric of every store-gateway must be greater than the time all store-gateways loaded the new runtime configuration.
+   Compare the `cortex_runtime_config_hash` metric to check that all store-gateways loaded it.
+1. Swap the primary and secondary shard sizes: set the primary shard size to the new shard size, and the secondary shard size to the previous one.
+   Store-gateways own the same blocks as before.
+1. Wait for all queriers and rulers to load the new runtime configuration.
+   Until they do, queriers and rulers that use the previous shard size can still read all the blocks.
+1. Remove the secondary shard size.
+   At their next sync, store-gateways unload the blocks they don't own in the primary shard.
+
+If a tenant doesn't use shuffle sharding, which means its blocks are sharded across all store-gateways, use a secondary shard size greater than or equal to the number of store-gateways to represent the previous shard size in the swap step.
+While the secondary shard size is set, store-gateways keep the blocks of both shards loaded, so they use more memory and disk space.
 
 ### Ruler shuffle sharding
 
