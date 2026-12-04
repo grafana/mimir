@@ -172,7 +172,7 @@ type seriesByName struct {
 	// The name groups each name matcher other than an equality accepted, with how many groups were
 	// checked: a sharded query sends the same one in every request, and a metric appearing only
 	// needs its own name checked.
-	nameMatchesLock sync.Mutex
+	nameMatchesLock sync.RWMutex
 	nameMatches     map[nameMatcherKey]nameMatch
 	len             int
 	headEvicted     int
@@ -885,27 +885,36 @@ func (b *seriesByName) installPostings(built *seriesByName, snapshot postingsSna
 // nameGroups returns the name groups whose name matcher, a name matcher other than an equality,
 // accepts.
 func (b *seriesByName) nameGroups(matcher *compiledMatcher) []uint32 {
+	var values []string
+	accepted := false
 	if matcher.kind == kindRegex {
-		if values, ok := matcher.re.acceptedValues(); ok {
-			groups := make([]uint32, 0, len(values))
-			for _, value := range values {
-				if id, ok := b.names[value]; ok {
-					groups = append(groups, id)
-				}
-			}
-			slices.Sort(groups)
-			return groups
-		}
+		values, accepted = matcher.re.acceptedValues()
+	}
+	if accepted && len(values) <= maxLookedUpNames {
+		return b.lookUpNames(values)
 	}
 	key := keyOf(matcher)
-	b.nameMatchesLock.Lock()
-	defer b.nameMatchesLock.Unlock()
+	// Read held: every select of a dashboard's regex of names looks it up, and a shard's names rarely change.
+	b.nameMatchesLock.RLock()
 	cached, ok := b.nameMatches[key]
+	b.nameMatchesLock.RUnlock()
 	if ok && cached.checked == len(b.groupNames) {
 		return cached.groups
 	}
+	b.nameMatchesLock.Lock()
+	defer b.nameMatchesLock.Unlock()
+	cached, ok = b.nameMatches[key]
+	if ok && cached.checked == len(b.groupNames) {
+		return cached.groups
+	}
+	var groups []uint32
+	if !ok && accepted {
+		groups = b.lookUpNames(values)
+		cached.checked = len(b.groupNames)
+	} else {
+		groups = slices.Clone(cached.groups)
+	}
 	// Only the names that appeared since are checked.
-	groups := slices.Clone(cached.groups)
 	for index := cached.checked; index < len(b.groupNames); index++ {
 		if countersEnabled {
 			nameMatchCount.Add(1)
@@ -919,6 +928,22 @@ func (b *seriesByName) nameGroups(matcher *compiledMatcher) []uint32 {
 		b.nameMatches = map[nameMatcherKey]nameMatch{}
 	}
 	b.nameMatches[key] = nameMatch{checked: len(b.groupNames), groups: groups}
+	return groups
+}
+
+// maxLookedUpNames is how many names a regex accepts for its groups to be looked up by name every time: beyond, hashing
+// and comparing each name for every select of a dashboard's regex of names cost more than finding what was kept of it.
+const maxLookedUpNames = 4
+
+// lookUpNames returns the name groups of the names, sorted.
+func (b *seriesByName) lookUpNames(values []string) []uint32 {
+	groups := make([]uint32, 0, len(values))
+	for _, value := range values {
+		if id, ok := b.names[value]; ok {
+			groups = append(groups, id)
+		}
+	}
+	slices.Sort(groups)
 	return groups
 }
 

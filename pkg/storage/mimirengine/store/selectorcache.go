@@ -87,7 +87,8 @@ type cachedShard struct {
 	version uint64
 	refs    []seriesRef
 	// For a selector without a metric name: the ids of the matching series among those the shard had by upto, of the
-	// postings that were built by epoch of that series-by-name.
+	// postings that were built by epoch of that series-by-name. A name selector's has the ids of its refs, which find
+	// its series once the group changed.
 	owner *seriesByName
 	epoch uint64
 	upto  uint32
@@ -171,17 +172,41 @@ func sameSelector(parts []selectorPart, matchers []compiledMatcher) bool {
 	if len(parts) != len(matchers) {
 		return false
 	}
+	// A selector's queries mostly send its matchers in the order its parts were made from: compared in place, each
+	// matcher's strings are compared once, where looking each up among the parts compared them with the others' too.
+	inOrder := true
+	for index := range matchers {
+		if !parts[index].is(&matchers[index]) {
+			inOrder = false
+			break
+		}
+	}
+	if inOrder {
+		return true
+	}
 	for index := range matchers {
 		m := &matchers[index]
-		value := m.value
-		if m.re != nil {
-			value = m.re.pattern
+		found := false
+		for at := range parts {
+			if parts[at].is(m) {
+				found = true
+				break
+			}
 		}
-		if !slices.Contains(parts, selectorPart{kind: m.kind, name: m.name, value: value, shardIndex: m.shardIndex, shardCount: m.shardCount}) {
+		if !found {
 			return false
 		}
 	}
 	return true
+}
+
+// is reports whether the part is the matcher's, comparing the strings last.
+func (p *selectorPart) is(m *compiledMatcher) bool {
+	value := m.value
+	if m.re != nil {
+		value = m.re.pattern
+	}
+	return p.kind == m.kind && p.shardIndex == m.shardIndex && p.shardCount == m.shardCount && p.name == m.name && p.value == value
 }
 
 // cacheableName returns the name a selector has when it is one that is kept, and the matchers besides it: a selector
@@ -242,6 +267,10 @@ func (b *seriesByName) matchingCached(selector *cachedSelector, shard int, name 
 			return
 		}
 	}
+	if cached != nil && cached.owner == b && !cached.absent && cached.ids != nil && cached.epoch == b.idEpoch && int(cached.group) < len(b.groups) {
+		b.refreshCached(selector, shard, cached, rest, inQueryShard, visit)
+		return
+	}
 	groupID, ok := b.names[name]
 	if !ok {
 		selector.keep(shard, &cachedShard{owner: b, absent: true, names: len(b.groupNames)})
@@ -269,8 +298,55 @@ func (b *seriesByName) matchingCached(selector *cachedSelector, shard int, name 
 		return true
 	})
 	if !tooMany && !stopped {
-		selector.keep(shard, &cachedShard{owner: b, group: groupID, version: g.version, refs: slices.Clone(sortRefs(refs))})
+		refs = slices.Clone(sortRefs(refs))
+		ids := make([]uint32, len(refs))
+		for index, ref := range refs {
+			ids[index] = g.entries[ref.index].id
+		}
+		selector.keep(shard, &cachedShard{owner: b, group: groupID, version: g.version, refs: refs, epoch: b.idEpoch, upto: uint32(len(b.refs)), ids: ids})
 	}
+}
+
+// refreshCached is matchingCached for a selector whose group changed since what was kept, of the postings it was kept
+// with: in a tenant whose series come and go, most groups a selector comes in again for gained or lost a series since,
+// and finding its series again from the postings was most of what a lookup cost. The kept series are found by id, which a
+// removed one's no longer finds, and the ones that came since are the group's last, as series are appended to it and
+// removing series keeps the others' order: only those are checked against rest, the matchers but the name.
+func (b *seriesByName) refreshCached(selector *cachedSelector, shard int, cached *cachedShard, rest []compiledMatcher, inQueryShard func(entry *seriesEntry) bool, visit func(entry *seriesEntry) bool) {
+	g := &b.groups[cached.group]
+	entries := g.entries
+	from := len(entries)
+	for from > 0 && entries[from-1].id >= cached.upto {
+		from--
+	}
+	refs := make([]seriesRef, 0, len(cached.ids)+len(entries)-from)
+	ids := make([]uint32, 0, cap(refs))
+	for _, id := range cached.ids {
+		entry := b.entryOf(id)
+		if entry == nil {
+			continue
+		}
+		refs, ids = append(refs, b.refs[id]), append(ids, id)
+		if !visit(entry) {
+			return
+		}
+	}
+	for index := from; index < len(entries); index++ {
+		entry := &entries[index]
+		if !inQueryShard(entry) || !matches(entry.labels, rest) {
+			continue
+		}
+		refs, ids = append(refs, b.refs[entry.id]), append(ids, entry.id)
+		if !visit(entry) {
+			return
+		}
+	}
+	if len(refs) <= maxCachedRefs {
+		selector.keep(shard, &cachedShard{owner: b, group: cached.group, version: g.version, refs: refs, epoch: b.idEpoch, upto: uint32(len(b.refs)), ids: ids})
+		return
+	}
+	// Too many to keep: the next lookup finds them from the postings.
+	selector.keep(shard, &cachedShard{owner: b, group: cached.group})
 }
 
 // keptAt reports whether each of the refs is at its position in entries, which the group's version not changing since they
