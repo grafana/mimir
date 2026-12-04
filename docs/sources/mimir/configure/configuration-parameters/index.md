@@ -2501,6 +2501,9 @@ The `frontend` block configures the query-frontend.
 # MQE remote execution requests with strong read consistency to their own
 # query-scheduler queue, unless they query only store-gateways. Enable it only
 # after every querier runs with -querier.strong-read-consistency-queue-enabled.
+# With -query-scheduler.preferred-query-component-enabled, enable
+# -query-scheduler.strong-read-consistency-queue-enabled on every
+# query-scheduler before this flag.
 # CLI flag: -query-frontend.strong-read-consistency-queue-enabled
 [strong_read_consistency_queue_enabled: <boolean> | default = false]
 
@@ -2712,6 +2715,33 @@ The `query_scheduler` block configures the query-scheduler.
 # when -query-scheduler.queue-reservation-enabled is true.
 # CLI flag: -query-scheduler.queue-reservation-timeout
 [queue_reservation_timeout: <duration> | default = 5s]
+
+# (experimental) Give each querier worker connection a preferred query component
+# to dequeue from first. The worker ID modulo 4 selects ingester, store-gateway,
+# ingester-and-store-gateway or unknown. When its query component has no request
+# for it, the worker tries the other query components in that order. It starts
+# at the one after its own, with wrap. When disabled, the query component of a
+# worker changes when a query component queue becomes empty or gets its first
+# request. With -query-scheduler.strong-read-consistency-queue-enabled, the
+# modulo is 5 and strong-read-consistency comes before unknown. If
+# -query-frontend.strong-read-consistency-queue-enabled is already on, enable
+# both query-scheduler flags together.
+# CLI flag: -query-scheduler.preferred-query-component-enabled
+[preferred_query_component_enabled: <boolean> | default = false]
+
+# (experimental) Add strong-read-consistency before unknown to the preferred
+# query components of -query-scheduler.preferred-query-component-enabled. The
+# worker ID modulo 5 then selects ingester, store-gateway,
+# ingester-and-store-gateway, strong-read-consistency or unknown. Enable it only
+# after every querier runs with -querier.strong-read-consistency-queue-enabled.
+# That flag raises the minimum to 5 connections to each query-scheduler. With 4
+# connections, no worker of the querier prefers unknown. Enable it before
+# -query-frontend.strong-read-consistency-queue-enabled. With
+# -query-scheduler.preferred-query-component-enabled and without this flag, the
+# query-scheduler files strong-read-consistency requests under unknown. Only
+# applies when -query-scheduler.preferred-query-component-enabled is true.
+# CLI flag: -query-scheduler.strong-read-consistency-queue-enabled
+[strong_read_consistency_queue_enabled: <boolean> | default = false]
 
 # This configures the gRPC client used to report errors back to the
 # query-frontend.

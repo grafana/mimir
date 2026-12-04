@@ -3084,7 +3084,7 @@ Usage of ./cmd/mimir/mimir:
   -query-frontend.split-queries-by-interval duration
     	Split range queries by an interval and execute in parallel. You should use a multiple of 24 hours to optimize querying blocks. 0 to disable it. (default 24h0m0s)
   -query-frontend.strong-read-consistency-queue-enabled
-    	[experimental] Send range, instant, query cost, label names, label values and MQE remote execution requests with strong read consistency to their own query-scheduler queue, unless they query only store-gateways. Enable it only after every querier runs with -querier.strong-read-consistency-queue-enabled.
+    	[experimental] Send range, instant, query cost, label names, label values and MQE remote execution requests with strong read consistency to their own query-scheduler queue, unless they query only store-gateways. Enable it only after every querier runs with -querier.strong-read-consistency-queue-enabled. With -query-scheduler.preferred-query-component-enabled, enable -query-scheduler.strong-read-consistency-queue-enabled on every query-scheduler before this flag.
   -query-frontend.subquery-spin-off-enabled
     	[experimental] Enable spinning off subqueries from instant queries as range queries to optimize their performance.
   -query-frontend.subquery-spin-off-simple-subqueries
@@ -3153,6 +3153,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Enable the cortex_query_scheduler_max_queue_length metric, which reports the per-tenant peak queue length observed since the last scrape. Disabling it skips per-tenant peak tracking on enqueue and dequeue.
   -query-scheduler.max-used-instances int
     	The maximum number of query-scheduler instances to use, regardless how many replicas are running. This option can be set only when -query-scheduler.service-discovery-mode is set to 'ring'. 0 to use all available query-scheduler instances.
+  -query-scheduler.preferred-query-component-enabled
+    	[experimental] Give each querier worker connection a preferred query component to dequeue from first. The worker ID modulo 4 selects ingester, store-gateway, ingester-and-store-gateway or unknown. When its query component has no request for it, the worker tries the other query components in that order. It starts at the one after its own, with wrap. When disabled, the query component of a worker changes when a query component queue becomes empty or gets its first request. With -query-scheduler.strong-read-consistency-queue-enabled, the modulo is 5 and strong-read-consistency comes before unknown. If -query-frontend.strong-read-consistency-queue-enabled is already on, enable both query-scheduler flags together.
   -query-scheduler.querier-forget-delay duration
     	[experimental] If a querier disconnects without sending notification about graceful shutdown, the query-scheduler will keep the querier in the tenant's shard until the forget delay has passed. This feature is useful to reduce the blast radius when shuffle-sharding is enabled.
   -query-scheduler.queue-max-wait-metric-enabled
@@ -3231,6 +3233,8 @@ Usage of ./cmd/mimir/mimir:
     	Backend storage to use for the ring. Supported values are: consul, etcd, inmemory, memberlist, multi. (default "memberlist")
   -query-scheduler.service-discovery-mode string
     	[experimental] Service discovery mode that query-frontends and queriers use to find query-scheduler instances. When query-scheduler ring-based service discovery is enabled, this option needs be set on query-schedulers, query-frontends and queriers. Supported values are: dns, ring. (default "dns")
+  -query-scheduler.strong-read-consistency-queue-enabled
+    	[experimental] Add strong-read-consistency before unknown to the preferred query components of -query-scheduler.preferred-query-component-enabled. The worker ID modulo 5 then selects ingester, store-gateway, ingester-and-store-gateway, strong-read-consistency or unknown. Enable it only after every querier runs with -querier.strong-read-consistency-queue-enabled. That flag raises the minimum to 5 connections to each query-scheduler. With 4 connections, no worker of the querier prefers unknown. Enable it before -query-frontend.strong-read-consistency-queue-enabled. With -query-scheduler.preferred-query-component-enabled and without this flag, the query-scheduler files strong-read-consistency requests under unknown. Only applies when -query-scheduler.preferred-query-component-enabled is true.
   -ruler-storage.azure.account-key string
     	Azure storage account key. If unset, Azure managed identities will be used for authentication instead.
   -ruler-storage.azure.account-name string
