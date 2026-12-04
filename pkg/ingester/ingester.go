@@ -796,7 +796,8 @@ func shouldRefreshHeadStatistics(currentSeries, previousSeries, minSeries, minSe
 	if currentSeries < minSeries {
 		return false
 	}
-	// Divide by the smaller count, so that growth and shrinkage by the same factor are treated the same.
+	// Divide by the smaller count, so that growth and shrinkage by the same factor are treated the same. A zero count
+	// gives +Inf, so any change from or to an empty head triggers.
 	if currentSeries > previousSeries {
 		return float64(currentSeries-previousSeries)/float64(previousSeries) >= ratio
 	}
