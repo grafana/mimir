@@ -5,7 +5,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 )
 
 // The dictionary interns label values so a series' labels hold ids instead: most values belong to many series, like
@@ -62,11 +61,7 @@ type valueTable struct {
 	lock         sync.Mutex
 	pendingCount int
 	count        uint32
-	// The block values are appended to, packed so they don't each round up to an allocation size.
-	arena []byte
 }
-
-const maxArenaBlock = 16 << 10
 
 // valueTablePage is the tables of 256 consecutive name ids: names are added for good, a few thousand per process.
 type valueTablePage [256]atomic.Pointer[valueTable]
@@ -185,14 +180,8 @@ func (t *valueTable) add(value string) (uint32, bool) {
 		t.close()
 		return 0, false
 	}
-	if len(t.arena)+len(value) > cap(t.arena) {
-		// Blocks grow with the table, so a name of a few values doesn't hold a large one.
-		t.arena = make([]byte, 0, min(maxArenaBlock, max(2*cap(t.arena), 4*maxInternedValueBytes)))
-	}
-	at := len(t.arena)
-	t.arena = append(t.arena, value...)
-	// The arena's bytes are never written again once appended.
-	owned := unsafe.String(&t.arena[at], len(value))
+	// The value may be in a request's buffer, which is reused once the request is done.
+	owned := strings.Clone(value)
 	id := t.count
 	chunks := *t.chunks.Load()
 	if int(id>>valueChunkBits) == len(chunks) {
