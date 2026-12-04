@@ -60,7 +60,15 @@ type layoutSelector struct {
 
 // noCandidates is the kept candidates of a block that has none for a selector, which most blocks with the selector's
 // metric name are for one of a matcher besides it.
-var noCandidates = &cachedCandidates{matchedSet: true}
+var noCandidates = matchedCandidates(nil, 0)
+
+// matchedCandidates is kept candidates whose match bits are known.
+func matchedCandidates(list []uint32, matched uint64) *cachedCandidates {
+	kept := &cachedCandidates{list: list}
+	kept.matched.Store(matched)
+	kept.matchedSet.Store(true)
+	return kept
+}
 
 func (l *coldLayout) of(blocks []*coldBlock, tenant string) bool {
 	return len(l.blocks) == len(blocks) && len(blocks) > 0 && &l.blocks[0] == &blocks[0] && l.tenant == tenant
@@ -182,8 +190,8 @@ func (l *coldLayout) selector(s *coldSelector) *layoutSelector {
 func (k *layoutSelector) candidates(position int, block *coldBlock, table *coldTenantIndex, tenant string, selector *coldSelector, matchers []compiledMatcher) (list []uint32, hit bool, matched uint64, ready bool) {
 	slot := &k.blocks[position]
 	if kept := slot.Load(); kept != nil {
-		if kept.matchedSet || len(kept.list) > 64 {
-			return kept.list, true, kept.matched, kept.matchedSet
+		if ready := kept.matchedSet.Load(); ready || len(kept.list) > 64 {
+			return kept.list, true, kept.matched.Load(), ready
 		}
 		// One bit per candidate, found the second time the selector reads the block: most selectors come in once.
 		verdicts := newRegexVerdicts(selector.matchers)
@@ -193,7 +201,7 @@ func (k *layoutSelector) candidates(position int, block *coldBlock, table *coldT
 				matched |= uint64(1) << i
 			}
 		}
-		slot.Store(&cachedCandidates{list: kept.list, matched: matched, matchedSet: true})
+		slot.Store(matchedCandidates(kept.list, matched))
 		return kept.list, true, matched, true
 	}
 	list, _, inRoom := block.candidatesInto(tenant, matchers, selector.room)
