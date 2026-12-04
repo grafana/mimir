@@ -10,6 +10,7 @@ import (
 	"net"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,22 +23,31 @@ import (
 
 const testMethod = "/test.Service/Method"
 
-func startEchoServer(t *testing.T, port string) (*echoFrameServer, *grpc.ClientConn) {
+func startEchoServer(
+	t *testing.T, port string, delayMs int64, errOnClientClose bool,
+) (*echoFrameServer, *grpc.ClientConn) {
 	t.Helper()
 
 	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%s", port))
 	require.NoError(t, err)
 
-	echoServer := &echoFrameServer{}
+	echoServer := &echoFrameServer{
+		delayMs: delayMs,
+	}
 	srv := grpc.NewServer(
 		grpc.ForceServerCodecV2(grpctee.FrameCodec{}),
 		grpc.UnknownServiceHandler(echoServer.Echo),
 	)
+	echoServer.grpcServer = srv
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(listener) }()
 	t.Cleanup(func() {
 		srv.Stop()
-		require.NoError(t, <-serveErr)
+		if !errOnClientClose {
+			require.NoError(t, <-serveErr)
+		} else {
+			require.Error(t, <-serveErr)
+		}
 	})
 
 	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -47,7 +57,7 @@ func startEchoServer(t *testing.T, port string) (*echoFrameServer, *grpc.ClientC
 }
 
 func TestEchoFrameServer(t *testing.T) {
-	_, conn := startEchoServer(t, "2000")
+	_, conn := startEchoServer(t, "2000", 0, false)
 
 	ctx := metadata.AppendToOutgoingContext(
 		t.Context(),
@@ -96,7 +106,7 @@ func TestEchoFrameServer(t *testing.T) {
 }
 
 func TestEchoFrameServer_NoFrames(t *testing.T) {
-	_, conn := startEchoServer(t, "2000")
+	_, conn := startEchoServer(t, "2000", 0, false)
 
 	stream, err := conn.NewStream(
 		t.Context(),
@@ -115,6 +125,29 @@ func TestEchoFrameServer_NoFrames(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{testMethod}, header.Get(echoMethodKey))
 	require.Equal(t, []string{"0"}, stream.Trailer().Get(echoFrameCountKey))
+}
+
+type recordedCallsResult struct {
+	calls []recordedCall
+	done  bool
+}
+
+func awaitRecordedCalls(backend *echoBackend, numCalls int, waitFor, tick time.Duration) recordedCallsResult {
+	timeout := time.After(waitFor)
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+
+	for {
+		calls := backend.server.RecordedCalls()
+		if len(calls) == numCalls {
+			return recordedCallsResult{calls, true}
+		}
+		select {
+		case <-timeout:
+			return recordedCallsResult{calls, false}
+		case <-ticker.C:
+		}
+	}
 }
 
 func assertEqualFrames(t *testing.T, want, got []byte, name string, i int) {

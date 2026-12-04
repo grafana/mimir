@@ -21,60 +21,28 @@ import (
 	grpctee "github.com/grafana/mimir/tools/grpc-tee"
 )
 
-func TestEchoTeeE2E(t *testing.T) {
+func TestEchoTeeE2E_SuccessAll(t *testing.T) {
 	clientCtx := context.Background()
 
-	primary, secondary := startEchoBackends(t)
+	primary, secondary := startEchoBackends(t, 0, 0, false, false)
 	_, client := initTestTee(t, context.Background(), primary, secondary)
 
 	sendHeaders := metadata.Pairs(
 		"X-Scope-OrgID", "tenant-1",
 		"X-Multi-Value", "a", "X-Multi-Value", "b",
 	)
-
-	clientCtx = metadata.NewOutgoingContext(clientCtx, sendHeaders)
-	clientStream, err := client.NewStream(
-		clientCtx,
-		&grpc.StreamDesc{ClientStreams: true, ServerStreams: true},
-		testMethod,
-		grpc.ForceCodecV2(grpctee.FrameCodec{}),
-	)
-	require.NoError(t, err)
-
 	requestFrames := []grpctee.Frame{
 		{0x01, 0x02, 0x03}, []byte("hello"),
 		{}, nil,
 	}
-
-	// Send requests from client to tee.
-	for _, reqFrame := range requestFrames {
-		require.NoError(t, clientStream.SendMsg(&reqFrame))
-	}
-	require.NoError(t, clientStream.CloseSend()) //nolint:forbidigo // The tee allows client request streaming.
-
-	// Receive echoed request headers & assert.
-	recvHeaders, err := clientStream.Header()
-	require.NoError(t, err)
-	require.Equal(t, sendHeaders.Get("X-Scope-OrgID"), recvHeaders.Get("X-Scope-OrgID"))
-	require.Equal(t, sendHeaders.Get("X-Multi-Value"), recvHeaders.Get("X-Multi-Value"))
-
-	// Receive echoed request frames & assert.
-	for i := range requestFrames {
-		var respFrame grpctee.Frame
-		require.NoError(t, clientStream.RecvMsg(&respFrame))
-		require.True(t, bytes.Equal(requestFrames[i], respFrame), "client frame %d: want %v, got %v", i, requestFrames[i], respFrame)
-	}
-	// Assert response stream is completed.
-	var endFrame grpctee.Frame
-	require.ErrorIs(t, clientStream.RecvMsg(&endFrame), io.EOF)
+	runClient(t, clientCtx, client, sendHeaders, requestFrames)
 
 	// Check recorded calls by each backend.
 	for _, backend := range []*echoBackend{primary, secondary} {
-		require.Eventually(t, func() bool {
-			return len(backend.server.RecordedCalls()) == 1
-		}, 5*time.Second, 10*time.Millisecond, "backend %s did not record one call", backend.name)
+		result := awaitRecordedCalls(backend, 1, 5*time.Second, 10*time.Millisecond)
+		require.True(t, result.done)
 
-		call := backend.server.RecordedCalls()[0]
+		call := result.calls[0]
 		require.Equal(t, testMethod, call.Method, backend.name)
 		require.Equal(t, sendHeaders.Get("X-Scope-OrgID"), call.Metadata.Get("X-Scope-OrgID"), backend.name)
 		require.Equal(t, sendHeaders.Get("X-Multi-Value"), call.Metadata.Get("X-Multi-Value"), backend.name)
@@ -133,11 +101,55 @@ func initTestTee(
 }
 
 // startEchoBackends starts two echo servers on random ports and returns a backend for each.
-func startEchoBackends(t *testing.T) (primary, secondary *echoBackend) {
+func startEchoBackends(
+	t *testing.T, primaryDelayMs, secondaryDelayMs int64,
+	primaryErrOnClientClose, secondaryErrOnClientClose bool,
+) (
+	primary, secondary *echoBackend,
+) {
 	t.Helper()
 
-	primaryServer, primaryConn := startEchoServer(t, "0")
-	secondaryServer, secondaryConn := startEchoServer(t, "0")
+	primaryServer, primaryConn := startEchoServer(t, "0", primaryDelayMs, primaryErrOnClientClose)
+	secondaryServer, secondaryConn := startEchoServer(t, "0", secondaryDelayMs, secondaryErrOnClientClose)
 	return &echoBackend{name: "primary", server: primaryServer, conn: primaryConn},
 		&echoBackend{name: "secondary", server: secondaryServer, conn: secondaryConn}
+}
+
+func runClient(
+	t *testing.T,
+	clientCtx context.Context,
+	client *grpc.ClientConn,
+	sendHeaders metadata.MD,
+	requestFrames []grpctee.Frame,
+) {
+	clientCtx = metadata.NewOutgoingContext(clientCtx, sendHeaders)
+	clientStream, err := client.NewStream(
+		clientCtx,
+		&grpc.StreamDesc{ClientStreams: true, ServerStreams: true},
+		testMethod,
+		grpc.ForceCodecV2(grpctee.FrameCodec{}),
+	)
+	require.NoError(t, err)
+
+	// Send requests from client to tee.
+	for _, reqFrame := range requestFrames {
+		require.NoError(t, clientStream.SendMsg(&reqFrame))
+	}
+	require.NoError(t, clientStream.CloseSend()) //nolint:forbidigo // The tee allows client request streaming.
+
+	// Receive echoed request headers & assert.
+	recvHeaders, err := clientStream.Header()
+	require.NoError(t, err)
+	require.Equal(t, sendHeaders.Get("X-Scope-OrgID"), recvHeaders.Get("X-Scope-OrgID"))
+	require.Equal(t, sendHeaders.Get("X-Multi-Value"), recvHeaders.Get("X-Multi-Value"))
+
+	// Receive echoed request frames & assert.
+	for i := range requestFrames {
+		var respFrame grpctee.Frame
+		require.NoError(t, clientStream.RecvMsg(&respFrame))
+		require.True(t, bytes.Equal(requestFrames[i], respFrame), "client frame %d: want %v, got %v", i, requestFrames[i], respFrame)
+	}
+	// Assert response stream is completed.
+	var endFrame grpctee.Frame
+	require.ErrorIs(t, clientStream.RecvMsg(&endFrame), io.EOF)
 }
