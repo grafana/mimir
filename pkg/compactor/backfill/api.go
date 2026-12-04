@@ -55,7 +55,7 @@ type startResult struct {
 
 type statusResult struct {
 	Phase string `json:"phase"`
-	Marker
+	PhaseMarker
 }
 
 type API struct {
@@ -104,7 +104,7 @@ func (a *API) Start(w http.ResponseWriter, r *http.Request) {
 		writeInternalError(w, logger, "failed to generate a backfill ID", err)
 		return
 	}
-	if err := CreateMarker(ctx, bkt, jobID, PhaseBackfill, Marker{}); err != nil {
+	if err := CreatePhaseMarker(ctx, bkt, jobID, PhaseBackfill, PhaseMarker{}); err != nil {
 		writeInternalError(w, logger, "failed to start backfill", err)
 		return
 	}
@@ -146,7 +146,7 @@ func (a *API) Finish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := CreateMarker(r.Context(), b.bkt, b.id, PhaseValidate, Marker{At: time.Now().UTC()}); err != nil {
+	if err := CreatePhaseMarker(r.Context(), b.bkt, b.id, PhaseValidate, PhaseMarker{At: time.Now().UTC()}); err != nil {
 		writeInternalError(w, logger, "failed to finish backfill", err)
 		return
 	}
@@ -167,7 +167,7 @@ func (a *API) Cancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := CreateMarker(r.Context(), b.bkt, b.id, PhaseCanceled, Marker{Reason: cancelReasonRequested, At: time.Now().UTC()}); err != nil {
+	if err := CreatePhaseMarker(r.Context(), b.bkt, b.id, PhaseCanceled, PhaseMarker{Reason: cancelReasonRequested, At: time.Now().UTC()}); err != nil {
 		writeInternalError(w, logger, "failed to cancel backfill", err)
 		return
 	}
@@ -188,7 +188,7 @@ func (a *API) Status(w http.ResponseWriter, r *http.Request) {
 	}
 
 	phase := b.phases.Current()
-	m, found, err := ReadMarker(r.Context(), b.bkt, b.id, phase)
+	m, found, err := ReadPhaseMarker(r.Context(), b.bkt, b.id, phase)
 	if err == nil && !found {
 		err = fmt.Errorf("%s marker not found", phase)
 	}
@@ -197,7 +197,7 @@ func (a *API) Status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	util.WriteJSONResponse(w, statusResult{Phase: phase, Marker: m})
+	util.WriteJSONResponse(w, statusResult{Phase: phase, PhaseMarker: m})
 }
 
 func (a *API) StartBlockUpload(w http.ResponseWriter, r *http.Request) {

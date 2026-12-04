@@ -31,7 +31,7 @@ const (
 	dataPathPrefix   = "data"
 )
 
-type Marker struct {
+type PhaseMarker struct {
 	At     time.Time `json:"at,omitzero"`
 	Reason string    `json:"reason,omitempty"`
 }
@@ -121,24 +121,24 @@ func ActiveBackfill(ctx context.Context, bkt objstore.BucketReader) (uuid.UUID, 
 	return uuid.UUID{}, false, nil
 }
 
-func ReadMarker(ctx context.Context, bkt objstore.BucketReader, backfillID uuid.UUID, phase string) (Marker, bool, error) {
+func ReadPhaseMarker(ctx context.Context, bkt objstore.BucketReader, backfillID uuid.UUID, phase string) (PhaseMarker, bool, error) {
 	r, err := bkt.Get(ctx, PhaseMarkerPath(backfillID, phase))
 	if err != nil {
 		if bkt.IsObjNotFoundErr(err) {
-			return Marker{}, false, nil
+			return PhaseMarker{}, false, nil
 		}
-		return Marker{}, false, fmt.Errorf("failed to read %s marker: %w", phase, err)
+		return PhaseMarker{}, false, fmt.Errorf("failed to read %s marker: %w", phase, err)
 	}
 	defer r.Close()
 
-	var m Marker
+	var m PhaseMarker
 	if err := json.NewDecoder(r).Decode(&m); err != nil {
-		return Marker{}, false, fmt.Errorf("failed to decode %s marker: %w", phase, err)
+		return PhaseMarker{}, false, fmt.Errorf("failed to decode %s marker: %w", phase, err)
 	}
 	return m, true, nil
 }
 
-func CreateMarker(ctx context.Context, bkt objstore.Bucket, backfillID uuid.UUID, phase string, m Marker) error {
+func CreatePhaseMarker(ctx context.Context, bkt objstore.Bucket, backfillID uuid.UUID, phase string, m PhaseMarker) error {
 	name := PhaseMarkerPath(backfillID, phase)
 	exists, err := bkt.Exists(ctx, name)
 	if err != nil {

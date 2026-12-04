@@ -61,7 +61,7 @@ func TestAPI_Start(t *testing.T) {
 	nextJobID := startJob(t, a)
 	assert.Greater(t, nextJobID, jobID)
 
-	createMarkers(t, testTenantBucket(t, a), uuid.Must(uuid.NewV7()), map[string]Marker{PhaseBackfill: {}})
+	createPhaseMarkers(t, testTenantBucket(t, a), uuid.Must(uuid.NewV7()), map[string]PhaseMarker{PhaseBackfill: {}})
 	resp = do(t, a.Start, "", "", nil)
 	require.Equal(t, http.StatusConflict, resp.StatusCode)
 	assert.Equal(t, nextJobID, decodeJobID(t, resp))
@@ -77,13 +77,13 @@ func TestAPI_Finish(t *testing.T) {
 	jobID := startJob(t, a)
 
 	require.Equal(t, http.StatusOK, do(t, a.Finish, jobID, "", nil).StatusCode)
-	first, found, err := ReadMarker(t.Context(), bkt, uuid.MustParse(jobID), PhaseValidate)
+	first, found, err := ReadPhaseMarker(t.Context(), bkt, uuid.MustParse(jobID), PhaseValidate)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.NotZero(t, first.At)
 
 	require.Equal(t, http.StatusOK, do(t, a.Finish, jobID, "", nil).StatusCode)
-	second, _, err := ReadMarker(t.Context(), bkt, uuid.MustParse(jobID), PhaseValidate)
+	second, _, err := ReadPhaseMarker(t.Context(), bkt, uuid.MustParse(jobID), PhaseValidate)
 	require.NoError(t, err)
 	assert.Equal(t, first, second)
 
@@ -93,16 +93,16 @@ func TestAPI_Finish(t *testing.T) {
 
 func TestAPI_Cancel(t *testing.T) {
 	cases := map[string]struct {
-		markers      map[string]Marker
+		markers      map[string]PhaseMarker
 		expectStatus int
 		expectReason string
 	}{
-		"uploading":  {markers: map[string]Marker{PhaseBackfill: {}}, expectStatus: http.StatusOK, expectReason: cancelReasonRequested},
-		"validating": {markers: map[string]Marker{PhaseBackfill: {}, PhaseValidate: {}}, expectStatus: http.StatusOK, expectReason: cancelReasonRequested},
-		"copying":    {markers: map[string]Marker{PhaseBackfill: {}, PhaseValidate: {}, PhaseCompact: {}, PhaseCopy: {}}, expectStatus: http.StatusOK, expectReason: cancelReasonRequested},
-		"canceled":   {markers: map[string]Marker{PhaseBackfill: {}, PhaseCanceled: {Reason: "superseded"}}, expectStatus: http.StatusOK, expectReason: "superseded"},
-		"failed":     {markers: map[string]Marker{PhaseBackfill: {}, PhaseValidate: {}, PhaseFailed: {}}, expectStatus: http.StatusConflict},
-		"succeeded":  {markers: map[string]Marker{PhaseBackfill: {}, PhaseCopy: {}, PhaseSucceeded: {}}, expectStatus: http.StatusConflict},
+		"uploading":  {markers: map[string]PhaseMarker{PhaseBackfill: {}}, expectStatus: http.StatusOK, expectReason: cancelReasonRequested},
+		"validating": {markers: map[string]PhaseMarker{PhaseBackfill: {}, PhaseValidate: {}}, expectStatus: http.StatusOK, expectReason: cancelReasonRequested},
+		"copying":    {markers: map[string]PhaseMarker{PhaseBackfill: {}, PhaseValidate: {}, PhaseCompact: {}, PhaseCopy: {}}, expectStatus: http.StatusOK, expectReason: cancelReasonRequested},
+		"canceled":   {markers: map[string]PhaseMarker{PhaseBackfill: {}, PhaseCanceled: {Reason: "superseded"}}, expectStatus: http.StatusOK, expectReason: "superseded"},
+		"failed":     {markers: map[string]PhaseMarker{PhaseBackfill: {}, PhaseValidate: {}, PhaseFailed: {}}, expectStatus: http.StatusConflict},
+		"succeeded":  {markers: map[string]PhaseMarker{PhaseBackfill: {}, PhaseCopy: {}, PhaseSucceeded: {}}, expectStatus: http.StatusConflict},
 	}
 
 	for name, tc := range cases {
@@ -110,11 +110,11 @@ func TestAPI_Cancel(t *testing.T) {
 			a, _ := newTestAPI()
 			bkt := testTenantBucket(t, a)
 			jobID := uuid.Must(uuid.NewV7())
-			createMarkers(t, bkt, jobID, tc.markers)
+			createPhaseMarkers(t, bkt, jobID, tc.markers)
 
 			require.Equal(t, tc.expectStatus, do(t, a.Cancel, jobID.String(), "", nil).StatusCode)
 
-			m, found, err := ReadMarker(t.Context(), bkt, jobID, PhaseCanceled)
+			m, found, err := ReadPhaseMarker(t.Context(), bkt, jobID, PhaseCanceled)
 			require.NoError(t, err)
 			assert.Equal(t, tc.expectStatus == http.StatusOK, found)
 			assert.Equal(t, tc.expectReason, m.Reason)
@@ -125,24 +125,24 @@ func TestAPI_Cancel(t *testing.T) {
 func TestAPI_Status(t *testing.T) {
 	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	cases := map[string]struct {
-		markers map[string]Marker
+		markers map[string]PhaseMarker
 		expect  statusResult
 	}{
 		"uploading": {
-			markers: map[string]Marker{PhaseBackfill: {}},
+			markers: map[string]PhaseMarker{PhaseBackfill: {}},
 			expect:  statusResult{Phase: PhaseBackfill},
 		},
 		"validating": {
-			markers: map[string]Marker{PhaseBackfill: {}, PhaseValidate: {At: at}},
-			expect:  statusResult{Phase: PhaseValidate, Marker: Marker{At: at}},
+			markers: map[string]PhaseMarker{PhaseBackfill: {}, PhaseValidate: {At: at}},
+			expect:  statusResult{Phase: PhaseValidate, PhaseMarker: PhaseMarker{At: at}},
 		},
 		"canceled while copying": {
-			markers: map[string]Marker{PhaseBackfill: {}, PhaseValidate: {At: at}, PhaseCompact: {}, PhaseCopy: {}, PhaseCanceled: {Reason: "superseded", At: at}},
-			expect:  statusResult{Phase: PhaseCanceled, Marker: Marker{Reason: "superseded", At: at}},
+			markers: map[string]PhaseMarker{PhaseBackfill: {}, PhaseValidate: {At: at}, PhaseCompact: {}, PhaseCopy: {}, PhaseCanceled: {Reason: "superseded", At: at}},
+			expect:  statusResult{Phase: PhaseCanceled, PhaseMarker: PhaseMarker{Reason: "superseded", At: at}},
 		},
 		"canceled after it succeeded": {
-			markers: map[string]Marker{PhaseBackfill: {}, PhaseCopy: {}, PhaseSucceeded: {At: at}, PhaseCanceled: {Reason: "requested", At: at.Add(time.Second)}},
-			expect:  statusResult{Phase: PhaseSucceeded, Marker: Marker{At: at}},
+			markers: map[string]PhaseMarker{PhaseBackfill: {}, PhaseCopy: {}, PhaseSucceeded: {At: at}, PhaseCanceled: {Reason: "requested", At: at.Add(time.Second)}},
+			expect:  statusResult{Phase: PhaseSucceeded, PhaseMarker: PhaseMarker{At: at}},
 		},
 	}
 
@@ -150,7 +150,7 @@ func TestAPI_Status(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			a, _ := newTestAPI()
 			jobID := uuid.Must(uuid.NewV7())
-			createMarkers(t, testTenantBucket(t, a), jobID, tc.markers)
+			createPhaseMarkers(t, testTenantBucket(t, a), jobID, tc.markers)
 
 			resp := do(t, a.Status, jobID.String(), "", nil)
 			require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -218,7 +218,7 @@ func TestAPI_BlockUpload_RequiresUploadingBackfill(t *testing.T) {
 
 	cases := map[string]struct {
 		jobID        string
-		markers      map[string]Marker
+		markers      map[string]PhaseMarker
 		expectStatus int
 	}{
 		"invalid backfill ID": {
@@ -229,11 +229,11 @@ func TestAPI_BlockUpload_RequiresUploadingBackfill(t *testing.T) {
 			expectStatus: http.StatusNotFound,
 		},
 		"only later markers": {
-			markers:      map[string]Marker{PhaseValidate: {}, PhaseCanceled: {}},
+			markers:      map[string]PhaseMarker{PhaseValidate: {}, PhaseCanceled: {}},
 			expectStatus: http.StatusNotFound,
 		},
 		"finished": {
-			markers:      map[string]Marker{PhaseBackfill: {}, PhaseValidate: {}},
+			markers:      map[string]PhaseMarker{PhaseBackfill: {}, PhaseValidate: {}},
 			expectStatus: http.StatusUnprocessableEntity,
 		},
 	}
@@ -242,7 +242,7 @@ func TestAPI_BlockUpload_RequiresUploadingBackfill(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			a, bkt := newTestAPI()
 			jobID := uuid.Must(uuid.NewV7())
-			createMarkers(t, testTenantBucket(t, a), jobID, tc.markers)
+			createPhaseMarkers(t, testTenantBucket(t, a), jobID, tc.markers)
 			if tc.jobID == "" {
 				tc.jobID = jobID.String()
 			}
@@ -410,10 +410,10 @@ func testTenantBucket(t *testing.T, a *API) objstore.Bucket {
 	return bkt
 }
 
-func createMarkers(t *testing.T, bkt objstore.Bucket, jobID uuid.UUID, markers map[string]Marker) {
+func createPhaseMarkers(t *testing.T, bkt objstore.Bucket, jobID uuid.UUID, markers map[string]PhaseMarker) {
 	t.Helper()
 	for phase, m := range markers {
-		require.NoError(t, CreateMarker(t.Context(), bkt, jobID, phase, m))
+		require.NoError(t, CreatePhaseMarker(t.Context(), bkt, jobID, phase, m))
 	}
 }
 
