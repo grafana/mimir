@@ -152,9 +152,10 @@ func TestNewKafkaReaderClient_Defaults(t *testing.T) {
 		tests := map[string]struct {
 			value, want int
 		}{
-			"default":                        {value: DefaultMaxDecompressBatchBytes, want: DefaultMaxDecompressBatchBytes},
-			"lower limit":                    {value: 1 << 20, want: 1 << 20},
-			"zero uses the franz-go default": {value: 0, want: franzGoDefaultMaxDecompressBatchBytes},
+			"default":                           {value: DefaultMaxDecompressBatchBytes, want: DefaultMaxDecompressBatchBytes},
+			"lower limit":                       {value: 1 << 20, want: 1 << 20},
+			"zero uses the franz-go default":    {value: 0, want: franzGoDefaultMaxDecompressBatchBytes},
+			"too high is capped at the default": {value: DefaultMaxDecompressBatchBytes + 1, want: DefaultMaxDecompressBatchBytes},
 		}
 		for name, tc := range tests {
 			t.Run(name, func(t *testing.T) {
