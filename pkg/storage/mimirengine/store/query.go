@@ -1226,7 +1226,7 @@ func mergeSets(sets []map[string]struct{}) map[string]struct{} {
 
 // forEachLabelID calls visit with the name id of each of the stored labels.
 func forEachLabelID(stored labels.Labels, visit func(id uint32)) {
-	stored.RangeIDs(func(id uint32, _ string) bool { visit(id); return true })
+	stored.RangeNameIDs(func(id uint32) bool { visit(id); return true })
 }
 
 // labelValue returns the value of the label with name id, and whether the labels have it.

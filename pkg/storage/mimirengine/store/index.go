@@ -797,7 +797,7 @@ func (b *seriesByName) retainGroups(only []uint32, keep func(entry *seriesEntry)
 
 // forgetLabels takes a removed series off the count of series with each of its labels.
 func (b *seriesByName) forgetLabels(stored labels.Labels) {
-	stored.RangeIDs(func(name uint32, _ string) bool {
+	stored.RangeNameIDs(func(name uint32) bool {
 		if name != metricNameID && int(name) < len(b.labelSeries) && b.labelSeries[name] > 0 {
 			b.labelSeries[name]--
 		}

@@ -279,6 +279,37 @@ func (l Labels) ValueOf(id uint32) string {
 	return ""
 }
 
+// RangeNameIDs calls visit with the name id of each label, in order. Callers that need only names use it: an interned
+// value is several dependent loads into the dictionary, which removing a head's series paid for every label.
+func (l Labels) RangeNameIDs(visit func(id uint32) bool) {
+	s := string(l)
+	for i := 0; i < len(s); {
+		var name, tag uint64
+		if c := s[i]; c < 0x80 {
+			name = uint64(c)
+			i++
+		} else {
+			rest := s[i:]
+			name = takeVarintString(&rest)
+			i = len(s) - len(rest)
+		}
+		if c := s[i]; c < 0x80 {
+			tag = uint64(c)
+			i++
+		} else {
+			rest := s[i:]
+			tag = takeVarintString(&rest)
+			i = len(s) - len(rest)
+		}
+		if tag&1 == 0 {
+			i += int(tag >> 1)
+		}
+		if !visit(uint32(name)) {
+			return
+		}
+	}
+}
+
 // RangeIDs calls visit with the name id and value of each label, in order.
 func (l Labels) RangeIDs(visit func(id uint32, value string) bool) {
 	s := string(l)
