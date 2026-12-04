@@ -8,6 +8,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -2309,6 +2310,16 @@ func TestConfig_Validate_RejectsNonPositiveQueueReservationTimeout(t *testing.T)
 		cfg.QueueReservationEnabled = false
 		require.NoError(t, cfg.Validate(), "the timeout is not used when queue reservation is disabled")
 	}
+}
+
+// The strong read consistency entry has its own query-scheduler flag, with the name of the query-frontend flag.
+func TestConfig_StrongReadConsistencyQueueFlag(t *testing.T) {
+	cfg := Config{}
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	cfg.RegisterFlags(fs, log.NewNopLogger())
+	require.NoError(t, fs.Parse([]string{"-query-scheduler.strong-read-consistency-queue-enabled=true"}))
+	require.True(t, cfg.PreferredQueryComponentStrongReadConsistencyEnabled)
 }
 
 func TestQueueErrorResponse(t *testing.T) {
