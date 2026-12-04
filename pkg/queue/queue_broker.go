@@ -65,8 +65,8 @@ type queueBroker struct {
 }
 
 // dimensionCountersKey holds the queue dimension of a dequeue, the preferred queue dimension of the
-// consumer-worker, and the position of the queue dimension in the walk of the consumer-worker.
-// The preferred queue dimension and the walk position are empty without preferred queue dimensions.
+// consumer-worker, and the number of walk steps before the dequeue.
+// The preferred queue dimension and the walk steps are empty without preferred queue dimensions.
 type dimensionCountersKey struct {
 	dimension          string
 	preferredDimension string
