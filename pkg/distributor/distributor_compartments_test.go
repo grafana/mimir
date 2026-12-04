@@ -5,11 +5,13 @@ package distributor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/grafana/dskit/grpcutil"
+	"github.com/grafana/dskit/ring"
 	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
@@ -381,4 +383,56 @@ func compartmentsTestRouter(numCompartments int) *compartments.TopicRouter {
 	return compartments.NewTopicRouter(numCompartments, func(readCompartmentID int) string {
 		return compartments.ReplaceReadCompartment(compartmentsTestTopicFormat, readCompartmentID)
 	})
+}
+
+func TestDistributor_SendWriteRequestToCompartments_ContextCanceledBeforeProduce(t *testing.T) {
+	const numCompartments = 2
+	d, cluster, _ := prepareCompartmentsTestDistributor(t, numCompartments)
+
+	produceCalls := atomic.NewInt32(0)
+	cluster.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
+		produceCalls.Inc()
+		return nil, nil, false
+	})
+
+	req := &mimirpb.WriteRequest{}
+	for i := range 32 {
+		req.Timeseries = append(req.Timeseries, mockWriteRequest(
+			[]mimirpb.LabelAdapter{{Name: "__name__", Value: fmt.Sprintf("comp_cancel_%d", i)}},
+			float64(i),
+			time.Now().UnixMilli(),
+		).Timeseries...)
+	}
+
+	partitionSubrings := make([]*ring.ActivePartitionBatchRing, d.ingesterPartitionRings.Count())
+	for c := range partitionSubrings {
+		subring, err := d.ingesterPartitionRings.PartitionRing(c).ShuffleShard("user", numCompartments)
+		require.NoError(t, err)
+		partitionSubrings[c] = ring.NewActivePartitionBatchRing(subring)
+	}
+
+	cts, _ := getCompartmentTokensForWriteRequest(d.compartmentRouter, "user", req)
+	require.Len(t, cts, numCompartments)
+
+	for name, failAfter := range map[string]int64{
+		"canceled before Serialize": 1,                   // allow first compartment GetKeysByPartition, fail before Serialize
+		"canceled before Produce":   int64(2 * len(cts)), // allow all compartments' GetKeysByPartition + Serialize checks, fail before Produce
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := newErrAfterNCallsContext(user.InjectOrgID(context.Background(), "user"), failAfter, context.Canceled, true)
+			cleanedUp := false
+			err := d.sendWriteRequestToCompartments(
+				ctx,
+				"user",
+				partitionSubrings,
+				req,
+				func() context.Context { return context.Background() },
+				func() {},
+				func() { cleanedUp = true },
+			)
+			require.ErrorIs(t, err, context.Canceled)
+			require.True(t, cleanedUp)
+			require.Zero(t, produceCalls.Load())
+		})
+	}
 }
