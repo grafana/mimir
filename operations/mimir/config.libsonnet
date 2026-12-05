@@ -323,7 +323,9 @@
     ruler_enabled: false,
     ruler_storage_backend: $._config.storage_backend,
     ruler_storage_bucket_name: error 'must specify the ruler storage bucket name',
-    ruler_local_directory: error 'you must specify the local directory for ruler storage',
+    ruler_local_directory: if std.length($._config.ruler_rules) > 0 then '/etc/mimir/ruler-rules' else error 'you must specify the local directory for ruler storage',
+
+    ruler_rules: {},
 
     rulerStorageConfig:
       {
