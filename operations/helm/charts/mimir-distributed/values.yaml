@@ -614,6 +614,20 @@ alertmanager:
     # A per-zone volumeAttributesClassName in `alertmanager.zoneAwareReplication.zones[*].volumeAttributesClassName` takes precedence over this field when set.
     # volumeAttributesClassName: my-cluster-vac
 
+    # Alertmanager data Persistent Volume selector
+    # Restricts which Persistent Volumes can bind to the claim.
+    # The value is a Kubernetes LabelSelector and accepts matchLabels, matchExpressions or both:
+    # https://kubernetes.io/docs/reference/kubernetes-api/common-definitions/label-selector/
+    # If empty (the default), no selector is set.
+    # Kubernetes doesn't allow changing volumeClaimTemplates on an existing StatefulSet.
+    # Set this before the first install, or delete the StatefulSet with --cascade=orphan before the upgrade.
+    # Claims that already exist keep their volumes. Only new claims use the selector.
+    # Example:
+    # selector:
+    #   matchLabels:
+    #     example.com/pv-pool: mimir-alertmanager
+    selector: {}
+
     # -- Enable StatefulSetAutoDeletePVC feature
     # https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#persistentvolumeclaim-retention
     enableRetentionPolicy: false
@@ -1051,6 +1065,20 @@ ingester:
     # Must reference an existing cluster VolumeAttributesClass.
     # A per-zone volumeAttributesClassName in `ingester.zoneAwareReplication.zones[*].volumeAttributesClassName` takes precedence over this field when set.
     # volumeAttributesClassName: my-cluster-vac
+
+    # Ingester data Persistent Volume selector
+    # Restricts which Persistent Volumes can bind to the claim.
+    # The value is a Kubernetes LabelSelector and accepts matchLabels, matchExpressions or both:
+    # https://kubernetes.io/docs/reference/kubernetes-api/common-definitions/label-selector/
+    # If empty (the default), no selector is set.
+    # Kubernetes doesn't allow changing volumeClaimTemplates on an existing StatefulSet.
+    # Set this before the first install, or delete the StatefulSet with --cascade=orphan before the upgrade.
+    # Claims that already exist keep their volumes. Only new claims use the selector.
+    # Example:
+    # selector:
+    #   matchLabels:
+    #     example.com/pv-pool: mimir-ingester
+    selector: {}
 
   livenessProbe: null
   readinessProbe:
@@ -2290,6 +2318,20 @@ store_gateway:
     # Must reference an existing cluster VolumeAttributesClass.
     # A per-zone volumeAttributesClassName in `store_gateway.zoneAwareReplication.zones[*].volumeAttributesClassName` takes precedence over this field when set.
 
+    # Store-gateway data Persistent Volume selector
+    # Restricts which Persistent Volumes can bind to the claim.
+    # The value is a Kubernetes LabelSelector and accepts matchLabels, matchExpressions or both:
+    # https://kubernetes.io/docs/reference/kubernetes-api/common-definitions/label-selector/
+    # If empty (the default), no selector is set.
+    # Kubernetes doesn't allow changing volumeClaimTemplates on an existing StatefulSet.
+    # Set this before the first install, or delete the StatefulSet with --cascade=orphan before the upgrade.
+    # Claims that already exist keep their volumes. Only new claims use the selector.
+    # Example:
+    # selector:
+    #   matchLabels:
+    #     example.com/pv-pool: mimir-store-gateway
+    selector: {}
+
     # -- Enable StatefulSetAutoDeletePVC feature
     # https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#persistentvolumeclaim-retention
     enableRetentionPolicy: false
@@ -2563,6 +2605,20 @@ compactor:
     # Requires Kubernetes 1.31+ and a CSI driver with ModifyVolume support.
     # Must reference an existing cluster VolumeAttributesClass.
     # volumeAttributesClassName: my-cluster-vac
+
+    # compactor data Persistent Volume selector
+    # Restricts which Persistent Volumes can bind to the claim.
+    # The value is a Kubernetes LabelSelector and accepts matchLabels, matchExpressions or both:
+    # https://kubernetes.io/docs/reference/kubernetes-api/common-definitions/label-selector/
+    # If empty (the default), no selector is set.
+    # Kubernetes doesn't allow changing volumeClaimTemplates on an existing StatefulSet.
+    # Set this before the first install, or delete the StatefulSet with --cascade=orphan before the upgrade.
+    # Claims that already exist keep their volumes. Only new claims use the selector.
+    # Example:
+    # selector:
+    #   matchLabels:
+    #     example.com/pv-pool: mimir-compactor
+    selector: {}
 
     # -- Enable StatefulSetAutoDeletePVC feature
     # https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#persistentvolumeclaim-retention

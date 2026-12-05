@@ -44,6 +44,12 @@ spec:
         resources:
           requests:
             storage: "2Gi"
+        selector:
+          matchExpressions:
+          - key: example.com/pv-pool
+            operator: In
+            values:
+            - mimir-ingester
   template:
     metadata:
       labels:
@@ -184,6 +190,12 @@ spec:
         resources:
           requests:
             storage: "2Gi"
+        selector:
+          matchExpressions:
+          - key: example.com/pv-pool
+            operator: In
+            values:
+            - mimir-ingester
   template:
     metadata:
       labels:
@@ -324,6 +336,12 @@ spec:
         resources:
           requests:
             storage: "2Gi"
+        selector:
+          matchExpressions:
+          - key: example.com/pv-pool
+            operator: In
+            values:
+            - mimir-ingester
   template:
     metadata:
       labels:
