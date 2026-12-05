@@ -324,6 +324,7 @@
 * [ENHANCEMENT] kafkatool: Cap the ApiVersions request at version 4, so the tool keeps working with Kafka-compatible backends that close the connection on ApiVersions v5, such as WarpStream. #17560
 * [BUGFIX] query-tee: Don't serve the `/debug/pprof/*` endpoints from the preferred backend when `-proxy.passthrough-non-registered-routes` is enabled. #17090 #17159
 * [BUGFIX] query-tee: Forward the `Server-Timing` response header from the backend whose response is returned, so clients get the query stats the query-frontend reports. #17502
+* [BUGFIX] tsdb-gaps: Fix automatic scrape interval detection, used when `-scrape-interval` is `0`, picking an interval other than the most common one. Depending on the run, gaps were missed or regular samples were reported as gaps. #17641
 ## 3.2.7
 
 ### Grafana Mimir
