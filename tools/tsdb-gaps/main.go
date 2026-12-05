@@ -291,10 +291,10 @@ func analyzeBlockForGaps(ctx context.Context, cfg config, blockDir string, match
 			if maxDiff >= 2*minDiff {
 				gapsPresent = true
 			}
-			gapThreshold = 3 * mostCommonInterval * 1000 / 2
+			gapThreshold = gapThresholdForInterval(mostCommonInterval)
 		} else {
 			// this accounts for if the set scrape interval is lower than the observed interval
-			if len(intervalCounts) == 1 {
+			if len(intervalCounts) == 1 && mostCommonInterval > 0 {
 				gapThreshold = mostCommonInterval * 1000
 			}
 			if maxDiff > gapThreshold {
@@ -344,6 +344,17 @@ func analyzeBlockForGaps(ctx context.Context, cfg config, blockDir string, match
 		return blockStats, p.Err()
 	}
 	return blockStats, nil
+}
+
+// gapThresholdForInterval returns the gap threshold, in milliseconds, of a series whose most common interval between
+// consecutive samples is intervalSeconds: 1.5x that interval. Intervals are rounded to seconds, so samples that are
+// less than 500ms apart have an interval of 0. It's treated as 1s, the smallest interval the tool can tell apart,
+// because a threshold of 0 can't be used to count the missed samples of a gap.
+func gapThresholdForInterval(intervalSeconds int64) int64 {
+	if intervalSeconds < 1 {
+		intervalSeconds = 1
+	}
+	return 3 * intervalSeconds * 1000 / 2
 }
 
 // findMostCommonInterval returns the interval, in seconds, that was observed most often between consecutive samples.

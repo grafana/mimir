@@ -48,3 +48,12 @@ func TestFindMostCommonInterval(t *testing.T) {
 		})
 	}
 }
+
+func TestGapThresholdForInterval(t *testing.T) {
+	require.Equal(t, int64(22500), gapThresholdForInterval(15))
+	require.Equal(t, int64(1500), gapThresholdForInterval(1))
+
+	// Samples less than 500ms apart have an interval of 0s. The threshold must stay positive,
+	// because it's used as a divisor when counting the missed samples of a gap.
+	require.Equal(t, int64(1500), gapThresholdForInterval(0))
+}
