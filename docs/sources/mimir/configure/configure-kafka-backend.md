@@ -238,6 +238,25 @@ For dynamic configuration (file or HTTP callback), set a JSON object with the fo
 }
 ```
 
+#### MSK_IAM with the AWS SDK default credential chain (IRSA)
+
+On EKS, you can delegate credential resolution to the AWS SDK instead of supplying credentials explicitly. The SDK transparently picks up credentials from sources such as IAM Roles for Service Accounts (IRSA), EC2 instance metadata, or environment variables, eliminating the need to manage long-lived secrets in Mimir's configuration.
+
+To enable this mode, leave all of the following empty:
+
+- `-ingest-storage.kafka.sasl-msk-iam-access-key`
+- `-ingest-storage.kafka.sasl-msk-iam-secret-key`
+- `-ingest-storage.kafka.sasl-msk-iam-session-token`
+- `-ingest-storage.kafka.sasl-msk-iam-file-path`
+- `-ingest-storage.kafka.sasl-msk-iam-http-socket-path`
+
+And set:
+
+- `-ingest-storage.kafka.sasl-msk-iam-region`<br />
+  The AWS region of the MSK cluster. If left empty, the SDK falls back to the `AWS_REGION` or `AWS_DEFAULT_REGION` environment variables.
+
+Refer to [EKS documentation](https://docs.aws.amazon.com/eks/latest/userguide/pod-configuration.html) about how to set up your Mimir pods to use this mode.
+
 ### TLS / mTLS
 
 Set the following configuration parameter to enable connecting to the Kafka cluster over TLS:

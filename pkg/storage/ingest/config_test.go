@@ -345,14 +345,13 @@ func TestConfig_Validate(t *testing.T) {
 				require.NoError(t, cfg.KafkaConfig.Overrides.WriteCompartment0SASLPassword.Set("supersecret"))
 			},
 		},
-		"should fail if SASL mechanism is AWS_MSK_IAM but no way to get credentials is configured": {
+		"should pass if SASL mechanism is AWS_MSK_IAM without explicit credentials, using the AWS SDK default chain": {
 			setup: func(cfg *Config) {
 				cfg.Enabled = true
 				cfg.KafkaConfig.Address = flagext.StringSliceCSV{"localhost"}
 				cfg.KafkaConfig.Topic = "test"
 				cfg.KafkaConfig.SASL.Mechanism = SASLMechanismMSKIAM
 			},
-			expectedErr: ErrSASLMSKIAMBadConfig,
 		},
 		"should fail if SASL mechanism is AWS_MSK_IAM with only access key in static credentials": {
 			setup: func(cfg *Config) {
