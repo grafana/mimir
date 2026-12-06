@@ -31,7 +31,7 @@ The following table contains past releases and tentative dates for upcoming rele
 | 3.1.0   | 2026-05-18 | Toni Cárdenas      |
 | 3.2.0   | 2026-08-19 | Laurent Dufresne   |
 
-## Release shepherd responsibilities
+## Release Shepherd Responsibilities
 
 The release shepherd is responsible for an entire minor release series, meaning all pre- and patch releases of a minor release.
 The process formally starts with the initial pre-release, but some preparations should be made a few days in advance.
@@ -51,9 +51,29 @@ The process formally starts with the initial pre-release, but some preparations 
   This is typically done at Grafana Labs.
 - If regressions or critical bugs are detected, they need to get fixed before cutting a new pre-release (called `-rc.1`, `-rc.2`, etc.).
 
-See the next section for details on cutting an individual release.
+See [How to Cut an Individual Minor Release](#how-to-cut-an-individual-minor-release).
 
-## How to cut an individual release
+Patch releases are done on an ad-hoc basis as required for bug and CVE fixes
+and are not necessarily handled by the release shepherd.
+The patch release process is simpler -
+see [How to Cut an Individual Patch Release](#how-to-cut-an-individual-patch-release)
+
+## Branch Management and Versioning Strategy
+
+We use [Semantic Versioning](https://semver.org/).
+
+We maintain a separate branch for each minor release, named `release-<major>.<minor>`, e.g. `release-1.1`, `release-2.0`.
+
+The preferred flow is to merge new features and changes into the `main` branch
+and to merge bug fixes into the latest release branch.
+Bug fixes are then merged into `main` from the latest release branch.
+The `main` branch should always contain all commits from the latest release branch.
+
+In practice, bug fixes may end up in `main` first.
+Big fixes which also affect a current release must also be backported to the release branch.
+This process can be assisted by a GitHub action - see [Cherry-picking changes into release branch](#cherry-picking-changes-into-release-branch).
+
+## How to Cut an Individual Minor Release
 
 ### Release issue template
 
@@ -148,16 +168,6 @@ If something is not clear, you can get back to this document to learn more about
   - [ ] Publish the `mimir-distributed` Helm chart. Follow the instructions in [Release process for a final release](https://github.com/grafana/mimir/blob/main/operations/helm/charts/mimir-distributed/RELEASE.md#release-process-for-a-final-release)
 ````
 
-### Branch management and versioning strategy
-
-We use [Semantic Versioning](https://semver.org/).
-
-We maintain a separate branch for each minor release, named `release-<major>.<minor>`, e.g. `release-1.1`, `release-2.0`.
-
-The usual flow is to merge new features and changes into the `main` branch and to merge bug fixes into the latest release branch.
-Bug fixes are then merged into `main` from the latest release branch.
-The `main` branch should always contain all commits from the latest release branch.
-As long as `main` hasn't deviated significantly from the release branch, new commits can also go to `main`, followed by cherry-picking them back into the release branch. See [Cherry-picking changes into release branch](#cherry-picking-changes-into-release-branch).
 
 Maintaining the release branches for older minor releases happens on a best effort basis.
 
@@ -260,7 +270,7 @@ To publish a stable release:
 1. Do not change the release branch directly; make a PR to the `release-X.Y` branch with VERSION and any CHANGELOG changes.
    1. Ensure the `VERSION` file has **no** `-rc.X` suffix
    1. Update the Mimir version in the following locations:
-      - `operations/mimir/images.libsonnet` (`_images.mimir` and `_images.query_tee` fields)
+      - `operations/mimir/images.libsonnet`  (`_images.mimir`, `_images.query_tee` and `_images.mimirtool` fields)
       - `operations/mimir-rules-action/Dockerfile` (`grafana/mimirtool` image tag)
    1. Update Jsonnet tests: `make build-jsonnet-tests`
    1. Commit updated tests
@@ -288,7 +298,36 @@ To publish a stable release:
       1. Click "Revisions" tab
       1. Click "Upload new revision" and upload the updated `.json`
 
-### How to tag a release
+## How to Cut an Individual Patch Release
+
+TODO - reference https://github.com/grafana/mimir/issues/17373 and reformat steps to match existing doc.
+
+```markdown
+**Prepare**
+- [ ] Update `CHANGELOG.md`. It is important to keep the changelog updated across all current release branches.
+  This is typically done with a PR to `main`, which is then backported to the release branches,
+  but any order is acceptable as long as `main` and all current release branches receive the changes.
+  - [ ] Run `./tools/release/check-changelog.sh LAST-RELEASE-TAG...main` and add missing PRs to CHANGELOG
+  - [ ] Ensure CHANGELOG entries are [sorted by type](https://github.com/grafana/mimir/blob/main/docs/internal/contributing/README.md#changelog)
+  - [ ] Add a new section for the new patch release titled `## <major>.<minor>.<patch>`.
+    The `## main / unreleased` section at the top will be blank after moving the change list to the patch release.
+  - [ ] Merge the PR after approval and ensure changes are applied to all current release branches.
+- [ ] Run `./tools/release/notify-changelog-cut.sh CHANGELOG.md`
+- [ ] Create a branch from the current minor release branch (`release-<major>.<minor>`).
+    The `release-` branch prefix is reserved, but patterns such as `patch-release-<major>.<minor>.<patch>` work.
+- [ ] Update version in the new branch release-<version> branch with a find and replace.
+  Some files to check:
+    - [ ] VERSION
+    - [ ] CHANGELOG
+    - [ ] `operations/mimir/images.libsonnet` (`_images.mimir`, `_images.query_tee` and `_images.mimirtool` fields)
+    - [ ] `operations/mimir-rules-action/Dockerfile` (`grafana/mimirtool` image tag)
+    - [ ] Run `make build-jsonnet-tests`
+    - [ ] Commit changes and merge the PR after approval
+```
+
+## Tools and Workflows
+
+### How to Tag a Release
 
 **How to tag a release:**
 
@@ -304,7 +343,7 @@ Note the `mimir-` prefix, which we use to specifically avoid the Go compiler rec
 We don't want compatibility with Go's module versioning scheme, since it would require us to keep each major version's
 code in its own directory beneath the repository root, f.ex. v2/.
 
-### Cherry-picking changes into release branch
+### Cherry-Picking Changes Into Release Branch
 
 To cherry-pick a change (commit) from `main` into release branch we use a GitHub action and labels:
 
@@ -316,7 +355,7 @@ branch with the merge commit of the PR you labelled. See [PR#2290 (original PR)]
 
 In case the automated backport failed, follow the steps from grafanabot's comment to do a manual cherry-pick.
 
-### Merging release branch into main
+### Merging Release Branch Into Main
 
 To merge a release branch `release-X.Y` into `main`:
 
