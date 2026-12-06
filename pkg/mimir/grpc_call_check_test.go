@@ -10,7 +10,9 @@ import (
 	"github.com/grafana/dskit/grpcutil"
 	"github.com/grafana/dskit/httpgrpc"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/grafana/mimir/pkg/api"
 )
@@ -164,9 +166,44 @@ func TestGrpcInflightMethodLimiter(t *testing.T) {
 		_, err = l.RPCCallProcessing(ctx, ingesterMethod)
 		require.NoError(t, err)
 		require.Equal(t, 1, m.prepareReadCalls)
+		require.Equal(t, 0, m.finishReadCalls)
 		require.NotPanics(t, func() {
 			l.RPCCallFinished(ctx)
 		})
+		require.Equal(t, 1, m.finishReadCalls)
+	})
+
+	t.Run("ingester read receiver, processing returns error", func(t *testing.T) {
+		m := &mockIngesterReceiver{}
+		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil)
+
+		ctx, err := l.RPCCallStarting(t.Context(), ingesterMethod, nil)
+		require.NoError(t, err)
+		require.Equal(t, 1, m.startReadCalls)
+
+		m.prepareReadError = errors.New("hello there")
+		_, err = l.RPCCallProcessing(ctx, ingesterMethod)
+		require.Equal(t, codes.Unavailable, status.Code(err))
+		require.Equal(t, 1, m.prepareReadCalls)
+
+		// The read request must be finished even though it was never processed.
+		l.RPCCallFinished(ctx)
+		require.Equal(t, 1, m.finishReadCalls)
+	})
+
+	t.Run("ingester read receiver, never processed", func(t *testing.T) {
+		m := &mockIngesterReceiver{}
+		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil)
+
+		ctx, err := l.RPCCallStarting(t.Context(), ingesterMethod, nil)
+		require.NoError(t, err)
+		require.Equal(t, 1, m.startReadCalls)
+
+		// The read request must be finished even though RPCCallProcessing was never called,
+		// for example because the request was cancelled before being processed.
+		l.RPCCallFinished(ctx)
+		require.Equal(t, 0, m.prepareReadCalls)
+		require.Equal(t, 1, m.finishReadCalls)
 	})
 
 	t.Run("distributor push via httpgrpc", func(t *testing.T) {
@@ -271,6 +308,8 @@ type mockIngesterReceiver struct {
 
 	startReadCalls   int
 	prepareReadCalls int
+	prepareReadError error
+	finishReadCalls  int
 }
 
 func (i *mockIngesterReceiver) StartPushRequest(ctx context.Context, size int64) (context.Context, error) {
@@ -297,7 +336,14 @@ func (i *mockIngesterReceiver) StartReadRequest(ctx context.Context) (context.Co
 
 func (i *mockIngesterReceiver) PrepareReadRequest(_ context.Context) (func(error), error) {
 	i.prepareReadCalls++
+	if i.prepareReadError != nil {
+		return nil, i.prepareReadError
+	}
 	return nil, i.returnError
+}
+
+func (i *mockIngesterReceiver) FinishReadRequest(_ context.Context) {
+	i.finishReadCalls++
 }
 
 type mockDistributorReceiver struct {

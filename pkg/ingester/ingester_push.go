@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/antithesishq/antithesis-sdk-go/assert"
@@ -78,7 +79,17 @@ type pushRequestState struct {
 }
 
 type readRequestState struct {
+	finished      atomic.Bool
 	requestFinish func(err error)
+}
+
+// finish releases the read circuit breaker permit possibly held by the request. A read request can be finished
+// by more than one path (for example, when it completes, and when gRPC reports that it ended), so only the first
+// call has an effect. This guarantees that the result is recorded with the circuit breaker exactly once.
+func (s *readRequestState) finish(err error) {
+	if s.finished.CompareAndSwap(false, true) {
+		s.requestFinish(err)
+	}
 }
 
 func getPushRequestState(ctx context.Context) *pushRequestState {
@@ -154,10 +165,17 @@ func (i *Ingester) startPushRequest(ctx context.Context, reqSize int64) (context
 		return ctx, false, nil
 	}
 
+	// The reactive limiter is checked before acquiring a circuit breaker permit, so that a rejected
+	// request doesn't hold a permit that would never be released.
+	if i.reactiveLimiter.push != nil && !i.reactiveLimiter.push.CanAcquirePermit() {
+		i.metrics.rejected.WithLabelValues(reasonIngesterMaxInflightPushRequests).Inc()
+		return nil, false, newReactiveLimiterExceededError(adaptivelimiter.ErrExceeded)
+	}
+
 	// We try to acquire a push permit from the circuit breaker.
 	// If it is not possible, it is because the circuit breaker is open, and a circuitBreakerOpenError is returned.
 	// If it is possible, a permit has to be released by recording either a success or a failure with the circuit
-	// breaker. This is done by FinishPushRequest().
+	// breaker. This is done by FinishPushRequest(), which must be called on every path after this point.
 	finish, err := i.circuitBreaker.tryAcquirePushPermit()
 	if err != nil {
 		return nil, false, err
@@ -167,11 +185,6 @@ func (i *Ingester) startPushRequest(ctx context.Context, reqSize int64) (context
 		requestFinish: finish,
 	}
 	ctx = context.WithValue(ctx, pushReqCtxKey, st)
-
-	if i.reactiveLimiter.push != nil && !i.reactiveLimiter.push.CanAcquirePermit() {
-		i.metrics.rejected.WithLabelValues(reasonIngesterMaxInflightPushRequests).Inc()
-		return nil, false, newReactiveLimiterExceededError(adaptivelimiter.ErrExceeded)
-	}
 
 	inflight := i.inflightPushRequests.Inc()
 	inflightBytes := int64(0)

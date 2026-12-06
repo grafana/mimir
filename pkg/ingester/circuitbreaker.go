@@ -325,9 +325,11 @@ func (cb *circuitBreaker) tryAcquirePermit() (func(time.Duration, error), error)
 // finishRequest completes a request executed upon a successfully acquired circuit breaker permit.
 // It records the result of the request with the circuit breaker. Requests that lasted longer than
 // the given maximumAllowedDuration are treated as a failure.
+// The result is recorded even if the circuit breaker was deactivated after the permit was acquired,
+// because recording a result is the only way to give the permit back to the circuit breaker.
 // The returned error is only used for testing purposes.
 func (cb *circuitBreaker) finishRequest(actualDuration time.Duration, maximumAllowedDuration time.Duration, err error) error {
-	if !cb.isActive() {
+	if cb == nil {
 		return nil
 	}
 	if cb.cfg.testModeEnabled {
@@ -340,8 +342,10 @@ func (cb *circuitBreaker) finishRequest(actualDuration time.Duration, maximumAll
 	return cb.recordResult(err, deadlineErr)
 }
 
+// recordResult records the result of a request executed upon a successfully acquired circuit breaker permit,
+// and gives the permit back to the circuit breaker.
 func (cb *circuitBreaker) recordResult(errs ...error) error {
-	if !cb.isActive() {
+	if cb == nil {
 		return nil
 	}
 

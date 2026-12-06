@@ -71,10 +71,11 @@ func (i *Ingester) StartReadRequest(ctx context.Context) (resultCtx context.Cont
 
 // PrepareReadRequest implements ingesterReceiver and is called by a gRPC interceptor when a request is in progress.
 // When successful, PrepareReadRequest returns a function that should be called once the request is completed.
+// When it fails, the read request is finished before returning.
 func (i *Ingester) PrepareReadRequest(ctx context.Context) (finishFn func(error), err error) {
 	cbFinish := func(error) {}
 	if st := getReadRequestState(ctx); st != nil {
-		cbFinish = st.requestFinish
+		cbFinish = st.finish
 	}
 
 	// When this is not the only replica handling a request, limit reads for overloads
@@ -83,7 +84,10 @@ func (i *Ingester) PrepareReadRequest(ctx context.Context) (finishFn func(error)
 		permit, err := i.reactiveLimiter.read.AcquirePermit(ctx)
 		if err != nil {
 			i.metrics.rejected.WithLabelValues(reasonIngesterMaxInflightReadRequests).Inc()
-			return nil, newReactiveLimiterExceededError(err)
+			err = newReactiveLimiterExceededError(err)
+			// The request won't be processed, so we release a possibly acquired circuit breaker permit.
+			cbFinish(err)
+			return nil, err
 		}
 		return func(err error) {
 			cbFinish(err)
@@ -96,6 +100,16 @@ func (i *Ingester) PrepareReadRequest(ctx context.Context) (finishFn func(error)
 	}
 
 	return cbFinish, nil
+}
+
+// FinishReadRequest implements ingesterReceiver and is called by a gRPC stats handler once a read request
+// started by StartReadRequest has ended. It releases a possibly acquired circuit breaker permit if the request
+// wasn't already finished by the function returned by PrepareReadRequest. This is the case, for example, when the
+// request is cancelled or rejected before it reaches PrepareReadRequest.
+func (i *Ingester) FinishReadRequest(ctx context.Context) {
+	if st := getReadRequestState(ctx); st != nil {
+		st.finish(nil)
+	}
 }
 
 func (i *Ingester) QueryExemplars(ctx context.Context, req *client.ExemplarQueryRequest) (resp *client.ExemplarQueryResponse, err error) {
