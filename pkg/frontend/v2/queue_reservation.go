@@ -287,7 +287,7 @@ func (r *queueReservation) run(ctx context.Context) {
 
 	if len(rejected) > 0 {
 		level.Warn(r.f.log).Log(rootqueryid.AppendLogFields([]any{"msg", "queue reservation failed because query-schedulers rejected it for too many outstanding requests from the tenant", "user", r.userID, "slots", r.slots, "attempts", attempt, "rejected_query_schedulers", strings.Join(slices.Sorted(maps.Keys(rejected)), ",")}, r.rootQueryID)...)
-		r.err = apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests")
+		r.err = apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfter(0)
 		r.errOutcome = "too_many_requests"
 		return
 	}
