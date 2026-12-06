@@ -18,12 +18,15 @@ import (
 
 type queryLimiterCtxKey struct{}
 
+type suppressRejectionMetricsCtxKey struct{}
+
 const (
 	cardinalityStrategy = "Consider reducing the time range and/or number of series selected by the query. One way to reduce the number of selected series is to add more label matchers to the query"
 )
 
 var (
-	ctxKey = &queryLimiterCtxKey{}
+	ctxKey                      = &queryLimiterCtxKey{}
+	suppressRejectionMetricsKey = &suppressRejectionMetricsCtxKey{}
 )
 
 type QueryLimiter struct {
@@ -73,6 +76,20 @@ func QueryLimiterFromContextWithFallback(ctx context.Context) *QueryLimiter {
 	return ql
 }
 
+// ContextWithSuppressedRejectionMetrics returns a derived context that tells querier limiters
+// to enforce limits without incrementing query rejection metrics. Intended for recoverable
+// speculative probes that fall back to a non-speculative query on limit errors.
+func ContextWithSuppressedRejectionMetrics(ctx context.Context) context.Context {
+	return context.WithValue(ctx, suppressRejectionMetricsKey, true)
+}
+
+// RejectionMetricsSuppressed reports whether ctx suppresses query rejection metrics for a
+// recoverable speculative probe.
+func RejectionMetricsSuppressed(ctx context.Context) bool {
+	suppressed, _ := ctx.Value(suppressRejectionMetricsKey).(bool)
+	return suppressed
+}
+
 // AddSeries adds the input series and returns an error if the limit is reached.
 func (ql *QueryLimiter) AddSeries(seriesLabels labels.Labels) validation.LimitError {
 	// If the max series is unlimited just return without managing map
@@ -89,7 +106,7 @@ func (ql *QueryLimiter) AddSeries(seriesLabels labels.Labels) validation.LimitEr
 	uniqueSeriesAfter := len(ql.uniqueSeries)
 
 	if uniqueSeriesAfter > ql.maxSeriesPerQuery {
-		if uniqueSeriesBefore <= ql.maxSeriesPerQuery {
+		if uniqueSeriesBefore <= ql.maxSeriesPerQuery && ql.queryMetrics != nil {
 			// If we've just exceeded the limit for the first time for this query, increment the failed query metric.
 			ql.queryMetrics.QueriesRejectedTotal.WithLabelValues(stats.RejectReasonMaxSeries).Inc()
 		}
@@ -115,7 +132,7 @@ func (ql *QueryLimiter) AddChunkBytes(chunkSizeInBytes int) validation.LimitErro
 	totalBytes := ql.chunkBytesCount.Add(int64(chunkSizeInBytes))
 
 	if totalBytes > int64(ql.maxChunkBytesPerQuery) {
-		if totalBytes-int64(chunkSizeInBytes) <= int64(ql.maxChunkBytesPerQuery) {
+		if totalBytes-int64(chunkSizeInBytes) <= int64(ql.maxChunkBytesPerQuery) && ql.queryMetrics != nil {
 			// If we've just exceeded the limit for the first time for this query, increment the failed query metric.
 			ql.queryMetrics.QueriesRejectedTotal.WithLabelValues(stats.RejectReasonMaxChunkBytes).Inc()
 		}
@@ -133,7 +150,7 @@ func (ql *QueryLimiter) AddChunks(count int) validation.LimitError {
 	totalChunks := ql.chunkCount.Add(int64(count))
 
 	if totalChunks > int64(ql.maxChunksPerQuery) {
-		if totalChunks-int64(count) <= int64(ql.maxChunksPerQuery) {
+		if totalChunks-int64(count) <= int64(ql.maxChunksPerQuery) && ql.queryMetrics != nil {
 			// If we've just exceeded the limit for the first time for this query, increment the failed query metric.
 			ql.queryMetrics.QueriesRejectedTotal.WithLabelValues(stats.RejectReasonMaxChunks).Inc()
 		}
@@ -151,7 +168,7 @@ func (ql *QueryLimiter) AddEstimatedChunks(count int) validation.LimitError {
 	totalChunks := ql.estimatedChunkCount.Add(int64(count))
 
 	if totalChunks > int64(ql.maxEstimatedChunksPerQuery) {
-		if totalChunks-int64(count) <= int64(ql.maxEstimatedChunksPerQuery) {
+		if totalChunks-int64(count) <= int64(ql.maxEstimatedChunksPerQuery) && ql.queryMetrics != nil {
 			// If we've just exceeded the limit for the first time for this query, increment the failed query metric.
 			ql.queryMetrics.QueriesRejectedTotal.WithLabelValues(stats.RejectReasonMaxEstimatedChunks).Inc()
 		}

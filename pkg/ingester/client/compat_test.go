@@ -43,7 +43,7 @@ func TestQueryRequest(t *testing.T) {
 	}
 	matchers = append(matchers, matcher4)
 
-	req, err := ToQueryRequest(from, to, matchers)
+	req, err := ToQueryRequest(from, to, nil, matchers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,6 +66,41 @@ func TestQueryRequest(t *testing.T) {
 	require.Len(t, haveMatchers, len(matchers))
 	for i := 0; i < len(matchers); i++ {
 		assert.Equal(t, matchers[i].String(), haveMatchers[i].String())
+	}
+}
+
+func TestToQueryRequest_Limit(t *testing.T) {
+	from, to := model.Time(0), model.Time(10)
+	matchers := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "foo", "1")}
+
+	tests := map[string]struct {
+		hints         *storage.SelectHints
+		expectedLimit int64
+	}{
+		"nil hints": {
+			hints:         nil,
+			expectedLimit: 0,
+		},
+		"zero limit": {
+			hints:         &storage.SelectHints{Limit: 0},
+			expectedLimit: 0,
+		},
+		"negative limit is clamped to zero": {
+			hints:         &storage.SelectHints{Limit: -5},
+			expectedLimit: 0,
+		},
+		"positive limit is propagated": {
+			hints:         &storage.SelectHints{Limit: 42},
+			expectedLimit: 42,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			req, err := ToQueryRequest(from, to, tc.hints, matchers)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectedLimit, req.Limit)
+		})
 	}
 }
 
