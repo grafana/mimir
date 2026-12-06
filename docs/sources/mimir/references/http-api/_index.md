@@ -848,7 +848,7 @@ If the request fails with HTTP 400, the error message names the unknown paramete
 - **label** - _mandatory for `search/label_values` only; not used by the other endpoints_ - the name of the label whose values are returned.
 - **search[]** - _mandatory for `search/metric_names` and `search/label_names` unless `search_expr` is supplied; optional for `search/label_values`_ - a fuzzy search term to match candidate names or values against. Repeat the parameter to supply multiple terms, which are combined with `OR` semantics. A maximum of 32 terms is allowed per request. A `search/metric_names` or `search/label_names` request that has neither `search[]` nor `search_expr` returns an HTTP 400. For `search/label_values`, when no term or `search_expr` is supplied, all values that match the other parameters are returned.
 - **search_expr** - _mandatory for `search/metric_names` and `search/label_names` unless `search[]` is supplied; optional for `search/label_values`_ - a [search expression](#search-expressions) to match candidate names or values against. You can't use it together with a non-empty `search[]` value. An empty value counts as absent. A value with only spaces isn't empty, so Mimir returns an error for it. If the request repeats `search_expr`, Mimir uses only the first value.
-- **match[]** - _optional_ - a PromQL series selector that restricts the candidates to those present in matching series. Repeat the parameter to supply multiple selectors, which are combined with `OR` semantics.
+- **match[]** - _optional_ - a PromQL series selector that restricts the candidates to those present in matching series. Repeat the parameter to supply multiple selectors, which are combined with `OR` semantics. A maximum of 32 selectors is allowed per request.
 - **start** - _optional_ - the start of the time range to search, as a Unix timestamp (in seconds, with optional decimal places) or RFC 3339 timestamp. Defaults to one hour before the current time. If you set the `-querier.metadata-default-time-range` per-tenant limit, the default is `end` minus the limit. The response trailer then includes a warning that shows the default range.
 - **end** - _optional_ - the end of the time range to search, in the same formats as `start`. Defaults to the current time. The value must not be before `start`.
 - **case_sensitive** - _optional_ - whether `search[]` and `search_expr` term matching is case-sensitive. Defaults to `true`.
@@ -860,10 +860,11 @@ If the request fails with HTTP 400, the error message names the unknown paramete
 - **fuzz_threshold** - _optional_ - the minimum match score a candidate must reach to be returned, as an integer between `0` and `100`. Defaults to `0`. A higher score indicates a better relevance match. `100` is an exact match. The `substring` and `substring_left` algorithms ignore this parameter.
 - **sort_by** - _optional_ - the result ordering. Either `alpha` (the default), which sorts alphabetically, or `score`, which sorts by descending relevance score. Using `score` requires at least one `search[]` term or a `search_expr`.
 - **sort_dir** - _optional_ - the sort direction when `sort_by=alpha`. Either `asc` (the default) or `dsc`. Cannot be combined with `sort_by=score`.
-- **limit** - _optional_ - the maximum number of results to return. Defaults to `100`. A value of `0` means no limit. The effective limit can be further reduced by the `-querier.max-label-names-limit` and `-querier.max-label-values-limit` per-tenant limits; when this happens, a warning is included in the response trailer.
+- **limit** - _optional_ - the maximum number of results to return. Defaults to `100`. A value of `0` means no limit. The effective limit can be further reduced by the `-querier.max-label-names-limit` and `-querier.max-label-values-limit` per-tenant limits; when this happens, a warning is included in the response trailer. The per-tenant limit applies to the whole response. For a request with more than one tenant, the smallest non-zero per-tenant limit applies.
 - **batch_size** - _optional_ - the maximum number of results carried in each streamed NDJSON batch. Defaults to `100`, and must not exceed `10000`. This parameter controls only the response framing, not the total number of results.
 - **include_score** - _optional_ - whether to include the relevance `score` of each result in the response. Defaults to `false`.
 - **include_metadata** - _optional_ - whether to attach metric metadata (`type`, `help`, and `unit`) to each result. Only meaningful for the `search/metric_names` endpoint; ignored by the others. Defaults to `false`.
+- **cursor** - _optional_ - the `next_cursor` value from the trailer of the previous page. Refer to [Search pagination](#search-pagination).
 
 #### Search expressions
 
@@ -919,7 +920,30 @@ The stream always ends with a single trailer object reporting the final status:
 - **status** - `success` when iteration completed without error.
 - **has_more** - `true` when more results matched than were returned because the `limit` was reached.
 - **returned** - the number of results in this response, across all `results` batches.
+- **next_cursor** - _optional_ - the `cursor` parameter for the next page. Refer to [Search pagination](#search-pagination).
 - **warnings** - _optional_ - an array of non-fatal warning messages. For example, a per-tenant limit clamped the requested `limit`, Mimir applied the `-querier.metadata-default-time-range` default range, or Mimir ignored an unknown parameter.
+
+#### Search pagination
+
+When `has_more` is `true` and `sort_by` is `alpha`, the trailer has a `next_cursor` field.
+To get the next page, send the same endpoint a request with `cursor` set to that value.
+The cursor holds every search parameter of the request that returned it, so it's valid only for that search.
+A request with `cursor` and a parameter from [Search query parameters](#search-query-parameters) returns HTTP 400.
+Some clients add their own parameters to every request, so a request with `cursor` can also have parameters that aren't in that list.
+Mimir ignores these parameters, and the response trailer includes a warning that names them.
+Prometheus returns HTTP 400 for any parameter next to `cursor`.
+
+The cursor is unsigned.
+Mimir validates every field of a cursor in the same way as the parameters of a new request.
+A page from a cursor uses the time range of the first request, so it gets no default time range warning.
+
+The trailer has a warning instead of `next_cursor` when the cursor would exceed 16384 bytes, when a parameter or the last result isn't valid UTF-8, or when the last result is an empty string.
+`sort_by=score` has no cursor.
+
+Upgrade ingesters and store-gateways before queriers.
+A cursor request fails when an earlier ingester or store-gateway returns results without applying the cursor.
+During a querier rollout, a cursor request can reach an earlier querier.
+An earlier querier doesn't read `cursor`, so it returns an HTTP 400 error or results that ignore the cursor.
 
 #### Search errors
 
