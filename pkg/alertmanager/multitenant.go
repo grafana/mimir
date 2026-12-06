@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -644,6 +645,10 @@ func (am *MultitenantAlertmanager) stopping(_ error) error {
 	if am.subservices != nil {
 		// subservices manages ring and lifecycler.
 		_ = services.StopManagerAndAwaitStopped(context.Background(), am.subservices)
+	}
+
+	if closer, ok := am.alertmanagerClientsPool.(io.Closer); ok {
+		_ = closer.Close()
 	}
 	return nil
 }

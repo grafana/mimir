@@ -1144,7 +1144,10 @@ func TestSplitAndCacheMiddlewareAndMQEImplementations_ResultsCacheFuzzy(t *testi
 
 	// Create a queryable on the fixtures.
 	queryable := testdatagen.StorageSeriesQueryable(series)
-	_, engine := newEngineForTesting(t, querier.MimirEngine)
+	// The queries are heavy and run concurrently, so on a slow machine they can take longer than the
+	// default query timeout, which isn't what this test checks.
+	queryTimeout := time.Hour
+	_, engine := newEngineForTesting(t, querier.MimirEngine, withTimeout(queryTimeout))
 
 	// Create a downstream handler serving range queries based on the provided queryable.
 	downstream := &downstreamHandler{
@@ -1227,6 +1230,7 @@ func TestSplitAndCacheMiddlewareAndMQEImplementations_ResultsCacheFuzzy(t *testi
 						querier.MimirEngine,
 						withSplittingAndCachingRunningInsideMQE(testData.splitEnabled, splitInterval, testData.cacheEnabled),
 						withLimitsProvider(limitsProvider),
+						withTimeout(queryTimeout),
 					)
 
 					downstream := &downstreamHandler{

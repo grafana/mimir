@@ -632,12 +632,21 @@ func TestSchedulerProcessor_ResponseStream(t *testing.T) {
 					UserID:          "test",
 					Payload:         &schedulerpb.SchedulerToQuerier_HttpRequest{},
 				}, nil
-			default:
+			case 2:
 				<-frontend.responseStreamStarted
 				// Simulate cancellation of the query.
 				return nil, toRPCErr(context.Canceled)
+			default:
+				// The worker reconnects right after the cancellation: block until terminated rather than spinning.
+				<-loopClient.Context().Done()
+				return nil, loopClient.Context().Err()
 			}
 		})
+
+		// Cancellation is asynchronous, so don't send the rest of the body until it has reached the query.
+		sp.streamResponse = func(ctx, reqCtx context.Context, c client.PoolClient, queryID uint64, response *httpgrpc.HTTPResponse, stats *querier_stats.SafeStats, logger log.Logger) error {
+			return streamResponse(ctx, reqCtx, &waitForCancellationFrontendClient{PoolClient: c, FrontendForQuerierClient: c.(frontendv2pb.FrontendForQuerierClient), reqCtx: reqCtx}, queryID, response, stats, logger)
+		}
 
 		responseBodySize := 4*responseStreamingBodyChunkSizeBytes + 1
 		httpRequestHandler.On("Handle", mock.Anything, mock.Anything).Return(
@@ -651,7 +660,7 @@ func TestSchedulerProcessor_ResponseStream(t *testing.T) {
 
 		assert.Eventually(t, func() bool {
 			return int(frontend.queryResultStreamReturned.Load()) == 1
-		}, time.Second, 10*time.Millisecond, "expected frontend QueryResultStream to have returned once")
+		}, 10*time.Second, 10*time.Millisecond, "expected frontend QueryResultStream to have returned once")
 
 		assert.Equal(t, 1, int(frontend.queryResultStreamMetadataCalls.Load()))
 		assert.NotNil(t, frontend.responses[queryID].body)
@@ -1103,6 +1112,39 @@ func (f *frontendForQuerierMockServer) QueryResultStream(s frontendv2pb.Frontend
 		}
 	}
 
+	return nil
+}
+
+// waitForCancellationFrontendClient makes each response body chunk sent through QueryResultStream
+// block until reqCtx is done.
+type waitForCancellationFrontendClient struct {
+	client.PoolClient
+	frontendv2pb.FrontendForQuerierClient
+
+	reqCtx context.Context
+}
+
+func (c *waitForCancellationFrontendClient) QueryResultStream(ctx context.Context, opts ...grpc.CallOption) (frontendv2pb.FrontendForQuerier_QueryResultStreamClient, error) {
+	s, err := c.FrontendForQuerierClient.QueryResultStream(ctx, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &waitForCancellationQueryResultStreamClient{FrontendForQuerier_QueryResultStreamClient: s, reqCtx: c.reqCtx}, nil
+}
+
+type waitForCancellationQueryResultStreamClient struct {
+	frontendv2pb.FrontendForQuerier_QueryResultStreamClient
+
+	reqCtx context.Context
+}
+
+func (s *waitForCancellationQueryResultStreamClient) Send(req *frontendv2pb.QueryResultStreamRequest) error {
+	if err := s.FrontendForQuerier_QueryResultStreamClient.Send(req); err != nil {
+		return err
+	}
+	if req.GetBody() != nil {
+		<-s.reqCtx.Done()
+	}
 	return nil
 }
 

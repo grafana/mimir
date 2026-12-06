@@ -136,6 +136,14 @@ func TestIngester_Startup_PartitionRingActiveBlocksOnInstanceRingActive(t *testi
 	t.Cleanup(func() {
 		err := services.StopAndAwaitTerminated(ctx, i1)
 		require.ErrorContains(t, err, "failed to wait for instance to be active in ring")
+
+		// Aborting the start makes i1's lifecycler fail while it waits to join the ring, and nothing reads
+		// the failure watcher once starting() has failed, so its listener would block forever on the send.
+		go func() {
+			for range i1.subservicesWatcher.Chan() {
+			}
+		}()
+		i1.subservicesWatcher.Close()
 	})
 
 	awaitJoinCtx, awaitJoinCancel := context.WithTimeout(context.Background(), 1*time.Second)
@@ -303,6 +311,16 @@ func TestIngester_ShouldReplayPartitionAtStartupAndThenJoinTheRings(t *testing.T
 	assert.Equal(t, services.Running, ingester.ownedSeriesService.State())
 	assert.Equal(t, services.Running, ingester.metricsUpdaterService.State())
 	assert.Equal(t, services.Running, ingester.metadataPurgerService.State())
+
+	// Wait until the replayed series is in the TSDB Head: the Fetch request above doesn't mean the record has
+	// been consumed yet, and the TSDB Head compaction and the metrics below only see the series after that.
+	test.Poll(t, 5*time.Second, uint64(1), func() interface{} {
+		db := ingester.getTSDB(userID)
+		if db == nil {
+			return uint64(0)
+		}
+		return db.Head().NumSeries()
+	})
 
 	// We expect the TSDB Head compaction to run while replaying from Kafka.
 	assert.Eventually(t, func() bool {

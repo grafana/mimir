@@ -680,7 +680,8 @@ func TestMultitenantCompactor_ShouldSupportSplitAndMergeCompactor(t *testing.T) 
 			for i, e := range expected {
 				assert.Equal(t, e.MinTime, actual[i].MinTime)
 				assert.Equal(t, e.MaxTime, actual[i].MaxTime)
-				assert.Equal(t, e.Compaction.Sources, actual[i].Compaction.Sources)
+				// Sources are sorted by ULID, whose timestamp comes from the wall clock, which can go backwards.
+				assert.ElementsMatch(t, e.Compaction.Sources, actual[i].Compaction.Sources)
 				assert.Equal(t, e.Thanos.Labels, actual[i].Thanos.Labels)
 			}
 		})

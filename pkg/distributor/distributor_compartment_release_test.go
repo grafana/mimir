@@ -75,7 +75,7 @@ func TestDistributor_CompartmentsReleaseDecodedRequestBeforeAcknowledgement(t *t
 
 	unblockAcks()
 	require.NoError(t, <-done)
-	records := readAllRecordsFromKafkaTopics(t, cluster.ListenAddrs(), topics, 3, time.Second)
+	records := readAllRecordsFromKafkaTopics(t, cluster.ListenAddrs(), topics, 3)
 	require.ElementsMatch(t, expectedNames, metricNamesFromRecords(t, records))
 	seen := map[string]bool{}
 	for _, record := range records {
@@ -127,5 +127,5 @@ func TestDistributor_CompartmentsPreparationFailureProducesNothing(t *testing.T)
 	require.Equal(t, int32(1), releaseCount.Load())
 	require.Zero(t, d.inflightPushRequests.Load())
 	require.Zero(t, d.inflightPushRequestsBytes.Load())
-	require.Empty(t, readAllRecordsFromKafkaTopics(t, cluster.ListenAddrs(), topics, numCompartments, time.Second))
+	require.Empty(t, readAllRecordsFromKafkaTopics(t, cluster.ListenAddrs(), topics, numCompartments))
 }

@@ -4,7 +4,6 @@ package distributor
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -59,7 +59,7 @@ func TestDistributor_Push_ShouldSupportCompartments(t *testing.T) {
 	// active partition.
 	metricsByTopic := map[string][]string{}
 	for compartmentID, topic := range compartmentTopics {
-		records := readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), []string{topic}, numCompartments, time.Second)
+		records := readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), []string{topic}, numCompartments)
 		for _, record := range records {
 			assert.Equal(t, int32(compartmentID), record.Partition, "topic %s records must land on partition %d (its ring's only active partition)", topic, compartmentID)
 		}
@@ -80,7 +80,7 @@ func TestDistributor_Push_ShouldSupportCompartments(t *testing.T) {
 	}
 
 	// No records land on the default topic when compartments are enabled.
-	assert.Empty(t, readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), []string{kafkaTopic}, numCompartments, time.Second))
+	assert.Empty(t, readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), []string{kafkaTopic}, numCompartments))
 }
 
 func TestDistributor_Push_Compartments_ShouldNotWriteToEmptyCompartments(t *testing.T) {
@@ -174,11 +174,11 @@ func TestDistributor_Push_Compartments_SoftErrorInOneCompartmentDoesNotCancelOth
 	assert.Equal(t, int64(1), cleanupCount.Load())
 
 	// The soft error did not cancel the other compartment: its record landed.
-	okRecords := readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), []string{compartmentTopics[okCompartment]}, numCompartments, time.Second)
+	okRecords := readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), []string{compartmentTopics[okCompartment]}, numCompartments)
 	assert.Contains(t, metricNamesFromRecords(t, okRecords), okMetric)
 
 	// The failing compartment stored nothing.
-	assert.Empty(t, readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), []string{compartmentTopics[failCompartment]}, numCompartments, time.Second))
+	assert.Empty(t, readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), []string{compartmentTopics[failCompartment]}, numCompartments))
 }
 
 func TestDistributor_Push_Compartments_HardErrorCancelsOtherCompartments(t *testing.T) {
@@ -275,7 +275,35 @@ func metricNamesFromRecords(t testing.TB, records []*kgo.Record) []string {
 	return names
 }
 
-func readAllRecordsFromKafkaTopics(t testing.TB, kafkaAddresses []string, topics []string, numPartitions int32, timeout time.Duration) []*kgo.Record {
+// readAllRecordsFromKafkaTopics returns all records of the given topics, reading each partition up to the
+// end offset it has when this function is called.
+func readAllRecordsFromKafkaTopics(t testing.TB, kafkaAddresses []string, topics []string, numPartitions int32) []*kgo.Record {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	adminClient, err := kgo.NewClient(kgo.SeedBrokers(kafkaAddresses...))
+	require.NoError(t, err)
+	defer adminClient.Close()
+
+	endOffsets, err := kadm.NewClient(adminClient).ListEndOffsets(ctx, topics...)
+	require.NoError(t, err)
+	require.NoError(t, endOffsets.Error())
+
+	pending := map[string]map[int32]int64{}
+	endOffsets.Each(func(o kadm.ListedOffset) {
+		if o.Offset > 0 {
+			if pending[o.Topic] == nil {
+				pending[o.Topic] = map[int32]int64{}
+			}
+			pending[o.Topic][o.Partition] = o.Offset
+		}
+	})
+	if len(pending) == 0 {
+		return nil
+	}
+
 	topicOffsets := make(map[string]map[int32]kgo.Offset, len(topics))
 	for _, topic := range topics {
 		offsets := make(map[int32]kgo.Offset, numPartitions)
@@ -288,26 +316,29 @@ func readAllRecordsFromKafkaTopics(t testing.TB, kafkaAddresses []string, topics
 	kafkaClient, err := kgo.NewClient(
 		kgo.SeedBrokers(kafkaAddresses...),
 		kgo.RetryBackoffFn(func(int) time.Duration { return 10 * time.Millisecond }),
-		kgo.FetchMaxWait(timeout/4),
 		kgo.ConsumePartitions(topicOffsets))
 	require.NoError(t, err)
-	t.Cleanup(kafkaClient.Close)
+	defer kafkaClient.Close()
 
 	var records []*kgo.Record
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	for len(pending) > 0 {
 		fetches := kafkaClient.PollFetches(ctx)
-		cancel()
-
 		if err := fetches.Err(); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				break
-			}
-			t.Fatal(err)
+			t.Fatalf("reading records from Kafka, still missing records from partitions %v: %v", pending, err)
 		}
 
 		fetches.EachRecord(func(record *kgo.Record) {
+			endOffset, ok := pending[record.Topic][record.Partition]
+			if !ok || record.Offset >= endOffset {
+				return
+			}
 			records = append(records, record)
+			if record.Offset+1 == endOffset {
+				delete(pending[record.Topic], record.Partition)
+				if len(pending[record.Topic]) == 0 {
+					delete(pending, record.Topic)
+				}
+			}
 		})
 	}
 
