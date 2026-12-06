@@ -39,6 +39,11 @@ const (
 	// snapshotEncodingVersion is the format that snapshots are written in.
 	snapshotEncodingVersion = snapshotEncodingVersionV2
 
+	// SnapshotWriteVersion and SnapshotMaxReadVersion are compared with the previous release's
+	// by tools/format-versions: a release must not write a version its predecessor can't load.
+	SnapshotWriteVersion   = snapshotEncodingVersion
+	SnapshotMaxReadVersion = snapshotEncodingVersionV2
+
 	// legacySnapshotNumShards is the shard count that a V1 snapshot implies. It's a property of the
 	// V1 format, so it must not follow changes to tenantshard.DefaultNumShards.
 	legacySnapshotNumShards = 16
@@ -307,6 +312,12 @@ func loadSnapshotSeries(tenant *trackedTenant, shard uint8, refs []refTimestamp,
 // [version][precision][salt fingerprint][tenants...], and for each tenant [tenant ID][sketches...], with each sketch
 // as [unix minute][2^precision registers].
 const receivedSeriesSnapshotVersion = 1
+
+// The received series snapshot is read only in the version it is written in.
+const (
+	ReceivedSeriesSnapshotWriteVersion   = receivedSeriesSnapshotVersion
+	ReceivedSeriesSnapshotMaxReadVersion = receivedSeriesSnapshotVersion
+)
 
 // snapshotReceivedSeries encodes the HLL-timelines of all tenants. It returns nil when the estimation is disabled.
 func (t *trackerStore) snapshotReceivedSeries(now time.Time) []byte {
