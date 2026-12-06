@@ -4,6 +4,7 @@ package querier
 
 import (
 	"cmp"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	jsoniter "github.com/json-iterator/go"
 	"github.com/munnerz/goautoneg"
 	"github.com/pkg/errors"
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 
 	"github.com/grafana/mimir/pkg/cardinality"
@@ -82,6 +84,16 @@ func LabelValuesCardinalityHandler(d Distributor, limits *validation.Overrides) 
 		cardinalityRequest, err := cardinality.DecodeLabelValuesRequest(r, tenantMaxLimit)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		if topN, ok := d.(labelValuesCardinalityTopNDistributor); ok && limits.CardinalityAnalysisStreamedTopN(tenantID) {
+			seriesCountTotal, res, err := topN.LabelValuesCardinalityTopN(ctx, cardinalityRequest.LabelNames, cardinalityRequest.Matchers, cardinalityRequest.CountMethod, cardinalityRequest.Limit)
+			if err != nil {
+				respondFromError(err, w)
+				return
+			}
+			util.WriteJSONResponse(w, toLabelValuesCardinalityTopNResponse(seriesCountTotal, res))
 			return
 		}
 
@@ -317,6 +329,35 @@ func toLabelValuesCardinalityResponse(seriesCountTotal uint64, cardinalityRespon
 		})
 	}
 
+	return &api.LabelValuesCardinalityResponse{
+		SeriesCountTotal: seriesCountTotal,
+		Labels:           sortByLabelValuesSeriesCountAndLabelName(labels),
+	}
+}
+
+// labelValuesCardinalityTopNDistributor is a Distributor that can merge label values cardinality into a top N.
+type labelValuesCardinalityTopNDistributor interface {
+	LabelValuesCardinalityTopN(ctx context.Context, labelNames []model.LabelName, matchers []*labels.Matcher, countMethod cardinality.CountMethod, limit int) (uint64, []distributor.LabelValuesTopN, error)
+}
+
+// toLabelValuesCardinalityTopNResponse builds the same response as toLabelValuesCardinalityResponse from a top N.
+func toLabelValuesCardinalityTopNResponse(seriesCountTotal uint64, res []distributor.LabelValuesTopN) *api.LabelValuesCardinalityResponse {
+	labels := make([]api.LabelNamesCardinality, 0, len(res))
+	for _, r := range res {
+		if r.ValuesCount == 0 {
+			continue // As toLabelValuesCardinalityResponse, which only sees label names with values.
+		}
+		values := make([]api.LabelValuesCardinality, 0, len(r.Top))
+		for _, v := range r.Top {
+			values = append(values, api.LabelValuesCardinality{LabelValue: v.Value, SeriesCount: v.SeriesCount})
+		}
+		labels = append(labels, api.LabelNamesCardinality{
+			LabelName:        r.LabelName,
+			LabelValuesCount: r.ValuesCount,
+			SeriesCount:      r.SeriesCount,
+			Cardinality:      values,
+		})
+	}
 	return &api.LabelValuesCardinalityResponse{
 		SeriesCountTotal: seriesCountTotal,
 		Labels:           sortByLabelValuesSeriesCountAndLabelName(labels),

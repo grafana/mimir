@@ -6985,6 +6985,17 @@
         },
         {
           "kind": "field",
+          "name": "cardinality_analysis_streamed_top_n",
+          "required": false,
+          "desc": "Answer /api/v1/cardinality/label_values by merging the ingesters' answers in value order and keeping only the top values, so the querier does not hold every label value.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "querier.cardinality-analysis-streamed-top-n",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
           "name": "active_series_results_max_size_bytes",
           "required": false,
           "desc": "Maximum size of an active series or active native histogram series request result shard in bytes. 0 to disable.",
