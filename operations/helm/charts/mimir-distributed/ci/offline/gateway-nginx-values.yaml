@@ -3,6 +3,12 @@ kubeVersionOverride: "1.32"
 
 gateway:
   enabledNonEnterprise: true
+  nginx:
+    tmpEmptyDir:
+      sizeLimit: 64Mi
+    dockerEntrypointEmptyDir:
+      medium: Memory
+      sizeLimit: 8Mi
   resources:
     requests:
       memory: 10Mi
