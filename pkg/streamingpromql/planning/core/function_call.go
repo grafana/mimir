@@ -95,6 +95,16 @@ func MaterializeFunctionCall(ctx context.Context, f *FunctionCall, materializer 
 		return nil, err
 	}
 
+	if f.Function == functions.FUNCTION_INFO && len(f.Args) == 2 && !params.EagerLoadSelectors {
+		if infoFunc, ok := o.(*functions.InfoFunction); ok {
+			if dataSel, ok := f.Args[1].(*DataLabelSelector); ok {
+				if innerIdentifying, exactJob, exactInstance, eligible := infoFilterPushdownPlan(f.Args[0], dataSel, params.QueryParameters.EnableDelayedNameRemoval); eligible {
+					infoFunc.EnableFilterPushdown(innerIdentifying, exactJob, exactInstance)
+				}
+			}
+		}
+	}
+
 	return planning.NewSingleUseOperatorFactory(o), nil
 }
 

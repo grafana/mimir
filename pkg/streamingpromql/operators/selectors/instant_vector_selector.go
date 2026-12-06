@@ -81,6 +81,21 @@ func (v *InstantVectorSelector) SeriesMetadata(ctx context.Context, matchers typ
 	return metadata, nil
 }
 
+// SeriesMetadataWithLimit delegates to Selector.SeriesMetadataWithLimit and captures metric names
+// for smoothed annotations when the bounded select succeeds without overflowing.
+func (v *InstantVectorSelector) SeriesMetadataWithLimit(ctx context.Context, matchers types.Matchers, maxSeries int) ([]types.SeriesMetadata, bool, error) {
+	metadata, overflow, err := v.Selector.SeriesMetadataWithLimit(ctx, matchers, maxSeries)
+	if err != nil || overflow {
+		return nil, overflow, err
+	}
+
+	if v.metricNames != nil {
+		v.metricNames.CaptureMetricNames(metadata)
+	}
+
+	return metadata, false, nil
+}
+
 func (v *InstantVectorSelector) NextSeries(ctx context.Context) (types.InstantVectorSeriesData, error) {
 	if v.memoizedIterator == nil {
 		v.memoizedIterator = storage.NewMemoizedEmptyIterator(v.Selector.LookbackDelta.Milliseconds() - 1) // -1 to exclude samples on the lower boundary of the range.

@@ -10,9 +10,15 @@ import (
 
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
+	model_timestamp "github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/parser/posrange"
+	"github.com/prometheus/prometheus/promql/promqltest"
+	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/util/annotations"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/pkg/streamingpromql/operators/selectors"
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
 	"github.com/grafana/mimir/pkg/util/limiter"
 )
@@ -321,4 +327,183 @@ func TestInfoSignature_CompleteAndInfoGroupLookup(t *testing.T) {
 		lookup.reset(nil)
 		require.Equal(t, innerSeriesHashID, lookup.at(1000))
 	})
+}
+
+func TestBuildInfoPushdownMatchers(t *testing.T) {
+	meta := func(kvs ...string) types.SeriesMetadata {
+		return types.SeriesMetadata{Labels: labels.FromStrings(kvs...)}
+	}
+
+	testCases := map[string]struct {
+		infoMetadata  []types.SeriesMetadata
+		exactJob      bool
+		exactInstance bool
+		expected      types.Matchers
+		hasJoinable   bool
+	}{
+		"empty metadata": {
+			infoMetadata: nil,
+			expected:     nil,
+			hasJoinable:  false,
+		},
+		"only non-identifying info series": {
+			infoMetadata: []types.SeriesMetadata{
+				meta("__name__", "target_info", "cluster", "prod"),
+			},
+			expected:    nil,
+			hasJoinable: false,
+		},
+		"single info series emits MatchEqual for both labels": {
+			infoMetadata: []types.SeriesMetadata{
+				meta("__name__", "target_info", "job", "api", "instance", "i1", "cluster", "prod"),
+			},
+			expected: types.Matchers{
+				{Type: labels.MatchEqual, Name: "instance", Value: "i1"},
+				{Type: labels.MatchEqual, Name: "job", Value: "api"},
+			},
+			hasJoinable: true,
+		},
+		"multiple values emit sorted QuoteMeta MatchRegexp": {
+			infoMetadata: []types.SeriesMetadata{
+				meta("__name__", "target_info", "job", "b+2", "instance", "10.0.0.2:8080"),
+				meta("__name__", "target_info", "job", "a.1", "instance", "10.0.0.1:8080"),
+			},
+			expected: types.Matchers{
+				{Type: labels.MatchRegexp, Name: "instance", Value: `10\.0\.0\.1:8080|10\.0\.0\.2:8080`},
+				{Type: labels.MatchRegexp, Name: "job", Value: `a\.1|b\+2`},
+			},
+			hasJoinable: true,
+		},
+		"partially present identifying label is omitted": {
+			// When some joinable info series omit instance, pushing an instance matcher
+			// would drop inner series that join on job alone.
+			infoMetadata: []types.SeriesMetadata{
+				meta("__name__", "target_info", "job", "api", "instance", "i1"),
+				meta("__name__", "target_info", "job", "api"),
+			},
+			expected: types.Matchers{
+				{Type: labels.MatchEqual, Name: "job", Value: "api"},
+			},
+			hasJoinable: true,
+		},
+		"exactJob skips redundant job matcher": {
+			infoMetadata: []types.SeriesMetadata{
+				meta("__name__", "target_info", "job", "api", "instance", "i1"),
+			},
+			exactJob: true,
+			expected: types.Matchers{
+				{Type: labels.MatchEqual, Name: "instance", Value: "i1"},
+			},
+			hasJoinable: true,
+		},
+		"exactInstance skips redundant instance matcher": {
+			infoMetadata: []types.SeriesMetadata{
+				meta("__name__", "target_info", "job", "api", "instance", "i1"),
+			},
+			exactInstance: true,
+			expected: types.Matchers{
+				{Type: labels.MatchEqual, Name: "job", Value: "api"},
+			},
+			hasJoinable: true,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			got, hasJoinable := buildInfoPushdownMatchers(tc.infoMetadata, tc.exactJob, tc.exactInstance)
+			require.Equal(t, tc.hasJoinable, hasJoinable)
+			require.Equal(t, tc.expected, got)
+		})
+	}
+}
+
+type limitRecordingQueryable struct {
+	inner  storage.Queryable
+	limits []int
+}
+
+func (q *limitRecordingQueryable) Querier(mint, maxt int64) (storage.Querier, error) {
+	innerQ, err := q.inner.Querier(mint, maxt)
+	if err != nil {
+		return nil, err
+	}
+	return &limitRecordingQuerier{parent: q, inner: innerQ}, nil
+}
+
+type limitRecordingQuerier struct {
+	parent *limitRecordingQueryable
+	inner  storage.Querier
+}
+
+func (q *limitRecordingQuerier) Select(ctx context.Context, sortSeries bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
+	limit := 0
+	if hints != nil {
+		limit = hints.Limit
+	}
+	q.parent.limits = append(q.parent.limits, limit)
+	return q.inner.Select(ctx, sortSeries, hints, matchers...)
+}
+
+func (q *limitRecordingQuerier) LabelValues(ctx context.Context, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, annotations.Annotations, error) {
+	return q.inner.LabelValues(ctx, name, hints, matchers...)
+}
+
+func (q *limitRecordingQuerier) LabelNames(ctx context.Context, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, annotations.Annotations, error) {
+	return q.inner.LabelNames(ctx, hints, matchers...)
+}
+
+func (q *limitRecordingQuerier) Close() error {
+	return q.inner.Close()
+}
+
+func TestInfoFunction_SeriesMetadata_ExactOuterMatchersSkipPushdown(t *testing.T) {
+	// When runtime outerMatchers supply exact MatchEqual constraints for both job and instance,
+	// speculative info-first pushdown cannot narrow the inner selector further and must fall back
+	// to the default inner-first path (no Limit=256 select).
+	st := promqltest.LoadedStorage(t, `
+		load 1m
+			metric{job="j1", instance="i1"} 1
+			target_info{job="j1", instance="i1", cluster="a"} 1
+	`)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+
+	recordingQ := &limitRecordingQueryable{inner: st}
+	tracker := limiter.NewMemoryConsumptionTracker(t.Context(), 1<<20, nil, "test")
+	timeRange := types.NewInstantQueryTimeRange(model_timestamp.Time(0))
+
+	innerOp := selectors.NewInstantVectorSelector(&selectors.Selector{
+		Queryable:                recordingQ,
+		TimeRange:                timeRange,
+		LookbackDelta:            5 * time.Minute,
+		Matchers:                 types.Matchers{{Type: labels.MatchEqual, Name: model.MetricNameLabel, Value: "metric"}},
+		MemoryConsumptionTracker: tracker,
+	}, tracker, false, false, 0)
+	infoOp := &DataLabelSelector{
+		InstantVectorSelector: selectors.NewInstantVectorSelector(&selectors.Selector{
+			Queryable:     recordingQ,
+			TimeRange:     timeRange,
+			LookbackDelta: 5 * time.Minute,
+			Matchers: types.Matchers{
+				{Type: labels.MatchEqual, Name: model.MetricNameLabel, Value: "target_info"},
+				{Type: labels.MatchEqual, Name: "cluster", Value: "a"},
+			},
+			MemoryConsumptionTracker: tracker,
+		}, tracker, false, true, 0),
+	}
+
+	fn := NewInfoFunction(innerOp, infoOp, tracker, timeRange, posrange.PositionRange{})
+	fn.EnableFilterPushdown(nil, false, false)
+	defer fn.Close()
+
+	require.NoError(t, fn.Prepare(t.Context(), &types.PrepareParams{}))
+	meta, err := fn.SeriesMetadata(t.Context(), types.Matchers{
+		{Type: labels.MatchEqual, Name: "job", Value: "j1"},
+		{Type: labels.MatchEqual, Name: "instance", Value: "i1"},
+	})
+	require.NoError(t, err)
+	require.Len(t, meta, 1)
+	require.Equal(t, []int{0, 0}, recordingQ.limits, "exact outer matchers for both job and instance must skip bounded speculative select")
+
+	types.SeriesMetadataSlicePool.Put(&meta, tracker)
+	require.NoError(t, fn.FinishedReading(t.Context()))
 }

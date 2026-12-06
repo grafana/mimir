@@ -4,11 +4,14 @@ package selectors
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/grafana/dskit/httpgrpc"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/promql/promqltest"
@@ -18,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/querier/stats"
+	"github.com/grafana/mimir/pkg/storage/series"
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
 	"github.com/grafana/mimir/pkg/util/limiter"
 )
@@ -477,4 +481,209 @@ func (m *mockQuerier) LabelNames(context.Context, *storage.LabelHints, ...*label
 
 func (m *mockQuerier) Close() error {
 	panic("not supported")
+}
+
+type scriptedSelectResult struct {
+	series []storage.Series
+	err    error
+}
+
+type scriptedQueryable struct {
+	results     []scriptedSelectResult
+	seenLimits  []int
+	closeCount  int
+	selectCount int
+}
+
+func (q *scriptedQueryable) Querier(_, _ int64) (storage.Querier, error) {
+	return &scriptedQuerier{parent: q}, nil
+}
+
+type scriptedQuerier struct {
+	parent *scriptedQueryable
+}
+
+func (q *scriptedQuerier) Select(_ context.Context, _ bool, hints *storage.SelectHints, _ ...*labels.Matcher) storage.SeriesSet {
+	idx := q.parent.selectCount
+	q.parent.selectCount++
+	limit := 0
+	if hints != nil {
+		limit = hints.Limit
+	}
+	q.parent.seenLimits = append(q.parent.seenLimits, limit)
+
+	res := q.parent.results[idx]
+	if res.err != nil {
+		return storage.ErrSeriesSet(res.err)
+	}
+	return series.NewConcreteSeriesSetFromUnsortedSeries(res.series)
+}
+
+func (q *scriptedQuerier) LabelValues(context.Context, string, *storage.LabelHints, ...*labels.Matcher) ([]string, annotations.Annotations, error) {
+	return nil, nil, nil
+}
+
+func (q *scriptedQuerier) LabelNames(context.Context, *storage.LabelHints, ...*labels.Matcher) ([]string, annotations.Annotations, error) {
+	return nil, nil, nil
+}
+
+func (q *scriptedQuerier) Close() error {
+	q.parent.closeCount++
+	return nil
+}
+
+func TestSelector_SeriesMetadataWithLimit(t *testing.T) {
+	makeSeries := func(n int) []storage.Series {
+		out := make([]storage.Series, 0, n)
+		for i := range n {
+			out = append(out, series.NewConcreteSeries(labels.FromStrings("__name__", "target_info", "id", strconv.Itoa(i)), nil, nil))
+		}
+		return out
+	}
+
+	newSelector := func(q storage.Queryable, eagerLoad bool) (*Selector, *limiter.MemoryConsumptionTracker) {
+		tracker := limiter.NewMemoryConsumptionTracker(t.Context(), 1<<20, nil, "test")
+		return &Selector{
+			Queryable:                q,
+			TimeRange:                types.NewInstantQueryTimeRange(timestamp.Time(1000)),
+			Matchers:                 types.Matchers{{Type: labels.MatchEqual, Name: "__name__", Value: "target_info"}},
+			EagerLoad:                eagerLoad,
+			MemoryConsumptionTracker: tracker,
+		}, tracker
+	}
+
+	t.Run("at exact limit succeeds and reports cardinality", func(t *testing.T) {
+		q := &scriptedQueryable{results: []scriptedSelectResult{{series: makeSeries(3)}}}
+		s, tracker := newSelector(q, false)
+		defer s.Close()
+
+		qs, ctx := stats.ContextWithEmptyStats(t.Context())
+		meta, overflow, err := s.SeriesMetadataWithLimit(ctx, nil, 3)
+		require.NoError(t, err)
+		require.False(t, overflow)
+		require.Len(t, meta, 3)
+		require.Equal(t, []int{4}, q.seenLimits)
+		require.Len(t, qs.LoadSeenSelectorCardinalities(), 1)
+		require.Equal(t, uint64(3), qs.LoadSeenSelectorCardinalities()[0].SeriesCount)
+
+		types.SeriesMetadataSlicePool.Put(&meta, tracker)
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+	})
+
+	t.Run("above limit overflows, closes querier, and allows fallback SeriesMetadata", func(t *testing.T) {
+		q := &scriptedQueryable{results: []scriptedSelectResult{
+			{series: makeSeries(4)},
+			{series: makeSeries(4)},
+		}}
+		s, tracker := newSelector(q, false)
+		defer s.Close()
+
+		qs, ctx := stats.ContextWithEmptyStats(t.Context())
+		meta, overflow, err := s.SeriesMetadataWithLimit(ctx, nil, 3)
+		require.NoError(t, err)
+		require.True(t, overflow)
+		require.Nil(t, meta)
+		require.Equal(t, 1, q.closeCount, "aborted speculative select must close its querier")
+		require.Empty(t, qs.LoadSeenSelectorCardinalities(), "aborted speculative select must not report cardinality")
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+
+		// Subsequent unbounded fallback select must succeed on the reset selector.
+		fallbackMeta, err := s.SeriesMetadata(ctx, nil)
+		require.NoError(t, err)
+		require.Len(t, fallbackMeta, 4)
+		require.Equal(t, []int{4, 0}, q.seenLimits)
+		require.Len(t, qs.LoadSeenSelectorCardinalities(), 1)
+		require.Equal(t, uint64(4), qs.LoadSeenSelectorCardinalities()[0].SeriesCount)
+
+		types.SeriesMetadataSlicePool.Put(&fallbackMeta, tracker)
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+	})
+
+	t.Run("empty result succeeds without overflow", func(t *testing.T) {
+		q := &scriptedQueryable{results: []scriptedSelectResult{{series: nil}}}
+		s, tracker := newSelector(q, false)
+		defer s.Close()
+
+		meta, overflow, err := s.SeriesMetadataWithLimit(t.Context(), nil, 3)
+		require.NoError(t, err)
+		require.False(t, overflow)
+		require.Empty(t, meta)
+
+		types.SeriesMetadataSlicePool.Put(&meta, tracker)
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+	})
+
+	t.Run("storage validation limit error triggers overflow fallback", func(t *testing.T) {
+		q := &scriptedQueryable{results: []scriptedSelectResult{
+			{err: limiter.NewMaxSeriesHitLimitError(10)},
+			{series: makeSeries(2)},
+		}}
+		s, tracker := newSelector(q, false)
+		defer s.Close()
+
+		meta, overflow, err := s.SeriesMetadataWithLimit(t.Context(), nil, 3)
+		require.NoError(t, err)
+		require.True(t, overflow)
+		require.Nil(t, meta)
+		require.Equal(t, 1, q.closeCount)
+
+		fallbackMeta, err := s.SeriesMetadata(t.Context(), nil)
+		require.NoError(t, err)
+		require.Len(t, fallbackMeta, 2)
+
+		types.SeriesMetadataSlicePool.Put(&fallbackMeta, tracker)
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+	})
+
+	t.Run("gRPC 422 limit error triggers overflow fallback", func(t *testing.T) {
+		q := &scriptedQueryable{results: []scriptedSelectResult{
+			{err: httpgrpc.Errorf(http.StatusUnprocessableEntity, "series limit exceeded")},
+		}}
+		s, _ := newSelector(q, false)
+		defer s.Close()
+
+		meta, overflow, err := s.SeriesMetadataWithLimit(t.Context(), nil, 3)
+		require.NoError(t, err)
+		require.True(t, overflow)
+		require.Nil(t, meta)
+		require.Equal(t, 1, q.closeCount)
+	})
+
+	t.Run("non-limit storage error is propagated", func(t *testing.T) {
+		storageErr := errors.New("backend unavailable")
+		q := &scriptedQueryable{results: []scriptedSelectResult{{err: storageErr}}}
+		s, _ := newSelector(q, false)
+		defer s.Close()
+
+		meta, overflow, err := s.SeriesMetadataWithLimit(t.Context(), nil, 3)
+		require.ErrorIs(t, err, storageErr)
+		require.False(t, overflow)
+		require.Nil(t, meta)
+	})
+
+	t.Run("limit error with canceled context is propagated", func(t *testing.T) {
+		limitErr := limiter.NewMaxSeriesHitLimitError(10)
+		q := &scriptedQueryable{results: []scriptedSelectResult{{err: limitErr}}}
+		s, _ := newSelector(q, false)
+		defer s.Close()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		meta, overflow, err := s.SeriesMetadataWithLimit(ctx, nil, 3)
+		require.ErrorIs(t, err, limitErr)
+		require.False(t, overflow)
+		require.Nil(t, meta)
+	})
+
+	t.Run("EagerLoad returns error", func(t *testing.T) {
+		q := &scriptedQueryable{}
+		s, _ := newSelector(q, true)
+		defer s.Close()
+
+		meta, overflow, err := s.SeriesMetadataWithLimit(t.Context(), nil, 3)
+		require.Error(t, err)
+		require.False(t, overflow)
+		require.Nil(t, meta)
+	})
 }

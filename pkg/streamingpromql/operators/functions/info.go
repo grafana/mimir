@@ -32,6 +32,21 @@ type DataLabelSelector struct {
 // Currently hard coded, so we don't need knowledge of individual info metrics.
 var identifyingLabels = []string{"instance", "job"}
 
+// infoMaxNarrowSeries caps the number of info series accepted during speculative info-first
+// filter pushdown. If more than this many info series match, pushdown aborts and falls back
+// to the default inner-first evaluation order.
+const infoMaxNarrowSeries = 255
+
+// infoFilterPushdown holds planner-verified metadata needed to attempt speculative info-first
+// filter pushdown on an InfoFunction.
+type infoFilterPushdown struct {
+	// innerIdentifyingMatchers are the job/instance matchers already present on the inner
+	// selector, forwarded to the speculative info lookup so it stays scoped to the inner slice.
+	innerIdentifyingMatchers types.Matchers
+	exactJob                 bool
+	exactInstance            bool
+}
+
 // innerSeriesKey is the sentinel label sets hash used to represent the original, un-enriched
 // inner series (i.e. no matching info series contributes any labels).
 const innerSeriesKey = "inner"
@@ -274,6 +289,19 @@ type InfoFunction struct {
 
 	nextInnerSeriesIndex  int
 	nextStoredSeriesIndex int
+
+	filterPushdown *infoFilterPushdown
+}
+
+// EnableFilterPushdown enables speculative info-first filter pushdown for this info() operator.
+// Callers must verify eligibility (non-empty data label matcher, ignore-series soundness, and
+// transparent forwarding of pushed job/instance matchers to the inner selector).
+func (f *InfoFunction) EnableFilterPushdown(innerIdentifyingMatchers types.Matchers, exactJob, exactInstance bool) {
+	f.filterPushdown = &infoFilterPushdown{
+		innerIdentifyingMatchers: innerIdentifyingMatchers,
+		exactJob:                 exactJob,
+		exactInstance:            exactInstance,
+	}
 }
 
 func NewInfoFunction(
@@ -294,7 +322,16 @@ func NewInfoFunction(
 }
 
 func (f *InfoFunction) SeriesMetadata(ctx context.Context, matchers types.Matchers) ([]types.SeriesMetadata, error) {
-	innerMetadata, err := f.Inner.SeriesMetadata(ctx, filterInfoInnerMatchers(matchers, f.Info.Selector.Matchers))
+	innerOuterMatchers := filterInfoInnerMatchers(matchers, f.Info.Selector.Matchers)
+
+	if f.filterPushdown != nil {
+		result, handled, err := f.seriesMetadataWithPushdown(ctx, innerOuterMatchers)
+		if err != nil || handled {
+			return result, err
+		}
+	}
+
+	innerMetadata, err := f.Inner.SeriesMetadata(ctx, innerOuterMatchers)
 	if err != nil {
 		return nil, err
 	}
@@ -332,6 +369,157 @@ func (f *InfoFunction) SeriesMetadata(ctx context.Context, matchers types.Matche
 		return nil, err
 	}
 	return f.combineSeriesMetadata(innerMetadata, ignoreSeries, f.Info.Selector.Matchers, hashIDs)
+}
+
+// seriesMetadataWithPushdown attempts speculative info-first evaluation: it fetches at most
+// infoMaxNarrowSeries matching info series, derives job/instance narrowing matchers from them,
+// and pushes those matchers into f.Inner.SeriesMetadata. If the info lookup overflows (or both
+// identifying labels are already exact-matched), it returns handled=false so the caller falls
+// back to the default inner-first path.
+func (f *InfoFunction) seriesMetadataWithPushdown(ctx context.Context, innerOuterMatchers types.Matchers) ([]types.SeriesMetadata, bool, error) {
+	exactJob := f.filterPushdown.exactJob
+	exactInstance := f.filterPushdown.exactInstance
+
+	lookupMatchers := make(types.Matchers, 0, len(f.filterPushdown.innerIdentifyingMatchers)+len(innerOuterMatchers)+1)
+	lookupMatchers = append(lookupMatchers, f.filterPushdown.innerIdentifyingMatchers...)
+	for _, m := range innerOuterMatchers {
+		switch m.Name {
+		case "job":
+			lookupMatchers = append(lookupMatchers, m)
+			if m.Type == labels.MatchEqual {
+				exactJob = true
+			}
+		case "instance":
+			lookupMatchers = append(lookupMatchers, m)
+			if m.Type == labels.MatchEqual {
+				exactInstance = true
+			}
+		}
+	}
+
+	if exactJob && exactInstance {
+		// Both identifying labels are already exact-matched on the inner selector, so pushing
+		// down from info series cannot narrow it further.
+		return nil, false, nil
+	}
+
+	if syntheticMatcher := syntheticInfoNameMatcher(f.Info.Selector.Matchers); syntheticMatcher != nil {
+		lookupMatchers = append(lookupMatchers, *syntheticMatcher)
+	}
+
+	infoMetadata, overflow, err := f.Info.SeriesMetadataWithLimit(ctx, lookupMatchers, infoMaxNarrowSeries)
+	if err != nil {
+		return nil, false, err
+	}
+	if overflow {
+		return nil, false, nil
+	}
+	defer types.SeriesMetadataSlicePool.Put(&infoMetadata, f.MemoryConsumptionTracker)
+
+	pushedMatchers, hasJoinable := buildInfoPushdownMatchers(infoMetadata, exactJob, exactInstance)
+	if !hasJoinable {
+		// No info series can join with any inner series; skip selecting f.Inner entirely.
+		if err := f.FinishedReading(ctx); err != nil {
+			return nil, false, err
+		}
+		return nil, true, nil
+	}
+
+	innerMetadata, err := f.Inner.SeriesMetadata(ctx, slices.Concat(innerOuterMatchers, pushedMatchers))
+	if err != nil {
+		return nil, false, err
+	}
+	defer types.SeriesMetadataSlicePool.Put(&innerMetadata, f.MemoryConsumptionTracker)
+
+	if len(innerMetadata) == 0 {
+		// No inner series matched after narrowing; skip reading info series samples so
+		// over-fetched info series cannot trigger errors or wasted work.
+		if err := f.FinishedReading(ctx); err != nil {
+			return nil, false, err
+		}
+		return nil, true, nil
+	}
+
+	ignoreSeries, err := f.identifyIgnoreSeries(innerMetadata, f.Info.Selector.Matchers)
+	if err != nil {
+		return nil, false, err
+	}
+
+	hashIDs, err := f.processSamplesFromInfoSeries(ctx, infoMetadata, innerMetadata, ignoreSeries)
+	if err != nil {
+		return nil, false, err
+	}
+	result, err := f.combineSeriesMetadata(innerMetadata, ignoreSeries, f.Info.Selector.Matchers, hashIDs)
+	if err != nil {
+		return nil, false, err
+	}
+	return result, true, nil
+}
+
+// buildInfoPushdownMatchers derives identifying label matchers from the matched info series to
+// narrow the inner selector. A matcher for an identifying label is emitted only when that label
+// is not already exact-matched on the inner selector and is present on every joinable info series;
+// omitting partially-present labels avoids excluding inner series that lack them.
+// hasJoinable is false when no info series carries any identifying label.
+func buildInfoPushdownMatchers(infoMetadata []types.SeriesMetadata, exactJob, exactInstance bool) (pushed types.Matchers, hasJoinable bool) {
+	total := 0
+	valuesByLabel := make([]map[string]struct{}, len(identifyingLabels))
+	presentByLabel := make([]int, len(identifyingLabels))
+
+	for _, meta := range infoMetadata {
+		if !hasAnyIdentifyingLabel(meta.Labels) {
+			continue
+		}
+		total++
+		for idx, labelName := range identifyingLabels {
+			if val := meta.Labels.Get(labelName); val != "" {
+				if valuesByLabel[idx] == nil {
+					valuesByLabel[idx] = make(map[string]struct{})
+				}
+				valuesByLabel[idx][val] = struct{}{}
+				presentByLabel[idx]++
+			}
+		}
+	}
+
+	if total == 0 {
+		return nil, false
+	}
+
+	for idx, labelName := range identifyingLabels {
+		if (labelName == "job" && exactJob) || (labelName == "instance" && exactInstance) {
+			continue
+		}
+		// Only push a matcher when every joinable info series carries this label.
+		if presentByLabel[idx] != total || len(valuesByLabel[idx]) == 0 {
+			continue
+		}
+
+		values := valuesByLabel[idx]
+		if len(values) == 1 {
+			for v := range values {
+				pushed = append(pushed, types.Matcher{
+					Type:  labels.MatchEqual,
+					Name:  labelName,
+					Value: v,
+				})
+			}
+			continue
+		}
+
+		escaped := make([]string, 0, len(values))
+		for v := range values {
+			escaped = append(escaped, regexp.QuoteMeta(v))
+		}
+		slices.Sort(escaped)
+		pushed = append(pushed, types.Matcher{
+			Type:  labels.MatchRegexp,
+			Name:  labelName,
+			Value: strings.Join(escaped, "|"),
+		})
+	}
+
+	return pushed, true
 }
 
 // filterInfoInnerMatchers removes matchers for labels that info() can add.
@@ -671,7 +859,7 @@ func (f *InfoFunction) identifyIgnoreSeries(innerMetadata []types.SeriesMetadata
 		return nil, nil
 	}
 
-	effectiveMatchers := effectiveInfoNameMatchers(infoNameMatchers)
+	effectiveMatchers := EffectiveInfoNameMatchers(infoNameMatchers)
 	for i, s := range innerMetadata {
 		name := s.Labels.Get(model.MetricNameLabel)
 		if matchersMatch(effectiveMatchers, name) {
@@ -691,13 +879,13 @@ func matchersMatch(matchers []*labels.Matcher, value string) bool {
 	return true
 }
 
-// effectiveInfoNameMatchers mirrors upstream Prometheus logic for determining
+// EffectiveInfoNameMatchers mirrors upstream Prometheus logic for determining
 // which __name__ matchers to use when identifying info series to ignore.
 // When only negative matchers exist, a synthetic .+_info positive matcher is
 // prepended, ensuring non-info metrics are never treated as info metrics.
 // InsertOmittedTargetInfoSelector takes care of the case where the original
 // has no __name__ matchers at all.
-func effectiveInfoNameMatchers(matchers []*labels.Matcher) []*labels.Matcher {
+func EffectiveInfoNameMatchers(matchers []*labels.Matcher) []*labels.Matcher {
 	for _, m := range matchers {
 		if m.Type == labels.MatchEqual || m.Type == labels.MatchRegexp {
 			return matchers

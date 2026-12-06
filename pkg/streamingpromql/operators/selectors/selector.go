@@ -5,9 +5,11 @@ package selectors
 import (
 	"context"
 	"errors"
+	"net/http"
 	"sync"
 	"time"
 
+	"github.com/grafana/dskit/grpcutil"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser/posrange"
@@ -17,6 +19,7 @@ import (
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
 	"github.com/grafana/mimir/pkg/util/limiter"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 type Selector struct {
@@ -127,6 +130,96 @@ func (s *Selector) SeriesMetadata(ctx context.Context, matchers types.Matchers) 
 	return metadata, nil
 }
 
+// SeriesMetadataWithLimit selects at most maxSeries series using a bounded storage Select (Limit = maxSeries + 1).
+// If more than maxSeries series match, or if storage rejects the speculative select with a per-query limit error
+// while ctx is still live, the selector is reset so a subsequent SeriesMetadata call can fall back cleanly and
+// overflow is returned as true.
+func (s *Selector) SeriesMetadataWithLimit(ctx context.Context, matchers types.Matchers, maxSeries int) ([]types.SeriesMetadata, bool, error) {
+	defer func() {
+		// Release our reference to the series set so it can be garbage collected as soon as possible.
+		s.seriesSet = nil
+	}()
+
+	if s.series != nil {
+		return nil, false, errors.New("should not call Selector.SeriesMetadataWithLimit() multiple times")
+	}
+	if s.EagerLoad {
+		return nil, false, errors.New("cannot call Selector.SeriesMetadataWithLimit() when EagerLoad is enabled")
+	}
+	if maxSeries < 0 {
+		return nil, false, errors.New("maxSeries must be non-negative")
+	}
+
+	if err := s.loadSeriesSetWithLimit(ctx, s.mergeMatchers(s.Matchers, matchers), maxSeries+1); err != nil {
+		return nil, false, err
+	}
+
+	s.series = newSeriesList(s.MemoryConsumptionTracker)
+
+	for s.seriesSet.Next() {
+		if s.series.Len() >= maxSeries {
+			s.resetAfterAbortedLoad()
+			return nil, true, nil
+		}
+
+		series := s.seriesSet.At()
+
+		if s.SkipHistogramBuckets {
+			series = &skipHistogramBucketsSeries{series}
+		}
+
+		s.series.Add(series)
+	}
+
+	if err := s.seriesSet.Err(); err != nil {
+		if ctx.Err() == nil && isStorageLimitError(err) {
+			s.resetAfterAbortedLoad()
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+
+	metadata, err := s.series.ToSeriesMetadata()
+	if err != nil {
+		return nil, false, err
+	}
+
+	if err := s.computeSubsetBitmaps(metadata); err != nil {
+		return nil, false, err
+	}
+
+	s.reportCardinality(ctx, len(metadata))
+
+	return metadata, false, nil
+}
+
+// resetAfterAbortedLoad cleans up an aborted speculative load so a subsequent SeriesMetadata call
+// can perform a fresh select without leaking querier or pool resources.
+func (s *Selector) resetAfterAbortedLoad() {
+	if s.series != nil {
+		s.series.Close()
+		s.series = nil
+	}
+
+	if s.querier != nil {
+		_ = s.querier.Close()
+		s.querier = nil
+	}
+
+	s.seriesSet = nil
+	types.BoolSlicePool.Put(&s.seriesSubsetBitmap, s.MemoryConsumptionTracker)
+}
+
+func isStorageLimitError(err error) bool {
+	if validation.IsLimitError(err) {
+		return true
+	}
+	if st, ok := grpcutil.ErrorToStatus(err); ok && st.Code() == http.StatusUnprocessableEntity {
+		return true
+	}
+	return false
+}
+
 // reportCardinality records the number of series selected by this selector (and each of its subsets)
 // in the query stats, keyed by the selector's matchers and queried time range.
 //
@@ -230,6 +323,10 @@ func (s *Selector) computeSubsetBitmaps(metadata []types.SeriesMetadata) error {
 }
 
 func (s *Selector) loadSeriesSet(ctx context.Context, matchers types.Matchers) error {
+	return s.loadSeriesSetWithLimit(ctx, matchers, 0)
+}
+
+func (s *Selector) loadSeriesSetWithLimit(ctx context.Context, matchers types.Matchers, limit int) error {
 	if s.seriesSet != nil {
 		return errors.New("should not call Selector.loadSeriesSet() multiple times")
 	}
@@ -241,6 +338,7 @@ func (s *Selector) loadSeriesSet(ctx context.Context, matchers types.Matchers) e
 		End:   endTimestamp,
 		Step:  s.TimeRange.IntervalMilliseconds,
 		Range: s.Range.Milliseconds(),
+		Limit: limit,
 
 		// Mimir doesn't use Grouping or By, so there's no need to include them here.
 		//
