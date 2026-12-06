@@ -241,6 +241,7 @@
 * [BUGFIX] Ingest storage: Commit offsets enqueued before the partition committer loop starts after one commit interval, instead of only on shutdown. #17615
 * [BUGFIX] Usage-tracker: Don't fail start-up when Kafka reports lost records while loading the snapshot or events. The usage-tracker logs a warning, loads the newest remaining snapshot record if it's recent enough, and stops waiting for events that Kafka lost. #17564
 * [BUGFIX] Querier: Return the same value for a series every time when two samples of the series have the same timestamp but different values and come from different store-gateways, or from ingesters and store-gateways. Previously, the value depended on which response arrived first. #17249
+* [BUGFIX] MQE: Disable eager loading on the experimental `info()` function's data label selector so runtime matchers (such as narrowing `job`/`instance` matchers and synthetic info metric name matchers) are applied when `EagerLoadSelectors` is enabled, for example on the query-frontend. #17643
 
 ### Mixin
 
