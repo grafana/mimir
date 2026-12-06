@@ -68,20 +68,33 @@ func (l *InstanceLimits) UnmarshalYAML(value *yaml.Node) error {
 
 // UnmarshalMapstructure implements [mapstructure.Unmarshaler].
 func (l *InstanceLimits) UnmarshalMapstructure(input any) error {
+	_, err := l.unmarshalMapstructure(input, true)
+	return err
+}
+
+// UnmarshalMapstructureAllowUnknownFields decodes input like UnmarshalMapstructure,
+// ignoring unknown fields and returning their names.
+func (l *InstanceLimits) UnmarshalMapstructureAllowUnknownFields(input any) ([]string, error) {
+	return l.unmarshalMapstructure(input, false)
+}
+
+func (l *InstanceLimits) unmarshalMapstructure(input any, errorUnused bool) ([]string, error) {
 	if defaultInstanceLimits != nil {
 		*l = *defaultInstanceLimits
 	}
 
+	var md mapstructure.Metadata
 	type plain InstanceLimits // type indirection to avoid a recursive loop
 	dec, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
 		Result:      (*plain)(l),
 		TagName:     "yaml",
-		ErrorUnused: true,
+		ErrorUnused: errorUnused,
+		Metadata:    &md,
 		ZeroFields:  false,
 		MatchName:   func(mapKey, fieldName string) bool { return mapKey == fieldName },
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return dec.Decode(input)
+	return md.Unused, dec.Decode(input)
 }
