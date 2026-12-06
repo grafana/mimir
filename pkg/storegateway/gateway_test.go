@@ -107,6 +107,32 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expected: errTenantShardSizeWithShardSizePerZone,
 		},
+		"should fail if secondary shard size is negative": {
+			setup: func(_ *Config, limits *validation.Limits) {
+				limits.StoreGatewayTenantShardSizeSecondary = -3
+			},
+			expected: fmt.Errorf("invalid tenant secondary shard size: %w", errInvalidTenantShardSize),
+		},
+		"should fail if secondary shard size per zone is negative": {
+			setup: func(_ *Config, limits *validation.Limits) {
+				limits.StoreGatewayTenantShardSizePerZoneSecondary = -1
+			},
+			expected: fmt.Errorf("invalid tenant secondary shard size per zone: %w", errInvalidTenantShardSize),
+		},
+		"should pass if secondary shard size or secondary shard size per zone has been set": {
+			setup: func(_ *Config, limits *validation.Limits) {
+				limits.StoreGatewayTenantShardSizeSecondary = 3
+				limits.StoreGatewayTenantShardSizePerZone = 1
+			},
+			expected: nil,
+		},
+		"should fail if both secondary shard size and secondary shard size per zone have been set": {
+			setup: func(_ *Config, limits *validation.Limits) {
+				limits.StoreGatewayTenantShardSizeSecondary = 3
+				limits.StoreGatewayTenantShardSizePerZoneSecondary = 1
+			},
+			expected: errTenantSecondaryShardSizeWithShardSizePerZone,
+		},
 		"should pass with an in-range read compartment ID when compartments are enabled": {
 			setup: func(cfg *Config, _ *validation.Limits) {
 				cfg.ReadCompartmentID = 1

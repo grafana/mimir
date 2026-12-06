@@ -7556,6 +7556,28 @@
         },
         {
           "kind": "field",
+          "name": "store_gateway_tenant_shard_size_secondary",
+          "required": false,
+          "desc": "The tenant's secondary shard size. Store-gateways also load the blocks they own in the secondary shard, while queriers only use the primary shard. This allows changing the tenant's shard size without queriers querying store-gateways that haven't loaded the blocks yet: set the new shard size as the secondary one, wait for the store-gateways to sync, then swap the primary and secondary shard sizes, and finally remove the secondary one. Value of 0 means there is no secondary shard. To include all store-gateways, use a value greater than or equal to their number.",
+          "fieldValue": null,
+          "fieldDefaultValue": 0,
+          "fieldFlag": "store-gateway.tenant-shard-size-secondary",
+          "fieldType": "int",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
+          "name": "store_gateway_tenant_shard_size_per_zone_secondary",
+          "required": false,
+          "desc": "The tenant's secondary shard size per availability zone when zone-awareness is enabled. The total secondary shard size is computed as this value multiplied by the number of zones. This option takes precedence over -store-gateway.tenant-shard-size-secondary.",
+          "fieldValue": null,
+          "fieldDefaultValue": 0,
+          "fieldFlag": "store-gateway.tenant-shard-size-per-zone-secondary",
+          "fieldType": "int",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
           "name": "compactor_blocks_retention_period",
           "required": false,
           "desc": "Delete blocks containing samples older than the specified retention period. Also used by query-frontend to avoid querying beyond the retention period by instant, range or remote read queries. 0 to disable.",
