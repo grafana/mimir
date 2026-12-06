@@ -397,6 +397,7 @@
   "distributor.ingestion-rate-limit": 10000,
   "distributor.ingestion-burst-size": 200000,
   "distributor.ingestion-burst-factor": 0,
+  "distributor.nhcb-to-classic-conversion-label": "",
   "distributor.ha-tracker.cluster": "cluster",
   "distributor.ha-tracker.replica": "__replica__",
   "distributor.ha-tracker.max-clusters": 100,
