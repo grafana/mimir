@@ -10,14 +10,17 @@ import (
 	"github.com/grafana/dskit/grpcutil"
 	"github.com/grafana/dskit/httpgrpc"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/grafana/mimir/pkg/api"
+	"github.com/grafana/mimir/pkg/distributor"
 )
 
 func TestGrpcInflightMethodLimiter(t *testing.T) {
 	t.Run("nil ingester and distributor receiver", func(t *testing.T) {
-		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return nil }, func() pushReceiver { return nil })
+		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return nil }, func() pushReceiver { return nil }, true)
 
 		ctx, err := l.RPCCallStarting(context.Background(), "test", nil)
 		require.NoError(t, err)
@@ -44,7 +47,7 @@ func TestGrpcInflightMethodLimiter(t *testing.T) {
 
 	t.Run("ingester push receiver, wrong method name", func(t *testing.T) {
 		m := &mockIngesterReceiver{}
-		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil)
+		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil, true)
 
 		ctx, err := l.RPCCallStarting(context.Background(), "test", nil)
 		require.NoError(t, err)
@@ -58,7 +61,7 @@ func TestGrpcInflightMethodLimiter(t *testing.T) {
 
 	t.Run("ingester push receiver, check returns error", func(t *testing.T) {
 		m := &mockIngesterReceiver{}
-		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil)
+		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil, true)
 
 		m.returnError = errors.New("hello there")
 		ctx, err := l.RPCCallStarting(context.Background(), ingesterPushMethod, nil)
@@ -70,7 +73,7 @@ func TestGrpcInflightMethodLimiter(t *testing.T) {
 
 	t.Run("ingester push receiver, without size", func(t *testing.T) {
 		m := &mockIngesterReceiver{}
-		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil)
+		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil, true)
 
 		ctx, err := l.RPCCallStarting(context.Background(), ingesterPushMethod, nil)
 		require.NoError(t, err)
@@ -93,7 +96,7 @@ func TestGrpcInflightMethodLimiter(t *testing.T) {
 
 	t.Run("ingester push receiver, with size provided", func(t *testing.T) {
 		m := &mockIngesterReceiver{}
-		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil)
+		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil, true)
 
 		ctx, err := l.RPCCallStarting(context.Background(), ingesterPushMethod, metadata.New(map[string]string{
 			grpcutil.MetadataMessageSize: "123456",
@@ -118,7 +121,7 @@ func TestGrpcInflightMethodLimiter(t *testing.T) {
 
 	t.Run("ingester push receiver, with wrong size", func(t *testing.T) {
 		m := &mockIngesterReceiver{}
-		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil)
+		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil, true)
 
 		ctx, err := l.RPCCallStarting(context.Background(), ingesterPushMethod, metadata.New(map[string]string{
 			grpcutil.MetadataMessageSize: "wrong",
@@ -143,7 +146,7 @@ func TestGrpcInflightMethodLimiter(t *testing.T) {
 
 	t.Run("ingester read receiver, check returns error", func(t *testing.T) {
 		m := &mockIngesterReceiver{}
-		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil)
+		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil, true)
 
 		m.returnError = errors.New("hello there")
 		ctx, err := l.RPCCallStarting(context.Background(), ingesterMethod, nil)
@@ -155,7 +158,7 @@ func TestGrpcInflightMethodLimiter(t *testing.T) {
 
 	t.Run("ingester read receiver, without size", func(t *testing.T) {
 		m := &mockIngesterReceiver{}
-		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil)
+		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil, true)
 
 		ctx, err := l.RPCCallStarting(context.Background(), ingesterMethod, nil)
 		require.NoError(t, err)
@@ -169,10 +172,46 @@ func TestGrpcInflightMethodLimiter(t *testing.T) {
 		})
 	})
 
+	t.Run("distributor OTLP gRPC export", func(t *testing.T) {
+		m := &mockDistributorReceiver{}
+
+		l := newGrpcInflightMethodLimiter(nil, func() pushReceiver { return m }, true)
+
+		// The message size isn't known before the message is read, so the request is started without a size.
+		ctx, err := l.RPCCallStarting(context.Background(), distributor.OTLPGRPCExportMethod, metadata.New(map[string]string{
+			grpcutil.MetadataMessageSize: "123456",
+		}))
+		require.NoError(t, err)
+		require.Equal(t, 1, m.startCalls)
+		require.Equal(t, int64(0), m.lastRequestSize)
+		require.Equal(t, 0, m.finishCalls)
+
+		l.RPCCallFinished(ctx)
+		require.Equal(t, 1, m.finishCalls)
+
+		// Other methods of the metrics service aren't limited.
+		ctx, err = l.RPCCallStarting(context.Background(), "/opentelemetry.proto.collector.metrics.v1.MetricsService/Other", nil)
+		require.NoError(t, err)
+		l.RPCCallFinished(ctx)
+		require.Equal(t, 1, m.startCalls)
+		require.Equal(t, 1, m.finishCalls)
+	})
+
+	t.Run("distributor OTLP gRPC export rejected by inflight limits", func(t *testing.T) {
+		m := &mockDistributorReceiver{returnError: errors.New("too many requests")}
+
+		l := newGrpcInflightMethodLimiter(nil, func() pushReceiver { return m }, true)
+
+		_, err := l.RPCCallStarting(context.Background(), distributor.OTLPGRPCExportMethod, nil)
+		require.Equal(t, codes.Unavailable, status.Code(err))
+		require.Equal(t, 1, m.startCalls)
+		require.Equal(t, 0, m.finishCalls)
+	})
+
 	t.Run("distributor push via httpgrpc", func(t *testing.T) {
 		m := &mockDistributorReceiver{}
 
-		l := newGrpcInflightMethodLimiter(nil, func() pushReceiver { return m })
+		l := newGrpcInflightMethodLimiter(nil, func() pushReceiver { return m }, true)
 
 		ctx, err := l.RPCCallStarting(context.Background(), "test", nil)
 		require.NoError(t, err)
@@ -215,7 +254,7 @@ func TestGrpcInflightMethodLimiter(t *testing.T) {
 	t.Run("distributor push via httpgrpc, GET", func(t *testing.T) {
 		m := &mockDistributorReceiver{}
 
-		l := newGrpcInflightMethodLimiter(nil, func() pushReceiver { return m })
+		l := newGrpcInflightMethodLimiter(nil, func() pushReceiver { return m }, true)
 
 		_, err := l.RPCCallStarting(context.Background(), httpgrpcHandleMethod, metadata.New(map[string]string{
 			httpgrpc.MetadataMethod:      "GET",
@@ -230,7 +269,7 @@ func TestGrpcInflightMethodLimiter(t *testing.T) {
 
 	t.Run("distributor push via httpgrpc, /hello", func(t *testing.T) {
 		m := &mockDistributorReceiver{}
-		l := newGrpcInflightMethodLimiter(nil, func() pushReceiver { return m })
+		l := newGrpcInflightMethodLimiter(nil, func() pushReceiver { return m }, true)
 
 		_, err := l.RPCCallStarting(context.Background(), httpgrpcHandleMethod, metadata.New(map[string]string{
 			httpgrpc.MetadataMethod:      "POST",
@@ -245,7 +284,7 @@ func TestGrpcInflightMethodLimiter(t *testing.T) {
 
 	t.Run("distributor push via httpgrpc, wrong message size", func(t *testing.T) {
 		m := &mockDistributorReceiver{}
-		l := newGrpcInflightMethodLimiter(nil, func() pushReceiver { return m })
+		l := newGrpcInflightMethodLimiter(nil, func() pushReceiver { return m }, true)
 
 		_, err := l.RPCCallStarting(context.Background(), httpgrpcHandleMethod, metadata.New(map[string]string{
 			httpgrpc.MetadataMethod:      "POST",
@@ -321,4 +360,27 @@ func (i *mockDistributorReceiver) PreparePushRequest(_ context.Context) (func(er
 
 func (i *mockDistributorReceiver) FinishPushRequest(_ context.Context) {
 	i.finishCalls++
+}
+
+func TestGrpcInflightMethodLimiter_OTLPGRPCEndpointDisabled(t *testing.T) {
+	m := &mockDistributorReceiver{}
+	l := newGrpcInflightMethodLimiter(nil, func() pushReceiver { return m }, false)
+
+	ctx, err := l.RPCCallStarting(context.Background(), distributor.OTLPGRPCExportMethod, nil)
+	require.NoError(t, err)
+	l.RPCCallFinished(ctx)
+	require.Equal(t, 0, m.startCalls)
+	require.Equal(t, 0, m.finishCalls)
+}
+
+func TestGrpcInflightMethodLimiter_OTLPGRPCEndpointEnabledAfterRegistration(t *testing.T) {
+	m := &mockDistributorReceiver{}
+	l := newGrpcInflightMethodLimiter(nil, func() pushReceiver { return m }, false)
+	l.otlpGRPCEndpointEnabled.Store(true)
+
+	ctx, err := l.RPCCallStarting(context.Background(), distributor.OTLPGRPCExportMethod, nil)
+	require.NoError(t, err)
+	l.RPCCallFinished(ctx)
+	require.Equal(t, 1, m.startCalls)
+	require.Equal(t, 1, m.finishCalls)
 }

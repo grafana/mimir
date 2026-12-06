@@ -111,6 +111,8 @@ The following features are currently experimental:
     - `-distributor.max-exemplars-per-series-per-request`
   - Limit OTLP write request byte size
     - `-distributor.max-otlp-request-size`
+  - OTLP gRPC endpoint for metrics, served on the main gRPC server
+    - `-distributor.otlp-grpc-endpoint-enabled`
   - Enforce a maximum pool buffer size for write requests
     - `-distributor.max-request-pool-buffer-size`
   - Enable conversion of OTel start timestamps to Prometheus zero samples to mark series start

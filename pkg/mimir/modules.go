@@ -348,7 +348,10 @@ func (t *Mimir) initServer() (services.Service, error) {
 	}
 
 	// Installing this allows us to reject push requests received via gRPC early -- before they are fully read into memory.
-	t.Cfg.Server.GrpcMethodLimiter = newGrpcInflightMethodLimiter(ingFn, distFn)
+	// The OTLP gRPC service is registered by the distributor module, which isn't the case for all the targets that
+	// instantiate a distributor (e.g. queriers and rulers). The distributor module enables it once registered.
+	t.grpcMethodLimiter = newGrpcInflightMethodLimiter(ingFn, distFn, false)
+	t.Cfg.Server.GrpcMethodLimiter = t.grpcMethodLimiter
 
 	// Allow reporting HTTP 4xx codes in status_code label of request duration metrics
 	t.Cfg.Server.ReportHTTP4XXCodesInInstrumentationLabel = true
@@ -565,6 +568,9 @@ func (t *Mimir) initDistributorService() (serv services.Service, err error) {
 
 func (t *Mimir) initDistributor() (serv services.Service, err error) {
 	t.API.RegisterDistributor(t.Distributor, t.Cfg.Distributor, t.Registerer, t.Overrides)
+	if t.Cfg.Distributor.OTLPGRPCEndpointEnabled {
+		t.grpcMethodLimiter.otlpGRPCEndpointEnabled.Store(true)
+	}
 
 	return nil, nil
 }

@@ -1176,7 +1176,7 @@ func BenchmarkOTLPHandler(b *testing.B) {
 	limits := validation.MockDefaultOverrides()
 	handler := OTLPHandler(
 		10000000, nil, nil, false, limits, nil, nil,
-		RetryConfig{}, nil, pushFunc, nil, nil, log.NewNopLogger(),
+		RetryConfig{}, nil, pushFunc, nil, log.NewNopLogger(),
 	)
 
 	b.Run("protobuf", func(b *testing.B) {
@@ -1267,7 +1267,7 @@ func BenchmarkOTLPHandlerWithLargeMessage(b *testing.B) {
 	limits := validation.MockDefaultOverrides()
 	handler := OTLPHandler(
 		200000000, nil, nil, false, limits, nil, nil,
-		RetryConfig{}, nil, pushFunc, nil, nil, log.NewNopLogger(),
+		RetryConfig{}, nil, pushFunc, nil, log.NewNopLogger(),
 	)
 
 	b.Run("protobuf", func(b *testing.B) {
@@ -1974,7 +1974,7 @@ func TestHandlerOTLPPush(t *testing.T) {
 			handler := OTLPHandler(
 				tt.maxMsgSize, nil, nil, false, limits,
 				tt.resourceAttributePromotionConfig, tt.keepIdentifyingOTelResourceAttributesConfig,
-				retryConfig, nil, pusher, nil, nil,
+				retryConfig, nil, pusher, nil,
 				util_log.MakeLeveledLogger(logs, "info"),
 			)
 
@@ -2040,7 +2040,7 @@ func TestOTLPHandler_TooFarInPast(t *testing.T) {
 		100000, nil, nil, false, ds[0].limits,
 		nil, nil, RetryConfig{}, nil,
 		ds[0].PushWithMiddlewares,
-		nil, nil, log.NewNopLogger(),
+		nil, log.NewNopLogger(),
 	)
 
 	sendOTLP := func(t *testing.T, series []prompb.TimeSeries, metadata []mimirpb.MetricMetadata) *httptest.ResponseRecorder {
@@ -2360,7 +2360,7 @@ func TestOTLPHandler_TranslationHeaders(t *testing.T) {
 			handler := OTLPHandler(
 				100000, nil, nil, tt.allowTranslationHeaders, limits,
 				nil, nil,
-				RetryConfig{}, nil, pusher, nil, nil,
+				RetryConfig{}, nil, pusher, nil,
 				log.NewNopLogger(),
 			)
 
@@ -2437,7 +2437,7 @@ func TestHandler_otlpDroppedMetricsPanic(t *testing.T) {
 			assert.False(t, request.SkipLabelValidation)
 			pushReq.CleanUp()
 			return nil
-		}, nil, nil, log.NewNopLogger(),
+		}, nil, log.NewNopLogger(),
 	)
 	handler.ServeHTTP(resp, req)
 	// Metrics with empty data points are now dropped with a warning annotation rather than
@@ -2484,7 +2484,7 @@ func TestHandler_otlpDroppedMetricsPanic2(t *testing.T) {
 			assert.Len(t, request.Timeseries, 1)
 			assert.False(t, request.SkipLabelValidation)
 			return nil
-		}, nil, nil, log.NewNopLogger(),
+		}, nil, log.NewNopLogger(),
 	)
 	handler.ServeHTTP(resp, req)
 	// Metrics with empty data points are now dropped with a warning annotation rather than
@@ -2515,7 +2515,7 @@ func TestHandler_otlpDroppedMetricsPanic2(t *testing.T) {
 			assert.Len(t, request.Timeseries, 9) // 6 buckets (including +Inf) + 2 sum/count + 2 from the first case
 			assert.False(t, request.SkipLabelValidation)
 			return nil
-		}, nil, nil, log.NewNopLogger(),
+		}, nil, log.NewNopLogger(),
 	)
 	handler.ServeHTTP(resp, req)
 	// Metrics with empty data points are now dropped with a warning annotation rather than
@@ -2541,7 +2541,7 @@ func TestHandler_otlpWriteRequestTooBigWithCompression(t *testing.T) {
 
 	handler := OTLPHandler(
 		200, nil, nil, false, nil, nil, nil,
-		RetryConfig{}, nil, readBodyPushFunc(t), nil, nil, log.NewNopLogger(),
+		RetryConfig{}, nil, readBodyPushFunc(t), nil, log.NewNopLogger(),
 	)
 	handler.ServeHTTP(resp, req)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, resp.Code)
@@ -2553,7 +2553,7 @@ func TestHandler_otlpWriteRequestTooBigWithCompression(t *testing.T) {
 	assert.Contains(t, respStatus.GetMessage(), "the incoming OTLP request has been rejected because its message size is larger than the allowed limit of 200 bytes (err-mimir-distributor-max-otlp-request-size). To adjust the related limit, configure -distributor.max-otlp-request-size, or contact your service administrator.")
 }
 
-func TestHandler_toOtlpGRPCHTTPStatus(t *testing.T) {
+func TestHandler_classifyOTLPPushError(t *testing.T) {
 	const (
 		ingesterID  = "ingester-25"
 		originalMsg = "this is an error"
@@ -2771,10 +2771,10 @@ func TestHandler_toOtlpGRPCHTTPStatus(t *testing.T) {
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			gStatus, status, soft := toOtlpGRPCHTTPStatus(tc.err)
-			assert.Equal(t, tc.expectedHTTPStatus, status)
-			assert.Equal(t, tc.expectedGRPCStatus, gStatus)
-			assert.Equal(t, tc.expectedSoft, soft)
+			pushError := classifyOTLPPushError(tc.err)
+			assert.Equal(t, tc.expectedHTTPStatus, httpRetryableToOTLPRetryable(pushError.httpCode))
+			assert.Equal(t, tc.expectedGRPCStatus, pushError.grpcCode)
+			assert.Equal(t, tc.expectedSoft, pushError.isSoft)
 		})
 	}
 }
@@ -2872,7 +2872,7 @@ func TestOTLPResponseContentType(t *testing.T) {
 			handler := OTLPHandler(100000, nil, nil, false, limits, nil, nil, RetryConfig{}, nil, func(_ context.Context, req *Request) error {
 				_, err := req.WriteRequest()
 				return err
-			}, nil, nil, log.NewNopLogger())
+			}, nil, log.NewNopLogger())
 			resp := httptest.NewRecorder()
 			handler.ServeHTTP(resp, tc.req)
 
@@ -3048,7 +3048,7 @@ func TestOTLPHandler_JSONZstdDoesNotLeakGoroutines(t *testing.T) {
 	}
 	handler := OTLPHandler(
 		1024, nil, nil, false, validation.MockDefaultOverrides(), nil, nil,
-		RetryConfig{}, nil, pushFunc, nil, nil, log.NewNopLogger(),
+		RetryConfig{}, nil, pushFunc, nil, log.NewNopLogger(),
 	)
 
 	// synctest.Test fails if any goroutine started in the bubble is still blocked when the function returns,
