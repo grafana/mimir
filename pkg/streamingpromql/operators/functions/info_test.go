@@ -4,15 +4,24 @@ package functions
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
+	model_timestamp "github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/parser/posrange"
+	"github.com/prometheus/prometheus/promql/promqltest"
+	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
+	"github.com/prometheus/prometheus/util/annotations"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/pkg/storage/series"
+	"github.com/grafana/mimir/pkg/streamingpromql/operators/selectors"
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
 	"github.com/grafana/mimir/pkg/util/limiter"
 )
@@ -321,4 +330,369 @@ func TestInfoSignature_CompleteAndInfoGroupLookup(t *testing.T) {
 		lookup.reset(nil)
 		require.Equal(t, innerSeriesHashID, lookup.at(1000))
 	})
+}
+
+func TestBuildInfoPushdownMatchers(t *testing.T) {
+	meta := func(kvs ...string) types.SeriesMetadata {
+		return types.SeriesMetadata{Labels: labels.FromStrings(kvs...)}
+	}
+
+	testCases := map[string]struct {
+		infoMetadata  []types.SeriesMetadata
+		exactJob      bool
+		exactInstance bool
+		expected      types.Matchers
+		hasJoinable   bool
+	}{
+		"empty metadata": {
+			infoMetadata: nil,
+			expected:     nil,
+			hasJoinable:  false,
+		},
+		"only non-identifying info series": {
+			infoMetadata: []types.SeriesMetadata{
+				meta("__name__", "target_info", "cluster", "prod"),
+			},
+			expected:    nil,
+			hasJoinable: false,
+		},
+		"single info series emits MatchEqual for both labels": {
+			infoMetadata: []types.SeriesMetadata{
+				meta("__name__", "target_info", "job", "api", "instance", "i1", "cluster", "prod"),
+			},
+			expected: types.Matchers{
+				{Type: labels.MatchEqual, Name: "instance", Value: "i1"},
+				{Type: labels.MatchEqual, Name: "job", Value: "api"},
+			},
+			hasJoinable: true,
+		},
+		"multiple values emit sorted QuoteMeta MatchRegexp": {
+			infoMetadata: []types.SeriesMetadata{
+				meta("__name__", "target_info", "job", "b+2", "instance", "10.0.0.2:8080"),
+				meta("__name__", "target_info", "job", "a.1", "instance", "10.0.0.1:8080"),
+			},
+			expected: types.Matchers{
+				{Type: labels.MatchRegexp, Name: "instance", Value: `10\.0\.0\.1:8080|10\.0\.0\.2:8080`},
+				{Type: labels.MatchRegexp, Name: "job", Value: `a\.1|b\+2`},
+			},
+			hasJoinable: true,
+		},
+		"partially present identifying label is omitted": {
+			// When some joinable info series omit instance, pushing an instance matcher
+			// would drop inner series that join on job alone.
+			infoMetadata: []types.SeriesMetadata{
+				meta("__name__", "target_info", "job", "api", "instance", "i1"),
+				meta("__name__", "target_info", "job", "api"),
+			},
+			expected: types.Matchers{
+				{Type: labels.MatchEqual, Name: "job", Value: "api"},
+			},
+			hasJoinable: true,
+		},
+		"exactJob skips redundant job matcher": {
+			infoMetadata: []types.SeriesMetadata{
+				meta("__name__", "target_info", "job", "api", "instance", "i1"),
+			},
+			exactJob: true,
+			expected: types.Matchers{
+				{Type: labels.MatchEqual, Name: "instance", Value: "i1"},
+			},
+			hasJoinable: true,
+		},
+		"exactInstance skips redundant instance matcher": {
+			infoMetadata: []types.SeriesMetadata{
+				meta("__name__", "target_info", "job", "api", "instance", "i1"),
+			},
+			exactInstance: true,
+			expected: types.Matchers{
+				{Type: labels.MatchEqual, Name: "job", Value: "api"},
+			},
+			hasJoinable: true,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			got, hasJoinable := buildInfoPushdownMatchers(tc.infoMetadata, tc.exactJob, tc.exactInstance)
+			require.Equal(t, tc.hasJoinable, hasJoinable)
+			require.Equal(t, tc.expected, got)
+		})
+	}
+}
+
+type limitRecordingQueryable struct {
+	inner  storage.Queryable
+	limits []int
+}
+
+func (q *limitRecordingQueryable) Querier(mint, maxt int64) (storage.Querier, error) {
+	innerQ, err := q.inner.Querier(mint, maxt)
+	if err != nil {
+		return nil, err
+	}
+	return &limitRecordingQuerier{parent: q, inner: innerQ}, nil
+}
+
+type limitRecordingQuerier struct {
+	parent *limitRecordingQueryable
+	inner  storage.Querier
+}
+
+func (q *limitRecordingQuerier) Select(ctx context.Context, sortSeries bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
+	limit := 0
+	if hints != nil {
+		limit = hints.Limit
+	}
+	q.parent.limits = append(q.parent.limits, limit)
+	return q.inner.Select(ctx, sortSeries, hints, matchers...)
+}
+
+func (q *limitRecordingQuerier) LabelValues(ctx context.Context, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, annotations.Annotations, error) {
+	return q.inner.LabelValues(ctx, name, hints, matchers...)
+}
+
+func (q *limitRecordingQuerier) LabelNames(ctx context.Context, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, annotations.Annotations, error) {
+	return q.inner.LabelNames(ctx, hints, matchers...)
+}
+
+func (q *limitRecordingQuerier) Close() error {
+	return q.inner.Close()
+}
+
+func TestInfoFunction_SeriesMetadata_ExactOuterMatchersSkipPushdown(t *testing.T) {
+	// When runtime outerMatchers supply exact MatchEqual constraints for both job and instance,
+	// speculative info-first pushdown cannot narrow the inner selector further and must fall back
+	// to the default inner-first path (no Limit=256 select).
+	st := promqltest.LoadedStorage(t, `
+		load 1m
+			metric{job="j1", instance="i1"} 1
+			target_info{job="j1", instance="i1", cluster="a"} 1
+	`)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+
+	recordingQ := &limitRecordingQueryable{inner: st}
+	tracker := limiter.NewMemoryConsumptionTracker(t.Context(), 1<<20, nil, "test")
+	timeRange := types.NewInstantQueryTimeRange(model_timestamp.Time(0))
+
+	innerOp := selectors.NewInstantVectorSelector(&selectors.Selector{
+		Queryable:                recordingQ,
+		TimeRange:                timeRange,
+		LookbackDelta:            5 * time.Minute,
+		Matchers:                 types.Matchers{{Type: labels.MatchEqual, Name: model.MetricNameLabel, Value: "metric"}},
+		MemoryConsumptionTracker: tracker,
+	}, tracker, false, false, 0)
+	infoOp := &DataLabelSelector{
+		InstantVectorSelector: selectors.NewInstantVectorSelector(&selectors.Selector{
+			Queryable:     recordingQ,
+			TimeRange:     timeRange,
+			LookbackDelta: 5 * time.Minute,
+			Matchers: types.Matchers{
+				{Type: labels.MatchEqual, Name: model.MetricNameLabel, Value: "target_info"},
+				{Type: labels.MatchEqual, Name: "cluster", Value: "a"},
+			},
+			MemoryConsumptionTracker: tracker,
+		}, tracker, false, true, 0),
+	}
+
+	fn := NewInfoFunction(innerOp, infoOp, tracker, timeRange, posrange.PositionRange{})
+	fn.EnableFilterPushdown(nil, false, false)
+	defer fn.Close()
+
+	require.NoError(t, fn.Prepare(t.Context(), &types.PrepareParams{}))
+	meta, err := fn.SeriesMetadata(t.Context(), types.Matchers{
+		{Type: labels.MatchEqual, Name: "job", Value: "j1"},
+		{Type: labels.MatchEqual, Name: "instance", Value: "i1"},
+	})
+	require.NoError(t, err)
+	require.Len(t, meta, 1)
+	require.Equal(t, []int{0, 0}, recordingQ.limits, "exact outer matchers for both job and instance must skip bounded speculative select")
+
+	types.SeriesMetadataSlicePool.Put(&meta, tracker)
+	require.NoError(t, fn.FinishedReading(t.Context()))
+}
+
+// iteratorTrackingQueryable wraps every returned storage.Series to record which series had
+// Iterator() invoked and whether the Select context was canceled before querier.Close(), verifying
+// that processSamplesFromInfoSeries stops reading trailing (or all) non-joining info series and
+// unblocks streaming chunk producers before closing buffers.
+type iteratorTrackingQueryable struct {
+	inner                  storage.Queryable
+	iteratedLabelSet       []string
+	ctxCanceledBeforeClose bool
+	selectCtxCause         error
+}
+
+func (q *iteratorTrackingQueryable) Querier(mint, maxt int64) (storage.Querier, error) {
+	innerQ, err := q.inner.Querier(mint, maxt)
+	if err != nil {
+		return nil, err
+	}
+	return &iteratorTrackingQuerier{parent: q, inner: innerQ}, nil
+}
+
+type iteratorTrackingQuerier struct {
+	parent    *iteratorTrackingQueryable
+	inner     storage.Querier
+	selectCtx context.Context
+}
+
+func (q *iteratorTrackingQuerier) Select(ctx context.Context, sortSeries bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
+	q.selectCtx = ctx
+	innerSet := q.inner.Select(ctx, sortSeries, hints, matchers...)
+	if innerSet.Err() != nil {
+		return innerSet
+	}
+	var wrapped []storage.Series
+	for innerSet.Next() {
+		wrapped = append(wrapped, &iteratorTrackingSeries{parent: q.parent, Series: innerSet.At()})
+	}
+	if innerSet.Err() != nil {
+		return storage.ErrSeriesSet(innerSet.Err())
+	}
+	return series.NewConcreteSeriesSetFromUnsortedSeries(wrapped)
+}
+
+func (q *iteratorTrackingQuerier) LabelValues(ctx context.Context, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, annotations.Annotations, error) {
+	return q.inner.LabelValues(ctx, name, hints, matchers...)
+}
+
+func (q *iteratorTrackingQuerier) LabelNames(ctx context.Context, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, annotations.Annotations, error) {
+	return q.inner.LabelNames(ctx, hints, matchers...)
+}
+
+func (q *iteratorTrackingQuerier) Close() error {
+	if q.selectCtx != nil {
+		q.parent.ctxCanceledBeforeClose = q.selectCtx.Err() != nil
+		q.parent.selectCtxCause = context.Cause(q.selectCtx)
+	}
+	return q.inner.Close()
+}
+
+type iteratorTrackingSeries struct {
+	parent *iteratorTrackingQueryable
+	storage.Series
+}
+
+func (s *iteratorTrackingSeries) Iterator(it chunkenc.Iterator) chunkenc.Iterator {
+	s.parent.iteratedLabelSet = append(s.parent.iteratedLabelSet, s.Labels().String())
+	return s.Series.Iterator(it)
+}
+
+func TestInfoFunction_ProcessSamples_StopsEarlyAfterEnrichingSeries(t *testing.T) {
+	// Cross-pair dataset where generateInfoMatchers produces instance=~"(i1|i2)", job=~"(j1|j2)",
+	// selecting the trailing non-joining cross-pair (instance="i2", job="j2") after the two joining
+	// info series on the non-speculative path.
+	nonSpeculativeCrossPairLoad := `
+		load 1m
+			metric{job="j1", instance="i2"} 1
+			metric{job="j2", instance="i1"} 1
+			target_info{job="j2", instance="i1", cluster="a"} 1
+			target_info{job="j1", instance="i2", cluster="a"} 1
+			target_info{job="j2", instance="i2", cluster="a"} 1
+	`
+
+	testCases := map[string]struct {
+		load             string
+		enablePushdown   bool
+		eagerLoad        bool
+		expectedMetaLen  int
+		expectedIterated []string
+	}{
+		"pushdown stops before trailing non-joining info series": {
+			load: `
+				load 1m
+					metric{job="j1", instance="i1"} 1
+					target_info{job="j1", instance="i1", cluster="a"} 1
+					target_info{job="j1", instance="i2", cluster="a"} 1
+					target_info{job="j1", instance="i3", cluster="a"} 1
+			`,
+			enablePushdown:   true,
+			expectedMetaLen:  1,
+			expectedIterated: []string{`{__name__="target_info", cluster="a", instance="i1", job="j1"}`},
+		},
+		"pushdown with zero enriching series skips reading all info samples": {
+			// Inner metric has (j1, i2) and (j2, i1) while target_info only has (j1, i1) and (j2, i2):
+			// both job and instance matchers overlap, so innerMetadata is non-empty, yet zero info
+			// signatures match any inner series.
+			load: `
+				load 1m
+					metric{job="j1", instance="i2"} 1
+					metric{job="j2", instance="i1"} 1
+					target_info{job="j1", instance="i1", cluster="a"} 1
+					target_info{job="j2", instance="i2", cluster="a"} 1
+			`,
+			enablePushdown:   true,
+			expectedMetaLen:  0,
+			expectedIterated: nil,
+		},
+		"non-speculative lazy fetch cancels before close on trailing non-joining cross-pair": {
+			load:            nonSpeculativeCrossPairLoad,
+			expectedMetaLen: 2,
+			expectedIterated: []string{
+				`{__name__="target_info", cluster="a", instance="i1", job="j2"}`,
+				`{__name__="target_info", cluster="a", instance="i2", job="j1"}`,
+			},
+		},
+		"non-speculative eager fetch cancels before close on trailing non-joining cross-pair": {
+			load:            nonSpeculativeCrossPairLoad,
+			eagerLoad:       true,
+			expectedMetaLen: 2,
+			expectedIterated: []string{
+				`{__name__="target_info", cluster="a", instance="i1", job="j2"}`,
+				`{__name__="target_info", cluster="a", instance="i2", job="j1"}`,
+			},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			st := promqltest.LoadedStorage(t, tc.load)
+			t.Cleanup(func() { require.NoError(t, st.Close()) })
+
+			infoTrackQ := &iteratorTrackingQueryable{inner: st}
+			tracker := limiter.NewMemoryConsumptionTracker(t.Context(), 1<<20, nil, "test")
+			timeRange := types.NewInstantQueryTimeRange(model_timestamp.Time(0))
+
+			innerOp := selectors.NewInstantVectorSelector(&selectors.Selector{
+				Queryable:                st,
+				TimeRange:                timeRange,
+				LookbackDelta:            5 * time.Minute,
+				Matchers:                 types.Matchers{{Type: labels.MatchEqual, Name: model.MetricNameLabel, Value: "metric"}},
+				EagerLoad:                tc.eagerLoad,
+				MemoryConsumptionTracker: tracker,
+			}, tracker, false, false, 0)
+			infoOp := &DataLabelSelector{
+				InstantVectorSelector: selectors.NewInstantVectorSelector(&selectors.Selector{
+					Queryable:     infoTrackQ,
+					TimeRange:     timeRange,
+					LookbackDelta: 5 * time.Minute,
+					Matchers: types.Matchers{
+						{Type: labels.MatchEqual, Name: model.MetricNameLabel, Value: "target_info"},
+						{Type: labels.MatchEqual, Name: "cluster", Value: "a"},
+					},
+					EagerLoad:                tc.eagerLoad,
+					MemoryConsumptionTracker: tracker,
+				}, tracker, false, true, 0),
+			}
+
+			fn := NewInfoFunction(innerOp, infoOp, tracker, timeRange, posrange.PositionRange{})
+			if tc.enablePushdown {
+				fn.EnableFilterPushdown(nil, false, false)
+			}
+			defer fn.Close()
+
+			ctx := t.Context()
+			require.NoError(t, fn.Prepare(ctx, &types.PrepareParams{}))
+			meta, err := fn.SeriesMetadata(ctx, nil)
+			require.NoError(t, err)
+			require.Len(t, meta, tc.expectedMetaLen)
+			require.Equal(t, tc.expectedIterated, infoTrackQ.iteratedLabelSet)
+			require.True(t, infoTrackQ.ctxCanceledBeforeClose, "info fetch context must be canceled before closing the querier so streaming producers unblock")
+			require.True(t, errors.Is(infoTrackQ.selectCtxCause, context.Canceled), "cancellation cause must wrap context.Canceled, got %v", infoTrackQ.selectCtxCause)
+			require.NoError(t, ctx.Err(), "canceling the info fetch must not cancel the parent query context")
+
+			types.SeriesMetadataSlicePool.Put(&meta, tracker)
+			require.NoError(t, fn.FinishedReading(ctx))
+		})
+	}
 }

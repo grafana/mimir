@@ -5,9 +5,12 @@ package selectors
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
+	"github.com/grafana/dskit/grpcutil"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser/posrange"
@@ -17,7 +20,10 @@ import (
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
 	"github.com/grafana/mimir/pkg/util/limiter"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
+
+var errSpeculativeProbeCanceled = fmt.Errorf("speculative selector probe finished: %w", context.Canceled)
 
 type Selector struct {
 	Queryable            storage.Queryable
@@ -53,10 +59,12 @@ type Selector struct {
 	Subsets []Subset
 
 	MemoryConsumptionTracker *limiter.MemoryConsumptionTracker
+	activeTracker            *limiter.MemoryConsumptionTracker
 
-	querier   storage.Querier
-	seriesSet storage.SeriesSet
-	series    *seriesList
+	querier    storage.Querier
+	seriesSet  storage.SeriesSet
+	series     *seriesList
+	specCancel context.CancelCauseFunc
 
 	seriesSubsetBitmap []bool // One entry per subset in Subsets. Reused for each call to Next().
 
@@ -127,12 +135,153 @@ func (s *Selector) SeriesMetadata(ctx context.Context, matchers types.Matchers) 
 	return metadata, nil
 }
 
+// SeriesMetadataWithLimit selects at most maxSeries series using a bounded storage Select (Limit = maxSeries + 1).
+// If more than maxSeries series match, or if storage or memory tracking rejects the speculative select with a
+// per-query limit error while ctx is still live, the selector is reset so a subsequent SeriesMetadata call can
+// fall back cleanly and overflow is returned as true.
+//
+// Rejection metrics are suppressed during the speculative select so recoverable probes do not inflate
+// cortex_querier_queries_rejected_total; the non-speculative fallback records rejections if it also hits a limit.
+func (s *Selector) SeriesMetadataWithLimit(ctx context.Context, matchers types.Matchers, maxSeries int) ([]types.SeriesMetadata, bool, error) {
+	defer func() {
+		// Release our reference to the series set so it can be garbage collected as soon as possible.
+		s.seriesSet = nil
+	}()
+
+	if s.series != nil {
+		return nil, false, errors.New("should not call Selector.SeriesMetadataWithLimit() multiple times")
+	}
+	if s.EagerLoad {
+		return nil, false, errors.New("cannot call Selector.SeriesMetadataWithLimit() when EagerLoad is enabled")
+	}
+	if maxSeries < 0 {
+		return nil, false, errors.New("maxSeries must be non-negative")
+	}
+
+	// Derive a cancellable child context so aborting or early-stopping the speculative probe
+	// immediately cancels in-flight ingester/store-gateway chunk streams instead of keeping them
+	// open until the parent query ends.
+	specCtx, specCancel := context.WithCancelCause(ctx)
+	specCtx = limiter.ContextWithSuppressedRejectionMetrics(specCtx)
+	if ctxTracker, err := limiter.MemoryConsumptionTrackerFromContext(ctx); err == nil {
+		specCtx = limiter.AddMemoryTrackerToContext(specCtx, ctxTracker.NewSpeculativeTracker())
+	}
+	s.specCancel = specCancel
+	s.activeTracker = s.MemoryConsumptionTracker.NewSpeculativeTracker()
+
+	if err := s.loadSeriesSetWithLimit(specCtx, s.mergeMatchers(s.Matchers, matchers), maxSeries+1); err != nil {
+		if ctx.Err() == nil && IsStorageLimitError(err) {
+			s.ResetAfterAbortedLoad()
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+
+	s.series = newSeriesList(s.memoryTracker())
+
+	for s.seriesSet.Next() {
+		if s.series.Len() >= maxSeries {
+			s.ResetAfterAbortedLoad()
+			return nil, true, nil
+		}
+
+		series := s.seriesSet.At()
+
+		if s.SkipHistogramBuckets {
+			series = &skipHistogramBucketsSeries{series}
+		}
+
+		s.series.Add(series)
+	}
+
+	if err := s.seriesSet.Err(); err != nil {
+		if ctx.Err() == nil && IsStorageLimitError(err) {
+			s.ResetAfterAbortedLoad()
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+
+	metadata, err := s.series.ToSeriesMetadata()
+	if err != nil {
+		if ctx.Err() == nil && IsStorageLimitError(err) {
+			s.ResetAfterAbortedLoad()
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+
+	if err := s.computeSubsetBitmaps(metadata); err != nil {
+		types.SeriesMetadataSlicePool.Put(&metadata, s.memoryTracker())
+		if ctx.Err() == nil && IsStorageLimitError(err) {
+			s.ResetAfterAbortedLoad()
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+
+	s.reportCardinality(ctx, len(metadata))
+
+	return metadata, false, nil
+}
+
+func (s *Selector) memoryTracker() *limiter.MemoryConsumptionTracker {
+	if s.activeTracker != nil {
+		return s.activeTracker
+	}
+	return s.MemoryConsumptionTracker
+}
+
+// ResetAfterAbortedLoad cleans up an aborted speculative load (or partial speculative sample read)
+// so a subsequent SeriesMetadata call can perform a fresh non-speculative select without leaking
+// querier, stream, or pool resources.
+func (s *Selector) ResetAfterAbortedLoad() {
+	if s.specCancel != nil {
+		s.specCancel(errSpeculativeProbeCanceled)
+		s.specCancel = nil
+	}
+
+	if s.series != nil {
+		s.series.Close()
+		s.series = nil
+	}
+
+	if s.querier != nil {
+		_ = s.querier.Close()
+		s.querier = nil
+	}
+
+	s.seriesSet = nil
+	s.seriesIdx = 0
+
+	for idx := range s.Subsets {
+		types.BoolSlicePool.Put(&s.Subsets[idx].matchingSeries, s.MemoryConsumptionTracker)
+		s.Subsets[idx].matchingSeriesCount = 0
+	}
+	types.BoolSlicePool.Put(&s.seriesSubsetBitmap, s.MemoryConsumptionTracker)
+	s.activeTracker = nil
+}
+
+// IsStorageLimitError reports whether err is a per-query storage or memory limit rejection.
+func IsStorageLimitError(err error) bool {
+	if validation.IsLimitError(err) {
+		return true
+	}
+	if st, ok := grpcutil.ErrorToStatus(err); ok && st.Code() == http.StatusUnprocessableEntity {
+		return true
+	}
+	return false
+}
+
 // reportCardinality records the number of series selected by this selector (and each of its subsets)
 // in the query stats, keyed by the selector's matchers and queried time range.
 //
 // The matchers are taken from the original expression (Selector.Matchers / Subset.AllMatchers),
 // ignoring any additional matchers pushed down by callers of SeriesMetadata.
 func (s *Selector) reportCardinality(ctx context.Context, seriesCount int) {
+	if s.haveReportedCardinality {
+		return
+	}
 	s.haveReportedCardinality = true
 
 	queryStats := stats.FromContext(ctx)
@@ -205,7 +354,7 @@ func (s *Selector) computeSubsetBitmaps(metadata []types.SeriesMetadata) error {
 	}
 
 	for idx, subset := range s.Subsets {
-		bitmap, err := types.BoolSlicePool.Get(len(metadata), s.MemoryConsumptionTracker)
+		bitmap, err := types.BoolSlicePool.Get(len(metadata), s.memoryTracker())
 		if err != nil {
 			return err
 		}
@@ -230,6 +379,10 @@ func (s *Selector) computeSubsetBitmaps(metadata []types.SeriesMetadata) error {
 }
 
 func (s *Selector) loadSeriesSet(ctx context.Context, matchers types.Matchers) error {
+	return s.loadSeriesSetWithLimit(ctx, matchers, 0)
+}
+
+func (s *Selector) loadSeriesSetWithLimit(ctx context.Context, matchers types.Matchers, limit int) error {
 	if s.seriesSet != nil {
 		return errors.New("should not call Selector.loadSeriesSet() multiple times")
 	}
@@ -241,6 +394,7 @@ func (s *Selector) loadSeriesSet(ctx context.Context, matchers types.Matchers) e
 		End:   endTimestamp,
 		Step:  s.TimeRange.IntervalMilliseconds,
 		Range: s.Range.Milliseconds(),
+		Limit: limit,
 
 		// Mimir doesn't use Grouping or By, so there's no need to include them here.
 		//
@@ -268,7 +422,7 @@ func (s *Selector) loadSeriesSet(ctx context.Context, matchers types.Matchers) e
 	s.seriesSet = s.querier.Select(ctx, true, hints, promMatchers...)
 
 	if len(s.Subsets) > 0 {
-		s.seriesSubsetBitmap, err = types.BoolSlicePool.Get(len(s.Subsets), s.MemoryConsumptionTracker)
+		s.seriesSubsetBitmap, err = types.BoolSlicePool.Get(len(s.Subsets), s.memoryTracker())
 		if err != nil {
 			return err
 		}
@@ -347,6 +501,11 @@ func (s *Selector) FinishedReading(ctx context.Context) {
 }
 
 func (s *Selector) Close() {
+	if s.specCancel != nil {
+		s.specCancel(errSpeculativeProbeCanceled)
+		s.specCancel = nil
+	}
+
 	if s.series != nil {
 		s.series.Close()
 		s.series = nil
@@ -365,6 +524,7 @@ func (s *Selector) Close() {
 
 	s.Subsets = nil
 	types.BoolSlicePool.Put(&s.seriesSubsetBitmap, s.MemoryConsumptionTracker)
+	s.activeTracker = nil
 }
 
 // seriesList is a FIFO queue of storage.Series.
@@ -421,10 +581,15 @@ func (l *seriesList) ToSeriesMetadata() ([]types.SeriesMetadata, error) {
 
 	for batch != nil {
 		for _, s := range batch.series {
-			metadata, err = types.AppendSeriesMetadata(l.memoryConsumptionTracker, metadata, types.SeriesMetadata{Labels: s.Labels()})
+			// Assign to a temporary before updating metadata because AppendSeriesMetadata returns
+			// (nil, err) on failure; keeping metadata intact lets us return already-charged labels
+			// and the pooled slice cleanly.
+			next, err := types.AppendSeriesMetadata(l.memoryConsumptionTracker, metadata, types.SeriesMetadata{Labels: s.Labels()})
 			if err != nil {
+				types.SeriesMetadataSlicePool.Put(&metadata, l.memoryConsumptionTracker)
 				return nil, err
 			}
+			metadata = next
 		}
 
 		batch = batch.next
