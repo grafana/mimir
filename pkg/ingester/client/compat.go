@@ -16,16 +16,22 @@ import (
 )
 
 // ToQueryRequest builds a QueryRequest proto.
-func ToQueryRequest(from, to model.Time, matchers []*labels.Matcher) (*QueryRequest, error) {
+func ToQueryRequest(from, to model.Time, hints *storage.SelectHints, matchers []*labels.Matcher) (*QueryRequest, error) {
 	ms, err := ToLabelMatchers(matchers)
 	if err != nil {
 		return nil, err
+	}
+
+	var limit int64
+	if hints != nil && hints.Limit > 0 {
+		limit = int64(hints.Limit)
 	}
 
 	return &QueryRequest{
 		StartTimestampMs: int64(from),
 		EndTimestampMs:   int64(to),
 		Matchers:         ms,
+		Limit:            limit,
 	}, nil
 }
 

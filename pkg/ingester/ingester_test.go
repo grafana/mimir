@@ -9376,7 +9376,7 @@ func runTestQueryTimes(ctx context.Context, t *testing.T, ing *Ingester, ty labe
 	if err != nil {
 		return nil, nil, err
 	}
-	req, err := client.ToQueryRequest(start, end, []*labels.Matcher{matcher})
+	req, err := client.ToQueryRequest(start, end, nil, []*labels.Matcher{matcher})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -13269,4 +13269,127 @@ func verifyHistogramChunkSample(t *testing.T, enc chunkenc.Encoding, data []byte
 	assert.Zero(t, it.AtST())
 	assert.Equal(t, chunkenc.ValNone, it.Next())
 	assert.NoError(t, it.Err())
+}
+
+func TestIngester_QueryStream_Limit(t *testing.T) {
+	// Push slightly more than one series batch so the test exercises limits below,
+	// equal to, and above queryStreamBatchSize.
+	const totalSeries = queryStreamBatchSize + 5
+
+	cfg := defaultIngesterTestConfig(t)
+	override := validation.NewOverrides(defaultLimitsTestConfig(), nil)
+	ing, r, err := prepareIngesterWithBlockStorageAndOverrides(t, cfg, override, nil, "", "", prometheus.NewRegistry())
+	require.NoError(t, err)
+	startAndWaitHealthy(t, ing, r)
+
+	ctx := user.InjectOrgID(t.Context(), "user1")
+
+	allLabels := make([][]mimirpb.LabelAdapter, 0, totalSeries)
+	allSamples := make([]mimirpb.Sample, 0, totalSeries)
+	for i := range totalSeries {
+		allLabels = append(allLabels, []mimirpb.LabelAdapter{
+			{Name: model.MetricNameLabel, Value: "limit_test_metric"},
+			{Name: "id", Value: fmt.Sprintf("%04d", i)},
+		})
+		allSamples = append(allSamples, mimirpb.Sample{
+			TimestampMs: 1000,
+			Value:       float64(i),
+		})
+	}
+	_, err = ing.Push(ctx, mimirpb.ToWriteRequest(allLabels, allSamples, nil, nil, mimirpb.API))
+	require.NoError(t, err)
+
+	matcher := labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, "limit_test_metric")
+
+	tests := map[string]struct {
+		limit                 int64
+		expectedSeriesCount   int
+		expectedSeriesFrames  int
+		checkEOSHasLastSeries bool
+	}{
+		"limit below batch size stops early": {
+			limit:                 5,
+			expectedSeriesCount:   5,
+			expectedSeriesFrames:  1,
+			checkEOSHasLastSeries: true,
+		},
+		"limit equal to batch size sends EOS in the same frame": {
+			limit:                 queryStreamBatchSize,
+			expectedSeriesCount:   queryStreamBatchSize,
+			expectedSeriesFrames:  1,
+			checkEOSHasLastSeries: true,
+		},
+		"limit above total returns all series": {
+			limit:                totalSeries + 10,
+			expectedSeriesCount:  totalSeries,
+			expectedSeriesFrames: 2,
+		},
+		"zero limit returns all series": {
+			limit:                0,
+			expectedSeriesCount:  totalSeries,
+			expectedSeriesFrames: 2,
+		},
+		"negative limit returns all series": {
+			limit:                -1,
+			expectedSeriesCount:  totalSeries,
+			expectedSeriesFrames: 2,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			req, err := client.ToQueryRequest(0, 2000, nil, []*labels.Matcher{matcher})
+			require.NoError(t, err)
+			req.Limit = tc.limit
+
+			// sendStreamingQuerySeries/Chunks reuse their batch slice across Send calls,
+			// so clone the batch slices on Send to match gRPC serialization semantics.
+			s := cloningQueryStream{ctx: ctx}
+			require.NoError(t, ing.QueryStream(req, &s))
+
+			seriesFrames := 0
+			var lastSeriesFrame *client.QueryStreamResponse
+			for _, resp := range s.responses {
+				if len(resp.StreamingSeries) > 0 || resp.IsEndOfSeriesStream {
+					seriesFrames++
+					lastSeriesFrame = resp
+				}
+			}
+			assert.Equal(t, tc.expectedSeriesFrames, seriesFrames)
+			require.NotNil(t, lastSeriesFrame)
+			assert.True(t, lastSeriesFrame.IsEndOfSeriesStream)
+			if tc.checkEOSHasLastSeries {
+				assert.NotEmpty(t, lastSeriesFrame.StreamingSeries, "EOS frame should carry the final series batch rather than an extra empty frame")
+			}
+
+			matrix, err := client.StreamsToMatrixForTests(0, 2000, s.responses)
+			require.NoError(t, err)
+			require.Len(t, matrix, tc.expectedSeriesCount)
+
+			// Verify series are returned in sorted label order with intact chunks.
+			for i, ss := range matrix {
+				assert.Equal(t, model.LabelValue(fmt.Sprintf("%04d", i)), ss.Metric["id"])
+				require.Len(t, ss.Values, 1)
+				assert.Equal(t, model.SampleValue(i), ss.Values[0].Value)
+			}
+		})
+	}
+}
+
+type cloningQueryStream struct {
+	grpc.ServerStream
+	ctx       context.Context
+	responses []*client.QueryStreamResponse
+}
+
+func (s *cloningQueryStream) Context() context.Context {
+	return s.ctx
+}
+
+func (s *cloningQueryStream) Send(response *client.QueryStreamResponse) error {
+	cloned := *response
+	cloned.StreamingSeries = slices.Clone(response.StreamingSeries)
+	cloned.StreamingSeriesChunks = slices.Clone(response.StreamingSeriesChunks)
+	s.responses = append(s.responses, &cloned)
+	return nil
 }

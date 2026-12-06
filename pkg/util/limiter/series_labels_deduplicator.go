@@ -21,6 +21,13 @@ var (
 // SeriesLabelsDeduplicator is used to deduplicate series and track the unique series memory consumption.
 type SeriesLabelsDeduplicator interface {
 	Deduplicate(newLabels labels.Labels, tracker *MemoryConsumptionTracker) (labels.Labels, error)
+	// MarkReleased records that lbls has been consumed from the resulting SeriesSet.
+	// It returns false if Release has already been called, in which case the caller must not
+	// decrease the memory tracker again for lbls.
+	MarkReleased(lbls labels.Labels) bool
+	// Release decreases tracker for any tracked label bytes that were not already consumed via MarkReleased.
+	// Calling Release multiple times is a no-op.
+	Release(tracker *MemoryConsumptionTracker)
 }
 
 type SeriesDeduplicatorMetrics struct {
@@ -43,9 +50,11 @@ func NewSeriesDeduplicatorMetrics(reg prometheus.Registerer) *SeriesDeduplicator
 }
 
 type seriesDeduplicator struct {
-	uniqueSeriesMx sync.Mutex
-	uniqueSeries   map[uint64]labels.Labels
-	conflictSeries map[uint64][]labels.Labels
+	uniqueSeriesMx  sync.Mutex
+	uniqueSeries    map[uint64]labels.Labels
+	conflictSeries  map[uint64][]labels.Labels
+	unreleasedBytes uint64
+	closed          bool
 
 	// hashFunc as a function so that we can override in test.
 	hashFunc func(labels.Labels) uint64
@@ -63,9 +72,14 @@ func NewSeriesLabelsDeduplicator(metrics *SeriesDeduplicatorMetrics) SeriesLabel
 	}
 }
 
+// ContextWithSeriesLabelsDeduplicator adds the provided SeriesLabelsDeduplicator to the context.
+func ContextWithSeriesLabelsDeduplicator(ctx context.Context, sd SeriesLabelsDeduplicator) context.Context {
+	return context.WithValue(ctx, sdCtxKey, sd)
+}
+
 // ContextWithNewSeriesLabelsDeduplicator adds a new SeriesLabelsDeduplicator to the context.
 func ContextWithNewSeriesLabelsDeduplicator(ctx context.Context, metrics *SeriesDeduplicatorMetrics) context.Context {
-	return context.WithValue(ctx, sdCtxKey, NewSeriesLabelsDeduplicator(metrics))
+	return ContextWithSeriesLabelsDeduplicator(ctx, NewSeriesLabelsDeduplicator(metrics))
 }
 
 func SeriesLabelsDeduplicatorFromContext(ctx context.Context) (SeriesLabelsDeduplicator, error) {
@@ -120,9 +134,44 @@ func (sd *seriesDeduplicator) Deduplicate(newLabels labels.Labels, tracker *Memo
 }
 
 func (sd *seriesDeduplicator) trackNewLabels(newLabels labels.Labels, tracker *MemoryConsumptionTracker) (labels.Labels, error) {
+	if sd.closed {
+		return newLabels, nil
+	}
 	err := tracker.IncreaseMemoryConsumptionForLabels(newLabels)
 	if err != nil {
 		return labels.EmptyLabels(), err
 	}
+	sd.unreleasedBytes += newLabels.ByteSize()
 	return newLabels, nil
+}
+
+func (sd *seriesDeduplicator) MarkReleased(lbls labels.Labels) bool {
+	sd.uniqueSeriesMx.Lock()
+	defer sd.uniqueSeriesMx.Unlock()
+
+	if sd.closed {
+		return false
+	}
+
+	b := lbls.ByteSize()
+	if b <= sd.unreleasedBytes {
+		sd.unreleasedBytes -= b
+	} else {
+		sd.unreleasedBytes = 0
+	}
+	return true
+}
+
+func (sd *seriesDeduplicator) Release(tracker *MemoryConsumptionTracker) {
+	sd.uniqueSeriesMx.Lock()
+	defer sd.uniqueSeriesMx.Unlock()
+
+	if sd.closed {
+		return
+	}
+	sd.closed = true
+	if sd.unreleasedBytes > 0 {
+		tracker.DecreaseMemoryConsumption(sd.unreleasedBytes, Labels)
+		sd.unreleasedBytes = 0
+	}
 }

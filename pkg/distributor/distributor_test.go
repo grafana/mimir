@@ -1222,7 +1222,7 @@ func TestDistributor_PushQuery(t *testing.T) {
 			assert.Nil(t, err)
 
 			queryMetrics := stats.NewQueryMetrics(reg[0])
-			resp, err := ds[0].QueryStream(ctx, queryMetrics, 0, 10, tc.matchers...)
+			resp, err := ds[0].QueryStream(ctx, queryMetrics, 0, 10, nil, tc.matchers...)
 
 			if tc.expectedError == nil {
 				require.NoError(t, err)
@@ -2675,7 +2675,7 @@ func TestSlowQueries(t *testing.T) {
 			})
 
 			queryMetrics := stats.NewQueryMetrics(reg[0])
-			_, err := ds[0].QueryStream(ctx, queryMetrics, 0, 10, nameMatcher)
+			_, err := ds[0].QueryStream(ctx, queryMetrics, 0, 10, nil, nameMatcher)
 			assert.Equal(t, expectedErr, err)
 		})
 	}
@@ -7422,6 +7422,10 @@ func (i *mockIngester) QueryStream(ctx context.Context, req *client.QueryRequest
 	slices.SortFunc(series, func(a, b *mimirpb.PreallocTimeseries) int {
 		return labels.Compare(mimirpb.FromLabelAdaptersToLabels(a.Labels), mimirpb.FromLabelAdaptersToLabels(b.Labels))
 	})
+
+	if req.Limit > 0 && int64(len(series)) > req.Limit {
+		series = series[:req.Limit]
+	}
 
 	for seriesIndex, ts := range series {
 		c, err := chunk.NewForEncoding(chunk.PrometheusXorChunk)

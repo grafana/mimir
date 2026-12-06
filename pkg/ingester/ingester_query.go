@@ -8,6 +8,7 @@ package ingester
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -578,6 +579,9 @@ func (i *Ingester) QueryStream(req *client.QueryRequest, stream client.Ingester_
 	// Disable chunks trimming, so that we don't have to rewrite chunks which have samples outside
 	// the requested from/through range. PromQL engine can handle it.
 	selectHints = configSelectHintsWithDisabledTrimming(selectHints)
+	if req.Limit > 0 {
+		selectHints.Limit = int(min(req.Limit, math.MaxInt))
+	}
 
 	numSamples := 0
 	numSeries := 0
@@ -701,6 +705,12 @@ func (i *Ingester) sendStreamingQuerySeries(ctx context.Context, q storage.Chunk
 			Labels:     mimirpb.FromLabelsToLabelAdapters(lbls),
 			ChunkCount: int64(chunkCount),
 		})
+
+		// Stop before advancing ss.Next() again once the requested series limit is reached, and
+		// before flushing a full batch so the final batch carries IsEndOfSeriesStream in one send.
+		if hints != nil && hints.Limit > 0 && seriesCount >= hints.Limit {
+			break
+		}
 
 		if len(seriesInBatch) >= queryStreamBatchSize {
 			err := client.SendQueryStream(stream, &client.QueryStreamResponse{

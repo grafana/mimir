@@ -208,6 +208,55 @@ func TestSeriesDeduplicator_Deduplicate_MemoryTrackingWithDuplicates(t *testing.
 	require.Equal(t, afterSecondAdd, afterDuplicateB, "Memory should not increase for duplicate series")
 }
 
+func TestSeriesDeduplicator_MarkReleasedAndRelease(t *testing.T) {
+	seriesA := labels.FromStrings(model.MetricNameLabel, "metric_a", "label", "value_a")
+	seriesB := labels.FromStrings(model.MetricNameLabel, "metric_b", "label", "value_b")
+	seriesC := labels.FromStrings(model.MetricNameLabel, "metric_c", "label", "value_c")
+
+	t.Run("partial consumption releases remaining bytes on Release", func(t *testing.T) {
+		dedup := NewSeriesLabelsDeduplicator(NewSeriesDeduplicatorMetrics(prometheus.NewPedanticRegistry()))
+		tracker := NewMemoryConsumptionTracker(t.Context(), 1<<20, nil, "test")
+
+		for _, s := range []labels.Labels{seriesA, seriesB, seriesA, seriesC} {
+			_, err := dedup.Deduplicate(s, tracker)
+			require.NoError(t, err)
+		}
+		require.Equal(t, seriesA.ByteSize()+seriesB.ByteSize()+seriesC.ByteSize(), tracker.CurrentEstimatedMemoryConsumptionBytes())
+
+		// Simulate consuming only seriesA before stopping iteration early.
+		require.True(t, dedup.MarkReleased(seriesA))
+		tracker.DecreaseMemoryConsumptionForLabels(seriesA)
+		require.Equal(t, seriesB.ByteSize()+seriesC.ByteSize(), tracker.CurrentEstimatedMemoryConsumptionBytes())
+
+		// Release frees the unconsumed seriesB and seriesC bytes; a second call is a no-op.
+		dedup.Release(tracker)
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+		dedup.Release(tracker)
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+
+		// Late MarkReleased after Release must return false so callers do not double-decrease.
+		require.False(t, dedup.MarkReleased(seriesB))
+	})
+
+	t.Run("zero consumed releases all bytes and ignores subsequent Deduplicate", func(t *testing.T) {
+		dedup := NewSeriesLabelsDeduplicator(NewSeriesDeduplicatorMetrics(prometheus.NewPedanticRegistry()))
+		tracker := NewMemoryConsumptionTracker(t.Context(), 1<<20, nil, "test")
+
+		_, err := dedup.Deduplicate(seriesA, tracker)
+		require.NoError(t, err)
+		_, err = dedup.Deduplicate(seriesB, tracker)
+		require.NoError(t, err)
+
+		dedup.Release(tracker)
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+
+		// Deduplicating after Release must not charge the tracker again.
+		_, err = dedup.Deduplicate(seriesC, tracker)
+		require.NoError(t, err)
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+	})
+}
+
 func BenchmarkSeriesDeduplicator_Deduplicate_WithCallerDedup_NoDuplicates(b *testing.B) {
 	const (
 		metricName  = "test_metric"
