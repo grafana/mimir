@@ -8708,6 +8708,17 @@
         },
         {
           "kind": "field",
+          "name": "query_stats_memory_tracking_enabled",
+          "required": false,
+          "desc": "Include process-wide Go heap and runtime memory snapshots before and after each query in query stats logs and histograms. Requires -query-frontend.query-stats-enabled. These snapshots are not per-query allocations or peak memory usage.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "query-frontend.query-stats-memory-tracking-enabled",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
           "name": "active_series_write_timeout",
           "required": false,
           "desc": "Timeout for writing active series responses. 0 means the value from `-server.http-write-timeout` is used.",
