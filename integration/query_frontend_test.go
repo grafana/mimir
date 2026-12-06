@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -42,11 +43,46 @@ type queryFrontendTestConfig struct {
 	setup                       func(t *testing.T, s *e2e.Scenario) (configFile string, flags map[string]string)
 	withHistograms              bool
 	remoteExecutionEnabled      bool
+	memoryUtilizationLimit      uint64
 
 	// useMQEForSplittingAndCaching runs time-splitting, results caching and subquery spin-off inside the
 	// Mimir query engine (MQE) instead of in the query-frontend middleware. It requires remote execution
 	// and sharding inside MQE, both of which are enabled automatically when this is set.
 	useMQEForSplittingAndCaching bool
+}
+
+func TestQueryFrontendMemoryUtilizationLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit uint64
+	}{
+		{
+			name:  "accept requests when memory limiting is disabled",
+			limit: 0,
+		},
+		{
+			name:  "reject requests when heap usage exceeds the limit",
+			limit: 1,
+		},
+		{
+			name:  "accept requests when heap usage is below the limit",
+			limit: 1 << 40,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runQueryFrontendTest(t, queryFrontendTestConfig{
+				memoryUtilizationLimit:       tc.limit,
+				remoteExecutionEnabled:       true,
+				useMQEForSplittingAndCaching: true,
+				setup: func(t *testing.T, s *e2e.Scenario) (string, map[string]string) {
+					flags := mergeFlags(BlocksStorageFlags(), BlocksStorageS3Flags())
+					minio := e2edb.NewMinio(9000, flags["-blocks-storage.s3.bucket-name"])
+					require.NoError(t, s.StartAndWaitReady(minio))
+					return "", flags
+				},
+			})
+		})
+	}
 }
 
 func TestQueryFrontendWithBlocksStorageViaCommonFlags(t *testing.T) {
@@ -291,6 +327,7 @@ func runQueryFrontendTest(t *testing.T, cfg queryFrontendTestConfig) {
 	configFile, flags := cfg.setup(t, s)
 
 	flags = mergeFlags(flags, map[string]string{
+		"-query-frontend.memory-utilization-limit":                                 strconv.FormatUint(cfg.memoryUtilizationLimit, 10),
 		"-querier.max-partial-query-length":                                        "30d",
 		"-query-frontend.cache-results":                                            "true",
 		"-query-frontend.results-cache.backend":                                    "memcached",
@@ -331,7 +368,34 @@ func runQueryFrontendTest(t *testing.T, cfg queryFrontendTestConfig) {
 	require.NoError(t, s.StartAndWaitReady(querier, ingester, distributor))
 	require.NoError(t, s.WaitReady(queryFrontend))
 
-	// Check if we're discovering memcache or not.
+	if cfg.memoryUtilizationLimit == 1 {
+		client := &http.Client{Timeout: 10 * time.Second}
+		for _, endpoint := range []string{"query", "query_range", "read", "series", "labels", "label/job/values", "metadata", "cardinality/active_series"} {
+			method := http.MethodGet
+			if endpoint == "read" {
+				method = http.MethodPost
+			}
+			req, err := http.NewRequestWithContext(t.Context(), method, "http://"+queryFrontend.HTTPEndpoint()+"/prometheus/api/v1/"+endpoint, nil)
+			require.NoError(t, err)
+			req.Header.Set("X-Scope-OrgID", "synthetic-memory-test")
+			if endpoint == "read" {
+				// An empty protobuf request would fail activity tracking if it ran before admission.
+				req.Header.Set("Content-Type", "application/x-protobuf")
+			}
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, resp.Body.Close())
+			require.NoError(t, err)
+			require.Equal(t, http.StatusTooManyRequests, resp.StatusCode, "%s: %s", endpoint, body)
+			require.Contains(t, string(body), "err-mimir-query-frontend-memory-utilization-limited")
+		}
+		require.NoError(t, queryFrontend.WaitSumMetrics(e2e.Equals(8), "cortex_query_frontend_memory_rejected_requests_total"))
+		require.NoError(t, queryFrontend.WaitSumMetrics(e2e.Greater(0), "cortex_query_frontend_utilization_limiter_current_memory_usage_bytes"))
+		require.NoError(t, s.WaitReady(queryFrontend))
+		return
+	}
+
 	require.NoError(t, queryFrontend.WaitSumMetrics(e2e.Equals(1), "thanos_cache_dns_provider_results"))
 	require.NoError(t, queryFrontend.WaitSumMetrics(e2e.Greater(0), "thanos_cache_dns_lookups_total"))
 

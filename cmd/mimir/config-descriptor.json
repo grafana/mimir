@@ -10047,6 +10047,17 @@
           "fieldFlag": "query-frontend.max-inflight-metrics-enabled",
           "fieldType": "boolean",
           "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
+          "name": "memory_utilization_limit",
+          "required": false,
+          "desc": "Go heap memory threshold, in bytes, at which the query-frontend rejects new query API requests with HTTP 429. Memory is sampled once per second across the whole process. Leave headroom for in-flight requests and memory outside the Go heap. This does not limit the memory of requests already admitted. 0 disables this limit.",
+          "fieldValue": null,
+          "fieldDefaultValue": 0,
+          "fieldFlag": "query-frontend.memory-utilization-limit",
+          "fieldType": "int",
+          "fieldCategory": "experimental"
         }
       ],
       "fieldValue": null,

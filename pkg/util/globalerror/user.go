@@ -39,6 +39,7 @@ const (
 	MaxChunkBytesPerQuery                 ID = "max-chunks-bytes-per-query"
 	MaxEstimatedChunksPerQuery            ID = "max-estimated-chunks-per-query"
 	MaxEstimatedMemoryConsumptionPerQuery ID = "max-estimated-memory-consumption-per-query"
+	QueryFrontendMemoryUtilizationLimited ID = "query-frontend-memory-utilization-limited"
 
 	DistributorMaxIngestionRate             ID = "distributor-max-ingestion-rate"
 	DistributorMaxInflightPushRequests      ID = "distributor-max-inflight-push-requests"

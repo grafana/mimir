@@ -4,18 +4,63 @@ package limiter
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/grafana/dskit/services"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestUtilizationBasedLimiter_MemoryOnlyStartup(t *testing.T) {
+	lim := NewUtilizationBasedLimiter(0, 1, false, log.NewNopLogger(), prometheus.NewPedanticRegistry())
+	require.NoError(t, services.StartAndAwaitRunning(t.Context(), lim))
+	t.Cleanup(func() {
+		require.NoError(t, services.StopAndAwaitTerminated(context.Background(), lim))
+	})
+
+	require.Equal(t, "memory", lim.LimitingReason(), "the first sample must be taken before the service becomes ready")
+}
+
+func TestCombinedScanner(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cpuEnabled bool
+	}{
+		{
+			name: "CPU scanning disabled",
+		},
+		{
+			name:       "CPU scanning enabled",
+			cpuEnabled: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.cpuEnabled && runtime.GOOS != "linux" {
+				t.Skip("CPU scanning requires Linux procfs")
+			}
+
+			scanner, err := newCombinedScanner(tc.cpuEnabled)
+			require.NoError(t, err)
+			require.Equal(t, tc.cpuEnabled, scanner.proc != nil)
+
+			cpuTime, heapSize, err := scanner.Scan()
+			require.NoError(t, err)
+			require.Positive(t, heapSize)
+			if !tc.cpuEnabled {
+				require.Zero(t, cpuTime)
+			}
+		})
+	}
+}
 
 func TestUtilizationBasedLimiter(t *testing.T) {
 	const gigabyte = 1024 * 1024 * 1024
@@ -437,7 +482,7 @@ func BenchmarkUtilizationBasedLimiter(b *testing.B) {
 
 	setup := func(cpuLimit float64, memoryLimit uint64) *UtilizationBasedLimiter {
 		lim := NewUtilizationBasedLimiter(cpuLimit, memoryLimit, false, log.NewNopLogger(), prometheus.NewPedanticRegistry())
-		s, err := newCombinedScanner()
+		s, err := newCombinedScanner(cpuLimit > 0)
 		require.NoError(b, err)
 		lim.utilizationScanner = s
 		require.Empty(b, lim.LimitingReason(), "Limiting should initially be disabled")
@@ -467,7 +512,7 @@ func BenchmarkUtilizationBasedLimiter(b *testing.B) {
 }
 
 func BenchmarkCombinedScanner(b *testing.B) {
-	s, err := newCombinedScanner()
+	s, err := newCombinedScanner(true)
 	require.NoError(b, err)
 
 	b.ResetTimer()
