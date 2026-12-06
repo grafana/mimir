@@ -235,6 +235,23 @@ func TestTrackerStore_LoadSnapshot_Invalid(t *testing.T) {
 		})
 	}
 }
+func TestTrackerStore_LoadSnapshot_RejectsSeriesTimestampsBeyondTwoHours(t *testing.T) {
+	for ts := range 256 {
+		data := encodeSnapshot(snapshotEncodingVersion, defaultSnapshotTestNumShards, 0, snapshotTestNow, map[string]map[uint64]clock.Minutes{
+			snapshotTestUser: {0: clock.Minutes(ts)},
+		})
+		store := newSnapshotTestStore(t, defaultSnapshotTestNumShards, log.NewNopLogger())
+
+		err := store.loadSnapshot(data, snapshotTestNow)
+		if ts < 120 {
+			require.NoError(t, err, "timestamp %d", ts)
+			continue
+		}
+		require.EqualError(t, err, fmt.Sprintf("invalid snapshot format, series timestamp %dm out of bounds", ts))
+		require.Empty(t, store.seriesCountsForTests())
+	}
+}
+
 func TestTrackerStore_LoadSnapshot_RoundTripForEveryShardCount(t *testing.T) {
 	for _, numShards := range []int{1, 2, defaultSnapshotTestNumShards, 32, tenantshard.MaxNumShards} {
 		t.Run(fmt.Sprintf("numShards=%d", numShards), func(t *testing.T) {

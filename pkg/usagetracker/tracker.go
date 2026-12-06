@@ -57,6 +57,10 @@ const (
 
 	snapshotCleanupIdleTimeoutFactor = 10
 
+	// A cleanup computes its watermark when it starts, and clock.Minutes only order values less than an hour apart, so it
+	// can remove series tracked more than an hour minus the idle timeout after it starts. This leaves at least a minute.
+	maxIdleTimeout = 59 * time.Minute
+
 	defaultReceivedSeriesEstimationHLLPrecision = 8
 )
 
@@ -143,7 +147,7 @@ func (c *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 	c.SnapshotsStorage.RegisterFlagsWithPrefixAndDefaultDirectory("usage-tracker.snapshots-storage.", "usagetrackersnapshots", f)
 	c.SnapshotsLoadBackoff.RegisterFlagsWithPrefix("usage-tracker.snapshots-load-backoff", f)
 
-	f.DurationVar(&c.IdleTimeout, "usage-tracker.idle-timeout", 20*time.Minute, "The time after which series are considered idle and not active anymore. Must be greater than 0 and less than 1 hour.")
+	f.DurationVar(&c.IdleTimeout, "usage-tracker.idle-timeout", 20*time.Minute, "The time after which series are considered idle and not active anymore. Must be greater than 0 and at most 59 minutes.")
 	f.IntVar(&c.CreatedSeriesEventsMaxPending, "usage-tracker.created-series-events-max-pending", 10_000, "Maximum number of pending created series events waiting to be published.")
 	f.IntVar(&c.CreatedSeriesEventsMaxBatchSizeBytes, "usage-tracker.created-series-events-max-batch-size-bytes", 1<<20, "Maximum size of a batch of created series events to be published.")
 	f.DurationVar(&c.CreatedSeriesEventsBatchTTL, "usage-tracker.created-series-events-batch-ttl", 250*time.Millisecond, "Time after which a batch of created series events is published even if it's not full.")
@@ -228,8 +232,8 @@ func (c *Config) ValidateForUsageTracker() error {
 		return err
 	}
 
-	if c.IdleTimeout <= 0 || c.IdleTimeout > time.Hour {
-		return fmt.Errorf("invalid usage-tracker idle timeout %q, should be greater than 0 and less than 1 hour", c.IdleTimeout)
+	if c.IdleTimeout <= 0 || c.IdleTimeout > maxIdleTimeout {
+		return fmt.Errorf("invalid usage-tracker idle timeout %q, should be greater than 0 and at most %s", c.IdleTimeout, maxIdleTimeout)
 	}
 
 	if c.SnapshotIntervalJitter < 0 || c.SnapshotIntervalJitter > 1 {

@@ -40,7 +40,7 @@ const (
 
 // Map stores the last time each series of one tenant shard was seen.
 // Implementations are not safe for concurrent use: callers hold the Map's lock around every call,
-// except Iterate, which takes the lock itself.
+// except Iterate and Stats, which take the lock themselves.
 type Map interface {
 	sync.Locker
 
@@ -68,7 +68,7 @@ type Map interface {
 	// Iterate runs may or may not be yielded.
 	Iterate(yield func(key uint64, value clock.Minutes))
 
-	// Stats returns a snapshot of the map's internal counters.
+	// Stats returns a snapshot of the map's internal counters. The caller must NOT hold the lock: Stats takes it.
 	Stats() Stats
 }
 
@@ -77,7 +77,7 @@ type Map interface {
 type Stats struct {
 	// Resident is the number of elements held in the map.
 	Resident uint32 `json:"resident"`
-	// Spilled is the number of groups that spilled to the next one(s).
+	// Spilled is the number of groups that may have spilled to the next one.
 	Spilled uint32 `json:"spilled"`
 	// Limit is the resident count that triggers a rehash when reached.
 	Limit uint32 `json:"limit"`
