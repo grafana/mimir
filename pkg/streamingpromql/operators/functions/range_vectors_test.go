@@ -6,12 +6,113 @@
 package functions
 
 import (
+	"fmt"
+	"math"
 	"testing"
 
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/stretchr/testify/require"
+
+	"github.com/grafana/mimir/pkg/streamingpromql/types"
+	"github.com/grafana/mimir/pkg/util/limiter"
 )
+
+func Test_resetsChanges_Floats(t *testing.T) {
+	testCases := map[string]struct {
+		values          []float64
+		expectedResets  float64
+		expectedChanges float64
+	}{
+		"single point": {
+			values: []float64{5},
+		},
+		"all same": {
+			values: []float64{3, 3, 3, 3},
+		},
+		"increasing": {
+			values:          []float64{1, 2, 3, 4},
+			expectedChanges: 3,
+		},
+		"some resets": {
+			values:          []float64{1, 2, 0, 3, 3, 1},
+			expectedResets:  2,
+			expectedChanges: 4,
+		},
+		"NaN values": {
+			// A change to or from NaN is a change, but two NaNs in a row are not. Comparisons with NaN are never a reset.
+			values:          []float64{1, math.NaN(), math.NaN(), 2, 1},
+			expectedResets:  1,
+			expectedChanges: 3,
+		},
+		"infinite values": {
+			values:          []float64{math.Inf(1), math.Inf(1), 1, math.Inf(-1), math.Inf(-1)},
+			expectedResets:  2,
+			expectedChanges: 2,
+		},
+	}
+
+	for name, testCase := range testCases {
+		// headLen is the number of points before the points wrap around the end of the underlying slice. If it is
+		// the number of points, the points do not wrap.
+		for headLen := 1; headLen <= len(testCase.values); headLen++ {
+			t.Run(fmt.Sprintf("%s, head length %d", name, headLen), func(t *testing.T) {
+				tracker := limiter.NewUnlimitedMemoryConsumptionTracker(t.Context())
+				floats := types.NewFPointRingBuffer(tracker)
+				histograms := types.NewHPointRingBuffer(tracker)
+				timestamp := func(i int) int64 { return int64(100 + i) }
+
+				// Fill a buffer of capacity 8 so that the first headLen points are in the last positions of the
+				// underlying slice. Then the next points are stored at the start of the underlying slice.
+				const capacity = 8
+				fillerCount := capacity - headLen
+				for i := range fillerCount {
+					require.NoError(t, floats.Append(promql.FPoint{T: int64(i), F: 0}))
+				}
+				for i, v := range testCase.values[:headLen] {
+					require.NoError(t, floats.Append(promql.FPoint{T: timestamp(i), F: v}))
+				}
+				// Discard the fillers before the buffer is full, so that the buffer does not expand.
+				floats.DiscardPointsAtOrBefore(int64(fillerCount - 1))
+				for i, v := range testCase.values[headLen:] {
+					require.NoError(t, floats.Append(promql.FPoint{T: timestamp(headLen + i), F: v}))
+				}
+
+				step := &types.RangeVectorStepData{
+					Floats:     floats.ViewUntilSearchingForwards(timestamp(len(testCase.values)), nil),
+					Histograms: histograms.EmptyView(),
+					StepT:      timestamp(len(testCase.values)),
+					RangeStart: timestamp(-1),
+					RangeEnd:   timestamp(len(testCase.values)),
+				}
+
+				head, tail := step.Floats.UnsafePoints()
+				require.Len(t, head, headLen)
+				require.Len(t, tail, len(testCase.values)-headLen)
+
+				for _, isReset := range []bool{true, false} {
+					expected := testCase.expectedChanges
+					if isReset {
+						expected = testCase.expectedResets
+					}
+
+					// Without the anchored modifier, a window with only floats uses a separate loop for floats.
+					// No point is at or before the range start, so the anchored modifier does not change the
+					// result, but it makes the function use the loop for floats and histograms. So this
+					// checks that both loops give the same result.
+					for _, anchored := range []bool{false, true} {
+						step.Anchored = anchored
+						actual, ok, h, err := resetsChanges(isReset)(step, nil, types.QueryTimeRange{}, nil, tracker)
+						require.NoError(t, err)
+						require.True(t, ok)
+						require.Nil(t, h)
+						require.Equal(t, expected, actual, "isReset=%v, anchored=%v", isReset, anchored)
+					}
+				}
+			})
+		}
+	}
+}
 
 func Test_runDoubleExponentialSmoothing(t *testing.T) {
 	type args struct {

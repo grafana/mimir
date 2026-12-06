@@ -204,6 +204,12 @@ func TestCases(metricSizes []int) []BenchCase {
 			Expr: "changes(a_X[1d])",
 		},
 		{
+			Expr: "changes(nh_X[5m])",
+		},
+		{
+			Expr: "resets(a_X[1h])",
+		},
+		{
 			Expr: "rate(a_X[1d])",
 		},
 		// Test a long range histogram. 1d slows tests down too much, so use 1h.
