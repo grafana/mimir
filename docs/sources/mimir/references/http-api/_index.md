@@ -852,13 +852,17 @@ Returns the values of a single label, named by the mandatory `label` parameter, 
 GET,POST <prometheus-http-prefix>/api/v1/search/metadata
 ```
 
-Returns the metric names whose name and metadata help text, searched together, match the request's `search` expression, together with the metric's `type`, `help`, and `unit` metadata. Each term can match in the name or in the help text. For example, `ingester AND ratio` matches a metric that has `ingester` only in its name and `ratio` only in its help text. A negated term excludes a metric when it matches in the name or in any help text of the metric.
+Returns the metric family names whose name and metadata help text, searched together, match the request's `search` expression, together with the family's `type`, `help`, and `unit` metadata. Each term can match in the name or in the help text.
+A metric family name can differ from the series names: for a classic histogram family `x`, the result is `x`, and the series are `x_bucket`, `x_sum`, and `x_count`. For example, `ingester AND ratio` matches a metric that has `ingester` only in its name and `ratio` only in its help text. A negated term excludes a metric when it matches in the name or in any help text of the metric.
 
 Metadata is served only by ingesters, as described in [search metric names](#search-metric-names), so this endpoint searches only the metadata that ingesters hold. The `type`, `help`, and `unit` in each result come from the same record choice as in [search metric names](#search-metric-names), so the returned `help` can differ from the help text that matched.
 
+If Mimir can't fetch the metadata of the results, the request fails. A failure before the first batch returns an HTTP 500. A failure after the first batch ends the response with an error trailer.
+An ingester can remove the metadata of a result after the search. Then the result has no `type`, `help`, or `unit`, and the response trailer includes a warning.
+
 This endpoint accepts the following parameters, supplied either as URL query parameters (`GET`) or as a URL-encoded form body (`POST`):
 
-- **search** - _mandatory_ - a [search expression](#search-expressions) to match the metric name and help text against. A request without `search`, or with an empty value, returns an HTTP 400. A value with only spaces isn't empty, so Mimir returns an error for it. If the request repeats `search`, Mimir uses only the first value.
+- **search** - _mandatory_ - a [search expression](#search-expressions) to match the metric name and help text against. Each term matches as a substring only, so `fuzz_alg` and `fuzz_threshold` don't apply. A request without `search`, or with an empty value, returns an HTTP 400. A value with only spaces isn't empty, so Mimir returns an error for it. If the request repeats `search`, Mimir uses only the first value.
 - **algorithm** - _optional_ - the matching algorithm. The only value is `substring`, which is the default. Any other value returns an HTTP 400.
 - **case_sensitive** - _optional_ - whether term matching is case-sensitive. Defaults to `true`.
 - **sort_by** - _optional_ - the result ordering. The only value is `alpha`, which is the default and sorts alphabetically. Any other value, including `score`, returns an HTTP 400.
@@ -872,7 +876,9 @@ If the request fails with HTTP 400, the error message names the unknown paramete
 These requests return an HTTP 400:
 
 - A request without a `search` expression, or with an empty one.
-- A request with a term that contains a newline.
+- A request with a `search` expression that isn't valid, or with a term that contains a newline.
+- A request with an `algorithm` other than `substring`, or a `sort_by` other than `alpha`.
+- A request with a `case_sensitive`, `sort_dir`, `limit`, or `batch_size` value that isn't valid.
 - A request for more than one tenant.
 
 If an ingester runs a version that doesn't support this endpoint, the request fails.

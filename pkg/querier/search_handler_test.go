@@ -2369,7 +2369,21 @@ func TestSearchMetadataHandler_BadRequest(t *testing.T) {
 		SearchMetadataHandler(&mockDistributor{}, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, r)
 
 		require.Equal(t, http.StatusBadRequest, w.Code)
-		assert.Contains(t, w.Body.String(), `"errorType":"bad_data"`)
+		var got searchErrorEnvelope
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+		assert.Equal(t, searchErrorEnvelope{Status: "error", ErrorType: "bad_data", Error: "metadata search does not support more than one tenant: multiple org IDs present"}, got)
+	})
+
+	t.Run("several tenants and unknown parameters", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/search/metadata?search=a&fuz_alg=x", nil)
+		r = r.WithContext(user.InjectOrgID(r.Context(), "a|b"))
+		w := httptest.NewRecorder()
+		SearchMetadataHandler(&mockDistributor{}, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, r)
+
+		require.Equal(t, http.StatusBadRequest, w.Code)
+		var got searchErrorEnvelope
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+		assert.Equal(t, searchErrorEnvelope{Status: "error", ErrorType: "bad_data", Error: `metadata search does not support more than one tenant: multiple org IDs present; ignored unknown parameters: "fuz_alg"`}, got)
 	})
 }
 
@@ -2401,7 +2415,10 @@ func TestSearchMetadataHandler_TenantLimitClampsLimit(t *testing.T) {
 				gotHints = hints
 				return storage.NewSearchResultSetFromSlice(results[:hints.Limit], nil)
 			}}
-			dist.On("MetricsMetadata", mock.Anything, mock.Anything).Return([]scrape.MetricMetadata(nil), nil)
+			dist.On("MetricsMetadata", mock.Anything, mock.Anything).Return([]scrape.MetricMetadata{
+				{MetricFamily: "a_total", Type: model.MetricTypeCounter},
+				{MetricFamily: "b_total", Type: model.MetricTypeCounter},
+			}, nil)
 			w := httptest.NewRecorder()
 			SearchMetadataHandler(dist, enabledSearchConfig(), limits, log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?"+tc.query))
 
@@ -2455,6 +2472,15 @@ func TestSearchMetadataHandler(t *testing.T) {
 			wantHasMore:    true,
 			wantMDRequests: 1,
 		},
+		"explicit alpha order, descending": {
+			query:             "search=requests&sort_by=alpha&sort_dir=dsc",
+			results:           []string{"requests_total", "memory_bytes"},
+			wantExpression:    "requests",
+			wantCaseSensitive: true,
+			wantHints:         &storage.SearchHints{OrderBy: storage.OrderByValueDesc, Limit: searchDefaultLimit + 1},
+			wantNames:         []string{"requests_total", "memory_bytes"},
+			wantMDRequests:    1,
+		},
 		"no results": {
 			query:             "search=requests",
 			wantExpression:    "requests",
@@ -2480,8 +2506,12 @@ func TestSearchMetadataHandler(t *testing.T) {
 					"memory_bytes": {{MetricFamily: "memory_bytes", Type: gauge.Type, Help: gauge.Help}},
 				},
 			}
+			// A default time range would add a warning to the other search endpoints.
+			limits := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
+				defaults.MetadataDefaultTimeRange = model.Duration(time.Hour)
+			})
 			w := httptest.NewRecorder()
-			SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?"+tc.query))
+			SearchMetadataHandler(dist, enabledSearchConfig(), limits, log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?"+tc.query))
 
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			assert.Equal(t, searchAPIContentType, w.Header().Get("Content-Type"))
@@ -2521,18 +2551,111 @@ func TestSearchMetadataHandler(t *testing.T) {
 }
 
 func TestSearchMetadataHandler_MetadataFetchFails(t *testing.T) {
-	dist := &mockDistributor{searchMetricsMetadataFn: func(context.Context, *streaminglabelvalues.Params, *storage.SearchHints) storage.SearchResultSet {
-		return storage.NewSearchResultSetFromSlice([]storage.SearchResult{sr("requests_total", 1)}, nil)
-	}}
-	dist.On("MetricsMetadata", mock.Anything, mock.Anything).Return([]scrape.MetricMetadata(nil), errors.New("ingesters unavailable"))
-	w := httptest.NewRecorder()
-	SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?search=requests"))
+	t.Run("before the first batch", func(t *testing.T) {
+		dist := &mockDistributor{searchMetricsMetadataFn: func(context.Context, *streaminglabelvalues.Params, *storage.SearchHints) storage.SearchResultSet {
+			return storage.NewSearchResultSetFromSlice([]storage.SearchResult{sr("requests_total", 1)}, nil)
+		}}
+		dist.On("MetricsMetadata", mock.Anything, mock.Anything).Return([]scrape.MetricMetadata(nil), errors.New("ingesters unavailable"))
+		w := httptest.NewRecorder()
+		SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?search=requests"))
 
-	require.Equal(t, http.StatusOK, w.Code)
+		require.Equal(t, http.StatusInternalServerError, w.Code)
+		var got searchErrorEnvelope
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+		assert.Equal(t, searchErrorEnvelope{Status: "error", ErrorType: "internal", Error: "failed to fetch metric metadata: ingesters unavailable"}, got)
+	})
+
+	t.Run("after the first batch", func(t *testing.T) {
+		// More results than the fetch batch floor, so the second fetch runs after the first batch is written.
+		results := make([]storage.SearchResult, 0, searchDefaultBatchSize+1)
+		for i := range searchDefaultBatchSize + 1 {
+			results = append(results, sr(fmt.Sprintf("m%03d", i), 1))
+		}
+		dist := &mockDistributor{searchMetricsMetadataFn: func(context.Context, *streaminglabelvalues.Params, *storage.SearchHints) storage.SearchResultSet {
+			return storage.NewSearchResultSetFromSlice(results, nil)
+		}}
+		dist.On("MetricsMetadata", mock.Anything, mock.Anything).Return([]scrape.MetricMetadata(nil), nil).Once()
+		dist.On("MetricsMetadata", mock.Anything, mock.Anything).Return([]scrape.MetricMetadata(nil), errors.New("ingesters unavailable")).Once()
+		w := httptest.NewRecorder()
+		SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?search=m&limit=0"))
+
+		require.Equal(t, http.StatusOK, w.Code)
+		lines := drainNDJSON(t, w.Body.String())
+		require.Len(t, lines, 2)
+		assert.Len(t, lines[0]["results"], searchDefaultBatchSize)
+		assert.Equal(t, map[string]any{"status": "error", "errorType": "internal", "error": "failed to fetch metric metadata: ingesters unavailable"}, lines[1])
+		dist.AssertNumberOfCalls(t, "MetricsMetadata", 2)
+	})
+}
+
+func TestSearchMetadataHandler_ResultWithoutRecordWarns(t *testing.T) {
+	dist := &ingesterMetadataDistributor{
+		mockDistributor: &mockDistributor{searchMetricsMetadataFn: func(context.Context, *streaminglabelvalues.Params, *storage.SearchHints) storage.SearchResultSet {
+			return storage.NewSearchResultSetFromSlice([]storage.SearchResult{sr("memory_bytes", 1), sr("requests_total", 1)}, nil)
+		}},
+		stored: map[string][]scrape.MetricMetadata{
+			"memory_bytes": {{MetricFamily: "memory_bytes", Type: model.MetricTypeGauge, Help: "Memory in use."}},
+		},
+	}
+	w := httptest.NewRecorder()
+	SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?search=m"))
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	lines := drainNDJSON(t, w.Body.String())
 	require.Len(t, lines, 2)
-	assert.Equal(t, []any{map[string]any{"name": "requests_total"}}, lines[0]["results"])
-	assert.Equal(t, []any{errSearchMetadataFetchFailed.Error()}, lines[1]["warnings"])
+	assert.Equal(t, []any{
+		map[string]any{"name": "memory_bytes", "type": "gauge", "help": "Memory in use."},
+		map[string]any{"name": "requests_total"},
+	}, lines[0]["results"])
+	assert.Equal(t, "success", lines[1]["status"])
+	assert.Equal(t, []any{errSearchMetadataMissing.Error()}, lines[1]["warnings"])
+}
+
+func TestSearchMetadataHandler_FetchBatchSize(t *testing.T) {
+	newDistributor := func(n int) *ingesterMetadataDistributor {
+		results := make([]storage.SearchResult, 0, n)
+		stored := make(map[string][]scrape.MetricMetadata, n)
+		for i := range n {
+			name := fmt.Sprintf("m%03d", i)
+			results = append(results, sr(name, 1))
+			stored[name] = []scrape.MetricMetadata{{MetricFamily: name, Type: model.MetricTypeGauge}}
+		}
+		return &ingesterMetadataDistributor{
+			mockDistributor: &mockDistributor{searchMetricsMetadataFn: func(context.Context, *streaminglabelvalues.Params, *storage.SearchHints) storage.SearchResultSet {
+				return storage.NewSearchResultSetFromSlice(results, nil)
+			}},
+			stored: stored,
+		}
+	}
+
+	t.Run("a batch_size below the floor still fetches the metadata of all results in one request", func(t *testing.T) {
+		dist := newDistributor(3)
+		w := httptest.NewRecorder()
+		SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?search=m&batch_size=1"))
+
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		lines := drainNDJSON(t, w.Body.String())
+		require.Len(t, lines, 4, "three batches of one result and the trailer")
+		for _, line := range lines[:3] {
+			assert.Len(t, line["results"], 1)
+		}
+		require.Len(t, dist.requests, 1)
+		assert.Equal(t, []string{"m000", "m001", "m002"}, dist.requests[0].MetricNames)
+	})
+
+	t.Run("the default limit does not fetch the metadata of the result past the limit", func(t *testing.T) {
+		dist := newDistributor(searchDefaultLimit + 1)
+		w := httptest.NewRecorder()
+		SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?search=m"))
+
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		lines := drainNDJSON(t, w.Body.String())
+		trailer := lines[len(lines)-1]
+		assert.Equal(t, true, trailer["has_more"])
+		assert.Equal(t, float64(searchDefaultLimit), trailer["returned"])
+		require.Len(t, dist.requests, 1)
+		assert.Len(t, dist.requests[0].MetricNames, searchDefaultLimit)
+	})
 }
 
 func TestSearchMetadataHandler_SearchFails(t *testing.T) {

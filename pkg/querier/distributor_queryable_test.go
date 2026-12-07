@@ -826,7 +826,7 @@ type mockDistributor struct {
 	memoryConsumptionTracker *limiter.MemoryConsumptionTracker
 
 	// Function-pointer hooks for the streaming search RPCs. These are used by
-	// tests that need to observe the arguments the distributorQuerier forwards
+	// tests that need to observe the arguments that the distributorQuerier or SearchMetadataHandler forwards
 	// (e.g. assert minT was clamped). If nil, the corresponding method returns
 	// storage.EmptySearchResultSet.
 	searchLabelNamesFn      func(ctx context.Context, from, to model.Time, params *streaminglabelvalues.Params, hints *storage.SearchHints, matchers []*labels.Matcher) storage.SearchResultSet

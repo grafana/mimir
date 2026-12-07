@@ -12,12 +12,12 @@ clients perform substring / fuzzy filtering over label names and label
 values without materialising the full result set. Only Mimir provides
 `/api/v1/search/metadata`:
 
-| HTTP method  | Path                          | Returns                                                                  |
-| ------------ | ----------------------------- | ------------------------------------------------------------------------ |
-| `GET`/`POST` | `/api/v1/search/metric_names` | Filtered, ordered list of metric names                                   |
-| `GET`/`POST` | `/api/v1/search/label_names`  | Filtered, ordered list of label names                                    |
-| `GET`/`POST` | `/api/v1/search/label_values` | Filtered, ordered list of label values                                   |
-| `GET`/`POST` | `/api/v1/search/metadata`     | Metric names whose name and help text match, with their `Type/Help/Unit` |
+| HTTP method  | Path                          | Returns                                                                         |
+| ------------ | ----------------------------- | ------------------------------------------------------------------------------- |
+| `GET`/`POST` | `/api/v1/search/metric_names` | Filtered, ordered list of metric names                                          |
+| `GET`/`POST` | `/api/v1/search/label_names`  | Filtered, ordered list of label names                                           |
+| `GET`/`POST` | `/api/v1/search/label_values` | Filtered, ordered list of label values                                          |
+| `GET`/`POST` | `/api/v1/search/metadata`     | Metric family names whose name and help text match, with their `Type/Help/Unit` |
 
 Responses are batched with **NDJSON** (`application/x-ndjson`): one JSON object per line, flushed
 incrementally, terminated by a status trailer.
@@ -70,6 +70,9 @@ incrementally, terminated by a status trailer.
   │                          │                │ (header batch first)            │
   └──────────────────────────┘                └─────────────────────────────────┘
 ```
+
+The `/api/v1/search/metadata` handler does not open a Querier, and skips tenant federation and the store-gateways. It calls
+`Distributor.SearchMetricsMetadata`, which streams from the ingesters, and then fetches the metadata of each batch.
 
 ### Code locations
 
@@ -165,7 +168,8 @@ per-metric `Type/Help/Unit` metadata to be inlined on each result. It is honoure
 only by the metric-names endpoint, so the param is ignored (no metadata fetch) on
 `/api/v1/search/label_names` and `/api/v1/search/label_values`, including
 `label_values?label=__name__`. `/api/v1/search/metadata` does not parse the param:
-it always returns `Type/Help/Unit`, through the same enrichment.
+it uses the same enrichment for every request. On that endpoint, a failed fetch fails the request, and a
+result without a metadata record adds a trailer warning.
 
 Enrichment is applied in the querier's metric-names HTTP handler, not in
 the ingesters. Metric metadata is sharded by metric name independently of series

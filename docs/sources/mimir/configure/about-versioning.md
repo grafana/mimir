@@ -250,7 +250,7 @@ The following features are currently experimental:
   - Streaming label/value search HTTP endpoints `/api/v1/search/{metric_names,label_names,label_values}` returning NDJSON, mirroring the [Prometheus search API](https://github.com/prometheus/prometheus/pull/18573) (`-querier.experimental-search-api-enabled`).
     - The `search_expr` parameter, and the `substring` and `substring_left` values of the `fuzz_alg` parameter.
     - The `/api/v1/search/metadata` endpoint, which only Mimir provides.
-  - Default time range for series, label names, label values and search requests that do not specify both start and end (`-querier.metadata-default-time-range`)
+  - Default time range for series, label names, label values and search requests, except `/api/v1/search/metadata`, that do not specify both start and end (`-querier.metadata-default-time-range`)
   - Max concurrency for tenant federated queries (`-tenant-federation.max-concurrent`)
   - [Mimir query engine](https://grafana.com/docs/mimir/<MIMIR_VERSION>/references/architecture/mimir-query-engine) (`-querier.query-engine` and `-querier.enable-query-engine-fallback`, and all flags beginning with `-querier.mimir-query-engine`)
   - Maximum estimated memory consumption per query limit (`-querier.max-estimated-memory-consumption-per-query`)

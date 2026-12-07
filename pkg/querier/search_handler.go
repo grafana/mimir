@@ -20,6 +20,7 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/tenant"
+	"github.com/grafana/dskit/user"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
@@ -54,7 +55,8 @@ const (
 	maxSearchTermsPerRequest = 32
 )
 
-// searchRequestParams lists every parameter parseSearchRequest reads. The handlers ignore any other parameter, and
+// searchRequestParams lists every parameter parseSearchRequest reads, as searchMetadataRequestParams does for
+// parseSearchMetadataRequest. The handlers ignore any other parameter, and
 // name it in a trailer warning or in the HTTP 400 error. LLM agents that call the search API can send a misspelled
 // or invented parameter, such as search_expression. Without the warning, the agent gets results that ignore that
 // parameter, and has no signal to correct the request. The handlers do not reject an unknown parameter, because the
@@ -207,7 +209,8 @@ type searchErrorEnvelope struct {
 }
 
 // searchRequest holds the parsed, validated query parameters for one search
-// RPC. Use parseSearchRequest to construct one from an *http.Request.
+// RPC. Use parseSearchRequest or parseSearchMetadataRequest to construct one
+// from an *http.Request.
 type searchRequest struct {
 	params *streaminglabelvalues.Params
 	// matchers is one selector per match[] URL entry. Multiple entries are
@@ -837,6 +840,12 @@ func SearchMetadataHandler(distributor Distributor, querierCfg Config, limits *v
 		// Tenant federation would need a merge that keeps the metadata of each tenant apart.
 		tenantID, err := tenant.TenantID(ctx)
 		if err != nil {
+			if errors.Is(err, user.ErrTooManyOrgIDs) {
+				err = fmt.Errorf("metadata search does not support more than one tenant: %w", err)
+			}
+			if req.unknownParamsWarning != nil {
+				err = fmt.Errorf("%w; %w", err, req.unknownParamsWarning)
+			}
 			writeSearchBadRequest(w, err)
 			return
 		}
@@ -851,7 +860,10 @@ func SearchMetadataHandler(distributor Distributor, querierCfg Config, limits *v
 			return fetchMetricMetadataFromDistributor(ctx, distributor, names)
 		}
 		// See SearchMetricNamesHandler for why the fetch batch size has a floor.
-		rs = newMetadataEnrichingSearchResultSet(ctx, rs, fetch, max(req.batchSize, searchDefaultBatchSize), req.limit, logger)
+		enriching := newMetadataEnrichingSearchResultSet(ctx, rs, fetch, max(req.batchSize, searchDefaultBatchSize), req.limit, logger)
+		// The metadata is the result, so a failed fetch fails the request.
+		enriching.requireMetadata = true
+		rs = enriching
 		defer rs.Close()
 
 		env := getSearchEnvelope[searchMetricNameRecord](req, &searchMetricNamePool)
