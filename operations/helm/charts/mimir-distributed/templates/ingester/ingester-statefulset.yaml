@@ -123,7 +123,7 @@ spec:
             name: {{ template "mimir.fullname" . }}-runtime
         {{- if not .Values.ingester.persistentVolume.enabled }}
         - name: {{ .Values.ingester.persistentVolume.name }}
-          emptyDir: {}
+          {{- toYaml (dict "emptyDir" (.Values.ingester.storageEmptyDir | default dict)) | nindent 10 }}
         {{- end }}
         {{- if .Values.ingester.extraVolumes }}
         {{ toYaml .Values.ingester.extraVolumes | nindent 8 }}

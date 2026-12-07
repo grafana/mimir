@@ -119,7 +119,7 @@ spec:
             name: {{ template "mimir.fullname" . }}-runtime
         {{- if not .Values.alertmanager.persistentVolume.enabled }}
         - name: {{ .Values.alertmanager.persistentVolume.name }}
-          emptyDir: {}
+          {{- toYaml (dict "emptyDir" (.Values.alertmanager.storageEmptyDir | default dict)) | nindent 10 }}
         {{- end }}
         - name: tmp
           emptyDir: {}

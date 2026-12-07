@@ -64,7 +64,8 @@ spec:
           configMap:
             name: test-oss-values-mimir-runtime
         - name: storage
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 16Mi
         - name: tmp
           emptyDir: {}
         - name: active-queries
