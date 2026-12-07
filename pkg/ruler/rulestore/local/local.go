@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/pkg/errors"
 	"github.com/prometheus/common/model"
@@ -53,6 +54,9 @@ func (l *Client) ListAllUsers(_ context.Context, _ ...rulestore.Option) ([]strin
 	for _, info := range infos {
 		// After resolving link, info.Name() may be different than user, so keep original name.
 		user := info.Name()
+		if strings.HasPrefix(user, ".") {
+			continue
+		}
 		isDir := info.IsDir()
 
 		if info.Type()&os.ModeSymlink != 0 {
