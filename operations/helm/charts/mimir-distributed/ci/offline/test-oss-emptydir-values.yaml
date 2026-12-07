@@ -5,3 +5,14 @@ store_gateway:
     emptyDir:
       medium: Memory
       sizeLimit: 1Gi
+
+querier:
+  storageEmptyDir:
+    sizeLimit: 128Mi
+  activeQueriesEmptyDir:
+    medium: Memory
+    sizeLimit: 2Mi
+
+ingester:
+  activeQueriesEmptyDir:
+    sizeLimit: 1Mi

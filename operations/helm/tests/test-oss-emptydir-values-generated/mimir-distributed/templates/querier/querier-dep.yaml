@@ -112,7 +112,10 @@ spec:
           configMap:
             name: test-oss-emptydir-values-mimir-runtime
         - name: storage
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 128Mi
         - name: active-queries
-          emptyDir: {}
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Mi
 
