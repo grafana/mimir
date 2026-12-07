@@ -2547,15 +2547,17 @@ func TestClampSearchLimit(t *testing.T) {
 		}
 	})
 	tests := map[string]struct {
-		orgID     string
-		limit     int
-		wantLimit int
+		orgID       string
+		limit       int
+		wantLimit   int
+		wantWarning error
 	}{
-		"limit above the tenant limit":     {orgID: "five", limit: 100, wantLimit: 5},
-		"no limit gets the tenant limit":   {orgID: "five", limit: 0, wantLimit: 5},
+		"limit above the tenant limit":     {orgID: "five", limit: 100, wantLimit: 5, wantWarning: NewMaxLimitError(100, 5, validation.MaxLabelValuesLimitFlag)},
+		"no limit gets the tenant limit":   {orgID: "five", limit: 0, wantLimit: 5, wantWarning: NewMaxLimitError(0, 5, validation.MaxLabelValuesLimitFlag)},
 		"limit below the tenant limit":     {orgID: "five", limit: 4, wantLimit: 4},
-		"smallest limit of the tenants":    {orgID: "five|three", limit: 100, wantLimit: 3},
-		"unlimited tenant does not count":  {orgID: "unlimited|three", limit: 0, wantLimit: 3},
+		"limit equal to the tenant limit":  {orgID: "five", limit: 5, wantLimit: 5},
+		"smallest limit of the tenants":    {orgID: "five|three", limit: 100, wantLimit: 3, wantWarning: NewMaxLimitError(100, 3, validation.MaxLabelValuesLimitFlag)},
+		"unlimited tenant does not count":  {orgID: "unlimited|three", limit: 0, wantLimit: 3, wantWarning: NewMaxLimitError(0, 3, validation.MaxLabelValuesLimitFlag)},
 		"unlimited tenant keeps the limit": {orgID: "unlimited", limit: 100, wantLimit: 100},
 		"unlimited tenant keeps no limit":  {orgID: "unlimited", limit: 0, wantLimit: 0},
 		"no tenant keeps the limit":        {limit: 100, wantLimit: 100},
@@ -2568,8 +2570,9 @@ func TestClampSearchLimit(t *testing.T) {
 			}
 			hints := &storage.SearchHints{Limit: tc.limit + 1}
 			req := &searchRequest{limit: tc.limit, hints: hints}
-			clampSearchLimit(ctx, req, limits.MaxLabelValuesLimit)
+			clampSearchLimit(ctx, req, limits.MaxLabelValuesLimit, validation.MaxLabelValuesLimitFlag)
 			assert.Equal(t, tc.wantLimit, req.limit)
+			assert.Equal(t, tc.wantWarning, req.limitWarning)
 			assert.Equal(t, &storage.SearchHints{Limit: tc.limit + 1}, req.hints, "the hints keep the requested limit")
 		})
 	}

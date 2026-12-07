@@ -1896,6 +1896,83 @@ func TestMergeQueryable_SearchHandlers_CursorWithUnequalTenantLimits(t *testing.
 	}
 }
 
+// TestMergeQueryable_SearchHandlers_WarnWhenSmallestTenantLimitLowersPage
+// checks that the trailer explains a page that the smallest per-tenant limit
+// lowers, also when no source searched that tenant.
+func TestMergeQueryable_SearchHandlers_WarnWhenSmallestTenantLimitLowersPage(t *testing.T) {
+	limits := validation.MockOverrides(func(_ *validation.Limits, tenantLimits map[string]*validation.Limits) {
+		for tenantID, v := range map[string]int{"t1": 2, "t2": 0, "t3": 0} {
+			l := validation.MockDefaultLimits()
+			l.MaxLabelNamesLimit = v
+			l.MaxLabelValuesLimit = v
+			tenantLimits[tenantID] = l
+		}
+	})
+	upstream := &clampingSearchQuerier{
+		valuesByTenant: map[string][]string{"t1": {"xa", "xb", "xy"}, "t2": {"xc", "xd", "xe"}},
+		limits:         limits,
+	}
+	q := NewQueryable(upstream, false, defaultConcurrency, prometheus.NewRegistry(), log.NewNopLogger())
+	cfg := querier.Config{ExperimentalSearchAPIEnabled: true}
+	handlerWarning := querier.NewMaxLimitError(10, 2, validation.MaxLabelNamesLimitFlag).Error()
+
+	tests := map[string]struct {
+		handler      http.Handler
+		target       string
+		wantValues   []string
+		wantWarnings []string
+	}{
+		"synthetic tenant ID label": {
+			handler:      querier.SearchLabelValuesHandler(q, cfg, limits),
+			target:       "/api/v1/search/label_values?label=" + defaultTenantLabel + "&limit=10",
+			wantValues:   []string{"t1", "t2"},
+			wantWarnings: []string{querier.NewMaxLimitError(10, 2, validation.MaxLabelValuesLimitFlag).Error()},
+		},
+		"match[] excludes the tenant with the smallest limit": {
+			handler:      querier.SearchLabelNamesHandler(q, cfg, limits),
+			target:       "/api/v1/search/label_names?search[]=x&fuzz_alg=substring&limit=10&match[]=" + url.QueryEscape(`{`+defaultTenantLabel+`="t2"}`),
+			wantValues:   []string{"xc", "xd"},
+			wantWarnings: []string{handlerWarning},
+		},
+		"a source reports the same limit": {
+			handler:    querier.SearchLabelNamesHandler(q, cfg, limits),
+			target:     "/api/v1/search/label_names?search[]=x&fuzz_alg=substring&limit=10",
+			wantValues: []string{"xa", "xb"},
+			// t1 clamps the hints limit, which is the requested limit + 1.
+			wantWarnings: []string{querier.NewMaxLimitError(11, 2, validation.MaxLabelNamesLimitFlag).Error()},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			r = r.WithContext(user.InjectOrgID(r.Context(), "t1|t2|t3"))
+			w := httptest.NewRecorder()
+			tc.handler.ServeHTTP(w, r)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+			lines := strings.Split(strings.TrimSpace(w.Body.String()), "\n")
+			var values []string
+			for _, line := range lines[:len(lines)-1] {
+				var batch struct {
+					Results []map[string]string `json:"results"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(line), &batch))
+				for _, res := range batch.Results {
+					values = append(values, res["name"]+res["value"])
+				}
+			}
+			var trailer struct {
+				HasMore  bool     `json:"has_more"`
+				Warnings []string `json:"warnings"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(lines[len(lines)-1]), &trailer))
+			assert.Equal(t, tc.wantValues, values)
+			assert.True(t, trailer.HasMore)
+			assert.Equal(t, tc.wantWarnings, trailer.Warnings)
+		})
+	}
+}
+
 // TestMergeQueryable_SearchLabelValues_SyntheticIDLabel_BypassNotInjected
 // pins the bypass contract: with bypassWithSingleID=true and a single
 // tenant, the synthetic label is NOT injected — the request is forwarded

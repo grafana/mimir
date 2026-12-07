@@ -254,8 +254,10 @@ type searchRequest struct {
 	rangeWarning error
 	// unknownParamsWarning is set when the request has a parameter that is not in searchRequestParams.
 	unknownParamsWarning error
-	batchSize            int
-	includeScore         bool
+	// limitWarning is set when clampSearchLimit lowers limit.
+	limitWarning error
+	batchSize    int
+	includeScore bool
 	// includeMetadata specifies whether the response should include per-metric
 	// metadata. Always parsed, but only the metric-names handler acts on it.
 	includeMetadata bool
@@ -800,13 +802,19 @@ func dispatchSearchOverMatcherSets(matcherSets [][]*labels.Matcher, hints *stora
 // smallest one, a merge of their results is not a prefix of the sorted
 // results, so a cursor after it skips values. req.hints keeps the requested
 // limit, so that the clamp warnings do not change.
-func clampSearchLimit(ctx context.Context, req *searchRequest, maxLimit func(userID string) int) {
+//
+// A source warns only about the limit of its own tenant. The smallest limit can
+// belong to a tenant that no source searched, for example when match[] excludes
+// it or for the synthetic tenant ID label. So clampSearchLimit also sets
+// req.limitWarning.
+func clampSearchLimit(ctx context.Context, req *searchRequest, maxLimit func(userID string) int, flag string) {
 	tenantIDs, err := tenant.TenantIDs(ctx)
 	if err != nil {
 		// The searcher reports the missing tenant.
 		return
 	}
 	if enforced := validation.SmallestPositiveNonZeroIntPerTenant(tenantIDs, maxLimit); enforced > 0 && (req.limit == 0 || req.limit > enforced) {
+		req.limitWarning = NewMaxLimitError(req.limit, enforced, flag)
 		req.limit = enforced
 	}
 }
@@ -823,7 +831,7 @@ func SearchLabelNamesHandler(queryable storage.Queryable, querierCfg Config, lim
 			writeSearchBadRequest(w, err)
 			return
 		}
-		clampSearchLimit(r.Context(), req, limits.MaxLabelNamesLimit)
+		clampSearchLimit(r.Context(), req, limits.MaxLabelNamesLimit, validation.MaxLabelNamesLimitFlag)
 		searcher, querier, err := searcherForRequest(r.Context(), queryable, req.startMs, req.endMs)
 		if err != nil {
 			writeSearcherForRequestError(w, err)
@@ -862,7 +870,7 @@ func SearchLabelValuesHandler(queryable storage.Queryable, querierCfg Config, li
 			writeSearchBadRequest(w, err)
 			return
 		}
-		clampSearchLimit(r.Context(), req, limits.MaxLabelValuesLimit)
+		clampSearchLimit(r.Context(), req, limits.MaxLabelValuesLimit, validation.MaxLabelValuesLimitFlag)
 		searcher, querier, err := searcherForRequest(r.Context(), queryable, req.startMs, req.endMs)
 		if err != nil {
 			writeSearcherForRequestError(w, err)
@@ -902,7 +910,7 @@ func SearchMetricNamesHandler(queryable storage.Queryable, querierCfg Config, li
 			writeSearchBadRequest(w, err)
 			return
 		}
-		clampSearchLimit(r.Context(), req, limits.MaxLabelValuesLimit)
+		clampSearchLimit(r.Context(), req, limits.MaxLabelValuesLimit, validation.MaxLabelValuesLimitFlag)
 		ctx := r.Context()
 		searcher, querier, err := searcherForRequest(ctx, queryable, req.startMs, req.endMs)
 		if err != nil {
@@ -1173,6 +1181,11 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 				clampEnforcedMin = enforced
 			}
 		}
+	}
+	// A source that reported the same cap already explains it. The handler
+	// warning does not set has_more: the probe record already does.
+	if req.limitWarning != nil && clampEnforcedMin != req.limit {
+		trailer.Warnings = append(trailer.Warnings, req.limitWarning.Error())
 	}
 	// has_more uses two signals OR'd together:
 	//   1. probeHit. We asked the iterator for more than req.limit records

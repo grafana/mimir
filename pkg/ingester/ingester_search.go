@@ -120,20 +120,27 @@ func buildSearchHints(wf *client.SearchFilter, ord client.SearchOrdering, limit 
 		return nil, nil, err
 	}
 	order := protoToOrdering(ord)
-	// With a cursor, every page reads and sorts all values of the label in
-	// each block; see BuildSearchFilter.
-	filter, err := streaminglabelvalues.BuildSearchFilter(params, order)
-	if err != nil {
-		return nil, nil, err
-	}
 	hintsLimit, err := searchLimit(limit)
 	if err != nil {
 		return nil, nil, err
 	}
 	hints := &storage.SearchHints{
-		Filter:  filter,
 		OrderBy: order,
 		Limit:   hintsLimit,
+	}
+	// A value ordering resumes through hints.ResumeAfter, so that a search
+	// without terms keeps the TSDB limit pushdown on every page. A score
+	// ordering keeps the cursor in the filter.
+	if order == storage.OrderByScoreDesc {
+		hints.Filter, err = streaminglabelvalues.BuildSearchFilter(params, order)
+	} else {
+		hints.Filter, err = streaminglabelvalues.BuildFilter(params)
+		if params != nil {
+			hints.ResumeAfter = params.ResumeAfter
+		}
+	}
+	if err != nil {
+		return nil, nil, err
 	}
 	return hints, matchers, nil
 }

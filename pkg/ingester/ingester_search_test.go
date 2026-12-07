@@ -834,6 +834,68 @@ func TestBuildSearchHintsLimitGuard(t *testing.T) {
 	}
 }
 
+// TestBuildSearchHintsCursor checks that a value ordering resumes through
+// hints.ResumeAfter, so that a search without terms has no filter and keeps the
+// TSDB limit pushdown.
+func TestBuildSearchHintsCursor(t *testing.T) {
+	tests := map[string]struct {
+		filter          *client.SearchFilter
+		ordering        client.SearchOrdering
+		wantResumeAfter string
+		wantNilFilter   bool
+		// accepted and rejected are values that the filter must accept or reject.
+		accepted, rejected []string
+	}{
+		"no cursor": {
+			filter:        &client.SearchFilter{},
+			wantNilFilter: true,
+		},
+		"value asc without terms": {
+			filter:          &client.SearchFilter{ResumeAfter: "b"},
+			wantResumeAfter: "b",
+			wantNilFilter:   true,
+		},
+		"value desc without terms": {
+			filter:          &client.SearchFilter{ResumeAfter: "b"},
+			ordering:        client.ORDER_BY_VALUE_DESC,
+			wantResumeAfter: "b",
+			wantNilFilter:   true,
+		},
+		"value asc with terms leaves the cursor out of the filter": {
+			filter:          &client.SearchFilter{Terms: []string{"a"}, FuzzAlg: client.FUZZ_ALG_SUBSTRING, ResumeAfter: "b"},
+			wantResumeAfter: "b",
+			accepted:        []string{"a", "ca"},
+			rejected:        []string{"c"},
+		},
+		"score desc keeps the cursor in the filter": {
+			filter:   &client.SearchFilter{Terms: []string{"a"}, FuzzAlg: client.FUZZ_ALG_SUBSTRING, ResumeAfter: "b", ScoreAfter: 1},
+			ordering: client.ORDER_BY_SCORE_DESC,
+			accepted: []string{"ca"},
+			rejected: []string{"a"},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			hints, _, err := buildSearchHints(tc.filter, tc.ordering, 10, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantResumeAfter, hints.ResumeAfter)
+			if tc.wantNilFilter {
+				assert.Nil(t, hints.Filter)
+				return
+			}
+			require.NotNil(t, hints.Filter)
+			for _, v := range tc.accepted {
+				accepted, _ := hints.Filter.Accept(v)
+				assert.True(t, accepted, v)
+			}
+			for _, v := range tc.rejected {
+				accepted, _ := hints.Filter.Accept(v)
+				assert.False(t, accepted, v)
+			}
+		})
+	}
+}
+
 // Benchmark fixture shape mirrors BenchmarkIngester_LabelValuesCardinality
 // (pkg/ingester/label_names_and_values_test.go) so cardinality buckets line
 // up across the legacy and search benchmarks. Prime moduli ensure each
