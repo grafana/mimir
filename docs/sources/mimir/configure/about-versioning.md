@@ -291,6 +291,7 @@ The following features are currently experimental:
     - `cortex_mimir_query_engine_cardinality_estimation_cache_keys_per_query`
     - `cortex_mimir_query_engine_cardinality_estimation_cache_keys_per_query_bytes`
     - `cortex_mimir_query_engine_cardinality_estimation_cache_key_size_bytes`
+  - Process memory snapshots in query stats logs and histograms: `-query-frontend.query-stats-memory-tracking-enabled`
   - Peak in-flight request count and age metrics: `-query-frontend.max-inflight-metrics-enabled`
   - Queue reservation for the remote execution sub-requests of a query evaluation: `-query-frontend.queue-reservation-enabled`
   - Separate query-scheduler queue for strong read consistency requests: `-query-frontend.strong-read-consistency-queue-enabled`
