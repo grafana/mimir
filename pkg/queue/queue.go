@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/go-kit/log"
@@ -18,6 +19,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.uber.org/atomic"
+
+	"github.com/grafana/mimir/pkg/queue/tree"
 )
 
 const (
@@ -64,13 +67,20 @@ type ReservationMetrics struct {
 }
 
 // DimensionMetrics holds the metrics of the first-layer queue nodes. Both counter vectors are
-// required, and each must have exactly one label. The queue sets that label to the queue dimension
-// of the node.
+// required. The queue sets the first label of each to the queue dimension of the node.
 type DimensionMetrics struct {
 	// Dequeues counts the dequeues, per queue dimension. An item that goes back to the queue after a
-	// failed dispatch counts again at its next dequeue.
+	// failed dispatch counts again at its next dequeue. It must have 3 labels with either root algorithm.
+	// With preferred queue dimensions, the second label is the preferred queue dimension of the
+	// consumer-worker. The third label is the number of walk steps before the consumer-worker dequeues
+	// the item: 0 for a dequeue from its preferred queue dimension, 1 for a dequeue from the first queue
+	// dimension of the walk, and so on. A queue dimension without a node still counts as a step. With
+	// the queue priority algorithm, both labels are empty.
 	Dequeues *prometheus.CounterVec
 	// NodeDeletions counts the dequeues that emptied and deleted the node of a queue dimension.
+	// Each deletion can move consumer-workers to another queue dimension. It must have exactly
+	// one label. With preferred queue dimensions, the root algorithm keeps the node of each queue
+	// dimension, so it is always 0.
 	NodeDeletions *prometheus.CounterVec
 }
 
@@ -104,6 +114,10 @@ type Queue struct {
 
 	// metrics for reporting
 	connectedConsumerWorkers *atomic.Int64
+	// preferredQueueDimensions is nil without preferred queue dimensions.
+	preferredQueueDimensions []string
+	// connectedConsumerWorkersByPreferredQueueDimension counts the connected consumer-workers by their preferred queue dimension.
+	connectedConsumerWorkersByPreferredQueueDimension map[string]*atomic.Int64
 	// metrics are broken out with "user" label for backwards compat, despite update to "tenant" terminology
 	queueLength       *prometheus.GaugeVec   // per user
 	discardedRequests *prometheus.CounterVec // per user
@@ -246,6 +260,10 @@ type producerOpResult struct {
 // A caller that never reserves slots can pass a nil reservationMetrics. The queue then uses
 // reservation metrics that no registry exposes. A nil dimensionMetrics turns the dimension
 // counters off.
+//
+// With an empty preferredQueueDimensions, the root algorithm maps worker IDs to the queue dimensions that exist.
+// Otherwise WorkerID % len(preferredQueueDimensions) selects it.
+// preferredQueueDimensions must then include UnknownDimension, because a queue dimension outside the list goes under UnknownDimension.
 func New(
 	log log.Logger,
 	maxOutstandingPerTenant int,
@@ -256,7 +274,11 @@ func New(
 	enqueueDuration prometheus.Histogram,
 	reservationMetrics *ReservationMetrics,
 	dimensionMetrics *DimensionMetrics,
+	preferredQueueDimensions []string,
 ) (*Queue, error) {
+	if len(preferredQueueDimensions) > 0 && !slices.Contains(preferredQueueDimensions, UnknownDimension) {
+		return nil, fmt.Errorf("preferred queue dimensions %v must include %q", preferredQueueDimensions, UnknownDimension)
+	}
 	if reservationMetrics == nil {
 		reservationMetrics = &ReservationMetrics{
 			Slots:     promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
@@ -294,7 +316,14 @@ func New(
 		waitingDequeueRequestsToDispatch:      list.New(),
 		waitingDequeueRequestsToDispatchCount: atomic.NewInt64(0),
 
-		queueBroker: newQueueBroker(maxOutstandingPerTenant, forgetDelay, dimensionMetrics),
+		queueBroker: newQueueBroker(maxOutstandingPerTenant, forgetDelay, dimensionMetrics, preferredQueueDimensions),
+	}
+	if len(preferredQueueDimensions) > 0 {
+		q.preferredQueueDimensions = preferredQueueDimensions
+		q.connectedConsumerWorkersByPreferredQueueDimension = make(map[string]*atomic.Int64, len(preferredQueueDimensions))
+		for _, dim := range preferredQueueDimensions {
+			q.connectedConsumerWorkersByPreferredQueueDimension[dim] = atomic.NewInt64(0)
+		}
 	}
 
 	q.Service = services.NewBasicService(q.starting, q.running, q.stop).WithName("request queue")
@@ -744,6 +773,15 @@ func (q *Queue) GetConnectedConsumerWorkersMetric() float64 {
 	return float64(q.connectedConsumerWorkers.Load())
 }
 
+// GetConnectedConsumerWorkersByPreferredQueueDimensionMetric returns the number of connected consumer-workers
+// with queueDimension as their preferred queue dimension.
+func (q *Queue) GetConnectedConsumerWorkersByPreferredQueueDimensionMetric(queueDimension string) float64 {
+	if c, ok := q.connectedConsumerWorkersByPreferredQueueDimension[queueDimension]; ok {
+		return float64(c.Load())
+	}
+	return 0
+}
+
 func (q *Queue) AwaitRegisterConsumerWorkerConn(conn *ConsumerWorkerConn) error {
 	return q.awaitConsumerWorkerOperation(conn, registerConnection)
 }
@@ -835,12 +873,23 @@ func (q *Queue) processConsumerWorkerOperation(consumerWorkerOp *consumerWorkerO
 
 func (q *Queue) processRegisterConsumerWorkerConn(conn *ConsumerWorkerConn) (resharded bool) {
 	q.connectedConsumerWorkers.Inc()
-	return q.queueBroker.addConsumerWorkerConn(conn)
+	resharded = q.queueBroker.addConsumerWorkerConn(conn)
+	// addConsumerWorkerConn sets the WorkerID.
+	if len(q.preferredQueueDimensions) > 0 {
+		q.connectedConsumerWorkersByPreferredQueueDimension[tree.PreferredNode(q.preferredQueueDimensions, conn.WorkerID)].Inc()
+	}
+	return resharded
 }
 
 func (q *Queue) processUnregisterConsumerWorkerConn(conn *ConsumerWorkerConn) (resharded bool) {
 	q.connectedConsumerWorkers.Dec()
-	return q.queueBroker.removeConsumerWorkerConn(conn, time.Now())
+	resharded, freedWorkerID := q.queueBroker.removeConsumerWorkerConn(conn, time.Now())
+	// With preferred queue dimensions, freedWorkerID is the highest worker ID of the consumer before the removal.
+	// It can differ from the worker ID of conn.
+	if len(q.preferredQueueDimensions) > 0 {
+		q.connectedConsumerWorkersByPreferredQueueDimension[tree.PreferredNode(q.preferredQueueDimensions, freedWorkerID)].Dec()
+	}
+	return resharded
 }
 
 func (q *Queue) processForgetDisconnectedConsumers() (resharded bool) {

@@ -146,14 +146,13 @@ func newTestDistributorQuerier(_ *testing.T, dist *mockDistributor, cfg distribu
 func TestDistributorQuerier_FetchMetricMetadata(t *testing.T) {
 	nowMs := time.Now().UnixMilli()
 
-	t.Run("joins by metric family, first record wins, and sends the expected request", func(t *testing.T) {
+	t.Run("joins by metric family and sends the expected request", func(t *testing.T) {
 		var gotReq *client.MetricsMetadataRequest
 		dist := &mockDistributor{}
 		dist.On("MetricsMetadata", mock.Anything, mock.Anything).
 			Run(func(args mock.Arguments) { gotReq = args.Get(1).(*client.MetricsMetadataRequest) }).
 			Return([]scrape.MetricMetadata{
 				{MetricFamily: "a", Type: model.MetricTypeCounter, Help: "help a", Unit: "s"},
-				{MetricFamily: "a", Type: model.MetricTypeGauge, Help: "second a"}, // duplicate family: must be ignored
 				{MetricFamily: "b", Type: model.MetricTypeGauge, Help: "help b"},
 			}, nil)
 		q := newTestDistributorQuerier(t, dist, newMockConfigProvider(time.Hour), 0, nowMs)
@@ -168,8 +167,48 @@ func TestDistributorQuerier_FetchMetricMetadata(t *testing.T) {
 		require.NotNil(t, gotReq)
 		assert.Equal(t, []string{"a", "b"}, gotReq.MetricNames)
 		assert.Equal(t, int32(2), gotReq.Limit, "Limit bounds the response to the number of requested names")
-		assert.Equal(t, int32(1), gotReq.LimitPerMetric, "LimitPerMetric=1 keeps the response small")
+		assert.Equal(t, int32(1), gotReq.LimitPerMetric, "each ingester returns one record of each metric")
 		assert.Empty(t, gotReq.Metric, "the single-name Metric field must not be used") //nolint:staticcheck // Asserting the deprecated field stays unset.
+	})
+
+	t.Run("picks the same record of a family in every response order", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			records []metadata.Metadata
+			want    metadata.Metadata
+		}{
+			"alphabetically first help": {
+				records: []metadata.Metadata{{Type: model.MetricTypeCounter, Help: "b"}, {Type: model.MetricTypeCounter, Help: "a"}},
+				want:    metadata.Metadata{Type: model.MetricTypeCounter, Help: "a"},
+			},
+			"a type with suffixes beats a smaller alphabetically help": {
+				records: []metadata.Metadata{{Type: model.MetricTypeGauge, Help: "A"}, {Type: model.MetricTypeCounter, Help: "B"}},
+				want:    metadata.Metadata{Type: model.MetricTypeCounter, Help: "B"},
+			},
+			"alphabetically first type for the same help": {
+				records: []metadata.Metadata{{Type: model.MetricTypeSummary, Help: "a"}, {Type: model.MetricTypeHistogram, Help: "a"}},
+				want:    metadata.Metadata{Type: model.MetricTypeHistogram, Help: "a"},
+			},
+			"alphabetically first unit for the same help and type": {
+				records: []metadata.Metadata{{Type: model.MetricTypeGauge, Help: "a", Unit: "s"}, {Type: model.MetricTypeGauge, Help: "a", Unit: "bytes"}},
+				want:    metadata.Metadata{Type: model.MetricTypeGauge, Help: "a", Unit: "bytes"},
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				for _, records := range [][]metadata.Metadata{tc.records, {tc.records[1], tc.records[0]}} {
+					resp := make([]scrape.MetricMetadata, 0, len(records))
+					for _, r := range records {
+						resp = append(resp, scrape.MetricMetadata{MetricFamily: "x", Type: r.Type, Help: r.Help, Unit: r.Unit})
+					}
+					dist := &mockDistributor{}
+					dist.On("MetricsMetadata", mock.Anything, mock.Anything).Return(resp, nil)
+					q := newTestDistributorQuerier(t, dist, newMockConfigProvider(time.Hour), 0, nowMs)
+
+					got, err := q.FetchMetricMetadata(user.InjectOrgID(t.Context(), "user-1"), []string{"x"}, nil)
+					require.NoError(t, err)
+					assert.Equal(t, map[string]metadata.Metadata{"x": tc.want}, got)
+				}
+			})
+		}
 	})
 
 	t.Run("propagates the fetch error", func(t *testing.T) {

@@ -821,7 +821,13 @@ Metadata is matched by the exact metric name first, then by the metric family na
 
 A metric family name that already ends with `_total` or `_info` isn't matched for the same suffix again. For example, `requests_total_total` doesn't get the metadata of a `requests_total` counter.
 
-The returned `type`, `help`, and `unit` describe the metric family, not the individual series. For example, `http_request_duration_seconds_bucket` is reported with type `histogram`. When a metric family has metadata with more than one type, only one of them is used, so a suffixed metric name might not match.
+The returned `type`, `help`, and `unit` describe the metric family, not the individual series. For example, `http_request_duration_seconds_bucket` is reported with type `histogram`.
+
+When a metric family has more than one metadata record, Mimir uses one record for the family, and picks the same record for every request. A record whose type supports a suffix in the preceding list comes first. Then a record with a `help` comes before a record without one, and a record with a `unit` comes before a record without one. Then the record with the alphabetically first `help`, then `type`, then `unit` comes first. A suffixed metric name doesn't match when the record that Mimir picks has a type that doesn't support the suffix.
+
+Ingesters can hold different records of a family for a short time, for example after a failed write. A request reads only some of the ingesters that hold a family, so the record can then change between requests.
+
+If Mimir can't fetch the metadata, the results don't have metadata, and the response trailer includes a warning. With tenant federation, if Mimir can't fetch the metadata of a tenant, the results still have the metadata of the other tenants. So a metric name that more than one tenant has can show the metadata record of a different tenant.
 
 #### Search label names
 
@@ -919,7 +925,7 @@ The stream always ends with a single trailer object reporting the final status:
 - **status** - `success` when iteration completed without error.
 - **has_more** - `true` when more results matched than were returned because the `limit` was reached.
 - **returned** - the number of results in this response, across all `results` batches.
-- **warnings** - _optional_ - an array of non-fatal warning messages. For example, a per-tenant limit clamped the requested `limit`, Mimir applied the `-querier.metadata-default-time-range` default range, or Mimir ignored an unknown parameter.
+- **warnings** - _optional_ - an array of non-fatal warning messages. For example, a per-tenant limit clamped the requested `limit`, Mimir applied the `-querier.metadata-default-time-range` default range, Mimir ignored an unknown parameter, or Mimir couldn't fetch the metric metadata.
 
 #### Search errors
 
@@ -951,6 +957,8 @@ GET <prometheus-http-prefix>/api/v1/metadata
 Prometheus-compatible metric metadata endpoint.
 
 For more information, refer to Prometheus [metric metadata](https://prometheus.io/docs/prometheus/latest/querying/api/#querying-metric-metadata).
+
+With `limit_per_metric=1` and no `limit`, Mimir returns the same record for every request when a metric family has more than one record. Mimir picks the record in the same order as [search metric names](#search-metric-names). The ingesters that answer must hold the same records. With `limit`, the families and their records can change between requests.
 
 Requires [authentication](#authentication).
 

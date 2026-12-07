@@ -36,15 +36,12 @@ import (
 // by the number of query component nodes, through the randomized changes in nodeOrder over time, the workers
 // are more evenly distributed across query component nodes than if length and order of the nodes were fixed.
 //
-// A given worker ID is prioritized to *start* at a given queue node, but is not assigned strictly to that node.
-// During any period without change to the nodeOrder, the same worker ID consistently starts at the same queue node,
-// but moves on to other nodes if it cannot dequeue a request from the subtree of its first prioritized queue node.
-// Continuing to search through other query-component nodes and their subtrees minimizes idle consumer-worker capacity.
+// During any period without change to the nodeOrder, a worker ID always maps to the same queue node.
+// A dequeue checks only that node. If the subtree of that node has no request for the consumer-worker,
+// the dequeue returns nothing. This is also true when another query-component node has a request for it.
 //
-// A consumer-worker can process queries for nodes it has not prioritized when this QueuingAlgorithm is applied at the
-// highest layer of the tree and the tenant-consumer-shuffle-shard QueuingAlgorithm applied at the second layer of the
-// tree. If shuffle-sharding is enabled, a consumer-worker that prioritizes ingester-only queries may not find
-// ingester-only queries for any tenant it is assigned to, and move on to the next query component subtree. E.g.:
+// This happens with the tenant-consumer-shuffle-shard QueuingAlgorithm at the second layer of the tree.
+// Then the node of the worker can hold only tenants of other consumers. E.g.:
 //
 //  1. This algorithm has nodeOrder: ["ingester", "store-gateway", "ingester-and-store-gateway", "unknown"].
 //
@@ -54,10 +51,9 @@ import (
 //     where each child node is a tenant-specific queue of ingester-only queries. The tenantConsumerAssignments
 //     QueuingAlgorithm checks if any of its tenant queue nodes is sharded to this consumer, and finds none.
 //
-//  4. The dequeue operation walks back up to the ConsumerWorkerQueuePriorityAlgo level, not having dequeued anything.
-//     The ConsumerWorkerQueuePriorityAlgo moves on and selects the next query-component node in the nodeOrder,
-//     and recurs again to search that next subtree for tenant queue nodes sharded to this consumer, from step 3, etc.,
-//     until a dequeue-able tenant queue node is found, or every query component node subtree has been exhausted.
+//  4. The dequeue operation walks back up to the ConsumerWorkerQueuePriorityAlgo level with nothing dequeued.
+//     dequeueSelectNode returns the same node for each further check, so the dequeue returns nothing.
+//     The consumer-worker waits until a later dispatch attempt, after an enqueue or a reshard.
 type ConsumerWorkerQueuePriorityAlgo struct {
 	currentConsumerWorker int
 	currentNodeOrderIndex int

@@ -2423,6 +2423,13 @@ The `frontend` block configures the query-frontend.
 # CLI flag: -query-frontend.query-stats-enabled
 [query_stats_enabled: <boolean> | default = true]
 
+# (experimental) Include process-wide Go heap and runtime memory snapshots
+# before and after each query in query stats logs and histograms. Requires
+# -query-frontend.query-stats-enabled. These snapshots are not per-query
+# allocations or peak memory usage.
+# CLI flag: -query-frontend.query-stats-memory-tracking-enabled
+[query_stats_memory_tracking_enabled: <boolean> | default = false]
+
 # (experimental) Timeout for writing active series responses. 0 means the value
 # from `-server.http-write-timeout` is used.
 # CLI flag: -query-frontend.active-series-write-timeout
@@ -2501,6 +2508,9 @@ The `frontend` block configures the query-frontend.
 # MQE remote execution requests with strong read consistency to their own
 # query-scheduler queue, unless they query only store-gateways. Enable it only
 # after every querier runs with -querier.strong-read-consistency-queue-enabled.
+# With -query-scheduler.preferred-query-component-enabled, enable
+# -query-scheduler.strong-read-consistency-queue-enabled on every
+# query-scheduler before this flag.
 # CLI flag: -query-frontend.strong-read-consistency-queue-enabled
 [strong_read_consistency_queue_enabled: <boolean> | default = false]
 
@@ -2712,6 +2722,33 @@ The `query_scheduler` block configures the query-scheduler.
 # when -query-scheduler.queue-reservation-enabled is true.
 # CLI flag: -query-scheduler.queue-reservation-timeout
 [queue_reservation_timeout: <duration> | default = 5s]
+
+# (experimental) Give each querier worker connection a preferred query component
+# to dequeue from first. The worker ID modulo 4 selects ingester, store-gateway,
+# ingester-and-store-gateway or unknown. When its query component has no request
+# for it, the worker tries the other query components in that order. It starts
+# at the one after its own, with wrap. When disabled, the query component of a
+# worker changes when a query component queue becomes empty or gets its first
+# request. With -query-scheduler.strong-read-consistency-queue-enabled, the
+# modulo is 5 and strong-read-consistency comes before unknown. If
+# -query-frontend.strong-read-consistency-queue-enabled is already on, enable
+# both query-scheduler flags together.
+# CLI flag: -query-scheduler.preferred-query-component-enabled
+[preferred_query_component_enabled: <boolean> | default = false]
+
+# (experimental) Add strong-read-consistency before unknown to the preferred
+# query components of -query-scheduler.preferred-query-component-enabled. The
+# worker ID modulo 5 then selects ingester, store-gateway,
+# ingester-and-store-gateway, strong-read-consistency or unknown. Enable it only
+# after every querier runs with -querier.strong-read-consistency-queue-enabled.
+# That flag raises the minimum to 5 connections to each query-scheduler. With 4
+# connections, no worker of the querier prefers unknown. Enable it before
+# -query-frontend.strong-read-consistency-queue-enabled. With
+# -query-scheduler.preferred-query-component-enabled and without this flag, the
+# query-scheduler files strong-read-consistency requests under unknown. Only
+# applies when -query-scheduler.preferred-query-component-enabled is true.
+# CLI flag: -query-scheduler.strong-read-consistency-queue-enabled
+[strong_read_consistency_queue_enabled: <boolean> | default = false]
 
 # This configures the gRPC client used to report errors back to the
 # query-frontend.
@@ -7526,6 +7563,36 @@ The `memcached` block configures the Memcached-based caching backend. The suppor
 # (advanced) The maximum number of enqueued asynchronous operations allowed.
 # CLI flag: -<prefix>.memcached.max-async-buffer-size
 [max_async_buffer_size: <int> | default = 25000]
+
+# (experimental) Enable the use of an alternate async queue for writes that
+# batches them for efficiency.
+# CLI flag: -<prefix>.memcached.async-buffer-batch-enabled
+[async_buffer_batch_enabled: <boolean> | default = false]
+
+# (experimental) The maximum number of batches of multiple items that can be
+# queued if the alternate async queue for writes is in use.
+# CLI flag: -<prefix>.memcached.max-queued-batches
+[max_queued_batches: <int> | default = 128]
+
+# (experimental) Number of items within a batch to write to a server in a single
+# network operation if the alternate async queue for writes is in use.
+# CLI flag: -<prefix>.memcached.max-async-buffer-server-batch-size
+[max_async_buffer_server_batch_size: <int> | default = 64]
+
+# (experimental) Number of items to batch before flushing if the alternate async
+# queue for writes is in use.
+# CLI flag: -<prefix>.memcached.max-async-buffer-batch-items
+[max_async_buffer_batch_items: <int> | default = 1024]
+
+# (experimental) Size of items to batch before flushing if the alternate async
+# queue for writes is in use.
+# CLI flag: -<prefix>.memcached.max-async-buffer-batch-size
+[max_async_buffer_batch_size: <int> | default = 16777216]
+
+# (experimental) Max age of items to batch before flushing if the alternate
+# async queue for writes is in use.
+# CLI flag: -<prefix>.memcached.max-async-buffer-batch-age
+[max_async_buffer_batch_age: <duration> | default = 1s]
 
 # (advanced) The maximum number of concurrent connections running get
 # operations. If set to 0, concurrency is unlimited.

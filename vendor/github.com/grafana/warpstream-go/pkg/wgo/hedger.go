@@ -163,7 +163,7 @@ func NewHedger(inner DirectProducer, tracker AgentStatsReader, strategy Partitio
 		metrics:  m,
 		logger:   logger,
 	}
-	h.hedgeBuffer = NewClusterBuffer[routedEncodedTopicPartitionRecords](linger, batchMaxBytes, func(ctx context.Context, nodeID int32, parts []routedEncodedTopicPartitionRecords) ProduceResult {
+	h.hedgeBuffer = NewClusterBuffer[routedEncodedTopicPartitionRecords](bufferHedge, linger, batchMaxBytes, func(ctx context.Context, nodeID int32, parts []routedEncodedTopicPartitionRecords) ProduceResult {
 		// Every hedge-buffer flush is one hedge wire request (possibly
 		// covering multiple partitions). The companion primary counter is
 		// incremented in ProduceSync.
@@ -602,15 +602,16 @@ func (h *Hedger) runHedgingAttempt(workCtx context.Context, acc *produceResultAc
 	}
 
 	// Wave-local workCtx so we can short-circuit the wait the moment the
-	// batch is fully resolved (or aborted). Cancellation flows through
-	// hedgeBuffer.MultiAdd's ctx-watch, making slow agents fire their legDone
-	// with ctx.Err() instead of blocking us on their actual flush.
+	// batch is fully resolved (or aborted). Cancellation flows through the hedge
+	// buffer's ctx-watch, making slow agents fire their legDone with ctx.Err()
+	// instead of blocking us on their actual flush.
 	attemptCtx, cancel := context.WithCancel(workCtx)
 	defer cancel()
 
-	// hedgeBuffer.MultiAdd is async: issue every group's MultiAdd then collect
-	// outcomes on a shared channel. One slot per group; sync.Once gates
-	// legDone so each group sends at most once. The buffered capacity
+	// The hedge buffer is async: submit every group, then collect outcomes on a
+	// shared channel. One slot per group. multiAddNoOverflowSplit keeps a group in
+	// one physical request, so whichever entry reports first carries the whole
+	// group's response and sync.Once publishes it once. The buffered capacity
 	// ensures a late legDone (e.g. fired after we returned because the
 	// batch resolved early) never blocks the deliverer.
 	results := make(chan scopedProduceResult, len(groups))
@@ -623,7 +624,7 @@ func (h *Hedger) runHedgingAttempt(workCtx context.Context, acc *produceResultAc
 		legDone := func(res ProduceResult) {
 			once.Do(func() { results <- scopeProduceResultToPartitions(res, own) })
 		}
-		h.hedgeBuffer.MultiAdd(attemptCtx, newMultiRoutedEncodedTopicPartitionRecords(parts, agent, legDone))
+		h.hedgeBuffer.multiAddNoOverflowSplit(attemptCtx, newMultiRoutedEncodedTopicPartitionRecords(parts, agent, legDone))
 	}
 
 	for remaining := len(groups); remaining > 0; remaining-- {
