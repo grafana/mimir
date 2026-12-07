@@ -929,6 +929,8 @@ distributor:
 ingester:
   # -- Kubernetes emptyDir settings for the active-queries volume.
   activeQueriesEmptyDir: {}
+  # -- Kubernetes emptyDir settings for storage when persistence is disabled.
+  storageEmptyDir: {}
   # -- Whether to render the manifests related to the ingester component.
   enabled: true
 
@@ -2498,6 +2500,8 @@ store_gateway:
 compactor:
   # -- Kubernetes emptyDir settings for the active-queries volume.
   activeQueriesEmptyDir: {}
+  # -- Kubernetes emptyDir settings for storage when persistence is disabled.
+  storageEmptyDir: {}
   # -- Whether to render the manifests related to the compactor component.
   enabled: true
 
