@@ -448,3 +448,66 @@ func BenchmarkReadRW2RecordsOfVaryingSizes(b *testing.B) {
 		at++
 	}
 }
+
+// A record's symbols refer to its content, which the ingester reuses after Release: nothing the engine keeps may
+// refer to it then, nor the metadata it was given.
+func TestAppendRW2KeepsNothingOfTheContent(t *testing.T) {
+	const existing, total = 3000, 3500
+	want, got := rw2Engine(t, existing), rw2Engine(t, existing)
+	var gotMetadata []*mimirpb.MetricMetadata
+	for _, ts := range []int64{1000, 2000} {
+		for _, content := range append(rw2Records(t, 0, total, 1000, ts), rw2MetadataRecord(t, existing-10, 20, ts)) {
+			appendDecoded(t, want, slices.Clone(content), &rw2Sink{})
+
+			record, err := ReadRW2(content, ingest.V2CommonSymbols.GetSlice(), ingest.V2RecordSymbolOffset)
+			require.NoError(t, err)
+			gotMetadata = append(gotMetadata, record.Metadata()...)
+			leftover, _, err := got.AppendRW2(record, 0, 1<<62, 0, false, &rw2Sink{})
+			require.NoError(t, err)
+			if len(leftover) > 0 {
+				// The series the engine doesn't have are decoded from a subset, as the ingester does.
+				appendDecoded(t, got, record.Subset(leftover, nil), &rw2Sink{})
+			}
+			record.Release()
+			for i := range content {
+				content[i] = 0xff
+			}
+		}
+	}
+	require.Equal(t, seriesSamples(t, want), seriesSamples(t, got))
+	for _, name := range []string{"__name__", "pod", "instance", "image"} {
+		require.Equal(t, labelValues(t, want, name), labelValues(t, got, name), name)
+	}
+	require.Len(t, gotMetadata, 40)
+	for _, metadata := range gotMetadata {
+		require.NotContains(t, metadata.MetricFamilyName+metadata.Help+metadata.Unit, "\xff")
+	}
+}
+
+func labelValues(t *testing.T, engine *Engine, name string) []string {
+	q, err := engine.Querier(0, 1<<40)
+	require.NoError(t, err)
+	defer q.Close()
+	values, _, err := q.LabelValues(t.Context(), name, nil)
+	require.NoError(t, err)
+	return values
+}
+
+// rw2MetadataRecord is like a record of rw2Records, with metadata for each series.
+func rw2MetadataRecord(t *testing.T, from, count int, ts int64) []byte {
+	req := &mimirpb.WriteRequest{}
+	for n := from; n < from+count; n++ {
+		lbls := rw2Labels(n)
+		req.Timeseries = append(req.Timeseries, mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{
+			Labels:  mimirpb.FromLabelsToLabelAdapters(lbls),
+			Samples: []mimirpb.Sample{{TimestampMs: ts, Value: float64(n)}},
+		}})
+		req.Metadata = append(req.Metadata, &mimirpb.MetricMetadata{
+			MetricFamilyName: lbls.Get("__name__"), Help: fmt.Sprintf("help %d", n), Unit: "seconds", Type: mimirpb.COUNTER,
+		})
+	}
+	recs, _, err := ingest.RecordSerializerFromVersion(2).ToRecords("ingest", 0, "tenant", req, 64<<20)
+	require.NoError(t, err)
+	require.Len(t, recs, 1)
+	return recs[0].Value
+}
