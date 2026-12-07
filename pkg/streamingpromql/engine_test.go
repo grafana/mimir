@@ -18,6 +18,7 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/concurrency"
+	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
@@ -30,6 +31,7 @@ import (
 	"github.com/prometheus/prometheus/promql/parser/posrange"
 	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/util/annotations"
 	promstats "github.com/prometheus/prometheus/util/stats"
@@ -44,10 +46,12 @@ import (
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/storage/lazyquery"
 	"github.com/grafana/mimir/pkg/storage/series"
+	"github.com/grafana/mimir/pkg/streamingpromql/caching"
 	"github.com/grafana/mimir/pkg/streamingpromql/compat"
 	"github.com/grafana/mimir/pkg/streamingpromql/operators"
 	"github.com/grafana/mimir/pkg/streamingpromql/operators/aggregations"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize/plan"
+	rangevectorsplittingcache "github.com/grafana/mimir/pkg/streamingpromql/optimize/plan/rangevectorsplitting/cache"
 	"github.com/grafana/mimir/pkg/streamingpromql/planning"
 	"github.com/grafana/mimir/pkg/streamingpromql/planning/core"
 	mqetest "github.com/grafana/mimir/pkg/streamingpromql/testutils"
@@ -1568,9 +1572,11 @@ func TestInfoFunction_FetchMatchers(t *testing.T) {
 	}
 }
 
-// matcherCapturingQueryable records the matchers of each Select call, sorted, as strings.
+// matcherCapturingQueryable records the matchers and Limit hint of each Select call, sorted, as strings.
 type matcherCapturingQueryable struct {
+	mu               sync.Mutex
 	capturedMatchers [][]string
+	capturedLimits   []int
 	inner            storage.Queryable
 }
 
@@ -1602,13 +1608,636 @@ func (q *matcherCapturingQuerier) Select(ctx context.Context, sortSeries bool, h
 		captured = append(captured, m.String())
 	}
 	slices.Sort(captured)
+	limit := 0
+	if hints != nil {
+		limit = hints.Limit
+	}
+	q.queryable.mu.Lock()
 	q.queryable.capturedMatchers = append(q.queryable.capturedMatchers, captured)
+	q.queryable.capturedLimits = append(q.queryable.capturedLimits, limit)
+	q.queryable.mu.Unlock()
 
 	return q.inner.Select(ctx, sortSeries, hints, matchers...)
 }
 
 func (q *matcherCapturingQuerier) Close() error {
 	return q.inner.Close()
+}
+
+// deduplicatingMemoryTrackingQueryable mirrors querier.NewMemoryTrackingQueryable without creating
+// an import cycle on pkg/querier: it charges SeriesLabelsDeduplicator during Select, decrements via
+// MemoryTrackingSeriesSet.At, and releases any unconsumed label bytes on Querier.Close.
+type deduplicatingMemoryTrackingQueryable struct {
+	inner             storage.Queryable
+	metrics           *limiter.SeriesDeduplicatorMetrics
+	queryMetrics      *stats.QueryMetrics
+	maxChunkBytes     int
+	chunkBytesForLbls func(lbls labels.Labels) int
+	failOnPositiveLim func(ctx context.Context, dedup limiter.SeriesLabelsDeduplicator, tracker *limiter.MemoryConsumptionTracker) error
+}
+
+func (q *deduplicatingMemoryTrackingQueryable) Querier(mint, maxt int64) (storage.Querier, error) {
+	innerQ, err := q.inner.Querier(mint, maxt)
+	if err != nil {
+		return nil, err
+	}
+	return &deduplicatingMemoryTrackingQuerier{parent: q, inner: innerQ}, nil
+}
+
+type deduplicatingMemoryTrackingQuerier struct {
+	parent  *deduplicatingMemoryTrackingQueryable
+	inner   storage.Querier
+	mu      sync.Mutex
+	tracked []struct {
+		dedup   limiter.SeriesLabelsDeduplicator
+		tracker *limiter.MemoryConsumptionTracker
+	}
+}
+
+func (q *deduplicatingMemoryTrackingQuerier) Select(ctx context.Context, sortSeries bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
+	tracker, err := limiter.MemoryConsumptionTrackerFromContext(ctx)
+	if err != nil {
+		return storage.ErrSeriesSet(err)
+	}
+	dedup := limiter.NewSeriesLabelsDeduplicator(q.parent.metrics)
+	q.mu.Lock()
+	q.tracked = append(q.tracked, struct {
+		dedup   limiter.SeriesLabelsDeduplicator
+		tracker *limiter.MemoryConsumptionTracker
+	}{dedup: dedup, tracker: tracker})
+	q.mu.Unlock()
+
+	if hints != nil && hints.Limit > 0 && q.parent.failOnPositiveLim != nil {
+		if err := q.parent.failOnPositiveLim(ctx, dedup, tracker); err != nil {
+			return storage.ErrSeriesSet(err)
+		}
+	}
+
+	innerSet := q.inner.Select(ctx, sortSeries, hints, matchers...)
+	if innerSet.Err() != nil {
+		return innerSet
+	}
+
+	// Mirror multiQuerier.getQueriers: create a per-Select QueryLimiter whose rejection metric
+	// recording is suppressed when ctx carries ContextWithSuppressedRejectionMetrics.
+	var ql *limiter.QueryLimiter
+	if q.parent.maxChunkBytes > 0 {
+		qm := q.parent.queryMetrics
+		if limiter.RejectionMetricsSuppressed(ctx) {
+			qm = nil
+		}
+		ql = limiter.NewQueryLimiter(0, q.parent.maxChunkBytes, 0, 0, qm)
+	}
+
+	var buffered []storage.Series
+	for innerSet.Next() {
+		s := innerSet.At()
+		if _, err := dedup.Deduplicate(s.Labels(), tracker); err != nil {
+			return storage.ErrSeriesSet(err)
+		}
+		if ql != nil && q.parent.chunkBytesForLbls != nil {
+			s = &chunkByteLimitedSeries{Series: s, ql: ql, bytes: q.parent.chunkBytesForLbls(s.Labels())}
+		}
+		buffered = append(buffered, s)
+	}
+	if innerSet.Err() != nil {
+		return storage.ErrSeriesSet(innerSet.Err())
+	}
+
+	return series.NewMemoryTrackingSeriesSetWithDeduplicator(
+		series.NewConcreteSeriesSetFromUnsortedSeries(buffered),
+		tracker,
+		dedup,
+	)
+}
+
+type chunkByteLimitedSeries struct {
+	storage.Series
+	ql    *limiter.QueryLimiter
+	bytes int
+}
+
+func (s *chunkByteLimitedSeries) Iterator(it chunkenc.Iterator) chunkenc.Iterator {
+	if s.bytes > 0 {
+		if err := s.ql.AddChunkBytes(s.bytes); err != nil {
+			return series.NewErrIterator(err)
+		}
+	}
+	return s.Series.Iterator(it)
+}
+
+func (q *deduplicatingMemoryTrackingQuerier) LabelValues(ctx context.Context, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, annotations.Annotations, error) {
+	return q.inner.LabelValues(ctx, name, hints, matchers...)
+}
+
+func (q *deduplicatingMemoryTrackingQuerier) LabelNames(ctx context.Context, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, annotations.Annotations, error) {
+	return q.inner.LabelNames(ctx, hints, matchers...)
+}
+
+func (q *deduplicatingMemoryTrackingQuerier) Close() error {
+	err := q.inner.Close()
+	q.mu.Lock()
+	tracked := q.tracked
+	q.tracked = nil
+	q.mu.Unlock()
+	for _, t := range tracked {
+		t.dedup.Release(t.tracker)
+	}
+	return err
+}
+
+func TestInfoFunction_FilterPushdown(t *testing.T) {
+	// The cluster="dup" target_info series include unrelated over-fetched series with duplicate
+	// timestamps and native histograms; they must not error when metric only matches job="j1".
+	st := promqltest.LoadedStorage(t, `
+		load 1m
+			metric{job="j1", instance="i1"} 1+1x10
+			metric{job="j2", instance="i2"} 10+1x10
+			metric{job="a.1", instance="10.0.0.1:8080"} 20+1x10
+			metric{job="b+2", instance="10.0.0.2:8080"} 30+1x10
+			metric{job="pjob", instance="i1"} 40+1x10
+			metric{job="pjob"} 50+1x10
+			metric{job="dup_used", instance="i1"} 60+1x10
+			other{job="j1", instance="i1"} 100x10
+			other{job="j1", instance="i3"} 300x10
+			other{job="j2", instance="i2"} 200x10
+			q 0.9x10
+			non_info_metric{job="j1", instance="i1", cluster="a"} 1x10
+			target_info{job="j1", instance="i1", cluster="a", extra="e1"} 1x10
+			target_info{job="j2", instance="i2", cluster="a", extra="e2"} 1x10
+			target_info{job="a.1", instance="10.0.0.1:8080", cluster="meta"} 1x10
+			target_info{job="b+2", instance="10.0.0.2:8080", cluster="meta"} 1x10
+			target_info{job="pjob", instance="i1", cluster="partial", extra="with_inst"} 1x10
+			target_info{job="pjob", cluster="partial", extra="no_inst"} 1x10
+			target_info{cluster="noid", extra="orphan"} 1x10
+			target_info{job="only_info", instance="i9", cluster="only_info"} 1x10
+			target_info{job="unused", instance="u1", cluster="dup", ver="1"} 1x10
+			target_info{job="unused", instance="u1", cluster="dup", ver="2"} 1x10
+			target_info{job="unused_hist", instance="u2", cluster="dup"} {{schema:1 sum:10 count:9 buckets:[3 3 3]}}x10
+			target_info{job="dup_used", instance="i1", cluster="dup", ver="ok"} 1x10
+	`)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+
+	evalT := timestamp.Time(10 * 60 * 1000)
+	rangeStart := timestamp.Time(5 * 60 * 1000)
+	rangeEnd := evalT
+	step := time.Minute
+
+	runCompare := func(t *testing.T, storageQ storage.Queryable, expr string, isRange bool, configureOpts func(*EngineOpts), configureLimits func(*StaticQueryLimitsProvider)) *matcherCapturingQueryable {
+		t.Helper()
+
+		opts := NewTestEngineOpts()
+		limits := NewStaticQueryLimitsProvider()
+		if configureLimits != nil {
+			configureLimits(&limits)
+		}
+		opts.Limits = limits
+		opts.EnableDelayedNameRemovalPrometheusEngine = limits.EnableDelayedNameRemoval
+		if configureOpts != nil {
+			configureOpts(&opts)
+		}
+
+		planner, err := NewQueryPlanner(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
+		require.NoError(t, err)
+		var mqe *Engine
+		if opts.RangeVectorSplitting.Enabled {
+			cacheKeyGen := caching.NewCacheKeyGenerator(caching.VersioningAndItemTypePrefixGenerator("IR", 1), opts.CachePrefixGenerator, false)
+			irCache := rangevectorsplittingcache.NewCacheFactoryWithBackend(caching.NewInMemoryCache(), limits, cacheKeyGen, prometheus.NewRegistry(), log.NewNopLogger())
+			mqe, err = NewEngineWithCache(opts, stats.NewQueryMetrics(nil), planner, irCache)
+		} else {
+			mqe, err = NewEngine(opts, stats.NewQueryMetrics(nil), planner)
+		}
+		require.NoError(t, err)
+
+		promOpts := opts.PrometheusEngineOpts()
+		promOpts.Reg = nil
+		promEng := limiter.NewUnlimitedMemoryTrackerPromQLEngine(promql.NewEngine(promOpts))
+
+		capturing := &matcherCapturingQueryable{inner: storageQ}
+		ctx := user.InjectOrgID(t.Context(), "test")
+
+		var mqeRes, promRes *promql.Result
+		if isRange {
+			mqeQ, err := mqe.NewRangeQuery(ctx, capturing, nil, expr, rangeStart, rangeEnd, step)
+			require.NoError(t, err)
+			defer mqeQ.Close()
+			mqeRes = mqeQ.Exec(ctx)
+
+			promQ, err := promEng.NewRangeQuery(ctx, storageQ, nil, expr, rangeStart, rangeEnd, step)
+			require.NoError(t, err)
+			defer promQ.Close()
+			promRes = promQ.Exec(ctx)
+		} else {
+			mqeQ, err := mqe.NewInstantQuery(ctx, capturing, nil, expr, evalT)
+			require.NoError(t, err)
+			defer mqeQ.Close()
+			mqeRes = mqeQ.Exec(ctx)
+
+			promQ, err := promEng.NewInstantQuery(ctx, storageQ, nil, expr, evalT)
+			require.NoError(t, err)
+			defer promQ.Close()
+			promRes = promQ.Exec(ctx)
+		}
+
+		require.NoError(t, promRes.Err)
+		require.NoError(t, mqeRes.Err)
+		mqetest.RequireEqualResults(t, expr, promRes, mqeRes, false)
+		return capturing
+	}
+
+	t.Run("pushdown active", func(t *testing.T) {
+		cases := map[string]struct {
+			expr                   string
+			isRange                bool
+			enableDelayedName      bool
+			expectedFirstMatchers  []string
+			expectedSecondMatchers []string
+		}{
+			"direct vector selector": {
+				expr:                   `info(metric, {cluster="a"})`,
+				expectedFirstMatchers:  []string{`__name__="target_info"`, `cluster="a"`},
+				expectedSecondMatchers: []string{`__name__="metric"`, `instance=~"i1|i2"`, `job=~"j1|j2"`},
+			},
+			"multiple values with regex metacharacters": {
+				expr:                   `info(metric, {cluster="meta"})`,
+				expectedFirstMatchers:  []string{`__name__="target_info"`, `cluster="meta"`},
+				expectedSecondMatchers: []string{`__name__="metric"`, `instance=~"10\\.0\\.0\\.1:8080|10\\.0\\.0\\.2:8080"`, `job=~"a\\.1|b\\+2"`},
+			},
+			"partially present identifying label is omitted": {
+				expr:                   `info(metric, {cluster="partial"})`,
+				expectedFirstMatchers:  []string{`__name__="target_info"`, `cluster="partial"`},
+				expectedSecondMatchers: []string{`__name__="metric"`, `job="pjob"`},
+			},
+			"rate over range vector": {
+				expr:                   `info(rate(metric[5m]), {cluster="a"})`,
+				expectedFirstMatchers:  []string{`__name__="target_info"`, `cluster="a"`},
+				expectedSecondMatchers: []string{`__name__="metric"`, `instance=~"i1|i2"`, `job=~"j1|j2"`},
+			},
+			"rate over range vector with delayed name removal enabled": {
+				expr:                   `info(rate(metric[5m]), {cluster="a"})`,
+				enableDelayedName:      true,
+				expectedFirstMatchers:  []string{`__name__="target_info"`, `cluster="a"`},
+				expectedSecondMatchers: []string{`__name__="metric"`, `instance=~"i1|i2"`, `job=~"j1|j2"`},
+			},
+			"last_over_time over range vector": {
+				expr:                   `info(last_over_time(metric[5m]), {cluster="a"})`,
+				expectedFirstMatchers:  []string{`__name__="target_info"`, `cluster="a"`},
+				expectedSecondMatchers: []string{`__name__="metric"`, `instance=~"i1|i2"`, `job=~"j1|j2"`},
+			},
+			"quantile_over_time with literal scalar argument": {
+				expr:                   `info(quantile_over_time(0.9, metric[5m]), {cluster="a"})`,
+				expectedFirstMatchers:  []string{`__name__="target_info"`, `cluster="a"`},
+				expectedSecondMatchers: []string{`__name__="metric"`, `instance=~"i1|i2"`, `job=~"j1|j2"`},
+			},
+			"at modifier step invariant range query": {
+				expr:                   `info(metric @ 300, {cluster="a"})`,
+				isRange:                true,
+				expectedFirstMatchers:  []string{`__name__="target_info"`, `cluster="a"`},
+				expectedSecondMatchers: []string{`__name__="metric"`, `instance=~"i1|i2"`, `job=~"j1|j2"`},
+			},
+			"offset modifier": {
+				expr:                   `info(metric offset 1m, {cluster="a"})`,
+				expectedFirstMatchers:  []string{`__name__="target_info"`, `cluster="a"`},
+				expectedSecondMatchers: []string{`__name__="metric"`, `instance=~"i1|i2"`, `job=~"j1|j2"`},
+			},
+			"negative-only info name matcher appends synthetic info regex": {
+				expr:                   `info(metric, {__name__!="other_info", cluster="a"})`,
+				expectedFirstMatchers:  []string{`__name__!="other_info"`, `__name__=~".+_info"`, `cluster="a"`},
+				expectedSecondMatchers: []string{`__name__="metric"`, `instance=~"i1|i2"`, `job=~"j1|j2"`},
+			},
+			"over-fetched unrelated info series with duplicate timestamps or histograms are ignored": {
+				expr:                   `info(metric, {cluster="dup"})`,
+				expectedFirstMatchers:  []string{`__name__="target_info"`, `cluster="dup"`},
+				expectedSecondMatchers: []string{`__name__="metric"`, `instance=~"i1|u1|u2"`, `job=~"dup_used|unused|unused_hist"`},
+			},
+		}
+
+		for name, tc := range cases {
+			t.Run(name, func(t *testing.T) {
+				capturing := runCompare(t, st, tc.expr, tc.isRange, nil, func(l *StaticQueryLimitsProvider) {
+					l.EnableDelayedNameRemoval = tc.enableDelayedName
+				})
+				require.Len(t, capturing.capturedMatchers, 2)
+				require.Equal(t, tc.expectedFirstMatchers, capturing.capturedMatchers[0])
+				require.Equal(t, 256, capturing.capturedLimits[0])
+				require.Equal(t, tc.expectedSecondMatchers, capturing.capturedMatchers[1])
+				require.Equal(t, 0, capturing.capturedLimits[1])
+			})
+		}
+	})
+
+	t.Run("enclosing binary op outer matchers narrow speculative info lookup", func(t *testing.T) {
+		// Disable compile-time matcher propagation so job and instance constraints arrive dynamically
+		// via runtime outerMatchers from the enclosing binary op (which evaluates LHS before RHS).
+		capturing := runCompare(t, st, `other{job="j1"} + on(job, instance) info(metric, {cluster="a"})`, false, func(o *EngineOpts) {
+			o.EnablePropagateMatchers = false
+		}, nil)
+		require.Len(t, capturing.capturedMatchers, 3)
+		require.Equal(t, []string{`__name__="other"`, `job="j1"`}, capturing.capturedMatchers[0])
+		require.Equal(t, []string{`__name__="target_info"`, `cluster="a"`, `instance=~"i1|i3"`, `job=~"j1"`}, capturing.capturedMatchers[1])
+		require.Equal(t, 256, capturing.capturedLimits[1])
+		require.Equal(t, []string{`__name__="metric"`, `instance="i1"`, `instance=~"i1|i3"`, `job="j1"`, `job=~"j1"`}, capturing.capturedMatchers[2])
+		require.Equal(t, 0, capturing.capturedLimits[2])
+	})
+
+	t.Run("short-circuit cases", func(t *testing.T) {
+		t.Run("zero matching info series skips inner select", func(t *testing.T) {
+			capturing := runCompare(t, st, `info(metric, {cluster="missing"})`, false, nil, nil)
+			require.Equal(t, [][]string{{`__name__="target_info"`, `cluster="missing"`}}, capturing.capturedMatchers)
+			require.Equal(t, []int{256}, capturing.capturedLimits)
+		})
+
+		t.Run("non-identifying-only info series skips inner select", func(t *testing.T) {
+			capturing := runCompare(t, st, `info(metric, {cluster="noid"})`, false, nil, nil)
+			require.Equal(t, [][]string{{`__name__="target_info"`, `cluster="noid"`}}, capturing.capturedMatchers)
+			require.Equal(t, []int{256}, capturing.capturedLimits)
+		})
+
+		t.Run("narrowed inner returning zero series succeeds under pedantic mode", func(t *testing.T) {
+			capturing := runCompare(t, st, `info(metric, {cluster="only_info"})`, false, nil, nil)
+			require.Equal(t, [][]string{
+				{`__name__="target_info"`, `cluster="only_info"`},
+				{`__name__="metric"`, `instance="i9"`, `job="only_info"`},
+			}, capturing.capturedMatchers)
+			require.Equal(t, []int{256, 0}, capturing.capturedLimits)
+		})
+	})
+
+	t.Run("overflow above 255 info series falls back cleanly with memory tracking", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("load 1m\n")
+		for i := range 256 {
+			fmt.Fprintf(&sb, "\ttarget_info{job=\"j%03d\", instance=\"i%03d\", env=\"many\"} 1x10\n", i, i)
+		}
+		sb.WriteString("\tmetric{job=\"j000\", instance=\"i000\"} 42x10\n")
+		sb.WriteString("\tmetric{job=\"j001\", instance=\"i001\"} 43x10\n")
+
+		overflowSt := promqltest.LoadedStorage(t, sb.String())
+		t.Cleanup(func() { require.NoError(t, overflowSt.Close()) })
+
+		memQ := &deduplicatingMemoryTrackingQueryable{
+			inner:   overflowSt,
+			metrics: limiter.NewSeriesDeduplicatorMetrics(prometheus.NewPedanticRegistry()),
+		}
+		// Run with Pedantic: true (default in NewTestEngineOpts) so any leaked label memory panics.
+		capturing := runCompare(t, memQ, `info(metric, {env="many"})`, false, nil, nil)
+
+		// Expect: (1) speculative target_info with Limit=256 (aborted on 256th series),
+		// (2) fallback inner metric select with Limit=0, (3) fallback narrowed target_info with Limit=0.
+		require.Len(t, capturing.capturedMatchers, 3)
+		require.Equal(t, []string{`__name__="target_info"`, `env="many"`}, capturing.capturedMatchers[0])
+		require.Equal(t, 256, capturing.capturedLimits[0])
+		require.Equal(t, []string{`__name__="metric"`}, capturing.capturedMatchers[1])
+		require.Equal(t, 0, capturing.capturedLimits[1])
+		require.Equal(t, []string{`__name__="target_info"`, `env="many"`, `instance=~"(i000|i001)"`, `job=~"(j000|j001)"`}, func() []string {
+			// generateInfoMatchers iterates a map so regex alternative order is non-deterministic;
+			// normalize only for the assertion below.
+			got := slices.Clone(capturing.capturedMatchers[2])
+			for idx, m := range got {
+				if m == `instance=~"(i001|i000)"` {
+					got[idx] = `instance=~"(i000|i001)"`
+				}
+				if m == `job=~"(j001|j000)"` {
+					got[idx] = `job=~"(j000|j001)"`
+				}
+			}
+			return got
+		}())
+		require.Equal(t, 0, capturing.capturedLimits[2])
+	})
+
+	t.Run("tight storage limit error on speculative select falls back cleanly with memory tracking", func(t *testing.T) {
+		reg := prometheus.NewPedanticRegistry()
+		queryMetrics := stats.NewQueryMetrics(reg)
+		memQ := &deduplicatingMemoryTrackingQueryable{
+			inner:   st,
+			metrics: limiter.NewSeriesDeduplicatorMetrics(prometheus.NewPedanticRegistry()),
+			failOnPositiveLim: func(ctx context.Context, dedup limiter.SeriesLabelsDeduplicator, tracker *limiter.MemoryConsumptionTracker) error {
+				qm := queryMetrics
+				if limiter.RejectionMetricsSuppressed(ctx) {
+					qm = nil
+				}
+				ql := limiter.NewQueryLimiter(5, 0, 0, 0, qm)
+				// Simulate charging several series before hitting the per-query series limit mid-Select.
+				for i := range 6 {
+					lbls := labels.FromStrings("__name__", "target_info", "id", fmt.Sprint(i))
+					if _, err := dedup.Deduplicate(lbls, tracker); err != nil {
+						return err
+					}
+					if err := ql.AddSeries(lbls); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		}
+
+		capturing := runCompare(t, memQ, `info(metric, {cluster="a"})`, false, nil, nil)
+		require.Len(t, capturing.capturedMatchers, 3)
+		require.Equal(t, 256, capturing.capturedLimits[0])
+		require.Equal(t, []string{`__name__="metric"`}, capturing.capturedMatchers[1])
+		require.Equal(t, 0, capturing.capturedLimits[1])
+		require.Equal(t, 0, capturing.capturedLimits[2])
+		require.Equal(t, float64(0), testutil.ToFloat64(queryMetrics.QueriesRejectedTotal.WithLabelValues(stats.RejectReasonMaxSeries)), "recovered speculative limit error must not increment cortex_querier_queries_rejected_total")
+	})
+
+	t.Run("deferred sample limit error during speculative info read falls back to narrowed info select", func(t *testing.T) {
+		// target_info{instance="i0"} sorts before i1 and does not join metric{instance="i1"}.
+		// Reading chunks for i0 triggers a deferred chunk-bytes limit error on the speculative stream.
+		deferredSt := promqltest.LoadedStorage(t, `
+			load 1m
+				metric{job="j1", instance="i1"} 42x10
+				target_info{job="j1", instance="i0", cluster="a", extra="unused"} 1x10
+				target_info{job="j1", instance="i1", cluster="a", extra="used"} 1x10
+		`)
+		t.Cleanup(func() { require.NoError(t, deferredSt.Close()) })
+
+		t.Run("recoverable when only non-joining targets exceed limit", func(t *testing.T) {
+			reg := prometheus.NewPedanticRegistry()
+			queryMetrics := stats.NewQueryMetrics(reg)
+			memQ := &deduplicatingMemoryTrackingQueryable{
+				inner:         deferredSt,
+				metrics:       limiter.NewSeriesDeduplicatorMetrics(prometheus.NewPedanticRegistry()),
+				queryMetrics:  queryMetrics,
+				maxChunkBytes: 50,
+				chunkBytesForLbls: func(lbls labels.Labels) int {
+					if lbls.Get("__name__") == "target_info" && lbls.Get("instance") == "i0" {
+						return 100
+					}
+					return 10
+				},
+			}
+
+			opts := NewTestEngineOpts()
+			opts.Limits = NewStaticQueryLimitsProvider()
+			planner, err := NewQueryPlanner(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
+			require.NoError(t, err)
+			mqe, err := NewEngine(opts, queryMetrics, planner)
+			require.NoError(t, err)
+
+			capturing := &matcherCapturingQueryable{inner: memQ}
+			ctx := user.InjectOrgID(t.Context(), "test")
+			mqeQ, err := mqe.NewInstantQuery(ctx, capturing, nil, `info(metric, {cluster="a"})`, evalT)
+			require.NoError(t, err)
+			defer mqeQ.Close()
+			mqeRes := mqeQ.Exec(ctx)
+			require.NoError(t, mqeRes.Err)
+
+			promOpts := opts.PrometheusEngineOpts()
+			promOpts.Reg = nil
+			promEng := limiter.NewUnlimitedMemoryTrackerPromQLEngine(promql.NewEngine(promOpts))
+			promQ, err := promEng.NewInstantQuery(ctx, deferredSt, nil, `info(metric, {cluster="a"})`, evalT)
+			require.NoError(t, err)
+			defer promQ.Close()
+			promRes := promQ.Exec(ctx)
+			require.NoError(t, promRes.Err)
+			mqetest.RequireEqualResults(t, `info(metric, {cluster="a"})`, promRes, mqeRes, false)
+
+			// Expect: (1) speculative target_info (Limit=256), (2) narrowed metric (Limit=0),
+			// (3) non-speculative narrowed fallback target_info for i1 only (Limit=0, metric NOT re-selected).
+			require.Len(t, capturing.capturedMatchers, 3)
+			require.Equal(t, 256, capturing.capturedLimits[0])
+			require.Contains(t, capturing.capturedMatchers[1], `__name__="metric"`)
+			require.Equal(t, 0, capturing.capturedLimits[1])
+			require.Equal(t, []string{`__name__="target_info"`, `cluster="a"`, `instance="i1"`, `job="j1"`}, capturing.capturedMatchers[2])
+			require.Equal(t, 0, capturing.capturedLimits[2])
+			require.Equal(t, float64(0), testutil.ToFloat64(queryMetrics.QueriesRejectedTotal.WithLabelValues(stats.RejectReasonMaxChunkBytes)))
+			require.Equal(t, float64(0), testutil.ToFloat64(queryMetrics.QueriesRejectedTotal.WithLabelValues(stats.RejectReasonMaxEstimatedQueryMemoryConsumption)))
+		})
+
+		t.Run("non-recoverable when joining target also exceeds limit still records rejection once", func(t *testing.T) {
+			reg := prometheus.NewPedanticRegistry()
+			queryMetrics := stats.NewQueryMetrics(reg)
+			memQ := &deduplicatingMemoryTrackingQueryable{
+				inner:         deferredSt,
+				metrics:       limiter.NewSeriesDeduplicatorMetrics(prometheus.NewPedanticRegistry()),
+				queryMetrics:  queryMetrics,
+				maxChunkBytes: 50,
+				chunkBytesForLbls: func(lbls labels.Labels) int {
+					if lbls.Get("__name__") == "target_info" {
+						return 100
+					}
+					return 10
+				},
+			}
+
+			opts := NewTestEngineOpts()
+			opts.Limits = NewStaticQueryLimitsProvider()
+			planner, err := NewQueryPlanner(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
+			require.NoError(t, err)
+			mqe, err := NewEngine(opts, queryMetrics, planner)
+			require.NoError(t, err)
+
+			ctx := user.InjectOrgID(t.Context(), "test")
+			mqeQ, err := mqe.NewInstantQuery(ctx, memQ, nil, `info(metric, {cluster="a"})`, evalT)
+			require.NoError(t, err)
+			defer mqeQ.Close()
+			mqeRes := mqeQ.Exec(ctx)
+			require.Error(t, mqeRes.Err)
+			require.ErrorContains(t, mqeRes.Err, "err-mimir-max-chunks-bytes-per-query")
+			require.Equal(t, float64(1), testutil.ToFloat64(queryMetrics.QueriesRejectedTotal.WithLabelValues(stats.RejectReasonMaxChunkBytes)), "non-recoverable narrowed fallback failure must record rejection metric once")
+		})
+	})
+
+	t.Run("eligibility exclusions", func(t *testing.T) {
+		cases := map[string]struct {
+			expr              string
+			isRange           bool
+			eagerLoad         bool
+			enableDelayedName bool
+			enableSplit       bool
+			expectInnerFirst  bool
+			expectedFirstName string
+		}{
+			"empty-matching data label matcher": {
+				expr:              `info(metric, {cluster=~".*"})`,
+				expectInnerFirst:  true,
+				expectedFirstName: `__name__="metric"`,
+			},
+			"omitted data label matcher": {
+				expr:              `info(metric)`,
+				expectInnerFirst:  true,
+				expectedFirstName: `__name__="metric"`,
+			},
+			"non-exact inner metric name": {
+				expr:              `info({__name__=~"metric.*"}, {cluster="a"})`,
+				expectInnerFirst:  true,
+				expectedFirstName: `__name__=~"metric.*"`,
+			},
+			"absent_over_time excluded": {
+				expr:              `info(absent_over_time(metric[5m]), {cluster="a"})`,
+				expectInnerFirst:  true,
+				expectedFirstName: `__name__="metric"`,
+			},
+			"non-literal scalar arg in quantile_over_time": {
+				expr:             `info(quantile_over_time(scalar(q), metric[5m]), {cluster="a"})`,
+				expectInnerFirst: true,
+			},
+			"both job and instance exact on inner": {
+				expr:              `info(metric{job="j1", instance="i1"}, {cluster="a"})`,
+				expectInnerFirst:  true,
+				expectedFirstName: `__name__="metric"`,
+			},
+			"EagerLoadSelectors enabled": {
+				expr:      `info(metric, {cluster="a"})`,
+				eagerLoad: true,
+			},
+			"delayed name removal enabled on rate(target_info[5m])": {
+				// Under delayed name removal, rate(target_info[5m]) still carries __name__="target_info"
+				// when InfoFunction.identifyIgnoreSeries runs, so those series are passed through unchanged.
+				expr:              `info(rate(target_info[5m]), {cluster="a"})`,
+				enableDelayedName: true,
+				expectInnerFirst:  true,
+				expectedFirstName: `__name__="target_info"`,
+			},
+			"first_over_time on target_info preserves metric name": {
+				expr:              `info(first_over_time(target_info[5m]), {cluster="a"})`,
+				expectInnerFirst:  true,
+				expectedFirstName: `__name__="target_info"`,
+			},
+			"empty-matching info name regex with rate and delayed name removal disabled": {
+				// When __name__ is stripped before info(), effectiveNameMatchers matches "", so every
+				// inner series is ignored and passed through unchanged.
+				expr:              `info(rate(metric[5m]), {__name__=~"target_info|", cluster="a"})`,
+				enableDelayedName: false,
+				expectInnerFirst:  true,
+				expectedFirstName: `__name__="metric"`,
+			},
+			"CSE shared selector": {
+				expr: `info(metric, {cluster="a"}) + metric`,
+			},
+			"RangeVectorSplitting enabled": {
+				// RangeVectorSplitting rewrites instant range-vector functions whose range exceeds
+				// SplitInterval into FunctionOverRangeVectorSplit, which is excluded from pushdown.
+				expr:        `info(sum_over_time(metric[5m]), {cluster="a"})`,
+				isRange:     false,
+				enableSplit: true,
+			},
+		}
+
+		for name, tc := range cases {
+			t.Run(name, func(t *testing.T) {
+				capturing := runCompare(t, st, tc.expr, tc.isRange, func(o *EngineOpts) {
+					o.EagerLoadSelectors = tc.eagerLoad
+					if tc.enableSplit {
+						o.RangeVectorSplitting.Enabled = true
+						o.RangeVectorSplitting.SplitInterval = 2 * time.Minute
+					}
+				}, func(l *StaticQueryLimitsProvider) {
+					l.EnableDelayedNameRemoval = tc.enableDelayedName
+				})
+
+				// None of the excluded cases should ever issue a bounded speculative select (Limit > 0).
+				for _, lim := range capturing.capturedLimits {
+					require.Equal(t, 0, lim, "excluded case must not issue speculative bounded select")
+				}
+				if tc.expectInnerFirst && tc.expectedFirstName != "" {
+					require.NotEmpty(t, capturing.capturedMatchers)
+					require.Contains(t, capturing.capturedMatchers[0], tc.expectedFirstName)
+				}
+			})
+		}
+	})
 }
 
 func TestMemoryConsumptionLimit_SingleQueries(t *testing.T) {

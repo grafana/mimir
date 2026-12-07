@@ -583,6 +583,27 @@ func (e *EncodedOperatorEvaluationStats) Decode(ctx context.Context, memoryConsu
 	return decoded, nil
 }
 
+// Reset zeroes all per-step counters in place and releases any lazily allocated per-node
+// slices, allowing the owning operator to reuse this instance after an aborted speculative load.
+func (s *OperatorEvaluationStats) Reset() {
+	s.allSeries.reset()
+
+	for _, subset := range s.subsets {
+		subset.reset()
+	}
+}
+
+// SetMemoryConsumptionTracker updates the tracker used for subsequent lazy allocations and releases.
+// Callers must ensure tracker shares accounting with the original tracker (e.g. a speculative view).
+func (s *OperatorEvaluationStats) SetMemoryConsumptionTracker(tracker *limiter.MemoryConsumptionTracker) {
+	s.memoryConsumptionTracker = tracker
+	s.allSeries.memoryConsumptionTracker = tracker
+
+	for _, subset := range s.subsets {
+		subset.memoryConsumptionTracker = tracker
+	}
+}
+
 func (s *OperatorEvaluationStats) Close() {
 	s.allSeries.Close()
 
@@ -931,6 +952,19 @@ func (e *EncodedSubsetStats) decode(timeRange QueryTimeRange, memoryConsumptionT
 	}, nil
 }
 
+func (s *subsetStats) reset() {
+	clear(s.samplesProcessedPerStep)
+	clear(s.samplesReadIfSubsequentStep)
+	clear(s.samplesReadIfFirstStep)
+
+	for nodeId, node := range s.samplesPerNode {
+		Int64SlicePool.Put(&node.samplesProcessedPerStep, s.memoryConsumptionTracker)
+		Int64SlicePool.Put(&node.samplesReadIfSubsequentStep, s.memoryConsumptionTracker)
+		Int64SlicePool.Put(&node.samplesReadIfFirstStep, s.memoryConsumptionTracker)
+		delete(s.samplesPerNode, nodeId)
+	}
+}
+
 func (s *subsetStats) Close() {
 	Int64SlicePool.Put(&s.samplesProcessedPerStep, s.memoryConsumptionTracker)
 	Int64SlicePool.Put(&s.samplesReadIfSubsequentStep, s.memoryConsumptionTracker)
@@ -957,11 +991,14 @@ func (s *subsetStats) getOrCreateForNode(nodeId int64) (*nodeSamples, error) {
 
 		samplesPerNode.samplesReadIfSubsequentStep, err = Int64SlicePool.Get(s.stepCount, s.memoryConsumptionTracker)
 		if err != nil {
+			Int64SlicePool.Put(&samplesPerNode.samplesProcessedPerStep, s.memoryConsumptionTracker)
 			return nil, err
 		}
 
 		samplesPerNode.samplesReadIfFirstStep, err = Int64SlicePool.Get(s.stepCount, s.memoryConsumptionTracker)
 		if err != nil {
+			Int64SlicePool.Put(&samplesPerNode.samplesProcessedPerStep, s.memoryConsumptionTracker)
+			Int64SlicePool.Put(&samplesPerNode.samplesReadIfSubsequentStep, s.memoryConsumptionTracker)
 			return nil, err
 		}
 

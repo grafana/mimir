@@ -30,10 +30,11 @@ type InstantVectorSelector struct {
 	ReturnSampleTimestamps                   bool // true if this operator is wrapped directly in the timestamp() function and so should return the underlying sample timestamps.
 	ReturnSampleTimestampsPreserveHistograms bool // Used for info() function to preserve histograms in info metrics while making the floats reflect timestamps.
 
-	chunkIterator    chunkenc.Iterator
-	memoizedIterator *storage.MemoizedSeriesIterator
-	evaluationStats  *types.OperatorEvaluationStats
-	planningNodeId   int64
+	chunkIterator      chunkenc.Iterator
+	memoizedIterator   *storage.MemoizedSeriesIterator
+	evaluationStats    *types.OperatorEvaluationStats
+	planningNodeId     int64
+	speculativeTracker *limiter.MemoryConsumptionTracker
 
 	// metricNames captures the metric name of each series in SeriesMetadata, so that the smoothed
 	// modifier can emit per-series annotations once the series data has been examined in NextSeries
@@ -81,6 +82,56 @@ func (v *InstantVectorSelector) SeriesMetadata(ctx context.Context, matchers typ
 	return metadata, nil
 }
 
+// SeriesMetadataWithLimit delegates to Selector.SeriesMetadataWithLimit and captures metric names
+// for smoothed annotations when the bounded select succeeds without overflowing.
+func (v *InstantVectorSelector) SeriesMetadataWithLimit(ctx context.Context, matchers types.Matchers, maxSeries int) ([]types.SeriesMetadata, bool, error) {
+	metadata, overflow, err := v.Selector.SeriesMetadataWithLimit(ctx, matchers, maxSeries)
+	if err != nil || overflow {
+		return nil, overflow, err
+	}
+
+	v.speculativeTracker = v.MemoryConsumptionTracker.NewSpeculativeTracker()
+	if v.evaluationStats != nil && v.speculativeTracker != nil {
+		v.evaluationStats.SetMemoryConsumptionTracker(v.speculativeTracker)
+	}
+
+	if v.metricNames != nil {
+		v.metricNames.CaptureMetricNames(metadata)
+	}
+
+	return metadata, false, nil
+}
+
+// ResetAfterAbortedLoad resets this selector after a speculative load or sample read is aborted,
+// allowing a subsequent non-speculative SeriesMetadata + NextSeries pass with clean state.
+func (v *InstantVectorSelector) ResetAfterAbortedLoad() {
+	v.Selector.ResetAfterAbortedLoad()
+	v.speculativeTracker = nil
+	v.currentSeriesIndex = 0
+	v.chunkIterator = nil
+	v.memoizedIterator = nil
+	v.annos = nil
+	if v.metricNames != nil {
+		v.metricNames = &operators.MetricNames{}
+	}
+	if v.evaluationStats != nil {
+		v.evaluationStats.Reset()
+		v.evaluationStats.SetMemoryConsumptionTracker(v.MemoryConsumptionTracker)
+	}
+}
+
+func (v *InstantVectorSelector) activeMemoryTracker() *limiter.MemoryConsumptionTracker {
+	if v.speculativeTracker != nil {
+		return v.speculativeTracker
+	}
+	return v.MemoryConsumptionTracker
+}
+
+func nextSeriesError(data types.InstantVectorSeriesData, tracker *limiter.MemoryConsumptionTracker, err error) (types.InstantVectorSeriesData, error) {
+	types.PutInstantVectorSeriesData(data, tracker)
+	return types.InstantVectorSeriesData{}, err
+}
+
 func (v *InstantVectorSelector) NextSeries(ctx context.Context) (types.InstantVectorSeriesData, error) {
 	if v.memoizedIterator == nil {
 		v.memoizedIterator = storage.NewMemoizedEmptyIterator(v.Selector.LookbackDelta.Milliseconds() - 1) // -1 to exclude samples on the lower boundary of the range.
@@ -98,6 +149,7 @@ func (v *InstantVectorSelector) NextSeries(ctx context.Context) (types.InstantVe
 
 	v.memoizedIterator.Reset(v.chunkIterator)
 
+	tracker := v.activeMemoryTracker()
 	data := types.InstantVectorSeriesData{}
 
 	// Keep track of the last histogram we saw.
@@ -134,7 +186,7 @@ func (v *InstantVectorSelector) NextSeries(ctx context.Context) (types.InstantVe
 		switch valueType {
 		case chunkenc.ValNone:
 			if v.memoizedIterator.Err() != nil {
-				return types.InstantVectorSeriesData{}, v.memoizedIterator.Err()
+				return nextSeriesError(data, tracker, v.memoizedIterator.Err())
 			}
 		case chunkenc.ValFloat:
 			t, f = v.memoizedIterator.At()
@@ -148,7 +200,7 @@ func (v *InstantVectorSelector) NextSeries(ctx context.Context) (types.InstantVe
 			}
 
 		default:
-			return types.InstantVectorSeriesData{}, fmt.Errorf("streaming PromQL engine: unknown value type %s", valueType.String())
+			return nextSeriesError(data, tracker, fmt.Errorf("streaming PromQL engine: unknown value type %s", valueType.String()))
 		}
 
 		if valueType == chunkenc.ValNone || t > ts {
@@ -209,7 +261,7 @@ func (v *InstantVectorSelector) NextSeries(ctx context.Context) (types.InstantVe
 							v.annos.Add(annotations.NewMixedExponentialCustomHistogramsWarning(v.metricNames.GetMetricNameForSeries(seriesIndex), v.ExpressionPosition()))
 							continue
 						}
-						return types.InstantVectorSeriesData{}, err
+						return nextSeriesError(data, tracker, err)
 					}
 					h = interpolated
 					hInterpolated = true
@@ -254,8 +306,8 @@ func (v *InstantVectorSelector) NextSeries(ctx context.Context) (types.InstantVe
 				remainingStepCount := v.Selector.TimeRange.StepCount - int(v.Selector.TimeRange.PointIndex(stepT)) // Only get a slice for the number of points remaining in the query range.
 
 				var err error
-				if data.Histograms, err = types.HPointSlicePool.Get(remainingStepCount, v.MemoryConsumptionTracker); err != nil {
-					return types.InstantVectorSeriesData{}, err
+				if data.Histograms, err = types.HPointSlicePool.Get(remainingStepCount, tracker); err != nil {
+					return nextSeriesError(data, tracker, err)
 				}
 			}
 
@@ -279,7 +331,7 @@ func (v *InstantVectorSelector) NextSeries(ctx context.Context) (types.InstantVe
 			// For consistency with Prometheus' engine, we convert each histogram point to an equivalent number of float points.
 			sampleCount := types.EquivalentFloatSampleCount(h)
 			if err := v.evaluationStats.TrackSampleForInstantVectorSelector(stepT, sampleCount, matchesSubsets, v.planningNodeId); err != nil {
-				return types.InstantVectorSeriesData{}, err
+				return nextSeriesError(data, tracker, err)
 			}
 		} else {
 			// Only create the slice once we know the series is a histogram or not.
@@ -287,19 +339,19 @@ func (v *InstantVectorSelector) NextSeries(ctx context.Context) (types.InstantVe
 				remainingStepCount := v.Selector.TimeRange.StepCount - int(v.Selector.TimeRange.PointIndex(stepT)) // Only get a slice for the number of points remaining in the query range.
 
 				var err error
-				if data.Floats, err = types.FPointSlicePool.Get(remainingStepCount, v.MemoryConsumptionTracker); err != nil {
-					return types.InstantVectorSeriesData{}, err
+				if data.Floats, err = types.FPointSlicePool.Get(remainingStepCount, tracker); err != nil {
+					return nextSeriesError(data, tracker, err)
 				}
 			}
 			if err := v.evaluationStats.TrackSampleForInstantVectorSelector(stepT, 1, matchesSubsets, v.planningNodeId); err != nil {
-				return types.InstantVectorSeriesData{}, err
+				return nextSeriesError(data, tracker, err)
 			}
 			data.Floats = append(data.Floats, promql.FPoint{T: stepT, F: f})
 		}
 	}
 
 	if v.memoizedIterator.Err() != nil {
-		return types.InstantVectorSeriesData{}, v.memoizedIterator.Err()
+		return nextSeriesError(data, tracker, v.memoizedIterator.Err())
 	}
 
 	return data, nil
@@ -321,6 +373,10 @@ func (v *InstantVectorSelector) AfterPrepare(ctx context.Context) error {
 func (v *InstantVectorSelector) FinishedReading(ctx context.Context) error {
 	v.memoizedIterator = nil
 	v.chunkIterator = nil
+	v.speculativeTracker = nil
+	if v.evaluationStats != nil {
+		v.evaluationStats.SetMemoryConsumptionTracker(v.MemoryConsumptionTracker)
+	}
 
 	v.Selector.FinishedReading(ctx)
 	v.Selector.Close()
@@ -334,10 +390,12 @@ func (v *InstantVectorSelector) Finalize(ctx context.Context) (*types.OperatorEv
 }
 
 func (v *InstantVectorSelector) Close() {
+	v.speculativeTracker = nil
 	// If the query fails, then FinishedReading above won't be called, so make sure to close the selector.
 	v.Selector.Close()
 
 	if v.evaluationStats != nil {
+		v.evaluationStats.SetMemoryConsumptionTracker(v.MemoryConsumptionTracker)
 		v.evaluationStats.Close()
 		v.evaluationStats = nil
 	}
