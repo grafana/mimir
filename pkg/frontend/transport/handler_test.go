@@ -1149,7 +1149,7 @@ func TestQueryStatsLogFieldsDocumentedInRunbook(t *testing.T) {
 	ctx = api.ContextWithReadConsistencyMaxDelay(ctx, time.Minute)
 
 	logger := &testLogger{}
-	handler := NewHandler(HandlerConfig{QueryStatsEnabled: true, MaxBodySize: 1024}, roundTripper, logger, prometheus.NewRegistry())
+	handler := NewHandler(HandlerConfig{QueryStatsEnabled: true, QueryStatsMemoryTrackingEnabled: true, MaxBodySize: 1024}, roundTripper, logger, prometheus.NewRegistry())
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/query?query=up&start=1&end=2&step=1", nil)
 	req = req.WithContext(ctx)

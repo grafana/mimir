@@ -27,6 +27,7 @@ import (
 	"math"
 	"math/bits"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -121,7 +122,38 @@ func serverErrorFromLine(line []byte) error {
 	return fmt.Errorf("%w: %s", ErrServerError, msg)
 }
 
-func legalKey(key string) bool {
+func nextPowerTwo(n int) int {
+	if n <= 1 {
+		return 1
+	}
+	u := uint(n - 1)
+	return 1 << bits.Len(u)
+}
+
+var (
+	crlf                = []byte("\r\n")
+	metaNop             = []byte("mn\r\n")
+	resultOK            = []byte("OK\r\n")
+	resultMetaNop       = []byte("MN\r\n")
+	resultMetaNotStored = []byte("NS\r\n")
+	resultStored        = []byte("STORED\r\n")
+	resultNotStored     = []byte("NOT_STORED\r\n")
+	resultExists        = []byte("EXISTS\r\n")
+	resultNotFound      = []byte("NOT_FOUND\r\n")
+	resultDeleted       = []byte("DELETED\r\n")
+	resultEnd           = []byte("END\r\n")
+	resultOk            = []byte("OK\r\n")
+	resultTouched       = []byte("TOUCHED\r\n")
+
+	resultClientErrorPrefix = []byte("CLIENT_ERROR ")
+	resultServerErrorPrefix = []byte("SERVER_ERROR ")
+	versionPrefix           = []byte("VERSION")
+	valuePrefix             = []byte("VALUE ")
+)
+
+// LegalKey returns true if the provided string is an allowed Memcached
+// key, false otherwise.
+func LegalKey(key string) bool {
 	if len(key) > 250 {
 		return false
 	}
@@ -132,32 +164,6 @@ func legalKey(key string) bool {
 	}
 	return true
 }
-
-func nextPowerTwo(n int) int {
-	if n <= 1 {
-		return 1
-	}
-	u := uint(n - 1)
-	return 1 << bits.Len(u)
-}
-
-var (
-	crlf            = []byte("\r\n")
-	resultOK        = []byte("OK\r\n")
-	resultStored    = []byte("STORED\r\n")
-	resultNotStored = []byte("NOT_STORED\r\n")
-	resultExists    = []byte("EXISTS\r\n")
-	resultNotFound  = []byte("NOT_FOUND\r\n")
-	resultDeleted   = []byte("DELETED\r\n")
-	resultEnd       = []byte("END\r\n")
-	resultOk        = []byte("OK\r\n")
-	resultTouched   = []byte("TOUCHED\r\n")
-
-	resultClientErrorPrefix = []byte("CLIENT_ERROR ")
-	resultServerErrorPrefix = []byte("SERVER_ERROR ")
-	versionPrefix           = []byte("VERSION")
-	valuePrefix             = []byte("VALUE ")
-)
 
 // New returns a memcache client using the provided server(s)
 // with equal weight. If a server is listed multiple times,
@@ -257,6 +263,12 @@ type Client struct {
 type Item struct {
 	// Key is the Item's key (250 bytes maximum).
 	Key string
+
+	// ShardKey is the Item's optional key used to pick its server. This
+	// field is not populated for items read from cache. It is only used
+	// for items to be stored in the cache. If not set, the per-method call
+	// shard key option or the Item's Key is used to pick its server.
+	ShardKey string
 
 	// Value is the Item's value.
 	Value []byte
@@ -536,9 +548,14 @@ func (c *Client) getConn(addr net.Addr) (*conn, error) {
 }
 
 func (c *Client) onItem(item *Item, shardKey string, fn func(*Client, *bufio.ReadWriter, *Item) error) error {
-	if !legalKey(item.Key) || !legalShardKey(shardKey) {
+	if !LegalKey(item.Key) || !LegalShardKey(item.ShardKey) || !LegalShardKey(shardKey) {
 		return ErrMalformedKey
 	}
+
+	if item.ShardKey != "" {
+		shardKey = item.ShardKey
+	}
+
 	addr, err := c.selector.PickServer(selectorKey(item.Key, shardKey))
 	if err != nil {
 		return err
@@ -585,7 +602,7 @@ func (c *Client) Touch(key string, seconds int32, opts ...Option) (err error) {
 // withKeyAddr validates itemKey and shardKey, and calls fn with the address of
 // the server that handles the call.
 func (c *Client) withKeyAddr(itemKey, shardKey string, fn func(net.Addr) error) (err error) {
-	if !legalKey(itemKey) || !legalShardKey(shardKey) {
+	if !LegalKey(itemKey) || !LegalShardKey(shardKey) {
 		return ErrMalformedKey
 	}
 	addr, err := c.selector.PickServer(selectorKey(itemKey, shardKey))
@@ -765,7 +782,7 @@ func (c *Client) GetMulti(ctx context.Context, keys []string, opts ...Option) (m
 // When shardKey is not empty, all keys form one group for the server of the
 // shard key. The group is the keys slice itself, not a copy.
 func (c *Client) keysByServer(itemKeys []string, shardKey string) (map[net.Addr][]string, error) {
-	if !legalShardKey(shardKey) {
+	if !LegalShardKey(shardKey) {
 		return nil, ErrMalformedKey
 	}
 
@@ -773,7 +790,7 @@ func (c *Client) keysByServer(itemKeys []string, shardKey string) (map[net.Addr]
 
 	if shardKey != "" {
 		for _, key := range itemKeys {
-			if !legalKey(key) {
+			if !LegalKey(key) {
 				return nil, ErrMalformedKey
 			}
 		}
@@ -789,7 +806,7 @@ func (c *Client) keysByServer(itemKeys []string, shardKey string) (map[net.Addr]
 	}
 
 	for _, key := range itemKeys {
-		if !legalKey(key) {
+		if !LegalKey(key) {
 			return nil, ErrMalformedKey
 		}
 		addr, err := c.selector.PickServer(key)
@@ -882,6 +899,238 @@ func cut(s string, sep byte) (before, after string, found bool) {
 	return s, "", false
 }
 
+// StorageMultiResult describes the results of setting multiple cache
+// entries at once. The counters are mutually exclusive and sum to the
+// number of Item attempted to be stored.
+type StorageMultiResult struct {
+	// Failed is the number of items that either failed due to a fatal
+	// error or are unknown because we can't tell if they were written
+	// successfully.
+	Failed int
+
+	// NotStored is the number of items that Memcached explicitly chose not
+	// to store and returned a response to indicate this.
+	NotStored int
+
+	// Rejected is the number of items that we didn't attempt to write due
+	// to invalid data or an internal error that prevented the attempt (e.g.
+	// they had an invalid key or we couldn't determine the right server
+	// for them).
+	Rejected int
+
+	// ServerErrors is the number of items that resulted in an explicit server
+	// error from Memcached.
+	ServerErrors int
+
+	// Stored is the number of items that were successfully written to Memcached.
+	Stored int
+
+	// FirstServerError is the error associated with the first ServerErrors
+	// response from Memcached. It is included to aid in debugging.
+	FirstServerError error
+}
+
+func (r *StorageMultiResult) add(other StorageMultiResult) {
+	r.Failed += other.Failed
+	r.NotStored += other.NotStored
+	r.Rejected += other.Rejected
+	r.ServerErrors += other.ServerErrors
+	r.Stored += other.Stored
+	if r.FirstServerError == nil {
+		r.FirstServerError = other.FirstServerError
+	}
+}
+
+type resultErrPair struct {
+	res StorageMultiResult
+	err error
+}
+
+// SetMulti is a batch version of Set that writes multiple items to their
+// appropriate server.
+//
+// batchSize controls how many items are written to a server at a time and must be
+// at least 1. Each batch must be written to a server within the timeout being used
+// and so should not be huge. A batch size of 8 to 64 is a reasonable default.
+func (c *Client) SetMulti(items []*Item, batchSize int, opts ...Option) (StorageMultiResult, error) {
+	res, err := c.setMulti(items, batchSize, opts...)
+	// Anything not explicitly rejected, stored, not-stored, or that resulted in
+	// a server error counts as failed. Failed items are unknown because we don't
+	// know if they actually made it to the cache when we get a network error or
+	// similar.
+	res.Failed = len(items) - res.Rejected - res.Stored - res.NotStored - res.ServerErrors
+	return res, err
+}
+
+func (c *Client) setMulti(items []*Item, batchSize int, opts ...Option) (StorageMultiResult, error) {
+	if batchSize < 1 {
+		return StorageMultiResult{Rejected: len(items)}, fmt.Errorf("batch size must be at least 1, got %d", batchSize)
+	}
+
+	shardKey := shardKeyOf(opts)
+	if !LegalShardKey(shardKey) {
+		return StorageMultiResult{Rejected: len(items)}, ErrMalformedKey
+	}
+
+	itemMap := make(map[net.Addr][]*Item)
+	for _, item := range items {
+		if !LegalKey(item.Key) {
+			return StorageMultiResult{Rejected: len(items)}, ErrMalformedKey
+		}
+
+		itemShardKey := shardKey
+		if item.ShardKey != "" {
+			if !LegalShardKey(item.ShardKey) {
+				return StorageMultiResult{Rejected: len(items)}, ErrMalformedKey
+			}
+
+			// There was a shard key set as an option and a shard key set per item
+			// and they are different from each other. Return an error here since this
+			// indicates a bug in the way the caller is using this client.
+			if shardKey != "" && shardKey != item.ShardKey {
+				return StorageMultiResult{Rejected: len(items)}, ErrMalformedKey
+			}
+
+			itemShardKey = item.ShardKey
+		}
+
+		addr, err := c.selector.PickServer(selectorKey(item.Key, itemShardKey))
+		if err != nil {
+			return StorageMultiResult{Rejected: len(items)}, err
+		}
+		itemMap[addr] = append(itemMap[addr], item)
+	}
+
+	// If we're only setting items on a single server there's no benefit to parallelizing
+	// it but items will still be batched to reduced network round-trips.
+	if len(itemMap) == 1 {
+		for k, v := range itemMap {
+			return c.setAddr(k, v, batchSize)
+		}
+	}
+
+	ch := make(chan resultErrPair, buffered)
+	for serverAddr, serverItems := range itemMap {
+		go func(addr net.Addr, items []*Item) {
+			res, err := c.setAddr(addr, items, batchSize)
+			ch <- resultErrPair{res: res, err: err}
+		}(serverAddr, serverItems)
+	}
+
+	var (
+		fatals []error
+		out    StorageMultiResult
+	)
+
+	for i := 0; i < len(itemMap); i++ {
+		pair := <-ch
+		if pair.err != nil {
+			fatals = append(fatals, pair.err)
+		}
+
+		out.add(pair.res)
+	}
+
+	return out, errors.Join(fatals...)
+}
+
+func (c *Client) setAddr(addr net.Addr, items []*Item, batchSize int) (StorageMultiResult, error) {
+	cn, err := c.getConn(addr)
+	if err != nil {
+		return StorageMultiResult{}, err
+	}
+
+	// Note that we are capturing err here. We need to assign to err in any other code in
+	// this method, not redeclare it, or we risk a bad connection being returned to the pool.
+	defer cn.condRelease(&err)
+
+	var out StorageMultiResult
+	for chunk := range slices.Chunk(items, batchSize) {
+		cn.extendDeadline()
+
+		var result StorageMultiResult
+		result, err = c.populateSetBatch(cn.rw, chunk)
+		if err != nil {
+			return out, err
+		}
+
+		out.add(result)
+	}
+
+	return out, nil
+}
+
+func (c *Client) populateSetBatch(rw *bufio.ReadWriter, items []*Item) (StorageMultiResult, error) {
+	// Fatal errors (errors doing reads or writes) result in returning an empty
+	// result object. This is important because we compute "failed" items later
+	// as any items that we don't have an explicit response (success or not) for.
+	// By not including the items in a Rejected/Stored/NotStored/ServerError counter
+	// we're indicating that they are "failed".
+	for _, item := range items {
+		_, err := fmt.Fprintf(rw, "ms %s %d q T%d F%d\r\n", item.Key, len(item.Value), item.Expiration, item.Flags)
+		if err != nil {
+			return StorageMultiResult{}, err
+		}
+		if _, err = rw.Write(item.Value); err != nil {
+			return StorageMultiResult{}, err
+		}
+		if _, err = rw.Write(crlf); err != nil {
+			return StorageMultiResult{}, err
+		}
+	}
+
+	// We're using the quiet flag, `q`, above so we don't know if we should expect
+	// any response on the connection (there's no response on success but errors are
+	// returned). Send a "no-op" command at the end so that when we get a response
+	// to the no-op command, we know we've already parsed any possible output from
+	// the store commands.
+	if _, err := rw.Write(metaNop); err != nil {
+		return StorageMultiResult{}, err
+	}
+
+	if err := rw.Flush(); err != nil {
+		return StorageMultiResult{}, err
+	}
+
+	result := StorageMultiResult{}
+
+	for {
+		line, err := rw.ReadSlice('\n')
+		if err != nil {
+			return StorageMultiResult{}, err
+		}
+
+		// We're done parsing potential errors from the storage command after
+		// we get the response for the no-op command we sent after all of them.
+		if bytes.Equal(line, resultMetaNop) {
+			break
+		}
+
+		// Note that we aren't checking for `HD`, "stored", here because we're
+		// using quiet mode via the `q` flag above. There won't be any response
+		// on success. We don't check for `EX` or `NF`, "exists" and "not found"
+		// respectively, since we aren't using the compare-and-swap flag.
+		switch {
+		case bytes.Equal(line, resultMetaNotStored):
+			result.NotStored++
+		default:
+			if err = serverErrorFromLine(line); err != nil {
+				result.ServerErrors++
+				if result.FirstServerError == nil {
+					result.FirstServerError = err
+				}
+			} else {
+				return StorageMultiResult{}, fmt.Errorf("memcache: unexpected response line from ms: %q", string(line))
+			}
+		}
+	}
+
+	// We haven't hit a fatal error and returned early so anything we didn't
+	// get an error response for means it was stored.
+	result.Stored = len(items) - result.NotStored - result.ServerErrors
+	return result, nil
+}
+
 // Set writes the given item, unconditionally.
 func (c *Client) Set(item *Item, opts ...Option) error {
 	return c.onItem(item, shardKeyOf(opts), (*Client).set)
@@ -920,7 +1169,8 @@ func (c *Client) replace(rw *bufio.ReadWriter, item *Item) error {
 // the calls.
 //
 // The item that Get returns does not hold the shard key. If a call stored the
-// item with a shard key, pass the same shard key to CompareAndSwap.
+// item with a shard key, pass the same shard key to CompareAndSwap or set
+// the shard key on the item to CompareAndSwap.
 func (c *Client) CompareAndSwap(item *Item, opts ...Option) error {
 	return c.onItem(item, shardKeyOf(opts), (*Client).cas)
 }
@@ -930,7 +1180,7 @@ func (c *Client) cas(rw *bufio.ReadWriter, item *Item) error {
 }
 
 func (c *Client) populateOne(rw *bufio.ReadWriter, verb string, item *Item) error {
-	if !legalKey(item.Key) {
+	if !LegalKey(item.Key) {
 		return ErrMalformedKey
 	}
 	var err error

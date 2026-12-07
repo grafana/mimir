@@ -1258,6 +1258,14 @@ How to **investigate**:
   - `other`
     - Check both Mimir and cache logs to find more details
 
+### MimirCacheSetMultiErrors
+
+This alert fires if the Mimir cache client is experiencing a high error rate for items as part of a `setmulti` batch operation against a specific cache.
+
+How to **investigate**:
+
+- _See [`MimirCacheRequestErrors`](#MimirCacheRequestErrors)_
+
 ### MimirProvisioningTooManyWrites
 
 This alert fires if the average number of samples ingested / sec in ingesters is above our target.
@@ -4096,6 +4104,14 @@ Use `evaluation stats` when asking:
 
 Range and instant queries log every stat attribute in the list below. Remote read, series, cardinality, active series, and label requests log only the stats that their code paths can set. For example, label names and label values requests do not log `fetched_series_count`, `sharded_queries`, or `samples_processed`, but do log `results_cache_hit_bytes` and `results_cache_miss_bytes`. Other endpoints log every stat attribute.
 
+Enable `-query-frontend.query-stats-memory-tracking-enabled` together with query stats to record process memory at the start of the frontend handler, before it parses the request, and again when it reports query stats. The second sample follows response writing, including a failed write, or a downstream error. It precedes deferred response cleanup. Outer HTTP middleware runs before the first sample.
+
+The log also records the number of in-flight frontend HTTP requests at entry and when reporting query stats. Both counts include the current request and requests from all tenants. They exclude downstream sub-requests. The counts and memory samples are taken separately, so concurrent requests can start or finish between them.
+
+These snapshots include all concurrent work in the process. Their difference is not memory allocated by the query, and neither sample measures its peak memory. Go heap bytes include objects that have not yet been collected. Go runtime bytes measure memory mapped by the runtime, including released heap address space, and exclude mappings made outside the runtime. They are not RSS or container memory usage. No garbage collection is forced.
+
+The same samples are exposed in native histograms `cortex_query_frontend_process_go_heap_bytes` and `cortex_query_frontend_process_go_runtime_bytes`, with `phase="before"` or `phase="after"`. These distributions are weighted by requests, not by time. A request that exits before query stats are reported, such as a malformed request, contributes only a before sample. Memory tracking is disabled by default and does not limit or reject queries.
+
 When looking at `msg="query stats"` consider the following attributes;
 
 - status, err — indicates success or failure with an error message indicating the failure reason
@@ -4118,6 +4134,12 @@ When looking at `msg="query stats"` consider the following attributes;
 - remoteResponseSamplesCount — float and native histogram samples sent by queriers, summed from received remote evaluation completion stats. Each histogram or string result counts as one sample, and each scalar value counts as one sample.
 - remoteResponseSeriesBytes — uncompressed protobuf payload bytes in querier series metadata messages, summed from received remote evaluation completion stats.
 - remoteResponseSamplesBytes — uncompressed protobuf payload bytes in querier instant-vector, range-vector, scalar, and string messages, summed from received remote evaluation completion stats.
+- process_go_heap_bytes_before — process Go heap bytes at handler entry, when memory tracking is enabled
+- process_go_heap_bytes_after — process Go heap bytes when reporting query stats, when memory tracking is enabled
+- process_go_runtime_bytes_before — bytes mapped by the Go runtime at handler entry, when memory tracking is enabled
+- process_go_runtime_bytes_after — bytes mapped by the Go runtime when reporting query stats, when memory tracking is enabled
+- inflight_requests_before — in-flight frontend HTTP requests at handler entry, including this request, when memory tracking is enabled
+- inflight_requests_after — in-flight frontend HTTP requests when reporting query stats, including this request, when memory tracking is enabled
 - queue_time_seconds — time spent waiting in the query scheduler queue
 - query_wall_time_seconds — time spent actually executing the query
 - encode_time_seconds — time spent serialising the result to JSON

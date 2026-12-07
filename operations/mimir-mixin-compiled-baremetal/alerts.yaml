@@ -169,12 +169,32 @@ groups:
           expr: |
             (
               sum by(cluster, namespace, name, operation) (
-                rate(thanos_cache_operation_failures_total{operation!~"add|delete", reason!="canceled"}[4m])
+                rate(thanos_cache_operation_failures_total{operation!~"add|delete|setmulti", reason!="canceled"}[4m])
               )
               /
               (
                 sum by(cluster, namespace, name, operation) (
-                  rate(thanos_cache_operations_total{operation!~"add|delete"}[4m])
+                  rate(thanos_cache_operations_total{operation!~"add|delete|setmulti"}[4m])
+                ) > 10
+              )
+            ) * 100 > 5
+          for: 5m
+          labels:
+            severity: warning
+        - alert: MimirCacheSetMultiErrors
+          annotations:
+            message: |
+                The cache {{ $labels.name }} used by Mimir {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing {{ printf "%.2f" $value }}% errors for {{ $labels.operation }} operation.
+            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircachesetmultierrors
+          expr: |
+            (
+              sum by(cluster, namespace, name, operation) (
+                rate(thanos_cache_operation_failures_total{operation="setmulti", reason!="canceled"}[4m])
+              )
+              /
+              (
+                sum by(cluster, namespace, name, operation) (
+                  rate(thanos_cache_operation_items_total{operation="setmulti"}[4m])
                 ) > 10
               )
             ) * 100 > 5
