@@ -317,9 +317,13 @@ func (l *chunkList) pushAfter(meta ChunkMeta, lastReference, lastMinTime int64) 
 	minTime := zigzag(meta.MinTime - lastMinTime)
 	duration := uint64(meta.MaxTime - meta.MinTime)
 	size := len(*l) + uvarintLen(reference) + uvarintLen(minTime) + uvarintLen(duration) + uvarintLen(uint64(meta.Len)) + 1
-	// Still sized exactly, like chunkListFromMetas: every stored series keeps its list.
-	out := make([]byte, len(*l), size)
-	copy(out, *l)
+	out := *l
+	if cap(out) < size {
+		// A quarter more room than needed: copying the whole list on every push cost a dense series hours of chunks
+		// squared in allocations. Lists set whole, as retention and cold blocks do, are still sized exactly.
+		out = make([]byte, len(*l), size+size/4)
+		copy(out, *l)
+	}
 	out = putUvarint(out, reference)
 	out = putUvarint(out, minTime)
 	out = putUvarint(out, duration)
