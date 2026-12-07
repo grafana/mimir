@@ -244,8 +244,8 @@ type searchRequest struct {
 	// limit is the number of records the handler writes: the limit query
 	// param, lowered by clampSearchLimit to the per-tenant limit. limit==0
 	// means "no limit" (Prometheus convention).
-	// hints.Limit is the requested limit+1, or 0 for a requested limit of 0,
-	// so the iterator can return a record past limit. That record sets
+	// hints.Limit is limit+1, or 0 when limit is 0, so the iterator can return
+	// a record past limit. That record sets
 	// has_more.
 	limit   int
 	startMs int64
@@ -511,7 +511,7 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 	}
 
 	// hintsLimit asks downstream for one result past the limit parameter.
-	// clampSearchLimit can lower the handler limit later. 0 means no limit.
+	// clampSearchLimit can lower both limits later. 0 means no limit.
 	hintsLimit := limit
 	if limit > 0 && limit < math.MaxInt {
 		hintsLimit = limit + 1
@@ -800,8 +800,10 @@ func dispatchSearchOverMatcherSets(matcherSets [][]*labels.Matcher, hints *stora
 // clampSearchLimit lowers req.limit to the smallest per-tenant maxLimit. Each
 // match[] set and each tenant clamps its own search to its maxLimit. Past the
 // smallest one, a merge of their results is not a prefix of the sorted
-// results, so a cursor after it skips values. req.hints keeps the requested
-// limit, so that the clamp warnings do not change.
+// results, so a cursor after it skips values. It also lowers req.hints.Limit to
+// req.limit+1, so that a tenant with a larger limit stops after the probe
+// record. The source warning of the tenant with the smallest limit then shows
+// req.limit+1 as the requested limit.
 //
 // A source warns only about the limit of its own tenant. The smallest limit can
 // belong to a tenant that no source searched, for example when match[] excludes
@@ -816,6 +818,10 @@ func clampSearchLimit(ctx context.Context, req *searchRequest, maxLimit func(use
 	if enforced := validation.SmallestPositiveNonZeroIntPerTenant(tenantIDs, maxLimit); enforced > 0 && (req.limit == 0 || req.limit > enforced) {
 		req.limitWarning = NewMaxLimitError(req.limit, enforced, flag)
 		req.limit = enforced
+		req.hints.Limit = enforced
+		if enforced < math.MaxInt {
+			req.hints.Limit = enforced + 1
+		}
 	}
 }
 
@@ -1146,6 +1152,9 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 			}
 			if req.unknownParamsWarning != nil {
 				errEnv.Warnings = append(errEnv.Warnings, req.unknownParamsWarning.Error())
+			}
+			if req.limitWarning != nil {
+				errEnv.Warnings = append(errEnv.Warnings, req.limitWarning.Error())
 			}
 			_ = enc.Encode(errEnv)
 			if flusher != nil {

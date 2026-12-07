@@ -128,9 +128,10 @@ func buildSearchHints(wf *client.SearchFilter, ord client.SearchOrdering, limit 
 		OrderBy: order,
 		Limit:   hintsLimit,
 	}
-	// A value ordering resumes through hints.ResumeAfter, so that a search
-	// without terms keeps the TSDB limit pushdown on every page. A score
-	// ordering keeps the cursor in the filter.
+	// A value ordering passes the cursor as hints.ResumeAfter, so that a search
+	// without terms keeps a nil filter. TSDB then keeps its limit pushdown for
+	// ascending label values. A score ordering keeps the cursor in the filter:
+	// the querier sends it only with terms, so the filter is never nil.
 	if order == storage.OrderByScoreDesc {
 		hints.Filter, err = streaminglabelvalues.BuildSearchFilter(params, order)
 	} else {

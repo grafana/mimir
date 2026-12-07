@@ -2625,6 +2625,64 @@ func TestSearchHandlers_CursorWithClampedSearches(t *testing.T) {
 	}
 }
 
+func TestSearchHandlers_ErrorTrailerHasLimitWarning(t *testing.T) {
+	iterErr := errors.New("iteration failed")
+	results := func(_ *streaminglabelvalues.Params, _ *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
+		return storage.NewSearchResultSetFromSliceAndError([]storage.SearchResult{sr("a", 1)}, nil, iterErr)
+	}
+	valueResults := func(_ string, _ *streaminglabelvalues.Params, _ *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
+		return storage.NewSearchResultSetFromSliceAndError([]storage.SearchResult{sr("a", 1)}, nil, iterErr)
+	}
+	for name, tc := range map[string]struct {
+		handler  func(*validation.Overrides) http.Handler
+		target   string
+		setLimit func(*validation.Limits)
+		flag     string
+	}{
+		"label names": {
+			handler: func(limits *validation.Overrides) http.Handler {
+				return SearchLabelNamesHandler(newSearchMockQueryable(&searchMockQuerier{namesFn: results}), enabledSearchConfig(), limits)
+			},
+			target:   "/api/v1/search/label_names?search[]=a&limit=10",
+			setLimit: func(l *validation.Limits) { l.MaxLabelNamesLimit = 2 },
+			flag:     validation.MaxLabelNamesLimitFlag,
+		},
+		"label values": {
+			handler: func(limits *validation.Overrides) http.Handler {
+				return SearchLabelValuesHandler(newSearchMockQueryable(&searchMockQuerier{valuesFn: valueResults}), enabledSearchConfig(), limits)
+			},
+			target:   "/api/v1/search/label_values?label=job&limit=10",
+			setLimit: func(l *validation.Limits) { l.MaxLabelValuesLimit = 2 },
+			flag:     validation.MaxLabelValuesLimitFlag,
+		},
+		"metric names": {
+			handler: func(limits *validation.Overrides) http.Handler {
+				return SearchMetricNamesHandler(newSearchMockQueryable(&searchMockQuerier{valuesFn: valueResults}), enabledSearchConfig(), limits, log.NewNopLogger())
+			},
+			target:   "/api/v1/search/metric_names?search[]=a&limit=10",
+			setLimit: func(l *validation.Limits) { l.MaxLabelValuesLimit = 2 },
+			flag:     validation.MaxLabelValuesLimitFlag,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			limits := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
+				tc.setLimit(defaults)
+			})
+			w := httptest.NewRecorder()
+			tc.handler(limits).ServeHTTP(w, newSearchHandlerRequest(t, tc.target))
+			require.Equal(t, http.StatusOK, w.Code)
+
+			lines := drainNDJSON(t, w.Body.String())
+			require.Len(t, lines, 2)
+			assert.Len(t, lines[0]["results"], 1)
+			trailer := lines[1]
+			assert.Equal(t, "error", trailer["status"])
+			assert.Equal(t, iterErr.Error(), trailer["error"])
+			assert.Equal(t, []any{NewMaxLimitError(10, 2, tc.flag).Error()}, trailer["warnings"])
+		})
+	}
+}
+
 func TestClampSearchLimit(t *testing.T) {
 	limits := validation.MockOverrides(func(_ *validation.Limits, tenantLimits map[string]*validation.Limits) {
 		for tenantID, v := range map[string]int{"five": 5, "three": 3, "unlimited": 0} {
@@ -2634,20 +2692,21 @@ func TestClampSearchLimit(t *testing.T) {
 		}
 	})
 	tests := map[string]struct {
-		orgID       string
-		limit       int
-		wantLimit   int
-		wantWarning error
+		orgID          string
+		limit          int
+		wantLimit      int
+		wantHintsLimit int
+		wantWarning    error
 	}{
-		"limit above the tenant limit":     {orgID: "five", limit: 100, wantLimit: 5, wantWarning: NewMaxLimitError(100, 5, validation.MaxLabelValuesLimitFlag)},
-		"no limit gets the tenant limit":   {orgID: "five", limit: 0, wantLimit: 5, wantWarning: NewMaxLimitError(0, 5, validation.MaxLabelValuesLimitFlag)},
-		"limit below the tenant limit":     {orgID: "five", limit: 4, wantLimit: 4},
-		"limit equal to the tenant limit":  {orgID: "five", limit: 5, wantLimit: 5},
-		"smallest limit of the tenants":    {orgID: "five|three", limit: 100, wantLimit: 3, wantWarning: NewMaxLimitError(100, 3, validation.MaxLabelValuesLimitFlag)},
-		"unlimited tenant does not count":  {orgID: "unlimited|three", limit: 0, wantLimit: 3, wantWarning: NewMaxLimitError(0, 3, validation.MaxLabelValuesLimitFlag)},
-		"unlimited tenant keeps the limit": {orgID: "unlimited", limit: 100, wantLimit: 100},
-		"unlimited tenant keeps no limit":  {orgID: "unlimited", limit: 0, wantLimit: 0},
-		"no tenant keeps the limit":        {limit: 100, wantLimit: 100},
+		"limit above the tenant limit":     {orgID: "five", limit: 100, wantLimit: 5, wantHintsLimit: 6, wantWarning: NewMaxLimitError(100, 5, validation.MaxLabelValuesLimitFlag)},
+		"no limit gets the tenant limit":   {orgID: "five", limit: 0, wantLimit: 5, wantHintsLimit: 6, wantWarning: NewMaxLimitError(0, 5, validation.MaxLabelValuesLimitFlag)},
+		"limit below the tenant limit":     {orgID: "five", limit: 4, wantLimit: 4, wantHintsLimit: 5},
+		"limit equal to the tenant limit":  {orgID: "five", limit: 5, wantLimit: 5, wantHintsLimit: 6},
+		"smallest limit of the tenants":    {orgID: "five|three", limit: 100, wantLimit: 3, wantHintsLimit: 4, wantWarning: NewMaxLimitError(100, 3, validation.MaxLabelValuesLimitFlag)},
+		"unlimited tenant does not count":  {orgID: "unlimited|three", limit: 0, wantLimit: 3, wantHintsLimit: 4, wantWarning: NewMaxLimitError(0, 3, validation.MaxLabelValuesLimitFlag)},
+		"unlimited tenant keeps the limit": {orgID: "unlimited", limit: 100, wantLimit: 100, wantHintsLimit: 101},
+		"unlimited tenant keeps no limit":  {orgID: "unlimited", limit: 0, wantLimit: 0, wantHintsLimit: 0},
+		"no tenant keeps the limit":        {limit: 100, wantLimit: 100, wantHintsLimit: 101},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -2655,12 +2714,15 @@ func TestClampSearchLimit(t *testing.T) {
 			if tc.orgID != "" {
 				ctx = user.InjectOrgID(ctx, tc.orgID)
 			}
-			hints := &storage.SearchHints{Limit: tc.limit + 1}
-			req := &searchRequest{limit: tc.limit, hints: hints}
+			hintsLimit := 0
+			if tc.limit > 0 {
+				hintsLimit = tc.limit + 1
+			}
+			req := &searchRequest{limit: tc.limit, hints: &storage.SearchHints{Limit: hintsLimit}}
 			clampSearchLimit(ctx, req, limits.MaxLabelValuesLimit, validation.MaxLabelValuesLimitFlag)
 			assert.Equal(t, tc.wantLimit, req.limit)
 			assert.Equal(t, tc.wantWarning, req.limitWarning)
-			assert.Equal(t, &storage.SearchHints{Limit: tc.limit + 1}, req.hints, "the hints keep the requested limit")
+			assert.Equal(t, &storage.SearchHints{Limit: tc.wantHintsLimit}, req.hints)
 		})
 	}
 }
@@ -2712,8 +2774,8 @@ func TestParseSearchRequest_CursorRestoresRequest(t *testing.T) {
 	assert.Equal(t, first.cursor, next.cursor)
 }
 
-// TestParseSearchRequest_CursorV1Golden decodes a fixed cursor that a past
-// release issued. It fails when a change to the payload breaks old cursors, for
+// TestParseSearchRequest_CursorV1Golden decodes a fixed v1 cursor. It fails
+// when a change to the payload breaks cursors that clients already hold, for
 // example when a JSON key is renamed.
 func TestParseSearchRequest_CursorV1Golden(t *testing.T) {
 	const cursor = "eyJ2IjoxLCJlbmRwb2ludCI6ImxhYmVsX3ZhbHVlcyIsIm1hdGNoIjpbInVwIiwie2pvYj1cInhcIn0iXSwic2VhcmNoIjpbImEiLCJiIl0sImZ1enpfdGhyZXNob2xkIjo0MCwiZnV6el9hbGciOiJqYXJvd2lua2xlciIsImNhc2Vfc2Vuc2l0aXZlIjpmYWxzZSwic29ydF9kaXIiOiJkc2MiLCJpbmNsdWRlX3Njb3JlIjp0cnVlLCJsYWJlbCI6ImpvYiIsInN0YXJ0IjoxMDAwMDAsImVuZCI6MjAwMDAwLCJsaW1pdCI6NSwiYmF0Y2hfc2l6ZSI6MywicmVzdW1lX2FmdGVyIjoiYV96In0"

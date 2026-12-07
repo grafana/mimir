@@ -1786,6 +1786,11 @@ type clampingSearchQuerier struct {
 	searchableTenantQuerier
 	valuesByTenant map[string][]string
 	limits         *validation.Overrides
+
+	mu sync.Mutex
+	// hintsLimits records the hints limit that each tenant search got, before
+	// the clamp.
+	hintsLimits map[string]int
 }
 
 func (q *clampingSearchQuerier) Querier(_, _ int64) (storage.Querier, error) {
@@ -1805,6 +1810,11 @@ func (q *clampingSearchQuerier) search(ctx context.Context, params *streaminglab
 	if err != nil {
 		return storage.ErrSearchResultSet(err)
 	}
+	q.mu.Lock()
+	if q.hintsLimits != nil {
+		q.hintsLimits[tenantID] = hints.Limit
+	}
+	q.mu.Unlock()
 	values, filter, err := streaminglabelvalues.BuildSortedSearch(q.valuesByTenant[tenantID], params, hints.OrderBy)
 	if err != nil {
 		return storage.ErrSearchResultSet(err)
@@ -1821,6 +1831,43 @@ func (q *clampingSearchQuerier) search(ctx context.Context, params *streaminglab
 		return storage.ErrSearchResultSet(err)
 	}
 	return storage.NewSearchResultSetFromSlice(results, warns)
+}
+
+// TestMergeQueryable_SearchHandlers_SmallestTenantLimitLowersHintsLimit checks
+// that a tenant with a larger limit stops after the probe record of the page.
+func TestMergeQueryable_SearchHandlers_SmallestTenantLimitLowersHintsLimit(t *testing.T) {
+	limits := validation.MockOverrides(func(_ *validation.Limits, tenantLimits map[string]*validation.Limits) {
+		for tenantID, v := range map[string]int{"t1": 2, "t2": 5, "t3": 0} {
+			l := validation.MockDefaultLimits()
+			l.MaxLabelNamesLimit = v
+			tenantLimits[tenantID] = l
+		}
+	})
+	values := []string{"xa", "xb", "xc", "xd", "xe", "xf"}
+	upstream := &clampingSearchQuerier{
+		valuesByTenant: map[string][]string{"t1": values, "t2": values, "t3": values},
+		limits:         limits,
+	}
+	q := NewQueryable(upstream, false, defaultConcurrency, prometheus.NewRegistry(), log.NewNopLogger())
+	h := querier.SearchLabelNamesHandler(q, querier.Config{ExperimentalSearchAPIEnabled: true}, limits)
+
+	for _, limit := range []string{"0", "10"} {
+		t.Run("limit="+limit, func(t *testing.T) {
+			upstream.mu.Lock()
+			upstream.hintsLimits = map[string]int{}
+			upstream.mu.Unlock()
+
+			r := httptest.NewRequest(http.MethodGet, "/api/v1/search/label_names?search[]=x&fuzz_alg=substring&limit="+limit, nil)
+			r = r.WithContext(user.InjectOrgID(t.Context(), "t1|t2|t3"))
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+			upstream.mu.Lock()
+			defer upstream.mu.Unlock()
+			assert.Equal(t, map[string]int{"t1": 3, "t2": 3, "t3": 3}, upstream.hintsLimits)
+		})
+	}
 }
 
 func TestMergeQueryable_SearchHandlers_CursorWithUnequalTenantLimits(t *testing.T) {
@@ -1938,8 +1985,8 @@ func TestMergeQueryable_SearchHandlers_WarnWhenSmallestTenantLimitLowersPage(t *
 			handler:    querier.SearchLabelNamesHandler(q, cfg, limits),
 			target:     "/api/v1/search/label_names?search[]=x&fuzz_alg=substring&limit=10",
 			wantValues: []string{"xa", "xb"},
-			// t1 clamps the hints limit, which is the requested limit + 1.
-			wantWarnings: []string{querier.NewMaxLimitError(11, 2, validation.MaxLabelNamesLimitFlag).Error()},
+			// clampSearchLimit sets the hints limit to the smallest limit + 1, and t1 clamps it.
+			wantWarnings: []string{querier.NewMaxLimitError(3, 2, validation.MaxLabelNamesLimitFlag).Error()},
 		},
 	}
 	for name, tc := range tests {

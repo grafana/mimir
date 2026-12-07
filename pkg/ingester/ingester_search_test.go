@@ -835,8 +835,7 @@ func TestBuildSearchHintsLimitGuard(t *testing.T) {
 }
 
 // TestBuildSearchHintsCursor checks that a value ordering resumes through
-// hints.ResumeAfter, so that a search without terms has no filter and keeps the
-// TSDB limit pushdown.
+// hints.ResumeAfter, so that a search without terms has no filter.
 func TestBuildSearchHintsCursor(t *testing.T) {
 	tests := map[string]struct {
 		filter          *client.SearchFilter

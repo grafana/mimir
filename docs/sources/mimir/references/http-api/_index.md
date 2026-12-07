@@ -970,6 +970,7 @@ If an error occurs after one or more result batches have already been streamed, 
 
 If Mimir applied the `-querier.metadata-default-time-range` default range, the error trailer object also has a `warnings` array with the range warning, because the streamed results come from that range.
 If Mimir ignored an unknown parameter, the error trailer object also has that warning, because the streamed results come from a request without that parameter.
+If a per-tenant limit reduced the `limit` parameter, the error trailer object also has that warning.
 
 ### Get metric metadata
 
