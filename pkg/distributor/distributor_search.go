@@ -333,7 +333,9 @@ func collectOrCleanupSearchSets(
 // ingesterSearchResultSet adapts an ingester search stream client to
 // storage.SearchResultSet. Per-batch Warnings accumulate across the full
 // stream, including warning-only trailer batches. Not safe for concurrent
-// use; cancel runs on Close to tear down the RPC.
+// use, except that Close can run while Next runs: the prefetching wrapper
+// closes its child before the producer goroutine exits. So the cancel funcs
+// never change after construction. cancel runs on Close to tear down the RPC.
 //
 // When cursorSent is true, a batch with results and without CursorApplied
 // fails the result set with errSearchCursorNotApplied.
@@ -413,8 +415,6 @@ func (s *ingesterSearchResultSet) Close() error {
 	if s.streamCancel != nil {
 		s.streamCancel(nil)
 		s.dscCancel(nil)
-		s.streamCancel = nil
-		s.dscCancel = nil
 	}
 	return nil
 }

@@ -30,6 +30,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/grafana/mimir/pkg/ingester/client"
+	mimirstorage "github.com/grafana/mimir/pkg/storage"
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 )
@@ -1278,6 +1279,22 @@ func TestIngesterSearchResultSet_CursorNotAppliedCancelsStream(t *testing.T) {
 	require.NoError(t, dscCtx.Err())
 
 	require.NoError(t, rs.Close())
+	require.Error(t, dscCtx.Err())
+}
+
+// TestIngesterSearchResultSet_CursorNotAppliedWhilePrefetchCloses runs the cursor check on the prefetch goroutine
+// while Close runs on the test goroutine, as the k-way merge does. Run it with -race.
+func TestIngesterSearchResultSet_CursorNotAppliedWhilePrefetchCloses(t *testing.T) {
+	_, streamCancel := context.WithCancelCause(t.Context())
+	dscCtx, dscCancel := context.WithCancelCause(t.Context())
+	stream := &mockSearchStream{batches: []*client.SearchResultBatch{
+		{Results: []client.SearchResultBatch_Result{{Value: "c", Score: 1.0}}},
+	}}
+	rs := mimirstorage.NewConcurrentSearchResultSet(t.Context(), newIngesterSearchResultSet(stream, true, streamCancel, dscCancel), 1)
+
+	require.NoError(t, rs.Close())
+	require.False(t, rs.Next())
+	require.ErrorIs(t, rs.Err(), errSearchCursorNotApplied)
 	require.Error(t, dscCtx.Err())
 }
 
