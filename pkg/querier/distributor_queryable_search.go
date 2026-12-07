@@ -13,6 +13,7 @@ import (
 	"github.com/prometheus/prometheus/storage"
 
 	"github.com/grafana/mimir/pkg/ingester/client"
+	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 )
@@ -79,8 +80,11 @@ func (q *distributorQuerier) SearchLabelValues(
 }
 
 // FetchMetricMetadata fetches metric metadata for the given metric names from
-// the ingesters. When a metric has more than one metadata record, the first one
-// seen wins.
+// the ingesters. When a metric has more than one metadata record, each ingester
+// returns the record that mimirpb.CompareMetricMetadata orders first, and this
+// function uses the same order to pick one of those records, so that every
+// request shows the same record. The distributor reads a quorum of the ingesters, so the record can
+// still change between requests while those ingesters hold different records.
 //
 // matcherSets are ignored: the ingester metadata store (MetricsMetadataRequest)
 // is keyed by metric name and cannot filter by label matchers. Tenant scoping,
@@ -96,7 +100,8 @@ func (q *distributorQuerier) FetchMetricMetadata(ctx context.Context, names []st
 		// trade-off is that such an ingester returns an arbitrary subset, so some
 		// names may be left un-enriched during a mixed-version rollout; we prefer
 		// that bounded degradation over an unbounded response.
-		Limit:          int32(len(names)),
+		Limit: int32(len(names)),
+		// An ingester that predates the record order returns an arbitrary record.
 		LimitPerMetric: 1,
 	})
 	if err != nil {
@@ -105,10 +110,11 @@ func (q *distributorQuerier) FetchMetricMetadata(ctx context.Context, names []st
 
 	out := make(map[string]metadata.Metadata, len(resp))
 	for _, m := range resp {
-		if _, ok := out[m.MetricFamily]; ok {
+		md := metadata.Metadata{Type: m.Type, Help: m.Help, Unit: m.Unit}
+		if cur, ok := out[m.MetricFamily]; ok && mimirpb.CompareMetricMetadata(md, cur) >= 0 {
 			continue
 		}
-		out[m.MetricFamily] = metadata.Metadata{Type: m.Type, Help: m.Help, Unit: m.Unit}
+		out[m.MetricFamily] = md
 	}
 	return out, nil
 }

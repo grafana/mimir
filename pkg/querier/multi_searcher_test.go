@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"testing"
 
 	"github.com/go-kit/log"
@@ -20,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
 	"github.com/grafana/mimir/pkg/util/validation"
@@ -538,7 +541,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		}
 	})
 
-	t.Run("a fetch error emits the batch un-enriched, best-effort with no warning", func(t *testing.T) {
+	t.Run("a fetch error emits the batch un-enriched, with a warning", func(t *testing.T) {
 		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
 			return nil, errors.New("ingesters unavailable")
 		}
@@ -548,7 +551,35 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		require.Len(t, got, 2)
 		assert.Nil(t, got[0].Metadata)
 		assert.Nil(t, got[1].Metadata)
-		assert.Empty(t, rs.Warnings(), "a fetch error is best-effort and not surfaced as a warning")
+		require.NoError(t, rs.Err(), "a fetch error does not fail the search")
+		assert.Equal(t, []error{errSearchMetadataFetchFailed}, rs.Warnings().AsErrors())
+	})
+
+	t.Run("a fetch error with partial metadata enriches the batch with it, with a warning", func(t *testing.T) {
+		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
+			return map[string]metadata.Metadata{"a": md("help a")}, errors.New("tenant t2: ingesters unavailable")
+		}
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, 0, log.NewNopLogger())
+
+		got := drain(t, rs)
+		require.Len(t, got, 2)
+		require.NotNil(t, got[0].Metadata)
+		assert.Equal(t, "help a", got[0].Metadata.Help)
+		assert.Nil(t, got[1].Metadata)
+		require.NoError(t, rs.Err(), "a fetch error does not fail the search")
+		assert.Equal(t, []error{errSearchMetadataFetchFailed}, rs.Warnings().AsErrors())
+	})
+
+	t.Run("fetch errors in several batches add one warning, next to the inner warnings", func(t *testing.T) {
+		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
+			return nil, errors.New("ingesters unavailable")
+		}
+		inner := newInner("inner warn", "a", "b", "c")
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), inner, fetch, 1, 0, log.NewNopLogger())
+
+		require.Len(t, drain(t, rs), 3)
+		assert.ElementsMatch(t, []string{errSearchMetadataFetchFailed.Error(), "inner warn"}, slices.Collect(maps.Keys(rs.Warnings())))
+		assert.Len(t, inner.Warnings(), 1, "the inner warnings are not changed")
 	})
 
 	t.Run("a per-batch fetch error only de-enriches that batch", func(t *testing.T) {
@@ -604,4 +635,18 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		require.ErrorIs(t, rs.Err(), innerErr, "the wrapper must surface the inner source error via Err()")
 		require.NoError(t, rs.Close(), "Close delegates to the inner set")
 	})
+}
+
+// TestMetricTypeHasSuffixes checks that mimirpb.MetricTypeHasSuffixes is true exactly for the types that
+// typeAllowsSuffix accepts a suffix for.
+func TestMetricTypeHasSuffixes(t *testing.T) {
+	types := []model.MetricType{
+		model.MetricTypeCounter, model.MetricTypeGauge, model.MetricTypeHistogram, model.MetricTypeGaugeHistogram,
+		model.MetricTypeSummary, model.MetricTypeInfo, model.MetricTypeStateset, model.MetricTypeUnknown,
+	}
+	suffixes := []string{"_total", "_bucket", "_sum", "_count", "_gsum", "_gcount", "_info", "_created"}
+	for _, typ := range types {
+		allowsAny := slices.ContainsFunc(suffixes, func(suffix string) bool { return typeAllowsSuffix(typ, suffix) })
+		assert.Equal(t, allowsAny, mimirpb.MetricTypeHasSuffixes(typ), "type %q", typ)
+	}
 }
