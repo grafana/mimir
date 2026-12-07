@@ -594,10 +594,13 @@ type floatScratch struct {
 }
 
 func (s *floatScratch) reset() {
-	// Errors hold what they were about.
+	// Errors hold what they were about. The names and pairs refer to the request, or to a whole fetched batch of
+	// records for one read in place: kept in the pool, they kept all of it from being collected.
 	clear(s.failures)
 	clear(s.accepted)
 	clear(s.labelPairs)
+	clear(s.prepared)
+	clear(s.pairs)
 	s.deferredNames.reset()
 }
 

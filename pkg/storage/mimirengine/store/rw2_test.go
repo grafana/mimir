@@ -511,3 +511,25 @@ func rw2MetadataRecord(t *testing.T, from, count int, ts int64) []byte {
 	require.Len(t, recs, 1)
 	return recs[0].Value
 }
+
+// The scratch AppendRW2 pools keeps no string of a record past it: one pins the whole fetched batch of records the
+// record's content is in.
+func TestAppendRW2PoolsNoStringsOfTheRecord(t *testing.T) {
+	const existing = 1000
+	engine := rw2Engine(t, existing)
+	for _, content := range rw2Records(t, 0, existing+100, 500, 1000) {
+		appendRW2(t, engine, content, &rw2Sink{})
+	}
+	buffers := floatBuffers.Get().(*floatScratch)
+	defer floatBuffers.Put(buffers)
+	require.NotZero(t, cap(buffers.prepared), "the pool gave another scratch")
+	for _, series := range buffers.prepared[:cap(buffers.prepared)] {
+		require.Empty(t, series.name)
+	}
+	for _, pair := range buffers.pairs[:cap(buffers.pairs)] {
+		require.Equal(t, [2]string{}, pair)
+	}
+	for _, pair := range buffers.labelPairs[:cap(buffers.labelPairs)] {
+		require.Equal(t, [2]string{}, pair)
+	}
+}
