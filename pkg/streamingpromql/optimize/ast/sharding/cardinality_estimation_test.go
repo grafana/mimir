@@ -964,15 +964,22 @@ func TestCardinalityEstimationCacheKeyMetrics(t *testing.T) {
 		require.GreaterOrEqual(t, len(keys), 3, "12h spans at least 3 buckets of 4h")
 		bucketKeyBytes := 0
 		for _, k := range keys {
-			bucketKeyBytes += len(k.hashed)
+			bucketKeyBytes += k.size()
 		}
 		require.Positive(t, bucketKeyBytes)
 
-		estimate(t, cfg, expression, timeRange)
-		postProcess(t, cfg, expression, minT, maxT, nil)
+		// The existing estimate for the first bucket equals the seen cardinality, so the first bucket is not written.
+		skipped := keys[0]
+		postProcess(t, cfg, expression, minT, maxT, []stats.SelectorCardinality{{
+			Matchers:    []stats.LabelMatcher{{Type: labels.MatchEqual, Name: "__name__", Value: "foo"}},
+			MinT:        skipped.bucketMinT,
+			MaxT:        skipped.bucketMaxT,
+			SeriesCount: 20,
+		}})
 
-		all := observation{count: 1, keys: len(keys), keyBytes: bucketKeyBytes}
-		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(expectedMetrics(all, all, all)), metricNames...))
+		seen := observation{count: 1, keys: len(keys), keyBytes: bucketKeyBytes}
+		written := observation{count: 1, keys: len(keys) - 1, keyBytes: bucketKeyBytes - skipped.size()}
+		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(expectedMetrics(observation{}, seen, written)), metricNames...))
 	})
 
 	t.Run("write path records nothing when there are no reported cardinalities", func(t *testing.T) {
