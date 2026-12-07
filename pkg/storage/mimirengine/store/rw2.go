@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"github.com/cespare/xxhash/v2"
 
@@ -144,12 +145,10 @@ func (s *rw2Source) samples(index int) []mimirpb.Sample {
 func (s *rw2Source) read(content []byte, common []string, offset uint32) error {
 	s.symbols, s.refs, s.floats, s.series, s.metadata, s.bodies = s.symbols[:0], s.refs[:0], s.floats[:0], s.series[:0], s.metadata[:0], s.bodies[:0]
 	s.common, s.offset, s.content, s.source, s.partial, s.minTimestamp = common, offset, content, mimirpb.API, false, math.MaxInt64
-	// The series reference symbols, which a writer may put after them: they are read first. They are copied, as a
-	// series' labels and metadata may keep them past the record, into a string of the record's size, which they are
-	// most of: sizing it like the last record's grew it again for every larger one, which allocated more than anything
-	// else an ingester did, and finding their exact size took another pass over the record.
-	var symbolData strings.Builder
-	symbolData.Grow(len(content))
+	// The series reference symbols, which a writer may put after them: they are read first. They refer to the content,
+	// which the ingester keeps until Release: what keeps one past the record copies it, as the metadata, the names of
+	// the index and the labels given to sinks do. Copying every record's symbols allocated more than anything else an
+	// ingester did.
 	rest := content
 	for len(rest) > 0 {
 		field, wire, body, next, ok := protoField(rest)
@@ -159,9 +158,7 @@ func (s *rw2Source) read(content []byte, common []string, offset uint32) error {
 		rest = next
 		switch {
 		case field == 4 && wire == 2:
-			start := symbolData.Len()
-			symbolData.Write(body)
-			s.symbols = append(s.symbols, symbolData.String()[start:])
+			s.symbols = append(s.symbols, unsafe.String(unsafe.SliceData(body), len(body)))
 		case field == 5 && wire == 2:
 			s.bodies = append(s.bodies, body)
 		case field == 2 && wire == 0:
