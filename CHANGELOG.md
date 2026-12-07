@@ -100,7 +100,7 @@
 * [ENHANCEMENT] Ruler: Add the experimental `-ruler.ring-change-debounce` flag to delay a ring-change-triggered rule sync until the ring has stopped changing for the configured duration. Disabled (`0`) by default, which preserves syncing immediately on every detected ring change. Must be less than the new `-ruler.ring-change-max-debounce` flag, which caps how long continuous ring churn can keep postponing the sync and defaults to 15s. #16662
 * [ENHANCEMENT] Activity tracker: Include `root_query_id` for queries in activity tracker log lines. #16743
 * [ENHANCEMENT] MQE: Move `originalExpression` to end of `evaluation stats` log line to improve readability. #16743
-* [ENHANCEMENT] Querier: Include `remoteResponseSeriesCount`, `remoteResponseSamplesCount`, `remoteResponseSeriesBytes`, and `remoteResponseSamplesBytes` in `evaluation stats` logs for data sent to the query-frontend per remote evaluation sub-request. These counts and encoded payload sizes can be summed across sub-requests using `root_query_id`. #17619
+* [ENHANCEMENT] Querier, query-frontend: Include `remoteResponseSeriesCount`, `remoteResponseSamplesCount`, `remoteResponseSeriesBytes`, and `remoteResponseSamplesBytes` in querier `evaluation stats` logs for data sent per remote evaluation sub-request, and aggregate received completion stats in frontend `query stats` logs. The two views can be correlated using `root_query_id`. #17619
 * [ENHANCEMENT] Runtime config: Optimize loading of overrides for many tenants. #16765
 * [ENHANCEMENT] Usage-tracker: Make the per-tenant shard count configurable via `-usage-tracker.num-shards`, which must be a power of 2. #15888
 * [ENHANCEMENT] MQE: Reduce CPU and memory consumption of the experimental PromQL function `info`. #16790

@@ -658,6 +658,10 @@ func (o *evaluationObserver) populateStats(ctx context.Context, nodeInfo map[pla
 	}
 
 	querierStats.AddSamplesProcessed(uint64(totalSamplesProcessed))
+	querierStats.AddRemoteResponseSeriesCount(o.w.responseStats.SeriesCount)
+	querierStats.AddRemoteResponseSamplesCount(o.w.responseStats.SamplesCount)
+	querierStats.AddRemoteResponseSeriesBytes(o.w.responseStats.SeriesBytes)
+	querierStats.AddRemoteResponseSamplesBytes(o.w.responseStats.SamplesBytes)
 
 	// Return a copy of the stats to avoid race conditions if anything is still modifying the
 	// stats after we return them for serialization.

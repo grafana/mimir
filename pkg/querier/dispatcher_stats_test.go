@@ -248,9 +248,62 @@ func TestDispatcher_ResponseStats(t *testing.T) {
 				require.Equal(t, "test stream write failed", lastMessage.GetError().Message)
 			} else {
 				require.Contains(t, line, "status=success ")
-				require.NotNil(t, lastMessage.GetEvaluateQueryResponse().GetEvaluationCompleted())
+				completion := lastMessage.GetEvaluateQueryResponse().GetEvaluationCompleted()
+				require.NotNil(t, completion)
+				require.Equal(t, tc.expectedSeries, completion.Stats.RemoteResponseSeriesCount)
+				require.Equal(t, tc.expectedSamples, completion.Stats.RemoteResponseSamplesCount)
+				require.Equal(t, expectedSeriesBytes, completion.Stats.RemoteResponseSeriesBytes)
+				require.Equal(t, expectedSamplesBytes, completion.Stats.RemoteResponseSamplesBytes)
 			}
 		})
+	}
+}
+
+// Derive completion stats from the expected response fixtures, independently of the dispatcher output.
+func populateExpectedRemoteResponseStats(t *testing.T, messages []*frontendv2pb.QueryResultStreamRequest) {
+	t.Helper()
+	var series, samples, seriesBytes, samplesBytes uint64
+	for _, message := range messages {
+		var payload proto.Message
+		isSeriesMetadata := false
+		switch m := message.GetEvaluateQueryResponse().GetMessage().(type) {
+		case *querierpb.EvaluateQueryResponse_SeriesMetadata:
+			series += uint64(len(m.SeriesMetadata.Series))
+			payload = m.SeriesMetadata
+			isSeriesMetadata = true
+		case *querierpb.EvaluateQueryResponse_InstantVectorSeriesData:
+			for _, s := range m.InstantVectorSeriesData.Series {
+				samples += uint64(len(s.Floats) + len(s.Histograms))
+			}
+			payload = m.InstantVectorSeriesData
+		case *querierpb.EvaluateQueryResponse_RangeVectorStepData:
+			samples += uint64(len(m.RangeVectorStepData.Floats) + len(m.RangeVectorStepData.Histograms))
+			payload = m.RangeVectorStepData
+		case *querierpb.EvaluateQueryResponse_ScalarValue:
+			series++
+			samples += uint64(len(m.ScalarValue.Values))
+			payload = m.ScalarValue
+		case *querierpb.EvaluateQueryResponse_StringValue:
+			series++
+			samples++
+			payload = m.StringValue
+		case *querierpb.EvaluateQueryResponse_EvaluationCompleted:
+			m.EvaluationCompleted.Stats.RemoteResponseSeriesCount = series
+			m.EvaluationCompleted.Stats.RemoteResponseSamplesCount = samples
+			m.EvaluationCompleted.Stats.RemoteResponseSeriesBytes = seriesBytes
+			m.EvaluationCompleted.Stats.RemoteResponseSamplesBytes = samplesBytes
+			continue
+		default:
+			continue
+		}
+
+		encoded, err := proto.Marshal(payload)
+		require.NoError(t, err)
+		if isSeriesMetadata {
+			seriesBytes += uint64(len(encoded))
+		} else {
+			samplesBytes += uint64(len(encoded))
+		}
 	}
 }
 

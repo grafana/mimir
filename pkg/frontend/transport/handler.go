@@ -482,6 +482,10 @@ func (f *Handler) reportQueryStats(
 			estimatedSeriesCount, stats.LoadEstimatedSeriesCount(),
 			encodeTimeSeconds, stats.LoadEncodeTime().Seconds(),
 			remoteExecutionRequestCount, stats.LoadRemoteExecutionRequestCount(),
+			"remoteResponseSeriesCount", stats.LoadRemoteResponseSeriesCount(),
+			"remoteResponseSamplesCount", stats.LoadRemoteResponseSamplesCount(),
+			"remoteResponseSeriesBytes", stats.LoadRemoteResponseSeriesBytes(),
+			"remoteResponseSamplesBytes", stats.LoadRemoteResponseSamplesBytes(),
 			"samples_processed", samplesProcessed,
 		)
 	}
