@@ -110,9 +110,17 @@ type seriesExtra struct {
 	countedBuckets int32
 	// How many of the out-of-order samples are histograms, which a query merges as they are when none is.
 	oooHistograms int32
+	// What fewer series still have, off the extra state, which every histogram series has.
+	rare *seriesRare
+}
+
+// seriesRare is the state of a series that few have.
+type seriesRare struct {
 	// The newest in-order sample of the series' cold chunks that appenders still accept samples as old as, for a series
 	// created again after it left the head, until it takes one of its own: Prometheus's head still has the series.
 	coldLast *lastInOrder
+	// The skips of a chunk list that isn't in order, once it has enough chunks for them.
+	skips *chunkSkips
 }
 
 func (s *Series) histogram() *chunks.HistogramAppender {
@@ -280,30 +288,60 @@ func (s *Series) setCountedBucketCount(buckets int) {
 }
 
 func (s *Series) coldLastValue() (lastInOrder, bool) {
-	if s.extra == nil || s.extra.coldLast == nil {
+	if s.extra == nil || s.extra.rare == nil || s.extra.rare.coldLast == nil {
 		return lastInOrder{}, false
 	}
-	return *s.extra.coldLast, true
+	return *s.extra.rare.coldLast, true
 }
 
 func (s *Series) setColdLast(last lastInOrder) {
-	if s.extra == nil {
-		s.extra = &seriesExtra{}
-	}
-	s.extra.coldLast = &last
+	s.rareState().coldLast = &last
 }
 
 // dropColdLast forgets the cold chunks' last sample once the series has an in-order sample of its own, which is newer.
 func (s *Series) dropColdLast() {
-	if s.extra != nil && s.extra.coldLast != nil {
-		s.extra.coldLast = nil
+	if s.extra != nil && s.extra.rare != nil && s.extra.rare.coldLast != nil {
+		s.extra.rare.coldLast = nil
+		s.dropEmptyRare()
+	}
+}
+
+func (s *Series) rareState() *seriesRare {
+	if s.extra == nil {
+		s.extra = &seriesExtra{}
+	}
+	if s.extra.rare == nil {
+		s.extra.rare = &seriesRare{}
+	}
+	return s.extra.rare
+}
+
+func (s *Series) chunkSkips() *chunkSkips {
+	if s.extra == nil || s.extra.rare == nil {
+		return nil
+	}
+	return s.extra.rare.skips
+}
+
+func (s *Series) setChunkSkips(skips *chunkSkips) {
+	if skips != nil {
+		s.rareState().skips = skips
+	} else if s.chunkSkips() != nil {
+		s.extra.rare.skips = nil
+		s.dropEmptyRare()
+	}
+}
+
+func (s *Series) dropEmptyRare() {
+	if r := s.extra.rare; r.coldLast == nil && r.skips == nil {
+		s.extra.rare = nil
 		s.dropEmptyExtra()
 	}
 }
 
 // dropEmptyExtra frees the extra state once a series has none of it, as a histogram series that went idle.
 func (s *Series) dropEmptyExtra() {
-	if e := s.extra; e.histogramHead == nil && e.histogramNextAt == 0 && !e.histogramEndComputed && len(e.outOfOrder) == 0 && e.countedBuckets == 0 && e.coldLast == nil {
+	if e := s.extra; e.histogramHead == nil && e.histogramNextAt == 0 && !e.histogramEndComputed && len(e.outOfOrder) == 0 && e.countedBuckets == 0 && e.rare == nil {
 		s.extra = nil
 	}
 }
@@ -344,7 +382,7 @@ func (s *Series) completedChunkIn(start, end int64) bool {
 	if !s.chunksUnordered && int(s.chunksTailEnd) == len(s.chunks) {
 		return s.chunks.overlapsFromEnd(s.chunksTailMinTime, start, end)
 	}
-	it := s.chunks.iter()
+	it := s.chunks.iterFrom(s.chunkSkips().from(start))
 	for chunk, more := it.next(); more; chunk, more = it.next() {
 		if chunk.MinTime <= end && chunk.MaxTime >= start {
 			return true
@@ -417,6 +455,18 @@ func (s *Series) setChunks(metas []ChunkMeta) {
 		s.chunksTailRef, s.chunksTailMinTime = int64(meta.Ref), meta.MinTime
 	}
 	s.chunksTailEnd = int32(len(s.chunks))
+	s.updateChunkSkips(len(metas))
+}
+
+// updateChunkSkips finds the skips of the series' list of count chunks again, or drops them, when it is in order or
+// has too few chunks for them.
+func (s *Series) updateChunkSkips(count int) {
+	if !s.chunksUnordered || count < 2*chunkSkipEvery {
+		s.setChunkSkips(nil)
+		return
+	}
+	skips := buildChunkSkips(s.chunks)
+	s.setChunkSkips(&skips)
 }
 
 // pushChunk adds a chunk after the series' others.
@@ -430,7 +480,16 @@ func (s *Series) pushChunk(meta ChunkMeta) {
 	case !s.chunksUnordered:
 		s.chunksUnordered = meta.OutOfOrder || meta.MaxTime < s.chunksTailMinTime+s.chunks.lastDuration()
 	}
+	at := len(s.chunks)
 	s.chunks.pushAfter(meta, s.chunksTailRef, s.chunksTailMinTime)
+	if skips := s.chunkSkips(); skips != nil {
+		skips.addBefore(at, s.chunksTailRef, s.chunksTailMinTime)
+		skips.count++
+		skips.maxEnd = max(skips.maxEnd, meta.MaxTime)
+	} else if s.chunksUnordered {
+		// Counting the chunks of a list too short for skips costs less than the queries that decode it.
+		s.updateChunkSkips(s.chunks.count())
+	}
 	s.chunksTailRef, s.chunksTailMinTime = int64(meta.Ref), meta.MinTime
 	s.chunksTailEnd = int32(len(s.chunks))
 }
@@ -452,7 +511,7 @@ func (s *Series) retainChunks(keep func(*ChunkMeta) bool) {
 // appendChunksOverlapping appends the series' completed chunks overlapping [start, end] to metas, in the list's order.
 func (s *Series) appendChunksOverlapping(metas []ChunkMeta, start, end int64) []ChunkMeta {
 	if s.chunksUnordered || int(s.chunksTailEnd) != len(s.chunks) {
-		return s.chunks.appendOverlapping(metas, start, end)
+		return s.chunks.appendOverlappingFrom(metas, s.chunkSkips().from(start), start, end)
 	}
 	return s.chunks.appendOverlappingFromEnd(metas, s.chunksTailRef, s.chunksTailMinTime, start, end)
 }
