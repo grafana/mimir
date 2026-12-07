@@ -2502,8 +2502,8 @@ func TestSearchMetadataHandler(t *testing.T) {
 					return storage.NewSearchResultSetFromSlice(results, nil)
 				}},
 				stored: map[string][]scrape.MetricMetadata{
-					"requests":     {{MetricFamily: "requests", Type: counter.Type, Help: counter.Help, Unit: counter.Unit}},
-					"memory_bytes": {{MetricFamily: "memory_bytes", Type: gauge.Type, Help: gauge.Help}},
+					"requests_total": {{MetricFamily: "requests_total", Type: counter.Type, Help: counter.Help, Unit: counter.Unit}},
+					"memory_bytes":   {{MetricFamily: "memory_bytes", Type: gauge.Type, Help: gauge.Help}},
 				},
 			}
 			// A default time range would add a warning to the other search endpoints.
@@ -2588,24 +2588,29 @@ func TestSearchMetadataHandler_MetadataFetchFails(t *testing.T) {
 	})
 }
 
+// TestSearchMetadataHandler_ResultWithoutRecordWarns removes the record of the gauge family queue_total between the
+// search and the fetch. The counter family queue must not give its record to queue_total.
 func TestSearchMetadataHandler_ResultWithoutRecordWarns(t *testing.T) {
 	dist := &ingesterMetadataDistributor{
 		mockDistributor: &mockDistributor{searchMetricsMetadataFn: func(context.Context, *streaminglabelvalues.Params, *storage.SearchHints) storage.SearchResultSet {
-			return storage.NewSearchResultSetFromSlice([]storage.SearchResult{sr("memory_bytes", 1), sr("requests_total", 1)}, nil)
+			return storage.NewSearchResultSetFromSlice([]storage.SearchResult{sr("memory_bytes", 1), sr("queue_total", 1)}, nil)
 		}},
 		stored: map[string][]scrape.MetricMetadata{
 			"memory_bytes": {{MetricFamily: "memory_bytes", Type: model.MetricTypeGauge, Help: "Memory in use."}},
+			"queue":        {{MetricFamily: "queue", Type: model.MetricTypeCounter, Help: "Queued items."}},
 		},
 	}
 	w := httptest.NewRecorder()
 	SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?search=m"))
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Len(t, dist.requests, 1)
+	assert.Equal(t, []string{"memory_bytes", "queue_total"}, dist.requests[0].MetricNames, "the fetch asks only for the result family names")
 	lines := drainNDJSON(t, w.Body.String())
 	require.Len(t, lines, 2)
 	assert.Equal(t, []any{
 		map[string]any{"name": "memory_bytes", "type": "gauge", "help": "Memory in use."},
-		map[string]any{"name": "requests_total"},
+		map[string]any{"name": "queue_total"},
 	}, lines[0]["results"])
 	assert.Equal(t, "success", lines[1]["status"])
 	assert.Equal(t, []any{errSearchMetadataMissing.Error()}, lines[1]["warnings"])
@@ -2679,7 +2684,7 @@ func TestSearchMetadataHandler_OtherParametersAreUnknown(t *testing.T) {
 			return storage.NewSearchResultSetFromSlice([]storage.SearchResult{sr("requests_total", 1)}, nil)
 		}},
 		stored: map[string][]scrape.MetricMetadata{
-			"requests": {{MetricFamily: "requests", Type: model.MetricTypeCounter, Help: "Requests."}},
+			"requests_total": {{MetricFamily: "requests_total", Type: model.MetricTypeCounter, Help: "Requests."}},
 		},
 	}
 	w := httptest.NewRecorder()

@@ -230,8 +230,10 @@ type metadataEnrichingSearchResultSet struct {
 	// limit is the number of results the handler emits, 0 means no limit.
 	limit  int
 	logger log.Logger
-	// requireMetadata is for an endpoint whose results are the metadata. A fetch error then fails the set, and a
-	// result without a record adds errSearchMetadataMissing.
+	// requireMetadata is for an endpoint whose results are metric family names and their metadata. The set then
+	// looks up only the exact name, a fetch error fails the set, and a result without a record adds
+	// errSearchMetadataMissing. A suffix fallback could attach the record of another family, such as the counter x
+	// to a gauge family x_total.
 	requireMetadata bool
 
 	buf             []storage.SearchResult
@@ -313,6 +315,9 @@ func (s *metadataEnrichingSearchResultSet) enrich(batch []storage.SearchResult) 
 			names = append(names, val)
 			requested[val] = struct{}{}
 		}
+		if s.requireMetadata {
+			continue
+		}
 
 		family, _, ok := metricFamilyName(val)
 		if !ok {
@@ -347,7 +352,13 @@ func (s *metadataEnrichingSearchResultSet) enrich(batch []storage.SearchResult) 
 	// Using the slice allows for single alloc rather than per match
 	var mds []metadata.Metadata
 	for i := range batch {
-		m, ok := metadataForMetric(md, batch[i].Value)
+		var m metadata.Metadata
+		var ok bool
+		if s.requireMetadata {
+			m, ok = md[batch[i].Value]
+		} else {
+			m, ok = metadataForMetric(md, batch[i].Value)
+		}
 		if !ok {
 			s.missingMetadata = s.missingMetadata || s.requireMetadata
 			continue

@@ -678,6 +678,22 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		assert.Equal(t, []error{errSearchMetadataMissing}, rs.Warnings().AsErrors())
 	})
 
+	t.Run("with requireMetadata, the fetch and the lookup use only the exact family name", func(t *testing.T) {
+		var fetched []string
+		fetch := func(_ context.Context, names []string) (map[string]metadata.Metadata, error) {
+			fetched = names
+			return map[string]metadata.Metadata{"queue": {Type: model.MetricTypeCounter, Help: "help queue"}}, nil
+		}
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "queue_total"), fetch, 10, 0, log.NewNopLogger())
+		rs.requireMetadata = true
+
+		got := drain(t, rs)
+		require.Len(t, got, 1)
+		assert.Nil(t, got[0].Metadata, "the counter family queue must not give its record to the family queue_total")
+		assert.Equal(t, []string{"queue_total"}, fetched)
+		assert.Equal(t, []error{errSearchMetadataMissing}, rs.Warnings().AsErrors())
+	})
+
 	t.Run("with requireMetadata, the result past the limit is not checked for a record", func(t *testing.T) {
 		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
 			return map[string]metadata.Metadata{"a": md("help a")}, nil
