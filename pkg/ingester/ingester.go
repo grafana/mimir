@@ -783,7 +783,7 @@ func (i *Ingester) generateHeadStatisticsForUser(userID string, userDB *userTSDB
 // shouldRefreshHeadStatistics returns whether the head series count is at least minSeriesForPlanning and grew since the
 // last statistics collection by at least minSeriesChange and by at least ratio.
 func shouldRefreshHeadStatistics(currentSeries, previousSeries, minSeriesForPlanning, minSeriesChange uint64, ratio float64) bool {
-	if currentSeries <= previousSeries || currentSeries < minSeriesForPlanning {
+	if currentSeries < minSeriesForPlanning || currentSeries <= previousSeries {
 		return false
 	}
 	growth := currentSeries - previousSeries
