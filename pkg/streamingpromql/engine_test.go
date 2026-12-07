@@ -6432,6 +6432,7 @@ func TestEvaluationStatsReportsRootQueryID(t *testing.T) {
 			require.NoError(t, res.Err)
 
 			require.Contains(t, logs.String(), `msg="evaluation stats"`)
+			require.NotContains(t, logs.String(), "remoteResponse")
 
 			if withRootQueryID {
 				require.Contains(t, logs.String(), "root_query_id="+rootQueryID)

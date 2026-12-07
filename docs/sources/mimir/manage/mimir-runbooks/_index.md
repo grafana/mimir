@@ -4130,6 +4130,10 @@ When looking at `msg="query stats"` consider the following attributes;
 - response_size_bytes — size of the HTTP response body
 - response_series_count — total number of series in the response
 - response_samples_count — total number of samples in the response
+- remoteResponseSeriesCount — series metadata entries sent by queriers to the query-frontend, summed from received remote evaluation completion stats. Each scalar or string result counts as one series.
+- remoteResponseSamplesCount — float and native histogram samples sent by queriers, summed from received remote evaluation completion stats. Each histogram or string result counts as one sample, and each scalar value counts as one sample.
+- remoteResponseSeriesBytes — uncompressed protobuf payload bytes in querier series metadata messages, summed from received remote evaluation completion stats.
+- remoteResponseSamplesBytes — uncompressed protobuf payload bytes in querier instant-vector, range-vector, scalar, and string messages, summed from received remote evaluation completion stats.
 - process_go_heap_bytes_before — process Go heap bytes at handler entry, when memory tracking is enabled
 - process_go_heap_bytes_after — process Go heap bytes when reporting query stats, when memory tracking is enabled
 - process_go_runtime_bytes_before — bytes mapped by the Go runtime at handler entry, when memory tracking is enabled
@@ -4170,6 +4174,22 @@ When looking at `msg="evaluation stats"` consider the following attributes;
 - start, end, step - the query time range and step interval
 - timeRangeType - instant vs range query
 - estimatedPeakMemoryConsumption - estimated peak heap bytes used during evaluation of this query
+- remoteResponseSeriesCount - series metadata entries sent by the querier for one remote evaluation sub-request to the query-frontend. Each scalar or string result counts as one series.
+- remoteResponseSamplesCount - float and native histogram samples sent by the querier for that sub-request. Each native histogram counts as one sample, regardless of its bucket count. Scalar values count as samples, and a string result counts as one sample.
+- remoteResponseSeriesBytes - uncompressed protobuf payload bytes in series metadata messages sent by the querier for that sub-request.
+- remoteResponseSamplesBytes - uncompressed protobuf payload bytes in instant-vector, range-vector, scalar, and string messages sent by the querier for that sub-request.
+
+These four remote response fields describe data flowing from queriers to the query-frontend. Querier `evaluation stats` lines report each remote evaluation sub-request, and frontend `query stats` lines aggregate the completion stats received for the user query. The separate `response_series_count` and `response_samples_count` fields describe the final response to the user.
+The byte counts include payload fields such as node indexes and step timestamps, but exclude the enclosing response wrappers, completion and error messages, compression, and transport overhead.
+Scalar and string results contribute to `remoteResponseSamplesBytes` only because they have no series metadata message.
+An error-free stream write increments the stats. This does not confirm that the query-frontend received the message.
+
+Use the remote response fields on the frontend `query stats` line for the aggregated view, or sum them from querier `msg="evaluation stats"` lines with the same `root_query_id` for the per-sub-request view. Filter by component and message when aggregating logs to avoid counting both views.
+The counts include repeated series across evaluated nodes and samples repeated across overlapping range-vector steps.
+Failed evaluations report the stats accumulated before the failure. Messages whose writes return an error are excluded, even if they reached the query-frontend.
+Evaluations that terminate without logging, such as when a querier is killed, are missing from the sum.
+The frontend totals exclude sub-requests whose completion stats it did not receive, including failed evaluations. Older queriers that do not send these fields also contribute no remote response stats.
+These stats measure response volume, not distinct series or peak query-frontend memory usage.
 
 **Ingester or Store-Gateway Issues**
 
