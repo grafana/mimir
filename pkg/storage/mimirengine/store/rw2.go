@@ -48,10 +48,8 @@ type rw2Source struct {
 	series   []rw2Series
 	metadata []rw2Metadata
 	bodies   [][]byte
-	// The size of the last record's own symbols.
-	symbolsSize int
-	content     []byte
-	source      mimirpb.WriteRequest_SourceEnum
+	content  []byte
+	source   mimirpb.WriteRequest_SourceEnum
 	// Whether the record has fields of its own this doesn't read, which only decoding it does.
 	partial bool
 	// The oldest timestamp of the record's samples, histograms and exemplars.
@@ -147,11 +145,11 @@ func (s *rw2Source) read(content []byte, common []string, offset uint32) error {
 	s.symbols, s.refs, s.floats, s.series, s.metadata, s.bodies = s.symbols[:0], s.refs[:0], s.floats[:0], s.series[:0], s.metadata[:0], s.bodies[:0]
 	s.common, s.offset, s.content, s.source, s.partial, s.minTimestamp = common, offset, content, mimirpb.API, false, math.MaxInt64
 	// The series reference symbols, which a writer may put after them: they are read first. They are copied, as a
-	// series' labels and metadata may keep them past the record, into a string the size of the last record's: a
-	// partition's records are alike, and a builder growing from nothing allocated about twice their size, more than
-	// anything else an ingester allocated.
+	// series' labels and metadata may keep them past the record, into a string of the record's size, which they are
+	// most of: sizing it like the last record's grew it again for every larger one, which allocated more than anything
+	// else an ingester did, and finding their exact size took another pass over the record.
 	var symbolData strings.Builder
-	symbolData.Grow(s.symbolsSize)
+	symbolData.Grow(len(content))
 	rest := content
 	for len(rest) > 0 {
 		field, wire, body, next, ok := protoField(rest)
@@ -178,7 +176,6 @@ func (s *rw2Source) read(content []byte, common []string, offset uint32) error {
 			s.partial = true
 		}
 	}
-	s.symbolsSize = symbolData.Len()
 	for _, body := range s.bodies {
 		if err := s.readSeries(body); err != nil {
 			return err
