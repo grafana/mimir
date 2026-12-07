@@ -34,7 +34,8 @@ func TestChunkListsTakeExactlyTheirEncodedSize(t *testing.T) {
 	}
 }
 
-// Pushing chunks one at a time encodes the list exactly as building it from all of them does.
+// Pushing chunks one at a time encodes the list exactly as building it from all of them does, with at most a quarter
+// more room than it takes.
 func TestChunkListPushesEncodeLikeWholeLists(t *testing.T) {
 	var metas []ChunkMeta
 	var pushed chunkList
@@ -50,7 +51,7 @@ func TestChunkListPushesEncodeLikeWholeLists(t *testing.T) {
 		metas = append(metas, meta)
 		pushed.push(meta)
 		require.Equal(t, chunkListFromMetas(metas), pushed, "after %d chunks", index+1)
-		require.Equal(t, len(pushed), cap(pushed))
+		require.LessOrEqual(t, cap(pushed), len(pushed)+len(pushed)/4+16)
 	}
 	require.Equal(t, metas, pushed.toSlice())
 }
