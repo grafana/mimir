@@ -6,16 +6,18 @@ See [https://github.com/prometheus/proposals/pull/74](https://github.com/prometh
 
 ## What this feature is
 
-Three experimental HTTP endpoints, gated by
+Four experimental HTTP endpoints, gated by
 `-querier.experimental-search-api-enabled` (default `false`), that let
 clients perform substring / fuzzy filtering over label names and label
-values without materialising the full result set:
+values without materialising the full result set. Only Mimir provides
+`/api/v1/search/metadata`:
 
-| HTTP method  | Path                          | Returns                                |
-| ------------ | ----------------------------- | -------------------------------------- |
-| `GET`/`POST` | `/api/v1/search/metric_names` | Filtered, ordered list of metric names |
-| `GET`/`POST` | `/api/v1/search/label_names`  | Filtered, ordered list of label names  |
-| `GET`/`POST` | `/api/v1/search/label_values` | Filtered, ordered list of label values |
+| HTTP method  | Path                          | Returns                                                                  |
+| ------------ | ----------------------------- | ------------------------------------------------------------------------ |
+| `GET`/`POST` | `/api/v1/search/metric_names` | Filtered, ordered list of metric names                                   |
+| `GET`/`POST` | `/api/v1/search/label_names`  | Filtered, ordered list of label names                                    |
+| `GET`/`POST` | `/api/v1/search/label_values` | Filtered, ordered list of label values                                   |
+| `GET`/`POST` | `/api/v1/search/metadata`     | Metric names whose name and help text match, with their `Type/Help/Unit` |
 
 Responses are batched with **NDJSON** (`application/x-ndjson`): one JSON object per line, flushed
 incrementally, terminated by a status trailer.
@@ -160,10 +162,10 @@ return.
 
 The `include_metadata=true` URL param on `/api/v1/search/metric_names` asks for
 per-metric `Type/Help/Unit` metadata to be inlined on each result. It is honoured
-only by the metric-names endpoint — that is the only response shape with
-`Type/Help/Unit` fields — so the param is ignored (no metadata fetch) on
+only by the metric-names endpoint, so the param is ignored (no metadata fetch) on
 `/api/v1/search/label_names` and `/api/v1/search/label_values`, including
-`label_values?label=__name__`.
+`label_values?label=__name__`. `/api/v1/search/metadata` does not parse the param:
+it always returns `Type/Help/Unit`, through the same enrichment.
 
 Enrichment is applied in the querier's metric-names HTTP handler, not in
 the ingesters. Metric metadata is sharded by metric name independently of series
@@ -234,7 +236,7 @@ gateway sees multiple blocks for a tenant and fans out internally.
 The ingester exposes three gRPC server-streaming RPCs (`stream SearchResultBatch`) over its existing gRPC server.
 `SearchLabelNames` and `SearchLabelValues` read from the per-tenant TSDB head — a **single in-memory source** — and stream batches
 of results back to the gRPC client. `SearchMetricsMetadata` reads the per-tenant metric metadata that the ingester holds in memory,
-and streams the matching metric names in the same way. The querier does not call it yet.
+and streams the matching metric names in the same way. The querier's `/api/v1/search/metadata` handler calls it.
 
 **Who is the gRPC client?** Despite the file location `pkg/distributor/`,
 the search RPC's fan-out code is the **read-path client wrapper** that runs
@@ -242,7 +244,8 @@ inside the **querier** process (and any other component that embeds the
 querier, e.g. ruler). The querier's distributor-querier wrapper holds a
 `*Distributor` reference and calls into `Distributor.SearchLabel{Names,Values}`
 in `pkg/distributor/distributor_search.go`, which is what opens the gRPC
-stream to the ingester. The distributor _service_ (write path) is not on
+stream to the ingester. The metadata handler calls `Distributor.SearchMetricsMetadata`
+directly, without the distributor-querier wrapper or tenant federation. The distributor _service_ (write path) is not on
 the read-path call chain — the `Distributor` type is shared code, not a
 network hop.
 

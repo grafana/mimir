@@ -540,7 +540,7 @@ func parseSearchMetadataRequest(r *http.Request) (_ *searchRequest, err error) {
 		return nil, fmt.Errorf("invalid search: %w", err)
 	}
 	// Ingesters search the metric name and its HELP texts joined by newlines, so they reject a term with a newline.
-	// Reject it here too, else the ingester error returns HTTP 500 for a bad request.
+	// Reject it here too, else the distributor rejects it before the fan-out, and that error returns HTTP 500.
 	if params.HasTermContaining("\n") {
 		return nil, errors.New("a metadata search term must not contain a newline")
 	}

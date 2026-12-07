@@ -70,7 +70,7 @@ type Config struct {
 	EnableQueryEngineFallback bool   `yaml:"enable_query_engine_fallback" category:"experimental"`
 
 	// ExperimentalSearchAPIEnabled gates the streaming label/value search HTTP
-	// endpoints (/api/v1/search/{metric_names,label_names,label_values}).
+	// endpoints (/api/v1/search/{metric_names,label_names,label_values,metadata}).
 	// Mirrors Prometheus PR #18573's experimental.search-api feature flag.
 	ExperimentalSearchAPIEnabled bool `yaml:"experimental_search_api_enabled" category:"experimental"`
 
