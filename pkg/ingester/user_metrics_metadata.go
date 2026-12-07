@@ -119,8 +119,9 @@ func (mm *userMetricsMetadata) toClientMetadata(req *client.MetricsMetadataReque
 	r := make([]*mimirpb.MetricMetadata, 0, rCap)
 	addMetricMetadataSet := func(set metricMetadataSet) {
 		// The set is a map, so without an order each request could get a different record.
-		// Only a limit of 1 gets an order, because the querier sends 1. The API defines no
-		// record order, so other limits keep the map order and do not pay for a sort.
+		// Only LimitPerMetric 1 gets an order: the search fetch sends 1, and the /api/v1/metadata
+		// handler orders across ingesters for limit_per_metric=1. The API defines no record order,
+		// so other limits keep the map order and do not pay for a sort.
 		if req.LimitPerMetric == 1 {
 			var first *mimirpb.MetricMetadata
 			var firstMD metadata.Metadata

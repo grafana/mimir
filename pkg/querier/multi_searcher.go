@@ -195,8 +195,8 @@ func fanOutSearch(queriers []storage.Querier, clampWarn annotations.Annotations,
 }
 
 // errSearchMetadataFetchFailed does not include the fetch error, which is an internal error from the ingesters. The
-// querier logs the fetch error.
-var errSearchMetadataFetchFailed = errors.New("failed to fetch metric metadata, so some results have no type, help or unit")
+// querier logs the first fetch error of each request.
+var errSearchMetadataFetchFailed = errors.New("failed to fetch metric metadata, so some results can have no type, help or unit, or a different metadata record")
 
 // metadataEnrichingSearchResultSet wraps a metric-name SearchResultSet and
 // inlines metric metadata (Type/Help/Unit) on each result. It buffers one
@@ -216,8 +216,8 @@ var errSearchMetadataFetchFailed = errors.New("failed to fetch metric metadata, 
 // Metadata is best-effort: a fetch error does not fail the search, it just
 // leaves that batch with only the partial metadata that the fetch returned
 // (metadata is optional per result). Warnings
-// then also returns errSearchMetadataFetchFailed, so the client can tell a
-// failed fetch from a metric that has no metadata.
+// then also returns errSearchMetadataFetchFailed, so the client knows that a
+// fetch failed and that some results can have no metadata.
 type metadataEnrichingSearchResultSet struct {
 	ctx       context.Context
 	inner     storage.SearchResultSet

@@ -498,8 +498,8 @@ func MetricTypeHasSuffixes(typ model.MetricType) bool {
 // pick the same record of a metric family for every request.
 //
 // A series name equal to the family name accepts a record of any type, but a suffixed name such as x_total accepts
-// only a record whose type allows the suffix. So a record with a suffix type gives metadata to every name that
-// another record would, and also to the suffixed names. When a family has conflicting records, for example a gauge
+// only a record whose type allows the suffix. So a record with a suffix type gives metadata to every name that a
+// record without a suffix type would, and also to the suffixed names. When a family has conflicting records, for example a gauge
 // and a counter named x, the series x then shows the counter record. A record with a Help or a Unit comes before a
 // record without one, because an empty string sorts first in byte order.
 func CompareMetricMetadata(a, b metadata.Metadata) int {

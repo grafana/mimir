@@ -82,8 +82,8 @@ func (q *distributorQuerier) SearchLabelValues(
 // FetchMetricMetadata fetches metric metadata for the given metric names from
 // the ingesters. When a metric has more than one metadata record, each ingester
 // returns the record that mimirpb.CompareMetricMetadata orders first, and this
-// function keeps the first of those, so that every request shows the same
-// record. The distributor reads a quorum of the ingesters, so the record can
+// function uses the same order to pick one of those records, so that every
+// request shows the same record. The distributor reads a quorum of the ingesters, so the record can
 // still change between requests while those ingesters hold different records.
 //
 // matcherSets are ignored: the ingester metadata store (MetricsMetadataRequest)

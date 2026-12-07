@@ -827,7 +827,7 @@ When a metric family has more than one metadata record, Mimir uses one record fo
 
 Ingesters can hold different records of a family for a short time, for example after a failed write. A request reads only some of the ingesters that hold a family, so the record can then change between requests.
 
-If Mimir can't fetch the metadata, the results don't have metadata, and the response trailer includes a warning. With tenant federation, if Mimir can't fetch the metadata of a tenant, the results still have the metadata of the other tenants.
+If Mimir can't fetch the metadata, the results don't have metadata, and the response trailer includes a warning. With tenant federation, if Mimir can't fetch the metadata of a tenant, the results still have the metadata of the other tenants. So a metric name that more than one tenant has can show the metadata record of a different tenant.
 
 #### Search label names
 
@@ -957,6 +957,8 @@ GET <prometheus-http-prefix>/api/v1/metadata
 Prometheus-compatible metric metadata endpoint.
 
 For more information, refer to Prometheus [metric metadata](https://prometheus.io/docs/prometheus/latest/querying/api/#querying-metric-metadata).
+
+With `limit_per_metric=1` and no `limit`, Mimir returns the same record for every request when a metric family has more than one record. Mimir picks the record in the same order as [search metric names](#search-metric-names). The ingesters that answer must hold the same records. With `limit`, the families and their records can change between requests.
 
 Requires [authentication](#authentication).
 
