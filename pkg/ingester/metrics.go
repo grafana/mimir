@@ -423,7 +423,7 @@ func newIngesterMetrics(
 
 		headStatisticsChangeRefreshes: promauto.With(r).NewCounter(prometheus.CounterOpts{
 			Name: "cortex_ingester_head_statistics_change_refreshes_total",
-			Help: "Total number of head statistics collections triggered by a change in the head series count.",
+			Help: "Total number of head statistics collections triggered by growth of the head series count.",
 		}),
 
 		discarded: newDiscardedMetrics(r),

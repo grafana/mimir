@@ -916,11 +916,11 @@ Usage of ./cmd/mimir/mimir:
   -blocks-storage.tsdb.index-lookup-planning.retrieved-series-cost float
     	Cost for retrieving series from the index and checking if a series belongs to the query's shard. (default 15)
   -blocks-storage.tsdb.index-lookup-planning.statistics-change-check-frequency duration
-    	[experimental] How frequently to check whether a tenant's head series count has changed enough since its statistics were last collected to collect them again. 0 to disable.
+    	[experimental] How frequently to check whether a tenant's head series count has grown enough since its statistics were last collected to collect them again. 0 to disable.
   -blocks-storage.tsdb.index-lookup-planning.statistics-change-min-series uint
-    	[experimental] Minimum change of the head series count since the last statistics collection for the change check to collect statistics. 0 for no minimum.
+    	[experimental] Minimum growth of the head series count since the last statistics collection for the change check to collect statistics. 0 for no minimum.
   -blocks-storage.tsdb.index-lookup-planning.statistics-change-ratio float
-    	[experimental] Change of the head series count since the last statistics collection, as a ratio, at or above which statistics are collected again. The ratio applies to growth and to shrinkage. For example, 0.5 collects again when the head grows to 1.5 times its size, or shrinks to two thirds of its size. (default 0.5)
+    	[experimental] Growth of the head series count since the last statistics collection, as a ratio, at or above which statistics are collected again. For example, 0.5 collects again when the head grows to 1.5 times its size. (default 0.5)
   -blocks-storage.tsdb.index-lookup-planning.statistics-collection-frequency duration
     	[experimental] How frequently to collect block statistics, which are used in query execution optimization. 0 to disable. (default 1h0m0s)
   -blocks-storage.tsdb.memory-snapshot-on-shutdown

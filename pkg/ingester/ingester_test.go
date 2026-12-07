@@ -7265,14 +7265,14 @@ func mockWriteRequest(t testing.TB, lbls labels.Labels, value float64, timestamp
 
 func TestIngester_refreshHeadStatisticsForAllUsers(t *testing.T) {
 	const (
-		minSeries       = 10
-		minSeriesChange = 6
-		changeRatio     = 0.5
-		onlyChanged     = true
+		minSeriesForPlanning = 10
+		minSeriesChange      = 6
+		changeRatio          = 0.5
+		onlyChanged          = true
 	)
 
 	t.Run("change check uses the configured ratio and minimum change", func(t *testing.T) {
-		i, registry := prepareIngesterForHeadStatistics(t, minSeries, minSeriesChange, changeRatio, time.Hour, time.Hour)
+		i, registry := prepareIngesterForHeadStatistics(t, minSeriesForPlanning, minSeriesChange, changeRatio, time.Hour, time.Hour)
 
 		pushHeadStatisticsSeries(t, i, "user-1", 0, 10)
 		db := i.getTSDB("user-1")
@@ -7306,7 +7306,7 @@ func TestIngester_refreshHeadStatisticsForAllUsers(t *testing.T) {
 	})
 
 	t.Run("periodic collection ignores the change check", func(t *testing.T) {
-		i, registry := prepareIngesterForHeadStatistics(t, minSeries, minSeriesChange, changeRatio, time.Hour, time.Hour)
+		i, registry := prepareIngesterForHeadStatistics(t, minSeriesForPlanning, minSeriesChange, changeRatio, time.Hour, time.Hour)
 
 		pushHeadStatisticsSeries(t, i, "user-1", 0, 10)
 		db := i.getTSDB("user-1")
@@ -7323,44 +7323,31 @@ func TestIngester_refreshHeadStatisticsForAllUsers(t *testing.T) {
 
 func TestShouldRefreshHeadStatistics(t *testing.T) {
 	tests := map[string]struct {
-		current         uint64
-		last            uint64
-		minSeries       uint64
-		minSeriesChange uint64
-		ratio           float64
-		expected        bool
+		current              uint64
+		last                 uint64
+		minSeriesForPlanning uint64
+		minSeriesChange      uint64
+		ratio                float64
+		expected             bool
 	}{
-		"below threshold":                      {current: 9_999, last: 0, minSeries: 10_000, ratio: 0.5, expected: false},
-		"first crossing from empty head":       {current: 10_000, last: 0, minSeries: 10_000, ratio: 0.5, expected: true},
-		"crossing from below threshold":        {current: 10_000, last: 5_000, minSeries: 10_000, ratio: 0.5, expected: true},
-		"crossing down below threshold":        {current: 9_999, last: 10_000, minSeries: 10_000, ratio: 0.5, expected: true},
-		"both below threshold, growth":         {current: 9_999, last: 5_000, minSeries: 10_000, ratio: 0.5, expected: false},
-		"both below threshold, shrink":         {current: 5_000, last: 9_999, minSeries: 10_000, ratio: 0.5, expected: false},
-		"growth below ratio":                   {current: 29_999, last: 20_000, minSeries: 10_000, ratio: 0.5, expected: false},
-		"growth at ratio":                      {current: 30_000, last: 20_000, minSeries: 10_000, ratio: 0.5, expected: true},
-		"no change":                            {current: 20_000, last: 20_000, minSeries: 10_000, ratio: 0.5, expected: false},
-		"shrink below ratio":                   {current: 20_001, last: 30_000, minSeries: 10_000, ratio: 0.5, expected: false},
-		"shrink at ratio":                      {current: 20_000, last: 30_000, minSeries: 10_000, ratio: 0.5, expected: true},
-		"growth below small ratio":             {current: 109_999, last: 100_000, minSeries: 10_000, ratio: 0.1, expected: false},
-		"growth at small ratio":                {current: 110_000, last: 100_000, minSeries: 10_000, ratio: 0.1, expected: true},
-		"shrink below small ratio":             {current: 100_001, last: 110_000, minSeries: 10_000, ratio: 0.1, expected: false},
-		"shrink at small ratio":                {current: 100_000, last: 110_000, minSeries: 10_000, ratio: 0.1, expected: true},
-		"zero threshold, empty head":           {current: 0, last: 0, minSeries: 0, ratio: 0.5, expected: false},
-		"zero threshold, no change":            {current: 100, last: 100, minSeries: 0, ratio: 0.5, expected: false},
-		"zero threshold, first series":         {current: 1, last: 0, minSeries: 0, ratio: 0.5, expected: true},
-		"zero threshold, shrink at ratio":      {current: 100, last: 150, minSeries: 0, ratio: 0.5, expected: true},
-		"zero threshold, empty again":          {current: 0, last: 100, minSeries: 0, ratio: 0.5, expected: true},
-		"growth at ratio below minimum change": {current: 30_000, last: 20_000, minSeries: 10_000, minSeriesChange: 10_001, ratio: 0.5, expected: false},
-		"growth at ratio and minimum change":   {current: 30_000, last: 20_000, minSeries: 10_000, minSeriesChange: 10_000, ratio: 0.5, expected: true},
-		"shrink at ratio below minimum change": {current: 20_000, last: 30_000, minSeries: 10_000, minSeriesChange: 10_001, ratio: 0.5, expected: false},
-		"crossing below minimum change":        {current: 10_001, last: 9_999, minSeries: 10_000, minSeriesChange: 100, ratio: 0.5, expected: false},
-		"crossing at minimum change":           {current: 10_099, last: 9_999, minSeries: 10_000, minSeriesChange: 100, ratio: 0.5, expected: true},
-		"crossing down below minimum change":   {current: 9_999, last: 10_001, minSeries: 10_000, minSeriesChange: 100, ratio: 0.5, expected: false},
+		"growth below ratio": {current: 29_999, last: 20_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+		"growth at ratio":    {current: 30_000, last: 20_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: true},
+		"no growth":          {current: 20_000, last: 20_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+		"shrink at ratio":    {current: 20_000, last: 30_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+
+		"growth from empty head, below min series for planning": {current: 9_999, last: 0, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+		"growth from empty head, at min series for planning":    {current: 10_000, last: 0, minSeriesForPlanning: 10_000, ratio: 0.5, expected: true},
+		"growth at ratio, below min series for planning":        {current: 9_999, last: 5_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+		"growth at ratio, at min series for planning":           {current: 10_000, last: 5_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: true},
+		"growth past min series for planning, below ratio":      {current: 10_099, last: 9_999, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+
+		"growth at ratio, below min series change": {current: 30_000, last: 20_000, minSeriesForPlanning: 10_000, minSeriesChange: 10_001, ratio: 0.5, expected: false},
+		"growth at ratio, at min series change":    {current: 30_000, last: 20_000, minSeriesForPlanning: 10_000, minSeriesChange: 10_000, ratio: 0.5, expected: true},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tc.expected, shouldRefreshHeadStatistics(tc.current, tc.last, tc.minSeries, tc.minSeriesChange, tc.ratio))
+			assert.Equal(t, tc.expected, shouldRefreshHeadStatistics(tc.current, tc.last, tc.minSeriesForPlanning, tc.minSeriesChange, tc.ratio))
 		})
 	}
 }
@@ -7376,11 +7363,11 @@ func TestIngester_periodicHeadStatisticsCollection(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				const (
-					minSeries           = 5
-					changeRatio         = 0.5
-					collectionFrequency = time.Second
+					minSeriesForPlanning = 5
+					changeRatio          = 0.5
+					collectionFrequency  = time.Second
 				)
-				i, registry := prepareIngesterForHeadStatistics(t, minSeries, 0, changeRatio, collectionFrequency, tc.changeCheckFrequency)
+				i, registry := prepareIngesterForHeadStatistics(t, minSeriesForPlanning, 0, changeRatio, collectionFrequency, tc.changeCheckFrequency)
 
 				// 5 series cross the minimum, so the change check at 900ms collects the statistics again.
 				pushHeadStatisticsSeries(t, i, "user-1", 0, 5)
@@ -7401,10 +7388,10 @@ func TestIngester_periodicHeadStatisticsCollection(t *testing.T) {
 	}
 }
 
-func prepareIngesterForHeadStatistics(t *testing.T, minSeries, minSeriesChange uint64, changeRatio float64, collectionFrequency, changeCheckFrequency time.Duration) (*Ingester, *prometheus.Registry) {
+func prepareIngesterForHeadStatistics(t *testing.T, minSeriesForPlanning, minSeriesChange uint64, changeRatio float64, collectionFrequency, changeCheckFrequency time.Duration) (*Ingester, *prometheus.Registry) {
 	cfg := defaultIngesterTestConfig(t)
 	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled = true
-	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.MinSeriesPerBlockForQueryPlanning = minSeries
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.MinSeriesPerBlockForQueryPlanning = minSeriesForPlanning
 	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsCollectionFrequency = collectionFrequency
 	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsChangeCheckFrequency = changeCheckFrequency
 	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsChangeRatio = changeRatio
@@ -7430,7 +7417,7 @@ func assertHeadStatisticsChangeRefreshes(t *testing.T, registry *prometheus.Regi
 	t.Helper()
 	const metricName = "cortex_ingester_head_statistics_change_refreshes_total"
 	expectedMetrics := fmt.Sprintf(`
-		# HELP %[1]s Total number of head statistics collections triggered by a change in the head series count.
+		# HELP %[1]s Total number of head statistics collections triggered by growth of the head series count.
 		# TYPE %[1]s counter
 		%[1]s %[2]d
 	`, metricName, expected)

@@ -737,7 +737,7 @@ func (i *Ingester) statisticsServiceRunning(ctx context.Context) error {
 }
 
 // refreshHeadStatisticsForAllUsers generates head statistics for each user TSDB. With onlyChanged, it skips user TSDBs
-// whose head series count did not change enough since the last generation.
+// whose head series count did not grow enough since the last generation.
 func (i *Ingester) refreshHeadStatisticsForAllUsers(ctx context.Context, onlyChanged bool) {
 	cfg := i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning
 
@@ -766,7 +766,7 @@ func (i *Ingester) refreshHeadStatisticsForAllUsers(ctx context.Context, onlyCha
 		}
 		if i.generateHeadStatisticsForUser(userID, userDB) {
 			i.metrics.headStatisticsChangeRefreshes.Inc()
-			level.Debug(i.logger).Log("msg", "head series count changed, regenerated head statistics", "user", userID, "previous_series", previousSeries, "current_series", currentSeries)
+			level.Debug(i.logger).Log("msg", "head series count grew, regenerated head statistics", "user", userID, "previous_series", previousSeries, "current_series", currentSeries)
 		}
 	}
 }
@@ -780,28 +780,19 @@ func (i *Ingester) generateHeadStatisticsForUser(userID string, userDB *userTSDB
 	return true
 }
 
-func shouldRefreshHeadStatistics(currentSeries, previousSeries, minSeries, minSeriesChange uint64, ratio float64) bool {
-	if currentSeries == previousSeries {
+// shouldRefreshHeadStatistics returns whether the head series count is at least minSeriesForPlanning and grew since the
+// last statistics collection by at least minSeriesChange and by at least ratio.
+func shouldRefreshHeadStatistics(currentSeries, previousSeries, minSeriesForPlanning, minSeriesChange uint64, ratio float64) bool {
+	if currentSeries <= previousSeries || currentSeries < minSeriesForPlanning {
 		return false
 	}
-	// Ignore small changes, for example a head series count that moves back and forth around the minimum.
-	if max(currentSeries, previousSeries)-min(currentSeries, previousSeries) < minSeriesChange {
+	growth := currentSeries - previousSeries
+	if growth < minSeriesChange {
 		return false
 	}
-	// Crossing the minimum switches the head between the no-op planner and the cost-based planner.
-	if (currentSeries >= minSeries) != (previousSeries >= minSeries) {
-		return true
-	}
-	// Below the minimum, the planner factory uses the no-op planner, so new statistics would change nothing.
-	if currentSeries < minSeries {
-		return false
-	}
-	// Divide by the smaller count, so that growth and shrinkage by the same factor are treated the same. A zero count
-	// gives +Inf, so any change from or to an empty head triggers.
-	if currentSeries > previousSeries {
-		return float64(currentSeries-previousSeries)/float64(previousSeries) >= ratio
-	}
-	return float64(previousSeries-currentSeries)/float64(currentSeries) >= ratio
+	// If the previous count is 0, the division gives +Inf, so growth from an empty head passes the ratio if the checks
+	// above pass.
+	return float64(growth)/float64(previousSeries) >= ratio
 }
 
 func (i *Ingester) starting(ctx context.Context) (err error) {
