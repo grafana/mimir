@@ -4,12 +4,12 @@ package querier
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/tenant"
 	"github.com/grafana/regexp"
@@ -311,7 +311,7 @@ func (q *blocksStoreQuerier) openSearchLabelNamesStream(
 		streamCancel(err)
 		return nil, nil, shouldRetry(err), err
 	}
-	source, myBlocks, retriable, err := readSGSearchHeader(gCtx, stream, req.Filter != nil && req.Filter.ResumeAfter != "", c.RemoteAddress(), streamCancel)
+	source, myBlocks, retriable, err := readSGSearchHeader(gCtx, stream, req.Filter != nil && req.Filter.ResumeAfter != "", c.RemoteAddress(), q.logger, streamCancel)
 	if err != nil {
 		return nil, nil, retriable, err
 	}
@@ -340,7 +340,7 @@ func (q *blocksStoreQuerier) openSearchLabelValuesStream(
 		streamCancel(err)
 		return nil, nil, shouldRetry(err), err
 	}
-	source, myBlocks, retriable, err := readSGSearchHeader(gCtx, stream, req.Filter != nil && req.Filter.ResumeAfter != "", c.RemoteAddress(), streamCancel)
+	source, myBlocks, retriable, err := readSGSearchHeader(gCtx, stream, req.Filter != nil && req.Filter.ResumeAfter != "", c.RemoteAddress(), q.logger, streamCancel)
 	if err != nil {
 		return nil, nil, retriable, err
 	}
@@ -371,7 +371,7 @@ func (q *blocksStoreQuerier) openSearchLabelValuesStream(
 // results would be discarded. On the success path the deferred close exits
 // the watcher before the live source is handed to the caller, so a healthy
 // stream is never cancelled by the watcher.
-func readSGSearchHeader(gCtx context.Context, stream sgSearchStream, cursorSent bool, instance string, streamCancel context.CancelCauseFunc) (storage.SearchResultSet, []ulid.ULID, bool, error) {
+func readSGSearchHeader(gCtx context.Context, stream sgSearchStream, cursorSent bool, instance string, logger log.Logger, streamCancel context.CancelCauseFunc) (storage.SearchResultSet, []ulid.ULID, bool, error) {
 	if err := gCtx.Err(); err != nil {
 		streamCancel(err)
 		return nil, nil, false, err
@@ -403,7 +403,7 @@ func readSGSearchHeader(gCtx context.Context, stream sgSearchStream, cursorSent 
 		streamCancel(err)
 		return nil, nil, false, errors.Wrap(err, "failed to parse queried block IDs from search header")
 	}
-	source := newSGSearchResultSet(stream, cursorSent, instance, streamCancel, headerWarnings(header))
+	source := newSGSearchResultSet(stream, cursorSent, instance, logger, streamCancel, headerWarnings(header))
 	return source, myBlocks, false, nil
 }
 
@@ -437,11 +437,13 @@ func closeSearchResultSets(sources []storage.SearchResultSet) {
 // Close to tear down the RPC.
 //
 // When cursorSent is true, a batch with results and without CursorApplied
-// fails the result set with errSearchCursorNotApplied, wrapped with instance.
+// fails the result set with errSearchCursorNotApplied, and logs instance. The
+// error does not name instance, because the HTTP client receives it.
 type sgSearchResultSet struct {
 	stream     sgSearchStream
 	cursorSent bool
 	instance   string
+	logger     log.Logger
 	cancel     context.CancelCauseFunc
 
 	batch *storepb.SearchResultBatch
@@ -453,8 +455,8 @@ type sgSearchResultSet struct {
 	done     bool
 }
 
-func newSGSearchResultSet(stream sgSearchStream, cursorSent bool, instance string, cancel context.CancelCauseFunc, warnings annotations.Annotations) *sgSearchResultSet {
-	return &sgSearchResultSet{stream: stream, cursorSent: cursorSent, instance: instance, cancel: cancel, warnings: warnings}
+func newSGSearchResultSet(stream sgSearchStream, cursorSent bool, instance string, logger log.Logger, cancel context.CancelCauseFunc, warnings annotations.Annotations) *sgSearchResultSet {
+	return &sgSearchResultSet{stream: stream, cursorSent: cursorSent, instance: instance, logger: logger, cancel: cancel, warnings: warnings}
 }
 
 // Next advances and caches the result in s.cur so At is idempotent. Mirrors
@@ -484,9 +486,10 @@ func (s *sgSearchResultSet) Next() bool {
 		}
 		if len(batch.Results) > 0 {
 			if s.cursorSent && !batch.CursorApplied {
-				s.err = fmt.Errorf("%w (instance %s)", errSearchCursorNotApplied, s.instance)
+				level.Warn(s.logger).Log("msg", "store-gateway ignored the search cursor", "instance", s.instance)
+				s.err = errSearchCursorNotApplied
 				if s.cancel != nil {
-					s.cancel(s.err)
+					s.cancel(errSearchCursorNotApplied)
 				}
 				return false
 			}

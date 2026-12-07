@@ -9,6 +9,8 @@ import (
 	"io"
 	"sync"
 
+	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/concurrency"
 	"github.com/grafana/dskit/ring"
 	"github.com/prometheus/common/model"
@@ -275,7 +277,7 @@ func (d *Distributor) openIngesterSearchStreams(
 		// Embed the two cancel funcs directly on the result-set struct so
 		// the per-ingester closure that used to capture them no longer
 		// allocates.
-		inner := newIngesterSearchResultSet(stream, cursorSent, ingester.Id, streamCancel, dscCancel)
+		inner := newIngesterSearchResultSet(stream, cursorSent, ingester.Id, d.log, streamCancel, dscCancel)
 		return mimirstorage.NewConcurrentSearchResultSet(ctx, inner, ingesterSearchPrefetchBuffer), nil
 	}
 
@@ -338,11 +340,13 @@ func collectOrCleanupSearchSets(
 // never change after construction. cancel runs on Close to tear down the RPC.
 //
 // When cursorSent is true, a batch with results and without CursorApplied
-// fails the result set with errSearchCursorNotApplied, wrapped with instance.
+// fails the result set with errSearchCursorNotApplied, and logs instance. The
+// error does not name instance, because the HTTP client receives it.
 type ingesterSearchResultSet struct {
 	stream       searchStream
 	cursorSent   bool
 	instance     string
+	logger       log.Logger
 	streamCancel context.CancelCauseFunc
 	dscCancel    context.CancelCauseFunc
 
@@ -361,8 +365,8 @@ type ingesterSearchResultSet struct {
 // path, where there's no gRPC stream or ring resource to release).
 // Close uses streamCancel as the guard for both, so a mismatched pair
 // would NPE on Close.
-func newIngesterSearchResultSet(stream searchStream, cursorSent bool, instance string, streamCancel, dscCancel context.CancelCauseFunc) *ingesterSearchResultSet {
-	return &ingesterSearchResultSet{stream: stream, cursorSent: cursorSent, instance: instance, streamCancel: streamCancel, dscCancel: dscCancel}
+func newIngesterSearchResultSet(stream searchStream, cursorSent bool, instance string, logger log.Logger, streamCancel, dscCancel context.CancelCauseFunc) *ingesterSearchResultSet {
+	return &ingesterSearchResultSet{stream: stream, cursorSent: cursorSent, instance: instance, logger: logger, streamCancel: streamCancel, dscCancel: dscCancel}
 }
 
 // Next advances and caches the result in s.cur so At is idempotent (the
@@ -393,9 +397,10 @@ func (s *ingesterSearchResultSet) Next() bool {
 		}
 		if len(batch.Results) > 0 {
 			if s.cursorSent && !batch.CursorApplied {
-				s.err = fmt.Errorf("%w (instance %s)", errSearchCursorNotApplied, s.instance)
+				level.Warn(s.logger).Log("msg", "ingester ignored the search cursor", "instance", s.instance)
+				s.err = errSearchCursorNotApplied
 				if s.streamCancel != nil {
-					s.streamCancel(s.err)
+					s.streamCancel(errSearchCursorNotApplied)
 				}
 				return false
 			}

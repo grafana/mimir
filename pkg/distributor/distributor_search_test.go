@@ -3,6 +3,7 @@
 package distributor
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -125,7 +126,7 @@ func TestIngesterSearchResultSet_AtIsIdempotent(t *testing.T) {
 			{Value: "b", Score: 0.9},
 		}},
 	}}
-	rs := newIngesterSearchResultSet(stream, false, "", nil, nil)
+	rs := newIngesterSearchResultSet(stream, false, "", log.NewNopLogger(), nil, nil)
 	require.True(t, rs.Next())
 	first := rs.At()
 	second := rs.At()
@@ -1252,7 +1253,7 @@ func TestIngesterSearchResultSet_CursorApplied(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			rs := newIngesterSearchResultSet(&mockSearchStream{batches: tc.batches}, tc.cursorSent, "ingester-1", nil, nil)
+			rs := newIngesterSearchResultSet(&mockSearchStream{batches: tc.batches}, tc.cursorSent, "ingester-1", log.NewNopLogger(), nil, nil)
 			var got []string
 			for rs.Next() {
 				got = append(got, rs.At().Value)
@@ -1273,11 +1274,13 @@ func TestIngesterSearchResultSet_CursorNotAppliedCancelsStream(t *testing.T) {
 	stream := &mockSearchStream{batches: []*client.SearchResultBatch{
 		{Results: []client.SearchResultBatch_Result{{Value: "c", Score: 1.0}}},
 	}}
-	rs := newIngesterSearchResultSet(stream, true, "ingester-1", streamCancel, dscCancel)
+	var logs bytes.Buffer
+	rs := newIngesterSearchResultSet(stream, true, "ingester-1", log.NewLogfmtLogger(&logs), streamCancel, dscCancel)
 
 	require.False(t, rs.Next())
-	require.ErrorIs(t, rs.Err(), errSearchCursorNotApplied)
-	require.EqualError(t, rs.Err(), "an ingester ignored the search cursor, possibly because it runs an older version (instance ingester-1)")
+	// The HTTP client receives the error, so only the log names the instance.
+	require.EqualError(t, rs.Err(), errSearchCursorNotApplied.Error())
+	require.Equal(t, "level=warn msg=\"ingester ignored the search cursor\" instance=ingester-1\n", logs.String())
 	require.ErrorIs(t, context.Cause(streamCtx), errSearchCursorNotApplied)
 	require.NoError(t, dscCtx.Err())
 
@@ -1293,7 +1296,7 @@ func TestIngesterSearchResultSet_CursorNotAppliedWhilePrefetchCloses(t *testing.
 	stream := &mockSearchStream{batches: []*client.SearchResultBatch{
 		{Results: []client.SearchResultBatch_Result{{Value: "c", Score: 1.0}}},
 	}}
-	rs := mimirstorage.NewConcurrentSearchResultSet(t.Context(), newIngesterSearchResultSet(stream, true, "ingester-1", streamCancel, dscCancel), 1)
+	rs := mimirstorage.NewConcurrentSearchResultSet(t.Context(), newIngesterSearchResultSet(stream, true, "ingester-1", log.NewNopLogger(), streamCancel, dscCancel), 1)
 
 	require.NoError(t, rs.Close())
 	require.False(t, rs.Next())

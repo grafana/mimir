@@ -947,7 +947,7 @@ The trailer has a warning instead of `next_cursor` when the cursor would exceed 
 
 Upgrade ingesters and store-gateways before queriers.
 A cursor request fails when an earlier ingester or store-gateway returns results without applying the cursor.
-The error names that instance.
+The querier logs a warning that names that instance.
 If Mimir hasn't streamed any results yet, the response is HTTP 500.
 Otherwise, the response is HTTP 200, and the stream ends with an error trailer object.
 During a querier rollout, a cursor request can reach an earlier querier.
