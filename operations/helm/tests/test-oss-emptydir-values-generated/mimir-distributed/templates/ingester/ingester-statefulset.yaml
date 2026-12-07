@@ -87,7 +87,8 @@ spec:
           configMap:
             name: test-oss-emptydir-values-mimir-runtime
         - name: active-queries
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 1Mi
       containers:
         - name: ingester
           imagePullPolicy: IfNotPresent
@@ -227,7 +228,8 @@ spec:
           configMap:
             name: test-oss-emptydir-values-mimir-runtime
         - name: active-queries
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 1Mi
       containers:
         - name: ingester
           imagePullPolicy: IfNotPresent
@@ -367,7 +369,8 @@ spec:
           configMap:
             name: test-oss-emptydir-values-mimir-runtime
         - name: active-queries
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 1Mi
       containers:
         - name: ingester
           imagePullPolicy: IfNotPresent

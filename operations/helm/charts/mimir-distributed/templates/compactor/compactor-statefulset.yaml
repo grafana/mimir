@@ -106,7 +106,7 @@ spec:
         {{ toYaml .Values.global.extraVolumes | nindent 8 }}
         {{- end }}
         - name: active-queries
-          emptyDir: {}
+          {{- toYaml (dict "emptyDir" (.Values.compactor.activeQueriesEmptyDir | default dict)) | nindent 10 }}
       containers:
         {{- if .Values.compactor.extraContainers }}
         {{ toYaml .Values.compactor.extraContainers | nindent 8 }}

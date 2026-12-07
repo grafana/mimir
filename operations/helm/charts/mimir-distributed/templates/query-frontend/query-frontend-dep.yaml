@@ -129,7 +129,7 @@ spec:
         {{ toYaml .Values.global.extraVolumes | nindent 8}}
         {{- end }}
         - name: storage
-          emptyDir: {}
+          {{- toYaml (dict "emptyDir" (.Values.query_frontend.storageEmptyDir | default dict)) | nindent 10 }}
         - name: active-queries
-          emptyDir: {}
+          {{- toYaml (dict "emptyDir" (.Values.query_frontend.activeQueriesEmptyDir | default dict)) | nindent 10 }}
 {{- end }}

@@ -470,6 +470,10 @@ kedaAutoscaling:
     #   name: my-secret-name
     #   parameter: password
 alertmanager:
+  # -- Kubernetes emptyDir settings for the active-queries volume.
+  activeQueriesEmptyDir: {}
+  # -- Kubernetes emptyDir settings for the storage volume.
+  storageEmptyDir: {}
   enabled: true
   # -- Total number of replicas for the alertmanager across all availability zones
   # If alertmanager.zoneAwareReplication.enabled=false, this number is taken as is.
@@ -792,6 +796,10 @@ alertmanager:
         downscaleLeader: null
 
 distributor:
+  # -- Kubernetes emptyDir settings for the active-queries volume.
+  activeQueriesEmptyDir: {}
+  # -- Kubernetes emptyDir settings for the storage volume.
+  storageEmptyDir: {}
   # -- Whether to render the manifests related to the distributor component.
   enabled: true
 
@@ -919,6 +927,8 @@ distributor:
   extraEnvFrom: []
 
 ingester:
+  # -- Kubernetes emptyDir settings for the active-queries volume.
+  activeQueriesEmptyDir: {}
   # -- Whether to render the manifests related to the ingester component.
   enabled: true
 
@@ -1225,6 +1235,10 @@ ingester:
         prepareDownscale: true
 
 overrides_exporter:
+  # -- Kubernetes emptyDir settings for the active-queries volume.
+  activeQueriesEmptyDir: {}
+  # -- Kubernetes emptyDir settings for the storage volume.
+  storageEmptyDir: {}
   enabled: true
 
   # -- Allows to override the container image of the overrides-exporter component.
@@ -1320,6 +1334,10 @@ overrides_exporter:
   extraEnvFrom: []
 
 ruler:
+  # -- Kubernetes emptyDir settings for the active-queries volume.
+  activeQueriesEmptyDir: {}
+  # -- Kubernetes emptyDir settings for the storage volume.
+  storageEmptyDir: {}
   enabled: true
 
   # -- Allows to override the container image of the ruler component.
@@ -1461,6 +1479,10 @@ ruler:
 
 # -- Only deployed if .Values.ruler.remoteEvaluationDedicatedQueryPath
 ruler_querier:
+  # -- Kubernetes emptyDir settings for the active-queries volume.
+  activeQueriesEmptyDir: {}
+  # -- Kubernetes emptyDir settings for the storage volume.
+  storageEmptyDir: {}
   # -- Allows to override the container image of the ruler-querier component.
   # When set it takes precedence over what is defined in global "image".
   image:
@@ -1586,6 +1608,10 @@ ruler_querier:
 
 # -- Only deployed if .Values.ruler.remoteEvaluationDedicatedQueryPath
 ruler_query_frontend:
+  # -- Kubernetes emptyDir settings for the active-queries volume.
+  activeQueriesEmptyDir: {}
+  # -- Kubernetes emptyDir settings for the storage volume.
+  storageEmptyDir: {}
   # -- Allows to override the container image of the ruler-query-frontend component.
   # When set it takes precedence over what is defined in global "image".
   image:
@@ -1707,6 +1733,10 @@ ruler_query_frontend:
 
 # -- Only deployed if .Values.ruler.remoteEvaluationDedicatedQueryPath
 ruler_query_scheduler:
+  # -- Kubernetes emptyDir settings for the active-queries volume.
+  activeQueriesEmptyDir: {}
+  # -- Kubernetes emptyDir settings for the storage volume.
+  storageEmptyDir: {}
   # -- Allows to override the container image of the ruler-query-scheduler component.
   # When set it takes precedence over what is defined in global "image".
   image:
@@ -1798,6 +1828,10 @@ ruler_query_scheduler:
   extraEnvFrom: []
 
 querier:
+  # -- Kubernetes emptyDir settings for the active-queries volume.
+  activeQueriesEmptyDir: {}
+  # -- Kubernetes emptyDir settings for the storage volume.
+  storageEmptyDir: {}
   # -- Whether to render the manifests related to the querier component.
   enabled: true
 
@@ -1938,6 +1972,10 @@ querier:
   extraEnvFrom: []
 
 query_frontend:
+  # -- Kubernetes emptyDir settings for the active-queries volume.
+  activeQueriesEmptyDir: {}
+  # -- Kubernetes emptyDir settings for the storage volume.
+  storageEmptyDir: {}
   # -- Whether to render the manifests related to the query-frontend component.
   enabled: true
 
@@ -2063,6 +2101,10 @@ query_frontend:
   extraEnvFrom: []
 
 query_scheduler:
+  # -- Kubernetes emptyDir settings for the active-queries volume.
+  activeQueriesEmptyDir: {}
+  # -- Kubernetes emptyDir settings for the storage volume.
+  storageEmptyDir: {}
   enabled: true
 
   # -- Allows to override the container image of the query-scheduler component.
@@ -2158,6 +2200,8 @@ query_scheduler:
   extraEnvFrom: []
 
 store_gateway:
+  # -- Kubernetes emptyDir settings for the active-queries volume.
+  activeQueriesEmptyDir: {}
   # -- Whether to render the manifests related to the store-gateway component.
   enabled: true
 
@@ -2452,6 +2496,8 @@ store_gateway:
         prepareDownscale: true
 
 compactor:
+  # -- Kubernetes emptyDir settings for the active-queries volume.
+  activeQueriesEmptyDir: {}
   # -- Whether to render the manifests related to the compactor component.
   enabled: true
 
