@@ -980,6 +980,7 @@ func TestCompareMetricMetadata(t *testing.T) {
 			assert.Negative(t, CompareMetricMetadata(tc.first, tc.second))
 			assert.Positive(t, CompareMetricMetadata(tc.second, tc.first))
 			assert.Zero(t, CompareMetricMetadata(tc.first, tc.first))
+			assert.Zero(t, CompareMetricMetadata(tc.second, tc.second))
 		})
 	}
 }
