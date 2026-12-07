@@ -3,8 +3,10 @@
 package store
 
 import (
+	"math"
 	"math/bits"
 	"slices"
+	"sort"
 
 	"github.com/grafana/mimir/pkg/storage/mimirengine/chunks"
 )
@@ -69,6 +71,28 @@ func (l chunkList) iter() chunkIter {
 	return chunkIter{rest: l}
 }
 
+// iterFrom is iter of the chunks from skip on.
+func (l chunkList) iterFrom(skip chunkSkip) chunkIter {
+	if countersEnabled {
+		chunkListDecodes.Add(1)
+	}
+	return chunkIter{rest: l[skip.at:], reference: skip.reference, minTime: skip.minTime}
+}
+
+// count returns how many chunks the list has.
+func (l chunkList) count() int {
+	rest := []byte(l)
+	count := 0
+	for len(rest) > 0 {
+		for range 4 {
+			skipUvarint(&rest)
+		}
+		rest = rest[1:]
+		count++
+	}
+	return count
+}
+
 func (it *chunkIter) next() (ChunkMeta, bool) {
 	if len(it.rest) == 0 {
 		return ChunkMeta{}, false
@@ -102,11 +126,16 @@ func (l chunkList) appendTo(metas []ChunkMeta) []ChunkMeta {
 // last minutes of a series with hours of chunks keeps one or two: each chunk's deltas are still read, but the others
 // are no longer decoded, copied and classified only to be dropped.
 func (l chunkList) appendOverlapping(metas []ChunkMeta, start, end int64) []ChunkMeta {
+	return l.appendOverlappingFrom(metas, chunkSkip{}, start, end)
+}
+
+// appendOverlappingFrom is appendOverlapping of the chunks from skip on.
+func (l chunkList) appendOverlappingFrom(metas []ChunkMeta, skip chunkSkip, start, end int64) []ChunkMeta {
 	if countersEnabled {
 		chunkListDecodes.Add(1)
 	}
-	rest := []byte(l)
-	var reference, minTime int64
+	rest := []byte(l[skip.at:])
+	reference, minTime := skip.reference, skip.minTime
 	for len(rest) > 0 {
 		reference += unzigzag(takeUvarint(&rest))
 		minTime += unzigzag(takeUvarint(&rest))
@@ -225,6 +254,64 @@ func (l chunkList) last() (reference, minTime int64) {
 
 // pushAfter appends a chunk's delta from the last chunk, whose reference and min time are given,
 // instead of decoding the list into chunks and encoding it again.
+// chunkSkip is where a list that isn't in order can be decoded from: at is the offset of a chunk, reference and minTime
+// are those of the chunk before it, which its deltas are from, and maxEnd is when the chunks before it end, the latest.
+// That only grows along the list, whatever the order of its chunks: a query finds the last skip ending before its
+// range, and decodes only the chunks after it, rather than hours of chunks before.
+type chunkSkip struct {
+	at                 int
+	reference, minTime int64
+	maxEnd             int64
+}
+
+// chunkSkipEvery is how many chunks apart a list's skips are, and the fewest chunks a list has skips for: decoding as
+// many costs less than a query's other work for the series.
+const chunkSkipEvery = 16
+
+// chunkSkips are a list's skips, and what pushing a chunk after them needs: how many chunks the list has, and when
+// they end, the latest.
+type chunkSkips struct {
+	points []chunkSkip
+	count  int
+	maxEnd int64
+}
+
+// buildChunkSkips finds the skips of l.
+func buildChunkSkips(l chunkList) chunkSkips {
+	skips := chunkSkips{maxEnd: math.MinInt64}
+	rest := []byte(l)
+	var reference, minTime int64
+	for len(rest) > 0 {
+		skips.addBefore(len(l)-len(rest), reference, minTime)
+		reference += unzigzag(takeUvarint(&rest))
+		minTime += unzigzag(takeUvarint(&rest))
+		skips.maxEnd = max(skips.maxEnd, minTime+int64(takeUvarint(&rest)))
+		skipUvarint(&rest)
+		rest = rest[1:]
+		skips.count++
+	}
+	return skips
+}
+
+// addBefore adds a skip before the list's next chunk, at offset at after the chunk with reference and minTime, when it
+// is one.
+func (s *chunkSkips) addBefore(at int, reference, minTime int64) {
+	if s.count > 0 && s.count%chunkSkipEvery == 0 {
+		s.points = append(s.points, chunkSkip{at: at, reference: reference, minTime: minTime, maxEnd: s.maxEnd})
+	}
+}
+
+// from returns the last skip before which every chunk ends before start, or the list's start.
+func (s *chunkSkips) from(start int64) chunkSkip {
+	if s == nil {
+		return chunkSkip{}
+	}
+	if i := sort.Search(len(s.points), func(i int) bool { return s.points[i].maxEnd >= start }); i > 0 {
+		return s.points[i-1]
+	}
+	return chunkSkip{}
+}
+
 func (l *chunkList) pushAfter(meta ChunkMeta, lastReference, lastMinTime int64) {
 	reference := zigzag(int64(meta.Ref) - lastReference)
 	minTime := zigzag(meta.MinTime - lastMinTime)
