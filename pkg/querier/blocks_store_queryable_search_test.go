@@ -1133,6 +1133,32 @@ func TestBlocksStoreQuerier_SearchLabelNames_MalformedHeaderBlockHintHardFails(t
 	assert.Contains(t, rs.Err().Error(), "queried block IDs")
 }
 
+type sgSearchStreamStub struct {
+	batches []*storepb.SearchResultBatch
+}
+
+func (s *sgSearchStreamStub) Recv() (*storepb.SearchResultBatch, error) {
+	if len(s.batches) == 0 {
+		return nil, io.EOF
+	}
+	b := s.batches[0]
+	s.batches = s.batches[1:]
+	return b, nil
+}
+
+func TestSGSearchResultSet_CursorNotAppliedCancelsStream(t *testing.T) {
+	streamCtx, streamCancel := context.WithCancelCause(t.Context())
+	stream := &sgSearchStreamStub{batches: []*storepb.SearchResultBatch{
+		{Results: []storepb.SearchResultBatch_Result{{Value: "a", Score: 1.0}}},
+	}}
+	rs := newSGSearchResultSet(stream, true, streamCancel, nil)
+
+	require.False(t, rs.Next())
+	require.ErrorIs(t, rs.Err(), errSearchCursorNotApplied)
+	require.ErrorIs(t, context.Cause(streamCtx), errSearchCursorNotApplied)
+	require.NoError(t, rs.Close())
+}
+
 // TestBlocksStoreQuerier_SearchCursor checks that the querier sends the cursor
 // of a search without terms, and fails the search when a store-gateway does
 // not apply it.

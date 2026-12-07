@@ -1264,6 +1264,23 @@ func TestIngesterSearchResultSet_CursorApplied(t *testing.T) {
 	}
 }
 
+func TestIngesterSearchResultSet_CursorNotAppliedCancelsStream(t *testing.T) {
+	streamCtx, streamCancel := context.WithCancelCause(t.Context())
+	dscCtx, dscCancel := context.WithCancelCause(t.Context())
+	stream := &mockSearchStream{batches: []*client.SearchResultBatch{
+		{Results: []client.SearchResultBatch_Result{{Value: "c", Score: 1.0}}},
+	}}
+	rs := newIngesterSearchResultSet(stream, true, streamCancel, dscCancel)
+
+	require.False(t, rs.Next())
+	require.ErrorIs(t, rs.Err(), errSearchCursorNotApplied)
+	require.ErrorIs(t, context.Cause(streamCtx), errSearchCursorNotApplied)
+	require.NoError(t, dscCtx.Err())
+
+	require.NoError(t, rs.Close())
+	require.Error(t, dscCtx.Err())
+}
+
 // TestDistributor_SearchCursor checks that the distributor sends the cursor of
 // a search without terms, and fails the search when an ingester does not apply
 // it.

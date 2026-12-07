@@ -402,7 +402,7 @@ func readSGSearchHeader(gCtx context.Context, stream sgSearchStream, cursorSent 
 		streamCancel(err)
 		return nil, nil, false, errors.Wrap(err, "failed to parse queried block IDs from search header")
 	}
-	source := newSGSearchResultSet(stream, cursorSent, func() { streamCancel(nil) }, headerWarnings(header))
+	source := newSGSearchResultSet(stream, cursorSent, streamCancel, headerWarnings(header))
 	return source, myBlocks, false, nil
 }
 
@@ -440,7 +440,7 @@ func closeSearchResultSets(sources []storage.SearchResultSet) {
 type sgSearchResultSet struct {
 	stream     sgSearchStream
 	cursorSent bool
-	cancel     func()
+	cancel     context.CancelCauseFunc
 
 	batch *storepb.SearchResultBatch
 	idx   int
@@ -451,7 +451,7 @@ type sgSearchResultSet struct {
 	done     bool
 }
 
-func newSGSearchResultSet(stream sgSearchStream, cursorSent bool, cancel func(), warnings annotations.Annotations) *sgSearchResultSet {
+func newSGSearchResultSet(stream sgSearchStream, cursorSent bool, cancel context.CancelCauseFunc, warnings annotations.Annotations) *sgSearchResultSet {
 	return &sgSearchResultSet{stream: stream, cursorSent: cursorSent, cancel: cancel, warnings: warnings}
 }
 
@@ -483,6 +483,9 @@ func (s *sgSearchResultSet) Next() bool {
 		if len(batch.Results) > 0 {
 			if s.cursorSent && !batch.CursorApplied {
 				s.err = errSearchCursorNotApplied
+				if s.cancel != nil {
+					s.cancel(errSearchCursorNotApplied)
+				}
 				return false
 			}
 			s.batch = batch
@@ -500,7 +503,7 @@ func (s *sgSearchResultSet) Warnings() annotations.Annotations { return s.warnin
 func (s *sgSearchResultSet) Err() error                        { return s.err }
 func (s *sgSearchResultSet) Close() error {
 	if s.cancel != nil {
-		s.cancel()
+		s.cancel(nil)
 		s.cancel = nil
 	}
 	return nil

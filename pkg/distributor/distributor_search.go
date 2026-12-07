@@ -391,6 +391,9 @@ func (s *ingesterSearchResultSet) Next() bool {
 		if len(batch.Results) > 0 {
 			if s.cursorSent && !batch.CursorApplied {
 				s.err = errSearchCursorNotApplied
+				if s.streamCancel != nil {
+					s.streamCancel(errSearchCursorNotApplied)
+				}
 				return false
 			}
 			s.batch = batch

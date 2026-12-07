@@ -61,7 +61,9 @@ const (
 	maxSearchMatchersPerRequest = 32
 
 	// searchCursorVersion is the version of the cursor payload. A server
-	// rejects any other version, so a change to the payload must bump it.
+	// rejects any other version. A new field must decode from an older cursor
+	// to the old behavior, so its zero value must mean the old default. Any
+	// other change must bump the version.
 	// Matches Prometheus PR #20555.
 	searchCursorVersion = 1
 
@@ -506,9 +508,8 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		return nil, err
 	}
 
-	// hintsLimit asks downstream for one extra result so the handler can
-	// determine if there is more data available past the given limit.
-	// 0 = no limit.
+	// hintsLimit asks downstream for one result past the limit parameter.
+	// clampSearchLimit can lower the handler limit later. 0 means no limit.
 	hintsLimit := limit
 	if limit > 0 && limit < math.MaxInt {
 		hintsLimit = limit + 1
@@ -595,16 +596,32 @@ type searchCursor struct {
 // Prometheus data source adds its own parameters to every request. The caller
 // names the other parameters in a warning.
 func decodeSearchCursor(form url.Values, endpoint string) (*searchCursor, error) {
+	var conflicting []string
 	for name := range form {
 		if _, ok := searchRequestParams[name]; ok && name != "cursor" {
-			return nil, errors.New("cursor and other search parameters are mutually exclusive")
+			conflicting = append(conflicting, name)
 		}
+	}
+	if len(conflicting) > 0 {
+		// Sort, because map order changes between requests.
+		slices.Sort(conflicting)
+		var names []byte
+		for i, name := range conflicting {
+			if i > 0 {
+				names = append(names, ", "...)
+			}
+			names = strconv.AppendQuote(names, name)
+		}
+		return nil, fmt.Errorf("cursor and other search parameters are mutually exclusive: %s", names)
 	}
 	values := form["cursor"]
 	if len(values) != 1 {
 		return nil, errors.New("invalid cursor: cursor must be given once")
 	}
 	raw := values[0]
+	if raw == "" {
+		return nil, errors.New("invalid cursor: cursor must not be empty")
+	}
 	if len(raw) > maxSearchCursorBytes {
 		return nil, fmt.Errorf("invalid cursor: length %d exceeds maximum of %d bytes", len(raw), maxSearchCursorBytes)
 	}
@@ -1082,7 +1099,7 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 	for rs.Next() {
 		// req.hints.Limit is 0 or larger than req.limit, to probe for has_more.
 		// When the iterator returns the (req.limit+1)-th record we now know
-		// data extends past the user's limit — record the signal and drop
+		// data extends past req.limit — record the signal and drop
 		// the probe record so we never emit more than req.limit to the
 		// wire.
 		if req.limit > 0 && emitted == req.limit {
@@ -1160,7 +1177,7 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 	// has_more uses two signals OR'd together:
 	//   1. probeHit. We asked the iterator for more than req.limit records
 	//      as a probe; if it produced an extra one we know the data extends
-	//      past the user's limit. This avoids the false positive that
+	//      past req.limit. This avoids the false positive that
 	//      "emitted >= limit" would have when the data exactly fills
 	//      req.limit.
 	//   2. A per-source clamp warning (*MaxLimitError on the search

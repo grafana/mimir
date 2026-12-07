@@ -2622,6 +2622,32 @@ func TestParseSearchRequest_CursorRestoresRequest(t *testing.T) {
 	assert.Equal(t, first.cursor, next.cursor)
 }
 
+// TestParseSearchRequest_CursorV1Golden decodes a fixed cursor that a past
+// release issued. It fails when a change to the payload breaks old cursors, for
+// example when a JSON key is renamed.
+func TestParseSearchRequest_CursorV1Golden(t *testing.T) {
+	const cursor = "eyJ2IjoxLCJlbmRwb2ludCI6ImxhYmVsX3ZhbHVlcyIsIm1hdGNoIjpbInVwIiwie2pvYj1cInhcIn0iXSwic2VhcmNoIjpbImEiLCJiIl0sImZ1enpfdGhyZXNob2xkIjo0MCwiZnV6el9hbGciOiJqYXJvd2lua2xlciIsImNhc2Vfc2Vuc2l0aXZlIjpmYWxzZSwic29ydF9kaXIiOiJkc2MiLCJpbmNsdWRlX3Njb3JlIjp0cnVlLCJsYWJlbCI6ImpvYiIsInN0YXJ0IjoxMDAwMDAsImVuZCI6MjAwMDAwLCJsaW1pdCI6NSwiYmF0Y2hfc2l6ZSI6MywicmVzdW1lX2FmdGVyIjoiYV96In0"
+
+	fresh, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?label=job&search[]=a&search[]=b&case_sensitive=false&fuzz_alg=jarowinkler&fuzz_threshold=40&sort_dir=dsc&limit=5&batch_size=3&include_score=true&start=100&end=200&match[]=up&match[]="+url.QueryEscape(`{job="x"}`)), searchEndpointLabelValues, 0)
+	require.NoError(t, err)
+	got, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?cursor="+cursor), searchEndpointLabelValues, 0)
+	require.NoError(t, err)
+
+	wantParams, err := fresh.params.WithCursor("a_z", 0)
+	require.NoError(t, err)
+	assert.Equal(t, wantParams, got.params)
+	assert.Equal(t, fresh.matchers, got.matchers)
+	assert.Equal(t, fresh.hints, got.hints)
+	assert.Equal(t, fresh.startMs, got.startMs)
+	assert.Equal(t, fresh.endMs, got.endMs)
+	assert.Equal(t, fresh.limit, got.limit)
+	assert.Equal(t, fresh.batchSize, got.batchSize)
+	assert.Equal(t, fresh.includeScore, got.includeScore)
+	assert.Equal(t, fresh.includeMetadata, got.includeMetadata)
+	assert.Equal(t, fresh.labelName, got.labelName)
+	assert.Equal(t, fresh.cursor, got.cursor)
+}
+
 func TestParseSearchRequest_CursorWithUnknownParameter(t *testing.T) {
 	first, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a"), searchEndpointLabelNames, 0)
 	require.NoError(t, err)
@@ -2655,11 +2681,19 @@ func TestParseSearchRequest_CursorErrors(t *testing.T) {
 	}{
 		"other search parameter": {
 			query:   "cursor=" + valid(`,"start":0,"end":1,"resume_after":"a1"`) + "&limit=5",
-			wantErr: "cursor and other search parameters are mutually exclusive",
+			wantErr: `cursor and other search parameters are mutually exclusive: "limit"`,
+		},
+		"two other search parameters": {
+			query:   "cursor=" + valid(`,"start":0,"end":1,"resume_after":"a1"`) + "&sort_dir=dsc&limit=5&batch_size=2",
+			wantErr: `cursor and other search parameters are mutually exclusive: "batch_size", "limit", "sort_dir"`,
 		},
 		"other search parameter and an unknown parameter": {
 			query:   "cursor=" + valid(`,"start":0,"end":1,"resume_after":"a1"`) + "&limit=5&dashboardUID=x",
-			wantErr: `cursor and other search parameters are mutually exclusive; ignored unknown parameters: "dashboardUID"`,
+			wantErr: `cursor and other search parameters are mutually exclusive: "limit"; ignored unknown parameters: "dashboardUID"`,
+		},
+		"empty": {
+			query:   "cursor=",
+			wantErr: "invalid cursor: cursor must not be empty",
 		},
 		"given twice": {
 			query:   "cursor=a&cursor=b",
@@ -2756,6 +2790,7 @@ func TestSearchLabelNamesHandler_NextCursorOmitted(t *testing.T) {
 	}
 	cases := map[string]struct {
 		results     []storage.SearchResult
+		labelValues bool
 		query       string
 		wantWarning string
 	}{
@@ -2767,6 +2802,22 @@ func TestSearchLabelNamesHandler_NextCursorOmitted(t *testing.T) {
 		"last value is not UTF-8": {
 			results:     []storage.SearchResult{sr("\xff", 1), sr("a", 1)},
 			query:       "search[]=a&limit=1",
+			wantWarning: errSearchCursorNotUTF8.Error(),
+		},
+		"search term is not UTF-8": {
+			results:     []storage.SearchResult{sr("a", 1), sr("b", 1)},
+			query:       "search[]=%FF&limit=1&fuzz_alg=substring",
+			wantWarning: errSearchCursorNotUTF8.Error(),
+		},
+		"search_expr is not UTF-8": {
+			results:     []storage.SearchResult{sr("a", 1), sr("b", 1)},
+			query:       "search_expr=%FF&limit=1&fuzz_alg=substring",
+			wantWarning: errSearchCursorNotUTF8.Error(),
+		},
+		"label is not UTF-8": {
+			results:     []storage.SearchResult{sr("a", 1), sr("b", 1)},
+			labelValues: true,
+			query:       "label=%FF&search[]=a&limit=1",
 			wantWarning: errSearchCursorNotUTF8.Error(),
 		},
 		"cursor too large": {
@@ -2786,10 +2837,19 @@ func TestSearchLabelNamesHandler_NextCursorOmitted(t *testing.T) {
 				namesFn: func(_ *streaminglabelvalues.Params, _ *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
 					return storage.NewSearchResultSetFromSlice(tc.results, nil)
 				},
+				valuesFn: func(_ string, _ *streaminglabelvalues.Params, _ *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
+					return storage.NewSearchResultSetFromSlice(tc.results, nil)
+				},
 			}
-			h := SearchLabelNamesHandler(newSearchMockQueryable(mq), enabledSearchConfig(), validation.MockDefaultOverrides())
+			queryable := newSearchMockQueryable(mq)
+			h := SearchLabelNamesHandler(queryable, enabledSearchConfig(), validation.MockDefaultOverrides())
+			path := "/api/v1/search/label_names?"
+			if tc.labelValues {
+				h = SearchLabelValuesHandler(queryable, enabledSearchConfig(), validation.MockDefaultOverrides())
+				path = "/api/v1/search/label_values?"
+			}
 			w := httptest.NewRecorder()
-			h.ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/label_names?"+tc.query))
+			h.ServeHTTP(w, newSearchHandlerRequest(t, path+tc.query))
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
 			lines := drainNDJSON(t, w.Body.String())
@@ -2803,6 +2863,11 @@ func TestSearchLabelNamesHandler_NextCursorOmitted(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEncodeSearchCursor_InvalidUTF8Match(t *testing.T) {
+	_, err := encodeSearchCursor(searchCursor{Match: []string{"up", "{job=\"\xff\"}"}}, "a")
+	require.ErrorIs(t, err, errSearchCursorNotUTF8)
 }
 
 // TestSearchMetricNamesHandler_CursorNotAppliedWithIncludeMetadata checks
