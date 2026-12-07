@@ -2415,6 +2415,93 @@ func TestSearchHandlers_CursorPagination(t *testing.T) {
 	}
 }
 
+// TestSearchHandlers_CursorWithUnknownParameters checks that a cursor request
+// with parameters that the search endpoints do not read gets the next page and
+// a trailer warning that names the parameters. Clients such as the Grafana
+// Prometheus data source add their own parameters to every request.
+func TestSearchHandlers_CursorWithUnknownParameters(t *testing.T) {
+	values := []string{"a1", "a2", "a3", "a4", "a5", "b1"}
+	const wantWarning = `ignored unknown parameters: "dashboardUID", "panelId"`
+	endpoints := []struct {
+		name    string
+		path    string
+		query   string
+		key     string
+		handler func(storage.Queryable) http.Handler
+	}{
+		{
+			name:  searchEndpointLabelNames,
+			path:  "/api/v1/search/label_names",
+			query: "search[]=a&fuzz_alg=substring",
+			key:   "name",
+			handler: func(q storage.Queryable) http.Handler {
+				return SearchLabelNamesHandler(q, enabledSearchConfig(), validation.MockDefaultOverrides())
+			},
+		},
+		{
+			name:  searchEndpointLabelValues,
+			path:  "/api/v1/search/label_values",
+			query: "label=job&match[]=up",
+			key:   "value",
+			handler: func(q storage.Queryable) http.Handler {
+				return SearchLabelValuesHandler(q, enabledSearchConfig(), validation.MockDefaultOverrides())
+			},
+		},
+		{
+			name:  searchEndpointMetricNames,
+			path:  "/api/v1/search/metric_names",
+			query: "search[]=a&fuzz_alg=substring",
+			key:   "name",
+			handler: func(q storage.Queryable) http.Handler {
+				return SearchMetricNamesHandler(q, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger())
+			},
+		},
+	}
+	for _, ep := range endpoints {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			t.Run(ep.name+"/"+method, func(t *testing.T) {
+				mq := cursorSearchMock(values, nil)
+				h := ep.handler(newSearchMockQueryable(mq))
+
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, newSearchHandlerRequest(t, ep.path+"?"+ep.query+"&limit=2"))
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				lines := drainNDJSON(t, w.Body.String())
+				cursor, ok := lines[len(lines)-1]["next_cursor"].(string)
+				require.True(t, ok, "the first page must have a next_cursor")
+
+				// For a POST, one unknown parameter is in the URL and one is in the body.
+				var r *http.Request
+				if method == http.MethodGet {
+					r = httptest.NewRequest(method, ep.path+"?cursor="+url.QueryEscape(cursor)+"&dashboardUID=x&panelId=7", nil)
+				} else {
+					r = httptest.NewRequest(method, ep.path+"?panelId=7", strings.NewReader("cursor="+url.QueryEscape(cursor)+"&dashboardUID=x"))
+					r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				}
+				r = r.WithContext(user.InjectOrgID(r.Context(), "test"))
+				w = httptest.NewRecorder()
+				h.ServeHTTP(w, r)
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+				lines = drainNDJSON(t, w.Body.String())
+				var got []string
+				for _, ln := range lines[:len(lines)-1] {
+					for _, res := range ln["results"].([]any) {
+						got = append(got, res.(map[string]any)[ep.key].(string))
+					}
+				}
+				assert.Equal(t, []string{"a3", "a4"}, got)
+				assert.Equal(t, "a2", mq.lastParams.ResumeAfter)
+				trailer := lines[len(lines)-1]
+				assert.Equal(t, "success", trailer["status"])
+				assert.Equal(t, true, trailer["has_more"])
+				assert.NotEmpty(t, trailer["next_cursor"])
+				assert.Equal(t, []any{wantWarning}, trailer["warnings"])
+			})
+		}
+	}
+}
+
 // clampedSearchMock returns a searchMockQuerier whose searches behave like
 // multiQuerier with a per-tenant limit of maxLimit. Each search returns at most
 // maxLimit values, and warns when it lowers the requested limit. The value of

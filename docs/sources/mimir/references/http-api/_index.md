@@ -937,7 +937,6 @@ The cursor holds every search parameter of the request that returned it, so it's
 A request with `cursor` and a parameter from [Search query parameters](#search-query-parameters) returns HTTP 400.
 Some clients add their own parameters to every request, so a request with `cursor` can also have parameters that aren't in that list.
 Mimir ignores these parameters, and the response trailer includes a warning that names them.
-Prometheus returns HTTP 400 for any parameter next to `cursor`.
 
 The cursor is unsigned.
 Mimir validates every field of a cursor in the same way as the parameters of a new request.
