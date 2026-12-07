@@ -275,7 +275,7 @@ func (d *Distributor) openIngesterSearchStreams(
 		// Embed the two cancel funcs directly on the result-set struct so
 		// the per-ingester closure that used to capture them no longer
 		// allocates.
-		inner := newIngesterSearchResultSet(stream, cursorSent, streamCancel, dscCancel)
+		inner := newIngesterSearchResultSet(stream, cursorSent, ingester.Id, streamCancel, dscCancel)
 		return mimirstorage.NewConcurrentSearchResultSet(ctx, inner, ingesterSearchPrefetchBuffer), nil
 	}
 
@@ -338,10 +338,11 @@ func collectOrCleanupSearchSets(
 // never change after construction. cancel runs on Close to tear down the RPC.
 //
 // When cursorSent is true, a batch with results and without CursorApplied
-// fails the result set with errSearchCursorNotApplied.
+// fails the result set with errSearchCursorNotApplied, wrapped with instance.
 type ingesterSearchResultSet struct {
 	stream       searchStream
 	cursorSent   bool
+	instance     string
 	streamCancel context.CancelCauseFunc
 	dscCancel    context.CancelCauseFunc
 
@@ -360,8 +361,8 @@ type ingesterSearchResultSet struct {
 // path, where there's no gRPC stream or ring resource to release).
 // Close uses streamCancel as the guard for both, so a mismatched pair
 // would NPE on Close.
-func newIngesterSearchResultSet(stream searchStream, cursorSent bool, streamCancel, dscCancel context.CancelCauseFunc) *ingesterSearchResultSet {
-	return &ingesterSearchResultSet{stream: stream, cursorSent: cursorSent, streamCancel: streamCancel, dscCancel: dscCancel}
+func newIngesterSearchResultSet(stream searchStream, cursorSent bool, instance string, streamCancel, dscCancel context.CancelCauseFunc) *ingesterSearchResultSet {
+	return &ingesterSearchResultSet{stream: stream, cursorSent: cursorSent, instance: instance, streamCancel: streamCancel, dscCancel: dscCancel}
 }
 
 // Next advances and caches the result in s.cur so At is idempotent (the
@@ -392,9 +393,9 @@ func (s *ingesterSearchResultSet) Next() bool {
 		}
 		if len(batch.Results) > 0 {
 			if s.cursorSent && !batch.CursorApplied {
-				s.err = errSearchCursorNotApplied
+				s.err = fmt.Errorf("%w (instance %s)", errSearchCursorNotApplied, s.instance)
 				if s.streamCancel != nil {
-					s.streamCancel(errSearchCursorNotApplied)
+					s.streamCancel(s.err)
 				}
 				return false
 			}

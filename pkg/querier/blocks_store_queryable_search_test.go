@@ -1153,10 +1153,11 @@ func TestSGSearchResultSet_CursorNotAppliedCancelsStream(t *testing.T) {
 	stream := &sgSearchStreamStub{batches: []*storepb.SearchResultBatch{
 		{Results: []storepb.SearchResultBatch_Result{{Value: "a", Score: 1.0}}},
 	}}
-	rs := newSGSearchResultSet(stream, true, streamCancel, nil)
+	rs := newSGSearchResultSet(stream, true, "store-gateway-1:9095", streamCancel, nil)
 
 	require.False(t, rs.Next())
 	require.ErrorIs(t, rs.Err(), errSearchCursorNotApplied)
+	require.EqualError(t, rs.Err(), "a store-gateway ignored the search cursor, possibly because it runs an older version (instance store-gateway-1:9095)")
 	require.ErrorIs(t, context.Cause(streamCtx), errSearchCursorNotApplied)
 	require.NoError(t, rs.Close())
 }

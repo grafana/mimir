@@ -4,6 +4,7 @@ package querier
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -310,7 +311,7 @@ func (q *blocksStoreQuerier) openSearchLabelNamesStream(
 		streamCancel(err)
 		return nil, nil, shouldRetry(err), err
 	}
-	source, myBlocks, retriable, err := readSGSearchHeader(gCtx, stream, req.Filter != nil && req.Filter.ResumeAfter != "", streamCancel)
+	source, myBlocks, retriable, err := readSGSearchHeader(gCtx, stream, req.Filter != nil && req.Filter.ResumeAfter != "", c.RemoteAddress(), streamCancel)
 	if err != nil {
 		return nil, nil, retriable, err
 	}
@@ -339,7 +340,7 @@ func (q *blocksStoreQuerier) openSearchLabelValuesStream(
 		streamCancel(err)
 		return nil, nil, shouldRetry(err), err
 	}
-	source, myBlocks, retriable, err := readSGSearchHeader(gCtx, stream, req.Filter != nil && req.Filter.ResumeAfter != "", streamCancel)
+	source, myBlocks, retriable, err := readSGSearchHeader(gCtx, stream, req.Filter != nil && req.Filter.ResumeAfter != "", c.RemoteAddress(), streamCancel)
 	if err != nil {
 		return nil, nil, retriable, err
 	}
@@ -370,7 +371,7 @@ func (q *blocksStoreQuerier) openSearchLabelValuesStream(
 // results would be discarded. On the success path the deferred close exits
 // the watcher before the live source is handed to the caller, so a healthy
 // stream is never cancelled by the watcher.
-func readSGSearchHeader(gCtx context.Context, stream sgSearchStream, cursorSent bool, streamCancel context.CancelCauseFunc) (storage.SearchResultSet, []ulid.ULID, bool, error) {
+func readSGSearchHeader(gCtx context.Context, stream sgSearchStream, cursorSent bool, instance string, streamCancel context.CancelCauseFunc) (storage.SearchResultSet, []ulid.ULID, bool, error) {
 	if err := gCtx.Err(); err != nil {
 		streamCancel(err)
 		return nil, nil, false, err
@@ -402,7 +403,7 @@ func readSGSearchHeader(gCtx context.Context, stream sgSearchStream, cursorSent 
 		streamCancel(err)
 		return nil, nil, false, errors.Wrap(err, "failed to parse queried block IDs from search header")
 	}
-	source := newSGSearchResultSet(stream, cursorSent, streamCancel, headerWarnings(header))
+	source := newSGSearchResultSet(stream, cursorSent, instance, streamCancel, headerWarnings(header))
 	return source, myBlocks, false, nil
 }
 
@@ -436,10 +437,11 @@ func closeSearchResultSets(sources []storage.SearchResultSet) {
 // Close to tear down the RPC.
 //
 // When cursorSent is true, a batch with results and without CursorApplied
-// fails the result set with errSearchCursorNotApplied.
+// fails the result set with errSearchCursorNotApplied, wrapped with instance.
 type sgSearchResultSet struct {
 	stream     sgSearchStream
 	cursorSent bool
+	instance   string
 	cancel     context.CancelCauseFunc
 
 	batch *storepb.SearchResultBatch
@@ -451,8 +453,8 @@ type sgSearchResultSet struct {
 	done     bool
 }
 
-func newSGSearchResultSet(stream sgSearchStream, cursorSent bool, cancel context.CancelCauseFunc, warnings annotations.Annotations) *sgSearchResultSet {
-	return &sgSearchResultSet{stream: stream, cursorSent: cursorSent, cancel: cancel, warnings: warnings}
+func newSGSearchResultSet(stream sgSearchStream, cursorSent bool, instance string, cancel context.CancelCauseFunc, warnings annotations.Annotations) *sgSearchResultSet {
+	return &sgSearchResultSet{stream: stream, cursorSent: cursorSent, instance: instance, cancel: cancel, warnings: warnings}
 }
 
 // Next advances and caches the result in s.cur so At is idempotent. Mirrors
@@ -482,9 +484,9 @@ func (s *sgSearchResultSet) Next() bool {
 		}
 		if len(batch.Results) > 0 {
 			if s.cursorSent && !batch.CursorApplied {
-				s.err = errSearchCursorNotApplied
+				s.err = fmt.Errorf("%w (instance %s)", errSearchCursorNotApplied, s.instance)
 				if s.cancel != nil {
-					s.cancel(errSearchCursorNotApplied)
+					s.cancel(s.err)
 				}
 				return false
 			}

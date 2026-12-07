@@ -565,7 +565,7 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 // searchCursor is the JSON payload of the opaque cursor parameter. It holds
 // every parameter of the search that issued it, so that a cursor cannot
 // resume a different search. The ordering is always sort_by=alpha. It matches
-// the cursor of Prometheus PR #20555.
+// the sort_by=alpha form of the cursor of Prometheus PR #20555.
 type searchCursor struct {
 	Version         int      `json:"v"`
 	Endpoint        string   `json:"endpoint"`
