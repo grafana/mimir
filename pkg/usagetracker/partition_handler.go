@@ -23,7 +23,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/thanos-io/objstore"
-	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.uber.org/atomic"
 
@@ -1077,7 +1076,7 @@ func splitDataLossFromFetchErrors(fetches kgo.Fetches, logger log.Logger) (dataL
 // This offset is the offset of the "next" message in the topic, so if it's 0, there are no messages yet.
 // https://github.com/grafana/mimir/blob/392588b98e386c0fd7cdd549a54e5f06d3155bc2/pkg/storage/ingest/DESIGN.md
 func findEndOffset(ctx context.Context, client *kgo.Client, topic string, partition int32) (int64, error) {
-	readAdmin := kadm.NewClient(client)
+	readAdmin := ingest.NewOffsetsAdminClient(client)
 
 	offsets, err := readAdmin.ListEndOffsets(ctx, topic)
 	if err != nil {
@@ -1097,7 +1096,7 @@ func findEndOffset(ctx context.Context, client *kgo.Client, topic string, partit
 // findOffsetAfter retrieves the offset of the first message after the given time for the specified topic and partition.
 // Similarly to findEndOffset, if there are no such offsets in the partition, it returns the offset of the next message that is going to be produced.
 func findOffsetAfter(ctx context.Context, client *kgo.Client, topic string, partition int32, t time.Time) (int64, error) {
-	readAdmin := kadm.NewClient(client)
+	readAdmin := ingest.NewOffsetsAdminClient(client)
 
 	offsets, err := readAdmin.ListOffsetsAfterMilli(ctx, t.UnixMilli(), topic)
 	if err != nil {

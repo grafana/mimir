@@ -5974,6 +5974,15 @@ kafka:
   # CLI flag: -ingest-storage.kafka.api-versions-max-version
   [api_versions_max_version: <int> | default = 4]
 
+  # (experimental) The largest size, in bytes, that one fetched Kafka record
+  # batch may decompress to. A bigger batch stops the client from reading its
+  # partition. The default of 2147483647 (2 GiB minus 1 byte) is the highest
+  # value allowed. 0 uses the Kafka client default of 1073741824 (1 GiB).
+  # Consumers that fetch concurrently use their own limit while
+  # ingest-storage.kafka.fetch-concurrency-max is greater than 0.
+  # CLI flag: -ingest-storage.kafka.max-decompress-batch-bytes
+  [max_decompress_batch_bytes: <int> | default = 2147483647]
+
   # (experimental) Mark an agent as slow when its window-average latency exceeds
   # this multiple of the cluster baseline. Only applies when
   # -ingest-storage.kafka.backend=warpstream.
