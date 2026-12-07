@@ -429,3 +429,22 @@ func BenchmarkIngestRecordSteadyState(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkReadRW2RecordsOfVaryingSizes reads records whose sizes differ from one to the next, as a partition's
+// records from requests of different sizes do.
+func BenchmarkReadRW2RecordsOfVaryingSizes(b *testing.B) {
+	var records [][]byte
+	for _, batch := range []int{200, 2000, 500, 1000, 50} {
+		records = append(records, rw2Records(b, 0, batch, batch, 15_000)...)
+	}
+	b.ReportAllocs()
+	at := 0
+	for b.Loop() {
+		record, err := ReadRW2(records[at%len(records)], ingest.V2CommonSymbols.GetSlice(), ingest.V2RecordSymbolOffset)
+		if err != nil {
+			b.Fatal(err)
+		}
+		record.Release()
+		at++
+	}
+}
