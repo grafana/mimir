@@ -1425,7 +1425,10 @@ func reusePrePushMergeSeen(seen map[prePushMergeSeenKey]prePushMergeSeenEntry) {
 //
 // Timeseries objects are not merged if the result would have both float samples
 // and histograms, so a (label set, created timestamp) pair can appear in more
-// than one object when the client switches between floats and histograms.
+// than one object when the client switches between floats and histograms. This
+// follows the Remote-Write 2.0 specification, which requires a separate
+// TimeSeries for float and histogram samples of the same series:
+// https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#samples-and-histogram-samples
 //
 // The merge is opt-in per tenant, gated behind the experimental
 // -distributor.merge-duplicate-timeseries flag. When it is disabled the
