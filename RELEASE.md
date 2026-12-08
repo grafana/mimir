@@ -73,14 +73,21 @@ In practice, bug fixes may end up in `main` first.
 Big fixes which also affect a current release must also be backported to the release branch.
 This process can be assisted by a GitHub action - see [Cherry-picking changes into release branch](#cherry-picking-changes-into-release-branch).
 
+> **Note:** Branches with the `release-` prefix in the name are protected.
+> Use an unprotected branch name pattern for making your PRs, e.g. `mygithubuser/release-notes` or `patch-release-<major>.<minor>.<patch>`.
+
 ## How to cut an individual minor release
 
-### Release issue template
+### Minor release issue template
 
-The quick and easy way to create a GitHub issue using the following template and follow the instructions from the issue itself.
-If something is not clear, you can get back to this document to learn more about the process.
+<details>
+<summary>
+Expand here to view the markdown for the minor release checklist template.
 
-> **Note:** Branches with `release-` prefix in the name are protected, use some different branch name for making your PRs, for example `my/release-notes`.
+Create a Github Issue using the template and follow the steps.
+
+Refer back to this document if further in-depth information is desired.
+</summary>
 
 ````markdown
 ### Publish the release candidate
@@ -167,9 +174,7 @@ If something is not clear, you can get back to this document to learn more about
     - _This is addressed by Grafana Labs_
   - [ ] Publish the `mimir-distributed` Helm chart. Follow the instructions in [Release process for a final release](https://github.com/grafana/mimir/blob/main/operations/helm/charts/mimir-distributed/RELEASE.md#release-process-for-a-final-release)
 ````
-
-
-Maintaining the release branches for older minor releases happens on a best effort basis.
+</details>
 
 ### Show that a release is in progress
 
@@ -298,9 +303,24 @@ To publish a stable release:
       1. Click "Revisions" tab
       1. Click "Upload new revision" and upload the updated `.json`
 
-## How to Cut an Individual Patch Release
+## How to cut an individual patch release
 
-TODO - reference https://github.com/grafana/mimir/issues/17373 and reformat steps to match existing doc.
+Patch releases typically contain only dependency version bumps, Go version updates, or minor fixes in Mimir
+to address bugs or CVEs.
+The patch release process is be simplified in order to expedite the release fixes for CVEs.
+
+### Patch release issue template
+
+<details>
+<summary>
+Expand here to view the markdown for the patch release checklist template.
+
+Create a Github Issue using the template and follow the steps.
+
+Refer back to [How to cut an individual minor release](#how-to-cut-an-individual-patch-release)
+in this document if further in-depth information is desired;
+this patch process is a subset of the steps for the minor release process.
+</summary>
 
 ```markdown
 **Prepare**
@@ -335,6 +355,7 @@ TODO - reference https://github.com/grafana/mimir/issues/17373 and reformat step
 - [ ] Verify that Docker Hub has `<major>.<minor>.<patch>` tags for `grafana/mimir`, `grafana/mimirtool` and `grafana/query-tee`, with amd64 and arm64 images.
 - [ ] Verify that `docker run --rm grafana/mimir:<major>.<minor>.<patch> -version` shows all correct versions: the Go version, Mimir version, and git revision.
 ```
+</details>
 
 ## Tools and Workflows
 
@@ -368,24 +389,31 @@ In case the automated backport failed, follow the steps from grafanabot's commen
 
 ### Merging release branch into main
 
-To merge a release branch `release-X.Y` into `main`:
+Create a PR to merge the release branch `release-X.Y` into main. via a **PR with a merge commit**.
+This PR **must be merged with a merge commit**.
+Do not use the "Squash and merge" option.
 
-1. Create a PR to merge `release-X.Y` into `main` (_see below_)
-2. Once approved, merge the PR with a **Merge** commit through one of the following strategies:
-   - Temporarily enable "Allow merge commits" option in "Settings > Options"
-   - Locally merge the `merge-release-X.Y-to-main` branch into `main`, and push the changes to `main` back to GitHub. This doesn't break `main` branch protection, since the PR has been approved already, and it also doesn't require removing the protection.
-   - Using `tools/release/merge-approved-pr-branch-to-main.sh` script, which will do the merge and push automatically (in a safe way).
+This can be done with the scripts under `tools/release` in this repo (preferred), or manually.
 
-**How to create the PR using the script:**
+#### Option 1: release tools scripts
 
-```bash
-# Run the following script and follow the instructions:
-./tools/release/create-pr-to-merge-release-branch-to-main.sh
-```
+1. Run the script below and follow its instructions to create the PR:
+   ```bash
+   ./tools/release/create-pr-to-merge-release-branch-to-main.sh
+   ```
+   The script creates the `merge-release-X.Y-to-main` branch from `main` and merges `release-X.Y` into it.
+   Resolve any conflicts and ensure that the `VERSION` file has the version of the latest release branch.
+1. Run the script below with the branch name to merge the PR:
+   ```bash
+   ./tools/release/merge-approved-pr-branch-to-main.sh <merge-release-X.Y-to-main>
+   ```
+   The script merges the branch into `main` with a merge commit and pushes `main` to GitHub.
 
-**How to create the PR manually:**
+#### Option 2: manual merge
 
-- Create `merge-release-X.Y-to-main` branch **from the upstream `main` branch** locally
-- Merge the `release-X.Y` branch into your `merge-release-X.Y-to-main` branch and resolve conflicts
-  - Set the `VERSION` file to the release branch's version, so that `main` reports the latest release
-- Make a PR for merging your `merge-release-X.Y-to-main` branch into `main`
+1. Create the `merge-release-X.Y-to-main` branch from the upstream `main` branch.
+1. Merge `release-X.Y` into it and resolve any conflicts.
+   Ensure that the `VERSION` file has the version of the latest release branch.
+1. Open a PR to merge `merge-release-X.Y-to-main` into `main`.
+1. After approval, merge `merge-release-X.Y-to-main` into `main` locally and push `main` to GitHub.
+   The branch protection on `main` allows this push because the PR is approved.
