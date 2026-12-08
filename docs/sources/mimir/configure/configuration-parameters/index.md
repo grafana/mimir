@@ -2481,6 +2481,15 @@ The `frontend` block configures the query-frontend.
 # CLI flag: -query-frontend.remote-execution-series-metadata-batch-size
 [remote_execution_series_metadata_batch_size: <int> | default = 128]
 
+# (experimental) Stop eagerly loading the responses of the remote execution
+# sub-requests of a query evaluation when every sub-request of the evaluation
+# has received the first message of its response. Until then, the query-frontend
+# buffers these responses in full, so that the evaluation cannot wait for a
+# sub-request that cannot get a querier. Requires
+# -query-frontend.enable-remote-execution.
+# CLI flag: -query-frontend.remote-execution-stop-eager-loading-after-start
+[remote_execution_stop_eager_loading_after_start: <boolean> | default = false]
+
 # (experimental) Reserve query-scheduler queue slots for the remote execution
 # sub-requests of a query evaluation, before the query-frontend sends them. A
 # reservation holds the smaller of -querier.max-query-parallelism and the number

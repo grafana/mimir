@@ -102,6 +102,10 @@ func (cfg *CombinedFrontendConfig) Validate() error {
 		}
 	}
 
+	if cfg.FrontendV2.RemoteExecutionStopEagerLoadingAfterStart && !cfg.QueryMiddleware.EnableRemoteExecution {
+		return fmt.Errorf("stopping eager loading after start is only supported when remote execution is enabled (-%v=true)", querymiddleware.EnableRemoteExecutionFlag)
+	}
+
 	return nil
 }
 

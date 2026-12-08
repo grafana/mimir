@@ -393,16 +393,16 @@ type engineQueryRequestRoundTripperHandler struct {
 	codec   Codec
 	logger  log.Logger
 
-	useQueueReservation bool
+	remoteExecution RemoteExecutionOptions
 }
 
-func NewEngineQueryRequestRoundTripperHandler(engine *streamingpromql.Engine, codec Codec, useQueueReservation bool, logger log.Logger) MetricsQueryHandler {
+func NewEngineQueryRequestRoundTripperHandler(engine *streamingpromql.Engine, codec Codec, remoteExecution RemoteExecutionOptions, logger log.Logger) MetricsQueryHandler {
 	return &engineQueryRequestRoundTripperHandler{
-		engine:              engine,
-		storage:             unqueryableQueryable{},
-		codec:               codec,
-		logger:              logger,
-		useQueueReservation: useQueueReservation,
+		engine:          engine,
+		storage:         unqueryableQueryable{},
+		codec:           codec,
+		logger:          logger,
+		remoteExecution: remoteExecution,
 	}
 }
 
@@ -429,10 +429,10 @@ func (rth *engineQueryRequestRoundTripperHandler) Do(ctx context.Context, r Metr
 	ctx = ContextWithRequestHints(ctx, r.GetHints())
 	ctx = requestoptions.ContextWithOptions(ctx, r.GetOptions())
 
-	if rth.useQueueReservation {
-		scope := NewRemoteExecutionReservationScope()
+	if rth.remoteExecution.QueueReservationEnabled || rth.remoteExecution.StopEagerLoadingAfterStart {
+		scope := NewRemoteExecutionEvaluationScope()
 		defer func() { scope.Close(err != nil) }()
-		ctx = ContextWithRemoteExecutionReservationScope(ctx, scope)
+		ctx = ContextWithRemoteExecutionEvaluationScope(ctx, scope)
 	}
 
 	opts, err := r.GetQueryOpts()
@@ -572,8 +572,8 @@ type requestContextKeyType int
 const (
 	requestHintsKey requestContextKeyType = iota
 	parallelismLimiterKey
-	remoteExecutionReservationScopeKey
-	remoteExecutionReservationMemberKey
+	remoteExecutionEvaluationScopeKey
+	remoteExecutionEvaluationMemberKey
 )
 
 func ContextWithRequestHints(ctx context.Context, hints *Hints) context.Context {

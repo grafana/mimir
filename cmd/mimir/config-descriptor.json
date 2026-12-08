@@ -9122,6 +9122,17 @@
         },
         {
           "kind": "field",
+          "name": "remote_execution_stop_eager_loading_after_start",
+          "required": false,
+          "desc": "Stop eagerly loading the responses of the remote execution sub-requests of a query evaluation when every sub-request of the evaluation has received the first message of its response. Until then, the query-frontend buffers these responses in full, so that the evaluation cannot wait for a sub-request that cannot get a querier. Requires -query-frontend.enable-remote-execution.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "query-frontend.remote-execution-stop-eager-loading-after-start",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
           "name": "queue_reservation_enabled",
           "required": false,
           "desc": "Reserve query-scheduler queue slots for the remote execution sub-requests of a query evaluation, before the query-frontend sends them. A reservation holds the smaller of -querier.max-query-parallelism and the number of sub-requests. An evaluation with one sub-request does not reserve, and its sub-request uses the plain enqueue. Requires -query-frontend.enable-remote-execution and -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results, and -query-frontend.use-mimir-query-engine-for-sharding when sharding is enabled. A sub-request that waits for -querier.max-query-parallelism can fail the query when the query-frontend reads the response of another sub-request for longer than -query-scheduler.queue-reservation-timeout. Set the timeout longer than the longest such read. Only query-schedulers with -query-scheduler.queue-reservation-enabled receive reservations.",
