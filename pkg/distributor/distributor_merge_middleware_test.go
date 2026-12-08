@@ -240,9 +240,24 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 				expected: []string{"F10 H20", "F30"},
 			},
 			{
+				name:     "does not merge a histogram into an object that already has both",
+				input:    []string{"F10 H20", "H30"},
+				expected: []string{"F10 H20", "H30"},
+			},
+			{
 				name:     "merges exemplars into a histogram object",
 				input:    []string{"H10", "E20"},
 				expected: []string{"H10 E20"},
+			},
+			{
+				name:     "merges exemplars into an object that already has both",
+				input:    []string{"F10 H20", "E30"},
+				expected: []string{"F10 H20 E30"},
+			},
+			{
+				name:     "merges an object that already has both into exemplars",
+				input:    []string{"E10", "F20 H30"},
+				expected: []string{"F20 H30 E10"},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

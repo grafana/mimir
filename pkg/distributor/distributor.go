@@ -1423,8 +1423,8 @@ func reusePrePushMergeSeen(seen map[prePushMergeSeenKey]prePushMergeSeenEntry) {
 // appears in at most one timeseries object, and the existing within-timeseries
 // dedup then handles any timestamp collisions that result from the merge.
 //
-// Timeseries objects are not merged if the result would have both float samples
-// and histograms, so a (label set, created timestamp) pair can appear in more
+// Timeseries objects are not merged if one has float samples and the other has
+// histograms, so a (label set, created timestamp) pair can appear in more
 // than one object when the client switches between floats and histograms. This
 // follows the Remote-Write 2.0 specification, which requires a separate
 // TimeSeries for float and histogram samples of the same series:
@@ -1522,9 +1522,11 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 			// histograms, so merging a float timeseries with a histogram one could
 			// reorder the samples and make the ingester drop them as out of order.
 			// For example, a histogram followed by a float staleness marker would
-			// have the staleness marker appended first.
-			case (len(req.Timeseries[*match].Samples) > 0 || len(ts.Samples) > 0) &&
-				(len(req.Timeseries[*match].Histograms) > 0 || len(ts.Histograms) > 0):
+			// have the staleness marker appended first. A timeseries with only
+			// exemplars doesn't move any samples, so it still merges, even with a
+			// timeseries that has both floats and histograms.
+			case (len(req.Timeseries[*match].Samples) > 0 && len(ts.Histograms) > 0) ||
+				(len(req.Timeseries[*match].Histograms) > 0 && len(ts.Samples) > 0):
 				// Keep this timeseries as the client sent it, and make it the merge
 				// target for its later duplicates instead of the earlier one, so that
 				// merging never moves samples before samples of the other type.
