@@ -1602,6 +1602,13 @@ If the API request succeeds, a sanitized version of the block's `meta.json` file
 `uploading-meta.json`, and a `200` status code gets returned. Then you can start uploading files, and once
 done, you can request completion of the block upload.
 
+The request can set the experimental `no-compact` query parameter (`POST /api/v1/upload/block/{block}/start?no-compact=true`)
+to exclude the block from compaction. When it is `true`, the compactor writes the block's no-compact markers before it
+uploads `uploading-meta.json`, and the `200` response includes the `X-Mimir-No-Compact: true` header. Compactors that don't
+support the parameter ignore it and respond without the header, so clients must check for it. The value is parsed as a
+boolean; any other value, including an empty one, returns a `400` (Bad Request) status code. If writing the markers fails,
+a `500` status code gets returned and the upload is not started.
+
 Requires [authentication](#authentication).
 
 ### Upload block file

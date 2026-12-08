@@ -70,6 +70,8 @@ The following features are currently experimental:
     - `-compactor.max-lookback`
   - Limit how many block indexes are validated for health concurrently during a compaction job.
     - `-compactor.block-health-validation-concurrency`
+  - Mark uploaded blocks as no-compact when the block upload starts.
+    - The `no-compact` query parameter of the block upload start endpoint, used by `mimirtool backfill --no-compact`
 - Compactor scheduler
   - Coordinate compactors through a shared job queue and expose additional metrics about pending and active compaction work.
     - `-compactor-scheduler.*`

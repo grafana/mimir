@@ -1222,6 +1222,42 @@ The process of correcting verification errors, whether local or remote, is outsi
 | `--single-block-per-day` | `false` | When `true`, enforces that a UTC day has a single block, unless all blocks on that day are sharded with the same shard count and distinct shard IDs. When `false`, applies the same rule to overlapping blocks. Either way, blocks must not cross the day boundary. |
 | `--verify-concurrency`   | `0`     | Sets the number of goroutines for performing verification. If `0`, defaults to `GOMAXPROCS` or `4`, whichever is smaller.                                                                                                                                           |
 
+##### Backfill without compaction
+
+{{< admonition type="note" >}}
+Backfill without compaction via `--no-compact` is an experimental feature in Grafana Mimir, and is not enabled by default.
+{{< /admonition >}}
+
+By default, the compactor can compact uploaded blocks together with other blocks.
+With `--no-compact`, every block in the run is uploaded with a no-compact hint.
+The compactor writes the block's no-compact markers, with the reason `block-upload`, before the upload starts, so the compactor never compacts the block.
+Local block directories are not changed.
+
+Blocks that are excluded from compaction are not merged with other blocks, which can increase the number of blocks that queries read.
+
+The compactor must support the hint.
+If it doesn't, the command stops at the first block with the error `server does not support --no-compact` and exits with a non-zero code, before uploading that block's files.
+That block is left as an incomplete upload that Mimir never compacts.
+Mimir deletes it after `-compactor.partial-block-deletion-delay`, which defaults to 1 day. A value under 4 hours, or `0`, disables the deletion.
+To recover, upgrade the compactor, or upload without `--no-compact` and mark the blocks afterward with [`mimirtool blocks mark`](#mark-blocks).
+A proxy in front of the compactor that removes the `X-Mimir-No-Compact` response header causes the same error.
+
+If the compactor can't write the markers, the start request returns a `500` status code and the upload doesn't start.
+The command reports that block as failed, continues with the remaining blocks, and exits with a non-zero code.
+To recover, rerun with `--no-compact`.
+A rerun without `--no-compact` uploads the block without marking it, so mark it afterward with `mimirtool blocks mark`.
+
+Keep the following behavior in mind:
+
+- Blocks that already exist on the server are skipped, as without the flag. They are not marked retroactively, so use `mimirtool blocks mark` for them.
+- If you restart an interrupted run without `--no-compact`, blocks whose upload already started with the flag stay marked.
+- Markers from a `--no-compact` upload that was never finished stay in object storage until partial-block cleanup deletes the incomplete upload after `-compactor.partial-block-deletion-delay`. Until then, or indefinitely if that deletion is disabled, a later upload of the same block without `--no-compact` is also marked.
+- `--dry-run` sends no requests, so `--no-compact` has no effect with it.
+
+| Flag           | Default | Description                                                                                                        |
+| -------------- | ------- | ------------------------------------------------------------------------------------------------------------------ |
+| `--no-compact` | `false` | Mark every uploaded block as no-compact so the compactor never compacts it. Requires a compactor that supports it. |
+
 ##### Example
 
 ```bash
