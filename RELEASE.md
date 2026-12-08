@@ -87,6 +87,7 @@ Expand here to view the markdown for the minor release checklist template.
 Create a Github Issue using the template and follow the steps.
 
 Refer back to this document if further in-depth information is desired.
+
 </summary>
 
 ````markdown
@@ -174,6 +175,7 @@ Refer back to this document if further in-depth information is desired.
     - _This is addressed by Grafana Labs_
   - [ ] Publish the `mimir-distributed` Helm chart. Follow the instructions in [Release process for a final release](https://github.com/grafana/mimir/blob/main/operations/helm/charts/mimir-distributed/RELEASE.md#release-process-for-a-final-release)
 ````
+
 </details>
 
 ### Show that a release is in progress
@@ -275,7 +277,7 @@ To publish a stable release:
 1. Do not change the release branch directly; make a PR to the `release-X.Y` branch with VERSION and any CHANGELOG changes.
    1. Ensure the `VERSION` file has **no** `-rc.X` suffix
    1. Update the Mimir version in the following locations:
-      - `operations/mimir/images.libsonnet`  (`_images.mimir`, `_images.query_tee` and `_images.mimirtool` fields)
+      - `operations/mimir/images.libsonnet` (`_images.mimir`, `_images.query_tee` and `_images.mimirtool` fields)
       - `operations/mimir-rules-action/Dockerfile` (`grafana/mimirtool` image tag)
    1. Update Jsonnet tests: `make build-jsonnet-tests`
    1. Commit updated tests
@@ -320,41 +322,45 @@ Create a Github Issue using the template and follow the steps.
 Refer back to [How to cut an individual minor release](#how-to-cut-an-individual-patch-release)
 in this document if further in-depth information is desired;
 this patch process is a subset of the steps for the minor release process.
+
 </summary>
 
-```markdown
+````markdown
 **Prepare**
+
 - [ ] Update `CHANGELOG.md`. It is important to keep the changelog updated across all current release branches.
-  This is typically done with a PR to `main`, which is then backported to the release branches,
-  but any order is acceptable as long as `main` and all current release branches receive the changes.
+      This is typically done with a PR to `main`, which is then backported to the release branches,
+      but any order is acceptable as long as `main` and all current release branches receive the changes.
   - [ ] Run `./tools/release/check-changelog.sh LAST-RELEASE-TAG...main` and add missing PRs to CHANGELOG
   - [ ] Ensure CHANGELOG entries are [sorted by type](https://github.com/grafana/mimir/blob/main/docs/internal/contributing/README.md#changelog)
   - [ ] Add a new section for the new patch release titled `## <major>.<minor>.<patch>`.
-    The `## main / unreleased` section at the top will be blank after moving the change list to the patch release.
+        The `## main / unreleased` section at the top will be blank after moving the change list to the patch release.
   - [ ] Merge the PR after approval and ensure changes are applied to all current release branches.
 - [ ] Run `./tools/release/notify-changelog-cut.sh CHANGELOG.md`
 - [ ] Create a branch from the current minor release branch (`release-<major>.<minor>`).
-    The `release-` branch prefix is reserved, but patterns such as `patch-release-<major>.<minor>.<patch>` work.
+      The `release-` branch prefix is reserved, but patterns such as `patch-release-<major>.<minor>.<patch>` work.
 - [ ] Update all version tags in the `release-<version>` branch with a find and replace.
-  Some files to check:
-    - [ ] VERSION
-    - [ ] CHANGELOG
-    - [ ] `operations/mimir/images.libsonnet` (`_images.mimir`, `_images.query_tee` and `_images.mimirtool` fields)
-    - [ ] `operations/mimir-rules-action/Dockerfile` (`grafana/mimirtool` image tag)
+      Some files to check:
+  - [ ] VERSION
+  - [ ] CHANGELOG
+  - [ ] `operations/mimir/images.libsonnet` (`_images.mimir`, `_images.query_tee` and `_images.mimirtool` fields)
+  - [ ] `operations/mimir-rules-action/Dockerfile` (`grafana/mimirtool` image tag)
 - [ ] Run `make build-jsonnet-tests`
 - [ ] Commit changes and merge the PR after approval
 
 **Publish**
+
 - [ ] [Tag the release](https://github.com/grafana/mimir/blob/main/RELEASE.md#how-to-tag-a-release)
-    ```bash
-    git checkout release-<version>
-    ./tools/release/tag-release.sh
-    ```
+  ```bash
+  git checkout release-<version>
+  ./tools/release/tag-release.sh
+  ```
 - [ ] Wait until the CI pipeline succeeds
 - [ ] Verify that the GitHub release has been created with the binaries, the DEB and RPM packages, and the changelog section.
 - [ ] Verify that Docker Hub has `<major>.<minor>.<patch>` tags for `grafana/mimir`, `grafana/mimirtool` and `grafana/query-tee`, with amd64 and arm64 images.
 - [ ] Verify that `docker run --rm grafana/mimir:<major>.<minor>.<patch> -version` shows all correct versions: the Go version, Mimir version, and git revision.
-```
+````
+
 </details>
 
 ## Tools and Workflows
