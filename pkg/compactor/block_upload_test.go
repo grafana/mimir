@@ -2413,6 +2413,181 @@ func TestMultitenantCompactor_NoCompactMarkersPrecedeMeta(t *testing.T) {
 	})
 }
 
+// markerWriteRecorder counts uploads and deletes of no-compact marker objects.
+type markerWriteRecorder struct {
+	uploads int
+	deletes int
+}
+
+func (r *markerWriteRecorder) inject(op bucket.Operation, name string) error {
+	if !strings.HasSuffix(name, "no-compact-mark.json") {
+		return nil
+	}
+	switch op {
+	case bucket.OpUpload:
+		r.uploads++
+	case bucket.OpDelete:
+		r.deletes++
+	}
+	return nil
+}
+
+func TestMultitenantCompactor_StartBlockUpload_NoCompactFailuresAndRepeats(t *testing.T) {
+	const blockID = "01G3FZ0JWJYJC0ZM6Y9778P6KD"
+	const (
+		metaPath           = "test/" + blockID + "/meta.json"
+		uploadingMetaPath  = "test/" + blockID + "/uploading-meta.json"
+		perBlockMarkerPath = "test/" + blockID + "/no-compact-mark.json"
+		globalMarkerPath   = "test/markers/" + blockID + "-no-compact-mark.json"
+		internalErrorRegex = `^internal server error \(id [0-9a-f]{16}\)\n$`
+	)
+	injectedErr := errors.New("injected error")
+	meta := newNoCompactTestMeta(blockID)
+
+	start := func(t *testing.T, c *MultitenantCompactor, rawQuery string) (*http.Response, string) {
+		t.Helper()
+		resp := startUploadRequest(t, c, blockID, rawQuery, meta)
+		return resp, readUploadResponseBody(t, resp)
+	}
+	assertAck := func(t *testing.T, resp *http.Response, expAck bool) {
+		t.Helper()
+		if expAck {
+			assert.Equal(t, []string{"true"}, resp.Header.Values("X-Mimir-No-Compact"))
+		} else {
+			assert.Empty(t, resp.Header.Values("X-Mimir-No-Compact"))
+		}
+	}
+	assertFinishNotStarted := func(t *testing.T, c *MultitenantCompactor) {
+		t.Helper()
+		resp := finishUploadRequest(t, c, blockID)
+		assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+		assert.Equal(t, "block upload not started\n", readUploadResponseBody(t, resp))
+	}
+
+	t.Run("per-block marker upload fails", func(t *testing.T) {
+		c, inmem := newNoCompactTestCompactor(t, bucket.InjectErrorOn(bucket.OpUpload, perBlockMarkerPath, injectedErr))
+
+		resp, body := start(t, c, "no-compact=true")
+		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		assert.Regexp(t, internalErrorRegex, body)
+		assertAck(t, resp, false)
+		assert.Empty(t, listObjects(inmem))
+		assertFinishNotStarted(t, c)
+	})
+
+	t.Run("global marker upload fails", func(t *testing.T) {
+		c, inmem := newNoCompactTestCompactor(t, bucket.InjectErrorOn(bucket.OpUpload, globalMarkerPath, injectedErr))
+
+		resp, body := start(t, c, "no-compact=true")
+		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		assert.Regexp(t, internalErrorRegex, body)
+		assertAck(t, resp, false)
+		assert.Equal(t, []string{perBlockMarkerPath}, listObjects(inmem))
+		assertFinishNotStarted(t, c)
+	})
+
+	t.Run("hinted start after failed global marker upload heals the pair", func(t *testing.T) {
+		failed := false
+		c, inmem := newNoCompactTestCompactor(t, func(op bucket.Operation, name string) error {
+			if op == bucket.OpUpload && name == globalMarkerPath && !failed {
+				failed = true
+				return injectedErr
+			}
+			return nil
+		})
+
+		resp, _ := start(t, c, "no-compact=true")
+		require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		assert.Equal(t, []string{perBlockMarkerPath}, listObjects(inmem))
+
+		resp, body := start(t, c, "no-compact=true")
+		assert.Equal(t, http.StatusOK, resp.StatusCode, body)
+		assertAck(t, resp, true)
+		assert.ElementsMatch(t, []string{perBlockMarkerPath, globalMarkerPath, uploadingMetaPath}, listObjects(inmem))
+	})
+
+	t.Run("uploading-meta.json upload fails after the markers are written", func(t *testing.T) {
+		c, inmem := newNoCompactTestCompactor(t, bucket.InjectErrorOn(bucket.OpUpload, uploadingMetaPath, injectedErr))
+
+		resp, body := start(t, c, "no-compact=true")
+		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		assert.Regexp(t, internalErrorRegex, body)
+		assertAck(t, resp, false)
+		assert.ElementsMatch(t, []string{perBlockMarkerPath, globalMarkerPath}, listObjects(inmem))
+		assertFinishNotStarted(t, c)
+	})
+
+	t.Run("complete block", func(t *testing.T) {
+		c, inmem := newNoCompactTestCompactor(t, nil)
+		marshalAndUploadJSON(t, inmem, metaPath, meta)
+
+		resp, body := start(t, c, "no-compact=true")
+		assert.Equal(t, http.StatusConflict, resp.StatusCode)
+		assert.Equal(t, "block already exists\n", body)
+		assertAck(t, resp, false)
+		assert.Equal(t, []string{metaPath}, listObjects(inmem))
+	})
+
+	t.Run("hinted then unhinted start", func(t *testing.T) {
+		rec := &markerWriteRecorder{}
+		c, inmem := newNoCompactTestCompactor(t, rec.inject)
+
+		resp, body := start(t, c, "no-compact=true")
+		require.Equal(t, http.StatusOK, resp.StatusCode, body)
+		assertAck(t, resp, true)
+		assert.Equal(t, 2, rec.uploads)
+
+		resp, body = start(t, c, "")
+		assert.Equal(t, http.StatusOK, resp.StatusCode, body)
+		assertAck(t, resp, false)
+		assert.Equal(t, 2, rec.uploads)
+		assert.Zero(t, rec.deletes)
+		assert.ElementsMatch(t, []string{perBlockMarkerPath, globalMarkerPath, uploadingMetaPath}, listObjects(inmem))
+
+		resp = finishUploadRequest(t, c, blockID)
+		body = readUploadResponseBody(t, resp)
+		require.Equal(t, http.StatusOK, resp.StatusCode, body)
+		assert.Equal(t, 2, rec.uploads)
+		assert.Zero(t, rec.deletes)
+		assert.ElementsMatch(t, []string{perBlockMarkerPath, globalMarkerPath, metaPath}, listObjects(inmem))
+	})
+
+	t.Run("unhinted then hinted start", func(t *testing.T) {
+		rec := &markerWriteRecorder{}
+		c, inmem := newNoCompactTestCompactor(t, rec.inject)
+
+		resp, body := start(t, c, "")
+		require.Equal(t, http.StatusOK, resp.StatusCode, body)
+		assertAck(t, resp, false)
+		assert.Zero(t, rec.uploads)
+		assert.Equal(t, []string{uploadingMetaPath}, listObjects(inmem))
+
+		resp, body = start(t, c, "no-compact=true")
+		assert.Equal(t, http.StatusOK, resp.StatusCode, body)
+		assertAck(t, resp, true)
+		assert.Equal(t, 2, rec.uploads)
+		assert.Zero(t, rec.deletes)
+		assert.ElementsMatch(t, []string{perBlockMarkerPath, globalMarkerPath, uploadingMetaPath}, listObjects(inmem))
+	})
+
+	t.Run("hinted twice", func(t *testing.T) {
+		rec := &markerWriteRecorder{}
+		c, inmem := newNoCompactTestCompactor(t, rec.inject)
+
+		resp, body := start(t, c, "no-compact=true")
+		require.Equal(t, http.StatusOK, resp.StatusCode, body)
+		assertAck(t, resp, true)
+		assert.Equal(t, 2, rec.uploads)
+
+		resp, body = start(t, c, "no-compact=true")
+		assert.Equal(t, http.StatusOK, resp.StatusCode, body)
+		assertAck(t, resp, true)
+		assert.Equal(t, 2, rec.uploads)
+		assert.Zero(t, rec.deletes)
+		assert.ElementsMatch(t, []string{perBlockMarkerPath, globalMarkerPath, uploadingMetaPath}, listObjects(inmem))
+	})
+}
+
 func uploadLocalFileToBucket(ctx context.Context, t *testing.T, bkt objstore.Bucket, src, dst string) {
 	t.Helper()
 	fd, err := os.Open(src)
