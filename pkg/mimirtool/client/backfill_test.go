@@ -5,9 +5,11 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/oklog/ulid/v2"
@@ -104,20 +107,22 @@ func TestBackfillBlock(t *testing.T) {
 	require.NoError(t, bkt.Upload(ctx, prefix+"/chunks/000001", bytes.NewReader(chunkData)))
 
 	type recorded struct {
-		method string
-		path   string
-		file   string // "path" query param for file uploads
-		body   []byte
+		method   string
+		path     string
+		rawQuery string
+		file     string // "path" query param for file uploads
+		body     []byte
 	}
 	var reqs []recorded
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		reqs = append(reqs, recorded{
-			method: r.Method,
-			path:   r.URL.Path,
-			file:   r.URL.Query().Get("path"),
-			body:   body,
+			method:   r.Method,
+			path:     r.URL.Path,
+			rawQuery: r.URL.RawQuery,
+			file:     r.URL.Query().Get("path"),
+			body:     body,
 		})
 		if strings.HasSuffix(r.URL.Path, "/check") {
 			w.Header().Set("Content-Type", "application/json")
@@ -138,6 +143,7 @@ func TestBackfillBlock(t *testing.T) {
 
 	assert.Equal(t, http.MethodPost, reqs[0].method)
 	assert.Equal(t, blockPath+"/start", reqs[0].path)
+	assert.Empty(t, reqs[0].rawQuery)
 	var sentMeta block.Meta
 	require.NoError(t, json.Unmarshal(reqs[0].body, &sentMeta))
 	assert.Equal(t, blockID, sentMeta.ULID)
@@ -148,14 +154,17 @@ func TestBackfillBlock(t *testing.T) {
 		assert.Equal(t, blockPath+"/files", r.path)
 		uploadedFiles[r.file] = r.body
 	}
+	assert.ElementsMatch(t, []string{"path=index", "path=chunks%2F000001"}, []string{reqs[1].rawQuery, reqs[2].rawQuery})
 	assert.Equal(t, indexData, uploadedFiles["index"])
 	assert.Equal(t, chunkData, uploadedFiles["chunks/000001"])
 
 	assert.Equal(t, http.MethodPost, reqs[3].method)
 	assert.Equal(t, blockPath+"/finish", reqs[3].path)
+	assert.Empty(t, reqs[3].rawQuery)
 
 	assert.Equal(t, http.MethodGet, reqs[4].method)
 	assert.Equal(t, blockPath+"/check", reqs[4].path)
+	assert.Empty(t, reqs[4].rawQuery)
 }
 
 func writeTestBlockDir(t *testing.T, parent string, id ulid.ULID) string {
@@ -335,4 +344,82 @@ func TestBackfillWithOptions_NoCompact(t *testing.T) {
 		assert.Equal(t, startPath(id1), reqs[0].path)
 		assert.Empty(t, reqs[0].rawQuery)
 	})
+}
+
+func TestBackfillWithOptions_DoesNotModifyBlockDir(t *testing.T) {
+	type fileState struct {
+		size  int64
+		mode  fs.FileMode
+		mtime time.Time
+		sum   [sha256.Size]byte
+	}
+	snapshot := func(t *testing.T, root string) map[string]fileState {
+		t.Helper()
+		out := map[string]fileState{}
+		require.NoError(t, filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(root, p)
+			if err != nil {
+				return err
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			st := fileState{size: info.Size(), mode: info.Mode(), mtime: info.ModTime()}
+			if !d.IsDir() {
+				content, err := os.ReadFile(p)
+				if err != nil {
+					return err
+				}
+				st.sum = sha256.Sum256(content)
+			}
+			out[rel] = st
+			return nil
+		}))
+		return out
+	}
+
+	blockDir := writeTestBlockDir(t, t.TempDir(), ulid.MustNew(1000, nil))
+	before := snapshot(t, blockDir)
+
+	hinted := newRecordingServer(t, "true")
+	c, err := New(Config{Address: hinted.URL, ID: "test"}, log.NewNopLogger())
+	require.NoError(t, err)
+	require.NoError(t, c.BackfillWithOptions(t.Context(), []string{blockDir}, 0, nil, false, true))
+	require.Equal(t, before, snapshot(t, blockDir))
+
+	plain := newRecordingServer(t, "")
+	c, err = New(Config{Address: plain.URL, ID: "test"}, log.NewNopLogger())
+	require.NoError(t, err)
+	require.NoError(t, c.BackfillWithOptions(t.Context(), []string{blockDir}, 0, nil, false, false))
+	require.Equal(t, before, snapshot(t, blockDir))
+}
+
+func TestBackfillWithOptions_NoCompactLogField(t *testing.T) {
+	uploadedLine := func(t *testing.T, noCompact bool) string {
+		t.Helper()
+		ack := ""
+		if noCompact {
+			ack = "true"
+		}
+		srv := newRecordingServer(t, ack)
+		var buf bytes.Buffer
+		c, err := New(Config{Address: srv.URL, ID: "test"}, log.NewLogfmtLogger(log.NewSyncWriter(&buf)))
+		require.NoError(t, err)
+		blockDir := writeTestBlockDir(t, t.TempDir(), ulid.MustNew(1000, nil))
+		require.NoError(t, c.BackfillWithOptions(t.Context(), []string{blockDir}, 0, nil, false, noCompact))
+		for _, line := range strings.Split(buf.String(), "\n") {
+			if strings.Contains(line, `msg="block uploaded successfully"`) {
+				return line
+			}
+		}
+		require.FailNow(t, "no success line in log output", buf.String())
+		return ""
+	}
+
+	assert.Contains(t, uploadedLine(t, true), "no_compact=true")
+	assert.NotContains(t, uploadedLine(t, false), "no_compact")
 }

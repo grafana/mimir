@@ -238,7 +238,11 @@ func (c *MimirClient) backfillBlock(ctx context.Context, bkt objstore.BucketRead
 		level.Debug(logctx).Log("msg", "checked block upload state", "state", uploadResult.State)
 
 		if uploadResult.State == "complete" {
-			level.Info(logctx).Log("msg", "block uploaded successfully")
+			if noCompact {
+				level.Info(logctx).Log("msg", "block uploaded successfully", "no_compact", true)
+			} else {
+				level.Info(logctx).Log("msg", "block uploaded successfully")
+			}
 			return nil
 		}
 

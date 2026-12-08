@@ -161,7 +161,11 @@ func (c *BackfillCommand) Register(app *kingpin.Application, envVars EnvVarNames
 }
 
 func (c *BackfillCommand) backfill(logger log.Logger) error {
-	level.Info(logger).Log("msg", "Backfilling", "blocks", c.blocks.String(), "user", c.clientConfig.ID)
+	if c.noCompact {
+		level.Info(logger).Log("msg", "Backfilling", "blocks", c.blocks.String(), "user", c.clientConfig.ID, "no_compact", true)
+	} else {
+		level.Info(logger).Log("msg", "Backfilling", "blocks", c.blocks.String(), "user", c.clientConfig.ID)
+	}
 
 	cli, err := client.New(c.clientConfig, logger)
 	if err != nil {
