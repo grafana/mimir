@@ -31,7 +31,7 @@ The following table contains past releases and tentative dates for upcoming rele
 | 3.1.0   | 2026-05-18 | Toni Cárdenas      |
 | 3.2.0   | 2026-08-19 | Laurent Dufresne   |
 
-## Release Shepherd Responsibilities
+## Release shepherd responsibilities
 
 The release shepherd is responsible for an entire minor release series, meaning all pre- and patch releases of a minor release.
 The process formally starts with the initial pre-release, but some preparations should be made a few days in advance.
@@ -58,7 +58,7 @@ and are not necessarily handled by the release shepherd.
 The patch release process is simpler -
 see [How to Cut an Individual Patch Release](#how-to-cut-an-individual-patch-release)
 
-## Branch Management and Versioning Strategy
+## Branch management and versioning strategy
 
 We use [Semantic Versioning](https://semver.org/).
 
@@ -73,7 +73,7 @@ In practice, bug fixes may end up in `main` first.
 Big fixes which also affect a current release must also be backported to the release branch.
 This process can be assisted by a GitHub action - see [Cherry-picking changes into release branch](#cherry-picking-changes-into-release-branch).
 
-## How to Cut an Individual Minor Release
+## How to cut an individual minor release
 
 ### Release issue template
 
@@ -354,7 +354,7 @@ Note the `mimir-` prefix, which we use to specifically avoid the Go compiler rec
 We don't want compatibility with Go's module versioning scheme, since it would require us to keep each major version's
 code in its own directory beneath the repository root, f.ex. v2/.
 
-### Cherry-Picking Changes Into Release Branch
+### Cherry-picking changes into release branch
 
 To cherry-pick a change (commit) from `main` into release branch we use a GitHub action and labels:
 
@@ -366,7 +366,7 @@ branch with the merge commit of the PR you labelled. See [PR#2290 (original PR)]
 
 In case the automated backport failed, follow the steps from grafanabot's comment to do a manual cherry-pick.
 
-### Merging Release Branch Into Main
+### Merging release branch into main
 
 To merge a release branch `release-X.Y` into `main`:
 
