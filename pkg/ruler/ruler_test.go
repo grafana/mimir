@@ -1538,64 +1538,69 @@ func TestRuler_notifySyncRules_IgnoresLeavingRulers(t *testing.T) {
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			var (
-				registryByRuler = map[string]*prometheus.Registry{}
-				rulerAddrMap    = map[string]*Ruler{}
-				storage         = newMockRuleStore(nil)
-				ctx             = context.Background()
-			)
+			synctest.Test(t, func(t *testing.T) {
+				var (
+					registryByRuler = map[string]*prometheus.Registry{}
+					rulerAddrMap    = map[string]*Ruler{}
+					storage         = newMockRuleStore(nil)
+					ctx             = t.Context()
+				)
 
-			kvStore, cleanUp := consul.NewInMemoryClient(ring.GetCodec(), log.NewNopLogger(), nil)
-			t.Cleanup(func() { assert.NoError(t, cleanUp.Close()) })
+				kvStore, cleanUp := consul.NewInMemoryClient(ring.GetCodec(), log.NewNopLogger(), nil)
+				t.Cleanup(func() { assert.NoError(t, cleanUp.Close()) })
 
-			createAndStartRuler := func(id string) *Ruler {
-				cfg := defaultRulerConfig(t)
-				cfg.Ring.Common.InstanceID = id
-				cfg.Ring.Common.InstanceAddr = id
-				cfg.Ring.Common.KVStore = kv.Config{Mock: kvStore}
-				cfg.Ring.NumTokens = 0          // Join the ring with no tokens.
-				cfg.PollInterval = time.Hour    // No periodic syncing.
-				cfg.RingCheckPeriod = time.Hour // No syncing on ring change.
+				createAndStartRuler := func(id string) *Ruler {
+					cfg := defaultRulerConfig(t)
+					cfg.Ring.Common.InstanceID = id
+					cfg.Ring.Common.InstanceAddr = id
+					cfg.Ring.Common.KVStore = kv.Config{Mock: kvStore}
+					cfg.Ring.NumTokens = 0          // Join the ring with no tokens.
+					cfg.PollInterval = time.Hour    // No periodic syncing.
+					cfg.RingCheckPeriod = time.Hour // No syncing on ring change.
 
-				reg := prometheus.NewPedanticRegistry()
-				registryByRuler[id] = reg
+					reg := prometheus.NewPedanticRegistry()
+					registryByRuler[id] = reg
 
-				return prepareRuler(t, cfg, storage, withStart(), withRulerAddrMap(rulerAddrMap), withRulerAddrAutomaticMapping(), withPrometheusRegisterer(reg), withLimits(validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
-					defaults.RulerEvaluationDelay = 0
-				})))
-			}
-
-			for rID := range tc.rulers {
-				createAndStartRuler(rID)
-			}
-
-			// Pre-condition check: we expect rulers have done the initial sync (but they have no tokens in the ring at this point).
-			for _, reg := range registryByRuler {
-				verifySyncRulesMetrics(t, reg, 1, 0)
-			}
-
-			// Inject the tokens for each ruler.
-			require.NoError(t, kvStore.CAS(ctx, RulerRingKey, func(in interface{}) (out interface{}, retry bool, err error) {
-				d, _ := in.(*ring.Desc)
-				if d == nil {
-					d = ring.NewDesc()
+					return prepareRuler(t, cfg, storage, withStart(), withRulerAddrMap(rulerAddrMap), withRulerAddrAutomaticMapping(), withPrometheusRegisterer(reg), withLimits(validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
+						defaults.RulerEvaluationDelay = 0
+					})))
 				}
-				for rID, state := range tc.rulers {
-					d.AddIngester(rID, rulerAddrMap[rID].lifecycler.GetInstanceAddr(), "", []uint32{1}, state, time.Now(), false, time.Time{}, nil)
+
+				for rID := range tc.rulers {
+					createAndStartRuler(rID)
+					// Wait for run() to read the ring before the next ruler joins.
+					// Otherwise run() sees a ring change and does a first-run sync.
+					synctest.Wait()
 				}
-				return d, true, nil
-			}))
 
-			// Wait a bit to make sure ruler's ring is updated.
-			time.Sleep(100 * time.Millisecond)
+				// Pre-condition check: we expect rulers have done the initial sync (but they have no tokens in the ring at this point).
+				for _, reg := range registryByRuler {
+					verifySyncRulesMetrics(t, reg, 1, 0)
+				}
 
-			for _, r := range rulerAddrMap {
-				r.notifySyncRules(ctx, []string{"user1"})
-				// Check call count for rulers (LEAVING rulers should be ignored).
-				mockPoolClient := r.clientsPool.(*mockRulerClientsPool)
-				require.Equal(t, tc.expectedSyncCalls, mockPoolClient.numberOfSyncCalls.Load())
-				mockPoolClient.numberOfSyncCalls.Store(0)
-			}
+				// Inject the tokens for each ruler.
+				require.NoError(t, kvStore.CAS(ctx, RulerRingKey, func(in interface{}) (out interface{}, retry bool, err error) {
+					d, _ := in.(*ring.Desc)
+					if d == nil {
+						d = ring.NewDesc()
+					}
+					for rID, state := range tc.rulers {
+						d.AddIngester(rID, rulerAddrMap[rID].lifecycler.GetInstanceAddr(), "", []uint32{1}, state, time.Now(), false, time.Time{}, nil)
+					}
+					return d, true, nil
+				}))
+
+				// Wait until the ring of each ruler has the injected tokens.
+				synctest.Wait()
+
+				for _, r := range rulerAddrMap {
+					r.notifySyncRules(ctx, []string{"user1"})
+					// Check call count for rulers (LEAVING rulers should be ignored).
+					mockPoolClient := r.clientsPool.(*mockRulerClientsPool)
+					require.Equal(t, tc.expectedSyncCalls, mockPoolClient.numberOfSyncCalls.Load())
+					mockPoolClient.numberOfSyncCalls.Store(0)
+				}
+			})
 		})
 	}
 }
