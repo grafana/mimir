@@ -1113,20 +1113,57 @@ func (e *Engine) evictIdleLocked() error {
 	}
 	cutoff := satSub(maxt, e.opts.IdleEvictionMs)
 	var refs []storage.SeriesRef
-	for _, shard := range e.store.shards {
+	// Why series stay, logged for each eviction: series that stopped long ago yet stay until the head's collection
+	// would be in one of them.
+	var total, noRef, notInHead, evicted, noOpenChunk, staleNoOpenChunk, recent, pinned, outOfOrder int
+	for index, shard := range e.store.shards {
 		shard.RLock()
 		if t := shard.tenant.Load(); t != nil {
 			t.series.forEach(func(entry *seriesEntry) {
 				series := &entry.series
-				if series.ref == 0 || !series.inHead || series.headEvicted {
+				total++
+				switch {
+				case series.ref == 0:
+					noRef++
+					return
+				case !series.inHead:
+					notInHead++
+					return
+				case series.headEvicted:
+					evicted++
 					return
 				}
-				if newest, ok := series.maxTime(); ok && newest < cutoff {
-					refs = append(refs, storage.SeriesRef(series.ref))
+				newest, ok := series.maxTime()
+				if !ok {
+					noOpenChunk++
+					stale := true
+					it := series.chunks.iter()
+					for chunk, more := it.next(); more; chunk, more = it.next() {
+						stale = stale && chunk.MaxTime < cutoff
+					}
+					if stale {
+						staleNoOpenChunk++
+					}
+					return
 				}
+				if newest >= cutoff {
+					recent++
+					return
+				}
+				if e.pinnedLocked(shard, series.ref) {
+					pinned++
+				} else if ooo, _ := e.oooState(index, series); ooo {
+					outOfOrder++
+				}
+				refs = append(refs, storage.SeriesRef(series.ref))
 			})
 		}
 		shard.RUnlock()
+	}
+	// Only for tenants with enough series to matter: an ingester has hundreds of small ones.
+	if total >= 10_000 {
+		fmt.Fprintf(os.Stderr, "phase=idle_eviction tenant=%s series=%d selected=%d recent=%d no_ref=%d not_in_head=%d already_evicted=%d no_open_chunk=%d stale_no_open_chunk=%d pinned=%d out_of_order=%d\n",
+			e.tenantID, total, len(refs), recent, noRef, notInHead, evicted, noOpenChunk, staleNoOpenChunk, pinned, outOfOrder)
 	}
 	return e.compactSelectedLocked(refs, true)
 }
