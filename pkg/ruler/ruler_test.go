@@ -716,7 +716,7 @@ func TestGetRules(t *testing.T) {
 					registryByRuler = map[string]*prometheus.Registry{}
 					rulerAddrMap    = map[string]*Ruler{}
 					storage         = newMockRuleStore(allRulesByUser)
-					ctx             = context.Background()
+					ctx             = t.Context()
 				)
 
 				kvStore, cleanUp := consul.NewInMemoryClient(ring.GetCodec(), log.NewNopLogger(), nil)
@@ -743,6 +743,9 @@ func TestGetRules(t *testing.T) {
 				activeRulers := 0
 				for rID := range tc.tokensByRuler {
 					createAndStartRuler(rID)
+					// Wait for run() to read the ring before the next ruler joins.
+					// Otherwise run() sees a ring change and does a first-run sync.
+					synctest.Wait()
 					state, ok := tc.rulerState[rID]
 					if (ok && state == ring.ACTIVE) || !ok {
 						activeRulers++
