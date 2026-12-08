@@ -1712,6 +1712,22 @@ func TestEngineQueryRequestRoundTripperHandler_SelectorFreeInfoQuery(t *testing.
 	handler := NewEngineQueryRequestRoundTripperHandler(engine, newTestCodec(), false, log.NewNopLogger())
 
 	queryTimeMs := util.TimeToMillis(end)
+	expectedResp := &PrometheusResponse{
+		Status: statusSuccess,
+		Data: &PrometheusData{
+			ResultType: model.ValVector.String(),
+			Result: []SampleStream{
+				{
+					Labels: []mimirpb.LabelAdapter{},
+					Samples: []mimirpb.FloatSample{
+						{TimestampMs: queryTimeMs, Value: 1},
+					},
+				},
+			},
+		},
+		Warnings: []string{},
+		Infos:    []string{},
+	}
 
 	testCases := map[string]struct {
 		expr string
@@ -1735,14 +1751,7 @@ func TestEngineQueryRequestRoundTripperHandler_SelectorFreeInfoQuery(t *testing.
 
 			promResp, ok := resp.GetPrometheusResponse()
 			require.True(t, ok)
-			require.Equal(t, statusSuccess, promResp.Status)
-			require.Equal(t, model.ValVector.String(), promResp.Data.ResultType)
-			require.Len(t, promResp.Data.Result, 1)
-			require.Empty(t, promResp.Data.Result[0].Labels)
-			require.Equal(t, []mimirpb.FloatSample{{TimestampMs: queryTimeMs, Value: 1}}, promResp.Data.Result[0].Samples)
-			require.Empty(t, promResp.Data.Result[0].Histograms)
-			require.Empty(t, promResp.Warnings)
-			require.Empty(t, promResp.Infos)
+			require.Equal(t, expectedResp, promResp)
 		})
 	}
 }
