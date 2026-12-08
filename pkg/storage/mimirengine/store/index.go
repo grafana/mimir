@@ -176,6 +176,11 @@ type seriesByName struct {
 	nameMatches     map[nameMatcherKey]nameMatch
 	len             int
 	headEvicted     int
+	// The series that left the head but not the index, which the head's label lookups visit instead of every series:
+	// their ids, and how many of them have each label name, by name id, and how many each name group has.
+	evictedIDs    map[uint32]struct{}
+	evictedLabels []uint32
+	groupEvicted  []uint32
 	// How many series were removed since the postings were built, whose ids they still have.
 	stale int
 	// Bumped whenever series are removed, which invalidates what headLabels derived from them.
@@ -279,16 +284,19 @@ func (b *seriesByName) add(groupID uint32, hash uint64, stored labels.Labels, se
 	}
 	g.first.set(hash, int32(len(g.entries)-1), g.entries)
 	b.len++
+	b.locs.remember(hash, groupID, len(g.entries)-1, b.len)
+	entry := &g.entries[len(g.entries)-1]
+	entry.id = b.addPostings(stored, groupID, len(g.entries)-1, hash)
 	if series.headEvicted {
 		b.headEvicted++
+		b.trackEvicted(entry, groupID, true)
 	}
-	b.locs.remember(hash, groupID, len(g.entries)-1, b.len)
-	g.entries[len(g.entries)-1].id = b.addPostings(stored, groupID, len(g.entries)-1, hash)
-	return &g.entries[len(g.entries)-1]
+	return entry
 }
 
 // Track pending evictions so label lookups needn't rescan every series after compaction.
-func (b *seriesByName) setHeadEvicted(series *Series, evicted bool) {
+func (b *seriesByName) setHeadEvicted(entry *seriesEntry, evicted bool) {
+	series := &entry.series
 	if series.headEvicted == evicted {
 		return
 	}
@@ -298,6 +306,37 @@ func (b *seriesByName) setHeadEvicted(series *Series, evicted bool) {
 		b.headEvicted--
 	}
 	series.headEvicted = evicted
+	b.trackEvicted(entry, b.refs[entry.id].group, evicted)
+}
+
+// trackEvicted adds the series in the group to the evicted ones, or takes it off them.
+func (b *seriesByName) trackEvicted(entry *seriesEntry, groupID uint32, evicted bool) {
+	count := func(counts []uint32, index uint32) []uint32 {
+		for int(index) >= len(counts) {
+			counts = append(counts, 0)
+		}
+		if evicted {
+			counts[index]++
+		} else if counts[index] > 0 {
+			counts[index]--
+		}
+		return counts
+	}
+	if evicted {
+		if b.evictedIDs == nil {
+			b.evictedIDs = map[uint32]struct{}{}
+		}
+		b.evictedIDs[entry.id] = struct{}{}
+	} else {
+		delete(b.evictedIDs, entry.id)
+	}
+	b.groupEvicted = count(b.groupEvicted, groupID)
+	entry.labels.RangeNameIDs(func(name uint32) bool {
+		if name != metricNameID {
+			b.evictedLabels = count(b.evictedLabels, name)
+		}
+		return true
+	})
 }
 
 // insert adds a series under key unless one with the same labels exists.
@@ -742,6 +781,7 @@ func (b *seriesByName) retainGroups(only []uint32, keep func(entry *seriesEntry)
 			}
 			if entry.series.headEvicted {
 				b.headEvicted--
+				b.trackEvicted(entry, uint32(groupID), false)
 			}
 			b.forgetLabels(entry.labels)
 			b.refs[entry.id].index = -1
@@ -876,6 +916,16 @@ func (b *seriesByName) installPostings(built *seriesByName, snapshot postingsSna
 	}
 	b.postings, b.sharedPostings, b.refs, b.labelSeries = built.postings, built.sharedPostings, built.refs, built.labelSeries
 	b.stale = 0
+	if len(b.evictedIDs) > 0 {
+		// By the series' new ids.
+		evicted := make(map[uint32]struct{}, len(b.evictedIDs))
+		b.forEach(func(entry *seriesEntry) {
+			if entry.series.headEvicted {
+				evicted[entry.id] = struct{}{}
+			}
+		})
+		b.evictedIDs = evicted
+	}
 	b.idEpoch++
 	// What headLabels derived from the refs is by their position.
 	b.removals++

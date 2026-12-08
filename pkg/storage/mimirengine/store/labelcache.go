@@ -38,33 +38,70 @@ type labelValueSet struct {
 	sorted []string
 }
 
-// refresh brings the cache up to date with the shard's series, and reports whether none is
-// evicted. Callers hold the shard's lock, so its series don't change meanwhile.
-func (h *headLabels) refresh(b *seriesByName, epoch uint64) bool {
+// refresh brings the cache up to date with the shard's series. Callers hold the shard's lock, so its series don't
+// change meanwhile.
+func (h *headLabels) refresh(b *seriesByName, epoch uint64) {
 	if h.removals != b.removals || h.epoch != epoch {
 		h.removals, h.epoch, h.values = b.removals, epoch, nil
 	}
-	return b.headEvicted == 0
 }
 
-// headLabelNames returns the label names of the shard's series, unsorted, when it can without
-// visiting them.
-func (b *seriesByName) headLabelNames(epoch uint64) ([]string, bool) {
+// entryFilter says which series a lookup sees: a lookup's window, by pointer, which converts without allocating.
+type entryFilter interface {
+	includes(entry *seriesEntry) bool
+}
+
+// headLabelNames adds the label names of the shard's series that sees says the lookup sees to names, without
+// visiting them: the series in the head by their counts, and only the series that left the head but not the index by
+// sees.
+func (b *seriesByName) headLabelNames(epoch uint64, sees entryFilter, names map[string]struct{}) {
 	b.headLabels.mu.Lock()
 	defer b.headLabels.mu.Unlock()
-	if !b.headLabels.refresh(b, epoch) {
-		return nil, false
-	}
-	var names []string
-	if b.len > 0 {
-		names = append(names, metricNameLabel)
+	b.headLabels.refresh(b, epoch)
+	// The names only evicted series have, which they only add if the lookup sees one of them.
+	var onlyEvicted map[uint32]struct{}
+	if b.len > b.headEvicted {
+		names[metricNameLabel] = struct{}{}
+	} else if b.len > 0 {
+		onlyEvicted = map[uint32]struct{}{metricNameID: {}}
 	}
 	for id, count := range b.labelSeries {
-		if count > 0 {
-			names = append(names, labels.Name(uint32(id)))
+		if count == 0 {
+			continue
 		}
+		if id >= len(b.evictedLabels) || count > b.evictedLabels[id] {
+			names[labels.Name(uint32(id))] = struct{}{}
+			continue
+		}
+		if onlyEvicted == nil {
+			onlyEvicted = map[uint32]struct{}{}
+		}
+		onlyEvicted[uint32(id)] = struct{}{}
 	}
-	return names, true
+	if len(onlyEvicted) > 0 {
+		b.evictedNames(names, onlyEvicted, sees)
+	}
+}
+
+// evictedNames adds the names of onlyEvicted that a series that left the head has, and the lookup sees, to names. Its
+// own function: what its closure captures escapes, which the lookups without such names don't pay for.
+func (b *seriesByName) evictedNames(names map[string]struct{}, onlyEvicted map[uint32]struct{}, sees entryFilter) {
+	for id := range b.evictedIDs {
+		if len(onlyEvicted) == 0 {
+			break
+		}
+		entry := b.entryOf(id)
+		if entry == nil || !sees.includes(entry) {
+			continue
+		}
+		entry.labels.RangeNameIDs(func(name uint32) bool {
+			if _, ok := onlyEvicted[name]; ok {
+				names[labels.Name(name)] = struct{}{}
+				delete(onlyEvicted, name)
+			}
+			return true
+		})
+	}
 }
 
 // valueSet brings the values of the label in the cache up to date with the shard's series, and
@@ -105,15 +142,17 @@ func valueSetIn(sets *map[uint32]*labelValueSet, b *seriesByName, id uint32) *la
 	return vs
 }
 
-// headLabelValues returns the values of the label of the shard's series, as a set that callers
-// must not change, when it can without visiting every series each time.
+// headLabelValues returns the values of the label of the shard's series, as a set that callers must not change, when
+// it can without visiting every series each time: while no series that left the head but not the index has the label,
+// whose values the lookup may not see, and which the postings then answer for by a series of each value.
 func (b *seriesByName) headLabelValues(id uint32, epoch uint64) (map[string]struct{}, bool) {
+	if int(id) < len(b.evictedLabels) && b.evictedLabels[id] > 0 {
+		return nil, false
+	}
 	h := &b.headLabels
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !h.refresh(b, epoch) {
-		return nil, false
-	}
+	h.refresh(b, epoch)
 	vs := h.valueSet(b, id)
 	if vs == nil {
 		return nil, false

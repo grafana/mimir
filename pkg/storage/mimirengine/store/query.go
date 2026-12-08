@@ -843,9 +843,20 @@ func coldValuesByIndex(block *coldBlock, table *coldTenantIndex, index *coldValu
 	return true
 }
 
+// seesInHead reports whether the window sees the series by the head alone, which takes no lookup in its blocks.
+func (w labelWindow) seesInHead(entry *seriesEntry) bool {
+	return w.head && !entry.series.headEvicted
+}
+
+// cheaplySees reports whether the window decides on the series without looking it up in more than one block: a lookup
+// checks a series' labels first otherwise, which costs more than one lookup.
+func (w labelWindow) cheaplySees(entry *seriesEntry) bool {
+	return len(w.blocks) <= 1 || w.seesInHead(entry)
+}
+
 func (w labelWindow) includes(entry *seriesEntry) bool {
 	series := &entry.series
-	return (w.head && !series.headEvicted) ||
+	return w.seesInHead(entry) ||
 		(len(w.blocks) > 0 && inBlocks(w.blocks, entry.hash)) ||
 		// Evicted series are in their own compacted block.
 		(series.headEvicted && series.hasDataIn(w.rangeStart, w.rEnd))
@@ -1000,17 +1011,28 @@ func (s *Store) LabelNames(start, end int64, matchers []LabelMatcher) ([]string,
 		names := map[string]struct{}{}
 		perShard[shard] = names
 		for read.again() {
-			if cached, ok := s.headLabelNames(t, compiled, window); ok {
-				for _, name := range cached {
-					names[name] = struct{}{}
-				}
-			} else if len(compiled) == 0 {
+			switch {
+			case s.headLabelNames(t, compiled, window, names):
+				// The cache had them.
+			case len(compiled) == 0:
 				// Every series, so each is only checked for the names not seen yet: a series' names are
 				// the same few as the previous series'.
 				var seen []bool
 				t.series.forEachWhile(func(entry *seriesEntry) bool {
 					if !read.pause() {
 						return false
+					}
+					if !window.cheaplySees(entry) {
+						// The names first: a series with none new adds nothing whether the window sees it or not, and
+						// the window looks the series up in each of its blocks.
+						unseen := false
+						entry.labels.RangeNameIDs(func(id uint32) bool {
+							unseen = int(id) >= len(seen) || !seen[id]
+							return !unseen
+						})
+						if !unseen {
+							return true
+						}
 					}
 					if !window.includes(entry) {
 						return true
@@ -1028,12 +1050,23 @@ func (s *Store) LabelNames(start, end int64, matchers []LabelMatcher) ([]string,
 						names[labels.Name(uint32(id))] = struct{}{}
 					}
 				}
-			} else {
+			default:
 				t.series.matchingPaused(compiled, read, func(entry *seriesEntry) bool {
 					if !read.pause() {
 						return false
 					}
-					if window.includes(entry) {
+					cheap := window.cheaplySees(entry)
+					included := cheap && window.includes(entry)
+					if !cheap {
+						unseen := false
+						it := entry.labels.Iter()
+						for name, _, ok := it.Next(); ok && !unseen; name, _, ok = it.Next() {
+							_, known := names[name]
+							unseen = !known
+						}
+						included = unseen && window.includes(entry)
+					}
+					if included {
 						it := entry.labels.Iter()
 						for name, _, ok := it.Next(); ok; name, _, ok = it.Next() {
 							names[name] = struct{}{}
@@ -1168,12 +1201,19 @@ func (s *Store) LabelValuesLimited(name string, start, end int64, matchers []Lab
 }
 
 // headLabelNames returns the names of a shard's series without visiting them, when no matcher
-// narrows them and the window sees all of them.
-func (s *Store) headLabelNames(t *tenant, matchers []compiledMatcher, window labelWindow) ([]string, bool) {
+// narrows them and the window sees all of the head's.
+func (s *Store) headLabelNames(t *tenant, matchers []compiledMatcher, window labelWindow, names map[string]struct{}) bool {
 	if len(matchers) > 0 || !window.head {
-		return nil, false
+		return false
 	}
-	return t.series.headLabelNames(s.evictEpoch.Load())
+	if t.series.headEvicted == 0 {
+		t.series.headLabelNames(s.evictEpoch.Load(), nil, names)
+		return true
+	}
+	// Only a shard with series that left the head copies the window to the heap for them.
+	sees := window
+	t.series.headLabelNames(s.evictEpoch.Load(), &sees, names)
+	return true
 }
 
 // headLabelValues is headLabelNames for a label's values.
@@ -1182,7 +1222,9 @@ func (s *Store) headLabelValues(t *tenant, name string, id uint32, known bool, m
 		return nil, false
 	}
 	if name == metricNameLabel {
-		if _, ok := t.series.headLabelNames(s.evictEpoch.Load()); !ok {
+		// A name group of only series that left the head has its name if the window sees one of them, which the
+		// lookup by groups finds as cheaply.
+		if t.series.headEvicted > 0 {
 			return nil, false
 		}
 		names := map[string]struct{}{}
