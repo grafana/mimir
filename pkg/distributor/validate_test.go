@@ -8,11 +8,13 @@ package distributor
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +37,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
+	"golang.org/x/crypto/blake2b"
 	grpcstatus "google.golang.org/grpc/status"
 	golangproto "google.golang.org/protobuf/proto"
 
@@ -43,6 +46,7 @@ import (
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/globalerror"
+	"github.com/grafana/mimir/pkg/util/rw2util"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
 
@@ -1550,15 +1554,25 @@ func TestValidUTF8Message(t *testing.T) {
 	}
 }
 
-func TestHashLabelValueInto(t *testing.T) {
+func TestLabelValueTooLongSummaries_ReplaceTooLongValue(t *testing.T) {
 	t.Parallel()
 
-	input := strings.Repeat("x", 100)
-	result := hashLabelValueInto(input, input)
-	require.Equal(t, "(hash:58f49f86224fc9467549c0954fb0b9dc706e6728023bb7bd88b7958cf2115ac8)", result)
-	require.Len(t, result, validation.LabelValueHashLen)
-	// Check that input's underlying array was kept.
-	require.Equal(t, unsafe.StringData(input), unsafe.StringData(result))
+	const wantHash = "(hash:58f49f86224fc9467549c0954fb0b9dc706e6728023bb7bd88b7958cf2115ac8)"
+	for _, s := range []*labelValueTooLongSummaries{nil, {}} {
+		input := strings.Repeat("x", 100)
+
+		dropped := s.replaceTooLongValue(input, 0)
+		require.Equal(t, wantHash, dropped)
+		require.Len(t, dropped, validation.LabelValueHashLen)
+
+		truncated := s.replaceTooLongValue(input, 9)
+		require.Equal(t, "xxxxxxxxx"+wantHash, truncated)
+
+		// The input must be left untouched, and the results must not reference its bytes.
+		require.Equal(t, strings.Repeat("x", 100), input)
+		require.NotSame(t, unsafe.StringData(input), unsafe.StringData(dropped))
+		require.NotSame(t, unsafe.StringData(input), unsafe.StringData(truncated))
+	}
 }
 
 type logRecorder struct {
@@ -1705,5 +1719,112 @@ func TestValidateSample_EnforceOOOWindowOnDistributor(t *testing.T) {
 			require.Error(t, herr)
 			require.Contains(t, herr.Error(), string(tc.wantErrID))
 		})
+	}
+}
+
+func TestValidateLabels_RW2SharedOverLengthLabelValues(t *testing.T) {
+	t.Parallel()
+
+	const maxLabelValueLength = 80 // Must be >= validation.LabelValueHashLen (71).
+	shared := strings.Repeat("s", 120)
+	unshared := strings.Repeat("u", 100)
+
+	// In a Remote Write 2.0 request, all series that reference the same symbol
+	// get label values that point to the same bytes of the request buffer.
+	syms := rw2util.NewSymbolTableBuilder(nil)
+	series := [][]string{
+		{model.MetricNameLabel, "metric_a", "value", shared},
+		{model.MetricNameLabel, "metric_b", "value", shared},
+		{model.MetricNameLabel, "metric_c", "other", shared, "value", unshared},
+		{model.MetricNameLabel, "metric_d", "other", shared, "value", shared},
+		{model.MetricNameLabel, "metric_e", "value", shared},
+	}
+	rw2Req := &mimirpb.WriteRequest{}
+	for _, ls := range series {
+		refs := make([]uint32, 0, len(ls))
+		for _, s := range ls {
+			refs = append(refs, syms.GetSymbol(s))
+		}
+		rw2Req.TimeseriesRW2 = append(rw2Req.TimeseriesRW2, mimirpb.TimeSeriesRW2{
+			LabelsRefs: refs,
+			Samples:    []mimirpb.Sample{{Value: 1, TimestampMs: 1}},
+		})
+	}
+	rw2Req.SymbolsRW2 = syms.GetSymbols()
+	data, err := rw2Req.Marshal()
+	require.NoError(t, err)
+
+	hashOf := func(v string) string {
+		h := blake2b.Sum256([]byte(v))
+		return "(hash:" + hex.EncodeToString(h[:]) + ")"
+	}
+
+	for _, tc := range []struct {
+		name     string
+		strategy validation.LabelValueLengthOverLimitStrategy
+		want     func(string) string
+	}{
+		{
+			name:     "truncate",
+			strategy: validation.LabelValueLengthOverLimitStrategyTruncate,
+			want: func(v string) string {
+				return v[:maxLabelValueLength-validation.LabelValueHashLen] + hashOf(v)
+			},
+		},
+		{
+			name:     "drop",
+			strategy: validation.LabelValueLengthOverLimitStrategyDrop,
+			want:     hashOf,
+		},
+	} {
+		for _, withSummaries := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/with summaries=%t", tc.name, withSummaries), func(t *testing.T) {
+				t.Parallel()
+
+				// Unmarshaling makes label values point into the buffer, so each subtest needs its own copy.
+				req := &mimirpb.PreallocWriteRequest{UnmarshalFromRW2: true}
+				require.NoError(t, req.Unmarshal(slices.Clone(data)))
+				t.Cleanup(func() { mimirpb.ReuseSlice(req.Timeseries) })
+				require.Len(t, req.Timeseries, len(series))
+
+				// Precondition: the shared value is the same symbol, so all series point to the same bytes.
+				sharedValue := req.Timeseries[0].Labels[1].Value
+				require.Equal(t, shared, sharedValue)
+				require.Same(t, unsafe.StringData(sharedValue), unsafe.StringData(req.Timeseries[1].Labels[1].Value))
+
+				cfg := labelValidationConfig{
+					maxLabelNameLength:                100,
+					maxLabelNamesPerSeries:            10,
+					maxLabelValueLength:               maxLabelValueLength,
+					nameValidationScheme:              model.LegacyValidation,
+					labelValueLengthOverLimitStrategy: tc.strategy,
+				}
+				var summaries *labelValueTooLongSummaries
+				if withSummaries {
+					summaries = &labelValueTooLongSummaries{}
+				}
+				for i := range req.Timeseries {
+					var res validationResult
+					require.True(t, validateLabels(&res, cfg, req.Timeseries[i].Labels, false, false, summaries, 1))
+					require.NoError(t, res.Error())
+				}
+
+				for i, ls := range series {
+					want := make([]mimirpb.LabelAdapter, 0, len(ls)/2)
+					for j := 0; j < len(ls); j += 2 {
+						v := ls[j+1]
+						if len(v) > maxLabelValueLength {
+							v = tc.want(v)
+						}
+						want = append(want, mimirpb.LabelAdapter{Name: ls[j], Value: v})
+					}
+					require.Equal(t, want, req.Timeseries[i].Labels, "series %d", i)
+				}
+
+				// The request buffer must not be modified, because other references to the
+				// same symbol (for example, in series that are not validated) would change too.
+				require.Equal(t, shared, sharedValue)
+			})
+		}
 	}
 }

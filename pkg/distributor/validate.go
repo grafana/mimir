@@ -173,6 +173,53 @@ func (e blockedLabelValueBytesError) Error() string {
 type labelValueTooLongSummaries struct {
 	globalCount int
 	summaries   []labelValueTooLongSummary
+
+	// replacements maps each over-length label value seen in the request to the value
+	// that replaces it, so that series sharing a value hash it and allocate its replacement once.
+	// Keys reference the request buffer: they must not be read after the request has been validated.
+	replacements map[labelValueReplacementKey]string
+}
+
+// labelValueReplacementKey identifies an over-length label value by the bytes it references,
+// rather than by its content, because series that share a Remote Write 2.0 symbol reference the same bytes.
+type labelValueReplacementKey struct {
+	data      *byte
+	len       int
+	prefixLen int
+}
+
+// replaceTooLongValue returns the value that replaces unsafeValue, which exceeds the
+// label value length limit, when truncating to prefixLen bytes and appending the hash
+// of the whole value.
+//
+// It doesn't modify unsafeValue: in a Remote Write 2.0 request, all series that reference
+// the same symbol share its bytes, so rewriting them in place would change the input
+// seen by the next series referencing that symbol. The returned string doesn't reference
+// the request buffer, so it can safely outlive the request.
+func (s *labelValueTooLongSummaries) replaceTooLongValue(unsafeValue mimirpb.UnsafeMutableString, prefixLen int) string {
+	key := labelValueReplacementKey{data: unsafe.StringData(unsafeValue), len: len(unsafeValue), prefixLen: prefixLen}
+	if s != nil {
+		if r, ok := s.replacements[key]; ok {
+			return r
+		}
+	}
+
+	h := blake2b.Sum256(unsafeMutableStringToBytes(unsafeValue))
+	buf := make([]byte, 0, prefixLen+validation.LabelValueHashLen)
+	buf = append(buf, unsafeValue[:prefixLen]...)
+	buf = append(buf, "(hash:"...)
+	buf = hex.AppendEncode(buf, h[:])
+	buf = append(buf, ')')
+	// buf is never modified after this point, so it's safe to reference it from a string.
+	r := unsafe.String(unsafe.SliceData(buf), len(buf))
+
+	if s != nil {
+		if s.replacements == nil {
+			s.replacements = map[labelValueReplacementKey]string{}
+		}
+		s.replacements[key] = r
+	}
+	return r
 }
 
 func (s *labelValueTooLongSummaries) measure(unsafeMetric, unsafeLabel, unsafeValue mimirpb.UnsafeMutableString) {
@@ -621,7 +668,8 @@ func removeNonASCIIChars(in string) (out string) {
 // and returns true if the labels are valid. All totalSamplesAndHistograms samples
 // and histograms of a rejected series are counted for the reason of the first
 // label failure found.
-// It may mutate ls and the underlying UnsafeMutableLabel/Strings.
+// It may replace label values in ls, but it never modifies the bytes they reference,
+// because in Remote Write 2.0 requests those bytes can be shared by many series.
 func validateLabels(res *validationResult, cfg labelValidationConfig, ls []mimirpb.UnsafeMutableLabel, skipLabelValidation, skipLabelCountValidation bool, valueTooLongSummaries *labelValueTooLongSummaries, totalSamplesAndHistograms int) bool {
 	unsafeMetricName, err := extract.UnsafeMetricNameFromLabelAdapters(ls)
 	if err != nil {
@@ -700,11 +748,10 @@ func validateLabels(res *validationResult, cfg labelValidationConfig, ls []mimir
 				return false
 			case validation.LabelValueLengthOverLimitStrategyTruncate:
 				valueTooLongSummaries.measure(unsafeMetricName, l.Name, l.Value)
-				_ = hashLabelValueInto(l.Value[maxLabelValueLength-validation.LabelValueHashLen:], l.Value)
-				ls[i].Value = ls[i].Value[:maxLabelValueLength]
+				ls[i].Value = valueTooLongSummaries.replaceTooLongValue(l.Value, maxLabelValueLength-validation.LabelValueHashLen)
 			case validation.LabelValueLengthOverLimitStrategyDrop:
 				valueTooLongSummaries.measure(unsafeMetricName, l.Name, l.Value)
-				ls[i].Value = hashLabelValueInto(l.Value[:validation.LabelValueHashLen], l.Value)
+				ls[i].Value = valueTooLongSummaries.replaceTooLongValue(l.Value, 0)
 			default:
 				panic(fmt.Errorf("unexpected value: %v", labelValueLengthOverLimitStrategy))
 			}
@@ -722,16 +769,6 @@ func validateLabels(res *validationResult, cfg labelValidationConfig, ls []mimir
 	}
 
 	return true
-}
-
-func hashLabelValueInto(dst, src mimirpb.UnsafeMutableString) mimirpb.UnsafeMutableString {
-	h := blake2b.Sum256(unsafeMutableStringToBytes(src))
-
-	buf := unsafeMutableStringToBytes(dst)
-	buf = buf[copy(buf, "(hash:"):]
-	buf = buf[hex.Encode(buf, h[:]):]
-	buf[0] = ')'
-	return dst[:validation.LabelValueHashLen]
 }
 
 func unsafeMutableStringToBytes(s mimirpb.UnsafeMutableString) []byte {
