@@ -136,6 +136,8 @@ func TestHistogramAppenderRecodesAndCutsLikePrometheus(t *testing.T) {
 
 	samples, err := appender.Samples()
 	require.NoError(t, err)
+	requireRangesSamples(t, appender, samples)
+	requireRangesSamples(t, floatChunk, mustSamples(t, floatChunk))
 	rebuilt, err := NewHistogramAppenderFromSamples(samples)
 	require.NoError(t, err)
 	require.Equal(t, appender.Encoded(), rebuilt.Encoded())
@@ -201,4 +203,32 @@ func EqualHistogramValues(a, b *mimirpb.Histogram) bool {
 		return mimirpb.FromFloatHistogramProtoToFloatHistogram(a).Equals(mimirpb.FromFloatHistogramProtoToFloatHistogram(b))
 	}
 	return mimirpb.FromHistogramProtoToHistogram(a).Equals(mimirpb.FromHistogramProtoToHistogram(b))
+}
+
+func mustSamples(t *testing.T, appender *HistogramAppender) []mimirpb.Histogram {
+	samples, err := appender.Samples()
+	require.NoError(t, err)
+	return samples
+}
+
+// requireRangesSamples checks that RangeSamples gives the samples Samples does, each before the next reuses it.
+func requireRangesSamples(t *testing.T, appender *HistogramAppender, want []mimirpb.Histogram) {
+	var got []mimirpb.Histogram
+	require.NoError(t, appender.RangeSamples(func(count int, sample *mimirpb.Histogram) error {
+		require.Equal(t, len(want), count)
+		encoded, err := sample.Marshal()
+		require.NoError(t, err)
+		var copied mimirpb.Histogram
+		require.NoError(t, copied.Unmarshal(encoded))
+		got = append(got, copied)
+		return nil
+	}))
+	require.Len(t, got, len(want))
+	for index := range want {
+		wantEncoded, err := want[index].Marshal()
+		require.NoError(t, err)
+		gotEncoded, err := got[index].Marshal()
+		require.NoError(t, err)
+		require.Equal(t, wantEncoded, gotEncoded, "sample %d", index)
+	}
 }

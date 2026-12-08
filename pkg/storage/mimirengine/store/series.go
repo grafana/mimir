@@ -10,7 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/mimirengine/chunks"
 )
 
@@ -429,15 +428,6 @@ func (s *Series) headOverlaps(start, end int64) bool {
 		return true
 	}
 	return false
-}
-
-// histogramSamples returns the open histogram chunk's samples, the first carrying the chunk
-// header as its hint, for rebuilding it.
-func (s *Series) histogramSamples() ([]mimirpb.Histogram, error) {
-	if s.histogram() == nil {
-		return nil, nil
-	}
-	return s.histogram().Samples()
 }
 
 // setChunks replaces the series' chunk list with metas; every assignment goes through it, so the

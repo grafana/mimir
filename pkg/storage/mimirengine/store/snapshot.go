@@ -94,6 +94,9 @@ type snapshotWriter struct {
 	// Reused for each series, which a snapshot would otherwise allocate for.
 	metas    []ChunkMeta
 	appender []byte
+	// A series' open histogram samples, as they are written: how many so far, and the last one marshaled.
+	histograms int
+	marshaled  []byte
 }
 
 // snapshotWriters are the writers of the snapshots written last: a round of snapshots of many small tenants allocated
@@ -554,22 +557,35 @@ func writeSeries(w *snapshotWriter, entry *seriesEntry) error {
 	} else if err := w.u8(0); err != nil {
 		return err
 	}
-	histogramHead, err := series.histogramSamples()
-	if err != nil {
-		return err
-	}
-	if err := w.length(len(histogramHead)); err != nil {
-		return err
-	}
-	for index := range histogramHead {
-		encoded, err := histogramHead[index].Marshal()
-		if err != nil {
+	if head := series.histogram(); head == nil {
+		if err := w.length(0); err != nil {
 			return err
 		}
-		if err := w.bytes(encoded); err != nil {
+	} else if err := head.RangeSamples(func(count int, sample *mimirpb.Histogram) error {
+		// Each sample is decoded into the last one's memory and marshaled into the same buffer: decoding them all
+		// first was most of what writing a snapshot allocated.
+		if w.histograms == 0 {
+			if err := w.length(count); err != nil {
+				return err
+			}
+		}
+		w.histograms++
+		size := sample.Size()
+		w.marshaled = slices.Grow(w.marshaled[:0], size)[:size]
+		if _, err := sample.MarshalToSizedBuffer(w.marshaled); err != nil {
+			return err
+		}
+		return w.bytes(w.marshaled)
+	}); err != nil {
+		return err
+	}
+	if series.histogram() != nil && w.histograms == 0 {
+		// A chunk without samples is still written as one.
+		if err := w.length(0); err != nil {
 			return err
 		}
 	}
+	w.histograms = 0
 	if err := w.i64(series.histogramNextAtValue()); err != nil {
 		return err
 	}

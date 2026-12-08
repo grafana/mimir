@@ -14,6 +14,7 @@ import (
 
 	promlabels "github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/tsdbutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -277,4 +278,27 @@ func BenchmarkEngineCheckpoint(b *testing.B) {
 		return err
 	}))
 	b.ReportMetric(float64(size), "snapshot-bytes")
+}
+
+// BenchmarkEngineCheckpointHistograms is a checkpoint of series with an open native histogram chunk each, whose samples
+// a snapshot writes.
+func BenchmarkEngineCheckpointHistograms(b *testing.B) {
+	const series = 20_000
+	e, err := OpenEngine(b.TempDir(), "user", EngineOptions{Shards: 8, TimelyCompaction: true, Checkpoints: true})
+	require.NoError(b, err)
+	b.Cleanup(func() { _ = e.Close() })
+	for round := range 60 {
+		app := e.Appender(context.Background())
+		for n := range series {
+			h := tsdbutil.GenerateTestHistogram(int64(round + n%7))
+			_, err := app.Append(0, realisticLabels(n), 0, int64(round)*15_000, 0, h, nil, storage.AppendV2Options{})
+			require.NoError(b, err)
+		}
+		require.NoError(b, app.Commit())
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		require.NoError(b, e.Checkpoint(context.Background(), []byte("offsets"), 0))
+	}
 }

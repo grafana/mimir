@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 
 	"github.com/grafana/mimir/pkg/mimirpb"
@@ -244,6 +245,20 @@ func (a *HistogramAppender) append(prev chunkenc.Appender, h *mimirpb.Histogram,
 	return nil, recoded, nil
 }
 
+// RangeSamples calls fn with each sample Samples returns, and how many there are: the sample is only valid until fn
+// returns, as the next one reuses its memory. Writing a snapshot decoded every open chunk's samples to marshal them.
+func (a *HistogramAppender) RangeSamples(fn func(count int, sample *mimirpb.Histogram) error) error {
+	encoded := a.Encoded()
+	first := true
+	return rangeHistograms(encoded.Encoding, encoded.Data, true, func(count int, sample *mimirpb.Histogram) error {
+		if first {
+			sample.ResetHint = HintOf(a.Header())
+			first = false
+		}
+		return fn(count, sample)
+	})
+}
+
 // Samples returns the open chunk's samples for NewHistogramAppenderFromSamples: the first one
 // carries the chunk header as its reset hint.
 func (a *HistogramAppender) Samples() ([]mimirpb.Histogram, error) {
@@ -263,6 +278,20 @@ func (a *HistogramAppender) Samples() ([]mimirpb.Histogram, error) {
 // gauge, other chunks leave the first sample's hint unknown and mark the others as not a counter
 // reset.
 func DecodeHistograms(encoding int32, data []byte) ([]mimirpb.Histogram, error) {
+	var result []mimirpb.Histogram
+	err := rangeHistograms(encoding, data, false, func(count int, sample *mimirpb.Histogram) error {
+		if result == nil {
+			result = make([]mimirpb.Histogram, 0, count)
+		}
+		result = append(result, *sample)
+		return nil
+	})
+	return result, err
+}
+
+// rangeHistograms calls fn with the chunk's samples, as DecodeHistograms decodes them, and how many there are. With
+// reuse, a sample's spans and buckets are those of the one before, overwritten: it is only valid until fn returns.
+func rangeHistograms(encoding int32, data []byte, reuse bool, fn func(count int, sample *mimirpb.Histogram) error) error {
 	var chunkEncoding chunkenc.Encoding
 	switch encoding {
 	case EncodingHistogram:
@@ -270,35 +299,54 @@ func DecodeHistograms(encoding int32, data []byte) ([]mimirpb.Histogram, error) 
 	case EncodingFloatHistogram:
 		chunkEncoding = chunkenc.EncFloatHistogram
 	default:
-		return nil, fmt.Errorf("not a histogram chunk encoding: %d", encoding)
+		return fmt.Errorf("not a histogram chunk encoding: %d", encoding)
 	}
 	if len(data) < 3 {
-		return nil, errors.New("histogram chunk too short")
+		return errors.New("histogram chunk too short")
 	}
 	chunk, err := chunkenc.FromData(chunkEncoding, data)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	result := make([]mimirpb.Histogram, 0, chunk.NumSamples())
+	count := chunk.NumSamples()
+	var (
+		reused      *histogram.Histogram
+		reusedFloat *histogram.FloatHistogram
+		sample      mimirpb.Histogram
+		decoded     int
+	)
 	iterator := chunk.Iterator(nil)
 	for {
 		switch iterator.Next() {
 		case chunkenc.ValHistogram:
-			t, h := iterator.AtHistogram(nil)
-			result = append(result, mimirpb.FromHistogramToHistogramProto(t, h))
+			t, h := iterator.AtHistogram(reused)
+			if reuse {
+				reused = h
+			}
+			sample = mimirpb.FromHistogramToHistogramProto(t, h)
 		case chunkenc.ValFloatHistogram:
-			t, h := iterator.AtFloatHistogram(nil)
-			result = append(result, mimirpb.FromFloatHistogramToHistogramProto(t, h))
+			t, h := iterator.AtFloatHistogram(reusedFloat)
+			if reuse {
+				reusedFloat = h
+			}
+			sample = mimirpb.FromFloatHistogramToHistogramProto(t, h)
 		case chunkenc.ValNone:
 			if err := iterator.Err(); err != nil {
-				return nil, fmt.Errorf("decode histogram chunk: %w", err)
+				return fmt.Errorf("decode histogram chunk: %w", err)
 			}
-			if len(result) != chunk.NumSamples() {
-				return nil, errors.New("histogram chunk truncated")
+			if decoded != count {
+				return errors.New("histogram chunk truncated")
 			}
-			return result, nil
+			return nil
 		default:
-			return nil, errors.New("unexpected sample type in histogram chunk")
+			return errors.New("unexpected sample type in histogram chunk")
+		}
+		decoded++
+		if decoded > count {
+			return errors.New("histogram chunk has more samples than it says")
+		}
+		if err := fn(count, &sample); err != nil {
+			return err
 		}
 	}
 }
