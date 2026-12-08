@@ -10,7 +10,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/go-kit/log"
@@ -153,4 +156,183 @@ func TestBackfillBlock(t *testing.T) {
 
 	assert.Equal(t, http.MethodGet, reqs[4].method)
 	assert.Equal(t, blockPath+"/check", reqs[4].path)
+}
+
+func writeTestBlockDir(t *testing.T, parent string, id ulid.ULID) string {
+	t.Helper()
+
+	dir := filepath.Join(parent, id.String())
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "chunks"), 0o755))
+	meta := block.Meta{BlockMeta: tsdb.BlockMeta{ULID: id, Version: 1, MinTime: 100, MaxTime: 200}}
+	require.NoError(t, meta.WriteToDir(log.NewNopLogger(), dir))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "index"), []byte("index-content"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "chunks", "000001"), []byte("chunk-content"), 0o644))
+	return dir
+}
+
+type recordedRequest struct {
+	method   string
+	path     string
+	rawQuery string
+}
+
+type recordingServer struct {
+	*httptest.Server
+
+	mtx  sync.Mutex
+	reqs []recordedRequest
+}
+
+func (s *recordingServer) requests() []recordedRequest {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	return append([]recordedRequest(nil), s.reqs...)
+}
+
+// newRecordingServer records every request. The Start response carries the ack header with the
+// given value unless it is empty. Start requests for blocks in conflicts get a 409.
+func newRecordingServer(t *testing.T, ack string, conflicts ...ulid.ULID) *recordingServer {
+	t.Helper()
+
+	s := &recordingServer{}
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		s.mtx.Lock()
+		s.reqs = append(s.reqs, recordedRequest{method: r.Method, path: r.URL.Path, rawQuery: r.URL.RawQuery})
+		s.mtx.Unlock()
+
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/start"):
+			for _, id := range conflicts {
+				if strings.Contains(r.URL.Path, id.String()) {
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+			}
+			if ack != "" {
+				w.Header().Set("X-Mimir-No-Compact", ack)
+			}
+		case strings.HasSuffix(r.URL.Path, "/check"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"result":"complete"}`)
+		}
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func TestBackfillWithOptions_NoCompact(t *testing.T) {
+	id1 := ulid.MustNew(1000, nil)
+	id2 := ulid.MustNew(2000, nil)
+
+	startPath := func(id ulid.ULID) string { return "/api/v1/upload/block/" + id.String() + "/start" }
+
+	run := func(t *testing.T, srv *recordingServer, blocks []string, dryRun, noCompact bool) error {
+		t.Helper()
+		c, err := New(Config{Address: srv.URL, ID: "test"}, log.NewNopLogger())
+		require.NoError(t, err)
+		return c.BackfillWithOptions(t.Context(), blocks, 0, nil, dryRun, noCompact)
+	}
+
+	t.Run("ack present, two blocks", func(t *testing.T) {
+		parent := t.TempDir()
+		blocks := []string{writeTestBlockDir(t, parent, id1), writeTestBlockDir(t, parent, id2)}
+		srv := newRecordingServer(t, "true")
+
+		require.NoError(t, run(t, srv, blocks, false, true))
+
+		reqs := srv.requests()
+		require.Len(t, reqs, 10)
+		assert.Equal(t, startPath(id1), reqs[0].path)
+		assert.Equal(t, "no-compact=true", reqs[0].rawQuery)
+		assert.Equal(t, startPath(id2), reqs[5].path)
+		assert.Equal(t, "no-compact=true", reqs[5].rawQuery)
+	})
+
+	t.Run("ack present, one block", func(t *testing.T) {
+		blocks := []string{writeTestBlockDir(t, t.TempDir(), id1)}
+		srv := newRecordingServer(t, "true")
+
+		require.NoError(t, run(t, srv, blocks, false, true))
+
+		reqs := srv.requests()
+		require.Len(t, reqs, 5)
+		assert.Equal(t, startPath(id1), reqs[0].path)
+		assert.Equal(t, "no-compact=true", reqs[0].rawQuery)
+	})
+
+	t.Run("empty block list", func(t *testing.T) {
+		srv := newRecordingServer(t, "true")
+
+		require.NoError(t, run(t, srv, nil, false, true))
+
+		assert.Empty(t, srv.requests())
+	})
+
+	t.Run("no ack aborts the whole run", func(t *testing.T) {
+		parent := t.TempDir()
+		blocks := []string{writeTestBlockDir(t, parent, id1), writeTestBlockDir(t, parent, id2)}
+		srv := newRecordingServer(t, "")
+
+		err := run(t, srv, blocks, false, true)
+
+		require.ErrorIs(t, err, ErrNoCompactUnsupported)
+		require.EqualError(t, err, "server does not support --no-compact")
+		assert.Equal(t, []recordedRequest{{method: http.MethodPost, path: startPath(id1), rawQuery: "no-compact=true"}}, srv.requests())
+	})
+
+	t.Run("ack value other than true aborts", func(t *testing.T) {
+		blocks := []string{writeTestBlockDir(t, t.TempDir(), id1)}
+		srv := newRecordingServer(t, "false")
+
+		err := run(t, srv, blocks, false, true)
+
+		require.ErrorIs(t, err, ErrNoCompactUnsupported)
+		assert.Len(t, srv.requests(), 1)
+	})
+
+	t.Run("conflict on first Start, no ack on second", func(t *testing.T) {
+		parent := t.TempDir()
+		blocks := []string{writeTestBlockDir(t, parent, id1), writeTestBlockDir(t, parent, id2)}
+		srv := newRecordingServer(t, "", id1)
+
+		err := run(t, srv, blocks, false, true)
+
+		require.ErrorIs(t, err, ErrNoCompactUnsupported)
+		reqs := srv.requests()
+		require.Len(t, reqs, 2)
+		assert.Equal(t, startPath(id1), reqs[0].path)
+		assert.Equal(t, startPath(id2), reqs[1].path)
+	})
+
+	t.Run("conflict on first Start, ack on second", func(t *testing.T) {
+		parent := t.TempDir()
+		blocks := []string{writeTestBlockDir(t, parent, id1), writeTestBlockDir(t, parent, id2)}
+		srv := newRecordingServer(t, "true", id1)
+
+		require.NoError(t, run(t, srv, blocks, false, true))
+
+		assert.Len(t, srv.requests(), 6)
+	})
+
+	t.Run("dry run sends nothing", func(t *testing.T) {
+		blocks := []string{writeTestBlockDir(t, t.TempDir(), id1)}
+		srv := newRecordingServer(t, "true")
+
+		require.NoError(t, run(t, srv, blocks, true, true))
+
+		assert.Empty(t, srv.requests())
+	})
+
+	t.Run("unhinted run never sends the hint and ignores the ack", func(t *testing.T) {
+		blocks := []string{writeTestBlockDir(t, t.TempDir(), id1)}
+		srv := newRecordingServer(t, "")
+
+		require.NoError(t, run(t, srv, blocks, false, false))
+
+		reqs := srv.requests()
+		require.Len(t, reqs, 5)
+		assert.Equal(t, startPath(id1), reqs[0].path)
+		assert.Empty(t, reqs[0].rawQuery)
+	})
 }

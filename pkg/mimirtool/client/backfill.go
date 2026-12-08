@@ -97,6 +97,10 @@ func (c *MimirClient) BackfillWithOptions(ctx context.Context, blocks []string, 
 		}
 
 		if err := c.backfillBlock(ctx, fsBkt, blockID, logctx, sleepTime, noCompact); err != nil {
+			if errors.Is(err, ErrNoCompactUnsupported) {
+				level.Error(logctx).Log("msg", "aborting backfill", "err", err)
+				return err
+			}
 			if errors.Is(err, ErrConflict) {
 				level.Warn(logctx).Log("msg", "block already exists on the server")
 				alreadyExists++
@@ -127,6 +131,9 @@ func (c *MimirClient) BackfillBlock(ctx context.Context, bkt objstore.BucketRead
 }
 
 var ErrBlockInvalid = errors.New("block is invalid")
+
+// ErrNoCompactUnsupported is returned when the server does not acknowledge the no-compact hint.
+var ErrNoCompactUnsupported = errors.New("server does not support --no-compact")
 
 func (c *MimirClient) doBackfillRequest(ctx context.Context, path, method string, payload io.Reader, contentLength int64) (*http.Response, error) {
 	req, resp, err := c.executeRequest(ctx, path, method, payload, contentLength)
@@ -161,12 +168,13 @@ func (c *MimirClient) backfillBlock(ctx context.Context, bkt objstore.BucketRead
 	}
 
 	const (
-		endpointPrefix    = "/api/v1/upload/block"
-		startBlockUpload  = "start"
-		uploadFile        = "files"
-		finishBlockUpload = "finish"
-		checkBlockUpload  = "check"
-		noCompactQuery    = "no-compact=true"
+		endpointPrefix     = "/api/v1/upload/block"
+		startBlockUpload   = "start"
+		uploadFile         = "files"
+		finishBlockUpload  = "finish"
+		checkBlockUpload   = "check"
+		noCompactQuery     = "no-compact=true"
+		noCompactAckHeader = "X-Mimir-No-Compact"
 	)
 
 	blockIDStr := blockMeta.ULID.String()
@@ -187,7 +195,11 @@ func (c *MimirClient) backfillBlock(ctx context.Context, bkt objstore.BucketRead
 	if err != nil {
 		return errors.Wrap(err, "request to start block upload failed")
 	}
+	acked := noCompact && resp.Header.Get(noCompactAckHeader) == "true"
 	drainAndCloseBody(resp)
+	if noCompact && !acked {
+		return ErrNoCompactUnsupported
+	}
 
 	// Upload each block file
 	for _, tf := range blockMeta.Thanos.Files {
