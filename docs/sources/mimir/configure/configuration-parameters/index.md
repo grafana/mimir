@@ -2316,13 +2316,6 @@ mimir_query_engine:
     # CLI flag: -querier.mimir-query-engine.cardinality-estimation.estimate-update-threshold
     [estimate_update_threshold: <float> | default = 0.1]
 
-    # (experimental) If true, use a cryptographic hash function to generate hash
-    # keys, and don't store the unhashed version of the cache key in each entry.
-    # Only applies if running splitting and caching inside MQE is enabled with
-    # -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results=true.
-    # CLI flag: -querier.mimir-query-engine.cardinality-estimation.use-cryptographic-hash
-    [use_cryptographic_hash: <boolean> | default = false]
-
 ring:
   # The key-value store used to share the hash ring across multiple instances.
   kvstore:
@@ -5973,6 +5966,15 @@ kafka:
   # at Kafka 3.9.
   # CLI flag: -ingest-storage.kafka.api-versions-max-version
   [api_versions_max_version: <int> | default = 4]
+
+  # (experimental) The largest size, in bytes, that one fetched Kafka record
+  # batch may decompress to. A bigger batch stops the client from reading its
+  # partition. The default of 2147483647 (2 GiB minus 1 byte) is the highest
+  # value allowed. 0 uses the Kafka client default of 1073741824 (1 GiB).
+  # Consumers that fetch concurrently use their own limit while
+  # ingest-storage.kafka.fetch-concurrency-max is greater than 0.
+  # CLI flag: -ingest-storage.kafka.max-decompress-batch-bytes
+  [max_decompress_batch_bytes: <int> | default = 2147483647]
 
   # (experimental) Mark an agent as slow when its window-average latency exceeds
   # this multiple of the cluster baseline. Only applies when

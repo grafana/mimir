@@ -243,6 +243,8 @@ The following features are currently experimental:
     - `-ingest-storage.kafka.write-timeout-overhead`
   - Highest Kafka ApiVersions request version
     - `-ingest-storage.kafka.api-versions-max-version`
+  - Largest decompressed size of a fetched Kafka record batch
+    - `-ingest-storage.kafka.max-decompress-batch-bytes`
 - Querier
   - [Query cost estimation HTTP endpoints](../../references/http-api/#query-cost) `/api/v1/query_cost` and `/api/v1/query_range_cost`
     - `-querier.experimental-query-cost-api-enabled`

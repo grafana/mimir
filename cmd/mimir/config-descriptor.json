@@ -3190,17 +3190,6 @@
                   "fieldFlag": "querier.mimir-query-engine.cardinality-estimation.estimate-update-threshold",
                   "fieldType": "float",
                   "fieldCategory": "experimental"
-                },
-                {
-                  "kind": "field",
-                  "name": "use_cryptographic_hash",
-                  "required": false,
-                  "desc": "If true, use a cryptographic hash function to generate hash keys, and don't store the unhashed version of the cache key in each entry. Only applies if running splitting and caching inside MQE is enabled with -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results=true.",
-                  "fieldValue": null,
-                  "fieldDefaultValue": false,
-                  "fieldFlag": "querier.mimir-query-engine.cardinality-estimation.use-cryptographic-hash",
-                  "fieldType": "boolean",
-                  "fieldCategory": "experimental"
                 }
               ],
               "fieldValue": null,
@@ -10175,6 +10164,17 @@
               "fieldValue": null,
               "fieldDefaultValue": 4,
               "fieldFlag": "ingest-storage.kafka.api-versions-max-version",
+              "fieldType": "int",
+              "fieldCategory": "experimental"
+            },
+            {
+              "kind": "field",
+              "name": "max_decompress_batch_bytes",
+              "required": false,
+              "desc": "The largest size, in bytes, that one fetched Kafka record batch may decompress to. A bigger batch stops the client from reading its partition. The default of 2147483647 (2 GiB minus 1 byte) is the highest value allowed. 0 uses the Kafka client default of 1073741824 (1 GiB). Consumers that fetch concurrently use their own limit while ingest-storage.kafka.fetch-concurrency-max is greater than 0.",
+              "fieldValue": null,
+              "fieldDefaultValue": 2147483647,
+              "fieldFlag": "ingest-storage.kafka.max-decompress-batch-bytes",
               "fieldType": "int",
               "fieldCategory": "experimental"
             },
