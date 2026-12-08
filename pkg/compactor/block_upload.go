@@ -301,7 +301,6 @@ func (c *MultitenantCompactor) createBlockUpload(ctx context.Context, meta *bloc
 		}
 	}
 
-	// Markers go before uploading-meta.json so the block can never reach meta.json unmarked.
 	if noCompact {
 		if err := block.MarkForNoCompact(ctx, logger, userBkt, blockID, block.BlockUploadNoCompactReason, blockUploadNoCompactDetails); err != nil {
 			return fmt.Errorf("failed marking block as no-compact: %w", err)
