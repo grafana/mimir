@@ -155,3 +155,72 @@ func TestRequestBlocker_IsBlocked(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestBlocker_IsBlocked_MultipleQueryParams(t *testing.T) {
+	const userID = "user-1"
+
+	limits := multiTenantMockLimits{
+		byTenant: map[string]mockLimits{
+			userID: {
+				blockedRequests: []validation.BlockedRequest{
+					{
+						Path: "/multi",
+						QueryParams: map[string]validation.BlockedRequestQueryParam{
+							"foo": {Value: "bar"},
+							"baz": {Value: "^qux.*", IsRegexp: true},
+						},
+					},
+					{
+						Path: "/multi-invalid-regexp",
+						QueryParams: map[string]validation.BlockedRequestQueryParam{
+							"foo": {Value: "bar"},
+							"baz": {Value: "\bar", IsRegexp: true},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	tests := map[string]struct {
+		url      string
+		expected error
+	}{
+		"all query params match": {
+			url:      "/multi?foo=bar&baz=quxx",
+			expected: newRequestBlockedError(),
+		},
+		"only the literal query param matches": {
+			url:      "/multi?foo=bar&baz=other",
+			expected: nil,
+		},
+		"only the regexp query param matches": {
+			url:      "/multi?foo=other&baz=quxx",
+			expected: nil,
+		},
+		"one of the query params is missing": {
+			url:      "/multi?foo=bar",
+			expected: nil,
+		},
+		"no query param matches": {
+			url:      "/multi?foo=other&baz=other",
+			expected: nil,
+		},
+		"an invalid regexp does not block, even if the other query params match": {
+			url:      "/multi-invalid-regexp?foo=bar&baz=anything",
+			expected: nil,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			blocker := newRequestBlocker(limits, log.NewNopLogger(), prometheus.NewRegistry())
+
+			req, err := http.NewRequest(http.MethodGet, tt.url, nil)
+			require.NoError(t, err)
+			req = req.WithContext(user.InjectOrgID(context.Background(), userID))
+
+			assert.Equal(t, tt.expected, blocker.isBlocked(req))
+		})
+	}
+}
