@@ -172,11 +172,12 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 		assert.ElementsMatch(t, []string{"a", "b"}, gotTraceIDs)
 	})
 
-	t.Run("does not merge floats with histograms", func(t *testing.T) {
-		// The ingester appends the float samples of a timeseries before its
-		// histograms, so merging floats with histograms could reorder the
-		// samples. Each object is described by its sample types and timestamps,
-		// for example "F10 H20" is a float at 10 followed by a histogram at 20.
+	t.Run("merges only without reordering samples", func(t *testing.T) {
+		// The ingester appends the objects of a label set in order, and the float
+		// samples of an object before its histograms, so merging must not change
+		// the order of samples. Each object is described by its created timestamp,
+		// sample types and timestamps, for example "C5 F10 H20" is an object with
+		// created timestamp 5, a float at 10 and a histogram at 20.
 		lbls := []string{model.MetricNameLabel, "series_1"}
 		mkTS := func(desc string) mimirpb.PreallocTimeseries {
 			ts := makeTimeseries(lbls, nil, nil, nil)
@@ -185,6 +186,8 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 				_, err := fmt.Sscanf(s[1:], "%d", &ms)
 				require.NoError(t, err)
 				switch s[0] {
+				case 'C':
+					ts.CreatedTimestamp = ms
 				case 'F':
 					ts.Samples = append(ts.Samples, makeSamples(ms, 1)...)
 				case 'H':
@@ -197,6 +200,9 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 		}
 		describe := func(ts mimirpb.PreallocTimeseries) string {
 			var parts []string
+			if ts.CreatedTimestamp != 0 {
+				parts = append(parts, fmt.Sprintf("C%d", ts.CreatedTimestamp))
+			}
 			for _, s := range ts.Samples {
 				parts = append(parts, fmt.Sprintf("F%d", s.TimestampMs))
 			}
@@ -259,6 +265,29 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 				input:    []string{"E10", "F20 H30"},
 				expected: []string{"F20 H30 E10"},
 			},
+			{
+				// OTLP created-timestamp handling emits one object per distinct
+				// created timestamp for a label set. They must stay separate, so
+				// that each triggers its own zero-sample ingestion downstream.
+				name:     "does not merge objects with different created timestamps",
+				input:    []string{"C5 F10", "C6 F20"},
+				expected: []string{"C5 F10", "C6 F20"},
+			},
+			{
+				name:     "does not merge back across a different created timestamp",
+				input:    []string{"C5 F10", "C6 F20", "C5 F30"},
+				expected: []string{"C5 F10", "C6 F20", "C5 F30"},
+			},
+			{
+				name:     "does not merge back across a histogram with a different created timestamp",
+				input:    []string{"F10", "C5 H20", "F30"},
+				expected: []string{"F10", "C5 H20", "F30"},
+			},
+			{
+				name:     "merges consecutive objects after a created timestamp change",
+				input:    []string{"C5 F10", "C5 F20", "C6 F30", "C6 F40"},
+				expected: []string{"C5 F10 F20", "C6 F30 F40"},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				req := &mimirpb.WriteRequest{}
@@ -295,31 +324,6 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 		require.Len(t, got.Timeseries, 1)
 		assert.Equal(t, int64(42), got.Timeseries[0].CreatedTimestamp)
 		assert.Equal(t, []int64{100, 200}, sampleTimestamps(got.Timeseries[0]))
-	})
-
-	t.Run("does not merge identical label sets with different created timestamps", func(t *testing.T) {
-		// The ingester injects a created-timestamp zero sample per object from
-		// ts.CreatedTimestamp, so the created timestamp is part of the merge
-		// identity. OTLP created-timestamp handling emits one object per distinct
-		// created timestamp for a label set; those objects must stay separate so
-		// each still triggers its own zero-sample ingestion downstream.
-		lbls := []string{model.MetricNameLabel, "series_1"}
-		req := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{
-			makeTimeseriesWithCT(lbls, makeSamples(100, 1), 10),
-			makeTimeseriesWithCT(lbls, makeSamples(200, 2), 20),
-			makeTimeseriesWithCT(lbls, makeSamples(300, 3), 10),
-		}}
-
-		got := runPrePushMerge(t, d, req)
-
-		// CT=10 objects merge together; the CT=20 object stays separate.
-		require.Len(t, got.Timeseries, 2)
-		byCT := map[int64][]int64{}
-		for _, ts := range got.Timeseries {
-			byCT[ts.CreatedTimestamp] = sampleTimestamps(ts)
-		}
-		assert.Equal(t, []int64{100, 300}, byCT[10])
-		assert.Equal(t, []int64{200}, byCT[20])
 	})
 
 	t.Run("folds multiple duplicate label sets into the first occurrence", func(t *testing.T) {
@@ -591,7 +595,7 @@ func TestDistributor_prePushMergeMiddleware_DoesNotPoolOversizedSeenMaps(t *test
 		{name: "past the bound", numSeries: prePushMergeMaxPooledSeenEntries + 1, wantPooled: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			seen := make(map[prePushMergeSeenKey]prePushMergeSeenEntry)
+			seen := make(map[uint64]prePushMergeSeenEntry)
 			newCalls := 0
 
 			original := prePushMergeSeenPool
