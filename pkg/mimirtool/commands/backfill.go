@@ -24,6 +24,7 @@ type BackfillCommand struct {
 	sleepTime         time.Duration
 	verifyBlocks      bool
 	dryRun            bool
+	noCompact         bool
 	failFast          bool
 	deepVerification  bool
 	singleBlockPerDay bool
@@ -118,6 +119,10 @@ func (c *BackfillCommand) Register(app *kingpin.Application, envVars EnvVarNames
 		Default("false").
 		BoolVar(&c.verifyBlocks)
 
+	cmd.Flag("no-compact", "Mark every uploaded block as no-compact so the compactor never compacts it. Requires a compactor that supports it. Experimental.").
+		Default("false").
+		BoolVar(&c.noCompact)
+
 	cmd.Flag("dry-run", "Verify blocks without uploading any of them; implies --verify. Exits 0 if all blocks pass verification, non-zero otherwise. Should be combined with --no-fail-fast for a complete report of existing problems.").
 		Default("false").
 		BoolVar(&c.dryRun)
@@ -190,5 +195,5 @@ func (c *BackfillCommand) backfill(logger log.Logger) error {
 		verifier = verify.NewVerifier(logger, opts...)
 	}
 
-	return cli.BackfillWithOptions(context.Background(), c.blocks, c.sleepTime, verifier, c.dryRun)
+	return cli.BackfillWithOptions(context.Background(), c.blocks, c.sleepTime, verifier, c.dryRun, c.noCompact)
 }

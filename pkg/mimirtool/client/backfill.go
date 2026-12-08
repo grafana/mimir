@@ -34,7 +34,10 @@ import (
 //
 // Passing a nil verifier is equivalent to passing verify.NewVerifier(logger)
 // (no checks registered, every block trivially passes).
-func (c *MimirClient) BackfillWithOptions(ctx context.Context, blocks []string, sleepTime time.Duration, verifier *verify.Verifier, dryRun bool) error {
+//
+// If noCompact is true, each block is uploaded with the no-compact hint so the
+// compactor marks it no-compact.
+func (c *MimirClient) BackfillWithOptions(ctx context.Context, blocks []string, sleepTime time.Duration, verifier *verify.Verifier, dryRun bool, noCompact bool) error {
 	if verifier != nil {
 		report := verifier.Run(ctx, blocks)
 		if report.HasFailures() {
@@ -93,7 +96,7 @@ func (c *MimirClient) BackfillWithOptions(ctx context.Context, blocks []string, 
 			continue
 		}
 
-		if err := c.backfillBlock(ctx, fsBkt, blockID, logctx, sleepTime); err != nil {
+		if err := c.backfillBlock(ctx, fsBkt, blockID, logctx, sleepTime, noCompact); err != nil {
 			if errors.Is(err, ErrConflict) {
 				level.Warn(logctx).Log("msg", "block already exists on the server")
 				alreadyExists++
@@ -120,7 +123,7 @@ func (c *MimirClient) BackfillWithOptions(ctx context.Context, blocks []string, 
 // BackfillBlock uploads a single TSDB block from a bucket to a Mimir instance
 // via the block upload API.
 func (c *MimirClient) BackfillBlock(ctx context.Context, bkt objstore.BucketReader, blockID ulid.ULID, sleepTime time.Duration) error {
-	return c.backfillBlock(ctx, bkt, blockID, c.logger, sleepTime)
+	return c.backfillBlock(ctx, bkt, blockID, c.logger, sleepTime, false)
 }
 
 var ErrBlockInvalid = errors.New("block is invalid")
@@ -151,7 +154,7 @@ func drainAndCloseBody(resp *http.Response) {
 	_ = resp.Body.Close()
 }
 
-func (c *MimirClient) backfillBlock(ctx context.Context, bkt objstore.BucketReader, blockID ulid.ULID, logctx log.Logger, sleepTime time.Duration) error {
+func (c *MimirClient) backfillBlock(ctx context.Context, bkt objstore.BucketReader, blockID ulid.ULID, logctx log.Logger, sleepTime time.Duration, noCompact bool) error {
 	blockMeta, err := GetBlockMeta(ctx, bkt, blockID)
 	if err != nil {
 		return err
@@ -163,6 +166,7 @@ func (c *MimirClient) backfillBlock(ctx context.Context, bkt objstore.BucketRead
 		uploadFile        = "files"
 		finishBlockUpload = "finish"
 		checkBlockUpload  = "check"
+		noCompactQuery    = "no-compact=true"
 	)
 
 	blockIDStr := blockMeta.ULID.String()
@@ -175,7 +179,11 @@ func (c *MimirClient) backfillBlock(ctx context.Context, bkt objstore.BucketRead
 	if err := json.NewEncoder(buf).Encode(blockMeta); err != nil {
 		return errors.Wrap(err, "failed to JSON encode payload")
 	}
-	resp, err := c.doBackfillRequest(ctx, path.Join(blockPath, startBlockUpload), http.MethodPost, buf, int64(buf.Len()))
+	startPath := path.Join(blockPath, startBlockUpload)
+	if noCompact {
+		startPath += "?" + noCompactQuery
+	}
+	resp, err := c.doBackfillRequest(ctx, startPath, http.MethodPost, buf, int64(buf.Len()))
 	if err != nil {
 		return errors.Wrap(err, "request to start block upload failed")
 	}

@@ -38,5 +38,5 @@ func TestBackfill_BlockDirWithTrailingSlash(t *testing.T) {
 
 	cli, err := client.New(client.Config{Address: srv.URL, ID: "test"}, log.NewNopLogger())
 	require.NoError(t, err)
-	require.NoError(t, cli.BackfillWithOptions(t.Context(), blocks, 0, nil, false))
+	require.NoError(t, cli.BackfillWithOptions(t.Context(), blocks, 0, nil, false, false))
 }

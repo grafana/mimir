@@ -83,6 +83,8 @@ const (
 	// because it is approaching structural limits (e.g. symbol table size). The details field
 	// in the marker carries the specific condition that triggered the decision.
 	PreemptiveNoCompactReason NoCompactReason = "preemptive"
+	// BlockUploadNoCompactReason marks blocks that the block upload API was asked to exclude from compaction.
+	BlockUploadNoCompactReason NoCompactReason = "block-upload"
 )
 
 // NoCompactMark marker stores reason of block being excluded from compaction if needed.

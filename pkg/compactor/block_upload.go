@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,9 @@ const (
 	validationHeartbeatTimeout  = 5 * time.Minute       // Maximum duration of time to wait until a validation is able to be restarted
 	maximumMetaSizeBytes        = 1 * 1024 * 1024       // 1 MiB, maximum allowed size of an uploaded block's meta.json file
 	validationDirPrefix         = "upload"              // Prefix of the temporary directories created under the data directory to validate uploaded blocks.
+	noCompactQueryParam         = "no-compact"          // Query parameter of the start request asking for the block to be marked no-compact.
+	noCompactAckHeader          = "X-Mimir-No-Compact"  // Response header acknowledging that the no-compact request was honored.
+	blockUploadNoCompactDetails = "marked no-compact via block upload API"
 )
 
 // var rePath = regexp.MustCompile(`^(index|chunks/\d{6})$`)
@@ -62,7 +66,8 @@ func (c *MultitenantCompactor) checkReady(w http.ResponseWriter) bool {
 //
 // Starting the uploading of a block means to upload a meta file and verify that the upload can
 // go ahead. In practice this means to check that the (complete) block isn't already in block
-// storage, and that the meta file is valid.
+// storage, and that the meta file is valid. When the "no-compact" query parameter is true,
+// the block is marked no-compact before the upload starts.
 func (c *MultitenantCompactor) StartBlockUpload(w http.ResponseWriter, r *http.Request) {
 	if !c.checkReady(w) {
 		return
@@ -82,6 +87,20 @@ func (c *MultitenantCompactor) StartBlockUpload(w http.ResponseWriter, r *http.R
 		"operation", "start block upload",
 		"request_id", requestID,
 	)
+
+	noCompact := false
+	if query := r.URL.Query(); query.Has(noCompactQueryParam) {
+		value := query.Get(noCompactQueryParam)
+		noCompact, err = strconv.ParseBool(value)
+		if err != nil {
+			err = httpError{
+				message:    fmt.Sprintf("invalid no-compact parameter: %q", value),
+				statusCode: http.StatusBadRequest,
+			}
+			writeBlockUploadError(err, "failed parsing no-compact parameter", logger, w, requestID)
+			return
+		}
+	}
 
 	userBkt := bucket.NewUserBucketClient(tenantID, c.bucketClient, c.cfgProvider)
 	if _, _, err := c.checkBlockState(ctx, userBkt, blockID, false); err != nil {
@@ -111,13 +130,16 @@ func (c *MultitenantCompactor) StartBlockUpload(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	if err := c.createBlockUpload(ctx, &meta, logger, userBkt, tenantID, blockID); err != nil {
+	if err := c.createBlockUpload(ctx, &meta, logger, userBkt, tenantID, blockID, noCompact); err != nil {
 		writeBlockUploadError(err, "failed creating block upload", logger, w, requestID)
 		return
 	}
 
 	level.Info(logger).Log("msg", "started block upload")
 
+	if noCompact {
+		w.Header().Set(noCompactAckHeader, "true")
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -238,7 +260,7 @@ func hexTimeNowNano() string {
 }
 
 func (c *MultitenantCompactor) createBlockUpload(ctx context.Context, meta *block.Meta,
-	logger log.Logger, userBkt objstore.Bucket, tenantID string, blockID ulid.ULID) error {
+	logger log.Logger, userBkt objstore.Bucket, tenantID string, blockID ulid.ULID, noCompact bool) error {
 	level.Debug(logger).Log("msg", "starting block upload")
 
 	if msg := c.sanitizeMeta(logger, tenantID, blockID, meta); msg != "" {
@@ -276,6 +298,13 @@ func (c *MultitenantCompactor) createBlockUpload(ctx context.Context, meta *bloc
 		return httpError{
 			message:    fmt.Sprintf("block time range crosses boundary of configured compactor time range (%v)", model.Duration(maxRange)),
 			statusCode: http.StatusUnprocessableEntity,
+		}
+	}
+
+	// Markers go before uploading-meta.json so the block can never reach meta.json unmarked.
+	if noCompact {
+		if err := block.MarkForNoCompact(ctx, logger, userBkt, blockID, block.BlockUploadNoCompactReason, blockUploadNoCompactDetails); err != nil {
+			return fmt.Errorf("failed marking block as no-compact: %w", err)
 		}
 	}
 
