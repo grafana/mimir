@@ -363,12 +363,12 @@ func (q *blocksStoreQuerier) openSearchLabelValuesStream(
 // cursorSent tells the live source that the request carries a cursor.
 //
 // gCtx is the errgroup ctx. The pre-Recv check bails without reading when a
-// peer goroutine has already errored. A watcher goroutine then propagates any
+// peer goroutine has already errored. A context.AfterFunc then propagates any
 // in-flight gCtx cancellation onto streamCancel: the SG only sends the header
-// after its full per-block scan completes, so without this watcher a
+// after its full per-block scan completes, so without this a
 // peer-goroutine failure would leave every surviving SG's Recv blocked for
 // the duration of its own scan, holding up g.Wait() and wasting SG work whose
-// results would be discarded. On the success path the deferred close exits
+// results would be discarded. On the success path the deferred stop removes
 // the watcher before the live source is handed to the caller, so a healthy
 // stream is never cancelled by the watcher.
 func readSGSearchHeader(gCtx context.Context, stream sgSearchStream, cursorSent bool, instance string, logger log.Logger, streamCancel context.CancelCauseFunc) (storage.SearchResultSet, []ulid.ULID, bool, error) {
@@ -376,15 +376,8 @@ func readSGSearchHeader(gCtx context.Context, stream sgSearchStream, cursorSent 
 		streamCancel(err)
 		return nil, nil, false, err
 	}
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		select {
-		case <-gCtx.Done():
-			streamCancel(gCtx.Err())
-		case <-stop:
-		}
-	}()
+	stopWatcher := context.AfterFunc(gCtx, func() { streamCancel(gCtx.Err()) })
+	defer stopWatcher()
 	header, err := stream.Recv()
 	if err != nil {
 		streamCancel(err)

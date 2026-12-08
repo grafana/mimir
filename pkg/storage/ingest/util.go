@@ -392,6 +392,17 @@ func (w *resultPromise[T]) wait(ctx context.Context) (T, error) {
 	}
 }
 
+// NewOffsetsAdminClient returns a kadm client for listing offsets.
+// kadm puts its timeout (15s by default) in ListOffsets requests, and franz-go >= 1.22 waits
+// RequestTimeoutOverhead plus that timeout for the response. Kafka only reads it from ListOffsets v10,
+// above the versions we negotiate, so 0 keeps the pre-1.22 wait of RequestTimeoutOverhead.
+// Don't use it for requests that need that timeout, such as CreateTopics.
+func NewOffsetsAdminClient(cl *kgo.Client) *kadm.Client {
+	adm := kadm.NewClient(cl)
+	adm.SetTimeoutMillis(0)
+	return adm
+}
+
 // CreateTopics creates the given topics in the Kafka cluster. A topic that already exists is treated as
 // success. If creating any topic fails for another reason, then an error is returned.
 func CreateTopics(cfg KafkaConfig, logger log.Logger, topics ...string) error {

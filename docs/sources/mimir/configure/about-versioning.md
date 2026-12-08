@@ -243,6 +243,8 @@ The following features are currently experimental:
     - `-ingest-storage.kafka.write-timeout-overhead`
   - Highest Kafka ApiVersions request version
     - `-ingest-storage.kafka.api-versions-max-version`
+  - Largest decompressed size of a fetched Kafka record batch
+    - `-ingest-storage.kafka.max-decompress-batch-bytes`
 - Querier
   - [Query cost estimation HTTP endpoints](../../references/http-api/#query-cost) `/api/v1/query_cost` and `/api/v1/query_range_cost`
     - `-querier.experimental-query-cost-api-enabled`
@@ -292,6 +294,7 @@ The following features are currently experimental:
     - `cortex_mimir_query_engine_cardinality_estimation_cache_keys_per_query`
     - `cortex_mimir_query_engine_cardinality_estimation_cache_keys_per_query_bytes`
     - `cortex_mimir_query_engine_cardinality_estimation_cache_key_size_bytes`
+  - Process memory snapshots in query stats logs and histograms: `-query-frontend.query-stats-memory-tracking-enabled`
   - Peak in-flight request count and age metrics: `-query-frontend.max-inflight-metrics-enabled`
   - Queue reservation for the remote execution sub-requests of a query evaluation: `-query-frontend.queue-reservation-enabled`
   - Separate query-scheduler queue for strong read consistency requests: `-query-frontend.strong-read-consistency-queue-enabled`

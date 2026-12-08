@@ -902,7 +902,7 @@ func (r *SingleClusterPartitionReader) fetchLastCommittedOffset(ctx context.Cont
 // fetchPartitionStartOffset returns the earliest available offset for the partition (partition start).
 // Used to validate that a file-stored offset still exists when the ingester was lagging or retention compacted the log.
 func (r *SingleClusterPartitionReader) fetchPartitionStartOffset(ctx context.Context, cl *kgo.Client) (offset int64, exists bool, _ error) {
-	offsets, err := kadm.NewClient(cl).ListStartOffsets(ctx, r.kafkaCfg.Topic)
+	offsets, err := NewOffsetsAdminClient(cl).ListStartOffsets(ctx, r.kafkaCfg.Topic)
 	if errors.Is(err, kerr.UnknownTopicOrPartition) {
 		return 0, false, nil
 	}
@@ -926,7 +926,7 @@ func (r *SingleClusterPartitionReader) fetchPartitionStartOffset(ctx context.Con
 // end offset and the returned timestamp is negative; in that case matchedRecord is false and the
 // returned offset is the partition end offset at lookup time.
 func (r *SingleClusterPartitionReader) fetchFirstOffsetAfterTime(ctx context.Context, cl *kgo.Client, ts time.Time) (offset int64, matchedRecord bool, exists bool, _ error) {
-	offsets, err := kadm.NewClient(cl).ListOffsetsAfterMilli(ctx, ts.UnixMilli(), r.kafkaCfg.Topic)
+	offsets, err := NewOffsetsAdminClient(cl).ListOffsetsAfterMilli(ctx, ts.UnixMilli(), r.kafkaCfg.Topic)
 	if errors.Is(err, kerr.UnknownTopicOrPartition) {
 		return 0, false, false, nil
 	}

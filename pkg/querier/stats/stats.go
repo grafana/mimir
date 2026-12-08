@@ -73,6 +73,62 @@ func (s *SafeStats) LoadWallTime() time.Duration {
 	return time.Duration(atomic.LoadInt64((*int64)(&s.WallTime)))
 }
 
+func (s *SafeStats) AddRemoteResponseSeriesCount(count uint64) {
+	if s == nil {
+		return
+	}
+	atomic.AddUint64(&s.RemoteResponseSeriesCount, count)
+}
+
+func (s *SafeStats) LoadRemoteResponseSeriesCount() uint64 {
+	if s == nil {
+		return 0
+	}
+	return atomic.LoadUint64(&s.RemoteResponseSeriesCount)
+}
+
+func (s *SafeStats) AddRemoteResponseSamplesCount(count uint64) {
+	if s == nil {
+		return
+	}
+	atomic.AddUint64(&s.RemoteResponseSamplesCount, count)
+}
+
+func (s *SafeStats) LoadRemoteResponseSamplesCount() uint64 {
+	if s == nil {
+		return 0
+	}
+	return atomic.LoadUint64(&s.RemoteResponseSamplesCount)
+}
+
+func (s *SafeStats) AddRemoteResponseSeriesBytes(bytes uint64) {
+	if s == nil {
+		return
+	}
+	atomic.AddUint64(&s.RemoteResponseSeriesBytes, bytes)
+}
+
+func (s *SafeStats) LoadRemoteResponseSeriesBytes() uint64 {
+	if s == nil {
+		return 0
+	}
+	return atomic.LoadUint64(&s.RemoteResponseSeriesBytes)
+}
+
+func (s *SafeStats) AddRemoteResponseSamplesBytes(bytes uint64) {
+	if s == nil {
+		return
+	}
+	atomic.AddUint64(&s.RemoteResponseSamplesBytes, bytes)
+}
+
+func (s *SafeStats) LoadRemoteResponseSamplesBytes() uint64 {
+	if s == nil {
+		return 0
+	}
+	return atomic.LoadUint64(&s.RemoteResponseSamplesBytes)
+}
+
 func (s *SafeStats) AddFetchedSeries(series uint64) {
 	if s == nil {
 		return
@@ -429,6 +485,10 @@ func (s *SafeStats) Merge(other *SafeStats) {
 	s.AddEquivalentSamplesRead(other.LoadEquivalentSamplesRead())
 	s.AddPhysicalSamplesRead(other.LoadPhysicalSamplesRead())
 	s.AddRetries(other.LoadRetries())
+	s.AddRemoteResponseSeriesCount(other.LoadRemoteResponseSeriesCount())
+	s.AddRemoteResponseSamplesCount(other.LoadRemoteResponseSamplesCount())
+	s.AddRemoteResponseSeriesBytes(other.LoadRemoteResponseSeriesBytes())
+	s.AddRemoteResponseSamplesBytes(other.LoadRemoteResponseSamplesBytes())
 
 	for _, sc := range other.LoadSeenSelectorCardinalities() {
 		s.AddSeenSelectorCardinality(sc)
