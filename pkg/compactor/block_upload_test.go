@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -2100,6 +2102,162 @@ func marshalAndUploadJSON(t *testing.T, bkt objstore.Bucket, pth string, val int
 	t.Helper()
 	err := marshalAndUploadToBucket(context.Background(), bkt, pth, val)
 	require.NoError(t, err)
+}
+
+func newNoCompactTestCompactor(t *testing.T, injector func(bucket.Operation, string) error) (*MultitenantCompactor, *objstore.InMemBucket) {
+	t.Helper()
+
+	const tenantID = "test"
+	inmem := objstore.NewInMemBucket()
+	var underlying objstore.Bucket = inmem
+	if injector != nil {
+		underlying = &bucket.ErrorInjectedBucketClient{Bucket: inmem, Injector: injector}
+	}
+
+	cfgProvider := newMockConfigProvider()
+	cfgProvider.blockUploadEnabled[tenantID] = true
+	c := &MultitenantCompactor{
+		logger:            log.NewNopLogger(),
+		bucketClient:      block.BucketWithGlobalMarkers(underlying),
+		cfgProvider:       cfgProvider,
+		blockUploadBlocks: promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{tenantID}),
+		blockUploadBytes:  promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{tenantID}),
+		blockUploadFiles:  promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{tenantID}),
+	}
+	c.compactorCfg.BlockRanges = mimir_tsdb.DurationList{2 * time.Hour, 12 * time.Hour, 24 * time.Hour}
+	c.compactorCfg.DataDir = t.TempDir()
+	return c, inmem
+}
+
+func startUploadRequest(t *testing.T, c *MultitenantCompactor, blockID, rawQuery string, meta block.Meta) *http.Response {
+	t.Helper()
+
+	metaJSON, err := json.Marshal(meta)
+	require.NoError(t, err)
+
+	target := fmt.Sprintf("/api/v1/upload/block/%s/start", blockID)
+	if rawQuery != "" {
+		target += "?" + rawQuery
+	}
+	r := httptest.NewRequest(http.MethodPost, target, bytes.NewReader(metaJSON))
+	r = r.WithContext(user.InjectOrgID(r.Context(), "test"))
+	r = mux.SetURLVars(r, map[string]string{"block": blockID})
+	w := httptest.NewRecorder()
+	c.StartBlockUpload(w, r)
+	return w.Result()
+}
+
+func finishUploadRequest(t *testing.T, c *MultitenantCompactor, blockID string) *http.Response {
+	t.Helper()
+
+	r := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v1/upload/block/%s/finish", blockID), nil)
+	r = r.WithContext(user.InjectOrgID(r.Context(), "test"))
+	r = mux.SetURLVars(r, map[string]string{"block": blockID})
+	w := httptest.NewRecorder()
+	c.FinishBlockUpload(w, r)
+	return w.Result()
+}
+
+func listObjects(inmem *objstore.InMemBucket) []string {
+	return slices.Sorted(maps.Keys(inmem.Objects()))
+}
+
+func TestMultitenantCompactor_StartBlockUpload_NoCompact(t *testing.T) {
+	const blockID = "01G3FZ0JWJYJC0ZM6Y9778P6KD"
+	const (
+		uploadingMetaPath  = "test/" + blockID + "/uploading-meta.json"
+		perBlockMarkerPath = "test/" + blockID + "/no-compact-mark.json"
+		globalMarkerPath   = "test/markers/" + blockID + "-no-compact-mark.json"
+	)
+
+	meta := block.Meta{
+		BlockMeta: tsdb.BlockMeta{
+			ULID:    ulid.MustParse(blockID),
+			Version: block.TSDBVersion1,
+			MinTime: 1000,
+			MaxTime: 2000,
+		},
+		Thanos: block.ThanosMeta{
+			Files: []block.File{
+				{RelPath: "index", SizeBytes: 1},
+				{RelPath: "chunks/000001", SizeBytes: 2},
+			},
+		},
+	}
+
+	testCases := map[string]struct {
+		rawQuery       string
+		expStatus      int
+		expBody        string
+		expAck         bool
+		expObjects     []string
+		expMarkerWrote bool
+	}{
+		"true": {
+			rawQuery:       "no-compact=true",
+			expStatus:      http.StatusOK,
+			expAck:         true,
+			expObjects:     []string{globalMarkerPath, perBlockMarkerPath, uploadingMetaPath},
+			expMarkerWrote: true,
+		},
+		"1": {
+			rawQuery:       "no-compact=1",
+			expStatus:      http.StatusOK,
+			expAck:         true,
+			expObjects:     []string{globalMarkerPath, perBlockMarkerPath, uploadingMetaPath},
+			expMarkerWrote: true,
+		},
+		"no query": {
+			expStatus:  http.StatusOK,
+			expObjects: []string{uploadingMetaPath},
+		},
+		"false": {
+			rawQuery:   "no-compact=false",
+			expStatus:  http.StatusOK,
+			expObjects: []string{uploadingMetaPath},
+		},
+		"maybe": {
+			rawQuery:  "no-compact=maybe",
+			expStatus: http.StatusBadRequest,
+			expBody:   "invalid no-compact parameter: \"maybe\"\n",
+		},
+		"empty": {
+			rawQuery:  "no-compact=",
+			expStatus: http.StatusBadRequest,
+			expBody:   "invalid no-compact parameter: \"\"\n",
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			c, inmem := newNoCompactTestCompactor(t, nil)
+
+			resp := startUploadRequest(t, c, blockID, tc.rawQuery, meta)
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+
+			assert.Equal(t, tc.expStatus, resp.StatusCode)
+			assert.Equal(t, tc.expBody, string(body))
+			if tc.expAck {
+				assert.Equal(t, []string{"true"}, resp.Header.Values("X-Mimir-No-Compact"))
+			} else {
+				assert.Empty(t, resp.Header.Values("X-Mimir-No-Compact"))
+			}
+			assert.ElementsMatch(t, tc.expObjects, listObjects(inmem))
+
+			if !tc.expMarkerWrote {
+				return
+			}
+			var mark block.NoCompactMark
+			require.NoError(t, json.Unmarshal(inmem.Objects()[perBlockMarkerPath], &mark))
+			assert.Equal(t, ulid.MustParse(blockID), mark.ID)
+			assert.Equal(t, 1, mark.Version)
+			assert.Equal(t, block.NoCompactReason("block-upload"), mark.Reason)
+			assert.Equal(t, "marked no-compact via block upload API", mark.Details)
+			assert.Positive(t, mark.NoCompactTime)
+		})
+	}
 }
 
 func uploadLocalFileToBucket(ctx context.Context, t *testing.T, bkt objstore.Bucket, src, dst string) {
