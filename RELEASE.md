@@ -51,12 +51,12 @@ The process formally starts with the initial pre-release, but some preparations 
   This is typically done at Grafana Labs.
 - If regressions or critical bugs are detected, they need to get fixed before cutting a new pre-release (called `-rc.1`, `-rc.2`, etc.).
 
-See [How to Cut an Individual Minor Release](#how-to-cut-an-individual-minor-release).
+See [How to cut an individual minor release](#how-to-cut-an-individual-minor-release).
 
 Patch releases are done on an ad-hoc basis as required for bug and CVE fixes
 and are not necessarily handled by the release shepherd.
 The patch release process is simpler -
-see [How to Cut an Individual Patch Release](#how-to-cut-an-individual-patch-release)
+see [How to cut an individual patch release](#how-to-cut-an-individual-patch-release)
 
 ## Branch management and versioning strategy
 
