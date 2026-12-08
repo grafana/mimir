@@ -1548,18 +1548,18 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 				req.Timeseries[tsIdx].Histograms = nil
 				req.Timeseries[tsIdx].Exemplars = nil
 				mimirpb.ReusePreallocTimeseries(&req.Timeseries[tsIdx])
-				// Clear the vacated slot, so the pooled slice doesn't keep a reference
-				// to the TimeSeries that was just returned to the pool.
+				// Clear the vacated slot, so the pooled slice doesn't keep references
+				// to its former contents.
 				req.Timeseries[tsIdx] = mimirpb.PreallocTimeseries{}
 				continue
 			}
 
 			req.Timeseries[kept] = ts
+			// Clear the vacated slot, so the pooled slice doesn't keep references
+			// to its former contents. The slot is only vacated if the timeseries
+			// moved, and its contents now belong to the kept slot, so they must not
+			// be returned to the pools.
 			if kept != tsIdx {
-				// Clear the vacated slot, so the pooled slice doesn't keep references
-				// to the moved timeseries, such as its marshal cache, which points into
-				// the request buffer. Its contents now belong to the kept slot, so they
-				// must not be returned to the pools.
 				req.Timeseries[tsIdx] = mimirpb.PreallocTimeseries{}
 			}
 			kept++
