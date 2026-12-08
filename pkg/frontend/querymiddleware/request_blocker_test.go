@@ -174,7 +174,7 @@ func TestRequestBlocker_IsBlocked_MultipleQueryParams(t *testing.T) {
 						Path: "/multi-invalid-regexp",
 						QueryParams: map[string]validation.BlockedRequestQueryParam{
 							"foo": {Value: "bar"},
-							"baz": {Value: "\bar", IsRegexp: true},
+							"baz": {Value: "[invalid", IsRegexp: true},
 						},
 					},
 				},
