@@ -171,12 +171,8 @@ func (e blockedLabelValueBytesError) Error() string {
 // labelValueTooLongSummaries holds a summary for each metric and label processed
 // in a write request that have values exceeding the limit.
 type labelValueTooLongSummaries struct {
-	globalCount int
-	summaries   []labelValueTooLongSummary
-
-	// replacements maps each over-length label value seen in the request to the value
-	// that replaces it, so that series sharing a value hash it and allocate its replacement once.
-	// Keys reference the request buffer: they must not be read after the request has been validated.
+	globalCount  int
+	summaries    []labelValueTooLongSummary
 	replacements map[labelValueReplacementKey]string
 }
 
@@ -188,14 +184,11 @@ type labelValueReplacementKey struct {
 	prefixLen int
 }
 
-// replaceTooLongValue returns the value that replaces unsafeValue, which exceeds the
-// label value length limit, when truncating to prefixLen bytes and appending the hash
-// of the whole value.
+// replaceTooLongValue returns the value that should replace unsafeValue
 //
-// It doesn't modify unsafeValue: in a Remote Write 2.0 request, all series that reference
+// It doesn't modify unsafeValue because in a RW v2 request, all series that reference
 // the same symbol share its bytes, so rewriting them in place would change the input
-// seen by the next series referencing that symbol. The returned string doesn't reference
-// the request buffer, so it can safely outlive the request.
+// seen by the next series referencing that symbol.
 func (s *labelValueTooLongSummaries) replaceTooLongValue(unsafeValue mimirpb.UnsafeMutableString, prefixLen int) string {
 	key := labelValueReplacementKey{data: unsafe.StringData(unsafeValue), len: len(unsafeValue), prefixLen: prefixLen}
 	if s != nil {
