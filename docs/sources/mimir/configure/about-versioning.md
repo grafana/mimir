@@ -308,6 +308,7 @@ The following features are currently experimental:
   - Peak in-flight request count and age metrics: `-query-frontend.max-inflight-metrics-enabled`
   - Including a `Retry-After` header on HTTP 429 responses: all flags beginning with `-query-frontend.retry-after-header`
   - Queue reservation for the remote execution sub-requests of a query evaluation: `-query-frontend.queue-reservation-enabled`
+  - Stopping eager loading of remote execution responses once every sub-request of a query evaluation has started: `-query-frontend.remote-execution-stop-eager-loading-after-start`
   - Separate query-scheduler queue for strong read consistency requests: `-query-frontend.strong-read-consistency-queue-enabled`
 - Query-scheduler
   - `-query-scheduler.querier-forget-delay`

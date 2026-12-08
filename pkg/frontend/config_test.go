@@ -119,3 +119,40 @@ func TestConfig_Validate_QueueReservation(t *testing.T) {
 		})
 	}
 }
+
+func TestConfig_Validate_StopEagerLoadingAfterStart(t *testing.T) {
+	testCases := map[string]struct {
+		enableRemoteExecution bool
+		useMQEForSplitting    bool
+		useMQEForSharding     bool
+		expectedError         string
+	}{
+		"remote execution enabled": {
+			enableRemoteExecution: true,
+			useMQEForSplitting:    true,
+			useMQEForSharding:     true,
+		},
+		"remote execution disabled": {
+			expectedError: "stopping eager loading after start is only supported when remote execution is enabled (-query-frontend.enable-remote-execution=true)",
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			config := &CombinedFrontendConfig{}
+			flagext.DefaultValues(config)
+			config.FrontendV2.RemoteExecutionStopEagerLoadingAfterStart = true
+			config.QueryEngine = querier.MimirEngine
+			config.QueryMiddleware.EnableRemoteExecution = testCase.enableRemoteExecution
+			config.QueryMiddleware.UseMQEForSplittingAndCachingResults = testCase.useMQEForSplitting
+			config.QueryMiddleware.UseMQEForSharding = testCase.useMQEForSharding
+			err := config.Validate()
+
+			if testCase.expectedError == "" {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, testCase.expectedError)
+			}
+		})
+	}
+}

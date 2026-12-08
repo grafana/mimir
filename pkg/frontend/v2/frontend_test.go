@@ -1143,6 +1143,109 @@ func TestFrontend_Protobuf_SchedulerError(t *testing.T) {
 	require.Equal(t, int64(1), schedulerEnqueueAttempts.Load(), "should not retry on scheduler errors")
 }
 
+func TestFrontend_Protobuf_ReportsStartOfEvaluationGroup(t *testing.T) {
+	const userID = "test"
+
+	newRequestContext := func(t *testing.T) (context.Context, func() bool) {
+		member, err := querymiddleware.NewRemoteExecutionEvaluationScope().Register()
+		require.NoError(t, err)
+		member.Seal()
+
+		ctx := user.InjectOrgID(t.Context(), userID)
+		ctx = querymiddleware.ContextWithParallelismLimiter(ctx, querymiddleware.NewParallelismLimiter(math.MaxInt))
+		ctx = querymiddleware.ContextWithRemoteExecutionEvaluationMember(ctx, member)
+
+		started := func() bool {
+			select {
+			case <-member.AllStarted():
+				return true
+			default:
+				return false
+			}
+		}
+
+		return ctx, started
+	}
+
+	t.Run("first querier message arrives", func(t *testing.T) {
+		queryIDs := make(chan uint64, 1)
+		f, _ := setupFrontend(t, nil, func(_ *Frontend, msg *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend {
+			if msg.Type != schedulerpb.ENQUEUE {
+				return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.ERROR, Error: fmt.Sprintf("unexpected message type %v sent to scheduler", msg.Type)}
+			}
+
+			queryIDs <- msg.QueryID
+			return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.OK}
+		})
+
+		ctx, started := newRequestContext(t)
+		resp, err := f.DoProtobufRequest(ctx, &querierpb.EvaluateQueryRequest{}, time.Now(), time.Now())
+		require.NoError(t, err)
+		defer resp.Close()
+
+		queryID := <-queryIDs
+		require.Never(t, started, 100*time.Millisecond, time.Millisecond, "the group should not start while no querier holds its request")
+
+		// The second message waits until the caller reads the first, so the request has not ended when
+		// the group starts.
+		sendErr := make(chan error, 1)
+		go func() {
+			sendErr <- sendStreamingResponseWithErrorCapture(f, userID, queryID, nil, newStringMessage("first message"), newStringMessage("second message"))
+		}()
+
+		require.Eventually(t, started, time.Second, time.Millisecond, "the group should start when the first querier message arrives, before the caller reads it")
+
+		for range 2 {
+			msg, err := resp.Next(ctx)
+			require.NoError(t, err)
+			msg.FreeBuffer()
+		}
+
+		msg, err := resp.Next(ctx)
+		require.EqualError(t, err, "end of stream reached")
+		require.Nil(t, msg)
+		require.NoError(t, <-sendErr)
+	})
+
+	t.Run("enqueue fails", func(t *testing.T) {
+		f, _ := setupFrontend(t, nil, func(*Frontend, *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend {
+			return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.ERROR, Error: "something went wrong inside the scheduler"}
+		})
+
+		ctx, started := newRequestContext(t)
+		resp, err := f.DoProtobufRequest(ctx, &querierpb.EvaluateQueryRequest{}, time.Now(), time.Now())
+		require.NoError(t, err)
+		defer resp.Close()
+
+		require.Eventually(t, started, time.Second, time.Millisecond, "the group should start when its request fails before a querier takes it")
+
+		msg, err := resp.Next(ctx)
+		require.Equal(t, apierror.New(apierror.TypeInternal, "something went wrong inside the scheduler"), err)
+		require.Nil(t, msg)
+	})
+
+	t.Run("caller closes the stream before a querier takes the request", func(t *testing.T) {
+		enqueued := make(chan struct{})
+		f, _ := setupFrontend(t, nil, func(_ *Frontend, msg *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend {
+			if msg.Type == schedulerpb.ENQUEUE {
+				close(enqueued)
+			}
+
+			return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.OK}
+		})
+
+		ctx, started := newRequestContext(t)
+		resp, err := f.DoProtobufRequest(ctx, &querierpb.EvaluateQueryRequest{}, time.Now(), time.Now())
+		require.NoError(t, err)
+
+		<-enqueued
+		require.False(t, started(), "the group should not start while no querier holds its request")
+
+		resp.Close()
+		require.Eventually(t, started, time.Second, time.Millisecond, "the group should start when the caller closes the stream before a querier takes the request")
+	})
+}
+
 func TestFrontend_HTTPGRPC_EnqueueFailures(t *testing.T) {
 	t.Run("scheduler is shutting down with valid query", func(t *testing.T) {
 		f, _ := setupFrontend(t, nil, func(*Frontend, *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend {
