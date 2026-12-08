@@ -103,6 +103,10 @@ type Engine struct {
 	snapshotting atomic.Bool
 	hurried      atomic.Bool
 	hurry        chan struct{}
+	// Whether a compaction skipped its upkeep for a snapshot, which then runs it as it ends: compactions and snapshot
+	// rounds share an interval, so a big tenant's snapshot can be running at every compaction until a head compaction
+	// is due, and its idle series would stay for hours.
+	upkeepDeferred atomic.Bool
 	// Whether out-of-order samples came in since the out-of-order head was last compacted: it has nothing to compact
 	// otherwise, and walking every series to find out is most of what a compaction holds the shards' locks for.
 	oooDirty atomic.Bool
@@ -407,9 +411,8 @@ func (e *Engine) CheckpointPaced(ctx context.Context, checkpoint []byte, pacer *
 	default:
 	}
 	e.snapshotting.Store(true)
-	defer e.snapshotting.Store(false)
 	pacer.resume()
-	return e.store.writeSnapshot(snapshotPlan{checkpoint: checkpoint, engineState: e.encodeState(), pace: func(series int) error {
+	err := e.store.writeSnapshot(snapshotPlan{checkpoint: checkpoint, engineState: e.encodeState(), pace: func(series int) error {
 		if err := pacer.pause(ctx, series, !e.hurried.Load(), e.hurry); err != nil {
 			return err
 		}
@@ -418,6 +421,11 @@ func (e *Engine) CheckpointPaced(ctx context.Context, checkpoint []byte, pacer *
 		}
 		return nil
 	}, waited: pacer.waited})
+	e.snapshotting.Store(false)
+	if e.upkeepDeferred.Swap(false) && !e.closed.Load() {
+		err = errors.Join(err, e.upkeepLocked())
+	}
+	return err
 }
 
 // lockCompaction takes the compaction lock. A snapshot that holds it is asked to finish at its duty, unless deferrable
@@ -594,12 +602,15 @@ func rangeForTimestamp(t int64) int64 {
 // out-of-order head, like Prometheus's DB.Compact, and drops data past the retention. Compacted
 // data stays queryable in cold blocks.
 func (e *Engine) Compact(context.Context) error {
-	// Idle evictions, cold merges and retention wait for the next compaction after the snapshot: the head's
-	// compaction doesn't.
+	// Idle evictions, cold merges and retention wait for a running snapshot to run them as it ends: the head's
+	// compaction doesn't. The flag is set before looking for a snapshot, which clears it after it stops being one: set
+	// after, it could miss it.
+	e.upkeepDeferred.Store(true)
 	if !e.lockCompaction(func() bool { return !e.compactable() }) {
 		return nil
 	}
 	defer e.compactionLock.Unlock()
+	e.upkeepDeferred.Store(false)
 	compacted := false
 	for e.compactable() {
 		minTime := e.MinTime()
@@ -609,6 +620,11 @@ func (e *Engine) Compact(context.Context) error {
 	if compacted {
 		e.compactOOOHead()
 	}
+	return e.upkeepLocked()
+}
+
+// upkeepLocked evicts idle series, applies the retention and schedules cold merges, with the compaction lock held.
+func (e *Engine) upkeepLocked() error {
 	if e.opts.IdleEvictionMs > 0 {
 		if err := e.evictIdleLocked(); err != nil {
 			return err

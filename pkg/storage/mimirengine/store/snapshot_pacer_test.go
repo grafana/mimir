@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	promlabels "github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/stretchr/testify/require"
 )
 
@@ -187,6 +189,29 @@ func TestSpreadSnapshotDefersAndYieldsToCompactions(t *testing.T) {
 	require.Equal(t, []byte("second"), crashed.RestoredCheckpoint())
 	_, times := sampleTimes(t, crashed, "m")
 	require.Len(t, times, 2*checkpointSeries)
+}
+
+// The upkeep a compaction leaves to a spread snapshot runs as the snapshot ends: compactions and snapshot rounds
+// share an interval, so a big tenant's snapshot can be running at every compaction, and its idle series stayed until a
+// head compaction was due.
+func TestSpreadSnapshotRunsTheUpkeepItDeferred(t *testing.T) {
+	e, err := OpenEngine(t.TempDir(), "user", EngineOptions{Shards: 2, TimelyCompaction: true, Checkpoints: true, IdleEvictionMs: 60_000})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, e.Close()) })
+	appendSeries(t, e, checkpointSeries, 1000)
+	app := e.Appender(t.Context())
+	_, err = app.Append(0, promlabels.FromStrings("__name__", "active"), 0, 121_000, 1, nil, nil, storage.AppendV2Options{})
+	require.NoError(t, err)
+	require.NoError(t, app.Commit())
+	require.False(t, e.compactable())
+
+	done := spreadSnapshot(t, e, "offsets", time.Hour)
+	require.NoError(t, e.Compact(t.Context()))
+	require.Equal(t, uint64(checkpointSeries+1), e.NumSeries(), "the snapshot still holds the lock")
+
+	require.NoError(t, e.CompactOOOHead(t.Context()))
+	require.NoError(t, <-done)
+	require.Equal(t, uint64(1), e.NumSeries(), "the idle series were evicted when the snapshot ended")
 }
 
 // A head compaction that is due doesn't wait for a spread snapshot either: it has it finish at its duty.
