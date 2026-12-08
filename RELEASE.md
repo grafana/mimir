@@ -359,11 +359,24 @@ this patch process is a subset of the steps for the minor release process.
 - [ ] Verify that the GitHub release has been created with the binaries, the DEB and RPM packages, and the changelog section.
 - [ ] Verify that Docker Hub has `<major>.<minor>.<patch>` tags for `grafana/mimir`, `grafana/mimirtool` and `grafana/query-tee`, with amd64 and arm64 images.
 - [ ] Verify that `docker run --rm grafana/mimir:<major>.<minor>.<patch> -version` shows all correct versions: the Go version, Mimir version, and git revision.
+
+**Follow up**
+This cleanup is only required if the `main` branch has not already been updated
+with the latest CHANGELOG, version, and bug/security fix updates from the patched release branches.
+
+- [ ] [Merge the release branch release-<version> into main](https://github.com/grafana/mimir/blob/main/RELEASE.md#merging-release-branch-into-main)
+  ```bash
+  ./tools/release/create-pr-to-merge-release-branch-to-main.sh
+  ```
+  This prepares a PR into `main` branch.
+  On approval, merge with the `merge-approved-pr-branch-to-main.sh` script,
+  following the [instruction](https://github.com/grafana/mimir/blob/main/RELEASE.md#merging-release-branch-into-main)
+  to **merge the PR with a merge commit** (i.e. we DO NOT "Squash and merge" this one).
 ````
 
 </details>
 
-## Tools and Workflows
+## Git tools and workflows
 
 ### How to Tag a Release
 
