@@ -297,6 +297,7 @@ func IsAlwaysEmptyFunctionCall(node *core.FunctionCall, params *planning.QueryPa
 		functions.FUNCTION_SORT_BY_LABEL_DESC,
 		functions.FUNCTION_SORT_DESC,
 		functions.FUNCTION_SQRT,
+		functions.FUNCTION_START_TIMESTAMP,
 		functions.FUNCTION_STDDEV_OVER_TIME,
 		functions.FUNCTION_STDVAR_OVER_TIME,
 		functions.FUNCTION_SUM_OVER_TIME,

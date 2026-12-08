@@ -177,6 +177,98 @@ func TestStartTimestampsOptimizationPass_NotApplied(t *testing.T) {
 	}
 }
 
+func TestStartTimestampsOptimizationPass_StartTimestampFunction(t *testing.T) {
+	enabled, disabled := true, false
+
+	testCases := map[string]struct {
+		expr               string
+		rangeQuery         bool
+		useStartTimestamps *bool
+		expectedPlan       string
+		expectedVersion    planning.QueryPlanVersion
+	}{
+		"vector selector": {
+			expr:               `start_timestamp(foo)`,
+			useStartTimestamps: &enabled,
+			expectedVersion:    planning.QueryPlanV23,
+			expectedPlan: `
+				- DeduplicateAndMerge
+					- FunctionCall: start_timestamp(...)
+						- VectorSelector: {__name__="foo"}, return start timestamps
+			`,
+		},
+		"vector selector with the @ modifier": {
+			expr:               `start_timestamp(foo @ 10)`,
+			rangeQuery:         true,
+			useStartTimestamps: &enabled,
+			expectedVersion:    planning.QueryPlanV23,
+			expectedPlan: `
+				- StepInvariantExpression
+					- DeduplicateAndMerge
+						- FunctionCall: start_timestamp(...)
+							- VectorSelector: {__name__="foo"} @ 10000 (1970-01-01T00:00:10Z), return start timestamps
+			`,
+		},
+		"expression": {
+			expr:               `start_timestamp(foo * 1)`,
+			useStartTimestamps: &enabled,
+			// The replaced call needs no start timestamps, so it can run on any querier that supports no-ops.
+			expectedVersion: planning.QueryPlanV10,
+			expectedPlan: `
+				- DeduplicateAndMerge
+					- NoOp
+			`,
+		},
+		"query doesn't ask for start timestamps": {
+			expr:               `start_timestamp(foo)`,
+			useStartTimestamps: nil,
+			// The replaced call needs no start timestamps, so it can run on any querier that supports no-ops.
+			expectedVersion: planning.QueryPlanV10,
+			expectedPlan: `
+				- DeduplicateAndMerge
+					- NoOp
+			`,
+		},
+		"query disables start timestamps": {
+			expr:               `start_timestamp(foo)`,
+			useStartTimestamps: &disabled,
+			// The replaced call needs no start timestamps, so it can run on any querier that supports no-ops.
+			expectedVersion: planning.QueryPlanV10,
+			expectedPlan: `
+				- DeduplicateAndMerge
+					- NoOp
+			`,
+		},
+		"below an aggregation": {
+			expr:               `sum(start_timestamp(foo))`,
+			useStartTimestamps: &enabled,
+			expectedVersion:    planning.QueryPlanV23,
+			expectedPlan: `
+				- AggregateExpression: sum
+					- DeduplicateAndMerge
+						- FunctionCall: start_timestamp(...)
+							- VectorSelector: {__name__="foo"}, return start timestamps
+			`,
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			planner := newStartTimestampsTestPlanner(t, prometheus.NewPedanticRegistry(), streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+
+			timeRange := types.NewInstantQueryTimeRange(time.Unix(10, 0))
+			if testCase.rangeQuery {
+				timeRange = types.NewRangeQueryTimeRange(time.Unix(0, 0), time.Unix(20, 0), 10*time.Second)
+			}
+
+			p, err := planner.NewQueryPlan(t.Context(), testCase.expr, timeRange, streamingpromql.DefaultLookbackDelta, testCase.useStartTimestamps, false, nil, streamingpromql.NoopPlanningObserver{})
+			require.NoError(t, err)
+			require.Equal(t, testutils.TrimIndent(testCase.expectedPlan), p.String())
+			require.Equal(t, testCase.expectedVersion, p.Version)
+		})
+	}
+}
+
 func TestStartTimestampsOptimizationPass_CommonSubexpressionElimination(t *testing.T) {
 	opts := streamingpromql.NewTestEngineOpts()
 	planner, err := streamingpromql.NewQueryPlannerWithoutOptimizationPasses(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())

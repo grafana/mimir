@@ -81,6 +81,15 @@ func TestVectorSelector_Describe(t *testing.T) {
 			},
 			expected: `{__name__="foo"}, return sample timestamps`,
 		},
+		"one matcher, returning start timestamps": {
+			node: &VectorSelector{
+				VectorSelectorDetails: &VectorSelectorDetails{
+					Matchers:              singleMatcher,
+					ReturnStartTimestamps: true,
+				},
+			},
+			expected: `{__name__="foo"}, return start timestamps`,
+		},
 		"one matcher, skip histogram buckets enabled": {
 			node: &VectorSelector{
 				VectorSelectorDetails: &VectorSelectorDetails{
@@ -351,6 +360,26 @@ func TestVectorSelector_Equivalence(t *testing.T) {
 					},
 					ExpressionPosition:     PositionRange{Start: 1, End: 2},
 					ReturnSampleTimestamps: true,
+				},
+			},
+			expectEquivalent: false,
+		},
+		"one returning start timestamps, one not": {
+			a: &VectorSelector{
+				VectorSelectorDetails: &VectorSelectorDetails{
+					Matchers: []LabelMatcher{
+						{Name: "__name__", Type: labels.MatchEqual, Value: "foo"},
+					},
+					ExpressionPosition: PositionRange{Start: 1, End: 2},
+				},
+			},
+			b: &VectorSelector{
+				VectorSelectorDetails: &VectorSelectorDetails{
+					Matchers: []LabelMatcher{
+						{Name: "__name__", Type: labels.MatchEqual, Value: "foo"},
+					},
+					ExpressionPosition:    PositionRange{Start: 1, End: 2},
+					ReturnStartTimestamps: true,
 				},
 			},
 			expectEquivalent: false,

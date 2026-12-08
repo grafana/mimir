@@ -80,6 +80,10 @@ func TestQuerySplitting_OurTestCases(t *testing.T) {
 
 			for _, testFile := range allTests {
 				t.Run(testFile, func(t *testing.T) {
+					if strings.Contains(testFile, "start_timestamp") {
+						t.Skip("start_timestamp tests require start timestamps to be stored and enabled for each query, which this test doesn't do")
+					}
+
 					enableDelayedNameRemoval := strings.Contains(testFile, "name_label_dropping") || strings.Contains(testFile, "delayed_name_removal_enabled")
 					selectedEngine := engine
 					selectedCache := cacheBackend
