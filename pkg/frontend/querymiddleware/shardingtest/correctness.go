@@ -964,8 +964,8 @@ func testQueryShardingFunctionCorrectness(t *testing.T, runTestCase functionCorr
 		"step":   {},
 		"time":   {},
 		"vector": {},
-		// start_timestamp is an experimental upstream function that MQE does not implement yet,
-		// so we cannot run a sharding correctness test case for it.
+		// start_timestamp is an experimental upstream function that only returns results for samples with start timestamps,
+		// and this test's data has none, so we cannot run a meaningful sharding correctness test case for it.
 		"start_timestamp": {},
 		// integral is an experimental upstream function that MQE does not implement yet,
 		// so we cannot run a sharding correctness test case for it.

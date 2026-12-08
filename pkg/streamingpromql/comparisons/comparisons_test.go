@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +26,25 @@ const (
 	prometheusEngineName = "Prometheus' engine"
 	mimirEngineName      = "Mimir's engine"
 )
+
+// useStartTimestampsEngine makes every query use sample start timestamps, like the X-Prometheus-Use-Start-Timestamps
+// header does, as neither engine uses them by default.
+type useStartTimestampsEngine struct {
+	promql.QueryEngine
+}
+
+func (e useStartTimestampsEngine) NewInstantQuery(ctx context.Context, q storage.Queryable, _ promql.QueryOpts, qs string, ts time.Time) (promql.Query, error) {
+	return e.QueryEngine.NewInstantQuery(ctx, q, startTimestampsQueryOpts(), qs, ts)
+}
+
+func (e useStartTimestampsEngine) NewRangeQuery(ctx context.Context, q storage.Queryable, _ promql.QueryOpts, qs string, start, end time.Time, interval time.Duration) (promql.Query, error) {
+	return e.QueryEngine.NewRangeQuery(ctx, q, startTimestampsQueryOpts(), qs, start, end, interval)
+}
+
+func startTimestampsQueryOpts() promql.QueryOpts {
+	useStartTimestamps := true
+	return types.NewMimirQueryOpts(false, 0, &useStartTimestamps, nil)
+}
 
 // This test runs the test cases defined upstream in https://github.com/prometheus/prometheus/tree/main/promql/testdata and copied to testdata/upstream.
 // Test cases that are not supported by the streaming engine are commented out (or, if the entire file is not supported, .disabled is appended to the file name).
@@ -146,8 +166,21 @@ func TestOurTestCases(t *testing.T) {
 				prometheusEngineToTest = prometheusEngineWithDelayedNameRemoval
 			}
 
+			runTest := promqltest.RunTest
+			if strings.HasPrefix(path.Base(testFile), "start_timestamp") {
+				mimirEngineToTest = useStartTimestampsEngine{mimirEngineToTest}
+				prometheusEngineToTest = useStartTimestampsEngine{prometheusEngineToTest}
+
+				// The default test storage doesn't store start timestamps.
+				runTest = func(t testing.TB, input string, engine promql.QueryEngine) {
+					promqltest.RunTestWithStorage(t, input, engine, func(t testing.TB) storage.Storage {
+						return promqltest.NewBuiltinTestStorage(t)
+					})
+				}
+			}
+
 			t.Run(mimirEngineName, func(t *testing.T) {
-				promqltest.RunTest(t, testScript, mimirEngineToTest)
+				runTest(t, testScript, mimirEngineToTest)
 			})
 
 			// Run the tests against Prometheus' engine to ensure our test cases are valid.
@@ -156,7 +189,7 @@ func TestOurTestCases(t *testing.T) {
 					t.Skip("disabled for Prometheus' engine due to bug in Prometheus' engine")
 				}
 
-				promqltest.RunTest(t, testScript, prometheusEngineToTest)
+				runTest(t, testScript, prometheusEngineToTest)
 			})
 		})
 	}

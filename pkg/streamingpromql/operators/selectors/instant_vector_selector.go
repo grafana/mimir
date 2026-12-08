@@ -113,7 +113,7 @@ func (v *InstantVectorSelector) NextSeries(ctx context.Context) (types.InstantVe
 	stepIndex := -1
 	for stepT := v.Selector.TimeRange.StartT; stepT <= v.Selector.TimeRange.EndT; stepT += v.Selector.TimeRange.IntervalMilliseconds {
 		stepIndex++
-		var t int64
+		var st, t int64
 		var f float64
 		var h *histogram.FloatHistogram
 		// hInterpolated is true when h is a freshly-interpolated histogram (not a source sample),
@@ -138,6 +138,9 @@ func (v *InstantVectorSelector) NextSeries(ctx context.Context) (types.InstantVe
 			}
 		case chunkenc.ValFloat:
 			t, f = v.memoizedIterator.At()
+			if v.Selector.ReturnStartTimestamps && t <= ts {
+				st = v.memoizedIterator.AtST()
+			}
 		case chunkenc.ValHistogram, chunkenc.ValFloatHistogram:
 			if atT := v.memoizedIterator.AtT(); atT == lastHistogramT && lastHistogram != nil {
 				// We're still looking at the last histogram we used, don't bother creating another FloatHistogram yet as we might not need it.
@@ -145,6 +148,9 @@ func (v *InstantVectorSelector) NextSeries(ctx context.Context) (types.InstantVe
 				t, h = atT, lastHistogram
 			} else {
 				t, h = v.memoizedIterator.AtFloatHistogram()
+			}
+			if v.Selector.ReturnStartTimestamps && t <= ts {
+				st = v.memoizedIterator.AtST()
 			}
 
 		default:
@@ -163,9 +169,7 @@ func (v *InstantVectorSelector) NextSeries(ctx context.Context) (types.InstantVe
 				rightH = h
 			}
 
-			// The leading start-timestamp return value is ignored: MQE does not yet support
-			// per-sample start timestamps, so we preserve the existing look-back behaviour.
-			_, t, f, h, ok = v.memoizedIterator.PeekPrev()
+			st, t, f, h, ok = v.memoizedIterator.PeekPrev()
 			if !ok || t <= ts-v.Selector.LookbackDelta.Milliseconds() {
 				continue
 			}
@@ -232,7 +236,11 @@ func (v *InstantVectorSelector) NextSeries(ctx context.Context) (types.InstantVe
 			continue
 		}
 
-		if v.ReturnSampleTimestamps || (v.ReturnSampleTimestampsPreserveHistograms && h == nil) {
+		if v.Selector.ReturnStartTimestamps {
+			// start_timestamp() returns the sample's start timestamp, which is zero when the sample has none.
+			f = float64(st) / 1000
+			h = nil
+		} else if v.ReturnSampleTimestamps || (v.ReturnSampleTimestampsPreserveHistograms && h == nil) {
 			f = float64(t) / 1000
 			h = nil
 		}

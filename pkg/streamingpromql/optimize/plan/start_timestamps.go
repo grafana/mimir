@@ -8,17 +8,22 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
+	"github.com/grafana/mimir/pkg/streamingpromql/operators/functions"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize"
 	"github.com/grafana/mimir/pkg/streamingpromql/planning"
 	"github.com/grafana/mimir/pkg/streamingpromql/planning/core"
 )
 
-// StartTimestampsOptimizationPass marks the range vector selectors whose sample start timestamps are read by the
+// StartTimestampsOptimizationPass marks the selectors whose sample start timestamps are read by the
 // function that consumes them, so that only those selectors collect start timestamps.
 //
 // It follows the Prometheus engine: a matrix selector collects start timestamps only when it is the direct argument
 // of rate, increase, irate or resets. Selectors inside subqueries are marked too, but a subquery's own output carries
 // no start timestamps.
+//
+// A vector selector collects start timestamps only when it is the direct argument of start_timestamp.
+// Any other start_timestamp call, or any call when the query doesn't use start timestamps, returns an empty result,
+// so the pass replaces it with a no-op.
 //
 // It must run after range vector splitting, which leaves rate and increase unsplit while start timestamps are
 // enabled, and before common subexpression elimination, which merges the hint when it shares a selector.
@@ -45,23 +50,56 @@ func (s *StartTimestampsOptimizationPass) Name() string {
 }
 
 func (s *StartTimestampsOptimizationPass) Apply(_ context.Context, plan *planning.QueryPlan, maximumSupportedQueryPlanVersion planning.QueryPlanVersion) (*planning.QueryPlan, error) {
-	if !plan.Parameters.StartTimestampsRequested() {
-		return plan, nil
-	}
+	enabled := plan.Parameters.StartTimestampsEnabled(maximumSupportedQueryPlanVersion)
 
-	if !plan.Parameters.StartTimestampsEnabled(maximumSupportedQueryPlanVersion) {
+	if plan.Parameters.StartTimestampsRequested() && !enabled {
 		// Queriers that don't support the hint would ignore it, so don't set it.
 		s.notApplied.WithLabelValues("plan_version").Inc()
-		return plan, nil
 	}
 
-	s.applyToNode(plan.Root)
+	replacement, err := s.applyToNode(plan.Root, enabled)
+	if err != nil {
+		return nil, err
+	}
+
+	if replacement != nil {
+		plan.Root = replacement
+	}
 
 	return plan, nil
 }
 
-func (s *StartTimestampsOptimizationPass) applyToNode(node planning.Node) {
-	if f, ok := node.(*core.FunctionCall); ok && core.ReadsStartTimestamps(f.Function) {
+// applyToNode marks the selectors below node, and returns a replacement for node if node must be replaced.
+func (s *StartTimestampsOptimizationPass) applyToNode(node planning.Node, enabled bool) (planning.Node, error) {
+	for idx := range node.ChildCount() {
+		replacement, err := s.applyToNode(node.Child(idx), enabled)
+		if err != nil {
+			return nil, err
+		}
+
+		if replacement != nil {
+			if err := node.ReplaceChild(idx, replacement); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	f, isFunctionCall := node.(*core.FunctionCall)
+	if !isFunctionCall {
+		return nil, nil
+	}
+
+	if f.Function == functions.FUNCTION_START_TIMESTAMP {
+		if vs, ok := f.Args[0].(*core.VectorSelector); ok && enabled {
+			vs.ReturnStartTimestamps = true
+			s.selectorsMarked.Inc()
+			return nil, nil
+		}
+
+		return &core.NoOp{NoOpDetails: &core.NoOpDetails{}}, nil
+	}
+
+	if enabled && core.ReadsStartTimestamps(f.Function) {
 		// The anchored and smoothed modifiers aren't supported yet: the Prometheus engine ignores start timestamps
 		// in anchored and smoothed rate and increase, and anchored resets needs its own support.
 		// Selectors created by subquery spin-off stand in for a subquery, whose output has no start timestamps.
@@ -71,7 +109,5 @@ func (s *StartTimestampsOptimizationPass) applyToNode(node planning.Node) {
 		}
 	}
 
-	for child := range planning.ChildrenIter(node) {
-		s.applyToNode(child)
-	}
+	return nil, nil
 }

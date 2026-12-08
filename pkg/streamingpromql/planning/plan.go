@@ -111,7 +111,12 @@ const QueryPlanV21 = QueryPlanVersion(21)
 // QueryPlanV22 introduces the ReturnStartTimestamps hint on matrix selectors.
 const QueryPlanV22 = QueryPlanVersion(22)
 
-var MaximumSupportedQueryPlanVersion = QueryPlanV22
+// QueryPlanV23 introduces the start_timestamp function and the ReturnStartTimestamps hint on vector selectors.
+// Queriers that do not support this version would not know the function, or would ignore the hint and return
+// the wrong values.
+const QueryPlanV23 = QueryPlanVersion(23)
+
+var MaximumSupportedQueryPlanVersion = QueryPlanV23
 
 type QueryPlan struct {
 	Root       Node
@@ -130,8 +135,8 @@ type QueryParameters struct {
 	EnableDelayedNameRemoval bool
 	LookbackDelta            time.Duration
 	// UseStartTimestamps is the query's override of whether PromQL functions use sample start timestamps,
-	// or nil if the query has none. MQE uses it to decide which selectors collect start timestamps, but its
-	// functions don't read them yet.
+	// or nil if the query has none. MQE uses it to decide which selectors collect start timestamps, but only
+	// start_timestamp() reads them so far.
 	UseStartTimestamps *bool
 	Explain            []types.ExplainValue
 
