@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -2258,6 +2259,158 @@ func TestMultitenantCompactor_StartBlockUpload_NoCompact(t *testing.T) {
 			assert.Positive(t, mark.NoCompactTime)
 		})
 	}
+}
+
+func newNoCompactTestMeta(blockID string) block.Meta {
+	return block.Meta{
+		BlockMeta: tsdb.BlockMeta{
+			ULID:    ulid.MustParse(blockID),
+			Version: block.TSDBVersion1,
+			MinTime: 1000,
+			MaxTime: 2000,
+		},
+		Thanos: block.ThanosMeta{
+			Files: []block.File{
+				{RelPath: "index", SizeBytes: 1},
+				{RelPath: "chunks/000001", SizeBytes: 2},
+			},
+		},
+	}
+}
+
+func readUploadResponseBody(t *testing.T, resp *http.Response) string {
+	t.Helper()
+
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	return string(body)
+}
+
+// metaUploadTripwire records which marker objects are missing each time meta.json is uploaded.
+type metaUploadTripwire struct {
+	metaPath    string
+	markerPaths []string
+	failFirst   error
+	inmem       *objstore.InMemBucket
+
+	fired   int
+	missing []string
+	errs    []error
+}
+
+func (w *metaUploadTripwire) inject(ctx context.Context) func(bucket.Operation, string) error {
+	return func(op bucket.Operation, name string) error {
+		if op != bucket.OpUpload || name != w.metaPath {
+			return nil
+		}
+		w.fired++
+		for _, p := range w.markerPaths {
+			ok, err := w.inmem.Exists(ctx, p)
+			if err != nil {
+				w.errs = append(w.errs, err)
+				continue
+			}
+			if !ok {
+				w.missing = append(w.missing, p)
+			}
+		}
+		if w.fired == 1 {
+			return w.failFirst
+		}
+		return nil
+	}
+}
+
+func (w *metaUploadTripwire) assertMarkersPrecededMeta(t *testing.T, expFired int) {
+	t.Helper()
+
+	require.NoError(t, errors.Join(w.errs...))
+	assert.Equal(t, expFired, w.fired, "meta.json uploads")
+	assert.Empty(t, w.missing, "markers missing when meta.json was uploaded")
+}
+
+func TestMultitenantCompactor_NoCompactMarkersPrecedeMeta(t *testing.T) {
+	const blockID = "01G3FZ0JWJYJC0ZM6Y9778P6KD"
+	const (
+		metaPath           = "test/" + blockID + "/meta.json"
+		uploadingMetaPath  = "test/" + blockID + "/uploading-meta.json"
+		validationPath     = "test/" + blockID + "/validation.json"
+		perBlockMarkerPath = "test/" + blockID + "/no-compact-mark.json"
+		globalMarkerPath   = "test/markers/" + blockID + "-no-compact-mark.json"
+	)
+	meta := newNoCompactTestMeta(blockID)
+
+	newCompactor := func(t *testing.T, failFirstMeta error) (*MultitenantCompactor, *objstore.InMemBucket, *metaUploadTripwire) {
+		t.Helper()
+		tw := &metaUploadTripwire{
+			metaPath:    metaPath,
+			markerPaths: []string{perBlockMarkerPath, globalMarkerPath},
+			failFirst:   failFirstMeta,
+		}
+		c, inmem := newNoCompactTestCompactor(t, tw.inject(t.Context()))
+		tw.inmem = inmem
+		return c, inmem, tw
+	}
+
+	startHinted := func(t *testing.T, c *MultitenantCompactor) {
+		t.Helper()
+		resp := startUploadRequest(t, c, blockID, "no-compact=true", meta)
+		body := readUploadResponseBody(t, resp)
+		require.Equal(t, http.StatusOK, resp.StatusCode, body)
+		require.Equal(t, []string{"true"}, resp.Header.Values("X-Mimir-No-Compact"))
+	}
+
+	t.Run("sync finish", func(t *testing.T) {
+		c, inmem, tw := newCompactor(t, nil)
+		startHinted(t, c)
+
+		resp := finishUploadRequest(t, c, blockID)
+		body := readUploadResponseBody(t, resp)
+		require.Equal(t, http.StatusOK, resp.StatusCode, body)
+
+		tw.assertMarkersPrecededMeta(t, 1)
+		assert.Contains(t, inmem.Objects(), metaPath)
+		assert.NotContains(t, inmem.Objects(), uploadingMetaPath)
+	})
+
+	t.Run("async validation", func(t *testing.T) {
+		c, inmem, tw := newCompactor(t, nil)
+		startHinted(t, c)
+
+		marshalAndUploadJSON(t, inmem, validationPath, validationFile{})
+		userBkt := bucket.NewUserBucketClient("test", c.bucketClient, c.cfgProvider)
+		m := meta
+		c.validateAndCompleteBlockUpload(log.NewNopLogger(), "test", userBkt, ulid.MustParse(blockID), &m, func(context.Context) error { return nil })
+
+		tw.assertMarkersPrecededMeta(t, 1)
+		assert.Contains(t, inmem.Objects(), metaPath)
+		assert.NotContains(t, inmem.Objects(), validationPath)
+		assert.Contains(t, inmem.Objects(), perBlockMarkerPath)
+		assert.Contains(t, inmem.Objects(), globalMarkerPath)
+	})
+
+	t.Run("finish retried after meta.json upload failure", func(t *testing.T) {
+		c, inmem, tw := newCompactor(t, errors.New("injected error"))
+		startHinted(t, c)
+
+		resp := finishUploadRequest(t, c, blockID)
+		body := readUploadResponseBody(t, resp)
+		require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		assert.Regexp(t, `^internal server error \(id [0-9a-f]{16}\)\n$`, body)
+		assert.Contains(t, inmem.Objects(), perBlockMarkerPath)
+		assert.Contains(t, inmem.Objects(), globalMarkerPath)
+		assert.NotContains(t, inmem.Objects(), metaPath)
+
+		resp = finishUploadRequest(t, c, blockID)
+		body = readUploadResponseBody(t, resp)
+		require.Equal(t, http.StatusOK, resp.StatusCode, body)
+
+		tw.assertMarkersPrecededMeta(t, 2)
+		assert.Contains(t, inmem.Objects(), metaPath)
+		assert.Contains(t, inmem.Objects(), perBlockMarkerPath)
+		assert.Contains(t, inmem.Objects(), globalMarkerPath)
+	})
 }
 
 func uploadLocalFileToBucket(ctx context.Context, t *testing.T, bkt objstore.Bucket, src, dst string) {
