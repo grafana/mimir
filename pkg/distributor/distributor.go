@@ -1423,6 +1423,10 @@ func reusePrePushMergeSeen(seen map[prePushMergeSeenKey]prePushMergeSeenEntry) {
 // appears in at most one timeseries object, and the existing within-timeseries
 // dedup then handles any timestamp collisions that result from the merge.
 //
+// Timeseries objects are not merged if the result would have both float samples
+// and histograms, so a (label set, created timestamp) pair can appear in more
+// than one object when the client switches between floats and histograms.
+//
 // The merge is opt-in per tenant, gated behind the experimental
 // -distributor.merge-duplicate-timeseries flag. When it is disabled the
 // middleware is a no-op.
@@ -1477,23 +1481,43 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 			// A later timeseries merges into a kept one only when their label sets
 			// match. The created timestamp is part of the series' ingestion identity
 			// too, but it is already part of the key, so only the labels are compared
-			// here. Check the first index and then any collision overflow.
+			// here. Check the first index and then any collision overflow. match
+			// points at the bucket slot of the matching kept timeseries, so that the
+			// slot can be redirected below.
 			e, exists := seen[key]
-			firstIdx := -1
+			var match *int
 			if exists {
 				if slices.Equal(req.Timeseries[e.index].Labels, ts.Labels) {
-					firstIdx = e.index
+					match = &e.index
 				} else {
-					for _, candidate := range e.more {
-						if slices.Equal(req.Timeseries[candidate].Labels, ts.Labels) {
-							firstIdx = candidate
+					for i := range e.more {
+						if slices.Equal(req.Timeseries[e.more[i]].Labels, ts.Labels) {
+							match = &e.more[i]
 							break
 						}
 					}
 				}
 			}
 
-			if firstIdx < 0 {
+			// The ingester appends all float samples of a timeseries before its
+			// histograms, so merging a float timeseries with a histogram one could
+			// reorder the samples and make the ingester drop them as out of order.
+			// For example, a histogram followed by a float staleness marker would
+			// have the staleness marker appended first.
+			if match != nil &&
+				(len(req.Timeseries[*match].Samples) > 0 || len(ts.Samples) > 0) &&
+				(len(req.Timeseries[*match].Histograms) > 0 || len(ts.Histograms) > 0) {
+				// Keep this timeseries as the client sent it, and make it the merge
+				// target for its later duplicates instead of the earlier one, so that
+				// merging never moves samples before samples of the other type.
+				*match = kept
+				seen[key] = e
+				req.Timeseries[kept] = ts
+				kept++
+				continue
+			}
+
+			if match == nil {
 				// Keep this timeseries: either the key is new, or its label set
 				// collided under NonStableHash with kept ones without matching any of
 				// them. Record its compacted index so its own later duplicates still
@@ -1515,6 +1539,7 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 			// Merge samples, histograms and exemplars from the later timeseries into
 			// the first. The created timestamp is identical by construction, so it
 			// needs no reconciliation.
+			firstIdx := *match
 			req.Timeseries[firstIdx].Samples = append(req.Timeseries[firstIdx].Samples, ts.Samples...)
 			req.Timeseries[firstIdx].Histograms = append(req.Timeseries[firstIdx].Histograms, ts.Histograms...)
 			req.Timeseries[firstIdx].Exemplars = append(req.Timeseries[firstIdx].Exemplars, ts.Exemplars...)

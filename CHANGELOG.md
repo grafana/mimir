@@ -10,6 +10,7 @@
 * [ENHANCEMENT] Querier, query-frontend: Include `remoteResponseSeriesCount`, `remoteResponseSamplesCount`, `remoteResponseSeriesBytes`, and `remoteResponseSamplesBytes` in querier `evaluation stats` logs for data sent per remote evaluation sub-request, and aggregate received completion stats in frontend `query stats` logs. The two views can be correlated using `root_query_id`. #17619
 * [ENHANCEMENT] Querier: The experimental search API endpoint `/api/v1/search/metric_names` with `include_metadata=true` is now deterministic for which metadata record is returned for every request when a metric family has more than one record. The ingesters that answer must hold the same records. When Mimir can't fetch the metadata, the response trailer now includes a warning. #17614
 * [ENHANCEMENT] Querier: `/api/v1/metadata` with `limit_per_metric=1` and no `limit` returns the same metadata record for every request when a metric family has more than one record. Ingesters that answer must hold the same records. With `limit` set, the families and their records can change between requests, as before. #17614
+* [BUGFIX] Distributor: With the experimental `-distributor.merge-duplicate-timeseries` flag enabled, don't merge timeseries with float samples into timeseries with native histograms. The ingester appends the float samples of a timeseries before its histograms, so the merge could reorder samples and make the ingester drop them as out of order, for example a native histogram followed by a float staleness marker. #17664
 
 ## 3.3.0-rc.0
 
