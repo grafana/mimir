@@ -65,6 +65,22 @@ func TestTimeseriesFromPool(t *testing.T) {
 	}
 }
 
+func TestReuseTimeseries_ClearsLabelsUpToCapacity(t *testing.T) {
+	labels := []LabelAdapter{
+		{Name: "__name__", Value: "up"},
+		{Name: "job", Value: "test"},
+		{Name: "replica", Value: "r1"},
+	}
+	// Shrink the length without clearing the tail, as an in-place removal that doesn't zero the vacated slots would.
+	ts := &TimeSeries{Labels: labels[:1]}
+
+	ReuseTimeseries(ts)
+
+	// Every slot of the backing array must be cleared, including those past the length: they may still hold
+	// strings that point into a large request buffer, which the pooled series would otherwise keep alive.
+	require.Equal(t, make([]LabelAdapter, len(labels)), labels)
+}
+
 func TestReusePreallocTimeseries_DoesNotRetainUnmarshalBuffer(t *testing.T) {
 	src := &TimeSeries{
 		Labels: []LabelAdapter{
