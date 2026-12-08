@@ -1341,19 +1341,9 @@ func (d *Distributor) prePushSortAndFilterMiddleware(next PushFunc) PushFunc {
 	})
 }
 
-// prePushMergeSeenKey identifies a merge candidate by label-set hash and created
-// timestamp. The created timestamp is part of the key, not just of the equality
-// check, because a client can send many objects that share a label set but carry
-// distinct created timestamps: keying on the hash alone would funnel all of them
-// into one bucket and make the overflow scan below quadratic in their count.
-type prePushMergeSeenKey struct {
-	labelsHash       uint64
-	createdTimestamp int64
-}
-
-// prePushMergeSeenEntry tracks, for one prePushMergeSeenKey, the indexes of the
-// already-kept timeseries with that key. more is nil on the happy path and grows
-// only on a NonStableHash collision between different label sets.
+// prePushMergeSeenEntry tracks, for one label-set hash, the index of the latest
+// kept timeseries of each label set with that hash. more is nil on the happy path
+// and grows only on a NonStableHash collision between different label sets.
 type prePushMergeSeenEntry struct {
 	index int
 	more  []int
@@ -1361,7 +1351,7 @@ type prePushMergeSeenEntry struct {
 
 const (
 	// prePushMergeMaxCollisionCandidates bounds how many distinct label sets are
-	// tracked, and therefore compared, per prePushMergeSeenKey bucket. It counts
+	// tracked, and therefore compared, per label-set hash bucket. It counts
 	// the whole bucket: one primary index plus at most
 	// prePushMergeMaxCollisionCandidates-1 overflow indexes. NonStableHash is not
 	// collision resistant, and its name\xffvalue\xff encoding is ambiguous for
@@ -1391,14 +1381,14 @@ const (
 // prePushMergeMiddleware allocation-free on the no-duplicate happy path. It is a
 // pointer so that tests can substitute a pool they control.
 var prePushMergeSeenPool = &sync.Pool{
-	New: func() any { return make(map[prePushMergeSeenKey]prePushMergeSeenEntry) },
+	New: func() any { return make(map[uint64]prePushMergeSeenEntry) },
 }
 
 // reusePrePushMergeSeen returns seen to prePushMergeSeenPool, unless the request
 // that just used it grew it past prePushMergeMaxPooledSeenEntries. Maps in the
 // pool are always empty: this clears them on the way in rather than on the way
 // out, so no request ever pays to clear capacity that a larger one left behind.
-func reusePrePushMergeSeen(seen map[prePushMergeSeenKey]prePushMergeSeenEntry) {
+func reusePrePushMergeSeen(seen map[uint64]prePushMergeSeenEntry) {
 	if len(seen) > prePushMergeMaxPooledSeenEntries {
 		return
 	}
@@ -1415,13 +1405,21 @@ func reusePrePushMergeSeen(seen map[prePushMergeSeenKey]prePushMergeSeenEntry) {
 // silently dropped without incrementing cortex_discarded_samples_total (issue
 // #15550).
 //
-// The created timestamp is part of the merge identity because it drives
-// per-object created-timestamp zero-sample ingestion at the ingester: OTLP
-// created-timestamp handling emits one object per distinct created timestamp for
-// a label set, and each must reach the ingester separately to inject its own
-// zero sample. After this middleware, each (label set, created timestamp) pair
-// appears in at most one timeseries object, and the existing within-timeseries
-// dedup then handles any timestamp collisions that result from the merge.
+// The ingester appends samples in the order of the objects in the request, so a
+// timeseries object merges only into the latest kept object of its label set,
+// which never reorders the samples of the label set. The merge also requires:
+//   - The same created timestamp, because it drives per-object created-timestamp
+//     zero-sample ingestion at the ingester: OTLP created-timestamp handling emits
+//     one object per distinct created timestamp for a label set, and each must
+//     reach the ingester separately to inject its own zero sample.
+//   - Not having float samples in one object and histograms in the other. This
+//     follows the Remote-Write 2.0 specification, which requires a separate
+//     TimeSeries for float and histogram samples of the same series:
+//     https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#samples-and-histogram-samples
+//
+// When an object can't be merged, it becomes the merge target of its label set
+// instead. The existing within-timeseries dedup then handles any timestamp
+// collisions that result from the merges.
 //
 // The merge is opt-in per tenant, gated behind the experimental
 // -distributor.merge-duplicate-timeseries flag. When it is disabled the
@@ -1442,19 +1440,21 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 			return next(ctx, pushReq)
 		}
 
-		// seen maps a (label-set hash, created timestamp) key to the indexes of the
-		// already-kept timeseries with that key. Almost always a key maps to a single
-		// index, so the happy path stores just that index and allocates nothing extra.
-		// When several kept series share a key (a NonStableHash collision between
-		// different label sets), the remaining indexes are tracked in more
-		// (allocated only then) up to prePushMergeMaxCollisionCandidates per key, so
-		// every distinct label set is still deduplicated independently.
+		// seen maps a label-set hash to the index of the latest kept timeseries of
+		// each label set with that hash. Almost always a hash maps to a single label
+		// set, so the happy path stores just that index and allocates nothing extra.
+		// When several label sets share a hash (a NonStableHash collision), the
+		// remaining indexes are tracked in more (allocated only then) up to
+		// prePushMergeMaxCollisionCandidates per hash, so every distinct label set
+		// is still deduplicated independently. A label set occupies one slot no
+		// matter how many objects or created timestamps it has, because a new kept
+		// object of the label set replaces the earlier one in its slot.
 		//
 		// The map is pooled and reused across requests because this runs on the
 		// distributor's hottest path: a fresh map per push would allocate one bucket
 		// (and its overflow buckets) for every series even when nothing is merged.
 		// Maps in the pool are always empty, so there is nothing to clear here.
-		seen := prePushMergeSeenPool.Get().(map[prePushMergeSeenKey]prePushMergeSeenEntry)
+		seen := prePushMergeSeenPool.Get().(map[uint64]prePushMergeSeenEntry)
 		defer reusePrePushMergeSeen(seen)
 
 		// Surviving timeseries are compacted towards the front of req.Timeseries as
@@ -1469,31 +1469,29 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 
 		for tsIdx := 0; tsIdx < len(req.Timeseries); tsIdx++ {
 			ts := req.Timeseries[tsIdx]
-			key := prePushMergeSeenKey{
-				labelsHash:       mimirpb.NonStableHash(ts.Labels),
-				createdTimestamp: ts.CreatedTimestamp,
-			}
+			key := mimirpb.NonStableHash(ts.Labels)
 
-			// A later timeseries merges into a kept one only when their label sets
-			// match. The created timestamp is part of the series' ingestion identity
-			// too, but it is already part of the key, so only the labels are compared
-			// here. Check the first index and then any collision overflow.
+			// Find the latest kept timeseries with the same label set. Check the
+			// first index and then any collision overflow. match points at the
+			// bucket slot of the matching kept timeseries, so that the slot can be
+			// redirected below.
 			e, exists := seen[key]
-			firstIdx := -1
+			var match *int
 			if exists {
 				if slices.Equal(req.Timeseries[e.index].Labels, ts.Labels) {
-					firstIdx = e.index
+					match = &e.index
 				} else {
-					for _, candidate := range e.more {
-						if slices.Equal(req.Timeseries[candidate].Labels, ts.Labels) {
-							firstIdx = candidate
+					for i := range e.more {
+						if slices.Equal(req.Timeseries[e.more[i]].Labels, ts.Labels) {
+							match = &e.more[i]
 							break
 						}
 					}
 				}
 			}
 
-			if firstIdx < 0 {
+			switch {
+			case match == nil:
 				// Keep this timeseries: either the key is new, or its label set
 				// collided under NonStableHash with kept ones without matching any of
 				// them. Record its compacted index so its own later duplicates still
@@ -1507,31 +1505,64 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 					e.more = append(e.more, kept)
 					seen[key] = e
 				}
-				req.Timeseries[kept] = ts
-				kept++
+
+			// The created timestamp is part of the series' ingestion identity, so
+			// objects with different created timestamps are never merged.
+			//
+			// The ingester appends all float samples of a timeseries before its
+			// histograms, so merging a float timeseries with a histogram one could
+			// reorder the samples and make the ingester drop them as out of order.
+			// For example, a histogram followed by a float staleness marker would
+			// have the staleness marker appended first. A timeseries with only
+			// exemplars doesn't move any samples, so it still merges, even with a
+			// timeseries that has both floats and histograms.
+			case req.Timeseries[*match].CreatedTimestamp != ts.CreatedTimestamp ||
+				(len(req.Timeseries[*match].Samples) > 0 && len(ts.Histograms) > 0) ||
+				(len(req.Timeseries[*match].Histograms) > 0 && len(ts.Samples) > 0):
+				// Keep this timeseries as the client sent it, and make it the merge
+				// target for its later duplicates instead of the earlier one. Merging
+				// a later duplicate into the earlier one would move its samples before
+				// the samples of this one.
+				*match = kept
+				seen[key] = e
+
+			default:
+				// Merge samples, histograms and exemplars from the later timeseries into
+				// the kept one. The created timestamp is identical, so it needs no
+				// reconciliation.
+				targetIdx := *match
+				req.Timeseries[targetIdx].Samples = append(req.Timeseries[targetIdx].Samples, ts.Samples...)
+				req.Timeseries[targetIdx].Histograms = append(req.Timeseries[targetIdx].Histograms, ts.Histograms...)
+				req.Timeseries[targetIdx].Exemplars = append(req.Timeseries[targetIdx].Exemplars, ts.Exemplars...)
+				// Invalidate the marshal cache after merging — without this,
+				// Size()/Marshal() return stale pre-merge bytes and drop the
+				// merged histograms/exemplars.
+				req.Timeseries[targetIdx].SamplesUpdated()
+
+				// Nil out slices that were shallow-copied into the surviving timeseries
+				// BEFORE returning the source to the pool. Without this, the pool can
+				// reuse the source's backing arrays while the surviving timeseries still
+				// references them, corrupting histogram/exemplar data under concurrent
+				// pool reuse.
+				req.Timeseries[tsIdx].Samples = nil
+				req.Timeseries[tsIdx].Histograms = nil
+				req.Timeseries[tsIdx].Exemplars = nil
+				mimirpb.ReusePreallocTimeseries(&req.Timeseries[tsIdx])
+				// Clear the vacated slot, so the pooled slice doesn't keep references
+				// to its former contents.
+				req.Timeseries[tsIdx] = mimirpb.PreallocTimeseries{}
 				continue
 			}
 
-			// Merge samples, histograms and exemplars from the later timeseries into
-			// the first. The created timestamp is identical by construction, so it
-			// needs no reconciliation.
-			req.Timeseries[firstIdx].Samples = append(req.Timeseries[firstIdx].Samples, ts.Samples...)
-			req.Timeseries[firstIdx].Histograms = append(req.Timeseries[firstIdx].Histograms, ts.Histograms...)
-			req.Timeseries[firstIdx].Exemplars = append(req.Timeseries[firstIdx].Exemplars, ts.Exemplars...)
-			// Invalidate the marshal cache after merging — without this,
-			// Size()/Marshal() return stale pre-merge bytes and drop the
-			// merged histograms/exemplars.
-			req.Timeseries[firstIdx].SamplesUpdated()
-
-			// Nil out slices that were shallow-copied into the surviving timeseries
-			// BEFORE returning the source to the pool. Without this, the pool can
-			// reuse the source's backing arrays while the surviving timeseries still
-			// references them, corrupting histogram/exemplar data under concurrent
-			// pool reuse.
-			req.Timeseries[tsIdx].Samples = nil
-			req.Timeseries[tsIdx].Histograms = nil
-			req.Timeseries[tsIdx].Exemplars = nil
-			mimirpb.ReusePreallocTimeseries(&req.Timeseries[tsIdx])
+			req.Timeseries[kept] = ts
+			// Clear the vacated slot, so the pooled slice doesn't keep references
+			// to its former contents. The slot is only vacated if the timeseries
+			// moved, and its contents now belong to the kept slot, so they must not
+			// be returned to the pools.
+			if kept != tsIdx {
+				req.Timeseries[tsIdx] = mimirpb.PreallocTimeseries{}
+			}
+			kept++
 		}
 
 		req.Timeseries = req.Timeseries[:kept]
