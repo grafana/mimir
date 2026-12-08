@@ -268,6 +268,7 @@
 * [BUGFIX] Querier: Return the same value for a series every time when two samples of the series have the same timestamp but different values and come from different store-gateways, or from ingesters and store-gateways. Previously, the value depended on which response arrived first. #17249
 * [BUGFIX] MQE: Return the input series unchanged from the experimental `info()` function on the query-frontend when the first argument has no metric selectors after optimization and produces no `job` or `instance` labels, as in `info(vector(1))` or `info(metric{a="1", a="2"} or vector(1))`. #17643
 * [BUGFIX] Query-frontend: Fix `blocked_requests` rules with multiple `query_params` blocking a request when any one of the query params matched, instead of requiring all of them to match as documented. An invalid regular expression in one of the query params now prevents the rule from matching. #TBD
+* [BUGFIX] Query-frontend: Fix `blocked_requests` rules with multiple `query_params` blocking a request when any one of the query params matched, instead of requiring all of them to match as documented. An invalid regular expression in one of the query params now prevents the rule from matching. #17660
 
 ### Mixin
 
