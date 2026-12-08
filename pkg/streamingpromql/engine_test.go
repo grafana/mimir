@@ -2240,6 +2240,22 @@ func getHistogram(t *testing.T, reg *prometheus.Registry, name string) *dto.Hist
 	return m[0].Histogram
 }
 
+func TestEngine_AcquireQuerySlot(t *testing.T) {
+	opts := NewTestEngineOpts()
+	tracker := &testQueryTracker{}
+	opts.ActiveQueryTracker = tracker
+	planner, err := NewQueryPlanner(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
+	require.NoError(t, err)
+	engine, err := NewEngine(opts, stats.NewQueryMetrics(nil), planner)
+	require.NoError(t, err)
+
+	release, err := engine.AcquireQuerySlot(t.Context(), "up")
+	require.NoError(t, err)
+	require.Equal(t, []trackedQuery{{expr: "up", stage: "cost-estimation"}}, tracker.queries)
+	release()
+	require.Equal(t, []trackedQuery{{expr: "up", stage: "cost-estimation", deleted: true}}, tracker.queries)
+}
+
 func TestActiveQueryTracker_SuccessfulQuery(t *testing.T) {
 	opts := NewTestEngineOpts()
 	tracker := &testQueryTracker{}
@@ -3519,9 +3535,9 @@ func TestHistogramAnnotations(t *testing.T) {
 			expectedInfoAnnotations: []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) (1:25)`},
 			expectedInfoAnnotationsDelayedNameRemovalEnabled:                []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) for metric name "series" (1:25)`},
 			expectedInfoAnnotationsPrometheus:                               []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile), from buckets 1 to +Inf, with a max diff of 1, over 1 samples from 1970-01-01T00:01:00Z to 1970-01-01T00:01:00Z (1:25)`},
-			expectedInfoAnnotationsPrometheusRange:                          []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile), from buckets 1 to +Inf, with a max diff of 1, over 10 samples from 1970-01-01T00:01:00Z to 1970-01-01T00:03:00Z (1:25)`},
+			expectedInfoAnnotationsPrometheusRange:                          []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile), from buckets 1 to +Inf, with a max diff of 1, over 3 samples from 1970-01-01T00:01:00Z to 1970-01-01T00:03:00Z (1:25)`},
 			expectedInfoAnnotationsDelayedNameRemovalEnabledPrometheus:      []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) for metric name "series", from buckets 1 to +Inf, with a max diff of 1, over 1 samples from 1970-01-01T00:01:00Z to 1970-01-01T00:01:00Z (1:25)`},
-			expectedInfoAnnotationsDelayedNameRemovalEnabledPrometheusRange: []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) for metric name "series", from buckets 1 to +Inf, with a max diff of 1, over 10 samples from 1970-01-01T00:01:00Z to 1970-01-01T00:03:00Z (1:25)`},
+			expectedInfoAnnotationsDelayedNameRemovalEnabledPrometheusRange: []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) for metric name "series", from buckets 1 to +Inf, with a max diff of 1, over 3 samples from 1970-01-01T00:01:00Z to 1970-01-01T00:03:00Z (1:25)`},
 			skipComparingAnnotationsWithPrometheus:                          true,
 		},
 		"both mixed classic+native histogram and invalid quantile warnings": {
@@ -6416,6 +6432,7 @@ func TestEvaluationStatsReportsRootQueryID(t *testing.T) {
 			require.NoError(t, res.Err)
 
 			require.Contains(t, logs.String(), `msg="evaluation stats"`)
+			require.NotContains(t, logs.String(), "remoteResponse")
 
 			if withRootQueryID {
 				require.Contains(t, logs.String(), "root_query_id="+rootQueryID)

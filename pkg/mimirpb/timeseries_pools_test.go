@@ -6,8 +6,10 @@ package mimirpb
 
 import (
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTimeseriesFromPool(t *testing.T) {
@@ -61,4 +63,72 @@ func TestTimeseriesFromPool(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestReuseTimeseries_ClearsLabelsUpToCapacity(t *testing.T) {
+	labels := []LabelAdapter{
+		{Name: "__name__", Value: "up"},
+		{Name: "job", Value: "test"},
+		{Name: "replica", Value: "r1"},
+	}
+	// Shrink the length without clearing the tail, as an in-place removal that doesn't zero the vacated slots would.
+	ts := &TimeSeries{Labels: labels[:1]}
+
+	ReuseTimeseries(ts)
+
+	// Every slot of the backing array must be cleared, including those past the length: they may still hold
+	// strings that point into a large request buffer, which the pooled series would otherwise keep alive.
+	require.Equal(t, make([]LabelAdapter, len(labels)), labels)
+}
+
+func TestReusePreallocTimeseries_DoesNotRetainUnmarshalBuffer(t *testing.T) {
+	src := &TimeSeries{
+		Labels: []LabelAdapter{
+			{Name: "__name__", Value: "up"},
+			{Name: "cluster", Value: "a"},
+			{Name: "job", Value: "test"},
+			{Name: "replica", Value: "r1"},
+		},
+		Samples: []Sample{{Value: 1, TimestampMs: 1}},
+	}
+
+	for _, tc := range []struct {
+		name   string
+		modify func(p *PreallocTimeseries)
+	}{
+		{"RemoveLabel of the last label", func(p *PreallocTimeseries) { p.RemoveLabel("replica") }},
+		{"RemoveLabel of a middle label", func(p *PreallocTimeseries) { p.RemoveLabel("cluster") }},
+		{"RemoveEmptyLabelValues", func(p *PreallocTimeseries) {
+			p.Labels[1].Value = ""
+			p.RemoveEmptyLabelValues()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf, err := src.Marshal()
+			require.NoError(t, err)
+
+			var p PreallocTimeseries
+			require.NoError(t, p.Unmarshal(buf, nil, nil, false))
+			ts := p.TimeSeries
+			tc.modify(&p)
+			ReusePreallocTimeseries(&p)
+
+			// The unmarshalled label strings point into buf. Once the series is back in the pool, no slot of its
+			// labels backing array may still reference buf, or the pooled series keeps the whole request buffer alive.
+			for i, l := range ts.Labels[:cap(ts.Labels)] {
+				assert.Falsef(t, pointsInto(l.Name, buf), "label %d name still references the unmarshal buffer", i)
+				assert.Falsef(t, pointsInto(l.Value, buf), "label %d value still references the unmarshal buffer", i)
+			}
+		})
+	}
+}
+
+// pointsInto returns whether the bytes of s are located inside buf.
+func pointsInto(s string, buf []byte) bool {
+	if len(s) == 0 || len(buf) == 0 {
+		return false
+	}
+	start := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+	bufStart := uintptr(unsafe.Pointer(unsafe.SliceData(buf)))
+	return start >= bufStart && start < bufStart+uintptr(len(buf))
 }

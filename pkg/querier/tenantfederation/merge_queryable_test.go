@@ -1069,6 +1069,8 @@ type searchableTenantQueryable struct {
 	// metadataByTenant, when set, makes the per-tenant querier satisfy the
 	// metric-metadata fetcher so mergeQuerier.FetchMetricMetadata can be tested.
 	metadataByTenant map[string]map[string]metadata.Metadata
+	// metadataErrByTenant makes the metadata fetch of a tenant fail.
+	metadataErrByTenant map[string]error
 
 	// mu guards valueNamesObservedByTenant against concurrent updates
 	// from the federation fan-out goroutines.
@@ -1154,6 +1156,9 @@ func (q *searchableTenantQuerier) SearchLabelValues(ctx context.Context, name st
 
 func (q *searchableTenantQuerier) FetchMetricMetadata(ctx context.Context, names []string, _ [][]*labels.Matcher) (map[string]metadata.Metadata, error) {
 	tenantID, _ := tenant.TenantID(ctx)
+	if err := q.src.metadataErrByTenant[tenantID]; err != nil {
+		return nil, err
+	}
 	tenantMD := q.src.metadataByTenant[tenantID]
 	out := make(map[string]metadata.Metadata, len(names))
 	for _, n := range names {
@@ -1372,6 +1377,29 @@ func TestMergeQueryable_FetchMetricMetadata(t *testing.T) {
 			"shared":  {Type: model.MetricTypeCounter, Help: "from t1"},
 			"only_t2": {Type: model.MetricTypeGauge, Help: "t2 only"},
 		}, got)
+	})
+
+	t.Run("returns the metadata of the other tenants and the error of a failed tenant", func(t *testing.T) {
+		errT1 := errors.New("ingesters unavailable")
+		src := &searchableTenantQueryable{
+			metadataByTenant: map[string]map[string]metadata.Metadata{
+				"t1": {"shared": {Type: model.MetricTypeCounter, Help: "from t1"}},
+				"t2": {"shared": {Type: model.MetricTypeGauge, Help: "from t2"}},
+			},
+			metadataErrByTenant: map[string]error{"t1": errT1},
+		}
+		q := NewQueryable(src, false, defaultConcurrency, prometheus.NewRegistry(), log.NewNopLogger())
+
+		querier, err := q.Querier(0, 1000)
+		require.NoError(t, err)
+		defer querier.Close()
+		f := querier.(querierapi.MetricMetadataFetcher)
+
+		ctx := user.InjectOrgID(t.Context(), "t1|t2")
+		got, err := f.FetchMetricMetadata(ctx, []string{"shared"}, nil)
+		require.ErrorIs(t, err, errT1)
+		require.EqualError(t, err, "tenant t1: ingesters unavailable")
+		assert.Equal(t, map[string]metadata.Metadata{"shared": {Type: model.MetricTypeGauge, Help: "from t2"}}, got)
 	})
 
 	t.Run("forwards straight to the upstream when the request targets a single tenant", func(t *testing.T) {
@@ -1705,6 +1733,45 @@ func TestMergeQueryable_SearchLabelValues_SyntheticIDLabel_RespectsLimit(t *test
 	rs := s.SearchLabelValues(ctx, defaultTenantLabel, nil, &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: 2})
 	defer rs.Close()
 	assert.Equal(t, []string{"team-a", "team-b"}, drainSearchResultSet(t, rs))
+}
+
+func TestMergeQueryable_SearchLabelValues_SyntheticIDLabel_RespectsCursor(t *testing.T) {
+	src := &searchableTenantQueryable{}
+	q := NewQueryable(src, false, defaultConcurrency, prometheus.NewRegistry(), log.NewNopLogger())
+
+	querier, err := q.Querier(0, 1000)
+	require.NoError(t, err)
+	defer querier.Close()
+	s := querier.(searcher)
+
+	ctx := user.InjectOrgID(t.Context(), "team-a|team-b|team-c")
+
+	tests := []struct {
+		name        string
+		order       storage.Ordering
+		resumeAfter string
+		scoreAfter  float64
+		limit       int
+		want        []string
+	}{
+		{name: "OrderByValueAsc", order: storage.OrderByValueAsc, resumeAfter: "team-a", want: []string{"team-b", "team-c"}},
+		{name: "OrderByValueDesc", order: storage.OrderByValueDesc, resumeAfter: "team-c", want: []string{"team-b", "team-a"}},
+		{name: "OrderByScoreDesc", order: storage.OrderByScoreDesc, resumeAfter: "team-a", scoreAfter: 1, want: []string{"team-b", "team-c"}},
+		{name: "OrderByValueDesc applies the cursor before the limit", order: storage.OrderByValueDesc, resumeAfter: "team-c", limit: 1, want: []string{"team-b"}},
+		{name: "OrderByScoreDesc applies the cursor before the limit", order: storage.OrderByScoreDesc, resumeAfter: "team-a", scoreAfter: 1, limit: 1, want: []string{"team-b"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			params, err := streaminglabelvalues.NewParams(nil, true, streaminglabelvalues.FuzzAlgSubsequence, 0)
+			require.NoError(t, err)
+			params, err = params.WithCursor(tc.resumeAfter, tc.scoreAfter)
+			require.NoError(t, err)
+
+			rs := s.SearchLabelValues(ctx, defaultTenantLabel, params, &storage.SearchHints{OrderBy: tc.order, Limit: tc.limit})
+			defer rs.Close()
+			assert.Equal(t, tc.want, drainSearchResultSet(t, rs))
+		})
+	}
 }
 
 // TestMergeQueryable_SearchLabelValues_SyntheticIDLabel_BypassNotInjected

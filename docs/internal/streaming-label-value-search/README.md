@@ -202,7 +202,10 @@ Metadata is fetched from the ingesters (keyed by metric name, independent of the
 query time range), so it is always current rather than tied to the searched
 window. It is **best-effort**: metadata is optional per result, so a fetch
 failure, or a metric that no ingester currently holds metadata for, simply leaves
-results un-enriched, exactly like a metric that has no metadata.
+results un-enriched. A fetch failure also adds a warning to the response
+trailer, so the client knows that a fetch failed and that some results can have
+no metadata. With tenant federation, a failed tenant fetch adds the warning, and
+the results keep the metadata of the other tenants.
 
 The store-gateway has no metric metadata and is not consulted for it.
 
@@ -228,9 +231,10 @@ gateway sees multiple blocks for a tenant and fans out internally.
 
 ### Ingester (single TSDB head, leaf)
 
-The ingester exposes two gRPC server-streaming RPCs (`stream SearchResultBatch`) over its existing gRPC server. Each RPC reads from the
-per-tenant TSDB head — a **single in-memory source** — and streams batches
-of results back to the gRPC client.
+The ingester exposes three gRPC server-streaming RPCs (`stream SearchResultBatch`) over its existing gRPC server.
+`SearchLabelNames` and `SearchLabelValues` read from the per-tenant TSDB head — a **single in-memory source** — and stream batches
+of results back to the gRPC client. `SearchMetricsMetadata` reads the per-tenant metric metadata that the ingester holds in memory,
+and streams the matching metric names in the same way. The querier does not call it yet.
 
 **Who is the gRPC client?** Despite the file location `pkg/distributor/`,
 the search RPC's fan-out code is the **read-path client wrapper** that runs

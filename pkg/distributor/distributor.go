@@ -236,6 +236,9 @@ type Distributor struct {
 
 	// compartmentRouter shards series to read compartments. Nil when compartments are disabled.
 	compartmentRouter *compartments.TopicRouter
+	// maxReadCompartmentTenantMetadataLength is the maximum length of the tenant metadata of a push
+	// when compartments are enabled. It leaves room for the read compartment key-value pair.
+	maxReadCompartmentTenantMetadataLength int
 
 	// usageTrackerClient is the client that should be used to track per-tenant series and
 	// enforce max series limit in the distributor. This field is nil if usage-tracker
@@ -314,8 +317,8 @@ type Config struct {
 	DefaultLimits    InstanceLimits         `yaml:"instance_limits"`
 	InstanceLimitsFn func() *InstanceLimits `yaml:"-"`
 
-	// This allows downstream projects to wrap the distributor push function
-	// and access the deserialized write requests before/after they are pushed.
+	// PushWrappers allows downstream projects to wrap the distributor push function.
+	// Decoded data is valid only before calling next; copy any values needed afterwards.
 	// These functions will only receive samples that don't get dropped by HA deduplication.
 	PushWrappers []PushWrapper `yaml:"-"`
 
@@ -345,6 +348,8 @@ type Config struct {
 }
 
 // PushWrapper wraps around a push. It is similar to middleware.Interface.
+// Decoded request data may be released during next(). Copy any data needed after
+// next() returns, including strings backed by request buffers, before calling it.
 type PushWrapper func(next PushFunc) PushFunc
 
 // WithCleanup wraps the given pushWrapper function with automatic resource cleanup handling.
@@ -845,7 +850,8 @@ func New(cfg Config, clientConfig ingester_client.Config, limits *validation.Ove
 			// Resolve the writer's Kafka address and credentials for this distributor's write compartment.
 			writerKafkaCfg = writerKafkaCfg.WriteCompartmentConfig(cfg.WriteCompartmentID)
 
-			d.compartmentRouter = compartments.NewTopicRouter(cfg.Compartments.Read.NumCompartments, cfg.IngestStorageConfig.KafkaConfig.Topic)
+			d.compartmentRouter = compartments.NewTopicRouter(cfg.Compartments.Read.NumCompartments, cfg.IngestStorageConfig.KafkaConfig.ReadCompartmentTopic)
+			d.maxReadCompartmentTenantMetadataLength = compartments.MaxTenantMetadataLength(cfg.Compartments.Read.NumCompartments)
 
 			d.queryIngesterCompartmentsHit = promauto.With(reg).NewHistogram(prometheus.HistogramOpts{
 				Name: "cortex_querier_compartments_hit_per_query",
@@ -1545,6 +1551,10 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 		if err != nil {
 			return err
 		}
+		// Reject the push if we exceed the metadata length limit.
+		if length := len(md.Encode()); d.compartmentRouter != nil && d.usageTrackerClient != nil && length > d.maxReadCompartmentTenantMetadataLength {
+			return newTenantMetadataTooLongError(length, d.maxReadCompartmentTenantMetadataLength)
+		}
 
 		limitsKey := md.WithTenant(userID)
 
@@ -1868,7 +1878,7 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 		if d.compartmentRouter == nil {
 			trackedAsync, rejectedHashes, err = d.trackTenantSeries(ctx, limitsKey, seriesHashes)
 		} else {
-			seriesHashesByReadCompartment := groupSeriesHashesByReadCompartment(d.compartmentRouter, userID, metadata, req.Timeseries, seriesHashes)
+			seriesHashesByReadCompartment := groupSeriesHashesByReadCompartment(d.compartmentRouter, d.cfg.Compartments, userID, metadata, req.Timeseries, seriesHashes)
 			trackedAsync, rejectedHashes, err = d.trackReadCompartmentSeries(ctx, seriesHashesByReadCompartment)
 		}
 		if err != nil {
@@ -1973,7 +1983,7 @@ func (d *Distributor) trackSeriesAsync(ctx context.Context, usageTrackerUserID s
 }
 
 func (d *Distributor) ObserveAsyncUsageTrackerRejection(userID string) {
-	userID = compartments.BaseTenantID(userID)
+	userID = tenant.TrimMetadata(userID)
 	d.asyncUsageTrackerCallsWithRejectedSeries.WithLabelValues(userID).Inc()
 }
 
@@ -2333,10 +2343,12 @@ func (d *Distributor) limitsMiddleware(next PushFunc) PushFunc {
 // Push is gRPC method registered as client.IngesterServer and distributor.DistributorServer.
 func (d *Distributor) Push(ctx context.Context, req *mimirpb.WriteRequest) (*mimirpb.WriteResponse, error) {
 	pushReq := NewParsedRequest(req, req.Size())
-	pushReq.AddCleanup(func() {
+	pushReq.requestCleanup = func() {
 		req.FreeBuffer()
 		mimirpb.ReuseSlice(req.Timeseries)
-	})
+		req.Timeseries = nil
+	}
+	pushReq.AddCleanup(pushReq.releaseWriteRequest)
 
 	pushErr := d.PushWithMiddlewares(ctx, pushReq)
 	if pushErr == nil {
@@ -2359,6 +2371,7 @@ func (d *Distributor) handlePushError(pushErr error) error {
 }
 
 // push takes a write request and distributes it to ingesters using the ring.
+// Wrappers must finish using decoded data before next(); backend writes may release it.
 // Strings in pushReq may be pointers into the gRPC buffer which will be reused, so must be copied if retained.
 // push does not check limits like ingestion rate and inflight requests.
 // These limits are checked either by Push gRPC method (when invoked via gRPC) or limitsMiddleware (when invoked via HTTP)
@@ -2417,12 +2430,11 @@ func (d *Distributor) push(ctx context.Context, pushReq *Request) error {
 		ingestersSubring = d.ingestersRing.ShuffleShard(userID, d.limits.IngestionTenantShardSize(userID))
 	}
 
-	// we must not re-use buffers now until all writes to backends (e.g. ingesters) have completed, which can happen
-	// even after this function returns. For this reason, it's unsafe to cleanup in the defer and we'll do the cleanup
-	// once all backend requests have completed (see cleanup function passed to sendWriteRequestToBackends()).
+	// Completion cleanup must wait for all backends, including ingester requests
+	// that may outlive this call. Ingest storage can release decoded data earlier.
 	cleanupInDefer = false
 
-	return d.sendWriteRequestToBackends(ctx, userID, req, ingestersSubring, partitionSubrings, pushReq.CleanUp)
+	return d.sendWriteRequestToBackends(ctx, userID, req, ingestersSubring, partitionSubrings, pushReq.releaseWriteRequest, pushReq.CleanUp)
 }
 
 // sendWriteRequestToBackends sends the input req data to backends. The backends could be:
@@ -2430,7 +2442,8 @@ func (d *Distributor) push(ctx context.Context, pushReq *Request) error {
 // - Ingest storage partitions, when partitionSubrings is not empty (one subring per read compartment)
 //
 // The input cleanup function is guaranteed to be called after all requests to all backends have completed.
-func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID string, req *mimirpb.WriteRequest, ingestersSubring ring.DoBatchRing, partitionSubrings []*ring.ActivePartitionBatchRing, cleanup func()) error {
+// When ingest storage is the only backend, releaseRequest is called once req has been serialized.
+func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID string, req *mimirpb.WriteRequest, ingestersSubring ring.DoBatchRing, partitionSubrings []*ring.ActivePartitionBatchRing, releaseRequest, cleanup func()) error {
 	var (
 		wg            = sync.WaitGroup{}
 		partitionsErr error
@@ -2501,12 +2514,12 @@ func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID s
 
 	if ingestersSubring == nil {
 		if d.cfg.Compartments.Enabled {
-			return d.sendWriteRequestToCompartments(ctx, tenantID, partitionSubrings, req, partitionsRequestContext, batchOptions.Cleanup)
+			return d.sendWriteRequestToCompartments(ctx, tenantID, partitionSubrings, req, partitionsRequestContext, releaseRequest, batchOptions.Cleanup)
 		}
 
 		// When compartments are disabled, New() guarantees there is exactly one partition ring.
 		keys, initialMetadataIndex := getSeriesAndMetadataTokens(tenantID, req)
-		return d.sendWriteRequestToPartitions(ctx, tenantID, partitionSubrings[0], req, keys, initialMetadataIndex, partitionsRequestContext, batchOptions.Cleanup)
+		return d.sendWriteRequestToPartitions(ctx, tenantID, partitionSubrings[0], req, keys, initialMetadataIndex, partitionsRequestContext, releaseRequest, batchOptions.Cleanup)
 	}
 
 	// Dual-write to ingesters and partitions. Compartments are never enabled here: config validation
@@ -2533,7 +2546,8 @@ func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID s
 	go func() {
 		defer wg.Done()
 
-		partitionsErr = d.sendWriteRequestToPartitions(ctx, tenantID, partitionSubrings[0], req, keys, initialMetadataIndex, partitionsRequestContext, batchOptions.Cleanup)
+		// The ingester writes still read decoded data, so retain it until both backends finish.
+		partitionsErr = d.sendWriteRequestToPartitions(ctx, tenantID, partitionSubrings[0], req, keys, initialMetadataIndex, partitionsRequestContext, nil, batchOptions.Cleanup)
 	}()
 
 	// Wait until all backends have done.
@@ -2577,7 +2591,7 @@ func (d *Distributor) sendWriteRequestToIngesters(ctx context.Context, tenantRin
 	return errors.Wrap(err, "send data to ingesters")
 }
 
-func (d *Distributor) sendWriteRequestToPartitions(ctx context.Context, tenantID string, tenantRing *ring.ActivePartitionBatchRing, req *mimirpb.WriteRequest, keys []uint32, initialMetadataIndex int, remoteRequestContext func() context.Context, cleanup func()) error {
+func (d *Distributor) sendWriteRequestToPartitions(ctx context.Context, tenantID string, tenantRing *ring.ActivePartitionBatchRing, req *mimirpb.WriteRequest, keys []uint32, initialMetadataIndex int, remoteRequestContext func() context.Context, releaseRequest, cleanup func()) error {
 	defer cleanup()
 
 	// Group keys by partition.
@@ -2597,7 +2611,13 @@ func (d *Distributor) sendWriteRequestToPartitions(ctx context.Context, tenantID
 
 	// Write all partitions in a single ProduceSync call.
 	writeCtx := remoteRequestContext()
-	err = d.ingestStorageWriter.MultiWriteSync(writeCtx, d.cfg.IngestStorageConfig.KafkaConfig.Topic, tenantID, partitionRequests)
+	write, err := d.ingestStorageWriter.Serialize(d.cfg.IngestStorageConfig.KafkaConfig.Topic, tenantID, partitionRequests)
+	if err == nil {
+		if releaseRequest != nil {
+			releaseRequest()
+		}
+		err = d.ingestStorageWriter.Produce(writeCtx, write)
+	}
 	err = wrapPartitionsPushError(err)
 	err = wrapDeadlineExceededPushError(err)
 
@@ -2609,7 +2629,7 @@ func (d *Distributor) sendWriteRequestToPartitions(ctx context.Context, tenantID
 // partition ring and Kafka topic) and writes each compartment's partitions in a single ProduceSync
 // call. It is used only when compartments are enabled, where the distributor never also writes to
 // ingesters (config validation forbids combining compartments with distributor-send-to-ingesters).
-func (d *Distributor) sendWriteRequestToCompartments(ctx context.Context, tenantID string, partitionSubrings []*ring.ActivePartitionBatchRing, req *mimirpb.WriteRequest, remoteRequestContext func() context.Context, cleanup func()) error {
+func (d *Distributor) sendWriteRequestToCompartments(ctx context.Context, tenantID string, partitionSubrings []*ring.ActivePartitionBatchRing, req *mimirpb.WriteRequest, remoteRequestContext func() context.Context, releaseRequest, cleanup func()) error {
 	defer cleanup()
 
 	cts, initialMetadataIndex := getCompartmentTokensForWriteRequest(d.compartmentRouter, tenantID, req)
@@ -2619,31 +2639,42 @@ func (d *Distributor) sendWriteRequestToCompartments(ctx context.Context, tenant
 	// remote timeout.
 	g, writeCtx := errgroup.WithContext(remoteRequestContext())
 
+	// Every compartment reads the decoded request, so serialize all of them before releasing it.
+	writes := make([]ingest.SerializedWrite, 0, len(cts))
+	for _, ct := range cts {
+		// Group this compartment's keys by partition within its own partition ring.
+		partitionKeys, err := partitionSubrings[ct.compartmentID].GetKeysByPartition(ctx, ct.tokens)
+		if err != nil {
+			return errors.Wrap(err, "send data to partitions")
+		}
+
+		// Build per-partition write requests, remapping the per-compartment token indexes back to
+		// the original WriteRequest indexes.
+		partitionRequests := make([]ingest.PartitionWriteRequest, 0, len(partitionKeys))
+		for _, pk := range partitionKeys {
+			partitionRequests = append(partitionRequests, ingest.PartitionWriteRequest{
+				PartitionID:  pk.PartitionID,
+				WriteRequest: req.ForIndexes(ct.writeRequestIndexes(pk.Indexes), initialMetadataIndex),
+			})
+		}
+
+		write, err := d.ingestStorageWriter.Serialize(ct.topic, tenantID, partitionRequests)
+		if err != nil {
+			return errors.Wrap(wrapPartitionsPushError(err), "send data to partitions")
+		}
+		writes = append(writes, write)
+	}
+	releaseRequest()
+
 	var (
 		softErrsMu sync.Mutex
 		softErrs   []error
 	)
 
-	for _, ct := range cts {
+	for _, write := range writes {
 		g.Go(func() error {
-			// Group this compartment's keys by partition within its own partition ring.
-			partitionKeys, err := partitionSubrings[ct.compartmentID].GetKeysByPartition(ctx, ct.tokens)
-			if err != nil {
-				return err
-			}
-
-			// Build per-partition write requests, remapping the per-compartment token indexes back to
-			// the original WriteRequest indexes.
-			partitionRequests := make([]ingest.PartitionWriteRequest, 0, len(partitionKeys))
-			for _, pk := range partitionKeys {
-				partitionRequests = append(partitionRequests, ingest.PartitionWriteRequest{
-					PartitionID:  pk.PartitionID,
-					WriteRequest: req.ForIndexes(ct.writeRequestIndexes(pk.Indexes), initialMetadataIndex),
-				})
-			}
-
 			// Write all partitions of this compartment in a single ProduceSync call to its topic.
-			err = d.ingestStorageWriter.MultiWriteSync(writeCtx, ct.topic, tenantID, partitionRequests)
+			err := d.ingestStorageWriter.Produce(writeCtx, write)
 			err = wrapPartitionsPushError(err)
 			err = wrapDeadlineExceededPushError(err)
 			if err == nil {

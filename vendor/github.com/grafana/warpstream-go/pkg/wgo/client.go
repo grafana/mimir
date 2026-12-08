@@ -23,6 +23,11 @@ import (
 // which we do not need today.
 const ProduceAPIVersion int16 = 11
 
+// apiVersionsMaxVersion caps the ApiVersions request, which franz-go sends
+// before any version negotiation. WarpStream agents close the connection on
+// v5 (sent from franz-go v1.22) instead of replying UNSUPPORTED_VERSION.
+const apiVersionsMaxVersion int16 = 4
+
 // WarpstreamClient is a produce-only Kafka client tailored to Warpstream's
 // stateless-agent architecture. It exists because franz-go's standard produce
 // path enforces vanilla Kafka's "Produce request must go to the partition
@@ -120,6 +125,7 @@ func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...O
 	}
 
 	m := newMetrics(reg)
+	m.bufferMaxBytes.Set(float64(cfg.BatchMaxBytes))
 	pool := NewAgentPool(kgoClient)
 	_, dropped, err := pool.refresh(context.Background())
 	if err != nil {
@@ -154,6 +160,7 @@ func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...O
 	// Publish the excluded-leader count and do not nudge: the refresh goroutine starts below.
 	// The periodic tick fetches the next snapshot.
 	c.noteLeaderDrops(dropped, false)
+	c.noteAgentAddresses(addressStats{}, false)
 	// Demoter sits on top of the lazy pool strategy so refresh-driven
 	// agent-pool changes flow through transparently while the Demoter's
 	// per-agent probe-timing state persists across refreshes.
@@ -163,7 +170,7 @@ func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...O
 	// The cluster buffer's AgentFlushFunc is the Hedger, wrapped only to
 	// bound each flush by WriteTimeout. Hedger.ProduceSync still takes a
 	// nodeID so it composes directly with the buffer.
-	c.buffer = NewClusterBuffer[routedTopicPartitionRecords](cfg.Linger, cfg.BatchMaxBytes, c.flushBatch, m, reg)
+	c.buffer = NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, cfg.Linger, cfg.BatchMaxBytes, c.flushBatch, m, reg)
 	c.startBackgroundRefresh()
 	return c, nil
 }
@@ -488,6 +495,7 @@ func (c *WarpstreamClient) triggerRefresh() {
 // and leave the previous snapshot in place.
 func (c *WarpstreamClient) refreshPool(trigger metadataRefreshTrigger) {
 	before := c.pool.Agents()
+	beforeAddresses := c.pool.addresses()
 	removed, dropped, err := c.pool.refresh(c.refreshCtx)
 	c.metrics.observeMetadataRefresh(trigger, before, c.pool.Agents(), err)
 	if err != nil {
@@ -498,6 +506,7 @@ func (c *WarpstreamClient) refreshPool(trigger metadataRefreshTrigger) {
 		c.tracker.PurgeAgents(removed)
 	}
 	c.demoter.Refresh(c.pool.Agents())
+	c.noteAgentAddresses(beforeAddresses, membershipChanged(before, c.pool.Agents()))
 	// Nudge so a stand-in does not wait for the next periodic tick. Produce does
 	// not block. The refresh loop paces the follow-up.
 	c.noteLeaderDrops(dropped, true)
@@ -519,6 +528,26 @@ func (c *WarpstreamClient) noteLeaderDrops(dropped leaderDrops, nudge bool) {
 	if nudge {
 		c.triggerRefresh()
 	}
+}
+
+// noteAgentAddresses publishes the unique/shared agent split and logs when some
+// agents share an address. It logs on a membership change or when the summary
+// moved, because a membership change only compares NodeIDs and misses agents
+// that keep their NodeID but change address. prev is the snapshot from before
+// this refresh; the zero value on the constructor refresh logs a shared state
+// at startup.
+func (c *WarpstreamClient) noteAgentAddresses(prev addressStats, agentsChanged bool) {
+	cur := c.pool.addresses()
+	c.metrics.observeAgentAddresses(cur)
+	if cur.shared == 0 || (!agentsChanged && cur == prev) {
+		return
+	}
+	log(c.logger, kgo.LogLevelWarn, "warpstream agentpool: agents share an address",
+		"agents", cur.agents,
+		"agents_sharing_address", cur.shared,
+		"distinct_addresses", cur.addresses,
+		"top_shared_address", cur.top.String(),
+		"top_shared_address_agents", cur.topAgents)
 }
 
 // waitRefreshCooldown sleeps out the rest of delay. Time already spent
@@ -702,6 +731,7 @@ func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer) (*kg
 		kgo.WithLogger(logger),
 		kgo.DialTimeout(cfg.DialTimeout),
 		kgo.RequestTimeoutOverhead(cfg.WriteTimeout),
+		kgo.MetadataMinAge(cfg.MetadataRefreshInterval),
 		kgo.MetadataMaxAge(cfg.MetadataRefreshInterval),
 
 		// Disable franz-go's own buffered-records / buffered-bytes caps. The
@@ -750,10 +780,12 @@ func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer) (*kg
 // produceMaxVersions returns a kversion.Versions snapshot identical to
 // kgo's default kversion.Stable() except Produce is capped at
 // ProduceAPIVersion so kgo's per-request version negotiation can't
-// promote us past the wire format we generate and parse.
+// promote us past the wire format we generate and parse, and ApiVersions
+// is capped at apiVersionsMaxVersion.
 func produceMaxVersions() *kversion.Versions {
 	v := kversion.Stable()
 	v.SetMaxKeyVersion(kmsg.Produce.Int16(), ProduceAPIVersion)
+	v.SetMaxKeyVersion(kmsg.ApiVersions.Int16(), apiVersionsMaxVersion)
 	return v
 }
 

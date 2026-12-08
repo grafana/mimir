@@ -181,12 +181,32 @@ spec:
             expr: |
               (
                 sum by(cluster, namespace, name, operation) (
-                  rate(thanos_cache_operation_failures_total{operation!~"add|delete"}[4m])
+                  rate(thanos_cache_operation_failures_total{operation!~"add|delete|setmulti", reason!="canceled"}[4m])
                 )
                 /
                 (
                   sum by(cluster, namespace, name, operation) (
-                    rate(thanos_cache_operations_total{operation!~"add|delete"}[4m])
+                    rate(thanos_cache_operations_total{operation!~"add|delete|setmulti"}[4m])
+                  ) > 10
+                )
+              ) * 100 > 5
+            for: 5m
+            labels:
+              severity: warning
+          - alert: MimirCacheSetMultiErrors
+            annotations:
+              message: |
+                  The cache {{ $labels.name }} used by Mimir {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing {{ printf "%.2f" $value }}% errors for {{ $labels.operation }} operation.
+              runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircachesetmultierrors
+            expr: |
+              (
+                sum by(cluster, namespace, name, operation) (
+                  rate(thanos_cache_operation_failures_total{operation="setmulti", reason!="canceled"}[4m])
+                )
+                /
+                (
+                  sum by(cluster, namespace, name, operation) (
+                    rate(thanos_cache_operation_items_total{operation="setmulti"}[4m])
                   ) > 10
                 )
               ) * 100 > 5
@@ -797,7 +817,7 @@ spec:
             expr: |
               max by (cluster, namespace) (memberlist_client_cluster_members_count)
               >
-              (sum by (cluster, namespace) (up{job=~".*/(admin-api|alertmanager|compactor.*|distributor.*|ingester.*|query-frontend.*|querier.*|ruler|ruler-zone-.*|ruler-querier.*|store-gateway.*|cortex|mimir)"}) + 10)
+              (sum by (cluster, namespace) (up{job=~".*/(admin-api|alertmanager|compactor.*|distributor.*|ingester.*|query-frontend.*|querier.*|ruler|ruler-zone-.*|ruler-querier.*|store-gateway.*|query-scheduler.*|ruler-query-scheduler.*|ruler-query-frontend.*|usage-tracker.*|memberlist-bridge.*|cortex|mimir)"}) + 10)
             for: 20m
             labels:
               severity: warning
@@ -808,7 +828,7 @@ spec:
             expr: |
               min by (cluster, namespace) (memberlist_client_cluster_members_count)
               <
-              (sum by (cluster, namespace) (up{job=~".*/(admin-api|alertmanager|compactor.*|distributor.*|ingester.*|query-frontend.*|querier.*|ruler|ruler-zone-.*|ruler-querier.*|store-gateway.*|cortex|mimir)"}) * 0.5)
+              (sum by (cluster, namespace) (up{job=~".*/(admin-api|alertmanager|compactor.*|distributor.*|ingester.*|query-frontend.*|querier.*|ruler|ruler-zone-.*|ruler-querier.*|store-gateway.*|query-scheduler.*|ruler-query-scheduler.*|ruler-query-frontend.*|usage-tracker.*|memberlist-bridge.*|cortex|mimir)"}) * 0.5)
             for: 20m
             labels:
               severity: warning
@@ -1215,6 +1235,17 @@ spec:
               # The "last successful run" metric is updated even if the compactor owns no tenants,
               # so this alert correctly doesn't fire if compactor has nothing to do.
               (time() - cortex_compactor_block_cleanup_last_successful_run_timestamp_seconds > 60 * 60 * 6)
+            for: 1h
+            labels:
+              severity: critical
+          - alert: MimirCompactorNotDiscoveringTenants
+            annotations:
+              message: Mimir Compactor {{ $labels.pod }} in {{ $labels.cluster }}/{{ $labels.namespace }} has not successfully discovered tenants for blocks cleanup in the last 6 hours.
+              runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircompactornotdiscoveringtenants
+            expr: |
+              (time() - cortex_compactor_block_cleanup_last_tenants_list_timestamp_seconds > 60 * 60 * 6)
+              and
+              (cortex_compactor_block_cleanup_last_tenants_list_timestamp_seconds > 0)
             for: 1h
             labels:
               severity: critical
@@ -1738,6 +1769,28 @@ spec:
                 (max by (cluster, namespace, read_compartment) (label_replace(cortex_partition_ring_partitions{name=~"ingester-partitions(-rc-[0-9]+)?", state="Active"}, "read_compartment", "$1", "name", ".*-rc-([0-9]+)")) * 0)
               )
             for: 15m
+            labels:
+              severity: critical
+          - alert: MimirIngesterPartitionsNearDerivedTokensMax
+            annotations:
+              message: Mimir ingester partition IDs using derived tokens in {{ $labels.cluster }}/{{ $labels.namespace }} are close to the derived tokens maximum.
+              runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterpartitionsnearderivedtokensmax
+            expr: |
+              max by (cluster, namespace) (cortex_partition_ring_max_derived_partition_id{name=~"ingester-partitions(-rc-[0-9]+)?"}) + 1
+                >
+              0.85 * min by (cluster, namespace) (cortex_partition_ring_max_derived_token_partitions)
+            for: 5m
+            labels:
+              severity: warning
+          - alert: MimirIngesterPartitionsNearDerivedTokensMax
+            annotations:
+              message: Mimir ingester partition IDs using derived tokens in {{ $labels.cluster }}/{{ $labels.namespace }} are close to the derived tokens maximum.
+              runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterpartitionsnearderivedtokensmax
+            expr: |
+              max by (cluster, namespace) (cortex_partition_ring_max_derived_partition_id{name=~"ingester-partitions(-rc-[0-9]+)?"}) + 1
+                >
+              0.95 * min by (cluster, namespace) (cortex_partition_ring_max_derived_token_partitions)
+            for: 5m
             labels:
               severity: critical
       - name: rollout_operator_alerts
