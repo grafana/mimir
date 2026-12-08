@@ -232,7 +232,7 @@ func TestEngineLabelValuesWithoutMatchersOnceASeriesLeftTheHead(t *testing.T) {
 			evicted := false
 			tenant.series.forEach(func(entry *seriesEntry) {
 				if !evicted {
-					tenant.series.setHeadEvicted(&entry.series, true)
+					tenant.series.setHeadEvicted(entry, true)
 					evicted = true
 				}
 			})

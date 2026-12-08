@@ -741,7 +741,7 @@ func BenchmarkEngineLabelValuesAfterEviction(b *testing.B) {
 			evicted := false
 			t.series.forEach(func(entry *seriesEntry) {
 				if !evicted {
-					t.series.setHeadEvicted(&entry.series, true)
+					t.series.setHeadEvicted(entry, true)
 					evicted = true
 				}
 			})
@@ -840,7 +840,7 @@ func BenchmarkEngineLabelValuesCrawlWhileSeriesLeave(b *testing.B) {
 			evicted := false
 			t.series.forEach(func(entry *seriesEntry) {
 				if !evicted {
-					t.series.setHeadEvicted(&entry.series, true)
+					t.series.setHeadEvicted(entry, true)
 					evicted = true
 				}
 			})
@@ -958,7 +958,7 @@ func BenchmarkEngineLabelValuesOfALabelOfManyValues(b *testing.B) {
 			evicted := false
 			t.series.forEach(func(entry *seriesEntry) {
 				if !evicted {
-					t.series.setHeadEvicted(&entry.series, true)
+					t.series.setHeadEvicted(entry, true)
 					evicted = true
 				}
 			})
@@ -1062,7 +1062,7 @@ func BenchmarkEngineMetricNamesOverHistory(b *testing.B) {
 			evicted := false
 			t.series.forEach(func(entry *seriesEntry) {
 				if !evicted {
-					t.series.setHeadEvicted(&entry.series, true)
+					t.series.setHeadEvicted(entry, true)
 					evicted = true
 				}
 			})

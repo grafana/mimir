@@ -1271,7 +1271,7 @@ func (e *Engine) compactSelectedLocked(refs []storage.SeriesRef, idle bool) erro
 					return err
 				}
 				// Not in the head yet: a sample that comes before the shard is locked again brings the series back.
-				t.series.setHeadEvicted(series, true)
+				t.series.setHeadEvicted(entry, true)
 				leaving[ref] = entry.labels
 				newestSeen[ref], _ = series.maxTime()
 			}
@@ -1295,7 +1295,7 @@ func (e *Engine) compactSelectedLocked(refs []storage.SeriesRef, idle bool) erro
 				continue
 			}
 			if newest, _ := entry.series.maxTime(); newest != newestSeen[ref] || !e.canLeave(index, &entry.series, maxt) {
-				t.series.setHeadEvicted(&entry.series, false)
+				t.series.setHeadEvicted(entry, false)
 				delete(leaving, ref)
 				continue
 			}
