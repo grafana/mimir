@@ -119,7 +119,7 @@ If something is not clear, you can get back to this document to learn more about
     ./tools/release/tag-release.sh
     ```
   - [ ] Wait until the CI pipeline succeeds
-    - [ ] Review the GitHub pre-release published by CI
+    - [ ] Verify that the GitHub release has been created with the binaries, the DEB and RPM packages, and the changelog section.
   - [ ] [Merge the release branch release-<version> into main](https://github.com/grafana/mimir/blob/main/RELEASE.md#merging-release-branch-into-main)
     ```bash
     ./tools/release/create-pr-to-merge-release-branch-to-main.sh
@@ -315,14 +315,25 @@ TODO - reference https://github.com/grafana/mimir/issues/17373 and reformat step
 - [ ] Run `./tools/release/notify-changelog-cut.sh CHANGELOG.md`
 - [ ] Create a branch from the current minor release branch (`release-<major>.<minor>`).
     The `release-` branch prefix is reserved, but patterns such as `patch-release-<major>.<minor>.<patch>` work.
-- [ ] Update version in the new branch release-<version> branch with a find and replace.
+- [ ] Update all version tags in the `release-<version>` branch with a find and replace.
   Some files to check:
     - [ ] VERSION
     - [ ] CHANGELOG
     - [ ] `operations/mimir/images.libsonnet` (`_images.mimir`, `_images.query_tee` and `_images.mimirtool` fields)
     - [ ] `operations/mimir-rules-action/Dockerfile` (`grafana/mimirtool` image tag)
-    - [ ] Run `make build-jsonnet-tests`
-    - [ ] Commit changes and merge the PR after approval
+- [ ] Run `make build-jsonnet-tests`
+- [ ] Commit changes and merge the PR after approval
+
+**Publish**
+- [ ] [Tag the release](https://github.com/grafana/mimir/blob/main/RELEASE.md#how-to-tag-a-release)
+    ```bash
+    git checkout release-<version>
+    ./tools/release/tag-release.sh
+    ```
+- [ ] Wait until the CI pipeline succeeds
+- [ ] Verify that the GitHub release has been created with the binaries, the DEB and RPM packages, and the changelog section.
+- [ ] Verify that Docker Hub has `<major>.<minor>.<patch>` tags for `grafana/mimir`, `grafana/mimirtool` and `grafana/query-tee`, with amd64 and arm64 images.
+- [ ] Verify that `docker run --rm grafana/mimir:<major>.<minor>.<patch> -version` shows all correct versions: the Go version, Mimir version, and git revision.
 ```
 
 ## Tools and Workflows
