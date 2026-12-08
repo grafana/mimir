@@ -1502,25 +1502,8 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 				}
 			}
 
-			// The ingester appends all float samples of a timeseries before its
-			// histograms, so merging a float timeseries with a histogram one could
-			// reorder the samples and make the ingester drop them as out of order.
-			// For example, a histogram followed by a float staleness marker would
-			// have the staleness marker appended first.
-			if match != nil &&
-				(len(req.Timeseries[*match].Samples) > 0 || len(ts.Samples) > 0) &&
-				(len(req.Timeseries[*match].Histograms) > 0 || len(ts.Histograms) > 0) {
-				// Keep this timeseries as the client sent it, and make it the merge
-				// target for its later duplicates instead of the earlier one, so that
-				// merging never moves samples before samples of the other type.
-				*match = kept
-				seen[key] = e
-				req.Timeseries[kept] = ts
-				kept++
-				continue
-			}
-
-			if match == nil {
+			switch {
+			case match == nil:
 				// Keep this timeseries: either the key is new, or its label set
 				// collided under NonStableHash with kept ones without matching any of
 				// them. Record its compacted index so its own later duplicates still
@@ -1534,32 +1517,57 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 					e.more = append(e.more, kept)
 					seen[key] = e
 				}
-				req.Timeseries[kept] = ts
-				kept++
+
+			// The ingester appends all float samples of a timeseries before its
+			// histograms, so merging a float timeseries with a histogram one could
+			// reorder the samples and make the ingester drop them as out of order.
+			// For example, a histogram followed by a float staleness marker would
+			// have the staleness marker appended first.
+			case (len(req.Timeseries[*match].Samples) > 0 || len(ts.Samples) > 0) &&
+				(len(req.Timeseries[*match].Histograms) > 0 || len(ts.Histograms) > 0):
+				// Keep this timeseries as the client sent it, and make it the merge
+				// target for its later duplicates instead of the earlier one, so that
+				// merging never moves samples before samples of the other type.
+				*match = kept
+				seen[key] = e
+
+			default:
+				// Merge samples, histograms and exemplars from the later timeseries into
+				// the first. The created timestamp is identical by construction, so it
+				// needs no reconciliation.
+				firstIdx := *match
+				req.Timeseries[firstIdx].Samples = append(req.Timeseries[firstIdx].Samples, ts.Samples...)
+				req.Timeseries[firstIdx].Histograms = append(req.Timeseries[firstIdx].Histograms, ts.Histograms...)
+				req.Timeseries[firstIdx].Exemplars = append(req.Timeseries[firstIdx].Exemplars, ts.Exemplars...)
+				// Invalidate the marshal cache after merging — without this,
+				// Size()/Marshal() return stale pre-merge bytes and drop the
+				// merged histograms/exemplars.
+				req.Timeseries[firstIdx].SamplesUpdated()
+
+				// Nil out slices that were shallow-copied into the surviving timeseries
+				// BEFORE returning the source to the pool. Without this, the pool can
+				// reuse the source's backing arrays while the surviving timeseries still
+				// references them, corrupting histogram/exemplar data under concurrent
+				// pool reuse.
+				req.Timeseries[tsIdx].Samples = nil
+				req.Timeseries[tsIdx].Histograms = nil
+				req.Timeseries[tsIdx].Exemplars = nil
+				mimirpb.ReusePreallocTimeseries(&req.Timeseries[tsIdx])
+				// Clear the vacated slot, so the pooled slice doesn't keep a reference
+				// to the TimeSeries that was just returned to the pool.
+				req.Timeseries[tsIdx] = mimirpb.PreallocTimeseries{}
 				continue
 			}
 
-			// Merge samples, histograms and exemplars from the later timeseries into
-			// the first. The created timestamp is identical by construction, so it
-			// needs no reconciliation.
-			firstIdx := *match
-			req.Timeseries[firstIdx].Samples = append(req.Timeseries[firstIdx].Samples, ts.Samples...)
-			req.Timeseries[firstIdx].Histograms = append(req.Timeseries[firstIdx].Histograms, ts.Histograms...)
-			req.Timeseries[firstIdx].Exemplars = append(req.Timeseries[firstIdx].Exemplars, ts.Exemplars...)
-			// Invalidate the marshal cache after merging — without this,
-			// Size()/Marshal() return stale pre-merge bytes and drop the
-			// merged histograms/exemplars.
-			req.Timeseries[firstIdx].SamplesUpdated()
-
-			// Nil out slices that were shallow-copied into the surviving timeseries
-			// BEFORE returning the source to the pool. Without this, the pool can
-			// reuse the source's backing arrays while the surviving timeseries still
-			// references them, corrupting histogram/exemplar data under concurrent
-			// pool reuse.
-			req.Timeseries[tsIdx].Samples = nil
-			req.Timeseries[tsIdx].Histograms = nil
-			req.Timeseries[tsIdx].Exemplars = nil
-			mimirpb.ReusePreallocTimeseries(&req.Timeseries[tsIdx])
+			req.Timeseries[kept] = ts
+			if kept != tsIdx {
+				// Clear the vacated slot, so the pooled slice doesn't keep references
+				// to the moved timeseries, such as its marshal cache, which points into
+				// the request buffer. Its contents now belong to the kept slot, so they
+				// must not be returned to the pools.
+				req.Timeseries[tsIdx] = mimirpb.PreallocTimeseries{}
+			}
+			kept++
 		}
 
 		req.Timeseries = req.Timeseries[:kept]

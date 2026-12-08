@@ -250,6 +250,7 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 				for _, desc := range tc.input {
 					req.Timeseries = append(req.Timeseries, mkTS(desc))
 				}
+				original := req.Timeseries
 
 				got := runPrePushMerge(t, d, req)
 
@@ -258,6 +259,11 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 					actual = append(actual, describe(ts))
 				}
 				assert.Equal(t, tc.expected, actual)
+				// The slots vacated by merged or moved timeseries must not keep
+				// references to them, because the slice is returned to a pool.
+				for i, ts := range original[len(got.Timeseries):] {
+					assert.Zerof(t, ts, "vacated slot %d", len(got.Timeseries)+i)
+				}
 			})
 		}
 	})
