@@ -11,6 +11,7 @@
 * [ENHANCEMENT] Querier: The experimental search API endpoint `/api/v1/search/metric_names` with `include_metadata=true` is now deterministic for which metadata record is returned for every request when a metric family has more than one record. The ingesters that answer must hold the same records. When Mimir can't fetch the metadata, the response trailer now includes a warning. #17614
 * [ENHANCEMENT] Querier: `/api/v1/metadata` with `limit_per_metric=1` and no `limit` returns the same metadata record for every request when a metric family has more than one record. Ingesters that answer must hold the same records. With `limit` set, the families and their records can change between requests, as before. #17614
 * [BUGFIX] Distributor: Fix pooled time series keeping references to the buffers of earlier write requests after a label was removed from them in place, for example the HA replica label, labels in `drop_labels`, or labels with empty values. Those buffers could not be garbage collected, which increased distributor memory usage when HA deduplication or `drop_labels` is in use. #17602
+* [BUGFIX] Distributor: Fix pooled write-request slices retaining earlier request buffers after series or exemplars are dropped, duplicate series are merged, or Remote Write 2.0 requests are unmarshalled. Also fix exemplar labels being overwritten when a time series is deep-copied after dropping an exemplar. #17667
 
 ## 3.3.0-rc.0
 

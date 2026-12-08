@@ -106,6 +106,19 @@ func TestRemoveSliceIndexes(t *testing.T) {
 	}
 }
 
+func TestRemoveSliceIndexes_ClearsVacatedElements(t *testing.T) {
+	values := []int{0, 1, 2, 3, 4, 5}
+	input := make([]*int, len(values))
+	for i := range values {
+		input[i] = &values[i]
+	}
+
+	output := RemoveSliceIndexes(input, []int{1, 3, 4})
+
+	assert.Equal(t, []*int{&values[0], &values[2], &values[5]}, output)
+	assert.Equal(t, []*int{nil, nil, nil}, output[len(output):len(input)])
+}
+
 func BenchmarkRemoveSliceIndexes(b *testing.B) {
 	for _, tc := range removeSliceIndexesTestCases {
 		b.Run(tc.name, func(b *testing.B) {

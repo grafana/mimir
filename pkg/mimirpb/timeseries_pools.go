@@ -39,7 +39,15 @@ func PreallocTimeseriesSliceFromPool() []PreallocTimeseries {
 // Only use this if you have another means of reusing the individual timeseries contained within.
 // Most times, you want to use ReuseSlice instead.
 func ReuseSliceOnly(ts []PreallocTimeseries) {
-	preallocTimeseriesSlicePool.Put(ts[:0])
+	preallocTimeseriesSlicePool.Put(resetPreallocTimeseriesSlice(ts))
+}
+
+// resetPreallocTimeseriesSlice zeroes ts up to its capacity and returns it with zero length.
+// Callers compact the slice in place, so slots past its length can still hold copies of
+// timeseries whose marshalled data references a finished request's buffer.
+func resetPreallocTimeseriesSlice(ts []PreallocTimeseries) []PreallocTimeseries {
+	clear(ts[:cap(ts)])
+	return ts[:0]
 }
 
 // TimeseriesFromPool retrieves a pointer to a TimeSeries from a sync.Pool.

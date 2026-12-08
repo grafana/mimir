@@ -7,6 +7,7 @@ package util
 // that are required to do so by grouping consecutive indexes into ranges and removing the ranges in single operations.
 // The given number of indexes must be sorted in ascending order.
 // Indexes which are duplicate or out of the range of the given slice are ignored.
+// Vacated elements between the new and old length are zeroed so the backing array doesn't retain references.
 // It returns the updated slice.
 func RemoveSliceIndexes[T any](data []T, indexes []int) []T {
 	data, _, _ = removeSliceIndexes(data, indexes)
@@ -14,6 +15,7 @@ func RemoveSliceIndexes[T any](data []T, indexes []int) []T {
 }
 
 func removeSliceIndexes[T any](data []T, indexes []int) ([]T, int, int) {
+	oldLen := len(data)
 	rangeStart := -1
 	rangeEnd := -1
 	rangeCount := 0
@@ -62,6 +64,8 @@ func removeSliceIndexes[T any](data []T, indexes []int) ([]T, int, int) {
 		data = append(data[:rangeStart-removed], data[rangeEnd+1-removed:]...)
 		removed += rangeEnd - rangeStart + 1
 	}
+
+	clear(data[len(data):oldLen])
 
 	return data, removed, rangeCount
 }
