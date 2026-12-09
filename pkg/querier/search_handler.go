@@ -20,6 +20,7 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/tenant"
+	"github.com/grafana/dskit/user"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
@@ -30,6 +31,7 @@ import (
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/promqlext"
+	"github.com/grafana/mimir/pkg/util/spanlogger"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
 
@@ -53,7 +55,8 @@ const (
 	maxSearchTermsPerRequest = 32
 )
 
-// searchRequestParams lists every parameter parseSearchRequest reads. The handlers ignore any other parameter, and
+// searchRequestParams lists every parameter parseSearchRequest reads, as searchMetadataRequestParams does for
+// parseSearchMetadataRequest. The handlers ignore any other parameter, and
 // name it in a trailer warning or in the HTTP 400 error. LLM agents that call the search API can send a misspelled
 // or invented parameter, such as search_expression. Without the warning, the agent gets results that ignore that
 // parameter, and has no signal to correct the request. The handlers do not reject an unknown parameter, because the
@@ -74,6 +77,18 @@ var searchRequestParams = map[string]struct{}{
 	"end":              {},
 	"match[]":          {},
 	"label":            {},
+}
+
+// searchMetadataRequestParams lists every parameter parseSearchMetadataRequest reads. Every other parameter gets the
+// unknown parameter warning.
+var searchMetadataRequestParams = map[string]struct{}{
+	"search":         {},
+	"case_sensitive": {},
+	"algorithm":      {},
+	"sort_by":        {},
+	"sort_dir":       {},
+	"limit":          {},
+	"batch_size":     {},
 }
 
 // Per-(endpoint × score) pools for the per-request batch envelope. The
@@ -194,7 +209,8 @@ type searchErrorEnvelope struct {
 }
 
 // searchRequest holds the parsed, validated query parameters for one search
-// RPC. Use parseSearchRequest to construct one from an *http.Request.
+// RPC. Use parseSearchRequest or parseSearchMetadataRequest to construct one
+// from an *http.Request.
 type searchRequest struct {
 	params *streaminglabelvalues.Params
 	// matchers is one selector per match[] URL entry. Multiple entries are
@@ -212,12 +228,14 @@ type searchRequest struct {
 	endMs   int64
 	// rangeWarning is set when the per-tenant metadata default time range replaced a missing start or end.
 	rangeWarning error
-	// unknownParamsWarning is set when the request has a parameter that is not in searchRequestParams.
+	// unknownParamsWarning is set when the request has a parameter that is not in searchRequestParams, or not in
+	// searchMetadataRequestParams for the metadata endpoint.
 	unknownParamsWarning error
 	batchSize            int
 	includeScore         bool
 	// includeMetadata specifies whether the response should include per-metric
-	// metadata. Always parsed, but only the metric-names handler acts on it.
+	// metadata. parseSearchRequest always parses it, but only the metric-names
+	// handler acts on it. parseSearchMetadataRequest does not parse it.
 	includeMetadata bool
 	// labelName is only set for the label-values endpoint; required there.
 	labelName string
@@ -235,24 +253,8 @@ func parseSearchRequest(r *http.Request, labelValues bool, defaultTimeRange time
 
 	q := r.Form
 
-	var unknownParams []string
-	for name := range q {
-		if _, ok := searchRequestParams[name]; !ok {
-			unknownParams = append(unknownParams, name)
-		}
-	}
-	var unknownParamsWarning error
-	if len(unknownParams) > 0 {
-		// Sort, because map order changes between requests.
-		slices.Sort(unknownParams)
-		var names []byte
-		for i, name := range unknownParams {
-			if i > 0 {
-				names = append(names, ", "...)
-			}
-			names = strconv.AppendQuote(names, name)
-		}
-		unknownParamsWarning = fmt.Errorf("ignored unknown parameters: %s", names)
+	unknownParamsWarning := unknownSearchParamsWarning(q, searchRequestParams)
+	if unknownParamsWarning != nil {
 		// A 400 response has no trailer, and a misspelled parameter can cause the error.
 		defer func() {
 			if err != nil {
@@ -425,8 +427,9 @@ func parseSearchRequest(r *http.Request, labelValues bool, defaultTimeRange time
 		return nil, errors.New(`missing required parameter "label"`)
 	}
 
-	// include_metadata is always parsed (so a malformed value is a 400 on every
-	// endpoint); only the metric-names handler acts on it.
+	// include_metadata is always parsed here (so a malformed value is a 400 on
+	// the label_names, label_values and metric_names endpoints); only the
+	// metric-names handler acts on it.
 	includeMetadata, err := parseBoolParam(q, "include_metadata", false)
 	if err != nil {
 		return nil, err
@@ -454,6 +457,134 @@ func parseSearchRequest(r *http.Request, labelValues bool, defaultTimeRange time
 		includeMetadata:      includeMetadata,
 		labelName:            labelName,
 	}, nil
+}
+
+// parseSearchMetadataRequest reads the HTTP request for the metadata endpoint and builds a searchRequest. Metric
+// metadata has no time range, series or score, so it reads none of those parameters. Returns a wrapped error
+// suitable for surfacing as HTTP 400.
+func parseSearchMetadataRequest(r *http.Request) (_ *searchRequest, err error) {
+	if err := r.ParseForm(); err != nil {
+		return nil, fmt.Errorf("parse form: %w", err)
+	}
+
+	q := r.Form
+
+	unknownParamsWarning := unknownSearchParamsWarning(q, searchMetadataRequestParams)
+	if unknownParamsWarning != nil {
+		// A 400 response has no trailer, and a misspelled parameter can cause the error.
+		defer func() {
+			if err != nil {
+				err = fmt.Errorf("%w; %w", err, unknownParamsWarning)
+			}
+		}()
+	}
+
+	// Only the first search value counts, and an empty one counts as absent.
+	expression := q.Get("search")
+	if expression == "" {
+		return nil, errors.New("a search parameter is required")
+	}
+
+	// Case sensitivity defaults to true per Prometheus URL polarity.
+	caseSensitive, err := parseBoolParam(q, "case_sensitive", true)
+	if err != nil {
+		return nil, err
+	}
+
+	// Ingesters accept only substring for metadata search.
+	if v := q.Get("algorithm"); v != "" && v != "substring" {
+		return nil, fmt.Errorf("invalid algorithm %q (allowed: substring)", v)
+	}
+
+	switch sortBy := q.Get("sort_by"); sortBy {
+	case "", "alpha":
+	case "score":
+		return nil, errors.New("sort_by=score is not supported by metadata search, because every match scores 1.0")
+	default:
+		return nil, fmt.Errorf("invalid sort_by %q (allowed: alpha)", sortBy)
+	}
+	sortDir := q.Get("sort_dir")
+	if sortDir == "" {
+		sortDir = "asc"
+	}
+	order, err := parseSortOrder("alpha", sortDir, q.Get("sort_dir") != "")
+	if err != nil {
+		return nil, err
+	}
+
+	limit := searchDefaultLimit
+	if v := q.Get("limit"); v != "" {
+		parsed, err := strconv.Atoi(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid limit: %w", err)
+		}
+		if parsed < 0 {
+			return nil, fmt.Errorf("invalid limit: must be >= 0")
+		}
+		limit = parsed
+	}
+
+	batchSize := searchDefaultBatchSize
+	if v := q.Get("batch_size"); v != "" {
+		parsed, err := strconv.Atoi(v)
+		if err != nil || parsed < 0 {
+			return nil, fmt.Errorf("invalid batch_size %q: must be non-negative integer", v)
+		}
+		if parsed > maxSearchBatchSize {
+			return nil, fmt.Errorf("batch_size %d exceeds maximum %d", parsed, maxSearchBatchSize)
+		}
+		if parsed > 0 {
+			batchSize = parsed
+		}
+	}
+
+	params, err := streaminglabelvalues.NewTermsOrExpressionParams(nil, expression, caseSensitive, streaminglabelvalues.FuzzAlgSubstring, 0)
+	if err != nil {
+		return nil, fmt.Errorf("invalid search: %w", err)
+	}
+	// Ingesters search the metric name and its HELP texts joined by newlines, so they reject a term with a newline.
+	// Reject it here too, else the distributor rejects it before the fan-out, and that error returns HTTP 500.
+	if params.HasTermContaining("\n") {
+		return nil, errors.New("a metadata search term must not contain a newline")
+	}
+
+	// See parseSearchRequest for why hintsLimit is one more than limit.
+	hintsLimit := limit
+	if limit > 0 && limit < math.MaxInt {
+		hintsLimit = limit + 1
+	}
+
+	return &searchRequest{
+		params:               params,
+		hints:                &storage.SearchHints{OrderBy: order, Limit: hintsLimit},
+		limit:                limit,
+		unknownParamsWarning: unknownParamsWarning,
+		batchSize:            batchSize,
+	}, nil
+}
+
+// unknownSearchParamsWarning returns a warning that names each parameter in q that is not in known. It returns nil
+// when q has no such parameter.
+func unknownSearchParamsWarning(q url.Values, known map[string]struct{}) error {
+	var unknownParams []string
+	for name := range q {
+		if _, ok := known[name]; !ok {
+			unknownParams = append(unknownParams, name)
+		}
+	}
+	if len(unknownParams) == 0 {
+		return nil
+	}
+	// Sort, because map order changes between requests.
+	slices.Sort(unknownParams)
+	var names []byte
+	for i, name := range unknownParams {
+		if i > 0 {
+			names = append(names, ", "...)
+		}
+		names = strconv.AppendQuote(names, name)
+	}
+	return fmt.Errorf("ignored unknown parameters: %s", names)
 }
 
 // parseBoolParam reads key from q and parses it with strconv.ParseBool. If
@@ -677,15 +808,64 @@ func SearchMetricNamesHandler(queryable storage.Queryable, querierCfg Config, li
 		}
 		env := getSearchEnvelope[searchMetricNameRecord](req, &searchMetricNamePool)
 		defer putSearchEnvelope(env, &searchMetricNamePool, req)
-		streamSearchNDJSON(w, rs, req, env, func(r storage.SearchResult) searchMetricNameRecord {
-			rec := searchMetricNameRecord{Name: r.Value}
-			if md := r.Metadata; md != nil {
-				rec.Type = string(md.Type)
-				rec.Help = md.Help
-				rec.Unit = md.Unit
+		streamSearchNDJSON(w, rs, req, env, newSearchMetricNameRecord)
+	})
+}
+
+func newSearchMetricNameRecord(r storage.SearchResult) searchMetricNameRecord {
+	rec := searchMetricNameRecord{Name: r.Value}
+	if md := r.Metadata; md != nil {
+		rec.Type = string(md.Type)
+		rec.Help = md.Help
+		rec.Unit = md.Unit
+	}
+	return rec
+}
+
+// SearchMetadataHandler returns the handler for GET/POST /api/v1/search/metadata. Prometheus has no such endpoint.
+// It returns the metric names whose name and HELP text, searched together, match the search, with their metadata.
+// Only ingesters hold metric metadata, so it queries the distributor and not the queryable.
+func SearchMetadataHandler(distributor Distributor, querierCfg Config, limits *validation.Overrides, logger log.Logger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !querierCfg.ExperimentalSearchAPIEnabled {
+			writeSearchFeatureDisabled(w)
+			return
+		}
+		req, err := parseSearchMetadataRequest(r)
+		if err != nil {
+			writeSearchBadRequest(w, err)
+			return
+		}
+		ctx := r.Context()
+		// Tenant federation would need a merge that keeps the metadata of each tenant apart.
+		tenantID, err := tenant.TenantID(ctx)
+		if err != nil {
+			if errors.Is(err, user.ErrTooManyOrgIDs) {
+				err = fmt.Errorf("metadata search does not support more than one tenant: %w", err)
 			}
-			return rec
-		})
+			writeSearchBadRequest(w, err)
+			return
+		}
+
+		// The results are metric names, so the label values limit applies, as for search/metric_names.
+		hints, clampWarn := clampSearchHintsLimit(spanlogger.FromContext(ctx, logger), req.hints, limits.MaxLabelValuesLimit(tenantID), validation.MaxLabelValuesLimitFlag)
+		rs := distributor.SearchMetricsMetadata(ctx, req.params, hints)
+		if len(clampWarn) > 0 {
+			rs = storage.MergeSearchResultSets([]storage.SearchResultSet{rs, storage.NewSearchResultSetFromSlice(nil, clampWarn)}, hints)
+		}
+		fetch := func(ctx context.Context, names []string) (map[string]metadata.Metadata, error) {
+			return fetchMetricMetadataFromDistributor(ctx, distributor, names)
+		}
+		// See SearchMetricNamesHandler for why the fetch batch size has a floor.
+		enriching := newMetadataEnrichingSearchResultSet(ctx, rs, fetch, max(req.batchSize, searchDefaultBatchSize), req.limit, logger)
+		// The metadata is the result, so a failed fetch fails the request.
+		enriching.requireMetadata = true
+		rs = enriching
+		defer rs.Close()
+
+		env := getSearchEnvelope[searchMetricNameRecord](req, &searchMetricNamePool)
+		defer putSearchEnvelope(env, &searchMetricNamePool, req)
+		streamSearchNDJSON(w, rs, req, env, newSearchMetricNameRecord)
 	})
 }
 
