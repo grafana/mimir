@@ -23,6 +23,7 @@ type BackfillCommand struct {
 	blocks            blockList
 	sleepTime         time.Duration
 	verifyBlocks      bool
+	requireNoCompact  bool
 	dryRun            bool
 	failFast          bool
 	deepVerification  bool
@@ -130,6 +131,10 @@ func (c *BackfillCommand) Register(app *kingpin.Application, envVars EnvVarNames
 		Default("true").
 		BoolVar(&c.deepVerification)
 
+	cmd.Flag("require-no-compact-marker", "When verifying, require each block to have a no-compact-mark.json marker. Create markers with 'mimirtool blocks mark --mark-type=no-compact'.").
+		Default("true").
+		BoolVar(&c.requireNoCompact)
+
 	cmd.Flag("single-block-per-day", "When verifying, enforce at most one block per UTC day, unless every block on that day is sharded with the same shard count and no __compactor_shard_id__ repeats. If false, apply the same rule to overlapping blocks instead of whole days. Either way, no block may span two UTC days.").
 		Default("false").
 		BoolVar(&c.singleBlockPerDay)
@@ -178,6 +183,9 @@ func (c *BackfillCommand) backfill(logger log.Logger) error {
 			// largest configured block range, so no block may span two UTC days
 			// regardless of how many blocks per day we allow.
 			verify.WithBlockCheck(verify.NewSingleUTCDayVerifier(logger)),
+		}
+		if c.requireNoCompact {
+			opts = append(opts, verify.WithBlockCheck(verify.NewNoCompactVerifier(logger)))
 		}
 		if c.singleBlockPerDay {
 			opts = append(opts, verify.WithBatchCheck(verify.NewDuplicateDayVerifier(logger)))
