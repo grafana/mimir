@@ -2530,7 +2530,7 @@ func TestSearchHandlers_ScoreCursorPagination(t *testing.T) {
 		{
 			name:  searchEndpointLabelNames,
 			path:  "/api/v1/search/label_names",
-			query: "search[]=ab",
+			query: "search_expr=ab",
 			key:   "name",
 			handler: func(q storage.Queryable) http.Handler {
 				return SearchLabelNamesHandler(q, enabledSearchConfig(), validation.MockDefaultOverrides())
@@ -2539,7 +2539,7 @@ func TestSearchHandlers_ScoreCursorPagination(t *testing.T) {
 		{
 			name:  searchEndpointLabelValues,
 			path:  "/api/v1/search/label_values",
-			query: "label=job&search[]=ab",
+			query: "label=job&search_expr=ab",
 			key:   "value",
 			handler: func(q storage.Queryable) http.Handler {
 				return SearchLabelValuesHandler(q, enabledSearchConfig(), validation.MockDefaultOverrides())
@@ -2548,7 +2548,7 @@ func TestSearchHandlers_ScoreCursorPagination(t *testing.T) {
 		{
 			name:  searchEndpointMetricNames,
 			path:  "/api/v1/search/metric_names",
-			query: "search[]=ab",
+			query: "search_expr=ab",
 			key:   "name",
 			handler: func(q storage.Queryable) http.Handler {
 				return SearchMetricNamesHandler(q, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger())
@@ -2860,7 +2860,7 @@ func TestSearchMetricNamesHandler_ScoreCursorKeepsIncludeMetadata(t *testing.T) 
 	h := SearchMetricNamesHandler(newSearchMockQueryable(mq), enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger())
 
 	const path = "/api/v1/search/metric_names"
-	const query = "?search[]=ab&fuzz_alg=subsequence&sort_by=score&include_score=true&include_metadata=true"
+	const query = "?search_expr=ab&fuzz_alg=subsequence&sort_by=score&include_score=true&include_metadata=true"
 	want, pages := walkSearchPages(t, h, path, path+query+"&limit=0")
 	require.Equal(t, 1, pages)
 	require.Greater(t, len(want), 2)
@@ -2962,7 +2962,7 @@ func TestParseSearchRequest_CursorWithUnknownParameter(t *testing.T) {
 }
 
 func TestParseSearchRequest_ScoreCursorRestoresRequest(t *testing.T) {
-	first, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?label=job&search[]=a&fuzz_alg=jarowinkler&fuzz_threshold=40&sort_by=score&limit=5&start=100&end=200"), searchEndpointLabelValues, 0)
+	first, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?label=job&search_expr="+url.QueryEscape("a OR b")+"&fuzz_alg=jarowinkler&fuzz_threshold=40&sort_by=score&limit=5&start=100&end=200"), searchEndpointLabelValues, 0)
 	require.NoError(t, err)
 	require.NotNil(t, first.cursor)
 	assert.Equal(t, "score", first.cursor.SortBy)
@@ -2987,7 +2987,7 @@ func TestParseSearchRequest_ScoreCursorRestoresRequest(t *testing.T) {
 // cursor writes sort_by or score_after. A querier without score cursors
 // rejects every unknown cursor field, so it could then not resume the cursor.
 func TestEncodeSearchCursor_AlphaCursorHasNoScoreFields(t *testing.T) {
-	first, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a"), searchEndpointLabelNames, 0)
+	first, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?search_expr=a"), searchEndpointLabelNames, 0)
 	require.NoError(t, err)
 	cursor, err := encodeSearchCursor(*first.cursor, "a1", 0.5)
 	require.NoError(t, err)
@@ -3006,7 +3006,7 @@ func TestParseSearchRequest_CursorErrors(t *testing.T) {
 		return enc(`{"v":1,"endpoint":"label_names","search":["a"],"fuzz_threshold":0,"fuzz_alg":"subsequence","case_sensitive":true,"sort_dir":"asc","include_score":false,"limit":10,"batch_size":10` + fields + `}`)
 	}
 	scoreCursor := func(fields string) string {
-		return enc(`{"v":1,"endpoint":"label_names","search":["a"],"fuzz_alg":"subsequence","sort_by":"score","sort_dir":"","start":0,"end":1` + fields + `}`)
+		return enc(`{"v":1,"endpoint":"label_names","search_expr":"a","fuzz_alg":"subsequence","sort_by":"score","sort_dir":"","start":0,"end":1` + fields + `}`)
 	}
 	tooManyMatchers := make([]string, maxSearchMatchersPerRequest+1)
 	for i := range tooManyMatchers {
@@ -3077,7 +3077,7 @@ func TestParseSearchRequest_CursorErrors(t *testing.T) {
 			wantErr: "invalid cursor: end timestamp must not be before start timestamp",
 		},
 		"score_after without sort_by": {
-			query:   "cursor=" + valid(`,"start":0,"end":1,"resume_after":"a1","score_after":0.5`),
+			query:   "cursor=" + enc(`{"v":1,"endpoint":"label_names","search_expr":"a","fuzz_alg":"subsequence","sort_dir":"asc","start":0,"end":1,"resume_after":"a1","score_after":0.5}`),
 			wantErr: "invalid cursor: score_after is only valid with sort_by score",
 		},
 		"sort_by score without score_after": {
@@ -3085,7 +3085,7 @@ func TestParseSearchRequest_CursorErrors(t *testing.T) {
 			wantErr: "invalid cursor: score_after must be set with sort_by score",
 		},
 		"sort_by score with sort_dir": {
-			query:   "cursor=" + enc(`{"v":1,"endpoint":"label_names","search":["a"],"fuzz_alg":"subsequence","sort_by":"score","sort_dir":"asc","start":0,"end":1,"resume_after":"a1","score_after":0.5}`),
+			query:   "cursor=" + enc(`{"v":1,"endpoint":"label_names","search_expr":"a","fuzz_alg":"subsequence","sort_by":"score","sort_dir":"asc","start":0,"end":1,"resume_after":"a1","score_after":0.5}`),
 			wantErr: "invalid cursor: sort_dir is not supported for sort_by score",
 		},
 		"score_after above 1": {
@@ -3101,7 +3101,7 @@ func TestParseSearchRequest_CursorErrors(t *testing.T) {
 			wantErr: "invalid cursor: invalid character 'N' looking for beginning of value",
 		},
 		"unsupported sort_by": {
-			query:   "cursor=" + enc(`{"v":1,"endpoint":"label_names","search":["a"],"fuzz_alg":"subsequence","sort_by":"alpha","sort_dir":"asc","start":0,"end":1,"resume_after":"a1"}`),
+			query:   "cursor=" + enc(`{"v":1,"endpoint":"label_names","search_expr":"a","fuzz_alg":"subsequence","sort_by":"alpha","sort_dir":"asc","start":0,"end":1,"resume_after":"a1"}`),
 			wantErr: `invalid cursor: unsupported sort_by "alpha"`,
 		},
 	}
@@ -3179,7 +3179,7 @@ func TestSearchLabelNamesHandler_NextCursorOmitted(t *testing.T) {
 		},
 		"score order, last value is empty": {
 			results:     []storage.SearchResult{sr("", 1), sr("a", 0.5)},
-			query:       "search[]=a&limit=1&sort_by=score",
+			query:       "search_expr=a&limit=1&sort_by=score",
 			wantWarning: errSearchCursorEmptyValue.Error(),
 		},
 	}

@@ -1819,7 +1819,7 @@ func TestMergeQueryable_SearchLabelValuesHandler_SyntheticIDLabel_ScoreCursor(t 
 		return nil, 0
 	}
 
-	query := path + "?label=" + defaultTenantLabel + "&search[]=ab&fuzz_alg=subsequence&sort_by=score&include_score=true"
+	query := path + "?label=" + defaultTenantLabel + "&search_expr=ab&fuzz_alg=subsequence&sort_by=score&include_score=true"
 	want, pages := walk(query + "&limit=0")
 	require.Equal(t, 1, pages)
 	// The page boundaries must fall both between two scores and between two
