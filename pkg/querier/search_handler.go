@@ -782,6 +782,10 @@ func parseSearchMatchers(raw []string) ([][]*labels.Matcher, error) {
 	if len(raw) > maxSearchMatchersPerRequest {
 		return nil, fmt.Errorf("too many match[] selectors: got %d, maximum is %d", len(raw), maxSearchMatchersPerRequest)
 	}
+	// The PromQL parser does not check the UTF-8 of a # comment.
+	if !allValidUTF8(raw) {
+		return nil, errors.New("invalid match[] selector: not valid UTF-8")
+	}
 	p := promqlext.NewPromQLParser()
 	out := make([][]*labels.Matcher, 0, len(raw))
 	for i, sel := range raw {

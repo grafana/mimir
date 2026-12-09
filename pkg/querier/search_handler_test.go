@@ -3044,6 +3044,8 @@ func TestSearchHandlers_InvalidUTF8ParameterIsBadRequest(t *testing.T) {
 		"search[]":    {handler: labelNames, target: "/api/v1/search/label_names?search[]=a&search[]=%FF", wantErr: "invalid search[] term: not valid UTF-8"},
 		"search_expr": {handler: labelNames, target: "/api/v1/search/label_names?search_expr=%FF", wantErr: "invalid search_expr: not valid UTF-8"},
 		"label":       {handler: labelValues, target: "/api/v1/search/label_values?label=%FF", wantErr: "invalid label: not valid UTF-8"},
+		// The PromQL parser does not check the UTF-8 of a comment.
+		"match[] comment": {handler: labelNames, target: "/api/v1/search/label_names?search[]=a&match[]=up%20%23%20%FF", wantErr: "invalid match[] selector: not valid UTF-8"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := httptest.NewRecorder()
