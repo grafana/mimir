@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -30,6 +31,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1460,10 +1462,24 @@ func TestNativeHistogramDownScaling(t *testing.T) {
 			registry := prometheus.NewRegistry()
 			metrics := newSampleValidationMetrics(registry)
 			labels := []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "h"}, {Name: "a", Value: "a"}}
+			var count uint64
+			var running int64
+			for _, d := range tc.deltas {
+				running += d
+				count += uint64(running)
+			}
 			hist := &mimirpb.Histogram{
 				Schema:         tc.schema,
+				Count:          &mimirpb.Histogram_CountInt{CountInt: count},
 				PositiveSpans:  []mimirpb.BucketSpan{{Offset: tc.offset, Length: uint32(len(tc.deltas))}},
 				PositiveDeltas: tc.deltas,
+			}
+			if tc.schema == mimirpb.NativeHistogramsWithCustomBucketsSchema {
+				numBounds := int(tc.offset) + len(tc.deltas)
+				hist.CustomValues = make([]float64, numBounds)
+				for i := range numBounds {
+					hist.CustomValues[i] = float64(i + 1)
+				}
 			}
 			var res validationResult
 			updated, _ := validateSampleHistogram(&res, model.Now(), tc.cfg, labels, hist)
@@ -1479,6 +1495,202 @@ func TestNativeHistogramDownScaling(t *testing.T) {
 			require.Equal(t, tc.expectedDeltas, hist.PositiveDeltas)
 		})
 	}
+}
+
+func TestValidateSampleHistogramStructure(t *testing.T) {
+	now := model.Now()
+	ts := int64(now)
+
+	testCases := []struct {
+		name      string
+		histogram mimirpb.Histogram
+		wantErrID globalerror.ID
+	}{
+		{
+			name: "count mismatch",
+			histogram: mimirpb.Histogram{
+				Timestamp:      ts,
+				Schema:         0,
+				Count:          &mimirpb.Histogram_CountInt{CountInt: 1},
+				PositiveSpans:  []mimirpb.BucketSpan{{Offset: 0, Length: 1}},
+				PositiveDeltas: []int64{2},
+			},
+			wantErrID: globalerror.NativeHistogramCountMismatch,
+		},
+		{
+			name: "count not big enough with NaN sum",
+			histogram: mimirpb.Histogram{
+				Timestamp:      ts,
+				Schema:         0,
+				Sum:            math.NaN(),
+				Count:          &mimirpb.Histogram_CountInt{CountInt: 1},
+				PositiveSpans:  []mimirpb.BucketSpan{{Offset: 0, Length: 1}},
+				PositiveDeltas: []int64{2},
+			},
+			wantErrID: globalerror.NativeHistogramCountNotBigEnough,
+		},
+		{
+			name: "negative float count",
+			histogram: mimirpb.Histogram{
+				Timestamp: ts,
+				Schema:    0,
+				Count:     &mimirpb.Histogram_CountFloat{CountFloat: -1},
+			},
+			wantErrID: globalerror.NativeHistogramNegativeCount,
+		},
+		{
+			name: "negative bucket count",
+			histogram: mimirpb.Histogram{
+				Timestamp:      ts,
+				Schema:         0,
+				Count:          &mimirpb.Histogram_CountFloat{CountFloat: 1},
+				PositiveSpans:  []mimirpb.BucketSpan{{Offset: 0, Length: 1}},
+				PositiveCounts: []float64{-1},
+			},
+			wantErrID: globalerror.NativeHistogramNegativeBucketCount,
+		},
+		{
+			name: "span negative offset",
+			histogram: mimirpb.Histogram{
+				Timestamp:      ts,
+				Schema:         0,
+				Count:          &mimirpb.Histogram_CountInt{CountInt: 2},
+				PositiveSpans:  []mimirpb.BucketSpan{{Offset: 0, Length: 1}, {Offset: -1, Length: 1}},
+				PositiveDeltas: []int64{1, 0},
+			},
+			wantErrID: globalerror.NativeHistogramSpanNegativeOffset,
+		},
+		{
+			name: "spans buckets mismatch",
+			histogram: mimirpb.Histogram{
+				Timestamp:      ts,
+				Schema:         0,
+				Count:          &mimirpb.Histogram_CountInt{CountInt: 1},
+				PositiveSpans:  []mimirpb.BucketSpan{{Offset: 0, Length: 2}},
+				PositiveDeltas: []int64{1},
+			},
+			wantErrID: globalerror.NativeHistogramSpansBucketsMismatch,
+		},
+		{
+			name: "span index out of int32 range",
+			histogram: mimirpb.Histogram{
+				Timestamp:      ts,
+				Schema:         0,
+				Count:          &mimirpb.Histogram_CountInt{CountInt: 1},
+				PositiveSpans:  []mimirpb.BucketSpan{{Offset: math.MinInt32, Length: 1}},
+				PositiveDeltas: []int64{1},
+			},
+			wantErrID: globalerror.NativeHistogramSpanIndexOutOfRange,
+		},
+		{
+			name: "exponential schema with custom bounds",
+			histogram: mimirpb.Histogram{
+				Timestamp:    ts,
+				Schema:       0,
+				CustomValues: []float64{1.0},
+			},
+			wantErrID: globalerror.NativeHistogramExpSchemaCustomBounds,
+		},
+		{
+			name: "NHCB custom bounds mismatch",
+			histogram: mimirpb.Histogram{
+				Timestamp:      ts,
+				Schema:         histogram.CustomBucketsSchema,
+				Count:          &mimirpb.Histogram_CountInt{CountInt: 2},
+				PositiveSpans:  []mimirpb.BucketSpan{{Offset: 0, Length: 2}},
+				PositiveDeltas: []int64{1, 0},
+			},
+			wantErrID: globalerror.NativeHistogramCustomBucketsMismatch,
+		},
+		{
+			name: "NHCB non-increasing custom bounds",
+			histogram: mimirpb.Histogram{
+				Timestamp:    ts,
+				Schema:       histogram.CustomBucketsSchema,
+				CustomValues: []float64{2.0, 1.0},
+			},
+			wantErrID: globalerror.NativeHistogramCustomBucketsInvalid,
+		},
+		{
+			name: "NHCB infinite custom bound",
+			histogram: mimirpb.Histogram{
+				Timestamp:    ts,
+				Schema:       histogram.CustomBucketsSchema,
+				CustomValues: []float64{1.0, math.Inf(1)},
+			},
+			wantErrID: globalerror.NativeHistogramCustomBucketsInfinite,
+		},
+		{
+			name: "NHCB NaN custom bound",
+			histogram: mimirpb.Histogram{
+				Timestamp:    ts,
+				Schema:       histogram.CustomBucketsSchema,
+				CustomValues: []float64{math.NaN()},
+			},
+			wantErrID: globalerror.NativeHistogramCustomBucketsNaN,
+		},
+		{
+			name: "NHCB non-zero zero count",
+			histogram: mimirpb.Histogram{
+				Timestamp: ts,
+				Schema:    histogram.CustomBucketsSchema,
+				Count:     &mimirpb.Histogram_CountInt{CountInt: 1},
+				ZeroCount: &mimirpb.Histogram_ZeroCountInt{ZeroCountInt: 1},
+			},
+			wantErrID: globalerror.NativeHistogramCustomBucketsZeroCount,
+		},
+		{
+			name: "NHCB non-zero zero threshold",
+			histogram: mimirpb.Histogram{
+				Timestamp:     ts,
+				Schema:        histogram.CustomBucketsSchema,
+				ZeroThreshold: 0.001,
+			},
+			wantErrID: globalerror.NativeHistogramCustomBucketsZeroThreshold,
+		},
+		{
+			name: "NHCB negative spans",
+			histogram: mimirpb.Histogram{
+				Timestamp:     ts,
+				Schema:        histogram.CustomBucketsSchema,
+				NegativeSpans: []mimirpb.BucketSpan{{Offset: 0, Length: 1}},
+			},
+			wantErrID: globalerror.NativeHistogramCustomBucketsNegativeSpans,
+		},
+		{
+			name: "NHCB negative buckets",
+			histogram: mimirpb.Histogram{
+				Timestamp:      ts,
+				Schema:         histogram.CustomBucketsSchema,
+				NegativeDeltas: []int64{1},
+			},
+			wantErrID: globalerror.NativeHistogramCustomBucketsNegativeBuckets,
+		},
+	}
+
+	registry := prometheus.NewRegistry()
+	metrics := newSampleValidationMetrics(registry)
+	ls := []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "test_hist"}}
+	cfg := sampleValidationConfig{}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var res validationResult
+			h := tc.histogram
+			updated, valid := validateSampleHistogram(&res, now, cfg, ls, &h)
+			metrics.update(res.discardedSamplesByReason, "user-1", "group-1")
+			require.False(t, updated)
+			require.False(t, valid)
+			require.Error(t, res.Error())
+			require.ErrorContains(t, res.Error(), fmt.Sprintf("(err-mimir-%s)", tc.wantErrID))
+		})
+	}
+
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(fmt.Sprintf(`
+		# HELP cortex_discarded_samples_total The total number of samples that were discarded.
+		# TYPE cortex_discarded_samples_total counter
+		cortex_discarded_samples_total{group="group-1",reason="invalid_native_histogram",user="user-1"} %d
+	`, len(testCases))), "cortex_discarded_samples_total"))
 }
 
 func tooManyLabelsArgs(series []mimirpb.LabelAdapter, limit int) []any {

@@ -90,16 +90,25 @@ const (
 
 	// Map Prometheus TSDB native histogram validation errors to Mimir errors.
 	// E.g. histogram.ErrHistogramCountNotBigEnough -> NativeHistogramCountNotBigEnough
-	NativeHistogramCountMismatch        ID = "native-histogram-count-mismatch"
-	NativeHistogramCountNotBigEnough    ID = "native-histogram-count-not-big-enough"
-	NativeHistogramNegativeBucketCount  ID = "native-histogram-negative-bucket-count"
-	NativeHistogramSpanNegativeOffset   ID = "native-histogram-span-negative-offset"
-	NativeHistogramSpansBucketsMismatch ID = "native-histogram-spans-buckets-mismatch"
+	InvalidNativeHistogram                  ID = "invalid-native-histogram"
+	NativeHistogramCountMismatch            ID = "native-histogram-count-mismatch"
+	NativeHistogramCountNotBigEnough        ID = "native-histogram-count-not-big-enough"
+	NativeHistogramNegativeCount            ID = "native-histogram-negative-count"
+	NativeHistogramNegativeBucketCount      ID = "native-histogram-negative-bucket-count"
+	NativeHistogramSpanNegativeOffset       ID = "native-histogram-span-negative-offset"
+	NativeHistogramSpansBucketsMismatch     ID = "native-histogram-spans-buckets-mismatch"
+	NativeHistogramSpanIndexOutOfRange      ID = "native-histogram-span-index-out-of-range"
+	NativeHistogramExpSchemaCustomBounds    ID = "native-histogram-exp-schema-custom-bounds"
 	// NHCB.
-	NativeHistogramCustomBucketsMismatch     ID = "native-histogram-custom-buckets-mismatch"
-	NativeHistogramCustomBucketsInvalid      ID = "native-histogram-custom-buckets-invalid"
-	NativeHistogramCustomBucketsInfinite     ID = "native-histogram-custom-buckets-infinite"
-	NativeHistogramCustomBucketsNotReducible ID = "native-histogram-custom-buckets-not-reducible"
+	NativeHistogramCustomBucketsMismatch        ID = "native-histogram-custom-buckets-mismatch"
+	NativeHistogramCustomBucketsInvalid         ID = "native-histogram-custom-buckets-invalid"
+	NativeHistogramCustomBucketsInfinite        ID = "native-histogram-custom-buckets-infinite"
+	NativeHistogramCustomBucketsNaN             ID = "native-histogram-custom-buckets-nan"
+	NativeHistogramCustomBucketsZeroCount       ID = "native-histogram-custom-buckets-zero-count"
+	NativeHistogramCustomBucketsZeroThreshold   ID = "native-histogram-custom-buckets-zero-threshold"
+	NativeHistogramCustomBucketsNegativeSpans   ID = "native-histogram-custom-buckets-negative-spans"
+	NativeHistogramCustomBucketsNegativeBuckets ID = "native-histogram-custom-buckets-negative-buckets"
+	NativeHistogramCustomBucketsNotReducible    ID = "native-histogram-custom-buckets-not-reducible"
 )
 
 // Message returns the provided msg, appending the error id.

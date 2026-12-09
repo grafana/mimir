@@ -18,6 +18,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"golang.org/x/crypto/blake2b"
 
@@ -46,6 +47,7 @@ var (
 	reasonLabelValueBytesBlocked       = globalerror.SeriesBlockedLabelValueBytes.LabelValue()
 	reasonMaxNativeHistogramBuckets    = globalerror.MaxNativeHistogramBuckets.LabelValue()
 	reasonInvalidNativeHistogramSchema = globalerror.InvalidSchemaNativeHistogram.LabelValue()
+	reasonInvalidNativeHistogram       = globalerror.InvalidNativeHistogram.LabelValue()
 	reasonDuplicateLabelNames          = globalerror.SeriesWithDuplicateLabelNames.LabelValue()
 	reasonTooFarInFuture               = globalerror.SampleTooFarInFuture.LabelValue()
 	reasonTooFarInPast                 = globalerror.SampleTooFarInPast.LabelValue()
@@ -332,6 +334,7 @@ func newSampleValidationMetrics(r prometheus.Registerer) *sampleValidationMetric
 		reasonLabelValueBytesBlocked,
 		reasonMaxNativeHistogramBuckets,
 		reasonInvalidNativeHistogramSchema,
+		reasonInvalidNativeHistogram,
 		reasonDuplicateLabelNames,
 		reasonTooFarInFuture,
 		reasonTooFarInPast,
@@ -504,6 +507,17 @@ func validateSampleHistogram(res *validationResult, now model.Time, cfg sampleVa
 		return false, false
 	}
 
+	if err := validateNativeHistogramStructure(s); err != nil {
+		if res.increment(reasonInvalidNativeHistogram) {
+			id, ok := globalerror.MapNativeHistogramErr(err)
+			if !ok {
+				id = globalerror.InvalidNativeHistogram
+			}
+			res.firstErr = errors.New(id.Message(fmt.Sprintf("received an invalid native histogram sample: %v, timestamp: %d series: %s", err, s.Timestamp, mimirpb.FromLabelAdaptersToString(ls))))
+		}
+		return false, false
+	}
+
 	if bucketLimit := cfg.maxNativeHistogramBuckets; bucketLimit > 0 {
 		bucketCount := s.BucketCount()
 		if bucketCount > bucketLimit {
@@ -539,6 +553,17 @@ func validateSampleHistogram(res *validationResult, now model.Time, cfg sampleVa
 	}
 
 	return false, true
+}
+
+func validateNativeHistogramStructure(s *mimirpb.Histogram) error {
+	if s.IsFloatHistogram() {
+		var fh histogram.FloatHistogram
+		mimirpb.FromFloatHistogramProtoToFloatHistogramInto(s, &fh)
+		return fh.Validate()
+	}
+	var h histogram.Histogram
+	mimirpb.FromHistogramProtoToHistogramInto(s, &h)
+	return h.Validate()
 }
 
 // validateExemplar returns an error if the exemplar is invalid.
