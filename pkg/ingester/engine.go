@@ -60,6 +60,19 @@ type tenantEngine interface {
 	RenderDiagnosticsPage(w http.ResponseWriter, req *http.Request, tenant string, labelChurnEnabled bool)
 }
 
+// directIngestEngine recognizes records it can ingest in full. ReadRecord only examines the record
+// bytes because it runs before the tenant's append lock is acquired. A nil result requests decoding.
+type directIngestEngine interface {
+	ReadRecord(content []byte, version int) directIngestRecord
+}
+
+// directIngestRecord may borrow the Kafka buffer until Release. Its ingest runs under the same
+// append lock as tenantEngine.Ingest and reports write results through the same context.
+type directIngestRecord interface {
+	pushRequest
+	Release()
+}
+
 // ingestContext must not be retained after Ingest returns because its bookkeeping belongs to the request.
 type ingestContext struct {
 	context.Context
