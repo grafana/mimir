@@ -115,7 +115,7 @@ func newRuntimeConfigLoader(cfg *Config, reg prometheus.Registerer) *runtimeConf
 		compartments: cfg.Compartments,
 		compEpochsHash: promauto.With(reg).NewGaugeVec(prometheus.GaugeOpts{
 			Name: "compartments_epochs_hash",
-			Help: "Hash of the comp epochs in the loaded runtime config. The metric has no series when the runtime config has no comp epochs.",
+			Help: "Hash of the comp epochs in the loaded runtime config, also when it has no comp epochs. Instances that loaded the same comp epochs export the same hash.",
 		}, []string{"sha256"}),
 	}
 }
@@ -197,9 +197,6 @@ func (l *runtimeConfigLoader) exportCompEpochsHash(compEpochs compartments.Epoch
 		return
 	}
 	l.compEpochsHash.Reset()
-	if len(compEpochs) == 0 {
-		return
-	}
 	hash := sha256.New()
 	for _, epoch := range compEpochs {
 		_, _ = fmt.Fprintf(hash, "%s %s %d %d %d %d\n", epoch.Start.UTC().Format(time.RFC3339), epoch.Type, epoch.ReadCompartments, epoch.FromReadCompartments, epoch.ToReadCompartments, epoch.MigratedPercent)

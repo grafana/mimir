@@ -373,19 +373,27 @@ comp_epochs:
 		assert.NotEqual(t, firstHashes, secondHashes)
 	})
 
-	t.Run("the hash metric has no series without comp epochs", func(t *testing.T) {
+	t.Run("the hash metric has a series without comp epochs", func(t *testing.T) {
 		loader, reg := newLoader(1)
-		_, err := loader.load(strings.NewReader(`
+		_, err := loader.load(strings.NewReader(`overrides: {}`))
+		require.NoError(t, err)
+		hashesWithoutEpochs := hashes(t, reg)
+		require.Len(t, hashesWithoutEpochs, 1)
+
+		_, err = loader.load(strings.NewReader(`
 comp_epochs:
   - type: static
     read_compartments: 1
 `))
 		require.NoError(t, err)
-		require.Len(t, hashes(t, reg), 1)
+		hashesWithEpochs := hashes(t, reg)
+		require.Len(t, hashesWithEpochs, 1)
+		assert.NotEqual(t, hashesWithoutEpochs, hashesWithEpochs)
 
-		_, err = loader.load(strings.NewReader(`overrides: {}`))
+		otherLoader, otherReg := newLoader(1)
+		_, err = otherLoader.load(strings.NewReader(``))
 		require.NoError(t, err)
-		assert.Empty(t, hashes(t, reg))
+		assert.Equal(t, hashesWithoutEpochs, hashes(t, otherReg))
 	})
 }
 
