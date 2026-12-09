@@ -2983,6 +2983,32 @@ func TestParseSearchRequest_ScoreCursorRestoresRequest(t *testing.T) {
 	assert.Equal(t, first.cursor, next.cursor)
 }
 
+// TestParseSearchRequest_ScoreCursorV1Golden decodes a fixed v1 sort_by=score
+// cursor, as TestParseSearchRequest_CursorV1Golden does for sort_by=alpha.
+func TestParseSearchRequest_ScoreCursorV1Golden(t *testing.T) {
+	const cursor = "eyJ2IjoxLCJlbmRwb2ludCI6ImxhYmVsX3ZhbHVlcyIsIm1hdGNoIjpbInVwIiwie2pvYj1cInhcIn0iXSwic2VhcmNoX2V4cHIiOiJhIE9SIGIiLCJmdXp6X3RocmVzaG9sZCI6NDAsImZ1enpfYWxnIjoiamFyb3dpbmtsZXIiLCJjYXNlX3NlbnNpdGl2ZSI6ZmFsc2UsInNvcnRfYnkiOiJzY29yZSIsInNvcnRfZGlyIjoiIiwiaW5jbHVkZV9zY29yZSI6dHJ1ZSwibGFiZWwiOiJqb2IiLCJzdGFydCI6MTAwMDAwLCJlbmQiOjIwMDAwMCwibGltaXQiOjUsImJhdGNoX3NpemUiOjMsInJlc3VtZV9hZnRlciI6ImFfeiIsInNjb3JlX2FmdGVyIjowLjEyMzQ1Njc4OX0"
+
+	fresh, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?label=job&search_expr="+url.QueryEscape("a OR b")+"&case_sensitive=false&fuzz_alg=jarowinkler&fuzz_threshold=40&sort_by=score&limit=5&batch_size=3&include_score=true&start=100&end=200&match[]=up&match[]="+url.QueryEscape(`{job="x"}`)), searchEndpointLabelValues, 0)
+	require.NoError(t, err)
+	got, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?cursor="+cursor), searchEndpointLabelValues, 0)
+	require.NoError(t, err)
+
+	wantParams, err := fresh.params.WithCursor("a_z", 0.123456789)
+	require.NoError(t, err)
+	assert.Equal(t, wantParams, got.params)
+	assert.Equal(t, fresh.matchers, got.matchers)
+	assert.Equal(t, fresh.hints, got.hints)
+	assert.Equal(t, storage.OrderByScoreDesc, got.hints.OrderBy)
+	assert.Equal(t, fresh.startMs, got.startMs)
+	assert.Equal(t, fresh.endMs, got.endMs)
+	assert.Equal(t, fresh.limit, got.limit)
+	assert.Equal(t, fresh.batchSize, got.batchSize)
+	assert.Equal(t, fresh.includeScore, got.includeScore)
+	assert.Equal(t, fresh.includeMetadata, got.includeMetadata)
+	assert.Equal(t, fresh.labelName, got.labelName)
+	assert.Equal(t, fresh.cursor, got.cursor)
+}
+
 // TestEncodeSearchCursor_AlphaCursorHasNoScoreFields fails when an alpha
 // cursor writes sort_by or score_after. A querier without score cursors
 // rejects every unknown cursor field, so it could then not resume the cursor.

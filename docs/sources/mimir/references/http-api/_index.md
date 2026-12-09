@@ -992,6 +992,7 @@ For a query across more than one tenant, queriers also compute the scores of the
 Each component rounds each score to 9 decimal places.
 In rare cases, components on different CPU architectures still compute different scores for one name or value.
 Then that name or value can appear twice in the results, on one page or on two pages.
+It can also be missing from the results, because a page from a cursor can reach another component that gives it a higher score.
 
 Upgrade ingesters and store-gateways before queriers.
 A cursor request fails when an earlier ingester or store-gateway returns results without applying the cursor.
@@ -1000,8 +1001,6 @@ If Mimir hasn't streamed any results yet, the response is HTTP 500.
 Otherwise, the response is HTTP 200, and the stream ends with an error trailer object.
 During a querier rollout, a cursor request can reach an earlier querier.
 An earlier querier doesn't read `cursor`, so it returns an HTTP 400 error or results that ignore the cursor.
-A querier that supports only `sort_by=alpha` cursors returns an HTTP 400 error for a `sort_by=score` cursor.
-To continue, send the first request again.
 
 #### Search errors
 
