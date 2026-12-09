@@ -8,6 +8,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
+	"github.com/grafana/mimir/pkg/streamingpromql/compat"
 	"github.com/grafana/mimir/pkg/streamingpromql/operators/functions"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize"
 	"github.com/grafana/mimir/pkg/streamingpromql/planning"
@@ -57,7 +58,14 @@ func (s *StartTimestampsOptimizationPass) Apply(_ context.Context, plan *plannin
 		s.notApplied.WithLabelValues("plan_version").Inc()
 	}
 
-	replacement, err := s.applyToNode(plan.Root, enabled)
+	settings := startTimestampsSettings{
+		requested: plan.Parameters.StartTimestampsRequested(),
+		enabled:   enabled,
+		// start_timestamp and the hint on vector selectors need a later plan version than the hint on matrix selectors.
+		startTimestampFunctionSupported: maximumSupportedQueryPlanVersion >= planning.QueryPlanV23,
+	}
+
+	replacement, err := s.applyToNode(plan.Root, settings)
 	if err != nil {
 		return nil, err
 	}
@@ -69,10 +77,19 @@ func (s *StartTimestampsOptimizationPass) Apply(_ context.Context, plan *plannin
 	return plan, nil
 }
 
+type startTimestampsSettings struct {
+	// requested is whether the query asked for functions to use start timestamps.
+	requested bool
+	// enabled is whether the query asked for start timestamps and queriers support them on matrix selectors.
+	enabled bool
+	// startTimestampFunctionSupported is whether queriers support start_timestamp.
+	startTimestampFunctionSupported bool
+}
+
 // applyToNode marks the selectors below node, and returns a replacement for node if node must be replaced.
-func (s *StartTimestampsOptimizationPass) applyToNode(node planning.Node, enabled bool) (planning.Node, error) {
+func (s *StartTimestampsOptimizationPass) applyToNode(node planning.Node, settings startTimestampsSettings) (planning.Node, error) {
 	for idx := range node.ChildCount() {
-		replacement, err := s.applyToNode(node.Child(idx), enabled)
+		replacement, err := s.applyToNode(node.Child(idx), settings)
 		if err != nil {
 			return nil, err
 		}
@@ -90,16 +107,29 @@ func (s *StartTimestampsOptimizationPass) applyToNode(node planning.Node, enable
 	}
 
 	if f.Function == functions.FUNCTION_START_TIMESTAMP {
-		if vs, ok := f.Args[0].(*core.VectorSelector); ok && enabled {
-			vs.ReturnStartTimestamps = true
-			s.selectorsMarked.Inc()
-			return nil, nil
+		if !settings.requested {
+			return &core.NoOp{NoOpDetails: &core.NoOpDetails{}}, nil
 		}
 
-		return &core.NoOp{NoOpDetails: &core.NoOpDetails{}}, nil
+		if !settings.startTimestampFunctionSupported {
+			// Returning an empty result would be wrong, as the Prometheus engine returns start timestamps.
+			return nil, compat.NewNotSupportedError("'start_timestamp' function while queriers don't support it")
+		}
+
+		vs, ok := f.Args[0].(*core.VectorSelector)
+		if !ok {
+			return &core.NoOp{NoOpDetails: &core.NoOpDetails{}}, nil
+		}
+
+		vs.ReturnStartTimestamps = true
+		// The Prometheus engine ignores the smoothed modifier here. Interpolating would also lose stale markers.
+		vs.Smoothed = false
+		s.selectorsMarked.Inc()
+
+		return nil, nil
 	}
 
-	if enabled && core.ReadsStartTimestamps(f.Function) {
+	if settings.enabled && core.ReadsStartTimestamps(f.Function) {
 		// The anchored and smoothed modifiers aren't supported yet: the Prometheus engine ignores start timestamps
 		// in anchored and smoothed rate and increase, and anchored resets needs its own support.
 		// Selectors created by subquery spin-off stand in for a subquery, whose output has no start timestamps.

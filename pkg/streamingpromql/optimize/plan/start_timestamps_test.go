@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/streamingpromql"
+	"github.com/grafana/mimir/pkg/streamingpromql/compat"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize/ast"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize/plan"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize/plan/commonsubexpressionelimination"
@@ -250,6 +251,17 @@ func TestStartTimestampsOptimizationPass_StartTimestampFunction(t *testing.T) {
 							- VectorSelector: {__name__="foo"}, return start timestamps
 			`,
 		},
+		"vector selector with the smoothed modifier": {
+			// The Prometheus engine ignores the smoothed modifier, so the selector must not interpolate between samples.
+			expr:               `start_timestamp(foo smoothed)`,
+			useStartTimestamps: &enabled,
+			expectedVersion:    planning.QueryPlanV23,
+			expectedPlan: `
+				- DeduplicateAndMerge
+					- FunctionCall: start_timestamp(...)
+						- VectorSelector: {__name__="foo"}, return start timestamps
+			`,
+		},
 	}
 
 	for name, testCase := range testCases {
@@ -265,6 +277,56 @@ func TestStartTimestampsOptimizationPass_StartTimestampFunction(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, testutils.TrimIndent(testCase.expectedPlan), p.String())
 			require.Equal(t, testCase.expectedVersion, p.Version)
+		})
+	}
+}
+
+func TestStartTimestampsOptimizationPass_StartTimestampFunctionWithOlderQueriers(t *testing.T) {
+	enabled, disabled := true, false
+
+	testCases := map[string]struct {
+		useStartTimestamps               *bool
+		maximumSupportedQueryPlanVersion planning.QueryPlanVersion
+		expectNotSupported               bool
+	}{
+		"query asks for start timestamps, queriers support start timestamps on range vector selectors only": {
+			useStartTimestamps:               &enabled,
+			maximumSupportedQueryPlanVersion: planning.QueryPlanV22,
+			expectNotSupported:               true,
+		},
+		"query asks for start timestamps, queriers don't support start timestamps": {
+			useStartTimestamps:               &enabled,
+			maximumSupportedQueryPlanVersion: planning.QueryPlanV21,
+			expectNotSupported:               true,
+		},
+		"query doesn't ask for start timestamps": {
+			useStartTimestamps:               nil,
+			maximumSupportedQueryPlanVersion: planning.QueryPlanV21,
+		},
+		"query disables start timestamps": {
+			useStartTimestamps:               &disabled,
+			maximumSupportedQueryPlanVersion: planning.QueryPlanV21,
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			planner := newStartTimestampsTestPlanner(t, prometheus.NewPedanticRegistry(), streamingpromql.NewStaticQueryPlanVersionProvider(testCase.maximumSupportedQueryPlanVersion))
+
+			p, err := planner.NewQueryPlan(t.Context(), `start_timestamp(foo)`, types.NewInstantQueryTimeRange(time.Unix(10, 0)), streamingpromql.DefaultLookbackDelta, testCase.useStartTimestamps, false, nil, streamingpromql.NoopPlanningObserver{})
+
+			if testCase.expectNotSupported {
+				// Returning an empty result would be wrong, so the query must fall back to Prometheus' engine,
+				// which supports start timestamps.
+				require.ErrorIs(t, err, compat.NotSupportedError{})
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, testutils.TrimIndent(`
+				- DeduplicateAndMerge
+					- NoOp
+			`), p.String())
 		})
 	}
 }
