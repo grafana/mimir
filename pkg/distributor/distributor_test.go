@@ -10193,7 +10193,7 @@ func (m *MockTimeSource) Now() time.Time {
 	return m.CurrentTime
 }
 
-func (m *MockTimeSource) Sleep(d time.Duration) {
+func (m *MockTimeSource) Sleep(_ context.Context, d time.Duration) {
 	if d > 0 {
 		m.Slept += d
 	}
