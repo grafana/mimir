@@ -43,7 +43,7 @@ var (
 // memcachedClientBackend is an interface used to mock the underlying client in tests.
 type memcachedClientBackend interface {
 	GetMulti(ctx context.Context, keys []string, opts ...memcache.Option) (map[string]*memcache.Item, error)
-	SetMulti(items []*memcache.Item, batchSize int, opts ...memcache.Option) (memcache.StorageMultiResult, error)
+	SetMulti(items []*memcache.Item, opts ...memcache.Option) (memcache.StorageMultiResult, error)
 	Set(item *memcache.Item, opts ...memcache.Option) error
 	Add(item *memcache.Item, opts ...memcache.Option) error
 	Delete(key string, opts ...memcache.Option) error
@@ -280,6 +280,7 @@ func NewMemcachedClientWithConfig(logger log.Logger, name string, config Memcach
 	client.ConnectTimeout = config.ConnectTimeout
 	client.MinIdleConnsHeadroomPercentage = config.MinIdleConnectionsHeadroomPercentage
 	client.MaxIdleConns = config.MaxIdleConnections
+	client.SetMultiBatchSize = config.MaxAsyncBufferServerBatchSize
 
 	if config.TLSEnabled {
 		cfg, err := config.TLS.GetTLSConfig()
@@ -342,7 +343,6 @@ func newMemcachedClient(
 			handler,
 			config.MaxQueuedBatches,
 			config.MaxAsyncConcurrency,
-			config.MaxAsyncBufferServerBatchSize,
 			config.MaxAsyncBufferBatchItems,
 			config.MaxAsyncBufferBatchSize,
 			config.MaxAsyncBufferBatchAge,
