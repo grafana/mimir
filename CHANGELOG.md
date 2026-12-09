@@ -21,6 +21,11 @@
 
 * [ENHANCEMENT] Dashboards: Add the "Slab 2 age per pod" panel to the "Query-frontend – memcached-cardinality" row of the "Mimir / Queries" dashboard. The panel shows the age in seconds of the oldest item in slab class 2 of each memcached-cardinality instance. Use it to monitor how long the cache keeps cardinality estimates. #17677
 
+### Jsonnet
+
+* [ENHANCEMENT] Add `cache_(frontend|index_queries|chunks|metadata|cardinality|range_vector_splitting)_extended_options` to specify memcached extended options. #17682
+
+
 ## 3.3.0-rc.0
 
 ### Grafana Mimir
