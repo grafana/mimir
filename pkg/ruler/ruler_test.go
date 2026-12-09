@@ -1348,41 +1348,55 @@ func TestRuler_NotifySyncRulesAsync_ShouldTriggerRulesSyncingOnAllRulersWhenEnab
 		numRulers     = 2
 		numRuleGroups = 10
 		userID        = "user-1"
+		otherUserID   = "user-2" // The test notifies only for userID, so the rule groups of otherUserID must not change.
 		namespace     = "test"
 	)
 
-	createRuleGroups := func(t *testing.T, ctx context.Context, store rulestore.RuleStore) {
+	allRuleExprs := make([]string, 0, numRuleGroups)
+	for i := 0; i < numRuleGroups; i++ {
+		allRuleExprs = append(allRuleExprs, fmt.Sprintf("count(metric_%d)", i))
+	}
+
+	createRuleGroups := func(t *testing.T, ctx context.Context, store rulestore.RuleStore, tenantID string) {
 		for i := 0; i < numRuleGroups; i++ {
 			groupID := fmt.Sprintf("group-%d", i)
 			record := fmt.Sprintf("count:metric_%d", i)
-			expr := fmt.Sprintf("count(metric_%d)", i)
 
-			require.NoError(t, store.SetRuleGroup(ctx, userID, namespace, createRuleGroup(groupID, userID, createRecordingRule(record, expr))))
+			require.NoError(t, store.SetRuleGroup(ctx, tenantID, namespace, createRuleGroup(groupID, tenantID, createRecordingRule(record, allRuleExprs[i]))))
 		}
 	}
 
 	testCases := map[string]struct {
-		initialRuleGroups  bool
-		changeRuleGroups   func(t *testing.T, ctx context.Context, store rulestore.RuleStore)
-		expectedRuleGroups int
+		initialRuleGroups bool
+		changeRuleGroups  func(t *testing.T, ctx context.Context, store rulestore.RuleStore)
+		expectedRuleExprs map[string][]string // By tenant.
 	}{
 		"NotifySyncRulesAsync() should trigger a re-sync after the initial rule groups of a tenant have been configured": {
-			changeRuleGroups:   createRuleGroups,
-			expectedRuleGroups: numRuleGroups,
+			changeRuleGroups: func(t *testing.T, ctx context.Context, store rulestore.RuleStore) {
+				createRuleGroups(t, ctx, store, userID)
+			},
+			expectedRuleExprs: map[string][]string{userID: allRuleExprs},
 		},
 		"NotifySyncRulesAsync() should trigger a re-sync after a single rule group of a tenant has been deleted": {
 			initialRuleGroups: true,
 			changeRuleGroups: func(t *testing.T, ctx context.Context, store rulestore.RuleStore) {
 				require.NoError(t, store.DeleteRuleGroup(ctx, userID, namespace, "group-0"))
 			},
-			expectedRuleGroups: numRuleGroups - 1,
+			expectedRuleExprs: map[string][]string{userID: allRuleExprs[1:], otherUserID: allRuleExprs},
 		},
 		"NotifySyncRulesAsync() should trigger a re-sync after all rule groups of a tenant have been deleted": {
 			initialRuleGroups: true,
 			changeRuleGroups: func(t *testing.T, ctx context.Context, store rulestore.RuleStore) {
 				require.NoError(t, store.DeleteNamespace(ctx, userID, namespace))
 			},
-			expectedRuleGroups: 0,
+			expectedRuleExprs: map[string][]string{otherUserID: allRuleExprs},
+		},
+		"NotifySyncRulesAsync() should trigger a re-sync after a rule group of a tenant has been updated": {
+			initialRuleGroups: true,
+			changeRuleGroups: func(t *testing.T, ctx context.Context, store rulestore.RuleStore) {
+				require.NoError(t, store.SetRuleGroup(ctx, userID, namespace, createRuleGroup("group-1", userID, createRecordingRule("sum:metric_1", "sum(metric_1)"))))
+			},
+			expectedRuleExprs: map[string][]string{userID: slices.Concat(allRuleExprs[:1], allRuleExprs[2:], []string{"sum(metric_1)"}), otherUserID: allRuleExprs},
 		},
 	}
 
@@ -1449,8 +1463,8 @@ func TestRuler_NotifySyncRulesAsync_ShouldTriggerRulesSyncingOnAllRulersWhenEnab
 
 						// Call NotifySyncRulesAsync() on 1 ruler, and wait until each ruler has synced the expected rule groups.
 						apiChangeSyncs := 0
-						notifyAndWait := func(expectedRuleGroups int) {
-							rulers[0].NotifySyncRulesAsync(userID)
+						notifyAndWait := func(notifiedUserID string, expectedRuleExprs map[string][]string) {
+							rulers[0].NotifySyncRulesAsync(notifiedUserID)
 							apiChangeSyncs++
 
 							// Wait until rules syncing triggered on both rulers (with reason "API change").
@@ -1458,26 +1472,41 @@ func TestRuler_NotifySyncRulesAsync_ShouldTriggerRulesSyncingOnAllRulersWhenEnab
 								verifySyncRulesMetrics(t, reg, 1, apiChangeSyncs)
 							}
 
-							// GetRules() should return the expected rule groups. We use test.Poll() because
+							// GetRules() should return the expected rules of each tenant. We use test.Poll() because
 							// the per-tenant rules manager gets started asynchronously.
 							for _, ruler := range rulers {
-								test.Poll(t, time.Second, expectedRuleGroups, func() interface{} {
-									list, _, err := ruler.GetRules(user.InjectOrgID(ctx, userID), RulesRequest{Filter: AnyRule})
-									require.NoError(t, err)
-									return len(list.Groups)
-								})
+								for _, tenantID := range []string{userID, otherUserID} {
+									expected := slices.Clone(expectedRuleExprs[tenantID])
+									slices.Sort(expected)
+
+									test.Poll(t, time.Second, expected, func() interface{} {
+										list, _, err := ruler.GetRules(user.InjectOrgID(ctx, tenantID), RulesRequest{Filter: AnyRule})
+										require.NoError(t, err)
+
+										var exprs []string
+										for _, group := range list.Groups {
+											for _, rule := range group.ActiveRules {
+												exprs = append(exprs, rule.Rule.Expr)
+											}
+										}
+										slices.Sort(exprs)
+										return exprs
+									})
+								}
 							}
 						}
 
 						// Configure the initial rule groups after all rulers are in the ring.
 						// The first ruler starts before the other rulers join, so its initial sync would load all rule groups.
 						if tc.initialRuleGroups {
-							createRuleGroups(t, ctx, store)
-							notifyAndWait(numRuleGroups)
+							createRuleGroups(t, ctx, store, userID)
+							notifyAndWait(userID, map[string][]string{userID: allRuleExprs})
+							createRuleGroups(t, ctx, store, otherUserID)
+							notifyAndWait(otherUserID, map[string][]string{userID: allRuleExprs, otherUserID: allRuleExprs})
 						}
 
 						tc.changeRuleGroups(t, ctx, store)
-						notifyAndWait(tc.expectedRuleGroups)
+						notifyAndWait(userID, tc.expectedRuleExprs)
 
 						// Post-condition check: there should have been no other rules syncing other than the initial one
 						// and the ones driven by the API.
