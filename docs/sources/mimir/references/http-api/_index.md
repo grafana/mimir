@@ -1683,6 +1683,11 @@ otherwise a `400` (Bad Request) status code gets returned:
 
 - `index`
 - `chunks/<6-digit number>`
+- `no-compact-mark.json`
+
+Every uploaded file must be listed, with its size, in the `thanos.files` section of the `meta.json` file sent when starting the upload. Otherwise the request returns a `400` (Bad Request) status code.
+
+Uploading `no-compact-mark.json` marks the block for no-compaction. Grafana Mimir also stores the marker in the tenant's global markers location, so the compactor skips the block.
 
 The client must send the content of the file as the body of the request; if the body is empty, a
 `400` (Bad Request) status code gets returned. If the complete block already exists in object storage,

@@ -1188,6 +1188,9 @@ The `backfill` command uploads Prometheus TSDB blocks into Grafana Mimir, by usi
 
 If the command is interrupted, you can restart it. Mimirtool detects which blocks are already uploaded, and will only upload unfinished or new blocks.
 
+If a block directory contains a `no-compact-mark.json` marker, `backfill` uploads it with the block, so the compactor doesn't compact the block.
+A compactor that doesn't support this rejects the upload with `file with invalid path: no-compact-mark.json`, so upgrade the compactor before Mimirtool.
+
 The block-upload feature is disabled by default.
 To enable the block-upload feature for a user or an entire system, refer to [Configure TSDB block upload](../../../configure/configure-tsdb-block-upload/).
 If block upload is not enabled for the user, `mimirtool backfill` will fail.
@@ -1313,6 +1316,7 @@ Run `mimirtool blocks list --help` to see all available options.
 #### Copy blocks
 
 The `blocks copy` command copies Mimir blocks between two object storage buckets, or from a bucket to a backfill destination using the block upload API. It tracks what has been copied by uploading copy markers to the source bucket, preventing blocks from being copied multiple times to the same destination.
+When copying to a backfill destination, Mimirtool also uploads the block's `no-compact-mark.json` marker if it has one.
 
 ```bash
 mimirtool blocks copy --source.backend=gcs --destination.backend=gcs --gcs.source.bucket-name=<source-bucket> --gcs.destination.bucket-name=<destination-bucket> --dry-run
