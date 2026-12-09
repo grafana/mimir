@@ -149,6 +149,10 @@ func (f *FunctionCall) ExpressionPosition() (posrange.PositionRange, error) {
 }
 
 func (f *FunctionCall) MinimumRequiredPlanVersion(types.QueryTimeRange) (planning.QueryPlanVersion, error) {
+	if f.Function == functions.FUNCTION_START_TIMESTAMP {
+		return planning.QueryPlanV23, nil
+	}
+
 	return planning.QueryPlanVersionZero, nil
 }
 

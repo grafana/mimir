@@ -108,6 +108,7 @@ func TestFunctionDeduplicateAndMerge(t *testing.T) {
 		"sort_by_label_desc":           `<skip>`, // sort*() functions don't drop the metric name, so this test doesn't apply.
 		"sort_desc":                    `<skip>`, // sort*() functions don't drop the metric name, so this test doesn't apply.
 		"sqrt":                         `sqrt({__name__=~"float.*"})`,
+		"start_timestamp":              `<skip>`, // This test's data has no start timestamps. Covered by testdata/ours/start_timestamp.test.
 		"stddev_over_time":             `stddev_over_time({__name__=~"float.*"}[1m])`,
 		"stdvar_over_time":             `stdvar_over_time({__name__=~"float.*"}[1m])`,
 		"sum_over_time":                `sum_over_time({__name__=~"float.*"}[1m])`,

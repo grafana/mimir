@@ -158,6 +158,10 @@ message VectorSelectorDetails {
   bool returnSampleTimestampsPreserveHistograms = 10;
 
   repeated SubsetMatchers subsets = 11 [(gogoproto.nullable) = false];
+
+  // returnStartTimestamps is set when the selector is the argument of start_timestamp(), so that it returns
+  // each sample's start timestamp, in seconds, instead of its value.
+  bool returnStartTimestamps = 12;
 }
 
 message MatrixSelectorDetails {

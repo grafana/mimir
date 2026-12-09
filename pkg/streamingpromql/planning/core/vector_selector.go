@@ -42,6 +42,10 @@ func (v *VectorSelector) Describe() string {
 		d = d + ", return sample timestamps preserving histograms"
 	}
 
+	if v.ReturnStartTimestamps {
+		d = d + ", return start timestamps"
+	}
+
 	return d
 }
 
@@ -65,6 +69,7 @@ func (v *VectorSelector) EquivalentToIgnoringMatchersAndHints(other planning.Nod
 		v.Offset == otherVectorSelector.Offset &&
 		v.ReturnSampleTimestamps == otherVectorSelector.ReturnSampleTimestamps &&
 		v.ReturnSampleTimestampsPreserveHistograms == otherVectorSelector.ReturnSampleTimestampsPreserveHistograms &&
+		v.ReturnStartTimestamps == otherVectorSelector.ReturnStartTimestamps &&
 		v.Smoothed == otherVectorSelector.Smoothed
 }
 
@@ -101,6 +106,7 @@ func MaterializeVectorSelector(_ context.Context, v *VectorSelector, _ *planning
 		MemoryConsumptionTracker: params.MemoryConsumptionTracker,
 		Smoothed:                 v.Smoothed,
 		Subsets:                  subsets,
+		ReturnStartTimestamps:    v.ReturnStartTimestamps,
 	}
 
 	// Only collect per-node stats if we've been asked to explain the cost of the query,
@@ -133,6 +139,9 @@ func (v *VectorSelector) ExpressionPosition() (posrange.PositionRange, error) {
 }
 
 func (v *VectorSelector) MinimumRequiredPlanVersion(types.QueryTimeRange) (planning.QueryPlanVersion, error) {
+	if v.ReturnStartTimestamps {
+		return planning.QueryPlanV23, nil
+	}
 	if v.Smoothed {
 		return planning.QueryPlanV4, nil
 	}

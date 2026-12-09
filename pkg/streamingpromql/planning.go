@@ -735,7 +735,10 @@ func (p *QueryPlanner) nodeFromExpr(expr parser.Expr, timeRange types.QueryTimeR
 		switch fnc {
 		case functions.FUNCTION_ABSENT, functions.FUNCTION_ABSENT_OVER_TIME:
 			f.AbsentLabels = mimirpb.FromLabelsToLabelAdapters(functions.CreateLabelsForAbsentFunction(expr.Args[0]))
-		case functions.FUNCTION_TIMESTAMP:
+		case functions.FUNCTION_TIMESTAMP, functions.FUNCTION_START_TIMESTAMP:
+			// start_timestamp() needs no hint here: StartTimestampsOptimizationPass sets it, as it depends on
+			// whether the query uses start timestamps.
+			returnSampleTimestamps := fnc == functions.FUNCTION_TIMESTAMP
 
 			// A special case to re-order when we have a timestamp(StepInvariantExpression(VectorSelector)).
 			// The StepInvariantExpression is moved up to encase the entire function call.
@@ -745,7 +748,7 @@ func (p *QueryPlanner) nodeFromExpr(expr parser.Expr, timeRange types.QueryTimeR
 			if ok {
 				vectorSelector, ok := stepInvariantExpression.Inner.(*core.VectorSelector)
 				if ok {
-					vectorSelector.ReturnSampleTimestamps = true
+					vectorSelector.ReturnSampleTimestamps = returnSampleTimestamps
 					f.Args[0] = stepInvariantExpression.Inner
 
 					// Note - we do not update the step invariant metrics tracker as this will already have been updated when the
@@ -762,7 +765,7 @@ func (p *QueryPlanner) nodeFromExpr(expr parser.Expr, timeRange types.QueryTimeR
 
 			vectorSelector, ok := args[0].(*core.VectorSelector)
 			if ok {
-				vectorSelector.ReturnSampleTimestamps = true
+				vectorSelector.ReturnSampleTimestamps = returnSampleTimestamps
 			}
 		}
 
@@ -1000,6 +1003,7 @@ func functionNeedsDeduplication(fnc functions.Function) bool {
 		functions.FUNCTION_ROUND,
 		functions.FUNCTION_PREDICT_LINEAR,
 		functions.FUNCTION_TIMESTAMP,
+		functions.FUNCTION_START_TIMESTAMP,
 		functions.FUNCTION_DOUBLE_EXPONENTIAL_SMOOTHING,
 		// Histogram functions
 		functions.FUNCTION_HISTOGRAM_AVG,

@@ -484,6 +484,7 @@ var functionLabelBehaviours = map[functions.Function]functionLabelBehaviour{
 	functions.FUNCTION_SORT_BY_LABEL_DESC:           functionKeepsLabels,
 	functions.FUNCTION_SORT_DESC:                    functionKeepsLabels,
 	functions.FUNCTION_SQRT:                         functionKeepsLabels,
+	functions.FUNCTION_START_TIMESTAMP:              functionKeepsLabels,
 	functions.FUNCTION_STDDEV_OVER_TIME:             functionKeepsLabels,
 	functions.FUNCTION_STDVAR_OVER_TIME:             functionKeepsLabels,
 	functions.FUNCTION_SUM_OVER_TIME:                functionKeepsLabels,

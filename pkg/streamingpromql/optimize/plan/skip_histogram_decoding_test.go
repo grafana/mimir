@@ -95,6 +95,14 @@ func TestSkipHistogramDecodingOptimizationPass(t *testing.T) {
 						- VectorSelector: {__name__="some_metric"}, skip histogram buckets, return sample timestamps
 			`,
 		},
+		"single vector selector with start_timestamp": {
+			expr: `start_timestamp(some_metric)`,
+			expectedPlan: `
+				- DeduplicateAndMerge
+					- FunctionCall: start_timestamp(...)
+						- VectorSelector: {__name__="some_metric"}, skip histogram buckets
+			`,
+		},
 		"single vector selector with absent": {
 			expr: `absent(some_metric)`,
 			expectedPlan: `
