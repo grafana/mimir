@@ -248,6 +248,8 @@
 * [BUGFIX] Ingest storage: Commit offsets enqueued before the partition committer loop starts after one commit interval, instead of only on shutdown. #17615
 * [BUGFIX] Usage-tracker: Don't fail start-up when Kafka reports lost records while loading the snapshot or events. The usage-tracker logs a warning, loads the newest remaining snapshot record if it's recent enough, and stops waiting for events that Kafka lost. #17564
 * [BUGFIX] Querier: Return the same value for a series every time when two samples of the series have the same timestamp but different values and come from different store-gateways, or from ingesters and store-gateways. Previously, the value depended on which response arrived first. #17249
+* [ENHANCEMENT] Ingester: Route raw Kafka records through the ingester write path when the selected engine supports direct ingest. #17521
+* [ENHANCEMENT] Ingester: Allow tenant storage engines to track active series in their head and provide active-series counts and membership. #17524
 
 ### Mixin
 
