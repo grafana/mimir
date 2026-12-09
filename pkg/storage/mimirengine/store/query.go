@@ -862,6 +862,15 @@ func (w labelWindow) includes(entry *seriesEntry) bool {
 		(series.headEvicted && series.hasDataIn(w.rangeStart, w.rEnd))
 }
 
+func (w labelWindow) includesAny(entries []seriesEntry) bool {
+	for index := range entries {
+		if w.includes(&entries[index]) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) headView() headView {
 	home := s.shards[0]
 	home.RLock()
@@ -1164,7 +1173,7 @@ func (s *Store) LabelValuesLimited(name string, start, end int64, matchers []Lab
 		perShard[shard] = values
 		limit := valueLimit(limit)
 		for read.again() {
-			if cached, ok := s.headLabelValues(t, name, id, known, compiled, window, limit); ok {
+			if cached, ok := s.headLabelValues(t, name, id, known, compiled, window, limit, values); ok {
 				for value := range cached {
 					if limit.reached(values) {
 						break
@@ -1216,27 +1225,30 @@ func (s *Store) headLabelNames(t *tenant, matchers []compiledMatcher, window lab
 	return true
 }
 
-// headLabelValues is headLabelNames for a label's values.
-func (s *Store) headLabelValues(t *tenant, name string, id uint32, known bool, matchers []compiledMatcher, window labelWindow, limit valueLimit) (map[string]struct{}, bool) {
+// headLabelValues is headLabelNames for a label's values. The metric names it adds to values itself, returning none:
+// the head has them by its name groups rather than cached, which a copy would only add to.
+func (s *Store) headLabelValues(t *tenant, name string, id uint32, known bool, matchers []compiledMatcher, window labelWindow, limit valueLimit, values map[string]struct{}) (map[string]struct{}, bool) {
 	if len(matchers) > 0 || !window.head {
 		return nil, false
 	}
 	if name == metricNameLabel {
-		// A name group of only series that left the head has its name if the window sees one of them, which the
-		// lookup by groups finds as cheaply.
-		if t.series.headEvicted > 0 {
-			return nil, false
-		}
-		names := map[string]struct{}{}
-		for groupID := range t.series.groups {
-			if limit.reached(names) {
+		b := t.series
+		for groupID := range b.groups {
+			if limit.reached(values) {
 				break
 			}
-			if len(t.series.groups[groupID].entries) > 0 {
-				names[t.series.groupNames[groupID]] = struct{}{}
+			entries := b.groups[groupID].entries
+			if len(entries) == 0 {
+				continue
 			}
+			// A group of only series that left the head has its name if the window sees one of them: the others have
+			// it by a series the head's window sees.
+			if b.headEvicted > 0 && groupID < len(b.groupEvicted) && len(entries) <= int(b.groupEvicted[groupID]) && !window.includesAny(entries) {
+				continue
+			}
+			values[b.groupNames[groupID]] = struct{}{}
 		}
-		return names, true
+		return nil, true
 	}
 	if !known {
 		return map[string]struct{}{}, true
