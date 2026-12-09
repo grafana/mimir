@@ -33,29 +33,39 @@ type utilizationScanner interface {
 	Scan() (float64, uint64, error)
 }
 
-// combinedScanner scans /proc for CPU utilization and Go runtime for heap size.
+// combinedScanner samples the Go heap and optionally reads /proc for CPU utilization.
 type combinedScanner struct {
-	proc              procfs.Proc
+	proc              *procfs.Proc
 	memoryTotalSample []metrics.Sample
 }
 
 func (s combinedScanner) Scan() (float64, uint64, error) {
-	ps, err := s.proc.Stat()
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to get process stats: %w", err)
+	var cpuTime float64
+	if s.proc != nil {
+		ps, err := s.proc.Stat()
+		if err != nil {
+			return 0, 0, fmt.Errorf("failed to get process stats: %w", err)
+		}
+		cpuTime = ps.CPUTime()
 	}
 
 	metrics.Read(s.memoryTotalSample)
-
-	return ps.CPUTime(), s.memoryTotalSample[0].Value.Uint64(), nil
+	return cpuTime, s.memoryTotalSample[0].Value.Uint64(), nil
 }
 
-func newCombinedScanner() (combinedScanner, error) {
-	p, err := procfs.Self()
-	return combinedScanner{
-		proc:              p,
+func newCombinedScanner(cpuEnabled bool) (combinedScanner, error) {
+	s := combinedScanner{
 		memoryTotalSample: []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}},
-	}, err
+	}
+	if cpuEnabled {
+		p, err := procfs.Self()
+		if err != nil {
+			return combinedScanner{}, err
+		}
+		s.proc = &p
+	}
+
+	return s, nil
 }
 
 // UtilizationBasedLimiter is a Service offering limiting based on CPU and memory utilization.
@@ -131,9 +141,13 @@ func (l *UtilizationBasedLimiter) LimitingReason() string {
 
 func (l *UtilizationBasedLimiter) starting(_ context.Context) error {
 	var err error
-	l.utilizationScanner, err = newCombinedScanner()
+	l.utilizationScanner, err = newCombinedScanner(l.cpuLimit > 0)
 	if err != nil {
 		return fmt.Errorf("unable to detect CPU/memory utilization, unsupported platform. Please disable utilization based limiting: %w", err)
+	}
+
+	if l.cpuLimit <= 0 {
+		l.compute(time.Now)
 	}
 
 	return nil

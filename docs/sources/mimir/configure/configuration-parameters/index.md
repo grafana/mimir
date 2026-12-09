@@ -2667,6 +2667,14 @@ client_cluster_validation:
 # per-tenant in-flight tracking on every request.
 # CLI flag: -query-frontend.max-inflight-metrics-enabled
 [max_inflight_metrics_enabled: <boolean> | default = false]
+
+# (experimental) Go heap memory threshold, in bytes, at which the query-frontend
+# rejects new query API requests with HTTP 429. Memory is sampled once per
+# second across the whole process. Leave headroom for in-flight requests and
+# memory outside the Go heap. This does not limit the memory of requests already
+# admitted. 0 disables this limit.
+# CLI flag: -query-frontend.memory-utilization-limit
+[memory_utilization_limit: <int> | default = 0]
 ```
 
 ### query_scheduler

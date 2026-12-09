@@ -40,6 +40,7 @@ type CombinedFrontendConfig struct {
 	EnableQueryEngineFallback   bool   `yaml:"enable_query_engine_fallback" category:"experimental"`
 	WaitForQuerierRingOnStartup bool   `yaml:"wait_for_querier_ring_on_startup" category:"experimental"`
 	MaxInflightMetricsEnabled   bool   `yaml:"max_inflight_metrics_enabled" category:"experimental"`
+	MemoryUtilizationLimit      uint64 `yaml:"memory_utilization_limit" category:"experimental"`
 }
 
 func (cfg *CombinedFrontendConfig) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
@@ -52,6 +53,7 @@ func (cfg *CombinedFrontendConfig) RegisterFlags(f *flag.FlagSet, logger log.Log
 	f.BoolVar(&cfg.EnableQueryEngineFallback, "query-frontend.enable-query-engine-fallback", true, "If set to true and the Mimir query engine is in use, fall back to using the Prometheus query engine for any queries not supported by the Mimir query engine.")
 	f.BoolVar(&cfg.WaitForQuerierRingOnStartup, "query-frontend.wait-for-querier-ring-on-startup", true, fmt.Sprintf("If set to true and remote execution is enabled, don't report the query-frontend as ready during startup until it has seen at least one querier in the querier ring, or %s elapses. Queries fail while the ring is empty, so starting to serve before then means failing queries.", querier.RingStartupWaitTimeout))
 	f.BoolVar(&cfg.MaxInflightMetricsEnabled, "query-frontend.max-inflight-metrics-enabled", false, "Enable the cortex_query_frontend_max_inflight_requests and cortex_query_frontend_max_inflight_request_age_seconds metrics, which report the per-tenant peak number of concurrent in-flight requests and the greatest age an in-flight request reached since the last scrape. Disabling it skips per-tenant in-flight tracking on every request.")
+	f.Uint64Var(&cfg.MemoryUtilizationLimit, "query-frontend.memory-utilization-limit", 0, "Go heap memory threshold, in bytes, at which the query-frontend rejects new query API requests with HTTP 429. Memory is sampled once per second across the whole process. Leave headroom for in-flight requests and memory outside the Go heap. This does not limit the memory of requests already admitted. 0 disables this limit.")
 }
 
 func (cfg *CombinedFrontendConfig) Validate() error {
