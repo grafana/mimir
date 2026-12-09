@@ -745,6 +745,8 @@ func TestGetRules(t *testing.T) {
 					createAndStartRuler(rID)
 					// Wait for run() to read the ring before the next ruler joins.
 					// Otherwise run() sees a ring change and does a first-run sync.
+					// synctest.Wait() returns when run() blocks for the first time.
+					// This works because run() reads the ring before it blocks.
 					synctest.Wait()
 					state, ok := tc.rulerState[rID]
 					if (ok && state == ring.ACTIVE) || !ok {
@@ -1383,6 +1385,8 @@ func startRulersForNotifySyncRulesAsync(t *testing.T, numRulers int, limits Rule
 		rulers[i] = prepareRuler(t, rulerCfg, store, withRulerAddrMap(rulerAddrMap), withRulerAddrAutomaticMapping(), withLimits(limits), withStart(), withPrometheusRegisterer(regs[i]))
 		// Wait for run() to read the ring before the next ruler joins.
 		// Otherwise run() sees a ring change and does a first-run sync.
+		// synctest.Wait() returns when run() blocks for the first time.
+		// This works because run() reads the ring before it blocks.
 		synctest.Wait()
 	}
 
@@ -1404,7 +1408,7 @@ func TestRuler_NotifySyncRulesAsync_ShouldTriggerRulesSyncingOnAllRulersWhenEnab
 		numRulers     = 2
 		numRuleGroups = 10
 		userID        = "user-1"
-		otherUserID   = "user-2" // The test notifies only for userID, so the rule groups of otherUserID must not change.
+		otherUserID   = "user-2" // The change step notifies only for userID. The rule groups of otherUserID must not change.
 		namespace     = "test"
 	)
 
@@ -1606,6 +1610,8 @@ func TestRuler_notifySyncRules_IgnoresLeavingRulers(t *testing.T) {
 					createAndStartRuler(rID)
 					// Wait for run() to read the ring before the next ruler joins.
 					// Otherwise run() sees a ring change and does a first-run sync.
+					// synctest.Wait() returns when run() blocks for the first time.
+					// This works because run() reads the ring before it blocks.
 					synctest.Wait()
 				}
 
