@@ -738,17 +738,6 @@ func (p *QueryPlanner) nodeFromExpr(expr parser.Expr, timeRange types.QueryTimeR
 			// whether the query uses start timestamps.
 			returnSampleTimestamps := fnc == functions.FUNCTION_TIMESTAMP
 
-			if fnc == functions.FUNCTION_START_TIMESTAMP {
-				// Prometheus' engine ignores the smoothed modifier here, but it doesn't combine with start timestamps yet.
-				argument := args[0]
-				if stepInvariantExpression, ok := argument.(*core.StepInvariantExpression); ok {
-					argument = stepInvariantExpression.Inner
-				}
-				if vectorSelector, ok := argument.(*core.VectorSelector); ok && vectorSelector.Smoothed {
-					return nil, compat.NewNotSupportedError("'start_timestamp' function with the smoothed modifier")
-				}
-			}
-
 			// A special case to re-order when we have a timestamp(StepInvariantExpression(VectorSelector)).
 			// The StepInvariantExpression is moved up to encase the entire function call.
 			// Note that the DeduplicateAndMerge still wraps the function call as the timestamp function returns true under functionNeedsDeduplication().
