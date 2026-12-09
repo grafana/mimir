@@ -11,8 +11,11 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 	"github.com/grafana/regexp"
@@ -267,7 +270,53 @@ func (s KafkaOauthbearerStaticConfig) mechanism() (sasl.Mechanism, bool) {
 }
 
 func (cfg KafkaAuthMSKIAMConfig) mechanism() sasl.Mechanism {
-	return saslMechanism((kafkaSASLConfig[KafkaMSKIAMStaticConfig])(cfg), awssasl.ManagedStreamingIAM)
+	if cfg.isEmpty() {
+		return awssasl.ManagedStreamingIAM(cfg.irsaAuthFunc())
+	}
+	return saslMechanism(cfg.toSubConfig(), awssasl.ManagedStreamingIAM)
+}
+
+// irsaAuthFunc returns an auth callback that resolves AWS credentials via the
+// SDK default credential chain. On EKS this picks up the workload identity
+// token mounted by IRSA without any additional configuration.
+//
+// The AWS config is loaded once and reused, so that the SDK can cache the
+// temporary credentials until they expire. A failed load is retried on the next
+// authentication.
+func (cfg KafkaAuthMSKIAMConfig) irsaAuthFunc() func(context.Context) (awssasl.Auth, error) {
+	var (
+		mtx      sync.Mutex
+		provider aws.CredentialsProvider
+	)
+	loadProvider := func(ctx context.Context) (aws.CredentialsProvider, error) {
+		mtx.Lock()
+		defer mtx.Unlock()
+
+		if provider == nil {
+			awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(cfg.Region))
+			if err != nil {
+				return nil, fmt.Errorf("loading AWS default config for MSK IAM: %w", err)
+			}
+			provider = awsCfg.Credentials
+		}
+		return provider, nil
+	}
+
+	return func(ctx context.Context) (awssasl.Auth, error) {
+		p, err := loadProvider(ctx)
+		if err != nil {
+			return awssasl.Auth{}, err
+		}
+		creds, err := p.Retrieve(ctx)
+		if err != nil {
+			return awssasl.Auth{}, fmt.Errorf("retrieving AWS credentials for MSK IAM: %w", err)
+		}
+		return awssasl.Auth{
+			AccessKey:    creds.AccessKeyID,
+			SecretKey:    creds.SecretAccessKey,
+			SessionToken: creds.SessionToken,
+		}, nil
+	}
 }
 
 func (s KafkaMSKIAMStaticConfig) mechanism() (sasl.Mechanism, bool) {
