@@ -316,17 +316,51 @@ local utils = import 'mixin-utils/utils.libsonnet';
           alert: $.alertName('CacheRequestErrors'),
           // Specifically exclude "add" and "delete" operations which are used for cache invalidation and "locking"
           // since they are expected to sometimes fail in normal operation (such as when a "lock" already exists or
-          // key being invalidated does not exist). We also only alert when there at least 10 req/sec to the cache
-          // to avoid flapping alerts in low-traffic environments.
+          // key being invalidated does not exist). We exclude setmulti errors since they operate on multiple items
+          // and track success vs failure slightly differently. We ignore context cancellation errors since these
+          // don't actually indicate a problem with the cache. We only alert when there at least 10 req/sec to the
+          // cache to avoid flapping alerts in low-traffic environments.
           expr: |||
             (
               sum by(%(group_by)s, name, operation) (
-                rate(thanos_cache_operation_failures_total{operation!~"add|delete"}[%(rate_interval)s])
+                rate(thanos_cache_operation_failures_total{operation!~"add|delete|setmulti", reason!="canceled"}[%(rate_interval)s])
               )
               /
               (
                 sum by(%(group_by)s, name, operation) (
-                  rate(thanos_cache_operations_total{operation!~"add|delete"}[%(rate_interval)s])
+                  rate(thanos_cache_operations_total{operation!~"add|delete|setmulti"}[%(rate_interval)s])
+                ) > 10
+              )
+            ) * 100 > 5
+          ||| % {
+            group_by: $._config.alert_aggregation_labels,
+            rate_interval: $.rateInterval('1m'),
+          },
+          'for': '5m',
+          labels: {
+            severity: 'warning',
+          },
+          annotations: {
+            message: |||
+              The cache {{ $labels.name }} used by %(product)s %(alert_aggregation_variables)s is experiencing {{ printf "%%.2f" $value }}%% errors for {{ $labels.operation }} operation.
+            ||| % $._config,
+          },
+        },
+        {
+          alert: $.alertName('CacheSetMultiErrors'),
+          // SetMulti operations have a separate alert since they track failures storing individual items with
+          // the operation_failures_total metric but store ~1K items at a time using a single operations_total
+          // operation. Instead, we compare the number of failures storing items to the total number of items
+          // stored operation_items_total.
+          expr: |||
+            (
+              sum by(%(group_by)s, name, operation) (
+                rate(thanos_cache_operation_failures_total{operation="setmulti", reason!="canceled"}[%(rate_interval)s])
+              )
+              /
+              (
+                sum by(%(group_by)s, name, operation) (
+                  rate(thanos_cache_operation_items_total{operation="setmulti"}[%(rate_interval)s])
                 ) > 10
               )
             ) * 100 > 5

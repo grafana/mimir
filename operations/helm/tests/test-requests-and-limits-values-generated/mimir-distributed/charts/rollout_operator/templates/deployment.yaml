@@ -6,10 +6,10 @@ metadata:
   name: test-requests-and-limits-values-rollout-operator
   namespace: "citestns"
   labels:
-    helm.sh/chart: rollout-operator-0.53.1
+    helm.sh/chart: rollout-operator-0.56.0
     app.kubernetes.io/name: rollout-operator
     app.kubernetes.io/instance: test-requests-and-limits-values
-    app.kubernetes.io/version: "v0.41.1"
+    app.kubernetes.io/version: "v0.42.0"
     app.kubernetes.io/managed-by: Helm
 spec:
   replicas: 1
@@ -27,8 +27,10 @@ spec:
     metadata:
       namespace: "citestns"
       labels:
-        app.kubernetes.io/name: rollout-operator
         app.kubernetes.io/instance: test-requests-and-limits-values
+        app.kubernetes.io/managed-by: Helm
+        app.kubernetes.io/name: rollout-operator
+        app.kubernetes.io/version: v0.42.0
     spec:
       serviceAccountName: test-requests-and-limits-values-rollout-operator
       securityContext:
@@ -46,7 +48,9 @@ spec:
               drop:
               - ALL
             readOnlyRootFilesystem: true
-          image: docker.io/grafana/rollout-operator:v0.41.1
+            seccompProfile:
+              type: RuntimeDefault
+          image: docker.io/grafana/rollout-operator:v0.42.0
           imagePullPolicy: IfNotPresent
           args:
           - -kubernetes.namespace=citestns

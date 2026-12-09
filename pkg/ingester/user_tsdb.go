@@ -15,7 +15,6 @@ import (
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/ring"
-	"github.com/oklog/ulid/v2"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/labels"
@@ -95,7 +94,7 @@ type ownedSeriesState struct {
 
 type userTSDB struct {
 	cfg            *Config
-	db             *tsdb.DB
+	db             tenantEngine
 	userID         string
 	activeSeries   *activeseries.ActiveSeries
 	seriesInMetric *metricCounter
@@ -113,9 +112,6 @@ type userTSDB struct {
 
 	// Used to detect idle TSDBs.
 	lastUpdate atomic.Int64
-
-	// Thanos shipper used to upload blocks to the storage.
-	shipper BlocksUploader
 
 	// When deletion marker is found for the tenant (checked before shipping),
 	// shipping stops and TSDB is closed before reaching idle timeout time (if enabled).
@@ -138,13 +134,6 @@ type userTSDB struct {
 	// for statistics
 	ingestedAPISamples  *util_math.EwmaRate
 	ingestedRuleSamples *util_math.EwmaRate
-
-	// Block min retention
-	blockMinRetention time.Duration
-
-	// Cached shipped blocks.
-	shippedBlocksMtx sync.Mutex
-	shippedBlocks    map[ulid.ULID]time.Time
 
 	useOwnedSeriesForLimits bool
 
@@ -178,8 +167,10 @@ type userTSDB struct {
 
 // generateHeadStatistics generates statistics for this user's head block.
 func (u *userTSDB) generateHeadStatistics() error {
-	// Open head block
-	head := u.db.Head()
+	head, ok := u.Head().(prometheusHead)
+	if !ok {
+		return nil
+	}
 	indexReader, err := head.Index()
 	if err != nil {
 		return fmt.Errorf("failed to open TSDB head index reader: %w", err)
@@ -211,44 +202,36 @@ func (u *userTSDB) getIndexLookupPlannerFunc() tsdb.IndexLookupPlannerFunc {
 }
 
 func (u *userTSDB) engine() tenantEngine {
-	return prometheusEngine{db: u.db, blockDuration: u.cfg.BlocksStorageConfig.TSDB.BlockRanges[0].Milliseconds()}
+	return u.db
 }
 
 // Querier returns a new querier over the data partition for the given time range.
 func (u *userTSDB) Querier(mint, maxt int64) (storage.Querier, error) {
-	return u.db.Querier(mint, maxt)
+	return u.engine().Querier(mint, maxt)
 }
 
 func (u *userTSDB) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
-	return u.db.ChunkQuerier(mint, maxt)
+	return u.engine().ChunkQuerier(mint, maxt, false)
 }
 
 func (u *userTSDB) UnorderedChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
-	return u.db.UnorderedChunkQuerier(mint, maxt)
+	return u.engine().ChunkQuerier(mint, maxt, true)
 }
 
 func (u *userTSDB) ExemplarQuerier(ctx context.Context) (storage.ExemplarQuerier, error) {
-	return u.db.ExemplarQuerier(ctx)
+	return u.engine().ExemplarQuerier(ctx)
 }
 
-func (u *userTSDB) Head() *tsdb.Head {
+func (u *userTSDB) Head() engineHead {
 	return u.db.Head()
 }
 
-func (u *userTSDB) Blocks() []*tsdb.Block {
-	return u.db.Blocks()
-}
-
 func (u *userTSDB) Close() error {
-	return u.db.Close()
+	return u.engine().Close()
 }
 
 func (u *userTSDB) Compact() error {
 	return u.engine().Compact(context.Background())
-}
-
-func (u *userTSDB) StartTime() (int64, error) {
-	return u.db.StartTime()
 }
 
 // changeState atomically compare-and-swap the current state, and returns state after the operation.
@@ -440,87 +423,6 @@ func (u *userTSDB) PostDeletion(metrics map[chunks.HeadSeriesRef]labels.Labels) 
 	u.activeSeries.PostDeletion(metrics)
 }
 
-// blocksToDelete filters the input blocks and returns the blocks which are safe to be deleted from the ingester.
-func (u *userTSDB) blocksToDelete(blocks []*tsdb.Block) map[ulid.ULID]struct{} {
-	if u.db == nil {
-		return nil
-	}
-
-	deletable := tsdb.DefaultBlocksToDelete(u.db)(blocks)
-	result := map[ulid.ULID]struct{}{}
-	deadline := time.Now().Add(-u.blockMinRetention)
-
-	// The shipper enabled case goes first because its common in the way we run the ingesters
-	if u.shipper != nil {
-		shippedBlocks := u.getCachedShippedBlocks()
-
-		for blockID := range deletable {
-			shippedBlockTime, ok := shippedBlocks[blockID]
-			if ok && shippedBlockTime.Before(deadline) {
-				result[blockID] = struct{}{}
-			}
-		}
-		return result
-	}
-
-	for blockID := range deletable {
-		blockCreationTime := time.UnixMilli(int64(blockID.Time()))
-		if blockCreationTime.Before(deadline) {
-			result[blockID] = struct{}{}
-		}
-	}
-
-	return result
-}
-
-// updateCachedShippedBlocks reads the shipper meta file and updates the cached shipped blocks.
-func (u *userTSDB) updateCachedShippedBlocks() error {
-	shippedBlocks, err := readShippedBlocks(u.db.Dir())
-	if err != nil {
-		return err
-	}
-
-	// Cache it.
-	u.shippedBlocksMtx.Lock()
-	u.shippedBlocks = shippedBlocks
-	u.shippedBlocksMtx.Unlock()
-
-	return nil
-}
-
-// getCachedShippedBlocks returns the cached shipped blocks.
-func (u *userTSDB) getCachedShippedBlocks() map[ulid.ULID]time.Time {
-	u.shippedBlocksMtx.Lock()
-	defer u.shippedBlocksMtx.Unlock()
-
-	// It's safe to directly return the map because it's never updated in-place.
-	return u.shippedBlocks
-}
-
-// getOldestUnshippedBlockTime returns the unix timestamp with milliseconds precision of the oldest
-// TSDB block not shipped to the storage yet, or 0 if all blocks have been shipped.
-func (u *userTSDB) getOldestUnshippedBlockTime() uint64 {
-	// When shipping is disabled, always return 0 because the concept of "unshipped" doesn't apply.
-	if u.shipper == nil {
-		return 0
-	}
-
-	shippedBlocks := u.getCachedShippedBlocks()
-	oldestTs := uint64(0)
-
-	for _, b := range u.Blocks() {
-		if _, ok := shippedBlocks[b.Meta().ULID]; ok {
-			continue
-		}
-
-		if oldestTs == 0 || b.Meta().ULID.Time() < oldestTs {
-			oldestTs = b.Meta().ULID.Time()
-		}
-	}
-
-	return oldestTs
-}
-
 func (u *userTSDB) isIdle(now time.Time, idle time.Duration) bool {
 	return u.getLastUpdate().Add(idle).Before(now)
 }
@@ -549,7 +451,7 @@ func (u *userTSDB) shouldCloseTSDB(idleTimeout time.Duration) tsdbCloseCheckResu
 	}
 
 	// Ensure that all blocks have been shipped.
-	if oldest := u.getOldestUnshippedBlockTime(); oldest > 0 {
+	if oldest := u.engine().OldestUnshippedBlockTime(); oldest > 0 {
 		return tsdbNotShipped
 	}
 
@@ -760,54 +662,39 @@ func (u *userTSDB) takePendingNonOwnedRefs(notAfter time.Time) []storage.SeriesR
 }
 
 func (u *userTSDB) computeOwnedSeries() int {
-	// If no token ranges are assigned, all head series are non-owned.
-	// activeSeries.Clear handles the active-series state; the loop below collects
-	// refs for targeted eviction.
-	allNonOwned := len(u.ownedTokenRanges) == 0
-	if allNonOwned {
+	trackNonOwned := u.cfg.EarlyCompactionNonOwnedSeriesEnabled
+	if len(u.ownedTokenRanges) == 0 {
+		// Clearing all active series needs no per-series deactivation.
 		u.activeSeries.Clear()
+		if trackNonOwned {
+			head := u.Head()
+			nonOwnedRefs := make(map[storage.SeriesRef]struct{}, head.NumSeries())
+			head.Ownership(nil, func(ref storage.SeriesRef) {
+				nonOwnedRefs[ref] = struct{}{}
+			})
+			u.addPendingNonOwnedRefs(nonOwnedRefs)
+		}
+		return 0
 	}
 
-	idx := u.Head().MustIndex()
+	head := u.Head()
+	idx := mustIndex(head)
 	defer idx.Close()
 
-	count := 0
-	// Build the non-owned snapshot as a map directly so the reconciliation in
-	// addPendingNonOwnedRefs doesn't have to re-hash a slice under the lock.
+	// Build the non-owned snapshot as a map so reconciliation need not re-hash a slice under the lock.
 	var nonOwnedRefs map[storage.SeriesRef]struct{}
-	trackNonOwned := u.cfg.EarlyCompactionNonOwnedSeriesEnabled
 	if trackNonOwned {
 		nonOwnedRefs = make(map[storage.SeriesRef]struct{})
 	}
-
-	u.Head().ForEachSecondaryHash(func(refs []chunks.HeadSeriesRef, secondaryHashes []uint32) {
-		// Fast path: when no token range is owned every series in this batch is non-owned.
-		// activeSeries.Clear() above already handled the active-series side.
-		if allNonOwned {
-			if trackNonOwned {
-				for _, ref := range refs {
-					nonOwnedRefs[storage.SeriesRef(ref)] = struct{}{}
-				}
-			}
-			return
-		}
-		for i, sh := range secondaryHashes {
-			if u.ownedTokenRanges.IncludesKey(sh) {
-				count++
-				continue
-			}
-			u.activeSeries.Delete(refs[i], idx)
-			if trackNonOwned {
-				nonOwnedRefs[storage.SeriesRef(refs[i])] = struct{}{}
-			}
+	count := head.Ownership(u.ownedTokenRanges, func(ref storage.SeriesRef) {
+		u.activeSeries.Delete(chunks.HeadSeriesRef(ref), idx)
+		if trackNonOwned {
+			nonOwnedRefs[ref] = struct{}{}
 		}
 	})
-
-	// Queue the non-owned refs for targeted eviction by the next compaction-loop iteration.
 	if trackNonOwned {
 		u.addPendingNonOwnedRefs(nonOwnedRefs)
 	}
-
 	return count
 }
 

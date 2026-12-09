@@ -13,12 +13,14 @@ import (
 	"time"
 
 	"github.com/alecthomas/units"
+	"github.com/grafana/dskit/flagext"
 	"github.com/pkg/errors"
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/wlog"
 	"github.com/prometheus/prometheus/util/compression"
 
+	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
 	"github.com/grafana/mimir/pkg/ingester/lookupplan"
 	"github.com/grafana/mimir/pkg/storage/bucket"
@@ -98,6 +100,9 @@ const (
 	syncIntervalFlag                           = "blocks-storage.bucket-store.sync-interval"
 	ignoreDeletionMarksInStoreGatewayDelayFlag = "blocks-storage.bucket-store.ignore-deletion-marks-delay"
 	ignoreDeletionMarksWhileQueryingDelayFlag  = "blocks-storage.bucket-store.ignore-deletion-marks-while-querying-delay"
+
+	// BucketNameMappingsFlag is the flag of BlocksStorageConfig.BucketNameMappings.
+	BucketNameMappingsFlag = "blocks-storage.bucket-name-mappings"
 )
 
 // Validation errors
@@ -109,18 +114,23 @@ var (
 	errInvalidWALReplayConcurrency                  = errors.New("invalid TSDB WAL replay concurrency")
 	errInvalidStripeSize                            = errors.New("invalid TSDB stripe size")
 	errInvalidStreamingBatchSize                    = errors.New("invalid store-gateway streaming batch size")
+	errInvalidPostingOffsetsCardinalityThreshold    = errors.New("invalid store-gateway posting offsets in-memory sampling cardinality threshold")
 	errInvalidEarlyHeadCompactionMinSeriesReduction = errors.New("early compaction minimum series reduction percentage must be a value between 0 and 100 (included)")
 	errEarlyCompactionRequiresActiveSeries          = fmt.Errorf("early compaction requires -%s to be enabled", activeseries.EnabledFlag)
 	errEmptyBlockranges                             = errors.New("empty block ranges for TSDB")
 	errInvalidIgnoreDeletionMarksDelayConfig        = fmt.Errorf("value for -%s must be less than -%s", ignoreDeletionMarksWhileQueryingDelayFlag, ignoreDeletionMarksInStoreGatewayDelayFlag)
 	errIgnoreDeletionMarksDelayTooShort             = fmt.Errorf("value for -%s must be greater than %v× -%s to ensure that newly compacted blocks are queried before old blocks are ignored", ignoreDeletionMarksWhileQueryingDelayFlag, NewBlockDiscoveryDelayMultiplier, syncIntervalFlag)
+	errInvalidBucketNameMapping                     = fmt.Errorf("invalid -%s entry: each entry must have the format <generated-name>:<name>, and each generated name must appear only once", BucketNameMappingsFlag)
+	errBucketNameMappingsRequireCompartments        = fmt.Errorf("-%s requires compartments to be enabled", BucketNameMappingsFlag)
+	errReadCompartmentsShareBucket                  = fmt.Errorf("each read compartment must use a different blocks storage bucket, check -%s", BucketNameMappingsFlag)
 )
 
 // BlocksStorageConfig holds the config information for the blocks storage.
 type BlocksStorageConfig struct {
-	Bucket      bucket.Config     `yaml:",inline"`
-	BucketStore BucketStoreConfig `yaml:"bucket_store" doc:"description=This configures how the querier and store-gateway discover and synchronize blocks stored in the bucket."`
-	TSDB        TSDBConfig        `yaml:"tsdb"`
+	Bucket             bucket.Config          `yaml:",inline"`
+	BucketNameMappings flagext.StringSliceCSV `yaml:"bucket_name_mappings" category:"experimental" doc:"hidden"`
+	BucketStore        BucketStoreConfig      `yaml:"bucket_store" doc:"description=This configures how the querier and store-gateway discover and synchronize blocks stored in the bucket."`
+	TSDB               TSDBConfig             `yaml:"tsdb"`
 }
 
 // DurationList is the block ranges for a tsdb
@@ -163,14 +173,50 @@ func (d *DurationList) ToMilliseconds() []int64 {
 // RegisterFlags registers the TSDB flags
 func (cfg *BlocksStorageConfig) RegisterFlags(f *flag.FlagSet) {
 	cfg.Bucket.RegisterFlagsWithPrefixAndDefaultDirectory("blocks-storage.", "blocks", f)
+	f.Var(&cfg.BucketNameMappings, BucketNameMappingsFlag, "Comma-separated list of bucket name mappings in the format <generated-name>:<name>. If the bucket name of a read compartment, after the read compartment ID placeholder is replaced, is <generated-name>, then <name> is used instead. Requires compartments to be enabled.")
 	cfg.BucketStore.RegisterFlags(f)
 	cfg.TSDB.RegisterFlags(f)
 }
 
+// ReadCompartmentBucketConfig returns the bucket config of the given read compartment.
+func (cfg *BlocksStorageConfig) ReadCompartmentBucketConfig(readCompartmentID int) bucket.Config {
+	bucketCfg := cfg.Bucket.ReadCompartmentConfig(readCompartmentID)
+	for _, mapping := range cfg.BucketNameMappings {
+		if generatedName, name, _ := strings.Cut(mapping, ":"); generatedName == bucketCfg.BucketName() {
+			return bucketCfg.WithBucketName(name)
+		}
+	}
+	return bucketCfg
+}
+
 // Validate the config.
-func (cfg *BlocksStorageConfig) Validate(activeSeriesCfg activeseries.Config) error {
+func (cfg *BlocksStorageConfig) Validate(activeSeriesCfg activeseries.Config, compartmentsCfg compartments.Config) error {
 	if err := cfg.Bucket.Validate(); err != nil {
 		return err
+	}
+
+	if len(cfg.BucketNameMappings) > 0 && !compartmentsCfg.Enabled {
+		return errBucketNameMappingsRequireCompartments
+	}
+	generatedNames := make(map[string]struct{}, len(cfg.BucketNameMappings))
+	for _, mapping := range cfg.BucketNameMappings {
+		generatedName, name, found := strings.Cut(mapping, ":")
+		if _, duplicate := generatedNames[generatedName]; !found || generatedName == "" || name == "" || duplicate {
+			return fmt.Errorf("%w: %q", errInvalidBucketNameMapping, mapping)
+		}
+		generatedNames[generatedName] = struct{}{}
+	}
+	// A bucket name without the read compartment ID placeholder is for a component that serves only one read compartment.
+	if compartmentsCfg.Enabled && strings.Contains(cfg.Bucket.BucketName(), compartments.ReadCompartmentIDPlaceholder) {
+		readCompartmentIDsByBucketName := make(map[string]int, compartmentsCfg.Read.NumCompartments)
+		for readCompartmentID := range compartmentsCfg.Read.NumCompartments {
+			bucketCfg := cfg.ReadCompartmentBucketConfig(readCompartmentID)
+			bucketName := bucketCfg.BucketName()
+			if otherReadCompartmentID, duplicate := readCompartmentIDsByBucketName[bucketName]; duplicate {
+				return fmt.Errorf("%w: read compartments %d and %d use %q", errReadCompartmentsShareBucket, otherReadCompartmentID, readCompartmentID, bucketName)
+			}
+			readCompartmentIDsByBucketName[bucketName] = readCompartmentID
+		}
 	}
 
 	if err := cfg.TSDB.Validate(activeSeriesCfg); err != nil {
@@ -451,6 +497,10 @@ type BucketStoreConfig struct {
 	// 1 will keep all in memory. Default value is the same as in Prometheus which gives a good balance.
 	PostingOffsetsInMemSampling int `yaml:"postings_offsets_in_mem_sampling" category:"advanced"`
 
+	// Reduces the growth rate of in-memory postings offsets for labels with very high cardinality.
+	// Without it, such labels dominate the retained memory of loaded index-headers.
+	PostingOffsetsInMemSamplingCardinalityThreshold int `yaml:"postings_offsets_in_mem_sampling_cardinality_threshold" category:"experimental"`
+
 	// Controls advanced options for index-header file reading.
 	IndexHeader indexheader.Config `yaml:"index_header" category:"advanced"`
 
@@ -481,6 +531,7 @@ func (cfg *BucketStoreConfig) RegisterFlags(f *flag.FlagSet) {
 		"This ensures queriers still query blocks that are meant to be deleted but do not have a replacement yet.")
 	f.DurationVar(&cfg.IgnoreBlocksWithin, "blocks-storage.bucket-store.ignore-blocks-within", 10*time.Hour, "Blocks with minimum time within this duration are ignored, and not loaded by store-gateway. Useful when used together with -querier.query-store-after to prevent loading young blocks, because there are usually many of them (depending on number of ingesters) and they are not yet compacted. Negative values or 0 disable the filter.")
 	f.IntVar(&cfg.PostingOffsetsInMemSampling, "blocks-storage.bucket-store.posting-offsets-in-mem-sampling", DefaultPostingOffsetInMemorySampling, "Controls what is the ratio of postings offsets that the store will hold in memory.")
+	f.IntVar(&cfg.PostingOffsetsInMemSamplingCardinalityThreshold, "blocks-storage.bucket-store.posting-offsets-in-mem-sampling-cardinality-threshold", 0, "Label cardinality above which the store holds progressively fewer postings offsets in memory for that label. Above the threshold, the number of postings offsets in memory grows logarithmically with the label cardinality, instead of linearly. The label cardinality is estimated as the number of sampled postings offsets times the sampling ratio. 0 to disable.")
 	f.Uint64Var(&cfg.PartitionerMaxGapBytes, "blocks-storage.bucket-store.partitioner-max-gap-bytes", DefaultPartitionerMaxGapSize, "Max size - in bytes - of a gap for which the partitioner aggregates together two bucket GET object requests.")
 	f.Uint64Var(&cfg.PartitionerMaxGapBytesChunks, "blocks-storage.bucket-store.partitioner-max-gap-bytes-chunks", 0, "Max size - in bytes - of a gap for which the partitioner aggregates together two bucket GET object requests. Overrides the 'bucket-store.partitioner-max-gap-bytes' when requesting chunks")
 	f.IntVar(&cfg.StreamingBatchSize, "blocks-storage.bucket-store.batch-series-size", 5000, "This option controls how many series to fetch per batch. The batch size must be greater than 0.")
@@ -491,6 +542,9 @@ func (cfg *BucketStoreConfig) RegisterFlags(f *flag.FlagSet) {
 func (cfg *BucketStoreConfig) Validate() error {
 	if cfg.StreamingBatchSize <= 0 {
 		return errInvalidStreamingBatchSize
+	}
+	if cfg.PostingOffsetsInMemSamplingCardinalityThreshold < 0 {
+		return errInvalidPostingOffsetsCardinalityThreshold
 	}
 	if cfg.IgnoreDeletionMarksWhileQueryingDelay >= cfg.IgnoreDeletionMarksInStoreGatewayDelay {
 		// If we ignore deletion marks for longer while querying, we'll try to query blocks that store-gateways have

@@ -190,6 +190,7 @@ func createPrometheusAPIWithEngine(q storage.SampleAndChunkQueryable, engine pro
 		promqlext.NewPromQLParser(),
 		false,
 		0,
+		0,
 	)
 
 	promRouter := route.New().WithPrefix("/api/v1")

@@ -30,7 +30,22 @@ type Evaluator struct {
 
 	MemoryConsumptionTracker *limiter.MemoryConsumptionTracker
 
+	// RemoteResponseStats is optional. The observer updates it synchronously during Evaluate,
+	// and the evaluator reads it when logging the final stats on the same goroutine.
+	RemoteResponseStats *RemoteEvaluationResponseStats
+
 	cancel context.CancelCauseFunc
+}
+
+// RemoteEvaluationResponseStats describes data sent by the querier for one remote evaluation sub-request.
+// A successful stream write does not confirm receipt by the query-frontend.
+type RemoteEvaluationResponseStats struct {
+	SeriesCount  uint64
+	SamplesCount uint64
+
+	// Bytes are uncompressed protobuf payload sizes, excluding response wrappers and transport overhead.
+	SeriesBytes  uint64
+	SamplesBytes uint64
 }
 
 func NewEvaluator(nodeRequests []NodeEvaluationRequest, params *planning.OperatorParameters, engine *Engine, originalExpression string) (*Evaluator, error) {
@@ -102,7 +117,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, observer EvaluationObserver) (
 
 // logEvaluationStats logs the stats for this evaluation and records its peak memory consumption.
 func (e *Evaluator) logEvaluationStats(logger *spanlogger.SpanLogger, rootQueryID string, err error) {
-	msg := make([]interface{}, 0, 2*(6+4+2+1)) // 3 fields for all query types, plus worst case of 4 fields for range queries, 2 fields for a failed query and 1 for the root query ID
+	msg := make([]interface{}, 0, 2*(4+4+2+1+4)) // Base fields, time range, status and error, root query ID, and remote response stats.
 
 	msg = append(msg,
 		"msg", "evaluation stats",
@@ -111,6 +126,15 @@ func (e *Evaluator) logEvaluationStats(logger *spanlogger.SpanLogger, rootQueryI
 	)
 
 	msg = rootqueryid.AppendLogFields(msg, rootQueryID)
+
+	if e.RemoteResponseStats != nil {
+		msg = append(msg,
+			"remoteResponseSeriesCount", e.RemoteResponseStats.SeriesCount,
+			"remoteResponseSamplesCount", e.RemoteResponseStats.SamplesCount,
+			"remoteResponseSeriesBytes", e.RemoteResponseStats.SeriesBytes,
+			"remoteResponseSamplesBytes", e.RemoteResponseStats.SamplesBytes,
+		)
+	}
 
 	if len(e.nodeRequests) == 1 {
 		timeRange := e.nodeRequests[0].TimeRange

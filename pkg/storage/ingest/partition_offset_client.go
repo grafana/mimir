@@ -152,8 +152,7 @@ func (p *partitionOffsetClient) fetchPartitionOffset(ctx context.Context, topic 
 	topicReq.Topic = topic
 	topicReq.Partitions = []kmsg.ListOffsetsRequestTopicPartition{partitionReq}
 
-	req := kmsg.NewPtrListOffsetsRequest()
-	req.IsolationLevel = 0 // 0 means READ_UNCOMMITTED.
+	req := newListOffsetsRequest()
 	req.Topics = []kmsg.ListOffsetsRequestTopic{topicReq}
 
 	// Even if we share the same client, other in-flight requests are not canceled once this context is canceled
@@ -269,8 +268,7 @@ func (p *partitionOffsetClient) fetchPartitionsEndOffsets(ctx context.Context, p
 	list := make(kadm.ListedOffsets, len(partitionsByTopic))
 
 	// Prepare the request to list offsets, with one entry per topic.
-	req := kmsg.NewPtrListOffsetsRequest()
-	req.IsolationLevel = 0 // 0 means READ_UNCOMMITTED.
+	req := newListOffsetsRequest()
 
 	for topic, partitionIDs := range partitionsByTopic {
 		list[topic] = make(map[int32]kadm.ListedOffset, len(partitionIDs))
@@ -366,4 +364,15 @@ func (p *partitionOffsetClient) ListTopicPartitionIDs(ctx context.Context, topic
 	slices.Sort(ids)
 
 	return ids, nil
+}
+
+// newListOffsetsRequest returns an empty ListOffsets request that reads uncommitted offsets.
+func newListOffsetsRequest() *kmsg.ListOffsetsRequest {
+	req := kmsg.NewPtrListOffsetsRequest()
+	req.IsolationLevel = 0 // 0 means READ_UNCOMMITTED.
+	// franz-go >= 1.22 waits RequestTimeoutOverhead plus TimeoutMillis (default 30s) for the response.
+	// Kafka only reads TimeoutMillis from v10, above the versions we negotiate, so 0 keeps the
+	// pre-1.22 wait of RequestTimeoutOverhead.
+	req.TimeoutMillis = 0
+	return req
 }

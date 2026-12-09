@@ -92,12 +92,7 @@ func recordEstimateBytes(r *kgo.Record, offsetDelta int32, tsDelta int64) int64 
 	return int64(kbin.VarintLen(int32(lengthField))) + lengthField
 }
 
-// singleRecordBatchEstimateBytes returns the wire-byte size of a fresh single-
-// record batch carrying r. Used as the per-record rejection gate: a record
-// whose batch alone exceeds BatchMaxBytes can never be produced, so we fail
-// it synchronously instead of letting the broker reject the eventual
-// request. The estimate is on the uncompressed payload — Snappy can only
-// shrink it, so the gate stays sound under compression.
+// singleRecordBatchEstimateBytes estimates r as a standalone uncompressed batch.
 func singleRecordBatchEstimateBytes(r *kgo.Record) int64 {
 	return recordBatchHeaderBytes + recordEstimateBytes(r, 0, 0)
 }
