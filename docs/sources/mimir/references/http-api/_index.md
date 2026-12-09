@@ -850,6 +850,7 @@ Returns the values of a single label, named by the mandatory `label` parameter, 
 All three endpoints accept the following parameters, supplied either as URL query parameters (`GET`) or as a URL-encoded form body (`POST`).
 Mimir ignores any other parameter, and the response trailer includes a warning that names it.
 If the request fails with HTTP 400, the error message names the unknown parameters instead.
+The values of `label`, `search[]`, `search_expr` and `match[]` must be valid UTF-8, or the request fails with HTTP 400.
 
 - **label** - _mandatory for `search/label_values` only; not used by the other endpoints_ - the name of the label whose values are returned.
 - **search[]** - _mandatory for `search/metric_names` and `search/label_names` unless `search_expr` is supplied; optional for `search/label_values`_ - a fuzzy search term to match candidate names or values against. Repeat the parameter to supply multiple terms, which are combined with `OR` semantics. A maximum of 32 terms is allowed per request. A `search/metric_names` or `search/label_names` request that has neither `search[]` nor `search_expr` returns an HTTP 400. For `search/label_values`, when no term or `search_expr` is supplied, all values that match the other parameters are returned.
@@ -932,7 +933,7 @@ The stream always ends with a single trailer object reporting the final status:
 #### Search pagination
 
 When `has_more` is `true` and `sort_by` is `alpha`, the trailer has a `next_cursor` field.
-To get the next page, send the same endpoint a request with `cursor` set to that value.
+To get the next page, send the same endpoint a request with only the `cursor` parameter, set to that value.
 The cursor holds every search parameter of the request that returned it, so it's valid only for that search.
 A request with `cursor` and a parameter from [Search query parameters](#search-query-parameters) returns HTTP 400.
 Some clients add their own parameters to every request, so a request with `cursor` can also have parameters that aren't in that list.
@@ -942,7 +943,7 @@ The cursor is unsigned.
 Mimir validates every field of a cursor in the same way as the parameters of a new request.
 A page from a cursor uses the time range of the first request, so it gets no default time range warning.
 
-The trailer has a warning instead of `next_cursor` when the cursor would exceed 16384 bytes, when a parameter or the last result isn't valid UTF-8, or when the last result is an empty string.
+The trailer has a warning instead of `next_cursor` when the cursor would exceed 16384 bytes, when the last result isn't valid UTF-8, or when the last result is an empty string.
 `sort_by=score` has no cursor.
 
 Upgrade ingesters and store-gateways before queriers.

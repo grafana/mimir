@@ -64,6 +64,11 @@ const (
 	// rejects any other version. A new field must decode from an older cursor
 	// to the old behavior, so its zero value must mean the old default. Any
 	// other change must bump the version.
+	//
+	// A server also rejects a cursor with an unknown field. So a release that
+	// adds a field or a version must only accept it. A later release can
+	// issue it. Otherwise, during a rolling upgrade, a querier that runs the
+	// earlier release rejects the cursor of the next page.
 	// Matches Prometheus PR #20555.
 	searchCursorVersion = 1
 
@@ -330,10 +335,16 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 	if len(terms) > maxSearchTermsPerRequest {
 		return nil, fmt.Errorf("too many search[] terms: got %d, maximum is %d", len(terms), maxSearchTermsPerRequest)
 	}
+	if !allValidUTF8(terms) {
+		return nil, errors.New("invalid search[] term: not valid UTF-8")
+	}
 
 	// Only the first search_expr value counts, and an empty one counts as
 	// absent. Matches Prometheus PR #20460.
 	expression := q.Get("search_expr")
+	if !utf8.ValidString(expression) {
+		return nil, errors.New("invalid search_expr: not valid UTF-8")
+	}
 	if expression != "" {
 		// Prometheus skips empty search[] terms, so they do not conflict.
 		if slices.ContainsFunc(terms, func(t string) bool { return t != "" }) {
@@ -501,6 +512,9 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 	labelName := q.Get("label")
 	if labelValues && labelName == "" {
 		return nil, errors.New(`missing required parameter "label"`)
+	}
+	if labelValues && !utf8.ValidString(labelName) {
+		return nil, errors.New("invalid label: not valid UTF-8")
 	}
 
 	// include_metadata is always parsed (so a malformed value is a 400 on every
@@ -698,7 +712,9 @@ func encodeSearchCursor(c searchCursor, resumeAfter string) (string, error) {
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
-	// HTML escaping writes each of <, > and & as six bytes.
+	// HTML escaping writes each of <, > and & as a six-byte \u escape. Regex
+	// matchers can hold these characters, so escaping makes the cursor larger
+	// and it reaches maxSearchCursorBytes sooner. The decoder reads both forms.
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(c); err != nil {
 		return "", err
@@ -809,11 +825,13 @@ func dispatchSearchOverMatcherSets(matcherSets [][]*labels.Matcher, hints *stora
 // belong to a tenant that no source searched, for example when match[] excludes
 // it or for the synthetic tenant ID label. So clampSearchLimit also sets
 // req.limitWarning.
-func clampSearchLimit(ctx context.Context, req *searchRequest, maxLimit func(userID string) int, flag string) {
+//
+// It returns the error of tenant.TenantIDs. The caller returns it as HTTP 400,
+// as searcherForRequest does.
+func clampSearchLimit(ctx context.Context, req *searchRequest, maxLimit func(userID string) int, flag string) error {
 	tenantIDs, err := tenant.TenantIDs(ctx)
 	if err != nil {
-		// The searcher reports the missing tenant.
-		return
+		return err
 	}
 	if enforced := validation.SmallestPositiveNonZeroIntPerTenant(tenantIDs, maxLimit); enforced > 0 && (req.limit == 0 || req.limit > enforced) {
 		req.limitWarning = NewMaxLimitError(req.limit, enforced, flag)
@@ -823,6 +841,7 @@ func clampSearchLimit(ctx context.Context, req *searchRequest, maxLimit func(use
 			req.hints.Limit = enforced + 1
 		}
 	}
+	return nil
 }
 
 // SearchLabelNamesHandler returns the handler for GET/POST /api/v1/search/label_names.
@@ -837,7 +856,10 @@ func SearchLabelNamesHandler(queryable storage.Queryable, querierCfg Config, lim
 			writeSearchBadRequest(w, err)
 			return
 		}
-		clampSearchLimit(r.Context(), req, limits.MaxLabelNamesLimit, validation.MaxLabelNamesLimitFlag)
+		if err := clampSearchLimit(r.Context(), req, limits.MaxLabelNamesLimit, validation.MaxLabelNamesLimitFlag); err != nil {
+			writeSearchBadRequest(w, err)
+			return
+		}
 		searcher, querier, err := searcherForRequest(r.Context(), queryable, req.startMs, req.endMs)
 		if err != nil {
 			writeSearcherForRequestError(w, err)
@@ -876,7 +898,10 @@ func SearchLabelValuesHandler(queryable storage.Queryable, querierCfg Config, li
 			writeSearchBadRequest(w, err)
 			return
 		}
-		clampSearchLimit(r.Context(), req, limits.MaxLabelValuesLimit, validation.MaxLabelValuesLimitFlag)
+		if err := clampSearchLimit(r.Context(), req, limits.MaxLabelValuesLimit, validation.MaxLabelValuesLimitFlag); err != nil {
+			writeSearchBadRequest(w, err)
+			return
+		}
 		searcher, querier, err := searcherForRequest(r.Context(), queryable, req.startMs, req.endMs)
 		if err != nil {
 			writeSearcherForRequestError(w, err)
@@ -916,7 +941,10 @@ func SearchMetricNamesHandler(queryable storage.Queryable, querierCfg Config, li
 			writeSearchBadRequest(w, err)
 			return
 		}
-		clampSearchLimit(r.Context(), req, limits.MaxLabelValuesLimit, validation.MaxLabelValuesLimitFlag)
+		if err := clampSearchLimit(r.Context(), req, limits.MaxLabelValuesLimit, validation.MaxLabelValuesLimitFlag); err != nil {
+			writeSearchBadRequest(w, err)
+			return
+		}
 		ctx := r.Context()
 		searcher, querier, err := searcherForRequest(ctx, queryable, req.startMs, req.endMs)
 		if err != nil {

@@ -1280,7 +1280,7 @@ func TestIngesterSearchResultSet_CursorNotAppliedCancelsStream(t *testing.T) {
 	require.False(t, rs.Next())
 	// The HTTP client receives the error, so only the log names the instance.
 	require.EqualError(t, rs.Err(), errSearchCursorNotApplied.Error())
-	require.Equal(t, "level=warn msg=\"ingester ignored the search cursor\" instance=ingester-1\n", logs.String())
+	require.Equal(t, `level=warn msg="ingester ignored the search cursor" instance=ingester-1`+"\n", logs.String())
 	require.ErrorIs(t, context.Cause(streamCtx), errSearchCursorNotApplied)
 	require.NoError(t, dscCtx.Err())
 
