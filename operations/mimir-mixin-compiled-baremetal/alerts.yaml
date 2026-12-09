@@ -113,7 +113,15 @@ groups:
           expr: |
             # All components are compared, also the components that don't use the comp epochs.
             count by (cluster, namespace) (
-              count by (cluster, namespace, sha256) (cortex_compartments_epochs_hash)
+                count by (cluster, namespace, sha256) (cortex_compartments_epochs_hash)
+                unless on (cluster, namespace, sha256)
+                # Don't include hashes that are still being rolled out.
+                # The number of instances that export a hash changes while the comp epochs propagate.
+                (changes((count by (cluster, namespace, sha256) (cortex_compartments_epochs_hash))[10m:1m]) > 0)
+                # Don't include hashes that didn't exist one minute ago.
+                # changes() == 0 for metrics appearing for the first time.
+                and on (cluster, namespace, sha256)
+                group by (cluster, namespace, sha256) (cortex_compartments_epochs_hash offset 1m)
             ) > 1
           for: 5m
           labels:

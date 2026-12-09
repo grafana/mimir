@@ -1111,7 +1111,9 @@ How to **investigate**:
 
 ### MimirInconsistentCompEpochs
 
-This alert fires if Mimir instances in the same cluster use different comp epochs for more than 5 minutes.
+This alert fires if Mimir instances in the same cluster use different comp epochs after a change of the comp epochs has propagated.
+
+The alert ignores a hash while the number of instances that export it changes, and for 1 minute after the hash first appears. When the number of instances for each hash stays the same for 10 minutes and more than one hash remains, the alert fires after 5 more minutes.
 
 The comp epochs are set with `comp_epochs` in the runtime config. They control which read compartments series are written to and read from. If instances use different comp epochs, they can disagree about where a series is stored, and queries can return incomplete results.
 

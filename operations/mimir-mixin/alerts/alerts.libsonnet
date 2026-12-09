@@ -234,10 +234,20 @@ local utils = import 'mixin-utils/utils.libsonnet';
           expr: |||
             # All components are compared, also the components that don't use the comp epochs.
             count by (%(alert_aggregation_labels)s) (
-              count by (%(alert_aggregation_labels)s, sha256) (cortex_compartments_epochs_hash)
+                count by (%(alert_aggregation_labels)s, sha256) (cortex_compartments_epochs_hash)
+                unless on (%(alert_aggregation_labels)s, sha256)
+                # Don't include hashes that are still being rolled out.
+                # The number of instances that export a hash changes while the comp epochs propagate.
+                (changes((count by (%(alert_aggregation_labels)s, sha256) (cortex_compartments_epochs_hash))[%(rate_interval)s:%(step_interval)s]) > 0)
+                # Don't include hashes that didn't exist one minute ago.
+                # changes() == 0 for metrics appearing for the first time.
+                and on (%(alert_aggregation_labels)s, sha256)
+                group by (%(alert_aggregation_labels)s, sha256) (cortex_compartments_epochs_hash offset 1m)
             ) > 1
-          ||| % $._config,
-          // Short disagreements are expected while a changed runtime config propagates.
+          ||| % $._config {
+            rate_interval: $.rateInterval('10m'),
+            step_interval: $.stepInterval('30s'),
+          },
           'for': '5m',
           labels: {
             severity: 'critical',
