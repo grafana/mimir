@@ -193,6 +193,8 @@ func (s *shardState) createTenant() *tenant {
 // Store holds one tenant's sharded series.
 type Store struct {
 	tenantID string
+	// EngineOptions.BlockLabelIndex.
+	blockLabelIndex bool
 	// Keeps the chunk files queries read from mapped until they are done, when guardChunkFiles set it up.
 	reads readGuard
 	// Bumped when a series is evicted from the head, which invalidates what the label lookups

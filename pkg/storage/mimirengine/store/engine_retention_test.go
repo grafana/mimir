@@ -195,18 +195,18 @@ func TestEngineBlockWrittenAgainKeepsItsCreation(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, e.Close()) })
 	const blockMax = 2 * 3_600_000
-	require.True(t, e.recordBlock(0, blockMax, blockMax, blockInOrder, []uint64{1}))
+	require.True(t, e.recordBlock(0, blockMax, blockMax, blockInOrder, []uint64{1}, nil))
 	_, tenant := e.home()
 	written := tenant.blocks[0].createdMs
 	time.Sleep(5 * time.Millisecond)
-	require.True(t, e.recordBlock(0, blockMax, blockMax, blockInOrder, []uint64{2}))
+	require.True(t, e.recordBlock(0, blockMax, blockMax, blockInOrder, []uint64{2}, nil))
 	_, tenant = e.home()
 	require.Len(t, tenant.blocks, 1)
 	require.Equal(t, []uint64{1, 2}, tenant.blocks[0].series)
 	require.Equal(t, written, tenant.blocks[0].createdMs)
 	require.Equal(t, int64(blockMax), expiredBefore(tenant.blocks, written+1), "expires from when it was first written")
 
-	require.True(t, e.recordBlock(blockMax, 2*blockMax, 2*blockMax, blockIdleEvicted, []uint64{3}))
+	require.True(t, e.recordBlock(blockMax, 2*blockMax, 2*blockMax, blockIdleEvicted, []uint64{3}, nil))
 	_, tenant = e.home()
 	require.Len(t, tenant.blocks, 2)
 	require.Equal(t, int64(blockMax), expiredBefore(tenant.blocks, nowMs()+1), "an idle eviction's block expires no series' data")

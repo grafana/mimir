@@ -106,6 +106,7 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 		}),
 	}
 	engine, err := store.OpenEngine(options.dir, userDB.userID, store.EngineOptions{
+		BlockLabelIndex:         userDB.cfg.BlocksStorageConfig.TSDB.MimirEngineBlockLabelIndex,
 		Shards:                  mimirengineShardsFor(options.limits.MaxGlobalSeriesPerUser(userDB.userID)),
 		RetentionMs:             opts.RetentionDuration,
 		OutOfOrderTimeWindowMs:  opts.OutOfOrderTimeWindow,

@@ -78,7 +78,8 @@ func (b *seriesByName) headLabelNames(epoch uint64, sees entryFilter, names map[
 		}
 		onlyEvicted[uint32(id)] = struct{}{}
 	}
-	if len(onlyEvicted) > 0 {
+	// Without a filter, the caller has the names of the series that left the head otherwise.
+	if len(onlyEvicted) > 0 && sees != nil {
 		b.evictedNames(names, onlyEvicted, sees)
 	}
 }
@@ -149,6 +150,12 @@ func (b *seriesByName) headLabelValues(id uint32, epoch uint64) (map[string]stru
 	if int(id) < len(b.evictedLabels) && b.evictedLabels[id] > 0 {
 		return nil, false
 	}
+	return b.headLabelValuesWithEvicted(id, epoch)
+}
+
+// headLabelValuesWithEvicted is headLabelValues with the values of the series that left the head, for callers that
+// see them.
+func (b *seriesByName) headLabelValuesWithEvicted(id uint32, epoch uint64) (map[string]struct{}, bool) {
 	h := &b.headLabels
 	h.mu.Lock()
 	defer h.mu.Unlock()

@@ -61,6 +61,11 @@ type EngineOptions struct {
 	SeriesLifecycleCallback tsdb.SeriesLifecycleCallback
 	// Mimir's owned series token of a series, `tsdb.Options.SecondaryHashFunction`.
 	SecondaryHashFunction func(promlabels.Labels) uint32
+	// BlockLabelIndex keeps the label names and values of each block's series, as the TSDB's block index has them, which the
+	// lookups without matchers of the windows seeing those blocks union instead of looking each series up in them. It
+	// costs memory for each block's distinct values. Only the blocks written while it is on have them: the others
+	// leave the lookups of the windows that see them looking series up.
+	BlockLabelIndex bool
 }
 
 // Engine is one tenant's series behind the per-tenant TSDB interface Mimir's ingester uses:
@@ -196,6 +201,7 @@ func OpenEngine(dir, tenantID string, opts EngineOptions) (*Engine, error) {
 		}
 		if restored != nil && len(restored.Store.shards) <= maxShards {
 			e.store = restored.Store
+			e.store.blockLabelIndex = opts.BlockLabelIndex
 			e.store.guardChunkFiles()
 			if opts.Checkpoints {
 				e.store.DeferRemovals()
@@ -244,6 +250,7 @@ func OpenEngine(dir, tenantID string, opts EngineOptions) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.blockLabelIndex = opts.BlockLabelIndex
 	e.store = s
 	s.guardChunkFiles()
 	if opts.Checkpoints {
@@ -798,7 +805,7 @@ func (e *Engine) compactOOOHead() {
 	// Like Prometheus's, one block per block range of the out-of-order head's data.
 	wrote := false
 	for blockMin := rangeStart(compactedFrom); blockMin <= compactedTo; blockMin += chunkRangeMs {
-		wrote = e.recordBlock(blockMin, blockMin+chunkRangeMs, blockMin+chunkRangeMs, blockOutOfOrder, byRange[blockMin]) || wrote
+		wrote = e.recordBlock(blockMin, blockMin+chunkRangeMs, blockMin+chunkRangeMs, blockOutOfOrder, byRange[blockMin], nil) || wrote
 	}
 	if wrote {
 		// Retention keeps the chunks compacted from the watermarks the compaction started from for as long as its
