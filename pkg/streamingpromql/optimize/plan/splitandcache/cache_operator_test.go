@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -74,6 +75,7 @@ func TestCacheOperator(t *testing.T) {
 		expectedTTL                      time.Duration // If not set, uses limits.ttl.
 		expectedAnyCachedExtentsRetained bool
 		expectedCachedExtentsUsed        int
+		cachedExtentsHaveNoAnnotations   bool // If true, the cached extents used have no annotations, so the annotations of the evaluated extents keep their details.
 	}{
 		"cache miss": {
 			existingCacheEntry: nil,
@@ -178,6 +180,28 @@ func TestCacheOperator(t *testing.T) {
 			expectedAnnotationTimeRange:      types.NewRangeQueryTimeRange(desiredStart.Add(-5*time.Minute), desiredEnd, step),
 			expectedAnyCachedExtentsRetained: true,
 			expectedCachedExtentsUsed:        1,
+		},
+
+		"cache hit with single extent without annotations that starts before desired time range and finishes before end of desired time range": {
+			existingCacheEntry: &CacheEntry{
+				Extents: []CachedExtent{
+					withoutAnnotations(extentFor(types.NewRangeQueryTimeRange(desiredStart.Add(-5*time.Minute), desiredEnd.Add(-3*time.Minute), step), withinTTL, existingTraceID)),
+				},
+			},
+
+			expectedFreshlyEvaluatedRanges: []types.QueryTimeRange{types.NewRangeQueryTimeRange(desiredEnd.Add(-2*time.Minute), desiredEnd, step)},
+			expectedWrittenCacheEntry: &CacheEntry{
+				Extents: []CachedExtent{
+					withAnnotationsForTimeRange(
+						extentFor(types.NewRangeQueryTimeRange(desiredStart.Add(-5*time.Minute), desiredEnd, step), withinTTL, newTraceID),
+						types.NewRangeQueryTimeRange(desiredEnd.Add(-2*time.Minute), desiredEnd, step),
+					),
+				},
+			},
+			expectedAnnotationTimeRange:      types.NewRangeQueryTimeRange(desiredEnd.Add(-2*time.Minute), desiredEnd, step),
+			expectedAnyCachedExtentsRetained: true,
+			expectedCachedExtentsUsed:        1,
+			cachedExtentsHaveNoAnnotations:   true,
 		},
 
 		"cache hit with single extent that starts before desired time range and finishes before end of desired time range, and desired end timestamp is not (start + N×step), ie. not aligned to step": {
@@ -741,10 +765,34 @@ func TestCacheOperator(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, statsForTimeRange(testCase.timeRange), operatorStats.Encode(), "expected stats to match expected")
 
+			// Cached annotations can cover more than the desired time range, so details that add up when annotations are
+			// merged, such as sample counts, would be wrong. Annotations that are also in a cached extent used by this
+			// query have no details.
+			cachedAnnotationsUsed := testCase.expectedCachedExtentsUsed > 0 && !testCase.cachedExtentsHaveNoAnnotations
+			expectedAnnos := annotationsForTimeRange(testCase.expectedAnnotationTimeRange)
+			if cachedAnnotationsUsed {
+				expectedAnnos.WithoutDetails()
+			}
+
 			actualWarnings, actualInfos := actualAnnos.AsStrings("some_expression", 0, 0)
-			expectedWarnings, expectedInfos := annotationsForTimeRange(testCase.expectedAnnotationTimeRange).AsStrings("some_expression", 0, 0)
+			expectedWarnings, expectedInfos := expectedAnnos.AsStrings("some_expression", 0, 0)
 			require.ElementsMatch(t, expectedWarnings, actualWarnings, "expected warnings to match expected")
 			require.ElementsMatch(t, expectedInfos, actualInfos, "expected infos to match expected")
+
+			// The comparison above uses the same helper for the expected annotations, so also check the
+			// histogram_quantile info directly: it has one sample for each step it was created for, and shows the count
+			// only if none of it comes from a cached extent.
+			monotonicityInfoIdx := slices.IndexFunc(actualInfos, func(info string) bool {
+				return strings.HasPrefix(info, annotations.HistogramQuantileForcedMonotonicityInfo.Error())
+			})
+			require.NotEqual(t, -1, monotonicityInfoIdx, "expected a histogram_quantile forced monotonicity info")
+			monotonicityInfo := actualInfos[monotonicityInfoIdx]
+			if cachedAnnotationsUsed {
+				require.NotContains(t, monotonicityInfo, " samples from ", "expected no details, because the info also comes from a cached extent")
+			} else {
+				require.Contains(t, monotonicityInfo, fmt.Sprintf(", over %d samples from ", testCase.expectedAnnotationTimeRange.StepCount), "expected details with one sample for each evaluated step")
+			}
+
 			operatorStats.Close()
 
 			o.Close()
@@ -763,6 +811,16 @@ func TestCacheOperator(t *testing.T) {
 				require.Equal(t, testCase.expectedTTL, cache.Entries[hashedCacheKey].TTL, "expected cache entry to have expected TTL")
 
 				testCase.expectedWrittenCacheEntry.CacheKey = cacheKey
+				if cachedAnnotationsUsed {
+					// The extent written by this query merges the extents used by this query, so it has the annotations
+					// of the cached extents used, which have no details.
+					for i, e := range testCase.expectedWrittenCacheEntry.Extents {
+						if e.NewestEvaluationTraceID == newTraceID {
+							testCase.expectedWrittenCacheEntry.Extents[i].Annotations = querierpb.EncodeAnnotations(e.Annotations.Decode(log.NewNopLogger()).WithoutDetails(), "the_original_expression{}")
+						}
+					}
+				}
+
 				actualBytes := cache.Entries[hashedCacheKey].Value
 				actualEntry := &CacheEntry{}
 				require.NoError(t, actualEntry.Unmarshal(actualBytes))
@@ -993,7 +1051,7 @@ func TestCacheOperator_CachingUnconsumedSeries_NoInnerSeries(t *testing.T) {
 				{
 					StartT:               timeRange.StartT,
 					EndT:                 timeRange.EndT,
-					Annotations:          querierpb.EncodeAnnotations(annotationsForTimeRange(timeRange), ""),
+					Annotations:          querierpb.EncodeAnnotations(annotationsForTimeRange(timeRange), "the_original_expression{}"),
 					Stats:                statsForTimeRange(timeRange),
 					OldestEvaluationTime: timestamp.FromTime(timeNow),
 				},
@@ -1221,6 +1279,10 @@ func annotationsForTimeRange(timeRange types.QueryTimeRange) annotations.Annotat
 		} else {
 			annos.Add(fmt.Errorf("%w: something happened at T=%d", annotations.PromQLWarning, stepT))
 		}
+
+		// An annotation that merges across steps and adds up how many steps it applies to. Its position is unknown, so
+		// that it renders the same for each expression that the tests render annotations with.
+		annos.Add(annotations.NewHistogramQuantileForcedMonotonicityInfo("test_metric", posrange.PositionRange{Start: -1, End: -1}, stepT, 0.5, 1, float64(stepT)/1e6))
 	}
 
 	return annos
@@ -1272,7 +1334,7 @@ func extentFor(timeRange types.QueryTimeRange, oldestEvaluationTime time.Time, n
 		SeriesMetadata: metadata,
 		Data:           data,
 
-		Annotations: querierpb.EncodeAnnotations(annotationsForTimeRange(timeRange), ""),
+		Annotations: querierpb.EncodeAnnotations(annotationsForTimeRange(timeRange), "the_original_expression{}"),
 		Stats:       statsForTimeRange(timeRange),
 
 		OldestEvaluationTime:    timestamp.FromTime(oldestEvaluationTime),
@@ -1281,7 +1343,12 @@ func extentFor(timeRange types.QueryTimeRange, oldestEvaluationTime time.Time, n
 }
 
 func withAnnotationsForTimeRange(extent CachedExtent, timeRange types.QueryTimeRange) CachedExtent {
-	extent.Annotations = querierpb.EncodeAnnotations(annotationsForTimeRange(timeRange), "")
+	extent.Annotations = querierpb.EncodeAnnotations(annotationsForTimeRange(timeRange), "the_original_expression{}")
+	return extent
+}
+
+func withoutAnnotations(extent CachedExtent) CachedExtent {
+	extent.Annotations = querierpb.Annotations{}
 	return extent
 }
 

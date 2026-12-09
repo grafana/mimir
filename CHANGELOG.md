@@ -263,6 +263,7 @@
 * [BUGFIX] Usage-tracker: Don't fail start-up when Kafka reports lost records while loading the snapshot or events. The usage-tracker logs a warning, loads the newest remaining snapshot record if it's recent enough, and stops waiting for events that Kafka lost. #17564
 * [BUGFIX] Querier: Return the same value for a series every time when two samples of the series have the same timestamp but different values and come from different store-gateways, or from ingesters and store-gateways. Previously, the value depended on which response arrived first. #17249
 * [BUGFIX] MQE: Return the input series unchanged from the experimental `info()` function on the query-frontend when the first argument has no metric selectors after optimization and produces no `job` or `instance` labels, as in `info(vector(1))` or `info(metric{a="1", a="2"} or vector(1))`. #17643
+* [BUGFIX] Query-frontend: Merge `histogram_quantile` forced monotonicity info annotations from different shards, split time ranges and cache entries when using remote execution, and include the bucket range, time range and number of affected samples in MQE annotations. The annotation has no details if part of the result comes from the results cache or from a step-invariant expression in a range query, or if the query doesn't use remote execution. If `-query-frontend.use-mimir-query-engine-for-splitting-and-caching-results` is enabled, results cache entries written by earlier versions are not used. #15060
 
 ### Mixin
 

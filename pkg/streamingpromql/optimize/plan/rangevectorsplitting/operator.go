@@ -670,6 +670,7 @@ type CachedSplit[T any] struct {
 	results                  []T
 	stats                    *types.OperatorEvaluationStats
 	memoryConsumptionTracker *limiter.MemoryConsumptionTracker
+	logger                   log.Logger
 }
 
 func (c *CachedSplit[T]) RangeCount() int {
@@ -710,6 +711,7 @@ func NewCachedSplit[T any](
 		results:                  results,
 		stats:                    stats,
 		memoryConsumptionTracker: parent.MemoryConsumptionTracker,
+		logger:                   parent.logger,
 	}, nil
 }
 
@@ -740,7 +742,7 @@ func (c *CachedSplit[T]) FinishedReading(_ context.Context) error {
 }
 
 func (c *CachedSplit[T]) Finalize(ctx context.Context) ([]*types.OperatorEvaluationStats, annotations.Annotations, error) {
-	return []*types.OperatorEvaluationStats{c.stats}, c.annotations.Decode(), nil
+	return []*types.OperatorEvaluationStats{c.stats}, c.annotations.Decode(c.logger), nil
 }
 
 func (c *CachedSplit[T]) StoreResultsInCache(_ context.Context) error {
