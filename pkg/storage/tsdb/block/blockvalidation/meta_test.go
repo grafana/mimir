@@ -124,6 +124,44 @@ func TestCheckMeta_Files(t *testing.T) {
 			},
 			expectErr: "file with invalid path: chunks/abc",
 		},
+		"no-compact marker": {
+			files: []block.File{
+				{RelPath: "index", SizeBytes: 10},
+				{RelPath: "chunks/000001", SizeBytes: 10},
+				{RelPath: "no-compact-mark.json", SizeBytes: 10},
+			},
+		},
+		"no-compact marker with zero size": {
+			files: []block.File{
+				{RelPath: "index", SizeBytes: 10},
+				{RelPath: "no-compact-mark.json", SizeBytes: 0},
+			},
+			expectErr: "file with invalid size: no-compact-mark.json",
+		},
+		"deletion marker": {
+			files: []block.File{
+				{RelPath: "deletion-mark.json", SizeBytes: 10},
+			},
+			expectErr: "file with invalid path: deletion-mark.json",
+		},
+		"no-compact marker in chunks directory": {
+			files: []block.File{
+				{RelPath: "chunks/no-compact-mark.json", SizeBytes: 10},
+			},
+			expectErr: "file with invalid path: chunks/no-compact-mark.json",
+		},
+		"no-compact marker in markers directory": {
+			files: []block.File{
+				{RelPath: "markers/01G3FZ0JWJYJC0ZM6Y9778P6KD-no-compact-mark.json", SizeBytes: 10},
+			},
+			expectErr: "file with invalid path: markers/01G3FZ0JWJYJC0ZM6Y9778P6KD-no-compact-mark.json",
+		},
+		"no-compact marker with suffix": {
+			files: []block.File{
+				{RelPath: "no-compact-mark.json.bak", SizeBytes: 10},
+			},
+			expectErr: "file with invalid path: no-compact-mark.json.bak",
+		},
 		"zero file size": {
 			files: []block.File{
 				{RelPath: "index", SizeBytes: 0},

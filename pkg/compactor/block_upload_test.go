@@ -1036,6 +1036,37 @@ func TestMultitenantCompactor_UploadBlockFile(t *testing.T) {
 			expBadRequest: "unexpected file",
 		},
 		{
+			name:     "no-compact marker not listed in meta",
+			tenantID: tenantID,
+			blockID:  blockID,
+			path:     block.NoCompactMarkFilename,
+			body:     chunkBodyContent,
+			setUpBucketMock: func(bkt *bucket.ClientMock) {
+				bkt.MockExists(metaPath, false, nil)
+
+				b, err := json.Marshal(validMeta)
+				setUpGet(bkt, path.Join(tenantID, blockID, uploadingMetaFilename), b, err)
+				setUpGet(bkt, path.Join(tenantID, blockID, validationFilename), nil, bucket.ErrObjectDoesNotExist)
+			},
+			expBadRequest: "unexpected file",
+		},
+		{
+			name:          "deletion marker path",
+			tenantID:      tenantID,
+			blockID:       blockID,
+			path:          block.DeletionMarkFilename,
+			body:          chunkBodyContent,
+			expBadRequest: `invalid path: "deletion-mark.json"`,
+		},
+		{
+			name:          "nested no-compact marker path",
+			tenantID:      tenantID,
+			blockID:       blockID,
+			path:          "chunks/" + block.NoCompactMarkFilename,
+			body:          chunkBodyContent,
+			expBadRequest: `invalid path: "chunks/no-compact-mark.json"`,
+		},
+		{
 			name:            "valid request",
 			tenantID:        tenantID,
 			blockID:         blockID,
@@ -1660,6 +1691,29 @@ func TestMultitenantCompactor_ValidateBlock(t *testing.T) {
 			populateFileList: true,
 			expectError:      true,
 			expectedMsg:      "file size mismatch",
+		},
+		{
+			name: "valid block with no-compact marker",
+			lbls: validLabels,
+			metaInject: func(meta *block.Meta) {
+				marker, err := json.Marshal(block.NoCompactMark{ID: meta.ULID, Version: block.NoCompactMarkVersion1, Reason: block.ManualNoCompactReason})
+				require.NoError(t, err)
+				require.NoError(t, bkt.Upload(ctx, path.Join(meta.ULID.String(), block.NoCompactMarkFilename), bytes.NewReader(marker)))
+				meta.Thanos.Files = append(meta.Thanos.Files, block.File{RelPath: block.NoCompactMarkFilename, SizeBytes: int64(len(marker))})
+			},
+			populateFileList: true,
+			verifyChunks:     true,
+		},
+		{
+			name: "no-compact marker listed but missing",
+			lbls: validLabels,
+			metaInject: func(meta *block.Meta) {
+				meta.Thanos.Files = append(meta.Thanos.Files, block.File{RelPath: block.NoCompactMarkFilename, SizeBytes: 10})
+			},
+			populateFileList: true,
+			verifyChunks:     true,
+			expectError:      true,
+			expectedMsg:      "failed to stat no-compact-mark.json",
 		},
 		{
 			name: "empty index file",
