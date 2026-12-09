@@ -9,6 +9,8 @@ import (
 	"io"
 	"sync"
 
+	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/concurrency"
 	"github.com/grafana/dskit/ring"
 	"github.com/prometheus/common/model"
@@ -54,7 +56,7 @@ func (d *Distributor) SearchLabelNames(
 	if err != nil {
 		return storage.ErrSearchResultSet(err)
 	}
-	sources, err := d.openIngesterSearchStreams(ctx, replicationSets, func(rpcCtx context.Context, c ingester_client.IngesterClient) (searchStream, error) {
+	sources, err := d.openIngesterSearchStreams(ctx, replicationSets, req.Filter.GetResumeAfter() != "", func(rpcCtx context.Context, c ingester_client.IngesterClient) (searchStream, error) {
 		return c.SearchLabelNames(rpcCtx, req)
 	})
 	if err != nil {
@@ -81,7 +83,7 @@ func (d *Distributor) SearchLabelValues(
 	if err != nil {
 		return storage.ErrSearchResultSet(err)
 	}
-	sources, err := d.openIngesterSearchStreams(ctx, replicationSets, func(rpcCtx context.Context, c ingester_client.IngesterClient) (searchStream, error) {
+	sources, err := d.openIngesterSearchStreams(ctx, replicationSets, req.Filter.GetResumeAfter() != "", func(rpcCtx context.Context, c ingester_client.IngesterClient) (searchStream, error) {
 		return c.SearchLabelValues(rpcCtx, req)
 	})
 	if err != nil {
@@ -89,6 +91,11 @@ func (d *Distributor) SearchLabelValues(
 	}
 	return storage.MergeSearchResultSets(sources, hints)
 }
+
+// errSearchCursorNotApplied fails a cursor search when an ingester returns
+// results without applying the cursor. Such an ingester ignores resume_after
+// and returns the first page again.
+var errSearchCursorNotApplied = errors.New("an ingester ignored the search cursor, possibly because it runs an older version")
 
 // errMetadataSearchUnsupported wraps the Unimplemented error of an ingester
 // that predates the SearchMetricsMetadata RPC.
@@ -122,7 +129,7 @@ func (d *Distributor) SearchMetricsMetadata(
 		return fail(err)
 	}
 	spanLog.SetTag("replication_sets", len(replicationSets))
-	sources, err := d.openIngesterSearchStreams(ctx, replicationSets, func(rpcCtx context.Context, c ingester_client.IngesterClient) (searchStream, error) {
+	sources, err := d.openIngesterSearchStreams(ctx, replicationSets, req.Filter.GetResumeAfter() != "", func(rpcCtx context.Context, c ingester_client.IngesterClient) (searchStream, error) {
 		return c.SearchMetricsMetadata(rpcCtx, req)
 	})
 	if err != nil {
@@ -221,7 +228,8 @@ type searchStream interface {
 }
 
 // openIngesterSearchStreams fans the open-stream call across the quorum-many
-// ingesters and returns each as a pre-fetching SearchResultSet.
+// ingesters and returns each as a pre-fetching SearchResultSet. cursorSent
+// tells each result set that the request carries a cursor.
 //
 // Critical lifecycle invariant: survivor streams MUST be rooted in the
 // caller's ctx, not in any context owned by ring.DoUntilQuorum or
@@ -247,6 +255,7 @@ type searchStream interface {
 func (d *Distributor) openIngesterSearchStreams(
 	ctx context.Context,
 	replicationSets []ring.ReplicationSet,
+	cursorSent bool,
 	open func(rpcCtx context.Context, c ingester_client.IngesterClient) (searchStream, error),
 ) ([]storage.SearchResultSet, error) {
 	quorumConfig := d.queryQuorumConfigForReplicationSets(ctx, replicationSets)
@@ -268,7 +277,7 @@ func (d *Distributor) openIngesterSearchStreams(
 		// Embed the two cancel funcs directly on the result-set struct so
 		// the per-ingester closure that used to capture them no longer
 		// allocates.
-		inner := newIngesterSearchResultSet(stream, streamCancel, dscCancel)
+		inner := newIngesterSearchResultSet(stream, cursorSent, ingester.Id, d.log, streamCancel, dscCancel)
 		return mimirstorage.NewConcurrentSearchResultSet(ctx, inner, ingesterSearchPrefetchBuffer), nil
 	}
 
@@ -326,9 +335,18 @@ func collectOrCleanupSearchSets(
 // ingesterSearchResultSet adapts an ingester search stream client to
 // storage.SearchResultSet. Per-batch Warnings accumulate across the full
 // stream, including warning-only trailer batches. Not safe for concurrent
-// use; cancel runs on Close to tear down the RPC.
+// use, except that Close can run while Next runs: the prefetching wrapper
+// closes its child before the producer goroutine exits. So the cancel funcs
+// never change after construction. cancel runs on Close to tear down the RPC.
+//
+// When cursorSent is true, a batch with results and without CursorApplied
+// fails the result set with errSearchCursorNotApplied, and logs instance. The
+// error does not name instance, because the HTTP client receives it.
 type ingesterSearchResultSet struct {
 	stream       searchStream
+	cursorSent   bool
+	instance     string
+	logger       log.Logger
 	streamCancel context.CancelCauseFunc
 	dscCancel    context.CancelCauseFunc
 
@@ -347,8 +365,8 @@ type ingesterSearchResultSet struct {
 // path, where there's no gRPC stream or ring resource to release).
 // Close uses streamCancel as the guard for both, so a mismatched pair
 // would NPE on Close.
-func newIngesterSearchResultSet(stream searchStream, streamCancel, dscCancel context.CancelCauseFunc) *ingesterSearchResultSet {
-	return &ingesterSearchResultSet{stream: stream, streamCancel: streamCancel, dscCancel: dscCancel}
+func newIngesterSearchResultSet(stream searchStream, cursorSent bool, instance string, logger log.Logger, streamCancel, dscCancel context.CancelCauseFunc) *ingesterSearchResultSet {
+	return &ingesterSearchResultSet{stream: stream, cursorSent: cursorSent, instance: instance, logger: logger, streamCancel: streamCancel, dscCancel: dscCancel}
 }
 
 // Next advances and caches the result in s.cur so At is idempotent (the
@@ -378,6 +396,14 @@ func (s *ingesterSearchResultSet) Next() bool {
 			s.warnings.Add(searchWarning(w))
 		}
 		if len(batch.Results) > 0 {
+			if s.cursorSent && !batch.CursorApplied {
+				level.Warn(s.logger).Log("msg", "ingester ignored the search cursor", "instance", s.instance)
+				s.err = errSearchCursorNotApplied
+				if s.streamCancel != nil {
+					s.streamCancel(errSearchCursorNotApplied)
+				}
+				return false
+			}
 			s.batch = batch
 			s.cur = storage.SearchResult{Value: batch.Results[0].Value, Score: batch.Results[0].Score}
 			s.idx = 1
@@ -395,8 +421,6 @@ func (s *ingesterSearchResultSet) Close() error {
 	if s.streamCancel != nil {
 		s.streamCancel(nil)
 		s.dscCancel(nil)
-		s.streamCancel = nil
-		s.dscCancel = nil
 	}
 	return nil
 }
@@ -449,9 +473,6 @@ func buildSearchLabelValuesRequest(from, to model.Time, name string, params *str
 // buildSearchMetricsMetadataRequest rejects a request that every ingester
 // rejects for its terms, fuzz algorithm, ordering or limit, so that such a
 // request does not fan out.
-//
-// Unlike paramsToProto, it sends the cursor: an ingester that serves
-// SearchMetricsMetadata always applies it.
 func buildSearchMetricsMetadataRequest(params *streaminglabelvalues.Params, hints *storage.SearchHints) (*ingester_client.SearchMetricsMetadataRequest, error) {
 	if params == nil || (len(params.Terms) == 0 && params.Expression() == "") {
 		return nil, errors.New("metric metadata search requires search terms or an expression")
@@ -487,17 +508,13 @@ func buildSearchMetricsMetadataRequest(params *streaminglabelvalues.Params, hint
 	return req, nil
 }
 
-// paramsToProto returns nil for nil Params and for Params with neither terms
-// nor an expression — the ingester treats a nil filter as accept-all. An
-// unknown FuzzAlg is an error, so that an algorithm with no wire value is not
-// sent as subsequence.
-//
-// It does not send the cursor of p yet, because an ingester that predates
-// cursors would ignore it. The change that sends it must also send a filter
-// for Params without terms or an expression, since a cursor search can have
-// neither.
+// paramsToProto returns nil for nil Params and for Params with no terms, no
+// expression and no cursor — the ingester treats a nil filter as accept-all.
+// A cursor search can have no terms, so the cursor alone also gets a filter.
+// An unknown FuzzAlg is an error, so that an algorithm with no wire value is
+// not sent as subsequence.
 func paramsToProto(p *streaminglabelvalues.Params) (*ingester_client.SearchFilter, error) {
-	if p == nil || (len(p.Terms) == 0 && p.Expression() == "") {
+	if p == nil || (len(p.Terms) == 0 && p.Expression() == "" && p.ResumeAfter == "") {
 		return nil, nil
 	}
 	wf := &ingester_client.SearchFilter{
@@ -505,6 +522,8 @@ func paramsToProto(p *streaminglabelvalues.Params) (*ingester_client.SearchFilte
 		Expression:      p.Expression(),
 		CaseInsensitive: !p.CaseSensitive,
 		FuzzThreshold:   int32(p.FuzzThreshold),
+		ResumeAfter:     p.ResumeAfter,
+		ScoreAfter:      p.ScoreAfter,
 	}
 	switch p.FuzzAlg {
 	case streaminglabelvalues.FuzzAlgJaroWinkler:

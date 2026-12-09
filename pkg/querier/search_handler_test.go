@@ -5,6 +5,7 @@ package querier
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -915,13 +916,13 @@ func TestSearchHandlers_RequireSearchParameter(t *testing.T) {
 }
 
 func TestSearchLabelValuesHandler_DoesNotRequireSearchParameter(t *testing.T) {
-	req, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?label=env"), true, 0)
+	req, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?label=env"), searchEndpointLabelValues, 0)
 	require.NoError(t, err)
 	assert.Empty(t, req.params.Terms)
 	assert.Empty(t, req.params.Expression())
 
 	// sort_by=score still needs a search, because there is no other source of a score.
-	_, err = parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?label=env&sort_by=score"), true, 0)
+	_, err = parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?label=env&sort_by=score"), searchEndpointLabelValues, 0)
 	require.EqualError(t, err, "sort_by=score requires search[] or search_expr to be set")
 }
 
@@ -952,7 +953,7 @@ func TestParseSearchRequest_UnknownParameters(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			req, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?"+tc.query), false, 0)
+			req, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?"+tc.query), searchEndpointLabelNames, 0)
 			require.NoError(t, err)
 			if tc.wantWarning == "" {
 				require.NoError(t, req.unknownParamsWarning)
@@ -966,18 +967,18 @@ func TestParseSearchRequest_UnknownParameters(t *testing.T) {
 		body := strings.NewReader("search[]=a&body_param=1")
 		r := httptest.NewRequest(http.MethodPost, "/api/v1/search/label_names?url_param=1", body)
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req, err := parseSearchRequest(r, false, 0)
+		req, err := parseSearchRequest(r, searchEndpointLabelNames, 0)
 		require.NoError(t, err)
 		require.EqualError(t, req.unknownParamsWarning, `ignored unknown parameters: "body_param", "url_param"`)
 	})
 
 	t.Run("parse error names the unknown parameters", func(t *testing.T) {
-		_, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?lable=job"), true, 0)
+		_, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?lable=job"), searchEndpointLabelValues, 0)
 		require.EqualError(t, err, `missing required parameter "label"; ignored unknown parameters: "lable"`)
 	})
 
 	t.Run("parse error without unknown parameters", func(t *testing.T) {
-		_, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values"), true, 0)
+		_, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values"), searchEndpointLabelValues, 0)
 		require.EqualError(t, err, `missing required parameter "label"`)
 	})
 }
@@ -1019,10 +1020,19 @@ func TestSearchRequestParams_MatchParser(t *testing.T) {
 		var formSelector *ast.SelectorExpr
 		ast.Inspect(body, func(n ast.Node) bool {
 			switch n := n.(type) {
-			case *ast.AssignStmt: // q := r.Form
-				if len(n.Lhs) == 1 && isQ(n.Lhs[0]) {
+			case *ast.AssignStmt:
+				if len(n.Lhs) != 1 || !isQ(n.Lhs[0]) {
+					break
+				}
+				switch rhs := n.Rhs[0].(type) {
+				case *ast.SelectorExpr: // q := r.Form
+					require.Nil(t, formSelector, "second q := r.Form in %s at %s", fnName, fset.Position(n.Pos()))
+					formSelector = rhs
 					recognised[n.Lhs[0].(*ast.Ident)] = true
-					formSelector, _ = n.Rhs[0].(*ast.SelectorExpr)
+				case *ast.CallExpr: // q = cursor.formValues(); TestSearchCursor_FormValuesAreKnownParams checks its keys.
+					if sel, ok := rhs.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "formValues" {
+						recognised[n.Lhs[0].(*ast.Ident)] = true
+					}
 				}
 			case *ast.IndexExpr: // q["name"]
 				if isQ(n.X) {
@@ -1039,6 +1049,10 @@ func TestSearchRequestParams_MatchParser(t *testing.T) {
 					recognised[n.Args[0].(*ast.Ident)] = true
 				}
 				if fn, ok := n.Fun.(*ast.Ident); ok && fn.Name == "unknownSearchParamsWarning" && isQ(n.Args[0]) { // unknownSearchParamsWarning(q, known)
+					recognised[n.Args[0].(*ast.Ident)] = true
+				}
+				if fn, ok := n.Fun.(*ast.Ident); ok && fn.Name == "decodeSearchCursor" && isQ(n.Args[0]) { // decodeSearchCursor(q, endpoint)
+					read["cursor"] = struct{}{}
 					recognised[n.Args[0].(*ast.Ident)] = true
 				}
 			}
@@ -1174,7 +1188,7 @@ func TestParseSortOrder_Cases(t *testing.T) {
 func TestParseSearchRequest_DefaultTimeRange(t *testing.T) {
 	r := newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=foo")
 	before := time.Now().UnixMilli()
-	req, err := parseSearchRequest(r, false, 0)
+	req, err := parseSearchRequest(r, searchEndpointLabelNames, 0)
 	after := time.Now().UnixMilli()
 	require.NoError(t, err)
 
@@ -1192,13 +1206,13 @@ func TestParseSearchRequest_DefaultTimeRange(t *testing.T) {
 func TestParseSearchRequest_RejectsInvertedTimeRange(t *testing.T) {
 	t.Run("end before start is rejected", func(t *testing.T) {
 		r := newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a&start=7200&end=3600")
-		_, err := parseSearchRequest(r, false, 0)
+		_, err := parseSearchRequest(r, searchEndpointLabelNames, 0)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "end timestamp must not be before start timestamp")
 	})
 	t.Run("end equal to start is permitted", func(t *testing.T) {
 		r := newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a&start=3600&end=3600")
-		req, err := parseSearchRequest(r, false, 0)
+		req, err := parseSearchRequest(r, searchEndpointLabelNames, 0)
 		require.NoError(t, err)
 		assert.Equal(t, req.startMs, req.endMs)
 	})
@@ -1210,7 +1224,7 @@ func TestParseSearchRequest_MetadataDefaultTimeRange(t *testing.T) {
 	t.Run("no start and no end ends the range now", func(t *testing.T) {
 		r := newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a")
 		before := time.Now().UnixMilli()
-		req, err := parseSearchRequest(r, false, defaultTimeRange)
+		req, err := parseSearchRequest(r, searchEndpointLabelNames, defaultTimeRange)
 		after := time.Now().UnixMilli()
 		require.NoError(t, err)
 
@@ -1222,7 +1236,7 @@ func TestParseSearchRequest_MetadataDefaultTimeRange(t *testing.T) {
 
 	t.Run("only end ends the range at end", func(t *testing.T) {
 		r := newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a&end=10800")
-		req, err := parseSearchRequest(r, false, defaultTimeRange)
+		req, err := parseSearchRequest(r, searchEndpointLabelNames, defaultTimeRange)
 		require.NoError(t, err)
 
 		assert.Equal(t, int64(3600_000), req.startMs)
@@ -1233,7 +1247,7 @@ func TestParseSearchRequest_MetadataDefaultTimeRange(t *testing.T) {
 	t.Run("only start ends the range now", func(t *testing.T) {
 		r := newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a&start=3600")
 		before := time.Now().UnixMilli()
-		req, err := parseSearchRequest(r, false, defaultTimeRange)
+		req, err := parseSearchRequest(r, searchEndpointLabelNames, defaultTimeRange)
 		after := time.Now().UnixMilli()
 		require.NoError(t, err)
 
@@ -1245,7 +1259,7 @@ func TestParseSearchRequest_MetadataDefaultTimeRange(t *testing.T) {
 
 	t.Run("start and end are unchanged", func(t *testing.T) {
 		r := newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a&start=3600&end=7200")
-		req, err := parseSearchRequest(r, false, defaultTimeRange)
+		req, err := parseSearchRequest(r, searchEndpointLabelNames, defaultTimeRange)
 		require.NoError(t, err)
 
 		assert.Equal(t, int64(3600_000), req.startMs)
@@ -1255,7 +1269,7 @@ func TestParseSearchRequest_MetadataDefaultTimeRange(t *testing.T) {
 
 	t.Run("disabled keeps the one hour default without a warning", func(t *testing.T) {
 		r := newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a")
-		req, err := parseSearchRequest(r, false, 0)
+		req, err := parseSearchRequest(r, searchEndpointLabelNames, 0)
 		require.NoError(t, err)
 
 		assert.Equal(t, time.Hour.Milliseconds(), req.endMs-req.startMs)
@@ -1318,7 +1332,7 @@ func TestSearchHandlers_MetadataDefaultTimeRangeWarning(t *testing.T) {
 
 func TestParseSearchRequest_ParamRoundTrip(t *testing.T) {
 	r := newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=foo&search[]=bar&case_sensitive=false&fuzz_alg=jarowinkler&fuzz_threshold=75&sort_by=alpha&sort_dir=dsc&include_score=true&limit=42&batch_size=7&match[]={job=\"prom\"}")
-	req, err := parseSearchRequest(r, false, 0)
+	req, err := parseSearchRequest(r, searchEndpointLabelNames, 0)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"foo", "bar"}, req.params.Terms)
 	assert.False(t, req.params.CaseSensitive)
@@ -1345,14 +1359,14 @@ func TestParseSearchRequest_FuzzAlg(t *testing.T) {
 	} {
 		t.Run(value, func(t *testing.T) {
 			r := newSearchHandlerRequest(t, "/api/v1/search/label_names?"+url.Values{"search[]": {"foo"}, "fuzz_alg": {value}}.Encode())
-			req, err := parseSearchRequest(r, false, 0)
+			req, err := parseSearchRequest(r, searchEndpointLabelNames, 0)
 			require.NoError(t, err)
 			assert.Equal(t, want, req.params.FuzzAlg)
 		})
 	}
 
 	r := newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a&fuzz_alg=banana")
-	_, err := parseSearchRequest(r, false, 0)
+	_, err := parseSearchRequest(r, searchEndpointLabelNames, 0)
 	require.EqualError(t, err, `invalid fuzz_alg "banana" (allowed: subsequence, jarowinkler, substring, substring_left)`)
 }
 
@@ -1387,7 +1401,7 @@ func TestParseSearchRequest_SearchExpr(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			req, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?"+tc.query.Encode()), false, 0)
+			req, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?"+tc.query.Encode()), searchEndpointLabelNames, 0)
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantTerms, req.params.Terms)
 			assert.Equal(t, tc.wantExpression, req.params.Expression())
@@ -1402,7 +1416,7 @@ func TestParseSearchRequest_SearchExprPOSTBodyBeforeURL(t *testing.T) {
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r = r.WithContext(user.InjectOrgID(r.Context(), "test"))
 
-	req, err := parseSearchRequest(r, false, 0)
+	req, err := parseSearchRequest(r, searchEndpointLabelNames, 0)
 	require.NoError(t, err)
 	assert.Equal(t, "from_body", req.params.Expression())
 }
@@ -1436,7 +1450,7 @@ func TestParseSearchRequest_SearchExprErrors(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			// label_values, because only there can sort_by=score come without a search.
-			_, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?label=job&"+tc.query.Encode()), true, 0)
+			_, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?label=job&"+tc.query.Encode()), searchEndpointLabelValues, 0)
 			require.EqualError(t, err, tc.wantErr)
 		})
 	}
@@ -1474,7 +1488,7 @@ func TestSearchLabelValuesHandler_ForwardsSearchExpr(t *testing.T) {
 // searchDefaultBatchSize. Previously Mimir rejected 0; upstream accepts it.
 func TestParseSearchRequest_BatchSizeZeroKeepsDefault(t *testing.T) {
 	r := newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a&batch_size=0")
-	req, err := parseSearchRequest(r, false, 0)
+	req, err := parseSearchRequest(r, searchEndpointLabelNames, 0)
 	require.NoError(t, err)
 	assert.Equal(t, searchDefaultBatchSize, req.batchSize)
 }
@@ -2289,6 +2303,838 @@ func BenchmarkSearchMetricNamesHandler_MetadataEncoding(b *testing.B) {
 	}
 }
 
+// cursorSearchMock returns a searchMockQuerier whose searches behave like a
+// backend: they apply the terms and the cursor of params, then the ordering
+// and the limit of hints, to values.
+func cursorSearchMock(values []string, md map[string]metadata.Metadata) *searchMockQuerier {
+	search := func(params *streaminglabelvalues.Params, hints *storage.SearchHints) storage.SearchResultSet {
+		vs, filter, err := streaminglabelvalues.BuildSortedSearch(values, params, hints.OrderBy)
+		if err != nil {
+			return storage.ErrSearchResultSet(err)
+		}
+		results, err := storage.ApplySearchHints(context.Background(), vs, &storage.SearchHints{Filter: filter, OrderBy: hints.OrderBy, Limit: hints.Limit})
+		if err != nil {
+			return storage.ErrSearchResultSet(err)
+		}
+		return storage.NewSearchResultSetFromSlice(results, nil)
+	}
+	return &searchMockQuerier{
+		namesFn: func(params *streaminglabelvalues.Params, hints *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
+			return search(params, hints)
+		},
+		valuesFn: func(_ string, params *streaminglabelvalues.Params, hints *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
+			return search(params, hints)
+		},
+		metadata: md,
+	}
+}
+
+// walkSearchPages requests target, then follows next_cursor until a page has
+// none. It returns the records of every page, and the number of pages.
+func walkSearchPages(t *testing.T, h http.Handler, path, target string) ([]map[string]any, int) {
+	t.Helper()
+	var records []map[string]any
+	for pages := 1; pages <= 100; pages++ {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, newSearchHandlerRequest(t, target))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		lines := drainNDJSON(t, w.Body.String())
+		require.NotEmpty(t, lines)
+		for _, ln := range lines[:len(lines)-1] {
+			for _, r := range ln["results"].([]any) {
+				records = append(records, r.(map[string]any))
+			}
+		}
+		trailer := lines[len(lines)-1]
+		require.Equal(t, "success", trailer["status"])
+		assert.NotContains(t, trailer, "warnings")
+		next, ok := trailer["next_cursor"].(string)
+		if !ok {
+			assert.Equal(t, false, trailer["has_more"])
+			return records, pages
+		}
+		assert.Equal(t, true, trailer["has_more"])
+		target = path + "?cursor=" + url.QueryEscape(next)
+	}
+	require.FailNow(t, "the cursor walk did not end")
+	return nil, 0
+}
+
+func TestSearchHandlers_CursorPagination(t *testing.T) {
+	values := []string{"a1", "a2", "a3", "a4", "a5", "b1"}
+	endpoints := []struct {
+		name    string
+		path    string
+		query   string
+		key     string
+		handler func(storage.Queryable) http.Handler
+	}{
+		{
+			name:  searchEndpointLabelNames,
+			path:  "/api/v1/search/label_names",
+			query: "search[]=a&fuzz_alg=substring",
+			key:   "name",
+			handler: func(q storage.Queryable) http.Handler {
+				return SearchLabelNamesHandler(q, enabledSearchConfig(), validation.MockDefaultOverrides())
+			},
+		},
+		{
+			// A label values search without terms pages on the cursor alone.
+			name:  searchEndpointLabelValues,
+			path:  "/api/v1/search/label_values",
+			query: "label=job&match[]=up",
+			key:   "value",
+			handler: func(q storage.Queryable) http.Handler {
+				return SearchLabelValuesHandler(q, enabledSearchConfig(), validation.MockDefaultOverrides())
+			},
+		},
+		{
+			name:  searchEndpointMetricNames,
+			path:  "/api/v1/search/metric_names",
+			query: "search[]=a&fuzz_alg=substring",
+			key:   "name",
+			handler: func(q storage.Queryable) http.Handler {
+				return SearchMetricNamesHandler(q, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger())
+			},
+		},
+	}
+	for _, ep := range endpoints {
+		for _, dir := range []string{"asc", "dsc"} {
+			t.Run(ep.name+"/"+dir, func(t *testing.T) {
+				want := slices.Clone(values)
+				if ep.name != searchEndpointLabelValues {
+					want = want[:5]
+				}
+				if dir == "dsc" {
+					slices.Reverse(want)
+				}
+				mq := cursorSearchMock(values, nil)
+				h := ep.handler(newSearchMockQueryable(mq))
+
+				records, pages := walkSearchPages(t, h, ep.path, ep.path+"?"+ep.query+"&limit=2&sort_by=alpha&sort_dir="+dir)
+
+				got := make([]string, 0, len(records))
+				for _, r := range records {
+					got = append(got, r[ep.key].(string))
+				}
+				assert.Equal(t, want, got)
+				assert.Equal(t, (len(want)+1)/2, pages)
+				// The last page resumes after the last value of the page before it.
+				assert.Equal(t, want[(pages-1)*2-1], mq.lastParams.ResumeAfter)
+				assert.Empty(t, mq.lastHints.ResumeAfter, "the cursor travels in params only")
+				assert.Equal(t, 3, mq.lastHints.Limit)
+				if dir == "dsc" {
+					assert.Equal(t, storage.OrderByValueDesc, mq.lastHints.OrderBy)
+				}
+			})
+		}
+	}
+}
+
+// TestSearchHandlers_CursorWithUnknownParameters checks that a cursor request
+// with parameters that the search endpoints do not read gets the next page and
+// a trailer warning that names the parameters. Clients such as the Grafana
+// Prometheus data source add their own parameters to every request.
+func TestSearchHandlers_CursorWithUnknownParameters(t *testing.T) {
+	values := []string{"a1", "a2", "a3", "a4", "a5", "b1"}
+	const wantWarning = `ignored unknown parameters: "dashboardUID", "panelId"`
+	endpoints := []struct {
+		name    string
+		path    string
+		query   string
+		key     string
+		handler func(storage.Queryable) http.Handler
+	}{
+		{
+			name:  searchEndpointLabelNames,
+			path:  "/api/v1/search/label_names",
+			query: "search[]=a&fuzz_alg=substring",
+			key:   "name",
+			handler: func(q storage.Queryable) http.Handler {
+				return SearchLabelNamesHandler(q, enabledSearchConfig(), validation.MockDefaultOverrides())
+			},
+		},
+		{
+			name:  searchEndpointLabelValues,
+			path:  "/api/v1/search/label_values",
+			query: "label=job&match[]=up",
+			key:   "value",
+			handler: func(q storage.Queryable) http.Handler {
+				return SearchLabelValuesHandler(q, enabledSearchConfig(), validation.MockDefaultOverrides())
+			},
+		},
+		{
+			name:  searchEndpointMetricNames,
+			path:  "/api/v1/search/metric_names",
+			query: "search[]=a&fuzz_alg=substring",
+			key:   "name",
+			handler: func(q storage.Queryable) http.Handler {
+				return SearchMetricNamesHandler(q, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger())
+			},
+		},
+	}
+	for _, ep := range endpoints {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			t.Run(ep.name+"/"+method, func(t *testing.T) {
+				mq := cursorSearchMock(values, nil)
+				h := ep.handler(newSearchMockQueryable(mq))
+
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, newSearchHandlerRequest(t, ep.path+"?"+ep.query+"&limit=2"))
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				lines := drainNDJSON(t, w.Body.String())
+				cursor, ok := lines[len(lines)-1]["next_cursor"].(string)
+				require.True(t, ok, "the first page must have a next_cursor")
+
+				// For a POST, one unknown parameter is in the URL and one is in the body.
+				var r *http.Request
+				if method == http.MethodGet {
+					r = httptest.NewRequest(method, ep.path+"?cursor="+url.QueryEscape(cursor)+"&dashboardUID=x&panelId=7", nil)
+				} else {
+					r = httptest.NewRequest(method, ep.path+"?panelId=7", strings.NewReader("cursor="+url.QueryEscape(cursor)+"&dashboardUID=x"))
+					r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				}
+				r = r.WithContext(user.InjectOrgID(r.Context(), "test"))
+				w = httptest.NewRecorder()
+				h.ServeHTTP(w, r)
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+				lines = drainNDJSON(t, w.Body.String())
+				var got []string
+				for _, ln := range lines[:len(lines)-1] {
+					for _, res := range ln["results"].([]any) {
+						got = append(got, res.(map[string]any)[ep.key].(string))
+					}
+				}
+				assert.Equal(t, []string{"a3", "a4"}, got)
+				assert.Equal(t, "a2", mq.lastParams.ResumeAfter)
+				trailer := lines[len(lines)-1]
+				assert.Equal(t, "success", trailer["status"])
+				assert.Equal(t, true, trailer["has_more"])
+				assert.NotEmpty(t, trailer["next_cursor"])
+				assert.Equal(t, []any{wantWarning}, trailer["warnings"])
+			})
+		}
+	}
+}
+
+// clampedSearchMock returns a searchMockQuerier whose searches behave like
+// multiQuerier with a per-tenant limit of maxLimit. Each search returns at most
+// maxLimit values, and warns when it lowers the requested limit. The value of
+// the "s" label in the matchers selects the values of the search.
+func clampedSearchMock(values map[string][]string, maxLimit int) *searchMockQuerier {
+	search := func(params *streaminglabelvalues.Params, hints *storage.SearchHints, flag string, matchers []*labels.Matcher) storage.SearchResultSet {
+		var selected []string
+		for _, m := range matchers {
+			if m.Name == "s" {
+				selected = values[m.Value]
+			}
+		}
+		vs, filter, err := streaminglabelvalues.BuildSortedSearch(selected, params, hints.OrderBy)
+		if err != nil {
+			return storage.ErrSearchResultSet(err)
+		}
+		results, err := storage.ApplySearchHints(context.Background(), vs, &storage.SearchHints{Filter: filter, OrderBy: hints.OrderBy, Limit: maxLimit})
+		if err != nil {
+			return storage.ErrSearchResultSet(err)
+		}
+		var warns annotations.Annotations
+		if hints.Limit == 0 || hints.Limit > maxLimit {
+			warns.Add(NewMaxLimitError(hints.Limit, maxLimit, flag))
+		}
+		return storage.NewSearchResultSetFromSlice(results, warns)
+	}
+	return &searchMockQuerier{
+		namesFn: func(params *streaminglabelvalues.Params, hints *storage.SearchHints, matchers ...*labels.Matcher) storage.SearchResultSet {
+			return search(params, hints, validation.MaxLabelNamesLimitFlag, matchers)
+		},
+		valuesFn: func(_ string, params *streaminglabelvalues.Params, hints *storage.SearchHints, matchers ...*labels.Matcher) storage.SearchResultSet {
+			return search(params, hints, validation.MaxLabelValuesLimitFlag, matchers)
+		},
+	}
+}
+
+func TestSearchHandlers_CursorWithClampedSearches(t *testing.T) {
+	// Each match[] set returns at most 2 values.
+	values := map[string][]string{"A": {"xa", "xz"}, "B": {"xb", "xc", "xd"}}
+	matchA, matchB := "match[]="+url.QueryEscape(`up{s="A"}`), "match[]="+url.QueryEscape(`up{s="B"}`)
+	selections := map[string]struct {
+		match string
+		want  []string
+	}{
+		// A page of xa, xb, xc, xz from the merge would give a cursor after xz,
+		// and skip xd. The probe record sets has_more.
+		"two match[] sets": {match: matchA + "&" + matchB, want: []string{"xa", "xb", "xc", "xd", "xz"}},
+		// The search returns at most 2 values, so no probe record comes back.
+		// Only the clamp warning sets has_more.
+		"one match[] set": {match: matchB, want: []string{"xb", "xc", "xd"}},
+	}
+	const search = "search[]=x&fuzz_alg=substring"
+	endpoints := []struct {
+		name    string
+		path    string
+		query   string
+		key     string
+		handler func(storage.Queryable, *validation.Overrides) http.Handler
+		// setLimit sets only the per-tenant limit that the endpoint uses.
+		setLimit func(*validation.Limits)
+	}{
+		{
+			name:  searchEndpointLabelNames,
+			path:  "/api/v1/search/label_names",
+			query: search,
+			key:   "name",
+			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
+				return SearchLabelNamesHandler(q, enabledSearchConfig(), limits)
+			},
+			setLimit: func(l *validation.Limits) { l.MaxLabelNamesLimit = 2 },
+		},
+		{
+			name:  searchEndpointLabelValues,
+			path:  "/api/v1/search/label_values",
+			query: "label=job&" + search,
+			key:   "value",
+			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
+				return SearchLabelValuesHandler(q, enabledSearchConfig(), limits)
+			},
+			setLimit: func(l *validation.Limits) { l.MaxLabelValuesLimit = 2 },
+		},
+		{
+			name:  searchEndpointMetricNames,
+			path:  "/api/v1/search/metric_names",
+			query: search,
+			key:   "name",
+			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
+				return SearchMetricNamesHandler(q, enabledSearchConfig(), limits, log.NewNopLogger())
+			},
+			setLimit: func(l *validation.Limits) { l.MaxLabelValuesLimit = 2 },
+		},
+	}
+	for selName, sel := range selections {
+		for _, ep := range endpoints {
+			for _, limit := range []string{"100", "0"} {
+				for _, dir := range []string{"asc", "dsc"} {
+					t.Run(selName+"/"+ep.name+"/limit="+limit+"/"+dir, func(t *testing.T) {
+						want := slices.Clone(sel.want)
+						if dir == "dsc" {
+							slices.Reverse(want)
+						}
+						limits := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
+							ep.setLimit(defaults)
+						})
+						h := ep.handler(newSearchMockQueryable(clampedSearchMock(values, 2)), limits)
+
+						var got []string
+						target := ep.path + "?" + ep.query + "&" + sel.match + "&limit=" + limit + "&sort_by=alpha&sort_dir=" + dir
+						for pages := 1; ; pages++ {
+							require.LessOrEqual(t, pages, len(want), "the cursor walk did not end")
+							w := httptest.NewRecorder()
+							h.ServeHTTP(w, newSearchHandlerRequest(t, target))
+							require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+							lines := drainNDJSON(t, w.Body.String())
+							returned := 0
+							for _, ln := range lines[:len(lines)-1] {
+								for _, r := range ln["results"].([]any) {
+									got = append(got, r.(map[string]any)[ep.key].(string))
+									returned++
+								}
+							}
+							assert.LessOrEqual(t, returned, 2, "a page must not pass the per-tenant limit")
+							trailer := lines[len(lines)-1]
+							next, ok := trailer["next_cursor"].(string)
+							assert.Equal(t, ok, trailer["has_more"], "has_more must come with next_cursor")
+							if !ok {
+								break
+							}
+							target = ep.path + "?cursor=" + url.QueryEscape(next)
+						}
+						assert.Equal(t, want, got)
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestSearchHandlers_ErrorTrailerHasLimitWarning(t *testing.T) {
+	iterErr := errors.New("iteration failed")
+	results := func(_ *streaminglabelvalues.Params, _ *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
+		return storage.NewSearchResultSetFromSliceAndError([]storage.SearchResult{sr("a", 1)}, nil, iterErr)
+	}
+	valueResults := func(_ string, _ *streaminglabelvalues.Params, _ *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
+		return storage.NewSearchResultSetFromSliceAndError([]storage.SearchResult{sr("a", 1)}, nil, iterErr)
+	}
+	for name, tc := range map[string]struct {
+		handler  func(*validation.Overrides) http.Handler
+		target   string
+		setLimit func(*validation.Limits)
+		flag     string
+	}{
+		"label names": {
+			handler: func(limits *validation.Overrides) http.Handler {
+				return SearchLabelNamesHandler(newSearchMockQueryable(&searchMockQuerier{namesFn: results}), enabledSearchConfig(), limits)
+			},
+			target:   "/api/v1/search/label_names?search[]=a&limit=10",
+			setLimit: func(l *validation.Limits) { l.MaxLabelNamesLimit = 2 },
+			flag:     validation.MaxLabelNamesLimitFlag,
+		},
+		"label values": {
+			handler: func(limits *validation.Overrides) http.Handler {
+				return SearchLabelValuesHandler(newSearchMockQueryable(&searchMockQuerier{valuesFn: valueResults}), enabledSearchConfig(), limits)
+			},
+			target:   "/api/v1/search/label_values?label=job&limit=10",
+			setLimit: func(l *validation.Limits) { l.MaxLabelValuesLimit = 2 },
+			flag:     validation.MaxLabelValuesLimitFlag,
+		},
+		"metric names": {
+			handler: func(limits *validation.Overrides) http.Handler {
+				return SearchMetricNamesHandler(newSearchMockQueryable(&searchMockQuerier{valuesFn: valueResults}), enabledSearchConfig(), limits, log.NewNopLogger())
+			},
+			target:   "/api/v1/search/metric_names?search[]=a&limit=10",
+			setLimit: func(l *validation.Limits) { l.MaxLabelValuesLimit = 2 },
+			flag:     validation.MaxLabelValuesLimitFlag,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			limits := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
+				tc.setLimit(defaults)
+			})
+			w := httptest.NewRecorder()
+			tc.handler(limits).ServeHTTP(w, newSearchHandlerRequest(t, tc.target))
+			require.Equal(t, http.StatusOK, w.Code)
+
+			lines := drainNDJSON(t, w.Body.String())
+			require.Len(t, lines, 2)
+			assert.Len(t, lines[0]["results"], 1)
+			trailer := lines[1]
+			assert.Equal(t, "error", trailer["status"])
+			assert.Equal(t, iterErr.Error(), trailer["error"])
+			assert.Equal(t, []any{NewMaxLimitError(10, 2, tc.flag).Error()}, trailer["warnings"])
+		})
+	}
+}
+
+func TestClampSearchLimit(t *testing.T) {
+	limits := validation.MockOverrides(func(_ *validation.Limits, tenantLimits map[string]*validation.Limits) {
+		for tenantID, v := range map[string]int{"five": 5, "three": 3, "unlimited": 0} {
+			l := validation.MockDefaultLimits()
+			l.MaxLabelValuesLimit = v
+			tenantLimits[tenantID] = l
+		}
+	})
+	tests := map[string]struct {
+		orgID          string
+		limit          int
+		wantLimit      int
+		wantHintsLimit int
+		wantWarning    error
+		wantErr        error
+	}{
+		"limit above the tenant limit":     {orgID: "five", limit: 100, wantLimit: 5, wantHintsLimit: 6, wantWarning: NewMaxLimitError(100, 5, validation.MaxLabelValuesLimitFlag)},
+		"no limit gets the tenant limit":   {orgID: "five", limit: 0, wantLimit: 5, wantHintsLimit: 6, wantWarning: NewMaxLimitError(0, 5, validation.MaxLabelValuesLimitFlag)},
+		"limit below the tenant limit":     {orgID: "five", limit: 4, wantLimit: 4, wantHintsLimit: 5},
+		"limit equal to the tenant limit":  {orgID: "five", limit: 5, wantLimit: 5, wantHintsLimit: 6},
+		"smallest limit of the tenants":    {orgID: "five|three", limit: 100, wantLimit: 3, wantHintsLimit: 4, wantWarning: NewMaxLimitError(100, 3, validation.MaxLabelValuesLimitFlag)},
+		"unlimited tenant does not count":  {orgID: "unlimited|three", limit: 0, wantLimit: 3, wantHintsLimit: 4, wantWarning: NewMaxLimitError(0, 3, validation.MaxLabelValuesLimitFlag)},
+		"unlimited tenant keeps the limit": {orgID: "unlimited", limit: 100, wantLimit: 100, wantHintsLimit: 101},
+		"unlimited tenant keeps no limit":  {orgID: "unlimited", limit: 0, wantLimit: 0, wantHintsLimit: 0},
+		"no tenant fails":                  {limit: 100, wantLimit: 100, wantHintsLimit: 101, wantErr: user.ErrNoOrgID},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			if tc.orgID != "" {
+				ctx = user.InjectOrgID(ctx, tc.orgID)
+			}
+			hintsLimit := 0
+			if tc.limit > 0 {
+				hintsLimit = tc.limit + 1
+			}
+			req := &searchRequest{limit: tc.limit, hints: &storage.SearchHints{Limit: hintsLimit}}
+			err := clampSearchLimit(ctx, req, limits.MaxLabelValuesLimit, validation.MaxLabelValuesLimitFlag)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.wantLimit, req.limit)
+			assert.Equal(t, tc.wantWarning, req.limitWarning)
+			assert.Equal(t, &storage.SearchHints{Limit: tc.wantHintsLimit}, req.hints)
+		})
+	}
+}
+
+func TestSearchMetricNamesHandler_CursorKeepsIncludeMetadata(t *testing.T) {
+	md := map[string]metadata.Metadata{
+		"a1": {Type: model.MetricTypeCounter},
+		"a2": {Type: model.MetricTypeCounter},
+		"a3": {Type: model.MetricTypeGauge},
+	}
+	mq := cursorSearchMock([]string{"a1", "a2", "a3"}, md)
+	h := SearchMetricNamesHandler(newSearchMockQueryable(mq), enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger())
+
+	const path = "/api/v1/search/metric_names"
+	records, pages := walkSearchPages(t, h, path, path+"?search[]=a&fuzz_alg=substring&include_metadata=true&limit=2")
+
+	require.Equal(t, 2, pages)
+	require.Len(t, records, 3)
+	assert.Equal(t, map[string]any{"name": "a3", "type": "gauge"}, records[2])
+}
+
+func TestParseSearchRequest_CursorRestoresRequest(t *testing.T) {
+	first, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?label=job&search[]=a&search[]=b&case_sensitive=false&fuzz_alg=jarowinkler&fuzz_threshold=40&sort_dir=dsc&limit=5&batch_size=3&include_score=true&start=100&end=200&match[]=up&match[]="+url.QueryEscape(`{job="x"}`)), searchEndpointLabelValues, 0)
+	require.NoError(t, err)
+	require.NotNil(t, first.cursor)
+	cursor, err := encodeSearchCursor(*first.cursor, "a_z")
+	require.NoError(t, err)
+
+	// A default time range must not replace the time range of the cursor.
+	next, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?cursor="+cursor), searchEndpointLabelValues, time.Hour)
+	require.NoError(t, err)
+
+	assert.Equal(t, "a_z", next.params.ResumeAfter)
+	assert.Zero(t, next.params.ScoreAfter)
+	wantParams, err := first.params.WithCursor("a_z", 0)
+	require.NoError(t, err)
+	assert.Equal(t, wantParams, next.params)
+	assert.Equal(t, first.matchers, next.matchers)
+	assert.Equal(t, first.hints, next.hints)
+	assert.Equal(t, int64(100_000), next.startMs)
+	assert.Equal(t, int64(200_000), next.endMs)
+	assert.NoError(t, next.rangeWarning)
+	assert.NoError(t, next.unknownParamsWarning)
+	assert.Equal(t, 5, next.limit)
+	assert.Equal(t, 3, next.batchSize)
+	assert.True(t, next.includeScore)
+	assert.Equal(t, "job", next.labelName)
+	// The cursor of the next page is the same search.
+	assert.Equal(t, first.cursor, next.cursor)
+}
+
+func TestParseSearchRequest_CursorRestoresSearchExpr(t *testing.T) {
+	first, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?label=job&search_expr="+url.QueryEscape("foo AND bar")+"&limit=5"), searchEndpointLabelValues, 0)
+	require.NoError(t, err)
+	require.NotNil(t, first.cursor)
+	cursor, err := encodeSearchCursor(*first.cursor, "foo_bar")
+	require.NoError(t, err)
+
+	next, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?cursor="+cursor), searchEndpointLabelValues, 0)
+	require.NoError(t, err)
+
+	wantParams, err := first.params.WithCursor("foo_bar", 0)
+	require.NoError(t, err)
+	assert.Equal(t, wantParams, next.params)
+	assert.Equal(t, first.cursor, next.cursor)
+}
+
+// TestParseSearchRequest_CursorV1Golden decodes a fixed v1 cursor. It fails
+// when a change to the payload breaks cursors that clients already hold, for
+// example when a JSON key is renamed.
+func TestParseSearchRequest_CursorV1Golden(t *testing.T) {
+	const cursor = "eyJ2IjoxLCJlbmRwb2ludCI6ImxhYmVsX3ZhbHVlcyIsIm1hdGNoIjpbInVwIiwie2pvYj1cInhcIn0iXSwic2VhcmNoIjpbImEiLCJiIl0sImZ1enpfdGhyZXNob2xkIjo0MCwiZnV6el9hbGciOiJqYXJvd2lua2xlciIsImNhc2Vfc2Vuc2l0aXZlIjpmYWxzZSwic29ydF9kaXIiOiJkc2MiLCJpbmNsdWRlX3Njb3JlIjp0cnVlLCJsYWJlbCI6ImpvYiIsInN0YXJ0IjoxMDAwMDAsImVuZCI6MjAwMDAwLCJsaW1pdCI6NSwiYmF0Y2hfc2l6ZSI6MywicmVzdW1lX2FmdGVyIjoiYV96In0"
+
+	fresh, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?label=job&search[]=a&search[]=b&case_sensitive=false&fuzz_alg=jarowinkler&fuzz_threshold=40&sort_dir=dsc&limit=5&batch_size=3&include_score=true&start=100&end=200&match[]=up&match[]="+url.QueryEscape(`{job="x"}`)), searchEndpointLabelValues, 0)
+	require.NoError(t, err)
+	got, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_values?cursor="+cursor), searchEndpointLabelValues, 0)
+	require.NoError(t, err)
+
+	wantParams, err := fresh.params.WithCursor("a_z", 0)
+	require.NoError(t, err)
+	assert.Equal(t, wantParams, got.params)
+	assert.Equal(t, fresh.matchers, got.matchers)
+	assert.Equal(t, fresh.hints, got.hints)
+	assert.Equal(t, fresh.startMs, got.startMs)
+	assert.Equal(t, fresh.endMs, got.endMs)
+	assert.Equal(t, fresh.limit, got.limit)
+	assert.Equal(t, fresh.batchSize, got.batchSize)
+	assert.Equal(t, fresh.includeScore, got.includeScore)
+	assert.Equal(t, fresh.includeMetadata, got.includeMetadata)
+	assert.Equal(t, fresh.labelName, got.labelName)
+	assert.Equal(t, fresh.cursor, got.cursor)
+}
+
+func TestParseSearchRequest_CursorWithUnknownParameter(t *testing.T) {
+	first, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a"), searchEndpointLabelNames, 0)
+	require.NoError(t, err)
+	cursor, err := encodeSearchCursor(*first.cursor, "a1")
+	require.NoError(t, err)
+
+	req, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?cursor="+cursor+"&dashboardUID=x"), searchEndpointLabelNames, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "a1", req.params.ResumeAfter)
+	assert.EqualError(t, req.unknownParamsWarning, `ignored unknown parameters: "dashboardUID"`)
+}
+
+func TestParseSearchRequest_NoCursorForScoreOrder(t *testing.T) {
+	req, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a&sort_by=score"), searchEndpointLabelNames, 0)
+	require.NoError(t, err)
+	assert.Nil(t, req.cursor)
+}
+
+func TestParseSearchRequest_CursorErrors(t *testing.T) {
+	enc := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+	valid := func(fields string) string {
+		return enc(`{"v":1,"endpoint":"label_names","search":["a"],"fuzz_threshold":0,"fuzz_alg":"subsequence","case_sensitive":true,"sort_dir":"asc","include_score":false,"limit":10,"batch_size":10` + fields + `}`)
+	}
+	tooManyMatchers := make([]string, maxSearchMatchersPerRequest+1)
+	for i := range tooManyMatchers {
+		tooManyMatchers[i] = strconv.Quote("up")
+	}
+	cases := map[string]struct {
+		query   string
+		wantErr string
+	}{
+		"other search parameter": {
+			query:   "cursor=" + valid(`,"start":0,"end":1,"resume_after":"a1"`) + "&limit=5",
+			wantErr: `cursor and other search parameters are mutually exclusive: "limit"`,
+		},
+		"two other search parameters": {
+			query:   "cursor=" + valid(`,"start":0,"end":1,"resume_after":"a1"`) + "&sort_dir=dsc&limit=5&batch_size=2",
+			wantErr: `cursor and other search parameters are mutually exclusive: "batch_size", "limit", "sort_dir"`,
+		},
+		"other search parameter and an unknown parameter": {
+			query:   "cursor=" + valid(`,"start":0,"end":1,"resume_after":"a1"`) + "&limit=5&dashboardUID=x",
+			wantErr: `cursor and other search parameters are mutually exclusive: "limit"; ignored unknown parameters: "dashboardUID"`,
+		},
+		"empty": {
+			query:   "cursor=",
+			wantErr: "invalid cursor: cursor must not be empty",
+		},
+		"given twice": {
+			query:   "cursor=a&cursor=b",
+			wantErr: "invalid cursor: cursor must be given once",
+		},
+		"too long": {
+			query:   "cursor=" + strings.Repeat("A", maxSearchCursorBytes+1),
+			wantErr: fmt.Sprintf("invalid cursor: length %d exceeds maximum of %d bytes", maxSearchCursorBytes+1, maxSearchCursorBytes),
+		},
+		"not base64": {
+			query:   "cursor=" + url.QueryEscape("!!"),
+			wantErr: "invalid cursor: illegal base64 data at input byte 0",
+		},
+		"unknown field": {
+			query:   "cursor=" + valid(`,"start":0,"end":1,"resume_after":"a1","x":1`),
+			wantErr: `invalid cursor: json: unknown field "x"`,
+		},
+		"no start": {
+			query:   "cursor=" + valid(`,"end":1,"resume_after":"a1"`),
+			wantErr: "invalid cursor: start and end must be set",
+		},
+		"other version": {
+			query:   "cursor=" + enc(`{"v":2,"endpoint":"label_names","start":0,"end":1,"resume_after":"a1"}`),
+			wantErr: "invalid cursor: unsupported version 2",
+		},
+		"other endpoint": {
+			query:   "cursor=" + enc(`{"v":1,"endpoint":"label_values","label":"job","fuzz_alg":"subsequence","sort_dir":"asc","start":0,"end":1,"resume_after":"a1"}`),
+			wantErr: `invalid cursor: issued by "label_values", not "label_names"`,
+		},
+		"empty resume_after": {
+			query:   "cursor=" + valid(`,"start":0,"end":1,"resume_after":""`),
+			wantErr: "invalid cursor: resume_after must not be empty",
+		},
+		"invalid search parameter": {
+			query:   "cursor=" + enc(`{"v":1,"endpoint":"label_names","search":["a"],"fuzz_alg":"bogus","sort_dir":"asc","start":0,"end":1,"resume_after":"a1"}`),
+			wantErr: `invalid cursor: invalid fuzz_alg "bogus" (allowed: subsequence, jarowinkler, substring, substring_left)`,
+		},
+		"too many match[] selectors": {
+			query:   "cursor=" + valid(`,"match":[`+strings.Join(tooManyMatchers, ",")+`],"start":0,"end":1,"resume_after":"a1"`),
+			wantErr: fmt.Sprintf("invalid cursor: too many match[] selectors: got %d, maximum is %d", maxSearchMatchersPerRequest+1, maxSearchMatchersPerRequest),
+		},
+		"inverted time range": {
+			query:   "cursor=" + valid(`,"start":1000,"end":0,"resume_after":"a1"`),
+			wantErr: "invalid cursor: end timestamp must not be before start timestamp",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?"+tc.query), searchEndpointLabelNames, 0)
+			require.EqualError(t, err, tc.wantErr)
+		})
+	}
+}
+
+// TestSearchCursor_FormValuesAreKnownParams fails when formValues writes a
+// parameter that is not in searchRequestParams. Every cursor page would then
+// get the unknown parameter warning for it.
+func TestSearchCursor_FormValuesAreKnownParams(t *testing.T) {
+	start, end := int64(1), int64(2)
+	c := searchCursor{
+		Version:         searchCursorVersion,
+		Endpoint:        searchEndpointLabelValues,
+		Match:           []string{"up"},
+		Search:          []string{"a"},
+		SearchExpr:      "a",
+		IncludeMetadata: true,
+		Label:           "job",
+		Start:           &start,
+		End:             &end,
+		ResumeAfter:     "a1",
+	}
+	// The cursor holds start and end in their own fields, and cursor is the
+	// parameter itself.
+	got := map[string]struct{}{"start": {}, "end": {}, "cursor": {}}
+	for name := range c.formValues() {
+		got[name] = struct{}{}
+	}
+	assert.Equal(t, searchRequestParams, got)
+}
+
+func TestParseSearchMatchers_Cap(t *testing.T) {
+	selectors := slices.Repeat([]string{"up"}, maxSearchMatchersPerRequest)
+	got, err := parseSearchMatchers(selectors)
+	require.NoError(t, err)
+	assert.Len(t, got, maxSearchMatchersPerRequest)
+
+	_, err = parseSearchMatchers(append(selectors, "up"))
+	require.EqualError(t, err, fmt.Sprintf("too many match[] selectors: got %d, maximum is %d", maxSearchMatchersPerRequest+1, maxSearchMatchersPerRequest))
+}
+
+// TestSearchLabelNamesHandler_NextCursorOmitted checks the trailer of a page
+// that has more results but cannot carry a cursor.
+func TestSearchLabelNamesHandler_NextCursorOmitted(t *testing.T) {
+	longSelector := `{job="` + strings.Repeat("x", maxSearchCursorBytes/maxSearchMatchersPerRequest) + `"}`
+	var manyLongSelectors strings.Builder
+	for range maxSearchMatchersPerRequest {
+		manyLongSelectors.WriteString("&match[]=" + url.QueryEscape(longSelector))
+	}
+	cases := map[string]struct {
+		results     []storage.SearchResult
+		query       string
+		wantWarning string
+	}{
+		"last value is empty": {
+			results:     []storage.SearchResult{sr("", 1), sr("a", 1)},
+			query:       "search[]=a&limit=1",
+			wantWarning: errSearchCursorEmptyValue.Error(),
+		},
+		"last value is not UTF-8": {
+			results:     []storage.SearchResult{sr("\xff", 1), sr("a", 1)},
+			query:       "search[]=a&limit=1",
+			wantWarning: errSearchCursorNotUTF8.Error(),
+		},
+		"cursor too large": {
+			results:     []storage.SearchResult{sr("a", 1), sr("b", 1)},
+			query:       "search[]=a&limit=1" + manyLongSelectors.String(),
+			wantWarning: errSearchCursorTooLarge.Error(),
+		},
+		// Score order has no cursor, and no warning about it.
+		"score order": {
+			results: []storage.SearchResult{sr("a", 1), sr("b", 0.5)},
+			query:   "search[]=a&limit=1&sort_by=score",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			mq := &searchMockQuerier{
+				namesFn: func(_ *streaminglabelvalues.Params, _ *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
+					return storage.NewSearchResultSetFromSlice(tc.results, nil)
+				},
+			}
+			h := SearchLabelNamesHandler(newSearchMockQueryable(mq), enabledSearchConfig(), validation.MockDefaultOverrides())
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/label_names?"+tc.query))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+			lines := drainNDJSON(t, w.Body.String())
+			trailer := lines[len(lines)-1]
+			assert.Equal(t, true, trailer["has_more"])
+			assert.NotContains(t, trailer, "next_cursor")
+			if tc.wantWarning == "" {
+				assert.NotContains(t, trailer, "warnings")
+			} else {
+				assert.Equal(t, []any{tc.wantWarning}, trailer["warnings"])
+			}
+		})
+	}
+}
+
+func TestSearchHandlers_InvalidUTF8ParameterIsBadRequest(t *testing.T) {
+	queryable := newSearchMockQueryable(&searchMockQuerier{})
+	labelNames := SearchLabelNamesHandler(queryable, enabledSearchConfig(), validation.MockDefaultOverrides())
+	labelValues := SearchLabelValuesHandler(queryable, enabledSearchConfig(), validation.MockDefaultOverrides())
+	for name, tc := range map[string]struct {
+		handler http.Handler
+		target  string
+		wantErr string
+	}{
+		"search[]":    {handler: labelNames, target: "/api/v1/search/label_names?search[]=a&search[]=%FF", wantErr: "invalid search[] term: not valid UTF-8"},
+		"search_expr": {handler: labelNames, target: "/api/v1/search/label_names?search_expr=%FF", wantErr: "invalid search_expr: not valid UTF-8"},
+		"label":       {handler: labelValues, target: "/api/v1/search/label_values?label=%FF", wantErr: "invalid label: not valid UTF-8"},
+		// The PromQL parser does not check the UTF-8 of a comment.
+		"match[] comment": {handler: labelNames, target: "/api/v1/search/label_names?search[]=a&match[]=up%20%23%20%FF", wantErr: "invalid match[] selector: not valid UTF-8"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			tc.handler.ServeHTTP(w, newSearchHandlerRequest(t, tc.target))
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			lines := drainNDJSON(t, w.Body.String())
+			require.Len(t, lines, 1)
+			assert.Equal(t, tc.wantErr, lines[0]["error"])
+		})
+	}
+}
+
+// TestParseSearchRequest_CursorWithEveryKnownParameter checks that a cursor
+// request fails with any other parameter in searchRequestParams.
+func TestParseSearchRequest_CursorWithEveryKnownParameter(t *testing.T) {
+	first, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a"), searchEndpointLabelNames, 0)
+	require.NoError(t, err)
+	cursor, err := encodeSearchCursor(*first.cursor, "a1")
+	require.NoError(t, err)
+
+	for name := range searchRequestParams {
+		if name == "cursor" {
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			target := "/api/v1/search/label_names?" + url.Values{"cursor": {cursor}, name: {"1"}}.Encode()
+			_, err := parseSearchRequest(newSearchHandlerRequest(t, target), searchEndpointLabelNames, 0)
+			require.EqualError(t, err, fmt.Sprintf("cursor and other search parameters are mutually exclusive: %q", name))
+		})
+	}
+}
+
+func TestEncodeSearchCursor_InvalidUTF8(t *testing.T) {
+	for name, c := range map[string]searchCursor{
+		"match[]":     {Match: []string{"up", "{job=\"\xff\"}"}},
+		"search[]":    {Search: []string{"a", "\xff"}},
+		"search_expr": {SearchExpr: "\xff"},
+		"label":       {Label: "\xff"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := encodeSearchCursor(c, "a")
+			require.ErrorIs(t, err, errSearchCursorNotUTF8)
+		})
+	}
+}
+
+// TestSearchMetricNamesHandler_CursorNotAppliedWithIncludeMetadata checks
+// that the error of a backend that ignores the cursor reaches the client
+// through the metadata enrichment wrapper.
+func TestSearchMetricNamesHandler_CursorNotAppliedWithIncludeMetadata(t *testing.T) {
+	mq := &searchMockQuerier{
+		valuesFn: func(_ string, _ *streaminglabelvalues.Params, _ *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
+			return storage.ErrSearchResultSet(errSearchCursorNotApplied)
+		},
+		metadata: map[string]metadata.Metadata{},
+	}
+	h := SearchMetricNamesHandler(newSearchMockQueryable(mq), enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger())
+
+	first, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/metric_names?search[]=a&include_metadata=true"), searchEndpointMetricNames, 0)
+	require.NoError(t, err)
+	cursor, err := encodeSearchCursor(*first.cursor, "a1")
+	require.NoError(t, err)
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metric_names?cursor="+cursor))
+
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	var body searchErrorEnvelope
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	assert.Equal(t, errSearchCursorNotApplied.Error(), body.Error)
+	assert.Equal(t, "a1", mq.lastParams.ResumeAfter)
+}
+
 func TestSearchMetadataHandler_BadRequest(t *testing.T) {
 	for name, tc := range map[string]struct {
 		query   string
@@ -2701,7 +3547,7 @@ func TestSearchMetadataHandler_OtherParametersAreUnknown(t *testing.T) {
 }
 
 func TestParseSearchRequest_MetadataParameterNamesUnknownOutsideMetadata(t *testing.T) {
-	req, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a&search=b&algorithm=jarowinkler"), false, 0)
+	req, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a&search=b&algorithm=jarowinkler"), searchEndpointLabelNames, 0)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"a"}, req.params.Terms)
 	assert.Equal(t, streaminglabelvalues.FuzzAlgSubsequence, req.params.FuzzAlg)
@@ -2709,6 +3555,6 @@ func TestParseSearchRequest_MetadataParameterNamesUnknownOutsideMetadata(t *test
 }
 
 func TestParseSearchRequest_NewlineAllowedOutsideMetadata(t *testing.T) {
-	_, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a%0Ab"), false, 0)
+	_, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a%0Ab"), searchEndpointLabelNames, 0)
 	require.NoError(t, err)
 }

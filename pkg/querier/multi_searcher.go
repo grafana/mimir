@@ -211,8 +211,8 @@ var errSearchMetadataMissing = errors.New("the metadata fetch found no record fo
 // The fetch also includes the metric family name of each suffixed result (x for
 // x_bucket), because metadata is stored by family name.
 //
-// limit does not cap the output. The handler asks the inner set for limit+1
-// results, and uses the extra result only to set has_more. The handler never
+// limit does not cap the output. The handler asks the inner set for more than
+// limit results, and uses the extra result only to set has_more. The handler never
 // writes the extra result, so this set does not fetch metadata for it. When
 // the extra result is alone in its batch, this saves a metadata request to
 // all ingesters.

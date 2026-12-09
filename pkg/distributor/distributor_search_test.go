@@ -3,6 +3,7 @@
 package distributor
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/grafana/mimir/pkg/ingester/client"
+	mimirstorage "github.com/grafana/mimir/pkg/storage"
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 )
@@ -124,7 +126,7 @@ func TestIngesterSearchResultSet_AtIsIdempotent(t *testing.T) {
 			{Value: "b", Score: 0.9},
 		}},
 	}}
-	rs := newIngesterSearchResultSet(stream, nil, nil)
+	rs := newIngesterSearchResultSet(stream, false, "", log.NewNopLogger(), nil, nil)
 	require.True(t, rs.Next())
 	first := rs.At()
 	second := rs.At()
@@ -465,6 +467,20 @@ func TestParamsToProto(t *testing.T) {
 			name: "expression without terms",
 			in:   mustExpressionParams(t, "foo AND NOT bar", false, streaminglabelvalues.FuzzAlgSubstringLeft, 0),
 			want: &client.SearchFilter{Expression: "foo AND NOT bar", CaseInsensitive: true, FuzzAlg: client.FUZZ_ALG_SUBSTRING_LEFT},
+		},
+		{
+			// A cursor search without terms must still send its cursor, or
+			// the ingester returns the first page again. Only label_values
+			// accepts a search without search[] or search_expr, so this is
+			// every page after the first of a label_values listing.
+			name: "cursor without terms",
+			in:   &streaminglabelvalues.Params{CaseSensitive: true, ResumeAfter: "b"},
+			want: &client.SearchFilter{FuzzAlg: client.FUZZ_ALG_SUBSEQUENCE, ResumeAfter: "b"},
+		},
+		{
+			name: "cursor with terms",
+			in:   &streaminglabelvalues.Params{Terms: []string{"foo"}, CaseSensitive: true, ResumeAfter: "foo_b", ScoreAfter: 0.5},
+			want: &client.SearchFilter{Terms: []string{"foo"}, FuzzAlg: client.FUZZ_ALG_SUBSEQUENCE, ResumeAfter: "foo_b", ScoreAfter: 0.5},
 		},
 	}
 	for _, tc := range cases {
@@ -1199,5 +1215,159 @@ func orderingShortName(o storage.Ordering) string {
 		return "score_desc"
 	default:
 		return "unknown"
+	}
+}
+
+func TestIngesterSearchResultSet_CursorApplied(t *testing.T) {
+	results := []client.SearchResultBatch_Result{{Value: "c", Score: 1.0}}
+	cases := map[string]struct {
+		cursorSent bool
+		batches    []*client.SearchResultBatch
+		want       []string
+		wantErr    error
+	}{
+		"cursor applied": {
+			cursorSent: true,
+			batches:    []*client.SearchResultBatch{{Results: results, CursorApplied: true}},
+			want:       []string{"c"},
+		},
+		"cursor not applied": {
+			cursorSent: true,
+			batches:    []*client.SearchResultBatch{{Results: results}},
+			wantErr:    errSearchCursorNotApplied,
+		},
+		"cursor not applied after a warning-only batch": {
+			cursorSent: true,
+			batches:    []*client.SearchResultBatch{{Warnings: []string{"w"}}, {Results: results}},
+			wantErr:    errSearchCursorNotApplied,
+		},
+		// An empty first page means that every later page is empty too.
+		"cursor not applied to an empty response": {
+			cursorSent: true,
+			batches:    []*client.SearchResultBatch{{Warnings: []string{"w"}}},
+		},
+		"no cursor": {
+			batches: []*client.SearchResultBatch{{Results: results}},
+			want:    []string{"c"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			rs := newIngesterSearchResultSet(&mockSearchStream{batches: tc.batches}, tc.cursorSent, "ingester-1", log.NewNopLogger(), nil, nil)
+			var got []string
+			for rs.Next() {
+				got = append(got, rs.At().Value)
+			}
+			if tc.wantErr != nil {
+				require.ErrorIs(t, rs.Err(), tc.wantErr)
+			} else {
+				require.NoError(t, rs.Err())
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestIngesterSearchResultSet_CursorNotAppliedCancelsStream(t *testing.T) {
+	streamCtx, streamCancel := context.WithCancelCause(t.Context())
+	dscCtx, dscCancel := context.WithCancelCause(t.Context())
+	stream := &mockSearchStream{batches: []*client.SearchResultBatch{
+		{Results: []client.SearchResultBatch_Result{{Value: "c", Score: 1.0}}},
+	}}
+	var logs bytes.Buffer
+	rs := newIngesterSearchResultSet(stream, true, "ingester-1", log.NewLogfmtLogger(&logs), streamCancel, dscCancel)
+
+	require.False(t, rs.Next())
+	// The HTTP client receives the error, so only the log names the instance.
+	require.EqualError(t, rs.Err(), errSearchCursorNotApplied.Error())
+	require.Equal(t, `level=warn msg="ingester ignored the search cursor" instance=ingester-1`+"\n", logs.String())
+	require.ErrorIs(t, context.Cause(streamCtx), errSearchCursorNotApplied)
+	require.NoError(t, dscCtx.Err())
+
+	require.NoError(t, rs.Close())
+	require.Error(t, dscCtx.Err())
+}
+
+// TestIngesterSearchResultSet_CursorNotAppliedWhilePrefetchCloses runs the cursor check on the prefetch goroutine
+// while Close runs on the test goroutine, as the k-way merge does. Run it with -race.
+func TestIngesterSearchResultSet_CursorNotAppliedWhilePrefetchCloses(t *testing.T) {
+	_, streamCancel := context.WithCancelCause(t.Context())
+	dscCtx, dscCancel := context.WithCancelCause(t.Context())
+	stream := &mockSearchStream{batches: []*client.SearchResultBatch{
+		{Results: []client.SearchResultBatch_Result{{Value: "c", Score: 1.0}}},
+	}}
+	rs := mimirstorage.NewConcurrentSearchResultSet(t.Context(), newIngesterSearchResultSet(stream, true, "ingester-1", log.NewNopLogger(), streamCancel, dscCancel), 1)
+
+	require.NoError(t, rs.Close())
+	require.False(t, rs.Next())
+	require.ErrorIs(t, rs.Err(), errSearchCursorNotApplied)
+	require.Error(t, dscCtx.Err())
+}
+
+// TestDistributor_SearchCursor checks that the distributor sends the cursor of
+// a search without terms, and fails the search when an ingester does not apply
+// it.
+func TestDistributor_SearchCursor(t *testing.T) {
+	params, err := streaminglabelvalues.NewParams(nil, true, streaminglabelvalues.FuzzAlgSubsequence, 0)
+	require.NoError(t, err)
+	params, err = params.WithCursor("b", 0)
+	require.NoError(t, err)
+
+	for _, labelNames := range []bool{true, false} {
+		for _, applied := range []bool{true, false} {
+			t.Run(fmt.Sprintf("labelNames=%t/applied=%t", labelNames, applied), func(t *testing.T) {
+				var (
+					mtx     sync.Mutex
+					filters []*client.SearchFilter
+				)
+				record := func(filter *client.SearchFilter) []*client.SearchResultBatch {
+					mtx.Lock()
+					filters = append(filters, filter)
+					mtx.Unlock()
+					return []*client.SearchResultBatch{{
+						Results:       []client.SearchResultBatch_Result{{Value: "c", Score: 1.0}},
+						CursorApplied: applied,
+					}}
+				}
+				ds, _, _, _ := prepare(t, prepConfig{
+					numDistributors:   1,
+					numIngesters:      2,
+					happyIngesters:    2,
+					replicationFactor: 1,
+					searchLabelNamesHook: func(_ int, req *client.SearchLabelNamesRequest) []*client.SearchResultBatch {
+						return record(req.Filter)
+					},
+					searchLabelValuesHook: func(_ int, req *client.SearchLabelValuesRequest) []*client.SearchResultBatch {
+						return record(req.Filter)
+					},
+				})
+				ctx := user.InjectOrgID(t.Context(), "user-1")
+				var rs storage.SearchResultSet
+				if labelNames {
+					rs = ds[0].SearchLabelNames(ctx, model.Earliest, model.Latest, params, &storage.SearchHints{Limit: 10}, nil)
+				} else {
+					rs = ds[0].SearchLabelValues(ctx, model.Earliest, model.Latest, "job", params, &storage.SearchHints{Limit: 10}, nil)
+				}
+				defer rs.Close()
+				var got []string
+				for rs.Next() {
+					got = append(got, rs.At().Value)
+				}
+				if applied {
+					require.NoError(t, rs.Err())
+					assert.Equal(t, []string{"c"}, got)
+				} else {
+					require.ErrorIs(t, rs.Err(), errSearchCursorNotApplied)
+				}
+				mtx.Lock()
+				defer mtx.Unlock()
+				require.Len(t, filters, 2)
+				for _, filter := range filters {
+					require.NotNil(t, filter)
+					assert.Equal(t, "b", filter.ResumeAfter)
+					assert.Empty(t, filter.Terms)
+				}
+			})
+		}
 	}
 }
