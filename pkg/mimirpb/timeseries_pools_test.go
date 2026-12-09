@@ -5,6 +5,7 @@
 package mimirpb
 
 import (
+	"runtime"
 	"testing"
 	"unsafe"
 
@@ -46,11 +47,11 @@ func TestTimeseriesFromPool(t *testing.T) {
 	for _, tc := range dirtyPoolTests {
 		t.Run("panics if pool returns dirty TimeSeries with "+tc.name, func(t *testing.T) {
 			t.Cleanup(func() {
-				// Drain the pool to ensure isolation. sync.Pool.Get() never returns nil
-				// (it calls New if empty), so we just drain a fixed count.
-				for range 1000 {
-					timeSeriesPool.Get()
-				}
+				// Drain the pool to ensure isolation. Draining with Get() isn't enough because it can't
+				// reach objects cached in other Ps' private slots. Two GCs empty all sync.Pools: the first
+				// moves pooled objects to the victim cache and the second drops them.
+				runtime.GC()
+				runtime.GC()
 			})
 			// Flood the pool with dirty objects because sync.Pool doesn't guarantee returning
 			// the same object that was just put in.

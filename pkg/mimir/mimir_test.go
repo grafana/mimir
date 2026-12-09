@@ -249,7 +249,7 @@ func TestMimir(t *testing.T) {
 }
 
 func TestMimirServerShutdownWithActivityTrackerEnabled(t *testing.T) {
-	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+	setEmptyFlagCommandLine(t)
 
 	cfg := Config{}
 
@@ -261,6 +261,7 @@ func TestMimirServerShutdownWithActivityTrackerEnabled(t *testing.T) {
 
 	cfg.Target = []string{Querier}
 	cfg.Server = getServerConfig(t, dslog.LogfmtFormat, "debug")
+	cfg.MemberlistKV.TCPTransport.BindPort = 0
 
 	cfg.Server.Log = util_log.InitLogger(cfg.Server.LogFormat, cfg.Server.LogLevel, false, util_log.RateLimitedLoggerCfg{})
 
@@ -281,17 +282,29 @@ func TestMimirServerShutdownWithActivityTrackerEnabled(t *testing.T) {
 		return r.StatusCode == 200
 	})
 
+	// Mimir starts its signal handler in a goroutine, which being ready doesn't wait for, so the first
+	// SIGINT can arrive before the handler listens. This channel keeps it from killing the test binary.
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT)
+	t.Cleanup(func() { signal.Stop(sigs) })
+
 	proc, err := os.FindProcess(os.Getpid())
 	require.NoError(t, err)
 
 	// Mimir reacts on SIGINT and does shutdown.
-	require.NoError(t, proc.Signal(syscall.SIGINT))
+	// Send SIGINT again until Mimir stops, in case Mimir missed it.
+	deadline := time.After(10 * time.Second)
+	for {
+		require.NoError(t, proc.Signal(syscall.SIGINT))
 
-	select {
-	case <-time.After(5 * time.Second):
-		require.Fail(t, "Mimir didn't stop in time")
-	case err := <-errCh:
-		require.NoError(t, err)
+		select {
+		case <-deadline:
+			require.Fail(t, "Mimir didn't stop in time")
+		case err := <-errCh:
+			require.NoError(t, err)
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 }
 
@@ -299,7 +312,7 @@ func TestMimirServerShutdownWithActivityTrackerEnabled(t *testing.T) {
 // before all modules finished starting is not reported as a failure. Cancelling the start
 // context leaves those modules in Failed state, which must not be mistaken for a crash.
 func TestMimirServerShutdownWhileModuleIsStarting(t *testing.T) {
-	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+	setEmptyFlagCommandLine(t)
 
 	cfg := Config{}
 
@@ -308,6 +321,7 @@ func TestMimirServerShutdownWhileModuleIsStarting(t *testing.T) {
 
 	cfg.Target = []string{Querier}
 	cfg.Server = getServerConfig(t, dslog.LogfmtFormat, "debug")
+	cfg.MemberlistKV.TCPTransport.BindPort = 0
 
 	cfg.Server.Log = util_log.InitLogger(cfg.Server.LogFormat, cfg.Server.LogLevel, false, util_log.RateLimitedLoggerCfg{})
 
@@ -1335,7 +1349,7 @@ func TestGrpcAuthMiddleware(t *testing.T) {
 }
 
 func TestFlagDefaults(t *testing.T) {
-	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+	setEmptyFlagCommandLine(t)
 	c := Config{}
 
 	f := flag.NewFlagSet("test", flag.PanicOnError)
@@ -1407,6 +1421,8 @@ overrides:
 	flagext.DefaultValues(&cfg)
 
 	cfg.Target = []string{Overrides}
+	cfg.Server.HTTPListenPort = 0
+	cfg.Server.GRPCListenPort = 0
 
 	cfg.RuntimeConfig.LoadPath = []string{loadPath}
 	cfg.RuntimeConfig.ReloadPeriod = 100 * time.Millisecond
@@ -1443,58 +1459,49 @@ overrides:
 	duration = c.Overrides.QueryIngestersWithin(userID)
 	require.Equal(t, 15*time.Hour, duration)
 
+	lastReloadSuccessful := func() interface{} {
+		metrics, err := dskit_metrics.NewMetricFamilyMapFromGatherer(registry)
+		require.NoError(t, err)
+		metric := metrics["cortex_runtime_config_last_reload_successful"].Metric[0]
+		require.NotNil(t, metric.Gauge.Value)
+		return metric.Gauge.GetValue()
+	}
+	// Replace the file in one step: the reloader could otherwise load it truncated, which is valid and empty.
+	writeRuntimeConfig := func(content string) {
+		tmpPath := loadPath + ".tmp"
+		require.NoError(t, os.WriteFile(tmpPath, []byte(content), 0600))
+		require.NoError(t, os.Rename(tmpPath, loadPath))
+	}
+
 	// check load is successful via metric
-	metrics, err := dskit_metrics.NewMetricFamilyMapFromGatherer(registry)
-	require.NoError(t, err)
-	metric := metrics["cortex_runtime_config_last_reload_successful"].Metric[0]
-	require.NotNil(t, metric.Gauge.Value)
-	require.Equal(t, 1., metric.Gauge.GetValue())
+	require.Equal(t, 1., lastReloadSuccessful())
 
 	// write invalid config with query_ingesters_with < query_store_after
-	configYAML2 := `
+	writeRuntimeConfig(`
 overrides:
   '12345':
     query_ingesters_within: 2h
-`
-	err = os.WriteFile(loadPath, []byte(configYAML2), 0600)
-	require.NoError(t, err)
+`)
 
-	// wait sufficient time for new runtime config to be loaded
-	time.Sleep(cfg.RuntimeConfig.ReloadPeriod * 2)
+	// wait until the reloader has tried to load it, and check the load was unsuccessful via metric
+	test.Poll(t, 10*time.Second, 0., lastReloadSuccessful)
 
 	// invalid config is ignored, still using initialValidConfig
 	duration = c.Overrides.QueryIngestersWithin(userID)
 	require.Equal(t, 15*time.Hour, duration)
 
-	// check load was unsuccessful via metric
-	metrics, err = dskit_metrics.NewMetricFamilyMapFromGatherer(registry)
-	require.NoError(t, err)
-	metric = metrics["cortex_runtime_config_last_reload_successful"].Metric[0]
-	require.NotNil(t, metric.Gauge.Value)
-	require.Equal(t, 0., metric.Gauge.GetValue())
-
 	// write a new valid config
-	anotherValidConfig := `
+	writeRuntimeConfig(`
 overrides:
   '12345':
     query_ingesters_within: 20h
-`
-	err = os.WriteFile(loadPath, []byte(anotherValidConfig), 0600)
-	require.NoError(t, err)
+`)
 
-	// wait sufficient time for new runtime config to be loaded
-	time.Sleep(cfg.RuntimeConfig.ReloadPeriod * 2)
-
-	// check config has been updated to anotherValidConfig
-	duration = c.Overrides.QueryIngestersWithin(userID)
-	require.Equal(t, 20*time.Hour, duration)
-
-	// check load is successful via metric
-	metrics, err = dskit_metrics.NewMetricFamilyMapFromGatherer(registry)
-	require.NoError(t, err)
-	metric = metrics["cortex_runtime_config_last_reload_successful"].Metric[0]
-	require.NotNil(t, metric.Gauge.Value)
-	require.Equal(t, 1., metric.Gauge.GetValue())
+	// check config has been updated to anotherValidConfig, and load is successful via metric
+	test.Poll(t, 10*time.Second, 20*time.Hour, func() interface{} {
+		return c.Overrides.QueryIngestersWithin(userID)
+	})
+	require.Equal(t, 1., lastReloadSuccessful())
 }
 
 // Generates server config, with gRPC listening on random port.
@@ -1515,6 +1522,14 @@ func getServerConfig(t *testing.T, logFormat, logLevel string) server.Config {
 	}
 	require.NoError(t, cfg.LogLevel.Set(logLevel))
 	return cfg
+}
+
+// setEmptyFlagCommandLine replaces flag.CommandLine for the duration of the test.
+// The original must be restored because the testing package reads its flags again on every -count iteration.
+func setEmptyFlagCommandLine(t *testing.T) {
+	orig := flag.CommandLine
+	t.Cleanup(func() { flag.CommandLine = orig })
+	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
 }
 
 func getHostnameAndRandomPort(t *testing.T) (string, int) {

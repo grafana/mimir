@@ -481,7 +481,7 @@ func TestSchedulerEnqueueWithFrontendDisconnect(t *testing.T) {
 	})
 
 	// Disconnect frontend.
-	require.NoError(t, util.CloseAndExhaust[*schedulerpb.SchedulerToFrontend](frontendLoop))
+	closeAndExhaust[*schedulerpb.SchedulerToFrontend](t, frontendLoop)
 
 	// Wait until the frontend has disconnected.
 	test.Poll(t, time.Second, float64(0), func() interface{} {
@@ -516,7 +516,7 @@ func TestCancelRequestInProgress_QuerierFinishesBeforeObservingCancellation(t *t
 
 	// At this point, scheduler assumes that querier is processing the request (until it receives empty QuerierToScheduler message back).
 	// Simulate frontend disconnect.
-	require.NoError(t, util.CloseAndExhaust[*schedulerpb.SchedulerToFrontend](frontendLoop))
+	closeAndExhaust[*schedulerpb.SchedulerToFrontend](t, frontendLoop)
 
 	// Add a little sleep to make sure that scheduler notices frontend disconnect.
 	time.Sleep(500 * time.Millisecond)
@@ -555,7 +555,7 @@ func TestCancelRequestInProgress_QuerierObservesCancellation(t *testing.T) {
 
 	// At this point, scheduler assumes that querier is processing the request (until it receives empty QuerierToScheduler message back).
 	// Simulate frontend disconnect.
-	require.NoError(t, util.CloseAndExhaust[*schedulerpb.SchedulerToFrontend](frontendLoop))
+	closeAndExhaust[*schedulerpb.SchedulerToFrontend](t, frontendLoop)
 
 	// Add a little sleep to make sure that scheduler notices frontend disconnect.
 	time.Sleep(500 * time.Millisecond)
@@ -613,13 +613,18 @@ func TestSchedulerShutdown_FrontendLoop(t *testing.T) {
 	// Stop the scheduler. This will disable receiving new requests from frontends.
 	require.NoError(t, services.StopAndAwaitTerminated(context.Background(), scheduler))
 
-	// We can still send request to scheduler, but we get shutdown error back.
-	require.NoError(t, frontendLoop.Send(&schedulerpb.FrontendToScheduler{
+	// We can still send request to scheduler, but we get shutdown error back. If the frontend loop saw the
+	// scheduler stopped before it waited for a request, it has already sent SHUTTING_DOWN and ended the
+	// stream, so the send gets io.EOF.
+	err := frontendLoop.Send(&schedulerpb.FrontendToScheduler{
 		Type:    schedulerpb.ENQUEUE,
 		QueryID: 1,
 		UserID:  "test",
 		Payload: &schedulerpb.FrontendToScheduler_HttpRequest{HttpRequest: &httpgrpc.HTTPRequest{Method: "GET", Url: "/hello"}},
-	}))
+	})
+	if !errors.Is(err, io.EOF) {
+		require.NoError(t, err)
+	}
 
 	msg, err := frontendLoop.Recv()
 	require.NoError(t, err)
@@ -802,7 +807,7 @@ func TestSchedulerForwardsErrorToFrontend_HTTPPayload(t *testing.T) {
 	require.NoError(t, err)
 
 	// Querier now disconnects, without sending empty message back.
-	require.NoError(t, util.CloseAndExhaust[*schedulerpb.SchedulerToQuerier](querierLoop))
+	closeAndExhaust[*schedulerpb.SchedulerToQuerier](t, querierLoop)
 
 	// Verify that frontend was notified about request.
 	test.Poll(t, 2*time.Second, true, func() interface{} {
@@ -846,7 +851,7 @@ func TestSchedulerForwardsErrorToFrontend_ProtobufPayload(t *testing.T) {
 	require.NoError(t, err)
 
 	// Querier now disconnects, without sending empty message back.
-	require.NoError(t, util.CloseAndExhaust[*schedulerpb.SchedulerToQuerier](querierLoop))
+	closeAndExhaust[*schedulerpb.SchedulerToQuerier](t, querierLoop)
 
 	// Verify that frontend was notified about request.
 	test.Poll(t, 2*time.Second, true, func() interface{} {
@@ -899,7 +904,7 @@ func TestSchedulerForwardsErrorToFrontend_FrontendUnreachable(t *testing.T) {
 
 	// Querier now disconnects, without sending empty message back.
 	// The error forward to the query-frontend fails.
-	require.NoError(t, util.CloseAndExhaust[*schedulerpb.SchedulerToQuerier](querierLoop))
+	closeAndExhaust[*schedulerpb.SchedulerToQuerier](t, querierLoop)
 
 	verifyErrorForwardMetrics(t, reg, "unavailable")
 	verifyQueryComponentUtilizationLeft(t, scheduler)
@@ -929,7 +934,7 @@ func TestSchedulerForwardsErrorToFrontend_FrontendNoLongerWaits(t *testing.T) {
 
 	// Querier now disconnects, without sending empty message back.
 	// The query-frontend rejects the error, because it no longer waits for the query.
-	require.NoError(t, util.CloseAndExhaust[*schedulerpb.SchedulerToQuerier](querierLoop))
+	closeAndExhaust[*schedulerpb.SchedulerToQuerier](t, querierLoop)
 
 	verifyErrorForwardMetrics(t, reg, "frontend_not_waiting")
 	verifyQueryComponentUtilizationLeft(t, scheduler)
@@ -1333,7 +1338,7 @@ func TestSchedulerQuerierMetrics(t *testing.T) {
 	}, time.Second, 10*time.Millisecond, "expected cortex_query_scheduler_queue_max_wait_seconds metric to be zero once the only inflight request has been dispatched to a querier")
 
 	cancel()
-	require.NoError(t, util.CloseAndExhaust[*schedulerpb.SchedulerToQuerier](querierLoop))
+	closeAndExhaust[*schedulerpb.SchedulerToQuerier](t, querierLoop)
 
 	require.Eventually(t, func() bool {
 		err := testutil.GatherAndCompare(reg, strings.NewReader(`
@@ -1429,6 +1434,18 @@ func verifyCancelledRequests(t *testing.T, reg prometheus.Gatherer, stage, reaso
 	})
 }
 
+// closeAndExhaust waits until the scheduler has finished the stream, which can take longer than util.CloseAndExhaust waits.
+func closeAndExhaust[T any](t *testing.T, stream interface {
+	util.Stream[T]
+	Context() context.Context
+}) {
+	t.Helper()
+	if err := util.CloseAndExhaust[T](stream); !errors.Is(err, util.ErrCloseAndExhaustTimedOut) {
+		require.NoError(t, err)
+	}
+	<-stream.Context().Done()
+}
+
 // verifyErrorForwardMetrics expects exactly one querier request failure, forwarded with the given outcome.
 func verifyErrorForwardMetrics(t *testing.T, reg prometheus.Gatherer, outcome string) {
 	expected := map[string]int{"frontend_disconnected": 0, "frontend_not_waiting": 0, "other": 0, "success": 0, "unavailable": 0}
@@ -1455,8 +1472,14 @@ func verifyQueryComponentUtilizationLeft(t *testing.T, scheduler *Scheduler) {
 	test.Poll(t, 2*time.Second, services.Terminated, func() interface{} {
 		return scheduler.State()
 	})
-	require.Zero(t, scheduler.queue.queryComponentUtilization.GetForComponent(Ingester))
-	require.Zero(t, scheduler.queue.queryComponentUtilization.GetForComponent(StoreGateway))
+	// The QuerierLoop handler decrements the utilization after it removes the request from the pending
+	// requests, and the scheduler does not wait for the handler to return when it stops.
+	test.Poll(t, 2*time.Second, 0, func() interface{} {
+		return scheduler.queue.queryComponentUtilization.GetForComponent(Ingester)
+	})
+	test.Poll(t, 2*time.Second, 0, func() interface{} {
+		return scheduler.queue.queryComponentUtilization.GetForComponent(StoreGateway)
+	})
 }
 
 type limits struct {
@@ -1779,7 +1802,7 @@ func TestSchedulerQueueReservation_FrontendDisconnect(t *testing.T) {
 		`cortex_query_scheduler_reservation_idle_slots{user="test"} 3`,
 	)
 
-	require.NoError(t, util.CloseAndExhaust[*schedulerpb.SchedulerToFrontend](leaving))
+	closeAndExhaust[*schedulerpb.SchedulerToFrontend](t, leaving)
 
 	require.Eventually(t, func() bool {
 		return testutil.ToFloat64(scheduler.reservationsClosed.WithLabelValues("test", string(queue.ReservationOwnerDisconnected))) == 2 &&
@@ -1799,7 +1822,7 @@ func TestSchedulerQueueReservation_NewStreamAfterTheLastStreamEndsSeesTheRelease
 	first := initFrontendLoop(t, frontendClient, "frontend-1")
 	require.Equal(t, schedulerpb.OK, sendFrontendMessage(t, first, reserveMessage("reservation-1", "test", testMaxOutstandingPerTenant)).Status)
 
-	require.NoError(t, util.CloseAndExhaust[*schedulerpb.SchedulerToFrontend](first))
+	closeAndExhaust[*schedulerpb.SchedulerToFrontend](t, first)
 	// The scheduler deletes the frontend and releases its slots under one lock, and the metric
 	// reads the frontends under that lock.
 	test.Poll(t, 5*time.Second, float64(0), func() interface{} {
@@ -1819,7 +1842,7 @@ func TestSchedulerQueueReservation_StreamCloseKeepsTheReservationWhileTheFronten
 	require.Equal(t, schedulerpb.OK, sendFrontendMessage(t, opener, reservedEnqueue("reservation-1", "test", 10)).Status)
 	inserted := pendingRequestForTest(t, scheduler, 10)
 
-	require.NoError(t, util.CloseAndExhaust[*schedulerpb.SchedulerToFrontend](opener))
+	closeAndExhaust[*schedulerpb.SchedulerToFrontend](t, opener)
 	test.Poll(t, 5*time.Second, float64(1), func() interface{} {
 		return testutil.ToFloat64(scheduler.connectedFrontendClients)
 	})
@@ -2034,7 +2057,7 @@ func requireTimedOutAfterReap(t *testing.T, scheduler *Scheduler, reg prometheus
 func TestSchedulerQueueReservation_QuerierFailureFinishesTheSubRequest(t *testing.T) {
 	testCases := map[string]func(t *testing.T, fl schedulerpb.SchedulerForFrontend_FrontendLoopClient, querierLoop schedulerpb.SchedulerForQuerier_QuerierLoopClient){
 		"querier closes its stream with no result": func(t *testing.T, _ schedulerpb.SchedulerForFrontend_FrontendLoopClient, querierLoop schedulerpb.SchedulerForQuerier_QuerierLoopClient) {
-			require.NoError(t, util.CloseAndExhaust[*schedulerpb.SchedulerToQuerier](querierLoop))
+			closeAndExhaust[*schedulerpb.SchedulerToQuerier](t, querierLoop)
 		},
 		"frontend cancels the dispatched sub-request": func(t *testing.T, fl schedulerpb.SchedulerForFrontend_FrontendLoopClient, _ schedulerpb.SchedulerForQuerier_QuerierLoopClient) {
 			frontendToScheduler(t, fl, &schedulerpb.FrontendToScheduler{Type: schedulerpb.CANCEL, QueryID: 1})

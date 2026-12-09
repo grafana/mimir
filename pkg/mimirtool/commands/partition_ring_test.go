@@ -318,7 +318,7 @@ func TestRemovePartitionCommand(t *testing.T) {
 		// Pre-create partition 0 with no owners.
 		err := seedClient.CAS(ctx, ingester.PartitionRingKey, func(in interface{}) (out interface{}, retry bool, err error) {
 			ringDesc := ring.GetOrCreatePartitionRingDesc(in)
-			ringDesc.AddPartition(0, ring.PartitionInactive, time.Now())
+			ringDesc.AddPartition(0, ring.PartitionInactive, timestampBeforeRemoval())
 			return ringDesc, true, nil
 		})
 		require.NoError(t, err)
@@ -423,7 +423,7 @@ func TestRemovePartitionCommand(t *testing.T) {
 		// Pre-create partitions 0, 1, 2 with no owners.
 		err := seedClient.CAS(ctx, ingester.PartitionRingKey, func(in interface{}) (out interface{}, retry bool, err error) {
 			ringDesc := ring.GetOrCreatePartitionRingDesc(in)
-			now := time.Now()
+			now := timestampBeforeRemoval()
 			ringDesc.AddPartition(0, ring.PartitionInactive, now)
 			ringDesc.AddPartition(1, ring.PartitionInactive, now)
 			ringDesc.AddPartition(2, ring.PartitionInactive, now)
@@ -519,7 +519,7 @@ func TestRemovePartitionCommand(t *testing.T) {
 		// Pre-create partition 0 in the ring identified by the custom ring key.
 		err := seedClient.CAS(ctx, customRingKey, func(in interface{}) (out interface{}, retry bool, err error) {
 			ringDesc := ring.GetOrCreatePartitionRingDesc(in)
-			ringDesc.AddPartition(0, ring.PartitionInactive, time.Now())
+			ringDesc.AddPartition(0, ring.PartitionInactive, timestampBeforeRemoval())
 			return ringDesc, true, nil
 		})
 		require.NoError(t, err)
@@ -780,7 +780,7 @@ func TestRemoveOwnerCommand(t *testing.T) {
 		// Pre-create a partition with an owner.
 		err := seedClient.CAS(ctx, ingester.PartitionRingKey, func(in interface{}) (out interface{}, retry bool, err error) {
 			ringDesc := ring.GetOrCreatePartitionRingDesc(in)
-			now := time.Now()
+			now := timestampBeforeRemoval()
 			ringDesc.AddPartition(0, ring.PartitionActive, now)
 			ringDesc.AddOrUpdateOwner("ingester-zone-c-0", ring.OwnerActive, 0, now)
 			return ringDesc, true, nil
@@ -851,7 +851,7 @@ func TestRemoveOwnerCommand(t *testing.T) {
 		// Pre-create a partition with multiple owners.
 		err := seedClient.CAS(ctx, ingester.PartitionRingKey, func(in interface{}) (out interface{}, retry bool, err error) {
 			ringDesc := ring.GetOrCreatePartitionRingDesc(in)
-			now := time.Now()
+			now := timestampBeforeRemoval()
 			ringDesc.AddPartition(0, ring.PartitionActive, now)
 			ringDesc.AddOrUpdateOwner("ingester-zone-a-0", ring.OwnerActive, 0, now)
 			ringDesc.AddOrUpdateOwner("ingester-zone-b-0", ring.OwnerActive, 0, now)
@@ -946,7 +946,7 @@ func TestRemoveOwnerCommand(t *testing.T) {
 		// Pre-create partition 0 with an owner in the ring identified by the custom ring key.
 		err := seedClient.CAS(ctx, customRingKey, func(in interface{}) (out interface{}, retry bool, err error) {
 			ringDesc := ring.GetOrCreatePartitionRingDesc(in)
-			now := time.Now()
+			now := timestampBeforeRemoval()
 			ringDesc.AddPartition(0, ring.PartitionActive, now)
 			ringDesc.AddOrUpdateOwner("ingester-zone-c-0", ring.OwnerActive, 0, now)
 			return ringDesc, true, nil
@@ -1054,7 +1054,7 @@ func TestRemoveAllOwnersAndPartitionsCommand(t *testing.T) {
 
 		err := seedClient.CAS(ctx, ingester.PartitionRingKey, func(in interface{}) (out interface{}, retry bool, err error) {
 			ringDesc := ring.GetOrCreatePartitionRingDesc(in)
-			now := time.Now()
+			now := timestampBeforeRemoval()
 			ringDesc.AddPartition(0, ring.PartitionActive, now)
 			ringDesc.AddPartition(1, ring.PartitionInactive, now)
 			ringDesc.AddOrUpdateOwner("ingester-0", ring.OwnerActive, 0, now)
@@ -1123,7 +1123,7 @@ func TestRemoveAllOwnersAndPartitionsCommand(t *testing.T) {
 
 		err := seedClient.CAS(ctx, customRingKey, func(in interface{}) (out interface{}, retry bool, err error) {
 			ringDesc := ring.GetOrCreatePartitionRingDesc(in)
-			now := time.Now()
+			now := timestampBeforeRemoval()
 			ringDesc.AddPartition(0, ring.PartitionInactive, now)
 			ringDesc.AddOrUpdateOwner("ingester-0", ring.OwnerActive, 0, now)
 			return ringDesc, true, nil
@@ -1200,6 +1200,13 @@ func countLivePartitionsAndOwners(ringDesc *ring.PartitionRingDesc) (partitions,
 		}
 	}
 	return partitions, owners
+}
+
+// timestampBeforeRemoval returns the timestamp for ring entries that the command under test removes.
+// The ring merge keeps the change with the later second-resolution wall-clock timestamp, so peers
+// discard a removal stamped before the entry was created, e.g. if the clock steps back in between.
+func timestampBeforeRemoval() time.Time {
+	return time.Now().Add(-time.Hour)
 }
 
 // startMemberlistKV starts a memberlist KV node for testing and returns both the KV and a client.

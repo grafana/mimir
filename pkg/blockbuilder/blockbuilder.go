@@ -429,6 +429,10 @@ func (b *BlockBuilder) newFetchers(ctx context.Context, logger log.Logger, r *cl
 		boff.Wait()
 	}
 
+	if lastError == nil {
+		// The context was done before the first attempt.
+		lastError = boff.ErrCause()
+	}
 	return nil, lastError
 }
 

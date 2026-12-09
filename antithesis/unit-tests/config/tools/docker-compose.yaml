@@ -1,0 +1,8 @@
+# The tools shard of the unit-test workload: one container, whose driver runs the shard's test
+# binaries. scripts/image.sh builds its image.
+services:
+  driver:
+    container_name: driver
+    hostname: driver
+    platform: linux/amd64
+    image: mimir-unit-tests:tools

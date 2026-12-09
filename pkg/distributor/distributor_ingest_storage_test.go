@@ -27,9 +27,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
-	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 	"go.uber.org/atomic"
 	"google.golang.org/grpc/codes"
@@ -220,7 +218,7 @@ func TestDistributor_Push_ShouldSupportIngestStorage(t *testing.T) {
 			}
 
 			// Ensure series has been sharded as expected.
-			actualSeriesByPartition := readAllMetricNamesByPartitionFromKafka(t, kafkaCluster.ListenAddrs(), testConfig.ingestStoragePartitions, time.Second)
+			actualSeriesByPartition := readAllMetricNamesByPartitionFromKafka(t, kafkaCluster.ListenAddrs(), testConfig.ingestStoragePartitions)
 			assert.Equal(t, testData.expectedSeriesByPartition, actualSeriesByPartition)
 
 			// Asserts on tracked metrics.
@@ -498,16 +496,8 @@ func TestDistributor_Push_ShouldSupportWriteBothToIngestersAndPartitions(t *test
 			require.NoError(t, err)
 
 			// Ensure series has been correctly sharded to partitions.
-			actualSeriesByPartition := readAllMetricNamesByPartitionFromKafka(t, kafkaCluster.ListenAddrs(), testConfig.ingestStoragePartitions, time.Second)
-			if !assert.Equal(t, testData.expectedMetricsByPartition, actualSeriesByPartition, "please report this failure in https://github.com/grafana/mimir/issues/9299") {
-				// This test is sometimes flaky. Add a log line to help debug it.
-				// Inspect the offsets of partitions in Kafka. There may be records, but we couldn't fetch them in the 1s timeout above.
-				kafkaClient, err := kgo.NewClient(kgo.SeedBrokers(kafkaCluster.ListenAddrs()...))
-				assert.NoError(t, err)
-				offsets, err := kadm.NewClient(kafkaClient).ListEndOffsets(context.Background(), kafkaTopic)
-				assert.NoError(t, err)
-				t.Logf("Kafka topic %s end offsets: %#v", kafkaTopic, offsets)
-			}
+			actualSeriesByPartition := readAllMetricNamesByPartitionFromKafka(t, kafkaCluster.ListenAddrs(), testConfig.ingestStoragePartitions)
+			assert.Equal(t, testData.expectedMetricsByPartition, actualSeriesByPartition)
 
 			// Ensure series have been correctly sharded to ingesters.
 			for _, ingester := range ingesters {
@@ -584,7 +574,7 @@ func TestDistributor_Push_ShouldCleanupWriteRequestAfterWritingBothToIngestersAn
 	})
 
 	// Ensure series has been correctly written to partitions.
-	actualSeriesByPartition := readAllMetricNamesByPartitionFromKafka(t, kafkaCluster.ListenAddrs(), testConfig.ingestStoragePartitions, time.Second)
+	actualSeriesByPartition := readAllMetricNamesByPartitionFromKafka(t, kafkaCluster.ListenAddrs(), testConfig.ingestStoragePartitions)
 	assert.Equal(t, map[int32][]string{0: {"series_one"}}, actualSeriesByPartition)
 
 	// Ensure series have been correctly sharded to ingesters.
@@ -1683,58 +1673,9 @@ func TestDistributor_ActiveSeries_TerminalErrorsWithIngestStorage(t *testing.T) 
 	assert.Equal(t, 1, countMockIngestersCalled(ingesters, "ActiveSeries"))
 }
 
-func readAllRecordsFromKafka(t testing.TB, kafkaAddresses []string, numPartitions int32, timeout time.Duration) []*kgo.Record {
-	// Read all partitions from the beginning.
-	offsets := make(map[int32]kgo.Offset, numPartitions)
-	for partitionID := int32(0); partitionID < numPartitions; partitionID++ {
-		offsets[partitionID] = kgo.NewOffset().AtStart()
-	}
-
-	// Init the client.
-	kafkaClient, err := kgo.NewClient(
-		kgo.SeedBrokers(kafkaAddresses...),
-		// Override the default retry backoff to quickly retry Fetches.
-		kgo.RetryBackoffFn(func(_ int) time.Duration { return 10 * time.Millisecond }),
-		// Set a low FetchMaxWait, because we prefer to retry the Fetch rather than hanging on it,
-		// in case the Fetch is stuck on the server side (fake Kafka) for any reason.
-		kgo.FetchMaxWait(timeout/4),
-		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
-			kafkaTopic: offsets,
-		}))
-
-	require.NoError(t, err)
-	t.Cleanup(kafkaClient.Close)
-
-	var records []*kgo.Record
-
-	// Read all records until no data has been received for at least the timeout period.
-	// We don't stop reading as soon as the expected number of entries has been found
-	// because we also want to make sure no more than expected entries are written to Kafka.
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-
-		// Fetch all buffered records.
-		fetches := kafkaClient.PollFetches(ctx)
-		if err := fetches.Err(); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				break
-			}
-
-			t.Fatal(err)
-		}
-
-		fetches.EachRecord(func(record *kgo.Record) {
-			records = append(records, record)
-		})
-	}
-
-	return records
-}
-
-func readAllRequestsByPartitionFromKafka(t testing.TB, kafkaAddresses []string, numPartitions int32, timeout time.Duration) map[int32][]*mimirpb.WriteRequest {
+func readAllRequestsByPartitionFromKafka(t testing.TB, kafkaAddresses []string, numPartitions int32) map[int32][]*mimirpb.WriteRequest {
 	requestsByPartition := make(map[int32][]*mimirpb.WriteRequest, numPartitions)
-	records := readAllRecordsFromKafka(t, kafkaAddresses, numPartitions, timeout)
+	records := readAllRecordsFromKafkaTopics(t, kafkaAddresses, []string{kafkaTopic}, numPartitions)
 
 	for _, record := range records {
 		version := ingest.ParseRecordVersion(record)
@@ -1748,8 +1689,8 @@ func readAllRequestsByPartitionFromKafka(t testing.TB, kafkaAddresses []string, 
 	return requestsByPartition
 }
 
-func readAllMetricNamesByPartitionFromKafka(t testing.TB, kafkaAddresses []string, numPartitions int32, timeout time.Duration) map[int32][]string {
-	requestsByPartition := readAllRequestsByPartitionFromKafka(t, kafkaAddresses, numPartitions, timeout)
+func readAllMetricNamesByPartitionFromKafka(t testing.TB, kafkaAddresses []string, numPartitions int32) map[int32][]string {
+	requestsByPartition := readAllRequestsByPartitionFromKafka(t, kafkaAddresses, numPartitions)
 	actualSeriesByPartition := map[int32][]string{}
 
 	for partitionID, requests := range requestsByPartition {

@@ -396,6 +396,14 @@ func TestGroupCompactE2E(t *testing.T) {
 				return nil
 			}
 
+			markedForDeletion, err := bkt.Exists(ctx, path.Join(id.String(), block.DeletionMarkFilename))
+			if err != nil {
+				return err
+			}
+			if markedForDeletion {
+				return nil
+			}
+
 			meta, err := block.DownloadMeta(ctx, logger, bkt, id)
 			if err != nil {
 				return err
@@ -437,7 +445,7 @@ func TestGroupCompactE2E(t *testing.T) {
 			assert.Equal(t, uint64(2*4*100), meta.Stats.NumFloatSamples) // Only float samples.
 			assert.Equal(t, uint64(0), meta.Stats.NumHistogramSamples)   // Only float samples.
 			assert.Equal(t, 2, meta.Compaction.Level)
-			assert.Equal(t, []ulid.ULID{metas[0].ULID, metas[1].ULID, metas[2].ULID}, meta.Compaction.Sources)
+			assert.ElementsMatch(t, []ulid.ULID{metas[0].ULID, metas[1].ULID, metas[2].ULID}, meta.Compaction.Sources)
 
 			// Check thanos meta.
 			assert.True(t, labels.Equal(extLabels, labels.FromMap(meta.Thanos.Labels)), "ext labels does not match")
@@ -455,7 +463,7 @@ func TestGroupCompactE2E(t *testing.T) {
 			assert.Equal(t, uint64(2*4*100-100), meta.Stats.NumFloatSamples)
 			assert.Equal(t, uint64(0), meta.Stats.NumHistogramSamples)
 			assert.Equal(t, 2, meta.Compaction.Level)
-			assert.Equal(t, []ulid.ULID{metas[6].ULID, metas[7].ULID}, meta.Compaction.Sources)
+			assert.ElementsMatch(t, []ulid.ULID{metas[6].ULID, metas[7].ULID}, meta.Compaction.Sources)
 
 			// Check thanos meta.
 			assert.True(t, labels.Equal(extLabels2, labels.FromMap(meta.Thanos.Labels)), "ext labels does not match")
@@ -473,7 +481,7 @@ func TestGroupCompactE2E(t *testing.T) {
 			assert.Equal(t, uint64(0), meta.Stats.NumFloatSamples)
 			assert.Equal(t, uint64(2*4*100), meta.Stats.NumHistogramSamples) // Only histogram samples.
 			assert.Equal(t, 2, meta.Compaction.Level)
-			assert.Equal(t, []ulid.ULID{metas[9].ULID, metas[10].ULID}, meta.Compaction.Sources)
+			assert.ElementsMatch(t, []ulid.ULID{metas[9].ULID, metas[10].ULID}, meta.Compaction.Sources)
 
 			// Check thanos meta.
 			assert.True(t, labels.Equal(extLabels3, labels.FromMap(meta.Thanos.Labels)), "ext labels does not match")

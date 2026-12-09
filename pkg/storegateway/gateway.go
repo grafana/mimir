@@ -133,6 +133,8 @@ type StoreGateway struct {
 	// Ring used for sharding blocks.
 	ringLifecycler *ring.BasicLifecycler
 	ring           *ring.Ring
+	// The ring state when the store-gateway became ACTIVE, which running compares the ring to.
+	ringStateAtStart ring.ReplicationSet
 
 	// Subservices manager (ring, lifecycler)
 	subservices        *services.Manager
@@ -341,6 +343,11 @@ func (g *StoreGateway) starting(ctx context.Context) (err error) {
 	}
 	level.Info(g.logger).Log("msg", "store-gateway is ACTIVE in the ring")
 
+	// Take the state that running compares the ring to here, before the service is running: running
+	// may start later than callers waiting for the service see it running, and a ring change in
+	// between would be part of the state it compares to, so it wouldn't trigger a sync.
+	g.ringStateAtStart, _ = g.ring.GetAllHealthy(BlocksOwnerSync) // nolint:errcheck
+
 	return nil
 }
 
@@ -350,7 +357,7 @@ func (g *StoreGateway) running(ctx context.Context) error {
 	syncTicker := time.NewTicker(util.DurationWithJitter(g.storageCfg.BucketStore.SyncInterval, 0.2))
 	defer syncTicker.Stop()
 
-	ringLastState, _ := g.ring.GetAllHealthy(BlocksOwnerSync) // nolint:errcheck
+	ringLastState := g.ringStateAtStart
 	ringTicker := time.NewTicker(util.DurationWithJitter(g.gatewayCfg.ShardingRing.RingCheckPeriod, 0.2))
 	defer ringTicker.Stop()
 

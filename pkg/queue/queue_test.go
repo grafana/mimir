@@ -312,6 +312,8 @@ func runQueueConsumerUntilEmpty(
 	start chan struct{},
 	stop chan struct{},
 ) func(consumerIdx int) error {
+	// Several consumers can observe the full counter, so only the first of them closes stop.
+	closeStop := sync.OnceFunc(func() { close(stop) })
 	return func(consumerIdx int) error {
 		lastTenantIndex := FirstTenant()
 		consumerID := fmt.Sprintf("consumer-%v", consumerIdx)
@@ -347,7 +349,7 @@ func runQueueConsumerUntilEmpty(
 			case <-consumedRequest:
 				consumedRequestsCounter <- struct{}{}
 				if len(consumedRequestsCounter) == totalRequests {
-					close(stop)
+					closeStop()
 				}
 			}
 		}

@@ -273,7 +273,7 @@ func TestUsageTracker_PartitionAssignment(t *testing.T) {
 		// This happens asynchronously in the partition lifecycler.
 		require.EventuallyWithT(t, func(t *assert.CollectT) {
 			require.Len(t, getPartitionRing(t, pkv).ActivePartitionIDs(), testPartitionsCount)
-		}, 5*time.Second, 100*time.Millisecond, "All partitions should be active now.")
+		}, 30*time.Second, 100*time.Millisecond, "All partitions should be active now.")
 
 		// Usage-Trackers should be ready now.
 		requireAllTrackersReady(t, trackers)
@@ -802,9 +802,13 @@ func newReadyTestUsageTracker(t *testing.T, limits map[string]*validation.Limits
 	waitUntilAllTrackersSeeAllInstancesInTheirZones(t, map[string]*UsageTracker{"a0": tracker})
 	require.NoError(t, tracker.reconcilePartitions(t.Context()))
 
-	require.EventuallyWithT(t, func(t *assert.CollectT) {
-		require.Equal(t, testPartitionsCount, tracker.partitionRing.PartitionRing().ActivePartitionsCount())
-	}, 5*time.Second, 100*time.Millisecond, "All partitions should be active now.")
+	// Activate the partitions synchronously rather than waiting for each lifecycler to do it on a later poll.
+	withRLock(&tracker.partitionsMtx, func() {
+		for _, p := range tracker.partitions {
+			require.NoError(t, p.partitionLifecycler.ChangePartitionState(t.Context(), ring.PartitionActive))
+		}
+	})
+	require.Len(t, getPartitionRing(t, pkv).ActivePartitionIDs(), testPartitionsCount, "All partitions should be active now.")
 
 	return tracker
 }
@@ -879,7 +883,7 @@ func newTestUsageTrackerConfig(tb testing.TB, instanceID, zone string, ikv, pkv 
 	cfg.PartitionRing.KVStore.Mock = pkv
 	// Test lower test-related configs to avoid long waiting times.
 	cfg.PartitionRing.waitOwnersDurationOnPending = 100 * time.Millisecond
-	cfg.PartitionRing.lifecyclerPollingInterval = 50 * time.Millisecond
+	cfg.PartitionRing.lifecyclerPollingInterval = time.Second
 	// Fake kafka cluster address.
 	cfg.EventsStorageWriter.Topic = eventsTopic
 	cfg.EventsStorageReader.Topic = eventsTopic

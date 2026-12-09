@@ -1513,7 +1513,10 @@ func TestFrontendFailedCancellation(t *testing.T) {
 			ctx = querymiddleware.ContextWithParallelismLimiter(ctx, querymiddleware.NewParallelismLimiter(math.MaxInt))
 
 			go func() {
-				time.Sleep(100 * time.Millisecond)
+				// Wait until the frontend has received the scheduler's ack for the enqueued request.
+				assert.Eventually(t, func() bool {
+					return testutil.ToFloat64(f.enqueueRequests.WithLabelValues("enqueued")) == 1
+				}, 10*time.Second, 10*time.Millisecond)
 
 				// stop scheduler workers
 				addr := ""
@@ -1524,10 +1527,8 @@ func TestFrontendFailedCancellation(t *testing.T) {
 				}
 				f.schedulerWorkers.mu.Unlock()
 
+				// Waits for the worker goroutines to stop.
 				f.schedulerWorkers.InstanceRemoved(servicediscovery.Instance{Address: addr, InUse: true})
-
-				// Wait for worker goroutines to stop.
-				time.Sleep(100 * time.Millisecond)
 
 				// Cancel request. Frontend will try to send cancellation to scheduler, but that will fail (not visible to user).
 				// Everything else should still work fine.

@@ -1,0 +1,27 @@
+# "<shard> <package prefix>": a package belongs to the shard of the first line whose prefix matches
+# it, and "*" matches every package. Keep each shard's binaries to about 0.7 GB compressed
+# (scripts/shards.sh), so its image fits in the Antithesis machine's RAM next to the tests and
+# builds within a small local Docker disk.
+write pkg/ingester
+write pkg/distributor
+write pkg/storage
+write pkg/blockbuilder
+write pkg/compactor
+write pkg/storegateway
+write pkg/usagetracker
+write pkg/costattribution
+write pkg/mimirpb
+write pkg/cardinality
+write pkg/compartments
+read pkg/streamingpromql
+query pkg/querier
+query pkg/frontend
+query pkg/scheduler
+query pkg/queue
+query pkg/streaminglabelvalues
+query pkg/labelaccess
+tools tools
+tools cmd
+tools operations
+tools pkg/mimirtool
+rest *

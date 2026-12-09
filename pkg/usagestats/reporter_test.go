@@ -310,23 +310,16 @@ func TestReporter_SendReportShouldSkipToNextReportOnLongFailure(t *testing.T) {
 	t.Parallel()
 
 	var (
-		ctx           = context.Background()
-		bucketClient  = prepareLocalBucketClient(t)
-		reportsMx     sync.Mutex
-		reports       []Report
-		requestsCount = atomic.NewInt32(0)
+		ctx          = context.Background()
+		bucketClient = prepareLocalBucketClient(t)
+		reportsMx    sync.Mutex
+		reports      []Report
+		sendInterval = time.Second
 	)
 
-	// Mock the stats server.
+	// Mock the stats server. It accepts the 1st report and then rejects every attempt to send the
+	// report for the following interval, so the reporter can only make progress by skipping it.
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		requestsCount.Inc()
-
-		// Fail 10 requests after the 1st one (we expect 1 retry every 100ms in this test).
-		if requestsCount.Load() > 1 && requestsCount.Load() <= 11 {
-			writer.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-
 		data, err := io.ReadAll(request.Body)
 		require.NoError(t, err)
 
@@ -334,9 +327,14 @@ func TestReporter_SendReportShouldSkipToNextReportOnLongFailure(t *testing.T) {
 		require.NoError(t, json.Unmarshal(data, &report))
 
 		reportsMx.Lock()
-		reports = append(reports, report)
-		reportsMx.Unlock()
+		defer reportsMx.Unlock()
 
+		if len(reports) == 1 && report.Interval.Equal(reports[0].Interval.Add(sendInterval)) {
+			writer.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+
+		reports = append(reports, report)
 		writer.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
@@ -344,7 +342,7 @@ func TestReporter_SendReportShouldSkipToNextReportOnLongFailure(t *testing.T) {
 	r := NewReporter(bucketClient, log.NewNopLogger(), prometheus.NewPedanticRegistry())
 	r.serverURL = server.URL
 	r.reportCheckInterval = 100 * time.Millisecond
-	r.reportSendInterval = time.Second
+	r.reportSendInterval = sendInterval
 
 	// Upload the seed file.
 	seed := newClusterSeed()
@@ -368,7 +366,7 @@ func TestReporter_SendReportShouldSkipToNextReportOnLongFailure(t *testing.T) {
 	defer reportsMx.Unlock()
 
 	// We expect the report timestamp to have been updated during the long failure.
-	require.GreaterOrEqual(t, reports[1].Interval, reports[0].Interval.Add(2*time.Second))
+	require.GreaterOrEqual(t, reports[1].Interval, reports[0].Interval.Add(2*sendInterval))
 }
 
 func prepareLocalBucketClient(t *testing.T) objstore.InstrumentedBucket {
