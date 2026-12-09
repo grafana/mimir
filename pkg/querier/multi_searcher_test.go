@@ -635,6 +635,86 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		require.ErrorIs(t, rs.Err(), innerErr, "the wrapper must surface the inner source error via Err()")
 		require.NoError(t, rs.Close(), "Close delegates to the inner set")
 	})
+
+	t.Run("with requireMetadata, a fetch error fails the set and emits nothing of that batch", func(t *testing.T) {
+		fetchErr := errors.New("ingesters unavailable")
+		calls := 0
+		fetch := func(_ context.Context, names []string) (map[string]metadata.Metadata, error) {
+			calls++
+			if calls == 2 {
+				return map[string]metadata.Metadata{"c": md("help c")}, fetchErr
+			}
+			out := make(map[string]metadata.Metadata, len(names))
+			for _, n := range names {
+				out[n] = md("help " + n)
+			}
+			return out, nil
+		}
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("inner warn", "a", "b", "c", "d", "e"), fetch, 2, 0, log.NewNopLogger())
+		rs.requireMetadata = true
+
+		got := drain(t, rs)
+		require.Len(t, got, 2, "the set stops at the failed batch, even with partial metadata")
+		assert.Equal(t, []string{"a", "b"}, []string{got[0].Value, got[1].Value})
+		require.EqualError(t, rs.Err(), "failed to fetch metric metadata: ingesters unavailable")
+		require.ErrorIs(t, rs.Err(), fetchErr)
+		assert.Equal(t, 2, calls, "the set does not fetch after a failed fetch")
+		assert.Equal(t, []error{errors.New("inner warn")}, rs.Warnings().AsErrors(), "a failed fetch is an error, not a warning")
+		require.NoError(t, rs.Close())
+	})
+
+	t.Run("with requireMetadata, a result without a record adds a warning", func(t *testing.T) {
+		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
+			return map[string]metadata.Metadata{"a": md("help a")}, nil
+		}
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, 0, log.NewNopLogger())
+		rs.requireMetadata = true
+
+		got := drain(t, rs)
+		require.Len(t, got, 2)
+		require.NotNil(t, got[0].Metadata)
+		assert.Nil(t, got[1].Metadata)
+		require.NoError(t, rs.Err())
+		assert.Equal(t, []error{errSearchMetadataMissing}, rs.Warnings().AsErrors())
+	})
+
+	t.Run("with requireMetadata, the fetch and the lookup use only the exact family name", func(t *testing.T) {
+		var fetched []string
+		fetch := func(_ context.Context, names []string) (map[string]metadata.Metadata, error) {
+			fetched = names
+			return map[string]metadata.Metadata{"queue": {Type: model.MetricTypeCounter, Help: "help queue"}}, nil
+		}
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "queue_total"), fetch, 10, 0, log.NewNopLogger())
+		rs.requireMetadata = true
+
+		got := drain(t, rs)
+		require.Len(t, got, 1)
+		assert.Nil(t, got[0].Metadata, "the counter family queue must not give its record to the family queue_total")
+		assert.Equal(t, []string{"queue_total"}, fetched)
+		assert.Equal(t, []error{errSearchMetadataMissing}, rs.Warnings().AsErrors())
+	})
+
+	t.Run("with requireMetadata, the result past the limit is not checked for a record", func(t *testing.T) {
+		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
+			return map[string]metadata.Metadata{"a": md("help a")}, nil
+		}
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, 1, log.NewNopLogger())
+		rs.requireMetadata = true
+
+		require.Len(t, drain(t, rs), 2)
+		require.NoError(t, rs.Err())
+		assert.Empty(t, rs.Warnings())
+	})
+
+	t.Run("without requireMetadata, a result without a record adds no warning", func(t *testing.T) {
+		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
+			return nil, nil
+		}
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a"), fetch, 10, 0, log.NewNopLogger())
+
+		require.Len(t, drain(t, rs), 1)
+		assert.Empty(t, rs.Warnings())
+	})
 }
 
 // TestMetricTypeHasSuffixes checks that mimirpb.MetricTypeHasSuffixes is true exactly for the types that

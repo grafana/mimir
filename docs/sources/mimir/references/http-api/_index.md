@@ -65,6 +65,7 @@ This document groups API endpoints by service. Note that the API endpoints are e
 | [Search metric names](#search-metric-names) | Query-frontend | `GET,POST <prometheus-http-prefix>/api/v1/search/metric_names` |
 | [Search label names](#search-label-names) | Query-frontend | `GET,POST <prometheus-http-prefix>/api/v1/search/label_names` |
 | [Search label values](#search-label-values) | Query-frontend | `GET,POST <prometheus-http-prefix>/api/v1/search/label_values` |
+| [Search metadata](#search-metadata) | Query-frontend | `GET,POST <prometheus-http-prefix>/api/v1/search/metadata` |
 | [Get metric metadata](#get-metric-metadata) | Query-frontend | `GET <prometheus-http-prefix>/api/v1/metadata` |
 | [Remote read](#remote-read) | Query-frontend | `POST <prometheus-http-prefix>/api/v1/read` |
 | [Label names cardinality](#label-names-cardinality) | Query-frontend | `GET, POST <prometheus-http-prefix>/api/v1/cardinality/label_names` |
@@ -788,10 +789,10 @@ The query-frontend can return a stale response fetched from the query results ca
 The streaming search API is an [experimental feature](../../configure/about-versioning/#experimental-features).
 {{< /admonition >}}
 
-The streaming search API provides three endpoints that return metric names, label names, and label values matching fuzzy search terms and series selectors.
+The streaming search API provides four endpoints. Three of them return metric names, label names, and label values matching fuzzy search terms and series selectors. The fourth returns metric names and their metadata matching a search expression.
 Unlike the [get label names](#get-label-names) and [get label values](#get-label-values) endpoints, which buffer the full result set and respond with a single JSON document, the search endpoints stream their results as [newline-delimited JSON (NDJSON)](https://github.com/ndjson/ndjson-spec): the response is a sequence of JSON objects separated by newlines, allowing a client to begin processing results before the request completes.
 
-These endpoints mirror the experimental search API proposed in Prometheus [pull request #18573](https://github.com/prometheus/prometheus/pull/18573).
+These endpoints mirror the experimental search API proposed in Prometheus [pull request #18573](https://github.com/prometheus/prometheus/pull/18573), except `search/metadata`, which only Mimir provides.
 
 These endpoints are disabled by default.
 To enable them, set the `-querier.experimental-search-api-enabled` CLI flag (or its respective YAML configuration option) to `true`.
@@ -845,9 +846,48 @@ GET,POST <prometheus-http-prefix>/api/v1/search/label_values
 
 Returns the values of a single label, named by the mandatory `label` parameter, matching the request's [query parameters](#search-query-parameters).
 
+#### Search metadata
+
+```bash
+GET,POST <prometheus-http-prefix>/api/v1/search/metadata
+```
+
+Returns the metric family names whose name and metadata help text, searched together, match the request's `search` expression, together with the family's `type`, `help`, and `unit` metadata. Each term can match in the name or in the help text.
+A metric family name can differ from the series names: for a classic histogram family `x`, the result is `x`, and the series are `x_bucket`, `x_sum`, and `x_count`. For example, `ingester AND ratio` matches a metric that has `ingester` only in its name and `ratio` only in its help text. A negated term excludes a metric when it matches in the name or in any help text of the metric.
+
+Metadata is served only by ingesters, as described in [search metric names](#search-metric-names), so this endpoint searches only the metadata that ingesters hold. The `type`, `help`, and `unit` in each result come from the same record choice as in [search metric names](#search-metric-names), so the returned `help` can differ from the help text that matched.
+
+If Mimir can't fetch the metadata of the results, the request fails. A failure before the first batch returns an HTTP 500. A failure after the first batch ends the response with an error trailer.
+An ingester can remove the metadata of a result after the search. Then the result has no `type`, `help`, or `unit`, and the response trailer includes a warning.
+
+This endpoint accepts the following parameters, supplied either as URL query parameters (`GET`) or as a URL-encoded form body (`POST`):
+
+- **search** - _mandatory_ - a [search expression](#search-expressions) to match the metric name and help text against. Each term matches as a substring only, so `fuzz_alg` and `fuzz_threshold` don't apply. A request without `search`, or with an empty value, returns an HTTP 400. A value with only spaces isn't empty, so Mimir returns an error for it. If the request repeats `search`, Mimir uses only the first value.
+- **algorithm** - _optional_ - the matching algorithm. The only value is `substring`, which is the default. Any other value returns an HTTP 400.
+- **case_sensitive** - _optional_ - whether term matching is case-sensitive. Defaults to `true`.
+- **sort_by** - _optional_ - the result ordering. The only value is `alpha`, which is the default and sorts alphabetically. Any other value, including `score`, returns an HTTP 400.
+- **sort_dir** - _optional_ - the sort direction. Either `asc` (the default) or `dsc`.
+- **limit** - _optional_ - the maximum number of results to return. Defaults to `100`. A value of `0` means no limit. The `-querier.max-label-values-limit` per-tenant limit can reduce the effective limit; when this happens, the response trailer includes a warning.
+- **batch_size** - _optional_ - the maximum number of results carried in each streamed NDJSON batch. Defaults to `100`, and must not exceed `10000`. This parameter controls only the response framing, not the total number of results.
+
+Mimir ignores any other parameter, and the response trailer includes a warning that names it.
+If the request fails with HTTP 400, the error message names the unknown parameters instead.
+
+These requests return an HTTP 400:
+
+- A request without a `search` expression, or with an empty one.
+- A request with a `search` expression that isn't valid, or with a term that contains a newline.
+- A request with an `algorithm` other than `substring`, or a `sort_by` other than `alpha`.
+- A request with a `case_sensitive`, `sort_dir`, `limit`, or `batch_size` value that isn't valid.
+- A request for more than one tenant.
+
+If an ingester runs a version that doesn't support this endpoint, the request fails.
+
+To get the metadata of all metrics, use the [get metric metadata](#get-metric-metadata) endpoint.
+
 #### Search query parameters
 
-All three endpoints accept the following parameters, supplied either as URL query parameters (`GET`) or as a URL-encoded form body (`POST`).
+The search endpoints accept the following parameters, supplied either as URL query parameters (`GET`) or as a URL-encoded form body (`POST`). The `search/metadata` endpoint has its own parameters, described in [search metadata](#search-metadata).
 Mimir ignores any other parameter, and the response trailer includes a warning that names it.
 If the request fails with HTTP 400, the error message names the unknown parameters instead.
 The values of `label`, `search[]`, `search_expr` and `match[]` must be valid UTF-8, or the request fails with HTTP 400.
@@ -916,7 +956,7 @@ For the `search/label_values` endpoint, each result uses a `value` key instead o
 { "results": [{ "value": "prometheus" }, { "value": "node" }] }
 ```
 
-When `include_score=true`, each result also carries a `score` field. When `include_metadata=true` on the `search/metric_names` endpoint, each result can also carry `type`, `help`, and `unit` fields.
+When `include_score=true`, each result also carries a `score` field. When `include_metadata=true` on the `search/metric_names` endpoint, each result can also carry `type`, `help`, and `unit` fields. Each `search/metadata` result can carry `type`, `help`, and `unit` fields.
 
 The stream always ends with a single trailer object reporting the final status:
 
