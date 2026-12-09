@@ -972,7 +972,7 @@ The stream always ends with a single trailer object reporting the final status:
 
 #### Search pagination
 
-When `has_more` is `true` and `sort_by` is `alpha`, the trailer has a `next_cursor` field.
+When `has_more` is `true`, the trailer has a `next_cursor` field.
 To get the next page, send the same endpoint a request with only the `cursor` parameter, set to that value.
 The cursor holds every search parameter of the request that returned it, so it's valid only for that search.
 A request with `cursor` and a parameter from [Search query parameters](#search-query-parameters) returns HTTP 400.
@@ -984,7 +984,14 @@ Mimir validates every field of a cursor in the same way as the parameters of a n
 A page from a cursor uses the time range of the first request, so it gets no default time range warning.
 
 The trailer has a warning instead of `next_cursor` when the cursor would exceed 16384 bytes, when the last result isn't valid UTF-8, or when the last result is an empty string.
-`sort_by=score` has no cursor.
+
+With `sort_by=score`, the results sort by score, highest first, and then by name or value.
+The cursor resumes after the score and the name or value of the last result.
+Ingesters and store-gateways compute the scores.
+For a query across more than one tenant, queriers also compute the scores of the tenant IDs.
+Each component rounds each score to 9 decimal places.
+In rare cases, components on different CPU architectures still compute different scores for one name or value.
+Then that name or value can appear twice in the results, on one page or on two pages.
 
 Upgrade ingesters and store-gateways before queriers.
 A cursor request fails when an earlier ingester or store-gateway returns results without applying the cursor.
@@ -993,6 +1000,8 @@ If Mimir hasn't streamed any results yet, the response is HTTP 500.
 Otherwise, the response is HTTP 200, and the stream ends with an error trailer object.
 During a querier rollout, a cursor request can reach an earlier querier.
 An earlier querier doesn't read `cursor`, so it returns an HTTP 400 error or results that ignore the cursor.
+A querier that supports only `sort_by=alpha` cursors returns an HTTP 400 error for a `sort_by=score` cursor.
+To continue, send the first request again.
 
 #### Search errors
 
