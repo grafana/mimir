@@ -88,3 +88,33 @@ load 10s
 
 eval instant at 15s start_timestamp(mixed_series smoothed)
   {case="x"} 5
+
+clear
+
+# The smoothed modifier doesn't interpolate between a stale sample and the next sample.
+load 10s
+  stale_smoothed{case="s"}@st  -5s -5s -5s
+  stale_smoothed{case="s"}      1  stale 3
+
+eval instant at 15s start_timestamp(stale_smoothed smoothed)
+  # no results
+
+clear
+
+# A histogram followed by a float doesn't drop the point with the smoothed modifier.
+load 10s
+  histogram_then_float{case="y"}@st  -5s -5s
+  histogram_then_float{case="y"}      {{sum:2 count:2}} 1
+
+eval instant at 15s start_timestamp(histogram_then_float smoothed)
+  {case="y"} 5
+
+clear
+
+# Histograms that can't be interpolated don't drop the point with the smoothed modifier.
+load 10s
+  incompatible_histograms{case="z"}@st  -5s -5s
+  incompatible_histograms{case="z"}      {{schema:0 sum:2 count:2 buckets:[2]}} {{schema:-1 sum:2 count:2 buckets:[2]}}
+
+eval instant at 15s start_timestamp(incompatible_histograms smoothed)
+  {case="z"} 5
