@@ -241,6 +241,7 @@ type TSDBConfig struct {
 	Dir                                 string        `yaml:"dir"`
 	Engine                              string        `yaml:"engine" category:"experimental"`
 	MimirEngineSnapshotInterval         time.Duration `yaml:"mimirengine_snapshot_interval" category:"experimental"`
+	MimirEngineBlockLabelIndex          bool          `yaml:"mimirengine_block_label_index" category:"experimental"`
 	BlockRanges                         DurationList  `yaml:"block_ranges_period" category:"experimental" doc:"hidden"`
 	Retention                           time.Duration `yaml:"retention_period"`
 	ShipInterval                        time.Duration `yaml:"ship_interval" category:"advanced"`
@@ -351,6 +352,7 @@ func (cfg *TSDBConfig) RegisterFlags(f *flag.FlagSet) {
 	f.StringVar(&cfg.Dir, "blocks-storage.tsdb.dir", "./tsdb/", "Directory to store TSDBs (including WAL) in the ingesters. This directory is required to be persisted between restarts.")
 	f.StringVar(&cfg.Engine, "blocks-storage.tsdb.engine", EnginePrometheus, fmt.Sprintf("Storage engine of the ingesters' per-tenant TSDBs. Supported values: %s, %s. %s keeps series in the mimirengine layout and requires ingest storage without block shipping; it has no WAL, so after an unclean shutdown the ingester replays Kafka from its oldest head snapshot, or from the retention period without one.", EnginePrometheus, EngineMimirEngine, EngineMimirEngine))
 	f.DurationVar(&cfg.MimirEngineSnapshotInterval, "blocks-storage.tsdb.mimirengine-snapshot-interval", 15*time.Minute, fmt.Sprintf("How often the %s engine snapshots each tenant's head while ingesting, paced to use little CPU and disk. After an unclean shutdown, the ingester replays Kafka from the oldest snapshot instead of from the retention period. 0 disables the snapshots.", EngineMimirEngine))
+	f.BoolVar(&cfg.MimirEngineBlockLabelIndex, "blocks-storage.tsdb.mimirengine-block-label-index", false, fmt.Sprintf("Keep the label names and values of the series of each block the %s engine writes, as the TSDB's block index has them, so label names and values requests without matchers union them rather than looking every series up in the blocks their time range sees. It costs memory for each block's distinct label values.", EngineMimirEngine))
 	f.Var(&cfg.BlockRanges, "blocks-storage.tsdb.block-ranges-period", "TSDB blocks range period.")
 	f.DurationVar(&cfg.Retention, "blocks-storage.tsdb.retention-period", 13*time.Hour, "TSDB blocks retention before a block is removed. If shipping is enabled, the retention will be relative to the time when the block was uploaded to storage. If shipping is disabled then it's relative to the creation time of the block. The value must be larger than both TSDB block range period (default: 2h) and -querier.query-store-after, and large enough to give store-gateways and queriers time to discover newly uploaded blocks.")
 	f.DurationVar(&cfg.ShipInterval, "blocks-storage.tsdb.ship-interval", 1*time.Minute, "How frequently the TSDB blocks are scanned and new ones are shipped to the storage. 0 means shipping is disabled.")

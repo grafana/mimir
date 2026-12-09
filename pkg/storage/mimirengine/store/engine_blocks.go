@@ -35,6 +35,8 @@ type emulatedBlock struct {
 	dataEnd  int64
 	// Its series' label hashes, sorted: a block holds label sets, whichever series ref wrote them.
 	series []uint64
+	// Its series' label names and values, or nil when it was written without them.
+	labels *blockLabels
 	// When it was written: Mimir's ingesters without shipping delete a block once it was written
 	// longer than the retention period ago, whatever its samples' times.
 	createdMs int64
@@ -121,23 +123,47 @@ func searchHash(sorted []uint64, hash uint64) bool {
 // picks none: Prometheus writes no empty block, and reports whether it did. No shard lock is held.
 func (e *Engine) writeBlock(minTime, maxTime, dataEnd int64, kind byte, holds func(shard int, series *Series) bool) bool {
 	var hashes []uint64
+	var builder *blockLabelsBuilder
+	if e.opts.BlockLabelIndex {
+		builder = newBlockLabelsBuilder(e.newestBlockLabels())
+	}
 	for index, shard := range e.store.shards {
 		shard.RLock()
 		if t := shard.tenant.Load(); t != nil {
 			t.series.forEach(func(entry *seriesEntry) {
 				if holds(index, &entry.series) {
 					hashes = append(hashes, entry.hash)
+					if builder != nil {
+						builder.add(entry.labels)
+					}
 				}
 			})
 		}
 		shard.RUnlock()
 	}
-	return e.recordBlock(minTime, maxTime, dataEnd, kind, hashes)
+	var built *blockLabels
+	if builder != nil {
+		built = builder.build()
+	}
+	return e.recordBlock(minTime, maxTime, dataEnd, kind, hashes, built)
+}
+
+// newestBlockLabels returns the labels of the newest block that has them, or nil.
+func (e *Engine) newestBlockLabels() *blockLabels {
+	home, t := e.home()
+	home.RLock()
+	defer home.RUnlock()
+	for index := len(t.blocks) - 1; index >= 0; index-- {
+		if t.blocks[index].labels != nil {
+			return t.blocks[index].labels
+		}
+	}
+	return nil
 }
 
 // recordBlock records the block over [minTime, maxTime) of the series with hashes, in any order and repeated, of their
 // samples before dataEnd, unless there are none, and reports whether it did.
-func (e *Engine) recordBlock(minTime, maxTime, dataEnd int64, kind byte, hashes []uint64) bool {
+func (e *Engine) recordBlock(minTime, maxTime, dataEnd int64, kind byte, hashes []uint64, built *blockLabels) bool {
 	if len(hashes) == 0 {
 		return false
 	}
@@ -147,7 +173,7 @@ func (e *Engine) recordBlock(minTime, maxTime, dataEnd int64, kind byte, hashes 
 	if cap(hashes) > len(hashes)+len(hashes)/64 {
 		hashes = slices.Clone(hashes)
 	}
-	block := emulatedBlock{minTime: minTime, maxTime: maxTime, dataEnd: min(dataEnd, maxTime), outOfOrder: kind == blockOutOfOrder, idleEvicted: kind == blockIdleEvicted, selected: kind == blockSelected, series: hashes, createdMs: nowMs()}
+	block := emulatedBlock{minTime: minTime, maxTime: maxTime, dataEnd: min(dataEnd, maxTime), outOfOrder: kind == blockOutOfOrder, idleEvicted: kind == blockIdleEvicted, selected: kind == blockSelected, series: hashes, labels: built, createdMs: nowMs()}
 	home, t := e.home()
 	home.Lock()
 	defer home.Unlock()
@@ -159,6 +185,7 @@ func (e *Engine) recordBlock(minTime, maxTime, dataEnd int64, kind byte, hashes 
 		if existing.minTime == minTime && existing.maxTime == maxTime && existing.sameKind(&block) {
 			merged := block
 			merged.series = mergeSortedHashes(existing.series, block.series)
+			merged.labels = mergeBlockLabels(existing.labels, block.labels)
 			// Retention counts from when the range was first written, as the TSDB's block of it was at head
 			// compaction: taking each rewrite's time kept a range idle series keep leaving from ever expiring.
 			merged.createdMs = existing.createdMs
@@ -244,7 +271,7 @@ func pruneBlocks(blocks []emulatedBlock, cutoff, deadline int64) []emulatedBlock
 	}
 	if newestExpired >= 0 {
 		block := blocks[newestExpired]
-		block.series = nil
+		block.series, block.labels = nil, nil
 		kept = append(kept, block)
 	}
 	return kept

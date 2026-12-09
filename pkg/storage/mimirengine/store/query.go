@@ -1015,6 +1015,9 @@ func (s *Store) LabelNames(start, end int64, matchers []LabelMatcher) ([]string,
 		return nil, err
 	}
 	window := s.headView().labelWindow(start, end)
+	if len(compiled) == 0 && s.blockLabelIndex && window.labeled() {
+		return s.labelNamesOfBlocks(window), nil
+	}
 	perShard := make([]map[string]struct{}, len(s.shards))
 	s.perShardWithColdParallel(func(shard int, t *tenant, read *shardRead) {
 		names := map[string]struct{}{}
@@ -1157,6 +1160,11 @@ func (s *Store) LabelValuesLimited(name string, start, end int64, matchers []Lab
 		return nil, err
 	}
 	window := s.headView().labelWindow(start, end)
+	if len(compiled) == 0 && s.blockLabelIndex && window.labeled() {
+		if values, ok := s.labelValuesOfBlocks(name, window, valueLimit(limit)); ok {
+			return values, nil
+		}
+	}
 	id, known := labels.Lookup(name)
 	perShard := make([]map[string]struct{}, len(s.shards))
 	s.perShardWithColdParallel(func(shard int, t *tenant, read *shardRead) {

@@ -76,7 +76,7 @@ func idleEvictionMs(activeIdleTimeout time.Duration) int64 {
 	return (activeIdleTimeout + mimirengineIdleEvictionMargin).Milliseconds()
 }
 
-func openMimirEngine(dir, userID string, reg prometheus.Registerer, opts *tsdb.Options, shards int, checkpoints bool, initialCheckpoint func() ([]byte, error), activeIdleTimeout time.Duration) (tenantEngine, error) {
+func openMimirEngine(dir, userID string, reg prometheus.Registerer, opts *tsdb.Options, shards int, checkpoints bool, initialCheckpoint func() ([]byte, error), activeIdleTimeout time.Duration, blockLabelIndex bool) (tenantEngine, error) {
 	// The ingester's memory series metrics are the TSDB head's, which the engine has to provide.
 	callback := &countingSeriesCallback{
 		SeriesLifecycleCallback: opts.SeriesLifecycleCallback,
@@ -100,6 +100,7 @@ func openMimirEngine(dir, userID string, reg prometheus.Registerer, opts *tsdb.O
 		InitialCheckpoint:       initialCheckpoint,
 		SeriesLifecycleCallback: callback,
 		SecondaryHashFunction:   opts.SecondaryHashFunction,
+		BlockLabelIndex:         blockLabelIndex,
 	})
 	if err != nil {
 		return nil, err

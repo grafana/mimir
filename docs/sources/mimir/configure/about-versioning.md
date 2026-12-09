@@ -162,6 +162,7 @@ The following features are currently experimental:
   - Timely head compaction (`-blocks-storage.tsdb.timely-head-compaction-enabled`)
   - Per-label-name metric threshold on the total size of distinct label values (`-ingester.label-value-bytes-metric-threshold`)
   - Logging the tenant and labels of series that have both float samples and native histograms in a write request (`-ingester.log-series-with-floats-and-histograms`)
+  - Keeping the label names and values of each block the mimir engine writes, for label names and values requests without matchers (`-blocks-storage.tsdb.mimirengine-block-label-index`)
   - Count owned series and use them to enforce series limits:
     - `-ingester.track-ingester-owned-series`
     - `-ingester.use-ingester-owned-series-for-limits`

@@ -53,7 +53,7 @@ func labelRequestHead(t testing.TB, backend string, seriesCount int) headUnderTe
 	if backend == "prometheus" {
 		head = openPrometheus(t, t.TempDir(), differentialOptions{timely: true}, nil)
 	} else {
-		e, err := OpenEngine(t.TempDir(), "tenant", EngineOptions{Shards: 4, TimelyCompaction: true, IdleEvictionMs: 30 * 60_000, SecondaryHashFunction: secondaryHash})
+		e, err := OpenEngine(t.TempDir(), "tenant", EngineOptions{Shards: 4, TimelyCompaction: true, IdleEvictionMs: 30 * 60_000, SecondaryHashFunction: secondaryHash, BlockLabelIndex: backend == "mimirengine/blocks"})
 		require.NoError(t, err)
 		head = e
 	}
@@ -107,14 +107,18 @@ func labelRequestCases() []labelRequestCase {
 }
 
 func TestEngineLabelRequestsMatchPrometheus(t *testing.T) {
-	heads := []headUnderTest{labelRequestHead(t, "prometheus", 300), labelRequestHead(t, "mimirengine", 300)}
+	// The engine with the blocks' label index answers lookups without matchers from it.
+	heads := []headUnderTest{labelRequestHead(t, "prometheus", 300), labelRequestHead(t, "mimirengine", 300), labelRequestHead(t, "mimirengine/blocks", 300)}
 	cases := labelRequestCases()
-	for _, r := range [][2]int64{{0, 0}, {0, 1}, {3_600_000 - 1, 3_600_000}, {2*3_600_000 - 1, 2 * 3_600_000}, {6*3_600_000 + 1, 7 * 3_600_000}} {
+	for _, r := range [][2]int64{{0, 0}, {0, 1}, {3_600_000 - 1, 3_600_000}, {2*3_600_000 - 1, 2 * 3_600_000}, {6*3_600_000 + 1, 7 * 3_600_000}, {0, 4*3_600_000 - 1}, {5 * 3_600_000, 6 * 3_600_000}} {
 		cases = append(cases, labelRequestCase{name: fmt.Sprint(r), start: r[0], end: r[1]})
+		for _, label := range []string{"__name__", "pod", "deployment_cluster"} {
+			cases = append(cases, labelRequestCase{name: fmt.Sprint(label, r), label: label, start: r[0], end: r[1]})
+		}
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var got [2][]string
+			var got [3][]string
 			for i, h := range heads {
 				q, err := h.Querier(tc.start, tc.end)
 				require.NoError(t, err)
@@ -127,6 +131,7 @@ func TestEngineLabelRequestsMatchPrometheus(t *testing.T) {
 				require.NoError(t, q.Close())
 			}
 			require.True(t, slices.Equal(got[0], got[1]), "TSDB: %v; engine: %v", got[0], got[1])
+			require.True(t, slices.Equal(got[0], got[2]), "TSDB: %v; engine with the blocks' label index: %v", got[0], got[2])
 			if tc.name == "names_recent" || tc.name == "names_history" || tc.name == "values_history" || tc.name == "service_regex" || tc.name == "metric_regex" {
 				require.NotEmpty(t, got[0])
 			}
