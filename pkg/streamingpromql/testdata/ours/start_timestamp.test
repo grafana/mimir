@@ -3,88 +3,88 @@
 # These tests run with start timestamps enabled for each query, see useStartTimestampsEngine.
 
 load 10s
-    series{case="a"}@st  _  1ms   _   0  -1ms       -10ms       -100ms  -999ms  -1s       -10s        -20s  -30s
-    series{case="a"}     _   10  20  30    40  {{sum:50}}   {{sum:60}}      70   80 {{sum:90}} {{sum:100}}   110
-    series{case="b"}@st  _    _   _   _   -3s           _            _    -40s
-    series{case="b"}     _    _   _   _    40           _            _      70
+  series{case="a"}@st  _  1ms   _   0  -1ms       -10ms       -100ms  -999ms  -1s       -10s        -20s  -30s
+  series{case="a"}     _   10  20  30    40  {{sum:50}}   {{sum:60}}      70   80 {{sum:90}} {{sum:100}}   110
+  series{case="b"}@st  _    _   _   _   -3s           _            _    -40s
+  series{case="b"}     _    _   _   _    40           _            _      70
 
 # Floats and histograms, with a start timestamp of zero for samples without one and lookback to the previous sample.
 eval range from 0s to 110s step 5s start_timestamp(series)
-    {case="a"}  _  _  10.001  10.001  0  0  30  30  39.999  39.999  49.99  49.99  59.9  59.9  69.001 69.001 79  79  80  80  80  80  80
-    {case="b"}  _  _   _       _      _  _   _   _  37      37      37     37     37    37    30     30     30  30  30  30  30  30  30
+  {case="a"}  _  _  10.001  10.001  0  0  30  30  39.999  39.999  49.99  49.99  59.9  59.9  69.001 69.001 79  79  80  80  80  80  80
+  {case="b"}  _  _   _       _      _  _   _   _  37      37      37     37     37    37    30     30     30  30  30  30  30  30  30
 
 eval instant at 40s start_timestamp(series)
-    {case="a"} 39.999
-    {case="b"} 37
+  {case="a"} 39.999
+  {case="b"} 37
 
 # The start timestamp of the sample found by the offset is returned.
 eval instant at 40s start_timestamp(series offset 10s)
-    {case="a"} 30
+  {case="a"} 30
 
 # The @ modifier returns a point at every step.
 eval instant at 0s start_timestamp(series @ 40)
-    {case="a"} 39.999
-    {case="b"} 37
+  {case="a"} 39.999
+  {case="b"} 37
 
 eval range from 0s to 20s step 10s start_timestamp(series @ 40)
-    {case="a"} 39.999 39.999 39.999
-    {case="b"} 37 37 37
+  {case="a"} 39.999 39.999 39.999
+  {case="b"} 37 37 37
 
 # The start timestamp data is lost if the input is an expression.
 eval range from 10s to 50s step 10s start_timestamp(series * 1)
-    # no results
+  # no results
 
 eval range from 10s to 50s step 10s start_timestamp(abs(series))
-    # no results
+  # no results
 
 # The result can be used by other functions.
 eval instant at 40s start_timestamp(series{case="a"}) + 1
-    {case="a"} 40.999
+  {case="a"} 40.999
 
 eval instant at 40s sum(start_timestamp(series))
-    {} 76.999
+  {} 76.999
 
 clear
 
 # A stale sample has no start timestamp.
 load 10s
-    stale_series{case="s"}@st  -5s -5s -5s
-    stale_series{case="s"}      1  stale 3
+  stale_series{case="s"}@st  -5s -5s -5s
+  stale_series{case="s"}      1  stale 3
 
 eval instant at 10s start_timestamp(stale_series)
-    # no results
+  # no results
 
 eval instant at 20s start_timestamp(stale_series)
-    {case="s"} 15
+  {case="s"} 15
 
 clear
 
 # A series without start timestamps has a start timestamp of zero.
 load 10s
-    no_st{case="n"}  1 2 3
+  no_st{case="n"}  1 2 3
 
 eval instant at 20s start_timestamp(no_st)
-    {case="n"} 0
+  {case="n"} 0
 
 clear
 
 # The smoothed modifier doesn't change the result.
 load 10s
-    smoothed_series{case="m"}@st  -5s -5s -5s
-    smoothed_series{case="m"}      1   2   3
+  smoothed_series{case="m"}@st  -5s -5s -5s
+  smoothed_series{case="m"}      1   2   3
 
 eval instant at 15s start_timestamp(smoothed_series smoothed)
-    {case="m"} 5
+  {case="m"} 5
 
 eval instant at 20s start_timestamp(smoothed_series smoothed)
-    {case="m"} 15
+  {case="m"} 15
 
 clear
 
 # A float followed by a histogram doesn't drop the point with the smoothed modifier, as no values are interpolated.
 load 10s
-    mixed_series{case="x"}@st  -5s -5s
-    mixed_series{case="x"}      1 {{sum:2 count:2}}
+  mixed_series{case="x"}@st  -5s -5s
+  mixed_series{case="x"}      1 {{sum:2 count:2}}
 
 eval instant at 15s start_timestamp(mixed_series smoothed)
-    {case="x"} 5
+  {case="x"} 5
