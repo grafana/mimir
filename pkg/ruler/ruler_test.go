@@ -1343,6 +1343,61 @@ func TestSharding(t *testing.T) {
 	}
 }
 
+// startRulersForNotifySyncRulesAsync starts rulers that share a filesystem backed rule store and an in-memory ring.
+// The rulers sync only at startup and after NotifySyncRulesAsync(). It must run in a synctest bubble.
+func startRulersForNotifySyncRulesAsync(t *testing.T, numRulers int, limits RulesLimits) (rulestore.RuleStore, []*Ruler, []*prometheus.Registry) {
+	logger := log.NewNopLogger()
+	rulerAddrMap := map[string]*Ruler{}
+
+	// Create a filesystem backed storage.
+	bucketCfg := bucket.Config{StorageBackendConfig: bucket.StorageBackendConfig{Backend: "filesystem", Filesystem: filesystem.Config{Directory: t.TempDir()}}}
+	bucketClient, err := bucket.NewClient(t.Context(), bucketCfg, "ruler-storage", logger, nil)
+	require.NoError(t, err)
+
+	store := bucketclient.NewBucketRuleStore(bucketClient, nil, logger)
+
+	// Create an in-memory ring backend.
+	kvStore, cleanUp := consul.NewInMemoryClient(ring.GetCodec(), logger, nil)
+	t.Cleanup(func() { assert.NoError(t, cleanUp.Close()) })
+
+	// Create rulers. The rulers are configured with a very long polling interval
+	// so that they will not trigger after the initial sync. Once the ruler has started,
+	// the initial sync already occurred.
+	rulers := make([]*Ruler, numRulers)
+	regs := make([]*prometheus.Registry, numRulers)
+
+	for i := 0; i < len(rulers); i++ {
+		rulerAddr := fmt.Sprintf("ruler-%d", i)
+
+		rulerCfg := defaultRulerConfig(t)
+		rulerCfg.PollInterval = time.Hour
+		rulerCfg.OutboundSyncQueuePollInterval = 100 * time.Millisecond
+		rulerCfg.InboundSyncQueuePollInterval = 100 * time.Millisecond
+		rulerCfg.Ring.NumTokens = 128
+		rulerCfg.Ring.Common.InstanceID = rulerAddr
+		rulerCfg.Ring.Common.InstanceAddr = rulerAddr
+		rulerCfg.Ring.Common.KVStore = kv.Config{Mock: kvStore}
+
+		regs[i] = prometheus.NewPedanticRegistry()
+		rulers[i] = prepareRuler(t, rulerCfg, store, withRulerAddrMap(rulerAddrMap), withRulerAddrAutomaticMapping(), withLimits(limits), withStart(), withPrometheusRegisterer(regs[i]))
+		// Wait for run() to read the ring before the next ruler joins.
+		// Otherwise run() sees a ring change and does a first-run sync.
+		synctest.Wait()
+	}
+
+	// Pre-condition check: each ruler should have synced the rules once (at startup).
+	for _, reg := range regs {
+		verifySyncRulesMetrics(t, reg, 1, 0)
+	}
+
+	// Pre-condition check: each ruler should have an updated view over the ring.
+	for _, reg := range regs {
+		verifyRingMembersMetric(t, reg, numRulers)
+	}
+
+	return store, rulers, regs
+}
+
 func TestRuler_NotifySyncRulesAsync_ShouldTriggerRulesSyncingOnAllRulersWhenEnabled(t *testing.T) {
 	const (
 		numRulers     = 2
@@ -1405,61 +1460,11 @@ func TestRuler_NotifySyncRulesAsync_ShouldTriggerRulesSyncingOnAllRulersWhenEnab
 			for name, tc := range testCases {
 				t.Run(name, func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
-						var (
-							ctx          = context.Background()
-							logger       = log.NewNopLogger()
-							rulerAddrMap = map[string]*Ruler{}
-						)
-
-						// Create a filesystem backed storage.
-						bucketCfg := bucket.Config{StorageBackendConfig: bucket.StorageBackendConfig{Backend: "filesystem", Filesystem: filesystem.Config{Directory: t.TempDir()}}}
-						bucketClient, err := bucket.NewClient(ctx, bucketCfg, "ruler-storage", logger, nil)
-						require.NoError(t, err)
-
-						store := bucketclient.NewBucketRuleStore(bucketClient, nil, logger)
-
-						// Create an in-memory ring backend.
-						kvStore, cleanUp := consul.NewInMemoryClient(ring.GetCodec(), logger, nil)
-						t.Cleanup(func() { assert.NoError(t, cleanUp.Close()) })
-
-						// Create rulers. The rulers are configured with a very long polling interval
-						// so that they will not trigger after the initial sync. Once the ruler has started,
-						// the initial sync already occurred.
-						rulers := make([]*Ruler, numRulers)
-						regs := make([]*prometheus.Registry, numRulers)
-
-						for i := 0; i < len(rulers); i++ {
-							rulerAddr := fmt.Sprintf("ruler-%d", i)
-
-							rulerCfg := defaultRulerConfig(t)
-							rulerCfg.PollInterval = time.Hour
-							rulerCfg.OutboundSyncQueuePollInterval = 100 * time.Millisecond
-							rulerCfg.InboundSyncQueuePollInterval = 100 * time.Millisecond
-							rulerCfg.Ring.NumTokens = 128
-							rulerCfg.Ring.Common.InstanceID = rulerAddr
-							rulerCfg.Ring.Common.InstanceAddr = rulerAddr
-							rulerCfg.Ring.Common.KVStore = kv.Config{Mock: kvStore}
-
-							limits := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
-								defaults.RulerTenantShardSize = rulerShardSize
-							})
-
-							regs[i] = prometheus.NewPedanticRegistry()
-							rulers[i] = prepareRuler(t, rulerCfg, store, withRulerAddrMap(rulerAddrMap), withRulerAddrAutomaticMapping(), withLimits(limits), withStart(), withPrometheusRegisterer(regs[i]))
-							// Wait for run() to read the ring before the next ruler joins.
-							// Otherwise run() sees a ring change and does a first-run sync.
-							synctest.Wait()
-						}
-
-						// Pre-condition check: each ruler should have synced the rules once (at startup).
-						for _, reg := range regs {
-							verifySyncRulesMetrics(t, reg, 1, 0)
-						}
-
-						// Pre-condition check: each ruler should have an updated view over the ring.
-						for _, reg := range regs {
-							verifyRingMembersMetric(t, reg, 2)
-						}
+						ctx := t.Context()
+						limits := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
+							defaults.RulerTenantShardSize = rulerShardSize
+						})
+						store, rulers, regs := startRulersForNotifySyncRulesAsync(t, numRulers, limits)
 
 						// Call NotifySyncRulesAsync() on 1 ruler, and wait until each ruler has synced the expected rule groups.
 						apiChangeSyncs := 0
@@ -1683,62 +1688,14 @@ func TestRuler_NotifySyncRulesAsync_ShouldTriggerRulesSyncingAndCorrectlyHandleT
 	)
 
 	synctest.Test(t, func(t *testing.T) {
-		var (
-			ctx          = context.Background()
-			logger       = log.NewNopLogger()
-			rulerAddrMap = map[string]*Ruler{}
-		)
-
-		// Create a filesystem backed storage.
-		bucketCfg := bucket.Config{StorageBackendConfig: bucket.StorageBackendConfig{Backend: "filesystem", Filesystem: filesystem.Config{Directory: t.TempDir()}}}
-		bucketClient, err := bucket.NewClient(ctx, bucketCfg, "ruler-storage", logger, nil)
-		require.NoError(t, err)
-
-		store := bucketclient.NewBucketRuleStore(bucketClient, nil, logger)
-
-		// Create an in-memory ring backend.
-		kvStore, cleanUp := consul.NewInMemoryClient(ring.GetCodec(), logger, nil)
-		t.Cleanup(func() { assert.NoError(t, cleanUp.Close()) })
+		ctx := t.Context()
 
 		// Init tenant limits: ruler shuffle sharding disabled.
 		tenantLimits := map[string]*validation.Limits{userID: validation.MockDefaultLimits()}
 		tenantLimits[userID].RulerTenantShardSize = 0
 
-		// Create rulers. The rulers are configured with a very long polling interval
-		// so that they will not trigger after the initial sync. Once the ruler has started,
-		// the initial sync already occurred.
-		rulers := make([]*Ruler, numRulers)
-		regs := make([]*prometheus.Registry, numRulers)
-
-		for i := 0; i < len(rulers); i++ {
-			rulerAddr := fmt.Sprintf("ruler-%d", i)
-
-			rulerCfg := defaultRulerConfig(t)
-			rulerCfg.PollInterval = time.Hour
-			rulerCfg.OutboundSyncQueuePollInterval = 100 * time.Millisecond
-			rulerCfg.InboundSyncQueuePollInterval = 100 * time.Millisecond
-			rulerCfg.Ring.NumTokens = 128
-			rulerCfg.Ring.Common.InstanceID = rulerAddr
-			rulerCfg.Ring.Common.InstanceAddr = rulerAddr
-			rulerCfg.Ring.Common.KVStore = kv.Config{Mock: kvStore}
-
-			limits := validation.NewOverrides(*validation.MockDefaultLimits(), validation.NewMockTenantLimits(tenantLimits))
-			regs[i] = prometheus.NewPedanticRegistry()
-			rulers[i] = prepareRuler(t, rulerCfg, store, withRulerAddrMap(rulerAddrMap), withRulerAddrAutomaticMapping(), withLimits(limits), withStart(), withPrometheusRegisterer(regs[i]))
-			// Wait for run() to read the ring before the next ruler joins.
-			// Otherwise run() sees a ring change and does a first-run sync.
-			synctest.Wait()
-		}
-
-		// Pre-condition check: each ruler should have synced the rules once (at startup).
-		for _, reg := range regs {
-			verifySyncRulesMetrics(t, reg, 1, 0)
-		}
-
-		// Pre-condition check: each ruler should have an updated view over the ring.
-		for _, reg := range regs {
-			verifyRingMembersMetric(t, reg, 2)
-		}
+		limits := validation.NewOverrides(*validation.MockDefaultLimits(), validation.NewMockTenantLimits(tenantLimits))
+		store, rulers, regs := startRulersForNotifySyncRulesAsync(t, numRulers, limits)
 
 		// Create some rule groups in the storage.
 		for i := 0; i < numRuleGroups; i++ {
@@ -1837,61 +1794,11 @@ func TestRuler_NotifySyncRulesAsync_ShouldNotTriggerRulesSyncingOnAllRulersWhenD
 	)
 
 	synctest.Test(t, func(t *testing.T) {
-		var (
-			ctx          = context.Background()
-			logger       = log.NewNopLogger()
-			rulerAddrMap = map[string]*Ruler{}
-		)
-
-		// Create a filesystem backed storage.
-		bucketCfg := bucket.Config{StorageBackendConfig: bucket.StorageBackendConfig{Backend: "filesystem", Filesystem: filesystem.Config{Directory: t.TempDir()}}}
-		bucketClient, err := bucket.NewClient(ctx, bucketCfg, "ruler-storage", logger, nil)
-		require.NoError(t, err)
-
-		store := bucketclient.NewBucketRuleStore(bucketClient, nil, logger)
-
-		// Create an in-memory ring backend.
-		kvStore, cleanUp := consul.NewInMemoryClient(ring.GetCodec(), logger, nil)
-		t.Cleanup(func() { assert.NoError(t, cleanUp.Close()) })
-
-		// Create rulers. The rulers are configured with a very long polling interval
-		// so that they will not trigger after the initial sync. Once the ruler has started,
-		// the initial sync already occurred.
-		rulers := make([]*Ruler, numRulers)
-		regs := make([]*prometheus.Registry, numRulers)
-
-		for i := 0; i < len(rulers); i++ {
-			rulerAddr := fmt.Sprintf("ruler-%d", i)
-
-			rulerCfg := defaultRulerConfig(t)
-			rulerCfg.PollInterval = time.Hour
-			rulerCfg.OutboundSyncQueuePollInterval = 100 * time.Millisecond
-			rulerCfg.InboundSyncQueuePollInterval = 100 * time.Millisecond
-			rulerCfg.Ring.NumTokens = 128
-			rulerCfg.Ring.Common.InstanceID = rulerAddr
-			rulerCfg.Ring.Common.InstanceAddr = rulerAddr
-			rulerCfg.Ring.Common.KVStore = kv.Config{Mock: kvStore}
-
-			limits := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
-				defaults.RulerSyncRulesOnChangesEnabled = false
-			})
-
-			regs[i] = prometheus.NewPedanticRegistry()
-			rulers[i] = prepareRuler(t, rulerCfg, store, withLimits(limits), withRulerAddrMap(rulerAddrMap), withRulerAddrAutomaticMapping(), withStart(), withPrometheusRegisterer(regs[i]))
-			// Wait for run() to read the ring before the next ruler joins.
-			// Otherwise run() sees a ring change and does a first-run sync.
-			synctest.Wait()
-		}
-
-		// Pre-condition check: each ruler should have synced the rules once (at startup).
-		for _, reg := range regs {
-			verifySyncRulesMetrics(t, reg, 1, 0)
-		}
-
-		// Pre-condition check: each ruler should have an updated view over the ring.
-		for _, reg := range regs {
-			verifyRingMembersMetric(t, reg, 2)
-		}
+		ctx := t.Context()
+		limits := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
+			defaults.RulerSyncRulesOnChangesEnabled = false
+		})
+		store, rulers, regs := startRulersForNotifySyncRulesAsync(t, numRulers, limits)
 
 		// Create some rule groups in the storage.
 		for i := 0; i < numRuleGroups; i++ {
