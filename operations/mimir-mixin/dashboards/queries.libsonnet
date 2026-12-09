@@ -509,7 +509,21 @@ local filename = 'mimir-queries.json';
           |||
         ),
       )
-      .splitIntoLines([4, 3])
+      .addPanel(
+        $.timeseriesPanel('Slab 2 age per %s' % $._config.per_instance_label) +
+        $.queryPanel(
+          'max by (%s) (memcached_slab_items_age_seconds{%s, slab="2"})' % [$._config.per_instance_label, $.jobMatcher($._config.job_names.memcached_cardinality)],
+          '{{%s}}' % $._config.per_instance_label,
+        ) +
+        { fieldConfig+: { defaults+: { unit: 's', min: 0 } } } +
+        $.panelDescription(
+          'Slab 2 age per %s' % $._config.per_instance_label,
+          |||
+            The number of seconds that the oldest item has been in slab class 2 of each instance.
+          |||
+        ),
+      )
+      .splitIntoLines([4, 4])
     )
     .addRow(
       $.row('Query-frontend – query sharding')
