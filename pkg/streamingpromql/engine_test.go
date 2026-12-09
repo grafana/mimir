@@ -106,8 +106,7 @@ func TestUnsupportedPromQLFeatures(t *testing.T) {
 		// The grammar also accepts fill_left and fill_right together.
 		"left_vector + on(__name__, instance) fill_left(0) fill_right(0) right_vector": "'fill' modifier with __name__ in the 'on' clause",
 
-		"start_timestamp(some_metric smoothed)": "'start_timestamp' function with the smoothed modifier",
-		"integral(some_metric[1m])":             "'integral' function",
+		"integral(some_metric[1m])": "'integral' function",
 	}
 
 	for expression, expectedError := range unsupportedExpressions {

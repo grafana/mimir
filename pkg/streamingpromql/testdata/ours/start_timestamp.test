@@ -65,3 +65,26 @@ load 10s
 
 eval instant at 20s start_timestamp(no_st)
     {case="n"} 0
+
+clear
+
+# The smoothed modifier doesn't change the result.
+load 10s
+    smoothed_series{case="m"}@st  -5s -5s -5s
+    smoothed_series{case="m"}      1   2   3
+
+eval instant at 15s start_timestamp(smoothed_series smoothed)
+    {case="m"} 5
+
+eval instant at 20s start_timestamp(smoothed_series smoothed)
+    {case="m"} 15
+
+clear
+
+# A float followed by a histogram doesn't drop the point with the smoothed modifier, as no values are interpolated.
+load 10s
+    mixed_series{case="x"}@st  -5s -5s
+    mixed_series{case="x"}      1 {{sum:2 count:2}}
+
+eval instant at 15s start_timestamp(mixed_series smoothed)
+    {case="x"} 5
