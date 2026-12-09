@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -319,6 +320,74 @@ func TestBucketStores_SyncBlocks(t *testing.T) {
 	))
 
 	assert.Greater(t, testutil.ToFloat64(stores.syncLastSuccess), float64(0))
+}
+
+func TestBucketStores_SyncBlocksShouldTrackTheStartOfTheLastSuccessfulSync(t *testing.T) {
+	const userID = "user-1"
+
+	cfg := prepareStorageConfig(t)
+	storageDir := t.TempDir()
+	generateStorageBlock(t, storageDir, userID, "series_1", 10, 100, 15)
+	bucket, err := filesystem.NewBucketClient(filesystem.Config{Directory: storageDir})
+	require.NoError(t, err)
+	createBucketIndex(t, bucket, userID)
+
+	// The shard sizes are read when the owned tenants are resolved, so the start must not be later than that.
+	strategy := &filterUsersTimeStrategy{ShardingStrategy: newNoShardingStrategy()}
+	stores, err := NewBucketStores(cfg, "", strategy, bucket, nil, defaultLimitsOverrides(t), log.NewNopLogger(), prometheus.NewPedanticRegistry())
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(t.Context(), stores))
+	t.Cleanup(func() {
+		require.NoError(t, services.StopAndAwaitTerminated(context.Background(), stores))
+	})
+
+	start := func() time.Time {
+		seconds := testutil.ToFloat64(stores.syncLastSuccessStart)
+		return time.Unix(0, int64(seconds*1e9))
+	}
+
+	before := time.Now()
+	require.NoError(t, stores.SyncBlocks(t.Context()))
+	after := time.Now()
+
+	synced := start()
+	assert.False(t, synced.Before(before.Add(-time.Microsecond)), "the sync start %s should not be before the sync was requested at %s", synced, before)
+	assert.False(t, synced.After(strategy.lastFilterUsers().Add(time.Microsecond)), "the sync start %s should not be after the owned tenants were resolved at %s", synced, strategy.lastFilterUsers())
+	assert.False(t, synced.After(after))
+	assert.LessOrEqual(t, float64(synced.UnixNano())/1e9, testutil.ToFloat64(stores.syncLastSuccess))
+
+	// A failed sync keeps the start of the last successful one.
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Error(t, stores.SyncBlocks(canceled))
+	assert.Equal(t, synced, start())
+
+	require.NoError(t, stores.SyncBlocks(t.Context()))
+	assert.True(t, start().After(synced))
+}
+
+type filterUsersTimeStrategy struct {
+	ShardingStrategy
+
+	mtx sync.Mutex
+	at  time.Time
+}
+
+func (s *filterUsersTimeStrategy) FilterUsers(ctx context.Context, userIDs []string) ([]string, error) {
+	s.mtx.Lock()
+	s.at = time.Now()
+	s.mtx.Unlock()
+
+	// Make the gap between resolving the owned tenants and the rest of the sync measurable.
+	time.Sleep(20 * time.Millisecond)
+
+	return s.ShardingStrategy.FilterUsers(ctx, userIDs)
+}
+
+func (s *filterUsersTimeStrategy) lastFilterUsers() time.Time {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	return s.at
 }
 
 func TestBucketStores_ownedUsers(t *testing.T) {

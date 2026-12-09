@@ -62,7 +62,7 @@ func TestShuffleShardingStrategy(t *testing.T) {
 	tests := map[string]struct {
 		replicationFactor  int
 		dynamicReplication bool
-		limits             ShardingLimits
+		limits             TwoStageShardingLimits
 		setupRing          func(*ring.Desc)
 		prevLoadedBlocks   map[string]map[ulid.ULID]struct{}
 		expectedUsers      []usersExpectation
@@ -389,6 +389,95 @@ func TestShuffleShardingStrategy(t *testing.T) {
 				{instanceID: "instance-2", instanceAddr: "127.0.0.2", blocks: []ulid.ULID{block2, block4}},
 			},
 		},
+		"two ACTIVE instances in the ring with RF = 1, SS = 1 and secondary SS = 2 (should sync the blocks owned in the secondary shard too)": {
+			replicationFactor:  1,
+			dynamicReplication: false,
+			limits:             &shardingLimitsMock{storeGatewayTenantShardSize: 1, storeGatewayTenantShardSizeSecondary: 2},
+			setupRing: func(r *ring.Desc) {
+				r.AddIngester("instance-1", "127.0.0.1", "", []uint32{block1Hash + 1, block3Hash + 1}, ring.ACTIVE, registeredAt, false, time.Time{}, nil)
+				r.AddIngester("instance-2", "127.0.0.2", "", []uint32{block2Hash + 1, block4Hash + 1}, ring.ACTIVE, registeredAt, false, time.Time{}, nil)
+			},
+			expectedUsers: []usersExpectation{
+				{instanceID: "instance-1", instanceAddr: "127.0.0.1", users: []string{userID}},
+				{instanceID: "instance-2", instanceAddr: "127.0.0.2", users: []string{userID}},
+			},
+			expectedBlocks: []blocksExpectation{
+				{instanceID: "instance-1", instanceAddr: "127.0.0.1", blocks: []ulid.ULID{block1, block2, block3, block4}},
+				{instanceID: "instance-2", instanceAddr: "127.0.0.2", blocks: []ulid.ULID{block2, block4}},
+			},
+		},
+		"two ACTIVE instances in the ring with RF = 1, SS = 1 and secondary SS = 2 (should keep the previously loaded blocks owned in the secondary shard)": {
+			replicationFactor:  1,
+			dynamicReplication: false,
+			limits:             &shardingLimitsMock{storeGatewayTenantShardSize: 1, storeGatewayTenantShardSizeSecondary: 2},
+			setupRing: func(r *ring.Desc) {
+				r.AddIngester("instance-1", "127.0.0.1", "", []uint32{block1Hash + 1, block3Hash + 1}, ring.ACTIVE, registeredAt, false, time.Time{}, nil)
+				r.AddIngester("instance-2", "127.0.0.2", "", []uint32{block2Hash + 1, block4Hash + 1}, ring.ACTIVE, registeredAt, false, time.Time{}, nil)
+			},
+			prevLoadedBlocks: map[string]map[ulid.ULID]struct{}{
+				"instance-2": {block2: {}, block4: {}},
+			},
+			expectedUsers: []usersExpectation{
+				{instanceID: "instance-2", instanceAddr: "127.0.0.2", users: []string{userID}},
+			},
+			expectedBlocks: []blocksExpectation{
+				{instanceID: "instance-2", instanceAddr: "127.0.0.2", blocks: []ulid.ULID{block2, block4}},
+			},
+		},
+		"two ACTIVE instances in the ring with RF = 1, SS = 2 and secondary SS = 1 (should sync the blocks owned in either shard)": {
+			replicationFactor:  1,
+			dynamicReplication: false,
+			limits:             &shardingLimitsMock{storeGatewayTenantShardSize: 2, storeGatewayTenantShardSizeSecondary: 1},
+			setupRing: func(r *ring.Desc) {
+				r.AddIngester("instance-1", "127.0.0.1", "", []uint32{block1Hash + 1, block3Hash + 1}, ring.ACTIVE, registeredAt, false, time.Time{}, nil)
+				r.AddIngester("instance-2", "127.0.0.2", "", []uint32{block2Hash + 1, block4Hash + 1}, ring.ACTIVE, registeredAt, false, time.Time{}, nil)
+			},
+			expectedUsers: []usersExpectation{
+				{instanceID: "instance-1", instanceAddr: "127.0.0.1", users: []string{userID}},
+				{instanceID: "instance-2", instanceAddr: "127.0.0.2", users: []string{userID}},
+			},
+			expectedBlocks: []blocksExpectation{
+				{instanceID: "instance-1", instanceAddr: "127.0.0.1", blocks: []ulid.ULID{block1, block2, block3, block4}},
+				{instanceID: "instance-2", instanceAddr: "127.0.0.2", blocks: []ulid.ULID{block2, block4}},
+			},
+		},
+		"two ACTIVE instances and a PENDING one in the ring with RF = 1, SS = 1 and secondary SS = 3 (should keep the previously loaded blocks if the owner lookup in the secondary shard fails)": {
+			replicationFactor:  1,
+			dynamicReplication: false,
+			limits:             &shardingLimitsMock{storeGatewayTenantShardSize: 1, storeGatewayTenantShardSizeSecondary: 3},
+			setupRing: func(r *ring.Desc) {
+				r.AddIngester("instance-1", "127.0.0.1", "", []uint32{block1Hash + 1, block3Hash + 1}, ring.ACTIVE, registeredAt, false, time.Time{}, nil)
+				r.AddIngester("instance-2", "127.0.0.2", "", []uint32{block2Hash + 1}, ring.ACTIVE, registeredAt, false, time.Time{}, nil)
+				r.AddIngester("instance-3", "127.0.0.3", "", []uint32{block4Hash + 1}, ring.PENDING, registeredAt, false, time.Time{}, nil)
+			},
+			prevLoadedBlocks: map[string]map[ulid.ULID]struct{}{
+				"instance-2": {block2: {}, block4: {}},
+			},
+			expectedUsers: []usersExpectation{
+				{instanceID: "instance-2", instanceAddr: "127.0.0.2", users: []string{userID}},
+			},
+			expectedBlocks: []blocksExpectation{
+				{instanceID: "instance-2", instanceAddr: "127.0.0.2", blocks: []ulid.ULID{block2, block4}},
+			},
+		},
+		"two ACTIVE instances in the ring with RF = 1 and SS = 1 (should unload the previously loaded blocks once the secondary shard is removed)": {
+			replicationFactor:  1,
+			dynamicReplication: false,
+			limits:             &shardingLimitsMock{storeGatewayTenantShardSize: 1},
+			setupRing: func(r *ring.Desc) {
+				r.AddIngester("instance-1", "127.0.0.1", "", []uint32{block1Hash + 1, block3Hash + 1}, ring.ACTIVE, registeredAt, false, time.Time{}, nil)
+				r.AddIngester("instance-2", "127.0.0.2", "", []uint32{block2Hash + 1, block4Hash + 1}, ring.ACTIVE, registeredAt, false, time.Time{}, nil)
+			},
+			prevLoadedBlocks: map[string]map[ulid.ULID]struct{}{
+				"instance-2": {block2: {}, block4: {}},
+			},
+			expectedUsers: []usersExpectation{
+				{instanceID: "instance-2", instanceAddr: "127.0.0.2", users: nil},
+			},
+			expectedBlocks: []blocksExpectation{
+				{instanceID: "instance-2", instanceAddr: "127.0.0.2", blocks: []ulid.ULID{}},
+			},
+		},
 	}
 
 	for testName, testData := range tests {
@@ -498,6 +587,9 @@ func TestShuffleShardingStrategy(t *testing.T) {
 type shardingLimitsMock struct {
 	storeGatewayTenantShardSize        int
 	storeGatewayTenantShardSizePerZone int
+
+	storeGatewayTenantShardSizeSecondary        int
+	storeGatewayTenantShardSizePerZoneSecondary int
 }
 
 func (m *shardingLimitsMock) StoreGatewayTenantShardSize(_ string) int {
@@ -506,6 +598,14 @@ func (m *shardingLimitsMock) StoreGatewayTenantShardSize(_ string) int {
 
 func (m *shardingLimitsMock) StoreGatewayTenantShardSizePerZone(_ string) int {
 	return m.storeGatewayTenantShardSizePerZone
+}
+
+func (m *shardingLimitsMock) StoreGatewayTenantShardSizeSecondary(_ string) int {
+	return m.storeGatewayTenantShardSizeSecondary
+}
+
+func (m *shardingLimitsMock) StoreGatewayTenantShardSizePerZoneSecondary(_ string) int {
+	return m.storeGatewayTenantShardSizePerZoneSecondary
 }
 
 // TestShuffleShardingStrategy_RFMigration tests that during zone-aware replication factor migrations,
@@ -990,7 +1090,7 @@ func createBlockMetas(withDynamicReplication bool, blocks []ulid.ULID) map[ulid.
 }
 
 // captureState captures the state for all instances.
-func captureState(t *testing.T, ctx context.Context, r *ring.Ring, instances []instanceDef, replicationFactor int, limits ShardingLimits, userIDs []string, blocks []ulid.ULID, dynamicReplication bool) map[string]instanceState {
+func captureState(t *testing.T, ctx context.Context, r *ring.Ring, instances []instanceDef, replicationFactor int, limits TwoStageShardingLimits, userIDs []string, blocks []ulid.ULID, dynamicReplication bool) map[string]instanceState {
 	t.Helper()
 
 	state := make(map[string]instanceState)
@@ -1072,4 +1172,67 @@ func getInstanceIDs(instances ...[]instanceDef) []string {
 		}
 	}
 	return ids
+}
+
+func TestSecondaryShuffleShardingSubring(t *testing.T) {
+	ctx := context.Background()
+	store, closer := consul.NewInMemoryClient(ring.GetCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+	// 2 zones with 3 instances each.
+	require.NoError(t, store.CAS(ctx, "test", func(interface{}) (interface{}, bool, error) {
+		d := ring.NewDesc()
+		for _, zone := range []string{"zone-a", "zone-b"} {
+			for i := 0; i < 3; i++ {
+				id := fmt.Sprintf("%s-%d", zone, i)
+				d.AddIngester(id, id, zone, []uint32{uint32(len(id)*1000 + i*100 + int(zone[5]))}, ring.ACTIVE, time.Now(), false, time.Time{}, nil)
+			}
+		}
+		return d, true, nil
+	}))
+
+	r, err := ring.NewWithStoreClientAndStrategy(ring.Config{ReplicationFactor: 1, HeartbeatTimeout: time.Minute, ZoneAwarenessEnabled: true}, "test", "test", store, ring.NewIgnoreUnhealthyInstancesReplicationStrategy(), nil, log.NewNopLogger())
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(ctx, r))
+	t.Cleanup(func() { _ = services.StopAndAwaitTerminated(ctx, r) })
+	require.NoError(t, ring.WaitInstanceState(ctx, r, "zone-a-0", ring.ACTIVE))
+
+	tests := map[string]struct {
+		limits            *shardingLimitsMock
+		expectedNoSubring bool
+		expectedInstances int
+	}{
+		"no secondary shard size": {
+			limits:            &shardingLimitsMock{storeGatewayTenantShardSize: 4, storeGatewayTenantShardSizePerZone: 2},
+			expectedNoSubring: true,
+		},
+		"secondary shard size": {
+			limits:            &shardingLimitsMock{storeGatewayTenantShardSizeSecondary: 4},
+			expectedInstances: 4,
+		},
+		"secondary shard size per zone is multiplied by the number of zones": {
+			limits:            &shardingLimitsMock{storeGatewayTenantShardSizePerZoneSecondary: 2},
+			expectedInstances: 4,
+		},
+		"secondary shard size per zone takes precedence over the secondary shard size": {
+			limits:            &shardingLimitsMock{storeGatewayTenantShardSizeSecondary: 2, storeGatewayTenantShardSizePerZoneSecondary: 3},
+			expectedInstances: 6,
+		},
+		"a secondary shard size greater than the number of instances includes all of them": {
+			limits:            &shardingLimitsMock{storeGatewayTenantShardSizeSecondary: 1000},
+			expectedInstances: 6,
+		},
+	}
+
+	for name, testData := range tests {
+		t.Run(name, func(t *testing.T) {
+			subring := secondaryShuffleShardingSubring(r, "user-1", testData.limits)
+			if testData.expectedNoSubring {
+				assert.Nil(t, subring)
+				return
+			}
+			require.NotNil(t, subring)
+			assert.Equal(t, testData.expectedInstances, subring.InstancesCount())
+		})
+	}
 }
