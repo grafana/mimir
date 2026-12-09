@@ -1371,6 +1371,7 @@ func startRulersForNotifySyncRulesAsync(t *testing.T, numRulers int, limits Rule
 
 		rulerCfg := defaultRulerConfig(t)
 		rulerCfg.PollInterval = time.Hour
+		rulerCfg.RingCheckPeriod = time.Hour // No syncing on ring change.
 		rulerCfg.OutboundSyncQueuePollInterval = 100 * time.Millisecond
 		rulerCfg.InboundSyncQueuePollInterval = 100 * time.Millisecond
 		rulerCfg.Ring.NumTokens = 128
