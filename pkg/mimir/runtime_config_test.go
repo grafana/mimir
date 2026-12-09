@@ -330,10 +330,21 @@ comp_epochs:
 		requireEqualEpochs(t, epochsWithMigratedPercent(25), loadedEpochs(t, runtimeCfg))
 	})
 
-	t.Run("comp epochs are rejected when compartments are disabled", func(t *testing.T) {
+	t.Run("comp epochs load when compartments are disabled", func(t *testing.T) {
 		loader, _ := newLoader(0)
-		_, err := loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 0)))
-		require.ErrorIs(t, err, errCompEpochsRequireCompartments)
+		runtimeCfg, err := loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 0)))
+		require.NoError(t, err)
+		requireEqualEpochs(t, epochsWithMigratedPercent(0), loadedEpochs(t, runtimeCfg))
+	})
+
+	t.Run("comp epochs are checked against the maximum read compartments when compartments are disabled", func(t *testing.T) {
+		loader, _ := newLoader(0)
+		_, err := loader.load(strings.NewReader(fmt.Sprintf(`
+comp_epochs:
+  - type: static
+    read_compartments: %d
+`, compartments.MaxReadCompartments+1)))
+		require.ErrorIs(t, err, compartments.ErrEpochTooManyReadCompartments)
 	})
 
 	t.Run("invalid comp epochs are rejected", func(t *testing.T) {

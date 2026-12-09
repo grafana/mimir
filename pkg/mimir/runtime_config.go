@@ -29,8 +29,7 @@ import (
 )
 
 var (
-	errMultipleDocuments             = errors.New("the provided runtime configuration contains multiple documents")
-	errCompEpochsRequireCompartments = errors.New("comp epochs require compartments to be enabled")
+	errMultipleDocuments = errors.New("the provided runtime configuration contains multiple documents")
 )
 
 const (
@@ -183,10 +182,14 @@ func (l *runtimeConfigLoader) validateCompEpochs(epochs compartments.Epochs) err
 	if len(epochs) == 0 {
 		return nil
 	}
+	// The comp epochs can be configured before compartments are enabled. When compartments are
+	// disabled, read.num-compartments is usually not set, so the epochs are checked against the
+	// maximum read compartment count.
+	numReadCompartments := l.compartments.Read.NumCompartments
 	if !l.compartments.Enabled {
-		return errCompEpochsRequireCompartments
+		numReadCompartments = compartments.MaxReadCompartments
 	}
-	return epochs.Validate(l.compartments.Read.NumCompartments)
+	return epochs.Validate(numReadCompartments)
 }
 
 func (l *runtimeConfigLoader) exportCompEpochsHash(compEpochs compartments.Epochs) {
