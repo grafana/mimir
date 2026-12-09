@@ -120,7 +120,7 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 
 	f.IntVar(&cfg.MaxConcurrentRemoteReadQueries, "querier.max-concurrent-remote-read-queries", 2, "Maximum number of remote read queries that can be executed concurrently. 0 or negative values mean unlimited concurrency.")
 
-	f.BoolVar(&cfg.ExperimentalSearchAPIEnabled, "querier.experimental-search-api-enabled", false, "If set to true, enables the experimental streaming label/value search HTTP endpoints (/api/v1/search/{metric_names,label_names,label_values,metadata}). Mirrors Prometheus's experimental.search-api feature gate. Only Mimir provides /api/v1/search/metadata.")
+	f.BoolVar(&cfg.ExperimentalSearchAPIEnabled, "querier.experimental-search-api-enabled", false, "If set to true, enables the experimental streaming label/value search HTTP endpoints (/api/v1/search/{metric_names,label_names,label_values,metadata}). Mirrors Prometheus's experimental.search-api feature gate.")
 	f.BoolVar(&cfg.ExperimentalQueryCostAPIEnabled, "querier.experimental-query-cost-api-enabled", false, "Enable the experimental /api/v1/query_cost and /api/v1/query_range_cost endpoints to estimate query storage input without evaluating the query.")
 	f.DurationVar(&cfg.QueryCostEstimatedScrapeInterval, "querier.query-cost-estimated-scrape-interval", time.Minute, "Assumed scrape interval for experimental query cost estimates. Mimir cannot determine the actual scrape interval or native histogram size through bounded storage sampling.")
 

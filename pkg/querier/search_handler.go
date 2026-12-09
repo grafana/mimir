@@ -843,9 +843,6 @@ func SearchMetadataHandler(distributor Distributor, querierCfg Config, limits *v
 			if errors.Is(err, user.ErrTooManyOrgIDs) {
 				err = fmt.Errorf("metadata search does not support more than one tenant: %w", err)
 			}
-			if req.unknownParamsWarning != nil {
-				err = fmt.Errorf("%w; %w", err, req.unknownParamsWarning)
-			}
 			writeSearchBadRequest(w, err)
 			return
 		}

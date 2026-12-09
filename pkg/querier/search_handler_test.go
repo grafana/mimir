@@ -1078,6 +1078,10 @@ func TestSearchHandlers_UnknownParametersWarning(t *testing.T) {
 		valueResults := func(_ string, _ *streaminglabelvalues.Params, _ *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
 			return storage.NewSearchResultSetFromSliceAndError([]storage.SearchResult{sr("a", 1)}, nil, iterErr)
 		}
+		metadataDist := &mockDistributor{searchMetricsMetadataFn: func(context.Context, *streaminglabelvalues.Params, *storage.SearchHints) storage.SearchResultSet {
+			return storage.NewSearchResultSetFromSliceAndError([]storage.SearchResult{sr("a", 1)}, nil, iterErr)
+		}}
+		metadataDist.On("MetricsMetadata", mock.Anything, mock.Anything).Return([]scrape.MetricMetadata{{MetricFamily: "a", Type: model.MetricTypeGauge}}, nil)
 
 		for name, tc := range map[string]struct {
 			handler http.Handler
@@ -1094,6 +1098,10 @@ func TestSearchHandlers_UnknownParametersWarning(t *testing.T) {
 			"metric names": {
 				handler: SearchMetricNamesHandler(newSearchMockQueryable(&searchMockQuerier{valuesFn: valueResults}), enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()),
 				target:  "/api/v1/search/metric_names?search[]=a&fuz_alg=substring",
+			},
+			"metadata": {
+				handler: SearchMetadataHandler(metadataDist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()),
+				target:  "/api/v1/search/metadata?search=a&fuz_alg=substring",
 			},
 		} {
 			t.Run(fmt.Sprintf("%s, iteration error: %v", name, iterErr), func(t *testing.T) {
@@ -2374,17 +2382,6 @@ func TestSearchMetadataHandler_BadRequest(t *testing.T) {
 		assert.Equal(t, searchErrorEnvelope{Status: "error", ErrorType: "bad_data", Error: "metadata search does not support more than one tenant: multiple org IDs present"}, got)
 	})
 
-	t.Run("several tenants and unknown parameters", func(t *testing.T) {
-		r := httptest.NewRequest(http.MethodGet, "/api/v1/search/metadata?search=a&fuz_alg=x", nil)
-		r = r.WithContext(user.InjectOrgID(r.Context(), "a|b"))
-		w := httptest.NewRecorder()
-		SearchMetadataHandler(&mockDistributor{}, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, r)
-
-		require.Equal(t, http.StatusBadRequest, w.Code)
-		var got searchErrorEnvelope
-		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
-		assert.Equal(t, searchErrorEnvelope{Status: "error", ErrorType: "bad_data", Error: `metadata search does not support more than one tenant: multiple org IDs present; ignored unknown parameters: "fuz_alg"`}, got)
-	})
 }
 
 func TestSearchMetadataHandler_FeatureDisabled(t *testing.T) {

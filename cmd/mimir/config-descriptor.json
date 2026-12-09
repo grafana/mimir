@@ -2535,7 +2535,7 @@
           "kind": "field",
           "name": "experimental_search_api_enabled",
           "required": false,
-          "desc": "If set to true, enables the experimental streaming label/value search HTTP endpoints (/api/v1/search/{metric_names,label_names,label_values,metadata}). Mirrors Prometheus's experimental.search-api feature gate. Only Mimir provides /api/v1/search/metadata.",
+          "desc": "If set to true, enables the experimental streaming label/value search HTTP endpoints (/api/v1/search/{metric_names,label_names,label_values,metadata}). Mirrors Prometheus's experimental.search-api feature gate.",
           "fieldValue": null,
           "fieldDefaultValue": false,
           "fieldFlag": "querier.experimental-search-api-enabled",

@@ -2137,8 +2137,7 @@ store_gateway_client:
 # (experimental) If set to true, enables the experimental streaming label/value
 # search HTTP endpoints
 # (/api/v1/search/{metric_names,label_names,label_values,metadata}). Mirrors
-# Prometheus's experimental.search-api feature gate. Only Mimir provides
-# /api/v1/search/metadata.
+# Prometheus's experimental.search-api feature gate.
 # CLI flag: -querier.experimental-search-api-enabled
 [experimental_search_api_enabled: <boolean> | default = false]
 

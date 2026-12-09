@@ -22,11 +22,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/scrape"
 	"github.com/prometheus/prometheus/storage"
 	v1 "github.com/prometheus/prometheus/web/api/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/querier"
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
 	"github.com/grafana/mimir/pkg/util/propagation"
@@ -260,12 +262,18 @@ func TestQuerierHandler_MetadataDefaultTimeRange(t *testing.T) {
 type searchMetadataTestDistributor struct {
 	// Distributor is nil: the test calls only the methods below.
 	Distributor
-	params *streaminglabelvalues.Params
+	params        *streaminglabelvalues.Params
+	metadataNames []string
 }
 
 func (d *searchMetadataTestDistributor) SearchMetricsMetadata(_ context.Context, params *streaminglabelvalues.Params, _ *storage.SearchHints) storage.SearchResultSet {
 	d.params = params
-	return storage.EmptySearchResultSet()
+	return storage.NewSearchResultSetFromSlice([]storage.SearchResult{{Value: "requests_total", Score: 1}}, nil)
+}
+
+func (d *searchMetadataTestDistributor) MetricsMetadata(_ context.Context, req *client.MetricsMetadataRequest) ([]scrape.MetricMetadata, error) {
+	d.metadataNames = req.MetricNames
+	return []scrape.MetricMetadata{{MetricFamily: "requests_total", Type: model.MetricTypeCounter, Help: "Total requests.", Unit: "requests"}}, nil
 }
 
 func TestQuerierHandler_SearchMetadataRoute(t *testing.T) {
@@ -283,7 +291,9 @@ func TestQuerierHandler_SearchMetadataRoute(t *testing.T) {
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 			require.NotNil(t, dist.params)
 			require.Equal(t, "requests", dist.params.Expression())
-			require.Equal(t, `{"status":"success","has_more":false,"returned":0}`+"\n", rec.Body.String())
+			require.Equal(t, []string{"requests_total"}, dist.metadataNames)
+			require.Equal(t, `{"results":[{"name":"requests_total","type":"counter","help":"Total requests.","unit":"requests"}]}`+"\n"+
+				`{"status":"success","has_more":false,"returned":1}`+"\n", rec.Body.String())
 		})
 	}
 }

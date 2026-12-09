@@ -12,11 +12,11 @@ clients perform substring / fuzzy filtering over label names and label
 values without materialising the full result set. Only Mimir provides
 `/api/v1/search/metadata`:
 
-| HTTP method  | Path                          | Returns                                                                         |
-| ------------ | ----------------------------- | ------------------------------------------------------------------------------- |
-| `GET`/`POST` | `/api/v1/search/metric_names` | Filtered, ordered list of metric names                                          |
-| `GET`/`POST` | `/api/v1/search/label_names`  | Filtered, ordered list of label names                                           |
-| `GET`/`POST` | `/api/v1/search/label_values` | Filtered, ordered list of label values                                          |
+| HTTP method  | Path                          | Returns                                                                                        |
+| ------------ | ----------------------------- | ---------------------------------------------------------------------------------------------- |
+| `GET`/`POST` | `/api/v1/search/metric_names` | Filtered, ordered list of metric names                                                         |
+| `GET`/`POST` | `/api/v1/search/label_names`  | Filtered, ordered list of label names                                                          |
+| `GET`/`POST` | `/api/v1/search/label_values` | Filtered, ordered list of label values                                                         |
 | `GET`/`POST` | `/api/v1/search/metadata`     | Metric family names whose name and help text match, with their type, help and unit information |
 
 Responses are batched with **NDJSON** (`application/x-ndjson`): one JSON object per line, flushed

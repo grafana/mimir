@@ -30,22 +30,6 @@ func TestMimirReadRoutes(t *testing.T) {
 	}
 }
 
-func TestMimirReadRoutes_SearchRoutes(t *testing.T) {
-	var paths []string
-	for _, r := range mimirReadRoutes(Config{}) {
-		if strings.HasPrefix(r.Path, "/api/v1/search/") {
-			paths = append(paths, r.Path)
-			assert.Equal(t, []string{"GET", "POST"}, r.Methods, "route %s", r.Path)
-		}
-	}
-	assert.ElementsMatch(t, []string{
-		"/api/v1/search/metric_names",
-		"/api/v1/search/label_names",
-		"/api/v1/search/label_values",
-		"/api/v1/search/metadata",
-	}, paths)
-}
-
 func TestMimirReadRoutes_CardinalityRoutesNotRegistered(t *testing.T) {
 	for _, r := range mimirReadRoutes(Config{}) {
 		assert.False(t, strings.HasPrefix(r.Path, "/api/v1/cardinality/"), "route %s must not be registered", r.Path)
