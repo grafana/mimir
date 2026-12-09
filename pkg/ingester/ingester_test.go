@@ -7838,7 +7838,7 @@ func TestIngester_createTSDB_BlockReloadInterval(t *testing.T) {
 
 	// The fake clock lets the TSDB background loop run for a full minute without the test waiting for it.
 	synctest.Test(t, func(t *testing.T) {
-		db, err := i.createTSDB(userID, 0)
+		db, err := i.createTSDB(userID, 0, true)
 		require.NoError(t, err)
 		// Close inside the bubble, so the TSDB background loop exits before synctest.Test returns.
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
