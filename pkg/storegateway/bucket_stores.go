@@ -267,6 +267,10 @@ func (u *BucketStores) syncUsersBlocksWithRetries(ctx context.Context, f func(co
 
 	var lastErr error
 	for retries.Ongoing() {
+		// Take the start timestamp before ownedUsers reads the sharding limits. If it was taken
+		// later (e.g. inside syncUsersBlocks), the limits could change between reading them and
+		// recording the timestamp, and we would wrongly conclude that a sync using the new limits
+		// had started at or after that time.
 		start := time.Now()
 
 		userIDs, err := u.ownedUsers(ctx)
