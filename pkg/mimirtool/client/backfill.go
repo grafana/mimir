@@ -277,6 +277,7 @@ func (c *MimirClient) uploadBlockFile(ctx context.Context, bkt objstore.BucketRe
 
 // GetBlockMeta reads meta.json from the bucket and adds (or replaces)
 // the thanos.files section with the list of files from the block in the bucket.
+// The list also includes no-compact-mark.json when the block has one.
 func GetBlockMeta(ctx context.Context, bkt objstore.BucketReader, blockID ulid.ULID) (block.Meta, error) {
 	var blockMeta block.Meta
 
@@ -323,6 +324,17 @@ func GetBlockMeta(ctx context.Context, bkt objstore.BucketReader, blockID ulid.U
 	})
 	if err != nil {
 		return blockMeta, errors.Wrapf(err, "failed to list chunks in %q", chunksPrefix)
+	}
+
+	markPath := path.Join(blockPrefix, block.NoCompactMarkFilename)
+	hasMark, err := bkt.Exists(ctx, markPath)
+	if err != nil {
+		return blockMeta, errors.Wrapf(err, "failed to check existence of %q", markPath)
+	}
+	if hasMark {
+		if err := appendFile(block.NoCompactMarkFilename); err != nil {
+			return blockMeta, err
+		}
 	}
 
 	return blockMeta, nil

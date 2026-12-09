@@ -63,6 +63,40 @@ func TestGetBlockMeta(t *testing.T) {
 	assert.Equal(t, int64(3), fileSizes["chunks/000002"])
 }
 
+func TestGetBlockMeta_IncludesNoCompactMark(t *testing.T) {
+	blockID := ulid.MustNew(1000, nil)
+	bkt := objstore.NewInMemBucket()
+
+	meta := block.Meta{
+		BlockMeta: tsdb.BlockMeta{
+			ULID:    blockID,
+			Version: 1,
+			MinTime: 100,
+			MaxTime: 200,
+		},
+	}
+	metaBytes, err := json.Marshal(meta)
+	require.NoError(t, err)
+	marker, err := json.Marshal(block.NoCompactMark{ID: blockID, Version: block.NoCompactMarkVersion1, Reason: block.ManualNoCompactReason})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	prefix := blockID.String()
+	require.NoError(t, bkt.Upload(ctx, prefix+"/meta.json", bytes.NewReader(metaBytes)))
+	require.NoError(t, bkt.Upload(ctx, prefix+"/index", bytes.NewReader(make([]byte, 1))))
+	require.NoError(t, bkt.Upload(ctx, prefix+"/chunks/000001", bytes.NewReader(make([]byte, 2))))
+	require.NoError(t, bkt.Upload(ctx, prefix+"/chunks/000002", bytes.NewReader(make([]byte, 3))))
+	require.NoError(t, bkt.Upload(ctx, prefix+"/"+block.NoCompactMarkFilename, bytes.NewReader(marker)))
+
+	result, err := GetBlockMeta(ctx, bkt, blockID)
+	require.NoError(t, err)
+
+	require.Len(t, result.Thanos.Files, 5)
+	last := result.Thanos.Files[len(result.Thanos.Files)-1]
+	assert.Equal(t, block.NoCompactMarkFilename, last.RelPath)
+	assert.Equal(t, int64(len(marker)), last.SizeBytes)
+}
+
 func TestGetBlockMeta_RejectsUnsupportedVersion(t *testing.T) {
 	blockID := ulid.MustNew(1000, nil)
 	bkt := objstore.NewInMemBucket()

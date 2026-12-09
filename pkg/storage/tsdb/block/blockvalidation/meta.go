@@ -41,9 +41,10 @@ func (e *MaxBlockInvalidSizeError) Error() string {
 const uploadSource = "upload"
 
 // AllowedRelPath matches the relative paths that may appear in
-// meta.Thanos.Files alongside the meta.json file itself. Any other path is
-// rejected by CheckMeta.
-var AllowedRelPath = regexp.MustCompile(`^(index|chunks/\d{6})$`)
+// meta.Thanos.Files alongside the meta.json file itself: the index, chunk
+// segments, and the optional no-compact marker. Any other path is rejected by
+// CheckMeta.
+var AllowedRelPath = regexp.MustCompile(`^(index|chunks/\d{6}|` + regexp.QuoteMeta(block.NoCompactMarkFilename) + `)$`)
 
 // CheckMetaOptions configures CheckMeta.
 type CheckMetaOptions struct {

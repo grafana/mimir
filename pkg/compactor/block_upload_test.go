@@ -2130,6 +2130,104 @@ func flipByteAt(t *testing.T, fname string, offset int64) {
 	require.NoError(t, err)
 }
 
+func TestMultitenantCompactor_BlockUploadWithNoCompactMark(t *testing.T) {
+	const tenantID = "test"
+	blockID := ulid.MustParse("01G3FZ0JWJYJC0ZM6Y9778P6KD")
+
+	marker, err := json.Marshal(block.NoCompactMark{ID: blockID, Version: block.NoCompactMarkVersion1, Reason: block.ManualNoCompactReason})
+	require.NoError(t, err)
+	indexData := []byte("index-content")
+	chunkData := []byte("chunk-content")
+
+	bkt := objstore.NewInMemBucket()
+	cfgProvider := newMockConfigProvider()
+	cfgProvider.blockUploadEnabled[tenantID] = true
+	c := &MultitenantCompactor{
+		logger:       log.NewNopLogger(),
+		bucketClient: block.BucketWithGlobalMarkers(bkt),
+		cfgProvider:  cfgProvider,
+		compactorCfg: Config{
+			BlockRanges: mimir_tsdb.DurationList{2 * time.Hour, 12 * time.Hour, 24 * time.Hour},
+		},
+		blockUploadBlocks: promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{tenantID}),
+		blockUploadBytes:  promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{tenantID}),
+		blockUploadFiles:  promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{tenantID}),
+	}
+
+	minTime := time.Now().UTC().Truncate(24 * time.Hour).Add(-24 * time.Hour).Add(time.Hour)
+	meta := block.Meta{
+		BlockMeta: tsdb.BlockMeta{
+			ULID:    blockID,
+			Version: block.TSDBVersion1,
+			MinTime: minTime.UnixMilli(),
+			MaxTime: minTime.Add(time.Hour).UnixMilli(),
+		},
+		Thanos: block.ThanosMeta{
+			Files: []block.File{
+				{RelPath: block.MetaFilename},
+				{RelPath: block.IndexFilename, SizeBytes: int64(len(indexData))},
+				{RelPath: "chunks/000001", SizeBytes: int64(len(chunkData))},
+				{RelPath: block.NoCompactMarkFilename, SizeBytes: int64(len(marker))},
+			},
+		},
+	}
+	metaJSON, err := json.Marshal(meta)
+	require.NoError(t, err)
+
+	run := func(handler http.HandlerFunc, target string, body []byte) {
+		t.Helper()
+
+		var rdr io.Reader
+		if body != nil {
+			rdr = bytes.NewReader(body)
+		}
+		r := httptest.NewRequest(http.MethodPost, target, rdr)
+		r = r.WithContext(user.InjectOrgID(r.Context(), tenantID))
+		r = mux.SetURLVars(r, map[string]string{"block": blockID.String()})
+		if body != nil {
+			r.ContentLength = int64(len(body))
+		}
+		w := httptest.NewRecorder()
+		handler(w, r)
+		resp := w.Result()
+		respBody, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode, string(respBody))
+	}
+
+	base := fmt.Sprintf("/api/v1/upload/block/%s", blockID)
+	run(c.StartBlockUpload, base+"/start", metaJSON)
+	run(c.UploadBlockFile, base+"/files?path=index", indexData)
+	run(c.UploadBlockFile, base+"/files?path="+url.QueryEscape("chunks/000001"), chunkData)
+	run(c.UploadBlockFile, base+"/files?path="+block.NoCompactMarkFilename, marker)
+	run(c.FinishBlockUpload, base+"/finish", nil)
+
+	ctx := t.Context()
+	readObject := func(name string) []byte {
+		t.Helper()
+
+		rdr, err := bkt.Get(ctx, name)
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, rdr.Close())
+		}()
+		data, err := io.ReadAll(rdr)
+		require.NoError(t, err)
+		return data
+	}
+
+	var gotMeta block.Meta
+	require.NoError(t, json.Unmarshal(readObject(path.Join(tenantID, blockID.String(), block.MetaFilename)), &gotMeta))
+	var listed []string
+	for _, f := range gotMeta.Thanos.Files {
+		listed = append(listed, f.RelPath)
+	}
+	assert.Contains(t, listed, block.NoCompactMarkFilename)
+
+	assert.Equal(t, marker, readObject(path.Join(tenantID, blockID.String(), block.NoCompactMarkFilename)))
+	assert.Equal(t, marker, readObject(path.Join(tenantID, block.NoCompactMarkFilepath(blockID))))
+}
+
 func TestHexTimeNowNano(t *testing.T) {
 	v := hexTimeNowNano()
 	require.Len(t, v, 16, "Should have exactly 16 characters")
