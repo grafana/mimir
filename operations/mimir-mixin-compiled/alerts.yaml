@@ -105,6 +105,19 @@ groups:
           for: 5m
           labels:
             severity: critical
+        - alert: MimirInconsistentCompEpochs
+          annotations:
+            message: |
+                Mimir instances in {{ $labels.cluster }}/{{ $labels.namespace }} use {{ $value }} different comp epochs configs.
+            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirinconsistentcompepochs
+          expr: |
+            # All components are compared, also the components that don't use the comp epochs.
+            count by (cluster, namespace) (
+              count by (cluster, namespace, sha256) (cortex_compartments_epochs_hash)
+            ) > 1
+          for: 5m
+          labels:
+            severity: critical
         - alert: MimirBlockedQueryRuleExpired
           annotations:
             message: |

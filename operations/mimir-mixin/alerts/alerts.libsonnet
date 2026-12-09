@@ -230,6 +230,25 @@ local utils = import 'mixin-utils/utils.libsonnet';
           },
         },
         {
+          alert: $.alertName('InconsistentCompEpochs'),
+          expr: |||
+            # All components are compared, also the components that don't use the comp epochs.
+            count by (%(alert_aggregation_labels)s) (
+              count by (%(alert_aggregation_labels)s, sha256) (cortex_compartments_epochs_hash)
+            ) > 1
+          ||| % $._config,
+          // Short disagreements are expected while a changed runtime config propagates.
+          'for': '5m',
+          labels: {
+            severity: 'critical',
+          },
+          annotations: {
+            message: |||
+              %(product)s instances in %(alert_aggregation_variables)s use {{ $value }} different comp epochs configs.
+            ||| % $._config,
+          },
+        },
+        {
           alert: $.alertName('BlockedQueryRuleExpired'),
           expr: |||
             # min() picks the earliest expiry among the tenant's blocked_queries rules, so this fires as soon as
