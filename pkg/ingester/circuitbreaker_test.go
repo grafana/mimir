@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/failsafe-go/failsafe-go/adaptivelimiter"
 	"github.com/failsafe-go/failsafe-go/circuitbreaker"
 	"github.com/go-kit/log"
 	"github.com/gogo/status"
@@ -27,6 +28,7 @@ import (
 	"google.golang.org/grpc/codes"
 
 	"github.com/grafana/mimir/pkg/mimirpb"
+	"github.com/grafana/mimir/pkg/util/reactivelimiter"
 	util_test "github.com/grafana/mimir/pkg/util/test"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
@@ -430,14 +432,13 @@ func TestCircuitBreaker_FinishRequest(t *testing.T) {
 	maxRequestDuration := 2 * time.Second
 	testCases := map[string]struct {
 		requestDuration time.Duration
-		isActive        bool
+		deactivate      bool
 		err             error
 		expectedErr     error
 		expectedMetrics string
 	}{
 		"with a permit acquired, requestDuration lower than maxRequestDuration and no input error, finishRequest gives success": {
 			requestDuration: 1 * time.Second,
-			isActive:        true,
 			err:             nil,
 			expectedMetrics: `
 				# HELP cortex_ingester_circuit_breaker_results_total Results of executing requests via the circuit breaker.
@@ -450,14 +451,14 @@ func TestCircuitBreaker_FinishRequest(t *testing.T) {
 				cortex_ingester_circuit_breaker_request_timeouts_total{request_type="test-request-type"} 0
 			`,
 		},
-		"with circuit breaker not active, requestDuration lower than maxRequestDuration and no input error, finishRequest does nothing": {
+		"with circuit breaker deactivated after the permit was acquired, requestDuration lower than maxRequestDuration and no input error, finishRequest still gives success": {
 			requestDuration: 1 * time.Second,
-			isActive:        false,
+			deactivate:      true,
 			err:             nil,
 			expectedMetrics: `
 				# HELP cortex_ingester_circuit_breaker_results_total Results of executing requests via the circuit breaker.
 				# TYPE cortex_ingester_circuit_breaker_results_total counter
-				cortex_ingester_circuit_breaker_results_total{request_type="test-request-type",result="success"} 0
+				cortex_ingester_circuit_breaker_results_total{request_type="test-request-type",result="success"} 1
 				cortex_ingester_circuit_breaker_results_total{request_type="test-request-type",result="error"} 0
 				cortex_ingester_circuit_breaker_results_total{request_type="test-request-type",result="circuit_breaker_open"} 0
 				# HELP cortex_ingester_circuit_breaker_request_timeouts_total Number of times the circuit breaker recorded a request that reached timeout.
@@ -467,7 +468,6 @@ func TestCircuitBreaker_FinishRequest(t *testing.T) {
 		},
 		"with circuit breaker active, requestDuration higher than maxRequestDuration and no input error, finishRequest gives context deadline exceeded error": {
 			requestDuration: 3 * time.Second,
-			isActive:        true,
 			err:             nil,
 			expectedErr:     context.DeadlineExceeded,
 			expectedMetrics: `
@@ -481,57 +481,56 @@ func TestCircuitBreaker_FinishRequest(t *testing.T) {
 				cortex_ingester_circuit_breaker_request_timeouts_total{request_type="test-request-type"} 1
 			`,
 		},
-		"with circuit breaker not active, requestDuration higher than maxRequestDuration and no input error, finishRequest does nothing": {
+		"with circuit breaker deactivated after the permit was acquired, requestDuration higher than maxRequestDuration and no input error, finishRequest still gives context deadline exceeded error": {
 			requestDuration: 3 * time.Second,
-			isActive:        false,
+			deactivate:      true,
 			err:             nil,
-			expectedErr:     nil,
+			expectedErr:     context.DeadlineExceeded,
 			expectedMetrics: `
 				# HELP cortex_ingester_circuit_breaker_results_total Results of executing requests via the circuit breaker.
 				# TYPE cortex_ingester_circuit_breaker_results_total counter
 				cortex_ingester_circuit_breaker_results_total{request_type="test-request-type",result="success"} 0
-				cortex_ingester_circuit_breaker_results_total{request_type="test-request-type",result="error"} 0
+				cortex_ingester_circuit_breaker_results_total{request_type="test-request-type",result="error"} 1
 				cortex_ingester_circuit_breaker_results_total{request_type="test-request-type",result="circuit_breaker_open"} 0
 				# HELP cortex_ingester_circuit_breaker_request_timeouts_total Number of times the circuit breaker recorded a request that reached timeout.
 				# TYPE cortex_ingester_circuit_breaker_request_timeouts_total counter
-				cortex_ingester_circuit_breaker_request_timeouts_total{request_type="test-request-type"} 0
+				cortex_ingester_circuit_breaker_request_timeouts_total{request_type="test-request-type"} 1
 			`,
 		},
-		"with circuit breaker not active, requestDuration higher than maxRequestDuration and an input error relevant for circuit breakers, finishRequest does nothing": {
+		"with circuit breaker deactivated after the permit was acquired, requestDuration higher than maxRequestDuration and an input error relevant for circuit breakers, finishRequest still gives context deadline exceeded error": {
 			requestDuration: 3 * time.Second,
-			isActive:        false,
+			deactivate:      true,
 			err:             context.DeadlineExceeded,
-			expectedErr:     nil,
+			expectedErr:     context.DeadlineExceeded,
 			expectedMetrics: `
 				# HELP cortex_ingester_circuit_breaker_results_total Results of executing requests via the circuit breaker.
 				# TYPE cortex_ingester_circuit_breaker_results_total counter
 				cortex_ingester_circuit_breaker_results_total{request_type="test-request-type",result="success"} 0
-				cortex_ingester_circuit_breaker_results_total{request_type="test-request-type",result="error"} 0
+				cortex_ingester_circuit_breaker_results_total{request_type="test-request-type",result="error"} 1
 				cortex_ingester_circuit_breaker_results_total{request_type="test-request-type",result="circuit_breaker_open"} 0
 				# HELP cortex_ingester_circuit_breaker_request_timeouts_total Number of times the circuit breaker recorded a request that reached timeout.
 				# TYPE cortex_ingester_circuit_breaker_request_timeouts_total counter
-				cortex_ingester_circuit_breaker_request_timeouts_total{request_type="test-request-type"} 0
+				cortex_ingester_circuit_breaker_request_timeouts_total{request_type="test-request-type"} 1
 			`,
 		},
-		"with circuit breaker not active, requestDuration higher than maxRequestDuration and an input error irrelevant for circuit breakers, finishRequest does nothing": {
+		"with circuit breaker deactivated after the permit was acquired, requestDuration higher than maxRequestDuration and an input error irrelevant for circuit breakers, finishRequest still gives context deadline exceeded error": {
 			requestDuration: 3 * time.Second,
-			isActive:        false,
+			deactivate:      true,
 			err:             context.Canceled,
-			expectedErr:     nil,
+			expectedErr:     context.DeadlineExceeded,
 			expectedMetrics: `
 				# HELP cortex_ingester_circuit_breaker_results_total Results of executing requests via the circuit breaker.
 				# TYPE cortex_ingester_circuit_breaker_results_total counter
 				cortex_ingester_circuit_breaker_results_total{request_type="test-request-type",result="success"} 0
-				cortex_ingester_circuit_breaker_results_total{request_type="test-request-type",result="error"} 0
+				cortex_ingester_circuit_breaker_results_total{request_type="test-request-type",result="error"} 1
 				cortex_ingester_circuit_breaker_results_total{request_type="test-request-type",result="circuit_breaker_open"} 0
 				# HELP cortex_ingester_circuit_breaker_request_timeouts_total Number of times the circuit breaker recorded a request that reached timeout.
 				# TYPE cortex_ingester_circuit_breaker_request_timeouts_total counter
-				cortex_ingester_circuit_breaker_request_timeouts_total{request_type="test-request-type"} 0
+				cortex_ingester_circuit_breaker_request_timeouts_total{request_type="test-request-type"} 1
 			`,
 		},
 		"with circuit breaker active, requestDuration higher than maxRequestDuration and an input error irrelevant for circuit breakers, finishRequest gives context deadline exceeded error": {
 			requestDuration: 3 * time.Second,
-			isActive:        true,
 			err:             newInstanceLimitReachedError("error"),
 			expectedErr:     context.DeadlineExceeded,
 			expectedMetrics: `
@@ -554,8 +553,9 @@ func TestCircuitBreaker_FinishRequest(t *testing.T) {
 				RequestTimeout: 2 * time.Second,
 			}
 			cb := newCircuitBreaker(cfg, registry, "test-request-type", log.NewNopLogger())
-			if testCase.isActive {
-				cb.activate()
+			cb.activate()
+			if testCase.deactivate {
+				cb.deactivate()
 			}
 			err := cb.finishRequest(testCase.requestDuration, maxRequestDuration, testCase.err)
 			if testCase.expectedErr == nil {
@@ -1950,6 +1950,208 @@ func TestPRCircuitBreaker_TryReadAcquirePermit(t *testing.T) {
 				require.Equal(t, int64(0), readRecordedFailureCount.Load())
 				assert.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(testCase.expectedMetrics), metricNames...))
 			}
+		})
+	}
+}
+
+// rejectingReactiveLimiter is a reactivelimiter.ReactiveLimiter that rejects every permit acquisition.
+// canAcquire controls the result of the non-blocking CanAcquirePermit check.
+type rejectingReactiveLimiter struct {
+	reactivelimiter.ReactiveLimiter
+	canAcquire bool
+}
+
+func (l *rejectingReactiveLimiter) CanAcquirePermit() bool {
+	return l.canAcquire
+}
+
+func (l *rejectingReactiveLimiter) AcquirePermit(context.Context) (adaptivelimiter.Permit, error) {
+	return nil, adaptivelimiter.ErrExceeded
+}
+
+// TestIngester_CircuitBreakerHalfOpen_RejectedRequestsDoNotLeakPermits verifies that requests that acquired a
+// circuit breaker permit always give it back, even when they are rejected afterward. In the half-open state the
+// circuit breaker only has a finite number of permits, so leaking all of them would make the circuit breaker
+// reject every request until the ingester is restarted.
+func TestIngester_CircuitBreakerHalfOpen_RejectedRequestsDoNotLeakPermits(t *testing.T) {
+	// In the half-open state, the number of available permits is equal to FailureExecutionThreshold.
+	const halfOpenPermits = 3
+
+	pushRequest := func(t *testing.T, i *Ingester, ctx context.Context) {
+		ctx, err := i.StartPushRequest(ctx, 0)
+		require.NoError(t, err)
+		i.FinishPushRequest(ctx)
+	}
+	readRequest := func(t *testing.T, i *Ingester, ctx context.Context) {
+		ctx, err := i.StartReadRequest(ctx)
+		require.NoError(t, err)
+		finish, err := i.PrepareReadRequest(ctx)
+		require.NoError(t, err)
+		finish(nil)
+	}
+
+	testCases := map[string]struct {
+		circuitBreaker  func(*Ingester) *circuitBreaker
+		rejectedRequest func(t *testing.T, i *Ingester, ctx context.Context)
+		allowedRequest  func(t *testing.T, i *Ingester, ctx context.Context)
+	}{
+		"push request rejected by the push reactive limiter": {
+			circuitBreaker: func(i *Ingester) *circuitBreaker { return i.circuitBreaker.push },
+			rejectedRequest: func(t *testing.T, i *Ingester, ctx context.Context) {
+				i.reactiveLimiter.push = &rejectingReactiveLimiter{canAcquire: false}
+				_, err := i.StartPushRequest(ctx, 0)
+				require.Equal(t, newReactiveLimiterExceededError(adaptivelimiter.ErrExceeded), err)
+			},
+			allowedRequest: pushRequest,
+		},
+		"push request finished after the push circuit breaker was deactivated": {
+			circuitBreaker: func(i *Ingester) *circuitBreaker { return i.circuitBreaker.push },
+			rejectedRequest: func(t *testing.T, i *Ingester, ctx context.Context) {
+				ctx, err := i.StartPushRequest(ctx, 0)
+				require.NoError(t, err)
+				i.circuitBreaker.push.deactivate()
+				i.FinishPushRequest(ctx)
+				i.circuitBreaker.push.activate()
+			},
+			allowedRequest: pushRequest,
+		},
+		"read request rejected by the read reactive limiter when starting": {
+			circuitBreaker: func(i *Ingester) *circuitBreaker { return i.circuitBreaker.read },
+			rejectedRequest: func(t *testing.T, i *Ingester, ctx context.Context) {
+				i.reactiveLimiter.read = &rejectingReactiveLimiter{canAcquire: false}
+				_, err := i.StartReadRequest(ctx)
+				require.ErrorAs(t, err, &reactiveLimiterExceededError{})
+			},
+			allowedRequest: readRequest,
+		},
+		"read request rejected by the read reactive limiter when preparing": {
+			circuitBreaker: func(i *Ingester) *circuitBreaker { return i.circuitBreaker.read },
+			rejectedRequest: func(t *testing.T, i *Ingester, ctx context.Context) {
+				i.reactiveLimiter.read = &rejectingReactiveLimiter{canAcquire: true}
+				ctx, err := i.StartReadRequest(ctx)
+				require.NoError(t, err)
+				_, err = i.PrepareReadRequest(ctx)
+				require.Equal(t, newReactiveLimiterExceededError(adaptivelimiter.ErrExceeded), err)
+			},
+			allowedRequest: readRequest,
+		},
+		"read request ended before being processed": {
+			circuitBreaker: func(i *Ingester) *circuitBreaker { return i.circuitBreaker.read },
+			rejectedRequest: func(t *testing.T, i *Ingester, ctx context.Context) {
+				ctx, err := i.StartReadRequest(ctx)
+				require.NoError(t, err)
+				// PrepareReadRequest is never called, for example because the request was cancelled.
+				i.FinishReadRequest(ctx)
+			},
+			allowedRequest: readRequest,
+		},
+	}
+
+	for testName, testCase := range testCases {
+		t.Run(testName, func(t *testing.T) {
+			cbCfg := CircuitBreakerConfig{
+				Enabled:                    true,
+				FailureThresholdPercentage: 10,
+				FailureExecutionThreshold:  halfOpenPermits,
+				ThresholdingPeriod:         time.Minute,
+				CooldownPeriod:             10 * time.Second,
+			}
+			cfg := defaultIngesterTestConfig(t)
+			cfg.PushCircuitBreaker = cbCfg
+			cfg.PushCircuitBreaker.RequestTimeout = circuitBreakerDefaultPushTimeout
+			cfg.ReadCircuitBreaker = cbCfg
+			cfg.ReadCircuitBreaker.RequestTimeout = circuitBreakerDefaultReadTimeout
+
+			i, r, err := prepareIngesterWithBlocksStorage(t, cfg, nil, prometheus.NewPedanticRegistry())
+			require.NoError(t, err)
+			startAndWaitHealthy(t, i, r)
+
+			ctx := user.InjectOrgID(t.Context(), "test")
+			cb := testCase.circuitBreaker(i)
+			require.True(t, cb.isActive())
+			cb.cb.HalfOpen()
+
+			// Reject more requests than there are half-open permits. Requests that acquired
+			// a permit release it by recording a result, which might close the circuit breaker.
+			for range 2 * halfOpenPermits {
+				testCase.rejectedRequest(t, i, ctx)
+			}
+
+			// Once the overload is over, requests must be allowed again, and enough successful
+			// requests must leave the circuit breaker closed.
+			i.reactiveLimiter.push = nil
+			i.reactiveLimiter.read = nil
+			for range halfOpenPermits {
+				testCase.allowedRequest(t, i, ctx)
+			}
+			require.Equal(t, circuitbreaker.ClosedState, cb.cb.State())
+		})
+	}
+}
+
+func TestIngester_FinishReadRequest(t *testing.T) {
+	testCases := map[string]struct {
+		finishRequest        func(t *testing.T, i *Ingester, ctx context.Context)
+		expectedSuccessCount int64
+		expectedFailureCount int64
+	}{
+		"request finished by PrepareReadRequest's function and by FinishReadRequest records one result": {
+			finishRequest: func(t *testing.T, i *Ingester, ctx context.Context) {
+				finish, err := i.PrepareReadRequest(ctx)
+				require.NoError(t, err)
+				finish(context.DeadlineExceeded)
+				i.FinishReadRequest(ctx)
+			},
+			expectedFailureCount: 1,
+		},
+		"request finished only by FinishReadRequest records one result": {
+			finishRequest: func(_ *testing.T, i *Ingester, ctx context.Context) {
+				i.FinishReadRequest(ctx)
+				i.FinishReadRequest(ctx)
+			},
+			expectedSuccessCount: 1,
+		},
+		"request rejected by PrepareReadRequest and finished by FinishReadRequest records one result": {
+			finishRequest: func(t *testing.T, i *Ingester, ctx context.Context) {
+				i.reactiveLimiter.read = &rejectingReactiveLimiter{canAcquire: true}
+				_, err := i.PrepareReadRequest(ctx)
+				require.Equal(t, newReactiveLimiterExceededError(adaptivelimiter.ErrExceeded), err)
+				i.FinishReadRequest(ctx)
+			},
+			expectedSuccessCount: 1,
+		},
+	}
+
+	for testName, testCase := range testCases {
+		t.Run(testName, func(t *testing.T) {
+			cfg := defaultIngesterTestConfig(t)
+			cfg.ReadCircuitBreaker = CircuitBreakerConfig{
+				Enabled:        true,
+				CooldownPeriod: 10 * time.Second,
+				RequestTimeout: circuitBreakerDefaultReadTimeout,
+			}
+			i, r, err := prepareIngesterWithBlocksStorage(t, cfg, nil, prometheus.NewPedanticRegistry())
+			require.NoError(t, err)
+			startAndWaitHealthy(t, i, r)
+
+			acquiredPermitCount := atomic.NewInt64(0)
+			recordedSuccessCount := atomic.NewInt64(0)
+			recordedFailureCount := atomic.NewInt64(0)
+			i.circuitBreaker.read.cb = &mockedCircuitBreaker{
+				acquiredPermitCount: acquiredPermitCount,
+				recordSuccessCount:  recordedSuccessCount,
+				recordFailureCount:  recordedFailureCount,
+				CircuitBreaker:      i.circuitBreaker.read.cb,
+			}
+
+			ctx, err := i.StartReadRequest(user.InjectOrgID(t.Context(), "test"))
+			require.NoError(t, err)
+			require.Equal(t, int64(1), acquiredPermitCount.Load())
+
+			testCase.finishRequest(t, i, ctx)
+			require.Equal(t, int64(0), acquiredPermitCount.Load())
+			require.Equal(t, testCase.expectedSuccessCount, recordedSuccessCount.Load())
+			require.Equal(t, testCase.expectedFailureCount, recordedFailureCount.Load())
 		})
 	}
 }

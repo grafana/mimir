@@ -29,6 +29,9 @@ type ingesterReceiver interface {
 	StartReadRequest(ctx context.Context) (context.Context, error)
 	// PrepareReadRequest is called when a request is being processed, and may return a finish func.
 	PrepareReadRequest(ctx context.Context) (func(error), error)
+	// FinishReadRequest is called when a request started by StartReadRequest has ended, including when it
+	// never reached PrepareReadRequest, or PrepareReadRequest returned an error.
+	FinishReadRequest(ctx context.Context)
 }
 
 // pushReceiver function must be pure, returning the same value on each call.
@@ -136,6 +139,8 @@ func (g *grpcInflightMethodLimiter) RPCCallFinished(ctx context.Context) {
 		switch rpcCall {
 		case rpcCallIngesterPush:
 			g.getIngester().FinishPushRequest(ctx)
+		case rpcCallIngesterRead:
+			g.getIngester().FinishReadRequest(ctx)
 		case rpcCallDistributorPush:
 			g.getDistributor().FinishPushRequest(ctx)
 		}
