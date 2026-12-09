@@ -230,9 +230,15 @@ func (f *MetaFetcher) loadMeta(ctx context.Context, id ulid.ULID) (*Meta, error)
 	//
 	// - The block has been deleted: the loadMeta() function will not be called at all, because the block
 	//   was not discovered while iterating the bucket since all its files were already deleted.
-	if m, seen := f.cached[id]; seen {
+	//
+	// Fetches with a different excludeMarkedForDeletion run concurrently, and one of them may replace
+	// the cached metas while another one reads them, so the read takes the lock.
+	f.mtx.Lock()
+	cachedMeta, seen := f.cached[id]
+	f.mtx.Unlock()
+	if seen {
 		f.metrics.CachedLoads.Inc()
-		return m, nil
+		return cachedMeta, nil
 	}
 
 	// Best effort load from local dir.
