@@ -106,6 +106,8 @@ func (epochs Epochs) validateEpoch(i, numReadCompartments int) error {
 		return ErrEpochInvalidType
 	}
 
+	// The first epoch applies to all time before the second epoch starts, so it has no start time.
+	// It has no previous epoch, so it cannot be a migration.
 	if i == 0 {
 		if !epoch.Start.IsZero() {
 			return ErrEpochFirstHasStart
