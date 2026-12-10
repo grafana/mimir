@@ -359,18 +359,35 @@ func TestFunctionsForVectorSelectorArgumentIndex(t *testing.T) {
 // values. Each query runs on both engines, and the results of each engine must not change when matchers propagate.
 func TestPropagateMatchersWithEqualValues(t *testing.T) {
 	// Go's sort uses insertion sort, which is stable, for 12 or fewer elements, so the data needs more series than that.
-	var data strings.Builder
-	data.WriteString("load 1m\n")
-	for i := range 13 {
-		// Every series with env="x" has the value 0, and every series with env="y" has the value 1.
-		env := "x"
-		if i%2 == 1 {
-			env = "y"
-		}
-		fmt.Fprintf(&data, "  left{i=\"%02d\", env=\"%s\"} %d\n", i, env, i%2)
-		fmt.Fprintf(&data, "  right{i=\"%02d\", env=\"%s\"} 1\n", i, env)
-	}
-	queryable := promqltest.LoadedStorage(t, data.String())
+	queryable := promqltest.LoadedStorage(t, `
+		load 1m
+			left{i="00", env="x"} 0
+			left{i="01", env="y"} 1
+			left{i="02", env="x"} 0
+			left{i="03", env="y"} 1
+			left{i="04", env="x"} 0
+			left{i="05", env="y"} 1
+			left{i="06", env="x"} 0
+			left{i="07", env="y"} 1
+			left{i="08", env="x"} 0
+			left{i="09", env="y"} 1
+			left{i="10", env="x"} 0
+			left{i="11", env="y"} 1
+			left{i="12", env="x"} 0
+			right{i="00", env="x"} 1
+			right{i="01", env="y"} 1
+			right{i="02", env="x"} 1
+			right{i="03", env="y"} 1
+			right{i="04", env="x"} 1
+			right{i="05", env="y"} 1
+			right{i="06", env="x"} 1
+			right{i="07", env="y"} 1
+			right{i="08", env="x"} 1
+			right{i="09", env="y"} 1
+			right{i="10", env="x"} 1
+			right{i="11", env="y"} 1
+			right{i="12", env="x"} 1
+	`)
 
 	opts := streamingpromql.NewTestEngineOpts()
 	opts.EnablePropagateMatchers = false
