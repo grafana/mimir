@@ -939,9 +939,17 @@ func (w *instrumentedChunkWriter) WriteChunks(chunks ...chunks.Meta) error {
 // write creates new output blocks that are the union of the provided blocks into dir.
 func (c *LeveledCompactor) write(dest string, outBlocks []shardedBlock, blockPopulator BlockPopulator, blocks ...BlockReader) (err error) {
 	var closers []io.Closer
+	var indexWriters []*index.Writer
 
 	defer func(t time.Time) {
 		err = errors.Join(err, closeAll(closers))
+		// Abort before removing tmp dirs, so failed or empty compactions
+		// release mappings and files without building postings or syncing.
+		for _, indexw := range indexWriters {
+			if indexw != nil {
+				err = errors.Join(err, indexw.Abort())
+			}
+		}
 
 		for _, ob := range outBlocks {
 			if ob.tmpDir != "" {
@@ -1003,15 +1011,13 @@ func (c *LeveledCompactor) write(dest string, outBlocks []shardedBlock, blockPop
 
 		outBlocks[ix].chunkw = chunkw
 
-		var indexw IndexWriter
-		indexw, err = index.NewWriterWithEncoder(c.ctx, filepath.Join(tmp, indexFilename), c.postingsEncoder)
+		indexw, err := index.NewWriterWithEncoder(c.ctx, filepath.Join(tmp, indexFilename), c.postingsEncoder)
 		if err != nil {
 			return fmt.Errorf("open index writer: %w", err)
 		}
-		indexw = newPreventDoubleCloseIndexWriter(indexw) // We now close indexWriter in populateBlock, but keep it in the closers here as well.
-		closers = append(closers, indexw)
+		indexWriters = append(indexWriters, indexw)
 
-		outBlocks[ix].indexw = indexw
+		outBlocks[ix].indexw = newPreventDoubleCloseIndexWriter(indexw) // We now close indexWriter in populateBlock, but keep it in indexWriters here as well.
 	}
 
 	// We use MinTime and MaxTime from first output block, because ALL output blocks have the same min/max times set.
@@ -1029,19 +1035,27 @@ func (c *LeveledCompactor) write(dest string, outBlocks []shardedBlock, blockPop
 	// though these are covered under defer. This is because in Windows,
 	// you cannot delete these unless they are closed and the defer is to
 	// make sure they are closed if the function exits due to an error above.
-	var errs []error
-	for _, w := range closers {
-		errs = append(errs, w.Close())
-	}
+	chunkErr := closeAll(closers)
 	closers = closers[:0] // Avoid closing the writers twice in the defer.
-	if err := errors.Join(errs...); err != nil {
-		return err
+	if chunkErr != nil {
+		return chunkErr
 	}
 
-	for _, ob := range outBlocks {
-		// Populated block is empty, don't write meta file for it.
+	for ix, ob := range outBlocks {
+		// Populated block is empty, abort index writer and don't write meta file for it.
 		if ob.meta.Stats.NumSamples == 0 {
+			abortErr := indexWriters[ix].Abort()
+			indexWriters[ix] = nil
+			if abortErr != nil {
+				return abortErr
+			}
 			continue
+		}
+
+		indexErr := ob.indexw.Close()
+		indexWriters[ix] = nil
+		if indexErr != nil {
+			return indexErr
 		}
 
 		if _, err = writeMetaFile(c.logger, ob.tmpDir, ob.meta); err != nil {
