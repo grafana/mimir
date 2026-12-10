@@ -48,12 +48,17 @@ func BenchmarkEngineLabelRequests(b *testing.B) {
 }
 
 func labelRequestHead(t testing.TB, backend string, seriesCount int) headUnderTest {
+	return labelRequestHeadWith(t, backend, seriesCount, 4, 1000)
+}
+
+// labelRequestHeadWith is labelRequestHead with the engine's shards and the series' metric names.
+func labelRequestHeadWith(t testing.TB, backend string, seriesCount, shards, metrics int) headUnderTest {
 	const hour = int64(3_600_000)
 	var head headUnderTest
 	if backend == "prometheus" {
 		head = openPrometheus(t, t.TempDir(), differentialOptions{timely: true}, nil)
 	} else {
-		e, err := OpenEngine(t.TempDir(), "tenant", EngineOptions{Shards: 4, TimelyCompaction: true, IdleEvictionMs: 30 * 60_000, SecondaryHashFunction: secondaryHash})
+		e, err := OpenEngine(t.TempDir(), "tenant", EngineOptions{Shards: shards, TimelyCompaction: true, IdleEvictionMs: 30 * 60_000, SecondaryHashFunction: secondaryHash})
 		require.NoError(t, err)
 		head = e
 	}
@@ -66,9 +71,9 @@ func labelRequestHead(t testing.TB, backend string, seriesCount int) headUnderTe
 				if n%10 == 0 {
 					service = fmt.Sprintf("checkout-%d", n%100)
 				}
-				metric := fmt.Sprintf("metric_%d", n%1000)
+				metric := fmt.Sprintf("metric_%d", n%metrics)
 				if n%5 == 0 {
-					metric = fmt.Sprintf("azure_metric_%d", n%1000)
+					metric = fmt.Sprintf("azure_metric_%d", n%metrics)
 				}
 				lset := promlabels.FromStrings("__name__", metric, "service_name", service, "deployment_cluster", fmt.Sprintf("cluster-%d", n%20), "peer_service", fmt.Sprintf("peer-%d", n%50), "pod", fmt.Sprintf("pod-%d-%d", generation, n))
 				_, err := app.Append(0, lset, 0, int64(generation)*90*60_000+int64(sample)*15*60_000, 1, nil, nil, storage.AppendV2Options{})
