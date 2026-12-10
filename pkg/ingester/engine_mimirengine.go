@@ -92,6 +92,7 @@ func openMimirEngine(dir, userID string, reg prometheus.Registerer, opts *tsdb.O
 	engine, err := store.OpenEngine(dir, userID, store.EngineOptions{
 		Shards:                  shards,
 		RetentionMs:             opts.RetentionDuration,
+		BlockRangeMs:            opts.MinBlockDuration,
 		OutOfOrderTimeWindowMs:  opts.OutOfOrderTimeWindow,
 		MaxExemplars:            opts.MaxExemplars,
 		TimelyCompaction:        opts.TimelyCompaction,
