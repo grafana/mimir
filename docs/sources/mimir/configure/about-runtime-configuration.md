@@ -76,7 +76,9 @@ ingester_limits:
 ```
 
 The runtime configuration also accepts the experimental `label_value_bytes_metric_threshold` field under `ingester_limits`, which has no CLI flag.
-Unlike the other ingester instance limits, its value is global per tenant. Ingesters use it for tenants whose `-ingester.label-value-bytes-metric-threshold` is 0.
+Unlike the other ingester instance limits, its value is global per tenant and applies to every tenant.
+To override it for one tenant, set `label_value_bytes_metric_threshold` for that tenant under `overrides`.
+A value set in the `limits` block of the configuration file applies to every tenant and overrides the `ingester_limits` value.
 
 ## Distributor instance limits
 

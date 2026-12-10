@@ -67,8 +67,7 @@ func (l *Limiter) IsWithinMaxMetricsWithMetadataPerUser(userID string, metrics i
 }
 
 // labelValueBytesMetricThreshold returns the local label value bytes metric threshold, and false
-// if reporting is disabled for the tenant. The per-tenant limit wins over the instance-wide fallback
-// because the limits can't tell an explicit tenant override from the flag default.
+// if reporting is disabled for the tenant. A per-tenant override above 0 wins over the cell-wide value.
 func (l *Limiter) labelValueBytesMetricThreshold(userID string, fallback int) (int, bool) {
 	globalThreshold := l.limits.LabelValueBytesMetricThreshold(userID)
 	if globalThreshold <= 0 {

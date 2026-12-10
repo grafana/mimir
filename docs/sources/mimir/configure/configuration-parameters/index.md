@@ -1603,12 +1603,15 @@ instance_limits:
   # -blocks-storage.tsdb.early-head-compaction-min-in-memory-series.
   [early_head_compaction_min_in_memory_series: <int> | default = 0]
 
-  # (experimental) Label value bytes metric threshold applied to tenants whose
-  # -ingester.label-value-bytes-metric-threshold is 0. Unlike the other instance
-  # limits, the value is global per tenant and ingesters divide it by the
-  # tenant's shard size, the same as the per-tenant limit. Set it in the runtime
-  # configuration to change the threshold without restarting the ingester. 0 =
-  # use the per-tenant limit only.
+  # (experimental) The total size, in bytes, of the distinct values of a single
+  # label name held in memory per tenant, across the cluster before replication,
+  # at which ingesters start reporting the label name through the
+  # cortex_ingester_label_value_bytes_over_threshold metric. Unlike the other
+  # instance limits, the value is global per tenant and ingesters divide it by
+  # the tenant's shard size. Set it in the runtime configuration to change the
+  # threshold without restarting the ingester. The per-tenant
+  # label_value_bytes_metric_threshold limit overrides it when greater than 0. 0
+  # = disabled, unless set per tenant.
   [label_value_bytes_metric_threshold: <int> | default = 0]
 
 # (advanced) Comma-separated list of metric names, for which the
@@ -4805,8 +4808,8 @@ The `limits` block configures default and per-tenant limits imposed by component
 [label_value_length_over_limit_strategy: <string> | default = "error"]
 
 # (experimental) Label names for which the distinct label value bytes tracked by
-# -ingester.label-value-bytes-metric-threshold have exceeded the threshold.
-# Series carrying a value for one of these label names are rejected.
+# label_value_bytes_metric_threshold have exceeded the threshold. Series
+# carrying a value for one of these label names are rejected.
 # CLI flag: -validation.blocked-label-names-for-label-value-bytes
 [blocked_label_names_for_label_value_bytes: <string> | default = ""]
 
@@ -4888,16 +4891,16 @@ The `limits` block configures default and per-tenant limits imposed by component
 # CLI flag: -ingester.max-global-series-per-metric
 [max_global_series_per_metric: <int> | default = 0]
 
-# (experimental) The total size, in bytes, of the distinct values of a single
+# (experimental) Per-tenant override of
+# ingester_limits.label_value_bytes_metric_threshold in the runtime
+# configuration. The total size, in bytes, of the distinct values of a single
 # label name held in memory per tenant, across the cluster before replication,
 # at which ingesters start reporting the label name through the
 # cortex_ingester_label_value_bytes_over_threshold metric. Mimir doesn't reject
 # series for label names over the threshold: to block a label name, add it to
 # -validation.blocked-label-names-for-label-value-bytes. Only values longer than
-# 128 bytes are counted, and each distinct value is counted once. 0 to disable,
-# unless ingester_limits.label_value_bytes_metric_threshold is set in the
-# runtime configuration.
-# CLI flag: -ingester.label-value-bytes-metric-threshold
+# 128 bytes are counted, and each distinct value is counted once. 0 = use
+# ingester_limits.label_value_bytes_metric_threshold.
 [label_value_bytes_metric_threshold: <int> | default = 0]
 
 # The maximum number of in-memory metrics with metadata per tenant, across the
