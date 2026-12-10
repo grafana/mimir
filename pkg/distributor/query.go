@@ -66,7 +66,7 @@ func (d *Distributor) QueryExemplars(ctx context.Context, from, to model.Time, m
 			compartmentMatchers = matchers[0]
 		}
 
-		replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, compartmentMatchers)
+		replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, compartmentMatchers)
 		if err != nil {
 			return err
 		}
@@ -103,7 +103,7 @@ func (d *Distributor) QueryStream(ctx context.Context, queryMetrics *stats.Query
 
 		req.StreamingChunksBatchSize = d.cfg.StreamingChunksPerIngesterSeriesBufferSize
 
-		replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+		replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, matchers)
 		if err != nil {
 			return err
 		}
@@ -122,10 +122,11 @@ func (d *Distributor) QueryStream(ctx context.Context, queryMetrics *stats.Query
 }
 
 // getIngesterReplicationSetsForQuery returns a list of ring.ReplicationSet, containing ingester instances,
-// that must be queried for a read operation.
+// that must be queried for a read operation. from and to are the time range of the query. A query without
+// a time range passes model.Earliest and model.Latest.
 //
 // If multiple ring.ReplicationSets are returned, each must be queried separately, and results merged.
-func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, matchers []*labels.Matcher) ([]ring.ReplicationSet, error) {
+func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, from, to model.Time, matchers []*labels.Matcher) ([]ring.ReplicationSet, error) {
 	userID, err := tenant.TenantID(ctx)
 	if err != nil {
 		return nil, err
@@ -140,20 +141,12 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, ma
 			shardSize = d.limits.IngestionPartitionsTenantShardSize(userID)
 		}
 
-		// Cap the inactive-partition lookback at query-ingesters-within:
-		//   - past that window, a partition's data isn't queried from ingesters, and its owners may be
-		//     gone; an ownerless partition would otherwise fail the query.
-		//   - 0 means unbounded, so it only tightens the bound when set and below the lookback period.
-		lookbackPeriod := d.cfg.IngestersLookbackPeriod
-		if queryIngestersWithin := d.limits.QueryIngestersWithin(userID); queryIngestersWithin > 0 && queryIngestersWithin < lookbackPeriod {
-			lookbackPeriod = queryIngestersWithin
-		}
-
+		lookbackPeriod := d.partitionsLookbackPeriod(userID)
 		now := time.Now()
 
 		// When compartments are enabled, try to restrict the pool of compartments that need to be queried.
 		if d.cfg.Compartments.Enabled {
-			targets := d.compartmentRouter.CompartmentsForMatchers(userID, matchers)
+			targets := d.readCompartmentsForQuery(userID, from, to, lookbackPeriod, now, matchers)
 			var replicationSets []ring.ReplicationSet
 
 			for _, c := range targets {
@@ -200,6 +193,32 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, ma
 	}
 
 	return []ring.ReplicationSet{replicationSet}, nil
+}
+
+// partitionsLookbackPeriod returns the period during which an inactive partition is still queried.
+// It caps the lookback at query-ingesters-within:
+//   - past that window, a partition's data isn't queried from ingesters, and its owners may be
+//     gone; an ownerless partition would otherwise fail the query.
+//   - 0 means unbounded, so it only tightens the bound when set and below the lookback period.
+func (d *Distributor) partitionsLookbackPeriod(userID string) time.Duration {
+	lookbackPeriod := d.cfg.IngestersLookbackPeriod
+	if queryIngestersWithin := d.limits.QueryIngestersWithin(userID); queryIngestersWithin > 0 && queryIngestersWithin < lookbackPeriod {
+		lookbackPeriod = queryIngestersWithin
+	}
+	return lookbackPeriod
+}
+
+// readCompartmentsForQuery returns the read compartments to query for the series that match the
+// matchers and have samples between from and to. The ingesters don't hold samples before
+// now - lookbackPeriod or after now + the creation grace period, so it ignores the compartment
+// epochs outside of that window.
+func (d *Distributor) readCompartmentsForQuery(userID string, from, to model.Time, lookbackPeriod time.Duration, now time.Time, matchers []*labels.Matcher) []int {
+	minT, maxT := int64(from), int64(to)
+	if lookbackPeriod > 0 {
+		minT = max(minT, now.Add(-lookbackPeriod).UnixMilli())
+	}
+	maxT = min(maxT, now.Add(d.limits.CreationGracePeriod(userID)).UnixMilli())
+	return d.compartmentQueryRouters().CompartmentsForMatchers(userID, minT, maxT, matchers)
 }
 
 // mergeExemplarSets merges and dedupes two sets of already sorted exemplar pairs.

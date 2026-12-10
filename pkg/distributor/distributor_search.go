@@ -48,7 +48,7 @@ func (d *Distributor) SearchLabelNames(
 	hints *storage.SearchHints,
 	matchers []*labels.Matcher,
 ) storage.SearchResultSet {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, matchers)
 	if err != nil {
 		return storage.ErrSearchResultSet(err)
 	}
@@ -75,7 +75,7 @@ func (d *Distributor) SearchLabelValues(
 	hints *storage.SearchHints,
 	matchers []*labels.Matcher,
 ) storage.SearchResultSet {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, matchers)
 	if err != nil {
 		return storage.ErrSearchResultSet(err)
 	}
@@ -124,7 +124,7 @@ func (d *Distributor) SearchMetricsMetadata(
 	if err != nil {
 		return fail(err)
 	}
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, nil)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, nil)
 	if err != nil {
 		return fail(err)
 	}
