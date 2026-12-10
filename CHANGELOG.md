@@ -29,6 +29,7 @@
 * [BUGFIX] MQE: Fix `sort()`, `sort_desc()`, `sort_by_label()` and `sort_by_label_desc()` returning series in the wrong order when delayed name removal is enabled and two series get the same labels after the name is dropped, for example in `sort_by_label(a * 1 or b * 1)`. #17710
 * [BUGFIX] MQE: Fix incorrect results for queries that use `or` between expressions without selectors, such as `day_of_week() == 0 or day_of_week() == 1`, when delayed name removal is enabled. #17772
 * [BUGFIX] Ingester: Fix ingester "too busy" read rejections (CPU/memory utilization limits) losing their cause: they were returned to the querier as `Unavailable` and ended up as HTTP 500 errors, which the query-frontend retried, adding load to ingesters that were already overloaded. They now keep their `ResourceExhausted` status and cause, so the querier reports them as an HTTP 503 and the query-frontend doesn't retry them. #17796
+* [BUGFIX] Distributor: Fix label values over the length limit getting a different, inconsistent value when they are shared by multiple series in a Remote Write 2.0 request and `-validation.label-value-length-over-limit-strategy` is set to `truncate` or `drop`. #17673
 
 ### Mixin
 
@@ -285,7 +286,6 @@
 * [BUGFIX] Usage-tracker: Don't fail start-up when Kafka reports lost records while loading the snapshot or events. The usage-tracker logs a warning, loads the newest remaining snapshot record if it's recent enough, and stops waiting for events that Kafka lost. #17564
 * [BUGFIX] Querier: Return the same value for a series every time when two samples of the series have the same timestamp but different values and come from different store-gateways, or from ingesters and store-gateways. Previously, the value depended on which response arrived first. #17249
 * [BUGFIX] MQE: Return the input series unchanged from the experimental `info()` function on the query-frontend when the first argument has no metric selectors after optimization and produces no `job` or `instance` labels, as in `info(vector(1))` or `info(metric{a="1", a="2"} or vector(1))`. #17643
-* [BUGFIX] Distributor: Fix label values over the length limit getting a different, inconsistent value when they are shared by multiple series in a Remote Write 2.0 request and `-validation.label-value-length-over-limit-strategy` is set to `truncate` or `drop`. #17673
 
 ### Mixin
 
