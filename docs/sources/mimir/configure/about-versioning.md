@@ -70,6 +70,8 @@ The following features are currently experimental:
     - `-compactor.max-lookback`
   - Limit how many block indexes are validated for health concurrently during a compaction job.
     - `-compactor.block-health-validation-concurrency`
+  - Add the `__backfill__` external label to uploaded blocks, so they're compacted only with other uploaded blocks.
+    - `-compactor.block-upload-isolate-backfill`
 - Compactor scheduler
   - Coordinate compactors through a shared job queue and expose additional metrics about pending and active compaction work.
     - `-compactor-scheduler.*`

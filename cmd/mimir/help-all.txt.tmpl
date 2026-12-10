@@ -1227,6 +1227,8 @@ Usage of ./cmd/mimir/mimir:
     	Number of goroutines to use when downloading blocks for compaction and uploading resulting blocks. (default 8)
   -compactor.block-upload-enabled
     	Enable block upload API for the tenant.
+  -compactor.block-upload-isolate-backfill
+    	[experimental] Add the __backfill__ external label to blocks uploaded via the block upload API, so the compactor only compacts them with other uploaded blocks.
   -compactor.block-upload-max-block-size-bytes int
     	Maximum size in bytes of a block that is allowed to be uploaded or validated. 0 = no limit.
   -compactor.block-upload-validation-enabled

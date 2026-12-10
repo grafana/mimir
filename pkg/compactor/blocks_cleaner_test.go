@@ -2095,6 +2095,7 @@ type mockConfigProvider struct {
 	blockUploadEnabled           map[string]bool
 	blockUploadValidationEnabled map[string]bool
 	blockUploadMaxBlockSizeBytes map[string]int64
+	blockUploadIsolateBackfill   map[string]bool
 	userPartialBlockDelay        map[string]time.Duration
 	userPartialBlockDelayInvalid map[string]bool
 	verifyChunks                 map[string]bool
@@ -2111,6 +2112,7 @@ func newMockConfigProvider() *mockConfigProvider {
 		splitGroups:                  make(map[string]int),
 		blockUploadEnabled:           make(map[string]bool),
 		blockUploadValidationEnabled: make(map[string]bool),
+		blockUploadIsolateBackfill:   make(map[string]bool),
 		blockUploadMaxBlockSizeBytes: make(map[string]int64),
 		userPartialBlockDelay:        make(map[string]time.Duration),
 		userPartialBlockDelayInvalid: make(map[string]bool),
@@ -2173,6 +2175,10 @@ func (m *mockConfigProvider) CompactorBlockUploadVerifyChunks(tenantID string) b
 
 func (m *mockConfigProvider) CompactorBlockUploadMaxBlockSizeBytes(user string) int64 {
 	return m.blockUploadMaxBlockSizeBytes[user]
+}
+
+func (m *mockConfigProvider) CompactorBlockUploadIsolateBackfill(user string) bool {
+	return m.blockUploadIsolateBackfill[user]
 }
 
 func (m *mockConfigProvider) FloatChunkEncoding(userID string) chunkenc.Encoding {

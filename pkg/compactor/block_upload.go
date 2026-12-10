@@ -467,6 +467,13 @@ func (c *MultitenantCompactor) sanitizeMeta(logger log.Logger, userID string, bl
 		}
 		return err.Error()
 	}
+
+	if c.cfgProvider.CompactorBlockUploadIsolateBackfill(userID) {
+		if meta.Thanos.Labels == nil {
+			meta.Thanos.Labels = map[string]string{}
+		}
+		meta.Thanos.Labels[block.BackfillExternalLabel] = block.BackfillExternalLabelValue
+	}
 	return ""
 }
 
