@@ -22,10 +22,13 @@ type slotTable [numSlots]uint8
 type Router struct {
 	numCompartments int
 
-	// write is the table that routes new series. from and to are the tables of the read compartment
-	// counts before and after a migration epoch. A series can be in from[slot] or in to[slot], so
-	// queries read both. For a static epoch, the three tables are the same.
-	write, from, to *slotTable
+	// from and to are the tables of the read compartment counts before and after a migration epoch.
+	// A series can be in from[slot] or in to[slot], so queries read both. For a static epoch, the two
+	// tables are the same.
+	from, to *slotTable
+
+	// migratedPercent is the percentage of the series of the moving slots that go to to[slot].
+	migratedPercent uint32
 
 	// allReadCompartmentIDs holds every read compartment ID.
 	allReadCompartmentIDs []int
@@ -43,19 +46,11 @@ func NewEpochRouter(epoch Epoch) *Router {
 		r.numCompartments = epoch.ToReadCompartments
 		r.from = buildSlotTable(epoch.FromReadCompartments)
 		r.to = buildSlotTable(epoch.ToReadCompartments)
-		r.write = new(slotTable)
-		for s := range r.write {
-			// The threshold of each slot is fixed, so the slots that move at a lower percentage also move at a higher one.
-			if r.from[s] != r.to[s] && mix32(uint32(s))%100 < uint32(epoch.MigratedPercent) {
-				r.write[s] = r.to[s]
-			} else {
-				r.write[s] = r.from[s]
-			}
-		}
+		r.migratedPercent = uint32(epoch.MigratedPercent)
 	} else {
 		r.numCompartments = epoch.ReadCompartments
-		r.write = buildSlotTable(epoch.ReadCompartments)
-		r.from, r.to = r.write, r.write
+		r.from = buildSlotTable(epoch.ReadCompartments)
+		r.to = r.from
 	}
 
 	r.allReadCompartmentIDs = make([]int, r.numCompartments)
@@ -111,11 +106,36 @@ func slotForMetric(userID, metricName string) uint16 {
 	return uint16(mix32(mimirpb.ShardByMetricName(userID, metricName)) >> 16)
 }
 
-// CompartmentForMetric returns the read compartment ID that new series of the given tenant's metric
-// name go to. The metricName is only hashed and never retained, so it is safe to pass an unsafe
-// (pooled) string.
+// CompartmentForMetric returns the read compartment ID for the given tenant's metric name, for data
+// that has no series labels, such as metadata. During a migration epoch it returns the compartment
+// of the old count until the migration reaches 100%. The metricName is only hashed and never
+// retained, so it is safe to pass an unsafe (pooled) string.
 func (r *Router) CompartmentForMetric(userID, metricName string) int {
-	return int(r.write[slotForMetric(userID, metricName)])
+	slot := slotForMetric(userID, metricName)
+	if r.migratedPercent >= 100 {
+		return int(r.to[slot])
+	}
+	return int(r.from[slot])
+}
+
+// CompartmentForSeries returns the read compartment ID that a series of the given tenant goes to.
+// During a migration epoch, the series of a moving metric name are split between the compartments of
+// both counts by a hash of the series labels, so a metric name with many series moves step by step.
+// The strings are only hashed and never retained, so it is safe to pass unsafe (pooled) strings.
+func (r *Router) CompartmentForSeries(userID, metricName string, series []mimirpb.LabelAdapter) int {
+	slot := slotForMetric(userID, metricName)
+	from, to := r.from[slot], r.to[slot]
+	switch {
+	case from == to, r.migratedPercent == 0:
+		return int(from)
+	case r.migratedPercent >= 100:
+		return int(to)
+	}
+	// The threshold of each series is fixed, so a series that moves at a lower percentage also moves at a higher one.
+	if mix32(mimirpb.ShardByAllLabelAdapters(userID, series))%100 < r.migratedPercent {
+		return int(to)
+	}
+	return int(from)
 }
 
 // CompartmentsForMatchers returns the read compartments that may hold series matching the given matchers

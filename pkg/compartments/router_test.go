@@ -12,6 +12,8 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/grafana/mimir/pkg/mimirpb"
 )
 
 func newTestRouter(numCompartments int) *TopicRouter {
@@ -232,43 +234,60 @@ func TestNewEpochRouter_Migration(t *testing.T) {
 	migration := func(percent int) *Router {
 		return NewEpochRouter(Epoch{Type: EpochTypeMigration, FromReadCompartments: 4, ToReadCompartments: 6, MigratedPercent: percent})
 	}
+	m0, m25, m50, m100 := migration(0), migration(25), migration(50), migration(100)
 
-	assert.Equal(t, 6, migration(0).NumCompartments())
-	assert.Equal(t, []int{0, 1, 2, 3, 4, 5}, migration(0).CompartmentsForMatchers(userID, nil))
-	assert.Equal(t, *from.write, *migration(0).write)
-	assert.Equal(t, *to.write, *migration(100).write)
+	assert.Equal(t, 6, m0.NumCompartments())
+	assert.Equal(t, []int{0, 1, 2, 3, 4, 5}, m0.CompartmentsForMatchers(userID, nil))
 
-	movable, moved25, moved50 := 0, 0, 0
-	m25, m50 := migration(25), migration(50)
-	for s := range numSlots {
-		if from.write[s] == to.write[s] {
-			require.Equal(t, from.write[s], m25.write[s])
-			continue
+	movingSeries, moved25, moved50 := 0, 0, 0
+	for i := 0; i < 1000; i++ {
+		name := "metric_" + strconv.Itoa(i)
+		oldC, newC := from.CompartmentForMetric(userID, name), to.CompartmentForMetric(userID, name)
+
+		exact := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, name)}
+		want := []int{oldC}
+		if newC != oldC {
+			want = append(want, newC)
 		}
-		movable++
-		if m25.write[s] == to.write[s] {
-			moved25++
-			require.Equal(t, to.write[s], m50.write[s], "slot %d moved at 25%% but not at 50%%", s)
-		}
-		if m50.write[s] == to.write[s] {
-			moved50++
+		require.Equal(t, want, m50.CompartmentsForMatchers(userID, exact), "queries read the compartments of both counts")
+
+		// Metadata has no series labels, so it moves only at 100%.
+		require.Equal(t, oldC, m50.CompartmentForMetric(userID, name))
+		require.Equal(t, newC, m100.CompartmentForMetric(userID, name))
+
+		for j := 0; j < 20; j++ {
+			series := mimirpb.FromLabelsToLabelAdapters(labels.FromStrings(model.MetricNameLabel, name, "instance", strconv.Itoa(j)))
+			require.Equal(t, oldC, m0.CompartmentForSeries(userID, name, series))
+			require.Equal(t, newC, m100.CompartmentForSeries(userID, name, series))
+			if oldC == newC {
+				require.Equal(t, oldC, m50.CompartmentForSeries(userID, name, series))
+				continue
+			}
+
+			movingSeries++
+			c25, c50 := m25.CompartmentForSeries(userID, name, series), m50.CompartmentForSeries(userID, name, series)
+			require.Contains(t, []int{oldC, newC}, c50)
+			if c25 == newC {
+				moved25++
+				require.Equal(t, newC, c50, "series %v moved at 25%% but not at 50%%", series)
+			}
+			if c50 == newC {
+				moved50++
+			}
 		}
 	}
-	assert.InDelta(t, 0.25, float64(moved25)/float64(movable), 0.02)
-	assert.InDelta(t, 0.5, float64(moved50)/float64(movable), 0.02)
+	require.Positive(t, movingSeries)
+	assert.InDelta(t, 0.25, float64(moved25)/float64(movingSeries), 0.03)
+	assert.InDelta(t, 0.5, float64(moved50)/float64(movingSeries), 0.03)
+}
 
-	t.Run("queries read the compartments of both counts", func(t *testing.T) {
-		for i := 0; i < 1000; i++ {
-			name := "metric_" + strconv.Itoa(i)
-			exact := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, name)}
-			want := []int{from.CompartmentForMetric(userID, name)}
-			if c := to.CompartmentForMetric(userID, name); c != want[0] {
-				want = append(want, c)
-			}
-			assert.Equal(t, want, m50.CompartmentsForMatchers(userID, exact))
-			assert.Contains(t, want, m50.CompartmentForMetric(userID, name))
-		}
-	})
+func TestRouter_CompartmentForSeries_Static(t *testing.T) {
+	r := NewRouter(16)
+	for i := 0; i < 1000; i++ {
+		name := "metric_" + strconv.Itoa(i)
+		series := mimirpb.FromLabelsToLabelAdapters(labels.FromStrings(model.MetricNameLabel, name, "instance", strconv.Itoa(i)))
+		require.Equal(t, r.CompartmentForMetric("user-1", name), r.CompartmentForSeries("user-1", name, series))
+	}
 }
 
 // TestRouter_Golden fails when the hash, the mixer or the slot table build changes, which would move
@@ -302,4 +321,24 @@ func BenchmarkBuildSlotTable(b *testing.B) {
 			NewEpochRouter(Epoch{Type: EpochTypeMigration, FromReadCompartments: 255, ToReadCompartments: 256, MigratedPercent: 50})
 		}
 	})
+}
+
+func BenchmarkRouter_CompartmentForSeries(b *testing.B) {
+	series := make([][]mimirpb.LabelAdapter, 1024)
+	for i := range series {
+		series[i] = mimirpb.FromLabelsToLabelAdapters(labels.FromStrings(model.MetricNameLabel, "metric_"+strconv.Itoa(i%64), "instance", strconv.Itoa(i), "job", "benchmark"))
+	}
+	routers := map[string]*Router{
+		"static N=16":      NewRouter(16),
+		"migration 16->17": NewEpochRouter(Epoch{Type: EpochTypeMigration, FromReadCompartments: 16, ToReadCompartments: 17, MigratedPercent: 50}),
+		"migration 8->16":  NewEpochRouter(Epoch{Type: EpochTypeMigration, FromReadCompartments: 8, ToReadCompartments: 16, MigratedPercent: 50}),
+	}
+	for name, r := range routers {
+		b.Run(name, func(b *testing.B) {
+			for i := 0; b.Loop(); i++ {
+				s := series[i%len(series)]
+				r.CompartmentForSeries("user-1", s[0].Value, s)
+			}
+		})
+	}
 }
