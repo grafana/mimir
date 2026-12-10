@@ -76,7 +76,11 @@ func idleEvictionMs(activeIdleTimeout time.Duration) int64 {
 	return (activeIdleTimeout + mimirengineIdleEvictionMargin).Milliseconds()
 }
 
-func openMimirEngine(dir, userID string, reg prometheus.Registerer, opts *tsdb.Options, shards int, checkpoints bool, initialCheckpoint func() ([]byte, error), activeIdleTimeout time.Duration, blockLabelIndex bool) (tenantEngine, error) {
+func openMimirEngine(dir, userID string, reg prometheus.Registerer, opts *tsdb.Options, shards int, checkpoints bool, initialCheckpoint func() ([]byte, error), activeIdleTimeout time.Duration, labelLookupBlockEmulation string) (tenantEngine, error) {
+	emulation, err := store.ParseLabelLookupBlockEmulation(labelLookupBlockEmulation)
+	if err != nil {
+		return nil, err
+	}
 	// The ingester's memory series metrics are the TSDB head's, which the engine has to provide.
 	callback := &countingSeriesCallback{
 		SeriesLifecycleCallback: opts.SeriesLifecycleCallback,
@@ -90,18 +94,18 @@ func openMimirEngine(dir, userID string, reg prometheus.Registerer, opts *tsdb.O
 		}),
 	}
 	engine, err := store.OpenEngine(dir, userID, store.EngineOptions{
-		Shards:                  shards,
-		RetentionMs:             opts.RetentionDuration,
-		BlockRangeMs:            opts.MinBlockDuration,
-		OutOfOrderTimeWindowMs:  opts.OutOfOrderTimeWindow,
-		MaxExemplars:            opts.MaxExemplars,
-		TimelyCompaction:        opts.TimelyCompaction,
-		IdleEvictionMs:          idleEvictionMs(activeIdleTimeout),
-		Checkpoints:             checkpoints,
-		InitialCheckpoint:       initialCheckpoint,
-		SeriesLifecycleCallback: callback,
-		SecondaryHashFunction:   opts.SecondaryHashFunction,
-		BlockLabelIndex:         blockLabelIndex,
+		Shards:                    shards,
+		RetentionMs:               opts.RetentionDuration,
+		BlockRangeMs:              opts.MinBlockDuration,
+		OutOfOrderTimeWindowMs:    opts.OutOfOrderTimeWindow,
+		MaxExemplars:              opts.MaxExemplars,
+		TimelyCompaction:          opts.TimelyCompaction,
+		IdleEvictionMs:            idleEvictionMs(activeIdleTimeout),
+		Checkpoints:               checkpoints,
+		InitialCheckpoint:         initialCheckpoint,
+		SeriesLifecycleCallback:   callback,
+		SecondaryHashFunction:     opts.SecondaryHashFunction,
+		LabelLookupBlockEmulation: emulation,
 	})
 	if err != nil {
 		return nil, err

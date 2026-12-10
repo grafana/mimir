@@ -193,8 +193,12 @@ func (s *shardState) createTenant() *tenant {
 // Store holds one tenant's sharded series.
 type Store struct {
 	tenantID string
-	// EngineOptions.BlockLabelIndex.
-	blockLabelIndex bool
+	// EngineOptions.LabelLookupBlockEmulation.
+	blockEmulation LabelLookupBlockEmulation
+	// The labels of the blocks the lookups without matchers needed, under full block emulation.
+	blockLabels blockLabelSets
+	// Lookups without matchers look each series up rather than union the blocks' labels: the tests' reference.
+	walkUnfiltered bool
 	// EngineOptions.BlockRangeMs: the TSDB head's chunk range, which its blocks, chunks and appendable window follow.
 	blockRangeMs int64
 	// Keeps the chunk files queries read from mapped until they are done, when guardChunkFiles set it up.

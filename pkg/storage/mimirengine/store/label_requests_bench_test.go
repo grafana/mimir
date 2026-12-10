@@ -18,7 +18,7 @@ import (
 // The request shapes come from slow query-tee requests: unfiltered recent names,
 // historical values and six-hour regexes. Generations leave cold series behind.
 func BenchmarkEngineLabelRequests(b *testing.B) {
-	for _, backend := range benchEngines {
+	for _, backend := range append(slices.Clone(benchEngines), "mimirengine/full", "mimirengine/round-window", "mimirengine/off") {
 		b.Run(backend, func(b *testing.B) {
 			head := labelRequestHead(b, backend, 50_000)
 			for _, tc := range labelRequestCases() {
@@ -53,8 +53,13 @@ func labelRequestHead(t testing.TB, backend string, seriesCount int) headUnderTe
 	if backend == "prometheus" {
 		head = openPrometheus(t, t.TempDir(), differentialOptions{timely: true}, nil)
 	} else {
-		e, err := OpenEngine(t.TempDir(), "tenant", EngineOptions{Shards: 4, TimelyCompaction: true, IdleEvictionMs: 30 * 60_000, SecondaryHashFunction: secondaryHash, BlockLabelIndex: backend == "mimirengine/blocks"})
+		emulation := map[string]LabelLookupBlockEmulation{"mimirengine": FullBlockEmulation, "mimirengine/full": FullBlockEmulation, "mimirengine/round-window": RoundWindowBlockEmulation, "mimirengine/off": NoBlockEmulation}
+		mode, known := emulation[backend]
+		require.True(t, known, backend)
+		e, err := OpenEngine(t.TempDir(), "tenant", EngineOptions{Shards: 4, TimelyCompaction: true, IdleEvictionMs: 30 * 60_000, SecondaryHashFunction: secondaryHash, LabelLookupBlockEmulation: mode})
 		require.NoError(t, err)
+		// The reference for the blocks' labels: each series looked up in the blocks.
+		e.store.walkUnfiltered = backend == "mimirengine"
 		head = e
 	}
 	t.Cleanup(func() { require.NoError(t, head.Close()) })
@@ -107,8 +112,11 @@ func labelRequestCases() []labelRequestCase {
 }
 
 func TestEngineLabelRequestsMatchPrometheus(t *testing.T) {
-	// The engine with the blocks' label index answers lookups without matchers from it.
-	heads := []headUnderTest{labelRequestHead(t, "prometheus", 300), labelRequestHead(t, "mimirengine", 300), labelRequestHead(t, "mimirengine/blocks", 300)}
+	backends := []string{"prometheus", "mimirengine", "mimirengine/full", "mimirengine/round-window", "mimirengine/off"}
+	heads := make([]headUnderTest, len(backends))
+	for i, backend := range backends {
+		heads[i] = labelRequestHead(t, backend, 300)
+	}
 	cases := labelRequestCases()
 	for _, r := range [][2]int64{{0, 0}, {0, 1}, {3_600_000 - 1, 3_600_000}, {2*3_600_000 - 1, 2 * 3_600_000}, {6*3_600_000 + 1, 7 * 3_600_000}, {0, 4*3_600_000 - 1}, {5 * 3_600_000, 6 * 3_600_000}} {
 		cases = append(cases, labelRequestCase{name: fmt.Sprint(r), start: r[0], end: r[1]})
@@ -116,9 +124,10 @@ func TestEngineLabelRequestsMatchPrometheus(t *testing.T) {
 			cases = append(cases, labelRequestCase{name: fmt.Sprint(label, r), label: label, start: r[0], end: r[1]})
 		}
 	}
+	roundDiffers, offDiffers := 0, 0
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var got [3][]string
+			got := make([][]string, len(heads))
 			for i, h := range heads {
 				q, err := h.Querier(tc.start, tc.end)
 				require.NoError(t, err)
@@ -130,13 +139,26 @@ func TestEngineLabelRequestsMatchPrometheus(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, q.Close())
 			}
-			require.True(t, slices.Equal(got[0], got[1]), "TSDB: %v; engine: %v", got[0], got[1])
-			require.True(t, slices.Equal(got[0], got[2]), "TSDB: %v; engine with the blocks' label index: %v", got[0], got[2])
+			tsdb, full, fullSets, round, off := got[0], got[1], got[2], got[3], got[4]
+			require.True(t, slices.Equal(tsdb, full), "TSDB: %v; engine: %v", tsdb, full)
+			require.True(t, slices.Equal(tsdb, fullSets), "TSDB: %v; engine with the blocks' labels: %v", tsdb, fullSets)
+			// Without emulation, a lookup sees fewer series than the TSDB's blocks hold, and rounding the window to
+			// block ranges brings back some.
+			require.Subset(t, tsdb, off)
+			require.Subset(t, round, off)
+			if !slices.Equal(tsdb, off) {
+				offDiffers++
+			}
+			if !slices.Equal(tsdb, round) {
+				roundDiffers++
+				t.Logf("TSDB: %d; round-window: %d", len(tsdb), len(round))
+			}
 			if tc.name == "names_recent" || tc.name == "names_history" || tc.name == "values_history" || tc.name == "service_regex" || tc.name == "metric_regex" {
-				require.NotEmpty(t, got[0])
+				require.NotEmpty(t, tsdb)
 			}
 		})
 	}
+	t.Logf("round-window differs from the TSDB in %d of %d lookups, off in %d", roundDiffers, len(cases), offDiffers)
 }
 
 // New blocks have no value indexes: repeated warm lookups hide their construction cost.
@@ -216,10 +238,10 @@ func TestColdLabelNamesRespectTenantTimeAndBlockMembership(t *testing.T) {
 		window labelWindow
 		want   []string
 	}{
-		{"all", labelWindow{blocks: []emulatedBlock{{minTime: 0, maxTime: 101, series: allHashes}}}, []string{"__name__", "only_a", "only_b", "pod"}},
-		{"old", labelWindow{blocks: []emulatedBlock{{minTime: 0, maxTime: 3, series: oldHashes}}}, []string{"__name__", "only_a", "pod"}},
+		{"all", blocksWindow(emulatedBlock{minTime: 0, maxTime: 101, series: allHashes}), []string{"__name__", "only_a", "only_b", "pod"}},
+		{"old", blocksWindow(emulatedBlock{minTime: 0, maxTime: 3, series: oldHashes}), []string{"__name__", "only_a", "pod"}},
 		{"gap", labelWindow{}, nil},
-		{"selected", labelWindow{blocks: []emulatedBlock{{minTime: 0, maxTime: 100, series: []uint64{alphaHash}}}}, []string{"__name__", "only_a", "pod"}},
+		{"selected", blocksWindow(emulatedBlock{minTime: 0, maxTime: 100, series: []uint64{alphaHash}}), []string{"__name__", "only_a", "pod"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := map[string]struct{}{}

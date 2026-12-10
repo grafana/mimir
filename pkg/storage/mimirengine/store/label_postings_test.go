@@ -4,6 +4,7 @@ package store
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -72,7 +73,7 @@ func TestSelectiveColdLabelRequestDoesNotBuildValueIndex(t *testing.T) {
 		hashes = append(hashes, block.labelsHash(table, i))
 	}
 	slices.Sort(hashes)
-	window := labelWindow{blocks: []emulatedBlock{{minTime: 0, maxTime: 3, series: hashes}}}
+	window := blocksWindow(emulatedBlock{minTime: 0, maxTime: 3, series: hashes})
 	matchers, err := compileMatchers([]LabelMatcher{{Type: 0, Name: "key", Value: "123"}})
 	require.NoError(t, err)
 	values := map[string]struct{}{}
@@ -152,4 +153,14 @@ func BenchmarkLabelPostingsRequests(b *testing.B) {
 			}
 		})
 	}
+}
+
+// blocksWindow is the window of a lookup under full emulation that sees blocks, whose ranges and series tests set.
+func blocksWindow(blocks ...emulatedBlock) labelWindow {
+	w := labelWindow{blocks: blocks, dataStart: math.MaxInt64, dataEnd: math.MinInt64}
+	for i := range blocks {
+		w.dataStart, w.dataEnd = min(w.dataStart, blocks[i].minTime), max(w.dataEnd, blocks[i].maxTime)
+	}
+	w.scanStart, w.scanEnd = w.dataStart, w.dataEnd
+	return w
 }

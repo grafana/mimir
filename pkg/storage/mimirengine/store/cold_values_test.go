@@ -79,7 +79,7 @@ func TestColdLabelValuesRespectTenantTimeAndBlockMembership(t *testing.T) {
 						}
 					}
 					values := map[string]struct{}{}
-					w := labelWindow{blocks: []emulatedBlock{{minTime: window.start, maxTime: window.end, series: window.hashes}}}
+					w := blocksWindow(emulatedBlock{minTime: window.start, maxTime: window.end, series: window.hashes})
 					if window.rangeOnly {
 						w.blocks[0].series = all
 					}
@@ -128,7 +128,7 @@ func TestColdLabelValuesVerifyPostingHashCollisions(t *testing.T) {
 		all = append(all, block.labelsHash(table, index))
 	}
 	slices.Sort(all)
-	w := labelWindow{blocks: []emulatedBlock{{minTime: 0, maxTime: 10, series: all}}}
+	w := blocksWindow(emulatedBlock{minTime: 0, maxTime: 10, series: all})
 	for _, matcher := range []LabelMatcher{
 		{Type: MatchEqual, Name: "pod", Value: "wanted"},
 		{Type: MatchRegex, Name: "pod", Value: "wanted|missing"},

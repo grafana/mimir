@@ -115,6 +115,7 @@ const (
 
 var (
 	errInvalidEngine                                = errors.New("invalid TSDB engine")
+	errInvalidLabelLookupBlockEmulation             = errors.New("invalid mimirengine label lookup block emulation, supported values: full, round-window, off")
 	errInvalidShipConcurrency                       = errors.New("invalid TSDB ship concurrency")
 	errInvalidCompactionInterval                    = errors.New("invalid TSDB compaction interval")
 	errInvalidCompactionConcurrency                 = errors.New("invalid TSDB compaction concurrency")
@@ -238,29 +239,29 @@ func (cfg *BlocksStorageConfig) Validate(activeSeriesCfg activeseries.Config, co
 //
 //nolint:revive
 type TSDBConfig struct {
-	Dir                                 string        `yaml:"dir"`
-	Engine                              string        `yaml:"engine" category:"experimental"`
-	MimirEngineSnapshotInterval         time.Duration `yaml:"mimirengine_snapshot_interval" category:"experimental"`
-	MimirEngineBlockLabelIndex          bool          `yaml:"mimirengine_block_label_index" category:"experimental"`
-	BlockRanges                         DurationList  `yaml:"block_ranges_period" category:"experimental" doc:"hidden"`
-	Retention                           time.Duration `yaml:"retention_period"`
-	ShipInterval                        time.Duration `yaml:"ship_interval" category:"advanced"`
-	ShipConcurrency                     int           `yaml:"ship_concurrency" category:"advanced"`
-	HeadCompactionInterval              time.Duration `yaml:"head_compaction_interval" category:"advanced"`
-	HeadCompactionConcurrency           int           `yaml:"head_compaction_concurrency" category:"advanced"`
-	HeadCompactionIdleTimeout           time.Duration `yaml:"head_compaction_idle_timeout" category:"advanced"`
-	HeadChunksWriteBufferSize           int           `yaml:"head_chunks_write_buffer_size_bytes" category:"advanced"`
-	HeadChunksEndTimeVariance           float64       `yaml:"head_chunks_end_time_variance" category:"experimental"`
-	StripeSize                          int           `yaml:"stripe_size" category:"advanced"`
-	WALCompressionEnabled               bool          `yaml:"wal_compression_enabled" category:"advanced"`
-	WALSegmentSizeBytes                 int           `yaml:"wal_segment_size_bytes" category:"advanced"`
-	WALReplayConcurrency                int           `yaml:"wal_replay_concurrency" category:"advanced"`
-	FlushBlocksOnShutdown               bool          `yaml:"flush_blocks_on_shutdown" category:"advanced"`
-	CloseIdleTSDBTimeout                time.Duration `yaml:"close_idle_tsdb_timeout" category:"advanced"`
-	CloseIdleTSDBWhenShippingDisabled   bool          `yaml:"close_idle_tsdb_when_shipping_disabled" category:"advanced"`
-	MemorySnapshotOnShutdown            bool          `yaml:"memory_snapshot_on_shutdown" category:"experimental"`
-	HeadChunksWriteQueueSize            int           `yaml:"head_chunks_write_queue_size" category:"advanced"`
-	BiggerOutOfOrderBlocksForOldSamples bool          `yaml:"bigger_out_of_order_blocks_for_old_samples" category:"experimental"`
+	Dir                                  string        `yaml:"dir"`
+	Engine                               string        `yaml:"engine" category:"experimental"`
+	MimirEngineSnapshotInterval          time.Duration `yaml:"mimirengine_snapshot_interval" category:"experimental"`
+	MimirEngineLabelLookupBlockEmulation string        `yaml:"mimirengine_label_lookup_block_emulation" category:"experimental"`
+	BlockRanges                          DurationList  `yaml:"block_ranges_period" category:"experimental" doc:"hidden"`
+	Retention                            time.Duration `yaml:"retention_period"`
+	ShipInterval                         time.Duration `yaml:"ship_interval" category:"advanced"`
+	ShipConcurrency                      int           `yaml:"ship_concurrency" category:"advanced"`
+	HeadCompactionInterval               time.Duration `yaml:"head_compaction_interval" category:"advanced"`
+	HeadCompactionConcurrency            int           `yaml:"head_compaction_concurrency" category:"advanced"`
+	HeadCompactionIdleTimeout            time.Duration `yaml:"head_compaction_idle_timeout" category:"advanced"`
+	HeadChunksWriteBufferSize            int           `yaml:"head_chunks_write_buffer_size_bytes" category:"advanced"`
+	HeadChunksEndTimeVariance            float64       `yaml:"head_chunks_end_time_variance" category:"experimental"`
+	StripeSize                           int           `yaml:"stripe_size" category:"advanced"`
+	WALCompressionEnabled                bool          `yaml:"wal_compression_enabled" category:"advanced"`
+	WALSegmentSizeBytes                  int           `yaml:"wal_segment_size_bytes" category:"advanced"`
+	WALReplayConcurrency                 int           `yaml:"wal_replay_concurrency" category:"advanced"`
+	FlushBlocksOnShutdown                bool          `yaml:"flush_blocks_on_shutdown" category:"advanced"`
+	CloseIdleTSDBTimeout                 time.Duration `yaml:"close_idle_tsdb_timeout" category:"advanced"`
+	CloseIdleTSDBWhenShippingDisabled    bool          `yaml:"close_idle_tsdb_when_shipping_disabled" category:"advanced"`
+	MemorySnapshotOnShutdown             bool          `yaml:"memory_snapshot_on_shutdown" category:"experimental"`
+	HeadChunksWriteQueueSize             int           `yaml:"head_chunks_write_queue_size" category:"advanced"`
+	BiggerOutOfOrderBlocksForOldSamples  bool          `yaml:"bigger_out_of_order_blocks_for_old_samples" category:"experimental"`
 
 	// Series hash cache.
 	SeriesHashCacheMaxBytes uint64 `yaml:"series_hash_cache_max_size_bytes" category:"advanced"`
@@ -352,7 +353,7 @@ func (cfg *TSDBConfig) RegisterFlags(f *flag.FlagSet) {
 	f.StringVar(&cfg.Dir, "blocks-storage.tsdb.dir", "./tsdb/", "Directory to store TSDBs (including WAL) in the ingesters. This directory is required to be persisted between restarts.")
 	f.StringVar(&cfg.Engine, "blocks-storage.tsdb.engine", EnginePrometheus, fmt.Sprintf("Storage engine of the ingesters' per-tenant TSDBs. Supported values: %s, %s. %s keeps series in the mimirengine layout and requires ingest storage without block shipping; it has no WAL, so after an unclean shutdown the ingester replays Kafka from its oldest head snapshot, or from the retention period without one.", EnginePrometheus, EngineMimirEngine, EngineMimirEngine))
 	f.DurationVar(&cfg.MimirEngineSnapshotInterval, "blocks-storage.tsdb.mimirengine-snapshot-interval", 15*time.Minute, fmt.Sprintf("How often the %s engine snapshots each tenant's head while ingesting, paced to use little CPU and disk. After an unclean shutdown, the ingester replays Kafka from the oldest snapshot instead of from the retention period. 0 disables the snapshots.", EngineMimirEngine))
-	f.BoolVar(&cfg.MimirEngineBlockLabelIndex, "blocks-storage.tsdb.mimirengine-block-label-index", false, fmt.Sprintf("Keep the label names and values of the series of each block the %s engine writes, as the TSDB's block index has them, so label names and values requests without matchers union them rather than looking every series up in the blocks their time range sees. It costs memory for each block's distinct label values.", EngineMimirEngine))
+	f.StringVar(&cfg.MimirEngineLabelLookupBlockEmulation, "blocks-storage.tsdb.mimirengine-label-lookup-block-emulation", "round-window", fmt.Sprintf("How label names, label values and series requests of the %s engine see the series of the TSDB's blocks, whose indexes have every series of a block whatever their samples' times. Supported values: full (the series of each block the TSDB would have written, as the TSDB answers), round-window (the series with samples in the request's time range widened to block range boundaries), off (the series with samples in the request's time range).", EngineMimirEngine))
 	f.Var(&cfg.BlockRanges, "blocks-storage.tsdb.block-ranges-period", "TSDB blocks range period.")
 	f.DurationVar(&cfg.Retention, "blocks-storage.tsdb.retention-period", 13*time.Hour, "TSDB blocks retention before a block is removed. If shipping is enabled, the retention will be relative to the time when the block was uploaded to storage. If shipping is disabled then it's relative to the creation time of the block. The value must be larger than both TSDB block range period (default: 2h) and -querier.query-store-after, and large enough to give store-gateways and queriers time to discover newly uploaded blocks.")
 	f.DurationVar(&cfg.ShipInterval, "blocks-storage.tsdb.ship-interval", 1*time.Minute, "How frequently the TSDB blocks are scanned and new ones are shipped to the storage. 0 means shipping is disabled.")
@@ -408,6 +409,12 @@ func (cfg *TSDBConfig) RegisterFlags(f *flag.FlagSet) {
 func (cfg *TSDBConfig) Validate(activeSeriesCfg activeseries.Config) error {
 	if cfg.Engine != EnginePrometheus && cfg.Engine != EngineMimirEngine {
 		return errInvalidEngine
+	}
+
+	switch cfg.MimirEngineLabelLookupBlockEmulation {
+	case "full", "round-window", "off":
+	default:
+		return errInvalidLabelLookupBlockEmulation
 	}
 
 	if cfg.ShipInterval > 0 && cfg.ShipConcurrency <= 0 {

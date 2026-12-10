@@ -13365,13 +13365,13 @@
             },
             {
               "kind": "field",
-              "name": "mimirengine_block_label_index",
+              "name": "mimirengine_label_lookup_block_emulation",
               "required": false,
-              "desc": "Keep the label names and values of the series of each block the mimir engine writes, as the TSDB's block index has them, so label names and values requests without matchers union them rather than looking every series up in the blocks their time range sees. It costs memory for each block's distinct label values.",
+              "desc": "How label names, label values and series requests of the mimir engine see the series of the TSDB's blocks, whose indexes have every series of a block whatever their samples' times. Supported values: full (the series of each block the TSDB would have written, as the TSDB answers), round-window (the series with samples in the request's time range widened to block range boundaries), off (the series with samples in the request's time range).",
               "fieldValue": null,
-              "fieldDefaultValue": false,
-              "fieldFlag": "blocks-storage.tsdb.mimirengine-block-label-index",
-              "fieldType": "boolean",
+              "fieldDefaultValue": "round-window",
+              "fieldFlag": "blocks-storage.tsdb.mimirengine-label-lookup-block-emulation",
+              "fieldType": "string",
               "fieldCategory": "experimental"
             },
             {

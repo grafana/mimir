@@ -362,6 +362,8 @@ func queryRawChunks(series *Series, stored, coldChunks []ChunkMeta, disk *chunks
 type headView struct {
 	headMin, minTime, maxTime int64
 	blocks                    []emulatedBlock
+	emulation                 LabelLookupBlockEmulation
+	rangeMs                   int64
 }
 
 // labelWindow is which series a label lookup over [start, end] sees: like Prometheus's head index,
@@ -372,6 +374,15 @@ type labelWindow struct {
 	rangeStart, rEnd int64
 	// The engine's blocks the lookup overlaps, which hold their series whatever the range.
 	blocks []emulatedBlock
+	// How the blocks' series are told: the window's own when one of its blocks has no hashes to look series up in.
+	emulation LabelLookupBlockEmulation
+	// What a series' data has to overlap for the window to see it through the blocks.
+	dataStart, dataEnd int64
+	// The blocks of the series the engine evicted idle that the TSDB's head still has, which a window overlapping the
+	// head sees whatever their data's times, but under full emulation, where they are among the blocks.
+	headIdle []emulatedBlock
+	// The range the data of every series the window sees through its blocks overlaps.
+	scanStart, scanEnd int64
 }
 
 // The head's index is included when the range overlaps its in-order bounds, even for out-of-order queries.
@@ -380,22 +391,67 @@ func (h headView) labelWindow(start, end int64) labelWindow {
 	for _, block := range h.blocks {
 		// Prometheus's head still holds the series the engine evicted for being idle, and its index has them whatever
 		// the range.
-		if block.overlaps(start, end) || w.head && block.idleEvicted && block.maxTime > h.headMin {
+		inHead := w.head && block.idleEvicted && block.maxTime > h.headMin
+		if block.overlaps(start, end) || inHead {
 			w.blocks = append(w.blocks, block)
 		}
+		if inHead {
+			w.headIdle = append(w.headIdle, block)
+		}
+	}
+	w.emulation = h.emulation
+	if w.emulation == FullBlockEmulation {
+		// The blocks written under another emulation have no hashes.
+		for index := range w.blocks {
+			if len(w.blocks[index].series) == 0 {
+				w.emulation = RoundWindowBlockEmulation
+				break
+			}
+		}
+	}
+	switch w.emulation {
+	case FullBlockEmulation:
+		w.dataStart, w.dataEnd = math.MaxInt64, math.MinInt64
+		for i := range w.blocks {
+			w.dataStart, w.dataEnd = min(w.dataStart, w.blocks[i].minTime), max(w.dataEnd, w.blocks[i].maxTime)
+		}
+	case RoundWindowBlockEmulation:
+		// The ranges of the blocks the TSDB would have, which overlap [start, end].
+		w.dataStart, w.dataEnd = rangeStart(start, h.rangeMs), satSub(rangeEnd(end, h.rangeMs), 1)
+	default:
+		w.dataStart, w.dataEnd = start, end
+	}
+	w.scanStart, w.scanEnd = w.dataStart, w.dataEnd
+	if w.emulation == FullBlockEmulation {
+		w.headIdle = nil
+	}
+	for i := range w.headIdle {
+		w.scanStart, w.scanEnd = min(w.scanStart, w.headIdle[i].minTime), max(w.scanEnd, w.headIdle[i].maxTime)
 	}
 	return w
 }
 
-// blocksRange is the range of the blocks the window sees: their series left the head with samples in their block, which
-// the cold blocks they went to have, so the cold data out of it is of no use to the window, though a series' older data
-// may be.
-func (w labelWindow) blocksRange() (start, end int64) {
-	start, end = math.MaxInt64, math.MinInt64
-	for i := range w.blocks {
-		start, end = min(start, w.blocks[i].minTime), max(end, w.blocks[i].maxTime)
+// dataRange is what the data of every series the window sees through its blocks overlaps: under full emulation, the
+// range of the blocks, whose series left the head with samples in their block, which the cold blocks they went to have,
+// so the cold data out of it is of no use to the window, though a series' older data may be.
+func (w labelWindow) dataRange() (start, end int64) {
+	return w.scanStart, w.scanEnd
+}
+
+// seesCold reports whether the window sees the cold series with hash through its blocks.
+func (w labelWindow) seesCold(series *coldSeries, hash uint64) bool {
+	if w.emulation == FullBlockEmulation {
+		return series.hasData(w.dataStart, w.dataEnd) && inBlocks(w.blocks, hash)
 	}
-	return start, end
+	return series.hasData(w.dataStart, w.dataEnd) || inBlocks(w.headIdle, hash)
+}
+
+// seesColdInRange is seesCold of a series with data in the data range.
+func (w labelWindow) seesColdInRange(series *coldSeries, hash uint64) bool {
+	if w.emulation == FullBlockEmulation {
+		return inBlocks(w.blocks, hash)
+	}
+	return len(w.headIdle) == 0 || w.seesCold(series, hash)
 }
 
 func inBlocks(blocks []emulatedBlock, hash uint64) bool {
@@ -414,9 +470,9 @@ func (w labelWindow) coldMatching(cold coldView, tenantID string, matchers []com
 	if len(w.blocks) == 0 {
 		return
 	}
-	start, end := w.blocksRange()
+	start, end := w.dataRange()
 	cold.matchingIndexed(tenantID, matchers, start, end, func(table *coldTenantIndex, index int, series *coldSeries) {
-		if useful(series) && inBlocks(w.blocks, series.block.labelsHash(table, index)) {
+		if useful(series) && w.seesColdInRange(series, series.block.labelsHash(table, index)) {
 			visit(series)
 		}
 	})
@@ -427,7 +483,7 @@ func (w labelWindow) coldLabelNames(cold coldView, tenantID string, names map[st
 	if len(w.blocks) == 0 {
 		return
 	}
-	start, end := w.blocksRange()
+	start, end := w.dataRange()
 	for _, block := range cold {
 		if !block.overlaps(tenantID, start, end) {
 			continue
@@ -450,12 +506,14 @@ func (w labelWindow) coldLabelNames(cold coldView, tenantID string, names map[st
 					if budget == 0 {
 						break namesLoop
 					}
-					if len(w.blocks) > 0 && !inBlocks(w.blocks, block.labelsHash(table, index)) {
+					hash := block.labelsHash(table, index)
+					full := w.emulation == FullBlockEmulation
+					if full && !inBlocks(w.blocks, hash) {
 						budget--
 						continue
 					}
 					series := block.seriesIn(table, index)
-					if series.hasData(start, end) {
+					if full && series.hasData(start, end) || !full && w.seesCold(&series, hash) {
 						names[name] = struct{}{}
 						found = true
 						break
@@ -482,7 +540,7 @@ func (w labelWindow) coldLabelValues(cold coldView, tenantID, name string, match
 	if len(w.blocks) == 0 {
 		return
 	}
-	start, end := w.blocksRange()
+	start, end := w.dataRange()
 	verdicts := newRegexVerdicts(matchers)
 	// Whether the window sees a series is the same whatever the label and matchers: the tables remember it.
 	// The blocks are visited one after the other: the record of the last one's table spares a lookup per series.
@@ -501,7 +559,7 @@ func (w labelWindow) coldLabelValues(cold coldView, tenantID, name string, match
 		return lastSeen
 	}
 	seen := func(block *coldBlock, table *coldTenantIndex, index int, series *coldSeries) bool {
-		check := func() bool { return series.hasData(start, end) && inBlocks(w.blocks, block.labelsHash(table, index)) }
+		check := func() bool { return w.seesCold(series, block.labelsHash(table, index)) }
 		if record := recordOf(table); record != nil {
 			return record.sees(index, check)
 		}
@@ -550,7 +608,7 @@ func (w labelWindow) coldLabelValues(cold coldView, tenantID, name string, match
 			if record := recordOf(table); record != nil && record.uses.Load() >= 2 {
 				few, isFew := record.complete(table.seriesCount, func(index int) bool {
 					s := block.seriesIn(table, index)
-					return s.hasData(start, end) && inBlocks(w.blocks, block.labelsHash(table, index))
+					return w.seesCold(&s, block.labelsHash(table, index))
 				})
 				if isFew {
 					local := block.localIDs[name]
@@ -851,15 +909,24 @@ func (w labelWindow) seesInHead(entry *seriesEntry) bool {
 // cheaplySees reports whether the window decides on the series without looking it up in more than one block: a lookup
 // checks a series' labels first otherwise, which costs more than one lookup.
 func (w labelWindow) cheaplySees(entry *seriesEntry) bool {
-	return len(w.blocks) <= 1 || w.seesInHead(entry)
+	// Without full emulation, the blocks' check is of the series' chunks, which also costs more than its labels.
+	return len(w.blocks) == 0 || len(w.blocks) == 1 && w.emulation == FullBlockEmulation || w.seesInHead(entry)
 }
 
 func (w labelWindow) includes(entry *seriesEntry) bool {
 	series := &entry.series
 	return w.seesInHead(entry) ||
-		(len(w.blocks) > 0 && inBlocks(w.blocks, entry.hash)) ||
+		(len(w.blocks) > 0 && w.inBlocks(entry)) ||
 		// Evicted series are in their own compacted block.
 		(series.headEvicted && series.hasDataIn(w.rangeStart, w.rEnd))
+}
+
+// inBlocks reports whether the window's blocks hold the head series.
+func (w labelWindow) inBlocks(entry *seriesEntry) bool {
+	if w.emulation == FullBlockEmulation {
+		return inBlocks(w.blocks, entry.hash)
+	}
+	return entry.series.hasDataIn(w.dataStart, w.dataEnd) || inBlocks(w.headIdle, entry.hash)
 }
 
 func (w labelWindow) includesAny(entries []seriesEntry) bool {
@@ -876,7 +943,7 @@ func (s *Store) headView() headView {
 	home.RLock()
 	defer home.RUnlock()
 	t := home.tenant.Load()
-	return headView{headMin: t.headMin, minTime: t.minTime, maxTime: t.maxTime, blocks: t.blocks}
+	return headView{headMin: t.headMin, minTime: t.minTime, maxTime: t.maxTime, blocks: t.blocks, emulation: s.blockEmulation, rangeMs: s.blockRangeMs}
 }
 
 // perShardWithColdParallel is perShardWithCold with a goroutine per shard, for lookups that scan
@@ -1015,7 +1082,7 @@ func (s *Store) LabelNames(start, end int64, matchers []LabelMatcher) ([]string,
 		return nil, err
 	}
 	window := s.headView().labelWindow(start, end)
-	if len(compiled) == 0 && s.blockLabelIndex && window.labeled() {
+	if len(compiled) == 0 && !window.head && window.emulation == FullBlockEmulation && !s.walkUnfiltered {
 		return s.labelNamesOfBlocks(window), nil
 	}
 	perShard := make([]map[string]struct{}, len(s.shards))
@@ -1160,10 +1227,8 @@ func (s *Store) LabelValuesLimited(name string, start, end int64, matchers []Lab
 		return nil, err
 	}
 	window := s.headView().labelWindow(start, end)
-	if len(compiled) == 0 && s.blockLabelIndex && window.labeled() {
-		if values, ok := s.labelValuesOfBlocks(name, window, valueLimit(limit)); ok {
-			return values, nil
-		}
+	if len(compiled) == 0 && !window.head && window.emulation == FullBlockEmulation && !s.walkUnfiltered {
+		return s.labelValuesOfBlocks(name, window, valueLimit(limit)), nil
 	}
 	id, known := labels.Lookup(name)
 	perShard := make([]map[string]struct{}, len(s.shards))

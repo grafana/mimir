@@ -6699,13 +6699,15 @@ tsdb:
   # CLI flag: -blocks-storage.tsdb.mimirengine-snapshot-interval
   [mimirengine_snapshot_interval: <duration> | default = 15m]
 
-  # (experimental) Keep the label names and values of the series of each block
-  # the mimir engine writes, as the TSDB's block index has them, so label names
-  # and values requests without matchers union them rather than looking every
-  # series up in the blocks their time range sees. It costs memory for each
-  # block's distinct label values.
-  # CLI flag: -blocks-storage.tsdb.mimirengine-block-label-index
-  [mimirengine_block_label_index: <boolean> | default = false]
+  # (experimental) How label names, label values and series requests of the
+  # mimir engine see the series of the TSDB's blocks, whose indexes have every
+  # series of a block whatever their samples' times. Supported values: full (the
+  # series of each block the TSDB would have written, as the TSDB answers),
+  # round-window (the series with samples in the request's time range widened to
+  # block range boundaries), off (the series with samples in the request's time
+  # range).
+  # CLI flag: -blocks-storage.tsdb.mimirengine-label-lookup-block-emulation
+  [mimirengine_label_lookup_block_emulation: <string> | default = "round-window"]
 
   # TSDB blocks retention before a block is removed. If shipping is enabled, the
   # retention will be relative to the time when the block was uploaded to

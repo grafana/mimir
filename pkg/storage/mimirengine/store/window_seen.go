@@ -19,8 +19,8 @@ type windowKey struct {
 }
 
 func keyOfWindow(w labelWindow) windowKey {
-	start, end := w.blocksRange()
-	hash := uint64(len(w.blocks))
+	start, end := w.dataRange()
+	hash := mixWindowKey(uint64(len(w.blocks)), uint64(w.emulation))
 	for i := range w.blocks {
 		b := &w.blocks[i]
 		hash = mixWindowKey(hash, uint64(b.minTime), uint64(b.maxTime), uint64(b.createdMs), uint64(b.dataEnd), uint64(b.kind()), uint64(len(b.series)))
