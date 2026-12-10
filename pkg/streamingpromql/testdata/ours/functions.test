@@ -1088,6 +1088,36 @@ eval range from 0 to 3m step 1m sort_by_label_desc(test_metric, "test1")
 
 clear
 
+# Test the sorting functions on one side of a binary operation between two vectors. The tests above
+# only sort a selector or a comparison with a scalar. Here, matcher propagation can add the env
+# matcher from the other side to the selector inside the inner sorting function, and the order of
+# the results of the outer sorting function must stay the same.
+load 1m
+  left_metric{env="a", pod="1"}  1
+  left_metric{env="a", pod="2"}  3
+  left_metric{env="b", pod="3"}  2
+  right_metric{env="a", pod="1"} 10
+  right_metric{env="a", pod="2"} 20
+  right_metric{env="b", pod="3"} 30
+
+eval_ordered instant at 0m sort(sort_desc(left_metric) + right_metric{env="a"})
+  {env="a", pod="1"} 11
+  {env="a", pod="2"} 23
+
+eval_ordered instant at 0m sort_desc(left_metric{env="a"} + sort(right_metric))
+  {env="a", pod="2"} 23
+  {env="a", pod="1"} 11
+
+eval_ordered instant at 0m sort_by_label(sort_by_label_desc(left_metric, "pod") + right_metric{env="a"}, "pod")
+  {env="a", pod="1"} 11
+  {env="a", pod="2"} 23
+
+eval_ordered instant at 0m sort_by_label_desc(left_metric{env="a"} + sort_by_label(right_metric, "pod"), "pod")
+  {env="a", pod="2"} 23
+  {env="a", pod="1"} 11
+
+clear
+
 # Test stddev_over_time and stdvar_over_time.
 load 1m
   metric{case="floats"} 1 2
