@@ -4,13 +4,48 @@ package store
 
 import (
 	"maps"
+	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
 )
 
-// maxLayoutBlocks is how many cold blocks a shard can have for its layout to be made: a block is a bit of a name's.
-const maxLayoutBlocks = 64
+// maxLayoutBlocks is how many cold blocks a shard can have for its layout to be made: a block is a bit of a name's. Twice
+// what a word has: a large tenant's shards fall behind their merges past one, and every select then looked at every
+// block, which took twice as long.
+const maxLayoutBlocks = 128
+
+// blockMask is a bit for each block of a layout.
+type blockMask [maxLayoutBlocks / 64]uint64
+
+// allBlocks has every block's bit.
+var allBlocks = blockMask{^uint64(0), ^uint64(0)}
+
+func (m *blockMask) set(position int) {
+	m[position/64] |= 1 << (position % 64)
+}
+
+func (m blockMask) empty() bool {
+	return m == blockMask{}
+}
+
+// next returns the first position from position whose bit is set, or -1.
+func (m blockMask) next(position int) int {
+	for word := position / 64; word < len(m); word++ {
+		rest := m[word]
+		if word == position/64 {
+			rest >>= position % 64
+			if rest != 0 {
+				return position + bits.TrailingZeros64(rest)
+			}
+			continue
+		}
+		if rest != 0 {
+			return word*64 + bits.TrailingZeros64(rest)
+		}
+	}
+	return -1
+}
 
 // coldLayout is what the selects of a shard need of its cold blocks as they are, for a tenant: which blocks have series of
 // each metric name. A select of a name looked at every block for it, which for the many names that are in few blocks was
@@ -23,7 +58,7 @@ type coldLayout struct {
 	// By block, the tenant's table in it, or nil.
 	tables []*coldTenantIndex
 	// By metric name hash, a bit for each block whose table has series of a name of the hash.
-	names map[uint64]uint64
+	names map[uint64]blockMask
 	// The candidates of the selectors that came in, by their id, in each block: one lookup a shard for a select, where
 	// each block's own lookup was a few cache misses of every block the select read.
 	selectors *layoutSelectors
@@ -124,7 +159,7 @@ func newColdLayout(blocks []*coldBlock, tenant string, previous *coldLayout) *co
 		layout.names = maps.Clone(previous.names)
 	}
 	if layout.names == nil {
-		layout.names = map[uint64]uint64{}
+		layout.names = map[uint64]blockMask{}
 	}
 	for position := from; position < len(blocks); position++ {
 		block := blocks[position]
@@ -138,10 +173,11 @@ func newColdLayout(blocks []*coldBlock, tenant string, previous *coldLayout) *co
 			continue
 		}
 		start, end := block.nameRange(table, local)
-		bit := uint64(1) << position
 		for index := start; index < end; index++ {
 			_, hash, _ := block.entry(table, index)
-			layout.names[hash] |= bit
+			mask := layout.names[hash]
+			mask.set(position)
+			layout.names[hash] = mask
 		}
 	}
 	return layout

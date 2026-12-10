@@ -106,7 +106,7 @@ func (e *Engine) shardHasName(index int, name string) (present bool, names, cold
 	if !present {
 		hash := labels.ValueHash(name)
 		if layout := shard.cold.layoutOf(e.tenantID); layout != nil {
-			return layout.names[hash] != 0, names, cold, (t != nil)
+			return !layout.names[hash].empty(), names, cold, (t != nil)
 		}
 		for _, block := range shard.cold.blocks {
 			if table := block.tenant(e.tenantID); table != nil && block.mayHaveName(table, hash) {
