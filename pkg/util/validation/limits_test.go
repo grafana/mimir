@@ -1860,93 +1860,25 @@ func TestLimits_Validate(t *testing.T) {
 			},
 			expectedErr: nil,
 		},
-		"should fail if otel_translation_strategy is UnderscoreEscapingWithoutSuffixes and name_validation_scheme is utf8 and metric name suffixes are disabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.UTF8Validation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(false)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithoutSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy UnderscoreEscapingWithoutSuffixes is not allowed unless validation scheme is legacy"),
-		},
-		"should fail if otel_translation_strategy is UnderscoreEscapingWithoutSuffixes and name_validation_scheme is legacy and metric name suffixes are enabled": {
+		"should pass if otel_translation_strategy conflicts with name_validation_scheme and metric name suffixes": {
 			cfg: func() Limits {
 				cfg := Limits{}
 				flagext.DefaultValues(&cfg)
 				cfg.NameValidationScheme = model.LegacyValidation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(true)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithoutSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy UnderscoreEscapingWithoutSuffixes is not allowed unless metric suffixes are disabled"),
-		},
-		"should fail if otel_translation_strategy is UnderscoreEscapingWithSuffixes and name_validation_scheme is utf8 and metric name suffixes are enabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.UTF8Validation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(true)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy UnderscoreEscapingWithSuffixes is not allowed unless validation scheme is legacy"),
-		},
-		"should fail if otel_translation_strategy is UnderscoreEscapingWithSuffixes and name_validation_scheme is legacy and metric name suffixes are disabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.LegacyValidation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(false)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy UnderscoreEscapingWithSuffixes is not allowed unless metric suffixes are enabled"),
-		},
-		"should fail if otel_translation_strategy is NoUTF8EscapingWithSuffixes and name_validation_scheme is legacy and metric name suffixes are enabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.LegacyValidation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(true)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.NoUTF8EscapingWithSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy NoUTF8EscapingWithSuffixes is not allowed unless validation scheme is utf8"),
-		},
-		"should fail if otel_translation_strategy is NoUTF8EscapingWithSuffixes and name_validation_scheme is utf8 and metric name suffixes are disabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.UTF8Validation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(false)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.NoUTF8EscapingWithSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy NoUTF8EscapingWithSuffixes is not allowed unless metric suffixes are enabled"),
-		},
-		"should fail if otel_translation_strategy is NoTranslation and name_validation_scheme is legacy and metric name suffixes are disabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.LegacyValidation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(false)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.NoTranslation)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy NoTranslation is not allowed unless validation scheme is utf8"),
-		},
-		"should fail if otel_translation_strategy is NoTranslation and name_validation_scheme is utf8 and metric name suffixes are enabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.UTF8Validation
 				cfg.OTelMetricSuffixesEnabled = boolPtr(true)
 				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.NoTranslation)
 				return cfg
 			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy NoTranslation is not allowed unless metric suffixes are disabled"),
+			expectedErr: nil,
+		},
+		"should fail if otel_translation_strategy is unsupported": {
+			cfg: func() Limits {
+				cfg := Limits{}
+				flagext.DefaultValues(&cfg)
+				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue("bogus")
+				return cfg
+			}(),
+			expectedErr: fmt.Errorf(`unsupported OTLP translation strategy "bogus"`),
 		},
 		"should fail if label_value_length_over_limit_strategy=truncate and hash suffix would be longer than max label value limit": {
 			cfg: func() Limits {
@@ -3400,4 +3332,70 @@ func TestOverrides_UsageTrackerReceivedSeriesEstimationEnabled(t *testing.T) {
 	assert.True(t, ov.UsageTrackerReceivedSeriesEstimationEnabled("other:source=test-run"))
 	assert.False(t, ov.UsageTrackerReceivedSeriesEstimationEnabled("disabled"))
 	assert.False(t, ov.UsageTrackerReceivedSeriesEstimationEnabled("disabled:source=test-run"))
+}
+
+func TestOverrides_OTelTranslationStrategyImpliesSchemeAndSuffixes(t *testing.T) {
+	testCases := map[string]struct {
+		limits           Limits
+		expectedScheme   model.ValidationScheme
+		expectedSuffixes bool
+	}{
+		"UnderscoreEscapingWithSuffixes overrides suffixes setting and keeps scheme": {
+			limits: Limits{
+				OTelTranslationStrategy:   OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithSuffixes),
+				NameValidationScheme:      model.UTF8Validation,
+				OTelMetricSuffixesEnabled: boolPtr(false),
+			},
+			expectedScheme:   model.UTF8Validation,
+			expectedSuffixes: true,
+		},
+		"UnderscoreEscapingWithoutSuffixes with unset scheme and suffixes enabled": {
+			limits: Limits{
+				OTelTranslationStrategy:   OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithoutSuffixes),
+				OTelMetricSuffixesEnabled: boolPtr(true),
+			},
+			expectedScheme:   model.LegacyValidation,
+			expectedSuffixes: false,
+		},
+		"NoUTF8EscapingWithSuffixes implies UTF-8 validation": {
+			limits: Limits{
+				OTelTranslationStrategy: OTelTranslationStrategyValue(otlptranslator.NoUTF8EscapingWithSuffixes),
+				NameValidationScheme:    model.LegacyValidation,
+			},
+			expectedScheme:   model.UTF8Validation,
+			expectedSuffixes: true,
+		},
+		"NoTranslation implies UTF-8 validation without suffixes": {
+			limits: Limits{
+				OTelTranslationStrategy:   OTelTranslationStrategyValue(otlptranslator.NoTranslation),
+				NameValidationScheme:      model.LegacyValidation,
+				OTelMetricSuffixesEnabled: boolPtr(true),
+			},
+			expectedScheme:   model.UTF8Validation,
+			expectedSuffixes: false,
+		},
+		"unset strategy uses the other settings": {
+			limits: Limits{
+				NameValidationScheme:      model.UTF8Validation,
+				OTelMetricSuffixesEnabled: boolPtr(true),
+			},
+			expectedScheme:   model.UTF8Validation,
+			expectedSuffixes: true,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			limits := Limits{}
+			flagext.DefaultValues(&limits)
+			limits.OTelTranslationStrategy = tc.limits.OTelTranslationStrategy
+			limits.NameValidationScheme = tc.limits.NameValidationScheme
+			limits.OTelMetricSuffixesEnabled = tc.limits.OTelMetricSuffixesEnabled
+			require.NoError(t, limits.Validate())
+
+			overrides := NewOverrides(getDefaultLimits(), NewMockTenantLimits(map[string]*Limits{"tenant1": &limits}))
+			assert.Equal(t, tc.expectedScheme, overrides.NameValidationScheme("tenant1"))
+			assert.Equal(t, tc.expectedSuffixes, overrides.OTelMetricSuffixesEnabled("tenant1"))
+		})
+	}
 }

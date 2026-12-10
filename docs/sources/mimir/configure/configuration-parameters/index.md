@@ -5858,9 +5858,11 @@ ruler_alertmanager_client_config:
 # (experimental) Translation strategy to apply in OTLP endpoint for metric and
 # label names. If unspecified (the default), the strategy is derived from
 # -validation.name-validation-scheme and
-# -distributor.otel-metric-suffixes-enabled. Supported values: "",
-# UnderscoreEscapingWithSuffixes, UnderscoreEscapingWithoutSuffixes,
-# NoUTF8EscapingWithSuffixes, NoTranslation.
+# -distributor.otel-metric-suffixes-enabled. If specified, it determines whether
+# metric suffixes are added, and implies UTF-8 name validation if it doesn't
+# escape names; -distributor.otel-metric-suffixes-enabled is then ignored.
+# Supported values: "", UnderscoreEscapingWithSuffixes,
+# UnderscoreEscapingWithoutSuffixes, NoUTF8EscapingWithSuffixes, NoTranslation.
 # CLI flag: -distributor.otel-translation-strategy
 [otel_translation_strategy: <string> | default = ""]
 

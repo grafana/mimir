@@ -114,6 +114,7 @@
 * [ENHANCEMENT] Query-frontend: Improve the stability of cardinality estimates and therefore sharding factors for queries when running splitting and caching inside MQE is enabled, or range vector splitting is enabled. #16274 #16301 #16305 #16311 #16858 #16869 #16881 #17655
   * When running splitting and caching inside MQE is enabled, the `cortex_query_frontend_cardinality_estimation_difference` metric will no longer be emitted.
 * [ENHANCEMENT] Query-frontend: Do not read or write cardinality estimates for queries that cannot be sharded when sharding runs inside MQE. This reduces the load on the cardinality estimate cache. #17577
+* [ENHANCEMENT] Distributor: When `-distributor.otel-translation-strategy` is set, it now implicitly determines whether OTLP metric suffixes are added, and implies UTF-8 name validation if the strategy doesn't escape names, instead of requiring `-validation.name-validation-scheme` and `-distributor.otel-metric-suffixes-enabled` to be consistent with it. #17703
 * [ENHANCEMENT] Distributor: Add the experimental `cortex_distributor_otlp_requests_with_job_or_instance_resource_attribute_total{user}` counter to track OTLP requests carrying `job` or `instance` as a resource attribute. #16285
 * [ENHANCEMENT] MQE: Add experimental support for `fill`, `fill_left`, and `fill_right` modifiers for filling missing samples in one-to-one binary operations. #16071
 * [ENHANCEMENT] Distributor: Release decoded write requests after serialization to save memory when writing only to ingest storage. #16676
