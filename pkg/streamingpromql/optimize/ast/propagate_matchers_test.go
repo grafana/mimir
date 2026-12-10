@@ -5,14 +5,21 @@ package ast_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/prometheus/model/timestamp"
+	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/pkg/querier/stats"
+	"github.com/grafana/mimir/pkg/streamingpromql"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize/ast"
 	"github.com/grafana/mimir/pkg/util/promqlext"
@@ -341,6 +348,108 @@ func TestFunctionsForVectorSelectorArgumentIndex(t *testing.T) {
 			}
 			require.Contains(t, allowedValueTypes, f.ArgTypes[i])
 			require.Contains(t, allowedValueTypes, f.ReturnType)
+		})
+	}
+}
+
+// TestPropagateMatchersWithEqualValues tests that the rewritten query produces the same results as the original one on
+// data where many series have the same value, so that functions that sort by value have to order series with equal
+// values. Each query runs on both engines, and the results of each engine must not change when matchers propagate.
+func TestPropagateMatchersWithEqualValues(t *testing.T) {
+	// Go's sort uses insertion sort, which is stable, for 12 or fewer elements, so the data needs more series than that.
+	var data strings.Builder
+	data.WriteString("load 1m\n")
+	for i := range 13 {
+		// Every series with env="x" has the value 0, and every series with env="y" has the value 1.
+		env := "x"
+		if i%2 == 1 {
+			env = "y"
+		}
+		fmt.Fprintf(&data, "  left{i=\"%02d\", env=\"%s\"} %d\n", i, env, i%2)
+		fmt.Fprintf(&data, "  right{i=\"%02d\", env=\"%s\"} 1\n", i, env)
+	}
+	queryable := promqltest.LoadedStorage(t, data.String())
+
+	opts := streamingpromql.NewTestEngineOpts()
+	opts.EnablePropagateMatchers = false
+	planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+	require.NoError(t, err)
+	mimirEngine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(nil), planner)
+	require.NoError(t, err)
+	engines := map[string]promql.QueryEngine{
+		"Mimir's engine":     mimirEngine,
+		"Prometheus' engine": promql.NewEngine(streamingpromql.NewTestEngineOpts().CommonOpts),
+	}
+
+	testCases := map[string]struct {
+		query string
+		// ordered is true if the order of the results is part of the result, as the query is sorted.
+		ordered bool
+	}{
+		"limitk with sort on the left side": {
+			// limitk keeps the first series in the order of its input, and the binary operation returns series in the order of its left side.
+			query: `limitk(3, sort(left) * on(i, env) right{env="x"})`,
+		},
+		"limitk with sort_desc on the left side": {
+			query: `limitk(3, sort_desc(left) * on(i, env) right{env="x"})`,
+		},
+		"limitk with sort on the right side": {
+			query: `limitk(3, right{env="x"} * on(i, env) sort(left))`,
+		},
+		"limitk with sort_by_label on the left side": {
+			// sort_by_label compares the full label set when the given labels are equal, so no two series are equal.
+			query: `limitk(3, sort_by_label(left, "env") * on(i, env) right{env="x"})`,
+		},
+		"limitk with sort_by_label_desc on the left side": {
+			query: `limitk(3, sort_by_label_desc(left, "env") * on(i, env) right{env="x"})`,
+		},
+		"limit_ratio with sort on the left side": {
+			// limit_ratio selects each series from a hash of its own labels, so the order of its input doesn't matter.
+			query: `limit_ratio(0.5, sort(left) * on(i, env) right{env="x"})`,
+		},
+		"limit_ratio with sort_desc on the left side": {
+			query: `limit_ratio(0.5, sort_desc(left) * on(i, env) right{env="x"})`,
+		},
+		"topk with sort on the left side": {
+			query: `topk(3, sort(left) * on(i, env) right{env="x"})`,
+		},
+		"sort of a binary operation with sort on the left side": {
+			query:   `sort(sort(left) * on(i, env) right{env="x"})`,
+			ordered: true,
+		},
+	}
+
+	ctx := user.InjectOrgID(context.Background(), "test")
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			_, rewrittenExpr := runASTOptimizationPass(t, ctx, testCase.query, func(reg prometheus.Registerer) optimize.ASTOptimizationPass {
+				return ast.NewPropagateMatchers(reg)
+			})
+			rewritten := rewrittenExpr.String()
+
+			for engineName, engine := range engines {
+				t.Run(engineName, func(t *testing.T) {
+					run := func(query string) []string {
+						q, err := engine.NewInstantQuery(ctx, queryable, nil, query, timestamp.Time(0))
+						require.NoError(t, err)
+						defer q.Close()
+						res := q.Exec(ctx)
+						require.NoError(t, res.Err)
+						vector, err := res.Vector()
+						require.NoError(t, err)
+						series := make([]string, 0, len(vector))
+						for _, sample := range vector {
+							series = append(series, sample.Metric.String())
+						}
+						require.NotEmpty(t, series)
+						if !testCase.ordered {
+							slices.Sort(series)
+						}
+						return series
+					}
+					require.Equal(t, run(testCase.query), run(rewritten), "rewritten query: %s", rewritten)
+				})
+			}
 		})
 	}
 }
