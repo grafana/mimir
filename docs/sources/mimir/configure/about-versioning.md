@@ -265,6 +265,7 @@ The following features are currently experimental:
   - Store-gateway health check grace period (`-querier.store-gateway-client.health-check-grace-period`)
   - Ingester health check grace period (`-distributor.ingester-health-check-grace-period`)
   - Minimum of 5 querier-worker connections per query-scheduler for the separate strong read consistency queue (`-querier.strong-read-consistency-queue-enabled`)
+  - The `cortex_querier_blocks_queried_with_deletion_mark_total` metric
 - Query-frontend
   - Lower TTL for cache entries overlapping the out-of-order samples ingestion window (re-using `-ingester.out-of-order-time-window` from ingesters)
   - Length-delimited framed format for active series responses between queriers and query-frontends (`-query-frontend.active-series-framed-responses`)
