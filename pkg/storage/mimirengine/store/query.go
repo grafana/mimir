@@ -1109,10 +1109,17 @@ func (s *Store) LabelNames(start, end int64, matchers []LabelMatcher) ([]string,
 		closed, window = s.closedLabels(view, window)
 		if !window.head && !window.scans() && len(window.headIdle) == 0 {
 			names := map[string]struct{}{}
-			addNames(closed, names)
+			s.rangeNames(view, closed, names)
 			return sortedKeys(names), nil
 		}
 	}
+	names := s.labelNamesIn(window, compiled)
+	s.rangeNames(view, closed, names)
+	return sortedKeys(names), nil
+}
+
+// labelNamesIn returns the label names of the matching series the window sees.
+func (s *Store) labelNamesIn(window labelWindow, compiled []compiledMatcher) map[string]struct{} {
 	perShard := make([]map[string]struct{}, len(s.shards))
 	s.perShardWithColdMaybeParallel(!window.head || len(compiled) > 0, func(shard int, t *tenant, read *shardRead) {
 		names := map[string]struct{}{}
@@ -1216,9 +1223,7 @@ func (s *Store) LabelNames(start, end int64, matchers []LabelMatcher) ([]string,
 			}
 		}
 	})
-	merged := mergeSets(perShard)
-	addNames(closed, merged)
-	return sortedKeys(merged), nil
+	return mergeSets(perShard)
 }
 
 // labelValuesHook runs with the sets of values found in each shard, once the shards are unlocked, for tests.
@@ -1259,16 +1264,23 @@ func (s *Store) LabelValuesLimited(name string, start, end int64, matchers []Lab
 	view := s.headView()
 	window := view.labelWindow(start, end)
 	id, known := labels.Lookup(name)
-	var closed []*rangeLabels
+	var closed [][]string
 	if len(compiled) == 0 {
-		closed, window = s.closedLabels(view, window)
+		var sets []*rangeLabels
+		sets, window = s.closedLabels(view, window)
+		if known {
+			closed = s.rangeValues(view, sets, name, id, limit)
+		}
 		if !window.head && !window.scans() && len(window.headIdle) == 0 {
-			if !known {
-				return nil, nil
-			}
-			return mergeValues(closed, id, limit), nil
+			return mergeSorted(closed, limit), nil
 		}
 	}
+	return mergeSorted(append(s.labelValuesIn(window, name, id, known, compiled, limit), closed...), limit), nil
+}
+
+// labelValuesIn returns the values of label name, of id when known, of the matching series the window sees, in sorted
+// lists, at least limit of them when positive and there are that many.
+func (s *Store) labelValuesIn(window labelWindow, name string, id uint32, known bool, compiled []compiledMatcher, limit int) [][]string {
 	perShard := make([]map[string]struct{}, len(s.shards))
 	sortedPerShard := make([][][]string, len(s.shards))
 	s.perShardWithColdParallel(func(shard int, t *tenant, read *shardRead) {
@@ -1346,12 +1358,7 @@ func (s *Store) LabelValuesLimited(name string, start, end int64, matchers []Lab
 	for _, shardLists := range sortedPerShard {
 		lists = append(lists, shardLists...)
 	}
-	if known {
-		for _, set := range closed {
-			lists = append(lists, set.values[id])
-		}
-	}
-	return mergeSorted(lists, limit), nil
+	return lists
 }
 
 // headLabelNames returns the names of a shard's series without visiting them, when no matcher

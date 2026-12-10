@@ -3,66 +3,82 @@
 package store
 
 import (
-	"fmt"
 	"maps"
-	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/grafana/mimir/pkg/storage/mimirengine/labels"
 )
 
-// rangeLabels are the label names and values of the series with data in a block range, head and cold ones: a lookup
-// without matchers unions those of the ranges its window covers before the head, rather than checking every series'
-// data against the window, as the TSDB's blocks' indexes answer it.
+// rangeLabels are the label names and values of the series with data in a block range, head and cold ones, each
+// found the first time a lookup without matchers needed it: such a lookup unions those of the ranges its window covers
+// before the head, rather than checking every series' data against the window, as the TSDB's blocks' indexes answer
+// it.
 type rangeLabels struct {
-	// By label name id, the distinct values, sorted.
-	values map[uint32][]string
-	// The prunes before the set was built.
+	start, end int64
+	// The prunes before the range was first looked up.
 	prunes uint64
+	// Held while finding the range's names or a label's values: lookups needing the same wait for the one finding them
+	// rather than doing it again.
+	mu sync.Mutex
+	// The names, sorted, once a lookup found them.
+	names atomic.Pointer[[]string]
+	// By label name id, the values lookups found, replaced whole under mu.
+	values atomic.Pointer[map[uint32]rangeValues]
 }
 
-// rangeLabelSets are the sets of the ranges lookups needed. A range's set is built once a lookup needed it, after the
-// head was truncated past it: no in-order sample goes there anymore, and series leaving the head take their data to the
-// cold blocks, which the set has too. Out-of-order samples, their compactions and the retention change it, which drop
-// it.
+// rangeValues are the values of a label in a range: all of them, or as many as the limit of the lookup that found them.
+type rangeValues struct {
+	values   []string
+	complete bool
+}
+
+// valuesOf returns the values of label name id, if the range has as many as a lookup with limit needs.
+func (r *rangeLabels) valuesOf(id uint32, limit int) ([]string, bool) {
+	byID := r.values.Load()
+	if byID == nil {
+		return nil, false
+	}
+	found, ok := (*byID)[id]
+	if !ok || !found.complete && (limit <= 0 || len(found.values) < limit) {
+		return nil, false
+	}
+	return found.values, true
+}
+
+// rangeLabelSets are the ranges lookups needed. A range is looked up once the head was truncated past it: no in-order
+// sample goes there anymore, and series leaving the head take their data to the cold blocks, which the range has too.
+// Out-of-order compactions and the retention change it, which drop it. Out-of-order samples don't: like the TSDB's,
+// lookups only see them once a compaction wrote them to a block.
 type rangeLabelSets struct {
-	// The sets by range start, replaced whole under mu and never changed once published: a lookup that finds its
-	// window's sets loads them without a lock, where every lookup of the tenant took one.
+	// The ranges by start, replaced whole under mu: a lookup that finds its window's loads them without a lock.
 	built atomic.Pointer[map[int64]*rangeLabels]
 	mu    sync.Mutex
-	// Whether a build runs, in the background: a lookup doesn't wait on one, which held every lookup of the tenant
-	// for the seconds a build of a large tenant's ranges took, but checks series instead.
-	building bool
-	// The out-of-order ranges lookups dropped sets for while a build ran, whose sets it built too early.
-	touchedWhileBuilding [][2]int64
-	// The builds running, which the store's close waits for, and whether it closed, after which none starts.
-	builds sync.WaitGroup
-	closed bool
-	// The ranges of the out-of-order samples appended since a lookup last looked, whose sets go: appends don't wait on
-	// a set being built.
-	touchedMu sync.Mutex
-	touched   [][2]int64
-	// Whether touched has ranges, which only a lookup taking mu drops sets for.
-	touchedPending atomic.Bool
-	prunes         atomic.Uint64
-	// Before it, a prune may have dropped data: retention keeps whatever ends at or after the cutoffs, its series' too,
-	// so the sets of the ranges after it stay.
+	// prunes counts the prunes; before prunedBefore, a prune may have dropped data: retention keeps whatever ends at or
+	// after the cutoffs, its series' too, so the ranges after it stay.
+	prunes       atomic.Uint64
 	prunedBefore atomic.Int64
 }
 
-// touch records out-of-order samples over [minTime, maxTime].
+// touch drops the ranges overlapping [minTime, maxTime], to which an out-of-order compaction wrote.
 func (c *rangeLabelSets) touch(minTime, maxTime int64) {
-	c.touchedMu.Lock()
-	c.touched = append(c.touched, [2]int64{minTime, maxTime})
-	c.touchedPending.Store(true)
-	c.touchedMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	built := c.sets()
+	kept := make(map[int64]*rangeLabels, len(built))
+	for start, set := range built {
+		if minTime > set.end || maxTime < start {
+			kept[start] = set
+		}
+	}
+	if len(kept) != len(built) {
+		c.publish(kept)
+	}
 }
 
-// sets returns the published sets, which callers must not change.
+// sets returns the published ranges, which callers must not change.
 func (c *rangeLabelSets) sets() map[int64]*rangeLabels {
 	if built := c.built.Load(); built != nil {
 		return *built
@@ -70,7 +86,7 @@ func (c *rangeLabelSets) sets() map[int64]*rangeLabels {
 	return nil
 }
 
-// publish replaces the sets with built.
+// publish replaces the ranges with built.
 func (c *rangeLabelSets) publish(built map[int64]*rangeLabels) {
 	c.built.Store(&built)
 }
@@ -86,9 +102,8 @@ func (c *rangeLabelSets) pruned(before int64) {
 	c.prunes.Add(1)
 }
 
-// closedLabels returns the sets of the ranges of the window's data range that the head was truncated past, and the
-// window without them, which lookups still check series against, if anything is left. Without all of them it returns
-// none, and builds the missing ones in the background.
+// closedLabels returns the ranges of the window's data range that the head was truncated past, and the window without
+// them, which lookups still check series against, if anything is left.
 func (s *Store) closedLabels(view headView, w labelWindow) ([]*rangeLabels, labelWindow) {
 	rangeMs := view.rangeMs
 	closedEnd := min(rangeStart(view.truncatedTo, rangeMs), satAdd(w.dataEnd, 1))
@@ -98,60 +113,34 @@ func (s *Store) closedLabels(view headView, w labelWindow) ([]*rangeLabels, labe
 	c := &s.rangeLabels
 	prunes, prunedBefore := c.prunes.Load(), c.prunedBefore.Load()
 	stale := func(start int64, set *rangeLabels) bool { return set.prunes != prunes && start < prunedBefore }
-	// Without out-of-order samples to drop sets for, a window whose sets are all there takes no lock.
-	if !c.touchedPending.Load() {
-		if sets, ok := windowSets(c.sets(), w.dataStart, closedEnd, rangeMs, stale); ok {
-			return sets, w.withoutClosed(closedEnd)
-		}
+	if sets, ok := windowSets(c.sets(), w.dataStart, closedEnd, rangeMs, stale); ok {
+		return sets, w.withoutClosed(closedEnd)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.touchedMu.Lock()
-	touched := c.touched
-	c.touched = nil
-	c.touchedPending.Store(false)
-	c.touchedMu.Unlock()
-	if c.building {
-		c.touchedWhileBuilding = append(c.touchedWhileBuilding, touched...)
-	}
 	built := c.sets()
-	kept := make(map[int64]*rangeLabels, len(built))
+	kept := make(map[int64]*rangeLabels, len(built)+int((closedEnd-w.dataStart)/rangeMs))
 	for start, set := range built {
-		end := start + rangeMs - 1
-		dropped := stale(start, set)
-		for _, t := range touched {
-			dropped = dropped || t[0] <= end && t[1] >= start
-		}
-		if !dropped {
+		if !stale(start, set) {
 			kept[start] = set
 		}
 	}
-	if len(kept) != len(built) {
-		c.publish(kept)
-	}
 	var sets []*rangeLabels
-	var missing []int64
 	for start := w.dataStart; start < closedEnd; start += rangeMs {
-		if set, ok := kept[start]; ok {
-			sets = append(sets, set)
-		} else {
-			missing = append(missing, start)
+		set, ok := kept[start]
+		if !ok {
+			set = &rangeLabels{start: start, end: start + rangeMs - 1, prunes: prunes}
+			kept[start] = set
 		}
+		sets = append(sets, set)
 	}
-	if len(missing) > 0 {
-		if !c.building && !c.closed {
-			c.building = true
-			c.builds.Add(1)
-			go s.buildMissingRangeLabels(missing, rangeMs, prunes, view.blocks, sets)
-		}
-		return nil, w
-	}
+	c.publish(kept)
 	return sets, w.withoutClosed(closedEnd)
 }
 
-// windowSets returns the sets of the ranges from start to before end, if all are there and none is stale.
+// windowSets returns the ranges from start to before end, if all are there and none is stale.
 func windowSets(built map[int64]*rangeLabels, start, end, rangeMs int64, stale func(int64, *rangeLabels) bool) ([]*rangeLabels, bool) {
-	var sets []*rangeLabels
+	sets := make([]*rangeLabels, 0, (end-start+rangeMs-1)/rangeMs)
 	for ; start < end; start += rangeMs {
 		set, ok := built[start]
 		if !ok || stale(start, set) {
@@ -172,207 +161,83 @@ func (w labelWindow) withoutClosed(closedEnd int64) labelWindow {
 	return w
 }
 
-// buildMissingRangeLabels builds the sets of the ranges starting at missing and keeps those nothing changed meanwhile.
-func (s *Store) buildMissingRangeLabels(missing []int64, rangeMs int64, prunes uint64, blocks []emulatedBlock, shared []*rangeLabels) {
-	defer s.rangeLabels.builds.Done()
-	began := time.Now()
-	sets := s.buildRangeLabels(missing, rangeMs, prunes, blocks, shared)
-	fmt.Fprintf(os.Stderr, "phase=range_labels_built tenant=%s ranges=%d first_ms=%d duration_ms=%d\n", s.tenantID, len(missing), missing[0], time.Since(began).Milliseconds())
-	c := &s.rangeLabels
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	prunedBefore := c.prunedBefore.Load()
-	built := maps.Clone(c.sets())
-	if built == nil {
-		built = map[int64]*rangeLabels{}
-	}
-	for i, start := range missing {
-		end := start + rangeMs - 1
-		stale := c.prunes.Load() != prunes && start < prunedBefore
-		for _, t := range c.touchedWhileBuilding {
-			stale = stale || t[0] <= end && t[1] >= start
-		}
-		if !stale {
-			built[start] = sets[i]
-		}
-	}
-	c.publish(built)
-	c.building, c.touchedWhileBuilding = false, nil
-	if rangeLabelsBuiltHook != nil {
-		rangeLabelsBuiltHook()
-	}
+// rangeWindow is the label window of a range the head was truncated past: the series with data in it, as the TSDB's
+// block of it has them.
+func (h headView) rangeWindow(start int64) labelWindow {
+	end := start + h.rangeMs - 1
+	return labelWindow{rangeStart: start, rEnd: end, dataStart: start, dataEnd: end, scanStart: start, scanEnd: end, headMin: max(h.headMin, h.minTime), outOfOrder: outOfOrderRanges(h.blocks, start, end)}
 }
 
-// close waits for the builds running and keeps new ones from starting.
-func (c *rangeLabelSets) close() {
-	c.mu.Lock()
-	c.closed = true
-	c.mu.Unlock()
-	c.builds.Wait()
-}
-
-// rangeLabelsBuiltHook is called after each build, for tests.
-var rangeLabelsBuiltHook func()
-
-// rangeLabelsBuilder collects the labels of the series with data in a range, by label name id.
-type rangeLabelsBuilder struct {
-	values []map[string]struct{}
-	// Sets already built, whose strings the new one shares rather than copying the values ranges have in common.
-	shared []*rangeLabels
-}
-
-func (b *rangeLabelsBuilder) add(id uint32, value string) {
-	if int(id) >= len(b.values) {
-		b.values = append(b.values, make([]map[string]struct{}, int(id)+1-len(b.values))...)
-	}
-	set := b.values[id]
-	if set == nil {
-		set = map[string]struct{}{}
-		b.values[id] = set
-	}
-	if _, seen := set[value]; !seen {
-		// The value is a series' buffer or a cold block's memory, neither of which outlives the set.
-		set[b.intern(id, value)] = struct{}{}
-	}
-}
-
-func (b *rangeLabelsBuilder) intern(id uint32, value string) string {
-	for _, shared := range b.shared {
-		if values := shared.values[id]; len(values) > 0 {
-			if index, found := slices.BinarySearch(values, value); found {
-				return values[index]
+// rangeNames returns the label names of the ranges, finding those of the ranges no lookup found them of yet.
+func (s *Store) rangeNames(view headView, sets []*rangeLabels, names map[string]struct{}) {
+	for _, set := range sets {
+		found := set.names.Load()
+		if found == nil {
+			set.mu.Lock()
+			if found = set.names.Load(); found == nil {
+				inRange := s.labelNamesIn(view.rangeWindow(set.start), nil)
+				sorted := make([]string, 0, len(inRange))
+				for name := range inRange {
+					// Cold blocks' names are their memory, which goes with them.
+					sorted = append(sorted, labels.Name(labels.Intern(name)))
+				}
+				slices.Sort(sorted)
+				found = &sorted
+				set.names.Store(found)
 			}
+			set.mu.Unlock()
+		}
+		for _, name := range *found {
+			names[name] = struct{}{}
+		}
+	}
+}
+
+// rangeValues returns the values of label name id in each range, as many as limit when positive, finding them in the
+// ranges no lookup found as many in yet.
+func (s *Store) rangeValues(view headView, sets []*rangeLabels, name string, id uint32, limit int) [][]string {
+	lists := make([][]string, 0, len(sets))
+	for i, set := range sets {
+		values, ok := set.valuesOf(id, limit)
+		if !ok {
+			set.mu.Lock()
+			if values, ok = set.valuesOf(id, limit); !ok {
+				values = mergeSorted(s.labelValuesIn(view.rangeWindow(set.start), name, id, true, nil, limit), limit)
+				// The values are series' buffers and cold blocks' memory, which go with them: the neighbouring ranges'
+				// mostly have them already.
+				var shared [][]string
+				for _, other := range [...]int{i - 1, i + 1} {
+					if other >= 0 && other < len(sets) {
+						if found, ok := sets[other].valuesOf(id, 0); ok {
+							shared = append(shared, found)
+						}
+					}
+				}
+				for j, value := range values {
+					values[j] = intern(shared, value)
+				}
+				byID := map[uint32]rangeValues{}
+				if previous := set.values.Load(); previous != nil {
+					byID = maps.Clone(*previous)
+				}
+				byID[id] = rangeValues{values: values, complete: limit <= 0 || len(values) < limit}
+				set.values.Store(&byID)
+			}
+			set.mu.Unlock()
+		}
+		lists = append(lists, values)
+	}
+	return lists
+}
+
+// intern returns value as shared has it, or a copy.
+func intern(shared [][]string, value string) string {
+	for _, values := range shared {
+		if index, found := slices.BinarySearch(values, value); found {
+			return values[index]
 		}
 	}
 	return strings.Clone(value)
-}
-
-// buildRangeLabels builds the sets of the ranges starting at starts, in one pass over the head's series and the cold
-// ones.
-func (s *Store) buildRangeLabels(starts []int64, rangeMs int64, prunes uint64, blocks []emulatedBlock, shared []*rangeLabels) []*rangeLabels {
-	first, last := starts[0], starts[len(starts)-1]+rangeMs-1
-	// The ranges end before the head's truncation, so a head series' in-order data in them is the TSDB's blocks'.
-	inTSDB := func(series *Series, start, end int64, outOfOrder [][2]int64) bool {
-		if series.headEvicted {
-			return series.hasDataIn(start, end)
-		}
-		return series.inTSDBBlocks(start, end, outOfOrder)
-	}
-	allOutOfOrder := outOfOrderRanges(blocks, first, last)
-	outOfOrder := make([][][2]int64, len(starts))
-	for i, start := range starts {
-		outOfOrder[i] = outOfOrderRanges(blocks, start, start+rangeMs-1)
-	}
-	perShard := make([][]rangeLabelsBuilder, len(s.shards))
-	// One shard after the other: a build is in the background, and a goroutine per shard took every core for the seconds
-	// a large tenant's build takes, which queries waited on.
-	s.perShardWithColdMaybeParallel(false, func(shard int, t *tenant, read *shardRead) {
-		builders := make([]rangeLabelsBuilder, len(starts))
-		for i := range builders {
-			builders[i].shared = shared
-		}
-		perShard[shard] = builders
-		// Visiting a series again after a restart of the read adds nothing.
-		for read.again() {
-			t.series.forEachWhile(func(entry *seriesEntry) bool {
-				if !read.pause() {
-					return false
-				}
-				if !inTSDB(&entry.series, first, last, allOutOfOrder) {
-					return true
-				}
-				for i, start := range starts {
-					if len(starts) == 1 || inTSDB(&entry.series, start, start+rangeMs-1, outOfOrder[i]) {
-						entry.labels.RangeIDs(func(id uint32, value string) bool {
-							builders[i].add(id, value)
-							return true
-						})
-					}
-				}
-				return true
-			})
-		}
-		read.headDone()
-		var globalIDs []uint32
-		for _, block := range read.cold {
-			if !block.overlaps(s.tenantID, first, last) {
-				continue
-			}
-			table := block.tenant(s.tenantID)
-			globalIDs = globalIDs[:0]
-			for _, name := range block.names {
-				globalIDs = append(globalIDs, labels.Intern(name))
-			}
-			for index := range table.seriesCount {
-				series := block.seriesIn(table, index)
-				for i, start := range starts {
-					if table.minTime > start+rangeMs-1 || table.maxTime < start || !series.hasData(start, start+rangeMs-1) {
-						continue
-					}
-					rest := string(series.encoded)
-					for len(rest) > 0 {
-						local := takeUvarintString(&rest)
-						size := takeUvarintString(&rest)
-						builders[i].add(globalIDs[local], rest[:size])
-						rest = rest[size:]
-					}
-				}
-			}
-		}
-	})
-	sets := make([]*rangeLabels, len(starts))
-	for i := range starts {
-		merged := map[uint32]map[string]struct{}{}
-		for _, builders := range perShard {
-			if builders == nil {
-				continue
-			}
-			for id, values := range builders[i].values {
-				if values == nil {
-					continue
-				}
-				into := merged[uint32(id)]
-				if into == nil {
-					merged[uint32(id)] = values
-					continue
-				}
-				for value := range values {
-					into[value] = struct{}{}
-				}
-			}
-		}
-		set := &rangeLabels{values: make(map[uint32][]string, len(merged)), prunes: prunes}
-		for id, values := range merged {
-			sorted := make([]string, 0, len(values))
-			for value := range values {
-				sorted = append(sorted, value)
-			}
-			slices.Sort(sorted)
-			set.values[id] = sorted
-		}
-		sets[i] = set
-	}
-	return sets
-}
-
-// addNames adds the sets' label names to names.
-func addNames(sets []*rangeLabels, names map[string]struct{}) {
-	for _, set := range sets {
-		for id := range set.values {
-			names[labels.Name(id)] = struct{}{}
-		}
-	}
-}
-
-// addValues adds the sets' values of the label with id to values, up to limit.
-// mergeValues is the sets' sorted values of label name id, the first limit when limit is positive: merged as sorted
-// lists, as the TSDB merges its blocks', where adding them to a set and sorting it took five times the TSDB's time.
-func mergeValues(sets []*rangeLabels, id uint32, limit int) []string {
-	lists := make([][]string, 0, len(sets))
-	for _, set := range sets {
-		lists = append(lists, set.values[id])
-	}
-	return mergeSorted(lists, limit)
 }
 
 // mergeSorted is the union of the sorted lists, in order, the first limit when limit is positive: merged in pairs,
