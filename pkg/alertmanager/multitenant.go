@@ -890,7 +890,7 @@ func (am *MultitenantAlertmanager) setConfig(cfg *alertspb.AlertConfigDesc) (*Al
 		if curFp != cfgFp {
 			level.Info(am.logger).Log("msg", "updating per-tenant alertmanager", "user", cfg.User, "old_fingerprint", curFp, "new_fingerprint", cfgFp)
 			// If the config changed, apply the new one. The fingerprint is stored
-			// below, only once the config is applied, so a failed config is retried
+			// after the config is applied, so a failed config is retried
 			// on the next sync instead of being skipped as unchanged.
 			err := existing.ApplyConfig(amCfg, cfg.Templates, rawCfg)
 			if err != nil {
