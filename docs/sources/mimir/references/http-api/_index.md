@@ -987,12 +987,7 @@ The trailer has a warning instead of `next_cursor` when the cursor would exceed 
 
 With `sort_by=score`, the results sort by score, highest first, and then by name or value.
 The cursor resumes after the score and the name or value of the last result.
-Ingesters and store-gateways compute the scores.
-For a query across more than one tenant, queriers also compute the scores of the tenant IDs.
-Each component rounds each score to 9 decimal places.
-In rare cases, components on different CPU architectures still compute different scores for one name or value.
-Then that name or value can appear twice in the results, on one page or on two pages.
-It can also be missing from the results, because a page from a cursor can reach another component that gives it a higher score.
+In rare cases, a name or value can appear twice in the results or be missing from them.
 
 Upgrade ingesters and store-gateways before queriers.
 A cursor request fails when an earlier ingester or store-gateway returns results without applying the cursor.

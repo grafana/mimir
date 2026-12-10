@@ -1789,39 +1789,11 @@ func TestMergeQueryable_SearchLabelValuesHandler_SyntheticIDLabel_ScoreCursor(t 
 	const path = "/api/v1/search/label_values"
 	const orgID = "a_b|aab|ab|abab|ba|bab|xab|zz"
 
-	walk := func(target string) ([]map[string]any, int) {
-		var records []map[string]any
-		for pages := 1; pages <= 10; pages++ {
-			r := httptest.NewRequest(http.MethodGet, target, nil)
-			r = r.WithContext(user.InjectOrgID(r.Context(), orgID))
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, r)
-			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-
-			lines := strings.Split(strings.TrimSpace(w.Body.String()), "\n")
-			for _, line := range lines[:len(lines)-1] {
-				var obj map[string]any
-				require.NoError(t, json.Unmarshal([]byte(line), &obj))
-				for _, res := range obj["results"].([]any) {
-					records = append(records, res.(map[string]any))
-				}
-			}
-			var trailer map[string]any
-			require.NoError(t, json.Unmarshal([]byte(lines[len(lines)-1]), &trailer))
-			require.Equal(t, "success", trailer["status"])
-			next, ok := trailer["next_cursor"].(string)
-			if !ok {
-				return records, pages
-			}
-			target = path + "?cursor=" + url.QueryEscape(next)
-		}
-		require.FailNow(t, "the cursor walk did not end")
-		return nil, 0
-	}
-
 	query := path + "?label=" + defaultTenantLabel + "&search_expr=ab&fuzz_alg=subsequence&sort_by=score&include_score=true"
-	want, pages := walk(query + "&limit=0")
+	want, pages := walkSearchCursor(t, h, orgID, path, query+"&limit=0")
 	require.Equal(t, 1, pages)
+	// ba and zz don't match.
+	require.Len(t, want, 6)
 	// The page boundaries must fall both between two scores and between two
 	// values of one score.
 	scores := map[float64]int{}
@@ -1831,10 +1803,44 @@ func TestMergeQueryable_SearchLabelValuesHandler_SyntheticIDLabel_ScoreCursor(t 
 	require.Greater(t, len(scores), 2, "the tenant IDs must have more than two scores")
 	require.Less(t, len(scores), len(want), "some tenant IDs must have the same score")
 
-	got, pages := walk(query + "&limit=2")
+	got, pages := walkSearchCursor(t, h, orgID, path, query+"&limit=2")
 
 	assert.Equal(t, want, got)
-	assert.Equal(t, (len(want)+1)/2, pages)
+	assert.Equal(t, 3, pages)
+}
+
+// walkSearchCursor sends target to h for orgID, then follows next_cursor
+// until the trailer has none. It returns the results of every page and the
+// number of pages.
+func walkSearchCursor(t *testing.T, h http.Handler, orgID, path, target string) ([]map[string]any, int) {
+	t.Helper()
+	var records []map[string]any
+	for pages := 1; pages <= 10; pages++ {
+		r := httptest.NewRequest(http.MethodGet, target, nil)
+		r = r.WithContext(user.InjectOrgID(r.Context(), orgID))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		lines := strings.Split(strings.TrimSpace(w.Body.String()), "\n")
+		for _, line := range lines[:len(lines)-1] {
+			var obj map[string]any
+			require.NoError(t, json.Unmarshal([]byte(line), &obj))
+			for _, res := range obj["results"].([]any) {
+				records = append(records, res.(map[string]any))
+			}
+		}
+		var trailer map[string]any
+		require.NoError(t, json.Unmarshal([]byte(lines[len(lines)-1]), &trailer))
+		require.Equal(t, "success", trailer["status"])
+		next, ok := trailer["next_cursor"].(string)
+		if !ok {
+			return records, pages
+		}
+		target = path + "?cursor=" + url.QueryEscape(next)
+	}
+	require.FailNow(t, "the cursor walk did not end")
+	return nil, 0
 }
 
 // clampingSearchQuerier clamps each search to the per-tenant limit, as the
@@ -2030,39 +2036,11 @@ func TestMergeQueryable_SearchHandlers_ScoreCursorAcrossTenants(t *testing.T) {
 	}
 	for _, ep := range endpoints {
 		t.Run(strings.TrimPrefix(ep.path, "/api/v1/search/"), func(t *testing.T) {
-			walk := func(target string) ([]map[string]any, int) {
-				var records []map[string]any
-				for pages := 1; pages <= 10; pages++ {
-					r := httptest.NewRequest(http.MethodGet, target, nil)
-					r = r.WithContext(user.InjectOrgID(r.Context(), "t1|t2"))
-					w := httptest.NewRecorder()
-					ep.handler.ServeHTTP(w, r)
-					require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-
-					lines := strings.Split(strings.TrimSpace(w.Body.String()), "\n")
-					for _, line := range lines[:len(lines)-1] {
-						var obj map[string]any
-						require.NoError(t, json.Unmarshal([]byte(line), &obj))
-						for _, res := range obj["results"].([]any) {
-							records = append(records, res.(map[string]any))
-						}
-					}
-					var trailer map[string]any
-					require.NoError(t, json.Unmarshal([]byte(lines[len(lines)-1]), &trailer))
-					require.Equal(t, "success", trailer["status"])
-					next, ok := trailer["next_cursor"].(string)
-					if !ok {
-						return records, pages
-					}
-					target = ep.path + "?cursor=" + url.QueryEscape(next)
-				}
-				require.FailNow(t, "the cursor walk did not end")
-				return nil, 0
-			}
-
 			query := ep.path + "?" + ep.query + "&fuzz_alg=subsequence&sort_by=score&include_score=true"
-			want, pages := walk(query + "&limit=0")
+			want, pages := walkSearchCursor(t, ep.handler, "t1|t2", ep.path, query+"&limit=0")
 			require.Equal(t, 1, pages)
+			// zz doesn't match, and the merge returns ab once.
+			require.Len(t, want, 6)
 			// The page boundaries must fall both between two scores and
 			// between two values of one score.
 			scores := map[float64]int{}
@@ -2075,10 +2053,10 @@ func TestMergeQueryable_SearchHandlers_ScoreCursorAcrossTenants(t *testing.T) {
 			require.Less(t, len(scores), len(want), "some values must have the same score")
 			require.Equal(t, 1, values["ab"], "the merge must return ab once")
 
-			got, pages := walk(query + "&limit=2")
+			got, pages := walkSearchCursor(t, ep.handler, "t1|t2", ep.path, query+"&limit=2")
 
 			assert.Equal(t, want, got)
-			assert.Equal(t, (len(want)+1)/2, pages)
+			assert.Equal(t, 3, pages)
 		})
 	}
 }

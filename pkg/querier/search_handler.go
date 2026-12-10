@@ -306,6 +306,7 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		return nil, fmt.Errorf("parse form: %w", err)
 	}
 	labelValues := endpoint == searchEndpointLabelValues
+	metricNames := endpoint == searchEndpointMetricNames
 
 	q := r.Form
 
@@ -569,7 +570,7 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 	if labelValues {
 		next.Label = labelName
 	}
-	if endpoint == searchEndpointMetricNames {
+	if metricNames {
 		next.IncludeMetadata = includeMetadata
 	}
 
