@@ -4,6 +4,7 @@ package store
 
 import (
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -20,9 +21,11 @@ type rangeLabels struct {
 	start, end int64
 	// The prunes before the range was first looked up.
 	prunes uint64
-	// Held while finding the range's names or a label's values: lookups needing the same wait for the one finding them
-	// rather than doing it again.
-	mu sync.Mutex
+	// mu guards finding and the replacement of values. finding is held, by label name id or namesKey, while a lookup
+	// finds the range's names or a label's values: lookups needing the same wait for it rather than doing it again,
+	// and those of other labels don't, which a label crawl's concurrent first lookups of a window did.
+	mu      sync.Mutex
+	finding map[uint32]*sync.Mutex
 	// The names, sorted, once a lookup found them.
 	names atomic.Pointer[[]string]
 	// By label name id, the values lookups found, replaced whole under mu.
@@ -33,6 +36,25 @@ type rangeLabels struct {
 type rangeValues struct {
 	values   []string
 	complete bool
+}
+
+// namesKey is the key of finding of the range's names.
+const namesKey = math.MaxUint32
+
+// lockFinding locks the finding of key, which the caller unlocks.
+func (r *rangeLabels) lockFinding(key uint32) *sync.Mutex {
+	r.mu.Lock()
+	if r.finding == nil {
+		r.finding = map[uint32]*sync.Mutex{}
+	}
+	finding := r.finding[key]
+	if finding == nil {
+		finding = &sync.Mutex{}
+		r.finding[key] = finding
+	}
+	r.mu.Unlock()
+	finding.Lock()
+	return finding
 }
 
 // valuesOf returns the values of label name id, if the range has as many as a lookup with limit needs.
@@ -102,8 +124,10 @@ func (c *rangeLabelSets) pruned(before int64) {
 	c.prunes.Add(1)
 }
 
-// closedLabels returns the ranges of the window's data range that the head was truncated past, and the window without
-// them, which lookups still check series against, if anything is left.
+// closedLabels returns the ranges of the window's data range that the head was truncated past and a block has data of,
+// and the window without them, which lookups still check series against, if anything is left. The TSDB has no block of
+// the others, which a range would only find nothing in after checking every series: a lookup of a week found the
+// labels of the ranges of the days before the retention.
 func (s *Store) closedLabels(view headView, w labelWindow) ([]*rangeLabels, labelWindow) {
 	rangeMs := view.rangeMs
 	closedEnd := min(rangeStart(view.truncatedTo, rangeMs), satAdd(w.dataEnd, 1))
@@ -113,20 +137,32 @@ func (s *Store) closedLabels(view headView, w labelWindow) ([]*rangeLabels, labe
 	c := &s.rangeLabels
 	prunes, prunedBefore := c.prunes.Load(), c.prunedBefore.Load()
 	stale := func(start int64, set *rangeLabels) bool { return set.prunes != prunes && start < prunedBefore }
-	if sets, ok := windowSets(c.sets(), w.dataStart, closedEnd, rangeMs, stale); ok {
+	var starts []int64
+	for start := w.dataStart; start < closedEnd; start += rangeMs {
+		for i := range view.blocks {
+			if view.blocks[i].minTime <= start+rangeMs-1 && view.blocks[i].maxTime > start {
+				starts = append(starts, start)
+				break
+			}
+		}
+	}
+	if len(starts) == 0 {
+		return nil, w.withoutClosed(closedEnd)
+	}
+	if sets, ok := windowSets(c.sets(), starts, stale); ok {
 		return sets, w.withoutClosed(closedEnd)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	built := c.sets()
-	kept := make(map[int64]*rangeLabels, len(built)+int((closedEnd-w.dataStart)/rangeMs))
+	kept := make(map[int64]*rangeLabels, len(built)+len(starts))
 	for start, set := range built {
 		if !stale(start, set) {
 			kept[start] = set
 		}
 	}
-	var sets []*rangeLabels
-	for start := w.dataStart; start < closedEnd; start += rangeMs {
+	sets := make([]*rangeLabels, 0, len(starts))
+	for _, start := range starts {
 		set, ok := kept[start]
 		if !ok {
 			set = &rangeLabels{start: start, end: start + rangeMs - 1, prunes: prunes}
@@ -138,10 +174,10 @@ func (s *Store) closedLabels(view headView, w labelWindow) ([]*rangeLabels, labe
 	return sets, w.withoutClosed(closedEnd)
 }
 
-// windowSets returns the ranges from start to before end, if all are there and none is stale.
-func windowSets(built map[int64]*rangeLabels, start, end, rangeMs int64, stale func(int64, *rangeLabels) bool) ([]*rangeLabels, bool) {
-	sets := make([]*rangeLabels, 0, (end-start+rangeMs-1)/rangeMs)
-	for ; start < end; start += rangeMs {
+// windowSets returns the ranges starting at starts, if all are there and none is stale.
+func windowSets(built map[int64]*rangeLabels, starts []int64, stale func(int64, *rangeLabels) bool) ([]*rangeLabels, bool) {
+	sets := make([]*rangeLabels, 0, len(starts))
+	for _, start := range starts {
 		set, ok := built[start]
 		if !ok || stale(start, set) {
 			return nil, false
@@ -173,7 +209,7 @@ func (s *Store) rangeNames(view headView, sets []*rangeLabels, names map[string]
 	for _, set := range sets {
 		found := set.names.Load()
 		if found == nil {
-			set.mu.Lock()
+			finding := set.lockFinding(namesKey)
 			if found = set.names.Load(); found == nil {
 				inRange := s.labelNamesIn(view.rangeWindow(set.start), nil)
 				sorted := make([]string, 0, len(inRange))
@@ -185,7 +221,7 @@ func (s *Store) rangeNames(view headView, sets []*rangeLabels, names map[string]
 				found = &sorted
 				set.names.Store(found)
 			}
-			set.mu.Unlock()
+			finding.Unlock()
 		}
 		for _, name := range *found {
 			names[name] = struct{}{}
@@ -200,7 +236,7 @@ func (s *Store) rangeValues(view headView, sets []*rangeLabels, name string, id 
 	for i, set := range sets {
 		values, ok := set.valuesOf(id, limit)
 		if !ok {
-			set.mu.Lock()
+			finding := set.lockFinding(id)
 			if values, ok = set.valuesOf(id, limit); !ok {
 				values = mergeSorted(s.labelValuesIn(view.rangeWindow(set.start), name, id, true, nil, limit), limit)
 				// The values are series' buffers and cold blocks' memory, which go with them: the neighbouring ranges'
@@ -216,14 +252,16 @@ func (s *Store) rangeValues(view headView, sets []*rangeLabels, name string, id 
 				for j, value := range values {
 					values[j] = intern(shared, value)
 				}
+				set.mu.Lock()
 				byID := map[uint32]rangeValues{}
 				if previous := set.values.Load(); previous != nil {
 					byID = maps.Clone(*previous)
 				}
 				byID[id] = rangeValues{values: values, complete: limit <= 0 || len(values) < limit}
 				set.values.Store(&byID)
+				set.mu.Unlock()
 			}
-			set.mu.Unlock()
+			finding.Unlock()
 		}
 		lists = append(lists, values)
 	}
