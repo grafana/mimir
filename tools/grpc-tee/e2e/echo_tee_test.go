@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-package grpctee
+package e2e
 
 import (
 	"bytes"
@@ -24,8 +24,8 @@ import (
 func TestEchoTeeE2E_SuccessAll(t *testing.T) {
 	clientCtx := context.Background()
 
-	primary, secondary := startEchoBackends(t, 0, 0, false, false)
-	_, client := initTestTee(t, context.Background(), primary, secondary)
+	preferred, secondary := startEchoBackends(t, nil, nil)
+	_, client := initTestTee(t, context.Background(), preferred, secondary, nil)
 
 	sendHeaders := metadata.Pairs(
 		"X-Scope-OrgID", "tenant-1",
@@ -38,7 +38,7 @@ func TestEchoTeeE2E_SuccessAll(t *testing.T) {
 	runClient(t, clientCtx, client, sendHeaders, requestFrames)
 
 	// Check recorded calls by each backend.
-	for _, backend := range []*echoBackend{primary, secondary} {
+	for _, backend := range []*echoBackend{preferred, secondary} {
 		result := awaitRecordedCalls(backend, 1, 5*time.Second, 10*time.Millisecond)
 		require.True(t, result.done)
 
@@ -53,11 +53,31 @@ func TestEchoTeeE2E_SuccessAll(t *testing.T) {
 	}
 }
 
+type testEchoServerCfg struct {
+	delayMs          int64
+	crashAfterFrames int
+}
+
+// startEchoBackends starts two echo servers on random ports and returns a backend for each.
+func startEchoBackends(
+	t *testing.T, preferredServerCfg, secondaryServerCfg *testEchoServerCfg,
+) (
+	primary, secondary *echoBackend,
+) {
+	t.Helper()
+
+	preferredServer, preferredConn := startEchoServer(t, "0", preferredServerCfg)
+	secondaryServer, secondaryConn := startEchoServer(t, "0", secondaryServerCfg)
+	return &echoBackend{name: "primary", server: preferredServer, conn: preferredConn},
+		&echoBackend{name: "secondary", server: secondaryServer, conn: secondaryConn}
+}
+
 func initTestTee(
 	t *testing.T,
 	ctx context.Context,
-	primary, secondary grpctee.Backend,
-) (services.Service, *grpc.ClientConn) {
+	preferred, secondary grpctee.Backend,
+	onCompare func(*grpctee.CallComparison),
+) (*grpctee.Tee, *grpc.ClientConn) {
 	t.Helper()
 
 	var cfg grpctee.Config
@@ -71,8 +91,8 @@ func initTestTee(
 	cfg.Server.HTTPListenPort = 0 // Chooses an available port
 	cfg.Server.GRPCListenPort = 0 // Chooses an available port
 
-	tee := grpctee.NewTee(cfg.Tee, nil, cfg.Server.Log)
-	tee.SetBackends(primary, secondary)
+	tee := grpctee.NewTee(nil, onCompare, cfg.Tee, cfg.Server.Log)
+	tee.SetBackends(preferred, secondary)
 	cfg.Server.GRPCOptions = append(
 		cfg.Server.GRPCOptions,
 		grpc.ForceServerCodecV2(grpctee.FrameCodec{}),
@@ -97,22 +117,7 @@ func initTestTee(
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
 
-	return teeService, conn
-}
-
-// startEchoBackends starts two echo servers on random ports and returns a backend for each.
-func startEchoBackends(
-	t *testing.T, primaryDelayMs, secondaryDelayMs int64,
-	primaryErrOnClientClose, secondaryErrOnClientClose bool,
-) (
-	primary, secondary *echoBackend,
-) {
-	t.Helper()
-
-	primaryServer, primaryConn := startEchoServer(t, "0", primaryDelayMs, primaryErrOnClientClose)
-	secondaryServer, secondaryConn := startEchoServer(t, "0", secondaryDelayMs, secondaryErrOnClientClose)
-	return &echoBackend{name: "primary", server: primaryServer, conn: primaryConn},
-		&echoBackend{name: "secondary", server: secondaryServer, conn: secondaryConn}
+	return tee, conn
 }
 
 func runClient(

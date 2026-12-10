@@ -28,8 +28,7 @@ type Tee struct {
 	primaryBackend   Backend
 	secondaryBackend Backend
 
-	// compare receives every pair of response frames. Tests replace it.
-	compare func(logger log.Logger, fullMethod string, pair ResponseFramePair)
+	onCompare func(*CallComparison)
 
 	wg sync.WaitGroup
 	// stopCtx ends when Stop is called. It cancels the secondary calls that still run.
@@ -39,13 +38,18 @@ type Tee struct {
 	logger log.Logger
 }
 
-func NewTee(cfg TeeConfig, backendType *BackendType, logger log.Logger) *Tee {
+func NewTee(
+	backendType *BackendType,
+	onCompare func(*CallComparison),
+	cfg TeeConfig,
+	logger log.Logger,
+) *Tee {
 	stopCtx, stop := context.WithCancel(context.Background())
 	return &Tee{
 		cfg:         cfg,
 		backendType: backendType,
+		onCompare:   onCompare,
 		logger:      logger,
-		compare:     comparePair,
 		stopCtx:     stopCtx,
 		stop:        stop,
 	}
@@ -75,6 +79,9 @@ func (t *Tee) Handle(_ any, inboundStream grpc.ServerStream) error {
 	callLogger := log.With(t.logger, "method", fullMethod)
 
 	resCollector := NewResponseCollector()
+	callComparator := NewCallComparator(
+		t.backendType, resCollector, callLogger,
+	)
 
 	primaryStream, _, err := openPrimaryBackendStream(
 		inboundStream, fullMethod, nil, t.primaryBackend,
@@ -88,7 +95,10 @@ func (t *Tee) Handle(_ any, inboundStream grpc.ServerStream) error {
 		inboundStream, fullMethod, t.secondaryBackend, nil, resCollector, t.cfg, callLogger,
 	)
 
-	return t.ProxyAll(inboundStream, primaryStream, secondaryCall, resCollector, callLogger)
+	return t.ProxyAll(
+		inboundStream, primaryStream, secondaryCall,
+		resCollector, callComparator, callLogger,
+	)
 }
 
 // ProxyAll runs and manages lifecycles for all Tee operations.
@@ -97,12 +107,19 @@ func (t *Tee) ProxyAll(
 	primaryStream grpc.ClientStream,
 	secondaryCall SecondaryCall,
 	resCollector *ResponseCollector,
+	callComparator *CallComparator,
 	callLogger log.Logger,
 ) error {
 
 	// Start response collector and add to Tee's waitgroup;
 	// it can outlive the inbound gRPC call lifecycle.
 	t.wg.Go(func() { resCollector.RunCollect() })
+	t.wg.Go(func() {
+		comparison := callComparator.Compare()
+		if t.onCompare != nil {
+			t.onCompare(comparison)
+		}
+	})
 
 	// Start the secondary call lifecycle to forward request frames and collect response frames.
 	secondaryDone := make(chan struct{})
@@ -163,7 +180,7 @@ func (t *Tee) ProxyAll(
 		err = context.Cause(inboundStream.Context())
 		secondaryCall.Cancel(InboundCallCanceledErr{cause: err})
 	}
-	resCollector.ClosePrimary(err)
+	resCollector.ClosePreferred(err)
 
 	// Primary call is done; kick off secondary drain regardless of success/failure.
 	close(startSecondaryDrainTimeout)

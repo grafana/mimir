@@ -35,7 +35,7 @@ func NewSecondaryCall(
 	if err != nil {
 		msg := "failed to open secondary backend stream; continue with primary backend only"
 		level.Warn(l).Log("msg", msg, "err", err)
-		return NoOpSecondaryCall{}
+		return NoOpSecondaryCall{Cause: err}
 	}
 	return newActiveSecondaryCall(
 		secondaryStream, secondaryStreamCancel, resCollector, teeCfg, l,
@@ -43,9 +43,14 @@ func NewSecondaryCall(
 }
 
 // NoOpSecondaryCall allows the tee to use a SecondaryCall everywhere without nil checks.
-type NoOpSecondaryCall struct{}
+// Cause is the error from opening the secondary stream, if any.
+// Run returns Cause to mirror the ActiveSecondaryCall which returns real call errors from Run,
+// so the collector and the comparator see why the secondary side has no response.
+type NoOpSecondaryCall struct {
+	Cause error
+}
 
-func (NoOpSecondaryCall) Run() error { return nil }
+func (n NoOpSecondaryCall) Run() error { return n.Cause }
 
 func (NoOpSecondaryCall) PushReqFrame(_ *Frame) error { return nil }
 
@@ -54,7 +59,6 @@ func (NoOpSecondaryCall) CloseSend() {}
 func (NoOpSecondaryCall) Cancel(_ error) {}
 
 type ActiveSecondaryCall struct {
-	teeCfg         TeeConfig
 	stream         grpc.ClientStream
 	streamCancel   context.CancelCauseFunc
 	reqFrameBuffer chan *Frame
@@ -148,7 +152,7 @@ func (sc *ActiveSecondaryCall) runRecv() error {
 		var frame Frame
 		recvErr := sc.stream.RecvMsg(&frame)
 		if recvErr == nil {
-			sc.resCollector.PushSecondary(frame)
+			sc.resCollector.PushSecondaryFrame(frame)
 			continue
 		}
 		if errors.Is(recvErr, io.EOF) {

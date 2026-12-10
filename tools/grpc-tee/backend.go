@@ -15,13 +15,23 @@ type Backend interface {
 type BackendType struct {
 	name       string
 	codecTable *MethodCodecTable
+	comparator BackendComparator
 }
 
-func NewBackendType(name string, codecTable *MethodCodecTable) *BackendType {
+func NewBackendType(
+	name string,
+	codecTable *MethodCodecTable,
+	comparator BackendComparator,
+) *BackendType {
 	return &BackendType{
 		name:       name,
 		codecTable: codecTable,
+		comparator: comparator,
 	}
+}
+
+func (bt *BackendType) Type() string {
+	return bt.name
 }
 
 func (bt *BackendType) DecodeRequest(fullMethod string, data []byte) (proto.Message, error) {
