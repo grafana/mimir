@@ -3,10 +3,12 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -43,7 +45,7 @@ func unfilteredAndChecked(t testing.TB, head headUnderTest, start, end int64, la
 func TestRangeLabelsAnswerLikeCheckingSeries(t *testing.T) {
 	engine, now := pastWindowEngine(t, 3_000)
 	const hour = 3_600_000
-	for _, window := range [][2]int64{{0, now}, {now - 7*hour, now - 2*hour}, {now - 30*60_000, now}, {now - 3*hour, now - 2*hour}, {now - 13*hour, now - 9*hour}, {now - hour, now + hour}, {now - 2*hour - 1, now - 2*hour + 1}, {now - 60_000, now}} {
+	for _, window := range [][2]int64{{0, now}, {now - 7*hour, now - 2*hour}, {now - 30*60_000, now}, {now - 3*hour, now - 2*hour}, {now - 13*hour, now - 9*hour}, {now - hour, now + hour}, {now - 2*hour - 1, now - 2*hour + 1}, {now - 60_000, now}, {now - 7*24*hour, now}, {now - 7*24*hour, now - 3*hour}} {
 		// Finding the ranges' labels, and from them once found.
 		for range 2 {
 			unfiltered, checked := unfilteredAndChecked(t, engine, window[0], window[1], "__name__", "job", "pod", "absent")
@@ -252,6 +254,8 @@ func BenchmarkRangeLabelLookups(b *testing.B) {
 		{name: "names_closed", start: 0, end: 4*hour - 1},
 		{name: "metric_names_closed", label: "__name__", start: 0, end: 4*hour - 1},
 		{name: "pod_closed", label: "pod", start: 0, end: 4*hour - 1},
+		// A week, most of whose ranges are before the retention, as Grafana's metric browser asks.
+		{name: "metric_names_week", label: "__name__", start: 6*hour - 7*24*hour, end: 6 * hour},
 	}
 	// mimirengine-first is a window's first lookup, which finds its ranges' labels, as when a range closes.
 	for _, backend := range []string{"prometheus", "mimirengine", "mimirengine-first"} {
@@ -344,5 +348,49 @@ func TestRangeLabelsKeptAfterThePruneCutoff(t *testing.T) {
 		} else {
 			require.Same(t, before[rangeStart], c.sets()[rangeStart], "range %d of %v, cutoff %d", rangeStart, starts, cutoff)
 		}
+	}
+}
+
+// BenchmarkRangeLabelFirstLookupsConcurrently is a burst of lookups of a week whose ranges no lookup found the labels
+// of yet, as dashboards' variables and metric browsers send: the same label many times at once, and many labels.
+func BenchmarkRangeLabelFirstLookupsConcurrently(b *testing.B) {
+	const hour = int64(3_600_000)
+	head := labelRequestHead(b, "mimirengine", 50_000)
+	start, end := 6*hour-7*24*hour, 6*hour
+	same := slices.Repeat([]string{"__name__"}, 16)
+	// "" is the names.
+	many := slices.Repeat([]string{"__name__", "pod", "service_name", "deployment_cluster", "peer_service", ""}, 3)
+	for _, tc := range []struct {
+		name   string
+		labels []string
+	}{{"same_label", same}, {"many_labels", many}} {
+		b.Run(tc.name, func(b *testing.B) {
+			errs := make([]error, len(tc.labels))
+			for b.Loop() {
+				head.(*Engine).store.rangeLabels.publish(nil)
+				var wg sync.WaitGroup
+				for i, label := range tc.labels {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						q, err := head.Querier(start, end)
+						if err != nil {
+							errs[i] = err
+							return
+						}
+						if label == "" {
+							_, _, err = q.LabelNames(b.Context(), nil)
+						} else {
+							_, _, err = q.LabelValues(b.Context(), label, &storage.LabelHints{Limit: 10000})
+						}
+						errs[i] = errors.Join(err, q.Close())
+					}()
+				}
+				wg.Wait()
+				for _, err := range errs {
+					require.NoError(b, err)
+				}
+			}
+		})
 	}
 }
