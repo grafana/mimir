@@ -5,6 +5,7 @@ package types
 import (
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/antithesishq/antithesis-sdk-go/assert"
 	"github.com/prometheus/prometheus/promql"
@@ -354,20 +355,13 @@ func (b *FPointRingBuffer) CountUntil(maxT int64) int {
 
 // CountBetween returns the number of samples in this buffer with timestamp after minT and up to and including maxT.
 func (b *FPointRingBuffer) CountBetween(minT, maxT int64) int {
-	// Why do this rather than just loop over all the elements?
-	// It's expected that most of the elements in the buffer are in the time range, so it's faster
-	// to check for points outside the range at the start and end to count how many are in the range.
+	// Few points are usually after maxT, so CountUntil searching backwards from the end is cheap.
 	countToMaxT := b.CountUntil(maxT)
 
-	if countToMaxT == 0 {
-		return 0
-	}
-
-	countAtOrBeforeMinT := 0
-
-	for countAtOrBeforeMinT < countToMaxT && b.PointAt(countAtOrBeforeMinT).T <= minT {
-		countAtOrBeforeMinT++
-	}
+	// Many points can be at or before minT: for example, the per-step query stats count only the points
+	// added since the previous step, so for a long range almost every point in the buffer is before minT.
+	// Points are sorted by timestamp, so use a binary search rather than a linear scan from the start.
+	countAtOrBeforeMinT := sort.Search(countToMaxT, func(i int) bool { return b.PointAt(i).T > minT })
 
 	return countToMaxT - countAtOrBeforeMinT
 }
