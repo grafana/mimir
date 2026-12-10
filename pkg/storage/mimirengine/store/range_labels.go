@@ -4,6 +4,7 @@ package store
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -29,8 +30,10 @@ type rangeLabels struct {
 // cold blocks, which the set has too. Out-of-order samples, their compactions and the retention change it, which drop
 // it.
 type rangeLabelSets struct {
+	// The sets by range start, replaced whole under mu and never changed once published: a lookup that finds its
+	// window's sets loads them without a lock, where every lookup of the tenant took one.
+	built atomic.Pointer[map[int64]*rangeLabels]
 	mu    sync.Mutex
-	built map[int64]*rangeLabels
 	// Whether a build runs, in the background: a lookup doesn't wait on one, which held every lookup of the tenant
 	// for the seconds a build of a large tenant's ranges took, but checks series instead.
 	building bool
@@ -43,7 +46,9 @@ type rangeLabelSets struct {
 	// a set being built.
 	touchedMu sync.Mutex
 	touched   [][2]int64
-	prunes    atomic.Uint64
+	// Whether touched has ranges, which only a lookup taking mu drops sets for.
+	touchedPending atomic.Bool
+	prunes         atomic.Uint64
 	// Before it, a prune may have dropped data: retention keeps whatever ends at or after the cutoffs, its series' too,
 	// so the sets of the ranges after it stay.
 	prunedBefore atomic.Int64
@@ -53,7 +58,21 @@ type rangeLabelSets struct {
 func (c *rangeLabelSets) touch(minTime, maxTime int64) {
 	c.touchedMu.Lock()
 	c.touched = append(c.touched, [2]int64{minTime, maxTime})
+	c.touchedPending.Store(true)
 	c.touchedMu.Unlock()
+}
+
+// sets returns the published sets, which callers must not change.
+func (c *rangeLabelSets) sets() map[int64]*rangeLabels {
+	if built := c.built.Load(); built != nil {
+		return *built
+	}
+	return nil
+}
+
+// publish replaces the sets with built.
+func (c *rangeLabelSets) publish(built map[int64]*rangeLabels) {
+	c.built.Store(&built)
 }
 
 // pruned records a prune of the data before before.
@@ -78,32 +97,42 @@ func (s *Store) closedLabels(view headView, w labelWindow) ([]*rangeLabels, labe
 	}
 	c := &s.rangeLabels
 	prunes, prunedBefore := c.prunes.Load(), c.prunedBefore.Load()
+	stale := func(start int64, set *rangeLabels) bool { return set.prunes != prunes && start < prunedBefore }
+	// Without out-of-order samples to drop sets for, a window whose sets are all there takes no lock.
+	if !c.touchedPending.Load() {
+		if sets, ok := windowSets(c.sets(), w.dataStart, closedEnd, rangeMs, stale); ok {
+			return sets, w.withoutClosed(closedEnd)
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.built == nil {
-		c.built = map[int64]*rangeLabels{}
-	}
 	c.touchedMu.Lock()
 	touched := c.touched
 	c.touched = nil
+	c.touchedPending.Store(false)
 	c.touchedMu.Unlock()
 	if c.building {
 		c.touchedWhileBuilding = append(c.touchedWhileBuilding, touched...)
 	}
-	for start, set := range c.built {
+	built := c.sets()
+	kept := make(map[int64]*rangeLabels, len(built))
+	for start, set := range built {
 		end := start + rangeMs - 1
-		stale := set.prunes != prunes && start < prunedBefore
+		dropped := stale(start, set)
 		for _, t := range touched {
-			stale = stale || t[0] <= end && t[1] >= start
+			dropped = dropped || t[0] <= end && t[1] >= start
 		}
-		if stale {
-			delete(c.built, start)
+		if !dropped {
+			kept[start] = set
 		}
+	}
+	if len(kept) != len(built) {
+		c.publish(kept)
 	}
 	var sets []*rangeLabels
 	var missing []int64
 	for start := w.dataStart; start < closedEnd; start += rangeMs {
-		if set, ok := c.built[start]; ok {
+		if set, ok := kept[start]; ok {
 			sets = append(sets, set)
 		} else {
 			missing = append(missing, start)
@@ -117,24 +146,46 @@ func (s *Store) closedLabels(view headView, w labelWindow) ([]*rangeLabels, labe
 		}
 		return nil, w
 	}
+	return sets, w.withoutClosed(closedEnd)
+}
+
+// windowSets returns the sets of the ranges from start to before end, if all are there and none is stale.
+func windowSets(built map[int64]*rangeLabels, start, end, rangeMs int64, stale func(int64, *rangeLabels) bool) ([]*rangeLabels, bool) {
+	var sets []*rangeLabels
+	for ; start < end; start += rangeMs {
+		set, ok := built[start]
+		if !ok || stale(start, set) {
+			return nil, false
+		}
+		sets = append(sets, set)
+	}
+	return sets, true
+}
+
+// withoutClosed is the window without the ranges before closedEnd, which their sets answer for.
+func (w labelWindow) withoutClosed(closedEnd int64) labelWindow {
 	w.dataStart = closedEnd
 	w.scanStart = w.dataStart
 	for i := range w.headIdle {
 		w.scanStart = min(w.scanStart, w.headIdle[i].minTime)
 	}
-	return sets, w
+	return w
 }
 
 // buildMissingRangeLabels builds the sets of the ranges starting at missing and keeps those nothing changed meanwhile.
 func (s *Store) buildMissingRangeLabels(missing []int64, rangeMs int64, prunes uint64, blocks []emulatedBlock, shared []*rangeLabels) {
 	defer s.rangeLabels.builds.Done()
 	began := time.Now()
-	built := s.buildRangeLabels(missing, rangeMs, prunes, blocks, shared)
+	sets := s.buildRangeLabels(missing, rangeMs, prunes, blocks, shared)
 	fmt.Fprintf(os.Stderr, "phase=range_labels_built tenant=%s ranges=%d first_ms=%d duration_ms=%d\n", s.tenantID, len(missing), missing[0], time.Since(began).Milliseconds())
 	c := &s.rangeLabels
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	prunedBefore := c.prunedBefore.Load()
+	built := maps.Clone(c.sets())
+	if built == nil {
+		built = map[int64]*rangeLabels{}
+	}
 	for i, start := range missing {
 		end := start + rangeMs - 1
 		stale := c.prunes.Load() != prunes && start < prunedBefore
@@ -142,9 +193,10 @@ func (s *Store) buildMissingRangeLabels(missing []int64, rangeMs int64, prunes u
 			stale = stale || t[0] <= end && t[1] >= start
 		}
 		if !stale {
-			c.built[start] = built[i]
+			built[start] = sets[i]
 		}
 	}
+	c.publish(built)
 	c.building, c.touchedWhileBuilding = false, nil
 	if rangeLabelsBuiltHook != nil {
 		rangeLabelsBuiltHook()

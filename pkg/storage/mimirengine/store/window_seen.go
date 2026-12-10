@@ -3,6 +3,7 @@
 package store
 
 import (
+	"maps"
 	"sync"
 	"sync/atomic"
 )
@@ -51,23 +52,33 @@ type windowSeen struct {
 	list       []uint32
 	few        bool
 	// By label name, the values of the series the window sees, for lookups without matchers: a block doesn't change,
-	// and a window's next lookup of the label, like a dashboard's refresh, checked the same series again.
+	// and a window's next lookup of the label, like a dashboard's refresh, checked the same series again. Replaced whole
+	// under valuesMu, so a lookup of a label already there takes no lock.
 	valuesMu sync.Mutex
-	values   map[string][]string
+	values   atomic.Pointer[map[string][]string]
 }
 
 // valuesOf returns the label's values of the series the window sees, from compute the first time.
 func (w *windowSeen) valuesOf(name string, compute func() []string) []string {
+	if published := w.values.Load(); published != nil {
+		if values, ok := (*published)[name]; ok {
+			return values
+		}
+	}
 	w.valuesMu.Lock()
 	defer w.valuesMu.Unlock()
-	if values, ok := w.values[name]; ok {
-		return values
-	}
-	if w.values == nil {
-		w.values = map[string][]string{}
+	var next map[string][]string
+	if published := w.values.Load(); published != nil {
+		if values, ok := (*published)[name]; ok {
+			return values
+		}
+		next = maps.Clone(*published)
+	} else {
+		next = map[string][]string{}
 	}
 	values := compute()
-	w.values[name] = values
+	next[name] = values
+	w.values.Store(&next)
 	return values
 }
 

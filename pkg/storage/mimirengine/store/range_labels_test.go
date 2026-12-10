@@ -56,7 +56,7 @@ func TestRangeLabelsAnswerLikeCheckingSeries(t *testing.T) {
 			waitForRangeLabels(engine)
 		}
 	}
-	require.NotEmpty(t, engine.store.rangeLabels.built)
+	require.NotEmpty(t, engine.store.rangeLabels.sets())
 }
 
 // An out-of-order sample in a range whose labels were built has them built again.
@@ -84,7 +84,7 @@ func TestRangeLabelsWithOutOfOrderSamples(t *testing.T) {
 	}
 	require.Equal(t, []string{"steady"}, pods())
 	waitForRangeLabels(engine)
-	require.Contains(t, engine.store.rangeLabels.built, window[0])
+	require.Contains(t, engine.store.rangeLabels.sets(), window[0])
 	require.Equal(t, []string{"steady"}, pods())
 	app := engine.Appender(t.Context())
 	_, err = app.Append(0, promlabels.FromStrings("__name__", "up", "pod", "late"), 0, window[0]+60_000, 1, nil, nil, storage.AppendV2Options{})
@@ -212,12 +212,11 @@ func BenchmarkRangeLabelsMemory(b *testing.B) {
 				_, _, err = q.LabelNames(b.Context(), nil)
 				require.NoError(b, err)
 				require.NoError(b, q.Close())
+				waitForRangeLabels(engine)
 				after := heap()
-				c := &engine.store.rangeLabels
-				c.mu.Lock()
-				counted, strs, entries := rangeLabelsBytes(c.built)
-				sets := len(c.built)
-				c.mu.Unlock()
+				built := engine.store.rangeLabels.sets()
+				counted, strs, entries := rangeLabelsBytes(built)
+				sets := len(built)
 				b.ReportMetric(float64(counted)/float64(live), "counted-B/series")
 				b.ReportMetric(float64(int64(after)-int64(before))/float64(live), "heap-B/series")
 				b.ReportMetric(float64(strs)/float64(live), "strings-B/series")
@@ -332,7 +331,7 @@ func TestRangeLabelsKeptAfterThePruneCutoff(t *testing.T) {
 	unfilteredAndChecked(t, engine, start, end, "pod")
 	waitForRangeLabels(engine)
 	c := &engine.store.rangeLabels
-	before := maps.Clone(c.built)
+	before := maps.Clone(c.sets())
 	require.Greater(t, len(before), 2)
 	starts := slices.Sorted(maps.Keys(before))
 	cutoff := starts[1]
@@ -342,9 +341,9 @@ func TestRangeLabelsKeptAfterThePruneCutoff(t *testing.T) {
 	waitForRangeLabels(engine)
 	for _, rangeStart := range starts {
 		if rangeStart < cutoff {
-			require.NotSame(t, before[rangeStart], c.built[rangeStart], "built again")
+			require.NotSame(t, before[rangeStart], c.sets()[rangeStart], "built again")
 		} else {
-			require.Same(t, before[rangeStart], c.built[rangeStart], "range %d of %v, cutoff %d", rangeStart, starts, cutoff)
+			require.Same(t, before[rangeStart], c.sets()[rangeStart], "range %d of %v, cutoff %d", rangeStart, starts, cutoff)
 		}
 	}
 }
