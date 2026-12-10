@@ -524,7 +524,6 @@ func (e *Engine) observeOOO(minTime, maxTime int64) {
 	defer home.Unlock()
 	t.minOOOTime = min(t.minOOOTime, minTime)
 	t.maxOOOTime = max(t.maxOOOTime, maxTime)
-	e.store.rangeLabels.touch(minTime, maxTime)
 }
 
 // appendableMinValidTime is Prometheus's: half a block range behind the head's max time, and

@@ -19,11 +19,6 @@ import (
 // ranges' labels: their reference.
 var everySeries = []*promlabels.Matcher{promlabels.MustNewMatcher(promlabels.MatchRegexp, "__name__", ".+")}
 
-// waitForRangeLabels waits for the label set builds lookups started, which run in the background.
-func waitForRangeLabels(head headUnderTest) {
-	head.(*Engine).store.rangeLabels.builds.Wait()
-}
-
 func unfilteredAndChecked(t testing.TB, head headUnderTest, start, end int64, labels ...string) (unfiltered, checked map[string][]string) {
 	unfiltered, checked = map[string][]string{}, map[string][]string{}
 	for i, matchers := range [][]*promlabels.Matcher{nil, everySeries} {
@@ -49,17 +44,16 @@ func TestRangeLabelsAnswerLikeCheckingSeries(t *testing.T) {
 	engine, now := pastWindowEngine(t, 3_000)
 	const hour = 3_600_000
 	for _, window := range [][2]int64{{0, now}, {now - 7*hour, now - 2*hour}, {now - 30*60_000, now}, {now - 3*hour, now - 2*hour}, {now - 13*hour, now - 9*hour}, {now - hour, now + hour}, {now - 2*hour - 1, now - 2*hour + 1}, {now - 60_000, now}} {
-		// Before the window's sets are built, and after.
+		// Finding the ranges' labels, and from them once found.
 		for range 2 {
 			unfiltered, checked := unfilteredAndChecked(t, engine, window[0], window[1], "__name__", "job", "pod", "absent")
 			require.Equal(t, checked, unfiltered, fmt.Sprint(window))
-			waitForRangeLabels(engine)
 		}
 	}
 	require.NotEmpty(t, engine.store.rangeLabels.sets())
 }
 
-// An out-of-order sample in a range whose labels were built has them built again.
+// An out-of-order compaction into a range whose labels were found has them found again.
 func TestRangeLabelsWithOutOfOrderSamples(t *testing.T) {
 	engine, err := OpenEngine(t.TempDir(), "tenant", EngineOptions{Shards: 4, TimelyCompaction: true, OutOfOrderTimeWindowMs: 6 * 3_600_000, SecondaryHashFunction: secondaryHash})
 	require.NoError(t, err)
@@ -83,7 +77,6 @@ func TestRangeLabelsWithOutOfOrderSamples(t *testing.T) {
 		return values
 	}
 	require.Equal(t, []string{"steady"}, pods())
-	waitForRangeLabels(engine)
 	require.Contains(t, engine.store.rangeLabels.sets(), window[0])
 	require.Equal(t, []string{"steady"}, pods())
 	app := engine.Appender(t.Context())
@@ -177,8 +170,18 @@ func TestRangeLabelsWhileWriting(t *testing.T) {
 func rangeLabelsBytes(sets map[int64]*rangeLabels) (total, strings, entries int) {
 	seen := map[*byte]struct{}{}
 	for _, set := range sets {
-		total += 48*len(set.values) + 48
-		for _, values := range set.values {
+		byID := map[uint32]rangeValues{}
+		if values := set.values.Load(); values != nil {
+			byID = *values
+		}
+		total += 48*len(byID) + 48
+		var names []string
+		if found := set.names.Load(); found != nil {
+			names = *found
+		}
+		total += 16 * cap(names)
+		for _, found := range byID {
+			values := found.values
 			for _, s := range values {
 				if _, ok := seen[unsafe.StringData(s)]; !ok && len(s) > 0 {
 					seen[unsafe.StringData(s)] = struct{}{}
@@ -211,8 +214,11 @@ func BenchmarkRangeLabelsMemory(b *testing.B) {
 				require.NoError(b, err)
 				_, _, err = q.LabelNames(b.Context(), nil)
 				require.NoError(b, err)
+				for _, label := range []string{"__name__", "pod", "job"} {
+					_, _, err = q.LabelValues(b.Context(), label, nil)
+					require.NoError(b, err)
+				}
 				require.NoError(b, q.Close())
-				waitForRangeLabels(engine)
 				after := heap()
 				built := engine.store.rangeLabels.sets()
 				counted, strs, entries := rangeLabelsBytes(built)
@@ -229,7 +235,7 @@ func BenchmarkRangeLabelsMemory(b *testing.B) {
 }
 
 // BenchmarkRangeLabelLookups is the label browsers' lookups without matchers, recent and of hours in the past, by the
-// TSDB and by the engine, with the ranges' labels built once, and built for every lookup, as a range's first lookup
+// TSDB and by the engine, with the ranges' labels found once, and found for every lookup, as a range's first lookup
 // does.
 func BenchmarkRangeLabelLookups(b *testing.B) {
 	const hour = int64(3_600_000)
@@ -247,17 +253,11 @@ func BenchmarkRangeLabelLookups(b *testing.B) {
 		{name: "metric_names_closed", label: "__name__", start: 0, end: 4*hour - 1},
 		{name: "pod_closed", label: "pod", start: 0, end: 4*hour - 1},
 	}
-	// mimirengine-unbuilt is the lookups while a build runs, which check series instead.
-	for _, backend := range []string{"prometheus", "mimirengine", "mimirengine-unbuilt"} {
+	// mimirengine-first is a window's first lookup, which finds its ranges' labels, as when a range closes.
+	for _, backend := range []string{"prometheus", "mimirengine", "mimirengine-first"} {
 		b.Run(backend, func(b *testing.B) {
-			unbuilt := backend == "mimirengine-unbuilt"
-			head := labelRequestHead(b, map[bool]string{true: "mimirengine", false: backend}[unbuilt], 50_000)
-			if unbuilt {
-				c := &head.(*Engine).store.rangeLabels
-				c.mu.Lock()
-				c.closed = true
-				c.mu.Unlock()
-			}
+			first := backend == "mimirengine-first"
+			head := labelRequestHead(b, map[bool]string{true: "mimirengine", false: backend}[first], 50_000)
 			for _, tc := range cases {
 				b.Run(tc.name, func(b *testing.B) {
 					b.ReportAllocs()
@@ -279,11 +279,12 @@ func BenchmarkRangeLabelLookups(b *testing.B) {
 						}
 					}
 					if backend == "mimirengine" {
-						// The first lookup starts the build of the window's sets.
 						lookup()
-						waitForRangeLabels(head)
 					}
 					for b.Loop() {
+						if first {
+							head.(*Engine).store.rangeLabels.publish(nil)
+						}
 						lookup()
 					}
 				})
@@ -329,7 +330,6 @@ func TestRangeLabelsKeptAfterThePruneCutoff(t *testing.T) {
 	const hour = 3_600_000
 	start, end := now-13*hour, now-3*hour
 	unfilteredAndChecked(t, engine, start, end, "pod")
-	waitForRangeLabels(engine)
 	c := &engine.store.rangeLabels
 	before := maps.Clone(c.sets())
 	require.Greater(t, len(before), 2)
@@ -338,7 +338,6 @@ func TestRangeLabelsKeptAfterThePruneCutoff(t *testing.T) {
 	c.pruned(cutoff)
 	unfiltered, checked := unfilteredAndChecked(t, engine, start, end, "pod")
 	require.Equal(t, checked, unfiltered)
-	waitForRangeLabels(engine)
 	for _, rangeStart := range starts {
 		if rangeStart < cutoff {
 			require.NotSame(t, before[rangeStart], c.sets()[rangeStart], "built again")
