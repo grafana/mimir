@@ -26,6 +26,9 @@ var (
 type ProduceResult struct {
 	resp *kmsg.ProduceResponse
 	err  error
+
+	// Primary-batch codecs; hedge re-encoding is not reflected here.
+	compressionTypes map[topicPartition]uint8
 }
 
 // scopedProduceResult is a read-only view of one shared flush's result,

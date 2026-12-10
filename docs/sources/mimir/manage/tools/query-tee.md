@@ -72,6 +72,7 @@ The following Prometheus API endpoints are supported by `query-tee`:
 - `GET <prefix>/api/v1/search/metric_names`
 - `GET <prefix>/api/v1/search/label_names`
 - `GET <prefix>/api/v1/search/label_values`
+- `GET <prefix>/api/v1/search/metadata`
 
 You can configure the `<prefix>` by setting the `-server.path-prefix` flag, which defaults to an empty string.
 

@@ -3,6 +3,8 @@
 package ingest
 
 import (
+	"math"
+
 	"github.com/go-kit/log"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
@@ -10,9 +12,27 @@ import (
 	"github.com/twmb/franz-go/plugin/kprom"
 )
 
+const kafkaBrokerMaxReadBytes = 1_000_000_000
+
+// DefaultMaxDecompressBatchBytes keeps the franz-go < 1.22 decompress limit, which
+// is also the highest value franz-go accepts. franz-go >= 1.22 defaults to 1 GiB.
+const DefaultMaxDecompressBatchBytes = math.MaxInt32
+
 // NewKafkaReaderClient returns the kgo.Client that should be used by the Reader.
+// Passing kgo.ConsumeResetOffset or kgo.MaxDecompressBatchBytes in opts replaces the default.
 func NewKafkaReaderClient(cfg KafkaConfig, metrics *kprom.Metrics, logger log.Logger, opts ...kgo.Opt) (*kgo.Client, error) {
 	const fetchMaxBytes = 100_000_000
+
+	// Set before opts, so callers can replace them.
+	defaults := []kgo.Opt{
+		// After data loss, resume at the first record stamped at or after the last one
+		// consumed, as on franz-go < 1.22, instead of rewinding one minute.
+		kgo.ConsumeResetOffset(kgo.RewindOffset(0)),
+	}
+	if cfg.MaxDecompressBatchBytes > 0 {
+		defaults = append(defaults, kgo.MaxDecompressBatchBytes(min(cfg.MaxDecompressBatchBytes, DefaultMaxDecompressBatchBytes)))
+	}
+	opts = append(defaults, opts...)
 
 	opts = append(opts, commonKafkaClientOptions(cfg, metrics, logger)...)
 	opts = append(opts,
@@ -26,7 +46,7 @@ func NewKafkaReaderClient(cfg KafkaConfig, metrics *kprom.Metrics, logger log.Lo
 		// Kafka. This is a safety measure to avoid OOMing on invalid responses.
 		// franz-go recommendation is to set it 2x FetchMaxBytes.
 		// With concurrent fetchers we set FetchMaxBytes and FetchMaxPartitionBytes on a per-request basis, so here we put a high enough limit that should work for those requests.
-		kgo.BrokerMaxReadBytes(1_000_000_000),
+		kgo.BrokerMaxReadBytes(kafkaBrokerMaxReadBytes),
 	)
 	client, err := kgo.NewClient(opts...)
 	if err != nil {

@@ -63,6 +63,9 @@ type ActiveSeriesResponse struct {
 // Implementations backed by the ingester metadata store are keyed by (tenant,
 // metric name) and cannot filter by any other label, so they ignore
 // matcherSets entirely.
+//
+// With an error, the map can still hold partial metadata, for example from the
+// tenants whose fetch succeeded. The caller can use it.
 type MetricMetadataFetcher interface {
 	FetchMetricMetadata(ctx context.Context, names []string, matcherSets [][]*labels.Matcher) (map[string]metadata.Metadata, error)
 }

@@ -258,7 +258,7 @@ type Limits struct {
 	EarlyHeadCompactionOwnedSeriesThreshold                  int `yaml:"early_head_compaction_owned_series_threshold" json:"early_head_compaction_owned_series_threshold" category:"experimental"`
 	EarlyHeadCompactionMinEstimatedSeriesReductionPercentage int `yaml:"early_head_compaction_min_estimated_series_reduction_percentage" json:"early_head_compaction_min_estimated_series_reduction_percentage" category:"experimental"`
 	// Native histograms.
-	NativeHistogramsIngestionEnabled bool `yaml:"native_histograms_ingestion_enabled" json:"native_histograms_ingestion_enabled" category:"experimental"`
+	NativeHistogramsIngestionEnabled bool `yaml:"native_histograms_ingestion_enabled" json:"native_histograms_ingestion_enabled"`
 
 	// Float chunk encoding.
 	FloatChunkEncoding string `yaml:"float_chunk_encoding" json:"float_chunk_encoding" category:"experimental"`
@@ -473,7 +473,7 @@ func (l *Limits) RegisterFlags(f *flag.FlagSet) {
 	f.BoolVar(&l.OTelConvertHistogramsToNHCB, "distributor.otel-convert-histograms-to-nhcb", false, "Whether to convert OTel explicit histograms into native histograms with custom buckets.")
 	f.BoolVar(&l.OTelPromoteScopeMetadata, "distributor.otel-promote-scope-metadata", false, "Whether to promote OTel scope metadata (scope name, version, schema URL, attributes) to corresponding metric labels, prefixed with otel_scope_.")
 	f.BoolVar(&l.OTelNativeDeltaIngestion, "distributor.otel-native-delta-ingestion", false, "Whether to enable native ingestion of delta OTLP metrics, which will store the raw delta sample values without conversion. If disabled, delta metrics will be rejected. Delta support is in an early stage of development. The ingestion and querying process is likely to change over time.")
-	f.Var(&l.OTelTranslationStrategy, "distributor.otel-translation-strategy", fmt.Sprintf("Translation strategy to apply in OTLP endpoint for metric and label names. If unspecified (the default), the strategy is derived from -validation.name-validation-scheme and -distributor.otel-metric-suffixes-enabled. Supported values: %s.", strings.Join([]string{`""`, string(otlptranslator.UnderscoreEscapingWithSuffixes), string(otlptranslator.UnderscoreEscapingWithoutSuffixes), string(otlptranslator.NoUTF8EscapingWithSuffixes), string(otlptranslator.NoTranslation)}, ", ")))
+	f.Var(&l.OTelTranslationStrategy, "distributor.otel-translation-strategy", fmt.Sprintf("Translation strategy to apply in OTLP endpoint for metric and label names. If unspecified (the default), the strategy is derived from -validation.name-validation-scheme and -distributor.otel-metric-suffixes-enabled. If specified, it determines whether metric suffixes are added, and implies UTF-8 name validation if it doesn't escape names; -distributor.otel-metric-suffixes-enabled is then ignored. Supported values: %s.", strings.Join([]string{`""`, string(otlptranslator.UnderscoreEscapingWithSuffixes), string(otlptranslator.UnderscoreEscapingWithoutSuffixes), string(otlptranslator.NoUTF8EscapingWithSuffixes), string(otlptranslator.NoTranslation)}, ", ")))
 	f.BoolVar(&l.OTelLabelNameUnderscoreSanitization, "distributor.otel-label-name-underscore-sanitization", true, "If enabled, prefixes label names starting with a single underscore with `key_` when translating OTel attribute names. Defaults to true.")
 	f.BoolVar(&l.OTelLabelNamePreserveMultipleUnderscores, "distributor.otel-label-name-preserve-underscores", true, "If enabled, keeps multiple consecutive underscores in label names when translating OTel attribute names. Defaults to true.")
 
@@ -516,7 +516,7 @@ func (l *Limits) RegisterFlags(f *flag.FlagSet) {
 	f.Var(&l.MaxQueryLookback, "querier.max-query-lookback", "Limit how long back data (series and metadata) can be queried, up until <lookback> duration ago. This limit is enforced in the query-frontend, querier and ruler for instant, range and remote read queries. For metadata queries like series, label names, label values queries the limit is enforced in the querier and ruler. If the requested time range is outside the allowed range, the request will not fail but will be manipulated to only query data within the allowed time range. 0 to disable.")
 	f.IntVar(&l.MaxQueryParallelism, "querier.max-query-parallelism", 14, "Maximum number of split (by time) or partial (by shard) queries that will be scheduled in parallel by the query-frontend for a single input query. This limit is introduced to have a fairer query scheduling and avoid a single query over a large time range saturating all available queriers.")
 	f.Var(&l.MaxLabelsQueryLength, "store.max-labels-query-length", "Limit the time range (end - start time) of series, label names and values queries. This limit is enforced in the querier. If the requested time range is outside the allowed range, the request will not fail but will be manipulated to only query data within the allowed time range. 0 to disable.")
-	f.Var(&l.MetadataDefaultTimeRange, "querier.metadata-default-time-range", "Default time range for series, label names, label values and search requests that do not specify both start and end. A request with neither start nor end queries from now minus this value to now. A request with only end queries from end minus this value to end. A request with only start queries from start to now. A request with both start and end does not change. The response to a changed request includes a warning that shows the default range. Other limits, such as -store.max-labels-query-length and -querier.max-query-lookback, can make the queried range shorter. 0 to disable. When disabled, the series, label names and label values endpoints use the earliest possible time for a missing start, and the latest possible time for a missing end. The search endpoints then use a default start of one hour before now and a default end of now.")
+	f.Var(&l.MetadataDefaultTimeRange, "querier.metadata-default-time-range", "Default time range for series, label names, label values and search requests, except /api/v1/search/metadata, that do not specify both start and end. A request with neither start nor end queries from now minus this value to now. A request with only end queries from end minus this value to end. A request with only start queries from start to now. A request with both start and end does not change. The response to a changed request includes a warning that shows the default range. Other limits, such as -store.max-labels-query-length and -querier.max-query-lookback, can make the queried range shorter. 0 to disable. When disabled, the series, label names and label values endpoints use the earliest possible time for a missing start, and the latest possible time for a missing end. The search endpoints then use a default start of one hour before now and a default end of now.")
 
 	f.IntVar(&l.MaxSeriesQueryLimit, MaxSeriesQueryLimitFlag, 0, "Maximum number of series, the series endpoint queries. This limit is enforced in the querier. If the requested limit is outside of the allowed value, the request doesn't fail, but is manipulated to only query data up to the allowed limit. Set to 0 to disable.")
 	f.IntVar(&l.MaxLabelNamesLimit, MaxLabelNamesLimitFlag, 0, "Maximum number of names the label names endpoint returns. This limit is enforced in the querier. If the requested limit is outside of the allowed value, the request doesn't fail, but is manipulated to only query data up to the allowed limit. Set to 0 to disable.")
@@ -744,47 +744,12 @@ func (l *Limits) Validate() error {
 		return fmt.Errorf("unrecognized name validation scheme: %s", l.NameValidationScheme)
 	}
 
-	switch otlptranslator.TranslationStrategyOption(l.OTelTranslationStrategy) {
-	case otlptranslator.UnderscoreEscapingWithoutSuffixes:
-		if validationScheme != model.LegacyValidation {
-			return fmt.Errorf(
-				"OTLP translation strategy %s is not allowed unless validation scheme is %s",
-				l.OTelTranslationStrategy, model.LegacyValidation,
-			)
-		}
-		if l.OTelMetricSuffixesEnabled != nil && *l.OTelMetricSuffixesEnabled {
-			return fmt.Errorf("OTLP translation strategy %s is not allowed unless metric suffixes are disabled", l.OTelTranslationStrategy)
-		}
-	case otlptranslator.UnderscoreEscapingWithSuffixes:
-		if validationScheme != model.LegacyValidation {
-			return fmt.Errorf(
-				"OTLP translation strategy %s is not allowed unless validation scheme is %s",
-				l.OTelTranslationStrategy, model.LegacyValidation,
-			)
-		}
-		if l.OTelMetricSuffixesEnabled == nil || !*l.OTelMetricSuffixesEnabled {
-			return fmt.Errorf("OTLP translation strategy %s is not allowed unless metric suffixes are enabled", l.OTelTranslationStrategy)
-		}
-	case otlptranslator.NoUTF8EscapingWithSuffixes:
-		if validationScheme != model.UTF8Validation {
-			return fmt.Errorf(
-				"OTLP translation strategy %s is not allowed unless validation scheme is %s",
-				l.OTelTranslationStrategy, model.UTF8Validation,
-			)
-		}
-		if l.OTelMetricSuffixesEnabled == nil || !*l.OTelMetricSuffixesEnabled {
-			return fmt.Errorf("OTLP translation strategy %s is not allowed unless metric suffixes are enabled", l.OTelTranslationStrategy)
-		}
-	case otlptranslator.NoTranslation:
-		if validationScheme != model.UTF8Validation {
-			return fmt.Errorf(
-				"OTLP translation strategy %s is not allowed unless validation scheme is %s",
-				l.OTelTranslationStrategy, model.UTF8Validation,
-			)
-		}
-		if l.OTelMetricSuffixesEnabled != nil && *l.OTelMetricSuffixesEnabled {
-			return fmt.Errorf("OTLP translation strategy %s is not allowed unless metric suffixes are disabled", l.OTelTranslationStrategy)
-		}
+	// The translation strategy implicitly determines whether metric suffixes are added,
+	// and whether names are validated as UTF-8, so it doesn't conflict with those settings.
+	switch strategy := otlptranslator.TranslationStrategyOption(l.OTelTranslationStrategy); strategy {
+	case otlptranslator.UnderscoreEscapingWithoutSuffixes, otlptranslator.UnderscoreEscapingWithSuffixes:
+	case otlptranslator.NoUTF8EscapingWithSuffixes, otlptranslator.NoTranslation:
+		validationScheme = model.UTF8Validation
 	case "":
 	default:
 		return fmt.Errorf("unsupported OTLP translation strategy %q", l.OTelTranslationStrategy)
@@ -1852,7 +1817,12 @@ func (o *Overrides) Prom2RangeCompat(userID string) bool {
 	return o.getOverridesForUser(userID).Prom2RangeCompat
 }
 
+// OTelMetricSuffixesEnabled returns whether metric suffixes are added to metric names ingested through OTLP.
+// If an OTLP translation strategy is configured, it implicitly determines the result.
 func (o *Overrides) OTelMetricSuffixesEnabled(limitsKey string) bool {
+	if strategy := otlptranslator.TranslationStrategyOption(o.getOverridesForLimitsKey(limitsKey).OTelTranslationStrategy); strategy != "" {
+		return strategy.ShouldAddSuffixes()
+	}
 	v := o.getOverridesForLimitsKey(limitsKey).OTelMetricSuffixesEnabled
 	if v != nil {
 		return *v
@@ -1969,7 +1939,11 @@ func (o *Overrides) LabelsQueryOptimizerEnabled(userID string) bool {
 }
 
 // NameValidationScheme returns the name validation scheme to use for a particular tenant.
+// If a configured OTLP translation strategy doesn't escape names, UTF-8 validation is implied.
 func (o *Overrides) NameValidationScheme(limitsKey string) model.ValidationScheme {
+	if strategy := otlptranslator.TranslationStrategyOption(o.getOverridesForLimitsKey(limitsKey).OTelTranslationStrategy); strategy != "" && !strategy.ShouldEscape() {
+		return model.UTF8Validation
+	}
 	scheme := o.getOverridesForLimitsKey(limitsKey).NameValidationScheme
 	if scheme != model.UnsetValidation {
 		return scheme

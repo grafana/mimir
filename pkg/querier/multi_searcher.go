@@ -194,6 +194,14 @@ func fanOutSearch(queriers []storage.Querier, clampWarn annotations.Annotations,
 	return sets
 }
 
+// errSearchMetadataFetchFailed does not include the fetch error, which is an internal error from the ingesters. The
+// querier logs the first fetch error of each request.
+var errSearchMetadataFetchFailed = errors.New("failed to fetch metric metadata, so some results can have no type, help or unit, or a different metadata record")
+
+// errSearchMetadataMissing tells the client of an endpoint that requires metadata that some results have no record.
+// An ingester can remove a record between the search and the fetch, and the fetch can read other ingesters.
+var errSearchMetadataMissing = errors.New("the metadata fetch found no record for some results, so they have no type, help or unit")
+
 // metadataEnrichingSearchResultSet wraps a metric-name SearchResultSet and
 // inlines metric metadata (Type/Help/Unit) on each result. It buffers one
 // response batch worth of results, fetches their metadata in one batched call,
@@ -203,15 +211,17 @@ func fanOutSearch(queriers []storage.Querier, clampWarn annotations.Annotations,
 // The fetch also includes the metric family name of each suffixed result (x for
 // x_bucket), because metadata is stored by family name.
 //
-// limit does not cap the output. The handler asks the inner set for limit+1
-// results, and uses the extra result only to set has_more. The handler never
+// limit does not cap the output. The handler asks the inner set for more than
+// limit results, and uses the extra result only to set has_more. The handler never
 // writes the extra result, so this set does not fetch metadata for it. When
 // the extra result is alone in its batch, this saves a metadata request to
 // all ingesters.
 //
-// Metadata is best-effort: a fetch error does not fail the search, it just
-// leaves that batch un-enriched (metadata is optional per result), so no
-// warning is surfaced.
+// Metadata is best-effort unless requireMetadata is set: a fetch error does not
+// fail the search, it just leaves that batch with only the partial metadata that
+// the fetch returned (metadata is optional per result). Warnings
+// then also returns errSearchMetadataFetchFailed, so the client knows that a
+// fetch failed and that some results can have no metadata.
 type metadataEnrichingSearchResultSet struct {
 	ctx       context.Context
 	inner     storage.SearchResultSet
@@ -220,11 +230,18 @@ type metadataEnrichingSearchResultSet struct {
 	// limit is the number of results the handler emits, 0 means no limit.
 	limit  int
 	logger log.Logger
+	// requireMetadata is for an endpoint whose results are metric family names and their metadata. The set then
+	// looks up only the exact name, a fetch error fails the set, and a result without a record adds
+	// errSearchMetadataMissing. A suffix fallback could attach the record of another family, such as the counter x
+	// to a gauge family x_total.
+	requireMetadata bool
 
-	buf            []storage.SearchResult
-	bufNextReadIdx int
-	innerDone      bool
-	warnedFetchErr bool
+	buf             []storage.SearchResult
+	bufNextReadIdx  int
+	innerDone       bool
+	warnedFetchErr  bool
+	missingMetadata bool
+	err             error
 	// readBeforeBatch is the number of results read from inner before the current batch.
 	readBeforeBatch int
 }
@@ -268,6 +285,11 @@ func (s *metadataEnrichingSearchResultSet) Next() bool {
 	if n > 0 {
 		s.enrich(s.buf[:n])
 	}
+	if s.err != nil {
+		s.innerDone = true
+		s.buf = s.buf[:0]
+		return false
+	}
 
 	return true
 }
@@ -293,6 +315,9 @@ func (s *metadataEnrichingSearchResultSet) enrich(batch []storage.SearchResult) 
 			names = append(names, val)
 			requested[val] = struct{}{}
 		}
+		if s.requireMetadata {
+			continue
+		}
 
 		family, _, ok := metricFamilyName(val)
 		if !ok {
@@ -306,15 +331,19 @@ func (s *metadataEnrichingSearchResultSet) enrich(batch []storage.SearchResult) 
 	}
 
 	md, err := s.fetch(s.ctx, names)
+	if err != nil && s.requireMetadata {
+		s.err = fmt.Errorf("failed to fetch metric metadata: %w", err)
+		return
+	}
 	if err != nil {
-		// Best-effort: leave the batch un-enriched on a fetch error. Metadata is
-		// optional per result, so we don't fail the search or warn the client,
-		// but log it once per request (fetch runs per batch) for observability.
+		// Best-effort: enrich the batch only with the partial metadata that a
+		// failed fetch can return. Metadata is optional per result, so we don't
+		// fail the search. Log it and warn the client once per request, because
+		// fetch runs per batch.
 		if !s.warnedFetchErr {
 			s.warnedFetchErr = true
 			level.Warn(spanlogger.FromContext(s.ctx, s.logger)).Log("msg", "failed to fetch metric metadata for search results enrichment", "err", err)
 		}
-		return
 	}
 
 	// Store the metadata of the batch in one slice, allocated at the first
@@ -323,8 +352,15 @@ func (s *metadataEnrichingSearchResultSet) enrich(batch []storage.SearchResult) 
 	// Using the slice allows for single alloc rather than per match
 	var mds []metadata.Metadata
 	for i := range batch {
-		m, ok := metadataForMetric(md, batch[i].Value)
+		var m metadata.Metadata
+		var ok bool
+		if s.requireMetadata {
+			m, ok = md[batch[i].Value]
+		} else {
+			m, ok = metadataForMetric(md, batch[i].Value)
+		}
 		if !ok {
+			s.missingMetadata = s.missingMetadata || s.requireMetadata
 			continue
 		}
 		if mds == nil {
@@ -411,8 +447,26 @@ func (s *metadataEnrichingSearchResultSet) At() storage.SearchResult {
 }
 
 func (s *metadataEnrichingSearchResultSet) Warnings() annotations.Annotations {
-	return s.inner.Warnings()
+	if !s.warnedFetchErr && !s.missingMetadata {
+		return s.inner.Warnings()
+	}
+	// Copy, because the inner set can return a map that it still uses.
+	var warnings annotations.Annotations
+	warnings.Merge(s.inner.Warnings())
+	if s.warnedFetchErr {
+		warnings.Add(errSearchMetadataFetchFailed)
+	}
+	if s.missingMetadata {
+		warnings.Add(errSearchMetadataMissing)
+	}
+	return warnings
 }
 
-func (s *metadataEnrichingSearchResultSet) Err() error   { return s.inner.Err() }
+func (s *metadataEnrichingSearchResultSet) Err() error {
+	if s.err != nil {
+		return s.err
+	}
+	return s.inner.Err()
+}
+
 func (s *metadataEnrichingSearchResultSet) Close() error { return s.inner.Close() }

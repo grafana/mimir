@@ -7,6 +7,7 @@ package tenantfederation
 
 import (
 	"context"
+	stderrors "errors"
 	"slices"
 	"sort"
 	"strings"
@@ -409,7 +410,7 @@ func (m *mergeQuerier) SearchLabelValues(ctx context.Context, name string, param
 	// and fall back to the full filter when they apply.
 	if name == m.idLabelName {
 		matchedIDs, _ := FilterValuesByMatchers(m.idLabelName, ids, matchers...)
-		return searchSyntheticIDs(ids, matchedIDs, params, hints)
+		return searchSyntheticIDs(ctx, ids, matchedIDs, params, hints)
 	}
 
 	// ensure the name of a retained label gets handled under the original
@@ -437,9 +438,9 @@ func (m *mergeQuerier) SearchLabelValues(ctx context.Context, name string, param
 // FetchMetricMetadata fetches metric metadata across the federation IDs the
 // request's selectors scope to and unions the per-tenant results by metric
 // name. When a name exists in several tenants, the first tenant wins, so the
-// union is deterministic: jobs is sorted below. Per-tenant fetch errors are
-// best-effort: they are logged and that tenant is skipped, since metadata
-// enrichment is optional.
+// union is deterministic: jobs is sorted below. A tenant whose fetch fails is
+// logged and skipped. The map still holds the metadata of the other tenants,
+// and the error joins the tenant errors, so the caller can warn the client.
 //
 // Only the tenant dimension of the selectors is honoured. metadataTenantJobs
 // unions the __tenant_id__ scope of each OR-ed selector set, so metadata is
@@ -479,9 +480,11 @@ func (m *mergeQuerier) FetchMetricMetadata(ctx context.Context, names []string, 
 	}
 
 	out := make(map[string]metadata.Metadata)
+	var fetchErrs []error
 	for i, id := range jobs {
 		if errs[i] != nil {
 			level.Warn(m.logger).Log("msg", "failed to fetch metric metadata for a tenant during federated search enrichment", "tenant", id, "err", errs[i])
+			fetchErrs = append(fetchErrs, errors.Wrapf(errs[i], "tenant %s", id))
 			continue
 		}
 		for name, md := range perTenant[i] {
@@ -490,7 +493,7 @@ func (m *mergeQuerier) FetchMetricMetadata(ctx context.Context, names []string, 
 			}
 		}
 	}
-	return out, nil
+	return out, stderrors.Join(fetchErrs...)
 }
 
 // searchSyntheticIDs builds a SearchResultSet whose values are the matched
@@ -501,7 +504,7 @@ func (m *mergeQuerier) FetchMetricMetadata(ctx context.Context, names []string, 
 // authoritative for the filter; any hints.Filter the caller already set is
 // overwritten, matching the per-leaf semantics described on mimirSearcher
 // (params travel separately from the opaque hints.Filter).
-func searchSyntheticIDs(ids []string, matchedIDs map[string]struct{}, params *streaminglabelvalues.Params, hints *storage.SearchHints) storage.SearchResultSet {
+func searchSyntheticIDs(ctx context.Context, ids []string, matchedIDs map[string]struct{}, params *streaminglabelvalues.Params, hints *storage.SearchHints) storage.SearchResultSet {
 	values := make([]string, 0, len(matchedIDs))
 	for _, id := range ids {
 		if _, ok := matchedIDs[id]; ok {
@@ -522,7 +525,11 @@ func searchSyntheticIDs(ids []string, matchedIDs map[string]struct{}, params *st
 		return storage.ErrSearchResultSet(err)
 	}
 	hintsCopy.Filter = filter
-	return storage.NewSearchResultSetFromSlice(storage.ApplySearchHints(values, &hintsCopy), nil)
+	results, err := storage.ApplySearchHints(ctx, values, &hintsCopy)
+	if err != nil {
+		return storage.ErrSearchResultSet(err)
+	}
+	return storage.NewSearchResultSetFromSlice(results, nil)
 }
 
 type stringSliceFunc func(context.Context, string) ([]string, annotations.Annotations, error)
