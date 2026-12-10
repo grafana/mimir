@@ -1392,7 +1392,11 @@ func (e *Engine) prune(kept *retained, deadline int64) error {
 		errs = append(errs, shard.disk.TruncateRetained(cutoff, outOfOrderFrom))
 		shard.Unlock()
 	}
-	e.store.rangeLabels.prunes.Add(1)
+	prunedBefore := cutoff
+	for _, seriesCutoff := range kept.bySeries {
+		prunedBefore = max(prunedBefore, seriesCutoff)
+	}
+	e.store.rangeLabels.pruned(prunedBefore)
 	e.rebuildStalePostings()
 	if len(deleted) > 0 {
 		e.callback.PostDeletion(deleted)

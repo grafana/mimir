@@ -4,7 +4,9 @@ package store
 
 import (
 	"fmt"
+	"maps"
 	"runtime"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -16,6 +18,11 @@ import (
 // everySeries matches every series, which has lookups check each series against the window rather than union the
 // ranges' labels: their reference.
 var everySeries = []*promlabels.Matcher{promlabels.MustNewMatcher(promlabels.MatchRegexp, "__name__", ".+")}
+
+// waitForRangeLabels waits for the label set builds lookups started, which run in the background.
+func waitForRangeLabels(head headUnderTest) {
+	head.(*Engine).store.rangeLabels.builds.Wait()
+}
 
 func unfilteredAndChecked(t testing.TB, head headUnderTest, start, end int64, labels ...string) (unfiltered, checked map[string][]string) {
 	unfiltered, checked = map[string][]string{}, map[string][]string{}
@@ -42,8 +49,12 @@ func TestRangeLabelsAnswerLikeCheckingSeries(t *testing.T) {
 	engine, now := pastWindowEngine(t, 3_000)
 	const hour = 3_600_000
 	for _, window := range [][2]int64{{0, now}, {now - 7*hour, now - 2*hour}, {now - 30*60_000, now}, {now - 3*hour, now - 2*hour}, {now - 13*hour, now - 9*hour}, {now - hour, now + hour}, {now - 2*hour - 1, now - 2*hour + 1}, {now - 60_000, now}} {
-		unfiltered, checked := unfilteredAndChecked(t, engine, window[0], window[1], "__name__", "job", "pod", "absent")
-		require.Equal(t, checked, unfiltered, fmt.Sprint(window))
+		// Before the window's sets are built, and after.
+		for range 2 {
+			unfiltered, checked := unfilteredAndChecked(t, engine, window[0], window[1], "__name__", "job", "pod", "absent")
+			require.Equal(t, checked, unfiltered, fmt.Sprint(window))
+			waitForRangeLabels(engine)
+		}
 	}
 	require.NotEmpty(t, engine.store.rangeLabels.built)
 }
@@ -72,7 +83,9 @@ func TestRangeLabelsWithOutOfOrderSamples(t *testing.T) {
 		return values
 	}
 	require.Equal(t, []string{"steady"}, pods())
+	waitForRangeLabels(engine)
 	require.Contains(t, engine.store.rangeLabels.built, window[0])
+	require.Equal(t, []string{"steady"}, pods())
 	app := engine.Appender(t.Context())
 	_, err = app.Append(0, promlabels.FromStrings("__name__", "up", "pod", "late"), 0, window[0]+60_000, 1, nil, nil, storage.AppendV2Options{})
 	require.NoError(t, err)
@@ -235,22 +248,21 @@ func BenchmarkRangeLabelLookups(b *testing.B) {
 		{name: "metric_names_closed", label: "__name__", start: 0, end: 4*hour - 1},
 		{name: "pod_closed", label: "pod", start: 0, end: 4*hour - 1},
 	}
-	for _, backend := range []string{"prometheus", "mimirengine", "mimirengine-first"} {
+	// mimirengine-unbuilt is the lookups while a build runs, which check series instead.
+	for _, backend := range []string{"prometheus", "mimirengine", "mimirengine-unbuilt"} {
 		b.Run(backend, func(b *testing.B) {
-			first := backend == "mimirengine-first"
-			head := labelRequestHead(b, map[bool]string{true: "mimirengine", false: backend}[first], 50_000)
+			unbuilt := backend == "mimirengine-unbuilt"
+			head := labelRequestHead(b, map[bool]string{true: "mimirengine", false: backend}[unbuilt], 50_000)
+			if unbuilt {
+				c := &head.(*Engine).store.rangeLabels
+				c.mu.Lock()
+				c.closed = true
+				c.mu.Unlock()
+			}
 			for _, tc := range cases {
 				b.Run(tc.name, func(b *testing.B) {
 					b.ReportAllocs()
-					for b.Loop() {
-						if first {
-							b.StopTimer()
-							c := &head.(*Engine).store.rangeLabels
-							c.mu.Lock()
-							c.built = nil
-							c.mu.Unlock()
-							b.StartTimer()
-						}
+					lookup := func() {
 						q, err := head.Querier(tc.start, tc.end)
 						if err != nil {
 							b.Fatal(err)
@@ -266,6 +278,14 @@ func BenchmarkRangeLabelLookups(b *testing.B) {
 						if err = q.Close(); err != nil {
 							b.Fatal(err)
 						}
+					}
+					if backend == "mimirengine" {
+						// The first lookup starts the build of the window's sets.
+						lookup()
+						waitForRangeLabels(head)
+					}
+					for b.Loop() {
+						lookup()
 					}
 				})
 			}
@@ -299,6 +319,32 @@ func BenchmarkMergeSorted(b *testing.B) {
 					mergeSorted(lists, limit)
 				}
 			})
+		}
+	}
+}
+
+// A prune drops only the sets of the ranges it may have dropped data from: rebuilding every range of a large tenant
+// held its lookups for seconds.
+func TestRangeLabelsKeptAfterThePruneCutoff(t *testing.T) {
+	engine, now := pastWindowEngine(t, 300)
+	const hour = 3_600_000
+	start, end := now-13*hour, now-3*hour
+	unfilteredAndChecked(t, engine, start, end, "pod")
+	waitForRangeLabels(engine)
+	c := &engine.store.rangeLabels
+	before := maps.Clone(c.built)
+	require.Greater(t, len(before), 2)
+	starts := slices.Sorted(maps.Keys(before))
+	cutoff := starts[1]
+	c.pruned(cutoff)
+	unfiltered, checked := unfilteredAndChecked(t, engine, start, end, "pod")
+	require.Equal(t, checked, unfiltered)
+	waitForRangeLabels(engine)
+	for _, rangeStart := range starts {
+		if rangeStart < cutoff {
+			require.NotSame(t, before[rangeStart], c.built[rangeStart], "built again")
+		} else {
+			require.Same(t, before[rangeStart], c.built[rangeStart], "range %d of %v, cutoff %d", rangeStart, starts, cutoff)
 		}
 	}
 }

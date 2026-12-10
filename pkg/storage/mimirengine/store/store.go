@@ -262,6 +262,7 @@ func fromShards(tenantID string, shards []*shardState) *Store {
 		blockRangeMs: chunkRangeMs,
 	}
 	s.retained.Store(retainedEverything)
+	s.rangeLabels.prunedBefore.Store(math.MinInt64)
 	return s
 }
 
@@ -281,6 +282,8 @@ func coldDir(directory string, shard int) string {
 
 // Close unmaps the chunk files and cold blocks once the queriers that may still read them are closed.
 func (s *Store) Close() error {
+	// A label set build reads the shards' cold blocks, which the close releases.
+	s.rangeLabels.close()
 	var (
 		mu   sync.Mutex
 		errs []error

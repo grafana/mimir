@@ -17,23 +17,33 @@ import (
 type rangeLabels struct {
 	// By label name id, the distinct values, sorted.
 	values map[uint32][]string
-	// The prunes before the set was built: retention drops data by block, out-of-order chunks by reference, not by time,
-	// so a prune drops every set.
+	// The prunes before the set was built.
 	prunes uint64
 }
 
-// rangeLabelSets are the sets of the ranges lookups needed. A range's set is built the first time a lookup needs it,
-// once the head was truncated past it: no in-order sample goes there anymore, and series leaving the head take their
-// data to the cold blocks, which the set has too. Out-of-order samples, their compactions and the retention change it,
-// which drop it.
+// rangeLabelSets are the sets of the ranges lookups needed. A range's set is built once a lookup needed it, after the
+// head was truncated past it: no in-order sample goes there anymore, and series leaving the head take their data to the
+// cold blocks, which the set has too. Out-of-order samples, their compactions and the retention change it, which drop
+// it.
 type rangeLabelSets struct {
 	mu    sync.Mutex
 	built map[int64]*rangeLabels
+	// Whether a build runs, in the background: a lookup doesn't wait on one, which held every lookup of the tenant
+	// for the seconds a build of a large tenant's ranges took, but checks series instead.
+	building bool
+	// The out-of-order ranges lookups dropped sets for while a build ran, whose sets it built too early.
+	touchedWhileBuilding [][2]int64
+	// The builds running, which the store's close waits for, and whether it closed, after which none starts.
+	builds sync.WaitGroup
+	closed bool
 	// The ranges of the out-of-order samples appended since a lookup last looked, whose sets go: appends don't wait on
 	// a set being built.
 	touchedMu sync.Mutex
 	touched   [][2]int64
 	prunes    atomic.Uint64
+	// Before it, a prune may have dropped data: retention keeps whatever ends at or after the cutoffs, its series' too,
+	// so the sets of the ranges after it stay.
+	prunedBefore atomic.Int64
 }
 
 // touch records out-of-order samples over [minTime, maxTime].
@@ -43,8 +53,20 @@ func (c *rangeLabelSets) touch(minTime, maxTime int64) {
 	c.touchedMu.Unlock()
 }
 
-// closedLabels returns the sets of the ranges of the window's data range that the head was truncated past, building the
-// missing ones, and the window without them, which lookups still check series against, if anything is left.
+// pruned records a prune of the data before before.
+func (c *rangeLabelSets) pruned(before int64) {
+	for {
+		previous := c.prunedBefore.Load()
+		if before <= previous || c.prunedBefore.CompareAndSwap(previous, before) {
+			break
+		}
+	}
+	c.prunes.Add(1)
+}
+
+// closedLabels returns the sets of the ranges of the window's data range that the head was truncated past, and the
+// window without them, which lookups still check series against, if anything is left. Without all of them it returns
+// none, and builds the missing ones in the background.
 func (s *Store) closedLabels(view headView, w labelWindow) ([]*rangeLabels, labelWindow) {
 	rangeMs := view.rangeMs
 	closedEnd := min(rangeStart(view.truncatedTo, rangeMs), satAdd(w.dataEnd, 1))
@@ -52,7 +74,7 @@ func (s *Store) closedLabels(view headView, w labelWindow) ([]*rangeLabels, labe
 		return nil, w
 	}
 	c := &s.rangeLabels
-	prunes := c.prunes.Load()
+	prunes, prunedBefore := c.prunes.Load(), c.prunedBefore.Load()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.built == nil {
@@ -62,9 +84,12 @@ func (s *Store) closedLabels(view headView, w labelWindow) ([]*rangeLabels, labe
 	touched := c.touched
 	c.touched = nil
 	c.touchedMu.Unlock()
+	if c.building {
+		c.touchedWhileBuilding = append(c.touchedWhileBuilding, touched...)
+	}
 	for start, set := range c.built {
 		end := start + rangeMs - 1
-		stale := set.prunes != prunes
+		stale := set.prunes != prunes && start < prunedBefore
 		for _, t := range touched {
 			stale = stale || t[0] <= end && t[1] >= start
 		}
@@ -82,10 +107,12 @@ func (s *Store) closedLabels(view headView, w labelWindow) ([]*rangeLabels, labe
 		}
 	}
 	if len(missing) > 0 {
-		for i, set := range s.buildRangeLabels(missing, rangeMs, prunes, view.blocks, sets) {
-			c.built[missing[i]] = set
-			sets = append(sets, set)
+		if !c.building && !c.closed {
+			c.building = true
+			c.builds.Add(1)
+			go s.buildMissingRangeLabels(missing, rangeMs, prunes, view.blocks, sets)
 		}
+		return nil, w
 	}
 	w.dataStart = closedEnd
 	w.scanStart = w.dataStart
@@ -94,6 +121,41 @@ func (s *Store) closedLabels(view headView, w labelWindow) ([]*rangeLabels, labe
 	}
 	return sets, w
 }
+
+// buildMissingRangeLabels builds the sets of the ranges starting at missing and keeps those nothing changed meanwhile.
+func (s *Store) buildMissingRangeLabels(missing []int64, rangeMs int64, prunes uint64, blocks []emulatedBlock, shared []*rangeLabels) {
+	defer s.rangeLabels.builds.Done()
+	built := s.buildRangeLabels(missing, rangeMs, prunes, blocks, shared)
+	c := &s.rangeLabels
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prunedBefore := c.prunedBefore.Load()
+	for i, start := range missing {
+		end := start + rangeMs - 1
+		stale := c.prunes.Load() != prunes && start < prunedBefore
+		for _, t := range c.touchedWhileBuilding {
+			stale = stale || t[0] <= end && t[1] >= start
+		}
+		if !stale {
+			c.built[start] = built[i]
+		}
+	}
+	c.building, c.touchedWhileBuilding = false, nil
+	if rangeLabelsBuiltHook != nil {
+		rangeLabelsBuiltHook()
+	}
+}
+
+// close waits for the builds running and keeps new ones from starting.
+func (c *rangeLabelSets) close() {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	c.builds.Wait()
+}
+
+// rangeLabelsBuiltHook is called after each build, for tests.
+var rangeLabelsBuiltHook func()
 
 // rangeLabelsBuilder collects the labels of the series with data in a range, by label name id.
 type rangeLabelsBuilder struct {
