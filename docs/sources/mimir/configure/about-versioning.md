@@ -161,7 +161,9 @@ The following features are currently experimental:
     - `-ingester.early-compaction-non-owned-series-min-grace-period`
     - `-ingester.early-compaction-non-owned-series-max-grace-period`
   - Timely head compaction (`-blocks-storage.tsdb.timely-head-compaction-enabled`)
-  - Per-label-name metric threshold on the total size of distinct label values (`-ingester.label-value-bytes-metric-threshold`)
+  - Per-label-name metric threshold on the total size of distinct label values:
+    - `-ingester.label-value-bytes-metric-threshold`
+    - `ingester_limits.label_value_bytes_metric_threshold` (runtime configuration)
   - Logging the tenant and labels of series that have both float samples and native histograms in a write request (`-ingester.log-series-with-floats-and-histograms`)
   - Count owned series and use them to enforce series limits:
     - `-ingester.track-ingester-owned-series`

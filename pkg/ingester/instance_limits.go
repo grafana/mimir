@@ -40,6 +40,8 @@ type InstanceLimits struct {
 	MaxInflightPushRequestsBytes int64   `yaml:"max_inflight_push_requests_bytes" category:"advanced"`
 
 	EarlyHeadCompactionMinInMemorySeries int64 `yaml:"early_head_compaction_min_in_memory_series" category:"experimental" doc:"description=When greater than 0, overrides -blocks-storage.tsdb.early-head-compaction-min-in-memory-series. Set it in the runtime configuration to change the early compaction threshold without restarting the ingester. 0 = use the value of -blocks-storage.tsdb.early-head-compaction-min-in-memory-series.|default=0"`
+
+	LabelValueBytesMetricThreshold int `yaml:"label_value_bytes_metric_threshold" category:"experimental" doc:"description=Label value bytes metric threshold applied to tenants whose -ingester.label-value-bytes-metric-threshold is 0. Unlike the other instance limits, the value is global per tenant and ingesters divide it by the tenant's shard size, the same as the per-tenant limit. Set it in the runtime configuration to change the threshold without restarting the ingester. 0 = use the per-tenant limit only.|default=0"`
 }
 
 func (l *InstanceLimits) RegisterFlags(f *flag.FlagSet) {

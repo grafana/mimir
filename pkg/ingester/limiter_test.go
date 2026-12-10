@@ -885,6 +885,49 @@ func TestLimiter_IsWithinMaxMetricsWithMetadataPerUser_WithPartitionsRing(t *tes
 	}
 }
 
+func TestLimiter_labelValueBytesMetricThreshold_WithPartitionsRing(t *testing.T) {
+	tests := map[string]struct {
+		tenantThreshold   int
+		fallback          int
+		expectedThreshold int
+		expectedEnabled   bool
+	}{
+		"tenant threshold and fallback are disabled": {
+			expectedEnabled: false,
+		},
+		"tenant threshold is divided by the partitions": {
+			tenantThreshold:   900,
+			expectedThreshold: 300,
+			expectedEnabled:   true,
+		},
+		"fallback is divided by the partitions": {
+			fallback:          600,
+			expectedThreshold: 200,
+			expectedEnabled:   true,
+		},
+		"tenant threshold wins over the fallback": {
+			tenantThreshold:   900,
+			fallback:          600,
+			expectedThreshold: 300,
+			expectedEnabled:   true,
+		},
+	}
+
+	for testName, testData := range tests {
+		t.Run(testName, func(t *testing.T) {
+			pr := buildPartitionRingFromPartitionStates(t, ring.PartitionActive, ring.PartitionActive, ring.PartitionActive)
+
+			limits := validation.NewOverrides(validation.Limits{LabelValueBytesMetricThreshold: testData.tenantThreshold}, nil)
+			strategy := newPartitionRingLimiterStrategy(&partitionRingHolder{pr: pr}, limits.IngestionPartitionsTenantShardSize)
+			limiter := NewLimiter(limits, strategy)
+			threshold, enabled := limiter.labelValueBytesMetricThreshold("test", testData.fallback)
+
+			assert.Equal(t, testData.expectedEnabled, enabled)
+			assert.Equal(t, testData.expectedThreshold, threshold)
+		})
+	}
+}
+
 type ringCountMock struct {
 	instancesCount       int
 	instancesInZoneCount int

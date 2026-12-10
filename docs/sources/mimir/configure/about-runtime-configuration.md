@@ -75,6 +75,9 @@ ingester_limits:
   max_inflight_push_requests: 30000
 ```
 
+The runtime configuration also accepts the experimental `label_value_bytes_metric_threshold` field under `ingester_limits`, which has no CLI flag.
+Unlike the other ingester instance limits, its value is global per tenant. Ingesters use it for tenants whose `-ingester.label-value-bytes-metric-threshold` is 0.
+
 ## Distributor instance limits
 
 The runtime configuration file can be used to dynamically adjust Grafana Mimir distributor instance limits. While per-tenant limits are limits applied to each tenant, per-distributor-instance limits are limits applied to each distributor process.

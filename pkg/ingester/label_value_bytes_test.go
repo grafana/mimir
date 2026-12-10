@@ -110,6 +110,58 @@ func TestIngester_LabelValueBytesMetrics_ThresholdDisabled(t *testing.T) {
 	require.Equal(t, 0, testutil.CollectAndCount(registry, "cortex_ingester_label_value_bytes_over_threshold"))
 }
 
+// The instance limits come from the runtime config, so a change must apply on the next update.
+func TestIngester_LabelValueBytesMetrics_InstanceLimitFallback(t *testing.T) {
+	const userID = "test"
+
+	registry := prometheus.NewRegistry()
+	cfg := defaultIngesterTestConfig(t)
+	cfg.IngesterRing.ReplicationFactor = 1
+	instanceLimits := &InstanceLimits{}
+	cfg.InstanceLimitsFn = func() *InstanceLimits { return instanceLimits }
+	limits := defaultLimitsTestConfig()
+
+	i, r, err := prepareIngesterWithBlocksStorageAndLimits(t, cfg, limits, nil, "", registry)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+
+	ctx := user.InjectOrgID(t.Context(), userID)
+	pushSeriesWithLabelValues(t, i, ctx, "noisy", "big", labelValueOfLength("a", 600), labelValueOfLength("b", 600))
+
+	i.updateLimitMetrics()
+	require.Equal(t, 0, testutil.CollectAndCount(registry, "cortex_ingester_label_value_bytes_over_threshold"))
+
+	instanceLimits.LabelValueBytesMetricThreshold = 1000
+	i.updateLimitMetrics()
+	requireLabelValueBytesOverThreshold(t, registry, `cortex_ingester_label_value_bytes_over_threshold{label="big",user="test"} 1`)
+
+	instanceLimits.LabelValueBytesMetricThreshold = 0
+	i.updateLimitMetrics()
+	require.Equal(t, 0, testutil.CollectAndCount(registry, "cortex_ingester_label_value_bytes_over_threshold"))
+}
+
+// The per-tenant threshold, including the flag default, wins over the instance limit.
+func TestIngester_LabelValueBytesMetrics_TenantThresholdWinsOverInstanceLimit(t *testing.T) {
+	const userID = "test"
+
+	registry := prometheus.NewRegistry()
+	cfg := defaultIngesterTestConfig(t)
+	cfg.IngesterRing.ReplicationFactor = 1
+	cfg.InstanceLimitsFn = func() *InstanceLimits { return &InstanceLimits{LabelValueBytesMetricThreshold: 1000} }
+	limits := defaultLimitsTestConfig()
+	limits.LabelValueBytesMetricThreshold = 10_000
+
+	i, r, err := prepareIngesterWithBlocksStorageAndLimits(t, cfg, limits, nil, "", registry)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+
+	ctx := user.InjectOrgID(t.Context(), userID)
+	pushSeriesWithLabelValues(t, i, ctx, "noisy", "big", labelValueOfLength("a", 600), labelValueOfLength("b", 600))
+	i.updateLimitMetrics()
+
+	require.Equal(t, 0, testutil.CollectAndCount(registry, "cortex_ingester_label_value_bytes_over_threshold"))
+}
+
 // Metrics updates only visit open TSDBs, so a closed tenant's label names must be dropped on close.
 func TestIngester_LabelValueBytesMetrics_ClearedWhenTSDBIsClosed(t *testing.T) {
 	const userID = "test"

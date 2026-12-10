@@ -27,12 +27,14 @@ func TestInstanceLimitsUnmarshal(t *testing.T) {
 	input := `
 max_ingestion_rate: 125.678
 max_tenants: 50000
+label_value_bytes_metric_threshold: 1024
 `
 	dec := yaml.NewDecoder(strings.NewReader(input))
 	dec.KnownFields(true)
 	require.NoError(t, dec.Decode(&l))
 	require.Equal(t, float64(125.678), l.MaxIngestionRate)
 	require.Equal(t, int64(50000), l.MaxInMemoryTenants)
+	require.Equal(t, 1024, l.LabelValueBytesMetricThreshold)
 	require.Equal(t, int64(30), l.MaxInMemorySeries)       // default value
 	require.Equal(t, int64(40), l.MaxInflightPushRequests) // default value
 }
