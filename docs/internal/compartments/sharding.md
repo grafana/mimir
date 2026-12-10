@@ -29,8 +29,43 @@ Sharding is driven by the **read** side. The distributor shards across `N` topic
 number of **read** compartments. The number of write compartments can differ and is a deployment
 concern; it does not change how series are sharded.
 
-In this phase the number of read compartments is assumed **static**. Resizing the number of compartments
-(and resharding existing series) is out of scope.
+The number of read compartments can increase while the cell runs. See
+[Changing the number of read compartments](#changing-the-number-of-read-compartments).
+
+## Changing the number of read compartments
+
+The number of read compartments can only increase. Data that is already stored does not move: each read
+compartment keeps its data until the data reaches the end of its retention period.
+
+A list of **comp epochs** in the runtime configuration defines the number of read compartments over
+time. The first comp epoch has no start time. Each other comp epoch starts at a full hour. A comp epoch
+ends when the next comp epoch starts. There are two types of comp epochs:
+
+- A **static** comp epoch has a fixed number of read compartments.
+- A **migration** comp epoch moves the series from one number of read compartments to a larger number.
+
+The distributor selects the comp epoch of a sample by the sample timestamp, not by the current time. So
+the read compartment of each sample is deterministic. A series can have its older samples in one read
+compartment and its newer samples in a different read compartment.
+
+During a migration comp epoch, each metric name has two possible read compartments: the read compartment
+for the old number and the read compartment for the new number. When the two are the same, the metric
+name does not move. When they are different, a hash of the series labels selects the read compartment
+of each series:
+
+- The migrated percentage sets the share of the moving series that go to the read compartment for the
+  new number. The operator increases it in steps, so a metric name with many series moves step by step.
+- A series that moves at a lower percentage also moves at a higher percentage.
+- Metadata has no series labels. It stays in the read compartment for the old number until the migrated
+  percentage is 100.
+
+A query reads the read compartments of each comp epoch that its time range overlaps, and the time range
+includes the lookback of the query. For a migration comp epoch, the query reads both possible read
+compartments of each metric name. A read compartment that no comp epoch of the time range uses is not
+queried.
+
+Every distributor and querier must load the same comp epochs. Each component exports a hash of the comp
+epochs that it loaded, so that a difference is visible.
 
 ## Why the metric name is the segmentation label
 
