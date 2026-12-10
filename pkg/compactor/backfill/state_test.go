@@ -15,57 +15,80 @@ import (
 
 func TestCurrentPhase(t *testing.T) {
 	cases := map[string]struct {
-		markers     []string
-		expectPhase Phase
-		expectFound bool
-		expectFinal bool
+		olderMarkers []string
+		markers      []string
+		expectPhase  Phase
+		expectActive bool
+		expectErr    error
 	}{
-		"none":                         {},
-		"uploading":                    {markers: []string{"upload"}, expectPhase: PhaseUpload, expectFound: true},
-		"copying":                      {markers: []string{"upload", "validate", "compact", "copy"}, expectPhase: PhaseCopy, expectFound: true},
-		"canceled while copying":       {markers: []string{"upload", "validate", "compact", "copy", "canceled"}, expectPhase: PhaseCanceled, expectFound: true, expectFinal: true},
-		"failed and canceled":          {markers: []string{"upload", "validate", "canceled", "failed"}, expectPhase: PhaseFailed, expectFound: true, expectFinal: true},
-		"succeeded, failed, canceled":  {markers: []string{"upload", "canceled", "failed", "succeeded"}, expectPhase: PhaseSucceeded, expectFound: true, expectFinal: true},
-		"unknown marker is ignored":    {markers: []string{"upload", "other"}, expectPhase: PhaseUpload, expectFound: true},
-		"later markers without upload": {markers: []string{"validate", "canceled"}},
+		"none":                            {expectErr: ErrBackfillNotFound},
+		"uploading":                       {markers: []string{"upload"}, expectPhase: PhaseUpload, expectActive: true},
+		"copying":                         {markers: []string{"upload", "validate", "compact", "copy"}, expectPhase: PhaseCopy, expectActive: true},
+		"canceled while copying":          {markers: []string{"upload", "validate", "compact", "copy", "canceled"}, expectPhase: PhaseCanceled},
+		"failed and canceled":             {markers: []string{"upload", "validate", "canceled", "failed"}, expectPhase: PhaseFailed},
+		"succeeded, failed, canceled":     {markers: []string{"upload", "canceled", "failed", "succeeded"}, expectPhase: PhaseSucceeded},
+		"unknown marker is ignored":       {markers: []string{"upload", "other"}, expectPhase: PhaseUpload, expectActive: true},
+		"later markers without upload":    {markers: []string{"validate", "canceled"}, expectErr: ErrBackfillNotFound},
+		"superseded by an older backfill": {olderMarkers: []string{"upload"}, markers: []string{"upload"}, expectPhase: PhaseUpload},
+		"older backfill has ended":        {olderMarkers: []string{"upload", "canceled"}, markers: []string{"upload"}, expectPhase: PhaseUpload, expectActive: true},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			bkt := objstore.NewInMemBucket()
+			olderID := uuid.Must(uuid.NewV7())
 			id := uuid.Must(uuid.NewV7())
-			for _, marker := range tc.markers {
-				require.NoError(t, bkt.Upload(t.Context(), path.Join(id.String(), phasesPathPrefix, marker), strings.NewReader("{}")))
+			for backfillID, markers := range map[uuid.UUID][]string{olderID: tc.olderMarkers, id: tc.markers} {
+				for _, marker := range markers {
+					require.NoError(t, bkt.Upload(t.Context(), path.Join(phasesPathPrefix, backfillID.String()+phaseMarkerSeparator+marker), strings.NewReader("{}")))
+				}
 			}
 
-			phase, found, err := CurrentPhase(t.Context(), bkt, id)
-			require.NoError(t, err)
-			assert.Equal(t, tc.expectFound, found)
-			if found {
-				assert.Equal(t, tc.expectPhase, phase)
-				assert.Equal(t, tc.expectFinal, phase.IsFinal())
-			}
+			phase, active, err := CurrentPhase(t.Context(), bkt, id)
+			require.ErrorIs(t, err, tc.expectErr)
+			assert.Equal(t, tc.expectPhase, phase)
+			assert.Equal(t, tc.expectActive, active)
 		})
 	}
 }
 
-func TestListBackfills(t *testing.T) {
+func TestActiveBackfill(t *testing.T) {
 	bkt := objstore.NewInMemBucket()
+	ended := uuid.Must(uuid.NewV7())
 	older := uuid.Must(uuid.NewV7())
 	newer := uuid.Must(uuid.NewV7())
-	for _, dir := range []string{
-		newer.String(),
-		older.String(),
-		uuid.NewString(),
-		strings.ReplaceAll(older.String(), "-", ""),
-		"{" + newer.String() + "}",
-		"not-a-uuid",
+	withoutUpload := uuid.Must(uuid.NewV7())
+	for _, name := range []string{
+		path.Join(phasesPathPrefix, ended.String()+".upload"),
+		path.Join(phasesPathPrefix, ended.String()+".canceled"),
+		path.Join(phasesPathPrefix, newer.String()+".upload"),
+		path.Join(phasesPathPrefix, newer.String()+".validate"),
+		path.Join(phasesPathPrefix, older.String()+".upload"),
+		path.Join(phasesPathPrefix, withoutUpload.String()+".validate"),
+		path.Join(phasesPathPrefix, uuid.NewString()+".upload"),
+		path.Join(phasesPathPrefix, strings.ReplaceAll(ended.String(), "-", "")+".upload"),
+		path.Join(phasesPathPrefix, "{"+ended.String()+"}.upload"),
+		path.Join(phasesPathPrefix, "not-a-uuid.upload"),
+		path.Join(phasesPathPrefix, ended.String()+".other"),
+		path.Join(phasesPathPrefix, ended.String()+".upload", "nested"),
+		path.Join(dataPathPrefix, ended.String(), "block", "meta.json"),
 	} {
-		require.NoError(t, bkt.Upload(t.Context(), path.Join(dir, phasesPathPrefix, PhaseUpload.String()), strings.NewReader("")))
+		require.NoError(t, bkt.Upload(t.Context(), name, strings.NewReader("{}")))
 	}
-	require.NoError(t, bkt.Upload(t.Context(), older.String()+"-file", strings.NewReader("")))
 
-	ids, err := ListBackfills(t.Context(), bkt)
+	id, found, err := ActiveBackfill(t.Context(), bkt)
 	require.NoError(t, err)
-	assert.Equal(t, []uuid.UUID{older, newer}, ids)
+	require.True(t, found)
+	assert.Equal(t, older, id)
+
+	require.NoError(t, bkt.Upload(t.Context(), path.Join(phasesPathPrefix, older.String()+".failed"), strings.NewReader("{}")))
+	id, found, err = ActiveBackfill(t.Context(), bkt)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, newer, id)
+
+	require.NoError(t, bkt.Upload(t.Context(), path.Join(phasesPathPrefix, newer.String()+".succeeded"), strings.NewReader("{}")))
+	_, found, err = ActiveBackfill(t.Context(), bkt)
+	require.NoError(t, err)
+	assert.False(t, found)
 }

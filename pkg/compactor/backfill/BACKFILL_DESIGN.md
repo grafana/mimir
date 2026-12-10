@@ -9,22 +9,24 @@
 
 ```
 __mimir_cluster/backfill/<tenant>/
-└── <backfillID>/                         UUIDv7
-    ├── phases/
-    │   ├── upload      {}                Start, before any data
-    │   ├── validate    {at}              Finish. at is the finish time.
-    │   ├── compact     {}                planner
-    │   ├── copy        {}                planner, after the scheduler accepts the plan
-    │   ├── canceled    {reason, at}      Cancel, or planner
-    │   ├── failed      {reason, at}      validate worker or planner
-    │   └── succeeded   {at}              planner
-    └── data/
+├── phases/
+│   ├── <backfillID>.upload      {}            Start, before any data. backfillID is a UUIDv7.
+│   ├── <backfillID>.validate    {at}          Finish. at is the finish time.
+│   ├── <backfillID>.compact     {}            planner
+│   ├── <backfillID>.copy        {}            planner, after the scheduler accepts the plan
+│   ├── <backfillID>.canceled    {reason, at}  Cancel, or planner
+│   ├── <backfillID>.failed      {reason, at}  validate worker or planner
+│   └── <backfillID>.succeeded   {at}          planner
+└── data/
+    └── <backfillID>/
         ├── <block>/
         └── markers/
             ├── <block>-validated
             ├── <block>-copied
             └── <block>-deletion-mark.json
 ```
+
+One listing of `phases/` gives the phase of all the tenant's backfills.
 
 ## Rules
 
@@ -39,9 +41,9 @@ __mimir_cluster/backfill/<tenant>/
   - The phase is the current marker, by precedence. A backfill has ended if `canceled`, `failed` or `succeeded` exists.
   - Status reports `succeeded` > `failed` > `canceled`.
 - **Uploads freeze at Finish.**
-  - The API accepts a block request only while the backfill has `upload` and nothing after it.
+  - The API accepts a block request only while the backfill has `upload` and nothing after it, and it is the oldest active backfill.
   - During the request, the API checks the markers again every `H` (a constant). Each check has a timeout of `H`.
-  - The API cancels the request if `validate` or an end marker appears, or if the check fails.
+  - The API cancels the request if `validate` or an end marker appears, if an older active backfill appears, or if the check fails.
   - Validation starts after `validate.at + G`. `G` is the wait before validation. `G ≥ 2H + clock skew margin`, because a check can take up to `H`.
   - A block request that comes after Finish or Cancel gets 410 "no longer accepting blocks", also when Finish or Cancel stops it in flight. A retry cannot succeed. The client decides whether to cancel or continue without that block.
   - A 410 or an error on a canceled request does not prove that the block was rejected. A PUT can still commit, so the block may be validated and copied.
@@ -66,22 +68,22 @@ __mimir_cluster/backfill/<tenant>/
 - **GC: delete a backfill after X days without activity.** X is the retention of a backfill.
   - An ended backfill becomes inactive at its end marker.
   - A backfill that is still uploading becomes inactive at its last block request.
-  - GC lists the backfills first, then reads their markers.
-  - GC deletes `data/` first, then the phase markers including `upload`, with the end marker last. Deleting the end marker before `upload` would make the backfill active again.
-  - A directory with no `upload` and no end marker contains only late writes. It is deleted at once.
+  - GC lists `data/` first, then `phases/`. Start writes `upload` before any data, so a backfill that starts between the two listings is not seen as a directory without markers.
+  - GC deletes `data/<backfillID>/` first, then the phase markers including `upload`, with the end marker last. Deleting the end marker before `upload` would make the backfill active again.
+  - A `data/<backfillID>/` with no `upload` and no end marker contains only late writes. It is deleted at once.
 
 ## Status codes
 
-| Code | When                                                                                                                |
-| ---- | ------------------------------------------------------------------------------------------------------------------- |
-| 400  | Invalid backfill ID or tenant.                                                                                      |
-| 404  | Unknown backfill (no `upload` marker). No active backfill for `GET /backfill`.                                      |
-| 409  | Start while a backfill is active. The body has its ID.                                                              |
-| 409  | Finish after the backfill ended. Cancel after it failed or succeeded. Cancel returns 200 if it is already canceled. |
-| 409  | A block request for a block that already exists.                                                                    |
-| 410  | A block request after Finish or Cancel, or one that Finish or Cancel stops in flight.                               |
-| 422  | A block request for an invalid block: older than retention, longer than 24h, or across a 24h boundary.              |
-| 500  | A block request that is canceled because a check failed or timed out. A retry can succeed.                          |
+| Code | When                                                                                                                                               |
+| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400  | Invalid backfill ID or tenant.                                                                                                                     |
+| 404  | Unknown backfill (no `upload` marker). No active backfill for `GET /backfill`.                                                                     |
+| 409  | Start while a backfill is active. The body has its ID.                                                                                             |
+| 409  | Finish after the backfill ended. Cancel after it failed or succeeded. Cancel returns 200 if it is already canceled.                                |
+| 409  | A block request for a block that already exists.                                                                                                   |
+| 410  | A block request after Finish or Cancel, or for a backfill that is not the oldest active one. Also one that is stopped in flight for these reasons. |
+| 422  | A block request for an invalid block: older than retention, longer than 24h, or across a 24h boundary.                                             |
+| 500  | A block request that is canceled because a check failed or timed out. A retry can succeed.                                                         |
 
 ## What the X days protect against
 
@@ -95,12 +97,12 @@ __mimir_cluster/backfill/<tenant>/
 
 | Case                                                  | Outcome                                                                                                                                                    |
 | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Two Starts at the same time                           | The planner cancels all but the oldest.                                                                                                                    |
+| Two Starts at the same time                           | Block requests for all but the oldest get 410. The planner cancels them.                                                                                   |
 | Start response lost                                   | The retry gets 409 with the ID, and the client resumes.                                                                                                    |
 | Upload in flight during Finish                        | Its next check, within `H`, sees `validate` and cancels it, before validation starts at `G`. Refer to Open questions for a block left without `meta.json`. |
 | Two planners (expired lease)                          | Create-only markers give the same phases. The scheduler rejects the stale plan, so `copy` is not written.                                                  |
 | Cancel races with `compact → copy` or the last copy   | Both markers can exist. Copied blocks stay, and Status shows the outcome by precedence.                                                                    |
-| Late writes after ending                              | Covered by the X days. After GC, a directory without markers is deleted.                                                                                   |
+| Late writes after ending                              | Covered by the X days. After GC, a data directory without markers is deleted.                                                                              |
 | Crash at any step                                     | Every step is planned again from the markers.                                                                                                              |
 | Partitioned compaction worker writes duplicate output | Accepted risk. The tenant's compactor merges the overlap.                                                                                                  |
 
@@ -119,7 +121,7 @@ __mimir_cluster/backfill/<tenant>/
   - Finish takes `validate.at` before it writes the marker. A slow write uses part of the margin.
 - A block without `meta.json` at validation: fail the backfill, or skip the block with a warning? A skipped block needs a marker, or the validate phase never completes.
 - A job that keeps failing with a retryable error. The scheduler drops the job after its maximum leases, and the planner plans it again forever. Alert, fail the backfill, or both?
-- How to track the time of the last block request without listing all of `data/`.
+- How to track the time of the last block request without listing all of `data/<backfillID>/`.
 - Can a rollout briefly run two scheduler replicas? For example, a rolling update that starts the new pod before the old one stops. If so, `compact → copy` is not safe during that time.
 - Copy under a new ULID derived from (backfillID, blockID), and rewrite only `meta.json`.
   - This avoids races on the same ULID in tenant storage with the v1 block-upload API.

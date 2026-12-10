@@ -6,9 +6,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"path"
-	"slices"
 	"strings"
 	"time"
 
@@ -62,8 +63,9 @@ func parsePhase(name string) (Phase, bool) {
 }
 
 const (
-	phasesPathPrefix = "phases"
-	dataPathPrefix   = "data"
+	phasesPathPrefix     = "phases"
+	dataPathPrefix       = "data"
+	phaseMarkerSeparator = "."
 )
 
 type PhaseMarker struct {
@@ -72,65 +74,78 @@ type PhaseMarker struct {
 }
 
 func PhaseMarkerPath(backfillID uuid.UUID, phase Phase) string {
-	return path.Join(backfillID.String(), phasesPathPrefix, phase.String())
+	return path.Join(phasesPathPrefix, backfillID.String()+phaseMarkerSeparator+phase.String())
 }
 
 func DataPrefix(backfillID uuid.UUID) string {
-	return path.Join(backfillID.String(), dataPathPrefix)
+	return path.Join(dataPathPrefix, backfillID.String())
 }
 
-func ListBackfills(ctx context.Context, bkt objstore.BucketReader) ([]uuid.UUID, error) {
-	var ids []uuid.UUID
-	err := bkt.Iter(ctx, "", func(name string) error {
-		dir, ok := strings.CutSuffix(name, objstore.DirDelim)
-		if !ok {
-			return nil
-		}
-		if id, err := parseBackfillID(dir); err == nil {
-			ids = append(ids, id)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to list backfills: %w", err)
-	}
-	slices.SortFunc(ids, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
-	return ids, nil
-}
+var ErrBackfillNotFound = errors.New("backfill not found")
 
-func CurrentPhase(ctx context.Context, bkt objstore.BucketReader, backfillID uuid.UUID) (phase Phase, found bool, err error) {
-	prefix := path.Join(backfillID.String(), phasesPathPrefix) + objstore.DirDelim
-	err = bkt.Iter(ctx, prefix, func(name string) error {
-		p, ok := parsePhase(strings.TrimPrefix(name, prefix))
-		if !ok {
-			return nil
-		}
-		// Markers accumulate, so the upload marker is always there unless a cleanup has started.
-		found = found || p == PhaseUpload
-		phase = max(phase, p)
-		return nil
-	})
+// CurrentPhase returns the phase of the backfill. It is active if it is the oldest backfill that has not ended.
+func CurrentPhase(ctx context.Context, bkt objstore.BucketReader, backfillID uuid.UUID) (phase Phase, active bool, err error) {
+	phases, err := listPhases(ctx, bkt)
 	if err != nil {
-		return 0, false, fmt.Errorf("failed to list phase markers: %w", err)
+		return 0, false, err
 	}
-	return phase, found, nil
+	phase, found := phases[backfillID]
+	if !found {
+		return 0, false, ErrBackfillNotFound
+	}
+	activeID, found := activeBackfill(phases)
+	return phase, found && activeID == backfillID, nil
 }
 
 func ActiveBackfill(ctx context.Context, bkt objstore.BucketReader) (uuid.UUID, bool, error) {
-	ids, err := ListBackfills(ctx, bkt)
+	phases, err := listPhases(ctx, bkt)
 	if err != nil {
 		return uuid.UUID{}, false, err
 	}
-	for _, id := range ids {
-		phase, found, err := CurrentPhase(ctx, bkt, id)
-		if err != nil {
-			return uuid.UUID{}, false, err
-		}
-		if found && !phase.IsFinal() {
-			return id, true, nil
+	id, found := activeBackfill(phases)
+	return id, found, nil
+}
+
+func activeBackfill(phases map[uuid.UUID]Phase) (uuid.UUID, bool) {
+	var active uuid.UUID
+	found := false
+	for id, phase := range phases {
+		if !phase.IsFinal() && (!found || bytes.Compare(id[:], active[:]) < 0) {
+			active, found = id, true
 		}
 	}
-	return uuid.UUID{}, false, nil
+	return active, found
+}
+
+// listPhases returns the current phase of each backfill that has an upload marker.
+// Unless races occur, at most one backfill is in a non-final state.
+func listPhases(ctx context.Context, bkt objstore.BucketReader) (map[uuid.UUID]Phase, error) {
+	phases := map[uuid.UUID]Phase{}
+	hasUploadMarker := map[uuid.UUID]bool{}
+	prefix := phasesPathPrefix + objstore.DirDelim
+	err := bkt.Iter(ctx, prefix, func(name string) error {
+		idName, phaseName, ok := strings.Cut(strings.TrimPrefix(name, prefix), phaseMarkerSeparator)
+		if !ok {
+			return nil
+		}
+		phase, ok := parsePhase(phaseName)
+		if !ok {
+			return nil
+		}
+		id, err := parseBackfillID(idName)
+		if err != nil {
+			return nil
+		}
+		phases[id] = max(phases[id], phase)
+		hasUploadMarker[id] = hasUploadMarker[id] || phase == PhaseUpload
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to list phase markers: %w", err)
+	}
+	// Markers accumulate, so the upload marker is always there unless a cleanup has started.
+	maps.DeleteFunc(phases, func(id uuid.UUID, _ Phase) bool { return !hasUploadMarker[id] })
+	return phases, nil
 }
 
 func ReadPhaseMarker(ctx context.Context, bkt objstore.BucketReader, backfillID uuid.UUID, phase Phase) (PhaseMarker, bool, error) {

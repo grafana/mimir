@@ -159,6 +159,17 @@ func TestAPI_Status(t *testing.T) {
 			assert.JSONEq(t, tc.expect, string(body))
 		})
 	}
+
+	t.Run("marker deleted before it is read", func(t *testing.T) {
+		bkt := &testBucket{InMemBucket: objstore.NewInMemBucket()}
+		a := NewAPI(validation.MockDefaultOverrides(), bkt, log.NewNopLogger(), nil)
+		jobID := uuid.Must(uuid.NewV7())
+		createPhaseMarkers(t, testTenantBucket(t, a), jobID, map[Phase]PhaseMarker{PhaseUpload: {}})
+		bkt.deleteOnGet.Store(true)
+
+		resp := do(t, a.Status, jobID.String(), "", nil)
+		require.Equal(t, http.StatusNotFound, resp.StatusCode)
+	})
 }
 
 func TestAPI_BlockUpload(t *testing.T) {
@@ -187,7 +198,7 @@ func TestAPI_BlockUpload(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, do(t, a.FinishBlockUpload, jobID, "", nil).StatusCode)
 
-	blockPath := path.Join(BucketPrefix, testTenantID, jobID, dataPathPrefix, testBlockID)
+	blockPath := path.Join(BucketPrefix, testTenantID, dataPathPrefix, jobID, testBlockID)
 	assert.Equal(t, []string{
 		path.Join(blockPath, "chunks/000001"),
 		path.Join(blockPath, "index"),
@@ -218,6 +229,7 @@ func TestAPI_BlockUpload_RequiresUploadingBackfill(t *testing.T) {
 
 	cases := map[string]struct {
 		jobID        string
+		olderMarkers map[Phase]PhaseMarker
 		markers      map[Phase]PhaseMarker
 		expectStatus int
 	}{
@@ -236,12 +248,19 @@ func TestAPI_BlockUpload_RequiresUploadingBackfill(t *testing.T) {
 			markers:      map[Phase]PhaseMarker{PhaseUpload: {}, PhaseValidate: {}},
 			expectStatus: http.StatusGone,
 		},
+		"superseded by an older backfill": {
+			olderMarkers: map[Phase]PhaseMarker{PhaseUpload: {}},
+			markers:      map[Phase]PhaseMarker{PhaseUpload: {}},
+			expectStatus: http.StatusGone,
+		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			a, bkt := newTestAPI()
+			olderJobID := uuid.Must(uuid.NewV7())
 			jobID := uuid.Must(uuid.NewV7())
+			createPhaseMarkers(t, testTenantBucket(t, a), olderJobID, tc.olderMarkers)
 			createPhaseMarkers(t, testTenantBucket(t, a), jobID, tc.markers)
 			if tc.jobID == "" {
 				tc.jobID = jobID.String()
@@ -258,29 +277,35 @@ func TestAPI_BlockUpload_RequiresUploadingBackfill(t *testing.T) {
 
 func TestAPI_watchBlockRequest(t *testing.T) {
 	cases := map[string]struct {
-		change      func(t *testing.T, a *API, bkt *testBucket, jobID uuid.UUID)
+		change      func(t *testing.T, a *API, bkt *testBucket, jobID, olderJobID uuid.UUID)
 		expectCause string
 	}{
 		"finished": {
-			change: func(t *testing.T, a *API, _ *testBucket, jobID uuid.UUID) {
+			change: func(t *testing.T, a *API, _ *testBucket, jobID, _ uuid.UUID) {
 				require.Equal(t, http.StatusOK, do(t, a.Finish, jobID.String(), "", nil).StatusCode)
 			},
 			expectCause: errNoLongerAcceptingBlocks.Error(),
 		},
+		"superseded by an older backfill": {
+			change: func(t *testing.T, a *API, _ *testBucket, _, olderJobID uuid.UUID) {
+				createPhaseMarkers(t, testTenantBucket(t, a), olderJobID, map[Phase]PhaseMarker{PhaseUpload: {}})
+			},
+			expectCause: errNoLongerAcceptingBlocks.Error(),
+		},
 		"check fails": {
-			change: func(_ *testing.T, _ *API, bkt *testBucket, _ uuid.UUID) {
+			change: func(_ *testing.T, _ *API, bkt *testBucket, _, _ uuid.UUID) {
 				bkt.failIter.Store(true)
 			},
 			expectCause: "failed to list phase markers: iter failed",
 		},
 		"check hangs": {
-			change: func(_ *testing.T, _ *API, bkt *testBucket, _ uuid.UUID) {
+			change: func(_ *testing.T, _ *API, bkt *testBucket, _, _ uuid.UUID) {
 				bkt.hangIter.Store(true)
 			},
 			expectCause: "failed to list phase markers: " + context.DeadlineExceeded.Error(),
 		},
 		"still uploading": {
-			change: func(*testing.T, *API, *testBucket, uuid.UUID) {},
+			change: func(*testing.T, *API, *testBucket, uuid.UUID, uuid.UUID) {},
 		},
 	}
 
@@ -289,6 +314,7 @@ func TestAPI_watchBlockRequest(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				bkt := &testBucket{InMemBucket: objstore.NewInMemBucket()}
 				a := NewAPI(validation.MockDefaultOverrides(), bkt, log.NewNopLogger(), nil)
+				olderJobID := uuid.Must(uuid.NewV7())
 				jobID := uuid.MustParse(startJob(t, a))
 				b := backfillState{bkt: testTenantBucket(t, a), id: jobID, logger: log.NewNopLogger()}
 
@@ -302,7 +328,7 @@ func TestAPI_watchBlockRequest(t *testing.T) {
 				synctest.Wait()
 				require.NoError(t, context.Cause(ctx))
 
-				tc.change(t, a, bkt, jobID)
+				tc.change(t, a, bkt, jobID, olderJobID)
 				time.Sleep(2 * BlockRequestCheckInterval)
 				synctest.Wait()
 
@@ -377,6 +403,8 @@ func TestBlockResponseWriter(t *testing.T) {
 	stored := httptest.NewRecorder()
 	(&blockResponseWriter{ResponseWriter: stored, ctx: ctx}).WriteHeader(http.StatusOK)
 	assert.Equal(t, http.StatusOK, stored.Code)
+
+	assert.Same(t, stored, (&blockResponseWriter{ResponseWriter: stored}).Unwrap())
 }
 
 type readerFunc func([]byte) (int, error)
@@ -387,8 +415,18 @@ func (f readerFunc) Read(p []byte) (int, error) {
 
 type testBucket struct {
 	*objstore.InMemBucket
-	failIter atomic.Bool
-	hangIter atomic.Bool
+	failIter    atomic.Bool
+	hangIter    atomic.Bool
+	deleteOnGet atomic.Bool
+}
+
+func (b *testBucket) Get(ctx context.Context, name string) (io.ReadCloser, error) {
+	if b.deleteOnGet.Load() {
+		if err := b.Delete(ctx, name); err != nil {
+			return nil, err
+		}
+	}
+	return b.InMemBucket.Get(ctx, name)
 }
 
 func (b *testBucket) Iter(ctx context.Context, dir string, f func(string) error, opts ...objstore.IterOption) error {
