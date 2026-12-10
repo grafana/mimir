@@ -66,14 +66,17 @@ func (l *Limiter) IsWithinMaxMetricsWithMetadataPerUser(userID string, metrics i
 	return metrics < actualLimit
 }
 
-// IsOverLabelValueBytesMetricThreshold returns true if the bytes of distinct label values in input
-// have reached the local label value bytes metric threshold; otherwise returns false.
-func (l *Limiter) IsOverLabelValueBytesMetricThreshold(userID string, bytes uint64) bool {
-	return bytes >= uint64(l.labelValueBytesMetricThreshold(userID))
-}
-
-func (l *Limiter) labelValueBytesMetricThreshold(userID string) int {
-	return l.convertGlobalToLocalLimitOrUnlimited(userID, l.limits.LabelValueBytesMetricThreshold, 0)
+// labelValueBytesMetricThreshold returns the local label value bytes metric threshold, and false
+// if reporting is disabled for the tenant. A per-tenant override above 0 wins over the cell-wide value.
+func (l *Limiter) labelValueBytesMetricThreshold(userID string, fallback int) (int, bool) {
+	globalThreshold := l.limits.LabelValueBytesMetricThreshold(userID)
+	if globalThreshold <= 0 {
+		globalThreshold = fallback
+	}
+	if globalThreshold <= 0 {
+		return 0, false
+	}
+	return l.convertGlobalToLocalLimitOrUnlimited(userID, func(string) int { return globalThreshold }, 0), true
 }
 
 func (l *Limiter) maxSeriesPerMetric(userID string) int {
