@@ -5,6 +5,7 @@ package store
 import (
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/grafana/mimir/pkg/storage/mimirengine/labels"
@@ -28,6 +29,8 @@ type headLabels struct {
 	// The values of each label in the shard, with those of series removed since, which only select none: apart from
 	// values, which a removal clears, so that idle eviction doesn't have every lookup visit the shard's series again.
 	dictionaries map[uint32]*labelValueSet
+	// The name groups' ids by name: groups are never removed, so it only takes the new ones in.
+	groupsByName []uint32
 }
 
 type labelValueSet struct {
@@ -151,6 +154,58 @@ func (b *seriesByName) headLabelValues(id uint32, epoch uint64) (map[string]stru
 		return nil, false
 	}
 	return b.headLabelValuesWithEvicted(id, epoch)
+}
+
+// headLabelValuesSorted is headLabelValues in order, which callers must not change: lookups merge the shards' lists
+// rather than sorting their union, which took most of a lookup's time.
+func (b *seriesByName) headLabelValuesSorted(id uint32, epoch uint64) ([]string, bool) {
+	if int(id) < len(b.evictedLabels) && b.evictedLabels[id] > 0 {
+		return nil, false
+	}
+	h := &b.headLabels
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.refresh(b, epoch)
+	vs := h.valueSet(b, id)
+	if vs == nil {
+		return nil, false
+	}
+	// The set only grows until a refresh starts it over.
+	if len(vs.sorted) != len(vs.set) {
+		vs.sorted = slices.Sorted(maps.Keys(vs.set))
+	}
+	return vs.sorted, true
+}
+
+// headMetricNames is the metric names of the shard's series window sees, in order, when it sees every head series:
+// from the name groups by name, rather than sorting them for each lookup.
+func (b *seriesByName) headMetricNames(window *labelWindow, limit int) []string {
+	h := &b.headLabels
+	h.mu.Lock()
+	if len(h.groupsByName) != len(b.groupNames) {
+		for id := len(h.groupsByName); id < len(b.groupNames); id++ {
+			h.groupsByName = append(h.groupsByName, uint32(id))
+		}
+		slices.SortFunc(h.groupsByName, func(a, c uint32) int { return strings.Compare(b.groupNames[a], b.groupNames[c]) })
+	}
+	byName := h.groupsByName
+	h.mu.Unlock()
+	names := make([]string, 0, len(byName))
+	for _, groupID := range byName {
+		if limit > 0 && len(names) >= limit {
+			break
+		}
+		entries := b.groups[groupID].entries
+		if len(entries) == 0 {
+			continue
+		}
+		// A group of only series that left the head has its name if the window sees one of them.
+		if b.headEvicted > 0 && int(groupID) < len(b.groupEvicted) && len(entries) <= int(b.groupEvicted[groupID]) && !window.includesAny(entries) {
+			continue
+		}
+		names = append(names, b.groupNames[groupID])
+	}
+	return names
 }
 
 // headLabelValuesWithEvicted is headLabelValues with the values of the series that left the head, for callers that

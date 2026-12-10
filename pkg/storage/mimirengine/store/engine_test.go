@@ -578,6 +578,8 @@ func compareHeads(t *testing.T, heads [2]headUnderTest, callbacks [2]*recordingC
 				require.NoError(t, set.Err())
 				require.NoError(t, q.Close())
 			}
+			// The engine's lookups see the series with data in the range widened to block ranges.
+			names[0], values[0] = roundWindowLabels(t, heads[0].(prometheusHead), r[0], r[1], heads[1].(*Engine).store.blockRangeMs, "job", matchers...)
 			if !slices.Equal(nonNil(names[0]), nonNil(names[1])) || !slices.Equal(nonNil(values[0]), nonNil(values[1])) {
 				var blocks []string
 				for _, b := range heads[0].(prometheusHead).db.Blocks() {
@@ -1948,4 +1950,46 @@ func TestStreamedQueryScratchLifetime(t *testing.T) {
 	require.NoError(t, first.Close())
 	require.Equal(t, before, got[0].AppendLabels(nil))
 	require.NotEmpty(t, got[0].Chunks)
+}
+
+// roundWindowLabels is what the engine's label lookups over [start, end] answer, from the TSDB's data: the series of
+// the TSDB's head index when the range overlaps the head, and those of its blocks with data in the range widened to
+// block range boundaries. Returns the label names and the values of label.
+func roundWindowLabels(t testing.TB, prom prometheusHead, start, end, rangeMs int64, label string, matchers ...*promlabels.Matcher) (names, values []string) {
+	ctx := t.Context()
+	seen := map[string]promlabels.Labels{}
+	ix, err := prom.Index()
+	require.NoError(t, err)
+	defer ix.Close()
+	var builder promlabels.ScratchBuilder
+	headMin, headMax := prom.MinTime(), prom.MaxTime()
+	if headMin != math.MaxInt64 && end >= headMin && start <= headMax {
+		p, err := tsdb.PostingsForMatchers(ctx, ix, matchers...)
+		require.NoError(t, err)
+		for p.Next() {
+			require.NoError(t, ix.Series(p.At(), &builder, nil))
+			seen[builder.Labels().String()] = builder.Labels()
+		}
+	}
+	dataStart, dataEnd := rangeStart(start, rangeMs), satSub(rangeEnd(end, rangeMs), 1)
+	for _, b := range prom.db.Blocks() {
+		q, err := tsdb.NewBlockChunkQuerier(b, dataStart, dataEnd)
+		require.NoError(t, err)
+		set := q.Select(ctx, false, nil, matchers...)
+		for set.Next() {
+			seen[set.At().Labels().String()] = set.At().Labels()
+		}
+		require.NoError(t, set.Err())
+		require.NoError(t, q.Close())
+	}
+	nameSet, valueSet := map[string]struct{}{}, map[string]struct{}{}
+	for _, lset := range seen {
+		lset.Range(func(l promlabels.Label) {
+			nameSet[l.Name] = struct{}{}
+			if l.Name == label {
+				valueSet[l.Value] = struct{}{}
+			}
+		})
+	}
+	return sortedKeys(nameSet), sortedKeys(valueSet)
 }

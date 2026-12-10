@@ -29,7 +29,8 @@ func evictedLookupsEngine(tb testing.TB, live, evicted int) (*Engine, int64) {
 		return promlabels.FromStrings("__name__", fmt.Sprintf("idle_metric_%d", n%7), "job", "idle-job", "idle_pod", fmt.Sprintf("idle-%d", n))
 	}
 	for n := range evicted {
-		_, err := app.Append(0, idle(n), 0, now-3_600_000, 1, nil, nil, storage.AppendV2Options{})
+		// Before the block range of now, which the lookups of the last minutes see series by.
+		_, err := app.Append(0, idle(n), 0, now-5_400_000, 1, nil, nil, storage.AppendV2Options{})
 		require.NoError(tb, err)
 	}
 	require.NoError(tb, app.Commit())
@@ -133,8 +134,8 @@ func BenchmarkEngineMetricNamesWithEvictedSeriesWhileWriting(b *testing.B) {
 
 // pastWindowEngine is a tenant's head after hours of ingestion with series coming and going, compacted every 15
 // minutes as the ingester does: each idle eviction and each head compaction leaves a block of the series it took.
-func pastWindowEngine(tb testing.TB, live int, emulation LabelLookupBlockEmulation) (*Engine, int64) {
-	engine, err := OpenEngine(tb.TempDir(), "tenant", EngineOptions{Shards: 16, TimelyCompaction: true, IdleEvictionMs: 1_500_000, SecondaryHashFunction: secondaryHash, LabelLookupBlockEmulation: emulation})
+func pastWindowEngine(tb testing.TB, live int) (*Engine, int64) {
+	engine, err := OpenEngine(tb.TempDir(), "tenant", EngineOptions{Shards: 16, TimelyCompaction: true, IdleEvictionMs: 1_500_000, SecondaryHashFunction: secondaryHash})
 	require.NoError(tb, err)
 	tb.Cleanup(func() { _ = engine.Close() })
 	const step = 15 * 60_000
@@ -157,32 +158,26 @@ func pastWindowEngine(tb testing.TB, live int, emulation LabelLookupBlockEmulati
 // BenchmarkEngineLabelLookupsOfAPastWindow looks up label names and values without matchers over hours that ended
 // before the head's range, as a dashboard of a past time range does: the head's series answer for the blocks they're in.
 func BenchmarkEngineLabelLookupsOfAPastWindow(b *testing.B) {
-	for _, mode := range []string{"full-walk", "full", "round-window", "off"} {
-		b.Run("emulation="+mode, func(b *testing.B) {
-			emulation := map[string]LabelLookupBlockEmulation{"full-walk": FullBlockEmulation, "full": FullBlockEmulation, "round-window": RoundWindowBlockEmulation, "off": NoBlockEmulation}[mode]
-			engine, now := pastWindowEngine(b, 50_000, emulation)
-			engine.store.walkUnfiltered = mode == "full-walk"
-			w := engine.store.headView().labelWindow(now-7*3_600_000-1_800_000, now-9_000_000)
-			b.Logf("blocks=%d window_blocks=%d head=%v series=%d mint=%d", len(engine.store.headView().blocks), len(w.blocks), w.head, engine.NumSeries(), engine.MinTime())
-			for _, lookup := range []string{"names", "__name__", "job"} {
-				b.Run("lookup="+lookup, func(b *testing.B) {
-					b.ReportAllocs()
-					for b.Loop() {
-						q, err := engine.Querier(now-7*3_600_000-1_800_000, now-9_000_000)
-						if err != nil {
-							b.Fatal(err)
-						}
-						if lookup == "names" {
-							_, _, err = q.LabelNames(context.Background(), nil)
-						} else {
-							_, _, err = q.LabelValues(context.Background(), lookup, nil)
-						}
-						if err != nil {
-							b.Fatal(err)
-						}
-						_ = q.Close()
-					}
-				})
+	engine, now := pastWindowEngine(b, 50_000)
+	w := engine.store.headView().labelWindow(now-7*3_600_000-1_800_000, now-9_000_000)
+	b.Logf("blocks=%d head=%v series=%d mint=%d", len(engine.store.headView().blocks), w.head, engine.NumSeries(), engine.MinTime())
+	for _, lookup := range []string{"names", "__name__", "job"} {
+		b.Run("lookup="+lookup, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				q, err := engine.Querier(now-7*3_600_000-1_800_000, now-9_000_000)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if lookup == "names" {
+					_, _, err = q.LabelNames(context.Background(), nil)
+				} else {
+					_, _, err = q.LabelValues(context.Background(), lookup, nil)
+				}
+				if err != nil {
+					b.Fatal(err)
+				}
+				_ = q.Close()
 			}
 		})
 	}

@@ -64,8 +64,6 @@ type EngineOptions struct {
 	SeriesLifecycleCallback tsdb.SeriesLifecycleCallback
 	// Mimir's owned series token of a series, `tsdb.Options.SecondaryHashFunction`.
 	SecondaryHashFunction func(promlabels.Labels) uint32
-	// LabelLookupBlockEmulation is how label lookups see the series of the TSDB's blocks.
-	LabelLookupBlockEmulation LabelLookupBlockEmulation
 }
 
 // Engine is one tenant's series behind the per-tenant TSDB interface Mimir's ingester uses:
@@ -201,7 +199,6 @@ func OpenEngine(dir, tenantID string, opts EngineOptions) (*Engine, error) {
 		}
 		if restored != nil && len(restored.Store.shards) <= maxShards {
 			e.store = restored.Store
-			e.store.blockEmulation = opts.LabelLookupBlockEmulation
 			e.store.blockRangeMs = blockRangeOf(opts)
 			e.store.guardChunkFiles()
 			if opts.Checkpoints {
@@ -251,7 +248,6 @@ func OpenEngine(dir, tenantID string, opts EngineOptions) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.blockEmulation = opts.LabelLookupBlockEmulation
 	s.blockRangeMs = blockRangeOf(opts)
 	e.store = s
 	s.guardChunkFiles()
@@ -528,6 +524,7 @@ func (e *Engine) observeOOO(minTime, maxTime int64) {
 	defer home.Unlock()
 	t.minOOOTime = min(t.minOOOTime, minTime)
 	t.maxOOOTime = max(t.maxOOOTime, maxTime)
+	e.store.rangeLabels.touch(minTime, maxTime)
 }
 
 // appendableMinValidTime is Prometheus's: half a block range behind the head's max time, and
@@ -810,6 +807,8 @@ func (e *Engine) compactOOOHead() {
 	for blockMin := rangeStart(compactedFrom, rangeMs); blockMin <= compactedTo; blockMin += rangeMs {
 		wrote = e.recordBlock(blockMin, blockMin+rangeMs, blockMin+rangeMs, blockOutOfOrder, byRange[blockMin]) || wrote
 	}
+	// The blocks show their series' out-of-order chunks to lookups of their ranges.
+	e.store.rangeLabels.touch(compactedFrom, compactedTo)
 	if wrote {
 		// Retention keeps the chunks compacted from the watermarks the compaction started from for as long as its
 		// blocks.
@@ -1393,6 +1392,7 @@ func (e *Engine) prune(kept *retained, deadline int64) error {
 		errs = append(errs, shard.disk.TruncateRetained(cutoff, outOfOrderFrom))
 		shard.Unlock()
 	}
+	e.store.rangeLabels.prunes.Add(1)
 	e.rebuildStalePostings()
 	if len(deleted) > 0 {
 		e.callback.PostDeletion(deleted)
@@ -1529,34 +1529,3 @@ func blockRangeOf(opts EngineOptions) int64 {
 	}
 	return chunkRangeMs
 }
-
-// LabelLookupBlockEmulation is which series of the TSDB's blocks a label lookup sees, the TSDB's block indexes having
-// every series of a block whatever their samples' times.
-type LabelLookupBlockEmulation uint8
-
-const (
-	// FullBlockEmulation records the series of each block the TSDB would have written, which a lookup looks series up
-	// in, and unions the labels of without matchers, built the first time a lookup needs them.
-	FullBlockEmulation LabelLookupBlockEmulation = iota
-	// RoundWindowBlockEmulation sees the series with data in the window widened to block range boundaries, which the
-	// TSDB's blocks overlapping it are, but for the blocks of series early compactions and the out-of-order head wrote.
-	RoundWindowBlockEmulation
-	// NoBlockEmulation sees the series with data in the window.
-	NoBlockEmulation
-)
-
-// ParseLabelLookupBlockEmulation parses full, round-window or off.
-func ParseLabelLookupBlockEmulation(value string) (LabelLookupBlockEmulation, error) {
-	switch value {
-	case "full":
-		return FullBlockEmulation, nil
-	case "round-window":
-		return RoundWindowBlockEmulation, nil
-	case "off":
-		return NoBlockEmulation, nil
-	}
-	return 0, fmt.Errorf("%w: %q, expected full, round-window or off", ErrInvalidLabelLookupBlockEmulation, value)
-}
-
-// ErrInvalidLabelLookupBlockEmulation is a label lookup block emulation ParseLabelLookupBlockEmulation doesn't know.
-var ErrInvalidLabelLookupBlockEmulation = errors.New("invalid label lookup block emulation")

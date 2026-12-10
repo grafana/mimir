@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package store
+
+import (
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/grafana/mimir/pkg/storage/mimirengine/labels"
+)
+
+// rangeLabels are the label names and values of the series with data in a block range, head and cold ones: a lookup
+// without matchers unions those of the ranges its window covers before the head, rather than checking every series'
+// data against the window, as the TSDB's blocks' indexes answer it.
+type rangeLabels struct {
+	// By label name id, the distinct values, sorted.
+	values map[uint32][]string
+	// The prunes before the set was built: retention drops data by block, out-of-order chunks by reference, not by time,
+	// so a prune drops every set.
+	prunes uint64
+}
+
+// rangeLabelSets are the sets of the ranges lookups needed. A range's set is built the first time a lookup needs it,
+// once the head was truncated past it: no in-order sample goes there anymore, and series leaving the head take their
+// data to the cold blocks, which the set has too. Out-of-order samples, their compactions and the retention change it,
+// which drop it.
+type rangeLabelSets struct {
+	mu    sync.Mutex
+	built map[int64]*rangeLabels
+	// The ranges of the out-of-order samples appended since a lookup last looked, whose sets go: appends don't wait on
+	// a set being built.
+	touchedMu sync.Mutex
+	touched   [][2]int64
+	prunes    atomic.Uint64
+}
+
+// touch records out-of-order samples over [minTime, maxTime].
+func (c *rangeLabelSets) touch(minTime, maxTime int64) {
+	c.touchedMu.Lock()
+	c.touched = append(c.touched, [2]int64{minTime, maxTime})
+	c.touchedMu.Unlock()
+}
+
+// closedLabels returns the sets of the ranges of the window's data range that the head was truncated past, building the
+// missing ones, and the window without them, which lookups still check series against, if anything is left.
+func (s *Store) closedLabels(view headView, w labelWindow) ([]*rangeLabels, labelWindow) {
+	rangeMs := view.rangeMs
+	closedEnd := min(rangeStart(view.truncatedTo, rangeMs), satAdd(w.dataEnd, 1))
+	if !w.scans() || closedEnd <= w.dataStart {
+		return nil, w
+	}
+	c := &s.rangeLabels
+	prunes := c.prunes.Load()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.built == nil {
+		c.built = map[int64]*rangeLabels{}
+	}
+	c.touchedMu.Lock()
+	touched := c.touched
+	c.touched = nil
+	c.touchedMu.Unlock()
+	for start, set := range c.built {
+		end := start + rangeMs - 1
+		stale := set.prunes != prunes
+		for _, t := range touched {
+			stale = stale || t[0] <= end && t[1] >= start
+		}
+		if stale {
+			delete(c.built, start)
+		}
+	}
+	var sets []*rangeLabels
+	var missing []int64
+	for start := w.dataStart; start < closedEnd; start += rangeMs {
+		if set, ok := c.built[start]; ok {
+			sets = append(sets, set)
+		} else {
+			missing = append(missing, start)
+		}
+	}
+	if len(missing) > 0 {
+		for i, set := range s.buildRangeLabels(missing, rangeMs, prunes, view.blocks, sets) {
+			c.built[missing[i]] = set
+			sets = append(sets, set)
+		}
+	}
+	w.dataStart = closedEnd
+	w.scanStart = w.dataStart
+	for i := range w.headIdle {
+		w.scanStart = min(w.scanStart, w.headIdle[i].minTime)
+	}
+	return sets, w
+}
+
+// rangeLabelsBuilder collects the labels of the series with data in a range, by label name id.
+type rangeLabelsBuilder struct {
+	values []map[string]struct{}
+	// Sets already built, whose strings the new one shares rather than copying the values ranges have in common.
+	shared []*rangeLabels
+}
+
+func (b *rangeLabelsBuilder) add(id uint32, value string) {
+	if int(id) >= len(b.values) {
+		b.values = append(b.values, make([]map[string]struct{}, int(id)+1-len(b.values))...)
+	}
+	set := b.values[id]
+	if set == nil {
+		set = map[string]struct{}{}
+		b.values[id] = set
+	}
+	if _, seen := set[value]; !seen {
+		// The value is a series' buffer or a cold block's memory, neither of which outlives the set.
+		set[b.intern(id, value)] = struct{}{}
+	}
+}
+
+func (b *rangeLabelsBuilder) intern(id uint32, value string) string {
+	for _, shared := range b.shared {
+		if values := shared.values[id]; len(values) > 0 {
+			if index, found := slices.BinarySearch(values, value); found {
+				return values[index]
+			}
+		}
+	}
+	return strings.Clone(value)
+}
+
+// buildRangeLabels builds the sets of the ranges starting at starts, in one pass over the head's series and the cold
+// ones.
+func (s *Store) buildRangeLabels(starts []int64, rangeMs int64, prunes uint64, blocks []emulatedBlock, shared []*rangeLabels) []*rangeLabels {
+	first, last := starts[0], starts[len(starts)-1]+rangeMs-1
+	// The ranges end before the head's truncation, so a head series' in-order data in them is the TSDB's blocks'.
+	inTSDB := func(series *Series, start, end int64, outOfOrder [][2]int64) bool {
+		if series.headEvicted {
+			return series.hasDataIn(start, end)
+		}
+		return series.inTSDBBlocks(start, end, outOfOrder)
+	}
+	allOutOfOrder := outOfOrderRanges(blocks, first, last)
+	outOfOrder := make([][][2]int64, len(starts))
+	for i, start := range starts {
+		outOfOrder[i] = outOfOrderRanges(blocks, start, start+rangeMs-1)
+	}
+	perShard := make([][]rangeLabelsBuilder, len(s.shards))
+	s.perShardWithColdParallel(func(shard int, t *tenant, read *shardRead) {
+		builders := make([]rangeLabelsBuilder, len(starts))
+		for i := range builders {
+			builders[i].shared = shared
+		}
+		perShard[shard] = builders
+		// Visiting a series again after a restart of the read adds nothing.
+		for read.again() {
+			t.series.forEachWhile(func(entry *seriesEntry) bool {
+				if !read.pause() {
+					return false
+				}
+				if !inTSDB(&entry.series, first, last, allOutOfOrder) {
+					return true
+				}
+				for i, start := range starts {
+					if len(starts) == 1 || inTSDB(&entry.series, start, start+rangeMs-1, outOfOrder[i]) {
+						entry.labels.RangeIDs(func(id uint32, value string) bool {
+							builders[i].add(id, value)
+							return true
+						})
+					}
+				}
+				return true
+			})
+		}
+		read.headDone()
+		var globalIDs []uint32
+		for _, block := range read.cold {
+			if !block.overlaps(s.tenantID, first, last) {
+				continue
+			}
+			table := block.tenant(s.tenantID)
+			globalIDs = globalIDs[:0]
+			for _, name := range block.names {
+				globalIDs = append(globalIDs, labels.Intern(name))
+			}
+			for index := range table.seriesCount {
+				series := block.seriesIn(table, index)
+				for i, start := range starts {
+					if table.minTime > start+rangeMs-1 || table.maxTime < start || !series.hasData(start, start+rangeMs-1) {
+						continue
+					}
+					rest := string(series.encoded)
+					for len(rest) > 0 {
+						local := takeUvarintString(&rest)
+						size := takeUvarintString(&rest)
+						builders[i].add(globalIDs[local], rest[:size])
+						rest = rest[size:]
+					}
+				}
+			}
+		}
+	})
+	sets := make([]*rangeLabels, len(starts))
+	for i := range starts {
+		merged := map[uint32]map[string]struct{}{}
+		for _, builders := range perShard {
+			if builders == nil {
+				continue
+			}
+			for id, values := range builders[i].values {
+				if values == nil {
+					continue
+				}
+				into := merged[uint32(id)]
+				if into == nil {
+					merged[uint32(id)] = values
+					continue
+				}
+				for value := range values {
+					into[value] = struct{}{}
+				}
+			}
+		}
+		set := &rangeLabels{values: make(map[uint32][]string, len(merged)), prunes: prunes}
+		for id, values := range merged {
+			sorted := make([]string, 0, len(values))
+			for value := range values {
+				sorted = append(sorted, value)
+			}
+			slices.Sort(sorted)
+			set.values[id] = sorted
+		}
+		sets[i] = set
+	}
+	return sets
+}
+
+// addNames adds the sets' label names to names.
+func addNames(sets []*rangeLabels, names map[string]struct{}) {
+	for _, set := range sets {
+		for id := range set.values {
+			names[labels.Name(id)] = struct{}{}
+		}
+	}
+}
+
+// addValues adds the sets' values of the label with id to values, up to limit.
+// mergeValues is the sets' sorted values of label name id, the first limit when limit is positive: merged as sorted
+// lists, as the TSDB merges its blocks', where adding them to a set and sorting it took five times the TSDB's time.
+func mergeValues(sets []*rangeLabels, id uint32, limit int) []string {
+	lists := make([][]string, 0, len(sets))
+	for _, set := range sets {
+		lists = append(lists, set.values[id])
+	}
+	return mergeSorted(lists, limit)
+}
+
+// mergeSorted is the union of the sorted lists, in order, the first limit when limit is positive.
+func mergeSorted(lists [][]string, limit int) []string {
+	total := 0
+	kept := lists[:0:0]
+	for _, list := range lists {
+		if len(list) > 0 {
+			kept = append(kept, list)
+			total += len(list)
+		}
+	}
+	lists = kept
+	if limit > 0 {
+		total = min(total, limit)
+	}
+	switch len(lists) {
+	case 0:
+		return nil
+	case 1:
+		return slices.Clone(lists[0][:total])
+	}
+	// A pass over every list's next value for each value out, which takes in a value's copies in every list at once:
+	// the shards mostly have the same values, which a heap took out one at a time, twice as slow.
+	merged := make([]string, 0, total)
+	for len(lists) > 0 && len(merged) < cap(merged) {
+		next := lists[0][0]
+		for _, list := range lists[1:] {
+			if list[0] < next {
+				next = list[0]
+			}
+		}
+		merged = append(merged, next)
+		rest := lists[:0]
+		for _, list := range lists {
+			if list[0] == next {
+				list = list[1:]
+			}
+			if len(list) > 0 {
+				rest = append(rest, list)
+			}
+		}
+		lists = rest
+	}
+	return merged
+}

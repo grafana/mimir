@@ -19,16 +19,15 @@ type windowKey struct {
 }
 
 func keyOfWindow(w labelWindow) windowKey {
-	start, end := w.dataRange()
-	hash := mixWindowKey(uint64(len(w.blocks)), uint64(w.emulation))
-	for i := range w.blocks {
-		b := &w.blocks[i]
-		hash = mixWindowKey(hash, uint64(b.minTime), uint64(b.maxTime), uint64(b.createdMs), uint64(b.dataEnd), uint64(b.kind()), uint64(len(b.series)))
+	hash := mixWindowKey(uint64(w.scanStart), uint64(w.scanEnd), uint64(len(w.headIdle)))
+	for i := range w.headIdle {
+		b := &w.headIdle[i]
+		hash = mixWindowKey(hash, uint64(b.minTime), uint64(b.maxTime), uint64(b.createdMs), uint64(b.dataEnd), uint64(len(b.series)))
 		if len(b.series) > 0 {
 			hash = mixWindowKey(hash, b.series[0], b.series[len(b.series)-1])
 		}
 	}
-	return windowKey{start: start, end: end, blocks: hash}
+	return windowKey{start: w.dataStart, end: w.dataEnd, blocks: hash}
 }
 
 func mixWindowKey(hash uint64, values ...uint64) uint64 {
@@ -51,6 +50,25 @@ type windowSeen struct {
 	completing sync.Once
 	list       []uint32
 	few        bool
+	// By label name, the values of the series the window sees, for lookups without matchers: a block doesn't change,
+	// and a window's next lookup of the label, like a dashboard's refresh, checked the same series again.
+	valuesMu sync.Mutex
+	values   map[string][]string
+}
+
+// valuesOf returns the label's values of the series the window sees, from compute the first time.
+func (w *windowSeen) valuesOf(name string, compute func() []string) []string {
+	w.valuesMu.Lock()
+	defer w.valuesMu.Unlock()
+	if values, ok := w.values[name]; ok {
+		return values
+	}
+	if w.values == nil {
+		w.values = map[string][]string{}
+	}
+	values := compute()
+	w.values[name] = values
+	return values
 }
 
 // fewSeenFraction is the share of a table's series below which a window's lookups visit the series it sees rather than

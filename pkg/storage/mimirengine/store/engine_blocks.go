@@ -121,13 +121,19 @@ func searchHash(sorted []uint64, hash uint64) bool {
 // picks none: Prometheus writes no empty block, and reports whether it did. No shard lock is held.
 func (e *Engine) writeBlock(minTime, maxTime, dataEnd int64, kind byte, holds func(shard int, series *Series) bool) bool {
 	var hashes []uint64
+	// An in-order block keeps no series, so one says it isn't empty.
+	oneDoes := kind == blockInOrder
 	for index, shard := range e.store.shards {
+		if oneDoes && len(hashes) > 0 {
+			break
+		}
 		shard.RLock()
 		if t := shard.tenant.Load(); t != nil {
-			t.series.forEach(func(entry *seriesEntry) {
+			t.series.forEachWhile(func(entry *seriesEntry) bool {
 				if holds(index, &entry.series) {
 					hashes = append(hashes, entry.hash)
 				}
+				return !oneDoes || len(hashes) == 0
 			})
 		}
 		shard.RUnlock()
@@ -141,10 +147,9 @@ func (e *Engine) recordBlock(minTime, maxTime, dataEnd int64, kind byte, hashes 
 	if len(hashes) == 0 {
 		return false
 	}
-	if e.store.blockEmulation != FullBlockEmulation && (kind == blockInOrder || kind == blockOutOfOrder) {
-		// Only lookups under full emulation look the series of these up: the others' blocks are kept for the
-		// retention, which takes those of the early compactions' blocks, and the appends, which find a series the
-		// engine evicted idle in theirs.
+	if kind == blockInOrder || kind == blockOutOfOrder {
+		// Nothing looks the series of these up: they are kept for the retention. The retention takes the series of the
+		// early compactions' blocks, and the appends and head lookups find a series the engine evicted idle in theirs.
 		hashes = nil
 	}
 	slices.Sort(hashes)
