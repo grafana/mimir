@@ -14323,6 +14323,39 @@
                   "fieldFlag": "blocks-storage.tsdb.index-lookup-planning.statistics-collection-frequency",
                   "fieldType": "duration",
                   "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "statistics_change_check_frequency",
+                  "required": false,
+                  "desc": "How frequently to check whether a tenant's head series count has grown enough since its statistics were last collected to collect them again. 0 to disable.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 0,
+                  "fieldFlag": "blocks-storage.tsdb.index-lookup-planning.statistics-change-check-frequency",
+                  "fieldType": "duration",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "statistics_change_ratio",
+                  "required": false,
+                  "desc": "Growth of the head series count since the last statistics collection, as a ratio, at or above which statistics are collected again. For example, 0.5 collects again when the head grows to 1.5 times its size.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 0.5,
+                  "fieldFlag": "blocks-storage.tsdb.index-lookup-planning.statistics-change-ratio",
+                  "fieldType": "float",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "statistics_change_min_series",
+                  "required": false,
+                  "desc": "Minimum growth of the head series count since the last statistics collection for the change check to collect statistics. 0 for no minimum.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 0,
+                  "fieldFlag": "blocks-storage.tsdb.index-lookup-planning.statistics-change-min-series",
+                  "fieldType": "int",
+                  "fieldCategory": "experimental"
                 }
               ],
               "fieldValue": null,

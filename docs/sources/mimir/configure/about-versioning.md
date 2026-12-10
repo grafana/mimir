@@ -230,6 +230,10 @@ The following features are currently experimental:
   - Index lookup planning comparison to validate planning correctness
     - `-blocks-storage.tsdb.index-lookup-planning.enabled`
     - `-blocks-storage.tsdb.index-lookup-planning.comparison-portion`
+  - Head statistics refresh on head series count change
+    - `-blocks-storage.tsdb.index-lookup-planning.statistics-change-check-frequency`
+    - `-blocks-storage.tsdb.index-lookup-planning.statistics-change-ratio`
+    - `-blocks-storage.tsdb.index-lookup-planning.statistics-change-min-series`
   - Per-tenant max number of active series additional custom trackers is configurable via `-validation.max-active-series-additional-custom-trackers`.
   - File based Kafka consumer group offset tracking enforcement
     - `-ingest-storage.kafka.consumer-group-offset-commit-file-enforced`
