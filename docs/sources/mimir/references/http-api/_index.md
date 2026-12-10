@@ -972,7 +972,7 @@ The stream always ends with a single trailer object reporting the final status:
 
 #### Search pagination
 
-When `has_more` is `true` and `sort_by` is `alpha`, the trailer has a `next_cursor` field.
+When `has_more` is `true`, the trailer has a `next_cursor` field.
 To get the next page, send the same endpoint a request with only the `cursor` parameter, set to that value.
 The cursor holds every search parameter of the request that returned it, so it's valid only for that search.
 A request with `cursor` and a parameter from [Search query parameters](#search-query-parameters) returns HTTP 400.
@@ -984,7 +984,10 @@ Mimir validates every field of a cursor in the same way as the parameters of a n
 A page from a cursor uses the time range of the first request, so it gets no default time range warning.
 
 The trailer has a warning instead of `next_cursor` when the cursor would exceed 16384 bytes, when the last result isn't valid UTF-8, or when the last result is an empty string.
-`sort_by=score` has no cursor.
+
+With `sort_by=score`, the results sort by score, highest first, and then by name or value.
+The cursor resumes after the score and the name or value of the last result.
+In rare cases, a name or value can appear twice in the results or be missing from them.
 
 Upgrade ingesters and store-gateways before queriers.
 A cursor request fails when an earlier ingester or store-gateway returns results without applying the cursor.

@@ -70,7 +70,11 @@ const (
 	// A server also rejects a cursor with an unknown field. So a release that
 	// adds a field or a version must only accept it. A later release can
 	// issue it. Otherwise, during a rolling upgrade, a querier that runs the
-	// earlier release rejects the cursor of the next page.
+	// earlier release rejects the cursor of the next page. The exception is a
+	// field that only a new kind of cursor carries, such as sort_by and
+	// score_after. The earlier release cannot resume that kind of search, so
+	// it rejects only those cursors. The client then sends the first request
+	// again.
 	// Matches Prometheus PR #20555.
 	searchCursorVersion = 1
 
@@ -235,7 +239,7 @@ type searchTrailerEnvelope struct {
 	// limit+1 has_more probe record.
 	Returned int `json:"returned"`
 	// NextCursor is the cursor parameter for the next page. It is set only
-	// when HasMore is true and the ordering is by value.
+	// when HasMore is true.
 	NextCursor string   `json:"next_cursor,omitempty"`
 	Warnings   []string `json:"warnings,omitempty"`
 }
@@ -286,8 +290,8 @@ type searchRequest struct {
 	includeMetadata bool
 	// labelName is only set for the label-values endpoint; required there.
 	labelName string
-	// cursor is the search that next_cursor resumes, or nil when the ordering
-	// has no cursor.
+	// cursor is the search that next_cursor resumes. It is nil for the
+	// metadata endpoint, which has no cursor.
 	cursor *searchCursor
 }
 
@@ -302,6 +306,7 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		return nil, fmt.Errorf("parse form: %w", err)
 	}
 	labelValues := endpoint == searchEndpointLabelValues
+	metricNames := endpoint == searchEndpointMetricNames
 
 	q := r.Form
 
@@ -504,7 +509,11 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		return nil, fmt.Errorf("invalid search params: %w", err)
 	}
 	if cursor != nil {
-		params, err = params.WithCursor(cursor.ResumeAfter, 0)
+		var scoreAfter float64
+		if cursor.ScoreAfter != nil {
+			scoreAfter = *cursor.ScoreAfter
+		}
+		params, err = params.WithCursor(cursor.ResumeAfter, scoreAfter)
 		if err != nil {
 			return nil, err
 		}
@@ -534,32 +543,35 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		hintsLimit = limit + 1
 	}
 
-	var next *searchCursor
-	if order != storage.OrderByScoreDesc {
-		next = &searchCursor{
-			Version:       searchCursorVersion,
-			Endpoint:      endpoint,
-			Match:         q["match[]"],
-			Search:        terms,
-			SearchExpr:    expression,
-			FuzzThreshold: threshold,
-			FuzzAlg:       fuzzAlg,
-			CaseSensitive: caseSensitive,
-			SortDir:       sortDir,
-			IncludeScore:  includeScore,
-			Start:         &startMs,
-			End:           &endMs,
-			Limit:         limit,
-			BatchSize:     batchSize,
-		}
-		// The other endpoints ignore these parameters, so their cursors leave
-		// them out.
-		if labelValues {
-			next.Label = labelName
-		}
-		if endpoint == searchEndpointMetricNames {
-			next.IncludeMetadata = includeMetadata
-		}
+	next := &searchCursor{
+		Version:       searchCursorVersion,
+		Endpoint:      endpoint,
+		Match:         q["match[]"],
+		Search:        terms,
+		SearchExpr:    expression,
+		FuzzThreshold: threshold,
+		FuzzAlg:       fuzzAlg,
+		CaseSensitive: caseSensitive,
+		SortDir:       sortDir,
+		IncludeScore:  includeScore,
+		Start:         &startMs,
+		End:           &endMs,
+		Limit:         limit,
+		BatchSize:     batchSize,
+	}
+	if order == storage.OrderByScoreDesc {
+		next.SortBy = "score"
+		// The parser defaults sort_dir to "asc", which sort_by=score does not
+		// use.
+		next.SortDir = ""
+	}
+	// The other endpoints ignore these parameters, so their cursors leave
+	// them out.
+	if labelValues {
+		next.Label = labelName
+	}
+	if metricNames {
+		next.IncludeMetadata = includeMetadata
 	}
 
 	return &searchRequest{
@@ -581,8 +593,9 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 
 // searchCursor is the JSON payload of the opaque cursor parameter. It holds
 // every parameter of the search that issued it, so that a cursor cannot
-// resume a different search. The ordering is always sort_by=alpha. It matches
-// the sort_by=alpha form of the cursor of Prometheus PR #20555.
+// resume a different search. An empty SortBy means sort_by=alpha, so a cursor
+// from a querier without score cursors still decodes. It matches the cursor of
+// Prometheus PRs #20555 and #20673.
 type searchCursor struct {
 	Version         int      `json:"v"`
 	Endpoint        string   `json:"endpoint"`
@@ -592,7 +605,8 @@ type searchCursor struct {
 	FuzzThreshold   int      `json:"fuzz_threshold"`
 	FuzzAlg         string   `json:"fuzz_alg"`
 	CaseSensitive   bool     `json:"case_sensitive"`
-	SortDir         string   `json:"sort_dir"`
+	SortBy          string   `json:"sort_by,omitempty"` // Empty or "score".
+	SortDir         string   `json:"sort_dir"`          // Empty for sort_by=score.
 	IncludeScore    bool     `json:"include_score"`
 	IncludeMetadata bool     `json:"include_metadata,omitempty"`
 	Label           string   `json:"label,omitempty"`
@@ -603,6 +617,10 @@ type searchCursor struct {
 	Limit       int    `json:"limit"`
 	BatchSize   int    `json:"batch_size"`
 	ResumeAfter string `json:"resume_after"`
+	// ScoreAfter is set only for sort_by=score. encoding/json writes the
+	// shortest text that parses back to the same float64, so the score
+	// survives the cursor exactly.
+	ScoreAfter *float64 `json:"score_after,omitempty"`
 }
 
 // decodeSearchCursor decodes the cursor parameter of form and checks the
@@ -666,6 +684,25 @@ func decodeSearchCursor(form url.Values, endpoint string) (*searchCursor, error)
 	if c.ResumeAfter == "" {
 		return nil, errors.New("invalid cursor: resume_after must not be empty")
 	}
+	switch c.SortBy {
+	case "":
+		if c.ScoreAfter != nil {
+			return nil, errors.New("invalid cursor: score_after is only valid with sort_by score")
+		}
+	case "score":
+		if c.ScoreAfter == nil {
+			return nil, errors.New("invalid cursor: score_after must be set with sort_by score")
+		}
+		if c.SortDir != "" {
+			return nil, errors.New("invalid cursor: sort_dir is not supported for sort_by score")
+		}
+		// JSON has no NaN, so the decoder already rejected it.
+		if *c.ScoreAfter < 0 || *c.ScoreAfter > 1 {
+			return nil, fmt.Errorf("invalid cursor: score_after %v is not in [0, 1]", *c.ScoreAfter)
+		}
+	default:
+		return nil, fmt.Errorf("invalid cursor: unsupported sort_by %q", c.SortBy)
+	}
 	return &c, nil
 }
 
@@ -677,11 +714,15 @@ func (c *searchCursor) formValues() url.Values {
 		"fuzz_threshold": {strconv.Itoa(c.FuzzThreshold)},
 		"fuzz_alg":       {c.FuzzAlg},
 		"case_sensitive": {strconv.FormatBool(c.CaseSensitive)},
-		"sort_by":        {"alpha"},
-		"sort_dir":       {c.SortDir},
 		"include_score":  {strconv.FormatBool(c.IncludeScore)},
 		"limit":          {strconv.Itoa(c.Limit)},
 		"batch_size":     {strconv.Itoa(c.BatchSize)},
+	}
+	if c.SortBy == "score" {
+		v["sort_by"] = []string{"score"}
+	} else {
+		v["sort_by"] = []string{"alpha"}
+		v["sort_dir"] = []string{c.SortDir}
 	}
 	if len(c.Match) > 0 {
 		v["match[]"] = c.Match
@@ -702,14 +743,18 @@ func (c *searchCursor) formValues() url.Values {
 }
 
 // encodeSearchCursor returns the next_cursor that resumes the search of c
-// after resumeAfter. The JSON encoder replaces invalid UTF-8, which would
+// after the result (resumeAfter, scoreAfter). Only a sort_by=score cursor
+// keeps scoreAfter. The JSON encoder replaces invalid UTF-8, which would
 // change the search, so such a search gets no cursor. An empty resumeAfter
 // means "no resume point", so it gets no cursor either.
-func encodeSearchCursor(c searchCursor, resumeAfter string) (string, error) {
+func encodeSearchCursor(c searchCursor, resumeAfter string, scoreAfter float64) (string, error) {
 	if resumeAfter == "" {
 		return "", errSearchCursorEmptyValue
 	}
 	c.ResumeAfter = resumeAfter
+	if c.SortBy == "score" {
+		c.ScoreAfter = &scoreAfter
+	}
 	if !utf8.ValidString(c.ResumeAfter) || !utf8.ValidString(c.Label) || !utf8.ValidString(c.SearchExpr) || !allValidUTF8(c.Match) || !allValidUTF8(c.Search) {
 		return "", errSearchCursorNotUTF8
 	}
@@ -1300,9 +1345,9 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 	// the iterator produced the (req.limit+1)-th has_more probe record.
 	emitted := 0
 	probeHit := false
-	// lastValue is the value of the last emitted record, where next_cursor
+	// lastValue and lastScore are the last emitted record, where next_cursor
 	// resumes.
-	lastValue := ""
+	lastValue, lastScore := "", 0.0
 	flushBatch := func() error {
 		if len(env.Results) == 0 {
 			return nil
@@ -1334,7 +1379,7 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 		}
 		emitted++
 		res := rs.At()
-		lastValue = res.Value
+		lastValue, lastScore = res.Value, res.Score
 		env.Results = append(env.Results, build(res))
 		if len(env.Results) >= req.batchSize {
 			if err := flushBatch(); err != nil {
@@ -1424,7 +1469,7 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 	//      requests against tenants with a positive ceiling.
 	trailer.HasMore = probeHit || (clampEnforcedMin >= 0 && emitted >= clampEnforcedMin)
 	if trailer.HasMore && req.cursor != nil {
-		next, err := encodeSearchCursor(*req.cursor, lastValue)
+		next, err := encodeSearchCursor(*req.cursor, lastValue, lastScore)
 		if err != nil {
 			trailer.Warnings = append(trailer.Warnings, err.Error())
 		} else {
