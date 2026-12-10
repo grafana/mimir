@@ -32,6 +32,7 @@
 * [BUGFIX] Ingester: Fix ingester "too busy" read rejections (CPU/memory utilization limits) losing their cause: they were returned to the querier as `Unavailable` and ended up as HTTP 500 errors, which the query-frontend retried, adding load to ingesters that were already overloaded. They now keep their `ResourceExhausted` status and cause, so the querier reports them as an HTTP 503 and the query-frontend doesn't retry them. #17796
 * [BUGFIX] Distributor: Fix label values over the length limit getting a different, inconsistent value when they are shared by multiple series in a Remote Write 2.0 request and `-validation.label-value-length-over-limit-strategy` is set to `truncate` or `drop`. With `truncate`, label values are now truncated at a UTF-8 character boundary. #17673
 * [BUGFIX] Ingester: Fix `cortex_ingester_oldest_unshipped_block_timestamp_seconds` reading 0 when some tenants have shipped all of their blocks while other tenants still have unshipped blocks. #17360
+* [BUGFIX] Alertmanager: Serve the tenant configuration API under the configured Alertmanager HTTP prefix as well as at `/api/v1/alerts`, so `mimirtool alertmanager get/load/delete` with a prefixed address no longer reaches the removed upstream v1 alerts API. #11676 #17572
 
 ### Mixin
 
@@ -200,8 +201,6 @@
 * [ENHANCEMENT] Querier: The experimental search API endpoints `/api/v1/search/{metric_names,label_names,label_values}` add a trailer warning that names each unknown parameter in the request. Before, the endpoints ignored a misspelled parameter, such as `fuz_alg`, without a warning. #17595
 * [ENHANCEMENT] MQE: Skip decoding native histogram buckets below `timestamp()` and `absent()`, as these functions do not use sample values, for example in `timestamp(some_native_histogram)`. #17584
 * [ENHANCEMENT] Query-frontend: Reduce memory allocations when evaluating sharded queries that select native histograms, by reusing the histograms that the query engine passes to the series iterator. #17616
-* [BUGFIX] Alertmanager: Serve the tenant configuration API under the configured Alertmanager HTTP prefix as well as at `/api/v1/alerts`, so `mimirtool alertmanager get/load/delete` with a prefixed address no longer reaches the removed upstream v1 alerts API. #11676
-* [BUGFIX] Alertmanager: Serve the tenant configuration API under the configured Alertmanager HTTP prefix as well as at `/api/v1/alerts`, so `mimirtool alertmanager get/load/delete` with a prefixed address no longer reaches the removed upstream v1 alerts API. #11676 #17572
 * [BUGFIX] Ruler: Count write requests rejected by the tenant request-rate, ingestion-rate or active-series limits as `client_error` in `cortex_ruler_write_requests_failed_total`, so they no longer trigger `MimirRulerTooManyFailedPushes`. Ingester overload is still counted as `server_error`. #17302
 * [BUGFIX] Usage-tracker: Reject invalid tenant IDs when accepting tracking requests, skip invalid IDs when replaying events and loading snapshots, and log metric collection errors without panicking on invalid tenant labels. #16850
 * [BUGFIX] Distributor: When a tenant has OTLP native delta ingestion disabled, drop only the delta metrics from an OTLP request and log a warning, instead of rejecting the whole request. #17506
