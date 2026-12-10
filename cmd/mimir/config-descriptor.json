@@ -7646,6 +7646,17 @@
         },
         {
           "kind": "field",
+          "name": "compactor_block_upload_isolate_backfill",
+          "required": false,
+          "desc": "Add the __backfill__ external label to blocks uploaded via the block upload API, so the compactor only compacts them with other uploaded blocks.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "compactor.block-upload-isolate-backfill",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
           "name": "compactor_max_lookback",
           "required": false,
           "desc": "Blocks uploaded before the lookback aren't considered in compactor cycles. If set, this value should be larger than the TSDB block range period (default: 2h). A value of 0s means that all blocks are considered regardless of their upload time.",

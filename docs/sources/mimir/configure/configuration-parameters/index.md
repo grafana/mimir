@@ -5720,6 +5720,12 @@ ruler_alertmanager_client_config:
 # CLI flag: -compactor.block-upload-max-block-size-bytes
 [compactor_block_upload_max_block_size_bytes: <int> | default = 0]
 
+# (experimental) Add the __backfill__ external label to blocks uploaded via the
+# block upload API, so the compactor only compacts them with other uploaded
+# blocks.
+# CLI flag: -compactor.block-upload-isolate-backfill
+[compactor_block_upload_isolate_backfill: <boolean> | default = false]
+
 # (experimental) Blocks uploaded before the lookback aren't considered in
 # compactor cycles. If set, this value should be larger than the TSDB block
 # range period (default: 2h). A value of 0s means that all blocks are considered
