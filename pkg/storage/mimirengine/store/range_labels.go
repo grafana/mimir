@@ -254,47 +254,61 @@ func mergeValues(sets []*rangeLabels, id uint32, limit int) []string {
 	return mergeSorted(lists, limit)
 }
 
-// mergeSorted is the union of the sorted lists, in order, the first limit when limit is positive.
+// mergeSorted is the union of the sorted lists, in order, the first limit when limit is positive: merged in pairs,
+// halving the lists each round. A lookup merges a list per shard, cold block and range, which mostly have the same
+// values: a pass over every list's next value for each value out cost the number of lists for each.
 func mergeSorted(lists [][]string, limit int) []string {
-	total := 0
-	kept := lists[:0:0]
+	kept := make([][]string, 0, len(lists))
 	for _, list := range lists {
 		if len(list) > 0 {
+			if limit > 0 && len(list) > limit {
+				list = list[:limit]
+			}
 			kept = append(kept, list)
-			total += len(list)
 		}
 	}
-	lists = kept
-	if limit > 0 {
-		total = min(total, limit)
-	}
-	switch len(lists) {
+	switch len(kept) {
 	case 0:
 		return nil
 	case 1:
-		return slices.Clone(lists[0][:total])
+		return slices.Clone(kept[0])
 	}
-	// A pass over every list's next value for each value out, which takes in a value's copies in every list at once:
-	// the shards mostly have the same values, which a heap took out one at a time, twice as slow.
-	merged := make([]string, 0, total)
-	for len(lists) > 0 && len(merged) < cap(merged) {
-		next := lists[0][0]
-		for _, list := range lists[1:] {
-			if list[0] < next {
-				next = list[0]
+	for len(kept) > 1 {
+		next := kept[:0]
+		for i := 0; i < len(kept); i += 2 {
+			if i+1 == len(kept) {
+				next = append(next, kept[i])
+				continue
 			}
+			next = append(next, mergeTwo(kept[i], kept[i+1], limit))
 		}
-		merged = append(merged, next)
-		rest := lists[:0]
-		for _, list := range lists {
-			if list[0] == next {
-				list = list[1:]
-			}
-			if len(list) > 0 {
-				rest = append(rest, list)
-			}
-		}
-		lists = rest
+		kept = next
 	}
+	return kept[0]
+}
+
+// mergeTwo is the union of the sorted a and b, the first limit when limit is positive.
+func mergeTwo(a, b []string, limit int) []string {
+	size := len(a) + len(b)
+	if limit > 0 {
+		size = min(size, limit)
+	}
+	merged := make([]string, 0, size)
+	i, j := 0, 0
+	for i < len(a) && j < len(b) && len(merged) < size {
+		switch {
+		case a[i] < b[j]:
+			merged = append(merged, a[i])
+			i++
+		case a[i] > b[j]:
+			merged = append(merged, b[j])
+			j++
+		default:
+			merged = append(merged, a[i])
+			i, j = i+1, j+1
+		}
+	}
+	merged = append(merged, a[i:min(len(a), i+size-len(merged))]...)
+	merged = append(merged, b[j:min(len(b), j+size-len(merged))]...)
 	return merged
 }

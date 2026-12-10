@@ -272,3 +272,33 @@ func BenchmarkRangeLabelLookups(b *testing.B) {
 		})
 	}
 }
+
+func TestMergeSorted(t *testing.T) {
+	lists := [][]string{{"a", "c", "e"}, {}, {"b", "c"}, {"a", "d", "f"}, {"c"}, {"g"}}
+	require.Equal(t, []string{"a", "b", "c", "d", "e", "f", "g"}, mergeSorted(lists, 0))
+	require.Equal(t, []string{"a", "b", "c"}, mergeSorted(lists, 3))
+	require.Equal(t, []string{"a"}, mergeSorted([][]string{{"a", "b"}}, 1))
+	require.Nil(t, mergeSorted([][]string{{}, nil}, 0))
+}
+
+// A lookup's lists: one per shard, cold block and range, mostly of the same values.
+func BenchmarkMergeSorted(b *testing.B) {
+	for _, count := range []int{8, 64, 256} {
+		for _, limit := range []int{0, 10_000} {
+			b.Run(fmt.Sprintf("lists=%d/limit=%d", count, limit), func(b *testing.B) {
+				lists := make([][]string, count)
+				for i := range lists {
+					for v := range 12_000 {
+						if (v+i)%5 != 0 {
+							lists[i] = append(lists[i], fmt.Sprintf("metric_%06d", v))
+						}
+					}
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					mergeSorted(lists, limit)
+				}
+			})
+		}
+	}
+}
