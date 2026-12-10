@@ -190,7 +190,11 @@ func (b *seriesByName) headMetricNames(window *labelWindow, limit int) []string 
 	}
 	byName := h.groupsByName
 	h.mu.Unlock()
-	names := make([]string, 0, len(byName))
+	size := len(byName)
+	if limit > 0 {
+		size = min(size, limit)
+	}
+	names := make([]string, 0, size)
 	for _, groupID := range byName {
 		if limit > 0 && len(names) >= limit {
 			break
