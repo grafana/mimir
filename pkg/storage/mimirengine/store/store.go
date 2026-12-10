@@ -195,6 +195,12 @@ type Store struct {
 	tenantID string
 	// The labels of the block ranges before the head the lookups without matchers needed.
 	rangeLabels rangeLabelSets
+	// The shards' metric names of the groups with a series in the head, merged as of their last change.
+	headMetricNames atomic.Pointer[mergedHeadMetricNames]
+	// The cold values of the lookups without matchers whose window has the head, by lookup, replaced whole under
+	// coldValuesMu.
+	coldValues   atomic.Pointer[map[coldValuesKey]*coldValues]
+	coldValuesMu sync.Mutex
 	// EngineOptions.BlockRangeMs: the TSDB head's chunk range, which its blocks, chunks and appendable window follow.
 	blockRangeMs int64
 	// Keeps the chunk files queries read from mapped until they are done, when guardChunkFiles set it up.

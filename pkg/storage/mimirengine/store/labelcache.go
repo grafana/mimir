@@ -36,6 +36,17 @@ type headLabels struct {
 	// By label name id, its values in order as of the shard's series, replaced whole: a lookup the shard's series
 	// didn't change since takes no lock.
 	sortedValues atomic.Pointer[map[uint32]sortedValues]
+	// The metric names of the groups with a series in the head, as of groupsChanged.
+	headNames atomic.Pointer[headMetricNameGroups]
+}
+
+// headMetricNameGroups are a shard's metric names in order: those of the groups with a series in the head, which every
+// lookup whose window has the head sees, and the groups of only series that left it, which only those whose window
+// sees one of them do.
+type headMetricNameGroups struct {
+	changes     uint64
+	names       []string
+	evictedOnly []uint32
 }
 
 // sortedValues are a label's values in order, as of the series the shard had: its removals, the evictions, and how
@@ -212,9 +223,42 @@ func (b *seriesByName) headLabelValuesSorted(id uint32, epoch uint64) ([]string,
 	return vs.sorted, true
 }
 
-// headMetricNames is the metric names of the shard's series window sees, in order, when it sees every head series:
-// from the name groups by name, rather than sorting them for each lookup.
-func (b *seriesByName) headMetricNames(window *labelWindow, limit int) []string {
+// headMetricNameGroups returns the shard's metric names as of its series, which the caller holds the lock of.
+func (b *seriesByName) headMetricNameGroups() *headMetricNameGroups {
+	h := &b.headLabels
+	changes := b.groupsChanged.Load()
+	if found := h.headNames.Load(); found != nil && found.changes == changes {
+		return found
+	}
+	byName := b.groupsByName()
+	found := &headMetricNameGroups{changes: changes}
+	for _, groupID := range byName {
+		entries := b.groups[groupID].entries
+		switch {
+		case len(entries) == 0:
+		case b.headEvicted > 0 && int(groupID) < len(b.groupEvicted) && len(entries) <= int(b.groupEvicted[groupID]):
+			found.evictedOnly = append(found.evictedOnly, groupID)
+		default:
+			found.names = append(found.names, b.groupNames[groupID])
+		}
+	}
+	h.headNames.Store(found)
+	return found
+}
+
+// evictedOnlyNames is the names of the groups of only series that left the head that window sees one of, in order.
+func (b *seriesByName) evictedOnlyNames(groups *headMetricNameGroups, window *labelWindow) []string {
+	var names []string
+	for _, groupID := range groups.evictedOnly {
+		if window.includesAny(b.groups[groupID].entries) {
+			names = append(names, b.groupNames[groupID])
+		}
+	}
+	return names
+}
+
+// groupsByName returns the name groups' ids by name, which callers must not change.
+func (b *seriesByName) groupsByName() []uint32 {
 	h := &b.headLabels
 	var byName []uint32
 	if published := h.groupsByName.Load(); published != nil {
@@ -237,6 +281,13 @@ func (b *seriesByName) headMetricNames(window *labelWindow, limit int) []string 
 		}
 		h.mu.Unlock()
 	}
+	return byName
+}
+
+// headMetricNames is the metric names of the shard's series window sees, in order, when it sees every head series:
+// from the name groups by name, rather than sorting them for each lookup.
+func (b *seriesByName) headMetricNames(window *labelWindow, limit int) []string {
+	byName := b.groupsByName()
 	size := len(byName)
 	if limit > 0 {
 		size = min(size, limit)

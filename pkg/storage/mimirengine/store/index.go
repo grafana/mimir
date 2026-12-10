@@ -185,6 +185,10 @@ type seriesByName struct {
 	stale int
 	// Bumped whenever series are removed, which invalidates what headLabels derived from them.
 	removals uint64
+	// Bumped whenever which name groups have a series in the head may have changed: a group gained its first series,
+	// lost some, or had one leave the head or come back. Read without the shard's lock by the lookups whose merge of
+	// every shard's metric names it keeps.
+	groupsChanged atomic.Uint64
 	// Bumped whenever a group's series move to another array, which a read that paused while it happened finds them
 	// no longer in: appending past an array's room, or shrinking it.
 	entriesMoved uint64
@@ -277,6 +281,9 @@ func (b *seriesByName) add(groupID uint32, hash uint64, stored labels.Labels, se
 		next = first
 	}
 	g.version++
+	if len(g.entries) == 0 {
+		b.groupsChanged.Add(1)
+	}
 	before := cap(g.entries)
 	g.entries = append(g.entries, seriesEntry{hash: hash, labels: stored, next: next, series: series})
 	if cap(g.entries) != before {
@@ -331,6 +338,7 @@ func (b *seriesByName) trackEvicted(entry *seriesEntry, groupID uint32, evicted 
 		delete(b.evictedIDs, entry.id)
 	}
 	b.groupEvicted = count(b.groupEvicted, groupID)
+	b.groupsChanged.Add(1)
 	entry.labels.RangeNameIDs(func(name uint32) bool {
 		if name != metricNameID {
 			b.evictedLabels = count(b.evictedLabels, name)
@@ -817,6 +825,7 @@ func (b *seriesByName) retainGroups(only []uint32, keep func(entry *seriesEntry)
 	b.len -= removed
 	b.stale += removed
 	b.removals++
+	b.groupsChanged.Add(1)
 	// A column is by the position of the series in its group, which moved in the groups that lost series.
 	b.columnsLock.Lock()
 	for key, column := range b.columns {
@@ -929,6 +938,7 @@ func (b *seriesByName) installPostings(built *seriesByName, snapshot postingsSna
 	b.idEpoch++
 	// What headLabels derived from the refs is by their position.
 	b.removals++
+	b.groupsChanged.Add(1)
 	return true
 }
 

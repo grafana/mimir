@@ -10,6 +10,7 @@ import (
 	"math/bits"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/grafana/mimir/pkg/storage/mimirengine/chunks"
@@ -1121,6 +1122,21 @@ func (s *Store) LabelNames(start, end int64, matchers []LabelMatcher) ([]string,
 // labelNamesIn returns the label names of the matching series the window sees.
 func (s *Store) labelNamesIn(window labelWindow, compiled []compiledMatcher) map[string]struct{} {
 	perShard := make([]map[string]struct{}, len(s.shards))
+	// The cold blocks' names of a lookup without matchers whose window has the head, kept for the lookups of the same
+	// window after, like their values: "" is no label's.
+	fast := len(compiled) == 0 && window.head
+	var coldKey coldValuesKey
+	var coldChanges []uint64
+	var cachedCold []string
+	coldCached := false
+	if fast {
+		coldKey, coldChanges = coldValuesKey{window: keyOfWindow(window)}, s.coldChanges()
+		cachedCold, coldCached = s.cachedColdValues(coldKey, coldChanges, 0)
+	}
+	var coldPerShard []map[string]struct{}
+	if fast && !coldCached {
+		coldPerShard = make([]map[string]struct{}, len(s.shards))
+	}
 	s.perShardWithColdMaybeParallel(!window.head || len(compiled) > 0, func(shard int, t *tenant, read *shardRead) {
 		names := map[string]struct{}{}
 		perShard[shard] = names
@@ -1192,6 +1208,13 @@ func (s *Store) labelNamesIn(window labelWindow, compiled []compiledMatcher) map
 		}
 		read.headDone()
 		cold := read.cold
+		if fast {
+			if !coldCached {
+				coldPerShard[shard] = map[string]struct{}{}
+				window.coldLabelNames(cold, s.tenantID, coldPerShard[shard])
+			}
+			return
+		}
 		if len(compiled) == 0 {
 			window.coldLabelNames(cold, s.tenantID, names)
 			return
@@ -1223,7 +1246,25 @@ func (s *Store) labelNamesIn(window labelWindow, compiled []compiledMatcher) map
 			}
 		}
 	})
-	return mergeSets(perShard)
+	merged := mergeSets(perShard)
+	if fast {
+		if !coldCached {
+			coldNames := map[string]struct{}{}
+			for _, names := range coldPerShard {
+				for name := range names {
+					// Cold blocks' names are their memory, which goes with them.
+					coldNames[labels.Name(labels.Intern(name))] = struct{}{}
+				}
+			}
+			cachedCold = sortedKeys(coldNames)
+			// Interned already.
+			s.keepColdValues(coldKey, coldChanges, cachedCold, 0, cachedCold)
+		}
+		for _, name := range cachedCold {
+			merged[name] = struct{}{}
+		}
+	}
+	return merged
 }
 
 // labelValuesHook runs with the sets of values found in each shard, once the shards are unlocked, for tests.
@@ -1283,29 +1324,67 @@ func (s *Store) LabelValuesLimited(name string, start, end int64, matchers []Lab
 func (s *Store) labelValuesIn(window labelWindow, name string, id uint32, known bool, compiled []compiledMatcher, limit int) [][]string {
 	perShard := make([]map[string]struct{}, len(s.shards))
 	sortedPerShard := make([][][]string, len(s.shards))
+	// Every shard's metric names of the groups with a series in the head, merged once for the lookups after, as the
+	// TSDB's index has them: merging the shards' for each lookup took twenty times its lookup.
+	var headNames []*headMetricNameGroups
+	if len(compiled) == 0 && window.head && name == metricNameLabel {
+		headNames = make([]*headMetricNameGroups, len(s.shards))
+	}
+	// The cold blocks' values of a lookup the head's caches answer, merged over the shards once for the lookups of the
+	// same window after: merging every shard's blocks' lists took most of such a lookup.
+	fast := len(compiled) == 0 && window.head && (known || name == metricNameLabel)
+	var coldKey coldValuesKey
+	var coldChanges []uint64
+	var cachedCold []string
+	coldCached := false
+	if fast {
+		coldKey, coldChanges = coldValuesKey{name: name, window: keyOfWindow(window)}, s.coldChanges()
+		cachedCold, coldCached = s.cachedColdValues(coldKey, coldChanges, limit)
+	}
+	var coldPerShard [][][]string
+	if fast && !coldCached {
+		coldPerShard = make([][][]string, len(s.shards))
+	}
+	// Whether a shard's cold values are missing from coldPerShard, which then isn't kept.
+	var coldPartial atomic.Bool
+	shardCold := func(shard int, read *shardRead, enough bool) {
+		if coldCached {
+			return
+		}
+		if enough {
+			coldPartial.Store(true)
+			return
+		}
+		values := map[string]struct{}{}
+		var lists [][]string
+		window.coldLabelValuesInto(read.cold, s.tenantID, name, compiled, values, valueLimit(limit), &lists)
+		if len(values) > 0 {
+			lists = append(lists, sortedKeys(values))
+		}
+		coldPerShard[shard] = lists
+	}
 	s.perShardWithColdParallel(func(shard int, t *tenant, read *shardRead) {
 		if len(compiled) == 0 && window.head && name == metricNameLabel {
-			head := t.series.headMetricNames(&window, limit)
-			sortedPerShard[shard] = [][]string{head}
-			values := map[string]struct{}{}
-			perShard[shard] = values
-			read.headDone()
-			if limit <= 0 || len(head) < limit {
-				window.coldLabelValuesInto(read.cold, s.tenantID, name, compiled, values, valueLimit(limit), &sortedPerShard[shard])
+			groups := t.series.headMetricNameGroups()
+			headNames[shard] = groups
+			var lists [][]string
+			if evicted := t.series.evictedOnlyNames(groups, &window); len(evicted) > 0 {
+				lists = append(lists, evicted)
 			}
+			sortedPerShard[shard] = lists
+			read.headDone()
+			shardCold(shard, read, limit > 0 && len(groups.names) >= limit)
 			return
 		}
 		if len(compiled) == 0 && known && window.head && name != metricNameLabel {
 			if sorted, ok := t.series.headLabelValuesSorted(id, s.evictEpoch.Load()); ok {
 				sortedPerShard[shard] = [][]string{sorted}
-				values := map[string]struct{}{}
-				perShard[shard] = values
 				read.headDone()
-				if limit <= 0 || len(sorted) < limit {
-					window.coldLabelValuesInto(read.cold, s.tenantID, name, compiled, values, valueLimit(limit), &sortedPerShard[shard])
-				}
+				shardCold(shard, read, limit > 0 && len(sorted) >= limit)
 				return
 			}
+			// The lookup of the shard below finds its cold values itself.
+			coldPartial.Store(true)
 		}
 		size := 0
 		if len(compiled) == 0 && known && int(id) < len(t.series.postings) {
@@ -1355,10 +1434,50 @@ func (s *Store) labelValuesIn(window labelWindow, name string, id uint32, known 
 	}
 	merged := mergeSets(perShard)
 	lists := [][]string{sortedKeys(merged)}
+	var head []string
+	if slices.ContainsFunc(headNames, func(groups *headMetricNameGroups) bool { return groups != nil }) {
+		head = s.mergedHeadMetricNames(headNames)
+		lists = append(lists, head)
+	}
+	if fast {
+		if !coldCached {
+			var all [][]string
+			for _, shardLists := range coldPerShard {
+				all = append(all, shardLists...)
+			}
+			cachedCold = mergeSorted(all, limit)
+			if !coldPartial.Load() {
+				s.keepColdValues(coldKey, coldChanges, cachedCold, limit, head)
+			}
+		}
+		lists = append(lists, cachedCold)
+	}
 	for _, shardLists := range sortedPerShard {
 		lists = append(lists, shardLists...)
 	}
 	return lists
+}
+
+// mergedHeadMetricNames are the shards' metric names of the groups with a series in the head, merged.
+type mergedHeadMetricNames struct {
+	shards []*headMetricNameGroups
+	names  []string
+}
+
+// mergedHeadMetricNames returns the union of the shards' groups' names, merging them only when a shard's changed.
+func (s *Store) mergedHeadMetricNames(shards []*headMetricNameGroups) []string {
+	if found := s.headMetricNames.Load(); found != nil && slices.Equal(found.shards, shards) {
+		return found.names
+	}
+	lists := make([][]string, 0, len(shards))
+	for _, groups := range shards {
+		if groups != nil {
+			lists = append(lists, groups.names)
+		}
+	}
+	merged := &mergedHeadMetricNames{shards: shards, names: mergeSorted(lists, 0)}
+	s.headMetricNames.Store(merged)
+	return merged.names
 }
 
 // headLabelNames returns the names of a shard's series without visiting them, when no matcher
@@ -1526,4 +1645,64 @@ func cmpStrings(a, b string) int {
 		return 1
 	}
 	return 0
+}
+
+// coldValuesKey is what the cold values of a lookup without matchers whose window has the head are by.
+type coldValuesKey struct {
+	name   string
+	window windowKey
+}
+
+// coldValues are the cold values of a lookup, as of the shards' cold blocks' changes: all of them, or as many as the
+// limit of the lookup that found them.
+type coldValues struct {
+	changes  []uint64
+	values   []string
+	complete bool
+}
+
+// maxColdValues is how many lookups' cold values the store keeps: windows move on with the ranges.
+const maxColdValues = 256
+
+// coldChanges returns the changes of the shards' cold blocks.
+func (s *Store) coldChanges() []uint64 {
+	changes := make([]uint64, len(s.shards))
+	for i, shard := range s.shards {
+		changes[i] = shard.cold.changes.Load()
+	}
+	return changes
+}
+
+// cachedColdValues returns the kept cold values of key, if the cold blocks didn't change since and they are as many as
+// a lookup with limit needs.
+func (s *Store) cachedColdValues(key coldValuesKey, changes []uint64, limit int) ([]string, bool) {
+	byKey := s.coldValues.Load()
+	if byKey == nil {
+		return nil, false
+	}
+	found, ok := (*byKey)[key]
+	if !ok || !slices.Equal(found.changes, changes) || !found.complete && (limit <= 0 || len(found.values) < limit) {
+		return nil, false
+	}
+	return found.values, true
+}
+
+// keepColdValues keeps values as key's, copying them from the cold blocks, which merges and retention close: from head
+// instead when it has them.
+func (s *Store) keepColdValues(key coldValuesKey, changes []uint64, values []string, limit int, head []string) {
+	for i, value := range values {
+		values[i] = intern([][]string{head}, value)
+	}
+	s.coldValuesMu.Lock()
+	defer s.coldValuesMu.Unlock()
+	next := map[coldValuesKey]*coldValues{}
+	if byKey := s.coldValues.Load(); byKey != nil && len(*byKey) < maxColdValues {
+		for k, kept := range *byKey {
+			if slices.Equal(kept.changes, changes) {
+				next[k] = kept
+			}
+		}
+	}
+	next[key] = &coldValues{changes: changes, values: values, complete: limit <= 0 || len(values) < limit}
+	s.coldValues.Store(&next)
 }

@@ -394,3 +394,100 @@ func BenchmarkRangeLabelFirstLookupsConcurrently(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkHeadWindowLabelLookups is the label browsers' lookups of the last hour, which the head's index answers with
+// the series that left it for being idle, of an engine with as many shards as an ingester's, and metric names a
+// limited lookup has to merge many of.
+func BenchmarkHeadWindowLabelLookups(b *testing.B) {
+	const hour = int64(3_600_000)
+	for _, backend := range []string{"prometheus", "mimirengine"} {
+		b.Run(backend, func(b *testing.B) {
+			head := labelRequestHeadWith(b, backend, 100_000, 64, 12_000)
+			for _, label := range []string{"", "__name__", "service_name"} {
+				b.Run("label="+map[bool]string{true: "names", false: label}[label == ""], func(b *testing.B) {
+					b.ReportAllocs()
+					for b.Loop() {
+						q, err := head.Querier(5*hour, 6*hour)
+						if err != nil {
+							b.Fatal(err)
+						}
+						if label == "" {
+							_, _, err = q.LabelNames(b.Context(), nil)
+						} else {
+							_, _, err = q.LabelValues(b.Context(), label, &storage.LabelHints{Limit: 10000})
+						}
+						if err = errors.Join(err, q.Close()); err != nil {
+							b.Fatal(err)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// The head windows' lookups keep the cold blocks' labels and the shards' merged metric names, which follow the series
+// leaving the head for the cold blocks, idle or by head compaction, coming back, and new metric names.
+func TestHeadWindowLabelCachesFollowChanges(t *testing.T) {
+	engine, now := pastWindowEngine(t, 400)
+	const step = 15 * 60_000
+	for round := range 12 {
+		for _, window := range [][2]int64{{now - 60_000, now}, {now - 3_600_000, now}, {now - 3*3_600_000, now}} {
+			// Twice: the first lookup keeps what the second finds.
+			for range 2 {
+				unfiltered, checked := unfilteredAndChecked(t, engine, window[0], window[1], "__name__", "job", "pod")
+				require.Equal(t, checked, unfiltered, "round %d window %v", round, window)
+			}
+		}
+		now += step
+		app := engine.Appender(t.Context())
+		for n := range 400 {
+			// Series stop and come back, under metric names that come and go.
+			if (n+round)%3 == 0 {
+				continue
+			}
+			lset := promlabels.FromStrings("__name__", fmt.Sprintf("metric_%d", (n+round*7)%60), "job", fmt.Sprintf("job-%d", n%10), "pod", fmt.Sprintf("pod-%d-%d", n, round/4))
+			_, err := app.Append(0, lset, 0, now, 1, nil, nil, storage.AppendV2Options{})
+			require.NoError(t, err)
+		}
+		// A metric name of a sample once, which only the cold blocks have once its series left the head.
+		_, err := app.Append(0, promlabels.FromStrings("__name__", fmt.Sprintf("once_%d", round), "job", fmt.Sprintf("once-%d", round)), 0, now, 1, nil, nil, storage.AppendV2Options{})
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+		require.NoError(t, engine.Compact(t.Context()))
+	}
+}
+
+// A series the head compaction takes to the cold blocks is still seen by the window it was seen by from the head, which
+// the kept cold labels of the window follow.
+func TestHeadWindowColdLabelsFollowTheHeadCompaction(t *testing.T) {
+	engine, err := OpenEngine(t.TempDir(), "tenant", EngineOptions{Shards: 4, TimelyCompaction: true, SecondaryHashFunction: secondaryHash})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, engine.Close()) })
+	const step, hour = 15 * 60_000, 3_600_000
+	appendUpTo := func(from, to int64) {
+		for at := from; at <= to; at += step {
+			app := engine.Appender(t.Context())
+			_, err := app.Append(0, promlabels.FromStrings("__name__", "up", "pod", "steady"), 0, at, 1, nil, nil, storage.AppendV2Options{})
+			require.NoError(t, err)
+			if at <= hour {
+				_, err = app.Append(0, promlabels.FromStrings("__name__", "gone", "pod", "leaving"), 0, at, 1, nil, nil, storage.AppendV2Options{})
+				require.NoError(t, err)
+			}
+			require.NoError(t, app.Commit())
+			require.NoError(t, engine.Compact(t.Context()))
+		}
+	}
+	lookups := func() {
+		for range 2 {
+			unfiltered, checked := unfilteredAndChecked(t, engine, 0, 3*hour, "__name__", "pod")
+			require.Equal(t, checked, unfiltered)
+			require.Contains(t, unfiltered["__name__"], "gone")
+		}
+	}
+	appendUpTo(0, 3*hour)
+	lookups()
+	appendUpTo(3*hour+step, 4*hour+hour/2)
+	require.Equal(t, int64(2*hour), engine.store.headView().truncatedTo-engine.store.headView().truncatedTo%(2*hour))
+	lookups()
+}
