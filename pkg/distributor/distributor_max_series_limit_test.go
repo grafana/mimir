@@ -250,7 +250,7 @@ func TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartmen
 	now := time.Now()
 	router := compartmentsTestRouter(numCompartments)
 
-	const metricA, metricC = "metric_a", "metric_c"
+	const metricA, metricC = "metric_a", "metric_d"
 	compartmentA := int32(router.CompartmentForMetric(userID, metricA))
 	compartmentC := int32(router.CompartmentForMetric(userID, metricC))
 	require.NotEqual(t, compartmentA, compartmentC)
