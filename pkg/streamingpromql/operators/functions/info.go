@@ -106,6 +106,12 @@ type infoOutputIndex struct {
 type infoGroupWalker struct {
 	signature *infoSignature
 
+	// requestedDataLabels are the sorted unique non-__name__ label names requested by the data-label
+	// selector, or empty when all data labels are requested.
+	requestedDataLabels []string
+	// hashBuf is a reusable buffer for HashForLabels when requestedDataLabels is non-empty.
+	hashBuf []byte
+
 	// nextSamples is indexed by infoSeriesIndex: the index of the next sample to read from each info series.
 	nextSamples []int
 
@@ -134,6 +140,7 @@ func (w *infoGroupWalker) reset(signature *infoSignature, metricCount int) {
 	w.winners = resizeAndClear(w.winners, metricCount)
 	w.previousWinners = resizeAndClear(w.previousWinners, metricCount)
 	w.started = false
+	w.hash = ""
 }
 
 func resizeAndClear[T any](s []T, size int) []T {
@@ -180,9 +187,20 @@ func (w *infoGroupWalker) next() (ts int64, changed bool, ok bool, err error) {
 		winner := &w.winners[series.metricIndex]
 
 		// If a series of the same info metric has a sample at this timestamp too, keep the one with the newest
-		// original timestamp. Error out if the original timestamps are the same.
+		// original timestamp. Error out if the original timestamps are the same, unless the selector requested
+		// specific data labels and both series agree on all of them.
 		if winner.series != noInfoSeries {
 			if winner.originalT == originalT {
+				agree := len(w.requestedDataLabels) > 0
+				for _, name := range w.requestedDataLabels {
+					if w.signature.series[winner.series].labels.Get(name) != series.labels.Get(name) {
+						agree = false
+						break
+					}
+				}
+				if agree {
+					continue
+				}
 				return 0, false, false, fmt.Errorf("found duplicate series for info metric: existing %s, new %s, @ %d (%s)", w.signature.series[winner.series].labels.String(), series.labels.String(), ts, model_timestamp.Time(ts).Format(time.RFC3339Nano))
 			} else if winner.originalT > originalT {
 				continue
@@ -192,25 +210,29 @@ func (w *infoGroupWalker) next() (ts int64, changed bool, ok bool, err error) {
 		*winner = infoMetricWinner{series: infoSeriesIndex(seriesIndex), originalT: originalT}
 	}
 
-	// The group only depends on which series are chosen, not on their original timestamps.
-	changed = !w.started
+	// The group only depends on which series are chosen (and, when data labels are constrained,
+	// their values for those labels), not on their original timestamps.
+	winnersChanged := !w.started
 	for metricIndex, winner := range w.winners {
 		if winner.series != w.previousWinners[metricIndex] {
-			changed = true
+			winnersChanged = true
 			break
 		}
 	}
-	w.started = true
 
-	if changed {
+	if winnersChanged {
 		w.labelSets = w.labelSets[:0]
 		for _, winner := range w.winners {
 			if winner.series != noInfoSeries {
 				w.labelSets = append(w.labelSets, w.signature.series[winner.series].labels)
 			}
 		}
-		w.hash = makeLabelSetsHash(w.labelSets)
+		var newHash string
+		newHash, w.hashBuf = makeLabelSetsHash(w.labelSets, w.requestedDataLabels, w.hashBuf)
+		changed = !w.started || newHash != w.hash
+		w.hash = newHash
 	}
+	w.started = true
 
 	return ts, changed, true, nil
 }
@@ -516,8 +538,19 @@ func (f *InfoFunction) processSamplesFromInfoSeries(ctx context.Context, infoMet
 		allSeries = allSeries[signature.remainingSeries:]
 	}
 
+	// Extract sorted unique data label names (excluding __name__) requested by the selector.
+	// An empty slice means all data labels are requested.
+	var requestedDataLabels []string
+	for _, m := range f.Info.Selector.Matchers {
+		if m.Name != model.MetricNameLabel {
+			requestedDataLabels = append(requestedDataLabels, m.Name)
+		}
+	}
+	slices.Sort(requestedDataLabels)
+	requestedDataLabels = slices.Compact(requestedDataLabels)
+
 	hashIDs := map[string]labelSetsHashID{innerSeriesKey: innerSeriesHashID}
-	var walker infoGroupWalker
+	walker := infoGroupWalker{requestedDataLabels: requestedDataLabels}
 
 	for i, metadata := range infoMetadata {
 		// Read all samples for this info series.
@@ -622,22 +655,34 @@ func (s *infoSignature) complete(walker *infoGroupWalker, metricCount int, inter
 }
 
 // makeLabelSetsHash creates a hash string to identify a unique set of label sets.
-// The result is independent of the order of labelSets.
-func makeLabelSetsHash(labelSets []labels.Labels) string {
+// When requestedDataLabels is non-empty (sorted ascending), only those labels are hashed so
+// info series that differ solely on unrequested labels share one group rather than splitting
+// output series with identical projected labels. The result is independent of the order of labelSets.
+func makeLabelSetsHash(labelSets []labels.Labels, requestedDataLabels []string, buf []byte) (string, []byte) {
 	length := len(labelSets)
 	if length == 0 {
-		return innerSeriesKey
+		return innerSeriesKey, buf
 	}
 
 	if length == 1 {
 		// Common case: a single info series contributes labels. Avoid the slice allocation and
 		// sort of the general path.
-		return strconv.FormatUint(labelSets[0].Hash(), 16)
+		var h uint64
+		if len(requestedDataLabels) == 0 {
+			h = labelSets[0].Hash()
+		} else {
+			h, buf = labelSets[0].HashForLabels(buf, requestedDataLabels...)
+		}
+		return strconv.FormatUint(h, 16), buf
 	}
 
 	hashArr := make([]uint64, length)
-	for i, labels := range labelSets {
-		hashArr[i] = labels.Hash()
+	for i, ls := range labelSets {
+		if len(requestedDataLabels) == 0 {
+			hashArr[i] = ls.Hash()
+		} else {
+			hashArr[i], buf = ls.HashForLabels(buf, requestedDataLabels...)
+		}
 	}
 
 	slices.Sort(hashArr)
@@ -650,7 +695,7 @@ func makeLabelSetsHash(labelSets []labels.Labels) string {
 		b = strconv.AppendUint(b, h, 16)
 	}
 
-	return string(b)
+	return string(b), buf
 }
 
 // identifyIgnoreSeries marks inner series that are info metrics and are to be ignored.

@@ -93,6 +93,9 @@ func TestInfoFunction_SignatureKey(t *testing.T) {
 func TestInfoGroupWalker(t *testing.T) {
 	targetInfo := labels.FromStrings("__name__", "target_info", "instance", "a", "job", "1", "env", "prod")
 	updatedTargetInfo := labels.FromStrings("__name__", "target_info", "instance", "a", "job", "1", "env", "staging")
+	targetInfoExtraOne := labels.FromStrings("__name__", "target_info", "instance", "a", "job", "1", "env", "prod", "extra", "one")
+	targetInfoExtraTwo := labels.FromStrings("__name__", "target_info", "instance", "a", "job", "1", "env", "prod", "extra", "two")
+	targetInfoNoEnv := labels.FromStrings("__name__", "target_info", "instance", "a", "job", "1", "extra", "two")
 	buildInfo := labels.FromStrings("__name__", "build_info", "instance", "a", "job", "1", "version", "1")
 
 	// samples returns info series samples at the given timestamps, with original sample timestamps (in seconds, as
@@ -112,10 +115,11 @@ func TestInfoGroupWalker(t *testing.T) {
 	}
 
 	testCases := map[string]struct {
-		series        []infoSeries
-		metricCount   int
-		expectedSteps []step
-		expectedError string
+		series              []infoSeries
+		metricCount         int
+		requestedDataLabels []string
+		expectedSteps       []step
+		expectedError       string
 	}{
 		"one series": {
 			series:      []infoSeries{{labels: targetInfo, metricIndex: 0, floats: samples(0, 1000, 2000, 3000)}},
@@ -158,6 +162,45 @@ func TestInfoGroupWalker(t *testing.T) {
 			},
 			expectedError: `found duplicate series for info metric: existing {__name__="target_info", env="prod", instance="a", job="1"}, new {__name__="target_info", env="staging", instance="a", job="1"}, @ 2000 (1970-01-01T00:00:02Z)`,
 		},
+		"series of the same info metric with the same original timestamp agreeing on requested data labels": {
+			series: []infoSeries{
+				{labels: targetInfoExtraOne, metricIndex: 0, floats: samples(0, 1000, 2000)},
+				{labels: targetInfoExtraTwo, metricIndex: 0, floats: samples(0, 2000, 3000)},
+			},
+			metricCount:         1,
+			requestedDataLabels: []string{"env"},
+			expectedSteps: []step{
+				{t: 1000, changed: true, labelSets: []labels.Labels{targetInfoExtraOne}},
+				// Agreeing tie at 2000 keeps the existing winner, and switching to the second
+				// agreeing series at 3000 keeps the same projected group hash (changed: false).
+				{t: 2000},
+				{t: 3000},
+			},
+		},
+		"series of the same info metric with the same original timestamp disagreeing on a requested data label": {
+			series: []infoSeries{
+				{labels: targetInfoExtraOne, metricIndex: 0, floats: samples(0, 1000, 2000)},
+				{labels: targetInfoExtraTwo, metricIndex: 0, floats: samples(0, 2000)},
+			},
+			metricCount:         1,
+			requestedDataLabels: []string{"env", "extra"},
+			expectedSteps: []step{
+				{t: 1000, changed: true, labelSets: []labels.Labels{targetInfoExtraOne}},
+			},
+			expectedError: `found duplicate series for info metric: existing {__name__="target_info", env="prod", extra="one", instance="a", job="1"}, new {__name__="target_info", env="prod", extra="two", instance="a", job="1"}, @ 2000 (1970-01-01T00:00:02Z)`,
+		},
+		"series of the same info metric with the same original timestamp: present vs absent requested data label": {
+			series: []infoSeries{
+				{labels: targetInfoExtraOne, metricIndex: 0, floats: samples(0, 1000, 2000)},
+				{labels: targetInfoNoEnv, metricIndex: 0, floats: samples(0, 2000)},
+			},
+			metricCount:         1,
+			requestedDataLabels: []string{"env"},
+			expectedSteps: []step{
+				{t: 1000, changed: true, labelSets: []labels.Labels{targetInfoExtraOne}},
+			},
+			expectedError: `found duplicate series for info metric: existing {__name__="target_info", env="prod", extra="one", instance="a", job="1"}, new {__name__="target_info", extra="two", instance="a", job="1"}, @ 2000 (1970-01-01T00:00:02Z)`,
+		},
 		"series of different info metrics are used together": {
 			series: []infoSeries{
 				{labels: targetInfo, metricIndex: 0, floats: samples(0, 1000, 2000)},
@@ -174,7 +217,7 @@ func TestInfoGroupWalker(t *testing.T) {
 
 	for name, testCase := range testCases {
 		t.Run(name, func(t *testing.T) {
-			var walker infoGroupWalker
+			walker := infoGroupWalker{requestedDataLabels: testCase.requestedDataLabels}
 			walker.reset(&infoSignature{series: testCase.series}, testCase.metricCount)
 
 			var actualSteps []step
@@ -192,7 +235,8 @@ func TestInfoGroupWalker(t *testing.T) {
 				s := step{t: ts, changed: changed}
 				if changed {
 					s.labelSets = slices.Clone(walker.labelSets)
-					require.Equal(t, makeLabelSetsHash(s.labelSets), walker.hash)
+					expectedHash, _ := makeLabelSetsHash(s.labelSets, testCase.requestedDataLabels, nil)
+					require.Equal(t, expectedHash, walker.hash)
 				}
 				actualSteps = append(actualSteps, s)
 			}
@@ -205,6 +249,8 @@ func TestInfoGroupWalker(t *testing.T) {
 func TestInfoSignature_CompleteAndInfoGroupLookup(t *testing.T) {
 	targetInfo := labels.FromStrings("__name__", "target_info", "instance", "a", "job", "1", "env", "prod")
 	updatedTargetInfo := labels.FromStrings("__name__", "target_info", "instance", "a", "job", "1", "env", "staging")
+	targetInfoExtraOne := labels.FromStrings("__name__", "target_info", "instance", "a", "job", "1", "env", "prod", "extra", "one")
+	targetInfoExtraTwo := labels.FromStrings("__name__", "target_info", "instance", "a", "job", "1", "env", "prod", "extra", "two")
 	buildInfo := labels.FromStrings("__name__", "build_info", "instance", "a", "job", "1", "version", "1")
 
 	type series struct {
@@ -215,8 +261,9 @@ func TestInfoSignature_CompleteAndInfoGroupLookup(t *testing.T) {
 	}
 
 	testCases := map[string]struct {
-		series      []series
-		metricCount int
+		series              []series
+		metricCount         int
+		requestedDataLabels []string
 		// expected is the group at each step of the query, from 0 to 6000: nil if inner series are not enriched.
 		expected map[int64][]labels.Labels
 	}{
@@ -267,6 +314,19 @@ func TestInfoSignature_CompleteAndInfoGroupLookup(t *testing.T) {
 				4000: {buildInfo},
 			},
 		},
+		"series of the same info metric differing only on unrequested labels share one group": {
+			series: []series{
+				{labels: targetInfoExtraOne, timestamps: []int64{1000, 2000}},
+				{labels: targetInfoExtraTwo, timestamps: []int64{2000, 3000}},
+			},
+			metricCount:         1,
+			requestedDataLabels: []string{"env"},
+			expected: map[int64][]labels.Labels{
+				1000: {targetInfoExtraOne},
+				2000: {targetInfoExtraOne},
+				3000: {targetInfoExtraTwo},
+			},
+		},
 	}
 
 	for name, testCase := range testCases {
@@ -283,7 +343,7 @@ func TestInfoSignature_CompleteAndInfoGroupLookup(t *testing.T) {
 			}
 
 			hashIDs := map[string]labelSetsHashID{innerSeriesKey: innerSeriesHashID}
-			var walker infoGroupWalker
+			walker := infoGroupWalker{requestedDataLabels: testCase.requestedDataLabels}
 			// The query has a step of one second.
 			require.NoError(t, signature.complete(&walker, testCase.metricCount, time.Second.Milliseconds(), hashIDs, tracker))
 
@@ -296,13 +356,15 @@ func TestInfoSignature_CompleteAndInfoGroupLookup(t *testing.T) {
 				if !exists {
 					return innerSeriesHashID
 				}
-				hashID, exists := hashIDs[makeLabelSetsHash(group)]
+				groupHash, _ := makeLabelSetsHash(group, testCase.requestedDataLabels, nil)
+				hashID, exists := hashIDs[groupHash]
 				require.True(t, exists, "group at timestamp %d not interned", ts)
 				return hashID
 			}
 
 			for _, group := range testCase.expected {
-				require.Contains(t, signature.labelSetsByHash, makeLabelSetsHash(group))
+				groupHash, _ := makeLabelSetsHash(group, testCase.requestedDataLabels, nil)
+				require.Contains(t, signature.labelSetsByHash, groupHash)
 			}
 
 			// Look up every step, and subsets of steps, as NextSeries does for inner series with gaps.
