@@ -146,11 +146,13 @@ var testCasesPropagateMatchersWithData = map[string]string{
 	`label_replace(up{foo="bar"}, "zoo", "$1", "faf", "(.*)") + label_replace(down{baz="fob"}, "zoo", "$1", "faf", "(.*)")`: `label_replace(up{foo="bar"}, "zoo", "$1", "faf", "(.*)") + label_replace(down{baz="fob"}, "zoo", "$1", "faf", "(.*)")`,
 	`info(up{foo="bar"}) + info(down{baz="fob"})`: `info(up{foo="bar"}) + info(down{baz="fob"})`,
 
-	// Sorting functions keep all labels, so matchers propagate through them.
-	`sort(up{foo="bar"}) + sort_desc(down{baz="fob"})`:                                 `sort(up{foo="bar", baz="fob"}) + sort_desc(down{baz="fob", foo="bar"})`,
+	// sort_by_label() and sort_by_label_desc() keep all labels and give the same order to the series that are left, so matchers propagate through them.
 	`sort_by_label(up{foo="bar"}, "boo") + sort_by_label_desc(down{baz="fob"}, "faf")`: `sort_by_label(up{foo="bar", baz="fob"}, "boo") + sort_by_label_desc(down{baz="fob", foo="bar"}, "faf")`,
-	`sort(up{foo="bar"} * down) / left`:                                                `sort(up{foo="bar"} * down{foo="bar"}) / left{foo="bar"}`,
-	`up{foo="bar"} + (sort(left) * on() group_left() threshold)`:                       `up{foo="bar"} + (sort(left{foo="bar"}) * on() group_left() threshold)`,
+	`sort_by_label(up{foo="bar"} * down, "boo") / left`:                                `sort_by_label(up{foo="bar"} * down{foo="bar"}, "boo") / left{foo="bar"}`,
+	`up{foo="bar"} + (sort_by_label(left, "boo") * on() group_left() threshold)`:       `up{foo="bar"} + (sort_by_label(left{foo="bar"}, "boo") * on() group_left() threshold)`,
+	// sort() and sort_desc() can give a different order to series with equal values when the input changes, so matchers don't propagate through them.
+	`sort(up{foo="bar"}) + sort_desc(down{baz="fob"})`: `sort(up{foo="bar"}) + sort_desc(down{baz="fob"})`,
+	`sort(up{foo="bar"} * down) / left`:                `sort(up{foo="bar"} * down{foo="bar"}) / left`,
 
 	// Ensure matchers are propagated across different kinds of nested expressions.
 
