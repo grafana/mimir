@@ -140,7 +140,7 @@ func TestIngester_LabelValueBytesMetrics_InstanceLimitFallback(t *testing.T) {
 	require.Equal(t, 0, testutil.CollectAndCount(registry, "cortex_ingester_label_value_bytes_over_threshold"))
 }
 
-// The per-tenant threshold, including the flag default, wins over the instance limit.
+// A per-tenant threshold above 0 wins over the instance limit.
 func TestIngester_LabelValueBytesMetrics_TenantThresholdWinsOverInstanceLimit(t *testing.T) {
 	const userID = "test"
 
