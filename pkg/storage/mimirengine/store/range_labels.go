@@ -3,10 +3,13 @@
 package store
 
 import (
+	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/grafana/mimir/pkg/storage/mimirengine/labels"
 )
@@ -125,7 +128,9 @@ func (s *Store) closedLabels(view headView, w labelWindow) ([]*rangeLabels, labe
 // buildMissingRangeLabels builds the sets of the ranges starting at missing and keeps those nothing changed meanwhile.
 func (s *Store) buildMissingRangeLabels(missing []int64, rangeMs int64, prunes uint64, blocks []emulatedBlock, shared []*rangeLabels) {
 	defer s.rangeLabels.builds.Done()
+	began := time.Now()
 	built := s.buildRangeLabels(missing, rangeMs, prunes, blocks, shared)
+	fmt.Fprintf(os.Stderr, "phase=range_labels_built tenant=%s ranges=%d first_ms=%d duration_ms=%d\n", s.tenantID, len(missing), missing[0], time.Since(began).Milliseconds())
 	c := &s.rangeLabels
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -207,7 +212,9 @@ func (s *Store) buildRangeLabels(starts []int64, rangeMs int64, prunes uint64, b
 		outOfOrder[i] = outOfOrderRanges(blocks, start, start+rangeMs-1)
 	}
 	perShard := make([][]rangeLabelsBuilder, len(s.shards))
-	s.perShardWithColdParallel(func(shard int, t *tenant, read *shardRead) {
+	// One shard after the other: a build is in the background, and a goroutine per shard took every core for the seconds
+	// a large tenant's build takes, which queries waited on.
+	s.perShardWithColdMaybeParallel(false, func(shard int, t *tenant, read *shardRead) {
 		builders := make([]rangeLabelsBuilder, len(starts))
 		for i := range builders {
 			builders[i].shared = shared
