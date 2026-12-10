@@ -4737,6 +4737,14 @@ The `limits` block configures default and per-tenant limits imposed by component
 # CLI flag: -distributor.merge-duplicate-timeseries
 [merge_duplicate_timeseries: <boolean> | default = false]
 
+# (experimental) Label name that marks series for native histogram with custom
+# buckets (NHCB) to classic histogram conversion. When set, the label is removed
+# from every series that carries it, and NHCB samples of those series are
+# converted into classic histogram _bucket, _count and _sum series. Empty
+# disables the conversion.
+# CLI flag: -distributor.nhcb-to-classic-conversion-label
+[nhcb_to_classic_conversion_label: <string> | default = ""]
+
 # Prometheus label to look for in samples to identify a Prometheus HA cluster.
 # CLI flag: -distributor.ha-tracker.cluster
 [ha_cluster_label: <string> | default = "cluster"]
