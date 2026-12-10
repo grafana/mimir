@@ -15,6 +15,7 @@ package sharding
 import (
 	"context"
 	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"sort"
@@ -324,7 +325,11 @@ func zzParse(t *testing.T, s string) parser.Expr {
 	return e
 }
 
+// zzTruncate shortens long regexps for readability. Set ZZ_FULL=1 to print them in full.
 func zzTruncate(s string) string {
+	if os.Getenv("ZZ_FULL") == "1" {
+		return s
+	}
 	return regexp.MustCompile(`"([^"]{22})[^"]+"`).ReplaceAllString(s, `"$1…"`)
 }
 
