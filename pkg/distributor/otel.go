@@ -338,10 +338,12 @@ func newOTLPParser(
 				case util.Lz4:
 					reader = io.NopCloser(lz4.NewReader(reader))
 				case util.Zstd:
-					reader, err = zstd.NewReader(reader)
+					zstdReader, err := zstd.NewReader(reader)
 					if err != nil {
 						return exportReq, 0, errors.Wrap(err, "create zstd reader")
 					}
+					defer zstdReader.Close()
+					reader = zstdReader
 				}
 
 				reader = http.MaxBytesReader(nil, io.NopCloser(reader), int64(maxRecvMsgSize))
@@ -960,10 +962,11 @@ func translateBucketsLayout(spans []prompb.BucketSpan, deltas []int64) (int32, [
 	deltaIdx := 0
 	currCount := int64(0)
 
-	// set offset of the first span to 0 to simplify translation
-	spans[0].Offset = 0
-	for _, span := range spans {
-		bucketIdx += int(span.Offset)
+	for s, span := range spans {
+		// The offset of the first span is the offset of the OTLP buckets, rather than a gap.
+		if s > 0 {
+			bucketIdx += int(span.Offset)
+		}
 		for i := 0; i < int(span.GetLength()); i++ {
 			currCount += deltas[deltaIdx]
 			buckets[bucketIdx] = uint64(currCount)

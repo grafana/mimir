@@ -44,6 +44,49 @@ func TestConfig_Validate(t *testing.T) {
 				cfg.KafkaConfig.Topic = "test"
 			},
 		},
+		"should pass if the ApiVersions max version is 0": {
+			setup: func(cfg *Config) {
+				cfg.Enabled = true
+				cfg.KafkaConfig.Address = flagext.StringSliceCSV{"localhost"}
+				cfg.KafkaConfig.Topic = "test"
+				cfg.KafkaConfig.APIVersionsMaxVersion = 0
+			},
+		},
+		"should fail if the ApiVersions max version is negative": {
+			setup: func(cfg *Config) {
+				cfg.Enabled = true
+				cfg.KafkaConfig.Address = flagext.StringSliceCSV{"localhost"}
+				cfg.KafkaConfig.Topic = "test"
+				cfg.KafkaConfig.APIVersionsMaxVersion = -1
+			},
+			expectedErr: ErrInvalidAPIVersionsMaxVersion,
+		},
+		"should fail if the ApiVersions max version is higher than the Kafka client supports": {
+			setup: func(cfg *Config) {
+				cfg.Enabled = true
+				cfg.KafkaConfig.Address = flagext.StringSliceCSV{"localhost"}
+				cfg.KafkaConfig.Topic = "test"
+				cfg.KafkaConfig.APIVersionsMaxVersion = supportedAPIVersionsMaxVersion() + 1
+			},
+			expectedErr: ErrInvalidAPIVersionsMaxVersion,
+		},
+		"should pass if the max decompress batch bytes is 0": {
+			setup: func(cfg *Config) {
+				cfg.Enabled = true
+				cfg.KafkaConfig.Address = flagext.StringSliceCSV{"localhost"}
+				cfg.KafkaConfig.Topic = "test"
+				cfg.KafkaConfig.MaxDecompressBatchBytes = 0
+			},
+		},
+		"should fail if the max decompress batch bytes is negative": {
+			setup: func(cfg *Config) {
+				cfg.Enabled = true
+				cfg.KafkaConfig.Address = flagext.StringSliceCSV{"localhost"}
+				cfg.KafkaConfig.Topic = "test"
+				cfg.KafkaConfig.MaxDecompressBatchBytes = -1
+			},
+			expectedErr: ErrInvalidMaxDecompressBatchBytes,
+		},
 		"should pass if backend is explicitly set to warpstream": {
 			setup: func(cfg *Config) {
 				cfg.Enabled = true
@@ -812,6 +855,8 @@ func TestKafkaConfig_ToWarpstreamClientOptions(t *testing.T) {
 	baseConfig := func() KafkaConfig {
 		return KafkaConfig{
 			Backend:                                KafkaBackendWarpstream,
+			ProducerMaxBatchSizeBytes:              producerBatchMaxBytes,
+			ProducerMaxRequestSizeBytes:            defaultProducerMaxRequestSizeBytes,
 			Address:                                []string{"a:9092", "b:9092"},
 			Topic:                                  "ingest",
 			ClientID:                               "client-1",
@@ -866,6 +911,19 @@ func TestKafkaConfig_ToWarpstreamClientOptions(t *testing.T) {
 		require.NoError(t, wsCfg.Validate())
 	})
 
+	t.Run("honors a custom batch size", func(t *testing.T) {
+		cfg := baseConfig()
+		cfg.ProducerMaxRecordSizeBytes = 900000
+		cfg.ProducerMaxBatchSizeBytes = 950000
+
+		opts, err := cfg.ToWarpstreamClientOptions()
+		require.NoError(t, err)
+
+		wsCfg := wgo.NewConfig(opts...)
+		assert.Equal(t, int32(950000), wsCfg.BatchMaxBytes)
+		require.NoError(t, wsCfg.Validate())
+	})
+
 	t.Run("honors a custom write timeout overhead", func(t *testing.T) {
 		cfg := baseConfig()
 		cfg.WriteTimeoutOverhead = time.Second
@@ -901,4 +959,49 @@ func TestKafkaConfig_ToWarpstreamClientOptions(t *testing.T) {
 		_, err := cfg.ToWarpstreamClientOptions()
 		require.Error(t, err)
 	})
+}
+
+func TestKafkaConfig_ProducerSizeLimits(t *testing.T) {
+	tests := []struct {
+		name                   string
+		record, batch, request int
+		backend                string
+		expectedErr            error
+	}{
+		{name: "defaults", record: maxProducerRecordDataBytesLimit, batch: producerBatchMaxBytes, request: defaultProducerMaxRequestSizeBytes},
+		{name: "sub-megabyte broker", record: 900000, batch: 950000, request: 1000000},
+		{name: "minimum positive record", record: 1, batch: 16385, request: 32769},
+		{name: "zero record", record: 0, batch: 950000, request: 1000000, expectedErr: ErrInvalidProducerMaxRecordSizeBytes},
+		{name: "record exceeds absolute ceiling", record: maxProducerRecordDataBytesLimit + 1, batch: producerBatchMaxBytes, request: defaultProducerMaxRequestSizeBytes, expectedErr: ErrInvalidProducerMaxRecordSizeBytes},
+		{name: "insufficient record framing", record: 950000 - 16383, batch: 950000, request: 1000000, expectedErr: ErrInvalidProducerSizeLimits},
+		{name: "insufficient request framing", record: 900000, batch: 950000, request: 950000 + 16383, expectedErr: ErrInvalidProducerSizeLimits},
+		{name: "batch at reader ceiling with framing allowance", record: 900000, batch: kafkaBrokerMaxReadBytes - producerSizeOverheadBytes, request: kafkaBrokerMaxReadBytes},
+		{name: "batch leaves insufficient fetch response framing", record: 900000, batch: kafkaBrokerMaxReadBytes - producerSizeOverheadBytes + 1, request: 1 << 30, expectedErr: ErrInvalidProducerSizeLimits},
+		{name: "batch reaches reader ceiling", record: 900000, batch: kafkaBrokerMaxReadBytes, request: 1 << 30, expectedErr: ErrInvalidProducerSizeLimits},
+		{name: "zero batch", record: 900000, batch: 0, request: 1000000, expectedErr: ErrInvalidProducerSizeLimits},
+		{name: "negative request", record: 900000, batch: 950000, request: -1, expectedErr: ErrInvalidProducerSizeLimits},
+		{name: "request exceeds franz-go ceiling", record: 900000, batch: 950000, request: 1<<30 + 1, expectedErr: ErrInvalidProducerSizeLimits},
+		{name: "batch integer overflow", record: 900000, batch: int(^uint(0) >> 1), request: 1000000, expectedErr: ErrInvalidProducerSizeLimits},
+		{name: "warpstream defaults", backend: KafkaBackendWarpstream, record: maxProducerRecordDataBytesLimit, batch: producerBatchMaxBytes, request: defaultProducerMaxRequestSizeBytes},
+		{name: "warpstream cannot bound requests", backend: KafkaBackendWarpstream, record: 900000, batch: 950000, request: 1000000, expectedErr: ErrUnsupportedWarpstreamRequestSize},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := createTestKafkaConfig("localhost:9092", "test")
+			cfg.ProducerMaxRecordSizeBytes = tt.record
+			cfg.ProducerMaxBatchSizeBytes = tt.batch
+			cfg.ProducerMaxRequestSizeBytes = tt.request
+			if tt.backend != "" {
+				cfg.Backend = tt.backend
+			}
+			require.ErrorIs(t, cfg.Validate(), tt.expectedErr)
+		})
+	}
+}
+
+func TestKafkaConfig_ProducerSizeDefaults(t *testing.T) {
+	cfg := createTestKafkaConfig("localhost:9092", "test")
+	require.Equal(t, 15983616, cfg.ProducerMaxRecordSizeBytes)
+	require.Equal(t, 16000000, cfg.ProducerMaxBatchSizeBytes)
+	require.Equal(t, 104857600, cfg.ProducerMaxRequestSizeBytes)
 }

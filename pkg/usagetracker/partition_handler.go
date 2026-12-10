@@ -23,7 +23,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/thanos-io/objstore"
-	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.uber.org/atomic"
 
@@ -291,6 +290,9 @@ func causeIfTimedOut(ctx context.Context, err error) error {
 	return err
 }
 
+// loadLastSnapshotRecordAndGetEventsOffset loads the snapshot that the last record of the snapshots topic points to,
+// and returns the offset of the last event its instance published before taking the snapshot, so loadEvents reads the events after it.
+// It returns 0 when no snapshot is loaded: skipped by config, no records, or no record from within the idle timeout.
 func (p *partitionHandler) loadLastSnapshotRecordAndGetEventsOffset(ctx context.Context) (int64, error) {
 	// Default offset to start, to avoid returning nonsense.
 	snapshotsTopic := p.cfg.SnapshotsMetadataReader.Topic
@@ -304,6 +306,7 @@ func (p *partitionHandler) loadLastSnapshotRecordAndGetEventsOffset(ctx context.
 	if err != nil {
 		return 0, errors.Wrapf(err, "failed to find end offset for topic %s", snapshotsTopic)
 	}
+	// No snapshot was ever published.
 	if offset == 0 {
 		level.Warn(p.logger).Log("msg", "end offset is 0, no snapshots found", "topic", snapshotsTopic)
 		return 0, nil
@@ -320,19 +323,14 @@ func (p *partitionHandler) loadLastSnapshotRecordAndGetEventsOffset(ctx context.
 		return 0, nil
 	}
 
-	// Start reading the last snapshot.
-	fetches := p.snapshotsKafkaReader.PollFetches(ctx)
-	if err := fetches.Err(); err != nil {
-		return 0, fmt.Errorf("failed to retrieve last snapshot: %w", err)
+	record, ok, err := p.pollLastSnapshotRecord(ctx)
+	if err != nil || !ok {
+		return 0, err
 	}
-	if fetches.Empty() {
-		return 0, fmt.Errorf("didn't get any snapshot records from topic %s", snapshotsTopic)
-	}
-	// Get the last record from the fetches.
-	record := fetches.Records()[len(fetches.Records())-1]
 	// Log it and continue
 	level.Info(p.logger).Log("msg", "got last snapshot record", "offset", record.Offset, "bytes", len(record.Value))
 
+	// The snapshot would only hold series that are idle by now.
 	if time.Since(record.Timestamp) > p.cfg.IdleTimeout {
 		level.Warn(p.logger).Log("msg", "last snapshot record is too old, ignoring it", "offset", record.Offset, "timestamp", record.Timestamp, "idle_timeout", p.cfg.IdleTimeout)
 		return 0, nil
@@ -352,6 +350,50 @@ func (p *partitionHandler) loadLastSnapshotRecordAndGetEventsOffset(ctx context.
 	p.ignoreSnapshotEventsUntil = snapshot.LastSnapshotEventOffset
 
 	return snapshot.LastEventOffsetPublishedBeforeSnapshot, nil
+}
+
+// pollLastSnapshotRecord returns the newest record the snapshots reader gets. If Kafka lost records, the client returns
+// the error without records and resumes at ErrDataLoss.ResetTo, usually the new end of the log, so it wouldn't read the
+// records before it. pollLastSnapshotRecord then reads the last record that still exists instead. It returns false only
+// after data loss, when no recent record is left.
+func (p *partitionHandler) pollLastSnapshotRecord(ctx context.Context) (*kgo.Record, bool, error) {
+	snapshotsTopic := p.cfg.SnapshotsMetadataReader.Topic
+
+	for {
+		fetches := p.snapshotsKafkaReader.PollFetches(ctx)
+		dataLoss, err := splitDataLossFromFetchErrors(fetches, p.logger)
+		if err != nil {
+			return nil, false, fmt.Errorf("failed to retrieve last snapshot: %w", err)
+		}
+		// Records came back, with or without data loss: use the last one.
+		if records := fetches.Records(); len(records) > 0 {
+			return records[len(records)-1], true, nil
+		}
+		// Neither records nor an error came back.
+		if dataLoss == nil {
+			return nil, false, fmt.Errorf("didn't get any snapshot records from topic %s", snapshotsTopic)
+		}
+
+		// Kafka lost records and the client returned the error without records. Read the last record that still exists
+		// instead, if there is a recent enough one.
+		endOffset, err := findEndOffset(ctx, p.snapshotsKafkaReader, snapshotsTopic, p.partitionID)
+		if err != nil {
+			return nil, false, errors.Wrapf(err, "failed to find end offset for topic %s", snapshotsTopic)
+		}
+		offsetAfterIdleTimeout, err := findOffsetAfter(ctx, p.snapshotsKafkaReader, snapshotsTopic, p.partitionID, time.Now().Add(-p.cfg.IdleTimeout))
+		if err != nil {
+			return nil, false, errors.Wrapf(err, "failed to find first offset after idle timeout for topic %s", snapshotsTopic)
+		}
+		// The partition is empty, or its last record is older than the idle timeout: the same check as before polling.
+		if offsetAfterIdleTimeout >= endOffset {
+			level.Warn(p.logger).Log("msg", "lost snapshot records and there are no recent snapshot records left, not loading snapshot", "topic", snapshotsTopic, "end_offset", endOffset, "first_offset_after_idle_timeout", offsetAfterIdleTimeout)
+			return nil, false, nil
+		}
+		level.Info(p.logger).Log("msg", "lost snapshot records, reading the last remaining snapshot record", "topic", snapshotsTopic, "offset", endOffset-1)
+		p.snapshotsKafkaReader.SetOffsets(map[string]map[int32]kgo.EpochOffset{
+			snapshotsTopic: {p.partitionID: {Epoch: -1, Offset: endOffset - 1}},
+		})
+	}
 }
 
 func (p *partitionHandler) loadAllSnapshotShards(ctx context.Context, files []string) error {
@@ -487,11 +529,13 @@ func (p *partitionHandler) loadEvents(ctx context.Context, eventsOffset int64) e
 		p.ignoreSnapshotEventsUntil = lastExpectedEventOffset
 	}
 
+	// The snapshot covers events past the end of the topic, so there are no events to load.
 	if lastExpectedEventOffset < eventsOffset {
 		level.Error(p.logger).Log("msg", "snapshot suggested to start consuming events at an offset that is greater than the last expected offset of the topic", "last_expected_event_offset", lastExpectedEventOffset, "snapshot_offset", eventsOffset, "topic", p.cfg.EventsStorageReader.Topic)
 		return nil
 	}
 
+	// Choose where to start reading: without a snapshot, from the idle timeout; with one, after its events offset.
 	if eventsOffset == 0 {
 		firstOffsetAfterIdleTimeout, err := findOffsetAfter(ctx, p.eventsKafkaReader, p.cfg.EventsStorageReader.Topic, p.partitionID, time.Now().Add(-p.cfg.IdleTimeout))
 		if err != nil {
@@ -518,6 +562,8 @@ func (p *partitionHandler) loadEvents(ctx context.Context, eventsOffset int64) e
 		})
 	}
 
+	// Read until the event that was last when loading started (or the lower target set after data loss), or until the
+	// start-up timeout.
 	lastEventOffset := int64(-1)
 	gotEvents := 0
 	for lastEventOffset < lastExpectedEventOffset && ctx.Err() == nil {
@@ -525,7 +571,21 @@ func (p *partitionHandler) loadEvents(ctx context.Context, eventsOffset int64) e
 		fetches := p.eventsKafkaReader.PollRecords(pollCtx, p.cfg.MaxEventsFetchSize)
 		cancel()
 
-		if err := fetches.Err(); err != nil {
+		dataLoss, err := splitDataLossFromFetchErrors(fetches, p.logger)
+		if dataLoss != nil {
+			// Kafka lost records, so the offsets up to the end offset found above may no longer exist.
+			// Catch up to the new end offset instead of waiting for them.
+			newEndOffset, endOffsetErr := findEndOffset(ctx, p.eventsKafkaReader, p.cfg.EventsStorageReader.Topic, p.partitionID)
+			if endOffsetErr != nil {
+				return errors.Wrapf(endOffsetErr, "failed to find end offset for topic %s", p.cfg.EventsStorageReader.Topic)
+			}
+			lastExpectedEventOffset = min(lastExpectedEventOffset, newEndOffset-1)
+			// The client resumes at ResetTo and won't read the offsets before it. Without this, if no event was read yet
+			// and nothing is left to read, lastEventOffset would stay -1 and start-up would wait until the timeout.
+			lastEventOffset = max(lastEventOffset, dataLoss.ResetTo-1)
+		}
+		// The 1 s poll timed out: poll again. Any other fetch error fails start-up.
+		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				level.Info(p.logger).Log("msg", "didn't receive events to load within timeout, retrying", "start_offset", eventsOffset, "last_event_offset", lastEventOffset, "last_expected_event_offset", lastExpectedEventOffset)
 				continue
@@ -994,11 +1054,29 @@ func (p *partitionHandler) publishSnapshot(ctx context.Context) error {
 	return nil
 }
 
+// splitDataLossFromFetchErrors returns the last *kgo.ErrDataLoss in fetches and the first other fetch error, and logs
+// every data loss error. Data loss is returned separately because it doesn't stop consuming: the client resumes at
+// ErrDataLoss.ResetTo by itself.
+func splitDataLossFromFetchErrors(fetches kgo.Fetches, logger log.Logger) (dataLoss *kgo.ErrDataLoss, firstErr error) {
+	fetches.EachError(func(topic string, partition int32, err error) {
+		var errDataLoss *kgo.ErrDataLoss
+		if errors.As(err, &errDataLoss) {
+			dataLoss = errDataLoss
+			level.Warn(logger).Log("msg", "Kafka lost records", "topic", topic, "partition", partition, "err", err)
+			return
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	})
+	return dataLoss, firstErr
+}
+
 // findEndOffset retrieves the end offset for the given topic using the provided Kafka client.
 // This offset is the offset of the "next" message in the topic, so if it's 0, there are no messages yet.
 // https://github.com/grafana/mimir/blob/392588b98e386c0fd7cdd549a54e5f06d3155bc2/pkg/storage/ingest/DESIGN.md
 func findEndOffset(ctx context.Context, client *kgo.Client, topic string, partition int32) (int64, error) {
-	readAdmin := kadm.NewClient(client)
+	readAdmin := ingest.NewOffsetsAdminClient(client)
 
 	offsets, err := readAdmin.ListEndOffsets(ctx, topic)
 	if err != nil {
@@ -1018,7 +1096,7 @@ func findEndOffset(ctx context.Context, client *kgo.Client, topic string, partit
 // findOffsetAfter retrieves the offset of the first message after the given time for the specified topic and partition.
 // Similarly to findEndOffset, if there are no such offsets in the partition, it returns the offset of the next message that is going to be produced.
 func findOffsetAfter(ctx context.Context, client *kgo.Client, topic string, partition int32, t time.Time) (int64, error) {
-	readAdmin := kadm.NewClient(client)
+	readAdmin := ingest.NewOffsetsAdminClient(client)
 
 	offsets, err := readAdmin.ListOffsetsAfterMilli(ctx, t.UnixMilli(), topic)
 	if err != nil {

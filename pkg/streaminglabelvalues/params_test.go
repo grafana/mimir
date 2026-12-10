@@ -66,6 +66,39 @@ func TestNewParamsRejectsInvalid(t *testing.T) {
 	}
 }
 
+func TestParamsHasTermContainingNewline(t *testing.T) {
+	newTerms := func(terms ...string) func() (*Params, error) {
+		return func() (*Params, error) { return NewParams(terms, true, FuzzAlgSubstring, 0) }
+	}
+	newExpression := func(expression string) func() (*Params, error) {
+		return func() (*Params, error) { return NewExpressionParams(expression, true, FuzzAlgSubstring, 0) }
+	}
+	tests := map[string]struct {
+		params func() (*Params, error)
+		want   bool
+	}{
+		"no terms":                         {params: newTerms(), want: false},
+		"terms without the substring":      {params: newTerms("a", "b"), want: false},
+		"second term holds the substring":  {params: newTerms("a", "b\nc"), want: true},
+		"quoted term":                      {params: newExpression("\"a\nb\""), want: true},
+		"term under AND":                   {params: newExpression("x AND \"a\nb\""), want: true},
+		"term under OR":                    {params: newExpression("x OR \"a\nb\""), want: true},
+		"term under NOT":                   {params: newExpression("x AND NOT \"a\nb\""), want: true},
+		"nested term":                      {params: newExpression("(x OR y) AND NOT (z OR \"a\nb\")"), want: true},
+		"newline between terms is a space": {params: newExpression("x\nAND\ny"), want: false},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			p, err := tc.params()
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, p.HasTermContaining("\n"))
+		})
+	}
+
+	var nilParams *Params
+	assert.False(t, nilParams.HasTermContaining("\n"))
+}
+
 func TestNewExpressionParamsAcceptsValid(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -87,6 +120,7 @@ func TestNewExpressionParamsAcceptsValid(t *testing.T) {
 			require.NotNil(t, got)
 			assert.Empty(t, got.Terms)
 			assert.NotNil(t, got.expressionExpr)
+			assert.Equal(t, tc.expression, got.Expression())
 			assert.Equal(t, tc.caseSensitive, got.CaseSensitive)
 			assert.Equal(t, tc.alg, got.FuzzAlg)
 			assert.Equal(t, tc.threshold, got.FuzzThreshold)
@@ -157,6 +191,21 @@ func TestWithCursor(t *testing.T) {
 	})
 }
 
+func TestParamsExpression(t *testing.T) {
+	assert.Empty(t, (*Params)(nil).Expression())
+
+	terms, err := NewParams([]string{"foo"}, true, FuzzAlgSubsequence, 0)
+	require.NoError(t, err)
+	assert.Empty(t, terms.Expression())
+
+	expr, err := NewExpressionParams("foo AND NOT bar", true, FuzzAlgSubstring, 0)
+	require.NoError(t, err)
+	withCursor, err := expr.WithCursor("foo_baz", 0)
+	require.NoError(t, err)
+	assert.Equal(t, "foo AND NOT bar", withCursor.Expression(), "WithCursor must keep the expression source")
+	assert.Equal(t, expr.expressionExpr, withCursor.expressionExpr)
+}
+
 func TestWithCursorRejectsInvalid(t *testing.T) {
 	p, err := NewParams([]string{"foo"}, true, FuzzAlgSubsequence, 0)
 	require.NoError(t, err)
@@ -200,6 +249,7 @@ func TestNewTermsOrExpressionParams(t *testing.T) {
 				require.NotNil(t, got)
 				assert.Equal(t, tc.wantTerms, got.Terms)
 				assert.Equal(t, tc.wantExpression, got.expressionExpr != nil)
+				assert.Equal(t, tc.expression, got.Expression())
 			})
 		}
 	})

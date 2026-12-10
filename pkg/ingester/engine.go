@@ -4,8 +4,10 @@ package ingester
 
 import (
 	"context"
+	"net/http"
 	"time"
 
+	"github.com/grafana/dskit/ring"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/index"
@@ -44,6 +46,18 @@ type tenantEngine interface {
 	// Flush moves in-order samples through upTo (inclusive, in milliseconds) and all
 	// out-of-order samples out of memory, along with series that have nothing newer.
 	Flush(ctx context.Context, upTo int64) error
+
+	// Evict persists selected series before removing them from the head.
+	Evict(ctx context.Context, refs []storage.SeriesRef) error
+
+	BlockShippingEnabled() bool
+	// The caller must prevent idle close while ShipBlocks uses the local data.
+	ShipBlocks(ctx context.Context)
+	// OldestUnshippedBlockTime returns the oldest pending block's creation time in milliseconds,
+	// or zero when shipping is disabled or has no pending blocks.
+	OldestUnshippedBlockTime() uint64
+
+	RenderDiagnosticsPage(w http.ResponseWriter, req *http.Request, tenant string, labelChurnEnabled bool)
 }
 
 // ingestContext must not be retained after Ingest returns because its bookkeeping belongs to the request.
@@ -67,11 +81,6 @@ type engineSettings struct {
 	FloatChunkEncoding   string
 }
 
-type prometheusEngine struct {
-	db            *tsdb.DB
-	blockDuration int64
-}
-
 // timeBounds are the times of the samples in the head, in milliseconds.
 type timeBounds struct {
 	MinTime, MaxTime       int64
@@ -88,6 +97,9 @@ type engineHead interface {
 	MinInOrderAppendTime() (int64, bool)
 
 	Index() (tsdb.IndexReader, error)
+	// Ownership counts series in the token ranges and calls onNonOwned once for each remaining ref.
+	// The callback runs synchronously without engine locks held.
+	Ownership(owned ring.TokenRanges, onNonOwned func(storage.SeriesRef)) int
 	// ShardSeries returns the series in shard shardIndex of shardCount, by ref.
 	ShardSeries(shardIndex, shardCount uint64) index.Postings
 	// LabelValuesBytes returns the bytes of the distinct values of each label name.

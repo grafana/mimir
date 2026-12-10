@@ -1147,7 +1147,7 @@ func AllSortedPostings(ctx context.Context, reader IndexReader) index.Postings {
 	if err != nil {
 		return index.ErrPostings(err)
 	}
-	return reader.SortedPostings(all)
+	return reader.SortedPostings(ctx, all)
 }
 
 type DefaultBlockPopulator struct{}
@@ -1229,7 +1229,7 @@ func (DefaultBlockPopulator) PopulateBlock(ctx context.Context, metrics *Compact
 			if err != nil {
 				return err
 			}
-			all = indexr.SortedPostings(all)
+			all = indexr.SortedPostings(ctx, all)
 			// Blocks meta is half open: [min, max), so subtract 1 to ensure we don't hold samples with exact meta.MaxTime timestamp.
 			symbolsSets = append(symbolsSets, NewBlockChunkSeriesSet(b.Meta().ULID, indexr, chunkr, tombsr, all, minT, maxT-1, false))
 		} else {

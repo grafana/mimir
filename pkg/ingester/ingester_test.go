@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-kit/log"
@@ -6630,13 +6631,15 @@ func TestIngester_QueryStream(t *testing.T) {
 		t.Cleanup(func() {
 			i.utilizationBasedLimiter = origLimiter
 		})
-		i.utilizationBasedLimiter = &fakeUtilizationBasedLimiter{limitingReason: "cpu"}
+		for _, reason := range []string{"cpu", "memory"} {
+			i.utilizationBasedLimiter = &fakeUtilizationBasedLimiter{limitingReason: reason}
 
-		_, err := i.StartReadRequest(context.Background())
-		stat, ok := grpcutil.ErrorToStatus(err)
-		require.True(t, ok)
-		require.Equal(t, codes.ResourceExhausted, stat.Code())
-		require.Equal(t, ingesterTooBusyMsg, stat.Message())
+			_, err := i.StartReadRequest(context.Background())
+			stat, ok := grpcutil.ErrorToStatus(err)
+			require.True(t, ok)
+			require.Equal(t, codes.ResourceExhausted, stat.Code())
+			require.Equal(t, ingesterTooBusyMsg, stat.Message())
+		}
 		verifyUtilizationLimitedRequestsMetric(t, registry)
 	})
 }
@@ -7612,7 +7615,7 @@ func TestIngester_shipBlocks(t *testing.T) {
 		m.On("Sync", mock.Anything).Return(0, nil)
 		mocks = append(mocks, m)
 
-		userDB.shipper = m
+		userDB.prometheus().shipper = m
 	}
 
 	// Ship blocks and assert on the mocked shipper
@@ -7819,6 +7822,44 @@ func TestIngester_idleCloseEmptyTSDB(t *testing.T) {
 	db, err = i.getOrCreateTSDB(userID)
 	require.NoError(t, err)
 	require.NotNil(t, db)
+}
+
+// TestIngester_createTSDB_BlockReloadInterval protects the per-tenant TSDB from reloading blocks and m-mapping
+// head chunks every second. Some TSDB versions, such as those vendored by Mimir 3.1 and 3.2, raise an unset
+// BlockReloadInterval to its 1s minimum instead of the 1m default, which multiplies the CPU spent in its
+// background loop by 60 for every tenant.
+func TestIngester_createTSDB_BlockReloadInterval(t *testing.T) {
+	// Run the ingester outside the synctest bubble, since its services' goroutines outlive the bubble.
+	// The bubble then holds only the goroutines of the TSDB under test.
+	reg := prometheus.NewPedanticRegistry()
+	i, r, err := prepareIngesterWithBlocksStorage(t, defaultIngesterTestConfig(t), nil, reg)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+
+	// The fake clock lets the TSDB background loop run for a full minute without the test waiting for it.
+	synctest.Test(t, func(t *testing.T) {
+		db, err := i.createTSDB(userID, 0)
+		require.NoError(t, err)
+		// Close inside the bubble, so the TSDB background loop exits before synctest.Test returns.
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+		reloads := func() float64 {
+			metrics, err := dskit_metrics.NewMetricFamilyMapFromGatherer(reg)
+			require.NoError(t, err)
+			return metrics.SumCounters("cortex_ingester_tsdb_reloads_total")
+		}
+		// Opening the TSDB reloads its blocks, so only count reloads after that.
+		initial := reloads()
+
+		time.Sleep(time.Minute - time.Second)
+		synctest.Wait()
+		require.Equal(t, initial, reloads(), "blocks must not be reloaded before a minute has passed")
+
+		// Make sure the test observes the background loop's reloads, so that the assertion above can't pass vacuously.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.Equal(t, initial+1, reloads(), "blocks must be reloaded once a minute has passed")
+	})
 }
 
 type uploaderMock struct {
@@ -8210,7 +8251,7 @@ func mockUserShipper(t *testing.T, i *Ingester) *uploaderMock {
 	require.NoError(t, err)
 	require.NotNil(t, userDB)
 
-	userDB.shipper = m
+	userDB.prometheus().shipper = m
 	return m
 }
 
@@ -8392,116 +8433,126 @@ func TestIngesterCompactIdleBlock(t *testing.T) {
 }
 
 func TestIngesterCompactAndCloseIdleTSDB(t *testing.T) {
-	cfg := defaultIngesterTestConfig(t)
-	cfg.BlocksStorageConfig.TSDB.ShipInterval = 1 * time.Second // Required to enable shipping.
-	cfg.BlocksStorageConfig.TSDB.ShipConcurrency = 1
-	cfg.BlocksStorageConfig.TSDB.HeadCompactionIdleTimeout = 1 * time.Second
-	cfg.BlocksStorageConfig.TSDB.HeadCompactionInterval = 100 * time.Millisecond
-	cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBTimeout = 1 * time.Second
-	cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBInterval = 100 * time.Millisecond
+	// The poll below waits for background loops that run on short intervals. Run in a synctest bubble, so that
+	// these loops run at exact times and the poll timeout is not affected by the load on the machine.
+	synctest.Test(t, func(t *testing.T) {
+		cfg := defaultIngesterTestConfig(t)
+		cfg.BlocksStorageConfig.TSDB.ShipInterval = 1 * time.Second // Required to enable shipping.
+		cfg.BlocksStorageConfig.TSDB.ShipConcurrency = 1
+		cfg.BlocksStorageConfig.TSDB.HeadCompactionIdleTimeout = 1 * time.Second
+		cfg.BlocksStorageConfig.TSDB.HeadCompactionInterval = 100 * time.Millisecond
+		cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBTimeout = 1 * time.Second
+		cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBInterval = 100 * time.Millisecond
 
-	reg := prometheus.NewRegistry()
+		// Disable the minimum delay between compaction iterations, otherwise it would dominate the small
+		// HeadCompactionInterval used above and the idle TSDB would be compacted only after at least 10s,
+		// leaving little margin before the poll below times out. The default 10s delay is only
+		// meaningful with production-sized intervals.
+		cfg.minCompactionLoopDelay = 0
 
-	// Create ingester
-	i, r, err := prepareIngesterWithBlocksStorage(t, cfg, nil, reg)
-	require.NoError(t, err)
-	startAndWaitHealthy(t, i, r)
+		reg := prometheus.NewRegistry()
 
-	pushSingleSampleWithMetadata(t, i)
-	i.updateActiveSeries(time.Now())
+		// Create ingester
+		i, r, err := prepareIngesterWithBlocksStorage(t, cfg, nil, reg)
+		require.NoError(t, err)
+		startAndWaitHealthy(t, i, r)
 
-	require.Equal(t, int64(1), i.seriesCount.Load())
+		pushSingleSampleWithMetadata(t, i)
+		i.updateActiveSeries(time.Now())
 
-	metricsToCheck := []string{"cortex_ingester_memory_series_created_total", "cortex_ingester_memory_series_removed_total", "cortex_ingester_memory_users", "cortex_ingester_active_series",
-		"cortex_ingester_memory_metadata", "cortex_ingester_memory_metadata_created_total", "cortex_ingester_memory_metadata_removed_total"}
+		require.Equal(t, int64(1), i.seriesCount.Load())
 
-	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
-		# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
-		# TYPE cortex_ingester_memory_series_created_total counter
-		cortex_ingester_memory_series_created_total{user="1"} 1
+		metricsToCheck := []string{"cortex_ingester_memory_series_created_total", "cortex_ingester_memory_series_removed_total", "cortex_ingester_memory_users", "cortex_ingester_active_series",
+			"cortex_ingester_memory_metadata", "cortex_ingester_memory_metadata_created_total", "cortex_ingester_memory_metadata_removed_total"}
 
-		# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
-		# TYPE cortex_ingester_memory_series_removed_total counter
-		cortex_ingester_memory_series_removed_total{user="1"} 0
+		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+			# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
+			# TYPE cortex_ingester_memory_series_created_total counter
+			cortex_ingester_memory_series_created_total{user="1"} 1
 
-		# HELP cortex_ingester_memory_users The current number of users in memory.
-		# TYPE cortex_ingester_memory_users gauge
-		cortex_ingester_memory_users 1
+			# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
+			# TYPE cortex_ingester_memory_series_removed_total counter
+			cortex_ingester_memory_series_removed_total{user="1"} 0
 
-		# HELP cortex_ingester_active_series Number of currently active series per user.
-		# TYPE cortex_ingester_active_series gauge
-		cortex_ingester_active_series{user="1"} 1
+			# HELP cortex_ingester_memory_users The current number of users in memory.
+			# TYPE cortex_ingester_memory_users gauge
+			cortex_ingester_memory_users 1
 
-		# HELP cortex_ingester_memory_metadata The current number of metadata in memory.
-		# TYPE cortex_ingester_memory_metadata gauge
-		cortex_ingester_memory_metadata 1
+			# HELP cortex_ingester_active_series Number of currently active series per user.
+			# TYPE cortex_ingester_active_series gauge
+			cortex_ingester_active_series{user="1"} 1
 
-		# HELP cortex_ingester_memory_metadata_created_total The total number of metadata that were created per user
-		# TYPE cortex_ingester_memory_metadata_created_total counter
-		cortex_ingester_memory_metadata_created_total{user="1"} 1
-    `), metricsToCheck...))
+			# HELP cortex_ingester_memory_metadata The current number of metadata in memory.
+			# TYPE cortex_ingester_memory_metadata gauge
+			cortex_ingester_memory_metadata 1
 
-	// Wait until TSDB has been closed and removed.
-	test.Poll(t, 20*time.Second, 0, func() interface{} {
-		i.tsdbsMtx.Lock()
-		defer i.tsdbsMtx.Unlock()
-		return len(i.tsdbs)
+			# HELP cortex_ingester_memory_metadata_created_total The total number of metadata that were created per user
+			# TYPE cortex_ingester_memory_metadata_created_total counter
+			cortex_ingester_memory_metadata_created_total{user="1"} 1
+	    `), metricsToCheck...))
+
+		// Wait until TSDB has been closed and removed.
+		test.Poll(t, 20*time.Second, 0, func() interface{} {
+			i.tsdbsMtx.Lock()
+			defer i.tsdbsMtx.Unlock()
+			return len(i.tsdbs)
+		})
+
+		require.Greater(t, testutil.ToFloat64(i.metrics.idleTsdbChecks.WithLabelValues(string(tsdbIdleClosed))), float64(0))
+		i.updateActiveSeries(time.Now())
+		require.Equal(t, int64(0), i.seriesCount.Load()) // Flushing removed all series from memory.
+
+		// Verify that user has disappeared from metrics.
+		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+			# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
+			# TYPE cortex_ingester_memory_series_created_total counter
+
+			# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
+			# TYPE cortex_ingester_memory_series_removed_total counter
+
+			# HELP cortex_ingester_memory_users The current number of users in memory.
+			# TYPE cortex_ingester_memory_users gauge
+			cortex_ingester_memory_users 0
+
+			# HELP cortex_ingester_active_series Number of currently active series per user.
+			# TYPE cortex_ingester_active_series gauge
+
+			# HELP cortex_ingester_memory_metadata The current number of metadata in memory.
+			# TYPE cortex_ingester_memory_metadata gauge
+			cortex_ingester_memory_metadata 0
+	    `), metricsToCheck...))
+
+		// Pushing another sample will recreate TSDB.
+		pushSingleSampleWithMetadata(t, i)
+		i.updateActiveSeries(time.Now())
+
+		// User is back.
+		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+			# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
+			# TYPE cortex_ingester_memory_series_created_total counter
+			cortex_ingester_memory_series_created_total{user="1"} 1
+
+			# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
+			# TYPE cortex_ingester_memory_series_removed_total counter
+			cortex_ingester_memory_series_removed_total{user="1"} 0
+
+			# HELP cortex_ingester_memory_users The current number of users in memory.
+			# TYPE cortex_ingester_memory_users gauge
+			cortex_ingester_memory_users 1
+
+			# HELP cortex_ingester_active_series Number of currently active series per user.
+			# TYPE cortex_ingester_active_series gauge
+			cortex_ingester_active_series{user="1"} 1
+
+			# HELP cortex_ingester_memory_metadata The current number of metadata in memory.
+			# TYPE cortex_ingester_memory_metadata gauge
+			cortex_ingester_memory_metadata 1
+
+			# HELP cortex_ingester_memory_metadata_created_total The total number of metadata that were created per user
+			# TYPE cortex_ingester_memory_metadata_created_total counter
+			cortex_ingester_memory_metadata_created_total{user="1"} 1
+	    `), metricsToCheck...))
 	})
-
-	require.Greater(t, testutil.ToFloat64(i.metrics.idleTsdbChecks.WithLabelValues(string(tsdbIdleClosed))), float64(0))
-	i.updateActiveSeries(time.Now())
-	require.Equal(t, int64(0), i.seriesCount.Load()) // Flushing removed all series from memory.
-
-	// Verify that user has disappeared from metrics.
-	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
-		# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
-		# TYPE cortex_ingester_memory_series_created_total counter
-
-		# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
-		# TYPE cortex_ingester_memory_series_removed_total counter
-
-		# HELP cortex_ingester_memory_users The current number of users in memory.
-		# TYPE cortex_ingester_memory_users gauge
-		cortex_ingester_memory_users 0
-
-		# HELP cortex_ingester_active_series Number of currently active series per user.
-		# TYPE cortex_ingester_active_series gauge
-
-		# HELP cortex_ingester_memory_metadata The current number of metadata in memory.
-		# TYPE cortex_ingester_memory_metadata gauge
-		cortex_ingester_memory_metadata 0
-    `), metricsToCheck...))
-
-	// Pushing another sample will recreate TSDB.
-	pushSingleSampleWithMetadata(t, i)
-	i.updateActiveSeries(time.Now())
-
-	// User is back.
-	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
-		# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
-		# TYPE cortex_ingester_memory_series_created_total counter
-		cortex_ingester_memory_series_created_total{user="1"} 1
-
-		# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
-		# TYPE cortex_ingester_memory_series_removed_total counter
-		cortex_ingester_memory_series_removed_total{user="1"} 0
-
-		# HELP cortex_ingester_memory_users The current number of users in memory.
-		# TYPE cortex_ingester_memory_users gauge
-		cortex_ingester_memory_users 1
-
-		# HELP cortex_ingester_active_series Number of currently active series per user.
-		# TYPE cortex_ingester_active_series gauge
-		cortex_ingester_active_series{user="1"} 1
-
-		# HELP cortex_ingester_memory_metadata The current number of metadata in memory.
-		# TYPE cortex_ingester_memory_metadata gauge
-		cortex_ingester_memory_metadata 1
-
-		# HELP cortex_ingester_memory_metadata_created_total The total number of metadata that were created per user
-		# TYPE cortex_ingester_memory_metadata_created_total counter
-		cortex_ingester_memory_metadata_created_total{user="1"} 1
-    `), metricsToCheck...))
 }
 
 func TestIngesterCloseIdleTSDBWhenShippingDisabled(t *testing.T) {
@@ -8744,7 +8795,7 @@ func TestIngesterNotDeleteUnshippedBlocks(t *testing.T) {
 		Version: shipperMetaVersion1,
 		Shipped: map[ulid.ULID]model.Time{oldBlocks[1].Meta().ULID: model.TimeFromUnixNano(time.Now().UnixNano())},
 	}))
-	require.NoError(t, db.updateCachedShippedBlocks())
+	require.NoError(t, db.prometheus().updateCachedShippedBlocks())
 
 	// Add more samples that could trigger another compaction and hence reload of blocks.
 	for j := int64(5); j < 6; j++ {
@@ -8776,7 +8827,7 @@ func TestIngesterNotDeleteUnshippedBlocks(t *testing.T) {
 			newBlocks[1].Meta().ULID: model.TimeFromUnixNano(time.Now().UnixNano()),
 		},
 	}))
-	require.NoError(t, db.updateCachedShippedBlocks())
+	require.NoError(t, db.prometheus().updateCachedShippedBlocks())
 
 	// Add more samples that could trigger another compaction and hence reload of blocks.
 	for j := int64(6); j < 7; j++ {
@@ -8851,7 +8902,7 @@ func TestIngesterNotDeleteShippedBlocksUntilRetentionExpires(t *testing.T) {
 			oldBlocks[1].Meta().ULID: model.TimeFromUnixNano(time.Now().Add(-30 * time.Minute).UnixNano()),
 		},
 	}))
-	require.NoError(t, db.updateCachedShippedBlocks())
+	require.NoError(t, db.prometheus().updateCachedShippedBlocks())
 
 	// Add more samples that could trigger another compaction and hence reload of blocks.
 	for j := int64(5); j < 6; j++ {
@@ -11146,11 +11197,11 @@ func Test_Ingester_ShipperLabelsOutOfOrderBlocksOnUpload(t *testing.T) {
 			require.NoError(t, err)
 
 			userTSDB := i.getTSDB(tenant)
-			require.Equal(t, 2, len(userTSDB.shippedBlocks), "there should be two uploaded blocks")
+			require.Equal(t, 2, len(userTSDB.prometheus().getCachedShippedBlocks()), "there should be two uploaded blocks")
 
 			var oooMeta []block.Meta
 			var inOrderMeta []block.Meta
-			for ulid := range userTSDB.shippedBlocks {
+			for ulid := range userTSDB.prometheus().getCachedShippedBlocks() {
 				meta, err := block.DownloadMeta(ctx, log.NewNopLogger(), bucket, ulid)
 				require.NoError(t, err)
 				if meta.Compaction.FromOutOfOrder() {
@@ -12199,6 +12250,7 @@ func verifyUtilizationLimitedRequestsMetric(t *testing.T, reg *prometheus.Regist
 				# HELP cortex_ingester_utilization_limited_read_requests_total Total number of times read requests have been rejected due to utilization based limiting.
 				# TYPE cortex_ingester_utilization_limited_read_requests_total counter
 				cortex_ingester_utilization_limited_read_requests_total{reason="cpu"} 1
+				cortex_ingester_utilization_limited_read_requests_total{reason="memory"} 1
 				`
 	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(expMetrics),
 		"cortex_ingester_utilization_limited_read_requests_total"))
