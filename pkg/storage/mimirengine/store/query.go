@@ -134,7 +134,7 @@ func (s *Store) selectCold(tenantID string, cold *coldState, compiled, coldLabel
 	}
 	// The blocks with series of the name, found at once, rather than block by block.
 	layout := cold.layoutOf(tenantID)
-	mask := ^uint64(0)
+	mask := allBlocks
 	if layout != nil && byName {
 		mask = layout.names[nameHash]
 	}
@@ -145,11 +145,9 @@ func (s *Store) selectCold(tenantID string, cold *coldState, compiled, coldLabel
 	for position := 0; position < len(blocks); position++ {
 		var table *coldTenantIndex
 		if layout != nil {
-			rest := mask >> position
-			if rest == 0 {
+			if position = mask.next(position); position < 0 {
 				break
 			}
-			position += bits.TrailingZeros64(rest)
 			table = layout.tables[position]
 		}
 		block := blocks[position]

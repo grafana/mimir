@@ -104,7 +104,7 @@ func TestColdLayoutNames(t *testing.T) {
 	layout := cold.layoutOf("synthetic")
 	require.NotNil(t, layout)
 	for name, want := range map[int]uint64{0: 0b001, 1: 0b001, 2: 0b011, 3: 0b010, 4: 0, 5: 0b100} {
-		require.Equal(t, want, layout.names[labels.ValueHash(tinyName(name))], tinyName(name))
+		require.Equal(t, blockMask{want}, layout.names[labels.ValueHash(tinyName(name))], tinyName(name))
 	}
 	require.Nil(t, cold.layoutOf("other").tables[0])
 }

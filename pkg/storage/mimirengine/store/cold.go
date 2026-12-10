@@ -1576,22 +1576,37 @@ const (
 	coldMaxMergeBytes = 512 << 20
 )
 
-// pickMerge returns the block to write again without what retention no longer keeps of it, which cutoff is past, or
-// else the blocks from to before to merge next, if the shard has more than its target. The rewrites go first: new
-// blocks keep a shard over its target, which left the expired chunks of the others on disk for good.
+// pickMerge returns the blocks from to before to write again next: a block with what retention no longer keeps of it,
+// which cutoff is past, with the blocks next to it that merging takes while the shard has more than its target, or
+// else the blocks to merge, if it has more. The rewrites go first: new blocks keep a shard over its target, which left
+// the expired chunks of the others on disk for good. A rewrite takes its neighbours along: a large tenant's blocks
+// each had chunks to drop at every compaction, whose rewrites of one block took every merge a compaction has, so its
+// shards went over the blocks a select finds a name's in at once, and every select looked at each.
 func (c *coldState) pickMerge(cutoff int64) (from, to int, ok bool) {
+	excess := len(c.blocks) - coldTargetBlocks
 	for index, block := range c.blocks {
 		if block.minTime < cutoff && block.retainedTo < cutoff {
+			if from, to, ok := c.smallestRun(excess, func(start, end int) bool { return start <= index && index < end }); ok {
+				return from, to, true
+			}
 			return index, index + 1, true
 		}
 	}
-	excess := len(c.blocks) - coldTargetBlocks
 	if excess <= 0 {
 		return 0, 0, false
 	}
+	return c.smallestRun(excess, func(int, int) bool { return true })
+}
+
+// smallestRun returns the adjacent blocks of the smallest total size up to coldMaxMergeBytes that within accepts, as
+// many as merging excess blocks away takes, up to coldMergeFanout, or fewer, but at least two.
+func (c *coldState) smallestRun(excess int, within func(start, end int) bool) (from, to int, ok bool) {
 	for width := min(excess+1, coldMergeFanout); width >= 2; width-- {
 		best, bestSize := -1, 0
 		for start := 0; start+width <= len(c.blocks); start++ {
+			if !within(start, start+width) {
+				continue
+			}
 			size := 0
 			for _, block := range c.blocks[start : start+width] {
 				size += len(block.data)
