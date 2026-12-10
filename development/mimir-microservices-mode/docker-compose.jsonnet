@@ -150,7 +150,7 @@ std.manifestYamlDoc({
       target: 'querier',
       httpPort: 8005 + portOffset,
       jaegerApp: prefix + 'querier',
-      extraArguments: extraArgs + rangeVectorSplittingArgs,
+      extraArguments: rangeVectorSplittingArgs + extraArgs,
     }),
 
     // Only the main query path gets a second querier.
@@ -159,7 +159,7 @@ std.manifestYamlDoc({
       target: 'querier',
       httpPort: 8009,
       jaegerApp: 'querier-2',
-      extraArguments: extraArgs + rangeVectorSplittingArgs,
+      extraArguments: rangeVectorSplittingArgs + extraArgs,
     }),
 
     [prefix + 'query-frontend']: mimirService({
@@ -167,7 +167,7 @@ std.manifestYamlDoc({
       target: 'query-frontend',
       httpPort: 8007 + portOffset,
       jaegerApp: prefix + 'query-frontend',
-      extraArguments: extraArgs + queryFrontendArgs,
+      extraArguments: queryFrontendArgs + extraArgs,
     }),
 
     [prefix + 'query-scheduler']: mimirService({
