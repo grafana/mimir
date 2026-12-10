@@ -275,7 +275,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_HappyPath(t *testing.T) {
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
 		{ID: block2},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -330,7 +330,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_RetriesMissingBlock(t *testing.T) {
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
 		{ID: block2},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -376,7 +376,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_PartialReplicaFailureWithRetry(t *t
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -417,7 +417,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_WarningsPropagated(t *testing.T) {
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -461,7 +461,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_WarningsOnlyNoResults(t *testing.T)
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -502,7 +502,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_NonRetriableErrorBubblesUp(t *testi
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -547,7 +547,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_PeerNonRetriableCancelsBlockedHeade
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1}, {ID: block2},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -600,7 +600,7 @@ func TestBlocksStoreQuerier_SearchLabelValues_PeerNonRetriableCancelsBlockedHead
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1}, {ID: block2},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -661,7 +661,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_MidStreamRecvError(t *testing.T) {
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -707,7 +707,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_HeaderRecvErrorIsRetriable(t *testi
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -745,7 +745,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_MissingHeaderIsProtocolViolation(t 
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -786,7 +786,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_ResultsOnHeaderIsProtocolViolation(
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -843,7 +843,7 @@ func TestBlocksStoreQuerier_SearchLabelValues_HappyPath(t *testing.T) {
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
 		{ID: block2},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -888,7 +888,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_PropagatesBucketStoreMetadata(t *te
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{UpdatedAt: indexUpdated}, error(nil))
+	}, &bucketindex.Metadata{UpdatedAt: indexUpdated}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -929,7 +929,7 @@ func TestBlocksStoreQuerier_SearchLabelValues_PropagatesBucketStoreMetadata(t *t
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{UpdatedAt: indexUpdated}, error(nil))
+	}, &bucketindex.Metadata{UpdatedAt: indexUpdated}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -972,7 +972,7 @@ func TestBlocksStoreQuerier_SearchLabelValues_PassesLabelName(t *testing.T) {
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -1124,7 +1124,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_MalformedHeaderBlockHintHardFails(t
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -1217,7 +1217,7 @@ func TestBlocksStoreQuerier_SearchCursor(t *testing.T) {
 					map[BlocksStoreClient][][]ulid.ULID{store: {{block1}}},
 				}}
 				finder := &blocksFinderMock{}
-				finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{{ID: block1}}, &bucketindex.Metadata{}, error(nil))
+				finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{{ID: block1}}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 				q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 				ctx := user.InjectOrgID(t.Context(), "user-1")
