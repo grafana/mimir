@@ -71,7 +71,7 @@ type runtimeConfigValues struct {
 	IngesterLimits    *ingester.InstanceLimits    `yaml:"ingester_limits"`
 	DistributorLimits *distributor.InstanceLimits `yaml:"distributor_limits"`
 
-	CompEpochs compartments.Epochs `yaml:"comp_epochs"`
+	CompEpochs compartments.Epochs `yaml:"compartments_epochs"`
 }
 
 // runtimeConfigTenantLimits provides per-tenant limit overrides based on a runtimeconfig.Manager
@@ -161,7 +161,7 @@ func (l *runtimeConfigLoader) loadFromMap(m map[string]interface{}) (interface{}
 
 func (l *runtimeConfigLoader) validateAll(overrides *runtimeConfigValues) error {
 	if err := l.validateCompEpochs(overrides.CompEpochs); err != nil {
-		return fmt.Errorf("comp_epochs: %w", err)
+		return fmt.Errorf("compartments_epochs: %w", err)
 	}
 
 	if l.validate == nil {

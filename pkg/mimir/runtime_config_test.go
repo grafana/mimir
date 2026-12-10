@@ -256,7 +256,7 @@ overrides:
 
 func TestRuntimeConfigLoader_CompEpochs(t *testing.T) {
 	const epochsYAML = `
-comp_epochs:
+compartments_epochs:
   - type: static
     read_compartments: 1
   - start: 2026-12-01T04:00:00Z
@@ -340,7 +340,7 @@ comp_epochs:
 	t.Run("comp epochs are checked against the maximum read compartments when compartments are disabled", func(t *testing.T) {
 		loader, _ := newLoader(0)
 		_, err := loader.load(strings.NewReader(fmt.Sprintf(`
-comp_epochs:
+compartments_epochs:
   - type: static
     read_compartments: %d
 `, compartments.MaxReadCompartments+1)))
@@ -381,7 +381,7 @@ comp_epochs:
 		require.Len(t, hashesWithoutEpochs, 1)
 
 		_, err = loader.load(strings.NewReader(`
-comp_epochs:
+compartments_epochs:
   - type: static
     read_compartments: 1
 `))
