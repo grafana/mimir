@@ -22,7 +22,7 @@ type appended struct {
 
 // appendFloatInOrder appends a sample the head appender accepted in order, cutting the open chunk
 // on its size, then its estimated end time or sample count, like Prometheus's head.
-func appendFloatInOrder(series *Series, disk *chunks.DiskMapper, timestamp int64, value float64, oneOpenChunk bool) (appended, error) {
+func appendFloatInOrder(series *Series, disk *chunks.DiskMapper, timestamp int64, value float64, oneOpenChunk bool, rangeMs int64) (appended, error) {
 	// A float after histograms starts a new chunk, as the head keeps one open chunk.
 	if oneOpenChunk && series.histogram() != nil {
 		if err := cutHistogramHead(series, disk); err != nil {
@@ -48,7 +48,7 @@ func appendFloatInOrder(series *Series, disk *chunks.DiskMapper, timestamp int64
 	}
 	opened := series.floatHead == nil
 	if opened {
-		series.floatHead = &floatHead{appender: chunks.NewXORAppender(), minTime: timestamp, nextAt: rangeEnd(timestamp)}
+		series.floatHead = &floatHead{appender: chunks.NewXORAppender(), minTime: timestamp, nextAt: rangeEnd(timestamp, rangeMs)}
 	}
 	fh := series.floatHead
 	// A float after an older float in the head can only follow a histogram at a later time, which
@@ -62,7 +62,7 @@ func appendFloatInOrder(series *Series, disk *chunks.DiskMapper, timestamp int64
 }
 
 // appendHistogramInOrder appends a histogram the head appender accepted in order.
-func appendHistogramInOrder(series *Series, disk *chunks.DiskMapper, h *mimirpb.Histogram, oneOpenChunk bool) (appended, error) {
+func appendHistogramInOrder(series *Series, disk *chunks.DiskMapper, h *mimirpb.Histogram, oneOpenChunk bool, rangeMs int64) (appended, error) {
 	// A histogram after floats starts a new chunk, like the head's one open chunk.
 	if oneOpenChunk && series.floatHead != nil {
 		if err := cutFloatHead(series, disk); err != nil {
@@ -78,7 +78,7 @@ func appendHistogramInOrder(series *Series, disk *chunks.DiskMapper, h *mimirpb.
 		bytes := hh.EncodedLen()
 		nextRangeStart := series.histogramNextAtValue()
 		if series.histogramEndComputedValue() {
-			nextRangeStart = rangeEnd(hh.FirstTimestamp())
+			nextRangeStart = rangeEnd(hh.FirstTimestamp(), rangeMs)
 		}
 		if !series.histogramEndComputedValue() && bytes >= targetBytesPerHistogramChunk/4 {
 			series.setHistogramNextAt(computeChunkEndTime(hh.FirstTimestamp(), hh.Last().Timestamp, series.histogramNextAtValue(), float64(targetBytesPerHistogramChunk)/float64(bytes)))
@@ -91,14 +91,14 @@ func appendHistogramInOrder(series *Series, disk *chunks.DiskMapper, h *mimirpb.
 				return appended{}, err
 			}
 			series.setHistogram(next)
-			series.setHistogramNextAt(rangeEnd(timestamp))
+			series.setHistogramNextAt(rangeEnd(timestamp, rangeMs))
 			series.setHistogramEndComputed(false)
 			return appended{opened: true}, nil
 		}
 	}
 	if series.histogram() == nil {
 		series.setHistogram(chunks.NewHistogramAppender(h, nil))
-		series.setHistogramNextAt(rangeEnd(timestamp))
+		series.setHistogramNextAt(rangeEnd(timestamp, rangeMs))
 		series.setHistogramEndComputed(false)
 		return appended{opened: true}, nil
 	}
@@ -113,7 +113,7 @@ func appendHistogramInOrder(series *Series, disk *chunks.DiskMapper, h *mimirpb.
 		return appended{}, err
 	}
 	series.setHistogram(next)
-	series.setHistogramNextAt(rangeEnd(timestamp))
+	series.setHistogramNextAt(rangeEnd(timestamp, rangeMs))
 	series.setHistogramEndComputed(false)
 	return appended{opened: true}, nil
 }

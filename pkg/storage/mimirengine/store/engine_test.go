@@ -191,6 +191,15 @@ type differentialOptions struct {
 	maxExemplars int64
 	timely       bool
 	seriesLimit  int
+	// Zero is chunkRangeMs.
+	blockRangeMs int64
+}
+
+func (o differentialOptions) blockRange() int64 {
+	if o.blockRangeMs > 0 {
+		return o.blockRangeMs
+	}
+	return chunkRangeMs
 }
 
 func secondaryHash(lset promlabels.Labels) uint32 {
@@ -200,8 +209,8 @@ func secondaryHash(lset promlabels.Labels) uint32 {
 // openPrometheus opens the reference TSDB in dir, replaying its WAL.
 func openPrometheus(t testing.TB, dir string, opts differentialOptions, callback tsdb.SeriesLifecycleCallback) prometheusHead {
 	promOpts := tsdb.DefaultOptions()
-	promOpts.MinBlockDuration = chunkRangeMs
-	promOpts.MaxBlockDuration = chunkRangeMs
+	promOpts.MinBlockDuration = opts.blockRange()
+	promOpts.MaxBlockDuration = opts.blockRange()
 	promOpts.NoLockfile = true
 	promOpts.IsolationDisabled = true
 	promOpts.EnableExemplarStorage = true
@@ -228,6 +237,7 @@ func openEngine(t testing.TB, dir string, opts differentialOptions, callback tsd
 	engine, err := OpenEngine(dir, "tenant", EngineOptions{
 		Shards:                  4,
 		OutOfOrderTimeWindowMs:  opts.oooWindowMs,
+		BlockRangeMs:            opts.blockRangeMs,
 		MaxExemplars:            opts.maxExemplars,
 		TimelyCompaction:        opts.timely,
 		SeriesLifecycleCallback: callback,
@@ -744,6 +754,9 @@ func TestEngineMatchesPrometheusHead(t *testing.T) {
 		{oooWindowMs: 2 * chunkRangeMs / 2, maxExemplars: 50},
 		{timely: true, maxExemplars: 1000},
 		{timely: true, oooWindowMs: 20 * 60_000, seriesLimit: 40},
+		// Mimir's ingesters can run shorter block ranges than Prometheus's default.
+		{blockRangeMs: chunkRangeMs / 2},
+		{blockRangeMs: chunkRangeMs / 2, timely: true, oooWindowMs: 20 * 60_000},
 	} {
 		t.Run(fmt.Sprintf("%+v", opts), func(t *testing.T) {
 			for seed := range engineSeeds() {

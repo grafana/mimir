@@ -195,6 +195,8 @@ type Store struct {
 	tenantID string
 	// EngineOptions.BlockLabelIndex.
 	blockLabelIndex bool
+	// EngineOptions.BlockRangeMs: the TSDB head's chunk range, which its blocks, chunks and appendable window follow.
+	blockRangeMs int64
 	// Keeps the chunk files queries read from mapped until they are done, when guardChunkFiles set it up.
 	reads readGuard
 	// Bumped when a series is evicted from the head, which invalidates what the label lookups
@@ -255,8 +257,9 @@ func fromShards(tenantID string, shards []*shardState) *Store {
 	}
 
 	s := &Store{
-		tenantID: tenantID,
-		shards:   shards,
+		tenantID:     tenantID,
+		shards:       shards,
+		blockRangeMs: chunkRangeMs,
 	}
 	s.retained.Store(retainedEverything)
 	return s
@@ -345,16 +348,16 @@ func satSub(a, b int64) int64 {
 }
 
 // rangeStart saturates, since lookups ask for ranges up to the ends of int64.
-func rangeStart(timestamp int64) int64 {
-	rem := timestamp % chunkRangeMs
+func rangeStart(timestamp, rangeMs int64) int64 {
+	rem := timestamp % rangeMs
 	if rem < 0 {
-		rem += chunkRangeMs
+		rem += rangeMs
 	}
 	return satSub(timestamp, rem)
 }
 
-func rangeEnd(timestamp int64) int64 {
-	return satAdd(rangeStart(timestamp), chunkRangeMs)
+func rangeEnd(timestamp, rangeMs int64) int64 {
+	return satAdd(rangeStart(timestamp, rangeMs), rangeMs)
 }
 
 // Port of Prometheus computeChunkEndTime: spread the remaining range evenly over chunks of the
