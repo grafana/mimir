@@ -44,9 +44,10 @@ ends when the next comp epoch starts. There are two types of comp epochs:
 - A **static** comp epoch has a fixed number of read compartments.
 - A **migration** comp epoch moves the series from one number of read compartments to a larger number.
 
-The distributor selects the comp epoch of a sample by the sample timestamp, not by the current time. So
-the read compartment of each sample is deterministic. A series can have its older samples in one read
-compartment and its newer samples in a different read compartment.
+When a sample is written, its comp epoch is selected by the sample timestamp, not by the current time.
+So the read path can find the read compartment of a sample from the time range of the query. A series
+can have its older samples in one read compartment and its newer samples in a different read
+compartment.
 
 During a migration comp epoch, each metric name has two possible read compartments: the read compartment
 for the old number and the read compartment for the new number. When the two are the same, the metric
