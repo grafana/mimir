@@ -22,6 +22,7 @@
 
 * [FEATURE] Alerts: Add `MimirInconsistentCompEpochs`, firing when Mimir instances in the same cluster export different `cortex_compartments_epochs_hash` values after a change of the comp epochs has propagated. #17691
 * [ENHANCEMENT] Dashboards: Add the "Slab 2 age per pod" panel to the "Query-frontend – memcached-cardinality" row of the "Mimir / Queries" dashboard. The panel shows the age in seconds of the oldest item in slab class 2 of each memcached-cardinality instance. Use it to monitor how long the cache keeps cardinality estimates. #17677
+* [BUGFIX] Alerts: Derive mixin `ring_members` from component job matchers so gossip member count alerts include query-scheduler, ruler query path, memberlist-bridge, overrides-exporter, and usage-tracker, avoiding false `MimirGossipMembersTooHigh` and `MimirGossipMembersTooLow` on multi-zone memberlist deployments. #17332
 
 ### Jsonnet
 
