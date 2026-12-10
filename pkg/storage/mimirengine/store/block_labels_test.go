@@ -5,10 +5,10 @@ package store
 import (
 	"fmt"
 	"runtime"
-	"slices"
 	"testing"
 	"unsafe"
 
+	promlabels "github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/stretchr/testify/require"
 )
@@ -16,7 +16,7 @@ import (
 // The blocks' labels answer lookups without matchers like looking each series up in the blocks the window sees: over
 // windows in the past, the head's, and across both, of a head that series keep leaving, idle and by head compaction.
 func TestBlockLabelsAnswerLikeLookingSeriesUp(t *testing.T) {
-	engine, now := pastWindowEngine(t, 3_000, true)
+	engine, now := pastWindowEngine(t, 3_000, FullBlockEmulation)
 	lookups := func(start, end int64) (map[string][]string, error) {
 		q, err := engine.Querier(start, end)
 		if err != nil {
@@ -39,30 +39,69 @@ func TestBlockLabelsAnswerLikeLookingSeriesUp(t *testing.T) {
 		return answers, nil
 	}
 	const hour = 3_600_000
-	labeledWindows := 0
 	for _, window := range [][2]int64{{0, now}, {now - 7*hour, now - 2*hour}, {now - 30*60_000, now}, {now - 3*hour, now - 2*hour}, {now - 13*hour, now - 9*hour}, {now - hour, now + hour}, {now - 2*hour - 1, now - 2*hour + 1}} {
-		labeledWindows += map[bool]int{true: 1}[engine.store.headView().labelWindow(window[0], window[1]).labeled()]
+		require.Equal(t, FullBlockEmulation, engine.store.headView().labelWindow(window[0], window[1]).emulation)
 		fromBlocks, err := lookups(window[0], window[1])
 		require.NoError(t, err)
-		engine.store.blockLabelIndex = false
+		engine.store.walkUnfiltered = true
 		visited, err := lookups(window[0], window[1])
-		engine.store.blockLabelIndex = true
+		engine.store.walkUnfiltered = false
 		require.NoError(t, err)
 		require.Equal(t, visited, fromBlocks, fmt.Sprint(window))
 	}
-	require.Positive(t, labeledWindows)
+	require.NotEmpty(t, engine.store.blockLabels.built)
+}
+
+// Restarted under full emulation, an engine whose blocks were written under another has no hashes to look their series
+// up in: the windows that see them round instead, rather than see none of their series.
+func TestFullBlockEmulationOfBlocksWrittenWithout(t *testing.T) {
+	engine, now := pastWindowEngine(t, 300, RoundWindowBlockEmulation)
+	const hour = 3_600_000
+	window := [2]int64{now - 7*hour, now - 5*hour}
+	lookup := func() []string {
+		q, err := engine.Querier(window[0], window[1])
+		require.NoError(t, err)
+		defer func() { require.NoError(t, q.Close()) }()
+		values, _, err := q.LabelValues(t.Context(), "pod", nil)
+		require.NoError(t, err)
+		return values
+	}
+	rounded := lookup()
+	require.NotEmpty(t, rounded)
+	engine.store.blockEmulation = FullBlockEmulation
+	require.Equal(t, RoundWindowBlockEmulation, engine.store.headView().labelWindow(window[0], window[1]).emulation)
+	require.Equal(t, rounded, lookup())
+}
+
+// Only full emulation looks the series of the head compactions' and the out-of-order head's blocks up: the others don't
+// keep their hashes, but those the retention and the appends need.
+func TestBlockHashesOnlyUnderFullEmulation(t *testing.T) {
+	for _, emulation := range []LabelLookupBlockEmulation{FullBlockEmulation, RoundWindowBlockEmulation, NoBlockEmulation} {
+		engine, _ := pastWindowEngine(t, 200, emulation)
+		kinds := map[byte][2]int{}
+		for _, block := range engine.store.headView().blocks {
+			counts := kinds[block.kind()]
+			counts[map[bool]int{false: 0, true: 1}[len(block.series) > 0]]++
+			kinds[block.kind()] = counts
+		}
+		require.Positive(t, kinds[blockInOrder][0]+kinds[blockInOrder][1], "in-order blocks")
+		require.Positive(t, kinds[blockIdleEvicted][1], "idle eviction blocks with hashes")
+		require.Zero(t, kinds[blockIdleEvicted][0], "idle eviction blocks without hashes")
+		if emulation == FullBlockEmulation {
+			// The newest expired in-order block stays recorded without them.
+			require.LessOrEqual(t, kinds[blockInOrder][0], 1)
+		} else {
+			require.Zero(t, kinds[blockInOrder][1])
+		}
+	}
 }
 
 // blockLabelsBytes is what the blocks' labels keep: each distinct string once, as blocks share them, the slices'
 // entries, and the maps by name.
-func blockLabelsBytes(blocks []emulatedBlock) (total, strings, entries int) {
+func blockLabelsBytes(sets map[blockLabelKey]*blockLabels) (total, strings, entries int) {
 	seenStrings := map[*byte]struct{}{}
 	seenSets := map[*blockLabels]struct{}{}
-	for index := range blocks {
-		set := blocks[index].labels
-		if set == nil {
-			continue
-		}
+	for _, set := range sets {
 		if _, ok := seenSets[set]; ok {
 			continue
 		}
@@ -83,52 +122,58 @@ func blockLabelsBytes(blocks []emulatedBlock) (total, strings, entries int) {
 	return total + strings, strings, entries
 }
 
-// BenchmarkBlockLabelsMemory reports what the blocks' labels of a head after hours of ingestion keep, by series in the
-// head: counted, and as the heap's growth over the same engine without them.
+// BenchmarkBlockLabelsMemory reports, by series in the head, what the blocks' labels keep once a lookup without matchers
+// of the hours before the head built those of its blocks, counted and as the heap's growth, and what the blocks' hashes
+// keep under each emulation.
 func BenchmarkBlockLabelsMemory(b *testing.B) {
 	for _, live := range []int{20_000, 100_000} {
 		b.Run(fmt.Sprintf("series=%d", live), func(b *testing.B) {
-			heapOf := func(sets bool) (uint64, *Engine) {
-				engine, _ := pastWindowEngine(b, live, sets)
-				runtime.GC()
-				runtime.GC()
-				var stats runtime.MemStats
-				runtime.ReadMemStats(&stats)
-				return stats.HeapAlloc, engine
-			}
 			for b.Loop() {
-				with, engine := heapOf(true)
-				blocks := engine.store.headView().blocks
-				counted, strs, entries := blockLabelsBytes(blocks)
-				// The same engine without them: what they keep alive, whatever else differs between two engines.
-				home, t := engine.home()
-				home.Lock()
-				dropped := slices.Clone(t.blocks)
-				for index := range dropped {
-					dropped[index].labels = nil
+				for _, emulation := range []LabelLookupBlockEmulation{RoundWindowBlockEmulation, FullBlockEmulation} {
+					engine, now := pastWindowEngine(b, live, emulation)
+					hashes := 0
+					for _, block := range engine.store.headView().blocks {
+						hashes += 8 * cap(block.series)
+					}
+					if emulation == RoundWindowBlockEmulation {
+						b.ReportMetric(float64(hashes)/float64(live), "round-window-hashes-B/series")
+						require.NoError(b, engine.Close())
+						continue
+					}
+					b.ReportMetric(float64(hashes)/float64(live), "full-hashes-B/series")
+					heap := func() uint64 {
+						runtime.GC()
+						runtime.GC()
+						var stats runtime.MemStats
+						runtime.ReadMemStats(&stats)
+						return stats.HeapAlloc
+					}
+					before := heap()
+					q, err := engine.Querier(0, now-4*3_600_000)
+					require.NoError(b, err)
+					_, _, err = q.LabelNames(b.Context(), nil)
+					require.NoError(b, err)
+					require.NoError(b, q.Close())
+					after := heap()
+					engine.store.blockLabels.mu.Lock()
+					counted, strs, entries := blockLabelsBytes(engine.store.blockLabels.built)
+					sets := len(engine.store.blockLabels.built)
+					engine.store.blockLabels.mu.Unlock()
+					b.ReportMetric(float64(counted)/float64(live), "sets-counted-B/series")
+					b.ReportMetric(float64(int64(after)-int64(before))/float64(live), "sets-heap-B/series")
+					b.ReportMetric(float64(strs)/float64(live), "sets-strings-B/series")
+					b.ReportMetric(float64(entries)/float64(live), "sets-entries/series")
+					b.ReportMetric(float64(sets), "sets")
+					require.NoError(b, engine.Close())
 				}
-				t.blocks = dropped
-				home.Unlock()
-				blocks = nil
-				runtime.GC()
-				runtime.GC()
-				var stats runtime.MemStats
-				runtime.ReadMemStats(&stats)
-				without := stats.HeapAlloc
-				blocks = engine.store.headView().blocks
-				b.ReportMetric(float64(counted)/float64(live), "counted-B/series")
-				b.ReportMetric(float64(int64(with)-int64(without))/float64(live), "heap-B/series")
-				b.ReportMetric(float64(strs)/float64(live), "strings-B/series")
-				b.ReportMetric(float64(entries)/float64(live), "entries/series")
-				b.ReportMetric(float64(len(blocks)), "blocks")
-				require.NoError(b, engine.Close())
 			}
 		})
 	}
 }
 
 // BenchmarkBlockLabelLookups is the label browsers' lookups without matchers, recent and of hours in the past, by the
-// TSDB, by the engine with the blocks' labels, and by the engine looking each series up in the blocks.
+// TSDB and by the engine under each block emulation: full looking each series up in the blocks, full with the blocks'
+// labels, built once, and full building them for every lookup, as the first lookup of a block does.
 func BenchmarkBlockLabelLookups(b *testing.B) {
 	const hour = int64(3_600_000)
 	cases := []labelRequestCase{
@@ -139,16 +184,25 @@ func BenchmarkBlockLabelLookups(b *testing.B) {
 		{name: "cluster_past", label: "deployment_cluster", start: 0, end: 4 * hour},
 		{name: "pod_past", label: "pod", start: 0, end: 4 * hour},
 	}
-	for _, backend := range []string{"prometheus", "mimirengine/blocks", "mimirengine/walk"} {
+	for _, backend := range []string{"prometheus", "mimirengine", "mimirengine/full", "mimirengine/full-first", "mimirengine/round-window", "mimirengine/off"} {
 		b.Run(backend, func(b *testing.B) {
+			first := backend == "mimirengine/full-first"
+			if first {
+				backend = "mimirengine/full"
+			}
 			head := labelRequestHead(b, backend, 50_000)
 			for _, tc := range cases {
 				b.Run(tc.name, func(b *testing.B) {
-					if e, ok := head.(*Engine); ok && backend == "mimirengine/blocks" && !e.store.headView().labelWindow(tc.start, tc.end).labeled() {
-						b.Fatal("the window's blocks have no labels")
-					}
 					b.ReportAllocs()
 					for b.Loop() {
+						if first {
+							b.StopTimer()
+							sets := &head.(*Engine).store.blockLabels
+							sets.mu.Lock()
+							sets.built = nil
+							sets.mu.Unlock()
+							b.StartTimer()
+						}
 						q, err := head.Querier(tc.start, tc.end)
 						if err != nil {
 							b.Fatal(err)
@@ -171,20 +225,64 @@ func BenchmarkBlockLabelLookups(b *testing.B) {
 	}
 }
 
-// Without the option, blocks are written without their labels, which lookups then don't look for.
-func TestBlockLabelsOnlyWithTheOption(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		engine, _ := pastWindowEngine(t, 200, enabled)
-		labeled := 0
-		for _, block := range engine.store.headView().blocks {
-			if block.labels != nil {
-				labeled++
+// The blocks' labels are built while series come, go and get compacted into new blocks.
+func TestBlockLabelsWhileWriting(t *testing.T) {
+	engine, now := pastWindowEngine(t, 500, FullBlockEmulation)
+	done := make(chan error, 1)
+	go func() {
+		for round := range 8 {
+			at := now + int64(round+1)*15*60_000
+			app := engine.Appender(t.Context())
+			for n := range 500 {
+				lset := promlabels.FromStrings("__name__", "late", "pod", fmt.Sprintf("pod-%d-%d", n, round))
+				if _, err := app.Append(0, lset, 0, at, 1, nil, nil, storage.AppendV2Options{}); err != nil {
+					done <- err
+					return
+				}
+			}
+			if err := app.Commit(); err != nil {
+				done <- err
+				return
+			}
+			if err := engine.Compact(t.Context()); err != nil {
+				done <- err
+				return
 			}
 		}
-		if enabled {
-			require.Positive(t, labeled)
-		} else {
-			require.Zero(t, labeled)
+		done <- nil
+	}()
+	for {
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+			return
+		default:
 		}
+		q, err := engine.Querier(0, now+3*3_600_000)
+		require.NoError(t, err)
+		_, _, err = q.LabelValues(t.Context(), "pod", nil)
+		require.NoError(t, err)
+		_, _, err = q.LabelNames(t.Context(), nil)
+		require.NoError(t, err)
+		require.NoError(t, q.Close())
+	}
+}
+
+// The series the engine evicted for being idle are still in the TSDB's head, which every lookup of a window overlapping
+// it sees whatever their samples' times: rounding the window to block ranges doesn't bring them all back.
+func TestIdleEvictedSeriesUnderEveryEmulation(t *testing.T) {
+	values := func(emulation LabelLookupBlockEmulation, start, end int64) []string {
+		engine, _ := pastWindowEngine(t, 300, emulation)
+		q, err := engine.Querier(start, end)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, q.Close()) }()
+		pods, _, err := q.LabelValues(t.Context(), "pod", nil)
+		require.NoError(t, err)
+		return pods
+	}
+	_, now := pastWindowEngine(t, 1, FullBlockEmulation)
+	full := values(FullBlockEmulation, now-60_000, now)
+	for _, emulation := range []LabelLookupBlockEmulation{RoundWindowBlockEmulation, NoBlockEmulation} {
+		require.Equal(t, full, values(emulation, now-60_000, now), "emulation %d", emulation)
 	}
 }

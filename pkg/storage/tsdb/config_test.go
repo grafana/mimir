@@ -51,6 +51,12 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expectedErr: bucket.ErrUnsupportedStorageBackend,
 		},
+		"should fail on an unknown mimirengine label lookup block emulation": {
+			setup: func(cfg *BlocksStorageConfig, _ *activeseries.Config) {
+				cfg.TSDB.MimirEngineLabelLookupBlockEmulation = "partial"
+			},
+			expectedErr: errInvalidLabelLookupBlockEmulation,
+		},
 		"should fail on invalid ship concurrency": {
 			setup: func(cfg *BlocksStorageConfig, _ *activeseries.Config) {
 				cfg.TSDB.ShipConcurrency = 0

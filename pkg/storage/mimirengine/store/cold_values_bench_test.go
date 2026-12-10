@@ -40,7 +40,7 @@ func BenchmarkColdLabelValues(b *testing.B) {
 		start, end int64
 		position   int
 	}{{"all", all, 0, 200, 0}, {"sparse", sparse, 0, 200, 1}, {"gap", all, 40, 50, 2}} {
-		window := labelWindow{blocks: []emulatedBlock{{minTime: membership.start, maxTime: membership.end, series: membership.hashes}}}
+		window := blocksWindow(emulatedBlock{minTime: membership.start, maxTime: membership.end, series: membership.hashes})
 		for _, lookup := range []struct {
 			name     string
 			matchers []LabelMatcher
@@ -86,7 +86,7 @@ func BenchmarkColdLabelValuesColdIndex(b *testing.B) {
 		hashes = append(hashes, block.labelsHash(table, index))
 	}
 	slices.Sort(hashes)
-	window := labelWindow{blocks: []emulatedBlock{{minTime: 0, maxTime: 30, series: hashes}}}
+	window := blocksWindow(emulatedBlock{minTime: 0, maxTime: 30, series: hashes})
 	for _, lookup := range []struct {
 		name    string
 		matcher LabelMatcher
@@ -132,7 +132,7 @@ func BenchmarkColdLabelValuesFiniteSets(b *testing.B) {
 			hashes[n] = block.labelsHash(table, n)
 		}
 		slices.Sort(hashes)
-		window := labelWindow{blocks: []emulatedBlock{{minTime: 0, maxTime: 30, series: hashes}}}
+		window := blocksWindow(emulatedBlock{minTime: 0, maxTime: 30, series: hashes})
 		for _, lookup := range []struct {
 			name   string
 			width  int
@@ -205,7 +205,7 @@ func BenchmarkColdLabelValuesPastIndexBudget(b *testing.B) {
 		want       int
 	}{{"all", all, 0, 200, 100}, {"gap", all, 40, 50, 0}, {"few", few, 0, 200, 1}} {
 		b.Run(membership.name, func(b *testing.B) {
-			window := labelWindow{blocks: []emulatedBlock{{minTime: membership.start, maxTime: membership.end, series: membership.hashes}}}
+			window := blocksWindow(emulatedBlock{minTime: membership.start, maxTime: membership.end, series: membership.hashes})
 			check := map[string]struct{}{}
 			window.coldLabelValues(coldView{block}, "tenant", "group", nil, check, 0)
 			require.Len(b, check, membership.want)

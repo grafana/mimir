@@ -93,6 +93,10 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 		initialCheckpoint = f.committedKafkaOffsets
 	}
 
+	emulation, err := store.ParseLabelLookupBlockEmulation(userDB.cfg.BlocksStorageConfig.TSDB.MimirEngineLabelLookupBlockEmulation)
+	if err != nil {
+		return nil, err
+	}
 	// The ingester's memory series metrics are the TSDB head's, which the engine has to provide.
 	callback := &countingSeriesCallback{
 		SeriesLifecycleCallback: opts.SeriesLifecycleCallback,
@@ -106,18 +110,18 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 		}),
 	}
 	engine, err := store.OpenEngine(options.dir, userDB.userID, store.EngineOptions{
-		BlockLabelIndex:         userDB.cfg.BlocksStorageConfig.TSDB.MimirEngineBlockLabelIndex,
-		Shards:                  mimirengineShardsFor(options.limits.MaxGlobalSeriesPerUser(userDB.userID)),
-		RetentionMs:             opts.RetentionDuration,
-		BlockRangeMs:            opts.MinBlockDuration,
-		OutOfOrderTimeWindowMs:  opts.OutOfOrderTimeWindow,
-		MaxExemplars:            opts.MaxExemplars,
-		TimelyCompaction:        opts.TimelyCompaction,
-		IdleEvictionMs:          idleEvictionMs(userDB.cfg.ActiveSeriesMetrics.IdleTimeout),
-		Checkpoints:             checkpoints,
-		InitialCheckpoint:       initialCheckpoint,
-		SeriesLifecycleCallback: callback,
-		SecondaryHashFunction:   opts.SecondaryHashFunction,
+		LabelLookupBlockEmulation: emulation,
+		Shards:                    mimirengineShardsFor(options.limits.MaxGlobalSeriesPerUser(userDB.userID)),
+		RetentionMs:               opts.RetentionDuration,
+		BlockRangeMs:              opts.MinBlockDuration,
+		OutOfOrderTimeWindowMs:    opts.OutOfOrderTimeWindow,
+		MaxExemplars:              opts.MaxExemplars,
+		TimelyCompaction:          opts.TimelyCompaction,
+		IdleEvictionMs:            idleEvictionMs(userDB.cfg.ActiveSeriesMetrics.IdleTimeout),
+		Checkpoints:               checkpoints,
+		InitialCheckpoint:         initialCheckpoint,
+		SeriesLifecycleCallback:   callback,
+		SecondaryHashFunction:     opts.SecondaryHashFunction,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to open MimirEngine: %s: %w", options.dir, err)

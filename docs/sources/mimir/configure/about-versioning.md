@@ -166,7 +166,7 @@ The following features are currently experimental:
     - `ingester_limits.label_value_bytes_metric_threshold` (runtime configuration)
     - `label_value_bytes_metric_threshold` (per-tenant override)
   - Logging the tenant and labels of series that have both float samples and native histograms in a write request (`-ingester.log-series-with-floats-and-histograms`)
-  - Keeping the label names and values of each block the mimir engine writes, for label names and values requests without matchers (`-blocks-storage.tsdb.mimirengine-block-label-index`)
+  - How the mimir engine's label names, label values and series requests see the series of the TSDB's blocks (`-blocks-storage.tsdb.mimirengine-label-lookup-block-emulation`)
   - Count owned series and use them to enforce series limits:
     - `-ingester.track-ingester-owned-series`
     - `-ingester.use-ingester-owned-series-for-limits`
