@@ -6,18 +6,22 @@
 package mimir
 
 import (
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/kv"
 	"github.com/grafana/dskit/runtimeconfig"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.yaml.in/yaml/v3"
 
+	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/distributor"
 	"github.com/grafana/mimir/pkg/ingester"
 	"github.com/grafana/mimir/pkg/util"
@@ -66,6 +70,8 @@ type runtimeConfigValues struct {
 
 	IngesterLimits    *ingester.InstanceLimits    `yaml:"ingester_limits"`
 	DistributorLimits *distributor.InstanceLimits `yaml:"distributor_limits"`
+
+	CompEpochs compartments.Epochs `yaml:"comp_epochs"`
 }
 
 // runtimeConfigTenantLimits provides per-tenant limit overrides based on a runtimeconfig.Manager
@@ -95,9 +101,23 @@ func (l *runtimeConfigTenantLimits) AllByUserID() map[string]*validation.Limits 
 	return nil
 }
 
-// runtimeConfigLoader loads and validates the per-tenant limits
+// runtimeConfigLoader loads and validates the per-tenant limits and the comp epochs.
 type runtimeConfigLoader struct {
 	validate func(limits *validation.Limits) error
+
+	compartments   compartments.Config
+	compEpochsHash *prometheus.GaugeVec
+}
+
+func newRuntimeConfigLoader(cfg *Config, reg prometheus.Registerer) *runtimeConfigLoader {
+	return &runtimeConfigLoader{
+		validate:     cfg.ValidateLimits,
+		compartments: cfg.Compartments,
+		compEpochsHash: promauto.With(reg).NewGaugeVec(prometheus.GaugeOpts{
+			Name: "compartments_epochs_hash",
+			Help: "Hash of the comp epochs in the loaded runtime config, also when it has no comp epochs. Instances that loaded the same comp epochs export the same hash.",
+		}, []string{"sha256"}),
+	}
 }
 
 func (l *runtimeConfigLoader) load(r io.Reader) (interface{}, error) {
@@ -120,6 +140,7 @@ func (l *runtimeConfigLoader) load(r io.Reader) (interface{}, error) {
 		return nil, err
 	}
 
+	l.exportCompEpochsHash(overrides.CompEpochs)
 	return overrides, nil
 }
 
@@ -134,10 +155,15 @@ func (l *runtimeConfigLoader) loadFromMap(m map[string]interface{}) (interface{}
 		return nil, err
 	}
 
+	l.exportCompEpochsHash(overrides.CompEpochs)
 	return overrides, nil
 }
 
 func (l *runtimeConfigLoader) validateAll(overrides *runtimeConfigValues) error {
+	if err := l.validateCompEpochs(overrides.CompEpochs); err != nil {
+		return fmt.Errorf("comp_epochs: %w", err)
+	}
+
 	if l.validate == nil {
 		return nil
 	}
@@ -150,6 +176,32 @@ func (l *runtimeConfigLoader) validateAll(overrides *runtimeConfigValues) error 
 		}
 	}
 	return nil
+}
+
+func (l *runtimeConfigLoader) validateCompEpochs(epochs compartments.Epochs) error {
+	if len(epochs) == 0 {
+		return nil
+	}
+	// The comp epochs can be configured before compartments are enabled. When compartments are
+	// disabled, read.num-compartments is usually not set, so the epochs are checked against the
+	// maximum read compartment count.
+	numReadCompartments := l.compartments.Read.NumCompartments
+	if !l.compartments.Enabled {
+		numReadCompartments = compartments.MaxReadCompartments
+	}
+	return epochs.Validate(numReadCompartments)
+}
+
+func (l *runtimeConfigLoader) exportCompEpochsHash(compEpochs compartments.Epochs) {
+	if l.compEpochsHash == nil {
+		return
+	}
+	l.compEpochsHash.Reset()
+	hash := sha256.New()
+	for _, epoch := range compEpochs {
+		_, _ = fmt.Fprintf(hash, "%s %s %d %d %d %d\n", epoch.Start.UTC().Format(time.RFC3339), epoch.Type, epoch.ReadCompartments, epoch.FromReadCompartments, epoch.ToReadCompartments, epoch.MigratedPercent)
+	}
+	l.compEpochsHash.WithLabelValues(fmt.Sprintf("%x", hash.Sum(nil))).Set(1)
 }
 
 func multiClientRuntimeConfigChannel(manager *runtimeconfig.Manager) func() <-chan kv.MultiRuntimeConfig {
@@ -256,7 +308,7 @@ func runtimeConfigHandler(runtimeCfgManager *runtimeconfig.Manager, defaultLimit
 // NewRuntimeManager returns a runtimeconfig.Manager, a services.Service that must be explicitly started to perform any work.
 // cfg is initialized as necessary, before being passed to runtimeconfig.New.
 func NewRuntimeManager(cfg *Config, name string, reg prometheus.Registerer, logger log.Logger) (*runtimeconfig.Manager, error) {
-	loader := runtimeConfigLoader{validate: cfg.ValidateLimits}
+	loader := newRuntimeConfigLoader(cfg, reg)
 	switch cfg.RuntimeConfig.Loader {
 	case runtimeConfigLoaderMap:
 		cfg.RuntimeConfig.MapLoader = loader.loadFromMap
