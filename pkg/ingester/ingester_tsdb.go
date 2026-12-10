@@ -220,7 +220,7 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int, checkpoin
 			initialCheckpoint = i.committedKafkaOffsets
 		}
 		var err error
-		engine, err = openMimirEngine(udir, userID, tsdbPromReg, opts, mimirengineShardsFor(i.limits.MaxGlobalSeriesPerUser(userID)), checkpoints, initialCheckpoint, i.cfg.ActiveSeriesMetrics.IdleTimeout, i.cfg.BlocksStorageConfig.TSDB.MimirEngineLabelLookupBlockEmulation)
+		engine, err = openMimirEngine(udir, userID, tsdbPromReg, opts, mimirengineShardsFor(i.limits.MaxGlobalSeriesPerUser(userID)), checkpoints, initialCheckpoint, i.cfg.ActiveSeriesMetrics.IdleTimeout)
 		if err != nil {
 			return nil, errors.Wrapf(err, "failed to open MimirEngine: %s", udir)
 		}

@@ -375,6 +375,40 @@ func (s *Series) hasDataIn(start, end int64) bool {
 	return s.completedChunkIn(start, end) || s.headOverlaps(start, end)
 }
 
+// inTSDBBlocks reports whether the TSDB's blocks hold the series' data in [start, end], as of a head starting after
+// inOrderEnd: its in-order data before, and its out-of-order chunks in the out-of-order blocks' ranges, which an
+// out-of-order compaction wrote them to. The open out-of-order samples are the TSDB's out-of-order head's, which its
+// lookups only see over the head's range.
+func (s *Series) inTSDBBlocks(start, inOrderEnd int64, outOfOrder [][2]int64) bool {
+	if start <= inOrderEnd {
+		if s.floatHead != nil && s.floatHead.minTime <= inOrderEnd && s.floatHead.lastTimestamp() >= start {
+			return true
+		}
+		if s.histogram() != nil && s.histogram().FirstTimestamp() <= inOrderEnd && s.histogram().Last().Timestamp >= start {
+			return true
+		}
+	}
+	if !s.chunksUnordered {
+		// Without an out-of-order chunk, the list's fast path.
+		return start <= inOrderEnd && s.completedChunkIn(start, inOrderEnd)
+	}
+	it := s.chunks.iterFrom(s.chunkSkips().from(start))
+	for chunk, more := it.next(); more; chunk, more = it.next() {
+		if !chunk.OutOfOrder {
+			if chunk.MinTime <= inOrderEnd && chunk.MaxTime >= start {
+				return true
+			}
+			continue
+		}
+		for _, r := range outOfOrder {
+			if chunk.MinTime <= r[1] && chunk.MaxTime >= r[0] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // completedChunkIn reports whether a completed chunk overlaps [start, end], read from the end of the list like
 // appendChunksOverlapping's.
 func (s *Series) completedChunkIn(start, end int64) bool {

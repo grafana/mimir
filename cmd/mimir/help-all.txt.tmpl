@@ -921,8 +921,6 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] How frequently to collect block statistics, which are used in query execution optimization. 0 to disable. (default 1h0m0s)
   -blocks-storage.tsdb.memory-snapshot-on-shutdown
     	[experimental] True to enable snapshotting of in-memory TSDB data on disk when shutting down.
-  -blocks-storage.tsdb.mimirengine-label-lookup-block-emulation string
-    	[experimental] How label names, label values and series requests of the mimir engine see the series of the TSDB's blocks, whose indexes have every series of a block whatever their samples' times. Supported values: full (the series of each block the TSDB would have written, as the TSDB answers), round-window (the series with samples in the request's time range widened to block range boundaries), off (the series with samples in the request's time range). (default "round-window")
   -blocks-storage.tsdb.mimirengine-snapshot-interval duration
     	[experimental] How often the mimir engine snapshots each tenant's head while ingesting, paced to use little CPU and disk. After an unclean shutdown, the ingester replays Kafka from the oldest snapshot instead of from the retention period. 0 disables the snapshots. (default 15m0s)
   -blocks-storage.tsdb.offset-catalogue.enabled

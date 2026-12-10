@@ -13365,17 +13365,6 @@
             },
             {
               "kind": "field",
-              "name": "mimirengine_label_lookup_block_emulation",
-              "required": false,
-              "desc": "How label names, label values and series requests of the mimir engine see the series of the TSDB's blocks, whose indexes have every series of a block whatever their samples' times. Supported values: full (the series of each block the TSDB would have written, as the TSDB answers), round-window (the series with samples in the request's time range widened to block range boundaries), off (the series with samples in the request's time range).",
-              "fieldValue": null,
-              "fieldDefaultValue": "round-window",
-              "fieldFlag": "blocks-storage.tsdb.mimirengine-label-lookup-block-emulation",
-              "fieldType": "string",
-              "fieldCategory": "experimental"
-            },
-            {
-              "kind": "field",
               "name": "retention_period",
               "required": false,
               "desc": "TSDB blocks retention before a block is removed. If shipping is enabled, the retention will be relative to the time when the block was uploaded to storage. If shipping is disabled then it's relative to the creation time of the block. The value must be larger than both TSDB block range period (default: 2h) and -querier.query-store-after, and large enough to give store-gateways and queriers time to discover newly uploaded blocks.",

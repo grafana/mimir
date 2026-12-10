@@ -6699,16 +6699,6 @@ tsdb:
   # CLI flag: -blocks-storage.tsdb.mimirengine-snapshot-interval
   [mimirengine_snapshot_interval: <duration> | default = 15m]
 
-  # (experimental) How label names, label values and series requests of the
-  # mimir engine see the series of the TSDB's blocks, whose indexes have every
-  # series of a block whatever their samples' times. Supported values: full (the
-  # series of each block the TSDB would have written, as the TSDB answers),
-  # round-window (the series with samples in the request's time range widened to
-  # block range boundaries), off (the series with samples in the request's time
-  # range).
-  # CLI flag: -blocks-storage.tsdb.mimirengine-label-lookup-block-emulation
-  [mimirengine_label_lookup_block_emulation: <string> | default = "round-window"]
-
   # TSDB blocks retention before a block is removed. If shipping is enabled, the
   # retention will be relative to the time when the block was uploaded to
   # storage. If shipping is disabled then it's relative to the creation time of
