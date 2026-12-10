@@ -12,5 +12,6 @@ func NewStoreGatewayBackend() *grpctee.BackendType {
 	return grpctee.NewBackendType(
 		backendTypeStoreGateway,
 		newStoreGatewayCodecTable(),
+		nil,
 	)
 }

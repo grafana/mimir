@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-package grpctee
+package e2e
 
 import (
 	"errors"
@@ -34,6 +34,10 @@ type echoBackend struct {
 func (b *echoBackend) Name() string           { return b.name }
 func (b *echoBackend) Conn() *grpc.ClientConn { return b.conn }
 
+// echoFrameServer implements a basic gRPC server to demonstrate the gRPC tee.
+// It records the calls it receives for logging in a demo app or assertion in tests
+// and provides configuration options to enable testing
+// of the call lifecycle and success / error propagation of the gRPC tee.
 type echoFrameServer struct {
 	grpcServer *grpc.Server
 	recorder   callRecorder
@@ -55,6 +59,7 @@ func (s *echoFrameServer) Wait() {
 // It cancels active streams and closes the listener.
 func (s *echoFrameServer) Crash() { s.grpcServer.Stop() }
 
+// Echo implements grpc.StreamHandler to pass to a grpc.UnknownServiceHandler.
 func (s *echoFrameServer) Echo(_ any, stream grpc.ServerStream) error {
 	if s.delayMs > 0 {
 		time.Sleep(time.Duration(s.delayMs) * time.Millisecond)
@@ -65,7 +70,7 @@ func (s *echoFrameServer) Echo(_ any, stream grpc.ServerStream) error {
 		return status.Errorf(codes.Internal, "ServerTransportStream not found in context")
 	}
 
-	md, _ := metadata.FromIncomingContext(stream.Context()) //lint:ignore faillint An echo server returns all keys.
+	md, _ := metadata.FromIncomingContext(stream.Context())
 	header := copyValidMetadata(md)
 	header.Set(echoMethodKey, fullMethod)
 	if err := stream.SendHeader(header); err != nil {

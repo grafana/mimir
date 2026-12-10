@@ -78,7 +78,7 @@ func forwardPrimaryResponses(
 			return err
 		}
 
-		collector.PushPrimary(slices.Clone(frame)) // Clone frame to avoid shared memory.
+		collector.PushPreferredFrame(slices.Clone(frame)) // Clone frame to avoid shared memory.
 
 		if err := inboundStream.SendMsg(&frame); err != nil {
 			return err

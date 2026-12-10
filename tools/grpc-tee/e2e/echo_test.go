@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-package grpctee
+package e2e
 
 import (
 	"bytes"
@@ -23,41 +23,8 @@ import (
 
 const testMethod = "/test.Service/Method"
 
-func startEchoServer(
-	t *testing.T, port string, delayMs int64, errOnClientClose bool,
-) (*echoFrameServer, *grpc.ClientConn) {
-	t.Helper()
-
-	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%s", port))
-	require.NoError(t, err)
-
-	echoServer := &echoFrameServer{
-		delayMs: delayMs,
-	}
-	srv := grpc.NewServer(
-		grpc.ForceServerCodecV2(grpctee.FrameCodec{}),
-		grpc.UnknownServiceHandler(echoServer.Echo),
-	)
-	echoServer.grpcServer = srv
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- srv.Serve(listener) }()
-	t.Cleanup(func() {
-		srv.Stop()
-		if !errOnClientClose {
-			require.NoError(t, <-serveErr)
-		} else {
-			require.Error(t, <-serveErr)
-		}
-	})
-
-	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, conn.Close()) })
-	return echoServer, conn
-}
-
 func TestEchoFrameServer(t *testing.T) {
-	_, conn := startEchoServer(t, "2000", 0, false)
+	_, conn := startEchoServer(t, "2000", nil)
 
 	ctx := metadata.AppendToOutgoingContext(
 		t.Context(),
@@ -106,7 +73,7 @@ func TestEchoFrameServer(t *testing.T) {
 }
 
 func TestEchoFrameServer_NoFrames(t *testing.T) {
-	_, conn := startEchoServer(t, "2000", 0, false)
+	_, conn := startEchoServer(t, "2000", nil)
 
 	stream, err := conn.NewStream(
 		t.Context(),
@@ -125,6 +92,37 @@ func TestEchoFrameServer_NoFrames(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{testMethod}, header.Get(echoMethodKey))
 	require.Equal(t, []string{"0"}, stream.Trailer().Get(echoFrameCountKey))
+}
+
+func startEchoServer(
+	t *testing.T, port string, cfg *testEchoServerCfg,
+) (*echoFrameServer, *grpc.ClientConn) {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%s", port))
+	require.NoError(t, err)
+
+	echoServer := &echoFrameServer{}
+	if cfg != nil {
+		echoServer.delayMs = cfg.delayMs
+		echoServer.crashAfterFrames = cfg.crashAfterFrames
+	}
+	srv := grpc.NewServer(
+		grpc.ForceServerCodecV2(grpctee.FrameCodec{}),
+		grpc.UnknownServiceHandler(echoServer.Echo),
+	)
+	echoServer.grpcServer = srv
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(listener) }()
+	t.Cleanup(func() {
+		srv.Stop()
+		require.NoError(t, <-serveErr)
+	})
+
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	return echoServer, conn
 }
 
 type recordedCallsResult struct {
