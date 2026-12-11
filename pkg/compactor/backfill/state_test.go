@@ -3,14 +3,20 @@
 package backfill
 
 import (
+	"fmt"
+	"maps"
 	"path"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/thanos-io/objstore"
+
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 func TestCurrentPhase(t *testing.T) {
@@ -91,4 +97,29 @@ func TestActiveBackfill(t *testing.T) {
 	_, found, err = ActiveBackfill(t.Context(), bkt)
 	require.NoError(t, err)
 	assert.False(t, found)
+}
+
+func TestDataBucket(t *testing.T) {
+	bkt := objstore.NewInMemBucket()
+	backfillID := uuid.Must(uuid.NewV7())
+	blockID := ulid.MustNew(1, nil)
+
+	dataBkt := DataBucket(TenantBucket(bkt, "tenant", validation.MockDefaultOverrides()), backfillID)
+	require.NoError(t, dataBkt.Upload(t.Context(), BlockValidatedMarkerPath(blockID), strings.NewReader("{}")))
+
+	assert.Equal(t, []string{BucketPrefix + "/tenant/data/" + backfillID.String() + "/markers/" + blockID.String() + "-validated"}, slices.Collect(maps.Keys(bkt.Objects())))
+}
+
+func TestParseID(t *testing.T) {
+	id := uuid.Must(uuid.NewV7())
+	got, err := ParseID(id[:])
+	require.NoError(t, err)
+	assert.Equal(t, id, got)
+
+	_, err = ParseID([]byte{1})
+	require.EqualError(t, err, "invalid UUID (got 1 bytes)")
+
+	v4 := uuid.New()
+	_, err = ParseID(v4[:])
+	require.EqualError(t, err, fmt.Sprintf("%q is not a canonical UUIDv7", v4))
 }

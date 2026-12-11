@@ -3,8 +3,8 @@
 ## Implementation status
 
 - In the code: the layout, the markers, and the API (Start, Finish, Cancel, Status, `GET /backfill`, block upload).
-- In the code: the worker wiring for all backfill job types. The phase plan, validate, compact and copy bodies are stubs that write nothing.
-- Planned: the planner, the validate, compact and copy jobs, and GC.
+- In the code: the worker wiring for all backfill job types, and the validate job. The phase plan, compact and copy bodies are stubs that write nothing.
+- Planned: the planner, the compact and copy jobs, and GC.
 
 ## Layout
 
@@ -51,7 +51,9 @@ One listing of `phases/` gives the phase of all the tenant's backfills.
   - Finish does not write `validate` again if it exists, so that retries do not move its time.
 - **Validate.**
   - A block fails validation if its ULID exists or is marked in the tenant's storage.
-  - Only a corrupt block makes the worker write `failed`. Other errors, such as local I/O errors, reassign the job.
+  - A block without `meta.json` fails validation.
+  - Only a block that fails validation makes the worker write `failed`. Other errors, such as local I/O or bucket read errors, reassign the job.
+  - Just before it writes `failed` or `-validated`, the worker checks that the backfill is still in `validate`. If not, it writes nothing and abandons the job. A worker that cannot reach the scheduler keeps running after its lease expires.
 - **Transitions.**
   - `validate → compact` (all blocks `-validated`) and `copy → succeeded` (all blocks `-copied`) depend only on markers. The planner makes them in the same run.
   - `compact → copy` needs compaction planning on the backfill's data to return no jobs. It does not use the scheduler's outstanding jobs, so it is safe if the scheduler loses its state.
@@ -119,7 +121,7 @@ One listing of `phases/` gives the phase of all the tenant's backfills.
 - Values for `H`, `G`, the clock skew margin and X.
   - `G` must also cover a PUT that the store commits after its cancel (the PUT commit margin).
   - Finish takes `validate.at` before it writes the marker. A slow write uses part of the margin.
-- A block without `meta.json` at validation: fail the backfill, or skip the block with a warning? A skipped block needs a marker, or the validate phase never completes.
+- Skip a block without `meta.json` with a warning, instead of failing the backfill? A client that gets 410 and continues without that block sees its backfill fail. A skipped block needs a marker, or the validate phase never completes.
 - A job that keeps failing with a retryable error. The scheduler drops the job after its maximum leases, and the planner plans it again forever. Alert, fail the backfill, or both?
 - How to track the time of the last block request without listing all of `data/<backfillID>/`.
 - Copy under a new ULID derived from (backfillID, blockID), and rewrite only `meta.json`.
