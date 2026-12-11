@@ -3,8 +3,8 @@
 ## Implementation status
 
 - In the code: the layout, the markers, and the API (Start, Finish, Cancel, Status, `GET /backfill`, block upload).
-- In the code: the worker wiring for all backfill job types. The phase plan, validate, compact and copy bodies are stubs that write nothing.
-- Planned: the planner, the validate, compact and copy jobs, and GC.
+- In the code: the worker wiring for all backfill job types, and the planner. The validate, compact and copy bodies are stubs that write nothing.
+- Planned: the validate, compact and copy jobs, GC, and canceling the backfills that lose a race on Start.
 
 ## Layout
 
@@ -59,6 +59,7 @@ One listing of `phases/` gives the phase of all the tenant's backfills.
   - Copy jobs are planned only once `copy` exists.
 - **Copy.**
   - Compact and copy only blocks whose sources all have `-validated`.
+  - Block upload resets the sources of a block to its own ID, so each uploaded block is its own only source.
   - Files first, then `meta.json`, then `-copied`.
   - Just before it writes `meta.json`, copy checks that `upload` exists and that there is no end marker.
   - If the destination `meta.json` already exists, the job only writes `-copied`.

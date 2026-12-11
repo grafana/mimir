@@ -178,6 +178,14 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expected: errInvalidSchedulerUpdateInterval.Error(),
 		},
+		"should fail with scheduler mode enabled and a backfill validation delay below the minimum": {
+			setup: func(cfg *Config) {
+				cfg.SchedulerClientConfig.Enabled = true
+				cfg.SchedulerClientConfig.SchedulerEndpoint = "localhost:9095"
+				cfg.SchedulerClientConfig.BackfillValidationDelay = minBackfillValidationDelay - time.Second
+			},
+			expected: errInvalidSchedulerBackfillValidationDelay.Error(),
+		},
 		"should pass with an in-range read compartment ID when compartments are enabled": {
 			setup:        func(cfg *Config) { cfg.ReadCompartmentID = 1 },
 			compartments: compartments.Config{Enabled: true, Read: compartments.ReadConfig{NumCompartments: 2}, Write: compartments.WriteConfig{NumCompartments: 1}},

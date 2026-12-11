@@ -375,7 +375,7 @@ func TestSchedulerExecutor_JobStatusUpdates(t *testing.T) {
 			expectUpdateCount: 1,
 			expectLastUpdate:  compactorschedulerpb.UPDATE_TYPE_REASSIGN,
 		},
-		"backfill_phase_planning_job_sends_unchanged_plan": {
+		"backfill_phase_planning_job_sends_clear_plan_without_backfills": {
 			setupMock: func(mock *mockCompactorSchedulerClient) {
 				mock.LeaseJobFunc = leaseBackfillJob(&compactorschedulerpb.JobSpec{
 					Tenant:                "test-tenant",
@@ -387,7 +387,7 @@ func TestSchedulerExecutor_JobStatusUpdates(t *testing.T) {
 				}
 			},
 			expectPlannedRequest:  true,
-			expectPlannedBackfill: &compactorschedulerpb.PlannedBackfillJobs{Unchanged: true},
+			expectPlannedBackfill: &compactorschedulerpb.PlannedBackfillJobs{Clear: true},
 		},
 		"backfill_validate_job_abandons": {
 			setupMock: func(mock *mockCompactorSchedulerClient) {
