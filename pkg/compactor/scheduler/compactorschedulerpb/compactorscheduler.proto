@@ -63,7 +63,6 @@ enum Lane {
   LANE_PLAN = 2;
   LANE_BACKFILL_PHASE_PLAN = 3;
   LANE_BACKFILL_WORK = 4;
-  reserved 5, 6;
 }
 
 message LaneRequest {
