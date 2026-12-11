@@ -3,6 +3,7 @@
 ## Implementation status
 
 - In the code: the layout, the markers, and the API (Start, Finish, Cancel, Status, `GET /backfill`, block upload).
+- In the code: the worker wiring for all backfill job types. The phase plan, validate, compact and copy bodies are stubs that write nothing.
 - Planned: the planner, the validate, compact and copy jobs, and GC.
 
 ## Layout
@@ -13,7 +14,7 @@ __mimir_cluster/backfill/<tenant>/
 │   ├── <backfillID>.upload      {}            Start, before any data. backfillID is a UUIDv7.
 │   ├── <backfillID>.validate    {at}          Finish. at is the finish time.
 │   ├── <backfillID>.compact     {}            planner
-│   ├── <backfillID>.copy        {}            planner, after the scheduler accepts the plan
+│   ├── <backfillID>.copy        {}            planner
 │   ├── <backfillID>.canceled    {reason, at}  Cancel, or planner
 │   ├── <backfillID>.failed      {reason, at}  validate worker or planner
 │   └── <backfillID>.succeeded   {at}          planner
@@ -53,8 +54,8 @@ One listing of `phases/` gives the phase of all the tenant's backfills.
   - Only a corrupt block makes the worker write `failed`. Other errors, such as local I/O errors, reassign the job.
 - **Transitions.**
   - `validate → compact` (all blocks `-validated`) and `copy → succeeded` (all blocks `-copied`) depend only on markers. The planner makes them in the same run.
-  - `compact → copy` needs two things: compaction planning returns no jobs, and no compaction jobs are outstanding.
-  - The scheduler reports outstanding jobs when the plan job is leased. So the planner writes `copy` only after the scheduler accepts its plan. This relies on the scheduler running as a single replica.
+  - `compact → copy` needs compaction planning on the backfill's data to return no jobs. It does not use the scheduler's outstanding jobs, so it is safe if the scheduler loses its state.
+  - A compaction job that has not finished leaves its sources in place and not marked for deletion, so compaction planning returns that work again. Planning filters must not hide such sources.
   - Copy jobs are planned only once `copy` exists.
 - **Copy.**
   - Compact and copy only blocks whose sources all have `-validated`.
@@ -100,7 +101,7 @@ One listing of `phases/` gives the phase of all the tenant's backfills.
 | Two Starts at the same time                           | Block requests for all but the oldest get 410. The planner cancels them.                                                                                   |
 | Start response lost                                   | The retry gets 409 with the ID, and the client resumes.                                                                                                    |
 | Upload in flight during Finish                        | Its next check, within `H`, sees `validate` and cancels it, before validation starts at `G`. Refer to Open questions for a block left without `meta.json`. |
-| Two planners (expired lease)                          | Create-only markers give the same phases. The scheduler rejects the stale plan, so `copy` is not written.                                                  |
+| Two planners (expired lease)                          | Create-only markers give the same phases, because every transition depends only on the bucket.                                                             |
 | Cancel races with `compact → copy` or the last copy   | Both markers can exist. Copied blocks stay, and Status shows the outcome by precedence.                                                                    |
 | Late writes after ending                              | Covered by the X days. After GC, a data directory without markers is deleted.                                                                              |
 | Crash at any step                                     | Every step is planned again from the markers.                                                                                                              |
@@ -121,7 +122,6 @@ One listing of `phases/` gives the phase of all the tenant's backfills.
 - A block without `meta.json` at validation: fail the backfill, or skip the block with a warning? A skipped block needs a marker, or the validate phase never completes.
 - A job that keeps failing with a retryable error. The scheduler drops the job after its maximum leases, and the planner plans it again forever. Alert, fail the backfill, or both?
 - How to track the time of the last block request without listing all of `data/<backfillID>/`.
-- Can a rollout briefly run two scheduler replicas? For example, a rolling update that starts the new pod before the old one stops. If so, `compact → copy` is not safe during that time.
 - Copy under a new ULID derived from (backfillID, blockID), and rewrite only `meta.json`.
   - This avoids races on the same ULID in tenant storage with the v1 block-upload API.
   - It also avoids races with the tenant's cleaner while it deletes an old block. The cleaner deletes `meta.json` first, so a block that is being deleted looks "not copied".
