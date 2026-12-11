@@ -170,6 +170,7 @@ Refer back to this document if further in-depth information is desired.
   - [ ] Announce the release on socials
   - [ ] Open a PR to add the new version to the backward compatibility integration test (`integration/backward_compatibility.go`)
     - Keep the last 3 minor releases
+    - Set `DefaultDowngradeVersionImages` to the new release only
   - [ ] Ensure the workflow to sync linux packages (RPM, deb) runs successfully within the next N hours or trigger it manually
   - [ ] [Publish dashboards to grafana.com](https://github.com/grafana/mimir/blob/main/RELEASE.md#publish-a-stable-release)
     - _This is addressed by Grafana Labs_

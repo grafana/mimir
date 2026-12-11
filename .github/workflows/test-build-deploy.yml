@@ -28,14 +28,15 @@ jobs:
   prepare:
     runs-on: ubuntu-x64
     steps:
-      # Only the Makefile is needed to run `make print-build-image`, so we use
-      # sparse checkout to avoid fetching the entire repository.
+      # Only the Makefile and the script resolving the weekly release images are needed,
+      # so we use sparse checkout to avoid fetching the entire repository.
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           persist-credentials: false
           sparse-checkout: |
             Makefile
+            .github/workflows/scripts/resolve-weekly-release-images.sh
           sparse-checkout-cone-mode: false
       - name: Get build image from Makefile
         id: build_image_step
@@ -45,9 +46,22 @@ jobs:
         run: |
           matrix=$(make print-supported-os-arch | jq -Rc 'split("\t") | {os: .[0], arch: .[1]}' | jq -sc '{include: .}')
           echo "dist_matrix=$matrix" >> "$GITHUB_OUTPUT"
+      - name: Get weekly release images for downgrade tests
+        id: weekly_release_images_step
+        # The downgrade integration tests roll back to the two most recent weekly releases. The images are resolved
+        # once here, so that all the integration test groups run against the same ones. The list is empty when the
+        # target branch is neither main nor a weekly release branch.
+        env:
+          TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
+        run: |
+          # The assignment is separate from the write to GITHUB_OUTPUT so that a failed lookup fails the step.
+          images=$(./.github/workflows/scripts/resolve-weekly-release-images.sh --target-branch "$TARGET_BRANCH")
+          echo "Weekly release images for target branch '$TARGET_BRANCH': '$images'"
+          echo "weekly_release_images=$images" >> "$GITHUB_OUTPUT"
     outputs:
       build_image: ${{ steps.build_image_step.outputs.build_image }}
       dist_matrix: ${{ steps.dist_matrix_step.outputs.dist_matrix }}
+      weekly_release_images: ${{ steps.weekly_release_images_step.outputs.weekly_release_images }}
       # Determine if we will deploy (aka push) the image to the registry.
       is_deploy: ${{ (startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/r')) && github.event_name == 'push' && github.repository == 'grafana/mimir' }}
 
@@ -756,8 +770,12 @@ jobs:
         # We download docker images used by integration tests so that all images are available
         # locally and the download time doesn't account in the test execution time, which is subject
         # to a timeout
+        env:
+          MIMIR_EXTRA_DOWNGRADE_IMAGES: ${{ needs.prepare.outputs.weekly_release_images }}
         run: go run ./tools/pre-pull-images | xargs -n1 -P4 docker pull
       - name: Integration Tests
+        env:
+          MIMIR_EXTRA_DOWNGRADE_IMAGES: ${{ needs.prepare.outputs.weekly_release_images }}
         run: |
           export IMAGE_TAG_RACE=$(make image-tag-race)
           export MIMIR_IMAGE="grafana/mimir:$IMAGE_TAG_RACE"
