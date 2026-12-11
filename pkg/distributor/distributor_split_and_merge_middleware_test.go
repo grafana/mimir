@@ -23,10 +23,11 @@ import (
 )
 
 // newMergeTestDistributor builds a distributor suitable for exercising
-// prePushMergeMiddleware in isolation, with the merge_duplicate_timeseries limit
-// set to mergeDuplicates. Apart from that limit the middleware is stateless with
-// respect to the distributor, so the default configuration is enough and a
-// single instance can be reused across subtests.
+// prePushSplitAndMergeMiddleware in isolation, with the
+// merge_duplicate_timeseries limit set to mergeDuplicates. Apart from that
+// limit the middleware is stateless with respect to the distributor, so the
+// default configuration is enough and a single instance can be reused across
+// subtests.
 func newMergeTestDistributor(t *testing.T, mergeDuplicates bool) *Distributor {
 	t.Helper()
 
@@ -40,12 +41,12 @@ func newMergeTestDistributor(t *testing.T, mergeDuplicates bool) *Distributor {
 	return ds[0]
 }
 
-// runPrePushMerge runs req through prePushMergeMiddleware and returns the write
-// request that reaches the next PushFunc. The middleware mutates req in place,
-// so the returned value shares req's backing. It also asserts the WithCleanup
-// contract shared by all prePush* middlewares: the request cleanup runs exactly
-// once (mirrors TestSortAndFilterMiddleware).
-func runPrePushMerge(t *testing.T, d *Distributor, req *mimirpb.WriteRequest) *mimirpb.WriteRequest {
+// runPrePushSplitAndMerge runs req through prePushSplitAndMergeMiddleware and
+// returns the write request that reaches the next PushFunc. The middleware
+// mutates req in place, so the returned value shares req's backing. It also
+// asserts the WithCleanup contract shared by all prePush* middlewares: the
+// request cleanup runs exactly once (mirrors TestSortAndFilterMiddleware).
+func runPrePushSplitAndMerge(t *testing.T, d *Distributor, req *mimirpb.WriteRequest) *mimirpb.WriteRequest {
 	t.Helper()
 
 	cleanupCount := 0
@@ -63,7 +64,7 @@ func runPrePushMerge(t *testing.T, d *Distributor, req *mimirpb.WriteRequest) *m
 	ctx := user.InjectOrgID(t.Context(), "user")
 	pushReq := NewParsedRequest(req, req.Size())
 	pushReq.AddCleanup(func() { cleanupCount++ })
-	require.NoError(t, d.prePushMergeMiddleware(next)(ctx, pushReq))
+	require.NoError(t, d.prePushSplitAndMergeMiddleware(next)(ctx, pushReq))
 	assert.Equal(t, 1, cleanupCount, "request cleanup must run exactly once")
 	return got
 }
@@ -108,12 +109,13 @@ func makeTimeseriesWithCT(lbls []string, samples []mimirpb.Sample, createdTimest
 	return ts
 }
 
-// labelsWithNonStableHashCollision returns two DIFFERENT label sets that produce
-// the same mimirpb.NonStableHash — the hash prePushMergeMiddleware keys on. They
-// were found with https://github.com/pstibrany/labels_hash_collisions. Because
-// NonStableHash hashes the label adapters directly (name\xffvalue\xff, matching
-// the slicelabels labels.Labels.Hash), the collision holds regardless of the
-// labels build tag.
+// labelsWithNonStableHashCollision returns two DIFFERENT label sets that
+// produce the same mimirpb.NonStableHash — the hash
+// prePushSplitAndMergeMiddleware keys on. They were found with
+// https://github.com/pstibrany/labels_hash_collisions. Because NonStableHash
+// hashes the label adapters directly (name\xffvalue\xff, matching the
+// slicelabels labels.Labels.Hash), the collision holds regardless of the labels
+// build tag.
 func labelsWithNonStableHashCollision() ([]mimirpb.LabelAdapter, []mimirpb.LabelAdapter) {
 	ls1 := labelAdapters("__name__", "metric", "lbl1", "value", "lbl2", "l6CQ5y")
 	ls2 := labelAdapters("__name__", "metric", "lbl1", "value", "lbl2", "v7uDlF")
@@ -123,7 +125,7 @@ func labelsWithNonStableHashCollision() ([]mimirpb.LabelAdapter, []mimirpb.Label
 	return ls1, ls2
 }
 
-func TestDistributor_prePushMergeMiddleware(t *testing.T) {
+func TestDistributor_prePushSplitAndMergeMiddleware(t *testing.T) {
 	d := newMergeTestDistributor(t, true)
 
 	t.Run("merges samples across identical label sets", func(t *testing.T) {
@@ -133,7 +135,7 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 			makeTimeseries(lbls, makeSamples(20, 2), nil, nil),
 		}}
 
-		got := runPrePushMerge(t, d, req)
+		got := runPrePushSplitAndMerge(t, d, req)
 
 		require.Len(t, got.Timeseries, 1)
 		assert.Equal(t, mimirpb.FromLabelsToLabelAdapters(labels.FromStrings(lbls...)), got.Timeseries[0].Labels)
@@ -149,7 +151,7 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 			makeTimeseries(lbls, nil, makeHistograms(21, generateTestHistogram(1)), makeExemplars([]string{"trace_id", "b"}, 1, 1)),
 		}}
 
-		got := runPrePushMerge(t, d, req)
+		got := runPrePushSplitAndMerge(t, d, req)
 
 		require.Len(t, got.Timeseries, 1)
 		assert.Empty(t, got.Timeseries[0].Samples)
@@ -216,9 +218,10 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 		}
 
 		for _, tc := range []struct {
-			name     string
-			input    []string
-			expected []string
+			name          string
+			input         []string
+			expected      []string
+			expectedSplit int
 		}{
 			{
 				name:     "float followed by histogram",
@@ -241,14 +244,16 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 				expected: []string{"F10", "H20", "F30"},
 			},
 			{
-				name:     "does not merge into an object that already has both",
-				input:    []string{"F10 H20", "F30"},
-				expected: []string{"F10 H20", "F30"},
+				name:          "splits an object with both and does not merge a float into the histogram",
+				input:         []string{"F10 H20", "F30"},
+				expected:      []string{"F10", "H20", "F30"},
+				expectedSplit: 1,
 			},
 			{
-				name:     "does not merge a histogram into an object that already has both",
-				input:    []string{"F10 H20", "H30"},
-				expected: []string{"F10 H20", "H30"},
+				name:          "splits an object with both and merges a histogram into the histogram",
+				input:         []string{"F10 H20", "H30"},
+				expected:      []string{"F10", "H20 H30"},
+				expectedSplit: 1,
 			},
 			{
 				name:     "merges exemplars into a histogram object",
@@ -256,14 +261,16 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 				expected: []string{"H10 E20"},
 			},
 			{
-				name:     "merges exemplars into an object that already has both",
-				input:    []string{"F10 H20", "E30"},
-				expected: []string{"F10 H20 E30"},
+				name:          "splits an object with both and merges exemplars into the last run",
+				input:         []string{"F10 H20", "E30"},
+				expected:      []string{"F10", "H20 E30"},
+				expectedSplit: 1,
 			},
 			{
-				name:     "merges an object that already has both into exemplars",
-				input:    []string{"E10", "F20 H30"},
-				expected: []string{"F20 H30 E10"},
+				name:          "splits an object with both and merges the first run into exemplars",
+				input:         []string{"E10", "F20 H30"},
+				expected:      []string{"F20 E10", "H30"},
+				expectedSplit: 1,
 			},
 			{
 				// OTLP created-timestamp handling emits one object per distinct
@@ -288,6 +295,48 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 				input:    []string{"C5 F10", "C5 F20", "C6 F30", "C6 F40"},
 				expected: []string{"C5 F10 F20", "C6 F30 F40"},
 			},
+			{
+				name:          "splits a single object with both in timestamp order",
+				input:         []string{"F10 F20 H30 F40"},
+				expected:      []string{"F10 F20", "H30", "F40"},
+				expectedSplit: 1,
+			},
+			{
+				name:          "splits with the float first on equal timestamps",
+				input:         []string{"F10 H10 H20"},
+				expected:      []string{"F10", "H10 H20"},
+				expectedSplit: 1,
+			},
+			{
+				name:          "splits with histograms first",
+				input:         []string{"H10 F20 H30"},
+				expected:      []string{"H10", "F20", "H30"},
+				expectedSplit: 1,
+			},
+			{
+				name:          "keeps exemplars on the first run of a split",
+				input:         []string{"F10 H20 E5"},
+				expected:      []string{"F10 E5", "H20"},
+				expectedSplit: 1,
+			},
+			{
+				name:          "keeps the created timestamp on every run of a split",
+				input:         []string{"C5 H10 F20"},
+				expected:      []string{"C5 H10", "C5 F20"},
+				expectedSplit: 1,
+			},
+			{
+				name:          "merges the runs of a split with the objects around it",
+				input:         []string{"F5", "F10 H20", "H30"},
+				expected:      []string{"F5 F10", "H20 H30"},
+				expectedSplit: 1,
+			},
+			{
+				name:          "splits every object with both after earlier merges",
+				input:         []string{"F10", "F20", "H30 F40", "F50 H60"},
+				expected:      []string{"F10 F20", "H30", "F40 F50", "H60"},
+				expectedSplit: 2,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				req := &mimirpb.WriteRequest{}
@@ -295,18 +344,28 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 					req.Timeseries = append(req.Timeseries, mkTS(desc))
 				}
 				original := req.Timeseries
+				splitBefore := testutil.ToFloat64(d.splitMixedTimeseries.WithLabelValues("user"))
 
-				got := runPrePushMerge(t, d, req)
+				got := runPrePushSplitAndMerge(t, d, req)
 
 				var actual []string
 				for _, ts := range got.Timeseries {
 					actual = append(actual, describe(ts))
+					// Merged timeseries are returned to the pool, which clears their
+					// labels in place, so the runs of a split must not share labels.
+					assert.Equal(t, mimirpb.FromLabelsToLabelAdapters(labels.FromStrings(lbls...)), ts.Labels)
 				}
 				assert.Equal(t, tc.expected, actual)
+				assert.Equal(t, float64(tc.expectedSplit), testutil.ToFloat64(d.splitMixedTimeseries.WithLabelValues("user"))-splitBefore)
 				// The slots vacated by merged or moved timeseries must not keep
-				// references to them, because the slice is returned to a pool.
-				for i, ts := range original[len(got.Timeseries):] {
-					assert.Zerof(t, ts, "vacated slot %d", len(got.Timeseries)+i)
+				// references to them, because the slice is returned to a pool. A
+				// split replaces the whole slice, so then all slots are vacated.
+				vacated := original
+				if tc.expectedSplit == 0 {
+					vacated = original[len(got.Timeseries):]
+				}
+				for i, ts := range vacated {
+					assert.Zerof(t, ts, "vacated slot %d", len(original)-len(vacated)+i)
 				}
 			})
 		}
@@ -319,7 +378,7 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 			makeTimeseriesWithCT(lbls, makeSamples(200, 2), 42),
 		}}
 
-		got := runPrePushMerge(t, d, req)
+		got := runPrePushSplitAndMerge(t, d, req)
 
 		require.Len(t, got.Timeseries, 1)
 		assert.Equal(t, int64(42), got.Timeseries[0].CreatedTimestamp)
@@ -336,7 +395,7 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 			makeTimeseries(seriesA, makeSamples(4, 4), nil, nil),
 		}}
 
-		got := runPrePushMerge(t, d, req)
+		got := runPrePushSplitAndMerge(t, d, req)
 
 		require.Len(t, got.Timeseries, 2)
 		assert.Equal(t, []int64{1, 3, 4}, sampleTimestamps(timeseriesByMetricName(t, got, "series_a")))
@@ -353,7 +412,7 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 			makeTimeseries([]string{model.MetricNameLabel, "series_1", "zone", "a"}, makeSamples(3, 3), nil, nil),
 		}}
 
-		got := runPrePushMerge(t, d, req)
+		got := runPrePushSplitAndMerge(t, d, req)
 
 		require.Len(t, got.Timeseries, 3)
 		assert.Equal(t, []int64{1}, sampleTimestamps(got.Timeseries[0]))
@@ -379,7 +438,7 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 			mkTS(c1, 10), mkTS(c2, 20), mkTS(c2, 30), mkTS(c1, 40),
 		}}
 
-		got := runPrePushMerge(t, d, req)
+		got := runPrePushSplitAndMerge(t, d, req)
 
 		require.Len(t, got.Timeseries, 2)
 		for _, ts := range got.Timeseries {
@@ -399,7 +458,7 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 			makeTimeseries([]string{model.MetricNameLabel, "series_1"}, makeSamples(10, 1), nil, nil),
 		}}
 
-		got := runPrePushMerge(t, d, req)
+		got := runPrePushSplitAndMerge(t, d, req)
 
 		require.Len(t, got.Timeseries, 1)
 		assert.Equal(t, []int64{10}, sampleTimestamps(got.Timeseries[0]))
@@ -408,17 +467,17 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 	t.Run("passes through empty request unchanged", func(t *testing.T) {
 		req := &mimirpb.WriteRequest{Timeseries: nil}
 
-		got := runPrePushMerge(t, d, req)
+		got := runPrePushSplitAndMerge(t, d, req)
 
 		assert.Empty(t, got.Timeseries)
 	})
 }
 
-// TestDistributor_prePushMergeMiddleware_Disabled asserts the middleware is a
-// no-op for a tenant that has merge_duplicate_timeseries turned off, which is
-// the default. Duplicated timeseries objects must reach the next PushFunc
-// exactly as they arrived.
-func TestDistributor_prePushMergeMiddleware_Disabled(t *testing.T) {
+// TestDistributor_prePushSplitAndMergeMiddleware_Disabled asserts the
+// middleware is a no-op for a tenant that has merge_duplicate_timeseries turned
+// off, which is the default. Duplicated timeseries objects must reach the next
+// PushFunc exactly as they arrived.
+func TestDistributor_prePushSplitAndMergeMiddleware_Disabled(t *testing.T) {
 	var defaults validation.Limits
 	flagext.DefaultValues(&defaults)
 	require.False(t, defaults.MergeDuplicateTimeseries, "the experimental merge must be opt-in")
@@ -431,19 +490,20 @@ func TestDistributor_prePushMergeMiddleware_Disabled(t *testing.T) {
 		makeTimeseries(lbls, makeSamples(20, 2), nil, nil),
 	}}
 
-	got := runPrePushMerge(t, d, req)
+	got := runPrePushSplitAndMerge(t, d, req)
 
 	require.Len(t, got.Timeseries, 2)
 	assert.Equal(t, []int64{10}, sampleTimestamps(got.Timeseries[0]))
 	assert.Equal(t, []int64{20}, sampleTimestamps(got.Timeseries[1]))
 }
 
-// TestDistributor_prePushMergeMiddleware_InterleavedDuplicates covers the
-// compaction path with duplicates that are spread out rather than adjacent, the
-// shape a client controls and the worst case for removal: every second index is
-// dropped, so no two removals are contiguous. It pins that survivors keep their
-// relative order and that each one collects its own duplicate's samples.
-func TestDistributor_prePushMergeMiddleware_InterleavedDuplicates(t *testing.T) {
+// TestDistributor_prePushSplitAndMergeMiddleware_InterleavedDuplicates covers
+// the compaction path with duplicates that are spread out rather than adjacent,
+// the shape a client controls and the worst case for removal: every second
+// index is dropped, so no two removals are contiguous. It pins that survivors
+// keep their relative order and that each one collects its own duplicate's
+// samples.
+func TestDistributor_prePushSplitAndMergeMiddleware_InterleavedDuplicates(t *testing.T) {
 	d := newMergeTestDistributor(t, true)
 
 	const numSeries = 64
@@ -456,7 +516,7 @@ func TestDistributor_prePushMergeMiddleware_InterleavedDuplicates(t *testing.T) 
 		)
 	}
 
-	got := runPrePushMerge(t, d, &mimirpb.WriteRequest{Timeseries: ts})
+	got := runPrePushSplitAndMerge(t, d, &mimirpb.WriteRequest{Timeseries: ts})
 
 	require.Len(t, got.Timeseries, numSeries)
 	for s, kept := range got.Timeseries {
@@ -505,13 +565,13 @@ func collidingLabelSets(t *testing.T, n int) [][]mimirpb.LabelAdapter {
 	return sets
 }
 
-// TestDistributor_prePushMergeMiddleware_BoundsCollisionScan pins the behaviour
-// when a client deliberately packs one hash bucket with distinct label sets. The
-// scan is capped at prePushMergeMaxCollisionCandidates label sets per bucket,
-// counting the primary, so the middleware stays linear. The cap must only ever
-// cost merging, never correctness: distinct label sets are never merged into each
-// other and no timeseries is dropped.
-func TestDistributor_prePushMergeMiddleware_BoundsCollisionScan(t *testing.T) {
+// TestDistributor_prePushSplitAndMergeMiddleware_BoundsCollisionScan pins the
+// behaviour when a client deliberately packs one hash bucket with distinct
+// label sets. The scan is capped at prePushMergeMaxCollisionCandidates label
+// sets per bucket, counting the primary, so the middleware stays linear. The
+// cap must only ever cost merging, never correctness: distinct label sets are
+// never merged into each other and no timeseries is dropped.
+func TestDistributor_prePushSplitAndMergeMiddleware_BoundsCollisionScan(t *testing.T) {
 	d := newMergeTestDistributor(t, true)
 
 	// More label sets than the middleware tracks per bucket, so the last one falls
@@ -542,7 +602,7 @@ func TestDistributor_prePushMergeMiddleware_BoundsCollisionScan(t *testing.T) {
 		req.Timeseries = append(req.Timeseries, mkTS(sets[i], int64(1000+i)))
 	}
 
-	got := runPrePushMerge(t, d, req)
+	got := runPrePushSplitAndMerge(t, d, req)
 
 	// Group the survivors by label set, keeping one entry per surviving object, so
 	// that "merged into one object" and "survived as two objects" are told apart.
@@ -573,19 +633,19 @@ func TestDistributor_prePushMergeMiddleware_BoundsCollisionScan(t *testing.T) {
 	require.Len(t, got.Timeseries, numSets+2)
 }
 
-// TestDistributor_prePushMergeMiddleware_DoesNotPoolOversizedSeenMaps asserts
-// that a request big enough to grow the pooled lookup map past
+// TestDistributor_prePushSplitAndMergeMiddleware_DoesNotPoolOversizedSeenMaps
+// asserts that a request big enough to grow the pooled lookup map past
 // prePushMergeMaxPooledSeenEntries leaves that map out of the pool. A Go map
 // keeps its buckets after clear() and clear() scans them, so pooling a map that
-// one huge request grew would make every later request that picked it up pay for
-// it however few timeseries it carried.
+// one huge request grew would make every later request that picked it up pay
+// for it however few timeseries it carried.
 //
 // The map the middleware uses is observable here because the pool is swapped for
 // one whose New always hands back the same map. Doing that is safe even though
 // the pool is a package-level variable: this test is not parallel, and the
 // testing package only releases parallel tests once every sequential one has
 // finished, so nothing else touches the pool while it is substituted.
-func TestDistributor_prePushMergeMiddleware_DoesNotPoolOversizedSeenMaps(t *testing.T) {
+func TestDistributor_prePushSplitAndMergeMiddleware_DoesNotPoolOversizedSeenMaps(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		numSeries  int
@@ -611,7 +671,7 @@ func TestDistributor_prePushMergeMiddleware_DoesNotPoolOversizedSeenMaps(t *test
 				ts = append(ts, makeTimeseries(lbls, makeSamples(int64(s), 1), nil, nil))
 			}
 
-			got := runPrePushMerge(t, newMergeTestDistributor(t, true), &mimirpb.WriteRequest{Timeseries: ts})
+			got := runPrePushSplitAndMerge(t, newMergeTestDistributor(t, true), &mimirpb.WriteRequest{Timeseries: ts})
 
 			// Every label set is distinct, so nothing merges and the map ends up with
 			// one entry per timeseries.
@@ -630,12 +690,13 @@ func TestDistributor_prePushMergeMiddleware_DoesNotPoolOversizedSeenMaps(t *test
 	}
 }
 
-// TestDistributor_prePushMergeMiddleware_InvalidatesMarshalCache asserts that
-// after merging into an existing timeseries, the cached marshalled bytes are
-// invalidated so the merged samples/histograms/exemplars are actually written to
-// the wire. The marshal cache is populated only on Unmarshal, so this test
-// primes it the same way the real ingest path does before running the merge.
-func TestDistributor_prePushMergeMiddleware_InvalidatesMarshalCache(t *testing.T) {
+// TestDistributor_prePushSplitAndMergeMiddleware_InvalidatesMarshalCache
+// asserts that after merging into an existing timeseries, the cached marshalled
+// bytes are invalidated so the merged samples/histograms/exemplars are actually
+// written to the wire. The marshal cache is populated only on Unmarshal, so
+// this test primes it the same way the real ingest path does before running the
+// merge.
+func TestDistributor_prePushSplitAndMergeMiddleware_InvalidatesMarshalCache(t *testing.T) {
 	d := newMergeTestDistributor(t, true)
 
 	lbls := []string{model.MetricNameLabel, "series_1"}
@@ -674,7 +735,7 @@ func TestDistributor_prePushMergeMiddleware_InvalidatesMarshalCache(t *testing.T
 			require.NoError(t, parsed.Unmarshal(data))
 			require.Len(t, parsed.Timeseries, 2)
 
-			got := runPrePushMerge(t, d, &parsed.WriteRequest)
+			got := runPrePushSplitAndMerge(t, d, &parsed.WriteRequest)
 			require.Len(t, got.Timeseries, 1)
 
 			// The in-memory view is always merged; the bug is that stale cached bytes are
@@ -692,13 +753,14 @@ func TestDistributor_prePushMergeMiddleware_InvalidatesMarshalCache(t *testing.T
 	}
 }
 
-// TestDistributor_prePushMergeMiddleware_CountsCrossObjectDuplicates is an
-// end-to-end check through the full distributor push pipeline, pinning exactly the
-// behaviour issue #15550 reported: two identically-labelled objects carrying the
-// same sample timestamp must be merged so the existing validation-time dedup sees
-// the duplicate, counts it in cortex_discarded_samples_total, and forwards a single
-// sample. Before this middleware both objects reached the ingesters, where the
-// duplicate was silently dropped without being counted.
+// TestDistributor_prePushSplitAndMergeMiddleware_CountsCrossObjectDuplicates is
+// an end-to-end check through the full distributor push pipeline, pinning
+// exactly the behaviour issue #15550 reported: two identically-labelled objects
+// carrying the same sample timestamp must be merged so the existing
+// validation-time dedup sees the duplicate, counts it in
+// cortex_discarded_samples_total, and forwards a single sample. Before this
+// middleware both objects reached the ingesters, where the duplicate was
+// silently dropped without being counted.
 //
 // The assertions use a duplicated sample timestamp and the discarded counter rather
 // than the number of merged objects on purpose. mockIngester coalesces series by
@@ -706,7 +768,7 @@ func TestDistributor_prePushMergeMiddleware_InvalidatesMarshalCache(t *testing.T
 // indistinguishable from a merged one by series count alone, and a test written
 // that way would still pass with the middleware removed. Running the same request
 // with the limit disabled pins the difference from the other side.
-func TestDistributor_prePushMergeMiddleware_CountsCrossObjectDuplicates(t *testing.T) {
+func TestDistributor_prePushSplitAndMergeMiddleware_CountsCrossObjectDuplicates(t *testing.T) {
 	ctx := user.InjectOrgID(t.Context(), "user")
 
 	const (
@@ -765,13 +827,13 @@ func TestDistributor_prePushMergeMiddleware_CountsCrossObjectDuplicates(t *testi
 	}
 }
 
-// BenchmarkDistributor_prePushMergeMiddleware measures the middleware across the
-// axes that matter for the distributor hot path: the flag disabled (default
-// tenants pay only the entry check), and the flag enabled at several duplicate
-// ratios and request sizes, plus fixed scenarios that exercise native-histogram
-// merging and the NonStableHash streaming fallback for label sets that overflow
-// its scratch buffer.
-func BenchmarkDistributor_prePushMergeMiddleware(b *testing.B) {
+// BenchmarkDistributor_prePushSplitAndMergeMiddleware measures the middleware
+// across the axes that matter for the distributor hot path: the flag disabled
+// (default tenants pay only the entry check), and the flag enabled at several
+// duplicate ratios and request sizes, plus fixed scenarios that exercise
+// native-histogram merging and the NonStableHash streaming fallback for label
+// sets that overflow its scratch buffer.
+func BenchmarkDistributor_prePushSplitAndMergeMiddleware(b *testing.B) {
 	ctx := user.InjectOrgID(context.Background(), "user")
 
 	// build returns a fresh WriteRequest of numSeries timeseries where dupCount
@@ -851,7 +913,7 @@ func BenchmarkDistributor_prePushMergeMiddleware(b *testing.B) {
 
 			ds, _, _, _ := prepare(b, prepConfig{numDistributors: 1, limits: &limits})
 			noop := func(context.Context, *Request) error { return nil }
-			fn := ds[0].prePushMergeMiddleware(noop)
+			fn := ds[0].prePushSplitAndMergeMiddleware(noop)
 
 			b.ReportAllocs()
 			b.ResetTimer()
@@ -877,13 +939,14 @@ func BenchmarkDistributor_prePushMergeMiddleware(b *testing.B) {
 	}
 }
 
-// BenchmarkDistributor_prePushMergeMiddleware_TwoSeries measures the middleware
-// on requests composed of exactly two timeseries that share the same label set,
-// with the merge_duplicate_timeseries limit turned on and off for each scenario.
-// The scenarios mirror the ones added in PR #10145 for the within-timeseries
-// dedup, so opt-in cost and default-path cost can be read off directly:
+// BenchmarkDistributor_prePushSplitAndMergeMiddleware_TwoSeries measures the
+// middleware on requests composed of exactly two timeseries that share the same
+// label set, with the merge_duplicate_timeseries limit turned on and off for
+// each scenario. The scenarios mirror the ones added in PR #10145 for the
+// within-timeseries dedup, so opt-in cost and default-path cost can be read off
+// directly:
 //
-//	go test -run '^$' -bench BenchmarkDistributor_prePushMergeMiddleware_TwoSeries \
+//	go test -run '^$' -bench BenchmarkDistributor_prePushSplitAndMergeMiddleware_TwoSeries \
 //	    -benchtime=1000x -count=6 -benchmem -tags=netgo,stringlabels ./pkg/distributor
 //	benchstat -col /merge <out>
 //
@@ -892,7 +955,7 @@ func BenchmarkDistributor_prePushMergeMiddleware(b *testing.B) {
 // second into the first, nils the pooled slices on the duplicate and returns
 // it to the pool. The 80K scenarios dominate opt-in cost because they exercise
 // per-sample append.
-func BenchmarkDistributor_prePushMergeMiddleware_TwoSeries(b *testing.B) {
+func BenchmarkDistributor_prePushSplitAndMergeMiddleware_TwoSeries(b *testing.B) {
 	ctx := user.InjectOrgID(context.Background(), "user")
 	lbls := []string{model.MetricNameLabel, "series_1"}
 
@@ -1046,7 +1109,7 @@ func BenchmarkDistributor_prePushMergeMiddleware_TwoSeries(b *testing.B) {
 
 					ds, _, _, _ := prepare(b, prepConfig{numDistributors: 1, limits: &limits})
 					noop := func(context.Context, *Request) error { return nil }
-					fn := ds[0].prePushMergeMiddleware(noop)
+					fn := ds[0].prePushSplitAndMergeMiddleware(noop)
 
 					b.ReportAllocs()
 					b.ResetTimer()
