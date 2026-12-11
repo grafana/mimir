@@ -2577,7 +2577,7 @@ func TestRuler_ListRules_EncodeConcurrency(t *testing.T) {
 		&rulespb.RuleGroupDesc{Name: "group1", Namespace: "a", User: userID, Rules: []*rulespb.RuleDesc{createRecordingRule("SUM_UP_RULE", "sum(up)")}, Interval: time.Minute},
 	}
 	var want interface{} = configuredRules.Formatted()
-	wantBody, err := yaml.Marshal(&want)
+	wantBody, err := marshalYAML(&want)
 	require.NoError(t, err)
 
 	// writes is 1 when ListRules encodes all namespaces with one call.
