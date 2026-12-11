@@ -3,6 +3,7 @@
 package rangevectorsplitting_test
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -59,6 +60,42 @@ func TestQuerySplitting_SubqueryNestedAnnotations(t *testing.T) {
 			require.Empty(t, testCache.Entries)
 		})
 	}
+}
+
+// TestQuerySplitting_SubqueryNestedAnnotationsWithDetails checks that details of nested annotations, such as sample
+// counts, add up across cached and evaluated ranges, and that the annotation keeps its position although cache entries
+// don't store positions.
+func TestQuerySplitting_SubqueryNestedAnnotationsWithDetails(t *testing.T) {
+	testCache, mimirEngine := setupEngineAndCache(t)
+
+	promStorage := promqltest.LoadedStorage(t, `
+		load 1h
+			nonmonotonic_bucket{le="1"} 2+0x10
+			nonmonotonic_bucket{le="+Inf"} 1+0x10
+	`)
+	t.Cleanup(func() { require.NoError(t, promStorage.Close()) })
+
+	// Ranges with nested annotations are only cached if they are not combined with other ranges, so the query has a
+	// head range: split boundaries are 1ms before multiples of the split interval (2h).
+	const expr = `max_over_time(histogram_quantile(0.5, nonmonotonic_bucket)[3h:1h])`
+	const info = `PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile), from buckets +Inf to +Inf, with a max diff of 1, over 3 samples from %s to %s (1:39)`
+	baseT := timestamp.Time(0).Add(-time.Millisecond)
+
+	// Head (1h-1ms, 2h-1ms] and range (2h-1ms, 4h-1ms], which is cached.
+	result, _, _ := executeQuery(t, mimirEngine, promStorage, expr, baseT.Add(4*time.Hour))
+	require.NoError(t, result.Err)
+	warnings, infos := result.Warnings.AsStrings(expr, 0, 0)
+	require.Empty(t, warnings)
+	require.Equal(t, []string{fmt.Sprintf(info, "1970-01-01T01:00:00Z", "1970-01-01T03:00:00Z")}, infos)
+	verifyCacheStats(t, testCache, 1, 0, 1)
+
+	// Range (2h-1ms, 4h-1ms] from the cache, and tail (4h-1ms, 5h-1ms].
+	result, _, _ = executeQuery(t, mimirEngine, promStorage, expr, baseT.Add(5*time.Hour))
+	require.NoError(t, result.Err)
+	warnings, infos = result.Warnings.AsStrings(expr, 0, 0)
+	require.Empty(t, warnings)
+	require.Equal(t, []string{fmt.Sprintf(info, "1970-01-01T02:00:00Z", "1970-01-01T04:00:00Z")}, infos)
+	verifyCacheStats(t, testCache, 2, 1, 1)
 }
 
 func TestQuerySplitting_SubqueryEvaluationRoot_SkipsSplitting(t *testing.T) {
