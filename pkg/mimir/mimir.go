@@ -936,17 +936,19 @@ type Mimir struct {
 	ServiceMap    map[string]services.Service
 	ModuleManager *modules.Manager
 
-	API                                 *api.API
-	Server                              *server.Server
-	ServerMetrics                       *server.Metrics
-	IngesterRing                        *ring.Ring
-	IngesterPartitionRingWatchers       *ring.PartitionRingWatchers
-	IngesterPartitionInstanceRings      *ring.PartitionInstanceRings
-	TenantLimits                        validation.TenantLimits
-	Overrides                           *validation.Overrides
-	QueryLimitsProvider                 streamingpromql.QueryLimitsProvider
-	ActiveGroupsCleanup                 *util.ActiveGroupsCleanupService
-	Distributor                         *distributor.Distributor
+	API                            *api.API
+	Server                         *server.Server
+	ServerMetrics                  *server.Metrics
+	IngesterRing                   *ring.Ring
+	IngesterPartitionRingWatchers  *ring.PartitionRingWatchers
+	IngesterPartitionInstanceRings *ring.PartitionInstanceRings
+	TenantLimits                   validation.TenantLimits
+	Overrides                      *validation.Overrides
+	QueryLimitsProvider            streamingpromql.QueryLimitsProvider
+	ActiveGroupsCleanup            *util.ActiveGroupsCleanupService
+	Distributor                    *distributor.Distributor
+	// grpcMethodLimiter rejects push requests received via gRPC early. It is created together with the server.
+	grpcMethodLimiter                   *grpcInflightMethodLimiter
 	Ingester                            *ingester.Ingester
 	RuntimeConfig                       *runtimeconfig.Manager
 	QuerierQueryable                    prom_storage.SampleAndChunkQueryable

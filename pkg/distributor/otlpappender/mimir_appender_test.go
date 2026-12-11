@@ -564,6 +564,10 @@ func TestMimirAppender(t *testing.T) {
 
 					series, metadata := appender.GetResult()
 					series = testutil.RemoveEmptyObjectFromSeries(series)
+					// The source data points are covered by TestMimirAppender_SourceDataPoints.
+					for i := range series {
+						series[i].SourceDataPoints = 0
+					}
 					require.Equal(t, expectedTimeseries, series)
 					require.Equal(t, tc.expectMetadata, metadata)
 					if tc.expectCollisions {
@@ -573,6 +577,47 @@ func TestMimirAppender(t *testing.T) {
 					}
 				})
 			}
+		})
+	}
+}
+
+func TestMimirAppender_SourceDataPoints(t *testing.T) {
+	testCases := map[string]struct {
+		name, family string
+		metricType   model.MetricType
+		native       bool
+		expected     int
+	}{
+		"gauge":                     {name: "spam", family: "spam", metricType: model.MetricTypeGauge, expected: 1},
+		"counter":                   {name: "spam_total", family: "spam_total", metricType: model.MetricTypeCounter, expected: 1},
+		"unknown, e.g. delta sum":   {name: "spam", family: "spam", metricType: model.MetricTypeUnknown, expected: 1},
+		"gauge named like a count":  {name: "spam_count", family: "spam_count", metricType: model.MetricTypeGauge, expected: 1},
+		"classic histogram count":   {name: "spam_count", family: "spam", metricType: model.MetricTypeHistogram, expected: 1},
+		"classic histogram sum":     {name: "spam_sum", family: "spam", metricType: model.MetricTypeHistogram, expected: 0},
+		"classic histogram bucket":  {name: "spam_bucket", family: "spam", metricType: model.MetricTypeHistogram, expected: 0},
+		"delta classic hist count":  {name: "spam_count", family: "spam", metricType: model.MetricTypeUnknown, expected: 1},
+		"delta classic hist bucket": {name: "spam_bucket", family: "spam", metricType: model.MetricTypeUnknown, expected: 0},
+		"summary count":             {name: "spam_count", family: "spam", metricType: model.MetricTypeSummary, expected: 1},
+		"summary sum":               {name: "spam_sum", family: "spam", metricType: model.MetricTypeSummary, expected: 0},
+		"summary quantile":          {name: "spam", family: "spam", metricType: model.MetricTypeSummary, expected: 0},
+		"target info":               {name: "target_info", family: "target_info", metricType: model.MetricTypeGauge, expected: 0},
+		"native histogram":          {name: "spam", family: "spam", metricType: model.MetricTypeHistogram, native: true, expected: 1},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			appender := NewCombinedAppender()
+			ls := labels.FromStrings(model.MetricNameLabel, tc.name)
+			meta := metadata.Metadata{Type: tc.metricType}
+			if tc.native {
+				appendHistogram(t, appender, ls, meta, tc.family, 0, 1000, test.GenerateTestHistogram(1), nil)
+			} else {
+				appendSample(t, appender, ls, meta, tc.family, 0, 1000, 1, nil)
+			}
+
+			series, _ := appender.GetResult()
+			require.Len(t, series, 1)
+			require.Equal(t, tc.expected, series[0].SourceDataPoints)
 		})
 	}
 }

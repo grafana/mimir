@@ -39,6 +39,10 @@ type Request struct {
 
 	contentLength int64
 
+	// contentLengthDecoded is true if contentLength is the already-decoded size of the request,
+	// so no decompression estimate is needed when checking it against inflight bytes limits.
+	contentLengthDecoded bool
+
 	// uncompressedBodySize is the uncompressed request body size (wire bytes before any conversion).
 	// It may be 0 if unknown.
 	uncompressedBodySize int
@@ -50,6 +54,11 @@ type Request struct {
 	// next PushFunc in the middleware chain is invoked. It allows WithCleanup to
 	// decide whether it has to call CleanUp.
 	needsCleanup bool
+
+	// cleanupOwnedByBackend is set once the request has been handed to the backends, which then call CleanUp (and release
+	// the decoded request) after they've finished with it, possibly after the push returns. From then on nobody else may
+	// call CleanUp, not even after a panic, because the backends may still be reading the decoded request.
+	cleanupOwnedByBackend bool
 
 	// nameValidationSchemeOverride, when non-nil, overrides the tenant's name validation
 	// scheme for this request. This is used by the OTLP handler to auto-upgrade the

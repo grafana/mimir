@@ -438,6 +438,8 @@ func TestPrePushMaxSeriesLimitMiddleware_CombinesRejectedSamplesFromPreFilterAnd
 			makeTimeseries([]string{model.MetricNameLabel, "series_3"}, makeSamples(now.UnixMilli(), 3), nil, nil),
 		},
 	}
+	// Only series_1, which the usage tracker rejects, stands for an OTLP data point.
+	writeReq.Timeseries[0].SourceDataPoints = 1
 
 	// Pre-compute the hash for series_1 so the usage tracker can reject it.
 	series1Hash := labels.StableHash(mimirpb.FromLabelAdaptersToLabels(writeReq.Timeseries[0].Labels))
@@ -474,12 +476,11 @@ func TestPrePushMaxSeriesLimitMiddleware_CombinesRejectedSamplesFromPreFilterAnd
 	err := middleware(ctx, pushReq)
 	require.Error(t, err)
 
-	// The returned error should be an ingesterPushError with combined rejected samples:
-	// 1 sample from pre-filtering + 2 from the ingester = 3 total.
+	// The ingester's 2 rejected samples are kept as samples, the pre-filtered data point is counted separately.
 	var ingErr ingesterPushError
 	require.True(t, errors.As(err, &ingErr), "expected ingesterPushError, got %T", err)
-	require.Equal(t, int64(3), ingErr.rejectedSamples,
-		"expected combined rejected samples from pre-filter (1) and ingester (2)")
+	require.Equal(t, int64(2), ingErr.rejectedSamples)
+	require.Equal(t, int64(1), ingErr.rejectedDataPoints)
 }
 
 func BenchmarkDistributor_prePushMaxSeriesLimitMiddleware(b *testing.B) {

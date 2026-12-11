@@ -68,15 +68,42 @@ func (c *MimirAppender) Append(_ storage.SeriesRef, ls labels.Labels, ct, t int6
 	switch {
 	case fh != nil:
 		c.series[idx.idx].Histograms = append(c.series[idx.idx].Histograms, mimirpb.FromFloatHistogramToHistogramProto(t, fh))
+		c.series[idx.idx].SourceDataPoints++
 	case h != nil:
 		c.series[idx.idx].Histograms = append(c.series[idx.idx].Histograms, mimirpb.FromHistogramToHistogramProto(t, h))
+		c.series[idx.idx].SourceDataPoints++
 	default:
 		c.series[idx.idx].Samples = append(c.series[idx.idx].Samples, mimirpb.Sample{TimestampMs: t, Value: v})
+		if isFloatDataPoint(ls, opts) {
+			c.series[idx.idx].SourceDataPoints++
+		}
 	}
 	c.appendExemplars(idx.idx, opts.Exemplars)
 	c.appendMetadata(opts.MetricFamilyName, opts.Metadata)
 
 	return 0, nil
+}
+
+// targetInfoName is the name of the series the translator generates from resource attributes.
+const targetInfoName = "target_info"
+
+// isFloatDataPoint returns whether a float sample is the value of an OTLP data point, rather than a sample derived
+// from it. A gauge or sum data point is one series sample, named like its metric family. A classic histogram or
+// summary data point expands into several samples, of which only the _count one is counted so that a data point
+// counts once. Native histograms are always one sample per data point, and are accounted for by the caller.
+func isFloatDataPoint(ls labels.Labels, opts storage.AppendV2Options) bool {
+	name := ls.Get(model.MetricNameLabel)
+	switch {
+	case name == targetInfoName && opts.MetricFamilyName == targetInfoName:
+		// Generated from the resource, there's no data point it stems from.
+		return false
+	case name == opts.MetricFamilyName:
+		// Summary quantiles share the metric family name.
+		return opts.Metadata.Type != model.MetricTypeSummary
+	default:
+		// Only the _count series of a classic histogram or summary is counted, _sum and _bucket aren't.
+		return name == opts.MetricFamilyName+"_count"
+	}
 }
 
 func (c *MimirAppender) Commit() error   { return nil }
