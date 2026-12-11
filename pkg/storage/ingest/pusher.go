@@ -167,6 +167,11 @@ func (c PusherConsumer) Consume(ctx context.Context, records iter.Seq[*kgo.Recor
 
 	for r := range recordsChannel {
 		if r.err != nil {
+			reason := skippedRecordReasonInvalid
+			if errors.As(r.err, &UnsupportedRecordVersionError{}) {
+				reason = skippedRecordReasonUnsupportedVersion
+			}
+			c.metrics.skippedRecords.WithLabelValues(reason).Inc()
 			level.Error(spanlogger.FromContext(ctx, c.logger)).Log("msg", "failed to parse write request; skipping", "err", r.err)
 			continue
 		}
