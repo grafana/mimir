@@ -254,7 +254,7 @@ overrides:
 	}
 }
 
-func TestRuntimeConfigLoader_CompEpochs(t *testing.T) {
+func TestRuntimeConfigLoader_CompartmentEpochs(t *testing.T) {
 	const epochsYAML = `
 compartments_epochs:
   - type: static
@@ -284,13 +284,13 @@ compartments_epochs:
 	loadedEpochs := func(t *testing.T, runtimeCfg interface{}) compartments.Epochs {
 		values, ok := runtimeCfg.(*runtimeConfigValues)
 		require.True(t, ok)
-		return values.CompEpochs
+		return values.CompartmentEpochs
 	}
 
 	requireEqualEpochs := func(t *testing.T, expected, actual compartments.Epochs) {
 		require.Len(t, actual, len(expected))
 		for i := range expected {
-			assert.True(t, expected[i].Start.Equal(actual[i].Start), "comp epoch %d start: expected %s, got %s", i, expected[i].Start, actual[i].Start)
+			assert.True(t, expected[i].Start.Equal(actual[i].Start), "compartment epoch %d start: expected %s, got %s", i, expected[i].Start, actual[i].Start)
 			expectedEpoch, actualEpoch := expected[i], actual[i]
 			expectedEpoch.Start, actualEpoch.Start = time.Time{}, time.Time{}
 			assert.Equal(t, expectedEpoch, actualEpoch)
@@ -314,7 +314,7 @@ compartments_epochs:
 		return values
 	}
 
-	t.Run("YAML and map loaders decode the comp epochs", func(t *testing.T) {
+	t.Run("YAML and map loaders decode the compartment epochs", func(t *testing.T) {
 		input := fmt.Sprintf(epochsYAML, 25)
 
 		loader, _ := newLoader(10)
@@ -330,14 +330,14 @@ compartments_epochs:
 		requireEqualEpochs(t, epochsWithMigratedPercent(25), loadedEpochs(t, runtimeCfg))
 	})
 
-	t.Run("comp epochs load when compartments are disabled", func(t *testing.T) {
+	t.Run("compartment epochs load when compartments are disabled", func(t *testing.T) {
 		loader, _ := newLoader(0)
 		runtimeCfg, err := loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 0)))
 		require.NoError(t, err)
 		requireEqualEpochs(t, epochsWithMigratedPercent(0), loadedEpochs(t, runtimeCfg))
 	})
 
-	t.Run("comp epochs are checked against the maximum read compartments when compartments are disabled", func(t *testing.T) {
+	t.Run("compartment epochs are checked against the maximum read compartments when compartments are disabled", func(t *testing.T) {
 		loader, _ := newLoader(0)
 		_, err := loader.load(strings.NewReader(fmt.Sprintf(`
 compartments_epochs:
@@ -347,7 +347,7 @@ compartments_epochs:
 		require.ErrorIs(t, err, compartments.ErrEpochTooManyReadCompartments)
 	})
 
-	t.Run("invalid comp epochs are rejected", func(t *testing.T) {
+	t.Run("invalid compartment epochs are rejected", func(t *testing.T) {
 		loader, _ := newLoader(4)
 		_, err := loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 0)))
 		require.ErrorIs(t, err, compartments.ErrEpochTooManyReadCompartments)
@@ -373,7 +373,7 @@ compartments_epochs:
 		assert.NotEqual(t, firstHashes, secondHashes)
 	})
 
-	t.Run("the hash metric has a series without comp epochs", func(t *testing.T) {
+	t.Run("the hash metric has a series without compartment epochs", func(t *testing.T) {
 		loader, reg := newLoader(1)
 		_, err := loader.load(strings.NewReader(`overrides: {}`))
 		require.NoError(t, err)
@@ -394,6 +394,49 @@ compartments_epochs:
 		_, err = otherLoader.load(strings.NewReader(``))
 		require.NoError(t, err)
 		assert.Equal(t, hashesWithoutEpochs, hashes(t, otherReg))
+	})
+
+	loadedRouters := func(t *testing.T, runtimeCfg interface{}) *compartments.EpochRouters {
+		values, ok := runtimeCfg.(*runtimeConfigValues)
+		require.True(t, ok)
+		return values.compartmentEpochRouters
+	}
+
+	t.Run("the loader sets the routers of the compartment epochs", func(t *testing.T) {
+		loader, _ := newLoader(10)
+		runtimeCfg, err := loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 50)))
+		require.NoError(t, err)
+
+		routers := loadedRouters(t, runtimeCfg)
+		require.NotNil(t, routers)
+		beforeStart, afterStart := start.Add(-time.Minute).UnixMilli(), start.Add(time.Minute).UnixMilli()
+		assert.Equal(t, []int{0}, routers.CompartmentsForMatchers("user-1", beforeStart, beforeStart, nil))
+		assert.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, routers.CompartmentsForMatchers("user-1", afterStart, afterStart, nil))
+	})
+
+	t.Run("the loader reuses the routers while the compartment epochs don't change", func(t *testing.T) {
+		loader, _ := newLoader(10)
+		first, err := loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 50)))
+		require.NoError(t, err)
+		second, err := loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 50) + "overrides: {}\n"))
+		require.NoError(t, err)
+		assert.Same(t, loadedRouters(t, first), loadedRouters(t, second))
+
+		third, err := loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 75)))
+		require.NoError(t, err)
+		assert.NotSame(t, loadedRouters(t, first), loadedRouters(t, third))
+	})
+
+	t.Run("the loader sets no routers without compartment epochs or when compartments are disabled", func(t *testing.T) {
+		loader, _ := newLoader(10)
+		runtimeCfg, err := loader.load(strings.NewReader(`overrides: {}`))
+		require.NoError(t, err)
+		assert.Nil(t, loadedRouters(t, runtimeCfg))
+
+		loader, _ = newLoader(0)
+		runtimeCfg, err = loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 50)))
+		require.NoError(t, err)
+		assert.Nil(t, loadedRouters(t, runtimeCfg))
 	})
 }
 

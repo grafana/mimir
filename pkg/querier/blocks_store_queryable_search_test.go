@@ -1028,8 +1028,8 @@ func TestParamsToSGProto(t *testing.T) {
 		{
 			// A cursor search without terms must still send its cursor, or
 			// the store-gateway returns the first page again. Only
-			// label_values accepts a search without search[] or search_expr,
-			// so this is every page after the first of a label_values listing.
+			// label_values accepts a request without a search, so this is
+			// every page after the first of a label_values listing.
 			name: "cursor without terms",
 			in:   &streaminglabelvalues.Params{CaseSensitive: true, ResumeAfter: "b"},
 			want: &storepb.SearchFilter{FuzzAlg: storepb.FUZZ_ALG_SUBSEQUENCE, ResumeAfter: "b"},

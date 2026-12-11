@@ -34,7 +34,6 @@ import (
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/promqlext"
-	"github.com/grafana/mimir/pkg/util/spanlogger"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
 
@@ -53,10 +52,6 @@ const (
 	// usefully exceed the largest reasonable in-flight result count.
 	maxSearchBatchSize = 10000
 
-	// maxSearchTermsPerRequest caps the number of search[] query parameters
-	// a single request may carry; matches the 32-term upstream cap.
-	maxSearchTermsPerRequest = 32
-
 	// maxSearchMatchersPerRequest caps the number of match[] selectors. Each
 	// selector is a separate search on every ingester and store-gateway.
 	// Prometheus has no such cap.
@@ -64,23 +59,26 @@ const (
 
 	// searchCursorVersion is the version of the cursor payload. A server
 	// rejects any other version. A new field must decode from an older cursor
-	// to the old behavior, so its zero value must mean the old default. Any
-	// other change must bump the version.
+	// to the old behavior, so its zero value must mean the old default. A
+	// change to the meaning of a field must bump the version.
 	//
-	// A server also rejects a cursor with an unknown field. So a release that
-	// adds a field or a version must only accept it. A later release can
+	// A server also rejects a cursor with an unknown field, so a renamed or
+	// removed field fails an older cursor without a bump. A release that adds
+	// a field or a version must therefore only accept it. A later release can
 	// issue it. Otherwise, during a rolling upgrade, a querier that runs the
 	// earlier release rejects the cursor of the next page. The exception is a
 	// field that only a new kind of cursor carries, such as sort_by and
 	// score_after. The earlier release cannot resume that kind of search, so
 	// it rejects only those cursors. The client then sends the first request
-	// again.
-	// Matches Prometheus PR #20555.
+	// again. The rename to search, algorithm and threshold breaks this rule on
+	// purpose: during that upgrade, each release rejects the cursors of the
+	// other.
+	// Matches Prometheus PRs #20555 and #20791.
 	searchCursorVersion = 1
 
 	// maxSearchCursorBytes caps the encoded cursor, which bounds the work to
-	// decode one. The cursor holds every match[] selector, search[] term and
-	// search_expr of the request, so the server omits next_cursor for a
+	// decode one. The cursor holds every match[] selector and the search
+	// expression of the request, so the server omits next_cursor for a
 	// request whose cursor would be longer. Matches Prometheus PR #20555.
 	maxSearchCursorBytes = 16 << 10
 
@@ -94,8 +92,8 @@ const (
 // The trailer warnings for a page that has more results but no next_cursor.
 // They match Prometheus PR #20555.
 var (
-	errSearchCursorTooLarge   = fmt.Errorf("next_cursor omitted: the cursor for this search exceeds %d bytes; narrow match[], search[] or search_expr to paginate", maxSearchCursorBytes)
-	errSearchCursorNotUTF8    = errors.New("next_cursor omitted: a matcher, search term, search expression, label or result of this search is not valid UTF-8")
+	errSearchCursorTooLarge   = fmt.Errorf("next_cursor omitted: the cursor for this search exceeds %d bytes; narrow match[] or search to paginate", maxSearchCursorBytes)
+	errSearchCursorNotUTF8    = errors.New("next_cursor omitted: a matcher, search expression, label or result of this search is not valid UTF-8")
 	errSearchCursorEmptyValue = errors.New("next_cursor omitted: the last result of this page is an empty string")
 )
 
@@ -106,11 +104,10 @@ var (
 // parameter, and has no signal to correct the request. The handlers do not reject an unknown parameter, because the
 // Grafana Prometheus data source adds its custom query parameters to every request.
 var searchRequestParams = map[string]struct{}{
-	"search[]":         {},
-	"search_expr":      {},
+	"search":           {},
 	"case_sensitive":   {},
-	"fuzz_alg":         {},
-	"fuzz_threshold":   {},
+	"algorithm":        {},
+	"threshold":        {},
 	"sort_by":          {},
 	"sort_dir":         {},
 	"limit":            {},
@@ -266,24 +263,24 @@ type searchRequest struct {
 	// /api/v1/labels semantics and Prometheus PR #18573.
 	matchers [][]*labels.Matcher
 	hints    *storage.SearchHints
-	// limit is the number of records the handler writes: the limit query
-	// param, lowered by clampSearchLimit to the per-tenant limit. limit==0
-	// means "no limit" (Prometheus convention).
-	// hints.Limit is limit+1, or 0 when limit is 0, so the iterator can return
-	// a record past limit. That record sets
-	// has_more.
-	limit   int
-	startMs int64
-	endMs   int64
+	// limit is the largest number of records the handler writes. It is always
+	// positive. hints.Limit is limit+1, so the iterator can return a record
+	// past limit. That record sets has_more.
+	limit int
+	// limitSet is true when the client sends the limit parameter. It is false
+	// for a cursor page, because the client cannot change the cursor limit.
+	// When it is false, checkSearchLimit can lower limit to the per-tenant
+	// maximum.
+	limitSet bool
+	startMs  int64
+	endMs    int64
 	// rangeWarning is set when the per-tenant metadata default time range replaced a missing start or end.
 	rangeWarning error
 	// unknownParamsWarning is set when the request has a parameter that is not in searchRequestParams, or not in
 	// searchMetadataRequestParams for the metadata endpoint.
 	unknownParamsWarning error
-	// limitWarning is set when clampSearchLimit lowers limit.
-	limitWarning error
-	batchSize    int
-	includeScore bool
+	batchSize            int
+	includeScore         bool
 	// includeMetadata specifies whether the response should include per-metric
 	// metadata. parseSearchRequest always parses it, but only the metric-names
 	// handler acts on it. parseSearchMetadataRequest does not parse it.
@@ -297,10 +294,9 @@ type searchRequest struct {
 
 // parseSearchRequest reads the HTTP request and builds a searchRequest.
 // endpoint is one of the searchEndpoint* names. On the label-values endpoint
-// the `label` parameter is mandatory and search[] and search_expr are
-// optional. defaultTimeRange is the per-tenant metadata default time range; 0
-// keeps the one hour default. Returns a wrapped error suitable for surfacing
-// as HTTP 400.
+// the `label` parameter is mandatory and search is optional. defaultTimeRange
+// is the per-tenant metadata default time range; 0 keeps the one hour default.
+// Returns a wrapped error suitable for surfacing as HTTP 400.
 func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.Duration) (_ *searchRequest, err error) {
 	if err := r.ParseForm(); err != nil {
 		return nil, fmt.Errorf("parse form: %w", err)
@@ -336,33 +332,16 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		}()
 	}
 
-	// Search terms (search[]). Capped at maxSearchTermsPerRequest to bound
-	// per-request filter construction cost; matches Prometheus PR #18573.
-	terms := q["search[]"]
-	if len(terms) > maxSearchTermsPerRequest {
-		return nil, fmt.Errorf("too many search[] terms: got %d, maximum is %d", len(terms), maxSearchTermsPerRequest)
-	}
-	if !allValidUTF8(terms) {
-		return nil, errors.New("invalid search[] term: not valid UTF-8")
-	}
-
-	// Only the first search_expr value counts, and an empty one counts as
-	// absent. Matches Prometheus PR #20460.
-	expression := q.Get("search_expr")
+	// Only the first search value counts, and an empty one counts as absent.
+	// Matches Prometheus PR #20791.
+	expression := q.Get("search")
 	if !utf8.ValidString(expression) {
-		return nil, errors.New("invalid search_expr: not valid UTF-8")
-	}
-	if expression != "" {
-		// Prometheus skips empty search[] terms, so they do not conflict.
-		if slices.ContainsFunc(terms, func(t string) bool { return t != "" }) {
-			return nil, errors.New("search[] and search_expr are mutually exclusive")
-		}
-		terms = nil
+		return nil, errors.New("invalid search: not valid UTF-8")
 	}
 	// Without a search, metric_names and label_names would list every
 	// candidate, so a misspelled search parameter would look like a search.
-	if !labelValues && len(terms) == 0 && expression == "" {
-		return nil, errors.New("a search[] or search_expr parameter is required")
+	if !labelValues && expression == "" {
+		return nil, errors.New("a search parameter is required")
 	}
 
 	// Case sensitivity defaults to true per Prometheus URL polarity.
@@ -371,13 +350,13 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		return nil, err
 	}
 
-	// Fuzz algorithm (default subsequence). Prometheus PR #20460 has no
-	// substring or substring_left.
+	// Matching algorithm (default subsequence). The values and the error
+	// text match Prometheus PR #20791.
 	alg := streaminglabelvalues.FuzzAlgSubsequence
-	fuzzAlg := q.Get("fuzz_alg")
-	switch fuzzAlg {
+	algorithm := q.Get("algorithm")
+	switch algorithm {
 	case "":
-		fuzzAlg = "subsequence"
+		algorithm = "subsequence"
 	case "subsequence":
 		// keep default
 	case "jarowinkler":
@@ -387,18 +366,15 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 	case "substring_left":
 		alg = streaminglabelvalues.FuzzAlgSubstringLeft
 	default:
-		return nil, fmt.Errorf("invalid fuzz_alg %q (allowed: subsequence, jarowinkler, substring, substring_left)", q.Get("fuzz_alg"))
+		return nil, fmt.Errorf("unsupported algorithm %q: must be one of [subsequence jarowinkler substring substring_left]", algorithm)
 	}
 
-	// Fuzz threshold (int 0-100, default 0).
+	// Threshold (int 0-100, default 0).
 	threshold := 0
-	if v := q.Get("fuzz_threshold"); v != "" {
+	if v := q.Get("threshold"); v != "" {
 		parsed, err := strconv.Atoi(v)
-		if err != nil {
-			return nil, fmt.Errorf("invalid fuzz_threshold: %w", err)
-		}
-		if parsed < 0 || parsed > 100 {
-			return nil, fmt.Errorf("invalid fuzz_threshold: got %v but must be between 0 and 100", parsed)
+		if err != nil || parsed < 0 || parsed > 100 {
+			return nil, fmt.Errorf("invalid threshold %q: must be 0-100", v)
 		}
 		threshold = parsed
 	}
@@ -409,10 +385,9 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		sortBy = "alpha"
 	}
 	// sort_by=score sorts by relevance score, which is only meaningful when
-	// search[] terms or a search_expr produce the scores. Matches Prometheus
-	// PR #20460.
-	if sortBy == "score" && len(terms) == 0 && expression == "" {
-		return nil, errors.New("sort_by=score requires search[] or search_expr to be set")
+	// a search produces the scores. Matches Prometheus PR #20791.
+	if sortBy == "score" && expression == "" {
+		return nil, errors.New("sort_by=score requires search to be set")
 	}
 	sortDir := q.Get("sort_dir")
 	if sortDir == "" {
@@ -423,16 +398,15 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		return nil, err
 	}
 
-	limit := searchDefaultLimit
-	if v := q.Get("limit"); v != "" {
-		parsed, err := strconv.Atoi(v)
-		if err != nil {
-			return nil, fmt.Errorf("invalid limit: %w", err)
-		}
-		if parsed < 0 {
-			return nil, fmt.Errorf("invalid limit: must be >= 0")
-		}
-		limit = parsed
+	limit, limitSet, err := parseSearchLimit(q)
+	if err != nil {
+		return nil, err
+	}
+	if cursor != nil {
+		// The client cannot send limit with cursor. The per-tenant maximum can
+		// change between two pages, so checkSearchLimit must lower the cursor
+		// limit instead of failing the page.
+		limitSet = false
 	}
 
 	batchSize := searchDefaultBatchSize
@@ -499,14 +473,11 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		return nil, err
 	}
 
-	// The handler validates every other field above, so with an expression
-	// only the expression can fail here.
-	params, err := streaminglabelvalues.NewTermsOrExpressionParams(terms, expression, caseSensitive, alg, threshold)
+	// The handler validates every other field above, so only the expression
+	// can fail here.
+	params, err := streaminglabelvalues.NewTermsOrExpressionParams(nil, expression, caseSensitive, alg, threshold)
 	if err != nil {
-		if expression != "" {
-			return nil, fmt.Errorf("invalid search_expr: %w", err)
-		}
-		return nil, fmt.Errorf("invalid search params: %w", err)
+		return nil, fmt.Errorf("invalid search: %w", err)
 	}
 	if cursor != nil {
 		var scoreAfter float64
@@ -536,21 +507,13 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		return nil, err
 	}
 
-	// hintsLimit asks downstream for one result past the limit parameter.
-	// clampSearchLimit can lower both limits later. 0 means no limit.
-	hintsLimit := limit
-	if limit > 0 && limit < math.MaxInt {
-		hintsLimit = limit + 1
-	}
-
 	next := &searchCursor{
 		Version:       searchCursorVersion,
 		Endpoint:      endpoint,
 		Match:         q["match[]"],
-		Search:        terms,
-		SearchExpr:    expression,
-		FuzzThreshold: threshold,
-		FuzzAlg:       fuzzAlg,
+		Search:        expression,
+		Threshold:     threshold,
+		Algorithm:     algorithm,
 		CaseSensitive: caseSensitive,
 		SortDir:       sortDir,
 		IncludeScore:  includeScore,
@@ -577,8 +540,9 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 	return &searchRequest{
 		params:               params,
 		matchers:             matchers,
-		hints:                &storage.SearchHints{OrderBy: order, Limit: hintsLimit},
+		hints:                &storage.SearchHints{OrderBy: order, Limit: searchHintsLimit(limit)},
 		limit:                limit,
+		limitSet:             limitSet,
 		startMs:              startMs,
 		endMs:                endMs,
 		rangeWarning:         rangeWarning,
@@ -600,10 +564,9 @@ type searchCursor struct {
 	Version         int      `json:"v"`
 	Endpoint        string   `json:"endpoint"`
 	Match           []string `json:"match,omitempty"`
-	Search          []string `json:"search,omitempty"`
-	SearchExpr      string   `json:"search_expr,omitempty"`
-	FuzzThreshold   int      `json:"fuzz_threshold"`
-	FuzzAlg         string   `json:"fuzz_alg"`
+	Search          string   `json:"search,omitempty"`
+	Threshold       int      `json:"threshold"`
+	Algorithm       string   `json:"algorithm"`
 	CaseSensitive   bool     `json:"case_sensitive"`
 	SortBy          string   `json:"sort_by,omitempty"` // Empty or "score".
 	SortDir         string   `json:"sort_dir"`          // Empty for sort_by=score.
@@ -711,8 +674,8 @@ func decodeSearchCursor(form url.Values, endpoint string) (*searchCursor, error)
 // values.
 func (c *searchCursor) formValues() url.Values {
 	v := url.Values{
-		"fuzz_threshold": {strconv.Itoa(c.FuzzThreshold)},
-		"fuzz_alg":       {c.FuzzAlg},
+		"threshold":      {strconv.Itoa(c.Threshold)},
+		"algorithm":      {c.Algorithm},
 		"case_sensitive": {strconv.FormatBool(c.CaseSensitive)},
 		"include_score":  {strconv.FormatBool(c.IncludeScore)},
 		"limit":          {strconv.Itoa(c.Limit)},
@@ -727,11 +690,8 @@ func (c *searchCursor) formValues() url.Values {
 	if len(c.Match) > 0 {
 		v["match[]"] = c.Match
 	}
-	if len(c.Search) > 0 {
-		v["search[]"] = c.Search
-	}
-	if c.SearchExpr != "" {
-		v["search_expr"] = []string{c.SearchExpr}
+	if c.Search != "" {
+		v["search"] = []string{c.Search}
 	}
 	if c.IncludeMetadata {
 		v["include_metadata"] = []string{"true"}
@@ -755,7 +715,7 @@ func encodeSearchCursor(c searchCursor, resumeAfter string, scoreAfter float64) 
 	if c.SortBy == "score" {
 		c.ScoreAfter = &scoreAfter
 	}
-	if !utf8.ValidString(c.ResumeAfter) || !utf8.ValidString(c.Label) || !utf8.ValidString(c.SearchExpr) || !allValidUTF8(c.Match) || !allValidUTF8(c.Search) {
+	if !utf8.ValidString(c.ResumeAfter) || !utf8.ValidString(c.Label) || !utf8.ValidString(c.Search) || !allValidUTF8(c.Match) {
 		return "", errSearchCursorNotUTF8
 	}
 	var buf bytes.Buffer
@@ -836,16 +796,9 @@ func parseSearchMetadataRequest(r *http.Request) (_ *searchRequest, err error) {
 		return nil, err
 	}
 
-	limit := searchDefaultLimit
-	if v := q.Get("limit"); v != "" {
-		parsed, err := strconv.Atoi(v)
-		if err != nil {
-			return nil, fmt.Errorf("invalid limit: %w", err)
-		}
-		if parsed < 0 {
-			return nil, fmt.Errorf("invalid limit: must be >= 0")
-		}
-		limit = parsed
+	limit, limitSet, err := parseSearchLimit(q)
+	if err != nil {
+		return nil, err
 	}
 
 	batchSize := searchDefaultBatchSize
@@ -872,19 +825,37 @@ func parseSearchMetadataRequest(r *http.Request) (_ *searchRequest, err error) {
 		return nil, errors.New("a metadata search term must not contain a newline")
 	}
 
-	// See parseSearchRequest for why hintsLimit is one more than limit.
-	hintsLimit := limit
-	if limit > 0 && limit < math.MaxInt {
-		hintsLimit = limit + 1
-	}
-
 	return &searchRequest{
 		params:               params,
-		hints:                &storage.SearchHints{OrderBy: order, Limit: hintsLimit},
+		hints:                &storage.SearchHints{OrderBy: order, Limit: searchHintsLimit(limit)},
 		limit:                limit,
+		limitSet:             limitSet,
 		unknownParamsWarning: unknownParamsWarning,
 		batchSize:            batchSize,
 	}, nil
+}
+
+// parseSearchLimit returns the limit parameter, or searchDefaultLimit when the request has none. limitSet is true
+// when the request has the parameter. As in Prometheus, the limit must be positive.
+func parseSearchLimit(q url.Values) (limit int, limitSet bool, err error) {
+	v := q.Get("limit")
+	if v == "" {
+		return searchDefaultLimit, false, nil
+	}
+	limit, err = strconv.Atoi(v)
+	if err != nil || limit <= 0 {
+		return 0, false, fmt.Errorf("invalid limit %q: must be a positive integer", v)
+	}
+	return limit, true, nil
+}
+
+// searchHintsLimit returns the storage limit for a request limit: one more than limit, so that the record past limit
+// sets has_more.
+func searchHintsLimit(limit int) int {
+	if limit < math.MaxInt {
+		return limit + 1
+	}
+	return limit
 }
 
 // unknownSearchParamsWarning returns a warning that names each parameter in q that is not in known. It returns nil
@@ -993,33 +964,37 @@ func dispatchSearchOverMatcherSets(matcherSets [][]*labels.Matcher, hints *stora
 	return storage.MergeSearchResultSets(sets, hints)
 }
 
-// clampSearchLimit lowers req.limit to the smallest per-tenant maxLimit. Each
-// match[] set and each tenant clamps its own search to its maxLimit. Past the
-// smallest one, a merge of their results is not a prefix of the sorted
-// results, so a cursor after it skips values. It also lowers req.hints.Limit to
-// req.limit+1, so that a tenant with a larger limit stops after the probe
-// record. The source warning of the tenant with the smallest limit then shows
-// req.limit+1 as the requested limit.
+// checkSearchLimit applies the smallest non-zero maxLimit of the request
+// tenants, as Prometheus applies --web.search.max-limit. A request with a
+// larger limit parameter gets an error. A request without the limit parameter
+// has the default limit of 100. A cursor page has the limit of the cursor.
+// When the maximum is smaller than the limit of such a request, the request
+// and its next_cursor get the maximum as their limit.
 //
-// A source warns only about the limit of its own tenant. The smallest limit can
-// belong to a tenant that no source searched, for example when match[] excludes
-// it or for the synthetic tenant ID label. So clampSearchLimit also sets
-// req.limitWarning.
-//
-// It returns the error of tenant.TenantIDs. The caller returns it as HTTP 400,
-// as searcherForRequest does.
-func clampSearchLimit(ctx context.Context, req *searchRequest, maxLimit func(userID string) int, flag string) error {
+// It also returns the error of tenant.TenantIDs. The caller returns each error
+// as HTTP 400, as searcherForRequest does.
+func checkSearchLimit(ctx context.Context, req *searchRequest, maxLimit func(userID string) int) error {
 	tenantIDs, err := tenant.TenantIDs(ctx)
 	if err != nil {
 		return err
 	}
-	if enforced := validation.SmallestPositiveNonZeroIntPerTenant(tenantIDs, maxLimit); enforced > 0 && (req.limit == 0 || req.limit > enforced) {
-		req.limitWarning = NewMaxLimitError(req.limit, enforced, flag)
-		req.limit = enforced
-		req.hints.Limit = enforced
-		if enforced < math.MaxInt {
-			req.hints.Limit = enforced + 1
+	enforced := validation.SmallestPositiveNonZeroIntPerTenant(tenantIDs, maxLimit)
+	if enforced == 0 || req.limit <= enforced {
+		return nil
+	}
+	if req.limitSet {
+		var err error = NewMaxSearchLimitError(req.limit, enforced)
+		if req.unknownParamsWarning != nil {
+			// As in parseSearchRequest: a 400 response has no trailer, and a
+			// misspelled parameter can cause the error.
+			err = fmt.Errorf("%w; %w", err, req.unknownParamsWarning)
 		}
+		return err
+	}
+	req.limit = enforced
+	req.hints.Limit = searchHintsLimit(enforced)
+	if req.cursor != nil {
+		req.cursor.Limit = enforced
 	}
 	return nil
 }
@@ -1036,7 +1011,7 @@ func SearchLabelNamesHandler(queryable storage.Queryable, querierCfg Config, lim
 			writeSearchBadRequest(w, err)
 			return
 		}
-		if err := clampSearchLimit(r.Context(), req, limits.MaxLabelNamesLimit, validation.MaxLabelNamesLimitFlag); err != nil {
+		if err := checkSearchLimit(r.Context(), req, limits.MaxSearchLimit); err != nil {
 			writeSearchBadRequest(w, err)
 			return
 		}
@@ -1078,7 +1053,7 @@ func SearchLabelValuesHandler(queryable storage.Queryable, querierCfg Config, li
 			writeSearchBadRequest(w, err)
 			return
 		}
-		if err := clampSearchLimit(r.Context(), req, limits.MaxLabelValuesLimit, validation.MaxLabelValuesLimitFlag); err != nil {
+		if err := checkSearchLimit(r.Context(), req, limits.MaxSearchLimit); err != nil {
 			writeSearchBadRequest(w, err)
 			return
 		}
@@ -1121,7 +1096,7 @@ func SearchMetricNamesHandler(queryable storage.Queryable, querierCfg Config, li
 			writeSearchBadRequest(w, err)
 			return
 		}
-		if err := clampSearchLimit(r.Context(), req, limits.MaxLabelValuesLimit, validation.MaxLabelValuesLimitFlag); err != nil {
+		if err := checkSearchLimit(r.Context(), req, limits.MaxSearchLimit); err != nil {
 			writeSearchBadRequest(w, err)
 			return
 		}
@@ -1212,21 +1187,19 @@ func SearchMetadataHandler(distributor Distributor, querierCfg Config, limits *v
 		}
 		ctx := r.Context()
 		// Tenant federation would need a merge that keeps the metadata of each tenant apart.
-		tenantID, err := tenant.TenantID(ctx)
-		if err != nil {
+		if _, err := tenant.TenantID(ctx); err != nil {
 			if errors.Is(err, user.ErrTooManyOrgIDs) {
 				err = fmt.Errorf("metadata search does not support more than one tenant: %w", err)
 			}
 			writeSearchBadRequest(w, err)
 			return
 		}
-
-		// The results are metric names, so the label values limit applies, as for search/metric_names.
-		hints, clampWarn := clampSearchHintsLimit(spanlogger.FromContext(ctx, logger), req.hints, limits.MaxLabelValuesLimit(tenantID), validation.MaxLabelValuesLimitFlag)
-		rs := distributor.SearchMetricsMetadata(ctx, req.params, hints)
-		if len(clampWarn) > 0 {
-			rs = storage.MergeSearchResultSets([]storage.SearchResultSet{rs, storage.NewSearchResultSetFromSlice(nil, clampWarn)}, hints)
+		if err := checkSearchLimit(ctx, req, limits.MaxSearchLimit); err != nil {
+			writeSearchBadRequest(w, err)
+			return
 		}
+
+		rs := distributor.SearchMetricsMetadata(ctx, req.params, req.hints)
 		fetch := func(ctx context.Context, names []string) (map[string]metadata.Metadata, error) {
 			return fetchMetricMetadataFromDistributor(ctx, distributor, names)
 		}
@@ -1368,12 +1341,12 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 	}
 
 	for rs.Next() {
-		// req.hints.Limit is 0 or larger than req.limit, to probe for has_more.
+		// req.hints.Limit is larger than req.limit, to probe for has_more.
 		// When the iterator returns the (req.limit+1)-th record we now know
 		// data extends past req.limit — record the signal and drop
 		// the probe record so we never emit more than req.limit to the
 		// wire.
-		if req.limit > 0 && emitted == req.limit {
+		if emitted == req.limit {
 			probeHit = true
 			break
 		}
@@ -1410,9 +1383,6 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 			if req.unknownParamsWarning != nil {
 				errEnv.Warnings = append(errEnv.Warnings, req.unknownParamsWarning.Error())
 			}
-			if req.limitWarning != nil {
-				errEnv.Warnings = append(errEnv.Warnings, req.limitWarning.Error())
-			}
 			_ = enc.Encode(errEnv)
 			if flusher != nil {
 				flusher.Flush()
@@ -1437,37 +1407,12 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 	if req.unknownParamsWarning != nil {
 		trailer.Warnings = append(trailer.Warnings, req.unknownParamsWarning.Error())
 	}
-	// clampEnforcedMin tracks the smallest post-clamp cap observed across
-	// per-source warnings. -1 means "no clamp fired".
-	clampEnforcedMin := -1
 	for _, warn := range rs.Warnings() {
 		trailer.Warnings = append(trailer.Warnings, warn.Error())
-		if enforced, ok := searchClampEnforced(warn); ok {
-			if clampEnforcedMin < 0 || enforced < clampEnforcedMin {
-				clampEnforcedMin = enforced
-			}
-		}
 	}
-	// A source that reported the same cap already explains it. The handler
-	// warning does not set has_more: the probe record already does.
-	if req.limitWarning != nil && clampEnforcedMin != req.limit {
-		trailer.Warnings = append(trailer.Warnings, req.limitWarning.Error())
-	}
-	// has_more uses two signals OR'd together:
-	//   1. probeHit. We asked the iterator for more than req.limit records
-	//      as a probe; if it produced an extra one we know the data extends
-	//      past req.limit. This avoids the false positive that
-	//      "emitted >= limit" would have when the data exactly fills
-	//      req.limit.
-	//   2. A per-source clamp warning (*MaxLimitError on the search
-	//      label-{names,values} flags) AND the iterator actually
-	//      saturated the post-clamp cap. The clamp warning fires when the
-	//      effective limit was cut (e.g. limit=0 raised to the tenant
-	//      ceiling), but iteration may still finish below the cap with
-	//      no truncation. Requiring emitted >= enforced avoids the false
-	//      positive that "clamp fired" alone would have for limit=0
-	//      requests against tenants with a positive ceiling.
-	trailer.HasMore = probeHit || (clampEnforcedMin >= 0 && emitted >= clampEnforcedMin)
+	// The probe record avoids the false positive that "emitted >= limit"
+	// has when the data exactly fills req.limit.
+	trailer.HasMore = probeHit
 	if trailer.HasMore && req.cursor != nil {
 		next, err := encodeSearchCursor(*req.cursor, lastValue, lastScore)
 		if err != nil {
@@ -1480,22 +1425,6 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 	if flusher != nil {
 		flusher.Flush()
 	}
-}
-
-// searchClampEnforced reports whether warn is a per-source label-names /
-// label-values clamp warning and, if so, returns the post-clamp cap
-// (MaxLimitError.Enforced). Any other LimitError (e.g. series-query
-// length) is ignored here — only clamps on the search result count
-// participate in has_more.
-func searchClampEnforced(warn error) (int, bool) {
-	var mle *MaxLimitError
-	if !errors.As(warn, &mle) {
-		return 0, false
-	}
-	if mle.Flag != validation.MaxLabelNamesLimitFlag && mle.Flag != validation.MaxLabelValuesLimitFlag {
-		return 0, false
-	}
-	return mle.Enforced, true
 }
 
 // statusClientClosedConnection mirrors Prometheus' 499 used for

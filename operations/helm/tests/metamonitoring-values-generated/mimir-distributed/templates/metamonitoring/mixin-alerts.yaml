@@ -117,18 +117,18 @@ spec:
             for: 5m
             labels:
               severity: critical
-          - alert: MimirInconsistentCompEpochs
+          - alert: MimirInconsistentCompartmentEpochs
             annotations:
               message: |
-                  Mimir instances in {{ $labels.cluster }}/{{ $labels.namespace }} use {{ $value }} different comp epochs configs.
-              runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirinconsistentcompepochs
+                  Mimir instances in {{ $labels.cluster }}/{{ $labels.namespace }} use {{ $value }} different compartment epochs configs.
+              runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirinconsistentcompartmentepochs
             expr: |
-              # All components are compared, also the components that don't use the comp epochs.
+              # All components are compared, also the components that don't use the compartment epochs.
               count by (cluster, namespace) (
                   count by (cluster, namespace, sha256) (cortex_compartments_epochs_hash)
                   unless on (cluster, namespace, sha256)
                   # Don't include hashes that are still being rolled out.
-                  # The number of instances that export a hash changes while the comp epochs propagate.
+                  # The number of instances that export a hash changes while the compartment epochs propagate.
                   (changes((count by (cluster, namespace, sha256) (cortex_compartments_epochs_hash))[10m:1m]) > 0)
                   # Don't include hashes that didn't exist one minute ago.
                   # changes() == 0 for metrics appearing for the first time.

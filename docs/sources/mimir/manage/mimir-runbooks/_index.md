@@ -1109,19 +1109,19 @@ How to **investigate**:
 - Check the latest runtime config update (it's likely to be broken)
 - Check Mimir logs to get more details about what's wrong with the config
 
-### MimirInconsistentCompEpochs
+### MimirInconsistentCompartmentEpochs
 
-This alert fires if Mimir instances in the same cluster use different comp epochs after a change of the comp epochs has propagated.
+This alert fires if Mimir instances in the same cluster use different compartment epochs after a change of the compartment epochs has propagated.
 
 The alert ignores a hash while the number of instances that export it changes, and for 1 minute after the hash first appears. When the number of instances for each hash stays the same for 10 minutes and more than one hash remains, the alert fires after 5 more minutes.
 
-The comp epochs are set with `compartments_epochs` in the runtime config. They control which read compartments series are written to and read from. If instances use different comp epochs, they can disagree about where a series is stored, and queries can return incomplete results.
+The compartment epochs are set with `compartments_epochs` in the runtime config. They control which read compartments series are written to and read from. If instances use different compartment epochs, they can disagree about where a series is stored, and queries can return incomplete results.
 
-Each instance exports `cortex_compartments_epochs_hash`, the hash of the comp epochs it loaded. Instances export the hash also when no comp epochs are configured. The alert compares all instances in the cluster, also the instances that don't use the comp epochs. Thus, every instance that loads the runtime config must load the same comp epochs.
+Each instance exports `cortex_compartments_epochs_hash`, the hash of the compartment epochs it loaded. Instances export the hash also when no compartment epochs are configured. The alert compares all instances in the cluster, also the instances that don't use the compartment epochs. Thus, every instance that loads the runtime config must load the same compartment epochs.
 
 How to **investigate**:
 
-- Check how many different comp epochs hashes are reported
+- Check how many different compartment epochs hashes are reported
   ```
   count by (sha256) (cortex_compartments_epochs_hash{namespace="<namespace>"})
   ```
@@ -1129,8 +1129,8 @@ How to **investigate**:
   ```
   cortex_compartments_epochs_hash{namespace="<namespace>",sha256="<unexpected>"}
   ```
-- If the affected instances failed to reload the runtime config, the [MimirBadRuntimeConfig](#mimirbadruntimeconfig) alert also fires. The instances keep the comp epochs they loaded before. Check their logs for errors that start with `compartments_epochs:`.
-- If the affected instances report `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`, they loaded no comp epochs. Check that the `-runtime-config.file` command line argument of these instances includes the file that sets `compartments_epochs`.
+- If the affected instances failed to reload the runtime config, the [MimirBadRuntimeConfig](#mimirbadruntimeconfig) alert also fires. The instances keep the compartment epochs they loaded before. Check their logs for errors that start with `compartments_epochs:`.
+- If the affected instances report `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`, they loaded no compartment epochs. Check that the `-runtime-config.file` command line argument of these instances includes the file that sets `compartments_epochs`.
 - Check if the runtime config has been updated on the affected instances' filesystem.
 
 ### MimirBlockedQueryRuleExpired
@@ -2754,6 +2754,87 @@ with custom buckets that has too many observation buckets. This indicates that t
 Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
 {{< /admonition >}}
 
+### err-mimir-invalid-native-histogram
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram sample that fails
+structural validation.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
+### err-mimir-native-histogram-negative-count
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram sample whose
+observation count is negative.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
+### err-mimir-native-histogram-span-index-out-of-range
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram sample whose bucket
+span index falls outside the valid 32-bit signed integer range.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
+### err-mimir-native-histogram-exp-schema-custom-bounds
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram sample with an
+exponential schema that also specifies custom bucket bounds.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
+### err-mimir-native-histogram-custom-buckets-nan
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram with custom buckets
+where one or more bucket boundaries are `NaN`.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
+### err-mimir-native-histogram-custom-buckets-zero-count
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram with custom buckets
+that has a non-zero zero-bucket count.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
+### err-mimir-native-histogram-custom-buckets-zero-threshold
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram with custom buckets
+that has a non-zero zero-bucket threshold.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
+### err-mimir-native-histogram-custom-buckets-negative-spans
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram with custom buckets
+that specifies negative bucket spans.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
+### err-mimir-native-histogram-custom-buckets-negative-buckets
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram with custom buckets
+that specifies negative buckets.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
 ### err-mimir-native-histogram-ooo-disabled
 
 This non-critical error occurs when Mimir receives a write request that contains a sample that is a native histogram
@@ -3296,6 +3377,20 @@ How to **fix** it:
 
 - Consider reducing the size of the query. It's possible there's a simpler way to select the desired data or a better way to export data from Mimir.
 - Consider increasing the per-tenant limit by using the `-query-frontend.max-query-expression-size-bytes` option (or `max_query_expression_size_bytes` in the runtime configuration).
+
+### err-mimir-max-search-limit
+
+This error occurs when the `limit` parameter of a request to the experimental search API is larger than the configured maximum.
+The `limit` parameter sets the maximum number of results in one page.
+For a request with more than one tenant, the smallest non-zero maximum of the tenants applies.
+
+This limit protects the system's stability from large pages.
+To configure the limit on a per-tenant basis, use the `-querier.max-search-limit` option (or `max_search_limit` in the runtime configuration).
+
+How to **fix** it:
+
+- Send a smaller `limit`, and use the `next_cursor` value of each page to get the next page.
+- Consider increasing the per-tenant limit by using the `-querier.max-search-limit` option (or `max_search_limit` in the runtime configuration).
 
 ### err-mimir-tenant-max-request-rate
 

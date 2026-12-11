@@ -471,6 +471,7 @@ func (t *Mimir) initRuntimeConfig() (services.Service, error) {
 	t.TenantLimits = newTenantLimits(serv)
 
 	t.RuntimeConfig = serv
+	t.Cfg.Compartments.EpochRoutersFn = compartmentEpochRouters(t.RuntimeConfig)
 	t.API.RegisterRuntimeConfig(runtimeConfigHandler(t.RuntimeConfig, t.Cfg.LimitsConfig), validation.UserLimitsHandler(t.Cfg.LimitsConfig, t.TenantLimits))
 
 	// Update config fields using runtime config. Only if multiKV is used for given ring these returned functions will be
