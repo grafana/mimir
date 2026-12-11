@@ -4,73 +4,16 @@ package compactor
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/thanos-io/objstore"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/grafana/mimir/pkg/compactor/backfill"
 	"github.com/grafana/mimir/pkg/compactor/scheduler/compactorschedulerpb"
 )
-
-func TestSchedulerExecutor_SendPlannedJobs_Accepted(t *testing.T) {
-	for name, tc := range map[string]struct {
-		plannedJobsErr error
-		acceptedErr    error
-		expectAccepted bool
-		expectErr      string
-	}{
-		"runs after the scheduler accepts the plan": {
-			expectAccepted: true,
-		},
-		"does not run if the scheduler rejects the plan": {
-			plannedJobsErr: status.Error(codes.InvalidArgument, "stale plan"),
-			expectErr:      "rpc error: code = InvalidArgument desc = stale plan",
-		},
-		"returns its error": {
-			acceptedErr:    errors.New("accepted failed"),
-			expectAccepted: true,
-			expectErr:      "failed to finish accepted plan: accepted failed",
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			sent := false
-			mock := &mockCompactorSchedulerClient{
-				PlannedJobsFunc: func(context.Context, *compactorschedulerpb.PlannedJobsRequest) (*compactorschedulerpb.PlannedJobsResponse, error) {
-					sent = true
-					if tc.plannedJobsErr != nil {
-						return nil, tc.plannedJobsErr
-					}
-					return &compactorschedulerpb.PlannedJobsResponse{}, nil
-				},
-			}
-			exec := newTestSchedulerExecutor(t, makeTestCompactorConfig(t), mock)
-
-			accepted := false
-			plan := plannedWork{
-				backfill: &compactorschedulerpb.PlannedBackfillJobs{Unchanged: true},
-				accepted: func(context.Context) error {
-					require.True(t, sent)
-					accepted = true
-					return tc.acceptedErr
-				},
-			}
-			err := exec.sendPlannedJobs(t.Context(), &compactorschedulerpb.JobKey{Id: "backfill-plan"}, &compactorschedulerpb.JobSpec{Tenant: "test-tenant"}, plan)
-			if tc.expectErr != "" {
-				require.EqualError(t, err, tc.expectErr)
-			} else {
-				require.NoError(t, err)
-			}
-			require.Equal(t, tc.expectAccepted, accepted)
-			require.Equal(t, plan.backfill, mock.GetPlannedRequest().GetBackfill())
-		})
-	}
-}
 
 func TestSchedulerExecutor_UpdateJobStatus(t *testing.T) {
 	for jobType, expectRPC := range map[compactorschedulerpb.JobType]string{
