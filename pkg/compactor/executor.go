@@ -45,6 +45,7 @@ var (
 	errNoBlockMetadataProvided       = errors.New("no block metadata provided")
 	errJobCanceledByScheduler        = errors.New("job canceled by scheduler")
 	errFinalStatusGracePeriodTimeout = errors.New("final status grace period timed out")
+	errBackfillJobNotImplemented     = errors.New("backfill job is not implemented")
 )
 
 // compactionExecutor defines how compaction work is executed.
@@ -185,10 +186,11 @@ func (cfg *MetadataCacheConfig) Validate() error {
 }
 
 const (
-	jobTypePlan         = "plan"
-	jobTypeCompaction   = "compaction"
-	compactionTypeSplit = "split"
-	compactionTypeMerge = "merge"
+	jobTypePlan              = "plan"
+	jobTypeBackfillPhasePlan = "backfill_phase_plan"
+	jobTypeCompaction        = "compaction"
+	compactionTypeSplit      = "split"
+	compactionTypeMerge      = "merge"
 )
 
 // schedulerExecutor requests compaction jobs from an external scheduler.

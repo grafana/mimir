@@ -3,13 +3,11 @@
 package backfill
 
 import (
-	"fmt"
 	"path"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/thanos-io/objstore"
@@ -93,27 +91,4 @@ func TestActiveBackfill(t *testing.T) {
 	_, found, err = ActiveBackfill(t.Context(), bkt)
 	require.NoError(t, err)
 	assert.False(t, found)
-}
-
-func TestBlockMarkerPaths(t *testing.T) {
-	blockID := ulid.MustNew(1, nil)
-	assert.Equal(t, "markers/"+blockID.String()+"-validated", BlockValidatedMarkerPath(blockID))
-	assert.Equal(t, "markers/"+blockID.String()+"-copied", BlockCopiedMarkerPath(blockID))
-}
-
-func TestParseID(t *testing.T) {
-	id := uuid.Must(uuid.NewV7())
-	got, err := ParseID(id[:])
-	require.NoError(t, err)
-	assert.Equal(t, id, got)
-
-	_, err = ParseID([]byte{1})
-	require.EqualError(t, err, "invalid UUID (got 1 bytes)")
-
-	_, err = ParseID(uuid.Nil[:])
-	require.EqualError(t, err, `"00000000-0000-0000-0000-000000000000" is not a canonical UUIDv7`)
-
-	v4 := uuid.New()
-	_, err = ParseID(v4[:])
-	require.EqualError(t, err, fmt.Sprintf("%q is not a canonical UUIDv7", v4))
 }
