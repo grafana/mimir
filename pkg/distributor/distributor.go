@@ -2922,7 +2922,7 @@ func queryIngesterPartitionsRingZoneSorter(preferredZones []string) ring.ZoneSor
 // LabelValuesForLabelName returns the label values associated with the given labelName, among all series with samples
 // timestamp between from and to, and series labels matching the optional matchers.
 func (d *Distributor) LabelValuesForLabelName(ctx context.Context, from, to model.Time, labelName model.LabelName, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, error) {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, matchers)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -2968,7 +2968,7 @@ func (d *Distributor) LabelValuesForLabelName(ctx context.Context, from, to mode
 //   - active: in-memory series in ingesters which are also tracked as active ones.
 func (d *Distributor) LabelNamesAndValues(ctx context.Context, matchers []*labels.Matcher, countMethod cardinality.CountMethod) (*ingester_client.LabelNamesAndValuesResponse, error) {
 	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, matchers)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3125,7 +3125,7 @@ func (d *Distributor) LabelValuesCardinality(ctx context.Context, labelNames []m
 // Returns a LabelValuesCardinalityResponse where each item contains an exclusive label name and associated label values
 func (d *Distributor) labelValuesCardinality(ctx context.Context, labelNames []model.LabelName, matchers []*labels.Matcher, countMethod cardinality.CountMethod) (*ingester_client.LabelValuesCardinalityResponse, error) {
 	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, matchers)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3400,7 +3400,7 @@ func (d *Distributor) ActiveNativeHistogramMetrics(ctx context.Context, matchers
 
 func (d *Distributor) deduplicateActiveSeries(ctx context.Context, matchers []*labels.Matcher, nativeHistograms bool) (*activeSeriesResponse, error) {
 	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, matchers)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3703,7 +3703,7 @@ func maxFromZones[T ~float64 | ~uint64](seriesCountByZone map[string]T) (val T) 
 // LabelNames returns the names of all labels from series with samples timestamp between from and to, and matching
 // the input optional series label matchers. The returned label names are sorted.
 func (d *Distributor) LabelNames(ctx context.Context, from, to model.Time, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, error) {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, matchers)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3744,7 +3744,10 @@ func (d *Distributor) LabelNames(ctx context.Context, from, to model.Time, hints
 // MetricsForLabelMatchers returns a list of series with samples timestamps between from and through, and series labels
 // matching the optional label matchers. The returned series are not sorted.
 func (d *Distributor) MetricsForLabelMatchers(ctx context.Context, from, through model.Time, hints *storage.SelectHints, matchers ...*labels.Matcher) ([]labels.Labels, error) {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, through, matchers)
+	// The replication sets and the limit use the same time, so that the limit is divided across the read
+	// compartments that the query reads.
+	now := time.Now()
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, through, now, matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3764,7 +3767,7 @@ func (d *Distributor) MetricsForLabelMatchers(ctx context.Context, from, through
 		}
 
 		// Adjust the limit passed with the downstream request to ingesters with respect to how series are sharded.
-		req.Limit = int64(d.adjustQueryRequestLimit(ctx, userID, from, through, matchers, resultLimit))
+		req.Limit = int64(d.adjustQueryRequestLimit(ctx, userID, from, through, now, matchers, resultLimit))
 	}
 
 	resps, err := forReplicationSets(ctx, d, replicationSets, func(ctx context.Context, client ingester_client.IngesterClient) (*ingester_client.MetricsForLabelMatchersResponse, error) {
@@ -3818,7 +3821,7 @@ respsLoop:
 
 // adjustQueryRequestLimit recalculated the query request limit.
 // The returned value is the approximation, a query to an individual shard needs to be limited with.
-func (d *Distributor) adjustQueryRequestLimit(ctx context.Context, userID string, from, to model.Time, matchers []*labels.Matcher, limit int) int {
+func (d *Distributor) adjustQueryRequestLimit(ctx context.Context, userID string, from, to model.Time, now time.Time, matchers []*labels.Matcher, limit int) int {
 	if limit == 0 {
 		return limit
 	}
@@ -3826,9 +3829,10 @@ func (d *Distributor) adjustQueryRequestLimit(ctx context.Context, userID string
 	var shardSize int
 	if d.cfg.Compartments.Enabled {
 		// Sum the active partitions only across the compartments this query actually targets (the same set
-		// getIngesterReplicationSetsForQuery queries), otherwise a query pinned to a subset of compartments
-		// would divide its limit by the whole cluster's partitions and cap results below the requested limit.
-		for _, c := range d.readCompartmentsForQuery(userID, from, to, d.partitionsLookbackPeriod(userID), time.Now(), matchers) {
+		// getIngesterReplicationSetsForQuery queries for the same now), otherwise a query pinned to a subset of
+		// compartments would divide its limit by the whole cluster's partitions and cap results below the
+		// requested limit.
+		for _, c := range d.readCompartmentsForQuery(userID, from, to, d.partitionsLookbackPeriod(userID), now, matchers) {
 			// ShuffleShardSize handles cases when a tenant has 0 or negative number of shards, or more shards than
 			// the number of active partitions in the ring.
 			shardSize += d.partitionInstanceRings.Get(c).PartitionRing().ShuffleShardSize(d.limits.IngestionPartitionsTenantShardSize(userID))
@@ -3874,7 +3878,7 @@ func (d *Distributor) MetricsMetadata(ctx context.Context, req *ingester_client.
 	}
 
 	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, matchers)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3913,7 +3917,7 @@ func (d *Distributor) MetricsMetadata(ctx context.Context, req *ingester_client.
 func (d *Distributor) UserStats(ctx context.Context, countMethod cardinality.CountMethod) (*UserStats, error) {
 	// UserStats counts all of a tenant's series, so there are no matchers to pass.
 	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, nil)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), nil)
 	if err != nil {
 		return nil, err
 	}

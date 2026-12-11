@@ -66,7 +66,7 @@ func (d *Distributor) QueryExemplars(ctx context.Context, from, to model.Time, m
 			compartmentMatchers = matchers[0]
 		}
 
-		replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, compartmentMatchers)
+		replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, time.Now(), compartmentMatchers)
 		if err != nil {
 			return err
 		}
@@ -103,7 +103,7 @@ func (d *Distributor) QueryStream(ctx context.Context, queryMetrics *stats.Query
 
 		req.StreamingChunksBatchSize = d.cfg.StreamingChunksPerIngesterSeriesBufferSize
 
-		replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, matchers)
+		replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, time.Now(), matchers)
 		if err != nil {
 			return err
 		}
@@ -123,10 +123,10 @@ func (d *Distributor) QueryStream(ctx context.Context, queryMetrics *stats.Query
 
 // getIngesterReplicationSetsForQuery returns a list of ring.ReplicationSet, containing ingester instances,
 // that must be queried for a read operation. from and to are the time range of the query. A query without
-// a time range passes model.Earliest and model.Latest.
+// a time range passes model.Earliest and model.Latest. now is the current time.
 //
 // If multiple ring.ReplicationSets are returned, each must be queried separately, and results merged.
-func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, from, to model.Time, matchers []*labels.Matcher) ([]ring.ReplicationSet, error) {
+func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, from, to model.Time, now time.Time, matchers []*labels.Matcher) ([]ring.ReplicationSet, error) {
 	userID, err := tenant.TenantID(ctx)
 	if err != nil {
 		return nil, err
@@ -142,7 +142,6 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, fr
 		}
 
 		lookbackPeriod := d.partitionsLookbackPeriod(userID)
-		now := time.Now()
 
 		// When compartments are enabled, try to restrict the pool of compartments that need to be queried.
 		if d.cfg.Compartments.Enabled {
@@ -184,7 +183,7 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, fr
 
 	// If tenant uses shuffle sharding, we should only query ingesters which are part of the tenant's subring.
 	if lookbackPeriod := d.cfg.IngestersLookbackPeriod; d.cfg.ShuffleShardingEnabled && lookbackPeriod > 0 {
-		r = r.ShuffleShardWithLookback(userID, shardSize, lookbackPeriod, time.Now())
+		r = r.ShuffleShardWithLookback(userID, shardSize, lookbackPeriod, now)
 	}
 
 	replicationSet, err := r.GetReplicationSetForOperation(readNoExtend)

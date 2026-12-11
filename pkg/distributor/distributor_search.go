@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
@@ -48,7 +49,7 @@ func (d *Distributor) SearchLabelNames(
 	hints *storage.SearchHints,
 	matchers []*labels.Matcher,
 ) storage.SearchResultSet {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, matchers)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, time.Now(), matchers)
 	if err != nil {
 		return storage.ErrSearchResultSet(err)
 	}
@@ -75,7 +76,7 @@ func (d *Distributor) SearchLabelValues(
 	hints *storage.SearchHints,
 	matchers []*labels.Matcher,
 ) storage.SearchResultSet {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, matchers)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, time.Now(), matchers)
 	if err != nil {
 		return storage.ErrSearchResultSet(err)
 	}
@@ -125,7 +126,7 @@ func (d *Distributor) SearchMetricsMetadata(
 		return fail(err)
 	}
 	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, nil)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), nil)
 	if err != nil {
 		return fail(err)
 	}
