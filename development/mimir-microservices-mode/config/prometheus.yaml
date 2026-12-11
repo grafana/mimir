@@ -15,6 +15,7 @@ scrape_configs:
           - 'ingester-2:8003'
           - 'ingester-3:8004'
           - 'querier:8005'
+          - 'querier-2:8009'
           - 'ruler-1:8022'
           - 'ruler-2:8023'
           - 'compactor:8006'
