@@ -32,6 +32,10 @@
 
 * [ENHANCEMENT] Add `cache_(frontend|index_queries|chunks|metadata|cardinality|range_vector_splitting)_extended_options` to specify memcached extended options. #17682
 
+### Documentation
+
+* [BUGFIX] Clarify that federated rule groups with a single entry in `source_tenants` don't get the `__tenant_id__` label when the ruler runs in remote operational mode. #17092
+
 ### Tools
 
 * [ENHANCEMENT] query-tee: Proxy the experimental `/api/v1/search/metadata` endpoint to all backends. #17613
@@ -352,7 +356,6 @@
 * [ENHANCEMENT] Document architecture for the block-builder and block-builder-scheduler components. #16454
 * [ENHANCEMENT] Expand Azure Workload Identity guidance for blob storage. #16331
 * [ENHANCEMENT] Clarify that `/ingester/prepare-partition-downscale` is only available in the ingest storage architecture and `/ingester/prepare-instance-ring-downscale` only in the classic architecture. #16469
-* [BUGFIX] Clarify that federated rule groups with a single entry in `source_tenants` don't get the `__tenant_id__` label when the ruler runs in remote operational mode. #17092
 * [ENHANCEMENT] Runbooks: Document block verification failures in the `MimirBlockBuilderCompactAndUploadFailed` runbook, including why not to disable `-block-builder.verify-blocks-before-upload` to unblock a partition. #17186
 * [BUGFIX] Fix HA tracker migration to memberlist guide. #16397
 * [BUGFIX] Remove reference to Alertmanager UI. #16719
