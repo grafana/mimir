@@ -1402,7 +1402,7 @@ func TestDistributor_SearchMetricsMetadata_Cursor(t *testing.T) {
 				},
 			})
 			rs := ds[0].SearchMetricsMetadata(user.InjectOrgID(t.Context(), "user-1"), params, &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: 10})
-			defer rs.Close()
+			defer func() { require.NoError(t, rs.Close()) }()
 			var got []string
 			for rs.Next() {
 				got = append(got, rs.At().Value)
