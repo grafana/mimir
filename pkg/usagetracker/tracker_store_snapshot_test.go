@@ -235,6 +235,24 @@ func TestTrackerStore_LoadSnapshot_Invalid(t *testing.T) {
 		})
 	}
 }
+func TestTrackerStore_LoadSnapshot_DeclaredFormatVersions(t *testing.T) {
+	// The declared versions are compared across releases by tools/format-versions, so they must match the loader.
+	require.LessOrEqual(t, SnapshotMinReadVersion, SnapshotWriteVersion)
+	require.LessOrEqual(t, SnapshotWriteVersion, SnapshotMaxReadVersion)
+
+	for version := SnapshotMinReadVersion; version <= SnapshotMaxReadVersion; version++ {
+		store := newSnapshotTestStore(t, defaultSnapshotTestNumShards, log.NewNopLogger())
+		require.NoError(t, store.loadSnapshot(encodeSnapshot(byte(version), legacySnapshotNumShards, 0, snapshotTestNow, nil), snapshotTestNow), "version %d", version)
+	}
+
+	for _, version := range []int{SnapshotMinReadVersion - 1, SnapshotMaxReadVersion + 1} {
+		store := newSnapshotTestStore(t, defaultSnapshotTestNumShards, log.NewNopLogger())
+		require.EqualError(t,
+			store.loadSnapshot(encodeSnapshot(byte(version), legacySnapshotNumShards, 0, snapshotTestNow, nil), snapshotTestNow),
+			fmt.Sprintf("unexpected snapshot version %d", version))
+	}
+}
+
 func TestTrackerStore_LoadSnapshot_RoundTripForEveryShardCount(t *testing.T) {
 	for _, numShards := range []int{1, 2, defaultSnapshotTestNumShards, 32, tenantshard.MaxNumShards} {
 		t.Run(fmt.Sprintf("numShards=%d", numShards), func(t *testing.T) {
