@@ -231,6 +231,8 @@ func NewQuerierHandler(
 	logger log.Logger,
 	limits *validation.Overrides,
 	extractor propagation.Extractor,
+	memoryTrackerFactory *limiter.InflightMemoryConsumptionTracker,
+	limitsProvider limiter.MaxEstimatedMemoryConsumptionPerQueryProvider,
 ) http.Handler {
 	const (
 		remoteWriteEnabled = false
@@ -329,11 +331,14 @@ func NewQuerierHandler(
 	formattingQueryStats := usagestats.NewRequestsMiddleware("querier_formatting_requests")
 
 	// Add memory consumption tracker in middleware for endpoints like /read and /series that need the memory consumption tracker to be available in the context.
-	// We use memory consumption tracker intensively in streamingpromql and enforce per query memory limit there. Outside streamingpromql's request flow, the memory consumption tracker
-	// still needs to be initiated, but the tracker will not enforce memory limit.
+	// These endpoints don't run through streamingpromql, which creates its own tracker per query, so the tracker is created here.
+	// Whether the per-query memory limit applies to them is controlled by -querier.memory-consumption-limit-for-series-and-remote-read.
 	// The middleware must be added here in querier instead of in query-frontend so that the context will be initialized with the memory consumption tracker
 	// to be used in upstream Queryables or Queriers.
-	unlimitedMemoryTrackerMiddleware := limiter.UnlimitedMemoryTrackerMiddleware{}
+	memoryTrackerMetrics := limiter.NewMemoryTrackerMiddlewareMetrics(reg)
+	remoteReadMemoryTrackerMiddleware := limiter.NewMemoryTrackerMiddleware(querierCfg.MemoryConsumptionLimitForSeriesAndRemoteRead, "read", false, memoryTrackerFactory, limitsProvider, memoryTrackerMetrics, logger)
+	// The /series handler keeps the labels of every series until it writes the response.
+	seriesMemoryTrackerMiddleware := limiter.NewMemoryTrackerMiddleware(querierCfg.MemoryConsumptionLimitForSeriesAndRemoteRead, "series", true, memoryTrackerFactory, limitsProvider, memoryTrackerMetrics, logger)
 
 	if querierCfg.ExperimentalQueryCostAPIEnabled {
 		// Use a separate API instance so estimation does not enable Prometheus-only
@@ -343,7 +348,10 @@ func NewQuerierHandler(
 		costRouter := route.New().WithPrefix(promPrefix)
 		// Remote read metrics are already registered by the main API instance.
 		newAPI(engine, nil, true).Register(costRouter)
-		costHandler := unlimitedMemoryTrackerMiddleware.Wrap(costRouter)
+		// The estimator selects series through the queryable, which needs a tracker in the context.
+		// -querier.memory-consumption-limit-for-series-and-remote-read doesn't apply to these endpoints, so the tracker is unlimited.
+		costMemoryTrackerMiddleware := limiter.NewMemoryTrackerMiddleware(limiter.MemoryLimitModeDisabled, "query_cost", false, memoryTrackerFactory, limitsProvider, memoryTrackerMetrics, logger)
+		costHandler := costMemoryTrackerMiddleware.Wrap(costRouter)
 		for _, endpoint := range []string{"query_cost", "query_range_cost"} {
 			usage := usagestats.NewRequestsMiddleware("querier_" + endpoint + "_requests")
 			router.Path(path.Join(promPrefix, endpoint)).Methods("GET", "POST").Handler(usage.Wrap(costHandler))
@@ -354,13 +362,13 @@ func NewQuerierHandler(
 
 	// TODO(gotjosh): This custom handler is temporary until we're able to vendor the changes in:
 	// https://github.com/prometheus/prometheus/pull/7125/files
-	router.Path(path.Join(promPrefix, "/read")).Methods("POST").Handler(remoteReadStats.Wrap(unlimitedMemoryTrackerMiddleware.Wrap(querier.RemoteReadHandler(queryable, logger, querierCfg))))
+	router.Path(path.Join(promPrefix, "/read")).Methods("POST").Handler(remoteReadStats.Wrap(remoteReadMemoryTrackerMiddleware.Wrap(querier.RemoteReadHandler(queryable, logger, querierCfg))))
 	router.Path(path.Join(promPrefix, "/query")).Methods("GET", "POST").Handler(instantQueryStats.Wrap(promRouter))
 	router.Path(path.Join(promPrefix, "/query_range")).Methods("GET", "POST").Handler(rangeQueryStats.Wrap(promRouter))
 	router.Path(path.Join(promPrefix, "/query_exemplars")).Methods("GET", "POST").Handler(exemplarsQueryStats.Wrap(promRouter))
 	router.Path(path.Join(promPrefix, "/labels")).Methods("GET", "POST").Handler(labelsQueryStats.Wrap(metadataDefaultTimeRangeMiddleware.Wrap(promRouter)))
 	router.Path(path.Join(promPrefix, "/label/{name}/values")).Methods("GET").Handler(labelsQueryStats.Wrap(metadataDefaultTimeRangeMiddleware.Wrap(promRouter)))
-	router.Path(path.Join(promPrefix, "/series")).Methods("GET", "POST", "DELETE").Handler(seriesQueryStats.Wrap(unlimitedMemoryTrackerMiddleware.Wrap(metadataDefaultTimeRangeMiddleware.Wrap(promRouter))))
+	router.Path(path.Join(promPrefix, "/series")).Methods("GET", "POST", "DELETE").Handler(seriesQueryStats.Wrap(seriesMemoryTrackerMiddleware.Wrap(metadataDefaultTimeRangeMiddleware.Wrap(promRouter))))
 	router.Path(path.Join(promPrefix, "/metadata")).Methods("GET").Handler(metadataQueryStats.Wrap(querier.NewMetadataHandler(metadataSupplier)))
 	router.Path(path.Join(promPrefix, "/cardinality/label_names")).Methods("GET", "POST").Handler(cardinalityQueryStats.Wrap(querier.LabelNamesCardinalityHandler(distributor, limits)))
 	router.Path(path.Join(promPrefix, "/cardinality/label_values")).Methods("GET", "POST").Handler(cardinalityQueryStats.Wrap(querier.LabelValuesCardinalityHandler(distributor, limits)))

@@ -38,6 +38,7 @@ import (
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/storage/series"
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
+	"github.com/grafana/mimir/pkg/util/limiter"
 	"github.com/grafana/mimir/pkg/util/test"
 )
 
@@ -260,8 +261,9 @@ func TestRemoteReadHandler_Samples(t *testing.T) {
 			q := &mockSampleAndChunkQueryable{
 				queryableFn: func(_, _ int64) (storage.Querier, error) {
 					return mockQuerier{
-						selectFn: func(_ context.Context, _ bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
+						selectFn: func(ctx context.Context, _ bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
 							require.NotNil(t, hints, "select hints must be set")
+							require.True(t, limiter.CallerRetainsSeriesLabels(ctx), "sampled responses keep all series in memory, so their labels must stay charged")
 
 							// Find which query this request corresponds to
 							queryIndex := findQueryIndexByMatchers(queryData.query, matchers)
@@ -1206,8 +1208,9 @@ func TestRemoteReadHandler_StreamedXORChunks(t *testing.T) {
 			q := &mockSampleAndChunkQueryable{
 				chunkQueryableFn: func(int64, int64) (storage.ChunkQuerier, error) {
 					return mockChunkQuerier{
-						selectFn: func(_ context.Context, _ bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.ChunkSeriesSet {
+						selectFn: func(ctx context.Context, _ bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.ChunkSeriesSet {
 							require.NotNil(t, hints, "select hints must be set")
+							require.False(t, limiter.CallerRetainsSeriesLabels(ctx), "streamed responses release each series after it is sent, so its labels must not stay charged")
 
 							// Find which query this request corresponds to
 							queryIndex := findQueryIndexByMatchers(testData.query, matchers)

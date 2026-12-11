@@ -79,6 +79,7 @@ import (
 	"github.com/grafana/mimir/pkg/usagetracker"
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/activitytracker"
+	"github.com/grafana/mimir/pkg/util/limiter"
 	util_log "github.com/grafana/mimir/pkg/util/log"
 	"github.com/grafana/mimir/pkg/util/noauth"
 	"github.com/grafana/mimir/pkg/util/process"
@@ -957,6 +958,7 @@ type Mimir struct {
 	QuerierLifecycler                   *ring.BasicLifecycler
 	QuerierRing                         *ring.Ring
 	QuerierStreamingEngine              *streamingpromql.Engine // The MQE instance in QuerierEngine (without fallback wrapper), or nil if MQE is disabled.
+	QuerierMemoryTrackerFactory         *limiter.InflightMemoryConsumptionTracker
 	QueryFrontendStreamingEngine        *streamingpromql.Engine // The MQE instance used by the query-frontend (without fallback wrapper), or nil if MQE is disabled.
 	QueryFrontendTripperware            querymiddleware.Tripperware
 	QueryFrontendOffsetsReader          querymiddleware.ReadConsistencyOffsetsReader
