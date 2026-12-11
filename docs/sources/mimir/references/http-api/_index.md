@@ -867,7 +867,7 @@ This endpoint accepts the following parameters, supplied either as URL query par
 - **case_sensitive** - _optional_ - whether term matching is case-sensitive. Defaults to `true`.
 - **sort_by** - _optional_ - the result ordering. The only value is `alpha`, which is the default and sorts alphabetically. Any other value, including `score`, returns an HTTP 400.
 - **sort_dir** - _optional_ - the sort direction. Either `asc` (the default) or `dsc`.
-- **limit** - _optional_ - the maximum number of results to return. It must be a positive integer. Defaults to `100`, or to the `-querier.max-search-limit` per-tenant limit when that limit is positive and smaller than `100`. When `-querier.max-search-limit` is positive, requests with a larger `limit` return an HTTP 400. Setting `-querier.max-search-limit` to `0` (the default) disables the maximum.
+- **limit** - _optional_ - the maximum number of results in the response. This endpoint has no cursor, so a request can't get the results after the first `limit` results. The trailer has `has_more` set to `true` when more results match. It must be a positive integer. Defaults to `100`, or to the `-querier.max-search-limit` per-tenant limit when that limit is positive and smaller than `100`. When `-querier.max-search-limit` is positive, requests with a larger `limit` return an HTTP 400. Setting `-querier.max-search-limit` to `0` (the default) disables the maximum.
 - **batch_size** - _optional_ - the maximum number of results carried in each streamed NDJSON batch. Defaults to `100`, and must not exceed `10000`. This parameter controls only the response framing, not the total number of results.
 
 Mimir ignores any other parameter, and the response trailer includes a warning that names it.
@@ -908,7 +908,7 @@ The values of `label`, `search[]`, `search_expr` and `match[]` must be valid UTF
 - **fuzz_threshold** - _optional_ - the minimum match score a candidate must reach to be returned, as an integer between `0` and `100`. Defaults to `0`. A higher score indicates a better relevance match. `100` is an exact match. The `substring` and `substring_left` algorithms ignore this parameter.
 - **sort_by** - _optional_ - the result ordering. Either `alpha` (the default), which sorts alphabetically, or `score`, which sorts by descending relevance score. Using `score` requires at least one `search[]` term or a `search_expr`.
 - **sort_dir** - _optional_ - the sort direction when `sort_by=alpha`. Either `asc` (the default) or `dsc`. Cannot be combined with `sort_by=score`.
-- **limit** - _optional_ - the maximum number of results to return. It must be a positive integer. Defaults to `100`, or to the `-querier.max-search-limit` per-tenant limit when that limit is smaller. A request with a larger `limit` than `-querier.max-search-limit` returns an HTTP 400. For a request with more than one tenant, the smallest non-zero per-tenant limit applies. To get more results, follow `next_cursor`.
+- **limit** - _optional_ - the maximum number of results in one page. It doesn't limit the total number of results across pages. It must be a positive integer. Defaults to `100`, or to the `-querier.max-search-limit` per-tenant limit when that limit is smaller. A request with a larger `limit` than `-querier.max-search-limit` returns an HTTP 400. For a request with more than one tenant, the smallest non-zero per-tenant limit applies. To get the next page, use the `next_cursor` value from the trailer. Each page from a cursor uses the `limit` of the first request. Refer to [Search pagination](#search-pagination).
 - **batch_size** - _optional_ - the maximum number of results carried in each streamed NDJSON batch. Defaults to `100`, and must not exceed `10000`. This parameter controls only the response framing, not the total number of results.
 - **include_score** - _optional_ - whether to include the relevance `score` of each result in the response. Defaults to `false`.
 - **include_metadata** - _optional_ - whether to attach metric metadata (`type`, `help`, and `unit`) to each result. Only meaningful for the `search/metric_names` endpoint; ignored by the others. Defaults to `false`.
@@ -966,7 +966,7 @@ The stream always ends with a single trailer object reporting the final status:
 ```
 
 - **status** - `success` when iteration completed without error.
-- **has_more** - `true` when more results matched than were returned because the `limit` was reached.
+- **has_more** - `true` when more results match than this page holds, because the page reached `limit`.
 - **returned** - the number of results in this response, across all `results` batches.
 - **next_cursor** - _optional_ - the `cursor` parameter for the next page. Refer to [Search pagination](#search-pagination).
 - **warnings** - _optional_ - an array of non-fatal warning messages. For example, Mimir applied the `-querier.metadata-default-time-range` default range, Mimir ignored an unknown parameter, or Mimir couldn't fetch the metric metadata.

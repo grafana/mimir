@@ -5101,10 +5101,11 @@ The `limits` block configures default and per-tenant limits imposed by component
 
 # (experimental) Maximum value of the limit parameter of the experimental search
 # API endpoints
-# (/api/v1/search/{metric_names,label_names,label_values,metadata}). A request
-# with a larger limit fails with HTTP 400. A request without a limit uses this
-# value when it is less than the default limit of 100. For a request with more
-# than one tenant, the smallest non-zero value applies. 0 to disable.
+# (/api/v1/search/{metric_names,label_names,label_values,metadata}). The limit
+# parameter sets the maximum number of results in one page. A request with a
+# larger limit fails with HTTP 400. A request without a limit uses this value
+# when it is less than the default limit of 100. For a request with more than
+# one tenant, the smallest non-zero value applies. 0 to disable.
 # CLI flag: -querier.max-search-limit
 [max_search_limit: <int> | default = 0]
 
