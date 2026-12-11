@@ -29,6 +29,7 @@ import (
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/thanos-io/objstore"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -93,6 +94,7 @@ var (
 	errInvalidSchedulerUpdateMaxBackoff              = errors.New("invalid compactor.scheduler-client.update-max-backoff, must be greater than min backoff")
 	errInvalidSchedulerTerminatingFinalStatusTimeout = errors.New("invalid compactor.scheduler-client.terminating-final-status-timeout, must be positive")
 	errInvalidSchedulerRingBasedCleanup              = errors.New("invalid compactor.scheduler-client.enable-ring-based-cleanup, can only be disabled when compactor.scheduler-client.enabled is true")
+	errInvalidSchedulerBackfillValidationDelay       = fmt.Errorf("invalid compactor.scheduler-client.backfill-validation-delay, must be at least %s", minBackfillValidationDelay)
 )
 
 type SchedulerClientConfig struct {
@@ -110,6 +112,7 @@ type SchedulerClientConfig struct {
 	TerminatingFinalStatusTimeout time.Duration          `yaml:"terminating_final_status_timeout" category:"experimental"`
 	Lanes                         flagext.StringSliceCSV `yaml:"lanes" category:"experimental"`
 	EnableInterruptedReassign     bool                   `yaml:"enable_interrupted_reassign" category:"experimental"`
+	BackfillValidationDelay       time.Duration          `yaml:"backfill_validation_delay" category:"experimental"`
 }
 
 func (cfg *SchedulerClientConfig) RegisterFlags(f *flag.FlagSet) {
@@ -125,6 +128,7 @@ func (cfg *SchedulerClientConfig) RegisterFlags(f *flag.FlagSet) {
 	f.DurationVar(&cfg.CompactionDirCleanupInterval, flagPrefix+"compaction-dir-cleanup-interval", 30*time.Minute, "Defines how frequently to clean up the compaction working directory. The directory is cleaned on startup and then only when this interval has elapsed since the last cleanup. Set to 0 to disable periodic cleanup.")
 	f.DurationVar(&cfg.TerminatingFinalStatusTimeout, flagPrefix+"terminating-final-status-timeout", 30*time.Second, "Timeout for sending a final job status update to the scheduler when the parent context is canceled (e.g. during shutdown).")
 	f.BoolVar(&cfg.EnableInterruptedReassign, flagPrefix+"enable-interrupted-reassign", true, "Report a distinct job update status to the scheduler when a job is interrupted (e.g., clean shutdown).")
+	f.DurationVar(&cfg.BackfillValidationDelay, flagPrefix+"backfill-validation-delay", 5*time.Minute, fmt.Sprintf("How long to wait after a backfill is finished before its blocks are validated. In-flight block uploads must stop within this time. Must be at least %s.", minBackfillValidationDelay))
 	cfg.Lanes = flagext.StringSliceCSV{"compact+plan", "plan"}
 	f.Var(&cfg.Lanes, flagPrefix+"lanes", "Lanes to request for each worker goroutine. Each entry is a '+'-separated list of job types in priority order. Valid job types: plan, compact, backfill_phase_plan, backfill_work. The backfill job types require -compactor-scheduler.lane-policy.policy=backfill.")
 	cfg.GRPCClientConfig.RegisterFlagsWithPrefix(flagPrefix+"grpc-client-config", f)
@@ -161,6 +165,9 @@ func (cfg *SchedulerClientConfig) Validate() error {
 	}
 	if cfg.TerminatingFinalStatusTimeout <= 0 {
 		return errInvalidSchedulerTerminatingFinalStatusTimeout
+	}
+	if cfg.BackfillValidationDelay < minBackfillValidationDelay {
+		return errInvalidSchedulerBackfillValidationDelay
 	}
 	return nil
 }
@@ -567,7 +574,7 @@ func (e *schedulerExecutor) leaseAndExecuteJob(ctx context.Context, c *Multitena
 		var planErr error
 		durationLabel := jobTypePlan
 		if jobType == compactorschedulerpb.JOB_TYPE_PLANNING {
-			plan.jobs, planErr = e.executePlanningJob(jobCtx, c, compactDir, jobTenant)
+			plan.jobs, planErr = e.executePlanningJob(jobCtx, c, compactDir, jobTenant, nil)
 		} else {
 			durationLabel = jobTypeBackfillPhasePlan
 			plan, planErr = e.executeBackfillPhasePlanningJob(jobCtx, c, compactDir, resp.Spec)
@@ -728,9 +735,19 @@ func (e *schedulerExecutor) executeCompactionJob(ctx context.Context, c *Multite
 	return compactorschedulerpb.UPDATE_TYPE_REASSIGN, err
 }
 
-func (e *schedulerExecutor) executePlanningJob(ctx context.Context, c *MultitenantCompactor, compactDir string, tenant string) ([]*compactorschedulerpb.PlannedCompactionJob, error) {
-	userBucket := bucket.NewUserBucketClient(tenant, c.bucketClient, c.cfgProvider)
+func (e *schedulerExecutor) executePlanningJob(ctx context.Context, c *MultitenantCompactor, compactDir string, tenant string, staging *backfillStaging) ([]*compactorschedulerpb.PlannedCompactionJob, error) {
+	var userBucket objstore.Bucket = bucket.NewUserBucketClient(tenant, c.bucketClient, c.cfgProvider)
 	userLogger := log.With(e.logger, "user", tenant)
+	metadataCache := e.metadataCache
+	filters := []block.MetadataFilter{NewLabelRemoverFilter(compactionIgnoredLabels)}
+	var backfillID []byte
+	if staging != nil {
+		// TODO: the metadata cache key is tenant/ULID/meta.json, so staging blocks would share entries
+		// with the tenant's blocks. Add the backfill ID to the key before using the cache here.
+		userBucket, metadataCache, backfillID = staging.bkt, nil, staging.id[:]
+		userLogger = log.With(userLogger, "backfill_id", staging.id)
+		filters = append(filters, validatedSourcesFilter(staging.validated))
+	}
 
 	reg := prometheus.NewRegistry()
 	defer c.syncerMetrics.gatherThanosSyncerMetrics(reg, userLogger)
@@ -741,19 +758,16 @@ func (e *schedulerExecutor) executePlanningJob(ctx context.Context, c *Multitena
 	}
 
 	maxLookback := c.cfgProvider.CompactorMaxLookback(tenant)
-	if c.cfgProvider.CompactorBlockUploadEnabled(tenant) {
+	if c.cfgProvider.CompactorBlockUploadEnabled(tenant) || staging != nil {
 		maxLookback = 0
 	}
 
 	// The BatchCachingMetaFetcher handles marker filtering on its own
 	deduplicateBlocksFilter := NewShardAwareDeduplicateFilter()
-	fetcher := newBatchCachingMetaFetcher(userBucket, e.metadataCache, userLogger, tenant, c.compactorCfg.MetaSyncConcurrency, e.cfg.MetadataCacheConfig.MetafileContentTTL, c.cacheBucketID())
+	fetcher := newBatchCachingMetaFetcher(userBucket, metadataCache, userLogger, tenant, c.compactorCfg.MetaSyncConcurrency, e.cfg.MetadataCacheConfig.MetafileContentTTL, c.cacheBucketID())
 
 	level.Info(userLogger).Log("msg", "start sync of metas")
-	metas, err := fetcher.fetchCompactableMetasFromListing(ctx, maxLookback, []block.MetadataFilter{
-		NewLabelRemoverFilter(compactionIgnoredLabels),
-		deduplicateBlocksFilter,
-	}, block.NewFetcherMetrics(reg, nil))
+	metas, err := fetcher.fetchCompactableMetasFromListing(ctx, maxLookback, append(filters, deduplicateBlocksFilter), block.NewFetcherMetrics(reg, nil))
 	if err != nil {
 		return nil, fmt.Errorf("meta fetch failed: %w", err)
 	}
@@ -775,14 +789,16 @@ func (e *schedulerExecutor) executePlanningJob(ctx context.Context, c *Multitena
 		level.Info(userLogger).Log("msg", "unknown sorting, jobs will be unsorted")
 	}
 
-	jobs, err = bucketCompactor.waitPeriodFilter.Filter(ctx, jobs)
-	if err != nil {
-		return nil, fmt.Errorf("filter jobs by wait period: %w", err)
-	}
+	if staging == nil {
+		jobs, err = bucketCompactor.waitPeriodFilter.Filter(ctx, jobs)
+		if err != nil {
+			return nil, fmt.Errorf("filter jobs by wait period: %w", err)
+		}
 
-	now := time.Now()
-	for _, delta := range bucketCompactor.blockMaxTimeDeltas(now, jobs) {
-		bucketCompactor.metrics.blocksMaxTimeDelta.Observe(delta)
+		now := time.Now()
+		for _, delta := range bucketCompactor.blockMaxTimeDeltas(now, jobs) {
+			bucketCompactor.metrics.blocksMaxTimeDelta.Observe(delta)
+		}
 	}
 
 	plannedJobs := make([]*compactorschedulerpb.PlannedCompactionJob, 0, len(jobs))
@@ -804,6 +820,7 @@ func (e *schedulerExecutor) executePlanningJob(ctx context.Context, c *Multitena
 				Split:            job.useSplitting,
 				BlockIds:         serializeBlockIds(toCompact),
 				TotalBlocksBytes: sumBlockBytes(toCompact),
+				BackfillId:       backfillID,
 			},
 		}
 		plannedJobs = append(plannedJobs, plannedJob)

@@ -14,7 +14,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/oklog/ulid/v2"
 	"github.com/thanos-io/objstore"
+
+	"github.com/grafana/mimir/pkg/storage/bucket"
+	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 )
 
 type Phase int
@@ -66,6 +70,9 @@ const (
 	phasesPathPrefix     = "phases"
 	dataPathPrefix       = "data"
 	phaseMarkerSeparator = "."
+
+	blockValidatedMarkerSuffix = "-validated"
+	blockCopiedMarkerSuffix    = "-copied"
 )
 
 type PhaseMarker struct {
@@ -79,6 +86,49 @@ func PhaseMarkerPath(backfillID uuid.UUID, phase Phase) string {
 
 func DataPrefix(backfillID uuid.UUID) string {
 	return path.Join(dataPathPrefix, backfillID.String())
+}
+
+func TenantBucket(bkt objstore.Bucket, tenantID string, cfgProvider bucket.TenantConfigProvider) objstore.Bucket {
+	return bucket.NewUserBucketClient(tenantID, bucket.NewPrefixedBucketClient(bkt, BucketPrefix), cfgProvider)
+}
+
+func DataBucket(tenantBkt objstore.Bucket, backfillID uuid.UUID) objstore.Bucket {
+	return bucket.NewPrefixedBucketClient(tenantBkt, DataPrefix(backfillID))
+}
+
+func BlockValidatedMarkerPath(blockID ulid.ULID) string {
+	return path.Join(block.MarkersPathname, blockID.String()+blockValidatedMarkerSuffix)
+}
+
+func BlockCopiedMarkerPath(blockID ulid.ULID) string {
+	return path.Join(block.MarkersPathname, blockID.String()+blockCopiedMarkerSuffix)
+}
+
+type BlockMarkers struct {
+	Validated map[ulid.ULID]struct{}
+	Copied    map[ulid.ULID]struct{}
+}
+
+func ReadBlockMarkers(ctx context.Context, tenantBkt objstore.Bucket, backfillID uuid.UUID) (BlockMarkers, error) {
+	m := BlockMarkers{Validated: map[ulid.ULID]struct{}{}, Copied: map[ulid.ULID]struct{}{}}
+	err := DataBucket(tenantBkt, backfillID).Iter(ctx, block.MarkersPathname+objstore.DirDelim, func(name string) error {
+		base := path.Base(name)
+		blockID, err := ulid.Parse(base[:min(len(base), ulid.EncodedSize)])
+		if err != nil {
+			return nil
+		}
+		switch base[ulid.EncodedSize:] {
+		case blockValidatedMarkerSuffix:
+			m.Validated[blockID] = struct{}{}
+		case blockCopiedMarkerSuffix:
+			m.Copied[blockID] = struct{}{}
+		}
+		return nil
+	})
+	if err != nil {
+		return BlockMarkers{}, fmt.Errorf("failed to list block markers: %w", err)
+	}
+	return m, nil
 }
 
 var ErrBackfillNotFound = errors.New("backfill not found")
@@ -97,13 +147,18 @@ func CurrentPhase(ctx context.Context, bkt objstore.BucketReader, backfillID uui
 	return phase, found && activeID == backfillID, nil
 }
 
-func ActiveBackfill(ctx context.Context, bkt objstore.BucketReader) (uuid.UUID, bool, error) {
+type Backfill struct {
+	ID    uuid.UUID
+	Phase Phase
+}
+
+func ActiveBackfill(ctx context.Context, bkt objstore.BucketReader) (Backfill, bool, error) {
 	phases, err := listPhases(ctx, bkt)
 	if err != nil {
-		return uuid.UUID{}, false, err
+		return Backfill{}, false, err
 	}
 	id, found := activeBackfill(phases)
-	return id, found, nil
+	return Backfill{ID: id, Phase: phases[id]}, found, nil
 }
 
 func activeBackfill(phases map[uuid.UUID]Phase) (uuid.UUID, bool) {

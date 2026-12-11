@@ -87,7 +87,7 @@ func (a *API) Start(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	activeID, found, err := ActiveBackfill(ctx, bkt)
+	active, found, err := ActiveBackfill(ctx, bkt)
 	if err != nil {
 		writeInternalError(w, logger, "failed to find the active backfill", err)
 		return
@@ -95,7 +95,7 @@ func (a *API) Start(w http.ResponseWriter, r *http.Request) {
 	if found {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
-		util.WriteJSONResponse(w, startResult{JobID: activeID.String()})
+		util.WriteJSONResponse(w, startResult{JobID: active.ID.String()})
 		return
 	}
 
@@ -122,7 +122,7 @@ func (a *API) Active(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	jobID, found, err := ActiveBackfill(ctx, bkt)
+	active, found, err := ActiveBackfill(ctx, bkt)
 	if err != nil {
 		writeInternalError(w, util_log.WithContext(ctx, a.logger), "failed to find the active backfill", err)
 		return
@@ -132,7 +132,7 @@ func (a *API) Active(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	util.WriteJSONResponse(w, startResult{JobID: jobID.String()})
+	util.WriteJSONResponse(w, startResult{JobID: active.ID.String()})
 }
 
 // Finish ends the uploads and returns. Validation starts later, in the background.
