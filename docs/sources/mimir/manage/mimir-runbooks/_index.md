@@ -2754,6 +2754,87 @@ with custom buckets that has too many observation buckets. This indicates that t
 Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
 {{< /admonition >}}
 
+### err-mimir-invalid-native-histogram
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram sample that fails
+structural validation.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
+### err-mimir-native-histogram-negative-count
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram sample whose
+observation count is negative.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
+### err-mimir-native-histogram-span-index-out-of-range
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram sample whose bucket
+span index falls outside the valid 32-bit signed integer range.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
+### err-mimir-native-histogram-exp-schema-custom-bounds
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram sample with an
+exponential schema that also specifies custom bucket bounds.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
+### err-mimir-native-histogram-custom-buckets-nan
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram with custom buckets
+where one or more bucket boundaries are `NaN`.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
+### err-mimir-native-histogram-custom-buckets-zero-count
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram with custom buckets
+that has a non-zero zero-bucket count.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
+### err-mimir-native-histogram-custom-buckets-zero-threshold
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram with custom buckets
+that has a non-zero zero-bucket threshold.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
+### err-mimir-native-histogram-custom-buckets-negative-spans
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram with custom buckets
+that specifies negative bucket spans.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
+### err-mimir-native-histogram-custom-buckets-negative-buckets
+
+This non-critical error occurs when Mimir receives a write request that contains a native histogram with custom buckets
+that specifies negative buckets.
+
+{{< admonition type="note" >}}
+Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
 ### err-mimir-native-histogram-ooo-disabled
 
 This non-critical error occurs when Mimir receives a write request that contains a sample that is a native histogram
