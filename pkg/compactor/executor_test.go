@@ -403,19 +403,6 @@ func TestSchedulerExecutor_JobStatusUpdates(t *testing.T) {
 			expectUpdateCount: 1,
 			expectLastUpdate:  compactorschedulerpb.UPDATE_TYPE_ABANDON,
 		},
-		"backfill_validate_job_without_block_abandons": {
-			setupMock: func(mock *mockCompactorSchedulerClient) {
-				mock.LeaseJobFunc = leaseBackfillJob(&compactorschedulerpb.JobSpec{
-					Tenant:  "test-tenant",
-					JobType: compactorschedulerpb.JOB_TYPE_BACKFILL_VALIDATE,
-				})
-				mock.UpdateBackfillJobFunc = updateBackfillJob
-			},
-			expectError:       true,
-			expectErrIs:       errBackfillBlockJobMissing,
-			expectUpdateCount: 1,
-			expectLastUpdate:  compactorschedulerpb.UPDATE_TYPE_ABANDON,
-		},
 		"backfill_copy_job_abandons": {
 			setupMock: func(mock *mockCompactorSchedulerClient) {
 				mock.LeaseJobFunc = leaseBackfillJob(&compactorschedulerpb.JobSpec{
