@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -229,9 +230,15 @@ func (f *MetaFetcher) loadMeta(ctx context.Context, id ulid.ULID) (*Meta, error)
 	//
 	// - The block has been deleted: the loadMeta() function will not be called at all, because the block
 	//   was not discovered while iterating the bucket since all its files were already deleted.
-	if m, seen := f.cached[id]; seen {
+	//
+	// Fetches with a different excludeMarkedForDeletion run concurrently, and one of them may replace
+	// the cached metas while another one reads them, so the read takes the lock.
+	f.mtx.Lock()
+	cachedMeta, seen := f.cached[id]
+	f.mtx.Unlock()
+	if seen {
 		f.metrics.CachedLoads.Inc()
-		return m, nil
+		return cachedMeta, nil
 	}
 
 	// Best effort load from local dir.
@@ -487,7 +494,7 @@ func (f *MetaFetcher) fetch(ctx context.Context, excludeMarkedForDeletion bool) 
 	f.metrics.ResetTx()
 
 	// Run this in thread safe run group.
-	v, err, _ := f.g.Do("", func() (i interface{}, err error) {
+	v, err, _ := f.g.Do(strconv.FormatBool(excludeMarkedForDeletion), func() (i interface{}, err error) {
 		// NOTE: First go routine context will go through.
 		return f.fetchMetadata(ctx, excludeMarkedForDeletion)
 	})
@@ -499,7 +506,7 @@ func (f *MetaFetcher) fetch(ctx context.Context, excludeMarkedForDeletion bool) 
 	// Copy as same response might be reused by different goroutines.
 	metas := make(map[ulid.ULID]*Meta, len(resp.metas))
 	for id, m := range resp.metas {
-		metas[id] = m
+		metas[id] = m.Clone()
 	}
 
 	f.metrics.Synced.WithLabelValues(FailedMeta).Set(float64(len(resp.metaErrs)))
