@@ -6,12 +6,14 @@
 package commands
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp" //lint:ignore faillint Required by kingpin for regexp flags
+	"sort"
 	"strings"
 
 	"github.com/alecthomas/kingpin/v2"
@@ -877,20 +879,34 @@ func ruleMetric(rule rulefmt.Rule) string {
 // End taken from https://github.com/prometheus/prometheus/blob/8c8de46003d1800c9d40121b4a5e5de8582ef6e1/cmd/promtool/main.go#L403
 
 // save saves a set of rule files to to disk. You can specify whenever you want the
-// file(s) to be edited in-place.
+// file(s) to be edited in-place. Namespaces parsed from the same file are written back
+// to that file as separate YAML documents, sorted by namespace name.
 func save(nss map[string]rules.RuleNamespace, i bool) error {
+	byFile := map[string][]rules.RuleNamespace{}
 	for _, ns := range nss {
-		payload, err := yamlv3.Marshal(ns)
-		if err != nil {
+		byFile[ns.Filepath] = append(byFile[ns.Filepath], ns)
+	}
+
+	for filepath, fileNss := range byFile {
+		sort.Slice(fileNss, func(a, b int) bool { return fileNss[a].Namespace < fileNss[b].Namespace })
+
+		var payload bytes.Buffer
+		enc := yamlv3.NewEncoder(&payload)
+		enc.SetIndent(4) // Same as yamlv3.Marshal.
+		for _, ns := range fileNss {
+			if err := enc.Encode(ns); err != nil {
+				return err
+			}
+		}
+		if err := enc.Close(); err != nil {
 			return err
 		}
 
-		filepath := ns.Filepath
 		if !i {
 			filepath = filepath + ".result"
 		}
 
-		if err := os.WriteFile(filepath, payload, 0644); err != nil {
+		if err := os.WriteFile(filepath, payload.Bytes(), 0644); err != nil {
 			return err
 		}
 	}

@@ -13,14 +13,17 @@ import (
 	"testing"
 
 	"github.com/go-kit/log"
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/rulefmt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
+	yamlv3 "go.yaml.in/yaml/v3"
 
 	"github.com/grafana/mimir/pkg/mimirtool/rules"
 	"github.com/grafana/mimir/pkg/mimirtool/rules/rwrulefmt"
+	"github.com/grafana/mimir/pkg/mimirtool/util"
 )
 
 func TestRuleCommand_executeChanges(t *testing.T) {
@@ -313,4 +316,49 @@ func (m *ruleCommandClientMock) ListRules(ctx context.Context, namespace string)
 func (m *ruleCommandClientMock) DeleteNamespace(ctx context.Context, namespace string) error {
 	args := m.Called(ctx, namespace)
 	return args.Error(0)
+}
+
+func TestSave_MultipleNamespacesInOneFile(t *testing.T) {
+	content, err := os.ReadFile("../rules/testdata/multiple_namespace.yaml")
+	require.NoError(t, err)
+
+	file := filepath.Join(t.TempDir(), "rules.yaml")
+	require.NoError(t, os.WriteFile(file, content, 0644))
+
+	promqlParser := util.CreatePromQLParser(false)
+	nss, err := rules.ParseFiles(rules.MimirBackend, []string{file}, model.LegacyValidation, promqlParser, log.NewNopLogger())
+	require.NoError(t, err)
+	require.Len(t, nss, 2)
+
+	require.NoError(t, save(nss, true))
+
+	// All the namespaces of the file must survive a save.
+	reparsed, err := rules.ParseFiles(rules.MimirBackend, []string{file}, model.LegacyValidation, promqlParser, log.NewNopLogger())
+	require.NoError(t, err)
+	require.Len(t, reparsed, 2)
+	require.Contains(t, reparsed, "example_namespace")
+	require.Contains(t, reparsed, "other_example_namespace")
+	require.Equal(t, nss["example_namespace"].Groups, reparsed["example_namespace"].Groups)
+	require.Equal(t, nss["other_example_namespace"].Groups, reparsed["other_example_namespace"].Groups)
+}
+
+func TestSave_SingleNamespaceMatchesMarshal(t *testing.T) {
+	ns := rules.RuleNamespace{
+		Namespace: "example_namespace",
+		Filepath:  filepath.Join(t.TempDir(), "rules.yaml"),
+		Groups: []rwrulefmt.RuleGroup{{
+			RuleGroup: rulefmt.RuleGroup{
+				Name:  "group",
+				Rules: []rulefmt.Rule{{Record: "job:up:sum", Expr: "sum(up)"}},
+			},
+		}},
+	}
+	expected, err := yamlv3.Marshal(ns)
+	require.NoError(t, err)
+
+	require.NoError(t, save(map[string]rules.RuleNamespace{ns.Namespace: ns}, true))
+
+	actual, err := os.ReadFile(ns.Filepath)
+	require.NoError(t, err)
+	require.Equal(t, string(expected), string(actual))
 }
