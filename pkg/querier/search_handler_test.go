@@ -2678,6 +2678,8 @@ func TestParseSearchRequest_CursorRestoresRequest(t *testing.T) {
 	assert.NoError(t, next.rangeWarning)
 	assert.NoError(t, next.unknownParamsWarning)
 	assert.Equal(t, 5, next.limit)
+	assert.True(t, first.limitSet)
+	assert.False(t, next.limitSet, "checkSearchLimit must lower a cursor limit, not reject it")
 	assert.Equal(t, 3, next.batchSize)
 	assert.True(t, next.includeScore)
 	assert.Equal(t, "job", next.labelName)

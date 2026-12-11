@@ -269,8 +269,10 @@ type searchRequest struct {
 	// positive. hints.Limit is limit+1, so the iterator can return a record
 	// past limit. That record sets has_more.
 	limit int
-	// limitSet is true when the request has the limit parameter. Without it,
-	// checkSearchLimit can lower limit to the per-tenant maximum.
+	// limitSet is true when the client sends the limit parameter. It is false
+	// for a cursor page, because the client cannot change the cursor limit.
+	// When it is false, checkSearchLimit can lower limit to the per-tenant
+	// maximum.
 	limitSet bool
 	startMs  int64
 	endMs    int64
@@ -423,6 +425,12 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 	limit, limitSet, err := parseSearchLimit(q)
 	if err != nil {
 		return nil, err
+	}
+	if cursor != nil {
+		// The client cannot send limit with cursor. The per-tenant maximum can
+		// change between two pages, so checkSearchLimit must lower the cursor
+		// limit instead of failing the page.
+		limitSet = false
 	}
 
 	batchSize := searchDefaultBatchSize
@@ -991,8 +999,9 @@ func dispatchSearchOverMatcherSets(matcherSets [][]*labels.Matcher, hints *stora
 // checkSearchLimit applies the smallest non-zero maxLimit of the request
 // tenants, as Prometheus applies --web.search.max-limit. A request with a
 // larger limit parameter gets an error. A request without the limit parameter
-// has the default limit of 100. When the maximum is smaller, the request and
-// its next_cursor get the maximum as their limit.
+// has the default limit of 100. A cursor page has the limit of the cursor.
+// When the maximum is smaller than the limit of such a request, the request
+// and its next_cursor get the maximum as their limit.
 //
 // It also returns the error of tenant.TenantIDs. The caller returns each error
 // as HTTP 400, as searcherForRequest does.
