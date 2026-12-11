@@ -100,7 +100,7 @@ func (q *blocksStoreQuerier) SearchLabelNames(
 		return queriedBlocks, nil
 	}
 
-	if err := q.queryCompartmentsWithConsistencyCheck(ctx, q.targetCompartments(tenantID, matchers), spanLog, minT, maxT, tenantID, nil, queryF); err != nil {
+	if err := q.queryCompartmentsWithConsistencyCheck(ctx, q.targetCompartments(tenantID, minT, maxT, matchers), spanLog, minT, maxT, tenantID, nil, queryF); err != nil {
 		closeSearchResultSets(resSources)
 		return storage.ErrSearchResultSet(err)
 	}
@@ -153,7 +153,7 @@ func (q *blocksStoreQuerier) SearchLabelValues(
 		return queriedBlocks, nil
 	}
 
-	if err := q.queryCompartmentsWithConsistencyCheck(ctx, q.targetCompartments(tenantID, matchers), spanLog, minT, maxT, tenantID, nil, queryF); err != nil {
+	if err := q.queryCompartmentsWithConsistencyCheck(ctx, q.targetCompartments(tenantID, minT, maxT, matchers), spanLog, minT, maxT, tenantID, nil, queryF); err != nil {
 		closeSearchResultSets(resSources)
 		return storage.ErrSearchResultSet(err)
 	}

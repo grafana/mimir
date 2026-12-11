@@ -71,7 +71,11 @@ type runtimeConfigValues struct {
 	IngesterLimits    *ingester.InstanceLimits    `yaml:"ingester_limits"`
 	DistributorLimits *distributor.InstanceLimits `yaml:"distributor_limits"`
 
-	CompEpochs compartments.Epochs `yaml:"compartments_epochs"`
+	CompartmentEpochs compartments.Epochs `yaml:"compartments_epochs"`
+
+	// compartmentEpochRouters are the routers of CompartmentEpochs. They are nil when there are no
+	// compartment epochs or when compartments are disabled.
+	compartmentEpochRouters *compartments.EpochRouters
 }
 
 // runtimeConfigTenantLimits provides per-tenant limit overrides based on a runtimeconfig.Manager
@@ -101,21 +105,27 @@ func (l *runtimeConfigTenantLimits) AllByUserID() map[string]*validation.Limits 
 	return nil
 }
 
-// runtimeConfigLoader loads and validates the per-tenant limits and the comp epochs.
+// runtimeConfigLoader loads and validates the per-tenant limits and the compartment epochs.
 type runtimeConfigLoader struct {
 	validate func(limits *validation.Limits) error
 
-	compartments   compartments.Config
-	compEpochsHash *prometheus.GaugeVec
+	compartments          compartments.Config
+	compartmentEpochsHash *prometheus.GaugeVec
+
+	// lastCompartmentEpochsHash and lastCompartmentEpochRouters are the hash and the routers of the
+	// compartment epochs of the last load. The runtime config manager calls the loader from one
+	// goroutine at a time.
+	lastCompartmentEpochsHash   string
+	lastCompartmentEpochRouters *compartments.EpochRouters
 }
 
 func newRuntimeConfigLoader(cfg *Config, reg prometheus.Registerer) *runtimeConfigLoader {
 	return &runtimeConfigLoader{
 		validate:     cfg.ValidateLimits,
 		compartments: cfg.Compartments,
-		compEpochsHash: promauto.With(reg).NewGaugeVec(prometheus.GaugeOpts{
+		compartmentEpochsHash: promauto.With(reg).NewGaugeVec(prometheus.GaugeOpts{
 			Name: "compartments_epochs_hash",
-			Help: "Hash of the comp epochs in the loaded runtime config, also when it has no comp epochs. Instances that loaded the same comp epochs export the same hash.",
+			Help: "Hash of the compartment epochs in the loaded runtime config, also when it has no compartment epochs. Instances that loaded the same compartment epochs export the same hash.",
 		}, []string{"sha256"}),
 	}
 }
@@ -140,7 +150,7 @@ func (l *runtimeConfigLoader) load(r io.Reader) (interface{}, error) {
 		return nil, err
 	}
 
-	l.exportCompEpochsHash(overrides.CompEpochs)
+	l.loadCompartmentEpochs(overrides)
 	return overrides, nil
 }
 
@@ -155,12 +165,12 @@ func (l *runtimeConfigLoader) loadFromMap(m map[string]interface{}) (interface{}
 		return nil, err
 	}
 
-	l.exportCompEpochsHash(overrides.CompEpochs)
+	l.loadCompartmentEpochs(overrides)
 	return overrides, nil
 }
 
 func (l *runtimeConfigLoader) validateAll(overrides *runtimeConfigValues) error {
-	if err := l.validateCompEpochs(overrides.CompEpochs); err != nil {
+	if err := l.validateCompartmentEpochs(overrides.CompartmentEpochs); err != nil {
 		return fmt.Errorf("compartments_epochs: %w", err)
 	}
 
@@ -178,11 +188,11 @@ func (l *runtimeConfigLoader) validateAll(overrides *runtimeConfigValues) error 
 	return nil
 }
 
-func (l *runtimeConfigLoader) validateCompEpochs(epochs compartments.Epochs) error {
+func (l *runtimeConfigLoader) validateCompartmentEpochs(epochs compartments.Epochs) error {
 	if len(epochs) == 0 {
 		return nil
 	}
-	// The comp epochs can be configured before compartments are enabled. When compartments are
+	// The compartment epochs can be configured before compartments are enabled. When compartments are
 	// disabled, read.num-compartments is usually not set, so the epochs are checked against the
 	// maximum read compartment count.
 	numReadCompartments := l.compartments.Read.NumCompartments
@@ -192,16 +202,29 @@ func (l *runtimeConfigLoader) validateCompEpochs(epochs compartments.Epochs) err
 	return epochs.Validate(numReadCompartments)
 }
 
-func (l *runtimeConfigLoader) exportCompEpochsHash(compEpochs compartments.Epochs) {
-	if l.compEpochsHash == nil {
+// loadCompartmentEpochs exports the hash of the validated compartment epochs and sets their routers.
+func (l *runtimeConfigLoader) loadCompartmentEpochs(overrides *runtimeConfigValues) {
+	hasher := sha256.New()
+	for _, epoch := range overrides.CompartmentEpochs {
+		_, _ = fmt.Fprintf(hasher, "%s %s %d %d %d %d\n", epoch.Start.UTC().Format(time.RFC3339), epoch.Type, epoch.ReadCompartments, epoch.FromReadCompartments, epoch.ToReadCompartments, epoch.MigratedPercent)
+	}
+	hash := fmt.Sprintf("%x", hasher.Sum(nil))
+
+	if l.compartmentEpochsHash != nil {
+		l.compartmentEpochsHash.Reset()
+		l.compartmentEpochsHash.WithLabelValues(hash).Set(1)
+	}
+
+	if !l.compartments.Enabled || len(overrides.CompartmentEpochs) == 0 {
 		return
 	}
-	l.compEpochsHash.Reset()
-	hash := sha256.New()
-	for _, epoch := range compEpochs {
-		_, _ = fmt.Fprintf(hash, "%s %s %d %d %d %d\n", epoch.Start.UTC().Format(time.RFC3339), epoch.Type, epoch.ReadCompartments, epoch.FromReadCompartments, epoch.ToReadCompartments, epoch.MigratedPercent)
+	// The routers of many read compartments take milliseconds to build, so they are built again only
+	// when the compartment epochs change.
+	if hash != l.lastCompartmentEpochsHash {
+		l.lastCompartmentEpochsHash = hash
+		l.lastCompartmentEpochRouters = compartments.NewEpochRouters(overrides.CompartmentEpochs)
 	}
-	l.compEpochsHash.WithLabelValues(fmt.Sprintf("%x", hash.Sum(nil))).Set(1)
+	overrides.compartmentEpochRouters = l.lastCompartmentEpochRouters
 }
 
 func multiClientRuntimeConfigChannel(manager *runtimeconfig.Manager) func() <-chan kv.MultiRuntimeConfig {
@@ -240,6 +263,20 @@ func ingesterInstanceLimits(manager *runtimeconfig.Manager) func() *ingester.Ins
 		val := manager.GetConfig()
 		if cfg, ok := val.(*runtimeConfigValues); ok && cfg != nil {
 			return cfg.IngesterLimits
+		}
+		return nil
+	}
+}
+
+func compartmentEpochRouters(manager *runtimeconfig.Manager) func() *compartments.EpochRouters {
+	if manager == nil {
+		return nil
+	}
+
+	return func() *compartments.EpochRouters {
+		val := manager.GetConfig()
+		if cfg, ok := val.(*runtimeConfigValues); ok && cfg != nil {
+			return cfg.compartmentEpochRouters
 		}
 		return nil
 	}
