@@ -1000,7 +1000,7 @@ A querier returns an HTTP 400 error for a cursor from a querier with the other p
 To continue, send the first request again.
 A querier also ignores the search parameter names of the other version.
 Then `search/metric_names` and `search/label_names` return HTTP 400.
-`search/label_values` returns every value of the label, up to `limit`, and only the trailer warning shows that it ignored the search.
+`search/label_values` returns every value that matches `match[]`, `start` and `end`, up to the `limit`, and only the trailer warning shows that it ignored the search.
 
 #### Search errors
 
