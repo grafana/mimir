@@ -2535,7 +2535,7 @@
           "kind": "field",
           "name": "experimental_search_api_enabled",
           "required": false,
-          "desc": "If set to true, enables the experimental streaming label/value search HTTP endpoints (/api/v1/search/{metric_names,label_names,label_values}). Mirrors Prometheus's experimental.search-api feature gate.",
+          "desc": "If set to true, enables the experimental streaming label/value search HTTP endpoints (/api/v1/search/{metric_names,label_names,label_values,metadata}). Mirrors Prometheus's experimental.search-api feature gate.",
           "fieldValue": null,
           "fieldDefaultValue": false,
           "fieldFlag": "querier.experimental-search-api-enabled",
@@ -2579,7 +2579,7 @@
           "kind": "field",
           "name": "max_concurrent",
           "required": false,
-          "desc": "The number of workers running in each querier process. This setting limits the maximum number of concurrent queries in each querier. The minimum value is four; lower values are ignored and set to the minimum",
+          "desc": "The number of workers running in each querier process. This setting limits the maximum number of concurrent queries in each querier. The minimum value is four per in-use query-scheduler, or five when -querier.strong-read-consistency-queue-enabled is true; lower values are ignored and set to the minimum",
           "fieldValue": null,
           "fieldDefaultValue": 8,
           "fieldFlag": "querier.max-concurrent",
@@ -2891,6 +2891,72 @@
                         },
                         {
                           "kind": "field",
+                          "name": "async_buffer_batch_enabled",
+                          "required": false,
+                          "desc": "Enable the use of an alternate async queue for writes that batches them for efficiency.",
+                          "fieldValue": null,
+                          "fieldDefaultValue": false,
+                          "fieldFlag": "querier.mimir-query-engine.range-vector-splitting.memcached.async-buffer-batch-enabled",
+                          "fieldType": "boolean",
+                          "fieldCategory": "experimental"
+                        },
+                        {
+                          "kind": "field",
+                          "name": "max_queued_batches",
+                          "required": false,
+                          "desc": "The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use.",
+                          "fieldValue": null,
+                          "fieldDefaultValue": 128,
+                          "fieldFlag": "querier.mimir-query-engine.range-vector-splitting.memcached.max-queued-batches",
+                          "fieldType": "int",
+                          "fieldCategory": "experimental"
+                        },
+                        {
+                          "kind": "field",
+                          "name": "max_async_buffer_server_batch_size",
+                          "required": false,
+                          "desc": "Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use.",
+                          "fieldValue": null,
+                          "fieldDefaultValue": 64,
+                          "fieldFlag": "querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-server-batch-size",
+                          "fieldType": "int",
+                          "fieldCategory": "experimental"
+                        },
+                        {
+                          "kind": "field",
+                          "name": "max_async_buffer_batch_items",
+                          "required": false,
+                          "desc": "Number of items to batch before flushing if the alternate async queue for writes is in use.",
+                          "fieldValue": null,
+                          "fieldDefaultValue": 1024,
+                          "fieldFlag": "querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-batch-items",
+                          "fieldType": "int",
+                          "fieldCategory": "experimental"
+                        },
+                        {
+                          "kind": "field",
+                          "name": "max_async_buffer_batch_size",
+                          "required": false,
+                          "desc": "Size of items to batch before flushing if the alternate async queue for writes is in use.",
+                          "fieldValue": null,
+                          "fieldDefaultValue": 16777216,
+                          "fieldFlag": "querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-batch-size",
+                          "fieldType": "int",
+                          "fieldCategory": "experimental"
+                        },
+                        {
+                          "kind": "field",
+                          "name": "max_async_buffer_batch_age",
+                          "required": false,
+                          "desc": "Max age of items to batch before flushing if the alternate async queue for writes is in use.",
+                          "fieldValue": null,
+                          "fieldDefaultValue": 1000000000,
+                          "fieldFlag": "querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-batch-age",
+                          "fieldType": "duration",
+                          "fieldCategory": "experimental"
+                        },
+                        {
+                          "kind": "field",
                           "name": "max_get_multi_concurrency",
                           "required": false,
                           "desc": "The maximum number of concurrent connections running get operations. If set to 0, concurrency is unlimited.",
@@ -3123,17 +3189,6 @@
                   "fieldDefaultValue": 0.1,
                   "fieldFlag": "querier.mimir-query-engine.cardinality-estimation.estimate-update-threshold",
                   "fieldType": "float",
-                  "fieldCategory": "experimental"
-                },
-                {
-                  "kind": "field",
-                  "name": "use_cryptographic_hash",
-                  "required": false,
-                  "desc": "If true, use a cryptographic hash function to generate hash keys, and don't store the unhashed version of the cache key in each entry. Only applies if running splitting and caching inside MQE is enabled with -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results=true.",
-                  "fieldValue": null,
-                  "fieldDefaultValue": false,
-                  "fieldFlag": "querier.mimir-query-engine.cardinality-estimation.use-cryptographic-hash",
-                  "fieldType": "boolean",
                   "fieldCategory": "experimental"
                 }
               ],
@@ -6322,7 +6377,7 @@
           "kind": "field",
           "name": "metadata_default_time_range",
           "required": false,
-          "desc": "Default time range for series, label names, label values and search requests that do not specify both start and end. A request with neither start nor end queries from now minus this value to now. A request with only end queries from end minus this value to end. A request with only start queries from start to now. A request with both start and end does not change. The response to a changed request includes a warning that shows the default range. Other limits, such as -store.max-labels-query-length and -querier.max-query-lookback, can make the queried range shorter. 0 to disable. When disabled, the series, label names and label values endpoints use the earliest possible time for a missing start, and the latest possible time for a missing end. The search endpoints then use a default start of one hour before now and a default end of now.",
+          "desc": "Default time range for series, label names, label values and search requests, except /api/v1/search/metadata, that do not specify both start and end. A request with neither start nor end queries from now minus this value to now. A request with only end queries from end minus this value to end. A request with only start queries from start to now. A request with both start and end does not change. The response to a changed request includes a warning that shows the default range. Other limits, such as -store.max-labels-query-length and -querier.max-query-lookback, can make the queried range shorter. 0 to disable. When disabled, the series, label names and label values endpoints use the earliest possible time for a missing start, and the latest possible time for a missing end. The search endpoints then use a default start of one hour before now and a default end of now.",
           "fieldValue": null,
           "fieldDefaultValue": 0,
           "fieldFlag": "querier.metadata-default-time-range",
@@ -6358,6 +6413,17 @@
           "fieldDefaultValue": 0,
           "fieldFlag": "querier.max-label-values-limit",
           "fieldType": "int"
+        },
+        {
+          "kind": "field",
+          "name": "max_search_limit",
+          "required": false,
+          "desc": "Maximum value of the limit parameter of the experimental search API endpoints (/api/v1/search/{metric_names,label_names,label_values,metadata}). The limit parameter sets the maximum number of results in one page. A request with a larger limit fails with HTTP 400. A request without a limit uses this value when it is less than the default limit of 100. For a request with more than one tenant, the smallest non-zero value applies. 0 to disable.",
+          "fieldValue": null,
+          "fieldDefaultValue": 0,
+          "fieldFlag": "querier.max-search-limit",
+          "fieldType": "int",
+          "fieldCategory": "experimental"
         },
         {
           "kind": "field",
@@ -7839,7 +7905,7 @@
           "kind": "field",
           "name": "otel_translation_strategy",
           "required": false,
-          "desc": "Translation strategy to apply in OTLP endpoint for metric and label names. If unspecified (the default), the strategy is derived from -validation.name-validation-scheme and -distributor.otel-metric-suffixes-enabled. Supported values: \"\", UnderscoreEscapingWithSuffixes, UnderscoreEscapingWithoutSuffixes, NoUTF8EscapingWithSuffixes, NoTranslation.",
+          "desc": "Translation strategy to apply in OTLP endpoint for metric and label names. If unspecified (the default), the strategy is derived from -validation.name-validation-scheme and -distributor.otel-metric-suffixes-enabled. If specified, it determines whether metric suffixes are added, and implies UTF-8 name validation if it doesn't escape names; -distributor.otel-metric-suffixes-enabled is then ignored. Supported values: \"\", UnderscoreEscapingWithSuffixes, UnderscoreEscapingWithoutSuffixes, NoUTF8EscapingWithSuffixes, NoTranslation.",
           "fieldValue": null,
           "fieldDefaultValue": "",
           "fieldFlag": "distributor.otel-translation-strategy",
@@ -8574,6 +8640,17 @@
           ],
           "fieldValue": null,
           "fieldDefaultValue": null
+        },
+        {
+          "kind": "field",
+          "name": "strong_read_consistency_queue_enabled",
+          "required": false,
+          "desc": "Open at least 5 querier-worker connections to each query-scheduler, up from 4, so that the strong read consistency queue of each query-scheduler has a prioritized querier-worker. Enable it on every querier before you enable -query-frontend.strong-read-consistency-queue-enabled.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "querier.strong-read-consistency-queue-enabled",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
         }
       ],
       "fieldValue": null,
@@ -8628,6 +8705,17 @@
           "fieldFlag": "query-frontend.query-stats-enabled",
           "fieldType": "boolean",
           "fieldCategory": "advanced"
+        },
+        {
+          "kind": "field",
+          "name": "query_stats_memory_tracking_enabled",
+          "required": false,
+          "desc": "Include process-wide Go heap and runtime memory snapshots before and after each query in query stats logs and histograms. Requires -query-frontend.query-stats-enabled. These snapshots are not per-query allocations or peak memory usage.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "query-frontend.query-stats-memory-tracking-enabled",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
         },
         {
           "kind": "field",
@@ -9056,6 +9144,17 @@
         },
         {
           "kind": "field",
+          "name": "strong_read_consistency_queue_enabled",
+          "required": false,
+          "desc": "Send range, instant, query cost, label names, label values and MQE remote execution requests with strong read consistency to their own query-scheduler queue, unless they query only store-gateways. Enable it only after every querier runs with -querier.strong-read-consistency-queue-enabled. With -query-scheduler.preferred-query-component-enabled, enable -query-scheduler.strong-read-consistency-queue-enabled on every query-scheduler before this flag.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "query-frontend.strong-read-consistency-queue-enabled",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
           "name": "split_queries_by_interval",
           "required": false,
           "desc": "Split range queries by an interval and execute in parallel. You should use a multiple of 24 hours to optimize querying blocks. 0 to disable it.",
@@ -9182,6 +9281,72 @@
                   "fieldFlag": "query-frontend.results-cache.memcached.max-async-buffer-size",
                   "fieldType": "int",
                   "fieldCategory": "advanced"
+                },
+                {
+                  "kind": "field",
+                  "name": "async_buffer_batch_enabled",
+                  "required": false,
+                  "desc": "Enable the use of an alternate async queue for writes that batches them for efficiency.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": false,
+                  "fieldFlag": "query-frontend.results-cache.memcached.async-buffer-batch-enabled",
+                  "fieldType": "boolean",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "max_queued_batches",
+                  "required": false,
+                  "desc": "The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 128,
+                  "fieldFlag": "query-frontend.results-cache.memcached.max-queued-batches",
+                  "fieldType": "int",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "max_async_buffer_server_batch_size",
+                  "required": false,
+                  "desc": "Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 64,
+                  "fieldFlag": "query-frontend.results-cache.memcached.max-async-buffer-server-batch-size",
+                  "fieldType": "int",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "max_async_buffer_batch_items",
+                  "required": false,
+                  "desc": "Number of items to batch before flushing if the alternate async queue for writes is in use.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 1024,
+                  "fieldFlag": "query-frontend.results-cache.memcached.max-async-buffer-batch-items",
+                  "fieldType": "int",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "max_async_buffer_batch_size",
+                  "required": false,
+                  "desc": "Size of items to batch before flushing if the alternate async queue for writes is in use.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 16777216,
+                  "fieldFlag": "query-frontend.results-cache.memcached.max-async-buffer-batch-size",
+                  "fieldType": "int",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "max_async_buffer_batch_age",
+                  "required": false,
+                  "desc": "Max age of items to batch before flushing if the alternate async queue for writes is in use.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 1000000000,
+                  "fieldFlag": "query-frontend.results-cache.memcached.max-async-buffer-batch-age",
+                  "fieldType": "duration",
+                  "fieldCategory": "experimental"
                 },
                 {
                   "kind": "field",
@@ -9450,6 +9615,72 @@
                   "fieldFlag": "query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-size",
                   "fieldType": "int",
                   "fieldCategory": "advanced"
+                },
+                {
+                  "kind": "field",
+                  "name": "async_buffer_batch_enabled",
+                  "required": false,
+                  "desc": "Enable the use of an alternate async queue for writes that batches them for efficiency.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": false,
+                  "fieldFlag": "query-frontend.cardinality-estimation-cache.memcached.async-buffer-batch-enabled",
+                  "fieldType": "boolean",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "max_queued_batches",
+                  "required": false,
+                  "desc": "The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 128,
+                  "fieldFlag": "query-frontend.cardinality-estimation-cache.memcached.max-queued-batches",
+                  "fieldType": "int",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "max_async_buffer_server_batch_size",
+                  "required": false,
+                  "desc": "Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 64,
+                  "fieldFlag": "query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-server-batch-size",
+                  "fieldType": "int",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "max_async_buffer_batch_items",
+                  "required": false,
+                  "desc": "Number of items to batch before flushing if the alternate async queue for writes is in use.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 1024,
+                  "fieldFlag": "query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-batch-items",
+                  "fieldType": "int",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "max_async_buffer_batch_size",
+                  "required": false,
+                  "desc": "Size of items to batch before flushing if the alternate async queue for writes is in use.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 16777216,
+                  "fieldFlag": "query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-batch-size",
+                  "fieldType": "int",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "max_async_buffer_batch_age",
+                  "required": false,
+                  "desc": "Max age of items to batch before flushing if the alternate async queue for writes is in use.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 1000000000,
+                  "fieldFlag": "query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-batch-age",
+                  "fieldType": "duration",
+                  "fieldCategory": "experimental"
                 },
                 {
                   "kind": "field",
@@ -9938,6 +10169,28 @@
             },
             {
               "kind": "field",
+              "name": "api_versions_max_version",
+              "required": false,
+              "desc": "The highest ApiVersions request version the Kafka client sends, up to the highest version the client supports. The default of 4 keeps the client compatible with Kafka-compatible backends that close the connection on ApiVersions v5, such as WarpStream. 0 removes the cap, so the client sends the highest version it supports. All other requests stay capped at Kafka 3.9.",
+              "fieldValue": null,
+              "fieldDefaultValue": 4,
+              "fieldFlag": "ingest-storage.kafka.api-versions-max-version",
+              "fieldType": "int",
+              "fieldCategory": "experimental"
+            },
+            {
+              "kind": "field",
+              "name": "max_decompress_batch_bytes",
+              "required": false,
+              "desc": "The largest size, in bytes, that one fetched Kafka record batch may decompress to. A bigger batch stops the client from reading its partition. The default of 2147483647 (2 GiB minus 1 byte) is the highest value allowed. 0 uses the Kafka client default of 1073741824 (1 GiB). Consumers that fetch concurrently use their own limit while ingest-storage.kafka.fetch-concurrency-max is greater than 0.",
+              "fieldValue": null,
+              "fieldDefaultValue": 2147483647,
+              "fieldFlag": "ingest-storage.kafka.max-decompress-batch-bytes",
+              "fieldType": "int",
+              "fieldCategory": "experimental"
+            },
+            {
+              "kind": "field",
               "name": "warpstream_health_check_slow_multiplier",
               "required": false,
               "desc": "Mark an agent as slow when its window-average latency exceeds this multiple of the cluster baseline. Only applies when -ingest-storage.kafka.backend=warpstream.",
@@ -10375,11 +10628,33 @@
               "kind": "field",
               "name": "producer_max_record_size_bytes",
               "required": false,
-              "desc": "The maximum size of a Kafka record data that should be generated by the producer. An incoming write request larger than this size is split into multiple Kafka records. We strongly recommend to not change this setting unless for testing purposes.",
+              "desc": "The target maximum size of Kafka record data generated by the producer. Larger write requests are split between timeseries and metadata items. An individual item cannot be split and may exceed this target. Reserve at least 16384 bytes below producer-max-batch-size-bytes for Kafka framing.",
               "fieldValue": null,
               "fieldDefaultValue": 15983616,
               "fieldFlag": "ingest-storage.kafka.producer-max-record-size-bytes",
               "fieldType": "int"
+            },
+            {
+              "kind": "field",
+              "name": "producer_max_batch_size_bytes",
+              "required": false,
+              "desc": "The maximum uncompressed size of a Kafka record batch for one topic-partition. Reserve at least 16384 bytes below producer-max-request-size-bytes for Kafka request framing.",
+              "fieldValue": null,
+              "fieldDefaultValue": 16000000,
+              "fieldFlag": "ingest-storage.kafka.producer-max-batch-size-bytes",
+              "fieldType": "int",
+              "fieldCategory": "advanced"
+            },
+            {
+              "kind": "field",
+              "name": "producer_max_request_size_bytes",
+              "required": false,
+              "desc": "The maximum size of a Kafka Produce request, including batches for multiple partitions. Configure this below the broker's request size limit. Only supported with the kafka backend; leave the default with warpstream.",
+              "fieldValue": null,
+              "fieldDefaultValue": 104857600,
+              "fieldFlag": "ingest-storage.kafka.producer-max-request-size-bytes",
+              "fieldType": "int",
+              "fieldCategory": "advanced"
             },
             {
               "kind": "field",
@@ -11928,6 +12203,72 @@
                     },
                     {
                       "kind": "field",
+                      "name": "async_buffer_batch_enabled",
+                      "required": false,
+                      "desc": "Enable the use of an alternate async queue for writes that batches them for efficiency.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": false,
+                      "fieldFlag": "blocks-storage.bucket-store.index-cache.memcached.async-buffer-batch-enabled",
+                      "fieldType": "boolean",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_queued_batches",
+                      "required": false,
+                      "desc": "The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 128,
+                      "fieldFlag": "blocks-storage.bucket-store.index-cache.memcached.max-queued-batches",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_server_batch_size",
+                      "required": false,
+                      "desc": "Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 64,
+                      "fieldFlag": "blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-server-batch-size",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_batch_items",
+                      "required": false,
+                      "desc": "Number of items to batch before flushing if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 1024,
+                      "fieldFlag": "blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-batch-items",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_batch_size",
+                      "required": false,
+                      "desc": "Size of items to batch before flushing if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 16777216,
+                      "fieldFlag": "blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-batch-size",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_batch_age",
+                      "required": false,
+                      "desc": "Max age of items to batch before flushing if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 1000000000,
+                      "fieldFlag": "blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-batch-age",
+                      "fieldType": "duration",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
                       "name": "max_get_multi_concurrency",
                       "required": false,
                       "desc": "The maximum number of concurrent connections running get operations. If set to 0, concurrency is unlimited.",
@@ -12203,6 +12544,72 @@
                       "fieldFlag": "blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-size",
                       "fieldType": "int",
                       "fieldCategory": "advanced"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "async_buffer_batch_enabled",
+                      "required": false,
+                      "desc": "Enable the use of an alternate async queue for writes that batches them for efficiency.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": false,
+                      "fieldFlag": "blocks-storage.bucket-store.index-header-cache.memcached.async-buffer-batch-enabled",
+                      "fieldType": "boolean",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_queued_batches",
+                      "required": false,
+                      "desc": "The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 128,
+                      "fieldFlag": "blocks-storage.bucket-store.index-header-cache.memcached.max-queued-batches",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_server_batch_size",
+                      "required": false,
+                      "desc": "Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 64,
+                      "fieldFlag": "blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-server-batch-size",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_batch_items",
+                      "required": false,
+                      "desc": "Number of items to batch before flushing if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 1024,
+                      "fieldFlag": "blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-batch-items",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_batch_size",
+                      "required": false,
+                      "desc": "Size of items to batch before flushing if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 16777216,
+                      "fieldFlag": "blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-batch-size",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_batch_age",
+                      "required": false,
+                      "desc": "Max age of items to batch before flushing if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 1000000000,
+                      "fieldFlag": "blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-batch-age",
+                      "fieldType": "duration",
+                      "fieldCategory": "experimental"
                     },
                     {
                       "kind": "field",
@@ -12519,6 +12926,72 @@
                     },
                     {
                       "kind": "field",
+                      "name": "async_buffer_batch_enabled",
+                      "required": false,
+                      "desc": "Enable the use of an alternate async queue for writes that batches them for efficiency.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": false,
+                      "fieldFlag": "blocks-storage.bucket-store.chunks-cache.memcached.async-buffer-batch-enabled",
+                      "fieldType": "boolean",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_queued_batches",
+                      "required": false,
+                      "desc": "The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 128,
+                      "fieldFlag": "blocks-storage.bucket-store.chunks-cache.memcached.max-queued-batches",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_server_batch_size",
+                      "required": false,
+                      "desc": "Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 64,
+                      "fieldFlag": "blocks-storage.bucket-store.chunks-cache.memcached.max-async-buffer-server-batch-size",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_batch_items",
+                      "required": false,
+                      "desc": "Number of items to batch before flushing if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 1024,
+                      "fieldFlag": "blocks-storage.bucket-store.chunks-cache.memcached.max-async-buffer-batch-items",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_batch_size",
+                      "required": false,
+                      "desc": "Size of items to batch before flushing if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 16777216,
+                      "fieldFlag": "blocks-storage.bucket-store.chunks-cache.memcached.max-async-buffer-batch-size",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_batch_age",
+                      "required": false,
+                      "desc": "Max age of items to batch before flushing if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 1000000000,
+                      "fieldFlag": "blocks-storage.bucket-store.chunks-cache.memcached.max-async-buffer-batch-age",
+                      "fieldType": "duration",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
                       "name": "max_get_multi_concurrency",
                       "required": false,
                       "desc": "The maximum number of concurrent connections running get operations. If set to 0, concurrency is unlimited.",
@@ -12818,6 +13291,72 @@
                       "fieldFlag": "blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-size",
                       "fieldType": "int",
                       "fieldCategory": "advanced"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "async_buffer_batch_enabled",
+                      "required": false,
+                      "desc": "Enable the use of an alternate async queue for writes that batches them for efficiency.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": false,
+                      "fieldFlag": "blocks-storage.bucket-store.metadata-cache.memcached.async-buffer-batch-enabled",
+                      "fieldType": "boolean",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_queued_batches",
+                      "required": false,
+                      "desc": "The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 128,
+                      "fieldFlag": "blocks-storage.bucket-store.metadata-cache.memcached.max-queued-batches",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_server_batch_size",
+                      "required": false,
+                      "desc": "Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 64,
+                      "fieldFlag": "blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-server-batch-size",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_batch_items",
+                      "required": false,
+                      "desc": "Number of items to batch before flushing if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 1024,
+                      "fieldFlag": "blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-batch-items",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_batch_size",
+                      "required": false,
+                      "desc": "Size of items to batch before flushing if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 16777216,
+                      "fieldFlag": "blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-batch-size",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_batch_age",
+                      "required": false,
+                      "desc": "Max age of items to batch before flushing if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 1000000000,
+                      "fieldFlag": "blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-batch-age",
+                      "fieldType": "duration",
+                      "fieldCategory": "experimental"
                     },
                     {
                       "kind": "field",
@@ -13794,6 +14333,39 @@
                   "fieldDefaultValue": 3600000000000,
                   "fieldFlag": "blocks-storage.tsdb.index-lookup-planning.statistics-collection-frequency",
                   "fieldType": "duration",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "statistics_change_check_frequency",
+                  "required": false,
+                  "desc": "How frequently to check whether a tenant's head series count has grown enough since its statistics were last collected to collect them again. 0 to disable.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 0,
+                  "fieldFlag": "blocks-storage.tsdb.index-lookup-planning.statistics-change-check-frequency",
+                  "fieldType": "duration",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "statistics_change_ratio",
+                  "required": false,
+                  "desc": "Growth of the head series count since the last statistics collection, as a ratio, at or above which statistics are collected again. For example, 0.5 collects again when the head grows to 1.5 times its size.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 0.5,
+                  "fieldFlag": "blocks-storage.tsdb.index-lookup-planning.statistics-change-ratio",
+                  "fieldType": "float",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "statistics_change_min_series",
+                  "required": false,
+                  "desc": "Minimum growth of the head series count since the last statistics collection for the change check to collect statistics. 0 for no minimum.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 0,
+                  "fieldFlag": "blocks-storage.tsdb.index-lookup-planning.statistics-change-min-series",
+                  "fieldType": "int",
                   "fieldCategory": "experimental"
                 }
               ],
@@ -15095,6 +15667,72 @@
                       "fieldFlag": "compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-size",
                       "fieldType": "int",
                       "fieldCategory": "advanced"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "async_buffer_batch_enabled",
+                      "required": false,
+                      "desc": "Enable the use of an alternate async queue for writes that batches them for efficiency.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": false,
+                      "fieldFlag": "compactor.scheduler-client.metadata-cache.memcached.async-buffer-batch-enabled",
+                      "fieldType": "boolean",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_queued_batches",
+                      "required": false,
+                      "desc": "The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 128,
+                      "fieldFlag": "compactor.scheduler-client.metadata-cache.memcached.max-queued-batches",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_server_batch_size",
+                      "required": false,
+                      "desc": "Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 64,
+                      "fieldFlag": "compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-server-batch-size",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_batch_items",
+                      "required": false,
+                      "desc": "Number of items to batch before flushing if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 1024,
+                      "fieldFlag": "compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-batch-items",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_batch_size",
+                      "required": false,
+                      "desc": "Size of items to batch before flushing if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 16777216,
+                      "fieldFlag": "compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-batch-size",
+                      "fieldType": "int",
+                      "fieldCategory": "experimental"
+                    },
+                    {
+                      "kind": "field",
+                      "name": "max_async_buffer_batch_age",
+                      "required": false,
+                      "desc": "Max age of items to batch before flushing if the alternate async queue for writes is in use.",
+                      "fieldValue": null,
+                      "fieldDefaultValue": 1000000000,
+                      "fieldFlag": "compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-batch-age",
+                      "fieldType": "duration",
+                      "fieldCategory": "experimental"
                     },
                     {
                       "kind": "field",
@@ -18329,6 +18967,17 @@
           "fieldFlag": "ruler.rule-evaluation-write-enabled",
           "fieldType": "boolean",
           "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
+          "name": "list_rules_encode_concurrency",
+          "required": false,
+          "desc": "Maximum number of namespaces that one list rule groups API request encodes at the same time. Each request that runs at the same time uses its own workers. A value of 1 or less encodes all namespaces in one pass.",
+          "fieldValue": null,
+          "fieldDefaultValue": 0,
+          "fieldFlag": "ruler.list-rules-encode-concurrency",
+          "fieldType": "int",
+          "fieldCategory": "experimental"
         }
       ],
       "fieldValue": null,
@@ -19573,6 +20222,72 @@
                   "fieldFlag": "ruler-storage.cache.memcached.max-async-buffer-size",
                   "fieldType": "int",
                   "fieldCategory": "advanced"
+                },
+                {
+                  "kind": "field",
+                  "name": "async_buffer_batch_enabled",
+                  "required": false,
+                  "desc": "Enable the use of an alternate async queue for writes that batches them for efficiency.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": false,
+                  "fieldFlag": "ruler-storage.cache.memcached.async-buffer-batch-enabled",
+                  "fieldType": "boolean",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "max_queued_batches",
+                  "required": false,
+                  "desc": "The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 128,
+                  "fieldFlag": "ruler-storage.cache.memcached.max-queued-batches",
+                  "fieldType": "int",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "max_async_buffer_server_batch_size",
+                  "required": false,
+                  "desc": "Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 64,
+                  "fieldFlag": "ruler-storage.cache.memcached.max-async-buffer-server-batch-size",
+                  "fieldType": "int",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "max_async_buffer_batch_items",
+                  "required": false,
+                  "desc": "Number of items to batch before flushing if the alternate async queue for writes is in use.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 1024,
+                  "fieldFlag": "ruler-storage.cache.memcached.max-async-buffer-batch-items",
+                  "fieldType": "int",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "max_async_buffer_batch_size",
+                  "required": false,
+                  "desc": "Size of items to batch before flushing if the alternate async queue for writes is in use.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 16777216,
+                  "fieldFlag": "ruler-storage.cache.memcached.max-async-buffer-batch-size",
+                  "fieldType": "int",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "max_async_buffer_batch_age",
+                  "required": false,
+                  "desc": "Max age of items to batch before flushing if the alternate async queue for writes is in use.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 1000000000,
+                  "fieldFlag": "ruler-storage.cache.memcached.max-async-buffer-batch-age",
+                  "fieldType": "duration",
+                  "fieldCategory": "experimental"
                 },
                 {
                   "kind": "field",
@@ -22644,6 +23359,28 @@
           "fieldDefaultValue": 5000000000,
           "fieldFlag": "query-scheduler.queue-reservation-timeout",
           "fieldType": "duration",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
+          "name": "preferred_query_component_enabled",
+          "required": false,
+          "desc": "Give each querier worker connection a preferred query component to dequeue from first. The worker ID modulo 4 selects ingester, store-gateway, ingester-and-store-gateway or unknown. When its query component has no request for it, the worker tries the other query components in that order. It starts at the one after its own, with wrap. When disabled, the query component of a worker changes when a query component queue becomes empty or gets its first request. With -query-scheduler.strong-read-consistency-queue-enabled, the modulo is 5 and strong-read-consistency comes before unknown. If -query-frontend.strong-read-consistency-queue-enabled is already on, enable both query-scheduler flags together.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "query-scheduler.preferred-query-component-enabled",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
+          "name": "strong_read_consistency_queue_enabled",
+          "required": false,
+          "desc": "Add strong-read-consistency before unknown to the preferred query components of -query-scheduler.preferred-query-component-enabled. The worker ID modulo 5 then selects ingester, store-gateway, ingester-and-store-gateway, strong-read-consistency or unknown. Enable it only after every querier runs with -querier.strong-read-consistency-queue-enabled. That flag raises the minimum to 5 connections to each query-scheduler. With 4 connections, no worker of the querier prefers unknown. Enable it before -query-frontend.strong-read-consistency-queue-enabled. With -query-scheduler.preferred-query-component-enabled and without this flag, the query-scheduler files strong-read-consistency requests under unknown. Only applies when -query-scheduler.preferred-query-component-enabled is true.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "query-scheduler.strong-read-consistency-queue-enabled",
+          "fieldType": "boolean",
           "fieldCategory": "experimental"
         },
         {

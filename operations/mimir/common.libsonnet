@@ -68,6 +68,8 @@
           std.parseJson(std.substr(d, 0, std.length(d) - 1)) * 60
         else if std.endsWith(d, 'h') then
           std.parseJson(std.substr(d, 0, std.length(d) - 1)) * 3600
+        else if std.endsWith(d, 'd') then
+          std.parseJson(std.substr(d, 0, std.length(d) - 1)) * 86400
         else
           error 'unable to parse duration %s' % d;
 

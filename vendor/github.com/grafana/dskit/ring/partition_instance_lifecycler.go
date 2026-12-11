@@ -37,12 +37,12 @@ type PartitionInstanceLifecyclerConfig struct {
 	// PartitionID is the ID of the partition managed by the lifecycler. It must not be negative.
 	PartitionID int32
 
-	// CreatePartitionsWithDerivedTokens creates the partition with PartitionTokensSmt512, without stored tokens.
-	// At startup, if the partition already exists, the lifecycler switches it to the configured token scheme.
+	// UseDerivedTokens makes the partition use PartitionTokensSmt512, without stored tokens. At startup, the lifecycler
+	// creates the partition with this token scheme, or switches an existing partition to it.
 	// When enabled, PartitionID must be below MaxDerivedTokenPartitions.
-	CreatePartitionsWithDerivedTokens bool
+	UseDerivedTokens bool
 
-	// MaxDerivedTokenPartitions is the number of partition IDs, from 0, that can be created with derived tokens.
+	// MaxDerivedTokenPartitions is the number of partition IDs, from 0, that can use derived tokens.
 	MaxDerivedTokenPartitions int32
 
 	// InstanceID is the ID of the instance managed by the lifecycler.
@@ -108,7 +108,7 @@ func NewPartitionInstanceLifecycler(cfg PartitionInstanceLifecyclerConfig, ringN
 		return nil, fmt.Errorf("invalid partition ID %d: must not be negative", cfg.PartitionID)
 	}
 
-	if cfg.CreatePartitionsWithDerivedTokens && cfg.PartitionID >= cfg.MaxDerivedTokenPartitions {
+	if cfg.UseDerivedTokens && cfg.PartitionID >= cfg.MaxDerivedTokenPartitions {
 		return nil, fmt.Errorf("invalid partition ID %d: must be below the maximum derived token partitions (%d) when creating partitions with derived tokens", cfg.PartitionID, cfg.MaxDerivedTokenPartitions)
 	}
 
@@ -320,7 +320,7 @@ func (l *PartitionInstanceLifecycler) createPartitionAndRegisterOwner(ctx contex
 		if !exists {
 			// The partition doesn't exist, so we create a new one. A new partition should always be created
 			// in PENDING state.
-			if l.cfg.CreatePartitionsWithDerivedTokens {
+			if l.cfg.UseDerivedTokens {
 				ring.AddPartitionWithDerivedTokens(l.cfg.PartitionID, PartitionPending, now)
 			} else {
 				ring.AddPartition(l.cfg.PartitionID, PartitionPending, now)
@@ -441,7 +441,7 @@ func (l *PartitionInstanceLifecycler) logPartitionTokenSchemeUpdate(update token
 
 // tokenScheme returns the configured token scheme.
 func (l *PartitionInstanceLifecycler) tokenScheme() PartitionTokenScheme {
-	if l.cfg.CreatePartitionsWithDerivedTokens {
+	if l.cfg.UseDerivedTokens {
 		return PartitionTokensSmt512
 	}
 	return PartitionTokensStored

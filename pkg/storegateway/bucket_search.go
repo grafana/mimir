@@ -91,7 +91,7 @@ func (s *BucketStore) SearchLabelNames(req *storepb.SearchLabelNamesRequest, srv
 				return errors.Wrapf(err, "block %s", blockID)
 			}
 
-			set, err := applyPerBlockSearchHints(result, params, order, limit)
+			set, err := applyPerBlockSearchHints(gctx, result, params, order, limit)
 			if err != nil {
 				return errors.Wrapf(err, "block %s", blockID)
 			}
@@ -180,7 +180,7 @@ func (s *BucketStore) SearchLabelValues(req *storepb.SearchLabelValuesRequest, s
 				return errors.Wrapf(err, "block %s", blockID)
 			}
 
-			set, err := applyPerBlockSearchHints(result, params, order, limit)
+			set, err := applyPerBlockSearchHints(gctx, result, params, order, limit)
 			if err != nil {
 				return errors.Wrapf(err, "block %s", blockID)
 			}
@@ -246,7 +246,7 @@ func searchLabelValuesRequestBlockMatchers(req *storepb.SearchLabelValuesRequest
 // Filters wrap Prometheus matchers that lazily cache term runes on first
 // Unicode candidate and are not safe for concurrent use, so every block-fan-out
 // goroutine constructs its own filter rather than sharing one.
-func applyPerBlockSearchHints(values []string, params *streaminglabelvalues.Params, order storage.Ordering, limit int) (storage.SearchResultSet, error) {
+func applyPerBlockSearchHints(ctx context.Context, values []string, params *streaminglabelvalues.Params, order storage.Ordering, limit int) (storage.SearchResultSet, error) {
 	if len(values) == 0 {
 		return nil, nil
 	}
@@ -254,11 +254,14 @@ func applyPerBlockSearchHints(values []string, params *streaminglabelvalues.Para
 	if err != nil {
 		return nil, err
 	}
-	results := storage.ApplySearchHints(values, &storage.SearchHints{
+	results, err := storage.ApplySearchHints(ctx, values, &storage.SearchHints{
 		Filter:  filter,
 		OrderBy: order,
 		Limit:   limit,
 	})
+	if err != nil {
+		return nil, err
+	}
 	if len(results) == 0 {
 		return nil, nil
 	}

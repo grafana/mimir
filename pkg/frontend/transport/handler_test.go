@@ -45,6 +45,7 @@ import (
 	apierror "github.com/grafana/mimir/pkg/api/error"
 	"github.com/grafana/mimir/pkg/frontend/querymiddleware/querydetails"
 	"github.com/grafana/mimir/pkg/querier/api"
+	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/util/activitytracker"
 	"github.com/grafana/mimir/pkg/util/promqlext"
 	"github.com/grafana/mimir/pkg/util/rootqueryid"
@@ -748,6 +749,56 @@ func TestHandler_Stop(t *testing.T) {
 	})
 }
 
+func TestHandler_LogsRemoteResponseStats(t *testing.T) {
+	var rootQueryID string
+	roundTripper := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		rootQueryID = rootqueryid.IDFromContext(req.Context())
+		queryStats := stats.FromContext(req.Context())
+		for _, remoteStats := range []stats.Stats{
+			{
+				RemoteResponseSeriesCount:  1,
+				RemoteResponseSamplesCount: 2,
+				RemoteResponseSeriesBytes:  3,
+				RemoteResponseSamplesBytes: 4,
+			},
+			{
+				RemoteResponseSeriesCount:  10,
+				RemoteResponseSamplesCount: 20,
+				RemoteResponseSeriesBytes:  30,
+				RemoteResponseSamplesBytes: 40,
+			},
+		} {
+			queryStats.Merge(&stats.SafeStats{Stats: remoteStats})
+		}
+		details := querydetails.QueryDetailsFromContext(req.Context())
+		details.ResponseSeriesCount = 1
+		details.ResponseSamplesCount = 5
+
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	logger := &testLogger{}
+	handler := NewHandler(HandlerConfig{QueryStatsEnabled: true}, roundTripper, logger, prometheus.NewPedanticRegistry())
+	req := httptest.NewRequest(http.MethodGet, "/prometheus/api/v1/query", nil)
+	req = req.WithContext(user.InjectOrgID(t.Context(), "test"))
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	require.Len(t, logger.logMessages, 1)
+	msg := logger.logMessages[0]
+	require.Equal(t, "query stats", msg["msg"])
+	require.NotEmpty(t, rootQueryID)
+	require.Equal(t, rootQueryID, msg["root_query_id"])
+	for field, expected := range map[string]string{
+		"remoteResponseSeriesCount":  "11",
+		"remoteResponseSamplesCount": "22",
+		"remoteResponseSeriesBytes":  "33",
+		"remoteResponseSamplesBytes": "44",
+		"response_series_count":      "1",
+		"response_samples_count":     "5",
+	} {
+		require.Equal(t, expected, fmt.Sprint(msg[field]), field)
+	}
+}
+
 func TestHandler_LogsFormattedQueryDetails(t *testing.T) {
 	t1 := time.UnixMilli(1698421429219)
 	t2 := t1.Add(time.Hour)
@@ -1098,7 +1149,7 @@ func TestQueryStatsLogFieldsDocumentedInRunbook(t *testing.T) {
 	ctx = api.ContextWithReadConsistencyMaxDelay(ctx, time.Minute)
 
 	logger := &testLogger{}
-	handler := NewHandler(HandlerConfig{QueryStatsEnabled: true, MaxBodySize: 1024}, roundTripper, logger, prometheus.NewRegistry())
+	handler := NewHandler(HandlerConfig{QueryStatsEnabled: true, QueryStatsMemoryTrackingEnabled: true, MaxBodySize: 1024}, roundTripper, logger, prometheus.NewRegistry())
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/query?query=up&start=1&end=2&step=1", nil)
 	req = req.WithContext(ctx)
@@ -1157,6 +1208,7 @@ func TestHandler_QueryStatsLogFieldsPerEndpoint(t *testing.T) {
 		splitQueries, "spun_off_subqueries", "split_range_vectors", estimatedSeriesCount, encodeTimeSeconds,
 		remoteExecutionRequestCount, "samples_processed", "results_cache_hit_count", "results_cache_miss_count",
 		"results_cache_set_count", "response_series_count", "response_samples_count",
+		"remoteResponseSeriesCount", "remoteResponseSamplesCount", "remoteResponseSeriesBytes", "remoteResponseSamplesBytes",
 	}
 	allOptionalFields := slices.Concat(fetchedSeries, fetchedIndex, fetchedChunks, samplesRead, sharded, resultsCacheBytes, metricsQueryOnly)
 

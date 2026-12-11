@@ -145,8 +145,8 @@ func TestBlocksStoreQuerier_Compartments_LabelNames(t *testing.T) {
 		block1 := ulid.MustNew(2, nil)
 
 		finders := []*blocksFinderMock{{}, {}}
-		finders[0].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks{{ID: block0}}, &bucketindex.Metadata{}, nil)
-		finders[1].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks{{ID: block1}}, &bucketindex.Metadata{}, nil)
+		finders[0].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks{{ID: block0}}, &bucketindex.Metadata{}, ulidSet(nil), nil)
+		finders[1].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks{{ID: block1}}, &bucketindex.Metadata{}, ulidSet(nil), nil)
 
 		// "shared_label" is returned by both compartments, so the merge must deduplicate it. Names are sorted
 		// within each response, as the store-gateways return them.
@@ -321,8 +321,8 @@ func TestBlocksStoreQuerier_Compartments_LabelValues(t *testing.T) {
 		block1 := ulid.MustNew(2, nil)
 
 		finders := []*blocksFinderMock{{}, {}}
-		finders[0].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks{{ID: block0}}, &bucketindex.Metadata{}, nil)
-		finders[1].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks{{ID: block1}}, &bucketindex.Metadata{}, nil)
+		finders[0].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks{{ID: block0}}, &bucketindex.Metadata{}, ulidSet(nil), nil)
+		finders[1].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks{{ID: block1}}, &bucketindex.Metadata{}, ulidSet(nil), nil)
 
 		// "shared_value" is returned by both compartments, so the merge must deduplicate it. Values are sorted
 		// within each response, as the store-gateways return them.
@@ -532,8 +532,8 @@ func TestBlocksStoreQuerier_Compartments_Select(t *testing.T) {
 		// shared context was cancelled.
 		newFinders := func(failing int) []*blocksFinderMock {
 			finders := []*blocksFinderMock{{}, {}}
-			finders[failing].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks(nil), (*bucketindex.Metadata)(nil), errors.New("finder failed"))
-			finders[1-failing].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks(nil), &bucketindex.Metadata{}, nil).Maybe()
+			finders[failing].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks(nil), (*bucketindex.Metadata)(nil), ulidSet(nil), errors.New("finder failed"))
+			finders[1-failing].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks(nil), &bucketindex.Metadata{}, ulidSet(nil), nil).Maybe()
 			return finders
 		}
 		stores := func() []BlocksStoreSet { return []BlocksStoreSet{&blocksStoreSetMock{}, &blocksStoreSetMock{}} }
@@ -922,8 +922,8 @@ type stubBlocksFinder struct {
 	meta   *bucketindex.Metadata
 }
 
-func (f *stubBlocksFinder) GetBlocks(context.Context, string, int64, int64) (bucketindex.Blocks, *bucketindex.Metadata, error) {
-	return f.blocks, f.meta, nil
+func (f *stubBlocksFinder) GetBlocks(context.Context, string, int64, int64) (bucketindex.Blocks, *bucketindex.Metadata, ulidSet, error) {
+	return f.blocks, f.meta, nil, nil
 }
 
 // contextErrBlocksFinder is a BlocksFinder that returns ctx.Err() and no blocks.
@@ -932,8 +932,8 @@ type contextErrBlocksFinder struct {
 	services.Service
 }
 
-func (contextErrBlocksFinder) GetBlocks(ctx context.Context, _ string, _, _ int64) (bucketindex.Blocks, *bucketindex.Metadata, error) {
-	return nil, nil, ctx.Err()
+func (contextErrBlocksFinder) GetBlocks(ctx context.Context, _ string, _, _ int64) (bucketindex.Blocks, *bucketindex.Metadata, ulidSet, error) {
+	return nil, nil, nil, ctx.Err()
 }
 
 // errBlocksFinder is a BlocksFinder that fails with err.
@@ -942,8 +942,8 @@ type errBlocksFinder struct {
 	err error
 }
 
-func (f errBlocksFinder) GetBlocks(context.Context, string, int64, int64) (bucketindex.Blocks, *bucketindex.Metadata, error) {
-	return nil, nil, f.err
+func (f errBlocksFinder) GetBlocks(context.Context, string, int64, int64) (bucketindex.Blocks, *bucketindex.Metadata, ulidSet, error) {
+	return nil, nil, nil, f.err
 }
 
 // causeRecordingBlocksFinder is a BlocksFinder that waits until ctx is done.
@@ -954,14 +954,14 @@ type causeRecordingBlocksFinder struct {
 	cause error
 }
 
-func (f *causeRecordingBlocksFinder) GetBlocks(ctx context.Context, _ string, _, _ int64) (bucketindex.Blocks, *bucketindex.Metadata, error) {
+func (f *causeRecordingBlocksFinder) GetBlocks(ctx context.Context, _ string, _, _ int64) (bucketindex.Blocks, *bucketindex.Metadata, ulidSet, error) {
 	select {
 	case <-ctx.Done():
 	case <-time.After(10 * time.Second):
-		return nil, nil, errors.New("the shared context was not cancelled")
+		return nil, nil, nil, errors.New("the shared context was not cancelled")
 	}
 	f.cause = context.Cause(ctx)
-	return nil, nil, ctx.Err()
+	return nil, nil, nil, ctx.Err()
 }
 
 // grpcCanceledBlocksFinder is a BlocksFinder that fails with a gRPC Canceled status once ctx is done.
@@ -969,13 +969,13 @@ type grpcCanceledBlocksFinder struct {
 	services.Service
 }
 
-func (grpcCanceledBlocksFinder) GetBlocks(ctx context.Context, _ string, _, _ int64) (bucketindex.Blocks, *bucketindex.Metadata, error) {
+func (grpcCanceledBlocksFinder) GetBlocks(ctx context.Context, _ string, _, _ int64) (bucketindex.Blocks, *bucketindex.Metadata, ulidSet, error) {
 	<-ctx.Done()
-	return nil, nil, status.Error(codes.Canceled, "context canceled")
+	return nil, nil, nil, status.Error(codes.Canceled, "context canceled")
 }
 
 func mockNoBlocks(finder *blocksFinderMock, minT, maxT int64) {
-	finder.On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks(nil), &bucketindex.Metadata{}, nil)
+	finder.On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks(nil), &bucketindex.Metadata{}, ulidSet(nil), nil)
 }
 
 func assertCompartmentsHit(t *testing.T, reg *prometheus.Registry, expected int) {

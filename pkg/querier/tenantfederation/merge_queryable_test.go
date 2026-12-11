@@ -7,8 +7,12 @@ package tenantfederation
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -35,10 +39,12 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.uber.org/atomic"
 
+	"github.com/grafana/mimir/pkg/querier"
 	querierapi "github.com/grafana/mimir/pkg/querier/api"
 	"github.com/grafana/mimir/pkg/storage/series"
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 var (
@@ -1069,6 +1075,8 @@ type searchableTenantQueryable struct {
 	// metadataByTenant, when set, makes the per-tenant querier satisfy the
 	// metric-metadata fetcher so mergeQuerier.FetchMetricMetadata can be tested.
 	metadataByTenant map[string]map[string]metadata.Metadata
+	// metadataErrByTenant makes the metadata fetch of a tenant fail.
+	metadataErrByTenant map[string]error
 
 	// mu guards valueNamesObservedByTenant against concurrent updates
 	// from the federation fan-out goroutines.
@@ -1154,6 +1162,9 @@ func (q *searchableTenantQuerier) SearchLabelValues(ctx context.Context, name st
 
 func (q *searchableTenantQuerier) FetchMetricMetadata(ctx context.Context, names []string, _ [][]*labels.Matcher) (map[string]metadata.Metadata, error) {
 	tenantID, _ := tenant.TenantID(ctx)
+	if err := q.src.metadataErrByTenant[tenantID]; err != nil {
+		return nil, err
+	}
 	tenantMD := q.src.metadataByTenant[tenantID]
 	out := make(map[string]metadata.Metadata, len(names))
 	for _, n := range names {
@@ -1372,6 +1383,29 @@ func TestMergeQueryable_FetchMetricMetadata(t *testing.T) {
 			"shared":  {Type: model.MetricTypeCounter, Help: "from t1"},
 			"only_t2": {Type: model.MetricTypeGauge, Help: "t2 only"},
 		}, got)
+	})
+
+	t.Run("returns the metadata of the other tenants and the error of a failed tenant", func(t *testing.T) {
+		errT1 := errors.New("ingesters unavailable")
+		src := &searchableTenantQueryable{
+			metadataByTenant: map[string]map[string]metadata.Metadata{
+				"t1": {"shared": {Type: model.MetricTypeCounter, Help: "from t1"}},
+				"t2": {"shared": {Type: model.MetricTypeGauge, Help: "from t2"}},
+			},
+			metadataErrByTenant: map[string]error{"t1": errT1},
+		}
+		q := NewQueryable(src, false, defaultConcurrency, prometheus.NewRegistry(), log.NewNopLogger())
+
+		querier, err := q.Querier(0, 1000)
+		require.NoError(t, err)
+		defer querier.Close()
+		f := querier.(querierapi.MetricMetadataFetcher)
+
+		ctx := user.InjectOrgID(t.Context(), "t1|t2")
+		got, err := f.FetchMetricMetadata(ctx, []string{"shared"}, nil)
+		require.ErrorIs(t, err, errT1)
+		require.EqualError(t, err, "tenant t1: ingesters unavailable")
+		assert.Equal(t, map[string]metadata.Metadata{"shared": {Type: model.MetricTypeGauge, Help: "from t2"}}, got)
 	})
 
 	t.Run("forwards straight to the upstream when the request targets a single tenant", func(t *testing.T) {
@@ -1742,6 +1776,284 @@ func TestMergeQueryable_SearchLabelValues_SyntheticIDLabel_RespectsCursor(t *tes
 			rs := s.SearchLabelValues(ctx, defaultTenantLabel, params, &storage.SearchHints{OrderBy: tc.order, Limit: tc.limit})
 			defer rs.Close()
 			assert.Equal(t, tc.want, drainSearchResultSet(t, rs))
+		})
+	}
+}
+
+// TestMergeQueryable_SearchLabelValuesHandler_SyntheticIDLabel_ScoreCursor
+// checks the score cursor where the querier scores the tenant IDs. A walk
+// with limit=2 must give the same results as one page without a limit.
+func TestMergeQueryable_SearchLabelValuesHandler_SyntheticIDLabel_ScoreCursor(t *testing.T) {
+	q := NewQueryable(&searchableTenantQueryable{}, false, defaultConcurrency, prometheus.NewRegistry(), log.NewNopLogger())
+	h := querier.SearchLabelValuesHandler(q, querier.Config{ExperimentalSearchAPIEnabled: true}, validation.MockDefaultOverrides())
+	const path = "/api/v1/search/label_values"
+	const orgID = "a_b|aab|ab|abab|ba|bab|xab|zz"
+
+	query := path + "?label=" + defaultTenantLabel + "&search=ab&algorithm=subsequence&sort_by=score&include_score=true"
+	want, pages := walkSearchCursor(t, h, orgID, path, query)
+	require.Equal(t, 1, pages)
+	// ba and zz don't match.
+	require.Len(t, want, 6)
+	// The page boundaries must fall both between two scores and between two
+	// values of one score.
+	scores := map[float64]int{}
+	for _, r := range want {
+		scores[r["score"].(float64)]++
+	}
+	require.Greater(t, len(scores), 2, "the tenant IDs must have more than two scores")
+	require.Less(t, len(scores), len(want), "some tenant IDs must have the same score")
+
+	got, pages := walkSearchCursor(t, h, orgID, path, query+"&limit=2")
+
+	assert.Equal(t, want, got)
+	assert.Equal(t, 3, pages)
+}
+
+// walkSearchCursor sends target to h for orgID, then follows next_cursor
+// until the trailer has none. It returns the results of every page and the
+// number of pages.
+func walkSearchCursor(t *testing.T, h http.Handler, orgID, path, target string) ([]map[string]any, int) {
+	t.Helper()
+	var records []map[string]any
+	for pages := 1; pages <= 10; pages++ {
+		r := httptest.NewRequest(http.MethodGet, target, nil)
+		r = r.WithContext(user.InjectOrgID(r.Context(), orgID))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+		lines := strings.Split(strings.TrimSpace(w.Body.String()), "\n")
+		for _, line := range lines[:len(lines)-1] {
+			var obj map[string]any
+			require.NoError(t, json.Unmarshal([]byte(line), &obj))
+			for _, res := range obj["results"].([]any) {
+				records = append(records, res.(map[string]any))
+			}
+		}
+		var trailer map[string]any
+		require.NoError(t, json.Unmarshal([]byte(lines[len(lines)-1]), &trailer))
+		require.Equal(t, "success", trailer["status"])
+		next, ok := trailer["next_cursor"].(string)
+		if !ok {
+			return records, pages
+		}
+		target = path + "?cursor=" + url.QueryEscape(next)
+	}
+	require.FailNow(t, "the cursor walk did not end")
+	return nil, 0
+}
+
+// tenantSearchQuerier searches the values of each tenant.
+type tenantSearchQuerier struct {
+	searchableTenantQuerier
+	valuesByTenant map[string][]string
+
+	mu sync.Mutex
+	// hintsLimits records the hints limit that each tenant search got.
+	hintsLimits map[string]int
+}
+
+func (q *tenantSearchQuerier) Querier(_, _ int64) (storage.Querier, error) {
+	return q, nil
+}
+
+func (q *tenantSearchQuerier) SearchLabelNames(ctx context.Context, params *streaminglabelvalues.Params, hints *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
+	return q.search(ctx, params, hints)
+}
+
+func (q *tenantSearchQuerier) SearchLabelValues(ctx context.Context, _ string, params *streaminglabelvalues.Params, hints *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
+	return q.search(ctx, params, hints)
+}
+
+func (q *tenantSearchQuerier) search(ctx context.Context, params *streaminglabelvalues.Params, hints *storage.SearchHints) storage.SearchResultSet {
+	tenantID, err := tenant.TenantID(ctx)
+	if err != nil {
+		return storage.ErrSearchResultSet(err)
+	}
+	q.mu.Lock()
+	if q.hintsLimits != nil {
+		q.hintsLimits[tenantID] = hints.Limit
+	}
+	q.mu.Unlock()
+	values, filter, err := streaminglabelvalues.BuildSortedSearch(q.valuesByTenant[tenantID], params, hints.OrderBy)
+	if err != nil {
+		return storage.ErrSearchResultSet(err)
+	}
+	withFilter := *hints
+	withFilter.Filter = filter
+	results, err := storage.ApplySearchHints(ctx, values, &withFilter)
+	if err != nil {
+		return storage.ErrSearchResultSet(err)
+	}
+	return storage.NewSearchResultSetFromSlice(results, nil)
+}
+
+// TestMergeQueryable_SearchHandlers_SmallestMaxSearchLimit checks that the
+// smallest non-zero -querier.max-search-limit of the tenants applies to the
+// whole request.
+func TestMergeQueryable_SearchHandlers_SmallestMaxSearchLimit(t *testing.T) {
+	limits := validation.MockOverrides(func(_ *validation.Limits, tenantLimits map[string]*validation.Limits) {
+		for tenantID, v := range map[string]int{"t1": 2, "t2": 5, "t3": 0} {
+			l := validation.MockDefaultLimits()
+			l.MaxSearchLimit = v
+			tenantLimits[tenantID] = l
+		}
+	})
+	values := []string{"xa", "xb", "xc", "xd", "xe", "xf"}
+	upstream := &tenantSearchQuerier{valuesByTenant: map[string][]string{"t1": values, "t2": values, "t3": values}}
+	q := NewQueryable(upstream, false, defaultConcurrency, prometheus.NewRegistry(), log.NewNopLogger())
+	h := querier.SearchLabelNamesHandler(q, querier.Config{ExperimentalSearchAPIEnabled: true}, limits)
+
+	search := func(t *testing.T, limitParam string) *httptest.ResponseRecorder {
+		upstream.mu.Lock()
+		upstream.hintsLimits = map[string]int{}
+		upstream.mu.Unlock()
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/search/label_names?search=x&algorithm=substring"+limitParam, nil)
+		r = r.WithContext(user.InjectOrgID(t.Context(), "t1|t2|t3"))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	t.Run("no limit gets the smallest maximum", func(t *testing.T) {
+		w := search(t, "")
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		upstream.mu.Lock()
+		defer upstream.mu.Unlock()
+		assert.Equal(t, map[string]int{"t1": 3, "t2": 3, "t3": 3}, upstream.hintsLimits)
+	})
+
+	t.Run("limit above the smallest maximum fails", func(t *testing.T) {
+		w := search(t, "&limit=3")
+		require.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "limit 3 exceeds the configured maximum of 2 (err-mimir-max-search-limit). To adjust the related per-tenant limit, configure -querier.max-search-limit, or contact your service administrator.")
+		upstream.mu.Lock()
+		defer upstream.mu.Unlock()
+		assert.Empty(t, upstream.hintsLimits, "a request above the maximum must not search")
+	})
+}
+
+func TestMergeQueryable_SearchHandlers_CursorWithUnequalTenantLimits(t *testing.T) {
+	// The request has no limit parameter, so the smallest maximum, 2, is the
+	// page size. Each next_cursor must keep that limit.
+	limits := validation.MockOverrides(func(_ *validation.Limits, tenantLimits map[string]*validation.Limits) {
+		for tenantID, v := range map[string]int{"t1": 2, "t2": 3} {
+			l := validation.MockDefaultLimits()
+			l.MaxSearchLimit = v
+			tenantLimits[tenantID] = l
+		}
+	})
+	upstream := &tenantSearchQuerier{
+		valuesByTenant: map[string][]string{"t1": {"xa", "xb", "xy"}, "t2": {"xc", "xd", "xe", "xz"}},
+	}
+	q := NewQueryable(upstream, false, defaultConcurrency, prometheus.NewRegistry(), log.NewNopLogger())
+	cfg := querier.Config{ExperimentalSearchAPIEnabled: true}
+
+	endpoints := []struct {
+		path    string
+		query   string
+		key     string
+		handler http.Handler
+	}{
+		{path: "/api/v1/search/label_names", query: "search=x", key: "name", handler: querier.SearchLabelNamesHandler(q, cfg, limits)},
+		{path: "/api/v1/search/label_values", query: "label=job&search=x", key: "value", handler: querier.SearchLabelValuesHandler(q, cfg, limits)},
+		{path: "/api/v1/search/metric_names", query: "search=x", key: "name", handler: querier.SearchMetricNamesHandler(q, cfg, limits, log.NewNopLogger())},
+	}
+	for _, ep := range endpoints {
+		// Every substring match scores 1, so score order is value order.
+		for _, order := range []string{"asc", "dsc", "score"} {
+			t.Run(strings.TrimPrefix(ep.path, "/api/v1/search/")+"/"+order, func(t *testing.T) {
+				want := []string{"xa", "xb", "xc", "xd", "xe", "xy", "xz"}
+				if order == "dsc" {
+					slices.Reverse(want)
+				}
+				sortParams := "&sort_by=alpha&sort_dir=" + order
+				if order == "score" {
+					sortParams = "&sort_by=score"
+				}
+				var got []string
+				target := ep.path + "?" + ep.query + "&algorithm=substring" + sortParams
+				for pages := 1; ; pages++ {
+					require.LessOrEqual(t, pages, len(want), "the cursor walk did not end")
+					r := httptest.NewRequest(http.MethodGet, target, nil)
+					r = r.WithContext(user.InjectOrgID(r.Context(), "t1|t2"))
+					w := httptest.NewRecorder()
+					ep.handler.ServeHTTP(w, r)
+					require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+					lines := strings.Split(strings.TrimSpace(w.Body.String()), "\n")
+					returned := 0
+					var trailer map[string]any
+					for i, line := range lines {
+						var obj map[string]any
+						require.NoError(t, json.Unmarshal([]byte(line), &obj))
+						if i == len(lines)-1 {
+							trailer = obj
+							break
+						}
+						for _, res := range obj["results"].([]any) {
+							got = append(got, res.(map[string]any)[ep.key].(string))
+							returned++
+						}
+					}
+					assert.LessOrEqual(t, returned, 2, "a page must not pass the smallest maximum")
+					next, ok := trailer["next_cursor"].(string)
+					if !ok {
+						break
+					}
+					target = ep.path + "?cursor=" + url.QueryEscape(next)
+				}
+				assert.Equal(t, want, got)
+			})
+		}
+	}
+}
+
+// TestMergeQueryable_SearchHandlers_ScoreCursorAcrossTenants checks the score
+// cursor where the querier merges the scored results of the tenants. A walk
+// with limit=2 must give the same results as one page without a limit.
+func TestMergeQueryable_SearchHandlers_ScoreCursorAcrossTenants(t *testing.T) {
+	limits := validation.MockDefaultOverrides()
+	// Both tenants have ab, so the merge must also remove a duplicate.
+	upstream := &tenantSearchQuerier{
+		valuesByTenant: map[string][]string{"t1": {"a_b", "ab", "bab", "zz"}, "t2": {"aab", "ab", "abab", "xab"}},
+	}
+	q := NewQueryable(upstream, false, defaultConcurrency, prometheus.NewRegistry(), log.NewNopLogger())
+	cfg := querier.Config{ExperimentalSearchAPIEnabled: true}
+
+	endpoints := []struct {
+		path    string
+		query   string
+		key     string
+		handler http.Handler
+	}{
+		{path: "/api/v1/search/label_names", query: "search=ab", key: "name", handler: querier.SearchLabelNamesHandler(q, cfg, limits)},
+		{path: "/api/v1/search/label_values", query: "label=job&search=ab", key: "value", handler: querier.SearchLabelValuesHandler(q, cfg, limits)},
+		{path: "/api/v1/search/metric_names", query: "search=ab", key: "name", handler: querier.SearchMetricNamesHandler(q, cfg, limits, log.NewNopLogger())},
+	}
+	for _, ep := range endpoints {
+		t.Run(strings.TrimPrefix(ep.path, "/api/v1/search/"), func(t *testing.T) {
+			query := ep.path + "?" + ep.query + "&algorithm=subsequence&sort_by=score&include_score=true"
+			want, pages := walkSearchCursor(t, ep.handler, "t1|t2", ep.path, query)
+			require.Equal(t, 1, pages)
+			// zz doesn't match, and the merge returns ab once.
+			require.Len(t, want, 6)
+			// The page boundaries must fall both between two scores and
+			// between two values of one score.
+			scores := map[float64]int{}
+			values := map[string]int{}
+			for _, r := range want {
+				scores[r["score"].(float64)]++
+				values[r[ep.key].(string)]++
+			}
+			require.Greater(t, len(scores), 2, "the values must have more than two scores")
+			require.Less(t, len(scores), len(want), "some values must have the same score")
+			require.Equal(t, 1, values["ab"], "the merge must return ab once")
+
+			got, pages := walkSearchCursor(t, ep.handler, "t1|t2", ep.path, query+"&limit=2")
+
+			assert.Equal(t, want, got)
+			assert.Equal(t, 3, pages)
 		})
 	}
 }

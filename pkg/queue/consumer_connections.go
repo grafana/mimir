@@ -17,12 +17,17 @@ type consumerConnections struct {
 	// How long to wait before removing a consumer which has got disconnected
 	// but hasn't notified about a graceful shutdown.
 	consumerForgetDelay time.Duration
+
+	// When true, the removal of a consumer-worker connection moves the consumer's connection with the highest
+	// worker ID to the worker ID of the removed connection. The worker IDs of each consumer then stay contiguous from 0.
+	compactWorkerIDs bool
 }
 
-func newConsumerConnections(forgetDelay time.Duration) *consumerConnections {
+func newConsumerConnections(forgetDelay time.Duration, compactWorkerIDs bool) *consumerConnections {
 	return &consumerConnections{
 		consumersByID:       map[string]*consumerState{},
 		consumerForgetDelay: forgetDelay,
+		compactWorkerIDs:    compactWorkerIDs,
 	}
 }
 
@@ -62,7 +67,8 @@ func (qc *consumerConnections) addConsumerWorkerConn(conn *ConsumerWorkerConn) (
 // connection is the last active worker connection for the consumer, it also deletes the consumer connection, or records
 // the disconnection time so the consumer can be forgotten if it does not establish any new consumer-worker connections
 // before consumerForgetDelay time has passed.
-func (qc *consumerConnections) removeConsumerWorkerConn(conn *ConsumerWorkerConn, now time.Time) (removedConsumer bool) {
+// freedWorkerID is the worker ID that the removal takes out of use.
+func (qc *consumerConnections) removeConsumerWorkerConn(conn *ConsumerWorkerConn, now time.Time) (removedConsumer bool, freedWorkerID int) {
 	consumer := qc.consumersByID[conn.ConsumerID]
 	if consumer == nil || !consumer.IsActive() {
 		panic("unexpected number of connections for consumer")
@@ -71,24 +77,24 @@ func (qc *consumerConnections) removeConsumerWorkerConn(conn *ConsumerWorkerConn
 	if !conn.IsRegistered() {
 		panic("received request to deregister a consumer-worker which was not already registered")
 	}
-	consumer.RemoveWorkerConn(conn)
+	freedWorkerID = consumer.RemoveWorkerConn(conn, qc.compactWorkerIDs)
 	if consumer.IsActive() {
 		// Consumer still has active connections; it will not be removed, so no reshard occurs.
-		return false
+		return false, freedWorkerID
 	}
 
 	// No more active connections. We can remove the consumer only if
 	// the consumer has sent a shutdown signal or if no forget delay is enabled.
 	if consumer.shuttingDown || qc.consumerForgetDelay == 0 {
 		delete(qc.consumersByID, conn.ConsumerID)
-		return true
+		return true, freedWorkerID
 	}
 
 	// No graceful shutdown has been notified yet, so we should track the current time
 	// so that we'll remove the consumer as soon as we receive the graceful shutdown
 	// notification (if any) or once the threshold expires.
 	consumer.disconnectedAt = now
-	return false
+	return false, freedWorkerID
 }
 
 // shutdownConsumer handles a graceful shutdown notification from a consumer. It updates the consumer state to shuttingDown
@@ -139,6 +145,9 @@ func (qc *consumerConnections) removeForgettableConsumers(now time.Time) []strin
 //
 // WorkerID is unique only per consumer; consumer-1 and consumer-2 will both have a WorkerID=0.
 // WorkerID is derived internally in order to distribute worker connections across queue dimensions.
+// With preferred queue dimensions, the queue's dispatcher loop can change the WorkerID of a registered connection.
+// When it removes another connection of the same consumer, it can move this connection to the worker ID of the removed connection.
+// So with preferred queue dimensions, code outside the dispatcher loop must not read WorkerID while the connection is registered.
 // Unregistered consumer-worker connections are assigned a sentinel unregisteredWorkerID.
 //
 // ConsumerWorkerConn is also used when passing consumerWorkerOperation messages to update consumer connection statuses.
@@ -198,13 +207,25 @@ func (qc *consumerState) AddWorkerConn(conn *ConsumerWorkerConn) {
 	qc.activeWorkerConns++
 }
 
-func (qc *consumerState) RemoveWorkerConn(conn *ConsumerWorkerConn) {
+// RemoveWorkerConn returns the worker ID that the removal takes out of use. That is the worker ID of conn,
+// unless compactWorkerIDs moves the connection with the highest worker ID to the worker ID of conn.
+// Then the highest worker ID goes out of use.
+func (qc *consumerState) RemoveWorkerConn(conn *ConsumerWorkerConn, compactWorkerIDs bool) (freedWorkerID int) {
+	freedWorkerID = conn.WorkerID
 	// Remove the worker ID from the consumer's list of worker connections
 	for i, workerConn := range qc.workerConns {
 		if workerConn != nil && workerConn.WorkerID == conn.WorkerID {
-			if i == len(qc.workerConns)-1 {
-				// shrink list only if at end
+			last := len(qc.workerConns) - 1
+			if i == last {
+				// shrink list if at end
 				qc.workerConns = qc.workerConns[:i]
+			} else if compactWorkerIDs {
+				// With compactWorkerIDs the list has no placeholders, so the last element is a connection.
+				moved := qc.workerConns[last]
+				moved.WorkerID = i
+				qc.workerConns[i] = moved
+				qc.workerConns = qc.workerConns[:last]
+				freedWorkerID = last
 			} else {
 				// otherwise insert placeholder to avoid too many list append operations
 				qc.workerConns[i] = nil
@@ -214,4 +235,5 @@ func (qc *consumerState) RemoveWorkerConn(conn *ConsumerWorkerConn) {
 			break
 		}
 	}
+	return freedWorkerID
 }

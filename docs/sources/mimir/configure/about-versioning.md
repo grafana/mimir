@@ -101,6 +101,7 @@ The following features are currently experimental:
   - Configure metric and label name validation scheme
     - `-validation.name-validation-scheme`
   - Health check grace period for connections to other replicas (`-ruler.client.health-check-grace-period`)
+  - Encode the namespaces of the list rule groups API response at the same time (`-ruler.list-rules-encode-concurrency`)
 - Distributor
   - Influx ingestion
     - `/api/v1/push/influx/write` endpoint
@@ -229,6 +230,10 @@ The following features are currently experimental:
   - Index lookup planning comparison to validate planning correctness
     - `-blocks-storage.tsdb.index-lookup-planning.enabled`
     - `-blocks-storage.tsdb.index-lookup-planning.comparison-portion`
+  - Head statistics refresh on head series count change
+    - `-blocks-storage.tsdb.index-lookup-planning.statistics-change-check-frequency`
+    - `-blocks-storage.tsdb.index-lookup-planning.statistics-change-ratio`
+    - `-blocks-storage.tsdb.index-lookup-planning.statistics-change-min-series`
   - Per-tenant max number of active series additional custom trackers is configurable via `-validation.max-active-series-additional-custom-trackers`.
   - File based Kafka consumer group offset tracking enforcement
     - `-ingest-storage.kafka.consumer-group-offset-commit-file-enforced`
@@ -240,12 +245,20 @@ The following features are currently experimental:
     - all flags beginning with `-ingest-storage.kafka.warpstream-`
   - Kafka write request timeout overhead
     - `-ingest-storage.kafka.write-timeout-overhead`
+  - Highest Kafka ApiVersions request version
+    - `-ingest-storage.kafka.api-versions-max-version`
+  - Largest decompressed size of a fetched Kafka record batch
+    - `-ingest-storage.kafka.max-decompress-batch-bytes`
 - Querier
   - [Query cost estimation HTTP endpoints](../../references/http-api/#query-cost) `/api/v1/query_cost` and `/api/v1/query_range_cost`
     - `-querier.experimental-query-cost-api-enabled`
     - `-querier.query-cost-estimated-scrape-interval`
   - Streaming label/value search HTTP endpoints `/api/v1/search/{metric_names,label_names,label_values}` returning NDJSON, mirroring the [Prometheus search API](https://github.com/prometheus/prometheus/pull/18573) (`-querier.experimental-search-api-enabled`).
-  - Default time range for series, label names, label values and search requests that do not specify both start and end (`-querier.metadata-default-time-range`)
+    - The `search` parameter, and the `substring` and `substring_left` values of the `algorithm` parameter.
+    - Cursor pagination: the `cursor` parameter and the `next_cursor` field of the response trailer.
+    - The `/api/v1/search/metadata` endpoint, which only Mimir provides.
+    - The largest `limit` of a search request (`-querier.max-search-limit`).
+  - Default time range for series, label names, label values and search requests, except `/api/v1/search/metadata`, that do not specify both start and end (`-querier.metadata-default-time-range`)
   - Max concurrency for tenant federated queries (`-tenant-federation.max-concurrent`)
   - [Mimir query engine](https://grafana.com/docs/mimir/<MIMIR_VERSION>/references/architecture/mimir-query-engine) (`-querier.query-engine` and `-querier.enable-query-engine-fallback`, and all flags beginning with `-querier.mimir-query-engine`)
   - Maximum estimated memory consumption per query limit (`-querier.max-estimated-memory-consumption-per-query`)
@@ -256,6 +269,8 @@ The following features are currently experimental:
   - Query-frontend health check grace period (`-querier.frontend-client.health-check-grace-period`)
   - Store-gateway health check grace period (`-querier.store-gateway-client.health-check-grace-period`)
   - Ingester health check grace period (`-distributor.ingester-health-check-grace-period`)
+  - Minimum of 5 querier-worker connections per query-scheduler for the separate strong read consistency queue (`-querier.strong-read-consistency-queue-enabled`)
+  - The `cortex_querier_blocks_queried_with_deletion_mark_total` metric
 - Query-frontend
   - Lower TTL for cache entries overlapping the out-of-order samples ingestion window (re-using `-ingester.out-of-order-time-window` from ingesters)
   - Length-delimited framed format for active series responses between queriers and query-frontends (`-query-frontend.active-series-framed-responses`)
@@ -286,14 +301,18 @@ The following features are currently experimental:
     - `cortex_mimir_query_engine_cardinality_estimation_cache_keys_per_query`
     - `cortex_mimir_query_engine_cardinality_estimation_cache_keys_per_query_bytes`
     - `cortex_mimir_query_engine_cardinality_estimation_cache_key_size_bytes`
+  - Process memory snapshots in query stats logs and histograms: `-query-frontend.query-stats-memory-tracking-enabled`
   - Peak in-flight request count and age metrics: `-query-frontend.max-inflight-metrics-enabled`
   - Queue reservation for the remote execution sub-requests of a query evaluation: `-query-frontend.queue-reservation-enabled`
+  - Separate query-scheduler queue for strong read consistency requests: `-query-frontend.strong-read-consistency-queue-enabled`
 - Query-scheduler
   - `-query-scheduler.querier-forget-delay`
   - `-query-scheduler.queue-max-wait-metric-enabled`
   - `-query-scheduler.max-queue-length-metric-enabled`
   - `-query-scheduler.queue-reservation-enabled`
   - `-query-scheduler.queue-reservation-timeout`
+  - `-query-scheduler.preferred-query-component-enabled`
+  - `-query-scheduler.strong-read-consistency-queue-enabled`
 - Store-gateway
   - Allow more than the default of 3 store-gateways to own recent blocks `-store-gateway.dynamic-replication`
   - Per-zone shard size, useful for computing automatic shard sizes based on the number of zone `-store-gateway.tenant-shard-size-per-zone`
