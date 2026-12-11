@@ -398,8 +398,46 @@ func TestSchedulerExecutor_JobStatusUpdates(t *testing.T) {
 				})
 				mock.UpdateBackfillJobFunc = updateBackfillJob
 			},
+			expectUpdateCount: 1,
+			expectLastUpdate:  compactorschedulerpb.UPDATE_TYPE_ABANDON,
+		},
+		"backfill_validate_job_without_block_abandons": {
+			setupMock: func(mock *mockCompactorSchedulerClient) {
+				mock.LeaseJobFunc = leaseBackfillJob(&compactorschedulerpb.JobSpec{
+					Tenant:  "test-tenant",
+					JobType: compactorschedulerpb.JOB_TYPE_BACKFILL_VALIDATE,
+				})
+				mock.UpdateBackfillJobFunc = updateBackfillJob
+			},
 			expectError:       true,
-			expectErrIs:       errBackfillJobNotImplemented,
+			expectErrIs:       errBackfillBlockJobMissing,
+			expectUpdateCount: 1,
+			expectLastUpdate:  compactorschedulerpb.UPDATE_TYPE_ABANDON,
+		},
+		"backfill_validate_job_with_invalid_backfill_id_abandons": {
+			setupMock: func(mock *mockCompactorSchedulerClient) {
+				mock.LeaseJobFunc = leaseBackfillJob(&compactorschedulerpb.JobSpec{
+					Tenant:        "test-tenant",
+					JobType:       compactorschedulerpb.JOB_TYPE_BACKFILL_VALIDATE,
+					BackfillBlock: &compactorschedulerpb.BackfillBlockJob{BackfillId: []byte{1}, BlockId: testBlockID1.Bytes()},
+				})
+				mock.UpdateBackfillJobFunc = updateBackfillJob
+			},
+			expectError:       true,
+			expectUpdateCount: 1,
+			expectLastUpdate:  compactorschedulerpb.UPDATE_TYPE_ABANDON,
+		},
+		"backfill_validate_job_with_invalid_block_id_abandons": {
+			setupMock: func(mock *mockCompactorSchedulerClient) {
+				mock.LeaseJobFunc = leaseBackfillJob(&compactorschedulerpb.JobSpec{
+					Tenant:        "test-tenant",
+					JobType:       compactorschedulerpb.JOB_TYPE_BACKFILL_VALIDATE,
+					BackfillBlock: &compactorschedulerpb.BackfillBlockJob{BackfillId: backfillID[:], BlockId: []byte{1}},
+				})
+				mock.UpdateBackfillJobFunc = updateBackfillJob
+			},
+			expectError:       true,
+			expectErrIs:       ulid.ErrDataSize,
 			expectUpdateCount: 1,
 			expectLastUpdate:  compactorschedulerpb.UPDATE_TYPE_ABANDON,
 		},
