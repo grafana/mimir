@@ -22634,6 +22634,17 @@
           "fieldFlag": "runtime-config.loader",
           "fieldType": "string",
           "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
+          "name": "ignore_unknown_fields",
+          "required": false,
+          "desc": "If enabled, fields in runtime configuration files that are unknown to this version are ignored instead of failing the load. They are logged as a warning and counted in the cortex_runtime_config_unknown_fields metric. This lets older instances load runtime configuration written for a newer version during a rollout or rollback. When enabled, runtime configuration files are decoded as with -runtime-config.loader=map, whatever the value of that flag.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "runtime-config.ignore-unknown-fields",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
         }
       ],
       "fieldValue": null,

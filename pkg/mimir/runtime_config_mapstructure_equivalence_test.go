@@ -11,6 +11,8 @@ import (
 	"testing"
 	"testing/quick"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
 
@@ -58,6 +60,17 @@ func TestRuntimeConfigLoader_YAMLAndMapLoadersAreEquivalent(t *testing.T) {
 		// Compare the marshaled forms so we don't depend on unexported fields.
 		yamlOut, mapOut := mustMarshalYAML(t, viaYAML), mustMarshalYAML(t, viaMap)
 		require.Equalf(t, string(yamlOut), string(mapOut), "YAML and map loaders produced different configs.\ninput:\n%s", file)
+
+		// Ignoring unknown fields must not change how known fields are decoded,
+		// and no known field may be reported as unknown.
+		unknownFields := prometheus.NewGauge(prometheus.GaugeOpts{Name: "unknown_fields"})
+		tolerant := &runtimeConfigLoader{ignoreUnknownFields: true, unknownFieldsGauge: unknownFields}
+
+		validation.SetDefaultLimitsForYAMLUnmarshalling(newDefaultLimitsForEquivalence(t))
+		viaTolerant, errTolerant := tolerant.load(bytes.NewReader(file))
+		require.NoErrorf(t, errTolerant, "the loader ignoring unknown fields rejected a valid config.\ninput:\n%s", file)
+		require.Equalf(t, string(yamlOut), string(mustMarshalYAML(t, viaTolerant)), "the loader ignoring unknown fields produced a different config.\ninput:\n%s", file)
+		require.Zerof(t, testutil.ToFloat64(unknownFields), "known fields were reported as unknown.\ninput:\n%s", file)
 
 		return true
 	}

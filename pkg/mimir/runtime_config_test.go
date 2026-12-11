@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"github.com/grafana/dskit/flagext"
 	"github.com/grafana/dskit/services"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -278,7 +280,7 @@ compartments_epochs:
 		flagext.DefaultValues(&cfg)
 		cfg.Compartments = compartments.Config{Enabled: numReadCompartments > 0, Read: compartments.ReadConfig{NumCompartments: numReadCompartments}, Write: compartments.WriteConfig{NumCompartments: 1}}
 		reg := prometheus.NewPedanticRegistry()
-		return newRuntimeConfigLoader(&cfg, reg), reg
+		return newRuntimeConfigLoader(&cfg, reg, log.NewNopLogger()), reg
 	}
 
 	loadedEpochs := func(t *testing.T, runtimeCfg interface{}) compartments.Epochs {
@@ -350,6 +352,49 @@ compartments_epochs:
 	t.Run("invalid comp epochs are rejected", func(t *testing.T) {
 		loader, _ := newLoader(4)
 		_, err := loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 0)))
+		require.ErrorIs(t, err, compartments.ErrEpochTooManyReadCompartments)
+	})
+
+	t.Run("comp epochs are decoded, validated and exported when unknown fields are ignored", func(t *testing.T) {
+		newTolerantLoader := func(numReadCompartments int) (*runtimeConfigLoader, *prometheus.Registry) {
+			cfg := Config{}
+			flagext.DefaultValues(&cfg)
+			cfg.Compartments = compartments.Config{Enabled: true, Read: compartments.ReadConfig{NumCompartments: numReadCompartments}, Write: compartments.WriteConfig{NumCompartments: 1}}
+			cfg.RuntimeConfig.IgnoreUnknownFields = true
+			reg := prometheus.NewPedanticRegistry()
+			return newRuntimeConfigLoader(&cfg, reg, log.NewNopLogger()), reg
+		}
+		input := fmt.Sprintf(epochsYAML, 25) + "field_from_a_newer_version: true\n"
+
+		strict, strictReg := newLoader(10)
+		_, err := strict.load(strings.NewReader(fmt.Sprintf(epochsYAML, 25)))
+		require.NoError(t, err)
+
+		tolerant, tolerantReg := newTolerantLoader(10)
+		runtimeCfg, err := tolerant.load(strings.NewReader(input))
+		require.NoError(t, err)
+		requireEqualEpochs(t, epochsWithMigratedPercent(25), loadedEpochs(t, runtimeCfg))
+		assert.Equal(t, hashes(t, strictReg), hashes(t, tolerantReg))
+
+		var configMap map[string]any
+		require.NoError(t, yaml.Unmarshal([]byte(input), &configMap))
+		tolerant, tolerantReg = newTolerantLoader(10)
+		runtimeCfg, err = tolerant.loadFromMap(configMap)
+		require.NoError(t, err)
+		requireEqualEpochs(t, epochsWithMigratedPercent(25), loadedEpochs(t, runtimeCfg))
+		assert.Equal(t, hashes(t, strictReg), hashes(t, tolerantReg))
+
+		// An empty document exports the same hash as with the strict loader.
+		strict, strictReg = newLoader(10)
+		_, err = strict.load(strings.NewReader(""))
+		require.NoError(t, err)
+		tolerant, tolerantReg = newTolerantLoader(10)
+		_, err = tolerant.load(strings.NewReader(""))
+		require.NoError(t, err)
+		assert.Equal(t, hashes(t, strictReg), hashes(t, tolerantReg))
+
+		tolerant, _ = newTolerantLoader(4)
+		_, err = tolerant.load(strings.NewReader(input))
 		require.ErrorIs(t, err, compartments.ErrEpochTooManyReadCompartments)
 	})
 
@@ -510,6 +555,138 @@ func TestRuntimeConfigHTTPClientClusterValidation(t *testing.T) {
 
 		require.False(t, headerPresent)
 	})
+}
+
+func TestRuntimeConfig_IgnoreUnknownFields(t *testing.T) {
+	const configWithUnknownFields = `
+future_top_level_block:
+  enabled: true
+ingester_limits:
+  max_ingestion_rate: 500
+  future_ingester_limit: 42
+distributor_limits:
+  max_ingestion_rate: 600
+  future_distributor_limit: 99
+overrides:
+  tenant-1: &shared
+    ingestion_rate: 1234
+    future_tenant_override:
+      nested: value
+  tenant-2: *shared
+`
+	const cleanConfig = `
+overrides:
+  tenant-1:
+    ingestion_rate: 4321
+`
+	const invalidKnownFieldConfig = `
+overrides:
+  tenant-1:
+    ingestion_rate: not-a-number
+    future_tenant_override: true
+`
+
+	newConfig := func(t *testing.T, loaderName string, ignoreUnknownFields bool, runtimeConfig string) Config {
+		cfgPath := filepath.Join(t.TempDir(), "runtime.yaml")
+		require.NoError(t, os.WriteFile(cfgPath, []byte(runtimeConfig), 0600))
+
+		cfg := Config{}
+		flagext.DefaultValues(&cfg)
+		cfg.RuntimeConfig.Loader = loaderName
+		cfg.RuntimeConfig.IgnoreUnknownFields = ignoreUnknownFields
+		require.NoError(t, cfg.RuntimeConfig.LoadPath.Set(cfgPath))
+		return cfg
+	}
+
+	// load decodes runtimeConfig the way the manager does for the given loader.
+	load := func(t *testing.T, loader *runtimeConfigLoader, loaderName, runtimeConfig string) error {
+		if loaderName == runtimeConfigLoaderYAML {
+			_, err := loader.load(strings.NewReader(runtimeConfig))
+			return err
+		}
+		var m map[string]any
+		require.NoError(t, yaml.Unmarshal([]byte(runtimeConfig), &m))
+		_, err := loader.loadFromMap(m)
+		return err
+	}
+
+	unknownFieldsMetric := func(value int) io.Reader {
+		return strings.NewReader(fmt.Sprintf(`
+			# HELP runtime_config_unknown_fields Number of distinct unknown fields ignored while loading the current runtime configuration.
+			# TYPE runtime_config_unknown_fields gauge
+			runtime_config_unknown_fields %d
+		`, value))
+	}
+
+	unknownFieldError := map[string]string{
+		runtimeConfigLoaderYAML: "field future_top_level_block not found in type mimir.runtimeConfigValues",
+		runtimeConfigLoaderMap:  "has invalid keys: future_top_level_block",
+	}
+
+	for _, loaderName := range []string{runtimeConfigLoaderYAML, runtimeConfigLoaderMap} {
+		t.Run("loader="+loaderName, func(t *testing.T) {
+			t.Run("unknown fields are rejected by default", func(t *testing.T) {
+				cfg := newConfig(t, loaderName, false, configWithUnknownFields)
+				reg := prometheus.NewPedanticRegistry()
+
+				manager, err := NewRuntimeManager(&cfg, "test", reg, log.NewNopLogger())
+				require.NoError(t, err)
+				require.ErrorContains(t, services.StartAndAwaitRunning(t.Context(), manager), unknownFieldError[loaderName])
+
+				// The metric is only exported when unknown fields are ignored.
+				require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(""), "runtime_config_unknown_fields"))
+			})
+
+			t.Run("unknown fields are ignored, logged and counted when enabled", func(t *testing.T) {
+				cfg := newConfig(t, loaderName, true, configWithUnknownFields)
+				var logs bytes.Buffer
+				reg := prometheus.NewPedanticRegistry()
+
+				manager, err := NewRuntimeManager(&cfg, "test", reg, log.NewLogfmtLogger(&logs))
+				require.NoError(t, err)
+				require.NoError(t, services.StartAndAwaitRunning(t.Context(), manager))
+				t.Cleanup(func() {
+					// The test context is already canceled when cleanups run.
+					require.NoError(t, services.StopAndAwaitTerminated(context.Background(), manager))
+				})
+
+				loaded, ok := manager.GetConfig().(*runtimeConfigValues)
+				require.True(t, ok)
+				require.Equal(t, float64(1234), loaded.TenantLimits["tenant-1"].IngestionRate)
+				require.Equal(t, float64(1234), loaded.TenantLimits["tenant-2"].IngestionRate)
+				require.Equal(t, float64(500), loaded.IngesterLimits.MaxIngestionRate)
+				require.Equal(t, float64(600), loaded.DistributorLimits.MaxIngestionRate)
+
+				// future_tenant_override is counted once, although two tenants have it.
+				require.NoError(t, testutil.GatherAndCompare(reg, unknownFieldsMetric(4), "runtime_config_unknown_fields"))
+				require.Contains(t, logs.String(), `msg="ignoring unknown fields in runtime configuration" count=4 fields=future_distributor_limit,future_ingester_limit,future_tenant_override,future_top_level_block`)
+			})
+
+			t.Run("the metric follows the last successful load", func(t *testing.T) {
+				cfg := newConfig(t, loaderName, true, configWithUnknownFields)
+				reg := prometheus.NewPedanticRegistry()
+				loader := newRuntimeConfigLoader(&cfg, reg, log.NewNopLogger())
+
+				require.NoError(t, load(t, loader, loaderName, configWithUnknownFields))
+				require.NoError(t, testutil.GatherAndCompare(reg, unknownFieldsMetric(4), "runtime_config_unknown_fields"))
+
+				// A failed load keeps the previous configuration, so it keeps the previous count too.
+				require.ErrorContains(t, load(t, loader, loaderName, invalidKnownFieldConfig), "'ingestion_rate' expected type 'float64', got unconvertible type 'string'")
+				require.NoError(t, testutil.GatherAndCompare(reg, unknownFieldsMetric(4), "runtime_config_unknown_fields"))
+
+				require.NoError(t, load(t, loader, loaderName, cleanConfig))
+				require.NoError(t, testutil.GatherAndCompare(reg, unknownFieldsMetric(0), "runtime_config_unknown_fields"))
+			})
+
+			t.Run("invalid values of known fields are still rejected when enabled", func(t *testing.T) {
+				cfg := newConfig(t, loaderName, true, invalidKnownFieldConfig)
+
+				manager, err := NewRuntimeManager(&cfg, "test", nil, log.NewNopLogger())
+				require.NoError(t, err)
+				require.ErrorContains(t, services.StartAndAwaitRunning(t.Context(), manager), "'ingestion_rate' expected type 'float64', got unconvertible type 'string'")
+			})
+		})
+	}
 }
 
 func getDefaultLimits() validation.Limits {

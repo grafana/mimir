@@ -367,6 +367,7 @@ The following features are currently experimental:
   - `-memberlist.rejoin-seed-nodes`
 - Runtime configuration
   - Method used to decode runtime configuration files (`-runtime-config.loader`)
+  - Ignore fields in runtime configuration files that are unknown to the running version (`-runtime-config.ignore-unknown-fields`)
 - Memberlist backoff between CAS retries
   - `-memberlist.cas-retry-min-backoff`
   - `-memberlist.cas-retry-max-backoff`

@@ -458,6 +458,16 @@ runtime_config:
   # CLI flag: -runtime-config.loader
   [loader: <string> | default = "yaml"]
 
+  # (experimental) If enabled, fields in runtime configuration files that are
+  # unknown to this version are ignored instead of failing the load. They are
+  # logged as a warning and counted in the cortex_runtime_config_unknown_fields
+  # metric. This lets older instances load runtime configuration written for a
+  # newer version during a rollout or rollback. When enabled, runtime
+  # configuration files are decoded as with -runtime-config.loader=map, whatever
+  # the value of that flag.
+  # CLI flag: -runtime-config.ignore-unknown-fields
+  [ignore_unknown_fields: <boolean> | default = false]
+
 # The memberlist block configures the Gossip memberlist.
 [memberlist: <memberlist>]
 
