@@ -693,6 +693,63 @@ templates:
 	})
 }
 
+func TestMultitenantAlertmanager_loadAndSyncConfigs_RetriesConfigThatFailsToApply(t *testing.T) {
+	ctx := t.Context()
+	store := prepareInMemoryAlertStore()
+	reg := prometheus.NewPedanticRegistry()
+	amConfig := mockAlertmanagerConfig(t)
+	am := setupSingleMultitenantAlertmanager(t, amConfig, store, nil, featurecontrol.NoopFlags{}, log.NewNopLogger(), reg)
+
+	expectReloadSuccessful := func(t *testing.T, value int) {
+		t.Helper()
+		require.NoError(t, testutil.GatherAndCompare(reg, bytes.NewBufferString(fmt.Sprintf(`
+			# HELP cortex_alertmanager_config_last_reload_successful Boolean set to 1 whenever the last configuration reload attempt was successful.
+			# TYPE cortex_alertmanager_config_last_reload_successful gauge
+			cortex_alertmanager_config_last_reload_successful{user="user1"} %d
+		`, value)), "cortex_alertmanager_config_last_reload_successful"))
+	}
+
+	goodCfg := &alertspb.AlertConfigDesc{User: "user1", RawConfig: simpleConfigOne}
+	require.NoError(t, store.SetAlertConfig(ctx, goodCfg))
+	require.NoError(t, am.loadAndSyncConfigs(ctx, reasonPeriodic))
+	expectReloadSuccessful(t, 1)
+	require.Equal(t, fingerprint(goodCfg), am.cfgs["user1"])
+
+	// This config passes the validation run when it's uploaded, but the per-tenant
+	// Alertmanager rejects it when it builds the webhook's HTTP client.
+	cfgThatFailsToApply := &alertspb.AlertConfigDesc{User: "user1", RawConfig: `
+route:
+  receiver: webhook
+receivers:
+  - name: webhook
+    webhook_configs:
+      - url: http://localhost/webhook
+        http_config:
+          tls_config:
+            min_version: TLS13
+            max_version: TLS12
+`}
+	require.NoError(t, validateUserConfig(log.NewNopLogger(), cfgThatFailsToApply, am.limits, "user1", amConfig))
+	require.NoError(t, store.SetAlertConfig(ctx, cfgThatFailsToApply))
+
+	// Every poll must retry the config and keep reporting the failure.
+	for range 2 {
+		require.NoError(t, am.loadAndSyncConfigs(ctx, reasonPeriodic))
+		expectReloadSuccessful(t, 0)
+		require.Equal(t, fingerprint(goodCfg), am.cfgs["user1"])
+	}
+
+	_, err := am.setConfig(cfgThatFailsToApply)
+	require.EqualError(t, err, "unable to apply Alertmanager config for user user1: tls_config.max_version must be greater than or equal to tls_config.min_version if both are specified")
+
+	// Once the config is corrected, the next poll must apply it.
+	fixedCfg := &alertspb.AlertConfigDesc{User: "user1", RawConfig: simpleConfigTwo}
+	require.NoError(t, store.SetAlertConfig(ctx, fixedCfg))
+	require.NoError(t, am.loadAndSyncConfigs(ctx, reasonPeriodic))
+	expectReloadSuccessful(t, 1)
+	require.Equal(t, fingerprint(fixedCfg), am.cfgs["user1"])
+}
+
 func TestMultitenantAlertmanager_FirewallShouldBlockHTTPBasedReceiversWhenEnabled(t *testing.T) {
 	tests := map[string]struct {
 		getAlertmanagerConfig func(backendURL string) string
