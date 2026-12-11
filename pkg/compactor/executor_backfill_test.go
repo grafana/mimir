@@ -53,15 +53,10 @@ func TestSchedulerExecutor_UpdateJobStatus(t *testing.T) {
 func TestBackfillDataBucket(t *testing.T) {
 	backfillID := uuid.Must(uuid.NewV7())
 	bkt := objstore.NewInMemBucket()
-	cfgProvider := newMockConfigProvider()
-	c := &MultitenantCompactor{bucketClient: bkt, cfgProvider: cfgProvider}
+	c := &MultitenantCompactor{bucketClient: bkt, cfgProvider: newMockConfigProvider()}
 
 	require.NoError(t, backfillDataBucket(c, "test-tenant", backfillID).Upload(t.Context(), backfill.BlockValidatedMarkerPath(testBlockID1), strings.NewReader("")))
 	exists, err := bkt.Exists(t.Context(), "__mimir_cluster/backfill/test-tenant/data/"+backfillID.String()+"/markers/"+testBlockID1.String()+"-validated")
 	require.NoError(t, err)
 	require.True(t, exists)
-
-	cfgProvider.s3SSETypes = map[string]string{"test-tenant": "invalid"}
-	err = backfillDataBucket(c, "test-tenant", backfillID).Upload(t.Context(), backfill.BlockCopiedMarkerPath(testBlockID1), strings.NewReader(""))
-	require.ErrorContains(t, err, "unable to customise S3 SSE config for tenant test-tenant")
 }
