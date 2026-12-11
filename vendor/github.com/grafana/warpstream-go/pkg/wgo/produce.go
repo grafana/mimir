@@ -72,6 +72,22 @@ func ensureRecordContext(record *kgo.Record, ctx context.Context) {
 	}
 }
 
+func setProducedRecordFields(r *kgo.Record) {
+	// franz-go reports an unknown leader epoch and no producer ID or epoch
+	// for a non-idempotent producer.
+	r.LeaderEpoch = -1
+	r.ProducerID = -1
+	r.ProducerEpoch = -1
+}
+
+func producedRecordAttrs(res ProduceResult, topic string, partition int32) kgo.RecordAttrs {
+	// Only the codec varies: outgoing batches use CreateTime and are neither
+	// transactional nor control batches.
+	return kgo.NewRecordAttrs(kgo.RecordAttrsOpts{
+		Codec: kgo.CompressionCodecType(res.compressionTypes[topicPartition{topic: topic, partition: partition}]),
+	})
+}
+
 // recordEstimateBytes returns the on-wire byte size of r encoded at the
 // given offsetDelta and tsDelta — the length-prefix varint plus the
 // length-prefixed body. Used to keep the batch counter aligned with the
@@ -252,11 +268,10 @@ func partitionErrorFromResp(resp *kmsg.ProduceResponse, topic string, partition 
 	return nil
 }
 
-// encodeBatch serialises records into a Kafka RecordBatch (magic=2) with Snappy
-// compression. It also returns the uncompressed and compressed record-payload
-// sizes (excluding the batch wrapper); the two are equal when compression does
-// not shrink the payload.
-func encodeBatch(records []*kgo.Record) (buf []byte, uncompressedBytes, compressedBytes int) {
+// encodeBatch serializes a magic-2 RecordBatch, using Snappy only if it shrinks
+// the payload. Returned sizes exclude the batch header; compressionType is
+// the codec actually used.
+func encodeBatch(records []*kgo.Record) (buf []byte, uncompressedBytes, compressedBytes int, compressionType uint8) {
 	firstTS := records[0].Timestamp.UnixMilli()
 	maxTS := firstTS
 	for _, r := range records[1:] {
@@ -287,6 +302,7 @@ func encodeBatch(records []*kgo.Record) (buf []byte, uncompressedBytes, compress
 
 	uncompressedBytes = len(raw)
 	compressedBytes = len(payload)
+	compressionType = uint8(attributes)
 
 	batch := kmsg.RecordBatch{
 		PartitionLeaderEpoch: -1,
@@ -314,7 +330,7 @@ func encodeBatch(records []*kgo.Record) (buf []byte, uncompressedBytes, compress
 	putBuf(rawPtr, raw)
 	putBuf(compPtr, comp)
 
-	return buf, uncompressedBytes, compressedBytes
+	return buf, uncompressedBytes, compressedBytes, compressionType
 }
 
 // decodeBatch parses a serialised RecordBatch back into records, inverting

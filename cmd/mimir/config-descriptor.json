@@ -2535,7 +2535,7 @@
           "kind": "field",
           "name": "experimental_search_api_enabled",
           "required": false,
-          "desc": "If set to true, enables the experimental streaming label/value search HTTP endpoints (/api/v1/search/{metric_names,label_names,label_values}). Mirrors Prometheus's experimental.search-api feature gate.",
+          "desc": "If set to true, enables the experimental streaming label/value search HTTP endpoints (/api/v1/search/{metric_names,label_names,label_values,metadata}). Mirrors Prometheus's experimental.search-api feature gate.",
           "fieldValue": null,
           "fieldDefaultValue": false,
           "fieldFlag": "querier.experimental-search-api-enabled",
@@ -6377,7 +6377,7 @@
           "kind": "field",
           "name": "metadata_default_time_range",
           "required": false,
-          "desc": "Default time range for series, label names, label values and search requests that do not specify both start and end. A request with neither start nor end queries from now minus this value to now. A request with only end queries from end minus this value to end. A request with only start queries from start to now. A request with both start and end does not change. The response to a changed request includes a warning that shows the default range. Other limits, such as -store.max-labels-query-length and -querier.max-query-lookback, can make the queried range shorter. 0 to disable. When disabled, the series, label names and label values endpoints use the earliest possible time for a missing start, and the latest possible time for a missing end. The search endpoints then use a default start of one hour before now and a default end of now.",
+          "desc": "Default time range for series, label names, label values and search requests, except /api/v1/search/metadata, that do not specify both start and end. A request with neither start nor end queries from now minus this value to now. A request with only end queries from end minus this value to end. A request with only start queries from start to now. A request with both start and end does not change. The response to a changed request includes a warning that shows the default range. Other limits, such as -store.max-labels-query-length and -querier.max-query-lookback, can make the queried range shorter. 0 to disable. When disabled, the series, label names and label values endpoints use the earliest possible time for a missing start, and the latest possible time for a missing end. The search endpoints then use a default start of one hour before now and a default end of now.",
           "fieldValue": null,
           "fieldDefaultValue": 0,
           "fieldFlag": "querier.metadata-default-time-range",
@@ -6413,6 +6413,17 @@
           "fieldDefaultValue": 0,
           "fieldFlag": "querier.max-label-values-limit",
           "fieldType": "int"
+        },
+        {
+          "kind": "field",
+          "name": "max_search_limit",
+          "required": false,
+          "desc": "Maximum value of the limit parameter of the experimental search API endpoints (/api/v1/search/{metric_names,label_names,label_values,metadata}). The limit parameter sets the maximum number of results in one page. A request with a larger limit fails with HTTP 400. A request without a limit uses this value when it is less than the default limit of 100. For a request with more than one tenant, the smallest non-zero value applies. 0 to disable.",
+          "fieldValue": null,
+          "fieldDefaultValue": 0,
+          "fieldFlag": "querier.max-search-limit",
+          "fieldType": "int",
+          "fieldCategory": "experimental"
         },
         {
           "kind": "field",
@@ -7894,7 +7905,7 @@
           "kind": "field",
           "name": "otel_translation_strategy",
           "required": false,
-          "desc": "Translation strategy to apply in OTLP endpoint for metric and label names. If unspecified (the default), the strategy is derived from -validation.name-validation-scheme and -distributor.otel-metric-suffixes-enabled. Supported values: \"\", UnderscoreEscapingWithSuffixes, UnderscoreEscapingWithoutSuffixes, NoUTF8EscapingWithSuffixes, NoTranslation.",
+          "desc": "Translation strategy to apply in OTLP endpoint for metric and label names. If unspecified (the default), the strategy is derived from -validation.name-validation-scheme and -distributor.otel-metric-suffixes-enabled. If specified, it determines whether metric suffixes are added, and implies UTF-8 name validation if it doesn't escape names; -distributor.otel-metric-suffixes-enabled is then ignored. Supported values: \"\", UnderscoreEscapingWithSuffixes, UnderscoreEscapingWithoutSuffixes, NoUTF8EscapingWithSuffixes, NoTranslation.",
           "fieldValue": null,
           "fieldDefaultValue": "",
           "fieldFlag": "distributor.otel-translation-strategy",
@@ -14322,6 +14333,39 @@
                   "fieldDefaultValue": 3600000000000,
                   "fieldFlag": "blocks-storage.tsdb.index-lookup-planning.statistics-collection-frequency",
                   "fieldType": "duration",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "statistics_change_check_frequency",
+                  "required": false,
+                  "desc": "How frequently to check whether a tenant's head series count has grown enough since its statistics were last collected to collect them again. 0 to disable.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 0,
+                  "fieldFlag": "blocks-storage.tsdb.index-lookup-planning.statistics-change-check-frequency",
+                  "fieldType": "duration",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "statistics_change_ratio",
+                  "required": false,
+                  "desc": "Growth of the head series count since the last statistics collection, as a ratio, at or above which statistics are collected again. For example, 0.5 collects again when the head grows to 1.5 times its size.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 0.5,
+                  "fieldFlag": "blocks-storage.tsdb.index-lookup-planning.statistics-change-ratio",
+                  "fieldType": "float",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "statistics_change_min_series",
+                  "required": false,
+                  "desc": "Minimum growth of the head series count since the last statistics collection for the change check to collect statistics. 0 for no minimum.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 0,
+                  "fieldFlag": "blocks-storage.tsdb.index-lookup-planning.statistics-change-min-series",
+                  "fieldType": "int",
                   "fieldCategory": "experimental"
                 }
               ],

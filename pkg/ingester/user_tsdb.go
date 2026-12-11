@@ -163,6 +163,10 @@ type userTSDB struct {
 	// plannerProvider is optional; if set, it will be used to generate and cache statistics for the user's head block.
 	// Other blocks' stats are immutable and the prometheus TSDB caches them itself.
 	plannerProvider *plannerProvider
+
+	// headSeriesAtLastStatsCollection is the head series count at the last head statistics collection. It is only
+	// accessed by the statistics loop, and by createTSDB before the TSDB is published, so no synchronization is needed.
+	headSeriesAtLastStatsCollection uint64
 }
 
 // generateHeadStatistics generates statistics for this user's head block.
@@ -182,6 +186,7 @@ func (u *userTSDB) generateHeadStatistics() error {
 
 	// Generate statistics
 	u.plannerProvider.generateAndStorePlanner(blockMeta, indexReader)
+	u.headSeriesAtLastStatsCollection = blockMeta.Stats.NumSeries
 	return nil
 }
 

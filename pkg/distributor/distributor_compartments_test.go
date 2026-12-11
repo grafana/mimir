@@ -129,9 +129,9 @@ func TestDistributor_Push_Compartments_SoftErrorInOneCompartmentDoesNotCancelOth
 	d, kafkaCluster, compartmentTopics := prepareCompartmentsTestDistributor(t, numCompartments)
 	router := compartmentsTestRouter(numCompartments)
 
-	// metric_a and metric_c shard to two different read compartments (asserted below as a precondition),
+	// metric_a and metric_d shard to two different read compartments (asserted below as a precondition),
 	// so one compartment can fail while the other succeeds.
-	const failMetric, okMetric = "metric_a", "metric_c"
+	const failMetric, okMetric = "metric_a", "metric_d"
 	failCompartment := router.CompartmentForMetric("user", failMetric)
 	okCompartment := router.CompartmentForMetric("user", okMetric)
 	require.NotEqual(t, failCompartment, okCompartment, "test precondition: the two metrics must shard to different compartments")
@@ -189,8 +189,8 @@ func TestDistributor_Push_Compartments_HardErrorCancelsOtherCompartments(t *test
 	d, kafkaCluster, _ := prepareCompartmentsTestDistributor(t, numCompartments)
 	router := compartmentsTestRouter(numCompartments)
 
-	// metric_a and metric_c shard to two different read compartments (asserted below as a precondition).
-	const failMetric, slowMetric = "metric_a", "metric_c"
+	// metric_a and metric_d shard to two different read compartments (asserted below as a precondition).
+	const failMetric, slowMetric = "metric_a", "metric_d"
 	failCompartment := router.CompartmentForMetric("user", failMetric)
 	slowCompartment := router.CompartmentForMetric("user", slowMetric)
 	require.NotEqual(t, failCompartment, slowCompartment, "test precondition: the two metrics must shard to different compartments")

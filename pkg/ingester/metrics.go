@@ -27,6 +27,8 @@ type ingesterMetrics struct {
 
 	seriesWithFloatsAndHistograms *prometheus.CounterVec
 
+	headStatisticsChangeRefreshes prometheus.Counter
+
 	queries              prometheus.Counter
 	queriedSamples       prometheus.Histogram
 	queriedExemplars     prometheus.Histogram
@@ -417,6 +419,11 @@ func newIngesterMetrics(
 		openExistingTSDB: promauto.With(r).NewCounter(prometheus.CounterOpts{
 			Name: "cortex_ingester_tsdb_open_duration_seconds_total",
 			Help: "The total time it takes to open all existing TSDBs at ingester startup. This time also includes the TSDBs WAL replay duration.",
+		}),
+
+		headStatisticsChangeRefreshes: promauto.With(r).NewCounter(prometheus.CounterOpts{
+			Name: "cortex_ingester_head_statistics_change_refreshes_total",
+			Help: "Total number of head statistics collections triggered by growth of the head series count.",
 		}),
 
 		discarded: newDiscardedMetrics(r),
