@@ -2967,6 +2967,7 @@ func (d *Distributor) LabelValuesForLabelName(ctx context.Context, from, to mode
 //   - inmemory: in-memory series in ingesters.
 //   - active: in-memory series in ingesters which are also tracked as active ones.
 func (d *Distributor) LabelNamesAndValues(ctx context.Context, matchers []*labels.Matcher, countMethod cardinality.CountMethod) (*ingester_client.LabelNamesAndValuesResponse, error) {
+	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
 	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, matchers)
 	if err != nil {
 		return nil, err
@@ -3123,6 +3124,7 @@ func (d *Distributor) LabelValuesCardinality(ctx context.Context, labelNames []m
 // labelValuesCardinality queries ingesters for label values cardinality of a set of labelNames
 // Returns a LabelValuesCardinalityResponse where each item contains an exclusive label name and associated label values
 func (d *Distributor) labelValuesCardinality(ctx context.Context, labelNames []model.LabelName, matchers []*labels.Matcher, countMethod cardinality.CountMethod) (*ingester_client.LabelValuesCardinalityResponse, error) {
+	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
 	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, matchers)
 	if err != nil {
 		return nil, err
@@ -3397,6 +3399,7 @@ func (d *Distributor) ActiveNativeHistogramMetrics(ctx context.Context, matchers
 }
 
 func (d *Distributor) deduplicateActiveSeries(ctx context.Context, matchers []*labels.Matcher, nativeHistograms bool) (*activeSeriesResponse, error) {
+	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
 	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, matchers)
 	if err != nil {
 		return nil, err
@@ -3870,6 +3873,7 @@ func (d *Distributor) MetricsMetadata(ctx context.Context, req *ingester_client.
 		matchers = []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metric)}
 	}
 
+	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
 	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, matchers)
 	if err != nil {
 		return nil, err
@@ -3908,6 +3912,7 @@ func (d *Distributor) MetricsMetadata(ctx context.Context, req *ingester_client.
 // UserStats returns statistics about the current user.
 func (d *Distributor) UserStats(ctx context.Context, countMethod cardinality.CountMethod) (*UserStats, error) {
 	// UserStats counts all of a tenant's series, so there are no matchers to pass.
+	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
 	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, nil)
 	if err != nil {
 		return nil, err

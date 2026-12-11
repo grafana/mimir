@@ -124,6 +124,7 @@ func (d *Distributor) SearchMetricsMetadata(
 	if err != nil {
 		return fail(err)
 	}
+	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
 	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, nil)
 	if err != nil {
 		return fail(err)
