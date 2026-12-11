@@ -209,14 +209,17 @@ func (d *Distributor) partitionsLookbackPeriod(userID string) time.Duration {
 }
 
 // readCompartmentsForQuery returns the read compartments to query for the series that match the
-// matchers and have samples between from and to. The ingesters don't hold samples before
-// now - lookbackPeriod or after now + the creation grace period, so it ignores the compartment
-// epochs outside of that window.
+// matchers and have samples between from and to.
 func (d *Distributor) readCompartmentsForQuery(userID string, from, to model.Time, lookbackPeriod time.Duration, now time.Time, matchers []*labels.Matcher) []int {
 	minT, maxT := int64(from), int64(to)
+	// The ingesters don't hold samples from before the lookback period, so the compartment epochs
+	// that ended before it are not queried.
 	if lookbackPeriod > 0 {
 		minT = max(minT, now.Add(-lookbackPeriod).UnixMilli())
 	}
+	// The ingesters reject samples after now + the creation grace period, so the compartment epochs
+	// that start after it have no samples yet. Without this limit, a query without a time range,
+	// which passes model.Latest, would also read their compartments.
 	maxT = min(maxT, now.Add(d.limits.CreationGracePeriod(userID)).UnixMilli())
 	return d.compartmentQueryRouters().CompartmentsForMatchers(userID, minT, maxT, matchers)
 }
