@@ -109,7 +109,6 @@ One listing of `phases/` gives the phase of all the tenant's backfills.
 ## Requirements
 
 - A bucket lifecycle rule that aborts incomplete multipart uploads. A canceled upload cannot abort its own multipart upload.
-- Staging data uses the tenant's server-side encryption settings.
 - The metadata cache key for staging blocks includes the backfill ID. Today the key is `tenant/ULID/meta.json`, the same as for tenant blocks.
 - The partial-block deletion delay is not 0, so the tenant's compactor removes partial copies.
 - Deleting a tenant also cancels and deletes its backfills.
