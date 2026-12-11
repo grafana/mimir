@@ -60,6 +60,16 @@ func rate(isRate bool) RangeVectorStepFunction {
 
 		// After the mixed-type guard above, at most one of floats/histograms is present, so the order
 		// of the float and histogram branches does not matter.
+
+		// If the selector returned start timestamps for these points, use them to detect counter resets and to avoid
+		// extrapolating past the start of the series. This can produce a result from a single float,
+		// as long as its start timestamp is inside the range.
+		if fCount > 0 && !smoothedOrAnchored && step.Floats.HasStartTimestamps() {
+			stHead, stTail := step.Floats.UnsafeStartTimestamps()
+			val, ok := floatRateWithStartTimestamps(isRate, fCount, fHead, fTail, stHead, stTail, step.RangeStart, step.RangeEnd, rangeSeconds, emitAnnotation)
+			return val, ok, nil, nil
+		}
+
 		if fCount >= 2 {
 			val := floatRate(isRate, fCount, fHead, fTail, step.RangeStart, step.RangeEnd, rangeSeconds, smoothedOrAnchored)
 			return val, true, nil, nil

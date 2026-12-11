@@ -44,6 +44,13 @@ func TestQuerySplitting_UpstreamTestCases(t *testing.T) {
 
 			for _, testFile := range testFiles {
 				t.Run(testFile, func(t *testing.T) {
+					if testFile == "upstream/start_timestamps.test" {
+						// When a query asks for start timestamps, rate and increase over a range vector selector are
+						// not split, so this file would only repeat TestUpstreamTestCases, which sets up the storage
+						// and queries it needs.
+						t.Skip("upstream/start_timestamps.test tests require storage that keeps sample start timestamps and queries that ask for them, which this test doesn't set up")
+					}
+
 					runTestFile(t, testdataFS, testFile, engine, cacheBackend.Reset)
 				})
 			}
