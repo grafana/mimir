@@ -33,6 +33,7 @@
 ### Tools
 
 * [ENHANCEMENT] query-tee: Proxy the experimental `/api/v1/search/metadata` endpoint to all backends. #17613
+* [ENHANCEMENT] Distributor: With the experimental `-distributor.merge-duplicate-timeseries` flag enabled, split timeseries that have both float samples and native histograms into one timeseries per run of samples of the same type, in timestamp order. The Remote-Write 2.0 specification doesn't allow such timeseries, and the ingester appends the float samples of a timeseries before its native histograms, so it could drop samples as out of order. The new `cortex_distributor_split_timeseries_with_floats_and_histograms_total` metric counts the split timeseries. #17729
 
 
 ## 3.3.0-rc.0
