@@ -4,7 +4,7 @@
 //
 // A persisted format outlives the process that wrote it: Kafka records, snapshots in object storage.
 // A rollback starts the previous build on data the newer build wrote, and an upgrade does the opposite,
-// so each build declares the newest version it can read and the version it writes by default.
+// so each build declares the range of versions it can read and the version it writes by default.
 package formatversions
 
 import (
@@ -16,6 +16,7 @@ import (
 type Format struct {
 	Name                string `json:"name"`
 	Description         string `json:"description"`
+	MinReadVersion      int    `json:"min_read_version"`
 	MaxReadVersion      int    `json:"max_read_version"`
 	DefaultWriteVersion int    `json:"default_write_version"`
 }
@@ -54,12 +55,28 @@ func Compare(head, previous []Format) (violations []Violation, notes []string) {
 					h.DefaultWriteVersion, p.MaxReadVersion),
 			})
 		}
+		if h.DefaultWriteVersion < p.MinReadVersion {
+			violations = append(violations, Violation{
+				Format: h.Name,
+				Message: fmt.Sprintf(
+					"rollback: this build writes version %d by default but the previous build reads version %d or newer",
+					h.DefaultWriteVersion, p.MinReadVersion),
+			})
+		}
 		if p.DefaultWriteVersion > h.MaxReadVersion {
 			violations = append(violations, Violation{
 				Format: h.Name,
 				Message: fmt.Sprintf(
 					"upgrade: the previous build writes version %d by default but this build reads up to version %d",
 					p.DefaultWriteVersion, h.MaxReadVersion),
+			})
+		}
+		if p.DefaultWriteVersion < h.MinReadVersion {
+			violations = append(violations, Violation{
+				Format: h.Name,
+				Message: fmt.Sprintf(
+					"upgrade: the previous build writes version %d by default but this build reads version %d or newer; keep the reader until no supported release writes that version by default",
+					p.DefaultWriteVersion, h.MinReadVersion),
 			})
 		}
 	}

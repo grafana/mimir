@@ -212,6 +212,7 @@ func TestCurrentFormats(t *testing.T) {
 
 		require.NotEmpty(t, f.Description, f.Name)
 		// A build has to be able to read what it writes.
+		require.LessOrEqual(t, f.MinReadVersion, f.DefaultWriteVersion, f.Name)
 		require.LessOrEqual(t, f.DefaultWriteVersion, f.MaxReadVersion, f.Name)
 	}
 }

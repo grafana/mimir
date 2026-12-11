@@ -39,9 +39,11 @@ const (
 	// snapshotEncodingVersion is the format that snapshots are written in.
 	snapshotEncodingVersion = snapshotEncodingVersionV2
 
-	// SnapshotWriteVersion and SnapshotMaxReadVersion are compared with the previous release's
-	// by tools/format-versions: a release must not write a version its predecessor can't load.
+	// SnapshotWriteVersion and the range of versions that are loaded are compared with the previous
+	// release's by tools/format-versions: a release must not write a version its predecessor can't load,
+	// and must keep loading the version its predecessor writes.
 	SnapshotWriteVersion   = snapshotEncodingVersion
+	SnapshotMinReadVersion = snapshotEncodingVersionV1
 	SnapshotMaxReadVersion = snapshotEncodingVersionV2
 
 	// legacySnapshotNumShards is the shard count that a V1 snapshot implies. It's a property of the
@@ -316,6 +318,7 @@ const receivedSeriesSnapshotVersion = 1
 // The received series snapshot is read only in the version it is written in.
 const (
 	ReceivedSeriesSnapshotWriteVersion   = receivedSeriesSnapshotVersion
+	ReceivedSeriesSnapshotMinReadVersion = receivedSeriesSnapshotVersion
 	ReceivedSeriesSnapshotMaxReadVersion = receivedSeriesSnapshotVersion
 )
 

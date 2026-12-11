@@ -14,8 +14,10 @@ import (
 
 const (
 	RecordVersionHeaderKey = "Version"
-	LatestRecordVersion    = 2
-	V2RecordSymbolOffset   = 64
+	// OldestRecordVersion and LatestRecordVersion bound the record versions that DeserializeRecordContent reads.
+	OldestRecordVersion  = 0
+	LatestRecordVersion  = 2
+	V2RecordSymbolOffset = 64
 )
 
 var (
@@ -186,8 +188,17 @@ func DeserializeRecordContent(content []byte, wr *mimirpb.PreallocWriteRequest, 
 	case 2:
 		return deserializeRecordContentV2(content, wr)
 	default:
-		return fmt.Errorf("received a record with an unsupported version: %d, max supported version: %d", version, LatestRecordVersion)
+		return UnsupportedRecordVersionError{Version: version}
 	}
+}
+
+// UnsupportedRecordVersionError is returned by DeserializeRecordContent for a record version that this build can't read.
+type UnsupportedRecordVersionError struct {
+	Version int
+}
+
+func (e UnsupportedRecordVersionError) Error() string {
+	return fmt.Sprintf("received a record with an unsupported version: %d, max supported version: %d", e.Version, LatestRecordVersion)
 }
 
 func deserializeRecordContentV1(content []byte, wr *mimirpb.PreallocWriteRequest) error {

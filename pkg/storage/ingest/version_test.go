@@ -70,7 +70,19 @@ func TestDeserializeRecordContent(t *testing.T) {
 		wr := mimirpb.PreallocWriteRequest{}
 		err := DeserializeRecordContent(content, &wr, 255)
 
-		require.ErrorContains(t, err, "unsupported version")
+		require.Equal(t, UnsupportedRecordVersionError{Version: 255}, err)
+		require.EqualError(t, err, "received a record with an unsupported version: 255, max supported version: 2")
+	})
+
+	t.Run("every version from the oldest to the latest is supported", func(t *testing.T) {
+		for version := OldestRecordVersion; version <= LatestRecordVersion; version++ {
+			wr := mimirpb.PreallocWriteRequest{}
+			require.NotErrorAs(t, DeserializeRecordContent(nil, &wr, version), &UnsupportedRecordVersionError{}, "version %d", version)
+		}
+		for _, version := range []int{OldestRecordVersion - 1, LatestRecordVersion + 1} {
+			wr := mimirpb.PreallocWriteRequest{}
+			require.Equal(t, UnsupportedRecordVersionError{Version: version}, DeserializeRecordContent(nil, &wr, version))
+		}
 	})
 
 	t.Run("v0", func(t *testing.T) {

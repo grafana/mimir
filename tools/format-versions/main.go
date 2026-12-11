@@ -93,18 +93,21 @@ func currentFormats() []formatversions.Format {
 		{
 			Name:                "ingest-storage-record",
 			Description:         "Kafka record written by distributors and read by ingesters and block-builders. The write version is the default of -ingest-storage.kafka.producer-record-version.",
+			MinReadVersion:      ingest.OldestRecordVersion,
 			MaxReadVersion:      ingest.LatestRecordVersion,
 			DefaultWriteVersion: kafka.ProducerRecordVersion,
 		},
 		{
 			Name:                "usage-tracker-snapshot",
 			Description:         "Per-shard series snapshot written to object storage by the usage-tracker and loaded on startup.",
+			MinReadVersion:      usagetracker.SnapshotMinReadVersion,
 			MaxReadVersion:      usagetracker.SnapshotMaxReadVersion,
 			DefaultWriteVersion: usagetracker.SnapshotWriteVersion,
 		},
 		{
 			Name:                "usage-tracker-received-series-snapshot",
 			Description:         "Received series estimation snapshot written to object storage by the usage-tracker and loaded on startup.",
+			MinReadVersion:      usagetracker.ReceivedSeriesSnapshotMinReadVersion,
 			MaxReadVersion:      usagetracker.ReceivedSeriesSnapshotMaxReadVersion,
 			DefaultWriteVersion: usagetracker.ReceivedSeriesSnapshotWriteVersion,
 		},
