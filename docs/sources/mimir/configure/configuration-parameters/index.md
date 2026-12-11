@@ -7173,9 +7173,9 @@ scheduler_client:
   [terminating_final_status_timeout: <duration> | default = 30s]
 
   # (experimental) Lanes to request for each worker goroutine. Each entry is a
-  # '+'-separated list of job types in priority order. Valid job types: plan,
-  # compact, backfill_phase_plan, backfill_work. The backfill job types require
-  # -compactor-scheduler.lane-policy.policy=backfill.
+  # '+'-separated list of job types in priority order. Valid values: plan,
+  # compact, backfill_phase_plan, backfill_work. backfill_phase_plan and
+  # backfill_work require -compactor-scheduler.lane-policy.policy=backfill.
   # CLI flag: -compactor.scheduler-client.lanes
   [lanes: <string> | default = "compact+plan,plan"]
 
