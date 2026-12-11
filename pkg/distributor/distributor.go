@@ -178,6 +178,7 @@ type Distributor struct {
 	incomingMetadata                 *prometheus.CounterVec
 	nonHASamples                     *prometheus.CounterVec
 	dedupedSamples                   *prometheus.CounterVec
+	splitMixedTimeseries             *prometheus.CounterVec
 	labelsHistogram                  prometheus.Histogram
 	sampleDelay                      *prometheus.HistogramVec
 	incomingSamplesPerRequest        *prometheus.HistogramVec
@@ -640,6 +641,10 @@ func New(cfg Config, clientConfig ingester_client.Config, limits *validation.Ove
 			Name: "cortex_distributor_deduped_samples_total",
 			Help: "The total number of deduplicated samples.",
 		}, []string{"user", "cluster"}),
+		splitMixedTimeseries: promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
+			Name: "cortex_distributor_split_timeseries_with_floats_and_histograms_total",
+			Help: "The total number of timeseries in write requests that had both float samples and native histograms and were split into separate timeseries.",
+		}, []string{"user"}),
 		labelsHistogram: promauto.With(reg).NewHistogram(prometheus.HistogramOpts{
 			Name:    "cortex_labels_per_sample",
 			Help:    "Number of labels per sample.",
@@ -1014,6 +1019,7 @@ func (d *Distributor) cleanupInactiveUser(userID string) {
 	d.sampleDelay.DeleteLabelValues(userID)
 	d.incomingExemplarsPerRequest.DeleteLabelValues(userID)
 	d.nonHASamples.DeleteLabelValues(userID)
+	d.splitMixedTimeseries.DeleteLabelValues(userID)
 	d.latestSeenSampleTimestampPerUser.DeleteLabelValues(userID)
 
 	d.PushMetrics.deleteUserMetrics(userID)
@@ -1228,7 +1234,7 @@ func (d *Distributor) wrapPushWithMiddlewares(next PushFunc) PushFunc {
 	middlewares = append(middlewares, d.prePushHaDedupeMiddleware)
 	middlewares = append(middlewares, d.prePushRelabelMiddleware)
 	middlewares = append(middlewares, d.prePushSortAndFilterMiddleware)
-	middlewares = append(middlewares, d.prePushMergeMiddleware)
+	middlewares = append(middlewares, d.prePushSplitAndMergeMiddleware)
 	middlewares = append(middlewares, d.prePushValidationMiddleware)
 	middlewares = append(middlewares, d.cfg.PushWrappers...)             // TODO GEM has a BI middleware. It should probably be applied after prePushMaxSeriesLimitMiddleware
 	middlewares = append(middlewares, d.prePushMaxSeriesLimitMiddleware) // Should be the very last, to enforce the max series limit on top of all filtering, relabelling and other changes (e.g. GEM aggregations) previous middlewares could do
@@ -1378,8 +1384,8 @@ const (
 )
 
 // prePushMergeSeenPool reuses the per-request lookup map across pushes to keep
-// prePushMergeMiddleware allocation-free on the no-duplicate happy path. It is a
-// pointer so that tests can substitute a pool they control.
+// prePushSplitAndMergeMiddleware allocation-free on the no-duplicate happy path.
+// It is a pointer so that tests can substitute a pool they control.
 var prePushMergeSeenPool = &sync.Pool{
 	New: func() any { return make(map[uint64]prePushMergeSeenEntry) },
 }
@@ -1397,9 +1403,84 @@ func reusePrePushMergeSeen(seen map[uint64]prePushMergeSeenEntry) {
 	prePushMergeSeenPool.Put(seen)
 }
 
-// prePushMergeMiddleware merges timeseries objects that share the same label set
-// and created timestamp within a single write request. Without this, the
-// within-timeseries dedup in validateSamples only catches duplicates inside one
+// splitMixedTimeseries splits each timeseries in in[from:] that has both float
+// samples and histograms into one timeseries per run of samples of the same
+// type, in timestamp order, and returns the resulting timeseries slice and the
+// number of timeseries split. On equal timestamps the float sample goes first,
+// which is also the order in which the ingester appends a timeseries with both.
+// For example, F10 F20 H30 F40 becomes F10 F20, H30 and F40, so the ingester
+// appends the samples in timestamp order, rather than F40 before H30.
+//
+// The result is a new slice, so splitting is linear in the number of
+// timeseries and samples, and in is returned to the pool. The first run stays in
+// the original timeseries, which keeps its exemplars, so that the series exists
+// by the time the ingester appends them. The other runs get their own pooled
+// timeseries with copies of the labels, samples and histograms, because the
+// pools reuse these slices, and the merge middleware returns merged
+// timeseries to the pools before the request is done.
+func splitMixedTimeseries(in []mimirpb.PreallocTimeseries, from int) ([]mimirpb.PreallocTimeseries, int) {
+	out := mimirpb.PreallocTimeseriesSliceFromPool()
+	out = append(out, in[:from]...)
+	numSplit := 0
+
+	for _, ts := range in[from:] {
+		if len(ts.Samples) == 0 || len(ts.Histograms) == 0 {
+			out = append(out, ts)
+			continue
+		}
+		numSplit++
+
+		floats, histograms := ts.Samples, ts.Histograms
+		first := true
+		for len(floats) > 0 || len(histograms) > 0 {
+			var runFloats []mimirpb.Sample
+			var runHistograms []mimirpb.Histogram
+			if len(histograms) == 0 || (len(floats) > 0 && floats[0].TimestampMs <= histograms[0].Timestamp) {
+				n := 1
+				for n < len(floats) && (len(histograms) == 0 || floats[n].TimestampMs <= histograms[0].Timestamp) {
+					n++
+				}
+				runFloats, floats = floats[:n], floats[n:]
+			} else {
+				n := 1
+				for n < len(histograms) && (len(floats) == 0 || histograms[n].Timestamp < floats[0].TimestampMs) {
+					n++
+				}
+				runHistograms, histograms = histograms[:n], histograms[n:]
+			}
+
+			if first {
+				// The slices of ts only shrink here, so the remaining runs, which
+				// still reference their backing arrays, are intact until they are
+				// copied below.
+				ts.Samples = ts.Samples[:len(runFloats)]
+				ts.Histograms = ts.Histograms[:len(runHistograms)]
+				// Invalidate the marshal cache, which still holds all the samples.
+				ts.SamplesUpdated()
+				out = append(out, ts)
+				first = false
+				continue
+			}
+
+			piece := mimirpb.TimeseriesFromPool()
+			piece.Labels = append(piece.Labels, ts.Labels...)
+			piece.Samples = append(piece.Samples, runFloats...)
+			piece.Histograms = append(piece.Histograms, runHistograms...)
+			piece.CreatedTimestamp = ts.CreatedTimestamp
+			out = append(out, mimirpb.PreallocTimeseries{TimeSeries: piece})
+		}
+	}
+
+	// The timeseries now belong to out, so only clear the references to them.
+	clear(in)
+	mimirpb.ReuseSliceOnly(in)
+	return out, numSplit
+}
+
+// prePushSplitAndMergeMiddleware splits timeseries objects that have both float
+// samples and histograms, and merges timeseries objects that share the same
+// label set and created timestamp within a single write request. Without the
+// merge, the within-timeseries dedup in validateSamples only catches duplicates inside one
 // object: if the same sample appears in two different timeseries objects with the
 // same labels, both copies pass through to the ingesters, where the duplicate is
 // silently dropped without incrementing cortex_discarded_samples_total (issue
@@ -1421,10 +1502,14 @@ func reusePrePushMergeSeen(seen map[uint64]prePushMergeSeenEntry) {
 // instead. The existing within-timeseries dedup then handles any timestamp
 // collisions that result from the merges.
 //
-// The merge is opt-in per tenant, gated behind the experimental
+// For the same reasons, an object that has both float samples and histograms is
+// split before merging, into one object per run of samples of the same type,
+// see splitMixedTimeseries.
+//
+// Splitting and merging are opt-in per tenant, gated behind the experimental
 // -distributor.merge-duplicate-timeseries flag. When it is disabled the
 // middleware is a no-op.
-func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
+func (d *Distributor) prePushSplitAndMergeMiddleware(next PushFunc) PushFunc {
 	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) error {
 		req, err := pushReq.WriteRequest()
 		if err != nil {
@@ -1436,7 +1521,11 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 			return err
 		}
 
-		if len(req.Timeseries) <= 1 || !d.limits.MergeDuplicateTimeseries(userID) {
+		if len(req.Timeseries) == 0 || !d.limits.MergeDuplicateTimeseries(userID) {
+			return next(ctx, pushReq)
+		}
+		// A single timeseries has nothing to merge with, but it may need splitting.
+		if len(req.Timeseries) == 1 && (len(req.Timeseries[0].Samples) == 0 || len(req.Timeseries[0].Histograms) == 0) {
 			return next(ctx, pushReq)
 		}
 
@@ -1466,8 +1555,20 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 		// request shaped [A,A,B,B,C,C,...] leaves every second index to remove and
 		// forces roughly N²/4 element copies.
 		kept := 0
+		split := false
 
 		for tsIdx := 0; tsIdx < len(req.Timeseries); tsIdx++ {
+			// A timeseries with both float samples and histograms breaks the
+			// Remote-Write 2.0 specification, so it is unlikely. Split it, and all
+			// the later ones, the first time one is found, which keeps the scan
+			// linear.
+			if !split && len(req.Timeseries[tsIdx].Samples) > 0 && len(req.Timeseries[tsIdx].Histograms) > 0 {
+				var numSplit int
+				req.Timeseries, numSplit = splitMixedTimeseries(req.Timeseries, tsIdx)
+				d.splitMixedTimeseries.WithLabelValues(userID).Add(float64(numSplit))
+				split = true
+			}
+
 			ts := req.Timeseries[tsIdx]
 			key := mimirpb.NonStableHash(ts.Labels)
 

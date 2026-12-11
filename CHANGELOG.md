@@ -13,6 +13,22 @@
 * [BUGFIX] Distributor: With the experimental `-distributor.merge-duplicate-timeseries` flag enabled, don't merge timeseries in a way that reorders their samples, which made the ingester drop samples as out of order. A timeseries is no longer merged into an earlier one with the same labels if a timeseries in between has the same labels but a different created timestamp, or if one of them has float samples and the other has native histograms. For example, a native histogram followed by a float staleness marker was ingested with the staleness marker first. #17664
 * [BUGFIX] Distributor: Fix pooled time series keeping references to the buffers of earlier write requests after a label was removed from them in place, for example the HA replica label, labels in `drop_labels`, or labels with empty values. Those buffers could not be garbage collected, which increased distributor memory usage when HA deduplication or `drop_labels` is in use. #17602
 
+### Mixin
+
+* [FEATURE] Alerts: Add `MimirInconsistentCompEpochs`, firing when Mimir instances in the same cluster export different `cortex_compartments_epochs_hash` values after a change of the comp epochs has propagated. #17691
+* [ENHANCEMENT] Dashboards: Add the "Slab 2 age per pod" panel to the "Query-frontend – memcached-cardinality" row of the "Mimir / Queries" dashboard. The panel shows the age in seconds of the oldest item in slab class 2 of each memcached-cardinality instance. Use it to monitor how long the cache keeps cardinality estimates. #17677
+* [ENHANCEMENT] Dashboards: Add the experimental `/api/v1/search/metadata` endpoint to the "Overview" per-endpoint query breakdown. #17613
+
+### Jsonnet
+
+* [ENHANCEMENT] Add `cache_(frontend|index_queries|chunks|metadata|cardinality|range_vector_splitting)_extended_options` to specify memcached extended options. #17682
+
+### Tools
+
+* [ENHANCEMENT] query-tee: Proxy the experimental `/api/v1/search/metadata` endpoint to all backends. #17613
+* [ENHANCEMENT] Distributor: With the experimental `-distributor.merge-duplicate-timeseries` flag enabled, split timeseries that have both float samples and native histograms into one timeseries per run of samples of the same type, in timestamp order. The Remote-Write 2.0 specification doesn't allow such timeseries, and the ingester appends the float samples of a timeseries before its native histograms, so it could drop samples as out of order. The new `cortex_distributor_split_timeseries_with_floats_and_histograms_total` metric counts the split timeseries. #17729
+
+
 ## 3.3.0-rc.0
 
 ### Grafana Mimir

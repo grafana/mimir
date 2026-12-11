@@ -4703,7 +4703,9 @@ The `limits` block configures default and per-tenant limits imposed by component
 # (experimental) Merge timeseries that share the same label set and created
 # timestamp within a single write request, so that duplicate samples within that
 # same request are deduplicated and counted in cortex_discarded_samples_total
-# instead of being silently dropped by ingesters.
+# instead of being silently dropped by ingesters. It also splits timeseries that
+# have both float samples and native histograms into separate timeseries, in
+# timestamp order.
 # CLI flag: -distributor.merge-duplicate-timeseries
 [merge_duplicate_timeseries: <boolean> | default = false]
 
