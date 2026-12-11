@@ -1789,7 +1789,7 @@ func TestMergeQueryable_SearchLabelValuesHandler_SyntheticIDLabel_ScoreCursor(t 
 	const path = "/api/v1/search/label_values"
 	const orgID = "a_b|aab|ab|abab|ba|bab|xab|zz"
 
-	query := path + "?label=" + defaultTenantLabel + "&search_expr=ab&fuzz_alg=subsequence&sort_by=score&include_score=true"
+	query := path + "?label=" + defaultTenantLabel + "&search=ab&algorithm=subsequence&sort_by=score&include_score=true"
 	want, pages := walkSearchCursor(t, h, orgID, path, query+"&limit=0")
 	require.Equal(t, 1, pages)
 	// ba and zz don't match.
@@ -1920,7 +1920,7 @@ func TestMergeQueryable_SearchHandlers_SmallestTenantLimitLowersHintsLimit(t *te
 			upstream.hintsLimits = map[string]int{}
 			upstream.mu.Unlock()
 
-			r := httptest.NewRequest(http.MethodGet, "/api/v1/search/label_names?search[]=x&fuzz_alg=substring&limit="+limit, nil)
+			r := httptest.NewRequest(http.MethodGet, "/api/v1/search/label_names?search=x&algorithm=substring&limit="+limit, nil)
 			r = r.WithContext(user.InjectOrgID(t.Context(), "t1|t2|t3"))
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
@@ -1957,9 +1957,9 @@ func TestMergeQueryable_SearchHandlers_CursorWithUnequalTenantLimits(t *testing.
 		key     string
 		handler http.Handler
 	}{
-		{path: "/api/v1/search/label_names", query: "search[]=x", key: "name", handler: querier.SearchLabelNamesHandler(q, cfg, limits)},
-		{path: "/api/v1/search/label_values", query: "label=job&search[]=x", key: "value", handler: querier.SearchLabelValuesHandler(q, cfg, limits)},
-		{path: "/api/v1/search/metric_names", query: "search[]=x", key: "name", handler: querier.SearchMetricNamesHandler(q, cfg, limits, log.NewNopLogger())},
+		{path: "/api/v1/search/label_names", query: "search=x", key: "name", handler: querier.SearchLabelNamesHandler(q, cfg, limits)},
+		{path: "/api/v1/search/label_values", query: "label=job&search=x", key: "value", handler: querier.SearchLabelValuesHandler(q, cfg, limits)},
+		{path: "/api/v1/search/metric_names", query: "search=x", key: "name", handler: querier.SearchMetricNamesHandler(q, cfg, limits, log.NewNopLogger())},
 	}
 	for _, ep := range endpoints {
 		// Every substring match scores 1, so score order is value order.
@@ -1974,7 +1974,7 @@ func TestMergeQueryable_SearchHandlers_CursorWithUnequalTenantLimits(t *testing.
 					sortParams = "&sort_by=score"
 				}
 				var got []string
-				target := ep.path + "?" + ep.query + "&fuzz_alg=substring&limit=100" + sortParams
+				target := ep.path + "?" + ep.query + "&algorithm=substring&limit=100" + sortParams
 				for pages := 1; ; pages++ {
 					require.LessOrEqual(t, pages, len(want), "the cursor walk did not end")
 					r := httptest.NewRequest(http.MethodGet, target, nil)
@@ -2030,13 +2030,13 @@ func TestMergeQueryable_SearchHandlers_ScoreCursorAcrossTenants(t *testing.T) {
 		key     string
 		handler http.Handler
 	}{
-		{path: "/api/v1/search/label_names", query: "search_expr=ab", key: "name", handler: querier.SearchLabelNamesHandler(q, cfg, limits)},
-		{path: "/api/v1/search/label_values", query: "label=job&search_expr=ab", key: "value", handler: querier.SearchLabelValuesHandler(q, cfg, limits)},
-		{path: "/api/v1/search/metric_names", query: "search_expr=ab", key: "name", handler: querier.SearchMetricNamesHandler(q, cfg, limits, log.NewNopLogger())},
+		{path: "/api/v1/search/label_names", query: "search=ab", key: "name", handler: querier.SearchLabelNamesHandler(q, cfg, limits)},
+		{path: "/api/v1/search/label_values", query: "label=job&search=ab", key: "value", handler: querier.SearchLabelValuesHandler(q, cfg, limits)},
+		{path: "/api/v1/search/metric_names", query: "search=ab", key: "name", handler: querier.SearchMetricNamesHandler(q, cfg, limits, log.NewNopLogger())},
 	}
 	for _, ep := range endpoints {
 		t.Run(strings.TrimPrefix(ep.path, "/api/v1/search/"), func(t *testing.T) {
-			query := ep.path + "?" + ep.query + "&fuzz_alg=subsequence&sort_by=score&include_score=true"
+			query := ep.path + "?" + ep.query + "&algorithm=subsequence&sort_by=score&include_score=true"
 			want, pages := walkSearchCursor(t, ep.handler, "t1|t2", ep.path, query+"&limit=0")
 			require.Equal(t, 1, pages)
 			// zz doesn't match, and the merge returns ab once.
@@ -2095,13 +2095,13 @@ func TestMergeQueryable_SearchHandlers_WarnWhenSmallestTenantLimitLowersPage(t *
 		},
 		"match[] excludes the tenant with the smallest limit": {
 			handler:      querier.SearchLabelNamesHandler(q, cfg, limits),
-			target:       "/api/v1/search/label_names?search[]=x&fuzz_alg=substring&limit=10&match[]=" + url.QueryEscape(`{`+defaultTenantLabel+`="t2"}`),
+			target:       "/api/v1/search/label_names?search=x&algorithm=substring&limit=10&match[]=" + url.QueryEscape(`{`+defaultTenantLabel+`="t2"}`),
 			wantValues:   []string{"xc", "xd"},
 			wantWarnings: []string{handlerWarning},
 		},
 		"a source reports the same limit": {
 			handler:    querier.SearchLabelNamesHandler(q, cfg, limits),
-			target:     "/api/v1/search/label_names?search[]=x&fuzz_alg=substring&limit=10",
+			target:     "/api/v1/search/label_names?search=x&algorithm=substring&limit=10",
 			wantValues: []string{"xa", "xb"},
 			// clampSearchLimit sets the hints limit to the smallest limit + 1, and t1 clamps it.
 			wantWarnings: []string{querier.NewMaxLimitError(3, 2, validation.MaxLabelNamesLimitFlag).Error()},

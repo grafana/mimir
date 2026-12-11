@@ -53,10 +53,6 @@ const (
 	// usefully exceed the largest reasonable in-flight result count.
 	maxSearchBatchSize = 10000
 
-	// maxSearchTermsPerRequest caps the number of search[] query parameters
-	// a single request may carry; matches the 32-term upstream cap.
-	maxSearchTermsPerRequest = 32
-
 	// maxSearchMatchersPerRequest caps the number of match[] selectors. Each
 	// selector is a separate search on every ingester and store-gateway.
 	// Prometheus has no such cap.
@@ -64,23 +60,26 @@ const (
 
 	// searchCursorVersion is the version of the cursor payload. A server
 	// rejects any other version. A new field must decode from an older cursor
-	// to the old behavior, so its zero value must mean the old default. Any
-	// other change must bump the version.
+	// to the old behavior, so its zero value must mean the old default. A
+	// change to the meaning of a field must bump the version.
 	//
-	// A server also rejects a cursor with an unknown field. So a release that
-	// adds a field or a version must only accept it. A later release can
+	// A server also rejects a cursor with an unknown field, so a renamed or
+	// removed field fails an older cursor without a bump. A release that adds
+	// a field or a version must therefore only accept it. A later release can
 	// issue it. Otherwise, during a rolling upgrade, a querier that runs the
 	// earlier release rejects the cursor of the next page. The exception is a
 	// field that only a new kind of cursor carries, such as sort_by and
 	// score_after. The earlier release cannot resume that kind of search, so
 	// it rejects only those cursors. The client then sends the first request
-	// again.
-	// Matches Prometheus PR #20555.
+	// again. The rename to search, algorithm and threshold breaks this rule on
+	// purpose: during that upgrade, each release rejects the cursors of the
+	// other.
+	// Matches Prometheus PRs #20555 and #20791.
 	searchCursorVersion = 1
 
 	// maxSearchCursorBytes caps the encoded cursor, which bounds the work to
-	// decode one. The cursor holds every match[] selector, search[] term and
-	// search_expr of the request, so the server omits next_cursor for a
+	// decode one. The cursor holds every match[] selector and the search
+	// expression of the request, so the server omits next_cursor for a
 	// request whose cursor would be longer. Matches Prometheus PR #20555.
 	maxSearchCursorBytes = 16 << 10
 
@@ -94,8 +93,8 @@ const (
 // The trailer warnings for a page that has more results but no next_cursor.
 // They match Prometheus PR #20555.
 var (
-	errSearchCursorTooLarge   = fmt.Errorf("next_cursor omitted: the cursor for this search exceeds %d bytes; narrow match[], search[] or search_expr to paginate", maxSearchCursorBytes)
-	errSearchCursorNotUTF8    = errors.New("next_cursor omitted: a matcher, search term, search expression, label or result of this search is not valid UTF-8")
+	errSearchCursorTooLarge   = fmt.Errorf("next_cursor omitted: the cursor for this search exceeds %d bytes; narrow match[] or search to paginate", maxSearchCursorBytes)
+	errSearchCursorNotUTF8    = errors.New("next_cursor omitted: a matcher, search expression, label or result of this search is not valid UTF-8")
 	errSearchCursorEmptyValue = errors.New("next_cursor omitted: the last result of this page is an empty string")
 )
 
@@ -106,11 +105,10 @@ var (
 // parameter, and has no signal to correct the request. The handlers do not reject an unknown parameter, because the
 // Grafana Prometheus data source adds its custom query parameters to every request.
 var searchRequestParams = map[string]struct{}{
-	"search[]":         {},
-	"search_expr":      {},
+	"search":           {},
 	"case_sensitive":   {},
-	"fuzz_alg":         {},
-	"fuzz_threshold":   {},
+	"algorithm":        {},
+	"threshold":        {},
 	"sort_by":          {},
 	"sort_dir":         {},
 	"limit":            {},
@@ -297,10 +295,9 @@ type searchRequest struct {
 
 // parseSearchRequest reads the HTTP request and builds a searchRequest.
 // endpoint is one of the searchEndpoint* names. On the label-values endpoint
-// the `label` parameter is mandatory and search[] and search_expr are
-// optional. defaultTimeRange is the per-tenant metadata default time range; 0
-// keeps the one hour default. Returns a wrapped error suitable for surfacing
-// as HTTP 400.
+// the `label` parameter is mandatory and search is optional. defaultTimeRange
+// is the per-tenant metadata default time range; 0 keeps the one hour default.
+// Returns a wrapped error suitable for surfacing as HTTP 400.
 func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.Duration) (_ *searchRequest, err error) {
 	if err := r.ParseForm(); err != nil {
 		return nil, fmt.Errorf("parse form: %w", err)
@@ -336,33 +333,16 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		}()
 	}
 
-	// Search terms (search[]). Capped at maxSearchTermsPerRequest to bound
-	// per-request filter construction cost; matches Prometheus PR #18573.
-	terms := q["search[]"]
-	if len(terms) > maxSearchTermsPerRequest {
-		return nil, fmt.Errorf("too many search[] terms: got %d, maximum is %d", len(terms), maxSearchTermsPerRequest)
-	}
-	if !allValidUTF8(terms) {
-		return nil, errors.New("invalid search[] term: not valid UTF-8")
-	}
-
-	// Only the first search_expr value counts, and an empty one counts as
-	// absent. Matches Prometheus PR #20460.
-	expression := q.Get("search_expr")
+	// Only the first search value counts, and an empty one counts as absent.
+	// Matches Prometheus PR #20791.
+	expression := q.Get("search")
 	if !utf8.ValidString(expression) {
-		return nil, errors.New("invalid search_expr: not valid UTF-8")
-	}
-	if expression != "" {
-		// Prometheus skips empty search[] terms, so they do not conflict.
-		if slices.ContainsFunc(terms, func(t string) bool { return t != "" }) {
-			return nil, errors.New("search[] and search_expr are mutually exclusive")
-		}
-		terms = nil
+		return nil, errors.New("invalid search: not valid UTF-8")
 	}
 	// Without a search, metric_names and label_names would list every
 	// candidate, so a misspelled search parameter would look like a search.
-	if !labelValues && len(terms) == 0 && expression == "" {
-		return nil, errors.New("a search[] or search_expr parameter is required")
+	if !labelValues && expression == "" {
+		return nil, errors.New("a search parameter is required")
 	}
 
 	// Case sensitivity defaults to true per Prometheus URL polarity.
@@ -371,13 +351,13 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		return nil, err
 	}
 
-	// Fuzz algorithm (default subsequence). Prometheus PR #20460 has no
-	// substring or substring_left.
+	// Matching algorithm (default subsequence). The values and the error
+	// text match Prometheus PR #20791.
 	alg := streaminglabelvalues.FuzzAlgSubsequence
-	fuzzAlg := q.Get("fuzz_alg")
-	switch fuzzAlg {
+	algorithm := q.Get("algorithm")
+	switch algorithm {
 	case "":
-		fuzzAlg = "subsequence"
+		algorithm = "subsequence"
 	case "subsequence":
 		// keep default
 	case "jarowinkler":
@@ -387,18 +367,15 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 	case "substring_left":
 		alg = streaminglabelvalues.FuzzAlgSubstringLeft
 	default:
-		return nil, fmt.Errorf("invalid fuzz_alg %q (allowed: subsequence, jarowinkler, substring, substring_left)", q.Get("fuzz_alg"))
+		return nil, fmt.Errorf("unsupported algorithm %q: must be one of [subsequence jarowinkler substring substring_left]", algorithm)
 	}
 
-	// Fuzz threshold (int 0-100, default 0).
+	// Threshold (int 0-100, default 0).
 	threshold := 0
-	if v := q.Get("fuzz_threshold"); v != "" {
+	if v := q.Get("threshold"); v != "" {
 		parsed, err := strconv.Atoi(v)
-		if err != nil {
-			return nil, fmt.Errorf("invalid fuzz_threshold: %w", err)
-		}
-		if parsed < 0 || parsed > 100 {
-			return nil, fmt.Errorf("invalid fuzz_threshold: got %v but must be between 0 and 100", parsed)
+		if err != nil || parsed < 0 || parsed > 100 {
+			return nil, fmt.Errorf("invalid threshold %q: must be 0-100", v)
 		}
 		threshold = parsed
 	}
@@ -409,10 +386,9 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		sortBy = "alpha"
 	}
 	// sort_by=score sorts by relevance score, which is only meaningful when
-	// search[] terms or a search_expr produce the scores. Matches Prometheus
-	// PR #20460.
-	if sortBy == "score" && len(terms) == 0 && expression == "" {
-		return nil, errors.New("sort_by=score requires search[] or search_expr to be set")
+	// a search produces the scores. Matches Prometheus PR #20791.
+	if sortBy == "score" && expression == "" {
+		return nil, errors.New("sort_by=score requires search to be set")
 	}
 	sortDir := q.Get("sort_dir")
 	if sortDir == "" {
@@ -499,14 +475,11 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		return nil, err
 	}
 
-	// The handler validates every other field above, so with an expression
-	// only the expression can fail here.
-	params, err := streaminglabelvalues.NewTermsOrExpressionParams(terms, expression, caseSensitive, alg, threshold)
+	// The handler validates every other field above, so only the expression
+	// can fail here.
+	params, err := streaminglabelvalues.NewTermsOrExpressionParams(nil, expression, caseSensitive, alg, threshold)
 	if err != nil {
-		if expression != "" {
-			return nil, fmt.Errorf("invalid search_expr: %w", err)
-		}
-		return nil, fmt.Errorf("invalid search params: %w", err)
+		return nil, fmt.Errorf("invalid search: %w", err)
 	}
 	if cursor != nil {
 		var scoreAfter float64
@@ -547,10 +520,9 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		Version:       searchCursorVersion,
 		Endpoint:      endpoint,
 		Match:         q["match[]"],
-		Search:        terms,
-		SearchExpr:    expression,
-		FuzzThreshold: threshold,
-		FuzzAlg:       fuzzAlg,
+		Search:        expression,
+		Threshold:     threshold,
+		Algorithm:     algorithm,
 		CaseSensitive: caseSensitive,
 		SortDir:       sortDir,
 		IncludeScore:  includeScore,
@@ -600,10 +572,9 @@ type searchCursor struct {
 	Version         int      `json:"v"`
 	Endpoint        string   `json:"endpoint"`
 	Match           []string `json:"match,omitempty"`
-	Search          []string `json:"search,omitempty"`
-	SearchExpr      string   `json:"search_expr,omitempty"`
-	FuzzThreshold   int      `json:"fuzz_threshold"`
-	FuzzAlg         string   `json:"fuzz_alg"`
+	Search          string   `json:"search,omitempty"`
+	Threshold       int      `json:"threshold"`
+	Algorithm       string   `json:"algorithm"`
 	CaseSensitive   bool     `json:"case_sensitive"`
 	SortBy          string   `json:"sort_by,omitempty"` // Empty or "score".
 	SortDir         string   `json:"sort_dir"`          // Empty for sort_by=score.
@@ -711,8 +682,8 @@ func decodeSearchCursor(form url.Values, endpoint string) (*searchCursor, error)
 // values.
 func (c *searchCursor) formValues() url.Values {
 	v := url.Values{
-		"fuzz_threshold": {strconv.Itoa(c.FuzzThreshold)},
-		"fuzz_alg":       {c.FuzzAlg},
+		"threshold":      {strconv.Itoa(c.Threshold)},
+		"algorithm":      {c.Algorithm},
 		"case_sensitive": {strconv.FormatBool(c.CaseSensitive)},
 		"include_score":  {strconv.FormatBool(c.IncludeScore)},
 		"limit":          {strconv.Itoa(c.Limit)},
@@ -727,11 +698,8 @@ func (c *searchCursor) formValues() url.Values {
 	if len(c.Match) > 0 {
 		v["match[]"] = c.Match
 	}
-	if len(c.Search) > 0 {
-		v["search[]"] = c.Search
-	}
-	if c.SearchExpr != "" {
-		v["search_expr"] = []string{c.SearchExpr}
+	if c.Search != "" {
+		v["search"] = []string{c.Search}
 	}
 	if c.IncludeMetadata {
 		v["include_metadata"] = []string{"true"}
@@ -755,7 +723,7 @@ func encodeSearchCursor(c searchCursor, resumeAfter string, scoreAfter float64) 
 	if c.SortBy == "score" {
 		c.ScoreAfter = &scoreAfter
 	}
-	if !utf8.ValidString(c.ResumeAfter) || !utf8.ValidString(c.Label) || !utf8.ValidString(c.SearchExpr) || !allValidUTF8(c.Match) || !allValidUTF8(c.Search) {
+	if !utf8.ValidString(c.ResumeAfter) || !utf8.ValidString(c.Label) || !utf8.ValidString(c.Search) || !allValidUTF8(c.Match) {
 		return "", errSearchCursorNotUTF8
 	}
 	var buf bytes.Buffer
