@@ -193,12 +193,12 @@ func TestParseLaneRequests(t *testing.T) {
 	compaction := compactorschedulerpb.LANE_COMPACTION
 	planning := compactorschedulerpb.LANE_PLAN
 
-	jobTypes := func(requests []*compactorschedulerpb.LaneRequest) []compactorschedulerpb.Lane {
-		types := make([]compactorschedulerpb.Lane, len(requests))
+	lanes := func(requests []*compactorschedulerpb.LaneRequest) []compactorschedulerpb.Lane {
+		lanes := make([]compactorschedulerpb.Lane, len(requests))
 		for i, r := range requests {
-			types[i] = r.Lane
+			lanes[i] = r.Lane
 		}
-		return types
+		return lanes
 	}
 
 	cases := map[string]struct {
@@ -244,7 +244,7 @@ func TestParseLaneRequests(t *testing.T) {
 			input:   flagext.StringSliceCSV{"plan+plan"},
 			wantErr: true,
 		},
-		"unknown job type rejected": {
+		"unknown lane rejected": {
 			input:   flagext.StringSliceCSV{"unknown"},
 			wantErr: true,
 		},
@@ -260,7 +260,7 @@ func TestParseLaneRequests(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, result, len(tc.workers))
 			for i, worker := range tc.workers {
-				require.Equal(t, worker, jobTypes(result[i]))
+				require.Equal(t, worker, lanes(result[i]))
 			}
 		})
 	}

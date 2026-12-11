@@ -125,7 +125,7 @@ func (cfg *SchedulerClientConfig) RegisterFlags(f *flag.FlagSet) {
 	f.DurationVar(&cfg.TerminatingFinalStatusTimeout, flagPrefix+"terminating-final-status-timeout", 30*time.Second, "Timeout for sending a final job status update to the scheduler when the parent context is canceled (e.g. during shutdown).")
 	f.BoolVar(&cfg.EnableInterruptedReassign, flagPrefix+"enable-interrupted-reassign", true, "Report a distinct job update status to the scheduler when a job is interrupted (e.g., clean shutdown).")
 	cfg.Lanes = flagext.StringSliceCSV{"compact+plan", "plan"}
-	f.Var(&cfg.Lanes, flagPrefix+"lanes", "Lanes to request for each worker goroutine. Each entry is a '+'-separated list of job types in priority order.")
+	f.Var(&cfg.Lanes, flagPrefix+"lanes", "Lanes to request for each worker goroutine. Each entry is a '+'-separated list of lanes in priority order.")
 	cfg.GRPCClientConfig.RegisterFlagsWithPrefix(flagPrefix+"grpc-client-config", f)
 	cfg.MetadataCacheConfig.RegisterFlagsWithPrefix(f, flagPrefix+"metadata-cache.")
 }
@@ -255,7 +255,7 @@ func newSchedulerExecutor(cfg SchedulerClientConfig, logger log.Logger, invalidC
 
 // parseLaneRequests parses the requested lanes for each goroutine.
 // An example value is compact+plan,plan
-// '+' separates multiple job types per goroutine, and ',' separates goroutines.
+// '+' separates multiple lanes per goroutine, and ',' separates goroutines.
 func parseLaneRequests(configuredLanes flagext.StringSliceCSV) ([][]*compactorschedulerpb.LaneRequest, error) {
 	if len(configuredLanes) == 0 {
 		return nil, fmt.Errorf("invalid empty lane configuration")
@@ -271,7 +271,7 @@ func parseLaneRequests(configuredLanes flagext.StringSliceCSV) ([][]*compactorsc
 		seen := make(map[string]struct{}, len(split))
 		for _, lane := range split {
 			if _, ok := seen[lane]; ok {
-				return nil, fmt.Errorf("duplicate job type %q in lane configuration: %q", lane, workerLane)
+				return nil, fmt.Errorf("duplicate lane %q in lane configuration: %q", lane, workerLane)
 			}
 			seen[lane] = struct{}{}
 			switch lane {
@@ -280,7 +280,7 @@ func parseLaneRequests(configuredLanes flagext.StringSliceCSV) ([][]*compactorsc
 			case "compact":
 				requests = append(requests, &compactorschedulerpb.LaneRequest{Lane: compactorschedulerpb.LANE_COMPACTION})
 			default:
-				return nil, fmt.Errorf("unknown job type in lane configuration: %q", lane)
+				return nil, fmt.Errorf("unknown lane in lane configuration: %q", lane)
 			}
 		}
 		combined = append(combined, requests)
