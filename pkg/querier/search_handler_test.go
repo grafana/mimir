@@ -2424,7 +2424,7 @@ func TestSearchHandlers_ScoreCursorPagination(t *testing.T) {
 
 func TestCheckSearchLimit(t *testing.T) {
 	limits := validation.MockOverrides(func(_ *validation.Limits, tenantLimits map[string]*validation.Limits) {
-		for tenantID, v := range map[string]int{"five": 5, "three": 3, "unlimited": 0} {
+		for tenantID, v := range map[string]int{"five": 5, "three": 3, "fivehundred": 500, "unlimited": 0} {
 			l := validation.MockDefaultLimits()
 			l.MaxSearchLimit = v
 			tenantLimits[tenantID] = l
@@ -2444,6 +2444,7 @@ func TestCheckSearchLimit(t *testing.T) {
 		"limit equal to the maximum":         {orgID: "five", limit: 5, limitSet: true, wantLimit: 5},
 		"limit below the maximum":            {orgID: "five", limit: 4, limitSet: true, wantLimit: 4},
 		"default limit gets the maximum":     {orgID: "five", limit: searchDefaultLimit, wantLimit: 5},
+		"default limit below the maximum":    {orgID: "fivehundred", limit: searchDefaultLimit, wantLimit: searchDefaultLimit},
 		"smallest maximum of the tenants":    {orgID: "five|three", limit: 4, limitSet: true, wantLimit: 4, wantErr: tooLarge(4, 3)},
 		"unlimited tenant does not count":    {orgID: "unlimited|three", limit: searchDefaultLimit, wantLimit: 3},
 		"unlimited tenant keeps the limit":   {orgID: "unlimited", limit: 1_000_000, limitSet: true, wantLimit: 1_000_000},

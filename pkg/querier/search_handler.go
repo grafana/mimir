@@ -991,7 +991,8 @@ func dispatchSearchOverMatcherSets(matcherSets [][]*labels.Matcher, hints *stora
 // checkSearchLimit applies the smallest non-zero maxLimit of the request
 // tenants, as Prometheus applies --web.search.max-limit. A request with a
 // larger limit parameter gets an error. A request without the limit parameter
-// gets the maximum as its limit, and so does its next_cursor.
+// has the default limit of 100. When the maximum is smaller, the request and
+// its next_cursor get the maximum as their limit.
 //
 // It also returns the error of tenant.TenantIDs. The caller returns each error
 // as HTTP 400, as searcherForRequest does.
