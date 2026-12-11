@@ -247,6 +247,8 @@ func (p *PreallocTimeseries) DeleteExemplarByMovingLast(ix int) {
 	if ix < last {
 		p.Exemplars[ix] = p.Exemplars[last]
 	}
+	// Zero the vacated slot so its labels don't retain the request buffer or alias p.Exemplars[ix].Labels.
+	p.Exemplars[last] = Exemplar{}
 	p.Exemplars = p.Exemplars[:last]
 	p.clearUnmarshalData()
 }

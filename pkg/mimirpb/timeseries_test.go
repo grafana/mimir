@@ -750,6 +750,48 @@ func TestClearExemplars(t *testing.T) {
 	})
 }
 
+func TestPreallocTimeseries_DeleteExemplarByMovingLast(t *testing.T) {
+	newExemplar := func(traceID string) Exemplar {
+		return Exemplar{Labels: []LabelAdapter{{Name: "trace_id", Value: traceID}}, Value: 1, TimestampMs: 1}
+	}
+
+	t.Run("zeroes vacated slot", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			delete int
+			want   []Exemplar
+		}{
+			{"middle", 1, []Exemplar{newExemplar("x"), newExemplar("z")}},
+			{"last", 2, []Exemplar{newExemplar("x"), newExemplar("y")}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				backing := []Exemplar{newExemplar("x"), newExemplar("y"), newExemplar("z")}
+				p := PreallocTimeseries{TimeSeries: &TimeSeries{Exemplars: backing}}
+
+				p.DeleteExemplarByMovingLast(tc.delete)
+
+				assert.Equal(t, tc.want, p.Exemplars)
+				assert.Equal(t, Exemplar{}, backing[2])
+			})
+		}
+	})
+
+	t.Run("does not alias labels on subsequent DeepCopyTimeseries", func(t *testing.T) {
+		dst := PreallocTimeseries{TimeSeries: &TimeSeries{Exemplars: []Exemplar{newExemplar("x"), newExemplar("y"), newExemplar("z")}}}
+		dst.DeleteExemplarByMovingLast(1)
+		ClearExemplars(dst.TimeSeries)
+
+		src := PreallocTimeseries{TimeSeries: &TimeSeries{
+			Labels:    []LabelAdapter{{Name: "__name__", Value: "series"}},
+			Exemplars: []Exemplar{newExemplar("a"), newExemplar("b"), newExemplar("c")},
+		}}
+
+		dst = DeepCopyTimeseries(dst, src, false, true)
+
+		assert.Equal(t, src.Exemplars, dst.Exemplars)
+	})
+}
+
 func TestSortExemplars(t *testing.T) {
 	t.Run("should sort TimeSeries.Exemplars in order", func(t *testing.T) {
 		p := PreallocTimeseries{

@@ -902,3 +902,13 @@ func makeTestRW2WriteRequest(syms *rw2util.SymbolTableBuilder) *WriteRequest {
 
 	return req
 }
+
+func TestResetSymbolsPage(t *testing.T) {
+	page := &[]string{"__name__", "foobar"}
+
+	got := resetSymbolsPage(page)
+
+	require.Same(t, page, got)
+	require.Empty(t, *page)
+	require.Equal(t, []string{"", ""}, (*page)[:2])
+}

@@ -50,11 +50,18 @@ func (ps *rw2PagedSymbols) append(symbol string) {
 
 func (ps *rw2PagedSymbols) releasePages() {
 	for _, page := range ps.pages {
-		*page = (*page)[:0]
-		rw2PagedSymbolsPool.Put(page)
+		rw2PagedSymbolsPool.Put(resetSymbolsPage(page))
 	}
 	ps.pages = nil
 	ps.count = 0
+}
+
+// resetSymbolsPage clears the symbols in page, which are yolo strings pointing into the
+// request buffer, and returns it with zero length.
+func resetSymbolsPage(page *[]string) *[]string {
+	clear(*page)
+	*page = (*page)[:0]
+	return page
 }
 
 func (ps *rw2PagedSymbols) get(ref uint32) (string, error) {
