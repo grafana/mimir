@@ -412,8 +412,7 @@ func TestSearchLabelNamesHandler_ReturnedIsZeroForNoResults(t *testing.T) {
 
 // TestSearchLabelNamesHandler_HintsLimitIsLimitPlusOne pins that the
 // downstream Searcher sees hints.Limit set to userLimit+1 so the +1
-// probe survives all the way to the iterator. limit=0 ("no limit") is
-// passed through as hints.Limit=0.
+// probe survives all the way to the iterator.
 func TestSearchLabelNamesHandler_HintsLimitIsLimitPlusOne(t *testing.T) {
 	mq := &searchMockQuerier{
 		namesFn: func(_ *streaminglabelvalues.Params, _ *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
@@ -425,10 +424,6 @@ func TestSearchLabelNamesHandler_HintsLimitIsLimitPlusOne(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a&limit=50"))
 	assert.Equal(t, 51, mq.lastHints.Limit, "user limit must arrive at the searcher as limit+1 (the has_more probe)")
-
-	w = httptest.NewRecorder()
-	h.ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a&limit=0"))
-	assert.Equal(t, 0, mq.lastHints.Limit, "limit=0 (no limit) must pass through unchanged — no probe added")
 }
 
 // TestSearchLabelNamesHandler_HintsLimitAtMaxIntDoesNotOverflow pins
@@ -445,6 +440,7 @@ func TestSearchLabelNamesHandler_HintsLimitAtMaxIntDoesNotOverflow(t *testing.T)
 
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, newSearchHandlerRequest(t, fmt.Sprintf("/api/v1/search/label_names?search[]=a&limit=%d", math.MaxInt)))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, math.MaxInt, mq.lastHints.Limit,
 		"limit=math.MaxInt must not wrap to a negative hints.Limit")
 }
@@ -467,87 +463,8 @@ func TestSearchLabelNamesHandler_WarningsRideOnTrailer(t *testing.T) {
 	warnsField := trailer["warnings"].([]any)
 	require.Len(t, warnsField, 1)
 	assert.Equal(t, "source-warning", warnsField[0])
-	// An arbitrary warning must NOT flip has_more — only the
-	// MaxLimitError clamp warning signals truncation.
+	// A warning must not flip has_more. Only the probe record sets it.
 	assert.Equal(t, false, trailer["has_more"])
-}
-
-// TestSearchLabelNamesHandler_HasMoreWhenClampFires pins the fix for the
-// case where a per-tenant max-label-names ceiling clamps the request
-// limit below what the client asked for: emitted < req.hints.Limit but
-// the result set was still truncated, so has_more must be true.
-func TestSearchLabelNamesHandler_HasMoreWhenClampFires(t *testing.T) {
-	var warns annotations.Annotations
-	warns.Add(NewMaxLimitError(10_000, 5, validation.MaxLabelNamesLimitFlag))
-	results := []storage.SearchResult{sr("a", 1), sr("b", 1), sr("c", 1), sr("d", 1), sr("e", 1)}
-	mq := &searchMockQuerier{
-		namesFn: func(_ *streaminglabelvalues.Params, _ *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
-			return storage.NewSearchResultSetFromSlice(results, warns)
-		},
-	}
-	h := SearchLabelNamesHandler(newSearchMockQueryable(mq), enabledSearchConfig(), validation.MockDefaultOverrides())
-
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a&limit=10000"))
-
-	lines := drainNDJSON(t, w.Body.String())
-	trailer := lines[len(lines)-1]
-	assert.Equal(t, "success", trailer["status"])
-	assert.Equal(t, true, trailer["has_more"],
-		"clamp warning must flip has_more even when emitted (%d) < requested limit", len(results))
-	assert.Equal(t, float64(len(results)), trailer["returned"])
-	warnsField := trailer["warnings"].([]any)
-	require.Len(t, warnsField, 1)
-	assert.Contains(t, warnsField[0], validation.MaxLabelNamesLimitFlag)
-}
-
-// TestSearchLabelValuesHandler_HasMoreWhenClampFires mirrors the label-
-// names test for the label-values path.
-func TestSearchLabelValuesHandler_HasMoreWhenClampFires(t *testing.T) {
-	var warns annotations.Annotations
-	warns.Add(NewMaxLimitError(10_000, 5, validation.MaxLabelValuesLimitFlag))
-	results := []storage.SearchResult{sr("a", 1), sr("b", 1), sr("c", 1), sr("d", 1), sr("e", 1)}
-	mq := &searchMockQuerier{
-		valuesFn: func(_ string, _ *streaminglabelvalues.Params, _ *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
-			return storage.NewSearchResultSetFromSlice(results, warns)
-		},
-	}
-	h := SearchLabelValuesHandler(newSearchMockQueryable(mq), enabledSearchConfig(), validation.MockDefaultOverrides())
-
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/label_values?label=instance&limit=10000"))
-
-	lines := drainNDJSON(t, w.Body.String())
-	trailer := lines[len(lines)-1]
-	assert.Equal(t, "success", trailer["status"])
-	assert.Equal(t, true, trailer["has_more"],
-		"clamp warning must flip has_more even when emitted (%d) < requested limit", len(results))
-	warnsField := trailer["warnings"].([]any)
-	require.Len(t, warnsField, 1)
-	assert.Contains(t, warnsField[0], validation.MaxLabelValuesLimitFlag)
-}
-
-// TestSearchLabelNamesHandler_UnrelatedLimitErrorDoesNotFlipHasMore pins
-// that LimitErrors *other* than the MaxLimitError search clamps (e.g. a
-// series-query length limit) do not flip has_more — only the search
-// clamps signal label-list truncation.
-func TestSearchLabelNamesHandler_UnrelatedLimitErrorDoesNotFlipHasMore(t *testing.T) {
-	var warns annotations.Annotations
-	warns.Add(NewMaxLimitError(10_000, 5, validation.MaxSeriesQueryLimitFlag))
-	mq := &searchMockQuerier{
-		namesFn: func(_ *streaminglabelvalues.Params, _ *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
-			return storage.NewSearchResultSetFromSlice([]storage.SearchResult{sr("a", 1.0)}, warns)
-		},
-	}
-	h := SearchLabelNamesHandler(newSearchMockQueryable(mq), enabledSearchConfig(), validation.MockDefaultOverrides())
-
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/label_names?search[]=a&limit=100"))
-
-	lines := drainNDJSON(t, w.Body.String())
-	trailer := lines[len(lines)-1]
-	assert.Equal(t, false, trailer["has_more"],
-		"non-search MaxLimitError must not be treated as a search-result truncation signal")
 }
 
 // TestSearchHandlers_ResultJSONKey verifies that the wire-format JSON response conforms to spec.
@@ -617,92 +534,6 @@ func TestSearchHandlers_ResultJSONKey(t *testing.T) {
 			_, hasAbsent := rec[tc.absentKey]
 			assert.False(t, hasAbsent, "endpoint must not emit %q; that is a different endpoint's contract", tc.absentKey)
 			assert.InDelta(t, 0.9, rec["score"], 1e-9)
-		})
-	}
-}
-
-// TestSearchLabelValuesHandler_HasMoreVsClampWarning exercises the full
-// decision matrix for `has_more` against the per-tenant clamp warning.
-func TestSearchLabelValuesHandler_HasMoreVsClampWarning(t *testing.T) {
-	const resultCount = 5
-
-	tests := []struct {
-		name        string
-		urlLimit    string
-		emitWarning bool
-		tenantCap   int // only meaningful when emitWarning is true
-		wantHasMore bool
-		wantWarning bool
-		why         string
-	}{
-		{
-			name:        "limit=0 result count below tenant cap",
-			urlLimit:    "0",
-			emitWarning: true,
-			tenantCap:   10_000,
-			wantHasMore: false,
-			wantWarning: true,
-			why:         "requested unlimited but although tenant cap exists the result count is below the cap",
-		},
-		{
-			name:        "requested limit under tenant cap",
-			urlLimit:    "100",
-			emitWarning: false,
-			wantHasMore: false,
-			wantWarning: false,
-			why:         "requested limit is below the tenant cap",
-		},
-		{
-			name:        "requested limit over tenant cap",
-			urlLimit:    "200",
-			emitWarning: true,
-			tenantCap:   resultCount,
-			wantHasMore: true,
-			wantWarning: true,
-			//   clampEnforcedMin >= 0 && emitted >= clampEnforcedMin - hasMore=true
-			why: "requested 200 which is above the tenant cap of 5 and there were 5 results.",
-		},
-		{
-			name:        "limit=0 with no tenant cap configured",
-			urlLimit:    "0",
-			emitWarning: false,
-			wantHasMore: false,
-			wantWarning: false,
-			why:         "requested unlimited but there is no tenant cap configured",
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			results := make([]storage.SearchResult, 0, resultCount)
-			for i := 0; i < resultCount; i++ {
-				results = append(results, sr(fmt.Sprintf("v%d", i), 1))
-			}
-			var warns annotations.Annotations
-			if tc.emitWarning {
-				warns.Add(NewMaxLimitError(0, tc.tenantCap, validation.MaxLabelValuesLimitFlag))
-			}
-			mq := &searchMockQuerier{
-				valuesFn: func(_ string, _ *streaminglabelvalues.Params, _ *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
-					return storage.NewSearchResultSetFromSlice(results, warns)
-				},
-			}
-			h := SearchLabelValuesHandler(newSearchMockQueryable(mq), enabledSearchConfig(), validation.MockDefaultOverrides())
-
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/label_values?label=instance&limit="+tc.urlLimit))
-
-			lines := drainNDJSON(t, w.Body.String())
-			trailer := lines[len(lines)-1]
-			assert.Equal(t, "success", trailer["status"])
-			assert.Equal(t, tc.wantHasMore, trailer["has_more"], tc.why)
-
-			warnsField, _ := trailer["warnings"].([]any)
-			if tc.wantWarning {
-				require.Len(t, warnsField, 1, "the clamp warning must always be relayed so clients know a cap was applied")
-				assert.Contains(t, warnsField[0], validation.MaxLabelValuesLimitFlag)
-			} else {
-				assert.Empty(t, warnsField, "no clamp adjustment occurred; trailer must carry no warning")
-			}
 		})
 	}
 }
@@ -1053,6 +884,10 @@ func TestSearchRequestParams_MatchParser(t *testing.T) {
 				}
 				if fn, ok := n.Fun.(*ast.Ident); ok && fn.Name == "decodeSearchCursor" && isQ(n.Args[0]) { // decodeSearchCursor(q, endpoint)
 					read["cursor"] = struct{}{}
+					recognised[n.Args[0].(*ast.Ident)] = true
+				}
+				if fn, ok := n.Fun.(*ast.Ident); ok && fn.Name == "parseSearchLimit" && isQ(n.Args[0]) { // parseSearchLimit(q)
+					read["limit"] = struct{}{}
 					recognised[n.Args[0].(*ast.Ident)] = true
 				}
 			}
@@ -2561,7 +2396,7 @@ func TestSearchHandlers_ScoreCursorPagination(t *testing.T) {
 			mq := cursorSearchMock(values, nil)
 			h := ep.handler(newSearchMockQueryable(mq))
 
-			want, pages := walkSearchPages(t, h, ep.path, ep.path+"?"+query+"&limit=0")
+			want, pages := walkSearchPages(t, h, ep.path, ep.path+"?"+query)
 			require.Equal(t, 1, pages)
 			// The page boundaries must fall both between two scores and
 			// between two values of one score.
@@ -2587,227 +2422,34 @@ func TestSearchHandlers_ScoreCursorPagination(t *testing.T) {
 	}
 }
 
-// clampedSearchMock returns a searchMockQuerier whose searches behave like
-// multiQuerier with a per-tenant limit of maxLimit. Each search returns at most
-// maxLimit values, and warns when it lowers the requested limit. The value of
-// the "s" label in the matchers selects the values of the search.
-func clampedSearchMock(values map[string][]string, maxLimit int) *searchMockQuerier {
-	search := func(params *streaminglabelvalues.Params, hints *storage.SearchHints, flag string, matchers []*labels.Matcher) storage.SearchResultSet {
-		var selected []string
-		for _, m := range matchers {
-			if m.Name == "s" {
-				selected = values[m.Value]
-			}
-		}
-		vs, filter, err := streaminglabelvalues.BuildSortedSearch(selected, params, hints.OrderBy)
-		if err != nil {
-			return storage.ErrSearchResultSet(err)
-		}
-		results, err := storage.ApplySearchHints(context.Background(), vs, &storage.SearchHints{Filter: filter, OrderBy: hints.OrderBy, Limit: maxLimit})
-		if err != nil {
-			return storage.ErrSearchResultSet(err)
-		}
-		var warns annotations.Annotations
-		if hints.Limit == 0 || hints.Limit > maxLimit {
-			warns.Add(NewMaxLimitError(hints.Limit, maxLimit, flag))
-		}
-		return storage.NewSearchResultSetFromSlice(results, warns)
-	}
-	return &searchMockQuerier{
-		namesFn: func(params *streaminglabelvalues.Params, hints *storage.SearchHints, matchers ...*labels.Matcher) storage.SearchResultSet {
-			return search(params, hints, validation.MaxLabelNamesLimitFlag, matchers)
-		},
-		valuesFn: func(_ string, params *streaminglabelvalues.Params, hints *storage.SearchHints, matchers ...*labels.Matcher) storage.SearchResultSet {
-			return search(params, hints, validation.MaxLabelValuesLimitFlag, matchers)
-		},
-	}
-}
-
-func TestSearchHandlers_CursorWithClampedSearches(t *testing.T) {
-	// Each match[] set returns at most 2 values.
-	values := map[string][]string{"A": {"xa", "xz"}, "B": {"xb", "xc", "xd"}}
-	matchA, matchB := "match[]="+url.QueryEscape(`up{s="A"}`), "match[]="+url.QueryEscape(`up{s="B"}`)
-	selections := map[string]struct {
-		match string
-		want  []string
-	}{
-		// A page of xa, xb, xc, xz from the merge would give a cursor after xz,
-		// and skip xd. The probe record sets has_more.
-		"two match[] sets": {match: matchA + "&" + matchB, want: []string{"xa", "xb", "xc", "xd", "xz"}},
-		// The search returns at most 2 values, so no probe record comes back.
-		// Only the clamp warning sets has_more.
-		"one match[] set": {match: matchB, want: []string{"xb", "xc", "xd"}},
-	}
-	const search = "search[]=x&fuzz_alg=substring"
-	endpoints := []struct {
-		name    string
-		path    string
-		query   string
-		key     string
-		handler func(storage.Queryable, *validation.Overrides) http.Handler
-		// setLimit sets only the per-tenant limit that the endpoint uses.
-		setLimit func(*validation.Limits)
-	}{
-		{
-			name:  searchEndpointLabelNames,
-			path:  "/api/v1/search/label_names",
-			query: search,
-			key:   "name",
-			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
-				return SearchLabelNamesHandler(q, enabledSearchConfig(), limits)
-			},
-			setLimit: func(l *validation.Limits) { l.MaxLabelNamesLimit = 2 },
-		},
-		{
-			name:  searchEndpointLabelValues,
-			path:  "/api/v1/search/label_values",
-			query: "label=job&" + search,
-			key:   "value",
-			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
-				return SearchLabelValuesHandler(q, enabledSearchConfig(), limits)
-			},
-			setLimit: func(l *validation.Limits) { l.MaxLabelValuesLimit = 2 },
-		},
-		{
-			name:  searchEndpointMetricNames,
-			path:  "/api/v1/search/metric_names",
-			query: search,
-			key:   "name",
-			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
-				return SearchMetricNamesHandler(q, enabledSearchConfig(), limits, log.NewNopLogger())
-			},
-			setLimit: func(l *validation.Limits) { l.MaxLabelValuesLimit = 2 },
-		},
-	}
-	for selName, sel := range selections {
-		for _, ep := range endpoints {
-			for _, limit := range []string{"100", "0"} {
-				for _, dir := range []string{"asc", "dsc"} {
-					t.Run(selName+"/"+ep.name+"/limit="+limit+"/"+dir, func(t *testing.T) {
-						want := slices.Clone(sel.want)
-						if dir == "dsc" {
-							slices.Reverse(want)
-						}
-						limits := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
-							ep.setLimit(defaults)
-						})
-						h := ep.handler(newSearchMockQueryable(clampedSearchMock(values, 2)), limits)
-
-						var got []string
-						target := ep.path + "?" + ep.query + "&" + sel.match + "&limit=" + limit + "&sort_by=alpha&sort_dir=" + dir
-						for pages := 1; ; pages++ {
-							require.LessOrEqual(t, pages, len(want), "the cursor walk did not end")
-							w := httptest.NewRecorder()
-							h.ServeHTTP(w, newSearchHandlerRequest(t, target))
-							require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-							lines := drainNDJSON(t, w.Body.String())
-							returned := 0
-							for _, ln := range lines[:len(lines)-1] {
-								for _, r := range ln["results"].([]any) {
-									got = append(got, r.(map[string]any)[ep.key].(string))
-									returned++
-								}
-							}
-							assert.LessOrEqual(t, returned, 2, "a page must not pass the per-tenant limit")
-							trailer := lines[len(lines)-1]
-							next, ok := trailer["next_cursor"].(string)
-							assert.Equal(t, ok, trailer["has_more"], "has_more must come with next_cursor")
-							if !ok {
-								break
-							}
-							target = ep.path + "?cursor=" + url.QueryEscape(next)
-						}
-						assert.Equal(t, want, got)
-					})
-				}
-			}
-		}
-	}
-}
-
-func TestSearchHandlers_ErrorTrailerHasLimitWarning(t *testing.T) {
-	iterErr := errors.New("iteration failed")
-	results := func(_ *streaminglabelvalues.Params, _ *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
-		return storage.NewSearchResultSetFromSliceAndError([]storage.SearchResult{sr("a", 1)}, nil, iterErr)
-	}
-	valueResults := func(_ string, _ *streaminglabelvalues.Params, _ *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
-		return storage.NewSearchResultSetFromSliceAndError([]storage.SearchResult{sr("a", 1)}, nil, iterErr)
-	}
-	for name, tc := range map[string]struct {
-		handler  func(*validation.Overrides) http.Handler
-		target   string
-		setLimit func(*validation.Limits)
-		flag     string
-	}{
-		"label names": {
-			handler: func(limits *validation.Overrides) http.Handler {
-				return SearchLabelNamesHandler(newSearchMockQueryable(&searchMockQuerier{namesFn: results}), enabledSearchConfig(), limits)
-			},
-			target:   "/api/v1/search/label_names?search[]=a&limit=10",
-			setLimit: func(l *validation.Limits) { l.MaxLabelNamesLimit = 2 },
-			flag:     validation.MaxLabelNamesLimitFlag,
-		},
-		"label values": {
-			handler: func(limits *validation.Overrides) http.Handler {
-				return SearchLabelValuesHandler(newSearchMockQueryable(&searchMockQuerier{valuesFn: valueResults}), enabledSearchConfig(), limits)
-			},
-			target:   "/api/v1/search/label_values?label=job&limit=10",
-			setLimit: func(l *validation.Limits) { l.MaxLabelValuesLimit = 2 },
-			flag:     validation.MaxLabelValuesLimitFlag,
-		},
-		"metric names": {
-			handler: func(limits *validation.Overrides) http.Handler {
-				return SearchMetricNamesHandler(newSearchMockQueryable(&searchMockQuerier{valuesFn: valueResults}), enabledSearchConfig(), limits, log.NewNopLogger())
-			},
-			target:   "/api/v1/search/metric_names?search[]=a&limit=10",
-			setLimit: func(l *validation.Limits) { l.MaxLabelValuesLimit = 2 },
-			flag:     validation.MaxLabelValuesLimitFlag,
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			limits := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
-				tc.setLimit(defaults)
-			})
-			w := httptest.NewRecorder()
-			tc.handler(limits).ServeHTTP(w, newSearchHandlerRequest(t, tc.target))
-			require.Equal(t, http.StatusOK, w.Code)
-
-			lines := drainNDJSON(t, w.Body.String())
-			require.Len(t, lines, 2)
-			assert.Len(t, lines[0]["results"], 1)
-			trailer := lines[1]
-			assert.Equal(t, "error", trailer["status"])
-			assert.Equal(t, iterErr.Error(), trailer["error"])
-			assert.Equal(t, []any{NewMaxLimitError(10, 2, tc.flag).Error()}, trailer["warnings"])
-		})
-	}
-}
-
-func TestClampSearchLimit(t *testing.T) {
+func TestCheckSearchLimit(t *testing.T) {
 	limits := validation.MockOverrides(func(_ *validation.Limits, tenantLimits map[string]*validation.Limits) {
-		for tenantID, v := range map[string]int{"five": 5, "three": 3, "unlimited": 0} {
+		for tenantID, v := range map[string]int{"five": 5, "three": 3, "fivehundred": 500, "unlimited": 0} {
 			l := validation.MockDefaultLimits()
-			l.MaxLabelValuesLimit = v
+			l.MaxSearchLimit = v
 			tenantLimits[tenantID] = l
 		}
 	})
+	tooLarge := func(limit, maxLimit int) string {
+		return fmt.Sprintf("limit %d exceeds the configured maximum of %d (err-mimir-max-search-limit). To adjust the related per-tenant limit, configure -querier.max-search-limit, or contact your service administrator.", limit, maxLimit)
+	}
 	tests := map[string]struct {
-		orgID          string
-		limit          int
-		wantLimit      int
-		wantHintsLimit int
-		wantWarning    error
-		wantErr        error
+		orgID     string
+		limit     int
+		limitSet  bool
+		wantLimit int
+		wantErr   string
 	}{
-		"limit above the tenant limit":     {orgID: "five", limit: 100, wantLimit: 5, wantHintsLimit: 6, wantWarning: NewMaxLimitError(100, 5, validation.MaxLabelValuesLimitFlag)},
-		"no limit gets the tenant limit":   {orgID: "five", limit: 0, wantLimit: 5, wantHintsLimit: 6, wantWarning: NewMaxLimitError(0, 5, validation.MaxLabelValuesLimitFlag)},
-		"limit below the tenant limit":     {orgID: "five", limit: 4, wantLimit: 4, wantHintsLimit: 5},
-		"limit equal to the tenant limit":  {orgID: "five", limit: 5, wantLimit: 5, wantHintsLimit: 6},
-		"smallest limit of the tenants":    {orgID: "five|three", limit: 100, wantLimit: 3, wantHintsLimit: 4, wantWarning: NewMaxLimitError(100, 3, validation.MaxLabelValuesLimitFlag)},
-		"unlimited tenant does not count":  {orgID: "unlimited|three", limit: 0, wantLimit: 3, wantHintsLimit: 4, wantWarning: NewMaxLimitError(0, 3, validation.MaxLabelValuesLimitFlag)},
-		"unlimited tenant keeps the limit": {orgID: "unlimited", limit: 100, wantLimit: 100, wantHintsLimit: 101},
-		"unlimited tenant keeps no limit":  {orgID: "unlimited", limit: 0, wantLimit: 0, wantHintsLimit: 0},
-		"no tenant fails":                  {limit: 100, wantLimit: 100, wantHintsLimit: 101, wantErr: user.ErrNoOrgID},
+		"limit above the maximum fails":      {orgID: "five", limit: 6, limitSet: true, wantLimit: 6, wantErr: tooLarge(6, 5)},
+		"limit equal to the maximum":         {orgID: "five", limit: 5, limitSet: true, wantLimit: 5},
+		"limit below the maximum":            {orgID: "five", limit: 4, limitSet: true, wantLimit: 4},
+		"default limit gets the maximum":     {orgID: "five", limit: searchDefaultLimit, wantLimit: 5},
+		"default limit below the maximum":    {orgID: "fivehundred", limit: searchDefaultLimit, wantLimit: searchDefaultLimit},
+		"smallest maximum of the tenants":    {orgID: "five|three", limit: 4, limitSet: true, wantLimit: 4, wantErr: tooLarge(4, 3)},
+		"unlimited tenant does not count":    {orgID: "unlimited|three", limit: searchDefaultLimit, wantLimit: 3},
+		"unlimited tenant keeps the limit":   {orgID: "unlimited", limit: 1_000_000, limitSet: true, wantLimit: 1_000_000},
+		"unlimited tenant keeps the default": {orgID: "unlimited", limit: searchDefaultLimit, wantLimit: searchDefaultLimit},
+		"no tenant fails":                    {limit: 4, limitSet: true, wantLimit: 4, wantErr: user.ErrNoOrgID.Error()},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -2815,20 +2457,182 @@ func TestClampSearchLimit(t *testing.T) {
 			if tc.orgID != "" {
 				ctx = user.InjectOrgID(ctx, tc.orgID)
 			}
-			hintsLimit := 0
-			if tc.limit > 0 {
-				hintsLimit = tc.limit + 1
+			req := &searchRequest{
+				limit:    tc.limit,
+				limitSet: tc.limitSet,
+				hints:    &storage.SearchHints{Limit: tc.limit + 1},
+				cursor:   &searchCursor{Limit: tc.limit},
 			}
-			req := &searchRequest{limit: tc.limit, hints: &storage.SearchHints{Limit: hintsLimit}}
-			err := clampSearchLimit(ctx, req, limits.MaxLabelValuesLimit, validation.MaxLabelValuesLimitFlag)
-			if tc.wantErr != nil {
-				require.ErrorIs(t, err, tc.wantErr)
+			err := checkSearchLimit(ctx, req, limits.MaxSearchLimit)
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
 			} else {
 				require.NoError(t, err)
 			}
 			assert.Equal(t, tc.wantLimit, req.limit)
-			assert.Equal(t, tc.wantWarning, req.limitWarning)
-			assert.Equal(t, &storage.SearchHints{Limit: tc.wantHintsLimit}, req.hints)
+			assert.Equal(t, &storage.SearchHints{Limit: tc.wantLimit + 1}, req.hints)
+			assert.Equal(t, tc.wantLimit, req.cursor.Limit, "next_cursor must resume with the limit of this page")
+		})
+	}
+}
+
+func TestSearchHandlers_MaxSearchLimit(t *testing.T) {
+	values := []string{"a1", "a2", "a3", "a4", "a5", "b1"}
+	endpoints := []struct {
+		name    string
+		path    string
+		query   string
+		key     string
+		handler func(storage.Queryable, *validation.Overrides) http.Handler
+	}{
+		{
+			name:  searchEndpointLabelNames,
+			path:  "/api/v1/search/label_names",
+			query: "search_expr=a&fuzz_alg=substring",
+			key:   "name",
+			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
+				return SearchLabelNamesHandler(q, enabledSearchConfig(), limits)
+			},
+		},
+		{
+			name:  searchEndpointLabelValues,
+			path:  "/api/v1/search/label_values",
+			query: "label=job&search_expr=a&fuzz_alg=substring",
+			key:   "value",
+			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
+				return SearchLabelValuesHandler(q, enabledSearchConfig(), limits)
+			},
+		},
+		{
+			name:  searchEndpointMetricNames,
+			path:  "/api/v1/search/metric_names",
+			query: "search_expr=a&fuzz_alg=substring",
+			key:   "name",
+			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
+				return SearchMetricNamesHandler(q, enabledSearchConfig(), limits, log.NewNopLogger())
+			},
+		},
+	}
+	limits := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
+		defaults.MaxSearchLimit = 2
+		// The label limits no longer apply to a search.
+		defaults.MaxLabelNamesLimit = 1
+		defaults.MaxLabelValuesLimit = 1
+	})
+	for _, ep := range endpoints {
+		t.Run(ep.name, func(t *testing.T) {
+			h := ep.handler(newSearchMockQueryable(cursorSearchMock(values, nil)), limits)
+
+			t.Run("limit above the maximum fails", func(t *testing.T) {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, newSearchHandlerRequest(t, ep.path+"?"+ep.query+"&limit=3"))
+				require.Equal(t, http.StatusBadRequest, w.Code)
+				var env searchErrorEnvelope
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
+				assert.Equal(t, "limit 3 exceeds the configured maximum of 2 (err-mimir-max-search-limit). To adjust the related per-tenant limit, configure -querier.max-search-limit, or contact your service administrator.", env.Error)
+			})
+
+			t.Run("limit above the maximum names unknown parameters", func(t *testing.T) {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, newSearchHandlerRequest(t, ep.path+"?"+ep.query+"&limit=3&sortby=score"))
+				require.Equal(t, http.StatusBadRequest, w.Code)
+				var env searchErrorEnvelope
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
+				assert.Equal(t, `limit 3 exceeds the configured maximum of 2 (err-mimir-max-search-limit). To adjust the related per-tenant limit, configure -querier.max-search-limit, or contact your service administrator.; ignored unknown parameters: "sortby"`, env.Error)
+			})
+
+			t.Run("zero limit fails", func(t *testing.T) {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, newSearchHandlerRequest(t, ep.path+"?"+ep.query+"&limit=0"))
+				require.Equal(t, http.StatusBadRequest, w.Code)
+				var env searchErrorEnvelope
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
+				assert.Equal(t, `invalid limit "0": must be a positive integer`, env.Error)
+			})
+
+			t.Run("no limit pages by the maximum", func(t *testing.T) {
+				// Each next_cursor holds the limit of its page. A cursor with the default limit would fail.
+				records, pages := walkSearchPages(t, h, ep.path, ep.path+"?"+ep.query)
+				got := make([]string, 0, len(records))
+				for _, r := range records {
+					got = append(got, r[ep.key].(string))
+				}
+				assert.Equal(t, values[:5], got)
+				assert.Equal(t, 3, pages)
+			})
+
+			t.Run("cursor limit above the maximum pages by the maximum", func(t *testing.T) {
+				// The cursor is unsigned, so a client can send any limit in it. The maximum can also drop between
+				// two pages.
+				first, err := parseSearchRequest(newSearchHandlerRequest(t, ep.path+"?"+ep.query+"&limit=1000"), ep.name, 0)
+				require.NoError(t, err)
+				cursor, err := encodeSearchCursor(*first.cursor, "a1", 0)
+				require.NoError(t, err)
+
+				records, pages := walkSearchPages(t, h, ep.path, ep.path+"?cursor="+url.QueryEscape(cursor))
+				got := make([]string, 0, len(records))
+				for _, r := range records {
+					got = append(got, r[ep.key].(string))
+				}
+				assert.Equal(t, values[1:5], got)
+				assert.Equal(t, 2, pages)
+			})
+		})
+	}
+}
+
+// multiQuerierQueryable returns the same multiQuerier for every time range.
+type multiQuerierQueryable struct{ mq *multiQuerier }
+
+func (q multiQuerierQueryable) Querier(_, _ int64) (storage.Querier, error) { return q.mq, nil }
+
+// TestSearchHandlers_MaxSearchLimitOverMultiQuerier runs the handlers over a
+// real multiQuerier. -querier.max-search-limit sets the page size, and the
+// label limits must not lower it. The mock sources ignore the cursor, so the
+// test checks only the first page.
+func TestSearchHandlers_MaxSearchLimitOverMultiQuerier(t *testing.T) {
+	results := []storage.SearchResult{sr("a", 1), sr("b", 1), sr("c", 1)}
+	endpoints := map[string]struct {
+		target  string
+		handler func(storage.Queryable, *validation.Overrides) http.Handler
+	}{
+		"label names": {
+			target: "/api/v1/search/label_names?search_expr=a",
+			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
+				return SearchLabelNamesHandler(q, enabledSearchConfig(), limits)
+			},
+		},
+		"label values": {
+			target: "/api/v1/search/label_values?label=job&search_expr=a",
+			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
+				return SearchLabelValuesHandler(q, enabledSearchConfig(), limits)
+			},
+		},
+		"metric names": {
+			target: "/api/v1/search/metric_names?search_expr=a",
+			handler: func(q storage.Queryable, limits *validation.Overrides) http.Handler {
+				return SearchMetricNamesHandler(q, enabledSearchConfig(), limits, log.NewNopLogger())
+			},
+		},
+	}
+	for name, ep := range endpoints {
+		t.Run(name, func(t *testing.T) {
+			mq := buildSearchTestMultiQuerier(t, &mockSearchQuerier{namesResults: results, valuesResults: results}, nil, func(l *validation.Limits) {
+				l.MaxSearchLimit = 2
+				l.MaxLabelNamesLimit = 1
+				l.MaxLabelValuesLimit = 1
+			})
+
+			w := httptest.NewRecorder()
+			ep.handler(multiQuerierQueryable{mq: mq}, mq.limits).ServeHTTP(w, newSearchHandlerRequest(t, ep.target))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+			lines := drainNDJSON(t, w.Body.String())
+			trailer := lines[len(lines)-1]
+			assert.Equal(t, "success", trailer["status"])
+			assert.Equal(t, float64(2), trailer["returned"])
+			assert.Equal(t, true, trailer["has_more"])
+			assert.NotContains(t, trailer, "warnings")
 		})
 	}
 }
@@ -2861,7 +2665,7 @@ func TestSearchMetricNamesHandler_ScoreCursorKeepsIncludeMetadata(t *testing.T) 
 
 	const path = "/api/v1/search/metric_names"
 	const query = "?search_expr=ab&fuzz_alg=subsequence&sort_by=score&include_score=true&include_metadata=true"
-	want, pages := walkSearchPages(t, h, path, path+query+"&limit=0")
+	want, pages := walkSearchPages(t, h, path, path+query)
 	require.Equal(t, 1, pages)
 	require.Greater(t, len(want), 2)
 	for _, r := range want {
@@ -2900,6 +2704,8 @@ func TestParseSearchRequest_CursorRestoresRequest(t *testing.T) {
 	assert.NoError(t, next.rangeWarning)
 	assert.NoError(t, next.unknownParamsWarning)
 	assert.Equal(t, 5, next.limit)
+	assert.True(t, first.limitSet)
+	assert.False(t, next.limitSet, "checkSearchLimit must lower a cursor limit, not reject it")
 	assert.Equal(t, 3, next.batchSize)
 	assert.True(t, next.includeScore)
 	assert.Equal(t, "job", next.labelName)
@@ -3368,11 +3174,15 @@ func TestSearchMetadataHandler_BadRequest(t *testing.T) {
 		},
 		"invalid limit": {
 			query:   "search=a&limit=x",
-			wantErr: `invalid limit: strconv.Atoi: parsing "x": invalid syntax`,
+			wantErr: `invalid limit "x": must be a positive integer`,
 		},
 		"negative limit": {
 			query:   "search=a&limit=-1",
-			wantErr: "invalid limit: must be >= 0",
+			wantErr: `invalid limit "-1": must be a positive integer`,
+		},
+		"zero limit": {
+			query:   "search=a&limit=0",
+			wantErr: `invalid limit "0": must be a positive integer`,
 		},
 		"invalid batch_size": {
 			query:   "search=a&batch_size=x",
@@ -3424,25 +3234,31 @@ func TestSearchMetadataHandler_FeatureDisabled(t *testing.T) {
 	assert.Contains(t, w.Body.String(), `"errorType":"feature_not_enabled"`)
 }
 
-func TestSearchMetadataHandler_TenantLimitClampsLimit(t *testing.T) {
+func TestSearchMetadataHandler_MaxSearchLimit(t *testing.T) {
 	results := []storage.SearchResult{sr("a_total", 1), sr("b_total", 1), sr("c_total", 1)}
 	limits := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
-		defaults.MaxLabelValuesLimit = 2
+		defaults.MaxSearchLimit = 2
+		// The label values limit no longer applies to a search.
+		defaults.MaxLabelValuesLimit = 1
 	})
 	for name, tc := range map[string]struct {
-		query        string
-		wantReturned int
-		wantWarning  bool
+		query          string
+		wantHintsLimit int
+		wantReturned   int
+		wantHasMore    bool
+		wantErr        string
 	}{
-		"no limit":                      {query: "search=a&limit=0", wantReturned: 2, wantWarning: true},
-		"limit above the tenant limit":  {query: "search=a&limit=5", wantReturned: 2, wantWarning: true},
-		"limit within the tenant limit": {query: "search=a&limit=1", wantReturned: 1},
+		"no limit gets the maximum":                        {query: "search=a", wantHintsLimit: 3, wantReturned: 2, wantHasMore: true},
+		"limit equal to the maximum":                       {query: "search=a&limit=2", wantHintsLimit: 3, wantReturned: 2, wantHasMore: true},
+		"limit below the maximum":                          {query: "search=a&limit=1", wantHintsLimit: 2, wantReturned: 1, wantHasMore: true},
+		"limit above the maximum fails":                    {query: "search=a&limit=3", wantErr: "limit 3 exceeds the configured maximum of 2 (err-mimir-max-search-limit). To adjust the related per-tenant limit, configure -querier.max-search-limit, or contact your service administrator."},
+		"limit above the maximum names unknown parameters": {query: "search=a&limit=3&sortby=alpha", wantErr: `limit 3 exceeds the configured maximum of 2 (err-mimir-max-search-limit). To adjust the related per-tenant limit, configure -querier.max-search-limit, or contact your service administrator.; ignored unknown parameters: "sortby"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var gotHints *storage.SearchHints
 			dist := &mockDistributor{searchMetricsMetadataFn: func(_ context.Context, _ *streaminglabelvalues.Params, hints *storage.SearchHints) storage.SearchResultSet {
 				gotHints = hints
-				return storage.NewSearchResultSetFromSlice(results[:hints.Limit], nil)
+				return storage.NewSearchResultSetFromSlice(results[:min(hints.Limit, len(results))], nil)
 			}}
 			dist.On("MetricsMetadata", mock.Anything, mock.Anything).Return([]scrape.MetricMetadata{
 				{MetricFamily: "a_total", Type: model.MetricTypeCounter},
@@ -3451,20 +3267,22 @@ func TestSearchMetadataHandler_TenantLimitClampsLimit(t *testing.T) {
 			w := httptest.NewRecorder()
 			SearchMetadataHandler(dist, enabledSearchConfig(), limits, log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?"+tc.query))
 
+			if tc.wantErr != "" {
+				require.Equal(t, http.StatusBadRequest, w.Code)
+				var env searchErrorEnvelope
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
+				assert.Equal(t, tc.wantErr, env.Error)
+				assert.Nil(t, gotHints, "a request above the maximum must not search")
+				return
+			}
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-			assert.Equal(t, &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: 2}, gotHints)
+			assert.Equal(t, &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: tc.wantHintsLimit}, gotHints)
 			lines := drainNDJSON(t, w.Body.String())
 			trailer := lines[len(lines)-1]
 			assert.Equal(t, "success", trailer["status"])
-			assert.Equal(t, true, trailer["has_more"])
+			assert.Equal(t, tc.wantHasMore, trailer["has_more"])
 			assert.Equal(t, float64(tc.wantReturned), trailer["returned"])
-			if !tc.wantWarning {
-				assert.NotContains(t, trailer, "warnings")
-				return
-			}
-			warnings := trailer["warnings"].([]any)
-			require.Len(t, warnings, 1)
-			assert.Contains(t, warnings[0], validation.MaxLabelValuesLimitFlag)
+			assert.NotContains(t, trailer, "warnings")
 		})
 	}
 }
@@ -3606,7 +3424,7 @@ func TestSearchMetadataHandler_MetadataFetchFails(t *testing.T) {
 		dist.On("MetricsMetadata", mock.Anything, mock.Anything).Return([]scrape.MetricMetadata(nil), nil).Once()
 		dist.On("MetricsMetadata", mock.Anything, mock.Anything).Return([]scrape.MetricMetadata(nil), errors.New("ingesters unavailable")).Once()
 		w := httptest.NewRecorder()
-		SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?search=m&limit=0"))
+		SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?search=m&limit=1000"))
 
 		require.Equal(t, http.StatusOK, w.Code)
 		lines := drainNDJSON(t, w.Body.String())

@@ -34,7 +34,6 @@ import (
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/promqlext"
-	"github.com/grafana/mimir/pkg/util/spanlogger"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
 
@@ -266,24 +265,24 @@ type searchRequest struct {
 	// /api/v1/labels semantics and Prometheus PR #18573.
 	matchers [][]*labels.Matcher
 	hints    *storage.SearchHints
-	// limit is the number of records the handler writes: the limit query
-	// param, lowered by clampSearchLimit to the per-tenant limit. limit==0
-	// means "no limit" (Prometheus convention).
-	// hints.Limit is limit+1, or 0 when limit is 0, so the iterator can return
-	// a record past limit. That record sets
-	// has_more.
-	limit   int
-	startMs int64
-	endMs   int64
+	// limit is the largest number of records the handler writes. It is always
+	// positive. hints.Limit is limit+1, so the iterator can return a record
+	// past limit. That record sets has_more.
+	limit int
+	// limitSet is true when the client sends the limit parameter. It is false
+	// for a cursor page, because the client cannot change the cursor limit.
+	// When it is false, checkSearchLimit can lower limit to the per-tenant
+	// maximum.
+	limitSet bool
+	startMs  int64
+	endMs    int64
 	// rangeWarning is set when the per-tenant metadata default time range replaced a missing start or end.
 	rangeWarning error
 	// unknownParamsWarning is set when the request has a parameter that is not in searchRequestParams, or not in
 	// searchMetadataRequestParams for the metadata endpoint.
 	unknownParamsWarning error
-	// limitWarning is set when clampSearchLimit lowers limit.
-	limitWarning error
-	batchSize    int
-	includeScore bool
+	batchSize            int
+	includeScore         bool
 	// includeMetadata specifies whether the response should include per-metric
 	// metadata. parseSearchRequest always parses it, but only the metric-names
 	// handler acts on it. parseSearchMetadataRequest does not parse it.
@@ -423,16 +422,15 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		return nil, err
 	}
 
-	limit := searchDefaultLimit
-	if v := q.Get("limit"); v != "" {
-		parsed, err := strconv.Atoi(v)
-		if err != nil {
-			return nil, fmt.Errorf("invalid limit: %w", err)
-		}
-		if parsed < 0 {
-			return nil, fmt.Errorf("invalid limit: must be >= 0")
-		}
-		limit = parsed
+	limit, limitSet, err := parseSearchLimit(q)
+	if err != nil {
+		return nil, err
+	}
+	if cursor != nil {
+		// The client cannot send limit with cursor. The per-tenant maximum can
+		// change between two pages, so checkSearchLimit must lower the cursor
+		// limit instead of failing the page.
+		limitSet = false
 	}
 
 	batchSize := searchDefaultBatchSize
@@ -536,13 +534,6 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 		return nil, err
 	}
 
-	// hintsLimit asks downstream for one result past the limit parameter.
-	// clampSearchLimit can lower both limits later. 0 means no limit.
-	hintsLimit := limit
-	if limit > 0 && limit < math.MaxInt {
-		hintsLimit = limit + 1
-	}
-
 	next := &searchCursor{
 		Version:       searchCursorVersion,
 		Endpoint:      endpoint,
@@ -577,8 +568,9 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 	return &searchRequest{
 		params:               params,
 		matchers:             matchers,
-		hints:                &storage.SearchHints{OrderBy: order, Limit: hintsLimit},
+		hints:                &storage.SearchHints{OrderBy: order, Limit: searchHintsLimit(limit)},
 		limit:                limit,
+		limitSet:             limitSet,
 		startMs:              startMs,
 		endMs:                endMs,
 		rangeWarning:         rangeWarning,
@@ -836,16 +828,9 @@ func parseSearchMetadataRequest(r *http.Request) (_ *searchRequest, err error) {
 		return nil, err
 	}
 
-	limit := searchDefaultLimit
-	if v := q.Get("limit"); v != "" {
-		parsed, err := strconv.Atoi(v)
-		if err != nil {
-			return nil, fmt.Errorf("invalid limit: %w", err)
-		}
-		if parsed < 0 {
-			return nil, fmt.Errorf("invalid limit: must be >= 0")
-		}
-		limit = parsed
+	limit, limitSet, err := parseSearchLimit(q)
+	if err != nil {
+		return nil, err
 	}
 
 	batchSize := searchDefaultBatchSize
@@ -872,19 +857,37 @@ func parseSearchMetadataRequest(r *http.Request) (_ *searchRequest, err error) {
 		return nil, errors.New("a metadata search term must not contain a newline")
 	}
 
-	// See parseSearchRequest for why hintsLimit is one more than limit.
-	hintsLimit := limit
-	if limit > 0 && limit < math.MaxInt {
-		hintsLimit = limit + 1
-	}
-
 	return &searchRequest{
 		params:               params,
-		hints:                &storage.SearchHints{OrderBy: order, Limit: hintsLimit},
+		hints:                &storage.SearchHints{OrderBy: order, Limit: searchHintsLimit(limit)},
 		limit:                limit,
+		limitSet:             limitSet,
 		unknownParamsWarning: unknownParamsWarning,
 		batchSize:            batchSize,
 	}, nil
+}
+
+// parseSearchLimit returns the limit parameter, or searchDefaultLimit when the request has none. limitSet is true
+// when the request has the parameter. As in Prometheus, the limit must be positive.
+func parseSearchLimit(q url.Values) (limit int, limitSet bool, err error) {
+	v := q.Get("limit")
+	if v == "" {
+		return searchDefaultLimit, false, nil
+	}
+	limit, err = strconv.Atoi(v)
+	if err != nil || limit <= 0 {
+		return 0, false, fmt.Errorf("invalid limit %q: must be a positive integer", v)
+	}
+	return limit, true, nil
+}
+
+// searchHintsLimit returns the storage limit for a request limit: one more than limit, so that the record past limit
+// sets has_more.
+func searchHintsLimit(limit int) int {
+	if limit < math.MaxInt {
+		return limit + 1
+	}
+	return limit
 }
 
 // unknownSearchParamsWarning returns a warning that names each parameter in q that is not in known. It returns nil
@@ -993,33 +996,37 @@ func dispatchSearchOverMatcherSets(matcherSets [][]*labels.Matcher, hints *stora
 	return storage.MergeSearchResultSets(sets, hints)
 }
 
-// clampSearchLimit lowers req.limit to the smallest per-tenant maxLimit. Each
-// match[] set and each tenant clamps its own search to its maxLimit. Past the
-// smallest one, a merge of their results is not a prefix of the sorted
-// results, so a cursor after it skips values. It also lowers req.hints.Limit to
-// req.limit+1, so that a tenant with a larger limit stops after the probe
-// record. The source warning of the tenant with the smallest limit then shows
-// req.limit+1 as the requested limit.
+// checkSearchLimit applies the smallest non-zero maxLimit of the request
+// tenants, as Prometheus applies --web.search.max-limit. A request with a
+// larger limit parameter gets an error. A request without the limit parameter
+// has the default limit of 100. A cursor page has the limit of the cursor.
+// When the maximum is smaller than the limit of such a request, the request
+// and its next_cursor get the maximum as their limit.
 //
-// A source warns only about the limit of its own tenant. The smallest limit can
-// belong to a tenant that no source searched, for example when match[] excludes
-// it or for the synthetic tenant ID label. So clampSearchLimit also sets
-// req.limitWarning.
-//
-// It returns the error of tenant.TenantIDs. The caller returns it as HTTP 400,
-// as searcherForRequest does.
-func clampSearchLimit(ctx context.Context, req *searchRequest, maxLimit func(userID string) int, flag string) error {
+// It also returns the error of tenant.TenantIDs. The caller returns each error
+// as HTTP 400, as searcherForRequest does.
+func checkSearchLimit(ctx context.Context, req *searchRequest, maxLimit func(userID string) int) error {
 	tenantIDs, err := tenant.TenantIDs(ctx)
 	if err != nil {
 		return err
 	}
-	if enforced := validation.SmallestPositiveNonZeroIntPerTenant(tenantIDs, maxLimit); enforced > 0 && (req.limit == 0 || req.limit > enforced) {
-		req.limitWarning = NewMaxLimitError(req.limit, enforced, flag)
-		req.limit = enforced
-		req.hints.Limit = enforced
-		if enforced < math.MaxInt {
-			req.hints.Limit = enforced + 1
+	enforced := validation.SmallestPositiveNonZeroIntPerTenant(tenantIDs, maxLimit)
+	if enforced == 0 || req.limit <= enforced {
+		return nil
+	}
+	if req.limitSet {
+		var err error = NewMaxSearchLimitError(req.limit, enforced)
+		if req.unknownParamsWarning != nil {
+			// As in parseSearchRequest: a 400 response has no trailer, and a
+			// misspelled parameter can cause the error.
+			err = fmt.Errorf("%w; %w", err, req.unknownParamsWarning)
 		}
+		return err
+	}
+	req.limit = enforced
+	req.hints.Limit = searchHintsLimit(enforced)
+	if req.cursor != nil {
+		req.cursor.Limit = enforced
 	}
 	return nil
 }
@@ -1036,7 +1043,7 @@ func SearchLabelNamesHandler(queryable storage.Queryable, querierCfg Config, lim
 			writeSearchBadRequest(w, err)
 			return
 		}
-		if err := clampSearchLimit(r.Context(), req, limits.MaxLabelNamesLimit, validation.MaxLabelNamesLimitFlag); err != nil {
+		if err := checkSearchLimit(r.Context(), req, limits.MaxSearchLimit); err != nil {
 			writeSearchBadRequest(w, err)
 			return
 		}
@@ -1078,7 +1085,7 @@ func SearchLabelValuesHandler(queryable storage.Queryable, querierCfg Config, li
 			writeSearchBadRequest(w, err)
 			return
 		}
-		if err := clampSearchLimit(r.Context(), req, limits.MaxLabelValuesLimit, validation.MaxLabelValuesLimitFlag); err != nil {
+		if err := checkSearchLimit(r.Context(), req, limits.MaxSearchLimit); err != nil {
 			writeSearchBadRequest(w, err)
 			return
 		}
@@ -1121,7 +1128,7 @@ func SearchMetricNamesHandler(queryable storage.Queryable, querierCfg Config, li
 			writeSearchBadRequest(w, err)
 			return
 		}
-		if err := clampSearchLimit(r.Context(), req, limits.MaxLabelValuesLimit, validation.MaxLabelValuesLimitFlag); err != nil {
+		if err := checkSearchLimit(r.Context(), req, limits.MaxSearchLimit); err != nil {
 			writeSearchBadRequest(w, err)
 			return
 		}
@@ -1212,21 +1219,19 @@ func SearchMetadataHandler(distributor Distributor, querierCfg Config, limits *v
 		}
 		ctx := r.Context()
 		// Tenant federation would need a merge that keeps the metadata of each tenant apart.
-		tenantID, err := tenant.TenantID(ctx)
-		if err != nil {
+		if _, err := tenant.TenantID(ctx); err != nil {
 			if errors.Is(err, user.ErrTooManyOrgIDs) {
 				err = fmt.Errorf("metadata search does not support more than one tenant: %w", err)
 			}
 			writeSearchBadRequest(w, err)
 			return
 		}
-
-		// The results are metric names, so the label values limit applies, as for search/metric_names.
-		hints, clampWarn := clampSearchHintsLimit(spanlogger.FromContext(ctx, logger), req.hints, limits.MaxLabelValuesLimit(tenantID), validation.MaxLabelValuesLimitFlag)
-		rs := distributor.SearchMetricsMetadata(ctx, req.params, hints)
-		if len(clampWarn) > 0 {
-			rs = storage.MergeSearchResultSets([]storage.SearchResultSet{rs, storage.NewSearchResultSetFromSlice(nil, clampWarn)}, hints)
+		if err := checkSearchLimit(ctx, req, limits.MaxSearchLimit); err != nil {
+			writeSearchBadRequest(w, err)
+			return
 		}
+
+		rs := distributor.SearchMetricsMetadata(ctx, req.params, req.hints)
 		fetch := func(ctx context.Context, names []string) (map[string]metadata.Metadata, error) {
 			return fetchMetricMetadataFromDistributor(ctx, distributor, names)
 		}
@@ -1368,12 +1373,12 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 	}
 
 	for rs.Next() {
-		// req.hints.Limit is 0 or larger than req.limit, to probe for has_more.
+		// req.hints.Limit is larger than req.limit, to probe for has_more.
 		// When the iterator returns the (req.limit+1)-th record we now know
 		// data extends past req.limit — record the signal and drop
 		// the probe record so we never emit more than req.limit to the
 		// wire.
-		if req.limit > 0 && emitted == req.limit {
+		if emitted == req.limit {
 			probeHit = true
 			break
 		}
@@ -1410,9 +1415,6 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 			if req.unknownParamsWarning != nil {
 				errEnv.Warnings = append(errEnv.Warnings, req.unknownParamsWarning.Error())
 			}
-			if req.limitWarning != nil {
-				errEnv.Warnings = append(errEnv.Warnings, req.limitWarning.Error())
-			}
 			_ = enc.Encode(errEnv)
 			if flusher != nil {
 				flusher.Flush()
@@ -1437,37 +1439,12 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 	if req.unknownParamsWarning != nil {
 		trailer.Warnings = append(trailer.Warnings, req.unknownParamsWarning.Error())
 	}
-	// clampEnforcedMin tracks the smallest post-clamp cap observed across
-	// per-source warnings. -1 means "no clamp fired".
-	clampEnforcedMin := -1
 	for _, warn := range rs.Warnings() {
 		trailer.Warnings = append(trailer.Warnings, warn.Error())
-		if enforced, ok := searchClampEnforced(warn); ok {
-			if clampEnforcedMin < 0 || enforced < clampEnforcedMin {
-				clampEnforcedMin = enforced
-			}
-		}
 	}
-	// A source that reported the same cap already explains it. The handler
-	// warning does not set has_more: the probe record already does.
-	if req.limitWarning != nil && clampEnforcedMin != req.limit {
-		trailer.Warnings = append(trailer.Warnings, req.limitWarning.Error())
-	}
-	// has_more uses two signals OR'd together:
-	//   1. probeHit. We asked the iterator for more than req.limit records
-	//      as a probe; if it produced an extra one we know the data extends
-	//      past req.limit. This avoids the false positive that
-	//      "emitted >= limit" would have when the data exactly fills
-	//      req.limit.
-	//   2. A per-source clamp warning (*MaxLimitError on the search
-	//      label-{names,values} flags) AND the iterator actually
-	//      saturated the post-clamp cap. The clamp warning fires when the
-	//      effective limit was cut (e.g. limit=0 raised to the tenant
-	//      ceiling), but iteration may still finish below the cap with
-	//      no truncation. Requiring emitted >= enforced avoids the false
-	//      positive that "clamp fired" alone would have for limit=0
-	//      requests against tenants with a positive ceiling.
-	trailer.HasMore = probeHit || (clampEnforcedMin >= 0 && emitted >= clampEnforcedMin)
+	// The probe record avoids the false positive that "emitted >= limit"
+	// has when the data exactly fills req.limit.
+	trailer.HasMore = probeHit
 	if trailer.HasMore && req.cursor != nil {
 		next, err := encodeSearchCursor(*req.cursor, lastValue, lastScore)
 		if err != nil {
@@ -1480,22 +1457,6 @@ func streamSearchNDJSON[T any](w http.ResponseWriter, rs storage.SearchResultSet
 	if flusher != nil {
 		flusher.Flush()
 	}
-}
-
-// searchClampEnforced reports whether warn is a per-source label-names /
-// label-values clamp warning and, if so, returns the post-clamp cap
-// (MaxLimitError.Enforced). Any other LimitError (e.g. series-query
-// length) is ignored here — only clamps on the search result count
-// participate in has_more.
-func searchClampEnforced(warn error) (int, bool) {
-	var mle *MaxLimitError
-	if !errors.As(warn, &mle) {
-		return 0, false
-	}
-	if mle.Flag != validation.MaxLabelNamesLimitFlag && mle.Flag != validation.MaxLabelValuesLimitFlag {
-		return 0, false
-	}
-	return mle.Enforced, true
 }
 
 // statusClientClosedConnection mirrors Prometheus' 499 used for

@@ -3297,6 +3297,20 @@ How to **fix** it:
 - Consider reducing the size of the query. It's possible there's a simpler way to select the desired data or a better way to export data from Mimir.
 - Consider increasing the per-tenant limit by using the `-query-frontend.max-query-expression-size-bytes` option (or `max_query_expression_size_bytes` in the runtime configuration).
 
+### err-mimir-max-search-limit
+
+This error occurs when the `limit` parameter of a request to the experimental search API is larger than the configured maximum.
+The `limit` parameter sets the maximum number of results in one page.
+For a request with more than one tenant, the smallest non-zero maximum of the tenants applies.
+
+This limit protects the system's stability from large pages.
+To configure the limit on a per-tenant basis, use the `-querier.max-search-limit` option (or `max_search_limit` in the runtime configuration).
+
+How to **fix** it:
+
+- Send a smaller `limit`, and use the `next_cursor` value of each page to get the next page.
+- Consider increasing the per-tenant limit by using the `-querier.max-search-limit` option (or `max_search_limit` in the runtime configuration).
+
 ### err-mimir-tenant-max-request-rate
 
 This error occurs when the rate of write requests per second is exceeded for this tenant.
