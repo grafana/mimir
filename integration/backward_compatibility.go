@@ -13,12 +13,15 @@ var DefaultPreviousVersionImages = map[string]e2emimir.FlagMapper{
 }
 
 // DefaultDowngradeVersionImages are the releases the image under test must be able to roll back to:
-// the latest stable minor release. It's kept separate from DefaultPreviousVersionImages, which spans
-// several minor releases for upgrades. If a change deliberately breaks rolling back to a release listed
-// here, replace that release with the first one that can read the new state, and add a CHANGELOG entry
-// stating that rolling back to the older release isn't supported.
+// one release of the latest stable minor version, the same one DefaultPreviousVersionImages lists.
+// It's kept separate from DefaultPreviousVersionImages, which spans several minor releases for upgrades.
+// If a change deliberately breaks rolling back to a release listed here, replace that release with the
+// first one that can read the new state, and add a CHANGELOG entry stating that rolling back to the
+// older release isn't supported.
 // The two most recent weekly releases are tested too: they change every week, so Mimir's CI resolves
-// their images and passes them in MIMIR_EXTRA_DOWNGRADE_IMAGES instead of listing them here.
+// their images and passes them in MIMIR_EXTRA_DOWNGRADE_IMAGES instead of listing them here. If a
+// weekly release can't read the new state, ship the code that reads it one weekly release before the
+// code that writes it.
 // Used by `tools/pre-pull-images`, so it needs to be in a non `_test.go` file.
 var DefaultDowngradeVersionImages = map[string]e2emimir.FlagMapper{
 	"grafana/mimir:3.2.3": e2emimir.ChainFlagMappers(
