@@ -136,14 +136,14 @@ spec:
           configMap:
             name: {{ include "mimir.fullname" $ }}-gateway-nginx
         - name: docker-entrypoint-d-override
-          emptyDir: {}
+          {{- toYaml (dict "emptyDir" (.nginx.dockerEntrypointEmptyDir | default dict)) | nindent 10 }}
         {{- if .nginx.basicAuth.enabled }}
         - name: auth
           secret:
             secretName: {{ include "mimir.gateway.nginx.authSecret" $ }}
         {{- end }}
         - name: tmp
-          emptyDir: {}
+          {{- toYaml (dict "emptyDir" (.nginx.tmpEmptyDir | default dict)) | nindent 10 }}
         {{- if .extraVolumes }}
         {{- toYaml .extraVolumes | nindent 8 }}
         {{- end }}
