@@ -20,10 +20,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/grafana/dskit/flagext"
+	"github.com/grafana/regexp"
 
 	"github.com/grafana/mimir/pkg/storage/ingest"
 	"github.com/grafana/mimir/pkg/usagetracker"
@@ -52,7 +54,10 @@ func main() {
 	flag.StringVar(&cfg.remote, "remote", "origin", "Git remote that has the weekly release branches.")
 	flag.StringVar(&cfg.baseRef, "base-ref", os.Getenv("GITHUB_BASE_REF"), "Branch this change targets. If it's a weekly release branch, only older releases are compared.")
 	flag.IntVar(&cfg.releaseCount, "release-count", 3, "Number of previous weekly release branches to compare with.")
-	flag.Parse()
+	if err := flagext.ParseFlagsWithoutArguments(flag.CommandLine); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 
 	if !cfg.check {
 		enc := json.NewEncoder(os.Stdout)
