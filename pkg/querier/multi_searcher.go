@@ -13,7 +13,6 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
-	"github.com/grafana/dskit/tenant"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
@@ -24,7 +23,6 @@ import (
 	"github.com/grafana/mimir/pkg/storage/lazyquery"
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
-	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 // The production wrappers around multiQuerier must forward the fetch, else
@@ -93,8 +91,7 @@ type mimirSearcher interface {
 
 // SearchLabelNames fans out across the per-source queriers, merging streamed
 // results via storage.MergeSearchResultSets. The merge preserves the requested
-// ordering, deduplicates across sources, and stops after the per-tenant-clamped
-// limit.
+// ordering, deduplicates across sources, and stops after hints.Limit.
 //
 // Children that don't implement mimirSearcher are surfaced as
 // storage.ErrSearchResultSet so the merge still composes cleanly.
@@ -110,13 +107,7 @@ func (mq *multiQuerier) SearchLabelNames(ctx context.Context, params *streamingl
 		return storage.ErrSearchResultSet(err)
 	}
 
-	userID, err := tenant.TenantID(ctx)
-	if err != nil {
-		return storage.ErrSearchResultSet(err)
-	}
-
-	hints, clampWarn := clampSearchHintsLimit(spanLog, hints, mq.limits.MaxLabelNamesLimit(userID), validation.MaxLabelNamesLimitFlag)
-	sets := fanOutSearch(queriers, clampWarn, func(s mimirSearcher) storage.SearchResultSet {
+	sets := fanOutSearch(queriers, func(s mimirSearcher) storage.SearchResultSet {
 		return s.SearchLabelNames(ctx, params, hints, matchers...)
 	})
 	return storage.MergeSearchResultSets(sets, hints)
@@ -136,50 +127,18 @@ func (mq *multiQuerier) SearchLabelValues(ctx context.Context, name string, para
 		return storage.ErrSearchResultSet(err)
 	}
 
-	userID, err := tenant.TenantID(ctx)
-	if err != nil {
-		return storage.ErrSearchResultSet(err)
-	}
-
-	hints, clampWarn := clampSearchHintsLimit(spanLog, hints, mq.limits.MaxLabelValuesLimit(userID), validation.MaxLabelValuesLimitFlag)
-	sets := fanOutSearch(queriers, clampWarn, func(s mimirSearcher) storage.SearchResultSet {
+	sets := fanOutSearch(queriers, func(s mimirSearcher) storage.SearchResultSet {
 		return s.SearchLabelValues(ctx, name, params, hints, matchers...)
 	})
 	return storage.MergeSearchResultSets(sets, hints)
 }
 
-// clampSearchHintsLimit returns a defensively-copied hints with Limit clamped
-// to maxLimit per the tenant's per-source ceiling. When the clamp fires it
-// also returns a single-element annotations.Annotations carrying the
-// MaxLimitError for the merge layer to surface via Warnings(). Mirrors the
-// existing LabelNames/LabelValues clamp warning behaviour.
-//
-// A nil hints becomes a zero hints — no implicit limit is invented.
-func clampSearchHintsLimit(spanLog *spanlogger.SpanLogger, hints *storage.SearchHints, maxLimit int, settingName string) (*storage.SearchHints, annotations.Annotations) {
-	if hints == nil {
-		hints = &storage.SearchHints{}
-	} else {
-		hintsCopy := *hints
-		hints = &hintsCopy
-	}
-	originalLimit := hints.Limit
-	hints.Limit = clampToMaxLimit(spanLog, originalLimit, maxLimit, settingName)
-	if hints.Limit > 0 && originalLimit != hints.Limit {
-		var warn annotations.Annotations
-		warn.Add(NewMaxLimitError(originalLimit, hints.Limit, settingName))
-		return hints, warn
-	}
-	return hints, nil
-}
-
 // fanOutSearch collects a SearchResultSet from each child querier by
 // type-asserting to mimirSearcher and invoking the caller-supplied closure.
 // Children that fail the assertion yield storage.ErrSearchResultSet so the
-// merge composes around the error. If clampWarn is non-empty an extra
-// warning-only set is appended; the merge primitive merges its Warnings()
-// into the final set.
-func fanOutSearch(queriers []storage.Querier, clampWarn annotations.Annotations, call func(mimirSearcher) storage.SearchResultSet) []storage.SearchResultSet {
-	sets := make([]storage.SearchResultSet, 0, len(queriers)+1)
+// merge composes around the error.
+func fanOutSearch(queriers []storage.Querier, call func(mimirSearcher) storage.SearchResultSet) []storage.SearchResultSet {
+	sets := make([]storage.SearchResultSet, 0, len(queriers))
 	for _, q := range queriers {
 		s, ok := q.(mimirSearcher)
 		if !ok {
@@ -188,11 +147,16 @@ func fanOutSearch(queriers []storage.Querier, clampWarn annotations.Annotations,
 		}
 		sets = append(sets, call(s))
 	}
-	if len(clampWarn) > 0 {
-		sets = append(sets, storage.NewSearchResultSetFromSlice(nil, clampWarn))
-	}
 	return sets
 }
+
+// errSearchMetadataFetchFailed does not include the fetch error, which is an internal error from the ingesters. The
+// querier logs the first fetch error of each request.
+var errSearchMetadataFetchFailed = errors.New("failed to fetch metric metadata, so some results can have no type, help or unit, or a different metadata record")
+
+// errSearchMetadataMissing tells the client of an endpoint that requires metadata that some results have no record.
+// An ingester can remove a record between the search and the fetch, and the fetch can read other ingesters.
+var errSearchMetadataMissing = errors.New("the metadata fetch found no record for some results, so they have no type, help or unit")
 
 // metadataEnrichingSearchResultSet wraps a metric-name SearchResultSet and
 // inlines metric metadata (Type/Help/Unit) on each result. It buffers one
@@ -203,28 +167,37 @@ func fanOutSearch(queriers []storage.Querier, clampWarn annotations.Annotations,
 // The fetch also includes the metric family name of each suffixed result (x for
 // x_bucket), because metadata is stored by family name.
 //
-// limit does not cap the output. The handler asks the inner set for limit+1
-// results, and uses the extra result only to set has_more. The handler never
+// limit does not cap the output. The handler asks the inner set for more than
+// limit results, and uses the extra result only to set has_more. The handler never
 // writes the extra result, so this set does not fetch metadata for it. When
 // the extra result is alone in its batch, this saves a metadata request to
 // all ingesters.
 //
-// Metadata is best-effort: a fetch error does not fail the search, it just
-// leaves that batch un-enriched (metadata is optional per result), so no
-// warning is surfaced.
+// Metadata is best-effort unless requireMetadata is set: a fetch error does not
+// fail the search, it just leaves that batch with only the partial metadata that
+// the fetch returned (metadata is optional per result). Warnings
+// then also returns errSearchMetadataFetchFailed, so the client knows that a
+// fetch failed and that some results can have no metadata.
 type metadataEnrichingSearchResultSet struct {
 	ctx       context.Context
 	inner     storage.SearchResultSet
 	fetch     func(ctx context.Context, names []string) (map[string]metadata.Metadata, error)
 	batchSize int
-	// limit is the number of results the handler emits, 0 means no limit.
+	// limit is the number of results the handler emits. It is always positive.
 	limit  int
 	logger log.Logger
+	// requireMetadata is for an endpoint whose results are metric family names and their metadata. The set then
+	// looks up only the exact name, a fetch error fails the set, and a result without a record adds
+	// errSearchMetadataMissing. A suffix fallback could attach the record of another family, such as the counter x
+	// to a gauge family x_total.
+	requireMetadata bool
 
-	buf            []storage.SearchResult
-	bufNextReadIdx int
-	innerDone      bool
-	warnedFetchErr bool
+	buf             []storage.SearchResult
+	bufNextReadIdx  int
+	innerDone       bool
+	warnedFetchErr  bool
+	missingMetadata bool
+	err             error
 	// readBeforeBatch is the number of results read from inner before the current batch.
 	readBeforeBatch int
 }
@@ -260,13 +233,15 @@ func (s *metadataEnrichingSearchResultSet) Next() bool {
 	// The handler reads one result past the limit only to detect has_more and
 	// does not emit it, so do not enrich it. When that result is alone in its
 	// batch, this saves a metadata fetch from all ingesters.
-	n := len(s.buf)
-	if s.limit > 0 {
-		n = min(n, max(s.limit-s.readBeforeBatch, 0))
-	}
+	n := min(len(s.buf), max(s.limit-s.readBeforeBatch, 0))
 	s.readBeforeBatch += len(s.buf)
 	if n > 0 {
 		s.enrich(s.buf[:n])
+	}
+	if s.err != nil {
+		s.innerDone = true
+		s.buf = s.buf[:0]
+		return false
 	}
 
 	return true
@@ -293,6 +268,9 @@ func (s *metadataEnrichingSearchResultSet) enrich(batch []storage.SearchResult) 
 			names = append(names, val)
 			requested[val] = struct{}{}
 		}
+		if s.requireMetadata {
+			continue
+		}
 
 		family, _, ok := metricFamilyName(val)
 		if !ok {
@@ -306,15 +284,19 @@ func (s *metadataEnrichingSearchResultSet) enrich(batch []storage.SearchResult) 
 	}
 
 	md, err := s.fetch(s.ctx, names)
+	if err != nil && s.requireMetadata {
+		s.err = fmt.Errorf("failed to fetch metric metadata: %w", err)
+		return
+	}
 	if err != nil {
-		// Best-effort: leave the batch un-enriched on a fetch error. Metadata is
-		// optional per result, so we don't fail the search or warn the client,
-		// but log it once per request (fetch runs per batch) for observability.
+		// Best-effort: enrich the batch only with the partial metadata that a
+		// failed fetch can return. Metadata is optional per result, so we don't
+		// fail the search. Log it and warn the client once per request, because
+		// fetch runs per batch.
 		if !s.warnedFetchErr {
 			s.warnedFetchErr = true
 			level.Warn(spanlogger.FromContext(s.ctx, s.logger)).Log("msg", "failed to fetch metric metadata for search results enrichment", "err", err)
 		}
-		return
 	}
 
 	// Store the metadata of the batch in one slice, allocated at the first
@@ -323,8 +305,15 @@ func (s *metadataEnrichingSearchResultSet) enrich(batch []storage.SearchResult) 
 	// Using the slice allows for single alloc rather than per match
 	var mds []metadata.Metadata
 	for i := range batch {
-		m, ok := metadataForMetric(md, batch[i].Value)
+		var m metadata.Metadata
+		var ok bool
+		if s.requireMetadata {
+			m, ok = md[batch[i].Value]
+		} else {
+			m, ok = metadataForMetric(md, batch[i].Value)
+		}
 		if !ok {
+			s.missingMetadata = s.missingMetadata || s.requireMetadata
 			continue
 		}
 		if mds == nil {
@@ -411,8 +400,26 @@ func (s *metadataEnrichingSearchResultSet) At() storage.SearchResult {
 }
 
 func (s *metadataEnrichingSearchResultSet) Warnings() annotations.Annotations {
-	return s.inner.Warnings()
+	if !s.warnedFetchErr && !s.missingMetadata {
+		return s.inner.Warnings()
+	}
+	// Copy, because the inner set can return a map that it still uses.
+	var warnings annotations.Annotations
+	warnings.Merge(s.inner.Warnings())
+	if s.warnedFetchErr {
+		warnings.Add(errSearchMetadataFetchFailed)
+	}
+	if s.missingMetadata {
+		warnings.Add(errSearchMetadataMissing)
+	}
+	return warnings
 }
 
-func (s *metadataEnrichingSearchResultSet) Err() error   { return s.inner.Err() }
+func (s *metadataEnrichingSearchResultSet) Err() error {
+	if s.err != nil {
+		return s.err
+	}
+	return s.inner.Err()
+}
+
 func (s *metadataEnrichingSearchResultSet) Close() error { return s.inner.Close() }

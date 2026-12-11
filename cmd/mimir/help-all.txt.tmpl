@@ -459,10 +459,20 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -blocks-storage.bucket-store.chunks-cache.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
+  -blocks-storage.bucket-store.chunks-cache.memcached.async-buffer-batch-enabled
+    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -blocks-storage.bucket-store.chunks-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -blocks-storage.bucket-store.chunks-cache.memcached.free-list-shards int
     	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -blocks-storage.bucket-store.chunks-cache.memcached.max-async-buffer-batch-age duration
+    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+  -blocks-storage.bucket-store.chunks-cache.memcached.max-async-buffer-batch-items int
+    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+  -blocks-storage.bucket-store.chunks-cache.memcached.max-async-buffer-batch-size int
+    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+  -blocks-storage.bucket-store.chunks-cache.memcached.max-async-buffer-server-batch-size int
+    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
   -blocks-storage.bucket-store.chunks-cache.memcached.max-async-buffer-size int
     	The maximum number of enqueued asynchronous operations allowed. (default 25000)
   -blocks-storage.bucket-store.chunks-cache.memcached.max-async-concurrency int
@@ -475,6 +485,8 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -blocks-storage.bucket-store.chunks-cache.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
+  -blocks-storage.bucket-store.chunks-cache.memcached.max-queued-batches int
+    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -blocks-storage.bucket-store.chunks-cache.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -blocks-storage.bucket-store.chunks-cache.memcached.timeout duration
@@ -513,10 +525,20 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -blocks-storage.bucket-store.index-cache.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
+  -blocks-storage.bucket-store.index-cache.memcached.async-buffer-batch-enabled
+    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -blocks-storage.bucket-store.index-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -blocks-storage.bucket-store.index-cache.memcached.free-list-shards int
     	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-batch-age duration
+    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+  -blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-batch-items int
+    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+  -blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-batch-size int
+    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+  -blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-server-batch-size int
+    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
   -blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-size int
     	The maximum number of enqueued asynchronous operations allowed. (default 25000)
   -blocks-storage.bucket-store.index-cache.memcached.max-async-concurrency int
@@ -529,6 +551,8 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -blocks-storage.bucket-store.index-cache.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
+  -blocks-storage.bucket-store.index-cache.memcached.max-queued-batches int
+    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -blocks-storage.bucket-store.index-cache.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -blocks-storage.bucket-store.index-cache.memcached.timeout duration
@@ -563,10 +587,20 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -blocks-storage.bucket-store.index-header-cache.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
+  -blocks-storage.bucket-store.index-header-cache.memcached.async-buffer-batch-enabled
+    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -blocks-storage.bucket-store.index-header-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -blocks-storage.bucket-store.index-header-cache.memcached.free-list-shards int
     	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-batch-age duration
+    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+  -blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-batch-items int
+    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+  -blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-batch-size int
+    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+  -blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-server-batch-size int
+    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
   -blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-size int
     	The maximum number of enqueued asynchronous operations allowed. (default 25000)
   -blocks-storage.bucket-store.index-header-cache.memcached.max-async-concurrency int
@@ -579,6 +613,8 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -blocks-storage.bucket-store.index-header-cache.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
+  -blocks-storage.bucket-store.index-header-cache.memcached.max-queued-batches int
+    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -blocks-storage.bucket-store.index-header-cache.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -blocks-storage.bucket-store.index-header-cache.memcached.timeout duration
@@ -639,10 +675,20 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -blocks-storage.bucket-store.metadata-cache.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
+  -blocks-storage.bucket-store.metadata-cache.memcached.async-buffer-batch-enabled
+    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -blocks-storage.bucket-store.metadata-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -blocks-storage.bucket-store.metadata-cache.memcached.free-list-shards int
     	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-batch-age duration
+    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+  -blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-batch-items int
+    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+  -blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-batch-size int
+    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+  -blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-server-batch-size int
+    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
   -blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-size int
     	The maximum number of enqueued asynchronous operations allowed. (default 25000)
   -blocks-storage.bucket-store.metadata-cache.memcached.max-async-concurrency int
@@ -655,6 +701,8 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -blocks-storage.bucket-store.metadata-cache.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
+  -blocks-storage.bucket-store.metadata-cache.memcached.max-queued-batches int
+    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -blocks-storage.bucket-store.metadata-cache.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -blocks-storage.bucket-store.metadata-cache.memcached.timeout duration
@@ -915,6 +963,12 @@ Usage of ./cmd/mimir/mimir:
     	Cost for retrieving the posting list from disk or from memory. (default 10)
   -blocks-storage.tsdb.index-lookup-planning.retrieved-series-cost float
     	Cost for retrieving series from the index and checking if a series belongs to the query's shard. (default 15)
+  -blocks-storage.tsdb.index-lookup-planning.statistics-change-check-frequency duration
+    	[experimental] How frequently to check whether a tenant's head series count has grown enough since its statistics were last collected to collect them again. 0 to disable.
+  -blocks-storage.tsdb.index-lookup-planning.statistics-change-min-series uint
+    	[experimental] Minimum growth of the head series count since the last statistics collection for the change check to collect statistics. 0 for no minimum.
+  -blocks-storage.tsdb.index-lookup-planning.statistics-change-ratio float
+    	[experimental] Growth of the head series count since the last statistics collection, as a ratio, at or above which statistics are collected again. For example, 0.5 collects again when the head grows to 1.5 times its size. (default 0.5)
   -blocks-storage.tsdb.index-lookup-planning.statistics-collection-frequency duration
     	[experimental] How frequently to collect block statistics, which are used in query execution optimization. 0 to disable. (default 1h0m0s)
   -blocks-storage.tsdb.memory-snapshot-on-shutdown
@@ -1373,10 +1427,20 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -compactor.scheduler-client.metadata-cache.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
+  -compactor.scheduler-client.metadata-cache.memcached.async-buffer-batch-enabled
+    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -compactor.scheduler-client.metadata-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -compactor.scheduler-client.metadata-cache.memcached.free-list-shards int
     	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-batch-age duration
+    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+  -compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-batch-items int
+    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+  -compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-batch-size int
+    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+  -compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-server-batch-size int
+    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
   -compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-size int
     	The maximum number of enqueued asynchronous operations allowed. (default 25000)
   -compactor.scheduler-client.metadata-cache.memcached.max-async-concurrency int
@@ -1389,6 +1453,8 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -compactor.scheduler-client.metadata-cache.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
+  -compactor.scheduler-client.metadata-cache.memcached.max-queued-batches int
+    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -compactor.scheduler-client.metadata-cache.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -compactor.scheduler-client.metadata-cache.memcached.timeout duration
@@ -1570,7 +1636,7 @@ Usage of ./cmd/mimir/mimir:
   -distributor.otel-promote-scope-metadata
     	[experimental] Whether to promote OTel scope metadata (scope name, version, schema URL, attributes) to corresponding metric labels, prefixed with otel_scope_.
   -distributor.otel-translation-strategy value
-    	[experimental] Translation strategy to apply in OTLP endpoint for metric and label names. If unspecified (the default), the strategy is derived from -validation.name-validation-scheme and -distributor.otel-metric-suffixes-enabled. Supported values: "", UnderscoreEscapingWithSuffixes, UnderscoreEscapingWithoutSuffixes, NoUTF8EscapingWithSuffixes, NoTranslation.
+    	[experimental] Translation strategy to apply in OTLP endpoint for metric and label names. If unspecified (the default), the strategy is derived from -validation.name-validation-scheme and -distributor.otel-metric-suffixes-enabled. If specified, it determines whether metric suffixes are added, and implies UTF-8 name validation if it doesn't escape names; -distributor.otel-metric-suffixes-enabled is then ignored. Supported values: "", UnderscoreEscapingWithSuffixes, UnderscoreEscapingWithoutSuffixes, NoUTF8EscapingWithSuffixes, NoTranslation.
   -distributor.reactive-limiter.baseline-window-age uint
     	[experimental] The average age of baseline samples aggregated recent samples are added to (default 10)
   -distributor.reactive-limiter.correlation-window uint
@@ -1757,6 +1823,8 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of buffered records ready to be processed. This limit applies to the sum of all inflight requests. Set to 0 to disable the limit. (default 1000000000)
   -ingest-storage.kafka.max-consumer-lag-at-startup duration
     	The guaranteed maximum lag before a consumer is considered to have caught up reading from a partition at startup, becomes ACTIVE in the hash ring and passes the readiness check. Set both -ingest-storage.kafka.target-consumer-lag-at-startup and -ingest-storage.kafka.max-consumer-lag-at-startup to 0 to disable waiting for maximum consumer lag being honored at startup. (default 15s)
+  -ingest-storage.kafka.max-decompress-batch-bytes int
+    	[experimental] The largest size, in bytes, that one fetched Kafka record batch may decompress to. A bigger batch stops the client from reading its partition. The default of 2147483647 (2 GiB minus 1 byte) is the highest value allowed. 0 uses the Kafka client default of 1073741824 (1 GiB). Consumers that fetch concurrently use their own limit while ingest-storage.kafka.fetch-concurrency-max is greater than 0. (default 2147483647)
   -ingest-storage.kafka.producer-compression string
     	The compression codec used by the Kafka producer when writing records to the Kafka backend. Supported values: none, gzip, snappy, lz4, zstd. When unset, the franz-go default (snappy with no-compression fallback) is used. Set to "none" to disable compression entirely; this is required when targeting Azure Event Hub via its Kafka-compatible endpoint, which does not support compressed produce requests.
   -ingest-storage.kafka.producer-max-batch-size-bytes int
@@ -2468,7 +2536,7 @@ Usage of ./cmd/mimir/mimir:
   -querier.experimental-query-cost-api-enabled
     	[experimental] Enable the experimental /api/v1/query_cost and /api/v1/query_range_cost endpoints to estimate query storage input without evaluating the query.
   -querier.experimental-search-api-enabled
-    	[experimental] If set to true, enables the experimental streaming label/value search HTTP endpoints (/api/v1/search/{metric_names,label_names,label_values}). Mirrors Prometheus's experimental.search-api feature gate.
+    	[experimental] If set to true, enables the experimental streaming label/value search HTTP endpoints (/api/v1/search/{metric_names,label_names,label_values,metadata}). Mirrors Prometheus's experimental.search-api feature gate.
   -querier.frontend-client.backoff-max-period duration
     	Maximum delay when backing off. (default 10s)
   -querier.frontend-client.backoff-min-period duration
@@ -2532,7 +2600,7 @@ Usage of ./cmd/mimir/mimir:
   -querier.max-blocks-per-store-request int
     	[experimental] Maximum number of blocks that a querier will reference in a single request to a store-gateway. When a request would exceed this, it is split into multiple requests to the same store-gateway. 0 disables the limit. (default 20)
   -querier.max-concurrent int
-    	The number of workers running in each querier process. This setting limits the maximum number of concurrent queries in each querier. The minimum value is four; lower values are ignored and set to the minimum (default 8)
+    	The number of workers running in each querier process. This setting limits the maximum number of concurrent queries in each querier. The minimum value is four per in-use query-scheduler, or five when -querier.strong-read-consistency-queue-enabled is true; lower values are ignored and set to the minimum (default 8)
   -querier.max-concurrent-remote-read-queries int
     	Maximum number of remote read queries that can be executed concurrently. 0 or negative values mean unlimited concurrency. (default 2)
   -querier.max-estimated-fetched-chunks-per-query-multiplier float
@@ -2557,10 +2625,12 @@ Usage of ./cmd/mimir/mimir:
     	Maximum number of split (by time) or partial (by shard) queries that will be scheduled in parallel by the query-frontend for a single input query. This limit is introduced to have a fairer query scheduling and avoid a single query over a large time range saturating all available queriers. (default 14)
   -querier.max-samples int
     	Maximum number of samples a single query can load into memory. This config option should be set on query-frontend too when query sharding is enabled. (default 50000000)
+  -querier.max-search-limit int
+    	[experimental] Maximum value of the limit parameter of the experimental search API endpoints (/api/v1/search/{metric_names,label_names,label_values,metadata}). The limit parameter sets the maximum number of results in one page. A request with a larger limit fails with HTTP 400. A request without a limit uses this value when it is less than the default limit of 100. For a request with more than one tenant, the smallest non-zero value applies. 0 to disable.
   -querier.max-series-query-limit int
     	Maximum number of series, the series endpoint queries. This limit is enforced in the querier. If the requested limit is outside of the allowed value, the request doesn't fail, but is manipulated to only query data up to the allowed limit. Set to 0 to disable.
   -querier.metadata-default-time-range duration
-    	[experimental] Default time range for series, label names, label values and search requests that do not specify both start and end. A request with neither start nor end queries from now minus this value to now. A request with only end queries from end minus this value to end. A request with only start queries from start to now. A request with both start and end does not change. The response to a changed request includes a warning that shows the default range. Other limits, such as -store.max-labels-query-length and -querier.max-query-lookback, can make the queried range shorter. 0 to disable. When disabled, the series, label names and label values endpoints use the earliest possible time for a missing start, and the latest possible time for a missing end. The search endpoints then use a default start of one hour before now and a default end of now.
+    	[experimental] Default time range for series, label names, label values and search requests, except /api/v1/search/metadata, that do not specify both start and end. A request with neither start nor end queries from now minus this value to now. A request with only end queries from end minus this value to end. A request with only start queries from start to now. A request with both start and end does not change. The response to a changed request includes a warning that shows the default range. Other limits, such as -store.max-labels-query-length and -querier.max-query-lookback, can make the queried range shorter. 0 to disable. When disabled, the series, label names and label values endpoints use the earliest possible time for a missing start, and the latest possible time for a missing end. The search endpoints then use a default start of one hour before now and a default end of now.
   -querier.mimir-query-engine.cardinality-estimation.bucket-size duration
     	[experimental] The duration of each bucket used to store cardinality estimates per selector. Only applies if running splitting and caching inside MQE is enabled with -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results=true. (default 4h0m0s)
   -querier.mimir-query-engine.cardinality-estimation.estimate-update-threshold float
@@ -2569,8 +2639,6 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] The maximum number of buckets to attempt to read per selector. If a selector's time range queries more buckets than this limit, buckets over the entire time range are sampled (i.e. the resolution is reduced). Only applies if running splitting and caching inside MQE is enabled with -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results=true. (default 168)
   -querier.mimir-query-engine.cardinality-estimation.ttl duration
     	[experimental] The time-to-live of each cached cardinality estimate. Only applies if running splitting and caching inside MQE is enabled with -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results=true. (default 168h0m0s)
-  -querier.mimir-query-engine.cardinality-estimation.use-cryptographic-hash
-    	[experimental] If true, use a cryptographic hash function to generate hash keys, and don't store the unhashed version of the cache key in each entry. Only applies if running splitting and caching inside MQE is enabled with -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results=true.
   -querier.mimir-query-engine.enable-common-subexpression-elimination
     	[experimental] Enable common subexpression elimination when evaluating queries. (default true)
   -querier.mimir-query-engine.enable-eliminate-deduplicate-and-merge
@@ -2603,10 +2671,20 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -querier.mimir-query-engine.range-vector-splitting.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
+  -querier.mimir-query-engine.range-vector-splitting.memcached.async-buffer-batch-enabled
+    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -querier.mimir-query-engine.range-vector-splitting.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -querier.mimir-query-engine.range-vector-splitting.memcached.free-list-shards int
     	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-batch-age duration
+    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+  -querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-batch-items int
+    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+  -querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-batch-size int
+    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+  -querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-server-batch-size int
+    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
   -querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-size int
     	The maximum number of enqueued asynchronous operations allowed. (default 25000)
   -querier.mimir-query-engine.range-vector-splitting.memcached.max-async-concurrency int
@@ -2619,6 +2697,8 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -querier.mimir-query-engine.range-vector-splitting.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
+  -querier.mimir-query-engine.range-vector-splitting.memcached.max-queued-batches int
+    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -querier.mimir-query-engine.range-vector-splitting.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -querier.mimir-query-engine.range-vector-splitting.memcached.timeout duration
@@ -2835,6 +2915,8 @@ Usage of ./cmd/mimir/mimir:
     	Number of series to buffer per ingester when streaming chunks from ingesters. (default 256)
   -querier.streaming-chunks-per-store-gateway-buffer-size uint
     	Number of series to buffer per store-gateway when streaming chunks from store-gateways. (default 256)
+  -querier.strong-read-consistency-queue-enabled
+    	[experimental] Open at least 5 querier-worker connections to each query-scheduler, up from 4, so that the strong read consistency queue of each query-scheduler has a prioritized querier-worker. Enable it on every querier before you enable -query-frontend.strong-read-consistency-queue-enabled.
   -querier.timeout duration
     	The timeout for a query. This config option should be set on query-frontend too when query sharding is enabled. This also applies to queries evaluated by the ruler (internally or remotely). (default 2m0s)
   -query-frontend.active-series-framed-responses
@@ -2859,10 +2941,20 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -query-frontend.cardinality-estimation-cache.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
+  -query-frontend.cardinality-estimation-cache.memcached.async-buffer-batch-enabled
+    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -query-frontend.cardinality-estimation-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -query-frontend.cardinality-estimation-cache.memcached.free-list-shards int
     	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-batch-age duration
+    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+  -query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-batch-items int
+    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+  -query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-batch-size int
+    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+  -query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-server-batch-size int
+    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
   -query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-size int
     	The maximum number of enqueued asynchronous operations allowed. (default 25000)
   -query-frontend.cardinality-estimation-cache.memcached.max-async-concurrency int
@@ -2875,6 +2967,8 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -query-frontend.cardinality-estimation-cache.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
+  -query-frontend.cardinality-estimation-cache.memcached.max-queued-batches int
+    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -query-frontend.cardinality-estimation-cache.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -query-frontend.cardinality-estimation-cache.memcached.timeout duration
@@ -3009,6 +3103,8 @@ Usage of ./cmd/mimir/mimir:
     	The number of shards to use when doing parallelisation via query sharding. 0 to disable query sharding for tenant. Values greater than 1 are rounded up to the next power of two, so the query shard count always meshes with the compactor's power-of-two shard count. This allows querier to not search the blocks which cannot possibly have the series for given query shard. (default 16)
   -query-frontend.query-stats-enabled
     	False to disable query statistics tracking. When enabled, a message with some statistics is logged for every query. (default true)
+  -query-frontend.query-stats-memory-tracking-enabled
+    	[experimental] Include process-wide Go heap and runtime memory snapshots before and after each query in query stats logs and histograms. Requires -query-frontend.query-stats-enabled. These snapshots are not per-query allocations or peak memory usage.
   -query-frontend.queue-reservation-enabled
     	[experimental] Reserve query-scheduler queue slots for the remote execution sub-requests of a query evaluation, before the query-frontend sends them. A reservation holds the smaller of -querier.max-query-parallelism and the number of sub-requests. An evaluation with one sub-request does not reserve, and its sub-request uses the plain enqueue. Requires -query-frontend.enable-remote-execution and -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results, and -query-frontend.use-mimir-query-engine-for-sharding when sharding is enabled. A sub-request that waits for -querier.max-query-parallelism can fail the query when the query-frontend reads the response of another sub-request for longer than -query-scheduler.queue-reservation-timeout. Set the timeout longer than the longest such read. Only query-schedulers with -query-scheduler.queue-reservation-enabled receive reservations.
   -query-frontend.remote-execution-batch-size uint
@@ -3035,10 +3131,20 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -query-frontend.results-cache.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
+  -query-frontend.results-cache.memcached.async-buffer-batch-enabled
+    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -query-frontend.results-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -query-frontend.results-cache.memcached.free-list-shards int
     	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -query-frontend.results-cache.memcached.max-async-buffer-batch-age duration
+    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+  -query-frontend.results-cache.memcached.max-async-buffer-batch-items int
+    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+  -query-frontend.results-cache.memcached.max-async-buffer-batch-size int
+    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+  -query-frontend.results-cache.memcached.max-async-buffer-server-batch-size int
+    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
   -query-frontend.results-cache.memcached.max-async-buffer-size int
     	The maximum number of enqueued asynchronous operations allowed. (default 25000)
   -query-frontend.results-cache.memcached.max-async-concurrency int
@@ -3051,6 +3157,8 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -query-frontend.results-cache.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
+  -query-frontend.results-cache.memcached.max-queued-batches int
+    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -query-frontend.results-cache.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -query-frontend.results-cache.memcached.timeout duration
@@ -3081,6 +3189,8 @@ Usage of ./cmd/mimir/mimir:
     	Number of concurrent workers forwarding queries to single query-scheduler. (default 5)
   -query-frontend.split-queries-by-interval duration
     	Split range queries by an interval and execute in parallel. You should use a multiple of 24 hours to optimize querying blocks. 0 to disable it. (default 24h0m0s)
+  -query-frontend.strong-read-consistency-queue-enabled
+    	[experimental] Send range, instant, query cost, label names, label values and MQE remote execution requests with strong read consistency to their own query-scheduler queue, unless they query only store-gateways. Enable it only after every querier runs with -querier.strong-read-consistency-queue-enabled. With -query-scheduler.preferred-query-component-enabled, enable -query-scheduler.strong-read-consistency-queue-enabled on every query-scheduler before this flag.
   -query-frontend.subquery-spin-off-enabled
     	[experimental] Enable spinning off subqueries from instant queries as range queries to optimize their performance.
   -query-frontend.subquery-spin-off-simple-subqueries
@@ -3149,6 +3259,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Enable the cortex_query_scheduler_max_queue_length metric, which reports the per-tenant peak queue length observed since the last scrape. Disabling it skips per-tenant peak tracking on enqueue and dequeue.
   -query-scheduler.max-used-instances int
     	The maximum number of query-scheduler instances to use, regardless how many replicas are running. This option can be set only when -query-scheduler.service-discovery-mode is set to 'ring'. 0 to use all available query-scheduler instances.
+  -query-scheduler.preferred-query-component-enabled
+    	[experimental] Give each querier worker connection a preferred query component to dequeue from first. The worker ID modulo 4 selects ingester, store-gateway, ingester-and-store-gateway or unknown. When its query component has no request for it, the worker tries the other query components in that order. It starts at the one after its own, with wrap. When disabled, the query component of a worker changes when a query component queue becomes empty or gets its first request. With -query-scheduler.strong-read-consistency-queue-enabled, the modulo is 5 and strong-read-consistency comes before unknown. If -query-frontend.strong-read-consistency-queue-enabled is already on, enable both query-scheduler flags together.
   -query-scheduler.querier-forget-delay duration
     	[experimental] If a querier disconnects without sending notification about graceful shutdown, the query-scheduler will keep the querier in the tenant's shard until the forget delay has passed. This feature is useful to reduce the blast radius when shuffle-sharding is enabled.
   -query-scheduler.queue-max-wait-metric-enabled
@@ -3227,6 +3339,8 @@ Usage of ./cmd/mimir/mimir:
     	Backend storage to use for the ring. Supported values are: consul, etcd, inmemory, memberlist, multi. (default "memberlist")
   -query-scheduler.service-discovery-mode string
     	[experimental] Service discovery mode that query-frontends and queriers use to find query-scheduler instances. When query-scheduler ring-based service discovery is enabled, this option needs be set on query-schedulers, query-frontends and queriers. Supported values are: dns, ring. (default "dns")
+  -query-scheduler.strong-read-consistency-queue-enabled
+    	[experimental] Add strong-read-consistency before unknown to the preferred query components of -query-scheduler.preferred-query-component-enabled. The worker ID modulo 5 then selects ingester, store-gateway, ingester-and-store-gateway, strong-read-consistency or unknown. Enable it only after every querier runs with -querier.strong-read-consistency-queue-enabled. That flag raises the minimum to 5 connections to each query-scheduler. With 4 connections, no worker of the querier prefers unknown. Enable it before -query-frontend.strong-read-consistency-queue-enabled. With -query-scheduler.preferred-query-component-enabled and without this flag, the query-scheduler files strong-read-consistency requests under unknown. Only applies when -query-scheduler.preferred-query-component-enabled is true.
   -ruler-storage.azure.account-key string
     	Azure storage account key. If unset, Azure managed identities will be used for authentication instead.
   -ruler-storage.azure.account-name string
@@ -3277,10 +3391,20 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -ruler-storage.cache.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
+  -ruler-storage.cache.memcached.async-buffer-batch-enabled
+    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -ruler-storage.cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -ruler-storage.cache.memcached.free-list-shards int
     	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -ruler-storage.cache.memcached.max-async-buffer-batch-age duration
+    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+  -ruler-storage.cache.memcached.max-async-buffer-batch-items int
+    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+  -ruler-storage.cache.memcached.max-async-buffer-batch-size int
+    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+  -ruler-storage.cache.memcached.max-async-buffer-server-batch-size int
+    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
   -ruler-storage.cache.memcached.max-async-buffer-size int
     	The maximum number of enqueued asynchronous operations allowed. (default 25000)
   -ruler-storage.cache.memcached.max-async-concurrency int
@@ -3293,6 +3417,8 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -ruler-storage.cache.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
+  -ruler-storage.cache.memcached.max-queued-batches int
+    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -ruler-storage.cache.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -ruler-storage.cache.memcached.timeout duration

@@ -32,6 +32,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/otlptranslator"
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/stretchr/testify/assert"
@@ -2985,6 +2986,37 @@ func TestTruncatedErrorMessage(t *testing.T) {
 			}
 			require.Equal(t, expected, truncatedErrorMessage(err, maxErrMsgLen))
 		})
+	}
+}
+
+func TestTimeseriesToOTLPRequest_DoesNotModifyHistograms(t *testing.T) {
+	series := []prompb.TimeSeries{{
+		Labels: []prompb.Label{{Name: model.MetricNameLabel, Value: "latency"}},
+		Histograms: []prompb.Histogram{prompb.FromIntHistogram(1000, &histogram.Histogram{
+			Schema:          0,
+			Count:           5,
+			Sum:             10,
+			PositiveSpans:   []histogram.Span{{Offset: 3, Length: 1}, {Offset: 2, Length: 1}},
+			PositiveBuckets: []int64{2, 1},
+			NegativeSpans:   []histogram.Span{{Offset: -2, Length: 1}},
+			NegativeBuckets: []int64{2},
+		})},
+	}}
+	original := series[0].Histograms[0]
+	original.PositiveSpans = slices.Clone(original.PositiveSpans)
+	original.NegativeSpans = slices.Clone(original.NegativeSpans)
+
+	first := TimeseriesToOTLPRequest(series, nil)
+	require.Equal(t, original, series[0].Histograms[0], "converting must not modify the input")
+	retry := TimeseriesToOTLPRequest(series, nil)
+
+	for _, req := range []pmetricotlp.ExportRequest{first, retry} {
+		dp := req.Metrics().ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).ExponentialHistogram().DataPoints().At(0)
+		// OTLP bucket i covers Prometheus bucket i+1 at the same scale.
+		require.Equal(t, int32(2), dp.Positive().Offset())
+		require.Equal(t, []uint64{2, 0, 0, 3}, dp.Positive().BucketCounts().AsRaw())
+		require.Equal(t, int32(-3), dp.Negative().Offset())
+		require.Equal(t, []uint64{2}, dp.Negative().BucketCounts().AsRaw())
 	}
 }
 

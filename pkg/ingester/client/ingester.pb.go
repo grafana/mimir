@@ -653,7 +653,7 @@ type SearchFilter struct {
 	CaseInsensitive bool                 `protobuf:"varint,2,opt,name=case_insensitive,json=caseInsensitive,proto3" json:"case_insensitive,omitempty"`
 	FuzzAlg         SearchFilter_FuzzAlg `protobuf:"varint,3,opt,name=fuzz_alg,json=fuzzAlg,proto3,enum=cortex.SearchFilter_FuzzAlg" json:"fuzz_alg,omitempty"`
 	// FuzzThreshold is the minimum fuzzy score expressed as int 0-100,
-	// matching Prometheus PR #18573's fuzz_threshold URL param. The server
+	// matching the threshold URL param of the search API. The server
 	// divides by 100 to compare against the matcher's [0,1] score.
 	FuzzThreshold int32 `protobuf:"varint,4,opt,name=fuzz_threshold,json=fuzzThreshold,proto3" json:"fuzz_threshold,omitempty"`
 	// Expression is an optional boolean search expression (AND/OR/NOT, quoting,

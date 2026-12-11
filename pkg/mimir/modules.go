@@ -1224,12 +1224,12 @@ func (t *Mimir) createQueryFrontendQueryPlanner(opts streamingpromql.EngineOpts)
 		// When splitting and caching run inside MQE, the cardinality-estimation middleware is not in
 		// the chain, so estimate cardinality from the per-selector cardinality cache. Otherwise, use
 		// the estimate provided by the cardinality-estimation middleware via the request hints.
-		var estimator sharding.CardinalityEstimator
+		var estimator querymiddleware.CardinalityEstimator
 		if t.Cfg.Frontend.QueryMiddleware.CardinalityBasedShardingEnabled() {
 			if t.Cfg.Frontend.QueryMiddleware.UseMQEForSplittingAndCachingResults {
 				estimator = sharding.NewCacheCardinalityEstimator(opts.CardinalityEstimation, util_log.Logger)
 			} else {
-				estimator = sharding.NewRequestHintsCardinalityEstimator()
+				estimator = querymiddleware.NewRequestHintsCardinalityEstimator()
 			}
 		}
 

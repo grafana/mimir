@@ -19,6 +19,8 @@ import (
 // schedulerQueue wraps the generic queue.Queue with scheduler-specific queue logic:
 //   - the first queue dimension is the query component,
 //     determined from the annotation that the query-frontend attaches to the request.
+//     A strong-read-consistency second queue dimension sends the request to the strong read consistency queue.
+//     With preferred query components and no strong-read-consistency entry, the queue files it under unknown.
 //   - the per-tenant max-queriers limit is looked up from the configured Limits.
 //   - the QueryComponentUtilization tracker, and its periodic inflight observation,
 //     live here rather than in the generic queue.
@@ -28,6 +30,8 @@ type schedulerQueue struct {
 	queue                     *queue.Queue
 	queryComponentUtilization *QueryComponentUtilization
 	limits                    Limits
+	// preferredQueueDimensions is nil without preferred queue dimensions.
+	preferredQueueDimensions []string
 
 	subservicesWatcher *services.FailureWatcher
 }
@@ -44,6 +48,14 @@ func newSchedulerQueue(
 	reservationMetrics *queue.ReservationMetrics,
 	queryComponentQueueMetrics *queue.DimensionMetrics,
 ) (*schedulerQueue, error) {
+	var preferredQueueDimensions []string
+	if cfg.PreferredQueryComponentEnabled {
+		preferredQueueDimensions = []string{ingesterQueueDimension, storeGatewayQueueDimension, ingesterAndStoreGatewayQueueDimension}
+		if cfg.StrongReadConsistencyQueueEnabled {
+			preferredQueueDimensions = append(preferredQueueDimensions, strongReadConsistencyQueueDimension)
+		}
+		preferredQueueDimensions = append(preferredQueueDimensions, queue.UnknownDimension)
+	}
 	q, err := queue.New(
 		logger,
 		cfg.MaxOutstandingPerTenant,
@@ -54,6 +66,7 @@ func newSchedulerQueue(
 		enqueueDuration,
 		reservationMetrics,
 		queryComponentQueueMetrics,
+		preferredQueueDimensions,
 	)
 	if err != nil {
 		return nil, err
@@ -69,6 +82,8 @@ func newSchedulerQueue(
 		queryComponentUtilization: qcu,
 		limits:                    limits,
 		subservicesWatcher:        services.NewFailureWatcher(),
+
+		preferredQueueDimensions: preferredQueueDimensions,
 	}
 	sq.Service = services.NewBasicService(sq.starting, sq.running, sq.stopping).WithName("scheduler queue")
 	return sq, nil
@@ -185,6 +200,10 @@ func (sq *schedulerQueue) SubmitNotifyQuerierShutdown(ctx context.Context, queri
 
 func (sq *schedulerQueue) GetConnectedQuerierWorkersMetric() float64 {
 	return sq.queue.GetConnectedConsumerWorkersMetric()
+}
+
+func (sq *schedulerQueue) GetConnectedQuerierWorkersByPreferredQueryComponentMetric(queryComponent string) float64 {
+	return sq.queue.GetConnectedConsumerWorkersByPreferredQueueDimensionMetric(queryComponent)
 }
 
 func (sq *schedulerQueue) IsEmpty() bool {

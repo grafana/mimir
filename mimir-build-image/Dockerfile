@@ -86,6 +86,22 @@ RUN \
 
 COPY --from=rebuilt-tools /out/ /usr/bin/
 
+ARG TARGETARCH
+RUN set -eu; \
+    rtk_version=v0.3.1; \
+    case "$TARGETARCH" in \
+      amd64) rtk_sha256=54d04f3b05e49a3707d0248868193e352b75e6deeba7cce4992bd2f2d0f0452e ;; \
+      arm64) rtk_sha256=3f20fdec8c8d793ff153298c091c0de6e2b9f7f5fd5d51f5ba5b08b2fedd449c ;; \
+      *) echo "Unsupported Rustanka architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    curl --fail --silent --show-error --location --retry 3 \
+      "https://github.com/grafana/rustanka/releases/download/${rtk_version}/rustanka-linux-${TARGETARCH}" \
+      --output /tmp/rtk; \
+    printf '%s  %s\n' "$rtk_sha256" /tmp/rtk | sha256sum --check --strict; \
+    install -m 0755 /tmp/rtk /usr/bin/rtk; \
+    rm /tmp/rtk; \
+    rtk --version
+
 COPY --from=skopeo /etc/containers /etc/containers
 COPY --from=skopeo /usr/share/containers /usr/share/containers
 COPY --from=skopeo /var/lib/containers /var/lib/containers
