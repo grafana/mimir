@@ -22,6 +22,7 @@
 
 ### Mixin
 
+* [CHANGE] Alerts: Split `MimirBucketIndexNotUpdated` into a `warning` and a `critical` alert. The `warning` alert keeps the previous 35m threshold. The `critical` alert now fires only after the bucket index hasn't been updated for 45m, which is three missed updates with the default cleanup interval and still before queriers reject the bucket index at the default 1h `-blocks-storage.bucket-store.bucket-index.max-stale-period`. Previously the alert paged after two missed updates, which commonly happens after a single failed object storage request or a compactor restart, and recovers on the next cleanup run. #17536
 * [FEATURE] Alerts: Add `MimirInconsistentCompEpochs`, firing when Mimir instances in the same cluster export different `cortex_compartments_epochs_hash` values after a change of the comp epochs has propagated. #17691
 * [ENHANCEMENT] Dashboards: Add the "Slab 2 age per pod" panel to the "Query-frontend – memcached-cardinality" row of the "Mimir / Queries" dashboard. The panel shows the age in seconds of the oldest item in slab class 2 of each memcached-cardinality instance. Use it to monitor how long the cache keeps cardinality estimates. #17677
 * [ENHANCEMENT] Dashboards: Add the experimental `/api/v1/search/metadata` endpoint to the "Overview" per-endpoint query breakdown. #17613
