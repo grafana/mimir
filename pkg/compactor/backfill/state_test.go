@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package backfill
+
+import (
+	"path"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/thanos-io/objstore"
+)
+
+func TestCurrentPhase(t *testing.T) {
+	cases := map[string]struct {
+		olderMarkers []string
+		markers      []string
+		expectPhase  Phase
+		expectActive bool
+		expectErr    error
+	}{
+		"none":                            {expectErr: ErrBackfillNotFound},
+		"uploading":                       {markers: []string{"upload"}, expectPhase: PhaseUpload, expectActive: true},
+		"copying":                         {markers: []string{"upload", "validate", "compact", "copy"}, expectPhase: PhaseCopy, expectActive: true},
+		"canceled while copying":          {markers: []string{"upload", "validate", "compact", "copy", "canceled"}, expectPhase: PhaseCanceled},
+		"failed and canceled":             {markers: []string{"upload", "validate", "canceled", "failed"}, expectPhase: PhaseFailed},
+		"succeeded, failed, canceled":     {markers: []string{"upload", "canceled", "failed", "succeeded"}, expectPhase: PhaseSucceeded},
+		"unknown marker is ignored":       {markers: []string{"upload", "other"}, expectPhase: PhaseUpload, expectActive: true},
+		"later markers without upload":    {markers: []string{"validate", "canceled"}, expectErr: ErrBackfillNotFound},
+		"superseded by an older backfill": {olderMarkers: []string{"upload"}, markers: []string{"upload"}, expectPhase: PhaseUpload},
+		"older backfill has ended":        {olderMarkers: []string{"upload", "canceled"}, markers: []string{"upload"}, expectPhase: PhaseUpload, expectActive: true},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			bkt := objstore.NewInMemBucket()
+			olderID := uuid.Must(uuid.NewV7())
+			id := uuid.Must(uuid.NewV7())
+			for backfillID, markers := range map[uuid.UUID][]string{olderID: tc.olderMarkers, id: tc.markers} {
+				for _, marker := range markers {
+					require.NoError(t, bkt.Upload(t.Context(), path.Join(phasesPathPrefix, backfillID.String()+phaseMarkerSeparator+marker), strings.NewReader("{}")))
+				}
+			}
+
+			phase, active, err := CurrentPhase(t.Context(), bkt, id)
+			require.ErrorIs(t, err, tc.expectErr)
+			assert.Equal(t, tc.expectPhase, phase)
+			assert.Equal(t, tc.expectActive, active)
+		})
+	}
+}
+
+func TestActiveBackfill(t *testing.T) {
+	bkt := objstore.NewInMemBucket()
+	ended := uuid.Must(uuid.NewV7())
+	older := uuid.Must(uuid.NewV7())
+	newer := uuid.Must(uuid.NewV7())
+	withoutUpload := uuid.Must(uuid.NewV7())
+	for _, name := range []string{
+		path.Join(phasesPathPrefix, ended.String()+".upload"),
+		path.Join(phasesPathPrefix, ended.String()+".canceled"),
+		path.Join(phasesPathPrefix, newer.String()+".upload"),
+		path.Join(phasesPathPrefix, newer.String()+".validate"),
+		path.Join(phasesPathPrefix, older.String()+".upload"),
+		path.Join(phasesPathPrefix, withoutUpload.String()+".validate"),
+		path.Join(phasesPathPrefix, uuid.NewString()+".upload"),
+		path.Join(phasesPathPrefix, strings.ReplaceAll(ended.String(), "-", "")+".upload"),
+		path.Join(phasesPathPrefix, "{"+ended.String()+"}.upload"),
+		path.Join(phasesPathPrefix, "not-a-uuid.upload"),
+		path.Join(phasesPathPrefix, ended.String()+".other"),
+		path.Join(phasesPathPrefix, ended.String()+".upload", "nested"),
+		path.Join(dataPathPrefix, ended.String(), "block", "meta.json"),
+	} {
+		require.NoError(t, bkt.Upload(t.Context(), name, strings.NewReader("{}")))
+	}
+
+	id, found, err := ActiveBackfill(t.Context(), bkt)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, older, id)
+
+	require.NoError(t, bkt.Upload(t.Context(), path.Join(phasesPathPrefix, older.String()+".failed"), strings.NewReader("{}")))
+	id, found, err = ActiveBackfill(t.Context(), bkt)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, newer, id)
+
+	require.NoError(t, bkt.Upload(t.Context(), path.Join(phasesPathPrefix, newer.String()+".succeeded"), strings.NewReader("{}")))
+	_, found, err = ActiveBackfill(t.Context(), bkt)
+	require.NoError(t, err)
+	assert.False(t, found)
+}

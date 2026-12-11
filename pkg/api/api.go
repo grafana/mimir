@@ -475,6 +475,7 @@ func (a *API) RegisterCompactor(c *compactor.MultitenantCompactor) {
 
 // RegisterBackfill registers routes associated with the backfill API.
 func (a *API) RegisterBackfill(b *backfill.API) {
+	a.RegisterRoute("/api/v1/backfill", http.HandlerFunc(b.Active), true, false, http.MethodGet)
 	a.RegisterRoute("/api/v1/backfill/start", http.HandlerFunc(b.Start), true, false, http.MethodPost)
 	a.RegisterRoute("/api/v1/backfill/{job}/block/{block}/start", http.HandlerFunc(b.StartBlockUpload), true, false, http.MethodPost)
 	a.RegisterRoute("/api/v1/backfill/{job}/block/{block}/files", a.DisableServerHTTPTimeouts(http.HandlerFunc(b.UploadBlockFile)), true, false, http.MethodPost)
