@@ -15225,6 +15225,17 @@
               "fieldFlag": "compactor.scheduler-client.enable-interrupted-reassign",
               "fieldType": "boolean",
               "fieldCategory": "experimental"
+            },
+            {
+              "kind": "field",
+              "name": "backfill_validation_delay",
+              "required": false,
+              "desc": "How long to wait after a backfill is finished before its blocks are validated. In-flight block uploads must stop within this time. Must be at least 3m0s.",
+              "fieldValue": null,
+              "fieldDefaultValue": 300000000000,
+              "fieldFlag": "compactor.scheduler-client.backfill-validation-delay",
+              "fieldType": "duration",
+              "fieldCategory": "experimental"
             }
           ],
           "fieldValue": null,

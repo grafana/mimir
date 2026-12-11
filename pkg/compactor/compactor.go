@@ -350,6 +350,8 @@ type MultitenantCompactor struct {
 	schedulerLastContact prometheus.Gauge
 	compactionJobBytes   *prometheus.HistogramVec
 	jobDuration          *prometheus.HistogramVec
+	backfillTransitions  *prometheus.CounterVec
+	backfillPhasePlans   *prometheus.CounterVec
 
 	// invalidClusterValidation tracks the number of cluster validation errors during communication with the scheduler
 	invalidClusterValidation *prometheus.CounterVec
@@ -531,6 +533,14 @@ func newMultitenantCompactor(
 		NativeHistogramMaxBucketNumber:  100,
 		NativeHistogramMinResetDuration: time.Hour,
 	}, []string{"job_type", "compaction_type"})
+	c.backfillTransitions = promauto.With(schedulerReg).NewCounterVec(prometheus.CounterOpts{
+		Name: "cortex_compactor_backfill_phase_transitions_total",
+		Help: "Total number of backfill phase markers written by backfill phase plan jobs, by the phase they start.",
+	}, []string{"phase"})
+	c.backfillPhasePlans = promauto.With(schedulerReg).NewCounterVec(prometheus.CounterOpts{
+		Name: "cortex_compactor_backfill_phase_plans_total",
+		Help: "Total number of backfill phase plans, by the phase of the planned backfill and the outcome of the plan.",
+	}, []string{"phase", "outcome"})
 	c.invalidClusterValidation = util.NewRequestInvalidClusterValidationLabelsTotalCounter(schedulerReg, "compactor", util.GRPCProtocol)
 
 	return c, nil

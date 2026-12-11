@@ -81,16 +81,16 @@ func TestActiveBackfill(t *testing.T) {
 		require.NoError(t, bkt.Upload(t.Context(), name, strings.NewReader("{}")))
 	}
 
-	id, found, err := ActiveBackfill(t.Context(), bkt)
+	active, found, err := ActiveBackfill(t.Context(), bkt)
 	require.NoError(t, err)
 	require.True(t, found)
-	assert.Equal(t, older, id)
+	assert.Equal(t, Backfill{ID: older, Phase: PhaseUpload}, active)
 
 	require.NoError(t, bkt.Upload(t.Context(), path.Join(phasesPathPrefix, older.String()+".failed"), strings.NewReader("{}")))
-	id, found, err = ActiveBackfill(t.Context(), bkt)
+	active, found, err = ActiveBackfill(t.Context(), bkt)
 	require.NoError(t, err)
 	require.True(t, found)
-	assert.Equal(t, newer, id)
+	assert.Equal(t, Backfill{ID: newer, Phase: PhaseValidate}, active)
 
 	require.NoError(t, bkt.Upload(t.Context(), path.Join(phasesPathPrefix, newer.String()+".succeeded"), strings.NewReader("{}")))
 	_, found, err = ActiveBackfill(t.Context(), bkt)
@@ -107,4 +107,30 @@ func TestDataBucket(t *testing.T) {
 	require.NoError(t, dataBkt.Upload(t.Context(), BlockValidatedMarkerPath(blockID), strings.NewReader("{}")))
 
 	assert.Equal(t, []string{BucketPrefix + "/tenant/data/" + backfillID.String() + "/markers/" + blockID.String() + "-validated"}, slices.Collect(maps.Keys(bkt.Objects())))
+}
+
+func TestReadBlockMarkers(t *testing.T) {
+	tenantBkt := objstore.NewInMemBucket()
+	backfillID, otherBackfillID := uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())
+	bkt := DataBucket(tenantBkt, backfillID)
+	validated, copied, other := ulid.MustNew(1, nil), ulid.MustNew(2, nil), ulid.MustNew(3, nil)
+	require.NoError(t, DataBucket(tenantBkt, otherBackfillID).Upload(t.Context(), BlockCopiedMarkerPath(validated), strings.NewReader("{}")))
+	for _, name := range []string{
+		BlockValidatedMarkerPath(validated),
+		BlockValidatedMarkerPath(copied),
+		BlockCopiedMarkerPath(copied),
+		path.Join("markers", other.String()+"-deletion-mark.json"),
+		path.Join("markers", "not-a-ulid-validated"),
+		path.Join(validated.String(), "meta.json"),
+	} {
+		require.NoError(t, bkt.Upload(t.Context(), name, strings.NewReader("{}")))
+	}
+
+	markers, err := ReadBlockMarkers(t.Context(), tenantBkt, backfillID)
+	require.NoError(t, err)
+	assert.Equal(t, BlockMarkers{
+		Validated: map[ulid.ULID]struct{}{validated: {}, copied: {}},
+		Copied:    map[ulid.ULID]struct{}{copied: {}},
+	}, markers)
+	assert.Equal(t, "markers/"+copied.String()+"-copied", BlockCopiedMarkerPath(copied))
 }
