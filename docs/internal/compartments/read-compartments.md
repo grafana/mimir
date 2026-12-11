@@ -122,8 +122,8 @@ affects queries whose metric name routes to it, while queries for other metric n
 
 Targeting relies on the querier using the same metric-name-to-compartment mapping as the write path, so a
 query reads from the compartment that the series were written to. When the number of read compartments
-changes, the mapping depends on the comp epoch, so a query reads the compartments of each comp epoch that
-its time range overlaps. See
+changes, the mapping depends on the compartment epoch, so a query reads the compartments of each
+compartment epoch that its time range overlaps. See
 [Changing the number of read compartments](./sharding.md#changing-the-number-of-read-compartments).
 
 ## Why a dedicated topic per read compartment
