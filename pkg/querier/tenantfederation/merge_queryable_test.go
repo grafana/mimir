@@ -1790,7 +1790,7 @@ func TestMergeQueryable_SearchLabelValuesHandler_SyntheticIDLabel_ScoreCursor(t 
 	const orgID = "a_b|aab|ab|abab|ba|bab|xab|zz"
 
 	query := path + "?label=" + defaultTenantLabel + "&search=ab&algorithm=subsequence&sort_by=score&include_score=true"
-	want, pages := walkSearchCursor(t, h, orgID, path, query+"&limit=0")
+	want, pages := walkSearchCursor(t, h, orgID, path, query)
 	require.Equal(t, 1, pages)
 	// ba and zz don't match.
 	require.Len(t, want, 6)
@@ -1843,32 +1843,29 @@ func walkSearchCursor(t *testing.T, h http.Handler, orgID, path, target string) 
 	return nil, 0
 }
 
-// clampingSearchQuerier clamps each search to the per-tenant limit, as the
-// querier does for each tenant.
-type clampingSearchQuerier struct {
+// tenantSearchQuerier searches the values of each tenant.
+type tenantSearchQuerier struct {
 	searchableTenantQuerier
 	valuesByTenant map[string][]string
-	limits         *validation.Overrides
 
 	mu sync.Mutex
-	// hintsLimits records the hints limit that each tenant search got, before
-	// the clamp.
+	// hintsLimits records the hints limit that each tenant search got.
 	hintsLimits map[string]int
 }
 
-func (q *clampingSearchQuerier) Querier(_, _ int64) (storage.Querier, error) {
+func (q *tenantSearchQuerier) Querier(_, _ int64) (storage.Querier, error) {
 	return q, nil
 }
 
-func (q *clampingSearchQuerier) SearchLabelNames(ctx context.Context, params *streaminglabelvalues.Params, hints *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
-	return q.search(ctx, params, hints, q.limits.MaxLabelNamesLimit, validation.MaxLabelNamesLimitFlag)
+func (q *tenantSearchQuerier) SearchLabelNames(ctx context.Context, params *streaminglabelvalues.Params, hints *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
+	return q.search(ctx, params, hints)
 }
 
-func (q *clampingSearchQuerier) SearchLabelValues(ctx context.Context, _ string, params *streaminglabelvalues.Params, hints *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
-	return q.search(ctx, params, hints, q.limits.MaxLabelValuesLimit, validation.MaxLabelValuesLimitFlag)
+func (q *tenantSearchQuerier) SearchLabelValues(ctx context.Context, _ string, params *streaminglabelvalues.Params, hints *storage.SearchHints, _ ...*labels.Matcher) storage.SearchResultSet {
+	return q.search(ctx, params, hints)
 }
 
-func (q *clampingSearchQuerier) search(ctx context.Context, params *streaminglabelvalues.Params, hints *storage.SearchHints, maxLimit func(string) int, flag string) storage.SearchResultSet {
+func (q *tenantSearchQuerier) search(ctx context.Context, params *streaminglabelvalues.Params, hints *storage.SearchHints) storage.SearchResultSet {
 	tenantID, err := tenant.TenantID(ctx)
 	if err != nil {
 		return storage.ErrSearchResultSet(err)
@@ -1882,71 +1879,72 @@ func (q *clampingSearchQuerier) search(ctx context.Context, params *streaminglab
 	if err != nil {
 		return storage.ErrSearchResultSet(err)
 	}
-	clamped := *hints
-	clamped.Filter = filter
-	var warns annotations.Annotations
-	if l := maxLimit(tenantID); l > 0 && (hints.Limit == 0 || hints.Limit > l) {
-		clamped.Limit = l
-		warns.Add(querier.NewMaxLimitError(hints.Limit, l, flag))
-	}
-	results, err := storage.ApplySearchHints(ctx, values, &clamped)
+	withFilter := *hints
+	withFilter.Filter = filter
+	results, err := storage.ApplySearchHints(ctx, values, &withFilter)
 	if err != nil {
 		return storage.ErrSearchResultSet(err)
 	}
-	return storage.NewSearchResultSetFromSlice(results, warns)
+	return storage.NewSearchResultSetFromSlice(results, nil)
 }
 
-// TestMergeQueryable_SearchHandlers_SmallestTenantLimitLowersHintsLimit checks
-// that a tenant with a larger limit stops after the probe record of the page.
-func TestMergeQueryable_SearchHandlers_SmallestTenantLimitLowersHintsLimit(t *testing.T) {
+// TestMergeQueryable_SearchHandlers_SmallestMaxSearchLimit checks that the
+// smallest non-zero -querier.max-search-limit of the tenants applies to the
+// whole request.
+func TestMergeQueryable_SearchHandlers_SmallestMaxSearchLimit(t *testing.T) {
 	limits := validation.MockOverrides(func(_ *validation.Limits, tenantLimits map[string]*validation.Limits) {
 		for tenantID, v := range map[string]int{"t1": 2, "t2": 5, "t3": 0} {
 			l := validation.MockDefaultLimits()
-			l.MaxLabelNamesLimit = v
+			l.MaxSearchLimit = v
 			tenantLimits[tenantID] = l
 		}
 	})
 	values := []string{"xa", "xb", "xc", "xd", "xe", "xf"}
-	upstream := &clampingSearchQuerier{
-		valuesByTenant: map[string][]string{"t1": values, "t2": values, "t3": values},
-		limits:         limits,
-	}
+	upstream := &tenantSearchQuerier{valuesByTenant: map[string][]string{"t1": values, "t2": values, "t3": values}}
 	q := NewQueryable(upstream, false, defaultConcurrency, prometheus.NewRegistry(), log.NewNopLogger())
 	h := querier.SearchLabelNamesHandler(q, querier.Config{ExperimentalSearchAPIEnabled: true}, limits)
 
-	for _, limit := range []string{"0", "10"} {
-		t.Run("limit="+limit, func(t *testing.T) {
-			upstream.mu.Lock()
-			upstream.hintsLimits = map[string]int{}
-			upstream.mu.Unlock()
-
-			r := httptest.NewRequest(http.MethodGet, "/api/v1/search/label_names?search=x&algorithm=substring&limit="+limit, nil)
-			r = r.WithContext(user.InjectOrgID(t.Context(), "t1|t2|t3"))
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, r)
-			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-
-			upstream.mu.Lock()
-			defer upstream.mu.Unlock()
-			assert.Equal(t, map[string]int{"t1": 3, "t2": 3, "t3": 3}, upstream.hintsLimits)
-		})
+	search := func(t *testing.T, limitParam string) *httptest.ResponseRecorder {
+		upstream.mu.Lock()
+		upstream.hintsLimits = map[string]int{}
+		upstream.mu.Unlock()
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/search/label_names?search=x&algorithm=substring"+limitParam, nil)
+		r = r.WithContext(user.InjectOrgID(t.Context(), "t1|t2|t3"))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
 	}
+
+	t.Run("no limit gets the smallest maximum", func(t *testing.T) {
+		w := search(t, "")
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		upstream.mu.Lock()
+		defer upstream.mu.Unlock()
+		assert.Equal(t, map[string]int{"t1": 3, "t2": 3, "t3": 3}, upstream.hintsLimits)
+	})
+
+	t.Run("limit above the smallest maximum fails", func(t *testing.T) {
+		w := search(t, "&limit=3")
+		require.Equal(t, http.StatusBadRequest, w.Code)
+		assert.Contains(t, w.Body.String(), "limit 3 exceeds the configured maximum of 2 (err-mimir-max-search-limit). To adjust the related per-tenant limit, configure -querier.max-search-limit, or contact your service administrator.")
+		upstream.mu.Lock()
+		defer upstream.mu.Unlock()
+		assert.Empty(t, upstream.hintsLimits, "a request above the maximum must not search")
+	})
 }
 
 func TestMergeQueryable_SearchHandlers_CursorWithUnequalTenantLimits(t *testing.T) {
-	// t1 returns at most 2 values and t2 at most 3. A page of xa, xb, xc, xd,
-	// xe from the merge would give a cursor after xe, and skip xy.
+	// The request has no limit parameter, so the smallest maximum, 2, is the
+	// page size. Each next_cursor must keep that limit.
 	limits := validation.MockOverrides(func(_ *validation.Limits, tenantLimits map[string]*validation.Limits) {
 		for tenantID, v := range map[string]int{"t1": 2, "t2": 3} {
 			l := validation.MockDefaultLimits()
-			l.MaxLabelNamesLimit = v
-			l.MaxLabelValuesLimit = v
+			l.MaxSearchLimit = v
 			tenantLimits[tenantID] = l
 		}
 	})
-	upstream := &clampingSearchQuerier{
+	upstream := &tenantSearchQuerier{
 		valuesByTenant: map[string][]string{"t1": {"xa", "xb", "xy"}, "t2": {"xc", "xd", "xe", "xz"}},
-		limits:         limits,
 	}
 	q := NewQueryable(upstream, false, defaultConcurrency, prometheus.NewRegistry(), log.NewNopLogger())
 	cfg := querier.Config{ExperimentalSearchAPIEnabled: true}
@@ -1974,7 +1972,7 @@ func TestMergeQueryable_SearchHandlers_CursorWithUnequalTenantLimits(t *testing.
 					sortParams = "&sort_by=score"
 				}
 				var got []string
-				target := ep.path + "?" + ep.query + "&algorithm=substring&limit=100" + sortParams
+				target := ep.path + "?" + ep.query + "&algorithm=substring" + sortParams
 				for pages := 1; ; pages++ {
 					require.LessOrEqual(t, pages, len(want), "the cursor walk did not end")
 					r := httptest.NewRequest(http.MethodGet, target, nil)
@@ -1998,7 +1996,7 @@ func TestMergeQueryable_SearchHandlers_CursorWithUnequalTenantLimits(t *testing.
 							returned++
 						}
 					}
-					assert.LessOrEqual(t, returned, 2, "a page must not pass the smallest per-tenant limit")
+					assert.LessOrEqual(t, returned, 2, "a page must not pass the smallest maximum")
 					next, ok := trailer["next_cursor"].(string)
 					if !ok {
 						break
@@ -2017,9 +2015,8 @@ func TestMergeQueryable_SearchHandlers_CursorWithUnequalTenantLimits(t *testing.
 func TestMergeQueryable_SearchHandlers_ScoreCursorAcrossTenants(t *testing.T) {
 	limits := validation.MockDefaultOverrides()
 	// Both tenants have ab, so the merge must also remove a duplicate.
-	upstream := &clampingSearchQuerier{
+	upstream := &tenantSearchQuerier{
 		valuesByTenant: map[string][]string{"t1": {"a_b", "ab", "bab", "zz"}, "t2": {"aab", "ab", "abab", "xab"}},
-		limits:         limits,
 	}
 	q := NewQueryable(upstream, false, defaultConcurrency, prometheus.NewRegistry(), log.NewNopLogger())
 	cfg := querier.Config{ExperimentalSearchAPIEnabled: true}
@@ -2037,7 +2034,7 @@ func TestMergeQueryable_SearchHandlers_ScoreCursorAcrossTenants(t *testing.T) {
 	for _, ep := range endpoints {
 		t.Run(strings.TrimPrefix(ep.path, "/api/v1/search/"), func(t *testing.T) {
 			query := ep.path + "?" + ep.query + "&algorithm=subsequence&sort_by=score&include_score=true"
-			want, pages := walkSearchCursor(t, ep.handler, "t1|t2", ep.path, query+"&limit=0")
+			want, pages := walkSearchCursor(t, ep.handler, "t1|t2", ep.path, query)
 			require.Equal(t, 1, pages)
 			// zz doesn't match, and the merge returns ab once.
 			require.Len(t, want, 6)
@@ -2057,83 +2054,6 @@ func TestMergeQueryable_SearchHandlers_ScoreCursorAcrossTenants(t *testing.T) {
 
 			assert.Equal(t, want, got)
 			assert.Equal(t, 3, pages)
-		})
-	}
-}
-
-// TestMergeQueryable_SearchHandlers_WarnWhenSmallestTenantLimitLowersPage
-// checks that the trailer explains a page that the smallest per-tenant limit
-// lowers, also when no source searched that tenant.
-func TestMergeQueryable_SearchHandlers_WarnWhenSmallestTenantLimitLowersPage(t *testing.T) {
-	limits := validation.MockOverrides(func(_ *validation.Limits, tenantLimits map[string]*validation.Limits) {
-		for tenantID, v := range map[string]int{"t1": 2, "t2": 0, "t3": 0} {
-			l := validation.MockDefaultLimits()
-			l.MaxLabelNamesLimit = v
-			l.MaxLabelValuesLimit = v
-			tenantLimits[tenantID] = l
-		}
-	})
-	upstream := &clampingSearchQuerier{
-		valuesByTenant: map[string][]string{"t1": {"xa", "xb", "xy"}, "t2": {"xc", "xd", "xe"}},
-		limits:         limits,
-	}
-	q := NewQueryable(upstream, false, defaultConcurrency, prometheus.NewRegistry(), log.NewNopLogger())
-	cfg := querier.Config{ExperimentalSearchAPIEnabled: true}
-	handlerWarning := querier.NewMaxLimitError(10, 2, validation.MaxLabelNamesLimitFlag).Error()
-
-	tests := map[string]struct {
-		handler      http.Handler
-		target       string
-		wantValues   []string
-		wantWarnings []string
-	}{
-		"synthetic tenant ID label": {
-			handler:      querier.SearchLabelValuesHandler(q, cfg, limits),
-			target:       "/api/v1/search/label_values?label=" + defaultTenantLabel + "&limit=10",
-			wantValues:   []string{"t1", "t2"},
-			wantWarnings: []string{querier.NewMaxLimitError(10, 2, validation.MaxLabelValuesLimitFlag).Error()},
-		},
-		"match[] excludes the tenant with the smallest limit": {
-			handler:      querier.SearchLabelNamesHandler(q, cfg, limits),
-			target:       "/api/v1/search/label_names?search=x&algorithm=substring&limit=10&match[]=" + url.QueryEscape(`{`+defaultTenantLabel+`="t2"}`),
-			wantValues:   []string{"xc", "xd"},
-			wantWarnings: []string{handlerWarning},
-		},
-		"a source reports the same limit": {
-			handler:    querier.SearchLabelNamesHandler(q, cfg, limits),
-			target:     "/api/v1/search/label_names?search=x&algorithm=substring&limit=10",
-			wantValues: []string{"xa", "xb"},
-			// clampSearchLimit sets the hints limit to the smallest limit + 1, and t1 clamps it.
-			wantWarnings: []string{querier.NewMaxLimitError(3, 2, validation.MaxLabelNamesLimitFlag).Error()},
-		},
-	}
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			r := httptest.NewRequest(http.MethodGet, tc.target, nil)
-			r = r.WithContext(user.InjectOrgID(r.Context(), "t1|t2|t3"))
-			w := httptest.NewRecorder()
-			tc.handler.ServeHTTP(w, r)
-			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-
-			lines := strings.Split(strings.TrimSpace(w.Body.String()), "\n")
-			var values []string
-			for _, line := range lines[:len(lines)-1] {
-				var batch struct {
-					Results []map[string]string `json:"results"`
-				}
-				require.NoError(t, json.Unmarshal([]byte(line), &batch))
-				for _, res := range batch.Results {
-					values = append(values, res["name"]+res["value"])
-				}
-			}
-			var trailer struct {
-				HasMore  bool     `json:"has_more"`
-				Warnings []string `json:"warnings"`
-			}
-			require.NoError(t, json.Unmarshal([]byte(lines[len(lines)-1]), &trailer))
-			assert.Equal(t, tc.wantValues, values)
-			assert.True(t, trailer.HasMore)
-			assert.Equal(t, tc.wantWarnings, trailer.Warnings)
 		})
 	}
 }

@@ -257,6 +257,7 @@ The following features are currently experimental:
     - The `search` parameter, and the `substring` and `substring_left` values of the `algorithm` parameter.
     - Cursor pagination: the `cursor` parameter and the `next_cursor` field of the response trailer.
     - The `/api/v1/search/metadata` endpoint, which only Mimir provides.
+    - The largest `limit` of a search request (`-querier.max-search-limit`).
   - Default time range for series, label names, label values and search requests, except `/api/v1/search/metadata`, that do not specify both start and end (`-querier.metadata-default-time-range`)
   - Max concurrency for tenant federated queries (`-tenant-federation.max-concurrent`)
   - [Mimir query engine](https://grafana.com/docs/mimir/<MIMIR_VERSION>/references/architecture/mimir-query-engine) (`-querier.query-engine` and `-querier.enable-query-engine-fallback`, and all flags beginning with `-querier.mimir-query-engine`)
