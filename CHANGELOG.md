@@ -32,6 +32,10 @@
 
 * [ENHANCEMENT] Add `cache_(frontend|index_queries|chunks|metadata|cardinality|range_vector_splitting)_extended_options` to specify memcached extended options. #17682
 
+### Documentation
+
+* [BUGFIX] Clarify that federated rule groups with a single entry in `source_tenants` don't get the `__tenant_id__` label when the ruler runs in remote operational mode. #17092
+
 ### Tools
 
 * [ENHANCEMENT] query-tee: Proxy the experimental `/api/v1/search/metadata` endpoint to all backends. #17613
