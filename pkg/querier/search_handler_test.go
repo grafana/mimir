@@ -2532,6 +2532,15 @@ func TestSearchHandlers_MaxSearchLimit(t *testing.T) {
 				assert.Equal(t, "limit 3 exceeds the configured maximum (2, see -querier.max-search-limit)", env.Error)
 			})
 
+			t.Run("limit above the maximum names unknown parameters", func(t *testing.T) {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, newSearchHandlerRequest(t, ep.path+"?"+ep.query+"&limit=3&sortby=score"))
+				require.Equal(t, http.StatusBadRequest, w.Code)
+				var env searchErrorEnvelope
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
+				assert.Equal(t, `limit 3 exceeds the configured maximum (2, see -querier.max-search-limit); ignored unknown parameters: "sortby"`, env.Error)
+			})
+
 			t.Run("zero limit fails", func(t *testing.T) {
 				w := httptest.NewRecorder()
 				h.ServeHTTP(w, newSearchHandlerRequest(t, ep.path+"?"+ep.query+"&limit=0"))
@@ -3239,10 +3248,11 @@ func TestSearchMetadataHandler_MaxSearchLimit(t *testing.T) {
 		wantHasMore    bool
 		wantErr        string
 	}{
-		"no limit gets the maximum":     {query: "search=a", wantHintsLimit: 3, wantReturned: 2, wantHasMore: true},
-		"limit equal to the maximum":    {query: "search=a&limit=2", wantHintsLimit: 3, wantReturned: 2, wantHasMore: true},
-		"limit below the maximum":       {query: "search=a&limit=1", wantHintsLimit: 2, wantReturned: 1, wantHasMore: true},
-		"limit above the maximum fails": {query: "search=a&limit=3", wantErr: "limit 3 exceeds the configured maximum (2, see -querier.max-search-limit)"},
+		"no limit gets the maximum":                        {query: "search=a", wantHintsLimit: 3, wantReturned: 2, wantHasMore: true},
+		"limit equal to the maximum":                       {query: "search=a&limit=2", wantHintsLimit: 3, wantReturned: 2, wantHasMore: true},
+		"limit below the maximum":                          {query: "search=a&limit=1", wantHintsLimit: 2, wantReturned: 1, wantHasMore: true},
+		"limit above the maximum fails":                    {query: "search=a&limit=3", wantErr: "limit 3 exceeds the configured maximum (2, see -querier.max-search-limit)"},
+		"limit above the maximum names unknown parameters": {query: "search=a&limit=3&sortby=alpha", wantErr: `limit 3 exceeds the configured maximum (2, see -querier.max-search-limit); ignored unknown parameters: "sortby"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var gotHints *storage.SearchHints
