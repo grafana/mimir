@@ -2034,6 +2034,43 @@ rules:
 	}
 }
 
+func TestRuler_RulerGroupLimits_UpdateExistingGroupAtLimit(t *testing.T) {
+	cfg := defaultRulerConfig(t)
+
+	r := prepareRuler(t, cfg, newMockRuleStore(make(map[string]rulespb.RuleGroupList)), withStart(), withLimits(validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
+		defaults.RulerMaxRuleGroupsPerTenant = 1
+	})))
+
+	a := NewAPI(r, r.store, mimirtest.NewTestingLogger(t))
+
+	router := mux.NewRouter()
+	router.Path("/prometheus/config/v1/rules/{namespace}").Methods("POST").HandlerFunc(a.CreateRuleGroup)
+
+	post := func(namespace, group, expr string) *httptest.ResponseRecorder {
+		body := "name: " + group + "\ninterval: 15s\nrules:\n- record: up_rule\n  expr: " + expr + "\n"
+		req := requestFor(t, http.MethodPost, "https://localhost:8080/prometheus/config/v1/rules/"+namespace, strings.NewReader(body), "user1")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	// Create the only allowed rule group.
+	require.Equal(t, http.StatusAccepted, post("namespace", "group_1", "up{}").Code)
+
+	// Updating the existing rule group doesn't exceed the limit.
+	require.Equal(t, http.StatusAccepted, post("namespace", "group_1", "up{job=\"a\"}").Code)
+
+	// A group with the same name in another namespace is a new rule group.
+	w := post("other_namespace", "group_1", "up{}")
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Equal(t, "per-user rule groups limit (limit: 1 actual: 2) exceeded\n", w.Body.String())
+
+	// A group with a different name is a new rule group.
+	w = post("namespace", "group_2", "up{}")
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Equal(t, "per-user rule groups limit (limit: 1 actual: 2) exceeded\n", w.Body.String())
+}
+
 func TestRuler_RulerGroupLimitsByNamespace(t *testing.T) {
 	cfg := defaultRulerConfig(t)
 
