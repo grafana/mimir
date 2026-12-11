@@ -2158,6 +2158,14 @@ store_gateway_client:
 # CLI flag: -querier.max-concurrent-remote-read-queries
 [max_concurrent_remote_read_queries: <int> | default = 2]
 
+# (experimental) Controls how
+# -querier.max-estimated-memory-consumption-per-query applies to the
+# /api/v1/series and /api/v1/read endpoints. Supported values: disabled,
+# dry-run, enabled. When set to dry-run, requests that exceed the limit are
+# counted and logged, but not rejected.
+# CLI flag: -querier.memory-consumption-limit-for-series-and-remote-read
+[memory_consumption_limit_for_series_and_remote_read: <string> | default = "disabled"]
+
 # The number of workers running in each querier process. This setting limits the
 # maximum number of concurrent queries in each querier. The minimum value is
 # four per in-use query-scheduler, or five when
@@ -5024,8 +5032,10 @@ The `limits` block configures default and per-tenant limits imposed by component
 [max_fetched_chunk_bytes_per_query: <int> | default = 0]
 
 # (experimental) The maximum estimated memory a single query can consume at
-# once, in bytes. This limit is only enforced when Mimir's query engine is in
-# use. This limit is enforced in the querier. 0 to disable.
+# once, in bytes. This limit is enforced for queries run by Mimir's query
+# engine, and for /api/v1/series and /api/v1/read requests when
+# -querier.memory-consumption-limit-for-series-and-remote-read=enabled. This
+# limit is enforced in the querier. 0 to disable.
 # CLI flag: -querier.max-estimated-memory-consumption-per-query
 [max_estimated_memory_consumption_per_query: <int> | default = 0]
 

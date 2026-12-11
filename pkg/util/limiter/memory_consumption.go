@@ -20,7 +20,8 @@ import (
 type contextKey int
 
 const (
-	memoryConsumptionTracker contextKey = 0
+	memoryConsumptionTracker  contextKey = 0
+	callerRetainsSeriesLabels contextKey = 1
 )
 
 var errNoMemoryConsumptionTrackerInContext = errors.New("no memory consumption tracker in context")
@@ -48,6 +49,20 @@ func AddMemoryTrackerToContext(ctx context.Context, tracker *MemoryConsumptionTr
 func ContextWithNewUnlimitedMemoryConsumptionTracker(ctx context.Context) context.Context {
 	memoryTracker := NewUnlimitedMemoryConsumptionTracker(ctx)
 	return AddMemoryTrackerToContext(ctx, memoryTracker)
+}
+
+// ContextWithCallerRetainsSeriesLabels marks the context so that the memory charged for series labels
+// is kept until the request completes, instead of being released as each series is read.
+// Use it when the caller holds on to every series' labels until it writes the response
+// (for example, the /api/v1/series handler), otherwise the tracker underestimates the memory in use.
+func ContextWithCallerRetainsSeriesLabels(ctx context.Context) context.Context {
+	return context.WithValue(ctx, interface{}(callerRetainsSeriesLabels), true)
+}
+
+// CallerRetainsSeriesLabels returns true if the context was marked with ContextWithCallerRetainsSeriesLabels.
+func CallerRetainsSeriesLabels(ctx context.Context) bool {
+	retains, _ := ctx.Value(callerRetainsSeriesLabels).(bool)
+	return retains
 }
 
 type MemoryConsumptionSource int

@@ -54,6 +54,12 @@ func (q *memoryTrackingQuerier) Select(ctx context.Context, sortSeries bool, hin
 
 	ctx = limiter.ContextWithNewSeriesLabelsDeduplicator(ctx, q.metrics)
 
+	if limiter.CallerRetainsSeriesLabels(ctx) {
+		// The caller keeps the labels of every series until the request completes, so their memory
+		// must stay charged. The tracker is per request, so this memory is not leaked.
+		return q.inner.Select(ctx, sortSeries, hints, matchers...)
+	}
+
 	return series.NewMemoryTrackingSeriesSet(q.inner.Select(ctx, sortSeries, hints, matchers...), memoryTracker)
 }
 

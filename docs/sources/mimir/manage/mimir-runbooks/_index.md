@@ -3328,7 +3328,8 @@ How to **fix** it:
 This error occurs when execution of a query exceeds the limit on the maximum estimated memory consumed by a single query.
 
 This limit is used to protect the system’s stability from potential abuse or mistakes, when running a query fetching a huge amount of data.
-This limit only applies when Mimir's query engine is used (ie. `-querier.query-engine=mimir`).
+This limit applies to queries run by Mimir's query engine (ie. `-querier.query-engine=mimir`).
+It also applies to `/api/v1/series` and `/api/v1/read` requests when `-querier.memory-consumption-limit-for-series-and-remote-read=enabled`.
 To configure the limit on a global basis, use the `-querier.max-estimated-memory-consumption-per-query` option.
 To configure the limit on a per-tenant basis, set the `max_estimated_memory_consumption_per_query` per-tenant override in the runtime configuration.
 
@@ -3337,6 +3338,7 @@ How to **fix** it:
 - Consider reducing the time range of the query.
 - Consider reducing the cardinality of the query. To reduce the cardinality of the query, you can add more label matchers to the query, restricting the set of matching series.
 - Consider applying aggregations such as `sum` or `avg` to the query.
+- For `/api/v1/series` requests, consider setting the `start`, `end` and `limit` parameters, and using more specific `match[]` selectors.
 - Consider increasing the global limit by using the `-querier.max-estimated-memory-consumption-per-query` option.
 - Consider increasing the limit on a per-tenant basis by using the `max_estimated_memory_consumption_per_query` per tenant-override in the runtime configuration.
 

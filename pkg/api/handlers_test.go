@@ -6,6 +6,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,15 +14,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/gogo/protobuf/proto"
+	"github.com/golang/snappy"
 	"github.com/grafana/dskit/flagext"
+	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/prompb"
 	"github.com/prometheus/prometheus/scrape"
 	"github.com/prometheus/prometheus/storage"
 	v1 "github.com/prometheus/prometheus/web/api/v1"
@@ -30,7 +37,9 @@ import (
 
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/querier"
+	"github.com/grafana/mimir/pkg/storage/series"
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
+	"github.com/grafana/mimir/pkg/util/limiter"
 	"github.com/grafana/mimir/pkg/util/propagation"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
@@ -233,7 +242,7 @@ func TestQuerierHandler_MetadataDefaultTimeRange(t *testing.T) {
 				})
 				queryable := &metadataRangeTestQueryable{}
 				reg := prometheus.NewRegistry()
-				handler := NewQuerierHandler(Config{ServerPrefix: "/mimir", PrometheusHTTPPrefix: "/prometheus"}, cfg, queryable, nil, nil, nil, nil, querier.NewRequestMetrics(reg), reg, log.NewNopLogger(), limits, &propagation.NoopExtractor{})
+				handler := NewQuerierHandler(Config{ServerPrefix: "/mimir", PrometheusHTTPPrefix: "/prometheus"}, cfg, queryable, nil, nil, nil, nil, querier.NewRequestMetrics(reg), reg, log.NewNopLogger(), limits, &propagation.NoopExtractor{}, nil, nil)
 
 				rec := httptest.NewRecorder()
 				handler.ServeHTTP(rec, costTestRequest(t, tc.method, tc.endpoint, url.Values{"match[]": {`{__name__="up"}`}, "end": {"10800"}}))
@@ -284,7 +293,7 @@ func TestQuerierHandler_SearchMetadataRoute(t *testing.T) {
 			cfg.ExperimentalSearchAPIEnabled = true
 			dist := &searchMetadataTestDistributor{}
 			reg := prometheus.NewRegistry()
-			handler := NewQuerierHandler(Config{ServerPrefix: "/mimir", PrometheusHTTPPrefix: "/prometheus"}, cfg, &metadataRangeTestQueryable{}, nil, nil, nil, dist, querier.NewRequestMetrics(reg), reg, log.NewNopLogger(), validation.MockDefaultOverrides(), &propagation.NoopExtractor{})
+			handler := NewQuerierHandler(Config{ServerPrefix: "/mimir", PrometheusHTTPPrefix: "/prometheus"}, cfg, &metadataRangeTestQueryable{}, nil, nil, nil, dist, querier.NewRequestMetrics(reg), reg, log.NewNopLogger(), validation.MockDefaultOverrides(), &propagation.NoopExtractor{}, nil, nil)
 
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, costTestRequest(t, method, "search/metadata", url.Values{"search": {"requests"}}))
@@ -295,5 +304,158 @@ func TestQuerierHandler_SearchMetadataRoute(t *testing.T) {
 			require.Equal(t, `{"results":[{"name":"requests_total","type":"counter","help":"Total requests.","unit":"requests"}]}`+"\n"+
 				`{"status":"success","has_more":false,"returned":1}`+"\n", rec.Body.String())
 		})
+	}
+}
+
+// labelsChargingQuerier returns series whose labels are charged to the memory tracker in the context
+// one at a time, as each series is read, like the store-gateway client does as batches of series arrive.
+type labelsChargingQuerier struct {
+	storage.Querier
+	series []storage.Series
+}
+
+func (q labelsChargingQuerier) Select(ctx context.Context, _ bool, _ *storage.SelectHints, _ ...*labels.Matcher) storage.SeriesSet {
+	tracker, err := limiter.MemoryConsumptionTrackerFromContext(ctx)
+	if err != nil {
+		return storage.ErrSeriesSet(err)
+	}
+	return &labelsChargingSeriesSet{SeriesSet: series.NewConcreteSeriesSetFromUnsortedSeries(q.series), tracker: tracker}
+}
+
+func (q labelsChargingQuerier) Close() error { return nil }
+
+type labelsChargingSeriesSet struct {
+	storage.SeriesSet
+	tracker *limiter.MemoryConsumptionTracker
+	err     error
+}
+
+func (s *labelsChargingSeriesSet) Next() bool {
+	if s.err != nil || !s.SeriesSet.Next() {
+		return false
+	}
+	if err := s.tracker.IncreaseMemoryConsumptionForLabels(s.SeriesSet.At().Labels()); err != nil {
+		s.err = err
+		return false
+	}
+	return true
+}
+
+func (s *labelsChargingSeriesSet) Err() error {
+	if s.err != nil {
+		return s.err
+	}
+	return s.SeriesSet.Err()
+}
+
+type staticMemoryLimitProvider uint64
+
+func (p staticMemoryLimitProvider) GetMaxEstimatedMemoryConsumptionPerQuery(context.Context) (uint64, error) {
+	return uint64(p), nil
+}
+
+func TestQuerierHandler_MemoryConsumptionLimit(t *testing.T) {
+	var inputSeries []storage.Series
+	for i := 0; i < 10; i++ {
+		inputSeries = append(inputSeries, series.NewConcreteSeries(labels.FromStrings(model.MetricNameLabel, "up", "instance", strconv.Itoa(i)), nil, nil))
+	}
+	// The limit fits the labels of two series, but not of all of them. The /series handler and sampled /read responses keep
+	// every series until they respond, so the request must exceed the limit even though the series are read one at a time.
+	limit := staticMemoryLimitProvider(2 * inputSeries[0].Labels().ByteSize())
+	limitErr := limiter.NewMaxEstimatedMemoryConsumptionPerQueryLimitError(uint64(limit)).Error()
+
+	endpoints := map[string]struct {
+		newRequest     func(t *testing.T) *http.Request
+		rejectedStatus int
+		// parseResponse returns the number of series in a successful response, or the error message otherwise.
+		parseResponse func(t *testing.T, recorder *httptest.ResponseRecorder) (int, string)
+	}{
+		"series": {
+			newRequest: func(*testing.T) *http.Request {
+				return httptest.NewRequest(http.MethodGet, `/api/v1/series?match[]={__name__="up"}`, nil)
+			},
+			rejectedStatus: http.StatusUnprocessableEntity,
+			parseResponse: func(t *testing.T, recorder *httptest.ResponseRecorder) (int, string) {
+				var resp struct {
+					ErrorType string            `json:"errorType"`
+					Error     string            `json:"error"`
+					Data      []json.RawMessage `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &resp))
+				if resp.Error != "" {
+					require.Equal(t, "execution", resp.ErrorType)
+				}
+				return len(resp.Data), resp.Error
+			},
+		},
+		"sampled remote read": {
+			newRequest: func(t *testing.T) *http.Request {
+				body, err := proto.Marshal(&prompb.ReadRequest{Queries: []*prompb.Query{{
+					StartTimestampMs: 1,
+					EndTimestampMs:   10,
+					Matchers:         []*prompb.LabelMatcher{{Type: prompb.LabelMatcher_EQ, Name: model.MetricNameLabel, Value: "up"}},
+				}}})
+				require.NoError(t, err)
+				return httptest.NewRequest(http.MethodPost, "/api/v1/read", bytes.NewReader(snappy.Encode(nil, body)))
+			},
+			rejectedStatus: http.StatusBadRequest,
+			parseResponse: func(t *testing.T, recorder *httptest.ResponseRecorder) (int, string) {
+				if recorder.Code != http.StatusOK {
+					return 0, strings.TrimSuffix(recorder.Body.String(), "\n")
+				}
+				body, err := snappy.Decode(nil, recorder.Body.Bytes())
+				require.NoError(t, err)
+				var resp prompb.ReadResponse
+				require.NoError(t, proto.Unmarshal(body, &resp))
+				require.Len(t, resp.Results, 1)
+				return len(resp.Results[0].Timeseries), ""
+			},
+		},
+	}
+
+	modes := map[string]struct {
+		mode         string
+		expectReject bool
+	}{
+		"disabled": {mode: limiter.MemoryLimitModeDisabled},
+		"dry-run":  {mode: limiter.MemoryLimitModeDryRun},
+		"enabled":  {mode: limiter.MemoryLimitModeEnabled, expectReject: true},
+	}
+
+	for endpointName, endpoint := range endpoints {
+		for modeName, tc := range modes {
+			t.Run(endpointName+"/"+modeName, func(t *testing.T) {
+				reg := prometheus.NewPedanticRegistry()
+				queryable := querier.NewSampleAndChunkQueryable(querier.NewMemoryTrackingQueryable(
+					storage.QueryableFunc(func(int64, int64) (storage.Querier, error) {
+						return labelsChargingQuerier{series: inputSeries}, nil
+					}),
+					reg,
+				))
+				querierCfg := querier.Config{MemoryConsumptionLimitForSeriesAndRemoteRead: tc.mode}
+				overrides := validation.NewOverrides(validation.Limits{}, nil)
+
+				handler := NewQuerierHandler(
+					Config{}, querierCfg, queryable, nil, nil, nil, nil,
+					querier.NewRequestMetrics(reg), reg, log.NewNopLogger(), overrides, &propagation.MultiExtractor{},
+					limiter.NewInflightMemoryConsumptionTracker(reg, promauto.With(reg).NewCounter(prometheus.CounterOpts{Name: "test_rejected_total"})), limit,
+				)
+
+				req := endpoint.newRequest(t)
+				req = req.WithContext(user.InjectOrgID(req.Context(), "test"))
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, req)
+
+				seriesCount, errMsg := endpoint.parseResponse(t, recorder)
+				if tc.expectReject {
+					require.Equal(t, endpoint.rejectedStatus, recorder.Code, recorder.Body.String())
+					require.Equal(t, limitErr, errMsg)
+				} else {
+					require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+					require.Empty(t, errMsg)
+					require.Equal(t, len(inputSeries), seriesCount)
+				}
+			})
+		}
 	}
 }

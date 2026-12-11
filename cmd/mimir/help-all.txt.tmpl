@@ -2606,7 +2606,7 @@ Usage of ./cmd/mimir/mimir:
   -querier.max-estimated-fetched-chunks-per-query-multiplier float
     	Maximum number of chunks estimated to be fetched in a single query from ingesters and store-gateways, as a multiple of -querier.max-fetched-chunks-per-query. This limit is enforced in the querier. Must be greater than or equal to 1, or 0 to disable.
   -querier.max-estimated-memory-consumption-per-query uint
-    	[experimental] The maximum estimated memory a single query can consume at once, in bytes. This limit is only enforced when Mimir's query engine is in use. This limit is enforced in the querier. 0 to disable.
+    	[experimental] The maximum estimated memory a single query can consume at once, in bytes. This limit is enforced for queries run by Mimir's query engine, and for /api/v1/series and /api/v1/read requests when -querier.memory-consumption-limit-for-series-and-remote-read=enabled. This limit is enforced in the querier. 0 to disable.
   -querier.max-fetched-chunk-bytes-per-query int
     	The maximum size of all chunks in bytes that a query can fetch from ingesters and store-gateways. This limit is enforced in the querier and ruler. 0 to disable.
   -querier.max-fetched-chunks-per-query int
@@ -2629,6 +2629,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Maximum value of the limit parameter of the experimental search API endpoints (/api/v1/search/{metric_names,label_names,label_values,metadata}). The limit parameter sets the maximum number of results in one page. A request with a larger limit fails with HTTP 400. A request without a limit uses this value when it is less than the default limit of 100. For a request with more than one tenant, the smallest non-zero value applies. 0 to disable.
   -querier.max-series-query-limit int
     	Maximum number of series, the series endpoint queries. This limit is enforced in the querier. If the requested limit is outside of the allowed value, the request doesn't fail, but is manipulated to only query data up to the allowed limit. Set to 0 to disable.
+  -querier.memory-consumption-limit-for-series-and-remote-read string
+    	[experimental] Controls how -querier.max-estimated-memory-consumption-per-query applies to the /api/v1/series and /api/v1/read endpoints. Supported values: disabled, dry-run, enabled. When set to dry-run, requests that exceed the limit are counted and logged, but not rejected. (default "disabled")
   -querier.metadata-default-time-range duration
     	[experimental] Default time range for series, label names, label values and search requests, except /api/v1/search/metadata, that do not specify both start and end. A request with neither start nor end queries from now minus this value to now. A request with only end queries from end minus this value to end. A request with only start queries from start to now. A request with both start and end does not change. The response to a changed request includes a warning that shows the default range. Other limits, such as -store.max-labels-query-length and -querier.max-query-lookback, can make the queried range shorter. 0 to disable. When disabled, the series, label names and label values endpoints use the earliest possible time for a missing start, and the latest possible time for a missing end. The search endpoints then use a default start of one hour before now and a default end of now.
   -querier.mimir-query-engine.cardinality-estimation.bucket-size duration
