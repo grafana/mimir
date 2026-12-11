@@ -197,3 +197,26 @@ load 6m
 
 eval range from 0 to 12m step 6m histogram_quantile(0.5, metric)
   {env="test"} NaN 3.3636363636363638 5
+
+clear
+
+# Matcher propagation must not narrow selectors on the le label through histogram_quantile or
+# histogram_fraction, as these functions remove it. Only the 0.1 quantile and the [0, 0.5]
+# fraction are in the le="0.5" bucket, so removing that bucket changes the results.
+load 5m
+  propagate_le_bucket{job="a", le="0.5"}  1
+  propagate_le_bucket{job="a", le="1"}    4
+  propagate_le_bucket{job="a", le="+Inf"} 5
+  propagate_le_cap{job="a"}               1
+
+eval instant at 0 histogram_quantile(0.1, propagate_le_bucket) * propagate_le_cap{job="a", le!="0.5"}
+  {job="a"} 0.25
+
+eval instant at 0 propagate_le_cap{job="a", le!="0.5"} * on(job, le) histogram_quantile(0.1, propagate_le_bucket)
+  {job="a"} 0.25
+
+eval instant at 0 histogram_quantile(0.1, propagate_le_bucket{job="a", le=~".+"}) * propagate_le_cap
+  {job="a"} 0.25
+
+eval instant at 0 histogram_fraction(0, 0.5, propagate_le_bucket) * propagate_le_cap{job="a", le!="0.5"}
+  {job="a"} 0.2

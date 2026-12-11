@@ -270,7 +270,8 @@ func (mapper *propagateMatchers) propagateMatchersAndExtractVectorSelectors(expr
 			if len(e.Args) <= i {
 				return expressionInfo{}
 			}
-			return mapper.propagateMatchersAndExtractVectorSelectors(e.Args[i])
+			inner := mapper.propagateMatchersAndExtractVectorSelectors(e.Args[i])
+			return inner.through(labelsKeptByFunction(e), true)
 		}
 		// Even for unsupported functions, recurse into all args to process any nested
 		// BinaryExprs (e.g. `scalar(up{foo="bar"} * down)` nested inside another BinaryExpr).
@@ -282,7 +283,16 @@ func (mapper *propagateMatchers) propagateMatchersAndExtractVectorSelectors(expr
 		// Only the grouping labels keep their values in the result. Without grouping labels, no
 		// matchers can propagate, but the call still processes the binary expressions inside the aggregation.
 		inner := mapper.propagateMatchersAndExtractVectorSelectors(e.Expr)
-		return inner.through(onlyOrAllExcept(newStringSet(e.Grouping), !e.Without), true)
+		kept := onlyOrAllExcept(newStringSet(e.Grouping), !e.Without)
+		if e.Op == parser.COUNT_VALUES {
+			// count_values sets its label to the sample value, so the input series don't have the value of this label in the result.
+			lbl, ok := stringLiteralValue(e.Param)
+			if !ok {
+				return inner.through(onlyLabels(nil), true)
+			}
+			kept = kept.intersect(allLabelsExcept(newStringSet([]string{lbl})))
+		}
+		return inner.through(kept, true)
 	case *parser.BinaryExpr:
 		return mapper.propagateMatchersInBinaryExpr(e)
 	// Explicitly define what is not handled to avoid confusion.
@@ -292,6 +302,44 @@ func (mapper *propagateMatchers) propagateMatchersAndExtractVectorSelectors(expr
 		return mapper.propagateMatchersAndExtractVectorSelectors(e.Expr)
 	default:
 		return expressionInfo{}
+	}
+}
+
+// labelsKeptByFunction returns the labels that keep their values from the input series of a function
+// supported by VectorSelectorArgumentIndex to its result. A label that the function removes or sets
+// doesn't have the same value in the input series and in the result, so matchers on it can't be
+// propagated through the function in either direction.
+func labelsKeptByFunction(e *parser.Call) labelSet {
+	switch e.Func.Name {
+	case "histogram_quantile", "histogram_fraction":
+		// These functions remove the le label of classic histogram buckets.
+		return allLabelsExcept(newStringSet([]string{labels.BucketLabel}))
+	case "histogram_quantiles":
+		// histogram_quantiles also sets its destination label, the second argument, to the quantile.
+		if len(e.Args) < 2 {
+			return onlyLabels(nil)
+		}
+		dst, ok := stringLiteralValue(e.Args[1])
+		if !ok {
+			return onlyLabels(nil)
+		}
+		return allLabelsExcept(newStringSet([]string{labels.BucketLabel, dst}))
+	default:
+		return allLabels()
+	}
+}
+
+// stringLiteralValue returns the value of expr if it is a string literal, maybe in parentheses.
+func stringLiteralValue(expr parser.Expr) (string, bool) {
+	switch e := expr.(type) {
+	case *parser.StringLiteral:
+		return e.Val, true
+	case *parser.ParenExpr:
+		return stringLiteralValue(e.Expr)
+	case *parser.StepInvariantExpr:
+		return stringLiteralValue(e.Expr)
+	default:
+		return "", false
 	}
 }
 
