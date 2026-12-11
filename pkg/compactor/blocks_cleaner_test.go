@@ -1873,6 +1873,7 @@ type mockConfigProvider struct {
 	verifyChunks                 map[string]bool
 	maxLookback                  map[string]time.Duration
 	maxPerBlockUploadConcurrency map[string]int
+	s3SSETypes                   map[string]string
 }
 
 func newMockConfigProvider() *mockConfigProvider {
@@ -1955,8 +1956,8 @@ func (m *mockConfigProvider) FloatChunkEncoding(userID string) chunkenc.Encoding
 	return validation.ParseFloatChunkEncoding(validation.DefaultFloatChunkEncodingValue)
 }
 
-func (m *mockConfigProvider) S3SSEType(string) string {
-	return ""
+func (m *mockConfigProvider) S3SSEType(user string) string {
+	return m.s3SSETypes[user]
 }
 
 func (m *mockConfigProvider) S3SSEKMSKeyID(string) string {
