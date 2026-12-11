@@ -63,21 +63,23 @@ func (rb *requestBlocker) isBlocked(r *http.Request) error {
 
 			if blockedParams := blockedRequest.QueryParams; len(blockedParams) > 0 {
 				query := r.URL.Query()
-				blockedByParams := false
+				// The request is blocked only if all the configured query params match.
+				blockedByParams := true
 				for key, blocked := range blockedParams {
 					if blocked.IsRegexp {
 						blockedRegexp, err := regexp.Compile(blocked.Value)
 						if err != nil {
 							level.Error(rb.logger).Log("msg", "failed to compile regexp. Not blocking", "regexp", blocked.Value, "err", err)
-							continue
-						}
-
-						if blockedRegexp.MatchString(query.Get(key)) {
-							blockedByParams = true
+							blockedByParams = false
 							break
 						}
-					} else if query.Get(key) == blocked.Value {
-						blockedByParams = true
+
+						if !blockedRegexp.MatchString(query.Get(key)) {
+							blockedByParams = false
+							break
+						}
+					} else if query.Get(key) != blocked.Value {
+						blockedByParams = false
 						break
 					}
 				}
