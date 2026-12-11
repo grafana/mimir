@@ -115,6 +115,7 @@
 * [ENHANCEMENT] Ingester: The `/ingester/ring` page links each ingester to its `/ingester/tenants` page, set with the experimental `-ingester.ring.status-page-ingester-link-template`. The `/ingester/tenants` page shows and sorts by the head series of each tenant. The `/ingester/tsdb/{tenant}` page links to the label churn of the tenant when it's enabled. #17285
 * [ENHANCEMENT] Ingester: Regenerate a tenant's head index lookup planning statistics when its head series count grows by at least the experimental `-blocks-storage.tsdb.index-lookup-planning.statistics-change-ratio` and `-blocks-storage.tsdb.index-lookup-planning.statistics-change-min-series`, checked every `-blocks-storage.tsdb.index-lookup-planning.statistics-change-check-frequency`. The change check is disabled by default. #17625
 * [ENHANCEMENT] API: OTLP translation headers (`-api.otlp-translation-headers-enabled`) are now stable and no longer experimental. The flag remains disabled by default. #17076
+* [ENHANCEMENT] Query-frontend: Add generic `extensions` to query responses for structured, namespaced payloads. #17100
 * [ENHANCEMENT] Store-gateway: Emit exponential native histograms for `cortex_bucket_stores_blocks_sync_seconds` alongside existing classic buckets. #17077
 * [ENHANCEMENT] Reduce partition shuffle-shard construction cost after ring updates by reusing immutable token indexes. #17012
 * [ENHANCEMENT] Compactor: Add the experimental `-compactor.block-health-validation-concurrency` option to limit how many blocks are validated concurrently within a compaction job. #16269

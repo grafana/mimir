@@ -34,6 +34,10 @@ message PrometheusResponse {
     (gogoproto.nullable) = false,
     (gogoproto.jsontag) = "nodeCost,omitempty"
   ];
+  repeated PrometheusResponseExtension Extensions = 9 [
+    (gogoproto.nullable) = false,
+    (gogoproto.jsontag) = "extensions,omitempty"
+  ];
 }
 
 message NodeQueryCost {
@@ -120,4 +124,11 @@ message CachedHTTPResponse {
 message CachedHTTPHeader {
   string name = 1;
   string value = 2;
+}
+
+// PrometheusResponseExtension carries a named, opaque payload in a query response.
+// Data is rendered as inline JSON in the HTTP response; it must be valid JSON.
+message PrometheusResponseExtension {
+  string Name = 1 [(gogoproto.jsontag) = "name"];
+  bytes Data = 2 [(gogoproto.jsontag) = "data,omitempty"];
 }
