@@ -364,8 +364,12 @@ func retryOnPartitionError[T any](ctx context.Context, p *partitionOffsetClient,
 			return res, err
 		}
 
-		// Wait before retrying. Give up (returning the last Kafka error) once the retry timeout is hit.
+		// Wait before retrying. If the caller's context is done, return its error (retryCtx is a child of it,
+		// so boff.Err() would be set too). Give up returning the last Kafka error only once the retry budget is hit.
 		boff.Wait()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return res, ctxErr
+		}
 		if boff.Err() != nil {
 			return res, err
 		}

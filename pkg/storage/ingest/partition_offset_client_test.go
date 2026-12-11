@@ -765,6 +765,28 @@ func TestPartitionOffsetClient_RetriesTransientPartitionErrors(t *testing.T) {
 		assert.Greater(t, requests.Load(), int64(1))
 	})
 
+	t.Run("should return the context error if the caller context is done while waiting to retry", func(t *testing.T) {
+		t.Parallel()
+
+		cluster, clusterAddr := testkafka.CreateCluster(t, numPartitions, topicName)
+		kafkaCfg := createTestKafkaConfig(clusterAddr, topicName)
+		kafkaCfg.LastProducedOffsetRetryTimeout = 30 * time.Second
+
+		client := createTestKafkaClient(t, kafkaCfg)
+		reader := newPartitionOffsetClient(client, prometheus.NewPedanticRegistry(), logger)
+
+		failListOffsets(cluster, 1<<30, kerr.OffsetNotAvailable.Code)
+
+		callerCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		_, err := reader.FetchPartitionsLastProducedOffsets(callerCtx, map[string][]int32{topicName: {partitionID}})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NotErrorIs(t, err, kerr.OffsetNotAvailable)
+		assert.Less(t, time.Since(start), 10*time.Second)
+	})
+
 	t.Run("should not retry non-retriable errors", func(t *testing.T) {
 		t.Parallel()
 
