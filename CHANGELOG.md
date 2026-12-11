@@ -4,6 +4,7 @@
 
 ### Grafana Mimir
 
+* [BUGFIX] Mimirtool: Parse expressions that use Grafana dashboard variables outside the built-in set, such as `$threshold` in a comparison or `$limit` in a function argument, when analyzing dashboards. Previously those panels were reported as parse errors and their metrics were omitted. #8734
 * [CHANGE] Ingest storage: Upgrade franz-go to v1.22.2. After data loss, Kafka readers keep resuming at the first record stamped at or after the last one they consumed, instead of rewinding one minute (the new franz-go default). Add the experimental `-ingest-storage.kafka.max-decompress-batch-bytes` flag. It defaults to 2147483647 bytes, the limit before franz-go v1.22; 0 uses the new franz-go default of 1 GiB. #17631
 * [CHANGE] Querier: The experimental search API endpoints `/api/v1/search/{metric_names,label_names,label_values}` accept at most 32 `match[]` selectors, and return HTTP 400 for more. Each selector is a separate search on every ingester and store-gateway. #17627
 * [CHANGE] Querier: The experimental search API endpoints `/api/v1/search/{metric_names,label_names,label_values}` return HTTP 400 when `label`, `search` or `match[]` isn't valid UTF-8. #17627 #17716
@@ -235,7 +236,6 @@
 * [BUGFIX] Ruler: Restore the `for` state of alerts from `ALERTS_FOR_STATE` when `-ruler.tenant-federation.enabled=true`. Previously the ruler queried `ALERTS_FOR_STATE` through the federated queryable, which adds the `__tenant_id__` label. Restored series never matched the alert labels, so every ruler restart or rule group move reset alerts to `pending`. #16745
 * [BUGFIX] Ruler: Return HTTP 499 from the ruler API when the client cancels the request. Previously, client cancellations were reported as 500 by the Prometheus rules and alerts endpoints and the rule group write and delete endpoints, and as 400 by the rule group read endpoints. #16726
 * [BUGFIX] Mimirtool: Accept block directories with a trailing slash in `mimirtool backfill`. #16747
-* [BUGFIX] Mimirtool: Parse expressions that use Grafana dashboard variables outside the built-in set, such as `$threshold` in a comparison or `$limit` in a function argument, when analyzing dashboards. Previously those panels were reported as parse errors and their metrics were omitted. #8734
 * [BUGFIX] Alertmanager: Fix an issue where configuration that referenced files could load local files. Resolves `CVE-2026-81938`. #16783
 * [BUGFIX] Querier: Resolve metric family metadata for suffixed metric names in experimental search API `/api/v1/search/metric_names` when `include_metadata=true` is set. For example, `http_request_duration_seconds_bucket` now gets the metadata of the `http_request_duration_seconds` histogram. #16759
 * [BUGFIX] Usage-tracker: Fix startup waiting for the whole snapshot loading timeout (half of `-usage-tracker.idle-timeout`) before becoming ready when retention deleted all records from the snapshots metadata topic. #16786
