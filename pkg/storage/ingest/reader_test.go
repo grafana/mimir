@@ -2047,10 +2047,13 @@ func TestSingleClusterPartitionReader_ShouldNotBufferRecordsInTheKafkaClientWhen
 							consumedRecordsMx sync.Mutex
 							consumedRecords   []string
 							blocked           = atomic.NewBool(false)
+							consumerBlocked   = atomic.NewBool(false)
 						)
 
 						consumer := consumerFunc(func(_ context.Context, records iter.Seq[*kgo.Record]) error {
 							if blocked.Load() {
+								consumerBlocked.Store(true)
+
 								blockedTicker := time.NewTicker(100 * time.Millisecond)
 								defer blockedTicker.Stop()
 
@@ -2148,6 +2151,14 @@ func TestSingleClusterPartitionReader_ShouldNotBufferRecordsInTheKafkaClientWhen
 
 						// Now, produce more records after the reader has started.
 						produceRecord(ctx, t, writeClient, topicName, partitionID, []byte("record-3"))
+
+						// The fake Kafka cluster builds a fetch response from the records that exist when it
+						// handles the fetch, which can be after the next produce. Wait until the consumer blocks on
+						// record-3, so that record-4 comes in a later fetch and stays buffered.
+						test.Poll(t, time.Second, true, func() interface{} {
+							return consumerBlocked.Load()
+						})
+
 						produceRecord(ctx, t, writeClient, topicName, partitionID, []byte("record-4"))
 						t.Log("produced 2 records")
 
@@ -3206,6 +3217,49 @@ func TestPartitionCommitter(t *testing.T) {
 			expectedRequestsCount := commitRequestsCount.Load()
 			time.Sleep(3 * cfg.ConsumerGroupOffsetCommitInterval)
 			assert.Equal(t, expectedRequestsCount, commitRequestsCount.Load())
+		})
+	})
+
+	t.Run("nothing enqueued before loop starts", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			commits := atomic.NewInt64(0)
+			mockAdmin := &mockAdminClient{onCommit: func() { commits.Inc() }}
+
+			cfg := createTestKafkaConfig("localhost:0", topicName)
+			offsetFile := newOffsetFile(filepath.Join(t.TempDir(), "offset.json"), partitionID, log.NewNopLogger())
+			committer := newPartitionCommitter(cfg, mockAdmin, partitionID, consumerGroup, &NoOpPreCommitNotifier{}, offsetFile, log.NewNopLogger(), prometheus.NewPedanticRegistry())
+
+			require.NoError(t, services.StartAndAwaitRunning(t.Context(), committer))
+
+			synctest.Sleep(cfg.ConsumerGroupOffsetCommitInterval + time.Millisecond)
+			assert.Equal(t, int64(0), commits.Load())
+
+			require.NoError(t, services.StopAndAwaitTerminated(context.Background(), committer))
+			assert.Equal(t, int64(0), commits.Load())
+		})
+	})
+
+	t.Run("offset enqueued before loop starts", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			commits := atomic.NewInt64(0)
+			mockAdmin := &mockAdminClient{onCommit: func() { commits.Inc() }}
+
+			cfg := createTestKafkaConfig("localhost:0", topicName)
+			offsetFile := newOffsetFile(filepath.Join(t.TempDir(), "offset.json"), partitionID, log.NewNopLogger())
+			committer := newPartitionCommitter(cfg, mockAdmin, partitionID, consumerGroup, &NoOpPreCommitNotifier{}, offsetFile, log.NewNopLogger(), prometheus.NewPedanticRegistry())
+
+			// Enqueue before the service's running function is called, which is what can happen
+			// when the caller enqueues right after StartAndAwaitRunning() returns.
+			committer.enqueueOffset(123)
+
+			require.NoError(t, services.StartAndAwaitRunning(t.Context(), committer))
+
+			synctest.Sleep(cfg.ConsumerGroupOffsetCommitInterval + time.Millisecond)
+			assert.Equal(t, int64(1), commits.Load())
+
+			// stop() commits the last enqueued offset again, even if it was already committed.
+			require.NoError(t, services.StopAndAwaitTerminated(context.Background(), committer))
+			assert.Equal(t, int64(2), commits.Load())
 		})
 	})
 }

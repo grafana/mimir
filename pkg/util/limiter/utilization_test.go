@@ -165,6 +165,33 @@ func TestUtilizationBasedLimiter(t *testing.T) {
 		require.Nil(t, lim.cpuSamples)
 	})
 
+	t.Run("limiting reason should be updated when it changes while limiting is enabled", func(t *testing.T) {
+		lim, fakeScanner, _ := setup(t, 0.11, gigabyte, false)
+
+		// Warmup the CPU utilization.
+		for i := 0; i < int(resourceUtilizationSlidingWindow.Seconds()); i++ {
+			lim.compute(nowFn)
+			tim = tim.Add(resourceUtilizationUpdateInterval)
+		}
+
+		// The fake utilization scanner linearly increases CPU usage for a minute
+		for i := 0; i < 60; i++ {
+			lim.compute(nowFn)
+			tim = tim.Add(resourceUtilizationUpdateInterval)
+		}
+		require.Equal(t, "cpu", lim.LimitingReason(), "Limiting should be enabled due to CPU")
+
+		fakeScanner.memoryUtilization = gigabyte
+		lim.compute(nowFn)
+		tim = tim.Add(resourceUtilizationUpdateInterval)
+		require.Equal(t, "memory", lim.LimitingReason(), "Limiting should switch to memory")
+
+		fakeScanner.memoryUtilization = gigabyte - 1
+		lim.compute(nowFn)
+		tim = tim.Add(resourceUtilizationUpdateInterval)
+		require.Equal(t, "cpu", lim.LimitingReason(), "Limiting should switch back to CPU")
+	})
+
 	t.Run("the limiter should collect the last 60 CPU samples", func(t *testing.T) {
 		var instValues []float64
 		for i := 1; i <= 62; i++ {

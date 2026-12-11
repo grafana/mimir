@@ -902,7 +902,7 @@ func (r *SingleClusterPartitionReader) fetchLastCommittedOffset(ctx context.Cont
 // fetchPartitionStartOffset returns the earliest available offset for the partition (partition start).
 // Used to validate that a file-stored offset still exists when the ingester was lagging or retention compacted the log.
 func (r *SingleClusterPartitionReader) fetchPartitionStartOffset(ctx context.Context, cl *kgo.Client) (offset int64, exists bool, _ error) {
-	offsets, err := kadm.NewClient(cl).ListStartOffsets(ctx, r.kafkaCfg.Topic)
+	offsets, err := NewOffsetsAdminClient(cl).ListStartOffsets(ctx, r.kafkaCfg.Topic)
 	if errors.Is(err, kerr.UnknownTopicOrPartition) {
 		return 0, false, nil
 	}
@@ -926,7 +926,7 @@ func (r *SingleClusterPartitionReader) fetchPartitionStartOffset(ctx context.Con
 // end offset and the returned timestamp is negative; in that case matchedRecord is false and the
 // returned offset is the partition end offset at lookup time.
 func (r *SingleClusterPartitionReader) fetchFirstOffsetAfterTime(ctx context.Context, cl *kgo.Client, ts time.Time) (offset int64, matchedRecord bool, exists bool, _ error) {
-	offsets, err := kadm.NewClient(cl).ListOffsetsAfterMilli(ctx, ts.UnixMilli(), r.kafkaCfg.Topic)
+	offsets, err := NewOffsetsAdminClient(cl).ListOffsetsAfterMilli(ctx, ts.UnixMilli(), r.kafkaCfg.Topic)
 	if errors.Is(err, kerr.UnknownTopicOrPartition) {
 		return 0, false, false, nil
 	}
@@ -1133,6 +1133,10 @@ func (r *SingleClusterPartitionReader) PollFetches(ctx context.Context) (result 
 	return r.client.Load().PollFetches(ctx), ctx
 }
 
+// noOffsetToCommit is the partitionCommitter.toCommit value meaning that no offset
+// has been enqueued yet, so there's nothing to commit.
+const noOffsetToCommit int64 = -1
+
 type partitionCommitter struct {
 	services.Service
 
@@ -1141,6 +1145,7 @@ type partitionCommitter struct {
 	consumerGroup string
 
 	// toCommit is the offset scheduled to commit.
+	// It's noOffsetToCommit until an offset is enqueued.
 	toCommit *atomic.Int64
 	// lastCommittedOffset is the last offset successfully committed.
 	lastCommittedOffset *atomic.Int64
@@ -1168,7 +1173,7 @@ func newPartitionCommitter(kafkaCfg KafkaConfig, admClient AdmClient, partitionI
 		kafkaCfg:            kafkaCfg,
 		partitionID:         partitionID,
 		consumerGroup:       consumerGroup,
-		toCommit:            atomic.NewInt64(-1),
+		toCommit:            atomic.NewInt64(noOffsetToCommit),
 		lastCommittedOffset: atomic.NewInt64(-1), // Initialise with -1 to signal no offset has been committed yet (0 is a valid offset).
 		admClient:           admClient,
 		notifier:            notifier,
@@ -1220,7 +1225,10 @@ func (r *partitionCommitter) run(ctx context.Context) error {
 	commitTicker := time.NewTicker(r.kafkaCfg.ConsumerGroupOffsetCommitInterval)
 	defer commitTicker.Stop()
 
-	previousOffset := r.toCommit.Load()
+	// Start from noOffsetToCommit (the initial value of toCommit) instead of
+	// reading toCommit here: an offset may have been enqueued after the service switched
+	// to Running but before this goroutine started, and it must still be committed.
+	previousOffset := noOffsetToCommit
 	for {
 		select {
 		case <-ctx.Done():

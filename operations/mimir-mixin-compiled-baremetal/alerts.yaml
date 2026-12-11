@@ -16,7 +16,7 @@ groups:
                 The route {{ $labels.route }} in {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing {{ printf "%.2f" $value }}% errors.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrequesterrors
           expr: |
-            # The following 5xx errors considered as non-error:
+            # The following 5xx errors are considered as non-error:
             # - 529: used by distributor rate limiting (using 529 instead of 429 to let the client retry)
             # - 598: used by GEM gateway when the client is very slow to send the request and the gateway times out reading the request body
             (
@@ -34,7 +34,7 @@ groups:
                 The route {{ $labels.route }} in {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing {{ printf "%.2f" $value }}% errors.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrequesterrors
           expr: |
-            # The following 5xx errors considered as non-error:
+            # The following 5xx errors are considered as non-error:
             # - 529: used by distributor rate limiting (using 529 instead of 429 to let the client retry)
             # - 598: used by GEM gateway when the client is very slow to send the request and the gateway times out reading the request body
             (
@@ -105,6 +105,27 @@ groups:
           for: 5m
           labels:
             severity: critical
+        - alert: MimirInconsistentCompEpochs
+          annotations:
+            message: |
+                Mimir instances in {{ $labels.cluster }}/{{ $labels.namespace }} use {{ $value }} different comp epochs configs.
+            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirinconsistentcompepochs
+          expr: |
+            # All components are compared, also the components that don't use the comp epochs.
+            count by (cluster, namespace) (
+                count by (cluster, namespace, sha256) (cortex_compartments_epochs_hash)
+                unless on (cluster, namespace, sha256)
+                # Don't include hashes that are still being rolled out.
+                # The number of instances that export a hash changes while the comp epochs propagate.
+                (changes((count by (cluster, namespace, sha256) (cortex_compartments_epochs_hash))[10m:1m]) > 0)
+                # Don't include hashes that didn't exist one minute ago.
+                # changes() == 0 for metrics appearing for the first time.
+                and on (cluster, namespace, sha256)
+                group by (cluster, namespace, sha256) (cortex_compartments_epochs_hash offset 1m)
+            ) > 1
+          for: 5m
+          labels:
+            severity: critical
         - alert: MimirBlockedQueryRuleExpired
           annotations:
             message: |
@@ -169,12 +190,32 @@ groups:
           expr: |
             (
               sum by(cluster, namespace, name, operation) (
-                rate(thanos_cache_operation_failures_total{operation!~"add|delete"}[4m])
+                rate(thanos_cache_operation_failures_total{operation!~"add|delete|setmulti", reason!="canceled"}[4m])
               )
               /
               (
                 sum by(cluster, namespace, name, operation) (
-                  rate(thanos_cache_operations_total{operation!~"add|delete"}[4m])
+                  rate(thanos_cache_operations_total{operation!~"add|delete|setmulti"}[4m])
+                ) > 10
+              )
+            ) * 100 > 5
+          for: 5m
+          labels:
+            severity: warning
+        - alert: MimirCacheSetMultiErrors
+          annotations:
+            message: |
+                The cache {{ $labels.name }} used by Mimir {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing {{ printf "%.2f" $value }}% errors for {{ $labels.operation }} operation.
+            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircachesetmultierrors
+          expr: |
+            (
+              sum by(cluster, namespace, name, operation) (
+                rate(thanos_cache_operation_failures_total{operation="setmulti", reason!="canceled"}[4m])
+              )
+              /
+              (
+                sum by(cluster, namespace, name, operation) (
+                  rate(thanos_cache_operation_items_total{operation="setmulti"}[4m])
                 ) > 10
               )
             ) * 100 > 5
@@ -775,7 +816,7 @@ groups:
           expr: |
             max by (cluster, namespace) (memberlist_client_cluster_members_count)
             >
-            (sum by (cluster, namespace) (up{job=~".*/(admin-api|alertmanager|compactor.*|distributor.*|ingester.*|query-frontend.*|querier.*|ruler|ruler-zone-.*|ruler-querier.*|store-gateway.*|cortex|mimir)"}) + 10)
+            (sum by (cluster, namespace) (up{job=~".*/(admin-api|alertmanager|compactor.*|distributor.*|ingester.*|query-frontend.*|querier.*|ruler|ruler-zone-.*|ruler-querier.*|store-gateway.*|query-scheduler.*|ruler-query-scheduler.*|ruler-query-frontend.*|usage-tracker.*|memberlist-bridge.*|cortex|mimir)"}) + 10)
           for: 20m
           labels:
             severity: warning
@@ -786,7 +827,7 @@ groups:
           expr: |
             min by (cluster, namespace) (memberlist_client_cluster_members_count)
             <
-            (sum by (cluster, namespace) (up{job=~".*/(admin-api|alertmanager|compactor.*|distributor.*|ingester.*|query-frontend.*|querier.*|ruler|ruler-zone-.*|ruler-querier.*|store-gateway.*|cortex|mimir)"}) * 0.5)
+            (sum by (cluster, namespace) (up{job=~".*/(admin-api|alertmanager|compactor.*|distributor.*|ingester.*|query-frontend.*|querier.*|ruler|ruler-zone-.*|ruler-querier.*|store-gateway.*|query-scheduler.*|ruler-query-scheduler.*|ruler-query-frontend.*|usage-tracker.*|memberlist-bridge.*|cortex|mimir)"}) * 0.5)
           for: 20m
           labels:
             severity: warning
@@ -931,7 +972,7 @@ groups:
         - alert: MimirAlertmanagerReplicationFailing
           annotations:
             message: |
-                Mimir Alertmanager {{ $labels.job }}/{{ $labels.instance }} is failing to replicating partial state to its replicas.
+                Mimir Alertmanager {{ $labels.job }}/{{ $labels.instance }} is failing to replicate partial state to its replicas.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiralertmanagerreplicationfailing
           expr: |
             rate(cortex_alertmanager_state_replication_failed_total[4m]) > 0
@@ -1723,6 +1764,28 @@ groups:
               (max by (cluster, namespace, read_compartment) (label_replace(cortex_partition_ring_partitions{name=~"ingester-partitions(-rc-[0-9]+)?", state="Active"}, "read_compartment", "$1", "name", ".*-rc-([0-9]+)")) * 0)
             )
           for: 15m
+          labels:
+            severity: critical
+        - alert: MimirIngesterPartitionsNearDerivedTokensMax
+          annotations:
+            message: Mimir ingester partition IDs using derived tokens in {{ $labels.cluster }}/{{ $labels.namespace }} are close to the derived tokens maximum.
+            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterpartitionsnearderivedtokensmax
+          expr: |
+            max by (cluster, namespace) (cortex_partition_ring_max_derived_partition_id{name=~"ingester-partitions(-rc-[0-9]+)?"}) + 1
+              >
+            0.85 * min by (cluster, namespace) (cortex_partition_ring_max_derived_token_partitions)
+          for: 5m
+          labels:
+            severity: warning
+        - alert: MimirIngesterPartitionsNearDerivedTokensMax
+          annotations:
+            message: Mimir ingester partition IDs using derived tokens in {{ $labels.cluster }}/{{ $labels.namespace }} are close to the derived tokens maximum.
+            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterpartitionsnearderivedtokensmax
+          expr: |
+            max by (cluster, namespace) (cortex_partition_ring_max_derived_partition_id{name=~"ingester-partitions(-rc-[0-9]+)?"}) + 1
+              >
+            0.95 * min by (cluster, namespace) (cortex_partition_ring_max_derived_token_partitions)
+          for: 5m
           labels:
             severity: critical
     - name: mimir_continuous_test

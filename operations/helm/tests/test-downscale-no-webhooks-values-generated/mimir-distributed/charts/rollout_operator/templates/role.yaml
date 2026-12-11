@@ -6,7 +6,7 @@ metadata:
   name: test-downscale-no-webhooks-values-rollout-operator
   namespace: "citestns"
   labels:
-    helm.sh/chart: rollout-operator-0.54.0
+    helm.sh/chart: rollout-operator-0.56.0
     app.kubernetes.io/name: rollout-operator
     app.kubernetes.io/instance: test-downscale-no-webhooks-values
     app.kubernetes.io/version: "v0.42.0"

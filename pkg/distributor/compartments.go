@@ -51,10 +51,10 @@ func getCompartmentTokensForWriteRequest(router *compartments.TopicRouter, userI
 
 	for i, ts := range req.Timeseries {
 		// UnsafeMetricNameFromLabelAdapters returns a reference into the pooled request buffer. It is
-		// safe here because CompartmentForMetric only hashes the string and never retains it. A missing
+		// safe here because CompartmentForSeries only hashes the string and never retains it. A missing
 		// __name__ yields an empty metric name, which deterministically maps to a compartment.
 		metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(ts.Labels)
-		ct := &byCompartment[router.CompartmentForMetric(userID, metricName)]
+		ct := &byCompartment[router.CompartmentForSeries(userID, metricName, ts.Labels)]
 		ct.indexes = append(ct.indexes, i)
 		ct.tokens = append(ct.tokens, tokenForLabels(userID, ts.Labels))
 	}
@@ -90,7 +90,7 @@ var groupSeriesHashesScratchPool = sync.Pool{
 // groupSeriesHashesByReadCompartment groups seriesHashes by the read compartment of each series in
 // timeseries. Each group is treated by the usage-tracker client as a separate user. The groups are
 // ordered by ascending compartment ID and share one backing array for the hashes.
-func groupSeriesHashesByReadCompartment(router *compartments.TopicRouter, userID string, metadata tenant.Metadata, timeseries []mimirpb.PreallocTimeseries, seriesHashes []uint64) []usagetrackerclient.UserSeries {
+func groupSeriesHashesByReadCompartment(router *compartments.TopicRouter, compartmentsCfg compartments.Config, userID string, metadata tenant.Metadata, timeseries []mimirpb.PreallocTimeseries, seriesHashes []uint64) []usagetrackerclient.UserSeries {
 	numCompartments := router.NumCompartments()
 
 	scratch := groupSeriesHashesScratchPool.Get().(*groupSeriesHashesScratch)
@@ -104,7 +104,7 @@ func groupSeriesHashesByReadCompartment(router *compartments.TopicRouter, userID
 	clear(offsets)
 	for i, ts := range timeseries {
 		metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(ts.Labels)
-		compartment := router.CompartmentForMetric(userID, metricName)
+		compartment := router.CompartmentForSeries(userID, metricName, ts.Labels)
 		seriesCompartments[i] = uint8(compartment)
 		offsets[compartment]++
 	}
@@ -119,7 +119,7 @@ func groupSeriesHashesByReadCompartment(router *compartments.TopicRouter, userID
 		if count > 0 {
 			end := start + count
 			seriesHashesByReadCompartment = append(seriesHashesByReadCompartment, usagetrackerclient.UserSeries{
-				UserID: metadata.WithTenant(compartments.TenantIDWithReadCompartment(userID, compartment)),
+				UserID: compartmentsCfg.ReadCompartmentTenantID(userID, metadata, compartment),
 				Series: hashes[start:end:end],
 			})
 			start = end

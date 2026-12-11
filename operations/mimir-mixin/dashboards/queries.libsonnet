@@ -36,7 +36,7 @@ local filename = 'mimir-queries.json';
     $.panelDescription(
       'Estimated per-query memory consumption',
       |||
-        The esimated memory consumption of all queries evaluated by %ss. Only applicable if the Mimir query engine (MQE) is enabled and the query was evaluated with MQE.
+        The estimated memory consumption of all queries evaluated by %ss. Only applicable if the Mimir query engine (MQE) is enabled and the query was evaluated with MQE.
       ||| % display_name
     ),
 
@@ -131,7 +131,7 @@ local filename = 'mimir-queries.json';
             Queue reservation attempts that the query-frontend sent to a query-scheduler and that did not succeed, by outcome.
             The query-frontend counts each attempt that gets a reply or a transport error. It does not count an attempt that the query cancels before the reply.
 
-            - too_many_requests: The reservation slots plus the queued requests and idle slots of the tenant exceed -query-scheduler.max-outstanding-requests-per-tenant. The query fails.
+            - too_many_requests: The reservation slots plus the queued requests and idle slots of the tenant exceed -query-scheduler.max-outstanding-requests-per-tenant. The query-frontend tries again on another query-scheduler that did not reject the reservation. The query fails when no query-scheduler that did not reject the reservation has a stream that supports queue reservation, or when the attempts run out.
             - shutting_down: The query-scheduler is shutting down. The query-frontend tries again.
             - send_failed: A transport error occurred. The query-frontend tries again.
             - scheduler_error: The query-scheduler returned an error or an unknown status.
@@ -509,7 +509,21 @@ local filename = 'mimir-queries.json';
           |||
         ),
       )
-      .splitIntoLines([4, 3])
+      .addPanel(
+        $.timeseriesPanel('Slab 2 age per %s' % $._config.per_instance_label) +
+        $.queryPanel(
+          'max by (%s) (memcached_slab_items_age_seconds{%s, slab="2"})' % [$._config.per_instance_label, $.jobMatcher($._config.job_names.memcached_cardinality)],
+          '{{%s}}' % $._config.per_instance_label,
+        ) +
+        { fieldConfig+: { defaults+: { unit: 's', min: 0 } } } +
+        $.panelDescription(
+          'Slab 2 age per %s' % $._config.per_instance_label,
+          |||
+            The number of seconds that the oldest item has been in slab class 2 of each instance.
+          |||
+        ),
+      )
+      .splitIntoLines([4, 4])
     )
     .addRow(
       $.row('Query-frontend – query sharding')

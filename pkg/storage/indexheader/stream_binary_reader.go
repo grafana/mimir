@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -27,19 +28,13 @@ import (
 	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
 	"github.com/grafana/mimir/pkg/storage/indexheader/indexheaderpb"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
-	"github.com/grafana/mimir/pkg/util/filepool"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 )
 
-type StreamBinaryReaderMetrics struct {
-	filePool *filepool.FilePoolMetrics
-}
+type StreamBinaryReaderMetrics struct{}
 
-func NewStreamBinaryReaderMetrics(reg prometheus.Registerer) *StreamBinaryReaderMetrics {
-	reg = prometheus.WrapRegistererWithPrefix("indexheader_", reg)
-	return &StreamBinaryReaderMetrics{
-		filePool: filepool.NewFilePoolMetrics(reg),
-	}
+func NewStreamBinaryReaderMetrics(prometheus.Registerer) *StreamBinaryReaderMetrics {
+	return &StreamBinaryReaderMetrics{}
 }
 
 // StreamBinaryReader reads each index-header section from the configured source.
@@ -98,10 +93,10 @@ func NewStreamBinaryReader(
 	bkt objstore.InstrumentedBucketReader,
 	dir string,
 	cfg Config,
-	sparseSampleFactor int,
+	sampling streamindex.SamplingConfig,
 	l log.Logger,
-	metrics *StreamBinaryReaderMetrics,
-) (*StreamBinaryReader, error) {
+	_ *StreamBinaryReaderMetrics,
+) (_ *StreamBinaryReader, returnErr error) {
 	var err error
 	spanLog, ctx := spanlogger.New(ctx, l, tracer, "indexheader.NewStreamBinaryReader")
 	defer spanLog.Finish()
@@ -123,7 +118,7 @@ func NewStreamBinaryReader(
 	// depending on what the failure mode of loading the existing sparse header was.
 	sparseHeaderLoaded := false
 	sparseSymbols, sparsePostingsOffsets, err := DownloadAndLoadSparseHeader(
-		ctx, blockID, bkt, dir, sparseSampleFactor, l,
+		ctx, blockID, bkt, dir, sampling, l,
 	)
 	if err != nil {
 		level.Info(spanLog).Log(
@@ -174,65 +169,72 @@ func NewStreamBinaryReader(
 
 	// Initialize the local-disk-backed decbuf factory and read the TOC.
 	// The index-header's TOC is also required to build the sparse index-header if one does not already exist.
-	filePoolDecbufFactory := streamencoding.NewFilePoolDecbufFactory(
-		localIndexHeaderPath, cfg.MaxIdleFileHandles, metrics.filePool,
-	)
+	fileDecbufFactory := streamencoding.NewFileDecbufFactory(localIndexHeaderPath)
+	defer func() {
+		if returnErr != nil {
+			_ = fileDecbufFactory.Close()
+		}
+	}()
 	var indexHeaderTOC *TOCCompat
 	var indexHeaderVersion int
 	initialTOCErr := func() error {
 		_, ctx, finish := newSetupSpan(ctx, l, cfg, "indexheader.initialTOCFromIndexHeader")
 		defer finish()
-		indexHeaderTOC, indexHeaderVersion, err = TOCFromIndexHeader(ctx, castagnoliTable, filePoolDecbufFactory, l)
-		return err
+		var tocErr error
+		indexHeaderTOC, indexHeaderVersion, tocErr = TOCFromIndexHeader(ctx, castagnoliTable, fileDecbufFactory, l)
+		return tocErr
 	}()
 
-	// If we can't read the index header, or it's an unsupported version for the current config, we need to rebuild it
+	// If we can't read the index header, or it's an unsupported version for the current config, we need to rebuild it.
 	if initialTOCErr != nil || indexHeaderVersion != cfg.Version {
 		rebuildErr := func() error {
 			spanLog, ctx, finish := newSetupSpan(ctx, l, cfg, "indexheader.rebuildIndexHeader")
 			defer finish()
 
-			if err = removeIndexHeaders(localBlockDir, headers...); err != nil {
-				return fmt.Errorf("failed to remove other index-header versions: %w", err)
-			}
-			// TOC read checks CRC32; assume a failure here is either due to a file corruption.
+			// TOC read checks CRC32; assume a failure here is due to file corruption or version mismatch.
 			level.Debug(spanLog).Log(
 				"msg", "failed to read table of contents from index-header on disk; will recreate from bucket block index",
-				"path", localIndexHeaderPath, "indexHeaderVersion", indexHeaderVersion, "err", err,
+				"path", localIndexHeaderPath, "indexHeaderVersion", indexHeaderVersion, "err", initialTOCErr,
 			)
 			start := time.Now()
-			if err = WriteBinary(ctx, bkt, blockID, localBlockDir, cfg.Version); err != nil {
+			if err := WriteBinary(ctx, bkt, blockID, localBlockDir, cfg.Version); err != nil {
 				return fmt.Errorf("failed to write index header: %w", err)
 			}
 			level.Info(spanLog).Log(
 				"msg", "created index-header on local disk from bucket block index",
 				"path", localIndexHeaderPath, "elapsed", time.Since(start),
 			)
-
-			// filePoolDecbufFactory may be holding a stale version of the index header, so if we're rebuilding,
-			// we close it and open a new one.
-			if err = filePoolDecbufFactory.Close(); err != nil {
-				return fmt.Errorf("failed to close index-header file pool after rebuilding index-header: %w", err)
+			otherHeaders := slices.DeleteFunc(headers, func(h OnDiskIndexHeader) bool { return h.Path == localIndexHeaderPath })
+			if err := removeIndexHeaders(localBlockDir, otherHeaders...); err != nil {
+				return fmt.Errorf("failed to remove other index-header versions: %w", err)
 			}
-			filePoolDecbufFactory = streamencoding.NewFilePoolDecbufFactory(
-				localIndexHeaderPath, cfg.MaxIdleFileHandles, metrics.filePool,
-			)
 
-			indexHeaderTOC, indexHeaderVersion, err = TOCFromIndexHeader(ctx, castagnoliTable, filePoolDecbufFactory, l)
+			// fileDecbufFactory may be holding a stale version of the index header, so if we're rebuilding,
+			// we close it and open a new one.
+			if err := fileDecbufFactory.Close(); err != nil {
+				return fmt.Errorf("failed to close index-header file after rebuilding index-header: %w", err)
+			}
+			fileDecbufFactory = streamencoding.NewFileDecbufFactory(localIndexHeaderPath)
+
+			var tocErr error
+			indexHeaderTOC, indexHeaderVersion, tocErr = TOCFromIndexHeader(ctx, castagnoliTable, fileDecbufFactory, l)
+			if tocErr != nil {
+				// Failure after recreating index-header from bucket; assume this is unrecoverable.
+				return fmt.Errorf("failed to read table of contents from index-header on disk after recreate from bucket block index: %w", tocErr)
+			}
+			if indexHeaderVersion != cfg.Version {
+				return fmt.Errorf("unexpected index-header format version %d on disk (expected %d)", indexHeaderVersion, cfg.Version)
+			}
 			return nil
 		}()
 		if rebuildErr != nil {
 			return nil, rebuildErr
 		}
 	}
-	if err != nil {
-		// Failure after recreating index-header from bucket; assume this is unrecoverable.
-		return nil, fmt.Errorf("failed to read table of contents from index-header on disk after recreate from bucket block index: %w", err)
-	}
 
 	// Everything is now loaded from bucket or disk.
 	streamBinaryReader := &StreamBinaryReader{
-		sparseSampleFactor: sparseSampleFactor,
+		sparseSampleFactor: sampling.Factor,
 		indexHeaderVersion: indexHeaderVersion,
 	}
 
@@ -240,7 +242,7 @@ func NewStreamBinaryReader(
 	// and their respective table of contents and DecbufFactory implementation.
 	// With index-header version 2, the postings offsets table is read from the TSDB index in the bucket.
 	// Symbols are always read from disk, so we can assign the TOC and DecbufFactory here already.
-	streamBinaryReader.symbolsDecbufFactory = filePoolDecbufFactory
+	streamBinaryReader.symbolsDecbufFactory = fileDecbufFactory
 	streamBinaryReader.symbolsTOC = indexHeaderTOC
 
 	if cfg.Version == BinaryFormatV2 {
@@ -268,7 +270,7 @@ func NewStreamBinaryReader(
 		}
 	} else {
 		// We will read everything from full index-header on disk
-		streamBinaryReader.postingsOffsetsDecbufFactory = filePoolDecbufFactory
+		streamBinaryReader.postingsOffsetsDecbufFactory = fileDecbufFactory
 		streamBinaryReader.postingsOffsetsTOC = indexHeaderTOC
 	}
 
@@ -287,7 +289,7 @@ func NewStreamBinaryReader(
 				ctx,
 				sectionSource{streamBinaryReader.symbolsTOC, streamBinaryReader.symbolsDecbufFactory},
 				sectionSource{streamBinaryReader.postingsOffsetsTOC, streamBinaryReader.postingsOffsetsDecbufFactory},
-				sparseSampleFactor, cfg.VerifyOnLoad, l,
+				sampling.Factor, cfg.VerifyOnLoad, l,
 			)
 			if err != nil {
 				// Exhausted all options to load sparse index-header to memory. Not recoverable.
@@ -301,7 +303,7 @@ func NewStreamBinaryReader(
 			// Try to write to disk so we do not have to repeat this all again.
 			sparseHeaderProto := &indexheaderpb.Sparse{
 				Symbols:             streamindex.SparseSymbolsToProto(sparseSymbols),
-				PostingsOffsetTable: streamindex.SparsePostingsOffsetsTableToProto(sparsePostingsOffsets, sparseSampleFactor),
+				PostingsOffsetTable: streamindex.SparsePostingsOffsetsTableToProto(sparsePostingsOffsets, sampling.Factor),
 			}
 			localSparseHeaderPath := filepath.Join(localBlockDir, block.SparseIndexHeaderFilename)
 			if err = writeSparseHeaderProtoToDisk(localSparseHeaderPath, sparseHeaderProto, l); err != nil {
@@ -323,7 +325,7 @@ func NewStreamBinaryReader(
 		streamBinaryReader.postingsOffsetsTOC.IndexVersion,
 		streamBinaryReader.postingsOffsetsDecbufFactory,
 		int(streamBinaryReader.postingsOffsetsTOC.PostingsOffsetTable),
-		sparsePostingsOffsets, sparseSampleFactor,
+		sparsePostingsOffsets, sampling.Factor,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize postings offset table reader: %w", err)

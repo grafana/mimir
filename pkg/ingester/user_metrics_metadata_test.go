@@ -129,6 +129,29 @@ type noopTestingT struct{}
 
 func (t noopTestingT) Errorf(string, ...interface{}) {}
 
+func TestUserMetricsMetadataRequest_LimitPerMetricOnePicksTheSameRecord(t *testing.T) {
+	ring := &ringCountMock{instancesCount: 1, zonesCount: 1}
+	limits := validation.NewOverrides(validation.Limits{}, nil)
+	limiter := NewLimiter(limits, newIngesterRingLimiterStrategy(ring, 1, false, "", limits.IngestionTenantShardSize))
+	metrics := newIngesterMetrics(prometheus.NewPedanticRegistry(), true, func() *InstanceLimits { return nil }, nil, nil, nil)
+	mm := newMetadataMap(limiter, metrics, newIngesterErrSamplers(0), "test")
+
+	for _, md := range []mimirpb.MetricMetadata{
+		{Type: mimirpb.GAUGE, MetricFamilyName: "x", Help: "a"},
+		{Type: mimirpb.COUNTER, MetricFamilyName: "x", Help: "c"},
+		{Type: mimirpb.COUNTER, MetricFamilyName: "x", Help: "b"},
+		{Type: mimirpb.COUNTER, MetricFamilyName: "x", Help: "b", Unit: "seconds"},
+	} {
+		require.NoError(t, mm.add(md.MetricFamilyName, &md))
+	}
+
+	// The set is a map with a random iteration order, so repeat the request.
+	want := []*mimirpb.MetricMetadata{{Type: mimirpb.COUNTER, MetricFamilyName: "x", Help: "b", Unit: "seconds"}}
+	for range 100 {
+		require.Equal(t, want, mm.toClientMetadata(&client.MetricsMetadataRequest{Limit: 1, LimitPerMetric: 1, MetricNames: []string{"x"}}))
+	}
+}
+
 func TestUserMetricsMetadataRequest(t *testing.T) {
 	// Mock the ring
 	ring := &ringCountMock{instancesCount: 1, zonesCount: 1}
@@ -211,20 +234,8 @@ func TestUserMetricsMetadataRequest(t *testing.T) {
 			request: &client.MetricsMetadataRequest{Limit: -1, LimitPerMetric: 1, Metric: ""}, //nolint:staticcheck // We want to intentionally access a deprecated field
 			possibleExpectedMetadata: [][]*mimirpb.MetricMetadata{
 				{
-					{Type: mimirpb.COUNTER, MetricFamilyName: "test_metric_1", Help: "foo"},
-					{Type: mimirpb.COUNTER, MetricFamilyName: "test_metric_2", Help: "baz"},
-				},
-				{
-					{Type: mimirpb.COUNTER, MetricFamilyName: "test_metric_1", Help: "foo"},
-					{Type: mimirpb.COUNTER, MetricFamilyName: "test_metric_2", Help: "qux"},
-				},
-				{
 					{Type: mimirpb.COUNTER, MetricFamilyName: "test_metric_1", Help: "bar"},
 					{Type: mimirpb.COUNTER, MetricFamilyName: "test_metric_2", Help: "baz"},
-				},
-				{
-					{Type: mimirpb.COUNTER, MetricFamilyName: "test_metric_1", Help: "bar"},
-					{Type: mimirpb.COUNTER, MetricFamilyName: "test_metric_2", Help: "qux"},
 				},
 			},
 		},
@@ -273,25 +284,14 @@ func TestUserMetricsMetadataRequest(t *testing.T) {
 			},
 		},
 		// This is the request shape the search API's fetchMetricMetadata sends:
-		// LimitPerMetric=1 returns one (arbitrary) record per requested metric.
+		// LimitPerMetric=1 returns the record of each requested metric that
+		// mimirpb.CompareMetricMetadata orders first.
 		"metric_names with limit_per_metric=1 returns one record per metric": {
 			request: &client.MetricsMetadataRequest{Limit: int32(len([]string{"test_metric_1", "test_metric_2"})), LimitPerMetric: 1, MetricNames: []string{"test_metric_1", "test_metric_2"}},
 			possibleExpectedMetadata: [][]*mimirpb.MetricMetadata{
 				{
-					{Type: mimirpb.COUNTER, MetricFamilyName: "test_metric_1", Help: "foo"},
-					{Type: mimirpb.COUNTER, MetricFamilyName: "test_metric_2", Help: "baz"},
-				},
-				{
-					{Type: mimirpb.COUNTER, MetricFamilyName: "test_metric_1", Help: "foo"},
-					{Type: mimirpb.COUNTER, MetricFamilyName: "test_metric_2", Help: "qux"},
-				},
-				{
 					{Type: mimirpb.COUNTER, MetricFamilyName: "test_metric_1", Help: "bar"},
 					{Type: mimirpb.COUNTER, MetricFamilyName: "test_metric_2", Help: "baz"},
-				},
-				{
-					{Type: mimirpb.COUNTER, MetricFamilyName: "test_metric_1", Help: "bar"},
-					{Type: mimirpb.COUNTER, MetricFamilyName: "test_metric_2", Help: "qux"},
 				},
 			},
 		},

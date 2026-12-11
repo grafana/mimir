@@ -61,7 +61,7 @@ overrides:
 			"-ingester.partition-ring.max-derived-token-partitions": strconv.Itoa(derivedTokensNumPartitions),
 		},
 	)
-	ingesterFlags := map[string]string{"-ingester.partition-ring.create-partitions-with-derived-tokens": "true"}
+	ingesterFlags := map[string]string{"-ingester.partition-ring.use-derived-tokens": "true"}
 
 	minio := e2edb.NewMinio(9000, flags["-blocks-storage.s3.bucket-name"])
 	kafka := e2edb.NewKafka()

@@ -143,7 +143,7 @@ func printWalEntries(r *wlog.Reader, seriesMap map[chunks.HeadSeriesRef]string, 
 		case record.Series:
 			series, err := dec.Series(rec, nil)
 			if err != nil {
-				return &wlog.CorruptionErr{Err: errors.Wrap(err, "decode series"), Segment: r.Segment(), Offset: r.Offset()}
+				return &wlog.WLCorruptionErr{Err: errors.Wrap(err, "decode series"), Segment: r.Segment(), Offset: r.Offset()}
 			}
 
 			for _, s := range series {
@@ -161,7 +161,7 @@ func printWalEntries(r *wlog.Reader, seriesMap map[chunks.HeadSeriesRef]string, 
 		case record.Samples:
 			samples, err := dec.Samples(rec, nil)
 			if err != nil {
-				return &wlog.CorruptionErr{Err: errors.Wrap(err, "decode samples"), Segment: r.Segment(), Offset: r.Offset()}
+				return &wlog.WLCorruptionErr{Err: errors.Wrap(err, "decode samples"), Segment: r.Segment(), Offset: r.Offset()}
 			}
 
 			for _, s := range samples {
@@ -177,7 +177,7 @@ func printWalEntries(r *wlog.Reader, seriesMap map[chunks.HeadSeriesRef]string, 
 		case record.Tombstones:
 			tstones, err := dec.Tombstones(rec, nil)
 			if err != nil {
-				return &wlog.CorruptionErr{Err: errors.Wrap(err, "decode tombstones"), Segment: r.Segment(), Offset: r.Offset()}
+				return &wlog.WLCorruptionErr{Err: errors.Wrap(err, "decode tombstones"), Segment: r.Segment(), Offset: r.Offset()}
 			}
 
 			if printSamples {
@@ -189,7 +189,7 @@ func printWalEntries(r *wlog.Reader, seriesMap map[chunks.HeadSeriesRef]string, 
 		case record.Exemplars:
 			exemplars, err := dec.Exemplars(rec, nil)
 			if err != nil {
-				return &wlog.CorruptionErr{Err: errors.Wrap(err, "decode exemplars"), Segment: r.Segment(), Offset: r.Offset()}
+				return &wlog.WLCorruptionErr{Err: errors.Wrap(err, "decode exemplars"), Segment: r.Segment(), Offset: r.Offset()}
 			}
 
 			for _, s := range exemplars {
@@ -202,7 +202,7 @@ func printWalEntries(r *wlog.Reader, seriesMap map[chunks.HeadSeriesRef]string, 
 		case record.HistogramSamples:
 			hists, err := dec.HistogramSamples(rec, nil)
 			if err != nil {
-				return &wlog.CorruptionErr{Err: errors.Wrap(err, "decode histograms"), Segment: r.Segment(), Offset: r.Offset()}
+				return &wlog.WLCorruptionErr{Err: errors.Wrap(err, "decode histograms"), Segment: r.Segment(), Offset: r.Offset()}
 			}
 
 			for _, s := range hists {
@@ -218,7 +218,7 @@ func printWalEntries(r *wlog.Reader, seriesMap map[chunks.HeadSeriesRef]string, 
 		case record.FloatHistogramSamples:
 			hists, err := dec.FloatHistogramSamples(rec, nil)
 			if err != nil {
-				return &wlog.CorruptionErr{Err: errors.Wrap(err, "decode float histograms"), Segment: r.Segment(), Offset: r.Offset()}
+				return &wlog.WLCorruptionErr{Err: errors.Wrap(err, "decode float histograms"), Segment: r.Segment(), Offset: r.Offset()}
 			}
 
 			for _, s := range hists {
@@ -234,7 +234,7 @@ func printWalEntries(r *wlog.Reader, seriesMap map[chunks.HeadSeriesRef]string, 
 		case record.Metadata:
 			meta, err := dec.Metadata(rec, nil)
 			if err != nil {
-				return &wlog.CorruptionErr{Err: errors.Wrap(err, "decode metadata"), Segment: r.Segment(), Offset: r.Offset()}
+				return &wlog.WLCorruptionErr{Err: errors.Wrap(err, "decode metadata"), Segment: r.Segment(), Offset: r.Offset()}
 			}
 
 			for _, s := range meta {

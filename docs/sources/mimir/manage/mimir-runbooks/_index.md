@@ -1056,6 +1056,14 @@ How to **investigate**:
   ```
   sum(rate(thanos_objstore_bucket_operation_failures_total{namespace="<namespace>", component="compactor"}[$__rate_interval]))
   ```
+- Check for slow `iter` operations on the bucket. Compactors list the bucket root to discover tenants before they update any bucket index.
+  ```
+  histogram_quantile(1, sum(rate(thanos_objstore_bucket_operation_duration_seconds{namespace="<namespace>", component="compactor", operation="iter"}[$__rate_interval])))
+  ```
+  For more precision, check the compactor cleanup logs. The gap between a run start and its first per-tenant message is the discovery time:
+  ```
+  {namespace="<namespace>", container="compactor", pod="<pod>"} |= "started blocks cleanup and maintenance"
+  ```
 
 How to **fix** it:
 
@@ -1100,6 +1108,30 @@ How to **investigate**:
 
 - Check the latest runtime config update (it's likely to be broken)
 - Check Mimir logs to get more details about what's wrong with the config
+
+### MimirInconsistentCompEpochs
+
+This alert fires if Mimir instances in the same cluster use different comp epochs after a change of the comp epochs has propagated.
+
+The alert ignores a hash while the number of instances that export it changes, and for 1 minute after the hash first appears. When the number of instances for each hash stays the same for 10 minutes and more than one hash remains, the alert fires after 5 more minutes.
+
+The comp epochs are set with `compartments_epochs` in the runtime config. They control which read compartments series are written to and read from. If instances use different comp epochs, they can disagree about where a series is stored, and queries can return incomplete results.
+
+Each instance exports `cortex_compartments_epochs_hash`, the hash of the comp epochs it loaded. Instances export the hash also when no comp epochs are configured. The alert compares all instances in the cluster, also the instances that don't use the comp epochs. Thus, every instance that loads the runtime config must load the same comp epochs.
+
+How to **investigate**:
+
+- Check how many different comp epochs hashes are reported
+  ```
+  count by (sha256) (cortex_compartments_epochs_hash{namespace="<namespace>"})
+  ```
+- Check which instances report a different hash
+  ```
+  cortex_compartments_epochs_hash{namespace="<namespace>",sha256="<unexpected>"}
+  ```
+- If the affected instances failed to reload the runtime config, the [MimirBadRuntimeConfig](#mimirbadruntimeconfig) alert also fires. The instances keep the comp epochs they loaded before. Check their logs for errors that start with `compartments_epochs:`.
+- If the affected instances report `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`, they loaded no comp epochs. Check that the `-runtime-config.file` command line argument of these instances includes the file that sets `compartments_epochs`.
+- Check if the runtime config has been updated on the affected instances' filesystem.
 
 ### MimirBlockedQueryRuleExpired
 
@@ -1184,10 +1216,13 @@ sum by (job) (
 **Step 3: Check querier saturation (inflight requests)**
 
 ```promql
-# Inflight requests being processed by queriers right now.
-# If this equals the total querier concurrency, queriers are saturated.
-sum by (job) (
-    cortex_query_scheduler_querier_inflight_requests{namespace="<namespace>"}
+# 99th percentile of inflight requests on querier connections, per query component.
+# A request counts in each query component that it reads. A strong read consistency
+# request also counts in the strong-read-consistency component. Do not add the components.
+# If one component equals the total querier concurrency, that component holds every querier slot.
+# This check does not find a load that splits across components, because the metric has no series for the total.
+sum by (job, query_component) (
+    cortex_query_scheduler_querier_inflight_requests{namespace="<namespace>", quantile="0.99"}
 )
 ```
 
@@ -1246,6 +1281,14 @@ How to **investigate**:
     - Fixing this will require changes to the application code
   - `other`
     - Check both Mimir and cache logs to find more details
+
+### MimirCacheSetMultiErrors
+
+This alert fires if the Mimir cache client is experiencing a high error rate for items as part of a `setmulti` batch operation against a specific cache.
+
+How to **investigate**:
+
+- _See [`MimirCacheRequestErrors`](#MimirCacheRequestErrors)_
 
 ### MimirProvisioningTooManyWrites
 
@@ -2453,6 +2496,25 @@ This shouldn't happen in normal circumstances and is most likely indicative of a
 - Immediately scale out ingesters to the number of active partitions to consume the data.
 - Check that the ingester shutdowns are working as expected. When ingesters are downscaled, they should set their partition as INACTIVE before shutting down. Ingesters are most likely the cause of this issue.
 
+### MimirIngesterPartitionsNearDerivedTokensMax
+
+This alert fires when the highest ID of a partition using derived tokens in the ingester partition ring is close to the lowest `-ingester.partition-ring.max-derived-token-partitions` value set on the components that read the partition ring.
+
+How it works:
+
+- Ingesters with `-ingester.partition-ring.use-derived-tokens` enabled do not store their partition tokens in the ring. Other components calculate the tokens from the partition ID.
+- At startup, each component that reads the partition ring generates the tokens for partition IDs lower than `-ingester.partition-ring.max-derived-token-partitions`. This is done at startup for a partition ring reader as it is expensive to generate partition tokens on the fly, each time the ring increases in size.
+
+Why it is bad to reach the maximum:
+
+- Ingesters with a partition ID at or above the maximum fail to start. Partition ring readers fail when the ring has a partition with derived tokens and an ID at or above their maximum. They crash-loop until the partition is removed or the maximum is increased.
+
+How to **investigate**:
+
+- Check the `cortex_partition_ring_max_derived_token_partitions` metric to find the lowest maximum, and the components that use it.
+- If the maximum is lower on some components, apply the same value to all components that read the partition ring.
+- If ingesters scale up close to the maximum, increase `-ingester.partition-ring.max-derived-token-partitions` on all components that read the partition ring and ingesters, before ingesters scale up further.
+
 ### MimirUsageTrackerSnapshotUploadFailing
 
 This alert fires when the usage-tracker is failing to upload snapshots to object storage for more than 15 minutes.
@@ -3028,6 +3090,20 @@ How to **fix** it:
 When you configure `-ingester.error-sample-rate` to a value of `N` that is greater than `0`, only every `Nth` error is logged.
 {{< /admonition >}}
 
+### err-mimir-tenant-metadata-too-long
+
+This error can only be returned when both the experimental compartments (`-compartments.enabled=true`) and the usage-tracker (`-usage-tracker.enabled=true`) are enabled. It occurs when the distributor rejects a write request because the tenant metadata in the tenant ID is too long.
+
+How it **works**:
+
+- Tenant metadata is the list of `:key=value` pairs after the tenant ID, for example `tenant-1:source=example`. It can be at most 64 bytes long.
+- When compartments are enabled, the distributor adds the read compartment ID of each series to the tenant metadata, as `:rc=<id>`, to track the active series of each read compartment in the usage-tracker.
+- To leave room for the read compartment ID, the distributor rejects write requests whose tenant metadata is longer than 64 bytes minus the length of the longest `:rc=<id>` pair, which depends on `-compartments.read.num-compartments`. The 4xx status code is used to ensure the client will not retry a request which will consistently fail.
+
+How to **fix** it:
+
+- Configure the client writing to Mimir to send shorter tenant metadata. Clients pass the tenant metadata in the `X-Scope-OrgID` header, using the format `tenantID:key1=value1:key2=value2`. Shorten or remove some of the `key=value` pairs in the sent headers.
+
 ### err-mimir-max-series-per-user
 
 This error occurs when the number of in-memory series for a given tenant exceeds the configured limit.
@@ -3221,6 +3297,20 @@ How to **fix** it:
 - Consider reducing the size of the query. It's possible there's a simpler way to select the desired data or a better way to export data from Mimir.
 - Consider increasing the per-tenant limit by using the `-query-frontend.max-query-expression-size-bytes` option (or `max_query_expression_size_bytes` in the runtime configuration).
 
+### err-mimir-max-search-limit
+
+This error occurs when the `limit` parameter of a request to the experimental search API is larger than the configured maximum.
+The `limit` parameter sets the maximum number of results in one page.
+For a request with more than one tenant, the smallest non-zero maximum of the tenants applies.
+
+This limit protects the system's stability from large pages.
+To configure the limit on a per-tenant basis, use the `-querier.max-search-limit` option (or `max_search_limit` in the runtime configuration).
+
+How to **fix** it:
+
+- Send a smaller `limit`, and use the `next_cursor` value of each page to get the next page.
+- Consider increasing the per-tenant limit by using the `-querier.max-search-limit` option (or `max_search_limit` in the runtime configuration).
+
 ### err-mimir-tenant-max-request-rate
 
 This error occurs when the rate of write requests per second is exceeded for this tenant.
@@ -3409,9 +3499,9 @@ How it **works**:
 
 - The distributor shards a write request into N partitions, where N is the tenant partitions shard size.
 - For each partition, the write request data is encoded into one or more Kafka records.
-- The maximum size of a Kafka record is hardcoded, so the per-partition write request data is automatically split into multiple Kafka records in order to ingest large write requests.
+- The producer automatically splits per-partition write request data into Kafka records, targeting `-ingest-storage.kafka.producer-max-record-size-bytes`. The batch and complete Produce request sizes are bounded by `-ingest-storage.kafka.producer-max-batch-size-bytes` and `-ingest-storage.kafka.producer-max-request-size-bytes`. Refer to [Producer size limits](../../configure/configure-kafka-backend/#producer-size-limits) for configuration guidance.
 - A single timeseries or metadata is the smallest splittable unit, which means that a single timeseries or metadata entry can't be split into multiple Kafka records.
-- If the write request contains a single timeseries or metadata entry whose size is bigger than the Kafka record size limit, then the ingestion of the write request will fail and the distributor will return a 4xx HTTP status code. The 4xx status code is used to ensure the client will not retry a request which will consistently fail.
+- A single timeseries or metadata entry can exceed the record size target if it still fits in a batch accepted by the producer and the broker. If the entry is too large to fit, the distributor rejects the write request with a 4xx HTTP status code so the client does not retry a request that will consistently fail.
 
 How to **fix** it:
 
@@ -3975,10 +4065,26 @@ will remain in the `Terminated` state. This is harmless and will remain there un
 
 This means a sample with the same timestamp as the latest one was received with a different value. The number of occurrences is recorded in the `cortex_discarded_samples_total` metric with the label `reason="new-value-for-timestamp"`.
 
+Samples that exactly duplicate an already-stored sample are dropped without an error or log line. Refer to [Samples discarded with reason same-value-for-timestamp](#samples-discarded-with-reason-same-value-for-timestamp).
+
 Possible reasons for this are:
 
 - Incorrect relabelling rules can cause a label to be dropped from a series so that multiple series have the same labels. If these series were collected from the same target they will have the same timestamp.
 - The exporter being scraped sets the same timestamp on every scrape. Note that exporters should generally not set timestamps.
+- Multiple processes exporting metrics with the same identity (for example, prefork workers missing a `service.instance.id` resource attribute in OTLP setups), so their samples collide on the same series.
+
+## Samples discarded with reason same-value-for-timestamp
+
+This means a sample was received that exactly duplicates an already-stored sample of the same series: same timestamp and same value. These samples are dropped silently: the client receives a successful response and no log line is emitted. The number of occurrences is recorded in the `cortex_discarded_samples_total` metric with the label `reason="same-value-for-timestamp"`, and the drops are attributed per series in cost attribution when it's enabled.
+
+Possible reasons for this are:
+
+- Clients or shippers retrying, or double-sending, remote-write requests.
+- Multiple processes exporting identical metrics with the same identity, for example, prefork workers missing a `service.instance.id` resource attribute in OTLP setups.
+- With ingest storage enabled, ingesters can re-process recent Kafka records after a restart or a partition rebalance, and the replayed samples are discarded with this reason. Bursts following ingester rollouts are expected and don't indicate a client problem.
+- With OTLP start times or created timestamps, Mimir writes a synthetic zero sample at a series' start timestamp. If the series already has a sample there, the zero is dropped and can be counted with this reason even though the client never sent it, so a small reconciliation gap against received samples is expected for such tenants.
+
+These discards are harmless because the sample's value is already stored. A sustained high rate indicates duplicated client traffic that is wasting write-path resources.
 
 ## Investigating query evaluation issues
 
@@ -4036,6 +4142,14 @@ Use `evaluation stats` when asking:
 
 Range and instant queries log every stat attribute in the list below. Remote read, series, cardinality, active series, and label requests log only the stats that their code paths can set. For example, label names and label values requests do not log `fetched_series_count`, `sharded_queries`, or `samples_processed`, but do log `results_cache_hit_bytes` and `results_cache_miss_bytes`. Other endpoints log every stat attribute.
 
+Enable `-query-frontend.query-stats-memory-tracking-enabled` together with query stats to record process memory at the start of the frontend handler, before it parses the request, and again when it reports query stats. The second sample follows response writing, including a failed write, or a downstream error. It precedes deferred response cleanup. Outer HTTP middleware runs before the first sample.
+
+The log also records the number of in-flight frontend HTTP requests at entry and when reporting query stats. Both counts include the current request and requests from all tenants. They exclude downstream sub-requests. The counts and memory samples are taken separately, so concurrent requests can start or finish between them.
+
+These snapshots include all concurrent work in the process. Their difference is not memory allocated by the query, and neither sample measures its peak memory. Go heap bytes include objects that have not yet been collected. Go runtime bytes measure memory mapped by the runtime, including released heap address space, and exclude mappings made outside the runtime. They are not RSS or container memory usage. No garbage collection is forced.
+
+The same samples are exposed in native histograms `cortex_query_frontend_process_go_heap_bytes` and `cortex_query_frontend_process_go_runtime_bytes`, with `phase="before"` or `phase="after"`. These distributions are weighted by requests, not by time. A request that exits before query stats are reported, such as a malformed request, contributes only a before sample. Memory tracking is disabled by default and does not limit or reject queries.
+
 When looking at `msg="query stats"` consider the following attributes;
 
 - status, err — indicates success or failure with an error message indicating the failure reason
@@ -4054,6 +4168,16 @@ When looking at `msg="query stats"` consider the following attributes;
 - response_size_bytes — size of the HTTP response body
 - response_series_count — total number of series in the response
 - response_samples_count — total number of samples in the response
+- remoteResponseSeriesCount — series metadata entries sent by queriers to the query-frontend, summed from received remote evaluation completion stats. Each scalar or string result counts as one series.
+- remoteResponseSamplesCount — float and native histogram samples sent by queriers, summed from received remote evaluation completion stats. Each histogram or string result counts as one sample, and each scalar value counts as one sample.
+- remoteResponseSeriesBytes — uncompressed protobuf payload bytes in querier series metadata messages, summed from received remote evaluation completion stats.
+- remoteResponseSamplesBytes — uncompressed protobuf payload bytes in querier instant-vector, range-vector, scalar, and string messages, summed from received remote evaluation completion stats.
+- process_go_heap_bytes_before — process Go heap bytes at handler entry, when memory tracking is enabled
+- process_go_heap_bytes_after — process Go heap bytes when reporting query stats, when memory tracking is enabled
+- process_go_runtime_bytes_before — bytes mapped by the Go runtime at handler entry, when memory tracking is enabled
+- process_go_runtime_bytes_after — bytes mapped by the Go runtime when reporting query stats, when memory tracking is enabled
+- inflight_requests_before — in-flight frontend HTTP requests at handler entry, including this request, when memory tracking is enabled
+- inflight_requests_after — in-flight frontend HTTP requests when reporting query stats, including this request, when memory tracking is enabled
 - queue_time_seconds — time spent waiting in the query scheduler queue
 - query_wall_time_seconds — time spent actually executing the query
 - encode_time_seconds — time spent serialising the result to JSON
@@ -4088,6 +4212,22 @@ When looking at `msg="evaluation stats"` consider the following attributes;
 - start, end, step - the query time range and step interval
 - timeRangeType - instant vs range query
 - estimatedPeakMemoryConsumption - estimated peak heap bytes used during evaluation of this query
+- remoteResponseSeriesCount - series metadata entries sent by the querier for one remote evaluation sub-request to the query-frontend. Each scalar or string result counts as one series.
+- remoteResponseSamplesCount - float and native histogram samples sent by the querier for that sub-request. Each native histogram counts as one sample, regardless of its bucket count. Scalar values count as samples, and a string result counts as one sample.
+- remoteResponseSeriesBytes - uncompressed protobuf payload bytes in series metadata messages sent by the querier for that sub-request.
+- remoteResponseSamplesBytes - uncompressed protobuf payload bytes in instant-vector, range-vector, scalar, and string messages sent by the querier for that sub-request.
+
+These four remote response fields describe data flowing from queriers to the query-frontend. Querier `evaluation stats` lines report each remote evaluation sub-request, and frontend `query stats` lines aggregate the completion stats received for the user query. The separate `response_series_count` and `response_samples_count` fields describe the final response to the user.
+The byte counts include payload fields such as node indexes and step timestamps, but exclude the enclosing response wrappers, completion and error messages, compression, and transport overhead.
+Scalar and string results contribute to `remoteResponseSamplesBytes` only because they have no series metadata message.
+An error-free stream write increments the stats. This does not confirm that the query-frontend received the message.
+
+Use the remote response fields on the frontend `query stats` line for the aggregated view, or sum them from querier `msg="evaluation stats"` lines with the same `root_query_id` for the per-sub-request view. Filter by component and message when aggregating logs to avoid counting both views.
+The counts include repeated series across evaluated nodes and samples repeated across overlapping range-vector steps.
+Failed evaluations report the stats accumulated before the failure. Messages whose writes return an error are excluded, even if they reached the query-frontend.
+Evaluations that terminate without logging, such as when a querier is killed, are missing from the sum.
+The frontend totals exclude sub-requests whose completion stats it did not receive, including failed evaluations. Older queriers that do not send these fields also contribute no remote response stats.
+These stats measure response volume, not distinct series or peak query-frontend memory usage.
 
 **Ingester or Store-Gateway Issues**
 

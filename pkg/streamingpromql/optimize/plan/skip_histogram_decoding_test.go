@@ -87,6 +87,80 @@ func TestSkipHistogramDecodingOptimizationPass(t *testing.T) {
 						- VectorSelector: {__name__="some_metric"}
 			`,
 		},
+		"single vector selector with timestamp": {
+			expr: `timestamp(some_metric)`,
+			expectedPlan: `
+				- DeduplicateAndMerge
+					- FunctionCall: timestamp(...)
+						- VectorSelector: {__name__="some_metric"}, skip histogram buckets, return sample timestamps
+			`,
+		},
+		"single vector selector with absent": {
+			expr: `absent(some_metric)`,
+			expectedPlan: `
+				- FunctionCall: absent(...)
+					- VectorSelector: {__name__="some_metric"}, skip histogram buckets
+			`,
+		},
+		"single matrix selector with timestamp": {
+			expr: `timestamp(rate(some_metric[1m]))`,
+			expectedPlan: `
+				- DeduplicateAndMerge
+					- FunctionCall: timestamp(...)
+						- DeduplicateAndMerge
+							- FunctionCall: rate(...)
+								- MatrixSelector: {__name__="some_metric"}[1m0s], skip histogram buckets
+			`,
+		},
+		"vector selector not eligible for skipping decoding due to nesting inside timestamp": {
+			expr: `timestamp(histogram_stddev(some_metric))`,
+			expectedPlan: `
+				- DeduplicateAndMerge
+					- FunctionCall: timestamp(...)
+						- DeduplicateAndMerge
+							- FunctionCall: histogram_stddev(...)
+								- VectorSelector: {__name__="some_metric"}
+			`,
+		},
+		"vector selectors not eligible for skipping decoding due to inequality comparison inside timestamp": {
+			expr: `timestamp(some_metric != some_other_metric)`,
+			expectedPlan: `
+				- DeduplicateAndMerge
+					- FunctionCall: timestamp(...)
+						- BinaryExpression: LHS != RHS
+							- LHS: VectorSelector: {__name__="some_metric"}
+							- RHS: VectorSelector: {__name__="some_other_metric"}
+			`,
+		},
+		"vector selectors not eligible for skipping decoding due to equality comparison inside absent": {
+			expr: `absent(some_metric == some_other_metric)`,
+			expectedPlan: `
+				- FunctionCall: absent(...)
+					- BinaryExpression: LHS == RHS
+						- LHS: VectorSelector: {__name__="some_metric"}
+						- RHS: VectorSelector: {__name__="some_other_metric"}
+			`,
+		},
+		"matrix selector not eligible for skipping decoding due to changes inside timestamp": {
+			expr: `timestamp(changes(some_metric[5m]))`,
+			expectedPlan: `
+				- DeduplicateAndMerge
+					- FunctionCall: timestamp(...)
+						- DeduplicateAndMerge
+							- FunctionCall: changes(...)
+								- MatrixSelector: {__name__="some_metric"}[5m0s]
+			`,
+		},
+		"vector selector not eligible for skipping decoding due to count_values inside timestamp": {
+			expr: `timestamp(count_values("value", some_metric))`,
+			expectedPlan: `
+				- DeduplicateAndMerge
+					- FunctionCall: timestamp(...)
+						- AggregateExpression: count_values
+							- expression: VectorSelector: {__name__="some_metric"}
+							- parameter: StringLiteral: "value"
+			`,
+		},
 		"vector selector eligible for skipping decoding in binary expression": {
 			expr: `2 * histogram_sum(some_metric)`,
 			expectedPlan: `
