@@ -203,6 +203,14 @@ func CreatePhaseMarker(ctx context.Context, bkt objstore.Bucket, backfillID uuid
 	return nil
 }
 
+func ParseID(b []byte) (uuid.UUID, error) {
+	id, err := uuid.FromBytes(b)
+	if err != nil {
+		return uuid.UUID{}, err
+	}
+	return parseBackfillID(id.String())
+}
+
 func parseBackfillID(s string) (uuid.UUID, error) {
 	id, err := uuid.Parse(s)
 	if err != nil {

@@ -3,6 +3,7 @@
 package backfill
 
 import (
+	"fmt"
 	"maps"
 	"path"
 	"slices"
@@ -107,4 +108,18 @@ func TestDataBucket(t *testing.T) {
 	require.NoError(t, dataBkt.Upload(t.Context(), BlockValidatedMarkerPath(blockID), strings.NewReader("{}")))
 
 	assert.Equal(t, []string{BucketPrefix + "/tenant/data/" + backfillID.String() + "/markers/" + blockID.String() + "-validated"}, slices.Collect(maps.Keys(bkt.Objects())))
+}
+
+func TestParseID(t *testing.T) {
+	id := uuid.Must(uuid.NewV7())
+	got, err := ParseID(id[:])
+	require.NoError(t, err)
+	assert.Equal(t, id, got)
+
+	_, err = ParseID([]byte{1})
+	require.EqualError(t, err, "invalid UUID (got 1 bytes)")
+
+	v4 := uuid.New()
+	_, err = ParseID(v4[:])
+	require.EqualError(t, err, fmt.Sprintf("%q is not a canonical UUIDv7", v4))
 }
