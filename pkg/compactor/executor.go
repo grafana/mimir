@@ -583,7 +583,7 @@ func (e *schedulerExecutor) leaseAndExecuteJob(ctx context.Context, c *Multitena
 
 		// For planning jobs, no final status update is sent on success. Completion is communicated via PlannedJobs.
 		if err := e.sendPlannedJobs(ctx, resp.Key, resp.Spec, plan); err != nil {
-			level.Warn(e.logger).Log("msg", "failed to send or finish planned jobs", "job_id", jobID, "tenant", jobTenant, "job_type", jobType, "num_jobs", len(plan.jobs), "err", err)
+			level.Warn(e.logger).Log("msg", "failed to send planned jobs", "job_id", jobID, "tenant", jobTenant, "job_type", jobType, "num_jobs", len(plan.jobs), "err", err)
 			return true, err
 		}
 		c.jobDuration.WithLabelValues(durationLabel, "").Observe(time.Since(planStartTime).Seconds())
@@ -830,10 +830,9 @@ func sumBlockBytes(metas []*block.Meta) uint64 {
 type plannedWork struct {
 	jobs     []*compactorschedulerpb.PlannedCompactionJob
 	backfill *compactorschedulerpb.PlannedBackfillJobs
-	accepted func(context.Context) error
 }
 
-// sendPlannedJobs sends the planned jobs back to the scheduler with retries, then runs the accepted callback of the plan.
+// sendPlannedJobs sends the planned jobs back to the scheduler with retries.
 func (e *schedulerExecutor) sendPlannedJobs(ctx context.Context, key *compactorschedulerpb.JobKey, spec *compactorschedulerpb.JobSpec, plan plannedWork) error {
 	req := &compactorschedulerpb.PlannedJobsRequest{
 		Key:      key,
@@ -842,17 +841,10 @@ func (e *schedulerExecutor) sendPlannedJobs(ctx context.Context, key *compactors
 		Backfill: plan.backfill,
 	}
 
-	err := e.retryable.WithContext(ctx).Run(func() error {
+	return e.retryable.WithContext(ctx).Run(func() error {
 		_, err := e.schedulerClient.PlannedJobs(ctx, req)
 		return err
 	})
-	if err != nil || plan.accepted == nil {
-		return err
-	}
-	if err := plan.accepted(ctx); err != nil {
-		return fmt.Errorf("failed to finish accepted plan: %w", err)
-	}
-	return nil
 }
 
 func getJobMetas(metas map[ulid.ULID]*block.Meta, blockIDs []ulid.ULID) ([]*block.Meta, error) {
