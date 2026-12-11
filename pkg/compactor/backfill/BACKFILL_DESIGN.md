@@ -3,6 +3,7 @@
 ## Implementation status
 
 - In the code: the layout, the markers, and the API (Start, Finish, Cancel, Status, `GET /backfill`, block upload).
+- In the code: the worker wiring for all backfill job types. The phase plan, validate, compact and copy bodies are stubs that write nothing.
 - Planned: the planner, the validate, compact and copy jobs, and GC.
 
 ## Layout
@@ -55,6 +56,7 @@ One listing of `phases/` gives the phase of all the tenant's backfills.
   - `validate → compact` (all blocks `-validated`) and `copy → succeeded` (all blocks `-copied`) depend only on markers. The planner makes them in the same run.
   - `compact → copy` needs two things: compaction planning returns no jobs, and no compaction jobs are outstanding.
   - The scheduler reports outstanding jobs when the plan job is leased. So the planner writes `copy` only after the scheduler accepts its plan. This relies on the scheduler running as a single replica.
+  - If the worker does not see that the scheduler accepted the plan, for example because the response was lost, it does not write `copy`. The next planner run writes it.
   - Copy jobs are planned only once `copy` exists.
 - **Copy.**
   - Compact and copy only blocks whose sources all have `-validated`.

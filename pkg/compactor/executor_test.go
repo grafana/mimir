@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/google/uuid"
 	"github.com/grafana/dskit/cache"
 	"github.com/grafana/dskit/flagext"
 	"github.com/grafana/dskit/kv/consul"
@@ -77,16 +78,17 @@ func makeSchedulerTestConfig(t *testing.T) Config {
 
 // mockCompactorSchedulerClient implements CompactorSchedulerClient
 type mockCompactorSchedulerClient struct {
-	mu                 sync.Mutex
-	leaseJobCallCount  int
-	updateJobCallCount int
-	firstUpdate        compactorschedulerpb.UpdateType
-	lastUpdate         compactorschedulerpb.UpdateType
-	recvPlannedReq     bool
-	LeaseJobFunc       func(ctx context.Context, in *compactorschedulerpb.LeaseJobRequest) (*compactorschedulerpb.LeaseJobResponse, error)
-	UpdateJobFunc      func(ctx context.Context, in *compactorschedulerpb.UpdateCompactionJobRequest) (*compactorschedulerpb.UpdateJobResponse, error)
-	PlannedJobsFunc    func(ctx context.Context, in *compactorschedulerpb.PlannedJobsRequest) (*compactorschedulerpb.PlannedJobsResponse, error)
-	UpdatePlanJobFunc  func(ctx context.Context, in *compactorschedulerpb.UpdatePlanJobRequest) (*compactorschedulerpb.UpdateJobResponse, error)
+	mu                    sync.Mutex
+	leaseJobCallCount     int
+	updateJobCallCount    int
+	firstUpdate           compactorschedulerpb.UpdateType
+	lastUpdate            compactorschedulerpb.UpdateType
+	plannedReq            *compactorschedulerpb.PlannedJobsRequest
+	LeaseJobFunc          func(ctx context.Context, in *compactorschedulerpb.LeaseJobRequest) (*compactorschedulerpb.LeaseJobResponse, error)
+	UpdateJobFunc         func(ctx context.Context, in *compactorschedulerpb.UpdateCompactionJobRequest) (*compactorschedulerpb.UpdateJobResponse, error)
+	PlannedJobsFunc       func(ctx context.Context, in *compactorschedulerpb.PlannedJobsRequest) (*compactorschedulerpb.PlannedJobsResponse, error)
+	UpdatePlanJobFunc     func(ctx context.Context, in *compactorschedulerpb.UpdatePlanJobRequest) (*compactorschedulerpb.UpdateJobResponse, error)
+	UpdateBackfillJobFunc func(ctx context.Context, in *compactorschedulerpb.UpdateBackfillJobRequest) (*compactorschedulerpb.UpdateJobResponse, error)
 }
 
 func (m *mockCompactorSchedulerClient) LeaseJob(ctx context.Context, in *compactorschedulerpb.LeaseJobRequest, opts ...grpc.CallOption) (*compactorschedulerpb.LeaseJobResponse, error) {
@@ -107,13 +109,20 @@ func (m *mockCompactorSchedulerClient) UpdateCompactionJob(ctx context.Context, 
 	return m.UpdateJobFunc(ctx, in)
 }
 
-func (m *mockCompactorSchedulerClient) UpdateBackfillJob(context.Context, *compactorschedulerpb.UpdateBackfillJobRequest, ...grpc.CallOption) (*compactorschedulerpb.UpdateJobResponse, error) {
-	return nil, errors.New("backfill jobs are not supported by the executor")
+func (m *mockCompactorSchedulerClient) UpdateBackfillJob(ctx context.Context, in *compactorschedulerpb.UpdateBackfillJobRequest, opts ...grpc.CallOption) (*compactorschedulerpb.UpdateJobResponse, error) {
+	m.mu.Lock()
+	if m.updateJobCallCount == 0 {
+		m.firstUpdate = in.Update
+	}
+	m.lastUpdate = in.Update
+	m.updateJobCallCount++
+	m.mu.Unlock()
+	return m.UpdateBackfillJobFunc(ctx, in)
 }
 
 func (m *mockCompactorSchedulerClient) PlannedJobs(ctx context.Context, in *compactorschedulerpb.PlannedJobsRequest, opts ...grpc.CallOption) (*compactorschedulerpb.PlannedJobsResponse, error) {
 	m.mu.Lock()
-	m.recvPlannedReq = true
+	m.plannedReq = in
 	m.mu.Unlock()
 	return m.PlannedJobsFunc(ctx, in)
 }
@@ -144,7 +153,13 @@ func (m *mockCompactorSchedulerClient) GetLastUpdate() compactorschedulerpb.Upda
 func (m *mockCompactorSchedulerClient) ReceivedPlannedRequest() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.recvPlannedReq
+	return m.plannedReq != nil
+}
+
+func (m *mockCompactorSchedulerClient) GetPlannedRequest() *compactorschedulerpb.PlannedJobsRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.plannedReq
 }
 
 func (m *mockCompactorSchedulerClient) GetUpdateJobCallCount() int {
@@ -236,6 +251,18 @@ func TestParseLaneRequests(t *testing.T) {
 				{compaction},
 			},
 		},
+		"backfill phase planning": {
+			input:   flagext.StringSliceCSV{"backfill_phase_plan+plan"},
+			workers: [][]compactorschedulerpb.Lane{{compactorschedulerpb.LANE_BACKFILL_PHASE_PLAN, planning}},
+		},
+		"backfill work": {
+			input:   flagext.StringSliceCSV{"compact+backfill_work"},
+			workers: [][]compactorschedulerpb.Lane{{compaction, compactorschedulerpb.LANE_BACKFILL_WORK}},
+		},
+		"duplicate backfill work within single worker rejected": {
+			input:   flagext.StringSliceCSV{"backfill_work+backfill_work"},
+			wantErr: true,
+		},
 		"duplicate compaction within single worker rejected": {
 			input:   flagext.StringSliceCSV{"compact+compact"},
 			wantErr: true,
@@ -267,13 +294,25 @@ func TestParseLaneRequests(t *testing.T) {
 }
 
 func TestSchedulerExecutor_JobStatusUpdates(t *testing.T) {
+	backfillID := uuid.Must(uuid.NewV7())
+	leaseBackfillJob := func(spec *compactorschedulerpb.JobSpec) func(context.Context, *compactorschedulerpb.LeaseJobRequest) (*compactorschedulerpb.LeaseJobResponse, error) {
+		return func(context.Context, *compactorschedulerpb.LeaseJobRequest) (*compactorschedulerpb.LeaseJobResponse, error) {
+			return &compactorschedulerpb.LeaseJobResponse{Key: &compactorschedulerpb.JobKey{Id: "backfill-job"}, Spec: spec}, nil
+		}
+	}
+	updateBackfillJob := func(context.Context, *compactorschedulerpb.UpdateBackfillJobRequest) (*compactorschedulerpb.UpdateJobResponse, error) {
+		return &compactorschedulerpb.UpdateJobResponse{}, nil
+	}
+
 	testCases := map[string]struct {
-		setupMock            func(*mockCompactorSchedulerClient)
-		makeBucket           func() objstore.Bucket // nil = objstore.NewInMemBucket()
-		expectError          bool
-		expectUpdateCount    int
-		expectLastUpdate     compactorschedulerpb.UpdateType
-		expectPlannedRequest bool
+		setupMock             func(*mockCompactorSchedulerClient)
+		makeBucket            func() objstore.Bucket // nil = objstore.NewInMemBucket()
+		expectError           bool
+		expectErrIs           error
+		expectUpdateCount     int
+		expectLastUpdate      compactorschedulerpb.UpdateType
+		expectPlannedRequest  bool
+		expectPlannedBackfill *compactorschedulerpb.PlannedBackfillJobs
 	}{
 		"compaction_job_abandons_when_block_not_found": {
 			setupMock: func(mock *mockCompactorSchedulerClient) {
@@ -331,6 +370,77 @@ func TestSchedulerExecutor_JobStatusUpdates(t *testing.T) {
 			expectUpdateCount: 1,
 			expectLastUpdate:  compactorschedulerpb.UPDATE_TYPE_REASSIGN,
 		},
+		"backfill_phase_planning_job_sends_unchanged_plan": {
+			setupMock: func(mock *mockCompactorSchedulerClient) {
+				mock.LeaseJobFunc = leaseBackfillJob(&compactorschedulerpb.JobSpec{
+					Tenant:                "test-tenant",
+					JobType:               compactorschedulerpb.JOB_TYPE_BACKFILL_PHASE_PLANNING,
+					BackfillPhasePlanning: &compactorschedulerpb.BackfillPhasePlanningJob{},
+				})
+				mock.PlannedJobsFunc = func(context.Context, *compactorschedulerpb.PlannedJobsRequest) (*compactorschedulerpb.PlannedJobsResponse, error) {
+					return &compactorschedulerpb.PlannedJobsResponse{}, nil
+				}
+			},
+			expectPlannedRequest:  true,
+			expectPlannedBackfill: &compactorschedulerpb.PlannedBackfillJobs{Unchanged: true},
+		},
+		"backfill_validate_job_abandons": {
+			setupMock: func(mock *mockCompactorSchedulerClient) {
+				mock.LeaseJobFunc = leaseBackfillJob(&compactorschedulerpb.JobSpec{
+					Tenant:        "test-tenant",
+					JobType:       compactorschedulerpb.JOB_TYPE_BACKFILL_VALIDATE,
+					BackfillBlock: &compactorschedulerpb.BackfillBlockJob{BackfillId: backfillID[:], BlockId: testBlockID1.Bytes()},
+				})
+				mock.UpdateBackfillJobFunc = updateBackfillJob
+			},
+			expectError:       true,
+			expectErrIs:       errBackfillJobNotImplemented,
+			expectUpdateCount: 1,
+			expectLastUpdate:  compactorschedulerpb.UPDATE_TYPE_ABANDON,
+		},
+		"backfill_validate_job_without_block_abandons": {
+			setupMock: func(mock *mockCompactorSchedulerClient) {
+				mock.LeaseJobFunc = leaseBackfillJob(&compactorschedulerpb.JobSpec{
+					Tenant:  "test-tenant",
+					JobType: compactorschedulerpb.JOB_TYPE_BACKFILL_VALIDATE,
+				})
+				mock.UpdateBackfillJobFunc = updateBackfillJob
+			},
+			expectError:       true,
+			expectErrIs:       errBackfillBlockJobMissing,
+			expectUpdateCount: 1,
+			expectLastUpdate:  compactorschedulerpb.UPDATE_TYPE_ABANDON,
+		},
+		"backfill_copy_job_abandons": {
+			setupMock: func(mock *mockCompactorSchedulerClient) {
+				mock.LeaseJobFunc = leaseBackfillJob(&compactorschedulerpb.JobSpec{
+					Tenant:        "test-tenant",
+					JobType:       compactorschedulerpb.JOB_TYPE_BACKFILL_COPY,
+					BackfillBlock: &compactorschedulerpb.BackfillBlockJob{BackfillId: backfillID[:], BlockId: testBlockID1.Bytes()},
+				})
+				mock.UpdateBackfillJobFunc = updateBackfillJob
+			},
+			expectError:       true,
+			expectErrIs:       errBackfillJobNotImplemented,
+			expectUpdateCount: 1,
+			expectLastUpdate:  compactorschedulerpb.UPDATE_TYPE_ABANDON,
+		},
+		"backfill_compaction_job_abandons": {
+			setupMock: func(mock *mockCompactorSchedulerClient) {
+				mock.LeaseJobFunc = leaseBackfillJob(&compactorschedulerpb.JobSpec{
+					Tenant:  "test-tenant",
+					JobType: compactorschedulerpb.JOB_TYPE_BACKFILL_COMPACTION,
+					Job:     &compactorschedulerpb.CompactionJob{BlockIds: [][]byte{testBlockID1.Bytes()}, BackfillId: backfillID[:]},
+				})
+				mock.UpdateJobFunc = func(context.Context, *compactorschedulerpb.UpdateCompactionJobRequest) (*compactorschedulerpb.UpdateJobResponse, error) {
+					return &compactorschedulerpb.UpdateJobResponse{}, nil
+				}
+			},
+			expectError:       true,
+			expectErrIs:       errBackfillJobNotImplemented,
+			expectUpdateCount: 1,
+			expectLastUpdate:  compactorschedulerpb.UPDATE_TYPE_ABANDON,
+		},
 	}
 
 	for testName, tc := range testCases {
@@ -356,10 +466,14 @@ func TestSchedulerExecutor_JobStatusUpdates(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+			if tc.expectErrIs != nil {
+				require.ErrorIs(t, err, tc.expectErrIs)
+			}
 			require.True(t, gotWork, "should have gotten work")
 
 			assert.Equal(t, tc.expectUpdateCount, mockSchedulerClient.GetUpdateJobCallCount())
 			assert.Equal(t, tc.expectPlannedRequest, mockSchedulerClient.ReceivedPlannedRequest())
+			assert.Equal(t, tc.expectPlannedBackfill, mockSchedulerClient.GetPlannedRequest().GetBackfill())
 			if tc.expectUpdateCount > 0 {
 				assert.Equal(t, tc.expectLastUpdate.String(), mockSchedulerClient.GetLastUpdate().String())
 			}
