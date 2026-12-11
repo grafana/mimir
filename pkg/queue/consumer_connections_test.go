@@ -11,7 +11,7 @@ import (
 )
 
 func Test_ConsumerConnections(t *testing.T) {
-	consumerConns := newConsumerConnections(0)
+	consumerConns := newConsumerConnections(0, false)
 
 	// 2 consumers open 3 connections each.
 	// Each consumer's worker IDs should be assigned in order,
@@ -62,7 +62,7 @@ func Test_ConsumerConnections(t *testing.T) {
 func Test_ConsumerConnectionsPanics(t *testing.T) {
 	// test with forget delay so the consumer is not removed when its last connection is deregistered;
 	// a registered consumer with no registered connections allows the test to reach some panic cases
-	consumerConns := newConsumerConnections(10 * time.Second)
+	consumerConns := newConsumerConnections(10*time.Second, false)
 
 	consumerConn := NewUnregisteredConsumerWorkerConn(context.Background(), "")
 

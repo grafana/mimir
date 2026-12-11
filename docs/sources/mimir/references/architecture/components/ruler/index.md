@@ -57,6 +57,11 @@ To push rule-result series to remote distributors over native gRPC instead, set 
 Most deployments only need to set this address.
 `ruler.distributor.remote_timeout` configures the per-request timeout, and `ruler.distributor.grpc_client_config` provides advanced standard gRPC client tuning such as TLS, message sizes, compression, retries, and cluster validation.
 
+Remote distributor writes from the ruler bypass HA deduplication, so the HA tracker leaves the rule's output labels intact.
+If an older distributor removed an HA replica label from a rule output, the same output has a different series identity after upgrading.
+During a rolling distributor upgrade, both series can receive samples.
+Instant queries can continue to match both during the configured query lookback window after the last sample for the old series, so aggregations over those rule outputs can count both.
+
 The ruler splits remote writes along series boundaries so that they fit within `ruler.distributor.grpc_client_config.max_send_msg_size`.
 When compression is enabled, the ruler reserves a conservative amount of space for compression framing, so it can split a write slightly below the configured transport limit.
 It sends the resulting requests sequentially, with independent timeouts and retries; each request also consumes a separate gRPC client rate-limit token when rate limiting is enabled.

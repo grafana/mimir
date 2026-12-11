@@ -58,7 +58,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
       rate_interval=$.rateInterval('1m'),
       sum_by=[$._config.alert_aggregation_labels, $._config.per_job_label, 'route'],
       comment=|||
-        # The following 5xx errors considered as non-error:
+        # The following 5xx errors are considered as non-error:
         # - 529: used by distributor rate limiting (using 529 instead of 429 to let the client retry)
         # - 598: used by GEM gateway when the client is very slow to send the request and the gateway times out reading the request body
       |||,
@@ -230,6 +230,35 @@ local utils = import 'mixin-utils/utils.libsonnet';
           },
         },
         {
+          alert: $.alertName('InconsistentCompEpochs'),
+          expr: |||
+            # All components are compared, also the components that don't use the comp epochs.
+            count by (%(alert_aggregation_labels)s) (
+                count by (%(alert_aggregation_labels)s, sha256) (cortex_compartments_epochs_hash)
+                unless on (%(alert_aggregation_labels)s, sha256)
+                # Don't include hashes that are still being rolled out.
+                # The number of instances that export a hash changes while the comp epochs propagate.
+                (changes((count by (%(alert_aggregation_labels)s, sha256) (cortex_compartments_epochs_hash))[%(rate_interval)s:%(step_interval)s]) > 0)
+                # Don't include hashes that didn't exist one minute ago.
+                # changes() == 0 for metrics appearing for the first time.
+                and on (%(alert_aggregation_labels)s, sha256)
+                group by (%(alert_aggregation_labels)s, sha256) (cortex_compartments_epochs_hash offset 1m)
+            ) > 1
+          ||| % $._config {
+            rate_interval: $.rateInterval('10m'),
+            step_interval: $.stepInterval('30s'),
+          },
+          'for': '5m',
+          labels: {
+            severity: 'critical',
+          },
+          annotations: {
+            message: |||
+              %(product)s instances in %(alert_aggregation_variables)s use {{ $value }} different comp epochs configs.
+            ||| % $._config,
+          },
+        },
+        {
           alert: $.alertName('BlockedQueryRuleExpired'),
           expr: |||
             # min() picks the earliest expiry among the tenant's blocked_queries rules, so this fires as soon as
@@ -316,17 +345,51 @@ local utils = import 'mixin-utils/utils.libsonnet';
           alert: $.alertName('CacheRequestErrors'),
           // Specifically exclude "add" and "delete" operations which are used for cache invalidation and "locking"
           // since they are expected to sometimes fail in normal operation (such as when a "lock" already exists or
-          // key being invalidated does not exist). We also only alert when there at least 10 req/sec to the cache
-          // to avoid flapping alerts in low-traffic environments.
+          // key being invalidated does not exist). We exclude setmulti errors since they operate on multiple items
+          // and track success vs failure slightly differently. We ignore context cancellation errors since these
+          // don't actually indicate a problem with the cache. We only alert when there at least 10 req/sec to the
+          // cache to avoid flapping alerts in low-traffic environments.
           expr: |||
             (
               sum by(%(group_by)s, name, operation) (
-                rate(thanos_cache_operation_failures_total{operation!~"add|delete"}[%(rate_interval)s])
+                rate(thanos_cache_operation_failures_total{operation!~"add|delete|setmulti", reason!="canceled"}[%(rate_interval)s])
               )
               /
               (
                 sum by(%(group_by)s, name, operation) (
-                  rate(thanos_cache_operations_total{operation!~"add|delete"}[%(rate_interval)s])
+                  rate(thanos_cache_operations_total{operation!~"add|delete|setmulti"}[%(rate_interval)s])
+                ) > 10
+              )
+            ) * 100 > 5
+          ||| % {
+            group_by: $._config.alert_aggregation_labels,
+            rate_interval: $.rateInterval('1m'),
+          },
+          'for': '5m',
+          labels: {
+            severity: 'warning',
+          },
+          annotations: {
+            message: |||
+              The cache {{ $labels.name }} used by %(product)s %(alert_aggregation_variables)s is experiencing {{ printf "%%.2f" $value }}%% errors for {{ $labels.operation }} operation.
+            ||| % $._config,
+          },
+        },
+        {
+          alert: $.alertName('CacheSetMultiErrors'),
+          // SetMulti operations have a separate alert since they track failures storing individual items with
+          // the operation_failures_total metric but store ~1K items at a time using a single operations_total
+          // operation. Instead, we compare the number of failures storing items to the total number of items
+          // stored operation_items_total.
+          expr: |||
+            (
+              sum by(%(group_by)s, name, operation) (
+                rate(thanos_cache_operation_failures_total{operation="setmulti", reason!="canceled"}[%(rate_interval)s])
+              )
+              /
+              (
+                sum by(%(group_by)s, name, operation) (
+                  rate(thanos_cache_operation_items_total{operation="setmulti"}[%(rate_interval)s])
                 ) > 10
               )
             ) * 100 > 5

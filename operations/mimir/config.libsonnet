@@ -92,7 +92,7 @@
     // Ephemeral storage requested by Mimir component containers, reserving node-local scratch
     // space (logs, tmp) so pods aren't evicted first under node disk pressure. Set to null to
     // disable the request.
-    ephemeral_storage_request_size: '50Mi',
+    ephemeral_storage_request_size: '128Mi',
 
     // Enable the experimental compactor-scheduler. When enabled, compactors pull jobs from
     // the scheduler instead of planning them locally.
@@ -138,26 +138,31 @@
     cache_frontend_max_item_size_mb: 25,
     cache_frontend_connection_limit: 16384,
     cache_frontend_min_ready_seconds: 60,
+    cache_frontend_extended_options: [],
 
     cache_index_queries_enabled: true,
     cache_index_queries_max_item_size_mb: 5,
     cache_index_queries_connection_limit: 16384,
     cache_index_queries_min_ready_seconds: 60,
+    cache_index_queries_extended_options: [],
 
     cache_chunks_enabled: true,
     cache_chunks_max_item_size_mb: 1,
     cache_chunks_connection_limit: 16384,
     cache_chunks_min_ready_seconds: 60,
+    cache_chunks_extended_options: [],
 
     cache_metadata_enabled: true,
     cache_metadata_max_item_size_mb: 1,
     cache_metadata_connection_limit: 16384,
     cache_metadata_min_ready_seconds: 60,
+    cache_metadata_extended_options: [],
 
     cache_cardinality_enabled: false,
     cache_cardinality_max_item_size_mb: 1,
     cache_cardinality_connection_limit: 16384,
     cache_cardinality_min_ready_seconds: 60,
+    cache_cardinality_extended_options: [],
 
     query_engine_range_vector_splitting_enabled: false,
     // Per-path overrides for range vector splitting.
@@ -167,6 +172,7 @@
     cache_range_vector_splitting_max_item_size_mb: 5,
     cache_range_vector_splitting_connection_limit: 16384,
     cache_range_vector_splitting_min_ready_seconds: 60,
+    cache_range_vector_splitting_extended_options: [],
 
     // The query-tee is an optional service which can be used to send
     // the same input query to multiple backends and make them compete

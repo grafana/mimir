@@ -14,6 +14,7 @@ import (
 
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
+	"github.com/grafana/mimir/pkg/storage/cost"
 	"github.com/grafana/mimir/pkg/util/activitytracker"
 )
 
@@ -51,6 +52,15 @@ func (i *ActivityTrackerWrapper) QueryStream(request *client.QueryRequest, serve
 	defer i.tracker.Delete(ix)
 
 	return i.ing.QueryStream(request, server)
+}
+
+func (i *ActivityTrackerWrapper) SampleQueryCost(ctx context.Context, req *cost.SamplingRequest) (*cost.SamplingResponse, error) {
+	ix := i.tracker.Insert(func() string {
+		return requestActivity(ctx, "Ingester/SampleQueryCost", req)
+	})
+	defer i.tracker.Delete(ix)
+
+	return i.ing.SampleQueryCost(ctx, req)
 }
 
 func (i *ActivityTrackerWrapper) QueryExemplars(ctx context.Context, request *client.ExemplarQueryRequest) (*client.ExemplarQueryResponse, error) {
@@ -161,6 +171,15 @@ func (i *ActivityTrackerWrapper) SearchLabelValues(request *client.SearchLabelVa
 	return i.ing.SearchLabelValues(request, server)
 }
 
+func (i *ActivityTrackerWrapper) SearchMetricsMetadata(request *client.SearchMetricsMetadataRequest, server client.Ingester_SearchMetricsMetadataServer) error {
+	ix := i.tracker.Insert(func() string {
+		return requestActivity(server.Context(), "Ingester/SearchMetricsMetadata", request)
+	})
+	defer i.tracker.Delete(ix)
+
+	return i.ing.SearchMetricsMetadata(request, server)
+}
+
 func (i *ActivityTrackerWrapper) FlushHandler(w http.ResponseWriter, r *http.Request) {
 	ix := i.tracker.Insert(func() string {
 		return requestActivity(r.Context(), "Ingester/FlushHandler", nil)
@@ -240,6 +259,24 @@ func (i *ActivityTrackerWrapper) TenantTSDBHandler(w http.ResponseWriter, r *htt
 	defer i.tracker.Delete(ix)
 
 	i.ing.TenantTSDBHandler(w, r)
+}
+
+func (i *ActivityTrackerWrapper) LabelChurnHandler(w http.ResponseWriter, r *http.Request) {
+	ix := i.tracker.Insert(func() string {
+		return requestActivity(r.Context(), "Ingester/LabelChurnHandler", nil)
+	})
+	defer i.tracker.Delete(ix)
+
+	i.ing.LabelChurnHandler(w, r)
+}
+
+func (i *ActivityTrackerWrapper) LabelChurnPageHandler(w http.ResponseWriter, r *http.Request) {
+	ix := i.tracker.Insert(func() string {
+		return requestActivity(r.Context(), "Ingester/LabelChurnPageHandler", nil)
+	})
+	defer i.tracker.Delete(ix)
+
+	i.ing.LabelChurnPageHandler(w, r)
 }
 
 func requestActivity(ctx context.Context, name string, req interface{}) string {

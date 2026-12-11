@@ -7,6 +7,7 @@ package series
 
 import (
 	"errors"
+	"slices"
 	"sort"
 
 	"github.com/prometheus/common/model"
@@ -28,7 +29,9 @@ type ConcreteSeriesSet struct {
 // NewConcreteSeriesSetFromUnsortedSeries instantiates an in-memory series set from a slice
 // of unsorted series. The series will be sorted in place by their labels.
 func NewConcreteSeriesSetFromUnsortedSeries(series []storage.Series) storage.SeriesSet {
-	sort.Sort(byLabels(series))
+	slices.SortFunc(series, func(a, b storage.Series) int {
+		return labels.Compare(a.Labels(), b.Labels())
+	})
 	return NewConcreteSeriesSetFromSortedSeries(series)
 }
 
@@ -198,23 +201,39 @@ func (c *concreteSeriesIterator) Next() chunkenc.ValueType {
 	return c.atTypeHisto()
 }
 
-func (c *concreteSeriesIterator) AtHistogram(*histogram.Histogram) (int64, *histogram.Histogram) {
+func (c *concreteSeriesIterator) AtHistogram(h *histogram.Histogram) (int64, *histogram.Histogram) {
 	if !c.atHisto {
 		panic(errors.New("concreteSeriesIterator: Calling AtHistogram() when cursor is not at histogram"))
 	}
-	h := c.series.histograms[c.curHisto]
-	return h.Timestamp, mimirpb.FromHistogramProtoToHistogram(&h)
+	hp := &c.series.histograms[c.curHisto]
+	if h == nil {
+		h = &histogram.Histogram{}
+	}
+	// Copy into h instead of returning a view of hp, because callers may reuse
+	// the returned histogram as the destination of another call.
+	var view histogram.Histogram
+	mimirpb.FromHistogramProtoToHistogramInto(hp, &view)
+	view.CopyTo(h)
+	return hp.Timestamp, h
 }
 
-func (c *concreteSeriesIterator) AtFloatHistogram(*histogram.FloatHistogram) (int64, *histogram.FloatHistogram) {
+func (c *concreteSeriesIterator) AtFloatHistogram(fh *histogram.FloatHistogram) (int64, *histogram.FloatHistogram) {
 	if !c.atHisto {
 		panic(errors.New("concreteSeriesIterator: Calling AtFloatHistogram() when cursor is not at histogram"))
 	}
-	h := c.series.histograms[c.curHisto]
-	if h.IsFloatHistogram() {
-		return h.Timestamp, mimirpb.FromFloatHistogramProtoToFloatHistogram(&h)
+	hp := &c.series.histograms[c.curHisto]
+	if !hp.IsFloatHistogram() {
+		var view histogram.Histogram
+		mimirpb.FromHistogramProtoToHistogramInto(hp, &view)
+		return hp.Timestamp, view.ToFloat(fh)
 	}
-	return h.Timestamp, mimirpb.FromHistogramProtoToFloatHistogram(&h)
+	if fh == nil {
+		fh = &histogram.FloatHistogram{}
+	}
+	var view histogram.FloatHistogram
+	mimirpb.FromFloatHistogramProtoToFloatHistogramInto(hp, &view)
+	view.CopyTo(fh)
+	return hp.Timestamp, fh
 }
 
 func (c *concreteSeriesIterator) AtT() int64 {
@@ -308,12 +327,6 @@ func metricToLabels(m model.Metric) labels.Labels {
 	builder.Sort() // PromQL expects all labels to be sorted.
 	return builder.Labels()
 }
-
-type byLabels []storage.Series
-
-func (b byLabels) Len() int           { return len(b) }
-func (b byLabels) Swap(i, j int)      { b[i], b[j] = b[j], b[i] }
-func (b byLabels) Less(i, j int) bool { return labels.Compare(b[i].Labels(), b[j].Labels()) < 0 }
 
 type seriesSetWithWarnings struct {
 	wrapped  storage.SeriesSet

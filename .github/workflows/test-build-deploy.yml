@@ -105,6 +105,11 @@ jobs:
         run: make BUILD_IN_CONTAINER=false check-protos
       - name: Check Generated Node Methods
         run: make BUILD_IN_CONTAINER=false check-node-methods
+      - name: Set up Node.js for prettier
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
       - name: Check Generated Documentation
         run: make BUILD_IN_CONTAINER=false check-doc
       - name: Check Reference Help Documentation
@@ -144,9 +149,17 @@ jobs:
       - name: Check Jsonnet Manifests
         run: make BUILD_IN_CONTAINER=false check-jsonnet-manifests
       - name: Check Jsonnet Getting Started
+        env:
+          TANKA_BIN: rtk
+          # The runner captures stdout, so enable rendering without a terminal.
+          TANKA_DANGEROUS_ALLOW_REDIRECT: "true"
         run: make BUILD_IN_CONTAINER=false check-jsonnet-getting-started
       - name: Check Jsonnet Tests
-        run: make BUILD_IN_CONTAINER=false check-jsonnet-tests
+        env:
+          TANKA_BIN: rtk
+        run: |
+          make BUILD_IN_CONTAINER=false jsonnet-conftest-test
+          python3 operations/mimir-tests/check-generated.py
 
   lint-helm:
     runs-on: ubuntu-x64

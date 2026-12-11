@@ -322,7 +322,7 @@ std.manifestYamlDoc({
   // of 1. The host port is 29092 + write compartment ID.
   kafka_clusters:: {
     ['kafka-wc-%d' % wc]: {
-      image: 'confluentinc/cp-kafka:8.3.2',
+      image: 'confluentinc/cp-kafka:8.4.1@sha256:aacc720b6b59b90ca1e27676dc4524e45e1cf60ae23fe6a149c7958eac2af3f5',
       hostname: 'kafka-wc-%d' % wc,
       environment: [
         'CLUSTER_ID=zH1GDqcNTzGMDCXm5VZQdg',  // Cluster ID is required in KRaft mode; the value is a random UUID.

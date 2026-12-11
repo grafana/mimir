@@ -651,3 +651,9 @@ func TestPartitionOffsetClient_ListTopicPartitionIDs(t *testing.T) {
 func pointerOf[T any](v T) *T {
 	return &v
 }
+
+func TestNewListOffsetsRequest(t *testing.T) {
+	req := newListOffsetsRequest()
+	assert.Equal(t, int8(0), req.IsolationLevel)
+	assert.Equal(t, int32(0), req.TimeoutMillis)
+}

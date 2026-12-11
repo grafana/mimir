@@ -8,6 +8,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -1100,6 +1101,117 @@ func TestSchedulerQueueMetrics(t *testing.T) {
 	`), "cortex_query_scheduler_queue_length"))
 }
 
+func TestSchedulerQueryComponentQueueMetrics(t *testing.T) {
+	const (
+		dequeuesName   = "cortex_query_scheduler_query_component_queue_dequeues_total"
+		dequeuesHeader = `
+			# HELP cortex_query_scheduler_query_component_queue_dequeues_total Total number of times that querier workers dequeued a request, per query component queue. With -query-scheduler.preferred-query-component-enabled, preferred_query_component is the preferred query component of the worker. walks is the number of walk steps before the worker dequeues the request. It is 0 for a dequeue from the queue of the preferred query component. It is 1 for a dequeue from the first queue of the walk, and so on. A queue that does not exist still counts as a step. Without the flag, both labels are empty.
+			# TYPE cortex_query_scheduler_query_component_queue_dequeues_total counter
+`
+		deletionsName   = "cortex_query_scheduler_query_component_queue_deletions_total"
+		deletionsHeader = `
+			# HELP cortex_query_scheduler_query_component_queue_deletions_total Total number of times that a dequeue emptied a query component queue and deleted it. With -query-scheduler.preferred-query-component-enabled, the query-scheduler keeps the query component queues, so this counter stays at 0.
+			# TYPE cortex_query_scheduler_query_component_queue_deletions_total counter
+`
+	)
+	reg := prometheus.NewPedanticRegistry()
+	scheduler, _, _ := setupScheduler(t, reg)
+
+	enqueue := func(tenantID string, queryComponents ...string) {
+		require.NoError(t, scheduler.queue.Enqueue(&SchedulerRequest{UserID: tenantID, AdditionalQueueDimensions: queryComponents}, nil))
+	}
+	requireCounters := func(dequeues, deletions string) {
+		t.Helper()
+		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(dequeuesHeader+dequeues+deletionsHeader+deletions), dequeuesName, deletionsName))
+	}
+
+	// The scheduler's query components have series before the first dequeue.
+	requireCounters(`
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="ingester",walks=""} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="ingester-and-store-gateway",walks=""} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="store-gateway",walks=""} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="unknown",walks=""} 0
+	`, `
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester"} 0
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester-and-store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="unknown"} 0
+	`)
+
+	// Two tenants share the ingester queue. The first dequeue from it deletes only the queue of one
+	// tenant. The second dequeue deletes the ingester queue.
+	enqueue("tenant-a", ingesterQueueDimension)
+	enqueue("tenant-b", ingesterQueueDimension)
+	enqueue("tenant-a", storeGatewayQueueDimension)
+	drainScheduler(t, scheduler)
+	requireCounters(`
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="ingester",walks=""} 2
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="ingester-and-store-gateway",walks=""} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="store-gateway",walks=""} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="unknown",walks=""} 0
+	`, `
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester"} 1
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester-and-store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="store-gateway"} 1
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="unknown"} 0
+	`)
+
+	// An enqueue creates the ingester queue again, and the next drain deletes it again. A request
+	// with no query component goes to the unknown queue. A query component that the scheduler does
+	// not know gets its series at its first dequeue.
+	enqueue("tenant-a", ingesterQueueDimension)
+	enqueue("tenant-b")
+	enqueue("tenant-b", "other")
+	drainScheduler(t, scheduler)
+	requireCounters(`
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="ingester",walks=""} 3
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="ingester-and-store-gateway",walks=""} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="other",walks=""} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="store-gateway",walks=""} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="",query_component="unknown",walks=""} 1
+	`, `
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester"} 2
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="ingester-and-store-gateway"} 0
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="other"} 1
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="store-gateway"} 1
+		cortex_query_scheduler_query_component_queue_deletions_total{query_component="unknown"} 1
+	`)
+}
+
+// With preferred query components, the dequeue counter has the preferred query component of the worker, and the position
+// of the queue in the walk of the worker.
+func TestSchedulerQueryComponentQueueMetrics_PreferredQueryComponent(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	s, _, _ := setupScheduler(t, reg, func(cfg *Config) { cfg.PreferredQueryComponentEnabled = true })
+
+	for i, dim := range []string{ingesterQueueDimension, storeGatewayQueueDimension} {
+		require.NoError(t, s.queue.Enqueue(&SchedulerRequest{UserID: "tenant-a", QueryID: uint64(i), AdditionalQueueDimensions: []string{dim}}, func() {}))
+	}
+	conn := queue.NewUnregisteredConsumerWorkerConn(t.Context(), "querier-1")
+	require.NoError(t, s.queue.AwaitRegisterQuerierWorkerConn(conn))
+	t.Cleanup(func() { s.queue.SubmitUnregisterQuerierWorkerConn(conn) })
+
+	// Worker 0 has ingester as its preferred query component.
+	// It dequeues the ingester request first, then walks to store-gateway.
+	idx := queue.FirstTenant()
+	for range 2 {
+		_, next, err := s.queue.AwaitRequestForQuerier(queue.NewConsumerWorkerDequeueRequest(conn, idx))
+		require.NoError(t, err)
+		idx = next
+	}
+
+	// Each preferred query component has a preferred series before its first dequeue.
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP cortex_query_scheduler_query_component_queue_dequeues_total Total number of times that querier workers dequeued a request, per query component queue. With -query-scheduler.preferred-query-component-enabled, preferred_query_component is the preferred query component of the worker. walks is the number of walk steps before the worker dequeues the request. It is 0 for a dequeue from the queue of the preferred query component. It is 1 for a dequeue from the first queue of the walk, and so on. A queue that does not exist still counts as a step. Without the flag, both labels are empty.
+		# TYPE cortex_query_scheduler_query_component_queue_dequeues_total counter
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="ingester",query_component="ingester",walks="0"} 1
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="ingester-and-store-gateway",query_component="ingester-and-store-gateway",walks="0"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="store-gateway",query_component="store-gateway",walks="0"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="unknown",query_component="unknown",walks="0"} 0
+		cortex_query_scheduler_query_component_queue_dequeues_total{preferred_query_component="ingester",query_component="store-gateway",walks="1"} 1
+	`), "cortex_query_scheduler_query_component_queue_dequeues_total"))
+}
+
 func TestSchedulerMaxQueueLengthMetric(t *testing.T) {
 	reg := prometheus.NewPedanticRegistry()
 
@@ -1161,6 +1273,17 @@ func TestSchedulerMaxQueueLengthMetricDisabled(t *testing.T) {
 
 	require.Nil(t, s.maxQueueLength, "tracker must not be constructed when the metric is disabled")
 	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(""), "cortex_query_scheduler_max_queue_length"))
+}
+
+func TestSchedulerMaxOutstandingRequestsPerTenantMetric(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	setupScheduler(t, reg)
+
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(fmt.Sprintf(`
+		# HELP cortex_query_scheduler_max_outstanding_requests_per_tenant Maximum number of outstanding requests per tenant on this query-scheduler, set by -query-scheduler.max-outstanding-requests-per-tenant.
+		# TYPE cortex_query_scheduler_max_outstanding_requests_per_tenant gauge
+		cortex_query_scheduler_max_outstanding_requests_per_tenant %d
+	`, testMaxOutstandingPerTenant)), "cortex_query_scheduler_max_outstanding_requests_per_tenant"))
 }
 
 func TestSchedulerQuerierMetrics(t *testing.T) {
@@ -2189,6 +2312,16 @@ func TestConfig_Validate_RejectsNonPositiveQueueReservationTimeout(t *testing.T)
 	}
 }
 
+// The strong read consistency entry has its own query-scheduler flag.
+func TestConfig_StrongReadConsistencyQueueFlag(t *testing.T) {
+	cfg := Config{}
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	cfg.RegisterFlags(fs, log.NewNopLogger())
+	require.NoError(t, fs.Parse([]string{"-query-scheduler.strong-read-consistency-queue-enabled=true"}))
+	require.True(t, cfg.StrongReadConsistencyQueueEnabled)
+}
+
 func TestQueueErrorResponse(t *testing.T) {
 	testCases := map[string]struct {
 		err           error
@@ -2407,4 +2540,92 @@ func (f *rejectingFrontend) QueryResultStream(stream frontendv2pb.FrontendForQue
 	}
 
 	return f.replyErr
+}
+
+func strongEnqueue(queryID uint64) *schedulerpb.FrontendToScheduler {
+	return &schedulerpb.FrontendToScheduler{
+		Type:                      schedulerpb.ENQUEUE,
+		QueryID:                   queryID,
+		UserID:                    "test",
+		AdditionalQueueDimensions: []string{ingesterQueueDimension, strongReadConsistencyQueueDimension},
+		Payload:                   &schedulerpb.FrontendToScheduler_HttpRequest{HttpRequest: &httpgrpc.HTTPRequest{Method: "GET", Url: "/hello"}},
+	}
+}
+
+func TestSchedulerQueueDurationLabelJoinsTheQueueDimensions(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	_, frontendClient, querierClient := setupScheduler(t, reg)
+
+	fl := initFrontendLoop(t, frontendClient, "frontend-1")
+	frontendToScheduler(t, fl, strongEnqueue(1))
+
+	querier := testQuerier{loop: initQuerierLoop(t, querierClient, "querier-1")}
+	require.Equal(t, uint64(1), querier.receive(t))
+
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	var labelValues []string
+	for _, family := range families {
+		if family.GetName() != "cortex_query_scheduler_queue_duration_seconds" {
+			continue
+		}
+		for _, m := range family.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "additional_queue_dimensions" {
+					labelValues = append(labelValues, l.GetValue())
+				}
+			}
+		}
+	}
+	require.Equal(t, []string{ingesterQueueDimension + ":" + strongReadConsistencyQueueDimension}, labelValues)
+}
+
+// With preferred query components, cortex_query_scheduler_connected_querier_clients counts the querier worker connections
+// by their preferred query component. With the strong read consistency entry, it also counts the connections that have
+// strong-read-consistency as their preferred query component.
+func TestScheduler_PreferredQueryComponent_ConnectedQuerierClients(t *testing.T) {
+	const header = `
+		# HELP cortex_query_scheduler_connected_querier_clients Number of querier worker clients currently connected to the query-scheduler.
+		# TYPE cortex_query_scheduler_connected_querier_clients gauge
+`
+	for _, tc := range []struct {
+		name                  string
+		strongReadConsistency bool
+		expected              string
+	}{
+		{
+			name: "4 preferred query components",
+			expected: `
+		cortex_query_scheduler_connected_querier_clients{preferred_query_component="ingester"} 2
+		cortex_query_scheduler_connected_querier_clients{preferred_query_component="ingester-and-store-gateway"} 1
+		cortex_query_scheduler_connected_querier_clients{preferred_query_component="store-gateway"} 2
+		cortex_query_scheduler_connected_querier_clients{preferred_query_component="unknown"} 1
+`,
+		},
+		{
+			name:                  "strong read consistency entry",
+			strongReadConsistency: true,
+			expected: `
+		cortex_query_scheduler_connected_querier_clients{preferred_query_component="ingester"} 2
+		cortex_query_scheduler_connected_querier_clients{preferred_query_component="ingester-and-store-gateway"} 1
+		cortex_query_scheduler_connected_querier_clients{preferred_query_component="store-gateway"} 1
+		cortex_query_scheduler_connected_querier_clients{preferred_query_component="strong-read-consistency"} 1
+		cortex_query_scheduler_connected_querier_clients{preferred_query_component="unknown"} 1
+`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := prometheus.NewPedanticRegistry()
+			s, _, _ := setupScheduler(t, reg, func(cfg *Config) {
+				cfg.PreferredQueryComponentEnabled = true
+				cfg.StrongReadConsistencyQueueEnabled = tc.strongReadConsistency
+			})
+
+			for range 6 {
+				require.NoError(t, s.queue.AwaitRegisterQuerierWorkerConn(queue.NewUnregisteredConsumerWorkerConn(t.Context(), "querier-1")))
+			}
+
+			require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(header+tc.expected), "cortex_query_scheduler_connected_querier_clients"))
+		})
+	}
 }

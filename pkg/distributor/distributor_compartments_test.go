@@ -11,6 +11,7 @@ import (
 
 	"github.com/grafana/dskit/grpcutil"
 	"github.com/grafana/dskit/user"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -128,9 +129,9 @@ func TestDistributor_Push_Compartments_SoftErrorInOneCompartmentDoesNotCancelOth
 	d, kafkaCluster, compartmentTopics := prepareCompartmentsTestDistributor(t, numCompartments)
 	router := compartmentsTestRouter(numCompartments)
 
-	// metric_a and metric_c shard to two different read compartments (asserted below as a precondition),
+	// metric_a and metric_d shard to two different read compartments (asserted below as a precondition),
 	// so one compartment can fail while the other succeeds.
-	const failMetric, okMetric = "metric_a", "metric_c"
+	const failMetric, okMetric = "metric_a", "metric_d"
 	failCompartment := router.CompartmentForMetric("user", failMetric)
 	okCompartment := router.CompartmentForMetric("user", okMetric)
 	require.NotEqual(t, failCompartment, okCompartment, "test precondition: the two metrics must shard to different compartments")
@@ -188,8 +189,8 @@ func TestDistributor_Push_Compartments_HardErrorCancelsOtherCompartments(t *test
 	d, kafkaCluster, _ := prepareCompartmentsTestDistributor(t, numCompartments)
 	router := compartmentsTestRouter(numCompartments)
 
-	// metric_a and metric_c shard to two different read compartments (asserted below as a precondition).
-	const failMetric, slowMetric = "metric_a", "metric_c"
+	// metric_a and metric_d shard to two different read compartments (asserted below as a precondition).
+	const failMetric, slowMetric = "metric_a", "metric_d"
 	failCompartment := router.CompartmentForMetric("user", failMetric)
 	slowCompartment := router.CompartmentForMetric("user", slowMetric)
 	require.NotEqual(t, failCompartment, slowCompartment, "test precondition: the two metrics must shard to different compartments")
@@ -321,6 +322,21 @@ func readAllRecordsFromKafkaTopics(t testing.TB, kafkaAddresses []string, topics
 func prepareCompartmentsTestDistributor(t *testing.T, numCompartments int) (*Distributor, *kfake.Cluster, []string) {
 	t.Helper()
 
+	activePartitions := make(map[int][]int32, numCompartments)
+	for c := 0; c < numCompartments; c++ {
+		activePartitions[c] = []int32{int32(c)}
+	}
+
+	d, kafkaCluster, compartmentTopics, _ := prepareCompartmentsTestDistributorWithActivePartitions(t, numCompartments, activePartitions)
+	return d, kafkaCluster, compartmentTopics
+}
+
+// prepareCompartmentsTestDistributorWithActivePartitions is like prepareCompartmentsTestDistributor but
+// lets the caller choose each compartment ring's active partitions, and also returns the distributor's
+// metrics registry.
+func prepareCompartmentsTestDistributorWithActivePartitions(t *testing.T, numCompartments int, activePartitions map[int][]int32) (*Distributor, *kfake.Cluster, []string, *prometheus.Registry) {
+	t.Helper()
+
 	router := compartmentsTestRouter(numCompartments)
 	compartmentTopics := make([]string, numCompartments)
 	for i := range compartmentTopics {
@@ -338,12 +354,7 @@ func prepareCompartmentsTestDistributor(t *testing.T, numCompartments int) (*Dis
 		require.NoError(t, kafkaCluster.MoveTopicPartition(compartmentTopics[c], int32(c), int32(c)))
 	}
 
-	activePartitions := make(map[int][]int32, numCompartments)
-	for c := 0; c < numCompartments; c++ {
-		activePartitions[c] = []int32{int32(c)}
-	}
-
-	distributors, _, _, _ := prepare(t, prepConfig{
+	distributors, _, regs, _ := prepare(t, prepConfig{
 		numDistributors:             1,
 		ingestStorageEnabled:        true,
 		ingestStoragePartitions:     int32(numCompartments),
@@ -361,10 +372,13 @@ func prepareCompartmentsTestDistributor(t *testing.T, numCompartments int) (*Dis
 		},
 	})
 	require.Len(t, distributors, 1)
+	require.Len(t, regs, 1)
 
-	return distributors[0], kafkaCluster, compartmentTopics
+	return distributors[0], kafkaCluster, compartmentTopics, regs[0]
 }
 
 func compartmentsTestRouter(numCompartments int) *compartments.TopicRouter {
-	return compartments.NewTopicRouter(numCompartments, compartmentsTestTopicFormat)
+	return compartments.NewTopicRouter(numCompartments, func(readCompartmentID int) string {
+		return compartments.ReplaceReadCompartment(compartmentsTestTopicFormat, readCompartmentID)
+	})
 }

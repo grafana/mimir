@@ -52,8 +52,11 @@ This document groups API endpoints by service. Note that the API endpoints are e
 | [Ingesters ring status](#ingesters-ring-status) | Distributor,Ingester | `GET /ingester/ring` |
 | [Ingester tenants](#ingester-tenants) | Ingester | `GET /ingester/tenants` |
 | [Ingester tenant TSDB](#ingester-tenant-tsdb) | Ingester | `GET /ingester/tsdb/{tenant}` |
+| [Ingester tenant label churn page](#ingester-tenant-label-churn-page) | Ingester | `GET /ingester/tsdb/{tenant}/label_churn` |
+| [Ingester tenant label churn](#ingester-tenant-label-churn) | Ingester | `GET /ingester/tsdb/{tenant}/label_churn.json` |
 | [Instant query](#instant-query) | Query-frontend | `GET,POST <prometheus-http-prefix>/api/v1/query` |
 | [Range query](#range-query) | Query-frontend | `GET,POST <prometheus-http-prefix>/api/v1/query_range` |
+| [Query cost](#query-cost) | Query-frontend | `GET,POST <prometheus-http-prefix>/api/v1/query_cost`, `GET,POST <prometheus-http-prefix>/api/v1/query_range_cost` |
 | [Exemplar query](#exemplar-query) | Query-frontend | `GET,POST <prometheus-http-prefix>/api/v1/query_exemplars` |
 | [Get series by label matchers](#get-series-by-label-matchers) | Query-frontend | `GET,POST <prometheus-http-prefix>/api/v1/series` |
 | [Get active series by selector](#get-active-series-by-selector) | Query-frontend | `GET, POST <prometheus-http-prefix>/api/v1/cardinality/active_series` |
@@ -62,6 +65,7 @@ This document groups API endpoints by service. Note that the API endpoints are e
 | [Search metric names](#search-metric-names) | Query-frontend | `GET,POST <prometheus-http-prefix>/api/v1/search/metric_names` |
 | [Search label names](#search-label-names) | Query-frontend | `GET,POST <prometheus-http-prefix>/api/v1/search/label_names` |
 | [Search label values](#search-label-values) | Query-frontend | `GET,POST <prometheus-http-prefix>/api/v1/search/label_values` |
+| [Search metadata](#search-metadata) | Query-frontend | `GET,POST <prometheus-http-prefix>/api/v1/search/metadata` |
 | [Get metric metadata](#get-metric-metadata) | Query-frontend | `GET <prometheus-http-prefix>/api/v1/metadata` |
 | [Remote read](#remote-read) | Query-frontend | `POST <prometheus-http-prefix>/api/v1/read` |
 | [Label names cardinality](#label-names-cardinality) | Query-frontend | `GET, POST <prometheus-http-prefix>/api/v1/cardinality/label_names` |
@@ -528,6 +532,7 @@ GET /ingester/ring
 ```
 
 This endpoint displays a web page with the ingesters hash ring status, including the state, health, and last heartbeat time of each ingester.
+Each ingester links to its tenants page. To change the link, for example to go through a proxy, set `-ingester.ring.status-page-ingester-link-template`.
 
 ### Ingester tenants
 
@@ -535,7 +540,7 @@ This endpoint displays a web page with the ingesters hash ring status, including
 GET /ingester/tenants
 ```
 
-Displays a web page with the list of tenants with open TSDB on given ingester.
+Displays a web page with the list of tenants with open TSDB on given ingester, sorted by the number of head series.
 
 ### Ingester tenant TSDB
 
@@ -544,6 +549,38 @@ GET /ingester/tsdb/{tenant}
 ```
 
 Displays a web page with details about tenant's open TSDB on given ingester.
+With `-ingester.label-churn-enabled`, the page links to the label churn page of the tenant.
+
+### Ingester tenant label churn page
+
+```
+GET /ingester/tsdb/{tenant}/label_churn
+```
+
+Displays a web page with the label names whose new values created the most new series for the tenant on given ingester, in the lookback window.
+The page explains how the ingester collects the scores and how to read them, and links to the same scores as JSON.
+It accepts the same `lookback` and `limit` parameters as the [label churn endpoint](#ingester-tenant-label-churn).
+
+This page is an [experimental feature](../../configure/about-versioning/#experimental-features).
+To enable it, set `-ingester.label-churn-enabled`.
+
+### Ingester tenant label churn
+
+```
+GET /ingester/tsdb/{tenant}/label_churn.json
+```
+
+Returns, as JSON, the label names whose new values created the most new series for the tenant on given ingester, in the lookback window.
+The score of a label name is the number of series that have a new value of the label.
+For each label name, the response also includes the metric names of a sample of the new series.
+
+The optional `lookback` parameter sets the start of the lookback window. The default is `30m`.
+The optional `limit` parameter sets the maximum number of returned label names. The default is `30`. `0` returns all label names.
+
+The endpoint returns `503 Service Unavailable` when the ingester has no record in the lookback window yet, or when a head compaction recently removed series. Retry later, or use a shorter lookback.
+
+This endpoint is an [experimental feature](../../configure/about-versioning/#experimental-features).
+To enable it, set `-ingester.label-churn-enabled`.
 
 ## Query-frontend
 
@@ -570,6 +607,46 @@ GET,POST <prometheus-http-prefix>/api/v1/query_range
 This endpoint is compatible with the Prometheus range query endpoint. When a client sends a request through the query-frontend, the query-frontend uses caching and execution parallelization to accelerate the query.
 
 For more information about Prometheus range queries, refer to Prometheus [range query](https://prometheus.io/docs/prometheus/latest/querying/api/#range-queries).
+
+Requires [authentication](#authentication).
+
+### Query cost
+
+```
+GET,POST <prometheus-http-prefix>/api/v1/query_cost
+GET,POST <prometheus-http-prefix>/api/v1/query_range_cost
+```
+
+These experimental endpoints estimate the storage input of an instant or range query without evaluating the PromQL expression. Enable them on queriers with `-querier.experimental-query-cost-api-enabled=true`. They are disabled by default and return HTTP 404 when disabled.
+
+The endpoints accept the corresponding [instant query](#instant-query) or [range query](#range-query) parameters, including `query`, `time`, `start`, `end`, `step`, and `lookback_delta`. POST requests use `application/x-www-form-urlencoded`. The response follows the [Prometheus query cost API](https://prometheus.io/docs/prometheus/latest/querying/api/#query-cost):
+
+```json
+{
+  "status": "success",
+  "data": {
+    "estimate": {
+      "seriesTouched": 10,
+      "samplesRead": 100
+    }
+  },
+  "warnings": [
+    "query cost estimate uses the configured scrape interval and float-sized points because bounded storage sampling is unavailable"
+  ]
+}
+```
+
+`seriesTouched` counts matching series for each explicit selector. `samplesRead` estimates the samples read during evaluation, rather than peak memory usage. Both values can overestimate or underestimate actual cost. Repeated selectors can count the same series more than once, and runtime-dependent selections such as those made by `info()` are omitted with a warning.
+
+Mimir enumerates matching series using its distributed storage, but does not support the estimator's bounded sampling of sample density and native histogram size. Estimates assume float-sized samples and the interval set by `-querier.query-cost-estimated-scrape-interval` (default `1m`, minimum `1ms`), and include a warning when matching series are found. Set this interval to a representative scrape interval for your data.
+
+The query-frontend applies the same tenant limits to estimates as to queries, including `blocked_queries`, `max_total_query_length`, and `max_query_expression_size_bytes`. The querier enumerates series as the [series endpoint](#get-series-by-label-matchers) does, so two series endpoint limits can lower an estimate instead of rejecting the request: `-store.max-labels-query-length` moves the start of the time range without a warning, and `-querier.max-series-query-limit` caps the number of series with a warning.
+
+Estimation can be expensive for high-cardinality selectors or long time ranges. Requests use the querier worker queue, like queries, and are forwarded without query splitting, sharding, or result caching. The `-querier.timeout` deadline covers storage enumeration. A shorter `timeout` or `max_query_duration` request parameter can reduce this deadline. A `timeout` longer than `-querier.timeout` has no effect, and a `max_query_duration` longer than a positive `-querier.timeout` returns HTTP 400. An expired deadline returns an error without a partial estimate.
+
+When the endpoints are enabled, `-querier.timeout` must not be negative, and must be positive with the Prometheus engine. With the Mimir query engine, zero disables the configured deadline; a request can still set a positive `timeout` or `max_query_duration` to bound estimation.
+
+The `limit`, `stats`, `cost`, `max_series`, and `max_samples_read` parameters do not change the estimate. An invalid `limit`, `cost`, `max_series`, or `max_samples_read` value returns HTTP 400, as on the query endpoints. Prometheus execution cost reporting (`cost=true` on normal queries) and execution cost limits are not enabled by this feature.
 
 Requires [authentication](#authentication).
 
@@ -712,10 +789,10 @@ The query-frontend can return a stale response fetched from the query results ca
 The streaming search API is an [experimental feature](../../configure/about-versioning/#experimental-features).
 {{< /admonition >}}
 
-The streaming search API provides three endpoints that return metric names, label names, and label values matching optional fuzzy search terms and series selectors.
+The streaming search API provides four endpoints. Three of them return metric names, label names, and label values matching fuzzy search terms and series selectors. The fourth returns metric names and their metadata matching a search expression.
 Unlike the [get label names](#get-label-names) and [get label values](#get-label-values) endpoints, which buffer the full result set and respond with a single JSON document, the search endpoints stream their results as [newline-delimited JSON (NDJSON)](https://github.com/ndjson/ndjson-spec): the response is a sequence of JSON objects separated by newlines, allowing a client to begin processing results before the request completes.
 
-These endpoints mirror the experimental search API proposed in Prometheus [pull request #18573](https://github.com/prometheus/prometheus/pull/18573).
+These endpoints mirror the experimental search API proposed in Prometheus [pull request #18573](https://github.com/prometheus/prometheus/pull/18573), except `search/metadata`, which only Mimir provides.
 
 These endpoints are disabled by default.
 To enable them, set the `-querier.experimental-search-api-enabled` CLI flag (or its respective YAML configuration option) to `true`.
@@ -745,7 +822,13 @@ Metadata is matched by the exact metric name first, then by the metric family na
 
 A metric family name that already ends with `_total` or `_info` isn't matched for the same suffix again. For example, `requests_total_total` doesn't get the metadata of a `requests_total` counter.
 
-The returned `type`, `help`, and `unit` describe the metric family, not the individual series. For example, `http_request_duration_seconds_bucket` is reported with type `histogram`. When a metric family has metadata with more than one type, only one of them is used, so a suffixed metric name might not match.
+The returned `type`, `help`, and `unit` describe the metric family, not the individual series. For example, `http_request_duration_seconds_bucket` is reported with type `histogram`.
+
+When a metric family has more than one metadata record, Mimir uses one record for the family, and picks the same record for every request. A record whose type supports a suffix in the preceding list comes first. Then a record with a `help` comes before a record without one, and a record with a `unit` comes before a record without one. Then the record with the alphabetically first `help`, then `type`, then `unit` comes first. A suffixed metric name doesn't match when the record that Mimir picks has a type that doesn't support the suffix.
+
+Ingesters can hold different records of a family for a short time, for example after a failed write. A request reads only some of the ingesters that hold a family, so the record can then change between requests.
+
+If Mimir can't fetch the metadata, the results don't have metadata, and the response trailer includes a warning. With tenant federation, if Mimir can't fetch the metadata of a tenant, the results still have the metadata of the other tenants. So a metric name that more than one tenant has can show the metadata record of a different tenant.
 
 #### Search label names
 
@@ -763,24 +846,98 @@ GET,POST <prometheus-http-prefix>/api/v1/search/label_values
 
 Returns the values of a single label, named by the mandatory `label` parameter, matching the request's [query parameters](#search-query-parameters).
 
+#### Search metadata
+
+```bash
+GET,POST <prometheus-http-prefix>/api/v1/search/metadata
+```
+
+Returns the metric family names whose name and metadata help text, searched together, match the request's `search` expression, together with the family's `type`, `help`, and `unit` metadata. Each term can match in the name or in the help text.
+A metric family name can differ from the series names: for a classic histogram family `x`, the result is `x`, and the series are `x_bucket`, `x_sum`, and `x_count`. For example, `ingester AND ratio` matches a metric that has `ingester` only in its name and `ratio` only in its help text. A negated term excludes a metric when it matches in the name or in any help text of the metric.
+
+Metadata is served only by ingesters, as described in [search metric names](#search-metric-names), so this endpoint searches only the metadata that ingesters hold. The `type`, `help`, and `unit` in each result come from the same record choice as in [search metric names](#search-metric-names), so the returned `help` can differ from the help text that matched.
+
+If Mimir can't fetch the metadata of the results, the request fails. A failure before the first batch returns an HTTP 500. A failure after the first batch ends the response with an error trailer.
+An ingester can remove the metadata of a result after the search. Then the result has no `type`, `help`, or `unit`, and the response trailer includes a warning.
+
+This endpoint accepts the following parameters, supplied either as URL query parameters (`GET`) or as a URL-encoded form body (`POST`):
+
+- **search** - _mandatory_ - a [search expression](#search-expressions) to match the metric name and help text against. Each term matches as a substring only, so `threshold` doesn't apply. A request without `search`, or with an empty value, returns an HTTP 400. A value with only spaces isn't empty, so Mimir returns an error for it. If the request repeats `search`, Mimir uses only the first value.
+- **algorithm** - _optional_ - the matching algorithm. The only value is `substring`, which is the default. Any other value returns an HTTP 400.
+- **case_sensitive** - _optional_ - whether term matching is case-sensitive. Defaults to `true`.
+- **sort_by** - _optional_ - the result ordering. The only value is `alpha`, which is the default and sorts alphabetically. Any other value, including `score`, returns an HTTP 400.
+- **sort_dir** - _optional_ - the sort direction. Either `asc` (the default) or `dsc`.
+- **limit** - _optional_ - the maximum number of results in the response. This endpoint has no cursor, so a request can't get the results after the first `limit` results. The trailer has `has_more` set to `true` when more results match. It must be a positive integer. Defaults to `100`, or to the `-querier.max-search-limit` per-tenant limit when that limit is positive and smaller than `100`. When `-querier.max-search-limit` is positive, requests with a larger `limit` return an HTTP 400. Setting `-querier.max-search-limit` to `0` (the default) disables the maximum.
+- **batch_size** - _optional_ - the maximum number of results carried in each streamed NDJSON batch. Defaults to `100`, and must not exceed `10000`. This parameter controls only the response framing, not the total number of results.
+
+Mimir ignores any other parameter, and the response trailer includes a warning that names it.
+If the request fails with HTTP 400, the error message names the unknown parameters instead.
+
+These requests return an HTTP 400:
+
+- A request without a `search` expression, or with an empty one.
+- A request with a `search` expression that isn't valid, or with a term that contains a newline.
+- A request with an `algorithm` other than `substring`, or a `sort_by` other than `alpha`.
+- A request with a `case_sensitive`, `sort_dir`, `limit`, or `batch_size` value that isn't valid.
+- A request with a `limit` larger than `-querier.max-search-limit`, when `-querier.max-search-limit` is positive.
+- A request for more than one tenant.
+
+If an ingester runs a version that doesn't support this endpoint, the request fails.
+
+To get the metadata of all metrics, use the [get metric metadata](#get-metric-metadata) endpoint.
+
 #### Search query parameters
 
-All three endpoints accept the following parameters, supplied either as URL query parameters (`GET`) or as a URL-encoded form body (`POST`).
+The search endpoints accept the following parameters, supplied either as URL query parameters (`GET`) or as a URL-encoded form body (`POST`). The `search/metadata` endpoint has its own parameters, described in [search metadata](#search-metadata).
+Mimir ignores any other parameter, and the response trailer includes a warning that names it.
+If the request fails with HTTP 400, the error message names the unknown parameters instead.
+The values of `label`, `search` and `match[]` must be valid UTF-8, or the request fails with HTTP 400.
 
 - **label** - _mandatory for `search/label_values` only; not used by the other endpoints_ - the name of the label whose values are returned.
-- **search[]** - _optional_ - a fuzzy search term to match candidate names or values against. Repeat the parameter to supply multiple terms, which are combined with `OR` semantics. A maximum of 32 terms is allowed per request. When no term is supplied, all candidates that match the other parameters are returned.
-- **match[]** - _optional_ - a PromQL series selector that restricts the candidates to those present in matching series. Repeat the parameter to supply multiple selectors, which are combined with `OR` semantics.
-- **start** - _optional_ - the start of the time range to search, as a Unix timestamp (in seconds, with optional decimal places) or RFC 3339 timestamp. Defaults to one hour before the current time.
+- **search** - _mandatory for `search/metric_names` and `search/label_names`; optional for `search/label_values`_ - a [search expression](#search-expressions) to match candidate names or values against. A `search/metric_names` or `search/label_names` request without `search` returns an HTTP 400. For `search/label_values`, when no `search` is supplied, all values that match the other parameters are returned. An empty value counts as absent. A value with only spaces isn't empty, so Mimir returns an error for it. If the request repeats `search`, Mimir uses only the first value.
+- **match[]** - _optional_ - a PromQL series selector that restricts the candidates to those present in matching series. Repeat the parameter to supply multiple selectors, which are combined with `OR` semantics. A maximum of 32 selectors is allowed per request.
+- **start** - _optional_ - the start of the time range to search, as a Unix timestamp (in seconds, with optional decimal places) or RFC 3339 timestamp. Defaults to one hour before the current time. If you set the `-querier.metadata-default-time-range` per-tenant limit, the default is `end` minus the limit. The response trailer then includes a warning that shows the default range.
 - **end** - _optional_ - the end of the time range to search, in the same formats as `start`. Defaults to the current time. The value must not be before `start`.
-- **case_sensitive** - _optional_ - whether `search[]` term matching is case-sensitive. Defaults to `true`.
-- **fuzz_alg** - _optional_ - the fuzzy-matching algorithm used to score `search[]` terms. Either `subsequence` (the default) or `jarowinkler`.
-- **fuzz_threshold** - _optional_ - the minimum match score a candidate must reach to be returned, as an integer between `0` and `100`. Defaults to `0`. A higher score indicates a better relevance match. `100` is an exact match.
-- **sort_by** - _optional_ - the result ordering. Either `alpha` (the default), which sorts alphabetically, or `score`, which sorts by descending relevance score. Using `score` requires at least one `search[]` term.
+- **case_sensitive** - _optional_ - whether `search` term matching is case-sensitive. Defaults to `true`.
+- **algorithm** - _optional_ - the matching algorithm used to match and score `search` terms. One of:
+  - `subsequence` (the default) - a fuzzy match of the term as a subsequence of the candidate.
+  - `jarowinkler` - a fuzzy match by Jaro-Winkler similarity.
+  - `substring` - a candidate matches when it contains the term. Every match scores `1`.
+  - `substring_left` - a candidate matches when it contains the term. A match nearer the start of the candidate scores higher.
+- **threshold** - _optional_ - the minimum match score a candidate must reach to be returned, as an integer between `0` and `100`. Defaults to `0`. A higher score indicates a better relevance match. `100` is an exact match. The `substring` and `substring_left` algorithms ignore this parameter.
+- **sort_by** - _optional_ - the result ordering. Either `alpha` (the default), which sorts alphabetically, or `score`, which sorts by descending relevance score. Using `score` requires `search`.
 - **sort_dir** - _optional_ - the sort direction when `sort_by=alpha`. Either `asc` (the default) or `dsc`. Cannot be combined with `sort_by=score`.
-- **limit** - _optional_ - the maximum number of results to return. Defaults to `100`. A value of `0` means no limit. The effective limit can be further reduced by the `-querier.max-label-names-limit` and `-querier.max-label-values-limit` per-tenant limits; when this happens, a warning is included in the response trailer.
+- **limit** - _optional_ - the maximum number of results in one page. It doesn't limit the total number of results across pages. It must be a positive integer. Defaults to `100`, or to the `-querier.max-search-limit` per-tenant limit when that limit is positive and smaller than `100`. When `-querier.max-search-limit` is positive, requests with a larger `limit` return an HTTP 400. Setting `-querier.max-search-limit` to `0` (the default) disables the maximum. For a request with more than one tenant, the smallest non-zero per-tenant limit applies. To get the next page, use the `next_cursor` value from the trailer. Each page from a cursor uses the `limit` of the first request. If `-querier.max-search-limit` changes to a positive value smaller than that `limit`, the next pages use `-querier.max-search-limit` and don't return an HTTP 400. Refer to [Search pagination](#search-pagination).
 - **batch_size** - _optional_ - the maximum number of results carried in each streamed NDJSON batch. Defaults to `100`, and must not exceed `10000`. This parameter controls only the response framing, not the total number of results.
 - **include_score** - _optional_ - whether to include the relevance `score` of each result in the response. Defaults to `false`.
 - **include_metadata** - _optional_ - whether to attach metric metadata (`type`, `help`, and `unit`) to each result. Only meaningful for the `search/metric_names` endpoint; ignored by the others. Defaults to `false`.
+- **cursor** - _optional_ - the `next_cursor` value from the trailer of the previous page. Refer to [Search pagination](#search-pagination).
+
+#### Search expressions
+
+A `search` expression combines terms with `NOT`, `AND`, `OR`, and parentheses.
+`NOT` binds more tightly than `AND`, and `AND` binds more tightly than `OR`.
+Operators are case-insensitive.
+Write each operator explicitly: `http requests` isn't valid, but `http AND requests` is.
+To search for a term that contains a space, a parenthesis, or an operator word, put it in double quotes.
+Inside quotes, `\"` and `\\` are the only escapes.
+
+A positive term has an even number of `NOT` operators above it.
+A negated term has an odd number, so in `NOT NOT http` the term `http` is positive.
+Every accepting path must contain a positive term, so `NOT http` alone isn't valid.
+An expression can have at most 4096 bytes, 32 terms, and 16 nesting levels.
+Each `NOT` and each parenthesized group adds one nesting level.
+
+A positive term uses `algorithm`, `threshold`, and `case_sensitive`.
+A negated term excludes only the values that contain the term as a substring.
+A fuzzy match of a negated term never excludes a value.
+The score of a result is the highest mean score of the positive terms on any path that accepts the value.
+
+For example, this request returns metric names that contain `http` but not `bucket`:
+
+```bash
+curl -G '<prometheus-http-prefix>/api/v1/search/metric_names' --data-urlencode 'search=http AND NOT bucket' --data-urlencode 'algorithm=substring'
+```
 
 #### Search response format
 
@@ -799,7 +956,7 @@ For the `search/label_values` endpoint, each result uses a `value` key instead o
 { "results": [{ "value": "prometheus" }, { "value": "node" }] }
 ```
 
-When `include_score=true`, each result also carries a `score` field. When `include_metadata=true` on the `search/metric_names` endpoint, each result can also carry `type`, `help`, and `unit` fields.
+When `include_score=true`, each result also carries a `score` field. When `include_metadata=true` on the `search/metric_names` endpoint, each result can also carry `type`, `help`, and `unit` fields. Each `search/metadata` result can carry `type`, `help`, and `unit` fields.
 
 The stream always ends with a single trailer object reporting the final status:
 
@@ -808,9 +965,43 @@ The stream always ends with a single trailer object reporting the final status:
 ```
 
 - **status** - `success` when iteration completed without error.
-- **has_more** - `true` when more results matched than were returned because the `limit` was reached.
+- **has_more** - `true` when more results match than this page holds, because the page reached `limit`.
 - **returned** - the number of results in this response, across all `results` batches.
-- **warnings** - _optional_ - an array of non-fatal warning messages, for example when a per-tenant limit clamped the requested `limit`.
+- **next_cursor** - _optional_ - the `cursor` parameter for the next page. Refer to [Search pagination](#search-pagination).
+- **warnings** - _optional_ - an array of non-fatal warning messages. For example, Mimir applied the `-querier.metadata-default-time-range` default range, Mimir ignored an unknown parameter, or Mimir couldn't fetch the metric metadata.
+
+#### Search pagination
+
+When `has_more` is `true`, the trailer has a `next_cursor` field.
+To get the next page, send the same endpoint a request with only the `cursor` parameter, set to that value.
+The cursor holds every search parameter of the request that returned it, so it's valid only for that search.
+A request with `cursor` and a parameter from [Search query parameters](#search-query-parameters) returns HTTP 400.
+Some clients add their own parameters to every request, so a request with `cursor` can also have parameters that aren't in that list.
+Mimir ignores these parameters, and the response trailer includes a warning that names them.
+
+The cursor is unsigned.
+Mimir validates every field of a cursor in the same way as the parameters of a new request.
+A page from a cursor uses the time range of the first request, so it gets no default time range warning.
+
+The trailer has a warning instead of `next_cursor` when the cursor would exceed 16384 bytes, when the last result isn't valid UTF-8, or when the last result is an empty string.
+
+With `sort_by=score`, the results sort by score, highest first, and then by name or value.
+The cursor resumes after the score and the name or value of the last result.
+In rare cases, a name or value can appear twice in the results or be missing from them.
+
+Upgrade ingesters and store-gateways before queriers.
+A cursor request fails when an earlier ingester or store-gateway returns results without applying the cursor.
+The querier logs a warning that names that instance.
+If Mimir hasn't streamed any results yet, the response is HTTP 500.
+Otherwise, the response is HTTP 200, and the stream ends with an error trailer object.
+During a querier rollout, a cursor request can reach an earlier querier.
+An earlier querier doesn't read `cursor`, so it returns an HTTP 400 error or results that ignore the cursor.
+Before the rename to `search`, `algorithm` and `threshold`, queriers used `search[]`, `search_expr`, `fuzz_alg` and `fuzz_threshold`.
+A querier returns an HTTP 400 error for a cursor from a querier with the other parameter names.
+To continue, send the first request again.
+A querier also ignores the search parameter names of the other version.
+Then `search/metric_names` and `search/label_names` return HTTP 400.
+`search/label_values` returns every value that matches `match[]`, `start` and `end`, up to the `limit`, and only the trailer warning shows that it ignored the search.
 
 #### Search errors
 
@@ -830,6 +1021,9 @@ If an error occurs after one or more result batches have already been streamed, 
 }
 ```
 
+If Mimir applied the `-querier.metadata-default-time-range` default range, the error trailer object also has a `warnings` array with the range warning, because the streamed results come from that range.
+If Mimir ignored an unknown parameter, the error trailer object also has that warning, because the streamed results come from a request without that parameter.
+
 ### Get metric metadata
 
 ```
@@ -839,6 +1033,8 @@ GET <prometheus-http-prefix>/api/v1/metadata
 Prometheus-compatible metric metadata endpoint.
 
 For more information, refer to Prometheus [metric metadata](https://prometheus.io/docs/prometheus/latest/querying/api/#querying-metric-metadata).
+
+With `limit_per_metric=1` and no `limit`, Mimir returns the same record for every request when a metric family has more than one record. Mimir picks the record in the same order as [search metric names](#search-metric-names). The ingesters that answer must hold the same records. With `limit`, the families and their records can change between requests.
 
 Requires [authentication](#authentication).
 
