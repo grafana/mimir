@@ -46,6 +46,7 @@ var (
 	reasonLabelValueTooLong            = globalerror.SeriesLabelValueTooLong.LabelValue()
 	reasonMaxNativeHistogramBuckets    = globalerror.MaxNativeHistogramBuckets.LabelValue()
 	reasonInvalidNativeHistogramSchema = globalerror.InvalidSchemaNativeHistogram.LabelValue()
+	reasonInvalidNativeHistogram       = globalerror.InvalidNativeHistogram.LabelValue()
 	reasonDuplicateLabelNames          = globalerror.SeriesWithDuplicateLabelNames.LabelValue()
 	reasonTooFarInFuture               = globalerror.SampleTooFarInFuture.LabelValue()
 	reasonTooFarInPast                 = globalerror.SampleTooFarInPast.LabelValue()
@@ -271,6 +272,7 @@ type sampleValidationMetrics struct {
 	labelValueTooLong            *prometheus.CounterVec
 	maxNativeHistogramBuckets    *prometheus.CounterVec
 	invalidNativeHistogramSchema *prometheus.CounterVec
+	invalidNativeHistogram       *prometheus.CounterVec
 	duplicateLabelNames          *prometheus.CounterVec
 	tooFarInFuture               *prometheus.CounterVec
 	tooFarInPast                 *prometheus.CounterVec
@@ -290,6 +292,7 @@ func (m *sampleValidationMetrics) deleteUserMetrics(userID string) {
 	m.labelValueTooLong.DeletePartialMatch(filter)
 	m.maxNativeHistogramBuckets.DeletePartialMatch(filter)
 	m.invalidNativeHistogramSchema.DeletePartialMatch(filter)
+	m.invalidNativeHistogram.DeletePartialMatch(filter)
 	m.duplicateLabelNames.DeletePartialMatch(filter)
 	m.tooFarInFuture.DeletePartialMatch(filter)
 	m.tooFarInPast.DeletePartialMatch(filter)
@@ -308,6 +311,7 @@ func (m *sampleValidationMetrics) deleteUserMetricsForGroup(userID, group string
 	m.labelValueTooLong.DeleteLabelValues(userID, group)
 	m.maxNativeHistogramBuckets.DeleteLabelValues(userID, group)
 	m.invalidNativeHistogramSchema.DeleteLabelValues(userID, group)
+	m.invalidNativeHistogram.DeleteLabelValues(userID, group)
 	m.duplicateLabelNames.DeleteLabelValues(userID, group)
 	m.tooFarInFuture.DeleteLabelValues(userID, group)
 	m.tooFarInPast.DeleteLabelValues(userID, group)
@@ -327,6 +331,7 @@ func newSampleValidationMetrics(r prometheus.Registerer) *sampleValidationMetric
 		labelValueTooLong:            validation.DiscardedSamplesCounter(r, reasonLabelValueTooLong),
 		maxNativeHistogramBuckets:    validation.DiscardedSamplesCounter(r, reasonMaxNativeHistogramBuckets),
 		invalidNativeHistogramSchema: validation.DiscardedSamplesCounter(r, reasonInvalidNativeHistogramSchema),
+		invalidNativeHistogram:       validation.DiscardedSamplesCounter(r, reasonInvalidNativeHistogram),
 		duplicateLabelNames:          validation.DiscardedSamplesCounter(r, reasonDuplicateLabelNames),
 		tooFarInFuture:               validation.DiscardedSamplesCounter(r, reasonTooFarInFuture),
 		tooFarInPast:                 validation.DiscardedSamplesCounter(r, reasonTooFarInPast),
@@ -428,6 +433,16 @@ func validateSampleHistogram(m *sampleValidationMetrics, now model.Time, cfg sam
 		return false, fmt.Errorf(invalidSchemaNativeHistogramMsgFormat, s.Schema)
 	}
 
+	if err := validateNativeHistogramStructure(s); err != nil {
+		cat.IncrementDiscardedSamples(ls, 1, reasonInvalidNativeHistogram, now.Time())
+		m.invalidNativeHistogram.WithLabelValues(userID, group).Inc()
+		id, ok := globalerror.MapNativeHistogramErr(err)
+		if !ok {
+			id = globalerror.InvalidNativeHistogram
+		}
+		return false, errors.New(id.Message(fmt.Sprintf("received an invalid native histogram sample: %v, timestamp: %d series: %s", err, s.Timestamp, mimirpb.FromLabelAdaptersToString(ls))))
+	}
+
 	if bucketLimit := cfg.maxNativeHistogramBuckets; bucketLimit > 0 {
 		bucketCount := s.BucketCount()
 		if bucketCount > bucketLimit {
@@ -460,6 +475,13 @@ func validateSampleHistogram(m *sampleValidationMetrics, now model.Time, cfg sam
 	}
 
 	return false, nil
+}
+
+func validateNativeHistogramStructure(s *mimirpb.Histogram) error {
+	if s.IsFloatHistogram() {
+		return mimirpb.FromFloatHistogramProtoToFloatHistogram(s).Validate()
+	}
+	return mimirpb.FromHistogramProtoToHistogram(s).Validate()
 }
 
 // validateExemplar returns an error if the exemplar is invalid.
