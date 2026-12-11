@@ -867,8 +867,9 @@ This endpoint accepts the following parameters, supplied either as URL query par
 - **case_sensitive** - _optional_ - whether term matching is case-sensitive. Defaults to `true`.
 - **sort_by** - _optional_ - the result ordering. The only value is `alpha`, which is the default and sorts alphabetically. Any other value, including `score`, returns an HTTP 400.
 - **sort_dir** - _optional_ - the sort direction. Either `asc` (the default) or `dsc`.
-- **limit** - _optional_ - the maximum number of results in the response. This endpoint has no cursor, so a request can't get the results after the first `limit` results. The trailer has `has_more` set to `true` when more results match. It must be a positive integer. Defaults to `100`, or to the `-querier.max-search-limit` per-tenant limit when that limit is positive and smaller than `100`. When `-querier.max-search-limit` is positive, requests with a larger `limit` return an HTTP 400. Setting `-querier.max-search-limit` to `0` (the default) disables the maximum.
+- **limit** - _optional_ - the maximum number of results in one page. It doesn't limit the total number of results across pages. It must be a positive integer. Defaults to `100`, or to the `-querier.max-search-limit` per-tenant limit when that limit is positive and smaller than `100`. When `-querier.max-search-limit` is positive, requests with a larger `limit` return an HTTP 400. Setting `-querier.max-search-limit` to `0` (the default) disables the maximum.
 - **batch_size** - _optional_ - the maximum number of results carried in each streamed NDJSON batch. Defaults to `100`, and must not exceed `10000`. This parameter controls only the response framing, not the total number of results.
+- **cursor** - _optional_ - the `next_cursor` value from the trailer of the previous page. Refer to [Search pagination](#search-pagination).
 
 Mimir ignores any other parameter, and the response trailer includes a warning that names it.
 If the request fails with HTTP 400, the error message names the unknown parameters instead.
@@ -880,6 +881,7 @@ These requests return an HTTP 400:
 - A request with an `algorithm` other than `substring`, or a `sort_by` other than `alpha`.
 - A request with a `case_sensitive`, `sort_dir`, `limit`, or `batch_size` value that isn't valid.
 - A request with a `limit` larger than `-querier.max-search-limit`, when `-querier.max-search-limit` is positive.
+- A request with a `cursor` that isn't valid, or with `cursor` and another parameter from this list.
 - A request for more than one tenant.
 
 If an ingester runs a version that doesn't support this endpoint, the request fails.
@@ -976,6 +978,7 @@ When `has_more` is `true`, the trailer has a `next_cursor` field.
 To get the next page, send the same endpoint a request with only the `cursor` parameter, set to that value.
 The cursor holds every search parameter of the request that returned it, so it's valid only for that search.
 A request with `cursor` and a parameter from [Search query parameters](#search-query-parameters) returns HTTP 400.
+For `search/metadata`, the parameters are those of [search metadata](#search-metadata).
 Some clients add their own parameters to every request, so a request with `cursor` can also have parameters that aren't in that list.
 Mimir ignores these parameters, and the response trailer includes a warning that names them.
 
