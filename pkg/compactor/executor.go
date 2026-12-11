@@ -276,9 +276,9 @@ func parseLaneRequests(configuredLanes flagext.StringSliceCSV) ([][]*compactorsc
 			seen[lane] = struct{}{}
 			switch lane {
 			case "plan":
-				requests = append(requests, &compactorschedulerpb.LaneRequest{JobType: compactorschedulerpb.JOB_TYPE_PLANNING})
+				requests = append(requests, &compactorschedulerpb.LaneRequest{Lane: compactorschedulerpb.LANE_PLAN})
 			case "compact":
-				requests = append(requests, &compactorschedulerpb.LaneRequest{JobType: compactorschedulerpb.JOB_TYPE_COMPACTION})
+				requests = append(requests, &compactorschedulerpb.LaneRequest{Lane: compactorschedulerpb.LANE_COMPACTION})
 			default:
 				return nil, fmt.Errorf("unknown job type in lane configuration: %q", lane)
 			}
@@ -337,7 +337,7 @@ func (e *schedulerExecutor) run(ctx context.Context, c *MultitenantCompactor) er
 		workerCompactDir := filepath.Join(compactDir, fmt.Sprintf("compact-%d", i))
 		// Only compaction workers write to the compaction directory, so only they perform cleanup
 		cleanup := slices.ContainsFunc(lanes, func(lr *compactorschedulerpb.LaneRequest) bool {
-			return lr.JobType == compactorschedulerpb.JOB_TYPE_COMPACTION
+			return lr.Lane == compactorschedulerpb.LANE_COMPACTION
 		})
 		req := &compactorschedulerpb.LeaseJobRequest{
 			WorkerId:     workerID,

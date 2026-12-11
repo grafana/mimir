@@ -168,27 +168,31 @@ func (p *staticLanePolicy) LanesForRequest(req *compactorschedulerpb.LeaseJobReq
 		// No lanes supplied which means all lanes
 		return p.allLanes, nil
 	}
-	if numLanes > len(p.jobTypes) {
-		return nil, fmt.Errorf("at most %d job types supported, provided %d", len(p.jobTypes), numLanes)
-	}
 
-	jobTypes := make([]compactorschedulerpb.JobType, 0, numLanes)
 	lanes := make([]lane, 0, numLanes)
 	for _, ln := range req.LaneRequests {
-		if slices.Contains(jobTypes, ln.JobType) {
-			return nil, fmt.Errorf("duplicate job type in lane request: %q", ln.JobType.String())
+		l, ok := requestedLane(ln.Lane)
+		if !ok || !slices.Contains(p.allLanes, l) {
+			return nil, fmt.Errorf("unknown lane in lane request: %q", ln.Lane.String())
 		}
-		jobTypes = append(jobTypes, ln.JobType)
-		jobTypeLanes, ok := p.LanesForJobType(ln.JobType)
-		if !ok {
-			return nil, fmt.Errorf("unknown job type in lane request: %q", ln.JobType.String())
+		if slices.Contains(lanes, l) {
+			return nil, fmt.Errorf("duplicate lane in lane request: %q", ln.Lane.String())
 		}
-		// Job types may share lanes, so each lane is only requested once
-		for _, l := range jobTypeLanes {
-			if !slices.Contains(lanes, l) {
-				lanes = append(lanes, l)
-			}
-		}
+		lanes = append(lanes, l)
 	}
 	return lanes, nil
+}
+
+func requestedLane(l compactorschedulerpb.Lane) (lane, bool) {
+	switch l {
+	case compactorschedulerpb.LANE_PLAN:
+		return planLane, true
+	case compactorschedulerpb.LANE_COMPACTION:
+		return compactionLane, true
+	case compactorschedulerpb.LANE_BACKFILL_PHASE_PLAN:
+		return backfillPhasePlanLane, true
+	case compactorschedulerpb.LANE_BACKFILL_WORK:
+		return backfillWorkLane, true
+	}
+	return 0, false
 }
