@@ -1528,3 +1528,38 @@ func TestSchedulerExecutor_SendFinalJobStatus_Interrupted(t *testing.T) {
 		})
 	}
 }
+
+func TestSchedulerExecutor_UpdateJobStatus(t *testing.T) {
+	for jobType, expectRPC := range map[compactorschedulerpb.JobType]string{
+		compactorschedulerpb.JOB_TYPE_PLANNING:                "plan",
+		compactorschedulerpb.JOB_TYPE_COMPACTION:              "compaction",
+		compactorschedulerpb.JOB_TYPE_BACKFILL_PHASE_PLANNING: "plan",
+		compactorschedulerpb.JOB_TYPE_BACKFILL_COMPACTION:     "compaction",
+		compactorschedulerpb.JOB_TYPE_BACKFILL_VALIDATE:       "backfill",
+		compactorschedulerpb.JOB_TYPE_BACKFILL_COPY:           "backfill",
+	} {
+		t.Run(jobType.String(), func(t *testing.T) {
+			var rpc string
+			mock := &mockCompactorSchedulerClient{
+				UpdatePlanJobFunc: func(context.Context, *compactorschedulerpb.UpdatePlanJobRequest) (*compactorschedulerpb.UpdateJobResponse, error) {
+					rpc = "plan"
+					return &compactorschedulerpb.UpdateJobResponse{}, nil
+				},
+				UpdateJobFunc: func(context.Context, *compactorschedulerpb.UpdateCompactionJobRequest) (*compactorschedulerpb.UpdateJobResponse, error) {
+					rpc = "compaction"
+					return &compactorschedulerpb.UpdateJobResponse{}, nil
+				},
+				UpdateBackfillJobFunc: func(context.Context, *compactorschedulerpb.UpdateBackfillJobRequest) (*compactorschedulerpb.UpdateJobResponse, error) {
+					rpc = "backfill"
+					return &compactorschedulerpb.UpdateJobResponse{}, nil
+				},
+			}
+			exec := newTestSchedulerExecutor(t, makeTestCompactorConfig(t), mock)
+
+			err := exec.updateJobStatus(t.Context(), &compactorschedulerpb.JobKey{Id: "job"}, &compactorschedulerpb.JobSpec{Tenant: "test-tenant", JobType: jobType}, compactorschedulerpb.UPDATE_TYPE_IN_PROGRESS)
+			require.NoError(t, err)
+			require.Equal(t, expectRPC, rpc)
+			require.Equal(t, compactorschedulerpb.UPDATE_TYPE_IN_PROGRESS, mock.GetLastUpdate())
+		})
+	}
+}
