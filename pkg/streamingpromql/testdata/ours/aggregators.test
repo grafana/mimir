@@ -779,3 +779,21 @@ eval range from 0 to 10m step 1m sum(some_metric)
 eval range from 0 to 10m step 1m avg(some_metric)
   expect warn
   {} _ _ _ _ _ {{schema:0 sum:5 count:4 buckets:[1 2 1]}} {{schema:0 sum:5 count:4 buckets:[1 2 1]}} {{schema:0 sum:5 count:4 buckets:[1 2 1]}} {{schema:0 sum:5 count:4 buckets:[1 2 1]}} {{schema:0 sum:5 count:4 buckets:[1 2 1]}} {{schema:0 sum:5 count:4 buckets:[1 2 1]}}
+
+clear
+
+# Matcher propagation must not narrow selectors on the count_values label, as count_values sets
+# it to the sample value.
+load 5m
+  propagate_pods{job="a", instance="i1"} 1
+  propagate_pods{job="a", instance="i2"} 2
+  propagate_val{job="a", value="1"}      1
+
+eval instant at 0 count_values without (instance) ("value", propagate_pods) * on(job, value) propagate_val{job="a", value="1"}
+  {job="a", value="1"} 1
+
+eval instant at 0 propagate_val{job="a", value="1"} * on(job, value) count_values without (instance) ("value", propagate_pods)
+  {job="a", value="1"} 1
+
+eval instant at 0 count_values without (instance) ("value", propagate_pods{job="a", value=""}) * on(job, value) propagate_val
+  {job="a", value="1"} 1
