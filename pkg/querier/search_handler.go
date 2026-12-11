@@ -87,6 +87,8 @@ const (
 	searchEndpointLabelNames  = "label_names"
 	searchEndpointLabelValues = "label_values"
 	searchEndpointMetricNames = "metric_names"
+	// Prometheus has no metadata endpoint, so this name is Mimir's own.
+	searchEndpointMetadata = "metadata"
 )
 
 // The trailer warnings for a page that has more results but no next_cursor.
@@ -131,6 +133,7 @@ var searchMetadataRequestParams = map[string]struct{}{
 	"sort_dir":       {},
 	"limit":          {},
 	"batch_size":     {},
+	"cursor":         {},
 }
 
 // Per-(endpoint × score) pools for the per-request batch envelope. The
@@ -287,8 +290,7 @@ type searchRequest struct {
 	includeMetadata bool
 	// labelName is only set for the label-values endpoint; required there.
 	labelName string
-	// cursor is the search that next_cursor resumes. It is nil for the
-	// metadata endpoint, which has no cursor.
+	// cursor is the search that next_cursor resumes.
 	cursor *searchCursor
 }
 
@@ -318,7 +320,7 @@ func parseSearchRequest(r *http.Request, endpoint string, defaultTimeRange time.
 
 	var cursor *searchCursor
 	if _, ok := q["cursor"]; ok {
-		cursor, err = decodeSearchCursor(q, endpoint)
+		cursor, err = decodeSearchCursor(q, endpoint, searchRequestParams)
 		if err != nil {
 			return nil, err
 		}
@@ -574,9 +576,10 @@ type searchCursor struct {
 	IncludeMetadata bool     `json:"include_metadata,omitempty"`
 	Label           string   `json:"label,omitempty"`
 	// Start and End are pointers so that a cursor without them fails: the
-	// request parser does not see them, so a zero value would pass.
-	Start       *int64 `json:"start"`
-	End         *int64 `json:"end"`
+	// request parser does not see them, so a zero value would pass. A metadata
+	// cursor has neither, because metadata has no time range.
+	Start       *int64 `json:"start,omitempty"`
+	End         *int64 `json:"end,omitempty"`
 	Limit       int    `json:"limit"`
 	BatchSize   int    `json:"batch_size"`
 	ResumeAfter string `json:"resume_after"`
@@ -592,13 +595,13 @@ type searchCursor struct {
 // request.
 //
 // Prometheus rejects a cursor request with any other parameter. This function
-// rejects only the parameters in searchRequestParams, because the Grafana
-// Prometheus data source adds its own parameters to every request. The caller
-// names the other parameters in a warning.
-func decodeSearchCursor(form url.Values, endpoint string) (*searchCursor, error) {
+// rejects only the parameters in known, the parameters of the endpoint,
+// because the Grafana Prometheus data source adds its own parameters to every
+// request. The caller names the other parameters in a warning.
+func decodeSearchCursor(form url.Values, endpoint string, known map[string]struct{}) (*searchCursor, error) {
 	var conflicting []string
 	for name := range form {
-		if _, ok := searchRequestParams[name]; ok && name != "cursor" {
+		if _, ok := known[name]; ok && name != "cursor" {
 			conflicting = append(conflicting, name)
 		}
 	}
@@ -635,7 +638,7 @@ func decodeSearchCursor(form url.Values, endpoint string) (*searchCursor, error)
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("invalid cursor: %w", err)
 	}
-	if c.Start == nil || c.End == nil {
+	if endpoint != searchEndpointMetadata && (c.Start == nil || c.End == nil) {
 		return nil, errors.New("invalid cursor: start and end must be set")
 	}
 	if c.Version != searchCursorVersion {
@@ -670,8 +673,8 @@ func decodeSearchCursor(form url.Values, endpoint string) (*searchCursor, error)
 }
 
 // formValues returns the request parameters that the cursor stands for,
-// except start and end, which the caller sets from the exact millisecond
-// values.
+// except start and end. The caller of a time-range endpoint sets them from
+// the exact millisecond values.
 func (c *searchCursor) formValues() url.Values {
 	v := url.Values{
 		"threshold":      {strconv.Itoa(c.Threshold)},
@@ -763,6 +766,21 @@ func parseSearchMetadataRequest(r *http.Request) (_ *searchRequest, err error) {
 		}()
 	}
 
+	var cursor *searchCursor
+	if _, ok := q["cursor"]; ok {
+		cursor, err = decodeSearchCursor(q, searchEndpointMetadata, searchMetadataRequestParams)
+		if err != nil {
+			return nil, err
+		}
+		// See parseSearchRequest.
+		q = cursor.formValues()
+		defer func() {
+			if err != nil {
+				err = fmt.Errorf("invalid cursor: %w", err)
+			}
+		}()
+	}
+
 	// Only the first search value counts, and an empty one counts as absent.
 	expression := q.Get("search")
 	if expression == "" {
@@ -800,6 +818,10 @@ func parseSearchMetadataRequest(r *http.Request) (_ *searchRequest, err error) {
 	if err != nil {
 		return nil, err
 	}
+	if cursor != nil {
+		// See parseSearchRequest.
+		limitSet = false
+	}
 
 	batchSize := searchDefaultBatchSize
 	if v := q.Get("batch_size"); v != "" {
@@ -824,6 +846,13 @@ func parseSearchMetadataRequest(r *http.Request) (_ *searchRequest, err error) {
 	if params.HasTermContaining("\n") {
 		return nil, errors.New("a metadata search term must not contain a newline")
 	}
+	if cursor != nil {
+		// sort_by=score is rejected above, so a metadata cursor has no score.
+		params, err = params.WithCursor(cursor.ResumeAfter, 0)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	return &searchRequest{
 		params:               params,
@@ -832,6 +861,16 @@ func parseSearchMetadataRequest(r *http.Request) (_ *searchRequest, err error) {
 		limitSet:             limitSet,
 		unknownParamsWarning: unknownParamsWarning,
 		batchSize:            batchSize,
+		cursor: &searchCursor{
+			Version:       searchCursorVersion,
+			Endpoint:      searchEndpointMetadata,
+			Search:        expression,
+			Algorithm:     "substring",
+			CaseSensitive: caseSensitive,
+			SortDir:       sortDir,
+			Limit:         limit,
+			BatchSize:     batchSize,
+		},
 	}, nil
 }
 

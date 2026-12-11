@@ -871,7 +871,7 @@ func TestSearchRequestParams_MatchParser(t *testing.T) {
 				if fn, ok := n.Fun.(*ast.Ident); ok && fn.Name == "unknownSearchParamsWarning" && isQ(n.Args[0]) { // unknownSearchParamsWarning(q, known)
 					recognised[n.Args[0].(*ast.Ident)] = true
 				}
-				if fn, ok := n.Fun.(*ast.Ident); ok && fn.Name == "decodeSearchCursor" && isQ(n.Args[0]) { // decodeSearchCursor(q, endpoint)
+				if fn, ok := n.Fun.(*ast.Ident); ok && fn.Name == "decodeSearchCursor" && isQ(n.Args[0]) { // decodeSearchCursor(q, endpoint, known)
 					read["cursor"] = struct{}{}
 					recognised[n.Args[0].(*ast.Ident)] = true
 				}
@@ -3583,4 +3583,344 @@ func TestParseSearchRequest_NewlineAllowedOutsideMetadata(t *testing.T) {
 	req, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/label_names?"+url.Values{"search": {`"a` + "\n" + `b"`}}.Encode()), searchEndpointLabelNames, 0)
 	require.NoError(t, err)
 	assert.True(t, req.params.HasTermContaining("\n"))
+}
+
+// metadataSearchRecorder holds the arguments of the last metadata search of cursorMetadataDistributor.
+type metadataSearchRecorder struct {
+	lastParams *streaminglabelvalues.Params
+	lastHints  *storage.SearchHints
+}
+
+// cursorMetadataDistributor returns a distributor whose metadata search behaves like the ingesters: it applies the
+// search and the cursor of params, then the ordering and the limit of hints, to names. Each name has a gauge record.
+func cursorMetadataDistributor(names []string) (*ingesterMetadataDistributor, *metadataSearchRecorder) {
+	rec := &metadataSearchRecorder{}
+	stored := make(map[string][]scrape.MetricMetadata, len(names))
+	for _, name := range names {
+		stored[name] = []scrape.MetricMetadata{{MetricFamily: name, Type: model.MetricTypeGauge}}
+	}
+	return &ingesterMetadataDistributor{
+		mockDistributor: &mockDistributor{searchMetricsMetadataFn: func(ctx context.Context, params *streaminglabelvalues.Params, hints *storage.SearchHints) storage.SearchResultSet {
+			rec.lastParams, rec.lastHints = params, hints
+			vs, filter, err := streaminglabelvalues.BuildSortedSearch(names, params, hints.OrderBy)
+			if err != nil {
+				return storage.ErrSearchResultSet(err)
+			}
+			results, err := storage.ApplySearchHints(ctx, vs, &storage.SearchHints{Filter: filter, OrderBy: hints.OrderBy, Limit: hints.Limit})
+			if err != nil {
+				return storage.ErrSearchResultSet(err)
+			}
+			return storage.NewSearchResultSetFromSlice(results, nil)
+		}},
+		stored: stored,
+	}, rec
+}
+
+func TestSearchMetadataHandler_CursorPagination(t *testing.T) {
+	for _, dir := range []string{"asc", "dsc"} {
+		t.Run(dir, func(t *testing.T) {
+			want := []string{"a1", "a2", "a3", "a4", "a5"}
+			wantOrder := storage.OrderByValueAsc
+			if dir == "dsc" {
+				slices.Reverse(want)
+				wantOrder = storage.OrderByValueDesc
+			}
+			dist, rec := cursorMetadataDistributor([]string{"a1", "a2", "a3", "a4", "a5", "b1"})
+			h := SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger())
+
+			const path = "/api/v1/search/metadata"
+			records, pages := walkSearchPages(t, h, path, path+"?search=a&limit=2&sort_dir="+dir)
+
+			got := make([]string, 0, len(records))
+			for _, r := range records {
+				got = append(got, r["name"].(string))
+				assert.Equal(t, "gauge", r["type"], "each page has the metadata of its results")
+			}
+			assert.Equal(t, want, got)
+			assert.Equal(t, 3, pages)
+			// The last page resumes after the last name of the page before it.
+			assert.Equal(t, want[3], rec.lastParams.ResumeAfter)
+			assert.Equal(t, "a", rec.lastParams.Expression())
+			assert.Empty(t, rec.lastHints.ResumeAfter, "the cursor travels in params only")
+			assert.Equal(t, 3, rec.lastHints.Limit)
+			assert.Equal(t, wantOrder, rec.lastHints.OrderBy)
+		})
+	}
+}
+
+func TestSearchMetadataHandler_CursorMaxSearchLimit(t *testing.T) {
+	limits := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
+		defaults.MaxSearchLimit = 2
+	})
+	dist, _ := cursorMetadataDistributor([]string{"a1", "a2", "a3", "a4", "a5", "b1"})
+	h := SearchMetadataHandler(dist, enabledSearchConfig(), limits, log.NewNopLogger())
+	const path = "/api/v1/search/metadata"
+	names := func(records []map[string]any) []string {
+		got := make([]string, 0, len(records))
+		for _, r := range records {
+			got = append(got, r["name"].(string))
+		}
+		return got
+	}
+
+	t.Run("no limit pages by the maximum", func(t *testing.T) {
+		// Each next_cursor holds the limit of its page. A cursor with the default limit would fail.
+		records, pages := walkSearchPages(t, h, path, path+"?search=a")
+		assert.Equal(t, []string{"a1", "a2", "a3", "a4", "a5"}, names(records))
+		assert.Equal(t, 3, pages)
+	})
+
+	t.Run("cursor limit above the maximum pages by the maximum", func(t *testing.T) {
+		// The cursor is unsigned, so a client can send any limit in it. The maximum can also drop between
+		// two pages.
+		first, err := parseSearchMetadataRequest(newSearchHandlerRequest(t, path+"?search=a&limit=1000"))
+		require.NoError(t, err)
+		cursor, err := encodeSearchCursor(*first.cursor, "a1", 0)
+		require.NoError(t, err)
+
+		records, pages := walkSearchPages(t, h, path, path+"?cursor="+url.QueryEscape(cursor))
+		assert.Equal(t, []string{"a2", "a3", "a4", "a5"}, names(records))
+		assert.Equal(t, 2, pages)
+	})
+}
+
+func TestSearchMetadataHandler_CursorOfAnotherEndpoint(t *testing.T) {
+	metricNames, err := parseSearchRequest(newSearchHandlerRequest(t, "/api/v1/search/metric_names?search=a"), searchEndpointMetricNames, 0)
+	require.NoError(t, err)
+	metricNamesCursor, err := encodeSearchCursor(*metricNames.cursor, "a1", 0)
+	require.NoError(t, err)
+	metadataReq, err := parseSearchMetadataRequest(newSearchHandlerRequest(t, "/api/v1/search/metadata?search=a"))
+	require.NoError(t, err)
+	metadataCursor, err := encodeSearchCursor(*metadataReq.cursor, "a1", 0)
+	require.NoError(t, err)
+
+	dist := &mockDistributor{searchMetricsMetadataFn: func(context.Context, *streaminglabelvalues.Params, *storage.SearchHints) storage.SearchResultSet {
+		require.Fail(t, "the handler must not search with the cursor of another endpoint")
+		return storage.EmptySearchResultSet()
+	}}
+	for name, tc := range map[string]struct {
+		handler http.Handler
+		target  string
+		wantErr string
+	}{
+		"metric_names cursor on metadata": {
+			handler: SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()),
+			target:  "/api/v1/search/metadata?cursor=" + metricNamesCursor,
+			wantErr: `invalid cursor: issued by "metric_names", not "metadata"`,
+		},
+		// A metadata cursor has no time range, so it fails the start and end check before the endpoint check.
+		"metadata cursor on metric_names": {
+			handler: SearchMetricNamesHandler(newSearchMockQueryable(&searchMockQuerier{}), enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()),
+			target:  "/api/v1/search/metric_names?cursor=" + metadataCursor,
+			wantErr: "invalid cursor: start and end must be set",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			tc.handler.ServeHTTP(w, newSearchHandlerRequest(t, tc.target))
+
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			var got searchErrorEnvelope
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+			assert.Equal(t, searchErrorEnvelope{Status: "error", ErrorType: "bad_data", Error: tc.wantErr}, got)
+		})
+	}
+}
+
+// TestSearchMetadataHandler_CursorWithOtherParameters checks that a metadata cursor request fails with any other
+// parameter in searchMetadataRequestParams, and that it names every other parameter in a warning.
+func TestSearchMetadataHandler_CursorWithOtherParameters(t *testing.T) {
+	dist, rec := cursorMetadataDistributor([]string{"a1", "a2", "a3"})
+	h := SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger())
+	first, err := parseSearchMetadataRequest(newSearchHandlerRequest(t, "/api/v1/search/metadata?search=a&limit=1"))
+	require.NoError(t, err)
+	cursor, err := encodeSearchCursor(*first.cursor, "a1", 0)
+	require.NoError(t, err)
+
+	for name := range searchMetadataRequestParams {
+		if name == "cursor" {
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?"+url.Values{"cursor": {cursor}, name: {"1"}}.Encode()))
+
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			var got searchErrorEnvelope
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+			assert.Equal(t, fmt.Sprintf("cursor and other search parameters are mutually exclusive: %q", name), got.Error)
+		})
+	}
+
+	// start and match[] are parameters of the other search endpoints, so metadata does not read them.
+	t.Run("unknown parameters", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?cursor="+cursor+"&start=1&match[]=up&dashboardUID=x"))
+
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		lines := drainNDJSON(t, w.Body.String())
+		require.Len(t, lines, 2)
+		assert.Equal(t, []any{map[string]any{"name": "a2", "type": "gauge"}}, lines[0]["results"])
+		assert.Equal(t, "a1", rec.lastParams.ResumeAfter)
+		trailer := lines[1]
+		assert.Equal(t, true, trailer["has_more"])
+		assert.NotEmpty(t, trailer["next_cursor"])
+		assert.Equal(t, []any{`ignored unknown parameters: "dashboardUID", "match[]", "start"`}, trailer["warnings"])
+	})
+}
+
+// TestSearchMetadataHandler_CursorNotApplied checks that the error of an ingester that ignores the cursor reaches the
+// client through the metadata enrichment wrapper.
+func TestSearchMetadataHandler_CursorNotApplied(t *testing.T) {
+	errNotApplied := errors.New("an ingester ignored the search cursor, possibly because it runs an older version")
+	var gotParams *streaminglabelvalues.Params
+	dist := &mockDistributor{searchMetricsMetadataFn: func(_ context.Context, params *streaminglabelvalues.Params, _ *storage.SearchHints) storage.SearchResultSet {
+		gotParams = params
+		return storage.ErrSearchResultSet(errNotApplied)
+	}}
+	first, err := parseSearchMetadataRequest(newSearchHandlerRequest(t, "/api/v1/search/metadata?search=a"))
+	require.NoError(t, err)
+	cursor, err := encodeSearchCursor(*first.cursor, "a1", 0)
+	require.NoError(t, err)
+
+	w := httptest.NewRecorder()
+	SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?cursor="+cursor))
+
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	var got searchErrorEnvelope
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	assert.Equal(t, searchErrorEnvelope{Status: "error", ErrorType: "internal", Error: errNotApplied.Error()}, got)
+	require.NotNil(t, gotParams)
+	assert.Equal(t, "a1", gotParams.ResumeAfter)
+}
+
+// TestSearchMetadataHandler_NextCursorOmitted checks the trailer of a page that has more results but cannot carry a
+// cursor.
+func TestSearchMetadataHandler_NextCursorOmitted(t *testing.T) {
+	for name, tc := range map[string]struct {
+		results     []string
+		query       string
+		wantWarning string
+	}{
+		"last name is not UTF-8": {
+			results:     []string{"\xff", "a"},
+			query:       "search=a&limit=1",
+			wantWarning: errSearchCursorNotUTF8.Error(),
+		},
+		"search is not UTF-8": {
+			results:     []string{"a", "b"},
+			query:       "search=%FF&limit=1",
+			wantWarning: errSearchCursorNotUTF8.Error(),
+		},
+		// The search expression has its own smaller cap, so only the last name can make the cursor too large.
+		"cursor too large": {
+			results:     []string{"a" + strings.Repeat("x", maxSearchCursorBytes), "b"},
+			query:       "search=a&limit=1",
+			wantWarning: errSearchCursorTooLarge.Error(),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stored := map[string][]scrape.MetricMetadata{}
+			results := make([]storage.SearchResult, 0, len(tc.results))
+			for _, v := range tc.results {
+				results = append(results, sr(v, 1))
+				stored[v] = []scrape.MetricMetadata{{MetricFamily: v, Type: model.MetricTypeGauge}}
+			}
+			dist := &ingesterMetadataDistributor{
+				mockDistributor: &mockDistributor{searchMetricsMetadataFn: func(context.Context, *streaminglabelvalues.Params, *storage.SearchHints) storage.SearchResultSet {
+					return storage.NewSearchResultSetFromSlice(results, nil)
+				}},
+				stored: stored,
+			}
+			w := httptest.NewRecorder()
+			SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()).ServeHTTP(w, newSearchHandlerRequest(t, "/api/v1/search/metadata?"+tc.query))
+
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			lines := drainNDJSON(t, w.Body.String())
+			trailer := lines[len(lines)-1]
+			assert.Equal(t, true, trailer["has_more"])
+			assert.NotContains(t, trailer, "next_cursor")
+			assert.Equal(t, []any{tc.wantWarning}, trailer["warnings"])
+		})
+	}
+}
+
+func TestParseSearchMetadataRequest_CursorRestoresRequest(t *testing.T) {
+	first, err := parseSearchMetadataRequest(newSearchHandlerRequest(t, "/api/v1/search/metadata?search="+url.QueryEscape("a OR b")+"&case_sensitive=false&algorithm=substring&sort_by=alpha&sort_dir=dsc&limit=5&batch_size=3"))
+	require.NoError(t, err)
+	require.NotNil(t, first.cursor)
+	cursor, err := encodeSearchCursor(*first.cursor, "a_z", 0)
+	require.NoError(t, err)
+
+	next, err := parseSearchMetadataRequest(newSearchHandlerRequest(t, "/api/v1/search/metadata?cursor="+cursor))
+	require.NoError(t, err)
+
+	wantParams, err := first.params.WithCursor("a_z", 0)
+	require.NoError(t, err)
+	assert.Equal(t, wantParams, next.params)
+	assert.Equal(t, first.hints, next.hints)
+	assert.Equal(t, 5, next.limit)
+	assert.Equal(t, 3, next.batchSize)
+	assert.NoError(t, next.unknownParamsWarning)
+	// The cursor of the next page is the same search.
+	assert.Equal(t, first.cursor, next.cursor)
+}
+
+// TestParseSearchMetadataRequest_CursorV1Golden fails when a change to the payload breaks metadata cursors that clients
+// already hold. A metadata cursor has no start and end, because metadata has no time range.
+func TestParseSearchMetadataRequest_CursorV1Golden(t *testing.T) {
+	const payload = `{"v":1,"endpoint":"metadata","search":"a OR b","threshold":0,"algorithm":"substring","case_sensitive":false,"sort_dir":"dsc","include_score":false,"limit":5,"batch_size":3,"resume_after":"a_z"}`
+	golden := base64.RawURLEncoding.EncodeToString([]byte(payload))
+
+	fresh, err := parseSearchMetadataRequest(newSearchHandlerRequest(t, "/api/v1/search/metadata?search="+url.QueryEscape("a OR b")+"&case_sensitive=false&sort_dir=dsc&limit=5&batch_size=3"))
+	require.NoError(t, err)
+	encoded, err := encodeSearchCursor(*fresh.cursor, "a_z", 0)
+	require.NoError(t, err)
+	assert.Equal(t, golden, encoded)
+
+	got, err := parseSearchMetadataRequest(newSearchHandlerRequest(t, "/api/v1/search/metadata?cursor="+golden))
+	require.NoError(t, err)
+	wantParams, err := fresh.params.WithCursor("a_z", 0)
+	require.NoError(t, err)
+	assert.Equal(t, wantParams, got.params)
+	assert.Equal(t, fresh.hints, got.hints)
+	assert.Equal(t, fresh.limit, got.limit)
+	assert.Equal(t, fresh.batchSize, got.batchSize)
+	assert.Equal(t, fresh.cursor, got.cursor)
+}
+
+func TestParseSearchMetadataRequest_CursorErrors(t *testing.T) {
+	enc := func(fields string) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"endpoint":"metadata","threshold":0,"case_sensitive":true,"include_score":false,"limit":10,"batch_size":10,"resume_after":"a1"` + fields + `}`))
+	}
+	for name, tc := range map[string]struct {
+		query   string
+		wantErr string
+	}{
+		"other search parameter and an unknown parameter": {
+			query:   "cursor=" + enc(`,"search":"a","algorithm":"substring","sort_dir":"asc"`) + "&limit=5&start=1",
+			wantErr: `cursor and other search parameters are mutually exclusive: "limit"; ignored unknown parameters: "start"`,
+		},
+		"no search": {
+			query:   "cursor=" + enc(`,"algorithm":"substring","sort_dir":"asc"`),
+			wantErr: "invalid cursor: a search parameter is required",
+		},
+		"other algorithm": {
+			query:   "cursor=" + enc(`,"search":"a","algorithm":"subsequence","sort_dir":"asc"`),
+			wantErr: `invalid cursor: invalid algorithm "subsequence" (allowed: substring)`,
+		},
+		"score order": {
+			query:   "cursor=" + enc(`,"search":"a","algorithm":"substring","sort_by":"score","sort_dir":"","score_after":0.5`),
+			wantErr: "invalid cursor: sort_by=score is not supported by metadata search, because every match scores 1.0",
+		},
+		"newline in a search term": {
+			query:   "cursor=" + enc(`,"search":"\"a\nb\"","algorithm":"substring","sort_dir":"asc"`),
+			wantErr: "invalid cursor: a metadata search term must not contain a newline",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := parseSearchMetadataRequest(newSearchHandlerRequest(t, "/api/v1/search/metadata?"+tc.query))
+			require.EqualError(t, err, tc.wantErr)
+		})
+	}
 }
