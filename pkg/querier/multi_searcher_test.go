@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"testing"
 
@@ -368,6 +369,8 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		}
 		return storage.NewSearchResultSetFromSlice(results, warns)
 	}
+	// noLimit is larger than the number of results in each test.
+	const noLimit = math.MaxInt
 
 	t.Run("empty inner emits nothing, never fetches, and At() is the zero value", func(t *testing.T) {
 		fetched := false
@@ -375,7 +378,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 			fetched = true
 			return nil, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner(""), fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner(""), fetch, 10, noLimit, log.NewNopLogger())
 
 		assert.Equal(t, storage.SearchResult{}, rs.At(), "At() before Next() must be the zero value")
 		require.False(t, rs.Next())
@@ -386,7 +389,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		fetch := func(_ context.Context, _ []string) (map[string]metadata.Metadata, error) {
 			return map[string]metadata.Metadata{"a": md("help a")}, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, noLimit, log.NewNopLogger())
 
 		got := drain(t, rs)
 		require.Len(t, got, 2)
@@ -407,7 +410,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 			}
 			return out, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b", "c", "d", "e"), fetch, 2, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b", "c", "d", "e"), fetch, 2, noLimit, log.NewNopLogger())
 
 		got := drain(t, rs)
 		var vals []string
@@ -436,7 +439,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 					calls = append(calls, append([]string(nil), names...))
 					return nil, nil
 				}
-				rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", tc.vals...), fetch, 10, 0, log.NewNopLogger())
+				rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", tc.vals...), fetch, 10, noLimit, log.NewNopLogger())
 
 				drain(t, rs)
 				assert.Equal(t, [][]string{tc.want}, calls)
@@ -448,7 +451,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
 			return map[string]metadata.Metadata{"b": md("help b"), "c": md("help c"), "d": md("help d")}, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b", "c", "d"), fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b", "c", "d"), fetch, 10, noLimit, log.NewNopLogger())
 
 		got := drain(t, rs)
 		require.Len(t, got, 4)
@@ -474,7 +477,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
 			return fetched, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner(""), fetch, n, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner(""), fetch, n, noLimit, log.NewNopLogger())
 
 		allocs := testing.AllocsPerRun(10, func() { rs.enrich(batch) })
 		// The map allocation count grows with its capacity, so measure it
@@ -527,7 +530,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
 			return nil, errors.New("ingesters unavailable")
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, noLimit, log.NewNopLogger())
 
 		got := drain(t, rs)
 		require.Len(t, got, 2)
@@ -541,7 +544,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
 			return map[string]metadata.Metadata{"a": md("help a")}, errors.New("tenant t2: ingesters unavailable")
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, noLimit, log.NewNopLogger())
 
 		got := drain(t, rs)
 		require.Len(t, got, 2)
@@ -557,7 +560,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 			return nil, errors.New("ingesters unavailable")
 		}
 		inner := newInner("inner warn", "a", "b", "c")
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), inner, fetch, 1, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), inner, fetch, 1, noLimit, log.NewNopLogger())
 
 		require.Len(t, drain(t, rs), 3)
 		assert.ElementsMatch(t, []string{errSearchMetadataFetchFailed.Error(), "inner warn"}, slices.Collect(maps.Keys(rs.Warnings())))
@@ -575,7 +578,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 			}
 			return out, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b", "c", "d"), fetch, 2, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b", "c", "d"), fetch, 2, noLimit, log.NewNopLogger())
 
 		got := drain(t, rs)
 		require.Len(t, got, 4)
@@ -589,7 +592,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
 			return nil, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("inner warn", "a"), fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("inner warn", "a"), fetch, 10, noLimit, log.NewNopLogger())
 
 		_ = drain(t, rs)
 		var warns []string
@@ -609,7 +612,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 			}
 			return out, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), inner, fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), inner, fetch, 10, noLimit, log.NewNopLogger())
 
 		got := drain(t, rs)
 		require.Len(t, got, 1)
@@ -632,7 +635,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 			}
 			return out, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("inner warn", "a", "b", "c", "d", "e"), fetch, 2, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("inner warn", "a", "b", "c", "d", "e"), fetch, 2, noLimit, log.NewNopLogger())
 		rs.requireMetadata = true
 
 		got := drain(t, rs)
@@ -649,7 +652,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
 			return map[string]metadata.Metadata{"a": md("help a")}, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, noLimit, log.NewNopLogger())
 		rs.requireMetadata = true
 
 		got := drain(t, rs)
@@ -666,7 +669,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 			fetched = names
 			return map[string]metadata.Metadata{"queue": {Type: model.MetricTypeCounter, Help: "help queue"}}, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "queue_total"), fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "queue_total"), fetch, 10, noLimit, log.NewNopLogger())
 		rs.requireMetadata = true
 
 		got := drain(t, rs)
@@ -692,7 +695,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
 			return nil, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a"), fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a"), fetch, 10, noLimit, log.NewNopLogger())
 
 		require.Len(t, drain(t, rs), 1)
 		assert.Empty(t, rs.Warnings())

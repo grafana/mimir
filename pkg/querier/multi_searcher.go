@@ -183,7 +183,7 @@ type metadataEnrichingSearchResultSet struct {
 	inner     storage.SearchResultSet
 	fetch     func(ctx context.Context, names []string) (map[string]metadata.Metadata, error)
 	batchSize int
-	// limit is the number of results the handler emits, 0 means no limit.
+	// limit is the number of results the handler emits. It is always positive.
 	limit  int
 	logger log.Logger
 	// requireMetadata is for an endpoint whose results are metric family names and their metadata. The set then
@@ -233,10 +233,7 @@ func (s *metadataEnrichingSearchResultSet) Next() bool {
 	// The handler reads one result past the limit only to detect has_more and
 	// does not emit it, so do not enrich it. When that result is alone in its
 	// batch, this saves a metadata fetch from all ingesters.
-	n := len(s.buf)
-	if s.limit > 0 {
-		n = min(n, max(s.limit-s.readBeforeBatch, 0))
-	}
+	n := min(len(s.buf), max(s.limit-s.readBeforeBatch, 0))
 	s.readBeforeBatch += len(s.buf)
 	if n > 0 {
 		s.enrich(s.buf[:n])
