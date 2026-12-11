@@ -10,9 +10,12 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/scrape"
 
 	"github.com/grafana/mimir/pkg/ingester/client"
+	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/util"
 )
 
@@ -90,6 +93,16 @@ func NewMetadataHandler(m MetadataSupplier) http.Handler {
 		metrics := map[string][]metricMetadata{}
 		for _, m := range resp {
 			ms, ok := metrics[m.MetricFamily]
+			// Ingesters can hold different records of a family, so keep the record that the ingesters also pick,
+			// whatever order the responses arrive in. The API defines no record order, so other limits
+			// keep the arrival order. An order for them needs every record of a family from all ingesters.
+			if limitPerMetric == 1 && len(ms) == 1 {
+				cur := metadata.Metadata{Type: model.MetricType(ms[0].Type), Help: ms[0].Help, Unit: ms[0].Unit}
+				if mimirpb.CompareMetricMetadata(metadata.Metadata{Type: m.Type, Help: m.Help, Unit: m.Unit}, cur) < 0 {
+					ms[0] = metricMetadata{Type: string(m.Type), Help: m.Help, Unit: m.Unit}
+				}
+				continue
+			}
 			// We enforce this both here and in the ingesters. Doing it in the ingesters is
 			// more efficient as it is earlier in the process, but since that one is per user,
 			// we still need to do it here after all the results are merged.
@@ -98,6 +111,12 @@ func NewMetadataHandler(m MetadataSupplier) http.Handler {
 			}
 			if !ok {
 				if limit >= 0 && len(metrics) >= int(limit) {
+					// A later response can still hold a record that orders before the record of a selected family.
+					// This doesn't make the record fixed: with a limit, each ingester picks its families in map order,
+					// so an ingester can leave out a selected family on one request and send it on the next.
+					if limitPerMetric == 1 {
+						continue
+					}
 					break
 				}
 				// Most metrics will only hold 1 copy of the same metadata.

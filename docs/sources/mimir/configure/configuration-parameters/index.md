@@ -2136,8 +2136,8 @@ store_gateway_client:
 
 # (experimental) If set to true, enables the experimental streaming label/value
 # search HTTP endpoints
-# (/api/v1/search/{metric_names,label_names,label_values}). Mirrors Prometheus's
-# experimental.search-api feature gate.
+# (/api/v1/search/{metric_names,label_names,label_values,metadata}). Mirrors
+# Prometheus's experimental.search-api feature gate.
 # CLI flag: -querier.experimental-search-api-enabled
 [experimental_search_api_enabled: <boolean> | default = false]
 
@@ -2316,13 +2316,6 @@ mimir_query_engine:
     # CLI flag: -querier.mimir-query-engine.cardinality-estimation.estimate-update-threshold
     [estimate_update_threshold: <float> | default = 0.1]
 
-    # (experimental) If true, use a cryptographic hash function to generate hash
-    # keys, and don't store the unhashed version of the cache key in each entry.
-    # Only applies if running splitting and caching inside MQE is enabled with
-    # -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results=true.
-    # CLI flag: -querier.mimir-query-engine.cardinality-estimation.use-cryptographic-hash
-    [use_cryptographic_hash: <boolean> | default = false]
-
 ring:
   # The key-value store used to share the hash ring across multiple instances.
   kvstore:
@@ -2423,6 +2416,13 @@ The `frontend` block configures the query-frontend.
 # CLI flag: -query-frontend.query-stats-enabled
 [query_stats_enabled: <boolean> | default = true]
 
+# (experimental) Include process-wide Go heap and runtime memory snapshots
+# before and after each query in query stats logs and histograms. Requires
+# -query-frontend.query-stats-enabled. These snapshots are not per-query
+# allocations or peak memory usage.
+# CLI flag: -query-frontend.query-stats-memory-tracking-enabled
+[query_stats_memory_tracking_enabled: <boolean> | default = false]
+
 # (experimental) Timeout for writing active series responses. 0 means the value
 # from `-server.http-write-timeout` is used.
 # CLI flag: -query-frontend.active-series-write-timeout
@@ -2501,6 +2501,9 @@ The `frontend` block configures the query-frontend.
 # MQE remote execution requests with strong read consistency to their own
 # query-scheduler queue, unless they query only store-gateways. Enable it only
 # after every querier runs with -querier.strong-read-consistency-queue-enabled.
+# With -query-scheduler.preferred-query-component-enabled, enable
+# -query-scheduler.strong-read-consistency-queue-enabled on every
+# query-scheduler before this flag.
 # CLI flag: -query-frontend.strong-read-consistency-queue-enabled
 [strong_read_consistency_queue_enabled: <boolean> | default = false]
 
@@ -2712,6 +2715,33 @@ The `query_scheduler` block configures the query-scheduler.
 # when -query-scheduler.queue-reservation-enabled is true.
 # CLI flag: -query-scheduler.queue-reservation-timeout
 [queue_reservation_timeout: <duration> | default = 5s]
+
+# (experimental) Give each querier worker connection a preferred query component
+# to dequeue from first. The worker ID modulo 4 selects ingester, store-gateway,
+# ingester-and-store-gateway or unknown. When its query component has no request
+# for it, the worker tries the other query components in that order. It starts
+# at the one after its own, with wrap. When disabled, the query component of a
+# worker changes when a query component queue becomes empty or gets its first
+# request. With -query-scheduler.strong-read-consistency-queue-enabled, the
+# modulo is 5 and strong-read-consistency comes before unknown. If
+# -query-frontend.strong-read-consistency-queue-enabled is already on, enable
+# both query-scheduler flags together.
+# CLI flag: -query-scheduler.preferred-query-component-enabled
+[preferred_query_component_enabled: <boolean> | default = false]
+
+# (experimental) Add strong-read-consistency before unknown to the preferred
+# query components of -query-scheduler.preferred-query-component-enabled. The
+# worker ID modulo 5 then selects ingester, store-gateway,
+# ingester-and-store-gateway, strong-read-consistency or unknown. Enable it only
+# after every querier runs with -querier.strong-read-consistency-queue-enabled.
+# That flag raises the minimum to 5 connections to each query-scheduler. With 4
+# connections, no worker of the querier prefers unknown. Enable it before
+# -query-frontend.strong-read-consistency-queue-enabled. With
+# -query-scheduler.preferred-query-component-enabled and without this flag, the
+# query-scheduler files strong-read-consistency requests under unknown. Only
+# applies when -query-scheduler.preferred-query-component-enabled is true.
+# CLI flag: -query-scheduler.strong-read-consistency-queue-enabled
+[strong_read_consistency_queue_enabled: <boolean> | default = false]
 
 # This configures the gRPC client used to report errors back to the
 # query-frontend.
@@ -5034,17 +5064,17 @@ The `limits` block configures default and per-tenant limits imposed by component
 [max_labels_query_length: <duration> | default = 0s]
 
 # (experimental) Default time range for series, label names, label values and
-# search requests that do not specify both start and end. A request with neither
-# start nor end queries from now minus this value to now. A request with only
-# end queries from end minus this value to end. A request with only start
-# queries from start to now. A request with both start and end does not change.
-# The response to a changed request includes a warning that shows the default
-# range. Other limits, such as -store.max-labels-query-length and
-# -querier.max-query-lookback, can make the queried range shorter. 0 to disable.
-# When disabled, the series, label names and label values endpoints use the
-# earliest possible time for a missing start, and the latest possible time for a
-# missing end. The search endpoints then use a default start of one hour before
-# now and a default end of now.
+# search requests, except /api/v1/search/metadata, that do not specify both
+# start and end. A request with neither start nor end queries from now minus
+# this value to now. A request with only end queries from end minus this value
+# to end. A request with only start queries from start to now. A request with
+# both start and end does not change. The response to a changed request includes
+# a warning that shows the default range. Other limits, such as
+# -store.max-labels-query-length and -querier.max-query-lookback, can make the
+# queried range shorter. 0 to disable. When disabled, the series, label names
+# and label values endpoints use the earliest possible time for a missing start,
+# and the latest possible time for a missing end. The search endpoints then use
+# a default start of one hour before now and a default end of now.
 # CLI flag: -querier.metadata-default-time-range
 [metadata_default_time_range: <duration> | default = 0s]
 
@@ -5068,6 +5098,16 @@ The `limits` block configures default and per-tenant limits imposed by component
 # the allowed limit. Set to 0 to disable.
 # CLI flag: -querier.max-label-values-limit
 [max_label_values_limit: <int> | default = 0]
+
+# (experimental) Maximum value of the limit parameter of the experimental search
+# API endpoints
+# (/api/v1/search/{metric_names,label_names,label_values,metadata}). The limit
+# parameter sets the maximum number of results in one page. A request with a
+# larger limit fails with HTTP 400. A request without a limit uses this value
+# when it is less than the default limit of 100. For a request with more than
+# one tenant, the smallest non-zero value applies. 0 to disable.
+# CLI flag: -querier.max-search-limit
+[max_search_limit: <int> | default = 0]
 
 # (advanced) Most recent allowed cacheable result per-tenant, to prevent caching
 # very recent results that might still be in flux.
@@ -5828,9 +5868,11 @@ ruler_alertmanager_client_config:
 # (experimental) Translation strategy to apply in OTLP endpoint for metric and
 # label names. If unspecified (the default), the strategy is derived from
 # -validation.name-validation-scheme and
-# -distributor.otel-metric-suffixes-enabled. Supported values: "",
-# UnderscoreEscapingWithSuffixes, UnderscoreEscapingWithoutSuffixes,
-# NoUTF8EscapingWithSuffixes, NoTranslation.
+# -distributor.otel-metric-suffixes-enabled. If specified, it determines whether
+# metric suffixes are added, and implies UTF-8 name validation if it doesn't
+# escape names; -distributor.otel-metric-suffixes-enabled is then ignored.
+# Supported values: "", UnderscoreEscapingWithSuffixes,
+# UnderscoreEscapingWithoutSuffixes, NoUTF8EscapingWithSuffixes, NoTranslation.
 # CLI flag: -distributor.otel-translation-strategy
 [otel_translation_strategy: <string> | default = ""]
 
@@ -5936,6 +5978,15 @@ kafka:
   # at Kafka 3.9.
   # CLI flag: -ingest-storage.kafka.api-versions-max-version
   [api_versions_max_version: <int> | default = 4]
+
+  # (experimental) The largest size, in bytes, that one fetched Kafka record
+  # batch may decompress to. A bigger batch stops the client from reading its
+  # partition. The default of 2147483647 (2 GiB minus 1 byte) is the highest
+  # value allowed. 0 uses the Kafka client default of 1073741824 (1 GiB).
+  # Consumers that fetch concurrently use their own limit while
+  # ingest-storage.kafka.fetch-concurrency-max is greater than 0.
+  # CLI flag: -ingest-storage.kafka.max-decompress-batch-bytes
+  [max_decompress_batch_bytes: <int> | default = 2147483647]
 
   # (experimental) Mark an agent as slow when its window-average latency exceeds
   # this multiple of the cluster baseline. Only applies when
@@ -6966,6 +7017,24 @@ tsdb:
     # in query execution optimization. 0 to disable.
     # CLI flag: -blocks-storage.tsdb.index-lookup-planning.statistics-collection-frequency
     [statistics_collection_frequency: <duration> | default = 1h]
+
+    # (experimental) How frequently to check whether a tenant's head series
+    # count has grown enough since its statistics were last collected to collect
+    # them again. 0 to disable.
+    # CLI flag: -blocks-storage.tsdb.index-lookup-planning.statistics-change-check-frequency
+    [statistics_change_check_frequency: <duration> | default = 0s]
+
+    # (experimental) Growth of the head series count since the last statistics
+    # collection, as a ratio, at or above which statistics are collected again.
+    # For example, 0.5 collects again when the head grows to 1.5 times its size.
+    # CLI flag: -blocks-storage.tsdb.index-lookup-planning.statistics-change-ratio
+    [statistics_change_ratio: <float> | default = 0.5]
+
+    # (experimental) Minimum growth of the head series count since the last
+    # statistics collection for the change check to collect statistics. 0 for no
+    # minimum.
+    # CLI flag: -blocks-storage.tsdb.index-lookup-planning.statistics-change-min-series
+    [statistics_change_min_series: <int> | default = 0]
 
   offset_catalogue:
     # (experimental) Controls the maintaining of kafka offset catalogue per

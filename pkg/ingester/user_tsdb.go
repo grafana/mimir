@@ -163,12 +163,18 @@ type userTSDB struct {
 	// plannerProvider is optional; if set, it will be used to generate and cache statistics for the user's head block.
 	// Other blocks' stats are immutable and the prometheus TSDB caches them itself.
 	plannerProvider *plannerProvider
+
+	// headSeriesAtLastStatsCollection is the head series count at the last head statistics collection. It is only
+	// accessed by the statistics loop, and by createTSDB before the TSDB is published, so no synchronization is needed.
+	headSeriesAtLastStatsCollection uint64
 }
 
 // generateHeadStatistics generates statistics for this user's head block.
 func (u *userTSDB) generateHeadStatistics() error {
-	// Open head block
-	head := u.prometheusDB().Head()
+	head, ok := u.Head().(prometheusHead)
+	if !ok {
+		return nil
+	}
 	indexReader, err := head.Index()
 	if err != nil {
 		return fmt.Errorf("failed to open TSDB head index reader: %w", err)
@@ -180,6 +186,7 @@ func (u *userTSDB) generateHeadStatistics() error {
 
 	// Generate statistics
 	u.plannerProvider.generateAndStorePlanner(blockMeta, indexReader)
+	u.headSeriesAtLastStatsCollection = blockMeta.Stats.NumSeries
 	return nil
 }
 
@@ -201,15 +208,6 @@ func (u *userTSDB) getIndexLookupPlannerFunc() tsdb.IndexLookupPlannerFunc {
 
 func (u *userTSDB) engine() tenantEngine {
 	return u.db
-}
-
-// prometheusDB is for callers that still depend on Prometheus TSDB internals.
-func (u *userTSDB) prometheusDB() *tsdb.DB {
-	return u.prometheus().db
-}
-
-func (u *userTSDB) prometheus() *prometheusEngine {
-	return u.db.(*prometheusEngine)
 }
 
 // Querier returns a new querier over the data partition for the given time range.
@@ -669,54 +667,39 @@ func (u *userTSDB) takePendingNonOwnedRefs(notAfter time.Time) []storage.SeriesR
 }
 
 func (u *userTSDB) computeOwnedSeries() int {
-	// If no token ranges are assigned, all head series are non-owned.
-	// activeSeries.Clear handles the active-series state; the loop below collects
-	// refs for targeted eviction.
-	allNonOwned := len(u.ownedTokenRanges) == 0
-	if allNonOwned {
+	trackNonOwned := u.cfg.EarlyCompactionNonOwnedSeriesEnabled
+	if len(u.ownedTokenRanges) == 0 {
+		// Clearing all active series needs no per-series deactivation.
 		u.activeSeries.Clear()
+		if trackNonOwned {
+			head := u.Head()
+			nonOwnedRefs := make(map[storage.SeriesRef]struct{}, head.NumSeries())
+			head.Ownership(nil, func(ref storage.SeriesRef) {
+				nonOwnedRefs[ref] = struct{}{}
+			})
+			u.addPendingNonOwnedRefs(nonOwnedRefs)
+		}
+		return 0
 	}
 
-	idx := u.prometheusDB().Head().MustIndex()
+	head := u.Head()
+	idx := mustIndex(head)
 	defer idx.Close()
 
-	count := 0
-	// Build the non-owned snapshot as a map directly so the reconciliation in
-	// addPendingNonOwnedRefs doesn't have to re-hash a slice under the lock.
+	// Build the non-owned snapshot as a map so reconciliation need not re-hash a slice under the lock.
 	var nonOwnedRefs map[storage.SeriesRef]struct{}
-	trackNonOwned := u.cfg.EarlyCompactionNonOwnedSeriesEnabled
 	if trackNonOwned {
 		nonOwnedRefs = make(map[storage.SeriesRef]struct{})
 	}
-
-	u.prometheusDB().Head().ForEachSecondaryHash(func(refs []chunks.HeadSeriesRef, secondaryHashes []uint32) {
-		// Fast path: when no token range is owned every series in this batch is non-owned.
-		// activeSeries.Clear() above already handled the active-series side.
-		if allNonOwned {
-			if trackNonOwned {
-				for _, ref := range refs {
-					nonOwnedRefs[storage.SeriesRef(ref)] = struct{}{}
-				}
-			}
-			return
-		}
-		for i, sh := range secondaryHashes {
-			if u.ownedTokenRanges.IncludesKey(sh) {
-				count++
-				continue
-			}
-			u.activeSeries.Delete(refs[i], idx)
-			if trackNonOwned {
-				nonOwnedRefs[storage.SeriesRef(refs[i])] = struct{}{}
-			}
+	count := head.Ownership(u.ownedTokenRanges, func(ref storage.SeriesRef) {
+		u.activeSeries.Delete(chunks.HeadSeriesRef(ref), idx)
+		if trackNonOwned {
+			nonOwnedRefs[ref] = struct{}{}
 		}
 	})
-
-	// Queue the non-owned refs for targeted eviction by the next compaction-loop iteration.
 	if trackNonOwned {
 		u.addPendingNonOwnedRefs(nonOwnedRefs)
 	}
-
 	return count
 }
 

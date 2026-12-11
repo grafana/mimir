@@ -37,8 +37,9 @@ type testQueueMetrics struct {
 
 // testQueueOptions overrides the defaults of the test queue builders. A zero value keeps them.
 type testQueueOptions struct {
-	logger         log.Logger
-	maxQueueLength *MaxQueueLengthGauge
+	logger                   log.Logger
+	maxQueueLength           *MaxQueueLengthGauge
+	preferredQueueDimensions []string
 }
 
 // newUnstartedTestQueueWith returns a Queue that the caller must start, if it needs dispatcherLoop.
@@ -70,9 +71,10 @@ func newUnstartedTestQueueWith(tb testing.TB, maxOutstandingPerTenant int, opts 
 		m.enqueueDuration,
 		&ReservationMetrics{Slots: m.reservationSlots, Rejected: m.rejectedReservations, IdleSlots: m.idleSlots},
 		&DimensionMetrics{
-			Dequeues:      f.NewCounterVec(prometheus.CounterOpts{Name: "test_dimension_dequeues"}, []string{"dimension"}),
+			Dequeues:      f.NewCounterVec(prometheus.CounterOpts{Name: "test_dimension_dequeues"}, []string{"dimension", "preferred_dimension", "walks"}),
 			NodeDeletions: f.NewCounterVec(prometheus.CounterOpts{Name: "test_dimension_node_deletions"}, []string{"dimension"}),
 		},
+		opts.preferredQueueDimensions,
 	)
 	require.NoError(tb, err)
 	return q, m

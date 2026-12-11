@@ -11,28 +11,131 @@ import (
 	"github.com/grafana/mimir/pkg/mimirpb"
 )
 
+// numSlots is the number of slots of a slot table. A key's slot is the top 16 bits of its mixed hash.
+const numSlots = 1 << 16
+
+// slotTable gives the read compartment of each slot.
+type slotTable [numSlots]uint8
+
 // Router assigns a tenant's metric to a read compartment, based on a hash of the user ID and metric name.
+// The hash selects one of numSlots slots, and a slot table gives the read compartment of the slot.
 type Router struct {
 	numCompartments int
+
+	// from and to are the tables of the read compartment counts before and after a migration epoch.
+	// A series can be in from[slot] or in to[slot], so queries read both. For a static epoch, the two
+	// tables are the same.
+	from, to *slotTable
+
+	// migratedPercent is the percentage of the series of the moving slots that go to to[slot].
+	migratedPercent uint32
 
 	// allReadCompartmentIDs holds every read compartment ID.
 	allReadCompartmentIDs []int
 }
 
-// NewRouter creates a Router for the given number of read compartments.
+// NewRouter creates a Router for a static epoch with the given number of read compartments.
 func NewRouter(numReadCompartments int) *Router {
-	allReadCompartmentIDs := make([]int, numReadCompartments)
-	for id := range allReadCompartmentIDs {
-		allReadCompartmentIDs[id] = id
-	}
-	return &Router{numCompartments: numReadCompartments, allReadCompartmentIDs: allReadCompartmentIDs}
+	return NewEpochRouter(Epoch{Type: EpochTypeStatic, ReadCompartments: numReadCompartments})
 }
 
-// CompartmentForMetric returns the read compartment ID for the given tenant's metric name. The
-// metricName is only hashed and never retained, so it is safe to pass an unsafe (pooled) string.
+// NewEpochRouter creates a Router for the given epoch. The epoch must be valid.
+func NewEpochRouter(epoch Epoch) *Router {
+	r := &Router{}
+	if epoch.Type == EpochTypeMigration {
+		r.numCompartments = epoch.ToReadCompartments
+		r.from = buildSlotTable(epoch.FromReadCompartments)
+		r.to = buildSlotTable(epoch.ToReadCompartments)
+		r.migratedPercent = uint32(epoch.MigratedPercent)
+	} else {
+		r.numCompartments = epoch.ReadCompartments
+		r.from = buildSlotTable(epoch.ReadCompartments)
+		r.to = r.from
+	}
+
+	r.allReadCompartmentIDs = make([]int, r.numCompartments)
+	for id := range r.allReadCompartmentIDs {
+		r.allReadCompartmentIDs[id] = id
+	}
+	return r
+}
+
+// buildSlotTable returns the slot table for n read compartments. It starts with all slots in
+// compartment 0, and adds the compartments one by one. Each new compartment takes slots, from the
+// highest slot down, from the compartments that have more than their new fair share, until it has
+// its own fair share. So going from n to n+1 compartments moves the minimum number of slots, and
+// only into the new compartment. It uses only integers, so it gives the same table on every
+// architecture.
+func buildSlotTable(n int) *slotTable {
+	table := new(slotTable)
+	var count [MaxReadCompartments]int
+	count[0] = numSlots
+
+	for c := 1; c < n; c++ {
+		k := c + 1
+		fairShare := func(id int) int {
+			// When the division has a remainder, the compartments with the lowest IDs get one slot more.
+			if id < numSlots%k {
+				return numSlots/k + 1
+			}
+			return numSlots / k
+		}
+		for s := numSlots - 1; s >= 0 && count[c] < fairShare(c); s-- {
+			if owner := int(table[s]); count[owner] > fairShare(owner) {
+				table[s] = uint8(c)
+				count[owner]--
+				count[c]++
+			}
+		}
+	}
+	return table
+}
+
+// mix32 is the 32-bit finalizer of MurmurHash3. FNV-1 doesn't change the top bits of the hash with
+// the last byte, so without it metric names that differ only in the last byte would share a slot.
+func mix32(h uint32) uint32 {
+	h ^= h >> 16
+	h *= 0x85ebca6b
+	h ^= h >> 13
+	h *= 0xc2b2ae35
+	h ^= h >> 16
+	return h
+}
+
+func slotForMetric(userID, metricName string) uint16 {
+	return uint16(mix32(mimirpb.ShardByMetricName(userID, metricName)) >> 16)
+}
+
+// CompartmentForMetric returns the read compartment ID for the given tenant's metric name, for data
+// that has no series labels, such as metadata. During a migration epoch it returns the compartment
+// of the old count until the migration reaches 100%. The metricName is only hashed and never
+// retained, so it is safe to pass an unsafe (pooled) string.
 func (r *Router) CompartmentForMetric(userID, metricName string) int {
-	hash := mimirpb.ShardByMetricName(userID, metricName)
-	return int(hash % uint32(r.numCompartments))
+	slot := slotForMetric(userID, metricName)
+	if r.migratedPercent >= 100 {
+		return int(r.to[slot])
+	}
+	return int(r.from[slot])
+}
+
+// CompartmentForSeries returns the read compartment ID that a series of the given tenant goes to.
+// During a migration epoch, the series of a moving metric name are split between the compartments of
+// both counts by a hash of the series labels, so a metric name with many series moves step by step.
+// The strings are only hashed and never retained, so it is safe to pass unsafe (pooled) strings.
+func (r *Router) CompartmentForSeries(userID, metricName string, series []mimirpb.LabelAdapter) int {
+	slot := slotForMetric(userID, metricName)
+	from, to := r.from[slot], r.to[slot]
+	switch {
+	case from == to, r.migratedPercent == 0:
+		return int(from)
+	case r.migratedPercent >= 100:
+		return int(to)
+	}
+	// The threshold of each series is fixed, so a series that moves at a lower percentage also moves at a higher one.
+	if mix32(mimirpb.ShardByAllLabelAdapters(userID, series))%100 < r.migratedPercent {
+		return int(to)
+	}
+	return int(from)
 }
 
 // CompartmentsForMatchers returns the read compartments that may hold series matching the given matchers
@@ -42,8 +145,8 @@ func (r *Router) CompartmentForMetric(userID, metricName string) int {
 // It restricts the query using __name__ matchers: an exact equality matcher maps to a single compartment,
 // and a regexp whose match set is enumerable (for example "a|b") maps to the compartments of those names.
 //
-// It assumes a static compartment count: a changing count would shift the metric→compartment mapping
-// and a targeted query could miss data until the rings settle.
+// It covers only the router's epoch: during a migration epoch it returns the compartments of both
+// counts, but a query across epochs needs the compartments of each epoch.
 func (r *Router) CompartmentsForMatchers(userID string, matchers []*labels.Matcher) []int {
 	var (
 		exactName  string
@@ -75,7 +178,7 @@ func (r *Router) CompartmentsForMatchers(userID string, matchers []*labels.Match
 	}
 
 	if exactName != "" {
-		return []int{r.CompartmentForMetric(userID, exactName)}
+		return r.appendCompartmentsForMetric(nil, userID, exactName)
 	}
 	if len(setMatches) == 0 {
 		// The query can't be restricted to a subset of compartments: query all of them.
@@ -84,9 +187,17 @@ func (r *Router) CompartmentsForMatchers(userID string, matchers []*labels.Match
 
 	var compartments []int
 	for _, name := range setMatches {
-		compartments = appendUnique(compartments, r.CompartmentForMetric(userID, name))
+		compartments = r.appendCompartmentsForMetric(compartments, userID, name)
 	}
 	return compartments
+}
+
+// appendCompartmentsForMetric appends the read compartments that may hold series of the given
+// tenant's metric name: one compartment, or two during a migration epoch.
+func (r *Router) appendCompartmentsForMetric(compartments []int, userID, metricName string) []int {
+	slot := slotForMetric(userID, metricName)
+	compartments = appendUnique(compartments, int(r.from[slot]))
+	return appendUnique(compartments, int(r.to[slot]))
 }
 
 // NumCompartments returns the number of read compartments.

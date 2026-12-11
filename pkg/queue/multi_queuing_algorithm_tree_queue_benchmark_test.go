@@ -427,6 +427,7 @@ func TestMultiDimensionalQueueAlgorithmSlowConsumerEffects(t *testing.T) {
 						promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
 						nil,
 						nil,
+						nil,
 					)
 					require.NoError(t, err)
 
