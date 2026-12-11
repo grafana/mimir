@@ -148,7 +148,7 @@ message SearchFilter {
   }
   FuzzAlg fuzz_alg = 3;
   // FuzzThreshold is the minimum fuzzy score expressed as int 0-100,
-  // matching Prometheus PR #18573's fuzz_threshold URL param. The server
+  // matching the threshold URL param of the search API. The server
   // divides by 100 to compare against the matcher's [0,1] score.
   int32 fuzz_threshold = 4;
   // Expression is an optional boolean search expression (AND/OR/NOT, quoting,

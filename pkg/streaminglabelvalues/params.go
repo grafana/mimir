@@ -57,7 +57,7 @@ type Params struct {
 	// FuzzAlg selects the fuzzy algorithm. Zero value is FuzzAlgSubsequence.
 	FuzzAlg FuzzAlg
 	// FuzzThreshold is the minimum fuzzy score expressed as int 0-100,
-	// matching Prometheus PR #18573's fuzz_threshold URL param. Internally
+	// matching the threshold URL param of the search API. Internally
 	// BuildFilter divides by 100 before passing to filter constructors.
 	// Zero accepts any subseq match (Prometheus's default).
 	FuzzThreshold int
