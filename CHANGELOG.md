@@ -19,6 +19,7 @@
 * [ENHANCEMENT] Querier: Add experimental `cortex_querier_blocks_queried_with_deletion_mark_total` metric, counting queried blocks that have a deletion mark but are still queried because the mark is more recent than `-blocks-storage.bucket-store.ignore-deletion-marks-while-querying-delay`. #17695
 * [BUGFIX] Distributor: With the experimental `-distributor.merge-duplicate-timeseries` flag enabled, don't merge timeseries in a way that reorders their samples, which made the ingester drop samples as out of order. A timeseries is no longer merged into an earlier one with the same labels if a timeseries in between has the same labels but a different created timestamp, or if one of them has float samples and the other has native histograms. For example, a native histogram followed by a float staleness marker was ingested with the staleness marker first. #17664
 * [BUGFIX] Distributor: Fix pooled time series keeping references to the buffers of earlier write requests after a label was removed from them in place, for example the HA replica label, labels in `drop_labels`, or labels with empty values. Those buffers could not be garbage collected, which increased distributor memory usage when HA deduplication or `drop_labels` is in use. #17602
+* [BUGFIX] Querier: Return HTTP 400 instead of HTTP 500 from the remote read endpoint when a store-gateway rejects the query because of a limit, such as `-querier.max-fetched-chunks-per-query`. #17404
 
 ### Mixin
 
