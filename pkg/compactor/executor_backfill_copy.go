@@ -8,9 +8,6 @@ import (
 	"github.com/grafana/mimir/pkg/compactor/scheduler/compactorschedulerpb"
 )
 
-func (e *schedulerExecutor) executeBackfillCopyJob(_ context.Context, _ *MultitenantCompactor, spec *compactorschedulerpb.JobSpec) (compactorschedulerpb.UpdateType, error) {
-	if _, _, err := parseBackfillBlockJob(spec.BackfillBlock); err != nil {
-		return compactorschedulerpb.UPDATE_TYPE_ABANDON, err
-	}
+func (e *schedulerExecutor) executeBackfillCopyJob(_ context.Context, _ *MultitenantCompactor, _ *compactorschedulerpb.JobSpec) (compactorschedulerpb.UpdateType, error) {
 	return compactorschedulerpb.UPDATE_TYPE_ABANDON, errBackfillJobNotImplemented
 }

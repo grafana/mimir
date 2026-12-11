@@ -8,9 +8,6 @@ import (
 	"github.com/grafana/mimir/pkg/compactor/scheduler/compactorschedulerpb"
 )
 
-func (e *schedulerExecutor) executeBackfillValidateJob(_ context.Context, _ *MultitenantCompactor, _ string, spec *compactorschedulerpb.JobSpec) (compactorschedulerpb.UpdateType, error) {
-	if _, _, err := parseBackfillBlockJob(spec.BackfillBlock); err != nil {
-		return compactorschedulerpb.UPDATE_TYPE_ABANDON, err
-	}
+func (e *schedulerExecutor) executeBackfillValidateJob(_ context.Context, _ *MultitenantCompactor, _ string, _ *compactorschedulerpb.JobSpec) (compactorschedulerpb.UpdateType, error) {
 	return compactorschedulerpb.UPDATE_TYPE_ABANDON, errBackfillJobNotImplemented
 }

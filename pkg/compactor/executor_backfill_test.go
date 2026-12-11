@@ -9,12 +9,12 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/oklog/ulid/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/thanos-io/objstore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/grafana/mimir/pkg/compactor/backfill"
 	"github.com/grafana/mimir/pkg/compactor/scheduler/compactorschedulerpb"
 )
 
@@ -107,56 +107,18 @@ func TestSchedulerExecutor_UpdateJobStatus(t *testing.T) {
 	}
 }
 
-func TestBackfillStagingBucket(t *testing.T) {
+func TestBackfillDataBucket(t *testing.T) {
 	backfillID := uuid.Must(uuid.NewV7())
 	bkt := objstore.NewInMemBucket()
 	cfgProvider := newMockConfigProvider()
 	c := &MultitenantCompactor{bucketClient: bkt, cfgProvider: cfgProvider}
 
-	require.NoError(t, backfillStagingBucket(c, "test-tenant", backfillID).Upload(t.Context(), backfillValidatedMarkerPath(testBlockID1), strings.NewReader("")))
+	require.NoError(t, backfillDataBucket(c, "test-tenant", backfillID).Upload(t.Context(), backfill.BlockValidatedMarkerPath(testBlockID1), strings.NewReader("")))
 	exists, err := bkt.Exists(t.Context(), "__mimir_cluster/backfill/test-tenant/data/"+backfillID.String()+"/markers/"+testBlockID1.String()+"-validated")
 	require.NoError(t, err)
 	require.True(t, exists)
 
 	cfgProvider.s3SSETypes = map[string]string{"test-tenant": "invalid"}
-	err = backfillStagingBucket(c, "test-tenant", backfillID).Upload(t.Context(), backfillCopiedMarkerPath(testBlockID1), strings.NewReader(""))
+	err = backfillDataBucket(c, "test-tenant", backfillID).Upload(t.Context(), backfill.BlockCopiedMarkerPath(testBlockID1), strings.NewReader(""))
 	require.ErrorContains(t, err, "unable to customise S3 SSE config for tenant test-tenant")
-}
-
-func TestParseBackfillBlockJob(t *testing.T) {
-	backfillID := uuid.Must(uuid.NewV7())
-	for name, tc := range map[string]struct {
-		job       *compactorschedulerpb.BackfillBlockJob
-		expectErr string
-	}{
-		"valid": {
-			job: &compactorschedulerpb.BackfillBlockJob{BackfillId: backfillID[:], BlockId: testBlockID1.Bytes()},
-		},
-		"missing job": {
-			expectErr: errBackfillBlockJobMissing.Error(),
-		},
-		"invalid backfill ID": {
-			job:       &compactorschedulerpb.BackfillBlockJob{BackfillId: []byte{1}, BlockId: testBlockID1.Bytes()},
-			expectErr: "failed to parse backfill ID: invalid UUID (got 1 bytes)",
-		},
-		"backfill ID is not a UUIDv7": {
-			job:       &compactorschedulerpb.BackfillBlockJob{BackfillId: uuid.Nil[:], BlockId: testBlockID1.Bytes()},
-			expectErr: "backfill ID 00000000-0000-0000-0000-000000000000 is not a UUIDv7",
-		},
-		"invalid block ID": {
-			job:       &compactorschedulerpb.BackfillBlockJob{BackfillId: backfillID[:], BlockId: []byte{1}},
-			expectErr: "failed to parse block ID: " + ulid.ErrDataSize.Error(),
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			gotBackfillID, gotBlockID, err := parseBackfillBlockJob(tc.job)
-			if tc.expectErr != "" {
-				require.EqualError(t, err, tc.expectErr)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, backfillID, gotBackfillID)
-			require.Equal(t, testBlockID1, gotBlockID)
-		})
-	}
 }
