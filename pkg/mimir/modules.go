@@ -1025,8 +1025,11 @@ func (t *Mimir) initQueryFrontendTripperware() (serv services.Service, err error
 		eng,
 		opts.CommonOpts,
 		t.QueryFrontendOffsetsReader,
-		middlewareCfg.EnableRemoteExecution,
-		t.Cfg.Frontend.FrontendV2.QueueReservationEnabled,
+		querymiddleware.RemoteExecutionOptions{
+			Enabled:                    middlewareCfg.EnableRemoteExecution,
+			QueueReservationEnabled:    t.Cfg.Frontend.FrontendV2.QueueReservationEnabled,
+			StopEagerLoadingAfterStart: t.Cfg.Frontend.FrontendV2.RemoteExecutionStopEagerLoadingAfterStart,
+		},
 		t.QueryFrontendStreamingEngine,
 		t.Registerer,
 

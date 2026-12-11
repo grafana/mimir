@@ -1323,7 +1323,7 @@ func TestEngineQueryRequestRoundTripperHandler(t *testing.T) {
 	engine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(nil), planner)
 	require.NoError(t, err)
 	codec := newTestCodec()
-	handler := NewEngineQueryRequestRoundTripperHandler(engine, codec, false, logger)
+	handler := NewEngineQueryRequestRoundTripperHandler(engine, codec, RemoteExecutionOptions{}, logger)
 
 	storage := promqltest.LoadedStorage(t, `
 		load 1s
@@ -1615,6 +1615,62 @@ func TestEngineQueryRequestRoundTripperHandler(t *testing.T) {
 	}
 }
 
+func TestEngineQueryRequestRoundTripperHandler_EvaluationScope(t *testing.T) {
+	storage := promqltest.LoadedStorage(t, `
+		load 1s
+			some_metric 0+1x5
+	`)
+	t.Cleanup(func() { storage.Close() })
+
+	opts := streamingpromql.NewTestEngineOpts()
+	planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+	require.NoError(t, err)
+	engine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(nil), planner)
+	require.NoError(t, err)
+
+	req := NewPrometheusInstantQueryRequest("/", nil, 3000, 5*time.Minute, parseQuery(t, "some_metric"), requestoptions.Options{}, nil, "", nil)
+
+	testCases := map[string]struct {
+		remoteExecution RemoteExecutionOptions
+		expectScope     bool
+	}{
+		"no option that needs a scope": {
+			remoteExecution: RemoteExecutionOptions{Enabled: true},
+			expectScope:     false,
+		},
+		"queue reservation enabled": {
+			remoteExecution: RemoteExecutionOptions{Enabled: true, QueueReservationEnabled: true},
+			expectScope:     true,
+		},
+		"stop eager loading after start enabled": {
+			remoteExecution: RemoteExecutionOptions{Enabled: true, StopEagerLoadingAfterStart: true},
+			expectScope:     true,
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			handler := NewEngineQueryRequestRoundTripperHandler(engine, newTestCodec(), testCase.remoteExecution, log.NewNopLogger())
+			contextCapturingStorage := &contextCapturingStorage{inner: storage}
+			handler.(*engineQueryRequestRoundTripperHandler).storage = contextCapturingStorage
+
+			resp, err := handler.Do(t.Context(), req)
+			require.NoError(t, err)
+			resp.(*PrometheusResponseWithFinalizer).Close()
+
+			scope := RemoteExecutionEvaluationScopeFromContext(contextCapturingStorage.ctx)
+			if !testCase.expectScope {
+				require.Nil(t, scope)
+				return
+			}
+
+			require.NotNil(t, scope)
+			_, err = scope.Register()
+			require.ErrorIs(t, err, errRemoteExecutionEvaluationScopeClosed, "Do must close the scope when the evaluation is done")
+		})
+	}
+}
+
 // TestEngineQueryRequestRoundTripperHandler_ClosesQueryOnError verifies that
 // engineQueryRequestRoundTripperHandler.Do leaves no in-flight memory
 // consumption tracker behind, regardless of which return path Do takes.
@@ -1665,7 +1721,7 @@ func TestEngineQueryRequestRoundTripperHandler_ClosesQueryOnError(t *testing.T) 
 			engine, err := streamingpromql.NewEngine(opts, queryMetrics, planner)
 			require.NoError(t, err)
 
-			handler := NewEngineQueryRequestRoundTripperHandler(engine, newTestCodec(), false, log.NewNopLogger())
+			handler := NewEngineQueryRequestRoundTripperHandler(engine, newTestCodec(), RemoteExecutionOptions{}, log.NewNopLogger())
 			handler.(*engineQueryRequestRoundTripperHandler).storage = tc.queryable
 
 			resp, err := handler.Do(context.Background(), req)

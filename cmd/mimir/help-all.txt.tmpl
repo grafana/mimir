@@ -3111,6 +3111,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Maximum number of series to send in a single remote execution response from a querier. (default 128)
   -query-frontend.remote-execution-series-metadata-batch-size uint
     	[experimental] Maximum number of series metadata entries to send in a single remote execution response from a querier. (default 128)
+  -query-frontend.remote-execution-stop-eager-loading-after-start
+    	[experimental] Stop eagerly loading the responses of the remote execution sub-requests of a query evaluation when every sub-request of the evaluation has received the first message of its response. Until then, the query-frontend buffers these responses in full, so that the evaluation cannot wait for a sub-request that cannot get a querier. Requires -query-frontend.enable-remote-execution.
   -query-frontend.results-cache-ttl duration
     	Time to live duration for cached query results. If query falls into out-of-order time window, -query-frontend.results-cache-ttl-for-out-of-order-time-window is used instead. (default 1w)
   -query-frontend.results-cache-ttl-for-cardinality-query duration
