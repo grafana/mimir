@@ -231,31 +231,29 @@ func TestMultiQuerier_SearchLabelNames_TimeRangeShortCircuit(t *testing.T) {
 	assert.Empty(t, vals)
 }
 
-func TestMultiQuerier_SearchLabelNames_LimitClampTriggersWarning(t *testing.T) {
-	distQ := &mockSearchQuerier{namesResults: []storage.SearchResult{searchResult("a", 1.0), searchResult("b", 1.0), searchResult("c", 1.0)}}
+// TestMultiQuerier_Search_IgnoresLabelLimits pins that -querier.max-label-names-limit and
+// -querier.max-label-values-limit do not limit a search. The search handler applies -querier.max-search-limit.
+func TestMultiQuerier_Search_IgnoresLabelLimits(t *testing.T) {
+	results := []storage.SearchResult{searchResult("a", 1.0), searchResult("b", 1.0), searchResult("c", 1.0)}
+	distQ := &mockSearchQuerier{namesResults: results, valuesResults: results}
 	mq := buildSearchTestMultiQuerier(t, distQ, nil, func(l *validation.Limits) {
-		l.MaxLabelNamesLimit = 100
+		l.MaxLabelNamesLimit = 1
+		l.MaxLabelValuesLimit = 1
 	})
+	ctx := user.InjectOrgID(t.Context(), "user-1")
+	hints := &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: 10_000}
 
-	ctx := user.InjectOrgID(context.Background(), "user-1")
-	rs := mq.SearchLabelNames(ctx, nil, &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: 10_000})
-	_, _, warns, err := drainSearchResultSet(t, rs)
-	require.NoError(t, err)
-	require.Len(t, warns, 1, "expected one clamp warning")
-	assert.Contains(t, warns[0], validation.MaxLabelNamesLimitFlag)
-}
-
-func TestMultiQuerier_SearchLabelNames_LimitClampNotTriggered(t *testing.T) {
-	distQ := &mockSearchQuerier{namesResults: []storage.SearchResult{searchResult("a", 1.0)}}
-	mq := buildSearchTestMultiQuerier(t, distQ, nil, func(l *validation.Limits) {
-		l.MaxLabelNamesLimit = 100
-	})
-
-	ctx := user.InjectOrgID(context.Background(), "user-1")
-	rs := mq.SearchLabelNames(ctx, nil, &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: 50})
-	_, _, warns, err := drainSearchResultSet(t, rs)
-	require.NoError(t, err)
-	assert.Empty(t, warns)
+	for name, rs := range map[string]func() storage.SearchResultSet{
+		"label names":  func() storage.SearchResultSet { return mq.SearchLabelNames(ctx, nil, hints) },
+		"label values": func() storage.SearchResultSet { return mq.SearchLabelValues(ctx, "env", nil, hints) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			vals, _, warns, err := drainSearchResultSet(t, rs())
+			require.NoError(t, err)
+			assert.Equal(t, []string{"a", "b", "c"}, vals)
+			assert.Empty(t, warns)
+		})
+	}
 }
 
 func TestMultiQuerier_SearchLabelNames_DedupAcrossSourcesKeepsHighestScoreUnderValueOrder(t *testing.T) {
@@ -309,22 +307,6 @@ func TestMultiQuerier_SearchLabelValues_ForwardsLabelName(t *testing.T) {
 	vals, _, _, err := drainSearchResultSet(t, rs)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"dev", "prod", "staging"}, vals)
-}
-
-func TestMultiQuerier_SearchLabelValues_LimitClampUsesValuesLimit(t *testing.T) {
-	distQ := &mockSearchQuerier{valuesResults: []storage.SearchResult{searchResult("a", 1.0), searchResult("b", 1.0), searchResult("c", 1.0)}}
-	mq := buildSearchTestMultiQuerier(t, distQ, nil, func(l *validation.Limits) {
-		l.MaxLabelValuesLimit = 100
-		l.MaxLabelNamesLimit = 50 // distinct value so we can assert which one fired.
-	})
-
-	ctx := user.InjectOrgID(context.Background(), "user-1")
-	rs := mq.SearchLabelValues(ctx, "env", nil, &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: 10_000})
-	_, _, warns, err := drainSearchResultSet(t, rs)
-	require.NoError(t, err)
-	require.Len(t, warns, 1)
-	assert.Contains(t, warns[0], validation.MaxLabelValuesLimitFlag)
-	assert.NotContains(t, warns[0], validation.MaxLabelNamesLimitFlag)
 }
 
 // TestMultiQuerier_FetchMetricMetadata covers the delegation to the

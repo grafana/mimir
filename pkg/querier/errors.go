@@ -26,11 +26,10 @@ func NewMaxQueryLengthError(actualQueryLen, maxQueryLength time.Duration) valida
 }
 
 // MaxLimitError is the typed clamp warning surfaced when a request limit
-// is reduced by a per-tenant ceiling. Callers that need to react to the
-// clamp specifically — e.g. the streaming search handler deciding
-// has_more — type-assert via errors.As so they can read Flag without
-// re-parsing the message. The embedded validation.LimitError keeps
-// validation.IsLimitError working through errors.As.
+// is reduced by a per-tenant ceiling. A caller can use errors.As to read
+// Flag, Limit and Enforced without parsing the message. The embedded
+// validation.LimitError keeps validation.IsLimitError working through
+// errors.As.
 type MaxLimitError struct {
 	Flag       string
 	Limit      int
