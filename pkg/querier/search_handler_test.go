@@ -2551,6 +2551,23 @@ func TestSearchHandlers_MaxSearchLimit(t *testing.T) {
 				assert.Equal(t, values[:5], got)
 				assert.Equal(t, 3, pages)
 			})
+
+			t.Run("cursor limit above the maximum pages by the maximum", func(t *testing.T) {
+				// The cursor is unsigned, so a client can send any limit in it. The maximum can also drop between
+				// two pages.
+				first, err := parseSearchRequest(newSearchHandlerRequest(t, ep.path+"?"+ep.query+"&limit=1000"), ep.name, 0)
+				require.NoError(t, err)
+				cursor, err := encodeSearchCursor(*first.cursor, "a1", 0)
+				require.NoError(t, err)
+
+				records, pages := walkSearchPages(t, h, ep.path, ep.path+"?cursor="+url.QueryEscape(cursor))
+				got := make([]string, 0, len(records))
+				for _, r := range records {
+					got = append(got, r[ep.key].(string))
+				}
+				assert.Equal(t, values[1:5], got)
+				assert.Equal(t, 2, pages)
+			})
 		})
 	}
 }
