@@ -183,28 +183,28 @@ func testLeaseJobRequest() *compactorschedulerpb.LeaseJobRequest {
 	return &compactorschedulerpb.LeaseJobRequest{
 		WorkerId: "test-compactor",
 		LaneRequests: []*compactorschedulerpb.LaneRequest{
-			{JobType: compactorschedulerpb.JOB_TYPE_COMPACTION},
-			{JobType: compactorschedulerpb.JOB_TYPE_PLANNING},
+			{Lane: compactorschedulerpb.LANE_COMPACTION},
+			{Lane: compactorschedulerpb.LANE_PLAN},
 		},
 	}
 }
 
 func TestParseLaneRequests(t *testing.T) {
-	compaction := compactorschedulerpb.JOB_TYPE_COMPACTION
-	planning := compactorschedulerpb.JOB_TYPE_PLANNING
+	compaction := compactorschedulerpb.LANE_COMPACTION
+	planning := compactorschedulerpb.LANE_PLAN
 
-	jobTypes := func(requests []*compactorschedulerpb.LaneRequest) []compactorschedulerpb.JobType {
-		types := make([]compactorschedulerpb.JobType, len(requests))
+	lanes := func(requests []*compactorschedulerpb.LaneRequest) []compactorschedulerpb.Lane {
+		lanes := make([]compactorschedulerpb.Lane, len(requests))
 		for i, r := range requests {
-			types[i] = r.JobType
+			lanes[i] = r.Lane
 		}
-		return types
+		return lanes
 	}
 
 	cases := map[string]struct {
 		input   flagext.StringSliceCSV
 		wantErr bool
-		workers [][]compactorschedulerpb.JobType
+		workers [][]compactorschedulerpb.Lane
 	}{
 		"no lanes rejected": {
 			input:   flagext.StringSliceCSV{},
@@ -216,22 +216,22 @@ func TestParseLaneRequests(t *testing.T) {
 		},
 		"single worker compaction then planning": {
 			input:   flagext.StringSliceCSV{"compact+plan"},
-			workers: [][]compactorschedulerpb.JobType{{compaction, planning}},
+			workers: [][]compactorschedulerpb.Lane{{compaction, planning}},
 		},
 		"single worker planning only": {
 			input:   flagext.StringSliceCSV{"plan"},
-			workers: [][]compactorschedulerpb.JobType{{planning}},
+			workers: [][]compactorschedulerpb.Lane{{planning}},
 		},
 		"two workers split by lane": {
 			input: flagext.StringSliceCSV{"compact", "plan"},
-			workers: [][]compactorschedulerpb.JobType{
+			workers: [][]compactorschedulerpb.Lane{
 				{compaction},
 				{planning},
 			},
 		},
 		"compaction across multiple workers allowed": {
 			input: flagext.StringSliceCSV{"compact", "compact"},
-			workers: [][]compactorschedulerpb.JobType{
+			workers: [][]compactorschedulerpb.Lane{
 				{compaction},
 				{compaction},
 			},
@@ -244,7 +244,7 @@ func TestParseLaneRequests(t *testing.T) {
 			input:   flagext.StringSliceCSV{"plan+plan"},
 			wantErr: true,
 		},
-		"unknown job type rejected": {
+		"unknown lane rejected": {
 			input:   flagext.StringSliceCSV{"unknown"},
 			wantErr: true,
 		},
@@ -260,7 +260,7 @@ func TestParseLaneRequests(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, result, len(tc.workers))
 			for i, worker := range tc.workers {
-				require.Equal(t, worker, jobTypes(result[i]))
+				require.Equal(t, worker, lanes(result[i]))
 			}
 		})
 	}

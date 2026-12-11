@@ -7173,7 +7173,7 @@ scheduler_client:
   [terminating_final_status_timeout: <duration> | default = 30s]
 
   # (experimental) Lanes to request for each worker goroutine. Each entry is a
-  # '+'-separated list of job types in priority order.
+  # '+'-separated list of lanes in priority order.
   # CLI flag: -compactor.scheduler-client.lanes
   [lanes: <string> | default = "compact+plan,plan"]
 
