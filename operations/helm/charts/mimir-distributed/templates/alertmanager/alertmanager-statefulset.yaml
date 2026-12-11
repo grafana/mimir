@@ -119,12 +119,12 @@ spec:
             name: {{ template "mimir.fullname" . }}-runtime
         {{- if not .Values.alertmanager.persistentVolume.enabled }}
         - name: {{ .Values.alertmanager.persistentVolume.name }}
-          emptyDir: {}
+          {{- toYaml (dict "emptyDir" (.Values.alertmanager.storageEmptyDir | default dict)) | nindent 10 }}
         {{- end }}
         - name: tmp
           emptyDir: {}
         - name: active-queries
-          emptyDir: {}
+          {{- toYaml (dict "emptyDir" (.Values.alertmanager.activeQueriesEmptyDir | default dict)) | nindent 10 }}
         {{- if .Values.alertmanager.fallbackConfig }}
         - name: alertmanager-fallback-config
           configMap:
