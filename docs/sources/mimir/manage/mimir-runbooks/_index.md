@@ -1109,19 +1109,19 @@ How to **investigate**:
 - Check the latest runtime config update (it's likely to be broken)
 - Check Mimir logs to get more details about what's wrong with the config
 
-### MimirInconsistentCompEpochs
+### MimirInconsistentCompartmentEpochs
 
-This alert fires if Mimir instances in the same cluster use different comp epochs after a change of the comp epochs has propagated.
+This alert fires if Mimir instances in the same cluster use different compartment epochs after a change of the compartment epochs has propagated.
 
 The alert ignores a hash while the number of instances that export it changes, and for 1 minute after the hash first appears. When the number of instances for each hash stays the same for 10 minutes and more than one hash remains, the alert fires after 5 more minutes.
 
-The comp epochs are set with `compartments_epochs` in the runtime config. They control which read compartments series are written to and read from. If instances use different comp epochs, they can disagree about where a series is stored, and queries can return incomplete results.
+The compartment epochs are set with `compartments_epochs` in the runtime config. They control which read compartments series are written to and read from. If instances use different compartment epochs, they can disagree about where a series is stored, and queries can return incomplete results.
 
-Each instance exports `cortex_compartments_epochs_hash`, the hash of the comp epochs it loaded. Instances export the hash also when no comp epochs are configured. The alert compares all instances in the cluster, also the instances that don't use the comp epochs. Thus, every instance that loads the runtime config must load the same comp epochs.
+Each instance exports `cortex_compartments_epochs_hash`, the hash of the compartment epochs it loaded. Instances export the hash also when no compartment epochs are configured. The alert compares all instances in the cluster, also the instances that don't use the compartment epochs. Thus, every instance that loads the runtime config must load the same compartment epochs.
 
 How to **investigate**:
 
-- Check how many different comp epochs hashes are reported
+- Check how many different compartment epochs hashes are reported
   ```
   count by (sha256) (cortex_compartments_epochs_hash{namespace="<namespace>"})
   ```
@@ -1129,8 +1129,8 @@ How to **investigate**:
   ```
   cortex_compartments_epochs_hash{namespace="<namespace>",sha256="<unexpected>"}
   ```
-- If the affected instances failed to reload the runtime config, the [MimirBadRuntimeConfig](#mimirbadruntimeconfig) alert also fires. The instances keep the comp epochs they loaded before. Check their logs for errors that start with `compartments_epochs:`.
-- If the affected instances report `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`, they loaded no comp epochs. Check that the `-runtime-config.file` command line argument of these instances includes the file that sets `compartments_epochs`.
+- If the affected instances failed to reload the runtime config, the [MimirBadRuntimeConfig](#mimirbadruntimeconfig) alert also fires. The instances keep the compartment epochs they loaded before. Check their logs for errors that start with `compartments_epochs:`.
+- If the affected instances report `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`, they loaded no compartment epochs. Check that the `-runtime-config.file` command line argument of these instances includes the file that sets `compartments_epochs`.
 - Check if the runtime config has been updated on the affected instances' filesystem.
 
 ### MimirBlockedQueryRuleExpired

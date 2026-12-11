@@ -29,7 +29,7 @@ import (
 	"github.com/grafana/mimir/pkg/util/testkafka"
 )
 
-const compartmentsTestTopicFormat = "comp-<read-compartment-id>"
+const compartmentsTestTopicFormat = "compartment-<read-compartment-id>"
 
 func TestDistributor_Push_ShouldSupportCompartments(t *testing.T) {
 	ctx := user.InjectOrgID(context.Background(), "user")
