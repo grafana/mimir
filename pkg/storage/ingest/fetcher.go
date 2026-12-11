@@ -722,8 +722,10 @@ func (r *ConcurrentFetchers) run(ctx context.Context, wants chan fetchWant, logg
 		for attempt := 0; errBackoff.Ongoing() && w.endOffset > w.startOffset; attempt++ {
 			attemptParentCtx := wantCtx
 			if reachedPartitionEnd {
-				// Keep the context values (e.g. the logger), but don't use the fetchWant span as parent.
-				attemptParentCtx = trace.ContextWithSpanContext(wantCtx, trace.SpanContext{})
+				// Start from the fetcher's context rather than wantCtx: besides the fetchWant span, wantCtx carries
+				// the profiling labels and local root span of the fetchWant trace, which would keep attributing
+				// CPU profiles of the new trace to the ended fetchWant span.
+				attemptParentCtx = trace.ContextWithSpanContext(ctx, trace.SpanContext{})
 			}
 			attemptSpan, ctx := spanlogger.New(attemptParentCtx, logger, tracer, "concurrentFetcher.fetch.attempt")
 			attemptSpan.SetTag("attempt", attempt)

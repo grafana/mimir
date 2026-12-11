@@ -19,6 +19,7 @@ import (
 	"github.com/grafana/dskit/metrics"
 	"github.com/grafana/dskit/services"
 	"github.com/grafana/dskit/test"
+	otelpyroscope "github.com/grafana/otel-profiling-go"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1150,6 +1151,10 @@ func TestConcurrentFetchers_Tracing(t *testing.T) {
 					}
 					assert.False(t, s.Parent().IsValid(), "an attempt linked to the fetchWant span must be a root span")
 					assert.NotEqual(t, firstWant.SpanContext().TraceID(), s.SpanContext().TraceID())
+					// The attempt must also be the root of its own CPU profile, not of the ended fetchWant span's one.
+					profileID, ok := spanAttribute(s, "pyroscope.profile.id")
+					assert.True(t, ok, "an attempt linked to the fetchWant span must be the local root of its profile")
+					assert.Equal(t, s.SpanContext().SpanID().String(), profileID.AsString())
 					rootAttemptsLinkedToFirstWant++
 				}
 			}
@@ -1161,11 +1166,12 @@ func TestConcurrentFetchers_Tracing(t *testing.T) {
 // setupFetcherTestTracer points the package tracer at a span recorder for the duration of the test.
 // The package tracer comes from the global TracerProvider, which binds to the first provider ever set
 // in the process, so setting a new global provider (as setupTestTracerProvider does) doesn't reach it.
+// Like dskit's tracing setup with Pyroscope enabled, the provider is wrapped to label CPU profiles with spans.
 func setupFetcherTestTracer(t *testing.T) *tracetest.SpanRecorder {
 	recorder := tracetest.NewSpanRecorder()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 	prev := tracer
-	tracer = tp.Tracer("pkg/storage/ingest")
+	tracer = otelpyroscope.NewTracerProvider(tp).Tracer("pkg/storage/ingest")
 	t.Cleanup(func() {
 		tracer = prev
 		_ = tp.Shutdown(context.Background())
