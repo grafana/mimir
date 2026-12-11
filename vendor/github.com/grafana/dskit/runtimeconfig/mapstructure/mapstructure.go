@@ -208,6 +208,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1593,6 +1594,78 @@ func (d *Decoder) decodeStruct(name string, data any, val reflect.Value) error {
 	}
 }
 
+// structFieldInfo is the tag-derived, per-type metadata of a struct field.
+type structFieldInfo struct {
+	index     int
+	name      string // Go field name.
+	anonymous bool
+	// key is the map key set by the tag, empty if the tag doesn't set one.
+	key string
+	// keyVal is a cached reflect.ValueOf(key), only valid if key != "".
+	keyVal    reflect.Value
+	hasTag    bool
+	tagSquash bool
+	tagRemain bool
+}
+
+type structFieldsCacheKey struct {
+	typ             reflect.Type
+	tagName         string
+	squashTagOption string
+}
+
+// structFieldsCache caches structFieldInfo per struct type: decoding large maps of structs
+// (eg. per-tenant limits) would otherwise redo the per-field tag lookups for every struct.
+var structFieldsCache sync.Map // map[structFieldsCacheKey][]structFieldInfo
+
+func (d *Decoder) structFields(typ reflect.Type) []structFieldInfo {
+	cacheKey := structFieldsCacheKey{typ, d.config.TagName, d.config.SquashTagOption}
+	if v, ok := structFieldsCache.Load(cacheKey); ok {
+		return v.([]structFieldInfo)
+	}
+
+	infos := make([]structFieldInfo, typ.NumField())
+	for i := range infos {
+		fieldType := typ.Field(i)
+		info := structFieldInfo{index: i, name: fieldType.Name, anonymous: fieldType.Anonymous}
+
+		tagParts := getTagParts(fieldType, d.config.TagName)
+		if len(tagParts) > 1 {
+			for _, tag := range tagParts[1:] {
+				if tag == d.config.SquashTagOption {
+					info.tagSquash = true
+					break
+				}
+				if tag == "remain" {
+					info.tagRemain = true
+					break
+				}
+			}
+		}
+
+		info.key, info.hasTag = getFieldKey(fieldType, d.config.TagName)
+		if info.key != "" {
+			info.keyVal = getStringValue(info.key)
+		}
+		infos[i] = info
+	}
+
+	structFieldsCache.Store(cacheKey, infos)
+	return infos
+}
+
+// decodeField is a struct field to decode, collected by decodeStructFromMap.
+type decodeField struct {
+	name string
+	// nameVal is a cached reflect.ValueOf(name)
+	nameVal reflect.Value
+	val     reflect.Value
+}
+
+// decodeFieldsPool pools decodeStructFromMap's fields slices, otherwise the main source of
+// allocations when decoding many structs with many fields.
+var decodeFieldsPool = sync.Pool{New: func() any { return new([]decodeField) }}
+
 func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) error {
 	dataValType := dataVal.Type()
 	if kind := dataValType.Key().Kind(); kind != reflect.String && kind != reflect.Interface {
@@ -1600,12 +1673,24 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 			fmt.Errorf("needs a map with string keys, has %q keys", kind))
 	}
 
-	dataValKeys := make(map[reflect.Value]struct{})
-	dataValKeysUnused := make(map[any]struct{})
-	for _, dataValKey := range dataVal.MapKeys() {
-		dataValKeys[dataValKey] = struct{}{}
-		dataValKeysUnused[dataValKey.Interface()] = struct{}{}
+	// The input keys are only needed for the case-insensitive search and to track unused keys,
+	// so they're listed lazily.
+	var listDataValKeys func() []reflect.Value
+	{
+		var dataValKeys []reflect.Value
+		dataValKeysListed := false
+		listDataValKeys = func() []reflect.Value {
+			if !dataValKeysListed {
+				dataValKeys = dataVal.MapKeys()
+				dataValKeysListed = true
+			}
+			return dataValKeys
+		}
 	}
+
+	// usedKeys holds the input keys decoded into a field. Unused keys are derived from it at the
+	// end, which is cheaper than maintaining a set of all the input keys.
+	var usedKeys []any
 
 	targetValKeysUnused := make(map[any]struct{})
 
@@ -1617,54 +1702,34 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 	structs := make([]reflect.Value, 1, 5)
 	structs[0] = val
 
-	// Compile the list of all the fields that we're going to be decoding
-	// from all the structs.
-	type field struct {
-		name string
-		// nameVal is a cached reflect.ValueOf(name)
-		nameVal reflect.Value
-		val     reflect.Value
-	}
-
 	// remainField is set to a valid field set with the "remain" tag if
 	// we are keeping track of remaining values.
-	var remainField *field
+	var remainField *decodeField
 
-	fields := []field{}
+	// Compile the list of all the fields that we're going to be decoding
+	// from all the structs.
+	fieldsPtr := decodeFieldsPool.Get().(*[]decodeField)
+	fields := (*fieldsPtr)[:0]
+	defer func() {
+		clear(fields)
+		*fieldsPtr = fields[:0]
+		decodeFieldsPool.Put(fieldsPtr)
+	}()
+
 	for len(structs) > 0 {
 		structVal := structs[0]
 		structs = structs[1:]
 
-		structType := structVal.Type()
-
-		for i := 0; i < structType.NumField(); i++ {
-			fieldType := structType.Field(i)
-			fieldVal := structVal.Field(i)
+		for _, info := range d.structFields(structVal.Type()) {
+			fieldVal := structVal.Field(info.index)
 			if fieldVal.Kind() == reflect.Pointer && fieldVal.Elem().Kind() == reflect.Struct {
 				// Handle embedded struct pointers as embedded structs.
 				fieldVal = fieldVal.Elem()
 			}
 
 			// If "squash" is specified in the tag, we squash the field down.
-			squash := d.config.Squash && fieldVal.Kind() == reflect.Struct && fieldType.Anonymous
-			remain := false
-
-			// We always parse the tags cause we're looking for other tags too
-			tagParts := getTagParts(fieldType, d.config.TagName)
-			if len(tagParts) == 0 {
-				tagParts = []string{""}
-			}
-			for _, tag := range tagParts[1:] {
-				if tag == d.config.SquashTagOption {
-					squash = true
-					break
-				}
-
-				if tag == "remain" {
-					remain = true
-					break
-				}
-			}
+			squash := info.tagSquash || (d.config.Squash && fieldVal.Kind() == reflect.Struct && info.anonymous)
+			remain := !squash && info.tagRemain
 
 			if squash {
 				switch fieldVal.Kind() {
@@ -1682,13 +1747,13 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 						structs = append(structs, fieldVal.Elem())
 					} else {
 						errs = append(errs, newDecodeError(
-							name+"."+fieldType.Name,
+							name+"."+info.name,
 							fmt.Errorf("unsupported type for squashed pointer: %s", fieldVal.Type().Elem().Kind()),
 						))
 					}
 				default:
 					errs = append(errs, newDecodeError(
-						name+"."+fieldType.Name,
+						name+"."+info.name,
 						fmt.Errorf("unsupported type for squash: %s", fieldVal.Kind()),
 					))
 				}
@@ -1697,18 +1762,18 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 
 			// Build our field
 			if remain {
-				remainField = &field{val: fieldVal}
+				remainField = &decodeField{val: fieldVal}
 			} else {
 				// Normal struct field, store it away
-				tagName, hasTagValue := getFieldKey(fieldType, d.config.TagName)
-				if !hasTagValue && d.config.IgnoreUntaggedFields {
+				if !info.hasTag && d.config.IgnoreUntaggedFields {
 					continue
 				}
-				fieldName := tagName
-				if fieldName == "" {
-					fieldName = d.config.MapFieldName(fieldType.Name)
+				if info.key != "" {
+					fields = append(fields, decodeField{info.key, info.keyVal, fieldVal})
+				} else {
+					fieldName := d.config.MapFieldName(info.name)
+					fields = append(fields, decodeField{fieldName, getStringValue(fieldName), fieldVal})
 				}
-				fields = append(fields, field{fieldName, getStringValue(fieldName), fieldVal})
 			}
 		}
 	}
@@ -1721,7 +1786,7 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 		if !rawMapVal.IsValid() {
 			// Do a slower search by iterating over each key and
 			// doing case-insensitive search.
-			for dataValKey := range dataValKeys {
+			for _, dataValKey := range listDataValKeys() {
 				mK, ok := dataValKey.Interface().(string)
 				if !ok {
 					// Not a string key
@@ -1756,8 +1821,8 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 			continue
 		}
 
-		// Delete the key we're using from the unused map so we stop tracking
-		delete(dataValKeysUnused, rawMapKey.Interface())
+		// Stop tracking the key we're using as unused.
+		usedKeys = append(usedKeys, rawMapKey.Interface())
 
 		// If the name is empty string, then we're at the root, and we
 		// don't dot-join the fields.
@@ -1770,12 +1835,18 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 		}
 	}
 
+	// Unused keys are only needed for the remain field, ErrorUnused and metadata.
+	var dataValKeysUnused []any
+	if remainField != nil || d.config.ErrorUnused || d.config.Metadata != nil {
+		dataValKeysUnused = unusedKeys(listDataValKeys(), usedKeys)
+	}
+
 	// If we have a "remain"-tagged field and we have unused keys then
 	// we put the unused keys directly into the remain field.
 	if remainField != nil && len(dataValKeysUnused) > 0 {
 		// Build a map of only the unused values
 		remain := map[any]any{}
-		for key := range dataValKeysUnused {
+		for _, key := range dataValKeysUnused {
 			remain[key] = dataVal.MapIndex(reflect.ValueOf(key)).Interface()
 		}
 
@@ -1791,7 +1862,7 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 
 	if d.config.ErrorUnused && len(dataValKeysUnused) > 0 {
 		keys := make([]string, 0, len(dataValKeysUnused))
-		for rawKey := range dataValKeysUnused {
+		for _, rawKey := range dataValKeysUnused {
 			keys = append(keys, rawKey.(string))
 		}
 		sort.Strings(keys)
@@ -1827,7 +1898,7 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 
 	// Add the unused keys to the list of unused keys if we're tracking metadata
 	if d.config.Metadata != nil {
-		for rawKey := range dataValKeysUnused {
+		for _, rawKey := range dataValKeysUnused {
 			key := rawKey.(string)
 			if name != "" {
 				key = name + "." + key
@@ -1846,6 +1917,32 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 	}
 
 	return nil
+}
+
+// unusedKeys returns the keys that aren't in used.
+func unusedKeys(keys []reflect.Value, used []any) []any {
+	var unused []any
+	// Inputs are usually small, where linear scans beat building a set.
+	if len(used) <= 16 {
+		for _, k := range keys {
+			if ki := k.Interface(); !slices.Contains(used, ki) {
+				unused = append(unused, ki)
+			}
+		}
+		return unused
+	}
+
+	usedSet := make(map[any]struct{}, len(used))
+	for _, k := range used {
+		usedSet[k] = struct{}{}
+	}
+	for _, k := range keys {
+		ki := k.Interface()
+		if _, ok := usedSet[ki]; !ok {
+			unused = append(unused, ki)
+		}
+	}
+	return unused
 }
 
 func isEmptyValue(v reflect.Value) bool {
