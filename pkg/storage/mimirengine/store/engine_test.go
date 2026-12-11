@@ -191,6 +191,15 @@ type differentialOptions struct {
 	maxExemplars int64
 	timely       bool
 	seriesLimit  int
+	// Zero is chunkRangeMs.
+	blockRangeMs int64
+}
+
+func (o differentialOptions) blockRange() int64 {
+	if o.blockRangeMs > 0 {
+		return o.blockRangeMs
+	}
+	return chunkRangeMs
 }
 
 func secondaryHash(lset promlabels.Labels) uint32 {
@@ -200,8 +209,8 @@ func secondaryHash(lset promlabels.Labels) uint32 {
 // openPrometheus opens the reference TSDB in dir, replaying its WAL.
 func openPrometheus(t testing.TB, dir string, opts differentialOptions, callback tsdb.SeriesLifecycleCallback) prometheusHead {
 	promOpts := tsdb.DefaultOptions()
-	promOpts.MinBlockDuration = chunkRangeMs
-	promOpts.MaxBlockDuration = chunkRangeMs
+	promOpts.MinBlockDuration = opts.blockRange()
+	promOpts.MaxBlockDuration = opts.blockRange()
 	promOpts.NoLockfile = true
 	promOpts.IsolationDisabled = true
 	promOpts.EnableExemplarStorage = true
@@ -228,6 +237,7 @@ func openEngine(t testing.TB, dir string, opts differentialOptions, callback tsd
 	engine, err := OpenEngine(dir, "tenant", EngineOptions{
 		Shards:                  4,
 		OutOfOrderTimeWindowMs:  opts.oooWindowMs,
+		BlockRangeMs:            opts.blockRangeMs,
 		MaxExemplars:            opts.maxExemplars,
 		TimelyCompaction:        opts.timely,
 		SeriesLifecycleCallback: callback,
@@ -568,6 +578,8 @@ func compareHeads(t *testing.T, heads [2]headUnderTest, callbacks [2]*recordingC
 				require.NoError(t, set.Err())
 				require.NoError(t, q.Close())
 			}
+			// The engine's lookups see the series with data in the range widened to block ranges.
+			names[0], values[0] = roundWindowLabels(t, heads[0].(prometheusHead), r[0], r[1], heads[1].(*Engine).store.blockRangeMs, "job", matchers...)
 			if !slices.Equal(nonNil(names[0]), nonNil(names[1])) || !slices.Equal(nonNil(values[0]), nonNil(values[1])) {
 				var blocks []string
 				for _, b := range heads[0].(prometheusHead).db.Blocks() {
@@ -744,6 +756,9 @@ func TestEngineMatchesPrometheusHead(t *testing.T) {
 		{oooWindowMs: 2 * chunkRangeMs / 2, maxExemplars: 50},
 		{timely: true, maxExemplars: 1000},
 		{timely: true, oooWindowMs: 20 * 60_000, seriesLimit: 40},
+		// Mimir's ingesters can run shorter block ranges than Prometheus's default.
+		{blockRangeMs: chunkRangeMs / 2},
+		{blockRangeMs: chunkRangeMs / 2, timely: true, oooWindowMs: 20 * 60_000},
 	} {
 		t.Run(fmt.Sprintf("%+v", opts), func(t *testing.T) {
 			for seed := range engineSeeds() {
@@ -1935,4 +1950,46 @@ func TestStreamedQueryScratchLifetime(t *testing.T) {
 	require.NoError(t, first.Close())
 	require.Equal(t, before, got[0].AppendLabels(nil))
 	require.NotEmpty(t, got[0].Chunks)
+}
+
+// roundWindowLabels is what the engine's label lookups over [start, end] answer, from the TSDB's data: the series of
+// the TSDB's head index when the range overlaps the head, and those of its blocks with data in the range widened to
+// block range boundaries. Returns the label names and the values of label.
+func roundWindowLabels(t testing.TB, prom prometheusHead, start, end, rangeMs int64, label string, matchers ...*promlabels.Matcher) (names, values []string) {
+	ctx := t.Context()
+	seen := map[string]promlabels.Labels{}
+	ix, err := prom.Index()
+	require.NoError(t, err)
+	defer ix.Close()
+	var builder promlabels.ScratchBuilder
+	headMin, headMax := prom.MinTime(), prom.MaxTime()
+	if headMin != math.MaxInt64 && end >= headMin && start <= headMax {
+		p, err := tsdb.PostingsForMatchers(ctx, ix, matchers...)
+		require.NoError(t, err)
+		for p.Next() {
+			require.NoError(t, ix.Series(p.At(), &builder, nil))
+			seen[builder.Labels().String()] = builder.Labels()
+		}
+	}
+	dataStart, dataEnd := rangeStart(start, rangeMs), satSub(rangeEnd(end, rangeMs), 1)
+	for _, b := range prom.db.Blocks() {
+		q, err := tsdb.NewBlockChunkQuerier(b, dataStart, dataEnd)
+		require.NoError(t, err)
+		set := q.Select(ctx, false, nil, matchers...)
+		for set.Next() {
+			seen[set.At().Labels().String()] = set.At().Labels()
+		}
+		require.NoError(t, set.Err())
+		require.NoError(t, q.Close())
+	}
+	nameSet, valueSet := map[string]struct{}{}, map[string]struct{}{}
+	for _, lset := range seen {
+		lset.Range(func(l promlabels.Label) {
+			nameSet[l.Name] = struct{}{}
+			if l.Name == label {
+				valueSet[l.Value] = struct{}{}
+			}
+		})
+	}
+	return sortedKeys(nameSet), sortedKeys(valueSet)
 }

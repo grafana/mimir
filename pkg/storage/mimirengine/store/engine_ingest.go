@@ -140,7 +140,7 @@ func (e *Engine) appendFloats(source floatSource, indices, deferred []int, minTi
 	}
 	var (
 		headMaxt     = maxTime
-		minValidTime = appendableMinValidTime(maxTime, minValid)
+		minValidTime = appendableMinValidTime(maxTime, minValid, e.store.blockRangeMs)
 		oooWindow    = e.oooWindow.Load()
 		appender     = &engineAppender{e: e, headMaxt: headMaxt, minValidTime: minValidTime, oooWindow: oooWindow}
 	)
@@ -458,7 +458,7 @@ func (e *Engine) appendFloats(source floatSource, indices, deferred []int, minTi
 						// The usual scrape: one in-order float, which the series' state still allows, so it is
 						// appended without checking it again.
 						sample := accepted[0]
-						result, appendErr := appendFloatInOrder(&entry.series, state.disk, sample.TimestampMs, sample.Value, true)
+						result, appendErr := appendFloatInOrder(&entry.series, state.disk, sample.TimestampMs, sample.Value, true, e.store.blockRangeMs)
 						if appendErr != nil {
 							stop, err = true, appendErr
 						} else if !result.noop {

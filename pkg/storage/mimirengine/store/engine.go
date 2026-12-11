@@ -42,6 +42,9 @@ type EngineOptions struct {
 	Shards int
 	// How long cold data is kept, like the TSDB's block retention.
 	RetentionMs int64
+	// BlockRangeMs is the TSDB's `MinBlockDuration`, the head's chunk range: its compactions, blocks, chunks and appendable window
+	// follow it. Zero is Prometheus's default, two hours.
+	BlockRangeMs int64
 	// Like `tsdb.Options`.
 	OutOfOrderTimeWindowMs int64
 	MaxExemplars           int64
@@ -196,6 +199,7 @@ func OpenEngine(dir, tenantID string, opts EngineOptions) (*Engine, error) {
 		}
 		if restored != nil && len(restored.Store.shards) <= maxShards {
 			e.store = restored.Store
+			e.store.blockRangeMs = blockRangeOf(opts)
 			e.store.guardChunkFiles()
 			if opts.Checkpoints {
 				e.store.DeferRemovals()
@@ -244,6 +248,7 @@ func OpenEngine(dir, tenantID string, opts EngineOptions) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.blockRangeMs = blockRangeOf(opts)
 	e.store = s
 	s.guardChunkFiles()
 	if opts.Checkpoints {
@@ -523,8 +528,8 @@ func (e *Engine) observeOOO(minTime, maxTime int64) {
 
 // appendableMinValidTime is Prometheus's: half a block range behind the head's max time, and
 // never before where the head was last truncated.
-func appendableMinValidTime(maxTime, minValid int64) int64 {
-	return max(satSub(maxTime, chunkRangeMs/2), minValid)
+func appendableMinValidTime(maxTime, minValid, rangeMs int64) int64 {
+	return max(satSub(maxTime, rangeMs/2), minValid)
 }
 
 // AppendableMinValidTime is the oldest in-order sample appenders accept, false until the head has
@@ -534,7 +539,7 @@ func (e *Engine) AppendableMinValidTime() (int64, bool) {
 	if minTime == math.MaxInt64 {
 		return 0, false
 	}
-	return appendableMinValidTime(maxTime, minValid), true
+	return appendableMinValidTime(maxTime, minValid, e.store.blockRangeMs), true
 }
 
 // NumSeries is the head's series count.
@@ -588,14 +593,14 @@ func (e *Engine) compactable() bool {
 		return false
 	}
 	if e.opts.TimelyCompaction {
-		return rangeForTimestamp(minTime) < appendableMinValidTime(maxTime, minValid)
+		return rangeForTimestamp(minTime, e.store.blockRangeMs) < appendableMinValidTime(maxTime, minValid, e.store.blockRangeMs)
 	}
-	return maxTime-minTime > chunkRangeMs/2*3
+	return maxTime-minTime > e.store.blockRangeMs/2*3
 }
 
 // rangeForTimestamp is Prometheus's: the end of the block range of t.
-func rangeForTimestamp(t int64) int64 {
-	return (t/chunkRangeMs)*chunkRangeMs + chunkRangeMs
+func rangeForTimestamp(t, rangeMs int64) int64 {
+	return (t/rangeMs)*rangeMs + rangeMs
 }
 
 // Compact compacts the head's oldest block ranges while the head is compactable, then its
@@ -614,7 +619,7 @@ func (e *Engine) Compact(context.Context) error {
 	compacted := false
 	for e.compactable() {
 		minTime := e.MinTime()
-		e.truncateMemory(minTime, rangeForTimestamp(minTime))
+		e.truncateMemory(minTime, rangeForTimestamp(minTime, e.store.blockRangeMs))
 		compacted = true
 	}
 	if compacted {
@@ -732,6 +737,7 @@ func (e *Engine) compactOOOHead() {
 	if !e.oooWasEnabled.Load() || !e.oooDirty.Swap(false) {
 		return
 	}
+	rangeMs := e.store.blockRangeMs
 	failed := false
 	watermarks := slices.Clone(e.oooWatermarks)
 	compactedFrom, compactedTo := int64(math.MaxInt64), int64(math.MinInt64)
@@ -748,7 +754,7 @@ func (e *Engine) compactOOOHead() {
 			// Out-of-order blocks are aligned on block ranges.
 			if err := splitChunks(series, shard.disk, func(meta ChunkMeta) []int64 {
 				if meta.OutOfOrder && uint64(meta.Ref) >= e.oooWatermarks[index] {
-					return alignedCuts(meta)
+					return alignedCuts(meta, e.store.blockRangeMs)
 				}
 				return nil
 			}); err != nil {
@@ -764,14 +770,14 @@ func (e *Engine) compactOOOHead() {
 					if oooCompactedHook != nil {
 						oooCompactedHook(uint64(chunk.Ref))
 					}
-					for blockMin := rangeStart(chunk.MinTime); blockMin <= chunk.MaxTime; blockMin += chunkRangeMs {
+					for blockMin := rangeStart(chunk.MinTime, rangeMs); blockMin <= chunk.MaxTime; blockMin += rangeMs {
 						byRange[blockMin] = append(byRange[blockMin], entry.hash)
 					}
 				}
 			}
 			// What failed to be flushed is still the out-of-order head's.
 			for _, sample := range series.ooo() {
-				byRange[rangeStart(sample.T)] = append(byRange[rangeStart(sample.T)], entry.hash)
+				byRange[rangeStart(sample.T, rangeMs)] = append(byRange[rangeStart(sample.T, rangeMs)], entry.hash)
 			}
 			series.oooChunked = false
 		}
@@ -797,9 +803,11 @@ func (e *Engine) compactOOOHead() {
 	}
 	// Like Prometheus's, one block per block range of the out-of-order head's data.
 	wrote := false
-	for blockMin := rangeStart(compactedFrom); blockMin <= compactedTo; blockMin += chunkRangeMs {
-		wrote = e.recordBlock(blockMin, blockMin+chunkRangeMs, blockMin+chunkRangeMs, blockOutOfOrder, byRange[blockMin]) || wrote
+	for blockMin := rangeStart(compactedFrom, rangeMs); blockMin <= compactedTo; blockMin += rangeMs {
+		wrote = e.recordBlock(blockMin, blockMin+rangeMs, blockMin+rangeMs, blockOutOfOrder, byRange[blockMin]) || wrote
 	}
+	// The blocks show their series' out-of-order chunks to lookups of their ranges.
+	e.store.rangeLabels.touch(compactedFrom, compactedTo)
 	if wrote {
 		// Retention keeps the chunks compacted from the watermarks the compaction started from for as long as its
 		// blocks.
@@ -995,7 +1003,7 @@ func (e *Engine) headGC() {
 	home.Lock()
 	home.as(phaseHeadGC)
 	if actualMint > t.minTime {
-		appendable := appendableMinValidTime(t.maxTime, t.truncatedTo)
+		appendable := appendableMinValidTime(t.maxTime, t.truncatedTo, e.store.blockRangeMs)
 		if actualMint < appendable {
 			t.minTime, t.headMin, t.truncatedTo = actualMint, actualMint, actualMint
 		} else {
@@ -1184,8 +1192,8 @@ func (e *Engine) compactSelectedLocked(refs []storage.SeriesRef, idle bool) erro
 	if idle {
 		kind = blockIdleEvicted
 	}
-	for blockMin := rangeStart(minTime); blockMin <= maxt; blockMin += chunkRangeMs {
-		blockMax := blockMin + chunkRangeMs
+	for blockMin := rangeStart(minTime, e.store.blockRangeMs); blockMin <= maxt; blockMin += e.store.blockRangeMs {
+		blockMax := blockMin + e.store.blockRangeMs
 		// The series' samples the block holds are the ones they have now, which the head's newest bounds.
 		e.writeBlock(blockMin, blockMax, satAdd(maxt, 1), kind, func(_ int, series *Series) bool {
 			_, ok := selected[series.ref]
@@ -1226,7 +1234,7 @@ func (e *Engine) compactSelectedLocked(refs []storage.SeriesRef, idle bool) erro
 				}
 				if err := splitChunks(series, shard.disk, func(meta ChunkMeta) []int64 {
 					if !meta.OutOfOrder {
-						return alignedCuts(meta)
+						return alignedCuts(meta, e.store.blockRangeMs)
 					}
 					return nil
 				}); err != nil {
@@ -1346,6 +1354,11 @@ func (e *Engine) prune(kept *retained, deadline int64) error {
 		errs = append(errs, shard.disk.TruncateRetained(cutoff, outOfOrderFrom))
 		shard.Unlock()
 	}
+	prunedBefore := cutoff
+	for _, seriesCutoff := range kept.bySeries {
+		prunedBefore = max(prunedBefore, seriesCutoff)
+	}
+	e.store.rangeLabels.pruned(prunedBefore)
 	e.rebuildStalePostings()
 	if len(deleted) > 0 {
 		e.callback.PostDeletion(deleted)
@@ -1474,4 +1487,11 @@ func (e *Engine) freezeScopeOf(t *tenant, leaving map[uint64]labels.Labels) *fre
 	}
 	slices.Sort(groups)
 	return &freezeScope{groups: groups}
+}
+
+func blockRangeOf(opts EngineOptions) int64 {
+	if opts.BlockRangeMs > 0 {
+		return opts.BlockRangeMs
+	}
+	return chunkRangeMs
 }

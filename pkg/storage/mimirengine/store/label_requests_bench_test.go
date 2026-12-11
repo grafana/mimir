@@ -48,12 +48,17 @@ func BenchmarkEngineLabelRequests(b *testing.B) {
 }
 
 func labelRequestHead(t testing.TB, backend string, seriesCount int) headUnderTest {
+	return labelRequestHeadWith(t, backend, seriesCount, 4, 1000)
+}
+
+// labelRequestHeadWith is labelRequestHead with the engine's shards and the series' metric names.
+func labelRequestHeadWith(t testing.TB, backend string, seriesCount, shards, metrics int) headUnderTest {
 	const hour = int64(3_600_000)
 	var head headUnderTest
 	if backend == "prometheus" {
 		head = openPrometheus(t, t.TempDir(), differentialOptions{timely: true}, nil)
 	} else {
-		e, err := OpenEngine(t.TempDir(), "tenant", EngineOptions{Shards: 4, TimelyCompaction: true, IdleEvictionMs: 30 * 60_000, SecondaryHashFunction: secondaryHash})
+		e, err := OpenEngine(t.TempDir(), "tenant", EngineOptions{Shards: shards, TimelyCompaction: true, IdleEvictionMs: 30 * 60_000, SecondaryHashFunction: secondaryHash})
 		require.NoError(t, err)
 		head = e
 	}
@@ -66,9 +71,9 @@ func labelRequestHead(t testing.TB, backend string, seriesCount int) headUnderTe
 				if n%10 == 0 {
 					service = fmt.Sprintf("checkout-%d", n%100)
 				}
-				metric := fmt.Sprintf("metric_%d", n%1000)
+				metric := fmt.Sprintf("metric_%d", n%metrics)
 				if n%5 == 0 {
-					metric = fmt.Sprintf("azure_metric_%d", n%1000)
+					metric = fmt.Sprintf("azure_metric_%d", n%metrics)
 				}
 				lset := promlabels.FromStrings("__name__", metric, "service_name", service, "deployment_cluster", fmt.Sprintf("cluster-%d", n%20), "peer_service", fmt.Sprintf("peer-%d", n%50), "pod", fmt.Sprintf("pod-%d-%d", generation, n))
 				_, err := app.Append(0, lset, 0, int64(generation)*90*60_000+int64(sample)*15*60_000, 1, nil, nil, storage.AppendV2Options{})
@@ -109,12 +114,15 @@ func labelRequestCases() []labelRequestCase {
 func TestEngineLabelRequestsMatchPrometheus(t *testing.T) {
 	heads := []headUnderTest{labelRequestHead(t, "prometheus", 300), labelRequestHead(t, "mimirengine", 300)}
 	cases := labelRequestCases()
-	for _, r := range [][2]int64{{0, 0}, {0, 1}, {3_600_000 - 1, 3_600_000}, {2*3_600_000 - 1, 2 * 3_600_000}, {6*3_600_000 + 1, 7 * 3_600_000}} {
+	for _, r := range [][2]int64{{0, 0}, {0, 1}, {3_600_000 - 1, 3_600_000}, {2*3_600_000 - 1, 2 * 3_600_000}, {6*3_600_000 + 1, 7 * 3_600_000}, {0, 4*3_600_000 - 1}, {5 * 3_600_000, 6 * 3_600_000}} {
 		cases = append(cases, labelRequestCase{name: fmt.Sprint(r), start: r[0], end: r[1]})
+		for _, label := range []string{"__name__", "pod", "deployment_cluster"} {
+			cases = append(cases, labelRequestCase{name: fmt.Sprint(label, r), label: label, start: r[0], end: r[1]})
+		}
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var got [2][]string
+			got := make([][]string, len(heads))
 			for i, h := range heads {
 				q, err := h.Querier(tc.start, tc.end)
 				require.NoError(t, err)
@@ -211,10 +219,9 @@ func TestColdLabelNamesRespectTenantTimeAndBlockMembership(t *testing.T) {
 		window labelWindow
 		want   []string
 	}{
-		{"all", labelWindow{blocks: []emulatedBlock{{minTime: 0, maxTime: 101, series: allHashes}}}, []string{"__name__", "only_a", "only_b", "pod"}},
-		{"old", labelWindow{blocks: []emulatedBlock{{minTime: 0, maxTime: 3, series: oldHashes}}}, []string{"__name__", "only_a", "pod"}},
-		{"gap", labelWindow{}, nil},
-		{"selected", labelWindow{blocks: []emulatedBlock{{minTime: 0, maxTime: 100, series: []uint64{alphaHash}}}}, []string{"__name__", "only_a", "pod"}},
+		{"all", dataWindow(0, 101), []string{"__name__", "only_a", "only_b", "pod"}},
+		{"old", dataWindow(0, 3), []string{"__name__", "only_a", "pod"}},
+		{"gap", dataWindow(10, 20), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := map[string]struct{}{}

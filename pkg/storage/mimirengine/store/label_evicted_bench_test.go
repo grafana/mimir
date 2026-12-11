@@ -29,7 +29,8 @@ func evictedLookupsEngine(tb testing.TB, live, evicted int) (*Engine, int64) {
 		return promlabels.FromStrings("__name__", fmt.Sprintf("idle_metric_%d", n%7), "job", "idle-job", "idle_pod", fmt.Sprintf("idle-%d", n))
 	}
 	for n := range evicted {
-		_, err := app.Append(0, idle(n), 0, now-3_600_000, 1, nil, nil, storage.AppendV2Options{})
+		// Before the block range of now, which the lookups of the last minutes see series by.
+		_, err := app.Append(0, idle(n), 0, now-5_400_000, 1, nil, nil, storage.AppendV2Options{})
 		require.NoError(tb, err)
 	}
 	require.NoError(tb, app.Commit())
@@ -87,6 +88,50 @@ func BenchmarkEngineLabelLookupsWithEvictedSeries(b *testing.B) {
 	}
 }
 
+// BenchmarkEngineMetricNamesWithEvictedSeriesWhileWriting looks up the metric names without matchers while shards hold
+// series that left the head and pushes keep their locks busy, as on an ingester: a lookup that visits the series lets
+// the pushes waiting on a shard through as it goes, and waits for them.
+func BenchmarkEngineMetricNamesWithEvictedSeriesWhileWriting(b *testing.B) {
+	engine, now := evictedLookupsEngine(b, 200_000, 2_000)
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		for at := now + 4*benchInterval; ; at += benchInterval {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			app := engine.Appender(context.Background())
+			for n := range 20_000 {
+				if _, err := app.Append(0, promlabels.FromStrings("__name__", fmt.Sprintf("metric_%d", n%50), "job", fmt.Sprintf("job-%d", n%10), "pod", fmt.Sprintf("pod-%d", n), "instance", fmt.Sprintf("instance-%d", n%500)), 0, at, 1, nil, nil, storage.AppendV2Options{}); err != nil {
+					done <- err
+					return
+				}
+			}
+			if err := app.Commit(); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+	b.ReportAllocs()
+	for b.Loop() {
+		q, err := engine.Querier(now-6*3_600_000, now+4*benchInterval)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, _, err := q.LabelValues(context.Background(), "__name__", nil); err != nil {
+			b.Fatal(err)
+		}
+		_ = q.Close()
+	}
+	b.StopTimer()
+	close(stop)
+	require.NoError(b, <-done)
+}
+
 // pastWindowEngine is a tenant's head after hours of ingestion with series coming and going, compacted every 15
 // minutes as the ingester does: each idle eviction and each head compaction leaves a block of the series it took.
 func pastWindowEngine(tb testing.TB, live int) (*Engine, int64) {
@@ -115,7 +160,7 @@ func pastWindowEngine(tb testing.TB, live int) (*Engine, int64) {
 func BenchmarkEngineLabelLookupsOfAPastWindow(b *testing.B) {
 	engine, now := pastWindowEngine(b, 50_000)
 	w := engine.store.headView().labelWindow(now-7*3_600_000-1_800_000, now-9_000_000)
-	b.Logf("blocks=%d window_blocks=%d head=%v series=%d mint=%d", len(engine.store.headView().blocks), len(w.blocks), w.head, engine.NumSeries(), engine.MinTime())
+	b.Logf("blocks=%d head=%v series=%d mint=%d", len(engine.store.headView().blocks), w.head, engine.NumSeries(), engine.MinTime())
 	for _, lookup := range []string{"names", "__name__", "job"} {
 		b.Run("lookup="+lookup, func(b *testing.B) {
 			b.ReportAllocs()

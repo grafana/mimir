@@ -121,13 +121,19 @@ func searchHash(sorted []uint64, hash uint64) bool {
 // picks none: Prometheus writes no empty block, and reports whether it did. No shard lock is held.
 func (e *Engine) writeBlock(minTime, maxTime, dataEnd int64, kind byte, holds func(shard int, series *Series) bool) bool {
 	var hashes []uint64
+	// An in-order block keeps no series, so one says it isn't empty.
+	oneDoes := kind == blockInOrder
 	for index, shard := range e.store.shards {
+		if oneDoes && len(hashes) > 0 {
+			break
+		}
 		shard.RLock()
 		if t := shard.tenant.Load(); t != nil {
-			t.series.forEach(func(entry *seriesEntry) {
+			t.series.forEachWhile(func(entry *seriesEntry) bool {
 				if holds(index, &entry.series) {
 					hashes = append(hashes, entry.hash)
 				}
+				return !oneDoes || len(hashes) == 0
 			})
 		}
 		shard.RUnlock()
@@ -140,6 +146,11 @@ func (e *Engine) writeBlock(minTime, maxTime, dataEnd int64, kind byte, holds fu
 func (e *Engine) recordBlock(minTime, maxTime, dataEnd int64, kind byte, hashes []uint64) bool {
 	if len(hashes) == 0 {
 		return false
+	}
+	if kind == blockInOrder || kind == blockOutOfOrder {
+		// Nothing looks the series of these up: they are kept for the retention. The retention takes the series of the
+		// early compactions' blocks, and the appends and head lookups find a series the engine evicted idle in theirs.
+		hashes = nil
 	}
 	slices.Sort(hashes)
 	hashes = slices.Compact(hashes)
@@ -159,6 +170,10 @@ func (e *Engine) recordBlock(minTime, maxTime, dataEnd int64, kind byte, hashes 
 		if existing.minTime == minTime && existing.maxTime == maxTime && existing.sameKind(&block) {
 			merged := block
 			merged.series = mergeSortedHashes(existing.series, block.series)
+			if existing.series == nil || block.series == nil {
+				// Some of its series are unknown.
+				merged.series = nil
+			}
 			// Retention counts from when the range was first written, as the TSDB's block of it was at head
 			// compaction: taking each rewrite's time kept a range idle series keep leaving from ever expiring.
 			merged.createdMs = existing.createdMs
@@ -536,9 +551,9 @@ func splitChunks(series *Series, disk *chunks.DiskMapper, cuts func(meta ChunkMe
 
 // alignedCuts are the block range starts inside a chunk: out-of-order and selected series blocks
 // are aligned on block ranges.
-func alignedCuts(meta ChunkMeta) []int64 {
+func alignedCuts(meta ChunkMeta, rangeMs int64) []int64 {
 	var cuts []int64
-	for boundary := rangeStart(meta.MinTime) + chunkRangeMs; boundary <= meta.MaxTime; boundary += chunkRangeMs {
+	for boundary := rangeStart(meta.MinTime, rangeMs) + rangeMs; boundary <= meta.MaxTime; boundary += rangeMs {
 		cuts = append(cuts, boundary)
 	}
 	return cuts

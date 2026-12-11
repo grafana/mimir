@@ -4,7 +4,9 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -339,20 +341,48 @@ func TestColdPostingsByNameRange(t *testing.T) {
 }
 
 // A shard over its block target still writes a block with chunks retention no longer keeps again, before merging: new
-// blocks keep a shard over its target, and the expired chunks of its others stayed on disk.
+// blocks keep a shard over its target, and the expired chunks of its others stayed on disk. The rewrite merges the
+// blocks next to it: rewrites of one block at a time took every merge of a shard whose blocks all had expired chunks.
 func TestColdRewritesExpiredBlocksBeforeMerging(t *testing.T) {
 	var c coldState
 	for i := range coldTargetBlocks + 2 {
-		c.blocks = append(c.blocks, &coldBlock{minTime: int64(1000 + i), maxTime: 5000, retainedTo: 1000})
+		c.blocks = append(c.blocks, &coldBlock{minTime: int64(1000 + i), maxTime: 5000, retainedTo: 1000, data: make([]byte, 10)})
 	}
 	c.blocks[3].minTime, c.blocks[3].retainedTo = 100, 0
+	c.blocks[2].data = make([]byte, 100)
 	from, to, ok := c.pickMerge(1000)
 	require.True(t, ok)
-	require.Equal(t, [2]int{3, 4}, [2]int{from, to}, "the block with chunks before the cutoff")
+	require.Equal(t, [2]int{3, 6}, [2]int{from, to}, "the block with chunks before the cutoff, with the smallest blocks next to it")
 	c.blocks[3].retainedTo = 1000
 	from, to, ok = c.pickMerge(1000)
 	require.True(t, ok)
 	require.Greater(t, to-from, 1, "a merge, once it was written with the cutoff")
+
+	// At its target, a shard's rewrite is of the block alone.
+	c.blocks = c.blocks[:coldTargetBlocks]
+	c.blocks[1].minTime, c.blocks[1].retainedTo = 100, 0
+	from, to, ok = c.pickMerge(1000)
+	require.True(t, ok)
+	require.Equal(t, [2]int{1, 2}, [2]int{from, to})
+}
+
+// A shard whose every block has expired chunks at each compaction, as a large tenant's do, gets down to its target with
+// the merges a compaction has.
+func TestColdRewritesMergeAShardDownToItsTarget(t *testing.T) {
+	var c coldState
+	for i := range 80 {
+		c.blocks = append(c.blocks, &coldBlock{minTime: 0, maxTime: 5000, retainedTo: int64(i), data: make([]byte, 10)})
+	}
+	for cutoff := int64(100); len(c.blocks) > coldTargetBlocks; cutoff++ {
+		require.Less(t, cutoff, int64(200), "blocks left: %d", len(c.blocks))
+		// A compaction's merges, each of which the retention's cutoff has moved past again.
+		for range coldMergesPerCompaction {
+			from, to, ok := c.pickMerge(cutoff)
+			require.True(t, ok)
+			merged := &coldBlock{minTime: 0, maxTime: 5000, retainedTo: cutoff, data: make([]byte, 10*(to-from))}
+			c.blocks = slices.Concat(c.blocks[:from], []*coldBlock{merged}, c.blocks[to:])
+		}
+	}
 }
 
 func TestColdMatchMask(t *testing.T) {
@@ -492,4 +522,82 @@ func TestColdMatchMaskConcurrentEviction(t *testing.T) {
 	}
 	wg.Wait()
 	require.False(t, failed.Load(), "cached verdicts must belong to the returned candidate list")
+}
+
+// BenchmarkSelectOverColdBlocks is a select of a few series of one metric, of shards whose cold blocks are merged down to
+// so many, of the same series: past as many as a shard's layout has room for, each select looks at every block for the
+// metric, which a large tenant's shards had it do past 64 when retention rewrites took every merge.
+func BenchmarkSelectOverColdBlocks(b *testing.B) {
+	for _, blocks := range []int{1, coldTargetBlocks, 64, 88, maxLayoutBlocks + 24} {
+		b.Run(fmt.Sprintf("blocks=%d", blocks), func(b *testing.B) {
+			previous, small := coldMergesPerCompaction, coldSmallSeries
+			// A large tenant's blocks: none small, and the merges taken by retention rewrites.
+			coldMergesPerCompaction, coldSmallSeries = 0, 0
+			b.Cleanup(func() { coldMergesPerCompaction, coldSmallSeries = previous, small })
+			engine, err := OpenEngine(b.TempDir(), "tenant", EngineOptions{Shards: 16, TimelyCompaction: true, BlockRangeMs: 10 * 60_000, SecondaryHashFunction: secondaryHash})
+			require.NoError(b, err)
+			b.Cleanup(func() { _ = engine.Close() })
+			const step, live, written = 10 * 60_000, 2_000, maxLayoutBlocks + 24
+			at := int64(0)
+			// Pods replaced every step leave the head for a new cold block of each shard at each head compaction, every
+			// step with a block range as long.
+			for round := 0; len(engine.store.shards[0].cold.blocks) < written; round++ {
+				require.Less(b, round, 4*written)
+				app := engine.Appender(b.Context())
+				for n := range live {
+					lset := promlabels.FromStrings("__name__", fmt.Sprintf("metric_%d", n%200), "job", fmt.Sprintf("job-%d", n%10), "pod", fmt.Sprintf("pod-%d-%d", n, (n+round*live/20)/live))
+					_, err := app.Append(0, lset, 0, at, 1, nil, nil, storage.AppendV2Options{})
+					require.NoError(b, err)
+				}
+				require.NoError(b, app.Commit())
+				require.NoError(b, engine.Compact(b.Context()))
+				at += step
+			}
+			for _, shard := range engine.store.shards {
+				shard.Lock()
+				for len(shard.cold.blocks) > blocks {
+					// The oldest blocks merged into one, as many as leaves blocks.
+					require.NoError(b, shard.cold.merge(0, min(len(shard.cold.blocks)-blocks+1, len(shard.cold.blocks))))
+				}
+				shard.Unlock()
+			}
+			b.ReportMetric(float64(len(engine.store.shards[0].cold.blocks)), "blocks/shard")
+			n := 0
+			b.ReportAllocs()
+			for b.Loop() {
+				q, err := engine.ChunkQuerier(at-60*60_000, at)
+				if err != nil {
+					b.Fatal(err)
+				}
+				set := q.Select(b.Context(), true, nil, promlabels.MustNewMatcher(promlabels.MatchEqual, "__name__", fmt.Sprintf("metric_%d", n%200)), promlabels.MustNewMatcher(promlabels.MatchEqual, "job", fmt.Sprintf("job-%d", n%10)))
+				n++
+				for set.Next() {
+					it := set.At().Iterator(nil)
+					for it.Next() {
+						_ = it.At().Chunk.Bytes()
+					}
+				}
+				if err := errors.Join(set.Err(), q.Close()); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestBlockMaskNext(t *testing.T) {
+	var mask blockMask
+	require.True(t, mask.empty())
+	require.Equal(t, -1, mask.next(0))
+	for _, position := range []int{0, 5, 63, 64, 100, 127} {
+		mask.set(position)
+	}
+	require.False(t, mask.empty())
+	var found []int
+	for position := mask.next(0); position >= 0; position = mask.next(position + 1) {
+		found = append(found, position)
+	}
+	require.Equal(t, []int{0, 5, 63, 64, 100, 127}, found)
+	require.Equal(t, -1, mask.next(128))
+	require.Equal(t, 64, mask.next(64))
 }

@@ -86,21 +86,29 @@ func TestWindowSeenCompletesWithTheFewSeries(t *testing.T) {
 	}
 }
 
-// The window's blocks are part of its key: new blocks, such as written or pruned, aren't answered with what the old
-// ones saw.
+// The window's data range and the idle blocks it sees are part of its key: new blocks, such as written or pruned, aren't
+// answered with what the old ones saw.
 func TestKeyOfWindowChangesWithItsBlocks(t *testing.T) {
-	block := emulatedBlock{minTime: 0, maxTime: 10, series: []uint64{1, 2, 3}, createdMs: 5}
-	base := keyOfWindow(labelWindow{blocks: []emulatedBlock{block}})
-	require.Equal(t, base, keyOfWindow(labelWindow{blocks: []emulatedBlock{block}}))
-	for name, changed := range map[string]emulatedBlock{
-		"series":     {minTime: 0, maxTime: 10, series: []uint64{1, 2, 3, 4}, createdMs: 5},
-		"no series":  {minTime: 0, maxTime: 10, createdMs: 5},
-		"created":    {minTime: 0, maxTime: 10, series: []uint64{1, 2, 3}, createdMs: 6},
-		"range":      {minTime: 0, maxTime: 11, series: []uint64{1, 2, 3}, createdMs: 5},
-		"kind":       {minTime: 0, maxTime: 10, series: []uint64{1, 2, 3}, createdMs: 5, outOfOrder: true},
-		"other hash": {minTime: 0, maxTime: 10, series: []uint64{0, 2, 3}, createdMs: 5},
-	} {
-		require.NotEqual(t, base, keyOfWindow(labelWindow{blocks: []emulatedBlock{changed}}), name)
+	block := emulatedBlock{minTime: 0, maxTime: 10, series: []uint64{1, 2, 3}, createdMs: 5, idleEvicted: true}
+	window := func(blocks ...emulatedBlock) labelWindow {
+		w := dataWindow(0, 10)
+		w.headIdle = blocks
+		return w
 	}
-	require.NotEqual(t, base, keyOfWindow(labelWindow{blocks: []emulatedBlock{block, block}}))
+	base := keyOfWindow(window(block))
+	require.Equal(t, base, keyOfWindow(window(block)))
+	for name, changed := range map[string]emulatedBlock{
+		"series":     {minTime: 0, maxTime: 10, series: []uint64{1, 2, 3, 4}, createdMs: 5, idleEvicted: true},
+		"no series":  {minTime: 0, maxTime: 10, createdMs: 5, idleEvicted: true},
+		"created":    {minTime: 0, maxTime: 10, series: []uint64{1, 2, 3}, createdMs: 6, idleEvicted: true},
+		"range":      {minTime: 0, maxTime: 11, series: []uint64{1, 2, 3}, createdMs: 5, idleEvicted: true},
+		"other hash": {minTime: 0, maxTime: 10, series: []uint64{0, 2, 3}, createdMs: 5, idleEvicted: true},
+	} {
+		require.NotEqual(t, base, keyOfWindow(window(changed)), name)
+	}
+	require.NotEqual(t, base, keyOfWindow(window(block, block)))
+	require.NotEqual(t, base, keyOfWindow(window()))
+	other := dataWindow(0, 20)
+	other.headIdle = []emulatedBlock{block}
+	require.NotEqual(t, base, keyOfWindow(other))
 }

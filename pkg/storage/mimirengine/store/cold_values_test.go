@@ -46,12 +46,6 @@ func TestColdLabelValuesRespectTenantTimeAndBlockMembership(t *testing.T) {
 		want       []string
 		rangeOnly  bool
 	}{
-		{"all", 0, 100, all, []string{"", "alpha", "beta", "gamma"}, false},
-		{"old", 0, 3, all, []string{"", "alpha", "beta", "gamma"}, false},
-		{"selected", 0, 100, selected, []string{"alpha", "beta"}, false},
-		{"selected_without_data", 50, 60, oldAlpha, nil, false},
-		{"gap", 10, 20, all, nil, false},
-		{"no_members", 0, 100, nil, nil, false},
 		{"range_all", 0, 100, nil, []string{"", "alpha", "beta", "gamma"}, true},
 		{"range_old", 0, 3, nil, []string{"", "alpha", "beta", "gamma"}, true},
 		{"range_new", 50, 60, nil, []string{"alpha"}, true},
@@ -79,10 +73,7 @@ func TestColdLabelValuesRespectTenantTimeAndBlockMembership(t *testing.T) {
 						}
 					}
 					values := map[string]struct{}{}
-					w := labelWindow{blocks: []emulatedBlock{{minTime: window.start, maxTime: window.end, series: window.hashes}}}
-					if window.rangeOnly {
-						w.blocks[0].series = all
-					}
+					w := dataWindow(window.start, window.end)
 					w.coldLabelValues(coldView{block}, "a", "pod", compiled, values, limit)
 					count := len(want)
 					if limit > 0 {
@@ -128,7 +119,7 @@ func TestColdLabelValuesVerifyPostingHashCollisions(t *testing.T) {
 		all = append(all, block.labelsHash(table, index))
 	}
 	slices.Sort(all)
-	w := labelWindow{blocks: []emulatedBlock{{minTime: 0, maxTime: 10, series: all}}}
+	w := dataWindow(0, 10)
 	for _, matcher := range []LabelMatcher{
 		{Type: MatchEqual, Name: "pod", Value: "wanted"},
 		{Type: MatchRegex, Name: "pod", Value: "wanted|missing"},

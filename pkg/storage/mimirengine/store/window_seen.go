@@ -3,6 +3,7 @@
 package store
 
 import (
+	"maps"
 	"sync"
 	"sync/atomic"
 )
@@ -19,16 +20,15 @@ type windowKey struct {
 }
 
 func keyOfWindow(w labelWindow) windowKey {
-	start, end := w.blocksRange()
-	hash := uint64(len(w.blocks))
-	for i := range w.blocks {
-		b := &w.blocks[i]
-		hash = mixWindowKey(hash, uint64(b.minTime), uint64(b.maxTime), uint64(b.createdMs), uint64(b.dataEnd), uint64(b.kind()), uint64(len(b.series)))
+	hash := mixWindowKey(uint64(w.scanStart), uint64(w.scanEnd), uint64(len(w.headIdle)))
+	for i := range w.headIdle {
+		b := &w.headIdle[i]
+		hash = mixWindowKey(hash, uint64(b.minTime), uint64(b.maxTime), uint64(b.createdMs), uint64(b.dataEnd), uint64(len(b.series)))
 		if len(b.series) > 0 {
 			hash = mixWindowKey(hash, b.series[0], b.series[len(b.series)-1])
 		}
 	}
-	return windowKey{start: start, end: end, blocks: hash}
+	return windowKey{start: w.dataStart, end: w.dataEnd, blocks: hash}
 }
 
 func mixWindowKey(hash uint64, values ...uint64) uint64 {
@@ -51,6 +51,35 @@ type windowSeen struct {
 	completing sync.Once
 	list       []uint32
 	few        bool
+	// By label name, the values of the series the window sees, for lookups without matchers: a block doesn't change,
+	// and a window's next lookup of the label, like a dashboard's refresh, checked the same series again. Replaced whole
+	// under valuesMu, so a lookup of a label already there takes no lock.
+	valuesMu sync.Mutex
+	values   atomic.Pointer[map[string][]string]
+}
+
+// valuesOf returns the label's values of the series the window sees, from compute the first time.
+func (w *windowSeen) valuesOf(name string, compute func() []string) []string {
+	if published := w.values.Load(); published != nil {
+		if values, ok := (*published)[name]; ok {
+			return values
+		}
+	}
+	w.valuesMu.Lock()
+	defer w.valuesMu.Unlock()
+	var next map[string][]string
+	if published := w.values.Load(); published != nil {
+		if values, ok := (*published)[name]; ok {
+			return values
+		}
+		next = maps.Clone(*published)
+	} else {
+		next = map[string][]string{}
+	}
+	values := compute()
+	next[name] = values
+	w.values.Store(&next)
+	return values
 }
 
 // fewSeenFraction is the share of a table's series below which a window's lookups visit the series it sees rather than

@@ -202,7 +202,8 @@ func TestEngineBlockWrittenAgainKeepsItsCreation(t *testing.T) {
 	require.True(t, e.recordBlock(0, blockMax, blockMax, blockInOrder, []uint64{2}))
 	_, tenant = e.home()
 	require.Len(t, tenant.blocks, 1)
-	require.Equal(t, []uint64{1, 2}, tenant.blocks[0].series)
+	// Nothing looks an in-order block's series up.
+	require.Empty(t, tenant.blocks[0].series)
 	require.Equal(t, written, tenant.blocks[0].createdMs)
 	require.Equal(t, int64(blockMax), expiredBefore(tenant.blocks, written+1), "expires from when it was first written")
 

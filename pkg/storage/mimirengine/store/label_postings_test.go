@@ -72,7 +72,7 @@ func TestSelectiveColdLabelRequestDoesNotBuildValueIndex(t *testing.T) {
 		hashes = append(hashes, block.labelsHash(table, i))
 	}
 	slices.Sort(hashes)
-	window := labelWindow{blocks: []emulatedBlock{{minTime: 0, maxTime: 3, series: hashes}}}
+	window := dataWindow(0, 3)
 	matchers, err := compileMatchers([]LabelMatcher{{Type: 0, Name: "key", Value: "123"}})
 	require.NoError(t, err)
 	values := map[string]struct{}{}
@@ -152,4 +152,9 @@ func BenchmarkLabelPostingsRequests(b *testing.B) {
 			}
 		})
 	}
+}
+
+// dataWindow is the window of a lookup that sees the series with data in [start, end], the head's aside.
+func dataWindow(start, end int64) labelWindow {
+	return labelWindow{rangeStart: start, rEnd: end, dataStart: start, dataEnd: end, scanStart: start, scanEnd: end}
 }
