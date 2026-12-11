@@ -32,10 +32,8 @@ func NewMaxSearchLimitError(limit, maxLimit int) validation.LimitError {
 }
 
 // MaxLimitError is the typed clamp warning surfaced when a request limit
-// is reduced by a per-tenant ceiling. A caller can use errors.As to read
-// Flag, Limit and Enforced without parsing the message. The embedded
-// validation.LimitError keeps validation.IsLimitError working through
-// errors.As.
+// is reduced by a per-tenant ceiling. The embedded validation.LimitError
+// keeps validation.IsLimitError working through errors.As.
 type MaxLimitError struct {
 	Flag       string
 	Limit      int
