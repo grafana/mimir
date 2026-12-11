@@ -624,6 +624,10 @@ func (r *RuleCommand) syncRules(_ *kingpin.ParseContext) error {
 		return errors.Wrap(err, "sync operation unsuccessful, unable to parse rules files")
 	}
 
+	if len(nss) == 0 {
+		return errors.New("sync operation unsuccessful, no rule files parsed: refusing to sync an empty rule set, which would delete all rule groups")
+	}
+
 	currentNamespaceMap, err := r.cli.ListRules(context.Background(), "")
 	// TODO: Skipping the 404s here might end up in an unsual scenario.
 	// If we're unable to reach the Mimir API due to a bad URL, we'll assume no rules are
