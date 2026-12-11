@@ -344,6 +344,55 @@ func TestNarrowSelectorsOptimizationPass(t *testing.T) {
 			expectedAttempts: 1,
 			expectedModified: 0,
 		},
+		"binary expression on RHS sort": {
+			// sort uses an unstable sort on the values only, so a matcher can change the order of the series with equal values
+			// that are left, which changes the results of functions such as limitk or topk that use this order.
+			expr: `some_metric / on (cluster) sort(some_other_metric)`,
+			expectedPlan: `
+				- BinaryExpression: LHS / on (cluster) RHS
+					- LHS: VectorSelector: {__name__="some_metric"}
+					- RHS: FunctionCall: sort(...)
+						- VectorSelector: {__name__="some_other_metric"}
+			`,
+			expectedAttempts: 1,
+			expectedModified: 0,
+		},
+		"binary expression on RHS sort_desc": {
+			expr: `some_metric / on (cluster) sort_desc(some_other_metric)`,
+			expectedPlan: `
+				- BinaryExpression: LHS / on (cluster) RHS
+					- LHS: VectorSelector: {__name__="some_metric"}
+					- RHS: FunctionCall: sort_desc(...)
+						- VectorSelector: {__name__="some_other_metric"}
+			`,
+			expectedAttempts: 1,
+			expectedModified: 0,
+		},
+		"binary expression group_left LHS sort": {
+			// group_left narrows the LHS.
+			expr: `sort(some_metric) / on (cluster) group_left some_other_metric`,
+			expectedPlan: `
+				- BinaryExpression: LHS / on (cluster) group_left () RHS
+					- LHS: FunctionCall: sort(...)
+						- VectorSelector: {__name__="some_metric"}
+					- RHS: VectorSelector: {__name__="some_other_metric"}
+			`,
+			expectedAttempts: 1,
+			expectedModified: 0,
+		},
+		"binary expression on RHS sort_by_label": {
+			// sort_by_label compares the full label set when the given labels are equal, so no two series are equal.
+			expr: `some_metric / on (cluster) sort_by_label(some_other_metric, "cluster")`,
+			expectedPlan: `
+				- BinaryExpression: LHS / on (cluster) RHS, hints include (cluster)
+					- LHS: VectorSelector: {__name__="some_metric"}
+					- RHS: FunctionCall: sort_by_label(...)
+						- param 0: VectorSelector: {__name__="some_other_metric"}
+						- param 1: StringLiteral: "cluster"
+			`,
+			expectedAttempts: 1,
+			expectedModified: 1,
+		},
 		"binary expression on RHS ungrouped topk": {
 			// topk selects series in each group, so a matcher for a label that is not a grouping label changes which series it selects.
 			expr: `some_metric / on (cluster) topk(1, some_other_metric)`,
