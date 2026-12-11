@@ -51,7 +51,7 @@ The following features are currently experimental:
     - `-auth.label-access-control-enabled`
 - Cost attribution
   - Configure labels for cost attribution
-    - `-validation.cost-attribution-labels-structured`
+    - `cost_attribution_labels_structured`
   - Configure cost attribution limits, such as cardinality:
     - `-validation.max-cost-attribution-cardinality`
   - Configure cooldown periods and eviction intervals for cost attribution
@@ -94,10 +94,14 @@ The following features are currently experimental:
   - Debounce ring-change-triggered rule syncs.
     - `-ruler.ring-change-debounce`
     - `-ruler.ring-change-max-debounce`
+  - Keep evaluating rule groups on shutdown after leaving the ring, so other rulers can take them over (`-ruler.shutdown-handover-period`)
   - `-ruler.min-rule-evaluation-interval`
+  - Attach headers identifying the rule being evaluated to the queries sent to the query-frontend.
+    - `-ruler.query-frontend.enable-rule-detail-headers`
   - Configure metric and label name validation scheme
     - `-validation.name-validation-scheme`
   - Health check grace period for connections to other replicas (`-ruler.client.health-check-grace-period`)
+  - Encode the namespaces of the list rule groups API response at the same time (`-ruler.list-rules-encode-concurrency`)
 - Distributor
   - Influx ingestion
     - `/api/v1/push/influx/write` endpoint
@@ -125,8 +129,6 @@ The following features are currently experimental:
     - `-validation.name-validation-scheme`
   - Configure metric and label name translation strategy in OTLP endpoint
     - `-distributor.otel-translation-strategy`
-  - Allow controlling OTLP translation via request headers
-    - `-api.otlp-translation-headers-enabled`
   - `cortex_distributor_otlp_requests_with_job_or_instance_resource_attribute_total` metric. Counts OTLP requests, per tenant, whose payload carries `job` or `instance` as a raw resource attribute key. Temporary measurement metric to inform work on the [OpenTelemetry specification](https://github.com/open-telemetry/opentelemetry-specification/pull/4956); will be removed once we have collected enough data.
   - Configure how to handle label values over the length limit
     - `-validation.label-value-length-over-limit-strategy`
@@ -149,6 +151,7 @@ The following features are currently experimental:
   - Shipper labeling out-of-order blocks before upload to cloud storage (`-ingester.out-of-order-blocks-external-label-enabled`)
   - Early TSDB Head compaction to reduce in-memory series:
     - `-blocks-storage.tsdb.early-head-compaction-min-in-memory-series`
+    - `ingester_limits.early_head_compaction_min_in_memory_series` (runtime configuration)
     - `-blocks-storage.tsdb.early-head-compaction-min-estimated-series-reduction-percentage`
   - Per-tenant early TSDB Head compaction based on owned series count:
     - `-ingester.early-head-compaction-owned-series-threshold`
@@ -159,19 +162,20 @@ The following features are currently experimental:
     - `-ingester.early-compaction-non-owned-series-max-grace-period`
   - Timely head compaction (`-blocks-storage.tsdb.timely-head-compaction-enabled`)
   - Per-label-name metric threshold on the total size of distinct label values (`-ingester.label-value-bytes-metric-threshold`)
+  - Logging the tenant and labels of series that have both float samples and native histograms in a write request (`-ingester.log-series-with-floats-and-histograms`)
   - Count owned series and use them to enforce series limits:
     - `-ingester.track-ingester-owned-series`
     - `-ingester.use-ingester-owned-series-for-limits`
     - `-ingester.owned-series-update-interval`
   - Per-ingester circuit breaking based on requests timing out or hitting per-instance limits
-    - `-ingester.push-circuit-breaker.circuit-breaker.enabled`
+    - `-ingester.push-circuit-breaker.enabled`
     - `-ingester.push-circuit-breaker.failure-threshold-percentage`
     - `-ingester.push-circuit-breaker.failure-execution-threshold`
     - `-ingester.push-circuit-breaker.thresholding-period`
     - `-ingester.push-circuit-breaker.cooldown-period`
     - `-ingester.push-circuit-breaker.initial-delay`
     - `-ingester.push-circuit-breaker.request-timeout`
-    - `-ingester.read-circuit-breaker.circuit-breaker.enabled`
+    - `-ingester.read-circuit-breaker.enabled`
     - `-ingester.read-circuit-breaker.failure-threshold-percentage`
     - `-ingester.read-circuit-breaker.failure-execution-threshold`
     - `-ingester.read-circuit-breaker.thresholding-period`
@@ -224,8 +228,12 @@ The following features are currently experimental:
     - `-blocks-storage.tsdb.head-postings-for-matchers-cache-invalidation`
     - `-blocks-storage.tsdb.head-postings-for-matchers-cache-versions`
   - Index lookup planning comparison to validate planning correctness
-    - `-blocks-storage.tsdb.index-lookup-planning-enabled`
-    - `-blocks-storage.tsdb.index-lookup-planning-comparison-portion`
+    - `-blocks-storage.tsdb.index-lookup-planning.enabled`
+    - `-blocks-storage.tsdb.index-lookup-planning.comparison-portion`
+  - Head statistics refresh on head series count change
+    - `-blocks-storage.tsdb.index-lookup-planning.statistics-change-check-frequency`
+    - `-blocks-storage.tsdb.index-lookup-planning.statistics-change-ratio`
+    - `-blocks-storage.tsdb.index-lookup-planning.statistics-change-min-series`
   - Per-tenant max number of active series additional custom trackers is configurable via `-validation.max-active-series-additional-custom-trackers`.
   - File based Kafka consumer group offset tracking enforcement
     - `-ingest-storage.kafka.consumer-group-offset-commit-file-enforced`
@@ -237,9 +245,20 @@ The following features are currently experimental:
     - all flags beginning with `-ingest-storage.kafka.warpstream-`
   - Kafka write request timeout overhead
     - `-ingest-storage.kafka.write-timeout-overhead`
-  - Wrap ingester metrics with an `ingester_partition` label identifying the Kafka partition the ingester consumes (`-ingest-storage.ingester-partition-metric-label-enabled`)
+  - Highest Kafka ApiVersions request version
+    - `-ingest-storage.kafka.api-versions-max-version`
+  - Largest decompressed size of a fetched Kafka record batch
+    - `-ingest-storage.kafka.max-decompress-batch-bytes`
 - Querier
+  - [Query cost estimation HTTP endpoints](../../references/http-api/#query-cost) `/api/v1/query_cost` and `/api/v1/query_range_cost`
+    - `-querier.experimental-query-cost-api-enabled`
+    - `-querier.query-cost-estimated-scrape-interval`
   - Streaming label/value search HTTP endpoints `/api/v1/search/{metric_names,label_names,label_values}` returning NDJSON, mirroring the [Prometheus search API](https://github.com/prometheus/prometheus/pull/18573) (`-querier.experimental-search-api-enabled`).
+    - The `search` parameter, and the `substring` and `substring_left` values of the `algorithm` parameter.
+    - Cursor pagination: the `cursor` parameter and the `next_cursor` field of the response trailer.
+    - The `/api/v1/search/metadata` endpoint, which only Mimir provides.
+    - The largest `limit` of a search request (`-querier.max-search-limit`).
+  - Default time range for series, label names, label values and search requests, except `/api/v1/search/metadata`, that do not specify both start and end (`-querier.metadata-default-time-range`)
   - Max concurrency for tenant federated queries (`-tenant-federation.max-concurrent`)
   - [Mimir query engine](https://grafana.com/docs/mimir/<MIMIR_VERSION>/references/architecture/mimir-query-engine) (`-querier.query-engine` and `-querier.enable-query-engine-fallback`, and all flags beginning with `-querier.mimir-query-engine`)
   - Maximum estimated memory consumption per query limit (`-querier.max-estimated-memory-consumption-per-query`)
@@ -250,9 +269,10 @@ The following features are currently experimental:
   - Query-frontend health check grace period (`-querier.frontend-client.health-check-grace-period`)
   - Store-gateway health check grace period (`-querier.store-gateway-client.health-check-grace-period`)
   - Ingester health check grace period (`-distributor.ingester-health-check-grace-period`)
+  - Minimum of 5 querier-worker connections per query-scheduler for the separate strong read consistency queue (`-querier.strong-read-consistency-queue-enabled`)
+  - The `cortex_querier_blocks_queried_with_deletion_mark_total` metric
 - Query-frontend
-  - Lower TTL for cache entries overlapping the out-of-order samples ingestion window (re-using `-ingester.out-of-order-window` from ingesters)
-  - Sharding of active series queries (`-query-frontend.shard-active-series-queries`)
+  - Lower TTL for cache entries overlapping the out-of-order samples ingestion window (re-using `-ingester.out-of-order-time-window` from ingesters)
   - Length-delimited framed format for active series responses between queriers and query-frontends (`-query-frontend.active-series-framed-responses`)
   - Server-side write timeout for responses to active series requests (`-query-frontend.active-series-write-timeout`)
   - Bounding the concurrency of sharded active series requests (`-query-frontend.active-series-max-shard-concurrency`)
@@ -271,7 +291,9 @@ The following features are currently experimental:
   - Subset selector elimination: `-querier.mimir-query-engine.enable-subset-selector-elimination=true`
   - Range query range vector common subexpression elimination: `-querier.mimir-query-engine.enable-range-query-range-vector-common-subexpression-elimination=true`
   - Running splitting and caching inside MQE: `-query-frontend.use-mimir-query-engine-for-splitting-and-caching-results=true`
-  - Rewriting of queries to optimize processing: `-query-frontend.rewrite-histogram-queries` and `-query-frontend.rewrite-propagate-matchers`
+  - Propagating label matchers across binary expressions in MQE: `-querier.mimir-query-engine.enable-propagate-matchers=true`
+  - Rewriting of queries to optimize processing: `-query-frontend.rewrite-histogram-queries`
+  - Dedicated cache for cardinality estimates: `-query-frontend.cardinality-estimation-cache.*`
   - Experimental PromQL functions and aggregations, including `mad_over_time`, `ts_of_min_over_time`, `ts_of_max_over_time`, `ts_of_first_over_time`, `ts_of_last_over_time`, `sort_by_label`, `sort_by_label_desc`, `limitk`, `limit_ratio` and `histogram_quantiles` (`-query-frontend.enabled-promql-experimental-functions=...`)
   - Enable experimental PromQL binary operation fill modifiers `fill`, `fill_left`, and `fill_right` (`-query-frontend.enabled-promql-binop-fill-modifiers`)
   - Configuring cardinality estimation: all flags beginning with `-querier.mimir-query-engine.cardinality-estimation`
@@ -279,17 +301,24 @@ The following features are currently experimental:
     - `cortex_mimir_query_engine_cardinality_estimation_cache_keys_per_query`
     - `cortex_mimir_query_engine_cardinality_estimation_cache_keys_per_query_bytes`
     - `cortex_mimir_query_engine_cardinality_estimation_cache_key_size_bytes`
+  - Process memory snapshots in query stats logs and histograms: `-query-frontend.query-stats-memory-tracking-enabled`
   - Peak in-flight request count and age metrics: `-query-frontend.max-inflight-metrics-enabled`
+  - Queue reservation for the remote execution sub-requests of a query evaluation: `-query-frontend.queue-reservation-enabled`
+  - Separate query-scheduler queue for strong read consistency requests: `-query-frontend.strong-read-consistency-queue-enabled`
 - Query-scheduler
   - `-query-scheduler.querier-forget-delay`
   - `-query-scheduler.queue-max-wait-metric-enabled`
   - `-query-scheduler.max-queue-length-metric-enabled`
+  - `-query-scheduler.queue-reservation-enabled`
+  - `-query-scheduler.queue-reservation-timeout`
+  - `-query-scheduler.preferred-query-component-enabled`
+  - `-query-scheduler.strong-read-consistency-queue-enabled`
 - Store-gateway
-  - Eagerly loading some blocks on startup even when lazy loading is enabled `-blocks-storage.bucket-store.index-header.eager-loading-startup-enabled`
   - Allow more than the default of 3 store-gateways to own recent blocks `-store-gateway.dynamic-replication`
   - Per-zone shard size, useful for computing automatic shard sizes based on the number of zone `-store-gateway.tenant-shard-size-per-zone`
   - Specify the partitioner gap size for chunks (excluding posting & series) `-blocks-storage.bucket-store.partitioner-max-gap-bytes-chunks`
   - Load only symbols table onto disk index-header `-blocks-storage.bucket-store.index-header.version=2`
+  - Logarithmic in-memory postings offsets sampling for high-cardinality labels `-blocks-storage.bucket-store.posting-offsets-in-mem-sampling-cardinality-threshold`
 - Metric separation by an additionally configured group label
   - `-validation.separate-metrics-group-label`
   - `-max-separate-metrics-groups-per-user`
@@ -342,10 +371,10 @@ The following features are currently experimental:
   - `-memberlist.cas-retry-min-backoff`
   - `-memberlist.cas-retry-max-backoff`
 - Derived partition tokens in the ingester partition ring
-  - `-ingester.partition-ring.create-partitions-with-derived-tokens`
+  - `-ingester.partition-ring.use-derived-tokens`
   - `-ingester.partition-ring.max-derived-token-partitions`
-- Jsonnet
-  - `$._config.autoscaling_oom_protection_enabled` controls whether to add extra KEDA ScaledObject trigger to prevent from down-scaling during OOM kills, if memory trigger is disabled
+- Template of the ingester links on the ingester ring status page
+  - `-ingester.ring.status-page-ingester-link-template`
 - Configuring the gzip compression level used for compressed HTTP responses with `-http.response-compression-level`.
 
 ## Deprecated features
@@ -361,11 +390,7 @@ The following features or configuration parameters are currently deprecated and 
   - `evaluation_delay` field: use `query_offset` instead
 - The `-store-gateway.sharding-ring.auto-forget-enabled` is deprecated and will be removed in a future release. Set the `-store-gateway.sharding-ring.auto-forget-unhealthy-periods` flag to 0 to disable the auto-forget feature. Deprecated since Mimir 2.17.
 - The `-distributor.otel-start-time-quiet-zero` parameter no longer has any effect and will be removed in a future release. Deprecated since Mimir 3.0.
-- Postings for matchers cache size (number of entries) configuration:
-  - `-blocks-storage.tsdb.head-postings-for-matchers-cache-size`
-  - `-blocks-storage.tsdb.block-postings-for-matchers-cache-size`
 
-The following features or configuration parameters were deprecated in Mimir 3.1 and will be removed in Mimir 3.3:
+The following features or configuration parameters were deprecated in Mimir 3.3 and will be removed in Mimir 3.5:
 
-- Considering cached results when calculating the number of processed samples reported in query stats (`-query-frontend.cache-samples-processed-stats=true`).
-- The `-ingest-storage.kafka.write-clients` CLI flag is deprecated and has no effect. Mimir always uses a single Kafka write client.
+- The `-blocks-storage.bucket-store.index-header.max-idle-file-handles` CLI flag is deprecated and has no effect. The store-gateway keeps a single file handle open for each loaded index-header and shares it across concurrent readers.

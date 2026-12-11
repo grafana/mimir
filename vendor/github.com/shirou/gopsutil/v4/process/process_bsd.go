@@ -12,8 +12,6 @@ import (
 	"github.com/shirou/gopsutil/v4/internal/common"
 )
 
-type MemoryInfoExStat struct{}
-
 type MemoryMapsStat struct{}
 
 func (*Process) TgidWithContext(_ context.Context) (int32, error) {
@@ -40,10 +38,6 @@ func (*Process) CPUAffinityWithContext(_ context.Context) ([]int32, error) {
 	return nil, common.ErrNotImplementedError
 }
 
-func (*Process) MemoryInfoExWithContext(_ context.Context) (*MemoryInfoExStat, error) {
-	return nil, common.ErrNotImplementedError
-}
-
 func (*Process) PageFaultsWithContext(_ context.Context) (*PageFaultsStat, error) {
 	return nil, common.ErrNotImplementedError
 }
@@ -57,10 +51,6 @@ func (*Process) MemoryMapsWithContext(_ context.Context, _ bool) (*[]MemoryMapsS
 }
 
 func (*Process) ThreadsWithContext(_ context.Context) (map[int32]*cpu.TimesStat, error) {
-	return nil, common.ErrNotImplementedError
-}
-
-func (*Process) EnvironWithContext(_ context.Context) ([]string, error) {
 	return nil, common.ErrNotImplementedError
 }
 

@@ -71,7 +71,7 @@
                         "sort": "none"
                      }
                   },
-                  "span": 12,
+                  "span": 6,
                   "targets": [
                      {
                         "expr": "(histogram_quantile(0.99, sum (rate(cortex_query_frontend_retries{$read_path_matcher}[$__rate_interval]))) * 1) and on() (vector($latency_metrics) == -1)",
@@ -130,6 +130,55 @@
                         "show": false
                      }
                   ]
+               },
+               {
+                  "datasource": "$datasource",
+                  "description": "### Requests not enqueued\nRequests that the query-frontend did not enqueue to a query-scheduler, by outcome.\nThe cancelled outcome counts requests whose context ended before a query-scheduler accepted them, for example when no query-scheduler is live.\n\n",
+                  "fieldConfig": {
+                     "defaults": {
+                        "custom": {
+                           "drawStyle": "line",
+                           "fillOpacity": 1,
+                           "lineWidth": 1,
+                           "pointSize": 5,
+                           "showPoints": "never",
+                           "spanNulls": false,
+                           "stacking": {
+                              "group": "A",
+                              "mode": "none"
+                           }
+                        },
+                        "min": 0,
+                        "thresholds": {
+                           "mode": "absolute",
+                           "steps": [ ]
+                        },
+                        "unit": "reqps"
+                     },
+                     "overrides": [ ]
+                  },
+                  "id": 2,
+                  "links": [ ],
+                  "options": {
+                     "legend": {
+                        "showLegend": true
+                     },
+                     "tooltip": {
+                        "mode": "multi",
+                        "sort": "none"
+                     }
+                  },
+                  "span": 6,
+                  "targets": [
+                     {
+                        "expr": "sum by(outcome) (rate(cortex_query_frontend_enqueue_requests_total{$read_path_matcher, outcome!=\"enqueued\"}[$__rate_interval]))",
+                        "format": "time_series",
+                        "legendFormat": "{{outcome}}",
+                        "legendLink": null
+                     }
+                  ],
+                  "title": "Requests not enqueued",
+                  "type": "timeseries"
                }
             ],
             "repeat": null,
@@ -168,7 +217,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 2,
+                  "id": 3,
                   "links": [ ],
                   "nullPointMode": "null as zero",
                   "options": {
@@ -180,7 +229,7 @@
                         "sort": "none"
                      }
                   },
-                  "span": 4,
+                  "span": 3,
                   "targets": [
                      {
                         "expr": "(histogram_quantile(0.99, sum (rate(cortex_query_scheduler_queue_duration_seconds{$read_path_matcher}[$__rate_interval])))) and on() (vector($latency_metrics) == -1)",
@@ -265,7 +314,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 3,
+                  "id": 4,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -276,7 +325,7 @@
                         "sort": "desc"
                      }
                   },
-                  "span": 4,
+                  "span": 3,
                   "targets": [
                      {
                         "expr": "sum by(pod) (cortex_query_scheduler_queue_length{$read_path_matcher})",
@@ -314,7 +363,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 4,
+                  "id": 5,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -325,7 +374,7 @@
                         "sort": "desc"
                      }
                   },
-                  "span": 4,
+                  "span": 3,
                   "targets": [
                      {
                         "expr": "sum by(user) (cortex_query_scheduler_queue_length{$read_path_matcher}) > 0",
@@ -335,6 +384,67 @@
                      }
                   ],
                   "title": "Queue length (per user)",
+                  "type": "timeseries"
+               },
+               {
+                  "datasource": "$datasource",
+                  "description": "### Cancelled and failed requests\nRequests that were cancelled in the query-scheduler queue or on a querier, and requests that failed on a querier.\nQuerier failures that the query-scheduler could not report to the query-frontend show as \"Error not delivered\".\nThe panel leaves out an error forward with the frontend_not_waiting outcome, because no query-frontend waited for it.\n\n",
+                  "fieldConfig": {
+                     "defaults": {
+                        "custom": {
+                           "drawStyle": "line",
+                           "fillOpacity": 1,
+                           "lineWidth": 1,
+                           "pointSize": 5,
+                           "showPoints": "never",
+                           "spanNulls": false,
+                           "stacking": {
+                              "group": "A",
+                              "mode": "none"
+                           }
+                        },
+                        "min": 0,
+                        "thresholds": {
+                           "mode": "absolute",
+                           "steps": [ ]
+                        },
+                        "unit": "reqps"
+                     },
+                     "overrides": [ ]
+                  },
+                  "id": 6,
+                  "links": [ ],
+                  "options": {
+                     "legend": {
+                        "showLegend": true
+                     },
+                     "tooltip": {
+                        "mode": "multi",
+                        "sort": "none"
+                     }
+                  },
+                  "span": 3,
+                  "targets": [
+                     {
+                        "expr": "sum by(stage, reason) (rate(cortex_query_scheduler_cancelled_requests_total{$read_path_matcher}[$__rate_interval]))",
+                        "format": "time_series",
+                        "legendFormat": "Cancelled ({{stage}}): {{reason}}",
+                        "legendLink": null
+                     },
+                     {
+                        "expr": "sum(rate(cortex_query_scheduler_querier_request_failures_total{$read_path_matcher}[$__rate_interval]))",
+                        "format": "time_series",
+                        "legendFormat": "Failed (dispatched)",
+                        "legendLink": null
+                     },
+                     {
+                        "expr": "sum by(outcome) (rate(cortex_query_scheduler_frontend_error_forwards_total{$read_path_matcher, outcome!~\"success|frontend_not_waiting\"}[$__rate_interval]))",
+                        "format": "time_series",
+                        "legendFormat": "Error not delivered: {{outcome}}",
+                        "legendLink": null
+                     }
+                  ],
+                  "title": "Cancelled and failed requests",
                   "type": "timeseries"
                }
             ],
@@ -375,7 +485,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 5,
+                  "id": 7,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -430,7 +540,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 6,
+                  "id": 8,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -480,7 +590,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 7,
+                  "id": 9,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -542,7 +652,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 8,
+                  "id": 10,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -553,7 +663,7 @@
                         "sort": "none"
                      }
                   },
-                  "span": 6,
+                  "span": 4,
                   "targets": [
                      {
                         "expr": "sum(rate(cortex_frontend_query_sharding_rewrites_succeeded_total{$read_path_matcher}[$__rate_interval])) /\nsum(rate(cortex_frontend_query_sharding_rewrites_attempted_total{$read_path_matcher}[$__rate_interval]))\n",
@@ -591,7 +701,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 9,
+                  "id": 11,
                   "links": [ ],
                   "nullPointMode": "null as zero",
                   "options": {
@@ -603,7 +713,7 @@
                         "sort": "none"
                      }
                   },
-                  "span": 6,
+                  "span": 4,
                   "targets": [
                      {
                         "expr": "(histogram_quantile(0.99, sum (rate(cortex_frontend_sharded_queries_per_query{$read_path_matcher}[$__rate_interval]))) * 1) and on() (vector($latency_metrics) == -1)",
@@ -662,6 +772,55 @@
                         "show": false
                      }
                   ]
+               },
+               {
+                  "datasource": "$datasource",
+                  "description": "### Sharded queries / sec\nHow many sharded sub-queries are created per second, by the zone in the job name.\nOnly query-frontend and ruler-query-frontend jobs with the default names, optionally per zone, and monolithic deployments are included.\nQuery-frontends with a custom suffix or a renamed job aren't shown.\nJobs without a zone are shown as no-zone.\n\n",
+                  "fieldConfig": {
+                     "defaults": {
+                        "custom": {
+                           "drawStyle": "line",
+                           "fillOpacity": 1,
+                           "lineWidth": 1,
+                           "pointSize": 5,
+                           "showPoints": "never",
+                           "spanNulls": false,
+                           "stacking": {
+                              "group": "A",
+                              "mode": "none"
+                           }
+                        },
+                        "min": 0,
+                        "thresholds": {
+                           "mode": "absolute",
+                           "steps": [ ]
+                        },
+                        "unit": "reqps"
+                     },
+                     "overrides": [ ]
+                  },
+                  "id": 12,
+                  "links": [ ],
+                  "options": {
+                     "legend": {
+                        "showLegend": true
+                     },
+                     "tooltip": {
+                        "mode": "multi",
+                        "sort": "none"
+                     }
+                  },
+                  "span": 4,
+                  "targets": [
+                     {
+                        "expr": "sum by (zone) (\n  label_replace(\n    label_replace(\n      rate(cortex_frontend_sharded_queries_total{$read_path_matcher, cluster=~\"$cluster\", job=~\"($namespace)/(((ruler-)?query-frontend(-zone-.+)?|cortex|mimir))\"}[$__rate_interval]),\n      \"zone\", \"$1\", \"job\", \".*-(zone-.+)\"\n    ),\n    \"zone\", \"no-zone\", \"zone\", \"^$\"\n  )\n)\n",
+                        "format": "time_series",
+                        "legendFormat": "{{zone}}",
+                        "legendLink": null
+                     }
+                  ],
+                  "title": "Sharded queries / sec",
+                  "type": "timeseries"
                }
             ],
             "repeat": null,
@@ -682,7 +841,7 @@
                         "unit": "bytes"
                      }
                   },
-                  "id": 10,
+                  "id": 13,
                   "options": {
                      "calculate": true
                   },
@@ -727,7 +886,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 11,
+                  "id": 14,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -837,7 +996,7 @@
                         }
                      ]
                   },
-                  "id": 12,
+                  "id": 15,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -893,7 +1052,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 13,
+                  "id": 16,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -942,7 +1101,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 14,
+                  "id": 17,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -1076,7 +1235,7 @@
                         }
                      ]
                   },
-                  "id": 15,
+                  "id": 18,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -1131,7 +1290,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 16,
+                  "id": 19,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -1210,8 +1369,8 @@
             "panels": [
                {
                   "datasource": "$datasource",
-                  "description": "### Estimated per-query memory consumption\nThe esimated memory consumption of all queries evaluated by query-frontends. Only applicable if the Mimir query engine (MQE) is enabled and the query was evaluated with MQE.\n\n",
-                  "id": 17,
+                  "description": "### Estimated per-query memory consumption\nThe estimated memory consumption of all queries evaluated by query-frontends. Only applicable if the Mimir query engine (MQE) is enabled and the query was evaluated with MQE.\n\n",
+                  "id": 20,
                   "options": {
                      "calculate": true,
                      "calculation": {
@@ -1277,7 +1436,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 18,
+                  "id": 21,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -1400,7 +1559,7 @@
                      ]
                   },
                   "fill": 1,
-                  "id": 19,
+                  "id": 22,
                   "legend": {
                      "avg": false,
                      "current": false,
@@ -1541,7 +1700,7 @@
                      ]
                   },
                   "fill": 1,
-                  "id": 20,
+                  "id": 23,
                   "legend": {
                      "avg": false,
                      "current": false,
@@ -1682,7 +1841,7 @@
                      ]
                   },
                   "fill": 1,
-                  "id": 21,
+                  "id": 24,
                   "legend": {
                      "avg": false,
                      "current": false,
@@ -1792,7 +1951,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 22,
+                  "id": 25,
                   "links": [ ],
                   "nullPointMode": "null as zero",
                   "options": {
@@ -1871,7 +2030,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 23,
+                  "id": 26,
                   "links": [ ],
                   "nullPointMode": "null as zero",
                   "options": {
@@ -1950,7 +2109,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 24,
+                  "id": 27,
                   "links": [ ],
                   "nullPointMode": "null as zero",
                   "options": {
@@ -2073,7 +2232,7 @@
                         }
                      ]
                   },
-                  "id": 25,
+                  "id": 28,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -2160,7 +2319,7 @@
                         }
                      ]
                   },
-                  "id": 26,
+                  "id": 29,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -2174,25 +2333,25 @@
                   "span": 4,
                   "targets": [
                      {
-                        "expr": "(\n  sum(rate(cortex_ingest_storage_strong_consistency_requests_total{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\"}[$__rate_interval]))\n  -\n  sum(rate(cortex_ingest_storage_strong_consistency_failures_total{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\"}[$__rate_interval]))\n)\n / (sum (rate(cortex_request_duration_seconds_count{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\",route=~\"/cortex.Ingester/(QueryStream|QueryExemplars|LabelValues|LabelNames|UserStats|AllUserStats|MetricsForLabelMatchers|MetricsMetadata|LabelNamesAndValues|LabelValuesCardinality|ActiveSeries|SearchLabelNames|SearchLabelValues)\"}[$__rate_interval]))) and on() (vector($latency_metrics) == 1)",
+                        "expr": "(\n  sum(rate(cortex_ingest_storage_strong_consistency_requests_total{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\"}[$__rate_interval]))\n  -\n  sum(rate(cortex_ingest_storage_strong_consistency_failures_total{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\"}[$__rate_interval]))\n)\n / (sum (rate(cortex_request_duration_seconds_count{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\",route=~\"/cortex.Ingester/(SampleQueryCost|QueryStream|QueryExemplars|LabelValues|LabelNames|UserStats|AllUserStats|MetricsForLabelMatchers|MetricsMetadata|LabelNamesAndValues|LabelValuesCardinality|ActiveSeries|SearchLabelNames|SearchLabelValues|SearchMetricsMetadata)\"}[$__rate_interval]))) and on() (vector($latency_metrics) == 1)",
                         "format": "time_series",
                         "legendFormat": "successful",
                         "legendLink": null
                      },
                      {
-                        "expr": "(\n  sum(rate(cortex_ingest_storage_strong_consistency_requests_total{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\"}[$__rate_interval]))\n  -\n  sum(rate(cortex_ingest_storage_strong_consistency_failures_total{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\"}[$__rate_interval]))\n)\n / (sum (histogram_count(rate(cortex_request_duration_seconds{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\",route=~\"/cortex.Ingester/(QueryStream|QueryExemplars|LabelValues|LabelNames|UserStats|AllUserStats|MetricsForLabelMatchers|MetricsMetadata|LabelNamesAndValues|LabelValuesCardinality|ActiveSeries|SearchLabelNames|SearchLabelValues)\"}[$__rate_interval])))) and on() (vector($latency_metrics) == -1)",
+                        "expr": "(\n  sum(rate(cortex_ingest_storage_strong_consistency_requests_total{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\"}[$__rate_interval]))\n  -\n  sum(rate(cortex_ingest_storage_strong_consistency_failures_total{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\"}[$__rate_interval]))\n)\n / (sum (histogram_count(rate(cortex_request_duration_seconds{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\",route=~\"/cortex.Ingester/(SampleQueryCost|QueryStream|QueryExemplars|LabelValues|LabelNames|UserStats|AllUserStats|MetricsForLabelMatchers|MetricsMetadata|LabelNamesAndValues|LabelValuesCardinality|ActiveSeries|SearchLabelNames|SearchLabelValues|SearchMetricsMetadata)\"}[$__rate_interval])))) and on() (vector($latency_metrics) == -1)",
                         "format": "time_series",
                         "legendFormat": "successful",
                         "legendLink": null
                      },
                      {
-                        "expr": "sum(rate(cortex_ingest_storage_strong_consistency_failures_total{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\"}[$__rate_interval]))\n / (sum (rate(cortex_request_duration_seconds_count{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\",route=~\"/cortex.Ingester/(QueryStream|QueryExemplars|LabelValues|LabelNames|UserStats|AllUserStats|MetricsForLabelMatchers|MetricsMetadata|LabelNamesAndValues|LabelValuesCardinality|ActiveSeries|SearchLabelNames|SearchLabelValues)\"}[$__rate_interval]))) and on() (vector($latency_metrics) == 1)",
+                        "expr": "sum(rate(cortex_ingest_storage_strong_consistency_failures_total{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\"}[$__rate_interval]))\n / (sum (rate(cortex_request_duration_seconds_count{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\",route=~\"/cortex.Ingester/(SampleQueryCost|QueryStream|QueryExemplars|LabelValues|LabelNames|UserStats|AllUserStats|MetricsForLabelMatchers|MetricsMetadata|LabelNamesAndValues|LabelValuesCardinality|ActiveSeries|SearchLabelNames|SearchLabelValues|SearchMetricsMetadata)\"}[$__rate_interval]))) and on() (vector($latency_metrics) == 1)",
                         "format": "time_series",
                         "legendFormat": "failed",
                         "legendLink": null
                      },
                      {
-                        "expr": "sum(rate(cortex_ingest_storage_strong_consistency_failures_total{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\"}[$__rate_interval]))\n / (sum (histogram_count(rate(cortex_request_duration_seconds{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\",route=~\"/cortex.Ingester/(QueryStream|QueryExemplars|LabelValues|LabelNames|UserStats|AllUserStats|MetricsForLabelMatchers|MetricsMetadata|LabelNamesAndValues|LabelValuesCardinality|ActiveSeries|SearchLabelNames|SearchLabelValues)\"}[$__rate_interval])))) and on() (vector($latency_metrics) == -1)",
+                        "expr": "sum(rate(cortex_ingest_storage_strong_consistency_failures_total{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\"}[$__rate_interval]))\n / (sum (histogram_count(rate(cortex_request_duration_seconds{cluster=~\"$cluster\", job=~\"($namespace)/((ingester.*|cortex|mimir))\",route=~\"/cortex.Ingester/(SampleQueryCost|QueryStream|QueryExemplars|LabelValues|LabelNames|UserStats|AllUserStats|MetricsForLabelMatchers|MetricsMetadata|LabelNamesAndValues|LabelValuesCardinality|ActiveSeries|SearchLabelNames|SearchLabelValues|SearchMetricsMetadata)\"}[$__rate_interval])))) and on() (vector($latency_metrics) == -1)",
                         "format": "time_series",
                         "legendFormat": "failed",
                         "legendLink": null
@@ -2227,7 +2386,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 27,
+                  "id": 30,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -2361,7 +2520,7 @@
                         }
                      ]
                   },
-                  "id": 28,
+                  "id": 31,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -2416,7 +2575,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 29,
+                  "id": 32,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -2507,7 +2666,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 30,
+                  "id": 33,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -2609,7 +2768,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 31,
+                  "id": 34,
                   "links": [ ],
                   "nullPointMode": "null as zero",
                   "options": {
@@ -2706,7 +2865,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 32,
+                  "id": 35,
                   "links": [ ],
                   "nullPointMode": "null as zero",
                   "options": {
@@ -2821,7 +2980,7 @@
                         }
                      ]
                   },
-                  "id": 33,
+                  "id": 36,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -2883,7 +3042,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 34,
+                  "id": 37,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -2914,8 +3073,8 @@
                },
                {
                   "datasource": "$datasource",
-                  "description": "### Estimated per-query memory consumption\nThe esimated memory consumption of all queries evaluated by queriers. Only applicable if the Mimir query engine (MQE) is enabled and the query was evaluated with MQE.\n\n",
-                  "id": 35,
+                  "description": "### Estimated per-query memory consumption\nThe estimated memory consumption of all queries evaluated by queriers. Only applicable if the Mimir query engine (MQE) is enabled and the query was evaluated with MQE.\n\n",
+                  "id": 38,
                   "options": {
                      "calculate": true,
                      "calculation": {
@@ -2981,7 +3140,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 36,
+                  "id": 39,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -3041,7 +3200,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 37,
+                  "id": 40,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -3132,7 +3291,7 @@
                         }
                      ]
                   },
-                  "id": 38,
+                  "id": 41,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -3186,7 +3345,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 39,
+                  "id": 42,
                   "links": [ ],
                   "nullPointMode": "null as zero",
                   "options": {
@@ -3296,7 +3455,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 40,
+                  "id": 43,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -3350,7 +3509,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 41,
+                  "id": 44,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -3398,7 +3557,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 42,
+                  "id": 45,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -3458,7 +3617,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 43,
+                  "id": 46,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -3512,7 +3671,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 44,
+                  "id": 47,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -3568,7 +3727,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 45,
+                  "id": 48,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -3635,7 +3794,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 46,
+                  "id": 49,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -3714,7 +3873,7 @@
                         }
                      ]
                   },
-                  "id": 47,
+                  "id": 50,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -3799,7 +3958,7 @@
                         }
                      ]
                   },
-                  "id": 48,
+                  "id": 51,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -3865,7 +4024,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 49,
+                  "id": 52,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -3913,7 +4072,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 50,
+                  "id": 53,
                   "links": [ ],
                   "nullPointMode": "null as zero",
                   "options": {
@@ -4011,7 +4170,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 51,
+                  "id": 54,
                   "links": [ ],
                   "nullPointMode": "null as zero",
                   "options": {
@@ -4121,7 +4280,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 52,
+                  "id": 55,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -4170,7 +4329,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 53,
+                  "id": 56,
                   "links": [ ],
                   "options": {
                      "legend": {
@@ -4219,7 +4378,7 @@
                      },
                      "overrides": [ ]
                   },
-                  "id": 54,
+                  "id": 57,
                   "links": [ ],
                   "options": {
                      "legend": {

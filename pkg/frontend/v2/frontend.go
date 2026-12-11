@@ -43,17 +43,22 @@ import (
 	"github.com/grafana/mimir/pkg/frontend/inflight"
 	"github.com/grafana/mimir/pkg/frontend/querymiddleware"
 	"github.com/grafana/mimir/pkg/frontend/v2/frontendv2pb"
+	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/querier"
+	querierapi "github.com/grafana/mimir/pkg/querier/api"
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/scheduler/schedulerdiscovery"
 	"github.com/grafana/mimir/pkg/util/globalerror"
 	"github.com/grafana/mimir/pkg/util/grpcencoding/s2"
+	"github.com/grafana/mimir/pkg/util/propagation"
 	"github.com/grafana/mimir/pkg/util/rootqueryid"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 var tracer = otel.Tracer("pkg/frontend/v2")
+
+const statusClientClosedRequest = 499
 
 var errExecutingQueryRoundTripFinished = cancellation.NewErrorf("executing query round trip finished")
 var errFinishedReceivingResponse = cancellation.NewErrorf("finished receiving response from querier")
@@ -79,6 +84,10 @@ type Config struct {
 	RemoteExecutionBatchSize               uint64 `yaml:"remote_execution_batch_size" category:"experimental"`
 	RemoteExecutionSeriesMetadataBatchSize uint64 `yaml:"remote_execution_series_metadata_batch_size" category:"experimental"`
 
+	QueueReservationEnabled bool `yaml:"queue_reservation_enabled" category:"experimental"`
+
+	StrongReadConsistencyQueueEnabled bool `yaml:"strong_read_consistency_queue_enabled" category:"experimental"`
+
 	// These configuration options are injected internally.
 	QuerySchedulerDiscovery   schedulerdiscovery.Config `yaml:"-"`
 	LookBackDelta             time.Duration             `yaml:"-"`
@@ -99,6 +108,10 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 
 	f.Uint64Var(&cfg.RemoteExecutionBatchSize, "query-frontend.remote-execution-batch-size", 128, "Maximum number of series to send in a single remote execution response from a querier.")
 	f.Uint64Var(&cfg.RemoteExecutionSeriesMetadataBatchSize, "query-frontend.remote-execution-series-metadata-batch-size", 128, "Maximum number of series metadata entries to send in a single remote execution response from a querier.")
+
+	f.BoolVar(&cfg.QueueReservationEnabled, "query-frontend.queue-reservation-enabled", false, "Reserve query-scheduler queue slots for the remote execution sub-requests of a query evaluation, before the query-frontend sends them. A reservation holds the smaller of -querier.max-query-parallelism and the number of sub-requests. An evaluation with one sub-request does not reserve, and its sub-request uses the plain enqueue. Requires -query-frontend.enable-remote-execution and -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results, and -query-frontend.use-mimir-query-engine-for-sharding when sharding is enabled. A sub-request that waits for -querier.max-query-parallelism can fail the query when the query-frontend reads the response of another sub-request for longer than -query-scheduler.queue-reservation-timeout. Set the timeout longer than the longest such read. Only query-schedulers with -query-scheduler.queue-reservation-enabled receive reservations.")
+
+	f.BoolVar(&cfg.StrongReadConsistencyQueueEnabled, "query-frontend.strong-read-consistency-queue-enabled", false, "Send range, instant, query cost, label names, label values and MQE remote execution requests with strong read consistency to their own query-scheduler queue, unless they query only store-gateways. Enable it only after every querier runs with -querier.strong-read-consistency-queue-enabled. With -query-scheduler.preferred-query-component-enabled, enable -query-scheduler.strong-read-consistency-queue-enabled on every query-scheduler before this flag.")
 
 	cfg.GRPCClientConfig.CustomCompressors = []string{s2.Name}
 	cfg.GRPCClientConfig.RegisterFlagsWithPrefix("query-frontend.grpc-client-config", f)
@@ -141,16 +154,23 @@ type Frontend struct {
 
 	lastQueryID atomic.Uint64
 
-	// frontend workers will read from this channel, and send request to scheduler.
+	// frontend workers will read from this channel, and send request to scheduler. Requests without a
+	// queue reservation use it.
 	requestsCh chan *frontendRequest
+	// frontend workers whose query-scheduler supports queue reservation read from this channel.
+	reserveCh chan *reserveRequest
 
 	schedulerWorkers        *frontendSchedulerWorkers
 	schedulerWorkersWatcher *services.FailureWatcher
 	requests                *requestsInProgress
 	inflightRequestCount    prometheus.Gauge
+	enqueueRequests         *prometheus.CounterVec
 
 	// maxInflight is nil when -query-frontend.max-inflight-dispatched-metrics-enabled is false.
 	maxInflight *inflight.MaxInflightCollector
+
+	queueReservations       *prometheus.CounterVec
+	queueReservationRetries prometheus.Counter
 }
 
 // queryResultWithBody contains the result for a query and optionally a streaming version of the response body.
@@ -174,6 +194,11 @@ type frontendRequest struct {
 	userID                 string
 	statsEnabled           bool
 	touchedQueryComponents []string
+
+	// reservationID is set when this request uses a slot of a queue reservation. It is not the
+	// rootQueryID, because one root query can have several reservations at once, and each RESERVE
+	// attempt has a new ID.
+	reservationID string
 
 	ctx        context.Context
 	spanLogger *spanlogger.SpanLogger
@@ -214,6 +239,9 @@ const (
 
 	// The scheduler returned an error. Frontend should not try again.
 	schedulerReturnedError
+
+	// The scheduler has no open reservation with the reservationID of the request. Frontend should not try again.
+	reservationNotFound
 )
 
 type enqueueResult struct {
@@ -223,17 +251,27 @@ type enqueueResult struct {
 	// the clientErr should be updated with the appropriate error.
 	clientErr error
 
-	// If status is schedulerReturnedError, schedulerErr contains the error returned by the scheduler.
+	// If status is schedulerReturnedError or reservationNotFound, schedulerErr contains the error returned by the scheduler.
 	schedulerErr string
 
-	cancelCh chan<- uint64 // Channel that can be used for request cancellation. If nil, cancellation is not possible.
+	cancelCh chan<- cancelRequest // Channel that can be used for request cancellation. If nil, cancellation is not possible.
+}
+
+// cancelRequest is a CANCEL for one query. With queryID 0 it closes a queue reservation: a
+// COMPLETE_RESERVATION when complete is true, otherwise an abort.
+type cancelRequest struct {
+	queryID       uint64
+	reservationID string
+	rootQueryID   string
+	complete      bool
 }
 
 // NewFrontend creates a new frontend.
 func NewFrontend(cfg Config, limits Limits, log log.Logger, reg prometheus.Registerer, codec querymiddleware.Codec) (*Frontend, error) {
 	requestsCh := make(chan *frontendRequest)
+	reserveCh := make(chan *reserveRequest)
 	toSchedulerAdapter := frontendToSchedulerAdapter{}
-	schedulerWorkers, err := newFrontendSchedulerWorkers(cfg, net.JoinHostPort(cfg.Addr, strconv.Itoa(cfg.Port)), requestsCh, toSchedulerAdapter, log, reg)
+	schedulerWorkers, err := newFrontendSchedulerWorkers(cfg, net.JoinHostPort(cfg.Addr, strconv.Itoa(cfg.Port)), requestsCh, reserveCh, toSchedulerAdapter, log, reg)
 	if err != nil {
 		return nil, err
 	}
@@ -244,6 +282,7 @@ func NewFrontend(cfg Config, limits Limits, log log.Logger, reg prometheus.Regis
 		limits:                  limits,
 		codec:                   codec,
 		requestsCh:              requestsCh,
+		reserveCh:               reserveCh,
 		schedulerWorkers:        schedulerWorkers,
 		schedulerWorkersWatcher: services.NewFailureWatcher(),
 		requests:                newRequestsInProgress(),
@@ -251,7 +290,32 @@ func NewFrontend(cfg Config, limits Limits, log log.Logger, reg prometheus.Regis
 			Name: "cortex_query_frontend_queries_in_progress",
 			Help: "Number of queries in progress handled by this frontend.",
 		}),
+		enqueueRequests: promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
+			Name: "cortex_query_frontend_enqueue_requests_total",
+			Help: "Total number of requests that the query-frontend tried to enqueue to a query-scheduler, by outcome.",
+		}, []string{"outcome"}),
+		queueReservations: promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
+			Name: "cortex_query_frontend_queue_reservations_total",
+			Help: "Total number of queue reservation attempts that the query-frontend sent to a query-scheduler, by outcome. An attempt that the query cancels before the reply does not count.",
+		}, []string{"outcome"}),
+		queueReservationRetries: promauto.With(reg).NewCounter(prometheus.CounterOpts{
+			Name: "cortex_query_frontend_queue_reservation_retries_total",
+			Help: "Total number of times the query-frontend retried a queue reservation right after a query-scheduler rejected it for too many outstanding requests from the tenant.",
+		}),
 	}
+	f.enqueueRequests.WithLabelValues("enqueued")
+	f.enqueueRequests.WithLabelValues("too_many_requests")
+	f.enqueueRequests.WithLabelValues("scheduler_error")
+	f.enqueueRequests.WithLabelValues("invalid_request")
+	f.enqueueRequests.WithLabelValues("retries_exhausted")
+	f.enqueueRequests.WithLabelValues("cancelled")
+	f.enqueueRequests.WithLabelValues("reservation_lost")
+	f.enqueueRequests.WithLabelValues("reservation_timed_out")
+	f.queueReservations.WithLabelValues(reservationOutcomeOK)
+	f.queueReservations.WithLabelValues(reservationOutcomeTooManyRequests)
+	f.queueReservations.WithLabelValues(reservationOutcomeShuttingDown)
+	f.queueReservations.WithLabelValues(reservationOutcomeSchedulerError)
+	f.queueReservations.WithLabelValues(reservationOutcomeSendFailed)
 	// Randomize to avoid getting responses from queries sent before restart, which could lead to mixing results
 	// between different queries. Note that frontend verifies the user, so it cannot leak results between tenants.
 	// This isn't perfect, but better than nothing.
@@ -378,7 +442,7 @@ func (f *Frontend) RoundTripGRPC(ctx context.Context, httpRequest *httpgrpc.HTTP
 		freq.spanLogger.DebugLog("msg", "request context cancelled after enqueuing request, aborting", "cause", context.Cause(ctx))
 
 		select {
-		case cancelCh <- freq.queryID:
+		case cancelCh <- cancelRequest{queryID: freq.queryID}:
 			// cancellation sent.
 		default:
 			// failed to cancel, ignore.
@@ -406,6 +470,18 @@ func (f *Frontend) RoundTripGRPC(ctx context.Context, httpRequest *httpgrpc.HTTP
 	case resp := <-freq.httpResponse:
 		freq.spanLogger.DebugLog("msg", "received response")
 
+		if resp.queryResult.HttpResponse.Code == statusClientClosedRequest && ctx.Err() == nil {
+			// The caller did not cancel the request.
+			// Something else cancelled the request in the querier.
+			// For example, a query-scheduler cancels the dispatched requests of a query-frontend when the last stream from that query-frontend ends.
+			// The caller still waits for a response.
+			// Return a 500.
+			// The retry middleware retries it for range and instant queries.
+			// As for any other server error, the querier stats of this request are not merged.
+			freq.spanLogger.DebugLog("msg", "querier replied that the request was cancelled, although the caller did not cancel it, returning a server error")
+			return nil, nil, httpgrpc.Errorf(http.StatusInternalServerError, "query cancelled in the querier, although the caller did not cancel it: %s", resp.queryResult.HttpResponse.Body)
+		}
+
 		if stats.ShouldTrackHTTPGRPCResponse(resp.queryResult.HttpResponse) {
 			stats := stats.FromContext(ctx)
 			stats.Merge(resp.queryResult.Stats) // Safe if stats is nil.
@@ -425,6 +501,9 @@ func (f *Frontend) RoundTripGRPC(ctx context.Context, httpRequest *httpgrpc.HTTP
 
 // DoProtobufRequest initiates a Protobuf request to queriers.
 //
+// When queue reservation is enabled, ctx carries a RemoteExecutionReservationMember and a query-scheduler
+// supports queue reservation, the request uses the queue reservation of its evaluation.
+//
 // If the returned error is nil, then callers must either Close the returned stream
 // or cancel ctx to ensure resources are not leaked.
 //
@@ -440,9 +519,12 @@ func (f *Frontend) DoProtobufRequest(requestContext context.Context, req proto.M
 		return nil, err
 	}
 
-	freq.touchedQueryComponents = f.queryComponentQueueDimensionFromTimeParams([]string{freq.userID}, timestamp.FromTime(minT), timestamp.FromTime(maxT), time.Now())
 	freq.protobufRequest = req
 	freq.protobufRequestHeaders = maps.Clone(querymiddleware.HeadersToPropagateFromContext(streamContext)) // Take a shallow copy of the headers, so that we don't mutate the shared map when adding trace headers later.
+
+	useStrongConsistentReadQueue := f.cfg.StrongReadConsistencyQueueEnabled && propagation.MapCarrier(freq.protobufRequestHeaders).Get(querierapi.ReadConsistencyOffsetsHeader) != ""
+	freq.touchedQueryComponents = f.queryComponentQueueDimensionFromTimeParams([]string{freq.userID}, timestamp.FromTime(minT), timestamp.FromTime(maxT), time.Now(), useStrongConsistentReadQueue)
+
 	freq.protobufResponseDone = make(chan struct{})
 	freq.protobufResponseStream = &ProtobufResponseStream{
 		requestContext: requestContext,
@@ -458,6 +540,8 @@ func (f *Frontend) DoProtobufRequest(requestContext context.Context, req proto.M
 		notifyClosed:    make(chan struct{}),
 		isClosed:        atomic.NewBool(false),
 	}
+
+	reservation := f.queueReservationForRequest(requestContext, freq.userID)
 
 	f.requests.put(freq)
 	f.inflightRequestCount.Inc()
@@ -479,7 +563,17 @@ func (f *Frontend) DoProtobufRequest(requestContext context.Context, req proto.M
 		}
 		defer parallelismLimiter.RequestFinished()
 
-		cancelCh, err := f.enqueueRequestWithRetries(streamContext, freq)
+		var cancelCh chan<- cancelRequest
+		var err error
+		if reservation != nil {
+			// A reserved sub-request gets one attempt. The reservation is valid only on the query-scheduler
+			// that granted it, so another scheduler cannot take it. After a failed send to that scheduler,
+			// it can already have queued the sub-request, and a second attempt could queue it twice.
+			// The RESERVE retries instead, because no sub-request is queued yet.
+			cancelCh, err = reservation.enqueue(streamContext, freq)
+		} else {
+			cancelCh, err = f.enqueueRequestWithRetries(streamContext, freq)
+		}
 		if err != nil {
 			freq.protobufResponseStream.writeEnqueueError(err)
 			return
@@ -533,7 +627,7 @@ func (f *Frontend) DoProtobufRequest(requestContext context.Context, req proto.M
 				stats.FromContext(streamContext).AddQueueTime(time.Since(freq.enqueuedAt))
 
 				select {
-				case cancelCh <- freq.queryID:
+				case cancelCh <- cancelRequest{queryID: freq.queryID}:
 					// cancellation sent.
 				default:
 					// failed to cancel, ignore.
@@ -684,6 +778,15 @@ func (s *ProtobufResponseStream) errorFromMessage(msg *frontendv2pb.QueryResultS
 		return nil
 	}
 
+	if e.Type == mimirpb.QUERY_ERROR_TYPE_CANCELED && s.requestContext.Err() == nil {
+		// The caller did not cancel the request.
+		// Something else cancelled the request in the querier.
+		// For example, a query-scheduler cancels the dispatched requests of a query-frontend when the last stream from that query-frontend ends.
+		// The caller still waits for a response.
+		// Return a retryable error.
+		return apierror.New(apierror.TypeInternal, "query cancelled in the querier, although the caller did not cancel it: "+e.Message)
+	}
+
 	errorType, err := e.Type.ToPrometheusString()
 	if err != nil {
 		return err
@@ -717,8 +820,13 @@ func (s *ProtobufResponseStream) Close() {
 	}
 }
 
-func (f *Frontend) enqueueRequestWithRetries(ctx context.Context, freq *frontendRequest) (chan<- uint64, error) {
+func (f *Frontend) enqueueRequestWithRetries(ctx context.Context, freq *frontendRequest) (chan<- cancelRequest, error) {
 	maxAttempts := f.cfg.WorkerConcurrency + 1 // To make sure we hit at least two different schedulers.
+
+	outcome := "retries_exhausted"
+	defer func() {
+		f.enqueueRequests.WithLabelValues(outcome).Inc()
+	}()
 
 	for attempt := range maxAttempts {
 		freq.spanLogger.DebugLog("msg", "enqueuing request", "attempt", attempt+1, "maxAttempts", maxAttempts)
@@ -726,6 +834,7 @@ func (f *Frontend) enqueueRequestWithRetries(ctx context.Context, freq *frontend
 		select {
 		case <-ctx.Done():
 			freq.spanLogger.DebugLog("msg", "request context cancelled while enqueuing request, aborting", "cause", context.Cause(ctx))
+			outcome = "cancelled"
 			return nil, context.Cause(ctx)
 
 		case f.requestsCh <- freq:
@@ -734,15 +843,18 @@ func (f *Frontend) enqueueRequestWithRetries(ctx context.Context, freq *frontend
 			switch enqRes.status {
 			case waitForResponse:
 				// Succeeded, go wait for response from querier.
+				outcome = "enqueued"
 				return enqRes.cancelCh, nil
 
 			case failed:
 				if enqRes.clientErr != nil {
 					// It failed because of a client error. No need to retry.
+					outcome = "invalid_request"
 					return nil, httpgrpc.Errorf(http.StatusBadRequest, "failed to enqueue request: %s", enqRes.clientErr.Error())
 				}
 
 			case schedulerReturnedError:
+				outcome = "scheduler_error"
 				if freq.httpRequest != nil {
 					freq.httpResponse <- queryResultWithBody{
 						queryResult: &frontendv2pb.QueryResultRequest{
@@ -758,6 +870,7 @@ func (f *Frontend) enqueueRequestWithRetries(ctx context.Context, freq *frontend
 				return nil, apierror.New(apierror.TypeInternal, enqRes.schedulerErr)
 
 			case tooManyRequests:
+				outcome = "too_many_requests"
 				if freq.httpRequest != nil {
 					freq.httpResponse <- queryResultWithBody{
 						queryResult: &frontendv2pb.QueryResultRequest{
@@ -1028,6 +1141,7 @@ func (f *Frontend) receiveResultForProtobufRequest(req *frontendRequest, firstMe
 const ingesterQueryComponent = "ingester"
 const storeGatewayQueryComponent = "store-gateway"
 const ingesterAndStoreGatewayQueryComponent = "ingester-and-store-gateway"
+const strongReadConsistencyQueryComponent = "strong-read-consistency"
 
 func (f *Frontend) extractTouchedQueryComponentsForHTTPRequest(
 	ctx context.Context, request *httpgrpc.HTTPRequest, now time.Time,
@@ -1044,8 +1158,10 @@ func (f *Frontend) extractTouchedQueryComponentsForHTTPRequest(
 		return nil, err
 	}
 
+	useStrongConsistentReadQueue := f.cfg.StrongReadConsistencyQueueEnabled && httpRequest.Header.Get(querierapi.ReadConsistencyOffsetsHeader) != ""
+
 	switch {
-	case querymiddleware.IsRangeQuery(httpRequest.URL.Path), querymiddleware.IsInstantQuery(httpRequest.URL.Path):
+	case querymiddleware.IsRangeQuery(httpRequest.URL.Path), querymiddleware.IsInstantQuery(httpRequest.URL.Path), querymiddleware.IsQueryCostQuery(httpRequest.URL.Path):
 		decodedRequest, err := f.codec.DecodeMetricsQueryRequest(httpRequest.Context(), httpRequest)
 		if err != nil {
 			return nil, err
@@ -1053,7 +1169,7 @@ func (f *Frontend) extractTouchedQueryComponentsForHTTPRequest(
 		minT := decodedRequest.GetMinT()
 		maxT := decodedRequest.GetMaxT()
 
-		return f.queryComponentQueueDimensionFromTimeParams(tenantIDs, minT, maxT, now), nil
+		return f.queryComponentQueueDimensionFromTimeParams(tenantIDs, minT, maxT, now, useStrongConsistentReadQueue), nil
 	case querymiddleware.IsLabelsQuery(httpRequest.URL.Path):
 		decodedRequest, err := f.codec.DecodeLabelsSeriesQueryRequest(httpRequest.Context(), httpRequest)
 		if err != nil {
@@ -1061,7 +1177,7 @@ func (f *Frontend) extractTouchedQueryComponentsForHTTPRequest(
 		}
 
 		return f.queryComponentQueueDimensionFromTimeParams(
-			tenantIDs, decodedRequest.GetStart(), decodedRequest.GetEnd(), now,
+			tenantIDs, decodedRequest.GetStart(), decodedRequest.GetEnd(), now, useStrongConsistentReadQueue,
 		), nil
 	case querymiddleware.IsCardinalityQuery(httpRequest.URL.Path), querymiddleware.IsActiveSeriesQuery(httpRequest.URL.Path), querymiddleware.IsActiveNativeHistogramMetricsQuery(httpRequest.URL.Path):
 		// cardinality only hits ingesters
@@ -1074,7 +1190,7 @@ func (f *Frontend) extractTouchedQueryComponentsForHTTPRequest(
 }
 
 func (f *Frontend) queryComponentQueueDimensionFromTimeParams(
-	tenantIDs []string, queryStartUnixMs, queryEndUnixMs int64, now time.Time,
+	tenantIDs []string, queryStartUnixMs, queryEndUnixMs int64, now time.Time, useStrongConsistentReadQueue bool,
 ) []string {
 	longestQueryIngestersWithinWindow := validation.MaxDurationPerTenant(tenantIDs, f.limits.QueryIngestersWithin)
 	shouldQueryIngesters := querier.ShouldQueryIngesters(
@@ -1084,12 +1200,18 @@ func (f *Frontend) queryComponentQueueDimensionFromTimeParams(
 		f.cfg.QueryStoreAfter, now, queryStartUnixMs,
 	)
 
-	if shouldQueryIngesters && !shouldQueryBlockStore {
-		return []string{ingesterQueryComponent}
-	} else if !shouldQueryIngesters && shouldQueryBlockStore {
+	component := ingesterAndStoreGatewayQueryComponent
+	switch {
+	case !shouldQueryIngesters && shouldQueryBlockStore:
+		// Store-gateways do not wait for strong read consistency.
 		return []string{storeGatewayQueryComponent}
+	case shouldQueryIngesters && !shouldQueryBlockStore:
+		component = ingesterQueryComponent
 	}
-	return []string{ingesterAndStoreGatewayQueryComponent}
+	if useStrongConsistentReadQueue {
+		return []string{component, strongReadConsistencyQueryComponent}
+	}
+	return []string{component}
 }
 
 // CheckReady determines if the query frontend is ready.  Function parameters/return

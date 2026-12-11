@@ -69,6 +69,7 @@ const (
 	QueryBlocked                ID = "query-blocked"
 	RequestBlocked              ID = "request-blocked"
 	QueryLimited                ID = "query-limited"
+	MaxSearchLimit              ID = "max-search-limit"
 
 	SampleTimestampTooOld    ID = "sample-timestamp-too-old"
 	SampleOutOfOrder         ID = "sample-out-of-order"
@@ -81,6 +82,8 @@ const (
 	BucketIndexTooOld           ID = "bucket-index-too-old"
 
 	MaxActiveSeries ID = "max-active-series"
+
+	TenantMetadataTooLong ID = "tenant-metadata-too-long"
 
 	DistributorMaxWriteMessageSize         ID = "distributor-max-write-message-size"
 	DistributorMaxOTLPRequestSize          ID = "distributor-max-otlp-request-size"

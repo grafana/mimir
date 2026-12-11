@@ -4,13 +4,17 @@ package distributor
 
 import (
 	"slices"
+	"strconv"
 	"testing"
 
+	"github.com/grafana/dskit/tenant"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/mimirpb"
+	"github.com/grafana/mimir/pkg/usagetracker/usagetrackerclient"
 )
 
 func TestCompartmentTokens_WriteRequestIndexes(t *testing.T) {
@@ -39,10 +43,6 @@ func TestCompartmentTokens_WriteRequestIndexes(t *testing.T) {
 func TestGetCompartmentTokensForWriteRequest(t *testing.T) {
 	userID := "user-1"
 
-	newTestCompartmentRouter := func(numCompartments int) *compartments.TopicRouter {
-		return compartments.NewTopicRouter(numCompartments, "comp-<read-compartment-id>")
-	}
-
 	req := &mimirpb.WriteRequest{
 		Timeseries: []mimirpb.PreallocTimeseries{
 			makeTimeseries([]string{model.MetricNameLabel, "metric_a"}, makeSamples(1000, 1), nil, nil),
@@ -56,7 +56,7 @@ func TestGetCompartmentTokensForWriteRequest(t *testing.T) {
 	}
 
 	t.Run("groups items by compartment, keeping series+metadata of a metric together", func(t *testing.T) {
-		router := newTestCompartmentRouter(3)
+		router := compartmentsTestRouter(3)
 
 		cts, initialMetadataIndex := getCompartmentTokensForWriteRequest(router, userID, req)
 		assert.Equal(t, 3, initialMetadataIndex)
@@ -90,7 +90,7 @@ func TestGetCompartmentTokensForWriteRequest(t *testing.T) {
 			},
 		}
 
-		cts, _ := getCompartmentTokensForWriteRequest(newTestCompartmentRouter(3), userID, noNameReq)
+		cts, _ := getCompartmentTokensForWriteRequest(compartmentsTestRouter(3), userID, noNameReq)
 
 		total := 0
 		for _, ct := range cts {
@@ -98,4 +98,42 @@ func TestGetCompartmentTokensForWriteRequest(t *testing.T) {
 		}
 		assert.Equal(t, 1, total)
 	})
+}
+
+func TestGroupSeriesHashesByReadCompartment(t *testing.T) {
+	const (
+		userID          = "user-1"
+		numCompartments = 5
+	)
+	metadata := tenant.NewMetadata(":source=test")
+	router := compartmentsTestRouter(numCompartments)
+
+	metricNames := []string{"metric_a", "metric_b", "metric_a", "metric_c", "metric_d", "metric_b"}
+	timeseries := make([]mimirpb.PreallocTimeseries, 0, len(metricNames))
+	seriesHashes := make([]uint64, 0, len(metricNames))
+	expectedHashes := map[int][]uint64{}
+	for i, metricName := range metricNames {
+		timeseries = append(timeseries, makeTimeseries([]string{model.MetricNameLabel, metricName}, makeSamples(1000, 1), nil, nil))
+		hash := uint64(100 + i)
+		seriesHashes = append(seriesHashes, hash)
+		compartment := router.CompartmentForMetric(userID, metricName)
+		expectedHashes[compartment] = append(expectedHashes[compartment], hash)
+	}
+
+	var expectedGroups []usagetrackerclient.UserSeries
+	for compartment := range numCompartments {
+		if hashes, ok := expectedHashes[compartment]; ok {
+			expectedGroups = append(expectedGroups, usagetrackerclient.UserSeries{
+				UserID: userID + ":rc=" + strconv.Itoa(compartment) + ":source=test",
+				Series: hashes,
+			})
+		}
+	}
+	// The test needs more than one group and at least one empty compartment.
+	require.Greater(t, len(expectedGroups), 1)
+	require.Less(t, len(expectedGroups), numCompartments)
+
+	assert.Equal(t, expectedGroups, groupSeriesHashesByReadCompartment(router, compartments.Config{}, userID, metadata, timeseries, seriesHashes))
+	// The second call can get the scratch buffers that the first call returned to the pool.
+	assert.Equal(t, expectedGroups, groupSeriesHashesByReadCompartment(router, compartments.Config{}, userID, metadata, timeseries, seriesHashes))
 }

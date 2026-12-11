@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/rand"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/grafana/dskit/services"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -39,6 +41,10 @@ const (
 	storeGatewayQueueDimension            = "store-gateway"
 	ingesterAndStoreGatewayQueueDimension = "ingester-and-store-gateway"
 )
+
+// testPreferredQueueDimensions is the list of preferred queue dimensions that the scheduler uses without the strong read
+// consistency entry.
+var testPreferredQueueDimensions = []string{ingesterQueueDimension, storeGatewayQueueDimension, ingesterAndStoreGatewayQueueDimension, UnknownDimension}
 
 var secondQueueDimensionOptions = []string{
 	ingesterQueueDimension,
@@ -135,6 +141,9 @@ func BenchmarkConcurrentQueueOperations(b *testing.B) {
 								nil,
 								promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"user"}),
 								promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
+								nil,
+								nil,
+								nil,
 							)
 							require.NoError(b, err)
 
@@ -405,6 +414,9 @@ func TestDispatchToWaitingDequeueRequestForUnregisteredConsumerWorker(t *testing
 		nil,
 		promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"user"}),
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
+		nil,
+		nil,
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -522,6 +534,9 @@ func TestQueue_RegisterAndUnregisterConsumerWorkerConnections(t *testing.T) {
 		nil,
 		promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"user"}),
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
+		nil,
+		nil,
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -608,6 +623,9 @@ func TestQueue_GetNextRequestForConsumer_ShouldGetRequestAfterReshardingBecauseC
 		nil,
 		promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"user"}),
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
+		nil,
+		nil,
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -681,6 +699,9 @@ func TestQueue_GetNextRequestForConsumer_ReshardNotifiedCorrectlyForMultipleCons
 		nil,
 		promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"user"}),
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
+		nil,
+		nil,
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -770,6 +791,9 @@ func TestQueue_GetNextRequestForConsumer_ShouldReturnAfterContextCancelled(t *te
 		nil,
 		promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"user"}),
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
+		nil,
+		nil,
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -826,6 +850,9 @@ func TestQueue_GetNextRequestForConsumer_ShouldReturnImmediatelyIfConsumerIsAlre
 		nil,
 		promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"user"}),
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
+		nil,
+		nil,
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -857,12 +884,15 @@ func TestQueue_tryDispatchRequestToConsumer_ShouldReEnqueueAfterFailedSendToCons
 		nil,
 		promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"user"}),
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
+		nil,
+		nil,
+		nil,
 	)
 	require.NoError(t, err)
 
 	// bypassing queue dispatcher loop for direct usage of the queueBroker and
 	// passing a ConsumerWorkerDequeueRequest for a canceled consumer connection
-	qb := newQueueBroker(queue.maxOutstandingPerTenant, queue.forgetDelay)
+	qb := newQueueBroker(queue.maxOutstandingPerTenant, queue.forgetDelay, nil, nil)
 	qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(context.Background(), consumerID))
 
 	tenantMaxConsumers := 0 // no sharding
@@ -907,6 +937,47 @@ func TestQueue_tryDispatchRequestToConsumer_ShouldReEnqueueAfterFailedSendToCons
 	require.False(t, qb.tree.GetNode(multiAlgorithmTreeQueuePath).IsEmpty())
 }
 
+func TestQueue_trySendNextItemForConsumer_CountsEachDequeueOfAReEnqueuedItem(t *testing.T) {
+	q, m := newUnstartedTestQueueWith(t, 1, testQueueOptions{})
+	conn := NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1")
+	q.queueBroker.addConsumerWorkerConn(conn)
+	require.NoError(t, q.processProducerOperation(producerOperation{op: opEnqueue, tenantID: "tenant-1", queueDimension: ingesterQueueDimension, item: "item"}))
+	requireCounters := func(count int) {
+		t.Helper()
+		require.NoError(t, testutil.GatherAndCompare(m.reg, strings.NewReader(fmt.Sprintf(`
+			# HELP test_dimension_dequeues
+			# TYPE test_dimension_dequeues counter
+			test_dimension_dequeues{dimension="ingester",preferred_dimension="",walks=""} %[1]d
+			# HELP test_dimension_node_deletions
+			# TYPE test_dimension_node_deletions counter
+			test_dimension_node_deletions{dimension="ingester"} %[1]d
+		`, count)), "test_dimension_dequeues", "test_dimension_node_deletions"))
+	}
+
+	// The consumer context is done, so the send fails. The item goes back to the queue, which
+	// creates the ingester node again.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.True(t, q.trySendNextItemForConsumer(&ConsumerWorkerDequeueRequest{
+		ConsumerWorkerConn: &ConsumerWorkerConn{ctx: canceledCtx, ConsumerID: conn.ConsumerID, WorkerID: conn.WorkerID},
+		lastTenantIndex:    FirstTenant(),
+		recvChan:           make(chan consumerWorkerDequeueResponse),
+	}))
+	require.NotNil(t, q.queueBroker.tree.GetNode(tree.QueuePath{ingesterQueueDimension}))
+	requireCounters(1)
+
+	// The next dequeue of the same item counts again.
+	recvChan := make(chan consumerWorkerDequeueResponse, 1)
+	require.True(t, q.trySendNextItemForConsumer(&ConsumerWorkerDequeueRequest{
+		ConsumerWorkerConn: conn,
+		lastTenantIndex:    FirstTenant(),
+		recvChan:           recvChan,
+	}))
+	require.Equal(t, "item", (<-recvChan).item)
+	require.True(t, q.queueBroker.isEmpty())
+	requireCounters(2)
+}
+
 // This test ensures that even if the queue has no pending requests, we still wait until any inflight requests
 // have been returned before existing
 func TestQueue_ShutdownWithPendingRequests_ShouldDrainRequests(t *testing.T) {
@@ -923,6 +994,9 @@ func TestQueue_ShutdownWithPendingRequests_ShouldDrainRequests(t *testing.T) {
 		nil,
 		promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"user"}),
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
+		nil,
+		nil,
+		nil,
 	)
 	require.NoError(t, err)
 	require.NoError(t, services.StartAndAwaitRunning(ctx, queue))

@@ -7,8 +7,8 @@ set -euo pipefail
 rm -rf jsonnet-tests && mkdir jsonnet-tests
 cd jsonnet-tests
 
-# Initialise the Tanka.
-tk init --k8s=1.35
+# Initialise the Jsonnet project.
+"${TANKA_BIN:-tk}" init --k8s=1.35
 
 # Install Mimir jsonnet from this branch.
 jb install ../operations/mimir
@@ -32,10 +32,12 @@ for FILEPATH in $TESTS; do
   # Copy the desired test in main.jsonnet so that it will be compiled by default.
   cp "$FILEPATH" "environments/test/main.jsonnet"
 
-  # Copy spec.json from environments/default which is created by tk init.
-  # We just need the default spec.json to get tk compile the environment.
+  # The renderer needs an environment spec even when only generating manifests.
   cp environments/default/spec.json "environments/test/spec.json"
 
-  echo "Compiling $TEST_NAME"
-  tk show --dangerous-allow-redirect "environments/test" > ../operations/mimir-tests/${TEST_NAME}-generated.yaml
+  START=$(date '+%s.%N')
+  "${TANKA_BIN:-tk}" show --dangerous-allow-redirect "environments/test" > "../operations/mimir-tests/${TEST_NAME}-generated.yaml"
+  END=$(date '+%s.%N')
+  TIME=$(printf '%.2f' "$(echo "$END - $START" | bc)")
+  echo "Compiled $TEST_NAME (${TIME}s)"
 done

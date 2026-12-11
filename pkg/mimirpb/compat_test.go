@@ -19,6 +19,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/stretchr/testify/assert"
@@ -530,6 +531,12 @@ func TestFromHistogramToHistogramProto(t *testing.T) {
 	h2 := FromHistogramProtoToHistogram(&p)
 	assert.Equal(t, h, h2)
 
+	// Every field of the destination must be overwritten.
+	h3 := test.GenerateTestGaugeHistogram(2)
+	h3.CustomValues = []float64{1}
+	FromHistogramProtoToHistogramInto(&p, h3)
+	assert.Equal(t, h, h3)
+
 	// Also check via JSON encode/decode
 	promP := prompb.FromIntHistogram(ts, h)
 	d, err := promP.Marshal()
@@ -577,6 +584,12 @@ func TestFromFloatHistogramToHistogramProto(t *testing.T) {
 	assert.Equal(t, expected, p)
 	h2 := FromFloatHistogramProtoToFloatHistogram(&p)
 	assert.Equal(t, h, h2)
+
+	// Every field of the destination must be overwritten.
+	h3 := test.GenerateTestGaugeFloatHistogram(2)
+	h3.CustomValues = []float64{1}
+	FromFloatHistogramProtoToFloatHistogramInto(&p, h3)
+	assert.Equal(t, h, h3)
 
 	// Also check via JSON encode/decode
 	promP := prompb.FromFloatHistogram(ts, h)
@@ -940,4 +953,46 @@ func BenchmarkNonStableHash(b *testing.B) {
 			benchHashSink = FromLabelAdaptersToLabels(ls).Hash()
 		}
 	})
+}
+
+func TestCompareMetricMetadata(t *testing.T) {
+	for name, tc := range map[string]struct {
+		first, second metadata.Metadata
+	}{
+		"a type with suffixes before a smaller help": {
+			first:  metadata.Metadata{Type: model.MetricTypeCounter, Help: "b"},
+			second: metadata.Metadata{Type: model.MetricTypeGauge, Help: "a"},
+		},
+		"a type with suffixes before a help": {
+			first:  metadata.Metadata{Type: model.MetricTypeCounter},
+			second: metadata.Metadata{Type: model.MetricTypeGauge, Help: "a"},
+		},
+		"a help before an empty help": {
+			first:  metadata.Metadata{Type: model.MetricTypeCounter, Help: "b"},
+			second: metadata.Metadata{Type: model.MetricTypeCounter, Unit: "seconds"},
+		},
+		"a unit before an empty unit": {
+			first:  metadata.Metadata{Type: model.MetricTypeCounter, Help: "b", Unit: "seconds"},
+			second: metadata.Metadata{Type: model.MetricTypeCounter, Help: "a"},
+		},
+		"smaller help": {
+			first:  metadata.Metadata{Type: model.MetricTypeCounter, Help: "a"},
+			second: metadata.Metadata{Type: model.MetricTypeCounter, Help: "b"},
+		},
+		"smaller type for the same help": {
+			first:  metadata.Metadata{Type: model.MetricTypeHistogram, Help: "a"},
+			second: metadata.Metadata{Type: model.MetricTypeSummary, Help: "a"},
+		},
+		"smaller unit for the same help and type": {
+			first:  metadata.Metadata{Type: model.MetricTypeGauge, Help: "a", Unit: "bytes"},
+			second: metadata.Metadata{Type: model.MetricTypeGauge, Help: "a", Unit: "s"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Negative(t, CompareMetricMetadata(tc.first, tc.second))
+			assert.Positive(t, CompareMetricMetadata(tc.second, tc.first))
+			assert.Zero(t, CompareMetricMetadata(tc.first, tc.first))
+			assert.Zero(t, CompareMetricMetadata(tc.second, tc.second))
+		})
+	}
 }

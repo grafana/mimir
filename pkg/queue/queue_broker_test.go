@@ -10,9 +10,13 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -66,7 +70,7 @@ func assertExpectedValuesOnDequeue(t *testing.T, qb *queueBroker, lastTenantInde
 // handle queries for any tenant, as tenant queues are added and removed
 
 func TestQueues_NoShuffleSharding(t *testing.T) {
-	qb := newQueueBroker(0, 0)
+	qb := newQueueBroker(0, 0, nil, nil)
 	assert.NotNil(t, qb)
 	assert.NoError(t, isConsistent(qb))
 
@@ -206,7 +210,7 @@ func TestQueues_NoShuffleSharding(t *testing.T) {
 
 func TestQueuesRespectMaxTenantQueueSizeWithSubQueues(t *testing.T) {
 	maxTenantQueueSize := 100
-	qb := newQueueBroker(maxTenantQueueSize, 0)
+	qb := newQueueBroker(maxTenantQueueSize, 0, nil, nil)
 	additionalQueueDimensions := map[int][]string{
 		0: {UnknownDimension},
 		1: {ingesterQueueDimension},
@@ -295,7 +299,7 @@ func TestQueuesRespectMaxTenantQueueSizeWithSubQueues(t *testing.T) {
 }
 
 func TestQueuesOnTerminatingConsumer(t *testing.T) {
-	qb := newQueueBroker(0, 0)
+	qb := newQueueBroker(0, 0, nil, nil)
 	assert.NotNil(t, qb)
 	assert.NoError(t, isConsistent(qb))
 
@@ -372,7 +376,7 @@ func TestQueuesOnTerminatingConsumer(t *testing.T) {
 }
 
 func TestQueues_ConsumerDistribution(t *testing.T) {
-	qb := newQueueBroker(0, 0)
+	qb := newQueueBroker(0, 0, nil, nil)
 	assert.NotNil(t, qb)
 	assert.NoError(t, isConsistent(qb))
 
@@ -450,7 +454,7 @@ func TestQueuesConsistency(t *testing.T) {
 	}
 	for testName, testData := range tests {
 		t.Run(testName, func(t *testing.T) {
-			qb := newQueueBroker(0, testData.forgetDelay)
+			qb := newQueueBroker(0, testData.forgetDelay, nil, nil)
 			assert.NotNil(t, qb)
 			assert.NoError(t, isConsistent(qb))
 
@@ -506,7 +510,7 @@ func TestQueues_ForgetDelay(t *testing.T) {
 	)
 
 	now := time.Now()
-	qb := newQueueBroker(0, forgetDelay)
+	qb := newQueueBroker(0, forgetDelay, nil, nil)
 	assert.NotNil(t, qb)
 	assert.NoError(t, isConsistent(qb))
 
@@ -613,7 +617,7 @@ func TestQueues_ForgetDelay_ShouldCorrectlyHandleConsumerReconnectingBeforeForge
 	)
 
 	now := time.Now()
-	qb := newQueueBroker(0, forgetDelay)
+	qb := newQueueBroker(0, forgetDelay, nil, nil)
 	assert.NotNil(t, qb)
 	assert.NoError(t, isConsistent(qb))
 
@@ -833,4 +837,529 @@ func getNextTenantForConsumer(qb *queueBroker, lastTenantIndex int, consumerID s
 		}
 	}
 	return lastTenantIndex
+}
+
+func newTestQueueBroker(maxTenantQueueSize int) *queueBroker {
+	return newQueueBroker(maxTenantQueueSize, 0, nil, nil)
+}
+
+func TestQueueBroker_ReserveForTenant(t *testing.T) {
+	testCases := map[string]struct {
+		maxTenantQueueSize int
+		queuedItems        int
+		reserved           int
+		count              int
+		expectedErr        error
+		expectedIdle       int
+	}{
+		"reservation that fills the cap consumes it immediately": {
+			maxTenantQueueSize: 5,
+			reserved:           5,
+			count:              1,
+			expectedErr:        ErrTooManyRequests,
+			expectedIdle:       5,
+		},
+		"queued items count against the cap": {
+			maxTenantQueueSize: 5,
+			queuedItems:        1,
+			reserved:           4,
+			count:              1,
+			expectedErr:        ErrTooManyRequests,
+			expectedIdle:       4,
+		},
+		// A non-positive count is a caller bug, not a full queue, so it must not report
+		// ErrTooManyRequests.
+		"zero count": {
+			maxTenantQueueSize: 5,
+			count:              0,
+			expectedErr:        errInvalidReservationSlots,
+		},
+		"negative count": {
+			maxTenantQueueSize: 5,
+			count:              -1,
+			expectedErr:        errInvalidReservationSlots,
+		},
+		// A count above the cap can never succeed, so it must not report the retryable
+		// ErrTooManyRequests, even with an empty queue.
+		"count above the cap": {
+			maxTenantQueueSize: 5,
+			count:              6,
+			expectedErr:        ErrReservationExceedsCap,
+		},
+		// The occupancy is already 1, so occupancy+count wraps negative at count == math.MaxInt. A
+		// check that adds instead of subtracts would then admit the reservation.
+		"count above the cap does not overflow": {
+			maxTenantQueueSize: 5,
+			queuedItems:        1,
+			count:              math.MaxInt,
+			expectedErr:        ErrReservationExceedsCap,
+		},
+		// The occupancy is math.MaxInt, so occupancy+1 wraps negative.
+		"cap of math.MaxInt does not overflow": {
+			maxTenantQueueSize: math.MaxInt,
+			reserved:           math.MaxInt,
+			count:              1,
+			expectedErr:        ErrTooManyRequests,
+			expectedIdle:       math.MaxInt,
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			qb := newTestQueueBroker(testCase.maxTenantQueueSize)
+			for i := 0; i < testCase.queuedItems; i++ {
+				require.NoError(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-a", item: i}, 0))
+			}
+			if testCase.reserved > 0 {
+				require.NoError(t, qb.reserveForTenant("tenant-a", testCase.reserved))
+			}
+
+			require.ErrorIs(t, qb.reserveForTenant("tenant-a", testCase.count), testCase.expectedErr)
+
+			// A rejected reservation must not change the reserved count.
+			if testCase.expectedIdle == 0 {
+				require.NotContains(t, qb.idleSlotsByTenant, "tenant-a")
+			} else {
+				require.Equal(t, testCase.expectedIdle, qb.idleSlotsByTenant["tenant-a"])
+			}
+			// A reservation does not create the tenant. Only a queued item does.
+			require.Equal(t, testCase.queuedItems > 0, qb.tenantConsumerAssignments.tenantsByID["tenant-a"] != nil)
+		})
+	}
+}
+
+func TestQueueBroker_ReserveForTenant_RejectionReportsOccupancy(t *testing.T) {
+	qb := newTestQueueBroker(6)
+	require.NoError(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-a", item: "plain-1"}, 0))
+	require.NoError(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-a", item: "plain-2"}, 0))
+	require.NoError(t, qb.reserveForTenant("tenant-a", 3))
+
+	err := qb.reserveForTenant("tenant-a", 2)
+
+	var rejected *ReservationRejectedError
+	require.ErrorAs(t, err, &rejected)
+	require.Equal(t, ReservationRejectedError{Requested: 2, Queued: 2, Idle: 3, MaxTenantQueueSize: 6}, *rejected)
+	require.ErrorIs(t, err, ErrTooManyRequests)
+}
+
+func TestQueueBroker_ReleaseForTenant(t *testing.T) {
+	const maxTenantQueueSize = 5
+
+	testCases := map[string]struct {
+		reserved          int
+		release           int
+		expectedLeaked    int
+		expectedRemaining int
+	}{
+		"exact release returns the occupancy to its prior value": {
+			reserved: 5,
+			release:  5,
+		},
+		"partial release keeps the remaining slots": {
+			reserved:          5,
+			release:           2,
+			expectedRemaining: 3,
+		},
+		// The tenant's reservation is then 0, not negative.
+		"over-release clamps at zero and reports the leak": {
+			reserved:       2,
+			release:        5,
+			expectedLeaked: 3,
+		},
+		"release for an unknown tenant reports a full leak": {
+			release:        3,
+			expectedLeaked: 3,
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			qb := newTestQueueBroker(maxTenantQueueSize)
+			if testCase.reserved > 0 {
+				require.NoError(t, qb.reserveForTenant("tenant-a", testCase.reserved))
+			}
+
+			require.Equal(t, testCase.expectedLeaked, qb.releaseForTenant("tenant-a", testCase.release))
+
+			if testCase.expectedRemaining == 0 {
+				require.NotContains(t, qb.idleSlotsByTenant, "tenant-a")
+			} else {
+				require.Equal(t, testCase.expectedRemaining, qb.idleSlotsByTenant["tenant-a"])
+			}
+			// The tenant has no queued item, so no tenant state stays after the release.
+			require.Nil(t, qb.tenantConsumerAssignments.tenantsByID["tenant-a"])
+			require.NotContains(t, qb.tenantConsumerAssignments.queuingAlgorithm.TenantIDOrder(), "tenant-a")
+
+			// The release frees the cap that the remaining slots do not hold.
+			require.NoError(t, qb.reserveForTenant("tenant-a", maxTenantQueueSize-testCase.expectedRemaining))
+		})
+	}
+}
+
+func TestQueueBroker_EnqueueItemBack_RejectsWhenReservationsFillCap(t *testing.T) {
+	testCases := map[string]struct {
+		maxTenantQueueSize int
+	}{
+		"reservations fill the cap": {maxTenantQueueSize: 2},
+		// The occupancy is math.MaxInt, so occupancy+1 wraps negative.
+		"cap of math.MaxInt does not overflow": {maxTenantQueueSize: math.MaxInt},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			qb := newTestQueueBroker(testCase.maxTenantQueueSize)
+			require.NoError(t, qb.reserveForTenant("tenant-a", testCase.maxTenantQueueSize))
+
+			err := qb.enqueueItemBack(&tenantItem{tenantID: "tenant-a", item: "plain-1"}, 0)
+			require.ErrorIs(t, err, ErrTooManyRequests)
+			require.Equal(t, 0, qb.itemCount())
+
+			// A rejected enqueue adds no item, so it must not register the tenant either.
+			require.Nil(t, qb.tenantConsumerAssignments.tenantsByID["tenant-a"])
+			require.NotContains(t, qb.tenantConsumerAssignments.queuingAlgorithm.TenantIDOrder(), "tenant-a")
+		})
+	}
+}
+
+func TestQueueBroker_EnqueueItemFront_DoesNotTouchReservations(t *testing.T) {
+	// cap=2 makes 1 queued item plus 1 idle slot fill the cap. So the second reservation fails
+	// only if enqueueItemFront keeps the reservation.
+	qb := newTestQueueBroker(2)
+	require.NoError(t, qb.reserveForTenant("tenant-a", 1))
+
+	// enqueueItemFront is the re-enqueue path for a dequeued-but-undeliverable item; it must not
+	// consume or otherwise alter idleSlotsByTenant.
+	require.NoError(t, qb.enqueueItemFront(&tenantItem{tenantID: "tenant-a", item: "item-1"}, 0))
+
+	err := qb.reserveForTenant("tenant-a", 1)
+	require.ErrorIs(t, err, ErrTooManyRequests)
+}
+
+func dequeueForTest(t *testing.T, qb *queueBroker, conn *ConsumerWorkerConn) *tenantItem {
+	t.Helper()
+	dequeued, _, _, err := qb.dequeueItemForConsumer(NewConsumerWorkerDequeueRequest(conn, FirstTenant()))
+	require.NoError(t, err)
+	return dequeued
+}
+
+// requireReservedEnqueue inserts item with enqueueReservedItemBack and requires no error and no leak.
+func requireReservedEnqueue(t *testing.T, qb *queueBroker, item *tenantItem) {
+	t.Helper()
+	leaked, err := qb.enqueueReservedItemBack(item, 0)
+	require.NoError(t, err)
+	require.False(t, leaked)
+}
+
+func TestQueueBroker_EnqueueReservedItemBackReportsALeak(t *testing.T) {
+	qb := newTestQueueBroker(4)
+	require.NoError(t, qb.reserveForTenant("tenant-a", 1))
+	requireReservedEnqueue(t, qb, &tenantItem{tenantID: "tenant-a", item: "item-1"})
+	require.NotContains(t, qb.idleSlotsByTenant, "tenant-a")
+
+	leaked, err := qb.enqueueReservedItemBack(&tenantItem{tenantID: "tenant-a", item: "item-2"}, 0)
+	require.NoError(t, err)
+	require.True(t, leaked, "an insert with no idle slot must report the leak")
+	require.NotContains(t, qb.idleSlotsByTenant, "tenant-a")
+}
+
+func TestQueueBroker_ReservedSlotsSurviveTenantQueueDraining(t *testing.T) {
+	// cap=4 is the only cap for which both checks pass on correct code. A dropped reservation then
+	// makes the first check fail: reserving 3 would succeed on an occupancy of 0.
+	qb := newTestQueueBroker(4)
+	conn := NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1")
+	qb.addConsumerWorkerConn(conn)
+
+	require.NoError(t, qb.reserveForTenant("tenant-a", 3))
+	requireReservedEnqueue(t, qb, &tenantItem{tenantID: "tenant-a", item: "item-1"})
+	require.Equal(t, "item-1", dequeueForTest(t, qb, conn).item)
+
+	// The queue is now empty, but 2 reserved slots are still idle. A further reservation must
+	// still count them, which proves that the dequeue did not drop them.
+	require.ErrorIs(t, qb.reserveForTenant("tenant-a", 3), ErrTooManyRequests)
+	require.NoError(t, qb.reserveForTenant("tenant-a", 2))
+
+	requireReservedEnqueue(t, qb, &tenantItem{tenantID: "tenant-a", item: "item-2"})
+	dequeued := dequeueForTest(t, qb, conn)
+	require.NotNil(t, dequeued, "an item inserted after the tenant's queue drained must stay dispatchable")
+	require.Equal(t, "item-2", dequeued.item)
+}
+
+func TestQueueBroker_RejectedPlainEnqueueDoesNotDuplicateTenantOrderEntry(t *testing.T) {
+	qb := newTestQueueBroker(2)
+	conn := NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1")
+	qb.addConsumerWorkerConn(conn)
+
+	require.NoError(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-x", item: "x-1"}, 0))
+	require.NoError(t, qb.reserveForTenant("tenant-a", 2))
+	require.ErrorIs(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-a", item: "plain-1"}, 0), ErrTooManyRequests)
+	require.Equal(t, "x-1", dequeueForTest(t, qb, conn).item)
+	requireReservedEnqueue(t, qb, &tenantItem{tenantID: "tenant-a", item: "a-1"})
+
+	count := 0
+	for _, id := range qb.tenantConsumerAssignments.queuingAlgorithm.TenantIDOrder() {
+		if id == "tenant-a" {
+			count++
+		}
+	}
+	require.Equal(t, 1, count, "tenant-a must appear in the tenant order exactly once")
+}
+
+// With preferred queue dimensions, a worker keeps its preferred queue dimension
+// when the node of that dimension empties and gets requests again.
+func TestQueueBroker_PreferredQueueDimensions(t *testing.T) {
+	qb := newQueueBroker(10, 0, nil, testPreferredQueueDimensions)
+	qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1"))
+
+	enqueue := func(queueDimension, obj string) {
+		require.NoError(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-1", queueDimension: queueDimension, item: obj}, 0))
+	}
+	dequeue := func(workerID int) Item {
+		item, _, _, err := qb.dequeueItemForConsumer(&ConsumerWorkerDequeueRequest{
+			ConsumerWorkerConn: &ConsumerWorkerConn{ConsumerID: "consumer-1", WorkerID: workerID},
+			lastTenantIndex:    TenantIndex{-1},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, item)
+		return item.item
+	}
+
+	enqueue("ingester", "ing-1")
+	enqueue("store-gateway", "sg-1")
+	enqueue("store-gateway", "sg-2")
+	require.Equal(t, "ing-1", dequeue(0))
+
+	enqueue("ingester", "ing-2")
+	require.Equal(t, "ing-2", dequeue(0))
+	require.Equal(t, "sg-1", dequeue(1))
+}
+
+// With preferred queue dimensions, the worker IDs of a consumer stay contiguous when the consumer
+// closes a connection that does not have the highest worker ID. So each preferred queue dimension keeps at least one worker.
+// A querier opens and closes connections to a query-scheduler when the query-schedulers in use change.
+func TestQueueBroker_PreferredQueueDimensions_WorkerIDsStayContiguous(t *testing.T) {
+	qb := newQueueBroker(10, 0, nil, testPreferredQueueDimensions)
+
+	var conns []*ConsumerWorkerConn
+	for range 6 {
+		conn := NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1")
+		qb.addConsumerWorkerConn(conn)
+		conns = append(conns, conn)
+	}
+	qb.removeConsumerWorkerConn(conns[1], time.Now())
+	qb.removeConsumerWorkerConn(conns[3], time.Now())
+
+	require.ElementsMatch(t, []int{0, 1, 2, 3}, []int{conns[0].WorkerID, conns[2].WorkerID, conns[4].WorkerID, conns[5].WorkerID})
+
+	// A moved connection closes as any other connection. After the last one, the broker removes the consumer.
+	for _, conn := range []*ConsumerWorkerConn{conns[0], conns[2], conns[4], conns[5]} {
+		qb.removeConsumerWorkerConn(conn, time.Now())
+	}
+	require.Empty(t, qb.consumerConnections.consumersByID)
+}
+
+// With preferred queue dimensions, every enqueue path files an item of a queue dimension outside the list under unknown.
+// The worker that prefers unknown dequeues the item first while the ingester queue has a backlog.
+func TestQueueBroker_PreferredQueueDimensions_OtherDimensionGoesToUnknown(t *testing.T) {
+	enqueuePaths := map[string]func(t *testing.T, qb *queueBroker, item *tenantItem){
+		"back": func(t *testing.T, qb *queueBroker, item *tenantItem) {
+			require.NoError(t, qb.enqueueItemBack(item, 0))
+		},
+		// The queue enqueues a dequeued item at the front again when it cannot send the item to the worker.
+		"front": func(t *testing.T, qb *queueBroker, item *tenantItem) {
+			require.NoError(t, qb.enqueueItemFront(item, 0))
+		},
+		"reservation": func(t *testing.T, qb *queueBroker, item *tenantItem) {
+			require.NoError(t, qb.reserveForTenant(item.tenantID, 1))
+			leaked, err := qb.enqueueReservedItemBack(item, 0)
+			require.NoError(t, err)
+			require.False(t, leaked)
+		},
+	}
+	for name, enqueue := range enqueuePaths {
+		for _, queueDimension := range []string{"strong-read-consistency", ""} {
+			t.Run(name+"/"+queueDimension, func(t *testing.T) {
+				reg := prometheus.NewPedanticRegistry()
+				metrics := &DimensionMetrics{
+					Dequeues:      promauto.With(reg).NewCounterVec(prometheus.CounterOpts{Name: "test_dimension_dequeues", Help: "Dequeues."}, []string{"dimension", "preferred_dimension", "walks"}),
+					NodeDeletions: promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension"}),
+				}
+				qb := newQueueBroker(10, 0, metrics, testPreferredQueueDimensions)
+				qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1"))
+
+				for _, obj := range []string{"ing-1", "ing-2"} {
+					require.NoError(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-1", queueDimension: ingesterQueueDimension, item: obj}, 0))
+				}
+				enqueue(t, qb, &tenantItem{tenantID: "tenant-1", queueDimension: queueDimension, item: "other-1"})
+				if queueDimension != "" {
+					require.Nil(t, qb.tree.GetNode(tree.QueuePath{queueDimension}))
+				}
+
+				dequeue := func(workerID int) Item {
+					item, _, _, err := qb.dequeueItemForConsumer(&ConsumerWorkerDequeueRequest{
+						ConsumerWorkerConn: &ConsumerWorkerConn{ConsumerID: "consumer-1", WorkerID: workerID},
+						lastTenantIndex:    TenantIndex{-1},
+					})
+					require.NoError(t, err)
+					require.NotNil(t, item, "worker %d dequeued nothing, %d items are queued", workerID, qb.itemCount())
+					return item.item
+				}
+				// Worker 3 prefers unknown. Worker 0 prefers ingester.
+				require.Equal(t, "other-1", dequeue(3))
+				require.Equal(t, "ing-1", dequeue(0))
+				require.Equal(t, "ing-2", dequeue(0))
+				require.True(t, qb.isEmpty())
+
+				require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+					# HELP test_dimension_dequeues Dequeues.
+					# TYPE test_dimension_dequeues counter
+					test_dimension_dequeues{dimension="ingester",preferred_dimension="ingester",walks="0"} 2
+					test_dimension_dequeues{dimension="ingester-and-store-gateway",preferred_dimension="ingester-and-store-gateway",walks="0"} 0
+					test_dimension_dequeues{dimension="store-gateway",preferred_dimension="store-gateway",walks="0"} 0
+					test_dimension_dequeues{dimension="unknown",preferred_dimension="unknown",walks="0"} 1
+				`), "test_dimension_dequeues"))
+			})
+		}
+	}
+}
+
+// An empty list of preferred queue dimensions selects the default root algorithm, as nil does.
+func TestQueueBroker_EmptyPreferredQueueDimensions(t *testing.T) {
+	qb := newQueueBroker(10, 0, nil, []string{})
+	qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1"))
+
+	enqueue := func(queueDimension, obj string) {
+		require.NoError(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-1", queueDimension: queueDimension, item: obj}, 0))
+	}
+	dequeue := func(workerID int) Item {
+		item, _, _, err := qb.dequeueItemForConsumer(&ConsumerWorkerDequeueRequest{
+			ConsumerWorkerConn: &ConsumerWorkerConn{ConsumerID: "consumer-1", WorkerID: workerID},
+			lastTenantIndex:    TenantIndex{-1},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, item)
+		return item.item
+	}
+
+	enqueue("ingester", "ing-1")
+	enqueue("store-gateway", "sg-1")
+	enqueue("store-gateway", "sg-2")
+	require.Equal(t, "ing-1", dequeue(0))
+
+	// The default root algorithm puts the new ingester node after store-gateway, so worker 0 gets sg-1.
+	// With preferred queue dimensions, worker 0 would get ing-2.
+	enqueue("ingester", "ing-2")
+	require.Equal(t, "sg-1", dequeue(0))
+}
+
+// The dequeue counter labels a dequeue with the preferred queue dimension of the worker that dequeued it,
+// and with the number of walk steps before the dequeue.
+// With preferred queue dimensions, the tree keeps the node that a dequeue empties, so the deletion counter stays at 0.
+func TestQueueBroker_DequeueCounterUsesThePreferredQueueDimensionOfTheWorker(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	metrics := &DimensionMetrics{
+		Dequeues:      promauto.With(reg).NewCounterVec(prometheus.CounterOpts{Name: "test_dimension_dequeues", Help: "Dequeues."}, []string{"dimension", "preferred_dimension", "walks"}),
+		NodeDeletions: promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension"}),
+	}
+	qb := newQueueBroker(10, 0, metrics, []string{"ingester", "store-gateway"})
+	qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1"))
+
+	// Worker 1 has store-gateway as its preferred queue dimension, so it walks to ingester, the first queue of its walk.
+	require.NoError(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-1", queueDimension: "ingester", item: "ing-1"}, 0))
+	item, _, _, err := qb.dequeueItemForConsumer(&ConsumerWorkerDequeueRequest{
+		ConsumerWorkerConn: &ConsumerWorkerConn{ConsumerID: "consumer-1", WorkerID: 1},
+		lastTenantIndex:    TenantIndex{-1},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, item)
+	require.Equal(t, "ing-1", item.item)
+
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP test_dimension_dequeues Dequeues.
+		# TYPE test_dimension_dequeues counter
+		test_dimension_dequeues{dimension="ingester",preferred_dimension="ingester",walks="0"} 0
+		test_dimension_dequeues{dimension="ingester",preferred_dimension="store-gateway",walks="1"} 1
+		test_dimension_dequeues{dimension="store-gateway",preferred_dimension="store-gateway",walks="0"} 0
+	`), "test_dimension_dequeues"))
+	require.Equal(t, 0.0, testutil.ToFloat64(metrics.NodeDeletions.WithLabelValues("ingester")))
+}
+
+// A queue that does not exist still counts as a walk step in the dequeue counter.
+func TestQueueBroker_DequeueCounterCountsAMissingQueueAsAWalkStep(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	metrics := &DimensionMetrics{
+		Dequeues:      promauto.With(reg).NewCounterVec(prometheus.CounterOpts{Name: "test_dimension_dequeues", Help: "Dequeues."}, []string{"dimension", "preferred_dimension", "walks"}),
+		NodeDeletions: promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension"}),
+	}
+	qb := newQueueBroker(10, 0, metrics, testPreferredQueueDimensions)
+	qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(t.Context(), "consumer-1"))
+
+	// Worker 0 prefers ingester and walks store-gateway, ingester-and-store-gateway, then unknown.
+	// The store-gateway queue does not exist, so ingester-and-store-gateway is the second walk step.
+	require.NoError(t, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-1", queueDimension: "ingester-and-store-gateway", item: "isg-1"}, 0))
+	require.Nil(t, qb.tree.GetNode(tree.QueuePath{"store-gateway"}))
+	item, _, _, err := qb.dequeueItemForConsumer(&ConsumerWorkerDequeueRequest{
+		ConsumerWorkerConn: &ConsumerWorkerConn{ConsumerID: "consumer-1", WorkerID: 0},
+		lastTenantIndex:    TenantIndex{-1},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, item)
+	require.Equal(t, "isg-1", item.item)
+
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP test_dimension_dequeues Dequeues.
+		# TYPE test_dimension_dequeues counter
+		test_dimension_dequeues{dimension="ingester",preferred_dimension="ingester",walks="0"} 0
+		test_dimension_dequeues{dimension="ingester-and-store-gateway",preferred_dimension="ingester",walks="2"} 1
+		test_dimension_dequeues{dimension="ingester-and-store-gateway",preferred_dimension="ingester-and-store-gateway",walks="0"} 0
+		test_dimension_dequeues{dimension="store-gateway",preferred_dimension="store-gateway",walks="0"} 0
+		test_dimension_dequeues{dimension="unknown",preferred_dimension="unknown",walks="0"} 0
+	`), "test_dimension_dequeues"))
+}
+
+// BenchmarkQueueBroker_DequeueDimensionCounters measures a dequeue with the dimension counters off and on.
+// Each dequeued item goes back to the queue, so the tree keeps its shape.
+func BenchmarkQueueBroker_DequeueDimensionCounters(b *testing.B) {
+	for _, tc := range []struct {
+		name                string
+		counters            bool
+		preferredDimensions []string
+		dimension           string
+	}{
+		{name: "counters=off", dimension: "ingester"},
+		{name: "counters=on", counters: true, dimension: "ingester"},
+		// Worker 0 has ingester as its preferred queue dimension.
+		{name: "counters=on/preferred/preferred", counters: true, preferredDimensions: testPreferredQueueDimensions, dimension: "ingester"},
+		{name: "counters=on/preferred/walk", counters: true, preferredDimensions: testPreferredQueueDimensions, dimension: "store-gateway"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var metrics *DimensionMetrics
+			if tc.counters {
+				metrics = &DimensionMetrics{
+					Dequeues:      promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension", "preferred_dimension", "walks"}),
+					NodeDeletions: promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"dimension"}),
+				}
+			}
+			qb := newQueueBroker(1<<30, 0, metrics, tc.preferredDimensions)
+			qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(b.Context(), "consumer-1"))
+			for i := range 100 {
+				require.NoError(b, qb.enqueueItemBack(&tenantItem{tenantID: "tenant-1", queueDimension: tc.dimension, item: i}, 0))
+			}
+			req := &ConsumerWorkerDequeueRequest{
+				ConsumerWorkerConn: &ConsumerWorkerConn{ConsumerID: "consumer-1", WorkerID: 0},
+				lastTenantIndex:    TenantIndex{-1},
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				item, _, _, err := qb.dequeueItemForConsumer(req)
+				if err != nil || item == nil {
+					b.Fatalf("dequeue: item %v, error %v", item, err)
+				}
+				if err := qb.enqueueItemBack(item, 0); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

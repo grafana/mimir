@@ -3,7 +3,7 @@ package wgo
 import (
 	"regexp"
 	"runtime/debug"
-	"slices"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -28,10 +28,16 @@ type metrics struct {
 	hedgeAttemptsSuppressedTotal *prometheus.CounterVec
 	hedgeTriggers                [hedgeTriggerCount]prometheus.Counter
 	hedgeTriggerWins             [hedgeTriggerCount]prometheus.Counter
+	hedgeCandidateSets           *prometheus.CounterVec
 	produceRequestsFailed        [produceFailureReasonCount]prometheus.Counter
 	agentpoolAgentsChanged       [agentpoolChurnCount]prometheus.Counter
 
-	lingerFlushesTotal prometheus.Counter
+	// Per-flush buffer metrics, indexed by buffer kind and flush reason. Every
+	// nonempty AgentBuffer flush updates all three once.
+	bufferFlushes             [bufferKindCount][flushReasonCount]prometheus.Counter
+	bufferFlushEstimatedBytes [bufferKindCount][flushReasonCount]prometheus.Observer
+	bufferFlushRecords        [bufferKindCount][flushReasonCount]prometheus.Observer
+	bufferMaxBytes            prometheus.Gauge
 
 	// flushesInFlightCount backs flushesInFlight's observations; not itself exported.
 	// A histogram, not a gauge, so a scrape can't miss a spike between polls.
@@ -61,6 +67,8 @@ type metrics struct {
 	routingMisses   [routingMissCount]prometheus.Counter
 
 	agentPoolExcludedLeaders    prometheus.Gauge
+	agentPoolAgentsUnique       prometheus.Gauge
+	agentPoolAgentsShared       prometheus.Gauge
 	metadataRefreshResultsTotal *prometheus.CounterVec
 
 	clusterStatsAvailable     prometheus.Gauge
@@ -99,6 +107,20 @@ const (
 	routeSourceLeader routeSource = iota
 	routeSourceStandIn
 	routeSourceCount
+)
+
+// primaryState is the routing-time state of a cascade's primary.
+type primaryState int8
+
+const (
+	primaryStateHealthy primaryState = iota
+	primaryStateDemoted
+	primaryStateCount
+)
+
+const (
+	primaryStateLabelHealthy = "healthy"
+	primaryStateLabelDemoted = "demoted"
 )
 
 const (
@@ -188,12 +210,56 @@ const (
 	attemptLabelHedge   = "hedge"
 )
 
+// bufferKind is which AgentBuffer population a flush belongs to.
+type bufferKind int8
+
+const (
+	bufferPrimary bufferKind = iota
+	bufferHedge
+	bufferKindCount
+)
+
+const (
+	bufferKindLabelPrimary = "primary"
+	bufferKindLabelHedge   = "hedge"
+)
+
+// flushReason is what caused an AgentBuffer to flush.
+type flushReason int8
+
+const (
+	flushReasonTimeBudgetExceeded flushReason = iota
+	flushReasonSizeBudgetExceeded
+	flushReasonBufferClosed
+	flushReasonCount
+)
+
+const (
+	flushReasonLabelTimeBudgetExceeded = "time_budget_exceeded"
+	flushReasonLabelSizeBudgetExceeded = "size_budget_exceeded"
+	flushReasonLabelBufferClosed       = "buffer_closed"
+)
+
+var (
+	bufferKindLabels = [bufferKindCount]string{
+		bufferPrimary: bufferKindLabelPrimary,
+		bufferHedge:   bufferKindLabelHedge,
+	}
+	flushReasonLabels = [flushReasonCount]string{
+		flushReasonTimeBudgetExceeded: flushReasonLabelTimeBudgetExceeded,
+		flushReasonSizeBudgetExceeded: flushReasonLabelSizeBudgetExceeded,
+		flushReasonBufferClosed:       flushReasonLabelBufferClosed,
+	}
+)
+
 // produceFailureReason is why a Hedger produce failed. One increment is one
 // failed invocation, not a record, partition or wire attempt.
 type produceFailureReason int8
 
 const (
-	produceFailureReasonCandidatesExhausted produceFailureReason = iota
+	produceFailureReasonNoAlternate produceFailureReason = iota
+	produceFailureReasonListDrained
+	produceFailureReasonBudgetCap
 	produceFailureReasonTerminalError
 	produceFailureReasonWriteTimeout
 	produceFailureReasonInternalError
@@ -201,10 +267,12 @@ const (
 )
 
 const (
-	produceFailureReasonLabelCandidatesExhausted = "candidates_exhausted"
-	produceFailureReasonLabelTerminalError       = "terminal_error"
-	produceFailureReasonLabelWriteTimeout        = "write_timeout"
-	produceFailureReasonLabelInternalError       = "internal_error"
+	produceFailureReasonLabelNoAlternate   = "candidates_exhausted_no_alternate"
+	produceFailureReasonLabelListDrained   = "candidates_exhausted_list_drained"
+	produceFailureReasonLabelBudgetCap     = "candidates_exhausted_budget_cap"
+	produceFailureReasonLabelTerminalError = "terminal_error"
+	produceFailureReasonLabelWriteTimeout  = "write_timeout"
+	produceFailureReasonLabelInternalError = "internal_error"
 )
 
 type agentpoolChurnDirection int8
@@ -218,6 +286,11 @@ const (
 const (
 	agentpoolChurnLabelAdded   = "added"
 	agentpoolChurnLabelRemoved = "removed"
+)
+
+const (
+	agentAddressLabelUnique = "unique"
+	agentAddressLabelShared = "shared"
 )
 
 func agentStateLabel(state AgentState) string {
@@ -290,7 +363,7 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 
 	produceRequestAttempts := promauto.With(reg).NewHistogramVec(prometheus.HistogramOpts{
 		Name:                            "warpstream_produce_requests_attempts",
-		Help:                            "Number of Produce attempts a request took (1 = resolved on the primary, N = resolved after N-1 hedge waves), by outcome.",
+		Help:                            "Number of Produce attempts a request took (1 = resolved on the primary, N = resolved after N-1 hedge waves), by outcome. A failed request reports 1 plus the hedge waves dispatched.",
 		NativeHistogramBucketFactor:     1.1,
 		NativeHistogramMaxBucketNumber:  100,
 		NativeHistogramMinResetDuration: time.Hour,
@@ -316,6 +389,11 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 		Help: "Logical fallback cascades whose result won, by the trigger that started the cascade (latency, primary_failure, demoted_probe). Counted at the same point as warpstream_hedge_wins_total, so the series sum to it. Divide by warpstream_produce_hedge_triggers_total for the win rate of each trigger.",
 	}, []string{"trigger"})
 
+	hedgeCandidateSets := promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
+		Name: "warpstream_produce_hedge_candidates_total",
+		Help: "Fallback cascades by primary state at routing (healthy or demoted), candidates (the fewest distinct fallback agents offered to any partition, capped at MaxHedgeAgents-1), and at_capacity (whether that count fills the retry budget). Counts once before any fallback wave, even if no wave is sent or the primary later succeeds. Measures available candidates, not attempts made.",
+	}, []string{"primary", "candidates", "at_capacity"})
+
 	produceAttemptRecords := promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
 		Name: "warpstream_produce_attempt_records_total",
 		Help: "Records handed to the direct producer, by attempt role (primary, hedge). Counted at dispatch whether or not the attempt succeeds, including a losing leg that is canceled afterwards. This is attempted work, not records confirmed on the wire; compare with produce_records_total, which counts only acked requests.",
@@ -328,13 +406,18 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 
 	produceRequestsFailed := promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
 		Name: "warpstream_produce_requests_failed_total",
-		Help: "Why a Hedger produce failed: candidates_exhausted (a partition hit its candidate budget or had no unused candidate), terminal_error (a non-retriable error from the primary or a retry), write_timeout (the work deadline expired; it outranks candidate exhaustion but not a terminal error), or internal_error (routing mismatch, duplicate partition, or an unclassifiable result). The reason is why the retry cascade stopped. One increment per failed invocation, not per public call, record, partition, or wire attempt. Success and caller cancellation are omitted. The routing-mismatch guard is counted here but not in warpstream_produce_requests_attempts.",
+		Help: "Failed Hedger invocations by reason: candidates_exhausted_no_alternate (no fallback offered), candidates_exhausted_list_drained (all offered agents tried before reaching the budget), candidates_exhausted_budget_cap (MaxHedgeAgents agents tried), terminal_error (non-retriable error), write_timeout (work deadline expired), or internal_error (routing mismatch, duplicate partition, or unclassified failure). Terminal errors take precedence over deadlines, then exhaustion. Counts once per failed invocation, including routing errors; excludes success and caller cancellation.",
 	}, []string{"reason"})
 
 	agentpoolAgentsChanged := promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
 		Name: "warpstream_agentpool_agents_changed_total",
 		Help: "NodeIDs added to or removed from the AgentPool on a successful live Metadata refresh, by direction. Constructor initialization is excluded. An address-only or leader-only change is not membership churn.",
 	}, []string{"direction"})
+
+	agentpoolAgents := promauto.With(reg).NewGaugeVec(prometheus.GaugeOpts{
+		Name: "warpstream_agentpool_agents",
+		Help: "Number of Agents (NodeIDs) in the last successful Metadata refresh, by agent_address: unique (no other NodeID advertises the same Host and Port) or shared (at least one other NodeID does). The sum is the total number of Agents. Agents on a shared address are not reachable individually, so routing and hedging to different NodeIDs may land on the same Agent. Both series are always exported. Set on every successful refresh, including the constructor refresh; a failed refresh keeps the previous values.",
+	}, []string{"agent_address"})
 
 	version, franzGoVersion := clientBuildInfo()
 	promauto.With(reg).NewGauge(prometheus.GaugeOpts{
@@ -343,7 +426,34 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 		ConstLabels: prometheus.Labels{"version": version, "franz_go_version": franzGoVersion},
 	}).Set(1)
 
-	return &metrics{
+	bufferFlushes := promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
+		Name: "warpstream_produce_buffer_flushes_total",
+		Help: "Total number of nonempty AgentBuffer flushes, by buffer (primary, hedge) and the reason for the flush: time_budget_exceeded (the linger timer fired), size_budget_exceeded (adding the next item or hedge group would exceed the batch budget so the pending items were flushed first, or a hedge group larger than the budget on its own was flushed at once) or buffer_closed (Close flushed what was pending). A flush counts once regardless of its outcome; a group larger than the budget that arrives behind pending items causes two flushes, both size_budget_exceeded.",
+	}, []string{"buffer", "reason"})
+
+	bufferFlushEstimatedBytes := promauto.With(reg).NewHistogramVec(prometheus.HistogramOpts{
+		Name:                            "warpstream_produce_buffer_flush_estimated_bytes",
+		Help:                            "Distribution of the estimated uncompressed size, in bytes, of each AgentBuffer flush, by buffer and flush reason. The value is the sum of the items' standalone batch estimates (including their batch headers) used for admission against the batch budget. It is not the compressed request size or the final merged encoding.",
+		NativeHistogramBucketFactor:     1.1,
+		NativeHistogramMaxBucketNumber:  100,
+		NativeHistogramMinResetDuration: time.Hour,
+	}, []string{"buffer", "reason"})
+
+	bufferFlushRecords := promauto.With(reg).NewHistogramVec(prometheus.HistogramOpts{
+		Name:                            "warpstream_produce_buffer_flush_records",
+		Help:                            "Distribution of the number of records carried by each AgentBuffer flush, by buffer and flush reason. Records are counted individually, including every record inside an encoded hedge entry. Retried records are counted again.",
+		NativeHistogramBucketFactor:     1.1,
+		NativeHistogramMaxBucketNumber:  100,
+		NativeHistogramMinResetDuration: time.Hour,
+	}, []string{"buffer", "reason"})
+
+	bufferMaxBytes := promauto.With(reg).NewGauge(prometheus.GaugeOpts{
+		Name: "warpstream_produce_buffer_max_bytes",
+		Help: "Configured uncompressed record-admission and batching budget in bytes; not a hard maximum on the final merged Produce request size.",
+	})
+
+	m := &metrics{
+		bufferMaxBytes: bufferMaxBytes,
 		partitionRoutes: [routeSourceCount]prometheus.Counter{
 			routeSourceLeader:  partitionRoutes.WithLabelValues(routeSourceLabelLeader),
 			routeSourceStandIn: partitionRoutes.WithLabelValues(routeSourceLabelStandIn),
@@ -380,25 +490,24 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 			attemptPrimary: produceAttemptBytes.WithLabelValues(attemptLabelPrimary),
 			attemptHedge:   produceAttemptBytes.WithLabelValues(attemptLabelHedge),
 		},
+		hedgeCandidateSets: hedgeCandidateSets,
 		hedgeTriggerWins: [hedgeTriggerCount]prometheus.Counter{
 			hedgeTriggerLatency:        hedgeTriggerWins.WithLabelValues(hedgeTriggerLabelLatency),
 			hedgeTriggerPrimaryFailure: hedgeTriggerWins.WithLabelValues(hedgeTriggerLabelPrimaryFailure),
 			hedgeTriggerDemotedProbe:   hedgeTriggerWins.WithLabelValues(hedgeTriggerLabelDemotedProbe),
 		},
 		produceRequestsFailed: [produceFailureReasonCount]prometheus.Counter{
-			produceFailureReasonCandidatesExhausted: produceRequestsFailed.WithLabelValues(produceFailureReasonLabelCandidatesExhausted),
-			produceFailureReasonTerminalError:       produceRequestsFailed.WithLabelValues(produceFailureReasonLabelTerminalError),
-			produceFailureReasonWriteTimeout:        produceRequestsFailed.WithLabelValues(produceFailureReasonLabelWriteTimeout),
-			produceFailureReasonInternalError:       produceRequestsFailed.WithLabelValues(produceFailureReasonLabelInternalError),
+			produceFailureReasonNoAlternate:   produceRequestsFailed.WithLabelValues(produceFailureReasonLabelNoAlternate),
+			produceFailureReasonListDrained:   produceRequestsFailed.WithLabelValues(produceFailureReasonLabelListDrained),
+			produceFailureReasonBudgetCap:     produceRequestsFailed.WithLabelValues(produceFailureReasonLabelBudgetCap),
+			produceFailureReasonTerminalError: produceRequestsFailed.WithLabelValues(produceFailureReasonLabelTerminalError),
+			produceFailureReasonWriteTimeout:  produceRequestsFailed.WithLabelValues(produceFailureReasonLabelWriteTimeout),
+			produceFailureReasonInternalError: produceRequestsFailed.WithLabelValues(produceFailureReasonLabelInternalError),
 		},
 		agentpoolAgentsChanged: [agentpoolChurnCount]prometheus.Counter{
 			agentpoolChurnAdded:   agentpoolAgentsChanged.WithLabelValues(agentpoolChurnLabelAdded),
 			agentpoolChurnRemoved: agentpoolAgentsChanged.WithLabelValues(agentpoolChurnLabelRemoved),
 		},
-		lingerFlushesTotal: promauto.With(reg).NewCounter(prometheus.CounterOpts{
-			Name: "warpstream_linger_flushes_total",
-			Help: "Total number of partition batch flushes triggered by the linger buffer.",
-		}),
 		flushesInFlight: promauto.With(reg).NewHistogram(prometheus.HistogramOpts{
 			Name:                            "warpstream_produce_flushes_in_flight",
 			Help:                            "Distribution of concurrent in-flight AgentBuffer flushes (main and hedge), sampled at each flush start (including itself).",
@@ -434,6 +543,8 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 			Name: "warpstream_produce_records_rejected_total",
 			Help: "Total number of records rejected by the client before any wire dispatch, by reason (record_too_large, no_agent_assigned).",
 		}, []string{"reason"}),
+		agentPoolAgentsUnique: agentpoolAgents.WithLabelValues(agentAddressLabelUnique),
+		agentPoolAgentsShared: agentpoolAgents.WithLabelValues(agentAddressLabelShared),
 		agentPoolExcludedLeaders: promauto.With(reg).NewGauge(prometheus.GaugeOpts{
 			Name: "warpstream_agentpool_excluded_leaders",
 			Help: "Number of partitions whose named leader NodeID was absent from the broker list of the last successful Metadata refresh, so the AgentPool excluded that leader. Produces to these partitions go to a stand-in while the pool has any agent; with an empty broker list they are rejected instead. 0 when no leader is excluded. Set on every successful refresh, including the constructor refresh; a failed refresh keeps the previous value. Topic-level Metadata errors and a partition Leader below 0 are not counted.",
@@ -483,6 +594,23 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 		produceDirectRequestLatencySuccess: produceDirectRequestLatency.WithLabelValues("success", ""),
 		produceDirectRequestLatencyFailure: produceDirectRequestLatency.MustCurryWith(prometheus.Labels{"outcome": "failure"}),
 	}
+	// Create every series up front so the flush path never looks up labels and
+	// all of them export at zero before the first flush.
+	for k := range bufferKindCount {
+		for r := range flushReasonCount {
+			m.bufferFlushes[k][r] = bufferFlushes.WithLabelValues(bufferKindLabels[k], flushReasonLabels[r])
+			m.bufferFlushEstimatedBytes[k][r] = bufferFlushEstimatedBytes.WithLabelValues(bufferKindLabels[k], flushReasonLabels[r])
+			m.bufferFlushRecords[k][r] = bufferFlushRecords.WithLabelValues(bufferKindLabels[k], flushReasonLabels[r])
+		}
+	}
+	return m
+}
+
+// observeBufferFlush records one nonempty AgentBuffer flush.
+func (m *metrics) observeBufferFlush(kind bufferKind, reason flushReason, estimatedBytes int64, records int) {
+	m.bufferFlushes[kind][reason].Inc()
+	m.bufferFlushEstimatedBytes[kind][reason].Observe(float64(estimatedBytes))
+	m.bufferFlushRecords[kind][reason].Observe(float64(records))
 }
 
 // observeMetadataRefresh records one refresh. Membership is the sorted Agent
@@ -492,7 +620,7 @@ func (m *metrics) observeMetadataRefresh(trigger metadataRefreshTrigger, before,
 	switch {
 	case err != nil:
 		result = metadataRefreshResultFailed
-	case !slices.Equal(before, after):
+	case membershipChanged(before, after):
 		result = metadataRefreshResultMembershipChanged
 	}
 	m.metadataRefreshResultsTotal.WithLabelValues(string(trigger), result).Inc()
@@ -506,6 +634,12 @@ func (m *metrics) observeMetadataRefresh(trigger metadataRefreshTrigger, before,
 	if removed > 0 {
 		m.agentpoolAgentsChanged[agentpoolChurnRemoved].Add(float64(removed))
 	}
+}
+
+// observeAgentAddresses publishes the address split of a successful refresh.
+func (m *metrics) observeAgentAddresses(a addressStats) {
+	m.agentPoolAgentsUnique.Set(float64(a.agents - a.shared))
+	m.agentPoolAgentsShared.Set(float64(a.shared))
 }
 
 func (m *metrics) observeAttempt(role attemptRole, stats produceRequestStats) {
@@ -625,4 +759,12 @@ func collectorFQName(c prometheus.Collector) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+func (m *metrics) hedgeCandidateSet(state primaryState, candidates, maxHedgeAgents int) prometheus.Counter {
+	primary := primaryStateLabelHealthy
+	if state == primaryStateDemoted {
+		primary = primaryStateLabelDemoted
+	}
+	return m.hedgeCandidateSets.WithLabelValues(primary, strconv.Itoa(candidates), strconv.FormatBool(candidates == maxHedgeAgents-1))
 }

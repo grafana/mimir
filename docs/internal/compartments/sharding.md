@@ -9,8 +9,13 @@ to a partition within that compartment.
    compartment by hashing the tenant and the metric name:
 
    ```
-   read_compartment = hash(user_id, metric_name) % num_read_compartments
+   slot             = mix32(hash(user_id, metric_name)) >> 16
+   read_compartment = slot_table[slot]
    ```
+
+   The slot table has 65536 slots and is built from the number of read compartments. Each compartment
+   owns its fair share of slots. Adding one compartment moves only the slots of its fair share, and
+   only into the new compartment.
 
    The assignment is per tenant: because the user ID is part of the hash, the same metric name can map
    to different compartments for different tenants.

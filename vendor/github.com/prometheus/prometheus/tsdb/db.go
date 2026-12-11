@@ -333,6 +333,9 @@ type Options struct {
 	// By default, DefaultPostingsDecoderFactory will be used to create raw posting decoder.
 	PostingsDecoderFactory PostingsDecoderFactory
 
+	// IndexFormatVersion selects the format written during compaction. Zero writes V2.
+	IndexFormatVersion int
+
 	// UseUncachedIO allows bypassing the page cache when appropriate.
 	UseUncachedIO bool
 
@@ -352,6 +355,11 @@ type Options struct {
 	// NOTE(bwplotka): This feature might be deprecated and removed once PROM-60
 	// is implemented.
 	EnableSTAsZeroSample bool
+
+	// EnableCommitStats makes appenders collect per-series CommitStats for
+	// samples dropped at Commit. The duplicate samples metric is updated
+	// either way.
+	EnableCommitStats bool
 
 	// EnableHistogramSTEncoding enables the ST-capable chunk encoding for
 	// integer and float histograms (EncHistogramST and EncFloatHistogramST).
@@ -480,6 +488,10 @@ type DB struct {
 
 	// blockPostingsForMatchersCacheFactory returns a factory for creating PostingsForMatchersCache instances for compacted blocks.
 	blockPostingsForMatchersCacheFactory PostingsForMatchersCacheFactory
+
+	// Callbacks for testing.
+	compactOOOHeadTestingCallback             func()
+	compactHeadViewBeforeEvictTestingCallback func()
 }
 
 type dbMetrics struct {
@@ -1037,6 +1049,7 @@ func Open(dir string, l *slog.Logger, r prometheus.Registerer, opts *Options, st
 		opts.FeatureRegistry.Set(features.TSDB, "delayed_compaction", opts.EnableDelayedCompaction)
 		opts.FeatureRegistry.Set(features.TSDB, "isolation", !opts.IsolationDisabled)
 		opts.FeatureRegistry.Set(features.TSDB, "use_uncached_io", opts.UseUncachedIO)
+		opts.FeatureRegistry.Set(features.TSDB, "index_v4", opts.IndexFormatVersion == index.FormatV4)
 		opts.FeatureRegistry.Enable(features.TSDB, "native_histograms")
 		opts.FeatureRegistry.Set(features.TSDB, "st_storage", opts.EnableSTStorage)
 		opts.FeatureRegistry.Enable(features.TSDB, "xor2_encoding")
@@ -1226,6 +1239,7 @@ func open(dir string, l *slog.Logger, r prometheus.Registerer, opts *Options, rn
 			EnableOverlappingCompaction: opts.EnableOverlappingCompaction,
 			PD:                          opts.PostingsDecoderFactory,
 			UseUncachedIO:               opts.UseUncachedIO,
+			IndexFormatVersion:          opts.IndexFormatVersion,
 			BlockExcludeFilter:          opts.BlockCompactionExcludeFunc,
 			FloatChunkEncoding:          db.floatChunkEncoding,
 		})
@@ -1335,6 +1349,7 @@ func open(dir string, l *slog.Logger, r prometheus.Registerer, opts *Options, rn
 		headOpts.IndexLookupPlannerFunc = opts.IndexLookupPlannerFunc
 	}
 	headOpts.EnableSTAsZeroSample = opts.EnableSTAsZeroSample
+	headOpts.EnableCommitStats = opts.EnableCommitStats
 	headOpts.EnableSTStorage.Store(opts.EnableSTStorage)
 	headOpts.FloatChunkEncoding.Store(uint32(opts.FloatChunkEncoding))
 	headOpts.EnableHistogramSTEncoding.Store(opts.EnableHistogramSTEncoding)
@@ -1455,6 +1470,8 @@ func (db *DB) run(ctx context.Context) {
 	defer close(db.donec)
 
 	backoff := time.Duration(0)
+	blockReloadTick := time.NewTicker(db.opts.BlockReloadInterval)
+	defer blockReloadTick.Stop()
 
 	for {
 		select {
@@ -1464,7 +1481,7 @@ func (db *DB) run(ctx context.Context) {
 		}
 
 		select {
-		case <-time.After(db.opts.BlockReloadInterval):
+		case <-blockReloadTick.C:
 			db.cmtx.Lock()
 			if err := db.reloadBlocks(); err != nil {
 				db.logger.Error("reloadBlocks", "err", err)
@@ -1494,7 +1511,11 @@ func (db *DB) run(ctx context.Context) {
 
 					if !nextCompactionIsSoon {
 						if err := db.CompactStaleHead(); err != nil {
-							db.logger.Error("immediate stale series compaction failed", "err", err)
+							if errors.Is(err, context.Canceled) {
+								db.logger.Info("immediate stale series compaction cancelled", "err", err)
+							} else {
+								db.logger.Error("immediate stale series compaction failed", "err", err)
+							}
 						}
 					}
 				}
@@ -1506,7 +1527,11 @@ func (db *DB) run(ctx context.Context) {
 			db.autoCompactMtx.Lock()
 			if db.autoCompact {
 				if err := db.Compact(ctx); err != nil {
-					db.logger.Error("compaction failed", "err", err)
+					if errors.Is(err, context.Canceled) {
+						db.logger.Info("compaction cancelled", "err", err)
+					} else {
+						db.logger.Error("compaction failed", "err", err)
+					}
 					backoff = exponential(backoff, 1*time.Second, 1*time.Minute)
 				} else {
 					backoff = 0
@@ -1846,15 +1871,6 @@ func (db *DB) CompactOOOHead(ctx context.Context) error {
 	return db.compactOOOHead(ctx)
 }
 
-// Callback for testing.
-var compactOOOHeadTestingCallback func()
-
-// Callback for testing. Invoked by compactHeadViewLocked after all blocks for
-// the head view have been written and reloaded, but before the per-series
-// evictor is called. Allows tests to interleave appends or other side effects
-// in that window.
-var compactHeadViewBeforeEvictTestingCallback func()
-
 // The db.cmtx mutex should be held before calling this method.
 func (db *DB) compactOOOHead(ctx context.Context) error {
 	if !db.oooWasEnabled.Load() {
@@ -1865,9 +1881,9 @@ func (db *DB) compactOOOHead(ctx context.Context) error {
 		return fmt.Errorf("get ooo compaction head: %w", err)
 	}
 
-	if compactOOOHeadTestingCallback != nil {
-		compactOOOHeadTestingCallback()
-		compactOOOHeadTestingCallback = nil
+	if db.compactOOOHeadTestingCallback != nil {
+		db.compactOOOHeadTestingCallback()
+		db.compactOOOHeadTestingCallback = nil
 	}
 
 	ulids, err := db.compactOOO(db.dir, oooHead)
@@ -2069,11 +2085,14 @@ func (db *DB) compactHeadViewLocked(viewFactory headViewFactory, evict headSerie
 		}
 	}
 
-	if compactHeadViewBeforeEvictTestingCallback != nil {
-		compactHeadViewBeforeEvictTestingCallback()
-		compactHeadViewBeforeEvictTestingCallback = nil
+	if db.compactHeadViewBeforeEvictTestingCallback != nil {
+		db.compactHeadViewBeforeEvictTestingCallback()
+		db.compactHeadViewBeforeEvictTestingCallback = nil
 	}
 
+	// Every block written above has been added to the DB by reloadBlocks. evict must run after that: the
+	// readers of queries skip the chunks of the series it removes, because they read those blocks instead.
+	// See headChunkReader.evicting.
 	if err := evict(maxt); err != nil {
 		return fmt.Errorf("head truncate: %w", err)
 	}
@@ -2082,11 +2101,9 @@ func (db *DB) compactHeadViewLocked(viewFactory headViewFactory, evict headSerie
 	return nil
 }
 
-// CompactStaleHead writes stale series into blocks and evicts those that are still
-// eligible for removal. Series whose exemplars still need replay remain in the head,
-// but their persisted sample chunks are released if otherwise eligible for eviction.
-// WAL replay may restore those samples after a restart until the global replay
-// cutoff passes them.
+// CompactStaleHead writes stale series into blocks and evicts those still eligible
+// for removal. Exemplars do not prevent eviction. Pending exemplars may be discarded,
+// and exemplar recovery after a restart is not guaranteed.
 func (db *DB) CompactStaleHead() (err error) {
 	db.cmtx.Lock()
 	defer func() {
@@ -2152,10 +2169,8 @@ func (db *DB) CompactStaleHead() (err error) {
 //
 // Series that received new samples after the ref list was collected are skipped during eviction
 // and remain in the head. They may be reconsidered during a subsequent compaction cycle.
-// Series with exemplars at or after the global replay cutoff also remain in the head,
-// until the cutoff passes the exemplar timestamps. Their persisted sample chunks are
-// released if the series is otherwise eligible for eviction. WAL replay may restore
-// those samples after a restart until the global replay cutoff passes them.
+// Exemplars do not prevent eviction. Pending exemplars may be discarded, and exemplar recovery
+// after a restart is not guaranteed.
 //
 // This operation persists only in-order chunks. Series with non-empty out-of-order state at the
 // time of compaction are therefore skipped as well, since evicting them would orphan their
@@ -2861,6 +2876,8 @@ func (db *DB) Querier(mint, maxt int64) (_ storage.Querier, err error) {
 	inoMint := max(db.head.MinTime(), mint)
 	if maxt >= db.head.MinTime() || overlapsOOO {
 		rh := NewRangeHead(db.head, mint, maxt)
+		// Skip the chunks of series evicted while the query runs, because the blocks have their samples.
+		rh.skipEvictedSeries = true
 		var err error
 		headQuerier, err = db.blockQuerierFunc(rh, mint, maxt)
 		if err != nil {
@@ -2880,6 +2897,8 @@ func (db *DB) Querier(mint, maxt int64) (_ storage.Querier, err error) {
 		}
 		if getNew {
 			rh := NewRangeHead(db.head, newMint, maxt)
+			// Skip the chunks of series evicted while the query runs, because the blocks have their samples.
+			rh.skipEvictedSeries = true
 			headQuerier, err = db.blockQuerierFunc(rh, newMint, maxt)
 			if err != nil {
 				return nil, fmt.Errorf("open block querier for head while getting new querier %s: %w", rh, err)
@@ -2890,7 +2909,7 @@ func (db *DB) Querier(mint, maxt int64) (_ storage.Querier, err error) {
 	if overlapsOOO {
 		// We need to fetch from in-order and out-of-order chunks: wrap the headQuerier.
 		isoState := db.head.oooIso.TrackReadAfter(db.lastGarbageCollectedMmapRef)
-		headQuerier = NewHeadAndOOOQuerier(inoMint, mint, maxt, db.head, isoState, headQuerier)
+		headQuerier = NewHeadAndOOOQuerier(inoMint, mint, maxt, db.head, isoState, headQuerier, true)
 	}
 
 	if headQuerier != nil {
@@ -2909,8 +2928,8 @@ func (db *DB) Querier(mint, maxt int64) (_ storage.Querier, err error) {
 }
 
 // blockChunkQuerierForRange returns individual block chunk queriers from the persistent blocks, in-order head block, and the
-// out-of-order head block, overlapping with the given time range.
-func (db *DB) blockChunkQuerierForRange(mint, maxt int64) (_ []storage.ChunkQuerier, err error) {
+// out-of-order head block, overlapping with the given time range. newQuerier opens each block and head querier.
+func (db *DB) blockChunkQuerierForRange(mint, maxt int64, newQuerier BlockChunkQuerierFunc) (_ []storage.ChunkQuerier, err error) {
 	var blocks []BlockReader
 
 	db.mtx.RLock()
@@ -2940,7 +2959,9 @@ func (db *DB) blockChunkQuerierForRange(mint, maxt int64) (_ []storage.ChunkQuer
 	inoMint := max(db.head.MinTime(), mint)
 	if maxt >= db.head.MinTime() || overlapsOOO {
 		rh := NewRangeHead(db.head, mint, maxt)
-		headQuerier, err = db.blockChunkQuerierFunc(rh, mint, maxt)
+		// Skip the chunks of series evicted while the query runs, because the blocks have their samples.
+		rh.skipEvictedSeries = true
+		headQuerier, err = newQuerier(rh, mint, maxt)
 		if err != nil {
 			return nil, fmt.Errorf("open querier for head %s: %w", rh, err)
 		}
@@ -2958,7 +2979,9 @@ func (db *DB) blockChunkQuerierForRange(mint, maxt int64) (_ []storage.ChunkQuer
 		}
 		if getNew {
 			rh := NewRangeHead(db.head, newMint, maxt)
-			headQuerier, err = db.blockChunkQuerierFunc(rh, newMint, maxt)
+			// Skip the chunks of series evicted while the query runs, because the blocks have their samples.
+			rh.skipEvictedSeries = true
+			headQuerier, err = newQuerier(rh, newMint, maxt)
 			if err != nil {
 				return nil, fmt.Errorf("open querier for head while getting new querier %s: %w", rh, err)
 			}
@@ -2968,7 +2991,7 @@ func (db *DB) blockChunkQuerierForRange(mint, maxt int64) (_ []storage.ChunkQuer
 	if overlapsOOO {
 		// We need to fetch from in-order and out-of-order chunks: wrap the headQuerier.
 		isoState := db.head.oooIso.TrackReadAfter(db.lastGarbageCollectedMmapRef)
-		headQuerier = NewHeadAndOOOChunkQuerier(inoMint, mint, maxt, db.head, isoState, headQuerier)
+		headQuerier = NewHeadAndOOOChunkQuerier(inoMint, mint, maxt, db.head, isoState, headQuerier, true)
 	}
 
 	if headQuerier != nil {
@@ -2976,7 +2999,7 @@ func (db *DB) blockChunkQuerierForRange(mint, maxt int64) (_ []storage.ChunkQuer
 	}
 
 	for _, b := range blocks {
-		q, err := db.blockChunkQuerierFunc(b, mint, maxt)
+		q, err := newQuerier(b, mint, maxt)
 		if err != nil {
 			return nil, fmt.Errorf("open querier for block %s: %w", b, err)
 		}
@@ -3002,7 +3025,7 @@ func (db *DB) floatChunkEncoding() chunkenc.Encoding {
 // neither are the series sets and series obtained from it: different series
 // must not be iterated concurrently either.
 func (db *DB) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
-	blockQueriers, err := db.blockChunkQuerierForRange(mint, maxt)
+	blockQueriers, err := db.blockChunkQuerierForRange(mint, maxt, db.blockChunkQuerierFunc)
 	if err != nil {
 		return nil, err
 	}
@@ -3012,7 +3035,7 @@ func (db *DB) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
 // UnorderedChunkQuerier returns a new chunk querier over the data partition for the given time range.
 // The chunks can be overlapping and not sorted.
 func (db *DB) UnorderedChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
-	blockQueriers, err := db.blockChunkQuerierForRange(mint, maxt)
+	blockQueriers, err := db.blockChunkQuerierForRange(mint, maxt, db.blockChunkQuerierFunc)
 	if err != nil {
 		return nil, err
 	}

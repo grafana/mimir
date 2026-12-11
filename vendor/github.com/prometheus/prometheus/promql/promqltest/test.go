@@ -97,6 +97,7 @@ func LoadedStorage(t testing.TB, input string, opts ...teststorage.Option) *test
 var TestParserOpts = parser.Options{
 	EnableExperimentalFunctions: true,
 	EnableBinopFillModifiers:    true,
+	EnableUnquotedUTF8Names:     true,
 }
 
 // NewTestEngine creates a promql.Engine with enablePerStepStats, lookbackDelta and maxSamples, and returns it.
@@ -1248,10 +1249,10 @@ func (ev *evalCmd) checkAnnotations(expr string, annos annotations.Annotations) 
 		return err
 	}
 	if ev.expectedCmds[NoWarn] != nil && len(warnings) > 0 {
-		return fmt.Errorf("unexpected warning annotations evaluating query %q (line %d): %v", expr, ev.line, annos.AsErrors())
+		return fmt.Errorf("unexpected warning annotations evaluating query %q (line %d): %v", expr, ev.line, warnings)
 	}
 	if ev.expectedCmds[NoInfo] != nil && len(infos) > 0 {
-		return fmt.Errorf("unexpected info annotations evaluating query %q (line %d): %v", expr, ev.line, annos.AsErrors())
+		return fmt.Errorf("unexpected info annotations evaluating query %q (line %d): %v", expr, ev.line, infos)
 	}
 	return nil
 }

@@ -3,7 +3,7 @@
 # Provenance-includes-license: Apache-2.0
 # Provenance-includes-copyright: The Cortex Authors.
 
-FROM golang:1.27.3-trixie@sha256:fbb7ae40b62ff8afe31662df570d39b4f5052ac32b90dae8e60d7657a20a74f4 AS go-base
+FROM golang:1.27.3-trixie@sha256:af1bfc2614ebb1dbd31af514b78740fd678850e76498762b425ecee4c5c6ea80 AS go-base
 ARG goproxyValue
 ENV GOPROXY=${goproxyValue}
 # Override toolchain directive in go.mod, to ensure the image's Go version is used.
@@ -16,7 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgpgme-dev li
 ENV GOBIN=/out
 
 # renovate: datasource=github-releases depName=mvdan/sh
-ENV SHFMT_VERSION=v3.13.1
+ENV SHFMT_VERSION=v3.14.1
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go install mvdan.cc/sh/v3/cmd/shfmt@${SHFMT_VERSION}
 
@@ -29,6 +29,11 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 ENV GOLANGCI_LINT_VERSION=v2.14.0
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go install -ldflags="-X main.version=${GOLANGCI_LINT_VERSION#v}" github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VERSION}
+
+# renovate: datasource=custom.gvisor-go depName=gvisor.dev/gvisor
+ENV CHECKLOCKS_VERSION=v0.0.0-20261112062828-1ac1e607b563
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go install gvisor.dev/gvisor/tools/checklocks/cmd/checklocks@${CHECKLOCKS_VERSION}
 
 # renovate: datasource=github-releases depName=helm/helm
 ENV HELM_VERSION=v4.2.3
@@ -50,6 +55,7 @@ FROM go-base
 
 RUN apt-get update && \
     apt-get install -y \
+      bc \
       curl \
       python3-requests \
       python3-yaml \
@@ -57,7 +63,6 @@ RUN apt-get update && \
       jq \
       zip \
       unzip \
-      xz-utils \
       zstd \
       protobuf-compiler \
       libprotobuf-dev \
@@ -65,26 +70,13 @@ RUN apt-get update && \
       libpcap-dev \
       # Dependencies required to run Skopeo.
       libgpgme11t64 libbtrfs0t64 libassuan9 libsubid5 \
+      # Pull the trixie-security fix for CVE-2026-111497.
+      # Can be dropped once the golang base image ships libbrotli1 >= 1.1.0-2+deb13u1.
+      libbrotli1 \
     && \
+    # Verify that libbrotli1 >= 1.1.0-2+deb13u1
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libbrotli1)" ge 1.1.0-2+deb13u1 && \
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
-
-# Update both archive checksums when changing NODE_VERSION.
-# renovate: datasource=node-version depName=node
-ENV NODE_VERSION=26.12.1
-ENV NODE_AMD64_DIGEST=6170b2d474e1c626f43cff3adc118df9fe3b573258a4fc3d850c8dbc6b079bbd
-ENV NODE_ARM64_DIGEST=42aa04922591ee5d4dbc7740d452621acf28508239daa512f5ee8c47ee224fdb
-RUN set -eu; \
-    case "$(go env GOARCH)" in \
-      amd64) arch=x64; digest=$NODE_AMD64_DIGEST ;; \
-      arm64) arch=arm64; digest=$NODE_ARM64_DIGEST ;; \
-      *) exit 1 ;; \
-    esac; \
-    curl -fsSLo /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${arch}.tar.xz"; \
-    echo "$digest  /tmp/node.tar.xz" | sha256sum --check; \
-    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1; \
-    rm /tmp/node.tar.xz
-
-RUN npm install -g --ignore-scripts prettier@3.8.4
 
 COPY go.mod go.sum /tools/
 RUN \
@@ -94,11 +86,26 @@ RUN \
 
 COPY --from=rebuilt-tools /out/ /usr/bin/
 
+ARG TARGETARCH
+RUN set -eu; \
+    rtk_version=v0.3.1; \
+    case "$TARGETARCH" in \
+      amd64) rtk_sha256=54d04f3b05e49a3707d0248868193e352b75e6deeba7cce4992bd2f2d0f0452e ;; \
+      arm64) rtk_sha256=3f20fdec8c8d793ff153298c091c0de6e2b9f7f5fd5d51f5ba5b08b2fedd449c ;; \
+      *) echo "Unsupported Rustanka architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    curl --fail --silent --show-error --location --retry 3 \
+      "https://github.com/grafana/rustanka/releases/download/${rtk_version}/rustanka-linux-${TARGETARCH}" \
+      --output /tmp/rtk; \
+    printf '%s  %s\n' "$rtk_sha256" /tmp/rtk | sha256sum --check --strict; \
+    install -m 0755 /tmp/rtk /usr/bin/rtk; \
+    rm /tmp/rtk; \
+    rtk --version
+
 COPY --from=skopeo /etc/containers /etc/containers
 COPY --from=skopeo /usr/share/containers /usr/share/containers
 COPY --from=skopeo /var/lib/containers /var/lib/containers
 
-ENV NODE_PATH=/usr/local/lib/node_modules
 COPY build.sh /
 ENV GOCACHE=/go/cache
 ENTRYPOINT ["/build.sh"]

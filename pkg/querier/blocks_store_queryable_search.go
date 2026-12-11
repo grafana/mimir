@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/tenant"
 	"github.com/grafana/regexp"
@@ -39,6 +40,11 @@ var errMissingSearchHeader = errors.New("store-gateway omitted the header batch 
 // it and constructs the live source over the remainder of the stream, so any
 // results on the header batch would be silently dropped.
 var errUnexpectedResultsInSearchHeader = errors.New("store-gateway sent results on the Search* header batch (the header batch must carry only response_hints.queried_blocks)")
+
+// errSearchCursorNotApplied fails a cursor search when a store-gateway returns
+// results without applying the cursor. Such a store-gateway ignores
+// resume_after and returns the first page again.
+var errSearchCursorNotApplied = errors.New("a store-gateway ignored the search cursor, possibly because it runs an older version")
 
 // searchWarning lifts a wire warning string to an error without the per-call
 // allocation of errors.New. Used to feed annotations.Annotations.Add.
@@ -295,14 +301,17 @@ func (q *blocksStoreQuerier) openSearchLabelNamesStream(
 	hints *storage.SearchHints,
 	wireMatchers []storepb.LabelMatcher,
 ) (storage.SearchResultSet, []ulid.ULID, bool, error) {
+	req, err := buildSGSearchLabelNamesRequest(minT, maxT, blockIDs, params, hints, wireMatchers)
+	if err != nil {
+		return nil, nil, false, err
+	}
 	streamCtx, streamCancel := context.WithCancelCause(ctx)
-	req := buildSGSearchLabelNamesRequest(minT, maxT, blockIDs, params, hints, wireMatchers)
 	stream, err := c.SearchLabelNames(streamCtx, req)
 	if err != nil {
 		streamCancel(err)
 		return nil, nil, shouldRetry(err), err
 	}
-	source, myBlocks, retriable, err := readSGSearchHeader(gCtx, stream, streamCancel)
+	source, myBlocks, retriable, err := readSGSearchHeader(gCtx, stream, req.Filter != nil && req.Filter.ResumeAfter != "", c.RemoteAddress(), q.logger, streamCancel)
 	if err != nil {
 		return nil, nil, retriable, err
 	}
@@ -321,14 +330,17 @@ func (q *blocksStoreQuerier) openSearchLabelValuesStream(
 	hints *storage.SearchHints,
 	wireMatchers []storepb.LabelMatcher,
 ) (storage.SearchResultSet, []ulid.ULID, bool, error) {
+	req, err := buildSGSearchLabelValuesRequest(minT, maxT, name, blockIDs, params, hints, wireMatchers)
+	if err != nil {
+		return nil, nil, false, err
+	}
 	streamCtx, streamCancel := context.WithCancelCause(ctx)
-	req := buildSGSearchLabelValuesRequest(minT, maxT, name, blockIDs, params, hints, wireMatchers)
 	stream, err := c.SearchLabelValues(streamCtx, req)
 	if err != nil {
 		streamCancel(err)
 		return nil, nil, shouldRetry(err), err
 	}
-	source, myBlocks, retriable, err := readSGSearchHeader(gCtx, stream, streamCancel)
+	source, myBlocks, retriable, err := readSGSearchHeader(gCtx, stream, req.Filter != nil && req.Filter.ResumeAfter != "", c.RemoteAddress(), q.logger, streamCancel)
 	if err != nil {
 		return nil, nil, retriable, err
 	}
@@ -348,30 +360,24 @@ func (q *blocksStoreQuerier) openSearchLabelValuesStream(
 // live source is constructed, so any results on it would be silently
 // dropped. A header batch may itself carry warnings, which are seeded into
 // the adapter so they are still surfaced to the merger's Warnings().
+// cursorSent tells the live source that the request carries a cursor.
 //
 // gCtx is the errgroup ctx. The pre-Recv check bails without reading when a
-// peer goroutine has already errored. A watcher goroutine then propagates any
+// peer goroutine has already errored. A context.AfterFunc then propagates any
 // in-flight gCtx cancellation onto streamCancel: the SG only sends the header
-// after its full per-block scan completes, so without this watcher a
+// after its full per-block scan completes, so without this a
 // peer-goroutine failure would leave every surviving SG's Recv blocked for
 // the duration of its own scan, holding up g.Wait() and wasting SG work whose
-// results would be discarded. On the success path the deferred close exits
+// results would be discarded. On the success path the deferred stop removes
 // the watcher before the live source is handed to the caller, so a healthy
 // stream is never cancelled by the watcher.
-func readSGSearchHeader(gCtx context.Context, stream sgSearchStream, streamCancel context.CancelCauseFunc) (storage.SearchResultSet, []ulid.ULID, bool, error) {
+func readSGSearchHeader(gCtx context.Context, stream sgSearchStream, cursorSent bool, instance string, logger log.Logger, streamCancel context.CancelCauseFunc) (storage.SearchResultSet, []ulid.ULID, bool, error) {
 	if err := gCtx.Err(); err != nil {
 		streamCancel(err)
 		return nil, nil, false, err
 	}
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		select {
-		case <-gCtx.Done():
-			streamCancel(gCtx.Err())
-		case <-stop:
-		}
-	}()
+	stopWatcher := context.AfterFunc(gCtx, func() { streamCancel(gCtx.Err()) })
+	defer stopWatcher()
 	header, err := stream.Recv()
 	if err != nil {
 		streamCancel(err)
@@ -390,7 +396,7 @@ func readSGSearchHeader(gCtx context.Context, stream sgSearchStream, streamCance
 		streamCancel(err)
 		return nil, nil, false, errors.Wrap(err, "failed to parse queried block IDs from search header")
 	}
-	source := newSGSearchResultSet(stream, func() { streamCancel(nil) }, headerWarnings(header))
+	source := newSGSearchResultSet(stream, cursorSent, instance, logger, streamCancel, headerWarnings(header))
 	return source, myBlocks, false, nil
 }
 
@@ -422,9 +428,16 @@ func closeSearchResultSets(sources []storage.SearchResultSet) {
 // per-batch warnings accumulate across the full stream, including
 // warning-only trailer batches. Not safe for concurrent use; cancel runs on
 // Close to tear down the RPC.
+//
+// When cursorSent is true, a batch with results and without CursorApplied
+// fails the result set with errSearchCursorNotApplied, and logs instance. The
+// error does not name instance, because the HTTP client receives it.
 type sgSearchResultSet struct {
-	stream sgSearchStream
-	cancel func()
+	stream     sgSearchStream
+	cursorSent bool
+	instance   string
+	logger     log.Logger
+	cancel     context.CancelCauseFunc
 
 	batch *storepb.SearchResultBatch
 	idx   int
@@ -435,8 +448,8 @@ type sgSearchResultSet struct {
 	done     bool
 }
 
-func newSGSearchResultSet(stream sgSearchStream, cancel func(), warnings annotations.Annotations) *sgSearchResultSet {
-	return &sgSearchResultSet{stream: stream, cancel: cancel, warnings: warnings}
+func newSGSearchResultSet(stream sgSearchStream, cursorSent bool, instance string, logger log.Logger, cancel context.CancelCauseFunc, warnings annotations.Annotations) *sgSearchResultSet {
+	return &sgSearchResultSet{stream: stream, cursorSent: cursorSent, instance: instance, logger: logger, cancel: cancel, warnings: warnings}
 }
 
 // Next advances and caches the result in s.cur so At is idempotent. Mirrors
@@ -465,6 +478,14 @@ func (s *sgSearchResultSet) Next() bool {
 			s.warnings.Add(searchWarning(w))
 		}
 		if len(batch.Results) > 0 {
+			if s.cursorSent && !batch.CursorApplied {
+				level.Warn(s.logger).Log("msg", "store-gateway ignored the search cursor", "instance", s.instance)
+				s.err = errSearchCursorNotApplied
+				if s.cancel != nil {
+					s.cancel(errSearchCursorNotApplied)
+				}
+				return false
+			}
 			s.batch = batch
 			r := batch.Results[0]
 			s.cur = storage.SearchResult{Value: r.Value, Score: r.Score}
@@ -480,7 +501,7 @@ func (s *sgSearchResultSet) Warnings() annotations.Annotations { return s.warnin
 func (s *sgSearchResultSet) Err() error                        { return s.err }
 func (s *sgSearchResultSet) Close() error {
 	if s.cancel != nil {
-		s.cancel()
+		s.cancel(nil)
 		s.cancel = nil
 	}
 	return nil
@@ -495,19 +516,23 @@ func buildSGSearchLabelNamesRequest(
 	params *streaminglabelvalues.Params,
 	hints *storage.SearchHints,
 	wireMatchers []storepb.LabelMatcher,
-) *storepb.SearchLabelNamesRequest {
+) (*storepb.SearchLabelNamesRequest, error) {
+	filter, err := paramsToSGProto(params)
+	if err != nil {
+		return nil, err
+	}
 	req := &storepb.SearchLabelNamesRequest{
 		Start:        minT,
 		End:          maxT,
 		Matchers:     wireMatchers,
-		Filter:       paramsToSGProto(params),
+		Filter:       filter,
 		Ordering:     orderingToSGProto(hints),
 		RequestHints: &storepb.SearchLabelNamesRequestHints{BlockMatchers: blockIDsToBlockMatchers(blockIDs)},
 	}
 	if hints != nil {
 		req.Limit = int64(hints.Limit)
 	}
-	return req
+	return req, nil
 }
 
 // buildSGSearchLabelValuesRequest mirrors buildSGSearchLabelNamesRequest
@@ -519,20 +544,24 @@ func buildSGSearchLabelValuesRequest(
 	params *streaminglabelvalues.Params,
 	hints *storage.SearchHints,
 	wireMatchers []storepb.LabelMatcher,
-) *storepb.SearchLabelValuesRequest {
+) (*storepb.SearchLabelValuesRequest, error) {
+	filter, err := paramsToSGProto(params)
+	if err != nil {
+		return nil, err
+	}
 	req := &storepb.SearchLabelValuesRequest{
 		Start:        minT,
 		End:          maxT,
 		Label:        name,
 		Matchers:     wireMatchers,
-		Filter:       paramsToSGProto(params),
+		Filter:       filter,
 		Ordering:     orderingToSGProto(hints),
 		RequestHints: &storepb.SearchLabelValuesRequestHints{BlockMatchers: blockIDsToBlockMatchers(blockIDs)},
 	}
 	if hints != nil {
 		req.Limit = int64(hints.Limit)
 	}
-	return req
+	return req, nil
 }
 
 // blockIDsToBlockMatchers builds the per-RPC block_matchers hint. Returns nil
@@ -559,22 +588,35 @@ func blockIDsToBlockMatchers(blockIDs []ulid.ULID) []storepb.LabelMatcher {
 	}
 }
 
-func paramsToSGProto(p *streaminglabelvalues.Params) *storepb.SearchFilter {
-	if p == nil || len(p.Terms) == 0 {
-		return nil
+// paramsToSGProto returns nil for nil Params and for Params with no terms, no
+// expression and no cursor. A cursor search can have no terms, so the cursor
+// alone also gets a filter. An unknown FuzzAlg is an error, so that an
+// algorithm with no wire value is not sent as subsequence.
+func paramsToSGProto(p *streaminglabelvalues.Params) (*storepb.SearchFilter, error) {
+	if p == nil || (len(p.Terms) == 0 && p.Expression() == "" && p.ResumeAfter == "") {
+		return nil, nil
 	}
 	wf := &storepb.SearchFilter{
 		Terms:           p.Terms,
+		Expression:      p.Expression(),
 		CaseInsensitive: !p.CaseSensitive,
 		FuzzThreshold:   int32(p.FuzzThreshold),
+		ResumeAfter:     p.ResumeAfter,
+		ScoreAfter:      p.ScoreAfter,
 	}
 	switch p.FuzzAlg {
 	case streaminglabelvalues.FuzzAlgJaroWinkler:
 		wf.FuzzAlg = storepb.FUZZ_ALG_JARO_WINKLER
-	default:
+	case streaminglabelvalues.FuzzAlgSubstringLeft:
+		wf.FuzzAlg = storepb.FUZZ_ALG_SUBSTRING_LEFT
+	case streaminglabelvalues.FuzzAlgSubstring:
+		wf.FuzzAlg = storepb.FUZZ_ALG_SUBSTRING
+	case streaminglabelvalues.FuzzAlgSubsequence:
 		wf.FuzzAlg = storepb.FUZZ_ALG_SUBSEQUENCE
+	default:
+		return nil, errors.Errorf("unknown fuzz algorithm %d", p.FuzzAlg)
 	}
-	return wf
+	return wf, nil
 }
 
 // orderingToSGProto defaults nil hints to ORDER_BY_VALUE_ASC, matching

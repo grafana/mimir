@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -270,6 +271,155 @@ func TestFrontend_HTTPGRPC_HappyPath(t *testing.T) {
 	require.Equal(t, []byte(body), resp.Body)
 }
 
+func TestFrontend_HTTPGRPC_QuerierCancelled(t *testing.T) {
+	// A query-scheduler cancels the dispatched requests of a query-frontend when the last stream from that query-frontend ends.
+	// The querier then replies 499, although the caller did not cancel.
+	const (
+		userID               = "test"
+		querierFetchedSeries = 7
+	)
+
+	testCases := map[string]struct {
+		querierCode  int32
+		querierBody  string
+		expectedCode int32
+		expectErr    bool
+		// The query-frontend merges the querier stats only for a response that is not a server error.
+		expectedFetchedSeries uint64
+	}{
+		"querier cancelled, caller did not cancel": {
+			querierCode:           499,
+			querierBody:           `{"status":"error","errorType":"canceled","error":"context canceled: query cancelled"}`,
+			expectedCode:          http.StatusInternalServerError,
+			expectErr:             true,
+			expectedFetchedSeries: 0,
+		},
+		"other querier error": {
+			querierCode:           http.StatusUnprocessableEntity,
+			querierBody:           `{"status":"error","errorType":"execution","error":"something went wrong"}`,
+			expectedCode:          http.StatusUnprocessableEntity,
+			expectedFetchedSeries: querierFetchedSeries,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			sendErr := make(chan error, 1)
+			f, _ := setupFrontend(t, nil, func(f *Frontend, msg *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend {
+				// The query-frontend registers the request before it enqueues it, so the querier can reply here.
+				querierStats := &stats.SafeStats{}
+				querierStats.AddFetchedSeries(querierFetchedSeries)
+				_, err := f.QueryResult(user.InjectOrgID(t.Context(), userID), &frontendv2pb.QueryResultRequest{
+					QueryID:      msg.QueryID,
+					HttpResponse: &httpgrpc.HTTPResponse{Code: tc.querierCode, Body: []byte(tc.querierBody)},
+					Stats:        querierStats,
+				})
+				sendErr <- err
+
+				return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.OK}
+			})
+
+			reqStats, ctx := stats.ContextWithEmptyStats(user.InjectOrgID(t.Context(), userID))
+			req := &httpgrpc.HTTPRequest{Url: "/api/v1/query_range?start=946684800&end=946771200&step=60&query=up{}"}
+			resp, body, err := f.RoundTripGRPC(ctx, req)
+
+			// The callback ran before the query-scheduler replied to the enqueue, so its result is here.
+			select {
+			case sendErr := <-sendErr:
+				require.NoError(t, sendErr)
+			default:
+				require.FailNow(t, "the query-scheduler did not get the request")
+			}
+
+			if tc.expectErr {
+				// The retry middleware retries a 5xx for range and instant queries.
+				errResp, ok := httpgrpc.HTTPResponseFromError(err)
+				require.True(t, ok, "expected an httpgrpc error, got response %v and error %v", resp, err)
+				require.Nil(t, resp)
+				require.Nil(t, body)
+				require.Equal(t, tc.expectedCode, errResp.Code)
+				require.Equal(t, "query cancelled in the querier, although the caller did not cancel it: "+tc.querierBody, string(errResp.Body))
+			} else {
+				require.NoError(t, err)
+				require.NoError(t, body.Close())
+				require.Equal(t, tc.expectedCode, resp.Code)
+			}
+
+			require.Equal(t, tc.expectedFetchedSeries, reqStats.LoadFetchedSeries())
+			// The request must not keep an in-flight slot after it returns.
+			require.Equal(t, 0.0, testutil.ToFloat64(f.inflightRequestCount))
+		})
+	}
+}
+
+// A caller can cancel while the querier's 499 arrives.
+// Both cases of the select in RoundTripGRPC are then ready, and Go picks one at random.
+// In both cases the caller's cancellation must win, and the query-frontend must not return a 500.
+func TestFrontend_HTTPGRPC_QuerierCancelledWhileCallerCancels(t *testing.T) {
+	const (
+		userID      = "test"
+		querierBody = `{"status":"error","errorType":"canceled","error":"context canceled: query cancelled"}`
+		// Each run takes one of the two cases at random, so the runs take both.
+		runs = 20
+	)
+
+	var (
+		cancelCallerMx sync.Mutex
+		cancelCaller   context.CancelFunc
+		sendErr        = make(chan error, 1)
+	)
+
+	f, _ := setupFrontend(t, nil, func(f *Frontend, msg *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend {
+		if msg.Type != schedulerpb.ENQUEUE {
+			// The query-frontend sends CANCEL when it takes the caller's cancellation.
+			return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.OK}
+		}
+
+		// The query-frontend registers the request before it enqueues it, so the querier can reply here.
+		_, err := f.QueryResult(user.InjectOrgID(t.Context(), userID), &frontendv2pb.QueryResultRequest{
+			QueryID:      msg.QueryID,
+			HttpResponse: &httpgrpc.HTTPResponse{Code: statusClientClosedRequest, Body: []byte(querierBody)},
+			Stats:        &stats.SafeStats{},
+		})
+		sendErr <- err
+
+		// The caller cancels before the enqueue returns, so both cases of the select are ready.
+		cancelCallerMx.Lock()
+		cancelCaller()
+		cancelCallerMx.Unlock()
+
+		return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.OK}
+	})
+
+	req := &httpgrpc.HTTPRequest{Url: "/api/v1/query_range?start=946684800&end=946771200&step=60&query=up{}"}
+	for range runs {
+		ctx, cancel := context.WithCancel(user.InjectOrgID(t.Context(), userID))
+		cancelCallerMx.Lock()
+		cancelCaller = cancel
+		cancelCallerMx.Unlock()
+
+		resp, body, err := f.RoundTripGRPC(ctx, req)
+
+		// The callback ran before the query-scheduler replied to the enqueue, so its result is here.
+		select {
+		case sendErr := <-sendErr:
+			require.NoError(t, sendErr)
+		default:
+			require.FailNow(t, "the query-scheduler did not get the request")
+		}
+
+		if err != nil {
+			// The select took the caller's cancellation.
+			require.ErrorIs(t, err, context.Canceled)
+		} else {
+			// The select took the querier's 499 and kept it, because the caller cancelled.
+			require.Equal(t, int32(statusClientClosedRequest), resp.Code)
+			require.NoError(t, body.Close())
+		}
+		cancel()
+	}
+}
+
 // The response body from RoundTripGRPC reaches the query-frontend middleware chain as an
 // http.Response.Body, and that chain closes it more than once:
 // httpQueryRequestRoundTripperHandler.Do closes it, and so does readResponseBody in the
@@ -431,9 +581,15 @@ func TestFrontend_Protobuf_QuerierResponseReceivedBeforeSchedulerResponse(t *tes
 
 	responseRead := make(chan struct{})
 
+	// If the frontend is stopped before it gets this reply (for example, when the test ends), it retries the enqueue.
+	// The response has already been received by then, so only send it once.
+	var sendResponseOnce sync.Once
+
 	f, _ := setupFrontend(t, nil, func(f *Frontend, msg *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend {
 		// Send the entire response, and wait until it has been received by the test below.
-		sendStreamingResponse(t, f, userID, msg.QueryID, expectedMessages...)
+		sendResponseOnce.Do(func() {
+			sendStreamingResponse(t, f, userID, msg.QueryID, expectedMessages...)
+		})
 
 		select {
 		case <-responseRead:
@@ -587,6 +743,78 @@ func TestFrontend_Protobuf_ErrorReturnedByQuerier(t *testing.T) {
 	msg, err := resp.Next(ctx)
 	require.Equal(t, apierror.New(apierror.TypeBadData, "something went wrong"), err)
 	require.Nil(t, msg)
+}
+
+func TestFrontend_Protobuf_QuerierCancelledWhileStreaming(t *testing.T) {
+	// A query-scheduler cancels the dispatched requests of a query-frontend when the last stream from that query-frontend ends.
+	// A querier that already streams its response then ends the stream with a cancellation error.
+	// The caller did not cancel.
+	// So the error must be retryable.
+	const userID = "test"
+
+	f, ms := setupFrontendWithConcurrencyAndServerOptions(t, prometheus.NewPedanticRegistry(), nil, 1, log.NewNopLogger(), nil)
+
+	ctx := user.InjectOrgID(t.Context(), userID)
+	ctx = querymiddleware.ContextWithParallelismLimiter(ctx, querymiddleware.NewParallelismLimiter(math.MaxInt))
+	resp, err := f.DoProtobufRequest(ctx, &querierpb.EvaluateQueryRequest{}, time.Now(), time.Now())
+	require.NoError(t, err)
+	defer resp.Close()
+
+	test.Poll(t, time.Second, 1.0, func() any {
+		return testutil.ToFloat64(f.enqueueRequests.WithLabelValues("enqueued"))
+	})
+	var queryID uint64
+	ms.checkWithLock(func() { queryID = ms.msgs[0].QueryID })
+
+	sendErr := make(chan error, 1)
+	go func() {
+		sendErr <- sendStreamingResponseWithErrorCapture(f, userID, queryID, nil, newStringMessage("first message"), newErrorMessage(mimirpb.QUERY_ERROR_TYPE_CANCELED, "context canceled: query cancelled"))
+	}()
+
+	msg, err := resp.Next(ctx)
+	require.NoError(t, err)
+	msg.FreeBuffer()
+
+	msg, err = resp.Next(ctx)
+	// The retry middleware retries TypeInternal, but not TypeCanceled.
+	require.Equal(t, apierror.New(apierror.TypeInternal, "query cancelled in the querier, although the caller did not cancel it: context canceled: query cancelled"), err)
+	require.Nil(t, msg)
+	require.NoError(t, <-sendErr)
+}
+
+func TestProtobufResponseStream_ErrorFromMessage(t *testing.T) {
+	cancelledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	testCases := map[string]struct {
+		requestContext context.Context
+		errorType      mimirpb.QueryErrorType
+		expectedErr    error
+	}{
+		"querier cancelled, caller did not cancel": {
+			requestContext: t.Context(),
+			errorType:      mimirpb.QUERY_ERROR_TYPE_CANCELED,
+			expectedErr:    apierror.New(apierror.TypeInternal, "query cancelled in the querier, although the caller did not cancel it: something went wrong"),
+		},
+		"querier cancelled, caller cancelled": {
+			requestContext: cancelledCtx,
+			errorType:      mimirpb.QUERY_ERROR_TYPE_CANCELED,
+			expectedErr:    apierror.New(apierror.TypeCanceled, "something went wrong"),
+		},
+		"other error": {
+			requestContext: t.Context(),
+			errorType:      mimirpb.QUERY_ERROR_TYPE_EXECUTION,
+			expectedErr:    apierror.New(apierror.TypeExec, "something went wrong"),
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			s := &ProtobufResponseStream{requestContext: tc.requestContext}
+			err := s.errorFromMessage(newErrorMessage(tc.errorType, "something went wrong"))
+			require.Equal(t, tc.expectedErr, err)
+		})
+	}
 }
 
 func TestFrontend_ShouldTrackPerRequestMetrics(t *testing.T) {
@@ -967,6 +1195,166 @@ func TestFrontend_HTTPGRPC_EnqueueFailures(t *testing.T) {
 	})
 }
 
+func TestFrontend_EnqueueRequestsMetric(t *testing.T) {
+	const userID = "test"
+
+	testCases := map[string]struct {
+		reply           func(f *Frontend, msg *schedulerpb.FrontendToScheduler, attempt int64) *schedulerpb.SchedulerToFrontend
+		expectedCode    int32
+		expectedOutcome string
+	}{
+		"enqueued": {
+			reply: func(f *Frontend, msg *schedulerpb.FrontendToScheduler, _ int64) *schedulerpb.SchedulerToFrontend {
+				go func() {
+					_ = sendResponseWithDelay(f, 100*time.Millisecond, userID, msg.QueryID, &httpgrpc.HTTPResponse{Code: http.StatusOK})
+				}()
+				return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.OK}
+			},
+			expectedCode:    http.StatusOK,
+			expectedOutcome: "enqueued",
+		},
+		"enqueued after failed attempts": {
+			reply: func(f *Frontend, msg *schedulerpb.FrontendToScheduler, attempt int64) *schedulerpb.SchedulerToFrontend {
+				if attempt < testFrontendWorkerConcurrency {
+					return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.SHUTTING_DOWN}
+				}
+				go func() {
+					_ = sendResponseWithDelay(f, 100*time.Millisecond, userID, msg.QueryID, &httpgrpc.HTTPResponse{Code: http.StatusOK})
+				}()
+				return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.OK}
+			},
+			expectedCode:    http.StatusOK,
+			expectedOutcome: "enqueued",
+		},
+		"too many requests": {
+			reply: func(*Frontend, *schedulerpb.FrontendToScheduler, int64) *schedulerpb.SchedulerToFrontend {
+				return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.TOO_MANY_REQUESTS_PER_TENANT}
+			},
+			expectedCode:    http.StatusTooManyRequests,
+			expectedOutcome: "too_many_requests",
+		},
+		"scheduler error": {
+			reply: func(*Frontend, *schedulerpb.FrontendToScheduler, int64) *schedulerpb.SchedulerToFrontend {
+				return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.ERROR, Error: "something went wrong inside the scheduler"}
+			},
+			expectedCode:    http.StatusInternalServerError,
+			expectedOutcome: "scheduler_error",
+		},
+		"retries exhausted": {
+			reply: func(*Frontend, *schedulerpb.FrontendToScheduler, int64) *schedulerpb.SchedulerToFrontend {
+				return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.SHUTTING_DOWN}
+			},
+			expectedCode:    http.StatusInternalServerError,
+			expectedOutcome: "retries_exhausted",
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			reg := prometheus.NewPedanticRegistry()
+			attempts := atomic.NewInt64(0)
+			f, _ := setupFrontend(t, reg, func(f *Frontend, msg *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend {
+				return tc.reply(f, msg, attempts.Inc())
+			})
+
+			req := &httpgrpc.HTTPRequest{
+				Url: "/api/v1/query_range?start=946684800&end=946771200&step=60&query=up{}",
+			}
+			resp, body, err := f.RoundTripGRPC(user.InjectOrgID(context.Background(), userID), req)
+			if err != nil {
+				errResp, ok := httpgrpc.HTTPResponseFromError(err)
+				require.True(t, ok, "unexpected error: %v", err)
+				resp = errResp
+			} else {
+				require.NoError(t, body.Close())
+			}
+			require.Equal(t, tc.expectedCode, resp.Code)
+
+			verifyEnqueueRequestsMetric(t, reg, map[string]int{tc.expectedOutcome: 1})
+		})
+	}
+
+	t.Run("Protobuf request", func(t *testing.T) {
+		reg := prometheus.NewPedanticRegistry()
+		f, _ := setupFrontend(t, reg, func(*Frontend, *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend {
+			return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.SHUTTING_DOWN}
+		})
+
+		ctx := user.InjectOrgID(context.Background(), userID)
+		ctx = querymiddleware.ContextWithParallelismLimiter(ctx, querymiddleware.NewParallelismLimiter(math.MaxInt))
+		resp, err := f.DoProtobufRequest(ctx, &querierpb.EvaluateQueryRequest{}, time.Now(), time.Now())
+		require.NoError(t, err)
+		defer resp.Close()
+
+		msg, err := resp.Next(ctx)
+		require.Equal(t, apierror.New(apierror.TypeInternal, "failed to enqueue request"), err)
+		require.Nil(t, msg)
+
+		verifyEnqueueRequestsMetric(t, reg, map[string]int{"retries_exhausted": 1})
+	})
+
+	t.Run("cancelled while no worker takes the request", func(t *testing.T) {
+		reg := prometheus.NewPedanticRegistry()
+		release := make(chan struct{})
+		// With one worker, the first request holds the only worker until release is closed.
+		f, ms := setupFrontendWithConcurrencyAndServerOptions(t, reg, func(*Frontend, *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend {
+			<-release
+			return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.TOO_MANY_REQUESTS_PER_TENANT}
+		}, 1, log.NewNopLogger(), nil)
+
+		req := &httpgrpc.HTTPRequest{
+			Url: "/api/v1/query_range?start=946684800&end=946771200&step=60&query=up{}",
+		}
+
+		firstDone := make(chan *httpgrpc.HTTPResponse, 1)
+		firstErr := make(chan error, 1)
+		go func() {
+			resp, body, err := f.RoundTripGRPC(user.InjectOrgID(context.Background(), userID), req)
+			if err == nil {
+				err = body.Close()
+			}
+			firstDone <- resp
+			firstErr <- err
+		}()
+
+		test.Poll(t, time.Second, 1, func() interface{} {
+			var n int
+			ms.checkWithLock(func() { n = len(ms.msgs) })
+			return n
+		})
+
+		ctx, cancel := context.WithTimeout(user.InjectOrgID(context.Background(), userID), 100*time.Millisecond)
+		defer cancel()
+		_, _, err := f.RoundTripGRPC(ctx, req)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+
+		close(release)
+		require.NoError(t, <-firstErr)
+		require.Equal(t, int32(http.StatusTooManyRequests), (<-firstDone).Code)
+
+		verifyEnqueueRequestsMetric(t, reg, map[string]int{"cancelled": 1, "too_many_requests": 1})
+	})
+}
+
+// verifyEnqueueRequestsMetric expects the given count for each enqueue outcome, and 0 for the others.
+func verifyEnqueueRequestsMetric(t *testing.T, reg prometheus.Gatherer, counts map[string]int) {
+	expected := map[string]int{"cancelled": 0, "enqueued": 0, "invalid_request": 0, "reservation_lost": 0, "reservation_timed_out": 0, "retries_exhausted": 0, "scheduler_error": 0, "too_many_requests": 0}
+	maps.Copy(expected, counts)
+
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(fmt.Sprintf(`
+		# HELP cortex_query_frontend_enqueue_requests_total Total number of requests that the query-frontend tried to enqueue to a query-scheduler, by outcome.
+		# TYPE cortex_query_frontend_enqueue_requests_total counter
+		cortex_query_frontend_enqueue_requests_total{outcome="cancelled"} %d
+		cortex_query_frontend_enqueue_requests_total{outcome="enqueued"} %d
+		cortex_query_frontend_enqueue_requests_total{outcome="invalid_request"} %d
+		cortex_query_frontend_enqueue_requests_total{outcome="reservation_lost"} %d
+		cortex_query_frontend_enqueue_requests_total{outcome="reservation_timed_out"} %d
+		cortex_query_frontend_enqueue_requests_total{outcome="retries_exhausted"} %d
+		cortex_query_frontend_enqueue_requests_total{outcome="scheduler_error"} %d
+		cortex_query_frontend_enqueue_requests_total{outcome="too_many_requests"} %d
+	`, expected["cancelled"], expected["enqueued"], expected["invalid_request"], expected["reservation_lost"], expected["reservation_timed_out"], expected["retries_exhausted"], expected["scheduler_error"], expected["too_many_requests"])), "cortex_query_frontend_enqueue_requests_total"))
+}
+
 func TestFrontendCancellation(t *testing.T) {
 	testCases := map[string]func(ctx context.Context, t *testing.T, f *Frontend){
 		"HTTP-over-gRPC": func(ctx context.Context, t *testing.T, f *Frontend) {
@@ -1214,13 +1602,13 @@ func TestFrontend_Protobuf_ReadingCancelledRequestBeforeResponseReceivedFromQuer
 func TestFrontend_Protobuf_ReadingCancelledRequestAfterResponseReceivedFromQuerier(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(user.InjectOrgID(context.Background(), "test"))
 	ctx = querymiddleware.ContextWithParallelismLimiter(ctx, querymiddleware.NewParallelismLimiter(math.MaxInt))
+	querierErr := make(chan error, 1)
 
 	f, _ := setupFrontend(t, nil, func(f *Frontend, msg *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend {
 		switch msg.Type {
 		case schedulerpb.ENQUEUE:
 			go func() {
-				err := sendStreamingResponseWithErrorCapture(f, msg.UserID, msg.QueryID, nil, newStringMessage("first message"), newStringMessage("second message"), newStringMessage("third message"))
-				require.EqualError(t, err, "rpc error: code = Canceled desc = context canceled: the request has been canceled", "received unexpected error from query-frontend")
+				querierErr <- sendStreamingResponseWithErrorCapture(f, msg.UserID, msg.QueryID, nil, newStringMessage("first message"), newStringMessage("second message"), newStringMessage("third message"))
 			}()
 			return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.OK}
 		case schedulerpb.CANCEL:
@@ -1273,6 +1661,19 @@ func TestFrontend_Protobuf_ReadingCancelledRequestAfterResponseReceivedFromQueri
 	}
 
 	require.True(t, seenCancellationError)
+
+	// The query-frontend closes the querier's stream when the request is cancelled. Depending on timing,
+	// the querier gets either the request's cancellation cause or the stream closed cause.
+	select {
+	case err := <-querierErr:
+		// The querier may get the frontend's error wrapped, so check the gRPC status error inside it.
+		var statusErr interface{ GRPCStatus() *status.Status }
+		require.ErrorAs(t, err, &statusErr, "received unexpected error from query-frontend: %v", err)
+		require.Equal(t, codes.Canceled, statusErr.GRPCStatus().Code(), "received unexpected error from query-frontend: %v", err)
+		require.Contains(t, []string{"context canceled: the request has been canceled", "context canceled: stream closed"}, statusErr.GRPCStatus().Message(), "received unexpected error from query-frontend: %v", err)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "timed out waiting for the querier to observe the cancellation")
+	}
 }
 
 func TestFrontend_HTTPGRPC_ResponseSentTwice(t *testing.T) {
@@ -1397,7 +1798,8 @@ func TestFrontend_Protobuf_ResponseSentTwice(t *testing.T) {
 	// Wait for both responses to be sent off, then confirm one failed in the way we expect.
 	wg.Wait()
 	require.True(t, responseSucceeded.Load())
-	require.Equal(t, responseError.Load(), status.Errorf(codes.FailedPrecondition, "query %v not found, cancelled or response already received", queryID))
+	// Depending on timing, the sender gets the frontend's error either directly or wrapped, so match on the status.
+	require.ErrorIs(t, responseError.Load(), status.Errorf(codes.FailedPrecondition, "query %v not found, cancelled or response already received", queryID))
 }
 
 func TestFrontend_Protobuf_ResponseWithUnexpectedUserID(t *testing.T) {
@@ -1425,7 +1827,8 @@ func TestFrontend_Protobuf_ResponseWithUnexpectedUserID(t *testing.T) {
 	defer resp.Close()
 
 	errSentToQuerier := <-errChan
-	require.Equal(t, errSentToQuerier, status.Errorf(codes.FailedPrecondition, `got response for query ID %v, expected user "the-user", but response had "some-other-user"`, queryID))
+	// Depending on timing, the sender gets the frontend's error either directly or wrapped, so match on the status.
+	require.ErrorIs(t, errSentToQuerier, status.Errorf(codes.FailedPrecondition, `got response for query ID %v, expected user "the-user", but response had "some-other-user"`, queryID))
 }
 
 func TestFrontend_Protobuf_MultipleConcurrentResponses(t *testing.T) {
@@ -1854,6 +2257,9 @@ type mockScheduler struct {
 	mu           sync.Mutex
 	frontendAddr map[string]int
 	msgs         []*schedulerpb.FrontendToScheduler
+
+	// queueReservationSupported is the value of the INIT reply. mu guards it.
+	queueReservationSupported bool
 }
 
 func newMockScheduler(t testing.TB, f *Frontend, replyFunc func(f *Frontend, msg *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend) *mockScheduler {
@@ -1875,10 +2281,11 @@ func (m *mockScheduler) FrontendLoop(frontend schedulerpb.SchedulerForFrontend_F
 
 	m.mu.Lock()
 	m.frontendAddr[init.FrontendAddress]++
+	supported := m.queueReservationSupported
 	m.mu.Unlock()
 
 	// Ack INIT from frontend.
-	if err := frontend.Send(&schedulerpb.SchedulerToFrontend{Status: schedulerpb.OK}); err != nil {
+	if err := frontend.Send(&schedulerpb.SchedulerToFrontend{Status: schedulerpb.OK, QueueReservationSupported: supported}); err != nil {
 		return err
 	}
 
@@ -1895,6 +2302,9 @@ func (m *mockScheduler) FrontendLoop(frontend schedulerpb.SchedulerForFrontend_F
 		reply := &schedulerpb.SchedulerToFrontend{Status: schedulerpb.OK}
 		if m.replyFunc != nil {
 			reply = m.replyFunc(m.f, msg)
+		}
+		if reply == closeStreamReply {
+			return errors.New("mock scheduler closed the stream")
 		}
 
 		if err := frontend.Send(reply); err != nil {
@@ -2153,9 +2563,10 @@ func TestExtractAdditionalQueueDimensions(t *testing.T) {
 			ctx := user.InjectOrgID(context.Background(), "tenant-0")
 
 			rangeHTTPReq := makeRangeHTTPRequest(ctx, testData.start, testData.end, 60)
+			rangeCostHTTPReq := withQueryCostPath(makeRangeHTTPRequest(ctx, testData.start, testData.end, 60))
 			labelValuesHTTPReq := makeLabelValuesHTTPRequest(ctx, &testData.start, &testData.end)
 
-			reqs := []*http.Request{rangeHTTPReq, labelValuesHTTPReq}
+			reqs := []*http.Request{rangeHTTPReq, rangeCostHTTPReq, labelValuesHTTPReq}
 
 			for _, req := range reqs {
 				httpgrpcReq, err := httpgrpc.FromHTTPRequest(req)
@@ -2200,18 +2611,41 @@ func TestExtractAdditionalQueueDimensions(t *testing.T) {
 		t.Run(testName, func(t *testing.T) {
 			ctx := user.InjectOrgID(context.Background(), "tenant-0")
 
-			instantHTTPReq := makeInstantHTTPRequest(ctx, testData.time)
-			httpgrpcReq, err := httpgrpc.FromHTTPRequest(instantHTTPReq)
-			require.NoError(t, err)
+			for _, instantHTTPReq := range []*http.Request{makeInstantHTTPRequest(ctx, testData.time), withQueryCostPath(makeInstantHTTPRequest(ctx, testData.time))} {
+				httpgrpcReq, err := httpgrpc.FromHTTPRequest(instantHTTPReq)
+				require.NoError(t, err)
 
-			additionalQueueDimensions, err := frontend.extractTouchedQueryComponentsForHTTPRequest(
-				ctx, httpgrpcReq, now,
-			)
-			require.NoError(t, err)
-			require.Equal(t, testData.expectedAddlQueueDimensions, additionalQueueDimensions)
+				additionalQueueDimensions, err := frontend.extractTouchedQueryComponentsForHTTPRequest(
+					ctx, httpgrpcReq, now,
+				)
+				require.NoError(t, err)
+				require.Equal(t, testData.expectedAddlQueueDimensions, additionalQueueDimensions, instantHTTPReq.URL.Path)
+			}
 		})
 	}
 
+	t.Run("query cost requests with invalid parameters fail with bad data", func(t *testing.T) {
+		ctx := user.InjectOrgID(context.Background(), "tenant-0")
+		for _, target := range []string{"/api/v1/query_cost?query=sum(", "/api/v1/query_range_cost?query=up&start=0&end=60"} {
+			req, err := http.NewRequestWithContext(ctx, "GET", target, bytes.NewReader([]byte{}))
+			require.NoError(t, err)
+			req.RequestURI = req.URL.RequestURI()
+			httpgrpcReq, err := httpgrpc.FromHTTPRequest(req)
+			require.NoError(t, err)
+
+			_, err = frontend.extractTouchedQueryComponentsForHTTPRequest(ctx, httpgrpcReq, now)
+			var apiErr *apierror.APIError
+			require.ErrorAs(t, err, &apiErr, target)
+			require.Equal(t, apierror.TypeBadData, apiErr.Type, target)
+		}
+	})
+}
+
+// withQueryCostPath changes the path of a query request to the matching query cost endpoint.
+func withQueryCostPath(req *http.Request) *http.Request {
+	req.URL.Path += "_cost"
+	req.RequestURI = req.URL.RequestURI()
+	return req
 }
 
 func TestQueryDecoding(t *testing.T) {
@@ -2564,6 +2998,138 @@ func TestFrontendToSchedulerEnqueueRequestRootQueryID(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, uint64(117), msg.QueryID)
 			require.Equal(t, expectedRootQueryID, msg.RootQueryID)
+		})
+	}
+}
+
+func TestStrongReadConsistencyQueueDimension_HTTPRequest(t *testing.T) {
+	now := time.Now()
+	queryStoreAfter := 12 * time.Hour
+	queryIngestersWithin := 13 * time.Hour
+
+	ingesterOnly := makeRangeHTTPRequest(context.Background(), now.Add(-queryStoreAfter).Add(time.Minute), now, 60)
+	storeGatewayOnly := makeRangeHTTPRequest(context.Background(), now.Add(-queryIngestersWithin).Add(-time.Hour), now.Add(-queryIngestersWithin).Add(-time.Minute), 60)
+	ingesterAndStoreGateway := makeRangeHTTPRequest(context.Background(), now.Add(-queryIngestersWithin).Add(-time.Minute), now, 60)
+	cardinality, err := http.NewRequest("GET", "/api/v1/cardinality/label_names", nil)
+	require.NoError(t, err)
+	unknown, err := http.NewRequest("GET", "/api/v1/status/buildinfo", nil)
+	require.NoError(t, err)
+
+	tests := map[string]struct {
+		req               *http.Request
+		enabled           bool
+		strong            bool
+		expectedDimension []string
+	}{
+		"strong ingester request": {
+			req: ingesterOnly, enabled: true, strong: true,
+			expectedDimension: []string{ingesterQueryComponent, strongReadConsistencyQueryComponent},
+		},
+		"strong ingester-and-store-gateway request": {
+			req: ingesterAndStoreGateway, enabled: true, strong: true,
+			expectedDimension: []string{ingesterAndStoreGatewayQueryComponent, strongReadConsistencyQueryComponent},
+		},
+		"strong cardinality request keeps its component": {
+			req: cardinality, enabled: true, strong: true,
+			expectedDimension: []string{ingesterQueryComponent},
+		},
+		"strong request of an unknown component stays unknown": {
+			req: unknown, enabled: true, strong: true,
+			expectedDimension: nil,
+		},
+		"strong store-gateway request keeps its component": {
+			req: storeGatewayOnly, enabled: true, strong: true,
+			expectedDimension: []string{storeGatewayQueryComponent},
+		},
+		"eventual ingester request keeps its component": {
+			req: ingesterOnly, enabled: true, strong: false,
+			expectedDimension: []string{ingesterQueryComponent},
+		},
+		"strong ingester request keeps its component when the queue is disabled": {
+			req: ingesterOnly, enabled: false, strong: true,
+			expectedDimension: []string{ingesterQueryComponent},
+		},
+		"strong request of an unknown component stays unknown when the queue is disabled": {
+			req: unknown, enabled: false, strong: true,
+			expectedDimension: nil,
+		},
+	}
+
+	for testName, testData := range tests {
+		t.Run(testName, func(t *testing.T) {
+			frontend := &Frontend{
+				cfg:    Config{QueryStoreAfter: queryStoreAfter, StrongReadConsistencyQueueEnabled: testData.enabled},
+				limits: limits{queryIngestersWithin: queryIngestersWithin},
+				codec:  newTestCodec(),
+				log:    log.NewNopLogger(),
+			}
+			ctx := user.InjectOrgID(context.Background(), "tenant-0")
+			req := testData.req.Clone(ctx)
+			req.Body = http.NoBody
+			req.RequestURI = req.URL.RequestURI()
+			if testData.strong {
+				req.Header.Set(api.ReadConsistencyOffsetsHeader, "encoded-offsets")
+			}
+			httpgrpcReq, err := httpgrpc.FromHTTPRequest(req)
+			require.NoError(t, err)
+
+			dims, err := frontend.extractTouchedQueryComponentsForHTTPRequest(ctx, httpgrpcReq, now)
+			require.NoError(t, err)
+			require.Equal(t, testData.expectedDimension, dims)
+		})
+	}
+}
+
+func TestStrongReadConsistencyQueueDimension_ProtobufRequest(t *testing.T) {
+	const userID = "test"
+
+	tests := map[string]struct {
+		enabled           bool
+		headers           map[string][]string
+		expectedDimension []string
+	}{
+		"strong request": {
+			enabled:           true,
+			headers:           map[string][]string{api.ReadConsistencyOffsetsHeader: {"encoded-offsets"}},
+			expectedDimension: []string{ingesterQueryComponent, strongReadConsistencyQueryComponent},
+		},
+		"eventual request": {
+			enabled:           true,
+			headers:           map[string][]string{"Some-Extra-Header": {"some-value"}},
+			expectedDimension: []string{ingesterQueryComponent},
+		},
+		"strong request when the queue is disabled": {
+			enabled:           false,
+			headers:           map[string][]string{api.ReadConsistencyOffsetsHeader: {"encoded-offsets"}},
+			expectedDimension: []string{ingesterQueryComponent},
+		},
+	}
+
+	for testName, testData := range tests {
+		t.Run(testName, func(t *testing.T) {
+			dims := make(chan []string, 1)
+			f, _ := setupFrontendWithConfig(t, nil, func(f *Frontend, msg *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend {
+				if msg.Type != schedulerpb.ENQUEUE {
+					return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.ERROR, Error: fmt.Sprintf("unexpected message type %v sent to scheduler", msg.Type)}
+				}
+				dims <- msg.AdditionalQueueDimensions
+				go sendStreamingResponse(t, f, userID, msg.QueryID, newStringMessage("message"))
+				return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.OK}
+			}, func(cfg *Config) {
+				cfg.StrongReadConsistencyQueueEnabled = testData.enabled
+			})
+
+			ctx := user.InjectOrgID(t.Context(), userID)
+			ctx = querymiddleware.ContextWithParallelismLimiter(ctx, querymiddleware.NewParallelismLimiter(math.MaxInt))
+			ctx = querymiddleware.ContextWithHeadersToPropagate(ctx, testData.headers)
+			resp, err := f.DoProtobufRequest(ctx, &querierpb.EvaluateQueryRequest{}, time.Now().Add(-5*time.Hour), time.Now())
+			require.NoError(t, err)
+			defer resp.Close()
+
+			msg, err := resp.Next(ctx)
+			require.NoError(t, err)
+			msg.Buffer().Free()
+			require.Equal(t, testData.expectedDimension, <-dims)
 		})
 	}
 }

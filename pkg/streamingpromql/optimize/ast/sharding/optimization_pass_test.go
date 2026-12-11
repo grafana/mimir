@@ -4,6 +4,7 @@ package sharding
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -86,7 +87,7 @@ func TestOptimizationPass(t *testing.T) {
 				maxShardedQueries:   6,
 				splitAndMergeShards: 1,
 			}
-			pass := NewOptimizationPass(limits, seriesPerShard, NewRequestHintsCardinalityEstimator(), reg, logger)
+			pass := NewOptimizationPass(limits, seriesPerShard, querymiddleware.NewRequestHintsCardinalityEstimator(), reg, logger)
 
 			ctx := user.InjectOrgID(context.Background(), "tenant-1")
 			afterRewrite, err := rewriteForSubquerySpinoff(ctx, testCase.input)
@@ -152,7 +153,7 @@ func TestOptimizationPass_EvaluationRoots(t *testing.T) {
 				maxShardedQueries:   6,
 				splitAndMergeShards: 1,
 			}
-			pass := NewOptimizationPass(limits, seriesPerShard, NewRequestHintsCardinalityEstimator(), reg, logger)
+			pass := NewOptimizationPass(limits, seriesPerShard, querymiddleware.NewRequestHintsCardinalityEstimator(), reg, logger)
 
 			input, err := promqlext.NewPromQLParser().ParseExpr(testCase.input)
 			require.NoError(t, err)
@@ -164,6 +165,150 @@ func TestOptimizationPass_EvaluationRoots(t *testing.T) {
 			require.Equal(t, testCase.expectedOutput, output.String())
 		})
 	}
+}
+
+func TestOptimizationPass_EstimatesCardinalityOnlyForShardableExpressions(t *testing.T) {
+	testCases := map[string]struct {
+		input               string
+		totalShards         int
+		regexpSizeBytes     int
+		maxShardedQueries   int
+		requestedShardCount int32
+		expectEstimate      bool
+	}{
+		"unshardable vector selector": {
+			input:          `foo{instance=~"(?i:a|b)"}`,
+			totalShards:    4,
+			expectEstimate: false,
+		},
+		"unshardable range vector function": {
+			input:          `quantile_over_time(0.95, foo[1d])`,
+			totalShards:    4,
+			expectEstimate: false,
+		},
+		"unshardable binary operation with one shardable side": {
+			input:          `sum(foo) or bar`,
+			totalShards:    4,
+			expectEstimate: false,
+		},
+		"shardable expression with sharding disabled for the tenant": {
+			input:          `sum(foo)`,
+			totalShards:    1,
+			expectEstimate: false,
+		},
+		"shardable expression with a regexp longer than the limit": {
+			input:           `sum(foo{bar=~"aaaaaaaaaa"})`,
+			totalShards:     4,
+			regexpSizeBytes: 5,
+			expectEstimate:  false,
+		},
+		"shardable expression with a requested shard count of 1": {
+			input:               `sum(foo)`,
+			totalShards:         4,
+			requestedShardCount: 1,
+			expectEstimate:      false,
+		},
+		"shardable expression with a requested shard count of 2": {
+			input:               `sum(foo)`,
+			totalShards:         4,
+			requestedShardCount: 2,
+			expectEstimate:      true,
+		},
+		"shardable expression with a max sharded queries limit of 1": {
+			input:             `sum(foo)`,
+			totalShards:       4,
+			maxShardedQueries: 1,
+			expectEstimate:    true,
+		},
+		"shardable expression with a max sharded queries limit of 2": {
+			input:             `sum(foo)`,
+			totalShards:       4,
+			maxShardedQueries: 2,
+			expectEstimate:    true,
+		},
+		"shardable expression": {
+			input:          `sum(foo)`,
+			totalShards:    4,
+			expectEstimate: true,
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			limits := &mockLimits{totalShards: testCase.totalShards, regexpSizeBytes: testCase.regexpSizeBytes, maxShardedQueries: testCase.maxShardedQueries}
+			estimator := &countingCardinalityEstimator{}
+			pass := NewOptimizationPass(limits, 1000, estimator, prometheus.NewPedanticRegistry(), log.NewNopLogger())
+
+			expr, err := promqlext.NewPromQLParser().ParseExpr(testCase.input)
+			require.NoError(t, err)
+
+			ctx := user.InjectOrgID(context.Background(), "tenant-1")
+			ctx = requestoptions.ContextWithOptions(ctx, requestoptions.Options{TotalShards: testCase.requestedShardCount})
+			timeRange := types.NewInstantQueryTimeRange(time.Now())
+			lookbackDelta := 7 * time.Minute
+			_, err = pass.Apply(ctx, expr, &planning.QueryParameters{OriginalExpression: testCase.input, TimeRange: timeRange, LookbackDelta: lookbackDelta})
+			require.NoError(t, err)
+
+			if !testCase.expectEstimate {
+				require.Zero(t, estimator.calls)
+				return
+			}
+
+			require.Equal(t, 1, estimator.calls)
+			require.Equal(t, testCase.input, estimator.lastOriginalExpression)
+			require.Equal(t, timeRange, estimator.lastTimeRange)
+			require.Equal(t, lookbackDelta, estimator.lastLookbackDelta)
+		})
+	}
+}
+
+func TestOptimizationPass_ReturnsCardinalityEstimationError(t *testing.T) {
+	estimationErr := errors.New("cache lookup failed")
+
+	testCases := map[string]struct {
+		input       string
+		expectedErr error
+	}{
+		"shardable expression returns the error": {
+			input:       `sum(foo)`,
+			expectedErr: estimationErr,
+		},
+		"unshardable expression does not look up the estimate": {
+			input:       `foo`,
+			expectedErr: nil,
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			estimator := &countingCardinalityEstimator{err: estimationErr}
+			pass := NewOptimizationPass(&mockLimits{totalShards: 4}, 1000, estimator, prometheus.NewPedanticRegistry(), log.NewNopLogger())
+
+			expr, err := promqlext.NewPromQLParser().ParseExpr(testCase.input)
+			require.NoError(t, err)
+
+			ctx := user.InjectOrgID(context.Background(), "tenant-1")
+			_, err = pass.Apply(ctx, expr, &planning.QueryParameters{OriginalExpression: testCase.input, TimeRange: types.NewInstantQueryTimeRange(time.Now())})
+			require.ErrorIs(t, err, testCase.expectedErr)
+		})
+	}
+}
+
+type countingCardinalityEstimator struct {
+	calls int
+	err   error
+
+	lastOriginalExpression string
+	lastTimeRange          types.QueryTimeRange
+	lastLookbackDelta      time.Duration
+}
+
+func (e *countingCardinalityEstimator) EstimateSeriesCount(_ context.Context, originalExpression string, _ parser.Expr, timeRange types.QueryTimeRange, lookbackDelta time.Duration) (*querymiddleware.EstimatedSeriesCount, error) {
+	e.calls++
+	e.lastOriginalExpression = originalExpression
+	e.lastTimeRange = timeRange
+	e.lastLookbackDelta = lookbackDelta
+	return nil, e.err
 }
 
 type mockLimits struct {
@@ -192,7 +337,7 @@ func (m *mockLimits) CompactorSplitAndMergeShards(userID string) int {
 func rewriteForSubquerySpinoff(ctx context.Context, expr string) (parser.Expr, error) {
 	stats := astmapper.NewSubquerySpinOffMapperStats()
 	defaultStepFunc := func(rangeMillis int64) int64 { return 1000 }
-	mapper := astmapper.NewSubquerySpinOffMapper(astmapper.NewSelectorSubquerySpinOffWrapper(), defaultStepFunc, false, log.NewNopLogger(), stats, false)
+	mapper := astmapper.NewSubquerySpinOffMapper(astmapper.NewSelectorSubquerySpinOffWrapper(), defaultStepFunc, log.NewNopLogger(), stats, false)
 	ast, err := promqlext.NewPromQLParser().ParseExpr(expr)
 	if err != nil {
 		return nil, err

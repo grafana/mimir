@@ -70,13 +70,18 @@ type BlocksStoreSet interface {
 	GetClientsFor(userID string, blocks bucketindex.Blocks, exclude map[ulid.ULID][]string) (map[BlocksStoreClient][][]ulid.ULID, error)
 }
 
+// ulidSet is a set of ULIDs.
+type ulidSet = map[ulid.ULID]struct{}
+
 // BlocksFinder is the interface used to find blocks for a given user and time range.
 type BlocksFinder interface {
 	services.Service
 
 	// GetBlocks returns known blocks for userID containing samples within the range minT
 	// and maxT (milliseconds, both included). Returned blocks are sorted by MaxTime descending.
-	GetBlocks(ctx context.Context, userID string, minT, maxT int64) (bucketindex.Blocks, *bucketindex.Metadata, error)
+	// The returned deletionMarkedBlocks are the IDs of the returned blocks that have a deletion mark, but are
+	// still returned because the mark is more recent than the ignore deletion marks delay.
+	GetBlocks(ctx context.Context, userID string, minT, maxT int64) (blocks bucketindex.Blocks, indexMeta *bucketindex.Metadata, deletionMarkedBlocks ulidSet, err error)
 }
 
 // BlocksStoreClient is the interface that should be implemented by any client used
@@ -111,6 +116,7 @@ type blocksStoreQueryableMetrics struct {
 
 	blocksFound                                       prometheus.Counter
 	blocksQueried                                     prometheus.Counter
+	blocksQueriedWithDeletionMark                     prometheus.Counter
 	blocksWithCompactorShardButIncompatibleQueryShard prometheus.Counter
 	// The total number of chunks received from store-gateways that were used to evaluate queries
 	chunksTotal prometheus.Counter
@@ -146,6 +152,10 @@ func newBlocksStoreQueryableMetrics(compartmentsCfg compartments.Config, reg pro
 		blocksQueried: promauto.With(reg).NewCounter(prometheus.CounterOpts{
 			Name: "cortex_querier_blocks_queried_total",
 			Help: "Number of blocks queried to satisfy query. Compared to blocks found, some blocks may have been filtered out thanks to query and compactor sharding.",
+		}),
+		blocksQueriedWithDeletionMark: promauto.With(reg).NewCounter(prometheus.CounterOpts{
+			Name: "cortex_querier_blocks_queried_with_deletion_mark_total",
+			Help: "Number of blocks queried to satisfy query that have a deletion mark, but are still queried because the deletion mark is more recent than the ignore deletion marks delay.",
 		}),
 		blocksWithCompactorShardButIncompatibleQueryShard: promauto.With(reg).NewCounter(prometheus.CounterOpts{
 			Name: "cortex_querier_blocks_with_compactor_shard_but_incompatible_query_shard_total",
@@ -326,16 +336,15 @@ func NewBlocksStoreQueryableFromConfig(querierCfg Config, gatewayCfg storegatewa
 		//
 		// With compartments each compartment reads a different bucket but the cache could be shared, so its
 		// keys must be scoped by a compartment-specific ID to avoid collisions and subtle bugs.
-		cacheBucketID := ""
+		cacheBucketID := compartmentsCfg.BlocksCacheBucketID(idx)
 
 		if compartmentsCfg.Enabled {
 			// Each read compartment has its own bucket and store-gateway ring within this single process.
 			// The finder's metrics are scoped by bucket, so all compartments share one "component"; the ring
 			// name/key have no such scope and are suffixed instead.
-			bucketCfg = storageCfg.Bucket.ReadCompartmentConfig(idx)
-			cacheBucketID = compartments.WithReadCompartmentSuffix("blocks", idx)
-			ringName = compartments.WithReadCompartmentSuffix(ringName, idx)
-			ringKey = compartments.WithReadCompartmentSuffix(ringKey, idx)
+			bucketCfg = storageCfg.ReadCompartmentBucketConfig(idx)
+			ringName = compartmentsCfg.ReadCompartmentName(ringName, idx)
+			ringKey = compartmentsCfg.ReadCompartmentName(ringKey, idx)
 		}
 
 		finder, err := newBlocksStoreQueryableFinder(cacheBucketID, metadataCache, bucketCfg, storageCfg, limits, logger, reg)
@@ -679,7 +688,7 @@ func (q *blocksStoreQuerier) selectSorted(ctx context.Context, sp *storage.Selec
 	}
 
 	return series.NewSeriesSetWithWarnings(
-		storage.NewMergeSeriesSet(resSeriesSets, 0, storage.ChainedSeriesMerge),
+		storage.NewMergeSeriesSet(resSeriesSets, 0, deterministicSeriesMerge),
 		resWarnings)
 }
 
@@ -730,7 +739,7 @@ func (q *blocksStoreQuerier) queryWithConsistencyCheck(
 	maxT = clampMaxTime(spanLog, maxT, now.UnixMilli(), -q.queryStoreAfter, "query store after")
 
 	// Find the list of blocks we need to query given the time range.
-	knownBlocks, indexMeta, err := finder.GetBlocks(ctx, tenantID, minT, maxT)
+	knownBlocks, indexMeta, deletionMarkedBlocks, err := finder.GetBlocks(ctx, tenantID, minT, maxT)
 	if err != nil {
 		return storeGatewayQueryStats{}, err
 	}
@@ -754,6 +763,20 @@ func (q *blocksStoreQuerier) queryWithConsistencyCheck(
 	}
 
 	q.metrics.blocksQueried.Add(float64(len(knownBlocks)))
+
+	if len(deletionMarkedBlocks) > 0 {
+		// Check if any of the blocks to be queried are marked for deletion.
+		// We can't just use len(deletionMarkedBlocks) because we may have filtered out some of the blocks above.
+		count := 0
+
+		for _, b := range knownBlocks {
+			if _, ok := deletionMarkedBlocks[b.ID]; ok {
+				count++
+			}
+		}
+
+		q.metrics.blocksQueriedWithDeletionMark.Add(float64(count))
+	}
 
 	spanLog.DebugLog("msg", "found blocks to query", "expected", knownBlocks.String())
 
@@ -855,8 +878,11 @@ func (q *blocksStoreQuerier) forEachCompartment(ctx context.Context, targets []i
 	for _, c := range targets {
 		g.Go(func() error {
 			if err := q.wrapCompartmentError(c, fn(ctx, q.compartments[c])); err != nil {
+				// A sibling can fail from this cancel, in any form, and reach the errgroup first.
+				// Only the first cancel sets the cause: the first compartment error, or the cause of a query cancel.
+				// Each failed compartment returns that cause.
 				cancel(err)
-				return err
+				return context.Cause(ctx)
 			}
 			return nil
 		})

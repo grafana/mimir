@@ -45,6 +45,7 @@ import (
 	apierror "github.com/grafana/mimir/pkg/api/error"
 	"github.com/grafana/mimir/pkg/frontend/querymiddleware/querydetails"
 	"github.com/grafana/mimir/pkg/querier/api"
+	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/util/activitytracker"
 	"github.com/grafana/mimir/pkg/util/promqlext"
 	"github.com/grafana/mimir/pkg/util/rootqueryid"
@@ -748,6 +749,56 @@ func TestHandler_Stop(t *testing.T) {
 	})
 }
 
+func TestHandler_LogsRemoteResponseStats(t *testing.T) {
+	var rootQueryID string
+	roundTripper := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		rootQueryID = rootqueryid.IDFromContext(req.Context())
+		queryStats := stats.FromContext(req.Context())
+		for _, remoteStats := range []stats.Stats{
+			{
+				RemoteResponseSeriesCount:  1,
+				RemoteResponseSamplesCount: 2,
+				RemoteResponseSeriesBytes:  3,
+				RemoteResponseSamplesBytes: 4,
+			},
+			{
+				RemoteResponseSeriesCount:  10,
+				RemoteResponseSamplesCount: 20,
+				RemoteResponseSeriesBytes:  30,
+				RemoteResponseSamplesBytes: 40,
+			},
+		} {
+			queryStats.Merge(&stats.SafeStats{Stats: remoteStats})
+		}
+		details := querydetails.QueryDetailsFromContext(req.Context())
+		details.ResponseSeriesCount = 1
+		details.ResponseSamplesCount = 5
+
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	logger := &testLogger{}
+	handler := NewHandler(HandlerConfig{QueryStatsEnabled: true}, roundTripper, logger, prometheus.NewPedanticRegistry())
+	req := httptest.NewRequest(http.MethodGet, "/prometheus/api/v1/query", nil)
+	req = req.WithContext(user.InjectOrgID(t.Context(), "test"))
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	require.Len(t, logger.logMessages, 1)
+	msg := logger.logMessages[0]
+	require.Equal(t, "query stats", msg["msg"])
+	require.NotEmpty(t, rootQueryID)
+	require.Equal(t, rootQueryID, msg["root_query_id"])
+	for field, expected := range map[string]string{
+		"remoteResponseSeriesCount":  "11",
+		"remoteResponseSamplesCount": "22",
+		"remoteResponseSeriesBytes":  "33",
+		"remoteResponseSamplesBytes": "44",
+		"response_series_count":      "1",
+		"response_samples_count":     "5",
+	} {
+		require.Equal(t, expected, fmt.Sprint(msg[field]), field)
+	}
+}
+
 func TestHandler_LogsFormattedQueryDetails(t *testing.T) {
 	t1 := time.UnixMilli(1698421429219)
 	t2 := t1.Add(time.Hour)
@@ -957,6 +1008,7 @@ func TestHandler_ActiveSeriesWriteTimeout(t *testing.T) {
 		requestDuration time.Duration
 		wantError       bool
 		wantCtxCancel   bool
+		ignoreCtxCancel bool
 	}{
 		{
 			name:            "deadline exceeded for non-streaming endpoint",
@@ -976,10 +1028,25 @@ func TestHandler_ActiveSeriesWriteTimeout(t *testing.T) {
 			wantError:       true,
 			wantCtxCancel:   true,
 		},
+		{
+			// The request ignores the context cancellation and its response is written after the deadline, so only the
+			// write deadline can make the request fail. This checks the write deadline itself, which the case above can't
+			// do, because there the handler can write its error response before the write deadline takes effect.
+			name:            "write deadline exceeded for active series endpoint when the request ignores the context cancellation",
+			path:            "/api/v1/cardinality/active_series",
+			requestDuration: 200 * time.Millisecond,
+			wantError:       true,
+			ignoreCtxCancel: true,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 
 			roundTripper := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				if tt.ignoreCtxCancel {
+					time.Sleep(tt.requestDuration)
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				}
+
 				// Simulate a request that takes longer than the server write timeout.
 				select {
 				case <-req.Context().Done():
@@ -1008,6 +1075,14 @@ func TestHandler_ActiveSeriesWriteTimeout(t *testing.T) {
 			require.NoError(t, err)
 			resp, err := http.DefaultClient.Do(req)
 			if tt.wantError {
+				if err == nil && tt.wantCtxCancel {
+					// The request context and the response write deadline expire at the same time. The handler can
+					// write its error response before the write deadline takes effect, so the client can get that
+					// response instead of a connection error.
+					defer func() { _ = resp.Body.Close() }()
+					require.Equal(t, http.StatusGatewayTimeout, resp.StatusCode)
+					return
+				}
 				require.Error(t, err)
 				return
 			}
@@ -1074,7 +1149,7 @@ func TestQueryStatsLogFieldsDocumentedInRunbook(t *testing.T) {
 	ctx = api.ContextWithReadConsistencyMaxDelay(ctx, time.Minute)
 
 	logger := &testLogger{}
-	handler := NewHandler(HandlerConfig{QueryStatsEnabled: true, MaxBodySize: 1024}, roundTripper, logger, prometheus.NewRegistry())
+	handler := NewHandler(HandlerConfig{QueryStatsEnabled: true, QueryStatsMemoryTrackingEnabled: true, MaxBodySize: 1024}, roundTripper, logger, prometheus.NewRegistry())
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/query?query=up&start=1&end=2&step=1", nil)
 	req = req.WithContext(ctx)
@@ -1133,6 +1208,7 @@ func TestHandler_QueryStatsLogFieldsPerEndpoint(t *testing.T) {
 		splitQueries, "spun_off_subqueries", "split_range_vectors", estimatedSeriesCount, encodeTimeSeconds,
 		remoteExecutionRequestCount, "samples_processed", "results_cache_hit_count", "results_cache_miss_count",
 		"results_cache_set_count", "response_series_count", "response_samples_count",
+		"remoteResponseSeriesCount", "remoteResponseSamplesCount", "remoteResponseSeriesBytes", "remoteResponseSamplesBytes",
 	}
 	allOptionalFields := slices.Concat(fetchedSeries, fetchedIndex, fetchedChunks, samplesRead, sharded, resultsCacheBytes, metricsQueryOnly)
 

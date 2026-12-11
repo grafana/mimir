@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -91,6 +90,7 @@ const (
 	reasonSampleTooOld           = "sample-too-old"
 	reasonSampleTooFarInFuture   = "sample-too-far-in-future"
 	reasonNewValueForTimestamp   = "new-value-for-timestamp"
+	reasonSameValueForTimestamp  = "same-value-for-timestamp"
 	reasonSampleTimestampTooOld  = "sample-timestamp-too-old"
 	reasonPerUserSeriesLimit     = "per_user_series_limit"
 	reasonPerMetricSeriesLimit   = "per_metric_series_limit"
@@ -201,6 +201,10 @@ type Config struct {
 
 	LabelValuesCount LabelValuesCountConfig `yaml:"label_values_count"`
 
+	LabelChurnEnabled bool `yaml:"label_churn_enabled" category:"experimental"`
+
+	LogSeriesWithFloatsAndHistograms bool `yaml:"log_series_with_floats_and_histograms" category:"experimental"`
+
 	PushGrpcMethodEnabled bool `yaml:"push_grpc_method_enabled" category:"experimental" doc:"hidden"`
 
 	// ReadCompartmentID is the read compartment this ingester serves. It selects which partition ring
@@ -244,6 +248,8 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 	f.DurationVar(&cfg.EarlyCompactionNonOwnedSeriesMaxGracePeriod, "ingester.early-compaction-non-owned-series-max-grace-period", 5*time.Minute, "Maximum time a series may remain non-owned before it is evicted, regardless of the owned-series threshold. This ensures eventual eviction even for tenants below their threshold. A value of 0 disables the maximum grace period, so eviction depends solely on the owned-series threshold.")
 	f.IntVar(&cfg.ComputeWorkers, "ingester.compute-workers", 0, "Number of worker goroutines in the ingester's shared tenant-fair compute worker pool, used to parallelize CPU-bound work (currently label-values-cardinality) fairly across tenants. 0 uses GOMAXPROCS.")
 	cfg.LabelValuesCount.RegisterFlags(f)
+	f.BoolVar(&cfg.LabelChurnEnabled, "ingester.label-churn-enabled", false, "Enable label churn detection. The ingester records the newest series reference of each tenant every minute, and returns a score for each label name that shows how many new series the new values of the label create.")
+	f.BoolVar(&cfg.LogSeriesWithFloatsAndHistograms, "ingester.log-series-with-floats-and-histograms", false, "When enabled, the ingester logs the tenant and labels of series in write requests that have both float samples and native histograms. Logs are sampled according to -ingester.error-sample-rate.")
 	f.BoolVar(&cfg.PushGrpcMethodEnabled, "ingester.push-grpc-method-enabled", true, "Enables Push gRPC method on ingester. Can be only disabled when using ingest-storage to make sure ingesters only receive data from Kafka.")
 	f.IntVar(&cfg.ReadCompartmentID, "ingester.read-compartment-id", 0, "The read compartment this ingester serves. Only used when compartments are enabled.")
 
@@ -480,26 +486,10 @@ func newIngester(cfg Config, limits *validation.Overrides, ingestersRing ring.Re
 
 // New returns an Ingester that uses Mimir block storage.
 func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, partitionRingWatcher *ring.PartitionRingWatcher, activeGroupsCleanupService *util.ActiveGroupsCleanupService, costAttributionMgr *costattribution.Manager, registerer prometheus.Registerer, logger log.Logger) (*Ingester, error) {
-	// Resolve the partition ID up front when ingest storage is enabled, so we can wrap the
-	// registerer with an ingester_partition label before any metric is registered. The wrapping
-	// itself is gated by an additional flag so the label can be rolled out and removed gradually.
-	var ingestPartitionID int32
-	if cfg.IngestStorageConfig.Enabled {
-		var err error
-		ingestPartitionID, err = ingest.IngesterPartitionID(cfg.IngesterRing.InstanceID)
-		if err != nil {
-			return nil, errors.Wrap(err, "calculating ingester partition ID")
-		}
-		if cfg.IngestStorageConfig.IngesterPartitionMetricLabelEnabled {
-			registerer = prometheus.WrapRegistererWith(prometheus.Labels{"ingester_partition": strconv.Itoa(int(ingestPartitionID))}, registerer)
-		}
-	}
-
 	i, err := newIngester(cfg, limits, ingestersRing, registerer, logger)
 	if err != nil {
 		return nil, err
 	}
-	i.ingestPartitionID = ingestPartitionID
 	i.ingestionRate = util_math.NewEWMARate(0.2, instanceIngestionRateTickInterval)
 	i.metrics = newIngesterMetrics(registerer, cfg.ActiveSeriesMetrics.Enabled, i.getInstanceLimits, i.ingestionRate, &i.inflightPushRequests, &i.inflightPushRequestsBytes)
 	i.activeGroups = activeGroupsCleanupService
@@ -594,6 +584,11 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 	if ingestCfg := cfg.IngestStorageConfig; ingestCfg.Enabled {
 		kafkaCfg := ingestCfg.KafkaConfig
 
+		i.ingestPartitionID, err = ingest.IngesterPartitionID(cfg.IngesterRing.InstanceID)
+		if err != nil {
+			return nil, errors.Wrap(err, "calculating ingester partition ID")
+		}
+
 		// We use the ingester instance ID as consumer group. This means that we have N consumer groups
 		// where N is the total number of ingesters. Each ingester is part of their own consumer group
 		// so that they all replay the owned partition with no gaps.
@@ -604,22 +599,20 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 		// Here we use it so that pushes from kafka also get a tenant assigned since the PartitionReader invokes the ingester.
 		profilingIngester := NewIngesterProfilingWrapper(i)
 
+		// The offset file is always stored in the TSDB directory alongside the ingester's data.
+		offsetFilePath := filepath.Join(cfg.BlocksStorageConfig.TSDB.Dir, "kafka-offset.json")
+
 		if cfg.Compartments.Enabled {
 			// With compartments enabled the ingester consumes its read compartment's topic from every
-			// write compartment's Kafka cluster. The per-cluster offset files live in the TSDB directory
-			// alongside the ingester's data, one per write compartment.
-			readCompartmentTopic := compartments.ReplaceReadCompartment(kafkaCfg.Topic, cfg.ReadCompartmentID)
+			// write compartment's Kafka cluster, with one offset file per write compartment.
+			readCompartmentTopic := kafkaCfg.ReadCompartmentTopic(cfg.ReadCompartmentID)
 			kafkaCfgs := ingest.WriteCompartmentConfigs(kafkaCfg, cfg.Compartments.Write.NumCompartments, readCompartmentTopic)
-			offsetFilePath := filepath.Join(cfg.BlocksStorageConfig.TSDB.Dir, "kafka-offset-wc-"+compartments.WriteCompartmentIDPlaceholder+".json")
 
-			i.ingestReader, err = ingest.NewMultiClusterPartitionReader(kafkaCfgs, ingestCfg.OrderedConsumption, i.ingestPartitionID, cfg.IngesterRing.InstanceID, offsetFilePath, profilingIngester, log.With(logger, "component", "ingest_reader"), registerer)
+			i.ingestReader, err = ingest.NewMultiClusterPartitionReader(kafkaCfgs, ingestCfg.OrderedConsumption, i.ingestPartitionID, cfg.IngesterRing.InstanceID, offsetFilePath, cfg.Compartments, profilingIngester, log.With(logger, "component", "ingest_reader"), registerer)
 			if err != nil {
 				return nil, errors.Wrap(err, "creating ingest storage reader")
 			}
 		} else {
-			// The offset file is always stored in the TSDB directory alongside the ingester's data.
-			offsetFilePath := filepath.Join(cfg.BlocksStorageConfig.TSDB.Dir, "kafka-offset.json")
-
 			i.ingestReader, err = ingest.NewSingleClusterPartitionReader(kafkaCfg, i.ingestPartitionID, cfg.IngesterRing.InstanceID, offsetFilePath, profilingIngester, log.With(logger, "component", "ingest_reader"), registerer)
 			if err != nil {
 				return nil, errors.Wrap(err, "creating ingest storage reader")
@@ -639,8 +632,8 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 		// validated by Config.Validate.
 		partitionRingName, partitionRingKey := PartitionRingName, PartitionRingKey
 		if cfg.Compartments.Enabled {
-			partitionRingName = compartments.WithReadCompartmentSuffix(PartitionRingName, cfg.ReadCompartmentID)
-			partitionRingKey = compartments.WithReadCompartmentSuffix(PartitionRingKey, cfg.ReadCompartmentID)
+			partitionRingName = cfg.Compartments.ReadCompartmentName(PartitionRingName, cfg.ReadCompartmentID)
+			partitionRingKey = cfg.Compartments.ReadCompartmentName(PartitionRingKey, cfg.ReadCompartmentID)
 		}
 
 		i.ingestPartitionLifecycler, err = ring.NewPartitionInstanceLifecycler(
@@ -693,7 +686,7 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 
 	// Init head statistics generation service if enabled
 	if cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled {
-		i.statisticsService = services.NewTimerService(cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsCollectionFrequency, nil, i.generateHeadStatisticsForAllUsers, nil)
+		i.statisticsService = services.NewBasicService(nil, i.statisticsServiceRunning, nil).WithName("ingester-statistics")
 		i.subservicesWatcher.WatchService(i.statisticsService)
 	}
 
@@ -715,21 +708,91 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 	return i, nil
 }
 
-// generateHeadStatisticsForAllUsers iterates over all user TSDBs and generates head statistics.
-func (i *Ingester) generateHeadStatisticsForAllUsers(context.Context) error {
+// statisticsServiceRunning generates head statistics for all user TSDBs every collection frequency, and for user TSDBs
+// whose head series count changed enough every change check frequency. It is the only goroutine that generates
+// statistics for a published TSDB.
+func (i *Ingester) statisticsServiceRunning(ctx context.Context) error {
+	cfg := i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning
+
+	collectionTicker := time.NewTicker(cfg.StatisticsCollectionFrequency)
+	defer collectionTicker.Stop()
+
+	var changeCheck <-chan time.Time
+	if cfg.StatisticsChangeCheckFrequency > 0 {
+		changeCheckTicker := time.NewTicker(cfg.StatisticsChangeCheckFrequency)
+		defer changeCheckTicker.Stop()
+		changeCheck = changeCheckTicker.C
+	}
+
+	for {
+		select {
+		case <-collectionTicker.C:
+			i.refreshHeadStatisticsForAllUsers(ctx, false)
+		case <-changeCheck:
+			i.refreshHeadStatisticsForAllUsers(ctx, true)
+		case <-ctx.Done():
+			return nil
+		}
+	}
+}
+
+// refreshHeadStatisticsForAllUsers generates head statistics for each user TSDB. With onlyChanged, it skips user TSDBs
+// whose head series count did not grow enough since the last generation.
+func (i *Ingester) refreshHeadStatisticsForAllUsers(ctx context.Context, onlyChanged bool) {
+	cfg := i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning
+
 	for _, userID := range i.getTSDBUsers() {
+		if ctx.Err() != nil {
+			return
+		}
+
 		userDB := i.getTSDB(userID)
 		if userDB == nil {
 			// A race with a user TSDB being removed, just skip it.
 			continue
 		}
-		err := userDB.generateHeadStatistics()
-		if err != nil {
-			level.Warn(i.logger).Log("msg", "failed to generate head statistics; previous statistics will be used for queries if have been computed since startup", "user", userID, "err", err)
+
+		if !onlyChanged {
+			i.generateHeadStatisticsForUser(userID, userDB)
 			continue
 		}
+
+		// Both counts are the head series count, which the planner factory compares with the minimum series count. The
+		// statistics can count slightly more or fewer series, because the index walk reads a head that keeps changing.
+		previousSeries := userDB.headSeriesAtLastStatsCollection
+		currentSeries := userDB.Head().NumSeries()
+		if !shouldRefreshHeadStatistics(currentSeries, previousSeries, cfg.MinSeriesPerBlockForQueryPlanning, cfg.StatisticsChangeMinSeries, cfg.StatisticsChangeRatio) {
+			continue
+		}
+		if i.generateHeadStatisticsForUser(userID, userDB) {
+			i.metrics.headStatisticsChangeRefreshes.Inc()
+			level.Debug(i.logger).Log("msg", "head series count grew, regenerated head statistics", "user", userID, "previous_series", previousSeries, "current_series", currentSeries)
+		}
 	}
-	return nil
+}
+
+// generateHeadStatisticsForUser returns whether the head statistics were generated.
+func (i *Ingester) generateHeadStatisticsForUser(userID string, userDB *userTSDB) bool {
+	if err := userDB.generateHeadStatistics(); err != nil {
+		level.Warn(i.logger).Log("msg", "failed to generate head statistics; previous statistics will be used for queries if they have been computed since startup", "user", userID, "err", err)
+		return false
+	}
+	return true
+}
+
+// shouldRefreshHeadStatistics returns whether the head series count is at least minSeriesForPlanning and grew since the
+// last statistics collection by at least minSeriesChange and by at least ratio.
+func shouldRefreshHeadStatistics(currentSeries, previousSeries, minSeriesForPlanning, minSeriesChange uint64, ratio float64) bool {
+	if currentSeries < minSeriesForPlanning || currentSeries <= previousSeries {
+		return false
+	}
+	growth := currentSeries - previousSeries
+	if growth < minSeriesChange {
+		return false
+	}
+	// If the previous count is 0, the division gives +Inf, so growth from an empty head passes the ratio if the checks
+	// above pass.
+	return float64(growth)/float64(previousSeries) >= ratio
 }
 
 func (i *Ingester) starting(ctx context.Context) (err error) {

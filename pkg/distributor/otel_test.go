@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-kit/log"
@@ -31,6 +32,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/otlptranslator"
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/stretchr/testify/assert"
@@ -734,15 +736,27 @@ func TestConvertOTelHistograms(t *testing.T) {
 	}
 }
 
+// newWarningsCapturingLogger returns a logger that stores the value of the "warnings" key of the last log line in warnings.
+func newWarningsCapturingLogger(warnings *string) log.Logger {
+	return log.LoggerFunc(func(keyvals ...any) error {
+		for i := 0; i+1 < len(keyvals); i += 2 {
+			if keyvals[i] == "warnings" {
+				*warnings = keyvals[i+1].(string)
+			}
+		}
+		return nil
+	})
+}
+
 func TestOTelDeltaIngestion(t *testing.T) {
 	ts := time.Unix(100, 0)
 
 	testCases := []struct {
-		name        string
-		allowDelta  bool
-		input       pmetric.Metrics
-		expected    mimirpb.TimeSeries
-		expectedErr string
+		name             string
+		allowDelta       bool
+		input            pmetric.Metrics
+		expected         mimirpb.TimeSeries
+		expectedWarnings []string
 	}{
 		{
 			name:       "delta counter not allowed",
@@ -760,7 +774,7 @@ func TestOTelDeltaIngestion(t *testing.T) {
 				dp.Attributes().PutStr("metric-attr", "metric value")
 				return md
 			}(),
-			expectedErr: `otlp parse error: invalid temporality and type combination for metric "test_metric"`,
+			expectedWarnings: []string{`invalid temporality and type combination for metric "test_metric"`},
 		},
 		{
 			name:       "delta counter allowed",
@@ -802,7 +816,7 @@ func TestOTelDeltaIngestion(t *testing.T) {
 				dp.Attributes().PutStr("metric-attr", "metric value")
 				return md
 			}(),
-			expectedErr: `otlp parse error: invalid temporality and type combination for metric "test_metric"`,
+			expectedWarnings: []string{`invalid temporality and type combination for metric "test_metric"`},
 		},
 		{
 			name:       "delta exponential histogram allowed",
@@ -829,7 +843,7 @@ func TestOTelDeltaIngestion(t *testing.T) {
 						Count:         &mimirpb.Histogram_CountInt{CountInt: 1},
 						Sum:           5,
 						Schema:        0,
-						ZeroThreshold: 1e-128,
+						ZeroThreshold: 0,
 						ZeroCount:     &mimirpb.Histogram_ZeroCountInt{ZeroCountInt: 0},
 						Timestamp:     ts.UnixMilli(),
 						ResetHint:     mimirpb.Histogram_GAUGE,
@@ -857,7 +871,7 @@ func TestOTelDeltaIngestion(t *testing.T) {
 				dp.Attributes().PutStr("metric-attr", "metric value")
 				return md
 			}(),
-			expectedErr: `otlp parse error: invalid temporality and type combination for metric "test_metric"`,
+			expectedWarnings: []string{`invalid temporality and type combination for metric "test_metric"`},
 		},
 		{
 			name:       "delta histogram as nhcb allowed",
@@ -906,6 +920,7 @@ func TestOTelDeltaIngestion(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			converter := newOTLPMimirConverter(otlpappender.NewCombinedAppender())
+			var warnings string
 			mimirTS, _, dropped, err := otelMetricsToSeriesAndMetadata(
 				context.Background(),
 				converter,
@@ -914,13 +929,16 @@ func TestOTelDeltaIngestion(t *testing.T) {
 					convertHistogramsToNHCB: true,
 					allowDeltaTemporality:   tc.allowDelta,
 				},
-				log.NewNopLogger(),
+				newWarningsCapturingLogger(&warnings),
 			)
-			if tc.expectedErr != "" {
-				require.EqualError(t, err, tc.expectedErr)
+			if len(tc.expectedWarnings) > 0 {
+				// Metrics with an unsupported temporality are dropped individually, with a warning rather than an error.
+				require.NoError(t, err)
 				require.Len(t, mimirTS, 0)
-				require.Equal(t, 1, dropped)
+				require.Equal(t, len(tc.expectedWarnings), dropped)
+				require.Equal(t, tc.expectedWarnings, strings.Split(warnings, "; "))
 			} else {
+				require.Empty(t, warnings)
 				require.NoError(t, err)
 				mimirTS = testutil.RemoveEmptyObjectFromSeries(mimirTS)
 				require.Len(t, mimirTS, 1)
@@ -929,6 +947,47 @@ func TestOTelDeltaIngestion(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestOTelDeltaIngestionMixedRequest checks that a delta metric is dropped on its own,
+// without rejecting the other metrics in the same request, when delta ingestion is not allowed.
+func TestOTelDeltaIngestionMixedRequest(t *testing.T) {
+	ts := time.Unix(100, 0)
+
+	md := pmetric.NewMetrics()
+	sm := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
+
+	good := sm.Metrics().AppendEmpty()
+	good.SetName("good_metric")
+	goodSum := good.SetEmptySum()
+	goodSum.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	goodSum.SetIsMonotonic(true)
+	goodDP := goodSum.DataPoints().AppendEmpty()
+	goodDP.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+	goodDP.SetDoubleValue(5)
+
+	bad := sm.Metrics().AppendEmpty()
+	bad.SetName("bad_metric")
+	badSum := bad.SetEmptySum()
+	badSum.SetAggregationTemporality(pmetric.AggregationTemporalityDelta)
+	badDP := badSum.DataPoints().AppendEmpty()
+	badDP.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+	badDP.SetDoubleValue(7)
+
+	converter := newOTLPMimirConverter(otlpappender.NewCombinedAppender())
+	var warnings string
+	mimirTS, _, dropped, err := otelMetricsToSeriesAndMetadata(
+		context.Background(),
+		converter,
+		md,
+		conversionOptions{allowDeltaTemporality: false},
+		newWarningsCapturingLogger(&warnings),
+	)
+	require.NoError(t, err)
+	require.Equal(t, 1, dropped)
+	require.Equal(t, `invalid temporality and type combination for metric "bad_metric"`, warnings)
+	require.Len(t, mimirTS, 1)
+	require.Contains(t, mimirTS[0].Labels, mimirpb.LabelAdapter{Name: "__name__", Value: "good_metric"})
 }
 
 // TestOTelCTZeroIngestion checks that when conversionOptions.enableCTZeroIngestion is true,
@@ -1765,15 +1824,15 @@ func TestHandlerOTLPPush(t *testing.T) {
 			series:     sampleSeries,
 			metadata:   sampleMetadata,
 			verifyFunc: func(*testing.T, context.Context, *Request, testCase) error {
-				return newActiveSeriesLimitedError(10, 3, 100, http.StatusTooManyRequests, 5)
+				return newActiveSeriesLimitedError(10, 3, http.StatusTooManyRequests, 5)
 			},
 			responseCode:          http.StatusOK,
 			responseContentType:   pbContentType,
-			responseContentLength: 321,
+			responseContentLength: 309,
 			expectedRetryHeader:   false,
 			expectedPartialSuccess: &colmetricpb.ExportMetricsPartialSuccess{
 				RejectedDataPoints: 5,
-				ErrorMessage:       newActiveSeriesLimitedError(10, 3, 100, http.StatusTooManyRequests, 5).Error(),
+				ErrorMessage:       newActiveSeriesLimitedError(10, 3, http.StatusTooManyRequests, 5).Error(),
 			},
 		},
 		{
@@ -1782,13 +1841,13 @@ func TestHandlerOTLPPush(t *testing.T) {
 			series:     sampleSeries,
 			metadata:   sampleMetadata,
 			verifyFunc: func(*testing.T, context.Context, *Request, testCase) error {
-				return newActiveSeriesLimitedError(10, 10, 100, http.StatusTooManyRequests, 15)
+				return newActiveSeriesLimitedError(10, 10, http.StatusTooManyRequests, 15)
 			},
 			responseCode:          http.StatusTooManyRequests,
 			responseContentType:   pbContentType,
-			responseContentLength: 319,
-			errMessage:            newActiveSeriesLimitedError(10, 10, 100, http.StatusTooManyRequests, 15).Error(),
-			expectedLogs:          []string{`level=warn user=test msg="detected an error while ingesting OTLP metrics request (the request may have been partially ingested)" httpCode=429 err="` + newActiveSeriesLimitedError(10, 10, 100, http.StatusTooManyRequests, 15).Error() + `" insight=true`},
+			responseContentLength: 307,
+			errMessage:            newActiveSeriesLimitedError(10, 10, http.StatusTooManyRequests, 15).Error(),
+			expectedLogs:          []string{`level=warn user=test msg="detected an error while ingesting OTLP metrics request (the request may have been partially ingested)" httpCode=429 err="` + newActiveSeriesLimitedError(10, 10, http.StatusTooManyRequests, 15).Error() + `" insight=true`},
 			expectedRetryHeader:   true,
 		},
 		{
@@ -1855,17 +1914,17 @@ func TestHandlerOTLPPush(t *testing.T) {
 				limitsCfg.PastGracePeriod = model.Duration(time.Hour)
 				distributors, _, _, _ := prepare(t, prepConfig{numDistributors: 1, limits: &limitsCfg})
 				stubNext := func(context.Context, *Request) error {
-					return newActiveSeriesLimitedError(10, 3, 100, http.StatusTooManyRequests, 5)
+					return newActiveSeriesLimitedError(10, 3, http.StatusTooManyRequests, 5)
 				}
 				return distributors[0].prePushValidationMiddleware(stubNext)(ctx, pushReq)
 			},
 			responseCode:          http.StatusOK,
 			responseContentType:   pbContentType,
-			responseContentLength: 321,
+			responseContentLength: 309,
 			expectedRetryHeader:   false,
 			expectedPartialSuccess: &colmetricpb.ExportMetricsPartialSuccess{
 				RejectedDataPoints: 6, // 5 from active-series + 1 from validation
-				ErrorMessage:       newActiveSeriesLimitedError(10, 3, 100, http.StatusTooManyRequests, 5).Error(),
+				ErrorMessage:       newActiveSeriesLimitedError(10, 3, http.StatusTooManyRequests, 5).Error(),
 			},
 		},
 	}
@@ -2692,19 +2751,19 @@ func TestHandler_toOtlpGRPCHTTPStatus(t *testing.T) {
 			expectedSoft:       true,
 		},
 		"an activeSeriesLimitedError with all series rejected gets translated into gRPC codes.ResourceExhausted and HTTP 429 statuses": {
-			err:                newActiveSeriesLimitedError(10, 10, 100, http.StatusTooManyRequests, 15),
+			err:                newActiveSeriesLimitedError(10, 10, http.StatusTooManyRequests, 15),
 			expectedHTTPStatus: http.StatusTooManyRequests,
 			expectedGRPCStatus: codes.ResourceExhausted,
 			expectedSoft:       false,
 		},
 		"an activeSeriesLimitedError with overridden 400 gets translated into gRPC codes.ResourceExhausted and HTTP 400 statuses": {
-			err:                newActiveSeriesLimitedError(100, 100, 50, http.StatusBadRequest, 0),
+			err:                newActiveSeriesLimitedError(100, 100, http.StatusBadRequest, 0),
 			expectedHTTPStatus: http.StatusBadRequest,
 			expectedGRPCStatus: codes.ResourceExhausted,
 			expectedSoft:       false,
 		},
 		"an activeSeriesLimitedError with some series rejected gets translated into soft": {
-			err:                newActiveSeriesLimitedError(10, 3, 100, http.StatusTooManyRequests, 5),
+			err:                newActiveSeriesLimitedError(10, 3, http.StatusTooManyRequests, 5),
 			expectedHTTPStatus: http.StatusTooManyRequests,
 			expectedGRPCStatus: codes.ResourceExhausted,
 			expectedSoft:       true,
@@ -2930,6 +2989,37 @@ func TestTruncatedErrorMessage(t *testing.T) {
 	}
 }
 
+func TestTimeseriesToOTLPRequest_DoesNotModifyHistograms(t *testing.T) {
+	series := []prompb.TimeSeries{{
+		Labels: []prompb.Label{{Name: model.MetricNameLabel, Value: "latency"}},
+		Histograms: []prompb.Histogram{prompb.FromIntHistogram(1000, &histogram.Histogram{
+			Schema:          0,
+			Count:           5,
+			Sum:             10,
+			PositiveSpans:   []histogram.Span{{Offset: 3, Length: 1}, {Offset: 2, Length: 1}},
+			PositiveBuckets: []int64{2, 1},
+			NegativeSpans:   []histogram.Span{{Offset: -2, Length: 1}},
+			NegativeBuckets: []int64{2},
+		})},
+	}}
+	original := series[0].Histograms[0]
+	original.PositiveSpans = slices.Clone(original.PositiveSpans)
+	original.NegativeSpans = slices.Clone(original.NegativeSpans)
+
+	first := TimeseriesToOTLPRequest(series, nil)
+	require.Equal(t, original, series[0].Histograms[0], "converting must not modify the input")
+	retry := TimeseriesToOTLPRequest(series, nil)
+
+	for _, req := range []pmetricotlp.ExportRequest{first, retry} {
+		dp := req.Metrics().ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).ExponentialHistogram().DataPoints().At(0)
+		// OTLP bucket i covers Prometheus bucket i+1 at the same scale.
+		require.Equal(t, int32(2), dp.Positive().Offset())
+		require.Equal(t, []uint64{2, 0, 0, 3}, dp.Positive().BucketCounts().AsRaw())
+		require.Equal(t, int32(-3), dp.Negative().Offset())
+		require.Equal(t, []uint64{2}, dp.Negative().BucketCounts().AsRaw())
+	}
+}
+
 func BenchmarkOTLPMimirConverterErr(b *testing.B) {
 	var errs error
 	for i := 0; i < 10000; i++ {
@@ -2941,4 +3031,31 @@ func BenchmarkOTLPMimirConverterErr(b *testing.B) {
 	for b.Loop() {
 		_ = c.Err()
 	}
+}
+
+func TestOTLPHandler_JSONZstdDoesNotLeakGoroutines(t *testing.T) {
+	// The request is larger than the limit, so decoding stops before the end of the zstd stream.
+	// The decoder owns background goroutines that are only released by closing it.
+	body := append([]byte(`{"resourceMetrics":[],"padding":"`), bytes.Repeat([]byte("a"), 8<<20)...)
+	body = append(body, `"}`...)
+	req := createOTLPRequest(t, body, "zstd", "application/json")
+
+	pushFunc := func(_ context.Context, pushReq *Request) error {
+		// The request is parsed lazily, when the write request is first read.
+		_, err := pushReq.WriteRequest()
+		pushReq.CleanUp()
+		return err
+	}
+	handler := OTLPHandler(
+		1024, nil, nil, false, validation.MockDefaultOverrides(), nil, nil,
+		RetryConfig{}, nil, pushFunc, nil, nil, log.NewNopLogger(),
+	)
+
+	// synctest.Test fails if any goroutine started in the bubble is still blocked when the function returns,
+	// which is the case for a zstd decoder that was not closed.
+	synctest.Test(t, func(t *testing.T) {
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+		require.Equal(t, http.StatusRequestEntityTooLarge, resp.Code)
+	})
 }

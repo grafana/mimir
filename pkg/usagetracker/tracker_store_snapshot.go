@@ -13,19 +13,35 @@ import (
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/tenant"
 	"github.com/prometheus/prometheus/tsdb/encoding"
+	"github.com/prometheus/prometheus/util/zeropool"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/grafana/mimir/pkg/usagetracker/clock"
+	"github.com/grafana/mimir/pkg/usagetracker/hll"
 	"github.com/grafana/mimir/pkg/usagetracker/tenantshard"
 )
 
 const (
-	// snapshotEncodingVersion is the snapshot format: [version][num shards][shard][time][tenants...].
-	// The count is a uvarint because it can be up to 256, which doesn't fit in a single byte (unlike
-	// the shard index, which is in [0, 256)).
+	// snapshotEncodingVersionV1 is the original per-shard snapshot format:
+	// [version][shard][time][tenants...]. It doesn't record how many shards the tenant was
+	// split into, so a V1 snapshot can only have been written with legacySnapshotNumShards
+	// shards: that was the only count that existed while V1 was the format being published.
+	// It is no longer written, but it is still loaded, because snapshots already in storage use it.
+	snapshotEncodingVersionV1 = 1
+
+	// snapshotEncodingVersionV2 adds the total shard count right after the version byte:
+	// [version][num shards][shard][time][tenants...]. The count is a uvarint because it can be
+	// up to 256, which doesn't fit in a single byte (unlike the shard index, which is in [0, 256)).
 	// Recording it lets a load detect a snapshot written with a different shard count and re-shard
 	// its series, instead of mis-routing them: series are placed by hash % count.
-	snapshotEncodingVersion = 2
+	snapshotEncodingVersionV2 = 2
+
+	// snapshotEncodingVersion is the format that snapshots are written in.
+	snapshotEncodingVersion = snapshotEncodingVersionV2
+
+	// legacySnapshotNumShards is the shard count that a V1 snapshot implies. It's a property of the
+	// V1 format, so it must not follow changes to tenantshard.DefaultNumShards.
+	legacySnapshotNumShards = 16
 
 	// snapshotSeriesSize is the encoded size of one series: its 8-byte ref and its 1-byte timestamp.
 	snapshotSeriesSize = 8 + 1
@@ -135,16 +151,22 @@ func (t *trackerStore) loadSnapshot(data []byte, now time.Time) error {
 	if err := snapshot.Err(); err != nil {
 		return fmt.Errorf("invalid snapshot format, expected version: %w", err)
 	}
-	if version != snapshotEncodingVersion {
+	var snapshotNumShards uint64
+	switch version {
+	case snapshotEncodingVersionV1:
+		// V1 doesn't record the count, and it was only ever written with the legacy one.
+		snapshotNumShards = legacySnapshotNumShards
+	case snapshotEncodingVersionV2:
+		snapshotNumShards = snapshot.Uvarint64()
+		if err := snapshot.Err(); err != nil {
+			return fmt.Errorf("invalid snapshot format, shard count expected: %w", err)
+		}
+		// Re-sharding relies on both counts being powers of 2, which the configuration enforces.
+		if snapshotNumShards > tenantshard.MaxNumShards || !isPowerOfTwo(int(snapshotNumShards)) {
+			return fmt.Errorf("invalid snapshot format, shard count %d is not a power of 2 between 1 and %d", snapshotNumShards, tenantshard.MaxNumShards)
+		}
+	default:
 		return fmt.Errorf("unexpected snapshot version %d", version)
-	}
-	snapshotNumShards := snapshot.Uvarint64()
-	if err := snapshot.Err(); err != nil {
-		return fmt.Errorf("invalid snapshot format, shard count expected: %w", err)
-	}
-	// Re-sharding relies on both counts being powers of 2, which the configuration enforces.
-	if snapshotNumShards > tenantshard.MaxNumShards || !isPowerOfTwo(int(snapshotNumShards)) {
-		return fmt.Errorf("invalid snapshot format, shard count %d is not a power of 2 between 1 and %d", snapshotNumShards, tenantshard.MaxNumShards)
 	}
 
 	shard := snapshot.Byte()
@@ -185,6 +207,11 @@ func (t *trackerStore) loadSnapshot(data []byte, now time.Time) error {
 	firstShard := uint64(shard) & shardMask
 	passes := max(1, uint64(t.numShards)/snapshotNumShards)
 
+	// The refs of a large tenant are the biggest temporary allocation of a load, so the buffer is
+	// reused across the tenants of this snapshot and across snapshot loads.
+	refs := refTimestampPool.Get()
+	defer func() { refTimestampPool.Put(refs) }()
+
 	for i := 0; i < int(tenantsLen); i++ {
 		// We don't check for userID string length here, because we don't require it to be non-empty when we track series.
 		tenantID := snapshot.UvarintStr()
@@ -197,7 +224,10 @@ func (t *trackerStore) loadSnapshot(data []byte, now time.Time) error {
 			return fmt.Errorf("failed to read series len: %w", err)
 		}
 
-		refs := make([]refTimestamp, 0, seriesLen)
+		if cap(refs) < seriesLen {
+			refs = make([]refTimestamp, 0, seriesLen)
+		}
+		refs = refs[:0]
 		for i := 0; i < seriesLen; i++ {
 			s := snapshot.Be64()
 			if err := snapshot.Err(); err != nil {
@@ -234,6 +264,8 @@ type refTimestamp struct {
 	Timestamp clock.Minutes
 }
 
+var refTimestampPool zeropool.Pool[[]refTimestamp]
+
 // loadSnapshotSeries loads the refs that belong to shard, the ones with ref&shardMask == shard,
 // into that shard of tenant. capacity is how many of the refs are expected to belong to it.
 // An empty shard is filled with Load(), which doesn't check for duplicates, in one lock hold.
@@ -269,4 +301,117 @@ func loadSnapshotSeries(tenant *trackedTenant, shard uint8, refs []refTimestamp,
 		}
 		m.Unlock()
 	}
+}
+
+// receivedSeriesSnapshotVersion is the format of the received series in snapshots:
+// [version][precision][salt fingerprint][tenants...], and for each tenant [tenant ID][sketches...], with each sketch
+// as [unix minute][2^precision registers].
+const receivedSeriesSnapshotVersion = 1
+
+// snapshotReceivedSeries encodes the HLL-timelines of all tenants. It returns nil when the estimation is disabled.
+func (t *trackerStore) snapshotReceivedSeries(now time.Time) []byte {
+	if t.receivedSeries == nil {
+		return nil
+	}
+
+	t.mtx.RLock()
+	clonedTenants := maps.Clone(t.tenants)
+	t.mtx.RUnlock()
+
+	minute := unixMinute(now)
+	snapshot := encoding.Encbuf{}
+	snapshot.PutByte(receivedSeriesSnapshotVersion)
+	snapshot.PutByte(t.receivedSeries.precision)
+	snapshot.PutBE32(t.receivedSeries.saltFingerprint())
+	// The counts are only known at the end: leave room for them, like snapshot() does.
+	tenantsAt := len(snapshot.B)
+	snapshot.B = append(snapshot.B, make([]byte, binary.MaxVarintLen64)...)
+	tenants := 0
+	for tenantID, tenant := range clonedTenants {
+		timeline := tenant.receivedSeries.Load()
+		if timeline == nil {
+			continue
+		}
+		tenantAt := len(snapshot.B)
+		snapshot.PutUvarintStr(tenantID)
+		sketchesAt := len(snapshot.B)
+		snapshot.B = append(snapshot.B, make([]byte, binary.MaxVarintLen64)...)
+		sketches := 0
+		for sketchMinute, s := range timeline.Sketches(minute) {
+			snapshot.PutUvarint64(uint64(sketchMinute))
+			snapshot.B = append(snapshot.B, s...)
+			sketches++
+		}
+		if sketches == 0 {
+			snapshot.B = snapshot.B[:tenantAt]
+			continue
+		}
+		putPaddedUvarint(snapshot.B[sketchesAt:sketchesAt+binary.MaxVarintLen64], uint64(sketches))
+		tenants++
+	}
+	putPaddedUvarint(snapshot.B[tenantsAt:tenantsAt+binary.MaxVarintLen64], uint64(tenants))
+	return snapshot.Get()
+}
+
+// loadReceivedSeriesSnapshot merges the HLL-timelines encoded by snapshotReceivedSeries into the timelines of the
+// tenants. It skips the tenants that don't exist: creating them would only create tenants with no series, which the
+// next cleanup removes. It skips the whole snapshot if it was written with another precision or salt.
+func (t *trackerStore) loadReceivedSeriesSnapshot(data []byte, now time.Time) error {
+	if t.receivedSeries == nil || len(data) == 0 {
+		return nil
+	}
+
+	snapshot := encoding.Decbuf{B: data}
+	version := snapshot.Byte()
+	precision := snapshot.Byte()
+	fingerprint := snapshot.Be32()
+	tenants := snapshot.Uvarint64()
+	if err := snapshot.Err(); err != nil {
+		return fmt.Errorf("invalid received series snapshot header: %w", err)
+	}
+	if version != receivedSeriesSnapshotVersion {
+		return fmt.Errorf("unexpected received series snapshot version %d", version)
+	}
+	if precision != t.receivedSeries.precision || fingerprint != t.receivedSeries.saltFingerprint() {
+		level.Warn(t.logger).Log("msg", "skipping received series snapshot written with another HLL precision or hash salt", "snapshot_precision", precision, "configured_precision", t.receivedSeries.precision, "same_salt", fingerprint == t.receivedSeries.saltFingerprint())
+		return nil
+	}
+
+	minute := unixMinute(now)
+	sketchSize := 1 << precision
+	for i := uint64(0); i < tenants; i++ {
+		tenantID := snapshot.UvarintStr()
+		sketches := snapshot.Uvarint64()
+		if err := snapshot.Err(); err != nil {
+			return fmt.Errorf("invalid received series snapshot, tenant %d: %w", i, err)
+		}
+
+		t.mtx.RLock()
+		tenant := t.tenants[tenantID]
+		t.mtx.RUnlock()
+		var timeline *hll.Timeline
+		if tenant != nil {
+			timeline = tenant.receivedSeries.Load()
+		}
+
+		for j := uint64(0); j < sketches; j++ {
+			sketchMinute := int64(snapshot.Uvarint64())
+			if err := snapshot.Err(); err != nil {
+				return fmt.Errorf("invalid received series snapshot, tenant %d, sketch %d: %w", i, j, err)
+			}
+			if snapshot.Len() < sketchSize {
+				return fmt.Errorf("invalid received series snapshot, tenant %d, sketch %d: %d bytes left, expected %d", i, j, snapshot.Len(), sketchSize)
+			}
+			sketch := hll.Sketch(snapshot.Get()[:sketchSize])
+			snapshot.Skip(sketchSize)
+			if timeline == nil {
+				continue
+			}
+			if !sketch.Valid() {
+				return fmt.Errorf("invalid received series snapshot, tenant %d, sketch %d: register out of range", i, j)
+			}
+			timeline.Merge(sketchMinute, minute, sketch)
+		}
+	}
+	return nil
 }

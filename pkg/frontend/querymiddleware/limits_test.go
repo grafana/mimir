@@ -40,6 +40,7 @@ import (
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/streamingpromql"
 	"github.com/grafana/mimir/pkg/streamingpromql/compat"
+	"github.com/grafana/mimir/pkg/streamingpromql/optimize/plan/remoteexec"
 	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/chunkinfologger"
@@ -742,6 +743,10 @@ func (m multiTenantMockLimits) ResultsCacheTTLForLabelsQuery(userID string) time
 	return m.byTenant[userID].resultsCacheTTLForLabelsQuery
 }
 
+func (m multiTenantMockLimits) MetadataDefaultTimeRange(userID string) time.Duration {
+	return m.byTenant[userID].metadataDefaultTimeRange
+}
+
 func (m multiTenantMockLimits) ResultsCacheTTLForErrors(userID string) time.Duration {
 	return m.byTenant[userID].resultsCacheTTLForErrors
 }
@@ -823,6 +828,7 @@ type mockLimits struct {
 	resultsCacheOutOfOrderWindowTTL       time.Duration
 	resultsCacheTTLForCardinalityQuery    time.Duration
 	resultsCacheTTLForLabelsQuery         time.Duration
+	metadataDefaultTimeRange              time.Duration
 	resultsCacheTTLForErrors              time.Duration
 	resultsCacheForUnalignedQueryEnabled  bool
 	enabledPromQLExperimentalFunctions    []string
@@ -922,6 +928,10 @@ func (m mockLimits) LimitedQueries(userID string) []validation.LimitedQuery {
 
 func (m mockLimits) ResultsCacheTTLForLabelsQuery(string) time.Duration {
 	return m.resultsCacheTTLForLabelsQuery
+}
+
+func (m mockLimits) MetadataDefaultTimeRange(string) time.Duration {
+	return m.metadataDefaultTimeRange
 }
 
 func (m mockLimits) ResultsCacheForUnalignedQueryEnabled(string) bool {
@@ -1176,6 +1186,38 @@ func TestLimitedRoundTripper_OriginalRequestContextCancellation(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestLimitedRoundTripper_ProtobufRequestWithQueryCost(t *testing.T) {
+	downstream := RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		panic("not reachable roundtripper")
+	})
+	reqCtx := user.InjectOrgID(context.Background(), "foo")
+	codec := newTestCodecWithFormat("protobuf")
+
+	r, err := codec.EncodeMetricsQueryRequest(reqCtx, &PrometheusRangeQueryRequest{
+		path:          "/api/v1/query_range",
+		start:         time.Now().Add(time.Hour).Unix(),
+		end:           util.TimeToMillis(time.Now()),
+		step:          int64(1 * time.Second * time.Millisecond),
+		queryExpr:     parseQuery(t, `foo`),
+		lookbackDelta: streamingpromql.DefaultLookbackDelta,
+		explain:       []string{"cost"},
+	})
+	require.Nil(t, err)
+
+	handler := NewHTTPQueryRequestRoundTripperHandler(downstream, codec, log.NewNopLogger())
+	_, err = NewLimitedParallelismRoundTripper(handler, codec, mockLimits{maxQueryParallelism: 1}, false,
+		MetricsQueryMiddlewareFunc(func(next MetricsQueryHandler) MetricsQueryHandler {
+			return HandlerFunc(func(c context.Context, _ MetricsQueryRequest) (Response, error) {
+				panic("not reachable handler")
+			})
+		}),
+	).RoundTrip(r)
+
+	var apiErr *apierror.APIError
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, apierror.TypeBadData, apiErr.Type)
+}
+
 func BenchmarkLimitedParallelismRoundTripper(b *testing.B) {
 	maxParallelism := 10
 	workDuration := 20 * time.Millisecond
@@ -1281,7 +1323,7 @@ func TestEngineQueryRequestRoundTripperHandler(t *testing.T) {
 	engine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(nil), planner)
 	require.NoError(t, err)
 	codec := newTestCodec()
-	handler := NewEngineQueryRequestRoundTripperHandler(engine, codec, logger)
+	handler := NewEngineQueryRequestRoundTripperHandler(engine, codec, false, logger)
 
 	storage := promqltest.LoadedStorage(t, `
 		load 1s
@@ -1366,6 +1408,40 @@ func TestEngineQueryRequestRoundTripperHandler(t *testing.T) {
 			},
 		},
 
+		"range query with cost details": {
+			req:                           NewPrometheusRangeQueryRequest("/", requestHeaders, 1000, 7000, 2000, lookbackDelta, mustParseExpr(`5*some_metric`), requestOptions, requestHints, "", []string{"cost"}),
+			expectedSamplesProcessed:      4,
+			expectedPhysicalSamplesRead:   4,
+			expectedEquivalentSamplesRead: 4,
+			expectedResponse: &PrometheusResponse{
+				Status: statusSuccess,
+				Data: &PrometheusData{
+					ResultType: model.ValMatrix.String(),
+					Result: []SampleStream{
+						{
+							Labels: []mimirpb.LabelAdapter{
+								{Name: "foo", Value: "bar"},
+							},
+							Samples: []mimirpb.FloatSample{
+								{TimestampMs: 1000, Value: 5},
+								{TimestampMs: 3000, Value: 15},
+								{TimestampMs: 5000, Value: 25},
+								{TimestampMs: 7000, Value: 35},
+							},
+						},
+					},
+				},
+				Warnings: []string{},
+				Infos:    []string{},
+				NodeCost: []NodeQueryCost{
+					{
+						NodeId:      4,
+						SamplesRead: 4,
+					},
+				},
+			},
+		},
+
 		"instant query": {
 			req:                           NewPrometheusInstantQueryRequest("/", requestHeaders, 3000, lookbackDelta, mustParseExpr(`5*some_metric`), requestOptions, requestHints, "", nil),
 			expectedSamplesProcessed:      1,
@@ -1388,6 +1464,37 @@ func TestEngineQueryRequestRoundTripperHandler(t *testing.T) {
 				},
 				Warnings: []string{},
 				Infos:    []string{},
+			},
+		},
+
+		"instant query with cost details": {
+			req:                           NewPrometheusInstantQueryRequest("/", requestHeaders, 3000, lookbackDelta, mustParseExpr(`5*some_metric`), requestOptions, requestHints, "", []string{"cost"}),
+			expectedSamplesProcessed:      1,
+			expectedPhysicalSamplesRead:   1,
+			expectedEquivalentSamplesRead: 1,
+			expectedResponse: &PrometheusResponse{
+				Status: statusSuccess,
+				Data: &PrometheusData{
+					ResultType: model.ValVector.String(),
+					Result: []SampleStream{
+						{
+							Labels: []mimirpb.LabelAdapter{
+								{Name: "foo", Value: "bar"},
+							},
+							Samples: []mimirpb.FloatSample{
+								{TimestampMs: 3000, Value: 15},
+							},
+						},
+					},
+				},
+				Warnings: []string{},
+				Infos:    []string{},
+				NodeCost: []NodeQueryCost{
+					{
+						NodeId:      4,
+						SamplesRead: 1,
+					},
+				},
 			},
 		},
 
@@ -1558,7 +1665,7 @@ func TestEngineQueryRequestRoundTripperHandler_ClosesQueryOnError(t *testing.T) 
 			engine, err := streamingpromql.NewEngine(opts, queryMetrics, planner)
 			require.NoError(t, err)
 
-			handler := NewEngineQueryRequestRoundTripperHandler(engine, newTestCodec(), log.NewNopLogger())
+			handler := NewEngineQueryRequestRoundTripperHandler(engine, newTestCodec(), false, log.NewNopLogger())
 			handler.(*engineQueryRequestRoundTripperHandler).storage = tc.queryable
 
 			resp, err := handler.Do(context.Background(), req)
@@ -1576,6 +1683,75 @@ func TestEngineQueryRequestRoundTripperHandler_ClosesQueryOnError(t *testing.T) 
 			}
 
 			require.NoError(t, promtest.CollectAndCompare(inflightTracker, strings.NewReader(sampledHelp+sampledMetric+" 0\n"), sampledMetric))
+		})
+	}
+}
+
+// TestEngineQueryRequestRoundTripperHandler_SelectorFreeInfoQuery verifies that info() queries
+// whose first argument has no metric selectors after optimization and produces no job/instance
+// labels succeed when evaluated locally on the query-frontend with eager selector loading enabled.
+func TestEngineQueryRequestRoundTripperHandler_SelectorFreeInfoQuery(t *testing.T) {
+	opts := streamingpromql.NewTestEngineOpts()
+	// Mirror the production query-frontend engine: selectors are eagerly loaded and statically
+	// empty expressions are removed before remote execution planning runs.
+	opts.EagerLoadSelectors = true
+	opts.EnableRemoveStaticallyEmptyExpressions = true
+
+	planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+	require.NoError(t, err)
+	planner.RegisterQueryPlanOptimizationPass(remoteexec.NewOptimizationPass())
+
+	// Intentionally omit RegisterRemoteExecutionMaterializers: if remoteexec wrapped a case in a
+	// RemoteExecutionGroup instead of leaving it to evaluate locally, execution would fail here
+	// instead of silently bypassing the local path under test.
+	engine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(nil), planner)
+	require.NoError(t, err)
+
+	// Keep the handler's default unqueryableQueryable so any attempt by DataLabelSelector.Prepare()
+	// to query storage eagerly fails with errShouldNeverBeQueried.
+	handler := NewEngineQueryRequestRoundTripperHandler(engine, newTestCodec(), false, log.NewNopLogger())
+
+	queryTimeMs := util.TimeToMillis(end)
+	expectedResp := &PrometheusResponse{
+		Status: statusSuccess,
+		Data: &PrometheusData{
+			ResultType: model.ValVector.String(),
+			Result: []SampleStream{
+				{
+					Labels: []mimirpb.LabelAdapter{},
+					Samples: []mimirpb.FloatSample{
+						{TimestampMs: queryTimeMs, Value: 1},
+					},
+				},
+			},
+		},
+		Warnings: []string{},
+		Infos:    []string{},
+	}
+
+	testCases := map[string]struct {
+		expr string
+	}{
+		"selector-free first argument": {
+			expr: `info(vector(1))`,
+		},
+		"first argument simplified to selector-free by optimization": {
+			expr: `info(metric{a="1", a="2"} or vector(1))`,
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			t.Logf("query: %s", tc.expr)
+			req := NewPrometheusInstantQueryRequest("/", nil, queryTimeMs, lookbackDelta, parseQuery(t, tc.expr), requestoptions.Options{}, nil, "", nil)
+
+			resp, err := handler.Do(t.Context(), req)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			defer resp.Close()
+
+			promResp, ok := resp.GetPrometheusResponse()
+			require.True(t, ok)
+			require.Equal(t, expectedResp, promResp)
 		})
 	}
 }
