@@ -47,7 +47,8 @@ func (s *Sort) SeriesMetadata(ctx context.Context, matchers types.Matchers) ([]t
 		return nil, err
 	}
 
-	s.allData = make([]types.InstantVectorSeriesData, len(allSeries))
+	s.allData = make([]types.InstantVectorSeriesData, 0, len(allSeries))
+	nextOutputSeriesIndex := 0
 
 	for idx := range allSeries {
 		d, err := s.inner.NextSeries(ctx)
@@ -63,8 +64,22 @@ func (s *Sort) SeriesMetadata(ctx context.Context, matchers types.Matchers) ([]t
 			return nil, fmt.Errorf("expected series %v to have at most one point, but it had %v", allSeries[idx], pointCount)
 		}
 
-		s.allData[idx] = d
+		if pointCount == 0 {
+			// A series with no points isn't in the result, but it can still change the order of the result: with delayed
+			// name removal, it can have the same labels as another series once the name is dropped, and then
+			// DeduplicateAndMerge can move the merged series to the position of this series.
+			types.PutInstantVectorSeriesData(d, s.memoryConsumptionTracker)
+			s.memoryConsumptionTracker.DecreaseMemoryConsumptionForLabels(allSeries[idx].Labels)
+			continue
+		}
+
+		allSeries[nextOutputSeriesIndex] = allSeries[idx]
+		s.allData = append(s.allData, d)
+		nextOutputSeriesIndex++
 	}
+
+	clear(allSeries[nextOutputSeriesIndex:])
+	allSeries = allSeries[:nextOutputSeriesIndex]
 
 	var lessFn lessFunc
 	if s.descending {
@@ -134,13 +149,8 @@ func sortLessDescending(_ []types.SeriesMetadata, data []types.InstantVectorSeri
 }
 
 func getValueForSorting(allData []types.InstantVectorSeriesData, seriesIdx int) float64 {
-	series := allData[seriesIdx]
-
-	if len(series.Floats) == 1 {
-		return series.Floats[0].F
-	}
-
-	return 0 // The value we use for empty series doesn't matter, as long as we're consistent: we'll still return an empty set of data in NextSeries().
+	// SeriesMetadata removes series with no points, so every series has exactly one point.
+	return allData[seriesIdx].Floats[0].F
 }
 
 func (s *Sort) NextSeries(_ context.Context) (types.InstantVectorSeriesData, error) {
