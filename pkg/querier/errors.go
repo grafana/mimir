@@ -25,6 +25,12 @@ func NewMaxQueryLengthError(actualQueryLen, maxQueryLength time.Duration) valida
 		validation.MaxPartialQueryLengthFlag))
 }
 
+func NewMaxSearchLimitError(limit, maxLimit int) validation.LimitError {
+	return validation.NewLimitError(globalerror.MaxSearchLimit.MessageWithPerTenantLimitConfig(
+		fmt.Sprintf("limit %d exceeds the configured maximum of %d", limit, maxLimit),
+		validation.MaxSearchLimitFlag))
+}
+
 // MaxLimitError is the typed clamp warning surfaced when a request limit
 // is reduced by a per-tenant ceiling. A caller can use errors.As to read
 // Flag, Limit and Enforced without parsing the message. The embedded

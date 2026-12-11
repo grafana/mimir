@@ -1926,7 +1926,7 @@ func TestMergeQueryable_SearchHandlers_SmallestMaxSearchLimit(t *testing.T) {
 	t.Run("limit above the smallest maximum fails", func(t *testing.T) {
 		w := search(t, "&limit=3")
 		require.Equal(t, http.StatusBadRequest, w.Code)
-		assert.Contains(t, w.Body.String(), "limit 3 exceeds the configured maximum (2, see -querier.max-search-limit)")
+		assert.Contains(t, w.Body.String(), "limit 3 exceeds the configured maximum of 2 (err-mimir-max-search-limit). To adjust the related per-tenant limit, configure -querier.max-search-limit, or contact your service administrator.")
 		upstream.mu.Lock()
 		defer upstream.mu.Unlock()
 		assert.Empty(t, upstream.hintsLimits, "a request above the maximum must not search")

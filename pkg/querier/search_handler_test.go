@@ -2431,7 +2431,7 @@ func TestCheckSearchLimit(t *testing.T) {
 		}
 	})
 	tooLarge := func(limit, maxLimit int) string {
-		return fmt.Sprintf("limit %d exceeds the configured maximum (%d, see -querier.max-search-limit)", limit, maxLimit)
+		return fmt.Sprintf("limit %d exceeds the configured maximum of %d (err-mimir-max-search-limit). To adjust the related per-tenant limit, configure -querier.max-search-limit, or contact your service administrator.", limit, maxLimit)
 	}
 	tests := map[string]struct {
 		orgID     string
@@ -2529,7 +2529,7 @@ func TestSearchHandlers_MaxSearchLimit(t *testing.T) {
 				require.Equal(t, http.StatusBadRequest, w.Code)
 				var env searchErrorEnvelope
 				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
-				assert.Equal(t, "limit 3 exceeds the configured maximum (2, see -querier.max-search-limit)", env.Error)
+				assert.Equal(t, "limit 3 exceeds the configured maximum of 2 (err-mimir-max-search-limit). To adjust the related per-tenant limit, configure -querier.max-search-limit, or contact your service administrator.", env.Error)
 			})
 
 			t.Run("limit above the maximum names unknown parameters", func(t *testing.T) {
@@ -2538,7 +2538,7 @@ func TestSearchHandlers_MaxSearchLimit(t *testing.T) {
 				require.Equal(t, http.StatusBadRequest, w.Code)
 				var env searchErrorEnvelope
 				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &env))
-				assert.Equal(t, `limit 3 exceeds the configured maximum (2, see -querier.max-search-limit); ignored unknown parameters: "sortby"`, env.Error)
+				assert.Equal(t, `limit 3 exceeds the configured maximum of 2 (err-mimir-max-search-limit). To adjust the related per-tenant limit, configure -querier.max-search-limit, or contact your service administrator.; ignored unknown parameters: "sortby"`, env.Error)
 			})
 
 			t.Run("zero limit fails", func(t *testing.T) {
@@ -3251,8 +3251,8 @@ func TestSearchMetadataHandler_MaxSearchLimit(t *testing.T) {
 		"no limit gets the maximum":                        {query: "search=a", wantHintsLimit: 3, wantReturned: 2, wantHasMore: true},
 		"limit equal to the maximum":                       {query: "search=a&limit=2", wantHintsLimit: 3, wantReturned: 2, wantHasMore: true},
 		"limit below the maximum":                          {query: "search=a&limit=1", wantHintsLimit: 2, wantReturned: 1, wantHasMore: true},
-		"limit above the maximum fails":                    {query: "search=a&limit=3", wantErr: "limit 3 exceeds the configured maximum (2, see -querier.max-search-limit)"},
-		"limit above the maximum names unknown parameters": {query: "search=a&limit=3&sortby=alpha", wantErr: `limit 3 exceeds the configured maximum (2, see -querier.max-search-limit); ignored unknown parameters: "sortby"`},
+		"limit above the maximum fails":                    {query: "search=a&limit=3", wantErr: "limit 3 exceeds the configured maximum of 2 (err-mimir-max-search-limit). To adjust the related per-tenant limit, configure -querier.max-search-limit, or contact your service administrator."},
+		"limit above the maximum names unknown parameters": {query: "search=a&limit=3&sortby=alpha", wantErr: `limit 3 exceeds the configured maximum of 2 (err-mimir-max-search-limit). To adjust the related per-tenant limit, configure -querier.max-search-limit, or contact your service administrator.; ignored unknown parameters: "sortby"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var gotHints *storage.SearchHints

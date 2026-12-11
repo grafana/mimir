@@ -1015,7 +1015,7 @@ func checkSearchLimit(ctx context.Context, req *searchRequest, maxLimit func(use
 		return nil
 	}
 	if req.limitSet {
-		err := fmt.Errorf("limit %d exceeds the configured maximum (%d, see -%s)", req.limit, enforced, validation.MaxSearchLimitFlag)
+		var err error = NewMaxSearchLimitError(req.limit, enforced)
 		if req.unknownParamsWarning != nil {
 			// As in parseSearchRequest: a 400 response has no trailer, and a
 			// misspelled parameter can cause the error.
