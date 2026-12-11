@@ -6,14 +6,20 @@ package plan_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/prometheus/model/timestamp"
+	"github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/streamingpromql"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize/ast"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize/plan"
@@ -1180,6 +1186,92 @@ func TestNarrowSelectorsOptimizationPass(t *testing.T) {
 			expectedMetrics := fmt.Sprintf(expectedMetricsTemplate, testCase.expectedAttempts, testCase.expectedModified)
 			reg := opts.CommonOpts.Reg.(*prometheus.Registry)
 			require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(expectedMetrics), "cortex_mimir_query_engine_narrow_selectors_attempted_total", "cortex_mimir_query_engine_narrow_selectors_modified_total"))
+		})
+	}
+}
+
+// TestNarrowSelectorsWithEqualValues tests that narrowing selectors doesn't change the results of queries on data where
+// many series have the same value, so that functions that sort by value have to order series with equal values.
+func TestNarrowSelectorsWithEqualValues(t *testing.T) {
+	// Go's sort uses insertion sort, which is stable, for 12 or fewer elements, so the data needs more series than that.
+	// With this data, the order of the series with equal values changes in every test case that sorts by value if
+	// the selectors are narrowed.
+	queryable := promqltest.LoadedStorage(t, `
+		load 1m
+			left{i="00", env="y"} 0
+			left{i="01", env="y"} 1
+			left{i="02", env="y"} 1
+			left{i="03", env="y"} 1
+			left{i="04", env="y"} 0
+			left{i="05", env="y"} 1
+			left{i="06", env="y"} 1
+			left{i="07", env="x"} 0
+			left{i="08", env="y"} 1
+			left{i="09", env="x"} 1
+			left{i="10", env="x"} 1
+			left{i="11", env="x"} 1
+			left{i="12", env="x"} 1
+			left{i="13", env="y"} 0
+			right{i="00", env="y"} 1
+			right{i="01", env="y"} 1
+			right{i="02", env="y"} 1
+			right{i="03", env="y"} 1
+			right{i="04", env="y"} 1
+			right{i="05", env="y"} 1
+			right{i="06", env="y"} 1
+			right{i="07", env="x"} 1
+			right{i="08", env="y"} 1
+			right{i="09", env="x"} 1
+			right{i="10", env="x"} 1
+			right{i="11", env="x"} 1
+			right{i="12", env="x"} 1
+			right{i="13", env="y"} 1
+	`)
+
+	newEngine := func(enableNarrowBinarySelectors bool) promql.QueryEngine {
+		opts := streamingpromql.NewTestEngineOpts()
+		opts.EnableNarrowBinarySelectors = enableNarrowBinarySelectors
+		// Matcher propagation could also narrow the selectors, so disable it to test only this pass.
+		opts.EnablePropagateMatchers = false
+		planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+		require.NoError(t, err)
+		engine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(nil), planner)
+		require.NoError(t, err)
+		return engine
+	}
+	withNarrowing := newEngine(true)
+	withoutNarrowing := newEngine(false)
+
+	testCases := map[string]string{
+		// limitk keeps the first series in the order of its input, and group_left returns series in the order of its LHS.
+		"limitk with sort on the LHS of group_left":          `limitk(3, sort(left) * on(i, env) group_left right{env="x"})`,
+		"limitk with sort_desc on the LHS of group_left":     `limitk(3, sort_desc(left) * on(i, env) group_left right{env="x"})`,
+		"topk with sort on the LHS of group_left":            `topk(3, sort(left) * on(i, env) group_left right{env="x"})`,
+		"limitk with sort on the RHS of group_right":         `limitk(3, right{env="x"} * on(i, env) group_right sort(left))`,
+		"limitk with sort on the RHS":                        `limitk(3, right{env="x"} * on(i, env) sort(left))`,
+		"limitk with sort_by_label on the LHS of group_left": `limitk(3, sort_by_label(left, "env") * on(i, env) group_left right{env="x"})`,
+	}
+
+	ctx := user.InjectOrgID(context.Background(), "test")
+	for name, query := range testCases {
+		t.Run(name, func(t *testing.T) {
+			run := func(engine promql.QueryEngine) []string {
+				q, err := engine.NewInstantQuery(ctx, queryable, nil, query, timestamp.Time(0))
+				require.NoError(t, err)
+				defer q.Close()
+				res := q.Exec(ctx)
+				require.NoError(t, res.Err)
+				vector, err := res.Vector()
+				require.NoError(t, err)
+				series := make([]string, 0, len(vector))
+				for _, sample := range vector {
+					series = append(series, sample.Metric.String())
+				}
+				require.NotEmpty(t, series)
+				slices.Sort(series)
+				return series
+			}
+			require.Equal(t, run(withoutNarrowing), run(withNarrowing))
 		})
 	}
 }
