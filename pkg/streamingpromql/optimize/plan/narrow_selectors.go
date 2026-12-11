@@ -412,6 +412,12 @@ const (
 	// The output series have the labels of the input series, and the info function adds labels
 	// from info series.
 	functionAddsInfoLabels
+
+	// The output series have the labels of the input series, but the function sorts them by their
+	// values with an unstable sort. A matcher that removes some input series can change the order of
+	// the series with equal values that are left, which changes the results of functions such as
+	// limitk or topk that use this order.
+	functionSortsByValue
 )
 
 // functionLabelBehaviours contains every function that returns an instant vector.
@@ -479,10 +485,10 @@ var functionLabelBehaviours = map[functions.Function]functionLabelBehaviour{
 	functions.FUNCTION_SGN:                          functionKeepsLabels,
 	functions.FUNCTION_SIN:                          functionKeepsLabels,
 	functions.FUNCTION_SINH:                         functionKeepsLabels,
-	functions.FUNCTION_SORT:                         functionKeepsLabels,
+	functions.FUNCTION_SORT:                         functionSortsByValue,
 	functions.FUNCTION_SORT_BY_LABEL:                functionKeepsLabels,
 	functions.FUNCTION_SORT_BY_LABEL_DESC:           functionKeepsLabels,
-	functions.FUNCTION_SORT_DESC:                    functionKeepsLabels,
+	functions.FUNCTION_SORT_DESC:                    functionSortsByValue,
 	functions.FUNCTION_SQRT:                         functionKeepsLabels,
 	functions.FUNCTION_STDDEV_OVER_TIME:             functionKeepsLabels,
 	functions.FUNCTION_STDVAR_OVER_TIME:             functionKeepsLabels,
@@ -505,7 +511,7 @@ func labelsKeptByFunction(f *core.FunctionCall) keptLabels {
 	}
 
 	switch behaviour {
-	case functionUsesNoLabels:
+	case functionUsesNoLabels, functionSortsByValue:
 		return keepNoLabels
 	case functionAddsInfoLabels:
 		return labelsKeptByInfo(f)

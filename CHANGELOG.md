@@ -21,6 +21,7 @@
 * [BUGFIX] Distributor: With the experimental `-distributor.merge-duplicate-timeseries` flag enabled, don't merge timeseries in a way that reorders their samples, which made the ingester drop samples as out of order. A timeseries is no longer merged into an earlier one with the same labels if a timeseries in between has the same labels but a different created timestamp, or if one of them has float samples and the other has native histograms. For example, a native histogram followed by a float staleness marker was ingested with the staleness marker first. #17664
 * [BUGFIX] Distributor: Fix pooled time series keeping references to the buffers of earlier write requests after a label was removed from them in place, for example the HA replica label, labels in `drop_labels`, or labels with empty values. Those buffers could not be garbage collected, which increased distributor memory usage when HA deduplication or `drop_labels` is in use. #17602
 * [BUGFIX] Distributor: Validate structural properties of native histograms before ingesting them. #17676
+* [BUGFIX] MQE: The experimental narrow binary selectors optimisation (`-querier.mimir-query-engine.enable-narrow-binary-selectors`) no longer narrows the selectors in `sort()` and `sort_desc()`. Narrowing them could change the order of series with equal values, which changed the results of functions such as `limitk()` and `topk()` that use this order. #17740
 
 ### Mixin
 
