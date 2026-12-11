@@ -382,6 +382,7 @@ local fixTargetsForTransformations(panel, refIds) = panel {
       )
       .addPanel(
         $.timeseriesPanel('Jobs completed / sec') +
+        $.panelDescription('Jobs completed / sec', 'Successful worker jobs per second, grouped by planning and compaction job type.') +
         $.queryPanel(
           'sum by(job_type) (rate(cortex_compactor_scheduler_jobs_completed_total{%s}[$__rate_interval]))' % $.jobMatcher($._config.job_names.compactor_scheduler),
           '{{job_type}}',
@@ -390,6 +391,7 @@ local fixTargetsForTransformations(panel, refIds) = panel {
       )
       .addPanel(
         $.timeseriesPanel('Repeated job failures / sec') +
+        $.panelDescription('Repeated job failures / sec', 'Failures per second for jobs that have exceeded the scheduler’s repeated failure threshold.') +
         $.queryPanel(
           'sum(rate(cortex_compactor_scheduler_repeated_job_failures_total{%s}[$__rate_interval]))' % $.jobMatcher($._config.job_names.compactor_scheduler),
           'failures',
@@ -399,6 +401,7 @@ local fixTargetsForTransformations(panel, refIds) = panel {
       )
       .addPanel(
         $.timeseriesPanel('Scheduler RPC') +
+        $.panelDescription('Scheduler RPC', 'Requests per second handled by the compactor scheduler, grouped by RPC method.') +
         $.queryPanel(
           'label_replace(sum by (route) (histogram_count(rate(cortex_request_duration_seconds{%s, route=~"/compactorschedulerpb.CompactorScheduler/.*"}[$__rate_interval]))), "method", "$1", "route", "/compactorschedulerpb.CompactorScheduler/(.*)")' % $.jobMatcher($._config.job_names.compactor_scheduler),
           '{{method}}',
