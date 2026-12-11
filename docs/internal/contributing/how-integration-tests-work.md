@@ -40,6 +40,18 @@ go test -v -timeout=20m ./integration/...
   The absolute path to a directory where the integration test will create an additional temporary directory to store files generated during the test.
 - **`E2E_NETWORK_NAME`**<br />
   Name of the docker network to create and use for integration tests. If no variable is set, defaults to `e2e-mimir-test`.
+- **`MIMIR_PREVIOUS_IMAGES`**<br />
+  Docker images of the previous versions that the upgrade tests start from, replacing `DefaultPreviousVersionImages`. Either a comma-separated list of images or a JSON object that also maps flags for each image. Refer to `TestParsePreviousImageVersionOverrides` for the JSON format.
+- **`MIMIR_DOWNGRADE_IMAGES`**<br />
+  Docker images of the previous versions that the downgrade tests roll back to, replacing `DefaultDowngradeVersionImages`, in the same formats as `MIMIR_PREVIOUS_IMAGES`.
+- **`MIMIR_EXTRA_DOWNGRADE_IMAGES`**<br />
+  Docker images that the downgrade tests roll back to in addition to the ones above, in the same formats. CI sets it to the images of the two most recent weekly releases. To run the downgrade tests against the same images locally:
+
+  ```
+  MIMIR_EXTRA_DOWNGRADE_IMAGES="$(./.github/workflows/scripts/resolve-weekly-release-images.sh --target-branch main)" go test -v -run '^TestDowngradeCompatibility' ./integration/
+  ```
+
+  If the integration tests set a flag that a weekly release doesn't know yet, the container of that release fails to start. Map the flag in `defaultPreviousVersionGlobalOverrides` until the weekly releases know it.
 
 ## Isolation
 
