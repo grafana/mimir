@@ -867,7 +867,7 @@ This endpoint accepts the following parameters, supplied either as URL query par
 - **case_sensitive** - _optional_ - whether term matching is case-sensitive. Defaults to `true`.
 - **sort_by** - _optional_ - the result ordering. The only value is `alpha`, which is the default and sorts alphabetically. Any other value, including `score`, returns an HTTP 400.
 - **sort_dir** - _optional_ - the sort direction. Either `asc` (the default) or `dsc`.
-- **limit** - _optional_ - the maximum number of results to return. It must be a positive integer. Defaults to `100`, or to the `-querier.max-search-limit` per-tenant limit when that limit is smaller. A request with a larger `limit` than `-querier.max-search-limit` returns an HTTP 400.
+- **limit** - _optional_ - the maximum number of results to return. It must be a positive integer. Defaults to `100`, or to the `-querier.max-search-limit` per-tenant limit when that limit is positive and smaller than `100`. When `-querier.max-search-limit` is positive, requests with a larger `limit` return an HTTP 400. Setting `-querier.max-search-limit` to `0` (the default) disables the maximum.
 - **batch_size** - _optional_ - the maximum number of results carried in each streamed NDJSON batch. Defaults to `100`, and must not exceed `10000`. This parameter controls only the response framing, not the total number of results.
 
 Mimir ignores any other parameter, and the response trailer includes a warning that names it.
