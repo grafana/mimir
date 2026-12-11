@@ -5,6 +5,7 @@ groups:
           annotations:
             message: Mimir cluster {{ $labels.cluster }}/{{ $labels.namespace }} has {{ printf "%f" $value }} unhealthy ingester(s).
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterunhealthy
+            summary: Mimir ingester unhealthy.
           expr: |
             min by (cluster, namespace) (cortex_ring_members{state="Unhealthy", name="ingester"}) > 0
           for: 15m
@@ -15,6 +16,7 @@ groups:
             message: |
                 The route {{ $labels.route }} in {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing {{ printf "%.2f" $value }}% errors.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrequesterrors
+            summary: Mimir request errors.
           expr: |
             # The following 5xx errors are considered as non-error:
             # - 529: used by distributor rate limiting (using 529 instead of 429 to let the client retry)
@@ -33,6 +35,7 @@ groups:
             message: |
                 The route {{ $labels.route }} in {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing {{ printf "%.2f" $value }}% errors.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrequesterrors
+            summary: Mimir request errors.
           expr: |
             # The following 5xx errors are considered as non-error:
             # - 529: used by distributor rate limiting (using 529 instead of 429 to let the client retry)
@@ -51,6 +54,7 @@ groups:
             message: |
                 {{ $labels.job }} {{ $labels.route }} is experiencing {{ printf "%.2f" $value }}s 99th percentile latency.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrequestlatency
+            summary: Mimir request latency.
           expr: |
             cluster_namespace_job_route:cortex_request_duration_seconds:99quantile{route!~"metrics|/frontend.Frontend/Process|ready|/schedulerpb.SchedulerForFrontend/FrontendLoop|/schedulerpb.SchedulerForQuerier/QuerierLoop|debug_pprof"}
               >
@@ -64,6 +68,7 @@ groups:
             message: |
                 {{ $labels.job }} {{ $labels.route }} is experiencing {{ printf "%.2f" $value }}s 99th percentile latency.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrequestlatency
+            summary: Mimir request latency.
           expr: |
             histogram_quantile(0.99, cluster_namespace_job_route:cortex_request_duration_seconds:sum_rate{route!~"metrics|/frontend.Frontend/Process|ready|/schedulerpb.SchedulerForFrontend/FrontendLoop|/schedulerpb.SchedulerForQuerier/QuerierLoop|debug_pprof"})
               >
@@ -77,6 +82,7 @@ groups:
             message: |
                 An inconsistent runtime config file is used across cluster {{ $labels.cluster }}/{{ $labels.namespace }}.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirinconsistentruntimeconfig
+            summary: Mimir inconsistent runtime config.
           expr: |
             count without(sha256) (
                 count by (cluster, namespace, job, sha256) (cortex_runtime_config_hash)
@@ -99,6 +105,7 @@ groups:
             message: |
                 {{ $labels.job }} failed to reload runtime config.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirbadruntimeconfig
+            summary: Mimir bad runtime config.
           expr: |
             # The metric value is reset to 0 on error while reloading the config at runtime.
             cortex_runtime_config_last_reload_successful == 0
@@ -110,6 +117,7 @@ groups:
             message: |
                 Mimir instances in {{ $labels.cluster }}/{{ $labels.namespace }} use {{ $value }} different comp epochs configs.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirinconsistentcompepochs
+            summary: Mimir inconsistent comp epochs.
           expr: |
             # All components are compared, also the components that don't use the comp epochs.
             count by (cluster, namespace) (
@@ -134,6 +142,7 @@ groups:
                 still being enforced: expiry is informational only and does not disable them. Check the tenant's
                 blocked_queries configuration and remove or renew any rule that's no longer needed.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirblockedqueryruleexpired
+            summary: Mimir blocked query rule expired.
           expr: |
             # min() picks the earliest expiry among the tenant's blocked_queries rules, so this fires as soon as
             # any one of them has expired, and keeps firing (with a moving threshold) until they're all addressed.
@@ -149,6 +158,7 @@ groups:
                 still being enforced: expiry is informational only and does not disable them. Check the tenant's
                 limited_queries configuration and remove or renew any rule that's no longer needed.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirlimitedqueryruleexpired
+            summary: Mimir limited query rule expired.
           expr: |
             # min() picks the earliest expiry among the tenant's limited_queries rules, so this fires as soon as
             # any one of them has expired, and keeps firing (with a moving threshold) until they're all addressed.
@@ -161,6 +171,7 @@ groups:
             message: |
                 There are {{ $value }} queued up queries in {{ $labels.cluster }}/{{ $labels.namespace }} {{ $labels.job }}.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirschedulerqueriesstuck
+            summary: Mimir scheduler queries stuck.
           expr: |
             # There are some queries in the queue.
             (sum by (cluster, namespace, job) (cortex_query_scheduler_queue_length) > 0)
@@ -187,6 +198,7 @@ groups:
             message: |
                 The cache {{ $labels.name }} used by Mimir {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing {{ printf "%.2f" $value }}% errors for {{ $labels.operation }} operation.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircacherequesterrors
+            summary: Mimir cache request errors.
           expr: |
             (
               sum by(cluster, namespace, name, operation) (
@@ -207,6 +219,7 @@ groups:
             message: |
                 The cache {{ $labels.name }} used by Mimir {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing {{ printf "%.2f" $value }}% errors for {{ $labels.operation }} operation.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircachesetmultierrors
+            summary: Mimir cache set multi errors.
           expr: |
             (
               sum by(cluster, namespace, name, operation) (
@@ -226,6 +239,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has restarted {{ printf "%.2f" $value }} times in the last 30 mins.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterrestarts
+            summary: Mimir ingester restarts.
           expr: |
             (
               sum by(cluster, namespace, instance) (
@@ -244,6 +258,7 @@ groups:
             message: |
                 Mimir {{ $labels.instance }} in  {{ $labels.cluster }}/{{ $labels.namespace }} is failing to talk to the KV store {{ $labels.kv_name }}.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirkvstorefailure
+            summary: Mimir KV store failure.
           expr: |
             (
               sum by (cluster, namespace, instance, status_code, kv_name) (rate(cortex_kv_request_duration_seconds_count{status_code!~"2.+"}[4m]))
@@ -261,6 +276,7 @@ groups:
             message: |
                 Mimir {{ $labels.instance }} in  {{ $labels.cluster }}/{{ $labels.namespace }} is failing to talk to the KV store {{ $labels.kv_name }}.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirkvstorefailure
+            summary: Mimir KV store failure.
           expr: |
             (
               sum by (cluster, namespace, instance, status_code, kv_name) (histogram_count(rate(cortex_kv_request_duration_seconds{status_code!~"2.+"}[4m])))
@@ -277,6 +293,7 @@ groups:
           annotations:
             message: '{{ $labels.job }}/{{ $labels.instance }} has a number of mmap-ed areas close to the limit.'
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirmemorymapareastoohigh
+            summary: Mimir memory map areas too high.
           expr: |
             process_memory_map_areas{job=~".*/(ingester.*|cortex|mimir|store-gateway.*|cortex|mimir)"} / process_memory_map_areas_limit{job=~".*/(ingester.*|cortex|mimir|store-gateway.*|cortex|mimir)"} > 0.8
           for: 5m
@@ -286,6 +303,7 @@ groups:
           annotations:
             message: Mimir ingester {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has no tenants assigned.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterinstancehasnotenants
+            summary: Mimir ingester instance has no tenants.
           expr: |
             (
               (min by(cluster, namespace, instance) (cortex_ingester_memory_users) == 0)
@@ -319,6 +337,7 @@ groups:
           annotations:
             message: Mimir ruler {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has no rule groups assigned.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrulerinstancehasnorulegroups
+            summary: Mimir ruler instance has no rule groups.
           expr: |
             # Alert on ruler instances in microservices mode that have no rule groups assigned,
             min by(cluster, namespace, instance) (cortex_ruler_managers_total{instance=~".*ruler.*"}) == 0
@@ -335,6 +354,7 @@ groups:
           annotations:
             message: Mimir ingester {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has ingested samples with timestamps more than 1h in the future.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesteddatatoofarinthefuture
+            summary: Mimir ingested data too far in the future.
           expr: |
             max by(cluster, namespace, instance) (
                 cortex_ingester_tsdb_head_max_timestamp_seconds - time()
@@ -348,6 +368,7 @@ groups:
           annotations:
             message: Mimir store-gateway in {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing {{ $value | humanizePercentage }} errors while doing {{ $labels.operation }} on the object storage.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirstoregatewaytoomanyfailedoperations
+            summary: Mimir store gateway too many failed operations.
           expr: |
             (
                 sum by(cluster, namespace, operation) (rate(thanos_objstore_bucket_operation_failures_total{component="store-gateway"}[4m]))
@@ -361,6 +382,7 @@ groups:
           annotations:
             message: Mimir servers in {{ $labels.cluster }}/{{ $labels.namespace }} are receiving requests with invalid cluster validation labels.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirserverinvalidclusterlabelrequests
+            summary: Mimir server invalid cluster label requests.
           expr: |
             (sum by (cluster, namespace, protocol) (rate(cortex_server_invalid_cluster_validation_label_requests_total{}[5m]))) > 0
             # Alert only for namespaces with Mimir clusters.
@@ -371,6 +393,7 @@ groups:
           annotations:
             message: Mimir clients in {{ $labels.cluster }}/{{ $labels.namespace }} are having requests rejected due to invalid cluster validation labels.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirclientinvalidclusterlabelrequests
+            summary: Mimir client invalid cluster label requests.
           expr: |
             (sum by (cluster, namespace, protocol) (rate(cortex_client_invalid_cluster_validation_label_requests_total{}[5m]))) > 0
             # Alert only for namespaces with Mimir clusters.
@@ -382,6 +405,7 @@ groups:
             message: |
                 Number of members in Mimir ingester hash ring does not match the expected number in {{ $labels.cluster }}/{{ $labels.namespace }}.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirringmembersmismatch
+            summary: Mimir ring members mismatch.
           expr: |
             (
               (
@@ -408,6 +432,7 @@ groups:
             message: |
                 Container {{ $labels.container }} in {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing high GRPC concurrent streams per connection.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirhighgrpcstreamsperconnection
+            summary: Mimir high GRPC streams per connection.
           expr: |
             max(avg_over_time(grpc_concurrent_streams_by_conn_max[10m])) by (cluster, namespace, container)
             /
@@ -419,6 +444,7 @@ groups:
             message: |
                 Queriers in the same %(product)s cluster and query path are reporting different maximum supported query plan versions.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirmixedquerierqueryplanversionsupport
+            summary: Mimir mixed querier query plan version support.
           expr: |
             min by (cluster, namespace, container) (cortex_querier_maximum_supported_query_plan_version)
             !=
@@ -431,6 +457,7 @@ groups:
             message: |
                 Query-frontends in the same Mimir cluster and query path have calculated different maximum supported query plan versions.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirmixedqueryfrontendqueryplanversionsupport
+            summary: Mimir mixed query frontend query plan version support.
           expr: |
             min by (cluster, namespace, container) (cortex_query_frontend_querier_ring_calculated_maximum_supported_query_plan_version)
             !=
@@ -443,6 +470,7 @@ groups:
             message: |
                 Query-frontends and queriers are reporting different maximum supported query plan versions.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirqueryfrontendsandqueriersdisagreeonsupportedqueryplanversion
+            summary: Mimir query frontends and queriers disagree on supported query plan version.
           expr: |
             # The label_replace calls below are so that we can match queriers with container labels like "ruler-querier" to
             # query-frontends with container labels like "ruler-query-frontend".
@@ -472,6 +500,7 @@ groups:
             message: |
                 Query-frontends are failing to compute a maximum supported query plan version.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirqueryfrontendnotcomputingsupportedqueryplanversion
+            summary: Mimir query frontend not computing supported query plan version.
           expr: |
             count by (cluster, namespace, container) (cortex_query_frontend_querier_ring_calculated_maximum_supported_query_plan_version == -1) > 0
           for: 5m
@@ -484,6 +513,7 @@ groups:
             message: |
                 Ingester {{ $labels.job }}/{{ $labels.instance }} has reached {{ $value | humanizePercentage }} of its series limit.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterreachingserieslimit
+            summary: Mimir ingester reaching series limit.
           expr: |
             (
                 (cortex_ingester_memory_series / ignoring(limit) cortex_ingester_instance_limits{limit="max_series"})
@@ -498,6 +528,7 @@ groups:
             message: |
                 Ingester {{ $labels.job }}/{{ $labels.instance }} has reached {{ $value | humanizePercentage }} of its series limit.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterreachingserieslimit
+            summary: Mimir ingester reaching series limit.
           expr: |
             (
                 (cortex_ingester_memory_series / ignoring(limit) cortex_ingester_instance_limits{limit="max_series"})
@@ -512,6 +543,7 @@ groups:
             message: |
                 Ingester {{ $labels.job }}/{{ $labels.instance }} has reached {{ $value | humanizePercentage }} of its tenant limit.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterreachingtenantslimit
+            summary: Mimir ingester reaching tenants limit.
           expr: |
             (
                 (cortex_ingester_memory_users / ignoring(limit) cortex_ingester_instance_limits{limit="max_tenants"})
@@ -526,6 +558,7 @@ groups:
             message: |
                 Ingester {{ $labels.job }}/{{ $labels.instance }} has reached {{ $value | humanizePercentage }} of its tenant limit.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterreachingtenantslimit
+            summary: Mimir ingester reaching tenants limit.
           expr: |
             (
                 (cortex_ingester_memory_users / ignoring(limit) cortex_ingester_instance_limits{limit="max_tenants"})
@@ -540,6 +573,7 @@ groups:
             message: |
                 Mimir instance {{ $labels.job }}/{{ $labels.instance }} has reached {{ $value | humanizePercentage }} of its TCP connections limit for {{ $labels.protocol }} protocol.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirreachingtcpconnectionslimit
+            summary: Mimir reaching TCP connections limit.
           expr: |
             cortex_tcp_connections / cortex_tcp_connections_limit > 0.8 and
             cortex_tcp_connections_limit > 0
@@ -551,6 +585,7 @@ groups:
             message: |
                 Distributor {{ $labels.job }}/{{ $labels.instance }} has reached {{ $value | humanizePercentage }} of its inflight push request limit.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirdistributorinflightrequestshigh
+            summary: Mimir distributor inflight requests high.
           expr: |
             (
                 (cortex_distributor_inflight_push_requests / ignoring(limit) cortex_distributor_instance_limits{limit="max_inflight_push_requests"})
@@ -567,6 +602,7 @@ groups:
             message: |
                 The {{ $labels.rollout_group }} rollout is stuck in {{ $labels.cluster }}/{{ $labels.namespace }}.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrolloutstuck
+            summary: Mimir rollout stuck.
           expr: |
             (
               # Query for rollout groups in certain namespaces that are being updated, dropping the revision label.
@@ -599,6 +635,7 @@ groups:
             message: |
                 The {{ $labels.rollout_group }} rollout is stuck in {{ $labels.cluster }}/{{ $labels.namespace }}.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrolloutstuck
+            summary: Mimir rollout stuck.
           expr: |
             (
               # Query for rollout groups in certain namespaces that are being updated, dropping the revision label.
@@ -631,6 +668,7 @@ groups:
             message: |
                 The {{ $labels.rollout_group }} rollout is stuck in {{ $labels.cluster }}/{{ $labels.namespace }}.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrolloutstuck
+            summary: Mimir rollout stuck.
           expr: |
             (
               sum without(deployment) (label_replace(kube_deployment_spec_replicas, "rollout_group", "$1$2", "deployment", "(.*?)(?:-zone-[a-z])?((?:-rc|-wc)-[0-9]+)?"))
@@ -651,6 +689,7 @@ groups:
             message: |
                 The {{ $labels.rollout_group }} rollout is stuck in {{ $labels.cluster }}/{{ $labels.namespace }}.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrolloutstuck
+            summary: Mimir rollout stuck.
           expr: |
             (
               sum without(deployment) (label_replace(kube_deployment_spec_replicas, "rollout_group", "$1$2", "deployment", "(.*?)(?:-zone-[a-z])?((?:-rc|-wc)-[0-9]+)?"))
@@ -671,6 +710,7 @@ groups:
             message: |
                 Rollout operator is not reconciling the rollout group {{ $labels.rollout_group }} in {{ $labels.cluster }}/{{ $labels.namespace }}.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#rolloutoperatornotreconciling
+            summary: Rollout operator not reconciling.
           expr: |
             max by(cluster, namespace, rollout_group) (time() - rollout_operator_last_successful_group_reconcile_timestamp_seconds) > 600
           for: 5m
@@ -683,6 +723,7 @@ groups:
             message: |
                 Instance {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is using too much memory.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirallocatingtoomuchmemory
+            summary: Mimir allocating too much memory.
           expr: |
             (
               process_resident_memory_bytes{job=~".*/(ingester)"}
@@ -697,6 +738,7 @@ groups:
             message: |
                 Instance {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is using too much memory.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirallocatingtoomuchmemory
+            summary: Mimir allocating too much memory.
           expr: |
             (
               process_resident_memory_bytes{job=~".*/(ingester)"}
@@ -713,6 +755,7 @@ groups:
             message: |
                 Mimir Ruler {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing {{ printf "%.2f" $value }}% write (push) errors.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrulertoomanyfailedpushes
+            summary: Mimir ruler too many failed pushes.
           expr: |
             100 * (
             # Match the current server_error reason and legacy error or missing reason, but not client_error.
@@ -728,6 +771,7 @@ groups:
             message: |
                 Mimir Ruler {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing {{ printf "%.2f" $value }}% errors while evaluating rules.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrulertoomanyfailedqueries
+            summary: Mimir ruler too many failed queries.
           expr: |
             100 * (
             # Match the current server_error reason and legacy error or missing reason, but not client_error.
@@ -743,6 +787,7 @@ groups:
             message: |
                 Mimir Rulers in {{ $labels.cluster }}/{{ $labels.namespace }} are experiencing {{ printf "%.2f" $value }}% missed iterations.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrulersmissedevaluations
+            summary: Mimir rulers missed evaluations.
           expr: |
             100 * (
             sum by (cluster, namespace) (rate(cortex_prometheus_rule_group_iterations_missed_total[4m]))
@@ -757,6 +802,7 @@ groups:
             message: |
                 Mimir Ruler {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing {{ printf "%.2f" $value }}% missed iterations.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrulermissedevaluations
+            summary: Mimir ruler missed evaluations.
           expr: |
             100 * (
             sum by (cluster, namespace, instance) (rate(cortex_prometheus_rule_group_iterations_missed_total[4m]))
@@ -771,6 +817,7 @@ groups:
             message: |
                 Mimir Rulers in {{ $labels.cluster }}/{{ $labels.namespace }} are experiencing errors when checking the ring for rule group ownership.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrulerfailedringcheck
+            summary: Mimir ruler failed ring check.
           expr: |
             sum by (cluster, namespace, job) (rate(cortex_ruler_ring_check_errors_total[4m]))
                > 0
@@ -782,6 +829,7 @@ groups:
             message: |
                 Mimir rulers in {{ $labels.cluster }}/{{ $labels.namespace }} are failing to perform {{ printf "%.2f" $value }}% of remote evaluations through the ruler-query-frontend.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrulerremoteevaluationfailing
+            summary: Mimir ruler remote evaluation failing.
           expr: |
             (
               sum by (cluster, namespace) (rate(cortex_request_duration_seconds_count{status_code=~"5..", route="/httpgrpc.HTTP/Handle", job=~".*/(ruler-query-frontend.*)"}[5m]))
@@ -797,6 +845,7 @@ groups:
             message: |
                 Mimir rulers in {{ $labels.cluster }}/{{ $labels.namespace }} are failing to perform {{ printf "%.2f" $value }}% of remote evaluations through the ruler-query-frontend.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrulerremoteevaluationfailing
+            summary: Mimir ruler remote evaluation failing.
           expr: |
             (
               sum by (cluster, namespace) (histogram_count(rate(cortex_request_duration_seconds{status_code=~"5..", route="/httpgrpc.HTTP/Handle", job=~".*/(ruler-query-frontend.*)"}[5m])))
@@ -813,6 +862,7 @@ groups:
           annotations:
             message: One or more Mimir instances in {{ $labels.cluster }}/{{ $labels.namespace }} consistently sees a higher than expected number of gossip members.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirgossipmemberstoohigh
+            summary: Mimir gossip members too high.
           expr: |
             max by (cluster, namespace) (memberlist_client_cluster_members_count)
             >
@@ -824,6 +874,7 @@ groups:
           annotations:
             message: One or more Mimir instances in {{ $labels.cluster }}/{{ $labels.namespace }} consistently sees a lower than expected number of gossip members.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirgossipmemberstoolow
+            summary: Mimir gossip members too low.
           expr: |
             min by (cluster, namespace) (memberlist_client_cluster_members_count)
             <
@@ -835,6 +886,7 @@ groups:
           annotations:
             message: Mimir gossip-ring service endpoints list in {{ $labels.cluster }}/{{ $labels.namespace }} is out of sync.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirgossipmembersendpointsoutofsync
+            summary: Mimir gossip members endpoints out of sync.
           expr: |
             (
               count by(cluster, namespace) (
@@ -857,6 +909,7 @@ groups:
           annotations:
             message: Mimir gossip-ring service endpoints list in {{ $labels.cluster }}/{{ $labels.namespace }} is out of sync.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirgossipmembersendpointsoutofsync
+            summary: Mimir gossip members endpoints out of sync.
           expr: |
             (
               count by(cluster, namespace) (
@@ -879,6 +932,7 @@ groups:
           annotations:
             message: Mimir memberlist-bridge in {{ $labels.cluster }}/{{ $labels.namespace }} {{ $labels.zone }} has no ready pods.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirmemberlistbridgezoneunavailable
+            summary: Mimir memberlist bridge zone unavailable.
           expr: |
             # Find the zonal memberlist-bridge deployments with no ready pod.
             max by (cluster, namespace, zone) (
@@ -902,6 +956,7 @@ groups:
           annotations:
             message: Mimir memberlist in {{ $labels.cluster }}/{{ $labels.namespace }} has automatically temporarily disabled zone-aware routing because it detected missing memberlist bridges.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirmemberlistzoneawareroutingautofailover
+            summary: Mimir memberlist zone aware routing auto failover.
           expr: |
             sum by (cluster, namespace) (rate(memberlist_client_zone_aware_routing_select_nodes_skipped_total[4m])) > 0
           for: 10m
@@ -914,6 +969,7 @@ groups:
             message: |
                 Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is running a very high number of Go threads.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirgothreadstoohigh
+            summary: Mimir Go threads too high.
           expr: |
             # We filter by the namespace because go_threads can be very high cardinality in a large organization.
             max by(cluster, namespace, instance) (go_threads{job=~".*(cortex|mimir).*"} > 5000)
@@ -928,6 +984,7 @@ groups:
             message: |
                 Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is running a very high number of Go threads.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirgothreadstoohigh
+            summary: Mimir Go threads too high.
           expr: |
             # We filter by the namespace because go_threads can be very high cardinality in a large organization.
             max by(cluster, namespace, instance) (go_threads{job=~".*(cortex|mimir).*"} > 8000)
@@ -944,6 +1001,7 @@ groups:
             message: |
                 Mimir Alertmanager {{ $labels.job }}/{{ $labels.instance }} is failing to read tenant configurations from storage.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiralertmanagersyncconfigsfailing
+            summary: Mimir alertmanager sync configs failing.
           expr: |
             rate(cortex_alertmanager_sync_configs_failed_total[5m]) > 0
           for: 30m
@@ -954,6 +1012,7 @@ groups:
             message: |
                 Mimir Alertmanager {{ $labels.job }}/{{ $labels.instance }} is unable to check tenants ownership via the ring.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiralertmanagerringcheckfailing
+            summary: Mimir alertmanager ring check failing.
           expr: |
             rate(cortex_alertmanager_ring_check_errors_total[4m]) > 0
           for: 10m
@@ -964,6 +1023,7 @@ groups:
             message: |
                 Mimir Alertmanager {{ $labels.job }}/{{ $labels.instance }} is failing to merge partial state changes received from a replica.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiralertmanagerstatemergefailing
+            summary: Mimir alertmanager state merge failing.
           expr: |
             rate(cortex_alertmanager_partial_state_merges_failed_total[4m]) > 0
           for: 10m
@@ -974,6 +1034,7 @@ groups:
             message: |
                 Mimir Alertmanager {{ $labels.job }}/{{ $labels.instance }} is failing to replicate partial state to its replicas.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiralertmanagerreplicationfailing
+            summary: Mimir alertmanager replication failing.
           expr: |
             rate(cortex_alertmanager_state_replication_failed_total[4m]) > 0
           for: 10m
@@ -984,6 +1045,7 @@ groups:
             message: |
                 Mimir Alertmanager {{ $labels.job }}/{{ $labels.instance }} has failed every attempt to persist full state snapshots to remote storage for at least 3 persist intervals.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiralertmanagerpersiststatefailing
+            summary: Mimir alertmanager persist state failing.
           expr: |
             increase(cortex_alertmanager_state_persist_failed_total[20m]) > 0
             unless
@@ -996,6 +1058,7 @@ groups:
             message: |
                 Mimir Alertmanager {{ $labels.job }}/{{ $labels.instance }} failed {{ $value | humanizePercentage }} of its attempts to persist full state snapshots to remote storage over the last 6h.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiralertmanagerpersiststatefailing
+            summary: Mimir alertmanager persist state failing.
           expr: |
             (
               increase(cortex_alertmanager_state_persist_failed_total[6h])
@@ -1012,6 +1075,7 @@ groups:
             message: |
                 Mimir Alertmanager {{ $labels.job }}/{{ $labels.instance }} was unable to obtain some initial state when starting up.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiralertmanagerinitialsyncfailed
+            summary: Mimir alertmanager initial sync failed.
           expr: |
             increase(cortex_alertmanager_state_initial_sync_completed_total{outcome="failed"}[4m]) > 0
           labels:
@@ -1021,6 +1085,7 @@ groups:
             message: |
                 Alertmanager {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is using too much memory.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiralertmanagerallocatingtoomuchmemory
+            summary: Mimir alertmanager allocating too much memory.
           expr: |
             (process_resident_memory_bytes{job=~".*/alertmanager"} / on(instance) node_memory_MemTotal_bytes{}) > 0.80
           for: 15m
@@ -1031,6 +1096,7 @@ groups:
             message: |
                 Alertmanager {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is using too much memory.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiralertmanagerallocatingtoomuchmemory
+            summary: Mimir alertmanager allocating too much memory.
           expr: |
             (process_resident_memory_bytes{job=~".*/alertmanager"} / on(instance) node_memory_MemTotal_bytes{}) > 0.90
           for: 15m
@@ -1040,6 +1106,7 @@ groups:
           annotations:
             message: Mimir alertmanager {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} owns no tenants.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiralertmanagerinstancehasnotenants
+            summary: Mimir alertmanager instance has no tenants.
           expr: |
             # Alert on alertmanager instances in microservices mode that own no tenants,
             min by(cluster, namespace, instance) (cortex_alertmanager_tenants_owned{instance=~".*alertmanager.*"}) == 0
@@ -1055,6 +1122,7 @@ groups:
           annotations:
             message: Mimir Ingester {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has not shipped any block in the last 4 hours.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesternotshippingblocks
+            summary: Mimir ingester not shipping blocks.
           expr: |
             (min by(cluster, namespace, instance) (time() - cortex_ingester_shipper_last_successful_upload_timestamp_seconds) > 60 * 60 * 4)
             and
@@ -1078,6 +1146,7 @@ groups:
           annotations:
             message: Mimir Ingester {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has not shipped any block in the last 4 hours.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesternotshippingblockssincestart
+            summary: Mimir ingester not shipping blocks since start.
           expr: |
             (max by(cluster, namespace, instance) (cortex_ingester_shipper_last_successful_upload_timestamp_seconds) == 0)
             and
@@ -1092,6 +1161,7 @@ groups:
           annotations:
             message: Mimir Ingester {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has compacted a block {{ $value | humanizeDuration }} ago but it hasn't been successfully uploaded to the storage yet.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterhasunshippedblocks
+            summary: Mimir ingester has unshipped blocks.
           expr: |
             (time() - cortex_ingester_oldest_unshipped_block_timestamp_seconds > 3600)
             and
@@ -1106,6 +1176,7 @@ groups:
           annotations:
             message: Mimir Ingester {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is failing to compact TSDB head.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringestertsdbheadcompactionfailed
+            summary: Mimir ingester TSDB head compaction failed.
           expr: |
             rate(cortex_ingester_tsdb_compactions_failed_total[5m]) > 0
           for: 15m
@@ -1115,6 +1186,7 @@ groups:
           annotations:
             message: Mimir Ingester {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is failing to truncate TSDB head.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringestertsdbheadtruncationfailed
+            summary: Mimir ingester TSDB head truncation failed.
           expr: |
             rate(cortex_ingester_tsdb_head_truncations_failed_total[5m]) > 0
           labels:
@@ -1123,6 +1195,7 @@ groups:
           annotations:
             message: Mimir Ingester {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is failing to create TSDB checkpoint.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringestertsdbcheckpointcreatefailed
+            summary: Mimir ingester TSDB checkpoint create failed.
           expr: |
             rate(cortex_ingester_tsdb_checkpoint_creations_failed_total[5m]) > 0
           labels:
@@ -1131,6 +1204,7 @@ groups:
           annotations:
             message: Mimir Ingester {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is failing to delete TSDB checkpoint.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringestertsdbcheckpointdeletefailed
+            summary: Mimir ingester TSDB checkpoint delete failed.
           expr: |
             rate(cortex_ingester_tsdb_checkpoint_deletions_failed_total[5m]) > 0
           labels:
@@ -1139,6 +1213,7 @@ groups:
           annotations:
             message: Mimir Ingester {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is failing to truncate TSDB WAL.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringestertsdbwaltruncationfailed
+            summary: Mimir ingester TSDB WAL truncation failed.
           expr: |
             rate(cortex_ingester_tsdb_wal_truncations_failed_total[5m]) > 0
           labels:
@@ -1147,6 +1222,7 @@ groups:
           annotations:
             message: Mimir Ingester in {{ $labels.cluster }}/{{ $labels.namespace }} got a corrupted TSDB WAL.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringestertsdbwalcorrupted
+            summary: Mimir ingester TSDB WAL corrupted.
           expr: |
             # alert when there are more than one corruptions
             count by (cluster, namespace) (rate(cortex_ingester_tsdb_wal_corruptions_total[5m]) > 0) > 1
@@ -1160,6 +1236,7 @@ groups:
           annotations:
             message: Mimir Ingester in {{ $labels.cluster }}/{{ $labels.namespace }} got a corrupted TSDB WAL.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringestertsdbwalcorrupted
+            summary: Mimir ingester TSDB WAL corrupted.
           expr: |
             # alert when there are more than one corruptions
             count by (cluster, namespace) (sum by (cluster, namespace, job) (rate(cortex_ingester_tsdb_wal_corruptions_total[5m]) > 0)) > 1
@@ -1173,6 +1250,7 @@ groups:
           annotations:
             message: Mimir Ingester {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is failing to write to TSDB WAL.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringestertsdbwalwritesfailed
+            summary: Mimir ingester TSDB WAL writes failed.
           expr: |
             rate(cortex_ingester_tsdb_wal_writes_failed_total[4m]) > 0
           for: 12m
@@ -1182,6 +1260,7 @@ groups:
           annotations:
             message: Mimir store-gateway {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has not successfully synched the bucket since {{ $value | humanizeDuration }}.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirstoregatewayhasnotsyncthebucket
+            summary: Mimir store gateway has not sync the bucket.
           expr: |
             (time() - cortex_bucket_stores_blocks_last_successful_sync_timestamp_seconds{component="store-gateway"} > 60 * 30)
             and
@@ -1193,6 +1272,7 @@ groups:
           annotations:
             message: Mimir store-gateway {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is not syncing any blocks for any tenant.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirstoregatewaynosyncedtenants
+            summary: Mimir store gateway no synced tenants.
           expr: |
             min by(cluster, namespace, instance) (cortex_bucket_stores_tenants_synced{component="store-gateway"}) == 0
           for: 1h
@@ -1202,6 +1282,7 @@ groups:
           annotations:
             message: Mimir bucket index for tenant {{ $labels.user }} in {{ $labels.cluster }}/{{ $labels.namespace }}{{ if $labels.read_compartment }}/rc-{{ $labels.read_compartment }}{{ end }} has not been updated since {{ $value | humanizeDuration }}.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirbucketindexnotupdated
+            summary: Mimir bucket index not updated.
           expr: |
             min by(cluster, namespace, user, read_compartment) (time() - (label_replace(max_over_time(cortex_bucket_index_last_successful_update_timestamp_seconds[15m]), "read_compartment", "$1", "job", ".*-rc-([0-9]+)"))) > 2100
           for: 2m
@@ -1211,6 +1292,7 @@ groups:
           annotations:
             message: Mimir store-gateway in {{ $labels.cluster }}/{{ $labels.namespace }}{{ if $labels.read_compartment }}/rc-{{ $labels.read_compartment }}{{ end }} is querying level 1 blocks, indicating the compactor may not be keeping up with compaction.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirhighvolumelevel1blocksqueried
+            summary: Mimir high volume level1 blocks queried.
           expr: |
             (
             sum by(cluster, namespace, read_compartment) (label_replace(rate(cortex_bucket_store_series_blocks_queried_sum{component="store-gateway",level="1",out_of_order="false",job=~".*/(store-gateway.*|cortex|mimir)"}[10m]), "read_compartment", "$1", "job", ".*-rc-([0-9]+)"))
@@ -1226,6 +1308,7 @@ groups:
           annotations:
             message: Mimir Compactor {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has not successfully cleaned up blocks in the last 6 hours.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircompactornotcleaningupblocks
+            summary: Mimir compactor not cleaning up blocks.
           expr: |
             # The "last successful run" metric is updated even if the compactor owns no tenants,
             # so this alert correctly doesn't fire if compactor has nothing to do.
@@ -1237,6 +1320,7 @@ groups:
           annotations:
             message: Mimir Compactor {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has not successfully discovered tenants for blocks cleanup in the last 6 hours.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircompactornotdiscoveringtenants
+            summary: Mimir compactor not discovering tenants.
           expr: |
             (time() - cortex_compactor_block_cleanup_last_tenants_list_timestamp_seconds > 60 * 60 * 6)
             and
@@ -1248,6 +1332,7 @@ groups:
           annotations:
             message: Mimir Compactor {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has not run compaction in the last 6 hours.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircompactornotrunningcompaction
+            summary: Mimir compactor not running compaction.
           expr: |
             # The "last successful run" metric is updated even if the compactor owns no tenants,
             # so this alert correctly doesn't fire if compactor has nothing to do.
@@ -1262,6 +1347,7 @@ groups:
           annotations:
             message: Mimir Compactor {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has not run compaction in the last 24 hours.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircompactornotrunningcompaction
+            summary: Mimir compactor not running compaction.
           expr: |
             # The "last successful run" metric is updated even if the compactor owns no tenants,
             # so this alert correctly doesn't fire if compactor has nothing to do.
@@ -1276,6 +1362,7 @@ groups:
           annotations:
             message: Mimir Compactor {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has not run compaction since startup.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircompactornotrunningcompaction
+            summary: Mimir compactor not running compaction.
           expr: |
             # The "last successful run" metric is updated even if the compactor owns no tenants,
             # so this alert correctly doesn't fire if compactor has nothing to do.
@@ -1288,6 +1375,7 @@ groups:
           annotations:
             message: Mimir Compactor {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has not run compaction since startup.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircompactornotrunningcompaction
+            summary: Mimir compactor not running compaction.
           expr: |
             # The "last successful run" metric is updated even if the compactor owns no tenants,
             # so this alert correctly doesn't fire if compactor has nothing to do.
@@ -1300,6 +1388,7 @@ groups:
           annotations:
             message: Mimir Compactor {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} failed to run 2 consecutive compactions.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircompactornotrunningcompaction
+            summary: Mimir compactor not running compaction.
           expr: |
             sum by(cluster, namespace, instance) (increase(cortex_compactor_runs_failed_total{reason!="shutdown"}[2h])) >= 2
           labels:
@@ -1309,6 +1398,7 @@ groups:
           annotations:
             message: Mimir Compactor {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has run out of disk space.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircompactorhasrunoutofdiskspace
+            summary: Mimir compactor has run out of disk space.
           expr: |
             increase(cortex_compactor_disk_out_of_space_errors_total{}[24h]) >= 1
           labels:
@@ -1318,6 +1408,7 @@ groups:
           annotations:
             message: Mimir Compactor {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has not uploaded any block in the last 24 hours.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircompactorhasnotuploadedblocks
+            summary: Mimir compactor has not uploaded blocks.
           expr: |
             (time() - (max by(cluster, namespace, instance) (thanos_objstore_bucket_last_successful_upload_time{component="compactor"})) > 60 * 60 * 24)
             and
@@ -1333,6 +1424,7 @@ groups:
           annotations:
             message: Mimir Compactor {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has not uploaded any block since its start.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircompactorhasnotuploadedblocks
+            summary: Mimir compactor has not uploaded blocks.
           expr: |
             (max by(cluster, namespace, instance) (thanos_objstore_bucket_last_successful_upload_time{component="compactor"}) == 0)
             and
@@ -1346,6 +1438,7 @@ groups:
           annotations:
             message: 'Mimir Compactor in {{ $labels.cluster }}/{{ $labels.namespace }} has marked {{ $value }} blocks for no-compaction (reason: {{ $labels.reason }}).'
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircompactorskippedblocks
+            summary: Mimir compactor skipped blocks.
           expr: |
             sum by (cluster, namespace, reason) (
               increase(cortex_compactor_blocks_marked_for_no_compaction_total[24h]) > 0
@@ -1357,6 +1450,7 @@ groups:
           annotations:
             message: Mimir Compactor {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is failing to build sparse index headers
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircompactorbuildingsparseindexfailed
+            summary: Mimir compactor building sparse index failed.
           expr: |
             (sum by(cluster, namespace, instance) (increase(cortex_compactor_build_sparse_headers_failures_total[5m])) > 0)
           for: 30m
@@ -1366,6 +1460,7 @@ groups:
           annotations:
             message: Mimir Compactor {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has been OOMKilled {{ printf "%.2f" $value }} times in the last 4h.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircompactoroomkilled
+            summary: Mimir compactor OOM killed.
           expr: |
             (
               sum by(cluster, namespace, instance) (
@@ -1384,6 +1479,7 @@ groups:
           annotations:
             message: Mimir Compactor {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has been OOMKilled {{ printf "%.2f" $value }} times in the last 2h.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircompactoroomkilled
+            summary: Mimir compactor OOM killed.
           expr: |
             (
               sum by(cluster, namespace, instance) (
@@ -1404,6 +1500,7 @@ groups:
           annotations:
             message: Mimir distributors in {{ $labels.cluster }}/{{ $labels.namespace }} GC CPU utilization is too high.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirdistributorgcusestoomuchcpu
+            summary: Mimir distributor GC uses too much CPU.
           expr: |
             (quantile by (cluster, namespace) (0.9, sum by (cluster, namespace, instance) (rate(go_cpu_classes_gc_total_cpu_seconds_total{container="distributor"}[5m]))
               /
@@ -1425,6 +1522,7 @@ groups:
           annotations:
             message: The Horizontal Pod Autoscaler (HPA) {{ $labels.horizontalpodautoscaler }} in {{ $labels.namespace }} is not active.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirautoscalernotactive
+            summary: Mimir autoscaler not active.
           expr: |
             (
                 label_replace((
@@ -1456,6 +1554,7 @@ groups:
           annotations:
             message: The Keda ScaledObject {{ $labels.scaledObject }} in {{ $labels.namespace }} is experiencing errors.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirautoscalerkedafailing
+            summary: Mimir autoscaler KEDA failing.
           expr: |
             (
                 # Find KEDA scalers reporting errors, with a fallback for KEDA versions before 2.14.
@@ -1473,6 +1572,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is failing to commit the last consumed offset.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesteroffsetcommitfailed
+            summary: Mimir ingester offset commit failed.
           expr: |
             sum by(cluster, namespace, instance) (rate(cortex_ingest_storage_reader_offset_commit_failures_total[5m]))
             /
@@ -1485,6 +1585,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is failing to read records from Kafka.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterkafkareadfailed
+            summary: Mimir ingester Kafka read failed.
           expr: |
             sum by(cluster, namespace, instance, node_id) (rate(cortex_ingest_storage_reader_read_errors_total[4m]))
             > 0
@@ -1495,6 +1596,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is failing to read records from Kafka.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterkafkareadfailed
+            summary: Mimir ingester Kafka read failed.
           expr: |
             sum by(cluster, namespace, instance, node_id) (rate(cortex_ingest_storage_reader_read_errors_total[4m]))
             > 0
@@ -1505,6 +1607,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is receiving fetch errors when reading records from Kafka.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterkafkafetcherrorsratetoohigh
+            summary: Mimir ingester Kafka fetch errors rate too high.
           expr: |
             sum by (cluster, namespace, instance) (rate (cortex_ingest_storage_reader_fetch_errors_total[5m]))
             /
@@ -1517,6 +1620,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} in "starting" phase is not reducing consumption lag of write requests read from Kafka.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirstartingingesterkafkadelaygrowing
+            summary: Mimir starting ingester Kafka delay growing.
           expr: |
             deriv((
                 sum by (cluster, namespace, instance) (rate(cortex_ingest_storage_reader_receive_delay_seconds_sum{phase="starting"}[4m]))
@@ -1531,6 +1635,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} in "starting" phase is not reducing consumption lag of write requests read from Kafka.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirstartingingesterkafkadelaygrowing
+            summary: Mimir starting ingester Kafka delay growing.
           expr: |
             deriv((
                 sum by (cluster, namespace, instance) (histogram_sum(rate(cortex_ingest_storage_reader_receive_delay_seconds{phase="starting"}[4m])))
@@ -1545,6 +1650,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} in "running" phase is too far behind in its consumption of write requests from Kafka.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrunningingesterreceivedelaytoohigh
+            summary: Mimir running ingester receive delay too high.
           expr: |
             (
               sum by (cluster, namespace, instance) (rate(cortex_ingest_storage_reader_receive_delay_seconds_sum{phase="running"}[4m]))
@@ -1560,6 +1666,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} in "running" phase is too far behind in its consumption of write requests from Kafka.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrunningingesterreceivedelaytoohigh
+            summary: Mimir running ingester receive delay too high.
           expr: |
             (
               sum by (cluster, namespace, instance) (histogram_sum(rate(cortex_ingest_storage_reader_receive_delay_seconds{phase="running"}[4m])))
@@ -1575,6 +1682,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} in "running" phase is too far behind in its consumption of write requests from Kafka.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrunningingesterreceivedelaytoohigh
+            summary: Mimir running ingester receive delay too high.
           expr: |
             (
               sum by (cluster, namespace, instance) (rate(cortex_ingest_storage_reader_receive_delay_seconds_sum{phase="running"}[4m]))
@@ -1590,6 +1698,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} in "running" phase is too far behind in its consumption of write requests from Kafka.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrunningingesterreceivedelaytoohigh
+            summary: Mimir running ingester receive delay too high.
           expr: |
             (
               sum by (cluster, namespace, instance) (histogram_sum(rate(cortex_ingest_storage_reader_receive_delay_seconds{phase="running"}[4m])))
@@ -1605,6 +1714,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} fails to consume write requests read from Kafka due to internal errors.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterkafkaprocessingfailed
+            summary: Mimir ingester Kafka processing failed.
           expr: |
             (
               sum by (cluster, namespace, instance) (
@@ -1625,6 +1735,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is stuck processing write requests from Kafka.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterkafkaprocessingstuck
+            summary: Mimir ingester Kafka processing stuck.
           expr: |
             # Alert if the reader is not processing any records, but there buffered records to process in the Kafka client.
             (sum by (cluster, namespace, instance) (
@@ -1642,6 +1753,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} missed processing records from Kafka. There may be data loss.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringestermissedrecordsfromkafka
+            summary: Mimir ingester missed records from Kafka.
           expr: |
             # Alert if the ingester missed some records from Kafka.
             increase(cortex_ingest_storage_reader_missed_records_total[10m]) > 0
@@ -1651,6 +1763,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} fails to enforce strong-consistency on read-path.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirstrongconsistencyenforcementfailed
+            summary: Mimir strong consistency enforcement failed.
           expr: |
             sum by (cluster, namespace, instance) (rate(cortex_ingest_storage_strong_consistency_failures_total[4m])) > 0
           for: 5m
@@ -1660,6 +1773,7 @@ groups:
           annotations:
             message: Mimir ingesters in {{ $labels.cluster }}/{{ $labels.namespace }} are receiving an unexpected high number of strongly consistent requests without an offset specified.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirstrongconsistencyoffsetmissing
+            summary: Mimir strong consistency offset missing.
           expr: |
             sum by (cluster, namespace) (rate(cortex_ingest_storage_strong_consistency_requests_total{component="partition-reader", with_offset="false"}[4m]))
             /
@@ -1672,6 +1786,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} Kafka client produce buffer utilization is {{ printf "%.2f" $value }}%.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirkafkaclientproducebufferhigh
+            summary: Mimir Kafka client produce buffer high.
           expr: |
             max by(cluster, namespace, instance) (
                 # New metric.
@@ -1690,6 +1805,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} reports {{ printf "%.2f" $value }} pending jobs.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirblockbuilderschedulerpendingjobs
+            summary: Mimir block builder scheduler pending jobs.
           expr: |
             sum by (cluster, namespace, instance) (cortex_blockbuilder_scheduler_pending_jobs) > 0
           for: 40m
@@ -1699,6 +1815,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} fails to compact and upload blocks.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirblockbuildercompactanduploadfailed
+            summary: Mimir block builder compact and upload failed.
           expr: |
             sum by (cluster, namespace, instance) (
               (cortex_blockbuilder_tsdb_compact_and_upload_failed_total unless present_over_time(cortex_blockbuilder_tsdb_compact_and_upload_failed_total[1h] offset 4m))
@@ -1711,6 +1828,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has not shipped any block in the last 4 hours.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirblockbuilderhasnotshippedblocks
+            summary: Mimir block builder has not shipped blocks.
           expr: |
             (min by(cluster, namespace, instance) (time() - cortex_blockbuilder_tsdb_last_successful_compact_and_upload_timestamp_seconds) > 60 * 60 * 4)
             and
@@ -1725,6 +1843,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is not running.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirblockbuilderschedulernotrunning
+            summary: Mimir block builder scheduler not running.
           expr: |
             max by (cluster, namespace, instance) (histogram_count(increase(cortex_blockbuilder_scheduler_schedule_update_seconds[5m])) == 0)
           for: 30m
@@ -1734,6 +1853,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has detected skipped data.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirblockbuilderdataskipped
+            summary: Mimir block builder data skipped.
           expr: |
             sum by (cluster, namespace, instance) (
               increase(cortex_blockbuilder_scheduler_job_gap_detected[1h])
@@ -1744,6 +1864,7 @@ groups:
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has detected a persistently failing job.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirblockbuilderpersistentjobfailure
+            summary: Mimir block builder persistent job failure.
           expr: |
             increase(cortex_blockbuilder_scheduler_persistent_job_failures_total[20m]) > 0
           labels:
@@ -1752,6 +1873,7 @@ groups:
           annotations:
             message: Mimir ingesters in {{ $labels.cluster }}/{{ $labels.namespace }}{{ if $labels.read_compartment }}/rc-{{ $labels.read_compartment }}{{ end }} have fewer ingesters consuming than active partitions.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirfeweringestersconsumingthanactivepartitions
+            summary: Mimir fewer ingesters consuming than active partitions.
           expr: |
             max by (cluster, namespace, read_compartment) (label_replace(cortex_partition_ring_partitions{name=~"ingester-partitions(-rc-[0-9]+)?", state="Active"}, "read_compartment", "$1", "name", ".*-rc-([0-9]+)"))
               >
@@ -1770,6 +1892,7 @@ groups:
           annotations:
             message: Mimir ingester partition IDs using derived tokens in {{ $labels.cluster }}/{{ $labels.namespace }} are close to the derived tokens maximum.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterpartitionsnearderivedtokensmax
+            summary: Mimir ingester partitions near derived tokens max.
           expr: |
             max by (cluster, namespace) (cortex_partition_ring_max_derived_partition_id{name=~"ingester-partitions(-rc-[0-9]+)?"}) + 1
               >
@@ -1781,6 +1904,7 @@ groups:
           annotations:
             message: Mimir ingester partition IDs using derived tokens in {{ $labels.cluster }}/{{ $labels.namespace }} are close to the derived tokens maximum.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterpartitionsnearderivedtokensmax
+            summary: Mimir ingester partitions near derived tokens max.
           expr: |
             max by (cluster, namespace) (cortex_partition_ring_max_derived_partition_id{name=~"ingester-partitions(-rc-[0-9]+)?"}) + 1
               >
@@ -1794,6 +1918,7 @@ groups:
           annotations:
             message: Mimir continuous test {{ $labels.test }} in {{ $labels.cluster }}/{{ $labels.namespace }} is not effectively running because writes are failing.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircontinuoustestnotrunningonwrites
+            summary: Mimir continuous test not running on writes.
           expr: |
             sum by(cluster, namespace, test) (rate(mimir_continuous_test_writes_failed_total[5m])) > 0
           for: 1h
@@ -1803,6 +1928,7 @@ groups:
           annotations:
             message: Mimir continuous test {{ $labels.test }} in {{ $labels.cluster }}/{{ $labels.namespace }} is not effectively running because queries are failing.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircontinuoustestnotrunningonreads
+            summary: Mimir continuous test not running on reads.
           expr: |
             sum by(cluster, namespace, test) (rate(mimir_continuous_test_queries_failed_total[5m])) > 0
           for: 1h
@@ -1812,6 +1938,7 @@ groups:
           annotations:
             message: Mimir continuous test {{ $labels.test }} in {{ $labels.cluster }}/{{ $labels.namespace }} failed when asserting query results.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircontinuoustestfailed
+            summary: Mimir continuous test failed.
           expr: |
             sum by(cluster, namespace, test) (rate(mimir_continuous_test_query_result_checks_failed_total[10m])) > 0
           labels:
