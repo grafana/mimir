@@ -41,11 +41,52 @@
       for group in groups
     ],
 
+  // Turns an alert name into a short sentence for the summary annotation,
+  // for example "MimirKVStoreFailure" into "Mimir KV store failure.".
+  // The first word (the product) and acronyms keep their case.
+  alertSummaryFromName(name)::
+    local chars = std.stringChars(name);
+    local n = std.length(chars);
+    local isUpper(c) = c >= 'A' && c <= 'Z';
+    local isLower(c) = c >= 'a' && c <= 'z';
+    local isDigit(c) = c >= '0' && c <= '9';
+    local startsWord(i) =
+      i > 0 && isUpper(chars[i]) && (
+        isLower(chars[i - 1]) || isDigit(chars[i - 1]) ||
+        (isUpper(chars[i - 1]) && i + 1 < n && isLower(chars[i + 1]))
+      );
+    local starts = [0] + [i for i in std.range(1, n - 1) if startsWord(i)];
+    local ends = starts[1:] + [n];
+    local words = [std.join('', chars[starts[w]:ends[w]]) for w in std.range(0, std.length(starts) - 1)];
+    local isAcronym(word) = std.length(word) > 1 && std.asciiUpper(word) == word;
+    // Words that the case rules above get wrong.
+    local fixups = {
+      TSDBWAL: 'TSDB WAL',
+      cpu: 'CPU',
+      gc: 'GC',
+      go: 'Go',
+      kafka: 'Kafka',
+      keda: 'KEDA',
+      zpdb: 'ZPDB',
+    };
+    local formatted = [words[0]] + [
+      local w = if isAcronym(word) then word else std.asciiLower(word);
+      std.get(fixups, w, w)
+      for word in words[1:]
+    ];
+    std.join(' ', formatted) + '.',
+
   withExtraLabelsAnnotations(groups)::
     local update_rule(rule) =
       if std.objectHas(rule, 'alert')
       then rule {
-        annotations+: $._config.alert_extra_annotations,
+        // Alerts without a summary annotation get one built from the alert name.
+        // The summary/description convention is what many notification templates
+        // and integrations expect, while these alerts carry their text in "message".
+        annotations+: (
+          if std.objectHas(rule.annotations, 'summary') then {}
+          else { summary: $.alertSummaryFromName(rule.alert) }
+        ) + $._config.alert_extra_annotations,
         labels+: $._config.alert_extra_labels,
       }
       else rule;
