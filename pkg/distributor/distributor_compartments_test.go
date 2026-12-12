@@ -29,7 +29,7 @@ import (
 	"github.com/grafana/mimir/pkg/util/testkafka"
 )
 
-const compartmentsTestTopicFormat = "comp-<read-compartment-id>"
+const compartmentsTestTopicFormat = "compartment-<read-compartment-id>"
 
 func TestDistributor_Push_ShouldSupportCompartments(t *testing.T) {
 	ctx := user.InjectOrgID(context.Background(), "user")
@@ -129,7 +129,7 @@ func TestDistributor_Push_Compartments_SoftErrorInOneCompartmentDoesNotCancelOth
 	d, kafkaCluster, compartmentTopics := prepareCompartmentsTestDistributor(t, numCompartments)
 	router := compartmentsTestRouter(numCompartments)
 
-	// metric_a and metric_c shard to two different read compartments (asserted below as a precondition),
+	// metric_a and metric_d shard to two different read compartments (asserted below as a precondition),
 	// so one compartment can fail while the other succeeds.
 	const failMetric, okMetric = "metric_a", "metric_d"
 	failCompartment := router.CompartmentForMetric("user", failMetric)
@@ -189,7 +189,7 @@ func TestDistributor_Push_Compartments_HardErrorCancelsOtherCompartments(t *test
 	d, kafkaCluster, _ := prepareCompartmentsTestDistributor(t, numCompartments)
 	router := compartmentsTestRouter(numCompartments)
 
-	// metric_a and metric_c shard to two different read compartments (asserted below as a precondition).
+	// metric_a and metric_d shard to two different read compartments (asserted below as a precondition).
 	const failMetric, slowMetric = "metric_a", "metric_d"
 	failCompartment := router.CompartmentForMetric("user", failMetric)
 	slowCompartment := router.CompartmentForMetric("user", slowMetric)

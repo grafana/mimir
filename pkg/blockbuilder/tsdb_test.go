@@ -1507,3 +1507,107 @@ func TestTSDBBuilder_BlockReloadInterval(t *testing.T) {
 		require.Equal(t, initial+1, reloads(), "blocks must be reloaded once a minute has passed")
 	})
 }
+
+func TestTSDBBuilder_InvalidNativeHistogramsDiscarded(t *testing.T) {
+	const userID = "user1"
+	const partitionID = int32(0)
+
+	limits := map[string]*validation.Limits{
+		userID: {
+			NativeHistogramsIngestionEnabled: true,
+		},
+	}
+	config, overrides := blockBuilderConfig(t, "kafka:9092", validation.NewMockTenantLimits(limits))
+
+	logger := log.NewNopLogger()
+	registry := prometheus.NewPedanticRegistry()
+	bbMetricsReg := prometheus.NewPedanticRegistry()
+	tsdbBuilderMetrics := newTSDBBuilderMetrics(bbMetricsReg)
+	tsdbMetrics := mimir_tsdb.NewTSDBMetrics(registry, logger)
+	builder := NewTSDBBuilder(partitionID, config, overrides, logger, tsdbBuilderMetrics, tsdbMetrics)
+	t.Cleanup(func() {
+		require.NoError(t, builder.Close())
+	})
+
+	ts := time.Now().UnixMilli()
+	invalidHistograms := []mimirpb.Histogram{
+		// Negative float count.
+		{
+			Timestamp: ts,
+			Schema:    0,
+			Count:     &mimirpb.Histogram_CountFloat{CountFloat: -1},
+		},
+		// NHCB with non-zero zero count.
+		{
+			Timestamp: ts,
+			Schema:    mimirpb.NativeHistogramsWithCustomBucketsSchema,
+			Count:     &mimirpb.Histogram_CountInt{CountInt: 1},
+			ZeroCount: &mimirpb.Histogram_ZeroCountInt{ZeroCountInt: 1},
+		},
+		// NHCB with non-zero zero threshold.
+		{
+			Timestamp:     ts,
+			Schema:        mimirpb.NativeHistogramsWithCustomBucketsSchema,
+			ZeroThreshold: 0.001,
+		},
+		// NHCB with negative spans.
+		{
+			Timestamp:     ts,
+			Schema:        mimirpb.NativeHistogramsWithCustomBucketsSchema,
+			NegativeSpans: []mimirpb.BucketSpan{{Offset: 0, Length: 1}},
+		},
+		// NHCB with negative buckets.
+		{
+			Timestamp:      ts,
+			Schema:         mimirpb.NativeHistogramsWithCustomBucketsSchema,
+			NegativeDeltas: []int64{1},
+		},
+		// NHCB with NaN custom bound.
+		{
+			Timestamp:    ts,
+			Schema:       mimirpb.NativeHistogramsWithCustomBucketsSchema,
+			CustomValues: []float64{math.NaN()},
+		},
+		// Exponential schema with custom bounds.
+		{
+			Timestamp:    ts,
+			Schema:       0,
+			CustomValues: []float64{1.0},
+		},
+		// Span index out of int32 range.
+		{
+			Timestamp:      ts,
+			Schema:         0,
+			Count:          &mimirpb.Histogram_CountInt{CountInt: 1},
+			PositiveSpans:  []mimirpb.BucketSpan{{Offset: math.MinInt32, Length: 1}},
+			PositiveDeltas: []int64{1},
+		},
+	}
+
+	ctx := user.InjectOrgID(t.Context(), userID)
+	req := mimirpb.WriteRequest{
+		Timeseries: []mimirpb.PreallocTimeseries{
+			{
+				TimeSeries: &mimirpb.TimeSeries{
+					Labels:     []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "bad_hist"}},
+					Histograms: invalidHistograms,
+				},
+			},
+			{
+				TimeSeries: &mimirpb.TimeSeries{
+					Labels:  []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "good_float"}},
+					Samples: floatSample(ts, 42),
+				},
+			},
+		},
+	}
+
+	require.NoError(t, builder.PushToStorageAndReleaseRequest(ctx, &req))
+
+	// Valid sample in the same request must still be ingested, while all invalid histograms are discarded.
+	db, err := builder.getOrCreateTSDB(tsdbTenant{partitionID: partitionID, tenantID: userID})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), db.Head().NumSeries())
+
+	require.Equal(t, float64(len(invalidHistograms)), testutil.ToFloat64(tsdbBuilderMetrics.processSamplesDiscarded.WithLabelValues("0")))
+}

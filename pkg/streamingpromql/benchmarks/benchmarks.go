@@ -206,6 +206,11 @@ func TestCases(metricSizes []int) []BenchCase {
 		{
 			Expr: "rate(a_X[1d])",
 		},
+		// last_over_time only looks at the last point, so this shows the per-step cost of a long range that does not
+		// depend on the function.
+		{
+			Expr: "last_over_time(a_X[1d])",
+		},
 		// Test a long range histogram. 1d slows tests down too much, so use 1h.
 		{
 			Expr: "rate(nh_X[1h])",

@@ -39,6 +39,26 @@ type Config struct {
 	Compartment0WithoutSuffix bool        `yaml:"compartment_0_without_suffix"`
 	Read                      ReadConfig  `yaml:"read"`
 	Write                     WriteConfig `yaml:"write"`
+
+	// EpochRoutersFn returns the routers of the compartment epochs in the runtime configuration. It
+	// returns nil when there are no compartment epochs.
+	EpochRoutersFn func() *EpochRouters `yaml:"-"`
+}
+
+// QueryRouters returns a function that returns the routers for queries: the routers of the
+// compartment epochs, or when there are no compartment epochs, a router for read.num-compartments at
+// all times.
+func (cfg Config) QueryRouters() func() *EpochRouters {
+	epochRoutersFn := cfg.EpochRoutersFn
+	static := NewEpochRouters(Epochs{{Type: EpochTypeStatic, ReadCompartments: cfg.Read.NumCompartments}})
+	return func() *EpochRouters {
+		if epochRoutersFn != nil {
+			if routers := epochRoutersFn(); routers != nil {
+				return routers
+			}
+		}
+		return static
+	}
 }
 
 // ReadConfig holds the configuration of the read compartments.
