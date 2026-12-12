@@ -934,6 +934,68 @@ func TestConfigValidation(t *testing.T) {
 			},
 			expectAnyError: true,
 		},
+		{
+			name: "should fail if ignore-blocks-within is greater than query-store-after in monolithic mode",
+			getTestConfig: func() *Config {
+				cfg := newDefaultConfig()
+				cfg.Target = flagext.StringSliceCSV{All}
+				cfg.Querier.QueryStoreAfter = time.Hour
+				cfg.BlocksStorage.BucketStore.IgnoreBlocksWithin = 2 * time.Hour
+				return cfg
+			},
+			expectedError: errBadIgnoreBlocksWithinConfig,
+		},
+		{
+			name: "should fail if ignore-blocks-within is equal to query-store-after when querier and store-gateway run in the same process",
+			getTestConfig: func() *Config {
+				cfg := newDefaultConfig()
+				cfg.Target = flagext.StringSliceCSV{Querier, StoreGateway}
+				cfg.Querier.QueryStoreAfter = time.Hour
+				cfg.BlocksStorage.BucketStore.IgnoreBlocksWithin = time.Hour
+				return cfg
+			},
+			expectedError: errBadIgnoreBlocksWithinConfig,
+		},
+		{
+			name: "should pass if ignore-blocks-within is lower than query-store-after in monolithic mode",
+			getTestConfig: func() *Config {
+				cfg := newDefaultConfig()
+				cfg.Target = flagext.StringSliceCSV{All}
+				cfg.Querier.QueryStoreAfter = 2 * time.Hour
+				cfg.BlocksStorage.BucketStore.IgnoreBlocksWithin = time.Hour
+				return cfg
+			},
+		},
+		{
+			name: "should pass if ignore-blocks-within is greater than query-store-after but ignore-blocks-within is disabled",
+			getTestConfig: func() *Config {
+				cfg := newDefaultConfig()
+				cfg.Target = flagext.StringSliceCSV{All}
+				cfg.Querier.QueryStoreAfter = time.Hour
+				cfg.BlocksStorage.BucketStore.IgnoreBlocksWithin = 0
+				return cfg
+			},
+		},
+		{
+			name: "should pass if ignore-blocks-within is greater than query-store-after but query-store-after is disabled",
+			getTestConfig: func() *Config {
+				cfg := newDefaultConfig()
+				cfg.Target = flagext.StringSliceCSV{All}
+				cfg.Querier.QueryStoreAfter = 0
+				cfg.BlocksStorage.BucketStore.IgnoreBlocksWithin = 2 * time.Hour
+				return cfg
+			},
+		},
+		{
+			name: "should pass if ignore-blocks-within is greater than query-store-after but querier and store-gateway run in different processes",
+			getTestConfig: func() *Config {
+				cfg := newDefaultConfig()
+				cfg.Target = flagext.StringSliceCSV{Querier}
+				cfg.Querier.QueryStoreAfter = time.Hour
+				cfg.BlocksStorage.BucketStore.IgnoreBlocksWithin = 2 * time.Hour
+				return cfg
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.getTestConfig().Validate(log.NewNopLogger())
