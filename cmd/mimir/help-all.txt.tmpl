@@ -2521,6 +2521,8 @@ Usage of ./cmd/mimir/mimir:
     	Maximum size of an active series or active native histogram series request result shard in bytes. 0 to disable. (default 419430400)
   -querier.cardinality-analysis-enabled
     	Enables endpoints used for cardinality analysis.
+  -querier.cardinality-analysis-streamed-top-n
+    	[experimental] Answer /api/v1/cardinality/label_values by merging the ingesters' answers in value order and keeping only the top values, so the querier does not hold every label value.
   -querier.cardinality-api-max-series-limit int
     	[experimental] Maximum number of series that can be requested in a single cardinality API request. (default 500)
   -querier.default-evaluation-interval duration

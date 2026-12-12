@@ -332,6 +332,7 @@ type Limits struct {
 	LabelNamesAndValuesResultsMaxSizeBytes        int  `yaml:"label_names_and_values_results_max_size_bytes" json:"label_names_and_values_results_max_size_bytes"`
 	LabelValuesMaxCardinalityLabelNamesPerRequest int  `yaml:"label_values_max_cardinality_label_names_per_request" json:"label_values_max_cardinality_label_names_per_request"`
 	CardinalityAnalysisMaxResults                 int  `yaml:"cardinality_analysis_max_results" json:"cardinality_analysis_max_results" category:"experimental"`
+	CardinalityAnalysisStreamedTopN               bool `yaml:"cardinality_analysis_streamed_top_n" json:"cardinality_analysis_streamed_top_n" category:"experimental"`
 	ActiveSeriesResultsMaxSizeBytes               int  `yaml:"active_series_results_max_size_bytes" json:"active_series_results_max_size_bytes" category:"advanced"`
 
 	// Cost attribution.
@@ -530,6 +531,7 @@ func (l *Limits) RegisterFlags(f *flag.FlagSet) {
 	f.BoolVar(&l.CardinalityAnalysisEnabled, "querier.cardinality-analysis-enabled", false, "Enables endpoints used for cardinality analysis.")
 	f.IntVar(&l.LabelValuesMaxCardinalityLabelNamesPerRequest, "querier.label-values-max-cardinality-label-names-per-request", 100, "Maximum number of label names allowed to be queried in a single /api/v1/cardinality/label_values API call.")
 	f.IntVar(&l.CardinalityAnalysisMaxResults, "querier.cardinality-api-max-series-limit", 500, "Maximum number of series that can be requested in a single cardinality API request.")
+	f.BoolVar(&l.CardinalityAnalysisStreamedTopN, "querier.cardinality-analysis-streamed-top-n", false, "Answer /api/v1/cardinality/label_values by merging the ingesters' answers in value order and keeping only the top values, so the querier does not hold every label value.")
 
 	_ = l.MaxCacheFreshness.Set("10m")
 	f.Var(&l.MaxCacheFreshness, "query-frontend.max-cache-freshness", "Most recent allowed cacheable result per-tenant, to prevent caching very recent results that might still be in flux.")
@@ -1960,6 +1962,11 @@ func (o *Overrides) NameValidationScheme(limitsKey string) model.ValidationSchem
 		return s
 	}
 	return model.LegacyValidation
+}
+
+// CardinalityAnalysisStreamedTopN returns whether label values cardinality requests use the streamed top N merge.
+func (o *Overrides) CardinalityAnalysisStreamedTopN(userID string) bool {
+	return o.getOverridesForUser(userID).CardinalityAnalysisStreamedTopN
 }
 
 // CardinalityAnalysisMaxResults returns the maximum number of results that

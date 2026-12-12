@@ -78,6 +78,10 @@ message LabelValuesCardinalityRequest {
   repeated string label_names = 1;
   repeated LabelMatcher matchers = 2;
   CountMethod count_method = 3;
+  // sorted asks for each label name's values in ascending order, in sorted_values and sorted_counts. Label names
+  // come in request order, and each message's values sort after the values of the same label name in earlier
+  // messages.
+  bool sorted = 4;
 }
 
 message LabelValuesCardinalityResponse {
@@ -87,6 +91,9 @@ message LabelValuesCardinalityResponse {
 message LabelValueSeriesCount {
   string label_name = 1;
   map<string, uint64> label_value_series = 2;
+  // Set in place of label_value_series when the request is sorted: values in ascending order and their counts.
+  repeated string sorted_values = 3;
+  repeated uint64 sorted_counts = 4;
 }
 
 message QueryRequest {
