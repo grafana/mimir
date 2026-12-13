@@ -194,15 +194,25 @@ func (l limitsMiddleware) Do(ctx context.Context, r MetricsQueryRequest) (Respon
 		}
 
 		if r.GetStart() < minStartTime {
+			newStart := minStartTime
+			if step := r.GetStep(); step > 0 {
+				if rem := (uint64(minStartTime) - uint64(r.GetStart())) % uint64(step); rem > 0 {
+					if uint64(step)-rem > uint64(r.GetEnd())-uint64(minStartTime) {
+						return NewEmptyPrometheusResponse(), nil
+					}
+					newStart += step - int64(rem)
+				}
+			}
+
 			// Replace the start time in the request.
 			level.Debug(log).Log(
 				"msg", "the start time of the query has been manipulated because of the 'max query lookback' or 'blocks retention period' setting",
 				"original", util.FormatTimeMillis(r.GetStart()),
-				"updated", util.FormatTimeMillis(minStartTime),
+				"updated", util.FormatTimeMillis(newStart),
 				"maxQueryLookback", maxQueryLookback,
 				"blocksRetentionPeriod", blocksRetentionPeriod)
 
-			r, err = r.WithStartEnd(minStartTime, r.GetEnd())
+			r, err = r.WithStartEnd(newStart, r.GetEnd())
 			if err != nil {
 				return nil, apierror.New(apierror.TypeInternal, err.Error())
 			}
