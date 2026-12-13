@@ -2,6 +2,8 @@
 
 ## main / unreleased
 
+* [FEATURE] HTTPRoute: Add support k8s Gateway API HTTPRoute #14439
+
 ### Grafana Mimir
 
 * [CHANGE] Ingest storage: Upgrade franz-go to v1.22.2. After data loss, Kafka readers keep resuming at the first record stamped at or after the last one they consumed, instead of rewinding one minute (the new franz-go default). Add the experimental `-ingest-storage.kafka.max-decompress-batch-bytes` flag. It defaults to 2147483647 bytes, the limit before franz-go v1.22; 0 uses the new franz-go default of 1 GiB. #17631
