@@ -21,6 +21,7 @@
 * [BUGFIX] Distributor: With the experimental `-distributor.merge-duplicate-timeseries` flag enabled, don't merge timeseries in a way that reorders their samples, which made the ingester drop samples as out of order. A timeseries is no longer merged into an earlier one with the same labels if a timeseries in between has the same labels but a different created timestamp, or if one of them has float samples and the other has native histograms. For example, a native histogram followed by a float staleness marker was ingested with the staleness marker first. #17664
 * [BUGFIX] Distributor: Fix pooled time series keeping references to the buffers of earlier write requests after a label was removed from them in place, for example the HA replica label, labels in `drop_labels`, or labels with empty values. Those buffers could not be garbage collected, which increased distributor memory usage when HA deduplication or `drop_labels` is in use. #17602
 * [BUGFIX] Distributor: Validate structural properties of native histograms before ingesting them. #17676
+* [BUGFIX] Ingester: Fix the ingester failing to start after a crash interrupted the deletion of a TSDB closed by `-blocks-storage.tsdb.close-idle-tsdb-timeout`. The ingester opened what was left of the TSDB, and a partly deleted WAL or block failed the startup. The ingester now renames the TSDB directory before deleting it, and at startup removes what a crash left of a renamed directory instead of opening it. #17743
 
 ### Mixin
 
