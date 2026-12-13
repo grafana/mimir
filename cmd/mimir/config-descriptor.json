@@ -6416,6 +6416,17 @@
         },
         {
           "kind": "field",
+          "name": "max_search_limit",
+          "required": false,
+          "desc": "Maximum value of the limit parameter of the experimental search API endpoints (/api/v1/search/{metric_names,label_names,label_values,metadata}). The limit parameter sets the maximum number of results in one page. A request with a larger limit fails with HTTP 400. A request without a limit uses this value when it is less than the default limit of 100. For a request with more than one tenant, the smallest non-zero value applies. 0 to disable.",
+          "fieldValue": null,
+          "fieldDefaultValue": 0,
+          "fieldFlag": "querier.max-search-limit",
+          "fieldType": "int",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
           "name": "max_cache_freshness",
           "required": false,
           "desc": "Most recent allowed cacheable result per-tenant, to prevent caching very recent results that might still be in flux.",
@@ -7894,7 +7905,7 @@
           "kind": "field",
           "name": "otel_translation_strategy",
           "required": false,
-          "desc": "Translation strategy to apply in OTLP endpoint for metric and label names. If unspecified (the default), the strategy is derived from -validation.name-validation-scheme and -distributor.otel-metric-suffixes-enabled. Supported values: \"\", UnderscoreEscapingWithSuffixes, UnderscoreEscapingWithoutSuffixes, NoUTF8EscapingWithSuffixes, NoTranslation.",
+          "desc": "Translation strategy to apply in OTLP endpoint for metric and label names. If unspecified (the default), the strategy is derived from -validation.name-validation-scheme and -distributor.otel-metric-suffixes-enabled. If specified, it determines whether metric suffixes are added, and implies UTF-8 name validation if it doesn't escape names; -distributor.otel-metric-suffixes-enabled is then ignored. Supported values: \"\", UnderscoreEscapingWithSuffixes, UnderscoreEscapingWithoutSuffixes, NoUTF8EscapingWithSuffixes, NoTranslation.",
           "fieldValue": null,
           "fieldDefaultValue": "",
           "fieldFlag": "distributor.otel-translation-strategy",
@@ -14322,6 +14333,39 @@
                   "fieldDefaultValue": 3600000000000,
                   "fieldFlag": "blocks-storage.tsdb.index-lookup-planning.statistics-collection-frequency",
                   "fieldType": "duration",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "statistics_change_check_frequency",
+                  "required": false,
+                  "desc": "How frequently to check whether a tenant's head series count has grown enough since its statistics were last collected to collect them again. 0 to disable.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 0,
+                  "fieldFlag": "blocks-storage.tsdb.index-lookup-planning.statistics-change-check-frequency",
+                  "fieldType": "duration",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "statistics_change_ratio",
+                  "required": false,
+                  "desc": "Growth of the head series count since the last statistics collection, as a ratio, at or above which statistics are collected again. For example, 0.5 collects again when the head grows to 1.5 times its size.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 0.5,
+                  "fieldFlag": "blocks-storage.tsdb.index-lookup-planning.statistics-change-ratio",
+                  "fieldType": "float",
+                  "fieldCategory": "experimental"
+                },
+                {
+                  "kind": "field",
+                  "name": "statistics_change_min_series",
+                  "required": false,
+                  "desc": "Minimum growth of the head series count since the last statistics collection for the change check to collect statistics. 0 for no minimum.",
+                  "fieldValue": null,
+                  "fieldDefaultValue": 0,
+                  "fieldFlag": "blocks-storage.tsdb.index-lookup-planning.statistics-change-min-series",
+                  "fieldType": "int",
                   "fieldCategory": "experimental"
                 }
               ],

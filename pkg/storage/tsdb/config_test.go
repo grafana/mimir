@@ -143,6 +143,28 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expectedErr: errInvalidEarlyHeadCompactionMinSeriesReduction,
 		},
+		"should fail on negative statistics change check frequency": {
+			setup: func(cfg *BlocksStorageConfig, _ *activeseries.Config) {
+				cfg.TSDB.IndexLookupPlanning.Enabled = true
+				cfg.TSDB.IndexLookupPlanning.StatisticsChangeCheckFrequency = -time.Second
+			},
+			expectedErr: errInvalidStatisticsChangeCheckFrequency,
+		},
+		"should fail on non-positive statistics change ratio when change check is enabled": {
+			setup: func(cfg *BlocksStorageConfig, _ *activeseries.Config) {
+				cfg.TSDB.IndexLookupPlanning.Enabled = true
+				cfg.TSDB.IndexLookupPlanning.StatisticsChangeCheckFrequency = 10 * time.Second
+				cfg.TSDB.IndexLookupPlanning.StatisticsChangeRatio = 0
+			},
+			expectedErr: errInvalidStatisticsChangeRatio,
+		},
+		"should not fail on zero statistics change ratio when change check is disabled": {
+			setup: func(cfg *BlocksStorageConfig, _ *activeseries.Config) {
+				cfg.TSDB.IndexLookupPlanning.Enabled = true
+				cfg.TSDB.IndexLookupPlanning.StatisticsChangeCheckFrequency = 0
+				cfg.TSDB.IndexLookupPlanning.StatisticsChangeRatio = 0
+			},
+		},
 		"should not fail on 'ignore deletion marks while querying delay' less than 'ignore deletion marks in store-gateways delay'": {
 			setup: func(cfg *BlocksStorageConfig, _ *activeseries.Config) {
 				cfg.BucketStore.IgnoreDeletionMarksWhileQueryingDelay = 120 * time.Minute

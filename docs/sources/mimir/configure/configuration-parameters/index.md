@@ -5099,6 +5099,16 @@ The `limits` block configures default and per-tenant limits imposed by component
 # CLI flag: -querier.max-label-values-limit
 [max_label_values_limit: <int> | default = 0]
 
+# (experimental) Maximum value of the limit parameter of the experimental search
+# API endpoints
+# (/api/v1/search/{metric_names,label_names,label_values,metadata}). The limit
+# parameter sets the maximum number of results in one page. A request with a
+# larger limit fails with HTTP 400. A request without a limit uses this value
+# when it is less than the default limit of 100. For a request with more than
+# one tenant, the smallest non-zero value applies. 0 to disable.
+# CLI flag: -querier.max-search-limit
+[max_search_limit: <int> | default = 0]
+
 # (advanced) Most recent allowed cacheable result per-tenant, to prevent caching
 # very recent results that might still be in flux.
 # CLI flag: -query-frontend.max-cache-freshness
@@ -5858,9 +5868,11 @@ ruler_alertmanager_client_config:
 # (experimental) Translation strategy to apply in OTLP endpoint for metric and
 # label names. If unspecified (the default), the strategy is derived from
 # -validation.name-validation-scheme and
-# -distributor.otel-metric-suffixes-enabled. Supported values: "",
-# UnderscoreEscapingWithSuffixes, UnderscoreEscapingWithoutSuffixes,
-# NoUTF8EscapingWithSuffixes, NoTranslation.
+# -distributor.otel-metric-suffixes-enabled. If specified, it determines whether
+# metric suffixes are added, and implies UTF-8 name validation if it doesn't
+# escape names; -distributor.otel-metric-suffixes-enabled is then ignored.
+# Supported values: "", UnderscoreEscapingWithSuffixes,
+# UnderscoreEscapingWithoutSuffixes, NoUTF8EscapingWithSuffixes, NoTranslation.
 # CLI flag: -distributor.otel-translation-strategy
 [otel_translation_strategy: <string> | default = ""]
 
@@ -7005,6 +7017,24 @@ tsdb:
     # in query execution optimization. 0 to disable.
     # CLI flag: -blocks-storage.tsdb.index-lookup-planning.statistics-collection-frequency
     [statistics_collection_frequency: <duration> | default = 1h]
+
+    # (experimental) How frequently to check whether a tenant's head series
+    # count has grown enough since its statistics were last collected to collect
+    # them again. 0 to disable.
+    # CLI flag: -blocks-storage.tsdb.index-lookup-planning.statistics-change-check-frequency
+    [statistics_change_check_frequency: <duration> | default = 0s]
+
+    # (experimental) Growth of the head series count since the last statistics
+    # collection, as a ratio, at or above which statistics are collected again.
+    # For example, 0.5 collects again when the head grows to 1.5 times its size.
+    # CLI flag: -blocks-storage.tsdb.index-lookup-planning.statistics-change-ratio
+    [statistics_change_ratio: <float> | default = 0.5]
+
+    # (experimental) Minimum growth of the head series count since the last
+    # statistics collection for the change check to collect statistics. 0 for no
+    # minimum.
+    # CLI flag: -blocks-storage.tsdb.index-lookup-planning.statistics-change-min-series
+    [statistics_change_min_series: <int> | default = 0]
 
   offset_catalogue:
     # (experimental) Controls the maintaining of kafka offset catalogue per

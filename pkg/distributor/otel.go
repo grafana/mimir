@@ -412,7 +412,6 @@ func newOTLPParser(
 
 		limitsKey := tenantMd.WithTenant(tenantID)
 		translationStrategy := limits.OTelTranslationStrategy(limitsKey)
-		translationHeadersApplied := false
 		if allowTranslationHeaders {
 			strategyHeader := r.Header.Get(otlpTranslationStrategyHeader)
 			suffixesHeader := r.Header.Get(otlpAddSuffixesHeader)
@@ -423,7 +422,6 @@ func newOTLPParser(
 					return 0, httpgrpc.Error(http.StatusBadRequest, err.Error())
 				}
 
-				translationHeadersApplied = true
 				// Auto-upgrade the name validation scheme if the effective
 				// translation strategy determined by the headers entails utf8
 				// and the tenant isn't already using UTF-8 validation.
@@ -432,9 +430,6 @@ func newOTLPParser(
 					*schemeOverride = &s
 				}
 			}
-		}
-		if !translationHeadersApplied {
-			validateTranslationStrategy(translationStrategy, limits, limitsKey)
 		}
 
 		pushMetrics.IncOTLPRequest(tenantID)
@@ -551,37 +546,6 @@ func applyTranslationHeaders(strategyHeader, suffixesHeader string, limits OTLPH
 		panic("limits.OTelTranslationStrategy should never return an empty string")
 	}
 	return strategy, nil
-}
-
-// validateTranslationStrategy ensures consistency between name translation strategy and name validation scheme and metric name suffix enablement.
-// Any inconsistency at this point indicates a programming error, so we panic on errors.
-func validateTranslationStrategy(translationStrategy otlptranslator.TranslationStrategyOption, limits OTLPHandlerLimits, limitsKey string) {
-	validationScheme := limits.NameValidationScheme(limitsKey)
-	switch validationScheme {
-	case model.LegacyValidation:
-		if !translationStrategy.ShouldEscape() {
-			panic(fmt.Errorf(
-				"metric and label name validation scheme is %s, but incompatible OTel translation strategy: %s",
-				validationScheme, translationStrategy,
-			))
-		}
-	case model.UTF8Validation:
-		if translationStrategy.ShouldEscape() {
-			panic(fmt.Errorf(
-				"metric and label name validation scheme is %s, but incompatible OTel translation strategy: %s",
-				validationScheme, translationStrategy,
-			))
-		}
-	default:
-		panic(fmt.Errorf("unhandled name validation scheme: %s", validationScheme))
-	}
-
-	addSuffixes := limits.OTelMetricSuffixesEnabled(limitsKey)
-	if addSuffixes && !translationStrategy.ShouldAddSuffixes() {
-		panic(fmt.Errorf("OTel metric suffixes are enabled, but incompatible OTel translation strategy: %s", translationStrategy))
-	} else if !addSuffixes && translationStrategy.ShouldAddSuffixes() {
-		panic(fmt.Errorf("OTel metric suffixes are disabled, but incompatible OTel translation strategy: %s", translationStrategy))
-	}
 }
 
 // toOtlpGRPCHTTPStatus is utilized by the OTLP endpoint.

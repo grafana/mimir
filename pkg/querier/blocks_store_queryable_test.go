@@ -1742,7 +1742,7 @@ func TestBlocksStoreQuerier_Select(t *testing.T) {
 
 			stores := &blocksStoreSetMock{mockedResponses: testData.storeSetResponses}
 			finder := &blocksFinderMock{}
-			finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(testData.finderResult, &bucketindex.Metadata{}, testData.finderErr)
+			finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(testData.finderResult, &bucketindex.Metadata{}, ulidSet(nil), testData.finderErr)
 
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
@@ -1869,7 +1869,7 @@ func TestBlocksStoreQuerier_Select_ClosedBeforeSelectFinishes(t *testing.T) {
 	finderResult := bucketindex.Blocks{
 		{ID: block},
 	}
-	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(finderResult, &bucketindex.Metadata{}, nil)
+	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(finderResult, &bucketindex.Metadata{}, ulidSet(nil), nil)
 
 	reg := prometheus.NewPedanticRegistry()
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -1929,7 +1929,7 @@ func TestBlocksStoreQuerier_ShouldReturnContextCanceledIfContextWasCanceledWhile
 
 		// Mock the blocks finder.
 		finder := &blocksFinderMock{}
-		finder.On("GetBlocks", mock.Anything, tenantID, minT, maxT).Return(bucketindex.Blocks{{ID: block1}}, &bucketindex.Metadata{}, nil)
+		finder.On("GetBlocks", mock.Anything, tenantID, minT, maxT).Return(bucketindex.Blocks{{ID: block1}}, &bucketindex.Metadata{}, ulidSet(nil), nil)
 
 		// Create a real gRPC client connecting to the gRPC server we control in this test.
 		clientCfg := grpcclient.Config{}
@@ -2166,7 +2166,7 @@ func TestBlocksStoreQuerier_Select_cancelledContext(t *testing.T) {
 			finder := &blocksFinderMock{}
 			finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 				{ID: block},
-			}, &bucketindex.Metadata{}, nil)
+			}, &bucketindex.Metadata{}, ulidSet(nil), nil)
 
 			q := &blocksStoreQuerier{
 				minT:               minT,
@@ -2743,7 +2743,7 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 				reg := prometheus.NewPedanticRegistry()
 				stores := &blocksStoreSetMock{mockedResponses: testData.storeSetResponses}
 				finder := &blocksFinderMock{}
-				finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(testData.finderResult, &bucketindex.Metadata{}, testData.finderErr)
+				finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(testData.finderResult, &bucketindex.Metadata{}, ulidSet(nil), testData.finderErr)
 
 				q := &blocksStoreQuerier{
 					minT:               minT,
@@ -2814,7 +2814,7 @@ func TestBlocksStoreQuerier_Labels(t *testing.T) {
 				finder := &blocksFinderMock{}
 				finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 					{ID: block1},
-				}, &bucketindex.Metadata{}, nil)
+				}, &bucketindex.Metadata{}, ulidSet(nil), nil)
 
 				q := &blocksStoreQuerier{
 					minT:               minT,
@@ -2886,7 +2886,7 @@ func TestBlocksStoreQuerier_SelectSortedShouldHonorQueryStoreAfter(t *testing.T)
 	for testName, testData := range tests {
 		t.Run(testName, func(t *testing.T) {
 			finder := &blocksFinderMock{}
-			finder.On("GetBlocks", mock.Anything, "user-1", mock.Anything, mock.Anything).Return(bucketindex.Blocks(nil), &bucketindex.Metadata{}, error(nil))
+			finder.On("GetBlocks", mock.Anything, "user-1", mock.Anything, mock.Anything).Return(bucketindex.Blocks(nil), &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 			const tenantID = "user-1"
 			ctx = user.InjectOrgID(ctx, tenantID)
@@ -2993,7 +2993,7 @@ func TestBlocksStoreQuerier_MaxLabelsQueryRange(t *testing.T) {
 	for testName, testData := range tests {
 		t.Run(testName, func(t *testing.T) {
 			finder := &blocksFinderMock{}
-			finder.On("GetBlocks", mock.Anything, "user-1", mock.Anything, mock.Anything).Return(bucketindex.Blocks(nil), &bucketindex.Metadata{}, error(nil))
+			finder.On("GetBlocks", mock.Anything, "user-1", mock.Anything, mock.Anything).Return(bucketindex.Blocks(nil), &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 			ctx := user.InjectOrgID(context.Background(), "user-1")
 			q := &blocksStoreQuerier{
@@ -3134,7 +3134,7 @@ func TestBlocksStoreQuerier_PromQLExecution(t *testing.T) {
 			finder.On("GetBlocks", mock.Anything, "user-1", mock.Anything, mock.Anything).Return(bucketindex.Blocks{
 				{ID: block1},
 				{ID: block2},
-			}, &bucketindex.Metadata{}, error(nil))
+			}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 			// Mock the store-gateway response, to simulate the case each block is queried from a different gateway.
 			gateway1 := &storeGatewayClientMock{remoteAddr: "1.1.1.1", mockedSeriesResponses: testData.storeGateway1Responses}
@@ -3311,9 +3311,9 @@ type blocksFinderMock struct {
 	mock.Mock
 }
 
-func (m *blocksFinderMock) GetBlocks(ctx context.Context, userID string, minT, maxT int64) (bucketindex.Blocks, *bucketindex.Metadata, error) {
+func (m *blocksFinderMock) GetBlocks(ctx context.Context, userID string, minT, maxT int64) (bucketindex.Blocks, *bucketindex.Metadata, ulidSet, error) {
 	args := m.Called(ctx, userID, minT, maxT)
-	return args.Get(0).(bucketindex.Blocks), args.Get(1).(*bucketindex.Metadata), args.Error(2)
+	return args.Get(0).(bucketindex.Blocks), args.Get(1).(*bucketindex.Metadata), args.Get(2).(ulidSet), args.Error(3)
 }
 
 type storeGatewayClientMock struct {
@@ -3835,4 +3835,63 @@ func TestCreateSeriesRequest_Limit(t *testing.T) {
 			assert.Equal(t, testData.expectedLimit, req.Limit)
 		})
 	}
+}
+
+func TestBlocksStoreQuerier_ShouldTrackQueriedBlocksWithDeletionMarks(t *testing.T) {
+	const (
+		tenantID   = "user-1"
+		metricName = "test_metric"
+		minT       = int64(10)
+		maxT       = int64(20)
+	)
+
+	var (
+		block1 = &bucketindex.Block{ID: ulid.MustNew(1, nil)}
+		block2 = &bucketindex.Block{ID: ulid.MustNew(2, nil)}
+		block3 = &bucketindex.Block{ID: ulid.MustNew(3, nil)}
+	)
+
+	ctx := user.InjectOrgID(t.Context(), tenantID)
+	ctx = limiter.AddQueryLimiterToContext(ctx, limiter.NewQueryLimiter(0, 0, 0, 0, nil))
+	ctx = limiter.ContextWithNewUnlimitedMemoryConsumptionTracker(ctx)
+
+	reg := prometheus.NewPedanticRegistry()
+	ctx = limiter.ContextWithNewSeriesLabelsDeduplicator(ctx, limiter.NewSeriesDeduplicatorMetrics(reg))
+
+	// The store set always fails, because we only care about the metrics recorded before querying store-gateways.
+	storesErr := errors.New("no store-gateway available")
+	stores := &blocksStoreSetMock{mockedResponses: []interface{}{storesErr}}
+
+	// block2 and block3 are marked for deletion but still returned by the finder, block1 is not marked.
+	finder := &blocksFinderMock{}
+	finder.On("GetBlocks", mock.Anything, tenantID, minT, maxT).Return(
+		bucketindex.Blocks{block1, block2, block3},
+		&bucketindex.Metadata{},
+		ulidSet{block2.ID: {}, block3.ID: {}},
+		nil,
+	)
+
+	q := &blocksStoreQuerier{
+		minT:               minT,
+		maxT:               maxT,
+		compartments:       []blocksStoreCompartment{{finder: finder, stores: stores}},
+		dynamicReplication: newDynamicReplication(),
+		consistency:        NewBlocksConsistency(0, nil),
+		logger:             log.NewNopLogger(),
+		metrics:            newBlocksStoreQueryableMetrics(compartments.Config{}, reg),
+		limits:             &blocksStoreLimitsMock{},
+	}
+
+	sp := &storage.SelectHints{Start: minT, End: maxT}
+	set := q.Select(ctx, true, sp, labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricName))
+	require.ErrorIs(t, set.Err(), storesErr)
+
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP cortex_querier_blocks_queried_total Number of blocks queried to satisfy query. Compared to blocks found, some blocks may have been filtered out thanks to query and compactor sharding.
+		# TYPE cortex_querier_blocks_queried_total counter
+		cortex_querier_blocks_queried_total 3
+		# HELP cortex_querier_blocks_queried_with_deletion_mark_total Number of blocks queried to satisfy query that have a deletion mark, but are still queried because the deletion mark is more recent than the ignore deletion marks delay.
+		# TYPE cortex_querier_blocks_queried_with_deletion_mark_total counter
+		cortex_querier_blocks_queried_with_deletion_mark_total 2
+	`), "cortex_querier_blocks_queried_total", "cortex_querier_blocks_queried_with_deletion_mark_total"))
 }

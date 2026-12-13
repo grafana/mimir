@@ -34,9 +34,15 @@ the other files is implemented today; this page tracks the gap.
   compartments. The selected distributor then applies the normal read-compartment sharding (see
   [Ruler](./ruler.md)).
 - A local development environment (`development/mimir-compartments`).
+- The compartment epochs configuration: every component loads and validates the compartment epochs
+  from the runtime configuration, and exports a hash of them.
+- Queries read the read compartments of each compartment epoch that their time range overlaps, from
+  the ingesters and from the store-gateways.
 
 ## Not yet addressed
 
+- The distributor doesn't route writes by the compartment epochs yet. It uses one fixed number of read
+  compartments, so the number of read compartments can't change yet.
 - Even on the write path, some things are not done yet — for example shuffle sharding and integration
   tests. There is no changelog or experimental-feature documentation entry until compartments work
   end-to-end.
