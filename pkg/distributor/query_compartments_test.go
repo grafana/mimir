@@ -188,13 +188,13 @@ func TestDistributor_getIngesterReplicationSetsForQuery_Compartments(t *testing.
 	// A query pinned to a metric name targets only the owning compartment.
 	for c := 0; c < numCompartments; c++ {
 		matchers := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricForCompartment[c])}
-		replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+		replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
 		require.NoError(t, err)
 		assert.Equal(t, []int{c}, queriedPartitions(replicationSets), "metric %q should be queried from compartment %d only", metricForCompartment[c], c)
 	}
 
 	// A query that can't be pinned fans out to all compartments.
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, nil)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), nil)
 	require.NoError(t, err)
 	assert.Equal(t, []int{0, 1}, queriedPartitions(replicationSets))
 
@@ -221,11 +221,69 @@ func TestDistributor_getIngesterReplicationSetsForQuery_Compartments(t *testing.
 
 			d, _, _ := prepareCompartmentsQueryTestDistributorWithRingStates(t, tenantID, numCompartments, ringStates)
 
-			_, err := d.getIngesterReplicationSetsForQuery(ctx, nil)
+			_, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), nil)
 			require.ErrorIs(t, err, ring.ErrTooManyUnhealthyInstances)
 			require.ErrorContains(t, err, fmt.Sprintf("read compartment %d", unhealthy))
 		})
 	}
+
+	t.Run("a query reads the read compartments of the compartment epochs that its time range overlaps", func(t *testing.T) {
+		// The metric is in read compartment 0 with 1 read compartment, and in read compartment 1 with 2.
+		movingMetric := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricForCompartment[1])}
+
+		// The distributor has a lookback period of 1 hour and a creation grace period of 10 minutes.
+		now := time.Now()
+		lastFullHour := now.Truncate(time.Hour)
+		static := func(start time.Time, readCompartments int) compartments.Epoch {
+			return compartments.Epoch{Start: start, Type: compartments.EpochTypeStatic, ReadCompartments: readCompartments}
+		}
+		migration := func(start time.Time) compartments.Epoch {
+			return compartments.Epoch{Start: start, Type: compartments.EpochTypeMigration, FromReadCompartments: 1, ToReadCompartments: 2, MigratedPercent: 50}
+		}
+
+		tests := map[string]struct {
+			epochs   compartments.Epochs
+			from, to model.Time
+			expected []int
+		}{
+			"a time range before a migration epoch": {
+				epochs:   compartments.Epochs{static(time.Time{}, 1), migration(lastFullHour)},
+				from:     model.Time(lastFullHour.Add(-30 * time.Minute).UnixMilli()),
+				to:       model.Time(lastFullHour.UnixMilli() - 1),
+				expected: []int{0},
+			},
+			"a time range in a migration epoch": {
+				epochs:   compartments.Epochs{static(time.Time{}, 1), migration(lastFullHour)},
+				from:     model.Time(lastFullHour.UnixMilli()),
+				to:       model.Time(now.UnixMilli()),
+				expected: []int{0, 1},
+			},
+			"no time range, with a compartment epoch that starts after the creation grace period": {
+				epochs:   compartments.Epochs{static(time.Time{}, 1), migration(lastFullHour.Add(2 * time.Hour))},
+				from:     model.Earliest,
+				to:       model.Latest,
+				expected: []int{0},
+			},
+			"no time range, with compartment epochs that end before the lookback period": {
+				epochs:   compartments.Epochs{static(time.Time{}, 1), migration(lastFullHour.Add(-3 * time.Hour)), static(lastFullHour.Add(-2*time.Hour), 2)},
+				from:     model.Earliest,
+				to:       model.Latest,
+				expected: []int{1},
+			},
+		}
+
+		for name, tc := range tests {
+			t.Run(name, func(t *testing.T) {
+				d, _, _ := prepareCompartmentsQueryTestDistributor(t, tenantID, numCompartments)
+				routers := compartments.NewEpochRouters(tc.epochs)
+				d.compartmentQueryRouters = func() *compartments.EpochRouters { return routers }
+
+				replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, tc.from, tc.to, now, movingMetric)
+				require.NoError(t, err)
+				assert.Equal(t, tc.expected, queriedPartitions(replicationSets))
+			})
+		}
+	})
 }
 
 // TestDistributor_QueryExemplars_Compartments verifies that the exemplars API, which accepts multiple
@@ -350,16 +408,34 @@ func TestDistributor_adjustQueryRequestLimit_Compartments(t *testing.T) {
 
 	// A fan-out query (no metric-name matcher) targets all compartments; with one active partition each,
 	// the shard size sums to numCompartments, so a larger limit is divided by it (rounded up).
-	assert.Equal(t, 5, d.adjustQueryRequestLimit(ctx, tenantID, nil, 10))
+	assert.Equal(t, 5, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, time.Now(), nil, 10))
 	// A limit not larger than the shard size is returned unchanged.
-	assert.Equal(t, numCompartments, d.adjustQueryRequestLimit(ctx, tenantID, nil, numCompartments))
+	assert.Equal(t, numCompartments, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, time.Now(), nil, numCompartments))
 	// A zero limit (no limit) is returned unchanged.
-	assert.Equal(t, 0, d.adjustQueryRequestLimit(ctx, tenantID, nil, 0))
+	assert.Equal(t, 0, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, time.Now(), nil, 0))
 
 	// A query pinned to a single compartment is divided by only that compartment's shard size (1 active
 	// partition here), so the limit is left intact rather than over-divided by the whole cluster.
 	pinned := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricForCompartment[0])}
-	assert.Equal(t, 10, d.adjustQueryRequestLimit(ctx, tenantID, pinned, 10))
+	assert.Equal(t, 10, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, time.Now(), pinned, 10))
+
+	t.Run("the limit is divided across the read compartments of the compartment epochs at the given time", func(t *testing.T) {
+		// The metric is in read compartment 0 with 1 read compartment, and in read compartments 0 and 1
+		// during the migration to 2 read compartments.
+		movingMetric := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricForCompartment[1])}
+		migrationStart := time.Now().Truncate(time.Hour).Add(time.Hour)
+		routers := compartments.NewEpochRouters(compartments.Epochs{
+			{Type: compartments.EpochTypeStatic, ReadCompartments: 1},
+			{Start: migrationStart, Type: compartments.EpochTypeMigration, FromReadCompartments: 1, ToReadCompartments: 2, MigratedPercent: 50},
+		})
+		d, _, _ := prepareCompartmentsQueryTestDistributor(t, tenantID, numCompartments)
+		d.compartmentQueryRouters = func() *compartments.EpochRouters { return routers }
+
+		// The migration epoch starts at the end of the creation grace period after the second time.
+		gracePeriod := d.limits.CreationGracePeriod(tenantID)
+		assert.Equal(t, 10, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, migrationStart.Add(-gracePeriod-time.Millisecond), movingMetric, 10))
+		assert.Equal(t, 5, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, migrationStart.Add(-gracePeriod), movingMetric, 10))
+	})
 }
 
 // assertCompartmentsHitObservation asserts the compartments-hit histogram recorded a single observation

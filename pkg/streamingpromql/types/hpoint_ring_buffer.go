@@ -4,6 +4,7 @@ package types
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/antithesishq/antithesis-sdk-go/assert"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -284,20 +285,12 @@ func (b *HPointRingBuffer) CountUntil(maxT int64) int {
 
 // CountBetween returns the number of samples in this buffer with timestamp after minT and up to and including maxT.
 func (b *HPointRingBuffer) CountBetween(minT, maxT int64) int {
-	// Why do this rather than just loop over all the elements?
-	// It's expected that most of the elements in the buffer are in the time range, so it's faster
-	// to check for points outside the range at the start and end to count how many are in the range.
+	// Few points are usually after maxT, so CountUntil searching backwards from the end is cheap.
 	countToMaxT := b.CountUntil(maxT)
 
-	if countToMaxT == 0 {
-		return 0
-	}
-
-	countAtOrBeforeMinT := 0
-
-	for countAtOrBeforeMinT < countToMaxT && b.PointAt(countAtOrBeforeMinT).T <= minT {
-		countAtOrBeforeMinT++
-	}
+	// Use the same binary search as FPointRingBuffer.CountBetween. The current caller discards the points at or before
+	// minT first, so the search finds no such points, but it costs only a few comparisons.
+	countAtOrBeforeMinT := sort.Search(countToMaxT, func(i int) bool { return b.PointAt(i).T > minT })
 
 	return countToMaxT - countAtOrBeforeMinT
 }
@@ -516,14 +509,15 @@ func (b *HPointRingBuffer) EquivalentFloatSampleCountUntil(maxT int64) int64 {
 func (b *HPointRingBuffer) EquivalentFloatSampleCountBetween(minT, maxT int64) int64 {
 	count := int64(0)
 
-	for i := range b.size {
+	// Many points can be at or before minT, so skip them with a binary search: see FPointRingBuffer.CountBetween.
+	first := sort.Search(b.size, func(i int) bool { return b.PointAt(i).T > minT })
+
+	for i := first; i < b.size; i++ {
 		p := b.PointAt(i)
 
 		if p.T > maxT {
 			// We've reached the end of the range we need to search.
 			break
-		} else if p.T <= minT {
-			continue
 		}
 
 		count += EquivalentFloatSampleCount(p.H)

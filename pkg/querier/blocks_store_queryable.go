@@ -196,9 +196,10 @@ type BlocksStoreQueryable struct {
 	// It always has at least one element (compartment 0 when compartments are disabled).
 	compartments []blocksStoreCompartment
 
-	// router narrows a query to the read compartments that can hold the selected metric names. It is nil
-	// when compartments are disabled, in which case all queries go to the single compartment.
-	router *compartments.Router
+	// routers returns the routers that narrow a query to the read compartments that can hold the selected
+	// metric names. It is nil when compartments are disabled, in which case all queries go to the single
+	// compartment.
+	routers func() *compartments.EpochRouters
 
 	consistency              *BlocksConsistency
 	logger                   log.Logger
@@ -232,15 +233,16 @@ func NewBlocksStoreQueryable(
 		return nil, errors.New("blocks storage queryable requires a store-gateway clients pool")
 	}
 
-	// The router narrows a query to the compartments owning the selected metric names; it is nil when
-	// compartments are disabled (queries then go to the single compartment). Its compartment IDs index the
-	// stores slice, so the counts must match to avoid an out-of-range access at query time.
-	var router *compartments.Router
+	// The routers narrow a query to the compartments owning the selected metric names; they are nil when
+	// compartments are disabled (queries then go to the single compartment). Their compartment IDs index the
+	// stores slice. The compartment epochs are validated against read.num-compartments, so the IDs are
+	// lower than it.
+	var routers func() *compartments.EpochRouters
 	if compartmentsCfg.Enabled {
-		router = compartments.NewRouter(compartmentsCfg.Read.NumCompartments)
-		if router.NumCompartments() != len(stores) {
-			return nil, errors.Errorf("blocks storage queryable has %d compartments but the router expects %d", len(stores), router.NumCompartments())
+		if compartmentsCfg.Read.NumCompartments != len(stores) {
+			return nil, errors.Errorf("blocks storage queryable has %d compartments but compartments read.num-compartments is %d", len(stores), compartmentsCfg.Read.NumCompartments)
 		}
+		routers = compartmentsCfg.QueryRouters()
 	}
 
 	subservices := make([]services.Service, 0, len(stores)*2+1)
@@ -258,7 +260,7 @@ func NewBlocksStoreQueryable(
 
 	q := &BlocksStoreQueryable{
 		compartments:             stores,
-		router:                   router,
+		routers:                  routers,
 		dynamicReplication:       dynamicReplication,
 		consistency:              consistency,
 		queryStoreAfter:          queryStoreAfter,
@@ -461,7 +463,7 @@ func (q *BlocksStoreQueryable) Querier(mint, maxt int64) (storage.Querier, error
 		minT:                     mint,
 		maxT:                     maxt,
 		compartments:             q.compartments,
-		router:                   q.router,
+		routers:                  q.routers,
 		dynamicReplication:       q.dynamicReplication,
 		metrics:                  q.metrics,
 		limits:                   q.limits,
@@ -475,7 +477,7 @@ func (q *BlocksStoreQueryable) Querier(mint, maxt int64) (storage.Querier, error
 type blocksStoreQuerier struct {
 	minT, maxT               int64
 	compartments             []blocksStoreCompartment
-	router                   *compartments.Router
+	routers                  func() *compartments.EpochRouters
 	dynamicReplication       storegateway.DynamicReplication
 	metrics                  *blocksStoreQueryableMetrics
 	consistency              *BlocksConsistency
@@ -545,7 +547,7 @@ func (q *blocksStoreQuerier) LabelNames(ctx context.Context, hints *storage.Labe
 		return queriedBlocks, nil
 	}
 
-	if err := q.queryCompartmentsWithConsistencyCheck(ctx, q.targetCompartments(tenantID, matchers), spanLog, minT, maxT, tenantID, nil, queryF); err != nil {
+	if err := q.queryCompartmentsWithConsistencyCheck(ctx, q.targetCompartments(tenantID, minT, maxT, matchers), spanLog, minT, maxT, tenantID, nil, queryF); err != nil {
 		return nil, nil, err
 	}
 
@@ -592,7 +594,7 @@ func (q *blocksStoreQuerier) LabelValues(ctx context.Context, name string, hints
 		return queriedBlocks, nil
 	}
 
-	if err := q.queryCompartmentsWithConsistencyCheck(ctx, q.targetCompartments(tenantID, matchers), spanLog, minT, maxT, tenantID, nil, queryF); err != nil {
+	if err := q.queryCompartmentsWithConsistencyCheck(ctx, q.targetCompartments(tenantID, minT, maxT, matchers), spanLog, minT, maxT, tenantID, nil, queryF); err != nil {
 		return nil, nil, err
 	}
 
@@ -655,7 +657,7 @@ func (q *blocksStoreQuerier) selectSorted(ctx context.Context, sp *storage.Selec
 		return queriedBlocks, nil
 	}
 
-	err = q.queryCompartmentsWithConsistencyCheck(ctx, q.targetCompartments(tenantID, matchers), spanLog, minT, maxT, tenantID, shard, queryF)
+	err = q.queryCompartmentsWithConsistencyCheck(ctx, q.targetCompartments(tenantID, minT, maxT, matchers), spanLog, minT, maxT, tenantID, shard, queryF)
 	if err != nil {
 		// Streams opened for already-queried compartments have not been handed to startBuffering yet, so
 		// close them here to avoid leaking store-gateway streams when a compartment fails.
@@ -852,14 +854,14 @@ func (q *blocksStoreQuerier) queryWithConsistencyCheck(
 	return storeGatewayQueryStats{}, err
 }
 
-// targetCompartments returns the read compartments to query for the given matchers. With compartments
-// disabled it returns the single compartment 0.
-func (q *blocksStoreQuerier) targetCompartments(tenantID string, matchers []*labels.Matcher) []int {
-	if q.router == nil {
+// targetCompartments returns the read compartments to query for the given matchers and time range, in
+// milliseconds. With compartments disabled it returns the single compartment 0.
+func (q *blocksStoreQuerier) targetCompartments(tenantID string, minT, maxT int64, matchers []*labels.Matcher) []int {
+	if q.routers == nil {
 		return []int{0}
 	}
 
-	return q.router.CompartmentsForMatchers(tenantID, matchers)
+	return q.routers().CompartmentsForMatchers(tenantID, minT, maxT, matchers)
 }
 
 // forEachCompartment runs fn for each targeted compartment. With a single target it runs inline (no
@@ -893,7 +895,7 @@ func (q *blocksStoreQuerier) forEachCompartment(ctx context.Context, targets []i
 // wrapCompartmentError annotates err with the read compartment it came from, and returns it unchanged
 // when compartments are disabled.
 func (q *blocksStoreQuerier) wrapCompartmentError(compartmentID int, err error) error {
-	if err == nil || q.router == nil {
+	if err == nil || q.routers == nil {
 		return err
 	}
 
