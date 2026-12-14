@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.3.0-rc.1
+
+### Grafana Mimir
+
+* [BUGFIX] Distributor: Validate structural properties of native histograms before ingesting them. #17763
+
 ## 3.3.0-rc.0
 
 ### Grafana Mimir
