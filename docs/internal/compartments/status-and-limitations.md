@@ -38,11 +38,14 @@ the other files is implemented today; this page tracks the gap.
   from the runtime configuration, and exports a hash of them.
 - Queries read the read compartments of each compartment epoch that their time range overlaps, from
   the ingesters and from the store-gateways.
+- The distributor routes the series of a write by the compartment epochs of their timestamps. It splits
+  a series whose timestamps are in compartment epochs that put the series into different read
+  compartments (see [Sharding](./sharding.md#changing-the-number-of-read-compartments)).
 
 ## Not yet addressed
 
-- The distributor doesn't route writes by the compartment epochs yet. It uses one fixed number of read
-  compartments, so the number of read compartments can't change yet.
+- When a split puts only exemplars of a series into a read compartment, the ingesters of that read
+  compartment drop the exemplars if they do not have the series yet.
 - Even on the write path, some things are not done yet — for example integration tests. There is no
   changelog or experimental-feature documentation entry until compartments work end-to-end.
 

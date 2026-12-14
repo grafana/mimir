@@ -41,7 +41,7 @@ func TestDistributor_CompartmentsReleaseDecodedRequestBeforeAcknowledgement(t *t
 	require.NoError(t, err)
 	var decoded mimirpb.PreallocWriteRequest
 	require.NoError(t, decoded.Unmarshal(wire))
-	cts, _ := getCompartmentTokensForWriteRequest(d.compartmentRouter, "user", &decoded.WriteRequest)
+	cts, _ := getCompartmentTokensForWriteRequest(d.compartmentRouter, d.compartmentRouters(), "user", &decoded.WriteRequest)
 	require.Len(t, cts, 3)
 
 	var releaseCount atomic.Int32
@@ -103,7 +103,7 @@ func TestDistributor_CompartmentsPreparationFailureProducesNothing(t *testing.T)
 	for i := 0; i < 64; i++ {
 		body.Timeseries = append(body.Timeseries, mockWriteRequest([]mimirpb.LabelAdapter{{Name: "__name__", Value: fmt.Sprintf("release_metric_%d", i)}}, float64(i), time.Now().UnixMilli()).Timeseries...)
 	}
-	cts, _ := getCompartmentTokensForWriteRequest(d.compartmentRouter, "user", body)
+	cts, _ := getCompartmentTokensForWriteRequest(d.compartmentRouter, d.compartmentRouters(), "user", body)
 	require.Len(t, cts, numCompartments)
 
 	var releaseCount atomic.Int32

@@ -5,6 +5,7 @@ package distributor
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -81,6 +82,47 @@ func TestDistributor_Push_ShouldSupportCompartments(t *testing.T) {
 
 	// No records land on the default topic when compartments are enabled.
 	assert.Empty(t, readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), []string{kafkaTopic}, numCompartments, time.Second))
+}
+
+func TestDistributor_Push_Compartments_ShouldSplitSeriesByCompartmentEpochs(t *testing.T) {
+	const userID = "user"
+	ctx := user.InjectOrgID(context.Background(), userID)
+
+	const numCompartments = 3
+	d, kafkaCluster, compartmentTopics := prepareCompartmentsTestDistributor(t, numCompartments)
+
+	// The compartment epoch with 3 read compartments starts at the last full hour, so it contains the
+	// current time.
+	migrationTo2Start := time.Now().Truncate(time.Hour).Add(-3 * time.Hour)
+	routers := compartmentsTestEpochRouters(migrationTo2Start)
+	d.compartmentRouters = func() *compartments.EpochRouters { return routers }
+
+	metricName := compartmentsTestMetricName(t, userID, 1, 2)
+	with1ReadCompartment := migrationTo2Start.Add(-time.Minute).UnixMilli()
+	with2ReadCompartments := migrationTo2Start.Add(time.Hour).UnixMilli()
+	with3ReadCompartments := migrationTo2Start.Add(3 * time.Hour).UnixMilli()
+
+	_, err := d.Push(ctx, &mimirpb.WriteRequest{
+		Timeseries: []mimirpb.PreallocTimeseries{
+			seriesItems{metricName: metricName, sampleTimestamps: []int64{with1ReadCompartment, with2ReadCompartments, with3ReadCompartments}}.timeseries(),
+		},
+		Metadata: []*mimirpb.MetricMetadata{{MetricFamilyName: metricName, Type: mimirpb.COUNTER}},
+	})
+	require.NoError(t, err)
+
+	// Each sample is in the read compartment of the compartment epoch of its timestamp. The metadata is
+	// in the read compartment of the compartment epoch of the current time.
+	expectedSeries := [][]seriesItems{
+		{{metricName: metricName, sampleTimestamps: []int64{with1ReadCompartment}}},
+		{{metricName: metricName, sampleTimestamps: []int64{with2ReadCompartments}}},
+		{{metricName: metricName, sampleTimestamps: []int64{with3ReadCompartments}}},
+	}
+	expectedMetadata := [][]string{nil, nil, {metricName}}
+	for compartment, topic := range compartmentTopics {
+		series, metadata := seriesAndMetadataFromRecords(t, readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), []string{topic}, numCompartments, time.Second))
+		assert.Equal(t, expectedSeries[compartment], series, "read compartment %d", compartment)
+		assert.Equal(t, expectedMetadata[compartment], metadata, "read compartment %d", compartment)
+	}
 }
 
 func TestDistributor_Push_Compartments_ShouldNotWriteToEmptyCompartments(t *testing.T) {
@@ -275,6 +317,28 @@ func metricNamesFromRecords(t testing.TB, records []*kgo.Record) []string {
 	return names
 }
 
+// seriesAndMetadataFromRecords deserializes the given Kafka records and returns the items of their
+// series and the metric names of their metadata.
+func seriesAndMetadataFromRecords(t testing.TB, records []*kgo.Record) ([]seriesItems, []string) {
+	t.Helper()
+
+	var (
+		series   []seriesItems
+		metadata []string
+	)
+	for _, record := range records {
+		parsed := mimirpb.PreallocWriteRequest{}
+		require.NoError(t, ingest.DeserializeRecordContent(record.Value, &parsed, ingest.ParseRecordVersion(record)))
+		for _, ts := range parsed.Timeseries {
+			series = append(series, seriesItemsOf(t, ts.TimeSeries))
+		}
+		for _, m := range parsed.Metadata {
+			metadata = append(metadata, m.MetricFamilyName)
+		}
+	}
+	return series, metadata
+}
+
 func readAllRecordsFromKafkaTopics(t testing.TB, kafkaAddresses []string, topics []string, numPartitions int32, timeout time.Duration) []*kgo.Record {
 	topicOffsets := make(map[string]map[int32]kgo.Offset, len(topics))
 	for _, topic := range topics {
@@ -381,4 +445,42 @@ func compartmentsTestRouter(numCompartments int) *compartments.TopicRouter {
 	return compartments.NewTopicRouter(numCompartments, func(readCompartmentID int) string {
 		return compartments.ReplaceReadCompartment(compartmentsTestTopicFormat, readCompartmentID)
 	})
+}
+
+// compartmentsTestStaticRouters returns the routers of one static compartment epoch with
+// numCompartments read compartments.
+func compartmentsTestStaticRouters(numCompartments int) *compartments.EpochRouters {
+	return compartments.NewEpochRouters(compartments.Epochs{{Type: compartments.EpochTypeStatic, ReadCompartments: numCompartments}})
+}
+
+// compartmentsTestEpochRouters returns the routers of these compartment epochs: 1 read compartment, a
+// migration to 2 read compartments from migrationTo2Start, 2 read compartments one hour later, a
+// migration to 3 read compartments two hours later, and 3 read compartments three hours later. The
+// migrations route all the series with the larger number of read compartments.
+func compartmentsTestEpochRouters(migrationTo2Start time.Time) *compartments.EpochRouters {
+	return compartments.NewEpochRouters(compartments.Epochs{
+		{Type: compartments.EpochTypeStatic, ReadCompartments: 1},
+		{Type: compartments.EpochTypeMigration, Start: migrationTo2Start, FromReadCompartments: 1, ToReadCompartments: 2, MigratedPercent: 100},
+		{Type: compartments.EpochTypeStatic, Start: migrationTo2Start.Add(time.Hour), ReadCompartments: 2},
+		{Type: compartments.EpochTypeMigration, Start: migrationTo2Start.Add(2 * time.Hour), FromReadCompartments: 2, ToReadCompartments: 3, MigratedPercent: 100},
+		{Type: compartments.EpochTypeStatic, Start: migrationTo2Start.Add(3 * time.Hour), ReadCompartments: 3},
+	})
+}
+
+// compartmentsTestMetricName returns a metric name that is in the read compartment
+// compartmentWith2ReadCompartments when there are 2 read compartments, and in the read compartment
+// compartmentWith3ReadCompartments when there are 3 read compartments.
+func compartmentsTestMetricName(t *testing.T, userID string, compartmentWith2ReadCompartments, compartmentWith3ReadCompartments int) string {
+	t.Helper()
+
+	with2ReadCompartments, with3ReadCompartments := compartments.NewRouter(2), compartments.NewRouter(3)
+	for i := 0; i < 1000; i++ {
+		metricName := "metric_" + strconv.Itoa(i)
+		if with2ReadCompartments.CompartmentForMetric(userID, metricName) == compartmentWith2ReadCompartments &&
+			with3ReadCompartments.CompartmentForMetric(userID, metricName) == compartmentWith3ReadCompartments {
+			return metricName
+		}
+	}
+	require.FailNow(t, "no metric name found", "read compartment %d with 2 read compartments and %d with 3 read compartments", compartmentWith2ReadCompartments, compartmentWith3ReadCompartments)
+	return ""
 }

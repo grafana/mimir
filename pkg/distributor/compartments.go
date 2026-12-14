@@ -3,8 +3,10 @@
 package distributor
 
 import (
+	"math"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/grafana/dskit/tenant"
 
@@ -33,34 +35,151 @@ func (ct *compartmentTokens) writeRequestIndexes(tokenIndexes []int) []int {
 	return result
 }
 
+// splitSeriesByReadCompartment splits each series of req that has samples, histograms or exemplars
+// with timestamps in compartment epochs that route the series to different read compartments. The
+// series keeps the items of the read compartment of its earliest timestamp, and its created timestamp.
+// For each other read compartment, a copy of the series without the created timestamp gets the items
+// of that read compartment. The copies are appended to req.Timeseries.
+func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID string, req *mimirpb.WriteRequest) {
+	// With one compartment epoch, all the timestamps route a series to the same read compartment.
+	if routers.NumEpochs() <= 1 {
+		return
+	}
+
+	for i, numSeries := 0, len(req.Timeseries); i < numSeries; i++ {
+		series := req.Timeseries[i].TimeSeries
+		minT, maxT, ok := seriesTimeRange(series)
+		if !ok || routers.RouterAt(minT) == routers.RouterAt(maxT) {
+			continue
+		}
+
+		metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(series.Labels)
+		var (
+			lastRouter      *compartments.Router
+			lastCompartment int
+		)
+		compartmentAt := func(t int64) int {
+			if router := routers.RouterAt(t); router != lastRouter {
+				lastRouter = router
+				lastCompartment = router.CompartmentForSeries(userID, metricName, series.Labels)
+			}
+			return lastCompartment
+		}
+
+		seriesCompartment := compartmentAt(minT)
+		var (
+			otherCompartments []int
+			found             [compartments.MaxReadCompartments]bool
+		)
+		addCompartmentAt := func(t int64) {
+			if c := compartmentAt(t); c != seriesCompartment && !found[c] {
+				found[c] = true
+				otherCompartments = append(otherCompartments, c)
+			}
+		}
+		for _, s := range series.Samples {
+			addCompartmentAt(s.TimestampMs)
+		}
+		for _, h := range series.Histograms {
+			addCompartmentAt(h.Timestamp)
+		}
+		for _, e := range series.Exemplars {
+			addCompartmentAt(e.TimestampMs)
+		}
+		if len(otherCompartments) == 0 {
+			continue
+		}
+
+		for _, c := range otherCompartments {
+			part := mimirpb.DeepCopyTimeseries(mimirpb.PreallocTimeseries{}, req.Timeseries[i], true, true)
+			part.CreatedTimestamp = 0
+			keepItemsOfReadCompartment(part.TimeSeries, c, compartmentAt)
+			req.Timeseries = append(req.Timeseries, part)
+		}
+		keepItemsOfReadCompartment(series, seriesCompartment, compartmentAt)
+		req.Timeseries[i].SamplesUpdated()
+		req.Timeseries[i].HistogramsUpdated()
+	}
+}
+
+// seriesTimeRange returns the earliest and the latest timestamp of the samples, histograms and
+// exemplars of series. It returns false when series has no samples, histograms and exemplars.
+func seriesTimeRange(series *mimirpb.TimeSeries) (minT, maxT int64, ok bool) {
+	minT, maxT = math.MaxInt64, math.MinInt64
+	for _, s := range series.Samples {
+		minT, maxT = min(minT, s.TimestampMs), max(maxT, s.TimestampMs)
+	}
+	for _, h := range series.Histograms {
+		minT, maxT = min(minT, h.Timestamp), max(maxT, h.Timestamp)
+	}
+	for _, e := range series.Exemplars {
+		minT, maxT = min(minT, e.TimestampMs), max(maxT, e.TimestampMs)
+	}
+	return minT, maxT, minT <= maxT
+}
+
+// keepItemsOfReadCompartment removes the samples, histograms and exemplars of series that compartmentAt
+// does not route to the read compartment.
+func keepItemsOfReadCompartment(series *mimirpb.TimeSeries, compartment int, compartmentAt func(t int64) int) {
+	series.Samples = slices.DeleteFunc(series.Samples, func(s mimirpb.Sample) bool {
+		return compartmentAt(s.TimestampMs) != compartment
+	})
+	series.Histograms = slices.DeleteFunc(series.Histograms, func(h mimirpb.Histogram) bool {
+		return compartmentAt(h.Timestamp) != compartment
+	})
+	series.Exemplars = slices.DeleteFunc(series.Exemplars, func(e mimirpb.Exemplar) bool {
+		return compartmentAt(e.TimestampMs) != compartment
+	})
+}
+
+// seriesReadCompartment returns the read compartment of series. The series must have been split by
+// splitSeriesByReadCompartment, so all its timestamps route it to the same read compartment. A series
+// without samples, histograms and exemplars uses the compartment epoch of now, in milliseconds.
+func seriesReadCompartment(routers *compartments.EpochRouters, userID string, series *mimirpb.TimeSeries, now int64) int {
+	t := now
+	switch {
+	case len(series.Samples) > 0:
+		t = series.Samples[0].TimestampMs
+	case len(series.Histograms) > 0:
+		t = series.Histograms[0].Timestamp
+	case len(series.Exemplars) > 0:
+		t = series.Exemplars[0].TimestampMs
+	}
+
+	// UnsafeMetricNameFromLabelAdapters returns a reference into the pooled request buffer. It is
+	// safe here because CompartmentForSeries only hashes the string and never retains it. A missing
+	// __name__ yields an empty metric name, which deterministically maps to a compartment.
+	metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(series.Labels)
+	return routers.RouterAt(t).CompartmentForSeries(userID, metricName, series.Labels)
+}
+
 // getCompartmentTokensForWriteRequest groups the request's series and metadata by read compartment,
 // computing the partition-ring token of each item. It is only called when compartments are enabled
-// (router is never nil).
+// (topicRouter is never nil). The series must have been split by splitSeriesByReadCompartment.
+// Metadata has no timestamp, so it uses the compartment epoch of the current time.
 //
 // It returns the grouped tokens and the index at which metadata starts in the combined series+metadata
 // index space (i.e. len(req.Timeseries)).
-func getCompartmentTokensForWriteRequest(router *compartments.TopicRouter, userID string, req *mimirpb.WriteRequest) ([]compartmentTokens, int) {
+func getCompartmentTokensForWriteRequest(topicRouter *compartments.TopicRouter, routers *compartments.EpochRouters, userID string, req *mimirpb.WriteRequest) ([]compartmentTokens, int) {
 	initialMetadataIndex := len(req.Timeseries)
+	now := time.Now().UnixMilli()
 
-	numCompartments := router.NumCompartments()
+	numCompartments := topicRouter.NumCompartments()
 	byCompartment := make([]compartmentTokens, numCompartments)
 	for c := range byCompartment {
 		byCompartment[c].compartmentID = c
-		byCompartment[c].topic = router.TopicForCompartment(c)
+		byCompartment[c].topic = topicRouter.TopicForCompartment(c)
 	}
 
 	for i, ts := range req.Timeseries {
-		// UnsafeMetricNameFromLabelAdapters returns a reference into the pooled request buffer. It is
-		// safe here because CompartmentForSeries only hashes the string and never retains it. A missing
-		// __name__ yields an empty metric name, which deterministically maps to a compartment.
-		metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(ts.Labels)
-		ct := &byCompartment[router.CompartmentForSeries(userID, metricName, ts.Labels)]
+		ct := &byCompartment[seriesReadCompartment(routers, userID, ts.TimeSeries, now)]
 		ct.indexes = append(ct.indexes, i)
 		ct.tokens = append(ct.tokens, tokenForLabels(userID, ts.Labels))
 	}
 
+	metadataRouter := routers.RouterAt(now)
 	for i, m := range req.Metadata {
-		ct := &byCompartment[router.CompartmentForMetric(userID, m.MetricFamilyName)]
+		ct := &byCompartment[metadataRouter.CompartmentForMetric(userID, m.MetricFamilyName)]
 		ct.indexes = append(ct.indexes, initialMetadataIndex+i)
 		ct.tokens = append(ct.tokens, tokenForMetadata(userID, m.MetricFamilyName))
 	}
@@ -88,10 +207,12 @@ var groupSeriesHashesScratchPool = sync.Pool{
 }
 
 // groupSeriesHashesByReadCompartment groups seriesHashes by the read compartment of each series in
-// timeseries. Each group is treated by the usage-tracker client as a separate user. The groups are
-// ordered by ascending compartment ID and share one backing array for the hashes.
-func groupSeriesHashesByReadCompartment(router *compartments.TopicRouter, compartmentsCfg compartments.Config, userID string, metadata tenant.Metadata, timeseries []mimirpb.PreallocTimeseries, seriesHashes []uint64) []usagetrackerclient.UserSeries {
-	numCompartments := router.NumCompartments()
+// timeseries. The series must have been split by splitSeriesByReadCompartment. Each group is treated by
+// the usage-tracker client as a separate user. The groups are ordered by ascending compartment ID and
+// share one backing array for the hashes.
+func groupSeriesHashesByReadCompartment(routers *compartments.EpochRouters, compartmentsCfg compartments.Config, userID string, metadata tenant.Metadata, timeseries []mimirpb.PreallocTimeseries, seriesHashes []uint64) []usagetrackerclient.UserSeries {
+	numCompartments := compartmentsCfg.Read.NumCompartments
+	now := time.Now().UnixMilli()
 
 	scratch := groupSeriesHashesScratchPool.Get().(*groupSeriesHashesScratch)
 	defer groupSeriesHashesScratchPool.Put(scratch)
@@ -103,8 +224,7 @@ func groupSeriesHashesByReadCompartment(router *compartments.TopicRouter, compar
 	// compartment.
 	clear(offsets)
 	for i, ts := range timeseries {
-		metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(ts.Labels)
-		compartment := router.CompartmentForSeries(userID, metricName, ts.Labels)
+		compartment := seriesReadCompartment(routers, userID, ts.TimeSeries, now)
 		seriesCompartments[i] = uint8(compartment)
 		offsets[compartment]++
 	}

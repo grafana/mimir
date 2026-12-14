@@ -5,7 +5,9 @@ package distributor
 import (
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/grafana/dskit/tenant"
 	"github.com/prometheus/common/model"
@@ -15,6 +17,8 @@ import (
 	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/usagetracker/usagetrackerclient"
+	"github.com/grafana/mimir/pkg/util/extract"
+	util_test "github.com/grafana/mimir/pkg/util/test"
 )
 
 func TestCompartmentTokens_WriteRequestIndexes(t *testing.T) {
@@ -58,7 +62,7 @@ func TestGetCompartmentTokensForWriteRequest(t *testing.T) {
 	t.Run("groups items by compartment, keeping series+metadata of a metric together", func(t *testing.T) {
 		router := compartmentsTestRouter(3)
 
-		cts, initialMetadataIndex := getCompartmentTokensForWriteRequest(router, userID, req)
+		cts, initialMetadataIndex := getCompartmentTokensForWriteRequest(router, compartmentsTestStaticRouters(3), userID, req)
 		assert.Equal(t, 3, initialMetadataIndex)
 
 		seenIndexes := map[int]bool{}
@@ -90,7 +94,7 @@ func TestGetCompartmentTokensForWriteRequest(t *testing.T) {
 			},
 		}
 
-		cts, _ := getCompartmentTokensForWriteRequest(compartmentsTestRouter(3), userID, noNameReq)
+		cts, _ := getCompartmentTokensForWriteRequest(compartmentsTestRouter(3), compartmentsTestStaticRouters(3), userID, noNameReq)
 
 		total := 0
 		for _, ct := range cts {
@@ -98,6 +102,158 @@ func TestGetCompartmentTokensForWriteRequest(t *testing.T) {
 		}
 		assert.Equal(t, 1, total)
 	})
+
+	t.Run("series use the compartment epoch of their timestamps and metadata uses the compartment epoch of the current time", func(t *testing.T) {
+		// The compartment epoch with 3 read compartments starts at the last full hour, so it contains the
+		// current time.
+		migrationTo2Start := time.Now().Truncate(time.Hour).Add(-3 * time.Hour)
+		metricName := compartmentsTestMetricName(t, userID, 1, 2)
+		epochsReq := &mimirpb.WriteRequest{
+			Timeseries: []mimirpb.PreallocTimeseries{
+				seriesItems{metricName: metricName, sampleTimestamps: []int64{migrationTo2Start.Add(-time.Minute).UnixMilli()}}.timeseries(),
+				seriesItems{metricName: metricName, sampleTimestamps: []int64{migrationTo2Start.UnixMilli()}}.timeseries(),
+			},
+			Metadata: []*mimirpb.MetricMetadata{{MetricFamilyName: metricName, Type: mimirpb.COUNTER}},
+		}
+
+		cts, initialMetadataIndex := getCompartmentTokensForWriteRequest(compartmentsTestRouter(3), compartmentsTestEpochRouters(migrationTo2Start), userID, epochsReq)
+		assert.Equal(t, 2, initialMetadataIndex)
+
+		indexesByCompartment := map[int][]int{}
+		for _, ct := range cts {
+			indexesByCompartment[ct.compartmentID] = ct.indexes
+		}
+		assert.Equal(t, map[int][]int{0: {0}, 1: {1}, 2: {2}}, indexesByCompartment)
+	})
+}
+
+func TestSplitSeriesByReadCompartment(t *testing.T) {
+	const userID = "user-1"
+	migrationTo2Start := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
+	routers := compartmentsTestEpochRouters(migrationTo2Start)
+
+	// movingMetric moves to the new read compartment at each migration. stayingMetric is always in read
+	// compartment 0.
+	movingMetric := compartmentsTestMetricName(t, userID, 1, 2)
+	stayingMetric := compartmentsTestMetricName(t, userID, 0, 0)
+
+	var (
+		with1ReadCompartment  = migrationTo2Start.Add(-time.Minute).UnixMilli()
+		migrationTo2          = migrationTo2Start.UnixMilli()
+		with2ReadCompartments = migrationTo2Start.Add(time.Hour).UnixMilli()
+		migrationTo3          = migrationTo2Start.Add(2 * time.Hour).UnixMilli()
+		with3ReadCompartments = migrationTo2Start.Add(3 * time.Hour).UnixMilli()
+	)
+
+	testCases := map[string]struct {
+		series []seriesItems
+		// expectedSeries is series when it is nil.
+		expectedSeries       []seriesItems
+		expectedCompartments []int
+	}{
+		"a series with all its timestamps in one compartment epoch is not split": {
+			series:               []seriesItems{{metricName: movingMetric, sampleTimestamps: []int64{with2ReadCompartments, with2ReadCompartments + 1}}},
+			expectedCompartments: []int{1},
+		},
+		"a series is not split when its compartment epochs route it to the same read compartment": {
+			series:               []seriesItems{{metricName: movingMetric, sampleTimestamps: []int64{migrationTo2, with2ReadCompartments}}},
+			expectedCompartments: []int{1},
+		},
+		"a series of a metric name that does not move is not split": {
+			series:               []seriesItems{{metricName: stayingMetric, sampleTimestamps: []int64{with1ReadCompartment, with2ReadCompartments, with3ReadCompartments}}},
+			expectedCompartments: []int{0},
+		},
+		"a series without samples, histograms and exemplars is not split": {
+			series:               []seriesItems{{metricName: movingMetric}},
+			expectedCompartments: []int{2},
+		},
+		"a series is split into the read compartments of the compartment epochs of its timestamps": {
+			series: []seriesItems{{
+				metricName:          movingMetric,
+				createdTimestamp:    with1ReadCompartment - 1000,
+				sampleTimestamps:    []int64{with1ReadCompartment, migrationTo2, migrationTo3},
+				histogramTimestamps: []int64{with1ReadCompartment, migrationTo2 + 1},
+				exemplarTimestamps:  []int64{migrationTo2, migrationTo3 + 1},
+			}},
+			expectedSeries: []seriesItems{
+				{metricName: movingMetric, createdTimestamp: with1ReadCompartment - 1000, sampleTimestamps: []int64{with1ReadCompartment}, histogramTimestamps: []int64{with1ReadCompartment}},
+				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo2}, histogramTimestamps: []int64{migrationTo2 + 1}, exemplarTimestamps: []int64{migrationTo2}},
+				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo3}, exemplarTimestamps: []int64{migrationTo3 + 1}},
+			},
+			expectedCompartments: []int{0, 1, 2},
+		},
+		"the series keeps the read compartment of its earliest timestamp and its created timestamp": {
+			series: []seriesItems{{metricName: movingMetric, createdTimestamp: with1ReadCompartment - 1000, sampleTimestamps: []int64{migrationTo2, with1ReadCompartment}}},
+			expectedSeries: []seriesItems{
+				{metricName: movingMetric, createdTimestamp: with1ReadCompartment - 1000, sampleTimestamps: []int64{with1ReadCompartment}},
+				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo2}},
+			},
+			expectedCompartments: []int{0, 1},
+		},
+		"a part of a series can have only exemplars": {
+			series: []seriesItems{{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment}, exemplarTimestamps: []int64{migrationTo2}}},
+			expectedSeries: []seriesItems{
+				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment}},
+				{metricName: movingMetric, exemplarTimestamps: []int64{migrationTo2}},
+			},
+			expectedCompartments: []int{0, 1},
+		},
+		"the parts of a series are appended after the other series": {
+			series: []seriesItems{
+				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment, migrationTo2}},
+				{metricName: stayingMetric, sampleTimestamps: []int64{with1ReadCompartment}},
+			},
+			expectedSeries: []seriesItems{
+				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment}},
+				{metricName: stayingMetric, sampleTimestamps: []int64{with1ReadCompartment}},
+				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo2}},
+			},
+			expectedCompartments: []int{0, 0, 1},
+		},
+	}
+
+	for testName, testData := range testCases {
+		t.Run(testName, func(t *testing.T) {
+			req := &mimirpb.WriteRequest{}
+			for _, series := range testData.series {
+				req.Timeseries = append(req.Timeseries, series.timeseries())
+			}
+
+			// Like in a push, each unmarshalled series keeps its marshalled data.
+			marshalled, err := req.Marshal()
+			require.NoError(t, err)
+			var unmarshalled mimirpb.PreallocWriteRequest
+			require.NoError(t, unmarshalled.Unmarshal(marshalled))
+
+			splitSeriesByReadCompartment(routers, userID, &unmarshalled.WriteRequest)
+
+			// All the timestamps of a series route it to the read compartment of the series.
+			require.Len(t, unmarshalled.Timeseries, len(testData.expectedCompartments))
+			for i, ts := range unmarshalled.Timeseries {
+				assert.Equal(t, testData.expectedCompartments[i], seriesReadCompartment(routers, userID, ts.TimeSeries, with3ReadCompartments))
+				items := seriesItemsOf(t, ts.TimeSeries)
+				for _, timestamp := range slices.Concat(items.sampleTimestamps, items.histogramTimestamps, items.exemplarTimestamps) {
+					assert.Equal(t, testData.expectedCompartments[i], routers.RouterAt(timestamp).CompartmentForSeries(userID, items.metricName, ts.Labels))
+				}
+			}
+
+			// The marshalled request has the split series.
+			remarshalled, err := unmarshalled.Marshal()
+			require.NoError(t, err)
+			var result mimirpb.WriteRequest
+			require.NoError(t, result.Unmarshal(remarshalled))
+			var actualSeries []seriesItems
+			for _, ts := range result.Timeseries {
+				actualSeries = append(actualSeries, seriesItemsOf(t, ts.TimeSeries))
+			}
+
+			expectedSeries := testData.expectedSeries
+			if expectedSeries == nil {
+				expectedSeries = testData.series
+			}
+			assert.Equal(t, expectedSeries, actualSeries)
+		})
+	}
 }
 
 func TestGroupSeriesHashesByReadCompartment(t *testing.T) {
@@ -133,7 +289,79 @@ func TestGroupSeriesHashesByReadCompartment(t *testing.T) {
 	require.Greater(t, len(expectedGroups), 1)
 	require.Less(t, len(expectedGroups), numCompartments)
 
-	assert.Equal(t, expectedGroups, groupSeriesHashesByReadCompartment(router, compartments.Config{}, userID, metadata, timeseries, seriesHashes))
+	routers := compartmentsTestStaticRouters(numCompartments)
+	compartmentsCfg := compartments.Config{Read: compartments.ReadConfig{NumCompartments: numCompartments}}
+	assert.Equal(t, expectedGroups, groupSeriesHashesByReadCompartment(routers, compartmentsCfg, userID, metadata, timeseries, seriesHashes))
 	// The second call can get the scratch buffers that the first call returned to the pool.
-	assert.Equal(t, expectedGroups, groupSeriesHashesByReadCompartment(router, compartments.Config{}, userID, metadata, timeseries, seriesHashes))
+	assert.Equal(t, expectedGroups, groupSeriesHashesByReadCompartment(routers, compartmentsCfg, userID, metadata, timeseries, seriesHashes))
+}
+
+func TestGroupSeriesHashesByReadCompartment_CompartmentEpochs(t *testing.T) {
+	const userID = "user-1"
+	metadata := tenant.NewMetadata(":source=test")
+	migrationTo2Start := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
+	metricName := compartmentsTestMetricName(t, userID, 1, 2)
+
+	// The parts of a split series have the same hash. Each part is tracked in its read compartment.
+	const hash = 100
+	timeseries := []mimirpb.PreallocTimeseries{
+		seriesItems{metricName: metricName, sampleTimestamps: []int64{migrationTo2Start.Add(-time.Minute).UnixMilli()}}.timeseries(),
+		seriesItems{metricName: metricName, sampleTimestamps: []int64{migrationTo2Start.UnixMilli()}}.timeseries(),
+		seriesItems{metricName: metricName, sampleTimestamps: []int64{migrationTo2Start.Add(2 * time.Hour).UnixMilli()}}.timeseries(),
+	}
+	expectedGroups := []usagetrackerclient.UserSeries{
+		{UserID: userID + ":rc=0:source=test", Series: []uint64{hash}},
+		{UserID: userID + ":rc=1:source=test", Series: []uint64{hash}},
+		{UserID: userID + ":rc=2:source=test", Series: []uint64{hash}},
+	}
+
+	compartmentsCfg := compartments.Config{Read: compartments.ReadConfig{NumCompartments: 3}}
+	assert.Equal(t, expectedGroups, groupSeriesHashesByReadCompartment(compartmentsTestEpochRouters(migrationTo2Start), compartmentsCfg, userID, metadata, timeseries, []uint64{hash, hash, hash}))
+}
+
+// seriesItems holds the metric name of a series, its created timestamp, and the timestamps of its
+// samples, histograms and exemplars.
+type seriesItems struct {
+	metricName          string
+	createdTimestamp    int64
+	sampleTimestamps    []int64
+	histogramTimestamps []int64
+	exemplarTimestamps  []int64
+}
+
+// timeseries returns a series with the metric name, the created timestamp, and samples, histograms and
+// exemplars at the timestamps of s.
+func (s seriesItems) timeseries() mimirpb.PreallocTimeseries {
+	ts := makeTimeseries([]string{model.MetricNameLabel, s.metricName}, nil, nil, nil)
+	ts.CreatedTimestamp = s.createdTimestamp
+	for _, t := range s.sampleTimestamps {
+		ts.Samples = append(ts.Samples, mimirpb.Sample{TimestampMs: t, Value: 1})
+	}
+	for _, t := range s.histogramTimestamps {
+		ts.Histograms = append(ts.Histograms, mimirpb.FromHistogramToHistogramProto(t, util_test.GenerateTestHistogram(1)))
+	}
+	for _, t := range s.exemplarTimestamps {
+		ts.Exemplars = append(ts.Exemplars, mimirpb.Exemplar{Labels: []mimirpb.LabelAdapter{{Name: "trace_id", Value: "1"}}, Value: 1, TimestampMs: t})
+	}
+	return ts
+}
+
+// seriesItemsOf returns the metric name of ts, its created timestamp, and the timestamps of its
+// samples, histograms and exemplars.
+func seriesItemsOf(t testing.TB, ts *mimirpb.TimeSeries) seriesItems {
+	t.Helper()
+
+	metricName, err := extract.UnsafeMetricNameFromLabelAdapters(ts.Labels)
+	require.NoError(t, err)
+	s := seriesItems{metricName: strings.Clone(string(metricName)), createdTimestamp: ts.CreatedTimestamp}
+	for _, sample := range ts.Samples {
+		s.sampleTimestamps = append(s.sampleTimestamps, sample.TimestampMs)
+	}
+	for _, h := range ts.Histograms {
+		s.histogramTimestamps = append(s.histogramTimestamps, h.Timestamp)
+	}
+	for _, e := range ts.Exemplars {
+		s.exemplarTimestamps = append(s.exemplarTimestamps, e.TimestampMs)
+	}
+	return s
 }

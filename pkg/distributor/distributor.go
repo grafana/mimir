@@ -234,11 +234,13 @@ type Distributor struct {
 	// always uses compartment 0 (that is also the only ring when compartments are disabled).
 	partitionInstanceRings *ring.PartitionInstanceRings
 
-	// compartmentRouter shards series to read compartments. Nil when compartments are disabled.
+	// compartmentRouter holds the Kafka topic of each read compartment. Nil when compartments are
+	// disabled.
 	compartmentRouter *compartments.TopicRouter
-	// compartmentQueryRouters returns the routers that find the read compartments of a query. Nil when
-	// compartments are disabled.
-	compartmentQueryRouters func() *compartments.EpochRouters
+	// compartmentRouters returns the routers of the compartment epochs, which shard the series of a
+	// write to read compartments and find the read compartments of a query. Nil when compartments are
+	// disabled.
+	compartmentRouters func() *compartments.EpochRouters
 	// maxReadCompartmentTenantMetadataLength is the maximum length of the tenant metadata of a push
 	// when compartments are enabled. It leaves room for the read compartment key-value pair.
 	maxReadCompartmentTenantMetadataLength int
@@ -854,7 +856,7 @@ func New(cfg Config, clientConfig ingester_client.Config, limits *validation.Ove
 			writerKafkaCfg = writerKafkaCfg.WriteCompartmentConfig(cfg.WriteCompartmentID)
 
 			d.compartmentRouter = compartments.NewTopicRouter(cfg.Compartments.Read.NumCompartments, cfg.IngestStorageConfig.KafkaConfig.ReadCompartmentTopic)
-			d.compartmentQueryRouters = cfg.Compartments.QueryRouters()
+			d.compartmentRouters = cfg.Compartments.Routers()
 			d.maxReadCompartmentTenantMetadataLength = compartments.MaxTenantMetadataLength(cfg.Compartments.Read.NumCompartments)
 
 			d.queryIngesterCompartmentsHit = promauto.With(reg).NewHistogram(prometheus.HistogramOpts{
@@ -1234,8 +1236,9 @@ func (d *Distributor) wrapPushWithMiddlewares(next PushFunc) PushFunc {
 	middlewares = append(middlewares, d.prePushSortAndFilterMiddleware)
 	middlewares = append(middlewares, d.prePushMergeMiddleware)
 	middlewares = append(middlewares, d.prePushValidationMiddleware)
-	middlewares = append(middlewares, d.cfg.PushWrappers...)             // TODO GEM has a BI middleware. It should probably be applied after prePushMaxSeriesLimitMiddleware
-	middlewares = append(middlewares, d.prePushMaxSeriesLimitMiddleware) // Should be the very last, to enforce the max series limit on top of all filtering, relabelling and other changes (e.g. GEM aggregations) previous middlewares could do
+	middlewares = append(middlewares, d.cfg.PushWrappers...)                           // TODO GEM has a BI middleware. It should probably be applied after prePushMaxSeriesLimitMiddleware
+	middlewares = append(middlewares, d.prePushSplitSeriesByReadCompartmentMiddleware) // Should run after all the middlewares that change the series, and before prePushMaxSeriesLimitMiddleware, which tracks each part of a split series in its read compartment
+	middlewares = append(middlewares, d.prePushMaxSeriesLimitMiddleware)               // Should be the very last, to enforce the max series limit on top of all filtering, relabelling and other changes (e.g. GEM aggregations) previous middlewares could do
 
 	for ix := len(middlewares) - 1; ix >= 0; ix-- {
 		next = middlewares[ix](next)
@@ -1865,6 +1868,30 @@ func (d *Distributor) logLabelValueTooLongSummaries(userID string, valueTooLongS
 
 }
 
+// prePushSplitSeriesByReadCompartmentMiddleware splits each series that has samples, histograms or
+// exemplars in more than one read compartment when compartments are enabled. Then each part of the
+// series goes to the read compartment of the compartment epochs of its timestamps.
+func (d *Distributor) prePushSplitSeriesByReadCompartmentMiddleware(next PushFunc) PushFunc {
+	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) error {
+		if d.compartmentRouter == nil {
+			return next(ctx, pushReq)
+		}
+
+		req, err := pushReq.WriteRequest()
+		if err != nil {
+			return err
+		}
+
+		userID, err := tenant.TenantID(ctx)
+		if err != nil {
+			return err
+		}
+
+		splitSeriesByReadCompartment(d.compartmentRouters(), userID, req)
+		return next(ctx, pushReq)
+	})
+}
+
 // prePushMaxSeriesLimitMiddleware enforces the per-tenant max series limit when the usage-tracker service is enabled.
 func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) error {
@@ -1913,7 +1940,7 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 		if d.compartmentRouter == nil {
 			trackedAsync, rejectedHashes, err = d.trackTenantSeries(ctx, limitsKey, seriesHashes)
 		} else {
-			seriesHashesByReadCompartment := groupSeriesHashesByReadCompartment(d.compartmentRouter, d.cfg.Compartments, userID, metadata, req.Timeseries, seriesHashes)
+			seriesHashesByReadCompartment := groupSeriesHashesByReadCompartment(d.compartmentRouters(), d.cfg.Compartments, userID, metadata, req.Timeseries, seriesHashes)
 			trackedAsync, rejectedHashes, err = d.trackReadCompartmentSeries(ctx, seriesHashesByReadCompartment)
 		}
 		if err != nil {
@@ -2667,7 +2694,7 @@ func (d *Distributor) sendWriteRequestToPartitions(ctx context.Context, tenantID
 func (d *Distributor) sendWriteRequestToCompartments(ctx context.Context, tenantID string, partitionSubrings []*ring.ActivePartitionBatchRing, req *mimirpb.WriteRequest, remoteRequestContext func() context.Context, releaseRequest, cleanup func()) error {
 	defer cleanup()
 
-	cts, initialMetadataIndex := getCompartmentTokensForWriteRequest(d.compartmentRouter, tenantID, req)
+	cts, initialMetadataIndex := getCompartmentTokensForWriteRequest(d.compartmentRouter, d.compartmentRouters(), tenantID, req)
 
 	// errgroup.WithContext cancels writeCtx as soon as any compartment returns a hard error, so the
 	// remaining compartments stop waiting on their in-flight ProduceSync instead of blocking until the

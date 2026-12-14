@@ -68,6 +68,11 @@ func (r *EpochRouters) RouterAt(t int64) *Router {
 	return r.epochs[r.epochAt(t)].router
 }
 
+// NumEpochs returns the number of compartment epochs. It is at least 1.
+func (r *EpochRouters) NumEpochs() int {
+	return len(r.epochs)
+}
+
 // epochAt returns the index of the compartment epoch that contains the timestamp t, in milliseconds.
 func (r *EpochRouters) epochAt(t int64) int {
 	// The first start is math.MinInt64, so the result is never negative.

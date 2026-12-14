@@ -121,22 +121,33 @@ func TestEpochRouters_RouterAt(t *testing.T) {
 	})
 }
 
-func TestConfig_QueryRouters(t *testing.T) {
+func TestEpochRouters_NumEpochs(t *testing.T) {
+	migrationStart := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
+
+	assert.Equal(t, 1, NewEpochRouters(Epochs{{Type: EpochTypeStatic, ReadCompartments: 2}}).NumEpochs())
+	assert.Equal(t, 3, NewEpochRouters(Epochs{
+		{Type: EpochTypeStatic, ReadCompartments: 2},
+		{Start: migrationStart, Type: EpochTypeMigration, FromReadCompartments: 2, ToReadCompartments: 4, MigratedPercent: 50},
+		{Start: migrationStart.Add(time.Hour), Type: EpochTypeStatic, ReadCompartments: 4},
+	}).NumEpochs())
+}
+
+func TestConfig_Routers(t *testing.T) {
 	const userID = "user-1"
 	cfg := Config{Enabled: true, Read: ReadConfig{NumCompartments: 4}}
 	epochRouters := NewEpochRouters(Epochs{{Type: EpochTypeStatic, ReadCompartments: 2}})
 
 	t.Run("without compartment epochs the routers use read.num-compartments", func(t *testing.T) {
-		assert.Equal(t, []int{0, 1, 2, 3}, cfg.QueryRouters()().CompartmentsForMatchers(userID, 0, 0, nil))
+		assert.Equal(t, []int{0, 1, 2, 3}, cfg.Routers()().CompartmentsForMatchers(userID, 0, 0, nil))
 
 		cfg := cfg
 		cfg.EpochRoutersFn = func() *EpochRouters { return nil }
-		assert.Equal(t, []int{0, 1, 2, 3}, cfg.QueryRouters()().CompartmentsForMatchers(userID, 0, 0, nil))
+		assert.Equal(t, []int{0, 1, 2, 3}, cfg.Routers()().CompartmentsForMatchers(userID, 0, 0, nil))
 	})
 
 	t.Run("with compartment epochs the routers are the routers of the compartment epochs", func(t *testing.T) {
 		cfg := cfg
 		cfg.EpochRoutersFn = func() *EpochRouters { return epochRouters }
-		require.Same(t, epochRouters, cfg.QueryRouters()())
+		require.Same(t, epochRouters, cfg.Routers()())
 	})
 }
