@@ -34,6 +34,7 @@ func TestMimirReadRoutes(t *testing.T) {
 		"/api/v1/search/metric_names",
 		"/api/v1/search/label_names",
 		"/api/v1/search/label_values",
+		"/api/v1/search/metadata",
 	}
 
 	for _, tc := range []struct {

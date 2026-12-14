@@ -94,6 +94,9 @@ func (p *ProxyEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		go p.executeBackendRequests(r, backends, resCh, func(res *http.Response) error {
 			responseStarted = true
 			w.Header().Set("Content-Type", res.Header.Get("Content-Type"))
+			for _, value := range res.Header.Values(serverTimingHeader) {
+				w.Header().Add(serverTimingHeader, value)
+			}
 			w.WriteHeader(res.StatusCode)
 			writer := &streamResponseWriter{Writer: w}
 			_, err := io.Copy(writer, res.Body)
