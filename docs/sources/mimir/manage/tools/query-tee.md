@@ -312,6 +312,8 @@ cortex_querytee_responses_total{backend="<hostname>",method="<method>",route="<r
 cortex_querytee_responses_compared_total{route="<route>",secondary_backend="<hostname>",result="<success|fail|skip>"}
 ```
 
+When query-tee streams a response from the preferred backend, `cortex_querytee_backend_request_duration_seconds` includes time spent writing to the client.
+
 Additionally, if backend results comparison is configured, two native histograms are available:
 
 - `cortex_querytee_backend_response_relative_duration_seconds{route="<route>",secondary_backend="<hostname>"}`: Time (in seconds) of the secondary backend minus the preferred backend, for each secondary backend.
