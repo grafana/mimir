@@ -158,6 +158,19 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expectedErr: errInvalidStatisticsChangeRatio,
 		},
+		"should fail on negative statistics collection frequency": {
+			setup: func(cfg *BlocksStorageConfig, _ *activeseries.Config) {
+				cfg.TSDB.IndexLookupPlanning.Enabled = true
+				cfg.TSDB.IndexLookupPlanning.StatisticsCollectionFrequency = -time.Second
+			},
+			expectedErr: errInvalidStatisticsCollectionFrequency,
+		},
+		"should not fail on zero statistics collection frequency, which disables the periodic collection": {
+			setup: func(cfg *BlocksStorageConfig, _ *activeseries.Config) {
+				cfg.TSDB.IndexLookupPlanning.Enabled = true
+				cfg.TSDB.IndexLookupPlanning.StatisticsCollectionFrequency = 0
+			},
+		},
 		"should not fail on zero statistics change ratio when change check is disabled": {
 			setup: func(cfg *BlocksStorageConfig, _ *activeseries.Config) {
 				cfg.TSDB.IndexLookupPlanning.Enabled = true

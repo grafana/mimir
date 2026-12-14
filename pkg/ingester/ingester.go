@@ -714,8 +714,13 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 func (i *Ingester) statisticsServiceRunning(ctx context.Context) error {
 	cfg := i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning
 
-	collectionTicker := time.NewTicker(cfg.StatisticsCollectionFrequency)
-	defer collectionTicker.Stop()
+	// A frequency of 0 disables the periodic collection, and time.NewTicker panics on it.
+	var collection <-chan time.Time
+	if cfg.StatisticsCollectionFrequency > 0 {
+		collectionTicker := time.NewTicker(cfg.StatisticsCollectionFrequency)
+		defer collectionTicker.Stop()
+		collection = collectionTicker.C
+	}
 
 	var changeCheck <-chan time.Time
 	if cfg.StatisticsChangeCheckFrequency > 0 {
@@ -726,7 +731,7 @@ func (i *Ingester) statisticsServiceRunning(ctx context.Context) error {
 
 	for {
 		select {
-		case <-collectionTicker.C:
+		case <-collection:
 			i.refreshHeadStatisticsForAllUsers(ctx, false)
 		case <-changeCheck:
 			i.refreshHeadStatisticsForAllUsers(ctx, true)
