@@ -7,12 +7,14 @@ package mimir
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
-	"reflect"
+	"slices"
 	"time"
 
 	"github.com/go-kit/log"
@@ -119,18 +121,19 @@ type runtimeConfigLoader struct {
 	lastCompartmentEpochsHash   string
 	lastCompartmentEpochRouters *compartments.EpochRouters
 
-	// lastTenantLimits holds, for the tenants of the last successful load by loadFromMap, their raw
-	// overrides and the Limits decoded from them. A tenant whose raw overrides haven't changed since
-	// then reuses its decoded Limits, instead of decoding it again. The runtime config manager calls the
+	// lastTenantLimits holds, for the tenants of the last successful load by loadFromMap, a fingerprint of
+	// their raw overrides and the Limits decoded from them. A tenant whose raw overrides haven't changed since
+	// then reuses its decoded Limits, instead of decoding it again. Only a fingerprint is kept, so the raw
+	// overrides can be freed after each load. The runtime config manager calls the
 	// loader from one goroutine at a time.
 	lastTenantLimits            map[string]decodedTenantLimits
 	lastDefaultLimitsGeneration uint64
 }
 
-// decodedTenantLimits are the raw overrides of a tenant and the Limits that were decoded from them.
+// decodedTenantLimits are the fingerprint of the raw overrides of a tenant and the Limits that were decoded from them.
 type decodedTenantLimits struct {
-	raw    map[string]any
-	limits *validation.Limits
+	fingerprint [sha256.Size]byte
+	limits      *validation.Limits
 }
 
 func newRuntimeConfigLoader(cfg *Config, reg prometheus.Registerer) *runtimeConfigLoader {
@@ -220,9 +223,17 @@ func (l *runtimeConfigLoader) decodeRuntimeConfig(m map[string]interface{}, out 
 	}
 
 	tenantLimits := make(map[string]*validation.Limits, len(rawTenants))
+	fingerprints := make(map[string][sha256.Size]byte, len(rawTenants))
 	changed := make(map[string]any)
+	fp := newFingerprinter()
 	for tenantID, raw := range rawTenants {
-		if last, ok := l.lastTenantLimits[tenantID]; ok && reflect.DeepEqual(last.raw, raw) {
+		sum, ok := fp.fingerprint(raw)
+		if !ok {
+			changed[tenantID] = raw
+			continue
+		}
+		fingerprints[tenantID] = sum
+		if last, found := l.lastTenantLimits[tenantID]; found && last.fingerprint == sum {
 			tenantLimits[tenantID] = last.limits
 			continue
 		}
@@ -240,14 +251,81 @@ func (l *runtimeConfigLoader) decodeRuntimeConfig(m map[string]interface{}, out 
 	}
 	out.TenantLimits = tenantLimits
 
-	// Remember the tenants that can be reused: those with a map of overrides that decoded to some Limits.
+	// Remember the tenants that can be reused: those with a fingerprint that decoded to some Limits.
 	remembered := make(map[string]decodedTenantLimits, len(tenantLimits))
 	for tenantID, limits := range tenantLimits {
-		if raw, ok := rawTenants[tenantID].(map[string]any); ok && limits != nil {
-			remembered[tenantID] = decodedTenantLimits{raw: raw, limits: limits}
+		if sum, ok := fingerprints[tenantID]; ok && limits != nil {
+			remembered[tenantID] = decodedTenantLimits{fingerprint: sum, limits: limits}
 		}
 	}
 	return remembered, nil
+}
+
+// fingerprinter computes SHA-256 fingerprints of raw runtime config values. Two values that decode to
+// different Limits never have the same fingerprint, except for a SHA-256 collision.
+type fingerprinter struct {
+	buf []byte
+}
+
+func newFingerprinter() *fingerprinter { return &fingerprinter{} }
+
+// fingerprint returns the fingerprint of v. It returns false if v contains a value of a type that is not
+// produced by the YAML or JSON parsers, as such values are never reused.
+func (f *fingerprinter) fingerprint(v any) ([sha256.Size]byte, bool) {
+	f.buf = f.buf[:0]
+	if !f.encode(v) {
+		return [sha256.Size]byte{}, false
+	}
+	return sha256.Sum256(f.buf), true
+}
+
+// encode appends an unambiguous encoding of v: each value starts with a type tag, and strings, lists and maps
+// are length-prefixed. Map keys are sorted.
+func (f *fingerprinter) encode(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		f.buf = append(f.buf, 'n')
+	case bool:
+		f.buf = append(f.buf, 'b', 0)
+		if x {
+			f.buf[len(f.buf)-1] = 1
+		}
+	case int:
+		f.buf = binary.BigEndian.AppendUint64(append(f.buf, 'i'), uint64(x))
+	case int64:
+		f.buf = binary.BigEndian.AppendUint64(append(f.buf, 'l'), uint64(x))
+	case uint64:
+		f.buf = binary.BigEndian.AppendUint64(append(f.buf, 'u'), x)
+	case float64:
+		f.buf = binary.BigEndian.AppendUint64(append(f.buf, 'f'), math.Float64bits(x))
+	case string:
+		f.buf = binary.BigEndian.AppendUint64(append(f.buf, 's'), uint64(len(x)))
+		f.buf = append(f.buf, x...)
+	case []any:
+		f.buf = binary.BigEndian.AppendUint64(append(f.buf, 'a'), uint64(len(x)))
+		for _, e := range x {
+			if !f.encode(e) {
+				return false
+			}
+		}
+	case map[string]any:
+		f.buf = binary.BigEndian.AppendUint64(append(f.buf, 'm'), uint64(len(x)))
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			f.buf = binary.BigEndian.AppendUint64(append(f.buf, 's'), uint64(len(k)))
+			f.buf = append(f.buf, k...)
+			if !f.encode(x[k]) {
+				return false
+			}
+		}
+	default:
+		return false
+	}
+	return true
 }
 
 // decodeFullAfterFailure decodes all of m, to return the error that decoding it in one go reports, which names

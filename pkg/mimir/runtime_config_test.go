@@ -819,3 +819,48 @@ func TestRuntimeConfigLoader_LoadFromMap_ChangingDefaultsInvalidatesReusedLimits
 	assert.Equal(t, 12345, tenantLimitsOf(t, second)["a"].MaxLabelNamesPerSeries)
 	assert.NotEqual(t, 12345, tenantLimitsOf(t, first)["a"].MaxLabelNamesPerSeries)
 }
+
+func TestRuntimeConfigFingerprinter(t *testing.T) {
+	fp := newFingerprinter()
+	sum := func(v any) ([32]byte, bool) { return fp.fingerprint(v) }
+
+	same := func(a, b any) {
+		t.Helper()
+		sa, oka := sum(a)
+		sb, okb := sum(b)
+		require.True(t, oka)
+		require.True(t, okb)
+		require.Equal(t, sa, sb)
+	}
+	different := func(a, b any) {
+		t.Helper()
+		sa, oka := sum(a)
+		sb, okb := sum(b)
+		require.True(t, oka)
+		require.True(t, okb)
+		require.NotEqual(t, sa, sb)
+	}
+
+	// Map key order doesn't matter; everything else does.
+	same(map[string]any{"a": 1, "b": "x"}, map[string]any{"b": "x", "a": 1})
+	different(map[string]any{"a": 1}, map[string]any{"a": 2})
+	different(map[string]any{"a": 1}, map[string]any{"b": 1})
+	different(map[string]any{"a": 1}, map[string]any{"a": int64(1)})
+	different(map[string]any{"a": 1}, map[string]any{"a": 1.0})
+	different(map[string]any{"a": "1"}, map[string]any{"a": 1})
+	different(map[string]any{"a": nil}, map[string]any{"a": ""})
+	different(map[string]any{"a": true}, map[string]any{"a": false})
+	different(map[string]any{"a": []any{"x", "y"}}, map[string]any{"a": []any{"y", "x"}})
+
+	// Values that could blur together if lengths weren't encoded.
+	different(map[string]any{"ab": "c"}, map[string]any{"a": "bc"})
+	different([]any{"a", "bc"}, []any{"ab", "c"})
+	different(map[string]any{"a": []any{}}, map[string]any{"a": map[string]any{}})
+	different(map[string]any{"a": map[string]any{"b": "c"}}, map[string]any{"a": map[string]any{}, "b": "c"})
+
+	// Types that the parsers don't produce have no fingerprint, anywhere in the value.
+	_, ok := sum(struct{ A int }{1})
+	require.False(t, ok)
+	_, ok = sum(map[string]any{"a": []any{map[string]any{"b": time.Second}}})
+	require.False(t, ok)
+}
