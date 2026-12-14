@@ -45,8 +45,6 @@ import (
 )
 
 const (
-	SnapshotsStoragePrefix = "usage-tracker-snapshots"
-
 	writerMetricsPrefix = "cortex_usage_tracker_kafka_writer_"
 	readerMetricsPrefix = "cortex_usage_tracker_kafka_reader_"
 

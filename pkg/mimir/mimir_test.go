@@ -544,6 +544,108 @@ func TestConfigValidation(t *testing.T) {
 			expectedError: errInvalidBucketConfig,
 		},
 		{
+			name: "S3: should fail if storage prefixes overlap between alertmanager and blocks storage",
+			getTestConfig: func() *Config {
+				cfg := newDefaultConfig()
+				_ = cfg.Target.Set("all,alertmanager")
+
+				for _, bucketCfg := range []*bucket.Config{&cfg.BlocksStorage.Bucket, &cfg.AlertmanagerStorage.Config} {
+					bucketCfg.Backend = bucket.S3
+					bucketCfg.S3.BucketName = "b1"
+					bucketCfg.S3.Region = "r1"
+				}
+				cfg.BlocksStorage.Bucket.StoragePrefix = "team-a"
+				cfg.AlertmanagerStorage.StoragePrefix = "team-a/mimir_alertmanager"
+				return cfg
+			},
+			expectedError: errInvalidBucketConfig,
+		},
+		{
+			name: "S3: should pass if storage prefixes are sibling subpaths",
+			getTestConfig: func() *Config {
+				cfg := newDefaultConfig()
+				_ = cfg.Target.Set("all,alertmanager")
+
+				for _, bucketCfg := range []*bucket.Config{&cfg.BlocksStorage.Bucket, &cfg.AlertmanagerStorage.Config} {
+					bucketCfg.Backend = bucket.S3
+					bucketCfg.S3.BucketName = "b1"
+					bucketCfg.S3.Region = "r1"
+				}
+				cfg.BlocksStorage.Bucket.StoragePrefix = "team-a/mimir_blocks"
+				cfg.AlertmanagerStorage.StoragePrefix = "team-a/mimir_alertmanager"
+				return cfg
+			},
+			expectedError: nil,
+		},
+		{
+			name: "S3: should fail if storage prefixes are nested between ruler and alertmanager storage",
+			getTestConfig: func() *Config {
+				cfg := newDefaultConfig()
+				_ = cfg.Target.Set("all,alertmanager")
+
+				for _, bucketCfg := range []*bucket.Config{&cfg.RulerStorage.Config, &cfg.AlertmanagerStorage.Config} {
+					bucketCfg.Backend = bucket.S3
+					bucketCfg.S3.BucketName = "b1"
+					bucketCfg.S3.Region = "r1"
+				}
+				cfg.RulerStorage.StoragePrefix = "team-a"
+				cfg.AlertmanagerStorage.StoragePrefix = "team-a/rules"
+				return cfg
+			},
+			expectedError: errInvalidBucketConfig,
+		},
+		{
+			name: "S3: should fail if storage prefixes are nested between storages of modules that aren't enabled",
+			getTestConfig: func() *Config {
+				cfg := newDefaultConfig()
+				_ = cfg.Target.Set("distributor")
+
+				for _, bucketCfg := range []*bucket.Config{&cfg.RulerStorage.Config, &cfg.UsageTracker.SnapshotsStorage} {
+					bucketCfg.Backend = bucket.S3
+					bucketCfg.S3.BucketName = "b1"
+					bucketCfg.S3.Region = "r1"
+				}
+				cfg.RulerStorage.StoragePrefix = "team-a/rules"
+				cfg.UsageTracker.SnapshotsStorage.StoragePrefix = "team-a"
+				return cfg
+			},
+			expectedError: errInvalidBucketConfig,
+		},
+		{
+			name: "S3: should pass if ruler and alertmanager storage use the same storage prefix",
+			getTestConfig: func() *Config {
+				cfg := newDefaultConfig()
+				_ = cfg.Target.Set("all,alertmanager")
+
+				for _, bucketCfg := range []*bucket.Config{&cfg.RulerStorage.Config, &cfg.AlertmanagerStorage.Config} {
+					bucketCfg.Backend = bucket.S3
+					bucketCfg.S3.BucketName = "b1"
+					bucketCfg.S3.Region = "r1"
+					bucketCfg.StoragePrefix = "team-a/mimir"
+				}
+				return cfg
+			},
+			expectedError: nil,
+		},
+		{
+			name: "S3: should pass if ruler and alertmanager storage prefixes are nested in different buckets",
+			getTestConfig: func() *Config {
+				cfg := newDefaultConfig()
+				_ = cfg.Target.Set("all,alertmanager")
+
+				for _, bucketCfg := range []*bucket.Config{&cfg.RulerStorage.Config, &cfg.AlertmanagerStorage.Config} {
+					bucketCfg.Backend = bucket.S3
+					bucketCfg.S3.Region = "r1"
+				}
+				cfg.RulerStorage.S3.BucketName = "b1"
+				cfg.RulerStorage.StoragePrefix = "team-a"
+				cfg.AlertmanagerStorage.S3.BucketName = "b2"
+				cfg.AlertmanagerStorage.StoragePrefix = "team-a/rules"
+				return cfg
+			},
+			expectedError: nil,
+		},
+		{
 			name: "GCS: should fail if bucket name is shared between alertmanager and blocks storage",
 			getTestConfig: func() *Config {
 				cfg := newDefaultConfig()
@@ -974,6 +1076,29 @@ func TestConfigValidation(t *testing.T) {
 	})
 }
 
+func TestStoragePrefixesOverlap(t *testing.T) {
+	testCases := map[string]struct {
+		first    string
+		second   string
+		expected bool
+	}{
+		"equal prefixes":         {first: "team-a/mimir", second: "team-a/mimir", expected: true},
+		"first prefix is parent": {first: "team-a", second: "team-a/mimir", expected: true},
+		"second prefix is parent": {
+			first: "team-a/mimir", second: "team-a", expected: true,
+		},
+		"sibling prefixes":       {first: "team-a/blocks", second: "team-a/ruler", expected: false},
+		"similar segment names":  {first: "team-a", second: "team-alerts", expected: false},
+		"empty and named prefix": {first: "", second: "team-a", expected: false},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, storagePrefixesOverlap(tc.first, tc.second))
+		})
+	}
+}
+
 // validCompartmentsConfig returns a config with a valid compartments setup (compartments and ingest
 // storage enabled, a read-compartment-templated topic, and two read and write compartments).
 func validCompartmentsConfig() *Config {
@@ -1039,6 +1164,48 @@ func TestConfig_validateFilesystemPaths(t *testing.T) {
 	}{
 		"should succeed with the default configuration": {
 			setup: func(*Config) {},
+		},
+		"should fail if ruler and alertmanager filesystem backends use nested storage prefixes in the same directory": {
+			setup: func(cfg *Config) {
+				cfg.Target = flagext.StringSliceCSV{Ruler, AlertManager}
+				cfg.RulerStorage.Backend = bucket.Filesystem
+				cfg.RulerStorage.Filesystem.Directory = "/path/to/storage"
+				cfg.RulerStorage.StoragePrefix = "team-a"
+				cfg.AlertmanagerStorage.Backend = bucket.Filesystem
+				cfg.AlertmanagerStorage.Filesystem.Directory = "/path/to/storage"
+				cfg.AlertmanagerStorage.StoragePrefix = "team-a/rules"
+			},
+			expectedErr: `the configured ruler storage filesystem directory "/path/to/storage" cannot overlap with the configured alertmanager storage filesystem directory "/path/to/storage"`,
+		},
+		"should fail if compactor data directory is a subdirectory of usage-tracker snapshots storage prefix": {
+			setup: func(cfg *Config) {
+				cfg.Target = flagext.StringSliceCSV{UsageTracker, Compactor}
+				cfg.Compactor.DataDir = "/path/to/storage/team-a/compactor"
+				cfg.UsageTracker.SnapshotsStorage.Backend = bucket.Filesystem
+				cfg.UsageTracker.SnapshotsStorage.Filesystem.Directory = "/path/to/storage"
+				cfg.UsageTracker.SnapshotsStorage.StoragePrefix = "team-a"
+			},
+			expectedErr: `the configured compactor data directory "/path/to/storage/team-a/compactor" cannot overlap with the configured usage tracker snapshot storage filesystem directory "/path/to/storage"`,
+		},
+		"should succeed if compactor data directory is outside usage-tracker snapshots storage prefix": {
+			setup: func(cfg *Config) {
+				cfg.Target = flagext.StringSliceCSV{UsageTracker, Compactor}
+				cfg.Compactor.DataDir = "/path/to/storage/usage-tracker-snapshots"
+				cfg.UsageTracker.SnapshotsStorage.Backend = bucket.Filesystem
+				cfg.UsageTracker.SnapshotsStorage.Filesystem.Directory = "/path/to/storage"
+				cfg.UsageTracker.SnapshotsStorage.StoragePrefix = "team-a"
+			},
+		},
+		"should succeed if ruler and alertmanager filesystem backends use the same storage prefix in the same directory": {
+			setup: func(cfg *Config) {
+				cfg.Target = flagext.StringSliceCSV{Ruler, AlertManager}
+				cfg.RulerStorage.Backend = bucket.Filesystem
+				cfg.RulerStorage.Filesystem.Directory = "/path/to/storage"
+				cfg.RulerStorage.StoragePrefix = "team-a"
+				cfg.AlertmanagerStorage.Backend = bucket.Filesystem
+				cfg.AlertmanagerStorage.Filesystem.Directory = "/path/to/storage"
+				cfg.AlertmanagerStorage.StoragePrefix = "team-a"
+			},
 		},
 		"should fail if alertmanager filesystem backend directory is equal to alertmanager data directory": {
 			setup: func(cfg *Config) {

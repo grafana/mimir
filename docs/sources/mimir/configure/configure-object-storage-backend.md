@@ -48,7 +48,9 @@ When using the common configuration, make [`blocks_storage`](../configuration-pa
 
 {{< /admonition >}}
 
-Grafana Mimir will fail to start if you configure blocks storage to use the same bucket and storage prefix that the Alertmanager or ruler store uses.
+Grafana Mimir will fail to start if you configure blocks storage to use the same bucket and a storage prefix that overlaps the Alertmanager or ruler storage prefix.
+
+The Alertmanager, ruler, and usage-tracker snapshots stores can share a bucket and storage prefix. Grafana Mimir will fail to start if one of them uses the same bucket or filesystem directory as another and a storage prefix nested under the other storage prefix, such as `team-a` and `team-a/rules`.
 
 Find examples of setting up the different object stores below:
 

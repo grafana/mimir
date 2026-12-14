@@ -532,44 +532,95 @@ func (c *Config) validateBucketConfigs() error {
 		errs.Add(errors.Wrap(validateBucketConfig(c.UsageTracker.SnapshotsStorage, c.BlocksStorage.Bucket), "usage-tracker snapshots storage"))
 	}
 
+	errs.Add(c.validateNestedStoragePrefixes())
+
+	return errs.Err()
+}
+
+// validateNestedStoragePrefixes checks that the alertmanager, ruler, and usage-tracker snapshots storages don't use
+// nested storage prefixes in the same bucket. These storages may share the same bucket and storage prefix, because
+// each of them stores its objects under its own path, but nesting one storage prefix under another could place
+// objects inside another storage's path.
+//
+// These storages are checked regardless of which modules are enabled, because they usually run in different
+// processes. Storages that aren't used keep the default filesystem backend and aren't checked here.
+func (c *Config) validateNestedStoragePrefixes() error {
+	type namedBucketConfig struct {
+		name string
+		cfg  bucket.Config
+	}
+
+	var bucketCfgs []namedBucketConfig
+	if c.AlertmanagerStorage.Backend != alertstorelocal.Name && c.AlertmanagerStorage.Backend != bucket.Filesystem {
+		bucketCfgs = append(bucketCfgs, namedBucketConfig{name: "alertmanager storage", cfg: c.AlertmanagerStorage.Config})
+	}
+	if c.RulerStorage.Backend != rulestore.BackendLocal && c.RulerStorage.Backend != bucket.Filesystem {
+		bucketCfgs = append(bucketCfgs, namedBucketConfig{name: "ruler storage", cfg: c.RulerStorage.Config})
+	}
+	if c.UsageTracker.SnapshotsStorage.Backend != bucket.Filesystem {
+		bucketCfgs = append(bucketCfgs, namedBucketConfig{name: "usage-tracker snapshots storage", cfg: c.UsageTracker.SnapshotsStorage})
+	}
+
+	errs := multierror.New()
+	for i, first := range bucketCfgs {
+		for _, second := range bucketCfgs[i+1:] {
+			if sameBucket(first.cfg, second.cfg) && storagePrefixesNested(first.cfg.StoragePrefix, second.cfg.StoragePrefix) {
+				errs.Add(fmt.Errorf("%s and %s: storage prefixes cannot be nested within each other when using the same bucket", first.name, second.name))
+			}
+		}
+	}
 	return errs.Err()
 }
 
 func validateBucketConfig(cfg bucket.Config, blockStorageBucketCfg bucket.Config) error {
-	if cfg.Backend != blockStorageBucketCfg.Backend {
-		return nil
-	}
-
-	if cfg.StoragePrefix != blockStorageBucketCfg.StoragePrefix {
+	if !sameBucket(cfg, blockStorageBucketCfg) || !storagePrefixesOverlap(cfg.StoragePrefix, blockStorageBucketCfg.StoragePrefix) {
 		return nil
 	}
 
 	switch cfg.Backend {
 	case bucket.S3:
-		if cfg.S3.BucketName == blockStorageBucketCfg.S3.BucketName {
-			return errors.New("S3 bucket name and storage prefix cannot be the same as the one used in blocks storage config")
-		}
-
+		return errors.New("S3 bucket name and storage prefix cannot overlap with the ones used in blocks storage config")
 	case bucket.GCS:
-		if cfg.GCS.BucketName == blockStorageBucketCfg.GCS.BucketName {
-			return errors.New("GCS bucket name and storage prefix cannot be the same as the one used in blocks storage config")
-		}
-
+		return errors.New("GCS bucket name and storage prefix cannot overlap with the ones used in blocks storage config")
 	case bucket.Azure:
-		if cfg.Azure.ContainerName == blockStorageBucketCfg.Azure.ContainerName && cfg.Azure.StorageAccountName == blockStorageBucketCfg.Azure.StorageAccountName {
-			return errors.New("Azure container and account names and storage prefix cannot be the same as the ones used in blocks storage config")
-		}
+		return errors.New("Azure container and account names and storage prefix cannot overlap with the ones used in blocks storage config")
+	case bucket.Swift:
+		return errors.New("Swift container and project names and storage prefix cannot overlap with the ones used in blocks storage config")
+	}
+	return nil
+}
 
+// sameBucket returns whether two bucket configs point to the same bucket.
+func sameBucket(first, second bucket.Config) bool {
+	if first.Backend != second.Backend {
+		return false
+	}
+
+	switch first.Backend {
+	case bucket.S3:
+		return first.S3.BucketName == second.S3.BucketName
+	case bucket.GCS:
+		return first.GCS.BucketName == second.GCS.BucketName
+	case bucket.Azure:
+		return first.Azure.ContainerName == second.Azure.ContainerName && first.Azure.StorageAccountName == second.Azure.StorageAccountName
 	// To keep it simple here we only check that container and project names are not the same.
 	// We could also verify both configuration endpoints to determine uniqueness,
 	// however different auth URLs do not imply different clusters, since a single cluster
 	// may have several configured endpoints.
 	case bucket.Swift:
-		if cfg.Swift.ContainerName == blockStorageBucketCfg.Swift.ContainerName && cfg.Swift.ProjectName == blockStorageBucketCfg.Swift.ProjectName {
-			return errors.New("Swift container and project names and storage prefix cannot be the same as the ones used in blocks storage config")
-		}
+		return first.Swift.ContainerName == second.Swift.ContainerName && first.Swift.ProjectName == second.Swift.ProjectName
 	}
-	return nil
+	return false
+}
+
+// storagePrefixesOverlap returns whether two storage prefixes are equal or one is nested within the other.
+func storagePrefixesOverlap(first, second string) bool {
+	return first == second || storagePrefixesNested(first, second)
+}
+
+// storagePrefixesNested returns whether one storage prefix is a strict parent path of the other.
+func storagePrefixesNested(first, second string) bool {
+	return strings.HasPrefix(first, second+"/") || strings.HasPrefix(second, first+"/")
 }
 
 // validateFilesystemPaths checks all configured filesystem paths and return error if it finds two of them
@@ -629,11 +680,11 @@ func (c *Config) validateFilesystemPaths(logger log.Logger) error {
 		})
 
 		if c.RulerStorage.Backend == bucket.Filesystem {
-			// All ruler configuration is stored under an hardcoded prefix that we're taking in account here.
+			// All ruler configuration is stored under the optional storage prefix and a hardcoded prefix that we're taking in account here.
 			paths = append(paths, pathConfig{
 				name:       "ruler storage filesystem directory",
 				cfgValue:   c.RulerStorage.Filesystem.Directory,
-				checkValue: filepath.Join(c.RulerStorage.Filesystem.Directory, rulebucketclient.RulesPrefix),
+				checkValue: filepath.Join(c.RulerStorage.Filesystem.Directory, c.RulerStorage.StoragePrefix, rulebucketclient.RulesPrefix),
 			})
 		}
 		if c.RulerStorage.Backend == rulestore.BackendLocal {
@@ -659,9 +710,9 @@ func (c *Config) validateFilesystemPaths(logger log.Logger) error {
 				cfgValue = c.AlertmanagerStorage.Filesystem.Directory
 			)
 
-			// All ruler configuration is stored under an hardcoded prefix that we're taking into account here.
-			paths = append(paths, pathConfig{name: name, cfgValue: cfgValue, checkValue: filepath.Join(c.AlertmanagerStorage.Filesystem.Directory, alertbucketclient.AlertsPrefix)})
-			paths = append(paths, pathConfig{name: name, cfgValue: cfgValue, checkValue: filepath.Join(c.AlertmanagerStorage.Filesystem.Directory, alertbucketclient.AlertmanagerPrefix)})
+			// All alertmanager configuration is stored under the optional storage prefix and hardcoded prefixes that we're taking into account here.
+			paths = append(paths, pathConfig{name: name, cfgValue: cfgValue, checkValue: filepath.Join(c.AlertmanagerStorage.Filesystem.Directory, c.AlertmanagerStorage.StoragePrefix, alertbucketclient.AlertsPrefix)})
+			paths = append(paths, pathConfig{name: name, cfgValue: cfgValue, checkValue: filepath.Join(c.AlertmanagerStorage.Filesystem.Directory, c.AlertmanagerStorage.StoragePrefix, alertbucketclient.AlertmanagerPrefix)})
 		}
 
 		if c.AlertmanagerStorage.Backend == alertstorelocal.Name {
@@ -676,10 +727,11 @@ func (c *Config) validateFilesystemPaths(logger log.Logger) error {
 	// Usage-tracker.
 	if c.isUsageTrackerEnabled() {
 		if c.UsageTracker.SnapshotsStorage.Backend == bucket.Filesystem {
+			// Snapshots are stored directly under the optional storage prefix.
 			paths = append(paths, pathConfig{
 				name:       "usage tracker snapshot storage filesystem directory",
 				cfgValue:   c.UsageTracker.SnapshotsStorage.Filesystem.Directory,
-				checkValue: filepath.Join(c.UsageTracker.SnapshotsStorage.Filesystem.Directory, usagetracker.SnapshotsStoragePrefix),
+				checkValue: filepath.Join(c.UsageTracker.SnapshotsStorage.Filesystem.Directory, c.UsageTracker.SnapshotsStorage.StoragePrefix),
 			})
 		}
 	}
