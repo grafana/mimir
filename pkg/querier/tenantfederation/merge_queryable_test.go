@@ -2216,3 +2216,46 @@ func BenchmarkMergeQueryable_SearchLabelValues(b *testing.B) {
 		})
 	}
 }
+
+type costSamplingMockQueryable struct {
+	storage.Queryable
+	calls int
+	stats storage.CostSamplingStats
+}
+
+func (q *costSamplingMockQueryable) SampleQueryCost(ctx context.Context, _, _ int64, _ bool, _ ...*labels.Matcher) (storage.CostSamplingStats, annotations.Annotations, error) {
+	q.calls++
+	if _, err := user.ExtractOrgID(ctx); err != nil {
+		return storage.CostSamplingStats{}, nil, err
+	}
+	return q.stats, nil, nil
+}
+
+func TestMergeQueryable_SampleQueryCost(t *testing.T) {
+	want := storage.CostSamplingStats{IntervalMilliseconds: 15000, AveragePointCost: 3}
+
+	t.Run("single tenant bypass forwards sampling", func(t *testing.T) {
+		upstream := &costSamplingMockQueryable{stats: want}
+		q := NewQueryable(upstream, true, 1, nil, log.NewNopLogger())
+		got, _, err := q.(storage.CostStatsQueryable).SampleQueryCost(user.InjectOrgID(t.Context(), "tenant-a"), 0, 60000, false)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Equal(t, 1, upstream.calls)
+	})
+
+	t.Run("multi-tenant falls back to unsupported", func(t *testing.T) {
+		upstream := &costSamplingMockQueryable{stats: want}
+		q := NewQueryable(upstream, true, 1, nil, log.NewNopLogger())
+		_, _, err := q.(storage.CostStatsQueryable).SampleQueryCost(user.InjectOrgID(t.Context(), "tenant-a|tenant-b"), 0, 60000, false)
+		require.ErrorIs(t, err, storage.ErrCostSamplingUnsupported)
+		require.Zero(t, upstream.calls)
+	})
+
+	t.Run("bypass disabled falls back to unsupported", func(t *testing.T) {
+		upstream := &costSamplingMockQueryable{stats: want}
+		q := NewQueryable(upstream, false, 1, nil, log.NewNopLogger())
+		_, _, err := q.(storage.CostStatsQueryable).SampleQueryCost(user.InjectOrgID(t.Context(), "tenant-a"), 0, 60000, false)
+		require.ErrorIs(t, err, storage.ErrCostSamplingUnsupported)
+		require.Zero(t, upstream.calls)
+	})
+}
