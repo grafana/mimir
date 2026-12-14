@@ -81,3 +81,67 @@ func TestDriverComparesEveryIngesterWithA(t *testing.T) {
 	require.Contains(t, d.examples[0], "only in C (1)")
 	require.NotContains(t, d.examples[0], "not B")
 }
+
+type labelNamesIngester struct {
+	client.IngesterClient
+	answers [][]string
+}
+
+func (c *labelNamesIngester) LabelNames(context.Context, *client.LabelNamesRequest, ...grpc.CallOption) (*client.LabelNamesResponse, error) {
+	names := c.answers[0]
+	if len(c.answers) > 1 {
+		c.answers = c.answers[1:]
+	}
+	return &client.LabelNamesResponse{LabelNames: names}, nil
+}
+
+func TestDriverOversizedResponses(t *testing.T) {
+	small := []string{"a"}
+	large := []string{"a", "b"}
+	for _, tc := range []struct {
+		name                        string
+		answers                     [][][]string
+		mismatchOf                  []int
+		example                     string
+		compared, matchedAfterRetry int
+	}{
+		{"A only", [][][]string{{large}, {small}}, []int{0, 1}, "only A exceeded", 1, 0},
+		{"B only", [][][]string{{small}, {large}}, []int{0, 1}, "only B exceeded", 1, 0},
+		{"all oversized", [][][]string{{large}, {large}}, []int{0, 0}, "", 0, 0},
+		{"some pairs oversized", [][][]string{{large}, {small}, {large}, {small}}, []int{0, 1, 0, 1}, "A vs D: only A exceeded", 1, 0},
+		{"other differences", [][][]string{{small}, {{"c"}}, {large}}, []int{0, 1, 1}, "only C exceeded", 1, 0},
+		{"settles on retry", [][][]string{{small}, {large, small}}, []int{0, 0}, "", 1, 1},
+		{"one pair remains incomparable", [][][]string{{large, large, small}, {large, large, small}, {small}}, []int{0, 0, 0}, "", 1, 0},
+		{"incomparable on retry", [][][]string{{small, large}, {large}}, []int{0, 0}, "", 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ingesters []*ingesterProcess
+			for _, answers := range tc.answers {
+				ingesters = append(ingesters, &ingesterProcess{client: &labelNamesIngester{answers: answers}})
+			}
+			d := newDriver(nil, &feed{}, ingesters, 1, 0)
+			d.itemLimit = 1
+			d.measuring.Store(true)
+			d.compare(t.Context(), &request{api: "LabelNames", tenant: "tenant", labelNames: &client.LabelNamesRequest{}}, nil, 0)
+			d.pending.Wait()
+			r := d.apiReports()["LabelNames"]
+			require.Equal(t, 1, r.TooLarge)
+			require.Equal(t, tc.compared, r.Compared)
+			require.Zero(t, r.Match)
+			require.Equal(t, tc.matchedAfterRetry, r.MatchAfterRetry)
+			require.Equal(t, tc.mismatchOf, r.MismatchOf)
+			for i := range ingesters {
+				require.Zero(t, r.Errors[i])
+				require.Equal(t, 1, r.LatencyMs[i].Count)
+			}
+			if tc.example == "" {
+				require.Zero(t, r.Mismatch)
+				require.Empty(t, d.examples)
+			} else {
+				require.Equal(t, 1, r.Mismatch)
+				require.Len(t, d.examples, 1)
+				require.Contains(t, d.examples[0], tc.example)
+			}
+		})
+	}
+}

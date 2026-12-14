@@ -19,13 +19,18 @@ import (
 	"time"
 )
 
+type metricSnapshot struct {
+	at     time.Time
+	values map[string]float64
+}
+
 // sampler records each ingester's resource use over the measurement window.
 type sampler struct {
 	ingesters []*ingesterProcess
 	feed      *feed
 	mu        sync.Mutex
-	start     []map[string]float64
-	end       []map[string]float64
+	start     []metricSnapshot
+	end       []metricSnapshot
 	startAt   time.Time
 	endAt     time.Time
 	gauges    []map[string][]float64
@@ -43,22 +48,22 @@ func newSampler(ingesters []*ingesterProcess, f *feed) *sampler {
 	return s
 }
 
-func (s *sampler) run(ctx context.Context, every time.Duration) {
-	s.snapshot(&s.start)
+func (s *sampler) run(ctx, window context.Context, every time.Duration) {
+	s.start = s.snapshot(window)
 	s.startAt = time.Now()
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ctx.Done():
-			s.snapshot(&s.end)
+		case <-window.Done():
 			s.endAt = time.Now()
+			s.end = s.snapshot(ctx)
 			return
 		case <-ticker.C:
 		}
 		produced := float64(s.feed.lastOffset.Load())
 		for i, ing := range s.ingesters {
-			m, err := ing.metrics()
+			m, err := ing.metrics(window)
 			if err != nil {
 				continue
 			}
@@ -75,15 +80,28 @@ func (s *sampler) run(ctx context.Context, every time.Duration) {
 	}
 }
 
-func (s *sampler) snapshot(into *[]map[string]float64) {
-	*into = make([]map[string]float64, len(s.ingesters))
+// Scrape in parallel and time each counter interval independently so a slow scrape
+// or retry on one ingester doesn't change another ingester's reported rates.
+func (s *sampler) snapshot(ctx context.Context) []metricSnapshot {
+	snapshots := make([]metricSnapshot, len(s.ingesters))
+	var wg sync.WaitGroup
 	for i, ing := range s.ingesters {
-		m, err := ing.metrics()
-		if err != nil {
-			m = map[string]float64{}
-		}
-		(*into)[i] = m
+		wg.Go(func() {
+			for attempt := range 2 {
+				m, err := ing.metrics(ctx)
+				if err == nil {
+					snapshots[i] = metricSnapshot{at: time.Now(), values: m}
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				log.Printf("%s metrics snapshot attempt %d: %v", ing.name, attempt+1, err)
+			}
+		})
 	}
+	wg.Wait()
+	return snapshots
 }
 
 // Report is what a bench run measured, per ingester (A, B, and C and D if they ran) where it applies.
@@ -107,18 +125,18 @@ type Report struct {
 }
 
 type Resources struct {
-	CPUCores       float64 `json:"cpu_cores"`
-	GCCPUCores     float64 `json:"gc_cpu_cores"`
-	AllocBytesPerS float64 `json:"alloc_bytes_per_second"`
-	AllocsPerS     float64 `json:"allocs_per_second"`
-	GCCyclesPerMin float64 `json:"gc_cycles_per_minute"`
-	HeapInuseAvg   float64 `json:"heap_inuse_avg_bytes"`
-	HeapInuseMax   float64 `json:"heap_inuse_max_bytes"`
-	HeapLiveAvg    float64 `json:"heap_alloc_avg_bytes"`
-	RSSAvg         float64 `json:"rss_avg_bytes"`
-	RSSMax         float64 `json:"rss_max_bytes"`
-	IngestLagAvg   float64 `json:"ingest_lag_avg_records"`
-	IngestLagMax   float64 `json:"ingest_lag_max_records"`
+	CPUCores       *float64 `json:"cpu_cores"`
+	GCCPUCores     *float64 `json:"gc_cpu_cores"`
+	AllocBytesPerS *float64 `json:"alloc_bytes_per_second"`
+	AllocsPerS     *float64 `json:"allocs_per_second"`
+	GCCyclesPerMin *float64 `json:"gc_cycles_per_minute"`
+	HeapInuseAvg   float64  `json:"heap_inuse_avg_bytes"`
+	HeapInuseMax   float64  `json:"heap_inuse_max_bytes"`
+	HeapLiveAvg    float64  `json:"heap_alloc_avg_bytes"`
+	RSSAvg         float64  `json:"rss_avg_bytes"`
+	RSSMax         float64  `json:"rss_max_bytes"`
+	IngestLagAvg   float64  `json:"ingest_lag_avg_records"`
+	IngestLagMax   float64  `json:"ingest_lag_max_records"`
 }
 
 type APIReport struct {
@@ -163,8 +181,16 @@ func latency(ds []time.Duration) Latency {
 }
 
 func (s *sampler) resources(i int) Resources {
-	window := s.endAt.Sub(s.startAt).Seconds()
-	delta := func(name string) float64 { return (s.end[i][name] - s.start[i][name]) / window }
+	window := s.end[i].at.Sub(s.start[i].at).Seconds()
+	// Missing counters and resets cannot be distinguished from real work by assuming zero.
+	rate := func(name string, unit float64) *float64 {
+		start, hasStart := s.start[i].values[name]
+		end, hasEnd := s.end[i].values[name]
+		if !hasStart || !hasEnd || end < start || window <= 0 {
+			return nil
+		}
+		return new((end - start) * unit / window)
+	}
 	avgMax := func(name string) (float64, float64) {
 		vs := s.gauges[i][name]
 		if len(vs) == 0 {
@@ -178,11 +204,11 @@ func (s *sampler) resources(i int) Resources {
 		return sum / float64(len(vs)), peak
 	}
 	r := Resources{
-		CPUCores:       delta("process_cpu_seconds_total"),
-		GCCPUCores:     delta("go_cpu_classes_gc_total_cpu_seconds_total"),
-		AllocBytesPerS: delta("go_memstats_alloc_bytes_total"),
-		AllocsPerS:     delta("go_memstats_mallocs_total"),
-		GCCyclesPerMin: delta("go_gc_duration_seconds_count") * 60,
+		CPUCores:       rate("process_cpu_seconds_total", 1),
+		GCCPUCores:     rate("go_cpu_classes_gc_total_cpu_seconds_total", 1),
+		AllocBytesPerS: rate("go_memstats_alloc_bytes_total", 1),
+		AllocsPerS:     rate("go_memstats_mallocs_total", 1),
+		GCCyclesPerMin: rate("go_gc_duration_seconds_count", 60),
 	}
 	r.HeapInuseAvg, r.HeapInuseMax = avgMax("go_memstats_heap_inuse_bytes")
 	r.HeapLiveAvg, _ = avgMax("go_memstats_heap_alloc_bytes")
@@ -207,8 +233,8 @@ func (d *driver) apiReports() map[string]APIReport {
 		r := APIReport{Sent: s.sent, Dropped: s.dropped, Compared: s.compared, Match: s.match, MatchAfterRetry: s.matchAfterRetry,
 			Mismatch: s.mismatch, MismatchOf: slices.Clone(s.mismatchOf), TooLarge: s.tooLarge, Errors: slices.Clone(s.errors), FirstErrors: slices.Clone(s.firstErrors),
 			LatencyMs: make([]Latency, n), Slowest: make([][]TimedRead, n)}
-		if s.compared > 0 {
-			r.ItemsPerRead = float64(s.items) / float64(s.compared)
+		if s.itemReads > 0 {
+			r.ItemsPerRead = float64(s.items) / float64(s.itemReads)
 		}
 		for i := range n {
 			r.LatencyMs[i] = latency(s.latencies[i])
@@ -246,46 +272,54 @@ func (r Report) print(w io.Writer) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', tabwriter.AlignRight)
 	gib := func(b float64) string { return fmt.Sprintf("%.2f GiB", b/(1<<30)) }
 	mib := func(b float64) string { return fmt.Sprintf("%.1f MiB/s", b/(1<<20)) }
-	ratio := func(a, b float64) string {
-		if a == 0 {
+	ratio := func(a, b *float64) string {
+		if a == nil || b == nil || *a == 0 {
 			return "-"
 		}
-		return fmt.Sprintf("%.2f", b/a)
+		return fmt.Sprintf("%.2f", *b / *a)
 	}
 	header := "\t" + strings.Join(ls, "\t") + "\t"
 	for _, l := range ls[1:] {
 		header += l + "/A\t"
 	}
 	fmt.Fprintln(tw, header)
-	of := func(key func(Resources) float64) []float64 {
-		vs := make([]float64, n)
+	of := func(key func(Resources) *float64) []*float64 {
+		vs := make([]*float64, n)
 		for i, res := range r.Resources {
 			vs[i] = key(res)
 		}
 		return vs
 	}
+	replay := make([]*float64, len(r.Replay))
+	for i := range r.Replay {
+		replay[i] = &r.Replay[i]
+	}
 	rows := []struct {
 		name string
-		vs   []float64
+		vs   []*float64
 		f    func(float64) string
 	}{
-		{"replay", r.Replay, func(v float64) string { return fmt.Sprintf("%.0fs", v) }},
-		{"CPU", of(func(x Resources) float64 { return x.CPUCores }), func(v float64) string { return fmt.Sprintf("%.2f cores", v) }},
-		{"GC CPU", of(func(x Resources) float64 { return x.GCCPUCores }), func(v float64) string { return fmt.Sprintf("%.2f cores", v) }},
-		{"allocated", of(func(x Resources) float64 { return x.AllocBytesPerS }), mib},
-		{"allocations", of(func(x Resources) float64 { return x.AllocsPerS }), func(v float64) string { return fmt.Sprintf("%.0f/s", v) }},
-		{"GC cycles", of(func(x Resources) float64 { return x.GCCyclesPerMin }), func(v float64) string { return fmt.Sprintf("%.1f/min", v) }},
-		{"heap in use avg", of(func(x Resources) float64 { return x.HeapInuseAvg }), gib},
-		{"heap in use max", of(func(x Resources) float64 { return x.HeapInuseMax }), gib},
-		{"heap live avg", of(func(x Resources) float64 { return x.HeapLiveAvg }), gib},
-		{"RSS avg", of(func(x Resources) float64 { return x.RSSAvg }), gib},
-		{"RSS max", of(func(x Resources) float64 { return x.RSSMax }), gib},
-		{"ingest lag avg", of(func(x Resources) float64 { return x.IngestLagAvg }), func(v float64) string { return fmt.Sprintf("%.0f records", v) }},
+		{"replay", replay, func(v float64) string { return fmt.Sprintf("%.0fs", v) }},
+		{"CPU", of(func(x Resources) *float64 { return x.CPUCores }), func(v float64) string { return fmt.Sprintf("%.2f cores", v) }},
+		{"GC CPU", of(func(x Resources) *float64 { return x.GCCPUCores }), func(v float64) string { return fmt.Sprintf("%.2f cores", v) }},
+		{"allocated", of(func(x Resources) *float64 { return x.AllocBytesPerS }), mib},
+		{"allocations", of(func(x Resources) *float64 { return x.AllocsPerS }), func(v float64) string { return fmt.Sprintf("%.0f/s", v) }},
+		{"GC cycles", of(func(x Resources) *float64 { return x.GCCyclesPerMin }), func(v float64) string { return fmt.Sprintf("%.1f/min", v) }},
+		{"heap in use avg", of(func(x Resources) *float64 { return &x.HeapInuseAvg }), gib},
+		{"heap in use max", of(func(x Resources) *float64 { return &x.HeapInuseMax }), gib},
+		{"heap live avg", of(func(x Resources) *float64 { return &x.HeapLiveAvg }), gib},
+		{"RSS avg", of(func(x Resources) *float64 { return &x.RSSAvg }), gib},
+		{"RSS max", of(func(x Resources) *float64 { return &x.RSSMax }), gib},
+		{"ingest lag avg", of(func(x Resources) *float64 { return &x.IngestLagAvg }), func(v float64) string { return fmt.Sprintf("%.0f records", v) }},
 	}
 	for _, row := range rows {
 		line := row.name + "\t"
 		for _, v := range row.vs {
-			line += row.f(v) + "\t"
+			if v == nil {
+				line += "-\t"
+			} else {
+				line += row.f(*v) + "\t"
+			}
 		}
 		for _, v := range row.vs[1:] {
 			line += ratio(row.vs[0], v) + "\t"
@@ -381,7 +415,7 @@ func watchIngesters(ctx context.Context, ingesters []*ingesterProcess, out strin
 		}
 		var parts []string
 		for i, ing := range ingesters {
-			m, err := ing.metrics()
+			m, err := ing.metrics(ctx)
 			if err != nil {
 				if !down[i] {
 					log.Printf("%s stopped answering: %v", ing.name, err)

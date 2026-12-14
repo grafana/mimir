@@ -200,7 +200,7 @@ pre { white-space: pre-wrap; word-break: break-all; font-size: 11px; background:
     seconds: (v) => v == null ? '–' : v.toFixed(0) + ' s',
   };
   const clock = (t) => new Date(t * 1000).toISOString().substring(11, 19);
-  const ratio = (a, b) => a ? (b / a) : null;
+  const ratio = (a, b) => a && b != null ? (b / a) : null;
   const ratioText = (r) => r == null ? '–' : r.toFixed(2) + '×';
 
   // Phases and the chart ranges they set.
@@ -469,7 +469,7 @@ pre { white-space: pre-wrap; word-break: break-all; font-size: 11px; background:
     ['Heap in use (avg)', 'heap_inuse_avg_bytes', fmt.bytes], ['Heap in use (max)', 'heap_inuse_max_bytes', fmt.bytes],
     ['Live heap (avg)', 'heap_alloc_avg_bytes', fmt.bytes], ['RSS (avg)', 'rss_avg_bytes', fmt.bytes], ['RSS (max)', 'rss_max_bytes', fmt.bytes],
     ['Ingest lag (avg)', 'ingest_lag_avg_records', fmt.count], ['Ingest lag (max)', 'ingest_lag_max_records', fmt.count],
-  ].map(([label, key, f]) => [label, ...res.map((x) => f(x[key])), ...others.map((i) => ratioText(ratio(res[0][key], res[i][key])))]);
+  ].map(([label, key, f]) => [label, ...res.map((x) => x[key] == null ? '–' : f(x[key])), ...others.map((i) => ratioText(ratio(res[0][key], res[i][key])))]);
   resRows.unshift(['Replay', ...R.replay_seconds.map(fmt.seconds), ...others.map((i) => ratioText(ratio(R.replay_seconds[0], R.replay_seconds[i])))]);
   const ratioHeads = others.map((i) => `${L[i]}/A`);
   table('resources', ['Measure', ...L, ...ratioHeads], resRows);

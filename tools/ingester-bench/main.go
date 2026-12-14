@@ -74,6 +74,17 @@ type config struct {
 	keep              bool
 }
 
+func (cfg config) comparisonFraction() float64 {
+	if cfg.compareFraction != -1 {
+		return cfg.compareFraction
+	}
+	// Normalizing every response can make the driver the bottleneck at full mixed load.
+	if cfg.external != "" && cfg.readCases == "" {
+		return 0.1
+	}
+	return 1
+}
+
 func main() {
 	if watchMain() {
 		return
@@ -93,7 +104,7 @@ func main() {
 	flag.DurationVar(&cfg.caseDuration, "case-duration", time.Minute, "Time per isolated case, including a separate ingest-only baseline. Replaces -duration with -read-cases.")
 	listCases := flag.Bool("list-read-cases", false, "List isolated read cases and exit.")
 	flag.StringVar(&cfg.readScales, "read-scales", "", "Factors of some reads' rates on top of -query-scale, such as LabelNamesAndValues=50,QueryStream=0: a short run of a small ingester sends a few of the rare reads otherwise.")
-	flag.Float64Var(&cfg.compareFraction, "compare-fraction", 1, "Share of the reads whose responses are compared; all are sent and timed. Comparing takes the bench more CPU than reading takes the ingesters, so at high read rates comparing them all makes the bench the bottleneck.")
+	flag.Float64Var(&cfg.compareFraction, "compare-fraction", -1, "Share of reads to compare. -1 compares all reads except in external mixed runs, where it compares 10%.")
 	flag.IntVar(&cfg.concurrency, "concurrency", 256, "Reads in flight at most; reads beyond are dropped and counted.")
 	flag.StringVar(&cfg.out, "out", "", "Directory of the run's data, profiles and report (default a new temporary one).")
 	flag.Var(&cfg.configPaths, "config", "Configuration files of the ingesters, comma separated, each over defaults.yaml and the ones before: flags of all and of each, their binaries or images, and ingesters C and D.")
@@ -120,6 +131,7 @@ func main() {
 		fmt.Println(strings.Join(readCases, "\n"))
 		return
 	}
+	cfg.compareFraction = cfg.comparisonFraction()
 	cases, err := selectCases(cfg)
 	if err != nil {
 		log.Fatal(err)
@@ -375,10 +387,9 @@ func run(parent context.Context, cfg config, cases []string) (err error) {
 	var reads sync.WaitGroup
 	if len(cases) == 0 {
 		reads.Go(func() { d.run(readCtx, ctx, rates, cfg.seed) })
+		// Periodic heap dumps would distort just the cases they overlap.
+		go watchIngesters(readCtx, ingesters, cfg.out)
 	}
-	// From the first read: the ingesters' memory, and their heap every two minutes, to see what grows even if one
-	// runs out of memory before the window.
-	go watchIngesters(readCtx, ingesters, cfg.out)
 
 	log.Printf("warming up for %s", cfg.warmup)
 	warmupStart := time.Now()
@@ -394,7 +405,7 @@ func run(parent context.Context, cfg config, cases []string) (err error) {
 	defer stopSampling(nil)
 	var samplerWG sync.WaitGroup
 	samplerWG.Add(1)
-	go func() { defer samplerWG.Done(); s.run(sampleCtx, 10*time.Second) }()
+	go func() { defer samplerWG.Done(); s.run(ctx, sampleCtx, 10*time.Second) }()
 	var caseReports []CaseReport
 	var profileWG sync.WaitGroup
 	if len(cases) > 0 {
@@ -454,7 +465,7 @@ func run(parent context.Context, cfg config, cases []string) (err error) {
 	report := Report{
 		Ingesters: names, Series: w.totalSeries(), Tenants: len(w.tenants), Replay: replay, WindowS: s.endAt.Sub(s.startAt).Seconds(),
 		SamplesPerS: samplesPerSecond(w), APIs: d.apiReports(), Cases: caseReports, Mismatches: d.examples, Resources: make([]Resources, len(ingesters)),
-		Config: runConfig(cfg, specs, ingesters, profile, rates), Started: backfillStart.Unix(), Phases: phases, Timeline: timeline, SlowReads: d.slowReads(),
+		Config: runConfig(ctx, cfg, specs, ingesters, profile, rates), Started: backfillStart.Unix(), Phases: phases, Timeline: timeline, SlowReads: d.slowReads(),
 	}
 	for i := range ingesters {
 		report.Resources[i] = s.resources(i)
@@ -513,7 +524,7 @@ func sleep(ctx context.Context, d time.Duration) bool {
 }
 
 // runConfig is what the report says the run was.
-func runConfig(cfg config, specs []ingesterSpec, ingesters []*ingesterProcess, profile Profile, rates map[string]float64) map[string]string {
+func runConfig(ctx context.Context, cfg config, specs []ingesterSpec, ingesters []*ingesterProcess, profile Profile, rates map[string]float64) map[string]string {
 	out := map[string]string{
 		"series": fmt.Sprint(cfg.series), "tenants": fmt.Sprint(profile.Series.Tenants), "seed": fmt.Sprint(cfg.seed),
 		"backfill": cfg.backfill.String(), "warmup": cfg.warmup.String(), "duration": cfg.duration.String(),
@@ -536,7 +547,7 @@ func runConfig(cfg config, specs []ingesterSpec, ingesters []*ingesterProcess, p
 		id := string(rune('a' + i))
 		out["name_"+id], out["binary_"+id], out["image_"+id] = spec.Name, filepath.Base(spec.Binary), spec.Image
 		out["args_"+id] = strings.Join(spec.withArgs(nil), " ")
-		out["version_"+id] = ingesters[i].version()
+		out["version_"+id] = ingesters[i].version(ctx)
 	}
 	for rpc, rate := range rates {
 		out["rate_"+rpc] = fmt.Sprintf("%.3f/s", rate)

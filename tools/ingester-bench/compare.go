@@ -111,10 +111,10 @@ func fetch(ctx context.Context, c client.IngesterClient, req *request) ([]any, e
 // normalize returns the response's items as their sorted hashes, comparable with another's: the items of the largest
 // responses, by many reads at once, would not fit in memory as text. The items whose hashes explain has are kept as
 // text in it, to show what differs.
-func normalize(req *request, responses []any, explain map[uint64]string) ([]uint64, error) {
+func normalize(req *request, responses []any, explain map[uint64]string, limit int) ([]uint64, error) {
 	var items []uint64
 	add := func(parts ...string) error {
-		if len(items) >= maxItems {
+		if len(items) >= limit {
 			return errTooLarge
 		}
 		var h xxhash.Digest
@@ -215,7 +215,7 @@ func read(ctx context.Context, c client.IngesterClient, req *request, explain ma
 	if err != nil {
 		return nil, err
 	}
-	return normalize(req, responses, explain)
+	return normalize(req, responses, explain, maxItems)
 }
 
 // chunkSamples calls f with each sample of the chunk in [start, end], as its timestamp and exact value.

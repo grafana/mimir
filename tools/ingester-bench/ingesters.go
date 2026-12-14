@@ -189,16 +189,30 @@ func (p *ingesterProcess) url(path string) string {
 	return "http://127.0.0.1:" + strconv.Itoa(p.httpPort) + path
 }
 
+// A stalled ingester must not prevent the other ingesters' results from being saved.
+var diagnosticsClient = &http.Client{Timeout: 10 * time.Second}
+
+func (p *ingesterProcess) get(ctx context.Context, path string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.url(path), nil)
+	if err != nil {
+		return nil, err
+	}
+	return diagnosticsClient.Do(req)
+}
+
 // metrics scrapes the ingester's metrics, summing the samples of each metric name.
-func (p *ingesterProcess) metrics() (map[string]float64, error) {
-	resp, err := http.Get(p.url("/metrics"))
+func (p *ingesterProcess) metrics(ctx context.Context) (map[string]float64, error) {
+	resp, err := p.get(ctx, "/metrics")
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("get metrics: %s", resp.Status)
+	}
 	parser := expfmt.NewTextParser(model.UTF8Validation)
 	families, err := parser.TextToMetricFamilies(bufio.NewReader(resp.Body))
-	if err != nil && len(families) == 0 {
+	if err != nil {
 		return nil, err
 	}
 	out := map[string]float64{}
@@ -287,8 +301,8 @@ func (p *ingesterProcess) stop() {
 }
 
 // version is the ingester's build, as it says it is.
-func (p *ingesterProcess) version() string {
-	resp, err := http.Get(p.url("/api/v1/status/buildinfo"))
+func (p *ingesterProcess) version(ctx context.Context) string {
+	resp, err := p.get(ctx, "/api/v1/status/buildinfo")
 	if err != nil {
 		return "unknown"
 	}

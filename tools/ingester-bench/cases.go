@@ -119,11 +119,18 @@ func (g *queryGen) caseRequest(name string, n int) *request {
 // CaseReport measures the whole process including ingestion. The ingest-only case
 // gives a baseline without assuming that background work is constant.
 type CaseReport struct {
-	Name           string    `json:"name"`
-	CPUProfiles    []string  `json:"cpu_profiles,omitempty"`
-	Seconds        float64   `json:"seconds"`
-	CPUCores       []float64 `json:"cpu_cores"`
-	AllocBytesPerS []float64 `json:"alloc_bytes_per_second"`
+	Name           string     `json:"name"`
+	CPUProfiles    []string   `json:"cpu_profiles,omitempty"`
+	Seconds        float64    `json:"seconds"`
+	CPUCores       []*float64 `json:"cpu_cores"`
+	AllocBytesPerS []*float64 `json:"alloc_bytes_per_second"`
+}
+
+func formatRate(rate *float64, format string) string {
+	if rate == nil {
+		return "unavailable"
+	}
+	return fmt.Sprintf(format, *rate)
 }
 
 // Synchronous reads let even a slow case finish without queuing or dropping the next request.
@@ -132,7 +139,7 @@ func (d *driver) runCases(ctx context.Context, cfg config, cases []string) ([]Ca
 	for _, name := range append([]string{"ingest-only"}, cases...) {
 		log.Printf("measuring %s for %s", name, cfg.caseDuration)
 		s := newSampler(d.ingesters, d.feed)
-		s.snapshot(&s.start)
+		s.start = s.snapshot(ctx)
 		s.startAt = time.Now()
 		report := CaseReport{Name: name}
 		var profiles sync.WaitGroup
@@ -161,25 +168,17 @@ func (d *driver) runCases(ctx context.Context, cfg config, cases []string) ([]Ca
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		s.snapshot(&s.end)
 		s.endAt = time.Now()
+		s.end = s.snapshot(ctx)
 		d.recorder.phase(name, s.startAt, s.endAt)
 		report.Seconds = s.endAt.Sub(s.startAt).Seconds()
 		for i, ing := range d.ingesters {
-			for _, key := range []string{"process_cpu_seconds_total", "go_memstats_alloc_bytes_total"} {
-				if _, ok := s.start[i][key]; !ok {
-					return nil, fmt.Errorf("%s: missing initial %s for %s", name, key, ing.name)
-				}
-				if _, ok := s.end[i][key]; !ok {
-					return nil, fmt.Errorf("%s: missing final %s for %s", name, key, ing.name)
-				}
-			}
 			r := s.resources(i)
+			log.Printf("%s %s CPU cores %s, allocated bytes/s %s", name, ing.name, formatRate(r.CPUCores, "%.3f"), formatRate(r.AllocBytesPerS, "%.0f"))
 			report.CPUCores = append(report.CPUCores, r.CPUCores)
 			report.AllocBytesPerS = append(report.AllocBytesPerS, r.AllocBytesPerS)
 		}
 		reports = append(reports, report)
-		log.Printf("%s CPU cores %.3f, allocated bytes/s %.0f", name, report.CPUCores, report.AllocBytesPerS)
 		if stats := d.stats[name]; stats != nil {
 			log.Printf("%s compared=%d awaiting retry=%d", name, stats.compared, stats.compared-stats.match)
 			for i, l := range stats.latencies {

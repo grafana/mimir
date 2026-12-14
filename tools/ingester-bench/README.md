@@ -87,7 +87,8 @@ IMAGE_REPO=registry.example.com/me/ingester-bench KUBE_CONTEXT=my-cluster NAMESP
 The bench backfills and replays once, warms up with ingestion alone and measures an ingest-only baseline.
 Each case then runs for `-case-duration` (default 1m), as does the baseline. The driver sends each request
 to all ingesters together and waits for all answers before sending the next request. The feed stays live.
-Retries wait until all cases finish. This mode replaces `-duration` and `-concurrency` and cannot use
+By default the driver compares every isolated read, including in Kubernetes. Set `-compare-fraction` to sample instead.
+Retries and heap dumps wait until all cases finish. This mode replaces `-duration` and `-concurrency` and cannot use
 `-query-scale` or `-read-scales`. Without `-read-cases`, the bench runs the mixed workload.
 
 The cases use the largest synthetic tenant. Small reads cycle through the smaller half of its metrics.
@@ -100,7 +101,8 @@ active series from all series in memory.
 The driver logs timings and resource use after each case. The report highlights higher p99 latencies
 relative to A and pairs the slowest requests with the other ingesters' timings. Check the sample counts,
 errors and mismatches before interpreting ratios. CPU and allocation rates include ingestion and
-background work. Each case has its own CPU profiles, capped at half its duration.
+background work. A failed boundary scrape is retried once. Missing or reset counters produce a dash
+in the report and `null` in JSON, so other cases and measurements remain usable. Each case has its own CPU profiles, capped at half its duration.
 Use `-cpu-profile-seconds=0` to skip them in this mode. In `report.json`, `cases` holds the measurements
 in run order and `apis` holds latency and comparison results keyed by case name.
 
@@ -143,6 +145,10 @@ ports, ring, Kafka, data directories, retention, out-of-order window and the ten
 
 ## The report
 
+A read counts as too large if any response exceeds the comparison limit. When only one side
+of a pair exceeds it, the driver retries the difference and reports a mismatch if it persists.
+If both sides exceed the limit, that pair is incomparable.
+
 Each run's directory (`-out`) has:
 
 - `report.html`, with:
@@ -173,7 +179,7 @@ adds a report from elsewhere, and `-render=report.json` writes its `report.html`
 | `-out-of-order-window` | 2h            | Out-of-order window of the tenants.                                                                                                                               |
 | `-query-scale`         | 1             | Factor of the profile's read rates.                                                                                                                               |
 | `-read-scales`         |               | Factors of some reads' rates, such as `LabelNamesAndValues=50,QueryStream=0`, so a short run gets enough of the rare reads.                                       |
-| `-compare-fraction`    | 1             | Share of reads whose answers are compared. All reads are sent and timed. Comparing at production rates takes the bench more CPU than reading takes the ingesters. |
+| `-compare-fraction`    | -1            | Share of answers to compare. The default compares all reads except in external mixed runs, where it compares 10%. All reads are sent and timed. |
 | `-concurrency`         | 256           | Reads in flight at most. Reads beyond it are dropped and counted.                                                                                                 |
 | `-profile`             | built-in      | JSON profile of the series and reads. Its fields replace the built-in profile's.                                                                                  |
 | `-keep`                | false         | Keep the ingesters' data, to look at after a mismatch.                                                                                                            |

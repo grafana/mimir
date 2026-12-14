@@ -45,8 +45,6 @@ spec:
             - -warmup=21m
             - -duration=15m
             - -hold=1h
-            # Comparing every read at production rates takes the driver more CPU than reading takes the ingesters.
-            - -compare-fraction=0.1
             # - -profile=/profile/profile.json
           # The in-process Kafka holds the backfill, and reads of the largest queries hold their responses.
           resources:

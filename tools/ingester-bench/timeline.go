@@ -165,7 +165,7 @@ func (r *recorder) sample(ctx context.Context, ingesters []*ingesterProcess, f *
 		produced := f.lastOffset.Load()
 		for i, ing := range ingesters {
 			p := IngesterPoint{T: now.Unix()}
-			m, err := ing.metrics()
+			m, err := ing.metrics(ctx)
 			if err == nil {
 				p.Up = true
 				if previous[i] != nil {

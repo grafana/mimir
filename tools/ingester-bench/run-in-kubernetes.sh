@@ -71,7 +71,7 @@ if profile:
 if selector:
     key, value = selector.split('=', 1)
     s = s.replace('      shareProcessNamespace: true\n', f'      shareProcessNamespace: true\n      nodeSelector: {{ {key}: {value} }}\n')
-# Extra flags override even the last default, -compare-fraction.
+# Keep overrides after the defaults and preserve command-line order.
 s = s.replace('          # The in-process Kafka', ''.join(f'            - {json.dumps(flag)}\n' for flag in extra) + '          # The in-process Kafka', 1)
 print(s)
 PY

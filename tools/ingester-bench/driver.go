@@ -31,6 +31,7 @@ type driver struct {
 	retries   int
 	// The share of reads whose responses are compared.
 	compareFraction float64
+	itemLimit       int
 	// Offsets of reads are this old, so that the ingesters already consumed them and reads don't wait.
 	offsetAge time.Duration
 
@@ -54,6 +55,7 @@ type apiStats struct {
 	firstErrors []string
 	latencies   [][]time.Duration
 	items       int64
+	itemReads   int
 	// The slowest reads of the window on each ingester, slowest first.
 	slowest [][]timedRead
 }
@@ -84,7 +86,7 @@ func (s *apiStats) keepSlowest(i int, took []time.Duration, req *request) {
 func newDriver(gen *queryGen, f *feed, ingesters []*ingesterProcess, concurrency int, retryDelay time.Duration) *driver {
 	return &driver{
 		gen: gen, feed: f, ingesters: ingesters, slots: make(chan struct{}, concurrency), timeout: time.Minute,
-		retryDelay: retryDelay, retries: 2, offsetAge: 2 * time.Second, stats: map[string]*apiStats{}, compareFraction: 1,
+		retryDelay: retryDelay, retries: 2, offsetAge: 2 * time.Second, stats: map[string]*apiStats{}, compareFraction: 1, itemLimit: maxItems,
 	}
 }
 
@@ -179,15 +181,27 @@ func (d *driver) run(ctx, retries context.Context, rates map[string]float64, see
 	wg.Wait()
 }
 
+// An overflow has a direction just like an item difference, but no item hash.
+type responseDiff struct {
+	items        map[uint64]int
+	oversized    rune
+	inconclusive bool
+}
+
+func (d responseDiff) differs() bool {
+	return d.oversized != 0 || len(d.items) > 0
+}
+
 // compare reads the request from every ingester, and compares each one's answer with A's. A retry only keeps the
 // differences that were there before, and differ the same way, of before's ingesters.
-func (d *driver) compare(ctx context.Context, req *request, before []map[uint64]int, attempt int) {
+func (d *driver) compare(ctx context.Context, req *request, before []responseDiff, attempt int) {
 	// Every read is sent and timed; only some are compared, whose normalizing takes the bench more CPU than the reads
 	// take the ingesters.
 	comparing := attempt > 0 || rand.Float64() < d.compareFraction
 	offset := d.feed.offsetProducedBefore(d.offsetAge)
 	n := len(d.ingesters)
 	results := make([][]uint64, n)
+	oversized := make([]bool, n)
 	errs := make([]error, n)
 	latencies := make([]time.Duration, n)
 	var wg sync.WaitGroup
@@ -205,28 +219,28 @@ func (d *driver) compare(ctx context.Context, req *request, before []map[uint64]
 				d.logSlow(ing.name, latencies[i], errs[i], req)
 			}
 			if errs[i] == nil && comparing {
-				results[i], errs[i] = normalize(req, responses, nil)
+				results[i], errs[i] = normalize(req, responses, nil, d.itemLimit)
+				if errors.Is(errs[i], errTooLarge) {
+					// The RPC succeeded, so its latency still belongs in the report.
+					oversized[i], errs[i] = true, nil
+				}
 			}
 		}()
 	}
 	wg.Wait()
 	measuring := d.measuring.Load()
 	if attempt == 0 && d.recorder != nil {
-		// A response too large to compare was still read.
-		readErrs := slices.Clone(errs)
-		for i := range readErrs {
-			if errors.Is(readErrs[i], errTooLarge) {
-				readErrs[i] = nil
-			}
-		}
-		d.recorder.read(req.api, latencies, readErrs)
+		d.recorder.read(req.api, latencies, errs)
 	}
 	d.mu.Lock()
 	s := d.statsOf(req.api)
 	if attempt == 0 {
 		s.sent++
+		if slices.Contains(oversized, true) {
+			s.tooLarge++
+		}
 		for i := range errs {
-			if errs[i] != nil && !errors.Is(errs[i], errTooLarge) {
+			if errs[i] != nil {
 				s.errors[i]++
 				if s.firstErrors[i] == "" {
 					s.firstErrors[i] = errs[i].Error()
@@ -239,36 +253,57 @@ func (d *driver) compare(ctx context.Context, req *request, before []map[uint64]
 		}
 	}
 	d.mu.Unlock()
-	failed := slices.ContainsFunc(errs, func(err error) bool { return err != nil })
-	if !comparing && !failed {
+	if !comparing || slices.ContainsFunc(errs, func(err error) bool { return err != nil }) {
 		return
 	}
-	if failed {
-		if slices.ContainsFunc(errs, func(err error) bool { return errors.Is(err, errTooLarge) }) {
-			d.mu.Lock()
-			d.statsOf(req.api).tooLarge++
-			d.mu.Unlock()
-		}
+	// When every response exceeds the limit there's no evidence of a match or a difference.
+	if !slices.Contains(oversized, false) {
 		return
 	}
-	// diffs[i] is how ingester i differs from A, nil for A.
-	diffs := make([]map[uint64]int, n)
+	diffs := make([]responseDiff, n)
 	differs := false
 	for i := 1; i < n; i++ {
-		diffs[i] = difference(results[0], results[i])
+		if before != nil && !before[i].differs() {
+			diffs[i].inconclusive = before[i].inconclusive
+			continue
+		}
+		var diff responseDiff
+		switch {
+		case oversized[0] && oversized[i]:
+			diffs[i].inconclusive = true
+			continue
+		case oversized[0]:
+			diff.oversized = 'A'
+		case oversized[i]:
+			diff.oversized = 'A' + rune(i)
+		default:
+			diff.items = difference(results[0], results[i])
+		}
 		if before != nil {
-			for item, sign := range diffs[i] {
-				if before[i][item] != sign {
-					delete(diffs[i], item)
+			if diff.oversized != before[i].oversized && diff.differs() {
+				// A different kind of failure cannot confirm or clear the original difference.
+				diffs[i].inconclusive = true
+				continue
+			}
+			for item, sign := range diff.items {
+				if before[i].items[item] != sign {
+					delete(diff.items, item)
 				}
 			}
 		}
-		differs = differs || len(diffs[i]) > 0
+		diffs[i] = diff
+		differs = differs || diff.differs()
+	}
+	if !differs && slices.ContainsFunc(diffs, func(diff responseDiff) bool { return diff.inconclusive }) {
+		return
 	}
 	d.mu.Lock()
 	if attempt == 0 {
 		s.compared++
-		s.items += int64(len(results[0]))
+		if !oversized[0] {
+			s.items += int64(len(results[0]))
+			s.itemReads++
+		}
 	}
 	switch {
 	case !differs && attempt == 0:
@@ -308,7 +343,7 @@ func (d *driver) compare(ctx context.Context, req *request, before []map[uint64]
 	default:
 		s.mismatch++
 		for i, diff := range diffs {
-			if len(diff) > 0 {
+			if diff.differs() {
 				s.mismatchOf[i]++
 			}
 		}
@@ -326,14 +361,17 @@ func (d *driver) compare(ctx context.Context, req *request, before []map[uint64]
 }
 
 // describeMismatch reads the request once more for what the differing hashes are, of each ingester that differs from A.
-func (d *driver) describeMismatch(req *request, diffs []map[uint64]int) string {
+func (d *driver) describeMismatch(req *request, diffs []responseDiff) string {
 	explain := make([]map[uint64]string, len(d.ingesters))
 	for i, ing := range d.ingesters {
 		explain[i] = map[uint64]string{}
 		for _, diff := range diffs {
-			for h := range diff {
+			for h := range diff.items {
 				explain[i][h] = ""
 			}
+		}
+		if len(explain[i]) == 0 {
+			continue
 		}
 		ctx, cancel := context.WithTimeout(readContext(context.Background(), req.tenant, -1), d.timeout)
 		_, _ = read(ctx, ing.client, req, explain[i])
@@ -342,11 +380,15 @@ func (d *driver) describeMismatch(req *request, diffs []map[uint64]int) string {
 	var b strings.Builder
 	b.WriteString(req.String())
 	for i, diff := range diffs {
-		if len(diff) == 0 {
+		if diff.oversized != 0 {
+			fmt.Fprintf(&b, "\n  A vs %c: only %c exceeded the comparison limit of %d items", 'A'+rune(i), diff.oversized, d.itemLimit)
+			continue
+		}
+		if len(diff.items) == 0 {
 			continue
 		}
 		var onlyA, onlyOther []string
-		for h, sign := range diff {
+		for h, sign := range diff.items {
 			item := explain[0][h] + explain[i][h]
 			if item == "" {
 				item = fmt.Sprintf("(gone since: %x)", h)
