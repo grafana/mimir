@@ -280,6 +280,8 @@
 * [BUGFIX] Usage-tracker: Don't fail start-up when Kafka reports lost records while loading the snapshot or events. The usage-tracker logs a warning, loads the newest remaining snapshot record if it's recent enough, and stops waiting for events that Kafka lost. #17564
 * [BUGFIX] Querier: Return the same value for a series every time when two samples of the series have the same timestamp but different values and come from different store-gateways, or from ingesters and store-gateways. Previously, the value depended on which response arrived first. #17249
 * [BUGFIX] MQE: Return the input series unchanged from the experimental `info()` function on the query-frontend when the first argument has no metric selectors after optimization and produces no `job` or `instance` labels, as in `info(vector(1))` or `info(metric{a="1", a="2"} or vector(1))`. #17643
+* [ENHANCEMENT] Ingester: Route raw Kafka records through the ingester write path when the selected engine supports direct ingest. #17521
+* [ENHANCEMENT] Ingester: Allow tenant storage engines to track active series in their head and provide active-series counts and membership. #17524
 
 ### Mixin
 
