@@ -345,6 +345,20 @@ func (l Labels) RangeIDs(visit func(id uint32, value string) bool) {
 	}
 }
 
+// FirstPairs returns the encoded prefix of at most n complete labels.
+// A prefix ending inside a value would not preserve Prometheus ordering.
+func (l Labels) FirstPairs(n int) Labels {
+	rest := string(l)
+	for ; n > 0 && len(rest) > 0; n-- {
+		_, tag, after := NextEncoded(rest)
+		rest = after
+		if tag&1 == 0 {
+			rest = rest[tag>>1:]
+		}
+	}
+	return l[:len(l)-len(rest)]
+}
+
 // AppendSortKey appends to dst a key of the labels that compares as bytes as the labels do: for each label, its name's
 // rank in ranks, big-endian in as few bytes as the ranks need, then its value and a zero byte. It is false, with dst as
 // it was, for a value with a zero byte, whose key would compare otherwise.

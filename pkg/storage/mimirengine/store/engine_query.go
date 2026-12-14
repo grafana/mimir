@@ -702,6 +702,30 @@ func (e *Engine) selectRaw(start, end int64, compiled []compiledMatcher, room *s
 // compares as bytes in the same order (labels.AppendSortKey). A label with a zero byte would compare otherwise, so then
 // the series are compared as they are. The keys' memory is kept between sorts.
 func sortByLabels(selected []rawSeries) {
+	sortSeriesKeys(selected, true)
+}
+
+// Short series save little, and frequently repeated prefixes would need a
+// second sort for most series. Sample before paying for truncated keys.
+func useLabelPrefix(selected []rawSeries) bool {
+	if len(selected) < 1024 || len(selected[0].stored.FirstPairs(6)) == len(selected[0].stored) {
+		return false
+	}
+	first := selected[0].stored.FirstPairs(1)
+	var sample [32]labels.Labels
+	mixed := false
+	for i := range sample {
+		l := selected[len(selected)*i/len(sample)].stored
+		mixed = mixed || l.FirstPairs(1) != first
+		sample[i] = l.FirstPairs(3)
+		if slices.Contains(sample[:i], sample[i]) {
+			return false
+		}
+	}
+	return mixed
+}
+
+func sortSeriesKeys(selected []rawSeries, allowPrefix bool) {
 	if len(selected) < 2 {
 		return
 	}
@@ -711,12 +735,16 @@ func sortByLabels(selected []rawSeries) {
 		slices.SortFunc(selected, compare)
 		return
 	}
+	prefix := allowPrefix && useLabelPrefix(selected)
 	size := 0
 	for index := range selected {
 		size += len(selected[index].stored)
 	}
 	// At most 3 more bytes a label than its encoding's 2, which every label has at least.
 	size += size * 3 / 2
+	if prefix {
+		size = min(size, len(selected)*64)
+	}
 	scratch, _ := sortScratch.Get().(*labelSortScratch)
 	if scratch == nil {
 		scratch = &labelSortScratch{}
@@ -740,7 +768,11 @@ func sortByLabels(selected []rawSeries) {
 	for index := range selected {
 		start := len(buffer)
 		var ok bool
-		if buffer, ok = selected[index].stored.AppendSortKey(buffer, ranks); !ok {
+		stored := selected[index].stored
+		if prefix {
+			stored = stored.FirstPairs(3)
+		}
+		if buffer, ok = stored.AppendSortKey(buffer, ranks); !ok {
 			slices.SortFunc(selected, compare)
 			return
 		}
@@ -753,6 +785,18 @@ func sortByLabels(selected []rawSeries) {
 	scratch.series = append(scratch.series[:0], selected...)
 	for index := range keys {
 		selected[index] = scratch.series[keys[index].index]
+	}
+	if prefix {
+		for i := 0; i < len(keys); {
+			j := i + 1
+			for j < len(keys) && bytes.Equal(keys[i].key(buffer), keys[j].key(buffer)) {
+				j++
+			}
+			if j > i+1 {
+				sortSeriesKeys(selected[i:j], false)
+			}
+			i = j
+		}
 	}
 }
 

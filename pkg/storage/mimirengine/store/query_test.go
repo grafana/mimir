@@ -331,3 +331,19 @@ func TestRawChunksOfTheChunksInTheRangeAreThoseOfEveryChunk(t *testing.T) {
 	require.Positive(t, inOrder)
 	require.Positive(t, headOnly)
 }
+
+func TestSortByLabelsTiedPrefixes(t *testing.T) {
+	selected := make([]rawSeries, 2048)
+	for i := range selected {
+		n := i
+		if i%64 != 0 && i < 500 {
+			n = 1
+		}
+		pairs := [][2]string{{"__name__", fmt.Sprint(n)}, {"a", "a"}, {"b", "b"}, {"c", "c"}, {"d", "d"}, {"e", "e"}, {"z", fmt.Sprintf("x%c%d", i%2, len(selected)-i)}}
+		selected[i].stored = labels.FromSorted(pairs)
+	}
+	require.True(t, useLabelPrefix(selected))
+	snapshot := labels.TakeSnapshot()
+	sortByLabels(selected)
+	require.True(t, slices.IsSortedFunc(selected, func(a, b rawSeries) int { return compareLabels(snapshot, a.stored, b.stored) }))
+}
