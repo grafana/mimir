@@ -9,6 +9,7 @@ import (
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/stretchr/testify/require"
@@ -167,4 +168,58 @@ func TestSamplingObserveBudgets(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		require.Zero(t, res.ChunksExamined)
 	})
+}
+
+func TestSamplingResponseValidateMergeStatistics(t *testing.T) {
+	for name, invalid := range map[string]*SamplingResponse{
+		"nil":                     nil,
+		"too many series":         {SeriesExamined: MaxSeries + 1},
+		"too many chunks":         {ChunksExamined: MaxChunks + 1},
+		"too many chunk bytes":    {ChunkBytes: MaxChunkBytes + 1},
+		"points exceed chunks":    {ChunksExamined: 1, Points: 2, PointCost: 2},
+		"NaN point cost":          {ChunksExamined: 1, Points: 1, PointCost: math.NaN()},
+		"Inf interval":            {Intervals: 1, IntervalMilliseconds: math.Inf(1)},
+		"negative point cost":     {ChunksExamined: 1, Points: 1, PointCost: -1},
+		"negative interval":       {Intervals: 1, IntervalMilliseconds: -1},
+		"cost without points":     {PointCost: 1},
+		"interval without counts": {IntervalMilliseconds: 1000},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Error(t, invalid.Validate())
+		})
+	}
+
+	res := &SamplingResponse{
+		Intervals: 2, IntervalMilliseconds: 30000,
+		Points: 2, PointCost: 4,
+		SeriesExamined: 2, ChunksExamined: 2, ChunkBytes: 128,
+		Warnings:        []string{"w1"},
+		AvailableBlocks: []string{"b1"},
+	}
+	require.NoError(t, res.Validate())
+	res.Merge(nil)
+	res.Merge(&SamplingResponse{
+		Intervals: 1, IntervalMilliseconds: 30000,
+		Points: 1, PointCost: 2,
+		SeriesExamined: 1, ChunksExamined: 1, ChunkBytes: 64,
+		Warnings:        []string{"w2"},
+		AvailableBlocks: []string{"b2"},
+	})
+	stats, warnings, err := res.Statistics()
+	require.NoError(t, err)
+	require.Equal(t, storage.CostSamplingStats{IntervalMilliseconds: 20000, AveragePointCost: 2}, stats)
+	warnStrings, _ := warnings.AsStrings("", 0, 0)
+	require.Equal(t, []string{"w1", "w2"}, warnStrings)
+	require.Equal(t, []string{"b1", "b2"}, res.AvailableBlocks)
+
+	res.Merge(&SamplingResponse{Unsupported: true})
+	_, warnings, err = res.Statistics()
+	require.ErrorIs(t, err, storage.ErrCostSamplingUnsupported)
+	warnStrings, _ = warnings.AsStrings("", 0, 0)
+	require.Equal(t, []string{"w1", "w2"}, warnStrings)
+
+	emptyStats, emptyWarnings, err := (*SamplingResponse)(nil).Statistics()
+	require.NoError(t, err)
+	require.Empty(t, emptyWarnings)
+	require.Equal(t, storage.CostSamplingStats{}, emptyStats)
 }

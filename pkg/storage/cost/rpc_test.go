@@ -157,7 +157,7 @@ func TestSamplingRPCCustomClientContextErrors(t *testing.T) {
 	}
 }
 
-func TestSamplingRPCUnimplemented(t *testing.T) {
+func TestSamplingRPCIngesterWrappers(t *testing.T) {
 	for name, ing := range map[string]client.IngesterServer{
 		"ingester": &ingester.Ingester{},
 		"wrapped ingester": ingester.NewIngesterProfilingWrapper(
@@ -166,7 +166,7 @@ func TestSamplingRPCUnimplemented(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			conn := newSamplingRPCConnection(t, ing, &storegatewaypb.UnimplementedStoreGatewayServer{})
 			res, err := client.NewIngesterClient(conn).SampleQueryCost(t.Context(), &cost.SamplingRequest{})
-			require.Equal(t, codes.Unimplemented, status.Code(err))
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
 			require.Nil(t, res)
 		})
 	}
