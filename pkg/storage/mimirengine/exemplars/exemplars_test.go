@@ -107,3 +107,33 @@ func TestEvictionQueueStaysBounded(t *testing.T) {
 	require.Equal(t, 10, storage.Len())
 	require.LessOrEqual(t, cap(storage.order), 1024)
 }
+
+func TestSelectMetricFollowsQueue(t *testing.T) {
+	storage := New[uint64](512)
+	metric := func(l uint64) string { return strconv.FormatUint(l%9, 10) }
+	check := func() {
+		for i := range 9 {
+			name := metric(uint64(i))
+			filter := func(l *uint64) bool { return *l%3 != 1 }
+			want := storage.Select(10, 3000, func(l *uint64) bool { return metric(*l) == name && filter(l) })
+			got := storage.SelectMetric(10, 3000, name, metric, filter)
+			require.ElementsMatch(t, want, got)
+		}
+	}
+	for i := range 1600 {
+		id := uint64(i % 600)
+		// IDs can reappear with different labels once their series has expired.
+		storage.Add(id, func() uint64 { return uint64(i) }, exemplar(int64(i), 1), 0)
+		if i%71 == 0 {
+			check()
+		}
+	}
+	storage.Resize(300)
+	check()
+	for i := range 50 {
+		add(storage, uint64(300+i), exemplar(2500, 1), 0)
+	}
+	check()
+	storage.Resize(0)
+	check()
+}

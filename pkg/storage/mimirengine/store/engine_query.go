@@ -1268,14 +1268,29 @@ func (q engineExemplarQuerier) Select(start, end int64, matcherSets ...[]*promla
 	tenantExemplars := q.e.store.exemplars
 	var selected []exemplars.Selected[labels.Labels]
 	if tenantExemplars != nil {
-		selected = tenantExemplars.Select(start, end, func(stored *labels.Labels) bool {
+		matches := func(stored *labels.Labels) bool {
 			for _, set := range compiled {
 				if matchesByID(*stored, set) {
 					return true
 				}
 			}
 			return false
-		})
+		}
+		// A union of selectors may cover several metrics.
+		var metric string
+		if len(matcherSets) == 1 {
+			for _, m := range matcherSets[0] {
+				if m.Name == metricNameLabel && m.Type == promlabels.MatchEqual {
+					metric = m.Value
+					break
+				}
+			}
+		}
+		if metric != "" {
+			selected = tenantExemplars.SelectMetric(start, end, metric, func(l labels.Labels) string { v, _ := l.Lookup(metricNameID); return v }, matches)
+		} else {
+			selected = tenantExemplars.Select(start, end, matches)
+		}
 	}
 	q.e.store.exemplarsLock.Unlock()
 	results := make([]exemplar.QueryResult, 0, len(selected))

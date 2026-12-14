@@ -100,6 +100,10 @@ type TenantExemplars[L any] struct {
 	order  []orderEntry
 	head   int
 	series map[uint64]*seriesExemplars[L]
+	// The exemplar ring outlives head postings. Exact metric queries catch up
+	// from the insertion queue, keeping index maintenance off the write path.
+	byMetric           map[string]map[uint64]struct{}
+	indexed, rebuildAt uint64
 }
 
 func New[L any](capacity int) *TenantExemplars[L] {
@@ -132,6 +136,9 @@ func (t *TenantExemplars[L]) OldestTimestamp() (int64, bool) {
 
 // Resize changes the capacity, keeping the newest exemplars like Prometheus's `Resize`.
 func (t *TenantExemplars[L]) Resize(capacity int) {
+	if capacity < t.capacity {
+		t.byMetric = nil
+	}
 	t.capacity = capacity
 	for t.Len() > capacity {
 		t.evictOldest()
@@ -248,29 +255,74 @@ type Selected[L any] struct {
 	Exemplars []Exemplar
 }
 
+// SelectMetric restricts a selection to one metric. metricName must use
+// the same label across calls. Evicted IDs are rechecked against the ring.
+func (t *TenantExemplars[L]) SelectMetric(start, end int64, name string, metricName func(L) string, matches func(*L) bool) []Selected[L] {
+	if len(t.series) < 256 {
+		return t.Select(start, end, func(l *L) bool { return metricName(*l) == name && matches(l) })
+	}
+	add := func(id uint64, series *seriesExemplars[L]) {
+		key := metricName(series.labels)
+		ids := t.byMetric[key]
+		if ids == nil {
+			ids = make(map[uint64]struct{})
+			t.byMetric[strings.Clone(key)] = ids
+		}
+		ids[id] = struct{}{}
+	}
+	if t.byMetric == nil || t.nextSequence >= t.rebuildAt {
+		// Bound stale IDs even when every insertion replaces a series.
+		t.byMetric = make(map[string]map[uint64]struct{})
+		for id, series := range t.series {
+			add(id, series)
+		}
+		t.rebuildAt = t.nextSequence + uint64(len(t.series))
+	} else {
+		// The last Len accepted insertions are exactly the live queue, even
+		// after compaction. One ID may have several live exemplars.
+		n := min(t.nextSequence-t.indexed, uint64(t.Len()))
+		for _, entry := range t.order[len(t.order)-int(n):] {
+			add(entry.seriesID, t.series[entry.seriesID])
+		}
+	}
+	t.indexed = t.nextSequence
+	var out []Selected[L]
+	for id := range t.byMetric[name] {
+		if series := t.series[id]; series != nil && metricName(series.labels) == name {
+			out = series.selectInto(out, start, end, matches)
+		}
+	}
+	return out
+}
+
 // Select returns the series with exemplars in [start, end].
 func (t *TenantExemplars[L]) Select(start, end int64, matches func(*L) bool) []Selected[L] {
 	var out []Selected[L]
 	for _, series := range t.series {
-		if series.exemplars[0].exemplar.TimestampMs > end || series.exemplars[series.newest].exemplar.TimestampMs < start {
-			continue
-		}
-		if !matches(&series.labels) {
-			continue
-		}
-		// Sorted by timestamp: the ones in range are one run, copied at their size.
-		from, _ := slices.BinarySearchFunc(series.exemplars, start, func(s stored, ts int64) int { return cmp.Compare(s.exemplar.TimestampMs, ts) })
-		to, found := slices.BinarySearchFunc(series.exemplars, end, func(s stored, ts int64) int { return cmp.Compare(s.exemplar.TimestampMs, ts) })
-		for found && to < len(series.exemplars) && series.exemplars[to].exemplar.TimestampMs <= end {
-			to++
-		}
-		exemplars := make([]Exemplar, 0, to-from)
-		for _, s := range series.exemplars[from:to] {
-			exemplars = append(exemplars, s.exemplar)
-		}
-		if len(exemplars) > 0 {
-			out = append(out, Selected[L]{Labels: series.labels, Exemplars: exemplars})
-		}
+		out = series.selectInto(out, start, end, matches)
+	}
+	return out
+}
+
+func (series *seriesExemplars[L]) selectInto(out []Selected[L], start, end int64, matches func(*L) bool) []Selected[L] {
+	if series.exemplars[0].exemplar.TimestampMs > end || series.exemplars[series.newest].exemplar.TimestampMs < start {
+		return out
+	}
+	if !matches(&series.labels) {
+		return out
+	}
+	// Sorted by timestamp: the ones in range are one run, copied at their size.
+	from, _ := slices.BinarySearchFunc(series.exemplars, start, func(s stored, ts int64) int { return cmp.Compare(s.exemplar.TimestampMs, ts) })
+	to, found := slices.BinarySearchFunc(series.exemplars, end, func(s stored, ts int64) int { return cmp.Compare(s.exemplar.TimestampMs, ts) })
+	for found && to < len(series.exemplars) && series.exemplars[to].exemplar.TimestampMs <= end {
+		to++
+	}
+	exemplars := make([]Exemplar, 0, to-from)
+	for _, s := range series.exemplars[from:to] {
+		exemplars = append(exemplars, s.exemplar)
+	}
+	if len(exemplars) > 0 {
+		out = append(out, Selected[L]{Labels: series.labels, Exemplars: exemplars})
 	}
 	return out
 }
