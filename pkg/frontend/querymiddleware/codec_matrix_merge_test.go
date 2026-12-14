@@ -209,3 +209,160 @@ func TestMatrixMerge_MatchesReference(t *testing.T) {
 		require.Equal(t, in, inputs, "iteration %d: inputs were modified", i)
 	}
 }
+
+func floatStream(name string, timestamps ...int64) SampleStream {
+	st := SampleStream{Labels: []mimirpb.LabelAdapter{{Name: "__name__", Value: name}}}
+	for _, ts := range timestamps {
+		st.Samples = append(st.Samples, mimirpb.FloatSample{TimestampMs: ts, Value: float64(ts)})
+	}
+	return st
+}
+
+func histogramStream(name string, timestamps ...int64) SampleStream {
+	st := SampleStream{Labels: []mimirpb.LabelAdapter{{Name: "__name__", Value: name}}}
+	for _, ts := range timestamps {
+		fh := histogram.FloatHistogram{Count: float64(ts), Sum: float64(ts)}
+		st.Histograms = append(st.Histograms, mimirpb.FloatHistogramPair{TimestampMs: ts, Histogram: mimirpb.FloatHistogramFromPrometheusModel(&fh)})
+	}
+	return st
+}
+
+func matrixResponse(series ...SampleStream) *PrometheusResponse {
+	return &PrometheusResponse{Status: statusSuccess, Data: &PrometheusData{ResultType: "matrix", Result: series}}
+}
+
+func TestMatrixMerge_EdgeCases(t *testing.T) {
+	tests := map[string]struct {
+		input    []*PrometheusResponse
+		expected []SampleStream
+	}{
+		"no responses": {
+			input:    nil,
+			expected: []SampleStream{},
+		},
+		"only responses without data": {
+			input:    []*PrometheusResponse{{Status: statusSuccess}, {Status: statusSuccess}},
+			expected: []SampleStream{},
+		},
+		"single response without series": {
+			input:    []*PrometheusResponse{matrixResponse()},
+			expected: []SampleStream{},
+		},
+		"responses without data are skipped before a single response with data": {
+			input:    []*PrometheusResponse{{Status: statusSuccess}, matrixResponse(floatStream("a", 1, 2), floatStream("b", 1, 2))},
+			expected: []SampleStream{floatStream("a", 1, 2), floatStream("b", 1, 2)},
+		},
+		"responses without data are skipped between responses with data": {
+			input:    []*PrometheusResponse{matrixResponse(floatStream("a", 1, 2)), {Status: statusSuccess}, matrixResponse(floatStream("a", 2, 3))},
+			expected: []SampleStream{floatStream("a", 1, 2, 3)},
+		},
+		"single unsorted response is sorted": {
+			input:    []*PrometheusResponse{matrixResponse(floatStream("b", 1), floatStream("a", 1))},
+			expected: []SampleStream{floatStream("a", 1), floatStream("b", 1)},
+		},
+		"single response with duplicate series is merged": {
+			input:    []*PrometheusResponse{matrixResponse(floatStream("a", 1, 2), floatStream("a", 2, 3))},
+			expected: []SampleStream{floatStream("a", 1, 2, 3)},
+		},
+		"float overlap of one sample is dropped": {
+			input:    []*PrometheusResponse{matrixResponse(floatStream("a", 1, 2, 3)), matrixResponse(floatStream("a", 3, 4, 5))},
+			expected: []SampleStream{floatStream("a", 1, 2, 3, 4, 5)},
+		},
+		"float overlap of many samples is dropped": {
+			input:    []*PrometheusResponse{matrixResponse(floatStream("a", 1, 2, 3, 4)), matrixResponse(floatStream("a", 2, 3, 4, 5))},
+			expected: []SampleStream{floatStream("a", 1, 2, 3, 4, 5)},
+		},
+		"histogram overlap of one sample is dropped": {
+			input:    []*PrometheusResponse{matrixResponse(histogramStream("a", 1, 2, 3)), matrixResponse(histogramStream("a", 3, 4))},
+			expected: []SampleStream{histogramStream("a", 1, 2, 3, 4)},
+		},
+		"histogram overlap of many samples is dropped": {
+			input:    []*PrometheusResponse{matrixResponse(histogramStream("a", 1, 2, 3, 4)), matrixResponse(histogramStream("a", 2, 3, 4, 5, 6))},
+			expected: []SampleStream{histogramStream("a", 1, 2, 3, 4, 5, 6)},
+		},
+		"histogram fully covered by the previous response is dropped": {
+			input:    []*PrometheusResponse{matrixResponse(histogramStream("a", 1, 2, 3, 4)), matrixResponse(histogramStream("a", 1, 2))},
+			expected: []SampleStream{histogramStream("a", 1, 2, 3, 4)},
+		},
+		"series present in only some responses": {
+			input: []*PrometheusResponse{
+				matrixResponse(floatStream("a", 1, 2), floatStream("b", 1, 2)),
+				matrixResponse(floatStream("b", 3, 4), floatStream("c", 3, 4)),
+				matrixResponse(floatStream("a", 5, 6), floatStream("c", 5, 6)),
+			},
+			expected: []SampleStream{floatStream("a", 1, 2, 5, 6), floatStream("b", 1, 2, 3, 4), floatStream("c", 3, 4, 5, 6)},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			// Whatever the expected output, it must match the previous implementation.
+			require.Equal(t, matrixMergeReference(cloneResponsesAllowNilData(tc.input)), matrixMerge(cloneResponsesAllowNilData(tc.input)))
+			require.Equal(t, tc.expected, matrixMerge(cloneResponsesAllowNilData(tc.input)))
+		})
+	}
+}
+
+func cloneResponsesAllowNilData(in []*PrometheusResponse) []*PrometheusResponse {
+	out := make([]*PrometheusResponse, 0, len(in))
+	for _, r := range in {
+		if r.Data == nil {
+			out = append(out, &PrometheusResponse{Status: r.Status})
+			continue
+		}
+		out = append(out, cloneResponses([]*PrometheusResponse{r})...)
+	}
+	return out
+}
+
+// The merged response may share sample memory with its inputs, so this test documents and enforces the
+// contract that makes that safe: the inputs are only released when the merged response is closed, and
+// the merged samples are valid until then.
+func TestCodec_MergeResponse_MergedSamplesValidUntilClosed(t *testing.T) {
+	// poison simulates an input releasing (and a pool reusing) its sample memory on Close.
+	poison := func(r *PrometheusResponse) {
+		for _, s := range r.Data.Result {
+			for i := range s.Samples {
+				s.Samples[i] = mimirpb.FloatSample{TimestampMs: -1, Value: -1}
+			}
+		}
+	}
+
+	tests := map[string][]*PrometheusResponse{
+		"single response (fast path)": {matrixResponse(floatStream("a", 1, 2, 3), floatStream("b", 1, 2, 3))},
+		"split responses (merge)": {
+			matrixResponse(floatStream("a", 1, 2, 3), floatStream("b", 1, 2, 3)),
+			matrixResponse(floatStream("a", 3, 4, 5), floatStream("c", 3, 4, 5)),
+		},
+	}
+
+	for name, in := range tests {
+		t.Run(name, func(t *testing.T) {
+			expected := matrixMergeReference(cloneResponses(in))
+
+			closed := make([]int, len(in))
+			responses := make([]Response, 0, len(in))
+			for i, r := range in {
+				responses = append(responses, &PrometheusResponseWithFinalizer{
+					PrometheusResponse: r,
+					finalizer:          func() { closed[i]++; poison(r) },
+				})
+			}
+
+			merged, err := Codec{}.MergeResponse(responses...)
+			require.NoError(t, err)
+
+			// Nothing is released by merging.
+			require.Equal(t, make([]int, len(in)), closed)
+			pr, ok := merged.GetPrometheusResponse()
+			require.True(t, ok)
+			require.Equal(t, expected, pr.Data.Result)
+
+			// Closing the merged response closes every input exactly once.
+			merged.Close()
+			for i := range closed {
+				require.Equal(t, 1, closed[i], "input %d", i)
+			}
+		})
+	}
+}
