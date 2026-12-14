@@ -595,6 +595,24 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expectedErr: ErrInvalidFetchMaxWait,
 		},
+		"should fail if the consumer group offset commit interval is 0": {
+			setup: func(cfg *Config) {
+				cfg.Enabled = true
+				cfg.KafkaConfig.Address = flagext.StringSliceCSV{"localhost"}
+				cfg.KafkaConfig.Topic = "test"
+				cfg.KafkaConfig.ConsumerGroupOffsetCommitInterval = 0
+			},
+			expectedErr: ErrInvalidConsumerGroupOffsetCommitInterval,
+		},
+		"should fail if the consumer group offset commit interval is negative": {
+			setup: func(cfg *Config) {
+				cfg.Enabled = true
+				cfg.KafkaConfig.Address = flagext.StringSliceCSV{"localhost"}
+				cfg.KafkaConfig.Topic = "test"
+				cfg.KafkaConfig.ConsumerGroupOffsetCommitInterval = -time.Second
+			},
+			expectedErr: ErrInvalidConsumerGroupOffsetCommitInterval,
+		},
 		"should fail if fsync concurrency is not at least 1": {
 			setup: func(cfg *Config) {
 				cfg.Enabled = true

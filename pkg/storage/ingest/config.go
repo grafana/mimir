@@ -74,14 +74,15 @@ var (
 	ErrSASLMSKIAMBadConfig               = fmt.Errorf("exactly one of static credentials, file path, or HTTP socket path must be configured to enable SASL AWS_MSK_IAM authentication")
 	ErrInvalidSASLMechanism              = fmt.Errorf("the configured SASL mechanism is invalid, must be one of: %s", util.JoinStrings(saslMechanismOptions, ", "))
 
-	ErrInvalidIngestionConcurrencyMax    = errors.New("ingest-storage.kafka.ingestion-concurrency-max must either be set to 0 or to a value greater than 0")
-	ErrInvalidIngestionConcurrencyParams = errors.New("ingest-storage.kafka.ingestion-concurrency-queue-capacity, ingest-storage.kafka.ingestion-concurrency-estimated-bytes-per-sample, ingest-storage.kafka.ingestion-concurrency-batch-size and ingest-storage.kafka.ingestion-concurrency-target-flushes-per-shard must be greater than 0")
-	ErrInvalidAutoCreateTopicParams      = errors.New("ingest-storage.kafka.auto-create-topic-default-partitions must be -1 or greater than 0 when ingest-storage.kafka.auto-create-topic-default-partitions=true")
-	ErrInvalidFetchMaxWait               = errors.New("the Kafka fetch max wait must be between 5s and 30s")
-	ErrInvalidRecordVersion              = errors.New("invalid record format version")
-	ErrInvalidWriteLogsFsyncConcurrency  = errors.New("the configured number of tenants to fsync concurrently before Kafka offsets are committed must be at least 1")
-	ErrInvalidWriteTimeoutOverhead       = fmt.Errorf("ingest-storage.kafka.write-timeout-overhead must be at least %s", MinKafkaRequestTimeoutOverhead)
-	ErrInvalidWarpstreamWriteTimeout     = fmt.Errorf("ingest-storage.kafka.write-timeout must be greater than or equal to twice ingest-storage.kafka.write-timeout-overhead when ingest-storage.kafka.backend=%s", KafkaBackendWarpstream)
+	ErrInvalidIngestionConcurrencyMax           = errors.New("ingest-storage.kafka.ingestion-concurrency-max must either be set to 0 or to a value greater than 0")
+	ErrInvalidIngestionConcurrencyParams        = errors.New("ingest-storage.kafka.ingestion-concurrency-queue-capacity, ingest-storage.kafka.ingestion-concurrency-estimated-bytes-per-sample, ingest-storage.kafka.ingestion-concurrency-batch-size and ingest-storage.kafka.ingestion-concurrency-target-flushes-per-shard must be greater than 0")
+	ErrInvalidAutoCreateTopicParams             = errors.New("ingest-storage.kafka.auto-create-topic-default-partitions must be -1 or greater than 0 when ingest-storage.kafka.auto-create-topic-default-partitions=true")
+	ErrInvalidConsumerGroupOffsetCommitInterval = errors.New("ingest-storage.kafka.consumer-group-offset-commit-interval must be greater than 0")
+	ErrInvalidFetchMaxWait                      = errors.New("the Kafka fetch max wait must be between 5s and 30s")
+	ErrInvalidRecordVersion                     = errors.New("invalid record format version")
+	ErrInvalidWriteLogsFsyncConcurrency         = errors.New("the configured number of tenants to fsync concurrently before Kafka offsets are committed must be at least 1")
+	ErrInvalidWriteTimeoutOverhead              = fmt.Errorf("ingest-storage.kafka.write-timeout-overhead must be at least %s", MinKafkaRequestTimeoutOverhead)
+	ErrInvalidWarpstreamWriteTimeout            = fmt.Errorf("ingest-storage.kafka.write-timeout must be greater than or equal to twice ingest-storage.kafka.write-timeout-overhead when ingest-storage.kafka.backend=%s", KafkaBackendWarpstream)
 
 	ErrInvalidAPIVersionsMaxVersion   = fmt.Errorf("ingest-storage.kafka.api-versions-max-version must be between 0 and %d (0 removes the cap)", supportedAPIVersionsMaxVersion())
 	ErrInvalidMaxDecompressBatchBytes = fmt.Errorf("ingest-storage.kafka.max-decompress-batch-bytes must be between 0 and %d (0 uses the Kafka client default of 1 GiB)", DefaultMaxDecompressBatchBytes)
@@ -388,6 +389,11 @@ func (cfg *KafkaConfig) Validate() error {
 
 	if err := ValidateRecordVersion(cfg.ProducerRecordVersion); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidRecordVersion, err)
+	}
+
+	// The partition committer creates a ticker with this interval, which panics if it isn't positive.
+	if cfg.ConsumerGroupOffsetCommitInterval <= 0 {
+		return ErrInvalidConsumerGroupOffsetCommitInterval
 	}
 
 	if cfg.FetchMaxWait < 5*time.Second || cfg.FetchMaxWait > 30*time.Second {
