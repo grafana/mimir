@@ -2048,6 +2048,19 @@ func TestEngineIndexLabelValueActiveAsByItsPostings(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, expected, got, "%s=%s", name, value)
 	}
+	// An inactive selector can share values with active series outside it.
+	for _, metric := range []string{"metric_1", "metric_0"} {
+		m := eq("__name__", metric)
+		_, err := ix.LabelNames(t.Context(), m)
+		require.NoError(t, err)
+		_, err = ix.LabelValues(t.Context(), "job", nil, m)
+		require.NoError(t, err)
+		check("job", "job-0")
+		check("job", "job-2")
+		late, err := native.IsLabelValueActive(t.Context(), "job", "job-0", 5001)
+		require.NoError(t, err)
+		require.False(t, late)
+	}
 	for n := range 4 {
 		check("__name__", fmt.Sprintf("metric_%d", n))
 	}
@@ -2057,6 +2070,8 @@ func TestEngineIndexLabelValueActiveAsByItsPostings(t *testing.T) {
 	for n := range 301 {
 		check("pod", fmt.Sprintf("pod-%d", n))
 	}
+	e.DeactivateSeries([]storage.SeriesRef{refs[3]})
+	check("pod", "pod-3")
 	check("absent", "x")
 }
 

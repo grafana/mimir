@@ -1381,7 +1381,8 @@ type engineIndex struct {
 	// of its series a second time: the label names and values API asks for the names and then for the values of each, which
 	// was a pass over the selector's series for each name.
 	selectorAsked  map[string]int
-	selectorValues map[string]map[string]map[string]struct{}
+	selectorValues map[string]map[uint32]map[string]uint64
+	latestValues   map[uint32]map[string]uint64
 }
 
 func (ix *engineIndex) Close() error { return nil }
@@ -1557,7 +1558,11 @@ func (ix *engineIndex) LabelValues(_ context.Context, name string, hints *storag
 		return nil, err
 	}
 	if values, ok := ix.selectorLabelValues(compiled, matchers); ok {
-		out := sortedKeys(values[name])
+		id, known := labels.Lookup(name)
+		if !known {
+			return []string{}, nil
+		}
+		out := sortedKeys(values[id])
 		if hints != nil {
 			out = limited(out, hints.Limit)
 		}
@@ -1595,9 +1600,14 @@ func (ix *engineIndex) LabelValues(_ context.Context, name string, hints *storag
 // LabelNames returns the label names of the head's series matching matchers, sorted.
 func (ix *engineIndex) LabelNames(_ context.Context, matchers ...*promlabels.Matcher) ([]string, error) {
 	ix.askedForSelector(matchers)
-	set := map[string]struct{}{}
+	var seen []bool
 	add := func(entry *seriesEntry) {
-		entry.labels.Range(func(name, _ string) { set[name] = struct{}{} })
+		forEachLabelID(entry.labels, func(id uint32) {
+			if int(id) >= len(seen) {
+				seen = append(seen, make([]bool, int(id)+1-len(seen))...)
+			}
+			seen[id] = true
+		})
 	}
 	compiled, err := compilePromMatchers(nil, matchers)
 	if err != nil {
@@ -1608,11 +1618,15 @@ func (ix *engineIndex) LabelNames(_ context.Context, matchers ...*promlabels.Mat
 	} else {
 		ix.forEachMatching(compiled, add)
 	}
-	// The blocks' names are interned, so they don't reference the mapping.
+	names := sortedLabelNames(seen)
+	var cold map[string]struct{}
 	ix.forEachIdleEvicted(compiled, func(series *coldSeries) {
-		series.rangeNameIDs(func(id uint64) { set[series.block.names[id]] = struct{}{} })
+		if cold == nil {
+			cold = map[string]struct{}{}
+		}
+		series.rangeNameIDs(func(id uint64) { cold[series.block.names[id]] = struct{}{} })
 	})
-	return sortedKeys(set), nil
+	return mergeLabelNames(names, sortedNameKeys(cold)), nil
 }
 
 func (ix *engineIndex) LabelNamesFor(_ context.Context, postings index.Postings) ([]string, error) {
@@ -1735,7 +1749,7 @@ func (ix *engineIndex) askedForSelector(matchers []*promlabels.Matcher) (string,
 
 // selectorLabelValues returns the values of each label of the series matching the selector, once the reader was asked
 // about them before: one pass over the series answers the reader's lookups of every name.
-func (ix *engineIndex) selectorLabelValues(compiled []compiledMatcher, matchers []*promlabels.Matcher) (map[string]map[string]struct{}, bool) {
+func (ix *engineIndex) selectorLabelValues(compiled []compiledMatcher, matchers []*promlabels.Matcher) (map[uint32]map[string]uint64, bool) {
 	if len(matchers) == 0 {
 		return nil, false
 	}
@@ -1749,25 +1763,35 @@ func (ix *engineIndex) selectorLabelValues(compiled []compiledMatcher, matchers 
 	if _, asked := ix.askedForSelector(matchers); asked < 2 {
 		return nil, false
 	}
-	values = map[string]map[string]struct{}{}
-	add := func(name, value string) {
-		set, ok := values[name]
-		if !ok {
-			set = map[string]struct{}{}
-			values[name] = set
+	// Keep one candidate reference per value. Checking that series directly
+	// avoids probing every shard for a high-cardinality label. A value can
+	// also be active outside this selector, so a miss still needs postings.
+	values = make(map[uint32]map[string]uint64)
+	var ref uint64
+	add := func(id uint32, value string) bool {
+		set := values[id]
+		if set == nil {
+			set = map[string]uint64{}
+			values[id] = set
 		}
-		set[value] = struct{}{}
+		if _, ok := set[value]; !ok {
+			set[value] = ref
+		}
+		return true
 	}
-	// The values point into the series' labels, which are their own allocations: they stay valid for the reader.
-	ix.forEachMatching(compiled, func(entry *seriesEntry) { entry.labels.Range(add) })
-	// A cold series' labels are decoded into an allocation of their own, out of the block's mapping.
-	ix.forEachIdleEvicted(compiled, func(series *coldSeries) { series.labels().Range(add) })
+	ix.forEachMatching(compiled, func(entry *seriesEntry) {
+		ref = entry.series.ref
+		entry.labels.RangeIDs(add)
+	})
+	ref = 0
+	ix.forEachIdleEvicted(compiled, func(series *coldSeries) { series.labels().RangeIDs(add) })
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	if ix.selectorValues == nil {
-		ix.selectorValues = map[string]map[string]map[string]struct{}{}
+		ix.selectorValues = make(map[string]map[uint32]map[string]uint64)
 	}
 	ix.selectorValues[key] = values
+	ix.latestValues = values
 	return values, true
 }
 
@@ -1971,7 +1995,30 @@ func (s *activeScratch) give() {
 // IsLabelValueActive reports whether a head series with the label's value was ingested since cutoffMs, as the ingester's
 // active series check of the value's postings does, stopping at the first.
 func (ix *engineIndex) IsLabelValueActive(_ context.Context, name, value string, cutoffMs int64) (bool, error) {
+	id, known := labels.Lookup(name)
+	if !known {
+		return false, nil
+	}
+	ix.mu.RLock()
+	ref := ix.latestValues[id][value]
+	ix.mu.RUnlock()
 	active := false
+	if ref != 0 {
+		// References are never reused, but a series can be deactivated or
+		// removed between listing its values and checking activity.
+		index := refShard(ref)
+		shard := ix.e.store.shards[index]
+		shard.RLock()
+		if t := ix.e.tenant(index); t != nil {
+			if entry, ok := ix.e.lookupLocked(t, ref); ok {
+				active = entry.series.isActive(cutoffMs)
+			}
+		}
+		shard.RUnlock()
+		if active {
+			return true, nil
+		}
+	}
 	if name == metricNameLabel {
 		for index, shard := range ix.e.store.shards {
 			shard.RLock()
@@ -1991,10 +2038,6 @@ func (ix *engineIndex) IsLabelValueActive(_ context.Context, name, value string,
 				return true, nil
 			}
 		}
-		return false, nil
-	}
-	id, known := labels.Lookup(name)
-	if !known {
 		return false, nil
 	}
 	key := postingKey(value)

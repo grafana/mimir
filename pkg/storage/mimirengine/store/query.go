@@ -1531,7 +1531,7 @@ func labelValue(stored labels.Labels, id uint32) (string, bool) {
 	return stored.Lookup(id)
 }
 
-func sortedKeys(set map[string]struct{}) []string {
+func sortedKeys[V any](set map[string]V) []string {
 	keys := make([]string, 0, len(set))
 	for key := range set {
 		keys = append(keys, detach(key))
