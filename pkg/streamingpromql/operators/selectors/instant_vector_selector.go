@@ -138,7 +138,7 @@ func (v *InstantVectorSelector) NextSeries(ctx context.Context) (types.InstantVe
 			}
 		case chunkenc.ValFloat:
 			t, f = v.memoizedIterator.At()
-			if v.Selector.ReturnStartTimestamps && t <= ts {
+			if v.Selector.ReturnStartTimestamps {
 				st = v.memoizedIterator.AtST()
 			}
 		case chunkenc.ValHistogram, chunkenc.ValFloatHistogram:
@@ -149,7 +149,7 @@ func (v *InstantVectorSelector) NextSeries(ctx context.Context) (types.InstantVe
 			} else {
 				t, h = v.memoizedIterator.AtFloatHistogram()
 			}
-			if v.Selector.ReturnStartTimestamps && t <= ts {
+			if v.Selector.ReturnStartTimestamps {
 				st = v.memoizedIterator.AtST()
 			}
 
