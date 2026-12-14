@@ -163,7 +163,7 @@ func (l *runtimeConfigLoader) load(r io.Reader) (interface{}, error) {
 		return nil, errMultipleDocuments
 	}
 
-	if err := l.validateAll(overrides); err != nil {
+	if err := l.validateAll(overrides, nil); err != nil {
 		return nil, err
 	}
 
@@ -174,12 +174,14 @@ func (l *runtimeConfigLoader) load(r io.Reader) (interface{}, error) {
 func (l *runtimeConfigLoader) loadFromMap(m map[string]interface{}) (interface{}, error) {
 	overrides := &runtimeConfigValues{}
 
-	decodedTenants, err := l.decodeRuntimeConfig(m, overrides)
+	decodedTenants, reused, err := l.decodeRuntimeConfig(m, overrides)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := l.validateAll(overrides); err != nil {
+	// The reused Limits were validated when they were decoded, and they are already used by readers of the
+	// previous config. Validation can modify Limits, so it must not run on them again.
+	if err := l.validateAll(overrides, reused); err != nil {
 		return nil, err
 	}
 
@@ -193,16 +195,16 @@ func (l *runtimeConfigLoader) loadFromMap(m map[string]interface{}) (interface{}
 // decodeRuntimeConfig decodes the raw runtime config m into out. The overrides of each tenant are the bulk
 // of the work, and they rarely change all at once, so the Limits of tenants whose raw overrides are the same
 // as in the last successful load are reused instead of being decoded again. It returns the decoded
-// tenants to remember for the next load.
+// tenants to remember for the next load, and the IDs of the tenants whose Limits were reused.
 //
 // The reused Limits are shared by the configs of different loads, so they must be treated as read-only,
 // as they already are by every reader of the runtime config.
-func (l *runtimeConfigLoader) decodeRuntimeConfig(m map[string]interface{}, out *runtimeConfigValues) (map[string]decodedTenantLimits, error) {
+func (l *runtimeConfigLoader) decodeRuntimeConfig(m map[string]interface{}, out *runtimeConfigValues) (decoded map[string]decodedTenantLimits, reused map[string]struct{}, _ error) {
 	const overridesKey = "overrides"
 
 	rawTenants, ok := m[overridesKey].(map[string]any)
 	if !ok || len(rawTenants) == 0 {
-		return nil, validation.DecodeLimitsMap(m, out)
+		return nil, nil, validation.DecodeLimitsMap(m, out)
 	}
 
 	// Decoded Limits depend on the defaults they were decoded on top of.
@@ -219,12 +221,13 @@ func (l *runtimeConfigLoader) decodeRuntimeConfig(m map[string]interface{}, out 
 		}
 	}
 	if err := validation.DecodeLimitsMap(rest, out); err != nil {
-		return nil, decodeFullAfterFailure(m, err)
+		return nil, nil, decodeFullAfterFailure(m, err)
 	}
 
 	tenantLimits := make(map[string]*validation.Limits, len(rawTenants))
 	fingerprints := make(map[string][sha256.Size]byte, len(rawTenants))
 	changed := make(map[string]any)
+	reused = make(map[string]struct{})
 	fp := newFingerprinter()
 	for tenantID, raw := range rawTenants {
 		sum, ok := fp.fingerprint(raw)
@@ -235,17 +238,18 @@ func (l *runtimeConfigLoader) decodeRuntimeConfig(m map[string]interface{}, out 
 		fingerprints[tenantID] = sum
 		if last, found := l.lastTenantLimits[tenantID]; found && last.fingerprint == sum {
 			tenantLimits[tenantID] = last.limits
+			reused[tenantID] = struct{}{}
 			continue
 		}
 		changed[tenantID] = raw
 	}
 
 	if len(changed) > 0 {
-		decoded := &runtimeConfigValues{}
-		if err := validation.DecodeLimitsMap(map[string]any{overridesKey: changed}, decoded); err != nil {
-			return nil, decodeFullAfterFailure(m, err)
+		changedValues := &runtimeConfigValues{}
+		if err := validation.DecodeLimitsMap(map[string]any{overridesKey: changed}, changedValues); err != nil {
+			return nil, nil, decodeFullAfterFailure(m, err)
 		}
-		for tenantID, limits := range decoded.TenantLimits {
+		for tenantID, limits := range changedValues.TenantLimits {
 			tenantLimits[tenantID] = limits
 		}
 	}
@@ -258,7 +262,7 @@ func (l *runtimeConfigLoader) decodeRuntimeConfig(m map[string]interface{}, out 
 			remembered[tenantID] = decodedTenantLimits{fingerprint: sum, limits: limits}
 		}
 	}
-	return remembered, nil
+	return remembered, reused, nil
 }
 
 // fingerprinter computes SHA-256 fingerprints of raw runtime config values. Two values that decode to
@@ -337,7 +341,8 @@ func decodeFullAfterFailure(m map[string]any, original error) error {
 	return original
 }
 
-func (l *runtimeConfigLoader) validateAll(overrides *runtimeConfigValues) error {
+// validateAll validates the overrides. The tenants in skipTenants are not validated.
+func (l *runtimeConfigLoader) validateAll(overrides *runtimeConfigValues, skipTenants map[string]struct{}) error {
 	if err := l.validateCompartmentEpochs(overrides.CompartmentEpochs); err != nil {
 		return fmt.Errorf("compartments_epochs: %w", err)
 	}
@@ -347,6 +352,9 @@ func (l *runtimeConfigLoader) validateAll(overrides *runtimeConfigValues) error 
 	}
 	for tenantID, limits := range overrides.TenantLimits {
 		if limits == nil {
+			continue
+		}
+		if _, skip := skipTenants[tenantID]; skip {
 			continue
 		}
 		if err := l.validate(limits); err != nil {

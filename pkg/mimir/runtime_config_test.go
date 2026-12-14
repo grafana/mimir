@@ -617,16 +617,15 @@ func tenantOverridesForBenchmark(i, version int) map[string]any {
 }
 
 // runtimeConfigMapsForBenchmark returns versions of the raw runtime config in which every version differs
-// from the previous one (and the last from the first) in the overrides of two tenants only. This is the
-// shape of the changes that automation makes to the runtime config of a cell.
-func runtimeConfigMapsForBenchmark(tenants, versions int) []map[string]any {
+// from the previous one (and the last from the first) in the overrides of exactly changedPerVersion tenants.
+func runtimeConfigMapsForBenchmark(tenants, versions, changedPerVersion int) []map[string]any {
 	maps := make([]map[string]any, 0, versions)
 	for v := 0; v < versions; v++ {
 		overrides := make(map[string]any, tenants)
 		for i := 0; i < tenants; i++ {
 			bump := 0
-			if i == v || i == (v+versions-1)%versions {
-				bump = v + 1 // Different for every version, so tenants v and v-1 change between versions.
+			if i < changedPerVersion {
+				bump = v + 1 // Different in every version, so these tenants change in every transition.
 			}
 			overrides[fmt.Sprintf("tenant-%d", i)] = tenantOverridesForBenchmark(i, bump)
 		}
@@ -641,24 +640,47 @@ func runtimeConfigMapsForBenchmark(tenants, versions int) []map[string]any {
 
 func BenchmarkRuntimeConfigLoader_LoadFromMap(b *testing.B) {
 	for _, tenants := range []int{1000, 5000, 20000} {
-		b.Run(fmt.Sprintf("tenants=%d", tenants), func(b *testing.B) {
-			versions := runtimeConfigMapsForBenchmark(tenants, 4)
-			loader := &runtimeConfigLoader{}
+		for _, changed := range []struct {
+			name  string
+			count int
+		}{
+			{"changed=2", 2},
+			{"changed=1%", tenants / 100},
+			{"changed=10%", tenants / 10},
+		} {
+			b.Run(fmt.Sprintf("tenants=%d/%s", tenants, changed.name), func(b *testing.B) {
+				versions := runtimeConfigMapsForBenchmark(tenants, 4, changed.count)
+				loader := &runtimeConfigLoader{}
 
-			// Load the first version, like a process does at start-up.
-			_, err := loader.loadFromMap(versions[0])
-			require.NoError(b, err)
+				// Load the first version, like a process does at start-up.
+				_, err := loader.loadFromMap(versions[0])
+				require.NoError(b, err)
 
-			b.ReportAllocs()
-			i := 0
-			for b.Loop() {
-				i++
-				if _, err := loader.loadFromMap(versions[i%len(versions)]); err != nil {
-					b.Fatal(err)
+				b.ReportAllocs()
+				i := 0
+				for b.Loop() {
+					i++
+					if _, err := loader.loadFromMap(versions[i%len(versions)]); err != nil {
+						b.Fatal(err)
+					}
 				}
-			}
-		})
+			})
+		}
 	}
+}
+
+// referenceLoadFromMap is loadFromMap as it was before incremental decoding: it decodes the whole config at
+// once with validation.DecodeLimitsMap, validates every tenant and keeps no state between loads.
+func referenceLoadFromMap(l *runtimeConfigLoader, m map[string]any) (any, error) {
+	overrides := &runtimeConfigValues{}
+	if err := validation.DecodeLimitsMap(m, overrides); err != nil {
+		return nil, err
+	}
+	if err := l.validateAll(overrides, nil); err != nil {
+		return nil, err
+	}
+	l.loadCompartmentEpochs(overrides)
+	return overrides, nil
 }
 
 func runtimeConfigValuesCompareOptions() []cmp.Option {
@@ -727,7 +749,7 @@ func TestRuntimeConfigLoader_LoadFromMap_IncrementalMatchesFullDecode(t *testing
 		}
 		input := deepCopyRawConfig(t, raw)
 
-		want, wantErr := (&runtimeConfigLoader{}).loadFromMap(deepCopyRawConfig(t, raw))
+		want, wantErr := referenceLoadFromMap(&runtimeConfigLoader{}, deepCopyRawConfig(t, raw))
 		got, gotErr := incremental.loadFromMap(input)
 
 		if wantErr != nil {
@@ -863,4 +885,29 @@ func TestRuntimeConfigFingerprinter(t *testing.T) {
 	require.False(t, ok)
 	_, ok = sum(map[string]any{"a": []any{map[string]any{"b": time.Second}}})
 	require.False(t, ok)
+}
+
+func TestRuntimeConfigLoader_LoadFromMap_DoesNotValidateReusedLimitsAgain(t *testing.T) {
+	validated := map[*validation.Limits]int{}
+	loader := &runtimeConfigLoader{validate: func(l *validation.Limits) error {
+		validated[l]++
+		return nil
+	}}
+	raw := func(rateOfB float64) map[string]any {
+		return map[string]any{"overrides": map[string]any{
+			"a": map[string]any{"ingestion_rate": 1.0},
+			"b": map[string]any{"ingestion_rate": rateOfB},
+		}}
+	}
+
+	first, err := loader.loadFromMap(raw(2))
+	require.NoError(t, err)
+	second, err := loader.loadFromMap(raw(20))
+	require.NoError(t, err)
+
+	l1, l2 := tenantLimitsOf(t, first), tenantLimitsOf(t, second)
+	require.Same(t, l1["a"], l2["a"])
+	assert.Equal(t, 1, validated[l2["a"]], "the reused Limits are already used by readers and must not be validated, and so modified, again")
+	assert.Equal(t, 1, validated[l1["b"]])
+	assert.Equal(t, 1, validated[l2["b"]], "decoded Limits are validated once")
 }
