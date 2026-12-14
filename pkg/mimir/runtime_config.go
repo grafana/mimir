@@ -128,6 +128,11 @@ type runtimeConfigLoader struct {
 	// loader from one goroutine at a time.
 	lastTenantLimits            map[string]decodedTenantLimits
 	lastDefaultLimitsGeneration uint64
+	lastExtensionDefaults       [sha256.Size]byte
+
+	// extensionDefaults returns a fingerprint of the default values of the limits extensions. It is
+	// validation.ExtensionDefaultsFingerprint if nil.
+	extensionDefaults func() ([sha256.Size]byte, bool)
 }
 
 // decodedTenantLimits are the fingerprint of the raw overrides of a tenant and the Limits that were decoded from them.
@@ -207,11 +212,20 @@ func (l *runtimeConfigLoader) decodeRuntimeConfig(m map[string]interface{}, out 
 		return nil, nil, validation.DecodeLimitsMap(m, out)
 	}
 
-	// Decoded Limits depend on the defaults they were decoded on top of.
-	if gen := validation.DefaultLimitsGeneration(); gen != l.lastDefaultLimitsGeneration {
-		l.lastTenantLimits = nil
-		l.lastDefaultLimitsGeneration = gen
+	// Decoded Limits depend on the defaults they were decoded on top of. These are the default limits, and
+	// the default values of the limits extensions, which can change without a call to
+	// SetDefaultLimitsForYAMLUnmarshalling. If the extension defaults can't be tracked, don't reuse anything.
+	extensionDefaults := validation.ExtensionDefaultsFingerprint
+	if l.extensionDefaults != nil {
+		extensionDefaults = l.extensionDefaults
 	}
+	extFingerprint, extOK := extensionDefaults()
+	gen := validation.DefaultLimitsGeneration()
+	if !extOK || gen != l.lastDefaultLimitsGeneration || extFingerprint != l.lastExtensionDefaults {
+		l.lastTenantLimits = nil
+	}
+	l.lastDefaultLimitsGeneration = gen
+	l.lastExtensionDefaults = extFingerprint
 
 	// Decode everything but the tenant overrides.
 	rest := make(map[string]any, len(m))

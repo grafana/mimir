@@ -3399,3 +3399,52 @@ func TestOverrides_OTelTranslationStrategyImpliesSchemeAndSuffixes(t *testing.T)
 		})
 	}
 }
+
+var fingerprintTestExtensionDefault = 1
+
+type fingerprintTestExtension struct {
+	V int `yaml:"v" json:"v"`
+}
+
+func (fingerprintTestExtension) Default() fingerprintTestExtension {
+	return fingerprintTestExtension{V: fingerprintTestExtensionDefault}
+}
+
+type unfingerprintableExtension struct {
+	C chan int `yaml:"c" json:"c"`
+}
+
+func (unfingerprintableExtension) Default() unfingerprintableExtension {
+	return unfingerprintableExtension{C: make(chan int)}
+}
+
+func TestExtensionDefaultsFingerprint(t *testing.T) {
+	t.Cleanup(func() {
+		registeredExtensions = map[string]registeredExtension{}
+		limitsExtensionsFields = nil
+		fingerprintTestExtensionDefault = 1
+	})
+	registeredExtensions = map[string]registeredExtension{}
+	limitsExtensionsFields = nil
+
+	none, ok := ExtensionDefaultsFingerprint()
+	require.True(t, ok)
+
+	MustRegisterExtension[fingerprintTestExtension]("fingerprint_test_extension")
+	first, ok := ExtensionDefaultsFingerprint()
+	require.True(t, ok)
+	require.NotEqual(t, none, first, "registering an extension changes the fingerprint")
+
+	again, ok := ExtensionDefaultsFingerprint()
+	require.True(t, ok)
+	require.Equal(t, first, again, "the fingerprint is stable while the defaults don't change")
+
+	fingerprintTestExtensionDefault = 2
+	changed, ok := ExtensionDefaultsFingerprint()
+	require.True(t, ok)
+	require.NotEqual(t, first, changed, "changing an extension default changes the fingerprint")
+
+	MustRegisterExtension[unfingerprintableExtension]("unfingerprintable_extension")
+	_, ok = ExtensionDefaultsFingerprint()
+	require.False(t, ok, "a default that can't be marshalled can't be tracked")
+}

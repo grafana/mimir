@@ -7,6 +7,7 @@ package validation
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -2201,6 +2202,32 @@ func MustRegisterExtension[E interface{ Default() E }](name string) func(*Limits
 		}
 		return l.extensions[name].(E)
 	}
+}
+
+// ExtensionDefaultsFingerprint returns a fingerprint of the current default values of all registered extensions.
+// Limits decoded from per-tenant overrides contain these defaults, and extensions can change them over time
+// without calling SetDefaultLimitsForYAMLUnmarshalling. Callers that reuse decoded Limits across loads must
+// discard them when the fingerprint changes. It returns false if a default can't be fingerprinted. In that case
+// callers must not reuse Limits.
+func ExtensionDefaultsFingerprint() ([sha256.Size]byte, bool) {
+	names := make([]string, 0, len(registeredExtensions))
+	for name := range registeredExtensions {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	h := sha256.New()
+	for _, name := range names {
+		b, err := json.Marshal(registeredExtensions[name].reflectedDefault().Interface())
+		if err != nil {
+			return [sha256.Size]byte{}, false
+		}
+		_, _ = fmt.Fprintf(h, "%d:%s%d:", len(name), name, len(b))
+		_, _ = h.Write(b)
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum, true
 }
 
 var standardLimitsYAMLJSONKeys = map[string]struct{}{}

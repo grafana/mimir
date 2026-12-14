@@ -955,3 +955,39 @@ func TestRuntimeConfigLoader_LoadFromMap_DoesNotWriteToLimitsUsedByReaders(t *te
 	stop.Store(true)
 	readers.Wait()
 }
+
+func TestRuntimeConfigLoader_LoadFromMap_ChangingExtensionDefaultsInvalidatesReusedLimits(t *testing.T) {
+	fingerprint := [32]byte{1}
+	fingerprintOK := true
+	loader := &runtimeConfigLoader{extensionDefaults: func() ([32]byte, bool) { return fingerprint, fingerprintOK }}
+	raw := func(rateOfB float64) map[string]any {
+		return map[string]any{"overrides": map[string]any{
+			"a": map[string]any{"ingestion_rate": 1.0},
+			"b": map[string]any{"ingestion_rate": rateOfB},
+		}}
+	}
+	load := func(rateOfB float64) map[string]*validation.Limits {
+		t.Helper()
+		cfg, err := loader.loadFromMap(raw(rateOfB))
+		require.NoError(t, err)
+		return tenantLimitsOf(t, cfg)
+	}
+
+	l1 := load(1)
+
+	l2 := load(2)
+	assert.Same(t, l1["a"], l2["a"], "same extension defaults: reuse")
+
+	fingerprint = [32]byte{2}
+	l3 := load(3)
+	assert.NotSame(t, l2["a"], l3["a"], "the extension defaults changed: decode again")
+
+	l4 := load(4)
+	assert.Same(t, l3["a"], l4["a"], "same extension defaults again: reuse")
+
+	fingerprintOK = false
+	l5 := load(5)
+	assert.NotSame(t, l4["a"], l5["a"], "untrackable extension defaults: decode again")
+	l6 := load(6)
+	assert.NotSame(t, l5["a"], l6["a"], "untrackable extension defaults: never reuse")
+}
