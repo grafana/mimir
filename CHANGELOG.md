@@ -282,6 +282,7 @@
 * [BUGFIX] MQE: Return the input series unchanged from the experimental `info()` function on the query-frontend when the first argument has no metric selectors after optimization and produces no `job` or `instance` labels, as in `info(vector(1))` or `info(metric{a="1", a="2"} or vector(1))`. #17643
 * [ENHANCEMENT] Ingester: Route raw Kafka records through the ingester write path when the selected engine supports direct ingest. #17521
 * [ENHANCEMENT] Ingester: Allow tenant storage engines to track active series in their head and provide active-series counts and membership. #17524
+* [ENHANCEMENT] Ingester: Allow tenant storage engines to provide fast paths for streaming queries, active-series lookups, and label cardinality. #17525
 
 ### Mixin
 
