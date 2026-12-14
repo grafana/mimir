@@ -3400,14 +3400,31 @@ func TestOverrides_OTelTranslationStrategyImpliesSchemeAndSuffixes(t *testing.T)
 	}
 }
 
-var fingerprintTestExtensionDefault = 1
+var (
+	fingerprintTestExtensionDefault = 1
+	fingerprintTestHidden           = "a"
+	fingerprintTestUnexported       = 1
+	fingerprintTestMap              = map[string]int{"x": 1}
+	fingerprintTestPointee          = 1
+)
 
 type fingerprintTestExtension struct {
-	V int `yaml:"v" json:"v"`
+	V          int    `yaml:"v" json:"v"`
+	Hidden     string `yaml:"-" json:"-"`
+	unexported int
+	M          map[string]int `yaml:"m" json:"m"`
+	P          *int           `yaml:"p" json:"p"`
 }
 
 func (fingerprintTestExtension) Default() fingerprintTestExtension {
-	return fingerprintTestExtension{V: fingerprintTestExtensionDefault}
+	p := fingerprintTestPointee
+	return fingerprintTestExtension{
+		V:          fingerprintTestExtensionDefault,
+		Hidden:     fingerprintTestHidden,
+		unexported: fingerprintTestUnexported,
+		M:          fingerprintTestMap,
+		P:          &p,
+	}
 }
 
 type unfingerprintableExtension struct {
@@ -3419,10 +3436,17 @@ func (unfingerprintableExtension) Default() unfingerprintableExtension {
 }
 
 func TestExtensionDefaultsFingerprint(t *testing.T) {
+	reset := func() {
+		fingerprintTestExtensionDefault = 1
+		fingerprintTestHidden = "a"
+		fingerprintTestUnexported = 1
+		fingerprintTestMap = map[string]int{"x": 1}
+		fingerprintTestPointee = 1
+	}
 	t.Cleanup(func() {
 		registeredExtensions = map[string]registeredExtension{}
 		limitsExtensionsFields = nil
-		fingerprintTestExtensionDefault = 1
+		reset()
 	})
 	registeredExtensions = map[string]registeredExtension{}
 	limitsExtensionsFields = nil
@@ -3439,12 +3463,25 @@ func TestExtensionDefaultsFingerprint(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, first, again, "the fingerprint is stable while the defaults don't change")
 
-	fingerprintTestExtensionDefault = 2
-	changed, ok := ExtensionDefaultsFingerprint()
-	require.True(t, ok)
-	require.NotEqual(t, first, changed, "changing an extension default changes the fingerprint")
+	for name, change := range map[string]func(){
+		"exported field":                  func() { fingerprintTestExtensionDefault = 2 },
+		"field that JSON and YAML ignore": func() { fingerprintTestHidden = "b" },
+		"unexported field":                func() { fingerprintTestUnexported = 2 },
+		"map value":                       func() { fingerprintTestMap = map[string]int{"x": 2} },
+		"map key":                         func() { fingerprintTestMap = map[string]int{"y": 1} },
+		"value that a pointer refers to":  func() { fingerprintTestPointee = 2 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			reset()
+			change()
+			changed, ok := ExtensionDefaultsFingerprint()
+			require.True(t, ok)
+			require.NotEqual(t, first, changed, "changing a default changes the fingerprint")
+		})
+	}
 
+	reset()
 	MustRegisterExtension[unfingerprintableExtension]("unfingerprintable_extension")
 	_, ok = ExtensionDefaultsFingerprint()
-	require.False(t, ok, "a default that can't be marshalled can't be tracked")
+	require.False(t, ok, "a default that can't be fingerprinted can't be tracked")
 }

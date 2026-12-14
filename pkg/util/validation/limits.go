@@ -8,6 +8,7 @@ package validation
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -2207,8 +2208,11 @@ func MustRegisterExtension[E interface{ Default() E }](name string) func(*Limits
 // ExtensionDefaultsFingerprint returns a fingerprint of the current default values of all registered extensions.
 // Limits decoded from per-tenant overrides contain these defaults, and extensions can change them over time
 // without calling SetDefaultLimitsForYAMLUnmarshalling. Callers that reuse decoded Limits across loads must
-// discard them when the fingerprint changes. It returns false if a default can't be fingerprinted. In that case
-// callers must not reuse Limits.
+// discard them when the fingerprint changes.
+//
+// The fingerprint covers every field of a default value, exported or not, whatever its YAML or JSON tags are.
+// It returns false if a default contains a value that can't be fingerprinted, such as a channel or a function.
+// In that case callers must not reuse Limits.
 func ExtensionDefaultsFingerprint() ([sha256.Size]byte, bool) {
 	names := make([]string, 0, len(registeredExtensions))
 	for name := range registeredExtensions {
@@ -2216,18 +2220,106 @@ func ExtensionDefaultsFingerprint() ([sha256.Size]byte, bool) {
 	}
 	slices.Sort(names)
 
-	h := sha256.New()
+	var buf []byte
 	for _, name := range names {
-		b, err := json.Marshal(registeredExtensions[name].reflectedDefault().Interface())
-		if err != nil {
+		buf = appendLenPrefixed(buf, name)
+		var ok bool
+		if buf, ok = appendValueFingerprint(buf, registeredExtensions[name].reflectedDefault(), 0); !ok {
 			return [sha256.Size]byte{}, false
 		}
-		_, _ = fmt.Fprintf(h, "%d:%s%d:", len(name), name, len(b))
-		_, _ = h.Write(b)
 	}
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	return sum, true
+	return sha256.Sum256(buf), true
+}
+
+func appendLenPrefixed(buf []byte, s string) []byte {
+	buf = binary.BigEndian.AppendUint64(buf, uint64(len(s)))
+	return append(buf, s...)
+}
+
+// maxFingerprintDepth limits the nesting of values, so that a value that refers to itself doesn't loop.
+const maxFingerprintDepth = 64
+
+// appendValueFingerprint appends an unambiguous encoding of v to buf: each value starts with its type, and
+// strings, lists, maps and struct fields are length-prefixed. Map entries are sorted by their encoding.
+func appendValueFingerprint(buf []byte, v reflect.Value, depth int) ([]byte, bool) {
+	if depth > maxFingerprintDepth || !v.IsValid() {
+		return buf, false
+	}
+	buf = appendLenPrefixed(buf, v.Type().String())
+
+	var ok bool
+	switch v.Kind() {
+	case reflect.Bool:
+		if v.Bool() {
+			return append(buf, 1), true
+		}
+		return append(buf, 0), true
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return binary.BigEndian.AppendUint64(buf, uint64(v.Int())), true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return binary.BigEndian.AppendUint64(buf, v.Uint()), true
+	case reflect.Float32, reflect.Float64:
+		return binary.BigEndian.AppendUint64(buf, math.Float64bits(v.Float())), true
+	case reflect.Complex64, reflect.Complex128:
+		c := v.Complex()
+		buf = binary.BigEndian.AppendUint64(buf, math.Float64bits(real(c)))
+		return binary.BigEndian.AppendUint64(buf, math.Float64bits(imag(c))), true
+	case reflect.String:
+		return appendLenPrefixed(buf, v.String()), true
+	case reflect.Pointer, reflect.Interface:
+		if v.IsNil() {
+			return append(buf, 0), true
+		}
+		return appendValueFingerprint(append(buf, 1), v.Elem(), depth+1)
+	case reflect.Slice, reflect.Array:
+		if v.Kind() == reflect.Slice {
+			if v.IsNil() {
+				return append(buf, 0), true
+			}
+			buf = append(buf, 1)
+		}
+		buf = binary.BigEndian.AppendUint64(buf, uint64(v.Len()))
+		for i := 0; i < v.Len(); i++ {
+			if buf, ok = appendValueFingerprint(buf, v.Index(i), depth+1); !ok {
+				return buf, false
+			}
+		}
+		return buf, true
+	case reflect.Map:
+		if v.IsNil() {
+			return append(buf, 0), true
+		}
+		entries := make([]string, 0, v.Len())
+		iter := v.MapRange()
+		for iter.Next() {
+			var entry []byte
+			if entry, ok = appendValueFingerprint(nil, iter.Key(), depth+1); !ok {
+				return buf, false
+			}
+			if entry, ok = appendValueFingerprint(entry, iter.Value(), depth+1); !ok {
+				return buf, false
+			}
+			entries = append(entries, string(entry))
+		}
+		slices.Sort(entries)
+		buf = binary.BigEndian.AppendUint64(append(buf, 1), uint64(len(entries)))
+		for _, e := range entries {
+			buf = appendLenPrefixed(buf, e)
+		}
+		return buf, true
+	case reflect.Struct:
+		t := v.Type()
+		buf = binary.BigEndian.AppendUint64(buf, uint64(v.NumField()))
+		for i := 0; i < v.NumField(); i++ {
+			buf = appendLenPrefixed(buf, t.Field(i).Name)
+			if buf, ok = appendValueFingerprint(buf, v.Field(i), depth+1); !ok {
+				return buf, false
+			}
+		}
+		return buf, true
+	default: // Chan, Func, UnsafePointer.
+		return buf, false
+	}
 }
 
 var standardLimitsYAMLJSONKeys = map[string]struct{}{}
