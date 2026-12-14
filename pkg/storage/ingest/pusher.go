@@ -60,20 +60,25 @@ type PusherConsumer struct {
 
 	kafkaConfig KafkaConfig
 
-	pusher Pusher
+	pusher         Pusher
+	recordIngester RecordIngester
 }
 
 // NewPusherConsumer creates a new PusherConsumer instance.
-func NewPusherConsumer(pusher Pusher, kafkaCfg KafkaConfig, metrics *PusherConsumerMetrics, logger log.Logger) *PusherConsumer {
+func NewPusherConsumer(pusher Pusher, kafkaCfg KafkaConfig, metrics *PusherConsumerMetrics, logger log.Logger, opts ...PusherConsumerOption) *PusherConsumer {
 	// The layer below (parallelStoragePusher, parallelStorageShards, sequentialStoragePusher) will return all errors they see
 	// and potentially ingesting a batch if they encounter any error.
 	// We can safely ignore client errors and continue ingesting. We abort ingesting if we get any other error.
-	return &PusherConsumer{
+	c := &PusherConsumer{
 		pusher:      pusher,
 		kafkaConfig: kafkaCfg,
 		metrics:     metrics,
 		logger:      logger,
 	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
 }
 
 // Consume implements the RecordConsumer interface.
@@ -82,6 +87,10 @@ func (c PusherConsumer) Consume(ctx context.Context, records iter.Seq[*kgo.Recor
 	defer func(processingStart time.Time) {
 		c.metrics.processingTimeSeconds.Observe(time.Since(processingStart).Seconds())
 	}(time.Now())
+
+	if c.recordIngester != nil {
+		return c.consumeDirectIngest(ctx, records)
+	}
 
 	type parsedRecord struct {
 		*mimirpb.PreallocWriteRequest
