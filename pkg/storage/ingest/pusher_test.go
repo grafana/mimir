@@ -178,6 +178,23 @@ func TestPusherConsumer(t *testing.T) {
 			expectedWRs: writeReqs[0:2],
 			expErr:      assert.AnError.Error(),
 		},
+		"failed processing after a skipped record": {
+			// The batch is consumed again after the error, so its skipped record is not counted yet.
+			records: []testRecord{
+				{content: []byte{0}, tenantID: tenantID},
+				{content: wrBytes[0], tenantID: tenantID},
+				{content: wrBytes[1], tenantID: tenantID},
+			},
+			responses: []response{
+				okResponse,
+				{err: assert.AnError},
+			},
+			expectedWRs: writeReqs[0:2],
+			expErr:      assert.AnError.Error(),
+			expectedLogLines: []string{
+				"level=error msg=\"failed to parse write request; skipping\" err=\"parsing ingest consumer write request: proto: WriteRequest: illegal tag 0 (wire type 0)\"",
+			},
+		},
 		"failed processing & failed unmarshalling": {
 			records: []testRecord{
 				{content: wrBytes[0], tenantID: tenantID},

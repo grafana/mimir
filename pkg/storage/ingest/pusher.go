@@ -88,8 +88,16 @@ func (c PusherConsumer) Consume(ctx context.Context, records iter.Seq[*kgo.Recor
 		c.metrics.processingTimeSeconds.Observe(time.Since(processingStart).Seconds())
 	}(time.Now())
 
+	// A failed batch is consumed again, so its skipped records are counted only once the batch succeeds.
+	skipped := &skippedRecordCounts{}
+	defer func() {
+		if returnErr == nil {
+			c.metrics.addSkippedRecords(skipped)
+		}
+	}()
+
 	if c.recordIngester != nil {
-		return c.consumeDirectIngest(ctx, records)
+		return c.consumeDirectIngest(ctx, records, skipped)
 	}
 
 	type parsedRecord struct {
@@ -176,11 +184,7 @@ func (c PusherConsumer) Consume(ctx context.Context, records iter.Seq[*kgo.Recor
 
 	for r := range recordsChannel {
 		if r.err != nil {
-			reason := skippedRecordReasonInvalid
-			if errors.As(r.err, &UnsupportedRecordVersionError{}) {
-				reason = skippedRecordReasonUnsupportedVersion
-			}
-			c.metrics.skippedRecords.WithLabelValues(reason).Inc()
+			skipped.add(r.err)
 			level.Error(spanlogger.FromContext(ctx, c.logger)).Log("msg", "failed to parse write request; skipping", "err", r.err)
 			continue
 		}

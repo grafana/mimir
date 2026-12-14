@@ -3,16 +3,32 @@
 package ingest
 
 import (
+	"errors"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	"go.uber.org/atomic"
 )
 
 const (
 	skippedRecordReasonUnsupportedVersion = "unsupported_version"
 	skippedRecordReasonInvalid            = "invalid"
 )
+
+// skippedRecordCounts counts the records that one attempt to consume a batch skipped, by reason.
+type skippedRecordCounts struct {
+	unsupportedVersion atomic.Int64
+	invalid            atomic.Int64
+}
+
+func (s *skippedRecordCounts) add(err error) {
+	if errors.As(err, &UnsupportedRecordVersionError{}) {
+		s.unsupportedVersion.Inc()
+	} else {
+		s.invalid.Inc()
+	}
+}
 
 // PusherConsumerMetrics holds the metrics for the PusherConsumer.
 type PusherConsumerMetrics struct {
@@ -44,6 +60,11 @@ func NewPusherConsumerMetrics(reg prometheus.Registerer) *PusherConsumerMetrics 
 			Buckets:                         prometheus.DefBuckets,
 		}),
 	}
+}
+
+func (m *PusherConsumerMetrics) addSkippedRecords(s *skippedRecordCounts) {
+	m.skippedRecords.WithLabelValues(skippedRecordReasonUnsupportedVersion).Add(float64(s.unsupportedVersion.Load()))
+	m.skippedRecords.WithLabelValues(skippedRecordReasonInvalid).Add(float64(s.invalid.Load()))
 }
 
 // storagePusherMetrics holds the metrics for both the sequentialStoragePusher and the parallelStoragePusher.
