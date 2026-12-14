@@ -193,6 +193,13 @@ func TestBucketStoreSampleQueryCost(t *testing.T) {
 		_, err := store.SampleQueryCost(ctx, mustCostRequest(t, 0, math.MaxInt64, labels.MustNewMatcher(labels.MatchRegexp, "a", ".+")))
 		require.Equal(t, codes.Canceled, status.Code(err))
 	})
+
+	t.Run("returns deadline exceeded", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer cancel()
+		_, err := store.SampleQueryCost(ctx, mustCostRequest(t, 0, math.MaxInt64, labels.MustNewMatcher(labels.MatchRegexp, "a", ".+")))
+		require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	})
 }
 
 func TestBucketStoreSampleQueryCostSamplesMostRecentBlocks(t *testing.T) {
