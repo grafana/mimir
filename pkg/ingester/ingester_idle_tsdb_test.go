@@ -53,6 +53,7 @@ func TestIngester_IdleCloseWaitsForBlockShipping(t *testing.T) {
 	require.Equal(t, tsdbIdleClosed, i.closeAndDeleteUserTSDBIfIdle(userID))
 	require.Nil(t, i.getTSDB(userID))
 	require.NoDirExists(t, dir)
+	require.NoDirExists(t, dir+deletingTSDBDirSuffix)
 }
 
 // TestIngester_ReopenedTSDBWithoutInOrderSamplesIsNotIdle verifies that a TSDB reopened with a head

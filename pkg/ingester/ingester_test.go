@@ -7598,6 +7598,22 @@ func TestIngester_OpenExistingTSDBOnStartup(t *testing.T) {
 				require.Nil(t, i.getTSDB("user2"))
 			},
 		},
+		"should delete leftovers of interrupted TSDB deletions instead of loading them": {
+			walReplayConcurrency: 10,
+			setup: func(t *testing.T, dir string) {
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "user0", "dummy"), 0700))
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "user0"+deletingTSDBDirSuffix, "wal"), 0700))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "user0"+deletingTSDBDirSuffix, "wal", "00000001"), nil, 0700))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "user0"+deletingTSDBDirSuffix, "wal", "00000003"), nil, 0700))
+				require.NoError(t, os.Mkdir(filepath.Join(dir, "user1"+deletingTSDBDirSuffix), 0700))
+			},
+			check: func(t *testing.T, i *Ingester) {
+				require.Equal(t, 1, len(i.tsdbs))
+				require.NotNil(t, i.getTSDB("user0"))
+				require.NoDirExists(t, filepath.Join(i.cfg.BlocksStorageConfig.TSDB.Dir, "user0"+deletingTSDBDirSuffix))
+				require.NoDirExists(t, filepath.Join(i.cfg.BlocksStorageConfig.TSDB.Dir, "user1"+deletingTSDBDirSuffix))
+			},
+		},
 		"should load all TSDBs on walReplayConcurrency < number of TSDBs": {
 			walReplayConcurrency: 2,
 			setup: func(t *testing.T, dir string) {

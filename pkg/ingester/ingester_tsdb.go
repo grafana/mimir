@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
+	"github.com/prometheus/prometheus/tsdb/fileutil"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
@@ -484,6 +486,8 @@ func getOpenTSDBsConcurrencyConfig(tsdbConfig mimir_tsdb.TSDBConfig, userCount i
 	return
 }
 
+const deletingTSDBDirSuffix = "~deleting"
+
 // findUserIDsWithTSDBOnFilesystem finds all users with a TSDB on the filesystem.
 func (i *Ingester) findUserIDsWithTSDBOnFilesystem() ([]string, error) {
 	var userIDs []string
@@ -501,6 +505,15 @@ func (i *Ingester) findUserIDsWithTSDBOnFilesystem() ([]string, error) {
 		// Skip root dir and all other files
 		if path == i.cfg.BlocksStorageConfig.TSDB.Dir || !info.IsDir() {
 			return nil
+		}
+
+		if strings.HasSuffix(info.Name(), deletingTSDBDirSuffix) {
+			if err := os.RemoveAll(path); err != nil {
+				level.Warn(i.logger).Log("msg", "failed to remove the leftover of an interrupted TSDB deletion", "path", path, "err", err)
+			} else {
+				level.Info(i.logger).Log("msg", "removed the leftover of an interrupted TSDB deletion", "path", path)
+			}
+			return filepath.SkipDir
 		}
 
 		// Top level directories are assumed to be user TSDBs
@@ -666,7 +679,12 @@ func (i *Ingester) closeAndDeleteUserTSDBIfIdle(userID string) tsdbCloseCheckRes
 	i.computeWorkerPool.RemoveTenant(userID)
 
 	// And delete local data.
-	if err := os.RemoveAll(dir); err != nil {
+	deletingDir := dir + deletingTSDBDirSuffix
+	if err := fileutil.Replace(dir, deletingDir); err != nil {
+		level.Error(i.logger).Log("msg", "failed to delete local TSDB", "user", userID, "err", err)
+		return tsdbDataRemovalFailed
+	}
+	if err := os.RemoveAll(deletingDir); err != nil {
 		level.Error(i.logger).Log("msg", "failed to delete local TSDB", "user", userID, "err", err)
 		return tsdbDataRemovalFailed
 	}
