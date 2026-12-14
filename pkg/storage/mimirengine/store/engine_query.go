@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -195,6 +196,15 @@ type streamChunkList struct {
 	files *chunks.FileReader
 	refs  chunkIter
 	count int
+	late  *streamLateChunks
+}
+
+type streamLateChunks struct {
+	// An out-of-order head can interrupt a long run of disk chunks. The
+	// remaining eager chunks (open head and compacted late data) go last.
+	insertAt, insertCount int
+	// A borrowed unordered list also contains late and out-of-range chunks.
+	start, end int64
 }
 
 // ChunkCount is needed by the series message before any chunks can be sent.
@@ -219,14 +229,23 @@ func (s *StreamedSeries) materialize(scratch *[]chunks.Chunk) []chunks.Chunk {
 		out = (*scratch)[:0]
 	}
 	out = slices.Grow(out, s.ChunkCount())
-	it := s.lazy.refs
+	list := s.lazy
+	it, late := list.refs, list.late
 	for meta, ok := it.next(); ok; meta, ok = it.next() {
+		if late != nil && (meta.OutOfOrder || meta.MinTime > late.end || meta.MaxTime < late.start) {
+			continue
+		}
 		out = append(out, chunks.Chunk{
 			MinTime: meta.MinTime, MaxTime: meta.MaxTime, Encoding: int32(meta.Encoding),
-			DiskBacked: true, Data: s.lazy.files.Read(meta.Ref, meta.Len),
+			DiskBacked: true, Data: list.files.Read(meta.Ref, meta.Len),
 		})
 	}
-	out = append(out, s.chunks...)
+	tail := s.chunks
+	if late != nil && late.insertCount > 0 {
+		out = slices.Insert(out, late.insertAt, tail[:late.insertCount]...)
+		tail = tail[late.insertCount:]
+	}
+	out = append(out, tail...)
 	if scratch != nil {
 		*scratch = out
 	}
@@ -430,6 +449,13 @@ func (e *Engine) selectRaw(start, end int64, compiled []compiledMatcher, room *s
 		watermark := e.oooWatermarks[shard]
 		coldSelected.reset()
 		e.store.selectCold(e.tenantID, cold, compiled, coldLabels, coldShard, coldKey, coldParts, start, end, kept, shard, coldSelected)
+		appendCompacted := func() {
+			for _, meta := range compacted {
+				if meta.MinTime <= end && meta.MaxTime >= start {
+					scratch = append(scratch, chunks.Chunk{MinTime: meta.MinTime, MaxTime: meta.MaxTime, Encoding: int32(meta.Encoding), DiskBacked: true, Data: disk.Read(meta.Ref, meta.Len)})
+				}
+			}
+		}
 		// A series' cold chunks are told apart like its chunks in memory: Prometheus's head keeps an idle series that the
 		// engine evicts, with its in-order chunks until the head is truncated past them and its out-of-order ones until
 		// the out-of-order head is compacted. Merged whatever they were, every query of a series that left decoded and
@@ -456,18 +482,94 @@ func (e *Engine) selectRaw(start, end int64, compiled []compiledMatcher, room *s
 				scratch = queryRawChunks(nil, blockMetas, nil, disk, start, end, scratch, &candidatesBuffer)
 			}
 			scratch = queryRawChunks(series, headMetas, nil, disk, start, end, scratch, &candidatesBuffer)
-			for _, meta := range compacted {
-				if meta.MinTime <= end && meta.MaxTime >= start {
-					scratch = append(scratch, chunks.Chunk{MinTime: meta.MinTime, MaxTime: meta.MaxTime, Encoding: int32(meta.Encoding), DiskBacked: true, Data: disk.Read(meta.Ref, meta.Len)})
-				}
-			}
+			appendCompacted()
 			return scratch
 		}
 		var files *chunks.FileReader
-		addOrdered := func(stored labels.Labels, series *Series, cold, head []ChunkMeta, refs chunkIter) bool {
-			// Overlaps and late samples require merging before the chunk count is known.
-			if (series != nil && len(series.ooo()) != 0) || !orderedChunks(cold) || !orderedChunks(head) {
+		addLate := func(stored labels.Labels, series *Series, cold, head []ChunkMeta, refs chunkIter) bool {
+			// Only uncompacted late data participates in the head merge. Keep
+			// its input order for timestamp ties, even across cold blocks.
+			ordered := slices.Grow(blockMetas[:0], len(cold)+len(head))
+			headMetas, compacted = headMetas[:0], compacted[:0]
+			first, last := int64(math.MaxInt64), int64(math.MinInt64)
+			if series != nil {
+				if samples := series.ooo(); len(samples) > 0 && samples[0].T <= end && samples[len(samples)-1].T >= start {
+					first, last = samples[0].T, samples[len(samples)-1].T
+				}
+			}
+			for _, list := range [2][]ChunkMeta{cold, head} {
+				for _, meta := range list {
+					switch {
+					case !meta.OutOfOrder:
+						ordered = append(ordered, meta)
+					case uint64(meta.Ref) < watermark:
+						compacted = append(compacted, meta)
+					default:
+						headMetas = append(headMetas, meta)
+						first, last = min(first, meta.MinTime), max(last, meta.MaxTime)
+					}
+				}
+			}
+			blockMetas = ordered
+			if len(ordered) < lazyChunkThreshold || !orderedChunks(ordered) {
 				return false
+			}
+			// An overlapping open in-order chunk could extend the merge beyond
+			// the late data's bounds. Leave that case to the full merge.
+			maxTime := ordered[len(ordered)-1].MaxTime
+			if series != nil {
+				if fh := series.floatHead; fh != nil && fh.minTime <= maxTime {
+					return false
+				}
+				if hh := series.histogram(); hh != nil && hh.FirstTimestamp() <= maxTime {
+					return false
+				}
+			}
+			lo, hi := len(ordered), len(ordered)
+			if first <= last {
+				// Blocks precede the head even when a late sample predates them.
+				lo = sort.Search(len(ordered), func(i int) bool { return ordered[i].MaxTime >= max(first, headMin) })
+				hi = lo + sort.Search(len(ordered)-lo, func(i int) bool { return ordered[lo+i].MinTime > last })
+				if len(ordered)-(hi-lo) < lazyChunkThreshold {
+					return false
+				}
+			}
+			scratch = queryRawChunks(series, headMetas, ordered[lo:hi], disk, start, end, scratch[:0], &candidatesBuffer)
+			if first <= last && len(scratch) == 0 {
+				// A failed merge must discard the entire head as in queryRawChunks.
+				return false
+			}
+			// The open in-order chunk follows the remaining disk chunks.
+			middle := 0
+			if hi < len(ordered) {
+				for middle < len(scratch) && scratch[middle].MinTime < ordered[hi].MinTime {
+					middle++
+				}
+			}
+			appendCompacted()
+			if files == nil {
+				files = disk.Reader()
+			}
+			lazy := &streamChunkList{
+				files: files, refs: refs, count: len(ordered) - (hi - lo),
+				late: &streamLateChunks{insertAt: lo, insertCount: middle, start: start, end: end},
+			}
+			switch {
+			case len(cold) > 0 || lo != hi:
+				// The stream must own references assembled across blocks or split by a merge.
+				lazy.refs = chunkListFromMetas(slices.Delete(ordered, lo, hi)).iter()
+			case refs.rest == nil:
+				// Appends only extend the list. Borrow the same snapshot used
+				// for selection rather than re-encoding a long ordered run.
+				lazy.refs = series.chunks.iterFrom(series.chunkSkips().from(start))
+			}
+			add(rawSeries{stored: stored, chunks: copyOut(scratch, 0), lazy: lazy})
+			return true
+		}
+		addOrdered := func(stored labels.Labels, series *Series, cold, head []ChunkMeta, refs chunkIter) bool {
+			// Short lists already fit in the shared slabs.
+			if (series != nil && len(series.ooo()) != 0) || !orderedChunks(cold) || !orderedChunks(head) {
+				return stream && len(cold)+len(head) >= lazyChunkThreshold && addLate(stored, series, cold, head, refs)
 			}
 			if len(cold) > 0 && len(head) > 0 && cold[len(cold)-1].MaxTime >= head[0].MinTime {
 				return false

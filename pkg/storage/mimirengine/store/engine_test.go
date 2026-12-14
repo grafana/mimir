@@ -1402,8 +1402,91 @@ func TestStreamedChunksSnapshotBeforeAppend(t *testing.T) {
 		require.Equal(t, int64(2*i), samples[0].T)
 	}
 	after := selectSeries()
-	require.Nil(t, after.lazy)
-	require.Equal(t, after.ChunkCount(), len(after.Chunks(nil)))
+	require.NotNil(t, after.lazy)
+	require.Equal(t, lazyChunkThreshold, after.lazy.count)
+	want := q.Select(t.Context(), true, nil, eq("__name__", "dense")).(*engineChunkSeriesSet).series
+	require.Len(t, want, 1)
+	require.Equal(t, len(want[0].chunks), after.ChunkCount())
+	require.Equal(t, want[0].chunks, after.Chunks(nil))
+}
+
+func TestStreamedChunksOutOfOrder(t *testing.T) {
+	e, err := OpenEngine("", "synthetic", EngineOptions{Shards: 1, OutOfOrderTimeWindowMs: 60_000})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, e.Close()) })
+
+	const last = 8 * lazyChunkThreshold
+	lset := promlabels.FromStrings("__name__", "dense")
+	h := testHistogram(rand.New(rand.NewPCG(1, 2)), 1)
+	app := e.Appender(t.Context())
+	appendSample := func(ts int64, hist *histogram.Histogram) {
+		_, err := app.Append(0, lset, 0, ts, float64(ts), hist, nil, storage.AppendV2Options{})
+		require.NoError(t, err)
+	}
+	for i := int64(0); i < last; i += 4 {
+		appendSample(i, nil)
+		appendSample(i+2, h)
+	}
+	require.NoError(t, app.Commit())
+
+	var scratch []chunks.Chunk
+	check := func(name string, start, end int64, lazy bool) {
+		t.Run(name, func(t *testing.T) {
+			q, err := e.ChunkQuerier(start, end)
+			require.NoError(t, err)
+			defer q.Close()
+			matcher := eq("__name__", "dense")
+			want := q.Select(t.Context(), true, nil, matcher).(*engineChunkSeriesSet).series
+			require.Len(t, want, 1)
+			got, err := q.(*engineChunkQuerier).SelectStreamed(nil, matcher)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.Equal(t, lazy, got[0].lazy != nil)
+			require.Equal(t, len(want[0].chunks), got[0].ChunkCount())
+			require.Equal(t, want[0].chunks, got[0].Chunks(&scratch))
+			require.Equal(t, want[0].chunks, got[0].Chunks(&scratch))
+		})
+	}
+
+	app = e.Appender(t.Context())
+	appendSample(1, nil)
+	appendSample(17, h)
+	require.NoError(t, app.Commit())
+	check("open mixed types", 0, last, true)
+	check("outside range", 32, last, true)
+	check("short range", 0, 128, false)
+	require.NoError(t, e.CompactOOOHead(t.Context()))
+	check("compacted", 0, last, true)
+
+	// A conflict with an in-order sample must resolve exactly as in the full merge.
+	app = e.Appender(t.Context())
+	appendSample(last, nil)
+	appendSample(1201, nil)
+	_, err = app.Append(0, lset, 0, 1204, -1, nil, nil, storage.AppendV2Options{})
+	require.NoError(t, err)
+	appendSample(1211, nil)
+	require.NoError(t, app.Commit())
+	check("compacted and open", 0, last, true)
+	check("merge at start", 1204, last, true)
+	check("merge at end", 0, 1211, true)
+	check("disk only", 0, last-1, true)
+	require.NoError(t, e.CompactOOOHead(t.Context()))
+	check("compacted conflicting timestamps", 0, last, true)
+
+	// A full late chunk is on disk but still belongs to the head merge.
+	app = e.Appender(t.Context())
+	for i := range outOfOrderCapacity {
+		appendSample(int64(2001+2*i), nil)
+	}
+	appendSample(2011, nil)
+	require.NoError(t, app.Commit())
+	check("flushed and open", 0, last, true)
+	check("filtered borrowed list", 10, 1800, true)
+	app = e.Appender(t.Context())
+	appendSample(3, nil)
+	appendSample(last-1, nil)
+	require.NoError(t, app.Commit())
+	check("merge spans entire head", 0, last, false)
 }
 
 func TestStreamedChunksSurviveTruncation(t *testing.T) {
