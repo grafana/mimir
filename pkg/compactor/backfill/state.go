@@ -14,7 +14,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/oklog/ulid/v2"
 	"github.com/thanos-io/objstore"
+
+	"github.com/grafana/mimir/pkg/storage/bucket"
+	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 )
 
 type Phase int
@@ -66,6 +70,8 @@ const (
 	phasesPathPrefix     = "phases"
 	dataPathPrefix       = "data"
 	phaseMarkerSeparator = "."
+
+	blockValidatedMarkerSuffix = "-validated"
 )
 
 type PhaseMarker struct {
@@ -79,6 +85,18 @@ func PhaseMarkerPath(backfillID uuid.UUID, phase Phase) string {
 
 func DataPrefix(backfillID uuid.UUID) string {
 	return path.Join(dataPathPrefix, backfillID.String())
+}
+
+func TenantBucket(bkt objstore.Bucket, tenantID string, cfgProvider bucket.TenantConfigProvider) objstore.Bucket {
+	return bucket.NewUserBucketClient(tenantID, bucket.NewPrefixedBucketClient(bkt, BucketPrefix), cfgProvider)
+}
+
+func DataBucket(tenantBkt objstore.Bucket, backfillID uuid.UUID) objstore.Bucket {
+	return bucket.NewPrefixedBucketClient(tenantBkt, DataPrefix(backfillID))
+}
+
+func BlockValidatedMarkerPath(blockID ulid.ULID) string {
+	return path.Join(block.MarkersPathname, blockID.String()+blockValidatedMarkerSuffix)
 }
 
 var ErrBackfillNotFound = errors.New("backfill not found")
@@ -183,6 +201,14 @@ func CreatePhaseMarker(ctx context.Context, bkt objstore.Bucket, backfillID uuid
 		return fmt.Errorf("failed to write %s marker: %w", phase, err)
 	}
 	return nil
+}
+
+func ParseID(b []byte) (uuid.UUID, error) {
+	id, err := uuid.FromBytes(b)
+	if err != nil {
+		return uuid.UUID{}, err
+	}
+	return parseBackfillID(id.String())
 }
 
 func parseBackfillID(s string) (uuid.UUID, error) {
