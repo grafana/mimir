@@ -225,7 +225,38 @@ func (i *Ingester) checkInstanceLimits(inflight int64, inflightBytes int64, reje
 }
 
 // PushWithCleanup is the Push() implementation for blocks storage and takes a WriteRequest and adds it to the TSDB head.
-func (i *Ingester) PushWithCleanup(ctx context.Context, req *mimirpb.WriteRequest, cleanUp func()) (returnErr error) {
+func (i *Ingester) PushWithCleanup(ctx context.Context, req *mimirpb.WriteRequest, cleanUp func()) error {
+	return i.pushWithCleanup(ctx, nil, (*decodedPushRequest)(req), cleanUp)
+}
+
+// pushRequest is what the push path needs from a write, so engines can ingest their own encoding of it.
+type pushRequest interface {
+	size() int64
+	numSeries() int
+	metadata() []*mimirpb.MetricMetadata
+	minTimestamp() int64
+	source() mimirpb.WriteRequest_SourceEnum
+	groupLabel(limits *validation.Overrides, userID string) string
+	ingest(ctx *ingestContext, engine tenantEngine) error
+}
+
+// decodedPushRequest is a conversion rather than a wrapper so the regular push path doesn't allocate.
+type decodedPushRequest mimirpb.WriteRequest
+
+func (r *decodedPushRequest) size() int64                             { return int64((*mimirpb.WriteRequest)(r).Size()) }
+func (r *decodedPushRequest) numSeries() int                          { return len(r.Timeseries) }
+func (r *decodedPushRequest) metadata() []*mimirpb.MetricMetadata     { return r.Metadata }
+func (r *decodedPushRequest) minTimestamp() int64                     { return (*mimirpb.WriteRequest)(r).MinTimestamp() }
+func (r *decodedPushRequest) source() mimirpb.WriteRequest_SourceEnum { return r.Source }
+func (r *decodedPushRequest) groupLabel(limits *validation.Overrides, userID string) string {
+	return validation.GroupLabel(limits, userID, r.Timeseries)
+}
+func (r *decodedPushRequest) ingest(ctx *ingestContext, engine tenantEngine) error {
+	return engine.Ingest(ctx, r.Timeseries)
+}
+
+// pushWithCleanup writes req to db, or to the tenant's database if db is nil.
+func (i *Ingester) pushWithCleanup(ctx context.Context, db *userTSDB, req pushRequest, cleanUp func()) (returnErr error) {
 	// NOTE: because we use `unsafe` in deserialisation, we must not
 	// retain anything from `req` past the exit from this function.
 	defer cleanUp()
@@ -235,7 +266,7 @@ func (i *Ingester) PushWithCleanup(ctx context.Context, req *mimirpb.WriteReques
 	// NOTE: request coming from grpc handler may end up calling start multiple times during its lifetime (e.g., when migrating to ingest storage).
 	// startPushRequest handles this.
 	if i.cfg.IngestStorageConfig.Enabled {
-		reqSize := int64(req.Size())
+		reqSize := req.size()
 		var (
 			shouldFinish bool
 			startPushErr error
@@ -270,22 +301,24 @@ func (i *Ingester) PushWithCleanup(ctx context.Context, req *mimirpb.WriteReques
 
 	// Given metadata is a best-effort approach, and we don't halt on errors
 	// process it before samples. Otherwise, we risk returning an error before ingestion.
-	if ingestedMetadata := i.pushMetadata(ctx, userID, req.GetMetadata()); ingestedMetadata > 0 {
+	if ingestedMetadata := i.pushMetadata(ctx, userID, req.metadata()); ingestedMetadata > 0 {
 		// Distributor counts both samples and metadata, so for consistency ingester does the same.
 		i.ingestionRate.Add(int64(ingestedMetadata))
 	}
 
 	// Early exit if no timeseries in request - don't create a TSDB or an appender.
-	if len(req.Timeseries) == 0 {
+	if req.numSeries() == 0 {
 		return nil
 	}
 
-	db, err := i.getOrCreateTSDB(userID)
-	if err != nil {
-		return wrapOrAnnotateWithUser(err, userID)
+	if db == nil {
+		db, err = i.getOrCreateTSDB(userID)
+		if err != nil {
+			return wrapOrAnnotateWithUser(err, userID)
+		}
 	}
 
-	lockState, err := db.acquireAppendLock(req.MinTimestamp())
+	lockState, err := db.acquireAppendLock(req.minTimestamp())
 	if err != nil {
 		return wrapOrAnnotateWithUser(err, userID)
 	}
@@ -405,7 +438,8 @@ func (i *Ingester) PushWithCleanup(ctx context.Context, req *mimirpb.WriteReques
 		activeSeries = db.activeSeries
 	}
 
-	if err := db.engine().Ingest(&ingestContext{
+	source := req.source()
+	if err := req.ingest(&ingestContext{
 		Context:            ctx,
 		i:                  i,
 		userID:             userID,
@@ -414,8 +448,8 @@ func (i *Ingester) PushWithCleanup(ctx context.Context, req *mimirpb.WriteReques
 		errProcessor:       &errProcessor,
 		updateFirstPartial: updateFirstPartial,
 		activeSeries:       activeSeries,
-		isOTLP:             req.Source == mimirpb.OTLP,
-	}, req.Timeseries); err != nil {
+		isOTLP:             source == mimirpb.OTLP,
+	}, db.engine()); err != nil {
 		return wrapOrAnnotateWithUser(err, userID)
 	}
 
@@ -461,9 +495,9 @@ func (i *Ingester) PushWithCleanup(ctx context.Context, req *mimirpb.WriteReques
 	appendedSamplesStats.Inc(int64(stats.succeededSamplesCount))
 	appendedExemplarsStats.Inc(int64(stats.succeededExemplarsCount))
 
-	group := i.activeGroups.UpdateActiveGroupTimestamp(userID, validation.GroupLabel(i.limits, userID, req.Timeseries), startAppend)
+	group := i.activeGroups.UpdateActiveGroupTimestamp(userID, req.groupLabel(i.limits, userID), startAppend)
 
-	i.updateMetricsFromPushStats(userID, group, &stats, req.Source, db, i.metrics.discarded)
+	i.updateMetricsFromPushStats(userID, group, &stats, source, db, i.metrics.discarded)
 
 	if firstPartialErr != nil {
 		wrappedErr := softErrorWithRejectedSamples{
