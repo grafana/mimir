@@ -2528,7 +2528,17 @@ func TestSearchHandlers_MaxSearchLimit(t *testing.T) {
 			})
 
 			t.Run("no limit pages by the maximum", func(t *testing.T) {
-				// Each next_cursor holds the limit of its page. A cursor with the default limit would fail.
+				// Each next_cursor holds the limit of its page.
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, newSearchHandlerRequest(t, ep.path+"?"+ep.query))
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				lines := drainNDJSON(t, w.Body.String())
+				next, ok := lines[len(lines)-1]["next_cursor"].(string)
+				require.True(t, ok, "the first page has a next_cursor")
+				cursor, err := decodeSearchCursor(url.Values{"cursor": {next}}, ep.name, searchRequestParams)
+				require.NoError(t, err)
+				assert.Equal(t, 2, cursor.Limit)
+
 				records, pages := walkSearchPages(t, h, ep.path, ep.path+"?"+ep.query)
 				got := make([]string, 0, len(records))
 				for _, r := range records {
@@ -3668,7 +3678,17 @@ func TestSearchMetadataHandler_CursorMaxSearchLimit(t *testing.T) {
 	}
 
 	t.Run("no limit pages by the maximum", func(t *testing.T) {
-		// Each next_cursor holds the limit of its page. A cursor with the default limit would fail.
+		// Each next_cursor holds the limit of its page.
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, newSearchHandlerRequest(t, path+"?search=a"))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		lines := drainNDJSON(t, w.Body.String())
+		next, ok := lines[len(lines)-1]["next_cursor"].(string)
+		require.True(t, ok, "the first page has a next_cursor")
+		cursor, err := decodeSearchCursor(url.Values{"cursor": {next}}, searchEndpointMetadata, searchMetadataRequestParams)
+		require.NoError(t, err)
+		assert.Equal(t, 2, cursor.Limit)
+
 		records, pages := walkSearchPages(t, h, path, path+"?search=a")
 		assert.Equal(t, []string{"a1", "a2", "a3", "a4", "a5"}, names(records))
 		assert.Equal(t, 3, pages)
