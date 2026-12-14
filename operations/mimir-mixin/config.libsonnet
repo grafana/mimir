@@ -333,9 +333,12 @@
     alertmanager_alerts: {
       kubernetes: {
         memory_allocation: |||
-          (container_memory_working_set_bytes{container="alertmanager"} / container_spec_memory_limit_bytes{container="alertmanager"}) > %(threshold)s
-          and
-          (container_spec_memory_limit_bytes{container="alertmanager"} > 0)
+          (
+            container_memory_working_set_bytes{container="alertmanager"}
+              / on(%(alert_aggregation_labels)s, %(per_instance_label)s, container) group_left
+            # The limit comes from kube-state-metrics: kube-prometheus-stack drops cAdvisor's container_spec_* series by default.
+            max by(%(alert_aggregation_labels)s, %(per_instance_label)s, container) (kube_pod_container_resource_limits{container="alertmanager", resource="memory"})
+          ) > %(threshold)s
         |||,
       },
       baremetal: {
@@ -351,8 +354,9 @@
             # We use RSS instead of working set memory because of the ingester's extensive usage of mmap.
             # See: https://github.com/grafana/mimir/issues/2466
             container_memory_rss{container=~"(%(ingester)s)"}
-              /
-            ( container_spec_memory_limit_bytes{container=~"(%(ingester)s)"} > 0 )
+              / on(%(alert_aggregation_labels)s, %(per_instance_label)s, container) group_left
+            # The limit comes from kube-state-metrics: kube-prometheus-stack drops cAdvisor's container_spec_* series by default.
+            max by(%(alert_aggregation_labels)s, %(per_instance_label)s, container) (kube_pod_container_resource_limits{container=~"(%(ingester)s)", resource="memory"})
           )
           # Match only Mimir namespaces.
           * on(%(alert_aggregation_labels)s) group_left max by(%(alert_aggregation_labels)s) (cortex_build_info)
@@ -610,12 +614,12 @@
         // We use "max" instead of "sum" otherwise during a rolling update of a statefulset we will end up
         // summing the memory of the old instance/pod (whose metric will be stale for 5m) to the new instance/pod.
         memory_working_usage: 'max by(%(instanceLabel)s) (container_memory_working_set_bytes{%(namespace)s,container=~"%(containerName)s"})',
-        memory_working_limit: 'min(container_spec_memory_limit_bytes{%(namespace)s,container=~"%(containerName)s"} > 0)',
+        memory_working_limit: 'min(kube_pod_container_resource_limits{%(namespace)s,container=~"%(containerName)s",resource="memory"})',
         memory_working_request: 'min(kube_pod_container_resource_requests{%(namespace)s,container=~"%(containerName)s",resource="memory"})',
         // We use "max" instead of "sum" otherwise during a rolling update of a statefulset we will end up
         // summing the memory of the old instance/pod (whose metric will be stale for 5m) to the new instance/pod.
         memory_rss_usage: 'max by(%(instanceLabel)s) (container_memory_rss{%(namespace)s,container=~"%(containerName)s"})',
-        memory_rss_limit: 'min(container_spec_memory_limit_bytes{%(namespace)s,container=~"%(containerName)s"} > 0)',
+        memory_rss_limit: 'min(kube_pod_container_resource_limits{%(namespace)s,container=~"%(containerName)s",resource="memory"})',
         memory_rss_request: 'min(kube_pod_container_resource_requests{%(namespace)s,container=~"%(containerName)s",resource="memory"})',
         memory_go_heap_usage: 'sum by(%(instanceLabel)s) (go_memstats_heap_inuse_bytes{%(namespace)s,container=~"%(containerName)s"})',
         memory_oom_killed: |||
