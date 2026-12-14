@@ -346,8 +346,17 @@ func VectorSelectorArgumentIndex(funcName string) (int, error) {
 	// Explicitly not supported because it's not valid to propagate matchers across these functions.
 	case "scalar", "absent", "absent_over_time", core.ScalarEvaluationRootFunctionName:
 		return -1, nil
-	// Explicitly not supported because we want to avoid unexpected interactions with labels or ordering.
-	case "label_join", "label_replace", "info", "sort", "sort_desc", "sort_by_label", "sort_by_label_desc":
+	// sort_by_label() and sort_by_label_desc() don't change labels, and they compare the full label set
+	// when the given labels are equal, so a matcher on their input doesn't change the order of the series that are left.
+	case "sort_by_label", "sort_by_label_desc":
+		return 0, nil
+	// Explicitly not supported because sort() and sort_desc() use an unstable sort on the values only.
+	// When the input changes, series with equal values can come out in a different order, which changes the
+	// results of functions such as limitk() or topk() that use this order.
+	case "sort", "sort_desc":
+		return -1, nil
+	// Explicitly not supported because these functions change labels.
+	case "label_join", "label_replace", "info":
 		return -1, nil
 	case core.VectorEvaluationRootFunctionName:
 		return 0, nil

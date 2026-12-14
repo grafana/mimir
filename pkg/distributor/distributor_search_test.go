@@ -471,8 +471,8 @@ func TestParamsToProto(t *testing.T) {
 		{
 			// A cursor search without terms must still send its cursor, or
 			// the ingester returns the first page again. Only label_values
-			// accepts a search without search[] or search_expr, so this is
-			// every page after the first of a label_values listing.
+			// accepts a request without a search, so this is every page
+			// after the first of a label_values listing.
 			name: "cursor without terms",
 			in:   &streaminglabelvalues.Params{CaseSensitive: true, ResumeAfter: "b"},
 			want: &client.SearchFilter{FuzzAlg: client.FUZZ_ALG_SUBSEQUENCE, ResumeAfter: "b"},
@@ -1369,5 +1369,57 @@ func TestDistributor_SearchCursor(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestDistributor_SearchMetricsMetadata_Cursor checks that the distributor sends the cursor of a metadata search, and
+// fails the search when an ingester does not apply it.
+func TestDistributor_SearchMetricsMetadata_Cursor(t *testing.T) {
+	params, err := streaminglabelvalues.NewParams([]string{"a"}, true, streaminglabelvalues.FuzzAlgSubstring, 0)
+	require.NoError(t, err)
+	params, err = params.WithCursor("a1", 0)
+	require.NoError(t, err)
+
+	for _, applied := range []bool{true, false} {
+		t.Run(fmt.Sprintf("applied=%t", applied), func(t *testing.T) {
+			var (
+				mtx     sync.Mutex
+				filters []*client.SearchFilter
+			)
+			ds, _, _, _ := prepare(t, prepConfig{
+				numDistributors:   1,
+				numIngesters:      2,
+				happyIngesters:    2,
+				replicationFactor: 1,
+				searchMetricsMetadataHook: func(_ int, req *client.SearchMetricsMetadataRequest) ([]*client.SearchResultBatch, error) {
+					mtx.Lock()
+					filters = append(filters, req.Filter)
+					mtx.Unlock()
+					return []*client.SearchResultBatch{{
+						Results:       []client.SearchResultBatch_Result{{Value: "a2", Score: 1.0}},
+						CursorApplied: applied,
+					}}, nil
+				},
+			})
+			rs := ds[0].SearchMetricsMetadata(user.InjectOrgID(t.Context(), "user-1"), params, &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: 10})
+			defer func() { require.NoError(t, rs.Close()) }()
+			var got []string
+			for rs.Next() {
+				got = append(got, rs.At().Value)
+			}
+			if applied {
+				require.NoError(t, rs.Err())
+				assert.Equal(t, []string{"a2"}, got)
+			} else {
+				require.ErrorIs(t, rs.Err(), errSearchCursorNotApplied)
+			}
+			mtx.Lock()
+			defer mtx.Unlock()
+			require.Len(t, filters, 2)
+			for _, filter := range filters {
+				require.NotNil(t, filter)
+				assert.Equal(t, "a1", filter.ResumeAfter)
+			}
+		})
 	}
 }

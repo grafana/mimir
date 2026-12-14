@@ -9,21 +9,21 @@ import (
 )
 
 var (
-	ErrEpochInvalidType                    = errors.New("the comp epoch type must be static or migration")
-	ErrEpochFirstHasStart                  = errors.New("the first comp epoch must not have a start time")
-	ErrEpochFirstNotStatic                 = errors.New("the first comp epoch must be of type static")
-	ErrEpochMissingStart                   = errors.New("each comp epoch after the first must have a start time")
-	ErrEpochStartNotFullHour               = errors.New("the comp epoch start time must be a full hour")
-	ErrEpochStartNotAfterPreviousStart     = errors.New("the comp epoch must start after the previous comp epoch starts")
-	ErrEpochInvalidReadCompartments        = errors.New("the comp epoch read compartments must be greater than 0")
-	ErrEpochTooManyReadCompartments        = errors.New("the comp epoch read compartments must not be greater than compartments read.num-compartments")
-	ErrEpochStaticHasMigrationFields       = errors.New("a comp epoch of type static must not set from_read_compartments, to_read_compartments or migrated_percent")
-	ErrEpochStaticNotAfterMigration        = errors.New("a comp epoch of type static that is not the first comp epoch must come after a comp epoch of type migration")
-	ErrEpochStaticReadCompartmentsMismatch = errors.New("the read_compartments of a comp epoch of type static must match the to_read_compartments of the previous comp epoch")
-	ErrEpochMigrationHasReadCompartments   = errors.New("a comp epoch of type migration must not set read_compartments")
-	ErrEpochMigrationNotIncreasing         = errors.New("the to_read_compartments of a comp epoch of type migration must be greater than its from_read_compartments")
-	ErrEpochMigrationFromMismatch          = errors.New("the from_read_compartments of a comp epoch of type migration must match the read compartments of the previous comp epoch")
-	ErrEpochInvalidMigratedPercent         = errors.New("the migrated_percent of a comp epoch of type migration must be between 0 and 100")
+	ErrEpochInvalidType                    = errors.New("the compartment epoch type must be static or migration")
+	ErrEpochFirstHasStart                  = errors.New("the first compartment epoch must not have a start time")
+	ErrEpochFirstNotStatic                 = errors.New("the first compartment epoch must be of type static")
+	ErrEpochMissingStart                   = errors.New("each compartment epoch after the first must have a start time")
+	ErrEpochStartNotFullHour               = errors.New("the compartment epoch start time must be a full hour")
+	ErrEpochStartNotAfterPreviousStart     = errors.New("the compartment epoch must start after the previous compartment epoch starts")
+	ErrEpochInvalidReadCompartments        = errors.New("the compartment epoch read compartments must be greater than 0")
+	ErrEpochTooManyReadCompartments        = errors.New("the compartment epoch read compartments must not be greater than compartments read.num-compartments")
+	ErrEpochStaticHasMigrationFields       = errors.New("a compartment epoch of type static must not set from_read_compartments, to_read_compartments or migrated_percent")
+	ErrEpochStaticNotAfterMigration        = errors.New("a compartment epoch of type static that is not the first compartment epoch must come after a compartment epoch of type migration")
+	ErrEpochStaticReadCompartmentsMismatch = errors.New("the read_compartments of a compartment epoch of type static must match the to_read_compartments of the previous compartment epoch")
+	ErrEpochMigrationHasReadCompartments   = errors.New("a compartment epoch of type migration must not set read_compartments")
+	ErrEpochMigrationNotIncreasing         = errors.New("the to_read_compartments of a compartment epoch of type migration must be greater than its from_read_compartments")
+	ErrEpochMigrationFromMismatch          = errors.New("the from_read_compartments of a compartment epoch of type migration must match the read compartments of the previous compartment epoch")
+	ErrEpochInvalidMigratedPercent         = errors.New("the migrated_percent of a compartment epoch of type migration must be between 0 and 100")
 )
 
 type EpochType string
@@ -58,7 +58,7 @@ type Epoch struct {
 	MigratedPercent int `yaml:"migrated_percent,omitempty"`
 }
 
-// Epochs holds the comp epochs, ordered by start time.
+// Epochs holds the compartment epochs, ordered by start time.
 type Epochs []Epoch
 
 // Validate returns an error if the epochs are invalid. numReadCompartments is the maximum read
@@ -66,7 +66,7 @@ type Epochs []Epoch
 func (epochs Epochs) Validate(numReadCompartments int) error {
 	for i := range epochs {
 		if err := epochs.validateEpoch(i, numReadCompartments); err != nil {
-			return fmt.Errorf("comp epoch %d: %w", i, err)
+			return fmt.Errorf("compartment epoch %d: %w", i, err)
 		}
 	}
 	return nil

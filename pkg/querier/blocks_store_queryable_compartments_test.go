@@ -191,7 +191,7 @@ func TestBlocksStoreQuerier_Compartments_LabelNames(t *testing.T) {
 		finder := &blocksFinderMock{}
 		mockNoBlocks(finder, minT, maxT)
 
-		// router nil mirrors the compartments-disabled path: a single compartment and no hit metric.
+		// routers nil mirrors the compartments-disabled path: a single compartment and no hit metric.
 		q := &blocksStoreQuerier{
 			minT:               minT,
 			maxT:               maxT,
@@ -212,6 +212,54 @@ func TestBlocksStoreQuerier_Compartments_LabelNames(t *testing.T) {
 		assertStoreGatewayInstancesHit(t, reg, 1, 0)
 	})
 
+}
+
+func TestBlocksStoreQuerier_Compartments_Epochs(t *testing.T) {
+	ctx := user.InjectOrgID(context.Background(), compartmentsTestTenant)
+
+	// There is 1 read compartment before migrationStart, and 2 read compartments from migrationStart.
+	migrationStart := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
+	routers := compartments.NewEpochRouters(compartments.Epochs{
+		{Type: compartments.EpochTypeStatic, ReadCompartments: 1},
+		{Start: migrationStart, Type: compartments.EpochTypeMigration, FromReadCompartments: 1, ToReadCompartments: 2, MigratedPercent: 50},
+	})
+	beforeStart, afterStart := migrationStart.Add(-time.Hour).UnixMilli(), migrationStart.Add(time.Hour).UnixMilli()
+
+	tests := map[string]struct {
+		minT, maxT int64
+		queried    []bool
+	}{
+		"a time range before the migration epoch":              {minT: beforeStart, maxT: migrationStart.UnixMilli() - 1, queried: []bool{true, false}},
+		"a time range across the start of the migration epoch": {minT: beforeStart, maxT: afterStart, queried: []bool{true, true}},
+		"a time range in the migration epoch":                  {minT: migrationStart.UnixMilli(), maxT: afterStart, queried: []bool{true, true}},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			reg := prometheus.NewPedanticRegistry()
+			finders := []*blocksFinderMock{{}, {}}
+			mockNoBlocks(finders[0], tc.minT, tc.maxT)
+			mockNoBlocks(finders[1], tc.minT, tc.maxT)
+
+			stores := []BlocksStoreSet{&blocksStoreSetMock{}, &blocksStoreSetMock{}}
+			q := newCompartmentsTestQuerier(finders, stores, reg, tc.minT, tc.maxT)
+			q.routers = func() *compartments.EpochRouters { return routers }
+
+			_, _, err := q.LabelNames(ctx, nil)
+			require.NoError(t, err)
+
+			numQueried := 0
+			for c, finder := range finders {
+				if tc.queried[c] {
+					numQueried++
+					finder.AssertCalled(t, "GetBlocks", mock.Anything, compartmentsTestTenant, tc.minT, tc.maxT)
+				} else {
+					finder.AssertNotCalled(t, "GetBlocks", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+				}
+			}
+			assertCompartmentsHit(t, reg, numQueried)
+		})
+	}
 }
 
 func TestBlocksStoreQuerier_Compartments_LabelValues(t *testing.T) {
@@ -366,7 +414,7 @@ func TestBlocksStoreQuerier_Compartments_LabelValues(t *testing.T) {
 		finder := &blocksFinderMock{}
 		mockNoBlocks(finder, minT, maxT)
 
-		// router nil mirrors the compartments-disabled path: a single compartment and no hit metric.
+		// routers nil mirrors the compartments-disabled path: a single compartment and no hit metric.
 		q := &blocksStoreQuerier{
 			minT:               minT,
 			maxT:               maxT,
@@ -878,7 +926,7 @@ func metricNameForCompartment(t *testing.T, router *compartments.Router, compart
 }
 
 // newCompartmentsTestQuerier builds a compartment-aware blocksStoreQuerier over the given per-compartment
-// finders and stores, wiring the read-compartment router and registering the hit metric like
+// finders and stores, wiring the read-compartment routers and registering the hit metric like
 // NewBlocksStoreQueryable does.
 func newCompartmentsTestQuerier(finders []*blocksFinderMock, stores []BlocksStoreSet, reg prometheus.Registerer, minT, maxT int64) *blocksStoreQuerier {
 	bf := make([]BlocksFinder, len(finders))
@@ -890,20 +938,18 @@ func newCompartmentsTestQuerier(finders []*blocksFinderMock, stores []BlocksStor
 
 func newCompartmentsTestQuerierWithFinders(finders []BlocksFinder, stores []BlocksStoreSet, reg prometheus.Registerer, minT, maxT int64) *blocksStoreQuerier {
 	compartmentsCfg := compartments.Config{Enabled: true, Read: compartments.ReadConfig{NumCompartments: len(finders)}}
-	router := compartments.NewRouter(len(finders))
-
 	metrics := newBlocksStoreQueryableMetrics(compartmentsCfg, reg)
 
-	comps := make([]blocksStoreCompartment, len(finders))
-	for i := range comps {
-		comps[i] = blocksStoreCompartment{finder: finders[i], stores: stores[i]}
+	blocksStoreCompartments := make([]blocksStoreCompartment, len(finders))
+	for i := range blocksStoreCompartments {
+		blocksStoreCompartments[i] = blocksStoreCompartment{finder: finders[i], stores: stores[i]}
 	}
 
 	return &blocksStoreQuerier{
 		minT:               minT,
 		maxT:               maxT,
-		compartments:       comps,
-		router:             router,
+		compartments:       blocksStoreCompartments,
+		routers:            compartmentsCfg.QueryRouters(),
 		dynamicReplication: newDynamicReplication(),
 		consistency:        NewBlocksConsistency(0, nil),
 		logger:             log.NewNopLogger(),
