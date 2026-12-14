@@ -136,6 +136,9 @@ func (c *LoadgenCommand) run(_ *kingpin.ParseContext) error {
 	}()
 
 	if c.writeURL != "" {
+		if c.parallelism <= 0 || c.batchSize <= 0 {
+			return errors.New("the -parallelism and -batch-size flags must be greater than zero")
+		}
 		stdlog.Printf("setting up write load gen:\n  url=%s\n  parallelism: %v\n  active_series: %d\n interval: %v\n", c.writeURL, c.parallelism, c.activeSeries, c.scrapeInterval)
 		writeURL, err := url.Parse(c.writeURL)
 		if err != nil {
@@ -154,11 +157,10 @@ func (c *LoadgenCommand) run(_ *kingpin.ParseContext) error {
 		}
 		c.writeClient = writeClient
 
-		c.wg.Add(c.parallelism)
-
-		metricsPerShard := c.activeSeries / c.parallelism
-		for i := 0; i < c.activeSeries; i += metricsPerShard {
-			go c.runWriteShard(i, i+metricsPerShard)
+		shards := writeShardRanges(c.activeSeries, c.parallelism)
+		c.wg.Add(len(shards))
+		for _, shard := range shards {
+			go c.runWriteShard(shard[0], shard[1])
 		}
 	} else {
 		stdlog.Println("write load generation is disabled, -write-url flag has not been set")
@@ -187,6 +189,28 @@ func (c *LoadgenCommand) run(_ *kingpin.ParseContext) error {
 	return nil
 }
 
+// writeShardRanges splits activeSeries series into at most parallelism contiguous
+// [from, to) ranges that together cover exactly activeSeries series.
+func writeShardRanges(activeSeries, parallelism int) [][2]int {
+	if activeSeries <= 0 || parallelism <= 0 {
+		return nil
+	}
+	parallelism = min(parallelism, activeSeries)
+
+	base, extra := activeSeries/parallelism, activeSeries%parallelism
+	shards := make([][2]int, 0, parallelism)
+	from := 0
+	for i := 0; i < parallelism; i++ {
+		size := base
+		if i < extra {
+			size++
+		}
+		shards = append(shards, [2]int{from, from + size})
+		from += size
+	}
+	return shards
+}
+
 func (c *LoadgenCommand) runWriteShard(from, to int) {
 	defer c.wg.Done()
 	ticker := time.NewTicker(c.scrapeInterval)
@@ -198,7 +222,7 @@ func (c *LoadgenCommand) runWriteShard(from, to int) {
 
 func (c *LoadgenCommand) runScrape(from, to int) {
 	for i := from; i < to; i += c.batchSize {
-		if err := c.runBatch(i, i+c.batchSize); err != nil {
+		if err := c.runBatch(i, min(i+c.batchSize, to)); err != nil {
 			stdlog.Printf("error sending batch: %v", err)
 		}
 	}
