@@ -3,6 +3,7 @@
 package compartments
 
 import (
+	"math"
 	"strconv"
 	"testing"
 	"time"
@@ -11,6 +12,8 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/grafana/mimir/pkg/mimirpb"
 )
 
 func TestEpochRouters_CompartmentsForMatchers(t *testing.T) {
@@ -61,6 +64,60 @@ func TestEpochRouters_CompartmentsForMatchers(t *testing.T) {
 
 	t.Run("a time range that ends before it starts uses the compartment epoch of its end", func(t *testing.T) {
 		assert.Equal(t, []int{0, 1}, routers.CompartmentsForMatchers(userID, afterMigration, beforeMigration, nil))
+	})
+}
+
+func TestEpochRouters_RouterAt(t *testing.T) {
+	const userID = "user-1"
+	migrationStart := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
+	staticStart := migrationStart.Add(time.Hour)
+	migration := Epoch{Start: migrationStart, Type: EpochTypeMigration, FromReadCompartments: 2, ToReadCompartments: 4, MigratedPercent: 50}
+	routers := NewEpochRouters(Epochs{
+		{Type: EpochTypeStatic, ReadCompartments: 2},
+		migration,
+		{Start: staticStart, Type: EpochTypeStatic, ReadCompartments: 4},
+	})
+
+	beforeMigration := migrationStart.Add(-time.Minute).UnixMilli()
+	duringMigration := migrationStart.Add(time.Minute).UnixMilli()
+	afterMigration := staticStart.Add(time.Minute).UnixMilli()
+
+	t.Run("the router of a compartment epoch routes like a router of that compartment epoch", func(t *testing.T) {
+		for _, tc := range []struct {
+			timestamp int64
+			expected  *Router
+		}{
+			{timestamp: beforeMigration, expected: NewRouter(2)},
+			{timestamp: duringMigration, expected: NewEpochRouter(migration)},
+			{timestamp: afterMigration, expected: NewRouter(4)},
+		} {
+			router := routers.RouterAt(tc.timestamp)
+			for i := 0; i < 100; i++ {
+				metricName := "metric_" + strconv.Itoa(i)
+				assert.Equal(t, tc.expected.CompartmentForMetric(userID, metricName), router.CompartmentForMetric(userID, metricName))
+				for j := 0; j < 10; j++ {
+					series := mimirpb.FromLabelsToLabelAdapters(labels.FromStrings(model.MetricNameLabel, metricName, "series", strconv.Itoa(j)))
+					assert.Equal(t, tc.expected.CompartmentForSeries(userID, metricName, series), router.CompartmentForSeries(userID, metricName, series))
+				}
+			}
+		}
+	})
+
+	t.Run("all the timestamps of a compartment epoch get the same router", func(t *testing.T) {
+		for _, timestampsOfEpoch := range [][]int64{
+			{math.MinInt64, beforeMigration, migrationStart.UnixMilli() - 1},
+			{migrationStart.UnixMilli(), duringMigration, staticStart.UnixMilli() - 1},
+			{staticStart.UnixMilli(), afterMigration, math.MaxInt64},
+		} {
+			for _, timestamp := range timestampsOfEpoch {
+				assert.Same(t, routers.RouterAt(timestampsOfEpoch[1]), routers.RouterAt(timestamp))
+			}
+		}
+	})
+
+	t.Run("a compartment epoch starts at its start time", func(t *testing.T) {
+		assert.NotSame(t, routers.RouterAt(migrationStart.UnixMilli()-1), routers.RouterAt(migrationStart.UnixMilli()))
+		assert.NotSame(t, routers.RouterAt(staticStart.UnixMilli()-1), routers.RouterAt(staticStart.UnixMilli()))
 	})
 }
 
