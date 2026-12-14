@@ -13,6 +13,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/grafana/dskit/grpcutil"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
@@ -73,7 +74,7 @@ func (s *BucketStore) SampleQueryCost(ctx context.Context, req *cost.SamplingReq
 		if err != nil {
 			spanLog.SetError()
 		}
-		err = mapSeriesError(err)
+		err = mapSampleQueryCostError(err)
 	}()
 
 	stats := newSafeQueryStats()
@@ -265,4 +266,16 @@ func (s *BucketStore) recordSampleQueryCostCallResult(route string, safeStats *s
 	s.recordCachedPostingStats(stats)
 	s.recordStreamingSeriesStats(route, stats)
 	s.metrics.streamingSeriesRequestDurationByStage.WithLabelValues(route, "wait_max_concurrent").Observe(stats.streamingSeriesConcurrencyLimitWaitDuration.Seconds())
+}
+
+// mapSampleQueryCostError delegates to mapSeriesError while mapping context
+// deadlines to codes.DeadlineExceeded instead of codes.Internal.
+func mapSampleQueryCostError(err error) error {
+	var stGwErr storeGatewayError
+	if err != nil && !errors.As(err, &stGwErr) {
+		if _, ok := grpcutil.ErrorToStatus(err); !ok && errors.Is(err, context.DeadlineExceeded) {
+			return status.Error(codes.DeadlineExceeded, err.Error())
+		}
+	}
+	return mapSeriesError(err)
 }
