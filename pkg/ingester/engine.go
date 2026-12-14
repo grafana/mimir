@@ -7,16 +7,34 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/go-kit/log"
 	"github.com/grafana/dskit/ring"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/index"
+	"github.com/thanos-io/objstore"
 
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	mimir_storage "github.com/grafana/mimir/pkg/storage"
 	util_log "github.com/grafana/mimir/pkg/util/log"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
+
+type tenantEngineFactory interface {
+	open(tenantEngineOpenOptions) (tenantEngine, error)
+}
+
+type tenantEngineOpenOptions struct {
+	userDB   *userTSDB
+	dir      string
+	logger   log.Logger
+	registry prometheus.Registerer
+	tsdb     *tsdb.Options
+	bucket   objstore.Bucket
+	limits   *validation.Overrides
+}
 
 type tenantEngine interface {
 	Head() engineHead
