@@ -54,7 +54,9 @@ jobs:
   # The downgrade integration tests roll back to the two most recent weekly releases. The images are resolved once
   # here, so that all the integration test groups run against the same ones. The list is empty when the target branch
   # is neither main nor a weekly release branch. This is a job of its own, needed only by the integration tests, so
-  # that a failed registry lookup fails them and not every other job.
+  # that a failed registry lookup fails them and not every other job. The job itself succeeds when the lookup fails, and
+  # the integration tests fail on the lookup's outcome: a failed job would skip them, and a skipped required check
+  # counts as passed.
   weekly-release-images:
     runs-on: ubuntu-x64
     steps:
@@ -67,6 +69,7 @@ jobs:
           sparse-checkout-cone-mode: false
       - name: Get weekly release images for downgrade tests
         id: weekly_release_images_step
+        continue-on-error: true
         env:
           TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
         run: |
@@ -76,6 +79,7 @@ jobs:
           echo "weekly_release_images=$images" >> "$GITHUB_OUTPUT"
     outputs:
       weekly_release_images: ${{ steps.weekly_release_images_step.outputs.weekly_release_images }}
+      lookup_outcome: ${{ steps.weekly_release_images_step.outcome }}
 
   goversion:
     runs-on: ubuntu-x64
@@ -733,6 +737,11 @@ jobs:
         test_group_id:    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         test_group_total: [20]
     steps:
+      - name: Check that the weekly release images were resolved
+        if: needs.weekly-release-images.outputs.lookup_outcome != 'success'
+        run: |
+          echo "::error::Could not resolve the weekly release images for the downgrade tests. See the weekly-release-images job."
+          exit 1
       - name: Upgrade golang
         uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
