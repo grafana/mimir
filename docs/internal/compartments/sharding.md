@@ -60,7 +60,8 @@ epoch. If the distributor routed all the samples of the series by one timestamp,
 a read compartment that the queries of their time range do not read. Histograms and exemplars are routed
 by their own timestamps in the same way. Only the part with the earliest timestamp keeps the created
 timestamp of the series. The max series limit counts the series once in each read compartment that it
-goes to.
+goes to. When the max series limit of one read compartment rejects the series, only the part in that
+read compartment is dropped.
 
 Metadata has no timestamp, so the distributor routes it with the compartment epoch of the current time.
 

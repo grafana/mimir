@@ -207,12 +207,13 @@ var groupSeriesHashesScratchPool = sync.Pool{
 }
 
 // groupSeriesHashesByReadCompartment groups seriesHashes by the read compartment of each series in
-// timeseries. The series must have been split by splitSeriesByReadCompartment. Each group is treated by
-// the usage-tracker client as a separate user. The groups are ordered by ascending compartment ID and
-// share one backing array for the hashes.
-func groupSeriesHashesByReadCompartment(routers *compartments.EpochRouters, compartmentsCfg compartments.Config, userID string, metadata tenant.Metadata, timeseries []mimirpb.PreallocTimeseries, seriesHashes []uint64) []usagetrackerclient.UserSeries {
+// timeseries. The series must have been split by splitSeriesByReadCompartment. A series without
+// samples, histograms and exemplars uses the compartment epoch of now, in milliseconds. Each group is
+// treated by the usage-tracker client as a separate user. The groups are ordered by ascending
+// compartment ID and share one backing array for the hashes. It also returns the read compartment of
+// each group.
+func groupSeriesHashesByReadCompartment(routers *compartments.EpochRouters, compartmentsCfg compartments.Config, userID string, metadata tenant.Metadata, timeseries []mimirpb.PreallocTimeseries, seriesHashes []uint64, now int64) (seriesHashesByReadCompartment []usagetrackerclient.UserSeries, readCompartments []int) {
 	numCompartments := compartmentsCfg.Read.NumCompartments
-	now := time.Now().UnixMilli()
 
 	scratch := groupSeriesHashesScratchPool.Get().(*groupSeriesHashesScratch)
 	defer groupSeriesHashesScratchPool.Put(scratch)
@@ -232,7 +233,8 @@ func groupSeriesHashesByReadCompartment(routers *compartments.EpochRouters, comp
 	// Reserve one contiguous slice of the shared hashes array for each non-empty compartment, in
 	// ascending compartment order. Then offsets[compartment] is the first free slot of that slice.
 	hashes := make([]uint64, len(seriesHashes))
-	seriesHashesByReadCompartment := make([]usagetrackerclient.UserSeries, 0, numCompartments)
+	seriesHashesByReadCompartment = make([]usagetrackerclient.UserSeries, 0, numCompartments)
+	readCompartments = make([]int, 0, numCompartments)
 	start := 0
 	for compartment, count := range offsets {
 		offsets[compartment] = start
@@ -242,6 +244,7 @@ func groupSeriesHashesByReadCompartment(routers *compartments.EpochRouters, comp
 				UserID: compartmentsCfg.ReadCompartmentTenantID(userID, metadata, compartment),
 				Series: hashes[start:end:end],
 			})
+			readCompartments = append(readCompartments, compartment)
 			start = end
 		}
 	}
@@ -254,5 +257,42 @@ func groupSeriesHashesByReadCompartment(routers *compartments.EpochRouters, comp
 		offsets[compartment]++
 	}
 
-	return seriesHashesByReadCompartment
+	return seriesHashesByReadCompartment, readCompartments
+}
+
+// readCompartmentSeriesHash is the hash of a series in a read compartment.
+type readCompartmentSeriesHash struct {
+	readCompartment int
+	seriesHash      uint64
+}
+
+// filterOutRejectedSeriesInReadCompartments is like filterOutRejectedSeries, but it filters out a series
+// only when its hash is rejected in the read compartment of the series, because the parts of a split
+// series have the same hash in different read compartments. rejectedHashesByReadCompartment[i] holds the
+// hashes rejected in the read compartment readCompartments[i]. routers and now must be the ones that
+// grouped the series hashes by read compartment, so that each series is in the same read compartment.
+func filterOutRejectedSeriesInReadCompartments(req *mimirpb.WriteRequest, seriesHashes []uint64, readCompartments []int, rejectedHashesByReadCompartment [][]uint64, routers *compartments.EpochRouters, userID string, now int64) int {
+	rejectedSeriesHashes := make(map[readCompartmentSeriesHash]struct{})
+	for i, hashes := range rejectedHashesByReadCompartment {
+		for _, hash := range hashes {
+			rejectedSeriesHashes[readCompartmentSeriesHash{readCompartment: readCompartments[i], seriesHash: hash}] = struct{}{}
+		}
+	}
+
+	discardedSamples := 0
+	o := 0
+	for i := range req.Timeseries {
+		compartment := seriesReadCompartment(routers, userID, req.Timeseries[i].TimeSeries, now)
+		if _, isRejected := rejectedSeriesHashes[readCompartmentSeriesHash{readCompartment: compartment, seriesHash: seriesHashes[i]}]; !isRejected {
+			req.Timeseries[o] = req.Timeseries[i]
+			o++
+			continue
+		}
+
+		discardedSamples += len(req.Timeseries[i].Samples) + len(req.Timeseries[i].Histograms)
+		mimirpb.ReusePreallocTimeseries(&req.Timeseries[i])
+	}
+
+	req.Timeseries = req.Timeseries[:o]
+	return discardedSamples
 }

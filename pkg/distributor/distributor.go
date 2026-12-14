@@ -1934,14 +1934,25 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 		// Track the series and check if anyone should be rejected because over the limit.
 		// For users that are far from their limits, we can do this asynchronously.
 		var (
-			trackedAsync   bool
+			trackedAsync bool
+			// rejectedHashes holds the rejected hashes when compartments are disabled.
 			rejectedHashes []uint64
+
+			// When compartments are enabled, rejectedHashesByReadCompartment[i] holds the hashes rejected in
+			// the read compartment readCompartments[i]. The grouping and the filtering of the series use the
+			// same routers and now, so that they find the same read compartment for each series.
+			routers                         *compartments.EpochRouters
+			now                             int64
+			readCompartments                []int
+			rejectedHashesByReadCompartment [][]uint64
 		)
 		if d.compartmentRouter == nil {
 			trackedAsync, rejectedHashes, err = d.trackTenantSeries(ctx, limitsKey, seriesHashes)
 		} else {
-			seriesHashesByReadCompartment := groupSeriesHashesByReadCompartment(d.compartmentRouters(), d.cfg.Compartments, userID, metadata, req.Timeseries, seriesHashes)
-			trackedAsync, rejectedHashes, err = d.trackReadCompartmentSeries(ctx, seriesHashesByReadCompartment)
+			routers, now = d.compartmentRouters(), time.Now().UnixMilli()
+			var seriesHashesByReadCompartment []usagetrackerclient.UserSeries
+			seriesHashesByReadCompartment, readCompartments = groupSeriesHashesByReadCompartment(routers, d.cfg.Compartments, userID, metadata, req.Timeseries, seriesHashes, now)
+			trackedAsync, rejectedHashesByReadCompartment, err = d.trackReadCompartmentSeries(ctx, seriesHashesByReadCompartment)
 		}
 		if err != nil {
 			return errors.Wrap(err, "failed to enforce max series limit")
@@ -1956,18 +1967,28 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 
 		// User is close to limit, the series were tracked synchronously.
 		var (
+			numRejectedSeries      int
 			discardedSamples       int
 			activeSeriesLimitedErr error
 		)
-		if len(rejectedHashes) > 0 {
-			discardedSamples = filterOutRejectedSeries(req, seriesHashes, rejectedHashes)
-			d.discardedSamplesPerUserSeriesLimit.WithLabelValues(userID, pushReq.group).Add(float64(discardedSamples))
-
-			if d.compartmentRouter != nil {
-				activeSeriesLimitedErr = newActiveSeriesLimitedInReadCompartmentsError(totalTimeseries, len(rejectedHashes), d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedSamples))
-			} else {
-				activeSeriesLimitedErr = newActiveSeriesLimitedError(totalTimeseries, len(rejectedHashes), d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedSamples))
+		if d.compartmentRouter == nil {
+			numRejectedSeries = len(rejectedHashes)
+			if numRejectedSeries > 0 {
+				discardedSamples = filterOutRejectedSeries(req, seriesHashes, rejectedHashes)
+				activeSeriesLimitedErr = newActiveSeriesLimitedError(totalTimeseries, numRejectedSeries, d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedSamples))
 			}
+		} else {
+			// A series rejected in many read compartments counts once for each of them.
+			for _, hashes := range rejectedHashesByReadCompartment {
+				numRejectedSeries += len(hashes)
+			}
+			if numRejectedSeries > 0 {
+				discardedSamples = filterOutRejectedSeriesInReadCompartments(req, seriesHashes, readCompartments, rejectedHashesByReadCompartment, routers, userID, now)
+				activeSeriesLimitedErr = newActiveSeriesLimitedInReadCompartmentsError(totalTimeseries, numRejectedSeries, d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedSamples))
+			}
+		}
+		if numRejectedSeries > 0 {
+			d.discardedSamplesPerUserSeriesLimit.WithLabelValues(userID, pushReq.group).Add(float64(discardedSamples))
 		}
 
 		if len(req.Timeseries) == 0 {
@@ -1977,7 +1998,7 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 
 		// If there's an error coming from the ingesters, prioritize that one.
 		if err := next(ctx, pushReq); err != nil {
-			if len(rejectedHashes) > 0 {
+			if numRejectedSeries > 0 {
 				// The ingester also returned an error. If it's a soft ingesterPushError,
 				// combine the pre-filtered discardedSamples with the ingester's rejected count.
 				var ingErr ingesterPushError
@@ -2010,8 +2031,9 @@ func (d *Distributor) trackTenantSeries(ctx context.Context, limitsKey string, s
 // seriesHashesByReadCompartment. When the usage-tracker client allows asynchronous tracking for all
 // read compartments, it does not wait for the results and returns trackedAsync true. Otherwise it
 // tracks all read compartments in one synchronous call so they share the same per-partition sync
-// batches. Then it returns the rejected hashes of all read compartments.
-func (d *Distributor) trackReadCompartmentSeries(ctx context.Context, seriesHashesByReadCompartment []usagetrackerclient.UserSeries) (trackedAsync bool, rejectedHashes []uint64, err error) {
+// batches. Then it returns the rejected hashes of each read compartment, in the order of
+// seriesHashesByReadCompartment.
+func (d *Distributor) trackReadCompartmentSeries(ctx context.Context, seriesHashesByReadCompartment []usagetrackerclient.UserSeries) (trackedAsync bool, rejectedHashesByReadCompartment [][]uint64, err error) {
 	canTrackAsync := true
 	for _, seriesHashes := range seriesHashesByReadCompartment {
 		if !d.usageTrackerClient.CanTrackAsync(seriesHashes.UserID) {
@@ -2026,15 +2048,11 @@ func (d *Distributor) trackReadCompartmentSeries(ctx context.Context, seriesHash
 		return true, nil, nil
 	}
 
-	rejected, err := d.usageTrackerClient.TrackSeriesMulti(ctx, seriesHashesByReadCompartment)
+	rejectedHashesByReadCompartment, err = d.usageTrackerClient.TrackSeriesMulti(ctx, seriesHashesByReadCompartment)
 	if err != nil {
 		return false, nil, err
 	}
-
-	for _, hashes := range rejected {
-		rejectedHashes = append(rejectedHashes, hashes...)
-	}
-	return false, rejectedHashes, nil
+	return false, rejectedHashesByReadCompartment, nil
 }
 
 // trackSeriesAsync tracks seriesHashes for usageTrackerUserID. It does not wait for the result.
