@@ -16,6 +16,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -910,4 +912,46 @@ func TestRuntimeConfigLoader_LoadFromMap_DoesNotValidateReusedLimitsAgain(t *tes
 	assert.Equal(t, 1, validated[l2["a"]], "the reused Limits are already used by readers and must not be validated, and so modified, again")
 	assert.Equal(t, 1, validated[l1["b"]])
 	assert.Equal(t, 1, validated[l2["b"]], "decoded Limits are validated once")
+}
+
+// Readers use the Limits of the published config while the next one is loaded. Loading must not write to
+// Limits that it reuses, for example by validating them again. Run with -race.
+func TestRuntimeConfigLoader_LoadFromMap_DoesNotWriteToLimitsUsedByReaders(t *testing.T) {
+	loader := &runtimeConfigLoader{validate: func(l *validation.Limits) error { return l.Validate() }}
+	raw := func(rateOfB float64) map[string]any {
+		return map[string]any{"overrides": map[string]any{
+			"a": map[string]any{"metric_relabel_configs": []any{map[string]any{
+				"action": "drop", "source_labels": []any{"le"}, "regex": ".+",
+			}}},
+			"b": map[string]any{"ingestion_rate": rateOfB},
+		}}
+	}
+
+	first, err := loader.loadFromMap(raw(1))
+	require.NoError(t, err)
+	var published atomic.Pointer[runtimeConfigValues]
+	published.Store(first.(*runtimeConfigValues))
+
+	var stop atomic.Bool
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for !stop.Load() {
+				cfgs := published.Load().TenantLimits["a"].MetricRelabelConfigs
+				for _, c := range cfgs {
+					_ = c.NameValidationScheme
+				}
+			}
+		}()
+	}
+
+	for i := 2; i < 300; i++ {
+		next, err := loader.loadFromMap(raw(float64(i)))
+		require.NoError(t, err)
+		published.Store(next.(*runtimeConfigValues))
+	}
+	stop.Store(true)
+	readers.Wait()
 }
