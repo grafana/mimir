@@ -106,7 +106,12 @@ func BenchmarkIngester_QueryStreamSmallSelects(b *testing.B) {
 // Alternating sample types force a chunk boundary at every sample without a long time range.
 func denseStreamEngine(t testing.TB, series, samples int) *store.Engine {
 	t.Helper()
-	e, err := store.OpenEngine("", "synthetic", store.EngineOptions{Shards: 4})
+	return denseStreamEngineWithInterval(t, series, samples, 1, 0)
+}
+
+func denseStreamEngineWithInterval(t testing.TB, series, samples int, interval, window int64) *store.Engine {
+	t.Helper()
+	e, err := store.OpenEngine("", "synthetic", store.EngineOptions{Shards: 4, OutOfOrderTimeWindowMs: window})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, e.Close()) })
 	h := streamTestHistogram(1)
@@ -116,9 +121,9 @@ func denseStreamEngine(t testing.TB, series, samples int) *store.Engine {
 		var ref storage.SeriesRef
 		for i := range samples {
 			if i%2 == 0 {
-				ref, err = app.Append(ref, lset, 0, int64(i), float64(i), nil, nil, storage.AppendV2Options{})
+				ref, err = app.Append(ref, lset, 0, int64(i)*interval, float64(i), nil, nil, storage.AppendV2Options{})
 			} else {
-				ref, err = app.Append(ref, lset, 0, int64(i), 0, h, nil, storage.AppendV2Options{})
+				ref, err = app.Append(ref, lset, 0, int64(i)*interval, 0, h, nil, storage.AppendV2Options{})
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -131,11 +136,48 @@ func denseStreamEngine(t testing.TB, series, samples int) *store.Engine {
 
 func BenchmarkMimirEngineDenseStream(b *testing.B) {
 	const series, samples = 128, 8192
-	e := denseStreamEngine(b, series, samples)
+	benchmarkDenseStream(b, denseStreamEngine(b, series, samples), series, samples, samples)
+}
+
+func BenchmarkMimirEngineDenseStreamOutOfOrder(b *testing.B) {
+	const series, samples, late = 128, 8192, 16
+	const end = 2 * samples
+	e := denseStreamEngineWithInterval(b, series, samples, 2, end)
+	addLate := func(first, count int) {
+		app := e.Appender(b.Context())
+		h := streamTestHistogram(1)
+		for n := range series {
+			lset := labels.FromStrings("__name__", "dense", "id", fmt.Sprint(n))
+			for i := range count {
+				ts := int64(first + i*256)
+				if i%2 == 0 {
+					_, err := app.Append(0, lset, 0, ts, 1, nil, nil, storage.AppendV2Options{})
+					require.NoError(b, err)
+				} else {
+					_, err := app.Append(0, lset, 0, ts, 0, h, nil, storage.AppendV2Options{})
+					require.NoError(b, err)
+				}
+			}
+		}
+		require.NoError(b, app.Commit())
+	}
+	// Odd timestamps fit between the original samples without overwriting them.
+	addLate(1, late)
+	require.NoError(b, e.CompactOOOHead(b.Context()))
+	b.Run("compacted", func(b *testing.B) {
+		benchmarkDenseStream(b, e, series, samples+late, end)
+	})
+	addLate(samples+1, 1)
+	b.Run("compacted_and_open", func(b *testing.B) {
+		benchmarkDenseStream(b, e, series, samples+late+1, end)
+	})
+}
+
+func benchmarkDenseStream(b *testing.B, e *store.Engine, series, samples int, end int64) {
 	matchers := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "__name__", "dense")}
 	batching := streamBatching{SeriesBatchSize: queryStreamBatchSize, ChunksBatchSize: 64, ChunksBatchMessageBytes: queryStreamBatchMessageSize}
 	run := func(send func(*client.QueryStreamResponse) error) {
-		q, err := e.ChunkQuerier(0, samples)
+		q, err := e.ChunkQuerier(0, end)
 		if err != nil {
 			b.Fatal(err)
 		}
