@@ -3635,19 +3635,23 @@ func cursorMetadataDistributor(names []string) (*ingesterMetadataDistributor, *m
 }
 
 func TestSearchMetadataHandler_CursorPagination(t *testing.T) {
-	for _, dir := range []string{"asc", "dsc"} {
-		t.Run(dir, func(t *testing.T) {
+	for _, tc := range []struct {
+		dir   string
+		order storage.Ordering
+	}{
+		{dir: "asc", order: storage.OrderByValueAsc},
+		{dir: "dsc", order: storage.OrderByValueDesc},
+	} {
+		t.Run(tc.dir, func(t *testing.T) {
 			want := []string{"a1", "a2", "a3", "a4", "a5"}
-			wantOrder := storage.OrderByValueAsc
-			if dir == "dsc" {
+			if tc.order == storage.OrderByValueDesc {
 				slices.Reverse(want)
-				wantOrder = storage.OrderByValueDesc
 			}
 			dist, rec := cursorMetadataDistributor([]string{"a1", "a2", "a3", "a4", "a5", "b1"})
 			h := SearchMetadataHandler(dist, enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger())
 
 			const path = "/api/v1/search/metadata"
-			records, pages := walkSearchPages(t, h, path, path+"?search=a&limit=2&sort_dir="+dir)
+			records, pages := walkSearchPages(t, h, path, path+"?search=a&limit=2&sort_dir="+tc.dir)
 
 			got := make([]string, 0, len(records))
 			for _, r := range records {
@@ -3661,7 +3665,7 @@ func TestSearchMetadataHandler_CursorPagination(t *testing.T) {
 			assert.Equal(t, "a", rec.lastParams.Expression())
 			assert.Empty(t, rec.lastHints.ResumeAfter, "the cursor travels in params only")
 			assert.Equal(t, 3, rec.lastHints.Limit)
-			assert.Equal(t, wantOrder, rec.lastHints.OrderBy)
+			assert.Equal(t, tc.order, rec.lastHints.OrderBy)
 		})
 	}
 }
