@@ -638,14 +638,14 @@ func decodeSearchCursor(form url.Values, endpoint string, known map[string]struc
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("invalid cursor: %w", err)
 	}
-	if endpoint != searchEndpointMetadata && (c.Start == nil || c.End == nil) {
-		return nil, errors.New("invalid cursor: start and end must be set")
-	}
 	if c.Version != searchCursorVersion {
 		return nil, fmt.Errorf("invalid cursor: unsupported version %d", c.Version)
 	}
 	if c.Endpoint != endpoint {
 		return nil, fmt.Errorf("invalid cursor: issued by %q, not %q", c.Endpoint, endpoint)
+	}
+	if endpoint != searchEndpointMetadata && (c.Start == nil || c.End == nil) {
+		return nil, errors.New("invalid cursor: start and end must be set")
 	}
 	if c.ResumeAfter == "" {
 		return nil, errors.New("invalid cursor: resume_after must not be empty")

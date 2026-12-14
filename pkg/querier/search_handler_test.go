@@ -2886,6 +2886,10 @@ func TestParseSearchRequest_CursorErrors(t *testing.T) {
 			query:   "cursor=" + valid(`,"end":1,"resume_after":"a1"`),
 			wantErr: "invalid cursor: start and end must be set",
 		},
+		"no end": {
+			query:   "cursor=" + valid(`,"start":0,"resume_after":"a1"`),
+			wantErr: "invalid cursor: start and end must be set",
+		},
 		"other version": {
 			query:   "cursor=" + enc(`{"v":2,"endpoint":"label_names","start":0,"end":1,"resume_after":"a1"}`),
 			wantErr: "invalid cursor: unsupported version 2",
@@ -3708,11 +3712,10 @@ func TestSearchMetadataHandler_CursorOfAnotherEndpoint(t *testing.T) {
 			target:  "/api/v1/search/metadata?cursor=" + metricNamesCursor,
 			wantErr: `invalid cursor: issued by "metric_names", not "metadata"`,
 		},
-		// A metadata cursor has no time range, so it fails the start and end check before the endpoint check.
 		"metadata cursor on metric_names": {
 			handler: SearchMetricNamesHandler(newSearchMockQueryable(&searchMockQuerier{}), enabledSearchConfig(), validation.MockDefaultOverrides(), log.NewNopLogger()),
 			target:  "/api/v1/search/metric_names?cursor=" + metadataCursor,
-			wantErr: "invalid cursor: start and end must be set",
+			wantErr: `invalid cursor: issued by "metadata", not "metric_names"`,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
