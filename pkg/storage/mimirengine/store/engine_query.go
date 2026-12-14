@@ -169,7 +169,7 @@ func (q *engineChunkQuerier) Select(_ context.Context, _ bool, hints *storage.Se
 	q.mu.Lock()
 	room := q.takeRoom()
 	q.mu.Unlock()
-	selected, buffers, slabs, pooled, err := q.e.selectRaw(start, end, compiled, room)
+	selected, buffers, slabs, pooled, err := q.e.selectRaw(start, end, compiled, room, false)
 	if err != nil {
 		return storage.ErrChunkSeriesSet(err)
 	}
@@ -186,8 +186,64 @@ func (q *engineChunkQuerier) Select(_ context.Context, _ bool, hints *storage.Se
 // StreamedSeries is a selected series as a query response sends it.
 type StreamedSeries struct {
 	stored labels.Labels
-	// The chunks, in the encoding the store keeps them in. Their data stays valid until the querier is closed.
-	Chunks []chunks.Chunk
+	// Open chunks and short or overlapping lists are already materialized.
+	chunks []chunks.Chunk
+	lazy   *streamChunkList
+}
+
+type streamChunkList struct {
+	files *chunks.FileReader
+	refs  chunkIter
+	count int
+}
+
+// ChunkCount is needed by the series message before any chunks can be sent.
+func (s *StreamedSeries) ChunkCount() int {
+	if s.lazy != nil {
+		return s.lazy.count + len(s.chunks)
+	}
+	return len(s.chunks)
+}
+
+// Chunks returns the series' chunks until the optional scratch is reused or the querier closes.
+func (s *StreamedSeries) Chunks(scratch *[]chunks.Chunk) []chunks.Chunk {
+	if s.lazy == nil {
+		return s.chunks
+	}
+	return s.materialize(scratch)
+}
+
+func (s *StreamedSeries) materialize(scratch *[]chunks.Chunk) []chunks.Chunk {
+	var out []chunks.Chunk
+	if scratch != nil {
+		out = (*scratch)[:0]
+	}
+	out = slices.Grow(out, s.ChunkCount())
+	it := s.lazy.refs
+	for meta, ok := it.next(); ok; meta, ok = it.next() {
+		out = append(out, chunks.Chunk{
+			MinTime: meta.MinTime, MaxTime: meta.MaxTime, Encoding: int32(meta.Encoding),
+			DiskBacked: true, Data: s.lazy.files.Read(meta.Ref, meta.Len),
+		})
+	}
+	out = append(out, s.chunks...)
+	if scratch != nil {
+		*scratch = out
+	}
+	return out
+}
+
+// Long runs of small chunks would otherwise keep a data slice per chunk alive
+// through every blocked send. Short lists already share the query's slabs.
+const lazyChunkThreshold = 512
+
+func orderedChunks(metas []ChunkMeta) bool {
+	for i := range metas {
+		if metas[i].OutOfOrder || (i > 0 && metas[i-1].MaxTime >= metas[i].MinTime) {
+			return false
+		}
+	}
+	return true
 }
 
 // AppendLabels borrows the stored labels so the ingester only needs adapters
@@ -215,7 +271,7 @@ func (q *engineChunkQuerier) SelectStreamed(hints *storage.SelectHints, matchers
 	q.mu.Lock()
 	room := q.takeRoom()
 	q.mu.Unlock()
-	selected, buffers, slabs, pooled, err := q.e.selectRaw(start, end, compiled, room)
+	selected, buffers, slabs, pooled, err := q.e.selectRaw(start, end, compiled, room, true)
 	if err != nil {
 		return nil, err
 	}
@@ -229,8 +285,7 @@ func (q *engineChunkQuerier) SelectStreamed(hints *storage.SelectHints, matchers
 	return selected, nil
 }
 
-// rawSeries is a selected series: its labels, and its chunks with their own copy of the data. It is the streamed
-// series, which a streamed response is then without a copy of them all.
+// Both paths share sorting and pooling. Only streamed responses defer reading chunk references.
 type rawSeries = StreamedSeries
 
 // perShard is the store's perShardIndexed for the engine's tenant, which it finds by what it remembers of where it is
@@ -253,7 +308,7 @@ func (e *Engine) perShard(query func(index int, t *tenant, disk *chunks.DiskMapp
 //
 // The series and their chunk lists go in room first, when there is one, then in what is taken from the pools: pooled
 // says the series are in a pooled slice, which the caller gives back.
-func (e *Engine) selectRaw(start, end int64, compiled []compiledMatcher, room *selectRoom) (selected []rawSeries, buffers [][]byte, slabs [][]chunks.Chunk, pooled bool, err error) {
+func (e *Engine) selectRaw(start, end int64, compiled []compiledMatcher, room *selectRoom, stream bool) (selected []rawSeries, buffers [][]byte, slabs [][]chunks.Chunk, pooled bool, err error) {
 	coldLabels := compiled
 	var coldShard []compiledMatcher
 	for at, matcher := range compiled {
@@ -296,47 +351,44 @@ func (e *Engine) selectRaw(start, end int64, compiled []compiledMatcher, room *s
 		}
 		selected = append(selected, series)
 	}
-	cut := func(raw []chunks.Chunk) []chunks.Chunk {
-		if cap(slab)-len(slab) < len(raw) {
-			slab, slabPooled = takeChunkSlab(len(raw)), true
+	// Reserve the prefix for ordered disk chunks, which can be read directly into the slab.
+	reserve := func(n int) []chunks.Chunk {
+		if cap(slab)-len(slab) < n {
+			slab, slabPooled = takeChunkSlab(n), true
 			slabs = append(slabs, slab)
 		}
-		out := append(slab[len(slab):len(slab):len(slab)+len(raw)], raw...)
-		slab = slab[:len(slab)+len(raw)]
+		end := len(slab) + n
+		out := slab[len(slab):end:end]
+		slab = slab[:end]
 		if slabPooled {
 			// What the slab holds is what is cleared when it is given back.
 			slabs[len(slabs)-1] = slab
 		}
 		return out
 	}
-	// The chunks' data in memory is copied out while the shard is locked, into one buffer per shard: the chunk files'
-	// stay mapped until the querier is closed, so only the open chunks, which appends change, and the out-of-order
-	// ones merged for the query are.
-	copyOut := func(raw []chunks.Chunk) []chunks.Chunk {
-		size := 0
-		for index := range raw {
-			if !raw[index].DiskBacked {
-				size += len(raw[index].Data)
-			}
-		}
-		if size == 0 {
-			return cut(raw)
-		}
-		if cap(data)-len(data) < size {
+	// Mutable chunks must be copied under the lock. Chunk files stay mapped until the querier closes.
+	copyData := func(src []byte) []byte {
+		if cap(data)-len(data) < len(src) {
 			// Doubling from small, so a query of a few series doesn't pay for a large buffer.
-			data = takeQueryBuffer(max(size, min(2*cap(data), 1<<20), 4<<10))
+			data = takeQueryBuffer(max(len(src), min(2*cap(data), 1<<20), 4<<10))
 			buffers = append(buffers, data)
 		}
-		out := cut(raw)
-		for index := range raw {
-			if raw[index].DiskBacked {
-				continue
+		offset := len(data)
+		data = append(data, src...)
+		return data[offset:len(data):len(data)]
+	}
+	copyOut := func(raw []chunks.Chunk, prefix int) []chunks.Chunk {
+		out := reserve(prefix + len(raw))
+		copy(out[prefix:], raw)
+		for i := range raw {
+			if !raw[i].DiskBacked {
+				out[prefix+i].Data = copyData(raw[i].Data)
 			}
-			offset := len(data)
-			data = append(data, raw[index].Data...)
-			out[index].Data = data[offset:len(data):len(data)]
 		}
 		return out
+	}
+	copyFloat := func(fh *floatHead) chunks.Chunk {
+		return chunks.Chunk{MinTime: fh.minTime, MaxTime: fh.lastTimestamp(), Encoding: int32(xorEncoding), Data: copyData(fh.appender.Bytes())}
 	}
 	var headMetas, compacted, blockMetas []ChunkMeta
 	// In-order chunks ending before the head's min time are a block's in Prometheus, which doesn't merge them with the
@@ -411,6 +463,72 @@ func (e *Engine) selectRaw(start, end int64, compiled []compiledMatcher, room *s
 			}
 			return scratch
 		}
+		var files *chunks.FileReader
+		addOrdered := func(stored labels.Labels, series *Series, cold, head []ChunkMeta, refs chunkIter) bool {
+			// Overlaps and late samples require merging before the chunk count is known.
+			if (series != nil && len(series.ooo()) != 0) || !orderedChunks(cold) || !orderedChunks(head) {
+				return false
+			}
+			if len(cold) > 0 && len(head) > 0 && cold[len(cold)-1].MaxTime >= head[0].MinTime {
+				return false
+			}
+			count := len(cold) + len(head)
+			lazy := stream && count >= lazyChunkThreshold
+			prefix := count
+			if lazy {
+				prefix = 0
+			}
+			var out []chunks.Chunk
+			if series != nil && series.headOverlaps(start, end) {
+				last := head
+				if len(last) == 0 {
+					last = cold
+				}
+				lastTime := last[len(last)-1].MaxTime
+				if fh := series.floatHead; fh != nil && series.histogram() == nil {
+					if fh.minTime <= lastTime {
+						return false
+					}
+					out = reserve(prefix + 1)
+					out[prefix] = copyFloat(fh)
+				} else {
+					tail := seriesChunks(series, nil, nil)
+					if len(tail) > 0 && tail[0].MinTime <= lastTime {
+						return false
+					}
+					out = copyOut(tail, prefix)
+				}
+			} else if !lazy {
+				out = reserve(prefix)
+			}
+			if !lazy {
+				// These chunks are already in response order. Skip the merge and its scratch lists.
+				i := 0
+				for _, list := range [2][]ChunkMeta{cold, head} {
+					for _, meta := range list {
+						out[i] = chunks.Chunk{MinTime: meta.MinTime, MaxTime: meta.MaxTime, Encoding: int32(meta.Encoding), DiskBacked: true, Data: disk.Read(meta.Ref, meta.Len)}
+						i++
+					}
+				}
+				add(rawSeries{stored: stored, chunks: out})
+				return true
+			}
+			if files == nil {
+				files = disk.Reader()
+			}
+			if len(cold) != 0 || refs.rest == nil {
+				// Cold candidates and noncontiguous ranges use scratch shared
+				// with the next series, so the stream needs its own encoded list.
+				metas := head
+				if len(cold) != 0 {
+					metas = append(cold, head...)
+				}
+				refs = chunkListFromMetas(metas).iter()
+			}
+			list := &streamChunkList{files: files, refs: refs, count: count}
+			add(rawSeries{stored: stored, chunks: out, lazy: list})
+			return true
+		}
 		matchHead := func(visit func(entry *seriesEntry) bool) {
 			if cached != nil {
 				t.series.matchingCached(cached, shard, cachedName, coldShard, coldLabels, cachedRest, visit)
@@ -426,15 +544,23 @@ func (e *Engine) selectRaw(start, end int64, compiled []compiledMatcher, room *s
 			series := &entry.series
 			// Only the chunks in the range: the others would only be counted, and the positions they took among a
 			// series' chunks only order those of the range the same way.
-			metas = series.appendChunksOverlapping(metas[:0], start, end)
+			var refs chunkIter
+			metas = metas[:0]
+			// Recent queries often need only the open chunk. Check the newest end
+			// time before constructing a range cursor for the completed chunks.
+			if len(series.chunks) != 0 && (series.chunksUnordered || int(series.chunksTailEnd) != len(series.chunks) ||
+				series.chunksTailMinTime >= start || series.chunksTailMinTime+series.chunks.lastDuration() >= start) {
+				metas, refs = series.appendChunksOverlapping(metas, start, end)
+			}
 			coldChunks, hasCold := coldSelected.take(entry.labels)
 			if len(metas) == 0 && !hasCold {
 				if fh := series.floatHead; fh != nil && series.extra == nil {
 					// Most series of a query of the last minutes: their open float chunk is all they have in the range,
 					// which is what merging it with nothing gives.
 					if fh.minTime <= end && fh.lastTimestamp() >= start {
-						scratch = append(scratch[:0], chunks.Chunk{MinTime: fh.minTime, MaxTime: fh.lastTimestamp(), Encoding: int32(xorEncoding), Data: fh.appender.Bytes()})
-						add(rawSeries{entry.labels, copyOut(scratch)})
+						open := reserve(1)
+						open[0] = copyFloat(fh)
+						add(rawSeries{stored: entry.labels, chunks: open})
 					}
 					return true
 				}
@@ -442,9 +568,12 @@ func (e *Engine) selectRaw(start, end int64, compiled []compiledMatcher, room *s
 					return true
 				}
 			}
+			if len(coldChunks)+len(metas) > 0 && addOrdered(entry.labels, series, coldChunks, metas, refs) {
+				return true
+			}
 			scratch = seriesChunks(series, coldChunks, metas)
 			if len(scratch) > 0 {
-				add(rawSeries{entry.labels, copyOut(scratch)})
+				add(rawSeries{stored: entry.labels, chunks: copyOut(scratch, 0)})
 			}
 			return true
 		})
@@ -453,9 +582,12 @@ func (e *Engine) selectRaw(start, end int64, compiled []compiledMatcher, room *s
 			if candidate.taken {
 				continue
 			}
+			if len(candidate.chunks) > 0 && addOrdered(candidate.labels, nil, candidate.chunks, nil, chunkIter{}) {
+				continue
+			}
 			scratch = seriesChunks(nil, candidate.chunks, nil)
 			if len(scratch) > 0 {
-				add(rawSeries{candidate.labels, copyOut(scratch)})
+				add(rawSeries{stored: candidate.labels, chunks: copyOut(scratch, 0)})
 			}
 		}
 	})
@@ -689,7 +821,7 @@ func (s *engineChunkSeriesSet) Next() bool {
 	}
 	raw := &s.series[s.index]
 	s.slab.remaining = len(s.series) - s.index
-	s.current = engineChunkSeries{stored: raw.stored, chunks: raw.Chunks, builder: &s.builder, slab: &s.slab}
+	s.current = engineChunkSeries{stored: raw.stored, chunks: raw.chunks, builder: &s.builder, slab: &s.slab}
 	return true
 }
 

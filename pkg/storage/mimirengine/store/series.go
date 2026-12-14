@@ -427,13 +427,14 @@ func (s *Series) completedChunkIn(start, end int64) bool {
 // reads split its out-of-order head chunk: a query only sees a series through chunks overlapping
 // its range, and a mixed chunk's first and last samples can straddle a range none of its parts do.
 func (s *Series) hasChunkIn(start, end int64) bool {
-	if s.completedChunkIn(start, end) {
-		return true
-	}
+	// A recent labels-only query can often skip decoding the completed chunk list entirely.
 	if s.floatHead != nil && s.floatHead.minTime <= end && s.floatHead.lastTimestamp() >= start {
 		return true
 	}
 	if s.histogram() != nil && s.histogram().FirstTimestamp() <= end && s.histogram().Last().Timestamp >= start {
+		return true
+	}
+	if s.completedChunkIn(start, end) {
 		return true
 	}
 	if n := len(s.ooo()); n > 0 && s.ooo()[0].T <= end && s.ooo()[n-1].T >= start {
@@ -532,9 +533,10 @@ func (s *Series) retainChunks(keep func(*ChunkMeta) bool) {
 }
 
 // appendChunksOverlapping appends the series' completed chunks overlapping [start, end] to metas, in the list's order.
-func (s *Series) appendChunksOverlapping(metas []ChunkMeta, start, end int64) []ChunkMeta {
+// A contiguous range in an ordered list can also be decoded later, without a copy.
+func (s *Series) appendChunksOverlapping(metas []ChunkMeta, start, end int64) ([]ChunkMeta, chunkIter) {
 	if s.chunksUnordered || int(s.chunksTailEnd) != len(s.chunks) {
-		return s.chunks.appendOverlappingFrom(metas, s.chunkSkips().from(start), start, end)
+		return s.chunks.appendOverlappingFrom(metas, s.chunkSkips().from(start), start, end), chunkIter{}
 	}
 	return s.chunks.appendOverlappingFromEnd(metas, s.chunksTailRef, s.chunksTailMinTime, start, end)
 }

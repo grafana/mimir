@@ -1353,6 +1353,110 @@ func TestEngineHeadGCLocksShardsAgainstTheQueryOrder(t *testing.T) {
 	require.Equal(t, []int{3, 2, 1, 0}, order)
 }
 
+func TestStreamedChunksSnapshotBeforeAppend(t *testing.T) {
+	e, err := OpenEngine("", "synthetic", EngineOptions{Shards: 1, OutOfOrderTimeWindowMs: 60_000})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, e.Close()) })
+
+	lset := promlabels.FromStrings("__name__", "dense")
+	app := e.Appender(t.Context())
+	appendSample := func(ts int64, h *histogram.Histogram) {
+		_, err := app.Append(0, lset, 0, ts, float64(ts), h, nil, storage.AppendV2Options{})
+		require.NoError(t, err)
+	}
+	h := testHistogram(rand.New(rand.NewPCG(1, 2)), 1)
+	for i := range lazyChunkThreshold / 2 {
+		appendSample(int64(4*i), nil)
+		appendSample(int64(4*i+2), h)
+	}
+	const last = 2 * lazyChunkThreshold
+	appendSample(last, nil)
+	require.NoError(t, app.Commit())
+
+	q, err := e.ChunkQuerier(0, last+10)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, q.Close()) })
+	selectSeries := func() StreamedSeries {
+		got, err := q.(*engineChunkQuerier).SelectStreamed(nil, eq("__name__", "dense"))
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		return got[0]
+	}
+	before := selectSeries()
+	require.NotNil(t, before.lazy)
+	require.Equal(t, lazyChunkThreshold+1, before.ChunkCount())
+
+	// Between the labels and the chunks, extend the open float chunk, seal it and add a late sample.
+	app = e.Appender(t.Context())
+	appendSample(last+2, nil)
+	appendSample(last+4, h)
+	appendSample(last+1, nil)
+	require.NoError(t, app.Commit())
+
+	got := before.Chunks(nil)
+	require.Len(t, got, before.ChunkCount())
+	for i, chunk := range got {
+		samples, err := chunks.Decode(chunk.Encoding, chunk.Data)
+		require.NoError(t, err)
+		require.Len(t, samples, 1)
+		require.Equal(t, int64(2*i), samples[0].T)
+	}
+	after := selectSeries()
+	require.Nil(t, after.lazy)
+	require.Equal(t, after.ChunkCount(), len(after.Chunks(nil)))
+}
+
+func TestStreamedChunksSurviveTruncation(t *testing.T) {
+	defer func(size int) { chunks.FileSize = size }(chunks.FileSize)
+	chunks.FileSize = 1024
+	e, err := OpenEngine("", "synthetic", EngineOptions{Shards: 1})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, e.Close()) })
+
+	// The query holds a read guard, but retention can remove files from the live index.
+	shard := e.store.shards[0]
+	metas := make([]ChunkMeta, lazyChunkThreshold+10)
+	for i := range metas {
+		c := chunkenc.NewXORChunk()
+		a, err := c.Appender()
+		require.NoError(t, err)
+		a.Append(0, int64(i), float64(i))
+		ref, err := shard.disk.Write(c.Bytes(), int64(i))
+		require.NoError(t, err)
+		metas[i] = ChunkMeta{MinTime: int64(i), MaxTime: int64(i), Ref: ref, Len: uint32(len(c.Bytes())), Encoding: xorEncoding}
+	}
+	rows := benchFrozen(1, 0)
+	rows[0].chunks = chunkListFromMetas(metas)
+	block, err := buildColdBlock("", 1, rows)
+	require.NoError(t, err)
+	shard.cold.blocks = []*coldBlock{block}
+
+	q, err := e.ChunkQuerier(3, int64(len(metas)-4))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, q.Close()) })
+	series, err := q.(*engineChunkQuerier).SelectStreamed(nil, eq("__name__", "metric_00"))
+	require.NoError(t, err)
+	require.Len(t, series, 1)
+	require.NotNil(t, series[0].lazy)
+	require.Equal(t, len(metas)-6, series[0].ChunkCount())
+
+	require.NoError(t, shard.disk.TruncateBefore(math.MaxInt64))
+	files, _ := shard.disk.State()
+	require.Positive(t, files[0].Sequence)
+	var scratch []chunks.Chunk
+	for range 2 {
+		got := series[0].Chunks(&scratch)
+		require.Len(t, got, series[0].ChunkCount())
+		for i, chunk := range got {
+			require.True(t, chunk.DiskBacked)
+			samples, err := chunks.Decode(chunk.Encoding, chunk.Data)
+			require.NoError(t, err)
+			require.Len(t, samples, 1)
+			require.Equal(t, int64(i+3), samples[0].T)
+		}
+	}
+}
+
 // A query's chunks point into the chunk files, without copies: the files a compaction removes while a querier still
 // has their chunks stay mapped until it is closed.
 func TestEngineQuerierKeepsTheChunkFilesItReadMapped(t *testing.T) {
@@ -1378,7 +1482,7 @@ func TestEngineQuerierKeepsTheChunkFilesItReadMapped(t *testing.T) {
 	require.Len(t, selected, 1)
 	decode := func() []int64 {
 		var times []int64
-		for _, c := range selected[0].Chunks {
+		for _, c := range selected[0].Chunks(nil) {
 			samples, err := chunks.Decode(c.Encoding, c.Data)
 			require.NoError(t, err)
 			for _, s := range samples {
@@ -1398,7 +1502,7 @@ func TestEngineQuerierKeepsTheChunkFilesItReadMapped(t *testing.T) {
 		}
 	})
 	inFiles := 0
-	for _, c := range selected[0].Chunks {
+	for _, c := range selected[0].Chunks(nil) {
 		_, stored := storedChunks[&c.Data[0]]
 		require.Equal(t, stored, c.DiskBacked)
 		if stored {
@@ -1949,7 +2053,7 @@ func TestStreamedQueryScratchLifetime(t *testing.T) {
 	before := got[0].AppendLabels(nil)
 	require.NoError(t, first.Close())
 	require.Equal(t, before, got[0].AppendLabels(nil))
-	require.NotEmpty(t, got[0].Chunks)
+	require.Positive(t, got[0].ChunkCount())
 }
 
 // roundWindowLabels is what the engine's label lookups over [start, end] answer, from the TSDB's data: the series of

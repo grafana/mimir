@@ -36,7 +36,7 @@ func TestEngineCloseKeepsTheChunkFilesOfOpenQueriersMapped(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, selected, 1)
 	diskBacked := 0
-	for _, c := range selected[0].Chunks {
+	for _, c := range selected[0].Chunks(nil) {
 		if c.DiskBacked {
 			diskBacked++
 		}
@@ -50,7 +50,7 @@ func TestEngineCloseKeepsTheChunkFilesOfOpenQueriersMapped(t *testing.T) {
 				err = fmt.Errorf("reading the querier's chunks: %v", r)
 			}
 		}()
-		for _, c := range selected[0].Chunks {
+		for _, c := range selected[0].Chunks(nil) {
 			samples, err := chunks.Decode(c.Encoding, c.Data)
 			if err != nil {
 				return nil, err

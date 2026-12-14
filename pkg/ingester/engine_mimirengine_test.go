@@ -436,6 +436,54 @@ func TestIngester_MimirEngineStreamsTheSameResponseAsTheGenericPath(t *testing.T
 	require.Equal(t, generic.messages, again.messages)
 }
 
+func TestMimirEngineDenseStream(t *testing.T) {
+	const samples = 2048
+	e := denseStreamEngine(t, 9, samples)
+	matchers := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "__name__", "dense")}
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name       string
+		start, end int64
+	}{
+		{"open histogram", 0, samples - 1},
+		{"completed chunks only", 93, samples - 48},
+		{"short range", samples - 8, samples - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, err := e.ChunkQuerier(tc.start, tc.end)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, q.Close()) })
+			hints := initSelectHints(tc.start, tc.end)
+			const batchSize = 3
+			i := &Ingester{}
+			want := &recordingStream{ctx: ctx}
+			all, count, err := i.sendStreamingQuerySeries(ctx, q, hints, matchers, want)
+			require.NoError(t, err)
+			n, chunks, batches, err := i.sendStreamingQueryChunks(all, want, batchSize)
+			require.NoError(t, err)
+			require.Equal(t, 9, count)
+			require.Equal(t, int(tc.end-tc.start+1)*count, chunks)
+
+			stream := wrapStreaming(q).(streamingQuerier)
+			batching := streamBatching{SeriesBatchSize: queryStreamBatchSize, ChunksBatchSize: batchSize, ChunksBatchMessageBytes: queryStreamBatchMessageSize}
+			// A failed send must leave the next request's scratch clean.
+			_, err = stream.QueryStream(ctx, hints, matchers, batching, func(r *client.QueryStreamResponse) error {
+				if len(r.StreamingSeriesChunks) > 0 {
+					return context.Canceled
+				}
+				return nil
+			})
+			require.ErrorIs(t, err, context.Canceled)
+
+			got := &recordingStream{ctx: ctx}
+			stats, err := stream.QueryStream(ctx, hints, matchers, batching, got.Send)
+			require.NoError(t, err)
+			require.Equal(t, streamStats{Series: count, Chunks: chunks, Samples: n, Batches: batches}, stats)
+			require.Equal(t, want.messages, got.messages)
+		})
+	}
+}
+
 func streamTestHistogram(base int) *histogram.Histogram {
 	return &histogram.Histogram{
 		Count:           uint64(2*base + 3),

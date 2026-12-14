@@ -164,31 +164,41 @@ func (l chunkList) appendOverlappingFrom(metas []ChunkMeta, skip chunkSkip, star
 // than the ones before them, and whose last chunk has reference lastReference and min time lastMinTime. It reads the
 // list back from its end, and stops at the first chunk that ends before start, as all those before it do: a query of
 // the last minutes reads the newest chunk or two of hours of them.
-func (l chunkList) appendOverlappingFromEnd(metas []ChunkMeta, lastReference, lastMinTime, start, end int64) []ChunkMeta {
+func (l chunkList) appendOverlappingFromEnd(metas []ChunkMeta, lastReference, lastMinTime, start, end int64) ([]ChunkMeta, chunkIter) {
 	if countersEnabled {
 		chunkListDecodes.Add(1)
 	}
 	from := len(metas)
 	reference, minTime := lastReference, lastMinTime
-	for at := len(l); at > 0; {
+	at, to := len(l), len(l)
+	for at > 0 {
 		flags := l[at-1]
 		length, lengthAt := uvarintBefore(l, at-1)
 		duration, durationAt := uvarintBefore(l, lengthAt)
 		if minTime+int64(duration) < start {
 			break
 		}
+		minTimeDelta, minTimeAt := uvarintBefore(l, durationAt)
+		referenceDelta, referenceAt := uvarintBefore(l, minTimeAt)
 		if minTime <= end {
 			metas = append(metas, ChunkMeta{Ref: chunks.Ref(reference), MinTime: minTime, MaxTime: minTime + int64(duration), Len: uint32(length), Encoding: flags & 0x7f})
+		} else if len(metas) == from {
+			to = referenceAt
+		} else {
+			// Max times are ordered, but min times can leave gaps in the selection.
+			to = -1
 		}
-		minTimeDelta, minTimeAt := uvarintBefore(l, durationAt)
-		// The flags before it are an in-order chunk's, below 0x80.
-		referenceDelta, referenceAt := uvarintBefore(l, minTimeAt)
 		reference -= unzigzag(referenceDelta)
 		minTime -= unzigzag(minTimeDelta)
 		at = referenceAt
 	}
 	slices.Reverse(metas[from:])
-	return metas
+	if at >= to {
+		return metas, chunkIter{}
+	}
+	// Appends only extend the encoded list, and retention replaces it. A stream
+	// can keep this range after dropping the shard lock.
+	return metas, chunkIter{rest: l[at:to:to], reference: reference, minTime: minTime}
 }
 
 // overlapsFromEnd reports whether a chunk overlaps [start, end], of a list appendOverlappingFromEnd reads, whose last

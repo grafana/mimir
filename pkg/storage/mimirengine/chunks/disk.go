@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync/atomic"
 
@@ -191,8 +192,28 @@ func (m *DiskMapper) Write(data []byte, maxTime int64) (Ref, error) {
 
 // Read returns a chunk's bytes, which stay valid until TruncateBefore removes its file.
 func (m *DiskMapper) Read(ref Ref, length uint32) []byte {
-	file := m.files[uint32(ref>>32)-m.first]
-	offset := int(ref & math.MaxUint32)
+	return m.files[uint32(ref>>32)-m.first].read(ref, length)
+}
+
+// FileReader resolves references selected before a truncation. The caller must hold
+// the store's read guard until it is done with the returned bytes.
+type FileReader struct {
+	files []*chunkFile
+	first uint32
+}
+
+// Reader snapshots the file index under the shard lock. Truncation can clear
+// entries in the live index even while the read guard keeps their mappings valid.
+func (m *DiskMapper) Reader() *FileReader {
+	return &FileReader{files: slices.Clone(m.files), first: m.first}
+}
+
+func (r *FileReader) Read(ref Ref, length uint32) []byte {
+	return r.files[uint32(ref>>32)-r.first].read(ref, length)
+}
+
+func (file *chunkFile) read(ref Ref, length uint32) []byte {
+	offset := int(uint32(ref))
 	return file.data[offset : offset+int(length) : offset+int(length)]
 }
 

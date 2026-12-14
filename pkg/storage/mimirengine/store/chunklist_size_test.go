@@ -204,7 +204,17 @@ func TestSeriesChunksOverlappingAreTheDecodedChunksInTheRange(t *testing.T) {
 						expected = append(expected, meta)
 					}
 				}
-				require.Equal(t, expected, series.appendChunksOverlapping(nil, window[0], window[1]), "run %d step %d window %v", run, step, window)
+				got, it := series.appendChunksOverlapping(nil, window[0], window[1])
+				if it.rest != nil {
+					for _, want := range expected {
+						meta, ok := it.next()
+						if !ok || want != meta {
+							t.Fatalf("streamed chunk %v, ok=%v, want %v", meta, ok, want)
+						}
+					}
+					require.Empty(t, it.rest)
+				}
+				require.Equal(t, expected, got, "run %d step %d window %v", run, step, window)
 				require.Equal(t, len(expected) > 0, series.completedChunkIn(window[0], window[1]), "run %d step %d window %v", run, step, window)
 			}
 		}

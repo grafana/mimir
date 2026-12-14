@@ -57,10 +57,13 @@ func (q streamingChunkQuerier) QueryStream(_ context.Context, hints *storage.Sel
 	defer func() {
 		scratch.series, scratch.adapters = held(scratch.series, seriesInBatch), held(scratch.adapters, adapters)
 	}()
+	remaining := 0
 	for index := range selected {
 		start := len(adapters)
 		adapters = selected[index].AppendLabels(adapters)
-		seriesInBatch = append(seriesInBatch, client.QueryStreamSeries{Labels: adapters[start:len(adapters):len(adapters)], ChunkCount: int64(len(selected[index].Chunks))})
+		count := selected[index].ChunkCount()
+		remaining += count
+		seriesInBatch = append(seriesInBatch, client.QueryStreamSeries{Labels: adapters[start:len(adapters):len(adapters)], ChunkCount: int64(count)})
 		if len(seriesInBatch) >= batching.SeriesBatchSize {
 			if err := send(&client.QueryStreamResponse{StreamingSeries: seriesInBatch}); err != nil {
 				return stats, err
@@ -78,18 +81,14 @@ func (q streamingChunkQuerier) QueryStream(_ context.Context, hints *storage.Sel
 		chunksInBatch  = scratch.chunks[:0]
 		batchSizeBytes = 0
 		// The chunks of a batch share an array, which the next batch takes from the start once the batch is sent.
-		arena = scratch.arena[:0]
-		// The chunks not yet in an arena: a request for a few series doesn't allocate room for 256.
-		remaining = 0
+		arena        = scratch.arena[:0]
+		materialized []schunks.Chunk
 	)
 	defer func() {
 		scratch.chunks, scratch.arena = held(scratch.chunks, chunksInBatch), held(scratch.arena, arena)
 	}()
 	for index := range selected {
-		remaining += len(selected[index].Chunks)
-	}
-	for index := range selected {
-		list := selected[index].Chunks
+		list := selected[index].Chunks(&materialized)
 		if cap(arena)-len(arena) < len(list) {
 			// The chunks of the batch not sent yet are in the array they were put in.
 			arena = make([]client.Chunk, 0, min(max(len(list), 256, 2*cap(arena)), remaining))

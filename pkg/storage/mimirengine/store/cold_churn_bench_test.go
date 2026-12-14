@@ -319,8 +319,8 @@ func TestColdSelectAfterChurn(t *testing.T) {
 			for range 2 {
 				var got []string
 				for _, series := range selectChurned(t, e, q) {
-					require.NotEmpty(t, series.Chunks)
-					for _, chunk := range series.Chunks {
+					require.Positive(t, series.ChunkCount())
+					for _, chunk := range series.Chunks(nil) {
 						require.True(t, chunk.MinTime <= q.end && chunk.MaxTime >= q.start)
 					}
 					got = append(got, mimirpb.FromLabelAdaptersToLabels(series.AppendLabels(nil)).String())

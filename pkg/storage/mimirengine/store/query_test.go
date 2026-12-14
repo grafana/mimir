@@ -313,7 +313,7 @@ func TestRawChunksOfTheChunksInTheRangeAreThoseOfEveryChunk(t *testing.T) {
 				}
 				for _, window := range windows {
 					expected := queryRawChunks(&entry.series, all, nil, shard.disk, window[0], window[1], nil, &buffer)
-					inRange := entry.series.appendChunksOverlapping(nil, window[0], window[1])
+					inRange, _ := entry.series.appendChunksOverlapping(nil, window[0], window[1])
 					require.Equal(t, expected, queryRawChunks(&entry.series, inRange, nil, shard.disk, window[0], window[1], nil, &buffer), "%s in %v", entry.labels, window)
 					checked++
 					// What a select takes for a series with only its open float chunk in the range, without merging.

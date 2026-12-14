@@ -54,7 +54,8 @@ func TestChunkSkipsFindTheChunksOfARange(t *testing.T) {
 						want = append(want, meta)
 					}
 				}
-				require.Equal(t, want, series.appendChunksOverlapping(nil, start, end), "round %d [%d, %d]", round, start, end)
+				got, _ := series.appendChunksOverlapping(nil, start, end)
+				require.Equal(t, want, got, "round %d [%d, %d]", round, start, end)
 				require.Equal(t, len(want) > 0, series.completedChunkIn(start, end), "round %d [%d, %d]", round, start, end)
 			}
 		}
