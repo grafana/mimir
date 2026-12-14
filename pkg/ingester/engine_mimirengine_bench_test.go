@@ -5,16 +5,20 @@ package ingester
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/grafana/dskit/services"
 	"github.com/grafana/dskit/user"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
+	"github.com/grafana/mimir/pkg/storage/mimirengine/store"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 )
 
@@ -97,4 +101,72 @@ func BenchmarkIngester_QueryStreamSmallSelects(b *testing.B) {
 			}
 		})
 	}
+}
+
+// Alternating sample types force a chunk boundary at every sample without a long time range.
+func denseStreamEngine(t testing.TB, series, samples int) *store.Engine {
+	t.Helper()
+	e, err := store.OpenEngine("", "synthetic", store.EngineOptions{Shards: 4})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, e.Close()) })
+	h := streamTestHistogram(1)
+	for n := range series {
+		lset := labels.FromStrings("__name__", "dense", "id", fmt.Sprint(n))
+		app := e.Appender(t.Context())
+		var ref storage.SeriesRef
+		for i := range samples {
+			if i%2 == 0 {
+				ref, err = app.Append(ref, lset, 0, int64(i), float64(i), nil, nil, storage.AppendV2Options{})
+			} else {
+				ref, err = app.Append(ref, lset, 0, int64(i), 0, h, nil, storage.AppendV2Options{})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		require.NoError(t, app.Commit())
+	}
+	return e
+}
+
+func BenchmarkMimirEngineDenseStream(b *testing.B) {
+	const series, samples = 128, 8192
+	e := denseStreamEngine(b, series, samples)
+	matchers := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "__name__", "dense")}
+	batching := streamBatching{SeriesBatchSize: queryStreamBatchSize, ChunksBatchSize: 64, ChunksBatchMessageBytes: queryStreamBatchMessageSize}
+	run := func(send func(*client.QueryStreamResponse) error) {
+		q, err := e.ChunkQuerier(0, samples)
+		if err != nil {
+			b.Fatal(err)
+		}
+		stats, err := wrapStreaming(q).(streamingQuerier).QueryStream(b.Context(), nil, matchers, batching, send)
+		if closeErr := q.Close(); closeErr != nil {
+			b.Fatal(closeErr)
+		}
+		if err != nil || stats.Series != series || stats.Chunks != series*samples || stats.Samples != stats.Chunks {
+			b.Fatalf("unexpected stream stats %+v, err %v", stats, err)
+		}
+	}
+
+	// Sample a stalled first chunk send outside the timed loop. Allocation totals alone miss pooled slabs.
+	live := func() int64 {
+		runtime.GC()
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return int64(m.HeapAlloc)
+	}
+	before := live()
+	var retained int64
+	run(func(r *client.QueryStreamResponse) error {
+		if retained == 0 && len(r.StreamingSeriesChunks) > 0 {
+			retained = live() - before
+		}
+		return nil
+	})
+	b.ReportAllocs()
+	for b.Loop() {
+		run(func(*client.QueryStreamResponse) error { return nil })
+	}
+	b.ReportMetric(float64(retained), "retained-B/stream")
 }
