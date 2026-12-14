@@ -525,3 +525,31 @@ func TestLabelNamesWideAcrossRanges(t *testing.T) {
 		require.NoError(t, q.Close())
 	}
 }
+
+func TestMergeSortedScratch(t *testing.T) {
+	var lists [][]string
+	set := map[string]struct{}{}
+	for i := range 17 {
+		var list []string
+		for j := range 800 {
+			if (i+j)%4 == 0 {
+				continue
+			}
+			v := fmt.Sprintf("%05d", j+i)
+			list = append(list, v)
+			set[v] = struct{}{}
+		}
+		lists = append(lists, list)
+	}
+	want := slices.Sorted(maps.Keys(set))
+	for _, limit := range []int{0, 1, 129, 256, 511, 800, 900} {
+		got := mergeSorted(lists, limit)
+		// Further queries reuse the intermediate buffers, never the result.
+		mergeSorted(lists[1:], limit)
+		require.Equal(t, limited(want, limit), got)
+	}
+	repeated := [][]string{want, want, want, want}
+	got := mergeSorted(repeated, 0)
+	got[0] = "modified"
+	require.NotEqual(t, got[0], want[0])
+}

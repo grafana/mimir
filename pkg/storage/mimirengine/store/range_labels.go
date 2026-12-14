@@ -5,6 +5,7 @@ package store
 import (
 	"maps"
 	"math"
+	"math/bits"
 	"slices"
 	"strings"
 	"sync"
@@ -294,24 +295,68 @@ func mergeSorted(lists [][]string, limit int) []string {
 			kept = append(kept, list)
 		}
 	}
-	switch len(kept) {
-	case 0:
+	if len(kept) == 0 {
 		return nil
-	case 1:
-		return slices.Clone(kept[0])
 	}
-	for len(kept) > 1 {
-		next := kept[:0]
-		for i := 0; i < len(kept); i += 2 {
-			if i+1 == len(kept) {
-				next = append(next, kept[i])
-				continue
-			}
-			next = append(next, mergeTwo(kept[i], kept[i+1], limit))
+	result := mergeLists(kept, limit, true)
+	if result.borrowed || result.scratch != nil {
+		defer result.release()
+		return slices.Clone(result.values)
+	}
+	return result.values
+}
+
+// Intermediate unions live only until their parent is merged. Size classes keep
+// small queries from retaining a large query's scratch space.
+var mergeBuffers [10]sync.Pool
+
+type mergedValues struct {
+	values   []string
+	scratch  *[]string
+	borrowed bool
+}
+
+func (m mergedValues) release() {
+	if m.scratch != nil {
+		clear(m.values)
+		mergeBuffers[bits.Len(uint(cap(m.values)-1))-8].Put(m.scratch)
+	}
+}
+
+// Equal subtrees can share a cached input. Only the final result must be
+// owned by the caller, who may overwrite its elements.
+func mergeLists(lists [][]string, limit int, root bool) mergedValues {
+	if len(lists) == 1 {
+		return mergedValues{values: lists[0], borrowed: true}
+	}
+	mid := len(lists) / 2
+	left := mergeLists(lists[:mid], limit, false)
+	right := mergeLists(lists[mid:], limit, false)
+	a, b := left.values, right.values
+	if slices.Equal(a, b) {
+		right.release()
+		return left
+	}
+	size := len(a) + len(b)
+	if limit > 0 {
+		size = min(limit, size)
+	}
+	var result mergedValues
+	if !root && size >= 256 && size <= 1<<17 {
+		class := bits.Len(uint(size-1)) - 8
+		buf, _ := mergeBuffers[class].Get().(*[]string)
+		if buf == nil {
+			v := make([]string, 0, 256<<class)
+			buf = &v
 		}
-		kept = next
+		result.scratch = buf
+		result.values = mergeInto(*buf, a, b, size)
+	} else {
+		result.values = mergeInto(make([]string, 0, size), a, b, size)
 	}
-	return kept[0]
+	left.release()
+	right.release()
+	return result
 }
 
 // mergeTwo is the union of the sorted a and b, the first limit when limit is positive.
@@ -320,14 +365,17 @@ func mergeTwo(a, b []string, limit int) []string {
 	if limit > 0 {
 		size = min(size, limit)
 	}
-	merged := make([]string, 0, size)
+	return mergeInto(make([]string, 0, size), a, b, size)
+}
+
+func mergeInto(merged, a, b []string, size int) []string {
 	i, j := 0, 0
 	for i < len(a) && j < len(b) && len(merged) < size {
-		switch {
-		case a[i] < b[j]:
+		switch strings.Compare(a[i], b[j]) {
+		case -1:
 			merged = append(merged, a[i])
 			i++
-		case a[i] > b[j]:
+		case 1:
 			merged = append(merged, b[j])
 			j++
 		default:
