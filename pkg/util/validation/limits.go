@@ -911,6 +911,17 @@ var defaultLimits *Limits
 // those values.
 func SetDefaultLimitsForYAMLUnmarshalling(defaults Limits) {
 	defaultLimits = &defaults
+	defaultLimitsGeneration.Add(1)
+}
+
+// defaultLimitsGeneration is incremented every time the default limits for YAML unmarshalling are set.
+var defaultLimitsGeneration atomic.Uint64
+
+// DefaultLimitsGeneration returns a number that changes whenever SetDefaultLimitsForYAMLUnmarshalling is called.
+// Limits decoded from per-tenant overrides depend on those defaults, so callers that reuse decoded Limits
+// across loads must discard them when this number changes.
+func DefaultLimitsGeneration() uint64 {
+	return defaultLimitsGeneration.Load()
 }
 
 // TenantLimits exposes per-tenant limit overrides to various resource usage limits

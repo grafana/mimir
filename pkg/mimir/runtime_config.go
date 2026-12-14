@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"time"
 
 	"github.com/go-kit/log"
@@ -117,6 +118,19 @@ type runtimeConfigLoader struct {
 	// goroutine at a time.
 	lastCompartmentEpochsHash   string
 	lastCompartmentEpochRouters *compartments.EpochRouters
+
+	// lastTenantLimits holds, for the tenants of the last successful load by loadFromMap, their raw
+	// overrides and the Limits decoded from them. A tenant whose raw overrides haven't changed since
+	// then reuses its decoded Limits, instead of decoding it again. The runtime config manager calls the
+	// loader from one goroutine at a time.
+	lastTenantLimits            map[string]decodedTenantLimits
+	lastDefaultLimitsGeneration uint64
+}
+
+// decodedTenantLimits are the raw overrides of a tenant and the Limits that were decoded from them.
+type decodedTenantLimits struct {
+	raw    map[string]any
+	limits *validation.Limits
 }
 
 func newRuntimeConfigLoader(cfg *Config, reg prometheus.Registerer) *runtimeConfigLoader {
@@ -157,7 +171,8 @@ func (l *runtimeConfigLoader) load(r io.Reader) (interface{}, error) {
 func (l *runtimeConfigLoader) loadFromMap(m map[string]interface{}) (interface{}, error) {
 	overrides := &runtimeConfigValues{}
 
-	if err := validation.DecodeLimitsMap(m, overrides); err != nil {
+	decodedTenants, err := l.decodeRuntimeConfig(m, overrides)
+	if err != nil {
 		return nil, err
 	}
 
@@ -165,8 +180,83 @@ func (l *runtimeConfigLoader) loadFromMap(m map[string]interface{}) (interface{}
 		return nil, err
 	}
 
+	// Only remember the decoded tenants once the whole config is known to be good.
+	l.lastTenantLimits = decodedTenants
+
 	l.loadCompartmentEpochs(overrides)
 	return overrides, nil
+}
+
+// decodeRuntimeConfig decodes the raw runtime config m into out. The overrides of each tenant are the bulk
+// of the work, and they rarely change all at once, so the Limits of tenants whose raw overrides are the same
+// as in the last successful load are reused instead of being decoded again. It returns the decoded
+// tenants to remember for the next load.
+//
+// The reused Limits are shared by the configs of different loads, so they must be treated as read-only,
+// as they already are by every reader of the runtime config.
+func (l *runtimeConfigLoader) decodeRuntimeConfig(m map[string]interface{}, out *runtimeConfigValues) (map[string]decodedTenantLimits, error) {
+	const overridesKey = "overrides"
+
+	rawTenants, ok := m[overridesKey].(map[string]any)
+	if !ok || len(rawTenants) == 0 {
+		return nil, validation.DecodeLimitsMap(m, out)
+	}
+
+	// Decoded Limits depend on the defaults they were decoded on top of.
+	if gen := validation.DefaultLimitsGeneration(); gen != l.lastDefaultLimitsGeneration {
+		l.lastTenantLimits = nil
+		l.lastDefaultLimitsGeneration = gen
+	}
+
+	// Decode everything but the tenant overrides.
+	rest := make(map[string]any, len(m))
+	for k, v := range m {
+		if k != overridesKey {
+			rest[k] = v
+		}
+	}
+	if err := validation.DecodeLimitsMap(rest, out); err != nil {
+		return nil, decodeFullAfterFailure(m, err)
+	}
+
+	tenantLimits := make(map[string]*validation.Limits, len(rawTenants))
+	changed := make(map[string]any)
+	for tenantID, raw := range rawTenants {
+		if last, ok := l.lastTenantLimits[tenantID]; ok && reflect.DeepEqual(last.raw, raw) {
+			tenantLimits[tenantID] = last.limits
+			continue
+		}
+		changed[tenantID] = raw
+	}
+
+	if len(changed) > 0 {
+		decoded := &runtimeConfigValues{}
+		if err := validation.DecodeLimitsMap(map[string]any{overridesKey: changed}, decoded); err != nil {
+			return nil, decodeFullAfterFailure(m, err)
+		}
+		for tenantID, limits := range decoded.TenantLimits {
+			tenantLimits[tenantID] = limits
+		}
+	}
+	out.TenantLimits = tenantLimits
+
+	// Remember the tenants that can be reused: those with a map of overrides that decoded to some Limits.
+	remembered := make(map[string]decodedTenantLimits, len(tenantLimits))
+	for tenantID, limits := range tenantLimits {
+		if raw, ok := rawTenants[tenantID].(map[string]any); ok && limits != nil {
+			remembered[tenantID] = decodedTenantLimits{raw: raw, limits: limits}
+		}
+	}
+	return remembered, nil
+}
+
+// decodeFullAfterFailure decodes all of m, to return the error that decoding it in one go reports, which names
+// the offending path in the whole config. If that unexpectedly succeeds, the original error is returned.
+func decodeFullAfterFailure(m map[string]any, original error) error {
+	if err := validation.DecodeLimitsMap(m, &runtimeConfigValues{}); err != nil {
+		return err
+	}
+	return original
 }
 
 func (l *runtimeConfigLoader) validateAll(overrides *runtimeConfigValues) error {
