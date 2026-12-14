@@ -87,7 +87,7 @@ const (
 	searchEndpointLabelNames  = "label_names"
 	searchEndpointLabelValues = "label_values"
 	searchEndpointMetricNames = "metric_names"
-	// Prometheus has no metadata endpoint, so this name is Mimir's own.
+	// Prometheus has no search/metadata endpoint, so this name is Mimir's own.
 	searchEndpointMetadata = "metadata"
 )
 
