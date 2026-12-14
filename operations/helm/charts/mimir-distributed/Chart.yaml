@@ -1,6 +1,6 @@
 apiVersion: v2
-version: 6.3.0-weekly.423
-appVersion: r423-0a49ba1d
+version: 6.3.0-weekly.424
+appVersion: r424-0378f1c4
 description: "Grafana Mimir"
 home: https://grafana.com/docs/helm-charts/mimir-distributed/latest/
 icon: https://grafana.com/static/img/logos/logo-mimir.svg
