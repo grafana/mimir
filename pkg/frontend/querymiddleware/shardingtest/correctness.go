@@ -795,7 +795,9 @@ type queryShardingFunctionCorrectnessTest struct {
 	allowedErr error
 }
 
-type functionCorrectnessTestRunner func(t *testing.T, expr string, numShards int, allowedErr error, queryable storage.Queryable)
+// functionCorrectnessTestRunner runs expr with and without sharding against queryable.
+// useStartTimestamps is nil for every function except those that need start timestamps.
+type functionCorrectnessTestRunner func(t *testing.T, expr string, numShards int, allowedErr error, queryable storage.Queryable, useStartTimestamps *bool)
 
 func RunFunctionCorrectnessTests(t *testing.T, runTestCase functionCorrectnessTestRunner) {
 	testsForBoth := []queryShardingFunctionCorrectnessTest{
@@ -909,9 +911,66 @@ func RunFunctionCorrectnessTests(t *testing.T, runTestCase functionCorrectnessTe
 
 		testQueryShardingFunctionCorrectness(t, runTestCase, queryableNativeHistograms, append(testsForBoth, testsForNativeHistogramsOnly...), testsForFloatsOnly)
 	})
+
+	// start_timestamp needs samples with start timestamps and a per-query opt-in, which the other functions don't use,
+	// so the groups above keep exercising the default path.
+	t.Run("start timestamps", func(t *testing.T) {
+		queryableStartTimestamps := testdatagen.StorageSeriesQueryable([]storage.Series{
+			testdatagen.NewSeriesWithStartTimestamps(labels.FromStrings("__name__", "bar1", "baz", "blip", "bar", "blop", "foo", "barr"), Start.Add(-lookbackDelta), End, Step, testdatagen.Factor(5), testdatagen.StartTimestampBefore(10*time.Second)),
+			testdatagen.NewSeriesWithStartTimestamps(labels.FromStrings("__name__", "bar1", "baz", "blip", "bar", "blop", "foo", "bazz"), Start.Add(-lookbackDelta), End, Step, testdatagen.Factor(7), testdatagen.StartTimestampBefore(20*time.Second)),
+			testdatagen.NewSeriesWithStartTimestamps(labels.FromStrings("__name__", "bar1", "baz", "blip", "bar", "blap", "foo", "buzz"), Start.Add(-lookbackDelta), End, Step, testdatagen.Factor(12), testdatagen.StartTimestampBefore(30*time.Second)),
+			testdatagen.NewSeriesWithStartTimestamps(labels.FromStrings("__name__", "bar1", "baz", "blip", "bar", "blap", "foo", "bozz"), Start.Add(-lookbackDelta), End, Step, testdatagen.Factor(11), testdatagen.StartTimestampBefore(40*time.Second)),
+			testdatagen.NewSeriesWithStartTimestamps(labels.FromStrings("__name__", "bar1", "baz", "blip", "bar", "blop", "foo", "buzz"), Start.Add(-lookbackDelta), End, Step, testdatagen.Factor(8), testdatagen.StartTimestampBefore(50*time.Second)),
+			testdatagen.NewSeriesWithStartTimestamps(labels.FromStrings("__name__", "bar1", "baz", "blip", "bar", "blap", "foo", "bazz"), Start.Add(-lookbackDelta), End, Step, testdatagen.ArithmeticSequence(10), testdatagen.StartTimestampBefore(60*time.Second)),
+		})
+
+		runFunctionCorrectnessQueries(t, runTestCase, queryableStartTimestamps, new(true), []queryShardingFunctionCorrectnessTest{{fn: "start_timestamp"}})
+	})
 }
 
 func testQueryShardingFunctionCorrectness(t *testing.T, runTestCase functionCorrectnessTestRunner, queryable storage.Queryable, tests []queryShardingFunctionCorrectnessTest, testsToIgnore []queryShardingFunctionCorrectnessTest) {
+	runFunctionCorrectnessQueries(t, runTestCase, queryable, nil, tests)
+
+	// Ensure all PromQL functions have been tested.
+	testedFns := make(map[string]struct{}, len(tests))
+	for _, tc := range tests {
+		testedFns[tc.fn] = struct{}{}
+	}
+
+	fnToIgnore := map[string]struct{}{
+		"end":    {},
+		"max_of": {},
+		"min_of": {},
+		"pi":     {},
+		"range":  {},
+		"scalar": {},
+		"start":  {},
+		"step":   {},
+		"time":   {},
+		"vector": {},
+		// start_timestamp needs samples with start timestamps and a per-query opt-in,
+		// so it is tested separately, in the "start timestamps" group of RunFunctionCorrectnessTests.
+		"start_timestamp": {},
+		// integral is an experimental upstream function that MQE does not implement yet,
+		// so we cannot run a sharding correctness test case for it.
+		"integral": {},
+	}
+	for _, tc := range testsToIgnore {
+		fnToIgnore[tc.fn] = struct{}{}
+	}
+
+	for expectedFn := range promql.FunctionCalls {
+		if _, ok := fnToIgnore[expectedFn]; ok {
+			continue
+		}
+		// It's OK if it's tested. Ignore if it's one of the non parallelizable functions.
+		_, ok := testedFns[expectedFn]
+		assert.Truef(t, ok || slices.Contains(astmapper.NonParallelFuncs, expectedFn), "%s should be tested", expectedFn)
+	}
+}
+
+// runFunctionCorrectnessQueries runs the sharding correctness test cases for each test, using several query shapes.
+func runFunctionCorrectnessQueries(t *testing.T, runTestCase functionCorrectnessTestRunner, queryable storage.Queryable, useStartTimestamps *bool, tests []queryShardingFunctionCorrectnessTest) {
 	mkQueries := func(tpl, fn string, testMatrix bool, fArgs []string) []string {
 		if tpl == "" {
 			tpl = `(<fn>(bar1{}<args>))`
@@ -942,45 +1001,8 @@ func testQueryShardingFunctionCorrectness(t *testing.T, runTestCase functionCorr
 		const numShards = 4
 		for _, query := range mkQueries(tc.tpl, tc.fn, tc.rangeQuery, tc.args) {
 			t.Run(query, func(t *testing.T) {
-				runTestCase(t, query, numShards, tc.allowedErr, queryable)
+				runTestCase(t, query, numShards, tc.allowedErr, queryable, useStartTimestamps)
 			})
 		}
-	}
-
-	// Ensure all PromQL functions have been tested.
-	testedFns := make(map[string]struct{}, len(tests))
-	for _, tc := range tests {
-		testedFns[tc.fn] = struct{}{}
-	}
-
-	fnToIgnore := map[string]struct{}{
-		"end":    {},
-		"max_of": {},
-		"min_of": {},
-		"pi":     {},
-		"range":  {},
-		"scalar": {},
-		"start":  {},
-		"step":   {},
-		"time":   {},
-		"vector": {},
-		// start_timestamp is an experimental upstream function that only returns results for samples with start timestamps,
-		// and this test's data has none, so we cannot run a meaningful sharding correctness test case for it.
-		"start_timestamp": {},
-		// integral is an experimental upstream function that MQE does not implement yet,
-		// so we cannot run a sharding correctness test case for it.
-		"integral": {},
-	}
-	for _, tc := range testsToIgnore {
-		fnToIgnore[tc.fn] = struct{}{}
-	}
-
-	for expectedFn := range promql.FunctionCalls {
-		if _, ok := fnToIgnore[expectedFn]; ok {
-			continue
-		}
-		// It's OK if it's tested. Ignore if it's one of the non parallelizable functions.
-		_, ok := testedFns[expectedFn]
-		assert.Truef(t, ok || slices.Contains(astmapper.NonParallelFuncs, expectedFn), "%s should be tested", expectedFn)
 	}
 }

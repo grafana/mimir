@@ -27,6 +27,7 @@ import (
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/streamingpromql"
 	"github.com/grafana/mimir/pkg/streamingpromql/testutils"
+	"github.com/grafana/mimir/pkg/streamingpromql/types"
 )
 
 func createEngine(t *testing.T, shardCount int) (promql.QueryEngine, *prometheus.Registry) {
@@ -102,12 +103,18 @@ func TestQuerySharding_Correctness(t *testing.T) {
 }
 
 func TestQuerySharding_FunctionCorrectness(t *testing.T) {
-	shardingtest.RunFunctionCorrectnessTests(t, func(t *testing.T, expr string, numShards int, allowedErr error, queryable storage.Queryable) {
+	shardingtest.RunFunctionCorrectnessTests(t, func(t *testing.T, expr string, numShards int, allowedErr error, queryable storage.Queryable, useStartTimestamps *bool) {
 		ctx := user.InjectOrgID(context.Background(), "test-user")
+
+		// A nil pointer in the options would behave differently to the nil options, so only create them when needed.
+		var queryOpts promql.QueryOpts
+		if useStartTimestamps != nil {
+			queryOpts = types.NewMimirQueryOpts(false, 0, useStartTimestamps, nil)
+		}
 
 		// Run the query without sharding.
 		unshardedEngine, _ := createEngine(t, 0)
-		unshardedQuery, err := unshardedEngine.NewRangeQuery(ctx, queryable, nil, expr, shardingtest.Start, shardingtest.End, shardingtest.Step)
+		unshardedQuery, err := unshardedEngine.NewRangeQuery(ctx, queryable, queryOpts, expr, shardingtest.Start, shardingtest.End, shardingtest.Step)
 		require.NoError(t, err)
 
 		unshardedResult := unshardedQuery.Exec(ctx)
@@ -125,7 +132,7 @@ func TestQuerySharding_FunctionCorrectness(t *testing.T) {
 		shardedEngine, _ := createEngine(t, numShards)
 
 		// Run the query with sharding.
-		shardedQuery, err := shardedEngine.NewRangeQuery(ctx, queryable, nil, expr, shardingtest.Start, shardingtest.End, shardingtest.Step)
+		shardedQuery, err := shardedEngine.NewRangeQuery(ctx, queryable, queryOpts, expr, shardingtest.Start, shardingtest.End, shardingtest.Step)
 		require.NoError(t, err)
 		shardedResult := shardedQuery.Exec(ctx)
 		require.NoError(t, shardedResult.Err)
