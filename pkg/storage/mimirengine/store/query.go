@@ -1101,116 +1101,126 @@ func (s *Store) LabelNames(start, end int64, matchers []LabelMatcher) ([]string,
 	}
 	view := s.headView()
 	window := view.labelWindow(start, end)
-	var closed []*rangeLabels
-	if len(compiled) == 0 {
-		closed, window = s.closedLabels(view, window)
-		if !window.head && !window.scans() && len(window.headIdle) == 0 {
-			names := map[string]struct{}{}
-			s.rangeNames(view, closed, names)
-			return sortedKeys(names), nil
-		}
+	if len(compiled) > 0 {
+		return sortedNameKeys(s.labelNamesIn(window, compiled)), nil
 	}
-	names := s.labelNamesIn(window, compiled)
-	s.rangeNames(view, closed, names)
-	return sortedKeys(names), nil
+	closed, window := s.closedLabels(view, window)
+	names := []string{}
+	switch {
+	case window.head:
+		names = s.headWindowNames(window)
+	case window.scans() || len(window.headIdle) > 0:
+		names = sortedNameKeys(s.labelNamesIn(window, nil))
+	}
+	return s.rangeNames(view, closed, names), nil
 }
 
-// labelNamesIn returns the label names of the matching series the window sees.
+// The serial shard walk can share one set of interned IDs. Resolve each
+// distinct name once, even when every shard has the same labels.
+func (s *Store) headWindowNames(window labelWindow) []string {
+	key, changes := coldValuesKey{window: keyOfWindow(window)}, s.coldChanges()
+	cold, cached := s.cachedColdValues(key, changes, 0)
+	var seen []bool
+	var missing map[string]struct{}
+	if !cached {
+		missing = make(map[string]struct{})
+	}
+	s.perShardWithColdMaybeParallel(false, func(_ int, t *tenant, read *shardRead) {
+		var filter entryFilter
+		if t.series.headEvicted > 0 {
+			sees := window
+			filter = &sees
+		}
+		seen = t.series.headLabelNames(filter, seen)
+		read.headDone()
+		if !cached {
+			window.coldLabelNames(read.cold, s.tenantID, missing)
+		}
+	})
+	if !cached {
+		cold = sortedNameKeys(missing)
+		s.keepColdValues(key, changes, cold, 0, cold)
+	}
+	return mergeLabelNames(sortedLabelNames(seen), cold)
+}
+
+// Both head and cold block names are interned, so unlike label values
+// they never need to be detached from a series buffer.
+func sortedNameKeys(set map[string]struct{}) []string {
+	names := make([]string, 0, len(set))
+	for name := range set {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+func sortedLabelNames(seen []bool) []string {
+	count := 0
+	for _, ok := range seen {
+		if ok {
+			count++
+		}
+	}
+	names := make([]string, 0, count)
+	table := labels.TakeSnapshot()
+	for id, ok := range seen {
+		if ok {
+			names = append(names, table.Name(uint32(id)))
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// labelNamesIn scans windows that cannot be answered from head counts.
 func (s *Store) labelNamesIn(window labelWindow, compiled []compiledMatcher) map[string]struct{} {
 	perShard := make([]map[string]struct{}, len(s.shards))
-	// The cold blocks' names of a lookup without matchers whose window has the head, kept for the lookups of the same
-	// window after, like their values: "" is no label's.
-	fast := len(compiled) == 0 && window.head
-	var coldKey coldValuesKey
-	var coldChanges []uint64
-	var cachedCold []string
-	coldCached := false
-	if fast {
-		coldKey, coldChanges = coldValuesKey{window: keyOfWindow(window)}, s.coldChanges()
-		cachedCold, coldCached = s.cachedColdValues(coldKey, coldChanges, 0)
-	}
-	var coldPerShard []map[string]struct{}
-	if fast && !coldCached {
-		coldPerShard = make([]map[string]struct{}, len(s.shards))
-	}
-	s.perShardWithColdMaybeParallel(!window.head || len(compiled) > 0, func(shard int, t *tenant, read *shardRead) {
+	s.perShardWithColdMaybeParallel(true, func(shard int, t *tenant, read *shardRead) {
 		names := map[string]struct{}{}
 		perShard[shard] = names
-		for read.again() {
-			switch {
-			case s.headLabelNames(t, compiled, window, names):
-				// The cache had them.
-			case len(compiled) == 0:
-				// Every series, so each is only checked for the names not seen yet: a series' names are
-				// the same few as the previous series'.
-				var seen []bool
-				t.series.forEachWhile(func(entry *seriesEntry) bool {
-					if !read.pause() {
-						return false
-					}
-					if !window.cheaplySees(entry) {
-						// The names first: a series with none new adds nothing whether the window sees it or not, and
-						// the window looks the series up in each of its blocks.
-						unseen := false
-						entry.labels.RangeNameIDs(func(id uint32) bool {
-							unseen = int(id) >= len(seen) || !seen[id]
-							return !unseen
-						})
-						if !unseen {
-							return true
-						}
-					}
-					if !window.includes(entry) {
-						return true
-					}
-					forEachLabelID(entry.labels, func(id uint32) {
-						if int(id) >= len(seen) {
-							seen = append(seen, make([]bool, int(id)+1-len(seen))...)
-						}
-						seen[id] = true
-					})
-					return true
+		// Keep small lookups on the stack even when the IDs span several words.
+		var words [16]uint64
+		headIDs := words[:0]
+		visit := func(entry *seriesEntry) bool {
+			if !read.pause() {
+				return false
+			}
+			if !window.cheaplySees(entry) {
+				// A block lookup cannot add anything if all names are known.
+				unseen := false
+				entry.labels.RangeNameIDs(func(id uint32) bool {
+					unseen = int(id/64) >= len(headIDs) || headIDs[id/64]&(1<<(id%64)) == 0
+					return !unseen
 				})
-				for id, ok := range seen {
-					if ok {
-						names[labels.Name(uint32(id))] = struct{}{}
-					}
+				if !unseen {
+					return true
 				}
-			default:
-				t.series.matchingPaused(compiled, read, func(entry *seriesEntry) bool {
-					if !read.pause() {
-						return false
+			}
+			if window.includes(entry) {
+				forEachLabelID(entry.labels, func(id uint32) {
+					if word := int(id / 64); word >= len(headIDs) {
+						headIDs = append(headIDs, make([]uint64, word+1-len(headIDs))...)
 					}
-					cheap := window.cheaplySees(entry)
-					included := cheap && window.includes(entry)
-					if !cheap {
-						unseen := false
-						it := entry.labels.Iter()
-						for name, _, ok := it.Next(); ok && !unseen; name, _, ok = it.Next() {
-							_, known := names[name]
-							unseen = !known
-						}
-						included = unseen && window.includes(entry)
-					}
-					if included {
-						it := entry.labels.Iter()
-						for name, _, ok := it.Next(); ok; name, _, ok = it.Next() {
-							names[name] = struct{}{}
-						}
-					}
-					return true
+					headIDs[id/64] |= 1 << (id % 64)
 				})
+			}
+			return true
+		}
+		for read.again() {
+			if len(compiled) == 0 {
+				t.series.forEachWhile(visit)
+			} else {
+				t.series.matchingPaused(compiled, read, visit)
 			}
 		}
 		read.headDone()
-		cold := read.cold
-		if fast {
-			if !coldCached {
-				coldPerShard[shard] = map[string]struct{}{}
-				window.coldLabelNames(cold, s.tenantID, coldPerShard[shard])
+		for i, word := range headIDs {
+			for ; word != 0; word &= word - 1 {
+				names[labels.Name(uint32(i*64+bits.TrailingZeros64(word)))] = struct{}{}
 			}
-			return
 		}
+		cold := read.cold
 		if len(compiled) == 0 {
 			window.coldLabelNames(cold, s.tenantID, names)
 			return
@@ -1242,25 +1252,7 @@ func (s *Store) labelNamesIn(window labelWindow, compiled []compiledMatcher) map
 			}
 		}
 	})
-	merged := mergeSets(perShard)
-	if fast {
-		if !coldCached {
-			coldNames := map[string]struct{}{}
-			for _, names := range coldPerShard {
-				for name := range names {
-					// Cold blocks' names are their memory, which goes with them.
-					coldNames[labels.Name(labels.Intern(name))] = struct{}{}
-				}
-			}
-			cachedCold = sortedKeys(coldNames)
-			// Interned already.
-			s.keepColdValues(coldKey, coldChanges, cachedCold, 0, cachedCold)
-		}
-		for _, name := range cachedCold {
-			merged[name] = struct{}{}
-		}
-	}
-	return merged
+	return mergeSets(perShard)
 }
 
 // labelValuesHook runs with the sets of values found in each shard, once the shards are unlocked, for tests.
@@ -1476,23 +1468,7 @@ func (s *Store) mergedHeadMetricNames(shards []*headMetricNameGroups) []string {
 	return merged.names
 }
 
-// headLabelNames returns the names of a shard's series without visiting them, when no matcher
-// narrows them and the window sees all of the head's.
-func (s *Store) headLabelNames(t *tenant, matchers []compiledMatcher, window labelWindow, names map[string]struct{}) bool {
-	if len(matchers) > 0 || !window.head {
-		return false
-	}
-	if t.series.headEvicted == 0 {
-		t.series.headLabelNames(s.evictEpoch.Load(), nil, names)
-		return true
-	}
-	// Only a shard with series that left the head copies the window to the heap for them.
-	sees := window
-	t.series.headLabelNames(s.evictEpoch.Load(), &sees, names)
-	return true
-}
-
-// headLabelValues is headLabelNames for a label's values. The metric names it adds to values itself, returning none:
+// headLabelValues uses cached values for unfiltered head windows. Metric names are special:
 // the head has them by its name groups rather than cached, which a copy would only add to.
 func (s *Store) headLabelValues(t *tenant, name string, id uint32, known bool, matchers []compiledMatcher, window labelWindow, limit valueLimit, values map[string]struct{}) (map[string]struct{}, bool) {
 	if len(matchers) > 0 || !window.head {

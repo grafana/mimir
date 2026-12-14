@@ -16,7 +16,7 @@ import (
 // looked up by scanning the series.
 const maxCachedValues = 1 << 20
 
-// headLabels answers label names and values lookups over every series of a shard without a
+// headLabels answers label value lookups over every series of a shard without a
 // matcher, which would otherwise visit each series. A series that left the head is not part of
 // the answer, so it only answers while no series of the shard is evicted from it.
 type headLabels struct {
@@ -78,26 +78,25 @@ type entryFilter interface {
 	includes(entry *seriesEntry) bool
 }
 
-// headLabelNames adds the label names of the shard's series that sees says the lookup sees to names, without
-// visiting them: the series in the head by their counts, and only the series that left the head but not the index by
-// sees.
-func (b *seriesByName) headLabelNames(epoch uint64, sees entryFilter, names map[string]struct{}) {
-	b.headLabels.mu.Lock()
-	defer b.headLabels.mu.Unlock()
-	b.headLabels.refresh(b, epoch)
+// headLabelNames unions shard counts under the shard read lock. Only names
+// exclusive to evicted series need the window check.
+func (b *seriesByName) headLabelNames(sees entryFilter, names []bool) []bool {
+	if n := max(len(b.labelSeries), int(metricNameID)+1); n > len(names) {
+		names = append(names, make([]bool, n-len(names))...)
+	}
 	// The names only evicted series have, which they only add if the lookup sees one of them.
 	var onlyEvicted map[uint32]struct{}
 	if b.len > b.headEvicted {
-		names[metricNameLabel] = struct{}{}
-	} else if b.len > 0 {
+		names[metricNameID] = true
+	} else if b.len > 0 && !names[metricNameID] {
 		onlyEvicted = map[uint32]struct{}{metricNameID: {}}
 	}
 	for id, count := range b.labelSeries {
-		if count == 0 {
+		if count == 0 || names[id] {
 			continue
 		}
 		if id >= len(b.evictedLabels) || count > b.evictedLabels[id] {
-			names[labels.Name(uint32(id))] = struct{}{}
+			names[id] = true
 			continue
 		}
 		if onlyEvicted == nil {
@@ -109,11 +108,12 @@ func (b *seriesByName) headLabelNames(epoch uint64, sees entryFilter, names map[
 	if len(onlyEvicted) > 0 && sees != nil {
 		b.evictedNames(names, onlyEvicted, sees)
 	}
+	return names
 }
 
 // evictedNames adds the names of onlyEvicted that a series that left the head has, and the lookup sees, to names. Its
 // own function: what its closure captures escapes, which the lookups without such names don't pay for.
-func (b *seriesByName) evictedNames(names map[string]struct{}, onlyEvicted map[uint32]struct{}, sees entryFilter) {
+func (b *seriesByName) evictedNames(names []bool, onlyEvicted map[uint32]struct{}, sees entryFilter) {
 	for id := range b.evictedIDs {
 		if len(onlyEvicted) == 0 {
 			break
@@ -124,7 +124,7 @@ func (b *seriesByName) evictedNames(names map[string]struct{}, onlyEvicted map[u
 		}
 		entry.labels.RangeNameIDs(func(name uint32) bool {
 			if _, ok := onlyEvicted[name]; ok {
-				names[labels.Name(name)] = struct{}{}
+				names[name] = true
 				delete(onlyEvicted, name)
 			}
 			return true

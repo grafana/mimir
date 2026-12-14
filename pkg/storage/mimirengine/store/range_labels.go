@@ -9,8 +9,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-
-	"github.com/grafana/mimir/pkg/storage/mimirengine/labels"
 )
 
 // rangeLabels are the label names and values of the series with data in a block range, head and cold ones, each
@@ -205,28 +203,33 @@ func (h headView) rangeWindow(start int64) labelWindow {
 }
 
 // rangeNames returns the label names of the ranges, finding those of the ranges no lookup found them of yet.
-func (s *Store) rangeNames(view headView, sets []*rangeLabels, names map[string]struct{}) {
+func (s *Store) rangeNames(view headView, sets []*rangeLabels, names []string) []string {
 	for _, set := range sets {
 		found := set.names.Load()
 		if found == nil {
 			finding := set.lockFinding(namesKey)
 			if found = set.names.Load(); found == nil {
-				inRange := s.labelNamesIn(view.rangeWindow(set.start), nil)
-				sorted := make([]string, 0, len(inRange))
-				for name := range inRange {
-					// Cold blocks' names are their memory, which goes with them.
-					sorted = append(sorted, labels.Name(labels.Intern(name)))
-				}
-				slices.Sort(sorted)
+				sorted := sortedNameKeys(s.labelNamesIn(view.rangeWindow(set.start), nil))
 				found = &sorted
 				set.names.Store(found)
 			}
 			finding.Unlock()
 		}
-		for _, name := range *found {
-			names[name] = struct{}{}
-		}
+		names = mergeLabelNames(names, *found)
 	}
+	return names
+}
+
+// Adjacent ranges often have identical names. Keep the caller's owned
+// slice in that case, and never expose a cached slice for mutation.
+func mergeLabelNames(names, cached []string) []string {
+	if len(cached) == 0 || slices.Equal(names, cached) {
+		return names
+	}
+	if len(names) == 0 {
+		return slices.Clone(cached)
+	}
+	return mergeTwo(names, cached, 0)
 }
 
 // rangeValues returns the values of label name id in each range, as many as limit when positive, finding them in the

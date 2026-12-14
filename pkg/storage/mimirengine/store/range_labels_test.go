@@ -491,3 +491,37 @@ func TestHeadWindowColdLabelsFollowTheHeadCompaction(t *testing.T) {
 	require.Equal(t, int64(2*hour), engine.store.headView().truncatedTo-engine.store.headView().truncatedTo%(2*hour))
 	lookups()
 }
+
+// Exercise IDs beyond the inline bitmap and ensure that callers cannot
+// mutate the cached names of a closed range.
+func TestLabelNamesWideAcrossRanges(t *testing.T) {
+	e, err := OpenEngine(t.TempDir(), "synthetic", EngineOptions{Shards: 4, TimelyCompaction: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, e.Close()) })
+	const hour = int64(3_600_000)
+	want := []string{"__name__"}
+	for i := range 1100 {
+		want = append(want, fmt.Sprintf("wide_%04d", i))
+	}
+	for _, ts := range []int64{0, 3 * hour, 6 * hour} {
+		app := e.Appender(t.Context())
+		for _, name := range want[1:] {
+			ls := promlabels.FromStrings("__name__", "wide", name, "a")
+			_, err := app.Append(0, ls, 0, ts, 1, nil, nil, storage.AppendV2Options{})
+			require.NoError(t, err)
+		}
+		require.NoError(t, app.Commit())
+		require.NoError(t, e.Compact(t.Context()))
+	}
+	for _, window := range [][2]int64{{0, hour}, {5 * hour, 6 * hour}, {0, 6 * hour}} {
+		q, err := e.Querier(window[0], window[1])
+		require.NoError(t, err)
+		for _, matchers := range [][]*promlabels.Matcher{nil, nil, {eq("__name__", "wide")}} {
+			got, _, err := q.LabelNames(t.Context(), nil, matchers...)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+			got[0] = "changed"
+		}
+		require.NoError(t, q.Close())
+	}
+}

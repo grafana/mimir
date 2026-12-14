@@ -3,7 +3,6 @@
 package store
 
 import (
-	"maps"
 	"slices"
 	"testing"
 
@@ -21,12 +20,10 @@ func TestHeadEvictionsTrackInsertReviveAndRemoval(t *testing.T) {
 	insert("active", false)
 	insert("restored-evicted", true)
 	sees := func(seen bool) entryFilter { return seesAll(seen) }
-	headLabelNames := func(epoch uint64, sees entryFilter) []string {
-		names := map[string]struct{}{}
-		b.headLabelNames(epoch, sees, names)
-		return slices.Collect(maps.Keys(names))
+	headLabelNames := func(sees entryFilter) []string {
+		return sortedLabelNames(b.headLabelNames(sees, nil))
 	}
-	require.ElementsMatch(t, []string{"__name__", "pod"}, headLabelNames(0, sees(false)))
+	require.ElementsMatch(t, []string{"__name__", "pod"}, headLabelNames(sees(false)))
 	// The evicted series' ids and counts, which the head's label lookups visit and answer by, are those of a recount.
 	check := func() {
 		count := 0
@@ -76,18 +73,18 @@ func TestHeadEvictionsTrackInsertReviveAndRemoval(t *testing.T) {
 	})
 	check()
 	check()
-	require.Empty(t, headLabelNames(0, sees(false)), "every series left the head, and the lookup sees none")
-	require.ElementsMatch(t, []string{"__name__", "pod"}, headLabelNames(0, sees(true)))
+	require.Empty(t, headLabelNames(sees(false)), "every series left the head, and the lookup sees none")
+	require.ElementsMatch(t, []string{"__name__", "pod"}, headLabelNames(sees(true)))
 	b.forEach(func(entry *seriesEntry) { b.setHeadEvicted(entry, false) })
 	check()
-	require.ElementsMatch(t, []string{"__name__", "pod"}, headLabelNames(0, sees(false)))
+	require.ElementsMatch(t, []string{"__name__", "pod"}, headLabelNames(sees(false)))
 	b.forEach(func(entry *seriesEntry) { b.setHeadEvicted(entry, true) })
 	b.retainGroups(nil, func(*seriesEntry) bool { return false })
 	check()
 	require.Zero(t, b.headEvicted)
 	insert("new", false)
 	check()
-	require.ElementsMatch(t, []string{"__name__", "pod"}, headLabelNames(1, sees(false)))
+	require.ElementsMatch(t, []string{"__name__", "pod"}, headLabelNames(sees(false)))
 }
 
 // seesAll is a lookup that sees every series, or only those in the head.
