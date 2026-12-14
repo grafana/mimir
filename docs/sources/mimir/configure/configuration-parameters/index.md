@@ -7183,6 +7183,12 @@ scheduler_client:
   # job is interrupted (e.g., clean shutdown).
   # CLI flag: -compactor.scheduler-client.enable-interrupted-reassign
   [enable_interrupted_reassign: <boolean> | default = true]
+
+  # (experimental) How long to wait after a backfill is finished before its
+  # blocks are validated. In-flight block uploads must stop within this time.
+  # Must be at least 3m0s.
+  # CLI flag: -compactor.scheduler-client.backfill-validation-delay
+  [backfill_validation_delay: <duration> | default = 5m]
 ```
 
 ### store_gateway
