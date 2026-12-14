@@ -123,6 +123,7 @@ var (
 	errInvalidBucketNameMapping                     = fmt.Errorf("invalid -%s entry: each entry must have the format <generated-name>:<name>, and each generated name must appear only once", BucketNameMappingsFlag)
 	errBucketNameMappingsRequireCompartments        = fmt.Errorf("-%s requires compartments to be enabled", BucketNameMappingsFlag)
 	errReadCompartmentsShareBucket                  = fmt.Errorf("each read compartment must use a different blocks storage bucket, check -%s", BucketNameMappingsFlag)
+	errInvalidStatisticsCollectionFrequency         = errors.New("head statistics collection frequency must be a non-negative duration. 0 to disable")
 	errInvalidStatisticsChangeCheckFrequency        = errors.New("head statistics change check frequency must be a non-negative duration. 0 to disable")
 	errInvalidStatisticsChangeRatio                 = errors.New("head statistics change ratio must be greater than 0 when the change check is enabled")
 )
@@ -445,8 +446,8 @@ func (cfg *TSDBConfig) Validate(activeSeriesCfg activeseries.Config) error {
 		if err := cfg.IndexLookupPlanning.Validate(); err != nil {
 			return err
 		}
-		if cfg.IndexLookupPlanning.StatisticsCollectionFrequency <= 0 {
-			return errors.Errorf("head statistics collection frequency must be a non-negative duration. 0 to disable")
+		if cfg.IndexLookupPlanning.StatisticsCollectionFrequency < 0 {
+			return errInvalidStatisticsCollectionFrequency
 		}
 		if cfg.IndexLookupPlanning.StatisticsChangeCheckFrequency < 0 {
 			return errInvalidStatisticsChangeCheckFrequency

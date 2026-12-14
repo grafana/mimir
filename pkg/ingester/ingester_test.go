@@ -7352,6 +7352,24 @@ func TestShouldRefreshHeadStatistics(t *testing.T) {
 	}
 }
 
+func TestIngester_headStatisticsCollectionDisabled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const minSeriesForPlanning = 5
+
+		// A collection frequency of 0 disables the periodic collection, and the change check keeps running.
+		i, registry := prepareIngesterForHeadStatistics(t, minSeriesForPlanning, 0, 0.5, 0, 900*time.Millisecond)
+
+		pushHeadStatisticsSeries(t, i, "user-1", 0, 5)
+		db := i.getTSDB("user-1")
+		require.NotNil(t, db)
+		time.Sleep(950 * time.Millisecond)
+		assertHeadStatisticsChangeRefreshes(t, registry, 1)
+		require.Equal(t, uint64(5), db.headSeriesAtLastStatsCollection)
+
+		require.NoError(t, services.StopAndAwaitTerminated(t.Context(), i))
+	})
+}
+
 func TestIngester_periodicHeadStatisticsCollection(t *testing.T) {
 	for name, tc := range map[string]struct {
 		changeCheckFrequency    time.Duration
