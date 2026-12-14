@@ -22,6 +22,7 @@
 * [BUGFIX] Distributor: With the experimental `-distributor.merge-duplicate-timeseries` flag enabled, don't merge timeseries in a way that reorders their samples, which made the ingester drop samples as out of order. A timeseries is no longer merged into an earlier one with the same labels if a timeseries in between has the same labels but a different created timestamp, or if one of them has float samples and the other has native histograms. For example, a native histogram followed by a float staleness marker was ingested with the staleness marker first. #17664
 * [BUGFIX] Distributor: Fix pooled time series keeping references to the buffers of earlier write requests after a label was removed from them in place, for example the HA replica label, labels in `drop_labels`, or labels with empty values. Those buffers could not be garbage collected, which increased distributor memory usage when HA deduplication or `drop_labels` is in use. #17602
 * [BUGFIX] Distributor: Validate structural properties of native histograms before ingesting them. #17676
+* [BUGFIX] Ingester, block-builder: Append the float samples and native histograms of a series in timestamp order. Previously all float samples were appended before the native histograms, so with out-of-order ingestion disabled, the histograms with a timestamp before the last float sample were dropped as out of order. For example, `F10 F20 H30 F40` dropped the histogram at 30. The created timestamp zero sample now always has the type of the earliest sample. #17750
 
 ### Mixin
 

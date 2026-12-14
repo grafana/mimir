@@ -1113,6 +1113,46 @@ func TestBuilderCreatedTimestamp(t *testing.T) {
 				expectedHistogram(currEnd+200, 10),
 			},
 		},
+		"float samples and histograms interleaved": {
+			input: []mimirpb.TimeSeries{
+				{
+					// Floats first.
+					Samples: []mimirpb.Sample{
+						{TimestampMs: lastEnd + 100, Value: 1},
+						{TimestampMs: lastEnd + 200, Value: 2},
+						{TimestampMs: lastEnd + 400, Value: 4},
+					},
+					Histograms: []mimirpb.Histogram{
+						simpleTestHistogram(lastEnd+300, 3),
+						simpleTestHistogram(lastEnd+500, 5),
+					},
+					CreatedTimestamp: lastEnd + 50,
+				},
+				{
+					// Histograms first.
+					Samples: []mimirpb.Sample{
+						{TimestampMs: lastEnd + 700, Value: 7},
+					},
+					Histograms: []mimirpb.Histogram{
+						simpleTestHistogram(lastEnd+600, 6),
+						simpleTestHistogram(lastEnd+800, 8),
+					},
+					CreatedTimestamp: lastEnd + 550,
+				},
+			},
+			expectSamples: []test.Sample{
+				{TS: lastEnd + 50, Val: 0},
+				{TS: lastEnd + 100, Val: 1},
+				{TS: lastEnd + 200, Val: 2},
+				expectedHistogram(lastEnd+300, 3),
+				{TS: lastEnd + 400, Val: 4},
+				expectedHistogram(lastEnd+500, 5),
+				expectedZeroHistogram(lastEnd + 550),
+				expectedHistogram(lastEnd+600, 6),
+				{TS: lastEnd + 700, Val: 7},
+				expectedHistogram(lastEnd+800, 8),
+			},
+		},
 		"float created sample duplicates previous sample": {
 			input: []mimirpb.TimeSeries{
 				{

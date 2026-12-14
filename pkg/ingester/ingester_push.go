@@ -636,69 +636,92 @@ func (i *Ingester) pushSamplesToAppender(
 
 		ingestCreatedTimestamp := ts.CreatedTimestamp > 0
 
-		for _, s := range ts.Samples {
-			var err error
-
-			// Ensure the sample is not too far in the future.
-			if s.TimestampMs > maxTimestampMs {
-				errProcessor.ProcessErr(globalerror.SampleTooFarInFuture, s.TimestampMs, ts.Labels)
-				continue
-			} else if s.TimestampMs < minTimestampMs {
-				errProcessor.ProcessErr(globalerror.SampleTooFarInPast, s.TimestampMs, ts.Labels)
-				continue
+		floats, histograms := ts.Samples, ts.Histograms
+		if !nativeHistogramsIngestionEnabled {
+			histograms = nil
+		}
+		// Append the floats and histograms in timestamp order, as alternating runs of each type, so that
+		// TSDB doesn't reject any as out of order. On equal timestamps the float goes first.
+		for len(floats) > 0 || len(histograms) > 0 {
+			// Usually there are no histograms before the last float, so all floats go in one run.
+			floatsEnd := len(floats)
+			if len(histograms) > 0 && floatsEnd > 0 && histograms[0].Timestamp < floats[floatsEnd-1].TimestampMs {
+				floatsEnd = 0
+				for floatsEnd < len(floats) && floats[floatsEnd].TimestampMs <= histograms[0].Timestamp {
+					floatsEnd++
+				}
 			}
 
-			if ingestCreatedTimestamp && ts.CreatedTimestamp < s.TimestampMs && (!nativeHistogramsIngestionEnabled || len(ts.Histograms) == 0 || ts.Histograms[0].Timestamp >= s.TimestampMs) {
+			for _, s := range floats[:floatsEnd] {
+				var err error
+
+				// Ensure the sample is not too far in the future.
+				if s.TimestampMs > maxTimestampMs {
+					errProcessor.ProcessErr(globalerror.SampleTooFarInFuture, s.TimestampMs, ts.Labels)
+					continue
+				} else if s.TimestampMs < minTimestampMs {
+					errProcessor.ProcessErr(globalerror.SampleTooFarInPast, s.TimestampMs, ts.Labels)
+					continue
+				}
+
+				if ingestCreatedTimestamp && ts.CreatedTimestamp < s.TimestampMs {
+					if ref != 0 {
+						_, err = app.Append(ref, copiedLabels, 0, ts.CreatedTimestamp, 0, nil, nil, zeroSampleOptions)
+					} else {
+						// Copy the label set because both TSDB and the active series tracker may retain it.
+						copiedLabels = mimirpb.CopyLabels(nonCopiedLabels)
+						ref, err = app.Append(0, copiedLabels, 0, ts.CreatedTimestamp, 0, nil, nil, zeroSampleOptions)
+					}
+					if err == nil {
+						stats.succeededSamplesCount++
+					} else if !errors.Is(err, storage.ErrDuplicateSampleForTimestamp) && !errors.Is(err, storage.ErrOutOfOrderSample) {
+						// According to OTel spec: https://opentelemetry.io/docs/specs/otel/metrics/data-model/#cumulative-streams-handling-unknown-start-time
+						// if the start time is unknown, then it should equal to the timestamp of the first sample,
+						// which will mean a created timestamp equal to the timestamp of the first sample for later
+						// samples. Thus we ignore if zero sample would cause duplicate.
+						// We also ignore out of order sample as created timestamp is out of order most of the time,
+						// except when written before the first sample.
+						errProcessor.ProcessErr(err, ts.CreatedTimestamp, ts.Labels)
+					}
+					ingestCreatedTimestamp = false // Only try to append created timestamp once per series.
+				}
+
+				// If the cached reference exists, we try to use it.
 				if ref != 0 {
-					_, err = app.Append(ref, copiedLabels, 0, ts.CreatedTimestamp, 0, nil, nil, zeroSampleOptions)
+					if _, err = app.Append(ref, copiedLabels, 0, s.TimestampMs, s.Value, nil, nil, appOptions); err == nil {
+						stats.succeededSamplesCount++
+						continue
+					}
 				} else {
 					// Copy the label set because both TSDB and the active series tracker may retain it.
 					copiedLabels = mimirpb.CopyLabels(nonCopiedLabels)
-					ref, err = app.Append(0, copiedLabels, 0, ts.CreatedTimestamp, 0, nil, nil, zeroSampleOptions)
-				}
-				if err == nil {
-					stats.succeededSamplesCount++
-				} else if !errors.Is(err, storage.ErrDuplicateSampleForTimestamp) && !errors.Is(err, storage.ErrOutOfOrderSample) {
-					// According to OTel spec: https://opentelemetry.io/docs/specs/otel/metrics/data-model/#cumulative-streams-handling-unknown-start-time
-					// if the start time is unknown, then it should equal to the timestamp of the first sample,
-					// which will mean a created timestamp equal to the timestamp of the first sample for later
-					// samples. Thus we ignore if zero sample would cause duplicate.
-					// We also ignore out of order sample as created timestamp is out of order most of the time,
-					// except when written before the first sample.
-					errProcessor.ProcessErr(err, ts.CreatedTimestamp, ts.Labels)
-				}
-				ingestCreatedTimestamp = false // Only try to append created timestamp once per series.
-			}
 
-			// If the cached reference exists, we try to use it.
-			if ref != 0 {
-				if _, err = app.Append(ref, copiedLabels, 0, s.TimestampMs, s.Value, nil, nil, appOptions); err == nil {
-					stats.succeededSamplesCount++
+					// Retain the reference in case there are multiple samples for the series.
+					if ref, err = app.Append(0, copiedLabels, 0, s.TimestampMs, s.Value, nil, nil, appOptions); err == nil {
+						stats.succeededSamplesCount++
+						continue
+					}
+				}
+
+				// If it's a soft error it will be returned back to the distributor later as a 400.
+				if errProcessor.ProcessErr(err, s.TimestampMs, ts.Labels) {
 					continue
 				}
-			} else {
-				// Copy the label set because both TSDB and the active series tracker may retain it.
-				copiedLabels = mimirpb.CopyLabels(nonCopiedLabels)
 
-				// Retain the reference in case there are multiple samples for the series.
-				if ref, err = app.Append(0, copiedLabels, 0, s.TimestampMs, s.Value, nil, nil, appOptions); err == nil {
-					stats.succeededSamplesCount++
-					continue
+				// Otherwise, return a 500.
+				return err
+			}
+			floats = floats[floatsEnd:]
+
+			histogramsEnd := len(histograms)
+			if len(floats) > 0 {
+				histogramsEnd = 0
+				for histogramsEnd < len(histograms) && histograms[histogramsEnd].Timestamp < floats[0].TimestampMs {
+					histogramsEnd++
 				}
 			}
 
-			// If it's a soft error it will be returned back to the distributor later as a 400.
-			if errProcessor.ProcessErr(err, s.TimestampMs, ts.Labels) {
-				continue
-			}
-
-			// Otherwise, return a 500.
-			return err
-		}
-
-		numNativeHistogramBuckets := -1
-		if nativeHistogramsIngestionEnabled {
-			for _, h := range ts.Histograms {
+			for _, h := range histograms[:histogramsEnd] {
 				var (
 					err error
 					ih  *histogram.Histogram
@@ -765,6 +788,11 @@ func (i *Ingester) pushSamplesToAppender(
 
 				return err
 			}
+			histograms = histograms[histogramsEnd:]
+		}
+
+		numNativeHistogramBuckets := -1
+		if nativeHistogramsIngestionEnabled {
 			numNativeHistograms := len(ts.Histograms)
 			if numNativeHistograms > 0 {
 				lastNativeHistogram := ts.Histograms[numNativeHistograms-1]
