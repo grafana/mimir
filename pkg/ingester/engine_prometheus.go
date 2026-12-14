@@ -221,6 +221,10 @@ func (e *prometheusEngine) ExemplarQuerier(ctx context.Context) (storage.Exempla
 // ReadRecord returns nil because the TSDB head only appends decoded series.
 func (e *prometheusEngine) ReadRecord([]byte, int) directIngestRecord { return nil }
 
+func (e *prometheusEngine) CostSamplingQueryable() (storage.SampleAndChunkQueryable, bool) {
+	return e.db.CostSamplingQueryable()
+}
+
 func (e *prometheusEngine) Ingest(ctx *ingestContext, timeseries []mimirpb.PreallocTimeseries) error {
 	i, userID, startAppend, stats := ctx.i, ctx.userID, ctx.startAppend, ctx.stats
 	spanlog := spanlogger.FromContext(ctx, i.logger)

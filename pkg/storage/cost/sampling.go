@@ -6,12 +6,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
+	"github.com/prometheus/prometheus/util/annotations"
 )
 
 // Budgets enforced by each backend sampling RPC. They bound the data read by
@@ -92,6 +95,58 @@ func (r *SamplingRequest) Validate() ([]*labels.Matcher, error) {
 // Check it before advancing a chunk iterator or fetching a chunk.
 func (r *SamplingResponse) HasBudget() bool {
 	return r.ChunksExamined < MaxChunks && r.ChunkBytes < MaxChunkBytes
+}
+
+// Merge combines additive measurements without claiming complete-series coverage.
+func (r *SamplingResponse) Merge(other *SamplingResponse) {
+	if other == nil {
+		return
+	}
+	r.Intervals += other.Intervals
+	r.IntervalMilliseconds += other.IntervalMilliseconds
+	r.Points += other.Points
+	r.PointCost += other.PointCost
+	r.SeriesExamined += other.SeriesExamined
+	r.ChunksExamined += other.ChunksExamined
+	r.ChunkBytes += other.ChunkBytes
+	r.Unsupported = r.Unsupported || other.Unsupported
+	r.Warnings = append(r.Warnings, other.Warnings...)
+	r.AvailableBlocks = append(r.AvailableBlocks, other.AvailableBlocks...)
+}
+
+// Validate checks a single backend response before merging it.
+func (r *SamplingResponse) Validate() error {
+	if r == nil || r.SeriesExamined > MaxSeries || r.ChunksExamined > MaxChunks || r.ChunkBytes > MaxChunkBytes || r.Points > r.ChunksExamined {
+		return errors.New("query cost sampling response exceeds backend budgets")
+	}
+	if math.IsNaN(r.IntervalMilliseconds) || math.IsInf(r.IntervalMilliseconds, 0) || r.IntervalMilliseconds < 0 ||
+		math.IsNaN(r.PointCost) || math.IsInf(r.PointCost, 0) || r.PointCost < 0 ||
+		(r.Points == 0 && r.PointCost > 0) || (r.Intervals == 0 && r.IntervalMilliseconds > 0) {
+		return errors.New("invalid query cost sampling measurements")
+	}
+	return nil
+}
+
+// Statistics returns measured averages and preserves fallback and storage warnings.
+func (r *SamplingResponse) Statistics() (storage.CostSamplingStats, annotations.Annotations, error) {
+	if r == nil {
+		return storage.CostSamplingStats{}, nil, nil
+	}
+	var warnings annotations.Annotations
+	for _, w := range r.Warnings {
+		warnings.Add(errors.New(w))
+	}
+	if r.Unsupported {
+		return storage.CostSamplingStats{}, warnings, storage.ErrCostSamplingUnsupported
+	}
+	var stats storage.CostSamplingStats
+	if r.Intervals > 0 {
+		stats.IntervalMilliseconds = r.IntervalMilliseconds / float64(r.Intervals)
+	}
+	if r.Points > 0 {
+		stats.AveragePointCost = r.PointCost / float64(r.Points)
+	}
+	return stats, warnings, nil
 }
 
 // Observe measures one chunk and decodes its samples up to the first in-window point.
