@@ -103,6 +103,23 @@ func (l *labelAccessQueryable) ChunkQuerier(mint, maxt int64) (storage.ChunkQuer
 	}, nil
 }
 
+// SampleQueryCost forwards bounded sampling only when no LBAC policies restrict
+// the tenant, so restricted series density is never sampled across policies.
+func (l *labelAccessQueryable) SampleQueryCost(ctx context.Context, mint, maxt int64, skipHistogramBuckets bool, matchers ...*labels.Matcher) (storage.CostSamplingStats, annotations.Annotations, error) {
+	sampler, ok := l.next.(storage.CostStatsQueryable)
+	if !ok {
+		return storage.CostSamplingStats{}, nil, storage.ErrCostSamplingUnsupported
+	}
+	selectors, err := (&labelAccessQuerier{logger: l.logger}).selectors(ctx)
+	if err != nil {
+		return storage.CostSamplingStats{}, nil, err
+	}
+	if len(selectors) > 0 {
+		return storage.CostSamplingStats{}, nil, storage.ErrCostSamplingUnsupported
+	}
+	return sampler.SampleQueryCost(ctx, mint, maxt, skipHistogramBuckets, matchers...)
+}
+
 type labelAccessQuerier struct {
 	querier      storage.Querier
 	labelQuerier storage.LabelQuerier // Separate field to allow reuse in labelAccessChunkQuerier

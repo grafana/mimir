@@ -801,3 +801,48 @@ func TestLabelAccessQuerier_LabelNames(t *testing.T) {
 		assert.Error(t, err)
 	})
 }
+
+type costSamplingStubQueryable struct {
+	storage.SampleAndChunkQueryable
+	calls int
+	stats storage.CostSamplingStats
+}
+
+func (q *costSamplingStubQueryable) SampleQueryCost(context.Context, int64, int64, bool, ...*labels.Matcher) (storage.CostSamplingStats, annotations.Annotations, error) {
+	q.calls++
+	return q.stats, nil, nil
+}
+
+func TestLabelAccessQueryable_SampleQueryCost(t *testing.T) {
+	const tenantID = "test"
+	want := storage.CostSamplingStats{IntervalMilliseconds: 15000, AveragePointCost: 4}
+
+	t.Run("no LBAC selectors forwards sampling", func(t *testing.T) {
+		next := &costSamplingStubQueryable{stats: want}
+		q := WrapQueryable(next, log.NewNopLogger())
+		ctx := user.InjectOrgID(shared.InjectLabelMatchersContext(t.Context(), nil), tenantID)
+		got, _, err := q.(storage.CostStatsQueryable).SampleQueryCost(ctx, 0, 60000, false)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Equal(t, 1, next.calls)
+	})
+
+	t.Run("active LBAC policy falls back to unsupported", func(t *testing.T) {
+		next := &costSamplingStubQueryable{stats: want}
+		q := WrapQueryable(next, log.NewNopLogger())
+		ctx := user.InjectOrgID(shared.InjectLabelMatchersContext(t.Context(), shared.LabelPolicySet{
+			tenantID: {newSingleLabelPolicy(labels.MatchEqual, "env", "prod")},
+		}), tenantID)
+		_, _, err := q.(storage.CostStatsQueryable).SampleQueryCost(ctx, 0, 60000, false)
+		require.ErrorIs(t, err, storage.ErrCostSamplingUnsupported)
+		require.Zero(t, next.calls)
+	})
+
+	t.Run("missing LBAC context errors", func(t *testing.T) {
+		next := &costSamplingStubQueryable{stats: want}
+		q := WrapQueryable(next, log.NewNopLogger())
+		_, _, err := q.(storage.CostStatsQueryable).SampleQueryCost(user.InjectOrgID(t.Context(), tenantID), 0, 60000, false)
+		require.Error(t, err)
+		require.Zero(t, next.calls)
+	})
+}
