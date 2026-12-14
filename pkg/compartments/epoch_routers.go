@@ -9,8 +9,9 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-// EpochRouters holds a Router for each compartment epoch, to find the read compartments of the
-// compartment epochs that the time range of a query overlaps.
+// EpochRouters holds a Router for each compartment epoch. It finds the read compartments of the
+// compartment epochs that the time range of a query overlaps, and the Router of the compartment
+// epoch of a sample timestamp.
 type EpochRouters struct {
 	epochs []routerWithStart
 }
@@ -59,6 +60,12 @@ func (r *EpochRouters) CompartmentsForMatchers(userID string, minT, maxT int64, 
 		}
 	}
 	return compartments
+}
+
+// RouterAt returns the Router of the compartment epoch that contains the timestamp t, in
+// milliseconds. It returns the same Router for all the timestamps of a compartment epoch.
+func (r *EpochRouters) RouterAt(t int64) *Router {
+	return r.epochs[r.epochAt(t)].router
 }
 
 // epochAt returns the index of the compartment epoch that contains the timestamp t, in milliseconds.
