@@ -484,7 +484,7 @@ func (a *engineAppender) appendFloat(ref storage.SeriesRef, lset promlabels.Labe
 	var err error
 	check := func(series *Series) bool {
 		isOOO, err = appendableFloat(lastOf(series, a.e.store), t, v, a.headMaxt, a.minValidTime, a.oooWindow)
-		return err == nil && !(isOOO && rejectOOO)
+		return err == nil && (!isOOO || !rejectOOO)
 	}
 	id := uint64(ref)
 	stale := value.IsStaleNaN(v)
@@ -576,7 +576,7 @@ func (a *engineAppender) appendHistogram(ref storage.SeriesRef, lset promlabels.
 	var isOOO bool
 	location, found := a.checkSeriesAt(id, func(series *Series) bool {
 		isOOO, err = appendableHistogram(lastOf(series, a.e.store), t, h, fh, a.headMaxt, a.minValidTime, a.oooWindow)
-		return err == nil && !(isOOO && rejectOOO)
+		return err == nil && (!isOOO || !rejectOOO)
 	})
 	if !found {
 		return 0, fmt.Errorf("series %d disappeared while appending", id)

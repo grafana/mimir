@@ -284,32 +284,6 @@ func (b *seriesByName) groupsByName() []uint32 {
 	return byName
 }
 
-// headMetricNames is the metric names of the shard's series window sees, in order, when it sees every head series:
-// from the name groups by name, rather than sorting them for each lookup.
-func (b *seriesByName) headMetricNames(window *labelWindow, limit int) []string {
-	byName := b.groupsByName()
-	size := len(byName)
-	if limit > 0 {
-		size = min(size, limit)
-	}
-	names := make([]string, 0, size)
-	for _, groupID := range byName {
-		if limit > 0 && len(names) >= limit {
-			break
-		}
-		entries := b.groups[groupID].entries
-		if len(entries) == 0 {
-			continue
-		}
-		// A group of only series that left the head has its name if the window sees one of them.
-		if b.headEvicted > 0 && int(groupID) < len(b.groupEvicted) && len(entries) <= int(b.groupEvicted[groupID]) && !window.includesAny(entries) {
-			continue
-		}
-		names = append(names, b.groupNames[groupID])
-	}
-	return names
-}
-
 // headLabelValuesWithEvicted is headLabelValues with the values of the series that left the head, for callers that
 // see them.
 func (b *seriesByName) headLabelValuesWithEvicted(id uint32, epoch uint64) (map[string]struct{}, bool) {

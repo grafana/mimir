@@ -4,7 +4,6 @@ package store
 
 import (
 	"context"
-	"fmt"
 	"sync/atomic"
 	"testing"
 
@@ -149,7 +148,7 @@ func BenchmarkIngestRecordMixed(b *testing.B) {
 	step, at := 0, 0
 	for range b.N {
 		if left, _ := appendRW2(b, engine, prepared[step%len(prepared)][at], sink); len(left) != batch/4 {
-			b.Fatal(fmt.Sprintf("%d left over", len(left)))
+			b.Fatalf("%d left over", len(left))
 		}
 		if at++; at == len(prepared[0]) {
 			at, step = 0, step+1

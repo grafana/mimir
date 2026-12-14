@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"unsafe"
 
 	"github.com/cespare/xxhash/v2"
 
@@ -40,7 +39,7 @@ type rw2Metadata struct {
 // rw2Source is the series of a remote write 2.0 record, read without decoding it into a request: the labels are
 // symbol references, which resolve against the common and per-record symbol tables.
 type rw2Source struct {
-	symbols []string
+	symbols mimirpb.RW2Symbols
 	// The references below offset are to common, the ones from it to symbols.
 	common   []string
 	offset   uint32
@@ -158,7 +157,7 @@ func (s *rw2Source) read(content []byte, common []string, offset uint32) error {
 		rest = next
 		switch {
 		case field == 4 && wire == 2:
-			s.symbols = append(s.symbols, unsafe.String(unsafe.SliceData(body), len(body)))
+			s.symbols.AppendBorrowed(body)
 		case field == 5 && wire == 2:
 			s.bodies = append(s.bodies, body)
 		case field == 2 && wire == 0:
@@ -178,7 +177,6 @@ func (s *rw2Source) read(content []byte, common []string, offset uint32) error {
 			return err
 		}
 	}
-	clear(s.bodies)
 	symbols := int(s.offset) + len(s.symbols)
 	s.nameIDs = slices.Grow(s.nameIDs[:0], symbols)[:symbols]
 	clear(s.nameIDs)
@@ -354,6 +352,7 @@ type RW2Record struct {
 }
 
 // ReadRW2 reads a record's content, whose symbol references below symbolOffset are to commonSymbols.
+// The caller must keep content immutable until Release and copy any strings it retains beyond that.
 func ReadRW2(content []byte, commonSymbols []string, symbolOffset uint32) (*RW2Record, error) {
 	source := rw2Sources.Get().(*rw2Source)
 	if err := source.read(content, commonSymbols, symbolOffset); err != nil {
@@ -366,6 +365,7 @@ func ReadRW2(content []byte, commonSymbols []string, symbolOffset uint32) (*RW2R
 func releaseRW2Source(source *rw2Source) {
 	// The strings refer to the content.
 	clear(source.symbols)
+	clear(source.bodies)
 	clear(source.metadata)
 	source.common, source.content = nil, nil
 	rw2Sources.Put(source)

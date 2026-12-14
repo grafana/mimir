@@ -839,22 +839,22 @@ func (b *coldBlock) matchedCachedIn(table *coldTenantIndex, tenant string, selec
 }
 
 // keepCandidates keeps a selector's candidates, with the table's candidates lock held.
-func (table *coldTenantIndex) keepCandidates(id uint64, cached *cachedCandidates) {
-	if len(table.candidatesCache) >= 2*maxCachedSelectorsPerBlock {
+func (t *coldTenantIndex) keepCandidates(id uint64, cached *cachedCandidates) {
+	if len(t.candidatesCache) >= 2*maxCachedSelectorsPerBlock {
 		kept := make(map[uint64]*cachedCandidates, maxCachedSelectorsPerBlock)
-		for key, entry := range table.candidatesCache {
+		for key, entry := range t.candidatesCache {
 			if len(kept) < maxCachedSelectorsPerBlock && entry.used.Load() {
 				entry.used.Store(false)
 				kept[key] = entry
 			}
 		}
-		table.candidatesCache = kept
+		t.candidatesCache = kept
 	}
-	if table.candidatesCache == nil {
+	if t.candidatesCache == nil {
 		// Not sized: most blocks keep a few selectors, which a small map finds in one probe.
-		table.candidatesCache = map[uint64]*cachedCandidates{}
+		t.candidatesCache = map[uint64]*cachedCandidates{}
 	}
-	table.candidatesCache[id] = cached
+	t.candidatesCache[id] = cached
 }
 
 // coldCandidatesStripes spreads counter writes across cache lines. Each lookup

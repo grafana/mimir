@@ -65,11 +65,6 @@ func (b *emulatedBlock) sameKind(other *emulatedBlock) bool {
 	return b.kind() == other.kind()
 }
 
-// overlaps is Prometheus's Block.OverlapsClosedInterval.
-func (b *emulatedBlock) overlaps(start, end int64) bool {
-	return b.minTime <= end && start < b.maxTime
-}
-
 func (b *emulatedBlock) holds(hash uint64) bool {
 	return containsHash(b.series, hash)
 }

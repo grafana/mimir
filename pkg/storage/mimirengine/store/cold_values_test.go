@@ -5,7 +5,6 @@ package store
 import (
 	"encoding/binary"
 	"fmt"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -23,33 +22,15 @@ func TestColdLabelValuesRespectTenantTimeAndBlockMembership(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, block.close()) })
-	table := block.tenant("a")
-	var all, selected, oldAlpha []uint64
-	for index := range table.seriesCount {
-		hash := block.labelsHash(table, index)
-		all = append(all, hash)
-		series := block.seriesIn(table, index)
-		id, _ := series.lookup("id")
-		if id == "alpha_old" || id == "beta" {
-			selected = append(selected, hash)
-		}
-		if id == "alpha_old" {
-			oldAlpha = append(oldAlpha, hash)
-		}
-	}
-	slices.Sort(all)
-	slices.Sort(selected)
 	for _, window := range []struct {
 		name       string
 		start, end int64
-		hashes     []uint64
 		want       []string
-		rangeOnly  bool
 	}{
-		{"range_all", 0, 100, nil, []string{"", "alpha", "beta", "gamma"}, true},
-		{"range_old", 0, 3, nil, []string{"", "alpha", "beta", "gamma"}, true},
-		{"range_new", 50, 60, nil, []string{"alpha"}, true},
-		{"range_gap", 10, 20, nil, nil, true},
+		{"range_all", 0, 100, []string{"", "alpha", "beta", "gamma"}},
+		{"range_old", 0, 3, []string{"", "alpha", "beta", "gamma"}},
+		{"range_new", 50, 60, []string{"alpha"}},
+		{"range_gap", 10, 20, nil},
 	} {
 		for _, matcher := range []LabelMatcher{
 			{Type: MatchEqual, Name: "pod", Value: "alpha"},
@@ -114,11 +95,6 @@ func TestColdLabelValuesVerifyPostingHashCollisions(t *testing.T) {
 			binary.LittleEndian.PutUint32(block.data[table.postingsTable+index*16+12:], offset)
 		}
 	}
-	var all []uint64
-	for index := range table.seriesCount {
-		all = append(all, block.labelsHash(table, index))
-	}
-	slices.Sort(all)
 	w := dataWindow(0, 10)
 	for _, matcher := range []LabelMatcher{
 		{Type: MatchEqual, Name: "pod", Value: "wanted"},
