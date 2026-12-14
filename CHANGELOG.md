@@ -26,6 +26,7 @@
 
 ### Mixin
 
+* [CHANGE] Alerts: Rewrite `MimirSchedulerQueriesStuck` to fire when the oldest request waiting in the query-scheduler queue has been waiting for more than 60 seconds, using the `cortex_query_scheduler_queue_max_wait_seconds` metric introduced in Mimir 3.2, instead of inferring stuck queries from a non-decreasing queue length. #16365
 * [FEATURE] Alerts: Add `MimirInconsistentCompartmentEpochs`, firing when Mimir instances in the same cluster export different `cortex_compartments_epochs_hash` values after a change of the compartment epochs has propagated. #17691 #17739
 * [ENHANCEMENT] Dashboards: Add the "Slab 2 age per pod" panel to the "Query-frontend – memcached-cardinality" row of the "Mimir / Queries" dashboard. The panel shows the age in seconds of the oldest item in slab class 2 of each memcached-cardinality instance. Use it to monitor how long the cache keeps cardinality estimates. #17677
 * [ENHANCEMENT] Dashboards: Add the experimental `/api/v1/search/metadata` endpoint to the "Overview" per-endpoint query breakdown. #17613
