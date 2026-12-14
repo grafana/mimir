@@ -95,6 +95,7 @@ type Report struct {
 	Replay      []float64            `json:"replay_seconds"`
 	WindowS     float64              `json:"window_seconds"`
 	Resources   []Resources          `json:"resources"`
+	Cases       []CaseReport         `json:"cases,omitempty"`
 	APIs        map[string]APIReport `json:"apis"`
 	Mismatches  []string             `json:"mismatch_examples,omitempty"`
 	// What the run was, when each of its phases was, and what it recorded over time.

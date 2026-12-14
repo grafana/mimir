@@ -135,8 +135,12 @@ func writeIndex(results string) error {
 // setupOf names what was run: runs of the same setup compare, the others less so.
 func setupOf(run RunSummary) string {
 	c := run.Config
-	return fmt.Sprintf("%d series, %d tenants, %s backfill, profile %s, query scale %s, %s",
-		run.Series, run.Tenants, c["backfill"], c["profile"], c["query_scale"], strings.Join(run.Ingesters, " vs "))
+	load := "query scale " + c["query_scale"]
+	if c["read_cases"] != "" {
+		load = "cases " + c["read_cases"] + " for " + c["case_duration"] + " each"
+	}
+	return fmt.Sprintf("%d series, %d tenants, %s backfill, profile %s, %s, %s",
+		run.Series, run.Tenants, c["backfill"], c["profile"], load, strings.Join(run.Ingesters, " vs "))
 }
 
 // benchRevision is the commit the bench was built from, which a binary built from the same tree has too.

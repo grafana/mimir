@@ -243,6 +243,9 @@ func (p *ingesterProcess) profile(kind, path string, seconds int) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("get %s: %s", kind, resp.Status)
+	}
 	f, err := os.Create(path)
 	if err != nil {
 		return err
@@ -329,13 +332,13 @@ func watchMain() bool {
 	}
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	done := make(chan bool, 1)
+	go func() { done <- cmd.Wait() == nil }()
 	ticker := time.NewTicker(time.Second)
 	for {
 		select {
-		case err := <-done:
-			if err != nil {
+		case success := <-done:
+			if !success {
 				os.Exit(1)
 			}
 			os.Exit(0)

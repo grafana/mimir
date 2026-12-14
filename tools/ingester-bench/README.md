@@ -69,6 +69,41 @@ For CPU numbers you can trust, run it on nodes whose kubelet has the static CPU 
 
 A run takes the backfill, the replay, the warmup and the window: about 1h15m with a 13h backfill and the defaults.
 
+## Isolate read cases
+
+Use `-read-cases=all` to run one case at a time. Select an RPC like `LabelNames` to run its cases,
+or pass a comma-separated list like `LabelValues/filtered,QueryStream/sharded` to repeat specific cases.
+`go run ./tools/ingester-bench -list-read-cases` prints the names.
+
+For example, compare the default TSDB and MimirEngine using a checkout that supports both engines.
+
+```sh
+IMAGE_REPO=registry.example.com/me/ingester-bench KUBE_CONTEXT=my-cluster NAMESPACE=my-namespace \
+  RESULTS=~/ingester-bench-results MIMIR_DIR=/path/to/mimir-with-both-engines \
+  CONFIG=tools/ingester-bench/mimir-engine.yaml tools/ingester-bench/run-in-kubernetes.sh \
+  -backfill=13h -read-cases=all -case-duration=1m
+```
+
+The bench backfills and replays once, warms up with ingestion alone and measures an ingest-only baseline.
+Each case then runs for `-case-duration` (default 1m), as does the baseline. The driver sends each request
+to all ingesters together and waits for all answers before sending the next request. The feed stays live.
+Retries wait until all cases finish. This mode replaces `-duration` and `-concurrency` and cannot use
+`-query-scale` or `-read-scales`. Without `-read-cases`, the bench runs the mixed workload.
+
+The cases use the largest synthetic tenant. Small reads cycle through the smaller half of its metrics.
+Large and sharded reads target its largest metric. Cross-metric reads omit the metric name.
+Recent reads cover five minutes, history covers all available data within retention and oldest reads
+cover the first five minutes of that history. Use a long enough backfill to exercise closed blocks.
+Label values include metric names and labels with one value per series slot. Cardinality cases separate
+active series from all series in memory.
+
+The driver logs timings and resource use after each case. The report highlights higher p99 latencies
+relative to A and pairs the slowest requests with the other ingesters' timings. Check the sample counts,
+errors and mismatches before interpreting ratios. CPU and allocation rates include ingestion and
+background work. Each case has its own CPU profiles, capped at half its duration.
+Use `-cpu-profile-seconds=0` to skip them in this mode. In `report.json`, `cases` holds the measurements
+in run order and `apis` holds latency and comparison results keyed by case name.
+
 ## Configuration
 
 `-config` takes YAML files, comma separated. Each applies over [`defaults.yaml`](defaults.yaml) and the files before it.

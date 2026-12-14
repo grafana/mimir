@@ -118,6 +118,15 @@ pre { white-space: pre-wrap; word-break: break-all; font-size: 11px; background:
   <h2>Summary of the measurement window</h2>
   <div class="tiles" id="tiles"></div>
 
+  <section id="case-results" hidden>
+    <h2>Isolated reads</h2>
+    <p class="muted">One read at a time. CPU and allocations include ingestion. With 100 or fewer timings, p99 equals the maximum.</p>
+    <div class="tablewrap"><table id="cases"></table></div>
+    <h2>Slowest requests by case</h2>
+    <p class="muted">Each row shows the same request on all ingesters. Expand a case to inspect its slowest reads.</p>
+    <div id="case-reads"></div>
+  </section>
+
   <h2>Resources over time</h2>
   <div class="legend" id="legend"></div>
   <div class="charts" id="resource-charts"></div>
@@ -240,7 +249,9 @@ pre { white-space: pre-wrap; word-break: break-all; font-size: 11px; background:
   const totalMismatch = Object.values(apis).reduce((s, a) => s + (a.mismatch || 0), 0);
   const totalCompared = Object.values(apis).reduce((s, a) => s + (a.compared || 0), 0);
   const totalErrors = Object.values(apis).reduce((s, a) => s + a.errors.reduce((x, y) => x + y, 0), 0);
-  tile('Persistent mismatches', fmt.count(totalMismatch), `of ${fmt.count(totalCompared)} compared reads`, totalMismatch ? 'bad' : 'good');
+  const unresolved = Object.values(apis).reduce((s, a) => s + a.compared - a.match - a.match_after_retry - a.mismatch, 0);
+  tile('Persistent mismatches', totalCompared ? fmt.count(totalMismatch) : '–', totalCompared ? `of ${fmt.count(totalCompared)} compared reads` : 'No answers compared', totalMismatch ? 'bad' : '');
+  if (unresolved) tile('Unresolved differences', fmt.count(unresolved), 'Retries did not complete', 'bad');
   tile('Read errors', fmt.count(totalErrors), L.join(', '), totalErrors ? 'bad' : 'good');
   others.forEach((i) => tile(`Replay ${L[i]}/A`, ratioText(ratio(R.replay_seconds[0], R.replay_seconds[i])), each((j) => fmt.seconds(R.replay_seconds[j]))));
 
@@ -287,7 +298,7 @@ pre { white-space: pre-wrap; word-break: break-all; font-size: 11px; background:
       const a = Math.max(p.start, t0), b = Math.min(p.end, t1);
       if (b <= a) return;
       svg.append(svgEl('rect', { x: x(a), y: T, width: Math.max(0.5, x(b) - x(a)), height: H - T - B, fill: p.name === 'window' ? css('--phase-window') : css('--phase') }));
-      if (x(b) - x(a) > 34) {
+      if (x(b) - x(a) > p.name.length * 6 + 8 && !(R.cases && p.name === 'window')) {
         const label = svgEl('text', { x: x(a) + 3, y: T + 9, class: 'phase-label' });
         label.textContent = p.name; svg.append(label);
       }
@@ -474,6 +485,40 @@ pre { white-space: pre-wrap; word-break: break-all; font-size: 11px; background:
   const mismatchHeads = others.length > 1 ? others.map((i) => `Mismatch ${L[i]}`) : [];
   const quantiles = [['p50', 'P50'], ['p90', 'P90'], ['p99', 'P99'], ['p99.9', 'P999'], ['Max', 'Max']];
   const bad = (v) => ({ text: v, attrs: v ? { class: 'bad' } : {} });
+  if (R.cases?.length) {
+    document.getElementById('case-results').hidden = false;
+    const rows = [];
+    for (const c of R.cases) {
+      const x = apis[c.name];
+      const latency = x?.latency_ms || [];
+      const times = (key) => L.map((_, i) => latency[i]?.Count ? fmt.ms(latency[i][key]) : '–');
+      const ratios = others.map((i) => {
+        const r = latency[0]?.Count && latency[i]?.Count ? ratio(latency[0].P99, latency[i].P99) : null;
+        return { text: ratioText(r), attrs: r > 1 ? { class: 'bad' } : {} };
+      });
+      const profiles = el('span');
+      (c.cpu_profiles || []).forEach((path, i) => {
+        if (path && /^cpu-[a-zA-Z0-9_-]+[.]pb[.]gz$/.test(path)) profiles.append(el('a', { href: path, download: path }, L[i]), ' ');
+      });
+      rows.push([c.name, ...L.map((_, i) => latency[i]?.Count ?? '–'), ...times('P50'), ...times('P99'), ...ratios,
+        ...c.cpu_cores.map(fmt.cores), ...c.alloc_bytes_per_second.map(fmt.rate_bytes), profiles]);
+      if (!x) continue;
+      const details = el('details');
+      details.append(el('summary', {}, c.name));
+      document.getElementById('case-reads').append(details);
+      (x.slowest || []).forEach((reads, i) => {
+        if (!reads?.length) return;
+        const id = 'paired-' + rows.length + '-' + i;
+        const wrap = el('div', { class: 'tablewrap' });
+        wrap.append(el('table', { id }));
+        details.append(wrap);
+        table(id, [...L, 'Slowest on ' + L[i]], reads.map((r) =>
+          [...r.ms.map(fmt.ms), { text: r.request, attrs: { class: 'wrap' } }]));
+      });
+    }
+    table('cases', ['Case', ...per('Timed'), ...per('p50'), ...per('p99'), ...ratioHeads.map((r) => 'p99 ' + r),
+      ...per('CPU cores'), ...per('Allocated'), 'CPU profiles'], rows);
+  }
   table('apis', ['API', 'Sent', 'Compared', 'Mismatch', ...mismatchHeads, 'Match after retry', 'Too large', 'Dropped', ...per('Errors'),
     ...quantiles.flatMap(([label]) => per(label)), 'Items per read'],
     apiOrder.map((a) => {
@@ -493,6 +538,8 @@ pre { white-space: pre-wrap; word-break: break-all; font-size: 11px; background:
 
   const mm = document.getElementById('mismatches');
   if ((R.mismatch_examples || []).length) R.mismatch_examples.forEach((m) => mm.append(el('pre', {}, m)));
+  else if (!totalCompared) mm.append(el('p', { class: 'muted' }, 'No answers compared.'));
+  else if (unresolved) mm.append(el('p', { class: 'bad' }, 'Some differences could not be rechecked.'));
   else mm.append(el('p', { class: 'good' }, 'No persistent mismatch.'));
 
   table('config', ['Setting', 'Value'], Object.keys(R.config || {}).sort().map((k) => [k, { text: R.config[k], attrs: { class: 'wrap' } }]));

@@ -57,6 +57,8 @@ type config struct {
 	oooWindow         time.Duration
 	queryScale        float64
 	readScales        string
+	readCases         string
+	caseDuration      time.Duration
 	compareFraction   float64
 	concurrency       int
 	out               string
@@ -87,6 +89,9 @@ func main() {
 	flag.DurationVar(&cfg.retention, "retention", 13*time.Hour, "TSDB retention of the ingesters, and how far back reads go.")
 	flag.DurationVar(&cfg.oooWindow, "out-of-order-window", 2*time.Hour, "Out-of-order window of the tenants.")
 	flag.Float64Var(&cfg.queryScale, "query-scale", 1, "Factor of the profile's read rates.")
+	flag.StringVar(&cfg.readCases, "read-cases", "", "Run all, comma-separated RPCs or RPC/case names in sequence with one read in flight per ingester.")
+	flag.DurationVar(&cfg.caseDuration, "case-duration", time.Minute, "Time per isolated case, including a separate ingest-only baseline. Replaces -duration with -read-cases.")
+	listCases := flag.Bool("list-read-cases", false, "List isolated read cases and exit.")
 	flag.StringVar(&cfg.readScales, "read-scales", "", "Factors of some reads' rates on top of -query-scale, such as LabelNamesAndValues=50,QueryStream=0: a short run of a small ingester sends a few of the rare reads otherwise.")
 	flag.Float64Var(&cfg.compareFraction, "compare-fraction", 1, "Share of the reads whose responses are compared; all are sent and timed. Comparing takes the bench more CPU than reading takes the ingesters, so at high read rates comparing them all makes the bench the bottleneck.")
 	flag.IntVar(&cfg.concurrency, "concurrency", 256, "Reads in flight at most; reads beyond are dropped and counted.")
@@ -109,6 +114,14 @@ func main() {
 	installPath := flag.String("install", "", "Copy the bench's binary to this path, for containers of other images to run, instead of running a bench.")
 	execSpecPath := flag.String("exec", "", "Run the ingester of the spec file the bench writes with -external, once it's there, instead of a bench.")
 	if err := flagext.ParseFlagsWithoutArguments(flag.CommandLine); err != nil {
+		log.Fatal(err)
+	}
+	if *listCases {
+		fmt.Println(strings.Join(readCases, "\n"))
+		return
+	}
+	cases, err := selectCases(cfg)
+	if err != nil {
 		log.Fatal(err)
 	}
 	if *execSpecPath != "" {
@@ -150,12 +163,12 @@ func main() {
 	log.SetFlags(log.Ltime)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, cfg); err != nil {
+	if err := run(ctx, cfg, cases); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(parent context.Context, cfg config) (err error) {
+func run(parent context.Context, cfg config, cases []string) (err error) {
 	// A run without its feed would measure idle ingesters: the feed failing ends it, with the feed's error.
 	ctx, failRun := context.WithCancelCause(parent)
 	defer func() {
@@ -321,7 +334,12 @@ func run(parent context.Context, cfg config) (err error) {
 	}
 
 	gen := newQueryGen(w, profile.Queries, cfg.retention.Milliseconds(), func() int64 { return dataStart }, func() int64 { return time.Now().UnixMilli() })
-	rates := gen.rates(cfg.queryScale)
+	var rates map[string]float64
+	if len(cases) == 0 {
+		rates = gen.rates(cfg.queryScale)
+	} else {
+		cfg.concurrency = 1
+	}
 	for _, item := range strings.Split(cfg.readScales, ",") {
 		if item == "" {
 			continue
@@ -337,7 +355,11 @@ func run(parent context.Context, cfg config) (err error) {
 	for rpc, rate := range rates {
 		rateList = append(rateList, fmt.Sprintf("%s %.2f/s", rpc, rate))
 	}
-	log.Printf("reads: %s", strings.Join(rateList, ", "))
+	if len(cases) > 0 {
+		log.Printf("isolated reads: %s", strings.Join(cases, ", "))
+	} else {
+		log.Printf("reads: %s", strings.Join(rateList, ", "))
+	}
 	retryDelay := time.Duration(max(profile.Series.LateMaxSeconds, 60))*time.Second + 30*time.Second
 	d := newDriver(gen, f, ingesters, cfg.concurrency, retryDelay)
 	slowLog, err := os.Create(filepath.Join(cfg.out, "slow.log"))
@@ -350,7 +372,10 @@ func run(parent context.Context, cfg config) (err error) {
 	d.compareFraction = cfg.compareFraction
 	readCtx, stopReads := context.WithCancelCause(ctx)
 	defer stopReads(nil)
-	go d.run(readCtx, ctx, rates, cfg.seed)
+	var reads sync.WaitGroup
+	if len(cases) == 0 {
+		reads.Go(func() { d.run(readCtx, ctx, rates, cfg.seed) })
+	}
 	// From the first read: the ingesters' memory, and their heap every two minutes, to see what grows even if one
 	// runs out of memory before the window.
 	go watchIngesters(readCtx, ingesters, cfg.out)
@@ -370,22 +395,31 @@ func run(parent context.Context, cfg config) (err error) {
 	var samplerWG sync.WaitGroup
 	samplerWG.Add(1)
 	go func() { defer samplerWG.Done(); s.run(sampleCtx, 10*time.Second) }()
-	log.Printf("measuring for %s", cfg.duration)
-	if !sleep(ctx, cfg.duration/2) {
-		return ctx.Err()
-	}
+	var caseReports []CaseReport
 	var profileWG sync.WaitGroup
-	for i, ing := range ingesters {
-		profileWG.Add(1)
-		go func() {
-			defer profileWG.Done()
-			if err := ing.profile("profile", filepath.Join(cfg.out, fmt.Sprintf("cpu-%c.pb.gz", 'a'+i)), cfg.cpuProfileSeconds); err != nil {
-				log.Printf("%s CPU profile: %v", ing.name, err)
-			}
-		}()
-	}
-	if !sleep(ctx, cfg.duration-cfg.duration/2) {
-		return ctx.Err()
+	if len(cases) > 0 {
+		d.retryGate = make(chan struct{})
+		caseReports, err = d.runCases(ctx, cfg, cases)
+		if err != nil {
+			return err
+		}
+	} else {
+		log.Printf("measuring for %s", cfg.duration)
+		if !sleep(ctx, cfg.duration/2) {
+			return ctx.Err()
+		}
+		for i, ing := range ingesters {
+			profileWG.Add(1)
+			go func() {
+				defer profileWG.Done()
+				if err := ing.profile("profile", filepath.Join(cfg.out, fmt.Sprintf("cpu-%c.pb.gz", 'a'+i)), cfg.cpuProfileSeconds); err != nil {
+					log.Printf("%s CPU profile: %v", ing.name, err)
+				}
+			}()
+		}
+		if !sleep(ctx, cfg.duration-cfg.duration/2) {
+			return ctx.Err()
+		}
 	}
 	stopSampling(nil)
 	samplerWG.Wait()
@@ -400,9 +434,16 @@ func run(parent context.Context, cfg config) (err error) {
 	}
 	profileWG.Wait()
 	stopReads(nil)
+	reads.Wait()
 	log.Printf("waiting for the retries of the reads that differed")
 	retriesStart := time.Now()
+	if d.retryGate != nil {
+		close(d.retryGate)
+	}
 	d.pending.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	rec.phase("retries", retriesStart, time.Now())
 	stopRecording(nil)
 	recordWG.Wait()
@@ -412,7 +453,7 @@ func run(parent context.Context, cfg config) (err error) {
 
 	report := Report{
 		Ingesters: names, Series: w.totalSeries(), Tenants: len(w.tenants), Replay: replay, WindowS: s.endAt.Sub(s.startAt).Seconds(),
-		SamplesPerS: samplesPerSecond(w), APIs: d.apiReports(), Mismatches: d.examples, Resources: make([]Resources, len(ingesters)),
+		SamplesPerS: samplesPerSecond(w), APIs: d.apiReports(), Cases: caseReports, Mismatches: d.examples, Resources: make([]Resources, len(ingesters)),
 		Config: runConfig(cfg, specs, ingesters, profile, rates), Started: backfillStart.Unix(), Phases: phases, Timeline: timeline, SlowReads: d.slowReads(),
 	}
 	for i := range ingesters {
@@ -482,6 +523,14 @@ func runConfig(cfg config, specs []ingesterSpec, ingesters []*ingesterProcess, p
 		"profile": cmp.Or(filepath.Base(cfg.profile), "built-in"), "query_shapes": fmt.Sprint(len(profile.Queries.Shapes)),
 		"external":       fmt.Sprint(cfg.external != ""),
 		"bench_revision": benchRevision(),
+	}
+	if cfg.readCases != "" {
+		out["read_cases"] = cfg.readCases
+		out["case_duration"] = cfg.caseDuration.String()
+		delete(out, "duration")
+		delete(out, "concurrency")
+		delete(out, "query_scale")
+		delete(out, "read_scales")
 	}
 	for i, spec := range specs {
 		id := string(rune('a' + i))

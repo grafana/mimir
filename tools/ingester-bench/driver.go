@@ -26,7 +26,9 @@ type driver struct {
 	slots      chan struct{}
 	timeout    time.Duration
 	retryDelay time.Duration
-	retries    int
+	// Rechecking differences during another isolated case would contaminate its profile.
+	retryGate chan struct{}
+	retries   int
 	// The share of reads whose responses are compared.
 	compareFraction float64
 	// Offsets of reads are this old, so that the ingesters already consumed them and reads don't wait.
@@ -286,6 +288,19 @@ func (d *driver) compare(ctx context.Context, req *request, before []map[uint64]
 			case <-time.After(d.retryDelay):
 			case <-ctx.Done():
 				return
+			}
+			if d.retryGate != nil {
+				select {
+				case <-d.retryGate:
+				case <-ctx.Done():
+					return
+				}
+				select {
+				case d.slots <- struct{}{}:
+					defer func() { <-d.slots }()
+				case <-ctx.Done():
+					return
+				}
 			}
 			d.compare(ctx, req, diffs, attempt+1)
 		}()

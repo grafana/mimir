@@ -211,10 +211,8 @@ func drawShape(r *rand.Rand, rpc string, d *ShapeProfile, matchers []ClassMatche
 // next returns a request of the RPC, or nil when the shape drawn reads nothing the ingesters have.
 func (g *queryGen) next(r *rand.Rand, rpc string) *request {
 	t := g.world.tenants[weightedIndex(r, g.tenantWeights)]
-	req := &request{api: rpc, tenant: t.id}
 	if rpc == "UserStats" {
-		req.userStats = &client.UserStatsRequest{}
-		return req
+		return newRead(rpc, t.id, 0, 0, nil, "", 0)
 	}
 	s := g.shape(r, rpc)
 	now := g.now()
@@ -231,20 +229,37 @@ func (g *queryGen) next(r *rand.Rand, rpc string) *request {
 	m := g.metricFor(r, t, target)
 	matchers := g.matchers(r, t, m, sel)
 	start := max(g.dataStart(), end-s.RangeMs-sel.RangeMs-5*60_000)
+	var label string
+	var method client.CountMethod
 	switch rpc {
 	case "QueryStream":
 		if s.Sharded > 0 {
 			matchers = append(matchers, &client.LabelMatcher{Type: client.EQUAL, Name: "__query_shard__", Value: fmt.Sprintf("%d_of_%d", r.IntN(s.Sharded)+1, s.Sharded)})
 		}
+	case "LabelValues", "LabelValuesCardinality":
+		label = g.labelOf(r, m)
+	}
+	if rpc == "LabelNamesAndValues" || rpc == "LabelValuesCardinality" {
+		method = countMethod(r)
+	}
+	return newRead(rpc, t.id, start, end, matchers, label, method)
+}
+
+func newRead(rpc, tenant string, start, end int64, matchers []*client.LabelMatcher, label string, method client.CountMethod) *request {
+	req := &request{api: rpc, tenant: tenant}
+	switch rpc {
+	case "UserStats":
+		req.userStats = &client.UserStatsRequest{}
+	case "QueryStream":
 		req.query = &client.QueryRequest{StartTimestampMs: start, EndTimestampMs: end, Matchers: matchers, StreamingChunksBatchSize: 256}
 	case "ActiveSeries":
 		req.activeSeries = &client.ActiveSeriesRequest{Matchers: matchers, Type: client.SERIES}
 	case "LabelNamesAndValues":
-		req.namesAndValues = &client.LabelNamesAndValuesRequest{Matchers: matchers, CountMethod: countMethod(r)}
+		req.namesAndValues = &client.LabelNamesAndValuesRequest{Matchers: matchers, CountMethod: method}
 	case "LabelValuesCardinality":
-		req.cardinality = &client.LabelValuesCardinalityRequest{LabelNames: []string{g.labelOf(r, m)}, Matchers: matchers, CountMethod: countMethod(r)}
+		req.cardinality = &client.LabelValuesCardinalityRequest{LabelNames: []string{label}, Matchers: matchers, CountMethod: method}
 	case "LabelValues":
-		req.labelValues = &client.LabelValuesRequest{LabelName: g.labelOf(r, m), StartTimestampMs: start, EndTimestampMs: end, Matchers: &client.LabelMatchers{Matchers: matchers}}
+		req.labelValues = &client.LabelValuesRequest{LabelName: label, StartTimestampMs: start, EndTimestampMs: end, Matchers: &client.LabelMatchers{Matchers: matchers}}
 	case "LabelNames":
 		req.labelNames = &client.LabelNamesRequest{StartTimestampMs: start, EndTimestampMs: end, Matchers: &client.LabelMatchers{Matchers: matchers}}
 	case "MetricsForLabelMatchers":

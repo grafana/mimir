@@ -22,16 +22,17 @@ NAME="${NAME:-ingester-bench}"
 
 cd "$(git rev-parse --show-toplevel)"
 dir=tools/ingester-bench
-revision="$(git rev-parse --short=10 HEAD)$(git diff --quiet || echo -dirty)"
+MIMIR_DIR="${MIMIR_DIR:-.}"
+revision="$(git -C "$MIMIR_DIR" rev-parse --short=10 HEAD)$(git -C "$MIMIR_DIR" diff --quiet HEAD || echo -dirty)"
 k() { kubectl --context "$KUBE_CONTEXT" -n "$NAMESPACE" "$@"; }
 
 # The configuration, merged, for the driver: before building, so that a wrong one fails the run right away.
 metadata="$(mktemp)"
 mkdir -p "$metadata.config"
-go run ./tools/ingester-bench -config="$dir/kubernetes.yaml${CONFIG:+,$CONFIG}" -print-config > "$metadata.config/config.json"
+go run ./tools/ingester-bench -config="$dir/kubernetes.yaml${CONFIG:+,$CONFIG}" "$@" -print-config > "$metadata.config/config.json"
 
 echo "building $IMAGE_REPO:$revision"
-GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o "$dir/mimir" -ldflags "-X github.com/grafana/mimir/pkg/util/version.Revision=$revision" ./cmd/mimir
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -C "$MIMIR_DIR" -o "$PWD/$dir/mimir" -ldflags "-X github.com/grafana/mimir/pkg/util/version.Revision=$revision" ./cmd/mimir
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o "$dir/ingester-bench" ./tools/ingester-bench
 docker buildx build -o type=registry --metadata-file "$metadata" --platform linux/amd64 -t "$IMAGE_REPO:$revision" "$dir"
 digest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$metadata")"
@@ -70,8 +71,8 @@ if profile:
 if selector:
     key, value = selector.split('=', 1)
     s = s.replace('      shareProcessNamespace: true\n', f'      shareProcessNamespace: true\n      nodeSelector: {{ {key}: {value} }}\n')
-for flag in extra:
-    s = s.replace('            - -hold=1h\n', f'            - -hold=1h\n            - {flag}\n', 1)
+# Extra flags override even the last default, -compare-fraction.
+s = s.replace('          # The in-process Kafka', ''.join(f'            - {json.dumps(flag)}\n' for flag in extra) + '          # The in-process Kafka', 1)
 print(s)
 PY
 k delete job "$NAME" --ignore-not-found --wait=true
@@ -106,5 +107,17 @@ done
 for file in report.html slow.log {cpu,heap,allocs}-{a,b,c,d}.pb.gz; do
   curl -sf -o "$out/$file" "http://localhost:28090/$file" || true
 done
+# Collect the profiles for the selected cases, including the ingest-only baseline.
+while read -r file; do
+  curl -sf -o "$out/$file" "http://localhost:28090/$file" || echo "missing profile: $file" >&2
+done < <(python3 - "$out/report.json" <<'PYPROFILES'
+import json, re, sys
+report = json.load(open(sys.argv[1]))
+for case in report.get('cases', []):
+    for file in case.get('cpu_profiles', []):
+        if re.fullmatch(r'cpu-[a-zA-Z0-9_-]+\.pb\.gz', file):
+            print(file)
+PYPROFILES
+)
 go run ./tools/ingester-bench -results="$RESULTS" -add-result="$out/report.json"
 k delete job "$NAME" --wait=false
