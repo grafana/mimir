@@ -1306,20 +1306,66 @@ func firstSeriesTimestamp(r *PrometheusResponse) int64 {
 	return t
 }
 
+// matrixMerge merges the series of the given matrix responses, which must be sorted by time
+// (earliest first). Samples at timestamps already present in a previous response are dropped.
+//
+// The merged result may alias the samples of the input responses: the input samples are never
+// modified, and a series' samples are only copied when they have to be combined with those of
+// another response. The returned series are sorted by labels.
 func matrixMerge(resps []*PrometheusResponse) []SampleStream {
-	output := map[string]*SampleStream{}
+	// Fast path: a single response whose series are already sorted and unique (the common case, e.g. an
+	// unsplit query or a cache hit) has nothing to merge.
+	if single := singleMatrixResponse(resps); single != nil && matrixSortedAndUnique(single.Data.Result) {
+		return single.Data.Result
+	}
+
+	numSeries := 0
 	for _, resp := range resps {
+		if resp.Data != nil {
+			numSeries = max(numSeries, len(resp.Data.Result))
+		}
+	}
+
+	var (
+		index  = make(map[string]int, numSeries)
+		result = make([]SampleStream, 0, numSeries)
+		// ownedSamples and ownedHistograms track whether the corresponding slice of result[i] was allocated
+		// by this function (and so can be appended to) or still aliases an input response (and so must be
+		// copied before being appended to).
+		ownedSamples    = make([]bool, 0, numSeries)
+		ownedHistograms = make([]bool, 0, numSeries)
+		keyBuf          = make([]byte, 0, 256)
+	)
+
+	for respIdx, resp := range resps {
 		if resp.Data == nil {
 			continue
 		}
+		// Used to size the slices we copy into, assuming the remaining responses carry as many
+		// samples as the current one.
+		remaining := len(resps) - respIdx
+
 		for _, stream := range resp.Data.Result {
-			metric := mimirpb.FromLabelAdaptersToKeyString(stream.Labels)
-			existing, ok := output[metric]
-			if !ok {
-				existing = &SampleStream{
-					Labels: stream.Labels,
-				}
+			// Same format as mimirpb.FromLabelAdaptersToKeyString, but reusing a buffer: looking up the
+			// map with string(keyBuf) doesn't allocate, and we only materialize the key for new series.
+			keyBuf = keyBuf[:0]
+			for i := range stream.Labels {
+				keyBuf = append(keyBuf, '\xff')
+				keyBuf = append(keyBuf, stream.Labels[i].Name...)
+				keyBuf = append(keyBuf, '\xff')
+				keyBuf = append(keyBuf, stream.Labels[i].Value...)
 			}
+
+			idx, ok := index[string(keyBuf)]
+			if !ok {
+				idx = len(result)
+				index[string(keyBuf)] = idx
+				result = append(result, SampleStream{Labels: stream.Labels})
+				ownedSamples = append(ownedSamples, false)
+				ownedHistograms = append(ownedHistograms, false)
+			}
+			existing := &result[idx]
+
 			// We need to make sure we don't repeat samples. This causes some visualisations to be broken in Grafana.
 			// The prometheus API is inclusive of start and end timestamps.
 			if len(existing.Samples) > 0 && len(stream.Samples) > 0 {
@@ -1333,7 +1379,7 @@ func matrixMerge(resps []*PrometheusResponse) []SampleStream {
 					stream.Samples = sliceFloatSamples(stream.Samples, existingEndTs)
 				} // else there is no overlap, yay!
 			}
-			existing.Samples = append(existing.Samples, stream.Samples...)
+			existing.Samples, ownedSamples[idx] = appendSamples(existing.Samples, stream.Samples, ownedSamples[idx], remaining)
 
 			if len(existing.Histograms) > 0 && len(stream.Histograms) > 0 {
 				existingEndTs := existing.Histograms[len(existing.Histograms)-1].TimestampMs
@@ -1346,15 +1392,8 @@ func matrixMerge(resps []*PrometheusResponse) []SampleStream {
 					stream.Histograms = sliceHistogramSamples(stream.Histograms, existingEndTs)
 				} // else there is no overlap, yay!
 			}
-			existing.Histograms = append(existing.Histograms, stream.Histograms...)
-
-			output[metric] = existing
+			existing.Histograms, ownedHistograms[idx] = appendSamples(existing.Histograms, stream.Histograms, ownedHistograms[idx], remaining)
 		}
-	}
-
-	result := make([]SampleStream, 0, len(output))
-	for _, s := range output {
-		result = append(result, *s)
 	}
 
 	slices.SortFunc(result, func(a, b SampleStream) int {
@@ -1362,6 +1401,55 @@ func matrixMerge(resps []*PrometheusResponse) []SampleStream {
 	})
 
 	return result
+}
+
+// appendSamples appends src to dst and returns the result, along with whether the returned slice is owned by
+// the caller (i.e. it can be appended to without modifying the memory of any input response).
+//
+// If dst isn't owned, it's never appended to in place: either src is returned as is (when dst is empty), or both
+// are copied into a new slice sized for `remaining` further slices like src.
+func appendSamples[T any](dst, src []T, dstOwned bool, remaining int) ([]T, bool) {
+	if len(src) == 0 {
+		return dst, dstOwned
+	}
+	if len(dst) == 0 {
+		return src, false
+	}
+	if !dstOwned {
+		merged := make([]T, len(dst), len(dst)+len(src)*remaining)
+		copy(merged, dst)
+		dst = merged
+	}
+	return append(dst, src...), true
+}
+
+// singleMatrixResponse returns the only response with data, or nil if there isn't exactly one
+// (or if it has no series).
+func singleMatrixResponse(resps []*PrometheusResponse) *PrometheusResponse {
+	var single *PrometheusResponse
+	for _, resp := range resps {
+		if resp.Data == nil {
+			continue
+		}
+		if single != nil {
+			return nil
+		}
+		single = resp
+	}
+	if single == nil || len(single.Data.Result) == 0 {
+		return nil
+	}
+	return single
+}
+
+// matrixSortedAndUnique returns whether the series are in strictly increasing label order.
+func matrixSortedAndUnique(series []SampleStream) bool {
+	for i := 1; i < len(series); i++ {
+		if mimirpb.CompareLabelAdapters(series[i-1].Labels, series[i].Labels) >= 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // sliceFloatSamples assumes given samples are sorted by timestamp in ascending order and
