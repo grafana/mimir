@@ -57,8 +57,16 @@ service CompactorScheduler {
   rpc UpdateBackfillJob(UpdateBackfillJobRequest) returns (UpdateJobResponse);
 }
 
+enum Lane {
+  LANE_UNKNOWN = 0;
+  LANE_COMPACTION = 1;
+  LANE_PLAN = 2;
+  LANE_BACKFILL_PHASE_PLAN = 3;
+  LANE_BACKFILL_WORK = 4;
+}
+
 message LaneRequest {
-  JobType job_type = 1;
+  Lane lane = 1;
 }
 
 message LeaseJobRequest {

@@ -313,18 +313,18 @@ func TestScheduler_BackfillLifecycle(t *testing.T) {
 			require.NoError(t, scheduler.tenantDiscoverer.discoverTenants(t.Context()))
 			scheduler.rotator.Maintenance(t.Context(), false, true)
 
-			lease := func(jobType compactorschedulerpb.JobType) *compactorschedulerpb.LeaseJobResponse {
+			lease := func(l compactorschedulerpb.Lane) *compactorschedulerpb.LeaseJobResponse {
 				t.Helper()
 				resp, err := scheduler.LeaseJob(t.Context(), &compactorschedulerpb.LeaseJobRequest{
 					WorkerId:     "worker",
-					LaneRequests: []*compactorschedulerpb.LaneRequest{{JobType: jobType}},
+					LaneRequests: []*compactorschedulerpb.LaneRequest{{Lane: l}},
 				})
 				require.NoError(t, err)
 				return resp
 			}
 
 			// Lease the backfill phase plan job and return fake results for it
-			planLease := lease(compactorschedulerpb.JOB_TYPE_BACKFILL_PHASE_PLANNING)
+			planLease := lease(compactorschedulerpb.LANE_BACKFILL_PHASE_PLAN)
 			require.Equal(t, backfillPhasePlanJobId, planLease.Key.Id)
 			tc.planned.Key = planLease.Key
 			tc.planned.Tenant = tenant
@@ -333,14 +333,14 @@ func TestScheduler_BackfillLifecycle(t *testing.T) {
 
 			// Lease the fake results back out and complete them
 			jobType := tc.expectedSpec.JobType
-			planned := lease(jobType)
+			planned := lease(compactorschedulerpb.LANE_BACKFILL_WORK)
 			require.Equal(t, tc.expectedID, planned.Key.Id)
 			require.Equal(t, tc.expectedSpec, planned.Spec)
 			tc.complete(t, scheduler, planned.Key)
 			require.Equal(t, 1.0, prom_testutil.ToFloat64(scheduler.metrics.jobsCompleted.WithLabelValues(jobTypeLabel(jobType))))
 
 			// Lease again and expect an empty result
-			planned = lease(jobType)
+			planned = lease(compactorschedulerpb.LANE_BACKFILL_WORK)
 			require.Nil(t, planned.Key)
 			require.Nil(t, planned.Spec)
 		})
@@ -361,7 +361,7 @@ func TestScheduler_PlannedJobs_BackfillUnchanged(t *testing.T) {
 
 	planLease, err := scheduler.LeaseJob(t.Context(), &compactorschedulerpb.LeaseJobRequest{
 		WorkerId:     "worker",
-		LaneRequests: []*compactorschedulerpb.LaneRequest{{JobType: compactorschedulerpb.JOB_TYPE_BACKFILL_PHASE_PLANNING}},
+		LaneRequests: []*compactorschedulerpb.LaneRequest{{Lane: compactorschedulerpb.LANE_BACKFILL_PHASE_PLAN}},
 	})
 	require.NoError(t, err)
 	require.Equal(t, backfillPhasePlanJobId, planLease.Key.Id)
