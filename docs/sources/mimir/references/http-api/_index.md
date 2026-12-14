@@ -877,7 +877,7 @@ If the request fails with HTTP 400, the error message names the unknown paramete
 These requests return an HTTP 400:
 
 - A request without a `search` expression, or with an empty one.
-- A request with a `search` expression that isn't valid, or with a term that contains a newline.
+- A request with a `search` expression that isn't valid or isn't valid UTF-8, or with a term that contains a newline.
 - A request with an `algorithm` other than `substring`, or a `sort_by` other than `alpha`.
 - A request with a `case_sensitive`, `sort_dir`, `limit`, or `batch_size` value that isn't valid.
 - A request with a `limit` larger than `-querier.max-search-limit`, when `-querier.max-search-limit` is positive.

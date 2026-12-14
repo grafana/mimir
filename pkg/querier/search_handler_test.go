@@ -3161,6 +3161,10 @@ func TestSearchMetadataHandler_BadRequest(t *testing.T) {
 			query:   "search=a%20b",
 			wantErr: `invalid search: search expression: unexpected term "b" at position 2`,
 		},
+		"search is not UTF-8": {
+			query:   "search=%FF",
+			wantErr: "invalid search: not valid UTF-8",
+		},
 		"invalid algorithm": {
 			query:   "search=a&algorithm=subsequence",
 			wantErr: `invalid algorithm "subsequence" (allowed: substring)`,
@@ -3828,11 +3832,6 @@ func TestSearchMetadataHandler_NextCursorOmitted(t *testing.T) {
 		"last name is not UTF-8": {
 			results:     []string{"\xff", "a"},
 			query:       "search=a&limit=1",
-			wantWarning: errSearchCursorNotUTF8.Error(),
-		},
-		"search is not UTF-8": {
-			results:     []string{"a", "b"},
-			query:       "search=%FF&limit=1",
 			wantWarning: errSearchCursorNotUTF8.Error(),
 		},
 		// The search expression has its own smaller cap, so only the last name can make the cursor too large.

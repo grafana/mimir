@@ -783,6 +783,9 @@ func parseSearchMetadataRequest(r *http.Request) (_ *searchRequest, err error) {
 
 	// Only the first search value counts, and an empty one counts as absent.
 	expression := q.Get("search")
+	if !utf8.ValidString(expression) {
+		return nil, errors.New("invalid search: not valid UTF-8")
+	}
 	if expression == "" {
 		return nil, errors.New("a search parameter is required")
 	}
