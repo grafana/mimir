@@ -65,6 +65,19 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 		return
 	}
 
+	// TODO: A later change can check the compartment epochs once per request, not once per series.
+	// For each series, the loop below scans all the timestamps and does two binary searches in
+	// RouterAt. Almost no request has timestamps in more than one epoch. A new EpochRouters method
+	// can return the router and the bounds of the epoch of a timestamp. The first epoch starts at
+	// math.MinInt64 and the last epoch ends at math.MaxInt64. One pass then compares all the
+	// timestamps of the request with these bounds and stops at the first timestamp outside them.
+	//
+	// When all the timestamps are in the epoch, no series needs a split and the function returns.
+	// The usual request then needs no binary search and no time range for each series. With the TODO
+	// above, the pass also tells the later steps that all series use one router. The loop stays
+	// necessary when a request crosses an epoch start, because neighbouring epochs can route a
+	// series to the same read compartment. The time range of the validation middleware is not
+	// usable: it excludes exemplars, and later middlewares can change the request.
 	for i, numSeries := 0, len(req.Timeseries); i < numSeries; i++ {
 		series := req.Timeseries[i].TimeSeries
 		minT, maxT, ok := seriesTimeRange(series)
