@@ -629,16 +629,17 @@ The endpoints accept the corresponding [instant query](#instant-query) or [range
       "seriesTouched": 10,
       "samplesRead": 100
     }
-  },
-  "warnings": [
-    "query cost estimate uses the configured scrape interval and float-sized points because bounded storage sampling is unavailable"
-  ]
+  }
 }
 ```
 
 `seriesTouched` counts matching series for each explicit selector. `samplesRead` estimates the samples read during evaluation, rather than peak memory usage. Both values can overestimate or underestimate actual cost. Repeated selectors can count the same series more than once, and runtime-dependent selections such as those made by `info()` are omitted with a warning.
 
-Mimir enumerates matching series using its distributed storage, but does not support the estimator's bounded sampling of sample density and native histogram size. Estimates assume float-sized samples and the interval set by `-querier.query-cost-estimated-scrape-interval` (default `1m`, minimum `1ms`), and include a warning when matching series are found. Set this interval to a representative scrape interval for your data.
+Mimir enumerates matching series and uses dedicated ingester and store-gateway RPCs to sample their density and native histogram size. Sampling returns measurements rather than sample data and does not evaluate PromQL. Each backend RPC admits at most 50 series, 50 chunks, and 1 MiB of encoded chunk payload. Store-gateways sample at most eight blocks, preferring recent blocks within the selector's time window. These budgets apply per backend request; total sampling work scales with distributed fanout. Index lookups, series enumeration, and object-store cache read amplification are outside the chunk payload budget.
+
+Ingesters sample native TSDB readers. Windows requiring merged readers or out-of-order data, non-Prometheus tenant engines, multi-tenant federated queries, requests restricted by label-based access control, older backends without the sampling RPC, and windows without usable samples fall back to the configured interval and float-sized points, with a warning. The fallback interval is set by `-querier.query-cost-estimated-scrape-interval` (default `1m`, minimum `1ms`). When a sample measures point size but contains no timestamp interval, the configured interval is still used. Set it to a representative scrape interval for your data.
+
+Measurements are approximate and may not represent all series or gaps in the requested window. Partial samples never cap the estimated total sample count. Backend failures and per-tenant chunk or chunk-byte query limit violations remain errors rather than producing a partial estimate.
 
 The query-frontend applies the same tenant limits to estimates as to queries, including `blocked_queries`, `max_total_query_length`, and `max_query_expression_size_bytes`. The querier enumerates series as the [series endpoint](#get-series-by-label-matchers) does, so two series endpoint limits can lower an estimate instead of rejecting the request: `-store.max-labels-query-length` moves the start of the time range without a warning, and `-querier.max-series-query-limit` caps the number of series with a warning.
 
