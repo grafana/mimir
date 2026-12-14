@@ -84,6 +84,52 @@ func TestCaseRequests(t *testing.T) {
 	require.Equal(t, client.IN_MEMORY, g.caseRequest("LabelValuesCardinality/in-memory", 0).cardinality.CountMethod)
 }
 
+func TestSelectiveAndShardedReads(t *testing.T) {
+	p := defaultProfile()
+	w := newWorld(p.Series, 20_000, 1)
+	g := newQueryGen(w, p.Queries, 13*hour, func() int64 { return 0 }, func() int64 { return 15 * hour })
+	metrics := g.bySize[w.tenants[0]]
+	m := metrics[len(metrics)-1]
+	m.labels = []labelDef{{name: "wide", values: []string{"a", "b"}}, {name: "shared", values: []string{"c"}}}
+	instant := g.caseRequest("QueryStream/sharded-instant", 0).query
+	require.Equal(t, instant.StartTimestampMs, instant.EndTimestampMs)
+	require.Equal(t, m.scrapeOffsetMs(0), instant.EndTimestampMs%m.intervalMs)
+	require.Equal(t, "1_of_2", instant.Matchers[1].Value)
+	require.Equal(t, "2_of_2", g.caseRequest("QueryStream/sharded-instant", 1).query.Matchers[1].Value)
+	history := g.caseRequest("QueryStream/sharded-history", 0).query
+	require.Equal(t, int64(4*hour), history.EndTimestampMs-history.StartTimestampMs)
+	short := g.caseRequest("QueryStream/exclusions", 0).query
+	require.Equal(t, int64(15*minute), short.EndTimestampMs-short.StartTimestampMs)
+	require.Equal(t, "shared", short.Matchers[1].Name)
+	require.Equal(t, client.NOT_EQUAL, short.Matchers[2].Type)
+	require.Equal(t, client.REGEX_NO_MATCH, short.Matchers[3].Type)
+	long := g.caseRequest("QueryStream/history-exclusions", 0).query
+	require.Equal(t, int64(2*hour), long.StartTimestampMs)
+	require.Equal(t, client.REGEX_NO_MATCH, long.Matchers[2].Type)
+	names := g.caseRequest("LabelValues/filtered-metric-names", 0).labelValues
+	require.Equal(t, "__name__", names.LabelName)
+	require.Equal(t, client.REGEX_MATCH, names.Matchers.Matchers[0].Type)
+	require.Positive(t, names.Limit)
+	recent := g.caseRequest("LabelValues/recent-limited", 0).labelValues
+	require.Equal(t, int64(2*minute), recent.EndTimestampMs-recent.StartTimestampMs)
+	require.Empty(t, recent.Matchers.Matchers)
+	require.Positive(t, recent.Limit)
+	series := g.caseRequest("MetricsForLabelMatchers/history-present", 0).metricsFor
+	require.Positive(t, series.Limit)
+	for _, matcher := range []*client.LabelMatcher{
+		g.caseRequest("LabelNames/present", 0).labelNames.Matchers.Matchers[0],
+		g.caseRequest("QueryStream/present", 0).query.Matchers[1],
+		g.caseRequest("QueryStream/cross-metric-present", 0).query.Matchers[1],
+		series.MatchersSet[0].Matchers[1],
+	} {
+		require.Equal(t, client.NOT_EQUAL, matcher.Type)
+		require.Empty(t, matcher.Value)
+		require.Equal(t, m.churnLabel, matcher.Name)
+	}
+	m.labels = nil
+	require.Len(t, g.caseRequest("QueryStream/cross-metric-present", 0).query.Matchers, 1)
+}
+
 func TestRunCases(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if _, err := fmt.Fprintln(w, "process_cpu_seconds_total 1\ngo_memstats_alloc_bytes_total 2"); err != nil {

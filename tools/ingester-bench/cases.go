@@ -16,13 +16,16 @@ import (
 )
 
 var readCases = []string{
-	"LabelNames/unfiltered-recent", "LabelNames/unfiltered-history", "LabelNames/oldest", "LabelNames/metric", "LabelNames/cross-metric",
+	"LabelNames/unfiltered-recent", "LabelNames/unfiltered-history", "LabelNames/oldest", "LabelNames/metric", "LabelNames/cross-metric", "LabelNames/present",
 	"LabelValues/metric-names", "LabelValues/unfiltered", "LabelValues/oldest", "LabelValues/metric", "LabelValues/filtered", "LabelValues/cross-metric",
+	"LabelValues/filtered-metric-names", "LabelValues/recent-limited",
 	"QueryStream/small", "QueryStream/large", "QueryStream/history", "QueryStream/oldest", "QueryStream/cross-metric", "QueryStream/sharded",
+	"QueryStream/sharded-instant", "QueryStream/sharded-history", "QueryStream/present",
+	"QueryStream/exclusions", "QueryStream/history-exclusions", "QueryStream/cross-metric-present",
 	"ActiveSeries/metric", "ActiveSeries/cross-metric",
 	"LabelNamesAndValues/in-memory", "LabelNamesAndValues/active",
 	"LabelValuesCardinality/in-memory", "LabelValuesCardinality/active",
-	"MetricsForLabelMatchers/metric", "MetricsForLabelMatchers/regex",
+	"MetricsForLabelMatchers/metric", "MetricsForLabelMatchers/regex", "MetricsForLabelMatchers/history-present",
 	"QueryExemplars/metric", "UserStats",
 }
 
@@ -54,6 +57,20 @@ func selectCases(cfg config) ([]string, error) {
 	return selected, nil
 }
 
+// A low-cardinality equality leaves many candidates for the other matchers to check.
+func withSharedLabel(matchers []*client.LabelMatcher, m *metricModel) []*client.LabelMatcher {
+	if len(m.labels) == 0 {
+		return matchers
+	}
+	l := m.labels[0]
+	for _, other := range m.labels[1:] {
+		if len(other.values) < len(l.values) {
+			l = other
+		}
+	}
+	return append(matchers, &client.LabelMatcher{Name: l.name, Type: client.EQUAL, Value: l.values[0]})
+}
+
 // Keep the tenant fixed so that its size doesn't explain differences between cases.
 func (g *queryGen) caseRequest(name string, n int) *request {
 	rpc, shape, _ := strings.Cut(name, "/")
@@ -75,7 +92,20 @@ func (g *queryGen) caseRequest(name string, n int) *request {
 	switch {
 	case shape == "oldest":
 		end = min(end, start+5*minute)
-	case rpc == "LabelValues", shape == "history", shape == "unfiltered-history", name == "LabelNames/cross-metric":
+	case shape == "sharded-instant":
+		// Align with a scrape rather than choosing a random millisecond with no samples.
+		slot := (n / 2) % m.slots
+		end = max(start, end-(end-m.scrapeOffsetMs(slot)+m.intervalMs)%m.intervalMs)
+		start = end
+	case shape == "present" && rpc == "LabelNames":
+		start = max(start, end-hour)
+	case shape == "recent-limited":
+		start = max(start, end-2*minute)
+	case shape == "sharded-history", shape == "history-present", shape == "filtered-metric-names":
+		start = max(start, end-4*hour)
+	case shape == "exclusions":
+		start = max(start, end-15*minute)
+	case shape == "history-exclusions", rpc == "LabelValues", shape == "history", shape == "unfiltered-history", name == "LabelNames/cross-metric":
 		// These lookups span the available history, including closed blocks.
 	default:
 		start = max(start, end-5*minute)
@@ -104,6 +134,30 @@ func (g *queryGen) caseRequest(name string, n int) *request {
 			matchers = nil
 		}
 		matchers = append(matchers, selector)
+	case "sharded-instant", "sharded-history":
+		matchers = append(matchers, &client.LabelMatcher{Name: "__query_shard__", Type: client.EQUAL, Value: fmt.Sprintf("%d_of_2", n%2+1)})
+	case "present", "history-present":
+		if rpc == "LabelNames" {
+			matchers = nil
+		}
+		matchers = append(matchers, &client.LabelMatcher{Name: m.churnLabel, Type: client.NOT_EQUAL})
+	case "recent-limited":
+		matchers = nil
+	case "filtered-metric-names":
+		label = "__name__"
+		matchers = []*client.LabelMatcher{{Name: "__name__", Type: client.REGEX_MATCH, Value: "metric_[0-9]+(_bucket|_sum|_count)?"}}
+		matchers = withSharedLabel(matchers, m)
+		matchers = append(matchers, &client.LabelMatcher{Name: m.churnLabel, Type: client.NOT_EQUAL, Value: churnValue(1, g.world.generation(m, 1, end))})
+	case "cross-metric-present":
+		matchers = withSharedLabel(nil, m)
+		matchers = append(matchers, &client.LabelMatcher{Name: m.churnLabel, Type: client.NOT_EQUAL})
+	case "exclusions", "history-exclusions":
+		matchers = withSharedLabel(matchers, m)
+		// Exclude multiple generations while keeping slot zero, even on a single-slot metric.
+		if shape == "exclusions" {
+			matchers = append(matchers, &client.LabelMatcher{Name: m.churnLabel, Type: client.NOT_EQUAL, Value: churnValue(1, g.world.generation(m, 1, end))})
+		}
+		matchers = append(matchers, &client.LabelMatcher{Name: m.churnLabel, Type: client.REGEX_NO_MATCH, Value: "(2|3|4|5)-.+"})
 	case "sharded":
 		matchers = append(matchers, &client.LabelMatcher{Name: "__query_shard__", Type: client.EQUAL, Value: fmt.Sprintf("%d_of_8", n%8+1)})
 	case "regex":
@@ -112,6 +166,14 @@ func (g *queryGen) caseRequest(name string, n int) *request {
 		method = client.ACTIVE
 	}
 	req := newRead(rpc, t.id, start, end, matchers, label, method)
+	switch name {
+	case "LabelNames/present":
+		req.labelNames.Limit = 8192
+	case "LabelValues/filtered-metric-names", "LabelValues/recent-limited":
+		req.labelValues.Limit = 8192
+	case "MetricsForLabelMatchers/history-present":
+		req.metricsFor.Limit = 65536
+	}
 	req.api = name
 	return req
 }

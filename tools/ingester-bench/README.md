@@ -75,6 +75,11 @@ Use `-read-cases=all` to run one case at a time. Select an RPC like `LabelNames`
 or pass a comma-separated list like `LabelValues/filtered,QueryStream/sharded` to repeat specific cases.
 `go run ./tools/ingester-bench -list-read-cases` prints the names.
 
+To stress matcher evaluation, select `QueryStream/exclusions` and `QueryStream/history-exclusions`.
+They combine a shared label with exclusions on a label that changes as series churn.
+`QueryStream/sharded-instant` targets a single scrape timestamp and alternates shards.
+`LabelValues/filtered-metric-names` combines a metric name regex with label filters over several hours.
+
 For example, compare the default TSDB and MimirEngine using a checkout that supports both engines.
 
 ```sh
