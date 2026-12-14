@@ -40,6 +40,25 @@ func (ct *compartmentTokens) writeRequestIndexes(tokenIndexes []int) []int {
 // series keeps the items of the read compartment of its earliest timestamp, and its created timestamp.
 // For each other read compartment, a copy of the series without the created timestamp gets the items
 // of that read compartment. The copies are appended to req.Timeseries.
+//
+// TODO: A later change can route each series to its read compartment only once per request. With
+// compartments enabled, three steps route each series separately: groupSeriesHashesByReadCompartment,
+// getCompartmentTokensForWriteRequest, and filterOutRejectedSeriesInReadCompartments when the max
+// series limit rejects series. Each step scans the labels for the metric name, finds the compartment
+// epoch with a binary search, and hashes the tenant and the metric name. In a migration compartment
+// epoch, it also hashes all the labels of a series that moves. Each step also reads the runtime config
+// again, so a runtime config reload during a request can route the steps differently.
+//
+// With the change, prePushSplitSeriesByReadCompartmentMiddleware takes one routers snapshot. It keeps
+// the read compartment of each series in a pooled slice on the Request, with one entry for each entry
+// of req.Timeseries. The three steps read the slice instead of routing the series. The Kafka grouping
+// can also use the series count of each read compartment to allocate its slices with the exact size.
+// The change removes the repeated label scans, hashes and binary searches. All the steps use the same
+// routers snapshot.
+//
+// Each step that removes series from req.Timeseries must remove the same entries from the slice. The
+// request cleanup must return the slice to the pool. Callers that do not use the push middlewares must
+// route the series themselves.
 func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID string, req *mimirpb.WriteRequest) {
 	// With one compartment epoch, all the timestamps route a series to the same read compartment.
 	if routers.NumEpochs() <= 1 {
