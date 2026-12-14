@@ -51,6 +51,18 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expectedErr: bucket.ErrUnsupportedStorageBackend,
 		},
+		"should fail on unsupported TSDB engine": {
+			setup: func(cfg *BlocksStorageConfig, _ *activeseries.Config) {
+				cfg.TSDB.Engine = "mimir"
+			},
+			expectedErr: errInvalidEngine,
+		},
+		"should fail on explicitly empty TSDB engine": {
+			setup: func(cfg *BlocksStorageConfig, _ *activeseries.Config) {
+				cfg.TSDB.Engine = ""
+			},
+			expectedErr: errInvalidEngine,
+		},
 		"should fail on invalid ship concurrency": {
 			setup: func(cfg *BlocksStorageConfig, _ *activeseries.Config) {
 				cfg.TSDB.ShipConcurrency = 0
