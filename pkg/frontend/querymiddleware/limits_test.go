@@ -9,10 +9,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-kit/log"
@@ -201,6 +203,80 @@ func TestLimitsMiddleware_MaxQueryLookback_RangeQueryAndRemoteRead(t *testing.T)
 					}
 				})
 			}
+		})
+	}
+}
+
+func TestLimitsMiddleware_MaxQueryLookback_RangeQueryStep(t *testing.T) {
+	const day = 24 * time.Hour
+
+	tests := map[string]struct {
+		reqStartTime      time.Time
+		reqEndTime        time.Time
+		step              time.Duration
+		expectedSkipped   bool
+		expectedStartTime time.Time
+	}{
+		"should round the start up to the next step of an aligned query": {
+			reqStartTime:      time.Date(1998, 6, 1, 0, 0, 0, 0, time.UTC),
+			reqEndTime:        time.Date(1999, 12, 31, 0, 0, 0, 0, time.UTC),
+			step:              day,
+			expectedStartTime: time.Date(1999, 1, 2, 0, 0, 0, 0, time.UTC),
+		},
+		"should keep the step grid of an unaligned query": {
+			reqStartTime:      time.Date(1998, 6, 1, 0, 0, 30, 0, time.UTC),
+			reqEndTime:        time.Date(1999, 12, 31, 0, 0, 30, 0, time.UTC),
+			step:              time.Hour,
+			expectedStartTime: time.Date(1999, 1, 1, 10, 0, 30, 0, time.UTC),
+		},
+		"should not round the start when the limit is on the step grid": {
+			reqStartTime:      time.Date(1998, 12, 22, 9, 27, 41, 250e6, time.UTC),
+			reqEndTime:        time.Date(1999, 12, 31, 0, 0, 0, 0, time.UTC),
+			step:              day,
+			expectedStartTime: time.Date(1999, 1, 1, 9, 27, 41, 250e6, time.UTC),
+		},
+		"should skip executing a query with no step between the limit and the end": {
+			reqStartTime:    time.Date(1998, 6, 1, 0, 0, 0, 0, time.UTC),
+			reqEndTime:      time.Date(1999, 1, 1, 12, 0, 0, 0, time.UTC),
+			step:            day,
+			expectedSkipped: true,
+		},
+		"should not overflow when the start is far in the past": {
+			reqStartTime:      time.UnixMilli(math.MinInt64 / day.Milliseconds() * day.Milliseconds()),
+			reqEndTime:        time.Date(1999, 12, 31, 0, 0, 0, 0, time.UTC),
+			step:              day,
+			expectedStartTime: time.Date(1999, 1, 2, 0, 0, 0, 0, time.UTC),
+		},
+	}
+
+	for testName, testData := range tests {
+		t.Run(testName, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				time.Sleep(time.Until(time.Date(2000, 1, 1, 9, 27, 41, 250e6, time.UTC)))
+
+				req := &PrometheusRangeQueryRequest{
+					start: testData.reqStartTime.UnixMilli(),
+					end:   testData.reqEndTime.UnixMilli(),
+					step:  testData.step.Milliseconds(),
+				}
+
+				inner := &mockHandler{}
+				inner.On("Do", mock.Anything, mock.Anything).Return(NewEmptyPrometheusResponse(), nil)
+
+				middleware := newLimitsMiddleware(mockLimits{maxQueryLookback: 365 * day}, log.NewNopLogger())
+				res, err := middleware.Wrap(inner).Do(user.InjectOrgID(t.Context(), "test"), req)
+				require.NoError(t, err)
+
+				if testData.expectedSkipped {
+					require.Equal(t, NewEmptyPrometheusResponse(), res)
+					require.Empty(t, inner.Calls)
+					return
+				}
+
+				require.Len(t, inner.Calls, 1)
+				require.Equal(t, testData.expectedStartTime.UnixMilli(), inner.Calls[0].Arguments.Get(1).(MetricsQueryRequest).GetStart())
+				require.Equal(t, req.GetEnd(), inner.Calls[0].Arguments.Get(1).(MetricsQueryRequest).GetEnd())
+			})
 		})
 	}
 }

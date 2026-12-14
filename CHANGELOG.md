@@ -23,6 +23,7 @@
 * [BUGFIX] Distributor: Fix pooled time series keeping references to the buffers of earlier write requests after a label was removed from them in place, for example the HA replica label, labels in `drop_labels`, or labels with empty values. Those buffers could not be garbage collected, which increased distributor memory usage when HA deduplication or `drop_labels` is in use. #17602
 * [BUGFIX] Query-frontend, querier and store-gateway: Reject `NaN`, infinite and out of range numeric values in timestamp and duration request parameters such as `start`, `end`, `time`, `step` and `lookback_delta`. Previously they were silently parsed as an unrelated timestamp or duration, for example `time=NaN` evaluated an instant query at the Unix epoch. #17519
 * [BUGFIX] Distributor: Validate structural properties of native histograms before ingesting them. #17676
+* [BUGFIX] Query-frontend: When `-querier.max-query-lookback` or `-compactor.blocks-retention-period` moves the start of a range query forward, round the new start up to the step grid of the query. Previously the start was moved to the limit itself, which made a step-aligned query unaligned: a blocked queries rule with `unaligned_range_queries: true` blocked it, the results cache didn't cache it, and the returned points weren't on the requested step grid. A query with no step left within the limit returns an empty result. #17742
 
 ### Mixin
 
