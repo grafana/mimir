@@ -42,6 +42,10 @@ const (
 	ingesterAndStoreGatewayQueueDimension = "ingester-and-store-gateway"
 )
 
+// testPreferredQueueDimensions is the list of preferred queue dimensions that the scheduler uses without the strong read
+// consistency entry.
+var testPreferredQueueDimensions = []string{ingesterQueueDimension, storeGatewayQueueDimension, ingesterAndStoreGatewayQueueDimension, UnknownDimension}
+
 var secondQueueDimensionOptions = []string{
 	ingesterQueueDimension,
 	storeGatewayQueueDimension,
@@ -137,6 +141,7 @@ func BenchmarkConcurrentQueueOperations(b *testing.B) {
 								nil,
 								promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"user"}),
 								promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
+								nil,
 								nil,
 								nil,
 							)
@@ -411,6 +416,7 @@ func TestDispatchToWaitingDequeueRequestForUnregisteredConsumerWorker(t *testing
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
 		nil,
 		nil,
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -530,6 +536,7 @@ func TestQueue_RegisterAndUnregisterConsumerWorkerConnections(t *testing.T) {
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
 		nil,
 		nil,
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -618,6 +625,7 @@ func TestQueue_GetNextRequestForConsumer_ShouldGetRequestAfterReshardingBecauseC
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
 		nil,
 		nil,
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -691,6 +699,7 @@ func TestQueue_GetNextRequestForConsumer_ReshardNotifiedCorrectlyForMultipleCons
 		nil,
 		promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"user"}),
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
+		nil,
 		nil,
 		nil,
 	)
@@ -784,6 +793,7 @@ func TestQueue_GetNextRequestForConsumer_ShouldReturnAfterContextCancelled(t *te
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
 		nil,
 		nil,
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -842,6 +852,7 @@ func TestQueue_GetNextRequestForConsumer_ShouldReturnImmediatelyIfConsumerIsAlre
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
 		nil,
 		nil,
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -875,12 +886,13 @@ func TestQueue_tryDispatchRequestToConsumer_ShouldReEnqueueAfterFailedSendToCons
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
 		nil,
 		nil,
+		nil,
 	)
 	require.NoError(t, err)
 
 	// bypassing queue dispatcher loop for direct usage of the queueBroker and
 	// passing a ConsumerWorkerDequeueRequest for a canceled consumer connection
-	qb := newQueueBroker(queue.maxOutstandingPerTenant, queue.forgetDelay, nil)
+	qb := newQueueBroker(queue.maxOutstandingPerTenant, queue.forgetDelay, nil, nil)
 	qb.addConsumerWorkerConn(NewUnregisteredConsumerWorkerConn(context.Background(), consumerID))
 
 	tenantMaxConsumers := 0 // no sharding
@@ -935,7 +947,7 @@ func TestQueue_trySendNextItemForConsumer_CountsEachDequeueOfAReEnqueuedItem(t *
 		require.NoError(t, testutil.GatherAndCompare(m.reg, strings.NewReader(fmt.Sprintf(`
 			# HELP test_dimension_dequeues
 			# TYPE test_dimension_dequeues counter
-			test_dimension_dequeues{dimension="ingester"} %[1]d
+			test_dimension_dequeues{dimension="ingester",preferred_dimension="",walks=""} %[1]d
 			# HELP test_dimension_node_deletions
 			# TYPE test_dimension_node_deletions counter
 			test_dimension_node_deletions{dimension="ingester"} %[1]d
@@ -982,6 +994,7 @@ func TestQueue_ShutdownWithPendingRequests_ShouldDrainRequests(t *testing.T) {
 		nil,
 		promauto.With(nil).NewCounterVec(prometheus.CounterOpts{}, []string{"user"}),
 		promauto.With(nil).NewHistogram(prometheus.HistogramOpts{}),
+		nil,
 		nil,
 		nil,
 	)

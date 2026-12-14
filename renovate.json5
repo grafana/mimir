@@ -92,6 +92,7 @@
   ],
   baseBranchPatterns: [
     'main',
+    'release-3.3',
     'release-3.2',
     'release-3.1',
     'release-2.17',
@@ -111,6 +112,7 @@
     },
     {
       matchBaseBranches: [
+        'release-3.3',
         'release-3.2',
         'release-3.1',
         'release-2.17',
@@ -144,20 +146,6 @@
         'github.com/charleskorn/go-grpc',
         'github.com/grafana/mimir-otlptranslator',
         'github.com/prometheus/alertmanager',
-      ],
-      enabled: false,
-    },
-    {
-      description: 'Keep franz-go below v1.22, see the replace directive in go.mod',
-      matchPackageNames: [
-        'github.com/twmb/franz-go',
-      ],
-      allowedVersions: '<1.22.0',
-    },
-    {
-      description: 'Do not update franz-go/pkg/kfake: newer versions need franz-go v1.22 or later',
-      matchPackageNames: [
-        'github.com/twmb/franz-go/pkg/kfake',
       ],
       enabled: false,
     },

@@ -19,10 +19,13 @@ import (
 	"github.com/grafana/mimir/pkg/queue"
 )
 
-func newTestSchedulerQueueWithLimits(t *testing.T, l Limits) *schedulerQueue {
+func newTestSchedulerQueueWithLimits(t *testing.T, l Limits, opts ...func(*Config)) *schedulerQueue {
 	cfg := Config{}
 	flagext.DefaultValues(&cfg)
 	cfg.MaxOutstandingPerTenant = 5
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 
 	sq, err := newSchedulerQueue(
 		cfg,
@@ -151,6 +154,72 @@ func TestSchedulerQueue_StrongReadConsistencyRequestGoesToItsOwnQueueNode(t *tes
 			}
 			require.Same(t, eventual, received[0])
 			require.Same(t, strong, received[1])
+		})
+	}
+}
+
+// With -query-scheduler.preferred-query-component-enabled, worker 0 of a querier dequeues from the ingester queue first.
+// Without it, worker 0 dequeues from the queue that the tree created first.
+// -query-scheduler.strong-read-consistency-queue-enabled alone changes nothing.
+// With both flags, worker 3 dequeues from the strong-read-consistency queue first, and worker 4 dequeues from the
+// unknown queue first.
+// With only -query-scheduler.preferred-query-component-enabled, the queue files a strong read consistency request under
+// unknown, so worker 3 dequeues it first.
+func TestSchedulerQueue_PreferredQueryComponent(t *testing.T) {
+	storeGatewayThenIngester := [][]string{{storeGatewayQueueDimension}, {ingesterQueueDimension}}
+	withStrongReadConsistency := [][]string{{ingesterQueueDimension}, {ingesterQueueDimension, strongReadConsistencyQueueDimension}, nil}
+	for _, tc := range []struct {
+		name                  string
+		enabled               bool
+		strongReadConsistency bool
+		requestDimensions     [][]string
+		workerID              int
+		expected              string
+	}{
+		{name: "disabled", requestDimensions: storeGatewayThenIngester, expected: storeGatewayQueueDimension},
+		{name: "strong read consistency only", strongReadConsistency: true, requestDimensions: storeGatewayThenIngester, expected: storeGatewayQueueDimension},
+		{name: "enabled", enabled: true, requestDimensions: storeGatewayThenIngester, expected: ingesterQueueDimension},
+		{name: "strong read consistency, worker 3", enabled: true, strongReadConsistency: true, requestDimensions: withStrongReadConsistency, workerID: 3, expected: strongReadConsistencyQueueDimension},
+		{name: "strong read consistency, worker 4", enabled: true, strongReadConsistency: true, requestDimensions: withStrongReadConsistency, workerID: 4, expected: queue.UnknownDimension},
+		{name: "enabled, strong read consistency request without its entry, worker 3", enabled: true, requestDimensions: withStrongReadConsistency, workerID: 3, expected: strongReadConsistencyQueueDimension},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sq := newTestSchedulerQueueWithLimits(t, &limits{}, func(cfg *Config) {
+				cfg.PreferredQueryComponentEnabled = tc.enabled
+				cfg.StrongReadConsistencyQueueEnabled = tc.strongReadConsistency
+			})
+
+			for i, dims := range tc.requestDimensions {
+				require.NoError(t, sq.Enqueue(&SchedulerRequest{UserID: "tenant-a", QueryID: uint64(i), AdditionalQueueDimensions: dims}, func() {}))
+			}
+			var conns []*queue.ConsumerWorkerConn
+			for range tc.workerID + 1 {
+				conn := queue.NewUnregisteredConsumerWorkerConn(t.Context(), "querier-1")
+				require.NoError(t, sq.AwaitRegisterQuerierWorkerConn(conn))
+				conns = append(conns, conn)
+			}
+			t.Cleanup(func() {
+				for _, conn := range conns {
+					sq.SubmitUnregisterQuerierWorkerConn(conn)
+				}
+			})
+			worker := conns[tc.workerID]
+			require.Equal(t, tc.workerID, worker.WorkerID)
+
+			// Dequeue all requests, because the queue does not stop while it holds a request.
+			var first string
+			idx := queue.FirstTenant()
+			for i := range tc.requestDimensions {
+				item, next, err := sq.AwaitRequestForQuerier(queue.NewConsumerWorkerDequeueRequest(worker, idx))
+				require.NoError(t, err)
+				req, ok := item.(*SchedulerRequest)
+				require.True(t, ok)
+				if i == 0 {
+					first = req.ExpectedQueryComponentName()
+				}
+				idx = next
+			}
+			require.Equal(t, tc.expected, first)
 		})
 	}
 }

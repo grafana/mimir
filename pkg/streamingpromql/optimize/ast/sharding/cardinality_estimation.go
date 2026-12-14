@@ -102,14 +102,7 @@ func (e *cacheCardinalityEstimator) EstimateSeriesCount(ctx context.Context, ori
 			if !hit {
 				continue
 			}
-			// Guard against hashed key collisions.
-			if !bytes.Equal(entry.Key, k.plain) {
-				level.Warn(spanLogger).Log(
-					"msg", "possible cache key collision: raw key in entry does not match desired key, ignoring value",
-					"key", k,
-				)
-				continue
-			}
+
 			hitCount++
 			selectorEstimate = max(selectorEstimate, entry.Cardinality)
 
@@ -480,7 +473,7 @@ func (p *cardinalityStoringPostProcessor) writeUpdatedCacheEntries(ctx context.C
 			"seen_cardinality", seenCardinality,
 		)
 
-		entry := &SelectorCardinalityStatistics{Key: group.cacheKey.plain, Cardinality: seenCardinality}
+		entry := &SelectorCardinalityStatistics{Cardinality: seenCardinality}
 		data, err := entry.Marshal()
 		if err != nil {
 			return err
@@ -629,20 +622,15 @@ func selectorCardinalityCacheKey(ctx context.Context, cfg streamingpromql.Cardin
 		[]byte(strconv.FormatInt(bucketIndex, 10)),
 	}, []byte(":"))
 
-	plain, hashed, err := cfg.CacheKeyGenerator.ComputeCacheKey(ctx, suffix)
+	// We're using a cryptographic hash, so we don't store the plain text key, as the likelihood of a hash collision is very low.
+	// This has the benefit of vastly reducing the memory consumption of cache keys, and reducing the volume of data stored in the cache,
+	// as the plain text key can be quite large given it contains the original expression.
+	_, hashed, err := cfg.CacheKeyGenerator.ComputeCacheKey(ctx, suffix)
 	if err != nil {
 		return cacheKey{}, err
 	}
 
-	if cfg.UseCryptographicHash {
-		// If we're using a cryptographic hash, we don't store the plain text key, as the likelihood of a hash collision is very low.
-		// This has the benefit of vastly reducing the memory consumption of cache keys, and reducing the volume of data stored in the cache,
-		// as the plain text key can be quite large given it contains the original expression.
-		plain = nil
-	}
-
 	return cacheKey{
-		plain:      plain,
 		hashed:     hashed,
 		bucketMinT: bucketMinT,
 		bucketMaxT: bucketMaxT,
@@ -650,13 +638,12 @@ func selectorCardinalityCacheKey(ctx context.Context, cfg streamingpromql.Cardin
 }
 
 type cacheKey struct {
-	plain      []byte
 	hashed     string
 	bucketMinT int64
 	bucketMaxT int64
 }
 
-// size returns the number of bytes held by the plain and hashed keys. plain is nil when a cryptographic hash is used.
+// size returns the number of bytes held by the hashed key.
 func (k cacheKey) size() int {
-	return len(k.plain) + len(k.hashed)
+	return len(k.hashed)
 }

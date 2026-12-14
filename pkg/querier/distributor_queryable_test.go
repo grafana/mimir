@@ -826,13 +826,14 @@ type mockDistributor struct {
 	memoryConsumptionTracker *limiter.MemoryConsumptionTracker
 
 	// Function-pointer hooks for the streaming search RPCs. These are used by
-	// tests that need to observe the arguments the distributorQuerier forwards
+	// tests that need to observe the arguments that the distributorQuerier or SearchMetadataHandler forwards
 	// (e.g. assert minT was clamped). If nil, the corresponding method returns
 	// storage.EmptySearchResultSet.
-	searchLabelNamesFn     func(ctx context.Context, from, to model.Time, params *streaminglabelvalues.Params, hints *storage.SearchHints, matchers []*labels.Matcher) storage.SearchResultSet
-	searchLabelValuesFn    func(ctx context.Context, from, to model.Time, name string, params *streaminglabelvalues.Params, hints *storage.SearchHints, matchers []*labels.Matcher) storage.SearchResultSet
-	searchLabelNamesCalls  atomic.Int32
-	searchLabelValuesCalls atomic.Int32
+	searchLabelNamesFn      func(ctx context.Context, from, to model.Time, params *streaminglabelvalues.Params, hints *storage.SearchHints, matchers []*labels.Matcher) storage.SearchResultSet
+	searchLabelValuesFn     func(ctx context.Context, from, to model.Time, name string, params *streaminglabelvalues.Params, hints *storage.SearchHints, matchers []*labels.Matcher) storage.SearchResultSet
+	searchMetricsMetadataFn func(ctx context.Context, params *streaminglabelvalues.Params, hints *storage.SearchHints) storage.SearchResultSet
+	searchLabelNamesCalls   atomic.Int32
+	searchLabelValuesCalls  atomic.Int32
 }
 
 func (m *mockDistributor) QueryExemplars(ctx context.Context, from, to model.Time, matchers ...[]*labels.Matcher) (*client.ExemplarQueryResponse, error) {
@@ -905,7 +906,10 @@ func (m *mockDistributor) SearchLabelValues(ctx context.Context, from, to model.
 	return storage.EmptySearchResultSet()
 }
 
-func (m *mockDistributor) SearchMetricsMetadata(context.Context, *streaminglabelvalues.Params, *storage.SearchHints) storage.SearchResultSet {
+func (m *mockDistributor) SearchMetricsMetadata(ctx context.Context, params *streaminglabelvalues.Params, hints *storage.SearchHints) storage.SearchResultSet {
+	if m.searchMetricsMetadataFn != nil {
+		return m.searchMetricsMetadataFn(ctx, params, hints)
+	}
 	return storage.EmptySearchResultSet()
 }
 

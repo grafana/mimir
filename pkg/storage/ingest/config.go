@@ -83,7 +83,8 @@ var (
 	ErrInvalidWriteTimeoutOverhead       = fmt.Errorf("ingest-storage.kafka.write-timeout-overhead must be at least %s", MinKafkaRequestTimeoutOverhead)
 	ErrInvalidWarpstreamWriteTimeout     = fmt.Errorf("ingest-storage.kafka.write-timeout must be greater than or equal to twice ingest-storage.kafka.write-timeout-overhead when ingest-storage.kafka.backend=%s", KafkaBackendWarpstream)
 
-	ErrInvalidAPIVersionsMaxVersion = fmt.Errorf("ingest-storage.kafka.api-versions-max-version must be between 0 and %d (0 removes the cap)", supportedAPIVersionsMaxVersion())
+	ErrInvalidAPIVersionsMaxVersion   = fmt.Errorf("ingest-storage.kafka.api-versions-max-version must be between 0 and %d (0 removes the cap)", supportedAPIVersionsMaxVersion())
+	ErrInvalidMaxDecompressBatchBytes = fmt.Errorf("ingest-storage.kafka.max-decompress-batch-bytes must be between 0 and %d (0 uses the Kafka client default of 1 GiB)", DefaultMaxDecompressBatchBytes)
 
 	ErrInvalidProducerCompression = fmt.Errorf("the configured Kafka producer compression codec is invalid, must be one of: %s", strings.Join(kafkaProducerCompressionConfigurableOptions, ", "))
 
@@ -164,7 +165,8 @@ type KafkaConfig struct {
 	WriteTimeout         time.Duration          `yaml:"write_timeout"`
 	WriteTimeoutOverhead time.Duration          `yaml:"write_timeout_overhead" category:"experimental"`
 
-	APIVersionsMaxVersion int `yaml:"api_versions_max_version" category:"experimental"`
+	APIVersionsMaxVersion   int `yaml:"api_versions_max_version" category:"experimental"`
+	MaxDecompressBatchBytes int `yaml:"max_decompress_batch_bytes" category:"experimental"`
 
 	// Warpstream-only settings, ignored when Backend != KafkaBackendWarpstream.
 	WarpstreamHealthCheckSlowMultiplier    float64 `yaml:"warpstream_health_check_slow_multiplier" category:"experimental"`
@@ -281,6 +283,7 @@ func (cfg *KafkaConfig) RegisterFlagsWithPrefix(prefix string, f *flag.FlagSet) 
 	// regardless of the concurrency setting, so the flag description is scoped to the consumers that fetch concurrently.
 	f.StringVar(&cfg.ClientRack, prefix+"client-rack", "", "The rack identifier for this Kafka client. Corresponds to the Kafka client.rack setting. Only supported when "+prefix+"backend=kafka. Consumers that fetch concurrently ignore it while "+prefix+"fetch-concurrency-max is greater than 0, because concurrent fetching always reads from the partition leader.")
 	f.IntVar(&cfg.APIVersionsMaxVersion, prefix+"api-versions-max-version", DefaultAPIVersionsMaxVersion, "The highest ApiVersions request version the Kafka client sends, up to the highest version the client supports. The default of 4 keeps the client compatible with Kafka-compatible backends that close the connection on ApiVersions v5, such as WarpStream. 0 removes the cap, so the client sends the highest version it supports. All other requests stay capped at Kafka 3.9.")
+	f.IntVar(&cfg.MaxDecompressBatchBytes, prefix+"max-decompress-batch-bytes", DefaultMaxDecompressBatchBytes, "The largest size, in bytes, that one fetched Kafka record batch may decompress to. A bigger batch stops the client from reading its partition. The default of 2147483647 (2 GiB minus 1 byte) is the highest value allowed. 0 uses the Kafka client default of 1073741824 (1 GiB). Consumers that fetch concurrently use their own limit while "+prefix+"fetch-concurrency-max is greater than 0.")
 	f.DurationVar(&cfg.DialTimeout, prefix+"dial-timeout", 2*time.Second, "The maximum time allowed to establish the TCP connection to a Kafka broker, including the TLS handshake when TLS is enabled. It does not include the subsequent SASL authentication handshake.")
 	f.DurationVar(&cfg.WriteTimeout, prefix+"write-timeout", 10*time.Second, "How long to wait for an incoming write request to be successfully committed to the Kafka backend.")
 	f.DurationVar(&cfg.WriteTimeoutOverhead, prefix+"write-timeout-overhead", DefaultKafkaRequestTimeoutOverhead, "Additional time added on top of the write timeout, accounting for a write request sitting in the client buffer and travelling over the network before the Kafka backend starts processing it. Lower values fail slow writes faster, at the cost of less tolerance to network and buffer latency.")
@@ -342,6 +345,9 @@ func (cfg *KafkaConfig) Validate() error {
 	}
 	if cfg.APIVersionsMaxVersion < 0 || cfg.APIVersionsMaxVersion > supportedAPIVersionsMaxVersion() {
 		return ErrInvalidAPIVersionsMaxVersion
+	}
+	if cfg.MaxDecompressBatchBytes < 0 || cfg.MaxDecompressBatchBytes > DefaultMaxDecompressBatchBytes {
+		return ErrInvalidMaxDecompressBatchBytes
 	}
 	if !slices.Contains(consumeFromPositionOptions, cfg.ConsumeFromPositionAtStartup) {
 		return ErrInvalidConsumePosition

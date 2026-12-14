@@ -32,7 +32,12 @@ type metrics struct {
 	produceRequestsFailed        [produceFailureReasonCount]prometheus.Counter
 	agentpoolAgentsChanged       [agentpoolChurnCount]prometheus.Counter
 
-	lingerFlushesTotal prometheus.Counter
+	// Per-flush buffer metrics, indexed by buffer kind and flush reason. Every
+	// nonempty AgentBuffer flush updates all three once.
+	bufferFlushes             [bufferKindCount][flushReasonCount]prometheus.Counter
+	bufferFlushEstimatedBytes [bufferKindCount][flushReasonCount]prometheus.Observer
+	bufferFlushRecords        [bufferKindCount][flushReasonCount]prometheus.Observer
+	bufferMaxBytes            prometheus.Gauge
 
 	// flushesInFlightCount backs flushesInFlight's observations; not itself exported.
 	// A histogram, not a gauge, so a scrape can't miss a spike between polls.
@@ -203,6 +208,48 @@ const (
 const (
 	attemptLabelPrimary = "primary"
 	attemptLabelHedge   = "hedge"
+)
+
+// bufferKind is which AgentBuffer population a flush belongs to.
+type bufferKind int8
+
+const (
+	bufferPrimary bufferKind = iota
+	bufferHedge
+	bufferKindCount
+)
+
+const (
+	bufferKindLabelPrimary = "primary"
+	bufferKindLabelHedge   = "hedge"
+)
+
+// flushReason is what caused an AgentBuffer to flush.
+type flushReason int8
+
+const (
+	flushReasonTimeBudgetExceeded flushReason = iota
+	flushReasonSizeBudgetExceeded
+	flushReasonBufferClosed
+	flushReasonCount
+)
+
+const (
+	flushReasonLabelTimeBudgetExceeded = "time_budget_exceeded"
+	flushReasonLabelSizeBudgetExceeded = "size_budget_exceeded"
+	flushReasonLabelBufferClosed       = "buffer_closed"
+)
+
+var (
+	bufferKindLabels = [bufferKindCount]string{
+		bufferPrimary: bufferKindLabelPrimary,
+		bufferHedge:   bufferKindLabelHedge,
+	}
+	flushReasonLabels = [flushReasonCount]string{
+		flushReasonTimeBudgetExceeded: flushReasonLabelTimeBudgetExceeded,
+		flushReasonSizeBudgetExceeded: flushReasonLabelSizeBudgetExceeded,
+		flushReasonBufferClosed:       flushReasonLabelBufferClosed,
+	}
 )
 
 // produceFailureReason is why a Hedger produce failed. One increment is one
@@ -379,7 +426,34 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 		ConstLabels: prometheus.Labels{"version": version, "franz_go_version": franzGoVersion},
 	}).Set(1)
 
-	return &metrics{
+	bufferFlushes := promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
+		Name: "warpstream_produce_buffer_flushes_total",
+		Help: "Total number of nonempty AgentBuffer flushes, by buffer (primary, hedge) and the reason for the flush: time_budget_exceeded (the linger timer fired), size_budget_exceeded (adding the next item or hedge group would exceed the batch budget so the pending items were flushed first, or a hedge group larger than the budget on its own was flushed at once) or buffer_closed (Close flushed what was pending). A flush counts once regardless of its outcome; a group larger than the budget that arrives behind pending items causes two flushes, both size_budget_exceeded.",
+	}, []string{"buffer", "reason"})
+
+	bufferFlushEstimatedBytes := promauto.With(reg).NewHistogramVec(prometheus.HistogramOpts{
+		Name:                            "warpstream_produce_buffer_flush_estimated_bytes",
+		Help:                            "Distribution of the estimated uncompressed size, in bytes, of each AgentBuffer flush, by buffer and flush reason. The value is the sum of the items' standalone batch estimates (including their batch headers) used for admission against the batch budget. It is not the compressed request size or the final merged encoding.",
+		NativeHistogramBucketFactor:     1.1,
+		NativeHistogramMaxBucketNumber:  100,
+		NativeHistogramMinResetDuration: time.Hour,
+	}, []string{"buffer", "reason"})
+
+	bufferFlushRecords := promauto.With(reg).NewHistogramVec(prometheus.HistogramOpts{
+		Name:                            "warpstream_produce_buffer_flush_records",
+		Help:                            "Distribution of the number of records carried by each AgentBuffer flush, by buffer and flush reason. Records are counted individually, including every record inside an encoded hedge entry. Retried records are counted again.",
+		NativeHistogramBucketFactor:     1.1,
+		NativeHistogramMaxBucketNumber:  100,
+		NativeHistogramMinResetDuration: time.Hour,
+	}, []string{"buffer", "reason"})
+
+	bufferMaxBytes := promauto.With(reg).NewGauge(prometheus.GaugeOpts{
+		Name: "warpstream_produce_buffer_max_bytes",
+		Help: "Configured uncompressed record-admission and batching budget in bytes; not a hard maximum on the final merged Produce request size.",
+	})
+
+	m := &metrics{
+		bufferMaxBytes: bufferMaxBytes,
 		partitionRoutes: [routeSourceCount]prometheus.Counter{
 			routeSourceLeader:  partitionRoutes.WithLabelValues(routeSourceLabelLeader),
 			routeSourceStandIn: partitionRoutes.WithLabelValues(routeSourceLabelStandIn),
@@ -434,10 +508,6 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 			agentpoolChurnAdded:   agentpoolAgentsChanged.WithLabelValues(agentpoolChurnLabelAdded),
 			agentpoolChurnRemoved: agentpoolAgentsChanged.WithLabelValues(agentpoolChurnLabelRemoved),
 		},
-		lingerFlushesTotal: promauto.With(reg).NewCounter(prometheus.CounterOpts{
-			Name: "warpstream_linger_flushes_total",
-			Help: "Total number of partition batch flushes triggered by the linger buffer.",
-		}),
 		flushesInFlight: promauto.With(reg).NewHistogram(prometheus.HistogramOpts{
 			Name:                            "warpstream_produce_flushes_in_flight",
 			Help:                            "Distribution of concurrent in-flight AgentBuffer flushes (main and hedge), sampled at each flush start (including itself).",
@@ -524,6 +594,23 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 		produceDirectRequestLatencySuccess: produceDirectRequestLatency.WithLabelValues("success", ""),
 		produceDirectRequestLatencyFailure: produceDirectRequestLatency.MustCurryWith(prometheus.Labels{"outcome": "failure"}),
 	}
+	// Create every series up front so the flush path never looks up labels and
+	// all of them export at zero before the first flush.
+	for k := range bufferKindCount {
+		for r := range flushReasonCount {
+			m.bufferFlushes[k][r] = bufferFlushes.WithLabelValues(bufferKindLabels[k], flushReasonLabels[r])
+			m.bufferFlushEstimatedBytes[k][r] = bufferFlushEstimatedBytes.WithLabelValues(bufferKindLabels[k], flushReasonLabels[r])
+			m.bufferFlushRecords[k][r] = bufferFlushRecords.WithLabelValues(bufferKindLabels[k], flushReasonLabels[r])
+		}
+	}
+	return m
+}
+
+// observeBufferFlush records one nonempty AgentBuffer flush.
+func (m *metrics) observeBufferFlush(kind bufferKind, reason flushReason, estimatedBytes int64, records int) {
+	m.bufferFlushes[kind][reason].Inc()
+	m.bufferFlushEstimatedBytes[kind][reason].Observe(float64(estimatedBytes))
+	m.bufferFlushRecords[kind][reason].Observe(float64(records))
 }
 
 // observeMetadataRefresh records one refresh. Membership is the sorted Agent

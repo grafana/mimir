@@ -17,13 +17,33 @@ func TestFinishedReading(t *testing.T) {
 	querierStats, ctx := stats.ContextWithEmptyStats(context.Background())
 
 	resp := &mockResponse{
-		stats: stats.Stats{SamplesProcessed: 456, FetchedChunkBytes: 9000},
+		stats: stats.Stats{
+			SamplesProcessed:           456,
+			FetchedChunkBytes:          9000,
+			RemoteResponseSeriesCount:  1,
+			RemoteResponseSamplesCount: 2,
+			RemoteResponseSeriesBytes:  3,
+			RemoteResponseSamplesBytes: 4,
+		},
 	}
 
 	err := finishedReading(ctx, resp)
 	require.NoError(t, err)
 	require.Zero(t, querierStats.SamplesProcessed, "should not directly update number of samples processed on querier stats as this will be captured by the frontend when the query is complete")
 	require.Equal(t, uint64(9000), querierStats.FetchedChunkBytes)
+
+	require.NoError(t, finishedReading(ctx, &mockResponse{
+		stats: stats.Stats{
+			RemoteResponseSeriesCount:  10,
+			RemoteResponseSamplesCount: 20,
+			RemoteResponseSeriesBytes:  30,
+			RemoteResponseSamplesBytes: 40,
+		},
+	}))
+	require.Equal(t, uint64(11), querierStats.LoadRemoteResponseSeriesCount())
+	require.Equal(t, uint64(22), querierStats.LoadRemoteResponseSamplesCount())
+	require.Equal(t, uint64(33), querierStats.LoadRemoteResponseSeriesBytes())
+	require.Equal(t, uint64(44), querierStats.LoadRemoteResponseSamplesBytes())
 }
 
 type mockResponse struct {

@@ -128,5 +128,6 @@ func mimirReadRoutes(cfg Config) []querytee.Route {
 		{Path: "/api/v1/search/metric_names", RouteName: "api_v1_search_metric_names", Methods: []string{"GET", "POST"}, ResponseComparator: nil},
 		{Path: "/api/v1/search/label_names", RouteName: "api_v1_search_label_names", Methods: []string{"GET", "POST"}, ResponseComparator: nil},
 		{Path: "/api/v1/search/label_values", RouteName: "api_v1_search_label_values", Methods: []string{"GET", "POST"}, ResponseComparator: nil},
+		{Path: "/api/v1/search/metadata", RouteName: "api_v1_search_metadata", Methods: []string{"GET", "POST"}, ResponseComparator: nil},
 	}
 }
