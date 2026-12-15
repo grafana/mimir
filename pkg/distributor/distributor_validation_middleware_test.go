@@ -53,6 +53,8 @@ func TestDistributor_prePushValidationMiddleware(t *testing.T) {
 
 		tooOldErr = fmt.Sprintf(sampleTimestampTooOldMsgFormat, tooOldTS, "series")
 		tooNewErr = fmt.Sprintf(sampleTimestampTooNewMsgFormat, tooNewTS, "series")
+
+		floatsAndHistogramsErr = fmt.Sprintf(floatsAndHistogramsMsgFormat, "series")
 	)
 	invalidSchemaHistogram := makeHistograms(currentTS, validHistogram)
 	invalidSchemaHistogram[0].Schema = 100
@@ -209,46 +211,65 @@ func TestDistributor_prePushValidationMiddleware(t *testing.T) {
 			wantRejected: map[string]int{reasonTooFarInPast: 1, reasonDuplicateTimestamp: 1},
 		},
 		{
-			name: "invalid float samples and valid histograms in the same series",
+			name: "series with both float samples and histograms",
 			input: []series{{
-				samples:    []mimirpb.Sample{{TimestampMs: tooOldTS, Value: 1}},
+				samples: []mimirpb.Sample{
+					{TimestampMs: otherTS, Value: 1},
+					{TimestampMs: currentTS, Value: 2},
+				},
 				histograms: makeHistograms(currentTS, validHistogram),
 			}},
-			want:         []series{{histograms: makeHistograms(currentTS, validHistogram)}},
-			wantErr:      tooOldErr,
-			wantSoftErr:  true,
-			wantRejected: map[string]int{reasonTooFarInPast: 1},
+			want:         nil,
+			wantErr:      floatsAndHistogramsErr,
+			wantRejected: map[string]int{reasonFloatsAndHistograms: 3},
 		},
 		{
-			name: "valid float samples and invalid histograms in the same series",
+			name: "series with both float samples and histograms does not affect valid series",
+			input: []series{
+				{
+					samples:    []mimirpb.Sample{{TimestampMs: currentTS, Value: 1}},
+					histograms: makeHistograms(currentTS, validHistogram),
+				},
+				{samples: []mimirpb.Sample{{TimestampMs: currentTS, Value: 2}}},
+				{histograms: makeHistograms(currentTS, validHistogram)},
+			},
+			want: []series{
+				{samples: []mimirpb.Sample{{TimestampMs: currentTS, Value: 2}}},
+				{histograms: makeHistograms(currentTS, validHistogram)},
+			},
+			wantErr:      floatsAndHistogramsErr,
+			wantSoftErr:  true,
+			wantRejected: map[string]int{reasonFloatsAndHistograms: 2},
+		},
+		{
+			name: "series with both float samples and histograms is rejected before its samples are validated",
 			input: []series{{
-				samples:    []mimirpb.Sample{{TimestampMs: currentTS, Value: 1}},
+				samples:    []mimirpb.Sample{{TimestampMs: tooOldTS, Value: 1}},
 				histograms: makeHistograms(tooNewTS, validHistogram),
 			}},
-			want:         []series{{samples: []mimirpb.Sample{{TimestampMs: currentTS, Value: 1}}}},
-			wantErr:      tooNewErr,
-			wantSoftErr:  true,
-			wantRejected: map[string]int{reasonTooFarInFuture: 1},
+			want:         nil,
+			wantErr:      floatsAndHistogramsErr,
+			wantRejected: map[string]int{reasonFloatsAndHistograms: 2},
 		},
 		{
-			name: "histogram with invalid schema and valid samples",
-			input: []series{{
-				samples:    []mimirpb.Sample{{TimestampMs: currentTS, Value: 1}},
-				histograms: invalidSchemaHistogram,
-			}},
+			name: "histogram with invalid schema and valid float series",
+			input: []series{
+				{samples: []mimirpb.Sample{{TimestampMs: currentTS, Value: 1}}},
+				{histograms: invalidSchemaHistogram},
+			},
 			want:         []series{{samples: []mimirpb.Sample{{TimestampMs: currentTS, Value: 1}}}},
 			wantErr:      fmt.Sprintf(invalidSchemaNativeHistogramMsgFormat, 100),
 			wantSoftErr:  true,
 			wantRejected: map[string]int{reasonInvalidNativeHistogramSchema: 1},
 		},
 		{
-			name: "histogram with too many buckets and valid samples",
+			name: "histogram with too many buckets and valid float series",
 			user: maxBucketsUser,
-			input: []series{{
-				samples: []mimirpb.Sample{{TimestampMs: currentTS, Value: 1}},
+			input: []series{
+				{samples: []mimirpb.Sample{{TimestampMs: currentTS, Value: 1}}},
 				// validHistogram is invalid here because of maxBucketsUser limits
-				histograms: makeHistograms(currentTS, validHistogram),
-			}},
+				{histograms: makeHistograms(currentTS, validHistogram)},
+			},
 			want: []series{{samples: []mimirpb.Sample{{TimestampMs: currentTS, Value: 1}}}},
 			wantErr: fmt.Sprintf(maxNativeHistogramBucketsMsgFormat,
 				currentTS, mimirpb.FromLabelAdaptersToString(makeTimeseries(validLabels, nil, nil, nil).Labels),

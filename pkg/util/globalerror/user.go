@@ -28,6 +28,7 @@ const (
 	SeriesBlockedLabelValueBytes          ID = "label-value-bytes-blocked-label"
 	SeriesWithDuplicateLabelNames         ID = "duplicate-label-names"
 	SeriesLabelsNotSorted                 ID = "labels-not-sorted"
+	SeriesWithFloatsAndHistograms         ID = "series-with-floats-and-histograms"
 	SampleTooFarInFuture                  ID = "too-far-in-future"
 	SampleTooFarInPast                    ID = "too-far-in-past"
 	MaxSeriesPerMetric                    ID = "max-series-per-metric"

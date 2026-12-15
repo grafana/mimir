@@ -2911,6 +2911,18 @@ A series that contains a duplicated label name is invalid and gets skipped durin
 Invalid series are skipped during ingestion. Valid series in the same request are ingested.
 {{< /admonition >}}
 
+### err-mimir-series-with-floats-and-histograms
+
+This non-critical error occurs when Mimir receives a write request that contains a series with both float samples and native histogram samples.
+The [remote write 2.0 specification](https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/) doesn't allow a series to contain both, and Prometheus never sends such series.
+
+The error message contains the series that was rejected.
+To fix this error, send the float samples and the native histogram samples of a series in separate time series in the write request, or check whether the client sends two different metrics with the same labels.
+
+{{< admonition type="note" >}}
+Invalid series are skipped during ingestion. Valid series in the same request are ingested.
+{{< /admonition >}}
+
 ### err-mimir-labels-not-sorted
 
 This error occurs when Mimir receives a write request that contains a series whose label names are not sorted alphabetically.

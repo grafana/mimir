@@ -49,6 +49,7 @@ var (
 	reasonInvalidNativeHistogramSchema = globalerror.InvalidSchemaNativeHistogram.LabelValue()
 	reasonInvalidNativeHistogram       = globalerror.InvalidNativeHistogram.LabelValue()
 	reasonDuplicateLabelNames          = globalerror.SeriesWithDuplicateLabelNames.LabelValue()
+	reasonFloatsAndHistograms          = globalerror.SeriesWithFloatsAndHistograms.LabelValue()
 	reasonTooFarInFuture               = globalerror.SampleTooFarInFuture.LabelValue()
 	reasonTooFarInPast                 = globalerror.SampleTooFarInPast.LabelValue()
 	reasonSampleTimestampTooOld        = globalerror.SampleTimestampTooOld.LabelValue()
@@ -97,9 +98,10 @@ var (
 		"received some series whose label value lengths exceed the limit; label values were replaced by their hash value",
 		validation.MaxLabelValueLengthFlag,
 	)
-	invalidLabelMsgFormat      = globalerror.SeriesInvalidLabel.Message("received a series with an invalid label: '%.200s' series: '%.200s'")
-	invalidLabelValueMsgFormat = globalerror.SeriesInvalidLabelValue.Message("received a series with invalid value in label '%.200s': '%.200s' metric: '%.200s'")
-	duplicateLabelMsgFormat    = globalerror.SeriesWithDuplicateLabelNames.Message("received a series with duplicate label name, label: '%.200s' series: '%.200s'")
+	invalidLabelMsgFormat        = globalerror.SeriesInvalidLabel.Message("received a series with an invalid label: '%.200s' series: '%.200s'")
+	invalidLabelValueMsgFormat   = globalerror.SeriesInvalidLabelValue.Message("received a series with invalid value in label '%.200s': '%.200s' metric: '%.200s'")
+	duplicateLabelMsgFormat      = globalerror.SeriesWithDuplicateLabelNames.Message("received a series with duplicate label name, label: '%.200s' series: '%.200s'")
+	floatsAndHistogramsMsgFormat = globalerror.SeriesWithFloatsAndHistograms.Message("received a series with both float samples and native histogram samples, series: '%.200s'")
 
 	tooManyLabelsMsgFormat = globalerror.MaxLabelNamesPerSeries.MessageWithPerTenantLimitConfig(
 		"received a series whose number of labels exceeds the limit (actual: %d, limit: %d) series: '%.200s%s'",
@@ -336,6 +338,7 @@ func newSampleValidationMetrics(r prometheus.Registerer) *sampleValidationMetric
 		reasonInvalidNativeHistogramSchema,
 		reasonInvalidNativeHistogram,
 		reasonDuplicateLabelNames,
+		reasonFloatsAndHistograms,
 		reasonTooFarInFuture,
 		reasonTooFarInPast,
 		reasonSampleTimestampTooOld,
