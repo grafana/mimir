@@ -51,15 +51,15 @@ func (ct *compartmentTokens) writeRequestIndexes(tokenIndexes []int) []int {
 // config, so a runtime config reload during a request can route a series differently in each of them.
 //
 // With the optimization, prePushSplitSeriesByReadCompartmentMiddleware could take one routers
-// snapshot. It would keep the read compartment of each series in a pooled slice on the Request, with
-// one entry for each entry of req.Timeseries. The three steps would then read the slice instead of
-// routing the series. The Kafka grouping could also use the series count of each read compartment to
-// allocate its slices with the exact size. The optimization would remove the repeated label scans,
-// hashes and binary searches. All the steps would use the same routers snapshot.
+// snapshot. It would keep a pooled slice of read compartments on the Request, with one entry for the
+// read compartment of each entry of req.Timeseries. The three steps would then read the slice of read
+// compartments instead of routing the series. The Kafka grouping could also use the series count of
+// each read compartment to allocate its slices with the exact size. The optimization would remove the
+// repeated label scans, hashes and binary searches. All the steps would use the same routers snapshot.
 //
-// Each step that removes series from req.Timeseries must remove the same entries from the slice. The
-// request cleanup must return the slice to the pool. Callers that do not use the push middlewares must
-// route the series themselves.
+// Each step that removes series from req.Timeseries must remove the same entries from the slice of
+// read compartments. The request cleanup must return the slice of read compartments to the pool.
+// Callers that do not use the push middlewares must route the series themselves.
 func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID string, req *mimirpb.WriteRequest) {
 	// With one compartment epoch, all the timestamps route a series to the same read compartment.
 	if routers.NumEpochs() <= 1 {
