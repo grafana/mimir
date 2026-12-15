@@ -1239,6 +1239,8 @@ Usage of ./cmd/mimir/mimir:
     	Max number of tenants for which blocks cleanup and maintenance should run concurrently. (default 20)
   -compactor.cleanup-interval duration
     	How frequently the compactor should run blocks cleanup and maintenance, as well as update the bucket index. (default 15m0s)
+  -compactor.cleanup-shutdown-grace-period duration
+    	[experimental] How long the compactor waits on shutdown for in-progress blocks cleanup and maintenance to complete, before it cancels them. The compactor stays in the ring until the cleanup completes or the grace period expires. 0 = cancel immediately.
   -compactor.compaction-concurrency int
     	Max number of concurrent compactions running. (default 1)
   -compactor.compaction-interval duration
