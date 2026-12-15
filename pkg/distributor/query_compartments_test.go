@@ -227,6 +227,22 @@ func TestDistributor_getIngesterReplicationSetsForQuery_Compartments(t *testing.
 		})
 	}
 
+	t.Run("a targeted compartment without partitions is skipped instead of failing the query", func(t *testing.T) {
+		// Compartment 1 has no partitions, like a new compartment or one whose partitions are all older than the lookback period.
+		d, _, metricForCompartment := prepareCompartmentsQueryTestDistributorWithPartitions(t, tenantID, numCompartments, nil, map[int][]int32{0: {0}, 1: {}})
+
+		// A query pinned to the empty compartment has nothing to query from ingesters.
+		matchers := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricForCompartment[1])}
+		replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
+		require.NoError(t, err)
+		assert.Empty(t, replicationSets)
+
+		// A query that fans out to all compartments only queries the compartment that has partitions.
+		replicationSets, err = d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), nil)
+		require.NoError(t, err)
+		assert.Equal(t, []int{0}, queriedPartitions(replicationSets))
+	})
+
 	t.Run("a query reads the read compartments of the compartment epochs that its time range overlaps", func(t *testing.T) {
 		// The metric is in read compartment 0 with 1 read compartment, and in read compartment 1 with 2.
 		movingMetric := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricForCompartment[1])}
@@ -480,6 +496,14 @@ func prepareCompartmentsQueryTestDistributorWithRingStates(t *testing.T, tenantI
 		activePartitions[c] = []int32{int32(c)}
 	}
 
+	return prepareCompartmentsQueryTestDistributorWithPartitions(t, tenantID, numCompartments, ringStates, activePartitions)
+}
+
+// prepareCompartmentsQueryTestDistributorWithPartitions is prepareCompartmentsQueryTestDistributorWithRingStates
+// with explicit active partitions, indexed by compartment. A compartment without partitions is empty.
+func prepareCompartmentsQueryTestDistributorWithPartitions(t *testing.T, tenantID string, numCompartments int, ringStates []ring.InstanceState, activePartitions map[int][]int32) (*Distributor, *prometheus.Registry, []string) {
+	t.Helper()
+
 	distributors, _, regs, _ := prepare(t, prepConfig{
 		numDistributors:         1,
 		ingestStorageEnabled:    true,
@@ -503,7 +527,7 @@ func prepareCompartmentsQueryTestDistributorWithRingStates(t *testing.T, tenantI
 
 	// Wait until each compartment's partition ring has discovered its active partition.
 	for c := 0; c < numCompartments; c++ {
-		test.Poll(t, 5*time.Second, 1, func() interface{} {
+		test.Poll(t, 5*time.Second, len(activePartitions[c]), func() interface{} {
 			return d.partitionInstanceRings.Get(c).PartitionRing().ActivePartitionsCount()
 		})
 	}
