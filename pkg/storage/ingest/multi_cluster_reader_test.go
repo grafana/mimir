@@ -73,7 +73,7 @@ func TestMultiClusterPartitionReader_ConsumesFromAllWriteCompartments(t *testing
 			})
 
 			reg := prometheus.NewPedanticRegistry()
-			reader, err := NewMultiClusterPartitionReader(clusterConfigs, tc.orderedCfg, partitionID, "ingester-0", multiClusterTestOffsetFilePath(t), compartments.Config{}, pusher, log.NewNopLogger(), reg)
+			reader, err := NewMultiClusterPartitionReader(clusterConfigs, clusterConfigs[0], tc.orderedCfg, partitionID, "ingester-0", multiClusterTestOffsetFilePath(t), compartments.Config{}, pusher, log.NewNopLogger(), reg)
 			require.NoError(t, err)
 			require.NoError(t, services.StartAndAwaitRunning(ctx, reader))
 			t.Cleanup(func() { require.NoError(t, services.StopAndAwaitTerminated(ctx, reader)) })
@@ -118,7 +118,7 @@ func TestMultiClusterPartitionReader_SingleClusterSkipsMerging(t *testing.T) {
 	clusterConfigs := []KafkaConfig{createTestKafkaConfig(clusterAddr, readTopic)}
 	noopPusher := pusherFunc(func(context.Context, *mimirpb.WriteRequest) error { return nil })
 
-	reader, err := NewMultiClusterPartitionReader(clusterConfigs, mergerCfg, 0, "ingester-0", multiClusterTestOffsetFilePath(t), compartments.Config{}, noopPusher, log.NewNopLogger(), prometheus.NewPedanticRegistry())
+	reader, err := NewMultiClusterPartitionReader(clusterConfigs, clusterConfigs[0], mergerCfg, 0, "ingester-0", multiClusterTestOffsetFilePath(t), compartments.Config{}, noopPusher, log.NewNopLogger(), prometheus.NewPedanticRegistry())
 	require.NoError(t, err)
 	assert.Nil(t, reader.merger)
 }
@@ -143,7 +143,7 @@ func TestMultiClusterPartitionReader_FailsToStartIfAnyClusterReaderFailsToStart(
 	brokenCfg.MaxReplayPeriod = 0
 	brokenCfg.ConsumeFromPositionAtStartup = consumeFromLastOffset
 
-	reader, err := NewMultiClusterPartitionReader([]KafkaConfig{healthyCfg, brokenCfg}, OrderedConsumptionConfig{}, partitionID, "ingester-0", multiClusterTestOffsetFilePath(t), compartments.Config{}, pusherFunc(func(context.Context, *mimirpb.WriteRequest) error { return nil }), log.NewNopLogger(), prometheus.NewPedanticRegistry())
+	reader, err := NewMultiClusterPartitionReader([]KafkaConfig{healthyCfg, brokenCfg}, healthyCfg, OrderedConsumptionConfig{}, partitionID, "ingester-0", multiClusterTestOffsetFilePath(t), compartments.Config{}, pusherFunc(func(context.Context, *mimirpb.WriteRequest) error { return nil }), log.NewNopLogger(), prometheus.NewPedanticRegistry())
 	require.NoError(t, err)
 
 	// Starting must fail: an ingester must not start if it cannot consume from every write compartment.
@@ -158,7 +158,7 @@ func TestNewMultiClusterPartitionReader(t *testing.T) {
 	noopPusher := pusherFunc(func(context.Context, *mimirpb.WriteRequest) error { return nil })
 
 	t.Run("rejects empty cluster configs", func(t *testing.T) {
-		_, err := NewMultiClusterPartitionReader(nil, OrderedConsumptionConfig{}, 0, "ingester-0", multiClusterTestOffsetFilePath(t), compartments.Config{}, noopPusher, log.NewNopLogger(), prometheus.NewPedanticRegistry())
+		_, err := NewMultiClusterPartitionReader(nil, KafkaConfig{}, OrderedConsumptionConfig{}, 0, "ingester-0", multiClusterTestOffsetFilePath(t), compartments.Config{}, noopPusher, log.NewNopLogger(), prometheus.NewPedanticRegistry())
 		require.Error(t, err)
 	})
 
@@ -187,7 +187,7 @@ func TestNewMultiClusterPartitionReader(t *testing.T) {
 		for name, tc := range tests {
 			t.Run(name, func(t *testing.T) {
 				compartmentsCfg := compartments.Config{Enabled: true, Compartment0WithoutSuffix: tc.compartment0WithoutSuffix}
-				reader, err := NewMultiClusterPartitionReader(clusterConfigs, OrderedConsumptionConfig{}, 0, "ingester-0", filepath.Join(offsetFileDir, "kafka-offset.json"), compartmentsCfg, noopPusher, log.NewNopLogger(), prometheus.NewPedanticRegistry())
+				reader, err := NewMultiClusterPartitionReader(clusterConfigs, clusterConfigs[0], OrderedConsumptionConfig{}, 0, "ingester-0", filepath.Join(offsetFileDir, "kafka-offset.json"), compartmentsCfg, noopPusher, log.NewNopLogger(), prometheus.NewPedanticRegistry())
 				require.NoError(t, err)
 				require.Len(t, reader.readers, 2)
 
@@ -216,7 +216,7 @@ func TestMultiClusterPartitionReader_WaitReadConsistencyUntilOffsets_RejectsKafk
 	_, clusterAddr := testkafka.CreateCluster(t, partitionID+1, readTopic)
 	clusterConfigs := []KafkaConfig{createTestKafkaConfig(clusterAddr, readTopic), createTestKafkaConfig(clusterAddr, readTopic)}
 
-	reader, err := NewMultiClusterPartitionReader(clusterConfigs, OrderedConsumptionConfig{}, partitionID, "ingester-0", multiClusterTestOffsetFilePath(t), compartments.Config{}, pusherFunc(func(context.Context, *mimirpb.WriteRequest) error { return nil }), log.NewNopLogger(), prometheus.NewPedanticRegistry())
+	reader, err := NewMultiClusterPartitionReader(clusterConfigs, clusterConfigs[0], OrderedConsumptionConfig{}, partitionID, "ingester-0", multiClusterTestOffsetFilePath(t), compartments.Config{}, pusherFunc(func(context.Context, *mimirpb.WriteRequest) error { return nil }), log.NewNopLogger(), prometheus.NewPedanticRegistry())
 	require.NoError(t, err)
 
 	// Fewer offsets than Kafka clusters is an invariant violation.
@@ -256,7 +256,7 @@ func TestMultiClusterPartitionReader_WaitReadConsistencyUntilOffsets_RoutesOffse
 	require.NoError(t, writer1.WriteSync(ctx, readTopic, partitionID, tenantID, writeReq("c1_0")))
 
 	pusher := pusherFunc(func(context.Context, *mimirpb.WriteRequest) error { return nil })
-	reader, err := NewMultiClusterPartitionReader([]KafkaConfig{cfg0, cfg1}, OrderedConsumptionConfig{}, partitionID, "ingester-0", multiClusterTestOffsetFilePath(t), compartments.Config{}, pusher, log.NewNopLogger(), prometheus.NewPedanticRegistry())
+	reader, err := NewMultiClusterPartitionReader([]KafkaConfig{cfg0, cfg1}, cfg0, OrderedConsumptionConfig{}, partitionID, "ingester-0", multiClusterTestOffsetFilePath(t), compartments.Config{}, pusher, log.NewNopLogger(), prometheus.NewPedanticRegistry())
 	require.NoError(t, err)
 	require.NoError(t, services.StartAndAwaitRunning(ctx, reader))
 	t.Cleanup(func() { require.NoError(t, services.StopAndAwaitTerminated(ctx, reader)) })
@@ -276,4 +276,20 @@ func TestMultiClusterPartitionReader_WaitReadConsistencyUntilOffsets_RoutesOffse
 	err = reader.WaitReadConsistencyUntilOffsets(swapCtx, kmeta.NewMultiClusterPartitionOffsets([]int64{0, 2}))
 	require.Error(t, err)
 	require.ErrorContains(t, err, "write compartment 1")
+}
+
+// The merged consumer handles the records of every write compartment, so it must get the undivided ingestion
+// concurrency instead of the per-compartment share.
+func TestMultiClusterPartitionReader_MergedConsumerUsesUndividedConcurrency(t *testing.T) {
+	base := KafkaConfig{IngestionConcurrencyMax: 8}
+	orderedCfg := OrderedConsumptionConfig{Enabled: true, MaxBatchRecords: 1024, MaxBatchWait: 10 * time.Millisecond}
+	noopPusher := pusherFunc(func(context.Context, *mimirpb.WriteRequest) error { return nil })
+
+	// With 8 compartments the per-cluster share is 1.
+	clusterConfigs := WriteCompartmentConfigs(base, 8, "ingest-rc-0")
+	reader, err := NewMultiClusterPartitionReader(clusterConfigs, base, orderedCfg, 0, "ingester-0", multiClusterTestOffsetFilePath(t), compartments.Config{}, noopPusher, log.NewNopLogger(), prometheus.NewPedanticRegistry())
+	require.NoError(t, err)
+
+	consumer := reader.merger.consumerFactory.consumer().(*PusherConsumer)
+	assert.Equal(t, 8, consumer.kafkaConfig.IngestionConcurrencyMax)
 }
