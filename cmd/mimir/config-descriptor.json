@@ -14468,6 +14468,17 @@
         },
         {
           "kind": "field",
+          "name": "cleanup_shutdown_grace_period",
+          "required": false,
+          "desc": "How long the compactor waits on shutdown for in-progress blocks cleanup and maintenance to complete, before it cancels them. The compactor stays in the ring until the cleanup completes or the grace period expires. 0 = cancel immediately.",
+          "fieldValue": null,
+          "fieldDefaultValue": 0,
+          "fieldFlag": "compactor.cleanup-shutdown-grace-period",
+          "fieldType": "duration",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
           "name": "deletion_delay",
           "required": false,
           "desc": "Time before a block marked for deletion is deleted from bucket. If not 0, blocks will be marked for deletion and the compactor component will permanently delete blocks marked for deletion from the bucket. If 0, blocks will be deleted straight away. Note that deleting blocks immediately can cause query failures.",
