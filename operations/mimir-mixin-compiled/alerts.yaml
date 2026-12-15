@@ -689,8 +689,7 @@ groups:
               # See: https://github.com/grafana/mimir/issues/2466
               container_memory_rss{container=~"(ingester)"}
                 / on(cluster, namespace, pod, container) group_left
-              # The limit comes from kube-state-metrics: kube-prometheus-stack drops cAdvisor's container_spec_* series by default.
-              max by(cluster, namespace, pod, container) (kube_pod_container_resource_limits{container=~"(ingester)", resource="memory"})
+              max by(cluster, namespace, pod, container) (kube_pod_container_resource_limits{container=~"(ingester)", resource="memory"} > 0)
             )
             # Match only Mimir namespaces.
             * on(cluster, namespace) group_left max by(cluster, namespace) (cortex_build_info)
@@ -709,8 +708,7 @@ groups:
               # See: https://github.com/grafana/mimir/issues/2466
               container_memory_rss{container=~"(ingester)"}
                 / on(cluster, namespace, pod, container) group_left
-              # The limit comes from kube-state-metrics: kube-prometheus-stack drops cAdvisor's container_spec_* series by default.
-              max by(cluster, namespace, pod, container) (kube_pod_container_resource_limits{container=~"(ingester)", resource="memory"})
+              max by(cluster, namespace, pod, container) (kube_pod_container_resource_limits{container=~"(ingester)", resource="memory"} > 0)
             )
             # Match only Mimir namespaces.
             * on(cluster, namespace) group_left max by(cluster, namespace) (cortex_build_info)
@@ -1037,8 +1035,7 @@ groups:
             (
               container_memory_working_set_bytes{container="alertmanager"}
                 / on(cluster, namespace, pod, container) group_left
-              # The limit comes from kube-state-metrics: kube-prometheus-stack drops cAdvisor's container_spec_* series by default.
-              max by(cluster, namespace, pod, container) (kube_pod_container_resource_limits{container="alertmanager", resource="memory"})
+              max by(cluster, namespace, pod, container) (kube_pod_container_resource_limits{container="alertmanager", resource="memory"} > 0)
             ) > 0.80
           for: 15m
           labels:
@@ -1052,8 +1049,7 @@ groups:
             (
               container_memory_working_set_bytes{container="alertmanager"}
                 / on(cluster, namespace, pod, container) group_left
-              # The limit comes from kube-state-metrics: kube-prometheus-stack drops cAdvisor's container_spec_* series by default.
-              max by(cluster, namespace, pod, container) (kube_pod_container_resource_limits{container="alertmanager", resource="memory"})
+              max by(cluster, namespace, pod, container) (kube_pod_container_resource_limits{container="alertmanager", resource="memory"} > 0)
             ) > 0.90
           for: 15m
           labels:

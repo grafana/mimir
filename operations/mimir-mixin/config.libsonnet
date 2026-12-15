@@ -332,12 +332,12 @@
 
     alertmanager_alerts: {
       kubernetes: {
+        // The limit comes from kube-state-metrics: kube-prometheus-stack drops cAdvisor's container_spec_* series by default.
         memory_allocation: |||
           (
             container_memory_working_set_bytes{container="alertmanager"}
               / on(%(alert_aggregation_labels)s, %(per_instance_label)s, container) group_left
-            # The limit comes from kube-state-metrics: kube-prometheus-stack drops cAdvisor's container_spec_* series by default.
-            max by(%(alert_aggregation_labels)s, %(per_instance_label)s, container) (kube_pod_container_resource_limits{container="alertmanager", resource="memory"})
+            max by(%(alert_aggregation_labels)s, %(per_instance_label)s, container) (kube_pod_container_resource_limits{container="alertmanager", resource="memory"} > 0)
           ) > %(threshold)s
         |||,
       },
@@ -349,14 +349,14 @@
     },
     ingester_alerts: {
       kubernetes: {
+        // The limit comes from kube-state-metrics: kube-prometheus-stack drops cAdvisor's container_spec_* series by default.
         memory_allocation: |||
           (
             # We use RSS instead of working set memory because of the ingester's extensive usage of mmap.
             # See: https://github.com/grafana/mimir/issues/2466
             container_memory_rss{container=~"(%(ingester)s)"}
               / on(%(alert_aggregation_labels)s, %(per_instance_label)s, container) group_left
-            # The limit comes from kube-state-metrics: kube-prometheus-stack drops cAdvisor's container_spec_* series by default.
-            max by(%(alert_aggregation_labels)s, %(per_instance_label)s, container) (kube_pod_container_resource_limits{container=~"(%(ingester)s)", resource="memory"})
+            max by(%(alert_aggregation_labels)s, %(per_instance_label)s, container) (kube_pod_container_resource_limits{container=~"(%(ingester)s)", resource="memory"} > 0)
           )
           # Match only Mimir namespaces.
           * on(%(alert_aggregation_labels)s) group_left max by(%(alert_aggregation_labels)s) (cortex_build_info)
