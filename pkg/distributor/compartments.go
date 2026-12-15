@@ -71,7 +71,10 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 		readCompartments []int
 		found            [compartments.MaxReadCompartments]bool
 	)
+	// Only a series with timestamps in more than one compartment epoch can have items in more than one
+	// read compartment.
 	for _, i := range seriesInMoreThanOneCompartmentEpoch(routers, req) {
+		// Remove the read compartments of the previous series.
 		for _, c := range readCompartments {
 			found[c] = false
 		}
@@ -79,6 +82,10 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 
 		series := req.Timeseries[i].TimeSeries
 		metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(series.Labels)
+
+		// compartmentAt returns the read compartment of the series at the timestamp t. Each compartment
+		// epoch has a different Router. Consecutive items are usually in the same compartment epoch, so
+		// compartmentAt routes the series again only when the Router changes.
 		var (
 			lastRouter      *compartments.Router
 			lastCompartment int
@@ -96,6 +103,8 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 			minT              = int64(math.MaxInt64)
 			seriesCompartment int
 		)
+		// addCompartmentAt adds the read compartment of the timestamp t to readCompartments, if it is not
+		// there yet, and keeps the read compartment of the earliest timestamp in seriesCompartment.
 		addCompartmentAt := func(t int64) {
 			c := compartmentAt(t)
 			if t < minT {
@@ -106,6 +115,7 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 				readCompartments = append(readCompartments, c)
 			}
 		}
+		// Find the read compartments of all the items of the series.
 		for _, s := range series.Samples {
 			addCompartmentAt(s.TimestampMs)
 		}
@@ -120,6 +130,9 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 			continue
 		}
 
+		// For each other read compartment, append a copy of the series with only the items of that read
+		// compartment. Only the original series keeps the created timestamp, so only one read compartment
+		// gets it.
 		for _, c := range readCompartments {
 			if c == seriesCompartment {
 				continue
@@ -129,6 +142,8 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 			keepItemsOfReadCompartment(part.TimeSeries, c, compartmentAt)
 			req.Timeseries = append(req.Timeseries, part)
 		}
+		// Keep only the items of the read compartment of the earliest timestamp in the original series.
+		// The removed items make the cached wire bytes of the original series incorrect, so clear them.
 		keepItemsOfReadCompartment(series, seriesCompartment, compartmentAt)
 		req.Timeseries[i].SamplesUpdated()
 		req.Timeseries[i].HistogramsUpdated()
