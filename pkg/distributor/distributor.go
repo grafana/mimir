@@ -1873,7 +1873,7 @@ func (d *Distributor) logLabelValueTooLongSummaries(userID string, valueTooLongS
 // series goes to the read compartment of the compartment epochs of its timestamps.
 func (d *Distributor) prePushSplitSeriesByReadCompartmentMiddleware(next PushFunc) PushFunc {
 	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) error {
-		if d.compartmentRouter == nil {
+		if !d.cfg.Compartments.Enabled {
 			return next(ctx, pushReq)
 		}
 
@@ -1946,7 +1946,7 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 			readCompartments                []int
 			rejectedHashesByReadCompartment [][]uint64
 		)
-		if d.compartmentRouter == nil {
+		if !d.cfg.Compartments.Enabled {
 			trackedAsync, rejectedHashes, err = d.trackTenantSeries(ctx, limitsKey, seriesHashes)
 		} else {
 			routers, now = d.compartmentRouters(), time.Now().UnixMilli()
@@ -1971,7 +1971,7 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 			discardedSamples       int
 			activeSeriesLimitedErr error
 		)
-		if d.compartmentRouter == nil {
+		if !d.cfg.Compartments.Enabled {
 			numRejectedSeries = len(rejectedHashes)
 			if numRejectedSeries > 0 {
 				discardedSamples = filterOutRejectedSeries(req, seriesHashes, rejectedHashes)
