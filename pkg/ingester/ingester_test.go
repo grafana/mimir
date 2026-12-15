@@ -188,6 +188,43 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expectedError: "ingester read compartment ID 2 is out of range [0, 2)",
 		},
+		"zero rate update period fails validation": {
+			setup: func(cfg *Config) {
+				cfg.RateUpdatePeriod = 0
+			},
+			expectedError: "-ingester.rate-update-period must be greater than 0",
+		},
+		"negative rate update period fails validation": {
+			setup: func(cfg *Config) {
+				cfg.RateUpdatePeriod = -time.Second
+			},
+			expectedError: "-ingester.rate-update-period must be greater than 0",
+		},
+		"zero TSDB config update period fails validation": {
+			setup: func(cfg *Config) {
+				cfg.TSDBConfigUpdatePeriod = 0
+			},
+			expectedError: "-ingester.tsdb-config-update-period must be greater than 0",
+		},
+		"negative TSDB config update period fails validation": {
+			setup: func(cfg *Config) {
+				cfg.TSDBConfigUpdatePeriod = -time.Second
+			},
+			expectedError: "-ingester.tsdb-config-update-period must be greater than 0",
+		},
+		"zero active series metrics update period fails validation when enabled": {
+			setup: func(cfg *Config) {
+				cfg.ActiveSeriesMetrics.Enabled = true
+				cfg.ActiveSeriesMetrics.UpdatePeriod = 0
+			},
+			expectedError: "-ingester.active-series-metrics-update-period must be greater than 0",
+		},
+		"zero active series metrics update period passes validation when disabled": {
+			setup: func(cfg *Config) {
+				cfg.ActiveSeriesMetrics.Enabled = false
+				cfg.ActiveSeriesMetrics.UpdatePeriod = 0
+			},
+		},
 		"positive max derived token partitions passes validation": {
 			setup: func(cfg *Config) {
 				cfg.IngesterPartitionRing.MaxDerivedTokenPartitions = 128
