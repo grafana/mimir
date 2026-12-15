@@ -155,12 +155,16 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, fr
 				}
 
 				sets, err := r.GetReplicationSetsForOperation(readNoExtend)
-				// A targeted compartment can have no partitions to query, for example when the lookback period
-				// filters out all of them, or when the compartment is new. Skip it instead of failing the query.
-				// The lookback period is capped at query-ingesters-within, so the ingesters hold no data of this
-				// compartment that the store-gateways lack: the querier reads the store-gateways for all data older
-				// than query-store-after, independently of what the distributor returns.
-				if errors.Is(err, ring.ErrEmptyRing) {
+				// The lookback period can filter out every partition of a targeted compartment, for example when it
+				// has been drained. Skip it instead of failing the query. The lookback period is capped at
+				// query-ingesters-within, so the ingesters hold no data of this compartment that the store-gateways
+				// lack: the querier reads the store-gateways for all data older than query-store-after, independently
+				// of what the distributor returns.
+				//
+				// A compartment with no partitions at all is not skipped, because this distributor may not have seen
+				// the partitions of a new compartment yet while they already receive writes, and skipping would then
+				// silently return incomplete results.
+				if errors.Is(err, ring.ErrEmptyRing) && d.partitionInstanceRings.Get(c).PartitionRing().PartitionsCount() > 0 {
 					continue
 				}
 				if err != nil {

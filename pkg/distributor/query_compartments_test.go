@@ -227,20 +227,30 @@ func TestDistributor_getIngesterReplicationSetsForQuery_Compartments(t *testing.
 		})
 	}
 
-	t.Run("a targeted compartment without partitions is skipped instead of failing the query", func(t *testing.T) {
-		// Compartment 1 has no partitions, like a new compartment or one whose partitions are all older than the lookback period.
-		d, _, metricForCompartment := prepareCompartmentsQueryTestDistributorWithPartitions(t, tenantID, numCompartments, nil, map[int][]int32{0: {0}, 1: {}})
+	t.Run("a targeted compartment whose partitions are all filtered out by the lookback period is skipped", func(t *testing.T) {
+		// Compartment 1 only has a partition that has been inactive for longer than the lookback period.
+		d, _, metricForCompartment := prepareCompartmentsQueryTestDistributorWithPartitions(t, tenantID, numCompartments, nil, map[int][]int32{0: {0}}, map[int][]int32{1: {1}})
 
-		// A query pinned to the empty compartment has nothing to query from ingesters.
+		// A query pinned to that compartment has nothing to query from the ingesters.
 		matchers := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricForCompartment[1])}
 		replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
 		require.NoError(t, err)
 		assert.Empty(t, replicationSets)
 
-		// A query that fans out to all compartments only queries the compartment that has partitions.
+		// A query that fans out to all compartments only queries the compartment that still has a partition.
 		replicationSets, err = d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), nil)
 		require.NoError(t, err)
 		assert.Equal(t, []int{0}, queriedPartitions(replicationSets))
+	})
+
+	t.Run("a targeted compartment with no partitions at all fails the query", func(t *testing.T) {
+		// Compartment 1 has no partitions in its ring, like a new compartment that this distributor has not seen yet.
+		d, _, metricForCompartment := prepareCompartmentsQueryTestDistributorWithPartitions(t, tenantID, numCompartments, nil, map[int][]int32{0: {0}}, nil)
+
+		matchers := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricForCompartment[1])}
+		_, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
+		require.ErrorIs(t, err, ring.ErrEmptyRing)
+		require.ErrorContains(t, err, "read compartment 1")
 	})
 
 	t.Run("a query reads the read compartments of the compartment epochs that its time range overlaps", func(t *testing.T) {
@@ -496,12 +506,13 @@ func prepareCompartmentsQueryTestDistributorWithRingStates(t *testing.T, tenantI
 		activePartitions[c] = []int32{int32(c)}
 	}
 
-	return prepareCompartmentsQueryTestDistributorWithPartitions(t, tenantID, numCompartments, ringStates, activePartitions)
+	return prepareCompartmentsQueryTestDistributorWithPartitions(t, tenantID, numCompartments, ringStates, activePartitions, nil)
 }
 
 // prepareCompartmentsQueryTestDistributorWithPartitions is prepareCompartmentsQueryTestDistributorWithRingStates
-// with explicit active partitions, indexed by compartment. A compartment without partitions is empty.
-func prepareCompartmentsQueryTestDistributorWithPartitions(t *testing.T, tenantID string, numCompartments int, ringStates []ring.InstanceState, activePartitions map[int][]int32) (*Distributor, *prometheus.Registry, []string) {
+// with explicit active and inactive partitions, indexed by compartment. The inactive partitions have been
+// inactive for longer than the lookback period. A compartment without partitions is empty.
+func prepareCompartmentsQueryTestDistributorWithPartitions(t *testing.T, tenantID string, numCompartments int, ringStates []ring.InstanceState, activePartitions, inactivePartitions map[int][]int32) (*Distributor, *prometheus.Registry, []string) {
 	t.Helper()
 
 	distributors, _, regs, _ := prepare(t, prepConfig{
@@ -515,6 +526,7 @@ func prepareCompartmentsQueryTestDistributorWithPartitions(t *testing.T, tenantI
 		replicationFactor:           1,
 		numCompartments:             numCompartments,
 		compartmentActivePartitions: activePartitions,
+		compartmentInactivePartitions: inactivePartitions,
 		limits:                      prepareDefaultLimits(),
 		configure: func(cfg *Config) {
 			cfg.Compartments.Enabled = true
