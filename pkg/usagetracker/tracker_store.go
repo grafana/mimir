@@ -48,9 +48,12 @@ type trackerStore struct {
 	// written with a different shard count can be detected and re-sharded on load.
 	numShards int
 
-	mtx           sync.RWMutex
+	mtx sync.RWMutex
+
+	// +checklocks:mtx
 	sortedTenants []string
-	tenants       map[string]*trackedTenant
+	// +checklocks:mtx
+	tenants map[string]*trackedTenant
 
 	// sortedUsersCloseToLimit is an immutable list of user IDs that are close to their limits.
 	// This field is replaced atomically in updateLimits() and read without the lock.
