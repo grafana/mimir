@@ -200,6 +200,20 @@ func (d *driver) runCases(ctx context.Context, cfg config, cases []string) ([]Ca
 	var reports []CaseReport
 	for _, name := range append([]string{"ingest-only"}, cases...) {
 		log.Printf("measuring %s for %s", name, cfg.caseDuration)
+		// Keep the unlimited read outside the measured window. Reuse its exact interval and
+		// selectors for the whole case, even as the live feed advances.
+		var fixed *request
+		if name != "ingest-only" && d.compareFraction > 0 {
+			first := d.gen.caseRequest(name, 0)
+			ref, err := d.limitReference(ctx, first)
+			if err != nil {
+				return nil, fmt.Errorf("%s unlimited reference: %w", name, err)
+			}
+			if ref != nil {
+				first.reference = ref
+				fixed = first
+			}
+		}
 		s := newSampler(d.ingesters, d.feed)
 		s.start = s.snapshot(ctx)
 		s.startAt = time.Now()
@@ -223,7 +237,11 @@ func (d *driver) runCases(ctx context.Context, cfg config, cases []string) ([]Ca
 			sleep(ctx, cfg.caseDuration)
 		} else {
 			for n := 0; ctx.Err() == nil && (n == 0 || time.Since(s.startAt) < cfg.caseDuration); n++ {
-				d.compare(ctx, d.gen.caseRequest(name, n), nil, 0)
+				req := fixed
+				if req == nil {
+					req = d.gen.caseRequest(name, n)
+				}
+				d.compare(ctx, req, nil, 0)
 			}
 		}
 		profiles.Wait()
@@ -239,6 +257,11 @@ func (d *driver) runCases(ctx context.Context, cfg config, cases []string) ([]Ca
 			log.Printf("%s %s CPU cores %s, allocated bytes/s %s", name, ing.name, formatRate(r.CPUCores, "%.3f"), formatRate(r.AllocBytesPerS, "%.0f"))
 			report.CPUCores = append(report.CPUCores, r.CPUCores)
 			report.AllocBytesPerS = append(report.AllocBytesPerS, r.AllocBytesPerS)
+		}
+		if fixed != nil {
+			if err := d.finishSubsets(ctx, fixed); err != nil {
+				return nil, fmt.Errorf("%s final reference: %w", name, err)
+			}
 		}
 		reports = append(reports, report)
 		if stats := d.stats[name]; stats != nil {

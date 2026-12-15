@@ -108,6 +108,118 @@ func fetch(ctx context.Context, c client.IngesterClient, req *request) ([]any, e
 	return out, err
 }
 
+// A limit permits any subset. Validate each ingester, including A, against A's unlimited read.
+type limitReference struct {
+	values  map[uint64]struct{}
+	want    int
+	limit   int64
+	pending []pendingSubset
+}
+
+func (r *request) unlimited() (*request, int64) {
+	full := *r
+	full.reference = nil
+	switch {
+	case r.labelValues != nil && r.labelValues.Limit > 0:
+		q := *r.labelValues
+		q.Limit = 0
+		full.labelValues = &q
+		return &full, r.labelValues.Limit
+	case r.labelNames != nil && r.labelNames.Limit > 0:
+		q := *r.labelNames
+		q.Limit = 0
+		full.labelNames = &q
+		return &full, r.labelNames.Limit
+	case r.metricsFor != nil && r.metricsFor.Limit > 0:
+		q := *r.metricsFor
+		q.Limit = 0
+		full.metricsFor = &q
+		return &full, r.metricsFor.Limit
+	default:
+		return nil, 0
+	}
+}
+
+func (d *driver) limitReference(ctx context.Context, req *request) (*limitReference, error) {
+	full, limit := req.unlimited()
+	if full == nil {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(readContext(ctx, req.tenant, d.feed.offsetProducedBefore(d.offsetAge)), d.timeout)
+	defer cancel()
+	resp, err := fetch(ctx, d.ingesters[0].client, full)
+	if err != nil {
+		return nil, err
+	}
+	items, err := normalize(full, resp, nil, d.itemLimit)
+	if err != nil {
+		return nil, err
+	}
+	values := make(map[uint64]struct{}, len(items))
+	for _, v := range items {
+		values[v] = struct{}{}
+	}
+	return &limitReference{values: values, limit: limit, want: int(min(limit, int64(len(values))))}, nil
+}
+
+// Retain only hashes absent from the initial reference. Keeping every response until
+// the end of a case would require memory proportional to the read rate times the limit.
+type pendingSubset struct {
+	diffs []responseDiff
+	count int
+}
+
+func (ref *limitReference) check(items []uint64) responseDiff {
+	if len(items) < ref.want || int64(len(items)) > ref.limit {
+		return responseDiff{invalid: fmt.Sprintf("returned %d items, expected %d", len(items), ref.want)}
+	}
+	var diff responseDiff
+	for i, v := range items {
+		if i > 0 && v == items[i-1] {
+			return responseDiff{invalid: "returned a duplicate item"}
+		}
+		if _, ok := ref.values[v]; !ok {
+			if diff.items == nil {
+				diff.items = map[uint64]int{}
+			}
+			diff.items[v] = 1
+		}
+	}
+	if int64(len(items)) < ref.limit && len(items)-len(diff.items) < ref.want {
+		return responseDiff{invalid: "omitted items before reaching the limit"}
+	}
+	return diff
+}
+
+// The live feed can add values even for a fixed time range. Check new values together
+// after the case to keep unlimited reads out of its CPU profile.
+func (d *driver) finishSubsets(ctx context.Context, req *request) error {
+	ref := req.reference
+	if len(ref.pending) == 0 {
+		return nil
+	}
+	final, err := d.limitReference(ctx, req)
+	if err != nil {
+		return err
+	}
+	for _, read := range ref.pending {
+		for i := range read.diffs {
+			diff := &read.diffs[i]
+			for v := range diff.items {
+				if _, ok := final.values[v]; ok {
+					delete(diff.items, v)
+				}
+			}
+			if len(diff.items) > 0 {
+				diff.invalid = "returned an item outside A's unlimited response"
+			}
+		}
+		d.recordComparison(ctx, req, read.diffs, 0, read.count)
+	}
+	ref.pending = nil
+	return nil
+}
+
 // normalize returns the response's items as their sorted hashes, comparable with another's: the items of the largest
 // responses, by many reads at once, would not fit in memory as text. The items whose hashes explain has are kept as
 // text in it, to show what differs.
@@ -205,6 +317,10 @@ func normalize(req *request, responses []any, explain map[uint64]string, limit i
 		}
 	}
 	slices.Sort(items)
+	if req.reference != nil {
+		// Duplicate entries consume the limit and must be reported.
+		return items, nil
+	}
 	// A series' sample in two chunks, such as a compacted block's and the head's, is one sample to a querier.
 	return slices.Compact(items), nil
 }

@@ -17,8 +17,9 @@ import (
 
 // request is one read of the bench, for every ingester alike.
 type request struct {
-	api    string
-	tenant string
+	reference *limitReference
+	api       string
+	tenant    string
 	// One of these, by api.
 	query          *client.QueryRequest
 	activeSeries   *client.ActiveSeriesRequest

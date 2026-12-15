@@ -482,7 +482,8 @@ pre { white-space: pre-wrap; word-break: break-all; font-size: 11px; background:
 
   // Per ingester: its persistent differences from A when more than B compare with it, its errors and its latencies.
   const per = (label) => L.map((l) => `${label} ${l}`);
-  const mismatchHeads = others.length > 1 ? others.map((i) => `Mismatch ${L[i]}`) : [];
+  const mismatchColumns = Object.values(apis).some(x => x.mismatch_of?.[0]) ? [0, ...others] : (others.length > 1 ? others : []);
+  const mismatchHeads = mismatchColumns.map((i) => `Mismatch ${L[i]}`);
   const quantiles = [['p50', 'P50'], ['p90', 'P90'], ['p99', 'P99'], ['p99.9', 'P999'], ['Max', 'Max']];
   const bad = (v) => ({ text: v, attrs: v ? { class: 'bad' } : {} });
   if (R.cases?.length) {
@@ -523,7 +524,7 @@ pre { white-space: pre-wrap; word-break: break-all; font-size: 11px; background:
     ...quantiles.flatMap(([label]) => per(label)), 'Items per read'],
     apiOrder.map((a) => {
       const x = apis[a], l = x.latency_ms;
-      return [a, x.sent, x.compared, bad(x.mismatch), ...(mismatchHeads.length ? others.map((i) => bad((x.mismatch_of || [])[i] || 0)) : []),
+      return [a, x.sent, x.compared, bad(x.mismatch), ...mismatchColumns.map((i) => bad((x.mismatch_of || [])[i] || 0)),
         x.match_after_retry, x.too_large, x.dropped, ...x.errors.map(bad),
         ...quantiles.flatMap(([, key]) => l.map((q) => fmt.ms(q[key]))), fmt.count(x.items_per_read)];
     }));

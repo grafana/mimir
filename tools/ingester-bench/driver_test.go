@@ -145,3 +145,86 @@ func TestDriverOversizedResponses(t *testing.T) {
 		})
 	}
 }
+
+type limitedValuesClient struct {
+	client.IngesterClient
+	full, limited  []string
+	unlimitedReads int
+}
+
+func (c *limitedValuesClient) LabelValues(_ context.Context, req *client.LabelValuesRequest, _ ...grpc.CallOption) (*client.LabelValuesResponse, error) {
+	if req.Limit == 0 {
+		c.unlimitedReads++
+		return &client.LabelValuesResponse{LabelValues: c.full}, nil
+	}
+	return &client.LabelValuesResponse{LabelValues: c.limited}, nil
+}
+
+func TestLimitedLabelValues(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		a, b []string
+		bad  int
+	}{
+		{"different valid subsets", []string{"a", "b"}, []string{"b", "c"}, -1},
+		{"short", []string{"a", "b"}, []string{"b"}, 1},
+		{"invalid", []string{"a", "b"}, []string{"b", "x"}, 1},
+		{"duplicate", []string{"a", "b"}, []string{"a", "a", "b"}, 1},
+		{"over limit", []string{"a", "b"}, []string{"a", "b", "c"}, 1},
+		{"invalid baseline", []string{"a", "x"}, []string{"a", "c"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &limitedValuesClient{full: []string{"a", "b", "c"}, limited: tc.a}
+			b := &limitedValuesClient{limited: tc.b}
+			d := newDriver(nil, &feed{}, []*ingesterProcess{{client: a}, {client: b}}, 1, 0)
+			req := &request{api: "LabelValues", tenant: "tenant", labelValues: &client.LabelValuesRequest{LabelName: "id", Limit: 2}}
+			d.compare(t.Context(), req, nil, 0)
+			d.pending.Wait()
+			r := d.apiReports()[req.api]
+			require.Equal(t, 1, r.Compared)
+			require.Equal(t, int64(2), req.labelValues.Limit)
+			if tc.bad < 0 {
+				require.Equal(t, 1, r.Match)
+			} else {
+				require.Equal(t, 1, r.Mismatch)
+				require.Equal(t, 1, r.MismatchOf[tc.bad])
+				require.Len(t, d.examples, 1)
+			}
+		})
+	}
+}
+
+func TestLimitedReadsDuringIngestion(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		a, b, final []string
+		mismatch    int
+	}{
+		{"late value", []string{"a", "b"}, []string{"a", "c"}, []string{"a", "b", "c"}, 0},
+		{"invalid value", []string{"a", "b"}, []string{"a", "x"}, []string{"a", "b", "c"}, 1},
+		{"short on B", []string{"a", "b"}, []string{"a"}, []string{"a", "b"}, 1},
+		{"below cap", []string{"a"}, []string{"a"}, []string{"a"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &limitedValuesClient{full: []string{"a"}, limited: tc.a}
+			b := &limitedValuesClient{limited: tc.b}
+			d := newDriver(nil, &feed{}, []*ingesterProcess{{client: a}, {client: b}}, 1, 0)
+			d.retries = 0
+			req := &request{api: "LabelValues", tenant: "tenant", labelValues: &client.LabelValuesRequest{LabelName: "id", Limit: 2}}
+			ref, err := d.limitReference(t.Context(), req)
+			require.NoError(t, err)
+			req.reference = ref
+			for range 3 {
+				d.compare(t.Context(), req, nil, 0)
+			}
+			require.Equal(t, 1, a.unlimitedReads)
+			a.full = tc.final
+			require.NoError(t, d.finishSubsets(t.Context(), req))
+			require.LessOrEqual(t, a.unlimitedReads, 2)
+			r := d.apiReports()[req.api]
+			require.Equal(t, 3, r.Compared)
+			require.Equal(t, 3*tc.mismatch, r.Mismatch)
+			require.Equal(t, 3-r.Mismatch, r.Match)
+		})
+	}
+}

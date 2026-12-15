@@ -145,7 +145,7 @@ type APIReport struct {
 	Compared        int `json:"compared"`
 	Match           int `json:"match"`
 	MatchAfterRetry int `json:"match_after_retry"`
-	// Reads where an ingester persistently differed from A, and per ingester, of which A's is always 0.
+	// Persistent comparison failures, overall and per ingester.
 	Mismatch     int       `json:"mismatch"`
 	MismatchOf   []int     `json:"mismatch_of,omitempty"`
 	TooLarge     int       `json:"too_large"`
@@ -368,7 +368,7 @@ func (r Report) print(w io.Writer) {
 		}
 		for i, m := range x.MismatchOf {
 			if m > 0 {
-				fmt.Fprintf(w, "%s: %d reads where %s persistently differed from A\n", api, m, ls[i])
+				fmt.Fprintf(w, "%s: %d persistent comparison failures for %s\n", api, m, ls[i])
 			}
 		}
 	}

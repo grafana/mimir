@@ -65,6 +65,11 @@ The pod is sized as a cell's ingesters:
 - Each ingester requests 4 CPUs and 24Gi, has a 32Gi memory limit and runs with `GOMAXPROCS=9`.
 - [`kubernetes.yaml`](kubernetes.yaml) sets the ingesters' read path utilization limits to match.
 
+The driver serves results for up to two hours after the run (override with `-hold`).
+The runner verifies CPU profiles before downloading optional files and deletes the Job after import.
+If a required download fails repeatedly, it prints the temporary directory and leaves the Job for
+manual recovery during the remaining hold time. Fetch missing files from port 8090 before restarting the Job.
+
 For CPU numbers you can trust, run it on nodes whose kubelet has the static CPU manager policy.
 
 A run takes the backfill, the replay, the warmup and the window: about 1h15m with a 13h backfill and the defaults.
@@ -102,6 +107,13 @@ Recent reads cover five minutes, history covers all available data within retent
 cover the first five minutes of that history. Use a long enough backfill to exercise closed blocks.
 Label values include metric names and labels with one value per series slot. Cardinality cases separate
 active series from all series in memory.
+
+For limited label and series lookups, any subset of the requested size is valid. The driver takes an
+unlimited reference from A before timing the case and uses the same time range and selectors throughout.
+It checks each response for membership, duplicates and the expected count (the smaller of the limit and
+the reference size). When new values appear, the driver checks them against a second unlimited read
+after timing ends. Responses below the limit must agree exactly. Retries refresh the reference so
+late arrivals can settle.
 
 The driver logs timings and resource use after each case. The report highlights higher p99 latencies
 relative to A and pairs the slowest requests with the other ingesters' timings. Check the sample counts,

@@ -85,7 +85,22 @@ echo "waiting for the run's report"
 # line that says it is may no longer be in it.
 out="$(mktemp -d)"
 forward=
-trap 'kill $forward 2>/dev/null || true' EXIT
+stop_forward() {
+  if [[ -n "$forward" ]]; then
+    kill "$forward" 2>/dev/null || true
+    wait "$forward" 2>/dev/null || true
+    forward=
+  fi
+}
+trap stop_forward EXIT
+
+connect() {
+  stop_forward
+  kubectl --context "$KUBE_CONTEXT" -n "$NAMESPACE" port-forward "$pod" 28090:8090 &
+  forward=$!
+  sleep 3
+  kill -0 "$forward" 2>/dev/null
+}
 while true; do
   pod="$(k get pods -l controller-uid="$uid" -o name | head -1)"
   if [[ -n "$pod" ]] && k get "$pod" -o jsonpath='{.status.containerStatuses[*].state.terminated.reason}' | grep -q .; then
@@ -95,29 +110,64 @@ while true; do
   fi
   if [[ -n "$pod" ]] && [[ "$(k get "$pod" -o jsonpath='{.status.phase}')" == Running ]]; then
     if [[ -z "$forward" ]] || ! kill -0 "$forward" 2>/dev/null; then
-      k port-forward "$pod" 28090:8090 >/dev/null 2>&1 &
-      forward=$!
-      sleep 3
+      connect || { sleep 5; continue; }
     fi
-    if curl -sf -o "$out/report.json" "http://localhost:28090/report.json"; then break; fi
+    if curl -sf --max-time 60 -o "$out/report.json" "http://localhost:28090/report.json"; then break; fi
+    stop_forward
   fi
   sleep 30
 done
-# The profiles and slow reads, which a run may not have.
-for file in report.html slow.log {cpu,heap,allocs}-{a,b,c,d}.pb.gz; do
-  curl -sf -o "$out/$file" "http://localhost:28090/$file" || true
-done
-# Collect the profiles for the selected cases, including the ingest-only baseline.
-while read -r file; do
-  curl -sf -o "$out/$file" "http://localhost:28090/$file" || echo "missing profile: $file" >&2
-done < <(python3 - "$out/report.json" <<'PYPROFILES'
-import json, re, sys
-report = json.load(open(sys.argv[1]))
-for case in report.get('cases', []):
-    for file in case.get('cpu_profiles', []):
-        if re.fullmatch(r'cpu-[a-zA-Z0-9_-]+\.pb\.gz', file):
-            print(file)
+# Fetch the profiles named by the report before a potentially large slow.log.
+# Use a file rather than process substitution so a malformed manifest stops cleanup.
+python3 - "$out" <<'PYPROFILES'
+import json, pathlib, re, sys
+out = pathlib.Path(sys.argv[1])
+report = json.loads((out / 'report.json').read_text())
+ids = 'abcd'[:len(report['ingesters'])]
+with (out / 'profiles').open('w') as profiles:
+    for case in report.get('cases', []):
+        for file in case.get('cpu_profiles', []):
+            if not file:
+                continue
+            if not re.fullmatch(r'cpu-[a-zA-Z0-9_.-]+[.]pb[.]gz', file):
+                sys.exit(f"invalid profile name: {file!r}")
+            print(file, file=profiles)
+    if not report.get('cases'):
+        for i in ids:
+            print(f'cpu-{i}.pb.gz', file=profiles)
+with (out / 'optional').open('w') as optional:
+    for i in ids:
+        for kind in ('heap', 'allocs'):
+            print(f'{kind}-{i}.pb.gz', file=optional)
+    print('slow.log', file=optional)
 PYPROFILES
-)
+
+# The port-forward may still be alive after the connection to the pod breaks.
+download() {
+  local file="$1" attempt
+  for attempt in 1 2 3; do
+    if [[ "$attempt" != 1 ]]; then connect || continue; fi
+    if curl -fsS --connect-timeout 5 --max-time 60 -o "$out/download" "http://localhost:28090/$file" &&
+       { [[ "$file" != *.pb.gz ]] || gzip -t "$out/download"; }; then
+      # Only complete files should be picked up by -add-result.
+      cp -n "$out/download" "$out/$file" || return 1
+      return 0
+    fi
+    echo "download failed: $file (attempt $attempt)" >&2
+  done
+  return 1
+}
+
+while IFS= read -r file; do
+  if ! download "$file"; then
+    echo "Incomplete run in $out. Left $pod for recovery during its hold period. Missing $file." >&2
+    exit 1
+  fi
+done < "$out/profiles"
+
+# -add-result renders the HTML locally. Heap, allocation profiles and slow reads are optional.
+while IFS= read -r file; do
+  download "$file" || echo "Skipping optional $file" >&2
+done < "$out/optional"
 go run ./tools/ingester-bench -results="$RESULTS" -add-result="$out/report.json"
 k delete job "$NAME" --wait=false
