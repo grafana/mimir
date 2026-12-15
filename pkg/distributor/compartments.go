@@ -65,18 +65,8 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 		return
 	}
 
-	// Usually all the timestamps of a request are in one compartment epoch. Then no series needs a split.
-	if allTimestampsInOneCompartmentEpoch(routers, req) {
-		return
-	}
-
-	for i, numSeries := 0, len(req.Timeseries); i < numSeries; i++ {
+	for _, i := range seriesInMoreThanOneCompartmentEpoch(routers, req) {
 		series := req.Timeseries[i].TimeSeries
-		minT, maxT, ok := seriesTimeRange(series)
-		if !ok || routers.RouterAt(minT) == routers.RouterAt(maxT) {
-			continue
-		}
-
 		metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(series.Labels)
 		var (
 			lastRouter      *compartments.Router
@@ -90,15 +80,21 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 			return lastCompartment
 		}
 
-		seriesCompartment := compartmentAt(minT)
+		// seriesCompartment is the read compartment of the earliest timestamp of the series.
 		var (
-			otherCompartments []int
+			minT              = int64(math.MaxInt64)
+			seriesCompartment int
+			readCompartments  []int
 			found             [compartments.MaxReadCompartments]bool
 		)
 		addCompartmentAt := func(t int64) {
-			if c := compartmentAt(t); c != seriesCompartment && !found[c] {
+			c := compartmentAt(t)
+			if t < minT {
+				minT, seriesCompartment = t, c
+			}
+			if !found[c] {
 				found[c] = true
-				otherCompartments = append(otherCompartments, c)
+				readCompartments = append(readCompartments, c)
 			}
 		}
 		for _, s := range series.Samples {
@@ -110,11 +106,15 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 		for _, e := range series.Exemplars {
 			addCompartmentAt(e.TimestampMs)
 		}
-		if len(otherCompartments) == 0 {
+		// Neighbouring compartment epochs can route the series to the same read compartment.
+		if len(readCompartments) <= 1 {
 			continue
 		}
 
-		for _, c := range otherCompartments {
+		for _, c := range readCompartments {
+			if c == seriesCompartment {
+				continue
+			}
 			part := mimirpb.DeepCopyTimeseries(mimirpb.PreallocTimeseries{}, req.Timeseries[i], true, true)
 			part.CreatedTimestamp = 0
 			keepItemsOfReadCompartment(part.TimeSeries, c, compartmentAt)
@@ -126,18 +126,29 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 	}
 }
 
-// allTimestampsInOneCompartmentEpoch returns true when the timestamps of all the samples, histograms
-// and exemplars of req are in one compartment epoch, or when req has no timestamps.
-func allTimestampsInOneCompartmentEpoch(routers *compartments.EpochRouters, req *mimirpb.WriteRequest) bool {
-	reqMinT, reqMaxT := int64(math.MaxInt64), int64(math.MinInt64)
-	for _, ts := range req.Timeseries {
-		if minT, maxT, ok := seriesTimeRange(ts.TimeSeries); ok {
-			reqMinT, reqMaxT = min(reqMinT, minT), max(reqMaxT, maxT)
+// seriesInMoreThanOneCompartmentEpoch returns the indexes of the series of req that have samples,
+// histograms or exemplars in more than one compartment epoch. It returns nil when there are none.
+func seriesInMoreThanOneCompartmentEpoch(routers *compartments.EpochRouters, req *mimirpb.WriteRequest) []int {
+	var indexes []int
+	// epochMinT and epochMaxT are the time range of the last compartment epoch that was looked up.
+	// The initial time range is empty, so the first series with timestamps looks up its compartment
+	// epoch. Usually all the timestamps of a request are in one compartment epoch, so one lookup for
+	// the request is sufficient.
+	epochMinT, epochMaxT := int64(math.MaxInt64), int64(math.MinInt64)
+	for i, ts := range req.Timeseries {
+		minT, maxT, ok := seriesTimeRange(ts.TimeSeries)
+		// A series in the time range of the last compartment epoch is in one compartment epoch.
+		if !ok || (minT >= epochMinT && maxT <= epochMaxT) {
+			continue
+		}
+		// The series is in more than one compartment epoch when its latest timestamp is after the end
+		// of the compartment epoch of its earliest timestamp.
+		epochMinT, epochMaxT = routers.EpochTimeRangeAt(minT)
+		if maxT > epochMaxT {
+			indexes = append(indexes, i)
 		}
 	}
-	// Each compartment epoch has a different Router. Thus the same Router for the earliest and the latest
-	// timestamp means that all the timestamps are in one compartment epoch.
-	return reqMinT > reqMaxT || routers.RouterAt(reqMinT) == routers.RouterAt(reqMaxT)
+	return indexes
 }
 
 // seriesTimeRange returns the earliest and the latest timestamp of the samples, histograms and

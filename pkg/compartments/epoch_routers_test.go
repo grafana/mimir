@@ -121,6 +121,34 @@ func TestEpochRouters_RouterAt(t *testing.T) {
 	})
 }
 
+func TestEpochRouters_EpochTimeRangeAt(t *testing.T) {
+	migrationStart := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
+	staticStart := migrationStart.Add(time.Hour)
+	routers := NewEpochRouters(Epochs{
+		{Type: EpochTypeStatic, ReadCompartments: 2},
+		{Start: migrationStart, Type: EpochTypeMigration, FromReadCompartments: 2, ToReadCompartments: 4, MigratedPercent: 50},
+		{Start: staticStart, Type: EpochTypeStatic, ReadCompartments: 4},
+	})
+
+	for _, epoch := range []struct{ minT, maxT int64 }{
+		{minT: math.MinInt64, maxT: migrationStart.UnixMilli() - 1},
+		{minT: migrationStart.UnixMilli(), maxT: staticStart.UnixMilli() - 1},
+		{minT: staticStart.UnixMilli(), maxT: math.MaxInt64},
+	} {
+		for _, timestamp := range []int64{epoch.minT, epoch.minT + 1, epoch.maxT - 1, epoch.maxT} {
+			minT, maxT := routers.EpochTimeRangeAt(timestamp)
+			assert.Equal(t, epoch.minT, minT, "timestamp %d", timestamp)
+			assert.Equal(t, epoch.maxT, maxT, "timestamp %d", timestamp)
+		}
+	}
+
+	t.Run("one compartment epoch has all the timestamps", func(t *testing.T) {
+		minT, maxT := NewEpochRouters(Epochs{{Type: EpochTypeStatic, ReadCompartments: 2}}).EpochTimeRangeAt(0)
+		assert.Equal(t, int64(math.MinInt64), minT)
+		assert.Equal(t, int64(math.MaxInt64), maxT)
+	})
+}
+
 func TestEpochRouters_NumEpochs(t *testing.T) {
 	migrationStart := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
 
