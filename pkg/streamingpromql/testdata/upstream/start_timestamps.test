@@ -20,11 +20,10 @@ eval range from 7m to 15m step 1m rate(cumulative[5m])
     {type="st_resets"}          1.40 2.60 2.25 2.25 4.25 3.60 3.00 5.75 4.8
     {type="normalized_resets"}  1.40 2.60 2.25 2.25 4.25 3.00 3.00 5.75 3.75
 
-# Unsupported by streaming engine.
-# eval range from 7m to 15m step 1m irate(cumulative[5m])
-#     {type="no_st"}              1 1 1 1 1 1 1  1 1
-#     {type="st_resets"}          1 6 1 1 9 1 1 12 1
-#     {type="normalized_resets"}  1 6 1 1 9 1 1 12 1
+eval range from 7m to 15m step 1m irate(cumulative[5m])
+    {type="no_st"}              1 1 1 1 1 1 1  1 1
+    {type="st_resets"}          1 6 1 1 9 1 1 12 1
+    {type="normalized_resets"}  1 6 1 1 9 1 1 12 1
 
 # Simulate anchored vector selection for easier manual check.
 eval range from 7m to 15m step 1m round(increase(cumulative[5m1ms]))
@@ -52,11 +51,10 @@ eval range from 7m to 15m step 1m increase(cumulative[5m:1m])
     {type="normalized_resets"}  420 780 675 675 1275 900 900 1725 1125
 
 # Resets function also considers start timestamp resets.
-# Unsupported by streaming engine.
-# eval range from 7m to 15m step 1m resets(cumulative[5m])
-#     {type="no_st"}              0x8
-#     {type="st_resets"}          1 2 1 1 2 1 1 2 1
-#     {type="normalized_resets"}  0x8
+eval range from 7m to 15m step 1m resets(cumulative[5m])
+    {type="no_st"}              0x8
+    {type="st_resets"}          1 2 1 1 2 1 1 2 1
+    {type="normalized_resets"}  0x8
 
 clear
 
@@ -93,14 +91,13 @@ eval range from 10m to 15m step 1m rate(delta[5m])
     {type="empty_range"}        0x5
     {type="normalized_resets"}  1x5
 
-# Unsupported by streaming engine.
-# eval range from 10m to 15m step 1m irate(delta[5m])
-#     {type="no_st"}              0x5
-#     {type="otel"}               1x5
-#     {type="gcp"}                1x5
-#     {type="minimal_range"}      1x5
-#     {type="empty_range"}        0x5
-#     {type="normalized_resets"}  1x5
+eval range from 10m to 15m step 1m irate(delta[5m])
+    {type="no_st"}              0x5
+    {type="otel"}               1x5
+    {type="gcp"}                1x5
+    {type="minimal_range"}      1x5
+    {type="empty_range"}        0x5
+    {type="normalized_resets"}  1x5
 
 # Subqueries cut the propagation of start timestamps
 eval range from 10m to 15m step 1m increase(delta[5m:1m])

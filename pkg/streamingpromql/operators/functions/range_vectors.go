@@ -655,8 +655,25 @@ func resetsChanges(isReset bool) RangeVectorStepFunction {
 			return 0, false, nil, nil
 		}
 
+		// resets() also counts a reset between two float samples when their start timestamps show one, even if
+		// the value didn't drop. changes() ignores start timestamps, like in Prometheus.
+		// TODO(carrieedwards): Support Histogram start timestamps
+		var stHead, stTail []int64
+		if isReset {
+			stHead, stTail = step.Floats.UnsafeStartTimestamps()
+		}
+		useStartTimestamps := len(stHead) > 0
+
+		floatStartTimestampAt := func(idx int) int64 {
+			if idx < len(stHead) {
+				return stHead[idx]
+			}
+			return stTail[idx-len(stHead)]
+		}
+
 		count := 0.0
 		var prevFloat float64
+		var prevFloatT, prevFloatST int64
 		var prevHist *histogram.FloatHistogram
 
 		fIdx, hIdx := 0, 0
@@ -723,12 +740,26 @@ func resetsChanges(isReset bool) RangeVectorStepFunction {
 			return 0, false, nil, nil
 		}
 
+		if prevHist == nil {
+			// The first sample is a float. The first loop iteration below compares it with itself, so start from its
+			// timestamps too. Otherwise, its start timestamp could look like a reset.
+			prevFloatT = fTime
+			if useStartTimestamps {
+				prevFloatST = floatStartTimestampAt(fIdx - 1)
+			}
+		}
+
 		for fOk || hOk {
 			var currentFloat float64
+			var currentFloatT, currentFloatST int64
 			var currentHist *histogram.FloatHistogram
 
 			if fOk && (!hOk || fTime <= hTime) {
 				currentFloat = fValue
+				currentFloatT = fTime
+				if useStartTimestamps {
+					currentFloatST = floatStartTimestampAt(fIdx - 1)
+				}
 				currentHist = nil
 				fValue, fTime, fOk, fIdx = loadFloat(fIdx)
 			} else if hOk {
@@ -740,7 +771,7 @@ func resetsChanges(isReset bool) RangeVectorStepFunction {
 			if prevHist == nil {
 				if currentHist == nil {
 					if isReset {
-						if currentFloat < prevFloat {
+						if currentFloat < prevFloat || (useStartTimestamps && isStartTimestampReset(prevFloatST, prevFloatT, currentFloatST, currentFloatT)) {
 							count++
 						}
 					} else {
@@ -769,6 +800,8 @@ func resetsChanges(isReset bool) RangeVectorStepFunction {
 
 			if currentHist == nil {
 				prevFloat = currentFloat
+				prevFloatT = currentFloatT
+				prevFloatST = currentFloatST
 				prevHist = nil
 			} else {
 				prevHist = currentHist
@@ -957,15 +990,29 @@ func irateIdelta(isRate bool) RangeVectorStepFunction {
 		lastSample := step.Floats.PointAt(floatCount - 1)
 		secondLastSample := step.Floats.PointAt(floatCount - 2)
 
-		value, ok := floatIrateIdelta(isRate, lastSample, secondLastSample)
+		// irate() also treats a change in start timestamp between the two samples as a counter reset, even if the
+		// value didn't drop. idelta() ignores start timestamps, like in Prometheus.
+		// TODO(carrieedwards): Add support for Histogram start timestamps
+		startTimestampReset := false
+		if isRate && step.Floats.HasStartTimestamps() {
+			startTimestampReset = isStartTimestampReset(
+				step.Floats.StartTimestampAt(floatCount-2), secondLastSample.T,
+				step.Floats.StartTimestampAt(floatCount-1), lastSample.T,
+			)
+		}
+
+		value, ok := floatIrateIdelta(isRate, lastSample, secondLastSample, startTimestampReset)
 		return value, ok, nil, nil
 	}
 }
 
-func floatIrateIdelta(isRate bool, lastSample, secondLastSample promql.FPoint) (float64, bool) {
+// floatIrateIdelta computes irate() or idelta() from the last two float samples.
+// startTimestampReset is only used for irate(): it is true if the samples' start timestamps show a counter reset
+// between them.
+func floatIrateIdelta(isRate bool, lastSample, secondLastSample promql.FPoint, startTimestampReset bool) (float64, bool) {
 	var resultValue float64
 
-	if isRate && lastSample.F < secondLastSample.F {
+	if isRate && (lastSample.F < secondLastSample.F || startTimestampReset) {
 		// Counter reset.
 		resultValue = lastSample.F
 	} else {
