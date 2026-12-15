@@ -3,18 +3,22 @@
 package comparisons
 
 import (
+	"context"
 	"io"
 	"io/fs"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/promqltest"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/streamingpromql"
+	"github.com/grafana/mimir/pkg/streamingpromql/types"
 )
 
 const (
@@ -50,9 +54,50 @@ func TestUpstreamTestCases(t *testing.T) {
 			require.NoError(t, err)
 
 			testScript := string(b)
+
+			if testFile == startTimestampsTestFile {
+				// Prometheus runs its test cases against storage that keeps sample start timestamps, with an engine
+				// that uses them (see promqltest.RunBuiltinTests). Do the same for the test cases that rely on them.
+				promqltest.RunTestWithStorage(t, testScript, startTimestampsEngine{engine}, newStorageWithStartTimestamps)
+				return
+			}
+
 			promqltest.RunTest(t, testScript, engine)
 		})
 	}
+}
+
+const startTimestampsTestFile = "upstream/start_timestamps.test"
+
+func newStorageWithStartTimestamps(t testing.TB) storage.Storage {
+	return promqltest.NewBuiltinTestStorage(t)
+}
+
+type startTimestampsEngine struct {
+	promql.QueryEngine
+}
+
+func (e startTimestampsEngine) NewInstantQuery(ctx context.Context, q storage.Queryable, opts promql.QueryOpts, qs string, ts time.Time) (promql.Query, error) {
+	return e.QueryEngine.NewInstantQuery(ctx, q, withStartTimestamps(opts), qs, ts)
+}
+
+func (e startTimestampsEngine) NewRangeQuery(ctx context.Context, q storage.Queryable, opts promql.QueryOpts, qs string, start, end time.Time, interval time.Duration) (promql.Query, error) {
+	return e.QueryEngine.NewRangeQuery(ctx, q, withStartTimestamps(opts), qs, start, end, interval)
+}
+
+func withStartTimestamps(opts promql.QueryOpts) promql.QueryOpts {
+	useStartTimestamps := true
+
+	if opts == nil {
+		return types.NewMimirQueryOpts(false, 0, &useStartTimestamps, nil)
+	}
+
+	var explain []types.ExplainValue
+	if mimirOpts, ok := opts.(*types.MimirQueryOpts); ok {
+		explain = mimirOpts.Explain()
+	}
+
+	return types.NewMimirQueryOpts(opts.EnablePerStepStats(), opts.LookbackDelta(), &useStartTimestamps, explain)
 }
 
 func TestOurTestCases(t *testing.T) {

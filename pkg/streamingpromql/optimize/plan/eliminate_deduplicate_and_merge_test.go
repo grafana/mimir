@@ -1265,6 +1265,10 @@ func runTestCasesWithDelayedNameRemovalDisabled(t *testing.T, globPattern string
 			if strings.Contains(testFile, "upstream/native_histograms.test") {
 				t.Skip("upstream/native_histograms.test tests require delayed name removal to be enabled, but this test exercises the optimization pass with delayed name removal disabled")
 			}
+			// TestUpstreamTestCases runs this file with the start timestamps setup it needs.
+			if strings.Contains(testFile, "upstream/start_timestamps.test") {
+				t.Skip("upstream/start_timestamps.test tests require storage that keeps sample start timestamps and queries that ask for them, which this test doesn't set up")
+			}
 
 			f, err := testdataFS.Open(testFile)
 			require.NoError(t, err)
