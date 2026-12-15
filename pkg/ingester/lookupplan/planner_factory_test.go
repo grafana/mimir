@@ -41,8 +41,8 @@ func (e *errorIndexReader) PostingsForAllLabelValues(context.Context, string) in
 func (e *errorIndexReader) PostingsForMatchers(context.Context, bool, ...*labels.Matcher) (index.Postings, error) {
 	return nil, errors.New("mock error from PostingsForMatchers")
 }
-func (e *errorIndexReader) SortedPostings(index.Postings) index.Postings { return nil }
-func (e *errorIndexReader) ShardedPostings(index.Postings, uint64, uint64) index.Postings {
+func (e *errorIndexReader) SortedPostings(context.Context, index.Postings) index.Postings { return nil }
+func (e *errorIndexReader) ShardedPostings(context.Context, index.Postings, uint64, uint64) index.Postings {
 	return nil
 }
 func (e *errorIndexReader) Series(storage.SeriesRef, *labels.ScratchBuilder, *[]chunks.Meta) error {

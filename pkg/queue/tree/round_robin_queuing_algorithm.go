@@ -36,6 +36,7 @@ type QueuingAlgorithm interface {
 	// dequeue operation, dequeueUpdateState should perform cleanup by deleting that child from the Node and update
 	// any other necessary state to reflect the child's removal. It should also update the relevant position to point
 	// to the next node to dequeue from.
+	// ConsumerWorkerPreferredNodeAlgo keeps empty children. MultiAlgorithmTreeQueue.IsEmpty checks them.
 	dequeueUpdateState(node *Node, dequeuedFrom *Node)
 }
 

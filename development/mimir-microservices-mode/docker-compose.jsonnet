@@ -14,8 +14,25 @@ std.manifestYamlDoc({
     // How long should Mimir docker containers sleep before Mimir is started.
     sleep_seconds: 3,
 
+    // If true, the query path is set up more like a production deployment: ruler remote execution, a second querier,
+    // subquery spin-off, and range vector splitting with short split intervals. Some of these features are experimental.
+    // To turn on only some of them, set the options below.
+    production_like_query_path: false,
+
     // Whether ruler should use the query-frontend and queriers to execute queries, rather than executing them in-process
-    ruler_use_remote_execution: false,
+    ruler_use_remote_execution: self.production_like_query_path,
+    // If true, a second querier (querier-2) is started, so that the query-frontend sends work to more than one querier.
+    enable_second_querier: self.production_like_query_path,
+    // If true, the query-frontend spins off subqueries from instant queries as range queries.
+    enable_subquery_spin_off: self.production_like_query_path,
+    // If true, range vector splitting runs in the query-frontend and the queriers. It also splits subqueries, and uses memcached.
+    enable_range_vector_splitting: self.production_like_query_path,
+    // Use split intervals that are shorter than the defaults, because this environment usually only has recent data.
+    short_split_intervals: self.production_like_query_path,
+
+    // If false, the query-frontend doesn't run queries in MQE with remote execution, but runs its own sharding, splitting
+    // and results cache, and sends queries to the queriers' HTTP API. Use it to test this query path.
+    query_frontend_remote_execution: true,
 
     enable_continuous_test: true,
 
@@ -109,13 +126,40 @@ std.manifestYamlDoc({
     }),
   },
 
+  // Range vector splitting runs in both the query-frontend and the queriers.
+  local rangeVectorSplittingArgs = if !$._config.enable_range_vector_splitting then [] else [
+    '-querier.mimir-query-engine.range-vector-splitting.enabled=true',
+    '-querier.mimir-query-engine.range-vector-splitting.backend=memcached',
+    '-querier.mimir-query-engine.range-vector-splitting.memcached.addresses=dns+memcached:11211',
+    '-querier.mimir-query-engine.range-vector-splitting.enable-subquery-splitting=true',
+  ] + (if $._config.short_split_intervals then ['-querier.mimir-query-engine.range-vector-splitting.split-interval=10m'] else []),
+
+  local queryFrontendArgs =
+    rangeVectorSplittingArgs +
+    (if $._config.enable_subquery_spin_off then ['-query-frontend.subquery-spin-off-enabled=true'] else []) +
+    (if $._config.short_split_intervals then ['-query-frontend.split-queries-by-interval=10m'] else []) +
+    (if $._config.query_frontend_remote_execution then [] else [
+       '-query-frontend.enable-remote-execution=false',
+       '-query-frontend.use-mimir-query-engine-for-sharding=false',
+       '-query-frontend.use-mimir-query-engine-for-splitting-and-caching-results=false',
+     ]),
+
   read_path(prefix='', portOffset=0, extraArgs=[]):: {
     [prefix + 'querier']: mimirService({
       name: prefix + 'querier',
       target: 'querier',
       httpPort: 8005 + portOffset,
       jaegerApp: prefix + 'querier',
-      extraArguments: extraArgs,
+      extraArguments: rangeVectorSplittingArgs + extraArgs,
+    }),
+
+    // Only the main query path gets a second querier.
+    [if prefix == '' && $._config.enable_second_querier then 'querier-2']: mimirService({
+      name: 'querier-2',
+      target: 'querier',
+      httpPort: 8009,
+      jaegerApp: 'querier-2',
+      extraArguments: rangeVectorSplittingArgs + extraArgs,
     }),
 
     [prefix + 'query-frontend']: mimirService({
@@ -123,7 +167,7 @@ std.manifestYamlDoc({
       target: 'query-frontend',
       httpPort: 8007 + portOffset,
       jaegerApp: prefix + 'query-frontend',
-      extraArguments: extraArgs,
+      extraArguments: queryFrontendArgs + extraArgs,
     }),
 
     [prefix + 'query-scheduler']: mimirService({

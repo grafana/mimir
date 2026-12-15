@@ -33,6 +33,7 @@ import (
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/prometheus/prometheus/storage/remote/otlptranslator/prometheusremotewrite"
+	"github.com/prometheus/prometheus/util/annotations"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
@@ -337,10 +338,12 @@ func newOTLPParser(
 				case util.Lz4:
 					reader = io.NopCloser(lz4.NewReader(reader))
 				case util.Zstd:
-					reader, err = zstd.NewReader(reader)
+					zstdReader, err := zstd.NewReader(reader)
 					if err != nil {
 						return exportReq, 0, errors.Wrap(err, "create zstd reader")
 					}
+					defer zstdReader.Close()
+					reader = zstdReader
 				}
 
 				reader = http.MaxBytesReader(nil, io.NopCloser(reader), int64(maxRecvMsgSize))
@@ -409,7 +412,6 @@ func newOTLPParser(
 
 		limitsKey := tenantMd.WithTenant(tenantID)
 		translationStrategy := limits.OTelTranslationStrategy(limitsKey)
-		translationHeadersApplied := false
 		if allowTranslationHeaders {
 			strategyHeader := r.Header.Get(otlpTranslationStrategyHeader)
 			suffixesHeader := r.Header.Get(otlpAddSuffixesHeader)
@@ -420,7 +422,6 @@ func newOTLPParser(
 					return 0, httpgrpc.Error(http.StatusBadRequest, err.Error())
 				}
 
-				translationHeadersApplied = true
 				// Auto-upgrade the name validation scheme if the effective
 				// translation strategy determined by the headers entails utf8
 				// and the tenant isn't already using UTF-8 validation.
@@ -429,9 +430,6 @@ func newOTLPParser(
 					*schemeOverride = &s
 				}
 			}
-		}
-		if !translationHeadersApplied {
-			validateTranslationStrategy(translationStrategy, limits, limitsKey)
 		}
 
 		pushMetrics.IncOTLPRequest(tenantID)
@@ -548,37 +546,6 @@ func applyTranslationHeaders(strategyHeader, suffixesHeader string, limits OTLPH
 		panic("limits.OTelTranslationStrategy should never return an empty string")
 	}
 	return strategy, nil
-}
-
-// validateTranslationStrategy ensures consistency between name translation strategy and name validation scheme and metric name suffix enablement.
-// Any inconsistency at this point indicates a programming error, so we panic on errors.
-func validateTranslationStrategy(translationStrategy otlptranslator.TranslationStrategyOption, limits OTLPHandlerLimits, limitsKey string) {
-	validationScheme := limits.NameValidationScheme(limitsKey)
-	switch validationScheme {
-	case model.LegacyValidation:
-		if !translationStrategy.ShouldEscape() {
-			panic(fmt.Errorf(
-				"metric and label name validation scheme is %s, but incompatible OTel translation strategy: %s",
-				validationScheme, translationStrategy,
-			))
-		}
-	case model.UTF8Validation:
-		if translationStrategy.ShouldEscape() {
-			panic(fmt.Errorf(
-				"metric and label name validation scheme is %s, but incompatible OTel translation strategy: %s",
-				validationScheme, translationStrategy,
-			))
-		}
-	default:
-		panic(fmt.Errorf("unhandled name validation scheme: %s", validationScheme))
-	}
-
-	addSuffixes := limits.OTelMetricSuffixesEnabled(limitsKey)
-	if addSuffixes && !translationStrategy.ShouldAddSuffixes() {
-		panic(fmt.Errorf("OTel metric suffixes are enabled, but incompatible OTel translation strategy: %s", translationStrategy))
-	} else if !addSuffixes && translationStrategy.ShouldAddSuffixes() {
-		panic(fmt.Errorf("OTel metric suffixes are disabled, but incompatible OTel translation strategy: %s", translationStrategy))
-	}
 }
 
 // toOtlpGRPCHTTPStatus is utilized by the OTLP endpoint.
@@ -746,6 +713,9 @@ type otlpMimirConverter struct {
 	converter *prometheusremotewrite.PrometheusConverter
 	// err holds OTLP parse errors
 	err error
+	// droppedByWarning counts metrics dropped for an unsupported temporality, which the translator reports as warnings rather than errors.
+	// Metrics sharing a name count once, because annotations are keyed by message.
+	droppedByWarning int
 }
 
 func newOTLPMimirConverter(appender *otlpappender.MimirAppender) *otlpMimirConverter {
@@ -760,17 +730,34 @@ func (c *otlpMimirConverter) ToSeriesAndMetadata(ctx context.Context, md pmetric
 		return nil, nil
 	}
 
-	_, c.err = c.converter.FromMetrics(ctx, md, settings)
+	var annots annotations.Annotations
+	annots, c.err = c.converter.FromMetrics(ctx, md, settings)
+	// Count only invalid-temporality warnings, since that's the only warning category known to discard samples.
+	// The other categories either keep the data or, for empty data points, drop a metric that has no samples.
+	c.droppedByWarning = prometheusremotewrite.CountWarningsByCategory(annots)[prometheusremotewrite.WarningCategoryInvalidTemporality]
+	if c.droppedByWarning > 0 {
+		var dropped []string
+		for msg, err := range annots {
+			if prometheusremotewrite.WarningCategoryOf(err) == prometheusremotewrite.WarningCategoryInvalidTemporality {
+				dropped = append(dropped, msg)
+				if len(dropped) == 5 {
+					break
+				}
+			}
+		}
+		level.Warn(logger).Log("msg", "dropped OTLP metrics with unsupported temporality", "count", c.droppedByWarning, "warnings", strings.Join(dropped, "; "))
+	}
 
 	timeseries, metadata := c.appender.GetResult()
 	return timeseries, metadata
 }
 
 func (c *otlpMimirConverter) DroppedTotal() int {
+	dropped := c.droppedByWarning
 	if c.err != nil {
-		return len(multierr.Errors(c.err))
+		dropped += len(multierr.Errors(c.err))
 	}
-	return 0
+	return dropped
 }
 
 func (c *otlpMimirConverter) Err() error {
@@ -939,10 +926,11 @@ func translateBucketsLayout(spans []prompb.BucketSpan, deltas []int64) (int32, [
 	deltaIdx := 0
 	currCount := int64(0)
 
-	// set offset of the first span to 0 to simplify translation
-	spans[0].Offset = 0
-	for _, span := range spans {
-		bucketIdx += int(span.Offset)
+	for s, span := range spans {
+		// The offset of the first span is the offset of the OTLP buckets, rather than a gap.
+		if s > 0 {
+			bucketIdx += int(span.Offset)
+		}
 		for i := 0; i < int(span.GetLength()); i++ {
 			currCount += deltas[deltaIdx]
 			buckets[bucketIdx] = uint64(currCount)

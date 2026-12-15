@@ -79,6 +79,7 @@ const (
 	rulerSyncReasonPeriodic   rulesSyncReason = "periodic"
 	rulerSyncReasonRingChange rulesSyncReason = "ring-change"
 	rulerSyncReasonAPIChange  rulesSyncReason = "api-change"
+	rulerSyncReasonFirstRun   rulesSyncReason = "first-run"
 
 	// rulerPeriodicSyncJitter is the jitter applied to the interval used by the periodic sync.
 	rulerPeriodicSyncJitter = 0.1
@@ -100,6 +101,7 @@ var (
 		rulerSyncReasonPeriodic,
 		rulerSyncReasonRingChange,
 		rulerSyncReasonAPIChange,
+		rulerSyncReasonFirstRun,
 	}
 )
 
@@ -162,6 +164,10 @@ type Config struct {
 	// so that continuous ring churn can't indefinitely delay picking up a ring change.
 	RingChangeMaxDebounce time.Duration `yaml:"ring_change_max_debounce" category:"experimental"`
 
+	// How long the ruler keeps evaluating its rule groups on shutdown after it has left the ring,
+	// so that other rulers can take them over before this ruler stops evaluating them.
+	ShutdownHandoverPeriod time.Duration `yaml:"shutdown_handover_period" category:"experimental"`
+
 	// Allow to override timers for testing purposes.
 	RingCheckPeriod time.Duration `yaml:"-"`
 
@@ -169,6 +175,8 @@ type Config struct {
 	IndependentRuleEvaluationConcurrencyMinDurationPercentage float64 `yaml:"independent_rule_evaluation_concurrency_min_duration_percentage" category:"experimental"`
 
 	RuleEvaluationWriteEnabled bool `yaml:"rule_evaluation_write_enabled" category:"experimental"`
+
+	ListRulesEncodeConcurrency int `yaml:"list_rules_encode_concurrency" category:"experimental"`
 }
 
 type ClientConfig struct {
@@ -247,12 +255,14 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 	f.Float64Var(&cfg.IndependentRuleEvaluationConcurrencyMinDurationPercentage, "ruler.independent-rule-evaluation-concurrency-min-duration-percentage", 50.0, "Minimum threshold of the interval to last rule group runtime duration to allow a rule to be evaluated concurrency. By default, the rule group runtime duration must exceed 50.0% of the evaluation interval.")
 
 	f.BoolVar(&cfg.RuleEvaluationWriteEnabled, "ruler.rule-evaluation-write-enabled", true, "Writes the results of rule evaluation to ingesters or ingest storage when enabled. Use this option for testing purposes. To disable, set to false.")
+	f.IntVar(&cfg.ListRulesEncodeConcurrency, "ruler.list-rules-encode-concurrency", 0, "Maximum number of namespaces that one list rule groups API request encodes at the same time. Each request that runs at the same time uses its own workers. A value of 1 or less encodes all namespaces in one pass.")
 
 	f.DurationVar(&cfg.OutboundSyncQueuePollInterval, "ruler.outbound-sync-queue-poll-interval", defaultRulerSyncPollFrequency, `Interval between sending queued rule sync requests to ruler replicas.`)
 	f.DurationVar(&cfg.InboundSyncQueuePollInterval, "ruler.inbound-sync-queue-poll-interval", defaultRulerSyncPollFrequency, `Interval between applying queued incoming rule sync requests.`)
 
 	f.DurationVar(&cfg.RingChangeDebounce, "ruler.ring-change-debounce", 0, "How long to wait for the ring to stop changing before syncing rules in response to a ring change. This can reduce duplicate rule evaluation when multiple ring changes happen in quick succession, such as during a rollout. 0 disables debouncing and syncs immediately on every detected ring change, which is the default and historical behaviour. Must be less than -ruler.ring-change-max-debounce.")
 	f.DurationVar(&cfg.RingChangeMaxDebounce, "ruler.ring-change-max-debounce", 15*time.Second, "The maximum time to keep postponing a ring-change-triggered sync while the ring keeps changing, so continuous ring churn can't indefinitely delay picking up a ring change. Only used when -ruler.ring-change-debounce is greater than 0.")
+	f.DurationVar(&cfg.ShutdownHandoverPeriod, "ruler.shutdown-handover-period", 0, "How long the ruler keeps evaluating its rule groups on shutdown after leaving the ring, so other rulers can take them over without skipping an evaluation. Set it longer than the ring check (up to 6s) plus two full rule syncs. 0 to disable.")
 
 	cfg.RingCheckPeriod = 5 * time.Second
 }
@@ -379,6 +389,10 @@ type Ruler struct {
 
 	subservices        *services.Manager
 	subservicesWatcher *services.FailureWatcher
+
+	// ringBeforeInitialSync is the ring at start-up, as the initial sync uses it.
+	// run() compares it with the JOINING and ACTIVE rulers at its own start.
+	ringBeforeInitialSync ring.ReplicationSet
 
 	// Pool of clients used to connect to other ruler replicas.
 	clientsPool ClientsPool
@@ -514,6 +528,12 @@ func (r *Ruler) starting(ctx context.Context) (err error) {
 	}
 	level.Info(r.logger).Log("msg", "ruler is JOINING in the ring")
 
+	// The ring can change during r.initialSync() or before run() starts, so record the state now
+	// so we can compare when we reach run() and trigger a fresh sync if required to start newly owned rule groups
+	// and stop newly disowned ones asap.
+	// On error, the replication set is empty, and run() then syncs again.
+	r.ringBeforeInitialSync, _ = r.ring.GetAllHealthy(RuleSyncRingOp)
+
 	// Here during joining, we can download rules from object storage and sync them to the local rule manager
 	if err := r.initialSync(ctx); err != nil {
 		return errors.Wrap(err, "unable to do initial sync")
@@ -539,9 +559,22 @@ func (r *Ruler) starting(ctx context.Context) (err error) {
 	return nil
 }
 
-// Stop stops the Ruler.
-// Each function of the ruler is terminated before leaving the ring
+// stopping stops the Ruler.
+// This ruler leaves the ring before it stops evaluating its rule groups.
+// The new owners of these rule groups start evaluating them after they detect the ring change and sync.
+// This ruler keeps evaluating the rule groups for -ruler.shutdown-handover-period after it leaves the ring.
+// With a period of 0, no ruler evaluates the rule groups until the new owners sync.
 func (r *Ruler) stopping(_ error) error {
+	// The lifecycler unregisters the instance from the ring when it stops.
+	if err := services.StopAndAwaitTerminated(context.Background(), r.lifecycler); err != nil {
+		level.Warn(r.logger).Log("msg", "failed to stop the ruler ring lifecycler", "err", err)
+	}
+
+	if r.cfg.ShutdownHandoverPeriod > 0 {
+		level.Info(r.logger).Log("msg", "ruler left the ring, evaluating rule groups while other rulers take them over", "handover_period", r.cfg.ShutdownHandoverPeriod)
+		time.Sleep(r.cfg.ShutdownHandoverPeriod)
+	}
+
 	r.manager.Stop()
 
 	if r.subservices != nil {
@@ -592,7 +625,6 @@ func (r *Ruler) run(ctx context.Context) error {
 	periodicTicker := time.NewTicker(util.DurationWithJitter(r.cfg.PollInterval, rulerPeriodicSyncJitter))
 	defer periodicTicker.Stop()
 
-	ringLastState, _ := r.ring.GetAllHealthy(RuleEvalRingOp)
 	ringTicker := time.NewTicker(util.DurationWithJitter(r.cfg.RingCheckPeriod, 0.2))
 	defer ringTicker.Stop()
 
@@ -607,6 +639,34 @@ func (r *Ruler) run(ctx context.Context) error {
 	// ringChangeFirstPendingAt is when the current run of ring changes started being debounced.
 	// It's used to cap how long continuous ring churn can keep postponing the sync, via RingChangeMaxDebounce.
 	var ringChangeFirstPendingAt time.Time
+
+	// ringLastState holds the ACTIVE rulers, the owners for every sync after the initial sync.
+	// ringJoiningAndActive also holds the JOINING rulers, the owners for the initial sync.
+	ringLastState, _ := r.ring.GetAllHealthy(RuleEvalRingOp)
+	ringJoiningAndActive, _ := r.ring.GetAllHealthy(RuleSyncRingOp)
+
+	// The ring checks in the for loop compare the ring with ringLastState.
+	// So they miss a ring change during starting(), which ringLastState already includes.
+	// Compare without instance states, because the initial sync already counted JOINING rulers as owners.
+	// So a ruler that went from JOINING to ACTIVE, like this one, doesn't count as a change.
+	ringChanged := ring.HasReplicationSetChangedWithoutState(r.ringBeforeInitialSync, ringJoiningAndActive)
+	// The initial sync gave some rule groups to JOINING rulers, which don't evaluate them yet.
+	// The other rulers drop the ones that fall to this ruler among the ACTIVE rulers.
+	// So no ruler evaluates them until this ruler syncs or the JOINING ruler is ACTIVE.
+	joiningRulers := len(ringJoiningAndActive.Instances) - len(ringLastState.Instances)
+	// In a cold start (for example 1:10 ACTIVE:JOINING rulers), a sync would give each of the first ACTIVE rulers
+	// a large share of all rule groups.
+	// Each of them could then run out of memory and restart.
+	// The next ACTIVE rulers could then do the same, so the rulers might never all become ACTIVE.
+	mostRulersActive := len(ringLastState.Instances) > joiningRulers
+
+	// Start newly owned rule groups and stop newly disowned ones.
+	// During this sync, the ruler continues to evaluate its initial rule groups, reducing missed evaluations.
+	if (ringChanged || joiningRulers > 0) && mostRulersActive {
+		if err := r.syncRules(ctx, nil, rulerSyncReasonFirstRun, true); err != nil {
+			level.Error(r.logger).Log("msg", "unable to sync rules", "err", err)
+		}
+	}
 
 	for {
 		var syncErr error
@@ -1172,7 +1232,7 @@ func (r *Ruler) GetRules(ctx context.Context, req RulesRequest) (*RulesResponse,
 	err = r.forEachRulerInTheRing(ctx, rr, RuleEvalRingOp, func(ctx context.Context, rulerInst *ring.InstanceDesc, rulerClient RulerClient, rulerClientErr error) error {
 		// Fail if we have not been able to get the client for a ruler.
 		if rulerClientErr != nil {
-			return err
+			return rulerClientErr
 		}
 
 		newGrps, err := rulerClient.Rules(ctx, &req)

@@ -176,6 +176,7 @@ func createPrometheusAPI(q storage.SampleAndChunkQueryable) *route.Router {
 		false,
 		false,
 		false,
+		false,
 		5*time.Minute,
 		false,
 		false,
@@ -184,6 +185,7 @@ func createPrometheusAPI(q storage.SampleAndChunkQueryable) *route.Router {
 		v1.OpenAPIOptions{},
 		nil,
 		false,
+		0,
 		0,
 	)
 

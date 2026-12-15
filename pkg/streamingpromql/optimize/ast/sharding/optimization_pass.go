@@ -28,14 +28,12 @@ import (
 var tracer = otel.Tracer("pkg/streamingpromql/optimize/ast/sharding")
 
 type OptimizationPass struct {
-	sharder   *querymiddleware.QuerySharder
-	estimator CardinalityEstimator
+	sharder *querymiddleware.QuerySharder
 }
 
-func NewOptimizationPass(limits querymiddleware.ShardingLimits, maxSeriesPerShard uint64, estimator CardinalityEstimator, reg prometheus.Registerer, logger log.Logger) optimize.ASTOptimizationPass {
+func NewOptimizationPass(limits querymiddleware.ShardingLimits, maxSeriesPerShard uint64, estimator querymiddleware.CardinalityEstimator, reg prometheus.Registerer, logger log.Logger) optimize.ASTOptimizationPass {
 	return &OptimizationPass{
-		sharder:   querymiddleware.NewQuerySharder(ConcatSquasher, limits, maxSeriesPerShard, reg, logger),
-		estimator: estimator,
+		sharder: querymiddleware.NewQuerySharder(ConcatSquasher, limits, maxSeriesPerShard, estimator, reg, logger),
 	}
 }
 
@@ -82,16 +80,6 @@ func (o *OptimizationPass) Apply(ctx context.Context, expr parser.Expr, params *
 func (o *OptimizationPass) shard(ctx context.Context, tenantIDs []string, originalExpression string, expr parser.Expr, timeRange types.QueryTimeRange, lookbackDelta time.Duration, options requestoptions.Options) (parser.Expr, error) {
 	requestedShardCount := int(options.TotalShards)
 	totalQueries := int32(1)
-	var seriesCount *querymiddleware.EstimatedSeriesCount
-
-	if o.estimator != nil {
-		var err error
-		seriesCount, err = o.estimator.EstimateSeriesCount(ctx, originalExpression, expr, timeRange, lookbackDelta)
-
-		if err != nil {
-			return nil, err
-		}
-	}
 
 	if hints := querymiddleware.RequestHintsFromContext(ctx); hints != nil {
 		if hints.TotalQueries > 0 {
@@ -105,7 +93,7 @@ func (o *OptimizationPass) shard(ctx context.Context, tenantIDs []string, origin
 		}
 	}
 
-	shardedExpr, err := o.sharder.Shard(ctx, tenantIDs, expr, requestedShardCount, seriesCount, totalQueries)
+	shardedExpr, err := o.sharder.Shard(ctx, tenantIDs, expr, originalExpression, timeRange, lookbackDelta, requestedShardCount, totalQueries)
 	if err != nil {
 		return nil, err
 	}

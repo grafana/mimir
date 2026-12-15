@@ -21,6 +21,40 @@ import (
 	"github.com/grafana/mimir/pkg/mimirpb"
 )
 
+func TestIngester_IdleCloseWaitsForBlockShipping(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	// Run shipping and compaction explicitly so cleanup sees the block before it ships.
+	cfg.BlocksStorageConfig.TSDB.ShipInterval = time.Hour
+	cfg.BlocksStorageConfig.TSDB.HeadCompactionInterval = time.Hour
+	cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBTimeout = 0
+
+	i, r, err := prepareIngesterWithBlocksStorage(t, cfg, nil, nil)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+
+	ctx := user.InjectOrgID(t.Context(), userID)
+	req := mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "test"), 0, 0)
+	_, err = i.Push(ctx, req)
+	require.NoError(t, err)
+
+	db := i.getTSDB(userID)
+	require.NotNil(t, db)
+	i.compactBlocks(ctx, true, math.MaxInt64, nil)
+	require.Zero(t, db.Head().NumSeries())
+	require.Len(t, db.Blocks(), 1)
+	dir := i.cfg.BlocksStorageConfig.TSDB.BlocksDir(userID)
+
+	require.Equal(t, tsdbNotShipped, i.closeAndDeleteUserTSDBIfIdle(userID))
+	require.Same(t, db, i.getTSDB(userID))
+	require.DirExists(t, dir)
+
+	i.shipBlocks(ctx, nil)
+
+	require.Equal(t, tsdbIdleClosed, i.closeAndDeleteUserTSDBIfIdle(userID))
+	require.Nil(t, i.getTSDB(userID))
+	require.NoDirExists(t, dir)
+}
+
 // TestIngester_ReopenedTSDBWithoutInOrderSamplesIsNotIdle verifies that a TSDB reopened with a head
 // that has series but no in-order samples is not considered idle right away.
 //
@@ -130,7 +164,7 @@ func testReopenedTSDBWithoutInOrderSamples(t *testing.T, oooSeries bool, oooTime
 
 		// Early compaction of non-owned series, as done by compactBlocksDueToNonOwnedSeries,
 		// with every series non-owned.
-		require.NoError(t, db.db.CompactSelectedSeries(headSeriesRefsForTest(t, db)))
+		require.NoError(t, db.prometheusDB().CompactSelectedSeries(headSeriesRefsForTest(t, db)))
 		require.Equal(t, expectedSeries, db.Head().NumSeries(), "only the series with out-of-order data should stay in the head")
 
 		// Idle compaction: no in-order data is left, but the WAL is checkpointed.
@@ -145,7 +179,7 @@ func testReopenedTSDBWithoutInOrderSamples(t *testing.T, oooSeries bool, oooTime
 		// which would raise the head max time on reopen. Remove it, so that the local blocks only
 		// have blocks that are skipped for that, like the ones written by CompactSelectedSeries.
 		var removed int
-		for _, b := range db.db.Blocks() {
+		for _, b := range db.prometheusDB().Blocks() {
 			if len(b.Meta().Compaction.Hints) == 0 {
 				removed++
 				require.NoError(t, os.RemoveAll(b.Dir()))
@@ -163,7 +197,7 @@ func testReopenedTSDBWithoutInOrderSamples(t *testing.T, oooSeries bool, oooTime
 
 	db := i.getTSDB(userID)
 	require.NotNil(t, db)
-	dir := db.db.Dir()
+	dir := db.prometheusDB().Dir()
 
 	// Preconditions: the reopened head has no series, or only the one with out-of-order data and no in-order samples.
 	// With an empty head, the WAL replay still sets the head max time from samples of the deleted series,

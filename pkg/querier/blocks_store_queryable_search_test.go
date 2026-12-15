@@ -3,7 +3,9 @@
 package querier
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -158,6 +160,7 @@ type searchStoreGatewayClientMock struct {
 	searchLabelValuesHeaderBlock <-chan struct{}
 	queriedBlockIDs              []ulid.ULID
 	lastSearchLabelNamesCtx      context.Context
+	lastSearchLabelNamesReq      *storepb.SearchLabelNamesRequest
 	lastSearchLabelValuesCtx     context.Context
 	lastSearchLabelValuesReq     *storepb.SearchLabelValuesRequest
 	calls                        callCounter
@@ -172,9 +175,10 @@ type callCounter struct {
 
 func (c *callCounter) inc() { c.n++ }
 
-func (m *searchStoreGatewayClientMock) SearchLabelNames(ctx context.Context, _ *storepb.SearchLabelNamesRequest, _ ...grpc.CallOption) (storegatewaypb.StoreGateway_SearchLabelNamesClient, error) {
+func (m *searchStoreGatewayClientMock) SearchLabelNames(ctx context.Context, req *storepb.SearchLabelNamesRequest, _ ...grpc.CallOption) (storegatewaypb.StoreGateway_SearchLabelNamesClient, error) {
 	m.calls.inc()
 	m.lastSearchLabelNamesCtx = ctx
+	m.lastSearchLabelNamesReq = req
 	if m.searchLabelNamesErr != nil {
 		return nil, m.searchLabelNamesErr
 	}
@@ -271,7 +275,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_HappyPath(t *testing.T) {
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
 		{ID: block2},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -326,7 +330,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_RetriesMissingBlock(t *testing.T) {
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
 		{ID: block2},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -372,7 +376,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_PartialReplicaFailureWithRetry(t *t
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -413,7 +417,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_WarningsPropagated(t *testing.T) {
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -457,7 +461,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_WarningsOnlyNoResults(t *testing.T)
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -498,7 +502,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_NonRetriableErrorBubblesUp(t *testi
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -543,7 +547,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_PeerNonRetriableCancelsBlockedHeade
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1}, {ID: block2},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -596,7 +600,7 @@ func TestBlocksStoreQuerier_SearchLabelValues_PeerNonRetriableCancelsBlockedHead
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1}, {ID: block2},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -657,7 +661,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_MidStreamRecvError(t *testing.T) {
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -703,7 +707,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_HeaderRecvErrorIsRetriable(t *testi
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -741,7 +745,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_MissingHeaderIsProtocolViolation(t 
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -782,7 +786,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_ResultsOnHeaderIsProtocolViolation(
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -839,7 +843,7 @@ func TestBlocksStoreQuerier_SearchLabelValues_HappyPath(t *testing.T) {
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
 		{ID: block2},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -884,7 +888,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_PropagatesBucketStoreMetadata(t *te
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{UpdatedAt: indexUpdated}, error(nil))
+	}, &bucketindex.Metadata{UpdatedAt: indexUpdated}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -925,7 +929,7 @@ func TestBlocksStoreQuerier_SearchLabelValues_PropagatesBucketStoreMetadata(t *t
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{UpdatedAt: indexUpdated}, error(nil))
+	}, &bucketindex.Metadata{UpdatedAt: indexUpdated}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -968,7 +972,7 @@ func TestBlocksStoreQuerier_SearchLabelValues_PassesLabelName(t *testing.T) {
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -1014,6 +1018,27 @@ func TestParamsToSGProto(t *testing.T) {
 			in:   &streaminglabelvalues.Params{Terms: []string{"foo"}, CaseSensitive: true, FuzzAlg: streaminglabelvalues.FuzzAlgSubstring, FuzzThreshold: 100},
 			want: &storepb.SearchFilter{Terms: []string{"foo"}, CaseInsensitive: false, FuzzAlg: storepb.FUZZ_ALG_SUBSTRING, FuzzThreshold: 100},
 		},
+		{
+			// Params without terms must still send its expression, or the
+			// store-gateway returns every value.
+			name: "expression without terms",
+			in:   mustSGExpressionParams(t, "foo AND NOT bar", false, streaminglabelvalues.FuzzAlgSubstringLeft),
+			want: &storepb.SearchFilter{Expression: "foo AND NOT bar", CaseInsensitive: true, FuzzAlg: storepb.FUZZ_ALG_SUBSTRING_LEFT},
+		},
+		{
+			// A cursor search without terms must still send its cursor, or
+			// the store-gateway returns the first page again. Only
+			// label_values accepts a request without a search, so this is
+			// every page after the first of a label_values listing.
+			name: "cursor without terms",
+			in:   &streaminglabelvalues.Params{CaseSensitive: true, ResumeAfter: "b"},
+			want: &storepb.SearchFilter{FuzzAlg: storepb.FUZZ_ALG_SUBSEQUENCE, ResumeAfter: "b"},
+		},
+		{
+			name: "cursor with terms",
+			in:   &streaminglabelvalues.Params{Terms: []string{"foo"}, CaseSensitive: true, ResumeAfter: "foo_b", ScoreAfter: 0.5},
+			want: &storepb.SearchFilter{Terms: []string{"foo"}, FuzzAlg: storepb.FUZZ_ALG_SUBSEQUENCE, ResumeAfter: "foo_b", ScoreAfter: 0.5},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1022,6 +1047,13 @@ func TestParamsToSGProto(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func mustSGExpressionParams(t *testing.T, expression string, caseSensitive bool, alg streaminglabelvalues.FuzzAlg) *streaminglabelvalues.Params {
+	t.Helper()
+	p, err := streaminglabelvalues.NewExpressionParams(expression, caseSensitive, alg, 0)
+	require.NoError(t, err)
+	return p
 }
 
 // TestParamsToSGProtoEncodesEveryValidFuzzAlg fails when NewParams accepts an
@@ -1092,7 +1124,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_MalformedHeaderBlockHintHardFails(t
 	finder := &blocksFinderMock{}
 	finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{
 		{ID: block1},
-	}, &bucketindex.Metadata{}, error(nil))
+	}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
 
 	q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
 	ctx := user.InjectOrgID(context.Background(), "user-1")
@@ -1102,4 +1134,122 @@ func TestBlocksStoreQuerier_SearchLabelNames_MalformedHeaderBlockHintHardFails(t
 	assert.False(t, rs.Next())
 	require.Error(t, rs.Err())
 	assert.Contains(t, rs.Err().Error(), "queried block IDs")
+}
+
+type sgSearchStreamStub struct {
+	batches []*storepb.SearchResultBatch
+}
+
+func (s *sgSearchStreamStub) Recv() (*storepb.SearchResultBatch, error) {
+	if len(s.batches) == 0 {
+		return nil, io.EOF
+	}
+	b := s.batches[0]
+	s.batches = s.batches[1:]
+	return b, nil
+}
+
+func TestSGSearchResultSet_CursorNotAppliedCancelsStream(t *testing.T) {
+	streamCtx, streamCancel := context.WithCancelCause(t.Context())
+	stream := &sgSearchStreamStub{batches: []*storepb.SearchResultBatch{
+		{Results: []storepb.SearchResultBatch_Result{{Value: "a", Score: 1.0}}},
+	}}
+	var logs bytes.Buffer
+	rs := newSGSearchResultSet(stream, true, "store-gateway-1:9095", log.NewLogfmtLogger(&logs), streamCancel, nil)
+
+	require.False(t, rs.Next())
+	// The HTTP client receives the error, so only the log names the instance.
+	require.EqualError(t, rs.Err(), errSearchCursorNotApplied.Error())
+	require.Equal(t, `level=warn msg="store-gateway ignored the search cursor" instance=store-gateway-1:9095`+"\n", logs.String())
+	require.ErrorIs(t, context.Cause(streamCtx), errSearchCursorNotApplied)
+	require.NoError(t, rs.Close())
+}
+
+// TestBlocksStoreQuerier_SearchCursor checks that the querier sends the cursor
+// of a search without terms, and fails the search when a store-gateway does
+// not apply it.
+func TestBlocksStoreQuerier_SearchCursor(t *testing.T) {
+	const (
+		minT = int64(10)
+		maxT = int64(20)
+	)
+	block1 := ulid.MustNew(1, nil)
+	params, err := streaminglabelvalues.NewParams(nil, true, streaminglabelvalues.FuzzAlgSubsequence, 0)
+	require.NoError(t, err)
+	params, err = params.WithCursor("b", 0)
+	require.NoError(t, err)
+
+	cases := map[string]struct {
+		batches []*storepb.SearchResultBatch
+		want    []string
+		wantErr error
+	}{
+		"cursor applied": {
+			batches: []*storepb.SearchResultBatch{{Results: []storepb.SearchResultBatch_Result{{Value: "c", Score: 1.0}}, CursorApplied: true}},
+			want:    []string{"c"},
+		},
+		"cursor not applied": {
+			batches: []*storepb.SearchResultBatch{{Results: []storepb.SearchResultBatch_Result{{Value: "a", Score: 1.0}}}},
+			wantErr: errSearchCursorNotApplied,
+		},
+		"cursor not applied after a warning-only batch": {
+			batches: []*storepb.SearchResultBatch{{Warnings: []string{"w"}}, {Results: []storepb.SearchResultBatch_Result{{Value: "a", Score: 1.0}}}},
+			wantErr: errSearchCursorNotApplied,
+		},
+		// An empty first page means that every later page is empty too.
+		"cursor not applied to an empty response": {
+			batches: []*storepb.SearchResultBatch{{Warnings: []string{"w"}}},
+		},
+	}
+	for name, tc := range cases {
+		for _, labelNames := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/labelNames=%t", name, labelNames), func(t *testing.T) {
+				store := &searchStoreGatewayClientMock{
+					storeGatewayClientMock: storeGatewayClientMock{remoteAddr: "1.1.1.1"},
+					queriedBlockIDs:        []ulid.ULID{block1},
+				}
+				if labelNames {
+					store.searchLabelNamesBatches = tc.batches
+				} else {
+					store.searchLabelValuesBatches = tc.batches
+				}
+				stores := &blocksStoreSetMock{mockedResponses: []interface{}{
+					map[BlocksStoreClient][][]ulid.ULID{store: {{block1}}},
+				}}
+				finder := &blocksFinderMock{}
+				finder.On("GetBlocks", mock.Anything, "user-1", minT, maxT).Return(bucketindex.Blocks{{ID: block1}}, &bucketindex.Metadata{}, ulidSet(nil), error(nil))
+
+				q := newBlocksStoreSearchQuerier(t, stores, finder, minT, maxT)
+				ctx := user.InjectOrgID(t.Context(), "user-1")
+				var rs storage.SearchResultSet
+				if labelNames {
+					rs = q.SearchLabelNames(ctx, params, &storage.SearchHints{Limit: 10})
+				} else {
+					rs = q.SearchLabelValues(ctx, "env", params, &storage.SearchHints{Limit: 10})
+				}
+				defer rs.Close()
+				var got []string
+				for rs.Next() {
+					got = append(got, rs.At().Value)
+				}
+				if tc.wantErr != nil {
+					require.ErrorIs(t, rs.Err(), tc.wantErr)
+				} else {
+					require.NoError(t, rs.Err())
+				}
+				assert.Equal(t, tc.want, got)
+				var filter *storepb.SearchFilter
+				if labelNames {
+					require.NotNil(t, store.lastSearchLabelNamesReq)
+					filter = store.lastSearchLabelNamesReq.Filter
+				} else {
+					require.NotNil(t, store.lastSearchLabelValuesReq)
+					filter = store.lastSearchLabelValuesReq.Filter
+				}
+				require.NotNil(t, filter)
+				assert.Equal(t, "b", filter.ResumeAfter)
+				assert.Empty(t, filter.Terms)
+			})
+		}
+	}
 }
