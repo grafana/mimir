@@ -206,6 +206,20 @@ func TestSplitSeriesByReadCompartment(t *testing.T) {
 			},
 			expectedCompartments: []int{0, 1},
 		},
+		"each series is split into the read compartments of its own timestamps": {
+			series: []seriesItems{
+				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment, migrationTo2}},
+				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment + 1, migrationTo2 + 1, migrationTo3}},
+			},
+			expectedSeries: []seriesItems{
+				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment}},
+				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment + 1}},
+				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo2}},
+				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo2 + 1}},
+				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo3}},
+			},
+			expectedCompartments: []int{0, 0, 1, 1, 2},
+		},
 		"the parts of a series are appended after the other series": {
 			series: []seriesItems{
 				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment, migrationTo2}},

@@ -65,7 +65,18 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 		return
 	}
 
+	// readCompartments has the read compartments of a series in the order of their first item, and found
+	// has the same read compartments as a set. Each series reuses them.
+	var (
+		readCompartments []int
+		found            [compartments.MaxReadCompartments]bool
+	)
 	for _, i := range seriesInMoreThanOneCompartmentEpoch(routers, req) {
+		for _, c := range readCompartments {
+			found[c] = false
+		}
+		readCompartments = readCompartments[:0]
+
 		series := req.Timeseries[i].TimeSeries
 		metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(series.Labels)
 		var (
@@ -84,8 +95,6 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 		var (
 			minT              = int64(math.MaxInt64)
 			seriesCompartment int
-			readCompartments  []int
-			found             [compartments.MaxReadCompartments]bool
 		)
 		addCompartmentAt := func(t int64) {
 			c := compartmentAt(t)
