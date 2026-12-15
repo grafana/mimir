@@ -37,6 +37,12 @@ eval range from 10s to 50s step 10s start_timestamp(series * 1)
 eval range from 10s to 50s step 10s start_timestamp(abs(series))
   # no results
 
+eval range from 10s to 50s step 10s start_timestamp(vector(0))
+  # no results
+
+eval instant at 40s start_timestamp(vector(0))
+  # no results
+
 # The result can be used by other functions.
 eval instant at 40s start_timestamp(series{case="a"}) + 1
   {case="a"} 40.999
