@@ -4,16 +4,20 @@ package distributor
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/grafana/dskit/ring"
 	"github.com/grafana/dskit/user"
+	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kmsg"
 	"go.uber.org/atomic"
 
+	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/ingest"
 )
@@ -88,6 +92,111 @@ func TestDistributor_CompartmentsReleaseDecodedRequestBeforeAcknowledgement(t *t
 		}
 	}
 	require.Len(t, seen, 3)
+	require.Equal(t, int32(1), releaseCount.Load())
+	require.Zero(t, d.inflightPushRequests.Load())
+}
+
+func TestDistributor_CompartmentsReleaseDecodedRequestWithSplitSeriesBeforeAcknowledgement(t *testing.T) {
+	const (
+		userID          = "user"
+		numCompartments = 3
+		numSeries       = 16
+	)
+	d, cluster, topics := prepareCompartmentsTestDistributor(t, numCompartments)
+
+	// The compartment epoch with 3 read compartments starts at the last full hour, so it contains the
+	// current time.
+	migrationTo2Start := time.Now().Truncate(time.Hour).Add(-3 * time.Hour)
+	routers := compartmentsTestEpochRouters(migrationTo2Start)
+	d.compartmentRouters = func() *compartments.EpochRouters { return routers }
+
+	acknowledge := make(chan struct{})
+	unblockAcks := sync.OnceFunc(func() { close(acknowledge) })
+	t.Cleanup(unblockAcks)
+	cluster.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
+		cluster.SleepControl(func() { <-acknowledge })
+		return nil, nil, false
+	})
+
+	// Each series has one sample in each read compartment, so the distributor splits it into three parts.
+	metricName := compartmentsTestMetricName(t, userID, 1, 2)
+	timestampsByCompartment := []int64{
+		migrationTo2Start.Add(-time.Minute).UnixMilli(),
+		migrationTo2Start.Add(time.Hour).UnixMilli(),
+		migrationTo2Start.Add(3 * time.Hour).UnixMilli(),
+	}
+	source := &mimirpb.WriteRequest{}
+	expectedSamplesByCompartment := make([]map[string][]mimirpb.Sample, numCompartments)
+	for compartment := range expectedSamplesByCompartment {
+		expectedSamplesByCompartment[compartment] = map[string][]mimirpb.Sample{}
+	}
+	for i := 0; i < numSeries; i++ {
+		series := &mimirpb.TimeSeries{Labels: []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: metricName}, {Name: "series", Value: strconv.Itoa(i)}}}
+		for compartment, timestamp := range timestampsByCompartment {
+			sample := mimirpb.Sample{TimestampMs: timestamp, Value: float64(i*numCompartments + compartment)}
+			series.Samples = append(series.Samples, sample)
+			expectedSamplesByCompartment[compartment][mimirpb.FromLabelAdaptersToString(series.Labels)] = []mimirpb.Sample{sample}
+		}
+		source.Timeseries = append(source.Timeseries, mimirpb.PreallocTimeseries{TimeSeries: series})
+	}
+	wire, err := source.Marshal()
+	require.NoError(t, err)
+	var decoded mimirpb.PreallocWriteRequest
+	require.NoError(t, decoded.Unmarshal(wire))
+
+	// garbage has labels and samples of the same size as the series, but different values.
+	garbage := mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{
+		Labels:  []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: strings.Repeat("x", len(metricName))}, {Name: "series", Value: "xx"}},
+		Samples: []mimirpb.Sample{{TimestampMs: 1, Value: -1}},
+	}}
+
+	var releaseCount atomic.Int32
+	released := make(chan struct{})
+	inputSize := decoded.Size()
+	request := newRequest(func() (*mimirpb.WriteRequest, func(), int, error) {
+		return &decoded.WriteRequest, func() {
+			releaseCount.Add(1)
+			// The split appended the parts of the series to decoded.Timeseries, so they are released too.
+			mimirpb.ReuseSlice(decoded.Timeseries)
+			decoded = mimirpb.PreallocWriteRequest{}
+			for i := range wire {
+				wire[i] = 0xff
+			}
+			// Get the released series from the pools again and overwrite them with garbage. If the
+			// distributor still uses a part of a split series after the release, the Kafka records change.
+			for range numSeries * numCompartments {
+				mimirpb.DeepCopyTimeseries(mimirpb.PreallocTimeseries{}, garbage, true, true)
+			}
+			close(released)
+		}, inputSize, nil
+	})
+	done := make(chan error, 1)
+	go func() { done <- d.PushWithMiddlewares(user.InjectOrgID(t.Context(), userID), request) }()
+
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("decoded input was not released before acknowledgements")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("push completed before acknowledgement: %v", err)
+	default:
+	}
+
+	unblockAcks()
+	require.NoError(t, <-done)
+	for compartment, topic := range topics {
+		actualSamples := map[string][]mimirpb.Sample{}
+		for _, record := range readAllRecordsFromKafkaTopics(t, cluster.ListenAddrs(), []string{topic}, numCompartments, time.Second) {
+			var stored mimirpb.PreallocWriteRequest
+			require.NoError(t, ingest.DeserializeRecordContent(record.Value, &stored, ingest.ParseRecordVersion(record)))
+			for _, series := range stored.Timeseries {
+				actualSamples[mimirpb.FromLabelAdaptersToString(series.Labels)] = series.Samples
+			}
+		}
+		require.Equal(t, expectedSamplesByCompartment[compartment], actualSamples, "read compartment %d", compartment)
+	}
 	require.Equal(t, int32(1), releaseCount.Load())
 	require.Zero(t, d.inflightPushRequests.Load())
 }
