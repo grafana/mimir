@@ -19,3 +19,16 @@ eval instant at 3m avg_over_time(((sum by(op) (rate(metric_total{pod=~"sg.+"}[2m
   {op="del"} 0.1
   {op="get"} 0.03333333333333333
   {op="set"} 0.06666666666666667
+
+clear
+
+# These test cases cover `or` expressions that contain no selectors, such as day_of_week() or vector(time()).
+# Both sides of the `or` produce a series with no labels, so `or` emits two series with identical labels
+# (each with samples at different steps). These must be merged by a DeduplicateAndMerge node, even though
+# there are no selectors for the EliminateDeduplicateAndMerge optimization pass to inspect.
+#
+# 1797206100s is Sunday 2026-12-13T23:55:00Z, so the query range crosses from Sunday (day_of_week() == 0)
+# into Monday (day_of_week() == 1).
+
+eval range from 1797206100s to 1797206700s step 300s (day_of_week() == 0) or day_of_week()
+  {} 0 1 1
