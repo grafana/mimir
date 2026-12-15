@@ -159,6 +159,14 @@ func TestSplitSeriesByReadCompartment(t *testing.T) {
 			series:               []seriesItems{{metricName: movingMetric, sampleTimestamps: []int64{migrationTo2, with2ReadCompartments}}},
 			expectedCompartments: []int{1},
 		},
+		"series in different compartment epochs are not split when each series has all its timestamps in one compartment epoch": {
+			series: []seriesItems{
+				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment}},
+				{metricName: movingMetric, sampleTimestamps: []int64{with2ReadCompartments}, exemplarTimestamps: []int64{with2ReadCompartments + 1}},
+				{metricName: movingMetric, histogramTimestamps: []int64{with3ReadCompartments}},
+			},
+			expectedCompartments: []int{0, 1, 2},
+		},
 		"a series of a metric name that does not move is not split": {
 			series:               []seriesItems{{metricName: stayingMetric, sampleTimestamps: []int64{with1ReadCompartment, with2ReadCompartments, with3ReadCompartments}}},
 			expectedCompartments: []int{0},
@@ -252,6 +260,63 @@ func TestSplitSeriesByReadCompartment(t *testing.T) {
 				expectedSeries = testData.series
 			}
 			assert.Equal(t, expectedSeries, actualSeries)
+		})
+	}
+}
+
+func TestAllTimestampsInOneCompartmentEpoch(t *testing.T) {
+	migrationTo2Start := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
+	routers := compartmentsTestEpochRouters(migrationTo2Start)
+
+	var (
+		with1ReadCompartment  = migrationTo2Start.Add(-time.Minute).UnixMilli()
+		migrationTo2          = migrationTo2Start.UnixMilli()
+		with2ReadCompartments = migrationTo2Start.Add(time.Hour).UnixMilli()
+	)
+
+	testCases := map[string]struct {
+		series   []seriesItems
+		expected bool
+	}{
+		"no series": {
+			expected: true,
+		},
+		"series without samples, histograms and exemplars": {
+			series:   []seriesItems{{metricName: "metric_a"}, {metricName: "metric_b"}},
+			expected: true,
+		},
+		"all timestamps in one compartment epoch": {
+			series: []seriesItems{
+				{metricName: "metric_a", sampleTimestamps: []int64{migrationTo2, migrationTo2 + 1}},
+				{metricName: "metric_b", histogramTimestamps: []int64{migrationTo2 + 2}, exemplarTimestamps: []int64{migrationTo2 + 3}},
+				{metricName: "metric_c"},
+			},
+			expected: true,
+		},
+		"the timestamps of one series in two compartment epochs": {
+			series:   []seriesItems{{metricName: "metric_a", sampleTimestamps: []int64{with1ReadCompartment}, exemplarTimestamps: []int64{migrationTo2}}},
+			expected: false,
+		},
+		"each series in a different compartment epoch": {
+			series: []seriesItems{
+				{metricName: "metric_a", sampleTimestamps: []int64{with1ReadCompartment}},
+				{metricName: "metric_b", histogramTimestamps: []int64{migrationTo2}},
+			},
+			expected: false,
+		},
+		"two compartment epochs that route all metric names to the same read compartments": {
+			series:   []seriesItems{{metricName: "metric_a", sampleTimestamps: []int64{migrationTo2, with2ReadCompartments}}},
+			expected: false,
+		},
+	}
+
+	for testName, testData := range testCases {
+		t.Run(testName, func(t *testing.T) {
+			req := &mimirpb.WriteRequest{}
+			for _, series := range testData.series {
+				req.Timeseries = append(req.Timeseries, series.timeseries())
+			}
+			assert.Equal(t, testData.expected, allTimestampsInOneCompartmentEpoch(routers, req))
 		})
 	}
 }
