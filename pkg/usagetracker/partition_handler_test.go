@@ -821,7 +821,7 @@ func TestPartitionHandler(t *testing.T) {
 		require.NoError(t, deleted.Error())
 
 		// New partitionHandler with a long idle timeout, so waiting for a snapshot record would exceed the test timeout.
-		ph := h.newHandler(t, func(cfg *Config) { cfg.IdleTimeout = time.Hour })
+		ph := h.newHandler(t, func(cfg *Config) { cfg.IdleTimeout = 59 * time.Minute })
 
 		require.NoError(t, services.StartAndAwaitRunning(ctx, ph))
 		require.Equal(t, float64(0), testutil.ToFloat64(ph.snapshotLoadFailedAtStartup))

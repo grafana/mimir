@@ -363,6 +363,26 @@ func TestTrackerStore_Cleanup_OffByOneError(t *testing.T) {
 	require.Equal(t, map[string]uint64{testUser1: 1}, tracker.seriesCountsForTests())
 }
 
+func TestTrackerStore_Cleanup_KeepsSeriesTrackedLessThanAMinuteAfterItStartsWithMaxIdleTimeout(t *testing.T) {
+	const testUser1 = "user1"
+
+	// A series tracked while the cleanup runs, but before it cleans the series' shard, has a later timestamp.
+	cleanupStart := time.Date(2020, 1, 1, 1, 59, 59, 900_000_000, time.UTC)
+	for _, delay := range []time.Duration{200 * time.Millisecond, time.Minute - time.Millisecond} {
+		t.Run(delay.String(), func(t *testing.T) {
+			tracker := newTrackerStore(maxIdleTimeout, 85, log.NewNopLogger(), limiterMock{}, noopEvents{}, false, 0, newTestShardFactory())
+
+			rejected, err := tracker.trackSeries(context.Background(), testUser1, []uint64{1}, cleanupStart.Add(delay))
+			require.Empty(t, rejected)
+			require.NoError(t, err)
+
+			tracker.cleanup(cleanupStart)
+
+			require.Equal(t, map[string]uint64{testUser1: 1}, tracker.seriesCountsForTests())
+		})
+	}
+}
+
 func TestTrackerStore_Cleanup_MinTimeBetweenShardsCleanup(t *testing.T) {
 	const testUser1 = "user1"
 	const delay = 10 * time.Millisecond

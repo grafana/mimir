@@ -29,13 +29,15 @@ const (
 )
 
 // Map is an open-addressing hash map based on Abseil's flat_hash_map.
-// This holds uint64 keys and clock.Minutes values that should always be smaller than 255.
+// This holds uint64 keys and clock.Minutes values that must be smaller than 0xfe.
 // See https://www.dolthub.com/blog/2023-03-28-swiss-map/ to understand the design of github.com/dolthub/swiss, which is the base for this implementation.
 //
 // The data is stored in the data field, which are groups of up to groupSize data entries.
 //
 // The value is negated to be able to distinguish the value 0 from an absent value.
-// When a data value is not inialized, or it's deleted, the value is 0, which is the same as the value 255, which is not a valid value to store.
+// When a data value is not initialized, or it's deleted, the value is 0, which is the value 0xff negated.
+// A deleted value in the last slot of a group is a spillmark instead, 1, which is the value 0xfe negated.
+// So neither 0xff nor 0xfe can be stored.
 //
 // One of the advantages of this approach is that we're able to perform the cleanup by iterating only data.
 type Map struct {
@@ -52,8 +54,8 @@ type Map struct {
 	// It is used to derive the per-shard target size from the total tenant limit.
 	numShards uint32
 
-	// spilled is the number of groups that (may) have spilled to the next one.
-	// i.e. their last slot is empty (either by data or by a spillmark)
+	// spilled is the number of groups that (may) have spilled to the next one,
+	// i.e. their last slot is not empty (either by data or by a spillmark).
 	spilled uint32
 
 	// rehashes is only counted for testing purposes.
@@ -204,17 +206,17 @@ func (m *Map) insert(key uint64, pfx prefix, entry xorData, i uint32, matches bi
 // Load inserts |key| and |value| into the map without checking if it already exists.
 // No limits are checked, and series count should be incremented by the caller.
 func (m *Map) Load(key uint64, value clock.Minutes) {
+	if value >= 0xfe {
+		// We can't store 0xff or 0xfe because it's stored as 0/1 which have a special meaning (empty & spillmark).
+		panic("value is too large")
+	}
+
 	switch {
 	case m.resident >= m.limit:
 		m.rehash(m.nextSize(0))
 	case m.spilled > m.maxSpilledGroups():
 		// See the note in Put: this re-packs at the same size to drop spillmarks.
 		m.rehash(uint32(len(m.index)))
-	}
-
-	if value >= 0xfe {
-		// We can't store 0xff or 0xfe because it's stored as 0/1 which have a special meaning (empty & spillmark).
-		panic("value is too large")
 	}
 
 	m.load(key, xor(value))
@@ -253,9 +255,9 @@ func (m *Map) Count() int {
 
 // Stats is a point-in-time snapshot of a Map's internal counters, used for debugging.
 type Stats struct {
-	// Resident is the number of resident elements, including dead ones (spillmarks).
+	// Resident is the number of elements in the map.
 	Resident uint32 `json:"resident"`
-	// Spilled is the number of groups that spilled to the next one(s).
+	// Spilled is the number of groups that may have spilled to the next one: their last slot is not empty.
 	Spilled uint32 `json:"spilled"`
 	// Limit is the resident count that triggers a rehash when reached.
 	Limit uint32 `json:"limit"`
@@ -266,6 +268,7 @@ type Stats struct {
 }
 
 // Stats returns a snapshot of the Map's internal counters.
+// Unlike most other methods, the caller must NOT hold the lock: Stats takes it.
 func (m *Map) Stats() Stats {
 	m.Lock()
 	defer m.Unlock()
@@ -439,7 +442,7 @@ type iterateChunk struct {
 
 var iterateChunkPool = sync.Pool{New: func() any { return new(iterateChunk) }}
 
-// Iterate calls yield for every series in the map. Unlike every other method, the caller must NOT hold the
+// Iterate calls yield for every series in the map. Unlike most other methods, the caller must NOT hold the
 // lock: Iterate takes it for a few groups at a time, and calls yield with the lock released.
 // A series put or removed while Iterate runs may or may not be yielded. A series removed after its group was
 // copied and put again into a group not yet copied is yielded twice, once with each value.

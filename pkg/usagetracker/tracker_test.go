@@ -935,6 +935,34 @@ func TestConfig_ValidateNumShards(t *testing.T) {
 	}
 }
 
+func TestConfig_ValidateIdleTimeout(t *testing.T) {
+	cluster := fakeKafkaCluster(t)
+	for _, tc := range []struct {
+		idleTimeout time.Duration
+		expectedErr string
+	}{
+		{idleTimeout: time.Nanosecond},
+		{idleTimeout: 20 * time.Minute},
+		{idleTimeout: 59 * time.Minute},
+		{idleTimeout: 0, expectedErr: `invalid usage-tracker idle timeout "0s", should be greater than 0 and at most 59m0s`},
+		{idleTimeout: -time.Minute, expectedErr: `invalid usage-tracker idle timeout "-1m0s", should be greater than 0 and at most 59m0s`},
+		{idleTimeout: 59*time.Minute + time.Nanosecond, expectedErr: `invalid usage-tracker idle timeout "59m0.000000001s", should be greater than 0 and at most 59m0s`},
+		{idleTimeout: time.Hour, expectedErr: `invalid usage-tracker idle timeout "1h0m0s", should be greater than 0 and at most 59m0s`},
+	} {
+		t.Run(tc.idleTimeout.String(), func(t *testing.T) {
+			cfg := newTestUsageTrackerConfig(t, "usage-tracker-zone-a-0", "zone-a", nil, nil, cluster)
+			cfg.IdleTimeout = tc.idleTimeout
+
+			err := cfg.ValidateForUsageTracker()
+			if tc.expectedErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tc.expectedErr)
+		})
+	}
+}
+
 func TestConfig_ValidateReceivedSeriesEstimation(t *testing.T) {
 	cluster := fakeKafkaCluster(t)
 	for name, tc := range map[string]struct {

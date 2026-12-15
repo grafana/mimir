@@ -4,6 +4,7 @@ package v2
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"testing"
 	"time"
@@ -48,6 +49,22 @@ func TestMapStats(t *testing.T) {
 	// Inserting 50 elements into a map that started with capacity for 8 must have triggered rehashes.
 	require.Greater(t, s.Rehashes, uint32(0))
 	require.Equal(t, uint32(s.Length)*maxAvgGroupLoad, s.Limit)
+}
+
+func TestMapLoad_InvalidValueLeavesTheMapUnchanged(t *testing.T) {
+	for _, value := range []clock.Minutes{0xfe, 0xff} {
+		t.Run(fmt.Sprintf("value %#x", uint8(value)), func(t *testing.T) {
+			// A full map, which the next Load has to grow.
+			m := New(0, testNumShards)
+			for key := range uint64(m.limit) {
+				m.Load(key, 1)
+			}
+			before := m.Stats()
+
+			require.PanicsWithValue(t, "value is too large", func() { m.Load(math.MaxUint64, value) })
+			require.Equal(t, before, m.Stats())
+		})
+	}
 }
 
 func TestNextSize(t *testing.T) {
