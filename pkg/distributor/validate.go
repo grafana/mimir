@@ -173,9 +173,8 @@ func (e blockedLabelValueBytesError) Error() string {
 // labelValueTooLongSummaries holds a summary for each metric and label processed
 // in a write request that have values exceeding the limit.
 type labelValueTooLongSummaries struct {
-	globalCount  int
-	summaries    []labelValueTooLongSummary
-	replacements map[labelValueReplacementKey]string
+	globalCount int
+	summaries   []labelValueTooLongSummary
 }
 
 // labelValueReplacementKey identifies an over-length label value by the bytes it references,
@@ -191,12 +190,12 @@ type labelValueReplacementKey struct {
 // It doesn't modify unsafeValue because in a RW v2 request, all series that reference
 // the same symbol share its bytes, so rewriting them in place would change the input
 // seen by the next series referencing that symbol.
-func (s *labelValueTooLongSummaries) replaceTooLongValue(unsafeValue mimirpb.UnsafeMutableString, prefixLen int) string {
+func (v *writeRequestValidator) replaceTooLongValue(unsafeValue mimirpb.UnsafeMutableString, prefixLen int) string {
+	// The pointer is only used to identify the bytes, it's never dereferenced.
+	// #nosec G103 -- nosemgrep: use-of-unsafe-block
 	key := labelValueReplacementKey{data: unsafe.StringData(unsafeValue), len: len(unsafeValue), prefixLen: prefixLen}
-	if s != nil {
-		if r, ok := s.replacements[key]; ok {
-			return r
-		}
+	if r, ok := v.valueTooLongReplacements[key]; ok {
+		return r
 	}
 
 	h := blake2b.Sum256(unsafeMutableStringToBytes(unsafeValue))
@@ -206,21 +205,17 @@ func (s *labelValueTooLongSummaries) replaceTooLongValue(unsafeValue mimirpb.Uns
 	buf = hex.AppendEncode(buf, h[:])
 	buf = append(buf, ')')
 	// buf is never modified after this point, so it's safe to reference it from a string.
+	// #nosec G103 -- nosemgrep: use-of-unsafe-block
 	r := unsafe.String(unsafe.SliceData(buf), len(buf))
 
-	if s != nil {
-		if s.replacements == nil {
-			s.replacements = map[labelValueReplacementKey]string{}
-		}
-		s.replacements[key] = r
+	if v.valueTooLongReplacements == nil {
+		v.valueTooLongReplacements = map[labelValueReplacementKey]string{}
 	}
+	v.valueTooLongReplacements[key] = r
 	return r
 }
 
 func (s *labelValueTooLongSummaries) measure(unsafeMetric, unsafeLabel, unsafeValue mimirpb.UnsafeMutableString) {
-	if s == nil {
-		return
-	}
 	s.globalCount++
 	if s.summaries == nil {
 		s.summaries = make([]labelValueTooLongSummary, 0, labelValueTooLongSummariesLimit)
@@ -688,7 +683,10 @@ func removeNonASCIIChars(in string) (out string) {
 // label failure found.
 // It may replace label values in ls, but it never modifies the bytes they reference,
 // because in Remote Write 2.0 requests those bytes can be shared by many series.
-func validateLabels(res *validationResult, cfg labelValidationConfig, ls []mimirpb.UnsafeMutableLabel, skipLabelValidation, skipLabelCountValidation bool, valueTooLongSummaries *labelValueTooLongSummaries, totalSamplesAndHistograms int) bool {
+func (v *writeRequestValidator) validateLabels(res *validationResult, ls []mimirpb.UnsafeMutableLabel, totalSamplesAndHistograms int) bool {
+	cfg := v.cfg.labels
+	skipLabelValidation, skipLabelCountValidation := v.skipLabelValidation, v.skipLabelCountValidation
+
 	unsafeMetricName, err := extract.UnsafeMetricNameFromLabelAdapters(ls)
 	if err != nil {
 		if res.add(reasonMissingMetricName, totalSamplesAndHistograms) {
@@ -765,11 +763,11 @@ func validateLabels(res *validationResult, cfg labelValidationConfig, ls []mimir
 				}
 				return false
 			case validation.LabelValueLengthOverLimitStrategyTruncate:
-				valueTooLongSummaries.measure(unsafeMetricName, l.Name, l.Value)
-				ls[i].Value = valueTooLongSummaries.replaceTooLongValue(l.Value, maxLabelValueLength-validation.LabelValueHashLen)
+				v.valueTooLongSummaries.measure(unsafeMetricName, l.Name, l.Value)
+				ls[i].Value = v.replaceTooLongValue(l.Value, maxLabelValueLength-validation.LabelValueHashLen)
 			case validation.LabelValueLengthOverLimitStrategyDrop:
-				valueTooLongSummaries.measure(unsafeMetricName, l.Name, l.Value)
-				ls[i].Value = valueTooLongSummaries.replaceTooLongValue(l.Value, 0)
+				v.valueTooLongSummaries.measure(unsafeMetricName, l.Name, l.Value)
+				ls[i].Value = v.replaceTooLongValue(l.Value, 0)
 			default:
 				panic(fmt.Errorf("unexpected value: %v", labelValueLengthOverLimitStrategy))
 			}
