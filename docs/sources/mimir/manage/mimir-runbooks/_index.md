@@ -1171,7 +1171,7 @@ How to **investigate**:
 
 ### MimirSchedulerQueriesStuck
 
-This alert fires if queries are piling up in the query-scheduler.
+This alert fires when the oldest query waiting in the query-scheduler queue has been waiting for too long, indicating that queries are stuck rather than being processed. The alert is based on `cortex_query_scheduler_queue_max_wait_seconds`, which reports how long the oldest request still waiting in the queue has been waiting since it was enqueued. Requests already dispatched to a querier are excluded.
 
 #### Dashboard Panels
 
@@ -2888,7 +2888,7 @@ Invalid series are skipped during ingestion. Valid series in the same request ar
 
 This non-critical error occurs when Mimir receives a write request that contains a series with a value for a label name that is blocked for the tenant.
 Mimir doesn't block label names on its own.
-The ingesters report label names whose distinct values held in memory reach `-ingester.label-value-bytes-metric-threshold` through the `cortex_ingester_label_value_bytes_over_threshold` metric.
+The ingesters report label names whose distinct values held in memory reach `label_value_bytes_metric_threshold` in the runtime configuration through the `cortex_ingester_label_value_bytes_over_threshold` metric.
 A label name over the threshold usually carries large payloads, such as log lines, instead of identifying information.
 An operator or automation then blocks it with the per-tenant `blocked_label_names_for_label_value_bytes` option in the runtime configuration file, or with `-validation.blocked-label-names-for-label-value-bytes` for all tenants.
 The overrides-exporter reports the label names currently blocked for each tenant through the `cortex_limits_blocked_label_names_for_label_value_bytes` metric.
