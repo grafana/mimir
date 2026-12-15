@@ -41,6 +41,7 @@
 ### Tools
 
 * [ENHANCEMENT] query-tee: Proxy the experimental `/api/v1/search/metadata` endpoint to all backends. #17613
+* [BUGFIX] query-tee: Avoid buffering response bodies when a preferred backend is configured and no comparison is needed, and restore mirroring of `/api/v1/cardinality/*` endpoints only when a preferred backend is configured. #17341
 
 
 ## 3.3.0-rc.0
