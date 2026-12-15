@@ -41,20 +41,21 @@ func (ct *compartmentTokens) writeRequestIndexes(tokenIndexes []int) []int {
 // For each other read compartment, a copy of the series without the created timestamp gets the items
 // of that read compartment. The copies are appended to req.Timeseries.
 //
-// TODO: A later change can route each series to its read compartment only once per request. With
-// compartments enabled, three steps route each series separately: groupSeriesHashesByReadCompartment,
-// getCompartmentTokensForWriteRequest, and filterOutRejectedSeriesInReadCompartments when the max
-// series limit rejects series. Each step scans the labels for the metric name, finds the compartment
-// epoch with a binary search, and hashes the tenant and the metric name. In a migration compartment
-// epoch, it also hashes all the labels of a series that moves. Each step also reads the runtime config
-// again, so a runtime config reload during a request can route the steps differently.
+// TODO: A later optimization could route each series to its read compartment only once per request.
+// With compartments enabled, three steps route each series separately:
+// groupSeriesHashesByReadCompartment, getCompartmentTokensForWriteRequest, and
+// filterOutRejectedSeriesInReadCompartments when the max series limit rejects series. Each step scans
+// the labels for the metric name, finds the compartment epoch with a binary search, and hashes the
+// tenant and the metric name. In a migration compartment epoch, it also hashes all the labels of a
+// series that moves. The split, the max series limit and the Kafka grouping each read the runtime
+// config, so a runtime config reload during a request can route a series differently in each of them.
 //
-// With the change, prePushSplitSeriesByReadCompartmentMiddleware takes one routers snapshot. It keeps
-// the read compartment of each series in a pooled slice on the Request, with one entry for each entry
-// of req.Timeseries. The three steps read the slice instead of routing the series. The Kafka grouping
-// can also use the series count of each read compartment to allocate its slices with the exact size.
-// The change removes the repeated label scans, hashes and binary searches. All the steps use the same
-// routers snapshot.
+// With the optimization, prePushSplitSeriesByReadCompartmentMiddleware could take one routers
+// snapshot. It would keep the read compartment of each series in a pooled slice on the Request, with
+// one entry for each entry of req.Timeseries. The three steps would then read the slice instead of
+// routing the series. The Kafka grouping could also use the series count of each read compartment to
+// allocate its slices with the exact size. The optimization would remove the repeated label scans,
+// hashes and binary searches. All the steps would use the same routers snapshot.
 //
 // Each step that removes series from req.Timeseries must remove the same entries from the slice. The
 // request cleanup must return the slice to the pool. Callers that do not use the push middlewares must
@@ -65,18 +66,19 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 		return
 	}
 
-	// readCompartments has the read compartments of a series in the order of their first item, and found
-	// has the same read compartments as a set. Each series reuses them.
+	// readCompartments and readCompartmentsFound together form a set of the read compartments of a series.
 	var (
-		readCompartments []int
-		found            [compartments.MaxReadCompartments]bool
+		readCompartments      []int
+		readCompartmentsFound [compartments.MaxReadCompartments]bool
 	)
-	// Only a series with timestamps in more than one compartment epoch can have items in more than one
-	// read compartment.
+
+	// Loop over the series that have timestamps in more than one compartment epochs.
+	// In the vast majority of cases, all the timestamps of a request are in one compartment epoch, so
+	// this loop has zero iterations.
 	for _, i := range seriesInMoreThanOneCompartmentEpoch(routers, req) {
 		// Remove the read compartments of the previous series.
 		for _, c := range readCompartments {
-			found[c] = false
+			readCompartmentsFound[c] = false
 		}
 		readCompartments = readCompartments[:0]
 
@@ -110,8 +112,8 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 			if t < minT {
 				minT, seriesCompartment = t, c
 			}
-			if !found[c] {
-				found[c] = true
+			if !readCompartmentsFound[c] {
+				readCompartmentsFound[c] = true
 				readCompartments = append(readCompartments, c)
 			}
 		}
