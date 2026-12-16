@@ -178,38 +178,48 @@ type labelValueTooLongSummaries struct {
 }
 
 // labelValueReplacementKey identifies an over-length label value by the bytes it references,
-// rather than by its content, because series that share a Remote Write 2.0 symbol reference the same bytes.
+// rather than by its content, because series that share a RW v2 symbol reference the same bytes.
 type labelValueReplacementKey struct {
-	data      *byte
-	len       int
-	prefixLen int
+	data *byte
+	len  int
 }
 
-// replaceTooLongValue returns the value that should replace unsafeValue
+// replaceTooLongValue returns the value that should replace unsafeValue: up to its first prefixLen bytes,
+// cut at a UTF-8 character boundary, followed by its hash.
+// It writes the hash into the bytes of unsafeValue, right after the prefix, and returns a prefix of unsafeValue.
 //
-// It doesn't modify unsafeValue because in a RW v2 request, all series that reference
-// the same symbol share its bytes, so rewriting them in place would change the input
-// seen by the next series referencing that symbol.
-func (v *writeRequestValidator) replaceTooLongValue(unsafeValue mimirpb.UnsafeMutableString, prefixLen int) string {
+// In a RW v2 request, all series that reference the same symbol share its bytes, so after the first replacement
+// they no longer hold the original value. The replacement is memoized by the address of those bytes, so the
+// other series get the same replacement instead of the hash of the rewritten bytes.
+func (v *writeRequestValidator) replaceTooLongValue(unsafeValue mimirpb.UnsafeMutableString, prefixLen int) mimirpb.UnsafeMutableString {
 	// The pointer is only used to identify the bytes, it's never dereferenced.
 	// #nosec G103 -- nosemgrep: use-of-unsafe-block
-	key := labelValueReplacementKey{data: unsafe.StringData(unsafeValue), len: len(unsafeValue), prefixLen: prefixLen}
+	key := labelValueReplacementKey{data: unsafe.StringData(unsafeValue), len: len(unsafeValue)}
 	if r, ok := v.valueTooLongReplacements[key]; ok {
 		return r
 	}
 
-	h := blake2b.Sum256(unsafeMutableStringToBytes(unsafeValue))
-	buf := make([]byte, 0, prefixLen+validation.LabelValueHashLen)
-	buf = append(buf, unsafeValue[:prefixLen]...)
-	buf = append(buf, "(hash:"...)
-	buf = hex.AppendEncode(buf, h[:])
-	buf = append(buf, ')')
-	// buf is never modified after this point, so it's safe to reference it from a string.
-	// #nosec G103 -- nosemgrep: use-of-unsafe-block
-	r := unsafe.String(unsafe.SliceData(buf), len(buf))
+	for i := 0; i < utf8.UTFMax-1 && prefixLen > 0 && !utf8.RuneStart(unsafeValue[prefixLen]); i++ {
+		prefixLen--
+	}
+	end := prefixLen + validation.LabelValueHashLen
+
+	b := unsafeMutableStringToBytes(unsafeValue)
+	h := blake2b.Sum256(b)
+	buf := b[prefixLen:end]
+	buf = buf[copy(buf, "(hash:"):]
+	buf = buf[hex.Encode(buf, h[:]):]
+	buf[0] = ')'
+	// The other series sharing these bytes still see them at their original length until they get the
+	// memoized replacement, and their label value is validated before that. Pad up to the next character
+	// boundary, so that the rewritten bytes remain valid UTF-8.
+	for i := end; i < end+utf8.UTFMax-1 && i < len(b) && !utf8.RuneStart(b[i]); i++ {
+		b[i] = ' '
+	}
+	r := unsafeValue[:end]
 
 	if v.valueTooLongReplacements == nil {
-		v.valueTooLongReplacements = map[labelValueReplacementKey]string{}
+		v.valueTooLongReplacements = map[labelValueReplacementKey]mimirpb.UnsafeMutableString{}
 	}
 	v.valueTooLongReplacements[key] = r
 	return r
@@ -681,8 +691,7 @@ func removeNonASCIIChars(in string) (out string) {
 // and returns true if the labels are valid. All totalSamplesAndHistograms samples
 // and histograms of a rejected series are counted for the reason of the first
 // label failure found.
-// It may replace label values in ls, but it never modifies the bytes they reference,
-// because in Remote Write 2.0 requests those bytes can be shared by many series.
+// It may mutate ls and the underlying UnsafeMutableLabel/Strings.
 func (v *writeRequestValidator) validateLabels(res *validationResult, ls []mimirpb.UnsafeMutableLabel, totalSamplesAndHistograms int) bool {
 	cfg := v.cfg.labels
 	skipLabelValidation, skipLabelCountValidation := v.skipLabelValidation, v.skipLabelCountValidation
