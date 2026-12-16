@@ -23,6 +23,8 @@ import (
 )
 
 type tenantEngineFactory interface {
+	// SupportsDirectIngest lets the Kafka reader select record delivery before opening tenant databases.
+	SupportsDirectIngest() bool
 	open(tenantEngineOpenOptions) (tenantEngine, error)
 }
 
@@ -76,6 +78,19 @@ type tenantEngine interface {
 	OldestUnshippedBlockTime() uint64
 
 	RenderDiagnosticsPage(w http.ResponseWriter, req *http.Request, tenant string, labelChurnEnabled bool)
+
+	// ReadRecord returns a record only if the engine can ingest it whole. For malformed or
+	// unsupported records, return nil so the standard decoder can distinguish the two.
+	// Only inspect the record bytes because the caller hasn't acquired the tenant's append lock.
+	ReadRecord(content []byte, version int) directIngestRecord
+}
+
+// directIngestRecord may borrow the Kafka buffer until Release, subject to pushRequest's
+// ownership rules. Its ingest runs under the same append lock as tenantEngine.Ingest
+// and reports write results through the same context.
+type directIngestRecord interface {
+	pushRequest
+	Release()
 }
 
 // ingestContext must not be retained after Ingest returns because its bookkeeping belongs to the request.
