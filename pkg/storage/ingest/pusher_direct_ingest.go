@@ -38,6 +38,11 @@ func WithRecordIngester(ingester RecordIngester) PusherConsumerOption {
 	return func(c *PusherConsumer) { c.recordIngester = ingester }
 }
 
+// WithByteLimitRetry requires replayable records so direct ingestion can retry the entire fetch.
+func WithByteLimitRetry(byteLimitErr error) PusherConsumerOption {
+	return func(c *PusherConsumer) { c.byteLimitErr = byteLimitErr }
+}
+
 // consumeDirectIngest sends each tenant's records to one worker to preserve Kafka order.
 // The workers must finish before the caller can release their records.
 func (c PusherConsumer) consumeDirectIngest(ctx context.Context, records iter.Seq[*kgo.Record]) error {
@@ -76,6 +81,10 @@ dispatch:
 		close(queue)
 	}
 	if err := group.Wait(); err != nil {
+		// Retrying with the same concurrent workers can exhaust the shared byte budget every time.
+		if errors.Is(err, c.byteLimitErr) {
+			return c.ingestRecords(ctx, records)
+		}
 		return err
 	}
 	return context.Cause(ctx)
