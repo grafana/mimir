@@ -2835,19 +2835,6 @@ that specifies negative buckets.
 Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
 {{< /admonition >}}
 
-### err-mimir-native-histogram-ooo-disabled
-
-This non-critical error occurs when Mimir receives a write request that contains a sample that is a native histogram
-where another sample with a more recent timestamp has already been ingested and `-ingester.ooo-native-histograms-ingestion-enabled` is set to `false`.
-
-{{< admonition type="note" >}}
-Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
-{{< /admonition >}}
-
-{{< admonition type="note" >}}
-When you configure `-ingester.error-sample-rate` to a value of `N` that is greater than `0`, only every `Nth` invalid native histogram error is logged.
-{{< /admonition >}}
-
 ### err-mimir-label-invalid
 
 This non-critical error occurs when Mimir receives a write request that contains a series with an invalid label name.
