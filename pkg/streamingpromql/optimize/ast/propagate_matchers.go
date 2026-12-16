@@ -76,7 +76,7 @@ func (mapper *propagateMatchers) MapExpr(ctx context.Context, expr parser.Expr) 
 
 // labelSet is a set of label names. If include is true, it holds only the labels in names.
 // If include is false, it holds all labels except the labels in names.
-// Use allLabels, onlyLabels, allLabelsExcept or onlyOrAllExcept to create one.
+// Use allLabels, noLabels, onlyLabels, allLabelsExcept or onlyOrAllExcept to create one.
 type labelSet struct {
 	names   stringSet
 	include bool
@@ -84,6 +84,10 @@ type labelSet struct {
 
 func allLabels() labelSet {
 	return labelSet{}
+}
+
+func noLabels() labelSet {
+	return onlyLabels(nil)
 }
 
 func onlyLabels(names stringSet) labelSet {
@@ -288,7 +292,9 @@ func (mapper *propagateMatchers) propagateMatchersAndExtractVectorSelectors(expr
 			// count_values sets its label to the sample value, so the input series don't have the value of this label in the result.
 			lbl, ok := stringLiteralValue(e.Param)
 			if !ok {
-				return inner.through(onlyLabels(nil), true)
+				// The parser requires a string parameter, and only string literals have the string type, so this
+				// can't happen for a parsed query. Even if it did, not propagating any matchers is safe.
+				return inner.through(noLabels(), true)
 			}
 			kept = kept.intersect(allLabelsExcept(newStringSet([]string{lbl})))
 		}
@@ -316,12 +322,14 @@ func labelsKeptByFunction(e *parser.Call) labelSet {
 		return allLabelsExcept(newStringSet([]string{labels.BucketLabel}))
 	case "histogram_quantiles":
 		// histogram_quantiles also sets its destination label, the second argument, to the quantile.
+		// The parser requires at least 3 arguments and a string destination label, and only string literals have the
+		// string type, so these checks can't fail for a parsed query. Even if they did, not propagating any matchers is safe.
 		if len(e.Args) < 2 {
-			return onlyLabels(nil)
+			return noLabels()
 		}
 		dst, ok := stringLiteralValue(e.Args[1])
 		if !ok {
-			return onlyLabels(nil)
+			return noLabels()
 		}
 		return allLabelsExcept(newStringSet([]string{labels.BucketLabel, dst}))
 	default:

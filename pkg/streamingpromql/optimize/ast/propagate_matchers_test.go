@@ -208,6 +208,33 @@ var testCasesPropagateMatchersWithData = map[string]string{
 	`(up{foo="bar"} unless on(baz) down) + left`:            `(up{foo="bar"} unless on(baz) down) + left{foo="bar"}`,
 	`(up unless on(baz) down{foo="bar"}) + left`:            `(up unless on(baz) down{foo="bar"}) + left`,
 	`(up{foo="bar"} * on(baz) down) + left`:                 `(up{foo="bar"} * on(baz) down) + left`,
+	// Functions and aggregations that remove or set a label. A matcher on such a label must not propagate into the input of
+	// the function or aggregation, as the input series don't have the value of the label in the result, and the matchers
+	// of the input on this label must not propagate outwards, as they don't hold for the result. Matchers on other labels
+	// still propagate in both directions.
+	// histogram_quantile, histogram_fraction and histogram_quantiles remove the le label.
+	`histogram_quantile(0.1, req_bucket) * cap{job="a", le!="0.5"}`:                   `histogram_quantile(0.1, req_bucket{job="a"}) * cap{job="a", le!="0.5"}`,
+	`cap{job="a", le!="0.5"} * on(job, le) histogram_quantile(0.1, req_bucket)`:       `cap{job="a", le!="0.5"} * on(job, le) histogram_quantile(0.1, req_bucket{job="a"})`,
+	`histogram_quantile(0.1, req_bucket{job="a", le=~".+"}) * cap`:                    `histogram_quantile(0.1, req_bucket{job="a", le=~".+"}) * cap{job="a"}`,
+	`histogram_fraction(0, 0.5, req_bucket) * cap{job="a", le!="0.5"}`:                `histogram_fraction(0, 0.5, req_bucket{job="a"}) * cap{job="a", le!="0.5"}`,
+	`histogram_quantiles(req_bucket, "q", 0.1) * on(job, le) cap{job="a", le!="0.5"}`: `histogram_quantiles(req_bucket{job="a"}, "q", 0.1) * on(job, le) cap{job="a", le!="0.5"}`,
+	// histogram_quantiles also sets its destination label.
+	`histogram_quantiles(req_bucket, "q", 0.5) * on(job, q) quantile{job="a", q="0.5"}`: `histogram_quantiles(req_bucket{job="a"}, "q", 0.5) * on(job, q) quantile{job="a", q="0.5"}`,
+	`quantile{job="a", q="0.5"} / on(job, q) histogram_quantiles(req_bucket, "q", 0.5)`: `quantile{job="a", q="0.5"} / on(job, q) histogram_quantiles(req_bucket{job="a"}, "q", 0.5)`,
+	`histogram_quantiles(req_bucket{job="a", q=""}, "q", 0.5) * on(job, q) quantile`:    `histogram_quantiles(req_bucket{job="a", q=""}, "q", 0.5) * on(job, q) quantile{job="a"}`,
+	// count_values sets its label to the sample value.
+	`count_values without (instance) ("value", pods) * on(job, value) val{job="a", value="1"}`: `count_values without (instance) ("value", pods{job="a"}) * on(job, value) val{job="a", value="1"}`,
+	`val{job="a", value="1"} * on(job, value) count_values without (instance) ("value", pods)`: `val{job="a", value="1"} * on(job, value) count_values without (instance) ("value", pods{job="a"})`,
+	`count_values without (instance) ("value", pods{job="a", value=""}) * on(job, value) val`:  `count_values without (instance) ("value", pods{job="a", value=""}) * on(job, value) val{job="a"}`,
+	// Matchers on labels that the functions and aggregations keep propagate in both directions.
+	`histogram_quantile(0.1, req_bucket) * cap{job="a"}`:                            `histogram_quantile(0.1, req_bucket{job="a"}) * cap{job="a"}`,
+	`histogram_quantile(0.1, req_bucket{job="a"}) * cap`:                            `histogram_quantile(0.1, req_bucket{job="a"}) * cap{job="a"}`,
+	`histogram_fraction(0, 0.5, req_bucket) * cap{job="a"}`:                         `histogram_fraction(0, 0.5, req_bucket{job="a"}) * cap{job="a"}`,
+	`histogram_fraction(0, 0.5, req_bucket{job="a"}) * cap`:                         `histogram_fraction(0, 0.5, req_bucket{job="a"}) * cap{job="a"}`,
+	`histogram_quantiles(req_bucket, "q", 0.5) * on(job, q) quantile{job="a"}`:      `histogram_quantiles(req_bucket{job="a"}, "q", 0.5) * on(job, q) quantile{job="a"}`,
+	`histogram_quantiles(req_bucket{job="a"}, "q", 0.5) * on(job, q) quantile`:      `histogram_quantiles(req_bucket{job="a"}, "q", 0.5) * on(job, q) quantile{job="a"}`,
+	`count_values without (instance) ("value", pods) * on(job, value) val{job="a"}`: `count_values without (instance) ("value", pods{job="a"}) * on(job, value) val{job="a"}`,
+	`count_values without (instance) ("value", pods{job="a"}) * on(job, value) val`: `count_values without (instance) ("value", pods{job="a"}) * on(job, value) val{job="a"}`,
 }
 
 // These test cases are only used in TestPropagateMatchers, so the metrics and labels can be freely chosen independently of the data loaded in TestPropagateMatchersWithData. Running them in TestPropagateMatchersWithData would be pointless as the results would be empty anyway.
@@ -254,27 +281,6 @@ var testCasesPropagateMatchersWithFillData = map[string]string{
 	`(up + fill_left(0) down) and left{foo!="bar2"}`:                 `(up{foo!="bar2"} + fill_left(0) down{foo!="bar2"}) and left{foo!="bar2"}`,
 }
 
-// These test cases use functions and aggregations that remove or set a label. They run in TestPropagateMatchers, and the
-// PromQL test files in testdata/ours check the query results for the same queries. A matcher on such a label must not
-// propagate into the input of the function or aggregation, as the input series don't have the value of the label in the
-// result, and the matchers of the input on this label must not propagate outwards, as they don't hold for the result.
-var testCasesPropagateMatchersWithSetLabels = map[string]string{
-	// histogram_quantile, histogram_fraction and histogram_quantiles remove the le label.
-	`histogram_quantile(0.1, req_bucket) * cap{job="a", le!="0.5"}`:                   `histogram_quantile(0.1, req_bucket{job="a"}) * cap{job="a", le!="0.5"}`,
-	`cap{job="a", le!="0.5"} * on(job, le) histogram_quantile(0.1, req_bucket)`:       `cap{job="a", le!="0.5"} * on(job, le) histogram_quantile(0.1, req_bucket{job="a"})`,
-	`histogram_quantile(0.1, req_bucket{job="a", le=~".+"}) * cap`:                    `histogram_quantile(0.1, req_bucket{job="a", le=~".+"}) * cap{job="a"}`,
-	`histogram_fraction(0, 0.5, req_bucket) * cap{job="a", le!="0.5"}`:                `histogram_fraction(0, 0.5, req_bucket{job="a"}) * cap{job="a", le!="0.5"}`,
-	`histogram_quantiles(req_bucket, "q", 0.1) * on(job, le) cap{job="a", le!="0.5"}`: `histogram_quantiles(req_bucket{job="a"}, "q", 0.1) * on(job, le) cap{job="a", le!="0.5"}`,
-	// histogram_quantiles also sets its destination label.
-	`histogram_quantiles(req_bucket, "q", 0.5) * on(job, q) quantile{job="a", q="0.5"}`: `histogram_quantiles(req_bucket{job="a"}, "q", 0.5) * on(job, q) quantile{job="a", q="0.5"}`,
-	`quantile{job="a", q="0.5"} / on(job, q) histogram_quantiles(req_bucket, "q", 0.5)`: `quantile{job="a", q="0.5"} / on(job, q) histogram_quantiles(req_bucket{job="a"}, "q", 0.5)`,
-	`histogram_quantiles(req_bucket{job="a", q=""}, "q", 0.5) * on(job, q) quantile`:    `histogram_quantiles(req_bucket{job="a", q=""}, "q", 0.5) * on(job, q) quantile{job="a"}`,
-	// count_values sets its label to the sample value.
-	`count_values without (instance) ("value", pods) * on(job, value) val{job="a", value="1"}`: `count_values without (instance) ("value", pods{job="a"}) * on(job, value) val{job="a", value="1"}`,
-	`val{job="a", value="1"} * on(job, value) count_values without (instance) ("value", pods)`: `val{job="a", value="1"} * on(job, value) count_values without (instance) ("value", pods{job="a"})`,
-	`count_values without (instance) ("value", pods{job="a", value=""}) * on(job, value) val`:  `count_values without (instance) ("value", pods{job="a", value=""}) * on(job, value) val{job="a"}`,
-}
-
 // TestPropagateMatchers tests that queries are rewritten as expected, without running it on sample data.
 func TestPropagateMatchers(t *testing.T) {
 	ctx := context.Background()
@@ -287,9 +293,6 @@ func TestPropagateMatchers(t *testing.T) {
 		testCasesPropagateMatchers[k] = v
 	}
 	for k, v := range testCasesPropagateMatchersWithFillData {
-		testCasesPropagateMatchers[k] = v
-	}
-	for k, v := range testCasesPropagateMatchersWithSetLabels {
 		testCasesPropagateMatchers[k] = v
 	}
 
@@ -339,6 +342,21 @@ func TestPropagateMatchersWithData(t *testing.T) {
 			left{foo="bar2",baz="fob2",boo="far2",faf="bob2"} 0+7x<num samples>
 			right{foo="bar2",baz="fob2",boo="far2",faf="bob2"} 0+8x<num samples>
 			threshold 0+9x<num samples>
+			req_bucket{job="a", le="0.5"} 1+0x<num samples>
+			req_bucket{job="a", le="1"} 4+0x<num samples>
+			req_bucket{job="a", le="+Inf"} 5+0x<num samples>
+			req_bucket{job="b", le="0.5"} 2+0x<num samples>
+			req_bucket{job="b", le="1"} 3+0x<num samples>
+			req_bucket{job="b", le="+Inf"} 4+0x<num samples>
+			cap{job="a"} 1+0x<num samples>
+			cap{job="b"} 2+0x<num samples>
+			quantile{job="a", q="0.5"} 1+0x<num samples>
+			quantile{job="b", q="0.5"} 2+0x<num samples>
+			pods{job="a", instance="i1"} 1+0x<num samples>
+			pods{job="a", instance="i2"} 2+0x<num samples>
+			pods{job="b", instance="i1"} 1+0x<num samples>
+			val{job="a", value="1"} 1+0x<num samples>
+			val{job="b", value="1"} 2+0x<num samples>
 	`, testCasesPropagateMatchersWithData)
 }
 
