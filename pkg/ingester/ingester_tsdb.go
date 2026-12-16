@@ -204,14 +204,15 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 		},
 	}
 	engine, err := i.engineFactory.open(tenantEngineOpenOptions{
-		costTracker: i.costAttributionMgr.ActiveSeriesTracker(userID),
-		userDB:      userDB,
-		dir:         udir,
-		logger:      userLogger,
-		registry:    tsdbPromReg,
-		tsdb:        tsdbOpts,
-		bucket:      i.bucket,
-		limits:      i.limits,
+		computeWorkerPool: i.computeWorkerPool,
+		costTracker:       i.costAttributionMgr.ActiveSeriesTracker(userID),
+		userDB:            userDB,
+		dir:               udir,
+		logger:            userLogger,
+		registry:          tsdbPromReg,
+		tsdb:              tsdbOpts,
+		bucket:            i.bucket,
+		limits:            i.limits,
 	})
 	if err != nil {
 		return nil, err

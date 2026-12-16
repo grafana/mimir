@@ -55,13 +55,17 @@ func (i *Ingester) ActiveSeries(request *client.ActiveSeriesRequest, stream clie
 		return nil
 	}
 
-	idx, err := db.Head().Index()
+	return db.engine().queryActiveSeries(ctx, matchers, request.GetType() == client.NATIVE_HISTOGRAM_SERIES, stream)
+}
+
+func (e *prometheusEngine) queryActiveSeries(ctx context.Context, matchers []*labels.Matcher, isNativeHistogram bool, stream client.Ingester_ActiveSeriesServer) error {
+	idx, err := e.Head().Index()
 	if err != nil {
 		return fmt.Errorf("error getting index: %w", err)
 	}
 
-	isNativeHistogram := request.GetType() == client.NATIVE_HISTOGRAM_SERIES
-	postings, err := getPostings(ctx, db, idx, matchers, isNativeHistogram)
+	defer idx.Close()
+	postings, err := getPostings(ctx, e, idx, matchers, isNativeHistogram)
 	if err != nil {
 		return fmt.Errorf("error listing active series: %w", err)
 	}
@@ -110,8 +114,8 @@ func (i *Ingester) ActiveSeries(request *client.ActiveSeriesRequest, stream clie
 	return nil
 }
 
-func getPostings(ctx context.Context, db *userTSDB, idx tsdb.IndexReader, matchers []*labels.Matcher, isNativeHistogram bool) (activeseries.BucketCountPostings, error) {
-	if db.db == nil {
+func getPostings(ctx context.Context, db tenantEngine, idx tsdb.IndexReader, matchers []*labels.Matcher, isNativeHistogram bool) (activeseries.BucketCountPostings, error) {
+	if db == nil {
 		return nil, fmt.Errorf("tenant engine is not initialized")
 	}
 
@@ -134,10 +138,10 @@ func getPostings(ctx context.Context, db *userTSDB, idx tsdb.IndexReader, matche
 	}
 
 	if isNativeHistogram {
-		return activeseries.NewNativeHistogramPostings(db.db.activeRefs(time.Now()), postings), nil
+		return activeseries.NewNativeHistogramPostings(db.activeRefs(time.Now()), postings), nil
 	}
 
-	return &ZeroBucketCountPostings{*activeseries.NewPostings(db.db.activeRefs(time.Now()), postings)}, nil
+	return &ZeroBucketCountPostings{*activeseries.NewPostings(db.activeRefs(time.Now()), postings)}, nil
 }
 
 // Check if matchers will match every series. Not an exhaustive check; just some common examples seen in the wild.

@@ -31,6 +31,7 @@ import (
 	"github.com/grafana/mimir/pkg/util"
 	util_log "github.com/grafana/mimir/pkg/util/log"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
+	"github.com/grafana/mimir/pkg/util/workerpool"
 )
 
 type prometheusEngineFactory struct {
@@ -44,9 +45,12 @@ func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngin
 	userDB := opts.userDB
 	cfg := &userDB.cfg.BlocksStorageConfig.TSDB
 	engine := &prometheusEngine{
-		blockDuration:     opts.tsdb.MinBlockDuration,
-		logger:            opts.logger,
-		blockMinRetention: cfg.Retention,
+		userID:               userDB.userID,
+		computeWorkerPool:    opts.computeWorkerPool,
+		labelValuesChunkSize: userDB.cfg.LabelValuesCount.ChunkSize,
+		blockDuration:        opts.tsdb.MinBlockDuration,
+		logger:               opts.logger,
+		blockMinRetention:    cfg.Retention,
 	}
 	matchers := asmodel.NewMatchers(opts.limits.ActiveSeriesCustomTrackersConfig(userDB.userID))
 	engine.activeSeries = activeseries.NewActiveSeries(matchers, userDB.cfg.ActiveSeriesMetrics.IdleTimeout, opts.costTracker)
@@ -88,6 +92,10 @@ func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngin
 }
 
 type prometheusEngine struct {
+	userID               string
+	computeWorkerPool    *workerpool.Pool
+	labelValuesChunkSize int
+
 	activeSeries  *activeseries.ActiveSeries
 	ingestTracker *activeseries.ActiveSeries // Nil when tracking is disabled so reads stay empty.
 	db            *tsdb.DB

@@ -5764,6 +5764,18 @@ func TestIngester_ActiveSeriesQueriesAfterPurge(t *testing.T) {
 	}, counts.SentResponses[0].Items)
 }
 
+func TestIngester_LabelQueriesRejectUnknownCountMethod(t *testing.T) {
+	i := requireActiveIngesterWithBlocksStorage(t, defaultIngesterTestConfig(t), prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), userID)
+	_, err := i.Push(ctx, mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "requests"), 1, 100000))
+	require.NoError(t, err)
+	const unknown client.CountMethod = 99
+	err = i.LabelNamesAndValues(&client.LabelNamesAndValuesRequest{CountMethod: unknown}, &mockLabelNamesAndValuesServer{context: ctx})
+	require.ErrorContains(t, err, "unknown count method")
+	err = i.LabelValuesCardinality(&client.LabelValuesCardinalityRequest{CountMethod: unknown}, &mockLabelValuesCardinalityServer{context: ctx})
+	require.ErrorContains(t, err, "unknown count method")
+}
+
 func TestIngester_LabelNamesAndValues(t *testing.T) {
 	series := []util_test.Series{
 		{
