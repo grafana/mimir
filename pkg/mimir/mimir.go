@@ -517,19 +517,38 @@ func (c *Config) isUsageTrackerEnabled() bool {
 func (c *Config) validateBucketConfigs() error {
 	errs := multierror.New()
 
+	// With compartments, the blocks bucket name is a template: each read compartment uses its own bucket, after
+	// the placeholder is replaced and the bucket name mappings are applied. Validate against each of them.
+	blocksBucketCfgs := []bucket.Config{c.BlocksStorage.Bucket}
+	if c.Compartments.Enabled && c.Compartments.Validate() == nil && strings.Contains(c.BlocksStorage.Bucket.BucketName(), compartments.ReadCompartmentIDPlaceholder) {
+		blocksBucketCfgs = blocksBucketCfgs[:0]
+		for readCompartmentID := range c.Compartments.Read.NumCompartments {
+			blocksBucketCfgs = append(blocksBucketCfgs, c.BlocksStorage.ReadCompartmentBucketConfig(readCompartmentID))
+		}
+	}
+
+	validateAgainstBlocksBuckets := func(cfg bucket.Config) error {
+		for _, blocksBucketCfg := range blocksBucketCfgs {
+			if err := validateBucketConfig(cfg, blocksBucketCfg); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	// Validate alertmanager bucket config.
 	if c.isAlertManagerEnabled() && c.AlertmanagerStorage.Backend != alertstorelocal.Name {
-		errs.Add(errors.Wrap(validateBucketConfig(c.AlertmanagerStorage.Config, c.BlocksStorage.Bucket), "alertmanager storage"))
+		errs.Add(errors.Wrap(validateAgainstBlocksBuckets(c.AlertmanagerStorage.Config), "alertmanager storage"))
 	}
 
 	// Validate ruler bucket config.
 	if c.isRulerEnabled() && c.RulerStorage.Backend != rulestore.BackendLocal {
-		errs.Add(errors.Wrap(validateBucketConfig(c.RulerStorage.Config, c.BlocksStorage.Bucket), "ruler storage"))
+		errs.Add(errors.Wrap(validateAgainstBlocksBuckets(c.RulerStorage.Config), "ruler storage"))
 	}
 
 	// Validate usage tracker snapshots bucket config.
 	if c.isUsageTrackerEnabled() && c.UsageTracker.SnapshotsStorage.Backend != bucket.Filesystem {
-		errs.Add(errors.Wrap(validateBucketConfig(c.UsageTracker.SnapshotsStorage, c.BlocksStorage.Bucket), "usage-tracker snapshots storage"))
+		errs.Add(errors.Wrap(validateAgainstBlocksBuckets(c.UsageTracker.SnapshotsStorage), "usage-tracker snapshots storage"))
 	}
 
 	return errs.Err()
