@@ -655,6 +655,27 @@ func TestConfigValidation(t *testing.T) {
 			expectedError: nil,
 		},
 		{
+			name: "compartments: should fail if the ruler bucket is the bucket of a read compartment",
+			getTestConfig: func() *Config {
+				return validCompartmentsRulerBucketConfig("blocks-rc-1", nil)
+			},
+			expectedError: errInvalidBucketConfig,
+		},
+		{
+			name: "compartments: should fail if the ruler bucket is the target of a blocks bucket name mapping",
+			getTestConfig: func() *Config {
+				return validCompartmentsRulerBucketConfig("ruler-bucket", flagext.StringSliceCSV{"blocks-rc-0:ruler-bucket"})
+			},
+			expectedError: errInvalidBucketConfig,
+		},
+		{
+			name: "compartments: should pass if the ruler bucket is different from the buckets of all read compartments",
+			getTestConfig: func() *Config {
+				return validCompartmentsRulerBucketConfig("ruler-bucket", flagext.StringSliceCSV{"blocks-rc-0:blocks-main"})
+			},
+			expectedError: nil,
+		},
+		{
 			name: "should fail if querier timeout is bigger than http server timeout",
 			getTestConfig: func() *Config {
 				cfg := newDefaultConfig()
@@ -976,6 +997,25 @@ func TestConfigValidation(t *testing.T) {
 
 // validCompartmentsConfig returns a config with a valid compartments setup (compartments and ingest
 // storage enabled, a read-compartment-templated topic, and two read and write compartments).
+// validCompartmentsRulerBucketConfig returns a valid compartments config with a ruler, where the blocks bucket
+// name is templated by read compartment and the ruler uses an S3 bucket with the given name.
+func validCompartmentsRulerBucketConfig(rulerBucketName string, bucketNameMappings flagext.StringSliceCSV) *Config {
+	cfg := validCompartmentsConfig()
+	cfg.Target = flagext.StringSliceCSV{Ruler}
+	cfg.Ruler.QueryFrontend.Address = "dns:///ruler-query-frontend:9095"
+	cfg.Ruler.Distributor.Address = "dns:///ruler-distributor:9095"
+	cfg.BlocksStorage.Bucket.Backend = bucket.S3
+	cfg.BlocksStorage.Bucket.S3.BucketName = "blocks-rc-<read-compartment-id>"
+	cfg.BlocksStorage.Bucket.S3.Region = "r1"
+	cfg.BlocksStorage.Bucket.StoragePrefix = ""
+	cfg.BlocksStorage.BucketNameMappings = bucketNameMappings
+	cfg.RulerStorage.Backend = bucket.S3
+	cfg.RulerStorage.S3.BucketName = rulerBucketName
+	cfg.RulerStorage.S3.Region = "r1"
+	cfg.RulerStorage.StoragePrefix = ""
+	return cfg
+}
+
 func validCompartmentsConfig() *Config {
 	cfg := newDefaultConfig()
 	cfg.IngestStorage.Enabled = true

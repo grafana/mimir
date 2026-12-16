@@ -43,9 +43,8 @@ the other files is implemented today; this page tracks the gap.
 
 - The distributor doesn't route writes by the compartment epochs yet. It uses one fixed number of read
   compartments, so the number of read compartments can't change yet.
-- Even on the write path, some things are not done yet — for example shuffle sharding and integration
-  tests. There is no changelog or experimental-feature documentation entry until compartments work
-  end-to-end.
+- Even on the write path, some things are not done yet — for example integration tests. There is no
+  changelog or experimental-feature documentation entry until compartments work end-to-end.
 
 ## Local development environment
 

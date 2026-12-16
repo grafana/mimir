@@ -33,6 +33,7 @@ Entries should include a reference to the Pull Request that introduced the chang
 
 ## 6.3.0
 
+* [CHANGE] Upgrade Mimir to [3.3.0](https://github.com/grafana/mimir/blob/release-3.3/CHANGELOG.md). #17731
 * [CHANGE] Emit `grafana.com/min-time-between-zones-downscale` as a StatefulSet annotation instead of a label for ingesters and store-gateways. #17308
 * [CHANGE] Deprecate and move the chart to the community-maintained [grafana-community/helm-charts](https://github.com/grafana-community/helm-charts) repository. #17114
   * Refer to [#17112](https://github.com/grafana/mimir/issues/17112) for details.

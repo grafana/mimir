@@ -262,6 +262,7 @@ func BenchmarkTrackerStoreCollect(b *testing.B) {
 					_, err := store.trackSeries(context.Background(), strconv.Itoa(tenant), nil, start)
 					require.NoError(b, err)
 				}
+				store.mtx.RLock()
 				for _, tenant := range store.tenants {
 					if timeline := tenant.receivedSeries.Load(); timeline != nil {
 						for m, sketch := range sketches {
@@ -270,6 +271,7 @@ func BenchmarkTrackerStoreCollect(b *testing.B) {
 						}
 					}
 				}
+				store.mtx.RUnlock()
 
 				// Two metrics per tenant: the active series and the estimate.
 				metrics := make(chan prometheus.Metric, 2*tenantsCount+10)
