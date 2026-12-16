@@ -4,12 +4,15 @@ package storegateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -32,22 +35,49 @@ import (
 
 	mimirfilesystem "github.com/grafana/mimir/pkg/storage/bucket/filesystem"
 	"github.com/grafana/mimir/pkg/storage/cost"
+	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 	"github.com/grafana/mimir/pkg/util"
 )
 
-// costRecordingBucket records chunk range reads and can corrupt them.
+// costRecordingBucket records chunk range reads, tracks reader close counts, and can corrupt reads.
 type costRecordingBucket struct {
 	objstore.Bucket
 
-	mtx     sync.Mutex
-	reads   []costRangeRead
-	corrupt bool
+	mtx           sync.Mutex
+	reads         []costRangeRead
+	openReaders   int
+	closedReaders int
+	corrupt       bool
 }
 
 type costRangeRead struct {
 	name           string
 	offset, length int64
+}
+
+type costCountingReadCloser struct {
+	io.ReadCloser
+	once    sync.Once
+	onClose func()
+}
+
+func (r *costCountingReadCloser) Close() error {
+	err := r.ReadCloser.Close()
+	r.once.Do(r.onClose)
+	return err
+}
+
+func (b *costRecordingBucket) wrapReader(r io.ReadCloser) io.ReadCloser {
+	b.openReaders++
+	return &costCountingReadCloser{
+		ReadCloser: r,
+		onClose: func() {
+			b.mtx.Lock()
+			b.closedReaders++
+			b.mtx.Unlock()
+		},
+	}
 }
 
 func (b *costRecordingBucket) GetRange(ctx context.Context, name string, offset, length int64) (io.ReadCloser, error) {
@@ -59,7 +89,7 @@ func (b *costRecordingBucket) GetRange(ctx context.Context, name string, offset,
 	defer b.mtx.Unlock()
 	b.reads = append(b.reads, costRangeRead{name: name, offset: offset, length: length})
 	if !b.corrupt {
-		return r, nil
+		return b.wrapReader(r), nil
 	}
 	data, err := io.ReadAll(r)
 	if closeErr := r.Close(); err == nil {
@@ -70,7 +100,14 @@ func (b *costRecordingBucket) GetRange(ctx context.Context, name string, offset,
 	}
 	// Corrupt the last byte of the range: the checksum of a full chunk payload read.
 	data[len(data)-1] ^= 0xff
-	return io.NopCloser(bytes.NewReader(data)), nil
+	return b.wrapReader(io.NopCloser(bytes.NewReader(data))), nil
+}
+
+func (b *costRecordingBucket) requireAllReadersClosed(t *testing.T) {
+	t.Helper()
+	b.mtx.Lock()
+	defer b.mtx.Unlock()
+	require.Equal(t, b.openReaders, b.closedReaders, "all opened chunk range readers must be closed")
 }
 
 func (b *costRecordingBucket) chunkReads() []costRangeRead {
@@ -141,8 +178,9 @@ func TestBucketStoreSampleQueryCost(t *testing.T) {
 		require.Equal(t, float64((2*time.Hour).Milliseconds()/11), res.IntervalMilliseconds/float64(res.Intervals))
 		require.Positive(t, res.ChunkBytes)
 		require.False(t, res.Unsupported)
-		// One length prefix read and one payload read per chunk.
-		require.Len(t, bkt.chunkReads(), 48)
+		// One bounded range read per chunk.
+		require.Len(t, bkt.chunkReads(), 24)
+		bkt.requireAllReadersClosed(t)
 	})
 
 	t.Run("only samples assigned blocks", func(t *testing.T) {
@@ -206,13 +244,21 @@ func TestBucketStoreSampleQueryCostSamplesMostRecentBlocks(t *testing.T) {
 	store, bkt := prepareCostSamplingStore(t, func(cfg *prepareStoreConfig) { cfg.numBlocks = 20 })
 	blocks := storeBlocks(store)
 	require.Len(t, blocks, 20)
+	// Compute expected order independently of compareCostSampledBlocks.
 	slices.SortFunc(blocks, func(a, b *bucketBlock) int {
-		return compareCostSampledBlocks(costSampledBlock{block: a}, costSampledBlock{block: b})
+		return cmp.Or(cmp.Compare(b.meta.MaxTime, a.meta.MaxTime), b.meta.ULID.Compare(a.meta.ULID))
 	})
 	var want []string
+	minSampledMaxTime := int64(math.MaxInt64)
 	for _, b := range blocks[:cost.MaxBlocks] {
 		want = append(want, b.meta.ULID.String())
+		minSampledMaxTime = min(minSampledMaxTime, b.meta.MaxTime)
 	}
+	maxUnsampledMaxTime := int64(math.MinInt64)
+	for _, b := range blocks[cost.MaxBlocks:] {
+		maxUnsampledMaxTime = max(maxUnsampledMaxTime, b.meta.MaxTime)
+	}
+	require.GreaterOrEqual(t, minSampledMaxTime, maxUnsampledMaxTime)
 	slices.Sort(want)
 
 	res, err := store.SampleQueryCost(t.Context(), mustCostRequest(t, 0, math.MaxInt64, labels.MustNewMatcher(labels.MatchRegexp, "a", ".+")))
@@ -220,6 +266,7 @@ func TestBucketStoreSampleQueryCostSamplesMostRecentBlocks(t *testing.T) {
 	require.Len(t, res.AvailableBlocks, 20, "all assigned blocks are available, even when not sampled")
 	require.Equal(t, want, bkt.readBlocks())
 	require.Equal(t, uint64(4*cost.MaxBlocks), res.ChunksExamined)
+	bkt.requireAllReadersClosed(t)
 }
 
 func TestBucketStoreSampleQueryCostSeriesBudget(t *testing.T) {
@@ -235,7 +282,98 @@ func TestBucketStoreSampleQueryCostSeriesBudget(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(cost.MaxSeries), res.SeriesExamined)
 	require.Equal(t, uint64(cost.MaxChunks), res.ChunksExamined)
-	require.Len(t, bkt.chunkReads(), 2*cost.MaxChunks)
+	require.Len(t, bkt.chunkReads(), cost.MaxChunks)
+	bkt.requireAllReadersClosed(t)
+}
+
+func TestBucketStoreSampleQueryCostSamplesChunksBreadthFirst(t *testing.T) {
+	storageDir := t.TempDir()
+	userDir := filepath.Join(storageDir, "user-1")
+	require.NoError(t, os.MkdirAll(userDir, 0750))
+
+	series := []labels.Labels{
+		labels.FromStrings(model.MetricNameLabel, "multi_chunk", "i", "0"),
+		labels.FromStrings(model.MetricNameLabel, "multi_chunk", "i", "1"),
+		labels.FromStrings(model.MetricNameLabel, "multi_chunk", "i", "2"),
+		labels.FromStrings(model.MetricNameLabel, "multi_chunk", "i", "3"),
+	}
+	// 6000 samples per series produces 50 chunks per series (120 samples/chunk), so a
+	// depth-first loop would spend the entire MaxChunks budget on the first series alone.
+	_, err := block.CreateBlock(t.Context(), userDir, series, 6000, 0, (24 * time.Hour).Milliseconds(), labels.EmptyLabels())
+	require.NoError(t, err)
+
+	bucket, err := mimirfilesystem.NewBucketClient(mimirfilesystem.Config{Directory: storageDir})
+	require.NoError(t, err)
+	cfg := prepareStorageConfig(t)
+	var allowedTenants *util.AllowList
+	stores, err := NewBucketStores(cfg, "", newNoShardingStrategy(), bucket, allowedTenants, defaultLimitsOverrides(t), log.NewNopLogger(), prometheus.NewPedanticRegistry())
+	require.NoError(t, err)
+	createBucketIndex(t, bucket, "user-1")
+	require.NoError(t, services.StartAndAwaitRunning(t.Context(), stores))
+	t.Cleanup(func() {
+		require.NoError(t, services.StopAndAwaitTerminated(context.Background(), stores))
+	})
+
+	ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(GrpcContextMetadataTenantID, "user-1"))
+	res, err := stores.SampleQueryCost(ctx, mustCostRequest(t, 0, math.MaxInt64, labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, "multi_chunk")))
+	require.NoError(t, err)
+	require.Equal(t, uint64(len(series)), res.SeriesExamined, "breadth-first sampling must measure all 4 multi-chunk series")
+	require.Equal(t, uint64(cost.MaxChunks), res.ChunksExamined)
+	require.Equal(t, uint64(cost.MaxChunks), res.Points)
+}
+
+func TestBucketStoreSampleQueryCostDeferredMatchers(t *testing.T) {
+	t.Run("finds matches past first MaxSeries candidates", func(t *testing.T) {
+		series := make([]labels.Labels, 0, 2*cost.MaxSeries)
+		for i := range 2 * cost.MaxSeries {
+			series = append(series, labels.FromStrings("a", "1", "i", fmt.Sprintf("%03d", i)))
+		}
+		deferred := labels.MustNewMatcher(labels.MatchRegexp, "i", "09.")
+		store, bkt := prepareCostSamplingStore(t, func(cfg *prepareStoreConfig) {
+			cfg.series = series
+			cfg.numBlocks = 2
+			cfg.postingsStrategy = omitMatchersStrategy{m: []*labels.Matcher{deferred}}
+		})
+
+		res, err := store.SampleQueryCost(t.Context(), mustCostRequest(t, 0, math.MaxInt64, labels.MustNewMatcher(labels.MatchEqual, "a", "1"), deferred))
+		require.NoError(t, err)
+		require.Len(t, res.AvailableBlocks, 2)
+		require.Equal(t, uint64(10), res.SeriesExamined)
+		require.Equal(t, uint64(10), res.ChunksExamined)
+		require.Equal(t, uint64(10), res.Points)
+		bkt.requireAllReadersClosed(t)
+	})
+
+	t.Run("caps candidate series loaded when deferred matcher rejects prefix", func(t *testing.T) {
+		total := maxCostCandidateSeries + 20
+		series := make([]labels.Labels, 0, total)
+		for i := range total {
+			series = append(series, labels.FromStrings("a", "1", "i", fmt.Sprintf("%04d", i)))
+		}
+		deferred := labels.MustNewMatcher(labels.MatchRegexp, "i", fmt.Sprintf("%04d", total-1))
+		store, bkt := prepareCostSamplingStore(t, func(cfg *prepareStoreConfig) {
+			cfg.series = series
+			cfg.numBlocks = 2
+			cfg.postingsStrategy = omitMatchersStrategy{m: []*labels.Matcher{deferred}}
+		})
+
+		res, err := store.SampleQueryCost(t.Context(), mustCostRequest(t, 0, math.MaxInt64, labels.MustNewMatcher(labels.MatchEqual, "a", "1"), deferred))
+		require.NoError(t, err)
+		require.Len(t, res.AvailableBlocks, 2)
+		require.Zero(t, res.SeriesExamined)
+		require.Zero(t, res.ChunksExamined)
+		require.Zero(t, res.Points)
+		bkt.requireAllReadersClosed(t)
+
+		// Without deferring the matcher, the same selector finds the trailing series.
+		store.postingsStrategy = selectAllStrategy{}
+		res, err = store.SampleQueryCost(t.Context(), mustCostRequest(t, 0, math.MaxInt64, labels.MustNewMatcher(labels.MatchEqual, "a", "1"), deferred))
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), res.SeriesExamined)
+		require.Equal(t, uint64(1), res.ChunksExamined)
+		require.Equal(t, uint64(1), res.Points)
+		bkt.requireAllReadersClosed(t)
+	})
 }
 
 func TestBucketStoreSampleQueryCostChecksumFailureReleasesBlocks(t *testing.T) {
@@ -244,6 +382,7 @@ func TestBucketStoreSampleQueryCostChecksumFailureReleasesBlocks(t *testing.T) {
 	_, err := store.SampleQueryCost(t.Context(), mustCostRequest(t, 0, math.MaxInt64, labels.MustNewMatcher(labels.MatchRegexp, "a", ".+")))
 	require.Equal(t, codes.Internal, status.Code(err))
 	require.ErrorContains(t, err, "crc32 mismatch")
+	bkt.requireAllReadersClosed(t)
 
 	// Closing a block waits for its pending readers, so a leaked reader blocks it forever.
 	released := make(chan struct{})
@@ -270,42 +409,61 @@ func TestReadCostSampleChunkBoundsIO(t *testing.T) {
 	data := binary.AppendUvarint(nil, uint64(len(chunk.Bytes())))
 	data = append(data, payload...)
 	data = binary.BigEndian.AppendUint32(data, crc32.Checksum(payload, crc32.MakeTable(crc32.Castagnoli)))
+	blockID := ulid.MustNew(42, nil)
+
 	for _, tc := range []struct {
-		name    string
-		budget  uint64
-		corrupt bool
-		reads   int
+		name         string
+		refLen       uint32
+		budget       uint64
+		trailing     []byte
+		truncateTo   int
+		corrupt      bool
+		reads        int
+		wantNil      bool
+		wantErrParts []string
 	}{
-		{name: "too large", budget: uint64(len(chunk.Bytes()) - 1), reads: 1},
-		{name: "exact budget", budget: uint64(len(chunk.Bytes())), reads: 2},
-		{name: "corrupt", budget: uint64(len(chunk.Bytes())), corrupt: true, reads: 2},
+		{name: "exact ref length", refLen: uint32(len(data)), budget: uint64(len(chunk.Bytes())), reads: 1},
+		{name: "estimated max length past EOF", refLen: mimir_tsdb.EstimatedMaxChunkSize, budget: uint64(len(chunk.Bytes())), reads: 1},
+		{name: "trailing unselected bytes sliced by uvarint", refLen: uint32(len(data) + 64), budget: uint64(len(chunk.Bytes())), trailing: bytes.Repeat([]byte{0xaa}, 64), reads: 1},
+		{name: "chunk larger than initial hint fetches remainder", refLen: binary.MaxVarintLen32, budget: uint64(len(chunk.Bytes())), reads: 2},
+		{name: "zero ref length falls back to prefix read", refLen: 0, budget: uint64(len(chunk.Bytes())), reads: 2},
+		{name: "too large rejects without reading oversized payload", refLen: mimir_tsdb.EstimatedMaxChunkSize, budget: uint64(len(chunk.Bytes()) - 1), reads: 1, wantNil: true},
+		{name: "corrupt checksum", refLen: uint32(len(data)), budget: uint64(len(chunk.Bytes())), corrupt: true, reads: 1, wantErrParts: []string{"crc32 mismatch", blockID.String()}},
+		{name: "truncated segment includes block segment and offset", refLen: mimir_tsdb.EstimatedMaxChunkSize, budget: uint64(len(chunk.Bytes())), truncateTo: len(data) - 2, reads: 2, wantErrParts: []string{blockID.String(), "segment 0", fmt.Sprintf("offset %d", len(data)-2)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			fs, err := filesystem.NewBucket(dir)
 			require.NoError(t, err)
-			obj := bytes.Clone(data)
+			obj := append(bytes.Clone(data), tc.trailing...)
+			if tc.truncateTo > 0 {
+				obj = obj[:tc.truncateTo]
+			}
 			if tc.corrupt {
-				obj[len(obj)-1] ^= 1
+				obj[len(data)-1] ^= 1
 			}
 			require.NoError(t, fs.Upload(t.Context(), "block/chunks/000001", bytes.NewReader(obj)))
 			bkt := &costRecordingBucket{Bucket: fs}
 			b := &bucketBlock{bkt: objstore.WithNoopInstr(bkt), chunkObjs: []string{"block/chunks/000001"}, meta: &block.Meta{}}
+			b.meta.ULID = blockID
 
-			got, err := readCostSampleChunk(t.Context(), b, seriesChunkRef{}, tc.budget, newSafeQueryStats())
+			got, err := readCostSampleChunk(t.Context(), b, seriesChunkRef{length: tc.refLen}, tc.budget)
+			bkt.requireAllReadersClosed(t)
 			reads := bkt.chunkReads()
 			require.Len(t, reads, tc.reads)
-			require.Equal(t, costRangeRead{name: "block/chunks/000001", length: binary.MaxVarintLen32}, reads[0])
-			if tc.corrupt {
-				require.ErrorContains(t, err, "crc32 mismatch")
+			if len(tc.wantErrParts) > 0 {
+				require.Error(t, err)
+				for _, part := range tc.wantErrParts {
+					require.ErrorContains(t, err, part)
+				}
 				return
 			}
 			require.NoError(t, err)
-			if tc.reads == 1 {
+			if tc.wantNil {
 				require.Nil(t, got)
+				require.LessOrEqual(t, reads[0].length, int64(tc.budget)+maxChunkHeaderAndTrailer)
 				return
 			}
-			require.Equal(t, int64(len(payload)+crc32.Size), reads[1].length)
 			require.Equal(t, chunk.Bytes(), got.Bytes())
 		})
 	}

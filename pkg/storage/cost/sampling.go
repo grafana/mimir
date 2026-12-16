@@ -94,7 +94,7 @@ func (r *SamplingResponse) HasBudget() bool {
 	return r.ChunksExamined < MaxChunks && r.ChunkBytes < MaxChunkBytes
 }
 
-// Observe measures one chunk and decodes at most its first in-window point.
+// Observe measures one chunk and decodes its samples up to the first in-window point.
 // Callers reading remote chunks must check the byte budget before fetching the payload.
 // It returns false, without measuring, when the remaining budget cannot admit the chunk.
 func (r *SamplingResponse) Observe(ctx context.Context, meta chunks.Meta, req *SamplingRequest) (bool, error) {

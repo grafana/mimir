@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/grafana/dskit/grpcutil"
+	"github.com/grafana/dskit/runutil"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
@@ -49,6 +50,17 @@ func (u *BucketStores) SampleQueryCost(ctx context.Context, req *cost.SamplingRe
 	}
 	return store.SampleQueryCost(ctx, req)
 }
+
+const (
+	// maxCostCandidateSeries bounds how many candidate series records a single
+	// SampleQueryCost RPC loads from block indexes while searching for up to
+	// cost.MaxSeries matching series with in-window chunks.
+	maxCostCandidateSeries = 10 * cost.MaxSeries
+
+	// maxChunkHeaderAndTrailer is the maximum overhead around a chunk's encoded
+	// data in a TSDB segment file: length varint, encoding byte, and CRC32.
+	maxChunkHeaderAndTrailer = binary.MaxVarintLen32 + 1 + crc32.Size
+)
 
 // costSampledBlock is a block pinned for sampling by an open index reader.
 type costSampledBlock struct {
@@ -93,7 +105,6 @@ func (s *BucketStore) SampleQueryCost(ctx context.Context, req *cost.SamplingReq
 	// Pin blocks while the block set guarantees they are open. Keep at most
 	// MaxBlocks readers, preferring the most recent data in the selector window.
 	selected := make([]costSampledBlock, 0, cost.MaxBlocks+1)
-	var closeErr error
 	s.blockSet.filter(req.Start, req.End, nil, func(b *bucketBlock) {
 		id := b.meta.ULID.String()
 		if _, ok := assigned[id]; len(assigned) > 0 && !ok {
@@ -108,18 +119,15 @@ func (s *BucketStore) SampleQueryCost(ctx context.Context, req *cost.SamplingReq
 		candidate.index = b.indexReader(s.postingsStrategy)
 		selected = slices.Insert(selected, pos, candidate)
 		if len(selected) > cost.MaxBlocks {
-			closeErr = errors.Join(closeErr, selected[cost.MaxBlocks].index.Close())
+			runutil.CloseWithLogOnErr(s.logger, selected[cost.MaxBlocks].index, "close evicted cost sampling block index reader")
 			selected = selected[:cost.MaxBlocks]
 		}
 	})
 	defer func() {
 		for _, b := range selected {
-			err = errors.Join(err, b.index.Close())
+			runutil.CloseWithLogOnErr(s.logger, b.index, "close cost sampling block index reader")
 		}
 	}()
-	if closeErr != nil {
-		return nil, closeErr
-	}
 	spanLog.DebugLog("msg", "sampling query cost", "available_blocks", len(res.AvailableBlocks), "sampled_blocks", len(selected))
 	if len(selected) == 0 {
 		return res, ctx.Err()
@@ -140,14 +148,15 @@ func (s *BucketStore) SampleQueryCost(ctx context.Context, req *cost.SamplingReq
 	}
 	defer done()
 
+	remainingCandidates := maxCostCandidateSeries
 	for _, b := range selected {
-		if !res.HasBudget() || res.SeriesExamined >= cost.MaxSeries {
+		if !res.HasBudget() || res.SeriesExamined >= cost.MaxSeries || remainingCandidates <= 0 {
 			break
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		stop, err := s.sampleCostBlock(ctx, b, matchers, req, res, stats)
+		stop, err := s.sampleCostBlock(ctx, b, matchers, req, res, &remainingCandidates, stats)
 		if err != nil {
 			return nil, err
 		}
@@ -158,12 +167,11 @@ func (s *BucketStore) SampleQueryCost(ctx context.Context, req *cost.SamplingReq
 	return res, ctx.Err()
 }
 
-// sampleCostBlock samples one pinned block. It returns true when the chunk budget is exhausted.
-func (s *BucketStore) sampleCostBlock(ctx context.Context, b costSampledBlock, matchers []*labels.Matcher, req *cost.SamplingRequest, res *cost.SamplingResponse, stats *safeQueryStats) (bool, error) {
-	if res.SeriesExamined >= cost.MaxSeries {
+// sampleCostBlock samples one pinned block. It returns true when the sampling budget is exhausted.
+func (s *BucketStore) sampleCostBlock(ctx context.Context, b costSampledBlock, matchers []*labels.Matcher, req *cost.SamplingRequest, res *cost.SamplingResponse, remainingCandidates *int, stats *safeQueryStats) (bool, error) {
+	if res.SeriesExamined >= cost.MaxSeries || *remainingCandidates <= 0 {
 		return false, nil
 	}
-	remainingSeries := cost.MaxSeries - int(res.SeriesExamined)
 	ctx, span := tracer.Start(ctx, "BucketStore.sampleCostBlock")
 	defer span.End()
 	span.SetAttributes(attribute.Stringer("blockID", b.block.meta.ULID))
@@ -172,31 +180,59 @@ func (s *BucketStore) sampleCostBlock(ctx context.Context, b costSampledBlock, m
 	if err != nil {
 		return false, err
 	}
-	// Cap candidate series before loading series records or applying lazy matchers.
-	// When no candidate in this prefix matches, the caller falls back to configured estimates.
-	postings = postings[:min(len(postings), remainingSeries)]
-	res.SeriesExamined += uint64(len(postings))
+	// Cap candidate series loaded from the index while searching for up to cost.MaxSeries
+	// matching series with in-window chunks. Batches of cost.MaxSeries avoid loading extra
+	// candidates when the first batch already fills the budget.
+	postings = postings[:min(len(postings), *remainingCandidates)]
+	postingsIt := newPostingsSetsIterator(postings, cost.MaxSeries)
 
-	it := openBlockSeriesChunkRefsSetsIteratorFromPostings(ctx, s.userID, b.index, s.indexCache, b.block.meta, nil, cachedSeriesHasher{nil}, overlapMintMaxt, req.Start, req.End, stats, newPostingsSetsIterator(postings, cost.MaxSeries), pendingMatchers, s.logger)
-	for res.HasBudget() && it.Next() {
+	it := openBlockSeriesChunkRefsSetsIteratorFromPostings(ctx, s.userID, b.index, s.indexCache, b.block.meta, nil, cachedSeriesHasher{nil}, overlapMintMaxt, req.Start, req.End, stats, postingsIt, pendingMatchers, s.logger)
+	for res.HasBudget() && res.SeriesExamined < cost.MaxSeries && it.Next() {
 		set := it.At()
-		stop, err := sampleCostChunkRefs(ctx, b.block, set, req, res, stats)
+		stop, err := sampleCostChunkRefs(ctx, b.block, set, req, res)
 		set.release()
 		if err != nil || stop {
+			*remainingCandidates -= min(postingsIt.nextBatchPostingsOffset, len(postings))
 			return stop, err
 		}
 	}
-	return !res.HasBudget(), it.Err()
+	*remainingCandidates -= min(postingsIt.nextBatchPostingsOffset, len(postings))
+	return !res.HasBudget() || res.SeriesExamined >= cost.MaxSeries, it.Err()
 }
 
-// sampleCostChunkRefs measures chunks of a series set. It returns true when the budget is exhausted.
-func sampleCostChunkRefs(ctx context.Context, b *bucketBlock, set seriesChunkRefsSet, req *cost.SamplingRequest, res *cost.SamplingResponse, stats *safeQueryStats) (bool, error) {
+// sampleCostChunkRefs measures chunks of a series set breadth-first (one chunk per series
+// per pass) so multi-chunk series in compacted blocks do not consume the entire chunk budget.
+// It returns true when the sampling budget is exhausted.
+func sampleCostChunkRefs(ctx context.Context, b *bucketBlock, set seriesChunkRefsSet, req *cost.SamplingRequest, res *cost.SamplingResponse) (bool, error) {
+	remainingSeries := cost.MaxSeries - int(res.SeriesExamined)
+	if remainingSeries <= 0 {
+		return true, nil
+	}
+	eligible := make([]seriesChunkRefs, 0, min(len(set.series), remainingSeries))
+	maxRefs := 0
 	for _, series := range set.series {
-		for _, ref := range series.refs {
+		if len(series.refs) == 0 {
+			continue
+		}
+		eligible = append(eligible, series)
+		maxRefs = max(maxRefs, len(series.refs))
+		if len(eligible) == remainingSeries {
+			break
+		}
+	}
+	for pass := range maxRefs {
+		for _, series := range eligible {
+			if pass >= len(series.refs) {
+				continue
+			}
 			if !res.HasBudget() {
 				return true, nil
 			}
-			chk, err := readCostSampleChunk(ctx, b, ref, cost.MaxChunkBytes-res.ChunkBytes, stats)
+			if pass == 0 {
+				res.SeriesExamined++
+			}
+			ref := series.refs[pass]
+			chk, err := readCostSampleChunk(ctx, b, ref, cost.MaxChunkBytes-res.ChunkBytes)
 			if err != nil {
 				return false, err
 			}
@@ -209,50 +245,70 @@ func sampleCostChunkRefs(ctx context.Context, b *bucketBlock, set seriesChunkRef
 			}
 		}
 	}
-	return false, nil
+	return !res.HasBudget() || res.SeriesExamined >= cost.MaxSeries, nil
 }
 
-// readCostSampleChunk reads the chunk length prefix and fetches the payload only
-// when it fits in the remaining byte budget. It returns a nil chunk otherwise.
-// The checksum is verified before the chunk is decoded.
-func readCostSampleChunk(ctx context.Context, b *bucketBlock, ref seriesChunkRef, remaining uint64, stats *safeQueryStats) (chunkenc.Chunk, error) {
-	header, err := readCostSampleRange(ctx, b, int(ref.segmentFile), int64(ref.segFileOffset), binary.MaxVarintLen32)
+// readCostSampleChunk reads up to ref.length bytes bounded by the remaining byte budget
+// so most chunks complete in a single range read. If a chunk fits the budget but extends
+// beyond the initial read, only the remainder is fetched. Oversized chunks return a nil
+// chunk without reading the rest of the payload. The checksum is verified before decoding.
+func readCostSampleChunk(ctx context.Context, b *bucketBlock, ref seriesChunkRef, remaining uint64) (chunkenc.Chunk, error) {
+	initialLen := int64(ref.length)
+	if initialLen <= 0 {
+		initialLen = binary.MaxVarintLen32
+	}
+	if remaining < uint64(initialLen) {
+		initialLen = min(initialLen, int64(remaining)+maxChunkHeaderAndTrailer)
+	}
+	if initialLen < binary.MaxVarintLen32 {
+		initialLen = binary.MaxVarintLen32
+	}
+
+	buf, err := readCostSampleRange(ctx, b, int(ref.segmentFile), int64(ref.segFileOffset), initialLen, false)
 	if err != nil {
 		return nil, err
 	}
-	size, n := binary.Uvarint(header)
+	size, n := binary.Uvarint(buf)
 	if n <= 0 || size < 1 {
 		return nil, fmt.Errorf("invalid chunk length in block %s segment %d offset %d", b.meta.ULID, ref.segmentFile, ref.segFileOffset)
 	}
 	if size > remaining {
 		return nil, nil
 	}
-	// The payload is the encoding byte, the chunk data and its checksum.
-	data, err := readCostSampleRange(ctx, b, int(ref.segmentFile), int64(ref.segFileOffset)+int64(n), int64(size)+1+crc32.Size)
-	if err != nil {
-		return nil, err
+
+	// The payload is the encoding byte, the chunk data, and its checksum.
+	payloadLen := int(size) + 1 + crc32.Size
+	totalLen := n + payloadLen
+	if len(buf) < totalLen {
+		rest, err := readCostSampleRange(ctx, b, int(ref.segmentFile), int64(ref.segFileOffset)+int64(len(buf)), int64(totalLen-len(buf)), true)
+		if err != nil {
+			return nil, err
+		}
+		buf = append(buf, rest...)
 	}
+	data := buf[n:totalLen]
 	if err := populateChecksummedChunk(&storepb.AggrChunk{}, data); err != nil {
 		return nil, fmt.Errorf("block %s: %w", b.meta.ULID, err)
 	}
-	stats.update(func(s *queryStats) {
-		s.chunksFetched++
-		s.chunksFetchedSizeSum += len(header) + len(data)
-	})
 	return chunkenc.FromData(chunkenc.Encoding(data[0]), data[1:len(data)-crc32.Size])
 }
 
-// readCostSampleRange copies a byte range of a segment file into a new buffer,
-// so the returned data does not reference pooled memory.
-func readCostSampleRange(ctx context.Context, b *bucketBlock, segment int, offset, length int64) (data []byte, err error) {
+// readCostSampleRange copies up to length bytes of a segment file into a new buffer,
+// so the returned data does not reference pooled memory. When exact is true, fewer
+// than length bytes returns an error.
+func readCostSampleRange(ctx context.Context, b *bucketBlock, segment int, offset, length int64, exact bool) (data []byte, err error) {
 	reader, err := b.chunkRangeReader(ctx, segment, offset, length)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open chunk range in block %s segment %d offset %d: %w", b.meta.ULID, segment, offset, err)
 	}
 	defer func() { err = errors.Join(err, reader.Close()) }()
 	data = make([]byte, int(length))
-	if _, err := io.ReadFull(reader, data); err != nil {
-		return nil, fmt.Errorf("read chunk range: %w", err)
+	n, err := io.ReadFull(reader, data)
+	if err != nil {
+		if !exact && errors.Is(err, io.ErrUnexpectedEOF) {
+			return data[:n], nil
+		}
+		return nil, fmt.Errorf("read chunk range in block %s segment %d offset %d: %w", b.meta.ULID, segment, offset, err)
 	}
 	return data, nil
 }
