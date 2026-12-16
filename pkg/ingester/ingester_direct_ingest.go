@@ -14,6 +14,9 @@ import (
 )
 
 // IngestRecord delivers a Kafka record through the tenant's write lifecycle.
+// A single series or metadata entry cannot be split. If it exceeds MaxInflightPushRequestsBytes
+// on its own, we fail before writing any part of the record. To avoid data loss, the consumer
+// retries the record and cannot advance past it until the limit is raised or disabled.
 func (i *Ingester) IngestRecord(ctx context.Context, content []byte, version int) error {
 	userID, err := tenant.TenantID(ctx)
 	if err != nil {

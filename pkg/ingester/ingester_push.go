@@ -233,9 +233,14 @@ func (i *Ingester) PushWithCleanup(ctx context.Context, req *mimirpb.WriteReques
 type pushRequest interface {
 	size() int64
 	numSeries() int
+	// metadata must return owned strings because pushMetadata retains them past cleanup.
 	metadata() []*mimirpb.MetricMetadata
+	// minTimestamp returns the earliest timestamp in milliseconds across samples,
+	// histograms and exemplars, or math.MaxInt64 if the request has none.
 	minTimestamp() int64
 	source() mimirpb.WriteRequest_SourceEnum
+	// groupLabel is called only when numSeries() > 0. It must return an owned string
+	// because active-group tracking and discard metrics retain it past cleanup.
 	groupLabel(limits *validation.Overrides, userID string) string
 	ingest(ctx *ingestContext, engine tenantEngine) error
 }
@@ -257,8 +262,7 @@ func (r *decodedPushRequest) ingest(ctx *ingestContext, engine tenantEngine) err
 
 // pushWithCleanup writes req to db, or to the tenant's database if db is nil.
 func (i *Ingester) pushWithCleanup(ctx context.Context, db *userTSDB, req pushRequest, cleanUp func()) (returnErr error) {
-	// NOTE: because we use `unsafe` in deserialisation, we must not
-	// retain anything from `req` past the exit from this function.
+	// Only owned values may outlive cleanup because deserialization can borrow the input buffer.
 	defer cleanUp()
 
 	start := time.Now()
