@@ -1403,3 +1403,135 @@ func TestDecodePostingsV4Paged_BoundsGuards(t *testing.T) {
 		})
 	}
 }
+
+func makeSyntheticSparseSymbols(tb testing.TB, totalSymbols int) SparseSymbols {
+	tb.Helper()
+	numSamples := NumSampledSymbols(totalSymbols)
+	offsets := make([]int, numSamples)
+	off := 12
+	for i := range numSamples {
+		offsets[i] = off
+		off += symbolFactor * 16
+	}
+	sparse, err := NewSparseSymbolsWithPayloadEnd(totalSymbols, offsets, uint64(off))
+	require.NoError(tb, err)
+	return sparse
+}
+
+type benchCountingDiscard struct {
+	writes int64
+}
+
+func (w *benchCountingDiscard) Write(p []byte) (int, error) {
+	w.writes++
+	return len(p), nil
+}
+
+func BenchmarkEncodeSymbolsDirectory(b *testing.B) {
+	for _, symbolCount := range []int{10_000, 100_000, 400_000} {
+		b.Run(fmt.Sprintf("symbols-%d", symbolCount), func(b *testing.B) {
+			sparse := makeSyntheticSparseSymbols(b, symbolCount)
+			dst := &benchCountingDiscard{}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := EncodeSymbolsDirectory(dst, sparse); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(dst.writes)/float64(b.N), "writes/op")
+		})
+	}
+}
+
+type countingBufferWriter struct {
+	buf      bytes.Buffer
+	writes   int
+	failOn   int // 1-indexed write call to fail on; 0 disables failure
+	writeErr error
+}
+
+func (w *countingBufferWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.failOn > 0 && w.writes == w.failOn {
+		return 0, w.writeErr
+	}
+	return w.buf.Write(p)
+}
+
+func TestEncodeSymbolsDirectory_BufferingAndFlushErrors(t *testing.T) {
+	referenceEncode := func(s SparseSymbols) []byte {
+		var out bytes.Buffer
+		var hdr [12]byte
+		binary.BigEndian.PutUint64(hdr[0:8], s.PayloadEnd()-8)
+		binary.BigEndian.PutUint32(hdr[8:12], uint32(s.Count()))
+		out.Write(hdr[:])
+		var uv [binary.MaxVarintLen64]byte
+		var prev uint64
+		for i := range s.NumOffsets() {
+			off := uint64(s.tableOffset(i))
+			out.Write(uv[:binary.PutUvarint(uv[:], off-prev)])
+			prev = off
+		}
+		return out.Bytes()
+	}
+
+	t.Run("multi_buffer_batching_and_byte_equivalence", func(t *testing.T) {
+		// 1,000,000 symbols => 31,250 samples (~62.5 KiB encoded), requiring multiple 32 KiB flushes
+		// rather than 31,251 individual writes.
+		sparse := makeSyntheticSparseSymbols(t, 1_000_000)
+		dst := &countingBufferWriter{}
+		written, err := EncodeSymbolsDirectory(dst, sparse)
+		require.NoError(t, err)
+		want := referenceEncode(sparse)
+		require.Equal(t, uint64(len(want)), written)
+		require.Equal(t, want, dst.buf.Bytes())
+
+		expectedWrites := (len(want) + 32*1024 - 1) / (32 * 1024)
+		require.LessOrEqual(t, dst.writes, expectedWrites+1)
+		require.Less(t, dst.writes, 10)
+
+		decoded, n, err := DecodeSymbolsDirectory(bufio.NewReader(&dst.buf), written, sparse.PayloadEnd())
+		require.NoError(t, err)
+		require.Equal(t, written, n)
+		require.True(t, sparse.Equal(decoded))
+	})
+
+	t.Run("empty_directory_writes_header_in_single_write", func(t *testing.T) {
+		sparse, err := NewSparseSymbolsWithPayloadEnd(0, nil, 12)
+		require.NoError(t, err)
+		dst := &countingBufferWriter{}
+		written, err := EncodeSymbolsDirectory(dst, sparse)
+		require.NoError(t, err)
+		require.Equal(t, uint64(12), written)
+		require.Equal(t, 1, dst.writes)
+		require.Equal(t, referenceEncode(sparse), dst.buf.Bytes())
+	})
+
+	t.Run("flush_error_propagates_and_returns_zero_written", func(t *testing.T) {
+		// Small directory fits entirely in the buffer so the error only occurs on explicit Flush().
+		sparse := makeSyntheticSparseSymbols(t, 1_000)
+		wantErr := io.ErrShortWrite
+		dst := &countingBufferWriter{failOn: 1, writeErr: wantErr}
+		written, err := EncodeSymbolsDirectory(dst, sparse)
+		require.ErrorIs(t, err, wantErr)
+		require.Zero(t, written)
+		require.Equal(t, 1, dst.writes)
+	})
+
+	t.Run("caller_owned_bufio_writer_not_flushed_prematurely", func(t *testing.T) {
+		sparse := makeSyntheticSparseSymbols(t, 500)
+		dst := &countingBufferWriter{}
+		callerBW := bufio.NewWriterSize(dst, 64*1024)
+		_, err := callerBW.WriteString("prefix")
+		require.NoError(t, err)
+
+		written, err := EncodeSymbolsDirectory(callerBW, sparse)
+		require.NoError(t, err)
+		require.Equal(t, uint64(len(referenceEncode(sparse))), written)
+		require.Zero(t, dst.writes, "EncodeSymbolsDirectory must not flush caller-owned bufio.Writer")
+
+		require.NoError(t, callerBW.Flush())
+		require.Equal(t, 1, dst.writes)
+		require.Equal(t, append([]byte("prefix"), referenceEncode(sparse)...), dst.buf.Bytes())
+	})
+}

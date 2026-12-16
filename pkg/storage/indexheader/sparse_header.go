@@ -16,6 +16,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/go-kit/log"
@@ -720,29 +721,47 @@ type memWriteSeeker struct {
 }
 
 func (m *memWriteSeeker) Write(p []byte) (int, error) {
-	end := m.pos + int64(len(p))
-	if end > int64(len(m.buf)) {
-		grown := make([]byte, end)
-		copy(grown, m.buf)
-		m.buf = grown
+	if m.pos < 0 {
+		return 0, streamencoding.ErrInvalidSize
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if m.pos > int64(math.MaxInt) || int64(len(p)) > int64(math.MaxInt)-m.pos {
+		return 0, streamencoding.ErrInvalidSize
+	}
+	end := int(m.pos) + len(p)
+	if end > len(m.buf) {
+		oldLen := len(m.buf)
+		m.buf = slices.Grow(m.buf, end-oldLen)[:end]
+		if int(m.pos) > oldLen {
+			clear(m.buf[oldLen:m.pos])
+		}
 	}
 	copy(m.buf[m.pos:end], p)
-	m.pos = end
+	m.pos = int64(end)
 	return len(p), nil
 }
 
 func (m *memWriteSeeker) Seek(offset int64, whence int) (int64, error) {
-	var next int64
+	var base int64
 	switch whence {
 	case io.SeekStart:
-		next = offset
+		base = 0
 	case io.SeekCurrent:
-		next = m.pos + offset
+		if m.pos < 0 {
+			return 0, streamencoding.ErrInvalidSize
+		}
+		base = m.pos
 	case io.SeekEnd:
-		next = int64(len(m.buf)) + offset
+		base = int64(len(m.buf))
 	default:
 		return 0, errors.New("invalid seek whence")
 	}
+	if offset > math.MaxInt64-base {
+		return 0, fmt.Errorf("seek offset overflow: %w", streamencoding.ErrInvalidSize)
+	}
+	next := base + offset
 	if next < 0 {
 		return 0, errors.New("negative seek offset")
 	}

@@ -233,10 +233,27 @@ func EncodeSymbolsDirectory(w io.Writer, s SparseSymbols) (uint64, error) {
 		return 0, streamencoding.ErrInvalidSize
 	}
 
+	var (
+		out io.Writer = w
+		bw  *bufio.Writer
+	)
+	if _, ok := w.(*bufio.Writer); !ok && expectedSamples > 0 {
+		const (
+			minBufSize = 64
+			maxBufSize = 32 * 1024
+		)
+		bufSize := maxBufSize
+		if expectedSamples < (maxBufSize-12)/binary.MaxVarintLen64 {
+			bufSize = max(minBufSize, 12+expectedSamples*binary.MaxVarintLen64)
+		}
+		bw = bufio.NewWriterSize(w, bufSize)
+		out = bw
+	}
+
 	var hdr [12]byte
 	binary.BigEndian.PutUint64(hdr[0:8], payloadLen)
 	binary.BigEndian.PutUint32(hdr[8:12], uint32(s.count))
-	if _, err := w.Write(hdr[:]); err != nil {
+	if _, err := out.Write(hdr[:]); err != nil {
 		return 0, err
 	}
 	written := uint64(len(hdr))
@@ -256,11 +273,16 @@ func EncodeSymbolsDirectory(w io.Writer, s SparseSymbols) (uint64, error) {
 			return 0, streamencoding.ErrInvalidSize
 		}
 		n := binary.PutUvarint(buf[:], off-prev)
-		if _, err := w.Write(buf[:n]); err != nil {
+		if _, err := out.Write(buf[:n]); err != nil {
 			return 0, err
 		}
 		written += uint64(n)
 		prev = off
+	}
+	if bw != nil {
+		if err := bw.Flush(); err != nil {
+			return 0, err
+		}
 	}
 	return written, nil
 }

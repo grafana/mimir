@@ -228,6 +228,58 @@ func buildBenchmarkSparseHeaderV2(b *testing.B, sampleFactor, numLabels, pagesPe
 	return mem.buf
 }
 
+func BenchmarkWriteSparseHeaderV2_InMemory(b *testing.B) {
+	// Benchmarks in-memory SparseFormatV2 reconstruction across increasing symbol counts
+	// to verify linear allocation growth in memWriteSeeker + buffered Section 1 encoding.
+	var emptyDir encoding.Encbuf
+	emptyDir.PutBE32(0)
+	emptyDir.PutHash(crc32.New(castagnoliTable))
+	emptyDirBytes := emptyDir.Get()
+
+	const tableOrigin = uint64(64)
+	headerBase := SparseHeaderV2{
+		SparseFormatVersion:     SparseFormatV2,
+		TSDBIndexVersion:        index.FormatV4,
+		SymbolSamplingFactor:    sparseV2SymbolSamplingFactor,
+		TSDBPostingsOffset:      tableOrigin,
+		TSDBPostingsEndOffset:   tableOrigin,
+		TSDBPostingsTableOffset: tableOrigin,
+	}
+	encOpts := streamindex.PostingsV4EncodeOptions{
+		DirReader:           bytes.NewReader(emptyDirBytes),
+		DirSize:             uint64(len(emptyDirBytes)),
+		PostingsStart:       tableOrigin,
+		PostingsTableOrigin: tableOrigin,
+		DirOffsetInTSDB:     tableOrigin + sparseV2PPOTHeaderLen,
+		TargetSampleFactor:  32,
+	}
+
+	for _, symbolCount := range []int{100_000, 200_000, 400_000} {
+		b.Run(fmt.Sprintf("symbols-%d", symbolCount), func(b *testing.B) {
+			numSamples := streamindex.NumSampledSymbols(symbolCount)
+			offsets := make([]int, numSamples)
+			off := 12
+			for i := range numSamples {
+				offsets[i] = off
+				off += sparseV2SymbolSamplingFactor * 16
+			}
+			sparseSymbols, err := streamindex.NewSparseSymbolsWithPayloadEnd(symbolCount, offsets, uint64(off))
+			require.NoError(b, err)
+
+			var fileBytes int
+			b.ReportAllocs()
+			for b.Loop() {
+				var mem memWriteSeeker
+				if err := writeSparseHeaderV2(b.Context(), &mem, headerBase, sparseSymbols, encOpts); err != nil {
+					b.Fatal(err)
+				}
+				fileBytes = len(mem.buf)
+			}
+			b.ReportMetric(float64(fileBytes), "file-B")
+		})
+	}
+}
+
 // buildBenchmarkGzippedSparseHeader builds a sparse index-header proto with the given label classes,
 // with value strings resembling pod/instance names, and serializes it the same way it is stored on disk.
 func buildBenchmarkGzippedSparseHeader(b *testing.B, sparseSampleFactor int, labels []benchmarkLabelClass) []byte {
