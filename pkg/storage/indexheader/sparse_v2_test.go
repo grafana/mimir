@@ -177,6 +177,9 @@ func TestMemWriteSeeker_GrowthBackpatchAndBounds(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { require.NoError(t, indexFile.Close()) }()
 
+		symPayloadCRC, err := readV4SymbolsPayloadCRC32C(ctx, decFactory, toc.Symbols, toc.SymbolsEnd, symPayloadEnd)
+		require.NoError(t, err)
+
 		var ppotHdr [sparseV2PPOTHeaderLen]byte
 		require.NoError(t, readFullAt(indexFile, ppotHdr[:], int64(toc.PostingsTableOrigin)))
 		tableEnd := indexSize - indexTOCLen
@@ -184,16 +187,18 @@ func TestMemWriteSeeker_GrowthBackpatchAndBounds(t *testing.T) {
 		require.NoError(t, err)
 
 		headerBase := SparseHeaderV2{
-			SparseFormatVersion:     SparseFormatV2,
-			TSDBIndexVersion:        index.FormatV4,
-			HeaderFlags:             SparseHeaderV2FlagCompleteTSDBTOC,
-			SymbolSamplingFactor:    sparseV2SymbolSamplingFactor,
-			TSDBIndexSize:           indexSize,
-			TSDBSymbolsOffset:       toc.Symbols,
-			TSDBSeriesOffset:        toc.SymbolsEnd,
-			TSDBPostingsOffset:      toc.PostingsStart,
-			TSDBPostingsEndOffset:   toc.PostingsListEnd,
-			TSDBPostingsTableOffset: toc.PostingsTableOrigin,
+			SparseFormatVersion:        SparseFormatV2,
+			TSDBIndexVersion:           index.FormatV4,
+			HeaderFlags:                SparseHeaderV2FlagCompleteTSDBTOC,
+			SymbolSamplingFactor:       sparseV2SymbolSamplingFactor,
+			TSDBIndexSize:              indexSize,
+			TSDBSymbolsOffset:          toc.Symbols,
+			TSDBSeriesOffset:           toc.SymbolsEnd,
+			TSDBPostingsOffset:         toc.PostingsStart,
+			TSDBPostingsEndOffset:      toc.PostingsListEnd,
+			TSDBPostingsTableOffset:    toc.PostingsTableOrigin,
+			SourceBlockID:              id,
+			SourceSymbolsPayloadCRC32C: symPayloadCRC,
 		}
 		encOpts := streamindex.PostingsV4EncodeOptions{
 			DirReader:           io.NewSectionReader(indexFile, int64(dirOff), int64(dirSize)),
@@ -299,7 +304,7 @@ func TestSparseHeaderV2_CodecThresholdAndFraming(t *testing.T) {
 	require.Equal(t, []string{"job", "pod"}, loaded.V4Postings.LabelNames())
 
 	recomputeHeaderCRC := func(buf []byte) {
-		binary.BigEndian.PutUint32(buf[124:128], crc32.Checksum(buf[:124], castagnoliTable))
+		binary.BigEndian.PutUint32(buf[SparseHeaderV2FixedLen-4:SparseHeaderV2FixedLen], crc32.Checksum(buf[:SparseHeaderV2FixedLen-4], castagnoliTable))
 	}
 
 	t.Run("rejects_corrupted_header_and_sections", func(t *testing.T) {
@@ -311,9 +316,23 @@ func TestSparseHeaderV2_CodecThresholdAndFraming(t *testing.T) {
 
 		// Bad header CRC32C.
 		badCRC := slices.Clone(smallRaw)
-		badCRC[124] ^= 0x01
+		badCRC[SparseHeaderV2FixedLen-4] ^= 0x01
 		_, err = loadSparseHeader(badCRC, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger())
 		require.ErrorIs(t, err, streamencoding.ErrInvalidChecksum)
+
+		// Missing (zero) SourceBlockID with valid CRC must be rejected.
+		zeroULID := slices.Clone(smallRaw)
+		clear(zeroULID[120:136])
+		recomputeHeaderCRC(zeroULID)
+		_, err = loadSparseHeader(zeroULID, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger())
+		require.ErrorContains(t, err, "missing source block ID")
+
+		// Non-zero byte in 12-byte reserved tail [144:156] with valid CRC must be rejected.
+		badReserved := slices.Clone(smallRaw)
+		badReserved[155] = 0x01
+		recomputeHeaderCRC(badReserved)
+		_, err = loadSparseHeader(badReserved, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger())
+		require.ErrorContains(t, err, "reserved")
 
 		// Unsupported format version with recomputed header CRC.
 		badVer := slices.Clone(smallRaw)
@@ -467,7 +486,7 @@ func TestStreamBinaryReader_V4Empty121ByteIndexAndTransitions(t *testing.T) {
 		incomplete := slices.Clone(reconstructed)
 		binary.BigEndian.PutUint16(incomplete[6:8], 0)
 		clear(incomplete[16:40]) // Zero TSDBIndexSize, TSDBSymbolsOffset, TSDBSeriesOffset.
-		binary.BigEndian.PutUint32(incomplete[124:128], crc32.Checksum(incomplete[:124], castagnoliTable))
+		binary.BigEndian.PutUint32(incomplete[SparseHeaderV2FixedLen-4:SparseHeaderV2FixedLen], crc32.Checksum(incomplete[:SparseHeaderV2FixedLen-4], castagnoliTable))
 		require.NoError(t, os.WriteFile(localSparsePath, incomplete, 0600))
 
 		// Verify BinaryFormatV2 accepts CompleteTSDBTOC == 0 with zero remote reads.
@@ -490,7 +509,7 @@ func TestStreamBinaryReader_V4Empty121ByteIndexAndTransitions(t *testing.T) {
 		require.NoError(t, bkt.Upload(ctx, id.String()+"/"+block.SparseIndexHeaderFilename, bytes.NewReader(sparseRaw)))
 		tampered := slices.Clone(sparseRaw)
 		binary.BigEndian.PutUint64(tampered[48:56], binary.BigEndian.Uint64(tampered[48:56])+1)
-		binary.BigEndian.PutUint32(tampered[124:128], crc32.Checksum(tampered[:124], castagnoliTable))
+		binary.BigEndian.PutUint32(tampered[SparseHeaderV2FixedLen-4:SparseHeaderV2FixedLen], crc32.Checksum(tampered[:SparseHeaderV2FixedLen-4], castagnoliTable))
 		require.NoError(t, os.WriteFile(localSparsePath, tampered, 0600))
 
 		rReload, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bkt), local, Config{Version: BinaryFormatV2}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
@@ -552,7 +571,7 @@ func FuzzLoadSparseHeaderV2(f *testing.F) {
 			{Factor: 32},
 			{Factor: 64, CardinalityThreshold: 128},
 		} {
-			loaded, err := loadSparseHeaderV2(bytes.NewReader(data), int64(len(data)), sampling)
+			loaded, err := loadSparseHeaderV2(bytes.NewReader(data), int64(len(data)), sampling, nil)
 			if err != nil {
 				continue
 			}
@@ -562,5 +581,252 @@ func FuzzLoadSparseHeaderV2(f *testing.F) {
 		}
 		// Also exercise magic dispatch path.
 		_, _ = loadSparseHeader(data, streamindex.SamplingConfig{Factor: 32}, logger)
+	})
+}
+
+func buildCustomV4Block(t *testing.T, id ulid.ULID, syms []string, series []labels.Labels) ([]byte, []byte) {
+	t.Helper()
+	ctx := t.Context()
+	src := t.TempDir()
+	dir := filepath.Join(src, id.String())
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	indexPath := filepath.Join(dir, block.IndexFilename)
+
+	w, err := index.NewWriterWithOptions(ctx, indexPath, index.WriterOptions{FormatVersion: index.FormatV4})
+	require.NoError(t, err)
+	sortedSyms := slices.Clone(syms)
+	slices.Sort(sortedSyms)
+	for _, s := range sortedSyms {
+		require.NoError(t, w.AddSymbol(s))
+	}
+	for i, lbls := range series {
+		require.NoError(t, w.AddSeries(storage.SeriesRef(i), lbls))
+	}
+	require.NoError(t, w.Close())
+	require.NoError(t, BuildAndWriteSparseHeaderFromTSDBIndex(ctx, id, src, 32, log.NewNopLogger()))
+
+	rawIndex, err := os.ReadFile(indexPath)
+	require.NoError(t, err)
+	rawSparse, err := os.ReadFile(filepath.Join(dir, block.SparseIndexHeaderFilename))
+	require.NoError(t, err)
+	return rawIndex, rawSparse
+}
+
+func TestSparseHeaderV2_SourceIdentityBinding(t *testing.T) {
+	ctx := t.Context()
+	logger := log.NewNopLogger()
+	sampling := streamindex.SamplingConfig{Factor: 32}
+
+	t.Run("same_block_id_same_layout_different_symbol_content_job_one_vs_two", func(t *testing.T) {
+		// Both blocks share the exact same ULID, SymbolCount (2), SymbolPayloadLength (12),
+		// and TSDB offsets; only the symbol contents ("one" vs "two") differ.
+		id := ulid.MustNew(10, nil)
+		indexOne, sparseOne := buildCustomV4Block(t, id, []string{"job", "one"}, []labels.Labels{labels.FromStrings("job", "one")})
+		_, sparseTwo := buildCustomV4Block(t, id, []string{"job", "two"}, []labels.Labels{labels.FromStrings("job", "two")})
+
+		hdrOne, err := DecodeSparseHeaderV2(sparseOne[:SparseHeaderV2FixedLen], uint64(len(sparseOne)))
+		require.NoError(t, err)
+		hdrTwo, err := DecodeSparseHeaderV2(sparseTwo[:SparseHeaderV2FixedLen], uint64(len(sparseTwo)))
+		require.NoError(t, err)
+		require.Equal(t, hdrOne.TSDBIndexSize, hdrTwo.TSDBIndexSize)
+		require.Equal(t, hdrOne.TSDBPostingsEndOffset, hdrTwo.TSDBPostingsEndOffset)
+		require.NotEqual(t, hdrOne.SourceSymbolsPayloadCRC32C, hdrTwo.SourceSymbolsPayloadCRC32C)
+
+		for _, ver := range []int{BinaryFormatV1, BinaryFormatV2} {
+			for _, verify := range []bool{false, true} {
+				for _, bucketMode := range []string{"valid_bucket", "mismatched_bucket"} {
+					name := fmt.Sprintf("v%d/verify-%t/%s", ver, verify, bucketMode)
+					t.Run(name, func(t *testing.T) {
+						bkt := objstore.NewInMemBucket()
+						require.NoError(t, bkt.Upload(ctx, id.String()+"/index", bytes.NewReader(indexOne)))
+						if bucketMode == "valid_bucket" {
+							require.NoError(t, bkt.Upload(ctx, id.String()+"/"+block.SparseIndexHeaderFilename, bytes.NewReader(sparseOne)))
+						} else {
+							require.NoError(t, bkt.Upload(ctx, id.String()+"/"+block.SparseIndexHeaderFilename, bytes.NewReader(sparseTwo)))
+						}
+
+						// Seed local directory with valid index-header for job="one" + mismatched job="two" sidecar.
+						local := t.TempDir()
+						blockDir := filepath.Join(local, id.String())
+						require.NoError(t, os.MkdirAll(blockDir, 0755))
+						require.NoError(t, WriteBinary(ctx, bkt, id, blockDir, ver))
+						localSparsePath := filepath.Join(blockDir, block.SparseIndexHeaderFilename)
+						require.NoError(t, os.WriteFile(localSparsePath, sparseTwo, 0600))
+
+						r, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bkt), local, Config{Version: ver, VerifyOnLoad: verify}, sampling, logger, NewStreamBinaryReaderMetrics(nil))
+						require.NoError(t, err)
+
+						rng, err := r.PostingsOffset(ctx, "job", "one")
+						require.NoError(t, err)
+						require.Greater(t, rng.End, rng.Start)
+						_, err = r.PostingsOffset(ctx, "job", "two")
+						require.ErrorIs(t, err, NotFoundRangeErr)
+						require.NoError(t, r.Close())
+
+						// Repaired local sidecar must now match block one and support zero-RPC warm reloads.
+						repaired, err := os.ReadFile(localSparsePath)
+						require.NoError(t, err)
+						require.NotEqual(t, sparseTwo, repaired)
+						repairedHdr, err := DecodeSparseHeaderV2(repaired[:SparseHeaderV2FixedLen], uint64(len(repaired)))
+						require.NoError(t, err)
+						require.Equal(t, id, repairedHdr.SourceBlockID)
+						require.Equal(t, hdrOne.SourceSymbolsPayloadCRC32C, repairedHdr.SourceSymbolsPayloadCRC32C)
+
+						tracked := &v4PlanningBucket{Bucket: bkt}
+						rWarm, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(tracked), local, Config{Version: ver, VerifyOnLoad: verify}, sampling, logger, NewStreamBinaryReaderMetrics(nil))
+						require.NoError(t, err)
+						require.Zero(t, tracked.requests.Load())
+						require.NoError(t, rWarm.Close())
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("cross_block_swap_identical_symbols_rejected_across_all_entry_points", func(t *testing.T) {
+		idA := ulid.MustNew(11, nil)
+		idB := ulid.MustNew(12, nil)
+		syms := []string{"job", "prod"}
+		series := []labels.Labels{labels.FromStrings("job", "prod")}
+		indexA, sparseA := buildCustomV4Block(t, idA, syms, series)
+		_, sparseB := buildCustomV4Block(t, idB, syms, series)
+
+		// LoadSparseIndexHeaderFromDisk must reject idB's sidecar placed in idA's directory.
+		diskDir := t.TempDir()
+		blockADir := filepath.Join(diskDir, idA.String())
+		require.NoError(t, os.MkdirAll(blockADir, 0755))
+		sparseAPath := filepath.Join(blockADir, block.SparseIndexHeaderFilename)
+		require.NoError(t, os.WriteFile(sparseAPath, sparseB, 0600))
+		_, err := LoadSparseIndexHeaderFromDisk(ctx, idA, diskDir, sampling, logger)
+		require.ErrorContains(t, err, "block ID")
+
+		// downloadSparseHeaderToDisk must reject wrong-block bucket sidecar before persisting.
+		badBkt := objstore.NewInMemBucket()
+		require.NoError(t, badBkt.Upload(ctx, idA.String()+"/"+block.SparseIndexHeaderFilename, bytes.NewReader(sparseB)))
+		freshDir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(freshDir, idA.String()), 0755))
+		err = downloadSparseHeaderToDisk(ctx, idA, objstore.WithNoopInstr(badBkt), freshDir, logger)
+		require.ErrorContains(t, err, "block ID")
+		require.NoFileExists(t, filepath.Join(freshDir, idA.String(), block.SparseIndexHeaderFilename))
+
+		// downloadSparseHeaderToDisk must also replace an existing wrong-block local file when bucket has a valid one.
+		goodBkt := objstore.NewInMemBucket()
+		require.NoError(t, goodBkt.Upload(ctx, idA.String()+"/index", bytes.NewReader(indexA)))
+		require.NoError(t, goodBkt.Upload(ctx, idA.String()+"/"+block.SparseIndexHeaderFilename, bytes.NewReader(sparseA)))
+		require.NoError(t, downloadSparseHeaderToDisk(ctx, idA, objstore.WithNoopInstr(goodBkt), diskDir, logger))
+		gotBytes, err := os.ReadFile(sparseAPath)
+		require.NoError(t, err)
+		require.Equal(t, sparseA, gotBytes)
+
+		// DownloadAndLoadSparseHeader must reject a wrong-block local sidecar and recover from bucket.
+		require.NoError(t, os.WriteFile(sparseAPath, sparseB, 0600))
+		loaded, err := DownloadAndLoadSparseHeader(ctx, idA, objstore.WithNoopInstr(goodBkt), diskDir, sampling, logger)
+		require.NoError(t, err)
+		require.Equal(t, idA, loaded.HeaderV2.SourceBlockID)
+
+		// In-memory fallback (when temp-file creation fails on missing local dir) must still reject wrong-block bucket sidecar.
+		missingLocalDir := filepath.Join(t.TempDir(), "does-not-exist")
+		_, err = downloadAndLoadSparseHeaderFromBucket(ctx, idA, objstore.WithNoopInstr(badBkt), missingLocalDir, sampling, 0, validateSparseHeaderV2BlockID(idA), nil, logger)
+		require.ErrorContains(t, err, "block ID")
+
+		// NewStreamBinaryReader must reject idB's sidecar in both local and bucket and reconstruct idA's.
+		require.NoError(t, badBkt.Upload(ctx, idA.String()+"/index", bytes.NewReader(indexA)))
+		sgDir := t.TempDir()
+		sgBlockDir := filepath.Join(sgDir, idA.String())
+		require.NoError(t, os.MkdirAll(sgBlockDir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(sgBlockDir, block.SparseIndexHeaderFilename), sparseB, 0600))
+		r, err := NewStreamBinaryReader(ctx, idA, objstore.WithNoopInstr(badBkt), sgDir, Config{Version: BinaryFormatV2}, sampling, logger, NewStreamBinaryReaderMetrics(nil))
+		require.NoError(t, err)
+		require.NoError(t, r.Close())
+		reconstructed, err := os.ReadFile(filepath.Join(sgBlockDir, block.SparseIndexHeaderFilename))
+		require.NoError(t, err)
+		hdr, err := DecodeSparseHeaderV2(reconstructed[:SparseHeaderV2FixedLen], uint64(len(reconstructed)))
+		require.NoError(t, err)
+		require.Equal(t, idA, hdr.SourceBlockID)
+	})
+
+	t.Run("same_block_id_same_symbols_different_postings_detected_on_BinaryFormatV1", func(t *testing.T) {
+		// Both indexes share the same block ID, exact same symbol table (and SymbolsPayloadCRC32C),
+		// and identical total postings length, but differ in PPOT0002 directory counts/offsets
+		// (a has 1 value and b has 2 values vs a has 2 values and b has 1 value).
+		id := ulid.MustNew(13, nil)
+		syms := []string{"a", "b", "v1", "v2"}
+		index1, sparse1 := buildCustomV4Block(t, id, syms, []labels.Labels{
+			labels.FromStrings("a", "v1", "b", "v1"),
+			labels.FromStrings("a", "v1", "b", "v2"),
+		})
+		_, sparse2 := buildCustomV4Block(t, id, syms, []labels.Labels{
+			labels.FromStrings("a", "v1", "b", "v1"),
+			labels.FromStrings("a", "v2", "b", "v1"),
+		})
+
+		hdr1, err := DecodeSparseHeaderV2(sparse1[:SparseHeaderV2FixedLen], uint64(len(sparse1)))
+		require.NoError(t, err)
+		hdr2, err := DecodeSparseHeaderV2(sparse2[:SparseHeaderV2FixedLen], uint64(len(sparse2)))
+		require.NoError(t, err)
+		require.Equal(t, hdr1.SourceSymbolsPayloadCRC32C, hdr2.SourceSymbolsPayloadCRC32C)
+		require.NotEqual(t, hdr1.SourcePostingsDirCRC32C, hdr2.SourcePostingsDirCRC32C)
+
+		bkt := objstore.NewInMemBucket()
+		require.NoError(t, bkt.Upload(ctx, id.String()+"/index", bytes.NewReader(index1)))
+		require.NoError(t, bkt.Upload(ctx, id.String()+"/"+block.SparseIndexHeaderFilename, bytes.NewReader(sparse2)))
+
+		local := t.TempDir()
+		blockDir := filepath.Join(local, id.String())
+		require.NoError(t, os.MkdirAll(blockDir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(blockDir, block.SparseIndexHeaderFilename), sparse2, 0600))
+
+		r, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bkt), local, Config{Version: BinaryFormatV1}, sampling, logger, NewStreamBinaryReaderMetrics(nil))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, r.Close()) }()
+
+		rng, err := r.PostingsOffset(ctx, "a", "v1")
+		require.NoError(t, err)
+		require.Greater(t, rng.End, rng.Start)
+		_, err = r.PostingsOffset(ctx, "a", "v2")
+		require.ErrorIs(t, err, NotFoundRangeErr)
+		rngB2, err := r.PostingsOffset(ctx, "b", "v2")
+		require.NoError(t, err)
+		require.Greater(t, rngB2.End, rngB2.Start)
+	})
+
+	t.Run("pre_merge_128B_header_rejected_and_reconstructed", func(t *testing.T) {
+		id := ulid.MustNew(14, nil)
+		rawIndex, rawSparse := buildCustomV4Block(t, id, []string{"job", "prod"}, []labels.Labels{labels.FromStrings("job", "prod")})
+
+		// Craft an earlier experimental 128-byte fixed-header SparseFormatV2 file (SymbolsSectionOffset = 128,
+		// reserved [120:124] = 0, CRC32C at [124:128]).
+		var legacy bytes.Buffer
+		var oldHdr [128]byte
+		copy(oldHdr[:120], rawSparse[:120])
+		binary.BigEndian.PutUint64(oldHdr[64:72], 128)
+		sec1Len := binary.BigEndian.Uint64(rawSparse[72:80])
+		binary.BigEndian.PutUint64(oldHdr[80:88], 128+sec1Len)
+		binary.BigEndian.PutUint32(oldHdr[124:128], crc32.Checksum(oldHdr[:124], castagnoliTable))
+		legacy.Write(oldHdr[:])
+		legacy.Write(rawSparse[SparseHeaderV2FixedLen:])
+		legacyBytes := legacy.Bytes()
+
+		_, err := loadSparseHeader(legacyBytes, sampling, logger)
+		require.Error(t, err)
+
+		bkt := objstore.NewInMemBucket()
+		require.NoError(t, bkt.Upload(ctx, id.String()+"/index", bytes.NewReader(rawIndex)))
+		require.NoError(t, bkt.Upload(ctx, id.String()+"/"+block.SparseIndexHeaderFilename, bytes.NewReader(legacyBytes)))
+
+		local := t.TempDir()
+		blockDir := filepath.Join(local, id.String())
+		require.NoError(t, os.MkdirAll(blockDir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(blockDir, block.SparseIndexHeaderFilename), legacyBytes, 0600))
+
+		r, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bkt), local, Config{Version: BinaryFormatV2}, sampling, logger, NewStreamBinaryReaderMetrics(nil))
+		require.NoError(t, err)
+		require.NoError(t, r.Close())
+
+		rebuilt, err := os.ReadFile(filepath.Join(blockDir, block.SparseIndexHeaderFilename))
+		require.NoError(t, err)
+		hdr, err := DecodeSparseHeaderV2(rebuilt[:SparseHeaderV2FixedLen], uint64(len(rebuilt)))
+		require.NoError(t, err)
+		require.Equal(t, id, hdr.SourceBlockID)
 	})
 }

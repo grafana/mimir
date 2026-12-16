@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/go-kit/log"
+	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/prometheus/tsdb/encoding"
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/stretchr/testify/require"
@@ -213,6 +214,7 @@ func buildBenchmarkSparseHeaderV2(b *testing.B, sampleFactor, numLabels, pagesPe
 		TSDBPostingsOffset:      postStart,
 		TSDBPostingsEndOffset:   tableOrigin,
 		TSDBPostingsTableOffset: tableOrigin,
+		SourceBlockID:           ulid.MustNew(1, nil),
 	}
 	encOpts := streamindex.PostingsV4EncodeOptions{
 		DirReader:           bytes.NewReader(dirBytes),
@@ -244,6 +246,7 @@ func BenchmarkWriteSparseHeaderV2_InMemory(b *testing.B) {
 		TSDBPostingsOffset:      tableOrigin,
 		TSDBPostingsEndOffset:   tableOrigin,
 		TSDBPostingsTableOffset: tableOrigin,
+		SourceBlockID:           ulid.MustNew(1, nil),
 	}
 	encOpts := streamindex.PostingsV4EncodeOptions{
 		DirReader:           bytes.NewReader(emptyDirBytes),
