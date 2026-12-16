@@ -41,17 +41,19 @@ go test -v -timeout=20m ./integration/...
 - **`E2E_NETWORK_NAME`**<br />
   Name of the docker network to create and use for integration tests. If no variable is set, defaults to `e2e-mimir-test`.
 - **`MIMIR_PREVIOUS_IMAGES`**<br />
-  Docker images of the previous versions that the upgrade tests start from, replacing `DefaultPreviousVersionImages`. Either a comma-separated list of images or a JSON object that also maps flags for each image. Refer to `TestParsePreviousImageVersionOverrides` for the JSON format.
+  Images to upgrade from instead of `DefaultPreviousVersionImages`. Supply a comma-separated list or a JSON object with per-image flag mappings (see `TestParsePreviousImageVersionOverrides`).
 - **`MIMIR_DOWNGRADE_IMAGES`**<br />
-  Docker images of the previous versions that the downgrade tests roll back to, replacing `DefaultDowngradeVersionImages`, in the same formats as `MIMIR_PREVIOUS_IMAGES`.
-- **`MIMIR_EXTRA_DOWNGRADE_IMAGES`**<br />
-  Docker images that the downgrade tests roll back to in addition to the ones above, in the same formats. CI sets it to the images of the two most recent weekly releases. To run the downgrade tests against the same images locally:
+  Images to downgrade to, in the same formats as `MIMIR_PREVIOUS_IMAGES`. By default the tests run against the single stable release pinned in `integration/backward_compatibility.go`. If you set `MIMIR_PREVIOUS_IMAGES` to test a different release line, set `MIMIR_DOWNGRADE_IMAGES` too or the downgrade tests won't run.
 
-  ```
-  MIMIR_EXTRA_DOWNGRADE_IMAGES="$(./.github/workflows/scripts/resolve-weekly-release-images.sh --target-branch main)" go test -v -run '^TestDowngradeCompatibility' ./integration/
-  ```
+### Testing downgrades
 
-  If the integration tests set a flag that a weekly release doesn't know yet, the container of that release fails to start. Map the flag in `defaultPreviousVersionGlobalOverrides` until the weekly releases know it.
+The regular integration suite checks that an older Mimir can read state written by the build under test. To run only the downgrade scenarios:
+
+```sh
+go test -v -tags=stringlabels -run '^TestDowngradeCompatibility' ./integration
+```
+
+If an older image doesn't recognize a test flag, update its flag mapper. Document intentional incompatibilities in the changelog.
 
 ## Isolation
 

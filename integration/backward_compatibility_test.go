@@ -8,7 +8,6 @@ package integration
 import (
 	"encoding/json"
 	"fmt"
-	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -29,11 +28,6 @@ import (
 	"github.com/grafana/mimir/integration/e2emimir"
 )
 
-// previousVersionImages returns a list of previous image versions to test upgrade backwards compatibility against.
-// If MIMIR_PREVIOUS_IMAGES is set to a comma separated list of image versions,
-// then those will be used instead of the default versions.
-// If MIMIR_PREVIOUS_IMAGES is set to a JSON, it supports mapping flags for those versions,
-// see TestParsePreviousImageVersionOverrides for the JSON format to use.
 func previousVersionImages(t *testing.T) map[string]e2emimir.FlagMapper {
 	if images, set := imageVersionsFromEnv(t, "MIMIR_PREVIOUS_IMAGES"); set {
 		return images
@@ -41,38 +35,15 @@ func previousVersionImages(t *testing.T) map[string]e2emimir.FlagMapper {
 	return DefaultPreviousVersionImages
 }
 
-// downgradeVersionImages returns the older images that the downgrade tests start on state written by the
-// image under test. MIMIR_DOWNGRADE_IMAGES accepts the same formats as MIMIR_PREVIOUS_IMAGES.
-// When MIMIR_DOWNGRADE_IMAGES is unset but MIMIR_PREVIOUS_IMAGES is set, the caller tests its own release
-// line, so the default downgrade images don't apply.
-// MIMIR_EXTRA_DOWNGRADE_IMAGES, in the same formats, adds images to whichever of those lists applies.
-// Mimir's CI sets it to the most recent weekly release images, which change too often to be listed
-// in DefaultDowngradeVersionImages.
 func downgradeVersionImages(t *testing.T) map[string]e2emimir.FlagMapper {
-	images := DefaultDowngradeVersionImages
-	if fromEnv, set := imageVersionsFromEnv(t, "MIMIR_DOWNGRADE_IMAGES"); set {
-		images = fromEnv
-	} else if _, set := os.LookupEnv("MIMIR_PREVIOUS_IMAGES"); set {
-		images = nil
-	}
-
-	extra, _ := imageVersionsFromEnv(t, "MIMIR_EXTRA_DOWNGRADE_IMAGES")
-	if len(extra) == 0 {
+	if images, set := imageVersionsFromEnv(t, "MIMIR_DOWNGRADE_IMAGES"); set {
 		return images
 	}
-	// An image that is in both lists keeps the flag mapper of the extra list.
-	merged := make(map[string]e2emimir.FlagMapper, len(images)+len(extra))
-	maps.Copy(merged, images)
-	maps.Copy(merged, extra)
-	return merged
-}
-
-func imageVersionsFromEnv(t *testing.T, envVar string) (map[string]e2emimir.FlagMapper, bool) {
-	images, set := imageVersionOverridesFromEnv(t, envVar)
-	for key, mapper := range images {
-		images[key] = e2emimir.ChainFlagMappers(mapper, defaultPreviousVersionGlobalOverrides)
+	// Downstream suites that select their own upgrade images must opt in to downgrades.
+	if _, set := os.LookupEnv("MIMIR_PREVIOUS_IMAGES"); set {
+		return nil
 	}
-	return images, set
+	return map[string]e2emimir.FlagMapper{stableReleaseImage: DefaultPreviousVersionImages[stableReleaseImage]}
 }
 
 func TestBackwardCompatibility(t *testing.T) {
@@ -758,16 +729,19 @@ type remoteReadRequestTest struct {
 
 type testingLogger interface{ Logf(string, ...interface{}) }
 
-func imageVersionOverridesFromEnv(t *testing.T, envVar string) (overrides map[string]e2emimir.FlagMapper, overridesSet bool) {
+func imageVersionsFromEnv(t *testing.T, envVar string) (map[string]e2emimir.FlagMapper, bool) {
+	t.Helper()
 	envVal, present := os.LookupEnv(envVar)
 	if !present {
 		return nil, false
 	}
 
-	var err error
-	overrides, err = parsePreviousImageVersionOverrides(envVal, t)
+	images, err := parsePreviousImageVersionOverrides(envVal, t)
 	require.NoError(t, err)
-	return overrides, true
+	for image, mapper := range images {
+		images[image] = e2emimir.ChainFlagMappers(mapper, defaultPreviousVersionGlobalOverrides)
+	}
+	return images, true
 }
 
 func parsePreviousImageVersionOverrides(env string, logger testingLogger) (map[string]e2emimir.FlagMapper, error) {
@@ -851,78 +825,43 @@ func TestParsePreviousImageVersionOverrides(t *testing.T) {
 }
 
 func TestDowngradeVersionImages(t *testing.T) {
-	setEnv := func(t *testing.T, previous, downgrade, extra *string) {
-		for name, value := range map[string]*string{"MIMIR_PREVIOUS_IMAGES": previous, "MIMIR_DOWNGRADE_IMAGES": downgrade, "MIMIR_EXTRA_DOWNGRADE_IMAGES": extra} {
-			t.Setenv(name, "")
-			if value == nil {
-				require.NoError(t, os.Unsetenv(name))
-			} else {
-				t.Setenv(name, *value)
-			}
-		}
-	}
-	str := func(s string) *string { return &s }
-	imageNames := func(images map[string]e2emimir.FlagMapper) []string {
-		names := make([]string, 0, len(images))
-		for name := range images {
-			names = append(names, name)
-		}
-		return names
+	for _, name := range []string{"MIMIR_PREVIOUS_IMAGES", "MIMIR_DOWNGRADE_IMAGES"} {
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
 	}
 
-	t.Run("defaults when neither variable is set", func(t *testing.T) {
-		setEnv(t, nil, nil, nil)
-		require.ElementsMatch(t, imageNames(DefaultDowngradeVersionImages), imageNames(downgradeVersionImages(t)))
+	t.Run("only the pinned stable release by default", func(t *testing.T) {
+		images := downgradeVersionImages(t)
+		require.Len(t, images, 1)
+		require.NotNil(t, images[stableReleaseImage])
 	})
 
-	t.Run("no images when only MIMIR_PREVIOUS_IMAGES is set", func(t *testing.T) {
-		setEnv(t, str("{}"), nil, nil)
+	t.Run("custom upgrade targets do not opt into downgrades", func(t *testing.T) {
+		for _, value := range []string{"", "{}", "previous"} {
+			t.Setenv("MIMIR_PREVIOUS_IMAGES", value)
+			require.Empty(t, downgradeVersionImages(t))
+		}
+	})
+
+	t.Run("upgrade and downgrade targets are independent", func(t *testing.T) {
+		t.Setenv("MIMIR_PREVIOUS_IMAGES", "previous")
+		t.Setenv("MIMIR_DOWNGRADE_IMAGES", "first,second")
+		images := downgradeVersionImages(t)
+		require.Len(t, images, 2)
+		require.Contains(t, images, "first")
+		require.Contains(t, images, "second")
+		require.Contains(t, previousVersionImages(t), "previous")
+	})
+
+	t.Run("explicit empty list disables downgrades only", func(t *testing.T) {
+		t.Setenv("MIMIR_DOWNGRADE_IMAGES", "{}")
 		require.Empty(t, downgradeVersionImages(t))
-
-		setEnv(t, str("grafana/mimir:1.0.0"), nil, nil)
-		require.Empty(t, downgradeVersionImages(t))
+		require.Contains(t, previousVersionImages(t), stableReleaseImage)
 	})
 
-	t.Run("MIMIR_DOWNGRADE_IMAGES wins", func(t *testing.T) {
-		setEnv(t, str("{}"), str("grafana/mimir:1.0.0,grafana/mimir:1.1.0"), nil)
-		require.ElementsMatch(t, []string{"grafana/mimir:1.0.0", "grafana/mimir:1.1.0"}, imageNames(downgradeVersionImages(t)))
-
-		setEnv(t, nil, str("{}"), nil)
-		require.Empty(t, downgradeVersionImages(t))
-	})
-
-	t.Run("upgrade images ignore MIMIR_DOWNGRADE_IMAGES and MIMIR_EXTRA_DOWNGRADE_IMAGES", func(t *testing.T) {
-		setEnv(t, nil, str("grafana/mimir:1.0.0"), str("grafana/mimir:1.1.0"))
-		require.ElementsMatch(t, imageNames(DefaultPreviousVersionImages), imageNames(previousVersionImages(t)))
-	})
-
-	t.Run("MIMIR_EXTRA_DOWNGRADE_IMAGES adds to the defaults", func(t *testing.T) {
-		setEnv(t, nil, nil, str("grafana/mimir:1.0.0,grafana/mimir:1.1.0"))
-		require.ElementsMatch(t, append(imageNames(DefaultDowngradeVersionImages), "grafana/mimir:1.0.0", "grafana/mimir:1.1.0"), imageNames(downgradeVersionImages(t)))
-
-		// The defaults must not be modified by the merge.
-		setEnv(t, nil, nil, nil)
-		require.ElementsMatch(t, imageNames(DefaultDowngradeVersionImages), imageNames(downgradeVersionImages(t)))
-	})
-
-	t.Run("an empty MIMIR_EXTRA_DOWNGRADE_IMAGES adds nothing", func(t *testing.T) {
-		setEnv(t, nil, nil, str(""))
-		require.ElementsMatch(t, imageNames(DefaultDowngradeVersionImages), imageNames(downgradeVersionImages(t)))
-	})
-
-	t.Run("MIMIR_EXTRA_DOWNGRADE_IMAGES adds to MIMIR_DOWNGRADE_IMAGES", func(t *testing.T) {
-		setEnv(t, nil, str("grafana/mimir:1.0.0"), str("grafana/mimir:1.1.0"))
-		require.ElementsMatch(t, []string{"grafana/mimir:1.0.0", "grafana/mimir:1.1.0"}, imageNames(downgradeVersionImages(t)))
-	})
-
-	t.Run("MIMIR_EXTRA_DOWNGRADE_IMAGES is the only list when only MIMIR_PREVIOUS_IMAGES is set", func(t *testing.T) {
-		setEnv(t, str("grafana/mimir:1.0.0"), nil, str("grafana/mimir:1.1.0"))
-		require.Equal(t, []string{"grafana/mimir:1.1.0"}, imageNames(downgradeVersionImages(t)))
-	})
-
-	t.Run("MIMIR_EXTRA_DOWNGRADE_IMAGES accepts flag mappers", func(t *testing.T) {
-		setEnv(t, nil, nil, str(`{"grafana/mimir:1.1.0": [{"remove": ["-new-flag"]}]}`))
-		mapper := downgradeVersionImages(t)["grafana/mimir:1.1.0"]
+	t.Run("downgrade targets accept per-image flag mappings", func(t *testing.T) {
+		t.Setenv("MIMIR_DOWNGRADE_IMAGES", `{"older": [{"remove": ["-new-flag"]}]}`)
+		mapper := downgradeVersionImages(t)["older"]
 		require.NotNil(t, mapper)
 		require.Equal(t, map[string]string{"-old-flag": "1"}, mapper(map[string]string{"-old-flag": "1", "-new-flag": "2"}))
 	})
