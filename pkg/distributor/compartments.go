@@ -202,31 +202,37 @@ func keepItemsOfReadCompartment(series *mimirpb.TimeSeries, compartment int, com
 	})
 }
 
-// seriesReadCompartment returns the read compartment of series. The series must have been split by
-// splitSeriesByReadCompartment, so all its timestamps route it to the same read compartment. A series
-// without samples, histograms and exemplars uses the compartment epoch of now, in milliseconds.
-func seriesReadCompartment(routers *compartments.EpochRouters, userID string, series *mimirpb.TimeSeries, now int64) int {
-	t := now
+// seriesTimestamp returns the timestamp of the first sample, histogram or exemplar of series. After
+// splitSeriesByReadCompartment, all the timestamps of a series route it to the same read compartment, so
+// the first timestamp is sufficient. It returns false when series has no samples, histograms and
+// exemplars.
+func seriesTimestamp(series *mimirpb.TimeSeries) (int64, bool) {
 	switch {
 	case len(series.Samples) > 0:
-		t = series.Samples[0].TimestampMs
+		return series.Samples[0].TimestampMs, true
 	case len(series.Histograms) > 0:
-		t = series.Histograms[0].Timestamp
+		return series.Histograms[0].Timestamp, true
 	case len(series.Exemplars) > 0:
-		t = series.Exemplars[0].TimestampMs
+		return series.Exemplars[0].TimestampMs, true
 	}
+	return 0, false
+}
 
+// seriesReadCompartment returns the read compartment of the series with the labels seriesLabels at the
+// timestamp t.
+func seriesReadCompartment(routers *compartments.EpochRouters, userID string, seriesLabels []mimirpb.LabelAdapter, t int64) int {
 	// UnsafeMetricNameFromLabelAdapters returns a reference into the pooled request buffer. It is
 	// safe here because CompartmentForSeries only hashes the string and never retains it. A missing
 	// __name__ yields an empty metric name, which deterministically maps to a compartment.
-	metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(series.Labels)
-	return routers.RouterAt(t).CompartmentForSeries(userID, metricName, series.Labels)
+	metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(seriesLabels)
+	return routers.RouterAt(t).CompartmentForSeries(userID, metricName, seriesLabels)
 }
 
 // getCompartmentTokensForWriteRequest groups the request's series and metadata by read compartment,
 // computing the partition-ring token of each item. It is only called when compartments are enabled
-// (topicRouter is never nil). The series must have been split by splitSeriesByReadCompartment.
-// Metadata has no timestamp, so it uses the compartment epoch of the current time.
+// (topicRouter is never nil). The series must have been split by splitSeriesByReadCompartment. A series
+// without samples, histograms and exemplars has nothing to write, so it is in no group. Metadata has no
+// timestamp, so it uses the compartment epoch of the current time.
 //
 // It returns the grouped tokens and the index at which metadata starts in the combined series+metadata
 // index space (i.e. len(req.Timeseries)).
@@ -242,7 +248,11 @@ func getCompartmentTokensForWriteRequest(topicRouter *compartments.TopicRouter, 
 	}
 
 	for i, ts := range req.Timeseries {
-		ct := &byCompartment[seriesReadCompartment(routers, userID, ts.TimeSeries, now)]
+		t, ok := seriesTimestamp(ts.TimeSeries)
+		if !ok {
+			continue
+		}
+		ct := &byCompartment[seriesReadCompartment(routers, userID, ts.Labels, t)]
 		ct.indexes = append(ct.indexes, i)
 		ct.tokens = append(ct.tokens, tokenForLabels(userID, ts.Labels))
 	}
@@ -278,11 +288,11 @@ var groupSeriesHashesScratchPool = sync.Pool{
 
 // groupSeriesHashesByReadCompartment groups seriesHashes by the read compartment of each series in
 // timeseries. The series must have been split by splitSeriesByReadCompartment. A series without
-// samples, histograms and exemplars uses the compartment epoch of now, in milliseconds. Each group is
-// treated by the usage-tracker client as a separate user. The groups are ordered by ascending
+// samples, histograms and exemplars is in no group, because the ingesters do not create it. Each group
+// is treated by the usage-tracker client as a separate user. The groups are ordered by ascending
 // compartment ID and share one backing array for the hashes. It also returns the read compartment of
 // each group.
-func groupSeriesHashesByReadCompartment(routers *compartments.EpochRouters, compartmentsCfg compartments.Config, userID string, metadata tenant.Metadata, timeseries []mimirpb.PreallocTimeseries, seriesHashes []uint64, now int64) (seriesHashesByReadCompartment []usagetrackerclient.UserSeries, readCompartments []int) {
+func groupSeriesHashesByReadCompartment(routers *compartments.EpochRouters, compartmentsCfg compartments.Config, userID string, metadata tenant.Metadata, timeseries []mimirpb.PreallocTimeseries, seriesHashes []uint64) (seriesHashesByReadCompartment []usagetrackerclient.UserSeries, readCompartments []int) {
 	numCompartments := compartmentsCfg.Read.NumCompartments
 
 	scratch := groupSeriesHashesScratchPool.Get().(*groupSeriesHashesScratch)
@@ -295,7 +305,11 @@ func groupSeriesHashesByReadCompartment(routers *compartments.EpochRouters, comp
 	// compartment.
 	clear(offsets)
 	for i, ts := range timeseries {
-		compartment := seriesReadCompartment(routers, userID, ts.TimeSeries, now)
+		t, ok := seriesTimestamp(ts.TimeSeries)
+		if !ok {
+			continue
+		}
+		compartment := seriesReadCompartment(routers, userID, ts.Labels, t)
 		seriesCompartments[i] = uint8(compartment)
 		offsets[compartment]++
 	}
@@ -322,6 +336,9 @@ func groupSeriesHashesByReadCompartment(routers *compartments.EpochRouters, comp
 	// Write each series hash into the next free slot of its compartment. Within a compartment the
 	// hashes keep the order of the original request.
 	for i, hash := range seriesHashes {
+		if _, ok := seriesTimestamp(timeseries[i].TimeSeries); !ok {
+			continue
+		}
 		compartment := seriesCompartments[i]
 		hashes[offsets[compartment]] = hash
 		offsets[compartment]++
@@ -339,9 +356,10 @@ type readCompartmentSeriesHash struct {
 // filterOutRejectedSeriesInReadCompartments is like filterOutRejectedSeries, but it filters out a series
 // only when its hash is rejected in the read compartment of the series, because the parts of a split
 // series have the same hash in different read compartments. rejectedHashesByReadCompartment[i] holds the
-// hashes rejected in the read compartment readCompartments[i]. routers and now must be the ones that
-// grouped the series hashes by read compartment, so that each series is in the same read compartment.
-func filterOutRejectedSeriesInReadCompartments(req *mimirpb.WriteRequest, seriesHashes []uint64, readCompartments []int, rejectedHashesByReadCompartment [][]uint64, routers *compartments.EpochRouters, userID string, now int64) int {
+// hashes rejected in the read compartment readCompartments[i]. routers must be the routers that grouped
+// the series hashes by read compartment, so that each series is in the same read compartment. A series
+// without samples, histograms and exemplars is not tracked, so it is never filtered out.
+func filterOutRejectedSeriesInReadCompartments(req *mimirpb.WriteRequest, seriesHashes []uint64, readCompartments []int, rejectedHashesByReadCompartment [][]uint64, routers *compartments.EpochRouters, userID string) int {
 	rejectedSeriesHashes := make(map[readCompartmentSeriesHash]struct{})
 	for i, hashes := range rejectedHashesByReadCompartment {
 		for _, hash := range hashes {
@@ -352,8 +370,12 @@ func filterOutRejectedSeriesInReadCompartments(req *mimirpb.WriteRequest, series
 	discardedSamples := 0
 	o := 0
 	for i := range req.Timeseries {
-		compartment := seriesReadCompartment(routers, userID, req.Timeseries[i].TimeSeries, now)
-		if _, isRejected := rejectedSeriesHashes[readCompartmentSeriesHash{readCompartment: compartment, seriesHash: seriesHashes[i]}]; !isRejected {
+		isRejected := false
+		if t, ok := seriesTimestamp(req.Timeseries[i].TimeSeries); ok {
+			compartment := seriesReadCompartment(routers, userID, req.Timeseries[i].Labels, t)
+			_, isRejected = rejectedSeriesHashes[readCompartmentSeriesHash{readCompartment: compartment, seriesHash: seriesHashes[i]}]
+		}
+		if !isRejected {
 			req.Timeseries[o] = req.Timeseries[i]
 			o++
 			continue

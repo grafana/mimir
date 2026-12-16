@@ -64,6 +64,8 @@ goes to. When the max series limit of one read compartment rejects the series, o
 read compartment is dropped.
 
 Metadata has no timestamp, so the distributor routes it with the compartment epoch of the current time.
+A series without samples, histograms and exemplars has no timestamp and nothing to write. The distributor
+does not write it, and the max series limit does not count it.
 
 During a migration compartment epoch, each metric name has two possible read compartments: the read
 compartment for the old number and the read compartment for the new number. When the two are the same,

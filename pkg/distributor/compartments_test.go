@@ -103,6 +103,24 @@ func TestGetCompartmentTokensForWriteRequest(t *testing.T) {
 		assert.Equal(t, 1, total)
 	})
 
+	t.Run("series without samples, histograms and exemplars are in no compartment", func(t *testing.T) {
+		emptySeriesReq := &mimirpb.WriteRequest{
+			Timeseries: []mimirpb.PreallocTimeseries{
+				makeTimeseries([]string{model.MetricNameLabel, "metric_a"}, nil, nil, nil),
+				makeTimeseries([]string{model.MetricNameLabel, "metric_b"}, makeSamples(1000, 1), nil, nil),
+			},
+			Metadata: []*mimirpb.MetricMetadata{{MetricFamilyName: "metric_a", Type: mimirpb.COUNTER}},
+		}
+
+		cts, _ := getCompartmentTokensForWriteRequest(compartmentsTestRouter(3), compartmentsTestStaticRouters(3), userID, emptySeriesReq)
+
+		var indexes []int
+		for _, ct := range cts {
+			indexes = append(indexes, ct.indexes...)
+		}
+		assert.ElementsMatch(t, []int{1, 2}, indexes)
+	})
+
 	t.Run("series use the compartment epoch of their timestamps and metadata uses the compartment epoch of the current time", func(t *testing.T) {
 		// The compartment epoch with 3 read compartments starts at the last full hour, so it contains the
 		// current time.
@@ -172,8 +190,7 @@ func TestSplitSeriesByReadCompartment(t *testing.T) {
 			expectedCompartments: []int{0},
 		},
 		"a series without samples, histograms and exemplars is not split": {
-			series:               []seriesItems{{metricName: movingMetric}},
-			expectedCompartments: []int{2},
+			series: []seriesItems{{metricName: movingMetric}},
 		},
 		"a series is split into the read compartments of the compartment epochs of its timestamps": {
 			series: []seriesItems{{
@@ -249,10 +266,14 @@ func TestSplitSeriesByReadCompartment(t *testing.T) {
 
 			splitSeriesByReadCompartment(routers, userID, &unmarshalled.WriteRequest)
 
+			expectedSeries := testData.expectedSeries
+			if expectedSeries == nil {
+				expectedSeries = testData.series
+			}
+
 			// All the timestamps of a series route it to the read compartment of the series.
-			require.Len(t, unmarshalled.Timeseries, len(testData.expectedCompartments))
+			require.Len(t, unmarshalled.Timeseries, len(expectedSeries))
 			for i, ts := range unmarshalled.Timeseries {
-				assert.Equal(t, testData.expectedCompartments[i], seriesReadCompartment(routers, userID, ts.TimeSeries, with3ReadCompartments))
 				items := seriesItemsOf(t, ts.TimeSeries)
 				for _, timestamp := range slices.Concat(items.sampleTimestamps, items.histogramTimestamps, items.exemplarTimestamps) {
 					assert.Equal(t, testData.expectedCompartments[i], routers.RouterAt(timestamp).CompartmentForSeries(userID, items.metricName, ts.Labels))
@@ -267,11 +288,6 @@ func TestSplitSeriesByReadCompartment(t *testing.T) {
 			var actualSeries []seriesItems
 			for _, ts := range result.Timeseries {
 				actualSeries = append(actualSeries, seriesItemsOf(t, ts.TimeSeries))
-			}
-
-			expectedSeries := testData.expectedSeries
-			if expectedSeries == nil {
-				expectedSeries = testData.series
 			}
 			assert.Equal(t, expectedSeries, actualSeries)
 		})
@@ -462,12 +478,11 @@ func TestGroupSeriesHashesByReadCompartment(t *testing.T) {
 
 	routers := compartmentsTestStaticRouters(numCompartments)
 	compartmentsCfg := compartments.Config{Read: compartments.ReadConfig{NumCompartments: numCompartments}}
-	now := time.Now().UnixMilli()
-	groups, readCompartments := groupSeriesHashesByReadCompartment(routers, compartmentsCfg, userID, metadata, timeseries, seriesHashes, now)
+	groups, readCompartments := groupSeriesHashesByReadCompartment(routers, compartmentsCfg, userID, metadata, timeseries, seriesHashes)
 	assert.Equal(t, expectedGroups, groups)
 	assert.Equal(t, expectedReadCompartments, readCompartments)
 	// The second call can get the scratch buffers that the first call returned to the pool.
-	groups, readCompartments = groupSeriesHashesByReadCompartment(routers, compartmentsCfg, userID, metadata, timeseries, seriesHashes, now)
+	groups, readCompartments = groupSeriesHashesByReadCompartment(routers, compartmentsCfg, userID, metadata, timeseries, seriesHashes)
 	assert.Equal(t, expectedGroups, groups)
 	assert.Equal(t, expectedReadCompartments, readCompartments)
 }
@@ -479,10 +494,8 @@ func TestGroupSeriesHashesByReadCompartment_CompartmentEpochs(t *testing.T) {
 	metricName := compartmentsTestMetricName(t, userID, 1, 2)
 
 	// The parts of a split series have the same hash. Each part is tracked in its read compartment. A
-	// series without samples, histograms and exemplars uses the compartment epoch of now, which has 2
-	// read compartments.
+	// series without samples, histograms and exemplars is not tracked.
 	const hash, hashWithoutSamples = 100, 200
-	now := migrationTo2Start.Add(time.Hour).UnixMilli()
 	timeseries := []mimirpb.PreallocTimeseries{
 		seriesItems{metricName: metricName, sampleTimestamps: []int64{migrationTo2Start.Add(-time.Minute).UnixMilli()}}.timeseries(),
 		seriesItems{metricName: metricName, sampleTimestamps: []int64{migrationTo2Start.UnixMilli()}}.timeseries(),
@@ -491,12 +504,12 @@ func TestGroupSeriesHashesByReadCompartment_CompartmentEpochs(t *testing.T) {
 	}
 	expectedGroups := []usagetrackerclient.UserSeries{
 		{UserID: userID + ":rc=0:source=test", Series: []uint64{hash}},
-		{UserID: userID + ":rc=1:source=test", Series: []uint64{hash, hashWithoutSamples}},
+		{UserID: userID + ":rc=1:source=test", Series: []uint64{hash}},
 		{UserID: userID + ":rc=2:source=test", Series: []uint64{hash}},
 	}
 
 	compartmentsCfg := compartments.Config{Read: compartments.ReadConfig{NumCompartments: 3}}
-	groups, readCompartments := groupSeriesHashesByReadCompartment(compartmentsTestEpochRouters(migrationTo2Start), compartmentsCfg, userID, metadata, timeseries, []uint64{hash, hash, hash, hashWithoutSamples}, now)
+	groups, readCompartments := groupSeriesHashesByReadCompartment(compartmentsTestEpochRouters(migrationTo2Start), compartmentsCfg, userID, metadata, timeseries, []uint64{hash, hash, hash, hashWithoutSamples})
 	assert.Equal(t, expectedGroups, groups)
 	assert.Equal(t, []int{0, 1, 2}, readCompartments)
 }
@@ -505,7 +518,6 @@ func TestFilterOutRejectedSeriesInReadCompartments(t *testing.T) {
 	const userID = "user-1"
 	migrationTo2Start := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
 	routers := compartmentsTestEpochRouters(migrationTo2Start)
-	now := migrationTo2Start.Add(3 * time.Hour).UnixMilli()
 
 	// movingMetric moves to read compartment 1 at the migration to 2 read compartments. stayingMetric is
 	// always in read compartment 0.
@@ -515,11 +527,12 @@ func TestFilterOutRejectedSeriesInReadCompartments(t *testing.T) {
 	migrationTo2 := migrationTo2Start.UnixMilli()
 
 	// The series of movingMetric is split into a part in read compartment 0 and a part in read
-	// compartment 1. Both parts have the same hash.
-	const movingHash, stayingHash = 100, 200
+	// compartment 1. Both parts have the same hash. emptySeries has no samples, histograms and exemplars.
+	const movingHash, stayingHash, emptyHash = 100, 200, 300
 	movingPartIn0 := seriesItems{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment, with1ReadCompartment + 1}}
 	stayingSeries := seriesItems{metricName: stayingMetric, sampleTimestamps: []int64{with1ReadCompartment}}
 	movingPartIn1 := seriesItems{metricName: movingMetric, sampleTimestamps: []int64{migrationTo2}, histogramTimestamps: []int64{migrationTo2 + 1}}
+	emptySeries := seriesItems{metricName: stayingMetric + "_empty"}
 	readCompartments := []int{0, 1}
 
 	testCases := map[string]struct {
@@ -529,35 +542,42 @@ func TestFilterOutRejectedSeriesInReadCompartments(t *testing.T) {
 	}{
 		"a hash rejected in read compartment 1 filters out only the part in read compartment 1": {
 			rejectedHashesByReadCompartment: [][]uint64{nil, {movingHash}},
-			expectedSeries:                  []seriesItems{movingPartIn0, stayingSeries},
+			expectedSeries:                  []seriesItems{movingPartIn0, stayingSeries, emptySeries},
 			expectedDiscardedSamples:        2,
 		},
 		"a hash rejected in read compartment 0 filters out only the part in read compartment 0": {
 			rejectedHashesByReadCompartment: [][]uint64{{movingHash}, nil},
-			expectedSeries:                  []seriesItems{stayingSeries, movingPartIn1},
+			expectedSeries:                  []seriesItems{stayingSeries, movingPartIn1, emptySeries},
 			expectedDiscardedSamples:        2,
 		},
 		"a hash rejected in both read compartments filters out both parts": {
 			rejectedHashesByReadCompartment: [][]uint64{{movingHash}, {movingHash}},
-			expectedSeries:                  []seriesItems{stayingSeries},
+			expectedSeries:                  []seriesItems{stayingSeries, emptySeries},
 			expectedDiscardedSamples:        4,
 		},
 		"a hash rejected in a read compartment without the series does not filter out the series": {
 			rejectedHashesByReadCompartment: [][]uint64{nil, {stayingHash}},
-			expectedSeries:                  []seriesItems{movingPartIn0, stayingSeries, movingPartIn1},
+			expectedSeries:                  []seriesItems{movingPartIn0, stayingSeries, movingPartIn1, emptySeries},
+			expectedDiscardedSamples:        0,
+		},
+		"a series without samples, histograms and exemplars is never filtered out": {
+			rejectedHashesByReadCompartment: [][]uint64{{emptyHash}, {emptyHash}},
+			expectedSeries:                  []seriesItems{movingPartIn0, stayingSeries, movingPartIn1, emptySeries},
 			expectedDiscardedSamples:        0,
 		},
 	}
 
 	for testName, testData := range testCases {
 		t.Run(testName, func(t *testing.T) {
-			req := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{movingPartIn0.timeseries(), stayingSeries.timeseries(), movingPartIn1.timeseries()}}
-			seriesHashes := []uint64{movingHash, stayingHash, movingHash}
+			req := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{movingPartIn0.timeseries(), stayingSeries.timeseries(), movingPartIn1.timeseries(), emptySeries.timeseries()}}
+			seriesHashes := []uint64{movingHash, stayingHash, movingHash, emptyHash}
 			for i, expectedCompartment := range []int{0, 0, 1} {
-				require.Equal(t, expectedCompartment, seriesReadCompartment(routers, userID, req.Timeseries[i].TimeSeries, now))
+				timestamp, ok := seriesTimestamp(req.Timeseries[i].TimeSeries)
+				require.True(t, ok)
+				require.Equal(t, expectedCompartment, seriesReadCompartment(routers, userID, req.Timeseries[i].Labels, timestamp))
 			}
 
-			discardedSamples := filterOutRejectedSeriesInReadCompartments(req, seriesHashes, readCompartments, testData.rejectedHashesByReadCompartment, routers, userID, now)
+			discardedSamples := filterOutRejectedSeriesInReadCompartments(req, seriesHashes, readCompartments, testData.rejectedHashesByReadCompartment, routers, userID)
 
 			assert.Equal(t, testData.expectedDiscardedSamples, discardedSamples)
 			var actualSeries []seriesItems

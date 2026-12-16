@@ -1940,18 +1940,17 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 
 			// When compartments are enabled, rejectedHashesByReadCompartment[i] holds the hashes rejected in
 			// the read compartment readCompartments[i]. The grouping and the filtering of the series use the
-			// same routers and now, so that they find the same read compartment for each series.
+			// same routers, so that they find the same read compartment for each series.
 			routers                         *compartments.EpochRouters
-			now                             int64
 			readCompartments                []int
 			rejectedHashesByReadCompartment [][]uint64
 		)
 		if !d.cfg.Compartments.Enabled {
 			trackedAsync, rejectedHashes, err = d.trackTenantSeries(ctx, limitsKey, seriesHashes)
 		} else {
-			routers, now = d.compartmentRouters(), time.Now().UnixMilli()
+			routers = d.compartmentRouters()
 			var seriesHashesByReadCompartment []usagetrackerclient.UserSeries
-			seriesHashesByReadCompartment, readCompartments = groupSeriesHashesByReadCompartment(routers, d.cfg.Compartments, userID, metadata, req.Timeseries, seriesHashes, now)
+			seriesHashesByReadCompartment, readCompartments = groupSeriesHashesByReadCompartment(routers, d.cfg.Compartments, userID, metadata, req.Timeseries, seriesHashes)
 			trackedAsync, rejectedHashesByReadCompartment, err = d.trackReadCompartmentSeries(ctx, seriesHashesByReadCompartment)
 		}
 		if err != nil {
@@ -1983,7 +1982,7 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 				numRejectedSeries += len(hashes)
 			}
 			if numRejectedSeries > 0 {
-				discardedSamples = filterOutRejectedSeriesInReadCompartments(req, seriesHashes, readCompartments, rejectedHashesByReadCompartment, routers, userID, now)
+				discardedSamples = filterOutRejectedSeriesInReadCompartments(req, seriesHashes, readCompartments, rejectedHashesByReadCompartment, routers, userID)
 				activeSeriesLimitedErr = newActiveSeriesLimitedInReadCompartmentsError(totalTimeseries, numRejectedSeries, d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedSamples))
 			}
 		}
