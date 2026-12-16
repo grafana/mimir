@@ -53,14 +53,7 @@ func planPostingGroups(ctx context.Context, ms []*labels.Matcher, reader indexhe
 	hasIntersecting := false
 	for _, m := range ms {
 		g := toRawPostingGroup(m)
-		var values []string
-		if !g.isLazy {
-			values = make([]string, len(g.keys))
-			for i, key := range g.keys {
-				values[i] = key.Value
-			}
-		}
-		estimate, supported, err := estimator.EstimatePostings(ctx, g.labelName, g.prefix, values)
+		estimate, supported, err := estimator.EstimatePostings(ctx, g.labelName, g.prefix, g.values)
 		if err != nil {
 			return nil, nil, err
 		}

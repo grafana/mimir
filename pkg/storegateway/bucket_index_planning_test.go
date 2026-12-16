@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -132,5 +133,49 @@ func BenchmarkPostingsPlanning(b *testing.B) {
 				})
 			}
 		})
+	}
+}
+
+func TestPlanPostingGroups_V4SetMatcherReadsEachPageOnce(t *testing.T) {
+	r, b := newPostingsPlanningFixture(t, index.FormatV4)
+	var values []string
+	for i := range 32 {
+		values = append(values, fmt.Sprintf("pod-%04d", i))
+	}
+	for _, tc := range []struct {
+		name    string
+		values  []string
+		pages   int64
+		matches []string
+	}{
+		{"single page", values, 1, values},
+		{"interleaved pages and missing values", []string{"pod-0065", "pod-0001", "pod-0064", "pod-0002", "pod-0001a", "pod-9999"}, 2, []string{"pod-0001", "pod-0002", "pod-0064", "pod-0065"}},
+	} {
+		for _, typ := range []labels.MatchType{labels.MatchRegexp, labels.MatchNotRegexp} {
+			t.Run(tc.name+typ.String(), func(t *testing.T) {
+				m := labels.MustNewMatcher(typ, "pod", strings.Join(tc.values, "|"))
+				require.Len(t, m.SetMatches(), len(tc.values))
+				b.requests.Store(0)
+				groups, pending, err := planPostingGroups(t.Context(), []*labels.Matcher{m}, r, worstCaseFetchedDataStrategy{1})
+				require.NoError(t, err)
+				require.Empty(t, pending)
+				wantReads := tc.pages
+				if typ == labels.MatchNotRegexp {
+					wantReads++ // The all-postings page.
+				}
+				require.Equal(t, wantReads, b.requests.Load())
+				require.NotEmpty(t, groups)
+				g := groups[0]
+				require.Equal(t, typ == labels.MatchNotRegexp, g.isSubtract)
+				require.Len(t, g.keys, len(tc.matches))
+				require.Len(t, g.offsets, len(tc.matches))
+				for i, k := range g.keys {
+					require.Equal(t, labels.Label{Name: "pod", Value: tc.matches[i]}, k)
+					off, err := r.PostingsOffset(t.Context(), "pod", k.Value)
+					require.NoError(t, err)
+					require.Equal(t, off, g.offsets[i])
+				}
+			})
+		}
 	}
 }

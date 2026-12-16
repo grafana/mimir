@@ -580,3 +580,16 @@ func (r *LazyBinaryReader) EstimatePostings(ctx context.Context, name, prefix st
 	}
 	return streamindex.PostingsEstimate{}, false, ctx.Err()
 }
+
+// PostingsOffsetsForValues holds the reader open for the entire batch.
+func (r *LazyBinaryReader) PostingsOffsetsForValues(ctx context.Context, name string, values []string) ([]streamindex.PostingListOffset, bool, error) {
+	shared, err := r.getOrLoadReader(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	defer shared.release()
+	if batch, ok := shared.reader.(streamindex.PostingsBatchReader); ok {
+		return batch.PostingsOffsetsForValues(ctx, name, values)
+	}
+	return nil, false, ctx.Err()
+}
