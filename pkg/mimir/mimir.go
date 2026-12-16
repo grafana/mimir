@@ -315,18 +315,17 @@ func (c *Config) Validate(log log.Logger) error {
 				return fmt.Errorf("when compartments are enabled, -ingest-storage.kafka.topic must contain the %q placeholder for the distributor and query-frontend", compartments.ReadCompartmentIDPlaceholder)
 			}
 		}
-		// The ingester consumes its partition from every write compartment's Kafka cluster, and the
-		// query-frontend monitors the last produced offsets of every write compartment's Kafka cluster,
-		// both resolving each configured address per write compartment. With more than one write
-		// compartment and an address without the placeholder, every compartment resolves to the same
-		// cluster: the ingester would consume each partition once per write compartment and duplicate
-		// samples, and the query-frontend would monitor the same cluster repeatedly. A single write
-		// compartment (or other components, like the distributor, that target just one cluster) doesn't
-		// need the placeholder.
-		if (c.isIngesterEnabled() || c.isQueryFrontendEnabled()) && c.Compartments.Write.NumCompartments > 1 {
+		// The ingester, the block-builder and the block-builder-scheduler consume each partition from every write
+		// compartment's Kafka cluster, and the query-frontend monitors the last produced offsets of every write
+		// compartment's Kafka cluster, all resolving each configured address per write compartment. With more
+		// than one write compartment and an address without the placeholder, every compartment resolves to the
+		// same cluster: the consumers would consume each partition once per write compartment and duplicate
+		// samples, and the query-frontend would monitor the same cluster repeatedly. A single write compartment
+		// (or other components, like the distributor, that target just one cluster) doesn't need the placeholder.
+		if (c.isIngesterEnabled() || c.isQueryFrontendEnabled() || c.isModuleExplicitlyTargeted(BlockBuilder) || c.isModuleExplicitlyTargeted(BlockBuilderScheduler)) && c.Compartments.Write.NumCompartments > 1 {
 			for _, addr := range c.IngestStorage.KafkaConfig.Address {
 				if !strings.Contains(addr, compartments.WriteCompartmentIDPlaceholder) {
-					return fmt.Errorf("when compartments are enabled with more than one write compartment, every -ingest-storage.kafka.address must contain the %q placeholder for the ingester and query-frontend", compartments.WriteCompartmentIDPlaceholder)
+					return fmt.Errorf("when compartments are enabled with more than one write compartment, every -ingest-storage.kafka.address must contain the %q placeholder for the ingester, query-frontend, block-builder and block-builder-scheduler", compartments.WriteCompartmentIDPlaceholder)
 				}
 			}
 		}
