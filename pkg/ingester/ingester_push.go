@@ -672,7 +672,8 @@ func (i *Ingester) pushSamplesToAppender(
 		// To find out if any sample was added to this series, we keep old value.
 		oldSucceededSamplesCount := stats.succeededSamplesCount
 
-		ingestCreatedTimestamp := ts.CreatedTimestamp > 0
+		// Only try to append a start timestamp zero sample once per series.
+		ingestStartTimestamp := true
 
 		for _, s := range ts.Samples {
 			var err error
@@ -686,13 +687,18 @@ func (i *Ingester) pushSamplesToAppender(
 				continue
 			}
 
-			if ingestCreatedTimestamp && ts.CreatedTimestamp < s.TimestampMs && (!nativeHistogramsIngestionEnabled || len(ts.Histograms) == 0 || ts.Histograms[0].Timestamp >= s.TimestampMs) {
+			// Prefer the per-sample start timestamp and fall back to the per-series created timestamp written by older distributors.
+			startTimestamp := s.StartTimestamp
+			if startTimestamp == 0 {
+				startTimestamp = ts.CreatedTimestamp
+			}
+			if ingestStartTimestamp && startTimestamp > 0 && startTimestamp < s.TimestampMs && (!nativeHistogramsIngestionEnabled || len(ts.Histograms) == 0 || ts.Histograms[0].Timestamp >= s.TimestampMs) {
 				if ref != 0 {
-					_, err = app.Append(ref, copiedLabels, 0, ts.CreatedTimestamp, 0, nil, nil, zeroSampleOptions)
+					_, err = app.Append(ref, copiedLabels, 0, startTimestamp, 0, nil, nil, zeroSampleOptions)
 				} else {
 					// Copy the label set because both TSDB and the active series tracker may retain it.
 					copiedLabels = mimirpb.CopyLabels(nonCopiedLabels)
-					ref, err = app.Append(0, copiedLabels, 0, ts.CreatedTimestamp, 0, nil, nil, zeroSampleOptions)
+					ref, err = app.Append(0, copiedLabels, 0, startTimestamp, 0, nil, nil, zeroSampleOptions)
 				}
 				if err == nil {
 					stats.succeededSamplesCount++
@@ -703,9 +709,9 @@ func (i *Ingester) pushSamplesToAppender(
 					// samples. Thus we ignore if zero sample would cause duplicate.
 					// We also ignore out of order sample as created timestamp is out of order most of the time,
 					// except when written before the first sample.
-					errProcessor.ProcessErr(err, ts.CreatedTimestamp, ts.Labels)
+					errProcessor.ProcessErr(err, startTimestamp, ts.Labels)
 				}
-				ingestCreatedTimestamp = false // Only try to append created timestamp once per series.
+				ingestStartTimestamp = false
 			}
 
 			// If the cached reference exists, we try to use it.
@@ -757,14 +763,18 @@ func (i *Ingester) pushSamplesToAppender(
 					ih = mimirpb.FromHistogramProtoToHistogram(&h)
 				}
 
-				if ingestCreatedTimestamp && ts.CreatedTimestamp < h.Timestamp {
+				startTimestamp := h.StartTimestamp
+				if startTimestamp == 0 {
+					startTimestamp = ts.CreatedTimestamp
+				}
+				if ingestStartTimestamp && startTimestamp > 0 && startTimestamp < h.Timestamp {
 					zih, zfh := mimir_tsdb.ZeroHistogramFor(ih, fh)
 					if ref != 0 {
-						_, err = app.Append(ref, copiedLabels, 0, ts.CreatedTimestamp, 0, zih, zfh, zeroSampleOptions)
+						_, err = app.Append(ref, copiedLabels, 0, startTimestamp, 0, zih, zfh, zeroSampleOptions)
 					} else {
 						// Copy the label set because both TSDB and the active series tracker may retain it.
 						copiedLabels = mimirpb.CopyLabels(nonCopiedLabels)
-						ref, err = app.Append(0, copiedLabels, 0, ts.CreatedTimestamp, 0, zih, zfh, zeroSampleOptions)
+						ref, err = app.Append(0, copiedLabels, 0, startTimestamp, 0, zih, zfh, zeroSampleOptions)
 					}
 					if err == nil {
 						stats.succeededSamplesCount++
@@ -775,9 +785,9 @@ func (i *Ingester) pushSamplesToAppender(
 						// samples. Thus we ignore if zero sample would cause duplicate.
 						// We also ignore out of order sample as created timestamp is out of order most of the time,
 						// except when written before the first sample.
-						errProcessor.ProcessErr(err, ts.CreatedTimestamp, ts.Labels)
+						errProcessor.ProcessErr(err, startTimestamp, ts.Labels)
 					}
-					ingestCreatedTimestamp = false // Only try to append created timestamp once per series.
+					ingestStartTimestamp = false
 				}
 
 				// If the cached reference exists, we try to use it.

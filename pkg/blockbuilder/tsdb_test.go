@@ -1132,6 +1132,20 @@ func TestBuilderCreatedTimestamp(t *testing.T) {
 				{TS: lastEnd + 200, Val: 8},
 			},
 		},
+		"per-sample start timestamp takes precedence over per-series created timestamp": {
+			input: []mimirpb.TimeSeries{
+				{
+					Samples: []mimirpb.Sample{
+						{TimestampMs: lastEnd + 300, Value: 1, StartTimestamp: lastEnd + 200},
+					},
+					CreatedTimestamp: lastEnd + 100,
+				},
+			},
+			expectSamples: []test.Sample{
+				{TS: lastEnd + 200, Val: 0},
+				{TS: lastEnd + 300, Val: 1},
+			},
+		},
 		"histogram created sample duplicates previous sample": {
 			input: []mimirpb.TimeSeries{
 				{
@@ -1162,91 +1176,118 @@ func TestBuilderCreatedTimestamp(t *testing.T) {
 		require.NoError(t, builder.Close())
 	})
 
+	// The start timestamp can be written per series by older distributors, per sample, or both.
+	startTimestampModes := []struct {
+		name      string
+		perSeries bool
+		perSample bool
+	}{
+		{name: "per-series", perSeries: true},
+		{name: "per-sample", perSample: true},
+		{name: "both", perSeries: true, perSample: true},
+	}
+
 	tcNumber := 0
 	discarded := 0
 	for name, tc := range testCases {
 		for _, userID := range []string{user1, user2} {
-			tcName := fmt.Sprintf("number=%d tc=%s user=%s", tcNumber, name, userID)
-			t.Run(tcName, func(t *testing.T) {
-				metricName := fmt.Sprintf("test_%s_%d", userID, tcNumber)
-				// Process the write requests.
-				for _, input := range tc.input {
-					ts := &mimirpb.TimeSeries{
-						Labels:           mimirpb.FromLabelsToLabelAdapters(labels.FromStrings(model.MetricNameLabel, metricName)),
-						Samples:          make([]mimirpb.Sample, len(input.Samples)),
-						Histograms:       make([]mimirpb.Histogram, len(input.Histograms)),
-						CreatedTimestamp: input.CreatedTimestamp,
-					}
-					copy(ts.Samples, input.Samples)
-					copy(ts.Histograms, input.Histograms)
-					writeReq := mimirpb.WriteRequest{
-						Timeseries: []mimirpb.PreallocTimeseries{
-							{
-								TimeSeries: ts,
+			for _, mode := range startTimestampModes {
+				tcName := fmt.Sprintf("number=%d tc=%s user=%s start_timestamp=%s", tcNumber, name, userID, mode.name)
+				t.Run(tcName, func(t *testing.T) {
+					metricName := fmt.Sprintf("test_%s_%d_%s", userID, tcNumber, strings.ReplaceAll(mode.name, "-", "_"))
+					// Process the write requests.
+					for _, input := range tc.input {
+						ts := &mimirpb.TimeSeries{
+							Labels:     mimirpb.FromLabelsToLabelAdapters(labels.FromStrings(model.MetricNameLabel, metricName)),
+							Samples:    make([]mimirpb.Sample, len(input.Samples)),
+							Histograms: make([]mimirpb.Histogram, len(input.Histograms)),
+						}
+						copy(ts.Samples, input.Samples)
+						copy(ts.Histograms, input.Histograms)
+						if mode.perSeries {
+							ts.CreatedTimestamp = input.CreatedTimestamp
+						}
+						if mode.perSample {
+							for i := range ts.Samples {
+								if ts.Samples[i].StartTimestamp == 0 {
+									ts.Samples[i].StartTimestamp = input.CreatedTimestamp
+								}
+							}
+							for i := range ts.Histograms {
+								if ts.Histograms[i].StartTimestamp == 0 {
+									ts.Histograms[i].StartTimestamp = input.CreatedTimestamp
+								}
+							}
+						}
+						writeReq := mimirpb.WriteRequest{
+							Timeseries: []mimirpb.PreallocTimeseries{
+								{
+									TimeSeries: ts,
+								},
 							},
-						},
+						}
+
+						ctx := user.InjectOrgID(t.Context(), userID)
+
+						err := builder.PushToStorageAndReleaseRequest(ctx, &writeReq)
+						require.NoError(t, err)
 					}
 
-					ctx := user.InjectOrgID(t.Context(), userID)
-
-					err := builder.PushToStorageAndReleaseRequest(ctx, &writeReq)
+					// Verify.
+					db, err := builder.getOrCreateTSDB(tsdbTenant{partitionID: partitionID, tenantID: userID})
 					require.NoError(t, err)
-				}
 
-				// Verify.
-				db, err := builder.getOrCreateTSDB(tsdbTenant{partitionID: partitionID, tenantID: userID})
-				require.NoError(t, err)
+					querier, err := db.Querier(math.MinInt64, math.MaxInt64)
+					require.NoError(t, err)
+					ss := querier.Select(
+						context.Background(), true, nil,
+						labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricName),
+					)
 
-				querier, err := db.Querier(math.MinInt64, math.MaxInt64)
-				require.NoError(t, err)
-				ss := querier.Select(
-					context.Background(), true, nil,
-					labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricName),
-				)
+					require.True(t, ss.Next(), "DB has a series matching %s{}", metricName)
+					series := ss.At()
 
-				require.True(t, ss.Next(), "DB has a series matching %s{}", metricName)
-				series := ss.At()
-
-				it := series.Iterator(nil)
-				actual := []test.Sample{}
-				for typ := it.Next(); typ != chunkenc.ValNone; typ = it.Next() {
-					switch typ {
-					case chunkenc.ValFloat:
-						ts, val := it.At()
-						actual = append(actual, test.Sample{
-							TS:  ts,
-							Val: val,
-						})
-					case chunkenc.ValHistogram:
-						ts, h := it.AtHistogram(nil)
-						h.CounterResetHint = histogram.UnknownCounterReset // Don't care.
-						actual = append(actual, test.Sample{
-							TS:   ts,
-							Hist: h,
-						})
-					case chunkenc.ValFloatHistogram:
-						ts, fh := it.AtFloatHistogram(nil)
-						fh.CounterResetHint = histogram.UnknownCounterReset // Don't care.
-						actual = append(actual, test.Sample{
-							TS:        ts,
-							FloatHist: fh,
-						})
-					default:
-						t.Fatalf("unexpected sample type %v", typ)
+					it := series.Iterator(nil)
+					actual := []test.Sample{}
+					for typ := it.Next(); typ != chunkenc.ValNone; typ = it.Next() {
+						switch typ {
+						case chunkenc.ValFloat:
+							ts, val := it.At()
+							actual = append(actual, test.Sample{
+								TS:  ts,
+								Val: val,
+							})
+						case chunkenc.ValHistogram:
+							ts, h := it.AtHistogram(nil)
+							h.CounterResetHint = histogram.UnknownCounterReset // Don't care.
+							actual = append(actual, test.Sample{
+								TS:   ts,
+								Hist: h,
+							})
+						case chunkenc.ValFloatHistogram:
+							ts, fh := it.AtFloatHistogram(nil)
+							fh.CounterResetHint = histogram.UnknownCounterReset // Don't care.
+							actual = append(actual, test.Sample{
+								TS:        ts,
+								FloatHist: fh,
+							})
+						default:
+							t.Fatalf("unexpected sample type %v", typ)
+						}
 					}
-				}
-				require.NoError(t, it.Err())
-				require.Equal(t, tc.expectSamples, actual)
-				discarded += tc.expectDiscarded
-				expectMetrics := ""
-				if discarded > 0 {
-					expectMetrics = fmt.Sprintf(`# HELP cortex_blockbuilder_tsdb_process_samples_discarded_total The total number of samples that were discarded while processing records in one partition.
-					# TYPE cortex_blockbuilder_tsdb_process_samples_discarded_total counter
-					cortex_blockbuilder_tsdb_process_samples_discarded_total{partition="0"} %d
-				`, discarded)
-				}
-				require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expectMetrics), "cortex_blockbuilder_tsdb_process_samples_discarded_total"))
-			})
+					require.NoError(t, it.Err())
+					require.Equal(t, tc.expectSamples, actual)
+					discarded += tc.expectDiscarded
+					expectMetrics := ""
+					if discarded > 0 {
+						expectMetrics = fmt.Sprintf(`# HELP cortex_blockbuilder_tsdb_process_samples_discarded_total The total number of samples that were discarded while processing records in one partition.
+						# TYPE cortex_blockbuilder_tsdb_process_samples_discarded_total counter
+						cortex_blockbuilder_tsdb_process_samples_discarded_total{partition="0"} %d
+					`, discarded)
+					}
+					require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expectMetrics), "cortex_blockbuilder_tsdb_process_samples_discarded_total"))
+				})
+			}
 		}
 		tcNumber++
 	}

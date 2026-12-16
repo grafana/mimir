@@ -151,18 +151,24 @@ func (b *TSDBBuilder) PushToStorageAndReleaseRequest(ctx context.Context, req *m
 		// and NOT the stable hashing because that's what TSDB expects. We don't need stable hashing in block builder.
 		ref, copiedLabels := app.GetRef(nonCopiedLabels, hash)
 
-		ingestCreatedTimestamp := ts.CreatedTimestamp > 0
+		// Only try to append a start timestamp zero sample once per series.
+		ingestStartTimestamp := true
 
 		for _, s := range ts.Samples {
-			if ingestCreatedTimestamp && ts.CreatedTimestamp < s.TimestampMs &&
+			// Prefer the per-sample start timestamp and fall back to the per-series created timestamp written by older distributors.
+			startTimestamp := s.StartTimestamp
+			if startTimestamp == 0 {
+				startTimestamp = ts.CreatedTimestamp
+			}
+			if ingestStartTimestamp && startTimestamp > 0 && startTimestamp < s.TimestampMs &&
 				(!nativeHistogramsIngestionEnabled || len(ts.Histograms) == 0 || ts.Histograms[0].Timestamp >= s.TimestampMs) {
 				if ref != 0 {
 					// If the cached reference exists, we try to use it.
-					_, err = app.Append(ref, copiedLabels, 0, ts.CreatedTimestamp, 0, nil, nil, zeroSampleOptions)
+					_, err = app.Append(ref, copiedLabels, 0, startTimestamp, 0, nil, nil, zeroSampleOptions)
 				} else {
 					// Copy the label set because TSDB may retain it.
 					copiedLabels = mimirpb.CopyLabels(nonCopiedLabels)
-					ref, err = app.Append(0, copiedLabels, 0, ts.CreatedTimestamp, 0, nil, nil, zeroSampleOptions)
+					ref, err = app.Append(0, copiedLabels, 0, startTimestamp, 0, nil, nil, zeroSampleOptions)
 				}
 				if err != nil && !errors.Is(err, storage.ErrDuplicateSampleForTimestamp) && !errors.Is(err, storage.ErrOutOfOrderSample) {
 					// According to OTel spec: https://opentelemetry.io/docs/specs/otel/metrics/data-model/#cumulative-streams-handling-unknown-start-time
@@ -174,7 +180,7 @@ func (b *TSDBBuilder) PushToStorageAndReleaseRequest(ctx context.Context, req *m
 					level.Warn(b.logger).Log("msg", "failed to store zero float sample for created timestamp", "tenant", tenantID, "err", err)
 					discardedSamples++
 				}
-				ingestCreatedTimestamp = false // Only try to append created timestamp once per series.
+				ingestStartTimestamp = false
 			}
 
 			if ref != 0 {
@@ -216,14 +222,18 @@ func (b *TSDBBuilder) PushToStorageAndReleaseRequest(ctx context.Context, req *m
 				ih = mimirpb.FromHistogramProtoToHistogram(&h)
 			}
 
-			if ingestCreatedTimestamp && ts.CreatedTimestamp < h.Timestamp {
+			startTimestamp := h.StartTimestamp
+			if startTimestamp == 0 {
+				startTimestamp = ts.CreatedTimestamp
+			}
+			if ingestStartTimestamp && startTimestamp > 0 && startTimestamp < h.Timestamp {
 				zih, zfh := mimir_tsdb.ZeroHistogramFor(ih, fh)
 				if ref != 0 {
-					_, err = app.Append(ref, copiedLabels, 0, ts.CreatedTimestamp, 0, zih, zfh, zeroSampleOptions)
+					_, err = app.Append(ref, copiedLabels, 0, startTimestamp, 0, zih, zfh, zeroSampleOptions)
 				} else {
 					// Copy the label set because both TSDB and the active series tracker may retain it.
 					copiedLabels = mimirpb.CopyLabels(nonCopiedLabels)
-					ref, err = app.Append(0, copiedLabels, 0, ts.CreatedTimestamp, 0, zih, zfh, zeroSampleOptions)
+					ref, err = app.Append(0, copiedLabels, 0, startTimestamp, 0, zih, zfh, zeroSampleOptions)
 				}
 				if err != nil && !errors.Is(err, storage.ErrDuplicateSampleForTimestamp) && !errors.Is(err, storage.ErrOutOfOrderSample) {
 					// According to OTel spec: https://opentelemetry.io/docs/specs/otel/metrics/data-model/#cumulative-streams-handling-unknown-start-time
@@ -235,7 +245,7 @@ func (b *TSDBBuilder) PushToStorageAndReleaseRequest(ctx context.Context, req *m
 					level.Warn(b.logger).Log("msg", "failed to store zero histogram sample for created timestamp", "tenant", tenantID, "err", err)
 					discardedSamples++
 				}
-				ingestCreatedTimestamp = false // Only try to append created timestamp once per series.
+				ingestStartTimestamp = false
 			}
 
 			if ref != 0 {
