@@ -187,6 +187,7 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 		EnableOverlappingCompaction:          false,                               // always false since Mimir only uploads lvl 1 compacted blocks
 		EnableSharding:                       true,                                // Always enable query sharding support.
 		OutOfOrderTimeWindow:                 oooTW.Milliseconds(),                // The unit must be same as our timestamps.
+		IndexFormatVersion:                   i.limits.IndexFormatVersion(userID), // Evaluated when the tenant TSDB opens.
 		FloatChunkEncoding:                   i.limits.FloatChunkEncoding(userID), // Seeds the encoding at open; updated per tenant via applyTSDBSettings.
 		EnableHistogramSTEncoding:            i.limits.HistogramSTEncodingEnabled(userID),
 		OutOfOrderCapMax:                     int64(i.cfg.BlocksStorageConfig.TSDB.OutOfOrderCapacityMax),

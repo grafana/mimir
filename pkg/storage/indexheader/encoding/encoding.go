@@ -37,6 +37,9 @@ func (d *Decbuf) Be32int() int { return int(d.Be32()) }
 // comparing the contents with the CRC32 checksum stored in the last four bytes.
 // CheckCrc32 consumes the contents of this Decbuf.
 func (d *Decbuf) CheckCrc32(castagnoliTable *crc32.Table) {
+	if d.E != nil {
+		return
+	}
 	if d.r.Len() <= 4 {
 		d.E = ErrInvalidSize
 		return
@@ -44,7 +47,7 @@ func (d *Decbuf) CheckCrc32(castagnoliTable *crc32.Table) {
 
 	hash := crc32.New(castagnoliTable)
 	bytesToRead := d.r.Len() - 4
-	maxChunkSize := 1024 * 1024
+	maxChunkSize := min(bytesToRead, 1024*1024)
 	rawBuf := make([]byte, maxChunkSize)
 
 	for bytesToRead > 0 {
@@ -70,6 +73,9 @@ func (d *Decbuf) CheckCrc32(castagnoliTable *crc32.Table) {
 
 	actual := hash.Sum32()
 	expected := d.Be32()
+	if d.E != nil {
+		return
+	}
 
 	if actual != expected {
 		d.E = ErrInvalidChecksum
@@ -92,6 +98,13 @@ func (d *Decbuf) Skip(l int) {
 // next varint-prefixed bytes. If E is non-nil, this method has no effect.
 func (d *Decbuf) SkipUvarintBytes() {
 	l := d.Uvarint64()
+	if d.E != nil {
+		return
+	}
+	if l > uint64(d.r.Len()) {
+		d.E = ErrInvalidSize
+		return
+	}
 	d.Skip(int(l))
 }
 
@@ -127,6 +140,10 @@ func (d *Decbuf) UvarintStr() string {
 func (d *Decbuf) UnsafeUvarintBytes() []byte {
 	l := d.Uvarint64()
 	if d.E != nil {
+		return nil
+	}
+	if l > uint64(d.r.Len()) {
+		d.E = ErrInvalidSize
 		return nil
 	}
 
@@ -192,6 +209,28 @@ func (d *Decbuf) Uvarint64() uint64 {
 	}
 
 	return x
+}
+
+// Bytes reads n bytes into an owned slice and consumes them.
+func (d *Decbuf) Bytes(n int) []byte {
+	if d.E != nil {
+		return nil
+	}
+	if n < 0 {
+		d.E = ErrInvalidSize
+		return nil
+	}
+	b, err := d.r.Read(n)
+	d.E = err
+	return b
+}
+
+// ReadInto reads len(dst) bytes into dst and consumes them.
+func (d *Decbuf) ReadInto(dst []byte) {
+	if d.E != nil {
+		return
+	}
+	d.E = d.r.ReadInto(dst)
 }
 
 func (d *Decbuf) Be64() uint64 {
