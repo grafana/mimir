@@ -334,7 +334,8 @@ func (cfg *Config) getIgnoreSeriesLimitForMetricNamesMap() map[string]struct{} {
 type Ingester struct {
 	*services.BasicService
 
-	cfg Config
+	cfg           Config
+	engineFactory tenantEngineFactory
 
 	metrics *ingesterMetrics
 	logger  log.Logger
@@ -363,9 +364,6 @@ type Ingester struct {
 
 	// Ingester ID, used by shipper as external label.
 	ingesterID string
-
-	// Metrics shared across all per-tenant shippers.
-	shipperMetrics *shipperMetrics
 
 	// Metrics shared across all per-tenant offset catalogues.
 	offsetCatalogueMetrics *offsetCatalogueMetrics
@@ -440,6 +438,9 @@ func newIngester(cfg Config, limits *validation.Overrides, ingestersRing ring.Re
 		cfg:    cfg,
 		limits: limits,
 		logger: logger,
+		engineFactory: prometheusEngineFactory{
+			shipperMetrics: newShipperMetrics(registerer),
+		},
 
 		instanceRing: ingestersRing,
 
@@ -447,7 +448,6 @@ func newIngester(cfg Config, limits *validation.Overrides, ingestersRing ring.Re
 		usersMetadata:          make(map[string]*userMetricsMetadata),
 		bucket:                 bucketClient,
 		tsdbMetrics:            metrics,
-		shipperMetrics:         newShipperMetrics(registerer),
 		offsetCatalogueMetrics: newOffsetCatalogueMetrics(registerer),
 		forceCompactTrigger:    make(chan requestWithUsersAndCallback),
 		shipTrigger:            make(chan requestWithUsersAndCallback),
@@ -599,6 +599,11 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 		// Here we use it so that pushes from kafka also get a tenant assigned since the PartitionReader invokes the ingester.
 		profilingIngester := NewIngesterProfilingWrapper(i)
 
+		var readerOpts []ingest.PusherConsumerOption
+		if i.engineFactory.SupportsDirectIngest() {
+			readerOpts = append(readerOpts, ingest.WithRecordIngester(i))
+		}
+
 		// The offset file is always stored in the TSDB directory alongside the ingester's data.
 		offsetFilePath := filepath.Join(cfg.BlocksStorageConfig.TSDB.Dir, "kafka-offset.json")
 
@@ -608,12 +613,12 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 			readCompartmentTopic := kafkaCfg.ReadCompartmentTopic(cfg.ReadCompartmentID)
 			kafkaCfgs := ingest.WriteCompartmentConfigs(kafkaCfg, cfg.Compartments.Write.NumCompartments, readCompartmentTopic)
 
-			i.ingestReader, err = ingest.NewMultiClusterPartitionReader(kafkaCfgs, ingestCfg.OrderedConsumption, i.ingestPartitionID, cfg.IngesterRing.InstanceID, offsetFilePath, cfg.Compartments, profilingIngester, log.With(logger, "component", "ingest_reader"), registerer)
+			i.ingestReader, err = ingest.NewMultiClusterPartitionReader(kafkaCfgs, ingestCfg.OrderedConsumption, i.ingestPartitionID, cfg.IngesterRing.InstanceID, offsetFilePath, cfg.Compartments, profilingIngester, log.With(logger, "component", "ingest_reader"), registerer, readerOpts...)
 			if err != nil {
 				return nil, errors.Wrap(err, "creating ingest storage reader")
 			}
 		} else {
-			i.ingestReader, err = ingest.NewSingleClusterPartitionReader(kafkaCfg, i.ingestPartitionID, cfg.IngesterRing.InstanceID, offsetFilePath, profilingIngester, log.With(logger, "component", "ingest_reader"), registerer)
+			i.ingestReader, err = ingest.NewSingleClusterPartitionReader(kafkaCfg, i.ingestPartitionID, cfg.IngesterRing.InstanceID, offsetFilePath, profilingIngester, log.With(logger, "component", "ingest_reader"), registerer, readerOpts...)
 			if err != nil {
 				return nil, errors.Wrap(err, "creating ingest storage reader")
 			}

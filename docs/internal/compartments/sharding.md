@@ -46,6 +46,8 @@ compartment epochs:
 - A **migration** compartment epoch moves the series from one number of read compartments to a larger
   number.
 
+When there are no compartment epochs, the configured number of read compartments applies at all times.
+
 When a sample is written, its compartment epoch is selected by the sample timestamp, not by the current
 time. So the read path can find the read compartment of a sample from the time range of the query. A
 series can have its older samples in one read compartment and its newer samples in a different read
@@ -67,8 +69,24 @@ time range includes the lookback of the query. For a migration compartment epoch
 possible read compartments of each metric name. A read compartment that no compartment epoch of the
 time range uses is not queried.
 
+The ingesters only hold the samples from the ingester lookback period before the current time to the
+creation grace period after the current time. So a query to the ingesters only uses the compartment
+epochs of that period. A query without a time range, such as a metadata or cardinality query, reads the
+read compartments of all the compartment epochs of that period.
+
 Every distributor and querier must load the same compartment epochs. Each component exports a hash of
 the compartment epochs that it loaded, so that a difference is visible.
+
+## Tenant shard size
+
+The tenant shard size is applied in its entirety to each read compartment's ring (partitions, store-gateways
+and compactors), clamped to the ring's size. It isn't divided across the compartments, and `0` means the
+whole ring. So a tenant uses up to the shard size in every compartment it has series in, and at least one
+partition in each of them.
+
+Adding a read compartment doesn't change the existing shards. Changing the shard size follows the usual
+procedure: increasing is safe, and decreasing means lowering the write shard size, waiting for the TSDB
+retention, and then lowering the read shard size.
 
 ## Why the metric name is the segmentation label
 
