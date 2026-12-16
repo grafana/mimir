@@ -862,6 +862,100 @@ func TestRW2Unmarshal(t *testing.T) {
 		require.Equal(t, received.Metadata[1].Help, "It's a cool series, but new description.")
 		require.Equal(t, received.Metadata[1].Unit, "megawatts")
 	})
+
+	t.Run("per-series created timestamp and per-sample start timestamps are decoded", func(t *testing.T) {
+		histogram := func(ts, st int64) Histogram {
+			return Histogram{Count: &Histogram_CountInt{CountInt: 1}, ZeroCount: &Histogram_ZeroCountInt{ZeroCountInt: 1}, Timestamp: ts, StartTimestamp: st}
+		}
+		tc := map[string]struct {
+			samples          []Sample
+			histograms       []Histogram
+			createdTimestamp int64
+			// upstream encodes the series with the upstream Remote Write 2.0 types, which have no per-series created timestamp.
+			upstream bool
+
+			expectedSampleStartTimestamps    []int64
+			expectedHistogramStartTimestamps []int64
+			expectedCreatedTimestamp         int64
+		}{
+			"per-series created timestamp": {
+				samples:                       []Sample{{TimestampMs: 2000, Value: 1}, {TimestampMs: 3000, Value: 2}},
+				createdTimestamp:              1000,
+				expectedSampleStartTimestamps: []int64{0, 0},
+				expectedCreatedTimestamp:      1000,
+			},
+			"per-sample start timestamps": {
+				samples:                       []Sample{{TimestampMs: 2000, Value: 1, StartTimestamp: 1000}, {TimestampMs: 3000, Value: 2, StartTimestamp: 2500}},
+				upstream:                      true,
+				expectedSampleStartTimestamps: []int64{1000, 2500},
+			},
+			"per-histogram start timestamps": {
+				histograms:                       []Histogram{histogram(2000, 1000), histogram(3000, 2500)},
+				upstream:                         true,
+				expectedHistogramStartTimestamps: []int64{1000, 2500},
+			},
+			"per-series created timestamp and per-sample start timestamps": {
+				samples:                       []Sample{{TimestampMs: 2000, Value: 1, StartTimestamp: 1500}, {TimestampMs: 3000, Value: 2}},
+				createdTimestamp:              1000,
+				expectedSampleStartTimestamps: []int64{1500, 0},
+				expectedCreatedTimestamp:      1000,
+			},
+		}
+
+		for name, tt := range tc {
+			t.Run(name, func(t *testing.T) {
+				syms := rw2util.NewSymbolTableBuilder(nil)
+				labelsRefs := []uint32{syms.GetSymbol("__name__"), syms.GetSymbol("test_metric_total")}
+				var (
+					data []byte
+					err  error
+				)
+				if tt.upstream {
+					req := &rw2.Request{Timeseries: []rw2.TimeSeries{{LabelsRefs: labelsRefs}}}
+					for _, s := range tt.samples {
+						req.Timeseries[0].Samples = append(req.Timeseries[0].Samples, rw2.Sample{Value: s.Value, Timestamp: s.TimestampMs, StartTimestamp: s.StartTimestamp})
+					}
+					for _, h := range tt.histograms {
+						req.Timeseries[0].Histograms = append(req.Timeseries[0].Histograms, rw2.Histogram{
+							Count:          &rw2.Histogram_CountInt{CountInt: h.GetCountInt()},
+							ZeroCount:      &rw2.Histogram_ZeroCountInt{ZeroCountInt: h.GetZeroCountInt()},
+							Timestamp:      h.Timestamp,
+							StartTimestamp: h.StartTimestamp,
+						})
+					}
+					req.Symbols = syms.GetSymbols()
+					data, err = req.Marshal()
+				} else {
+					req := &WriteRequest{TimeseriesRW2: []TimeSeriesRW2{{
+						LabelsRefs:       labelsRefs,
+						Samples:          tt.samples,
+						Histograms:       tt.histograms,
+						CreatedTimestamp: tt.createdTimestamp,
+					}}}
+					req.SymbolsRW2 = syms.GetSymbols()
+					data, err = req.Marshal()
+				}
+				require.NoError(t, err)
+
+				received := PreallocWriteRequest{}
+				received.UnmarshalFromRW2 = true
+				require.NoError(t, received.Unmarshal(data))
+				require.Len(t, received.Timeseries, 1)
+				ts := received.Timeseries[0]
+
+				var sampleStartTimestamps, histogramStartTimestamps []int64
+				for _, s := range ts.Samples {
+					sampleStartTimestamps = append(sampleStartTimestamps, s.StartTimestamp)
+				}
+				for _, h := range ts.Histograms {
+					histogramStartTimestamps = append(histogramStartTimestamps, h.StartTimestamp)
+				}
+				require.Equal(t, tt.expectedSampleStartTimestamps, sampleStartTimestamps)
+				require.Equal(t, tt.expectedHistogramStartTimestamps, histogramStartTimestamps)
+				require.Equal(t, tt.expectedCreatedTimestamp, ts.CreatedTimestamp)
+			})
+		}
+	})
 }
 
 func makeTestRW2WriteRequest(syms *rw2util.SymbolTableBuilder) *WriteRequest {
