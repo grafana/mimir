@@ -6173,6 +6173,17 @@
         },
         {
           "kind": "field",
+          "name": "tsdb_index_v4_enabled",
+          "required": false,
+          "desc": "Write V4 indexes for this tenant in the ingester, block-builder, and compactor. Disabled writes V2 indexes. Changes apply when the tenant TSDB is next opened in the ingester and block-builder, and to the next compaction job in the compactor.",
+          "fieldValue": null,
+          "fieldDefaultValue": false,
+          "fieldFlag": "blocks-storage.tsdb.index-v4-enabled",
+          "fieldType": "boolean",
+          "fieldCategory": "experimental"
+        },
+        {
+          "kind": "field",
           "name": "float_chunk_encoding",
           "required": false,
           "desc": "Encoding used for float chunks written for this tenant by the ingester and block-builder, and by the compactor when it re-encodes overlapping chunks. Supported values are: xor, xor2.",

@@ -19,6 +19,7 @@ import (
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/runutil"
 	"github.com/oklog/ulid/v2"
+	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/thanos-io/objstore"
 
 	streamencoding "github.com/grafana/mimir/pkg/storage/indexheader/encoding"
@@ -252,7 +253,8 @@ func unzipSparseHeader(gZippedSparseData []byte, l log.Logger) ([]byte, error) {
 }
 
 // BuildAndWriteSparseHeaderFromTSDBIndex builds the sparse index-header from the full Prometheus block index on disk
-// and writes it to disk in the same directory.
+// and writes it to disk in the same directory for legacy index formats.
+// V4 embeds its directories in the index and does not need a sparse sidecar.
 // This can be used to generate sparse headers in components with a full block index on disk:
 // classic ingesters, block-builders, and compactors.
 func BuildAndWriteSparseHeaderFromTSDBIndex(
@@ -272,6 +274,14 @@ func BuildAndWriteSparseHeaderFromTSDBIndex(
 	indexTOC, err := tocFromDiskTSDBIndex(blockID, dir)
 	if err != nil {
 		return err
+	}
+
+	if indexTOC.IndexVersion == index.FormatV4 {
+		// Remove an obsolete derived sidecar if this block directory is being reused.
+		if err := os.Remove(sparseHeaderPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove obsolete V4 sparse index-header: %w", err)
+		}
+		return nil
 	}
 
 	sparseSymbols, sparsePostingsOffsets, err := buildInMemorySparseHeaderFromIndexHeader(
@@ -318,8 +328,19 @@ func buildInMemorySparseHeaderFromIndexHeader(
 	}()
 	level.Info(l).Log("msg", "creating sparse index-header from full index-header")
 
-	sparseSymbols, err = streamindex.SparseValuesFromSymbolsTable(
-		ctx, symbols.decbufFactory, int(symbols.toc.Symbols), doChecksum,
+	if symbols.toc.IndexVersion == index.FormatV4 {
+		allSymbolsCount, sparseSymbolsOffsets, err := streamindex.SparseValuesFromV4SymbolsTable(
+			ctx, symbols.decbufFactory, int(symbols.toc.Symbols), int(symbols.toc.SymbolsEnd), doChecksum,
+		)
+		if err != nil {
+			return streamindex.SparseSymbols{}, nil, err
+		}
+		sparseSymbols, err = streamindex.NewSparseSymbols(allSymbolsCount, sparseSymbolsOffsets)
+		return sparseSymbols, nil, err
+	}
+
+	sparseSymbols, err = streamindex.SparseValuesFromSymbolsTableWithVersion(
+		ctx, symbols.decbufFactory, int(symbols.toc.Symbols), doChecksum, symbols.toc.IndexVersion,
 	)
 	if err != nil {
 		return streamindex.SparseSymbols{}, nil, err

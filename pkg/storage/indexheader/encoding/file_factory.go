@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -143,6 +144,19 @@ func (df *FileDecbufFactory) NewRawDecbuf(_ context.Context) Decbuf {
 		return Decbuf{E: errors.Wrap(err, "create file reader")}
 	}
 	return Decbuf{r: r}
+}
+
+// NewRawDecbufFromFile creates a raw Decbuf over an already-open file handle of size bytes
+// without closing the handle when the Decbuf is closed.
+func NewRawDecbufFromFile(f *os.File, size int64) Decbuf {
+	if size < 0 || size > math.MaxInt {
+		return Decbuf{E: ErrInvalidSize}
+	}
+	reader, err := NewFileReader(f, 0, int(size))
+	if err != nil {
+		return Decbuf{E: errors.Wrap(err, "file reader for decbuf")}
+	}
+	return Decbuf{r: reader}
 }
 
 // Close prevents new Decbufs from being created. The underlying file handle

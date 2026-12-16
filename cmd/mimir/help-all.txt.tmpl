@@ -957,6 +957,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Growth of the head series count since the last statistics collection, as a ratio, at or above which statistics are collected again. For example, 0.5 collects again when the head grows to 1.5 times its size. (default 0.5)
   -blocks-storage.tsdb.index-lookup-planning.statistics-collection-frequency duration
     	[experimental] How frequently to collect block statistics, which are used in query execution optimization. 0 to disable. (default 1h0m0s)
+  -blocks-storage.tsdb.index-v4-enabled
+    	[experimental] Write V4 indexes for this tenant in the ingester, block-builder, and compactor. Disabled writes V2 indexes. Changes apply when the tenant TSDB is next opened in the ingester and block-builder, and to the next compaction job in the compactor.
   -blocks-storage.tsdb.memory-snapshot-on-shutdown
     	[experimental] True to enable snapshotting of in-memory TSDB data on disk when shutting down.
   -blocks-storage.tsdb.offset-catalogue.enabled

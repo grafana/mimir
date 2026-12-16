@@ -112,21 +112,6 @@ func NewStreamBinaryReader(
 		_ = f.Close()
 	}
 
-	// Attempt to load existing sparse index-header from previous write to local disk or from bucket.
-	// Track whether we loaded it with a boolean -
-	// we cannot necessarily rely on err != nil or the sparse values == nil,
-	// depending on what the failure mode of loading the existing sparse header was.
-	sparseHeaderLoaded := false
-	sparseSymbols, sparsePostingsOffsets, err := DownloadAndLoadSparseHeader(
-		ctx, blockID, bkt, dir, sampling, l,
-	)
-	if err != nil {
-		level.Info(spanLog).Log(
-			"msg", "failed to load sparse header from local disk or bucket; must recreate")
-	} else {
-		sparseHeaderLoaded = true
-	}
-
 	headers, err := IndexHeadersOnDisk(localBlockDir)
 	if err != nil {
 		level.Warn(spanLog).Log(
@@ -274,6 +259,35 @@ func NewStreamBinaryReader(
 		streamBinaryReader.postingsOffsetsTOC = indexHeaderTOC
 	}
 
+	var (
+		sparseSymbols         streamindex.SparseSymbols
+		sparsePostingsOffsets map[string]*streamindex.SparseTableOffsetsForLabel
+	)
+	sparseHeaderLoaded := false
+	if indexHeaderTOC.IndexVersion == index.FormatV4 {
+		// V4 carries both directories in the index, so never fetch or create a sparse sidecar.
+		allSymbolsCount, sparseSymbolsOffsets, err := streamindex.SparseValuesFromV4SymbolsTable(
+			ctx, fileDecbufFactory, int(indexHeaderTOC.Symbols), int(indexHeaderTOC.SymbolsEnd), cfg.VerifyOnLoad,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("load embedded symbol directory: %w", err)
+		}
+		sparseSymbols, err = streamindex.NewSparseSymbols(allSymbolsCount, sparseSymbolsOffsets)
+		if err != nil {
+			return nil, fmt.Errorf("build embedded symbol offsets: %w", err)
+		}
+		sparseHeaderLoaded = true
+	} else {
+		sparseSymbols, sparsePostingsOffsets, err = DownloadAndLoadSparseHeader(
+			ctx, blockID, bkt, dir, sampling, l,
+		)
+		if err != nil {
+			level.Info(spanLog).Log("msg", "failed to load sparse header from local disk or bucket; must recreate")
+		} else {
+			sparseHeaderLoaded = true
+		}
+	}
+
 	// Required index-header section(s) are now on disk.
 	// If we previously failed to load the sparse index-header, build it now from the index-header.
 	// With index-header version 2, the Postings Offsets table is not on disk and is read from the bucket.
@@ -321,12 +335,17 @@ func NewStreamBinaryReader(
 
 	// DecbufFactory and TOC for each section are now assigned according to their configured sources.
 	// Finally, initialize the readers for each index-header section.
-	streamBinaryReader.postingsOffsetTable, err = streamindex.NewPostingsOffsetsTableReader(
-		streamBinaryReader.postingsOffsetsTOC.IndexVersion,
-		streamBinaryReader.postingsOffsetsDecbufFactory,
-		int(streamBinaryReader.postingsOffsetsTOC.PostingsOffsetTable),
-		sparsePostingsOffsets, sampling.Factor,
-	)
+	if streamBinaryReader.postingsOffsetsTOC.IndexVersion == index.FormatV4 {
+		toc := streamBinaryReader.postingsOffsetsTOC
+		streamBinaryReader.postingsOffsetTable, err = streamindex.NewPostingsOffsetsTableV4(ctx, streamBinaryReader.postingsOffsetsDecbufFactory, toc.PostingsOffsetTable, toc.PostingsTableOrigin, toc.PostingsStart, toc.PostingsListEnd)
+	} else {
+		streamBinaryReader.postingsOffsetTable, err = streamindex.NewPostingsOffsetsTableReader(
+			streamBinaryReader.postingsOffsetsTOC.IndexVersion,
+			streamBinaryReader.postingsOffsetsDecbufFactory,
+			int(streamBinaryReader.postingsOffsetsTOC.PostingsOffsetTable),
+			sparsePostingsOffsets, sampling.Factor,
+		)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize postings offset table reader: %w", err)
 	}
@@ -480,4 +499,12 @@ func (r *StreamBinaryReader) Close() error {
 // TOC returns the table of contents for the index-header.
 func (r *StreamBinaryReader) TOC() *TOCCompat {
 	return r.symbolsTOC
+}
+
+// EstimatePostings implements streamindex.PostingsEstimator when the index supports it.
+func (r *StreamBinaryReader) EstimatePostings(ctx context.Context, name, prefix string, values []string) (streamindex.PostingsEstimate, bool, error) {
+	if estimator, ok := r.postingsOffsetTable.(streamindex.PostingsEstimator); ok {
+		return estimator.EstimatePostings(ctx, name, prefix, values)
+	}
+	return streamindex.PostingsEstimate{}, false, ctx.Err()
 }
