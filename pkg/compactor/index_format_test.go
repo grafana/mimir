@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/storage/indexheader"
+	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 )
 
@@ -56,10 +57,16 @@ func TestSplitAndMergeCompactorFactory_IndexFormat(t *testing.T) {
 					path := filepath.Join(outputDir, id.String())
 					require.NoError(t, indexheader.BuildAndWriteSparseHeaderFromTSDBIndex(t.Context(), id, outputDir, 32, log.NewNopLogger()))
 					sparsePath := filepath.Join(path, block.SparseIndexHeaderFilename)
+					require.FileExists(t, sparsePath)
+					loaded, err := indexheader.LoadSparseIndexHeaderFromDisk(t.Context(), id, outputDir, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger())
+					require.NoError(t, err)
 					if version == index.FormatV4 {
-						require.NoFileExists(t, sparsePath)
+						require.Equal(t, indexheader.SparseFormatV2, loaded.SparseFormatVersion)
+						require.NotNil(t, loaded.V4Postings)
+						require.NotZero(t, loaded.V4Postings.GroupCount())
 					} else {
-						require.FileExists(t, sparsePath)
+						require.Equal(t, indexheader.SparseFormatV1, loaded.SparseFormatVersion)
+						require.NotEmpty(t, loaded.V2Postings)
 					}
 					reader, err := index.NewFileReader(filepath.Join(path, "index"), index.DecodePostingsRaw)
 					require.NoError(t, err)

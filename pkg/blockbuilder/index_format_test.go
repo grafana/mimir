@@ -17,6 +17,8 @@ import (
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/pkg/storage/indexheader"
+	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 	blockmeta "github.com/grafana/mimir/pkg/storage/tsdb/block"
 	"github.com/grafana/mimir/pkg/util/validation"
@@ -57,10 +59,16 @@ func TestTSDBBuilderIndexFormat(t *testing.T) {
 				require.Equal(t, expectedVersion, reader.Version())
 				require.NoError(t, reader.Close())
 				sparsePath := filepath.Join(dir, block.Meta().ULID.String(), blockmeta.SparseIndexHeaderFilename)
+				require.FileExists(t, sparsePath)
+				loaded, err := indexheader.LoadSparseIndexHeaderFromDisk(ctx, block.Meta().ULID, dir, streamindex.SamplingConfig{Factor: 32}, logger)
+				require.NoError(t, err)
 				if enabled {
-					require.NoFileExists(t, sparsePath)
+					require.Equal(t, indexheader.SparseFormatV2, loaded.SparseFormatVersion)
+					require.NotNil(t, loaded.V4Postings)
+					require.NotZero(t, loaded.V4Postings.GroupCount())
 				} else {
-					require.FileExists(t, sparsePath)
+					require.Equal(t, indexheader.SparseFormatV1, loaded.SparseFormatVersion)
+					require.NotEmpty(t, loaded.V2Postings)
 				}
 			}
 			_, samples := blockChunks(t, db)

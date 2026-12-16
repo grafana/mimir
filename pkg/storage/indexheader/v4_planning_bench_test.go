@@ -57,17 +57,31 @@ func (r *v4PlanningReadCloser) Read(p []byte) (int, error) {
 
 func newPostingsPageFixture(tb testing.TB, version, headerVersion, count int) (*StreamBinaryReader, *v4PlanningBucket) {
 	tb.Helper()
+	return newPostingsPageFixtureWithSidecar(tb, version, headerVersion, count, false)
+}
+
+func newPostingsPageFixtureWithSidecar(tb testing.TB, version, headerVersion, count int, withSidecar bool) (*StreamBinaryReader, *v4PlanningBucket) {
+	tb.Helper()
 	values := make([]string, count)
 	for i := range values {
 		values[i] = fmt.Sprintf("pod-%04d", i)
 	}
-	return newPostingsValuesFixture(tb, version, headerVersion, values)
+	return newPostingsValuesFixtureWithSidecar(tb, version, headerVersion, values, withSidecar)
 }
 
 func newPostingsValuesFixture(tb testing.TB, version, headerVersion int, values []string) (*StreamBinaryReader, *v4PlanningBucket) {
 	tb.Helper()
+	return newPostingsValuesFixtureWithSidecar(tb, version, headerVersion, values, false)
+}
+
+func newPostingsValuesFixtureWithSidecar(tb testing.TB, version, headerVersion int, values []string, withSidecar bool) (*StreamBinaryReader, *v4PlanningBucket) {
+	tb.Helper()
 	ctx := tb.Context()
-	filename := filepath.Join(tb.TempDir(), "index")
+	id := ulid.MustNew(1, nil)
+	sourceDir := tb.TempDir()
+	blockDir := filepath.Join(sourceDir, id.String())
+	require.NoError(tb, os.MkdirAll(blockDir, 0755))
+	filename := filepath.Join(blockDir, "index")
 	w, err := index.NewWriterWithOptions(ctx, filename, index.WriterOptions{FormatVersion: version})
 	require.NoError(tb, err)
 	symbols := append([]string{"cluster", "pod", "prod"}, values...)
@@ -88,8 +102,13 @@ func newPostingsValuesFixture(tb testing.TB, version, headerVersion int, values 
 		bucket.directoryBytes = int(binary.BigEndian.Uint64(raw[toc.PostingsTable+16:]))
 	}
 	tb.Cleanup(func() { require.NoError(tb, bucket.Close()) })
-	id := ulid.MustNew(1, nil)
 	require.NoError(tb, bucket.Upload(ctx, id.String()+"/index", bytes.NewReader(raw)))
+	if withSidecar {
+		require.NoError(tb, BuildAndWriteSparseHeaderFromTSDBIndex(ctx, id, sourceDir, 32, log.NewNopLogger()))
+		sparseRaw, err := os.ReadFile(filepath.Join(blockDir, "sparse-index-header"))
+		require.NoError(tb, err)
+		require.NoError(tb, bucket.Upload(ctx, id.String()+"/sparse-index-header", bytes.NewReader(sparseRaw)))
+	}
 	bucket.headerDir = tb.TempDir()
 	r, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bucket), bucket.headerDir, Config{Version: headerVersion}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
 	require.NoError(tb, err)
@@ -211,17 +230,34 @@ func BenchmarkPostingsLookupWorkloads(b *testing.B) {
 
 func BenchmarkPostingsReaderOpen(b *testing.B) {
 	for _, count := range []int{4096, 65536} {
-		for _, version := range []int{index.FormatV2, index.FormatV4} {
-			b.Run(fmt.Sprintf("count=%d/format=%d", count, version), func(b *testing.B) {
+		for _, tc := range []struct {
+			name        string
+			version     int
+			withSidecar bool
+			cold        bool
+		}{
+			{"format=2/warm", index.FormatV2, true, false},
+			{"format=4/sidecar=none/warm", index.FormatV4, false, false},
+			{"format=4/sidecar=prebuilt/warm", index.FormatV4, true, false},
+			{"format=4/sidecar=none/cold", index.FormatV4, false, true},
+			{"format=4/sidecar=prebuilt/cold", index.FormatV4, true, true},
+		} {
+			b.Run(fmt.Sprintf("count=%d/%s", count, tc.name), func(b *testing.B) {
 				values := make([]string, count)
 				for i := range values {
 					values[i] = fmt.Sprintf("pod-%08d", i)
 				}
-				_, bucket := newPostingsValuesFixture(b, version, BinaryFormatV2, values)
+				_, bucket := newPostingsValuesFixtureWithSidecar(b, tc.version, BinaryFormatV2, values, tc.withSidecar)
 				metrics := NewStreamBinaryReaderMetrics(nil)
 				b.ReportAllocs()
 				for b.Loop() {
-					r, err := NewStreamBinaryReader(b.Context(), ulid.MustNew(1, nil), objstore.WithNoopInstr(bucket), bucket.headerDir, Config{Version: BinaryFormatV2}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), metrics)
+					headerDir := bucket.headerDir
+					if tc.cold {
+						b.StopTimer()
+						headerDir = b.TempDir()
+						b.StartTimer()
+					}
+					r, err := NewStreamBinaryReader(b.Context(), ulid.MustNew(1, nil), objstore.WithNoopInstr(bucket), headerDir, Config{Version: BinaryFormatV2}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), metrics)
 					if err != nil {
 						b.Fatal(err)
 					}

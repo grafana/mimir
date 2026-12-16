@@ -35,6 +35,28 @@ func NewDecbufAt64(ctx context.Context, factory DecbufFactory, offset int, table
 	return d
 }
 
+// NewBoundedDecbufAt opens a section of known size starting at offset without reading a length prefix.
+// Offsets in the returned buffer are relative to offset.
+func NewBoundedDecbufAt(ctx context.Context, factory DecbufFactory, offset, size int) Decbuf {
+	if offset < 0 || size < 0 {
+		return Decbuf{E: ErrInvalidSize}
+	}
+	d := factory.NewRawDecbuf(ctx)
+	if d.Err() != nil {
+		return d
+	}
+	if offset > d.Len() || size > d.Len()-offset {
+		d.E = ErrInvalidSize
+		return d
+	}
+	d.ResetAt(offset)
+	if d.Err() != nil {
+		return d
+	}
+	d.r = &sectionReader{BufReader: d.r, start: offset, size: size}
+	return d
+}
+
 type sectionReader struct {
 	BufReader
 	start, size int

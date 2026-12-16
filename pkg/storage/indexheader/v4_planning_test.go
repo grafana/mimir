@@ -93,6 +93,67 @@ func TestV4PostingsPageReadCounts(t *testing.T) {
 	}
 }
 
+func TestV4PostingsPrebuiltSidecar_ZeroReadSingleValueAndScanBatches(t *testing.T) {
+	r, bucket := newPostingsPageFixtureWithSidecar(t, index.FormatV4, BinaryFormatV2, 4096, true)
+
+	// Prebuilt SparseFormatV2 inspects Page 0 and encodes single-entry labels with SpanCount == 0,
+	// so both estimates and lookups resolve completely in memory with zero page reads.
+	bucket.requests.Store(0)
+	bucket.bytes.Store(0)
+	estimate, supported, err := r.EstimatePostings(t.Context(), "cluster", "", []string{"prod"})
+	require.NoError(t, err)
+	require.True(t, supported)
+	require.Equal(t, uint64(1), estimate.Pages)
+	require.Zero(t, estimate.OffsetBytes)
+	require.Positive(t, estimate.PostingsBytes)
+
+	rng, err := r.PostingsOffset(t.Context(), "cluster", "prod")
+	require.NoError(t, err)
+	require.Greater(t, rng.End, rng.Start)
+	_, err = r.PostingsOffset(t.Context(), "cluster", "staging")
+	require.ErrorIs(t, err, NotFoundRangeErr)
+
+	// Duplicate values in PostingsOffsetsForValues must deduplicate to a single entry on SpanCount == 0 groups.
+	batch, supported, err := r.PostingsOffsetsForValues(t.Context(), "cluster", []string{"prod", "prod", "missing"})
+	require.NoError(t, err)
+	require.True(t, supported)
+	require.Len(t, batch, 1)
+	require.Equal(t, "prod", batch[0].LabelValue)
+	require.Equal(t, rng, batch[0].Off)
+
+	vals, err := r.LabelValuesOffsets(t.Context(), "cluster", "pr", nil)
+	require.NoError(t, err)
+	require.Len(t, vals, 1)
+	require.Equal(t, "prod", vals[0].LabelValue)
+	require.Zero(t, bucket.requests.Load())
+	require.Zero(t, bucket.bytes.Load())
+
+	// Multi-page groups still require 1 page read per exact lookup and 0 for out-of-range values.
+	bucket.requests.Store(0)
+	_, err = r.PostingsOffset(t.Context(), "pod", "pod-0126")
+	require.NoError(t, err)
+	require.Equal(t, int64(1), bucket.requests.Load())
+	bucket.requests.Store(0)
+	_, err = r.PostingsOffset(t.Context(), "pod", "pod-000")
+	require.ErrorIs(t, err, NotFoundRangeErr)
+	require.Zero(t, bucket.requests.Load())
+
+	// Full 65,536-value enumeration with a prebuilt sidecar still batches into 2 requests.
+	bigValues := make([]string, 65536)
+	for i := range bigValues {
+		bigValues[i] = fmt.Sprintf("pod-%08d", i)
+	}
+	bigR, bigBkt := newPostingsValuesFixtureWithSidecar(t, index.FormatV4, BinaryFormatV2, bigValues, true)
+	bigEst, _, err := bigR.EstimatePostings(t.Context(), "pod", "", nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2048), bigEst.Pages)
+	got, err := bigR.LabelValuesOffsets(t.Context(), "pod", "", nil)
+	require.NoError(t, err)
+	require.Len(t, got, len(bigValues))
+	require.Equal(t, int64(2), bigBkt.requests.Load())
+	require.Equal(t, int64(bigEst.OffsetBytes), bigBkt.bytes.Load())
+}
+
 func TestV4PostingsScanBatches(t *testing.T) {
 	values := make([]string, 65536)
 	for i := range values {

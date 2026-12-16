@@ -32,15 +32,19 @@ import (
 
 func TestBucketStore_IndexV4(t *testing.T) {
 	for _, tc := range []struct {
-		headerVersion int
-		lazy          bool
+		headerVersion   int
+		lazy            bool
+		prebuiltSidecar bool
 	}{
-		{indexheader.BinaryFormatV1, false},
-		{indexheader.BinaryFormatV1, true},
-		{indexheader.BinaryFormatV2, false},
-		{indexheader.BinaryFormatV2, true},
+		{indexheader.BinaryFormatV1, false, false},
+		{indexheader.BinaryFormatV1, true, false},
+		{indexheader.BinaryFormatV2, false, false},
+		{indexheader.BinaryFormatV2, true, false},
+		{indexheader.BinaryFormatV1, true, true},
+		{indexheader.BinaryFormatV2, false, true},
+		{indexheader.BinaryFormatV2, true, true},
 	} {
-		t.Run(fmt.Sprintf("header-v%d/lazy-%v", tc.headerVersion, tc.lazy), func(t *testing.T) {
+		t.Run(fmt.Sprintf("header-v%d/lazy-%v/sidecar-%v", tc.headerVersion, tc.lazy, tc.prebuiltSidecar), func(t *testing.T) {
 			ctx := t.Context()
 			logger := log.NewNopLogger()
 			dir := t.TempDir()
@@ -58,6 +62,9 @@ func TestBucketStore_IndexV4(t *testing.T) {
 			blockDir := filepath.Join(dir, ids[0].String())
 			_, err = block.InjectThanosMeta(logger, blockDir, block.ThanosMeta{Source: block.TestSource})
 			require.NoError(t, err)
+			if tc.prebuiltSidecar {
+				require.NoError(t, indexheader.BuildAndWriteSparseHeaderFromTSDBIndex(ctx, ids[0], dir, 32, logger))
+			}
 			bkt := objstore.NewInMemBucket()
 			t.Cleanup(func() { require.NoError(t, bkt.Close()) })
 			_, err = block.Upload(ctx, logger, bkt, blockDir, nil)
@@ -65,8 +72,12 @@ func TestBucketStore_IndexV4(t *testing.T) {
 			sparseObject := ids[0].String() + "/" + block.SparseIndexHeaderFilename
 			exists, err := bkt.Exists(ctx, sparseObject)
 			require.NoError(t, err)
-			require.False(t, exists)
-			require.NoFileExists(t, filepath.Join(blockDir, block.SparseIndexHeaderFilename))
+			require.Equal(t, tc.prebuiltSidecar, exists)
+			if tc.prebuiltSidecar {
+				require.FileExists(t, filepath.Join(blockDir, block.SparseIndexHeaderFilename))
+			} else {
+				require.NoFileExists(t, filepath.Join(blockDir, block.SparseIndexHeaderFilename))
+			}
 			rawIndex, err := os.ReadFile(filepath.Join(blockDir, block.IndexFilename))
 			require.NoError(t, err)
 			toc, err := index.NewTOCFromByteSlice(v4IndexBytes(rawIndex))
@@ -96,6 +107,7 @@ func TestBucketStore_IndexV4(t *testing.T) {
 						require.Equal(t, 1, n)
 						require.NoError(t, closeErr)
 					}
+					trackedBucket.sparseReads.Store(0)
 					store, err := NewBucketStore("tenant", instrBkt, newTestBucketIndexMetadataReader(t, bkt, "tenant"), fetcher,
 						storeDir, cfg.bucketStoreConfig, worstCaseFetchedDataStrategy{1}, newStaticChunksLimiterFactory(0), newStaticSeriesLimiterFactory(0),
 						newGapBasedPartitionersHelper(mimir_tsdb.DefaultPartitionerMaxGapSize), hashcache.NewSeriesHashCache(1024*1024), NewBucketStoreMetrics(nil), WithLogger(logger),
@@ -106,6 +118,14 @@ func TestBucketStore_IndexV4(t *testing.T) {
 						require.NoError(t, services.StopAndAwaitTerminated(context.Background(), store))
 					})
 					require.NoError(t, store.InitialSync(ctx))
+					if tc.prebuiltSidecar && tc.headerVersion == indexheader.BinaryFormatV2 {
+						// Prebuilt SparseFormatV2 resolves single-value labels like foo="bar" with zero remote page reads.
+						trackedBucket.pageReads.Store(0)
+						singleValues, err := store.LabelValues(ctx, &storepb.LabelValuesRequest{Start: math.MinInt64, End: math.MaxInt64, Label: "foo", Matchers: []storepb.LabelMatcher{{Type: storepb.LabelMatcher_EQ, Name: "foo", Value: "bar"}}})
+						require.NoError(t, err)
+						require.Equal(t, []string{"bar"}, singleValues.Values)
+						require.Zero(t, trackedBucket.pageReads.Load())
+					}
 					// A selective label-values query must not enumerate the target page before resolving its matcher.
 					trackedBucket.pageReads.Store(0)
 					lastValue := expected[len(expected)-1].Labels[1].Value
@@ -177,8 +197,11 @@ func TestBucketStore_IndexV4(t *testing.T) {
 					values, err = store.LabelValues(ctx, &storepb.LabelValuesRequest{Start: math.MinInt64, End: math.MaxInt64, Label: "i", Matchers: []storepb.LabelMatcher{{Type: storepb.LabelMatcher_EQ, Name: "i", Value: expectedValues[len(expectedValues)-1]}}})
 					require.NoError(t, err)
 					require.Equal(t, expectedValues[len(expectedValues)-1:], values.Values)
-					require.Zero(t, trackedBucket.sparseReads.Load(), "V4 must not fetch a sparse sidecar")
-					require.NoFileExists(t, filepath.Join(storeDir, ids[0].String(), block.SparseIndexHeaderFilename))
+					if state == "reopen" {
+						// After cold open persists local SparseFormatV2, reopening must not re-fetch the sparse sidecar.
+						require.Zero(t, trackedBucket.sparseReads.Load())
+					}
+					require.FileExists(t, filepath.Join(storeDir, ids[0].String(), block.SparseIndexHeaderFilename))
 					require.FileExists(t, headerPath)
 				})
 			}

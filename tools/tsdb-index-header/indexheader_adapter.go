@@ -81,6 +81,11 @@ func (a *indexHeaderAnalyzer) IndexHeaderVersion() int {
 	return a.reader.IndexHeaderVersion()
 }
 
+// V4LabelStats returns per-label metadata directly from the V4 directory without reading value pages.
+func (a *indexHeaderAnalyzer) V4LabelStats() ([]streamindex.V4LabelStat, bool) {
+	return a.reader.V4LabelStats()
+}
+
 // indexHeaderSymbolIterator adapts SymbolsReader to SymbolIterator.
 type indexHeaderSymbolIterator struct {
 	reader  streamindex.SymbolsReader

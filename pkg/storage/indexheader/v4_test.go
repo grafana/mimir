@@ -52,23 +52,60 @@ func TestV4IndexHeaders(t *testing.T) {
 	require.NoError(t, err)
 	bkt := objstore.NewInMemBucket()
 	require.NoError(t, bkt.Upload(ctx, id.String()+"/index", bytes.NewReader(raw)))
+	sparsePath := filepath.Join(dir, block.SparseIndexHeaderFilename)
 	require.NoError(t, BuildAndWriteSparseHeaderFromTSDBIndex(ctx, id, source, 32, log.NewNopLogger()))
-	require.NoFileExists(t, filepath.Join(dir, block.SparseIndexHeaderFilename))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, block.SparseIndexHeaderFilename), []byte("obsolete"), 0600))
+	require.FileExists(t, sparsePath)
+	require.NoError(t, os.WriteFile(sparsePath, []byte("obsolete"), 0600))
 	require.NoError(t, BuildAndWriteSparseHeaderFromTSDBIndex(ctx, id, source, 32, log.NewNopLogger()))
-	require.NoFileExists(t, filepath.Join(dir, block.SparseIndexHeaderFilename))
-	// An old or corrupt sidecar must not override the embedded V4 directory.
-	sparse := []byte("obsolete sparse sidecar")
-	for _, staleSidecar := range []bool{false, true} {
-		if staleSidecar {
-			require.NoError(t, bkt.Upload(ctx, id.String()+"/"+block.SparseIndexHeaderFilename, bytes.NewReader(sparse)))
+	require.FileExists(t, sparsePath)
+	loadedBuilt, err := LoadSparseIndexHeaderFromDisk(ctx, id, source, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger())
+	require.NoError(t, err)
+	require.Equal(t, SparseFormatV2, loadedBuilt.SparseFormatVersion)
+	require.NotNil(t, loadedBuilt.V4Postings)
+	prebuiltSparse, err := os.ReadFile(sparsePath)
+	require.NoError(t, err)
+
+	// Test missing sidecar (legacy V4 fallback), corrupt sidecar (ignored and rebuilt), and prebuilt SparseFormatV2.
+	for _, sidecarMode := range []string{"missing", "stale", "prebuilt"} {
+		modeBkt := objstore.NewInMemBucket()
+		require.NoError(t, modeBkt.Upload(ctx, id.String()+"/index", bytes.NewReader(raw)))
+		switch sidecarMode {
+		case "stale":
+			require.NoError(t, modeBkt.Upload(ctx, id.String()+"/"+block.SparseIndexHeaderFilename, bytes.NewReader([]byte("obsolete sparse sidecar"))))
+		case "prebuilt":
+			require.NoError(t, modeBkt.Upload(ctx, id.String()+"/"+block.SparseIndexHeaderFilename, bytes.NewReader(prebuiltSparse)))
 		}
 		for _, version := range []int{BinaryFormatV1, BinaryFormatV2} {
-			t.Run(fmt.Sprintf("header-%d/staleSidecar-%v", version, staleSidecar), func(t *testing.T) {
+			t.Run(fmt.Sprintf("header-%d/sidecar-%s", version, sidecarMode), func(t *testing.T) {
 				local := t.TempDir()
+				tracked := &v4PlanningBucket{Bucket: modeBkt}
 				for pass := 0; pass < 2; pass++ {
-					r, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bkt), local, Config{Version: version, VerifyOnLoad: true}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+					tracked.requests.Store(0)
+					r, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(tracked), local, Config{Version: version, VerifyOnLoad: true}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
 					require.NoError(t, err)
+					if version == BinaryFormatV2 && pass == 1 {
+						// Pass 2 reloads from the local index-header-v2 and SparseFormatV2 cache with zero remote reads.
+						require.Zero(t, tracked.requests.Load())
+					}
+					if version == BinaryFormatV2 && pass == 0 {
+						if sidecarMode == "prebuilt" {
+							// Prebuilt SparseFormatV2 avoids extra remote /index TOC and PPOT0002 reads:
+							// only WriteBinary reads /index (magic+version, TOC, symbols).
+							require.Equal(t, int64(3), tracked.requests.Load())
+						} else {
+							require.Greater(t, tracked.requests.Load(), int64(3))
+						}
+					}
+					if sidecarMode == "prebuilt" {
+						// Prebuilt SparseFormatV2 inspects Page 0 so single-entry labels resolve in-memory with zero page reads.
+						tracked.requests.Store(0)
+						rng, err := r.PostingsOffset(ctx, "job", "test")
+						require.NoError(t, err)
+						require.Greater(t, rng.End, rng.Start)
+						_, err = r.PostingsOffset(ctx, "job", "other")
+						require.ErrorIs(t, err, NotFoundRangeErr)
+						require.Zero(t, tracked.requests.Load())
+					}
 					gotVersion, err := r.IndexVersion(ctx)
 					require.NoError(t, err)
 					require.Equal(t, index.FormatV4, gotVersion)
@@ -104,11 +141,17 @@ func TestV4IndexHeaders(t *testing.T) {
 					require.Equal(t, "value-0250", filtered[0].LabelValue)
 					require.NoError(t, r.Close())
 				}
-				require.NoFileExists(t, filepath.Join(local, id.String(), block.SparseIndexHeaderFilename))
-				// Switching header formats reuses the existing V1 symbols section.
+				localSparse := filepath.Join(local, id.String(), block.SparseIndexHeaderFilename)
+				require.FileExists(t, localSparse)
+				loadedLocal, err := LoadSparseIndexHeaderFromDisk(ctx, id, local, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger())
+				require.NoError(t, err)
+				require.Equal(t, SparseFormatV2, loadedLocal.SparseFormatVersion)
+				// Switching header formats reuses the existing V1 symbols section and local SparseFormatV2.
 				if version == BinaryFormatV1 {
-					migrated, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(bkt), local, Config{Version: BinaryFormatV2, VerifyOnLoad: true}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+					tracked.requests.Store(0)
+					migrated, err := NewStreamBinaryReader(ctx, id, objstore.WithNoopInstr(tracked), local, Config{Version: BinaryFormatV2, VerifyOnLoad: true}, streamindex.SamplingConfig{Factor: 32}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
 					require.NoError(t, err)
+					require.Zero(t, tracked.requests.Load())
 					got, err := migrated.LookupSymbol(ctx, 1)
 					require.NoError(t, err)
 					require.Equal(t, symbols[1], got)
