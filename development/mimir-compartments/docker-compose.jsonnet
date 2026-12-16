@@ -166,9 +166,10 @@ std.manifestYamlDoc({
     for zoneIdx in std.range(0, std.length(zones) - 1)
   },
 
-  // The ruler evaluates rules via remote rule evaluation, so it never reads or writes blocks. It's not
-  // compartment-bound either, but the startup object-storage sanity check still requires a blocks bucket
-  // that exists, so point it at read compartment 0's bucket (the choice is arbitrary and unused).
+  // The ruler evaluates rules via remote rule evaluation (required with compartments), sending queries to
+  // the query-frontend, so it never reads blocks. It's not compartment-bound either, but the startup
+  // object-storage sanity check still requires a blocks bucket that exists, so point it at read
+  // compartment 0's bucket (the choice is arbitrary and unused).
   rulers(count):: if count <= 0 then {} else {
     ['ruler-%d' % id]: mimirService({
       name: 'ruler-' + id,
@@ -177,6 +178,7 @@ std.manifestYamlDoc({
       jaegerApp: 'ruler-%d' % id,
       // The ruler writes rule results through distributors, which own write-compartment routing.
       extraArguments: [
+        '-ruler.query-frontend.address=dns:///query-frontend:9095',
         '-ruler.distributor.address=dns:///distributor:9095',
         '-blocks-storage.s3.bucket-name=mimir-blocks-rc-0',
       ],

@@ -650,7 +650,7 @@ services:
     command:
       - "sh"
       - "-c"
-      - "exec ./mimir -config.file=./config/mimir.yaml -target=ruler -activity-tracker.filepath=/activity/ruler-1 -ruler.distributor.address=dns:///distributor:9095 -blocks-storage.s3.bucket-name=mimir-blocks-rc-0"
+      - "exec ./mimir -config.file=./config/mimir.yaml -target=ruler -activity-tracker.filepath=/activity/ruler-1 -ruler.query-frontend.address=dns:///query-frontend:9095 -ruler.distributor.address=dns:///distributor:9095 -blocks-storage.s3.bucket-name=mimir-blocks-rc-0"
     depends_on:
       kafka-wc-0:
         condition: "service_healthy"
