@@ -207,7 +207,7 @@ func TestPusherConsumer_DirectIngestWaitsForAllWorkersOnFailure(t *testing.T) {
 	})
 }
 
-// Client and server errors count in the metric that the IngesterKafkaProcessingFailed alert reads.
+// Client and server errors count in the metric that the KafkaConsumerProcessingFailed alert reads.
 func TestPusherConsumer_DirectIngestErrorMetrics(t *testing.T) {
 	reg := prometheus.NewPedanticRegistry()
 	serverErr := errors.New("disk full")

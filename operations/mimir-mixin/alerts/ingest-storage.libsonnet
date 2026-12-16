@@ -86,7 +86,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
         },
       ] + [
         {
-          alert: $.alertName('IngesterKafkaReadFailed'),
+          alert: $.alertName('KafkaClientReadFailed'),
           'for': alert['for'],
 
           // Metric used by this alert is reported by Kafka client on read errors from connection to Kafka.
@@ -108,7 +108,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
           },
         }
         for alert in [
-          // It's not really an issue if one ingester has a transient issue, queriers should retry on a different zone, so we just warn in that case.
+          // It's not really an issue if one instance has a transient issue. For ingesters, queriers should retry on a different zone, so we just warn in that case.
           { 'for': '5m', severity: 'warning' },
           // If issues persist in time, we send a critical alert to bring the oncall engineer's attention to investigate.
           { 'for': '30m', severity: 'critical' },
@@ -142,9 +142,9 @@ local utils = import 'mixin-utils/utils.libsonnet';
         runningIngesterReceiveDelayRelativelyHigh('classic'),
         runningIngesterReceiveDelayRelativelyHigh('native'),
 
-        // Alert firing if an ingester is failing to read from Kafka.
+        // Alert firing if an ingester or block-builder is failing to consume records read from Kafka.
         {
-          alert: $.alertName('IngesterKafkaProcessingFailed'),
+          alert: $.alertName('KafkaConsumerProcessingFailed'),
           'for': '5m',
           expr: |||
             (
@@ -172,9 +172,9 @@ local utils = import 'mixin-utils/utils.libsonnet';
           },
         },
 
-        // Alert firing is an ingester is reading from Kafka, there are buffered records to process, but processing is stuck.
+        // Alert firing if an ingester or block-builder is reading from Kafka, there are buffered records to process, but processing is stuck.
         {
-          alert: $.alertName('IngesterKafkaProcessingStuck'),
+          alert: $.alertName('KafkaConsumerProcessingStuck'),
           'for': '5m',
           expr: |||
             # Alert if the reader is not processing any records, but there buffered records to process in the Kafka client.
