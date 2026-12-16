@@ -4244,6 +4244,7 @@ When looking at `msg="query stats"` consider the following attributes;
 - time_since_max_time — how long ago the query end was relative to now (the most recent data point requested)
 - user_agent — the HTTP User-Agent header value
 - header_cache_control — the HTTP Cache-Control header value
+- `header_<name>` — the value of a request header that `-query-frontend.log-query-request-headers` lists. The name is the header name in lower case, with `-` replaced by `_`. Grafana sends `X-Dashboard-Uid`, `X-Dashboard-Title`, `X-Panel-Id`, and `X-Panel-Title` with dashboard queries. Log these headers to find the dashboard panel that sent a query.
 - status_code — the http response status code
 - response_time — total wall-clock time from request received to response sent
 - response_size_bytes — size of the HTTP response body
