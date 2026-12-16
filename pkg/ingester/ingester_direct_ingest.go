@@ -80,7 +80,7 @@ func (i *Ingester) pushSplitRecord(ctx context.Context, req *mimirpb.WriteReques
 	}
 	if largest > maxPushBytes {
 		i.metrics.rejected.WithLabelValues(reasonIngesterMaxInflightPushRequestsBytes).Inc()
-		return mapPushErrorToErrorWithStatus(fmt.Errorf("Kafka record contains a series or metadata entry requiring a push of %d bytes, above the limit of %d bytes: %w", largest, maxPushBytes, errMaxInflightRequestsBytesReached))
+		return mapPushErrorToErrorWithStatus(fmt.Errorf("a series or metadata entry in the Kafka record requires a push of %d bytes, above the limit of %d bytes: %w", largest, maxPushBytes, errMaxInflightRequestsBytesReached))
 	}
 
 	var firstClientErr error
