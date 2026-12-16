@@ -34,7 +34,7 @@ import (
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/ingest"
-	"github.com/grafana/mimir/pkg/storage/mimirengine/store"
+	"github.com/grafana/mimir/pkg/storage/mimirengine"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
@@ -45,7 +45,7 @@ func TestIngester_MimirEngineResetsKafkaOffsetsAfterUncleanShutdown(t *testing.T
 	for name, clean := range map[string]bool{"clean shutdown": true, "unclean shutdown": false} {
 		t.Run(name, func(t *testing.T) {
 			dataDir := t.TempDir()
-			engine, err := store.OpenEngine(filepath.Join(dataDir, userID), userID, store.EngineOptions{Shards: 2})
+			engine, err := mimirengine.OpenEngine(filepath.Join(dataDir, userID), userID, mimirengine.EngineOptions{Shards: 2})
 			require.NoError(t, err)
 			app := engine.Appender(context.Background())
 			_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "up"), 0, 1000, 1, nil, nil, storage.AppendV2Options{})
@@ -92,7 +92,7 @@ func TestIngester_MimirEngineRewindsKafkaOffsetsToCheckpoints(t *testing.T) {
 			dataDir := t.TempDir()
 			for index, checkpoint := range tc.checkpoints {
 				tenant := fmt.Sprintf("user-%d", index)
-				engine, err := store.OpenEngine(filepath.Join(dataDir, tenant), tenant, store.EngineOptions{Shards: 2, Checkpoints: true})
+				engine, err := mimirengine.OpenEngine(filepath.Join(dataDir, tenant), tenant, mimirengine.EngineOptions{Shards: 2, Checkpoints: true})
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = engine.Close() })
 				app := engine.Appender(context.Background())
@@ -200,7 +200,7 @@ func TestIngester_MimirEngineSnapshotsHeadsWithTheCommittedOffsets(t *testing.T)
 	`), "cortex_ingester_mimirengine_head_snapshots_total"))
 	require.Equal(t, 1, testutil.CollectAndCount(ingester.metrics.mimirengineSnapshotRoundDuration))
 
-	crashed, err := store.OpenEngine(filepath.Join(dataDir, userID), userID, store.EngineOptions{Shards: 2, Checkpoints: true})
+	crashed, err := mimirengine.OpenEngine(filepath.Join(dataDir, userID), userID, mimirengine.EngineOptions{Shards: 2, Checkpoints: true})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = crashed.Close() })
 	require.JSONEq(t, `{"kafka-offset.json":42}`, string(crashed.RestoredCheckpoint()))
@@ -216,7 +216,7 @@ func TestIngester_MimirEngineCheckpointsAfterStartupReplay(t *testing.T) {
 	cfg.IngestStorageConfig.KafkaConfig.ConsumerGroupOffsetCommitInterval = time.Hour
 	offsetFile := "kafka-offset.json"
 
-	engine, err := store.OpenEngine(filepath.Join(cfg.BlocksStorageConfig.TSDB.Dir, userID), userID, store.EngineOptions{Shards: 2})
+	engine, err := mimirengine.OpenEngine(filepath.Join(cfg.BlocksStorageConfig.TSDB.Dir, userID), userID, mimirengine.EngineOptions{Shards: 2})
 	require.NoError(t, err)
 	now := time.Now().UnixMilli()
 	app := engine.Appender(t.Context())
@@ -264,7 +264,7 @@ func TestIngester_MimirEngineSnapshotsWhenStoppedWhileStarting(t *testing.T) {
 	cfg.BlocksStorageConfig.TSDB.Engine = mimir_tsdb.EngineMimirEngine
 	cfg.BlocksStorageConfig.TSDB.Dir = t.TempDir()
 	tenantDir := filepath.Join(cfg.BlocksStorageConfig.TSDB.Dir, userID)
-	engine, err := store.OpenEngine(tenantDir, userID, store.EngineOptions{Shards: 2})
+	engine, err := mimirengine.OpenEngine(tenantDir, userID, mimirengine.EngineOptions{Shards: 2})
 	require.NoError(t, err)
 	app := engine.Appender(context.Background())
 	_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "up"), 0, 1000, 1, nil, nil, storage.AppendV2Options{})
@@ -296,7 +296,7 @@ func TestIngester_MimirEngineSnapshotsWhenStoppedWhileStarting(t *testing.T) {
 	ingester.StopAsync()
 	require.Error(t, ingester.AwaitTerminated(context.Background()), "it failed to start")
 
-	restored, err := store.OpenEngine(tenantDir, userID, store.EngineOptions{Shards: 2})
+	restored, err := mimirengine.OpenEngine(tenantDir, userID, mimirengine.EngineOptions{Shards: 2})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, restored.Close()) })
 	require.True(t, restored.Restored(), "closed while starting, the head was snapshotted again")
@@ -763,7 +763,7 @@ func TestIngester_MimirEngineCheckpointsTheReplayedOffsetAfterAnUncleanShutdown(
 	offsetFile := "kafka-offset.json"
 
 	// The tenant's data files are there, but no snapshot of its head.
-	engine, err := store.OpenEngine(filepath.Join(cfg.BlocksStorageConfig.TSDB.Dir, userID), userID, store.EngineOptions{Shards: 2})
+	engine, err := mimirengine.OpenEngine(filepath.Join(cfg.BlocksStorageConfig.TSDB.Dir, userID), userID, mimirengine.EngineOptions{Shards: 2})
 	require.NoError(t, err)
 	app := engine.Appender(t.Context())
 	_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "first"), 0, time.Now().UnixMilli(), 1, nil, nil, storage.AppendV2Options{})
@@ -847,7 +847,7 @@ func TestIngester_MimirEngineKeepsTheSamplesReplayedAfterACheckpointWhenTheResto
 	afterCheckpoint := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{series("a", base)}}
 
 	// The head of the crashed ingester, checkpointed with the first record.
-	crashed, err := store.OpenEngine(t.TempDir(), userID, store.EngineOptions{Shards: 2, Checkpoints: true})
+	crashed, err := mimirengine.OpenEngine(t.TempDir(), userID, mimirengine.EngineOptions{Shards: 2, Checkpoints: true})
 	require.NoError(t, err)
 	app := crashed.Appender(t.Context())
 	for _, s := range checkpointed.Timeseries {

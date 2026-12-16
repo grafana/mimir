@@ -16,7 +16,7 @@ import (
 
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/ingest"
-	"github.com/grafana/mimir/pkg/storage/mimirengine/store"
+	"github.com/grafana/mimir/pkg/storage/mimirengine"
 	"github.com/grafana/mimir/pkg/util/globalerror"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
@@ -62,7 +62,7 @@ func (e mimirengineEngine) ReadRecord(content []byte, version int) directIngestR
 	if version != 2 {
 		return nil
 	}
-	record, err := store.ReadRW2(content, ingest.V2CommonSymbols.GetSlice(), ingest.V2RecordSymbolOffset)
+	record, err := mimirengine.ReadRW2(content, ingest.V2CommonSymbols.GetSlice(), ingest.V2RecordSymbolOffset)
 	if err != nil {
 		return nil
 	}
@@ -74,7 +74,7 @@ func (e mimirengineEngine) ReadRecord(content []byte, version int) directIngestR
 }
 
 type mimirengineRecord struct {
-	*store.RW2Record
+	*mimirengine.RW2Record
 	engine     mimirengineEngine
 	recordSize int64
 }
@@ -146,12 +146,12 @@ func finishMimirEngineFastIngest(ctx *ingestContext) error {
 func (e mimirengineEngine) ingestThroughAppender(ctx *ingestContext, timeseries []mimirpb.PreallocTimeseries) error {
 	app := e.Appender(ctx)
 	minTime, minTimeAvailable := e.Head().MinInOrderAppendTime()
-	var ingested []store.IngestedSeries
+	var ingested []mimirengine.IngestedSeries
 	err := ctx.i.pushSamplesToAppender(
 		ctx.userID, timeseries, app, ctx.startAppend, ctx.stats, ctx.errProcessor,
 		ctx.updateFirstPartial, ctx.activeSeries, ctx.i.limits.OutOfOrderTimeWindow(ctx.userID),
 		minTimeAvailable, minTime, ctx.isOTLP, func(ref storage.SeriesRef, buckets int) {
-			ingested = append(ingested, store.IngestedSeries{Ref: ref, HistogramBuckets: buckets})
+			ingested = append(ingested, mimirengine.IngestedSeries{Ref: ref, HistogramBuckets: buckets})
 		},
 	)
 	if err != nil {

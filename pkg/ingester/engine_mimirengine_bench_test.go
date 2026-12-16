@@ -18,7 +18,7 @@ import (
 
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
-	"github.com/grafana/mimir/pkg/storage/mimirengine/store"
+	"github.com/grafana/mimir/pkg/storage/mimirengine"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 )
 
@@ -104,14 +104,14 @@ func BenchmarkIngester_QueryStreamSmallSelects(b *testing.B) {
 }
 
 // Alternating sample types force a chunk boundary at every sample without a long time range.
-func denseStreamEngine(t testing.TB, series, samples int) *store.Engine {
+func denseStreamEngine(t testing.TB, series, samples int) *mimirengine.Engine {
 	t.Helper()
 	return denseStreamEngineWithInterval(t, series, samples, 1, 0)
 }
 
-func denseStreamEngineWithInterval(t testing.TB, series, samples int, interval, window int64) *store.Engine {
+func denseStreamEngineWithInterval(t testing.TB, series, samples int, interval, window int64) *mimirengine.Engine {
 	t.Helper()
-	e, err := store.OpenEngine("", "synthetic", store.EngineOptions{Shards: 4, OutOfOrderTimeWindowMs: window})
+	e, err := mimirengine.OpenEngine("", "synthetic", mimirengine.EngineOptions{Shards: 4, OutOfOrderTimeWindowMs: window})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, e.Close()) })
 	h := streamTestHistogram(1)
@@ -173,7 +173,7 @@ func BenchmarkMimirEngineDenseStreamOutOfOrder(b *testing.B) {
 	})
 }
 
-func benchmarkDenseStream(b *testing.B, e *store.Engine, series, samples int, end int64) {
+func benchmarkDenseStream(b *testing.B, e *mimirengine.Engine, series, samples int, end int64) {
 	matchers := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "__name__", "dense")}
 	batching := streamBatching{SeriesBatchSize: queryStreamBatchSize, ChunksBatchSize: 64, ChunksBatchMessageBytes: queryStreamBatchMessageSize}
 	run := func(send func(*client.QueryStreamResponse) error) {

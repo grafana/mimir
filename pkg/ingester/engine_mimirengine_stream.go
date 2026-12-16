@@ -15,13 +15,12 @@ import (
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/chunk"
-	schunks "github.com/grafana/mimir/pkg/storage/mimirengine/chunks"
-	"github.com/grafana/mimir/pkg/storage/mimirengine/store"
+	"github.com/grafana/mimir/pkg/storage/mimirengine"
 )
 
 // streamedSelector is what the store's chunk querier gives for a streamed response.
 type streamedSelector interface {
-	SelectStreamed(hints *storage.SelectHints, matchers ...*labels.Matcher) ([]store.StreamedSeries, error)
+	SelectStreamed(hints *storage.SelectHints, matchers ...*labels.Matcher) ([]mimirengine.StreamedSeries, error)
 }
 
 // streamingChunkQuerier is the mimirengine's chunk querier, which builds the query response from what it selected, as
@@ -82,7 +81,7 @@ func (q streamingChunkQuerier) QueryStream(_ context.Context, hints *storage.Sel
 		batchSizeBytes = 0
 		// The chunks of a batch share an array, which the next batch takes from the start once the batch is sent.
 		arena        = scratch.arena[:0]
-		materialized []schunks.Chunk
+		materialized []mimirengine.StreamChunk
 	)
 	defer func() {
 		scratch.chunks, scratch.arena = held(scratch.chunks, chunksInBatch), held(scratch.arena, arena)
@@ -172,9 +171,9 @@ func clientChunk(minTime, maxTime int64, encoding int32, data []byte) (client.Ch
 	ch := client.Chunk{StartTimestampMs: minTime, EndTimestampMs: maxTime, Data: data}
 	// The store's wire encodings are three: floats, and the two histograms.
 	switch encoding {
-	case schunks.EncodingHistogram:
+	case mimirengine.EncodingHistogram:
 		ch.Encoding = int32(chunk.PrometheusHistogramChunk)
-	case schunks.EncodingFloatHistogram:
+	case mimirengine.EncodingFloatHistogram:
 		ch.Encoding = int32(chunk.PrometheusFloatHistogramChunk)
 	default:
 		ch.Encoding = int32(chunk.PrometheusXorChunk)

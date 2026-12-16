@@ -23,41 +23,22 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunks"
-	"github.com/prometheus/prometheus/tsdb/index"
 
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
 	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
 	"github.com/grafana/mimir/pkg/storage/ingest"
-	"github.com/grafana/mimir/pkg/storage/mimirengine/store"
+	"github.com/grafana/mimir/pkg/storage/mimirengine"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 )
 
 // mimirengineEngine is pkg/storage/mimirengine as a tenantEngine. It writes no Prometheus blocks:
 // series leaving the head go to its own cold blocks, which it queries and expires itself.
 type mimirengineEngine struct {
-	*store.Engine
+	*mimirengine.Engine
 	// The time range of a block, which a flush compacts the head by.
 	blockDuration int64
 	// Head compactions that moved the head's min time, which is when Prometheus writes a block.
 	compactions prometheus.Counter
-}
-
-// mimirengineShards is how many store shards a tenant with up to a few hundred thousand series
-// spreads them over: appends to a tenant come from the pusher's parallel shards, and each store
-// shard has its own lock.
-const mimirengineShards = 16
-
-// mimirengineShardsFor is how many store shards a tenant with a limit of maxSeries series gets. The
-// Spread larger tenant heads across more shards to reduce write lock contention.
-func mimirengineShardsFor(maxSeries int) int {
-	switch {
-	case maxSeries >= 1_000_000:
-		return 4 * mimirengineShards
-	case maxSeries >= 300_000:
-		return 2 * mimirengineShards
-	default:
-		return mimirengineShards
-	}
 }
 
 // mimirengineIdleEvictionMargin is how much longer than the active series' timeout the mimirengine keeps series that
@@ -105,8 +86,8 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 			Help: "Total number of series removed in the head",
 		}),
 	}
-	engine, err := store.OpenEngine(options.dir, userDB.userID, store.EngineOptions{
-		Shards:                  mimirengineShardsFor(options.limits.MaxGlobalSeriesPerUser(userDB.userID)),
+	engine, err := mimirengine.OpenEngine(options.dir, userDB.userID, mimirengine.EngineOptions{
+		Shards:                  mimirengine.ShardsForSeriesLimit(options.limits.MaxGlobalSeriesPerUser(userDB.userID)),
 		RetentionMs:             opts.RetentionDuration,
 		BlockRangeMs:            opts.MinBlockDuration,
 		OutOfOrderTimeWindowMs:  opts.OutOfOrderTimeWindow,
@@ -207,20 +188,6 @@ func (e mimirengineEngine) Flush(ctx context.Context, upTo int64) error {
 	return e.CompactOOOHead(ctx)
 }
 
-// Evict compacts the out-of-order head first, which persists the out-of-order data of the series before they
-// leave, then the series themselves. The first failure doesn't stop the second.
-func (e mimirengineEngine) Evict(ctx context.Context, refs []storage.SeriesRef) error {
-	oooErr := e.CompactOOOHead(ctx)
-	if oooErr != nil {
-		oooErr = fmt.Errorf("compact the out-of-order head: %w", oooErr)
-	}
-	selectedErr := e.CompactSelectedSeries(refs)
-	if selectedErr != nil {
-		selectedErr = fmt.Errorf("compact the selected series: %w", selectedErr)
-	}
-	return errors.Join(oooErr, selectedErr)
-}
-
 func (e mimirengineEngine) countCompaction(minTimeBefore int64) {
 	if e.MinTime() != minTimeBefore {
 		e.compactions.Inc()
@@ -242,7 +209,7 @@ func (e mimirengineEngine) Head() engineHead {
 }
 
 type mimirengineHead struct {
-	*store.Engine
+	*mimirengine.Engine
 }
 
 var _ activeSeriesHead = mimirengineHead{}
@@ -258,7 +225,7 @@ func (h mimirengineHead) ActiveSeries(cutoff time.Time) activeCounts {
 
 func (h mimirengineHead) SetActiveTrackers(matchers *asmodel.Matchers) {
 	names := matchers.MatcherNames()
-	h.Engine.SetActiveTrackers(store.ActiveTrackers{Count: len(names), Match: func(lset labels.Labels) []uint16 {
+	h.Engine.SetActiveTrackers(mimirengine.ActiveTrackers{Count: len(names), Match: func(lset labels.Labels) []uint16 {
 		matches := matchers.Matches(lset)
 		out := make([]uint16, matches.Len())
 		for i := range out {
@@ -281,7 +248,7 @@ func (h mimirengineHead) ActiveRefs(cutoff time.Time) activeseries.ActiveRefs {
 
 // activeRefs answers for the series of an engine that were ingested at or after a time.
 type activeRefs struct {
-	engine   *store.Engine
+	engine   *mimirengine.Engine
 	cutoffMs int64
 }
 
@@ -317,52 +284,6 @@ func (h mimirengineHead) Ownership(owned ring.TokenRanges, onNonOwned func(stora
 	return count
 }
 
-func (h mimirengineHead) ShardSeries(shardIndex, shardCount uint64) index.Postings {
-	out := make([]storage.SeriesRef, 0, 128)
-	h.ForEachShardHash(func(refs []storage.SeriesRef, shardHashes []uint64) {
-		for i := range refs {
-			if shardHashes[i]%shardCount == shardIndex {
-				out = append(out, refs[i])
-			}
-		}
-	})
-	slices.Sort(out) // The postings of an index are sorted.
-	return index.NewListPostings(out)
-}
-
-// LabelValuesBytes walks the index, which keeps no such totals: the ingester only asks when a tenant has a threshold
-// to report against.
-func (h mimirengineHead) LabelValuesBytes() map[string]uint64 {
-	idx, err := h.Index()
-	if err != nil {
-		return nil
-	}
-	defer idx.Close()
-	ctx := context.Background()
-	names, err := idx.LabelNames(ctx)
-	if err != nil {
-		return nil
-	}
-	out := make(map[string]uint64, len(names))
-	for _, name := range names {
-		values, err := idx.LabelValues(ctx, name, nil)
-		if err != nil {
-			continue
-		}
-		var bytes uint64
-		for _, v := range values {
-			// Like Prometheus's postings, which only count values long enough to matter.
-			if len(v) > index.LabelValueBytesMinLength {
-				bytes += uint64(len(v))
-			}
-		}
-		if bytes > 0 {
-			out[name] = bytes
-		}
-	}
-	return out
-}
-
 // Sync is the engine's durability point, which is nothing: it has no log, and what a crash loses comes back from Kafka.
 func (h mimirengineHead) Sync() error {
 	return h.FsyncWLSegments()
@@ -374,7 +295,7 @@ func ValidateMimirEngine(tsdbCfg mimir_tsdb.TSDBConfig, ingesterCfg Config, inge
 	if tsdbCfg.Engine != mimir_tsdb.EngineMimirEngine {
 		return nil
 	}
-	if !store.Supported {
+	if !mimirengine.Supported {
 		return fmt.Errorf("MimirEngine on this platform: %w", errors.ErrUnsupported)
 	}
 	var errs []error
@@ -516,7 +437,7 @@ func (i *Ingester) snapshotMimirEngineHeadsPaced(ctx context.Context, duty float
 			series += engine.NumSeries()
 		}
 	}
-	pacer := store.NewSnapshotPacer(duty, window, series)
+	pacer := mimirengine.NewSnapshotPacer(duty, window, series)
 	snapshots, failures := 0, 0
 	var snapshotErr error
 	for _, userID := range users {
@@ -657,7 +578,7 @@ func (mimirengineLockTotals) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (mimirengineLockTotals) Collect(ch chan<- prometheus.Metric) {
-	store.LockTotals(func(phase string, holds int64, held, waited time.Duration) {
+	mimirengine.LockTotals(func(phase string, holds int64, held, waited time.Duration) {
 		ch <- prometheus.MustNewConstMetric(mimirengineLockWriteHolds, prometheus.CounterValue, float64(holds), phase)
 		ch <- prometheus.MustNewConstMetric(mimirengineLockWriteHeld, prometheus.CounterValue, held.Seconds(), phase)
 		ch <- prometheus.MustNewConstMetric(mimirengineLockWriteWait, prometheus.CounterValue, waited.Seconds(), phase)
@@ -680,7 +601,7 @@ func (mimirengineColdCandidates) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (mimirengineColdCandidates) Collect(ch chan<- prometheus.Metric) {
-	hits, misses := store.ColdCandidatesCacheCounts()
+	hits, misses := mimirengine.ColdCandidatesCacheCounts()
 	ch <- prometheus.MustNewConstMetric(mimirengineColdCandidatesHits, prometheus.CounterValue, float64(hits))
 	ch <- prometheus.MustNewConstMetric(mimirengineColdCandidatesMisses, prometheus.CounterValue, float64(misses))
 }
@@ -688,5 +609,5 @@ func (mimirengineColdCandidates) Collect(ch chan<- prometheus.Metric) {
 // observeMimirEngineLocks has the store's shard locks observed by the ingester's metrics: the store's lock observer is
 // the process's, as its shards' are.
 func observeMimirEngineLocks(m *ingesterMetrics) {
-	store.SetLockObserver(mimirengineLockObserver{wait: m.mimirengineShardLockWait, held: m.mimirengineShardLockHeld})
+	mimirengine.SetLockObserver(mimirengineLockObserver{wait: m.mimirengineShardLockWait, held: m.mimirengineShardLockHeld})
 }

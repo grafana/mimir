@@ -19,7 +19,7 @@ import (
 
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/ingest"
-	"github.com/grafana/mimir/pkg/storage/mimirengine/store"
+	"github.com/grafana/mimir/pkg/storage/mimirengine"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
@@ -53,7 +53,7 @@ func TestIngester_MimirEngineReplaysWhatTheRestoredHeadsMissAfterAnotherTenantFa
 			}
 			// The crashed ingester consumed both records; its head was checkpointed after the first, or never.
 			records := []*mimirpb.WriteRequest{record(base - 10_000), record(base)}
-			crashed, err := store.OpenEngine(t.TempDir(), restoredTenant, store.EngineOptions{Shards: 2, Checkpoints: true})
+			crashed, err := mimirengine.OpenEngine(t.TempDir(), restoredTenant, mimirengine.EngineOptions{Shards: 2, Checkpoints: true})
 			require.NoError(t, err)
 			app := crashed.Appender(t.Context())
 			_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 0, base-10_000, 1, nil, nil, storage.AppendV2Options{})
