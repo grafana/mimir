@@ -228,13 +228,17 @@ func NewStreamBinaryReader(
 
 	// Step 2 & 3: Load and cross-validate local sparse-index-header; on missing/corrupt/mismatched sidecar,
 	// try object storage before falling back to reconstruction.
-	validateLoaded := func(loaded *LoadedSparseHeader) error {
-		return validateLoadedSparseHeader(ctx, loaded, indexHeaderTOC, indexHeaderVersion, indexHeaderSize, fileDecbufFactory)
+	expectedSparseFormat := SparseFormatV1
+	if indexHeaderTOC.IndexVersion == index.FormatV4 {
+		expectedSparseFormat = SparseFormatV2
 	}
+	validator := newSparseHeaderValidator(ctx, blockID, indexHeaderTOC, indexHeaderVersion, indexHeaderSize, fileDecbufFactory)
 
 	var loaded *LoadedSparseHeader
-	if diskLoaded, diskErr := loadSparseHeaderFromFile(localSparseHeaderPath, sampling, l); diskErr == nil {
-		if valErr := validateLoaded(diskLoaded); valErr == nil {
+	if diskLoaded, diskErr := loadSparseHeaderFromFileWithValidation(
+		localSparseHeaderPath, sampling, expectedSparseFormat, validator.validateHeader, l,
+	); diskErr == nil {
+		if valErr := validator.validateLoaded(diskLoaded); valErr == nil {
 			loaded = diskLoaded
 		} else {
 			level.Info(spanLog).Log("msg", "local sparse index-header failed cross-validation; will try bucket", "err", valErr)
@@ -244,7 +248,9 @@ func NewStreamBinaryReader(
 	}
 
 	if loaded == nil {
-		bucketLoaded, bucketErr := downloadAndLoadSparseHeaderFromBucket(ctx, blockID, bkt, localBlockDir, sampling, validateLoaded, spanLog)
+		bucketLoaded, bucketErr := downloadAndLoadSparseHeaderFromBucket(
+			ctx, blockID, bkt, localBlockDir, sampling, expectedSparseFormat, validator.validateHeader, validator.validateLoaded, spanLog,
+		)
 		if bucketErr == nil {
 			loaded = bucketLoaded
 		} else {
@@ -376,83 +382,193 @@ func NewStreamBinaryReader(
 	return streamBinaryReader, nil
 }
 
-func validateLoadedSparseHeader(
+type v4LocalSourceIdentity struct {
+	payloadLen           uint64
+	symbolCount          uint32
+	symbolsPayloadCRC32C uint32
+	dirOffsetRel         uint64
+	postingsDirCRC32C    uint32
+}
+
+// sparseHeaderValidator cross-validates candidate SparseFormatV1/V2 sidecars against the local
+// index-header, lazily reading and memoizing V4 local source identity at most once across local
+// and bucket attempts so mismatches reject before decoding Section 1 or decompressing Section 2.
+type sparseHeaderValidator struct {
+	ctx                context.Context
+	blockID            ulid.ULID
+	indexHeaderTOC     *TOCCompat
+	indexHeaderVersion int
+	indexHeaderSize    int64
+	fileDecbufFactory  streamencoding.DecbufFactory
+
+	v4IDLoaded bool
+	v4ID       v4LocalSourceIdentity
+	v4IDErr    error
+}
+
+func newSparseHeaderValidator(
 	ctx context.Context,
-	loaded *LoadedSparseHeader,
+	blockID ulid.ULID,
 	indexHeaderTOC *TOCCompat,
 	indexHeaderVersion int,
 	indexHeaderSize int64,
 	fileDecbufFactory streamencoding.DecbufFactory,
-) error {
-	if loaded == nil {
-		return errors.New("nil sparse index-header")
+) *sparseHeaderValidator {
+	return &sparseHeaderValidator{
+		ctx:                ctx,
+		blockID:            blockID,
+		indexHeaderTOC:     indexHeaderTOC,
+		indexHeaderVersion: indexHeaderVersion,
+		indexHeaderSize:    indexHeaderSize,
+		fileDecbufFactory:  fileDecbufFactory,
 	}
-	if indexHeaderTOC.IndexVersion == index.FormatV2 {
-		if loaded.SparseFormatVersion != SparseFormatV1 || loaded.TSDBIndexVersion != index.FormatV2 {
-			return fmt.Errorf("sparse format %d (index v%d) does not match V2 index-header", loaded.SparseFormatVersion, loaded.TSDBIndexVersion)
-		}
-		return nil
-	}
-	if indexHeaderTOC.IndexVersion != index.FormatV4 {
-		return fmt.Errorf("unsupported index version %d", indexHeaderTOC.IndexVersion)
-	}
-	if loaded.SparseFormatVersion != SparseFormatV2 || loaded.TSDBIndexVersion != index.FormatV4 || loaded.V4Postings == nil {
-		return fmt.Errorf("sparse format %d (index v%d) does not match V4 index-header", loaded.SparseFormatVersion, loaded.TSDBIndexVersion)
-	}
+}
 
-	hdr := loaded.HeaderV2
-	if hdr.TSDBPostingsEndOffset != indexHeaderTOC.PostingsListEnd {
-		return errors.New("sparse v2 postings end offset does not match index-header")
+func (v *sparseHeaderValidator) loadV4LocalIdentity() (v4LocalSourceIdentity, error) {
+	if v.v4IDLoaded {
+		return v.v4ID, v.v4IDErr
 	}
-	if indexHeaderSize < HeaderLen+sparseV2MinV4SymbolsBytes+BinaryTOCLen {
-		return streamencoding.ErrInvalidSize
+	v.v4IDLoaded = true
+	v.v4ID, v.v4IDErr = readV4LocalSourceIdentity(
+		v.ctx, v.indexHeaderTOC, v.indexHeaderVersion, v.indexHeaderSize, v.fileDecbufFactory,
+	)
+	return v.v4ID, v.v4IDErr
+}
+
+func readV4LocalSourceIdentity(
+	ctx context.Context,
+	indexHeaderTOC *TOCCompat,
+	indexHeaderVersion int,
+	indexHeaderSize int64,
+	fileDecbufFactory streamencoding.DecbufFactory,
+) (id v4LocalSourceIdentity, err error) {
+	if indexHeaderSize < HeaderLen+sparseV2MinV4SymbolsBytes+BinaryTOCLen || uint64(indexHeaderSize) > uint64(math.MaxInt) {
+		return v4LocalSourceIdentity{}, streamencoding.ErrInvalidSize
 	}
 	tocOffset := uint64(indexHeaderSize - BinaryTOCLen)
 	if indexHeaderTOC.Symbols < HeaderLen ||
 		indexHeaderTOC.Symbols > indexHeaderTOC.SymbolsEnd ||
 		indexHeaderTOC.SymbolsEnd > tocOffset {
-		return streamencoding.ErrInvalidSize
+		return v4LocalSourceIdentity{}, streamencoding.ErrInvalidSize
 	}
 	symbolsBytes := indexHeaderTOC.SymbolsEnd - indexHeaderTOC.Symbols
-	if symbolsBytes < sparseV2MinV4SymbolsBytes || loaded.Symbols.PayloadEnd() < 12 {
-		return streamencoding.ErrInvalidSize
-	}
-	symbolPayloadLen := loaded.Symbols.PayloadEnd() - 8
-	if symbolPayloadLen > symbolsBytes-24 {
-		return streamencoding.ErrInvalidSize
+	if symbolsBytes < sparseV2MinV4SymbolsBytes {
+		return v4LocalSourceIdentity{}, streamencoding.ErrInvalidSize
 	}
 
-	// Single 12-byte pread verifying both SymbolPayloadLength and SymbolCount against local index-header.
 	raw := fileDecbufFactory.NewRawDecbuf(ctx)
-	var closeErr error
-	defer runutil.CloseWithErrCapture(&closeErr, &raw, "cross-validate V4 symbols prefix")
+	defer runutil.CloseWithErrCapture(&err, &raw, "read local V4 source identity")
 	if err := raw.Err(); err != nil {
-		return err
+		return v4LocalSourceIdentity{}, err
 	}
+	if uint64(raw.Len()) < tocOffset {
+		return v4LocalSourceIdentity{}, streamencoding.ErrInvalidSize
+	}
+
 	raw.ResetAt(int(indexHeaderTOC.Symbols))
 	var symPrefix [12]byte
 	raw.ReadInto(symPrefix[:])
 	if err := raw.Err(); err != nil {
-		return err
+		return v4LocalSourceIdentity{}, err
 	}
-	if binary.BigEndian.Uint64(symPrefix[0:8]) != symbolPayloadLen || binary.BigEndian.Uint32(symPrefix[8:12]) != uint32(loaded.Symbols.Count()) {
-		return errors.New("sparse v2 symbols header does not match local index-header")
+	payloadLen := binary.BigEndian.Uint64(symPrefix[0:8])
+	symbolCount := binary.BigEndian.Uint32(symPrefix[8:12])
+	// Bounds-check payloadLen before computing the CRC offset to prevent uint64 wraparound or negative int offsets.
+	if payloadLen < 4 || payloadLen > symbolsBytes-24 {
+		return v4LocalSourceIdentity{}, streamencoding.ErrInvalidSize
+	}
+	crcOff := indexHeaderTOC.Symbols + 8 + payloadLen
+	raw.ResetAt(int(crcOff))
+	var crcBuf [4]byte
+	raw.ReadInto(crcBuf[:])
+	if err := raw.Err(); err != nil {
+		return v4LocalSourceIdentity{}, err
+	}
+	id = v4LocalSourceIdentity{
+		payloadLen:           payloadLen,
+		symbolCount:          symbolCount,
+		symbolsPayloadCRC32C: binary.BigEndian.Uint32(crcBuf[:]),
 	}
 
 	if indexHeaderVersion == BinaryFormatV1 {
 		const minPostingsTail = sparseV2PPOTHeaderLen + sparseV2MinPPOTDirBytes + indexTOCLen // 88
-		const minDirAndTOC = sparseV2MinPPOTDirBytes + indexTOCLen                            // 60
-		if hdr.TSDBPostingsOffset != indexHeaderTOC.PostingsStart ||
-			hdr.TSDBPostingsTableOffset != indexHeaderTOC.PostingsTableOrigin {
-			return errors.New("sparse v2 postings origin does not match BinaryFormatV1 index-header")
-		}
 		if tocOffset < indexHeaderTOC.SymbolsEnd+16+minPostingsTail ||
 			indexHeaderTOC.PostingsOffsetTable < indexHeaderTOC.SymbolsEnd+16 ||
 			indexHeaderTOC.PostingsOffsetTable > tocOffset-minPostingsTail {
-			return streamencoding.ErrInvalidSize
+			return v4LocalSourceIdentity{}, streamencoding.ErrInvalidSize
 		}
 		copiedLen := tocOffset - indexHeaderTOC.PostingsOffsetTable
-		if hdr.PagesEndRelOffset > copiedLen-minDirAndTOC {
+		if copiedLen > math.MaxUint64-indexHeaderTOC.PostingsTableOrigin {
+			return v4LocalSourceIdentity{}, streamencoding.ErrInvalidSize
+		}
+
+		raw.ResetAt(int(indexHeaderTOC.PostingsOffsetTable))
+		var ppotHdr [sparseV2PPOTHeaderLen]byte
+		raw.ReadInto(ppotHdr[:])
+		if err := raw.Err(); err != nil {
+			return v4LocalSourceIdentity{}, err
+		}
+		dirOffAbs, dirSize, err := streamindex.ReadPPOT0002Header(
+			ppotHdr[:], indexHeaderTOC.PostingsTableOrigin, indexHeaderTOC.PostingsTableOrigin+copiedLen,
+		)
+		if err != nil {
+			return v4LocalSourceIdentity{}, err
+		}
+		dirOffsetRel := dirOffAbs - indexHeaderTOC.PostingsTableOrigin
+		dirCRCOff := indexHeaderTOC.PostingsOffsetTable + dirOffsetRel + dirSize - 4
+		raw.ResetAt(int(dirCRCOff))
+		raw.ReadInto(crcBuf[:])
+		if err := raw.Err(); err != nil {
+			return v4LocalSourceIdentity{}, err
+		}
+		id.dirOffsetRel = dirOffsetRel
+		id.postingsDirCRC32C = binary.BigEndian.Uint32(crcBuf[:])
+	}
+
+	return id, nil
+}
+
+func (v *sparseHeaderValidator) validateHeader(hdr SparseHeaderV2) error {
+	if v.indexHeaderTOC.IndexVersion != index.FormatV4 {
+		return fmt.Errorf("sparse format %d does not match index v%d header", SparseFormatV2, v.indexHeaderTOC.IndexVersion)
+	}
+	if hdr.SourceBlockID != v.blockID {
+		return fmt.Errorf("sparse v2 block ID %s does not match expected %s", hdr.SourceBlockID, v.blockID)
+	}
+	if hdr.TSDBPostingsEndOffset != v.indexHeaderTOC.PostingsListEnd {
+		return errors.New("sparse v2 postings end offset does not match index-header")
+	}
+	if v.indexHeaderSize < HeaderLen+sparseV2MinV4SymbolsBytes+BinaryTOCLen || uint64(v.indexHeaderSize) > uint64(math.MaxInt) {
+		return streamencoding.ErrInvalidSize
+	}
+	tocOffset := uint64(v.indexHeaderSize - BinaryTOCLen)
+	if v.indexHeaderTOC.Symbols < HeaderLen ||
+		v.indexHeaderTOC.Symbols > v.indexHeaderTOC.SymbolsEnd ||
+		v.indexHeaderTOC.SymbolsEnd > tocOffset {
+		return streamencoding.ErrInvalidSize
+	}
+	symbolsBytes := v.indexHeaderTOC.SymbolsEnd - v.indexHeaderTOC.Symbols
+	if symbolsBytes < sparseV2MinV4SymbolsBytes {
+		return streamencoding.ErrInvalidSize
+	}
+	if hdr.HasCompleteTSDBTOC() && hdr.TSDBSeriesOffset-hdr.TSDBSymbolsOffset != symbolsBytes {
+		return errors.New("sparse v2 symbols section length does not match local index-header")
+	}
+
+	if v.indexHeaderVersion == BinaryFormatV1 {
+		const minPostingsTail = sparseV2PPOTHeaderLen + sparseV2MinPPOTDirBytes + indexTOCLen // 88
+		const minDirAndTOC = sparseV2MinPPOTDirBytes + indexTOCLen                            // 60
+		if hdr.TSDBPostingsOffset != v.indexHeaderTOC.PostingsStart ||
+			hdr.TSDBPostingsTableOffset != v.indexHeaderTOC.PostingsTableOrigin {
+			return errors.New("sparse v2 postings origin does not match BinaryFormatV1 index-header")
+		}
+		if tocOffset < v.indexHeaderTOC.SymbolsEnd+16+minPostingsTail ||
+			v.indexHeaderTOC.PostingsOffsetTable < v.indexHeaderTOC.SymbolsEnd+16 ||
+			v.indexHeaderTOC.PostingsOffsetTable > tocOffset-minPostingsTail {
+			return streamencoding.ErrInvalidSize
+		}
+		copiedLen := tocOffset - v.indexHeaderTOC.PostingsOffsetTable
+		if copiedLen > math.MaxUint64-v.indexHeaderTOC.PostingsTableOrigin || hdr.PagesEndRelOffset > copiedLen-minDirAndTOC {
 			return streamencoding.ErrInvalidSize
 		}
 		if hdr.HasCompleteTSDBTOC() && copiedLen != hdr.TSDBIndexSize-hdr.TSDBPostingsTableOffset {
@@ -460,6 +576,47 @@ func validateLoadedSparseHeader(
 		}
 	}
 
+	id, err := v.loadV4LocalIdentity()
+	if err != nil {
+		return err
+	}
+	if hdr.SourceSymbolsPayloadCRC32C != id.symbolsPayloadCRC32C {
+		return errors.New("sparse v2 symbols payload checksum does not match local index-header")
+	}
+	if v.indexHeaderVersion == BinaryFormatV1 {
+		if hdr.PagesEndRelOffset != id.dirOffsetRel {
+			return errors.New("sparse v2 postings directory offset does not match BinaryFormatV1 index-header")
+		}
+		if hdr.SourcePostingsDirCRC32C != id.postingsDirCRC32C {
+			return errors.New("sparse v2 postings directory checksum does not match BinaryFormatV1 index-header")
+		}
+	}
+	return nil
+}
+
+func (v *sparseHeaderValidator) validateLoaded(loaded *LoadedSparseHeader) error {
+	if loaded == nil {
+		return errors.New("nil sparse index-header")
+	}
+	if v.indexHeaderTOC.IndexVersion == index.FormatV2 {
+		if loaded.SparseFormatVersion != SparseFormatV1 || loaded.TSDBIndexVersion != index.FormatV2 {
+			return fmt.Errorf("sparse format %d (index v%d) does not match V2 index-header", loaded.SparseFormatVersion, loaded.TSDBIndexVersion)
+		}
+		return nil
+	}
+	if v.indexHeaderTOC.IndexVersion != index.FormatV4 {
+		return fmt.Errorf("unsupported index version %d", v.indexHeaderTOC.IndexVersion)
+	}
+	if loaded.SparseFormatVersion != SparseFormatV2 || loaded.TSDBIndexVersion != index.FormatV4 || loaded.V4Postings == nil {
+		return fmt.Errorf("sparse format %d (index v%d) does not match V4 index-header", loaded.SparseFormatVersion, loaded.TSDBIndexVersion)
+	}
+	id, err := v.loadV4LocalIdentity()
+	if err != nil {
+		return err
+	}
+	if loaded.Symbols.PayloadEnd() != 8+id.payloadLen || uint32(loaded.Symbols.Count()) != id.symbolCount {
+		return errors.New("sparse v2 symbols header does not match local index-header")
+	}
 	return nil
 }
 
@@ -598,6 +755,10 @@ func reconstructSparseHeaderV2(
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("load embedded symbol directory: %w", err)
 	}
+	symPayloadCRC, err := readV4SymbolsPayloadCRC32C(ctx, symbolsFactory, symbolsTOC.Symbols, symbolsTOC.SymbolsEnd, symPayloadEnd)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("read embedded symbols payload CRC: %w", err)
+	}
 	sparseSymbols, err := streamindex.NewSparseSymbolsWithPayloadEnd(symCount, symOffsets, symPayloadEnd)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("build embedded symbol offsets: %w", err)
@@ -694,16 +855,18 @@ func reconstructSparseHeaderV2(
 		}
 
 		headerBase = SparseHeaderV2{
-			SparseFormatVersion:     SparseFormatV2,
-			TSDBIndexVersion:        index.FormatV4,
-			HeaderFlags:             SparseHeaderV2FlagCompleteTSDBTOC,
-			SymbolSamplingFactor:    sparseV2SymbolSamplingFactor,
-			TSDBIndexSize:           uint64(indexAttrs.Size),
-			TSDBSymbolsOffset:       postingsTOC.Symbols,
-			TSDBSeriesOffset:        postingsTOC.SymbolsEnd,
-			TSDBPostingsOffset:      postingsTOC.PostingsStart,
-			TSDBPostingsEndOffset:   postingsTOC.PostingsListEnd,
-			TSDBPostingsTableOffset: postingsTOC.PostingsTableOrigin,
+			SparseFormatVersion:        SparseFormatV2,
+			TSDBIndexVersion:           index.FormatV4,
+			HeaderFlags:                SparseHeaderV2FlagCompleteTSDBTOC,
+			SymbolSamplingFactor:       sparseV2SymbolSamplingFactor,
+			TSDBIndexSize:              uint64(indexAttrs.Size),
+			TSDBSymbolsOffset:          postingsTOC.Symbols,
+			TSDBSeriesOffset:           postingsTOC.SymbolsEnd,
+			TSDBPostingsOffset:         postingsTOC.PostingsStart,
+			TSDBPostingsEndOffset:      postingsTOC.PostingsListEnd,
+			TSDBPostingsTableOffset:    postingsTOC.PostingsTableOrigin,
+			SourceBlockID:              blockID,
+			SourceSymbolsPayloadCRC32C: symPayloadCRC,
 		}
 		encOpts = streamindex.PostingsV4EncodeOptions{
 			DirReader:           dirReader,
@@ -735,6 +898,9 @@ func reconstructSparseHeaderV2(
 			return nil, nil, nil, streamencoding.ErrInvalidSize
 		}
 		copiedLen := tocOffset - postingsTOC.PostingsOffsetTable
+		if copiedLen > math.MaxUint64-postingsTOC.PostingsTableOrigin {
+			return nil, nil, nil, streamencoding.ErrInvalidSize
+		}
 		var ppotHdr [sparseV2PPOTHeaderLen]byte
 		if err := readFullAt(hdrFile, ppotHdr[:], int64(postingsTOC.PostingsOffsetTable)); err != nil {
 			return nil, nil, nil, fmt.Errorf("read local PPOT0002 header: %w", err)
@@ -748,12 +914,14 @@ func reconstructSparseHeaderV2(
 
 		// Extract the trailing 52-byte TSDB TOC copied at [fileSize-72 : fileSize-20) to set CompleteTSDBTOC = 1.
 		headerBase = SparseHeaderV2{
-			SparseFormatVersion:     SparseFormatV2,
-			TSDBIndexVersion:        index.FormatV4,
-			SymbolSamplingFactor:    sparseV2SymbolSamplingFactor,
-			TSDBPostingsOffset:      postingsTOC.PostingsStart,
-			TSDBPostingsEndOffset:   postingsTOC.PostingsListEnd,
-			TSDBPostingsTableOffset: postingsTOC.PostingsTableOrigin,
+			SparseFormatVersion:        SparseFormatV2,
+			TSDBIndexVersion:           index.FormatV4,
+			SymbolSamplingFactor:       sparseV2SymbolSamplingFactor,
+			TSDBPostingsOffset:         postingsTOC.PostingsStart,
+			TSDBPostingsEndOffset:      postingsTOC.PostingsListEnd,
+			TSDBPostingsTableOffset:    postingsTOC.PostingsTableOrigin,
+			SourceBlockID:              blockID,
+			SourceSymbolsPayloadCRC32C: symPayloadCRC,
 		}
 		const minPostingsTail = sparseV2PPOTHeaderLen + sparseV2MinPPOTDirBytes + indexTOCLen // 88
 		if copiedLen >= minPostingsTail && postingsTOC.PostingsTableOrigin <= uint64(math.MaxInt)-copiedLen {

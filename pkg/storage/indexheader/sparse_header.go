@@ -64,8 +64,19 @@ func downloadSparseHeaderToDisk(
 	localBlockDir := filepath.Join(dir, blockID.String())
 	localSparseHeaderPath := filepath.Join(localBlockDir, block.SparseIndexHeaderFilename)
 
-	if _, err := os.Stat(localSparseHeaderPath); err == nil {
-		return nil
+	if f, err := os.Open(localSparseHeaderPath); err == nil {
+		var valid bool
+		if stat, statErr := f.Stat(); statErr == nil {
+			if valErr := validateSparseHeaderPrefix(f, stat.Size(), blockID); valErr == nil {
+				valid = true
+			} else {
+				level.Info(l).Log("msg", "existing local sparse index-header failed prefix validation; will try bucket", "path", localSparseHeaderPath, "err", valErr)
+			}
+		}
+		_ = f.Close()
+		if valid {
+			return nil
+		}
 	}
 
 	level.Debug(l).Log("msg", "sparse index-header does not exist on disk; will try bucket")
@@ -94,7 +105,7 @@ func downloadSparseHeaderToDisk(
 	if err != nil {
 		return err
 	}
-	if err := validateSparseHeaderPrefix(tmpFile, written); err != nil {
+	if err := validateSparseHeaderPrefix(tmpFile, written, blockID); err != nil {
 		return fmt.Errorf("invalid sparse index-header downloaded from bucket: %w", err)
 	}
 	if err := tmpFile.Sync(); err != nil {
@@ -113,7 +124,7 @@ func downloadSparseHeaderToDisk(
 	return nil
 }
 
-func validateSparseHeaderPrefix(r io.ReaderAt, fileSize int64) error {
+func validateSparseHeaderPrefix(r io.ReaderAt, fileSize int64, blockID ulid.ULID) error {
 	if fileSize < 4 {
 		return streamencoding.ErrInvalidSize
 	}
@@ -122,12 +133,21 @@ func validateSparseHeaderPrefix(r io.ReaderAt, fileSize int64) error {
 		return err
 	}
 	if binary.BigEndian.Uint32(magic[:]) == MagicSparseIndexHeader {
-		return validateSparseHeaderV2Prefix(r, fileSize)
+		return validateSparseHeaderV2Prefix(r, fileSize, blockID)
 	}
 	if magic[0] == gzipMagic0 && magic[1] == gzipMagic1 {
 		return nil
 	}
 	return fmt.Errorf("unknown sparse index-header magic %#x", binary.BigEndian.Uint32(magic[:]))
+}
+
+func validateSparseHeaderV2BlockID(blockID ulid.ULID) func(SparseHeaderV2) error {
+	return func(hdr SparseHeaderV2) error {
+		if hdr.SourceBlockID != blockID {
+			return fmt.Errorf("sparse index-header v2 block ID %s does not match expected %s", hdr.SourceBlockID, blockID)
+		}
+		return nil
+	}
 }
 
 // LoadSparseIndexHeaderFromDisk loads an existing on-disk sparse index-header (SparseFormatV1 or SparseFormatV2)
@@ -145,7 +165,7 @@ func LoadSparseIndexHeaderFromDisk(
 	localBlockDir := filepath.Join(dir, blockID.String())
 	localSparseHeaderPath := filepath.Join(localBlockDir, block.SparseIndexHeaderFilename)
 
-	loaded, err := loadSparseHeaderFromFile(localSparseHeaderPath, sampling, l)
+	loaded, err := loadSparseHeaderFromFileWithValidation(localSparseHeaderPath, sampling, 0, validateSparseHeaderV2BlockID(blockID), l)
 	if err != nil {
 		level.Error(spanLog).Log(
 			"msg", "failed to load sparse index-header from disk",
@@ -157,6 +177,16 @@ func LoadSparseIndexHeaderFromDisk(
 }
 
 func loadSparseHeaderFromFile(path string, sampling streamindex.SamplingConfig, l log.Logger) (*LoadedSparseHeader, error) {
+	return loadSparseHeaderFromFileWithValidation(path, sampling, 0, nil, l)
+}
+
+func loadSparseHeaderFromFileWithValidation(
+	path string,
+	sampling streamindex.SamplingConfig,
+	expectedFormat int,
+	validateHeader func(SparseHeaderV2) error,
+	l log.Logger,
+) (*LoadedSparseHeader, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -167,17 +197,19 @@ func loadSparseHeaderFromFile(path string, sampling streamindex.SamplingConfig, 
 	if err != nil {
 		return nil, err
 	}
-	return loadSparseHeaderFromReaderAt(f, stat.Size(), sampling, l)
+	return loadSparseHeaderFromReaderAt(f, stat.Size(), sampling, expectedFormat, validateHeader, l)
 }
 
 func loadSparseHeader(data []byte, sampling streamindex.SamplingConfig, l log.Logger) (*LoadedSparseHeader, error) {
-	return loadSparseHeaderFromReaderAt(bytes.NewReader(data), int64(len(data)), sampling, l)
+	return loadSparseHeaderFromReaderAt(bytes.NewReader(data), int64(len(data)), sampling, 0, nil, l)
 }
 
 func loadSparseHeaderFromReaderAt(
 	r io.ReaderAt,
 	fileSize int64,
 	sampling streamindex.SamplingConfig,
+	expectedFormat int,
+	validateHeader func(SparseHeaderV2) error,
 	l log.Logger,
 ) (*LoadedSparseHeader, error) {
 	if fileSize < 4 {
@@ -188,9 +220,15 @@ func loadSparseHeaderFromReaderAt(
 		return nil, err
 	}
 	if binary.BigEndian.Uint32(magic[:]) == MagicSparseIndexHeader {
-		return loadSparseHeaderV2(r, fileSize, sampling)
+		if expectedFormat != 0 && expectedFormat != SparseFormatV2 {
+			return nil, fmt.Errorf("sparse format %d does not match expected format %d", SparseFormatV2, expectedFormat)
+		}
+		return loadSparseHeaderV2(r, fileSize, sampling, validateHeader)
 	}
 	if magic[0] == gzipMagic0 && magic[1] == gzipMagic1 {
+		if expectedFormat != 0 && expectedFormat != SparseFormatV1 {
+			return nil, fmt.Errorf("sparse format %d does not match expected format %d", SparseFormatV1, expectedFormat)
+		}
 		raw, err := io.ReadAll(io.NewSectionReader(r, 0, fileSize))
 		if err != nil {
 			return nil, err
@@ -237,6 +275,7 @@ func loadSparseHeaderV2(
 	r io.ReaderAt,
 	fileSize int64,
 	sampling streamindex.SamplingConfig,
+	validateHeader func(SparseHeaderV2) error,
 ) (*LoadedSparseHeader, error) {
 	if fileSize < SparseHeaderV2MinFileSize {
 		return nil, streamencoding.ErrInvalidSize
@@ -248,6 +287,11 @@ func loadSparseHeaderV2(
 	hdr, err := DecodeSparseHeaderV2(hdrBuf[:], uint64(fileSize))
 	if err != nil {
 		return nil, err
+	}
+	if validateHeader != nil {
+		if err := validateHeader(hdr); err != nil {
+			return nil, err
+		}
 	}
 
 	// Section 1: SymbolsDirectory (always uncompressed).
@@ -326,7 +370,8 @@ func DownloadAndLoadSparseHeader(
 	localBlockDir := filepath.Join(dir, blockID.String())
 	localSparseHeaderPath := filepath.Join(localBlockDir, block.SparseIndexHeaderFilename)
 
-	loaded, err := loadSparseHeaderFromFile(localSparseHeaderPath, sampling, l)
+	validateHdr := validateSparseHeaderV2BlockID(blockID)
+	loaded, err := loadSparseHeaderFromFileWithValidation(localSparseHeaderPath, sampling, 0, validateHdr, l)
 	if err == nil {
 		return loaded, nil
 	}
@@ -335,7 +380,7 @@ func DownloadAndLoadSparseHeader(
 		"msg", "sparse index-header not usable from local disk; will try bucket",
 		"path", localSparseHeaderPath, "err", err,
 	)
-	return downloadAndLoadSparseHeaderFromBucket(ctx, blockID, bkt, localBlockDir, sampling, nil, spanLog)
+	return downloadAndLoadSparseHeaderFromBucket(ctx, blockID, bkt, localBlockDir, sampling, 0, validateHdr, nil, spanLog)
 }
 
 func downloadAndLoadSparseHeaderFromBucket(
@@ -344,7 +389,9 @@ func downloadAndLoadSparseHeaderFromBucket(
 	bkt objstore.InstrumentedBucketReader,
 	localBlockDir string,
 	sampling streamindex.SamplingConfig,
-	validate func(*LoadedSparseHeader) error,
+	expectedFormat int,
+	validateHeader func(SparseHeaderV2) error,
+	validateLoaded func(*LoadedSparseHeader) error,
 	l log.Logger,
 ) (*LoadedSparseHeader, error) {
 	reader, err := openBucketSparseHeader(ctx, blockID, bkt)
@@ -366,12 +413,12 @@ func downloadAndLoadSparseHeaderFromBucket(
 		if readErr != nil {
 			return nil, readErr
 		}
-		loaded, loadErr := loadSparseHeader(data, sampling, l)
+		loaded, loadErr := loadSparseHeaderFromReaderAt(bytes.NewReader(data), int64(len(data)), sampling, expectedFormat, validateHeader, l)
 		if loadErr != nil {
 			return nil, loadErr
 		}
-		if validate != nil {
-			if valErr := validate(loaded); valErr != nil {
+		if validateLoaded != nil {
+			if valErr := validateLoaded(loaded); valErr != nil {
 				return nil, valErr
 			}
 		}
@@ -405,24 +452,24 @@ func downloadAndLoadSparseHeaderFromBucket(
 		if readErr != nil {
 			return nil, readErr
 		}
-		loaded, loadErr := loadSparseHeader(data, sampling, l)
+		loaded, loadErr := loadSparseHeaderFromReaderAt(bytes.NewReader(data), int64(len(data)), sampling, expectedFormat, validateHeader, l)
 		if loadErr != nil {
 			return nil, loadErr
 		}
-		if validate != nil {
-			if valErr := validate(loaded); valErr != nil {
+		if validateLoaded != nil {
+			if valErr := validateLoaded(loaded); valErr != nil {
 				return nil, valErr
 			}
 		}
 		return loaded, nil
 	}
 
-	loaded, loadErr := loadSparseHeaderFromReaderAt(tmpFile, written, sampling, l)
+	loaded, loadErr := loadSparseHeaderFromReaderAt(tmpFile, written, sampling, expectedFormat, validateHeader, l)
 	if loadErr != nil {
 		return nil, loadErr
 	}
-	if validate != nil {
-		if valErr := validate(loaded); valErr != nil {
+	if validateLoaded != nil {
+		if valErr := validateLoaded(loaded); valErr != nil {
 			return nil, valErr
 		}
 	}
@@ -512,7 +559,7 @@ func BuildAndWriteSparseHeaderFromTSDBIndex(
 	}
 
 	if indexTOC.IndexVersion == index.FormatV4 {
-		return buildAndWriteSparseHeaderV2FromDiskTSDBIndex(ctx, indexPath, sparseHeaderPath, indexTOC, indexSize, filePoolDecbufFactory, sparseSampleFactor)
+		return buildAndWriteSparseHeaderV2FromDiskTSDBIndex(ctx, blockID, indexPath, sparseHeaderPath, indexTOC, indexSize, filePoolDecbufFactory, sparseSampleFactor)
 	}
 
 	sparseSymbols, sparsePostingsOffsets, err := buildInMemorySparseHeaderFromIndexHeader(
@@ -536,6 +583,7 @@ func BuildAndWriteSparseHeaderFromTSDBIndex(
 
 func buildAndWriteSparseHeaderV2FromDiskTSDBIndex(
 	ctx context.Context,
+	blockID ulid.ULID,
 	indexPath string,
 	sparseHeaderPath string,
 	indexTOC *TOCCompat,
@@ -568,6 +616,18 @@ func buildAndWriteSparseHeaderV2FromDiskTSDBIndex(
 	}
 	defer runutil.CloseWithErrCapture(&err, indexFile, "close V4 index file")
 
+	if indexTOC.SymbolsEnd < indexTOC.Symbols ||
+		indexTOC.SymbolsEnd-indexTOC.Symbols < sparseV2MinV4SymbolsBytes ||
+		symPayloadEnd < 12 ||
+		symPayloadEnd > indexTOC.SymbolsEnd-indexTOC.Symbols-16 {
+		return streamencoding.ErrInvalidSize
+	}
+	var symCRCBuf [4]byte
+	if err := readFullAt(indexFile, symCRCBuf[:], int64(indexTOC.Symbols+symPayloadEnd)); err != nil {
+		return fmt.Errorf("read V4 symbols payload CRC: %w", err)
+	}
+	symPayloadCRC := binary.BigEndian.Uint32(symCRCBuf[:])
+
 	var ppotHdr [sparseV2PPOTHeaderLen]byte
 	if err := readFullAt(indexFile, ppotHdr[:], int64(indexTOC.PostingsTableOrigin)); err != nil {
 		return fmt.Errorf("read PPOT0002 header: %w", err)
@@ -579,16 +639,18 @@ func buildAndWriteSparseHeaderV2FromDiskTSDBIndex(
 	}
 
 	headerBase := SparseHeaderV2{
-		SparseFormatVersion:     SparseFormatV2,
-		TSDBIndexVersion:        index.FormatV4,
-		HeaderFlags:             SparseHeaderV2FlagCompleteTSDBTOC,
-		SymbolSamplingFactor:    sparseV2SymbolSamplingFactor,
-		TSDBIndexSize:           indexSize,
-		TSDBSymbolsOffset:       indexTOC.Symbols,
-		TSDBSeriesOffset:        indexTOC.SymbolsEnd,
-		TSDBPostingsOffset:      indexTOC.PostingsStart,
-		TSDBPostingsEndOffset:   indexTOC.PostingsListEnd,
-		TSDBPostingsTableOffset: indexTOC.PostingsTableOrigin,
+		SparseFormatVersion:        SparseFormatV2,
+		TSDBIndexVersion:           index.FormatV4,
+		HeaderFlags:                SparseHeaderV2FlagCompleteTSDBTOC,
+		SymbolSamplingFactor:       sparseV2SymbolSamplingFactor,
+		TSDBIndexSize:              indexSize,
+		TSDBSymbolsOffset:          indexTOC.Symbols,
+		TSDBSeriesOffset:           indexTOC.SymbolsEnd,
+		TSDBPostingsOffset:         indexTOC.PostingsStart,
+		TSDBPostingsEndOffset:      indexTOC.PostingsListEnd,
+		TSDBPostingsTableOffset:    indexTOC.PostingsTableOrigin,
+		SourceBlockID:              blockID,
+		SourceSymbolsPayloadCRC32C: symPayloadCRC,
 	}
 
 	encOpts := streamindex.PostingsV4EncodeOptions{
@@ -654,7 +716,39 @@ func writeSparseHeaderV2ToDisk(
 	return nil
 }
 
-// writeSparseHeaderV2 writes a complete SparseFormatV2 file (128B header + Section 1 + Section 2)
+// readV4SymbolsPayloadCRC32C reads the stored 4-byte Castagnoli CRC32C trailer immediately following
+// the V4 symbol payload at symbolsOffset + payloadEnd.
+func readV4SymbolsPayloadCRC32C(
+	ctx context.Context,
+	factory streamencoding.DecbufFactory,
+	symbolsOffset, symbolsEnd, payloadEnd uint64,
+) (crc uint32, err error) {
+	if symbolsEnd < symbolsOffset ||
+		symbolsEnd-symbolsOffset < sparseV2MinV4SymbolsBytes ||
+		payloadEnd < 12 ||
+		payloadEnd > symbolsEnd-symbolsOffset-16 ||
+		symbolsOffset > uint64(math.MaxInt)-payloadEnd-4 {
+		return 0, streamencoding.ErrInvalidSize
+	}
+	raw := factory.NewRawDecbuf(ctx)
+	defer runutil.CloseWithErrCapture(&err, &raw, "read V4 symbols payload CRC")
+	if err := raw.Err(); err != nil {
+		return 0, err
+	}
+	crcOff := symbolsOffset + payloadEnd
+	if crcOff+4 > uint64(raw.Len()) {
+		return 0, streamencoding.ErrInvalidSize
+	}
+	raw.ResetAt(int(crcOff))
+	var buf [4]byte
+	raw.ReadInto(buf[:])
+	if err := raw.Err(); err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint32(buf[:]), nil
+}
+
+// writeSparseHeaderV2 writes a complete SparseFormatV2 file (160B header + Section 1 + Section 2)
 // and patches the fixed header at offset 0 once section sizes and aggregate counts are known.
 func writeSparseHeaderV2(
 	ctx context.Context,
@@ -663,6 +757,10 @@ func writeSparseHeaderV2(
 	sparseSymbols streamindex.SparseSymbols,
 	encOpts streamindex.PostingsV4EncodeOptions,
 ) error {
+	if headerBase.SourceBlockID == (ulid.ULID{}) {
+		return errors.New("missing source block ID in sparse index-header v2")
+	}
+
 	var placeholder [SparseHeaderV2FixedLen]byte
 	if _, err := out.Write(placeholder[:]); err != nil {
 		return err
@@ -703,6 +801,7 @@ func writeSparseHeaderV2(
 	headerBase.TotalSpans = summary.TotalSpans
 	headerBase.TotalUnpackedStringBytes = summary.TotalUnpackedStringBytes
 	headerBase.PagesEndRelOffset = summary.PagesEndRelOffset
+	headerBase.SourcePostingsDirCRC32C = summary.PostingsDirCRC32C
 
 	if _, err := out.Seek(0, io.SeekStart); err != nil {
 		return err

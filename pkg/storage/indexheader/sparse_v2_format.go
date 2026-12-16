@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/klauspost/compress/s2"
+	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/prometheus/tsdb/index"
 
 	streamencoding "github.com/grafana/mimir/pkg/storage/indexheader/encoding"
@@ -28,14 +29,14 @@ const (
 	// SparseFormatV2 is the TSDB index v4-aware binary sparse index-header.
 	SparseFormatV2 = 2
 
-	// SparseHeaderV2FixedLen is the size of the uncompressed fixed header (2 x 64B cache lines).
-	SparseHeaderV2FixedLen = 128
+	// SparseHeaderV2FixedLen is the size of the uncompressed fixed header.
+	SparseHeaderV2FixedLen = 160
 	// SparseHeaderV2SectionEnvelopeLen is the 4B prefix + 12B trailer overhead per section.
 	SparseHeaderV2SectionEnvelopeLen = 16
 	// SparseHeaderV2MinSymbolsSectionLen is 16B framing + 12B empty SymbolsDirectory payload.
 	SparseHeaderV2MinSymbolsSectionLen = 28
 	// SparseHeaderV2MinFileSize is the minimum valid byte size of a SparseFormatV2 file:
-	// 128B fixed header + 28B minimum Section 1 + 16B minimum Section 2.
+	// 160B fixed header + 28B minimum Section 1 + 16B minimum Section 2.
 	SparseHeaderV2MinFileSize = SparseHeaderV2FixedLen + SparseHeaderV2MinSymbolsSectionLen + SparseHeaderV2SectionEnvelopeLen
 
 	// SparseHeaderV2FlagCompleteTSDBTOC indicates TSDBIndexSize, TSDBSymbolsOffset, and TSDBSeriesOffset are populated.
@@ -80,27 +81,30 @@ var (
 	}
 )
 
-// SparseHeaderV2 represents the 128-byte fixed file header of a SparseFormatV2 sidecar.
+// SparseHeaderV2 represents the 160-byte fixed file header of a SparseFormatV2 sidecar.
 type SparseHeaderV2 struct {
-	SparseFormatVersion      uint8
-	TSDBIndexVersion         uint8
-	HeaderFlags              uint16
-	SymbolSamplingFactor     uint32
-	PostingsSamplingFactor   uint32
-	TSDBIndexSize            uint64
-	TSDBSymbolsOffset        uint64
-	TSDBSeriesOffset         uint64
-	TSDBPostingsOffset       uint64
-	TSDBPostingsEndOffset    uint64
-	TSDBPostingsTableOffset  uint64
-	SymbolsSectionOffset     uint64
-	SymbolsSectionLength     uint64
-	PostingsSectionOffset    uint64
-	PostingsSectionLength    uint64
-	GroupCount               uint32
-	TotalSpans               uint32
-	TotalUnpackedStringBytes uint64
-	PagesEndRelOffset        uint64
+	SparseFormatVersion        uint8
+	TSDBIndexVersion           uint8
+	HeaderFlags                uint16
+	SymbolSamplingFactor       uint32
+	PostingsSamplingFactor     uint32
+	TSDBIndexSize              uint64
+	TSDBSymbolsOffset          uint64
+	TSDBSeriesOffset           uint64
+	TSDBPostingsOffset         uint64
+	TSDBPostingsEndOffset      uint64
+	TSDBPostingsTableOffset    uint64
+	SymbolsSectionOffset       uint64
+	SymbolsSectionLength       uint64
+	PostingsSectionOffset      uint64
+	PostingsSectionLength      uint64
+	GroupCount                 uint32
+	TotalSpans                 uint32
+	TotalUnpackedStringBytes   uint64
+	PagesEndRelOffset          uint64
+	SourceBlockID              ulid.ULID
+	SourceSymbolsPayloadCRC32C uint32
+	SourcePostingsDirCRC32C    uint32
 }
 
 // HasCompleteTSDBTOC reports whether TSDBIndexSize, TSDBSymbolsOffset, and TSDBSeriesOffset are populated.
@@ -131,12 +135,15 @@ func (h SparseHeaderV2) MarshalBinary() [SparseHeaderV2FixedLen]byte {
 	binary.BigEndian.PutUint32(b[100:104], h.TotalSpans)
 	binary.BigEndian.PutUint64(b[104:112], h.TotalUnpackedStringBytes)
 	binary.BigEndian.PutUint64(b[112:120], h.PagesEndRelOffset)
-	// b[120:124] reserved = 0.
-	binary.BigEndian.PutUint32(b[124:128], crc32.Checksum(b[0:124], castagnoliTable))
+	copy(b[120:136], h.SourceBlockID[:])
+	binary.BigEndian.PutUint32(b[136:140], h.SourceSymbolsPayloadCRC32C)
+	binary.BigEndian.PutUint32(b[140:144], h.SourcePostingsDirCRC32C)
+	// b[144:156] reserved = 0.
+	binary.BigEndian.PutUint32(b[156:160], crc32.Checksum(b[0:156], castagnoliTable))
 	return b
 }
 
-// DecodeSparseHeaderV2 decodes and validates the 128-byte SparseFormatV2 fixed header against fileSize.
+// DecodeSparseHeaderV2 decodes and validates the 160-byte SparseFormatV2 fixed header against fileSize.
 func DecodeSparseHeaderV2(b []byte, fileSize uint64) (SparseHeaderV2, error) {
 	if len(b) < SparseHeaderV2FixedLen || fileSize < SparseHeaderV2MinFileSize {
 		return SparseHeaderV2{}, streamencoding.ErrInvalidSize
@@ -144,34 +151,41 @@ func DecodeSparseHeaderV2(b []byte, fileSize uint64) (SparseHeaderV2, error) {
 	if binary.BigEndian.Uint32(b[0:4]) != MagicSparseIndexHeader {
 		return SparseHeaderV2{}, fmt.Errorf("invalid sparse index-header v2 magic: %#x", binary.BigEndian.Uint32(b[0:4]))
 	}
-	if crc32.Checksum(b[0:124], castagnoliTable) != binary.BigEndian.Uint32(b[124:128]) {
+	if crc32.Checksum(b[0:156], castagnoliTable) != binary.BigEndian.Uint32(b[156:160]) {
 		return SparseHeaderV2{}, streamencoding.ErrInvalidChecksum
 	}
 
 	h := SparseHeaderV2{
-		SparseFormatVersion:      b[4],
-		TSDBIndexVersion:         b[5],
-		HeaderFlags:              binary.BigEndian.Uint16(b[6:8]),
-		SymbolSamplingFactor:     binary.BigEndian.Uint32(b[8:12]),
-		PostingsSamplingFactor:   binary.BigEndian.Uint32(b[12:16]),
-		TSDBIndexSize:            binary.BigEndian.Uint64(b[16:24]),
-		TSDBSymbolsOffset:        binary.BigEndian.Uint64(b[24:32]),
-		TSDBSeriesOffset:         binary.BigEndian.Uint64(b[32:40]),
-		TSDBPostingsOffset:       binary.BigEndian.Uint64(b[40:48]),
-		TSDBPostingsEndOffset:    binary.BigEndian.Uint64(b[48:56]),
-		TSDBPostingsTableOffset:  binary.BigEndian.Uint64(b[56:64]),
-		SymbolsSectionOffset:     binary.BigEndian.Uint64(b[64:72]),
-		SymbolsSectionLength:     binary.BigEndian.Uint64(b[72:80]),
-		PostingsSectionOffset:    binary.BigEndian.Uint64(b[80:88]),
-		PostingsSectionLength:    binary.BigEndian.Uint64(b[88:96]),
-		GroupCount:               binary.BigEndian.Uint32(b[96:100]),
-		TotalSpans:               binary.BigEndian.Uint32(b[100:104]),
-		TotalUnpackedStringBytes: binary.BigEndian.Uint64(b[104:112]),
-		PagesEndRelOffset:        binary.BigEndian.Uint64(b[112:120]),
+		SparseFormatVersion:        b[4],
+		TSDBIndexVersion:           b[5],
+		HeaderFlags:                binary.BigEndian.Uint16(b[6:8]),
+		SymbolSamplingFactor:       binary.BigEndian.Uint32(b[8:12]),
+		PostingsSamplingFactor:     binary.BigEndian.Uint32(b[12:16]),
+		TSDBIndexSize:              binary.BigEndian.Uint64(b[16:24]),
+		TSDBSymbolsOffset:          binary.BigEndian.Uint64(b[24:32]),
+		TSDBSeriesOffset:           binary.BigEndian.Uint64(b[32:40]),
+		TSDBPostingsOffset:         binary.BigEndian.Uint64(b[40:48]),
+		TSDBPostingsEndOffset:      binary.BigEndian.Uint64(b[48:56]),
+		TSDBPostingsTableOffset:    binary.BigEndian.Uint64(b[56:64]),
+		SymbolsSectionOffset:       binary.BigEndian.Uint64(b[64:72]),
+		SymbolsSectionLength:       binary.BigEndian.Uint64(b[72:80]),
+		PostingsSectionOffset:      binary.BigEndian.Uint64(b[80:88]),
+		PostingsSectionLength:      binary.BigEndian.Uint64(b[88:96]),
+		GroupCount:                 binary.BigEndian.Uint32(b[96:100]),
+		TotalSpans:                 binary.BigEndian.Uint32(b[100:104]),
+		TotalUnpackedStringBytes:   binary.BigEndian.Uint64(b[104:112]),
+		PagesEndRelOffset:          binary.BigEndian.Uint64(b[112:120]),
+		SourceSymbolsPayloadCRC32C: binary.BigEndian.Uint32(b[136:140]),
+		SourcePostingsDirCRC32C:    binary.BigEndian.Uint32(b[140:144]),
 	}
-	reserved := binary.BigEndian.Uint32(b[120:124])
-	if reserved != 0 {
-		return SparseHeaderV2{}, fmt.Errorf("non-zero reserved field in sparse index-header v2: %#x", reserved)
+	copy(h.SourceBlockID[:], b[120:136])
+	for _, v := range b[144:156] {
+		if v != 0 {
+			return SparseHeaderV2{}, fmt.Errorf("non-zero reserved bytes in sparse index-header v2")
+		}
+	}
+	if h.SourceBlockID == (ulid.ULID{}) {
+		return SparseHeaderV2{}, errors.New("missing source block ID in sparse index-header v2")
 	}
 	if h.SparseFormatVersion != SparseFormatV2 {
 		return SparseHeaderV2{}, fmt.Errorf("unsupported sparse index-header version %d", h.SparseFormatVersion)
@@ -245,8 +259,8 @@ func DecodeSparseHeaderV2(b []byte, fileSize uint64) (SparseHeaderV2, error) {
 	return h, nil
 }
 
-// validateSparseHeaderV2Prefix validates only the 128-byte fixed header of a candidate SparseFormatV2 file.
-func validateSparseHeaderV2Prefix(r io.ReaderAt, fileSize int64) error {
+// validateSparseHeaderV2Prefix validates the 160-byte fixed header and SourceBlockID of a candidate SparseFormatV2 file.
+func validateSparseHeaderV2Prefix(r io.ReaderAt, fileSize int64, blockID ulid.ULID) error {
 	if fileSize < SparseHeaderV2MinFileSize {
 		return streamencoding.ErrInvalidSize
 	}
@@ -254,8 +268,14 @@ func validateSparseHeaderV2Prefix(r io.ReaderAt, fileSize int64) error {
 	if err := readFullAt(r, hdrBuf[:], 0); err != nil {
 		return err
 	}
-	_, err := DecodeSparseHeaderV2(hdrBuf[:], uint64(fileSize))
-	return err
+	hdr, err := DecodeSparseHeaderV2(hdrBuf[:], uint64(fileSize))
+	if err != nil {
+		return err
+	}
+	if hdr.SourceBlockID != blockID {
+		return fmt.Errorf("sparse index-header v2 block ID %s does not match expected %s", hdr.SourceBlockID, blockID)
+	}
+	return nil
 }
 
 func readFullAt(r io.ReaderAt, dst []byte, off int64) error {

@@ -359,6 +359,7 @@ type PostingsV4EncodeSummary struct {
 	TotalUnpackedStringBytes uint64
 	PagesEndRelOffset        uint64
 	PostingsSamplingFactor   uint32
+	PostingsDirCRC32C        uint32
 }
 
 // EncodePostingsV4PagedFromPPOT validates a PPOT0002 directory via io.ReaderAt and streams Section 2
@@ -377,7 +378,8 @@ func EncodePostingsV4PagedFromPPOT(ctx context.Context, w io.Writer, opts Postin
 
 	// Verify the PPOT0002 root directory CRC32C upfront so directory-checksum corruption always reports
 	// tsdb/encoding.ErrInvalidChecksum regardless of where a flipped byte appears.
-	if err := verifyReaderAtCRC32C(ctx, opts.DirReader, opts.DirSize); err != nil {
+	dirCRC, err := verifyReaderAtCRC32C(ctx, opts.DirReader, opts.DirSize)
+	if err != nil {
 		return PostingsV4EncodeSummary{}, err
 	}
 
@@ -393,6 +395,7 @@ func EncodePostingsV4PagedFromPPOT(ctx context.Context, w io.Writer, opts Postin
 
 	summary.PostingsSamplingFactor = uint32(targetFactor)
 	summary.PagesEndRelOffset = postingsV4HeaderLen
+	summary.PostingsDirCRC32C = dirCRC
 	if groupCount == 0 {
 		if sc.remaining() != 0 || opts.DirOffsetInTSDB != opts.PostingsTableOrigin+postingsV4HeaderLen {
 			return PostingsV4EncodeSummary{}, errors.New("invalid postings directory")
@@ -1798,9 +1801,9 @@ func (s *readerAtScanner) skipUvarintBytes() error {
 	return nil
 }
 
-func verifyReaderAtCRC32C(ctx context.Context, r io.ReaderAt, size uint64) error {
+func verifyReaderAtCRC32C(ctx context.Context, r io.ReaderAt, size uint64) (uint32, error) {
 	if size < 4 {
-		return encoding.ErrInvalidSize
+		return 0, encoding.ErrInvalidSize
 	}
 	hasher := crc32.New(castagnoliTable)
 	buf := make([]byte, min(size, 64<<10))
@@ -1808,15 +1811,15 @@ func verifyReaderAtCRC32C(ctx context.Context, r io.ReaderAt, size uint64) error
 	var pos uint64
 	for pos < bodyEnd {
 		if err := ctx.Err(); err != nil {
-			return err
+			return 0, err
 		}
 		step := int(min(uint64(len(buf)), bodyEnd-pos))
 		got, err := r.ReadAt(buf[:step], int64(pos))
 		if got != step {
 			if err != nil && !errors.Is(err, io.EOF) {
-				return err
+				return 0, err
 			}
-			return encoding.ErrInvalidSize
+			return 0, encoding.ErrInvalidSize
 		}
 		_, _ = hasher.Write(buf[:step])
 		pos += uint64(step)
@@ -1825,14 +1828,15 @@ func verifyReaderAtCRC32C(ctx context.Context, r io.ReaderAt, size uint64) error
 	got, err := r.ReadAt(crcBuf[:], int64(bodyEnd))
 	if got != 4 {
 		if err != nil && !errors.Is(err, io.EOF) {
-			return err
+			return 0, err
 		}
-		return encoding.ErrInvalidSize
+		return 0, encoding.ErrInvalidSize
 	}
-	if hasher.Sum32() != binary.BigEndian.Uint32(crcBuf[:]) {
-		return encoding.ErrInvalidChecksum
+	expected := binary.BigEndian.Uint32(crcBuf[:])
+	if hasher.Sum32() != expected {
+		return 0, encoding.ErrInvalidChecksum
 	}
-	return nil
+	return expected, nil
 }
 
 func peekNextGroupFirstPosting(sc *readerAtScanner) (uint64, error) {
