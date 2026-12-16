@@ -337,7 +337,7 @@ func (i *Ingester) closeAllTSDB() {
 			i.tsdbsMtx.Unlock()
 
 			i.metrics.memUsers.Dec()
-			i.metrics.deletePerUserCustomTrackerMetrics(userID, db.activeSeries.CurrentMatcherNames())
+			i.metrics.deletePerUserCustomTrackerMetrics(userID, db.db.activeSeriesMatcherNames())
 		}(userDB)
 	}
 
@@ -618,7 +618,7 @@ func (i *Ingester) closeAndDeleteUserTSDBIfIdle(userID string) tsdbCloseCheckRes
 
 	i.deleteUserMetadata(userID)
 	i.metrics.deletePerUserMetrics(userID)
-	i.metrics.deletePerUserCustomTrackerMetrics(userID, userDB.activeSeries.CurrentMatcherNames())
+	i.metrics.deletePerUserCustomTrackerMetrics(userID, userDB.db.activeSeriesMatcherNames())
 	i.computeWorkerPool.RemoveTenant(userID)
 
 	// And delete local data.

@@ -456,7 +456,7 @@ func (i *Ingester) compactBlocksToReduceInMemorySeries(ctx context.Context, now 
 
 		// Estimate the number of series that would be dropped from the TSDB Head if we would
 		// compact the head up until "now - active series idle timeout".
-		totalActiveSeries := db.purgeAndCountActiveSeries(now)
+		totalActiveSeries := db.db.purgeAndCountActiveSeries(now)
 		estimatedSeriesReduction := max(0, int64(userMemorySeries)-int64(totalActiveSeries))
 		estimations = append(estimations, seriesReductionEstimation{
 			userID:              userID,
@@ -546,7 +546,7 @@ func (i *Ingester) compactBlocksToReducePerTenantOwnedSeries(ctx context.Context
 			continue
 		}
 
-		totalActiveSeries := db.purgeAndCountActiveSeries(now)
+		totalActiveSeries := db.db.purgeAndCountActiveSeries(now)
 		estimatedSeriesReduction := max(0, int64(userMemorySeries)-int64(totalActiveSeries))
 		estimatedPercentage := int((uint64(estimatedSeriesReduction) * 100) / userMemorySeries)
 

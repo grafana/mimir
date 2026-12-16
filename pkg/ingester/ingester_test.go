@@ -5710,6 +5710,22 @@ func Test_Ingester_Query(t *testing.T) {
 	}
 }
 
+func TestIngester_ActiveSeriesDisabled(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.ActiveSeriesMetrics.Enabled = false
+	i := requireActiveIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), "test")
+	_, err := i.Push(ctx, mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "requests"), 1, 100000))
+	require.NoError(t, err)
+
+	db := i.getTSDB("test")
+	require.Equal(t, uint64(1), db.Head().NumSeries())
+	require.Zero(t, db.db.purgeAndCountActiveSeries(time.Now()))
+	stats, err := i.UserStats(ctx, &client.UserStatsRequest{CountMethod: client.ACTIVE})
+	require.NoError(t, err)
+	require.Zero(t, stats.NumSeries)
+}
+
 func TestIngester_ActiveSeriesQueriesAfterPurge(t *testing.T) {
 	cfg := defaultIngesterTestConfig(t)
 	cfg.ActiveSeriesMetrics.Enabled = true
@@ -5723,7 +5739,7 @@ func TestIngester_ActiveSeriesQueriesAfterPurge(t *testing.T) {
 
 	push("expired")
 	db := i.getTSDB("test")
-	require.Zero(t, db.purgeAndCountActiveSeries(time.Now().Add(cfg.ActiveSeriesMetrics.IdleTimeout+time.Minute)))
+	require.Zero(t, db.db.purgeAndCountActiveSeries(time.Now().Add(cfg.ActiveSeriesMetrics.IdleTimeout+time.Minute)))
 	push("active")
 	require.Equal(t, uint64(2), db.Head().NumSeries())
 
@@ -11303,7 +11319,7 @@ func testIngesterOutOfOrderCompactHeadStillActive(t *testing.T,
 	// Head should have 3 series, all 3 active
 	db := i.getTSDB(userID)
 	require.Equal(t, uint64(3), db.Head().NumSeries())
-	active, _, _, _ := db.activeSeries.Active()
+	active := db.db.activeSeriesTotal(time.Now())
 	require.Equal(t, 3, active)
 
 	// Run a regular compaction.
@@ -11315,7 +11331,7 @@ func testIngesterOutOfOrderCompactHeadStillActive(t *testing.T,
 	require.Equal(t, uint64(1), db.Head().NumSeries())
 
 	// There should be still 3 active series.
-	active, _, _, _ = db.activeSeries.Active()
+	active = db.db.activeSeriesTotal(time.Now())
 	require.Equal(t, 3, active)
 
 	// Send more samples to both series.
@@ -11329,7 +11345,7 @@ func testIngesterOutOfOrderCompactHeadStillActive(t *testing.T,
 	require.Equal(t, uint64(1), db.Head().NumSeries())
 
 	// There should be still 3 active series.
-	active, _, _, _ = db.activeSeries.Active()
+	active = db.db.activeSeriesTotal(time.Now())
 	require.Equal(t, 3, active)
 }
 

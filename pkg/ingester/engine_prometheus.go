@@ -23,6 +23,8 @@ import (
 	"github.com/prometheus/prometheus/tsdb"
 	"go.uber.org/atomic"
 
+	"github.com/grafana/mimir/pkg/ingester/activeseries"
+	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/bucket"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
@@ -39,7 +41,6 @@ type prometheusEngineFactory struct {
 func (prometheusEngineFactory) SupportsDirectIngest() bool { return false }
 
 func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngine, error) {
-	opts.initActiveSeries()
 	userDB := opts.userDB
 	cfg := &userDB.cfg.BlocksStorageConfig.TSDB
 	engine := &prometheusEngine{
@@ -47,6 +48,12 @@ func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngin
 		logger:            opts.logger,
 		blockMinRetention: cfg.Retention,
 	}
+	matchers := asmodel.NewMatchers(opts.limits.ActiveSeriesCustomTrackersConfig(userDB.userID))
+	engine.activeSeries = activeseries.NewActiveSeries(matchers, userDB.cfg.ActiveSeriesMetrics.IdleTimeout, opts.costTracker)
+	if userDB.cfg.ActiveSeriesMetrics.Enabled {
+		engine.ingestTracker = engine.activeSeries
+	}
+	opts.tsdb.SeriesLifecycleCallback = prometheusSeriesLifecycle{opts.tsdb.SeriesLifecycleCallback, engine.activeSeries}
 	opts.tsdb.BlocksToDelete = engine.blocksToDelete
 	db, err := tsdb.Open(opts.dir, util_log.SlogFromGoKit(opts.logger), opts.registry, opts.tsdb, nil)
 	if err != nil {
@@ -55,10 +62,6 @@ func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngin
 
 	db.DisableCompactions() // The ingester schedules compaction across tenants.
 	engine.db = db
-	userDB.activeSeriesTracking = trackerActiveSeries{head: engine.Head(), tracker: userDB.activeSeries}
-	if userDB.cfg.ActiveSeriesMetrics.Enabled {
-		userDB.ingestTracker = userDB.activeSeries
-	}
 
 	level.Info(opts.logger).Log("msg", "Running compaction after WAL replay")
 	// Finish initialization even if the request that opened the tenant is canceled.
@@ -85,6 +88,8 @@ func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngin
 }
 
 type prometheusEngine struct {
+	activeSeries  *activeseries.ActiveSeries
+	ingestTracker *activeseries.ActiveSeries // Nil when tracking is disabled so reads stay empty.
 	db            *tsdb.DB
 	blockDuration int64
 
@@ -224,7 +229,7 @@ func (e *prometheusEngine) Ingest(ctx *ingestContext, timeseries []mimirpb.Preal
 		stats,
 		ctx.errProcessor,
 		ctx.updateFirstPartial,
-		ctx.activeSeries,
+		e.ingestTracker,
 		i.limits.OutOfOrderTimeWindow(userID),
 		minAppendTimeAvailable,
 		minAppendTime,

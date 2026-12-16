@@ -111,8 +111,8 @@ func (i *Ingester) ActiveSeries(request *client.ActiveSeriesRequest, stream clie
 }
 
 func getPostings(ctx context.Context, db *userTSDB, idx tsdb.IndexReader, matchers []*labels.Matcher, isNativeHistogram bool) (activeseries.BucketCountPostings, error) {
-	if db.activeSeries == nil {
-		return nil, fmt.Errorf("active series tracker is not initialized")
+	if db.db == nil {
+		return nil, fmt.Errorf("tenant engine is not initialized")
 	}
 
 	shard, matchers, err := sharding.RemoveShardFromMatchers(matchers)
@@ -134,10 +134,10 @@ func getPostings(ctx context.Context, db *userTSDB, idx tsdb.IndexReader, matche
 	}
 
 	if isNativeHistogram {
-		return activeseries.NewNativeHistogramPostings(db.activeRefs(time.Now()), postings), nil
+		return activeseries.NewNativeHistogramPostings(db.db.activeRefs(time.Now()), postings), nil
 	}
 
-	return &ZeroBucketCountPostings{*activeseries.NewPostings(db.activeRefs(time.Now()), postings)}, nil
+	return &ZeroBucketCountPostings{*activeseries.NewPostings(db.db.activeRefs(time.Now()), postings)}, nil
 }
 
 // Check if matchers will match every series. Not an exhaustive check; just some common examples seen in the wild.
