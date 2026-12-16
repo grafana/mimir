@@ -1795,7 +1795,7 @@ func TestWriteRequestValidator_ReplaceTooLongValue(t *testing.T) {
 			require.Equal(t, strings.Repeat("x", 100), input)
 			require.NotSame(t, unsafe.StringData(input), unsafe.StringData(result))
 
-			// Replacing the same bytes again returns the memoized replacement.
+			// Replacing the same value again returns the memoized replacement.
 			require.Same(t, unsafe.StringData(result), unsafe.StringData(validator.replaceTooLongValue(input, tc.prefixLen)))
 		})
 	}

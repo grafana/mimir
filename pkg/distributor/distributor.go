@@ -1212,8 +1212,9 @@ type writeRequestValidator struct {
 	sampleDelay                     prometheus.Observer
 	exemplarMetrics                 *exemplarValidationMetrics
 
-	valueTooLongSummaries    labelValueTooLongSummaries
-	valueTooLongReplacements map[labelValueReplacementKey]string
+	valueTooLongSummaries labelValueTooLongSummaries
+	// valueTooLongReplacements keys reference the request buffer, so the validator must not outlive the request.
+	valueTooLongReplacements map[mimirpb.UnsafeMutableString]string
 }
 
 func (d *Distributor) newWriteRequestValidator(userID string, now time.Time, cfg validationConfig, skipLabelValidation, skipLabelCountValidation bool, minExemplarTS, maxExemplarTS int64) *writeRequestValidator {

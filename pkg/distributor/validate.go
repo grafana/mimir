@@ -177,24 +177,14 @@ type labelValueTooLongSummaries struct {
 	summaries   []labelValueTooLongSummary
 }
 
-// labelValueReplacementKey identifies an over-length label value by the bytes it references,
-// rather than by its content, because series that share a RW v2 symbol reference the same bytes.
-type labelValueReplacementKey struct {
-	data *byte
-	len  int
-}
-
 // replaceTooLongValue returns the value that should replace unsafeValue: up to its first prefixLen bytes,
 // cut at a UTF-8 character boundary, followed by its hash.
 //
 // It doesn't modify unsafeValue, because in a RW v2 request its bytes are shared by every reference to the
 // same symbol: label values and names of other series, exemplar labels and metadata. The replacement is
-// memoized by the address of those bytes, so the series that share them don't recompute it.
+// memoized, so the series that share the value don't recompute it.
 func (v *writeRequestValidator) replaceTooLongValue(unsafeValue mimirpb.UnsafeMutableString, prefixLen int) string {
-	// The pointer is only used to identify the bytes, it's never dereferenced.
-	// #nosec G103 -- nosemgrep: use-of-unsafe-block
-	key := labelValueReplacementKey{data: unsafe.StringData(unsafeValue), len: len(unsafeValue)}
-	if r, ok := v.valueTooLongReplacements[key]; ok {
+	if r, ok := v.valueTooLongReplacements[unsafeValue]; ok {
 		return r
 	}
 
@@ -203,19 +193,21 @@ func (v *writeRequestValidator) replaceTooLongValue(unsafeValue mimirpb.UnsafeMu
 	}
 
 	h := blake2b.Sum256(unsafeMutableStringToBytes(unsafeValue))
-	buf := make([]byte, 0, prefixLen+validation.LabelValueHashLen)
-	buf = append(buf, unsafeValue[:prefixLen]...)
-	buf = append(buf, "(hash:"...)
-	buf = hex.AppendEncode(buf, h[:])
-	buf = append(buf, ')')
-	// buf is never modified after this point, so it's safe to reference it from a string.
-	// #nosec G103 -- nosemgrep: use-of-unsafe-block
-	r := unsafe.String(unsafe.SliceData(buf), len(buf))
+	var hexHash [2 * blake2b.Size256]byte
+	hex.Encode(hexHash[:], h[:])
+
+	var sb strings.Builder
+	sb.Grow(prefixLen + validation.LabelValueHashLen)
+	sb.WriteString(unsafeValue[:prefixLen])
+	sb.WriteString("(hash:")
+	sb.Write(hexHash[:])
+	sb.WriteByte(')')
+	r := sb.String()
 
 	if v.valueTooLongReplacements == nil {
-		v.valueTooLongReplacements = map[labelValueReplacementKey]string{}
+		v.valueTooLongReplacements = map[mimirpb.UnsafeMutableString]string{}
 	}
-	v.valueTooLongReplacements[key] = r
+	v.valueTooLongReplacements[unsafeValue] = r
 	return r
 }
 
