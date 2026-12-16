@@ -753,6 +753,33 @@ func TestConfigValidation(t *testing.T) {
 			expectAnyError: true,
 		},
 		{
+			name: "should fail if compartments are enabled and the target is all",
+			getTestConfig: func() *Config {
+				cfg := validCompartmentsConfig()
+				cfg.Target = flagext.StringSliceCSV{All}
+				return cfg
+			},
+			expectAnyError: true,
+		},
+		{
+			name: "should fail if compartments are enabled and the querier runs together with the store-gateway",
+			getTestConfig: func() *Config {
+				cfg := validCompartmentsConfig()
+				cfg.Target = flagext.StringSliceCSV{Querier, StoreGateway}
+				return cfg
+			},
+			expectAnyError: true,
+		},
+		{
+			name: "should fail if compartments are enabled and the components of -target=all are targeted one by one",
+			getTestConfig: func() *Config {
+				cfg := validCompartmentsConfig()
+				cfg.Target = flagext.StringSliceCSV{QueryFrontend, QueryScheduler, Querier, Ingester, Distributor, StoreGateway, Ruler, Compactor}
+				return cfg
+			},
+			expectAnyError: true,
+		},
+		{
 			name: "should pass with a valid compartments configuration",
 			getTestConfig: func() *Config {
 				return validCompartmentsConfig()
@@ -978,6 +1005,9 @@ func TestConfigValidation(t *testing.T) {
 // storage enabled, a read-compartment-templated topic, and two read and write compartments).
 func validCompartmentsConfig() *Config {
 	cfg := newDefaultConfig()
+	// Compartments don't support running the querier together with the ingester (or -target=all). Target the
+	// components that gate the compartments checks (Kafka topic and address, blocks bucket) so they stay exercised.
+	cfg.Target = flagext.StringSliceCSV{QueryFrontend, Querier, Distributor}
 	cfg.IngestStorage.Enabled = true
 	cfg.IngestStorage.KafkaConfig.Address = flagext.StringSliceCSV{"kafka-wc-<write-compartment-id>:9092"}
 	cfg.IngestStorage.KafkaConfig.Topic = "mimir-ingest-rc-<read-compartment-id>"
