@@ -115,6 +115,15 @@ func TestBucketStore_IndexV4(t *testing.T) {
 					if tc.headerVersion == indexheader.BinaryFormatV2 {
 						require.Equal(t, int64(1), trackedBucket.pageReads.Load())
 					}
+					// Two exact alternatives in the same page should share one remote read, even with lazy loading.
+					trackedBucket.pageReads.Store(0)
+					first, second := expected[0].Labels[1].Value, expected[1].Labels[1].Value
+					selectedValues, err = store.LabelValues(ctx, &storepb.LabelValuesRequest{Start: math.MinInt64, End: math.MaxInt64, Label: "i", Matchers: []storepb.LabelMatcher{{Type: storepb.LabelMatcher_RE, Name: "i", Value: second + "|" + first}}})
+					require.NoError(t, err)
+					require.Equal(t, []string{first, second}, selectedValues.Values)
+					if tc.headerVersion == indexheader.BinaryFormatV2 {
+						require.Equal(t, int64(1), trackedBucket.pageReads.Load())
+					}
 					srv := newStoreGatewayTestServer(t, store)
 					for _, tc := range []struct {
 						name     string
