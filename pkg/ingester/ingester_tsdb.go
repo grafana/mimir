@@ -209,7 +209,7 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 			return i.createBlockChunkQuerier(userID, b, mint, maxt)
 		},
 	}
-	engine, err := i.engineFactory.open(tenantEngineOpenOptions{
+	engine, nativeActive, err := i.engineFactory.open(tenantEngineOpenOptions{
 		userDB:   userDB,
 		dir:      udir,
 		logger:   userLogger,
@@ -226,7 +226,7 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 	userDB.pendingSeriesRemovals.Store(0)
 
 	userDB.db = engine
-	userDB.initActiveSeries(engine.Head(), trackerMatchers, costTracker)
+	userDB.initActiveSeries(nativeActive, trackerMatchers, costTracker)
 	// We set the limiter here because we don't want to limit
 	// series during WAL replay.
 	userDB.limiter = i.limiter

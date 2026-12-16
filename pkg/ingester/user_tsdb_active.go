@@ -67,8 +67,8 @@ type activeSeriesTracking interface {
 	activeRefs(now time.Time) activeseries.ActiveRefs
 }
 
-func (u *userTSDB) initActiveSeries(head engineHead, matchers *asmodel.Matchers, cost *costattribution.ActiveSeriesTracker) {
-	u.nativeActive, _ = head.(activeSeriesHead)
+func (u *userTSDB) initActiveSeries(head activeSeriesHead, matchers *asmodel.Matchers, cost *costattribution.ActiveSeriesTracker) {
+	u.nativeActive = head
 	if u.nativeActive != nil {
 		u.nativeActive.SetActiveTrackers(matchers)
 		u.setCostAttribution(cost)
@@ -80,7 +80,7 @@ func (u *userTSDB) initActiveSeries(head engineHead, matchers *asmodel.Matchers,
 		u.ingestTracker = u.activeSeries
 	}
 	// With metrics disabled, reads must see an empty tracker even if the head records activity.
-	u.activeSeriesTracking = trackerActiveSeries{head: head, tracker: u.activeSeries}
+	u.activeSeriesTracking = trackerActiveSeries{head: u.Head(), tracker: u.activeSeries}
 }
 
 func (u *userTSDB) reloadActiveSeriesConfig(matchers *asmodel.Matchers, cost *costattribution.ActiveSeriesTracker, matchersChanged, costChanged bool) {

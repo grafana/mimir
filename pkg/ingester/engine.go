@@ -25,7 +25,8 @@ import (
 type tenantEngineFactory interface {
 	// SupportsDirectIngest lets the Kafka reader select record delivery before opening tenant databases.
 	SupportsDirectIngest() bool
-	open(tenantEngineOpenOptions) (tenantEngine, error)
+	// A nil active-series head selects the ingester's tracker.
+	open(tenantEngineOpenOptions) (tenantEngine, activeSeriesHead, error)
 }
 
 type tenantEngineOpenOptions struct {

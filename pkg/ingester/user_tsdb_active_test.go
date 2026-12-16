@@ -76,7 +76,7 @@ func (*testNativeActiveHead) Ownership(_ ring.TokenRanges, onNonOwned func(stora
 func TestActiveSeriesTrackingSelection(t *testing.T) {
 	tracker := activeseries.NewActiveSeries(asmodel.NewMatchers(asmodel.CustomTrackersConfig{}), time.Minute, nil)
 	cfg := Config{}
-	db := &userTSDB{cfg: &cfg, activeSeries: tracker}
+	db := &userTSDB{cfg: &cfg, db: &prometheusEngine{db: openActiveSeriesTestDB(t)}, activeSeries: tracker}
 	db.initActiveSeries(&testNativeActiveHead{}, nil, nil)
 	require.Nil(t, db.ingestTracker)
 	require.Same(t, tracker, db.activeRefs(time.Now()))
