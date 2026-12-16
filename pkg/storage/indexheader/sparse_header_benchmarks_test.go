@@ -3,14 +3,22 @@
 package indexheader
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 
 	"github.com/go-kit/log"
+	"github.com/prometheus/prometheus/tsdb/encoding"
+	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/stretchr/testify/require"
 
+	streamencoding "github.com/grafana/mimir/pkg/storage/indexheader/encoding"
 	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
 	"github.com/grafana/mimir/pkg/storage/indexheader/indexheaderpb"
 )
@@ -52,28 +60,33 @@ func BenchmarkLoadSparseHeader(b *testing.B) {
 func BenchmarkLoadSparseHeaderV2(b *testing.B) {
 	const sparseSampleFactor = 32
 	_, _, _, sparseV2Bytes := buildTestV4Block(b, 16_384)
+	largeSparseV2Bytes := buildBenchmarkSparseHeaderV2(b, sparseSampleFactor, 4, 1024, 32)
 	logger := log.NewNopLogger()
 
 	for _, tc := range []struct {
 		name     string
+		raw      []byte
 		sampling streamindex.SamplingConfig
 	}{
-		{"uncapped", streamindex.SamplingConfig{Factor: sparseSampleFactor}},
-		{"capped-threshold", streamindex.SamplingConfig{Factor: sparseSampleFactor, CardinalityThreshold: 1024}},
+		{"uncapped", sparseV2Bytes, streamindex.SamplingConfig{Factor: sparseSampleFactor}},
+		{"capped-threshold", sparseV2Bytes, streamindex.SamplingConfig{Factor: sparseSampleFactor, CardinalityThreshold: 1024}},
+		{"large-uncapped", largeSparseV2Bytes, streamindex.SamplingConfig{Factor: sparseSampleFactor}},
+		{"large-capped-threshold", largeSparseV2Bytes, streamindex.SamplingConfig{Factor: sparseSampleFactor, CardinalityThreshold: 1024}},
+		{"large-capped-factor", largeSparseV2Bytes, streamindex.SamplingConfig{Factor: 512}},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			liveBytes, liveObjects := measureLoadedSparseHeaderLiveMemoryWithSampling(b, sparseV2Bytes, tc.sampling, logger)
+			liveBytes, liveObjects := measureLoadedSparseHeaderLiveMemoryWithSampling(b, tc.raw, tc.sampling, logger)
 
 			b.ReportAllocs()
 			for b.Loop() {
-				_, err := loadSparseHeader(sparseV2Bytes, tc.sampling, logger)
+				_, err := loadSparseHeader(tc.raw, tc.sampling, logger)
 				if err != nil {
 					b.Fatal(err)
 				}
 			}
 			b.ReportMetric(liveBytes, "live-B/op")
 			b.ReportMetric(liveObjects, "live-objects/op")
-			b.ReportMetric(float64(len(sparseV2Bytes)), "file-B")
+			b.ReportMetric(float64(len(tc.raw)), "file-B")
 		})
 	}
 }
@@ -92,6 +105,9 @@ func measureLoadedSparseHeaderLiveMemoryWithSampling(b *testing.B, rawBytes []by
 	const replicas = 4
 
 	retained := make([]*LoadedSparseHeader, 0, replicas)
+	// Run GC twice before each snapshot so sync.Pool victims (e.g. pooled S2 readers)
+	// are drained and do not inflate live-B/op.
+	runtime.GC()
 	runtime.GC()
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
@@ -103,12 +119,113 @@ func measureLoadedSparseHeaderLiveMemoryWithSampling(b *testing.B, rawBytes []by
 	}
 
 	runtime.GC()
+	runtime.GC()
 	var after runtime.MemStats
 	runtime.ReadMemStats(&after)
 	runtime.KeepAlive(retained)
 
 	return float64(int64(after.HeapAlloc)-int64(before.HeapAlloc)) / replicas,
 		float64(int64(after.HeapObjects)-int64(before.HeapObjects)) / replicas
+}
+
+// buildBenchmarkSparseHeaderV2 synthesizes a high-cardinality SparseFormatV2 sidecar directly from a
+// synthetic PPOT0002 directory so benchmark setup stays fast even at thousands of spans.
+func buildBenchmarkSparseHeaderV2(b *testing.B, sampleFactor, numLabels, pagesPerLabel, entriesPerPage int) []byte {
+	b.Helper()
+
+	const (
+		postStart     = uint64(64)
+		entryPostSize = uint64(16)
+		fakePageSize  = uint32(1024)
+	)
+	totalEntries := uint64(numLabels * pagesPerLabel * entriesPerPage)
+	tableOrigin := postStart + totalEntries*entryPostSize
+
+	// Build a minimal V4 symbols section on disk containing the sorted label names.
+	names := make([]string, numLabels)
+	for i := range numLabels {
+		names[i] = fmt.Sprintf("high_card_%02d", i)
+	}
+	var symBody bytes.Buffer
+	var u32 [4]byte
+	var u64 [8]byte
+	var uv [binary.MaxVarintLen64]byte
+	binary.BigEndian.PutUint32(u32[:], uint32(len(names)))
+	symBody.Write(u32[:])
+	for _, name := range names {
+		symBody.Write(uv[:binary.PutUvarint(uv[:], uint64(len(name)))])
+		symBody.WriteString(name)
+	}
+	symPayloadLen := uint64(symBody.Len())
+	var symDir bytes.Buffer
+	binary.BigEndian.PutUint32(u32[:], sparseV2SymbolSamplingFactor)
+	symDir.Write(u32[:])
+	symDir.Write(uv[:binary.PutUvarint(uv[:], 12)])
+
+	var symSection bytes.Buffer
+	binary.BigEndian.PutUint64(u64[:], symPayloadLen)
+	symSection.Write(u64[:])
+	symSection.Write(symBody.Bytes())
+	binary.BigEndian.PutUint32(u32[:], crc32.Checksum(symBody.Bytes(), castagnoliTable))
+	symSection.Write(u32[:])
+	binary.BigEndian.PutUint32(u32[:], uint32(symDir.Len()))
+	symSection.Write(u32[:])
+	symSection.Write(symDir.Bytes())
+	binary.BigEndian.PutUint32(u32[:], crc32.Checksum(symDir.Bytes(), castagnoliTable))
+	symSection.Write(u32[:])
+
+	symPath := filepath.Join(b.TempDir(), "symbols")
+	require.NoError(b, os.WriteFile(symPath, symSection.Bytes(), 0600))
+	symFactory := streamencoding.NewFileDecbufFactory(symPath)
+	b.Cleanup(func() { require.NoError(b, symFactory.Close()) })
+
+	sparseSymbols, err := streamindex.NewSparseSymbolsWithPayloadEnd(len(names), []int{12}, 8+symPayloadLen)
+	require.NoError(b, err)
+	symTable, err := streamindex.NewSymbolsTableReader(index.FormatV4, symFactory, 0, sparseSymbols)
+	require.NoError(b, err)
+
+	// Build a valid PPOT0002 directory with numLabels x pagesPerLabel page descriptors.
+	var dirEnc encoding.Encbuf
+	dirEnc.PutBE32(uint32(numLabels))
+	curPageAbs := tableOrigin + sparseV2PPOTHeaderLen
+	curPost := postStart
+	for _, name := range names {
+		dirEnc.PutUvarintStr(name)
+		dirEnc.PutUvarintStr("pod-")
+		dirEnc.PutBE32(uint32(pagesPerLabel))
+		for p := range pagesPerLabel {
+			dirEnc.PutBE64(curPageAbs)
+			dirEnc.PutBE32(fakePageSize)
+			dirEnc.PutBE32(uint32(entriesPerPage))
+			dirEnc.PutBE64(curPost)
+			dirEnc.PutUvarintStr(fmt.Sprintf("%06d-workload-instance-%06d-abcdef", p, p))
+			curPageAbs += uint64(fakePageSize)
+			curPost += uint64(entriesPerPage) * entryPostSize
+		}
+	}
+	dirEnc.PutHash(crc32.New(castagnoliTable))
+	dirBytes := dirEnc.Get()
+
+	headerBase := SparseHeaderV2{
+		SparseFormatVersion:     SparseFormatV2,
+		TSDBIndexVersion:        index.FormatV4,
+		SymbolSamplingFactor:    sparseV2SymbolSamplingFactor,
+		TSDBPostingsOffset:      postStart,
+		TSDBPostingsEndOffset:   tableOrigin,
+		TSDBPostingsTableOffset: tableOrigin,
+	}
+	encOpts := streamindex.PostingsV4EncodeOptions{
+		DirReader:           bytes.NewReader(dirBytes),
+		DirSize:             uint64(len(dirBytes)),
+		PostingsStart:       postStart,
+		PostingsTableOrigin: tableOrigin,
+		DirOffsetInTSDB:     curPageAbs,
+		TargetSampleFactor:  sampleFactor,
+		SymbolsTable:        symTable,
+	}
+	var mem memWriteSeeker
+	require.NoError(b, writeSparseHeaderV2(b.Context(), &mem, headerBase, sparseSymbols, encOpts))
+	return mem.buf
 }
 
 // buildBenchmarkGzippedSparseHeader builds a sparse index-header proto with the given label classes,

@@ -12,6 +12,7 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -912,6 +913,9 @@ func DecodePostingsV4Paged(
 		pagesEndRelOffset: p.PagesEndRelOffset,
 		effectiveSampling: effectiveFactor,
 	}
+	if p.UncompressedLen > uint64(math.MaxInt-1) {
+		return nil, nil, 0, streamencoding.ErrInvalidSize
+	}
 	if p.GroupCount == 0 {
 		if p.UncompressedLen != 0 {
 			return nil, nil, 0, streamencoding.ErrInvalidSize
@@ -919,25 +923,44 @@ func DecodePostingsV4Paged(
 		return dir, map[uint32]string{}, 0, nil
 	}
 
+	const (
+		minEncodedGroupBytes = 19 // flags(1) + nameLen(1) + entries/pages/spans(12) + 4*uvarint(4) + prefixLen(1)
+		minEncodedSpanBytes  = 2  // pageWidth(>=1) + postWidth(>=1)
+	)
+	if uint64(p.GroupCount)*minEncodedGroupBytes+uint64(p.TotalSpans)*minEncodedSpanBytes > p.UncompressedLen {
+		return nil, nil, 0, streamencoding.ErrInvalidSize
+	}
+
 	initGroups := int(p.GroupCount)
 	initSpans := int(p.TotalSpans)
-	initBlob := int(min(p.TotalUnpackedStringBytes, uint64(math.MaxInt)))
+	blobCap := uint64(math.MaxInt)
+	if p.UncompressedLen <= uint64(math.MaxInt)/4 {
+		blobCap = max(p.UncompressedLen*4, 4096)
+	}
+	initBlob := int(min(p.TotalUnpackedStringBytes, blobCap))
 	if p.Compressed {
 		initGroups = min(initGroups, postingsV4MaxPreallocGroups)
 		initSpans = min(initSpans, postingsV4MaxPreallocSpans)
 		initBlob = min(initBlob, postingsV4MaxPreallocBlob)
 	}
-	// When coalescing is active, retained spans/blob will typically be much smaller than TotalSpans.
-	if sampling.CardinalityThreshold > 0 || effectiveFactor > int(p.PostingsSamplingFactor) {
-		initSpans = min(initSpans, postingsV4MaxPreallocSpans)
-		initBlob = min(initBlob, postingsV4MaxPreallocBlob)
-	}
+
+	// Coalescing only triggers on groups with spanCount > 1; when TotalSpans <= nCap and
+	// effectiveFactor does not increase, no group can exceed the threshold so exact preallocation stays optimal.
+	nCap := max(sampling.CardinalityThreshold/effectiveFactor, 2)
+	mayCoalesce := p.TotalSpans > 1 && (effectiveFactor > int(p.PostingsSamplingFactor) ||
+		(sampling.CardinalityThreshold > 0 && uint64(p.TotalSpans) > uint64(nCap)))
 
 	dir.groups = make([]labelGroupV4, 0, initGroups)
-	dir.stringBlob = make([]byte, 0, initBlob)
-	dir.blobEnds = make([]uint32, 0, 3*initGroups+initSpans)
-	dir.spanPageRelEnds = make([]uint32, 0, initSpans)
-	dir.spanPostingsRelEnds = make([]uint32, 0, initSpans)
+	if mayCoalesce {
+		// Every group still writes 3 blob slots (Name, CommonPrefix, MinKeySuffix);
+		// span columns and stringBlob grow according to retained spans.
+		dir.blobEnds = make([]uint32, 0, 3*initGroups)
+	} else {
+		dir.stringBlob = make([]byte, 0, initBlob)
+		dir.blobEnds = make([]uint32, 0, 3*initGroups+initSpans)
+		dir.spanPageRelEnds = make([]uint32, 0, initSpans)
+		dir.spanPostingsRelEnds = make([]uint32, 0, initSpans)
+	}
 
 	var (
 		labelNameArena strings.Builder
@@ -983,7 +1006,7 @@ func DecodePostingsV4Paged(
 		return nil
 	}
 
-	appendSpan := func(pageRelEnd, postRelEnd uint64, pageCount uint32, fence []byte) error {
+	appendSpan := func(pageRelEnd, postRelEnd uint64, pageCount uint32, fence []byte, remGroupSpans int) error {
 		if len(dir.widePageRelEnds) > 0 {
 			dir.widePageRelEnds = append(dir.widePageRelEnds, pageRelEnd)
 		} else if pageRelEnd > math.MaxUint32 {
@@ -1019,7 +1042,14 @@ func DecodePostingsV4Paged(
 		} else if pageCount > 1 {
 			// Backfill all preceding PageCount == 1 spans before recording the first multi-page span.
 			prevSlots := totalSpansSoFar - 1
-			dir.spanPageCounts = make([]uint32, totalSpansSoFar)
+			initCap := totalSpansSoFar
+			if remGroupSpans > 0 {
+				if p.Compressed {
+					remGroupSpans = min(remGroupSpans, postingsV4MaxPreallocSpans)
+				}
+				initCap += remGroupSpans
+			}
+			dir.spanPageCounts = make([]uint32, totalSpansSoFar, initCap)
 			for idx := range prevSlots {
 				dir.spanPageCounts[idx] = 1
 			}
@@ -1248,6 +1278,19 @@ func DecodePostingsV4Paged(
 		var retainedSpanCount uint32
 
 		if spanCount > 0 {
+			pageWidth := 1 << pageWidthCode
+			postWidth := 1 << postWidthCode
+			minSpanBytes := uint64(pageWidth + postWidth)
+			if explicitPageCounts {
+				minSpanBytes++
+			}
+			if hasUpperFences {
+				minSpanBytes += 2
+			}
+			if uint64(spanCount) > (p.UncompressedLen-decoded)/minSpanBytes {
+				return nil, nil, decoded, streamencoding.ErrInvalidSize
+			}
+
 			// Determine load-time coalesced span count M.
 			targetM := int(spanCount)
 			if spanCount > 1 {
@@ -1258,8 +1301,30 @@ func DecodePostingsV4Paged(
 				targetM = min(int(spanCount), cardinalityCappedLen(downsampled, effectiveFactor, sampling.CardinalityThreshold))
 			}
 
-			pageWidth := 1 << pageWidthCode
-			postWidth := 1 << postWidthCode
+			if mayCoalesce && targetM > 0 {
+				growSpans := targetM
+				if p.Compressed {
+					growSpans = min(growSpans, postingsV4MaxPreallocSpans)
+				}
+				if len(dir.widePageRelEnds) > 0 {
+					dir.widePageRelEnds = slices.Grow(dir.widePageRelEnds, growSpans)
+				} else {
+					dir.spanPageRelEnds = slices.Grow(dir.spanPageRelEnds, growSpans)
+				}
+				if len(dir.widePostingsRelEnds) > 0 {
+					dir.widePostingsRelEnds = slices.Grow(dir.widePostingsRelEnds, growSpans)
+				} else {
+					dir.spanPostingsRelEnds = slices.Grow(dir.spanPostingsRelEnds, growSpans)
+				}
+				if len(dir.wideBlobEnds) > 0 {
+					dir.wideBlobEnds = slices.Grow(dir.wideBlobEnds, growSpans)
+				} else {
+					dir.blobEnds = slices.Grow(dir.blobEnds, growSpans)
+				}
+				if len(dir.spanPageCounts) > 0 {
+					dir.spanPageCounts = slices.Grow(dir.spanPageCounts, growSpans)
+				}
+			}
 			var (
 				spanPageCountSum uint64
 				spanPageByteSum  uint64
@@ -1380,7 +1445,8 @@ func DecodePostingsV4Paged(
 					bucketPostRelEnd += miniPostLens[k]
 
 					if s+1 == curBucketEnd {
-						if err := appendSpan(bucketPageRelEnd, bucketPostRelEnd, bucketPages, curFenceBuf); err != nil {
+						remGroupSpans := targetM - int(retainedSpanCount) - 1
+						if err := appendSpan(bucketPageRelEnd, bucketPostRelEnd, bucketPages, curFenceBuf, remGroupSpans); err != nil {
 							return nil, nil, decoded, err
 						}
 						retainedSpanCount++
