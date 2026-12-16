@@ -113,7 +113,11 @@ func printLabelStats(_ context.Context, w io.Writer, stats *LabelStats) {
 		}
 		for i := 0; i < limit; i++ {
 			label := stats.Labels[i]
-			fmt.Fprintf(w, "  %2d. [%8d values, %10d bytes (%.2f MB)] %s\n", i+1, label.Cardinality, label.TotalValueBytes, bytesToMB(label.TotalValueBytes), label.Name)
+			if stats.EncodedPageBytesOnly {
+				fmt.Fprintf(w, "  %2d. [%8d values, %10d encoded page bytes (%.2f MB)] %s\n", i+1, label.Cardinality, label.EncodedPageBytes, bytesToMB(label.EncodedPageBytes), label.Name)
+			} else {
+				fmt.Fprintf(w, "  %2d. [%8d values, %10d bytes (%.2f MB)] %s\n", i+1, label.Cardinality, label.TotalValueBytes, bytesToMB(label.TotalValueBytes), label.Name)
+			}
 		}
 	}
 }

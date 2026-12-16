@@ -90,11 +90,39 @@ func TestOpenIndexHeader_V4BinaryFormatV2WithoutLocalIndex(t *testing.T) {
 	require.True(t, ok)
 	v4Stats, ok := v4Analyzer.V4LabelStats()
 	require.True(t, ok)
-	labelStats := labelStatsFromV4Directory(v4Stats)
-	require.Equal(t, 2, labelStats.TotalLabels)
-	require.Equal(t, 101, labelStats.TotalLabelValues)
-	require.Equal(t, "pod", labelStats.Labels[0].Name)
-	require.Equal(t, 100, labelStats.Labels[0].Cardinality)
-	require.Equal(t, "job", labelStats.Labels[1].Name)
-	require.Equal(t, 1, labelStats.Labels[1].Cardinality)
+	dirLabelStats := labelStatsFromV4Directory(v4Stats)
+
+	// Compare directory-derived stats directly against full-index analysis on the same V4 block.
+	fullAnalyzer, _, err := openFullIndex(indexPath, int64(len(rawIndex)))
+	require.NoError(t, err)
+	defer fullAnalyzer.Close()
+	fullLabelStats := analyzeLabelCardinality(ctx, fullAnalyzer)
+
+	require.False(t, fullLabelStats.EncodedPageBytesOnly)
+	require.True(t, dirLabelStats.EncodedPageBytesOnly)
+	require.Equal(t, fullLabelStats.TotalLabels, dirLabelStats.TotalLabels)
+	require.Equal(t, fullLabelStats.TotalLabelValues, dirLabelStats.TotalLabelValues)
+	require.Equal(t, fullLabelStats.CardinalityHist, dirLabelStats.CardinalityHist)
+	require.Len(t, dirLabelStats.Labels, len(fullLabelStats.Labels))
+
+	require.Equal(t, "pod", dirLabelStats.Labels[0].Name)
+	require.Equal(t, 100, dirLabelStats.Labels[0].Cardinality)
+	require.Equal(t, int64(800), fullLabelStats.Labels[0].TotalValueBytes)
+	require.Zero(t, dirLabelStats.Labels[0].TotalValueBytes)
+	require.Greater(t, dirLabelStats.Labels[0].EncodedPageBytes, fullLabelStats.Labels[0].TotalValueBytes)
+
+	require.Equal(t, "job", dirLabelStats.Labels[1].Name)
+	require.Equal(t, 1, dirLabelStats.Labels[1].Cardinality)
+	require.Equal(t, int64(4), fullLabelStats.Labels[1].TotalValueBytes)
+	require.Zero(t, dirLabelStats.Labels[1].TotalValueBytes)
+	require.Greater(t, dirLabelStats.Labels[1].EncodedPageBytes, fullLabelStats.Labels[1].TotalValueBytes)
+
+	// CLI rendering must distinguish encoded page sizes from raw label-value sizes.
+	var fullOut, dirOut bytes.Buffer
+	printLabelStats(ctx, &fullOut, fullLabelStats)
+	printLabelStats(ctx, &dirOut, dirLabelStats)
+	require.Contains(t, fullOut.String(), "800 bytes")
+	require.NotContains(t, fullOut.String(), "encoded page bytes")
+	require.Contains(t, dirOut.String(), fmt.Sprintf("%d encoded page bytes", dirLabelStats.Labels[0].EncodedPageBytes))
+	require.NotContains(t, dirOut.String(), "800 bytes")
 }
