@@ -238,6 +238,11 @@ func (i *Ingester) updateUsageStats() {
 }
 
 func (i *Ingester) updateLimitMetrics() {
+	labelValueBytesThresholdFallback := 0
+	if il := i.getInstanceLimits(); il != nil {
+		labelValueBytesThresholdFallback = il.LabelValueBytesMetricThreshold
+	}
+
 	for _, userID := range i.getTSDBUsers() {
 		db := i.getTSDB(userID)
 		if db == nil {
@@ -257,19 +262,21 @@ func (i *Ingester) updateLimitMetrics() {
 		localLimit := i.limiter.maxSeriesPerUser(userID, minLocalSeriesLimit)
 		i.metrics.maxLocalSeriesPerUser.WithLabelValues(userID).Set(float64(localLimit))
 
-		i.updateLabelValueBytesMetrics(userID, db)
+		i.updateLabelValueBytesMetrics(userID, db, labelValueBytesThresholdFallback)
 	}
 }
 
 // updateLabelValueBytesMetrics reports the tenant's label names whose distinct value bytes have
-// reached the local label value bytes metric threshold.
-func (i *Ingester) updateLabelValueBytesMetrics(userID string, db *userTSDB) {
+// reached the local label value bytes metric threshold. The fallback is the global threshold from
+// the instance limits, used when the tenant's own threshold is 0.
+func (i *Ingester) updateLabelValueBytesMetrics(userID string, db *userTSDB, fallback int) {
 	// Drop the previously reported label names, as the set changes over time and stale entries
 	// would otherwise linger.
 	i.metrics.labelValueBytesOverThreshold.DeletePartialMatch(prometheus.Labels{"user": userID})
 
 	// Reporting is driven by the threshold, so there is nothing to report while it is disabled.
-	if i.limits.LabelValueBytesMetricThreshold(userID) <= 0 {
+	threshold, enabled := i.limiter.labelValueBytesMetricThreshold(userID, fallback)
+	if !enabled {
 		return
 	}
 
@@ -278,7 +285,7 @@ func (i *Ingester) updateLabelValueBytesMetrics(userID string, db *userTSDB) {
 		if bytes == 0 {
 			continue
 		}
-		if i.limiter.IsOverLabelValueBytesMetricThreshold(userID, bytes) {
+		if bytes >= uint64(threshold) {
 			i.metrics.labelValueBytesOverThreshold.WithLabelValues(userID, labelName).Set(1)
 		}
 	}
