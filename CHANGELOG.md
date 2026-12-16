@@ -30,7 +30,7 @@
 ### Mixin
 
 * [CHANGE] Alerts: Rewrite `MimirSchedulerQueriesStuck` to fire when the oldest request waiting in the query-scheduler queue has been waiting for more than 60 seconds, using the `cortex_query_scheduler_queue_max_wait_seconds` metric introduced in Mimir 3.2, instead of inferring stuck queries from a non-decreasing queue length. #16365
-* [CHANGE] Alerts: Renamed the following alerts, because they also fire for block-builders and other components that read from Kafka, not only for ingesters. Their expressions, durations and severities are unchanged. Update any silences, inhibition rules or routing that use the old names. #TBD
+* [CHANGE] Alerts: Renamed the following alerts, because they also fire for block-builders and other components that read from Kafka, not only for ingesters. Their expressions, durations and severities are unchanged. Update any silences, inhibition rules or routing that use the old names. #17801
   * `MimirIngesterKafkaReadFailed` → `MimirKafkaClientReadFailed`
   * `MimirIngesterKafkaProcessingFailed` → `MimirKafkaConsumerProcessingFailed`
   * `MimirIngesterKafkaProcessingStuck` → `MimirKafkaConsumerProcessingStuck`
