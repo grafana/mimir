@@ -151,17 +151,14 @@ func (b *TSDBBuilder) PushToStorageAndReleaseRequest(ctx context.Context, req *m
 		// and NOT the stable hashing because that's what TSDB expects. We don't need stable hashing in block builder.
 		ref, copiedLabels := app.GetRef(nonCopiedLabels, hash)
 
-		// Only try to append a start timestamp zero sample once per series.
-		ingestStartTimestamp := true
+		// A zero sample is only appended if its start timestamp is after the previous sample of the series in
+		// this request, otherwise it would duplicate the zero sample of a repeated start timestamp, or conflict
+		// with the previous sample, which is only detected and counted as discarded on commit.
+		var previousTimestamp int64
 
 		for _, s := range ts.Samples {
-			// Prefer the per-sample start timestamp and fall back to the per-series created timestamp written by older distributors.
-			startTimestamp := s.StartTimestamp
-			if startTimestamp == 0 {
-				startTimestamp = ts.CreatedTimestamp
-			}
-			if ingestStartTimestamp && startTimestamp > 0 && startTimestamp < s.TimestampMs &&
-				(!nativeHistogramsIngestionEnabled || len(ts.Histograms) == 0 || ts.Histograms[0].Timestamp >= s.TimestampMs) {
+			startTimestamp := mimirpb.StartTimestamp(s.StartTimestamp, ts.CreatedTimestamp)
+			if startTimestamp > previousTimestamp && startTimestamp < s.TimestampMs {
 				if ref != 0 {
 					// If the cached reference exists, we try to use it.
 					_, err = app.Append(ref, copiedLabels, 0, startTimestamp, 0, nil, nil, zeroSampleOptions)
@@ -180,8 +177,8 @@ func (b *TSDBBuilder) PushToStorageAndReleaseRequest(ctx context.Context, req *m
 					level.Warn(b.logger).Log("msg", "failed to store zero float sample for created timestamp", "tenant", tenantID, "err", err)
 					discardedSamples++
 				}
-				ingestStartTimestamp = false
 			}
+			previousTimestamp = s.TimestampMs
 
 			if ref != 0 {
 				// If the cached reference exists, we try to use it.
@@ -222,11 +219,8 @@ func (b *TSDBBuilder) PushToStorageAndReleaseRequest(ctx context.Context, req *m
 				ih = mimirpb.FromHistogramProtoToHistogram(&h)
 			}
 
-			startTimestamp := h.StartTimestamp
-			if startTimestamp == 0 {
-				startTimestamp = ts.CreatedTimestamp
-			}
-			if ingestStartTimestamp && startTimestamp > 0 && startTimestamp < h.Timestamp {
+			startTimestamp := mimirpb.StartTimestamp(h.StartTimestamp, ts.CreatedTimestamp)
+			if startTimestamp > previousTimestamp && startTimestamp < h.Timestamp {
 				zih, zfh := mimir_tsdb.ZeroHistogramFor(ih, fh)
 				if ref != 0 {
 					_, err = app.Append(ref, copiedLabels, 0, startTimestamp, 0, zih, zfh, zeroSampleOptions)
@@ -245,8 +239,8 @@ func (b *TSDBBuilder) PushToStorageAndReleaseRequest(ctx context.Context, req *m
 					level.Warn(b.logger).Log("msg", "failed to store zero histogram sample for created timestamp", "tenant", tenantID, "err", err)
 					discardedSamples++
 				}
-				ingestStartTimestamp = false
 			}
+			previousTimestamp = h.Timestamp
 
 			if ref != 0 {
 				// If the cached reference exists, we try to use it.

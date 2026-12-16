@@ -957,6 +957,11 @@ func TestBuilderCreatedTimestamp(t *testing.T) {
 		}
 	}
 
+	histogramWithStartTimestamp := func(h mimirpb.Histogram, st int64) mimirpb.Histogram {
+		h.StartTimestamp = st
+		return h
+	}
+
 	testCases := map[string]struct {
 		input           []mimirpb.TimeSeries // We'll generate the Labels, just set the samples and created timestamp.
 		expectSamples   []test.Sample
@@ -1144,6 +1149,50 @@ func TestBuilderCreatedTimestamp(t *testing.T) {
 			expectSamples: []test.Sample{
 				{TS: lastEnd + 200, Val: 0},
 				{TS: lastEnd + 300, Val: 1},
+			},
+		},
+		"float samples with multiple per-sample start timestamps": {
+			input: []mimirpb.TimeSeries{
+				{
+					Samples: []mimirpb.Sample{
+						{TimestampMs: lastEnd + 300, Value: 1, StartTimestamp: lastEnd + 200},
+						{TimestampMs: lastEnd + 500, Value: 2, StartTimestamp: lastEnd + 400},
+						// Repeated start timestamp.
+						{TimestampMs: lastEnd + 600, Value: 3, StartTimestamp: lastEnd + 400},
+						// Start timestamp equal to the previous sample, as with delta temporality.
+						{TimestampMs: lastEnd + 700, Value: 4, StartTimestamp: lastEnd + 600},
+					},
+				},
+			},
+			expectSamples: []test.Sample{
+				{TS: lastEnd + 200, Val: 0},
+				{TS: lastEnd + 300, Val: 1},
+				{TS: lastEnd + 400, Val: 0},
+				{TS: lastEnd + 500, Val: 2},
+				{TS: lastEnd + 600, Val: 3},
+				{TS: lastEnd + 700, Val: 4},
+			},
+		},
+		"histogram samples with multiple per-sample start timestamps": {
+			input: []mimirpb.TimeSeries{
+				{
+					Histograms: []mimirpb.Histogram{
+						histogramWithStartTimestamp(simpleTestHistogram(lastEnd+300, 1), lastEnd+200),
+						histogramWithStartTimestamp(simpleTestHistogram(lastEnd+500, 2), lastEnd+400),
+						// Repeated start timestamp.
+						histogramWithStartTimestamp(simpleTestHistogram(lastEnd+600, 3), lastEnd+400),
+						// Start timestamp equal to the previous sample, as with delta temporality.
+						histogramWithStartTimestamp(simpleTestHistogram(lastEnd+700, 4), lastEnd+600),
+					},
+				},
+			},
+			expectSamples: []test.Sample{
+				expectedZeroHistogram(lastEnd + 200),
+				expectedHistogram(lastEnd+300, 1),
+				expectedZeroHistogram(lastEnd + 400),
+				expectedHistogram(lastEnd+500, 2),
+				expectedHistogram(lastEnd+600, 3),
+				expectedHistogram(lastEnd+700, 4),
 			},
 		},
 		"histogram created sample duplicates previous sample": {
