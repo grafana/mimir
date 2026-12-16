@@ -611,9 +611,9 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 			// With compartments enabled the ingester consumes its read compartment's topic from every
 			// write compartment's Kafka cluster, with one offset file per write compartment.
 			readCompartmentTopic := kafkaCfg.ReadCompartmentTopic(cfg.ReadCompartmentID)
-			kafkaCfgs := ingest.WriteCompartmentConfigs(kafkaCfg, cfg.Compartments.Write.NumCompartments, readCompartmentTopic)
+			writeCompartmentCfgs := ingest.WriteCompartmentConfigs(kafkaCfg, cfg.Compartments.Write.NumCompartments, readCompartmentTopic)
 
-			i.ingestReader, err = ingest.NewMultiClusterPartitionReader(kafkaCfgs, kafkaCfg, ingestCfg.OrderedConsumption, i.ingestPartitionID, cfg.IngesterRing.InstanceID, offsetFilePath, cfg.Compartments, profilingIngester, log.With(logger, "component", "ingest_reader"), registerer, readerOpts...)
+			i.ingestReader, err = ingest.NewMultiClusterPartitionReader(writeCompartmentCfgs, kafkaCfg, ingestCfg.OrderedConsumption, i.ingestPartitionID, cfg.IngesterRing.InstanceID, offsetFilePath, cfg.Compartments, profilingIngester, log.With(logger, "component", "ingest_reader"), registerer, readerOpts...)
 			if err != nil {
 				return nil, errors.Wrap(err, "creating ingest storage reader")
 			}
