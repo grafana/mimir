@@ -51,8 +51,8 @@ incrementally, terminated by a status trailer.
   │ Distributor querier      │                │ Blocks-store querier            │
   │   (runs in querier proc) │                │   (runs in querier proc)        │
   │ fan out to quorum-many   │                │ fan out to store-gateways       │
-  │ ingesters                │                │ k-way merge across SGs          │
-  │ per-ingester prefetch    │                │                                 │
+  │ ingesters                │                │ k-way merge across              │
+  │ per-ingester prefetch    │                │ store-gateways                  │
   │ k-way merge per-ingester │                │                                 │
   └────────┬─────────────────┘                └────────┬────────────────────────┘
            │ gRPC server-streaming                     │ gRPC server-streaming
@@ -102,16 +102,16 @@ There are **two distinct layers** where these operations are applied:
    at the multi-searcher (over distributor+blocks-store sources), and at
    the tenant-federation layer (over per-tenant sources).
 
-| Layer                           | Filter? | Order? | Limit?                      | K-way merge?            |
-| ------------------------------- | ------- | ------ | --------------------------- | ----------------------- |
-| Ingester                        | ✓       | ✓      | ✓                           | n/a (one source)        |
-| Store-gateway per-block         | ✓       | ✓      | ✓ (per-block cap)           | n/a (one block)         |
-| Store-gateway (across blocks)   |         |        | enforced by merge           | `MergeSearchResultSets` |
-| Distributor (over ingesters)    |         |        | enforced by merge           | `MergeSearchResultSets` |
-| Blocks-store querier (over SGs) |         |        | enforced by merge           | `MergeSearchResultSets` |
-| Multi-searcher (querier fan)    |         |        | enforced by merge           | `MergeSearchResultSets` |
-| Tenant federation               |         |        | enforced by merge           | `MergeSearchResultSets` |
-| HTTP handler                    |         |        | enforced by `limit+1` probe | n/a                     |
+| Layer                                      | Filter? | Order? | Limit?                      | K-way merge?            |
+| ------------------------------------------ | ------- | ------ | --------------------------- | ----------------------- |
+| Ingester                                   | ✓       | ✓      | ✓                           | n/a (one source)        |
+| Store-gateway per-block                    | ✓       | ✓      | ✓ (per-block cap)           | n/a (one block)         |
+| Store-gateway (across blocks)              |         |        | enforced by merge           | `MergeSearchResultSets` |
+| Distributor (over ingesters)               |         |        | enforced by merge           | `MergeSearchResultSets` |
+| Blocks-store querier (over store-gateways) |         |        | enforced by merge           | `MergeSearchResultSets` |
+| Multi-searcher (querier fan)               |         |        | enforced by merge           | `MergeSearchResultSets` |
+| Tenant federation                          |         |        | enforced by merge           | `MergeSearchResultSets` |
+| HTTP handler                               |         |        | enforced by `limit+1` probe | n/a                     |
 
 The filter / ordering parameters (`Params` from `pkg/streaminglabelvalues` and
 `*storage.SearchHints` from Prometheus) propagate through every layer
