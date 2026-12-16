@@ -7,6 +7,7 @@ package block
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/chunks"
+	"github.com/prometheus/prometheus/tsdb/encoding"
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/stretchr/testify/require"
 )
@@ -256,4 +258,45 @@ func TestGatherBlockHealthStats_IndexV4(t *testing.T) {
 	require.Equal(t, int64(1), stats.TotalSeries)
 	// The 25-byte symbol table is followed by a 13-byte sampled directory.
 	require.Equal(t, uint64(38), stats.SymbolTableSize)
+}
+
+func TestVerifyBlock_V4CorruptLabelPage(t *testing.T) {
+	dir := t.TempDir()
+	ctx := t.Context()
+
+	cw, err := chunks.NewWriter(filepath.Join(dir, ChunksDirname))
+	require.NoError(t, err)
+	c := chunkenc.NewXORChunk()
+	app, err := c.Appender()
+	require.NoError(t, err)
+	app.Append(0, 0, 1)
+	app.Append(0, 9, 2)
+	metas := []chunks.Meta{{Chunk: c, MinTime: 0, MaxTime: 9}}
+	require.NoError(t, cw.WriteChunks(metas...))
+	require.NoError(t, cw.Close())
+
+	indexPath := filepath.Join(dir, IndexFilename)
+	w, err := index.NewWriterWithOptions(ctx, indexPath, index.WriterOptions{FormatVersion: index.FormatV4})
+	require.NoError(t, err)
+	require.NoError(t, w.AddSymbol("job"))
+	require.NoError(t, w.AddSymbol("test"))
+	require.NoError(t, w.AddSeries(0, labels.FromStrings("job", "test"), metas...))
+	require.NoError(t, w.Close())
+	require.NoError(t, VerifyBlock(ctx, log.NewNopLogger(), dir, 0, 10, true))
+
+	raw, err := os.ReadFile(indexPath)
+	require.NoError(t, err)
+	toc, err := index.NewTOCFromByteSlice(realByteSlice(raw))
+	require.NoError(t, err)
+	root := binary.BigEndian.Uint64(raw[toc.PostingsTable+8:])
+	// The last page before the directory belongs to job, after the all-postings page.
+	raw[root-1] ^= 1
+	require.NoError(t, os.WriteFile(indexPath, raw, 0600))
+
+	r, err := index.NewFileReader(indexPath, index.DecodePostingsRaw)
+	require.NoError(t, err)
+	_, err = r.Postings(ctx, "job", "test")
+	require.ErrorIs(t, err, encoding.ErrInvalidChecksum)
+	require.NoError(t, r.Close())
+	require.ErrorIs(t, VerifyBlock(ctx, log.NewNopLogger(), dir, 0, 10, true), encoding.ErrInvalidChecksum)
 }

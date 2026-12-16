@@ -515,17 +515,15 @@ func (fw *FileWriter) Pos() uint64 {
 
 func (fw *FileWriter) Write(bufs ...[]byte) error {
 	for _, b := range bufs {
+		// Index-headers contain no series references. V4 tables may extend beyond
+		// 64 GiB, but the file reader must be able to address them with an int.
+		if fw.pos > math.MaxInt-uint64(len(b)) {
+			return errors.Errorf("%q exceeds addressable index-header size", fw.name)
+		}
 		n, err := fw.fbuf.Write(b)
 		fw.pos += uint64(n)
 		if err != nil {
 			return err
-		}
-		// For now the index file must not grow beyond 64GiB. Some of the fixed-sized
-		// offset references in v1 are only 4 bytes large.
-		// Once we move to compressed/varint representations in those areas, this limitation
-		// can be lifted.
-		if fw.pos > 16*math.MaxUint32 {
-			return errors.Errorf("%q exceeding max size of 64GiB", fw.name)
 		}
 	}
 	return nil
