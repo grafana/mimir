@@ -5,11 +5,13 @@ package distributor
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/grafana/dskit/httpgrpc"
 	"github.com/grafana/dskit/ring"
 	"github.com/grafana/dskit/test"
 	"github.com/grafana/dskit/user"
@@ -226,6 +228,60 @@ func TestDistributor_getIngesterReplicationSetsForQuery_Compartments(t *testing.
 			require.ErrorContains(t, err, fmt.Sprintf("read compartment %d", unhealthy))
 		})
 	}
+
+	t.Run("a query restricted to a read compartment reads only that read compartment", func(t *testing.T) {
+		// The metric of compartment 1 would otherwise be queried from compartment 1, and no matchers from all compartments.
+		for c := 0; c < numCompartments; c++ {
+			ctx := compartments.ContextWithReadCompartment(ctx, c)
+			for _, matchers := range [][]*labels.Matcher{nil, {labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricForCompartment[1])}} {
+				replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
+				require.NoError(t, err)
+				assert.Equal(t, []int{c}, queriedPartitions(replicationSets))
+			}
+		}
+	})
+
+	t.Run("a query restricted to a read compartment out of range is rejected", func(t *testing.T) {
+		ctx := compartments.ContextWithReadCompartment(ctx, numCompartments)
+		_, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), nil)
+		resp, ok := httpgrpc.HTTPResponseFromError(err)
+		require.True(t, ok)
+		assert.Equal(t, int32(http.StatusBadRequest), resp.Code)
+		assert.Equal(t, "read compartment 2 is out of range [0, 2)", string(resp.Body))
+	})
+
+	t.Run("a query restricted to read compartment 0 reads all partitions when compartments are disabled", func(t *testing.T) {
+		const numPartitions = 2
+
+		distributors, _, _, _ := prepare(t, prepConfig{
+			numDistributors:         1,
+			ingestStorageEnabled:    true,
+			ingestStoragePartitions: numPartitions,
+			ingesterStateByZone: map[string]ingesterZoneState{
+				"zone-a": {numIngesters: numPartitions, happyIngesters: numPartitions},
+			},
+			replicationFactor: 1,
+			limits:            prepareDefaultLimits(),
+		})
+		require.Len(t, distributors, 1)
+		d := distributors[0]
+		test.Poll(t, 5*time.Second, numPartitions, func() interface{} {
+			return d.partitionInstanceRings.Get(0).PartitionRing().ActivePartitionsCount()
+		})
+
+		replicationSets, err := d.getIngesterReplicationSetsForQuery(compartments.ContextWithReadCompartment(ctx, 0), model.Earliest, model.Latest, time.Now(), nil)
+		require.NoError(t, err)
+		assert.Equal(t, []int{0, 1}, queriedPartitions(replicationSets))
+	})
+
+	t.Run("a query restricted to a read compartment other than 0 is rejected when compartments are disabled", func(t *testing.T) {
+		ctx := compartments.ContextWithReadCompartment(ctx, 1)
+		_, err := (&Distributor{}).getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), nil)
+		resp, ok := httpgrpc.HTTPResponseFromError(err)
+		require.True(t, ok)
+		assert.Equal(t, int32(http.StatusBadRequest), resp.Code)
+		assert.Equal(t, "read compartment 1 is out of range [0, 1)", string(resp.Body))
+	})
 
 	t.Run("a query reads the read compartments of the compartment epochs that its time range overlaps", func(t *testing.T) {
 		// The metric is in read compartment 0 with 1 read compartment, and in read compartment 1 with 2.
