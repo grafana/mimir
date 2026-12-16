@@ -41,6 +41,7 @@ import (
 	"github.com/grafana/mimir/pkg/querier"
 	"github.com/grafana/mimir/pkg/storage/sharding"
 	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
+	"github.com/grafana/mimir/pkg/streamingpromql/types"
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/limiter"
 	"github.com/grafana/mimir/pkg/util/promqlext"
@@ -1093,6 +1094,49 @@ func TestQuerySharding_ShouldUseCardinalityEstimate(t *testing.T) {
 	}
 }
 
+func TestQuerySharding_ShouldNotPanicForStepTooLargeForDuration(t *testing.T) {
+	// 2^58 milliseconds wraps to 0 when converted to time.Duration.
+	// The query can't be sharded, so the middleware sends the request downstream unchanged.
+	req := &PrometheusRangeQueryRequest{
+		path:      "/query_range",
+		start:     0,
+		end:       1000,
+		step:      int64(1) << 58,
+		queryExpr: parseQuery(t, "foo"),
+	}
+
+	runForEngines(t, func(t *testing.T, opts promql.EngineOpts, eng promql.QueryEngine) {
+		shardingware := newQueryShardingMiddleware(log.NewNopLogger(), eng, mockLimits{totalShards: 16}, 10_000, nil)
+		downstream := &mockHandler{}
+		downstream.On("Do", mock.Anything, mock.Anything).Return(&PrometheusResponse{Status: statusSuccess, Data: &PrometheusData{ResultType: string(parser.ValueTypeMatrix)}}, nil)
+
+		require.NotPanics(t, func() {
+			_, err := shardingware.Wrap(downstream).Do(user.InjectOrgID(t.Context(), "test"), req)
+			require.NoError(t, err)
+		})
+		downstream.AssertNumberOfCalls(t, "Do", 1)
+	})
+}
+
+func TestRequestHintsCardinalityEstimator(t *testing.T) {
+	estimator := NewRequestHintsCardinalityEstimator()
+	expr := parseQuery(t, "foo")
+	timeRange := types.NewInstantQueryTimeRange(time.Now())
+
+	t.Run("no hints", func(t *testing.T) {
+		result, err := estimator.EstimateSeriesCount(t.Context(), "", expr, timeRange, 0)
+		require.NoError(t, err)
+		require.Nil(t, result)
+	})
+
+	t.Run("hints with estimate", func(t *testing.T) {
+		ctx := ContextWithRequestHints(t.Context(), &Hints{CardinalityEstimate: &EstimatedSeriesCount{EstimatedSeriesCount: 100}})
+		result, err := estimator.EstimateSeriesCount(ctx, "", expr, timeRange, 0)
+		require.NoError(t, err)
+		require.Equal(t, uint64(100), result.EstimatedSeriesCount)
+	})
+}
+
 // TODO: share this with MQE
 func TestQuerySharding_Annotations(t *testing.T) {
 	numSeries := 10
@@ -1489,9 +1533,10 @@ func BenchmarkQueryShardingRewriting(b *testing.B) {
 
 	limits := mockLimits{totalShards: 3}
 	reg := prometheus.NewPedanticRegistry()
-	sharder := NewQuerySharder(astmapper.EmbeddedQueriesSquasher, limits, 0, reg, log.NewNopLogger())
+	sharder := NewQuerySharder(astmapper.EmbeddedQueriesSquasher, limits, 0, nil, reg, log.NewNopLogger())
 	tenants := []string{"tenant-1"}
 	ctx := context.Background()
+	timeRange := types.NewInstantQueryTimeRange(time.Now())
 
 	for _, expr := range testCases {
 		b.Run(expr, func(b *testing.B) {
@@ -1502,7 +1547,7 @@ func BenchmarkQueryShardingRewriting(b *testing.B) {
 					require.NoError(b, err)
 				}
 
-				_, err = sharder.Shard(ctx, tenants, parsedExpr, 0, nil, 1)
+				_, err = sharder.Shard(ctx, tenants, parsedExpr, expr, timeRange, 0, 0, 1)
 				if err != nil {
 					require.NoError(b, err)
 				}

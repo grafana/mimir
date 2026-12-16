@@ -5,6 +5,7 @@ package indexheader
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -462,4 +463,144 @@ func (b *trackedBucket) GetRange(ctx context.Context, name string, off, length i
 func (b *trackedBucket) Attributes(ctx context.Context, name string) (objstore.ObjectAttributes, error) {
 	b.attributesWasCalled = true
 	return b.InstrumentedBucketReader.Attributes(ctx, name)
+}
+
+type failingBucket struct {
+	objstore.InstrumentedBucketReader
+	err error
+}
+
+func (b *failingBucket) ReaderWithExpectedErrs(objstore.IsOpFailureExpectedFunc) objstore.BucketReader {
+	return b
+}
+
+func (b *failingBucket) Get(context.Context, string) (io.ReadCloser, error) {
+	return nil, b.err
+}
+
+func (b *failingBucket) GetRange(context.Context, string, int64, int64) (io.ReadCloser, error) {
+	return nil, b.err
+}
+
+func (b *failingBucket) Attributes(context.Context, string) (objstore.ObjectAttributes, error) {
+	return objstore.ObjectAttributes{}, b.err
+}
+
+func TestStreamBinaryReader_RebuildIndexHeader(t *testing.T) {
+	const samplingRate = 3
+
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+
+	ubkt, err := filesystem.NewBucket(filepath.Join(tmpDir, "bkt"))
+	require.NoError(t, err)
+	bkt := objstore.WithNoopInstr(ubkt)
+	t.Cleanup(func() {
+		require.NoError(t, bkt.Close())
+		require.NoError(t, ubkt.Close())
+	})
+
+	blockID, err := block.CreateBlock(
+		ctx, tmpDir,
+		generateLabels(generateSymbols("name", 5), generateSymbols("value", 20)),
+		100, 0, 1000, labels.FromStrings("ext1", "1"),
+	)
+	require.NoError(t, err)
+	_, err = block.Upload(ctx, log.NewNopLogger(), bkt, filepath.Join(tmpDir, blockID.String()), nil)
+	require.NoError(t, err)
+
+	indexFile, err := fileutil.OpenMmapFile(filepath.Join(tmpDir, blockID.String(), block.IndexFilename))
+	require.NoError(t, err)
+	requireCleanup(t, indexFile.Close)
+	indexBytes := realByteSlice(indexFile.Bytes())
+
+	writeV2Cfg := Config{Version: BinaryFormatV2}
+	require.NoError(t, writeV2Cfg.Validate())
+
+	t.Run("failed rebuild preserves on-disk headers and logs initial TOC error", func(t *testing.T) {
+		readerDir := t.TempDir()
+		seedIndexHeaderOnDisk(t, ctx, bkt, blockID, readerDir, false)
+		blockDir := filepath.Join(readerDir, blockID.String())
+		v1Path := indexHeaderPath(blockDir, BinaryFormatV1)
+		v2Path := indexHeaderPath(blockDir, BinaryFormatV2)
+
+		v1Before, err := os.ReadFile(v1Path)
+		require.NoError(t, err)
+		corruptV2 := []byte("corrupt")
+		require.NoError(t, os.WriteFile(v2Path, corruptV2, 0600))
+
+		var loggedTOCErr error
+		captureLogger := log.LoggerFunc(func(keyvals ...any) error {
+			var msg any
+			var errVal any
+			for i := 0; i+1 < len(keyvals); i += 2 {
+				switch keyvals[i] {
+				case "msg":
+					msg = keyvals[i+1]
+				case "err":
+					errVal = keyvals[i+1]
+				}
+			}
+			if msg == "failed to read table of contents from index-header on disk; will recreate from bucket block index" {
+				if e, ok := errVal.(error); ok {
+					loggedTOCErr = e
+				}
+			}
+			return nil
+		})
+
+		errBucketFailure := errors.New("bucket unavailable")
+		failBkt := &failingBucket{InstrumentedBucketReader: bkt, err: errBucketFailure}
+
+		_, err = NewStreamBinaryReader(ctx, blockID, failBkt, readerDir, writeV2Cfg, streamindex.SamplingConfig{Factor: samplingRate}, captureLogger, NewStreamBinaryReaderMetrics(nil))
+		require.ErrorIs(t, err, errBucketFailure)
+		require.ErrorContains(t, loggedTOCErr, "invalid magic number")
+
+		v1After, err := os.ReadFile(v1Path)
+		require.NoError(t, err)
+		require.Equal(t, v1Before, v1After)
+		v2After, err := os.ReadFile(v2Path)
+		require.NoError(t, err)
+		require.Equal(t, corruptV2, v2After)
+	})
+
+	t.Run("successful rebuild from corrupt target header replaces target and removes other versions", func(t *testing.T) {
+		readerDir := t.TempDir()
+		seedIndexHeaderOnDisk(t, ctx, bkt, blockID, readerDir, false)
+		blockDir := filepath.Join(readerDir, blockID.String())
+		v1Path := indexHeaderPath(blockDir, BinaryFormatV1)
+		v2Path := indexHeaderPath(blockDir, BinaryFormatV2)
+		require.NoError(t, os.WriteFile(v2Path, []byte("corrupt"), 0600))
+
+		reader, err := NewStreamBinaryReader(ctx, blockID, bkt, readerDir, writeV2Cfg, streamindex.SamplingConfig{Factor: samplingRate}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+		require.NoError(t, err)
+		requireCleanup(t, reader.Close)
+
+		require.Equal(t, BinaryFormatV2, reader.IndexHeaderVersion())
+		require.Equal(t, byte(BinaryFormatV2), readIndexHeaderFromDisk(t, readerDir, blockID, BinaryFormatV2)[4])
+		require.NoFileExists(t, v1Path)
+		compareIndexToHeader(t, indexBytes, reader)
+		compareIndexToHeaderPostings(t, indexBytes, reader)
+	})
+
+	t.Run("successful rebuild from mismatched version byte replaces target and removes other versions", func(t *testing.T) {
+		readerDir := t.TempDir()
+		seedIndexHeaderOnDisk(t, ctx, bkt, blockID, readerDir, false)
+		blockDir := filepath.Join(readerDir, blockID.String())
+		v1Path := indexHeaderPath(blockDir, BinaryFormatV1)
+		v2Path := indexHeaderPath(blockDir, BinaryFormatV2)
+		v1Bytes, err := os.ReadFile(v1Path)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(v2Path, v1Bytes, 0600))
+
+		reader, err := NewStreamBinaryReader(ctx, blockID, bkt, readerDir, writeV2Cfg, streamindex.SamplingConfig{Factor: samplingRate}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+		require.NoError(t, err)
+		requireCleanup(t, reader.Close)
+
+		require.Equal(t, BinaryFormatV2, reader.IndexHeaderVersion())
+		require.Equal(t, byte(BinaryFormatV2), readIndexHeaderFromDisk(t, readerDir, blockID, BinaryFormatV2)[4])
+		require.NoFileExists(t, v1Path)
+		compareIndexToHeader(t, indexBytes, reader)
+		compareIndexToHeaderPostings(t, indexBytes, reader)
+	})
 }

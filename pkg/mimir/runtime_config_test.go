@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/google/go-cmp/cmp"
@@ -23,11 +24,13 @@ import (
 	"github.com/grafana/dskit/clusterutil"
 	"github.com/grafana/dskit/flagext"
 	"github.com/grafana/dskit/services"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
 
+	"github.com/grafana/mimir/pkg/compartments"
 	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
@@ -249,6 +252,192 @@ overrides:
 			}
 		})
 	}
+}
+
+func TestRuntimeConfigLoader_CompartmentEpochs(t *testing.T) {
+	const epochsYAML = `
+compartments_epochs:
+  - type: static
+    read_compartments: 1
+  - start: 2026-12-01T04:00:00Z
+    type: migration
+    from_read_compartments: 1
+    to_read_compartments: 10
+    migrated_percent: %d
+`
+	start := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
+	epochsWithMigratedPercent := func(migratedPercent int) compartments.Epochs {
+		return compartments.Epochs{
+			{Type: compartments.EpochTypeStatic, ReadCompartments: 1},
+			{Start: start, Type: compartments.EpochTypeMigration, FromReadCompartments: 1, ToReadCompartments: 10, MigratedPercent: migratedPercent},
+		}
+	}
+
+	newLoader := func(numReadCompartments int) (*runtimeConfigLoader, *prometheus.Registry) {
+		cfg := Config{}
+		flagext.DefaultValues(&cfg)
+		cfg.Compartments = compartments.Config{Enabled: numReadCompartments > 0, Read: compartments.ReadConfig{NumCompartments: numReadCompartments}, Write: compartments.WriteConfig{NumCompartments: 1}}
+		reg := prometheus.NewPedanticRegistry()
+		return newRuntimeConfigLoader(&cfg, reg), reg
+	}
+
+	loadedEpochs := func(t *testing.T, runtimeCfg interface{}) compartments.Epochs {
+		values, ok := runtimeCfg.(*runtimeConfigValues)
+		require.True(t, ok)
+		return values.CompartmentEpochs
+	}
+
+	requireEqualEpochs := func(t *testing.T, expected, actual compartments.Epochs) {
+		require.Len(t, actual, len(expected))
+		for i := range expected {
+			assert.True(t, expected[i].Start.Equal(actual[i].Start), "compartment epoch %d start: expected %s, got %s", i, expected[i].Start, actual[i].Start)
+			expectedEpoch, actualEpoch := expected[i], actual[i]
+			expectedEpoch.Start, actualEpoch.Start = time.Time{}, time.Time{}
+			assert.Equal(t, expectedEpoch, actualEpoch)
+		}
+	}
+
+	hashes := func(t *testing.T, reg *prometheus.Registry) []string {
+		families, err := reg.Gather()
+		require.NoError(t, err)
+		var values []string
+		for _, family := range families {
+			if family.GetName() != "compartments_epochs_hash" {
+				continue
+			}
+			for _, metric := range family.GetMetric() {
+				for _, label := range metric.GetLabel() {
+					values = append(values, label.GetValue())
+				}
+			}
+		}
+		return values
+	}
+
+	t.Run("YAML and map loaders decode the compartment epochs", func(t *testing.T) {
+		input := fmt.Sprintf(epochsYAML, 25)
+
+		loader, _ := newLoader(10)
+		runtimeCfg, err := loader.load(strings.NewReader(input))
+		require.NoError(t, err)
+		requireEqualEpochs(t, epochsWithMigratedPercent(25), loadedEpochs(t, runtimeCfg))
+
+		var configMap map[string]any
+		require.NoError(t, yaml.Unmarshal([]byte(input), &configMap))
+		loader, _ = newLoader(10)
+		runtimeCfg, err = loader.loadFromMap(configMap)
+		require.NoError(t, err)
+		requireEqualEpochs(t, epochsWithMigratedPercent(25), loadedEpochs(t, runtimeCfg))
+	})
+
+	t.Run("compartment epochs load when compartments are disabled", func(t *testing.T) {
+		loader, _ := newLoader(0)
+		runtimeCfg, err := loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 0)))
+		require.NoError(t, err)
+		requireEqualEpochs(t, epochsWithMigratedPercent(0), loadedEpochs(t, runtimeCfg))
+	})
+
+	t.Run("compartment epochs are checked against the maximum read compartments when compartments are disabled", func(t *testing.T) {
+		loader, _ := newLoader(0)
+		_, err := loader.load(strings.NewReader(fmt.Sprintf(`
+compartments_epochs:
+  - type: static
+    read_compartments: %d
+`, compartments.MaxReadCompartments+1)))
+		require.ErrorIs(t, err, compartments.ErrEpochTooManyReadCompartments)
+	})
+
+	t.Run("invalid compartment epochs are rejected", func(t *testing.T) {
+		loader, _ := newLoader(4)
+		_, err := loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 0)))
+		require.ErrorIs(t, err, compartments.ErrEpochTooManyReadCompartments)
+	})
+
+	t.Run("the hash metric changes with each successful load", func(t *testing.T) {
+		loader, reg := newLoader(10)
+		assert.Empty(t, hashes(t, reg))
+
+		_, err := loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 0)))
+		require.NoError(t, err)
+		firstHashes := hashes(t, reg)
+		require.Len(t, firstHashes, 1)
+
+		_, err = loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 101)))
+		require.ErrorIs(t, err, compartments.ErrEpochInvalidMigratedPercent)
+		assert.Equal(t, firstHashes, hashes(t, reg))
+
+		_, err = loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 50)))
+		require.NoError(t, err)
+		secondHashes := hashes(t, reg)
+		require.Len(t, secondHashes, 1)
+		assert.NotEqual(t, firstHashes, secondHashes)
+	})
+
+	t.Run("the hash metric has a series without compartment epochs", func(t *testing.T) {
+		loader, reg := newLoader(1)
+		_, err := loader.load(strings.NewReader(`overrides: {}`))
+		require.NoError(t, err)
+		hashesWithoutEpochs := hashes(t, reg)
+		require.Len(t, hashesWithoutEpochs, 1)
+
+		_, err = loader.load(strings.NewReader(`
+compartments_epochs:
+  - type: static
+    read_compartments: 1
+`))
+		require.NoError(t, err)
+		hashesWithEpochs := hashes(t, reg)
+		require.Len(t, hashesWithEpochs, 1)
+		assert.NotEqual(t, hashesWithoutEpochs, hashesWithEpochs)
+
+		otherLoader, otherReg := newLoader(1)
+		_, err = otherLoader.load(strings.NewReader(``))
+		require.NoError(t, err)
+		assert.Equal(t, hashesWithoutEpochs, hashes(t, otherReg))
+	})
+
+	loadedRouters := func(t *testing.T, runtimeCfg interface{}) *compartments.EpochRouters {
+		values, ok := runtimeCfg.(*runtimeConfigValues)
+		require.True(t, ok)
+		return values.compartmentEpochRouters
+	}
+
+	t.Run("the loader sets the routers of the compartment epochs", func(t *testing.T) {
+		loader, _ := newLoader(10)
+		runtimeCfg, err := loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 50)))
+		require.NoError(t, err)
+
+		routers := loadedRouters(t, runtimeCfg)
+		require.NotNil(t, routers)
+		beforeStart, afterStart := start.Add(-time.Minute).UnixMilli(), start.Add(time.Minute).UnixMilli()
+		assert.Equal(t, []int{0}, routers.CompartmentsForMatchers("user-1", beforeStart, beforeStart, nil))
+		assert.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, routers.CompartmentsForMatchers("user-1", afterStart, afterStart, nil))
+	})
+
+	t.Run("the loader reuses the routers while the compartment epochs don't change", func(t *testing.T) {
+		loader, _ := newLoader(10)
+		first, err := loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 50)))
+		require.NoError(t, err)
+		second, err := loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 50) + "overrides: {}\n"))
+		require.NoError(t, err)
+		assert.Same(t, loadedRouters(t, first), loadedRouters(t, second))
+
+		third, err := loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 75)))
+		require.NoError(t, err)
+		assert.NotSame(t, loadedRouters(t, first), loadedRouters(t, third))
+	})
+
+	t.Run("the loader sets no routers without compartment epochs or when compartments are disabled", func(t *testing.T) {
+		loader, _ := newLoader(10)
+		runtimeCfg, err := loader.load(strings.NewReader(`overrides: {}`))
+		require.NoError(t, err)
+		assert.Nil(t, loadedRouters(t, runtimeCfg))
+
+		loader, _ = newLoader(0)
+		runtimeCfg, err = loader.load(strings.NewReader(fmt.Sprintf(epochsYAML, 50)))
+		require.NoError(t, err)
+		assert.Nil(t, loadedRouters(t, runtimeCfg))
+	})
 }
 
 func TestRuntimeConfigLoader_ActiveSeriesCustomTrackersMergingShouldNotInterfereBetweenTenants(t *testing.T) {

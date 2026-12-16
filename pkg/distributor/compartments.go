@@ -51,10 +51,10 @@ func getCompartmentTokensForWriteRequest(router *compartments.TopicRouter, userI
 
 	for i, ts := range req.Timeseries {
 		// UnsafeMetricNameFromLabelAdapters returns a reference into the pooled request buffer. It is
-		// safe here because CompartmentForMetric only hashes the string and never retains it. A missing
+		// safe here because CompartmentForSeries only hashes the string and never retains it. A missing
 		// __name__ yields an empty metric name, which deterministically maps to a compartment.
 		metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(ts.Labels)
-		ct := &byCompartment[router.CompartmentForMetric(userID, metricName)]
+		ct := &byCompartment[router.CompartmentForSeries(userID, metricName, ts.Labels)]
 		ct.indexes = append(ct.indexes, i)
 		ct.tokens = append(ct.tokens, tokenForLabels(userID, ts.Labels))
 	}
@@ -104,7 +104,7 @@ func groupSeriesHashesByReadCompartment(router *compartments.TopicRouter, compar
 	clear(offsets)
 	for i, ts := range timeseries {
 		metricName, _ := extract.UnsafeMetricNameFromLabelAdapters(ts.Labels)
-		compartment := router.CompartmentForMetric(userID, metricName)
+		compartment := router.CompartmentForSeries(userID, metricName, ts.Labels)
 		seriesCompartments[i] = uint8(compartment)
 		offsets[compartment]++
 	}

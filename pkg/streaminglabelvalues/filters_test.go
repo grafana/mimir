@@ -867,7 +867,8 @@ func TestCursorPagesMatchUnpagedResult(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/order %d/sorted %t", name, order, sorted), func(t *testing.T) {
 					filter, err := BuildFilter(base)
 					require.NoError(t, err)
-					want := storage.ApplySearchHints(values, &storage.SearchHints{Filter: filter, OrderBy: order})
+					want, err := storage.ApplySearchHints(t.Context(), values, &storage.SearchHints{Filter: filter, OrderBy: order})
+					require.NoError(t, err)
 
 					var got []storage.SearchResult
 					p := base
@@ -898,5 +899,7 @@ func searchPage(t *testing.T, values []string, p *Params, order storage.Ordering
 		filter, err = BuildSearchFilter(p, order)
 	}
 	require.NoError(t, err)
-	return storage.ApplySearchHints(values, &storage.SearchHints{Filter: filter, OrderBy: order, Limit: 1})
+	results, err := storage.ApplySearchHints(t.Context(), values, &storage.SearchHints{Filter: filter, OrderBy: order, Limit: 1})
+	require.NoError(t, err)
+	return results
 }

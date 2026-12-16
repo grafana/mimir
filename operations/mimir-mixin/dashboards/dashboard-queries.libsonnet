@@ -212,6 +212,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
         { name: 'searchMetricNames', displayName: '"search metric names" queries', route: '/api/v1/search/metric_names', routeLabel: '_api_v1_search_metric_names' },
         { name: 'searchLabelNames', displayName: '"search label names" queries', route: '/api/v1/search/label_names', routeLabel: '_api_v1_search_label_names' },
         { name: 'searchLabelValues', displayName: '"search label values" queries', route: '/api/v1/search/label_values', routeLabel: '_api_v1_search_label_values' },
+        { name: 'searchMetadata', displayName: '"search metadata" queries', route: '/api/v1/search/metadata', routeLabel: '_api_v1_search_metadata' },
       ],
       local overviewRoutesRegex = '(prometheus|api_prom)(%s)' % std.join('|', [r.routeLabel for r in overviewRoutes]),
       overviewRoutesOverrides: [

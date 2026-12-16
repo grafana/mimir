@@ -8,6 +8,8 @@ package ingester
 import (
 	"context"
 	_ "embed"
+	"errors"
+	"fmt"
 	"html/template"
 	"net/http"
 	"sync"
@@ -22,9 +24,58 @@ import (
 	"go.uber.org/atomic"
 
 	"github.com/grafana/mimir/pkg/mimirpb"
+	"github.com/grafana/mimir/pkg/storage/bucket"
+	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 	"github.com/grafana/mimir/pkg/util"
+	util_log "github.com/grafana/mimir/pkg/util/log"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 )
+
+type prometheusEngineFactory struct {
+	// Shippers share metrics across tenants.
+	shipperMetrics *shipperMetrics
+}
+
+func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngine, error) {
+	userDB := opts.userDB
+	cfg := &userDB.cfg.BlocksStorageConfig.TSDB
+	engine := &prometheusEngine{
+		blockDuration:     opts.tsdb.MinBlockDuration,
+		logger:            opts.logger,
+		blockMinRetention: cfg.Retention,
+	}
+	opts.tsdb.BlocksToDelete = engine.blocksToDelete
+	db, err := tsdb.Open(opts.dir, util_log.SlogFromGoKit(opts.logger), opts.registry, opts.tsdb, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open TSDB: %s: %w", opts.dir, err)
+	}
+
+	db.DisableCompactions() // The ingester schedules compaction across tenants.
+	engine.db = db
+
+	level.Info(opts.logger).Log("msg", "Running compaction after WAL replay")
+	// Finish initialization even if the request that opened the tenant is canceled.
+	if err := engine.Compact(context.Background()); err != nil {
+		return nil, errors.Join(fmt.Errorf("failed to compact TSDB: %s: %w", opts.dir, err), engine.Close())
+	}
+
+	// Keep the head cache available for metric invalidation on writes.
+	if cfg.SharedPostingsForMatchersCache && cfg.HeadPostingsForMatchersCacheInvalidation {
+		userDB.postingsCache = db.Head().PostingsForMatchersCache()
+	}
+
+	if cfg.IsBlocksShippingEnabled() {
+		engine.shipper = newShipper(opts.logger, opts.limits, userDB.userID, f.shipperMetrics, opts.dir,
+			bucket.NewUserBucketClient(userDB.userID, opts.bucket, opts.limits), block.ReceiveSource)
+		if err := engine.updateCachedShippedBlocks(); err != nil {
+			level.Error(opts.logger).Log("msg", "failed to update cached shipped blocks after shipper initialisation", "err", err)
+		}
+	}
+
+	// TSDB can call blocksToDelete in the background. Wait until the shipper and its cache are ready.
+	engine.blockDeletionReady.Store(true)
+	return engine, nil
+}
 
 type prometheusEngine struct {
 	db            *tsdb.DB
@@ -309,6 +360,28 @@ func (e *prometheusEngine) ShipBlocks(ctx context.Context) {
 			level.Error(e.logger).Log("msg", "failed to update cached shipped blocks after shipper synchronisation", "err", err)
 		}
 	}
+}
+
+func (e *prometheusEngine) OldestUnshippedBlockTime() uint64 {
+	// When shipping is disabled, always return 0 because the concept of "unshipped" doesn't apply.
+	if !e.BlockShippingEnabled() {
+		return 0
+	}
+
+	shippedBlocks := e.getCachedShippedBlocks()
+	oldestTs := uint64(0)
+
+	for _, b := range e.db.Blocks() {
+		if _, ok := shippedBlocks[b.Meta().ULID]; ok {
+			continue
+		}
+
+		if oldestTs == 0 || b.Meta().ULID.Time() < oldestTs {
+			oldestTs = b.Meta().ULID.Time()
+		}
+	}
+
+	return oldestTs
 }
 
 // updateCachedShippedBlocks reads the shipper meta file and updates the cached shipped blocks.

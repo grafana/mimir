@@ -30,6 +30,11 @@ Entries should include a reference to the Pull Request that introduced the chang
 ## main / unreleased
 
 * [BUGFIX] Fix zone-aware migration replica calculation: use `migration.replicas` throughout the migration phase regardless of `writePath` status to prevent unintended downscaling. #15780
+
+
+## 6.3.0
+
+* [CHANGE] Upgrade Mimir to [3.3.0](https://github.com/grafana/mimir/blob/release-3.3/CHANGELOG.md). #17731
 * [CHANGE] Emit `grafana.com/min-time-between-zones-downscale` as a StatefulSet annotation instead of a label for ingesters and store-gateways. #17308
 * [CHANGE] Deprecate and move the chart to the community-maintained [grafana-community/helm-charts](https://github.com/grafana-community/helm-charts) repository. #17114
   * Refer to [#17112](https://github.com/grafana/mimir/issues/17112) for details.
@@ -55,6 +60,15 @@ Entries should include a reference to the Pull Request that introduced the chang
 * [BUGFIX] Memcached: Do not render empty `volumes` and `volumeMounts` fields in the memcached-based caches StatefulSets (chunks-cache, index-cache, metadata-cache, results-cache, admin-cache and the graphite caches) when no extra volumes or volume mounts are configured, to avoid `null` values. #16761
 * [BUGFIX] Kafka: set `KAFKA_MESSAGE_MAX_BYTES` to `16000000` on the bundled broker, as recommended in the Kafka backend documentation. Previously the broker used Kafka's 1 MB default, so it rejected records and batches larger than that with `MESSAGE_TOO_LARGE`, while Mimir produces up to about 16 MB. The value can be overridden through `kafka.env`. #16804
 * [BUGFIX] Ingester, store-gateway: fix scaling down one zone immediately scaling down the later zones. The chart now only derives the `grafana.com/rollout-downscale-leader` annotation from the previous zone when both zones set `prepareDownscale: true` and `rollout_operator.webhooks.enabled` is true. Previously, zones overridden without `prepareDownscale`, or with webhooks disabled, also got a leader and copied its downscales with no delay. Zones without a leader scale independently, including for scale-ups. To keep zone-by-zone downscaling, set `prepareDownscale: true` on every zone you override. If you run the rollout-operator outside this chart (`rollout_operator.enabled: false`) with its webhooks, set `rollout_operator.webhooks.enabled: true`. #16899
+
+## 6.2.3
+
+* [CHANGE] Upgrade Mimir to [3.2.7](https://github.com/grafana/mimir/releases/tag/mimir-3.2.7) for security and bug fixes. #17569
+* [BUGFIX] Ingester, store-gateway: fix scaling down one zone immediately scaling down the later zones. The chart now only derives the `grafana.com/rollout-downscale-leader` annotation from the previous zone when both zones set `prepareDownscale: true` and `rollout_operator.webhooks.enabled` is true. Previously, zones overridden without `prepareDownscale`, or with webhooks disabled, also got a leader and copied its downscales with no delay. Zones without a leader scale independently, including for scale-ups. To keep zone-by-zone downscaling, set `prepareDownscale: true` on every zone you override. If you run the rollout-operator outside this chart (`rollout_operator.enabled: false`) with its webhooks, set `rollout_operator.webhooks.enabled: true`. #16899
+
+## 6.2.2
+
+* [CHANGE] Upgrade Mimir to [3.2.3](https://github.com/grafana/mimir/releases/tag/mimir-3.2.3) for security fixes. #16976
 
 ## 6.2.1
 

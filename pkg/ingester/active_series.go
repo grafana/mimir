@@ -128,7 +128,7 @@ func getPostings(ctx context.Context, db *userTSDB, idx tsdb.IndexReader, matche
 			return nil, fmt.Errorf("error getting postings: %w", err)
 		}
 		if shard != nil {
-			postings = idx.ShardedPostings(postings, shard.ShardIndex, shard.ShardCount)
+			postings = idx.ShardedPostings(ctx, postings, shard.ShardIndex, shard.ShardCount)
 		}
 	}
 

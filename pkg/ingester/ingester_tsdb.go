@@ -28,9 +28,7 @@ import (
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
 	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
 	"github.com/grafana/mimir/pkg/ingester/lookupplan"
-	"github.com/grafana/mimir/pkg/storage/bucket"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
-	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 	util_log "github.com/grafana/mimir/pkg/util/log"
 	util_math "github.com/grafana/mimir/pkg/util/math"
 )
@@ -169,17 +167,11 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 	}
 
 	oooTW := i.limits.OutOfOrderTimeWindow(userID)
-	engine := &prometheusEngine{
-		blockDuration:     blockRanges[0],
-		logger:            userLogger,
-		blockMinRetention: i.cfg.BlocksStorageConfig.TSDB.Retention,
-	}
-
-	// Create a new user database
-	db, err := tsdb.Open(udir, util_log.SlogFromGoKit(userLogger), tsdbPromReg, &tsdb.Options{
+	tsdbOpts := &tsdb.Options{
 		RetentionDuration:                    i.cfg.BlocksStorageConfig.TSDB.Retention.Milliseconds(),
 		MinBlockDuration:                     blockRanges[0],
 		MaxBlockDuration:                     blockRanges[len(blockRanges)-1],
+		BlockReloadInterval:                  time.Minute, // Set explicitly, since some TSDB versions raise an unset interval to 1s instead of defaulting to 1m.
 		NoLockfile:                           true,
 		StripeSize:                           i.cfg.BlocksStorageConfig.TSDB.StripeSize,
 		HeadChunksWriteBufferSize:            i.cfg.BlocksStorageConfig.TSDB.HeadChunksWriteBufferSize,
@@ -188,7 +180,6 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 		WALSegmentSize:                       i.cfg.BlocksStorageConfig.TSDB.WALSegmentSizeBytes,
 		WALReplayConcurrency:                 walReplayConcurrency,
 		SeriesLifecycleCallback:              userDB,
-		BlocksToDelete:                       engine.blocksToDelete,
 		EnableExemplarStorage:                true, // enable for everyone so we can raise the limit later
 		MaxExemplars:                         int64(i.limiter.maxExemplarsPerUser(userID)),
 		SeriesHashCache:                      i.seriesHashCache,
@@ -215,22 +206,18 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 			i.metrics.queriedBlocks.WithLabelValues(blockGeneration(b)).Inc()
 			return i.createBlockChunkQuerier(userID, b, mint, maxt)
 		},
-	}, nil)
-	if err != nil {
-		return nil, errors.Wrapf(err, "failed to open TSDB: %s", udir)
 	}
-	db.DisableCompactions() // we will compact on our own schedule
-
-	// Run compaction before using this TSDB. If there is data in head that needs to be put into blocks,
-	// this will actually create the blocks. If there is no data (empty TSDB), this is a no-op, although
-	// local blocks compaction may still take place if configured.
-	level.Info(userLogger).Log("msg", "Running compaction after WAL replay")
-	// Note that we want to let TSDB creation finish without being interrupted by eventual context cancellation,
-	// so passing an independent context here
-	engine.db = db
-	err = engine.Compact(context.Background())
+	engine, err := i.engineFactory.open(tenantEngineOpenOptions{
+		userDB:   userDB,
+		dir:      udir,
+		logger:   userLogger,
+		registry: tsdbPromReg,
+		tsdb:     tsdbOpts,
+		bucket:   i.bucket,
+		limits:   i.limits,
+	})
 	if err != nil {
-		return nil, errors.Wrapf(err, "failed to compact TSDB: %s", udir)
+		return nil, err
 	}
 	// The WAL replay and the compaction can remove series. No label churn record exists before them,
 	// so they do not make a record invalid.
@@ -240,11 +227,6 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 	// We set the limiter here because we don't want to limit
 	// series during WAL replay.
 	userDB.limiter = i.limiter
-
-	// Set a reference the head's postings for matchers cache, so that ingesters can invalidate entries
-	if i.cfg.BlocksStorageConfig.TSDB.SharedPostingsForMatchersCache && i.cfg.BlocksStorageConfig.TSDB.HeadPostingsForMatchersCacheInvalidation {
-		userDB.postingsCache = db.Head().PostingsForMatchersCache()
-	}
 
 	// If head is empty (eg. new TSDB), don't close it right after.
 	lastUpdateTime := time.Now()
@@ -262,24 +244,6 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 	}
 	userDB.setLastUpdate(lastUpdateTime)
 
-	// Create a new shipper for this database
-	if i.cfg.BlocksStorageConfig.TSDB.IsBlocksShippingEnabled() {
-		engine.shipper = newShipper(
-			userLogger,
-			i.limits,
-			userID,
-			i.shipperMetrics,
-			udir,
-			bucket.NewUserBucketClient(userID, i.bucket, i.limits),
-			block.ReceiveSource,
-		)
-
-		// Initialise the shipper blocks cache.
-		if err := engine.updateCachedShippedBlocks(); err != nil {
-			level.Error(userLogger).Log("msg", "failed to update cached shipped blocks after shipper initialisation", "err", err)
-		}
-	}
-
 	i.tsdbMetrics.SetRegistryForTenant(userID, tsdbPromReg)
 
 	if i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled {
@@ -288,10 +252,6 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 			level.Error(userLogger).Log("msg", "failed to generate initial TSDB head statistics", "err", err)
 		}
 	}
-
-	// tsdb.Open starts a goroutine that can call blocksToDelete. Enable it only after
-	// the engine and its shipper have been initialized.
-	engine.blockDeletionReady.Store(true)
 
 	return userDB, nil
 }
@@ -539,7 +499,7 @@ func (i *Ingester) getOldestUnshippedBlockMetric() float64 {
 
 	oldest := uint64(0)
 	for _, db := range i.tsdbs {
-		if ts := db.getOldestUnshippedBlockTime(); oldest == 0 || ts < oldest {
+		if ts := db.engine().OldestUnshippedBlockTime(); oldest == 0 || ts < oldest {
 			oldest = ts
 		}
 	}

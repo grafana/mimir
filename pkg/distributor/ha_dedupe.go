@@ -4,9 +4,11 @@ package distributor
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/grafana/dskit/tenant"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/util/validation"
@@ -38,6 +40,12 @@ func (d *Distributor) prePushHaDedupeMiddleware(next PushFunc) PushFunc {
 		}
 
 		if len(req.Timeseries) == 0 || !d.limits.AcceptHASamples(userID) {
+			return next(ctx, pushReq)
+		}
+
+		// Ruler output can retain HA labels from its inputs. Those labels don't
+		// identify the writer, and the request body's source alone is client-controlled.
+		if req.Source == mimirpb.RULE && slices.Contains(metadata.ValueFromIncomingContext(ctx, "client-id"), "ruler") {
 			return next(ctx, pushReq)
 		}
 

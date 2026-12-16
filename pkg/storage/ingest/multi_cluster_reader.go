@@ -68,6 +68,7 @@ func NewMultiClusterPartitionReader(
 	pusher Pusher,
 	logger log.Logger,
 	reg prometheus.Registerer,
+	opts ...PusherConsumerOption,
 ) (*MultiClusterPartitionReader, error) {
 	if len(clusterConfigs) < 1 {
 		return nil, fmt.Errorf("at least one Kafka cluster must be configured, got %d", len(clusterConfigs))
@@ -90,7 +91,7 @@ func NewMultiClusterPartitionReader(
 		pusherFactory := consumerFactoryFunc(func() RecordConsumer {
 			// clusterConfigs[0] only carries the Kafka client tunables consulted by PusherConsumer
 			// (e.g. FallbackClientErrorSampleRate); those are identical across clusters.
-			return NewPusherConsumer(pusher, clusterConfigs[0], pusherMetrics, mergerLogger)
+			return NewPusherConsumer(pusher, clusterConfigs[0], pusherMetrics, mergerLogger, opts...)
 		})
 		merger = NewHeapMerger(orderedCfg, pusherFactory, reg, mergerLogger)
 	}
@@ -118,7 +119,7 @@ func NewMultiClusterPartitionReader(
 		} else {
 			pusherMetrics := NewPusherConsumerMetrics(clusterReg)
 			consumerFactory = consumerFactoryFunc(func() RecordConsumer {
-				return NewPusherConsumer(pusher, clusterCfg, pusherMetrics, clusterLogger)
+				return NewPusherConsumer(pusher, clusterCfg, pusherMetrics, clusterLogger, opts...)
 			})
 		}
 

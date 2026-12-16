@@ -8,6 +8,7 @@ package querier
 import (
 	"context"
 	"path"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -95,10 +96,17 @@ func TestBucketIndexBlocksFinder_GetBlocks(t *testing.T) {
 
 	for testName, testData := range tests {
 		t.Run(testName, func(t *testing.T) {
-			blocks, meta, err := finder.GetBlocks(ctx, userID, testData.minT, testData.maxT)
+			blocks, meta, deletionMarkedBlocks, err := finder.GetBlocks(ctx, userID, testData.minT, testData.maxT)
 			require.NoError(t, err)
 			require.ElementsMatch(t, testData.expectedBlocks, blocks)
 			require.Equal(t, idx.Metadata(), meta)
+
+			// block3 has a recent deletion mark, so if it is returned, it should be reported as marked.
+			var expectedDeletionMarkedBlocks ulidSet
+			if slices.Contains(testData.expectedBlocks, block3) {
+				expectedDeletionMarkedBlocks = ulidSet{block3.ID: {}}
+			}
+			require.Equal(t, expectedDeletionMarkedBlocks, deletionMarkedBlocks)
 		})
 	}
 }
@@ -141,7 +149,7 @@ func BenchmarkBucketIndexBlocksFinder_GetBlocks(b *testing.B) {
 	b.ResetTimer()
 
 	for n := 0; n < b.N; n++ {
-		blocks, _, err := finder.GetBlocks(ctx, userID, 100, 200)
+		blocks, _, _, err := finder.GetBlocks(ctx, userID, 100, 200)
 		if err != nil || len(blocks) != 6 {
 			b.Fail()
 		}
@@ -155,7 +163,7 @@ func TestBucketIndexBlocksFinder_GetBlocks_BucketIndexDoesNotExist(t *testing.T)
 	bkt, _ := mimir_testutil.PrepareFilesystemBucket(t)
 	finder := prepareBucketIndexBlocksFinder(t, bkt)
 
-	blocks, meta, err := finder.GetBlocks(ctx, userID, 10, 20)
+	blocks, meta, _, err := finder.GetBlocks(ctx, userID, 10, 20)
 	require.NoError(t, err)
 	assert.Nil(t, meta)
 	assert.Empty(t, blocks)
@@ -171,7 +179,7 @@ func TestBucketIndexBlocksFinder_GetBlocks_BucketIndexIsCorrupted(t *testing.T) 
 	// Upload a corrupted bucket index.
 	require.NoError(t, bkt.Upload(ctx, path.Join(userID, bucketindex.IndexCompressedFilename), strings.NewReader("invalid}!")))
 
-	_, _, err := finder.GetBlocks(ctx, userID, 10, 20)
+	_, _, _, err := finder.GetBlocks(ctx, userID, 10, 20)
 	require.ErrorIs(t, err, bucketindex.ErrIndexCorrupted)
 }
 
@@ -190,7 +198,7 @@ func TestBucketIndexBlocksFinder_GetBlocks_BucketIndexIsTooOld(t *testing.T) {
 	}
 	require.NoError(t, bucketindex.WriteIndex(ctx, bkt, userID, nil, idx))
 
-	_, _, err := finder.GetBlocks(ctx, userID, 10, 20)
+	_, _, _, err := finder.GetBlocks(ctx, userID, 10, 20)
 	require.EqualError(t, err, newBucketIndexTooOldError(idx.GetUpdatedAt(), finder.cfg.MaxStalePeriod).Error())
 }
 

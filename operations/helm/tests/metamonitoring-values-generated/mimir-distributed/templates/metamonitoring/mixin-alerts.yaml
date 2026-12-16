@@ -28,7 +28,7 @@ spec:
                   The route {{ $labels.route }} in {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing {{ printf "%.2f" $value }}% errors.
               runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrequesterrors
             expr: |
-              # The following 5xx errors considered as non-error:
+              # The following 5xx errors are considered as non-error:
               # - 529: used by distributor rate limiting (using 529 instead of 429 to let the client retry)
               # - 598: used by GEM gateway when the client is very slow to send the request and the gateway times out reading the request body
               (
@@ -46,7 +46,7 @@ spec:
                   The route {{ $labels.route }} in {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing {{ printf "%.2f" $value }}% errors.
               runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirrequesterrors
             expr: |
-              # The following 5xx errors considered as non-error:
+              # The following 5xx errors are considered as non-error:
               # - 529: used by distributor rate limiting (using 529 instead of 429 to let the client retry)
               # - 598: used by GEM gateway when the client is very slow to send the request and the gateway times out reading the request body
               (
@@ -117,6 +117,27 @@ spec:
             for: 5m
             labels:
               severity: critical
+          - alert: MimirInconsistentCompartmentEpochs
+            annotations:
+              message: |
+                  Mimir instances in {{ $labels.cluster }}/{{ $labels.namespace }} use {{ $value }} different compartment epochs configs.
+              runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirinconsistentcompartmentepochs
+            expr: |
+              # All components are compared, also the components that don't use the compartment epochs.
+              count by (cluster, namespace) (
+                  count by (cluster, namespace, sha256) (cortex_compartments_epochs_hash)
+                  unless on (cluster, namespace, sha256)
+                  # Don't include hashes that are still being rolled out.
+                  # The number of instances that export a hash changes while the compartment epochs propagate.
+                  (changes((count by (cluster, namespace, sha256) (cortex_compartments_epochs_hash))[10m:1m]) > 0)
+                  # Don't include hashes that didn't exist one minute ago.
+                  # changes() == 0 for metrics appearing for the first time.
+                  and on (cluster, namespace, sha256)
+                  group by (cluster, namespace, sha256) (cortex_compartments_epochs_hash offset 1m)
+              ) > 1
+            for: 5m
+            labels:
+              severity: critical
           - alert: MimirBlockedQueryRuleExpired
             annotations:
               message: |
@@ -150,26 +171,12 @@ spec:
           - alert: MimirSchedulerQueriesStuck
             annotations:
               message: |
-                  There are {{ $value }} queued up queries in {{ $labels.cluster }}/{{ $labels.namespace }} {{ $labels.job }}.
+                  The oldest query queued in {{ $labels.cluster }}/{{ $labels.namespace }} {{ $labels.job }} has been waiting for {{ printf "%.0f" $value }} seconds.
               runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirschedulerqueriesstuck
             expr: |
-              # There are some queries in the queue.
-              (sum by (cluster, namespace, job) (cortex_query_scheduler_queue_length) > 0)
-  
-              # And the queue size doesn't decrease.
-              # We use a hardcoded 5s subquery step rather than a dynamic step interval. Prometheus aligns subquery
-              # evaluation times to the Unix epoch modulo the step, so a larger step can miss brief decreases in
-              # queue length that fall between evaluation points, causing delta() to appear non-negative even when
-              # the queue is slowly draining. With 5s we get dense sampling to detect any short-term downward trend.
-              and (
-                min_over_time(
-                  delta(
-                    sum by (cluster, namespace, job) (cortex_query_scheduler_queue_length)
-                    [4m:5s]
-                  )
-                  [4m:5s]
-                ) >= 0
-              )
+              max by (cluster, namespace, job) (
+                cortex_query_scheduler_queue_max_wait_seconds
+              ) > 60
             for: 7m
             labels:
               severity: critical
@@ -181,12 +188,32 @@ spec:
             expr: |
               (
                 sum by(cluster, namespace, name, operation) (
-                  rate(thanos_cache_operation_failures_total{operation!~"add|delete", reason!="canceled"}[4m])
+                  rate(thanos_cache_operation_failures_total{operation!~"add|delete|setmulti", reason!="canceled"}[4m])
                 )
                 /
                 (
                   sum by(cluster, namespace, name, operation) (
-                    rate(thanos_cache_operations_total{operation!~"add|delete"}[4m])
+                    rate(thanos_cache_operations_total{operation!~"add|delete|setmulti"}[4m])
+                  ) > 10
+                )
+              ) * 100 > 5
+            for: 5m
+            labels:
+              severity: warning
+          - alert: MimirCacheSetMultiErrors
+            annotations:
+              message: |
+                  The cache {{ $labels.name }} used by Mimir {{ $labels.cluster }}/{{ $labels.namespace }} is experiencing {{ printf "%.2f" $value }}% errors for {{ $labels.operation }} operation.
+              runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimircachesetmultierrors
+            expr: |
+              (
+                sum by(cluster, namespace, name, operation) (
+                  rate(thanos_cache_operation_failures_total{operation="setmulti", reason!="canceled"}[4m])
+                )
+                /
+                (
+                  sum by(cluster, namespace, name, operation) (
+                    rate(thanos_cache_operation_items_total{operation="setmulti"}[4m])
                   ) > 10
                 )
               ) * 100 > 5
@@ -953,7 +980,7 @@ spec:
           - alert: MimirAlertmanagerReplicationFailing
             annotations:
               message: |
-                  Mimir Alertmanager {{ $labels.job }}/{{ $labels.pod }} is failing to replicating partial state to its replicas.
+                  Mimir Alertmanager {{ $labels.job }}/{{ $labels.pod }} is failing to replicate partial state to its replicas.
               runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiralertmanagerreplicationfailing
             expr: |
               rate(cortex_alertmanager_state_replication_failed_total[4m]) > 0
@@ -1749,6 +1776,28 @@ spec:
                 (max by (cluster, namespace, read_compartment) (label_replace(cortex_partition_ring_partitions{name=~"ingester-partitions(-rc-[0-9]+)?", state="Active"}, "read_compartment", "$1", "name", ".*-rc-([0-9]+)")) * 0)
               )
             for: 15m
+            labels:
+              severity: critical
+          - alert: MimirIngesterPartitionsNearDerivedTokensMax
+            annotations:
+              message: Mimir ingester partition IDs using derived tokens in {{ $labels.cluster }}/{{ $labels.namespace }} are close to the derived tokens maximum.
+              runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterpartitionsnearderivedtokensmax
+            expr: |
+              max by (cluster, namespace) (cortex_partition_ring_max_derived_partition_id{name=~"ingester-partitions(-rc-[0-9]+)?"}) + 1
+                >
+              0.85 * min by (cluster, namespace) (cortex_partition_ring_max_derived_token_partitions)
+            for: 5m
+            labels:
+              severity: warning
+          - alert: MimirIngesterPartitionsNearDerivedTokensMax
+            annotations:
+              message: Mimir ingester partition IDs using derived tokens in {{ $labels.cluster }}/{{ $labels.namespace }} are close to the derived tokens maximum.
+              runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterpartitionsnearderivedtokensmax
+            expr: |
+              max by (cluster, namespace) (cortex_partition_ring_max_derived_partition_id{name=~"ingester-partitions(-rc-[0-9]+)?"}) + 1
+                >
+              0.95 * min by (cluster, namespace) (cortex_partition_ring_max_derived_token_partitions)
+            for: 5m
             labels:
               severity: critical
       - name: rollout_operator_alerts

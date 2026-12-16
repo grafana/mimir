@@ -157,7 +157,7 @@ func (t *IngestStorageRecordTest) Init(ctx context.Context, now time.Time) error
 	}
 
 	t.client = kc
-	t.adminClient = kadm.NewClient(kc)
+	t.adminClient = ingest.NewOffsetsAdminClient(kc)
 
 	return nil
 }

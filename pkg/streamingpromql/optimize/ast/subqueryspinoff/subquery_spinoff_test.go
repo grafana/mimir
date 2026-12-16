@@ -165,9 +165,14 @@ func TestSubquerySpinOff_ScalarDownstreamPreservesType(t *testing.T) {
 // day and the follower in the second, so only the second day's series comes from the name-dropping "0 *".
 // The series has no __name__ label, so dropping the name has no effect, and the splits must merge into one series.
 func TestSubquerySpinOff_SeriesFromNameDroppingExpressionInSomeSplits(t *testing.T) {
+	// Each series is in its own load command, so that the older samples are always appended first.
+	// The samples of one load command are appended in random series order, and the test storage rejects
+	// samples that are much older than the samples already appended.
 	data := `
 		load 1h
 			role_info{pod="p", role="leader"}   1x23
+
+		load 1h
 			role_info{pod="p", role="follower"} _x24 1x24
 	`
 

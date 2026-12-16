@@ -5,11 +5,11 @@ package cache
 
 import (
 	"net"
-	"sync"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/facette/natsort"
 	"github.com/grafana/gomemcache/memcache"
+	"go.uber.org/atomic"
 )
 
 // MemcachedJumpHashSelector implements the memcache.ServerSelector
@@ -21,8 +21,7 @@ import (
 // with consistent DNS names where the naturally sorted order
 // is predictable (ie. Kubernetes statefulsets).
 type MemcachedJumpHashSelector struct {
-	mu    sync.RWMutex
-	addrs []net.Addr
+	addrs atomic.Pointer[[]net.Addr]
 }
 
 // SetServers changes a MemcachedJumpHashSelector's set of servers at
@@ -48,30 +47,27 @@ func (s *MemcachedJumpHashSelector) SetServers(servers ...string) error {
 		return err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.addrs = naddr
+	s.addrs.Store(&naddr)
 	return nil
 }
 
 // PickServer returns the server address that a given item
 // should be sharded onto.
 func (s *MemcachedJumpHashSelector) PickServer(key string) (net.Addr, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	addrs := s.servers()
 
 	// No need of a jump hash in case of 0 or 1 servers.
-	if len(s.addrs) == 0 {
+	if len(addrs) == 0 {
 		return nil, memcache.ErrNoServers
 	}
-	if len(s.addrs) == 1 {
-		return s.addrs[0], nil
+	if len(addrs) == 1 {
+		return addrs[0], nil
 	}
 
 	// Pick a server using the jump hash.
 	cs := xxhash.Sum64String(key)
-	idx := jumpHash(cs, len(s.addrs))
-	picked := s.addrs[idx]
+	idx := jumpHash(cs, len(addrs))
+	picked := addrs[idx]
 	return picked, nil
 }
 
@@ -79,12 +75,17 @@ func (s *MemcachedJumpHashSelector) PickServer(key string) (net.Addr, error) {
 // If f returns a non-nil error, iteration will stop and that
 // error will be returned.
 func (s *MemcachedJumpHashSelector) Each(f func(net.Addr) error) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, a := range s.addrs {
+	for _, a := range s.servers() {
 		if err := f(a); nil != err {
 			return err
 		}
+	}
+	return nil
+}
+
+func (s *MemcachedJumpHashSelector) servers() []net.Addr {
+	if p := s.addrs.Load(); p != nil {
+		return *p
 	}
 	return nil
 }
