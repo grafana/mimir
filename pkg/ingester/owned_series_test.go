@@ -1757,24 +1757,32 @@ func setupIngesterWithOverrides(t *testing.T, cfg Config, overrides *validation.
 
 func updateRingAndWaitForWatcherToReadUpdate(t *testing.T, kvStore *watchingKV, updateFn func(*ring.Desc)) {
 	// Clear existing updates, so that we can test if next update was processed.
-	kvStore.getAndResetUpdatedKeys()
+	kvStore.getAndResetUpdates()
 
+	var updated *ring.Desc
 	err := kvStore.CAS(context.Background(), IngesterRingKey, func(in interface{}) (out interface{}, retry bool, err error) {
 		d := ring.GetOrCreateRingDesc(in)
 		updateFn(d)
+		updated = d
 		return d, true, nil
 	})
 	require.NoError(t, err)
 
+	// The watcher may still deliver a ring written before our update (e.g. by a lifecycler heartbeat),
+	// so wait until it has delivered a ring that includes our update.
 	test.Poll(t, 1*time.Second, true, func() interface{} {
-		v := kvStore.getAndResetUpdatedKeys()
-		return slices.Contains(v, IngesterRingKey)
+		for _, v := range kvStore.getAndResetUpdates()[IngesterRingKey] {
+			if updated.RingCompare(v.(*ring.Desc)) != ring.Different {
+				return true
+			}
+		}
+		return false
 	})
 }
 
 func updatePartitionRingAndWaitForWatcherToReadUpdate(t *testing.T, kvStore *watchingKV, updateFn func(partitionRing *ring.PartitionRingDesc)) {
 	// Clear existing updates, so that we can test if next update was processed.
-	kvStore.getAndResetUpdatedKeys()
+	kvStore.getAndResetUpdates()
 
 	err := kvStore.CAS(context.Background(), PartitionRingKey, func(in interface{}) (out interface{}, retry bool, err error) {
 		d := ring.GetOrCreatePartitionRingDesc(in)
@@ -1784,35 +1792,38 @@ func updatePartitionRingAndWaitForWatcherToReadUpdate(t *testing.T, kvStore *wat
 	require.NoError(t, err)
 
 	test.Poll(t, 1*time.Second, true, func() interface{} {
-		v := kvStore.getAndResetUpdatedKeys()
-		return slices.Contains(v, PartitionRingKey)
+		return len(kvStore.getAndResetUpdates()[PartitionRingKey]) > 0
 	})
 }
 
 type watchingKV struct {
 	kv.Client
 
-	updatedKeysMu sync.Mutex
-	updatedKeys   []string
+	updatesMu sync.Mutex
+	updates   map[string][]interface{}
 }
 
 func (w *watchingKV) WatchKey(ctx context.Context, key string, f func(interface{}) bool) {
 	w.Client.WatchKey(ctx, key, func(i interface{}) bool {
 		v := f(i)
 
-		w.updatedKeysMu.Lock()
-		defer w.updatedKeysMu.Unlock()
-		w.updatedKeys = append(w.updatedKeys, key)
+		w.updatesMu.Lock()
+		defer w.updatesMu.Unlock()
+		if w.updates == nil {
+			w.updates = map[string][]interface{}{}
+		}
+		w.updates[key] = append(w.updates[key], i)
 
 		return v
 	})
 }
 
-func (w *watchingKV) getAndResetUpdatedKeys() []string {
-	w.updatedKeysMu.Lock()
-	defer w.updatedKeysMu.Unlock()
+// getAndResetUpdates returns the values delivered to watchers since the previous call, by key.
+func (w *watchingKV) getAndResetUpdates() map[string][]interface{} {
+	w.updatesMu.Lock()
+	defer w.updatesMu.Unlock()
 
-	r := w.updatedKeys
-	w.updatedKeys = nil
+	r := w.updates
+	w.updates = nil
 	return r
 }
