@@ -4,9 +4,11 @@ package indexheader
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -60,6 +62,161 @@ func buildTestV4Block(t testing.TB, numPodValues int) (string, ulid.ULID, []byte
 	sparseRaw, err := os.ReadFile(filepath.Join(dir, block.SparseIndexHeaderFilename))
 	require.NoError(t, err)
 	return source, id, rawIndex, sparseRaw
+}
+
+func TestMemWriteSeeker_GrowthBackpatchAndBounds(t *testing.T) {
+	t.Run("sequential_growth_and_header_backpatching", func(t *testing.T) {
+		var m memWriteSeeker
+		placeholder := make([]byte, 128)
+		n, err := m.Write(placeholder)
+		require.NoError(t, err)
+		require.Equal(t, 128, n)
+
+		// Append payload across multiple growths.
+		payload := bytes.Repeat([]byte("abcdefgh"), 1024)
+		for off := 0; off < len(payload); off += 37 {
+			end := min(off+37, len(payload))
+			n, err := m.Write(payload[off:end])
+			require.NoError(t, err)
+			require.Equal(t, end-off, n)
+		}
+		totalLen := 128 + len(payload)
+		require.Len(t, m.buf, totalLen)
+
+		// Seek back to offset 0 and patch the header without truncating or corrupting payload.
+		pos, err := m.Seek(0, io.SeekStart)
+		require.NoError(t, err)
+		require.Zero(t, pos)
+		header := bytes.Repeat([]byte{0xAB}, 128)
+		n, err = m.Write(header)
+		require.NoError(t, err)
+		require.Equal(t, 128, n)
+
+		require.Len(t, m.buf, totalLen)
+		require.Equal(t, header, m.buf[:128])
+		require.Equal(t, payload, m.buf[128:])
+	})
+
+	t.Run("seek_past_eof_zeroes_dirty_spare_capacity", func(t *testing.T) {
+		// Seed a backing array whose spare capacity [4:16] contains non-zero sentinel bytes
+		// so extending past EOF proves clear(m.buf[oldLen:m.pos]) zeroes the gap.
+		backing := bytes.Repeat([]byte{0xFF}, 16)
+		m := memWriteSeeker{buf: backing[:4], pos: 4}
+
+		pos, err := m.Seek(6, io.SeekCurrent)
+		require.NoError(t, err)
+		require.Equal(t, int64(10), pos)
+
+		n, err := m.Write([]byte{0x01, 0x02})
+		require.NoError(t, err)
+		require.Equal(t, 2, n)
+		require.Equal(t, []byte{0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0x01, 0x02}, m.buf)
+	})
+
+	t.Run("empty_writes_and_error_guards", func(t *testing.T) {
+		var m memWriteSeeker
+
+		// Empty write at math.MaxInt64 must succeed without growing m.buf.
+		pos, err := m.Seek(math.MaxInt64, io.SeekStart)
+		require.NoError(t, err)
+		require.Equal(t, int64(math.MaxInt64), pos)
+		n, err := m.Write(nil)
+		require.NoError(t, err)
+		require.Zero(t, n)
+		require.Empty(t, m.buf)
+
+		// Non-empty write at math.MaxInt64 must reject overflow.
+		_, err = m.Write([]byte{1})
+		require.ErrorIs(t, err, streamencoding.ErrInvalidSize)
+
+		// SeekCurrent overflow from math.MaxInt64 must reject.
+		_, err = m.Seek(1, io.SeekCurrent)
+		require.ErrorIs(t, err, streamencoding.ErrInvalidSize)
+
+		// SeekEnd overflow with non-empty buffer must reject.
+		m = memWriteSeeker{buf: []byte{1, 2, 3}, pos: 3}
+		_, err = m.Seek(math.MaxInt64-1, io.SeekEnd)
+		require.ErrorIs(t, err, streamencoding.ErrInvalidSize)
+
+		// Negative seek and invalid whence must fail.
+		_, err = m.Seek(-1, io.SeekStart)
+		require.EqualError(t, err, "negative seek offset")
+		_, err = m.Seek(-4, io.SeekEnd)
+		require.EqualError(t, err, "negative seek offset")
+		_, err = m.Seek(0, 99)
+		require.EqualError(t, err, "invalid seek whence")
+
+		// Negative m.pos must be rejected by both Write (even empty) and SeekCurrent.
+		bad := memWriteSeeker{pos: -1}
+		_, err = bad.Write(nil)
+		require.ErrorIs(t, err, streamencoding.ErrInvalidSize)
+		_, err = bad.Seek(math.MinInt64, io.SeekCurrent)
+		require.ErrorIs(t, err, streamencoding.ErrInvalidSize)
+	})
+
+	t.Run("matches_on_disk_sparse_v2_encoding_byte_for_byte", func(t *testing.T) {
+		ctx := t.Context()
+		sourceDir, id, _, diskSparse := buildTestV4Block(t, 256)
+		indexPath := filepath.Join(sourceDir, id.String(), block.IndexFilename)
+
+		toc, indexSize, err := tocAndSizeFromDiskTSDBIndex(id, sourceDir)
+		require.NoError(t, err)
+		decFactory := streamencoding.NewFileDecbufFactory(indexPath)
+		defer func() { require.NoError(t, decFactory.Close()) }()
+
+		symCount, symOffsets, symPayloadEnd, err := streamindex.SparseValuesFromV4SymbolsTableWithPayloadEnd(
+			ctx, decFactory, int(toc.Symbols), int(toc.SymbolsEnd), false,
+		)
+		require.NoError(t, err)
+		sparseSymbols, err := streamindex.NewSparseSymbolsWithPayloadEnd(symCount, symOffsets, symPayloadEnd)
+		require.NoError(t, err)
+		symTable, err := streamindex.NewSymbolsTableReader(index.FormatV4, decFactory, int(toc.Symbols), sparseSymbols)
+		require.NoError(t, err)
+
+		indexFile, err := os.Open(indexPath)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, indexFile.Close()) }()
+
+		var ppotHdr [sparseV2PPOTHeaderLen]byte
+		require.NoError(t, readFullAt(indexFile, ppotHdr[:], int64(toc.PostingsTableOrigin)))
+		tableEnd := indexSize - indexTOCLen
+		dirOff, dirSize, err := streamindex.ReadPPOT0002Header(ppotHdr[:], toc.PostingsTableOrigin, tableEnd)
+		require.NoError(t, err)
+
+		headerBase := SparseHeaderV2{
+			SparseFormatVersion:     SparseFormatV2,
+			TSDBIndexVersion:        index.FormatV4,
+			HeaderFlags:             SparseHeaderV2FlagCompleteTSDBTOC,
+			SymbolSamplingFactor:    sparseV2SymbolSamplingFactor,
+			TSDBIndexSize:           indexSize,
+			TSDBSymbolsOffset:       toc.Symbols,
+			TSDBSeriesOffset:        toc.SymbolsEnd,
+			TSDBPostingsOffset:      toc.PostingsStart,
+			TSDBPostingsEndOffset:   toc.PostingsListEnd,
+			TSDBPostingsTableOffset: toc.PostingsTableOrigin,
+		}
+		encOpts := streamindex.PostingsV4EncodeOptions{
+			DirReader:           io.NewSectionReader(indexFile, int64(dirOff), int64(dirSize)),
+			DirSize:             dirSize,
+			PostingsStart:       toc.PostingsStart,
+			PostingsTableOrigin: toc.PostingsTableOrigin,
+			DirOffsetInTSDB:     dirOff,
+			TargetSampleFactor:  32,
+			StrictPage0:         true,
+			SymbolsTable:        symTable,
+			PageReader: func(_ context.Context, relOffset, size uint64) ([]byte, error) {
+				buf := make([]byte, int(size))
+				if err := readFullAt(indexFile, buf, int64(toc.PostingsTableOrigin+relOffset)); err != nil {
+					return nil, err
+				}
+				return buf, nil
+			},
+		}
+
+		var mem memWriteSeeker
+		require.NoError(t, writeSparseHeaderV2(ctx, &mem, headerBase, sparseSymbols, encOpts))
+		require.Equal(t, diskSparse, mem.buf)
+	})
 }
 
 // buildMinimalEmpty121ByteV4Index constructs a synthetic 121-byte TSDB index v4 file with
