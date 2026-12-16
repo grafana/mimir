@@ -866,6 +866,28 @@ func TestConfigValidation(t *testing.T) {
 			expectAnyError: true,
 		},
 		{
+			name: "should fail if compartments are enabled and the ruler writes rule results in-process",
+			getTestConfig: func() *Config {
+				cfg := validCompartmentsConfig()
+				cfg.Target = flagext.StringSliceCSV{Ruler}
+				cfg.Ruler.Distributor.Address = ""
+				return cfg
+			},
+			expectAnyError: true,
+		},
+		{
+			name: "should pass if compartments are enabled and the ruler doesn't write rule results",
+			getTestConfig: func() *Config {
+				cfg := validCompartmentsConfig()
+				cfg.Target = flagext.StringSliceCSV{Ruler}
+				cfg.Ruler.RuleEvaluationWriteEnabled = false
+				cfg.Ruler.Distributor.Address = ""
+				cfg.BlocksStorage.Bucket.Filesystem.Directory = "/data/blocks-rc-0"
+				return cfg
+			},
+			expectAnyError: false,
+		},
+		{
 			name: "should pass if compartments are enabled and the ruler evaluates rules remotely",
 			getTestConfig: func() *Config {
 				cfg := validCompartmentsConfig()
@@ -1009,6 +1031,7 @@ func validCompartmentsConfig() *Config {
 	cfg.BlocksStorage.Bucket.Backend = bucket.Filesystem
 	cfg.BlocksStorage.Bucket.Filesystem.Directory = "/data/blocks-rc-<read-compartment-id>"
 	cfg.Ruler.QueryFrontend.Address = "dns:///ruler-query-frontend:9095"
+	cfg.Ruler.Distributor.Address = "dns:///ruler-distributor:9095"
 	return cfg
 }
 

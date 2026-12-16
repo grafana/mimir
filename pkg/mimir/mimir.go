@@ -343,6 +343,9 @@ func (c *Config) Validate(log log.Logger) error {
 		if c.isRulerEnabled() && c.Ruler.QueryFrontend.Address == "" {
 			return errors.New("when compartments are enabled, the ruler requires remote rule evaluation: set -ruler.query-frontend.address")
 		}
+		if c.isRulerEnabled() && c.rulerLocalWritesEnabled() {
+			return errors.New("when compartments are enabled, the ruler requires remote rule result writes: set -ruler.distributor.address")
+		}
 	} else if c.IngestStorage.KafkaConfig.Overrides.Configured() {
 		return errors.New("the -ingest-storage.kafka.overrides.* settings require compartments to be enabled")
 	}
