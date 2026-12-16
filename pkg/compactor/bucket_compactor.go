@@ -516,8 +516,8 @@ func (c *BucketCompactor) runCompactionJob(ctx context.Context, job *Job) (shoul
 		}
 
 		blockStats := blocksHealthStats[idx]
-		if c.blockSymbolTableSizeThreshold > 0 && blockStats.SymbolTableSize > c.blockSymbolTableSizeThreshold {
-			// Block is oversized. Preemptively mark it as no-compact, in order to skip it on the next compaction cycle.
+		if blockStats.IndexFormat == index.FormatV2 && c.blockSymbolTableSizeThreshold > 0 && blockStats.SymbolTableSize > c.blockSymbolTableSizeThreshold {
+			// Only V2 has a 32-bit symbol table length. Check the actual output format.
 			if err := block.MarkForNoCompact(
 				ctx,
 				jobLogger,
