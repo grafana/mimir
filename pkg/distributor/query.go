@@ -147,8 +147,14 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, fr
 		if d.cfg.Compartments.Enabled {
 			targets := d.readCompartmentsForQuery(userID, from, to, lookbackPeriod, now, matchers)
 			var replicationSets []ring.ReplicationSet
+			queriedCompartments := 0
 
 			for _, c := range targets {
+				// Read the partition ring before taking the shuffle shard. If partitions appear in between, the
+				// check below doesn't see them and the query fails, instead of skipping a compartment that has
+				// new partitions.
+				partitionRing := d.partitionInstanceRings.Get(c).PartitionRing()
+
 				r, err := d.partitionInstanceRings.Get(c).ShuffleShardWithLookback(userID, shardSize, lookbackPeriod, now)
 				if err != nil {
 					return nil, errors.Wrapf(err, "read compartment %d", c)
@@ -161,19 +167,22 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, fr
 				// lack: the querier reads the store-gateways for all data older than query-store-after, independently
 				// of what the distributor returns.
 				//
-				// A compartment with no partitions at all is not skipped, because this distributor may not have seen
-				// the partitions of a new compartment yet while they already receive writes, and skipping would then
-				// silently return incomplete results.
-				if errors.Is(err, ring.ErrEmptyRing) && d.partitionInstanceRings.Get(c).PartitionRing().PartitionsCount() > 0 {
+				// A compartment is only skipped if all of its partitions are inactive. Otherwise it is not skipped,
+				// because this distributor may lag behind the ring: partitions of a new compartment that it sees as
+				// pending, or not at all, may already be active and receive writes, which the store-gateways don't
+				// have yet, so skipping would silently return incomplete results. This also fails the query for a
+				// drained compartment whose partitions have been deleted from the ring.
+				if errors.Is(err, ring.ErrEmptyRing) && partitionRing.PartitionsCount() > 0 && len(partitionRing.InactivePartitionIDs()) == partitionRing.PartitionsCount() {
 					continue
 				}
 				if err != nil {
 					return nil, errors.Wrapf(err, "read compartment %d", c)
 				}
 				replicationSets = append(replicationSets, sets...)
+				queriedCompartments++
 			}
 
-			d.queryIngesterCompartmentsHit.Observe(float64(len(targets)))
+			d.queryIngesterCompartmentsHit.Observe(float64(queriedCompartments))
 			return replicationSets, nil
 		}
 

@@ -229,7 +229,7 @@ func TestDistributor_getIngesterReplicationSetsForQuery_Compartments(t *testing.
 
 	t.Run("a targeted compartment whose partitions are all filtered out by the lookback period is skipped", func(t *testing.T) {
 		// Compartment 1 only has a partition that has been inactive for longer than the lookback period.
-		d, _, metricForCompartment := prepareCompartmentsQueryTestDistributorWithPartitions(t, tenantID, numCompartments, nil, map[int][]int32{0: {0}}, map[int][]int32{1: {1}})
+		d, _, metricForCompartment := prepareCompartmentsQueryTestDistributorWithPartitions(t, tenantID, numCompartments, nil, map[int][]int32{0: {0}}, map[int][]int32{1: {1}}, nil)
 
 		// A query pinned to that compartment has nothing to query from the ingesters.
 		matchers := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricForCompartment[1])}
@@ -245,12 +245,27 @@ func TestDistributor_getIngesterReplicationSetsForQuery_Compartments(t *testing.
 
 	t.Run("a targeted compartment with no partitions at all fails the query", func(t *testing.T) {
 		// Compartment 1 has no partitions in its ring, like a new compartment that this distributor has not seen yet.
-		d, _, metricForCompartment := prepareCompartmentsQueryTestDistributorWithPartitions(t, tenantID, numCompartments, nil, map[int][]int32{0: {0}}, nil)
+		d, _, metricForCompartment := prepareCompartmentsQueryTestDistributorWithPartitions(t, tenantID, numCompartments, nil, map[int][]int32{0: {0}}, nil, nil)
 
 		matchers := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricForCompartment[1])}
 		_, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
 		require.ErrorIs(t, err, ring.ErrEmptyRing)
 		require.ErrorContains(t, err, "read compartment 1")
+	})
+
+	t.Run("a targeted compartment that has pending partitions fails the query", func(t *testing.T) {
+		// Compartment 1 only has pending partitions, like a new compartment whose partitions this distributor
+		// still sees as pending while other distributors already see them as active and write to them.
+		for name, inactivePartitions := range map[string]map[int][]int32{"only pending": nil, "pending and inactive": {1: {2}}} {
+			t.Run(name, func(t *testing.T) {
+				d, _, metricForCompartment := prepareCompartmentsQueryTestDistributorWithPartitions(t, tenantID, numCompartments, nil, map[int][]int32{0: {0}}, inactivePartitions, map[int][]int32{1: {1}})
+
+				matchers := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricForCompartment[1])}
+				_, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
+				require.ErrorIs(t, err, ring.ErrEmptyRing)
+				require.ErrorContains(t, err, "read compartment 1")
+			})
+		}
 	})
 
 	t.Run("a query reads the read compartments of the compartment epochs that its time range overlaps", func(t *testing.T) {
@@ -506,13 +521,13 @@ func prepareCompartmentsQueryTestDistributorWithRingStates(t *testing.T, tenantI
 		activePartitions[c] = []int32{int32(c)}
 	}
 
-	return prepareCompartmentsQueryTestDistributorWithPartitions(t, tenantID, numCompartments, ringStates, activePartitions, nil)
+	return prepareCompartmentsQueryTestDistributorWithPartitions(t, tenantID, numCompartments, ringStates, activePartitions, nil, nil)
 }
 
 // prepareCompartmentsQueryTestDistributorWithPartitions is prepareCompartmentsQueryTestDistributorWithRingStates
-// with explicit active and inactive partitions, indexed by compartment. The inactive partitions have been
+// with explicit active, inactive and pending partitions, indexed by compartment. The inactive partitions have been
 // inactive for longer than the lookback period. A compartment without partitions is empty.
-func prepareCompartmentsQueryTestDistributorWithPartitions(t *testing.T, tenantID string, numCompartments int, ringStates []ring.InstanceState, activePartitions, inactivePartitions map[int][]int32) (*Distributor, *prometheus.Registry, []string) {
+func prepareCompartmentsQueryTestDistributorWithPartitions(t *testing.T, tenantID string, numCompartments int, ringStates []ring.InstanceState, activePartitions, inactivePartitions, pendingPartitions map[int][]int32) (*Distributor, *prometheus.Registry, []string) {
 	t.Helper()
 
 	distributors, _, regs, _ := prepare(t, prepConfig{
@@ -522,12 +537,13 @@ func prepareCompartmentsQueryTestDistributorWithPartitions(t *testing.T, tenantI
 		ingesterStateByZone: map[string]ingesterZoneState{
 			"zone-a": {numIngesters: numCompartments, happyIngesters: numCompartments, ringStates: ringStates},
 		},
-		ingesterDataTenantID:        tenantID,
-		replicationFactor:           1,
-		numCompartments:             numCompartments,
-		compartmentActivePartitions: activePartitions,
+		ingesterDataTenantID:          tenantID,
+		replicationFactor:             1,
+		numCompartments:               numCompartments,
+		compartmentActivePartitions:   activePartitions,
 		compartmentInactivePartitions: inactivePartitions,
-		limits:                      prepareDefaultLimits(),
+		compartmentPendingPartitions:  pendingPartitions,
+		limits:                        prepareDefaultLimits(),
 		configure: func(cfg *Config) {
 			cfg.Compartments.Enabled = true
 			cfg.Compartments.Read.NumCompartments = numCompartments
@@ -537,10 +553,10 @@ func prepareCompartmentsQueryTestDistributorWithPartitions(t *testing.T, tenantI
 	require.Len(t, distributors, 1)
 	d := distributors[0]
 
-	// Wait until each compartment's partition ring has discovered its active partition.
+	// Wait until each compartment's partition ring has discovered all of its partitions.
 	for c := 0; c < numCompartments; c++ {
-		test.Poll(t, 5*time.Second, len(activePartitions[c]), func() interface{} {
-			return d.partitionInstanceRings.Get(c).PartitionRing().ActivePartitionsCount()
+		test.Poll(t, 5*time.Second, len(activePartitions[c])+len(inactivePartitions[c])+len(pendingPartitions[c]), func() interface{} {
+			return d.partitionInstanceRings.Get(c).PartitionRing().PartitionsCount()
 		})
 	}
 
