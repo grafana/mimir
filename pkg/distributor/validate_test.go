@@ -1791,11 +1791,12 @@ func TestWriteRequestValidator_ReplaceTooLongValue(t *testing.T) {
 
 			result := validator.replaceTooLongValue(input, tc.prefixLen)
 			require.Equal(t, tc.want, result)
-			// The hash is written into the input's bytes.
-			require.Same(t, unsafe.StringData(input), unsafe.StringData(result))
+			// The input must be left untouched, and the result must not reference its bytes.
+			require.Equal(t, strings.Repeat("x", 100), input)
+			require.NotSame(t, unsafe.StringData(input), unsafe.StringData(result))
 
-			// Replacing the same bytes again returns the same replacement, not the hash of the rewritten bytes.
-			require.Equal(t, tc.want, validator.replaceTooLongValue(input, tc.prefixLen))
+			// Replacing the same bytes again returns the memoized replacement.
+			require.Same(t, unsafe.StringData(result), unsafe.StringData(validator.replaceTooLongValue(input, tc.prefixLen)))
 		})
 	}
 }
@@ -1953,9 +1954,9 @@ func TestValidateLabels_RW2SharedOverLengthLabelValues(t *testing.T) {
 	const maxLabelValueLength = 80 // Must be >= validation.LabelValueHashLen (71).
 	shared := strings.Repeat("s", 120)
 	unshared := strings.Repeat("u", 100)
-	// Made of 2-byte characters, so that the truncation point (9) and the end of the hash (80, or 71 for drop)
-	// would split a character.
+	// Made of 2-byte characters, so that the truncation point (9) would split a character.
 	sharedMultiByte := strings.Repeat("é", 60)
+	sharedMetricName := strings.Repeat("m", 120)
 
 	// In a Remote Write 2.0 request, all series that reference the same symbol
 	// get label values that point to the same bytes of the request buffer.
@@ -1968,6 +1969,8 @@ func TestValidateLabels_RW2SharedOverLengthLabelValues(t *testing.T) {
 		{model.MetricNameLabel, "metric_e", "value", shared},
 		{model.MetricNameLabel, "metric_f", "value", sharedMultiByte},
 		{model.MetricNameLabel, "metric_g", "value", sharedMultiByte},
+		{model.MetricNameLabel, sharedMetricName, "value", "h"},
+		{model.MetricNameLabel, sharedMetricName, "value", "i"},
 	}
 	rw2Req := &mimirpb.WriteRequest{}
 	for _, ls := range series {
@@ -2039,8 +2042,8 @@ func TestValidateLabels_RW2SharedOverLengthLabelValues(t *testing.T) {
 				require.NoError(t, res.Error())
 			}
 			// One replacement per distinct over-length value.
-			require.Len(t, validator.valueTooLongReplacements, 3)
-			require.Equal(t, 9, validator.valueTooLongSummaries.globalCount)
+			require.Len(t, validator.valueTooLongReplacements, 4)
+			require.Equal(t, 11, validator.valueTooLongSummaries.globalCount)
 
 			for i, ls := range series {
 				want := make([]mimirpb.LabelAdapter, 0, len(ls)/2)
@@ -2056,6 +2059,10 @@ func TestValidateLabels_RW2SharedOverLengthLabelValues(t *testing.T) {
 					require.True(t, utf8.ValidString(l.Value), "series %d label %s", i, l.Name)
 				}
 			}
+
+			// The request buffer must not be modified, because other references to the
+			// same symbol (for example, in metadata or exemplars) would change too.
+			require.Equal(t, shared, sharedValue)
 		})
 	}
 }

@@ -186,12 +186,11 @@ type labelValueReplacementKey struct {
 
 // replaceTooLongValue returns the value that should replace unsafeValue: up to its first prefixLen bytes,
 // cut at a UTF-8 character boundary, followed by its hash.
-// It writes the hash into the bytes of unsafeValue, right after the prefix, and returns a prefix of unsafeValue.
 //
-// In a RW v2 request, all series that reference the same symbol share its bytes, so after the first replacement
-// they no longer hold the original value. The replacement is memoized by the address of those bytes, so the
-// other series get the same replacement instead of the hash of the rewritten bytes.
-func (v *writeRequestValidator) replaceTooLongValue(unsafeValue mimirpb.UnsafeMutableString, prefixLen int) mimirpb.UnsafeMutableString {
+// It doesn't modify unsafeValue, because in a RW v2 request its bytes are shared by every reference to the
+// same symbol: label values and names of other series, exemplar labels and metadata. The replacement is
+// memoized by the address of those bytes, so the series that share them don't recompute it.
+func (v *writeRequestValidator) replaceTooLongValue(unsafeValue mimirpb.UnsafeMutableString, prefixLen int) string {
 	// The pointer is only used to identify the bytes, it's never dereferenced.
 	// #nosec G103 -- nosemgrep: use-of-unsafe-block
 	key := labelValueReplacementKey{data: unsafe.StringData(unsafeValue), len: len(unsafeValue)}
@@ -202,24 +201,19 @@ func (v *writeRequestValidator) replaceTooLongValue(unsafeValue mimirpb.UnsafeMu
 	for i := 0; i < utf8.UTFMax-1 && prefixLen > 0 && !utf8.RuneStart(unsafeValue[prefixLen]); i++ {
 		prefixLen--
 	}
-	end := prefixLen + validation.LabelValueHashLen
 
-	b := unsafeMutableStringToBytes(unsafeValue)
-	h := blake2b.Sum256(b)
-	buf := b[prefixLen:end]
-	buf = buf[copy(buf, "(hash:"):]
-	buf = buf[hex.Encode(buf, h[:]):]
-	buf[0] = ')'
-	// The other series sharing these bytes still see them at their original length until they get the
-	// memoized replacement, and their label value is validated before that. Pad up to the next character
-	// boundary, so that the rewritten bytes remain valid UTF-8.
-	for i := end; i < end+utf8.UTFMax-1 && i < len(b) && !utf8.RuneStart(b[i]); i++ {
-		b[i] = ' '
-	}
-	r := unsafeValue[:end]
+	h := blake2b.Sum256(unsafeMutableStringToBytes(unsafeValue))
+	buf := make([]byte, 0, prefixLen+validation.LabelValueHashLen)
+	buf = append(buf, unsafeValue[:prefixLen]...)
+	buf = append(buf, "(hash:"...)
+	buf = hex.AppendEncode(buf, h[:])
+	buf = append(buf, ')')
+	// buf is never modified after this point, so it's safe to reference it from a string.
+	// #nosec G103 -- nosemgrep: use-of-unsafe-block
+	r := unsafe.String(unsafe.SliceData(buf), len(buf))
 
 	if v.valueTooLongReplacements == nil {
-		v.valueTooLongReplacements = map[labelValueReplacementKey]mimirpb.UnsafeMutableString{}
+		v.valueTooLongReplacements = map[labelValueReplacementKey]string{}
 	}
 	v.valueTooLongReplacements[key] = r
 	return r
@@ -691,7 +685,7 @@ func removeNonASCIIChars(in string) (out string) {
 // and returns true if the labels are valid. All totalSamplesAndHistograms samples
 // and histograms of a rejected series are counted for the reason of the first
 // label failure found.
-// It may mutate ls and the underlying UnsafeMutableLabel/Strings.
+// It may replace label values in ls, but it never modifies the bytes they reference.
 func (v *writeRequestValidator) validateLabels(res *validationResult, ls []mimirpb.UnsafeMutableLabel, totalSamplesAndHistograms int) bool {
 	cfg := v.cfg.labels
 	skipLabelValidation, skipLabelCountValidation := v.skipLabelValidation, v.skipLabelCountValidation

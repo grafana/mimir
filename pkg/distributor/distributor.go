@@ -1213,7 +1213,7 @@ type writeRequestValidator struct {
 	exemplarMetrics                 *exemplarValidationMetrics
 
 	valueTooLongSummaries    labelValueTooLongSummaries
-	valueTooLongReplacements map[labelValueReplacementKey]mimirpb.UnsafeMutableString
+	valueTooLongReplacements map[labelValueReplacementKey]string
 }
 
 func (d *Distributor) newWriteRequestValidator(userID string, now time.Time, cfg validationConfig, skipLabelValidation, skipLabelCountValidation bool, minExemplarTS, maxExemplarTS int64) *writeRequestValidator {
