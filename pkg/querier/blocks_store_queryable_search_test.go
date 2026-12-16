@@ -34,11 +34,11 @@ import (
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
 )
 
-// searchLabelNamesClientMock emits a header batch (carrying queriedBlockIDs in
-// response_hints) as the first message — matching the SG-side wire contract
-// in pkg/storegateway/bucket_search.go::streamBucketSearchResults — then walks
-// through preset batches and finally surfaces err (if set) instead of EOF,
-// letting tests inject a mid-stream Recv error.
+// searchLabelNamesClientMock emits a header batch (carrying queriedBlockIDs
+// in response_hints) as the first message — matching the store-gateway wire
+// contract in pkg/storegateway/bucket_search.go::streamBucketSearchResults —
+// then walks through preset batches and finally surfaces err (if set) instead
+// of EOF, letting tests inject a mid-stream Recv error.
 //
 // omitHeader skips the mandatory header batch so the protocol-violation path
 // can be exercised. headerErr fires on the very first Recv to simulate an
@@ -52,9 +52,9 @@ type searchLabelNamesClientMock struct {
 	headerErr       error
 	// headerBlock, when non-nil, makes the first Recv block on either a
 	// channel send/close or the stream context being cancelled. Used to model
-	// the real wire timing where the SG sends the header only after its full
-	// per-block scan completes, so a test can assert that peer-goroutine
-	// cancellation unblocks our Recv.
+	// the real wire timing where the store-gateway sends the header only
+	// after its full per-block scan completes, so a test can assert that
+	// peer-goroutine cancellation unblocks our Recv.
 	headerBlock <-chan struct{}
 	headerSent  bool
 	idx         int
@@ -129,7 +129,8 @@ func (m *searchLabelValuesClientMock) Recv() (*storepb.SearchResultBatch, error)
 }
 
 // newSearchResponseHints always returns a non-nil hint struct (matching the
-// SG-side contract) so a nil-or-empty ids slice still produces a valid header.
+// store-gateway contract) so a nil-or-empty ids slice still produces a valid
+// header.
 func newSearchResponseHints(ids []ulid.ULID) *storepb.SearchResponseHints {
 	hints := &storepb.SearchResponseHints{}
 	for _, id := range ids {
@@ -292,10 +293,10 @@ func TestBlocksStoreQuerier_SearchLabelNames_HappyPath(t *testing.T) {
 }
 
 // TestBlocksStoreQuerier_SearchLabelNames_RetriesMissingBlock pins the
-// consistency-check fix from the P1 review: when an SG fails to report a
-// requested block in its SearchResponseHints (e.g. the block hadn't loaded
-// yet on that SG), queryWithConsistencyCheck must retry for the missing
-// block instead of silently returning partial results.
+// consistency-check fix from the P1 review: when a store-gateway fails to
+// report a requested block in its SearchResponseHints (e.g. the block hadn't
+// loaded yet on that store-gateway), queryWithConsistencyCheck must retry for
+// the missing block instead of silently returning partial results.
 func TestBlocksStoreQuerier_SearchLabelNames_RetriesMissingBlock(t *testing.T) {
 	const (
 		minT = int64(10)
@@ -304,8 +305,8 @@ func TestBlocksStoreQuerier_SearchLabelNames_RetriesMissingBlock(t *testing.T) {
 	block1 := ulid.MustNew(1, nil)
 	block2 := ulid.MustNew(2, nil)
 
-	// First attempt: asked for {block1, block2}, but the SG only ever loaded
-	// block1, so it credits only block1.
+	// First attempt: asked for {block1, block2}, but the store-gateway only
+	// ever loaded block1, so it credits only block1.
 	storePartial := &searchStoreGatewayClientMock{
 		storeGatewayClientMock: storeGatewayClientMock{remoteAddr: "1.1.1.1"},
 		searchLabelNamesBatches: []*storepb.SearchResultBatch{{
@@ -313,7 +314,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_RetriesMissingBlock(t *testing.T) {
 		}},
 		queriedBlockIDs: []ulid.ULID{block1},
 	}
-	// Retry: another SG owns block2 and credits it.
+	// Retry: another store-gateway owns block2 and credits it.
 	storeRetry := &searchStoreGatewayClientMock{
 		storeGatewayClientMock: storeGatewayClientMock{remoteAddr: "2.2.2.2"},
 		searchLabelNamesBatches: []*storepb.SearchResultBatch{{
@@ -342,8 +343,8 @@ func TestBlocksStoreQuerier_SearchLabelNames_RetriesMissingBlock(t *testing.T) {
 	require.Len(t, got, 2)
 	assert.Equal(t, "from_block1", got[0].Value)
 	assert.Equal(t, "from_block2", got[1].Value)
-	assert.Equal(t, 1, storePartial.calls.n, "first SG must be tried once with both blocks")
-	assert.Equal(t, 1, storeRetry.calls.n, "retry SG must be tried once for the missing block")
+	assert.Equal(t, 1, storePartial.calls.n, "first store-gateway must be tried once with both blocks")
+	assert.Equal(t, 1, storeRetry.calls.n, "retry store-gateway must be tried once for the missing block")
 }
 
 func TestBlocksStoreQuerier_SearchLabelNames_PartialReplicaFailureWithRetry(t *testing.T) {
@@ -437,10 +438,10 @@ func TestBlocksStoreQuerier_SearchLabelNames_WarningsPropagated(t *testing.T) {
 }
 
 // TestBlocksStoreQuerier_SearchLabelNames_WarningsOnlyNoResults pins the
-// merge path where every SG returns zero results but a non-empty warning:
-// without proper plumbing the warning would be silently dropped. The mock
-// auto-injects the mandatory header batch (omitHeader=false) so the trailer
-// here is purely warnings-only.
+// merge path where every store-gateway returns zero results but a non-empty
+// warning: without proper plumbing the warning would be silently dropped. The
+// mock auto-injects the mandatory header batch (omitHeader=false) so the
+// trailer here is purely warnings-only.
 func TestBlocksStoreQuerier_SearchLabelNames_WarningsOnlyNoResults(t *testing.T) {
 	const (
 		minT = int64(10)
@@ -469,12 +470,12 @@ func TestBlocksStoreQuerier_SearchLabelNames_WarningsOnlyNoResults(t *testing.T)
 	rs := q.SearchLabelNames(ctx, nil, nil)
 	defer rs.Close()
 	got := drainSearchResults(t, rs)
-	require.Empty(t, got, "no results expected when SG returns no values")
+	require.Empty(t, got, "no results expected when store-gateway returns no values")
 
 	warns := rs.Warnings().AsErrors()
 	require.Len(t, warns, 1)
 	assert.Contains(t, warns[0].Error(), "sg-only-warning",
-		"warnings from a results-less SG must reach the caller")
+		"warnings from a results-less store-gateway must reach the caller")
 }
 
 func TestBlocksStoreQuerier_SearchLabelNames_NoTenant(t *testing.T) {
@@ -515,14 +516,15 @@ func TestBlocksStoreQuerier_SearchLabelNames_NonRetriableErrorBubblesUp(t *testi
 }
 
 // TestBlocksStoreQuerier_SearchLabelNames_PeerNonRetriableCancelsBlockedHeaderRecv
-// pins the watcher contract inside readSGSearchHeader: when one SG goroutine
-// returns a non-retriable error, the errgroup cancels gCtx, and peer
-// goroutines blocked on their header Recv must be unblocked via the watcher
-// that propagates the cancellation onto their stream context. Without the
-// watcher the surviving Recv would only return once the slow SG finished
-// its full per-block scan, holding up g.Wait() (and wasting SG work whose
-// results would be discarded). The test pins this by blocking storeB's
-// header Recv indefinitely and asserting the call still returns promptly.
+// pins the watcher contract inside readStoreGatewaySearchHeader: when one
+// store-gateway goroutine returns a non-retriable error, the errgroup cancels
+// gCtx, and peer goroutines blocked on their header Recv must be unblocked
+// via the watcher that propagates the cancellation onto their stream context.
+// Without the watcher the surviving Recv would only return once the slow
+// store-gateway finished its full per-block scan, holding up g.Wait() (and
+// wasting store-gateway work whose results would be discarded). The test pins
+// this by blocking storeB's header Recv indefinitely and asserting the call
+// still returns promptly.
 func TestBlocksStoreQuerier_SearchLabelNames_PeerNonRetriableCancelsBlockedHeaderRecv(t *testing.T) {
 	const (
 		minT = int64(10)
@@ -562,7 +564,7 @@ func TestBlocksStoreQuerier_SearchLabelNames_PeerNonRetriableCancelsBlockedHeade
 	select {
 	case res = <-resCh:
 	case <-time.After(5 * time.Second):
-		t.Fatal("SearchLabelNames did not return — the gCtx-cancellation watcher in readSGSearchHeader is missing or broken")
+		t.Fatal("SearchLabelNames did not return — the gCtx-cancellation watcher in readStoreGatewaySearchHeader is missing or broken")
 	}
 
 	defer res.rs.Close()
@@ -615,7 +617,7 @@ func TestBlocksStoreQuerier_SearchLabelValues_PeerNonRetriableCancelsBlockedHead
 	select {
 	case res = <-resCh:
 	case <-time.After(5 * time.Second):
-		t.Fatal("SearchLabelValues did not return — the gCtx-cancellation watcher in readSGSearchHeader is missing or broken")
+		t.Fatal("SearchLabelValues did not return — the gCtx-cancellation watcher in readStoreGatewaySearchHeader is missing or broken")
 	}
 
 	defer res.rs.Close()
@@ -629,14 +631,14 @@ func TestBlocksStoreQuerier_SearchLabelValues_PeerNonRetriableCancelsBlockedHead
 
 // TestBlocksStoreQuerier_SearchLabelNames_MidStreamRecvError pins the
 // mid-stream-failure contract under the header-first wire protocol: once the
-// SG's header has credited the requested blocks, the consistency tracker
-// considers the SG's contribution accepted, so there is no block to refetch
-// against another SG. A retriable Recv error mid-stream therefore propagates
-// to the merger's Err() and fails the query — matching the ingester-path
-// semantics in pkg/distributor/distributor_search.go (which also has no
-// mid-stream-retry path). Pre-error rows that already crossed the merger
-// boundary stay visible to the client; the failure is signalled via Err()
-// after iteration ends.
+// store-gateway's header has credited the requested blocks, the consistency
+// tracker considers the store-gateway's contribution accepted, so there is no
+// block to refetch against another store-gateway. A retriable Recv error
+// mid-stream therefore propagates to the merger's Err() and fails the query —
+// matching the ingester-path semantics in
+// pkg/distributor/distributor_search.go (which also has no mid-stream-retry
+// path). Pre-error rows that already crossed the merger boundary stay visible
+// to the client; the failure is signalled via Err() after iteration ends.
 func TestBlocksStoreQuerier_SearchLabelNames_MidStreamRecvError(t *testing.T) {
 	const (
 		minT = int64(10)
@@ -652,7 +654,8 @@ func TestBlocksStoreQuerier_SearchLabelNames_MidStreamRecvError(t *testing.T) {
 			},
 		}},
 		searchLabelNamesStreamErr: status.Error(codes.Unavailable, "transient mid-stream"),
-		// Header credits block1 — consistency check accepts the SG's contribution.
+		// Header credits block1 — consistency check accepts the
+		// store-gateway's contribution.
 		queriedBlockIDs: []ulid.ULID{block1},
 	}
 	stores := &blocksStoreSetMock{mockedResponses: []interface{}{
@@ -674,14 +677,14 @@ func TestBlocksStoreQuerier_SearchLabelNames_MidStreamRecvError(t *testing.T) {
 	assert.False(t, rs.Next(), "mid-stream error must terminate iteration")
 	require.Error(t, rs.Err())
 	assert.Contains(t, rs.Err().Error(), "transient mid-stream")
-	assert.Equal(t, 1, store.calls.n, "SG must be tried once; no block-level retry once the header has credited the block")
+	assert.Equal(t, 1, store.calls.n, "store-gateway must be tried once; no block-level retry once the header has credited the block")
 }
 
 // TestBlocksStoreQuerier_SearchLabelNames_HeaderRecvErrorIsRetriable proves
 // that a retriable error on the header Recv is treated like an open failure:
-// the SG's contribution is dropped, the consistency tracker sees the blocks
-// as missing, and another SG is tried. This is the only retry path the
-// header-first wire contract preserves.
+// the store-gateway's contribution is dropped, the consistency tracker sees
+// the blocks as missing, and another store-gateway is tried. This is the only
+// retry path the header-first wire contract preserves.
 func TestBlocksStoreQuerier_SearchLabelNames_HeaderRecvErrorIsRetriable(t *testing.T) {
 	const (
 		minT = int64(10)
@@ -717,14 +720,15 @@ func TestBlocksStoreQuerier_SearchLabelNames_HeaderRecvErrorIsRetriable(t *testi
 	got := drainSearchResults(t, rs)
 	require.Len(t, got, 1)
 	assert.Equal(t, "retry_value", got[0].Value)
-	assert.Equal(t, 1, storeHeaderErr.calls.n, "header-failing SG should be tried once")
-	assert.Equal(t, 1, storeOK.calls.n, "retry SG should be tried once")
+	assert.Equal(t, 1, storeHeaderErr.calls.n, "header-failing store-gateway should be tried once")
+	assert.Equal(t, 1, storeOK.calls.n, "retry store-gateway should be tried once")
 }
 
 // TestBlocksStoreQuerier_SearchLabelNames_MissingHeaderIsProtocolViolation
-// asserts the non-retriable hard-fail when an SG emits result data without
-// the mandatory header batch. The consistency tracker cannot run without the
-// header, so we refuse to merge from a non-conforming SG.
+// asserts the non-retriable hard-fail when a store-gateway emits result data
+// without the mandatory header batch. The consistency tracker cannot run
+// without the header, so we refuse to merge from a non-conforming
+// store-gateway.
 func TestBlocksStoreQuerier_SearchLabelNames_MissingHeaderIsProtocolViolation(t *testing.T) {
 	const (
 		minT = int64(10)
@@ -758,10 +762,10 @@ func TestBlocksStoreQuerier_SearchLabelNames_MissingHeaderIsProtocolViolation(t 
 }
 
 // TestBlocksStoreQuerier_SearchLabelNames_ResultsOnHeaderIsProtocolViolation
-// asserts the non-retriable hard-fail when an SG packs result entries onto the
-// mandatory header batch. The header is consumed before the live source is
-// constructed, so any results on it would be silently dropped; readSGSearchHeader
-// must reject the contract drift loudly instead.
+// asserts the non-retriable hard-fail when a store-gateway packs result
+// entries onto the mandatory header batch. The header is consumed before the
+// live source is constructed, so any results on it would be silently dropped;
+// readStoreGatewaySearchHeader must reject the contract drift loudly instead.
 func TestBlocksStoreQuerier_SearchLabelNames_ResultsOnHeaderIsProtocolViolation(t *testing.T) {
 	const (
 		minT = int64(10)
@@ -798,12 +802,13 @@ func TestBlocksStoreQuerier_SearchLabelNames_ResultsOnHeaderIsProtocolViolation(
 	assert.Contains(t, rs.Err().Error(), "results on the Search* header batch")
 }
 
-// TestBlocksStoreQuerier_SearchLabelValues_HappyPath mirrors the SearchLabelNames
-// happy path: two SGs return overlapping values for label "env"; the querier
-// merges, deduplicates and sorts. The retry / warnings / no-tenant /
-// non-retriable / mid-stream-error patterns are inherited transitively from
-// SearchLabelNames — SearchLabelValues reuses the same drain helper,
-// fetch-from-store pattern and queryWithConsistencyCheck plumbing.
+// TestBlocksStoreQuerier_SearchLabelValues_HappyPath mirrors the
+// SearchLabelNames happy path: two store-gateways return overlapping values
+// for label "env"; the querier merges, deduplicates and sorts. The retry /
+// warnings / no-tenant / non-retriable / mid-stream-error patterns are
+// inherited transitively from SearchLabelNames — SearchLabelValues reuses the
+// same drain helper, fetch-from-store pattern and queryWithConsistencyCheck
+// plumbing.
 func TestBlocksStoreQuerier_SearchLabelValues_HappyPath(t *testing.T) {
 	const (
 		minT = int64(10)
@@ -860,13 +865,13 @@ func TestBlocksStoreQuerier_SearchLabelValues_HappyPath(t *testing.T) {
 
 // TestBlocksStoreQuerier_SearchLabelNames_PropagatesBucketStoreMetadata pins
 // the gRPC outgoing-metadata contract: tenant ID and bucket-index updated-at
-// must reach the SG via the per-stream ctx. Mirrors the propagation done by
-// the legacy unary fetchLabelNamesFromStore path (which uses gCtx, rooted in
-// reqCtx). The header live-streaming refactor rooted streams in the caller's
-// ctx for lifecycle reasons; this test pins that the ctx used for stream open
-// still carries the bucket-store metadata appended by
-// grpcContextWithBucketStoreRequestMeta, so the SG can route to the right
-// tenant and apply bucket-index versioning.
+// must reach the store-gateway via the per-stream ctx. Mirrors the
+// propagation done by the legacy unary fetchLabelNamesFromStore path (which
+// uses gCtx, rooted in reqCtx). The header live-streaming refactor rooted
+// streams in the caller's ctx for lifecycle reasons; this test pins that the
+// ctx used for stream open still carries the bucket-store metadata appended
+// by grpcContextWithBucketStoreRequestMeta, so the store-gateway can route to
+// the right tenant and apply bucket-index versioning.
 func TestBlocksStoreQuerier_SearchLabelNames_PropagatesBucketStoreMetadata(t *testing.T) {
 	const (
 		minT         = int64(10)
@@ -981,11 +986,11 @@ func TestBlocksStoreQuerier_SearchLabelValues_PassesLabelName(t *testing.T) {
 	defer rs.Close()
 	_ = drainSearchResults(t, rs)
 
-	require.NotNil(t, store.lastSearchLabelValuesReq, "SearchLabelValues must be called on the SG client")
+	require.NotNil(t, store.lastSearchLabelValuesReq, "SearchLabelValues must be called on the store-gateway client")
 	assert.Equal(t, "env", store.lastSearchLabelValuesReq.Label, "wire request must carry the label name")
 }
 
-func TestParamsToSGProto(t *testing.T) {
+func TestParamsToStoreGatewayProto(t *testing.T) {
 	cases := []struct {
 		name string
 		in   *streaminglabelvalues.Params
@@ -1022,7 +1027,7 @@ func TestParamsToSGProto(t *testing.T) {
 			// Params without terms must still send its expression, or the
 			// store-gateway returns every value.
 			name: "expression without terms",
-			in:   mustSGExpressionParams(t, "foo AND NOT bar", false, streaminglabelvalues.FuzzAlgSubstringLeft),
+			in:   mustExpressionParams(t, "foo AND NOT bar", false, streaminglabelvalues.FuzzAlgSubstringLeft),
 			want: &storepb.SearchFilter{Expression: "foo AND NOT bar", CaseInsensitive: true, FuzzAlg: storepb.FUZZ_ALG_SUBSTRING_LEFT},
 		},
 		{
@@ -1042,44 +1047,44 @@ func TestParamsToSGProto(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := paramsToSGProto(tc.in)
+			got, err := paramsToStoreGatewayProto(tc.in)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, got)
 		})
 	}
 }
 
-func mustSGExpressionParams(t *testing.T, expression string, caseSensitive bool, alg streaminglabelvalues.FuzzAlg) *streaminglabelvalues.Params {
+func mustExpressionParams(t *testing.T, expression string, caseSensitive bool, alg streaminglabelvalues.FuzzAlg) *streaminglabelvalues.Params {
 	t.Helper()
 	p, err := streaminglabelvalues.NewExpressionParams(expression, caseSensitive, alg, 0)
 	require.NoError(t, err)
 	return p
 }
 
-// TestParamsToSGProtoEncodesEveryValidFuzzAlg fails when NewParams accepts an
-// algorithm that paramsToSGProto cannot encode.
-func TestParamsToSGProtoEncodesEveryValidFuzzAlg(t *testing.T) {
+// TestParamsToStoreGatewayProtoEncodesEveryValidFuzzAlg fails when NewParams
+// accepts an algorithm that paramsToStoreGatewayProto cannot encode.
+func TestParamsToStoreGatewayProtoEncodesEveryValidFuzzAlg(t *testing.T) {
 	for alg := range streaminglabelvalues.FuzzAlg(math.MaxUint8) {
 		p, err := streaminglabelvalues.NewParams([]string{"foo"}, true, alg, 0)
 		if err != nil {
 			continue
 		}
-		_, err = paramsToSGProto(p)
+		_, err = paramsToStoreGatewayProto(p)
 		require.NoError(t, err, "fuzz algorithm %d", alg)
 	}
 }
 
-func TestBuildSGSearchRequestsRejectUnknownFuzzAlg(t *testing.T) {
+func TestBuildStoreGatewaySearchRequestsRejectUnknownFuzzAlg(t *testing.T) {
 	params := &streaminglabelvalues.Params{Terms: []string{"foo"}, FuzzAlg: streaminglabelvalues.FuzzAlg(99)}
 
-	_, err := buildSGSearchLabelNamesRequest(0, 1, nil, params, nil, nil)
+	_, err := buildStoreGatewaySearchLabelNamesRequest(0, 1, nil, params, nil, nil)
 	require.EqualError(t, err, "unknown fuzz algorithm 99")
 
-	_, err = buildSGSearchLabelValuesRequest(0, 1, "env", nil, params, nil, nil)
+	_, err = buildStoreGatewaySearchLabelValuesRequest(0, 1, "env", nil, params, nil, nil)
 	require.EqualError(t, err, "unknown fuzz algorithm 99")
 }
 
-func TestOrderingToSGProto(t *testing.T) {
+func TestOrderingToStoreGatewayProto(t *testing.T) {
 	cases := []struct {
 		name  string
 		hints *storage.SearchHints
@@ -1092,7 +1097,7 @@ func TestOrderingToSGProto(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, orderingToSGProto(tc.hints))
+			assert.Equal(t, tc.want, orderingToStoreGatewayProto(tc.hints))
 		})
 	}
 }
@@ -1100,7 +1105,7 @@ func TestOrderingToSGProto(t *testing.T) {
 // TestBlocksStoreQuerier_SearchLabelNames_MalformedHeaderBlockHintHardFails
 // pins a non-retriable hard fail when a header batch carries an unparseable
 // queried-block ID. The consistency tracker would otherwise be fed a
-// silently-dropped block and miscredit the SG's contribution.
+// silently-dropped block and miscredit the store-gateway's contribution.
 func TestBlocksStoreQuerier_SearchLabelNames_MalformedHeaderBlockHintHardFails(t *testing.T) {
 	const (
 		minT = int64(10)
@@ -1110,7 +1115,8 @@ func TestBlocksStoreQuerier_SearchLabelNames_MalformedHeaderBlockHintHardFails(t
 
 	// The header is sent on the first Recv but the mock's omitHeader=true
 	// skips it and the first batch carries the malformed hint directly.
-	// readSGSearchHeader reads the first message and rejects the bad block ID.
+	// readStoreGatewaySearchHeader reads the first message and rejects the
+	// bad block ID.
 	storeBadHeader := &searchStoreGatewayClientMock{
 		storeGatewayClientMock: storeGatewayClientMock{remoteAddr: "1.1.1.1"},
 		searchLabelNamesBatches: []*storepb.SearchResultBatch{{
@@ -1136,11 +1142,11 @@ func TestBlocksStoreQuerier_SearchLabelNames_MalformedHeaderBlockHintHardFails(t
 	assert.Contains(t, rs.Err().Error(), "queried block IDs")
 }
 
-type sgSearchStreamStub struct {
+type storeGatewaySearchStreamStub struct {
 	batches []*storepb.SearchResultBatch
 }
 
-func (s *sgSearchStreamStub) Recv() (*storepb.SearchResultBatch, error) {
+func (s *storeGatewaySearchStreamStub) Recv() (*storepb.SearchResultBatch, error) {
 	if len(s.batches) == 0 {
 		return nil, io.EOF
 	}
@@ -1149,13 +1155,13 @@ func (s *sgSearchStreamStub) Recv() (*storepb.SearchResultBatch, error) {
 	return b, nil
 }
 
-func TestSGSearchResultSet_CursorNotAppliedCancelsStream(t *testing.T) {
+func TestStoreGatewaySearchResultSet_CursorNotAppliedCancelsStream(t *testing.T) {
 	streamCtx, streamCancel := context.WithCancelCause(t.Context())
-	stream := &sgSearchStreamStub{batches: []*storepb.SearchResultBatch{
+	stream := &storeGatewaySearchStreamStub{batches: []*storepb.SearchResultBatch{
 		{Results: []storepb.SearchResultBatch_Result{{Value: "a", Score: 1.0}}},
 	}}
 	var logs bytes.Buffer
-	rs := newSGSearchResultSet(stream, true, "store-gateway-1:9095", log.NewLogfmtLogger(&logs), streamCancel, nil)
+	rs := newStoreGatewaySearchResultSet(stream, true, "store-gateway-1:9095", log.NewLogfmtLogger(&logs), streamCancel, nil)
 
 	require.False(t, rs.Next())
 	// The HTTP client receives the error, so only the log names the instance.
