@@ -4,7 +4,6 @@ package index
 
 import (
 	"context"
-	"sort"
 	"strings"
 )
 
@@ -27,83 +26,80 @@ type PostingsEstimator interface {
 	EstimatePostings(ctx context.Context, name, prefix string, values []string) (estimate PostingsEstimate, supported bool, err error)
 }
 
-func (g *postingsGroup) valuePage(value string) int {
-	if len(g.pages) == 1 {
-		return 0
-	}
-	if !strings.HasPrefix(value, g.prefix) {
-		return len(g.pages)
-	}
-	suffix := value[len(g.prefix):]
-	return sort.Search(len(g.pages), func(i int) bool { return g.fence(i) >= suffix })
-}
-
-// prefixPages returns a conservative half-open page interval for a value prefix.
-func (g *postingsGroup) prefixPages(prefix string) (int, int) {
-	if strings.HasPrefix(g.prefix, prefix) {
-		return 0, len(g.pages)
-	}
-	if !strings.HasPrefix(prefix, g.prefix) {
-		return 0, 0
-	}
-	if len(g.pages) == 1 {
-		return 0, 1
-	}
-	suffix := prefix[len(g.prefix):]
-	first := sort.Search(len(g.pages), func(i int) bool { return g.fence(i) >= suffix })
-	// Find the smallest string beyond every string with this prefix.
-	upper := []byte(suffix)
-	for i := len(upper) - 1; i >= 0; i-- {
-		if upper[i] != 255 {
-			upper[i]++
-			bound := string(upper[:i+1])
-			last := sort.Search(len(g.pages), func(j int) bool { return g.fence(j) >= bound })
-			return first, min(last+1, len(g.pages))
-		}
-	}
-	return first, len(g.pages)
-}
-
-// EstimatePostings implements PostingsEstimator using only directory metadata.
+// EstimatePostings implements PostingsEstimator using only SparsePostingsDirectoryV4 metadata.
 func (r *pagedPostingsTable) EstimatePostings(ctx context.Context, name, prefix string, values []string) (PostingsEstimate, bool, error) {
 	var estimate PostingsEstimate
 	if err := ctx.Err(); err != nil {
 		return estimate, true, err
 	}
-	g := r.groups[name]
-	if g == nil {
+	g := r.dir.lookupGroup(name)
+	if g < 0 {
 		return estimate, true, nil
 	}
-	add := func(i int) {
-		p := g.page(i)
-		estimate.Pages++
-		estimate.OffsetBytes += uint64(p.size)
-		estimate.PostingsBytes += p.postingsEnd - p.postingsStart
+	if values != nil && len(values) == 0 {
+		return estimate, true, nil
 	}
+
+	grp := &r.dir.groups[g]
+	if grp.spanCount == 0 {
+		target := r.dir.groupCommonPrefix(g)
+		matched := false
+		if values == nil {
+			matched = strings.HasPrefix(target, prefix)
+		} else {
+			for _, value := range values {
+				if err := ctx.Err(); err != nil {
+					return PostingsEstimate{}, true, err
+				}
+				if value == target {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			// Single-value groups resolve from RAM without fetching offset pages (OffsetBytes == 0),
+			// while Pages == 1 signals non-emptiness to query planners.
+			estimate.Pages = 1
+			estimate.PostingsBytes = grp.postingsEnd - grp.firstPostingsOffset
+		}
+		return estimate, true, nil
+	}
+
+	addSpan := func(si int) {
+		_, offsetBytes := r.dir.spanPageRange(g, si)
+		postStart, postEnd := r.dir.spanPostingsRange(g, si)
+		estimate.Pages += uint64(r.dir.spanPageCount(g, si))
+		estimate.OffsetBytes += offsetBytes
+		estimate.PostingsBytes += postEnd - postStart
+	}
+
 	if values == nil {
-		first, last := g.prefixPages(prefix)
-		for i := first; i < last; i++ {
+		first, last := r.dir.prefixSpans(g, prefix)
+		for si := first; si < last; si++ {
 			if err := ctx.Err(); err != nil {
 				return PostingsEstimate{}, true, err
 			}
-			add(i)
+			addSpan(si)
 		}
-	} else {
-		seen := make(map[int]struct{}, len(values))
-		for _, value := range values {
-			if err := ctx.Err(); err != nil {
-				return PostingsEstimate{}, true, err
-			}
-			i := g.valuePage(value)
-			if i == len(g.pages) {
-				continue
-			}
-			if _, ok := seen[i]; ok {
-				continue
-			}
-			seen[i] = struct{}{}
-			add(i)
+		return estimate, true, nil
+	}
+
+	m := int(grp.spanCount)
+	seen := make(map[int]struct{}, len(values))
+	for _, value := range values {
+		if err := ctx.Err(); err != nil {
+			return PostingsEstimate{}, true, err
 		}
+		si := r.dir.valueSpan(g, value)
+		if si == m {
+			continue
+		}
+		if _, ok := seen[si]; ok {
+			continue
+		}
+		seen[si] = struct{}{}
+		addSpan(si)
 	}
 	return estimate, true, nil
 }

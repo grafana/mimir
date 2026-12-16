@@ -470,8 +470,8 @@ func (c *BucketCompactor) runCompactionJob(ctx context.Context, job *Job) (shoul
 		return false, nil, err
 	}
 
-	// Legacy indexes need prebuilt sparse index-headers to avoid expensive scans at block load time.
-	// V4 indexes embed both directories, so the builder skips sidecar generation for them.
+	// Building sparse-index-headers is required: prebuilt sidecars avoid expensive scans and remote
+	// directory fetches at block load time (SparseFormatV1 for V2 indexes, SparseFormatV2 for V4 indexes).
 	// A failure here fails the compaction job.
 	if err := concurrency.ForEachJob(ctx, uploadBlocksCount, c.blockSyncConcurrency, func(ctx context.Context, idx int) error {
 		blockToUpload := blocksToUpload[idx]

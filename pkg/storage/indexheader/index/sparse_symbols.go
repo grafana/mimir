@@ -6,9 +6,13 @@
 package index
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"io"
+	"math"
 
 	"github.com/grafana/dskit/runutil"
 	"github.com/prometheus/prometheus/tsdb/index"
@@ -21,14 +25,23 @@ import (
 // the total number of symbols plus the encoded table offset of every symbolFactor-th symbol.
 // Offsets exceeding uint32 (possible in V4 symbol tables larger than 4 GiB) fall back to wide.
 type SparseSymbols struct {
-	count   int
-	offsets []uint32
-	wide    []int
+	count      int
+	offsets    []uint32
+	wide       []int
+	payloadEnd uint64
 }
 
 // NewSparseSymbols builds a SparseSymbols from absolute table-relative symbol offsets.
 func NewSparseSymbols(count int, offsets []int) (SparseSymbols, error) {
-	s := SparseSymbols{count: count, offsets: make([]uint32, 0, len(offsets))}
+	return NewSparseSymbolsWithPayloadEnd(count, offsets, 0)
+}
+
+// NewSparseSymbolsWithPayloadEnd builds a SparseSymbols with an optional V4 payloadEnd (8 + SymbolPayloadLength).
+func NewSparseSymbolsWithPayloadEnd(count int, offsets []int, payloadEnd uint64) (SparseSymbols, error) {
+	if payloadEnd != 0 && (payloadEnd < 12 || payloadEnd > uint64(math.MaxInt)) {
+		return SparseSymbols{}, streamencoding.ErrInvalidSize
+	}
+	s := SparseSymbols{count: count, payloadEnd: payloadEnd, offsets: make([]uint32, 0, len(offsets))}
 	for _, off := range offsets {
 		if len(s.wide) > 0 {
 			if off < 0 {
@@ -50,6 +63,25 @@ func NewSparseSymbols(count int, offsets []int) (SparseSymbols, error) {
 		}
 	}
 	return s, nil
+}
+
+// PayloadEnd returns the V4 symbol payload end offset relative to the symbols section start (8 + SymbolPayloadLength),
+// or 0 when unavailable (V2 or synthetic fixtures).
+func (s SparseSymbols) PayloadEnd() uint64 {
+	return s.payloadEnd
+}
+
+// Equal reports whether s and other have the same symbol count and sampled table offsets.
+func (s SparseSymbols) Equal(other SparseSymbols) bool {
+	if s.count != other.count || s.NumOffsets() != other.NumOffsets() {
+		return false
+	}
+	for i := range s.NumOffsets() {
+		if s.tableOffset(i) != other.tableOffset(i) {
+			return false
+		}
+	}
+	return true
 }
 
 // NumSampledSymbols returns the number of symbols the sparse representation retains in memory
@@ -177,10 +209,143 @@ func SparseValuesFromSymbolsTableWithVersion(
 		return SparseSymbols{}, decbuf.Err()
 	}
 
-	if version == index.FormatV4 && decbuf.Len() != crc32.Size {
-		return SparseSymbols{}, streamencoding.ErrInvalidSize
+	if version == index.FormatV4 {
+		if decbuf.Len() != crc32.Size {
+			return SparseSymbols{}, streamencoding.ErrInvalidSize
+		}
+		sparseSymbols.payloadEnd = uint64(decbuf.Offset())
 	}
 	return sparseSymbols, nil
+}
+
+// EncodeSymbolsDirectory encodes V4 SparseSymbols as SparseFormatV2 Section 1 (SymbolsDirectory):
+// SymbolPayloadLength <8B> | SymbolCount <4B> | delta-uvarint64 offsets.
+func EncodeSymbolsDirectory(w io.Writer, s SparseSymbols) (uint64, error) {
+	if s.count < 0 || uint64(s.count) > math.MaxUint32 {
+		return 0, streamencoding.ErrInvalidSize
+	}
+	if s.payloadEnd < 12 || s.payloadEnd > uint64(math.MaxInt)-20 {
+		return 0, streamencoding.ErrInvalidSize
+	}
+	payloadLen := s.payloadEnd - 8
+	expectedSamples := NumSampledSymbols(s.count)
+	if s.NumOffsets() != expectedSamples {
+		return 0, streamencoding.ErrInvalidSize
+	}
+
+	var hdr [12]byte
+	binary.BigEndian.PutUint64(hdr[0:8], payloadLen)
+	binary.BigEndian.PutUint32(hdr[8:12], uint32(s.count))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return 0, err
+	}
+	written := uint64(len(hdr))
+
+	var buf [binary.MaxVarintLen64]byte
+	var prev uint64
+	for i := range expectedSamples {
+		off := uint64(s.tableOffset(i))
+		if i == 0 {
+			if off != 12 {
+				return 0, errInvalidFirstSymbolOffset
+			}
+		} else if off <= prev || off-prev < symbolFactor {
+			return 0, streamencoding.ErrInvalidSize
+		}
+		if off >= s.payloadEnd {
+			return 0, streamencoding.ErrInvalidSize
+		}
+		n := binary.PutUvarint(buf[:], off-prev)
+		if _, err := w.Write(buf[:n]); err != nil {
+			return 0, err
+		}
+		written += uint64(n)
+		prev = off
+	}
+	return written, nil
+}
+
+// DecodeSymbolsDirectory decodes SparseFormatV2 Section 1 (SymbolsDirectory) from br in a single allocation.
+// When maxPayloadEnd > 0, it enforces 8 + SymbolPayloadLength <= maxPayloadEnd.
+func DecodeSymbolsDirectory(br *bufio.Reader, uncompressedLen uint64, maxPayloadEnd uint64) (SparseSymbols, uint64, error) {
+	if uncompressedLen < 12 {
+		return SparseSymbols{}, 0, streamencoding.ErrInvalidSize
+	}
+	var hdr [12]byte
+	if err := readFull(br, hdr[:]); err != nil {
+		return SparseSymbols{}, 0, err
+	}
+	decoded := uint64(len(hdr))
+
+	symbolPayloadLen := binary.BigEndian.Uint64(hdr[0:8])
+	symbolCount := binary.BigEndian.Uint32(hdr[8:12])
+	if symbolPayloadLen < 4 || symbolPayloadLen > uint64(math.MaxInt-28) {
+		return SparseSymbols{}, decoded, streamencoding.ErrInvalidSize
+	}
+	payloadEnd := 8 + symbolPayloadLen
+	if maxPayloadEnd > 0 && payloadEnd > maxPayloadEnd {
+		return SparseSymbols{}, decoded, streamencoding.ErrInvalidSize
+	}
+
+	if symbolCount == 0 {
+		if symbolPayloadLen != 4 || uncompressedLen != 12 {
+			return SparseSymbols{}, decoded, streamencoding.ErrInvalidSize
+		}
+		return SparseSymbols{count: 0, payloadEnd: payloadEnd}, decoded, nil
+	}
+
+	if uint64(symbolCount) > symbolPayloadLen-4 {
+		return SparseSymbols{}, decoded, streamencoding.ErrInvalidSize
+	}
+	numSamples := (uint64(symbolCount) + symbolFactor - 1) / symbolFactor
+	// Every delta takes at least 1 byte on disk; guard allocation size before allocating.
+	if numSamples > uncompressedLen-12 {
+		return SparseSymbols{}, decoded, streamencoding.ErrInvalidSize
+	}
+
+	s := SparseSymbols{
+		count:      int(symbolCount),
+		payloadEnd: payloadEnd,
+	}
+	useWide := payloadEnd > uint64(math.MaxUint32)+tableLengthFieldSize
+	if useWide {
+		s.wide = make([]int, 0, int(numSamples))
+	} else {
+		s.offsets = make([]uint32, 0, int(numSamples))
+	}
+
+	var off uint64
+	for i := range numSamples {
+		delta, n, err := readUvarint(br)
+		if err != nil {
+			return SparseSymbols{}, decoded, err
+		}
+		decoded += uint64(n)
+		if decoded > uncompressedLen {
+			return SparseSymbols{}, decoded, streamencoding.ErrInvalidSize
+		}
+		if i == 0 {
+			if delta != 12 {
+				return SparseSymbols{}, decoded, errInvalidFirstSymbolOffset
+			}
+			off = 12
+		} else {
+			if delta < symbolFactor || delta >= payloadEnd-off {
+				return SparseSymbols{}, decoded, streamencoding.ErrInvalidSize
+			}
+			off += delta
+		}
+		if useWide {
+			s.wide = append(s.wide, int(off))
+		} else {
+			s.offsets = append(s.offsets, uint32(off-tableLengthFieldSize))
+		}
+	}
+	remSymbols := uint64(symbolCount) - (numSamples-1)*symbolFactor
+	if payloadEnd-off < remSymbols || decoded != uncompressedLen {
+		return SparseSymbols{}, decoded, streamencoding.ErrInvalidSize
+	}
+	return s, decoded, nil
 }
 
 // SparseSymbolsToProto loads the in-memory sparse symbols data into the protobuf format

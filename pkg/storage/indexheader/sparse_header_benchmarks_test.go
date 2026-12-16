@@ -36,7 +36,7 @@ func BenchmarkLoadSparseHeader(b *testing.B) {
 
 			b.ReportAllocs()
 			for b.Loop() {
-				_, _, err := loadSparseHeader(gzBytes, streamindex.SamplingConfig{Factor: sparseSampleFactor}, logger)
+				_, err := loadSparseHeader(gzBytes, streamindex.SamplingConfig{Factor: sparseSampleFactor}, logger)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -47,29 +47,59 @@ func BenchmarkLoadSparseHeader(b *testing.B) {
 	}
 }
 
+// BenchmarkLoadSparseHeaderV2 isolates the TSDB index v4 SparseFormatV2 load path:
+// S2-compressed binary sidecar -> pointer-free SparsePostingsDirectoryV4 + SparseSymbols.
+func BenchmarkLoadSparseHeaderV2(b *testing.B) {
+	const sparseSampleFactor = 32
+	_, _, _, sparseV2Bytes := buildTestV4Block(b, 16_384)
+	logger := log.NewNopLogger()
+
+	for _, tc := range []struct {
+		name     string
+		sampling streamindex.SamplingConfig
+	}{
+		{"uncapped", streamindex.SamplingConfig{Factor: sparseSampleFactor}},
+		{"capped-threshold", streamindex.SamplingConfig{Factor: sparseSampleFactor, CardinalityThreshold: 1024}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			liveBytes, liveObjects := measureLoadedSparseHeaderLiveMemoryWithSampling(b, sparseV2Bytes, tc.sampling, logger)
+
+			b.ReportAllocs()
+			for b.Loop() {
+				_, err := loadSparseHeader(sparseV2Bytes, tc.sampling, logger)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(liveBytes, "live-B/op")
+			b.ReportMetric(liveObjects, "live-objects/op")
+			b.ReportMetric(float64(len(sparseV2Bytes)), "file-B")
+		})
+	}
+}
+
 type benchmarkLabelClass struct {
 	namePrefix     string
 	count          int
 	sampledOffsets int
 }
 
-type loadedSparseHeader struct {
-	sparseSymbols         streamindex.SparseSymbols
-	sparsePostingsOffsets map[string]*streamindex.SparseTableOffsetsForLabel
+func measureLoadedSparseHeaderLiveMemory(b *testing.B, rawBytes []byte, sparseSampleFactor int, logger log.Logger) (liveBytes, liveObjects float64) {
+	return measureLoadedSparseHeaderLiveMemoryWithSampling(b, rawBytes, streamindex.SamplingConfig{Factor: sparseSampleFactor}, logger)
 }
 
-func measureLoadedSparseHeaderLiveMemory(b *testing.B, gzBytes []byte, sparseSampleFactor int, logger log.Logger) (liveBytes, liveObjects float64) {
+func measureLoadedSparseHeaderLiveMemoryWithSampling(b *testing.B, rawBytes []byte, sampling streamindex.SamplingConfig, logger log.Logger) (liveBytes, liveObjects float64) {
 	const replicas = 4
 
-	retained := make([]loadedSparseHeader, 0, replicas)
+	retained := make([]*LoadedSparseHeader, 0, replicas)
 	runtime.GC()
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
 
 	for i := 0; i < replicas; i++ {
-		sparseSymbols, sparsePostingsOffsets, err := loadSparseHeader(gzBytes, streamindex.SamplingConfig{Factor: sparseSampleFactor}, logger)
+		loaded, err := loadSparseHeader(rawBytes, sampling, logger)
 		require.NoError(b, err)
-		retained = append(retained, loadedSparseHeader{sparseSymbols, sparsePostingsOffsets})
+		retained = append(retained, loaded)
 	}
 
 	runtime.GC()

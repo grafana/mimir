@@ -97,6 +97,9 @@ func TOCFromBucketTSDBIndex(
 	postingsListEnd := tsdbTOC.LabelIndicesTable
 	var symbolsEnd uint64
 	if indexVersion == index.FormatV4 {
+		if tsdbTOC.LabelIndices != tsdbTOC.Postings || tsdbTOC.LabelIndicesTable != tsdbTOC.PostingsTable {
+			return nil, fmt.Errorf("invalid V4 index TOC section offsets")
+		}
 		symbolsEnd = tsdbTOC.Series
 	}
 
@@ -258,70 +261,73 @@ func fetchRange(ctx context.Context, bkt objstore.BucketReader, objectPath strin
 	return data, err
 }
 
-// tocFromDiskTSDBIndex builds a TOCCompat from the full Prometheus block index TOC on disk.
+// tocAndSizeFromDiskTSDBIndex builds a TOCCompat and returns the byte size from the full Prometheus block index on disk.
 // This can be used to generate sparse headers in components with a full block index on disk:
 // classic ingesters, block-builders, and compactors.
-func tocFromDiskTSDBIndex(blockID ulid.ULID, dir string) (toc *TOCCompat, err error) {
+func tocAndSizeFromDiskTSDBIndex(blockID ulid.ULID, dir string) (toc *TOCCompat, indexSizeOut uint64, err error) {
 	localBlockDir := filepath.Join(dir, blockID.String())
 	localIndexPath := filepath.Join(localBlockDir, block.IndexFilename)
 
 	f, err := os.Open(localIndexPath) // file will be closed by streamencoding.FileReader wrapper
 	if err != nil {
-		return nil, fmt.Errorf("cannot open index file: %w", err)
+		return nil, 0, fmt.Errorf("cannot open index file: %w", err)
 	}
 	defer runutil.CloseWithErrCapture(&err, f, "index TOC from block index file")
 
 	stat, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("cannot stat index file: %w", err)
+		return nil, 0, fmt.Errorf("cannot stat index file: %w", err)
 	}
 	indexSize := stat.Size()
 
 	indexReader, err := streamencoding.NewFileReader(f, 0, int(indexSize))
 	if err != nil {
-		return nil, fmt.Errorf("cannot create reader at offset 0 from index file: %w", err)
+		return nil, 0, fmt.Errorf("cannot create reader at offset 0 from index file: %w", err)
 	}
 	defer runutil.CloseWithErrCapture(&err, indexReader, "index TOC from block index file")
 
 	magicBytes, err := indexReader.Read(4)
 	if err != nil {
-		return nil, fmt.Errorf("cannot read magic number bytes: %w", err)
+		return nil, 0, fmt.Errorf("cannot read magic number bytes: %w", err)
 	}
 
 	if magic := binary.BigEndian.Uint32(magicBytes); int(magic) != index.MagicIndex {
-		return nil, fmt.Errorf("invalid magic number %x", magic)
+		return nil, 0, fmt.Errorf("invalid magic number %x", magic)
 	}
 
 	indexVersionByte, err := indexReader.Read(1)
 	if err != nil {
-		return nil, fmt.Errorf("cannot read index version byte: %w", err)
+		return nil, 0, fmt.Errorf("cannot read index version byte: %w", err)
 	}
 
 	indexVersion := int(indexVersionByte[0])
 	if indexVersion != index.FormatV2 && indexVersion != index.FormatV4 {
-		return nil, fmt.Errorf("unknown or unsupported index format version %d", indexVersion)
+		return nil, 0, fmt.Errorf("unknown or unsupported index format version %d", indexVersion)
 	}
 
 	tocStartOffset := indexSize - indexTOCLen - crc32.Size
 	tocLen := indexTOCLen + crc32.Size
 
 	if err := indexReader.ResetAt(int(tocStartOffset)); err != nil {
-		return nil, fmt.Errorf("cannot reset reader to index TOC offset: %w", err)
+		return nil, 0, fmt.Errorf("cannot reset reader to index TOC offset: %w", err)
 	}
 
 	tocBytes, err := indexReader.Read(tocLen)
 	if err != nil {
-		return nil, fmt.Errorf("cannot read toc bytes: %w", err)
+		return nil, 0, fmt.Errorf("cannot read toc bytes: %w", err)
 	}
 
 	tsdbTOC, err := index.NewTOCFromByteSlice(realByteSlice(tocBytes))
 	if err != nil {
-		return nil, fmt.Errorf("parse index TOC: %w", err)
+		return nil, 0, fmt.Errorf("parse index TOC: %w", err)
 	}
 
 	postingsListEnd := tsdbTOC.LabelIndicesTable
 	var symbolsEnd uint64
 	if indexVersion == index.FormatV4 {
+		if tsdbTOC.LabelIndices != tsdbTOC.Postings || tsdbTOC.LabelIndicesTable != tsdbTOC.PostingsTable {
+			return nil, 0, fmt.Errorf("invalid V4 index TOC section offsets")
+		}
 		symbolsEnd = tsdbTOC.Series
 	}
 
@@ -334,6 +340,5 @@ func tocFromDiskTSDBIndex(blockID ulid.ULID, dir string) (toc *TOCCompat, err er
 		PostingsOffsetTable: tsdbTOC.PostingsTable,
 		PostingsTableOrigin: tsdbTOC.PostingsTable,
 		PostingsStart:       tsdbTOC.Postings,
-	}, nil
-
+	}, uint64(indexSize), nil
 }

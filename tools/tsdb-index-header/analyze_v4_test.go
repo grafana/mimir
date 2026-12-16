@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/go-kit/log"
+	"github.com/oklog/ulid/v2"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/index"
+	"github.com/stretchr/testify/require"
+	"github.com/thanos-io/objstore"
+
+	"github.com/grafana/mimir/pkg/storage/indexheader"
+	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
+	"github.com/grafana/mimir/pkg/storage/tsdb/block"
+)
+
+func TestOpenIndexHeader_V4BinaryFormatV2WithoutLocalIndex(t *testing.T) {
+	ctx := t.Context()
+	sourceDir := t.TempDir()
+	id := ulid.MustNew(1, nil)
+	srcBlockDir := filepath.Join(sourceDir, id.String())
+	require.NoError(t, os.MkdirAll(srcBlockDir, 0755))
+
+	// Build a real TSDB index v4 block + SparseFormatV2 sidecar.
+	indexPath := filepath.Join(srcBlockDir, block.IndexFilename)
+	w, err := index.NewWriterWithOptions(ctx, indexPath, index.WriterOptions{FormatVersion: index.FormatV4})
+	require.NoError(t, err)
+	syms := []string{"job", "pod", "prod"}
+	for i := range 100 {
+		syms = append(syms, fmt.Sprintf("pod-%04d", i))
+	}
+	slices.Sort(syms)
+	for _, s := range syms {
+		require.NoError(t, w.AddSymbol(s))
+	}
+	for i := range 100 {
+		require.NoError(t, w.AddSeries(storage.SeriesRef(i), labels.FromStrings("job", "prod", "pod", fmt.Sprintf("pod-%04d", i))))
+	}
+	require.NoError(t, w.Close())
+	require.NoError(t, indexheader.BuildAndWriteSparseHeaderFromTSDBIndex(ctx, id, sourceDir, 32, log.NewNopLogger()))
+
+	rawIndex, err := os.ReadFile(indexPath)
+	require.NoError(t, err)
+	rawSparse, err := os.ReadFile(filepath.Join(srcBlockDir, block.SparseIndexHeaderFilename))
+	require.NoError(t, err)
+
+	// Populate a local store-gateway-style directory containing ONLY index-header-v2 + sparse-index-header (no index).
+	bkt := objstore.NewInMemBucket()
+	require.NoError(t, bkt.Upload(ctx, id.String()+"/index", bytes.NewReader(rawIndex)))
+	require.NoError(t, bkt.Upload(ctx, id.String()+"/"+block.SparseIndexHeaderFilename, bytes.NewReader(rawSparse)))
+	cacheDir := t.TempDir()
+	r, err := indexheader.NewStreamBinaryReader(
+		ctx, id, objstore.WithNoopInstr(bkt), cacheDir,
+		indexheader.Config{Version: indexheader.BinaryFormatV2},
+		streamindex.SamplingConfig{Factor: 32},
+		log.NewNopLogger(), indexheader.NewStreamBinaryReaderMetrics(nil),
+	)
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+
+	localBlockDir := filepath.Join(cacheDir, id.String())
+	require.NoFileExists(t, filepath.Join(localBlockDir, block.IndexFilename))
+
+	headers, err := indexheader.IndexHeadersOnDisk(localBlockDir)
+	require.NoError(t, err)
+	require.Len(t, headers, 1)
+	require.Equal(t, indexheader.BinaryFormatV2, headers[0].Version)
+
+	analyzer, info, err := openIndexHeader(localBlockDir, headers[0])
+	require.NoError(t, err)
+	defer analyzer.Close()
+
+	ver, err := analyzer.IndexVersion(ctx)
+	require.NoError(t, err)
+	require.Equal(t, index.FormatV4, ver)
+	require.Equal(t, indexheader.BinaryFormatV2, info.IndexHeaderVersion)
+	require.Positive(t, info.SymbolsSize)
+	require.Zero(t, info.PostingsTableSize)
+
+	v4Analyzer, ok := analyzer.(*indexHeaderAnalyzer)
+	require.True(t, ok)
+	v4Stats, ok := v4Analyzer.V4LabelStats()
+	require.True(t, ok)
+	labelStats := labelStatsFromV4Directory(v4Stats)
+	require.Equal(t, 2, labelStats.TotalLabels)
+	require.Equal(t, 101, labelStats.TotalLabelValues)
+	require.Equal(t, "pod", labelStats.Labels[0].Name)
+	require.Equal(t, 100, labelStats.Labels[0].Cardinality)
+	require.Equal(t, "job", labelStats.Labels[1].Name)
+	require.Equal(t, 1, labelStats.Labels[1].Cardinality)
+}

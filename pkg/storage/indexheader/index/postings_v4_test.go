@@ -12,7 +12,7 @@ import (
 )
 
 func TestPagedPostingsDecodeValidation(t *testing.T) {
-	data, g := postingsValidationFixture()
+	data, commonPrefix, postStart, postEnd := postingsValidationFixture()
 	values := []string{"pod-a", "pod-b", "pod-c"}
 	for _, tc := range []struct {
 		name      string
@@ -36,8 +36,7 @@ func TestPagedPostingsDecodeValidation(t *testing.T) {
 				tc.mutate(raw)
 			}
 			binary.BigEndian.PutUint32(raw[len(raw)-4:], crc32.Checksum(raw[:len(raw)-4], castagnoliTable))
-			table := &pagedPostingsTable{}
-			page, err := table.decode(g, 0, raw)
+			page, err := decodeRawV4Page(raw, 3, postStart, postEnd, commonPrefix, "", false)
 			if tc.errorText != "" {
 				require.EqualError(t, err, tc.errorText)
 				return
@@ -50,9 +49,9 @@ func TestPagedPostingsDecodeValidation(t *testing.T) {
 	}
 }
 
-func postingsValidationFixture() ([]byte, *postingsGroup) {
+func postingsValidationFixture() (data []byte, commonPrefix string, postStart, postEnd uint64) {
 	values := []string{"pod-a", "pod-b", "pod-c"}
-	data := make([]byte, 20)
+	data = make([]byte, 20)
 	binary.BigEndian.PutUint32(data, 3)
 	binary.BigEndian.PutUint32(data[4:], 15)
 	binary.BigEndian.PutUint64(data[8:], 100)
@@ -65,17 +64,11 @@ func postingsValidationFixture() ([]byte, *postingsGroup) {
 		data = append(data, value...)
 	}
 	data = binary.BigEndian.AppendUint32(data, 0)
-	directory := binary.BigEndian.AppendUint64(nil, 0)
-	directory = binary.BigEndian.AppendUint32(directory, uint32(len(data)))
-	directory = binary.BigEndian.AppendUint32(directory, 3)
-	directory = binary.BigEndian.AppendUint64(directory, 100)
-	directory = append(directory, 0)
-	g := &postingsGroup{prefix: "pod-", count: 3, data: directory, pages: []int{0}, postingsEnd: 148}
-	return data, g
+	return data, "pod-", 100, 148
 }
 
 func FuzzPagedPostingsDecode(f *testing.F) {
-	seed, _ := postingsValidationFixture()
+	seed, _, _, _ := postingsValidationFixture()
 	f.Add(seed)
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		if len(raw) < 33 || len(raw) > 65536 {
@@ -83,16 +76,14 @@ func FuzzPagedPostingsDecode(f *testing.F) {
 		}
 		data := append([]byte(nil), raw...)
 		binary.BigEndian.PutUint32(data[len(data)-4:], crc32.Checksum(data[:len(data)-4], castagnoliTable))
-		_, g := postingsValidationFixture()
-		binary.BigEndian.PutUint32(g.data[8:], uint32(len(data)))
-		table := &pagedPostingsTable{}
-		page, err := table.decode(g, 0, data)
+		_, commonPrefix, postStart, postEnd := postingsValidationFixture()
+		page, err := decodeRawV4Page(data, 0, postStart, postEnd, commonPrefix, "", false)
 		if err != nil {
 			return
 		}
 		for i := range page.count {
 			value := page.value(i)
-			require.True(t, strings.HasPrefix(value, g.prefix))
+			require.True(t, strings.HasPrefix(value, commonPrefix))
 			if i > 0 {
 				require.Less(t, page.value(i-1), value)
 			}

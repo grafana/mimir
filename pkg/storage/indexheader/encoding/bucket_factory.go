@@ -171,26 +171,45 @@ func (bf *BucketDecbufFactory) Close() error {
 
 // ReadRange returns an owned copy of exactly size bytes at the absolute offset.
 // It does not inspect table framing, issue an attributes request, or read ahead.
-func (bf *BucketDecbufFactory) ReadRange(ctx context.Context, offset, size int) (_ []byte, err error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if offset < 0 || size < 0 || offset > math.MaxInt-size {
+func (bf *BucketDecbufFactory) ReadRange(ctx context.Context, offset, size int) ([]byte, error) {
+	if size < 0 {
 		return nil, ErrInvalidSize
 	}
 	if size == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if offset < 0 {
+			return nil, ErrInvalidSize
+		}
 		return []byte{}, nil
 	}
-	reader, err := bf.bkt.GetRange(ctx, bf.objectPath, int64(offset), int64(size))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { err = errors.Join(err, reader.Close()) }()
 	data := make([]byte, size)
-	if _, err := io.ReadFull(reader, data); err != nil {
+	if err := bf.ReadRangeInto(ctx, data, offset); err != nil {
 		return nil, err
 	}
 	return data, nil
+}
+
+// ReadRangeInto reads exactly len(dst) bytes starting at offset into dst without extra allocations.
+func (bf *BucketDecbufFactory) ReadRangeInto(ctx context.Context, dst []byte, offset int) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	size := len(dst)
+	if offset < 0 || offset > math.MaxInt-size {
+		return ErrInvalidSize
+	}
+	if size == 0 {
+		return nil
+	}
+	reader, err := bf.bkt.GetRange(ctx, bf.objectPath, int64(offset), int64(size))
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, reader.Close()) }()
+	_, err = io.ReadFull(reader, dst)
+	return err
 }
 
 // Size returns the object size without allocating a buffered reader.
