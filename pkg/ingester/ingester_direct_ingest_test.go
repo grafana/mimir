@@ -157,7 +157,7 @@ func TestIngester_IngestRecordByteLimit(t *testing.T) {
 		require.EqualValues(t, 2, db.Head().NumSeries())
 	})
 
-	t.Run("decoded RW2 expands past the limit", func(t *testing.T) {
+	t.Run("engine-reported size exceeds the limit despite fitting on the wire", func(t *testing.T) {
 		const tenant = "expanded"
 		ctx := user.InjectOrgID(t.Context(), tenant)
 		value := strings.Repeat("shared", 60)
@@ -169,11 +169,20 @@ func TestIngester_IngestRecordByteLimit(t *testing.T) {
 		single := &mimirpb.WriteRequest{Timeseries: req.Timeseries[1:]}
 		maxPushBytes.Store(int64(max(len(content), single.Size())))
 		t.Cleanup(func() { maxPushBytes.Store(0) })
+		require.LessOrEqual(t, int64(len(content)), maxPushBytes.Load())
 		require.Greater(t, int64(req.Size()), maxPushBytes.Load())
 
+		db, err := i.createTSDB(tenant, 0, true)
+		require.NoError(t, err)
+		record := &testDirectIngestRecord{decoded: req, engine: db.engine()}
+		db.db = testDirectIngestEngine{tenantEngine: db.engine(), record: record, content: string(content)}
+		i.tsdbsMtx.Lock()
+		i.tsdbs[tenant] = db
+		i.tsdbsMtx.Unlock()
+
 		require.NoError(t, i.IngestRecord(ctx, content, 2))
-		db := i.getTSDB(tenant)
-		require.NotNil(t, db)
+		require.Zero(t, record.ingests)
+		require.Equal(t, 1, record.releases)
 		require.EqualValues(t, 2, db.Head().NumSeries())
 	})
 

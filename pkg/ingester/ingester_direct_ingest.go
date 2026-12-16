@@ -37,12 +37,16 @@ func (i *Ingester) IngestRecord(ctx context.Context, content []byte, version int
 	// A whole record larger than the limit would fail admission on every retry.
 	if db := i.getTSDB(userID); db != nil && (maxPushBytes <= 0 || int64(len(content)) <= maxPushBytes) {
 		if record := db.engine().ReadRecord(content, version); record != nil {
-			// Keep the record bound to the engine that parsed it even if idle cleanup
-			// races this write. The append lock rejects writes to the closing engine.
-			if err := i.pushWithCleanup(ctx, db, record, record.Release); err != nil {
-				return mapPushErrorToErrorWithStatus(err)
+			// Admission charges the engine's size, which can exceed the wire length.
+			if maxPushBytes <= 0 || record.size() <= maxPushBytes {
+				// Keep the record bound to the engine that parsed it even if idle cleanup
+				// races this write. The append lock rejects writes to the closing engine.
+				if err := i.pushWithCleanup(ctx, db, record, record.Release); err != nil {
+					return mapPushErrorToErrorWithStatus(err)
+				}
+				return nil
 			}
-			return nil
+			record.Release()
 		}
 	}
 
