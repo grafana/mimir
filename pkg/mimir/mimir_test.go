@@ -753,15 +753,6 @@ func TestConfigValidation(t *testing.T) {
 			expectAnyError: true,
 		},
 		{
-			name: "should fail if compartments are enabled and the target is all",
-			getTestConfig: func() *Config {
-				cfg := validCompartmentsConfig()
-				cfg.Target = flagext.StringSliceCSV{All}
-				return cfg
-			},
-			expectAnyError: true,
-		},
-		{
 			name: "should fail if compartments are enabled and the querier runs together with the store-gateway",
 			getTestConfig: func() *Config {
 				cfg := validCompartmentsConfig()
@@ -809,6 +800,7 @@ func TestConfigValidation(t *testing.T) {
 			name: "should fail if the ingester is enabled with more than one write compartment but the Kafka address is not parameterised by write compartment",
 			getTestConfig: func() *Config {
 				cfg := validCompartmentsConfig()
+				cfg.Target = flagext.StringSliceCSV{Ingester}
 				cfg.IngestStorage.KafkaConfig.Address = flagext.StringSliceCSV{"localhost:9092"}
 				return cfg
 			},
@@ -818,6 +810,7 @@ func TestConfigValidation(t *testing.T) {
 			name: "should fail if the ingester is enabled with more than one write compartment but only some of the Kafka addresses are parameterised by write compartment",
 			getTestConfig: func() *Config {
 				cfg := validCompartmentsConfig()
+				cfg.Target = flagext.StringSliceCSV{Ingester}
 				cfg.IngestStorage.KafkaConfig.Address = flagext.StringSliceCSV{"kafka-wc-<write-compartment-id>:9092", "localhost:9092"}
 				return cfg
 			},

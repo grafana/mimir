@@ -313,7 +313,7 @@ func (c *Config) Validate(log log.Logger) error {
 				{BlockBuilder, c.isModuleExplicitlyTargeted(BlockBuilder)},
 			} {
 				if component.enabled {
-					return fmt.Errorf("when compartments are enabled, the querier and the %s can't run in the same process (including with -target=%s)", component.name, All)
+					return fmt.Errorf("when compartments are enabled, the querier and the %s can't run in the same process", component.name)
 				}
 			}
 		}
