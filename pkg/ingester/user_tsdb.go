@@ -227,6 +227,14 @@ func (u *userTSDB) ExemplarQuerier(ctx context.Context) (storage.ExemplarQuerier
 	return u.engine().ExemplarQuerier(ctx)
 }
 
+func (u *userTSDB) CostSamplingQueryable() (storage.SampleAndChunkQueryable, bool) {
+	provider, ok := u.engine().(storage.CostSamplingQueryable)
+	if !ok {
+		return nil, false
+	}
+	return provider.CostSamplingQueryable()
+}
+
 func (u *userTSDB) Head() engineHead {
 	return u.db.Head()
 }
