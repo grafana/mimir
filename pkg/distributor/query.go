@@ -150,30 +150,22 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, fr
 			queriedCompartments := 0
 
 			for _, c := range targets {
-				// Read the partition ring before taking the shuffle shard. If partitions appear in between, the
-				// check below doesn't see them and the query fails, instead of skipping a compartment that has
-				// new partitions.
-				partitionRing := d.partitionInstanceRings.Get(c).PartitionRing()
-
 				r, err := d.partitionInstanceRings.Get(c).ShuffleShardWithLookback(userID, shardSize, lookbackPeriod, now)
 				if err != nil {
 					return nil, errors.Wrapf(err, "read compartment %d", c)
 				}
 
 				sets, err := r.GetReplicationSetsForOperation(readNoExtend)
-				// The lookback period can filter out every partition of a targeted compartment, for example when it
-				// has been drained. Skip it instead of failing the query. The lookback period is capped at
-				// query-ingesters-within, so the ingesters hold no data of this compartment that the store-gateways
-				// lack: the querier reads the store-gateways for all data older than query-store-after, independently
-				// of what the distributor returns.
-				//
-				// A compartment is only skipped if all of its partitions are inactive. Otherwise it is not skipped,
-				// because this distributor may lag behind the ring: partitions of a new compartment that it sees as
-				// pending, or not at all, may already be active and receive writes, which the store-gateways don't
-				// have yet, so skipping would silently return incomplete results. This also fails the query for a
-				// drained compartment whose partitions have been deleted from the ring.
-				if errors.Is(err, ring.ErrEmptyRing) && partitionRing.PartitionsCount() > 0 && len(partitionRing.InactivePartitionIDs()) == partitionRing.PartitionsCount() {
-					continue
+				// Skip a compartment whose partitions are all inactive and filtered out by the lookback period, for
+				// example a drained one: the store-gateways have its data. Any other empty ring fails the query,
+				// because this distributor may lag behind the ring and the new partitions of a compartment may
+				// already receive writes that only the ingesters have. The ring is read after the shuffle shard, so
+				// its state is never older than the shard's.
+				if errors.Is(err, ring.ErrEmptyRing) {
+					partitionRing := d.partitionInstanceRings.Get(c).PartitionRing()
+					if partitionRing.PartitionsCount() > 0 && len(partitionRing.InactivePartitionIDs()) == partitionRing.PartitionsCount() {
+						continue
+					}
 				}
 				if err != nil {
 					return nil, errors.Wrapf(err, "read compartment %d", c)
