@@ -146,26 +146,69 @@ func (r *pagedPostingsTable) PostingsOffset(ctx context.Context, name, value str
 	if g == nil {
 		return index.Range{}, false, nil
 	}
-	pi := 0
-	if len(g.pages) > 1 {
-		if !strings.HasPrefix(value, g.prefix) {
-			return index.Range{}, false, nil
-		}
-		suffix := value[len(g.prefix):]
-		pi = sort.Search(len(g.pages), func(i int) bool { return g.fence(i) >= suffix })
-		if pi == len(g.pages) {
-			return index.Range{}, false, nil
-		}
+	pi := g.valuePage(value)
+	if pi == len(g.pages) {
+		return index.Range{}, false, nil
 	}
 	p, err := r.load(ctx, g, pi)
 	if err != nil {
 		return index.Range{}, false, err
 	}
+	return r.lookupValue(&p, value)
+}
+
+// PostingsBatchReader optionally resolves exact values in one pass over the candidate pages.
+// Results are sorted by value and omit missing values. If unsupported, use individual lookups.
+type PostingsBatchReader interface {
+	PostingsOffsetsForValues(ctx context.Context, name string, values []string) (offsets []PostingListOffset, supported bool, err error)
+}
+
+func (r *pagedPostingsTable) PostingsOffsetsForValues(ctx context.Context, name string, values []string) ([]PostingListOffset, bool, error) {
+	g := r.groups[name]
+	if g == nil || len(values) == 0 {
+		return nil, true, ctx.Err()
+	}
+	// Sort by value so each page is loaded once and can be discarded before loading the next.
+	if !slices.IsSorted(values) {
+		values = slices.Clone(values)
+		slices.Sort(values)
+	}
+	var page postingsPage
+	last := -1
+	result := make([]PostingListOffset, 0, len(values))
+	for _, value := range values {
+		if err := ctx.Err(); err != nil {
+			return nil, true, err
+		}
+		pi := g.valuePage(value)
+		if pi == len(g.pages) {
+			continue
+		}
+		if pi != last {
+			var err error
+			page, err = r.load(ctx, g, pi)
+			if err != nil {
+				return nil, true, err
+			}
+			last = pi
+		}
+		off, found, err := r.lookupValue(&page, value)
+		if err != nil {
+			return nil, true, err
+		}
+		if found {
+			result = append(result, PostingListOffset{LabelValue: value, Off: off})
+		}
+	}
+	return result, true, nil
+}
+
+func (r *pagedPostingsTable) lookupValue(p *postingsPage, value string) (index.Range, bool, error) {
 	i := sort.Search(p.count, func(i int) bool { return p.value(i) >= value })
 	if i == p.count || p.value(i) != value {
 		return index.Range{}, false, nil
 	}
-	rng, err := r.entryRange(i, &p)
+	rng, err := r.entryRange(i, p)
 	return rng, err == nil, err
 }
 

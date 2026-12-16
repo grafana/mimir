@@ -52,6 +52,8 @@ func TestV4PostingsEstimates(t *testing.T) {
 	cancel()
 	_, _, err := r.EstimatePostings(ctx, "pod", "", nil)
 	require.ErrorIs(t, err, context.Canceled)
+	_, _, err = r.PostingsOffsetsForValues(ctx, "pod", []string{"pod-0001", "pod-0032"})
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestV4PostingsPageReadCounts(t *testing.T) {
@@ -140,6 +142,14 @@ func TestV4PostingsScanBatchCorruption(t *testing.T) {
 	require.NoError(t, bucket.Upload(t.Context(), object, bytes.NewReader(data)))
 	_, err = r.LabelValuesOffsets(t.Context(), "pod", "", nil)
 	require.ErrorIs(t, err, encoding.ErrInvalidChecksum)
+
+	// A corrupt second page must fail the entire batch, even if the first page matched.
+	values := []string{"pod-0032", "pod-0001"}
+	offsets, supported, err := r.PostingsOffsetsForValues(t.Context(), "pod", values)
+	require.True(t, supported)
+	require.ErrorIs(t, err, encoding.ErrInvalidChecksum)
+	require.Nil(t, offsets)
+	require.Equal(t, []string{"pod-0032", "pod-0001"}, values)
 }
 
 func TestV4PostingsEnumerationOwnership(t *testing.T) {

@@ -508,3 +508,11 @@ func (r *StreamBinaryReader) EstimatePostings(ctx context.Context, name, prefix 
 	}
 	return streamindex.PostingsEstimate{}, false, ctx.Err()
 }
+
+// PostingsOffsetsForValues batches exact lookups when the underlying table supports it.
+func (r *StreamBinaryReader) PostingsOffsetsForValues(ctx context.Context, name string, values []string) ([]streamindex.PostingListOffset, bool, error) {
+	if batch, ok := r.postingsOffsetTable.(streamindex.PostingsBatchReader); ok {
+		return batch.PostingsOffsetsForValues(ctx, name, values)
+	}
+	return nil, false, ctx.Err()
+}

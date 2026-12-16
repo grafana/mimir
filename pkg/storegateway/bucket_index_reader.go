@@ -358,8 +358,8 @@ func toPostingGroups(ctx context.Context, ms []*labels.Matcher, indexhdr indexhe
 
 		// Within the lazy/non-lazy groups we sort by the number of keys they have.
 		// The idea is that groups with fewer keys are more likely to match no actual series.
-		if len(a.keys) != len(b.keys) {
-			return len(a.keys) - len(b.keys)
+		if len(a.values) != len(b.values) {
+			return len(a.values) - len(b.values)
 		}
 
 		// Sort by label name to make this a deterministic-ish sort.
