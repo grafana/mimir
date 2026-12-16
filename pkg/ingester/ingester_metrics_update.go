@@ -113,21 +113,7 @@ func (i *Ingester) updateActiveSeries(now time.Time) {
 				// we don't want to trigger a staleness NaN in the metrics.
 				oldMatcherNames = userDB.activeSeries.CurrentMatcherNames()
 			}
-			idx := mustIndex(userDB.Head())
-			userDB.activeSeries.ReloadSeriesConfig(
-				newMatchers,
-				newCostAttributionActiveSeriesTracker,
-				matchersChanged, catChanged, idx,
-			)
-			_ = idx.Close()
-			if userDB.nativeActive != nil {
-				if matchersChanged {
-					userDB.nativeActive.SetActiveTrackers(newMatchers)
-				}
-				if catChanged {
-					userDB.setCostAttribution(newCostAttributionActiveSeriesTracker)
-				}
-			}
+			userDB.reloadActiveSeriesConfig(newMatchers, newCostAttributionActiveSeriesTracker, matchersChanged, catChanged)
 		}
 
 		counts := userDB.activeSeriesCounts(now)

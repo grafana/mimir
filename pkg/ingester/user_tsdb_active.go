@@ -7,6 +7,8 @@ import (
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/chunks"
+	"go.uber.org/atomic"
 
 	"github.com/grafana/mimir/pkg/costattribution"
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
@@ -58,37 +60,87 @@ type trackerCounts struct {
 	Total, NativeHistograms, NativeHistogramBuckets int
 }
 
-// trackerActive reports whether the tracker, not the engine, tells the tenant's active series: it does for an engine
-// that doesn't keep them.
-func (u *userTSDB) trackerActive() bool {
-	// Without active series metrics nothing is active, which the tracker, that isn't fed, says.
-	return u.nativeActive == nil || !u.cfg.ActiveSeriesMetrics.Enabled
+type activeSeriesTracking interface {
+	activeSeriesCounts(now time.Time) activeCounts
+	activeSeriesTotal(now time.Time) int
+	activeRefs(now time.Time) activeseries.ActiveRefs
 }
 
-// activeCutoff is when a series has to have been ingested to be active, as of the last update of the active series,
-// or of now before the first: the tracker only drops the series that went idle when an update purges it, so until the
-// next one it still has those that went idle since.
-func (u *userTSDB) activeCutoff(now time.Time) time.Time {
-	if asOf := u.activeAsOf.Load(); asOf != 0 {
-		now = time.Unix(0, asOf)
-	}
-	return now.Add(-u.cfg.ActiveSeriesMetrics.IdleTimeout)
-}
-
-// activeSeriesCounts returns the active series at now, after the tracker purged the ones that aren't any more.
-func (u *userTSDB) activeSeriesCounts(now time.Time) activeCounts {
-	if !u.trackerActive() {
-		// A purge as of an earlier time than the last doesn't bring back the series the last dropped.
-		for asOf := u.activeAsOf.Load(); now.UnixNano() > asOf && !u.activeAsOf.CompareAndSwap(asOf, now.UnixNano()); {
-			asOf = u.activeAsOf.Load()
+func (u *userTSDB) initActiveSeries(head engineHead, matchers *asmodel.Matchers, cost *costattribution.ActiveSeriesTracker) {
+	u.nativeActive, _ = head.(activeSeriesHead)
+	if u.nativeActive != nil {
+		u.nativeActive.SetActiveTrackers(matchers)
+		u.setCostAttribution(cost)
+		if u.cfg.ActiveSeriesMetrics.Enabled {
+			u.activeSeriesTracking = &headActiveSeries{head: u.nativeActive, idleTimeout: u.cfg.ActiveSeriesMetrics.IdleTimeout}
+			return
 		}
-		return u.nativeActive.ActiveSeries(u.activeCutoff(now))
+	} else if u.cfg.ActiveSeriesMetrics.Enabled {
+		u.ingestTracker = u.activeSeries
 	}
+	// With metrics disabled, reads must see an empty tracker even if the head records activity.
+	u.activeSeriesTracking = trackerActiveSeries{head: head, tracker: u.activeSeries}
+}
+
+func (u *userTSDB) reloadActiveSeriesConfig(matchers *asmodel.Matchers, cost *costattribution.ActiveSeriesTracker, matchersChanged, costChanged bool) {
 	idx := mustIndex(u.Head())
-	u.activeSeries.Purge(now, idx)
+	u.activeSeries.ReloadSeriesConfig(matchers, cost, matchersChanged, costChanged, idx)
+	_ = idx.Close()
+	if u.nativeActive == nil {
+		return
+	}
+	if matchersChanged {
+		u.nativeActive.SetActiveTrackers(matchers)
+	}
+	if costChanged {
+		u.setCostAttribution(cost)
+	}
+}
+
+func (u *userTSDB) deactivateAllSeries() {
+	u.activeSeries.Clear()
+	if u.nativeActive != nil {
+		u.nativeActive.DeactivateAll()
+	}
+}
+
+func (u *userTSDB) deactivateNonOwnedSeries(head engineHead, nonOwned map[storage.SeriesRef]struct{}) int {
+	if u.nativeActive != nil {
+		// Defer head mutations until Ownership releases its locks.
+		var refs []storage.SeriesRef
+		count := head.Ownership(u.ownedTokenRanges, func(ref storage.SeriesRef) {
+			refs = append(refs, ref)
+			if nonOwned != nil {
+				nonOwned[ref] = struct{}{}
+			}
+		})
+		if len(refs) > 0 {
+			u.nativeActive.DeactivateSeries(refs)
+		}
+		return count
+	}
+
+	idx := mustIndex(head)
+	defer idx.Close()
+	return head.Ownership(u.ownedTokenRanges, func(ref storage.SeriesRef) {
+		u.activeSeries.Delete(chunks.HeadSeriesRef(ref), idx)
+		if nonOwned != nil {
+			nonOwned[ref] = struct{}{}
+		}
+	})
+}
+
+type trackerActiveSeries struct {
+	head    engineHead
+	tracker *activeseries.ActiveSeries
+}
+
+func (t trackerActiveSeries) activeSeriesCounts(now time.Time) activeCounts {
+	idx := mustIndex(t.head)
+	t.tracker.Purge(now, idx)
 	_ = idx.Close()
 
-	total, matching, otlp, histograms, matchingHistograms, buckets, matchingBuckets := u.activeSeries.ActiveWithMatchers()
+	total, matching, otlp, histograms, matchingHistograms, buckets, matchingBuckets := t.tracker.ActiveWithMatchers()
 	counts := activeCounts{Total: total, OTLP: otlp, NativeHistograms: histograms, NativeHistogramBuckets: buckets, Trackers: make([]trackerCounts, len(matching))}
 	for i := range matching {
 		counts.Trackers[i] = trackerCounts{Total: matching[i], NativeHistograms: matchingHistograms[i], NativeHistogramBuckets: matchingBuckets[i]}
@@ -96,19 +148,41 @@ func (u *userTSDB) activeSeriesCounts(now time.Time) activeCounts {
 	return counts
 }
 
-// activeSeriesTotal returns how many series are active, as of the tracker's last purge when it answers.
-func (u *userTSDB) activeSeriesTotal(now time.Time) int {
-	if !u.trackerActive() {
-		return u.nativeActive.ActiveSeries(u.activeCutoff(now)).Total
-	}
-	total, _, _, _ := u.activeSeries.Active()
+func (t trackerActiveSeries) activeSeriesTotal(time.Time) int {
+	total, _, _, _ := t.tracker.Active()
 	return total
 }
 
-// activeRefs tells which series are active.
-func (u *userTSDB) activeRefs(now time.Time) activeseries.ActiveRefs {
-	if !u.trackerActive() {
-		return u.nativeActive.ActiveRefs(u.activeCutoff(now))
+func (t trackerActiveSeries) activeRefs(time.Time) activeseries.ActiveRefs {
+	return t.tracker
+}
+
+type headActiveSeries struct {
+	head        activeSeriesHead
+	idleTimeout time.Duration
+	activeAsOf  atomic.Int64
+}
+
+// Keep idle series visible until the next purge, matching the tracker.
+func (h *headActiveSeries) activeCutoff(now time.Time) time.Time {
+	if asOf := h.activeAsOf.Load(); asOf != 0 {
+		now = time.Unix(0, asOf)
 	}
-	return u.activeSeries
+	return now.Add(-h.idleTimeout)
+}
+
+func (h *headActiveSeries) activeSeriesCounts(now time.Time) activeCounts {
+	// An earlier purge must not bring back series that already expired.
+	for asOf := h.activeAsOf.Load(); now.UnixNano() > asOf && !h.activeAsOf.CompareAndSwap(asOf, now.UnixNano()); {
+		asOf = h.activeAsOf.Load()
+	}
+	return h.head.ActiveSeries(h.activeCutoff(now))
+}
+
+func (h *headActiveSeries) activeSeriesTotal(now time.Time) int {
+	return h.head.ActiveSeries(h.activeCutoff(now)).Total
+}
+
+func (h *headActiveSeries) activeRefs(now time.Time) activeseries.ActiveRefs {
+	return h.head.ActiveRefs(h.activeCutoff(now))
 }

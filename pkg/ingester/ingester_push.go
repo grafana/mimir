@@ -437,11 +437,6 @@ func (i *Ingester) pushWithCleanup(ctx context.Context, db *userTSDB, req pushRe
 		)
 	)
 
-	var activeSeries *activeseries.ActiveSeries
-	if i.cfg.ActiveSeriesMetrics.Enabled && db.trackerActive() {
-		activeSeries = db.activeSeries
-	}
-
 	source := req.source()
 	if err := req.ingest(&ingestContext{
 		Context:            ctx,
@@ -451,7 +446,7 @@ func (i *Ingester) pushWithCleanup(ctx context.Context, db *userTSDB, req pushRe
 		stats:              &stats,
 		errProcessor:       &errProcessor,
 		updateFirstPartial: updateFirstPartial,
-		activeSeries:       activeSeries,
+		activeSeries:       db.ingestTracker,
 		isOTLP:             source == mimirpb.OTLP,
 	}, db.engine()); err != nil {
 		return wrapOrAnnotateWithUser(err, userID)
