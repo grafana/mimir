@@ -42,7 +42,7 @@ func TestSplitAndMergeCompactorFactory_IndexFormat(t *testing.T) {
 				require.NoError(t, err)
 				inputs = append(inputs, filepath.Join(dir, id.String()))
 			}
-			// Changing the runtime limit changes the next job, including rewriting V4 inputs back to V2.
+			// Selecting the compactor again picks up the new limit, including rewriting V4 inputs back to V2.
 			for _, version := range []int{index.FormatV4, index.FormatV2} {
 				cfgProvider.indexFormatVersions[tenant] = version
 				outputDir := t.TempDir()
