@@ -1109,3 +1109,297 @@ func (b realByteSliceForTest) Range(s, e int) []byte { return b[s:e] }
 func (b realByteSliceForTest) Sub(s, e int) index.ByteSlice {
 	return b[s:e]
 }
+
+func TestDecodePostingsV4Paged_CoalescingReducesRetainedCapacity(t *testing.T) {
+	// High-cardinality fixture with 2 labels x 256 pages (512 spans total, well below
+	// postingsV4MaxPreallocSpans) so coalescing must avoid preallocating from uncoalesced counts.
+	const (
+		numPages     = 256
+		entriesPerPg = 32
+	)
+	pad := strings.Repeat("x", 40)
+	makePages := func(prefix string) [][]string {
+		pages := make([][]string, numPages)
+		for p := range numPages {
+			vals := make([]string, entriesPerPg)
+			for i := range entriesPerPg {
+				vals[i] = fmt.Sprintf("%s%06d-%s", prefix, p*entriesPerPg+i, pad)
+			}
+			pages[p] = vals
+		}
+		return pages
+	}
+
+	podPages := makePages("pod-")
+	reqPages := makePages("req-")
+	syms := []string{"env", "pod", "req"}
+	_, symTable := buildSyntheticV4Symbols(t, syms)
+	img, postStart, tableOrigin, dirOff, dirSize, ranges := buildSyntheticPPOT0002([]syntheticV4Group{
+		{name: "env", commonPrefix: "", pages: [][]string{{"prod"}}},
+		{name: "pod", commonPrefix: "pod-", pages: podPages},
+		{name: "req", commonPrefix: "req-", pages: reqPages},
+	})
+	dirRel := dirOff - tableOrigin
+
+	var sec2 bytes.Buffer
+	summary, err := EncodePostingsV4PagedFromPPOT(t.Context(), &sec2, PostingsV4EncodeOptions{
+		DirReader:           bytes.NewReader(img[dirRel : dirRel+dirSize]),
+		DirSize:             dirSize,
+		PostingsStart:       postStart,
+		PostingsTableOrigin: tableOrigin,
+		DirOffsetInTSDB:     dirOff,
+		TargetSampleFactor:  32,
+		PageReader: func(_ context.Context, rel, sz uint64) ([]byte, error) {
+			return img[rel : rel+sz], nil
+		},
+		StrictPage0:  true,
+		SymbolsTable: symTable,
+	})
+	require.NoError(t, err)
+	sec2Bytes := sec2.Bytes()
+
+	decodeWith := func(sampling SamplingConfig, compressed bool) *SparsePostingsDirectoryV4 {
+		t.Helper()
+		dir, _, decoded, err := DecodePostingsV4Paged(bufio.NewReader(bytes.NewReader(sec2Bytes)), PostingsV4DecodeParams{
+			UncompressedLen:          uint64(len(sec2Bytes)),
+			Compressed:               compressed,
+			SymbolCount:              uint32(len(syms)),
+			PostingsSamplingFactor:   summary.PostingsSamplingFactor,
+			TSDBPostingsOffset:       postStart,
+			TSDBPostingsEndOffset:    tableOrigin,
+			GroupCount:               summary.GroupCount,
+			TotalSpans:               summary.TotalSpans,
+			TotalUnpackedStringBytes: summary.TotalUnpackedStringBytes,
+			PagesEndRelOffset:        summary.PagesEndRelOffset,
+		}, sampling)
+		require.NoError(t, err)
+		require.Equal(t, uint64(len(sec2Bytes)), decoded)
+		return dir
+	}
+
+	uncapped := decodeWith(SamplingConfig{Factor: 32}, false)
+	require.Nil(t, uncapped.spanPageCounts)
+	require.Equal(t, int(summary.TotalSpans), len(uncapped.spanPageRelEnds))
+
+	for _, tc := range []struct {
+		name       string
+		sampling   SamplingConfig
+		compressed bool
+	}{
+		{name: "factor_increase_uncompressed", sampling: SamplingConfig{Factor: 512}, compressed: false},
+		{name: "factor_increase_compressed", sampling: SamplingConfig{Factor: 512}, compressed: true},
+		{name: "cardinality_threshold_uncompressed", sampling: SamplingConfig{Factor: 32, CardinalityThreshold: 256}, compressed: false},
+		{name: "cardinality_threshold_compressed", sampling: SamplingConfig{Factor: 32, CardinalityThreshold: 256}, compressed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coalesced := decodeWith(tc.sampling, tc.compressed)
+			require.NotNil(t, coalesced.spanPageCounts)
+			require.Equal(t, len(coalesced.spanPageRelEnds), len(coalesced.spanPageCounts))
+
+			// Backing-array capacities must shrink substantially rather than retaining uncoalesced capacity.
+			require.Less(t, cap(coalesced.stringBlob), cap(uncapped.stringBlob)/2)
+			require.Less(t, cap(coalesced.blobEnds), cap(uncapped.blobEnds)/2)
+			require.Less(t, cap(coalesced.spanPageRelEnds), cap(uncapped.spanPageRelEnds)/2)
+			require.Less(t, cap(coalesced.spanPostingsRelEnds), cap(uncapped.spanPostingsRelEnds)/2)
+
+			// Verify identical lookup, batch lookup, enumeration, and estimation behavior against ground truth.
+			tbl, err := NewPostingsOffsetsTableV4FromDirectory(&countingRangeFactory{data: img}, 0, tableOrigin, coalesced)
+			require.NoError(t, err)
+			uncappedTbl, err := NewPostingsOffsetsTableV4FromDirectory(&countingRangeFactory{data: img}, 0, tableOrigin, uncapped)
+			require.NoError(t, err)
+
+			sampleVals := []string{podPages[0][0], podPages[127][15], podPages[255][entriesPerPg-1]}
+			for _, v := range sampleVals {
+				got, found, err := tbl.PostingsOffset(t.Context(), "pod", v)
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, ranges["pod"][v], got)
+			}
+			_, found, err := tbl.PostingsOffset(t.Context(), "pod", "pod-999999")
+			require.NoError(t, err)
+			require.False(t, found)
+
+			batch, supported, err := tbl.(PostingsBatchReader).PostingsOffsetsForValues(t.Context(), "pod", sampleVals)
+			require.NoError(t, err)
+			require.True(t, supported)
+			require.Len(t, batch, len(sampleVals))
+			for i, v := range sampleVals {
+				require.Equal(t, v, batch[i].LabelValue)
+				require.Equal(t, ranges["pod"][v], batch[i].Off)
+			}
+
+			gotPrefix, err := tbl.LabelValuesOffsets(t.Context(), "req", "req-0001", nil)
+			require.NoError(t, err)
+			wantPrefix, err := uncappedTbl.LabelValuesOffsets(t.Context(), "req", "req-0001", nil)
+			require.NoError(t, err)
+			require.Equal(t, wantPrefix, gotPrefix)
+
+			estCoalesced, supported, err := tbl.(PostingsEstimator).EstimatePostings(t.Context(), "pod", "pod-000", nil)
+			require.NoError(t, err)
+			require.True(t, supported)
+			estUncapped, _, err := uncappedTbl.(PostingsEstimator).EstimatePostings(t.Context(), "pod", "pod-000", nil)
+			require.NoError(t, err)
+			// Coalescing can only widen or match span coverage, never underestimate pages or bytes.
+			require.GreaterOrEqual(t, estCoalesced.Pages, estUncapped.Pages)
+			require.GreaterOrEqual(t, estCoalesced.PostingsBytes, estUncapped.PostingsBytes)
+		})
+	}
+}
+
+func TestDecodePostingsV4Paged_ExactPreallocWhenCoalescingCannotTrigger(t *testing.T) {
+	// Protects small/below-threshold blocks from unnecessary reallocations when CardinalityThreshold
+	// is enabled globally or when Factor increases on a 1-span directory.
+	buildSec2 := func(t *testing.T, numPages int, targetFactor int) ([]byte, PostingsV4EncodeSummary, int) {
+		t.Helper()
+		pages := make([][]string, numPages)
+		for p := range numPages {
+			pages[p] = []string{fmt.Sprintf("v-%04d-a", p), fmt.Sprintf("v-%04d-b", p)}
+		}
+		syms := []string{"lbl"}
+		_, symTable := buildSyntheticV4Symbols(t, syms)
+		img, postStart, tableOrigin, dirOff, dirSize, _ := buildSyntheticPPOT0002([]syntheticV4Group{
+			{name: "lbl", commonPrefix: "v-", pages: pages},
+		})
+		dirRel := dirOff - tableOrigin
+		var sec2 bytes.Buffer
+		summary, err := EncodePostingsV4PagedFromPPOT(t.Context(), &sec2, PostingsV4EncodeOptions{
+			DirReader:           bytes.NewReader(img[dirRel : dirRel+dirSize]),
+			DirSize:             dirSize,
+			PostingsStart:       postStart,
+			PostingsTableOrigin: tableOrigin,
+			DirOffsetInTSDB:     dirOff,
+			TargetSampleFactor:  targetFactor,
+			PageReader: func(_ context.Context, rel, sz uint64) ([]byte, error) {
+				return img[rel : rel+sz], nil
+			},
+			StrictPage0:  true,
+			SymbolsTable: symTable,
+		})
+		require.NoError(t, err)
+		return sec2.Bytes(), summary, len(syms)
+	}
+
+	t.Run("threshold_above_total_spans_keeps_exact_prealloc", func(t *testing.T) {
+		sec2Bytes, summary, symCount := buildSec2(t, 16, 32)
+		dir, _, _, err := DecodePostingsV4Paged(bufio.NewReader(bytes.NewReader(sec2Bytes)), PostingsV4DecodeParams{
+			UncompressedLen:          uint64(len(sec2Bytes)),
+			SymbolCount:              uint32(symCount),
+			PostingsSamplingFactor:   summary.PostingsSamplingFactor,
+			TSDBPostingsOffset:       64,
+			TSDBPostingsEndOffset:    64 + 16*2*16,
+			GroupCount:               summary.GroupCount,
+			TotalSpans:               summary.TotalSpans,
+			TotalUnpackedStringBytes: summary.TotalUnpackedStringBytes,
+			PagesEndRelOffset:        summary.PagesEndRelOffset,
+		}, SamplingConfig{Factor: 32, CardinalityThreshold: 100_000})
+		require.NoError(t, err)
+		require.Nil(t, dir.spanPageCounts)
+		require.Equal(t, len(dir.stringBlob), cap(dir.stringBlob))
+		require.Equal(t, len(dir.blobEnds), cap(dir.blobEnds))
+		require.Equal(t, len(dir.spanPageRelEnds), cap(dir.spanPageRelEnds))
+		require.Equal(t, len(dir.spanPostingsRelEnds), cap(dir.spanPostingsRelEnds))
+	})
+
+	t.Run("single_span_build_time_coalesced_backfills_page_counts_exact", func(t *testing.T) {
+		// 4 pages (8 entries) build-time coalesced with TargetSampleFactor=64 produces SpanCount=1
+		// with ExplicitPageCounts=true and PageCount=4, exercising remGroupSpans == 0 backfill.
+		sec2Bytes, summary, symCount := buildSec2(t, 4, 64)
+		require.Equal(t, uint32(1), summary.TotalSpans)
+		dir, _, _, err := DecodePostingsV4Paged(bufio.NewReader(bytes.NewReader(sec2Bytes)), PostingsV4DecodeParams{
+			UncompressedLen:          uint64(len(sec2Bytes)),
+			SymbolCount:              uint32(symCount),
+			PostingsSamplingFactor:   summary.PostingsSamplingFactor,
+			TSDBPostingsOffset:       64,
+			TSDBPostingsEndOffset:    64 + 4*2*16,
+			GroupCount:               summary.GroupCount,
+			TotalSpans:               summary.TotalSpans,
+			TotalUnpackedStringBytes: summary.TotalUnpackedStringBytes,
+			PagesEndRelOffset:        summary.PagesEndRelOffset,
+		}, SamplingConfig{Factor: 256})
+		require.NoError(t, err)
+		require.Equal(t, []uint32{4}, dir.spanPageCounts)
+		require.Equal(t, len(dir.spanPageCounts), cap(dir.spanPageCounts))
+		require.Equal(t, len(dir.stringBlob), cap(dir.stringBlob))
+		require.Equal(t, len(dir.spanPageRelEnds), cap(dir.spanPageRelEnds))
+	})
+}
+
+func TestDecodePostingsV4Paged_BoundsGuards(t *testing.T) {
+	// Guards against crafted uncompressed headers claiming impossible counts or lengths
+	// that would otherwise trigger multi-gigabyte allocations or integer overflows.
+	var groupHeaderWithImpossibleSpanBytes bytes.Buffer
+	{
+		// Single group with pageWidth=4 (code 2), postWidth=4 (code 2), hasUpperFences=true => minSpanBytes=10,
+		// spanCount=10 requires 100 bytes, exceeding the 20 trailing bytes in UncompressedLen.
+		flags := postingsV4FlagHasUpperFences | (2 << postingsV4FlagPageWidthShift) | (2 << postingsV4FlagPostWidthShift)
+		groupHeaderWithImpossibleSpanBytes.WriteByte(flags)
+		groupHeaderWithImpossibleSpanBytes.WriteByte(0) // empty name
+		var be32 [4]byte
+		binary.BigEndian.PutUint32(be32[:], 10) // grpEntries
+		groupHeaderWithImpossibleSpanBytes.Write(be32[:])
+		binary.BigEndian.PutUint32(be32[:], 10) // grpPages
+		groupHeaderWithImpossibleSpanBytes.Write(be32[:])
+		binary.BigEndian.PutUint32(be32[:], 10) // spanCount
+		groupHeaderWithImpossibleSpanBytes.Write(be32[:])
+		var uv [binary.MaxVarintLen64]byte
+		groupHeaderWithImpossibleSpanBytes.Write(uv[:binary.PutUvarint(uv[:], 0)])     // pageStartGap
+		groupHeaderWithImpossibleSpanBytes.Write(uv[:binary.PutUvarint(uv[:], 10*33)]) // groupPageBytes
+		groupHeaderWithImpossibleSpanBytes.Write(uv[:binary.PutUvarint(uv[:], 0)])     // postingsStartGap
+		groupHeaderWithImpossibleSpanBytes.Write(uv[:binary.PutUvarint(uv[:], 10*8)])  // groupPostingsBytes
+		groupHeaderWithImpossibleSpanBytes.WriteByte(0)                                // empty commonPrefix
+		groupHeaderWithImpossibleSpanBytes.Write(make([]byte, 20))                     // fewer than 10*10 bytes
+	}
+
+	for _, tc := range []struct {
+		name   string
+		params PostingsV4DecodeParams
+		raw    []byte
+	}{
+		{
+			name: "uncompressed_len_exceeds_max_int",
+			params: PostingsV4DecodeParams{
+				UncompressedLen:        uint64(math.MaxInt),
+				PostingsSamplingFactor: 32,
+				GroupCount:             1,
+			},
+		},
+		{
+			name: "total_spans_exceeds_uncompressed_len",
+			params: PostingsV4DecodeParams{
+				UncompressedLen:        64,
+				PostingsSamplingFactor: 32,
+				GroupCount:             1,
+				TotalSpans:             10_000_000,
+			},
+		},
+		{
+			name: "huge_unpacked_string_bytes_on_small_uncompressed_section",
+			params: PostingsV4DecodeParams{
+				UncompressedLen:          32,
+				PostingsSamplingFactor:   32,
+				GroupCount:               1,
+				TotalSpans:               1,
+				TotalUnpackedStringBytes: math.MaxUint64,
+			},
+		},
+		{
+			name: "per_group_span_count_exceeds_remaining_bytes",
+			params: PostingsV4DecodeParams{
+				UncompressedLen:          uint64(groupHeaderWithImpossibleSpanBytes.Len()),
+				PostingsSamplingFactor:   32,
+				TSDBPostingsOffset:       64,
+				TSDBPostingsEndOffset:    64 + 10*8,
+				GroupCount:               1,
+				TotalSpans:               10,
+				TotalUnpackedStringBytes: 0,
+				PagesEndRelOffset:        postingsV4HeaderLen + 10*33,
+			},
+			raw: groupHeaderWithImpossibleSpanBytes.Bytes(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, err := DecodePostingsV4Paged(bufio.NewReader(bytes.NewReader(tc.raw)), tc.params, SamplingConfig{Factor: 32})
+			require.ErrorIs(t, err, streamencoding.ErrInvalidSize)
+		})
+	}
+}
