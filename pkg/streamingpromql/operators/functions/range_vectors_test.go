@@ -45,6 +45,13 @@ func Test_resetsChanges_Floats(t *testing.T) {
 			expectedResets:  1,
 			expectedChanges: 3,
 		},
+		"NaN between a value and a lower value": {
+			// The first float after the NaNs is compared with the NaN before it, not with the last float before the
+			// NaNs, so it is not a reset even though it is less than 1.
+			values:          []float64{1, math.NaN(), math.NaN(), 0.5, 0.1},
+			expectedResets:  1,
+			expectedChanges: 3,
+		},
 		"infinite values": {
 			values:          []float64{math.Inf(1), math.Inf(1), 1, math.Inf(-1), math.Inf(-1)},
 			expectedResets:  2,
