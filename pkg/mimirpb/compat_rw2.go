@@ -24,6 +24,15 @@ var (
 	errorInvalidFirstSymbol           = errors.New("proto: Remote Write 2.0 symbols must start with empty string")
 )
 
+// RW2Symbols holds per-record symbols in wire order. Duplicate symbols keep their own references.
+type RW2Symbols []string
+
+// AppendBorrowed appends a symbol without copying it, just like WriteRequest.Unmarshal.
+// The caller must keep the record immutable until all references to its symbols are released.
+func (s *RW2Symbols) AppendBorrowed(body []byte) {
+	*s = append(*s, yoloString(body))
+}
+
 // rw2SymbolPageSize is the size of each page in bits.
 const rw2SymbolPageSize = 16
 
