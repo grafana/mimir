@@ -38,7 +38,8 @@ type prometheusEngineFactory struct {
 
 func (prometheusEngineFactory) SupportsDirectIngest() bool { return false }
 
-func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngine, activeSeriesHead, error) {
+func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngine, error) {
+	opts.initActiveSeries()
 	userDB := opts.userDB
 	cfg := &userDB.cfg.BlocksStorageConfig.TSDB
 	engine := &prometheusEngine{
@@ -49,16 +50,20 @@ func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngin
 	opts.tsdb.BlocksToDelete = engine.blocksToDelete
 	db, err := tsdb.Open(opts.dir, util_log.SlogFromGoKit(opts.logger), opts.registry, opts.tsdb, nil)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to open TSDB: %s: %w", opts.dir, err)
+		return nil, fmt.Errorf("failed to open TSDB: %s: %w", opts.dir, err)
 	}
 
 	db.DisableCompactions() // The ingester schedules compaction across tenants.
 	engine.db = db
+	userDB.activeSeriesTracking = trackerActiveSeries{head: engine.Head(), tracker: userDB.activeSeries}
+	if userDB.cfg.ActiveSeriesMetrics.Enabled {
+		userDB.ingestTracker = userDB.activeSeries
+	}
 
 	level.Info(opts.logger).Log("msg", "Running compaction after WAL replay")
 	// Finish initialization even if the request that opened the tenant is canceled.
 	if err := engine.Compact(context.Background()); err != nil {
-		return nil, nil, errors.Join(fmt.Errorf("failed to compact TSDB: %s: %w", opts.dir, err), engine.Close())
+		return nil, errors.Join(fmt.Errorf("failed to compact TSDB: %s: %w", opts.dir, err), engine.Close())
 	}
 
 	// Keep the head cache available for metric invalidation on writes.
@@ -76,7 +81,7 @@ func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngin
 
 	// TSDB can call blocksToDelete in the background. Wait until the shipper and its cache are ready.
 	engine.blockDeletionReady.Store(true)
-	return engine, nil, nil
+	return engine, nil
 }
 
 type prometheusEngine struct {

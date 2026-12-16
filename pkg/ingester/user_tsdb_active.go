@@ -18,6 +18,8 @@ import (
 // activeSeriesHead is implemented by an engine that keeps which series are active in its series, from the samples it
 // ingests, so the ingester's tracker, a map of every series, isn't needed to answer for it.
 type activeSeriesHead interface {
+	engineHead
+
 	// ActiveSeries counts the series ingested at or after the cutoff.
 	ActiveSeries(cutoff time.Time) activeCounts
 	// SetActiveTrackers sets the custom trackers that ActiveSeries counts by.
@@ -67,20 +69,24 @@ type activeSeriesTracking interface {
 	activeRefs(now time.Time) activeseries.ActiveRefs
 }
 
-func (u *userTSDB) initActiveSeries(head activeSeriesHead, matchers *asmodel.Matchers, cost *costattribution.ActiveSeriesTracker) {
+// WAL replay can call PostDeletion before the engine opens.
+func (opts tenantEngineOpenOptions) initActiveSeries() *asmodel.Matchers {
+	u := opts.userDB
+	matchers := asmodel.NewMatchers(opts.limits.ActiveSeriesCustomTrackersConfig(u.userID))
+	u.activeSeries = activeseries.NewActiveSeries(matchers, u.cfg.ActiveSeriesMetrics.IdleTimeout, opts.costTracker)
+	return matchers
+}
+
+func (u *userTSDB) initNativeActiveSeries(head activeSeriesHead, matchers *asmodel.Matchers) {
 	u.nativeActive = head
-	if u.nativeActive != nil {
-		u.nativeActive.SetActiveTrackers(matchers)
-		u.setCostAttribution(cost)
-		if u.cfg.ActiveSeriesMetrics.Enabled {
-			u.activeSeriesTracking = &headActiveSeries{head: u.nativeActive, idleTimeout: u.cfg.ActiveSeriesMetrics.IdleTimeout}
-			return
-		}
-	} else if u.cfg.ActiveSeriesMetrics.Enabled {
-		u.ingestTracker = u.activeSeries
+	head.SetActiveTrackers(matchers)
+	u.setCostAttribution(u.activeSeries.CostAttributionTracker())
+	if u.cfg.ActiveSeriesMetrics.Enabled {
+		u.activeSeriesTracking = &headActiveSeries{head: head, idleTimeout: u.cfg.ActiveSeriesMetrics.IdleTimeout}
+		return
 	}
-	// With metrics disabled, reads must see an empty tracker even if the head records activity.
-	u.activeSeriesTracking = trackerActiveSeries{head: u.Head(), tracker: u.activeSeries}
+	// Disabled metrics must yield empty reads even if the head records activity.
+	u.activeSeriesTracking = trackerActiveSeries{head: head, tracker: u.activeSeries}
 }
 
 func (u *userTSDB) reloadActiveSeriesConfig(matchers *asmodel.Matchers, cost *costattribution.ActiveSeriesTracker, matchersChanged, costChanged bool) {

@@ -24,8 +24,9 @@ func TestNativeActiveSeriesUsesLastPurgeCutoff(t *testing.T) {
 	cfg.ActiveSeriesMetrics.Enabled = true
 	cfg.ActiveSeriesMetrics.IdleTimeout = time.Hour
 	head := &testNativeActiveHead{}
-	db := &userTSDB{cfg: &cfg}
-	db.initActiveSeries(head, nil, nil)
+	matchers := asmodel.NewMatchers(asmodel.CustomTrackersConfig{})
+	db := &userTSDB{cfg: &cfg, activeSeries: activeseries.NewActiveSeries(matchers, time.Hour, nil)}
+	db.initNativeActiveSeries(head, matchers)
 	require.Nil(t, db.ingestTracker)
 
 	require.Equal(t, 3, db.activeSeriesCounts(now).Total)
@@ -73,19 +74,14 @@ func (*testNativeActiveHead) Ownership(_ ring.TokenRanges, onNonOwned func(stora
 	return 3
 }
 
-func TestActiveSeriesTrackingSelection(t *testing.T) {
-	tracker := activeseries.NewActiveSeries(asmodel.NewMatchers(asmodel.CustomTrackersConfig{}), time.Minute, nil)
-	cfg := Config{}
-	db := &userTSDB{cfg: &cfg, db: &prometheusEngine{db: openActiveSeriesTestDB(t)}, activeSeries: tracker}
-	db.initActiveSeries(&testNativeActiveHead{}, nil, nil)
+func TestNativeActiveSeriesDisabled(t *testing.T) {
+	matchers := asmodel.NewMatchers(asmodel.CustomTrackersConfig{})
+	tracker := activeseries.NewActiveSeries(matchers, time.Minute, nil)
+	db := &userTSDB{cfg: &Config{}, activeSeries: tracker}
+	db.initNativeActiveSeries(&testNativeActiveHead{}, matchers)
 	require.Nil(t, db.ingestTracker)
 	require.Same(t, tracker, db.activeRefs(time.Now()))
 	require.Zero(t, db.activeSeriesTotal(time.Now()))
-
-	cfg.ActiveSeriesMetrics.Enabled = true
-	db.initActiveSeries(nil, nil, nil)
-	require.Same(t, tracker, db.ingestTracker)
-	require.Same(t, tracker, db.activeRefs(time.Now()))
 }
 
 func TestNativeActiveSeriesOwnership(t *testing.T) {
@@ -110,7 +106,7 @@ func TestNativeActiveSeriesConfigReload(t *testing.T) {
 		activeSeries: activeseries.NewActiveSeries(initial, time.Minute, cost),
 	}
 	db.cfg.ActiveSeriesMetrics.Enabled = true
-	db.initActiveSeries(head, initial, cost)
+	db.initNativeActiveSeries(head, initial)
 	require.Same(t, initial, head.matchers)
 	require.Same(t, cost, head.cost)
 

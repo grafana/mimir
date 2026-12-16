@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/thanos-io/objstore"
 
+	"github.com/grafana/mimir/pkg/costattribution"
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	mimir_storage "github.com/grafana/mimir/pkg/storage"
@@ -25,18 +26,18 @@ import (
 type tenantEngineFactory interface {
 	// SupportsDirectIngest lets the Kafka reader select record delivery before opening tenant databases.
 	SupportsDirectIngest() bool
-	// A nil active-series head selects the ingester's tracker.
-	open(tenantEngineOpenOptions) (tenantEngine, activeSeriesHead, error)
+	open(tenantEngineOpenOptions) (tenantEngine, error)
 }
 
 type tenantEngineOpenOptions struct {
-	userDB   *userTSDB
-	dir      string
-	logger   log.Logger
-	registry prometheus.Registerer
-	tsdb     *tsdb.Options
-	bucket   objstore.Bucket
-	limits   *validation.Overrides
+	costTracker *costattribution.ActiveSeriesTracker
+	userDB      *userTSDB
+	dir         string
+	logger      log.Logger
+	registry    prometheus.Registerer
+	tsdb        *tsdb.Options
+	bucket      objstore.Bucket
+	limits      *validation.Overrides
 }
 
 type tenantEngine interface {

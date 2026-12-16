@@ -25,8 +25,6 @@ import (
 	"github.com/prometheus/prometheus/tsdb"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/grafana/mimir/pkg/ingester/activeseries"
-	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
 	"github.com/grafana/mimir/pkg/ingester/lookupplan"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 	util_log "github.com/grafana/mimir/pkg/util/log"
@@ -124,7 +122,6 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 	userLogger := util_log.WithUserID(userID, i.logger)
 
 	blockRanges := i.cfg.BlocksStorageConfig.TSDB.BlockRanges.ToMilliseconds()
-	matchersConfig := i.limits.ActiveSeriesCustomTrackersConfig(userID)
 
 	initialLocalLimit := 0
 	if i.limiter != nil {
@@ -135,12 +132,9 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 		ownedSeriedStateShardSize = i.ownedSeriesService.ringStrategy.shardSizeForUser(userID)
 	}
 
-	trackerMatchers := asmodel.NewMatchers(matchersConfig)
-	costTracker := i.costAttributionMgr.ActiveSeriesTracker(userID)
 	userDB := &userTSDB{
 		cfg:                     &i.cfg,
 		userID:                  userID,
-		activeSeries:            activeseries.NewActiveSeries(trackerMatchers, i.cfg.ActiveSeriesMetrics.IdleTimeout, costTracker),
 		seriesInMetric:          newMetricCounter(i.limiter, i.cfg.getIgnoreSeriesLimitForMetricNamesMap()),
 		ingestedAPISamples:      util_math.NewEWMARate(0.2, i.cfg.RateUpdatePeriod),
 		ingestedRuleSamples:     util_math.NewEWMARate(0.2, i.cfg.RateUpdatePeriod),
@@ -209,14 +203,15 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 			return i.createBlockChunkQuerier(userID, b, mint, maxt)
 		},
 	}
-	engine, nativeActive, err := i.engineFactory.open(tenantEngineOpenOptions{
-		userDB:   userDB,
-		dir:      udir,
-		logger:   userLogger,
-		registry: tsdbPromReg,
-		tsdb:     tsdbOpts,
-		bucket:   i.bucket,
-		limits:   i.limits,
+	engine, err := i.engineFactory.open(tenantEngineOpenOptions{
+		costTracker: i.costAttributionMgr.ActiveSeriesTracker(userID),
+		userDB:      userDB,
+		dir:         udir,
+		logger:      userLogger,
+		registry:    tsdbPromReg,
+		tsdb:        tsdbOpts,
+		bucket:      i.bucket,
+		limits:      i.limits,
 	})
 	if err != nil {
 		return nil, err
@@ -226,7 +221,6 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 	userDB.pendingSeriesRemovals.Store(0)
 
 	userDB.db = engine
-	userDB.initActiveSeries(nativeActive, trackerMatchers, costTracker)
 	// We set the limiter here because we don't want to limit
 	// series during WAL replay.
 	userDB.limiter = i.limiter
