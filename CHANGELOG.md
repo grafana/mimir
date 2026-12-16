@@ -28,7 +28,7 @@
 * [BUGFIX] Distributor: Validate structural properties of native histograms before ingesting them. #17676
 * [BUGFIX] MQE: Fix `sort()`, `sort_desc()`, `sort_by_label()` and `sort_by_label_desc()` returning series in the wrong order when delayed name removal is enabled and two series get the same labels after the name is dropped, for example in `sort_by_label(a * 1 or b * 1)`. #17710
 * [BUGFIX] MQE: Fix incorrect results for queries that use `or` between expressions without selectors, such as `day_of_week() == 0 or day_of_week() == 1`, when delayed name removal is enabled. #17772
-* [BUGFIX] Ingester: Fix ingester "too busy" read rejections (CPU/memory utilization limits) losing their cause: they were returned to the querier as `Unavailable` and ended up as HTTP 500 errors, which the query-frontend retried, adding load to ingesters that were already overloaded. They now keep their `ResourceExhausted` status and cause, so the querier reports them as a 503 timeout and the query-frontend doesn't retry them.
+* [BUGFIX] Ingester: Fix ingester "too busy" read rejections (CPU/memory utilization limits) losing their cause: they were returned to the querier as `Unavailable` and ended up as HTTP 500 errors, which the query-frontend retried, adding load to ingesters that were already overloaded. They now keep their `ResourceExhausted` status and cause, so the querier reports them as an HTTP 503 and the query-frontend doesn't retry them. #17796
 
 ### Mixin
 
