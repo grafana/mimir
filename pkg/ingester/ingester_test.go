@@ -5710,6 +5710,44 @@ func Test_Ingester_Query(t *testing.T) {
 	}
 }
 
+func TestIngester_ActiveSeriesQueriesAfterPurge(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.ActiveSeriesMetrics.Enabled = true
+	i := requireActiveIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), "test")
+	push := func(job string) {
+		t.Helper()
+		_, err := i.Push(ctx, mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "requests", "job", job), 1, 100000))
+		require.NoError(t, err)
+	}
+
+	push("expired")
+	db := i.getTSDB("test")
+	require.Zero(t, db.purgeAndCountActiveSeries(time.Now().Add(cfg.ActiveSeriesMetrics.IdleTimeout+time.Minute)))
+	push("active")
+	require.Equal(t, uint64(2), db.Head().NumSeries())
+
+	stats, err := i.UserStats(ctx, &client.UserStatsRequest{CountMethod: client.ACTIVE})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), stats.NumSeries)
+
+	values := &mockLabelNamesAndValuesServer{context: ctx}
+	require.NoError(t, i.LabelNamesAndValues(&client.LabelNamesAndValuesRequest{CountMethod: client.ACTIVE}, values))
+	require.ElementsMatch(t, []*client.LabelValues{
+		{LabelName: model.MetricNameLabel, Values: []string{"requests"}},
+		{LabelName: "job", Values: []string{"active"}},
+	}, extractItemsWithSortedValues(values.SentResponses))
+
+	counts := &mockLabelValuesCardinalityServer{context: ctx}
+	require.NoError(t, i.LabelValuesCardinality(&client.LabelValuesCardinalityRequest{
+		CountMethod: client.ACTIVE, LabelNames: []string{"job"},
+	}, counts))
+	require.Len(t, counts.SentResponses, 1)
+	require.Equal(t, []*client.LabelValueSeriesCount{
+		{LabelName: "job", LabelValueSeries: map[string]uint64{"active": 1}},
+	}, counts.SentResponses[0].Items)
+}
+
 func TestIngester_LabelNamesAndValues(t *testing.T) {
 	series := []util_test.Series{
 		{

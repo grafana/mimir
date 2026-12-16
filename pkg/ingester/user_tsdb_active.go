@@ -61,6 +61,7 @@ type trackerCounts struct {
 }
 
 type activeSeriesTracking interface {
+	purgeAndCountActiveSeries(now time.Time) int
 	activeSeriesCounts(now time.Time) activeCounts
 	activeSeriesTotal(now time.Time) int
 	activeRefs(now time.Time) activeseries.ActiveRefs
@@ -135,11 +136,19 @@ type trackerActiveSeries struct {
 	tracker *activeseries.ActiveSeries
 }
 
-func (t trackerActiveSeries) activeSeriesCounts(now time.Time) activeCounts {
+func (t trackerActiveSeries) purge(now time.Time) {
 	idx := mustIndex(t.head)
 	t.tracker.Purge(now, idx)
 	_ = idx.Close()
+}
 
+func (t trackerActiveSeries) purgeAndCountActiveSeries(now time.Time) int {
+	t.purge(now)
+	return t.activeSeriesTotal(now)
+}
+
+func (t trackerActiveSeries) activeSeriesCounts(now time.Time) activeCounts {
+	t.purge(now)
 	total, matching, otlp, histograms, matchingHistograms, buckets, matchingBuckets := t.tracker.ActiveWithMatchers()
 	counts := activeCounts{Total: total, OTLP: otlp, NativeHistograms: histograms, NativeHistogramBuckets: buckets, Trackers: make([]trackerCounts, len(matching))}
 	for i := range matching {
@@ -169,6 +178,10 @@ func (h *headActiveSeries) activeCutoff(now time.Time) time.Time {
 		now = time.Unix(0, asOf)
 	}
 	return now.Add(-h.idleTimeout)
+}
+
+func (h *headActiveSeries) purgeAndCountActiveSeries(now time.Time) int {
+	return h.activeSeriesCounts(now).Total
 }
 
 func (h *headActiveSeries) activeSeriesCounts(now time.Time) activeCounts {
