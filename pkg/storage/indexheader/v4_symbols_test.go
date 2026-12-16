@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -487,4 +489,36 @@ func BenchmarkV4IndexHeaderSymbols(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestV4IndexHeaderBeyond64GiB(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("Large index-headers require 64-bit offsets.")
+	}
+	dir := t.TempDir()
+	data := writeV4SymbolFixture(t, 32)
+	toc, err := index.NewTOCFromByteSlice(realByteSlice(data))
+	require.NoError(t, err)
+	syms := data[toc.Symbols:toc.Series]
+	openSymbols := func() (io.ReadCloser, int64, error) {
+		return io.NopCloser(bytes.NewReader(syms)), int64(len(syms)), nil
+	}
+	copyPostings := func(w io.Writer, _ []byte) error {
+		// Simulate a large postings table with a sparse file to test publication and TOC framing.
+		fw := w.(*binaryWriter).f
+		require.NoError(t, fw.Flush())
+		pos, err := fw.f.Seek(16*math.MaxUint32, io.SeekStart)
+		require.NoError(t, err)
+		fw.pos = uint64(pos)
+		_, err = w.Write([]byte{1})
+		return err
+	}
+	require.NoError(t, writeIndexHeaderFile(t.Context(), dir, BinaryFormatV1, index.FormatV4, toc.LabelIndicesTable, make([]byte, 32768), openSymbols, copyPostings))
+	factory := streamencoding.NewFileDecbufFactory(indexHeaderPath(dir, BinaryFormatV1))
+	t.Cleanup(func() { require.NoError(t, factory.Close()) })
+	got, version, err := TOCFromIndexHeader(t.Context(), castagnoliTable, factory, log.NewNopLogger())
+	require.NoError(t, err)
+	require.Equal(t, BinaryFormatV1, version)
+	require.Equal(t, index.FormatV4, got.IndexVersion)
+	require.Equal(t, uint64(HeaderLen+len(syms)), got.SymbolsEnd)
 }
