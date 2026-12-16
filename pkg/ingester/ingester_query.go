@@ -468,7 +468,12 @@ func (i *Ingester) LabelValuesCardinality(req *client.LabelValuesCardinalityRequ
 	if err != nil {
 		return err
 	}
-	defer idx.Close()
+	idxClosed := false
+	defer func() {
+		if !idxClosed {
+			_ = idx.Close()
+		}
+	}()
 
 	matchers, err := client.FromLabelMatchers(req.GetMatchers())
 	if err != nil {
@@ -489,6 +494,19 @@ func (i *Ingester) LabelValuesCardinality(req *client.LabelValuesCardinalityRequ
 		}
 	default:
 		return fmt.Errorf("unknown count method %q", req.GetCountMethod())
+	}
+
+	if req.GetSorted() {
+		results, err := countLabelValuesSorted(srv.Context(), req.GetLabelNames(), matchers, idx, postingsForMatchersFn, i.computeWorkerPool, userID, i.cfg.LabelValuesCount.ChunkSize)
+		if err != nil {
+			return err
+		}
+		// Counting is done: release the index reader before a slow receiver can hold the stream open.
+		idxClosed = true
+		if err := idx.Close(); err != nil {
+			return err
+		}
+		return sendLabelValuesCardinalitySorted(results, sortedLabelValuesCardinalityMsgSizeBytes, srv)
 	}
 
 	return labelValuesCardinality(

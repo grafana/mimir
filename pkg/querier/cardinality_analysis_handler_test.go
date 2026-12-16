@@ -5,6 +5,7 @@ package querier
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
@@ -28,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/cardinality"
+	"github.com/grafana/mimir/pkg/distributor"
 	pkg_distributor "github.com/grafana/mimir/pkg/distributor"
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/querier/api"
@@ -609,6 +612,22 @@ func TestLabelValuesCardinalityHandler_Success(t *testing.T) {
 			err = json.Unmarshal(bodyContent, &responseBody)
 			require.NoError(t, err)
 
+			require.Equal(t, testData.expectedResponse, responseBody)
+		})
+		t.Run("GET request with the streamed top N "+testName, func(t *testing.T) {
+			limits := validation.Limits{CardinalityAnalysisEnabled: true, CardinalityAnalysisMaxResults: 500, CardinalityAnalysisStreamedTopN: true}
+			topN := &topNDistributor{mockDistributor: distributor, seriesCountTotal: seriesCountTotal, response: testData.labelValuesCardinality}
+			topNHandler := LabelValuesCardinalityHandler(topN, validation.NewOverrides(limits, nil))
+
+			request, err := http.NewRequestWithContext(ctx, "GET", labelValuesURL+testData.getRequestParams, http.NoBody)
+			require.NoError(t, err)
+			recorder := httptest.NewRecorder()
+			topNHandler.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusOK, recorder.Result().StatusCode)
+			require.True(t, topN.called, "the streamed top N must answer")
+
+			responseBody := api.LabelValuesCardinalityResponse{}
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &responseBody))
 			require.Equal(t, testData.expectedResponse, responseBody)
 		})
 		t.Run("POST request "+testName, func(t *testing.T) {
@@ -1241,4 +1260,39 @@ func mockDistributorLabelValuesCardinality(labelNames []model.LabelName, matcher
 	distributor := &mockDistributor{}
 	distributor.On("LabelValuesCardinality", mock.Anything, labelNames, matchers, countMethod).Return(seriesCount, cardinalityResponse, err)
 	return distributor
+}
+
+// topNDistributor answers LabelValuesCardinalityTopN from a full label values cardinality response.
+type topNDistributor struct {
+	*mockDistributor
+	seriesCountTotal uint64
+	response         *client.LabelValuesCardinalityResponse
+	called           bool
+}
+
+func (d *topNDistributor) LabelValuesCardinalityTopN(_ context.Context, labelNames []model.LabelName, _ []*labels.Matcher, _ cardinality.CountMethod, limit int) (uint64, []distributor.LabelValuesTopN, error) {
+	d.called = true
+	var out []distributor.LabelValuesTopN
+	for _, name := range labelNames {
+		r := distributor.LabelValuesTopN{LabelName: string(name)}
+		for _, item := range d.response.Items {
+			if item.LabelName != string(name) {
+				continue
+			}
+			for v, c := range item.LabelValueSeries {
+				r.ValuesCount++
+				r.SeriesCount += c
+				r.Top = append(r.Top, distributor.LabelValueCount{Value: v, SeriesCount: c})
+			}
+		}
+		slices.SortFunc(r.Top, func(a, b distributor.LabelValueCount) int {
+			if a.SeriesCount != b.SeriesCount {
+				return cmp.Compare(b.SeriesCount, a.SeriesCount)
+			}
+			return strings.Compare(a.Value, b.Value)
+		})
+		r.Top = r.Top[:min(limit, len(r.Top))]
+		out = append(out, r)
+	}
+	return d.seriesCountTotal, out, nil
 }

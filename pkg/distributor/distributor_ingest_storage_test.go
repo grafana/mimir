@@ -1333,14 +1333,23 @@ func TestDistributor_LabelValuesCardinality_AvailabilityAndConsistencyWithIngest
 					// Fetch label values cardinality.
 					ctx := user.InjectOrgID(context.Background(), "test")
 					_, res, err := distributors[0].LabelValuesCardinality(ctx, reqLabelNames, nil, cardinality.InMemoryMethod)
+					_, topN, topNErr := distributors[0].LabelValuesCardinalityTopN(ctx, reqLabelNames, nil, cardinality.InMemoryMethod, 0)
 
 					if testData.expectedErr != nil {
 						require.ErrorIs(t, err, testData.expectedErr)
+						require.ErrorIs(t, topNErr, testData.expectedErr)
 						return
 					}
 
 					require.NoError(t, err)
 					assert.ElementsMatch(t, expectedRes, res.Items)
+					require.NoError(t, topNErr)
+					assert.ElementsMatch(t, expectedRes, topNAsItems(topN))
+
+					// A label name asked for twice is answered once.
+					_, topN, topNErr = distributors[0].LabelValuesCardinalityTopN(ctx, append(slices.Clone(reqLabelNames), reqLabelNames...), nil, cardinality.InMemoryMethod, 0)
+					require.NoError(t, topNErr)
+					assert.ElementsMatch(t, expectedRes, topNAsItems(topN))
 				})
 			}
 		})

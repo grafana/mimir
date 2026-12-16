@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -45,6 +47,7 @@ func (cfg *LabelValuesCountConfig) Validate() error {
 }
 
 type labelValueCountResult struct {
+	idx   int // The value's index in the values passed to computeLabelValuesSeriesCount.
 	val   string
 	count uint64
 	err   error
@@ -211,6 +214,108 @@ func labelValuesCardinality(
 	return nil
 }
 
+// sortedLabelValuesCardinalityMsgSizeBytes bounds the value bytes per message of a sorted answer. The receiver holds
+// one message per ingester while it merges, so the messages are kept small.
+const sortedLabelValuesCardinalityMsgSizeBytes = 64 * 1024
+
+// labelValueCounts is one label name's non-zero counts, by value in ascending order.
+type labelValueCounts struct {
+	labelName string
+	values    []string
+	counts    []uint64
+}
+
+// countLabelValuesSorted counts the series of each value of each label name, and returns the non-zero counts with
+// the values in ascending order. The work runs on the shared pool, as labelValuesCardinality's does.
+func countLabelValuesSorted(
+	ctx context.Context,
+	lbNames []string,
+	matchers []*labels.Matcher,
+	idxReader tsdb.IndexReader,
+	postingsForMatchersFn func(context.Context, tsdb.IndexPostingsReader, ...*labels.Matcher) (index.Postings, error),
+	pool *workerpool.Pool,
+	tenantID string,
+	chunkSize int,
+) ([]labelValueCounts, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	out := make([]labelValueCounts, 0, len(lbNames))
+	for _, lblName := range lbNames {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		lblValues, err := idxReader.LabelValues(ctx, lblName, nil, matchers...)
+		if err != nil {
+			return nil, err
+		}
+		// The chunks finish in any order, so the counts go by index.
+		counts := make([]uint64, len(lblValues))
+		for res := range computeLabelValuesSeriesCount(ctx, pool, tenantID, chunkSize, lblName, lblValues, matchers, idxReader, postingsForMatchersFn) {
+			if res.err != nil {
+				return nil, res.err
+			}
+			counts[res.idx] = res.count
+		}
+		lc := labelValueCounts{labelName: lblName}
+		for i, c := range counts {
+			if c > 0 {
+				lc.values = append(lc.values, lblValues[i])
+				lc.counts = append(lc.counts, c)
+			}
+		}
+		if !slices.IsSorted(lc.values) {
+			sortValuesAndCounts(lc.values, lc.counts)
+		}
+		out = append(out, lc)
+	}
+	return out, nil
+}
+
+func sortValuesAndCounts(values []string, counts []uint64) {
+	order := make([]int, len(values))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int { return strings.Compare(values[a], values[b]) })
+	v, c := slices.Clone(values), slices.Clone(counts)
+	for i, o := range order {
+		values[i], counts[i] = v[o], c[o]
+	}
+}
+
+// sendLabelValuesCardinalitySorted sends sorted counts in messages of at most about msgSizeThreshold value bytes.
+func sendLabelValuesCardinalitySorted(results []labelValueCounts, msgSizeThreshold int, srv client.Ingester_LabelValuesCardinalityServer) error {
+	resp := client.LabelValuesCardinalityResponse{}
+	size := 0
+	for _, lc := range results {
+		for start := 0; start < len(lc.values); {
+			end := start
+			for end < len(lc.values) && (end == start || size < msgSizeThreshold) {
+				size += len(lc.values[end])
+				end++
+			}
+			resp.Items = append(resp.Items, &client.LabelValueSeriesCount{
+				LabelName:    lc.labelName,
+				SortedValues: lc.values[start:end],
+				SortedCounts: lc.counts[start:end],
+			})
+			start = end
+			if size >= msgSizeThreshold {
+				if err := client.SendLabelValuesCardinalityResponse(srv, &resp); err != nil {
+					return err
+				}
+				resp.Items = resp.Items[:0]
+				size = 0
+			}
+		}
+	}
+	if len(resp.Items) > 0 {
+		return client.SendLabelValuesCardinalityResponse(srv, &resp)
+	}
+	return nil
+}
+
 func computeLabelValuesSeriesCount(
 	ctx context.Context,
 	pool *workerpool.Pool,
@@ -233,6 +338,7 @@ func computeLabelValuesSeriesCount(
 		for i := start; i < end; i++ {
 			seriesCount, err := countLabelValueSeries(ctx, lblName, lblValues[i], matchers, idxReader, postingsForMatchersFn)
 			countCh <- labelValueCountResult{
+				idx:   i,
 				val:   lblValues[i],
 				count: seriesCount,
 				err:   err,
