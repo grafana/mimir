@@ -94,8 +94,13 @@ RUN set -eu; \
       arm64) rtk_sha256=3f20fdec8c8d793ff153298c091c0de6e2b9f7f5fd5d51f5ba5b08b2fedd449c ;; \
       *) echo "Unsupported Rustanka architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
+    glibc_version=$(getconf GNU_LIBC_VERSION); \
+    rtk_release_url="https://github.com/grafana/rustanka/releases/download/${rtk_version}"; \
     curl --fail --silent --show-error --location --retry 3 \
-      "https://github.com/grafana/rustanka/releases/download/${rtk_version}/rustanka-linux-${TARGETARCH}" \
+      "${rtk_release_url}/rustanka-linux-glibc${glibc_version#glibc }-${TARGETARCH}" \
+      --output /tmp/rtk || \
+    curl --fail --silent --show-error --location --retry 3 \
+      "${rtk_release_url}/rustanka-linux-${TARGETARCH}" \
       --output /tmp/rtk; \
     printf '%s  %s\n' "$rtk_sha256" /tmp/rtk | sha256sum --check --strict; \
     install -m 0755 /tmp/rtk /usr/bin/rtk; \
