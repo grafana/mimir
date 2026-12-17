@@ -26,6 +26,7 @@
 * [BUGFIX] Distributor: Fix pooled time series keeping references to the buffers of earlier write requests after a label was removed from them in place, for example the HA replica label, labels in `drop_labels`, or labels with empty values. Those buffers could not be garbage collected, which increased distributor memory usage when HA deduplication or `drop_labels` is in use. #17602
 * [BUGFIX] Query-frontend, querier and store-gateway: Reject `NaN`, infinite and out of range numeric values in timestamp and duration request parameters such as `start`, `end`, `time`, `step` and `lookback_delta`. Previously they were silently parsed as an unrelated timestamp or duration, for example `time=NaN` evaluated an instant query at the Unix epoch. #17519
 * [BUGFIX] Distributor: Validate structural properties of native histograms before ingesting them. #17676
+* [BUGFIX] MQE: Fix `sort()`, `sort_desc()`, `sort_by_label()` and `sort_by_label_desc()` returning series in the wrong order when delayed name removal is enabled and two series get the same labels after the name is dropped, for example in `sort_by_label(a * 1 or b * 1)`. #17710
 * [BUGFIX] MQE: Fix incorrect results for queries that use `or` between expressions without selectors, such as `day_of_week() == 0 or day_of_week() == 1`, when delayed name removal is enabled. #17772
 
 ### Mixin
