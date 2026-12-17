@@ -41,6 +41,7 @@
 ### Jsonnet
 
 * [ENHANCEMENT] Add `cache_(frontend|index_queries|chunks|metadata|cardinality|range_vector_splitting)_extended_options` to specify memcached extended options. #17682
+* [ENHANCEMENT] Ingest storage: Add `ingest_storage_ingester_autoscaling_received_series_enabled` to make the ingester autoscaling also count the series that the usage-tracker rejects because of the tenant limits, so that ingesters scale out before the limits are raised. It requires the usage-tracker with `-usage-tracker.received-series-estimation-enabled`. Disabled by default. #17814
 
 ### Tools
 
