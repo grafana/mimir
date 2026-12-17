@@ -13,8 +13,9 @@ import (
 // newCardinalityAPIRoundTripper returns an http.RoundTripper that ensures
 // queriers "understand" the per-read-compartment cardinality query by sending
 // the requested compartment in the querierapi.ReadCompartmentIDHeader and
-// expecting a matching echo. On mismatch, the RoundTripper replies with a
-// retryable internal error.
+// expecting a matching echo on successful responses. On mismatch, the
+// RoundTripper replies with a retryable internal error. Error responses are
+// returned as is.
 func newCardinalityAPIRoundTripper(next http.RoundTripper) http.RoundTripper {
 	return RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		values, err := util.ParseRequestFormWithoutConsumingBody(r)
@@ -28,13 +29,10 @@ func newCardinalityAPIRoundTripper(next http.RoundTripper) http.RoundTripper {
 		}
 		r.Header.Set(querierapi.ReadCompartmentIDHeader, readCompartment)
 		res, err := next.RoundTrip(r)
-		if err != nil {
+		if err != nil || res.StatusCode/100 != 2 || res.Header.Get(querierapi.ReadCompartmentIDHeader) == readCompartment {
 			return res, err
 		}
-		if res.Header.Get(querierapi.ReadCompartmentIDHeader) != readCompartment {
-			return nil, apierror.Newf(apierror.TypeInternal, "the querier didn't apply the requested read compartment %s", readCompartment)
-		}
 		_ = res.Body.Close()
-		return res, nil
+		return nil, apierror.Newf(apierror.TypeInternal, "the querier didn't apply the requested read compartment %s", readCompartment)
 	})
 }

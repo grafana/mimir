@@ -27,14 +27,17 @@ func TestTripperware_CardinalityAPIReadCompartment(t *testing.T) {
 	for name, tc := range map[string]struct {
 		query                   string
 		clientHeader            string
+		status                  int
 		echoed                  string
 		expectedReadCompartment string
 		expectedCalls           int
+		expectedStatus          int
 		expectedErr             error
 	}{
 		"the header sent by the client is removed": {
-			clientHeader:  "1",
-			expectedCalls: 1,
+			clientHeader:   "1",
+			expectedCalls:  1,
+			expectedStatus: http.StatusOK,
 		},
 		"read_compartment is passed in the header": {
 			query:                   "&read_compartment=1",
@@ -42,6 +45,7 @@ func TestTripperware_CardinalityAPIReadCompartment(t *testing.T) {
 			echoed:                  "1",
 			expectedReadCompartment: "1",
 			expectedCalls:           1,
+			expectedStatus:          http.StatusOK,
 		},
 		"a querier that doesn't echo the header is retried and rejected": {
 			query:                   "&read_compartment=1",
@@ -49,9 +53,17 @@ func TestTripperware_CardinalityAPIReadCompartment(t *testing.T) {
 			expectedCalls:           maxRetries,
 			expectedErr:             apierror.New(apierror.TypeInternal, "the querier didn't apply the requested read compartment 1"),
 		},
+		"an error response without the echo is returned as is": {
+			query:                   "&read_compartment=1",
+			status:                  http.StatusBadRequest,
+			expectedReadCompartment: "1",
+			expectedCalls:           1,
+			expectedStatus:          http.StatusBadRequest,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			calls := 0
+			var body *closeTrackingBody
 			downstream := RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 				calls++
 				assert.Equal(t, tc.expectedReadCompartment, r.Header.Get(querierapi.ReadCompartmentIDHeader))
@@ -59,7 +71,12 @@ func TestTripperware_CardinalityAPIReadCompartment(t *testing.T) {
 				if tc.echoed != "" {
 					header.Set(querierapi.ReadCompartmentIDHeader, tc.echoed)
 				}
-				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				status := http.StatusOK
+				if tc.status != 0 {
+					status = tc.status
+				}
+				body = &closeTrackingBody{Reader: strings.NewReader("{}")}
+				return &http.Response{StatusCode: status, Header: header, Body: body}, nil
 			})
 
 			engineOpts, engine := newEngineForTesting(t, querier.PrometheusEngine)
@@ -80,11 +97,23 @@ func TestTripperware_CardinalityAPIReadCompartment(t *testing.T) {
 			res, err := tw(downstream).RoundTrip(req)
 			if tc.expectedErr != nil {
 				require.Equal(t, tc.expectedErr, err)
+				require.True(t, body.closed, "the body of a rejected response must be closed")
 			} else {
 				require.NoError(t, err)
-				require.Equal(t, http.StatusOK, res.StatusCode)
+				require.Equal(t, tc.expectedStatus, res.StatusCode)
+				require.False(t, body.closed, "the body of a returned response must not be closed")
 			}
 			require.Equal(t, tc.expectedCalls, calls)
 		})
 	}
+}
+
+type closeTrackingBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *closeTrackingBody) Close() error {
+	b.closed = true
+	return nil
 }
