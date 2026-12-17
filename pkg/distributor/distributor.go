@@ -1206,6 +1206,17 @@ func (d *Distributor) validateSeries(res *validationResult, nowt time.Time, ts *
 		return false
 	}
 
+	// The remote write 2.0 specification forbids a series with both float samples
+	// and histograms, so reject the whole series.
+	if len(ts.Samples) > 0 && len(ts.Histograms) > 0 {
+		if res.add(reasonFloatsAndHistograms, totalSamplesAndHistograms) {
+			res.firstErr = fmt.Errorf(floatsAndHistogramsMsgFormat, mimirpb.FromLabelAdaptersToString(ts.Labels))
+		}
+		ts.Samples = ts.Samples[:0]
+		ts.Histograms = ts.Histograms[:0]
+		return false
+	}
+
 	now := model.TimeFromUnixNano(nowt.UnixNano())
 	d.validateSamples(res, now, ts, cfg.samples, sampleDelay)
 	d.validateHistograms(res, now, ts, cfg.samples, sampleDelay)

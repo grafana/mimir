@@ -1738,14 +1738,20 @@ func TestDistributor_ValidateSeries(t *testing.T) {
 		},
 		"do not deduplicate duplicated timestamps in different timeseries": {
 			req: makeWriteRequestWith(
-				makeTimeseries(labels, append(makeSamples(10, 1), makeSamples(10, 2)...), makeHistograms(30, generateTestHistogram(0)), nil),
-				makeTimeseries(labels, makeSamples(10, 3), append(makeHistograms(20, generateTestHistogram(1)), makeHistograms(20, generateTestHistogram(2))...), nil),
-				makeTimeseries(labels, makeSamples(10, 4), append(makeHistograms(20, generateTestHistogram(3)), makeHistograms(30, generateTestHistogram(4))...), nil),
+				makeTimeseries(labels, append(makeSamples(10, 1), makeSamples(10, 2)...), nil, nil),
+				makeTimeseries(labels, nil, makeHistograms(30, generateTestHistogram(0)), nil),
+				makeTimeseries(labels, makeSamples(10, 3), nil, nil),
+				makeTimeseries(labels, nil, append(makeHistograms(20, generateTestHistogram(1)), makeHistograms(20, generateTestHistogram(2))...), nil),
+				makeTimeseries(labels, makeSamples(10, 4), nil, nil),
+				makeTimeseries(labels, nil, append(makeHistograms(20, generateTestHistogram(3)), makeHistograms(30, generateTestHistogram(4))...), nil),
 			),
 			expectedSamples: []mimirpb.PreallocTimeseries{
-				makeTimeseries(labels, makeSamples(10, 1), makeHistograms(30, generateTestHistogram(0)), nil),
-				makeTimeseries(labels, makeSamples(10, 3), makeHistograms(20, generateTestHistogram(1)), nil),
-				makeTimeseries(labels, makeSamples(10, 4), append(makeHistograms(20, generateTestHistogram(3)), makeHistograms(30, generateTestHistogram(4))...), nil),
+				makeTimeseries(labels, makeSamples(10, 1), nil, nil),
+				makeTimeseries(labels, nil, makeHistograms(30, generateTestHistogram(0)), nil),
+				makeTimeseries(labels, makeSamples(10, 3), nil, nil),
+				makeTimeseries(labels, nil, makeHistograms(20, generateTestHistogram(1)), nil),
+				makeTimeseries(labels, makeSamples(10, 4), nil, nil),
+				makeTimeseries(labels, nil, append(makeHistograms(20, generateTestHistogram(3)), makeHistograms(30, generateTestHistogram(4))...), nil),
 			},
 			expectedMetrics: `
 				# HELP cortex_discarded_samples_total The total number of samples that were discarded.
@@ -6900,12 +6906,13 @@ func makeWriteRequest(startTimestampMs int64, samples, metadata int, exemplars, 
 	request := &mimirpb.WriteRequest{}
 	for _, metric := range metrics {
 		for i := 0; i < samples; i++ {
+			seriesLabels := []string{
+				model.MetricNameLabel, metric,
+				"bar", "baz",
+				"sample", fmt.Sprintf("%d", i),
+			}
 			req := makeTimeseries(
-				[]string{
-					model.MetricNameLabel, metric,
-					"bar", "baz",
-					"sample", fmt.Sprintf("%d", i),
-				},
+				seriesLabels,
 				makeSamples(startTimestampMs+int64(i), float64(i)),
 				nil,
 				nil,
@@ -6923,15 +6930,19 @@ func makeWriteRequest(startTimestampMs int64, samples, metadata int, exemplars, 
 				)
 			}
 
-			if histograms {
-				if i%2 == 0 {
-					req.Histograms = makeHistograms(startTimestampMs+int64(i), generateTestHistogram(i))
-				} else {
-					req.Histograms = makeFloatHistograms(startTimestampMs+int64(i), generateTestFloatHistogram(i))
-				}
-			}
-
 			request.Timeseries = append(request.Timeseries, req)
+
+			// A series can't have both float samples and histograms, so send the
+			// histograms in a separate timeseries with the same labels.
+			if histograms {
+				var hs []mimirpb.Histogram
+				if i%2 == 0 {
+					hs = makeHistograms(startTimestampMs+int64(i), generateTestHistogram(i))
+				} else {
+					hs = makeFloatHistograms(startTimestampMs+int64(i), generateTestFloatHistogram(i))
+				}
+				request.Timeseries = append(request.Timeseries, makeTimeseries(seriesLabels, nil, hs, nil))
+			}
 		}
 
 		for i := 0; i < metadata; i++ {
@@ -7093,13 +7104,21 @@ func makeWriteRequestForGenerators(series int, lsg labelSetGen, elsg labelSetGen
 				TimestampMs: int64(100 + i),
 			}}
 		}
-		if i%2 == 0 {
-			ts.Histograms = makeHistograms(int64(100+i), generateTestHistogram(i))
-		} else {
-			ts.Histograms = makeFloatHistograms(int64(100+i), generateTestFloatHistogram(i))
-		}
 		request.Timeseries = append(request.Timeseries, ts)
 
+		// A series can't have both float samples and histograms, so send the
+		// histograms in a separate timeseries with the same labels.
+		hts := mimirpb.PreallocTimeseries{
+			TimeSeries: &mimirpb.TimeSeries{
+				Labels: slices.Clone(labelSet),
+			},
+		}
+		if i%2 == 0 {
+			hts.Histograms = makeHistograms(int64(100+i), generateTestHistogram(i))
+		} else {
+			hts.Histograms = makeFloatHistograms(int64(100+i), generateTestFloatHistogram(i))
+		}
+		request.Timeseries = append(request.Timeseries, hts)
 	}
 
 	if mdg != nil {

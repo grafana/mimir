@@ -257,6 +257,16 @@ func TestIngesterQuerying(t *testing.T) {
 							Value:     110,
 						},
 					},
+				},
+				// A series can't have both float samples and histograms, so the
+				// histograms are sent in a separate timeseries with the same labels.
+				{
+					Labels: []prompb.Label{
+						{
+							Name:  "__name__",
+							Value: "foobar",
+						},
+					},
 					Histograms: []prompb.Histogram{
 						prompb.FromIntHistogram(queryStart.Add(queryStep*2).UnixMilli(), test.GenerateTestHistogram(3)),
 						prompb.FromIntHistogram(queryStart.Add(queryStep*3).UnixMilli(), test.GenerateTestHistogram(4)),
@@ -321,6 +331,16 @@ func TestIngesterQuerying(t *testing.T) {
 						{
 							Timestamp: queryStart.Add(queryStep * 2).UnixMilli(),
 							Value:     120,
+						},
+					},
+				},
+				// A series can't have both float samples and histograms, so the
+				// histograms are sent in a separate timeseries with the same labels.
+				{
+					Labels: []prompb.Label{
+						{
+							Name:  "__name__",
+							Value: "foobar",
 						},
 					},
 					Histograms: []prompb.Histogram{
