@@ -3,7 +3,7 @@
 apiVersion: keda.sh/v1alpha1
 kind: TriggerAuthentication
 metadata:
-  name: keda-triggger-auth
+  name: "keda-triggger-auth"
   namespace: "citestns"
 spec:
   secretTargetRef:
