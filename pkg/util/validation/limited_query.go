@@ -13,7 +13,7 @@ const (
 
 type LimitedQuery struct {
 	Query            string        `yaml:"query" doc:"description=Literal PromQL expression to match."`
-	AllowedFrequency time.Duration `yaml:"allowed_frequency" doc:"description=Minimum duration between matching queries. If a matching query arrives more often than this, it is rejected."`
+	AllowedFrequency time.Duration `yaml:"allowed_frequency" doc:"description=Minimum duration between matching queries. If a matching query arrives more often than this, it is rejected. The value must be between 1s and 720h. The query limiter ignores fractions of a second."`
 	Reason           string        `yaml:"reason" doc:"description=Reason returned to clients when rejecting matching queries."`
 	ID               string        `yaml:"id,omitempty" doc:"description=Stable identifier for this rule. Optional; used by tooling to correlate edits and as a metric label for expiry export."`
 	Note             string        `yaml:"note,omitempty" doc:"description=Freeform operator note describing why this rule exists (e.g. an incident reference or chat link)."`

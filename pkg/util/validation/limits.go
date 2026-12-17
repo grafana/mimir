@@ -813,6 +813,12 @@ func (l *Limits) Validate() error {
 		return fmt.Errorf("early_head_compaction_min_estimated_series_reduction_percentage must be between 0 and 100")
 	}
 
+	for i, q := range l.LimitedQueries {
+		if q.AllowedFrequency < minLimitedQueryAllowedFrequency || q.AllowedFrequency > maxLimitedQueryAllowedFrequency {
+			return fmt.Errorf("limited_queries[%d]: %w, got %s", i, errInvalidLimitedQueryAllowedFrequency, q.AllowedFrequency)
+		}
+	}
+
 	// Validate additional custom tracker config doesn't exceed the limit.
 	if err := l.ActiveSeriesAdditionalCustomTrackersConfig.Validate(l.MaxActiveSeriesAdditionalCustomTrackers); err != nil {
 		return fmt.Errorf("active_series_additional_custom_trackers validation failed: %w", err)

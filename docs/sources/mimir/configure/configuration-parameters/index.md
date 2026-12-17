@@ -5307,7 +5307,8 @@ limited_queries:
     [query: <string> | default = ""]
 
     # Minimum duration between matching queries. If a matching query arrives
-    # more often than this, it is rejected.
+    # more often than this, it is rejected. The value must be between 1s and
+    # 720h. The query limiter ignores fractions of a second.
     [allowed_frequency: <duration> | default = ]
 
     # Reason returned to clients when rejecting matching queries.
