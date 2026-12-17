@@ -33,12 +33,14 @@ import (
 	"go.opentelemetry.io/otel"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/grafana/mimir/pkg/querier/batch"
 	"github.com/grafana/mimir/pkg/querier/engine"
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/storage/lazyquery"
 	"github.com/grafana/mimir/pkg/storage/series"
 	"github.com/grafana/mimir/pkg/streamingpromql"
 	"github.com/grafana/mimir/pkg/streamingpromql/compat"
+	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/activitytracker"
 	"github.com/grafana/mimir/pkg/util/limiter"
@@ -402,6 +404,13 @@ func (mq *multiQuerier) Select(ctx context.Context, _ bool, sp *storage.SelectHi
 		scp := *sp
 		sp = &scp
 	}
+
+	if sp.Func == batch.CollectStartTimestampsFunc {
+		// The Mimir query engine asks for start timestamps with a hint on the selectors that use them.
+		// Ingesters and store-gateways read the setting from the context, as the Prometheus engine wrapper sets it.
+		ctx = requestoptions.ContextWithStartTimestampCollection(ctx, true)
+	}
+
 	now := time.Now()
 
 	level.Debug(spanLog).Log(
