@@ -53,6 +53,18 @@ func Test_shardActiveNativeHistogramMetricsMiddleware_RoundTrip(t *testing.T) {
 		return assert.NoError(t, err)
 	}
 
+	apiErrorOfType := func(typ apierror.Type, msg string) func(t *testing.T, err error) bool {
+		return func(t *testing.T, err error) bool {
+			var apiErr *apierror.APIError
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, typ, apiErr.Type)
+			assert.Contains(t, apiErr.Message, msg)
+			return false
+		}
+	}
+
+	errTooManyOutstandingRequests := apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests")
+
 	tests := map[string]struct {
 		// Request parameters
 		request func() *http.Request
@@ -138,12 +150,39 @@ func Test_shardActiveNativeHistogramMetricsMiddleware_RoundTrip(t *testing.T) {
 				return false
 			},
 		},
+		"upstream response: too many requests": {
+			request:        validReq,
+			responseStatus: http.StatusTooManyRequests,
+			responseBody:   "too many outstanding requests",
+
+			checkResponseErr: apiErrorOfType(apierror.TypeTooManyRequests, "status 429, body: too many outstanding requests"),
+		},
+		"upstream response: bad request": {
+			request:        validReq,
+			responseStatus: http.StatusBadRequest,
+			responseBody:   "bad request",
+
+			checkResponseErr: apiErrorOfType(apierror.TypeBadData, "status 400, body: bad request"),
+		},
+		"upstream response: service unavailable": {
+			request:        validReq,
+			responseStatus: http.StatusServiceUnavailable,
+			responseBody:   "unavailable",
+
+			checkResponseErr: apiErrorOfType(apierror.TypeUnavailable, "status 503, body: unavailable"),
+		},
 		"upstream response: error": {
 			request: validReq,
 
-			errorResponse: errors.New("upstream error"),
+			errorResponse:    errors.New("upstream error"),
+			checkResponseErr: apiErrorOfType(apierror.TypeInternal, "upstream error"),
+		},
+		"upstream response: API error": {
+			request: validReq,
+
+			errorResponse: errTooManyOutstandingRequests,
 			checkResponseErr: func(t *testing.T, err error) (continueTest bool) {
-				assert.Error(t, err)
+				require.Same(t, errTooManyOutstandingRequests, err)
 				return false
 			},
 		},

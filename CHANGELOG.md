@@ -27,6 +27,7 @@
 * [BUGFIX] Query-frontend, querier and store-gateway: Reject `NaN`, infinite and out of range numeric values in timestamp and duration request parameters such as `start`, `end`, `time`, `step` and `lookback_delta`. Previously they were silently parsed as an unrelated timestamp or duration, for example `time=NaN` evaluated an instant query at the Unix epoch. #17519
 * [BUGFIX] Distributor: Validate structural properties of native histograms before ingesting them. #17676
 * [BUGFIX] MQE: Fix incorrect results for queries that use `or` between expressions without selectors, such as `day_of_week() == 0 or day_of_week() == 1`, when delayed name removal is enabled. #17772
+* [BUGFIX] Query-frontend: Return the status code of a failed shard for sharded `/api/v1/cardinality/active_series` and `/api/v1/cardinality/active_native_histogram_metrics` requests. Previously, a shard error status such as `429 Too Many Requests` failed active native histogram metrics requests with `500 Internal Server Error`. Active series requests returned `200 OK` with the error in the response body. Active series requests still do this when a shard fails after another shard has returned results. #TODO
 
 ### Mixin
 

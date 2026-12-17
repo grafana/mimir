@@ -58,6 +58,18 @@ func Test_shardActiveSeriesMiddleware_RoundTrip(t *testing.T) {
 		return assert.NoError(t, err)
 	}
 
+	apiErrorOfType := func(typ apierror.Type, msg string) func(t *testing.T, err error) bool {
+		return func(t *testing.T, err error) bool {
+			var apiErr *apierror.APIError
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, typ, apiErr.Type)
+			assert.Contains(t, apiErr.Message, msg)
+			return false
+		}
+	}
+
+	errTooManyOutstandingRequests := apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests")
+
 	tests := []struct {
 		// Request parameters
 		name    string
@@ -147,22 +159,56 @@ func Test_shardActiveSeriesMiddleware_RoundTrip(t *testing.T) {
 			responseStatus: http.StatusRequestEntityTooLarge,
 			responseBody:   "",
 
-			// With the request lifecycle bounded, dispatch is interleaved with
-			// streaming, so a shard's 413 surfaces as an error embedded in the
-			// streamed body rather than as an HTTP status.
-			checkResponseErr:   func(t *testing.T, err error) (continueTest bool) { return assert.NoError(t, err) },
-			expectedShardCount: tenantShardCount,
-			expect:             result{Status: "error", Error: errShardCountTooLow.Error()},
+			checkResponseErr: apiErrorOfType(apierror.TypeTooLargeEntry, errShardCountTooLow.Error()),
+		},
+		{
+			name:           "upstream response: too many requests",
+			request:        validReq,
+			responseStatus: http.StatusTooManyRequests,
+			responseBody:   "too many outstanding requests",
+
+			checkResponseErr: apiErrorOfType(apierror.TypeTooManyRequests, "status 429, body: too many outstanding requests"),
+		},
+		{
+			name:           "upstream response: bad request",
+			request:        validReq,
+			responseStatus: http.StatusBadRequest,
+			responseBody:   "bad request",
+
+			checkResponseErr: apiErrorOfType(apierror.TypeBadData, "status 400, body: bad request"),
+		},
+		{
+			name:           "upstream response: service unavailable",
+			request:        validReq,
+			responseStatus: http.StatusServiceUnavailable,
+			responseBody:   "unavailable",
+
+			checkResponseErr: apiErrorOfType(apierror.TypeUnavailable, "status 503, body: unavailable"),
+		},
+		{
+			name:           "upstream response: internal server error",
+			request:        validReq,
+			responseStatus: http.StatusInternalServerError,
+			responseBody:   "internal error",
+
+			checkResponseErr: apiErrorOfType(apierror.TypeInternal, "status 500, body: internal error"),
 		},
 		{
 			name:    "upstream response: error",
 			request: validReq,
 
-			errorResponse: errors.New("upstream error"),
-			// As above, a shard dispatch error surfaces in the streamed body.
-			checkResponseErr:   func(t *testing.T, err error) (continueTest bool) { return assert.NoError(t, err) },
-			expectedShardCount: tenantShardCount,
-			expect:             result{Status: "error", Error: "upstream error"},
+			errorResponse:    errors.New("upstream error"),
+			checkResponseErr: apiErrorOfType(apierror.TypeInternal, "upstream error"),
+		},
+		{
+			name:    "upstream response: API error",
+			request: validReq,
+
+			errorResponse: errTooManyOutstandingRequests,
+			checkResponseErr: func(t *testing.T, err error) (continueTest bool) {
+				require.Same(t, errTooManyOutstandingRequests, err)
+				return false
+			},
 		},
 		{
 			name:    "honours shard count from request header",
@@ -359,6 +405,78 @@ func Test_shardActiveSeriesMiddleware_RoundTrip(t *testing.T) {
 				expectedCount = len(tt.expect.Data)
 			}
 			assert.Equal(t, int32(expectedCount), requestCount.Load())
+		})
+	}
+}
+
+func Test_shardActiveSeriesMiddleware_RoundTrip_ShardFailureOrder(t *testing.T) {
+	shard0Series := labels.FromStrings(model.MetricNameLabel, "metric", "shard", "1")
+
+	okResponse := func(t *testing.T) *http.Response {
+		body, err := json.Marshal(result{Data: []labels.Labels{shard0Series}})
+		require.NoError(t, err)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}
+	}
+	tooManyRequestsResponse := func(*testing.T) *http.Response {
+		return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader("too many outstanding requests"))}
+	}
+
+	tests := map[string]struct {
+		shardResponses []func(t *testing.T) *http.Response
+		expectedErr    bool
+	}{
+		"shard fails before any shard returns 200 OK": {
+			shardResponses: []func(t *testing.T) *http.Response{tooManyRequestsResponse, okResponse},
+			expectedErr:    true,
+		},
+		"shard fails after a shard returns 200 OK": {
+			shardResponses: []func(t *testing.T) *http.Response{okResponse, tooManyRequestsResponse},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			upstream := RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if err := r.Context().Err(); err != nil {
+					return nil, err
+				}
+
+				require.NoError(t, r.ParseForm())
+				req, err := cardinality.DecodeActiveSeriesRequestFromValues(r.Form)
+				require.NoError(t, err)
+				shard, _, err := sharding.ShardFromMatchers(req.Matchers)
+				require.NoError(t, err)
+				require.NotNil(t, shard)
+
+				return tt.shardResponses[shard.ShardIndex](t), nil
+			})
+
+			// A concurrency of 1 dispatches the shards one at a time, in shard order.
+			s := newShardActiveSeriesMiddleware(upstream, 1, false, mockLimits{totalShards: len(tt.shardResponses)}, log.NewNopLogger())
+
+			r := httptest.NewRequest("GET", "/active_series?selector=metric", nil)
+			resp, err := s.RoundTrip(r.WithContext(user.InjectOrgID(t.Context(), "test")))
+
+			if tt.expectedErr {
+				require.Nil(t, resp)
+				var apiErr *apierror.APIError
+				require.ErrorAs(t, err, &apiErr)
+				assert.Equal(t, apierror.TypeTooManyRequests, apiErr.Type)
+				assert.Contains(t, apiErr.Message, "status 429, body: too many outstanding requests")
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+
+			var res result
+			require.NoError(t, json.Unmarshal(body, &res))
+			assert.Equal(t, []labels.Labels{shard0Series}, res.Data)
+			assert.Equal(t, "error", res.Status)
+			assert.Contains(t, res.Error, "status 429, body: too many outstanding requests")
 		})
 	}
 }
