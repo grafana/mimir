@@ -202,18 +202,26 @@ func (g DefaultCacheKeyGenerator) QueryRequest(_ context.Context, tenantID strin
 	stepOffset := r.GetStart() % r.GetStep()
 	isDefaultLookbackDelta := r.GetLookbackDelta() == g.codec.lookbackDelta
 
-	// Use original format if the default lookback delta was requested on the request (or no specific value was requested),
-	// so that we can use existing cached results for such requests.
-	if isDefaultLookbackDelta {
+	var key string
+	switch {
+	case !isDefaultLookbackDelta:
+		key = fmt.Sprintf("%s:%s:%d:%d:%d:%s", tenantID, r.GetQuery(), r.GetStep(), startInterval, stepOffset, r.GetLookbackDelta())
+	case stepOffset == 0:
 		// Use original format for step-aligned request, so that we can use existing cached results for such requests.
-		if stepOffset == 0 {
-			return fmt.Sprintf("%s:%s:%d:%d", tenantID, r.GetQuery(), r.GetStep(), startInterval)
-		}
-
-		return fmt.Sprintf("%s:%s:%d:%d:%d", tenantID, r.GetQuery(), r.GetStep(), startInterval, stepOffset)
+		key = fmt.Sprintf("%s:%s:%d:%d", tenantID, r.GetQuery(), r.GetStep(), startInterval)
+	default:
+		// Use original format if the default lookback delta was requested on the request (or no specific value was requested),
+		// so that we can use existing cached results for such requests.
+		key = fmt.Sprintf("%s:%s:%d:%d:%d", tenantID, r.GetQuery(), r.GetStep(), startInterval, stepOffset)
 	}
 
-	return fmt.Sprintf("%s:%s:%d:%d:%d:%s", tenantID, r.GetQuery(), r.GetStep(), startInterval, stepOffset, r.GetLookbackDelta())
+	// The start timestamps override changes the result of some queries, such as start_timestamp(), so results with and
+	// without it must not share a cache entry. Keep the original key if the request doesn't set the override.
+	if useStartTimestamps := r.GetUseStartTimestamps(); useStartTimestamps != nil {
+		key += fmt.Sprintf(":st=%t", *useStartTimestamps)
+	}
+
+	return key
 }
 
 func (g DefaultCacheKeyGenerator) QueryRequestError(_ context.Context, tenantID string, r MetricsQueryRequest) string {

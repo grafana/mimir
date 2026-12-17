@@ -797,6 +797,87 @@ func TestSplitAndCacheMiddleware_ResultsCache_ShouldNotLookupCacheIfStepIsNotAli
 	`), splitAndCacheMetricNames...))
 }
 
+func TestSplitAndCacheMiddleware_ResultsCache_StartTimestampsOverride(t *testing.T) {
+	cacheBackend := cache.NewInstrumentedMockCache()
+	limits := mockLimits{maxCacheFreshness: 10 * time.Minute, resultsCacheTTL: resultsCacheTTL, resultsCacheOutOfOrderWindowTTL: resultsCacheLowerTTL}
+	mw := newSplitAndCacheMiddleware(
+		true,
+		true,
+		24*time.Hour,
+		limits,
+		newMockQueryLimitsProvider(&limits),
+		newTestCodec(),
+		cacheBackend,
+		DefaultCacheKeyGenerator{interval: day},
+		PrometheusResponseExtractor{},
+		resultsCacheAlwaysEnabled,
+		log.NewNopLogger(),
+		prometheus.NewPedanticRegistry(),
+		limiter.NewInflightMemoryConsumptionTracker(nil, nil),
+	)
+
+	start := parseTimeRFC3339(t, "2021-10-15T10:00:00Z").Unix() * 1000
+	end := parseTimeRFC3339(t, "2021-10-15T11:00:00Z").Unix() * 1000
+
+	// Queries like start_timestamp(foo) return a different result depending on the override, so
+	// the downstream response is the value of the override: 0 if it's unset, 1 if disabled, 2 if enabled.
+	downstreamReqs := 0
+	rc := mw.Wrap(HandlerFunc(func(_ context.Context, req MetricsQueryRequest) (Response, error) {
+		downstreamReqs++
+
+		value := 0.0
+		if useStartTimestamps := req.GetUseStartTimestamps(); useStartTimestamps != nil {
+			value = 1
+			if *useStartTimestamps {
+				value = 2
+			}
+		}
+
+		return &PrometheusResponse{
+			Status: "success",
+			Data: &PrometheusData{
+				ResultType: model.ValMatrix.String(),
+				Result: []SampleStream{{
+					Labels:  []mimirpb.LabelAdapter{{Name: "foo", Value: "bar"}},
+					Samples: []mimirpb.FloatSample{{Value: value, TimestampMs: start}, {Value: value, TimestampMs: end}},
+				}},
+			},
+		}, nil
+	}))
+
+	_, ctx := stats.ContextWithEmptyStats(context.Background())
+	ctx = user.InjectOrgID(ctx, "1")
+
+	do := func(useStartTimestamps *bool) float64 {
+		resp, err := rc.Do(ctx, &PrometheusRangeQueryRequest{
+			path:               "/api/v1/query_range",
+			start:              start,
+			end:                end,
+			step:               60 * 1000,
+			queryExpr:          parseQuery(t, `start_timestamp(foo)`),
+			useStartTimestamps: useStartTimestamps,
+		})
+		require.NoError(t, err)
+
+		prometheusResponse, ok := resp.GetPrometheusResponse()
+		require.True(t, ok)
+		require.Len(t, prometheusResponse.Data.Result, 1)
+		return prometheusResponse.Data.Result[0].Samples[0].Value
+	}
+
+	// Each override runs downstream once and gets its own result, instead of the result cached by another override.
+	require.Equal(t, 0.0, do(nil))
+	require.Equal(t, 1.0, do(new(false)))
+	require.Equal(t, 2.0, do(new(true)))
+	require.Equal(t, 3, downstreamReqs)
+
+	// Running them again hits the cache.
+	require.Equal(t, 0.0, do(nil))
+	require.Equal(t, 1.0, do(new(false)))
+	require.Equal(t, 2.0, do(new(true)))
+	require.Equal(t, 3, downstreamReqs)
+}
+
 func TestSplitAndCacheMiddleware_ResultsCache_EnabledCachingOfStepUnalignedRequest(t *testing.T) {
 	cacheBackend := cache.NewInstrumentedMockCache()
 
