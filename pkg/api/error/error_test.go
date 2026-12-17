@@ -206,9 +206,11 @@ func TestRetryAfter(t *testing.T) {
 		"APIError without a retry mark": {
 			err: New(TypeTooManyRequests, "too many requests"),
 		},
-		"APIError marked for the server backoff": {
-			err:        New(TypeTooManyRequests, "too many requests").WithRetryAfter(0),
-			expectedOK: true,
+		"APIError with a wait of 0 is not marked": {
+			err: New(TypeTooManyRequests, "too many requests").WithRetryAfter(0),
+		},
+		"APIError with a negative wait is not marked": {
+			err: New(TypeTooManyRequests, "too many requests").WithRetryAfter(-time.Second),
 		},
 		"APIError marked with an exact wait": {
 			err:          New(TypeTooManyRequests, "too many requests").WithRetryAfter(time.Minute),
@@ -234,4 +236,12 @@ func TestRetryAfter(t *testing.T) {
 			require.Equal(t, testCase.expectedWait, wait)
 		})
 	}
+}
+
+func TestRetryAfterMarks_LeaveTheReceiverUnchanged(t *testing.T) {
+	shared := New(TypeTooManyRequests, "too many requests")
+	require.NotSame(t, shared, shared.WithRetryAfter(time.Minute))
+
+	_, ok := RetryAfter(shared)
+	require.False(t, ok)
 }

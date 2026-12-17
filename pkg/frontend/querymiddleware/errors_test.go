@@ -53,4 +53,7 @@ func TestNewQueryLimitedError_RetryAfter(t *testing.T) {
 	wait, ok := apierror.RetryAfter(newQueryLimitedError(5*time.Minute, "tenant-a", ""))
 	require.True(t, ok)
 	require.Equal(t, 5*time.Minute, wait)
+
+	_, ok = apierror.RetryAfter(newQueryLimitedError(0, "tenant-a", ""))
+	require.False(t, ok, "an allowed frequency of 0 gives no wait to send")
 }
