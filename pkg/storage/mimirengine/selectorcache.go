@@ -80,8 +80,7 @@ func (c *cachedSelector) keep(shard int, kept *cachedShard) {
 	}
 }
 
-// cachedShard is immutable: the series of the name's group in a shard that matched the selector, as of the group's
-// version.
+// cachedShard holds one shard's matches. Only checked changes after publication.
 type cachedShard struct {
 	group   uint32
 	version uint64
@@ -92,7 +91,9 @@ type cachedShard struct {
 	owner *seriesByName
 	epoch uint64
 	upto  uint32
-	ids   []uint32
+	// General selectors can skip known misses without moving the refresh threshold relative to upto.
+	checked atomic.Uint32
+	ids     []uint32
 	// For a name selector of a name the tenant has no series of in the shard: how many names it had, which a new one changes.
 	absent bool
 	names  int
@@ -404,9 +405,13 @@ func (b *seriesByName) matchingGeneral(selector *cachedSelector, shard int, quer
 			}
 		}
 	}
-	// The series that came after what was kept are checked against the matchers.
+	from := max(cached.upto, cached.checked.Load())
+	end := uint32(len(b.refs))
+	if from == end {
+		return
+	}
 	var added []uint32
-	for id := cached.upto; id < uint32(len(b.refs)); id++ {
+	for id := from; id < end; id++ {
 		entry := b.entryOf(id)
 		if entry == nil || !matches(entry.labels, labelMatchers) {
 			continue
@@ -416,12 +421,18 @@ func (b *seriesByName) matchingGeneral(selector *cachedSelector, shard int, quer
 			return
 		}
 	}
+	// Concurrent readers see the same refs under the shard read lock. A miss extends the
+	// cached prefix without copying ids. Matches for other query shards must still be kept.
+	if len(added) == 0 {
+		cached.checked.Store(end)
+		return
+	}
 	// A short kept list is copied cheaply, so it is refreshed sooner than a long one: the series that came after it are
 	// checked against the matchers by every lookup until then.
-	if int(uint32(len(b.refs))-cached.upto) >= min(generalTailRefresh, max(16, len(cached.ids)/32)) && len(cached.ids)+len(added) <= maxGeneralIDs {
+	if int(end-cached.upto) >= min(generalTailRefresh, max(16, len(cached.ids)/32)) && len(cached.ids)+len(added) <= maxGeneralIDs {
 		ids := make([]uint32, 0, len(cached.ids)+len(added))
 		ids = append(append(ids, cached.ids...), added...)
-		selector.keep(shard, &cachedShard{owner: b, epoch: b.idEpoch, upto: uint32(len(b.refs)), ids: ids})
+		selector.keep(shard, &cachedShard{owner: b, epoch: b.idEpoch, upto: end, ids: ids})
 	}
 }
 

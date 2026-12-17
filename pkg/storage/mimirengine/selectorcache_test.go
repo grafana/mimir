@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	promlabels "github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/stretchr/testify/require"
+
+	"github.com/grafana/mimir/pkg/storage/mimirengine/internal/labels"
 )
 
 func TestSelectorIDIsOfTheMatchersInAnyOrder(t *testing.T) {
@@ -221,4 +224,95 @@ func TestEngineNameRegexFindsTheNamesThatCameSince(t *testing.T) {
 	add("m7", "m8")
 	require.Equal(t, 40, count(names))
 	require.Equal(t, 20, count(names, pod))
+}
+
+func generalSelectorFixture(t testing.TB) (*seriesByName, *cachedSelector, []compiledMatcher) {
+	t.Helper()
+	index := newSeriesByName()
+	ms, err := compileMatchers([]LabelMatcher{matcher(0, "job", "api")})
+	require.NoError(t, err)
+	var cache selectorCache
+	sel := cache.get(selectorID(ms), ms, 1)
+	addSelectorSeries(t, index, "api")
+	sel.keep(0, &cachedShard{owner: index, epoch: index.idEpoch, ids: []uint32{0}, upto: 1})
+	return index, sel, ms
+}
+
+func TestGeneralSelectorSkipsOnlyNonmatches(t *testing.T) {
+	index, sel, ms := generalSelectorFixture(t)
+	addSelectorSeries(t, index, "db")
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			count := 0
+			index.matchingGeneral(sel, 0, nil, ms, func(*seriesEntry) bool { count++; return true })
+			if count != 1 {
+				t.Errorf("got %d matches, want 1", count)
+			}
+		})
+	}
+	wg.Wait()
+	require.Equal(t, uint32(2), sel.shards[0].Load().checked.Load())
+
+	addSelectorSeries(t, index, "db")
+	addSelectorSeries(t, index, "api")
+	index.matchingGeneral(sel, 0, nil, ms, func(*seriesEntry) bool { return false })
+	require.Equal(t, uint32(2), sel.shards[0].Load().checked.Load())
+
+	// The new match belongs to another query shard, which shares this cache.
+	other := []compiledMatcher{{kind: kindShard, shardCount: 2, shardIndex: 1}}
+	index.matchingGeneral(sel, 0, other, ms, func(*seriesEntry) bool { t.Fatal("unexpected match"); return false })
+	var ids []uint32
+	index.matchingGeneral(sel, 0, nil, ms, func(e *seriesEntry) bool {
+		ids = append(ids, e.id)
+		return true
+	})
+	require.Equal(t, []uint32{0, 3}, ids)
+
+	// The first miss still counts towards the refresh threshold.
+	for range 13 {
+		addSelectorSeries(t, index, "db")
+	}
+	index.matchingGeneral(sel, 0, nil, ms, func(*seriesEntry) bool { return true })
+	require.Equal(t, ids, sel.shards[0].Load().ids)
+}
+
+func BenchmarkGeneralSelectorTail(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		tail  int
+		match bool
+	}{
+		{"unchanged", 0, false},
+		{"one-miss", 1, false},
+		{"many-misses", 15, false},
+		{"new-match", 15, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			index, sel, ms := generalSelectorFixture(b)
+			want := 1
+			for i := range tc.tail {
+				job := "db"
+				if tc.match && i == 0 {
+					job = "api"
+					want++
+				}
+				addSelectorSeries(b, index, job)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				got := 0
+				index.matchingGeneral(sel, 0, nil, ms, func(*seriesEntry) bool { got++; return true })
+				if got != want {
+					b.Fatalf("got %d matches, want %d", got, want)
+				}
+			}
+		})
+	}
+}
+
+func addSelectorSeries(t testing.TB, index *seriesByName, job string) {
+	t.Helper()
+	stored := labels.FromSorted([][2]string{{"__name__", "up"}, {"job", job}, {"pod", fmt.Sprint(len(index.refs))}})
+	require.True(t, index.insert(labels.StableHash(stored), stored, Series{}))
 }
