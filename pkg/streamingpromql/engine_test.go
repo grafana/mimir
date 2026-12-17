@@ -13,11 +13,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/concurrency"
+	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
@@ -6551,4 +6553,389 @@ func TestEvaluationStatsLogsOriginalExpressionLast(t *testing.T) {
 	}
 	require.NotEmpty(t, statsLine)
 	require.True(t, strings.HasSuffix(statsLine, " status=success originalExpression=some_metric"), "unexpected log line: %s", statsLine)
+}
+
+func TestEngine_PlanningSharesTheQueryTimeout(t *testing.T) {
+	newEngine := func(t *testing.T, timeout time.Duration, tracker QueryTracker, pass *callbackASTPass) *Engine {
+		t.Helper()
+
+		opts := NewTestEngineOpts()
+		opts.CommonOpts.Reg = prometheus.NewPedanticRegistry()
+		opts.CommonOpts.Timeout = timeout
+		if tracker != nil {
+			opts.ActiveQueryTracker = tracker
+		}
+
+		planner, err := NewQueryPlanner(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
+		require.NoError(t, err)
+		planner.RegisterASTOptimizationPass(pass)
+
+		engine, err := NewEngine(opts, stats.NewQueryMetrics(opts.CommonOpts.Reg), planner)
+		require.NoError(t, err)
+
+		return engine
+	}
+
+	ctx := user.InjectOrgID(t.Context(), "test")
+
+	t.Run("planning that honours its context returns when the timeout expires", func(t *testing.T) {
+		const timeout = 100 * time.Millisecond
+
+		engine := newEngine(t, timeout, nil, &callbackASTPass{
+			name: "slow pass that honours its context",
+			apply: func(ctx context.Context, expr parser.Expr) (parser.Expr, error) {
+				select {
+				case <-time.After(30 * time.Second):
+					return expr, nil
+				case <-ctx.Done():
+					return nil, context.Cause(ctx)
+				}
+			},
+		})
+
+		storage := promqltest.LoadedStorage(t, ``)
+		t.Cleanup(func() { require.NoError(t, storage.Close()) })
+
+		start := time.Now()
+		_, err := engine.NewInstantQuery(ctx, storage, nil, "up", time.Unix(0, 0))
+
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.EqualError(t, err, "context deadline exceeded: query timed out")
+		require.Less(t, time.Since(start), 10*time.Second)
+	})
+
+	t.Run("planning that runs out of time is not followed by any further work", func(t *testing.T) {
+		const timeout = 50 * time.Millisecond
+
+		tracker := &testQueryTracker{}
+		next := &callbackASTPass{name: "next pass"}
+		engine := newEngine(t, timeout, tracker, &callbackASTPass{
+			name: "slow pass that ignores its context",
+			apply: func(_ context.Context, expr parser.Expr) (parser.Expr, error) {
+				time.Sleep(3 * timeout)
+				return expr, nil
+			},
+		})
+		engine.planner.RegisterASTOptimizationPass(next)
+
+		storage := promqltest.LoadedStorage(t, ``)
+		t.Cleanup(func() { require.NoError(t, storage.Close()) })
+
+		_, err := engine.NewInstantQuery(ctx, storage, nil, "up", time.Unix(0, 0))
+
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.EqualError(t, err, "context deadline exceeded: query timed out")
+		require.Zero(t, next.calls, "passes after the one that ran out of time should not run")
+		require.Equal(t, []trackedQuery{{expr: "up", stage: "planning", timeRange: types.NewInstantQueryTimeRange(time.Unix(0, 0)), deleted: true}}, tracker.queries,
+			"the plan should not have been materialized")
+	})
+
+	t.Run("evaluation only gets the time left after planning", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const (
+				timeout      = 600 * time.Millisecond
+				planningTime = 400 * time.Millisecond
+			)
+
+			ctx := user.InjectOrgID(t.Context(), "test")
+			engine := newEngine(t, timeout, nil, &callbackASTPass{
+				name: "slow pass that ignores its context",
+				apply: func(_ context.Context, expr parser.Expr) (parser.Expr, error) {
+					time.Sleep(planningTime)
+					return expr, nil
+				},
+			})
+
+			// The queryable waits until the query is cancelled, and fails if that takes more than a second.
+			queryable := cancellationQueryable{func() {}}
+
+			start := time.Now()
+			q, err := engine.NewInstantQuery(ctx, queryable, nil, "some_metric", time.Unix(0, 0))
+			require.NoError(t, err)
+			t.Cleanup(q.Close)
+
+			res := q.Exec(ctx)
+
+			require.ErrorIs(t, res.Err, context.DeadlineExceeded)
+			require.EqualError(t, res.Err, "context deadline exceeded: query timed out")
+
+			// If evaluation got its own full timeout, planning and evaluation would take planningTime + timeout in total.
+			require.Equal(t, timeout, time.Since(start), "planning and evaluation should share a single timeout")
+		})
+	})
+
+	t.Run("a query that is not cancelled and finishes in time is unaffected", func(t *testing.T) {
+		pass := &callbackASTPass{name: "fast pass"}
+		engine := newEngine(t, time.Minute, nil, pass)
+
+		storage := promqltest.LoadedStorage(t, ``)
+		t.Cleanup(func() { require.NoError(t, storage.Close()) })
+
+		q, err := engine.NewInstantQuery(ctx, storage, nil, "up", time.Unix(0, 0))
+		require.NoError(t, err)
+		t.Cleanup(q.Close)
+
+		require.NoError(t, q.Exec(ctx).Err)
+		require.Equal(t, 1, pass.calls)
+	})
+}
+
+// TestEngine_PlanningThatTakesSeconds simulates planning that takes far longer than expected, such as
+// a stalled dependency. It uses a fake clock, so the simulated delays take no real time.
+func TestEngine_PlanningThatTakesSeconds(t *testing.T) {
+	const planningTime = 3 * time.Second
+
+	newEngine := func(t *testing.T, timeout time.Duration, slow, next *callbackASTPass) *Engine {
+		t.Helper()
+
+		opts := NewTestEngineOpts()
+		opts.CommonOpts.Reg = prometheus.NewPedanticRegistry()
+		opts.CommonOpts.Timeout = timeout
+
+		planner, err := NewQueryPlanner(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
+		require.NoError(t, err)
+		planner.RegisterASTOptimizationPass(slow)
+		planner.RegisterASTOptimizationPass(next)
+
+		engine, err := NewEngine(opts, stats.NewQueryMetrics(opts.CommonOpts.Reg), planner)
+		require.NoError(t, err)
+
+		return engine
+	}
+
+	t.Run("planning that honours its context is stopped at the timeout, not after 3 seconds", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := user.InjectOrgID(t.Context(), "test")
+			next := &callbackASTPass{name: "next pass"}
+			engine := newEngine(t, time.Second, &callbackASTPass{
+				name: "slow pass that honours its context",
+				apply: func(ctx context.Context, expr parser.Expr) (parser.Expr, error) {
+					select {
+					case <-time.After(planningTime):
+						return expr, nil
+					case <-ctx.Done():
+						return nil, context.Cause(ctx)
+					}
+				},
+			}, next)
+
+			storage := promqltest.LoadedStorage(t, ``)
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+
+			start := time.Now()
+			_, err := engine.NewInstantQuery(ctx, storage, nil, "up", time.Unix(0, 0))
+
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.EqualError(t, err, "context deadline exceeded: query timed out")
+			require.Equal(t, time.Second, time.Since(start))
+			require.Zero(t, next.calls)
+		})
+	})
+
+	t.Run("planning that ignores its context runs the slow pass but nothing after it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := user.InjectOrgID(t.Context(), "test")
+			next := &callbackASTPass{name: "next pass"}
+			engine := newEngine(t, time.Second, &callbackASTPass{
+				name: "slow pass that ignores its context",
+				apply: func(_ context.Context, expr parser.Expr) (parser.Expr, error) {
+					time.Sleep(planningTime)
+					return expr, nil
+				},
+			}, next)
+
+			storage := promqltest.LoadedStorage(t, ``)
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+
+			start := time.Now()
+			_, err := engine.NewInstantQuery(ctx, storage, nil, "up", time.Unix(0, 0))
+
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.EqualError(t, err, "context deadline exceeded: query timed out")
+			require.Equal(t, planningTime, time.Since(start), "a stage can't be interrupted, so the slow pass runs to the end")
+			require.Zero(t, next.calls, "passes after the slow one should not run")
+		})
+	})
+
+	t.Run("planning that takes 3 seconds is stopped when the client cancels", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(user.InjectOrgID(t.Context(), "test"))
+			cause := errors.New("client went away")
+			next := &callbackASTPass{name: "next pass"}
+			engine := newEngine(t, time.Minute, &callbackASTPass{
+				name: "slow pass that honours its context",
+				apply: func(ctx context.Context, expr parser.Expr) (parser.Expr, error) {
+					select {
+					case <-time.After(planningTime):
+						return expr, nil
+					case <-ctx.Done():
+						return nil, context.Cause(ctx)
+					}
+				},
+			}, next)
+
+			storage := promqltest.LoadedStorage(t, ``)
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+
+			time.AfterFunc(500*time.Millisecond, func() { cancel(cause) })
+
+			start := time.Now()
+			_, err := engine.NewInstantQuery(ctx, storage, nil, "up", time.Unix(0, 0))
+
+			require.ErrorIs(t, err, cause)
+			require.EqualError(t, err, "client went away")
+			require.Equal(t, 500*time.Millisecond, time.Since(start))
+			require.Zero(t, next.calls)
+		})
+	})
+
+	t.Run("planning that takes 3 seconds is fine when the timeout is longer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := user.InjectOrgID(t.Context(), "test")
+			next := &callbackASTPass{name: "next pass"}
+			engine := newEngine(t, time.Minute, &callbackASTPass{
+				name: "slow pass",
+				apply: func(_ context.Context, expr parser.Expr) (parser.Expr, error) {
+					time.Sleep(planningTime)
+					return expr, nil
+				},
+			}, next)
+
+			storage := promqltest.LoadedStorage(t, ``)
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+
+			q, err := engine.NewInstantQuery(ctx, storage, nil, "up", time.Unix(0, 0))
+			require.NoError(t, err)
+			t.Cleanup(q.Close)
+
+			require.NoError(t, q.Exec(ctx).Err)
+			require.Equal(t, 1, next.calls)
+		})
+	})
+	t.Run("with the timeout disabled, planning that takes 3 seconds is not stopped", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := user.InjectOrgID(t.Context(), "test")
+			next := &callbackASTPass{name: "next pass"}
+			engine := newEngine(t, 0, &callbackASTPass{
+				name: "slow pass",
+				apply: func(_ context.Context, expr parser.Expr) (parser.Expr, error) {
+					time.Sleep(planningTime)
+					return expr, nil
+				},
+			}, next)
+
+			storage := promqltest.LoadedStorage(t, ``)
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+
+			q, err := engine.NewInstantQuery(ctx, storage, nil, "up", time.Unix(0, 0))
+			require.NoError(t, err)
+			t.Cleanup(q.Close)
+
+			require.NoError(t, q.Exec(ctx).Err)
+			require.Equal(t, 1, next.calls)
+		})
+	})
+
+	t.Run("with the timeout disabled, planning is still stopped when the client cancels", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(user.InjectOrgID(t.Context(), "test"))
+			cause := errors.New("client went away")
+			next := &callbackASTPass{name: "next pass"}
+			engine := newEngine(t, 0, &callbackASTPass{
+				name: "slow pass that honours its context",
+				apply: func(ctx context.Context, expr parser.Expr) (parser.Expr, error) {
+					select {
+					case <-time.After(planningTime):
+						return expr, nil
+					case <-ctx.Done():
+						return nil, context.Cause(ctx)
+					}
+				},
+			}, next)
+
+			storage := promqltest.LoadedStorage(t, ``)
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+
+			time.AfterFunc(500*time.Millisecond, func() { cancel(cause) })
+
+			_, err := engine.NewInstantQuery(ctx, storage, nil, "up", time.Unix(0, 0))
+
+			require.ErrorIs(t, err, cause)
+			require.EqualError(t, err, "client went away")
+			require.Zero(t, next.calls)
+		})
+	})
+}
+
+func TestEngine_QueryStoppedWhileBeingPlannedCanBeClassified(t *testing.T) {
+	newEngine := func(t *testing.T, timeout time.Duration, pass *callbackASTPass) *Engine {
+		t.Helper()
+
+		opts := NewTestEngineOpts()
+		opts.CommonOpts.Reg = prometheus.NewPedanticRegistry()
+		opts.CommonOpts.Timeout = timeout
+
+		planner, err := NewQueryPlanner(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
+		require.NoError(t, err)
+		planner.RegisterASTOptimizationPass(pass)
+
+		engine, err := NewEngine(opts, stats.NewQueryMetrics(opts.CommonOpts.Reg), planner)
+		require.NoError(t, err)
+
+		return engine
+	}
+
+	t.Run("timed out", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			engine := newEngine(t, time.Second, &callbackASTPass{name: "slow pass", apply: func(_ context.Context, expr parser.Expr) (parser.Expr, error) {
+				time.Sleep(3 * time.Second)
+				return expr, nil
+			}})
+
+			_, err := engine.NewInstantQuery(user.InjectOrgID(t.Context(), "test"), nil, nil, "up", time.Unix(0, 0))
+
+			require.EqualError(t, err, "context deadline exceeded: query timed out")
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+
+			// This is how Prometheus' HTTP API tells that a query could not be created because it timed out, and not because the request was invalid.
+			timeoutErr, ok := errors.AsType[promql.ErrQueryTimeout](err)
+			require.True(t, ok, "expected the error to be recognised as promql.ErrQueryTimeout")
+			require.Equal(t, promql.ErrQueryTimeout("planning"), timeoutErr)
+
+			_, ok = errors.AsType[promql.ErrQueryCanceled](err)
+			require.False(t, ok, "a timeout should not be recognised as promql.ErrQueryCanceled")
+		})
+	})
+
+	t.Run("cancelled", func(t *testing.T) {
+		engine := newEngine(t, time.Minute, &callbackASTPass{name: "fast pass"})
+
+		cause := errors.New("client went away")
+		ctx, cancel := context.WithCancelCause(user.InjectOrgID(t.Context(), "test"))
+		cancel(cause)
+
+		_, err := engine.NewInstantQuery(ctx, nil, nil, "up", time.Unix(0, 0))
+
+		require.EqualError(t, err, "client went away")
+		require.ErrorIs(t, err, cause)
+
+		cancelledErr, ok := errors.AsType[promql.ErrQueryCanceled](err)
+		require.True(t, ok, "expected the error to be recognised as promql.ErrQueryCanceled")
+		require.Equal(t, promql.ErrQueryCanceled("planning"), cancelledErr)
+
+		_, ok = errors.AsType[promql.ErrQueryTimeout](err)
+		require.False(t, ok, "a cancellation should not be recognised as promql.ErrQueryTimeout")
+	})
+
+	t.Run("a query that can't be planned for another reason is not recognised as stopped", func(t *testing.T) {
+		engine := newEngine(t, time.Minute, &callbackASTPass{name: "fast pass"})
+
+		_, err := engine.NewInstantQuery(user.InjectOrgID(t.Context(), "test"), nil, nil, "this is not valid PromQL (", time.Unix(0, 0))
+		require.Error(t, err)
+
+		_, ok := errors.AsType[promql.ErrQueryTimeout](err)
+		require.False(t, ok)
+		_, ok = errors.AsType[promql.ErrQueryCanceled](err)
+		require.False(t, ok)
+	})
 }

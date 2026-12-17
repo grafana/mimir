@@ -5,6 +5,7 @@ package streamingpromql
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/cancellation"
@@ -23,6 +24,11 @@ var errQueryCancelled = cancellation.NewErrorf("query execution cancelled")
 var errQueryClosed = cancellation.NewErrorf("Query.Close() called")
 var errQueryFinished = cancellation.NewErrorf("query execution finished")
 
+// newQueryTimeoutCause returns the cause used when a query exceeds its timeout.
+func newQueryTimeoutCause() error {
+	return fmt.Errorf("%w: query timed out", context.DeadlineExceeded)
+}
+
 type Evaluator struct {
 	nodeRequests       []NodeEvaluationRequest
 	engine             *Engine
@@ -33,6 +39,11 @@ type Evaluator struct {
 	// RemoteResponseStats is optional. The observer updates it synchronously during Evaluate,
 	// and the evaluator reads it when logging the final stats on the same goroutine.
 	RemoteResponseStats *RemoteEvaluationResponseStats
+
+	// deadline is when the query's timeout expires, if the timeout started before evaluation did (when the query was created).
+	// If it is zero, Evaluate starts the timeout when it is called. This is the case for a query received from a query-frontend,
+	// which sends no deadline, and when there is no timeout.
+	deadline time.Time
 
 	cancel context.CancelCauseFunc
 }
@@ -85,9 +96,16 @@ func (e *Evaluator) Evaluate(ctx context.Context, observer EvaluationObserver) (
 	ctx, cancel := context.WithCancelCause(ctx)
 	e.cancel = cancel
 
-	if e.engine.timeout != 0 {
+	// If the query's timeout started when it was created, evaluation gets only the time that is left.
+	// Otherwise the timeout starts now.
+	deadline := e.deadline
+	if deadline.IsZero() && e.engine.timeout != 0 {
+		deadline = time.Now().Add(e.engine.timeout)
+	}
+
+	if !deadline.IsZero() {
 		var cancelTimeoutCtx context.CancelFunc
-		ctx, cancelTimeoutCtx = context.WithTimeoutCause(ctx, e.engine.timeout, fmt.Errorf("%w: query timed out", context.DeadlineExceeded))
+		ctx, cancelTimeoutCtx = context.WithDeadlineCause(ctx, deadline, newQueryTimeoutCause())
 
 		defer cancelTimeoutCtx()
 	}

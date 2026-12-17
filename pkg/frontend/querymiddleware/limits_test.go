@@ -1829,6 +1829,23 @@ func TestConvertToAPIError(t *testing.T) {
 			expectedStatus:    http.StatusUnprocessableEntity,
 			expectedErrorText: "failed to prepare query: " + limitErr.Error(),
 		},
+		"query that timed out during planning is classified as a timeout, so it is not retried": {
+			// engine.NewRangeQuery() returns this when the query's timeout expires while it is still being planned.
+			// With apierror.TypeInternal as the fallback it must not become an internal error, which the retry
+			// middleware would retry.
+			err:               fmt.Errorf("%w: query timed out", context.DeadlineExceeded),
+			fallbackType:      apierror.TypeInternal,
+			expectedType:      apierror.TypeTimeout,
+			expectedStatus:    http.StatusServiceUnavailable,
+			expectedErrorText: "context deadline exceeded: query timed out",
+		},
+		"query cancelled during planning is classified as cancelled": {
+			err:               context.Canceled,
+			fallbackType:      apierror.TypeInternal,
+			expectedType:      apierror.TypeCanceled,
+			expectedStatus:    499,
+			expectedErrorText: "context canceled",
+		},
 		"existing API error is returned unchanged": {
 			err:               apierror.New(apierror.TypeBadData, "invalid request"),
 			fallbackType:      apierror.TypeInternal,

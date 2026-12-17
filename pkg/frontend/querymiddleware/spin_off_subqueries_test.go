@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	apierror "github.com/grafana/mimir/pkg/api/error"
 	"github.com/grafana/mimir/pkg/frontend/querymiddleware/subqueryspinoff"
 	"github.com/grafana/mimir/pkg/frontend/querymiddleware/testdatagen"
 	"github.com/grafana/mimir/pkg/querier"
@@ -509,6 +510,44 @@ func TestSubquerySpinOffChildTimeRange(t *testing.T) {
 			require.Zero(t, start%stepMS, "start must be step-aligned")
 			require.Greater(t, start, lower, "start must be strictly after queryTime-offset-range")
 			require.LessOrEqual(t, start-stepMS, lower, "start must be the first step after that bound")
+		})
+	}
+}
+
+func TestSubquerySpinOff_ClassifiesQueryCreationErrors(t *testing.T) {
+	testCases := map[string]struct {
+		err      error
+		expected error
+	}{
+		"query timed out while being planned": {
+			err:      fmt.Errorf("%w: query timed out", context.DeadlineExceeded),
+			expected: apierror.New(apierror.TypeTimeout, "context deadline exceeded: query timed out"),
+		},
+		"query cancelled while being planned": {
+			err:      context.Canceled,
+			expected: apierror.New(apierror.TypeCanceled, "context canceled"),
+		},
+		"query that can't be created": {
+			err:      errors.New("unsupported expression"),
+			expected: apierror.New(apierror.TypeBadData, "unsupported expression"),
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			req := &PrometheusInstantQueryRequest{
+				path:      "/query",
+				time:      util.TimeToMillis(end),
+				queryExpr: parseQuery(t, `min_over_time((changes(metric_counter[5m]))[1h:1m])`),
+			}
+
+			spinoffMiddleware := newSpinOffSubqueriesMiddleware(mockLimits{subquerySpinOffEnabled: true}, log.NewNopLogger(), failingPlanningEngine{testCase.err}, prometheus.NewPedanticRegistry(), nil, defaultStepFunc, subqueryspinoff.Options{})
+
+			ctx := user.InjectOrgID(context.Background(), "test")
+			resp, err := spinoffMiddleware.Wrap(mockHandlerWith(nil, nil)).Do(ctx, req)
+
+			require.Equal(t, testCase.expected, err)
+			require.Nil(t, resp)
 		})
 	}
 }
