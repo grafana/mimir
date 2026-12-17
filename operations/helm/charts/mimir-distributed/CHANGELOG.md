@@ -30,6 +30,7 @@ Entries should include a reference to the Pull Request that introduced the chang
 ## main / unreleased
 
 * [FEATURE] Distributor: add `distributor.zoneAwareReplication` to run one distributor Deployment per zone, matching the jsonnet library's multi-zone distributors. Each zone gets its own headless Service and, with `distributor.kedaAutoscaling.enabled`, its own ScaledObject that only reads that zone's pods, so each zone scales on its own load. #17819
+
 ## 6.3.0
 
 * [CHANGE] Upgrade Mimir to [3.3.0](https://github.com/grafana/mimir/blob/release-3.3/CHANGELOG.md). #17731
