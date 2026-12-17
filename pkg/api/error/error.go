@@ -190,17 +190,28 @@ func Newf(typ Type, tmpl string, args ...interface{}) *APIError {
 	return New(typ, fmt.Sprintf(tmpl, args...))
 }
 
-// WithRetryAfter marks e as an error that a client can retry, and returns e.
-// A wait of 0 or less lets the server calculate the Retry-After value from its backoff config.
-// A wait above 0 is the Retry-After value, rounded up to whole seconds.
+// WithRetryAfter returns a copy of e, marked as an error that a client can retry after wait.
+// The query-frontend rounds wait up to whole seconds when it writes the Retry-After header.
+// A wait of 0 or less returns an unmarked copy.
 func (e *APIError) WithRetryAfter(wait time.Duration) *APIError {
-	e.retryAfter = wait
-	e.hasRetryAfter = true
-	return e
+	c := *e
+	c.retryAfter = max(wait, 0)
+	c.hasRetryAfter = wait > 0
+	return &c
 }
 
-// RetryAfter returns the wait that WithRetryAfter set on the APIError in err.
-// ok is false if err holds no APIError, or if WithRetryAfter was not called on it.
+// WithRetryAfterBackoff returns a copy of e, marked as an error that a client can retry.
+// The query-frontend calculates the Retry-After value from its backoff config.
+func (e *APIError) WithRetryAfterBackoff() *APIError {
+	c := *e
+	c.retryAfter = 0
+	c.hasRetryAfter = true
+	return &c
+}
+
+// RetryAfter returns the wait that WithRetryAfter or WithRetryAfterBackoff set on the APIError in err.
+// The wait is 0 for an error that WithRetryAfterBackoff marked.
+// ok is false if err holds no APIError, or if the APIError has no mark.
 func RetryAfter(err error) (wait time.Duration, ok bool) {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) {

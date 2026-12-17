@@ -96,13 +96,13 @@ func TestWriteError_RetryAfterHeader(t *testing.T) {
 	}{
 		{
 			name:               "429 marked for retry with header enabled sets Retry-After",
-			err:                apierror.New(apierror.TypeTooManyRequests, "too many requests").WithRetryAfter(0),
+			err:                apierror.New(apierror.TypeTooManyRequests, "too many requests").WithRetryAfterBackoff(),
 			retryCfg:           retryCfg,
 			expectedRetryAfter: "3",
 		},
 		{
 			name:               "429 marked for retry with header disabled omits Retry-After",
-			err:                apierror.New(apierror.TypeTooManyRequests, "too many requests").WithRetryAfter(0),
+			err:                apierror.New(apierror.TypeTooManyRequests, "too many requests").WithRetryAfterBackoff(),
 			retryCfg:           retryafter.Config{},
 			expectedRetryAfter: "",
 		},
@@ -405,7 +405,7 @@ func TestHandler_ServeHTTP(t *testing.T) {
 				req.Header.Set("Retry-Attempt", "5")
 				return req
 			},
-			downstreamErr:      apierror.New(apierror.TypeTooManyRequests, "too many requests").WithRetryAfter(0),
+			downstreamErr:      apierror.New(apierror.TypeTooManyRequests, "too many requests").WithRetryAfterBackoff(),
 			expectedStatusCode: 429,
 			expectedParams: url.Values{
 				"query": []string{"some_metric"},
