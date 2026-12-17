@@ -10,9 +10,12 @@ import (
 	"github.com/grafana/dskit/grpcutil"
 	"github.com/grafana/dskit/httpgrpc"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 
 	"github.com/grafana/mimir/pkg/api"
+	"github.com/grafana/mimir/pkg/mimirpb"
+	"github.com/grafana/mimir/pkg/util/globalerror"
 )
 
 func TestGrpcInflightMethodLimiter(t *testing.T) {
@@ -151,6 +154,63 @@ func TestGrpcInflightMethodLimiter(t *testing.T) {
 		_, ok := grpcutil.ErrorToStatus(err)
 		require.True(t, ok)
 		require.Nil(t, ctx.Value(rpcCallCtxKey))
+	})
+
+	t.Run("ingester read receiver, too busy error keeps its status code and cause", func(t *testing.T) {
+		tooBusyErr := globalerror.WrapErrorWithGRPCStatus(errors.New("ingester is too busy"), codes.ResourceExhausted, &mimirpb.ErrorDetails{Cause: mimirpb.ERROR_CAUSE_TOO_BUSY})
+
+		assertTooBusy := func(t *testing.T, err error) {
+			t.Helper()
+			require.Error(t, err)
+			st, ok := grpcutil.ErrorToStatus(err)
+			require.True(t, ok)
+			require.Equal(t, codes.ResourceExhausted, st.Code())
+			require.Len(t, st.Details(), 1)
+			details, ok := st.Details()[0].(*mimirpb.ErrorDetails)
+			require.True(t, ok)
+			require.Equal(t, mimirpb.ERROR_CAUSE_TOO_BUSY, details.GetCause())
+		}
+
+		t.Run("when starting the read request", func(t *testing.T) {
+			m := &mockIngesterReceiver{returnError: tooBusyErr}
+			l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil)
+
+			ctx, err := l.RPCCallStarting(context.Background(), ingesterMethod, nil)
+			assertTooBusy(t, err)
+			require.Nil(t, ctx.Value(rpcCallCtxKey))
+		})
+
+		t.Run("when preparing the read request", func(t *testing.T) {
+			m := &mockIngesterReceiver{}
+			l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil)
+
+			ctx, err := l.RPCCallStarting(context.Background(), ingesterMethod, nil)
+			require.NoError(t, err)
+
+			m.returnError = tooBusyErr
+			_, err = l.RPCCallProcessing(ctx, ingesterMethod)
+			assertTooBusy(t, err)
+		})
+	})
+
+	t.Run("ingester read receiver, status errors without the too busy cause are still reported as unavailable", func(t *testing.T) {
+		m := &mockIngesterReceiver{returnError: globalerror.WrapErrorWithGRPCStatus(errors.New("boom"), codes.ResourceExhausted, nil)}
+		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil)
+
+		_, err := l.RPCCallStarting(context.Background(), ingesterMethod, nil)
+		st, ok := grpcutil.ErrorToStatus(err)
+		require.True(t, ok)
+		require.Equal(t, codes.Unavailable, st.Code())
+	})
+
+	t.Run("ingester push receiver, too busy error is still reported as unavailable", func(t *testing.T) {
+		m := &mockIngesterReceiver{returnError: globalerror.WrapErrorWithGRPCStatus(errors.New("busy"), codes.ResourceExhausted, &mimirpb.ErrorDetails{Cause: mimirpb.ERROR_CAUSE_TOO_BUSY})}
+		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil)
+
+		_, err := l.RPCCallStarting(context.Background(), ingesterPushMethod, nil)
+		st, ok := grpcutil.ErrorToStatus(err)
+		require.True(t, ok)
+		require.Equal(t, codes.Unavailable, st.Code())
 	})
 
 	t.Run("ingester read receiver, without size", func(t *testing.T) {

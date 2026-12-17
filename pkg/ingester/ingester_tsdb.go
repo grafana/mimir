@@ -25,8 +25,6 @@ import (
 	"github.com/prometheus/prometheus/tsdb"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/grafana/mimir/pkg/ingester/activeseries"
-	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
 	"github.com/grafana/mimir/pkg/ingester/lookupplan"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 	util_log "github.com/grafana/mimir/pkg/util/log"
@@ -124,7 +122,6 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 	userLogger := util_log.WithUserID(userID, i.logger)
 
 	blockRanges := i.cfg.BlocksStorageConfig.TSDB.BlockRanges.ToMilliseconds()
-	matchersConfig := i.limits.ActiveSeriesCustomTrackersConfig(userID)
 
 	initialLocalLimit := 0
 	if i.limiter != nil {
@@ -138,7 +135,6 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 	userDB := &userTSDB{
 		cfg:                     &i.cfg,
 		userID:                  userID,
-		activeSeries:            activeseries.NewActiveSeries(asmodel.NewMatchers(matchersConfig), i.cfg.ActiveSeriesMetrics.IdleTimeout, i.costAttributionMgr.ActiveSeriesTracker(userID)),
 		seriesInMetric:          newMetricCounter(i.limiter, i.cfg.getIgnoreSeriesLimitForMetricNamesMap()),
 		ingestedAPISamples:      util_math.NewEWMARate(0.2, i.cfg.RateUpdatePeriod),
 		ingestedRuleSamples:     util_math.NewEWMARate(0.2, i.cfg.RateUpdatePeriod),
@@ -208,13 +204,14 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 		},
 	}
 	engine, err := i.engineFactory.open(tenantEngineOpenOptions{
-		userDB:   userDB,
-		dir:      udir,
-		logger:   userLogger,
-		registry: tsdbPromReg,
-		tsdb:     tsdbOpts,
-		bucket:   i.bucket,
-		limits:   i.limits,
+		costTracker: i.costAttributionMgr.ActiveSeriesTracker(userID),
+		userDB:      userDB,
+		dir:         udir,
+		logger:      userLogger,
+		registry:    tsdbPromReg,
+		tsdb:        tsdbOpts,
+		bucket:      i.bucket,
+		limits:      i.limits,
 	})
 	if err != nil {
 		return nil, err
@@ -340,7 +337,7 @@ func (i *Ingester) closeAllTSDB() {
 			i.tsdbsMtx.Unlock()
 
 			i.metrics.memUsers.Dec()
-			i.metrics.deletePerUserCustomTrackerMetrics(userID, db.activeSeries.CurrentMatcherNames())
+			i.metrics.deletePerUserCustomTrackerMetrics(userID, db.db.activeSeriesMatcherNames())
 		}(userDB)
 	}
 
@@ -499,7 +496,8 @@ func (i *Ingester) getOldestUnshippedBlockMetric() float64 {
 
 	oldest := uint64(0)
 	for _, db := range i.tsdbs {
-		if ts := db.engine().OldestUnshippedBlockTime(); oldest == 0 || ts < oldest {
+		// Skip tenants without unshipped blocks, they report 0.
+		if ts := db.engine().OldestUnshippedBlockTime(); ts != 0 && (oldest == 0 || ts < oldest) {
 			oldest = ts
 		}
 	}
@@ -621,7 +619,7 @@ func (i *Ingester) closeAndDeleteUserTSDBIfIdle(userID string) tsdbCloseCheckRes
 
 	i.deleteUserMetadata(userID)
 	i.metrics.deletePerUserMetrics(userID)
-	i.metrics.deletePerUserCustomTrackerMetrics(userID, userDB.activeSeries.CurrentMatcherNames())
+	i.metrics.deletePerUserCustomTrackerMetrics(userID, userDB.db.activeSeriesMatcherNames())
 	i.computeWorkerPool.RemoveTenant(userID)
 
 	// And delete local data.

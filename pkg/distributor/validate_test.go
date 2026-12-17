@@ -8,12 +8,14 @@ package distributor
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -37,6 +39,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
+	"golang.org/x/crypto/blake2b"
 	grpcstatus "google.golang.org/grpc/status"
 	golangproto "google.golang.org/protobuf/proto"
 
@@ -45,6 +48,7 @@ import (
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/globalerror"
+	"github.com/grafana/mimir/pkg/util/rw2util"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
 
@@ -987,8 +991,13 @@ func TestValidateMetadata(t *testing.T) {
 
 // validateLabelsErr runs validateLabels and returns the error it recorded.
 func validateLabelsErr(cfg labelValidationConfig, ls []mimirpb.UnsafeMutableLabel, skipLabelValidation, skipLabelCountValidation bool) error {
+	validator := writeRequestValidator{
+		cfg:                      validationConfig{labels: cfg},
+		skipLabelValidation:      skipLabelValidation,
+		skipLabelCountValidation: skipLabelCountValidation,
+	}
 	var res validationResult
-	validateLabels(&res, cfg, ls, skipLabelValidation, skipLabelCountValidation, nil, 1)
+	validator.validateLabels(&res, ls, 1)
 	return res.Error()
 }
 
@@ -1086,8 +1095,9 @@ func TestValidateLabels_BlockedLabelNamesForLabelValueBytes(t *testing.T) {
 			{Name: "logs", Value: "some log line"},
 		}
 
+		validator := writeRequestValidator{cfg: validationConfig{labels: cfg}}
 		var res validationResult
-		validateLabels(&res, cfg, ls, false, false, nil, 1)
+		validator.validateLabels(&res, ls, 1)
 		m.update(res.discardedSamplesByReason, userID, "")
 		require.Equal(t, blockedLabelValueBytesError{
 			LabelName: "logs",
@@ -1184,8 +1194,9 @@ func TestValidateLabel_UseAfterRelease(t *testing.T) {
 	careg := prometheus.NewRegistry()
 	manager, err := costattribution.NewManager(5*time.Second, 10*time.Second, log.NewNopLogger(), limits, reg, careg)
 	require.NoError(t, err)
+	validator := writeRequestValidator{cfg: validationConfig{labels: cfg}, skipLabelValidation: true, skipLabelCountValidation: true}
 	var res validationResult
-	validateLabels(&res, cfg, ts.Labels, true, true, nil, 1)
+	validator.validateLabels(&res, ts.Labels, 1)
 	s.update(res.discardedSamplesByReason, userID, "custom label")
 	for reason, count := range res.discardedSamplesByReason {
 		manager.SampleTracker(userID).IncrementDiscardedSamples(ts.Labels, float64(count), reason, time.Now())
@@ -1762,15 +1773,32 @@ func TestValidUTF8Message(t *testing.T) {
 	}
 }
 
-func TestHashLabelValueInto(t *testing.T) {
+func TestWriteRequestValidator_ReplaceTooLongValue(t *testing.T) {
 	t.Parallel()
 
-	input := strings.Repeat("x", 100)
-	result := hashLabelValueInto(input, input)
-	require.Equal(t, "(hash:58f49f86224fc9467549c0954fb0b9dc706e6728023bb7bd88b7958cf2115ac8)", result)
-	require.Len(t, result, validation.LabelValueHashLen)
-	// Check that input's underlying array was kept.
-	require.Equal(t, unsafe.StringData(input), unsafe.StringData(result))
+	const wantHash = "(hash:58f49f86224fc9467549c0954fb0b9dc706e6728023bb7bd88b7958cf2115ac8)"
+	for _, tc := range []struct {
+		name      string
+		prefixLen int
+		want      string
+	}{
+		{name: "drop", prefixLen: 0, want: wantHash},
+		{name: "truncate", prefixLen: 9, want: "xxxxxxxxx" + wantHash},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var validator writeRequestValidator
+			input := strings.Repeat("x", 100)
+
+			result := validator.replaceTooLongValue(input, tc.prefixLen)
+			require.Equal(t, tc.want, result)
+			// The input must be left untouched, and the result must not reference its bytes.
+			require.Equal(t, strings.Repeat("x", 100), input)
+			require.NotSame(t, unsafe.StringData(input), unsafe.StringData(result))
+
+			// Replacing the same value again returns the memoized replacement.
+			require.Same(t, unsafe.StringData(result), unsafe.StringData(validator.replaceTooLongValue(input, tc.prefixLen)))
+		})
+	}
 }
 
 type logRecorder struct {
@@ -1916,6 +1944,125 @@ func TestValidateSample_EnforceOOOWindowOnDistributor(t *testing.T) {
 			herr := hres.Error()
 			require.Error(t, herr)
 			require.Contains(t, herr.Error(), string(tc.wantErrID))
+		})
+	}
+}
+
+func TestValidateLabels_RW2SharedOverLengthLabelValues(t *testing.T) {
+	t.Parallel()
+
+	const maxLabelValueLength = 80 // Must be >= validation.LabelValueHashLen (71).
+	shared := strings.Repeat("s", 120)
+	unshared := strings.Repeat("u", 100)
+	// Made of 2-byte characters, so that the truncation point (9) would split a character.
+	sharedMultiByte := strings.Repeat("é", 60)
+	sharedMetricName := strings.Repeat("m", 120)
+
+	// In a Remote Write 2.0 request, all series that reference the same symbol
+	// get label values that point to the same bytes of the request buffer.
+	syms := rw2util.NewSymbolTableBuilder(nil)
+	series := [][]string{
+		{model.MetricNameLabel, "metric_a", "value", shared},
+		{model.MetricNameLabel, "metric_b", "value", shared},
+		{model.MetricNameLabel, "metric_c", "other", shared, "value", unshared},
+		{model.MetricNameLabel, "metric_d", "other", shared, "value", shared},
+		{model.MetricNameLabel, "metric_e", "value", shared},
+		{model.MetricNameLabel, "metric_f", "value", sharedMultiByte},
+		{model.MetricNameLabel, "metric_g", "value", sharedMultiByte},
+		{model.MetricNameLabel, sharedMetricName, "value", "h"},
+		{model.MetricNameLabel, sharedMetricName, "value", "i"},
+	}
+	rw2Req := &mimirpb.WriteRequest{}
+	for _, ls := range series {
+		refs := make([]uint32, 0, len(ls))
+		for _, s := range ls {
+			refs = append(refs, syms.GetSymbol(s))
+		}
+		rw2Req.TimeseriesRW2 = append(rw2Req.TimeseriesRW2, mimirpb.TimeSeriesRW2{
+			LabelsRefs: refs,
+			Samples:    []mimirpb.Sample{{Value: 1, TimestampMs: 1}},
+		})
+	}
+	rw2Req.SymbolsRW2 = syms.GetSymbols()
+	data, err := rw2Req.Marshal()
+	require.NoError(t, err)
+
+	hashOf := func(v string) string {
+		h := blake2b.Sum256([]byte(v))
+		return "(hash:" + hex.EncodeToString(h[:]) + ")"
+	}
+
+	for _, tc := range []struct {
+		name     string
+		strategy validation.LabelValueLengthOverLimitStrategy
+		want     func(string) string
+	}{
+		{
+			name:     "truncate",
+			strategy: validation.LabelValueLengthOverLimitStrategyTruncate,
+			want: func(v string) string {
+				prefixLen := maxLabelValueLength - validation.LabelValueHashLen
+				for !utf8.RuneStart(v[prefixLen]) {
+					prefixLen--
+				}
+				return v[:prefixLen] + hashOf(v)
+			},
+		},
+		{
+			name:     "drop",
+			strategy: validation.LabelValueLengthOverLimitStrategyDrop,
+			want:     hashOf,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Unmarshaling makes label values point into the buffer, so each subtest needs its own copy.
+			req := &mimirpb.PreallocWriteRequest{UnmarshalFromRW2: true}
+			require.NoError(t, req.Unmarshal(slices.Clone(data)))
+			t.Cleanup(func() { mimirpb.ReuseSlice(req.Timeseries) })
+			require.Len(t, req.Timeseries, len(series))
+
+			// Precondition: the shared value is the same symbol, so all series point to the same bytes.
+			sharedValue := req.Timeseries[0].Labels[1].Value
+			require.Equal(t, shared, sharedValue)
+			require.Same(t, unsafe.StringData(sharedValue), unsafe.StringData(req.Timeseries[1].Labels[1].Value))
+
+			cfg := labelValidationConfig{
+				maxLabelNameLength:                100,
+				maxLabelNamesPerSeries:            10,
+				maxLabelValueLength:               maxLabelValueLength,
+				nameValidationScheme:              model.LegacyValidation,
+				labelValueLengthOverLimitStrategy: tc.strategy,
+			}
+			validator := writeRequestValidator{cfg: validationConfig{labels: cfg}}
+			for i := range req.Timeseries {
+				var res validationResult
+				require.True(t, validator.validateLabels(&res, req.Timeseries[i].Labels, 1))
+				require.NoError(t, res.Error())
+			}
+			// One replacement per distinct over-length value.
+			require.Len(t, validator.valueTooLongReplacements, 4)
+			require.Equal(t, 11, validator.valueTooLongSummaries.globalCount)
+
+			for i, ls := range series {
+				want := make([]mimirpb.LabelAdapter, 0, len(ls)/2)
+				for j := 0; j < len(ls); j += 2 {
+					v := ls[j+1]
+					if len(v) > maxLabelValueLength {
+						v = tc.want(v)
+					}
+					want = append(want, mimirpb.LabelAdapter{Name: ls[j], Value: v})
+				}
+				require.Equal(t, want, req.Timeseries[i].Labels, "series %d", i)
+				for _, l := range req.Timeseries[i].Labels {
+					require.True(t, utf8.ValidString(l.Value), "series %d label %s", i, l.Name)
+				}
+			}
+
+			// The request buffer must not be modified, because other references to the
+			// same symbol (for example, in metadata or exemplars) would change too.
+			require.Equal(t, shared, sharedValue)
 		})
 	}
 }
