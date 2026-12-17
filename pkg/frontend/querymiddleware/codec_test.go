@@ -1276,13 +1276,15 @@ func TestCodec_DecodeResponse_RetryAfterMark(t *testing.T) {
 
 			_, err := codec.DecodeMetricsQueryResponse(t.Context(), testCase.response(), nil, testutil.NewTestingLogger(t))
 			require.True(t, apierror.IsAPIError(err))
-			_, marked := apierror.RetryAfter(err)
+			wait, marked := apierror.RetryAfter(err)
 			require.Equal(t, testCase.expectedMark, marked, "metrics query response")
+			require.Zero(t, wait, "metrics query response")
 
 			_, err = codec.DecodeLabelsSeriesQueryResponse(t.Context(), testCase.response(), &PrometheusLabelNamesQueryRequest{}, testutil.NewTestingLogger(t))
 			require.True(t, apierror.IsAPIError(err))
-			_, marked = apierror.RetryAfter(err)
+			wait, marked = apierror.RetryAfter(err)
 			require.Equal(t, testCase.expectedMark, marked, "labels and series query response")
+			require.Zero(t, wait, "labels and series query response")
 		})
 	}
 }

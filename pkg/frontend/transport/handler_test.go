@@ -113,6 +113,12 @@ func TestWriteError_RetryAfterHeader(t *testing.T) {
 			expectedRetryAfter: "91",
 		},
 		{
+			name:               "429 marked with a sub-second wait sets Retry-After to 1",
+			err:                apierror.New(apierror.TypeTooManyRequests, "query limited").WithRetryAfter(400 * time.Millisecond),
+			retryCfg:           retryCfg,
+			expectedRetryAfter: "1",
+		},
+		{
 			name:               "429 not marked for retry with header enabled omits Retry-After",
 			err:                apierror.New(apierror.TypeTooManyRequests, "too many requests"),
 			retryCfg:           retryCfg,
