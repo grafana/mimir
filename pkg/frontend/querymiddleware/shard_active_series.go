@@ -94,6 +94,14 @@ func (s *shardActiveSeriesMiddleware) mergeResponses(ctx context.Context, reqs [
 	// count is fanned out to the queriers only as decode slots free up.
 	go func() {
 		processErr = s.processShardedRequests(ctx, reqs, func(reqCtx context.Context, resp *http.Response) error {
+			// A failed shard cancels reqCtx. A shard that returns 200 OK after that
+			// must not commit the response, so the client gets the failed shard's
+			// status.
+			if err := reqCtx.Err(); err != nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				return err
+			}
 			firstShardOKOnce.Do(func() { close(firstShardOK) })
 
 			dec := borrowShardActiveSeriesResponseDecoder(reqCtx, resp.Body, streamCh)
@@ -117,8 +125,14 @@ func (s *shardActiveSeriesMiddleware) mergeResponses(ctx context.Context, reqs [
 	select {
 	case <-firstShardOK:
 	case <-processDone:
-		if processErr != nil {
-			return nil, processErr
+		// Both channels are closed when a shard returns 200 OK and then fails
+		// without sending to streamCh, for example with a malformed body.
+		select {
+		case <-firstShardOK:
+		default:
+			if processErr != nil {
+				return nil, processErr
+			}
 		}
 	}
 
