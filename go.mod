@@ -32,7 +32,7 @@ require (
 	github.com/google/gopacket v1.1.19
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/mux v1.8.1
-	github.com/grafana/dskit v0.0.0-20261211011246-a27e2cbda866
+	github.com/grafana/dskit v0.0.0-20261217183522-f780a91cefb7
 	github.com/grafana/e2e v0.1.2-0.20261026011823-81b51f5a0481
 	github.com/grafana/gomemcache v0.0.0-20261209153048-c4870ffb8c19
 	github.com/grafana/regexp v0.0.0-20261125153703-2a302228d4e4

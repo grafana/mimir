@@ -2990,14 +2990,14 @@
                         },
                         {
                           "kind": "field",
-                          "name": "free_list_shards",
+                          "name": "free_list_stripes",
                           "required": false,
-                          "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                          "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                           "fieldValue": null,
-                          "fieldDefaultValue": 1,
-                          "fieldFlag": "querier.mimir-query-engine.range-vector-splitting.memcached.free-list-shards",
+                          "fieldDefaultValue": 16,
+                          "fieldFlag": "querier.mimir-query-engine.range-vector-splitting.memcached.free-list-stripes",
                           "fieldType": "int",
-                          "fieldCategory": "experimental"
+                          "fieldCategory": "advanced"
                         },
                         {
                           "kind": "field",
@@ -9392,14 +9392,14 @@
                 },
                 {
                   "kind": "field",
-                  "name": "free_list_shards",
+                  "name": "free_list_stripes",
                   "required": false,
-                  "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                  "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                   "fieldValue": null,
-                  "fieldDefaultValue": 1,
-                  "fieldFlag": "query-frontend.results-cache.memcached.free-list-shards",
+                  "fieldDefaultValue": 16,
+                  "fieldFlag": "query-frontend.results-cache.memcached.free-list-stripes",
                   "fieldType": "int",
-                  "fieldCategory": "experimental"
+                  "fieldCategory": "advanced"
                 },
                 {
                   "kind": "field",
@@ -9726,14 +9726,14 @@
                 },
                 {
                   "kind": "field",
-                  "name": "free_list_shards",
+                  "name": "free_list_stripes",
                   "required": false,
-                  "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                  "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                   "fieldValue": null,
-                  "fieldDefaultValue": 1,
-                  "fieldFlag": "query-frontend.cardinality-estimation-cache.memcached.free-list-shards",
+                  "fieldDefaultValue": 16,
+                  "fieldFlag": "query-frontend.cardinality-estimation-cache.memcached.free-list-stripes",
                   "fieldType": "int",
-                  "fieldCategory": "experimental"
+                  "fieldCategory": "advanced"
                 },
                 {
                   "kind": "field",
@@ -12311,14 +12311,14 @@
                     },
                     {
                       "kind": "field",
-                      "name": "free_list_shards",
+                      "name": "free_list_stripes",
                       "required": false,
-                      "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                      "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                       "fieldValue": null,
-                      "fieldDefaultValue": 1,
-                      "fieldFlag": "blocks-storage.bucket-store.index-cache.memcached.free-list-shards",
+                      "fieldDefaultValue": 16,
+                      "fieldFlag": "blocks-storage.bucket-store.index-cache.memcached.free-list-stripes",
                       "fieldType": "int",
-                      "fieldCategory": "experimental"
+                      "fieldCategory": "advanced"
                     },
                     {
                       "kind": "field",
@@ -12655,14 +12655,14 @@
                     },
                     {
                       "kind": "field",
-                      "name": "free_list_shards",
+                      "name": "free_list_stripes",
                       "required": false,
-                      "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                      "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                       "fieldValue": null,
-                      "fieldDefaultValue": 1,
-                      "fieldFlag": "blocks-storage.bucket-store.index-header-cache.memcached.free-list-shards",
+                      "fieldDefaultValue": 16,
+                      "fieldFlag": "blocks-storage.bucket-store.index-header-cache.memcached.free-list-stripes",
                       "fieldType": "int",
-                      "fieldCategory": "experimental"
+                      "fieldCategory": "advanced"
                     },
                     {
                       "kind": "field",
@@ -13034,14 +13034,14 @@
                     },
                     {
                       "kind": "field",
-                      "name": "free_list_shards",
+                      "name": "free_list_stripes",
                       "required": false,
-                      "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                      "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                       "fieldValue": null,
-                      "fieldDefaultValue": 1,
-                      "fieldFlag": "blocks-storage.bucket-store.chunks-cache.memcached.free-list-shards",
+                      "fieldDefaultValue": 16,
+                      "fieldFlag": "blocks-storage.bucket-store.chunks-cache.memcached.free-list-stripes",
                       "fieldType": "int",
-                      "fieldCategory": "experimental"
+                      "fieldCategory": "advanced"
                     },
                     {
                       "kind": "field",
@@ -13402,14 +13402,14 @@
                     },
                     {
                       "kind": "field",
-                      "name": "free_list_shards",
+                      "name": "free_list_stripes",
                       "required": false,
-                      "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                      "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                       "fieldValue": null,
-                      "fieldDefaultValue": 1,
-                      "fieldFlag": "blocks-storage.bucket-store.metadata-cache.memcached.free-list-shards",
+                      "fieldDefaultValue": 16,
+                      "fieldFlag": "blocks-storage.bucket-store.metadata-cache.memcached.free-list-stripes",
                       "fieldType": "int",
-                      "fieldCategory": "experimental"
+                      "fieldCategory": "advanced"
                     },
                     {
                       "kind": "field",
@@ -15789,14 +15789,14 @@
                     },
                     {
                       "kind": "field",
-                      "name": "free_list_shards",
+                      "name": "free_list_stripes",
                       "required": false,
-                      "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                      "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                       "fieldValue": null,
-                      "fieldDefaultValue": 1,
-                      "fieldFlag": "compactor.scheduler-client.metadata-cache.memcached.free-list-shards",
+                      "fieldDefaultValue": 16,
+                      "fieldFlag": "compactor.scheduler-client.metadata-cache.memcached.free-list-stripes",
                       "fieldType": "int",
-                      "fieldCategory": "experimental"
+                      "fieldCategory": "advanced"
                     },
                     {
                       "kind": "field",
@@ -20344,14 +20344,14 @@
                 },
                 {
                   "kind": "field",
-                  "name": "free_list_shards",
+                  "name": "free_list_stripes",
                   "required": false,
-                  "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                  "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                   "fieldValue": null,
-                  "fieldDefaultValue": 1,
-                  "fieldFlag": "ruler-storage.cache.memcached.free-list-shards",
+                  "fieldDefaultValue": 16,
+                  "fieldFlag": "ruler-storage.cache.memcached.free-list-stripes",
                   "fieldType": "int",
-                  "fieldCategory": "experimental"
+                  "fieldCategory": "advanced"
                 },
                 {
                   "kind": "field",
