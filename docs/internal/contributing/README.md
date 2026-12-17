@@ -37,7 +37,7 @@ By default, new experimental features should be disabled and gated behind a per-
 
 ## Grafana Mimir Helm chart
 
-Please see the dedicated "[Contributing to Grafana Mimir helm chart](contributing-to-helm-chart.md)" page.
+The `mimir-distributed` Helm chart moved to [grafana-community/helm-charts](https://github.com/grafana-community/helm-charts). Refer to [#17112](https://github.com/grafana/mimir/issues/17112) for details.
 
 ## Formatting
 
