@@ -160,28 +160,10 @@ jobs:
         run: |
           make BUILD_IN_CONTAINER=false jsonnet-conftest-test
           python3 operations/mimir-tests/check-generated.py
-
-  lint-helm:
-    runs-on: ubuntu-x64
-    needs:
-      - prepare
-    container:
-      image: ${{ needs.prepare.outputs.build_image }} # zizmor: ignore[unpinned-images] The image output produced by the prepare step is pinned
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
-        with:
-          persist-credentials: false
-      - name: Run Git Config
-        run: git config --global --add safe.directory '*'
-        # Commands in the Makefile are hardcoded with an assumed file structure of the CI container
-        # Symlink ensures paths specified in previous commands don’t break
-      - name: Symlink Expected Path to Workspace
+      - name: Check Rego Policies
         run: |
-          mkdir -p /go/src/github.com/grafana/mimir
-          ln -s $GITHUB_WORKSPACE/* /go/src/github.com/grafana/mimir
-      - name: Check Helm Tests
-        run: make BUILD_IN_CONTAINER=false check-helm-tests
+          make BUILD_IN_CONTAINER=false check-conftest-fmt
+          make BUILD_IN_CONTAINER=false conftest-verify
 
   # Compile integration test binaries once and save the Go build cache, so that the
   # integration test jobs can reuse it. The cache is keyed by go.sum hash: it's rebuilt only
@@ -776,7 +758,6 @@ jobs:
       - test-docs
       - lint
       - lint-jsonnet
-      - lint-helm
       - integration
     # Only deploy images on pushes to the grafana/mimir repo, which either are tag pushes or weekly release branch pushes.
     if: needs.prepare.outputs.is_deploy == 'true'
@@ -872,7 +853,6 @@ jobs:
       - goversion
       - lint
       - lint-jsonnet
-      - lint-helm
       - test
       - test-docs
       - build-metaconvert-image
