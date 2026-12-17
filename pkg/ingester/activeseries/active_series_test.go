@@ -808,6 +808,28 @@ func testUpdateSeries(t *testing.T, c *ActiveSeries) {
 	assert.Empty(t, c.deleted.keys)
 }
 
+func TestActiveSeries_LazyStripeAllocation(t *testing.T) {
+	matchers := func(job string) *asmodel.Matchers {
+		return asmodel.NewMatchers(MustNewCustomTrackersConfigFromMap(t, map[string]string{job: fmt.Sprintf(`{job="%s"}`, job)}))
+	}
+	c := NewActiveSeries(matchers("db"), DefaultTimeout, nil)
+	c.ReloadSeriesConfig(matchers("api"), nil, true, false, nil)
+	require.Equal(t, []string{"api"}, c.CurrentMatcherNames())
+	for i := range c.stripes {
+		s := &c.stripes[i]
+		require.Nil(t, s.refs)
+		require.Nil(t, s.activeMatching)
+		require.Nil(t, s.activeMatchingNativeHistograms)
+		require.Nil(t, s.activeMatchingNativeHistogramBuckets)
+	}
+
+	c.UpdateSeries(labels.FromStrings("job", "api"), 1, time.Now(), 3, false, nil)
+	_, series, _, _, histograms, _, buckets := c.ActiveWithMatchers()
+	require.Equal(t, []int{1}, series)
+	require.Equal(t, []int{1}, histograms)
+	require.Equal(t, []int{3}, buckets)
+}
+
 func TestActiveSeries_UpdateSeries_Clear(t *testing.T) {
 	asm := asmodel.NewMatchers(MustNewCustomTrackersConfigFromMap(t, map[string]string{"foo": `{a=~"2|3|4"}`}))
 	c := NewActiveSeries(asm, DefaultTimeout, nil)
@@ -1553,6 +1575,25 @@ func BenchmarkActiveSeries_ReloadMatchersConfig(b *testing.B) {
 				}
 				c.ReloadSeriesConfig(newAsm, nil, true, false, idx)
 				c.Purge(currentTime, idx)
+			}
+		})
+	}
+}
+
+func BenchmarkNativeTrackerSetup(b *testing.B) {
+	for _, n := range []int{0, 16, 256} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			cfg := make(map[string]string, n)
+			for i := range n {
+				cfg[fmt.Sprint("job", i)] = fmt.Sprintf(`{job="job%d"}`, i)
+			}
+			matchers := asmodel.NewMatchers(MustNewCustomTrackersConfigFromMap(b, cfg))
+			b.ReportAllocs()
+			for b.Loop() {
+				c := NewActiveSeries(matchers, DefaultTimeout, nil)
+				if len(c.CurrentMatcherNames()) != n {
+					b.Fatal("lost tracker names")
+				}
 			}
 		})
 	}
