@@ -7665,12 +7665,11 @@ The `memcached` block configures the Memcached-based caching backend. The suppor
 # CLI flag: -<prefix>.memcached.max-item-size
 [max_item_size: <int> | default = 1048576]
 
-# (experimental) The number of shards to stripe the free list used for
-# connections in the cache client over. Must be a power of 2. Increasing the
-# number of shards reduces lock contention at the cost of higher or wasted
-# memory.
-# CLI flag: -<prefix>.memcached.free-list-shards
-[free_list_shards: <int> | default = 1]
+# (advanced) The number of stripes to split the free list used for connections
+# in the cache client over. Must be a power of 2. Increasing the number of
+# stripes reduces lock contention at the cost of marginally higher memory.
+# CLI flag: -<prefix>.memcached.free-list-stripes
+[free_list_stripes: <int> | default = 16]
 
 # (advanced) Enable connecting to Memcached with TLS.
 # CLI flag: -<prefix>.memcached.tls-enabled
