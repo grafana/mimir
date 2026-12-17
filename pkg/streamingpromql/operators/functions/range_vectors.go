@@ -655,26 +655,35 @@ func resetsChanges(isReset bool) RangeVectorStepFunction {
 			return 0, false, nil, nil
 		}
 
-		// resets() also counts a reset between two float samples when their start timestamps show one, even if
-		// the value didn't drop. changes() ignores start timestamps, like in Prometheus.
-		// TODO(carrieedwards): Support Histogram start timestamps
-		var stHead, stTail []int64
+		// resets() also counts a reset between two float samples or two histogram samples when their start
+		// timestamps show one, even if the value didn't drop. changes() ignores start timestamps, like in Prometheus.
+		var fSTHead, fSTTail, hSTHead, hSTTail []int64
 		if isReset {
-			stHead, stTail = step.Floats.UnsafeStartTimestamps()
+			fSTHead, fSTTail = step.Floats.UnsafeStartTimestamps()
+			hSTHead, hSTTail = step.Histograms.UnsafeStartTimestamps()
 		}
-		useStartTimestamps := len(stHead) > 0
+		useFloatStartTimestamps := len(fSTHead) > 0
+		useHistogramStartTimestamps := len(hSTHead) > 0
 
 		floatStartTimestampAt := func(idx int) int64 {
-			if idx < len(stHead) {
-				return stHead[idx]
+			if idx < len(fSTHead) {
+				return fSTHead[idx]
 			}
-			return stTail[idx-len(stHead)]
+			return fSTTail[idx-len(fSTHead)]
+		}
+
+		histogramStartTimestampAt := func(idx int) int64 {
+			if idx < len(hSTHead) {
+				return hSTHead[idx]
+			}
+			return hSTTail[idx-len(hSTHead)]
 		}
 
 		count := 0.0
 		var prevFloat float64
-		var prevFloatT, prevFloatST int64
 		var prevHist *histogram.FloatHistogram
+
+		var prevT, prevST int64
 
 		fIdx, hIdx := 0, 0
 
@@ -741,29 +750,36 @@ func resetsChanges(isReset bool) RangeVectorStepFunction {
 		}
 
 		if prevHist == nil {
-			// The first sample is a float. The first loop iteration below compares it with itself, so start from its
-			// timestamps too. Otherwise, its start timestamp could look like a reset.
-			prevFloatT = fTime
-			if useStartTimestamps {
-				prevFloatST = floatStartTimestampAt(fIdx - 1)
+			prevT = fTime
+			if useFloatStartTimestamps {
+				prevST = floatStartTimestampAt(fIdx - 1)
+			}
+		} else {
+			prevT = hTime
+			if useHistogramStartTimestamps {
+				prevST = histogramStartTimestampAt(hIdx - 1)
 			}
 		}
 
 		for fOk || hOk {
 			var currentFloat float64
-			var currentFloatT, currentFloatST int64
 			var currentHist *histogram.FloatHistogram
+			var currentT, currentST int64
 
 			if fOk && (!hOk || fTime <= hTime) {
 				currentFloat = fValue
-				currentFloatT = fTime
-				if useStartTimestamps {
-					currentFloatST = floatStartTimestampAt(fIdx - 1)
+				currentT = fTime
+				if useFloatStartTimestamps {
+					currentST = floatStartTimestampAt(fIdx - 1)
 				}
 				currentHist = nil
 				fValue, fTime, fOk, fIdx = loadFloat(fIdx)
 			} else if hOk {
 				currentHist = hValue
+				currentT = hTime
+				if useHistogramStartTimestamps {
+					currentST = histogramStartTimestampAt(hIdx - 1)
+				}
 				currentFloat = 0
 				hValue, hTime, hOk, hIdx = loadHist(hIdx)
 			}
@@ -771,7 +787,7 @@ func resetsChanges(isReset bool) RangeVectorStepFunction {
 			if prevHist == nil {
 				if currentHist == nil {
 					if isReset {
-						if currentFloat < prevFloat || (useStartTimestamps && isStartTimestampReset(prevFloatST, prevFloatT, currentFloatST, currentFloatT)) {
+						if currentFloat < prevFloat || (useFloatStartTimestamps && isStartTimestampReset(prevST, prevT, currentST, currentT)) {
 							count++
 						}
 					} else {
@@ -787,7 +803,9 @@ func resetsChanges(isReset bool) RangeVectorStepFunction {
 					count++ // Type change from histogram to float
 				} else {
 					if isReset {
-						if currentHist.DetectReset(prevHist) {
+						// Check the start timestamps first: if they show a reset, there's no
+						// need to compare the histograms.
+						if (useHistogramStartTimestamps && isStartTimestampReset(prevST, prevT, currentST, currentT)) || currentHist.DetectReset(prevHist) {
 							count++
 						}
 					} else {
@@ -800,13 +818,14 @@ func resetsChanges(isReset bool) RangeVectorStepFunction {
 
 			if currentHist == nil {
 				prevFloat = currentFloat
-				prevFloatT = currentFloatT
-				prevFloatST = currentFloatST
 				prevHist = nil
 			} else {
 				prevHist = currentHist
 				prevFloat = 0
 			}
+
+			prevT = currentT
+			prevST = currentST
 		}
 
 		return count, true, nil, nil
@@ -982,7 +1001,17 @@ func irateIdelta(isRate bool) RangeVectorStepFunction {
 			lastSample := step.Histograms.PointAt(histogramCount - 1)
 			secondLastSample := step.Histograms.PointAt(histogramCount - 2)
 
-			value, err := histogramIrateIdelta(isRate, lastSample, secondLastSample, emitAnnotation)
+			// irate() also treats a change in start timestamp between the two samples as a counter reset, even if
+			// the histogram didn't drop. idelta() ignores start timestamps.
+			startTimestampReset := false
+			if isRate && step.Histograms.HasStartTimestamps() {
+				startTimestampReset = isStartTimestampReset(
+					step.Histograms.StartTimestampAt(histogramCount-2), secondLastSample.T,
+					step.Histograms.StartTimestampAt(histogramCount-1), lastSample.T,
+				)
+			}
+
+			value, err := histogramIrateIdelta(isRate, lastSample, secondLastSample, startTimestampReset, emitAnnotation)
 			return 0, false, value, err
 		}
 
@@ -991,8 +1020,7 @@ func irateIdelta(isRate bool) RangeVectorStepFunction {
 		secondLastSample := step.Floats.PointAt(floatCount - 2)
 
 		// irate() also treats a change in start timestamp between the two samples as a counter reset, even if the
-		// value didn't drop. idelta() ignores start timestamps, like in Prometheus.
-		// TODO(carrieedwards): Add support for Histogram start timestamps
+		// value didn't drop. idelta() ignores start timestamps.
 		startTimestampReset := false
 		if isRate && step.Floats.HasStartTimestamps() {
 			startTimestampReset = isStartTimestampReset(
@@ -1033,7 +1061,10 @@ func floatIrateIdelta(isRate bool, lastSample, secondLastSample promql.FPoint, s
 	return resultValue, true
 }
 
-func histogramIrateIdelta(isRate bool, lastSample, secondLastSample promql.HPoint, emitAnnotation types.EmitAnnotationFunc) (*histogram.FloatHistogram, error) {
+// histogramIrateIdelta computes irate() or idelta() from the last two histogram samples.
+// startTimestampReset is only used for irate(): it is true if the samples' start timestamps show a counter reset
+// between them.
+func histogramIrateIdelta(isRate bool, lastSample, secondLastSample promql.HPoint, startTimestampReset bool, emitAnnotation types.EmitAnnotationFunc) (*histogram.FloatHistogram, error) {
 	resultValue := lastSample.H.Copy()
 
 	if isRate && (lastSample.H.CounterResetHint == histogram.GaugeType || secondLastSample.H.CounterResetHint == histogram.GaugeType) {
@@ -1044,7 +1075,9 @@ func histogramIrateIdelta(isRate bool, lastSample, secondLastSample promql.HPoin
 		emitAnnotation(annotations.NewNativeHistogramNotGaugeWarning)
 	}
 
-	if !isRate || !lastSample.H.DetectReset(secondLastSample.H) {
+	// Check startTimestampReset first: if the start timestamps show a reset, there's no need to
+	// compare the histograms.
+	if !isRate || !(startTimestampReset || lastSample.H.DetectReset(secondLastSample.H)) {
 		_, _, nhcbBoundsReconciled, err := resultValue.Sub(secondLastSample.H)
 		if err != nil {
 			// Convert the error to an annotation, if we can.
