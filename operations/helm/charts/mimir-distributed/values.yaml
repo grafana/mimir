@@ -805,6 +805,50 @@ distributor:
   replicas: 1
   revisionHistoryLimit: null
 
+  # -- Run one distributor Deployment per zone, as the jsonnet library does with multi-zone distributors.
+  # Each zone gets its own Deployment, headless Service and, when kedaAutoscaling is enabled, its own ScaledObject
+  # that only reads the metrics of that zone's pods, so every zone scales on its own load.
+  # kedaAutoscaling.minReplicaCount and maxReplicaCount then apply per zone. Without autoscaling, replicas is split evenly across zones.
+  # The distributor Services keep selecting the pods of all zones.
+  zoneAwareReplication:
+    # -- Enable one distributor Deployment per zone
+    enabled: false
+    # -- topologyKey to use in pod anti-affinity. If unset, no anti-affinity rules are generated. If set, the generated anti-affinity rule makes sure that pods from different zones do not mix.
+    # E.g.: topologyKey: 'kubernetes.io/hostname'
+    topologyKey: null
+    # -- Auxiliary values to move from a single distributor Deployment to one per zone
+    migration:
+      # -- Keep the single distributor Deployment running next to the zone Deployments
+      enabled: false
+      # -- Scale the single distributor Deployment to 0
+      scaleDownDefaultZone: false
+    # -- Zone definitions for distributor zones. Note: you have to redefine the whole list to change parts as YAML does not allow to modify parts of a list.
+    zones:
+      # -- Name of the zone, used in labels and selectors. Must follow Kubernetes naming restrictions: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/
+      - name: zone-a
+        # -- nodeselector to restrict where pods of this zone can be placed. E.g.:
+        # nodeSelector:
+        #   topology.kubernetes.io/zone: zone-a
+        nodeSelector: null
+        # -- extraAffinity adds user defined custom affinity rules (merged with generated rules)
+        extraAffinity: {}
+      # -- Name of the zone, used in labels and selectors. Must follow Kubernetes naming restrictions: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/
+      - name: zone-b
+        # -- nodeselector to restrict where pods of this zone can be placed. E.g.:
+        # nodeSelector:
+        #   topology.kubernetes.io/zone: zone-b
+        nodeSelector: null
+        # -- extraAffinity adds user defined custom affinity rules (merged with generated rules)
+        extraAffinity: {}
+      # -- Name of the zone, used in labels and selectors. Must follow Kubernetes naming restrictions: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/
+      - name: zone-c
+        # -- nodeselector to restrict where pods of this zone can be placed. E.g.:
+        # nodeSelector:
+        #   topology.kubernetes.io/zone: zone-c
+        nodeSelector: null
+        # -- extraAffinity adds user defined custom affinity rules (merged with generated rules)
+        extraAffinity: {}
+
   # -- [Experimental] Configure autoscaling via KEDA (https://keda.sh). This requires having
   # KEDA already installed in the Kubernetes cluster. The metrics for scaling are read
   # according to top-level kedaAutoscaling.prometheusAddress (defaulting to metamonitoring remote-write destination).
