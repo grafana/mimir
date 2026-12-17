@@ -86,7 +86,7 @@ jobs:
         with:
           # Keep in line with go.mod: the upstream PromQL test case sync below builds a tool from this repository,
           # and doesn't download a newer Go if go.mod asks for one.
-          go-version: "1.27.3"
+          go-version: "1.27.5"
           # Nothing worth caching from `go mod` or the small sync tool, and it competes for the cache quota.
           cache: false
 
