@@ -91,7 +91,7 @@ func (s *shardBySeriesBase) shardBySeriesSelector(ctx context.Context, spanLog *
 		if errors.Is(err, errShardCountTooLow) {
 			return nil, apierror.New(apierror.TypeTooLargeEntry, fmt.Errorf("%w: try increasing the requested shard count", err).Error())
 		}
-		if apierror.IsAPIError(err) {
+		if apierror.IsAPIError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
 		return nil, apierror.New(apierror.TypeInternal, err.Error())
