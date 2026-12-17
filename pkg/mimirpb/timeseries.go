@@ -154,6 +154,12 @@ type PreallocTimeseries struct {
 	marshalledData []byte
 
 	skipUnmarshalingExemplars bool
+
+	// SourceDataPoints is the number of source data points (e.g. OTLP data points) whose values are the
+	// samples and histograms of this series. Samples that are only derived from a data point, such as the
+	// _sum and _bucket series of a classic histogram, don't count. It is only set by the OTLP conversion, is
+	// never sent over the wire, and is zero for series which have no such source accounting.
+	SourceDataPoints int
 }
 
 // RemoveLabel removes the label labelName from this timeseries, if it exists.
@@ -276,6 +282,7 @@ func (p *PreallocTimeseries) Unmarshal(dAtA []byte, symbols *rw2PagedSymbols, me
 		p.marshalledData = dAtA
 	}
 	p.TimeSeries = TimeseriesFromPool()
+	p.SourceDataPoints = 0
 	p.SkipUnmarshalingExemplars = p.skipUnmarshalingExemplars
 	if symbols != nil {
 		return p.UnmarshalRW2(dAtA, symbols, metadata, skipNormalizeMetricName)
@@ -576,6 +583,7 @@ func ReusePreallocTimeseries(ts *PreallocTimeseries) {
 	}
 
 	ts.marshalledData = nil
+	ts.SourceDataPoints = 0
 }
 
 // DeepCopyTimeseries copies the timeseries of one PreallocTimeseries into another one.

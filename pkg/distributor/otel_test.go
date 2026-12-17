@@ -990,6 +990,122 @@ func TestOTelDeltaIngestionMixedRequest(t *testing.T) {
 	require.Contains(t, mimirTS[0].Labels, mimirpb.LabelAdapter{Name: "__name__", Value: "good_metric"})
 }
 
+// TestOTelConversionCountsSourceDataPoints checks that the converted series account for the OTLP data points they
+// stem from, and not for the Prometheus samples these expand into.
+func TestOTelConversionCountsSourceDataPoints(t *testing.T) {
+	ts := pcommon.NewTimestampFromTime(time.Unix(100, 0))
+
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "svc")
+	rm.Resource().Attributes().PutStr("resource.attr", "value")
+	sm := rm.ScopeMetrics().AppendEmpty()
+
+	gauge := sm.Metrics().AppendEmpty()
+	gauge.SetName("g")
+	gaugePoints := gauge.SetEmptyGauge().DataPoints()
+	for i := range 2 {
+		dp := gaugePoints.AppendEmpty()
+		dp.SetTimestamp(ts)
+		dp.SetDoubleValue(1)
+		dp.Attributes().PutInt("i", int64(i))
+	}
+
+	// A classic histogram data point expands into _sum, _count and one _bucket sample per bound plus +Inf.
+	hist := sm.Metrics().AppendEmpty()
+	hist.SetName("h")
+	h := hist.SetEmptyHistogram()
+	h.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	hdp := h.DataPoints().AppendEmpty()
+	hdp.SetTimestamp(ts)
+	hdp.SetCount(3)
+	hdp.SetSum(4)
+	hdp.ExplicitBounds().FromRaw([]float64{1, 2})
+	hdp.BucketCounts().FromRaw([]uint64{1, 1, 1})
+
+	// A summary data point expands into _sum, _count and one sample per quantile.
+	summary := sm.Metrics().AppendEmpty()
+	summary.SetName("s")
+	sdp := summary.SetEmptySummary().DataPoints().AppendEmpty()
+	sdp.SetTimestamp(ts)
+	sdp.SetCount(3)
+	sdp.SetSum(4)
+	for _, q := range []float64{0.5, 0.9} {
+		qv := sdp.QuantileValues().AppendEmpty()
+		qv.SetQuantile(q)
+		qv.SetValue(1)
+	}
+
+	exp := sm.Metrics().AppendEmpty()
+	exp.SetName("e")
+	e := exp.SetEmptyExponentialHistogram()
+	e.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
+	edp := e.DataPoints().AppendEmpty()
+	edp.SetTimestamp(ts)
+	edp.SetCount(1)
+	edp.SetSum(1)
+	edp.Positive().BucketCounts().FromRaw([]uint64{1})
+
+	converter := newOTLPMimirConverter(otlpappender.NewCombinedAppender())
+	mimirTS, _, dropped, err := otelMetricsToSeriesAndMetadata(context.Background(), converter, md, conversionOptions{}, log.NewNopLogger())
+	require.NoError(t, err)
+	require.Zero(t, dropped)
+
+	dataPointsPerSeries := map[string]int{}
+	samples := 0
+	for _, series := range mimirTS {
+		name := ""
+		for _, l := range series.Labels {
+			if l.Name == model.MetricNameLabel {
+				name = l.Value
+			}
+		}
+		if name == "s" || name == "h_bucket" {
+			// Quantile and bucket series are told apart by label in the key.
+			for _, l := range series.Labels {
+				if l.Name == "quantile" || l.Name == "le" {
+					name += "{" + l.Name + "=" + l.Value + "}"
+				}
+			}
+		}
+		dataPointsPerSeries[name] += series.SourceDataPoints
+		samples += len(series.Samples) + len(series.Histograms)
+	}
+	require.Equal(t, map[string]int{
+		"g":                 2, // Two series with one data point each.
+		"h_count":           1,
+		"h_sum":             0,
+		"h_bucket{le=1}":    0,
+		"h_bucket{le=2}":    0,
+		"h_bucket{le=+Inf}": 0,
+		"s{quantile=0.5}":   0,
+		"s{quantile=0.9}":   0,
+		"s_count":           1,
+		"s_sum":             0,
+		"e":                 1,
+		"target_info":       0,
+	}, dataPointsPerSeries)
+	require.Equal(t, samples, converter.convertedSamples)
+	require.Equal(t, 5, converter.convertedDataPoints)
+
+	pushErr := func(rejectedSamples, rejectedDataPoints int64) error {
+		return ingesterPushError{soft: true, cause: mimirpb.ERROR_CAUSE_BAD_DATA, rejectedSamples: rejectedSamples, rejectedDataPoints: rejectedDataPoints}
+	}
+	// Rejecting every sample rejects every data point, but not more of them.
+	require.Equal(t, int64(5), converter.PushRejectedDataPoints(pushErr(int64(samples), 0)))
+	require.Equal(t, int64(5), converter.PushRejectedDataPoints(pushErr(int64(samples)*10, 0)))
+	// A single rejected sample rejects at least a data point, but not more than a sample's worth.
+	require.Equal(t, int64(1), converter.PushRejectedDataPoints(pushErr(1, 0)))
+	// Data points rejected by the distributor are added as they are.
+	require.Equal(t, int64(3), converter.PushRejectedDataPoints(pushErr(0, 3)))
+	// The ingester's share is capped by the data points the distributor forwarded, so the total never exceeds the request's.
+	require.Equal(t, int64(5), converter.PushRejectedDataPoints(pushErr(int64(samples), 3)))
+	require.Equal(t, int64(5), converter.PushRejectedDataPoints(pushErr(1, 5)))
+	require.Equal(t, int64(4), converter.PushRejectedDataPoints(pushErr(1, 3)))
+	require.Equal(t, int64(2), converter.PushRejectedDataPoints(newActiveSeriesLimitedError(10, 3, http.StatusTooManyRequests, 2)))
+	require.Equal(t, int64(2), converter.PushRejectedDataPoints(newSoftValidationError(fmt.Errorf("rejected"), 2)))
+}
+
 // TestOTelCTZeroIngestion checks that when conversionOptions.enableCTZeroIngestion is true,
 // the otel start time is turned into the created timestamp of the resulting time series.
 // Also check what happens if the option is off.
@@ -1176,7 +1292,7 @@ func BenchmarkOTLPHandler(b *testing.B) {
 	limits := validation.MockDefaultOverrides()
 	handler := OTLPHandler(
 		10000000, nil, nil, false, limits, nil, nil,
-		RetryConfig{}, nil, pushFunc, nil, nil, log.NewNopLogger(),
+		RetryConfig{}, nil, pushFunc, nil, log.NewNopLogger(),
 	)
 
 	b.Run("protobuf", func(b *testing.B) {
@@ -1267,7 +1383,7 @@ func BenchmarkOTLPHandlerWithLargeMessage(b *testing.B) {
 	limits := validation.MockDefaultOverrides()
 	handler := OTLPHandler(
 		200000000, nil, nil, false, limits, nil, nil,
-		RetryConfig{}, nil, pushFunc, nil, nil, log.NewNopLogger(),
+		RetryConfig{}, nil, pushFunc, nil, log.NewNopLogger(),
 	)
 
 	b.Run("protobuf", func(b *testing.B) {
@@ -1788,14 +1904,14 @@ func TestHandlerOTLPPush(t *testing.T) {
 			series:     sampleSeries,
 			metadata:   sampleMetadata,
 			verifyFunc: func(*testing.T, context.Context, *Request, testCase) error {
-				return ingesterPushError{message: "some samples rejected", cause: mimirpb.ERROR_CAUSE_BAD_DATA, soft: true, rejectedSamples: 3}
+				return ingesterPushError{message: "some samples rejected", cause: mimirpb.ERROR_CAUSE_BAD_DATA, soft: true, rejectedSamples: 1}
 			},
 			responseCode:          http.StatusOK,
 			responseContentType:   pbContentType,
 			responseContentLength: 27,
 			expectedRetryHeader:   false,
 			expectedPartialSuccess: &colmetricpb.ExportMetricsPartialSuccess{
-				RejectedDataPoints: 3,
+				RejectedDataPoints: 1,
 				ErrorMessage:       "some samples rejected",
 			},
 		},
@@ -1875,7 +1991,7 @@ func TestHandlerOTLPPush(t *testing.T) {
 				limitsCfg.PastGracePeriod = model.Duration(time.Hour)
 				distributors, _, _, _ := prepare(t, prepConfig{numDistributors: 1, limits: &limitsCfg})
 				stubNext := func(context.Context, *Request) error {
-					return ingesterPushError{message: "some samples rejected", cause: mimirpb.ERROR_CAUSE_BAD_DATA, soft: true, rejectedSamples: 5}
+					return ingesterPushError{message: "some samples rejected", cause: mimirpb.ERROR_CAUSE_BAD_DATA, soft: true, rejectedSamples: 1}
 				}
 				return distributors[0].prePushValidationMiddleware(stubNext)(ctx, pushReq)
 			},
@@ -1884,7 +2000,7 @@ func TestHandlerOTLPPush(t *testing.T) {
 			responseContentLength: 27,
 			expectedRetryHeader:   false,
 			expectedPartialSuccess: &colmetricpb.ExportMetricsPartialSuccess{
-				RejectedDataPoints: 6, // 5 from ingester + 1 from validation
+				RejectedDataPoints: 2, // 1 from ingester + 1 from validation
 				ErrorMessage:       "some samples rejected",
 			},
 		},
@@ -1974,7 +2090,7 @@ func TestHandlerOTLPPush(t *testing.T) {
 			handler := OTLPHandler(
 				tt.maxMsgSize, nil, nil, false, limits,
 				tt.resourceAttributePromotionConfig, tt.keepIdentifyingOTelResourceAttributesConfig,
-				retryConfig, nil, pusher, nil, nil,
+				retryConfig, nil, pusher, nil,
 				util_log.MakeLeveledLogger(logs, "info"),
 			)
 
@@ -2040,7 +2156,7 @@ func TestOTLPHandler_TooFarInPast(t *testing.T) {
 		100000, nil, nil, false, ds[0].limits,
 		nil, nil, RetryConfig{}, nil,
 		ds[0].PushWithMiddlewares,
-		nil, nil, log.NewNopLogger(),
+		nil, log.NewNopLogger(),
 	)
 
 	sendOTLP := func(t *testing.T, series []prompb.TimeSeries, metadata []mimirpb.MetricMetadata) *httptest.ResponseRecorder {
@@ -2360,7 +2476,7 @@ func TestOTLPHandler_TranslationHeaders(t *testing.T) {
 			handler := OTLPHandler(
 				100000, nil, nil, tt.allowTranslationHeaders, limits,
 				nil, nil,
-				RetryConfig{}, nil, pusher, nil, nil,
+				RetryConfig{}, nil, pusher, nil,
 				log.NewNopLogger(),
 			)
 
@@ -2437,7 +2553,7 @@ func TestHandler_otlpDroppedMetricsPanic(t *testing.T) {
 			assert.False(t, request.SkipLabelValidation)
 			pushReq.CleanUp()
 			return nil
-		}, nil, nil, log.NewNopLogger(),
+		}, nil, log.NewNopLogger(),
 	)
 	handler.ServeHTTP(resp, req)
 	// Metrics with empty data points are now dropped with a warning annotation rather than
@@ -2484,7 +2600,7 @@ func TestHandler_otlpDroppedMetricsPanic2(t *testing.T) {
 			assert.Len(t, request.Timeseries, 1)
 			assert.False(t, request.SkipLabelValidation)
 			return nil
-		}, nil, nil, log.NewNopLogger(),
+		}, nil, log.NewNopLogger(),
 	)
 	handler.ServeHTTP(resp, req)
 	// Metrics with empty data points are now dropped with a warning annotation rather than
@@ -2515,7 +2631,7 @@ func TestHandler_otlpDroppedMetricsPanic2(t *testing.T) {
 			assert.Len(t, request.Timeseries, 9) // 6 buckets (including +Inf) + 2 sum/count + 2 from the first case
 			assert.False(t, request.SkipLabelValidation)
 			return nil
-		}, nil, nil, log.NewNopLogger(),
+		}, nil, log.NewNopLogger(),
 	)
 	handler.ServeHTTP(resp, req)
 	// Metrics with empty data points are now dropped with a warning annotation rather than
@@ -2541,7 +2657,7 @@ func TestHandler_otlpWriteRequestTooBigWithCompression(t *testing.T) {
 
 	handler := OTLPHandler(
 		200, nil, nil, false, nil, nil, nil,
-		RetryConfig{}, nil, readBodyPushFunc(t), nil, nil, log.NewNopLogger(),
+		RetryConfig{}, nil, readBodyPushFunc(t), nil, log.NewNopLogger(),
 	)
 	handler.ServeHTTP(resp, req)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, resp.Code)
@@ -2553,7 +2669,7 @@ func TestHandler_otlpWriteRequestTooBigWithCompression(t *testing.T) {
 	assert.Contains(t, respStatus.GetMessage(), "the incoming OTLP request has been rejected because its message size is larger than the allowed limit of 200 bytes (err-mimir-distributor-max-otlp-request-size). To adjust the related limit, configure -distributor.max-otlp-request-size, or contact your service administrator.")
 }
 
-func TestHandler_toOtlpGRPCHTTPStatus(t *testing.T) {
+func TestHandler_classifyOTLPPushError(t *testing.T) {
 	const (
 		ingesterID  = "ingester-25"
 		originalMsg = "this is an error"
@@ -2771,10 +2887,10 @@ func TestHandler_toOtlpGRPCHTTPStatus(t *testing.T) {
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			gStatus, status, soft := toOtlpGRPCHTTPStatus(tc.err)
-			assert.Equal(t, tc.expectedHTTPStatus, status)
-			assert.Equal(t, tc.expectedGRPCStatus, gStatus)
-			assert.Equal(t, tc.expectedSoft, soft)
+			pushError := classifyOTLPPushError(tc.err)
+			assert.Equal(t, tc.expectedHTTPStatus, httpRetryableToOTLPRetryable(pushError.httpCode))
+			assert.Equal(t, tc.expectedGRPCStatus, pushError.grpcCode)
+			assert.Equal(t, tc.expectedSoft, pushError.isSoft)
 		})
 	}
 }
@@ -2872,7 +2988,7 @@ func TestOTLPResponseContentType(t *testing.T) {
 			handler := OTLPHandler(100000, nil, nil, false, limits, nil, nil, RetryConfig{}, nil, func(_ context.Context, req *Request) error {
 				_, err := req.WriteRequest()
 				return err
-			}, nil, nil, log.NewNopLogger())
+			}, nil, log.NewNopLogger())
 			resp := httptest.NewRecorder()
 			handler.ServeHTTP(resp, tc.req)
 
@@ -3048,7 +3164,7 @@ func TestOTLPHandler_JSONZstdDoesNotLeakGoroutines(t *testing.T) {
 	}
 	handler := OTLPHandler(
 		1024, nil, nil, false, validation.MockDefaultOverrides(), nil, nil,
-		RetryConfig{}, nil, pushFunc, nil, nil, log.NewNopLogger(),
+		RetryConfig{}, nil, pushFunc, nil, log.NewNopLogger(),
 	)
 
 	// synctest.Test fails if any goroutine started in the bubble is still blocked when the function returns,
