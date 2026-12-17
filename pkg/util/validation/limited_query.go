@@ -4,6 +4,13 @@ package validation
 
 import "time"
 
+// The query limiter stores AllowedFrequency as the memcached TTL, which memcached keeps in whole seconds. Memcached
+// reads a TTL of 0 as "no expiry" and a TTL above 30 days as a Unix timestamp.
+const (
+	minLimitedQueryAllowedFrequency = time.Second
+	maxLimitedQueryAllowedFrequency = 30 * 24 * time.Hour
+)
+
 type LimitedQuery struct {
 	Query            string        `yaml:"query" doc:"description=Literal PromQL expression to match."`
 	AllowedFrequency time.Duration `yaml:"allowed_frequency" doc:"description=Minimum duration between matching queries. If a matching query arrives more often than this, it is rejected."`

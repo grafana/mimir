@@ -98,6 +98,7 @@ var (
 	errNegativeMaxBlocksPerStoreRequest            = fmt.Errorf("-%s must be 0 or greater", MaxBlocksPerStoreRequestFlag)
 	errInvalidFloatChunkEncoding                   = fmt.Errorf("invalid float chunk encoding (supported values: %s)", strings.Join(FloatChunkEncodingValues, ", "))
 	errInvalidHistogramChunkEncoding               = fmt.Errorf("invalid histogram chunk encoding (supported values: %s)", strings.Join(HistogramChunkEncodingValues, ", "))
+	errInvalidLimitedQueryAllowedFrequency         = fmt.Errorf("allowed_frequency must be between %s and %s", minLimitedQueryAllowedFrequency, maxLimitedQueryAllowedFrequency)
 )
 
 const (
