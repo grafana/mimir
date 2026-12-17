@@ -70,13 +70,15 @@ func (mapper *propagateMatchers) MapExpr(ctx context.Context, expr parser.Expr) 
 		return expr, false, nil
 	}
 
-	mapper.propagateMatchersInBinaryExpr(e)
+	if _, err := mapper.propagateMatchersInBinaryExpr(e); err != nil {
+		return nil, false, err
+	}
 	return e, true, nil
 }
 
 // labelSet is a set of label names. If include is true, it holds only the labels in names.
 // If include is false, it holds all labels except the labels in names.
-// Use allLabels, noLabels, onlyLabels, allLabelsExcept or onlyOrAllExcept to create one.
+// Use allLabels, onlyLabels, allLabelsExcept or onlyOrAllExcept to create one.
 type labelSet struct {
 	names   stringSet
 	include bool
@@ -84,10 +86,6 @@ type labelSet struct {
 
 func allLabels() labelSet {
 	return labelSet{}
-}
-
-func noLabels() labelSet {
-	return onlyLabels(nil)
 }
 
 func onlyLabels(names stringSet) labelSet {
@@ -178,19 +176,25 @@ func merge(a, b expressionInfo) expressionInfo {
 	return expressionInfo{selectors: append(a.selectors, b.selectors...), matchers: matchers}
 }
 
-func (mapper *propagateMatchers) propagateMatchersInBinaryExpr(e *parser.BinaryExpr) expressionInfo {
-	l := mapper.propagateMatchersAndExtractVectorSelectors(e.LHS)
-	r := mapper.propagateMatchersAndExtractVectorSelectors(e.RHS)
+func (mapper *propagateMatchers) propagateMatchersInBinaryExpr(e *parser.BinaryExpr) (expressionInfo, error) {
+	l, err := mapper.propagateMatchersAndExtractVectorSelectors(e.LHS)
+	if err != nil {
+		return expressionInfo{}, err
+	}
+	r, err := mapper.propagateMatchersAndExtractVectorSelectors(e.RHS)
+	if err != nil {
+		return expressionInfo{}, err
+	}
 	if e.Op == parser.LOR {
 		// `or` returns the series without a match from both sides, so matchers cannot propagate
 		// across it or out of it. The calls above still process the binary expressions inside each side.
-		return expressionInfo{}
+		return expressionInfo{}, nil
 	}
 
 	matching := e.VectorMatching
 	if matching == nil {
 		// One side is a scalar, so it has no vector selectors.
-		return merge(l.through(allLabels(), true), r.through(allLabels(), true))
+		return merge(l.through(allLabels(), true), r.through(allLabels(), true)), nil
 	}
 
 	// A side is required if every series in the result comes from a series on that side. Then the
@@ -209,7 +213,7 @@ func (mapper *propagateMatchers) propagateMatchersInBinaryExpr(e *parser.BinaryE
 	if requiredL && matching.FillValues.RHS == nil {
 		mapper.addMatchers(r.selectors, on.filter(l.matchers))
 	}
-	return merge(l.through(keptLabels(e, true), requiredL), r.through(keptLabels(e, false), requiredR))
+	return merge(l.through(keptLabels(e, true), requiredL), r.through(keptLabels(e, false), requiredR)), nil
 }
 
 // addMatchers adds the matchers to each vector selector, if they are on labels that can be propagated into it.
@@ -255,12 +259,12 @@ func keptLabels(e *parser.BinaryExpr, lhs bool) labelSet {
 
 // propagateMatchersAndExtractVectorSelectors propagates matchers inside the binary expressions in
 // expr, and returns what the pass knows about expr (see expressionInfo).
-func (mapper *propagateMatchers) propagateMatchersAndExtractVectorSelectors(expr parser.Expr) expressionInfo {
+func (mapper *propagateMatchers) propagateMatchersAndExtractVectorSelectors(expr parser.Expr) (expressionInfo, error) {
 	switch e := expr.(type) {
 	case *parser.VectorSelector:
 		// Matchers on any label can be propagated into a vector selector. The expressions that
 		// contain it reduce this set with through().
-		return expressionInfo{selectors: []*enrichedVectorSelector{{expr: e, propagatable: allLabels()}}, matchers: e.LabelMatchers}
+		return expressionInfo{selectors: []*enrichedVectorSelector{{expr: e, propagatable: allLabels()}}, matchers: e.LabelMatchers}, nil
 	case *parser.MatrixSelector:
 		return mapper.propagateMatchersAndExtractVectorSelectors(e.VectorSelector)
 	case *parser.ParenExpr:
@@ -272,33 +276,44 @@ func (mapper *propagateMatchers) propagateMatchersAndExtractVectorSelectors(expr
 	case *parser.Call:
 		if i, _ := VectorSelectorArgumentIndex(e.Func.Name); i >= 0 {
 			if len(e.Args) <= i {
-				return expressionInfo{}
+				return expressionInfo{}, nil
 			}
-			inner := mapper.propagateMatchersAndExtractVectorSelectors(e.Args[i])
-			return inner.through(labelsKeptByFunction(e), true)
+			inner, err := mapper.propagateMatchersAndExtractVectorSelectors(e.Args[i])
+			if err != nil {
+				return expressionInfo{}, err
+			}
+			kept, err := labelsKeptByFunction(e)
+			if err != nil {
+				return expressionInfo{}, err
+			}
+			return inner.through(kept, true), nil
 		}
 		// Even for unsupported functions, recurse into all args to process any nested
 		// BinaryExprs (e.g. `scalar(up{foo="bar"} * down)` nested inside another BinaryExpr).
 		for _, arg := range e.Args {
-			mapper.propagateMatchersAndExtractVectorSelectors(arg)
+			if _, err := mapper.propagateMatchersAndExtractVectorSelectors(arg); err != nil {
+				return expressionInfo{}, err
+			}
 		}
-		return expressionInfo{}
+		return expressionInfo{}, nil
 	case *parser.AggregateExpr:
 		// Only the grouping labels keep their values in the result. Without grouping labels, no
 		// matchers can propagate, but the call still processes the binary expressions inside the aggregation.
-		inner := mapper.propagateMatchersAndExtractVectorSelectors(e.Expr)
+		inner, err := mapper.propagateMatchersAndExtractVectorSelectors(e.Expr)
+		if err != nil {
+			return expressionInfo{}, err
+		}
 		kept := onlyOrAllExcept(newStringSet(e.Grouping), !e.Without)
 		if e.Op == parser.COUNT_VALUES {
 			// count_values sets its label to the sample value, so the input series don't have the value of this label in the result.
+			// The parser requires a string parameter, and only string literals have the string type.
 			lbl, ok := stringLiteralValue(e.Param)
 			if !ok {
-				// The parser requires a string parameter, and only string literals have the string type, so this
-				// can't happen for a parsed query. Even if it did, not propagating any matchers is safe.
-				return inner.through(noLabels(), true)
+				return expressionInfo{}, fmt.Errorf("expected a string literal parameter for count_values, got %s", e.Param)
 			}
 			kept = kept.intersect(allLabelsExcept(newStringSet([]string{lbl})))
 		}
-		return inner.through(kept, true)
+		return inner.through(kept, true), nil
 	case *parser.BinaryExpr:
 		return mapper.propagateMatchersInBinaryExpr(e)
 	// Explicitly define what is not handled to avoid confusion.
@@ -307,7 +322,7 @@ func (mapper *propagateMatchers) propagateMatchersAndExtractVectorSelectors(expr
 		// but may be added in preprocessing step.
 		return mapper.propagateMatchersAndExtractVectorSelectors(e.Expr)
 	default:
-		return expressionInfo{}
+		return expressionInfo{}, nil
 	}
 }
 
@@ -315,25 +330,24 @@ func (mapper *propagateMatchers) propagateMatchersAndExtractVectorSelectors(expr
 // supported by VectorSelectorArgumentIndex to its result. A label that the function removes or sets
 // doesn't have the same value in the input series and in the result, so matchers on it can't be
 // propagated through the function in either direction.
-func labelsKeptByFunction(e *parser.Call) labelSet {
+func labelsKeptByFunction(e *parser.Call) (labelSet, error) {
 	switch e.Func.Name {
 	case "histogram_quantile", "histogram_fraction":
 		// These functions remove the le label of classic histogram buckets.
-		return allLabelsExcept(newStringSet([]string{labels.BucketLabel}))
+		return allLabelsExcept(newStringSet([]string{labels.BucketLabel})), nil
 	case "histogram_quantiles":
 		// histogram_quantiles also sets its destination label, the second argument, to the quantile.
-		// The parser requires at least 3 arguments and a string destination label, and only string literals have the
-		// string type, so these checks can't fail for a parsed query. Even if they did, not propagating any matchers is safe.
+		// The parser requires at least 3 arguments and a string destination label, and only string literals have the string type.
 		if len(e.Args) < 2 {
-			return noLabels()
+			return labelSet{}, fmt.Errorf("expected at least 2 arguments for histogram_quantiles, got %d", len(e.Args))
 		}
 		dst, ok := stringLiteralValue(e.Args[1])
 		if !ok {
-			return noLabels()
+			return labelSet{}, fmt.Errorf("expected a string literal destination label for histogram_quantiles, got %s", e.Args[1])
 		}
-		return allLabelsExcept(newStringSet([]string{labels.BucketLabel, dst}))
+		return allLabelsExcept(newStringSet([]string{labels.BucketLabel, dst})), nil
 	default:
-		return allLabels()
+		return allLabels(), nil
 	}
 }
 

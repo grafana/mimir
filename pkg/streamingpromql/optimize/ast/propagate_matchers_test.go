@@ -316,6 +316,50 @@ func TestPropagateMatchers(t *testing.T) {
 	}
 }
 
+// TestPropagateMatchersWithInvalidArguments tests that the pass returns an error for arguments that the parser doesn't
+// allow, so these expressions can only come from code that builds or changes an expression.
+func TestPropagateMatchersWithInvalidArguments(t *testing.T) {
+	testCases := map[string]struct {
+		query       string
+		change      func(expr *parser.BinaryExpr)
+		expectedErr string
+	}{
+		"count_values with a parameter that isn't a string literal": {
+			query: `count_values("value", foo) + bar`,
+			change: func(expr *parser.BinaryExpr) {
+				expr.LHS.(*parser.AggregateExpr).Param = &parser.NumberLiteral{Val: 1}
+			},
+			expectedErr: "expected a string literal parameter for count_values, got 1",
+		},
+		"histogram_quantiles with fewer than 2 arguments": {
+			query: `histogram_quantiles(foo, "quantile", 0.5) + bar`,
+			change: func(expr *parser.BinaryExpr) {
+				call := expr.LHS.(*parser.Call)
+				call.Args = call.Args[:1]
+			},
+			expectedErr: "expected at least 2 arguments for histogram_quantiles, got 1",
+		},
+		"histogram_quantiles with a destination label that isn't a string literal": {
+			query: `histogram_quantiles(foo, "quantile", 0.5) + bar`,
+			change: func(expr *parser.BinaryExpr) {
+				expr.LHS.(*parser.Call).Args[1] = &parser.NumberLiteral{Val: 1}
+			},
+			expectedErr: "expected a string literal destination label for histogram_quantiles, got 1",
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			expr, err := promqlext.NewPromQLParser().ParseExpr(testCase.query)
+			require.NoError(t, err)
+			testCase.change(expr.(*parser.BinaryExpr))
+
+			_, err = ast.NewPropagateMatchers(prometheus.NewPedanticRegistry()).Apply(context.Background(), expr, nil)
+			require.EqualError(t, err, testCase.expectedErr)
+		})
+	}
+}
+
 func checkPropagateMatchersMetrics(t *testing.T, g prometheus.Gatherer, expectedTotal, expectedChanged int) {
 	const metricNameTotal = "cortex_mimir_query_engine_propagate_matchers_attempted_total"
 	const metricNameChanged = "cortex_mimir_query_engine_propagate_matchers_rewritten_total"
