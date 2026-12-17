@@ -550,6 +550,37 @@ func TestCreateTopics(t *testing.T) {
 		assert.GreaterOrEqual(t, time.Since(start), cfg.AutoCreateTopicMaxRetryDuration)
 	})
 
+	t.Run("should not retry past the max retry duration when it is shorter than the backoff", func(t *testing.T) {
+		var (
+			addr, cluster = createKafkaCluster(t)
+			cfg           = KafkaConfig{
+				Topic:                            "topic-name",
+				AutoCreateTopicDefaultPartitions: 100,
+				AutoCreateTopicMaxRetryDuration:  200 * time.Millisecond,
+			}
+			requests = atomic.NewInt32(0)
+		)
+		require.NoError(t, cfg.Address.Set(addr))
+
+		cluster.ControlKey(kmsg.CreateTopics.Int16(), func(request kmsg.Request) (kmsg.Response, error, bool) {
+			cluster.KeepControl()
+			requests.Inc()
+			r := request.(*kmsg.CreateTopicsRequest)
+			return &kmsg.CreateTopicsResponse{
+				Version: r.Version,
+				Topics: []kmsg.CreateTopicsResponseTopic{
+					{Topic: cfg.Topic, ErrorCode: kerr.BrokerNotAvailable.Code},
+				},
+			}, nil, true
+		})
+
+		start := time.Now()
+		err := CreateTopics(t.Context(), cfg, log.NewNopLogger(), cfg.Topic)
+		require.ErrorIs(t, err, kerr.BrokerNotAvailable)
+		assert.Equal(t, int32(1), requests.Load())
+		assert.Less(t, time.Since(start), time.Second)
+	})
+
 	t.Run("should not retry if max retry duration is 0", func(t *testing.T) {
 		var (
 			addr, cluster = createKafkaCluster(t)

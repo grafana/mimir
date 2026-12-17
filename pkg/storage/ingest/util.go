@@ -424,19 +424,25 @@ func CreateTopics(ctx context.Context, cfg KafkaConfig, logger log.Logger, topic
 		return err
 	}
 
-	deadline := time.Now().Add(cfg.AutoCreateTopicMaxRetryDuration)
-	boff := backoff.New(ctx, backoff.Config{
+	retryCtx, cancel := context.WithTimeout(ctx, cfg.AutoCreateTopicMaxRetryDuration)
+	defer cancel()
+
+	boff := backoff.New(retryCtx, backoff.Config{
 		MinBackoff: time.Second,
 		MaxBackoff: 10 * time.Second,
 		MaxRetries: 0, // Retry until the deadline (unless context is canceled).
 	})
 
-	for isRetriableCreateTopicsError(err) && time.Now().Before(deadline) {
+	for boff.Ongoing() && isRetriableCreateTopicsError(err) {
 		level.Warn(logger).Log("msg", "failed to create Kafka topics, retrying", "topics", fmt.Sprint(topics), "retries", boff.NumRetries(), "err", err)
 
 		boff.Wait()
+		if ctx.Err() != nil {
+			return errors.Join(ctx.Err(), err)
+		}
 		if boff.Err() != nil {
-			return errors.Join(boff.Err(), err)
+			// The max retry duration has passed.
+			return err
 		}
 
 		err = createTopics(ctx, adm, cfg, logger, topics)
