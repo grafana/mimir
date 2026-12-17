@@ -80,8 +80,9 @@ func responseIsActiveSeriesFramed(r *http.Response) bool {
 
 func (s *shardActiveSeriesMiddleware) mergeResponses(ctx context.Context, reqs []*http.Request, encoding string) (*http.Response, error) {
 	streamCh := make(chan *bytes.Buffer)
-	errCh := make(chan error, 1)
 	firstShardOK := make(chan struct{})
+	processDone := make(chan struct{})
+	var processErr error
 	var firstShardOKOnce sync.Once
 
 	// Dispatch and decode the shards from a separate goroutine so that
@@ -92,7 +93,7 @@ func (s *shardActiveSeriesMiddleware) mergeResponses(ctx context.Context, reqs [
 	// consumer. Dispatch is bounded together with decoding, so a large shard
 	// count is fanned out to the queriers only as decode slots free up.
 	go func() {
-		errCh <- s.processShardedRequests(ctx, reqs, func(reqCtx context.Context, resp *http.Response) error {
+		processErr = s.processShardedRequests(ctx, reqs, func(reqCtx context.Context, resp *http.Response) error {
 			firstShardOKOnce.Do(func() { close(firstShardOK) })
 
 			dec := borrowShardActiveSeriesResponseDecoder(reqCtx, resp.Body, streamCh)
@@ -104,6 +105,7 @@ func (s *shardActiveSeriesMiddleware) mergeResponses(ctx context.Context, reqs [
 			return dec.stream(responseIsActiveSeriesFramed(resp))
 		})
 		close(streamCh)
+		close(processDone)
 	}()
 
 	// An error before any shard returns 200 OK fails the whole request, so
@@ -112,14 +114,12 @@ func (s *shardActiveSeriesMiddleware) mergeResponses(ctx context.Context, reqs [
 	// 200 OK when the first shard returns 200 OK. A later error, including
 	// errShardCountTooLow from a shard returning 413, surfaces as an error object
 	// embedded in the streamed body.
-	check := func() error { return <-errCh }
 	select {
 	case <-firstShardOK:
-	case err := <-errCh:
-		if err != nil {
-			return nil, err
+	case <-processDone:
+		if processErr != nil {
+			return nil, processErr
 		}
-		check = func() error { return nil }
 	}
 
 	reader, writer := io.Pipe()
@@ -129,7 +129,10 @@ func (s *shardActiveSeriesMiddleware) mergeResponses(ctx context.Context, reqs [
 		resp.Header.Set("Content-Encoding", encodingTypeSnappyFramed)
 	}
 
-	go s.writeMergedResponse(ctx, check, writer, streamCh, encoding)
+	go s.writeMergedResponse(ctx, func() error {
+		<-processDone
+		return processErr
+	}, writer, streamCh, encoding)
 
 	return resp, nil
 }

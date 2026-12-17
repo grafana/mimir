@@ -325,10 +325,12 @@ func Test_shardActiveSeriesMiddleware_RoundTrip(t *testing.T) {
 			// Stub upstream with valid or invalid responses.
 			var requestCount atomic.Int32
 			upstream := RoundTripFunc(func(r *http.Request) (*http.Response, error) {
-				_, _, err := user.ExtractOrgIDFromHTTPRequest(r)
-				require.NoError(t, err)
-				_, err = user.ExtractOrgID(r.Context())
-				require.NoError(t, err)
+				if _, _, err := user.ExtractOrgIDFromHTTPRequest(r); !assert.NoError(t, err) {
+					return nil, err
+				}
+				if _, err := user.ExtractOrgID(r.Context()); !assert.NoError(t, err) {
+					return nil, err
+				}
 
 				requestCount.Inc()
 
@@ -340,23 +342,23 @@ func Test_shardActiveSeriesMiddleware_RoundTrip(t *testing.T) {
 					return &http.Response{StatusCode: tt.responseStatus, Body: io.NopCloser(strings.NewReader(tt.responseBody))}, nil
 				}
 
-				require.NoError(t, r.ParseForm())
-
-				req, err := cardinality.DecodeActiveSeriesRequestFromValues(r.Form)
-				require.NoError(t, err)
-
 				// Return requested shard.
-				shard, _, err := sharding.ShardFromMatchers(req.Matchers)
-				require.NoError(t, err)
+				shard, err := requestedShard(r)
+				if !assert.NoError(t, err) {
+					return nil, err
+				}
 				// If no shard is requested, return the first response element
 				if shard == nil {
 					shard = &sharding.ShardSelector{ShardIndex: 0}
 				}
-				require.NotNil(t, tt.validResponses)
-				require.Greater(t, len(tt.validResponses), int(shard.ShardIndex))
+				if !assert.Greater(t, len(tt.validResponses), int(shard.ShardIndex)) {
+					return nil, errors.New("no response for the requested shard")
+				}
 
 				resp, err := json.Marshal(result{Data: tt.validResponses[shard.ShardIndex]})
-				require.NoError(t, err)
+				if !assert.NoError(t, err) {
+					return nil, err
+				}
 
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(resp))}, nil
 			})
@@ -412,25 +414,26 @@ func Test_shardActiveSeriesMiddleware_RoundTrip(t *testing.T) {
 func Test_shardActiveSeriesMiddleware_RoundTrip_ShardFailureOrder(t *testing.T) {
 	shard0Series := labels.FromStrings(model.MetricNameLabel, "metric", "shard", "1")
 
-	okResponse := func(t *testing.T) *http.Response {
-		body, err := json.Marshal(result{Data: []labels.Labels{shard0Series}})
-		require.NoError(t, err)
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}
+	okBody, err := json.Marshal(result{Data: []labels.Labels{shard0Series}})
+	require.NoError(t, err)
+
+	okResponse := func() *http.Response {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(okBody))}
 	}
-	tooManyRequestsResponse := func(*testing.T) *http.Response {
+	tooManyRequestsResponse := func() *http.Response {
 		return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader("too many outstanding requests"))}
 	}
 
 	tests := map[string]struct {
-		shardResponses []func(t *testing.T) *http.Response
+		shardResponses []func() *http.Response
 		expectedErr    bool
 	}{
 		"shard fails before any shard returns 200 OK": {
-			shardResponses: []func(t *testing.T) *http.Response{tooManyRequestsResponse, okResponse},
+			shardResponses: []func() *http.Response{tooManyRequestsResponse, okResponse},
 			expectedErr:    true,
 		},
 		"shard fails after a shard returns 200 OK": {
-			shardResponses: []func(t *testing.T) *http.Response{okResponse, tooManyRequestsResponse},
+			shardResponses: []func() *http.Response{okResponse, tooManyRequestsResponse},
 		},
 	}
 
@@ -441,14 +444,15 @@ func Test_shardActiveSeriesMiddleware_RoundTrip_ShardFailureOrder(t *testing.T) 
 					return nil, err
 				}
 
-				require.NoError(t, r.ParseForm())
-				req, err := cardinality.DecodeActiveSeriesRequestFromValues(r.Form)
-				require.NoError(t, err)
-				shard, _, err := sharding.ShardFromMatchers(req.Matchers)
-				require.NoError(t, err)
-				require.NotNil(t, shard)
+				shard, err := requestedShard(r)
+				if !assert.NoError(t, err) {
+					return nil, err
+				}
+				if !assert.NotNil(t, shard) {
+					return nil, errors.New("request is not sharded")
+				}
 
-				return tt.shardResponses[shard.ShardIndex](t), nil
+				return tt.shardResponses[shard.ShardIndex](), nil
 			})
 
 			// A concurrency of 1 dispatches the shards one at a time, in shard order.
@@ -961,6 +965,21 @@ func encodeFramedActiveSeriesBench(series []labels.Labels) []byte {
 		buf.Write(obj)
 	}
 	return buf.Bytes()
+}
+
+// requestedShard returns nil when the request has no shard selector.
+// It returns an error and does not fail the test, because upstream stubs run on
+// the shard goroutines, where t.FailNow must not be called.
+func requestedShard(r *http.Request) (*sharding.ShardSelector, error) {
+	if err := r.ParseForm(); err != nil {
+		return nil, err
+	}
+	req, err := cardinality.DecodeActiveSeriesRequestFromValues(r.Form)
+	if err != nil {
+		return nil, err
+	}
+	shard, _, err := sharding.ShardFromMatchers(req.Matchers)
+	return shard, err
 }
 
 type result struct {
