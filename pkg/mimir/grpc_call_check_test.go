@@ -193,8 +193,8 @@ func TestGrpcInflightMethodLimiter(t *testing.T) {
 		})
 	})
 
-	t.Run("ingester read receiver, other status errors are still reported as unavailable", func(t *testing.T) {
-		m := &mockIngesterReceiver{returnError: globalerror.WrapErrorWithGRPCStatus(errors.New("boom"), codes.Internal, nil)}
+	t.Run("ingester read receiver, status errors without the too busy cause are still reported as unavailable", func(t *testing.T) {
+		m := &mockIngesterReceiver{returnError: globalerror.WrapErrorWithGRPCStatus(errors.New("boom"), codes.ResourceExhausted, nil)}
 		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil)
 
 		_, err := l.RPCCallStarting(context.Background(), ingesterMethod, nil)
@@ -204,7 +204,7 @@ func TestGrpcInflightMethodLimiter(t *testing.T) {
 	})
 
 	t.Run("ingester push receiver, too busy error is still reported as unavailable", func(t *testing.T) {
-		m := &mockIngesterReceiver{returnError: globalerror.WrapErrorWithGRPCStatus(errors.New("busy"), codes.ResourceExhausted, nil)}
+		m := &mockIngesterReceiver{returnError: globalerror.WrapErrorWithGRPCStatus(errors.New("busy"), codes.ResourceExhausted, &mimirpb.ErrorDetails{Cause: mimirpb.ERROR_CAUSE_TOO_BUSY})}
 		l := newGrpcInflightMethodLimiter(func() ingesterReceiver { return m }, nil)
 
 		_, err := l.RPCCallStarting(context.Background(), ingesterPushMethod, nil)

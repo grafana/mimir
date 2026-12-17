@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/grafana/mimir/pkg/api"
+	"github.com/grafana/mimir/pkg/mimirpb"
 )
 
 type pushReceiver interface {
@@ -135,12 +136,12 @@ func (g *grpcInflightMethodLimiter) RPCCallProcessing(ctx context.Context, _ str
 }
 
 // wrapReadCheckError converts an error returned by an ingester read check into the error returned to the gRPC caller.
-// Errors are reported as Unavailable, except for "too busy" rejections (ResourceExhausted): those keep their status
-// code and details, so the querier can tell them apart from a failure and the query-frontend doesn't retry them,
-// which would only add load to ingesters that are already overloaded.
+// Errors are reported as Unavailable, except for "too busy" rejections: those keep their status code and details, so the
+// querier can tell them apart from a failure and the query-frontend doesn't retry them, which would only add load to
+// ingesters that are already overloaded.
 func wrapReadCheckError(err error) error {
-	if st, ok := grpcutil.ErrorToStatus(err); ok && st.Code() == codes.ResourceExhausted {
-		return st.Err()
+	if mimirpb.IsTooBusyError(err) {
+		return err
 	}
 	return status.Error(codes.Unavailable, err.Error())
 }
