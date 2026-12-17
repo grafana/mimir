@@ -125,7 +125,7 @@ func (h *mimirengineHead) countActiveSeries(cutoffMs int64) activeCounts {
 	if !h.enabled {
 		return activeCounts{Trackers: make([]trackerCounts, len(h.activeSeriesMatcherNames()))}
 	}
-	counts := h.Engine.ActiveSeries(cutoffMs)
+	counts := h.ActiveSeries(cutoffMs)
 	out := activeCounts{Total: int(counts.Total), OTLP: int(counts.OTLP), NativeHistograms: int(counts.NativeHistograms), NativeHistogramBuckets: int(counts.NativeHistogramBuckets), Trackers: make([]trackerCounts, len(counts.Trackers))}
 	for i, tracker := range counts.Trackers {
 		out.Trackers[i] = trackerCounts{Total: int(tracker.Total), NativeHistograms: int(tracker.NativeHistograms), NativeHistogramBuckets: int(tracker.NativeHistogramBuckets)}
@@ -135,7 +135,7 @@ func (h *mimirengineHead) countActiveSeries(cutoffMs int64) activeCounts {
 
 func (h *mimirengineHead) setActiveTrackers(matchers *asmodel.Matchers) {
 	names := matchers.MatcherNames()
-	h.Engine.SetActiveTrackers(mimirengine.ActiveTrackers{Count: len(names), Match: func(lset labels.Labels) []uint16 {
+	h.SetActiveTrackers(mimirengine.ActiveTrackers{Count: len(names), Match: func(lset labels.Labels) []uint16 {
 		matches := matchers.Matches(lset)
 		out := make([]uint16, matches.Len())
 		for i := range out {
