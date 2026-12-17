@@ -12,6 +12,8 @@
 * [CHANGE] Distributor: `-distributor.retry-after-header.min-backoff` and `-distributor.retry-after-header.max-backoff` must now be whole numbers of seconds, and the min-backoff must be less than or equal to the max-backoff. Previously, a fractional backoff or a min-backoff above the max-backoff passed validation, and the `Retry-After` header could be above the max-backoff or below the min-backoff. Every Mimir component now fails at startup with these values, also when `-distributor.retry-after-header.enabled=false`. Operators that set such values must change them. #16844
 * [CHANGE] Ingester: Remove the experimental `-ingester.label-value-bytes-metric-threshold` flag. Set the threshold for all tenants with `ingester_limits.label_value_bytes_metric_threshold` in the runtime configuration. The per-tenant `label_value_bytes_metric_threshold` limit remains available in the runtime configuration overrides. #17704
 * [FEATURE] Query-scheduler: Add the experimental `-query-scheduler.preferred-query-component-enabled` flag. Each querier worker connection gets a preferred query component queue to dequeue from first. When that queue has no request for the worker, the worker walks to the other queues. For its next request, the worker tries its own queue first again. A slow store-gateway or ingester then delays the requests to the other query components less. The experimental `-query-scheduler.strong-read-consistency-queue-enabled` flag adds the strong read consistency queue to the preferred query components. Enable it after `-querier.strong-read-consistency-queue-enabled` and before `-query-frontend.strong-read-consistency-queue-enabled`. #17170
+* [FEATURE] Querier: The experimental search API endpoints `/api/v1/search/{metric_names,label_names,label_values}` support cursor pagination for `sort_by=alpha` and `sort_by=score`. When `has_more` is `true`, the success trailer has a `next_cursor` field, or a warning that explains why it has none. Send it back as the `cursor` parameter, with no other search parameters, to get the next page. Upgrade ingesters and store-gateways before queriers, so that cursor requests don't fail during the upgrade. A cursor request fails when an earlier ingester or store-gateway returns results without applying the cursor. An earlier querier doesn't read `cursor`, so it returns an HTTP 400 error or results that ignore the cursor. #17627 #17679
+* [ENHANCEMENT] Compactor: Add the experimental per-tenant `-compactor.block-upload-isolate-backfill` flag. When enabled, the compactor adds the `__backfill__` external label to blocks uploaded through the block upload API, so they're compacted only with other uploaded blocks. #17708
 * [FEATURE] Querier: The experimental search API endpoints `/api/v1/search/{metric_names,label_names,label_values,metadata}` support cursor pagination for `sort_by=alpha`. All of them except `search/metadata` also support it for `sort_by=score`. When `has_more` is `true`, the success trailer has a `next_cursor` field, or a warning that explains why it has none. Send it back as the `cursor` parameter, with no other search parameters, to get the next page. Upgrade ingesters and store-gateways before queriers, so that cursor requests don't fail during the upgrade. A cursor request fails when an earlier ingester or store-gateway returns results without applying the cursor. An earlier querier doesn't read `cursor`, so it returns an HTTP 400 error or results that ignore the cursor. #17627 #17679 #17719
 * [FEATURE] Querier: Add the experimental `/api/v1/search/metadata` endpoint, a Mimir-specific extension to the Prometheus API. It returns the metric family names whose name and metadata help text, searched together, match the `search` expression, with their `type`, `help` and `unit`. The `-querier.experimental-search-api-enabled` flag must be set to `true` to enable the endpoint. Upgrade ingesters before queriers: a request fails while an ingester runs an earlier version. #17613
 * [ENHANCEMENT] Query-frontend: Add experimental `-query-frontend.query-stats-memory-tracking-enabled` to record process-wide Go heap and runtime memory before and after query processing in query stats logs and the `cortex_query_frontend_process_go_heap_bytes` and `cortex_query_frontend_process_go_runtime_bytes` histograms. The logs also include the number of in-flight frontend HTTP requests at both points. Disabled by default. #17620
@@ -4688,34 +4690,34 @@ _Changes since Cortex 1.10.0._
 
   * Distributor endpoints
 
-    | Legacy endpoint               | Alternative                   |
-    | ----------------------------- | ----------------------------- |
-    | `/<legacy-http-prefix>/push`  | `/api/v1/push`                |
-    | `/all_user_stats`             | `/distributor/all_user_stats` |
-    | `/ha-tracker`                 | `/distributor/ha_tracker`     |
+    | Legacy endpoint              | Alternative                   |
+    | ---------------------------- | ----------------------------- |
+    | `/<legacy-http-prefix>/push` | `/api/v1/push`                |
+    | `/all_user_stats`            | `/distributor/all_user_stats` |
+    | `/ha-tracker`                | `/distributor/ha_tracker`     |
 
   * Ingester endpoints
 
-    | Legacy          | Alternative           |
-    | --------------- | --------------------- |
-    | `/ring`         | `/ingester/ring`      |
-    | `/shutdown`     | `/ingester/shutdown`  |
-    | `/flush`        | `/ingester/flush`     |
-    | `/push`         | `/ingester/push`      |
+    | Legacy      | Alternative          |
+    | ----------- | -------------------- |
+    | `/ring`     | `/ingester/ring`     |
+    | `/shutdown` | `/ingester/shutdown` |
+    | `/flush`    | `/ingester/flush`    |
+    | `/push`     | `/ingester/push`     |
 
   * Ruler endpoints
 
-    | Legacy                                                | Alternative                                         | Alternative #2 (not available before Mimir 2.0.0)                    |
-    | ----------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------- |
-    | `/<legacy-http-prefix>/api/v1/rules`                  | `<prometheus-http-prefix>/api/v1/rules`             |                                                                     |
-    | `/<legacy-http-prefix>/api/v1/alerts`                 | `<prometheus-http-prefix>/api/v1/alerts`            |                                                                     |
-    | `/<legacy-http-prefix>/rules`                         | `/api/v1/rules` (see below)                         |  `<prometheus-http-prefix>/config/v1/rules`                         |
-    | `/<legacy-http-prefix>/rules/{namespace}`             | `/api/v1/rules/{namespace}` (see below)             |  `<prometheus-http-prefix>/config/v1/rules/{namespace}`             |
-    | `/<legacy-http-prefix>/rules/{namespace}/{groupName}` | `/api/v1/rules/{namespace}/{groupName}` (see below) |  `<prometheus-http-prefix>/config/v1/rules/{namespace}/{groupName}` |
-    | `/<legacy-http-prefix>/rules/{namespace}`             | `/api/v1/rules/{namespace}` (see below)             |  `<prometheus-http-prefix>/config/v1/rules/{namespace}`             |
-    | `/<legacy-http-prefix>/rules/{namespace}/{groupName}` | `/api/v1/rules/{namespace}/{groupName}` (see below) |  `<prometheus-http-prefix>/config/v1/rules/{namespace}/{groupName}` |
-    | `/<legacy-http-prefix>/rules/{namespace}`             | `/api/v1/rules/{namespace}` (see below)             |  `<prometheus-http-prefix>/config/v1/rules/{namespace}`             |
-    | `/ruler_ring`                                         | `/ruler/ring`                                       |                                                                     |
+    | Legacy                                                | Alternative                                         | Alternative #2 (not available before Mimir 2.0.0)                  |
+    | ----------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------ |
+    | `/<legacy-http-prefix>/api/v1/rules`                  | `<prometheus-http-prefix>/api/v1/rules`             |                                                                    |
+    | `/<legacy-http-prefix>/api/v1/alerts`                 | `<prometheus-http-prefix>/api/v1/alerts`            |                                                                    |
+    | `/<legacy-http-prefix>/rules`                         | `/api/v1/rules` (see below)                         | `<prometheus-http-prefix>/config/v1/rules`                         |
+    | `/<legacy-http-prefix>/rules/{namespace}`             | `/api/v1/rules/{namespace}` (see below)             | `<prometheus-http-prefix>/config/v1/rules/{namespace}`             |
+    | `/<legacy-http-prefix>/rules/{namespace}/{groupName}` | `/api/v1/rules/{namespace}/{groupName}` (see below) | `<prometheus-http-prefix>/config/v1/rules/{namespace}/{groupName}` |
+    | `/<legacy-http-prefix>/rules/{namespace}`             | `/api/v1/rules/{namespace}` (see below)             | `<prometheus-http-prefix>/config/v1/rules/{namespace}`             |
+    | `/<legacy-http-prefix>/rules/{namespace}/{groupName}` | `/api/v1/rules/{namespace}/{groupName}` (see below) | `<prometheus-http-prefix>/config/v1/rules/{namespace}/{groupName}` |
+    | `/<legacy-http-prefix>/rules/{namespace}`             | `/api/v1/rules/{namespace}` (see below)             | `<prometheus-http-prefix>/config/v1/rules/{namespace}`             |
+    | `/ruler_ring`                                         | `/ruler/ring`                                       |                                                                    |
 
     > __Note:__ The `/api/v1/rules/**` endpoints are considered deprecated with Mimir 2.0.0 and will be removed
     in Mimir 2.2.0. After upgrading to 2.0.0 we recommend switching uses to the equivalent
@@ -4723,10 +4725,10 @@ _Changes since Cortex 1.10.0._
 
   * Alertmanager endpoints
 
-    | Legacy                      | Alternative                        |
-    | --------------------------- | ---------------------------------- |
-    | `/<legacy-http-prefix>`     | `/alertmanager`                    |
-    | `/status`                   | `/multitenant_alertmanager/status` |
+    | Legacy                  | Alternative                        |
+    | ----------------------- | ---------------------------------- |
+    | `/<legacy-http-prefix>` | `/alertmanager`                    |
+    | `/status`               | `/multitenant_alertmanager/status` |
 
 * [CHANGE] Ingester: changed `-ingester.stream-chunks-when-using-blocks` default value from `false` to `true`. #717
 * [CHANGE] Ingester: default `-ingester.ring.min-ready-duration` reduced from 1m to 15s. #126
