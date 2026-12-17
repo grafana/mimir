@@ -590,6 +590,11 @@ func TestDefaultSplitter_QueryRequest(t *testing.T) {
 		{"1111m", &PrometheusRangeQueryRequest{start: 1111 * time.Minute.Milliseconds(), step: 10 * time.Minute.Milliseconds(), queryExpr: parseQuery(t, "foo"), lookbackDelta: defaultLookbackDelta}, 1 * time.Hour, "fake:foo:600000:18:60000"},
 		{"30m with non-default lookback delta", &PrometheusRangeQueryRequest{start: toMs(30 * time.Minute), step: 10, queryExpr: parseQuery(t, "foo{}"), lookbackDelta: 3 * time.Minute}, 30 * time.Minute, "fake:foo:10:1:0:3m0s"},
 		{"91m_5ms with non-default lookback delta", &PrometheusRangeQueryRequest{start: toMs(91 * time.Minute), step: 5 * time.Minute.Milliseconds(), queryExpr: parseQuery(t, "foo"), lookbackDelta: 3 * time.Minute}, 30 * time.Minute, "fake:foo:300000:3:60000:3m0s"},
+		// The start timestamps override changes the result, so it must be part of the key. An unset override keeps the original key.
+		{"30m with start timestamps enabled", &PrometheusRangeQueryRequest{start: toMs(30 * time.Minute), step: 10, queryExpr: parseQuery(t, "foo{}"), lookbackDelta: defaultLookbackDelta, useStartTimestamps: new(true)}, 30 * time.Minute, "fake:foo:10:1:st=true"},
+		{"30m with start timestamps disabled", &PrometheusRangeQueryRequest{start: toMs(30 * time.Minute), step: 10, queryExpr: parseQuery(t, "foo{}"), lookbackDelta: defaultLookbackDelta, useStartTimestamps: new(false)}, 30 * time.Minute, "fake:foo:10:1:st=false"},
+		{"91m_5ms with start timestamps enabled", &PrometheusRangeQueryRequest{start: toMs(91 * time.Minute), step: 5 * time.Minute.Milliseconds(), queryExpr: parseQuery(t, "foo"), lookbackDelta: defaultLookbackDelta, useStartTimestamps: new(true)}, 30 * time.Minute, "fake:foo:300000:3:60000:st=true"},
+		{"30m with non-default lookback delta and start timestamps enabled", &PrometheusRangeQueryRequest{start: toMs(30 * time.Minute), step: 10, queryExpr: parseQuery(t, "foo{}"), lookbackDelta: 3 * time.Minute, useStartTimestamps: new(true)}, 30 * time.Minute, "fake:foo:10:1:0:3m0s:st=true"},
 	}
 	for _, tt := range tests {
 		t.Run(fmt.Sprintf("%s - %s", tt.name, tt.interval), func(t *testing.T) {

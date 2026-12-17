@@ -604,6 +604,7 @@ func (v *VectorSelector) EquivalentToIgnoringHintsAndChildren(other planning.Nod
 		v.Offset == oi.Offset &&
 		v.ReturnSampleTimestamps == oi.ReturnSampleTimestamps &&
 		v.ReturnSampleTimestampsPreserveHistograms == oi.ReturnSampleTimestampsPreserveHistograms &&
+		v.ReturnStartTimestamps == oi.ReturnStartTimestamps &&
 		v.Smoothed == oi.Smoothed &&
 		slices.EqualFunc(v.Subsets, oi.Subsets, genEqualsSubsetMatchers) &&
 		((v.Timestamp == nil && oi.Timestamp == nil) || (v.Timestamp != nil && oi.Timestamp != nil && (*v.Timestamp).Equal(*oi.Timestamp)))

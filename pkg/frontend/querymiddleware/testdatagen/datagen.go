@@ -134,6 +134,41 @@ func NewNativeHistogramSeries(metric labels.Labels, from, to time.Time, step tim
 	return newSeriesInner(metric, from, to, step, gen, true)
 }
 
+// StartTimestampGenerator defines a function used to generate sample start timestamps (in milliseconds) in tests.
+type StartTimestampGenerator func(ts int64) int64
+
+// StartTimestampBefore returns a StartTimestampGenerator whose start timestamp is d before the sample timestamp.
+func StartTimestampBefore(d time.Duration) StartTimestampGenerator {
+	return func(ts int64) int64 {
+		return ts - d.Milliseconds()
+	}
+}
+
+// NewSeriesWithStartTimestamps is like NewSeries, but every float sample has a start timestamp.
+// The default test series don't have start timestamps.
+func NewSeriesWithStartTimestamps(metric labels.Labels, from, to time.Time, step time.Duration, gen Generator, startTimestamp StartTimestampGenerator) storage.Series {
+	chunk, err := chunkenc.NewEmptyChunk(chunkenc.EncXOR2)
+	if err != nil {
+		panic(fmt.Errorf("create chunk for series %s: %w", metric, err))
+	}
+
+	app, err := chunk.Appender()
+	if err != nil {
+		panic(fmt.Errorf("create chunk appender for series %s: %w", metric, err))
+	}
+
+	for ts := from; ts.Unix() <= to.Unix(); ts = ts.Add(step) {
+		t := ts.Unix() * 1e3
+		app.Append(startTimestamp(t), t, gen(t))
+	}
+
+	// Readers get their own iterator, so the series is safe to read from multiple goroutines, as the chunk isn't modified anymore.
+	return &storage.SeriesEntry{
+		Lset:             metric,
+		SampleIteratorFn: func(reuse chunkenc.Iterator) chunkenc.Iterator { return chunk.Iterator(reuse) },
+	}
+}
+
 func newSeriesInner(metric labels.Labels, from, to time.Time, step time.Duration, gen Generator, histogram bool) storage.Series {
 	var (
 		floats     []promql.FPoint

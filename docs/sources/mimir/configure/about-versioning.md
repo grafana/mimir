@@ -288,6 +288,7 @@ The following features are currently experimental:
   - Rewriting of queries to optimize processing: `-query-frontend.rewrite-histogram-queries`
   - Dedicated cache for cardinality estimates: `-query-frontend.cardinality-estimation-cache.*`
   - Experimental PromQL functions and aggregations, including `mad_over_time`, `ts_of_min_over_time`, `ts_of_max_over_time`, `ts_of_first_over_time`, `ts_of_last_over_time`, `sort_by_label`, `sort_by_label_desc`, `limitk`, `limit_ratio` and `histogram_quantiles` (`-query-frontend.enabled-promql-experimental-functions=...`)
+  - Experimental PromQL function `start_timestamp()` (`-query-frontend.enabled-promql-experimental-functions=start_timestamp`). It returns the start timestamp of each sample, in seconds, and it only works directly on a vector selector. As in Prometheus, it returns an empty result unless the query asks for start timestamps with the `X-Prometheus-Use-Start-Timestamps: true` HTTP header.
   - Enable experimental PromQL binary operation fill modifiers `fill`, `fill_left`, and `fill_right` (`-query-frontend.enabled-promql-binop-fill-modifiers`)
   - Configuring cardinality estimation: all flags beginning with `-querier.mimir-query-engine.cardinality-estimation`
   - Cardinality estimation cache key metrics. Report the number, the total size and the size of each of the cache keys generated for each estimate and each store of seen cardinality:

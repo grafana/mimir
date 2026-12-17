@@ -417,14 +417,15 @@ func labelsForShardsGenerator(base []labels.Label, shards uint64) func(shard uin
 // TestQuerySharding_FunctionCorrectness is the old test that probably at some point inspired the TestQuerySharding_Correctness,
 // we keep it here since it adds more test cases.
 func TestQuerySharding_FunctionCorrectness(t *testing.T) {
-	shardingtest.RunFunctionCorrectnessTests(t, func(t *testing.T, expr string, numShards int, allowedErr error, queryable storage.Queryable) {
+	shardingtest.RunFunctionCorrectnessTests(t, func(t *testing.T, expr string, numShards int, allowedErr error, queryable storage.Queryable, useStartTimestamps *bool) {
 		runForEngines(t, func(t *testing.T, opts promql.EngineOpts, eng promql.QueryEngine) {
 			req := &PrometheusRangeQueryRequest{
-				path:      "/query_range",
-				start:     util.TimeToMillis(shardingtest.Start),
-				end:       util.TimeToMillis(shardingtest.End),
-				step:      shardingtest.Step.Milliseconds(),
-				queryExpr: parseQuery(t, expr),
+				path:               "/query_range",
+				start:              util.TimeToMillis(shardingtest.Start),
+				end:                util.TimeToMillis(shardingtest.End),
+				step:               shardingtest.Step.Milliseconds(),
+				queryExpr:          parseQuery(t, expr),
+				useStartTimestamps: useStartTimestamps,
 			}
 
 			reg := prometheus.NewPedanticRegistry()

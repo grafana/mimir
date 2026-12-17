@@ -37,9 +37,11 @@ import (
 	"github.com/grafana/mimir/pkg/cardinality"
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
+	"github.com/grafana/mimir/pkg/querier/batch"
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
 	"github.com/grafana/mimir/pkg/streamingpromql"
+	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/limiter"
 	util_log "github.com/grafana/mimir/pkg/util/log"
@@ -1509,6 +1511,67 @@ func (m *errDistributor) SearchLabelValues(context.Context, model.Time, model.Ti
 
 func (m *errDistributor) SearchMetricsMetadata(context.Context, *streaminglabelvalues.Params, *storage.SearchHints) storage.SearchResultSet {
 	return storage.ErrSearchResultSet(errDistributorError)
+}
+
+func TestQuerier_Select_StartTimestampsHint(t *testing.T) {
+	tests := map[string]struct {
+		hintFunc        string
+		ctxCollect      bool
+		expectedCollect bool
+	}{
+		"no hint":                                  {expectedCollect: false},
+		"start timestamps hint":                    {hintFunc: batch.CollectStartTimestampsFunc, expectedCollect: true},
+		"collection already set on the context":    {ctxCollect: true, expectedCollect: true},
+		"other hint doesn't enable the collection": {hintFunc: "series", expectedCollect: false},
+	}
+
+	for name, testCase := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg := Config{}
+			flagext.DefaultValues(&cfg)
+			cfg.QueryStoreAfter = 0
+
+			// The queried time range is older than this, so only the block storage is queried.
+			limits := defaultLimitsConfig()
+			limits.QueryIngestersWithin = model.Duration(time.Hour)
+			overrides := validation.NewOverrides(limits, nil)
+
+			var collected bool
+			querier := &mockBlocksStorageQuerier{}
+			querier.On("Select", mock.Anything, true, mock.Anything, mock.Anything).
+				Run(func(args mock.Arguments) {
+					collected = requestoptions.CollectStartTimestampsFromContext(args.Get(0).(context.Context))
+				}).
+				Return(storage.EmptySeriesSet())
+
+			planner, err := streamingpromql.NewQueryPlanner(cfg.EngineConfig.MimirQueryEngine, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+			require.NoError(t, err)
+			queryable, _, _, _, err := New(cfg, overrides, &errDistributor{}, newMockBlocksStorageQueryable(querier), prometheus.NewRegistry(), log.NewNopLogger(), nil, planner, unlimitedQueryLimitsProvider())
+			require.NoError(t, err)
+
+			ctx := user.InjectOrgID(context.Background(), "0")
+			ctx = limiter.AddMemoryTrackerToContext(ctx, limiter.NewUnlimitedMemoryConsumptionTracker(ctx))
+			if testCase.ctxCollect {
+				ctx = requestoptions.ContextWithStartTimestampCollection(ctx, true)
+			}
+
+			now := time.Now()
+			q, err := queryable.Querier(util.TimeToMillis(now.Add(-5*time.Hour)), util.TimeToMillis(now.Add(-2*time.Hour)))
+			require.NoError(t, err)
+			hints := &storage.SelectHints{
+				Start: util.TimeToMillis(now.Add(-5 * time.Hour)),
+				End:   util.TimeToMillis(now.Add(-2 * time.Hour)),
+				Func:  testCase.hintFunc,
+			}
+
+			set := q.Select(ctx, false, hints, labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, "metric"))
+			require.False(t, set.Next())
+			require.NoError(t, set.Err())
+
+			querier.AssertCalled(t, "Select", mock.Anything, true, mock.Anything, mock.Anything)
+			require.Equal(t, testCase.expectedCollect, collected)
+		})
+	}
 }
 
 func TestQuerier_QueryStoreAfterConfig(t *testing.T) {

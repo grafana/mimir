@@ -534,6 +534,31 @@ func TimestampFunctionOperatorFactory(args []types.Operator, _ labels.Labels, op
 	return o, nil
 }
 
+// StartTimestampFunctionOperatorFactory creates an operator for start_timestamp().
+//
+// The planner only keeps start_timestamp() calls whose argument is a vector selector that returns start timestamps
+// (see StartTimestampsOptimizationPass), so the selector already holds the start timestamps in seconds
+// and the function only needs to drop the metric name.
+func StartTimestampFunctionOperatorFactory(args []types.Operator, _ labels.Labels, opParams *planning.OperatorParameters, expressionPosition posrange.PositionRange, timeRange types.QueryTimeRange) (types.Operator, error) {
+	if len(args) != 1 {
+		// Should be caught by the PromQL parser, but we check here for safety.
+		return nil, fmt.Errorf("expected exactly 1 argument for start_timestamp, got %v", len(args))
+	}
+
+	inner, ok := args[0].(types.InstantVectorOperator)
+	if !ok {
+		// Should be caught by the PromQL parser, but we check here for safety.
+		return nil, fmt.Errorf("expected an instant vector for 1st argument for start_timestamp, got %T", args[0])
+	}
+
+	f := FunctionOverInstantVectorDefinition{
+		SeriesMetadataFunction: DropSeriesName,
+		SeriesDataFunc:         PassthroughData,
+	}
+
+	return NewFunctionOverInstantVector(inner, nil, opParams.MemoryConsumptionTracker, f, expressionPosition, timeRange, opParams.QueryParameters.EnableDelayedNameRemoval), nil
+}
+
 func SortByLabelOperatorFactory(descending bool) FunctionOperatorFactory {
 	functionName := "sort_by_label"
 	if descending {
@@ -815,6 +840,7 @@ func init() {
 	must(RegisterFunction(FUNCTION_SORT_BY_LABEL_DESC, "sort_by_label_desc", parser.ValueTypeVector, SortByLabelOperatorFactory(true)))
 	must(RegisterFunction(FUNCTION_SORT_DESC, "sort_desc", parser.ValueTypeVector, SortOperatorFactory(true)))
 	must(RegisterFunction(FUNCTION_SQRT, "sqrt", parser.ValueTypeVector, InstantVectorTransformationFunctionOperatorFactory("sqrt", Sqrt)))
+	must(RegisterFunction(FUNCTION_START_TIMESTAMP, "start_timestamp", parser.ValueTypeVector, StartTimestampFunctionOperatorFactory))
 	must(RegisterFunction(FUNCTION_STDDEV_OVER_TIME, "stddev_over_time", parser.ValueTypeVector, FunctionOverRangeVectorOperatorFactory("stddev_over_time", StddevOverTime)))
 	must(RegisterFunction(FUNCTION_STDVAR_OVER_TIME, "stdvar_over_time", parser.ValueTypeVector, FunctionOverRangeVectorOperatorFactory("stdvar_over_time", StdvarOverTime)))
 	must(RegisterFunction(FUNCTION_SUM_OVER_TIME, "sum_over_time", parser.ValueTypeVector, FunctionOverRangeVectorOperatorFactory("sum_over_time", SumOverTime)))

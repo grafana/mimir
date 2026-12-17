@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/grafana/dskit/flagext"
 	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
@@ -38,11 +39,14 @@ import (
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/storage/chunk"
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
+	"github.com/grafana/mimir/pkg/streamingpromql"
 	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
+	"github.com/grafana/mimir/pkg/streamingpromql/types"
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/limiter"
 	"github.com/grafana/mimir/pkg/util/promqlext"
 	"github.com/grafana/mimir/pkg/util/test"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 func TestDistributorQuerier_Select_ShouldHonorQueryIngestersWithin(t *testing.T) {
@@ -1092,7 +1096,74 @@ func TestQuery_StartTimestamps_Ingester(t *testing.T) {
 	}
 }
 
+// TestQuery_StartTimestamps_Ingester_MimirEngine checks that the Mimir query engine gets start timestamps
+// from the ingesters, as it doesn't set the storage collection option on the context like the Prometheus
+// engine wrapper does: it only sets a hint on the selectors that need them.
+func TestQuery_StartTimestamps_Ingester_MimirEngine(t *testing.T) {
+	tests := []struct {
+		name            string
+		encoding        chunkenc.Encoding
+		useST           *bool
+		expectedSamples int
+	}{
+		{name: "float absent", encoding: chunkenc.EncXOR2, expectedSamples: 0},
+		{name: "float disabled", encoding: chunkenc.EncXOR2, useST: new(false), expectedSamples: 0},
+		{name: "float enabled", encoding: chunkenc.EncXOR2, useST: new(true), expectedSamples: 1},
+		{name: "histogram enabled", encoding: chunkenc.EncHistogramST, useST: new(true), expectedSamples: 1},
+		{name: "float histogram enabled", encoding: chunkenc.EncFloatHistogramST, useST: new(true), expectedSamples: 1},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Each query gets a fresh stream because evaluation consumes it.
+			ctx, distributor := newIngesterStartTimestampTestDistributor(t, newStartTimestampTestChunk(t, tc.encoding))
+			ctx = limiter.AddMemoryTrackerToContext(ctx, distributor.memoryConsumptionTracker)
+
+			cfg := Config{}
+			flagext.DefaultValues(&cfg)
+
+			// The query time is far in the past, so don't skip the ingesters.
+			limits := defaultLimitsConfig()
+			limits.QueryIngestersWithin = 0
+
+			engineOpts := streamingpromql.NewTestEngineOpts()
+			planner, err := streamingpromql.NewQueryPlanner(engineOpts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+			require.NoError(t, err)
+			mimirEngine, err := streamingpromql.NewEngine(engineOpts, stats.NewQueryMetrics(nil), planner)
+			require.NoError(t, err)
+
+			queryable, _, _, _, err := New(cfg, validation.NewOverrides(limits, nil), distributor, nil, prometheus.NewRegistry(), log.NewNopLogger(), nil, planner, unlimitedQueryLimitsProvider())
+			require.NoError(t, err)
+
+			opts := types.NewMimirQueryOpts(false, 0, tc.useST, nil)
+			query, err := mimirEngine.NewInstantQuery(ctx, queryable, opts, "start_timestamp(counter)", time.Unix(200, 0))
+			require.NoError(t, err)
+			defer query.Close()
+
+			result := query.Exec(ctx)
+			require.NoError(t, result.Err)
+
+			// PromQL returns start timestamps in seconds, while chunks store milliseconds.
+			vector, err := result.Vector()
+			require.NoError(t, err)
+			require.Len(t, vector, tc.expectedSamples)
+			if tc.expectedSamples > 0 {
+				require.Equal(t, float64(100), vector[0].F)
+			}
+		})
+	}
+}
+
 func newIngesterStartTimestampTestQueryable(t *testing.T, encoded chunkenc.Chunk) (context.Context, storage.Queryable) {
+	t.Helper()
+
+	ctx, distributor := newIngesterStartTimestampTestDistributor(t, encoded)
+	queryable := NewDistributorQueryable(distributor, newMockConfigProvider(0), stats.NewQueryMetrics(prometheus.NewRegistry()), log.NewNopLogger())
+
+	return ctx, queryable
+}
+
+func newIngesterStartTimestampTestDistributor(t *testing.T, encoded chunkenc.Chunk) (context.Context, *mockDistributor) {
 	t.Helper()
 
 	ctx := user.InjectOrgID(t.Context(), "tenant")
@@ -1129,10 +1200,7 @@ func newIngesterStartTimestampTestQueryable(t *testing.T, encoded chunkenc.Chunk
 		}},
 	}, nil)
 
-	queryable := NewDistributorQueryable(distributor, newMockConfigProvider(0), stats.NewQueryMetrics(prometheus.NewRegistry()), log.NewNopLogger())
-
-	return ctx, queryable
-
+	return ctx, distributor
 }
 
 func TestQueryHTTP_StartTimestamps_Ingester(t *testing.T) {

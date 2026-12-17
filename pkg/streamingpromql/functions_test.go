@@ -8,25 +8,39 @@ import (
 	"time"
 
 	"github.com/prometheus/prometheus/model/timestamp"
+	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/promql/promqltest"
+	"github.com/prometheus/prometheus/tsdb"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/streamingpromql/operators/functions"
+	"github.com/grafana/mimir/pkg/streamingpromql/types"
 )
 
 // This test ensures that all functions correctly merge series after dropping the metric name.
 func TestFunctionDeduplicateAndMerge(t *testing.T) {
 	data := `
 		load 30s
+			float_a{env="prod"}@st   _   -5s -5s                   _ _   _ _   _ _   _ _   _ _   _ _
 			float_a{env="prod"}      _   0 1                       _ _   _ _   _ _   _ _   _ _   _ _
+			float_b{env="prod"}@st   _   _ _                       _ _   _ _   _ _   _ _   _ _   -7s -7s
 			float_b{env="prod"}      _   _ _                       _ _   _ _   _ _   _ _   _ _   8 9
 			histogram_a{env="prod"}  _   {{count:0}} {{count:1}}   _ _   _ _   _ _   _ _   _ _   _ _
 			histogram_b{env="prod"}  _   _ _                       _ _   _ _   _ _   _ _   _ _   {{count:8}} {{count:9}}
 	`
 
 	storage := promqltest.LoadedStorage(t, data)
+
+	// The default test storage drops start timestamps, so start_timestamp() needs a storage that keeps them.
+	// This uses the same options as promqltest.NewBuiltinTestStorage.
+	startTimestampStorage := promqltest.LoadedStorage(t, data, func(opt *tsdb.Options) {
+		opt.EnableSTStorage = true
+		opt.FloatChunkEncoding = chunkenc.EncXOR2
+		opt.EnableHistogramSTEncoding = true
+	})
 	opts := NewTestEngineOpts()
 	planner, err := NewQueryPlanner(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
 	require.NoError(t, err)
@@ -108,6 +122,7 @@ func TestFunctionDeduplicateAndMerge(t *testing.T) {
 		"sort_by_label_desc":           `<skip>`, // sort*() functions don't drop the metric name, so this test doesn't apply.
 		"sort_desc":                    `<skip>`, // sort*() functions don't drop the metric name, so this test doesn't apply.
 		"sqrt":                         `sqrt({__name__=~"float.*"})`,
+		"start_timestamp":              `start_timestamp({__name__=~"float.*"})`,
 		"stddev_over_time":             `stddev_over_time({__name__=~"float.*"}[1m])`,
 		"stdvar_over_time":             `stdvar_over_time({__name__=~"float.*"}[1m])`,
 		"sum_over_time":                `sum_over_time({__name__=~"float.*"}[1m])`,
@@ -133,7 +148,15 @@ func TestFunctionDeduplicateAndMerge(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			require.Truef(t, haveExpression, "no expression defined for '%s' function", name)
 
-			q, err := engine.NewRangeQuery(ctx, storage, nil, expr, start, end, step)
+			queryStorage := storage
+			var queryOpts promql.QueryOpts
+
+			if name == "start_timestamp" {
+				queryStorage = startTimestampStorage
+				queryOpts = types.NewMimirQueryOpts(false, 0, new(true), nil)
+			}
+
+			q, err := engine.NewRangeQuery(ctx, queryStorage, queryOpts, expr, start, end, step)
 			require.NoError(t, err)
 			defer q.Close()
 

@@ -781,6 +781,7 @@ func IsSafeToApplyFilteringAfterFunction(functionCall *core.FunctionCall, group 
 		functions.FUNCTION_SIN,
 		functions.FUNCTION_SINH,
 		functions.FUNCTION_SQRT,
+		functions.FUNCTION_START_TIMESTAMP,
 		functions.FUNCTION_STDDEV_OVER_TIME,
 		functions.FUNCTION_STDVAR_OVER_TIME,
 		functions.FUNCTION_SUM_OVER_TIME,
