@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -29,6 +30,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"go.uber.org/atomic"
 )
 
 func TestMSKIAMCredentials(t *testing.T) {
@@ -306,7 +308,7 @@ func TestCreateTopics(t *testing.T) {
 
 		logger := log.NewNopLogger()
 
-		require.NoError(t, CreateTopics(cfg, logger, cfg.Topic))
+		require.NoError(t, CreateTopics(t.Context(), cfg, logger, cfg.Topic))
 	})
 
 	t.Run("should create all the requested topics", func(t *testing.T) {
@@ -337,7 +339,7 @@ func TestCreateTopics(t *testing.T) {
 			return &kmsg.CreateTopicsResponse{Version: r.Version, Topics: respTopics}, nil, true
 		})
 
-		require.NoError(t, CreateTopics(cfg, log.NewNopLogger(), topics...))
+		require.NoError(t, CreateTopics(t.Context(), cfg, log.NewNopLogger(), topics...))
 	})
 
 	t.Run("should return an error if one of multiple topics fails to be created", func(t *testing.T) {
@@ -362,7 +364,7 @@ func TestCreateTopics(t *testing.T) {
 			}, nil, true
 		})
 
-		err := CreateTopics(cfg, log.NewNopLogger(), topics...)
+		err := CreateTopics(t.Context(), cfg, log.NewNopLogger(), topics...)
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "topic-b")
 	})
@@ -388,7 +390,7 @@ func TestCreateTopics(t *testing.T) {
 			}, nil, true
 		})
 
-		err := CreateTopics(cfg, log.NewNopLogger(), topics...)
+		err := CreateTopics(t.Context(), cfg, log.NewNopLogger(), topics...)
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "topic-b")
 	})
@@ -417,7 +419,7 @@ func TestCreateTopics(t *testing.T) {
 
 		logger := log.NewNopLogger()
 
-		require.Error(t, CreateTopics(cfg, logger, cfg.Topic))
+		require.Error(t, CreateTopics(t.Context(), cfg, logger, cfg.Topic))
 	})
 
 	t.Run("should return an error if the request succeed but the response contains an error", func(t *testing.T) {
@@ -454,7 +456,7 @@ func TestCreateTopics(t *testing.T) {
 
 		logger := log.NewNopLogger()
 
-		require.NoError(t, CreateTopics(cfg, logger, cfg.Topic))
+		require.NoError(t, CreateTopics(t.Context(), cfg, logger, cfg.Topic))
 	})
 
 	t.Run("should not return error when topic already exists", func(t *testing.T) {
@@ -469,11 +471,166 @@ func TestCreateTopics(t *testing.T) {
 		require.NoError(t, cfg.Address.Set(addr))
 
 		// First call should create the topic
-		assert.NoError(t, CreateTopics(cfg, logger, cfg.Topic))
+		assert.NoError(t, CreateTopics(t.Context(), cfg, logger, cfg.Topic))
 
 		// Second call should succeed because topic already exists
-		assert.NoError(t, CreateTopics(cfg, logger, cfg.Topic))
+		assert.NoError(t, CreateTopics(t.Context(), cfg, logger, cfg.Topic))
 	})
+
+	t.Run("should retry until Kafka is reachable when max retry duration is set", func(t *testing.T) {
+		port := reserveFreePort(t)
+		cfg := KafkaConfig{
+			Topic:                            "topic-name",
+			AutoCreateTopicDefaultPartitions: 100,
+			AutoCreateTopicMaxRetryDuration:  time.Minute,
+		}
+		require.NoError(t, cfg.Address.Set(fmt.Sprintf("127.0.0.1:%d", port)))
+
+		// Start the Kafka cluster only after the first attempt has failed to dial.
+		clusterStarted := make(chan *kfake.Cluster, 1)
+		go func() {
+			time.Sleep(2 * time.Second)
+			cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.Ports(port))
+			assert.NoError(t, err)
+			clusterStarted <- cluster
+		}()
+
+		require.NoError(t, CreateTopics(t.Context(), cfg, log.NewNopLogger(), cfg.Topic))
+
+		if cluster := <-clusterStarted; cluster != nil {
+			cluster.Close()
+		}
+	})
+
+	t.Run("should retry on retriable errors returned by Kafka when max retry duration is set", func(t *testing.T) {
+		var (
+			addr, cluster = createKafkaCluster(t)
+			cfg           = KafkaConfig{
+				Topic:                            "topic-name",
+				AutoCreateTopicDefaultPartitions: 100,
+				AutoCreateTopicMaxRetryDuration:  time.Minute,
+			}
+			requests = atomic.NewInt32(0)
+		)
+		require.NoError(t, cfg.Address.Set(addr))
+
+		cluster.ControlKey(kmsg.CreateTopics.Int16(), func(request kmsg.Request) (kmsg.Response, error, bool) {
+			cluster.KeepControl()
+			r := request.(*kmsg.CreateTopicsRequest)
+
+			// Fail the first two requests, then let the cluster handle the request.
+			if requests.Inc() > 2 {
+				return nil, nil, false
+			}
+			return &kmsg.CreateTopicsResponse{
+				Version: r.Version,
+				Topics: []kmsg.CreateTopicsResponseTopic{
+					{Topic: cfg.Topic, ErrorCode: kerr.BrokerNotAvailable.Code},
+				},
+			}, nil, true
+		})
+
+		require.NoError(t, CreateTopics(t.Context(), cfg, log.NewNopLogger(), cfg.Topic))
+		assert.Equal(t, int32(3), requests.Load())
+	})
+
+	t.Run("should return an error if Kafka is not reachable within the max retry duration", func(t *testing.T) {
+		cfg := KafkaConfig{
+			Topic:                            "topic-name",
+			AutoCreateTopicDefaultPartitions: 100,
+			AutoCreateTopicMaxRetryDuration:  2 * time.Second,
+		}
+		require.NoError(t, cfg.Address.Set(fmt.Sprintf("127.0.0.1:%d", reserveFreePort(t))))
+
+		start := time.Now()
+		err := CreateTopics(t.Context(), cfg, log.NewNopLogger(), cfg.Topic)
+		var opErr *net.OpError
+		require.ErrorAs(t, err, &opErr)
+		assert.Equal(t, "dial", opErr.Op)
+		assert.GreaterOrEqual(t, time.Since(start), cfg.AutoCreateTopicMaxRetryDuration)
+	})
+
+	t.Run("should not retry if max retry duration is 0", func(t *testing.T) {
+		var (
+			addr, cluster = createKafkaCluster(t)
+			cfg           = KafkaConfig{
+				Topic:                            "topic-name",
+				AutoCreateTopicDefaultPartitions: 100,
+			}
+			requests = atomic.NewInt32(0)
+		)
+		require.NoError(t, cfg.Address.Set(addr))
+
+		cluster.ControlKey(kmsg.CreateTopics.Int16(), func(request kmsg.Request) (kmsg.Response, error, bool) {
+			cluster.KeepControl()
+			requests.Inc()
+			r := request.(*kmsg.CreateTopicsRequest)
+			return &kmsg.CreateTopicsResponse{
+				Version: r.Version,
+				Topics: []kmsg.CreateTopicsResponseTopic{
+					{Topic: cfg.Topic, ErrorCode: kerr.BrokerNotAvailable.Code},
+				},
+			}, nil, true
+		})
+
+		err := CreateTopics(t.Context(), cfg, log.NewNopLogger(), cfg.Topic)
+		require.ErrorIs(t, err, kerr.BrokerNotAvailable)
+		assert.Equal(t, int32(1), requests.Load())
+	})
+
+	t.Run("should not retry on non-retriable errors", func(t *testing.T) {
+		var (
+			addr, cluster = createKafkaCluster(t)
+			cfg           = KafkaConfig{
+				Topic:                            "topic-name",
+				AutoCreateTopicDefaultPartitions: 100,
+				AutoCreateTopicMaxRetryDuration:  time.Minute,
+			}
+			requests = atomic.NewInt32(0)
+		)
+		require.NoError(t, cfg.Address.Set(addr))
+
+		cluster.ControlKey(kmsg.CreateTopics.Int16(), func(request kmsg.Request) (kmsg.Response, error, bool) {
+			cluster.KeepControl()
+			requests.Inc()
+			r := request.(*kmsg.CreateTopicsRequest)
+			return &kmsg.CreateTopicsResponse{
+				Version: r.Version,
+				Topics: []kmsg.CreateTopicsResponseTopic{
+					{Topic: cfg.Topic, ErrorCode: kerr.TopicAuthorizationFailed.Code},
+				},
+			}, nil, true
+		})
+
+		err := CreateTopics(t.Context(), cfg, log.NewNopLogger(), cfg.Topic)
+		require.ErrorIs(t, err, kerr.TopicAuthorizationFailed)
+		assert.Equal(t, int32(1), requests.Load())
+	})
+
+	t.Run("should stop retrying when the context is canceled", func(t *testing.T) {
+		cfg := KafkaConfig{
+			Topic:                            "topic-name",
+			AutoCreateTopicDefaultPartitions: 100,
+			AutoCreateTopicMaxRetryDuration:  time.Minute,
+		}
+		require.NoError(t, cfg.Address.Set(fmt.Sprintf("127.0.0.1:%d", reserveFreePort(t))))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		time.AfterFunc(500*time.Millisecond, cancel)
+
+		start := time.Now()
+		err := CreateTopics(ctx, cfg, log.NewNopLogger(), cfg.Topic)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Less(t, time.Since(start), cfg.AutoCreateTopicMaxRetryDuration)
+	})
+}
+
+func reserveFreePort(t *testing.T) int {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+	return port
 }
 
 func writeSecretToFile(t *testing.T, secret any) string {

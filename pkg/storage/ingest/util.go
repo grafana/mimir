@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
+	"github.com/grafana/dskit/backoff"
 	"github.com/grafana/regexp"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -404,8 +405,10 @@ func NewOffsetsAdminClient(cl *kgo.Client) *kadm.Client {
 }
 
 // CreateTopics creates the given topics in the Kafka cluster. A topic that already exists is treated as
-// success. If creating any topic fails for another reason, then an error is returned.
-func CreateTopics(cfg KafkaConfig, logger log.Logger, topics ...string) error {
+// success. If creating any topic fails with a retriable error, the creation is retried until
+// cfg.AutoCreateTopicMaxRetryDuration has passed. If creating any topic fails for another reason, or
+// retries are exhausted, then an error is returned.
+func CreateTopics(ctx context.Context, cfg KafkaConfig, logger log.Logger, topics ...string) error {
 	logger = log.With(logger, "task", "autocreate_topic")
 
 	cl, err := kgo.NewClient(commonKafkaClientOptions(cfg, nil, logger)...)
@@ -415,8 +418,47 @@ func CreateTopics(cfg KafkaConfig, logger log.Logger, topics ...string) error {
 
 	adm := kadm.NewClient(cl)
 	defer adm.Close()
-	ctx := context.Background()
 
+	err = createTopics(ctx, adm, cfg, logger, topics)
+	if err == nil || cfg.AutoCreateTopicMaxRetryDuration <= 0 {
+		return err
+	}
+
+	deadline := time.Now().Add(cfg.AutoCreateTopicMaxRetryDuration)
+	boff := backoff.New(ctx, backoff.Config{
+		MinBackoff: time.Second,
+		MaxBackoff: 10 * time.Second,
+		MaxRetries: 0, // Retry until the deadline (unless context is canceled).
+	})
+
+	for isRetriableCreateTopicsError(err) && time.Now().Before(deadline) {
+		level.Warn(logger).Log("msg", "failed to create Kafka topics, retrying", "topics", fmt.Sprint(topics), "retries", boff.NumRetries(), "err", err)
+
+		boff.Wait()
+		if boff.Err() != nil {
+			return errors.Join(boff.Err(), err)
+		}
+
+		err = createTopics(ctx, adm, cfg, logger, topics)
+		if err == nil {
+			return nil
+		}
+	}
+
+	return err
+}
+
+// isRetriableCreateTopicsError returns whether a topic creation error is likely to be transient, for example
+// because the Kafka cluster is still starting up.
+func isRetriableCreateTopicsError(err error) bool {
+	// Non-timeout dial errors aren't retriable for kgo, but here they are expected while the brokers are starting.
+	if opErr, ok := errors.AsType[*net.OpError](err); ok && opErr.Op == "dial" {
+		return true
+	}
+	return kgo.IsRetryableBrokerErr(err) || kerr.IsRetriable(err)
+}
+
+func createTopics(ctx context.Context, adm *kadm.Client, cfg KafkaConfig, logger log.Logger, topics []string) error {
 	// As of kafka 2.4 we can pass -1 and the broker will use its default configuration.
 	const defaultReplication = -1
 	resps, err := adm.CreateTopics(ctx, int32(cfg.AutoCreateTopicDefaultPartitions), defaultReplication, nil, topics...)

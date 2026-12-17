@@ -218,7 +218,7 @@ func (r *SingleClusterPartitionReader) LastCommittedOffset() int64 {
 
 func (r *SingleClusterPartitionReader) start(ctx context.Context) (returnErr error) {
 	if r.kafkaCfg.AutoCreateTopicEnabled {
-		if err := CreateTopics(r.kafkaCfg, r.logger, r.kafkaCfg.Topic); err != nil {
+		if err := CreateTopics(ctx, r.kafkaCfg, r.logger, r.kafkaCfg.Topic); err != nil {
 			return err
 		}
 	}
