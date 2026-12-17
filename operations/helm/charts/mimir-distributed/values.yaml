@@ -822,7 +822,7 @@ distributor:
       enabled: false
       # -- Scale the single distributor Deployment to 0
       scaleDownDefaultZone: false
-    # -- Zone definitions for distributor zones. Note: you have to redefine the whole list to change parts as YAML does not allow to modify parts of a list.
+    # -- Zone definitions for distributor zones. At least one zone is required. Note: you have to redefine the whole list to change parts as YAML does not allow to modify parts of a list.
     zones:
       # -- Name of the zone, used in labels and selectors. Must follow Kubernetes naming restrictions: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/
       - name: zone-a

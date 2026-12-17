@@ -8,6 +8,10 @@
 {{- end }}
 {{- $first := true }}
 {{- range $zoneName, $rolloutZone := $zonesMap }}
+{{- /* A scaled-down single-zone Deployment must not be scaled back up by KEDA. */ -}}
+{{- if and (not $zoneName) $.Values.distributor.zoneAwareReplication.enabled $.Values.distributor.zoneAwareReplication.migration.enabled $.Values.distributor.zoneAwareReplication.migration.scaleDownDefaultZone }}
+{{- continue }}
+{{- end }}
 {{- if not $first }}
 ---
 {{ end }}
