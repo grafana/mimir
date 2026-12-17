@@ -62,10 +62,10 @@ func (cfg *Config) Validate() error {
 // The result is MinBackoff*2^(RetryAttempt-1), clamped to MaxBackoff, with random jitter of 50% in
 // either direction.
 // The result after jitter is clamped to MinBackoff and MaxBackoff.
-func (cfg Config) Seconds(retryAttemptHeader string) string {
+func (cfg Config) Seconds(retryAttemptHeaderValue string) string {
 	const jitterFactor = 0.5
 
-	retryAttempt, err := strconv.Atoi(retryAttemptHeader)
+	retryAttempt, err := strconv.Atoi(retryAttemptHeaderValue)
 	// If retry-attempt is not valid, set it to default 1
 	if err != nil || retryAttempt < 1 {
 		retryAttempt = 1
