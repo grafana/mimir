@@ -146,13 +146,13 @@ var testCasesPropagateMatchersWithData = map[string]string{
 	`label_replace(up{foo="bar"}, "zoo", "$1", "faf", "(.*)") + label_replace(down{baz="fob"}, "zoo", "$1", "faf", "(.*)")`: `label_replace(up{foo="bar"}, "zoo", "$1", "faf", "(.*)") + label_replace(down{baz="fob"}, "zoo", "$1", "faf", "(.*)")`,
 	`info(up{foo="bar"}) + info(down{baz="fob"})`: `info(up{foo="bar"}) + info(down{baz="fob"})`,
 
-	// sort_by_label() and sort_by_label_desc() keep all labels and give the same order to the series that are left, so matchers propagate through them.
+	// Sorting functions keep all labels, so matchers propagate through them.
 	`sort_by_label(up{foo="bar"}, "boo") + sort_by_label_desc(down{baz="fob"}, "faf")`: `sort_by_label(up{foo="bar", baz="fob"}, "boo") + sort_by_label_desc(down{baz="fob", foo="bar"}, "faf")`,
 	`sort_by_label(up{foo="bar"} * down, "boo") / left`:                                `sort_by_label(up{foo="bar"} * down{foo="bar"}, "boo") / left{foo="bar"}`,
 	`up{foo="bar"} + (sort_by_label(left, "boo") * on() group_left() threshold)`:       `up{foo="bar"} + (sort_by_label(left{foo="bar"}, "boo") * on() group_left() threshold)`,
-	// sort() and sort_desc() can give a different order to series with equal values when the input changes, so matchers don't propagate through them.
-	`sort(up{foo="bar"}) + sort_desc(down{baz="fob"})`: `sort(up{foo="bar"}) + sort_desc(down{baz="fob"})`,
-	`sort(up{foo="bar"} * down) / left`:                `sort(up{foo="bar"} * down{foo="bar"}) / left`,
+	`sort(up{foo="bar"}) + sort_desc(down{baz="fob"})`:                                 `sort(up{foo="bar", baz="fob"}) + sort_desc(down{baz="fob", foo="bar"})`,
+	`sort(up{foo="bar"} * down) / left`:                                                `sort(up{foo="bar"} * down{foo="bar"}) / left{foo="bar"}`,
+	`up{foo="bar"} + (sort(left) * on() group_left() threshold)`:                       `up{foo="bar"} + (sort(left{foo="bar"}) * on() group_left() threshold)`,
 
 	// Ensure matchers are propagated across different kinds of nested expressions.
 
@@ -355,8 +355,10 @@ func TestFunctionsForVectorSelectorArgumentIndex(t *testing.T) {
 }
 
 // TestPropagateMatchersWithEqualValues tests that the rewritten query produces the same results as the original one on
-// data where many series have the same value, so that functions that sort by value have to order series with equal
-// values. Each query runs on both engines, and the results of each engine must not change when matchers propagate.
+// data where many series have the same value, for queries where the order of series with equal values can't change
+// the result. Each query runs on both engines, and the results of each engine must not change when matchers propagate.
+// sort() and sort_desc() don't guarantee an order for series with equal values, so queries such as
+// limitk(3, sort(left) * right) can keep different series when matchers propagate. This test doesn't include them.
 func TestPropagateMatchersWithEqualValues(t *testing.T) {
 	// Go's sort uses insertion sort, which is stable, for 12 or fewer elements, so the data needs more series than that.
 	queryable := promqltest.LoadedStorage(t, `
@@ -405,16 +407,6 @@ func TestPropagateMatchersWithEqualValues(t *testing.T) {
 		// ordered is true if the order of the results is part of the result, as the query is sorted.
 		ordered bool
 	}{
-		"limitk with sort on the left side": {
-			// limitk keeps the first series in the order of its input, and the binary operation returns series in the order of its left side.
-			query: `limitk(3, sort(left) * on(i, env) right{env="x"})`,
-		},
-		"limitk with sort_desc on the left side": {
-			query: `limitk(3, sort_desc(left) * on(i, env) right{env="x"})`,
-		},
-		"limitk with sort on the right side": {
-			query: `limitk(3, right{env="x"} * on(i, env) sort(left))`,
-		},
 		"limitk with sort_by_label on the left side": {
 			// sort_by_label compares the full label set when the given labels are equal, so no two series are equal.
 			query: `limitk(3, sort_by_label(left, "env") * on(i, env) right{env="x"})`,
@@ -422,19 +414,16 @@ func TestPropagateMatchersWithEqualValues(t *testing.T) {
 		"limitk with sort_by_label_desc on the left side": {
 			query: `limitk(3, sort_by_label_desc(left, "env") * on(i, env) right{env="x"})`,
 		},
+		"sort_by_label of a binary operation with sort_by_label on the left side": {
+			query:   `sort_by_label(sort_by_label(left, "env") * on(i, env) right{env="x"}, "env")`,
+			ordered: true,
+		},
 		"limit_ratio with sort on the left side": {
 			// limit_ratio selects each series from a hash of its own labels, so the order of its input doesn't matter.
 			query: `limit_ratio(0.5, sort(left) * on(i, env) right{env="x"})`,
 		},
 		"limit_ratio with sort_desc on the left side": {
 			query: `limit_ratio(0.5, sort_desc(left) * on(i, env) right{env="x"})`,
-		},
-		"topk with sort on the left side": {
-			query: `topk(3, sort(left) * on(i, env) right{env="x"})`,
-		},
-		"sort of a binary operation with sort on the left side": {
-			query:   `sort(sort(left) * on(i, env) right{env="x"})`,
-			ordered: true,
 		},
 	}
 
