@@ -184,3 +184,24 @@ func clientChunk(minTime, maxTime int64, encoding int32, data []byte) (client.Ch
 	}
 	return ch, int(binary.BigEndian.Uint16(data)), nil
 }
+
+func (e mimirengineEngine) queryStream(hints *storage.SelectHints, matchers []*labels.Matcher, unordered bool, batchSize uint64, stream client.Ingester_QueryStreamServer) (streamStats, error) {
+	q, err := e.ChunkQuerier(hints.Start, hints.End, unordered)
+	if err != nil {
+		return streamStats{}, err
+	}
+	defer q.Close()
+	if streaming, ok := q.(streamingQuerier); ok {
+		return streaming.QueryStream(stream.Context(), hints, matchers, streamBatching{
+			SeriesBatchSize:         queryStreamBatchSize,
+			ChunksBatchSize:         batchSize,
+			ChunksBatchMessageBytes: queryStreamBatchMessageSize,
+		}, func(response *client.QueryStreamResponse) error { return client.SendQueryStream(stream, response) })
+	}
+	all, count, err := sendStreamingQuerySeries(stream.Context(), q, hints, matchers, stream)
+	if err != nil {
+		return streamStats{}, err
+	}
+	samples, chunks, batches, err := sendStreamingQueryChunks(all, stream, batchSize)
+	return streamStats{Series: count, Samples: samples, Chunks: chunks, Batches: batches}, err
+}

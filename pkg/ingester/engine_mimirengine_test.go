@@ -413,14 +413,14 @@ func TestIngester_MimirEngineStreamsTheSameResponseAsTheGenericPath(t *testing.T
 
 	const chunksBatchSize = 7
 	viaEngine := &recordingStream{ctx: ctx}
-	stats, err := streaming.QueryStream(ctx, hints, matchers, streamBatching{SeriesBatchSize: queryStreamBatchSize, ChunksBatchSize: chunksBatchSize, ChunksBatchMessageBytes: queryStreamBatchMessageSize}, func(response *client.QueryStreamResponse) error { return client.SendQueryStream(viaEngine, response) })
+	stats, err := db.engine().queryStream(hints, matchers, false, chunksBatchSize, viaEngine)
 	require.NoError(t, err)
 
 	generic := &recordingStream{ctx: ctx}
 	underlying := q.(streamingChunkQuerier).ChunkQuerier
-	allSeries, count, err := ingester.sendStreamingQuerySeries(ctx, underlying, hints, matchers, generic)
+	allSeries, count, err := sendStreamingQuerySeries(ctx, underlying, hints, matchers, generic)
 	require.NoError(t, err)
-	samples, chunks, batches, err := ingester.sendStreamingQueryChunks(allSeries, generic, chunksBatchSize)
+	samples, chunks, batches, err := sendStreamingQueryChunks(allSeries, generic, chunksBatchSize)
 	require.NoError(t, err)
 
 	require.Equal(t, count, stats.Series)
@@ -456,11 +456,10 @@ func TestMimirEngineDenseStream(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, q.Close()) })
 			hints := initSelectHints(tc.start, tc.end)
 			const batchSize = 3
-			i := &Ingester{}
 			want := &recordingStream{ctx: ctx}
-			all, count, err := i.sendStreamingQuerySeries(ctx, q, hints, matchers, want)
+			all, count, err := sendStreamingQuerySeries(ctx, q, hints, matchers, want)
 			require.NoError(t, err)
-			n, chunks, batches, err := i.sendStreamingQueryChunks(all, want, batchSize)
+			n, chunks, batches, err := sendStreamingQueryChunks(all, want, batchSize)
 			require.NoError(t, err)
 			require.Equal(t, 9, count)
 			require.Equal(t, int(tc.end-tc.start+1)*count, chunks)

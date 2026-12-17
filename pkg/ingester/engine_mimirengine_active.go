@@ -3,6 +3,7 @@
 package ingester
 
 import (
+	"context"
 	"math"
 	"sync"
 	"time"
@@ -16,6 +17,8 @@ import (
 	"github.com/grafana/mimir/pkg/costattribution"
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
 	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
+	"github.com/grafana/mimir/pkg/ingester/client"
+	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/mimirengine"
 )
 
@@ -156,4 +159,36 @@ func (a activeRefs) ContainsRef(ref storage.SeriesRef) bool {
 func (a activeRefs) NativeHistogramBuckets(ref storage.SeriesRef) (int, bool) {
 	active, buckets, histogram := a.engine.IsActive(ref, a.cutoffMs)
 	return buckets, active && histogram
+}
+
+func (e mimirengineEngine) queryActiveSeries(ctx context.Context, matchers []*labels.Matcher, histograms bool, stream client.Ingester_ActiveSeriesServer) error {
+	idx := e.IndexAt(e.activeCutoffMs(time.Now()))
+	defer idx.Close()
+	if !hasShardMatcher(matchers) {
+		return sendActiveSeries(stream, histograms, func(visit func([]mimirpb.LabelAdapter, int) error) error {
+			return idx.ActiveSeriesMatching(ctx, matchers, histograms, visit)
+		})
+	}
+	return queryActiveSeriesFromIndex(ctx, e, idx, matchers, histograms, stream)
+}
+
+func (e mimirengineEngine) queryLabelNamesAndValues(matchers []*labels.Matcher, activeOnly bool, stream client.Ingester_LabelNamesAndValuesServer) error {
+	idx := e.IndexAt(e.activeCutoffMs(time.Now()))
+	defer idx.Close()
+	return labelNamesAndValues(idx, matchers, labelNamesAndValuesTargetSizeBytes, stream, func(name, value string) (bool, error) {
+		if !activeOnly {
+			return true, nil
+		}
+		return idx.IsLabelValueActive(stream.Context(), name, value)
+	})
+}
+
+func (e mimirengineEngine) queryLabelValuesCardinality(names []string, matchers []*labels.Matcher, activeOnly bool, stream client.Ingester_LabelValuesCardinalityServer) error {
+	idx := e.IndexAt(e.activeCutoffMs(time.Now()))
+	defer idx.Close()
+	counts, err := idx.LabelValuesCounts(stream.Context(), names, matchers, activeOnly)
+	if err != nil {
+		return err
+	}
+	return sendLabelValuesCounts(names, counts, labelValuesCardinalityTargetSizeBytes, stream)
 }
