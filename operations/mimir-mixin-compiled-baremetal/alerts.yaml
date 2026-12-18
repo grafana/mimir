@@ -1476,20 +1476,20 @@ groups:
           for: 15m
           labels:
             severity: critical
-        - alert: MimirIngesterKafkaReadFailed
+        - alert: MimirKafkaClientReadFailed
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is failing to read records from Kafka.
-            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterkafkareadfailed
+            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirkafkaclientreadfailed
           expr: |
             sum by(cluster, namespace, instance, node_id) (rate(cortex_ingest_storage_reader_read_errors_total[4m]))
             > 0
           for: 5m
           labels:
             severity: warning
-        - alert: MimirIngesterKafkaReadFailed
+        - alert: MimirKafkaClientReadFailed
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is failing to read records from Kafka.
-            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterkafkareadfailed
+            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirkafkaclientreadfailed
           expr: |
             sum by(cluster, namespace, instance, node_id) (rate(cortex_ingest_storage_reader_read_errors_total[4m]))
             > 0
@@ -1596,10 +1596,10 @@ groups:
             histogram: native
             severity: critical
             threshold: relatively_high_for_long_period
-        - alert: MimirIngesterKafkaProcessingFailed
+        - alert: MimirKafkaConsumerProcessingFailed
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} fails to consume write requests read from Kafka due to internal errors.
-            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterkafkaprocessingfailed
+            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirkafkaconsumerprocessingfailed
           expr: |
             (
               sum by (cluster, namespace, instance) (
@@ -1616,10 +1616,10 @@ groups:
           for: 5m
           labels:
             severity: critical
-        - alert: MimirIngesterKafkaProcessingStuck
+        - alert: MimirKafkaConsumerProcessingStuck
           annotations:
             message: Mimir {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} is stuck processing write requests from Kafka.
-            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiringesterkafkaprocessingstuck
+            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirkafkaconsumerprocessingstuck
           expr: |
             # Alert if the reader is not processing any records, but there buffered records to process in the Kafka client.
             (sum by (cluster, namespace, instance) (

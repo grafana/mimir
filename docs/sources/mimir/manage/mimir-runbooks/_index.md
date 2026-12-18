@@ -2084,19 +2084,19 @@ How to **investigate**:
 - Check Kafka logs and health.
 - When file-based offset enforcement is enabled, check that the TSDB directory is writable and has sufficient disk space for the offset file.
 
-### MimirIngesterKafkaReadFailed
+### MimirKafkaClientReadFailed
 
-This alert fires when an ingester is failing to read records from Kafka backend.
+This alert fires when a Mimir component's Kafka client is failing to read from the Kafka backend.
 
 How it **works**:
 
-- Ingester connects to Kafka brokers and reads records from it. Records contain write requests committed by distributors.
-- When ingester fails to read more records from Kafka due to error, ingester logs such error.
-- This can be normal if Kafka brokers are restarting, however if read errors continue for some time, alert is raised.
+- Several Mimir components read from Kafka with a Kafka client.
+- The Kafka client counts read errors on connections to Kafka brokers in `cortex_ingest_storage_reader_read_errors_total`. The `component` label of that metric tells which client is failing.
+- This can be normal if Kafka brokers are restarting, however if read errors to the same broker continue for some time, an alert is raised.
 
 How to **investigate**:
 
-- Check ingester logs to find details about the error.
+- Check the logs of the alerting pod to find details about the error.
 - Check Kafka logs and health.
 
 ### MimirIngesterKafkaFetchErrorsRateTooHigh
@@ -2152,35 +2152,37 @@ How to **investigate**:
 
 See also "[Ingester is overloaded when consuming from Kafka](#ingester-is-overloaded-when-consuming-from-kafka)".
 
-### MimirIngesterKafkaProcessingFailed
+### MimirKafkaConsumerProcessingFailed
 
-This alert fires when ingester is unable to process incoming records from Kafka due to internal errors. If ingest-storage wasn't used, such push requests would end up with 5xx errors.
+This alert fires when an ingester or a block-builder is unable to process records read from Kafka due to internal errors. If ingest-storage wasn't used, such push requests would end up with 5xx errors.
 
 How it **works**:
 
-- Ingester reads records from Kafka, and processes them locally. Processing means unmarshalling the data and handling write requests stored in records.
+- Ingesters and block-builders read records from Kafka, and process them locally. Processing means unmarshalling the data and handling write requests stored in records. An ingester appends them to its TSDB. A block-builder appends them to the blocks it is building.
 - Write requests can fail due to "client" or "server" errors. An example of client error is too low limit for number of series. Server error can be for example ingester hitting an instance limit.
 - If requests keep failing due to server errors, this alert is raised.
 
 How to **investigate**:
 
-- Check ingester logs to see why requests are failing, and troubleshoot based on that.
+- Check the logs of the alerting ingester or block-builder to see why requests are failing, and troubleshoot based on that.
 
-### MimirIngesterKafkaProcessingStuck
+### MimirKafkaConsumerProcessingStuck
 
-This alert fires when an ingester has successfully fetched records from Kafka but it's not processing them at all.
+This alert fires when an ingester or a block-builder has successfully fetched records from Kafka but it's not processing them at all.
 
 How it **works**:
 
-- Ingester reads records from Kafka, and processes them locally. Processing means unmarshalling the data and handling write requests stored in records.
-- Fetched records, containing write requests, are expected to be processed by ingesting the write requests data into the ingester.
+- Ingesters and block-builders read records from Kafka, and process them locally. Processing means unmarshalling the data and handling write requests stored in records.
+- Fetched records, containing write requests, are expected to be processed by ingesting the write requests data into the ingester's TSDB, or into the blocks a block-builder is building.
 - This alert fires if no processing is occurring at all, like if the processing is stuck (e.g. a deadlock in ingester).
+- A block-builder reports fetched records only when concurrent fetching is enabled, and only holds them while it runs a job, so this alert can only fire for a block-builder during a job.
 
 How to **investigate**:
 
-- Take goroutine profile of the ingester and check if there's any routine calling `pushToStorage`:
+- Ingesters: take goroutine profile of the ingester and check if there's any routine calling `pushToStorage`:
   - If the call exists and it's waiting on a lock then there may be a deadlock.
   - If the call doesn't exist then it could either mean processing is not stuck (false positive) or the `pushToStorage` wasn't called at all, and so you should investigate the callers in the code.
+- Block-builders: check the block-builder logs for the job it is running. Fetched records are processed in offset order, so one fetch that keeps failing or retrying, for example on slow object storage reads in the Kafka backend, blocks the records fetched after it. Take a goroutine profile if the logs show no errors.
 
 ### MimirIngesterMissedRecordsFromKafka
 
