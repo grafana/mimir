@@ -50,6 +50,9 @@ type MultiClusterPartitionReader struct {
 // NewMultiClusterPartitionReader creates a MultiClusterPartitionReader that consumes the given partition
 // from every configured Kafka cluster. clusterConfigs holds one KafkaConfig per Kafka cluster, already
 // resolved with that cluster's topic, address, and SASL credentials.
+// mergedConsumerCfg configures the consumer shared by all clusters when ordered consumption is enabled. It must
+// be the undivided configuration: that consumer handles the merged stream of every cluster, so its budgets
+// (e.g. ingestion concurrency) must not be divided by the number of write compartments like the per-cluster ones.
 //
 // offsetFilePath is the base path of the offset files, and instanceID is the base of the consumer groups.
 // Both get the write compartment name of each Kafka cluster (see compartments.Config.WriteCompartmentName),
@@ -60,6 +63,7 @@ type MultiClusterPartitionReader struct {
 // ordering guarantee.
 func NewMultiClusterPartitionReader(
 	clusterConfigs []KafkaConfig,
+	mergedConsumerCfg KafkaConfig,
 	orderedCfg OrderedConsumptionConfig,
 	partitionID int32,
 	instanceID string,
@@ -89,9 +93,10 @@ func NewMultiClusterPartitionReader(
 		// registered once on the base registerer rather than per cluster.
 		pusherMetrics := NewPusherConsumerMetrics(reg)
 		pusherFactory := consumerFactoryFunc(func() RecordConsumer {
-			// clusterConfigs[0] only carries the Kafka client tunables consulted by PusherConsumer
-			// (e.g. FallbackClientErrorSampleRate); those are identical across clusters.
-			return NewPusherConsumer(pusher, clusterConfigs[0], pusherMetrics, mergerLogger, opts...)
+			// The merged consumer handles the records of every cluster, so it is built from mergedConsumerCfg
+			// (the undivided configuration) rather than from a per-cluster config, whose per-client budgets
+			// (e.g. ingestion concurrency) have been divided by the number of write compartments.
+			return NewPusherConsumer(pusher, mergedConsumerCfg, pusherMetrics, mergerLogger, opts...)
 		})
 		merger = NewHeapMerger(orderedCfg, pusherFactory, reg, mergerLogger)
 	}
