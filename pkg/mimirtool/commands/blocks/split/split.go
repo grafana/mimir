@@ -23,12 +23,14 @@ import (
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/thanos-io/objstore"
 
+	"github.com/grafana/mimir/pkg/mimirtool/commands/compartment"
 	"github.com/grafana/mimir/pkg/storage/bucket"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 )
 
 type config struct {
 	bucket           bucket.Config
+	compartment      compartment.Flag
 	blocks           flagext.StringSliceCSV
 	bucketPrefix     string
 	outputDir        string
@@ -41,6 +43,7 @@ type config struct {
 
 func (c *config) registerFlags(f *flag.FlagSet) {
 	c.bucket.RegisterFlags(f)
+	c.compartment.RegisterFlags(f)
 	f.Var(&c.blocks, "blocks", "An optional comma separated list of blocks to target. If not provided, or empty, all blocks are considered")
 	f.StringVar(&c.bucketPrefix, "bucket-prefix", "", "An optional prefix applied to the bucket path")
 	f.StringVar(&c.outputDir, "output.dir", "", "The output directory where split blocks will be written")
@@ -100,7 +103,11 @@ func (c *Command) Run(logger log.Logger) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	bkt, err := bucket.NewClient(ctx, cfg.bucket, "bucket", logger, nil)
+	bucketCfg, err := cfg.compartment.ResolveBucket(cfg.bucket)
+	if err != nil {
+		return err
+	}
+	bkt, err := bucket.NewClient(ctx, bucketCfg, "bucket", logger, nil)
 	if err != nil {
 		return errors.Wrap(err, "failed to create bucket")
 	}
