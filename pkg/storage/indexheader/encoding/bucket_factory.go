@@ -5,8 +5,11 @@ package encoding
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
+	"math"
 	"sync"
 
 	"github.com/thanos-io/objstore"
@@ -164,4 +167,62 @@ func (bf *BucketDecbufFactory) NewRawDecbuf(ctx context.Context) Decbuf {
 func (bf *BucketDecbufFactory) Close() error {
 	// Nothing to do for bucket-based implementation
 	return nil
+}
+
+// ReadRange returns an owned copy of exactly size bytes at the absolute offset.
+// It does not inspect table framing, issue an attributes request, or read ahead.
+func (bf *BucketDecbufFactory) ReadRange(ctx context.Context, offset, size int) ([]byte, error) {
+	if size < 0 {
+		return nil, ErrInvalidSize
+	}
+	if size == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if offset < 0 {
+			return nil, ErrInvalidSize
+		}
+		return []byte{}, nil
+	}
+	data := make([]byte, size)
+	if err := bf.ReadRangeInto(ctx, data, offset); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// ReadRangeInto reads exactly len(dst) bytes starting at offset into dst without extra allocations.
+func (bf *BucketDecbufFactory) ReadRangeInto(ctx context.Context, dst []byte, offset int) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	size := len(dst)
+	if offset < 0 || offset > math.MaxInt-size {
+		return ErrInvalidSize
+	}
+	if size == 0 {
+		return nil
+	}
+	reader, err := bf.bkt.GetRange(ctx, bf.objectPath, int64(offset), int64(size))
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, reader.Close()) }()
+	_, err = io.ReadFull(reader, dst)
+	return err
+}
+
+// Size returns the object size without allocating a buffered reader.
+func (bf *BucketDecbufFactory) Size(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	attrs, err := bf.bkt.Attributes(ctx, bf.objectPath)
+	if err != nil {
+		return 0, fmt.Errorf("get size from %s: %w", bf.objectPath, err)
+	}
+	if attrs.Size < 0 || attrs.Size > math.MaxInt {
+		return 0, ErrInvalidSize
+	}
+	return int(attrs.Size), nil
 }

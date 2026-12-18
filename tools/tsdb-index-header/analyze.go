@@ -7,6 +7,8 @@ import (
 	"log"
 	"math"
 	"sort"
+
+	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
 )
 
 // Data collection constants.
@@ -18,17 +20,19 @@ const (
 
 // LabelStats holds statistics about label cardinality.
 type LabelStats struct {
-	TotalLabels      int
-	TotalLabelValues int
-	Labels           []LabelCardinality // sorted by cardinality descending
-	CardinalityHist  map[string]int     // bucket -> count of labels
+	TotalLabels          int
+	TotalLabelValues     int
+	Labels               []LabelCardinality // sorted by cardinality descending
+	CardinalityHist      map[string]int     // bucket -> count of labels
+	EncodedPageBytesOnly bool               // true when built from V4 directory metadata without reading value pages
 }
 
 // LabelCardinality holds cardinality info for a single label.
 type LabelCardinality struct {
-	Name            string
-	Cardinality     int
-	TotalValueBytes int64 // total size of all label values in bytes
+	Name             string
+	Cardinality      int
+	TotalValueBytes  int64 // total size of all raw label values in bytes (0 when EncodedPageBytesOnly is true)
+	EncodedPageBytes int64 // total encoded V4 page bytes (populated when EncodedPageBytesOnly is true)
 }
 
 // SymbolStats holds statistics about the symbols table.
@@ -272,6 +276,31 @@ func analyzeLabelCardinality(ctx context.Context, analyzer IndexAnalyzer) *Label
 		return stats.Labels[i].Cardinality > stats.Labels[j].Cardinality
 	})
 
+	return stats
+}
+
+// labelStatsFromV4Directory builds LabelStats directly from SparsePostingsDirectoryV4 metadata
+// when inspecting a BinaryFormatV2 index-header without a local full index file.
+func labelStatsFromV4Directory(v4Stats []streamindex.V4LabelStat) *LabelStats {
+	stats := &LabelStats{
+		Labels:               make([]LabelCardinality, 0, len(v4Stats)),
+		CardinalityHist:      make(map[string]int),
+		EncodedPageBytesOnly: true,
+	}
+	for _, s := range v4Stats {
+		stats.TotalLabels++
+		cardinality := int(s.TotalEntries)
+		stats.TotalLabelValues += cardinality
+		stats.Labels = append(stats.Labels, LabelCardinality{
+			Name:             s.Name,
+			Cardinality:      cardinality,
+			EncodedPageBytes: int64(s.PageBytes),
+		})
+		stats.CardinalityHist[getCardinalityBucketName(cardinality)]++
+	}
+	sort.Slice(stats.Labels, func(i, j int) bool {
+		return stats.Labels[i].Cardinality > stats.Labels[j].Cardinality
+	})
 	return stats
 }
 

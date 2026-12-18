@@ -470,8 +470,8 @@ func (c *BucketCompactor) runCompactionJob(ctx context.Context, job *Job) (shoul
 		return false, nil, err
 	}
 
-	// Building sparse-index-headers is required: it is expensive to build a sparse-index-header at block load time,
-	// so every block we upload must already have one.
+	// Building sparse-index-headers is required: prebuilt sidecars avoid expensive scans and remote
+	// directory fetches at block load time (SparseFormatV1 for V2 indexes, SparseFormatV2 for V4 indexes).
 	// A failure here fails the compaction job.
 	if err := concurrency.ForEachJob(ctx, uploadBlocksCount, c.blockSyncConcurrency, func(ctx context.Context, idx int) error {
 		blockToUpload := blocksToUpload[idx]
@@ -516,8 +516,8 @@ func (c *BucketCompactor) runCompactionJob(ctx context.Context, job *Job) (shoul
 		}
 
 		blockStats := blocksHealthStats[idx]
-		if c.blockSymbolTableSizeThreshold > 0 && blockStats.SymbolTableSize > c.blockSymbolTableSizeThreshold {
-			// Block is oversized. Preemptively mark it as no-compact, in order to skip it on the next compaction cycle.
+		if blockStats.IndexFormat == index.FormatV2 && c.blockSymbolTableSizeThreshold > 0 && blockStats.SymbolTableSize > c.blockSymbolTableSizeThreshold {
+			// Only V2 has a 32-bit symbol table length. Check the actual output format.
 			if err := block.MarkForNoCompact(
 				ctx,
 				jobLogger,

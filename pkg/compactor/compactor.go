@@ -125,7 +125,7 @@ type Config struct {
 	MaxBlockUploadValidationConcurrency int `yaml:"max_block_upload_validation_concurrency" category:"advanced"` // Max number of uploaded blocks that can be validated concurrently.
 	UpdateBlocksConcurrency             int `yaml:"update_blocks_concurrency" category:"advanced"`               // Number of goroutines to use when updating blocks metadata during bucket index updates.
 
-	BlockSymbolTableSizeThreshold uint64 `yaml:"block_symbol_table_size_threshold" category:"experimental"` // Threshold (bytes) for just-compacted block symbol table, above which the block is preemptively marked as no-compact. This is to avoid hitting symbol-table-too-large on subsequent compaction cycles.
+	BlockSymbolTableSizeThreshold uint64 `yaml:"block_symbol_table_size_threshold" category:"experimental"` // Threshold in bytes for preemptively marking compacted V2 blocks as no-compact.
 
 	EnabledTenants  flagext.StringSliceCSV `yaml:"enabled_tenants" category:"advanced"`
 	DisabledTenants flagext.StringSliceCSV `yaml:"disabled_tenants" category:"advanced"`
@@ -159,7 +159,7 @@ type Config struct {
 	Compartments compartments.Config `yaml:"-"`
 }
 
-// Roughly 95% of the TSDB index symbol table limit (MaxUint32), leaving headroom before the compactor produces a block it can't write.
+// Leave headroom below the V2 index symbol table limit (MaxUint32).
 const defaultBlockSymbolTableSizeThreshold = 4e9 * 0.95
 
 // RegisterFlags registers the MultitenantCompactor flags.
@@ -198,7 +198,7 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 	f.IntVar(&cfg.MaxBlockUploadValidationConcurrency, "compactor.max-block-upload-validation-concurrency", 1, "Max number of uploaded blocks that can be validated concurrently. 0 = no limit.")
 	f.IntVar(&cfg.UpdateBlocksConcurrency, "compactor.update-blocks-concurrency", defaultUpdateBlocksConcurrency, "Number of goroutines to use when updating blocks metadata during bucket index updates.")
 
-	f.Uint64Var(&cfg.BlockSymbolTableSizeThreshold, "compactor.block-symbol-table-size-threshold", defaultBlockSymbolTableSizeThreshold, "Maximum symbol table size in bytes for a compacted block. When the symbol table of a just-compacted block exceeds this threshold, the block is proactively marked as no-compact. 0 = disabled.")
+	f.Uint64Var(&cfg.BlockSymbolTableSizeThreshold, "compactor.block-symbol-table-size-threshold", defaultBlockSymbolTableSizeThreshold, "Mark a newly compacted block as no-compact if its V2 index symbol table exceeds this size in bytes. This threshold does not apply to V4 indexes. Set to 0 to disable.")
 
 	f.Var(&cfg.EnabledTenants, "compactor.enabled-tenants", "Comma separated list of tenants that can be compacted. If specified, only these tenants will be compacted by the compactor, otherwise all tenants can be compacted. Subject to sharding.")
 	f.Var(&cfg.DisabledTenants, "compactor.disabled-tenants", "Comma separated list of tenants that cannot be compacted by the compactor. If specified, and the compactor would normally pick a given tenant for compaction (via -compactor.enabled-tenants or sharding), it will be ignored instead.")
@@ -297,6 +297,9 @@ type ConfigProvider interface {
 
 	// CompactorMaxPerBlockUploadConcurrency returns the maximum number of TSDB files that can be uploaded concurrently for each block.
 	CompactorMaxPerBlockUploadConcurrency(userID string) int
+
+	// IndexFormatVersion returns the index format written for a given user.
+	IndexFormatVersion(userID string) int
 
 	// FloatChunkEncoding returns the encoding to use for float chunks written for a given user.
 	// An encoding that no -blocks-storage.tsdb.float-chunk-encoding value selects is treated as the default.

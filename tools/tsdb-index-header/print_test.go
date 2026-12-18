@@ -141,6 +141,36 @@ Top 20 highest cardinality labels:
 	assert.Equal(t, strings.TrimPrefix(expected, "\n"), buf.String())
 }
 
+func TestPrintLabelStats_EncodedPageBytesOnly(t *testing.T) {
+	stats := &LabelStats{
+		TotalLabels:          2,
+		TotalLabelValues:     101,
+		EncodedPageBytesOnly: true,
+		Labels: []LabelCardinality{
+			{Name: "pod", Cardinality: 100, EncodedPageBytes: 2048},
+			{Name: "job", Cardinality: 1, EncodedPageBytes: 40},
+		},
+		CardinalityHist: map[string]int{"11-100": 1, "1": 1},
+	}
+
+	var buf bytes.Buffer
+	printLabelStats(t.Context(), &buf, stats)
+
+	expected := `
+Total label names:         2
+Total label-value pairs:   101
+
+Cardinality distribution:
+          1:     1 labels (50.00%)
+     11-100:     1 labels (50.00%)
+
+Top 20 highest cardinality labels:
+   1. [     100 values,       2048 encoded page bytes (0.00 MB)] pod
+   2. [       1 values,         40 encoded page bytes (0.00 MB)] job
+`
+	assert.Equal(t, strings.TrimPrefix(expected, "\n"), buf.String())
+}
+
 func TestPrintLabelValueStats(t *testing.T) {
 	stats := &LabelValueStats{
 		TotalValues: 100,
