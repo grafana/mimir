@@ -751,7 +751,7 @@
         'blocks-storage.bucket-store.index-cache.backend': 'memcached',
         'blocks-storage.bucket-store.index-cache.memcached.addresses': 'dnssrvnoa+memcached-index-queries.%(namespace)s.svc.%(cluster_domain)s:11211' % $._config,
         'blocks-storage.bucket-store.index-cache.memcached.max-item-size': $._config.cache_index_queries_max_item_size_mb * 1024 * 1024,
-        'blocks-storage.bucket-store.index-cache.memcached.max-async-concurrency': 50,
+        'blocks-storage.bucket-store.index-cache.memcached.max-async-concurrency': 16,  // Set explicitly so we can figure out required connections.
         'blocks-storage.bucket-store.index-cache.memcached.timeout': '750ms',
       } else {}
     ) + (
@@ -759,7 +759,7 @@
         'blocks-storage.bucket-store.chunks-cache.backend': 'memcached',
         'blocks-storage.bucket-store.chunks-cache.memcached.addresses': 'dnssrvnoa+memcached.%(namespace)s.svc.%(cluster_domain)s:11211' % $._config,
         'blocks-storage.bucket-store.chunks-cache.memcached.max-item-size': $._config.cache_chunks_max_item_size_mb * 1024 * 1024,
-        'blocks-storage.bucket-store.chunks-cache.memcached.max-async-concurrency': 50,
+        'blocks-storage.bucket-store.chunks-cache.memcached.max-async-concurrency': 16,  // Set explicitly so we can figure out required connections.
         'blocks-storage.bucket-store.chunks-cache.memcached.timeout': '750ms',
       } else {}
     ),
@@ -770,7 +770,7 @@
         'blocks-storage.bucket-store.metadata-cache.backend': 'memcached',
         'blocks-storage.bucket-store.metadata-cache.memcached.addresses': 'dnssrvnoa+memcached-metadata.%(namespace)s.svc.%(cluster_domain)s:11211' % $._config,
         'blocks-storage.bucket-store.metadata-cache.memcached.max-item-size': $._config.cache_metadata_max_item_size_mb * 1024 * 1024,
-        'blocks-storage.bucket-store.metadata-cache.memcached.max-async-concurrency': 50,
+        'blocks-storage.bucket-store.metadata-cache.memcached.max-async-concurrency': 16,  // Set explicitly so we can figure out required connections.
       } else {}
     ),
 
@@ -780,7 +780,7 @@
         'ruler-storage.cache.backend': 'memcached',
         'ruler-storage.cache.memcached.addresses': 'dnssrvnoa+memcached-metadata.%(namespace)s.svc.%(cluster_domain)s:11211' % $._config,
         'ruler-storage.cache.memcached.max-item-size': $._config.cache_metadata_max_item_size_mb * 1024 * 1024,
-        'ruler-storage.cache.memcached.max-async-concurrency': 50,
+        'ruler-storage.cache.memcached.max-async-concurrency': 16,  // Set explicitly so we can figure out required connections.
         'ruler-storage.cache.memcached.timeout': '500ms',
       } else {}
     ),
