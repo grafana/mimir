@@ -4,6 +4,7 @@ package querier
 
 import (
 	"cmp"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 
 	"github.com/grafana/mimir/pkg/cardinality"
+	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/distributor"
 	ingester_client "github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/querier/api"
@@ -46,6 +48,11 @@ func LabelNamesCardinalityHandler(d Distributor, limits *validation.Overrides) h
 
 		tenantMaxLimit := limits.CardinalityAnalysisMaxResults(tenantID)
 		cardinalityRequest, err := cardinality.DecodeLabelNamesRequest(r, tenantMaxLimit)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		ctx, err = withReadCompartment(ctx, w, r)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -85,6 +92,11 @@ func LabelValuesCardinalityHandler(d Distributor, limits *validation.Overrides) 
 			return
 		}
 
+		ctx, err = withReadCompartment(ctx, w, r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		seriesCountTotal, cardinalityResponse, err := d.LabelValuesCardinality(ctx, cardinalityRequest.LabelNames, cardinalityRequest.Matchers, cardinalityRequest.CountMethod)
 		if err != nil {
 			if errors.Is(err, distributor.ErrResponseTooLarge) {
@@ -97,6 +109,21 @@ func LabelValuesCardinalityHandler(d Distributor, limits *validation.Overrides) 
 
 		util.WriteJSONResponse(w, toLabelValuesCardinalityResponse(seriesCountTotal, cardinalityResponse, cardinalityRequest.Limit))
 	})
+}
+
+// withReadCompartment restricts ctx to the read compartment in the
+// api.ReadCompartmentIDHeader, if any, and echoes the header to w.
+func withReadCompartment(ctx context.Context, w http.ResponseWriter, r *http.Request) (context.Context, error) {
+	value := r.Header.Get(api.ReadCompartmentIDHeader)
+	if value == "" {
+		return ctx, nil
+	}
+	readCompartment, err := strconv.Atoi(value)
+	if err != nil || readCompartment < 0 {
+		return nil, fmt.Errorf("invalid %s header %q", api.ReadCompartmentIDHeader, value)
+	}
+	w.Header().Set(api.ReadCompartmentIDHeader, value)
+	return compartments.ContextWithReadCompartment(ctx, readCompartment), nil
 }
 
 func ActiveSeriesCardinalityHandler(d Distributor, limits *validation.Overrides, logger log.Logger) http.Handler {

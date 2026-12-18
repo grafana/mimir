@@ -243,6 +243,18 @@ func TestCardinalityQueryRequestValidationRoundTripper(t *testing.T) {
 			url:             cardinalityActiveSeriesPathSuffix + "?selector=up{}",
 			expectedErrType: "",
 		},
+		{
+			url:             cardinalityLabelNamesPathSuffix + "?read_compartment=1",
+			expectedErrType: "",
+		},
+		{
+			url:             cardinalityLabelValuesPathSuffix + "?label_names[]=foo&read_compartment=1",
+			expectedErrType: "",
+		},
+		{
+			url:             cardinalityLabelNamesPathSuffix + "?read_compartment=-1",
+			expectedErrType: apierror.TypeBadData,
+		},
 	} {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			req, err := http.NewRequest(http.MethodGet, srv.URL+tc.url, nil)

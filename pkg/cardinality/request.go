@@ -38,6 +38,10 @@ type LabelNamesRequest struct {
 	Matchers    []*labels.Matcher
 	CountMethod CountMethod
 	Limit       int
+
+	// ReadCompartment is the only read compartment to query, or nil to query all of them. The
+	// query-frontend passes it to the querier in the api.ReadCompartmentIDHeader.
+	ReadCompartment *int
 }
 
 // Strings returns a full representation of the request. The returned string can be
@@ -60,6 +64,12 @@ func (r *LabelNamesRequest) String() string {
 	// Add limit.
 	b.WriteRune(stringParamSeparator)
 	b.WriteString(strconv.Itoa(r.Limit))
+
+	// Add read compartment, only when set so that the representation of requests without it doesn't change.
+	if r.ReadCompartment != nil {
+		b.WriteRune(stringParamSeparator)
+		b.WriteString(strconv.Itoa(*r.ReadCompartment))
+	}
 
 	return b.String()
 }
@@ -101,6 +111,11 @@ func DecodeLabelNamesRequestFromValuesWithTenantMaxLimit(values url.Values, tena
 		return nil, err
 	}
 
+	parsed.ReadCompartment, err = extractReadCompartment(values)
+	if err != nil {
+		return nil, err
+	}
+
 	return parsed, nil
 }
 
@@ -109,6 +124,10 @@ type LabelValuesRequest struct {
 	Matchers    []*labels.Matcher
 	CountMethod CountMethod
 	Limit       int
+
+	// ReadCompartment is the only read compartment to query, or nil to query all of them. The
+	// query-frontend passes it to the querier in the api.ReadCompartmentIDHeader.
+	ReadCompartment *int
 }
 
 // Strings returns a full representation of the request. The returned string can be
@@ -140,6 +159,12 @@ func (r *LabelValuesRequest) String() string {
 	// Add limit.
 	b.WriteRune(stringParamSeparator)
 	b.WriteString(strconv.Itoa(r.Limit))
+
+	// Add read compartment, only when set so that the representation of requests without it doesn't change.
+	if r.ReadCompartment != nil {
+		b.WriteRune(stringParamSeparator)
+		b.WriteString(strconv.Itoa(*r.ReadCompartment))
+	}
 
 	return b.String()
 }
@@ -182,6 +207,11 @@ func DecodeLabelValuesRequestFromValuesWithTenantMaxLimit(values url.Values, ten
 	}
 
 	parsed.CountMethod, err = extractCountMethod(values)
+	if err != nil {
+		return nil, err
+	}
+
+	parsed.ReadCompartment, err = extractReadCompartment(values)
 	if err != nil {
 		return nil, err
 	}
@@ -275,6 +305,25 @@ func extractCountMethod(values url.Values) (countMethod CountMethod, err error) 
 	default:
 		return "", fmt.Errorf("invalid 'count_method' param '%v'. valid options are: [%s]", countMethodParams[0], strings.Join([]string{string(ActiveMethod), string(InMemoryMethod)}, ","))
 	}
+}
+
+// extractReadCompartment parses and validates request param `read_compartment` if it's defined, otherwise returns nil.
+func extractReadCompartment(values url.Values) (*int, error) {
+	readCompartmentParams := values["read_compartment"]
+	if len(readCompartmentParams) == 0 {
+		return nil, nil
+	}
+	if len(readCompartmentParams) > 1 {
+		return nil, fmt.Errorf("multiple 'read_compartment' params are not allowed")
+	}
+	readCompartment, err := strconv.Atoi(readCompartmentParams[0])
+	if err != nil {
+		return nil, fmt.Errorf("invalid 'read_compartment' param '%v'", readCompartmentParams[0])
+	}
+	if readCompartment < 0 {
+		return nil, fmt.Errorf("'read_compartment' param cannot be less than '0'")
+	}
+	return &readCompartment, nil
 }
 
 type ActiveSeriesRequest struct {

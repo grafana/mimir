@@ -341,7 +341,9 @@ func newQueryTripperware(
 		// That attempts to parse "start" and "end" from the HTTP request and set them in the request's QueryDetails.
 		// range and instant queries have more accurate logic for query details.
 		next = NewQueryDetailsStartEndRoundTripper(next)
-		cardinality := next
+		// The cardinality API round tripper is the last one before the querier, cache
+		// and retries are applied afterward.
+		cardinality := newCardinalityAPIRoundTripper(next)
 		activeSeries := next
 		activeNativeHistogramMetrics := next
 		labels := next

@@ -21,6 +21,11 @@ const ContentTypeActiveSeriesFramed = "application/vnd.mimir.active-series-frame
 // MaxActiveSeriesFrameSize guards against a corrupt length prefix causing an unbounded allocation.
 const MaxActiveSeriesFrameSize = 16 * 1024 * 1024 // 16MB
 
+// ReadCompartmentIDHeader restricts a cardinality request to a single read
+// compartment. The querier echoes it on the response, so that the query-frontend
+// can reject responses from queriers that don't support it.
+const ReadCompartmentIDHeader = "X-Read-Compartment-ID"
+
 type LabelValuesCardinalityResponse struct {
 	SeriesCountTotal uint64                  `json:"series_count_total"`
 	Labels           []LabelNamesCardinality `json:"labels"`
