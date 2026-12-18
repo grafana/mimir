@@ -50,10 +50,6 @@ func TestQueryMiddleware_Errors(t *testing.T) {
 }
 
 func TestNewQueryLimitedError_RetryAfter(t *testing.T) {
-	wait, ok := apierror.RetryAfter(newQueryLimitedError(5*time.Minute, "tenant-a", ""))
-	require.True(t, ok)
-	require.Equal(t, 5*time.Minute, wait)
-
-	_, ok = apierror.RetryAfter(newQueryLimitedError(0, "tenant-a", ""))
-	require.False(t, ok, "an allowed frequency of 0 gives no wait to send")
+	require.Equal(t, apierror.RetryAfterWait{Wait: 5 * time.Minute}, apierror.RetryHintFromError(newQueryLimitedError(5*time.Minute, "tenant-a", "")))
+	require.Nil(t, apierror.RetryHintFromError(newQueryLimitedError(0, "tenant-a", "")), "an allowed frequency of 0 gives no wait to send")
 }

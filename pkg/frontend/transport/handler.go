@@ -826,7 +826,7 @@ func (f *Handler) formatRequestHeaders(header *http.Header) (fields []any) {
 }
 
 // writeError writes the error response to http.ResponseWriter, and returns the response HTTP status code.
-// If retryCfg.Enabled is true and err has a retry mark, writeError also sets the Retry-After header.
+// If retryCfg.Enabled is true and err has a RetryHint, writeError also sets the Retry-After header.
 func writeError(w http.ResponseWriter, r *http.Request, err error, retryCfg retryafter.Config) int {
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -854,10 +854,11 @@ func writeError(w http.ResponseWriter, r *http.Request, err error, retryCfg retr
 	// If we've been able to get the HTTP response from the error, then we send
 	// it with the right status code and response body content.
 	if resFound {
-		if wait, ok := apierror.RetryAfter(err); ok && retryCfg.Enabled {
-			if wait > 0 {
-				w.Header().Set("Retry-After", strconv.FormatInt(int64(math.Ceil(wait.Seconds())), 10))
-			} else {
+		if retryCfg.Enabled {
+			switch hint := apierror.RetryHintFromError(err).(type) {
+			case apierror.RetryAfterWait:
+				w.Header().Set("Retry-After", strconv.FormatInt(int64(math.Ceil(hint.Wait.Seconds())), 10))
+			case apierror.RetryAfterFromConfig:
 				w.Header().Set("Retry-After", retryCfg.Seconds(r.Header.Get("Retry-Attempt")))
 			}
 		}

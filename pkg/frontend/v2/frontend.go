@@ -886,7 +886,7 @@ func (f *Frontend) enqueueRequestWithRetries(ctx context.Context, freq *frontend
 					return nil, nil
 				}
 
-				return nil, apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfterBackoff()
+				return nil, apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfterFromConfig()
 			}
 
 			// If we get to here, then the enqueue failed, so loop around and start another attempt if we can.

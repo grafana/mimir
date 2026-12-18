@@ -88,9 +88,7 @@ func TestQueryLimiterMiddleware_RangeAndInstantQuery(t *testing.T) {
 						if i == 1 && tt.expectSecondQueryBlocked {
 							require.Error(t, err)
 							require.Contains(t, err.Error(), globalerror.QueryLimited)
-							wait, ok := apierror.RetryAfter(err)
-							require.True(t, ok)
-							require.Equal(t, tt.expectedRetryAfter, wait)
+							require.Equal(t, apierror.RetryAfterWait{Wait: tt.expectedRetryAfter}, apierror.RetryHintFromError(err))
 							require.NoError(t, promtest.GatherAndCompare(reg, strings.NewReader(`
 								# HELP cortex_query_frontend_rejected_queries_total Number of queries that were rejected by the cluster administrator.
 								# TYPE cortex_query_frontend_rejected_queries_total counter
@@ -290,9 +288,7 @@ func TestQueryLimiterMiddleware_MultipleUsers_RangeAndInstantQuery(t *testing.T)
 						if i == 1 && tt.expectSecondQueryBlocked {
 							require.Error(t, err)
 							require.Contains(t, err.Error(), globalerror.QueryLimited)
-							wait, ok := apierror.RetryAfter(err)
-							require.True(t, ok)
-							require.Equal(t, tt.expectedRetryAfter, wait)
+							require.Equal(t, apierror.RetryAfterWait{Wait: tt.expectedRetryAfter}, apierror.RetryHintFromError(err))
 							require.NoError(t, promtest.GatherAndCompare(reg, strings.NewReader(`
 								# HELP cortex_query_frontend_rejected_queries_total Number of queries that were rejected by the cluster administrator.
 								# TYPE cortex_query_frontend_rejected_queries_total counter

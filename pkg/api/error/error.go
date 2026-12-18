@@ -107,9 +107,21 @@ type APIError struct {
 	Type    Type
 	Message string
 
-	retryAfter    time.Duration
-	hasRetryAfter bool
+	retry RetryHint
 }
+
+// RetryHint tells a client how long to wait before it retries an error.
+// The values are RetryAfterFromConfig and RetryAfterWait.
+type RetryHint interface{ isRetryHint() }
+
+// RetryAfterFromConfig tells a client to wait for the Retry-After value that the query-frontend calculates from its Retry-After header config.
+type RetryAfterFromConfig struct{}
+
+// RetryAfterWait tells a client to wait for Wait.
+type RetryAfterWait struct{ Wait time.Duration }
+
+func (RetryAfterFromConfig) isRetryHint() {}
+func (RetryAfterWait) isRetryHint()       {}
 
 func (e *APIError) Error() string {
 	return e.Message
@@ -194,30 +206,32 @@ func Newf(typ Type, tmpl string, args ...interface{}) *APIError {
 // The query-frontend rounds wait up to whole seconds when it writes the Retry-After header.
 // A wait of 0 or less returns an unmarked copy.
 func (e *APIError) WithRetryAfter(wait time.Duration) *APIError {
+	if wait <= 0 {
+		return e.withRetry(nil)
+	}
+	return e.withRetry(RetryAfterWait{Wait: wait})
+}
+
+// WithRetryAfterFromConfig returns a copy of e, marked as an error that a client can retry after the Retry-After wait.
+// The query-frontend calculates that wait from its Retry-After header config.
+func (e *APIError) WithRetryAfterFromConfig() *APIError {
+	return e.withRetry(RetryAfterFromConfig{})
+}
+
+func (e *APIError) withRetry(hint RetryHint) *APIError {
 	c := *e
-	c.retryAfter = max(wait, 0)
-	c.hasRetryAfter = wait > 0
+	c.retry = hint
 	return &c
 }
 
-// WithRetryAfterBackoff returns a copy of e, marked as an error that a client can retry after the Retry-After wait.
-// The query-frontend calculates that wait from its backoff config.
-func (e *APIError) WithRetryAfterBackoff() *APIError {
-	c := *e
-	c.retryAfter = 0
-	c.hasRetryAfter = true
-	return &c
-}
-
-// RetryAfter returns the wait that WithRetryAfter or WithRetryAfterBackoff set on the APIError in err.
-// The wait is 0 for an error that WithRetryAfterBackoff marked.
-// ok is false if err holds no APIError, or if the APIError has no mark.
-func RetryAfter(err error) (wait time.Duration, ok bool) {
+// RetryHintFromError returns the RetryHint that WithRetryAfter or WithRetryAfterFromConfig set on the APIError in err.
+// It returns nil if err holds no APIError, or if the APIError has no RetryHint.
+func RetryHintFromError(err error) RetryHint {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) {
-		return 0, false
+		return nil
 	}
-	return apiErr.retryAfter, apiErr.hasRetryAfter
+	return apiErr.retry
 }
 
 // IsAPIError returns true if the error provided is an apiError.
