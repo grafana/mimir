@@ -237,7 +237,7 @@ type PlanningObserver interface {
 // an expression and any error encountered. This is separated into its own method to allow testing of
 // AST optimization passes.
 func (p *QueryPlanner) ParseAndApplyASTOptimizationPasses(ctx context.Context, params *planning.QueryParameters, observer PlanningObserver) (parser.Expr, error) {
-	expr, err := p.runASTStage("Parsing", observer, func() (parser.Expr, error) { return p.parser.ParseExpr(params.OriginalExpression) })
+	expr, err := p.runASTStage(ctx, "Parsing", observer, func() (parser.Expr, error) { return p.parser.ParseExpr(params.OriginalExpression) })
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +248,7 @@ func (p *QueryPlanner) ParseAndApplyASTOptimizationPasses(ctx context.Context, p
 		}
 	}
 
-	expr, err = p.runASTStage("Pre-processing", observer, func() (parser.Expr, error) {
+	expr, err = p.runASTStage(ctx, "Pre-processing", observer, func() (parser.Expr, error) {
 		step := time.Duration(params.TimeRange.IntervalMilliseconds) * time.Millisecond
 
 		if params.TimeRange.IsInstant {
@@ -266,7 +266,7 @@ func (p *QueryPlanner) ParseAndApplyASTOptimizationPasses(ctx context.Context, p
 	}
 
 	for _, o := range p.astOptimizationPasses {
-		expr, err = p.runASTStage(o.Name(), observer, func() (parser.Expr, error) { return o.Apply(ctx, expr, params) })
+		expr, err = p.runASTStage(ctx, o.Name(), observer, func() (parser.Expr, error) { return o.Apply(ctx, expr, params) })
 
 		if err != nil {
 			return nil, err
@@ -306,6 +306,10 @@ func (p *QueryPlanner) NewQueryPlan(ctx context.Context, qs string, timeRange ty
 
 	defer p.activeQueryTracker.Delete(queryID)
 
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+
 	maximumSupportedQueryPlanVersion, err := p.versionProvider.GetMaximumSupportedQueryPlanVersion(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("could not determine maximum supported query plan version: %w", err)
@@ -328,7 +332,7 @@ func (p *QueryPlanner) NewQueryPlan(ctx context.Context, qs string, timeRange ty
 
 	spanLogger.DebugLog("msg", "AST optimisation passes completed", "expression", expr)
 
-	plan, err := p.runPlanningStage("Original plan", observer, func() (*planning.QueryPlan, error) {
+	plan, err := p.runPlanningStage(ctx, "Original plan", observer, func() (*planning.QueryPlan, error) {
 		root, err := p.nodeFromExpr(expr, timeRange)
 		if err != nil {
 			return nil, err
@@ -357,7 +361,7 @@ func (p *QueryPlanner) NewQueryPlan(ctx context.Context, qs string, timeRange ty
 	spanLogger.DebugLog("msg", "original plan completed", "plan", plan)
 
 	for _, o := range p.planOptimizationPasses {
-		plan, err = p.runPlanningStage(o.Name(), observer, func() (*planning.QueryPlan, error) { return o.Apply(ctx, plan, maximumSupportedQueryPlanVersion) })
+		plan, err = p.runPlanningStage(ctx, o.Name(), observer, func() (*planning.QueryPlan, error) { return o.Apply(ctx, plan, maximumSupportedQueryPlanVersion) })
 
 		if err != nil {
 			return nil, err
@@ -472,7 +476,13 @@ func shouldWrapInDedupAndMerge(root planning.Node) (bool, error) {
 	return true, nil
 }
 
-func (p *QueryPlanner) runASTStage(stageName string, observer PlanningObserver, stage func() (parser.Expr, error)) (parser.Expr, error) {
+func (p *QueryPlanner) runASTStage(ctx context.Context, stageName string, observer PlanningObserver, stage func() (parser.Expr, error)) (parser.Expr, error) {
+	// A stage can't be interrupted once it has started, so check for cancellation or timeout before each one:
+	// this stops planning as soon as the query is no longer wanted, rather than running every remaining stage.
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+
 	start := time.Now()
 	expr, err := stage()
 	if err != nil {
@@ -489,7 +499,12 @@ func (p *QueryPlanner) runASTStage(stageName string, observer PlanningObserver, 
 	return expr, nil
 }
 
-func (p *QueryPlanner) runPlanningStage(stageName string, observer PlanningObserver, stage func() (*planning.QueryPlan, error)) (*planning.QueryPlan, error) {
+func (p *QueryPlanner) runPlanningStage(ctx context.Context, stageName string, observer PlanningObserver, stage func() (*planning.QueryPlan, error)) (*planning.QueryPlan, error) {
+	// See the comment in runASTStage.
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+
 	start := time.Now()
 	plan, err := stage()
 	if err != nil {

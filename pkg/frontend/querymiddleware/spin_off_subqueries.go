@@ -112,7 +112,8 @@ func (s *spinOffSubqueriesMiddleware) Do(ctx context.Context, req MetricsQueryRe
 	qry, err := newQuery(ctx, req, s.engine, lazyquery.NewLazyQueryable(queryable))
 	if err != nil {
 		level.Warn(spanLog).Log("msg", "failed to create new query from subquery spin request", "err", err)
-		return nil, apierror.New(apierror.TypeBadData, err.Error())
+		// See the comment in ExecuteQueryOnQueryable.
+		return nil, convertToAPIError(err, apierror.TypeBadData)
 	}
 
 	// Ownership of qry is transferred to the response finalizer on success. On
