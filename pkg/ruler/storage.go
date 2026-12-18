@@ -82,7 +82,7 @@ func wrapBucketWithCache(bkt objstore.Bucket, cfg rulestore.Config, cacheTTL tim
 }
 
 func isNotTenantsDir(name string) bool {
-	return name != ""
+	return name != "" && name != bucketclient.RulesPrefix+"/"
 }
 
 func isRuleGroup(name string) bool {
