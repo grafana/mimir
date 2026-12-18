@@ -674,8 +674,8 @@ groups:
               # We use RSS instead of working set memory because of the ingester's extensive usage of mmap.
               # See: https://github.com/grafana/mimir/issues/2466
               container_memory_rss{container=~"(ingester)"}
-                /
-              ( container_spec_memory_limit_bytes{container=~"(ingester)"} > 0 )
+                / on(cluster, namespace, pod, container) group_left
+              max by(cluster, namespace, pod, container) (kube_pod_container_resource_limits{container=~"(ingester)", resource="memory"} > 0)
             )
             # Match only Mimir namespaces.
             * on(cluster, namespace) group_left max by(cluster, namespace) (cortex_build_info)
@@ -693,8 +693,8 @@ groups:
               # We use RSS instead of working set memory because of the ingester's extensive usage of mmap.
               # See: https://github.com/grafana/mimir/issues/2466
               container_memory_rss{container=~"(ingester)"}
-                /
-              ( container_spec_memory_limit_bytes{container=~"(ingester)"} > 0 )
+                / on(cluster, namespace, pod, container) group_left
+              max by(cluster, namespace, pod, container) (kube_pod_container_resource_limits{container=~"(ingester)", resource="memory"} > 0)
             )
             # Match only Mimir namespaces.
             * on(cluster, namespace) group_left max by(cluster, namespace) (cortex_build_info)
@@ -1018,9 +1018,11 @@ groups:
                 Alertmanager {{ $labels.pod }} in {{ $labels.cluster }}/{{ $labels.namespace }} is using too much memory.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiralertmanagerallocatingtoomuchmemory
           expr: |
-            (container_memory_working_set_bytes{container="alertmanager"} / container_spec_memory_limit_bytes{container="alertmanager"}) > 0.80
-            and
-            (container_spec_memory_limit_bytes{container="alertmanager"} > 0)
+            (
+              container_memory_working_set_bytes{container="alertmanager"}
+                / on(cluster, namespace, pod, container) group_left
+              max by(cluster, namespace, pod, container) (kube_pod_container_resource_limits{container="alertmanager", resource="memory"} > 0)
+            ) > 0.80
           for: 15m
           labels:
             severity: warning
@@ -1030,9 +1032,11 @@ groups:
                 Alertmanager {{ $labels.pod }} in {{ $labels.cluster }}/{{ $labels.namespace }} is using too much memory.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimiralertmanagerallocatingtoomuchmemory
           expr: |
-            (container_memory_working_set_bytes{container="alertmanager"} / container_spec_memory_limit_bytes{container="alertmanager"}) > 0.90
-            and
-            (container_spec_memory_limit_bytes{container="alertmanager"} > 0)
+            (
+              container_memory_working_set_bytes{container="alertmanager"}
+                / on(cluster, namespace, pod, container) group_left
+              max by(cluster, namespace, pod, container) (kube_pod_container_resource_limits{container="alertmanager", resource="memory"} > 0)
+            ) > 0.90
           for: 15m
           labels:
             severity: critical

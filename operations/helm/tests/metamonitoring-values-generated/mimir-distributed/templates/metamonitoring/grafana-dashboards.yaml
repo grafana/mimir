@@ -284,7 +284,7 @@ data:
                             "legendLink": null
                          },
                          {
-                            "expr": "min(container_spec_memory_limit_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"alertmanager\"} > 0)",
+                            "expr": "min(kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"alertmanager\",resource=\"memory\"})",
                             "format": "time_series",
                             "legendFormat": "limit",
                             "legendLink": null
@@ -3693,7 +3693,7 @@ data:
                             "legendLink": null
                          },
                          {
-                            "expr": "min(container_spec_memory_limit_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"compactor\"} > 0)",
+                            "expr": "min(kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"compactor\",resource=\"memory\"})",
                             "format": "time_series",
                             "legendFormat": "limit",
                             "legendLink": null
@@ -18641,7 +18641,7 @@ data:
                             "legendLink": null
                          },
                          {
-                            "expr": "min(container_spec_memory_limit_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"query-frontend\"} > 0)",
+                            "expr": "min(kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"query-frontend\",resource=\"memory\"})",
                             "format": "time_series",
                             "legendFormat": "limit",
                             "legendLink": null
@@ -19067,7 +19067,7 @@ data:
                             "legendLink": null
                          },
                          {
-                            "expr": "min(container_spec_memory_limit_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"query-scheduler\"} > 0)",
+                            "expr": "min(kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"query-scheduler\",resource=\"memory\"})",
                             "format": "time_series",
                             "legendFormat": "limit",
                             "legendLink": null
@@ -19493,7 +19493,7 @@ data:
                             "legendLink": null
                          },
                          {
-                            "expr": "min(container_spec_memory_limit_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"querier\"} > 0)",
+                            "expr": "min(kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"querier\",resource=\"memory\"})",
                             "format": "time_series",
                             "legendFormat": "limit",
                             "legendLink": null
@@ -19919,7 +19919,7 @@ data:
                             "legendLink": null
                          },
                          {
-                            "expr": "min(container_spec_memory_limit_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"ingester\"} > 0)",
+                            "expr": "min(kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"ingester\",resource=\"memory\"})",
                             "format": "time_series",
                             "legendFormat": "limit",
                             "legendLink": null
@@ -20345,7 +20345,7 @@ data:
                             "legendLink": null
                          },
                          {
-                            "expr": "min(container_spec_memory_limit_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"store-gateway\"} > 0)",
+                            "expr": "min(kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"store-gateway\",resource=\"memory\"})",
                             "format": "time_series",
                             "legendFormat": "limit",
                             "legendLink": null
@@ -20930,7 +20930,7 @@ data:
                             "legendLink": null
                          },
                          {
-                            "expr": "min(container_spec_memory_limit_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"ruler\"} > 0)",
+                            "expr": "min(kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"ruler\",resource=\"memory\"})",
                             "format": "time_series",
                             "legendFormat": "limit",
                             "legendLink": null
@@ -28788,7 +28788,7 @@ data:
                             "legendLink": null
                          },
                          {
-                            "expr": "min(container_spec_memory_limit_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"ruler-query-frontend\"} > 0)",
+                            "expr": "min(kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"ruler-query-frontend\",resource=\"memory\"})",
                             "format": "time_series",
                             "legendFormat": "limit",
                             "legendLink": null
@@ -29214,7 +29214,7 @@ data:
                             "legendLink": null
                          },
                          {
-                            "expr": "min(container_spec_memory_limit_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"ruler-query-scheduler\"} > 0)",
+                            "expr": "min(kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"ruler-query-scheduler\",resource=\"memory\"})",
                             "format": "time_series",
                             "legendFormat": "limit",
                             "legendLink": null
@@ -29640,7 +29640,7 @@ data:
                             "legendLink": null
                          },
                          {
-                            "expr": "min(container_spec_memory_limit_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"ruler-querier\"} > 0)",
+                            "expr": "min(kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"ruler-querier\",resource=\"memory\"})",
                             "format": "time_series",
                             "legendFormat": "limit",
                             "legendLink": null
@@ -36751,7 +36751,7 @@ data:
                             "legendLink": null
                          },
                          {
-                            "expr": "min(container_spec_memory_limit_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"ruler\"} > 0)",
+                            "expr": "min(kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"ruler\",resource=\"memory\"})",
                             "format": "time_series",
                             "legendFormat": "limit",
                             "legendLink": null
@@ -48103,7 +48103,7 @@ data:
                             "legendLink": null
                          },
                          {
-                            "expr": "min(container_spec_memory_limit_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"distributor\"} > 0)",
+                            "expr": "min(kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"distributor\",resource=\"memory\"})",
                             "format": "time_series",
                             "legendFormat": "limit",
                             "legendLink": null
@@ -48529,7 +48529,7 @@ data:
                             "legendLink": null
                          },
                          {
-                            "expr": "min(container_spec_memory_limit_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"ingester\"} > 0)",
+                            "expr": "min(kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"ingester\",resource=\"memory\"})",
                             "format": "time_series",
                             "legendFormat": "limit",
                             "legendLink": null
@@ -55333,7 +55333,7 @@ data:
                             "legendLink": null
                          },
                          {
-                            "expr": "min(container_spec_memory_limit_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"rollout-operator\"} > 0)",
+                            "expr": "min(kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"rollout-operator\",resource=\"memory\"})",
                             "format": "time_series",
                             "legendFormat": "limit",
                             "legendLink": null

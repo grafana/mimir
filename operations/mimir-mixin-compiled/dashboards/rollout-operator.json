@@ -1477,7 +1477,7 @@
                         "legendLink": null
                      },
                      {
-                        "expr": "min(container_spec_memory_limit_bytes{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"rollout-operator\"} > 0)",
+                        "expr": "min(kube_pod_container_resource_limits{cluster=~\"$cluster\", namespace=~\"$namespace\",container=~\"rollout-operator\",resource=\"memory\"})",
                         "format": "time_series",
                         "legendFormat": "limit",
                         "legendLink": null
