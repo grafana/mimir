@@ -31,6 +31,7 @@ import (
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
 	"github.com/grafana/mimir/pkg/util"
+	"github.com/grafana/mimir/pkg/util/limiter"
 	util_log "github.com/grafana/mimir/pkg/util/log"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
@@ -89,6 +90,9 @@ func remoteReadSamples(
 	resp := prompb.ReadResponse{
 		Results: make([]*prompb.QueryResult, len(req.Queries)),
 	}
+
+	// The whole response, including the labels of every series, is kept in memory until it is written.
+	ctx = limiter.ContextWithCallerRetainsSeriesLabels(ctx)
 
 	closers := make([]io.Closer, len(req.Queries))
 	defer func() {

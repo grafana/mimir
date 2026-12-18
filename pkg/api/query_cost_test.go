@@ -61,7 +61,7 @@ func newCostTestHandler(t *testing.T, cfg querier.Config, q storage.Querier, eng
 	flagext.DefaultValues(&defaults)
 	limits := validation.NewOverrides(defaults, nil)
 	return NewQuerierHandler(Config{ServerPrefix: "/mimir", PrometheusHTTPPrefix: "/prometheus"}, cfg,
-		costTestQueryable{querier: q}, nil, nil, engine, nil, querier.NewRequestMetrics(reg), reg, log.NewNopLogger(), limits, &propagation.NoopExtractor{})
+		costTestQueryable{querier: q}, nil, nil, engine, nil, querier.NewRequestMetrics(reg), reg, log.NewNopLogger(), limits, &propagation.NoopExtractor{}, nil, nil)
 }
 
 func TestQueryCostAPI(t *testing.T) {

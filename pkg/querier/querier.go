@@ -11,6 +11,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -82,6 +84,8 @@ type Config struct {
 	// 0 or negative values mean unlimited concurrency.
 	MaxConcurrentRemoteReadQueries int `yaml:"max_concurrent_remote_read_queries" category:"advanced"`
 
+	MemoryConsumptionLimitForSeriesAndRemoteRead string `yaml:"memory_consumption_limit_for_series_and_remote_read" category:"experimental"`
+
 	// PromQL engine config.
 	EngineConfig engine.Config `yaml:",inline"`
 
@@ -89,10 +93,11 @@ type Config struct {
 }
 
 const (
-	queryStoreAfterFlag                          = "querier.query-store-after"
-	minimiseIngesterRequestsFlag                 = "querier.minimize-ingester-requests"
-	streamingChunksPerIngesterBufferSizeFlag     = "querier.streaming-chunks-per-ingester-buffer-size"
-	streamingChunksPerStoreGatewayBufferSizeFlag = "querier.streaming-chunks-per-store-gateway-buffer-size"
+	queryStoreAfterFlag                              = "querier.query-store-after"
+	minimiseIngesterRequestsFlag                     = "querier.minimize-ingester-requests"
+	streamingChunksPerIngesterBufferSizeFlag         = "querier.streaming-chunks-per-ingester-buffer-size"
+	streamingChunksPerStoreGatewayBufferSizeFlag     = "querier.streaming-chunks-per-store-gateway-buffer-size"
+	memoryConsumptionLimitForSeriesAndRemoteReadFlag = "querier.memory-consumption-limit-for-series-and-remote-read"
 
 	PrometheusEngine = "prometheus"
 	MimirEngine      = "mimir"
@@ -119,6 +124,7 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 	f.BoolVar(&cfg.EnableQueryEngineFallback, "querier.enable-query-engine-fallback", true, "If set to true and the Mimir query engine is in use, fall back to using the Prometheus query engine for any queries not supported by the Mimir query engine.")
 
 	f.IntVar(&cfg.MaxConcurrentRemoteReadQueries, "querier.max-concurrent-remote-read-queries", 2, "Maximum number of remote read queries that can be executed concurrently. 0 or negative values mean unlimited concurrency.")
+	f.StringVar(&cfg.MemoryConsumptionLimitForSeriesAndRemoteRead, memoryConsumptionLimitForSeriesAndRemoteReadFlag, limiter.MemoryLimitModeDisabled, fmt.Sprintf("Controls how -%s applies to the /api/v1/series and /api/v1/read endpoints. Supported values: %s. When set to %s, requests that exceed the limit are counted and logged, but not rejected.", validation.MaxEstimatedMemoryConsumptionPerQueryFlag, strings.Join(limiter.MemoryLimitModes, ", "), limiter.MemoryLimitModeDryRun))
 
 	f.BoolVar(&cfg.ExperimentalSearchAPIEnabled, "querier.experimental-search-api-enabled", false, "If set to true, enables the experimental streaming label/value search HTTP endpoints (/api/v1/search/{metric_names,label_names,label_values,metadata}). Mirrors Prometheus's experimental.search-api feature gate.")
 	f.BoolVar(&cfg.ExperimentalQueryCostAPIEnabled, "querier.experimental-query-cost-api-enabled", false, "Enable the experimental /api/v1/query_cost and /api/v1/query_range_cost endpoints to estimate query storage input without evaluating the query.")
@@ -151,6 +157,10 @@ func (cfg *Config) Validate() error {
 
 	if cfg.StreamingChunksPerStoreGatewaySeriesBufferSize == 0 {
 		return errStreamingStoreGatewayBufferSize
+	}
+
+	if !slices.Contains(limiter.MemoryLimitModes, cfg.MemoryConsumptionLimitForSeriesAndRemoteRead) {
+		return fmt.Errorf("%w: '%s', supported values: %s", errInvalidMemoryConsumptionLimitMode, cfg.MemoryConsumptionLimitForSeriesAndRemoteRead, strings.Join(limiter.MemoryLimitModes, ", "))
 	}
 
 	if err := cfg.EngineConfig.Validate(); err != nil {
@@ -204,6 +214,8 @@ func ShouldQueryBlockStore(queryStoreAfter time.Duration, now time.Time, queryMi
 }
 
 // New builds a queryable and promql engine.
+// It also returns the memory consumption tracker factory, which must be the only one in the process for the given
+// registerer, so that requests outside the query engine, such as /api/v1/series, are reported in the same metrics.
 func New(
 	cfg Config,
 	limits *validation.Overrides,
@@ -214,14 +226,17 @@ func New(
 	tracker *activitytracker.ActivityTracker,
 	planner *streamingpromql.QueryPlanner,
 	limitsProvider streamingpromql.QueryLimitsProvider,
-) (storage.SampleAndChunkQueryable, storage.ExemplarQueryable, promql.QueryEngine, *streamingpromql.Engine, error) {
+) (storage.SampleAndChunkQueryable, storage.ExemplarQueryable, promql.QueryEngine, *streamingpromql.Engine, *limiter.InflightMemoryConsumptionTracker, error) {
 	queryMetrics := stats.NewQueryMetrics(reg)
 
 	exemplarQueryable := newDistributorExemplarQueryable(distributor, logger)
 	distributorQueryable := NewDistributorQueryable(distributor, limits, queryMetrics, logger)
 	queryable := newMultiQueryable(cfg, distributorQueryable, storeQueryable, limits, queryMetrics, logger)
 
+	memoryTrackerFactory := limiter.NewInflightMemoryConsumptionTracker(reg, queryMetrics.QueriesRejectedTotal.WithLabelValues(stats.RejectReasonMaxEstimatedQueryMemoryConsumption))
+
 	opts := engine.NewPromQLEngineOptions(cfg.EngineConfig, tracker, logger, reg, limitsProvider)
+	opts.MemoryConsumptionTrackerFactory = memoryTrackerFactory
 
 	var eng promql.QueryEngine
 	var streamingEngine *streamingpromql.Engine
@@ -233,7 +248,7 @@ func New(
 		var err error
 		streamingEngine, err = streamingpromql.NewEngine(opts, queryMetrics, planner)
 		if err != nil {
-			return nil, nil, nil, nil, err
+			return nil, nil, nil, nil, nil, err
 		}
 
 		if cfg.EnableQueryEngineFallback {
@@ -256,7 +271,7 @@ func New(
 		return lazyquery.NewLazyQuerier(querier), nil
 	})
 
-	return NewSampleAndChunkQueryable(lazyQueryable), exemplarQueryable, eng, streamingEngine, nil
+	return NewSampleAndChunkQueryable(lazyQueryable), exemplarQueryable, eng, streamingEngine, memoryTrackerFactory, nil
 }
 
 // NewSampleAndChunkQueryable creates a SampleAndChunkQueryable from a Queryable.
