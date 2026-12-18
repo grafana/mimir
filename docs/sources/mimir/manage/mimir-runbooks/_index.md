@@ -647,21 +647,27 @@ How to **fix** it:
 
 ### MimirStoreGatewayHasNotSyncTheBucket
 
-By default, each store-gateway syncs with object storage every 15 minutes to discover new and deleted blocks.
-If no store-gateway can serve a required block, [queries can fail the consistency check](#err-mimir-store-consistency-check-failed).
+This alert fires when a Mimir store-gateway hasn't successfully synced its blocks with the bucket for an extended period.
+By default, each store-gateway checks the bucket for new and deleted blocks every 15 minutes (`-blocks-storage.bucket-store.sync-interval`).
 
-This alert has two severity levels:
+If a store-gateway falls behind, it might serve only a subset of the blocks a query needs.
+The querier retries missing blocks on other store-gateways.
+If it still can't fetch all required blocks, [the query fails the consistency check](#err-mimir-store-consistency-check-failed) rather than returning partial results.
 
-- `warning`: The last successful sync was more than 30 minutes ago and the condition has held for 5 minutes.
-- `critical`: The last successful sync was more than 35 minutes ago and the condition has held for 5 minutes.
+Both severity levels require the condition to hold for 5 minutes:
+
+- `warning`: More than 30 minutes have passed since the last successful sync.
+- `critical`: More than 35 minutes have passed since the last successful sync.
 
 How to **investigate**:
 
 **Step 1: Identify which store-gateway pods have stale syncs**
 
+Note the `pod` label for each result so you can check that store-gateway's object storage errors and logs in the next steps.
+
 ```promql
-# Seconds since each store-gateway last successfully synced the bucket.
-# Show pods above the warning threshold. Exclude pods that have never synced.
+# Seconds since the last successful sync for pods above the warning threshold.
+# Exclude pods that have never synced.
 time() - (cortex_bucket_stores_blocks_last_successful_sync_timestamp_seconds{namespace="<namespace>", component="store-gateway"} > 0) > 1800
 ```
 
