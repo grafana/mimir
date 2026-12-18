@@ -3399,3 +3399,89 @@ func TestOverrides_OTelTranslationStrategyImpliesSchemeAndSuffixes(t *testing.T)
 		})
 	}
 }
+
+var (
+	fingerprintTestExtensionDefault = 1
+	fingerprintTestHidden           = "a"
+	fingerprintTestUnexported       = 1
+	fingerprintTestMap              = map[string]int{"x": 1}
+	fingerprintTestPointee          = 1
+)
+
+type fingerprintTestExtension struct {
+	V          int    `yaml:"v" json:"v"`
+	Hidden     string `yaml:"-" json:"-"`
+	unexported int
+	M          map[string]int `yaml:"m" json:"m"`
+	P          *int           `yaml:"p" json:"p"`
+}
+
+func (fingerprintTestExtension) Default() fingerprintTestExtension {
+	p := fingerprintTestPointee
+	return fingerprintTestExtension{
+		V:          fingerprintTestExtensionDefault,
+		Hidden:     fingerprintTestHidden,
+		unexported: fingerprintTestUnexported,
+		M:          fingerprintTestMap,
+		P:          &p,
+	}
+}
+
+type unfingerprintableExtension struct {
+	C chan int `yaml:"c" json:"c"`
+}
+
+func (unfingerprintableExtension) Default() unfingerprintableExtension {
+	return unfingerprintableExtension{C: make(chan int)}
+}
+
+func TestExtensionDefaultsFingerprint(t *testing.T) {
+	reset := func() {
+		fingerprintTestExtensionDefault = 1
+		fingerprintTestHidden = "a"
+		fingerprintTestUnexported = 1
+		fingerprintTestMap = map[string]int{"x": 1}
+		fingerprintTestPointee = 1
+	}
+	t.Cleanup(func() {
+		registeredExtensions = map[string]registeredExtension{}
+		limitsExtensionsFields = nil
+		reset()
+	})
+	registeredExtensions = map[string]registeredExtension{}
+	limitsExtensionsFields = nil
+
+	none, ok := ExtensionDefaultsFingerprint()
+	require.True(t, ok)
+
+	MustRegisterExtension[fingerprintTestExtension]("fingerprint_test_extension")
+	first, ok := ExtensionDefaultsFingerprint()
+	require.True(t, ok)
+	require.NotEqual(t, none, first, "registering an extension changes the fingerprint")
+
+	again, ok := ExtensionDefaultsFingerprint()
+	require.True(t, ok)
+	require.Equal(t, first, again, "the fingerprint is stable while the defaults don't change")
+
+	for name, change := range map[string]func(){
+		"exported field":                  func() { fingerprintTestExtensionDefault = 2 },
+		"field that JSON and YAML ignore": func() { fingerprintTestHidden = "b" },
+		"unexported field":                func() { fingerprintTestUnexported = 2 },
+		"map value":                       func() { fingerprintTestMap = map[string]int{"x": 2} },
+		"map key":                         func() { fingerprintTestMap = map[string]int{"y": 1} },
+		"value that a pointer refers to":  func() { fingerprintTestPointee = 2 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			reset()
+			change()
+			changed, ok := ExtensionDefaultsFingerprint()
+			require.True(t, ok)
+			require.NotEqual(t, first, changed, "changing a default changes the fingerprint")
+		})
+	}
+
+	reset()
+	MustRegisterExtension[unfingerprintableExtension]("unfingerprintable_extension")
+	_, ok = ExtensionDefaultsFingerprint()
+	require.False(t, ok, "a default that can't be fingerprinted can't be tracked")
+}
