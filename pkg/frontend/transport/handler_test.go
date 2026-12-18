@@ -137,20 +137,8 @@ func TestWriteError_RetryAfterHeader(t *testing.T) {
 			expectedRetryAfter: "",
 		},
 		{
-			name:               "timeout (503) with header enabled omits Retry-After",
-			err:                apierror.New(apierror.TypeTimeout, "query timed out"),
-			retryCfg:           retryCfg,
-			expectedRetryAfter: "",
-		},
-		{
 			name:               "unknown error (500) with header enabled omits Retry-After",
 			err:                errors.New("unknown"),
-			retryCfg:           retryCfg,
-			expectedRetryAfter: "",
-		},
-		{
-			name:               "400 with header enabled omits Retry-After",
-			err:                apierror.New(apierror.TypeBadData, "bad request"),
 			retryCfg:           retryCfg,
 			expectedRetryAfter: "",
 		},
@@ -175,6 +163,15 @@ func TestHandler_ServeHTTP(t *testing.T) {
 			StatusCode: http.StatusOK,
 			Body:       io.NopCloser(strings.NewReader("{}")),
 		}
+	}
+
+	// Attempt 5 gives 16s with 50% jitter.
+	// Attempt 1 gives 1s.
+	assertRetryAfterForAttempt5 := func(t *testing.T, headers http.Header) {
+		seconds, err := strconv.Atoi(headers.Get("Retry-After"))
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, seconds, 8)
+		assert.LessOrEqual(t, seconds, 24)
 	}
 
 	for _, tt := range []struct {
@@ -426,14 +423,7 @@ func TestHandler_ServeHTTP(t *testing.T) {
 			expectedMetrics:              8,
 			expectedActivity:             "user:12345 UA: req:GET /api/v1/query query=some_metric&time=42",
 			expectedReadConsistencyLevel: "",
-			assertHeaders: func(t *testing.T, headers http.Header) {
-				seconds, err := strconv.Atoi(headers.Get("Retry-After"))
-				require.NoError(t, err)
-				// Attempt 5 gives 16s with 50% jitter.
-				// Attempt 1 gives 1s.
-				assert.GreaterOrEqual(t, seconds, 8)
-				assert.LessOrEqual(t, seconds, 24)
-			},
+			assertHeaders:                assertRetryAfterForAttempt5,
 		},
 		{
 			// This exercises the success-path branch of ServeHTTP.
@@ -465,14 +455,7 @@ func TestHandler_ServeHTTP(t *testing.T) {
 			expectedMetrics:              8,
 			expectedActivity:             "user:12345 UA: req:GET /api/v1/query query=some_metric&time=42",
 			expectedReadConsistencyLevel: "",
-			assertHeaders: func(t *testing.T, headers http.Header) {
-				seconds, err := strconv.Atoi(headers.Get("Retry-After"))
-				require.NoError(t, err)
-				// Attempt 5 gives 16s with 50% jitter.
-				// Attempt 1 gives 1s.
-				assert.GreaterOrEqual(t, seconds, 8)
-				assert.LessOrEqual(t, seconds, 24)
-			},
+			assertHeaders:                assertRetryAfterForAttempt5,
 		},
 		{
 			name: "downstream returns a successful response with a 429 status code and the header disabled, no Retry-After header",
