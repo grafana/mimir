@@ -110,7 +110,7 @@ func TestXORAppenderMatchesBatchEncodingAndRoundTrips(t *testing.T) {
 	restored.Append(1_000_030, 2.0)
 	appender.Append(1_000_030, 2.0)
 	require.Equal(t, appender.Bytes(), restored.Bytes())
-	decoded, err := DecodeXOR(appender.Bytes())
+	decoded, err := DecodeXOR(chunkenc.EncXOR, appender.Bytes())
 	require.NoError(t, err)
 	for index, sample := range samples {
 		require.Equal(t, sample.T, decoded[index].T)

@@ -6,6 +6,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/mimirpb"
@@ -23,11 +24,28 @@ func floatChunk(samples ...FloatSample) Chunk {
 func floatValues(t *testing.T, chunks []Chunk) []FloatSample {
 	var values []FloatSample
 	for _, chunk := range chunks {
-		decoded, err := DecodeXOR(chunk.Data)
+		enc, err := ChunkEncoding(chunk.Encoding)
+		require.NoError(t, err)
+		decoded, err := DecodeXOR(enc, chunk.Data)
 		require.NoError(t, err)
 		values = append(values, decoded...)
 	}
 	return values
+}
+
+func TestMergeImportedXOR2WithOutOfOrderXOR(t *testing.T) {
+	c := chunkenc.NewXOR2Chunk()
+	a, err := c.Appender()
+	require.NoError(t, err)
+	a.Append(0, 1000, 1)
+	a.Append(0, 3000, 3)
+	imported := Chunk{MinTime: 1000, MaxTime: 3000, Encoding: EncodingXOR2, Data: c.Bytes()}
+	samples, err := Decode(imported.Encoding, imported.Data)
+	require.NoError(t, err)
+	require.Equal(t, []Sample{{T: 1000, F: 1}, {T: 3000, F: 3}}, samples)
+	merged, err := MergeOverlapping([]Candidate{{Chunk: imported}, {Chunk: floatChunk(FloatSample{2000, 2}), OutOfOrder: true}})
+	require.NoError(t, err)
+	require.Equal(t, []FloatSample{{1000, 1}, {2000, 2}, {3000, 3}}, floatValues(t, merged))
 }
 
 // Expected results from the Prometheus ingester.

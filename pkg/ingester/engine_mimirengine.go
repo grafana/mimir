@@ -101,12 +101,13 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 		SeriesLifecycleCallback: callback,
 		SecondaryHashFunction:   opts.SecondaryHashFunction,
 	}
-	if !options.checkpointOnCreate {
-		if err := mimirengine.MigratePrometheus(options.dir, userDB.userID, engineOpts, *opts, f.migrationMinTime, util_log.SlogFromGoKit(options.logger), f.committedKafkaOffsets); err != nil {
-			return nil, fmt.Errorf("migrate Prometheus TSDB %s: %w", options.dir, err)
-		}
+	var engine *mimirengine.Engine
+	var err error
+	if options.checkpointOnCreate {
+		engine, err = mimirengine.OpenEngine(options.dir, userDB.userID, engineOpts)
+	} else {
+		engine, err = mimirengine.OpenEngineWithMigration(options.dir, userDB.userID, engineOpts, *opts, f.migrationMinTime, util_log.SlogFromGoKit(options.logger), f.committedKafkaOffsets)
 	}
-	engine, err := mimirengine.OpenEngine(options.dir, userDB.userID, engineOpts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open MimirEngine: %s: %w", options.dir, err)
 	}

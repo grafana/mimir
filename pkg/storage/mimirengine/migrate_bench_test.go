@@ -103,7 +103,7 @@ func BenchmarkMigratePrometheus(b *testing.B) {
 			require.NoError(b, db.Close())
 			cases := []string{"TSDB", "Migration"}
 			if samples == 1560 {
-				cases = append(cases, "MigrationLast3h")
+				cases = append(cases, "MigrationLast3h", "MigrationLast9h")
 			}
 			for _, name := range cases {
 				b.Run(name, func(b *testing.B) {
@@ -125,11 +125,12 @@ func BenchmarkMigratePrometheus(b *testing.B) {
 						} else {
 							opts := EngineOptions{Checkpoints: true}
 							minTime := int64(math.MinInt64)
-							if name == "MigrationLast3h" {
+							if name == "MigrationLast9h" {
+								minTime = int64(samples-1080) * 30000
+							} else if name == "MigrationLast3h" {
 								minTime = int64(samples-360) * 30000
 							}
-							require.NoError(b, MigratePrometheus(work, "tenant", opts, *src, minTime, nil, func() ([]byte, error) { return []byte("{}"), nil }))
-							e, err := OpenEngine(work, "tenant", opts)
+							e, err := OpenEngineWithMigration(work, "tenant", opts, *src, minTime, nil, func() ([]byte, error) { return []byte("{}"), nil })
 							require.NoError(b, err)
 							require.NoError(b, e.Compact(b.Context()))
 							b.StopTimer()

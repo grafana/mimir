@@ -120,6 +120,9 @@ func (m *DiskMapper) Directory() string {
 	return m.directory
 }
 
+// Relocate updates future file operations after the private staging directory is renamed.
+func (m *DiskMapper) Relocate(directory string) { m.directory = directory }
+
 // State describes the files for a head snapshot, with the next file's sequence.
 func (m *DiskMapper) State() ([]FileState, uint32) {
 	var files []FileState
