@@ -29,7 +29,7 @@ Entries should include a reference to the Pull Request that introduced the chang
 
 ## main / unreleased
 
-
+* [BUGFIX] Target this Helm release's gossip-ring Service in the bundled endpoint alerts and retain its endpoint addresses in the kube-state-metrics scrape filter. #16730
 
 ## 6.3.0
 
