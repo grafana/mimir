@@ -3779,6 +3779,7 @@ func TestQueryStats(t *testing.T) {
 			stale_series  0 1 2 3 4 5 stale 7 8 9 10
 			nan_series    NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN
 			native_histogram_series {{schema:0 sum:2 count:4 buckets:[1 2 1]}} {{sum:2 count:4 buckets:[1 2 1]}}
+			native_histogram_series_with_different_bucket_layouts {{schema:0 sum:1 count:1 buckets:[1]}} {{schema:0 sum:3 count:3 buckets:[1 2]}} {{schema:0 sum:6 count:6 buckets:[1 2 3]}} {{schema:0 sum:10 count:10 buckets:[1 2 3 4]}} {{schema:0 sum:1 count:1 buckets:[1]}} {{schema:0 sum:3 count:3 buckets:[1 1 1]}} {{schema:0 sum:5 count:5 buckets:[1 1 1 1 1]}} {{schema:0 sum:7 count:7 buckets:[1 1 1 1 1 1 1]}} {{schema:0 sum:1 count:1 buckets:[1]}} {{schema:0 sum:2 count:2 buckets:[1 1]}} {{schema:0 sum:4 count:4 buckets:[2 2]}}
 			classic_histogram_series{le="0.1"}   0+1x10
 			classic_histogram_series{le="1"}     0+5x10
 			classic_histogram_series{le="10"}    0+8x10
@@ -3806,7 +3807,7 @@ func TestQueryStats(t *testing.T) {
 		return q.Stats().Samples
 	}
 
-	testCases := map[string]struct {
+	type queryStatsTestCase struct {
 		expr                        string
 		isInstantQuery              bool
 		skipCompareWithPrometheus   string
@@ -3814,7 +3815,9 @@ func TestQueryStats(t *testing.T) {
 		expectedTotalSamplesPerStep promstats.TotalSamplesPerStep
 		expectedSamplesRead         int64
 		expectedSamplesReadPerStep  promstats.TotalSamplesPerStep
-	}{
+	}
+
+	testCases := map[string]queryStatsTestCase{
 		"instant vector selector with point at every time step": {
 			expr:                 `dense_series{}`,
 			expectedTotalSamples: 11,
@@ -4386,6 +4389,65 @@ func TestQueryStats(t *testing.T) {
 				0: 6, 60000: 0, 120000: 0, 180000: 0, 240000: 0, 300000: 0, 360000: 0, 420000: 0, 480000: 0, 540000: 0, 600000: 0,
 			},
 		},
+	}
+
+	// Each point stays in the range vector selector's buffer for many steps, and the stats include the size of each
+	// native histogram. Each counter reset in this series starts a new chunk with a different bucket layout, and the
+	// earlier histograms in each chunk have empty buckets that compaction would remove. So the stats are wrong if a
+	// function or operator changes the bucket layout of a histogram in place while it is in the buffer.
+	for _, group := range []struct {
+		exprs                       []string
+		expectedTotalSamples        int64
+		expectedTotalSamplesPerStep promstats.TotalSamplesPerStep
+	}{
+		{
+			exprs: []string{
+				`rate(native_histogram_series_with_different_bucket_layouts[5m])`,
+				`increase(native_histogram_series_with_different_bucket_layouts[5m])`,
+				`delta(native_histogram_series_with_different_bucket_layouts[5m])`,
+				`irate(native_histogram_series_with_different_bucket_layouts[5m])`,
+				`idelta(native_histogram_series_with_different_bucket_layouts[5m])`,
+				`sum_over_time(native_histogram_series_with_different_bucket_layouts[5m])`,
+				`avg_over_time(native_histogram_series_with_different_bucket_layouts[5m])`,
+				`first_over_time(native_histogram_series_with_different_bucket_layouts[5m])`,
+				`last_over_time(native_histogram_series_with_different_bucket_layouts[5m])`,
+				`resets(native_histogram_series_with_different_bucket_layouts[5m])`,
+				`changes(native_histogram_series_with_different_bucket_layouts[5m])`,
+				`-last_over_time(native_histogram_series_with_different_bucket_layouts[5m])`,
+				`last_over_time(native_histogram_series_with_different_bucket_layouts[5m]) * 2`,
+				`last_over_time(native_histogram_series_with_different_bucket_layouts[5m]) + on() vector(0)`,
+			},
+			expectedTotalSamples: 617,
+			expectedTotalSamplesPerStep: promstats.TotalSamplesPerStep{
+				0: 13, 60000: 26, 120000: 39, 180000: 52, 240000: 67, 300000: 69, 360000: 71, 420000: 73, 480000: 72, 540000: 69, 600000: 66,
+			},
+		},
+		{
+			// With the anchored modifier, the stats also include the points in the lookback window before the range.
+			exprs: []string{
+				`rate(native_histogram_series_with_different_bucket_layouts[5m] anchored)`,
+				`increase(native_histogram_series_with_different_bucket_layouts[5m] anchored)`,
+				`delta(native_histogram_series_with_different_bucket_layouts[5m] anchored)`,
+				`resets(native_histogram_series_with_different_bucket_layouts[5m] anchored)`,
+				`changes(native_histogram_series_with_different_bucket_layouts[5m] anchored)`,
+			},
+			expectedTotalSamples: 883,
+			expectedTotalSamplesPerStep: promstats.TotalSamplesPerStep{
+				0: 13, 60000: 26, 120000: 39, 180000: 52, 240000: 67, 300000: 82, 360000: 97, 420000: 112, 480000: 124, 540000: 136, 600000: 135,
+			},
+		},
+	} {
+		for _, expr := range group.exprs {
+			testCases["range vector selector with native histograms with different bucket layouts: "+expr] = queryStatsTestCase{
+				expr:                        expr,
+				expectedTotalSamples:        group.expectedTotalSamples,
+				expectedTotalSamplesPerStep: group.expectedTotalSamplesPerStep,
+				expectedSamplesRead:         148,
+				expectedSamplesReadPerStep: promstats.TotalSamplesPerStep{
+					0: 13, 60000: 13, 120000: 13, 180000: 13, 240000: 15, 300000: 15, 360000: 15, 420000: 15, 480000: 12, 540000: 12, 600000: 12,
+				},
+			}
+		}
 	}
 
 	for name, testCase := range testCases {
