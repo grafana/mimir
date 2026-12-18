@@ -104,6 +104,34 @@ func TestPusherConsumer_DirectIngest(t *testing.T) {
 	require.Equal(t, 1, decoded)
 }
 
+func TestPusherConsumer_DirectIngestCountsSkippedRecords(t *testing.T) {
+	records := []testRecord{
+		{version: 2, tenantID: "t1", content: []byte("malformed")},
+		{version: 3, tenantID: "t1", content: []byte("unsupported version")},
+		{version: 2, tenantID: "t1", content: []byte("ok")},
+	}
+	pusher := directIngestPusherFunc{
+		ingest: func(_ context.Context, content []byte, version int) error {
+			switch string(content) {
+			case "malformed":
+				return fmt.Errorf("%w: bad bytes", ErrMalformedRecord)
+			case "unsupported version":
+				return fmt.Errorf("%w: %w", ErrMalformedRecord, UnsupportedRecordVersionError{Version: version})
+			}
+			return nil
+		},
+	}
+	reg := prometheus.NewPedanticRegistry()
+	c := NewPusherConsumer(pusher, KafkaConfig{}, NewPusherConsumerMetrics(reg), log.NewNopLogger(), WithRecordIngester(pusher))
+	require.NoError(t, c.Consume(t.Context(), kafkaRecordsAll(t, records)))
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP cortex_ingest_storage_reader_records_skipped_total Number of records fetched from Kafka that were skipped without being ingested, so their samples are lost. The reason is 'unsupported_version' when the record was written in a version newer than this build can read, and 'invalid' when its content couldn't be parsed.
+		# TYPE cortex_ingest_storage_reader_records_skipped_total counter
+		cortex_ingest_storage_reader_records_skipped_total{reason="invalid"} 1
+		cortex_ingest_storage_reader_records_skipped_total{reason="unsupported_version"} 1
+	`), "cortex_ingest_storage_reader_records_skipped_total"))
+}
+
 func TestPusherConsumer_DirectIngestStopsDispatchOnFailure(t *testing.T) {
 	serverErr := errors.New("disk full")
 	pusher := directIngestPusherFunc{

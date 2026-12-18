@@ -3,22 +3,53 @@
 package ingest
 
 import (
+	"errors"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	"go.uber.org/atomic"
 )
+
+const (
+	skippedRecordReasonUnsupportedVersion = "unsupported_version"
+	skippedRecordReasonInvalid            = "invalid"
+)
+
+// skippedRecordCounts counts the records that one attempt to consume a batch skipped, by reason.
+type skippedRecordCounts struct {
+	unsupportedVersion atomic.Int64
+	invalid            atomic.Int64
+}
+
+func (s *skippedRecordCounts) add(err error) {
+	if errors.As(err, &UnsupportedRecordVersionError{}) {
+		s.unsupportedVersion.Inc()
+	} else {
+		s.invalid.Inc()
+	}
+}
 
 // PusherConsumerMetrics holds the metrics for the PusherConsumer.
 type PusherConsumerMetrics struct {
 	processingTimeSeconds prometheus.Observer
+	skippedRecords        *prometheus.CounterVec
 
 	storagePusherMetrics *storagePusherMetrics
 }
 
 // NewPusherConsumerMetrics creates a new PusherConsumerMetrics instance.
 func NewPusherConsumerMetrics(reg prometheus.Registerer) *PusherConsumerMetrics {
+	skippedRecords := promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
+		Name: "cortex_ingest_storage_reader_records_skipped_total",
+		Help: "Number of records fetched from Kafka that were skipped without being ingested, so their samples are lost. The reason is 'unsupported_version' when the record was written in a version newer than this build can read, and 'invalid' when its content couldn't be parsed.",
+	}, []string{"reason"})
+	for _, reason := range []string{skippedRecordReasonUnsupportedVersion, skippedRecordReasonInvalid} {
+		skippedRecords.WithLabelValues(reason)
+	}
+
 	return &PusherConsumerMetrics{
+		skippedRecords:       skippedRecords,
 		storagePusherMetrics: newStoragePusherMetrics(reg),
 		processingTimeSeconds: promauto.With(reg).NewHistogram(prometheus.HistogramOpts{
 			Name:                            "cortex_ingest_storage_reader_records_processing_time_seconds",
@@ -29,6 +60,11 @@ func NewPusherConsumerMetrics(reg prometheus.Registerer) *PusherConsumerMetrics 
 			Buckets:                         prometheus.DefBuckets,
 		}),
 	}
+}
+
+func (m *PusherConsumerMetrics) addSkippedRecords(s *skippedRecordCounts) {
+	m.skippedRecords.WithLabelValues(skippedRecordReasonUnsupportedVersion).Add(float64(s.unsupportedVersion.Load()))
+	m.skippedRecords.WithLabelValues(skippedRecordReasonInvalid).Add(float64(s.invalid.Load()))
 }
 
 // storagePusherMetrics holds the metrics for both the sequentialStoragePusher and the parallelStoragePusher.

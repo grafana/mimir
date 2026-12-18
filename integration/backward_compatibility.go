@@ -4,16 +4,19 @@ package integration
 
 import "github.com/grafana/mimir/integration/e2emimir"
 
+// Downgrades target one release of the latest stable minor. Upgrades may cover older minors too.
+const stableReleaseImage = "grafana/mimir:3.2.3"
+
 // DefaultPreviousVersionImages is used by `tools/pre-pull-images` so it needs
 // to be in a non `_test.go` file.
 var DefaultPreviousVersionImages = map[string]e2emimir.FlagMapper{
-	"grafana/mimir:3.2.3": e2emimir.ChainFlagMappers(
+	stableReleaseImage: e2emimir.ChainFlagMappers(
 		removePartitionRingFlags,
 	),
 }
 
-// Always remove this flag so that it's not a pain to run GEM integration tests.
-// This temporarily flag will be removed soon from Mimir.
+// Apply to all images supplied via environment variables. For per-image overrides,
+// see TestParsePreviousImageVersionOverrides.
 var defaultPreviousVersionGlobalOverrides = e2emimir.NoopFlagMapper
 
 var removePartitionRingFlags = e2emimir.RemoveFlagMapper([]string{
