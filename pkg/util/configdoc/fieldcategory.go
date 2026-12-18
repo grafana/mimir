@@ -33,6 +33,7 @@ func (c Category) String() string {
 }
 
 // Fields are primarily categorized via struct tags, but this can be impossible when third party libraries are involved
+// or when two components share a struct but need different categories
 // Only categorize fields here when you can't otherwise, since struct tags are less likely to become stale
 var categoryOverrides = map[string]Category{
 	// Defined in grafana/dskit/server.Config
@@ -75,7 +76,8 @@ var categoryOverrides = map[string]Category{
 	"config.file":       Basic,
 	"config.expand-env": Basic,
 
-	// Defined in pkg/util/retryafter.Config, shared with the distributor's stable flags.
+	// Defined in pkg/util/retryafter.Config. Its struct tags say advanced, for the distributor flags.
+	// The query-frontend flags are experimental, so this map sets them by flag name.
 	"query-frontend.retry-after-header.enabled":     Experimental,
 	"query-frontend.retry-after-header.min-backoff": Experimental,
 	"query-frontend.retry-after-header.max-backoff": Experimental,

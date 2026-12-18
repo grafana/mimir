@@ -55,6 +55,7 @@ const (
 )
 
 // RetryConfig is an alias of retryafter.Config, for code outside Mimir that uses this name.
+// To register its flags, call RegisterFlagsWithPrefix.
 type RetryConfig = retryafter.Config
 
 // Handler is a http.Handler which accepts WriteRequests.

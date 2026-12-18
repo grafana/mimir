@@ -200,8 +200,8 @@ func (e *APIError) WithRetryAfter(wait time.Duration) *APIError {
 	return &c
 }
 
-// WithRetryAfterBackoff returns a copy of e, marked as an error that a client can retry.
-// The query-frontend calculates the Retry-After value from its backoff config.
+// WithRetryAfterBackoff returns a copy of e, marked as an error that a client can retry after the Retry-After wait.
+// The query-frontend calculates that wait from its backoff config.
 func (e *APIError) WithRetryAfterBackoff() *APIError {
 	c := *e
 	c.retryAfter = 0

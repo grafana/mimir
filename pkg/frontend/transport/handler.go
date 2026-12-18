@@ -826,6 +826,7 @@ func (f *Handler) formatRequestHeaders(header *http.Header) (fields []any) {
 }
 
 // writeError writes the error response to http.ResponseWriter, and returns the response HTTP status code.
+// If retryCfg.Enabled is true and err has a retry mark, writeError also sets the Retry-After header.
 func writeError(w http.ResponseWriter, r *http.Request, err error, retryCfg retryafter.Config) int {
 	switch {
 	case errors.Is(err, context.Canceled):
