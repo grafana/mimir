@@ -62,6 +62,7 @@ type PusherConsumer struct {
 
 	pusher         Pusher
 	recordIngester RecordIngester
+	byteLimitErr   error
 }
 
 // NewPusherConsumer creates a new PusherConsumer instance.
