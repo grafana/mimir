@@ -1386,7 +1386,7 @@ Forcefully adds one or more partitions to the partition ring.
 | `--memberlist.cluster-label` | The cluster label to use when joining the memberlist cluster.                                                                                                                                                                                                                                                                                                                                                  |
 | `--memberlist.bind-port`     | Port to listen on for memberlist gossip messages. Default: `7946`. Use `0` to pick a random available port.                                                                                                                                                                                                                                                                                                    |
 | `--partition-ring.key`       | The KV store key under which the partition ring is stored. Default: `ingester-partitions`.                                                                                                                                                                                                                                                                                                                     |
-| `--compartment` | The read compartment ID whose partition ring to modify. The ring key is derived from the compartment ID (for example `ingester-partitions-rc-3`), so this flag can't be combined with `--partition-ring.key`. |
+| `--compartment`              | The read compartment ID whose partition ring to modify. The ring key is derived from the compartment ID (for example `ingester-partitions-rc-3`), so this flag can't be combined with `--partition-ring.key`.                                                                                                                                                                                                  |
 | `--verbose`                  | Enable verbose logging.                                                                                                                                                                                                                                                                                                                                                                                        |
 
 ##### Example
@@ -1404,15 +1404,15 @@ mimirtool partition-ring add-partition \
 
 Forcefully removes one or more partitions from the partition ring. A partition cannot be removed if it still has owners; use `remove-owner` first.
 
-| Flag                         | Description                                                                                                 |
-| :--------------------------- | :---------------------------------------------------------------------------------------------------------- |
-| `--partition.id`             | Required. Comma-separated list of partition IDs to remove (must be >= 0).                                   |
-| `--memberlist.join`          | Required. Address of a memberlist node to join. Can be specified multiple times.                            |
-| `--memberlist.cluster-label` | The cluster label to use when joining the memberlist cluster.                                               |
-| `--memberlist.bind-port`     | Port to listen on for memberlist gossip messages. Default: `7946`. Use `0` to pick a random available port. |
-| `--partition-ring.key`       | The KV store key under which the partition ring is stored. Default: `ingester-partitions`.                  |
-| `--compartment` | The read compartment ID whose partition ring to modify. The ring key is derived from the compartment ID (for example `ingester-partitions-rc-3`), so this flag can't be combined with `--partition-ring.key`. |
-| `--verbose`                  | Enable verbose logging.                                                                                     |
+| Flag                         | Description                                                                                                                                                                                                   |
+| :--------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--partition.id`             | Required. Comma-separated list of partition IDs to remove (must be >= 0).                                                                                                                                     |
+| `--memberlist.join`          | Required. Address of a memberlist node to join. Can be specified multiple times.                                                                                                                              |
+| `--memberlist.cluster-label` | The cluster label to use when joining the memberlist cluster.                                                                                                                                                 |
+| `--memberlist.bind-port`     | Port to listen on for memberlist gossip messages. Default: `7946`. Use `0` to pick a random available port.                                                                                                   |
+| `--partition-ring.key`       | The KV store key under which the partition ring is stored. Default: `ingester-partitions`.                                                                                                                    |
+| `--compartment`              | The read compartment ID whose partition ring to modify. The ring key is derived from the compartment ID (for example `ingester-partitions-rc-3`), so this flag can't be combined with `--partition-ring.key`. |
+| `--verbose`                  | Enable verbose logging.                                                                                                                                                                                       |
 
 ##### Example
 
@@ -1428,16 +1428,16 @@ mimirtool partition-ring remove-partition \
 
 Forcefully adds one or more owners (ingester instances) to the partition ring, associating them with the specified partition.
 
-| Flag                         | Description                                                                                                 |
-| :--------------------------- | :---------------------------------------------------------------------------------------------------------- |
-| `--owner.id`                 | Required. Comma-separated list of owner IDs (ingester instance names) to add.                               |
-| `--partition.id`             | Required. The partition ID that the owner(s) will own (must be >= 0). Exactly one ID may be specified.      |
-| `--memberlist.join`          | Required. Address of a memberlist node to join. Can be specified multiple times.                            |
-| `--memberlist.cluster-label` | The cluster label to use when joining the memberlist cluster.                                               |
-| `--memberlist.bind-port`     | Port to listen on for memberlist gossip messages. Default: `7946`. Use `0` to pick a random available port. |
-| `--partition-ring.key`       | The KV store key under which the partition ring is stored. Default: `ingester-partitions`.                  |
-| `--compartment` | The read compartment ID whose partition ring to modify. The ring key is derived from the compartment ID (for example `ingester-partitions-rc-3`), so this flag can't be combined with `--partition-ring.key`. |
-| `--verbose`                  | Enable verbose logging.                                                                                     |
+| Flag                         | Description                                                                                                                                                                                                   |
+| :--------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--owner.id`                 | Required. Comma-separated list of owner IDs (ingester instance names) to add.                                                                                                                                 |
+| `--partition.id`             | Required. The partition ID that the owner(s) will own (must be >= 0). Exactly one ID may be specified.                                                                                                        |
+| `--memberlist.join`          | Required. Address of a memberlist node to join. Can be specified multiple times.                                                                                                                              |
+| `--memberlist.cluster-label` | The cluster label to use when joining the memberlist cluster.                                                                                                                                                 |
+| `--memberlist.bind-port`     | Port to listen on for memberlist gossip messages. Default: `7946`. Use `0` to pick a random available port.                                                                                                   |
+| `--partition-ring.key`       | The KV store key under which the partition ring is stored. Default: `ingester-partitions`.                                                                                                                    |
+| `--compartment`              | The read compartment ID whose partition ring to modify. The ring key is derived from the compartment ID (for example `ingester-partitions-rc-3`), so this flag can't be combined with `--partition-ring.key`. |
+| `--verbose`                  | Enable verbose logging.                                                                                                                                                                                       |
 
 ##### Example
 
@@ -1454,15 +1454,15 @@ mimirtool partition-ring add-owner \
 
 Forcefully removes one or more owners (ingester instances) from the partition ring. This is useful for cleaning up stale owner entries left behind when an ingester is removed without going through a normal shutdown.
 
-| Flag                         | Description                                                                                                 |
-| :--------------------------- | :---------------------------------------------------------------------------------------------------------- |
-| `--owner.id`                 | Required. Comma-separated list of owner IDs (ingester instance names) to remove.                            |
-| `--memberlist.join`          | Required. Address of a memberlist node to join. Can be specified multiple times.                            |
-| `--memberlist.cluster-label` | The cluster label to use when joining the memberlist cluster.                                               |
-| `--memberlist.bind-port`     | Port to listen on for memberlist gossip messages. Default: `7946`. Use `0` to pick a random available port. |
-| `--partition-ring.key`       | The KV store key under which the partition ring is stored. Default: `ingester-partitions`.                  |
-| `--compartment` | The read compartment ID whose partition ring to modify. The ring key is derived from the compartment ID (for example `ingester-partitions-rc-3`), so this flag can't be combined with `--partition-ring.key`. |
-| `--verbose`                  | Enable verbose logging.                                                                                     |
+| Flag                         | Description                                                                                                                                                                                                   |
+| :--------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--owner.id`                 | Required. Comma-separated list of owner IDs (ingester instance names) to remove.                                                                                                                              |
+| `--memberlist.join`          | Required. Address of a memberlist node to join. Can be specified multiple times.                                                                                                                              |
+| `--memberlist.cluster-label` | The cluster label to use when joining the memberlist cluster.                                                                                                                                                 |
+| `--memberlist.bind-port`     | Port to listen on for memberlist gossip messages. Default: `7946`. Use `0` to pick a random available port.                                                                                                   |
+| `--partition-ring.key`       | The KV store key under which the partition ring is stored. Default: `ingester-partitions`.                                                                                                                    |
+| `--compartment`              | The read compartment ID whose partition ring to modify. The ring key is derived from the compartment ID (for example `ingester-partitions-rc-3`), so this flag can't be combined with `--partition-ring.key`. |
+| `--verbose`                  | Enable verbose logging.                                                                                                                                                                                       |
 
 ##### Example
 
@@ -1488,14 +1488,14 @@ mimirtool partition-ring remove-owner \
 
 Forcefully removes all owners and partitions from the partition ring, resetting it to an empty state. This is intended for testing scenarios where you need to reset a partition ring.
 
-| Flag                         | Description                                                                                                 |
-| :--------------------------- | :---------------------------------------------------------------------------------------------------------- |
-| `--memberlist.join`          | Required. Address of a memberlist node to join. Can be specified multiple times.                            |
-| `--memberlist.cluster-label` | The cluster label to use when joining the memberlist cluster.                                               |
-| `--memberlist.bind-port`     | Port to listen on for memberlist gossip messages. Default: `7946`. Use `0` to pick a random available port. |
-| `--partition-ring.key`       | The KV store key under which the partition ring is stored. Default: `ingester-partitions`.                  |
-| `--compartment` | The read compartment ID whose partition ring to modify. The ring key is derived from the compartment ID (for example `ingester-partitions-rc-3`), so this flag can't be combined with `--partition-ring.key`. |
-| `--verbose`                  | Enable verbose logging.                                                                                     |
+| Flag                         | Description                                                                                                                                                                                                   |
+| :--------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--memberlist.join`          | Required. Address of a memberlist node to join. Can be specified multiple times.                                                                                                                              |
+| `--memberlist.cluster-label` | The cluster label to use when joining the memberlist cluster.                                                                                                                                                 |
+| `--memberlist.bind-port`     | Port to listen on for memberlist gossip messages. Default: `7946`. Use `0` to pick a random available port.                                                                                                   |
+| `--partition-ring.key`       | The KV store key under which the partition ring is stored. Default: `ingester-partitions`.                                                                                                                    |
+| `--compartment`              | The read compartment ID whose partition ring to modify. The ring key is derived from the compartment ID (for example `ingester-partitions-rc-3`), so this flag can't be combined with `--partition-ring.key`. |
+| `--verbose`                  | Enable verbose logging.                                                                                                                                                                                       |
 
 ##### Example
 
