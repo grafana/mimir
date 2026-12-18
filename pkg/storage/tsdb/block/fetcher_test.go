@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -520,6 +521,61 @@ func TestMetaFetcher_Fetch_ShouldReturnDiscoveredBlocksWithinCompactorLookback(t
 
 }
 
+func TestMetaFetcher_ConcurrentFetchesWithDifferentExcludeMarkedForDeletion(t *testing.T) {
+	var (
+		ctx    = context.Background()
+		reg    = prometheus.NewPedanticRegistry()
+		logger = log.NewNopLogger()
+	)
+
+	bkt, err := filesystem.NewBucketClient(filesystem.Config{Directory: t.TempDir()})
+	require.NoError(t, err)
+	markersBkt := BucketWithGlobalMarkers(bkt)
+
+	blockID, blockDir := createTestBlock(t)
+	_, err = Upload(ctx, logger, markersBkt, blockDir, nil)
+	require.NoError(t, err)
+	require.NoError(t, MarkForDeletion(ctx, logger, markersBkt, blockID, "", promauto.With(nil).NewCounter(prometheus.CounterOpts{})))
+
+	// Hold the listing of the blocks, so that the first fetch is still running when the second one starts.
+	listing := &blockingBucket{Bucket: markersBkt, started: make(chan struct{}, 2), release: make(chan struct{})}
+	f, err := NewMetaFetcher(logger, 10, objstore.WrapWithMetrics(listing, reg, "test"), t.TempDir(), reg, nil, 0)
+	require.NoError(t, err)
+
+	var (
+		wg           sync.WaitGroup
+		excluding    map[ulid.ULID]*Meta
+		excludingErr error
+		including    map[ulid.ULID]*Meta
+		includingErr error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		excluding, _, excludingErr = f.FetchWithoutMarkedForDeletion(ctx)
+	}()
+	<-listing.started
+	go func() {
+		defer wg.Done()
+		including, _, includingErr = f.Fetch(ctx)
+	}()
+
+	// The second fetch has to list the blocks itself rather than wait for the result of the first one,
+	// which excludes the block marked for deletion.
+	select {
+	case <-listing.started:
+	case <-time.After(10 * time.Second):
+		t.Error("the second fetch waited for the first one, which has a different excludeMarkedForDeletion")
+	}
+	close(listing.release)
+	wg.Wait()
+
+	require.NoError(t, excludingErr)
+	require.NoError(t, includingErr)
+	require.NotContains(t, excluding, blockID)
+	require.Contains(t, including, blockID)
+}
+
 func createTestBlock(t *testing.T) (blockID ulid.ULID, blockDir string) {
 	var err error
 
@@ -656,4 +712,21 @@ func TestMetaFetcher_CacheMetrics(t *testing.T) {
 			`), "blocks_meta_loads_total", "blocks_meta_cached_loads", "blocks_meta_disk_loads"))
 		})
 	}
+}
+
+// blockingBucket holds every listing of the root directory until release is closed, and signals
+// each one on started.
+type blockingBucket struct {
+	objstore.Bucket
+
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingBucket) Iter(ctx context.Context, dir string, f func(string) error, opts ...objstore.IterOption) error {
+	if dir == "" {
+		b.started <- struct{}{}
+		<-b.release
+	}
+	return b.Bucket.Iter(ctx, dir, f, opts...)
 }
