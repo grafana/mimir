@@ -3,7 +3,7 @@
 ## unreleased
 
 * [BUGFIX] Alertmanager: Fix tenants without a configuration getting no Alertmanager when the fallback configuration (`-alertmanager.configs.fallback`) fails validation. For example, the fallback loads files or has an SNS receiver without explicit credentials. The load-time validation added in #17319 now checks tenant configuration only. #17436
-* [BUGFIX] Distributor: Validate structural properties of native histograms before ingesting them. #PRNUM
+* [BUGFIX] Distributor: Validate structural properties of native histograms before ingesting them. #17823
 
 ## 3.1.11
 
