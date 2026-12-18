@@ -19,6 +19,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
+	"github.com/prometheus/prometheus/tsdb/index"
 
 	"github.com/grafana/mimir/pkg/compactor"
 	"github.com/grafana/mimir/pkg/storage/bucket"
@@ -156,6 +157,9 @@ func (c *staticConfigProvider) CompactorMaxPerBlockUploadConcurrency(_ string) i
 func (c *staticConfigProvider) S3SSEType(_ string) string                          { return "" }
 func (c *staticConfigProvider) S3SSEKMSKeyID(_ string) string                      { return "" }
 func (c *staticConfigProvider) S3SSEKMSEncryptionContext(_ string) string          { return "" }
+func (c *staticConfigProvider) IndexFormatVersion(_ string) int {
+	return index.FormatV2
+}
 func (c *staticConfigProvider) FloatChunkEncoding(_ string) chunkenc.Encoding {
 	return validation.ParseFloatChunkEncoding(validation.DefaultFloatChunkEncodingValue)
 }
