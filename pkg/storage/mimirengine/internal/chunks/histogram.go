@@ -17,6 +17,7 @@ const (
 	EncodingXOR            int32 = 4
 	EncodingHistogram      int32 = 5
 	EncodingFloatHistogram int32 = 6
+	EncodingXOR2           int32 = 7
 )
 
 // Header is a histogram chunk's counter reset header, in the top two bits of its third byte.

@@ -47,7 +47,9 @@ type chunkFile struct {
 // `chunks_head`, so only open chunks stay on the heap, which the garbage collector never scans.
 // The files are a cache rebuilt from the segment log on startup.
 type DiskMapper struct {
-	directory string
+	// Migration can fill a mapped file faster than the device can flush it.
+	BeforeWrite func(bytes int) error
+	directory   string
 	// By sequence, nil once removed: queries resolve a file per chunk read, and sequences only grow.
 	files        []*chunkFile
 	first        uint32
@@ -118,6 +120,9 @@ func (m *DiskMapper) Directory() string {
 	return m.directory
 }
 
+// Relocate updates future file operations after the private staging directory is renamed.
+func (m *DiskMapper) Relocate(directory string) { m.directory = directory }
+
 // State describes the files for a head snapshot, with the next file's sequence.
 func (m *DiskMapper) State() ([]FileState, uint32) {
 	var files []FileState
@@ -174,6 +179,11 @@ func (m *DiskMapper) Syncer() func() error {
 func (m *DiskMapper) Write(data []byte, maxTime int64) (Ref, error) {
 	if len(data) > FileSize {
 		panic("chunk exceeds chunk file size")
+	}
+	if m.BeforeWrite != nil {
+		if err := m.BeforeWrite(len(data)); err != nil {
+			return 0, err
+		}
 	}
 	current := m.current()
 	if current == nil || current.written+len(data) > FileSize {

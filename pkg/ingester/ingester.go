@@ -500,7 +500,12 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 		return nil, err
 	}
 	if useMimirEngine {
-		i.engineFactory = mimirEngineFactory{committedKafkaOffsets: i.committedKafkaOffsets}
+		// All tenants share the cutoff even when migration takes several minutes.
+		mint := int64(math.MinInt64)
+		if lookback := cfg.BlocksStorageConfig.TSDB.MimirEngineMigrationLookback; lookback > 0 {
+			mint = time.Now().Add(-lookback).UnixMilli()
+		}
+		i.engineFactory = mimirEngineFactory{committedKafkaOffsets: i.committedKafkaOffsets, migrationMinTime: mint}
 	}
 	i.ingestionRate = util_math.NewEWMARate(0.2, instanceIngestionRateTickInterval)
 	i.metrics = newIngesterMetrics(registerer, cfg.ActiveSeriesMetrics.Enabled, i.getInstanceLimits, i.ingestionRate, &i.inflightPushRequests, &i.inflightPushRequestsBytes)

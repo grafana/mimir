@@ -1056,7 +1056,12 @@ func (it *engineChunkIterator) Next() bool {
 		return false
 	}
 	raw := &it.chunks[it.index]
-	chunk, err := chunkenc.FromData(chunkEncoding(raw.Encoding), raw.Data)
+	enc, err := chunks.ChunkEncoding(raw.Encoding)
+	if err != nil {
+		it.err = err
+		return false
+	}
+	chunk, err := chunkenc.FromData(enc, raw.Data)
 	if err != nil {
 		it.err = err
 		return false
@@ -1067,18 +1072,6 @@ func (it *engineChunkIterator) Next() bool {
 
 func (it *engineChunkIterator) At() tsdbchunks.Meta { return it.meta }
 func (it *engineChunkIterator) Err() error          { return it.err }
-
-// chunkEncoding maps the store's wire encodings to Prometheus's chunk encodings.
-func chunkEncoding(wire int32) chunkenc.Encoding {
-	switch wire {
-	case chunks.EncodingHistogram:
-		return chunkenc.EncHistogram
-	case chunks.EncodingFloatHistogram:
-		return chunkenc.EncFloatHistogram
-	default:
-		return chunkenc.EncXOR
-	}
-}
 
 // Querier returns a querier of the head and cold blocks' series in [mint, maxt], like the TSDB's.
 func (e *Engine) Querier(mint, maxt int64) (storage.Querier, error) {

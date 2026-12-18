@@ -17,7 +17,7 @@ type ChunkMeta struct {
 	MinTime int64
 	MaxTime int64
 	Len     uint32
-	// The wire encoding: chunks.EncodingXOR and the histogram encodings.
+	// The wire encoding: XOR, XOR2 or a histogram encoding.
 	Encoding uint8
 	// Out-of-order chunks sort after in-order ones with the same min time when merging.
 	OutOfOrder bool

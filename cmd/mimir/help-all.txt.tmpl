@@ -975,6 +975,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] How frequently to collect block statistics, which are used in query execution optimization. 0 to disable. (default 1h0m0s)
   -blocks-storage.tsdb.memory-snapshot-on-shutdown
     	[experimental] True to enable snapshotting of in-memory TSDB data on disk when shutting down.
+  -blocks-storage.tsdb.mimirengine-migration-lookback duration
+    	[experimental] On first migration from Prometheus to MimirEngine, only import samples and exemplars from this duration before ingester startup onward. 0 imports all available history. Changing this setting does not reimport older data.
   -blocks-storage.tsdb.mimirengine-snapshot-interval duration
     	[experimental] How often the mimir engine snapshots each tenant's head while ingesting, paced to use little CPU and disk. After an unclean shutdown, the ingester replays Kafka from the oldest snapshot instead of from the retention period. 0 disables the snapshots. (default 15m0s)
   -blocks-storage.tsdb.offset-catalogue.enabled

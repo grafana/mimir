@@ -65,6 +65,7 @@ type Restored struct {
 
 // snapshotPlan is what a head snapshot holds beside the store, and how it is written.
 type snapshotPlan struct {
+	migration   *migrationIO
 	offsets     []SnapshotOffset
 	checkpoint  []byte
 	engineState []byte
@@ -280,7 +281,11 @@ func (s *Store) writeSnapshot(plan snapshotPlan) error {
 	if err != nil {
 		return fmt.Errorf("create head snapshot %s: %w", temporary, err)
 	}
-	w := newSnapshotWriter(file)
+	var out io.Writer = file
+	if plan.migration != nil {
+		out = migrationWriter{file, plan.migration}
+	}
+	w := newSnapshotWriter(out)
 	defer w.release()
 	w.unchecksummed(snapshotMagic)
 	err = s.writeSnapshotBody(w, plan)
