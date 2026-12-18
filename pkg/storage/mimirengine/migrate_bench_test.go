@@ -125,9 +125,10 @@ func BenchmarkMigratePrometheus(b *testing.B) {
 						} else {
 							opts := EngineOptions{Checkpoints: true}
 							minTime := int64(math.MinInt64)
-							if name == "MigrationLast9h" {
+							switch name {
+							case "MigrationLast9h":
 								minTime = int64(samples-1080) * 30000
-							} else if name == "MigrationLast3h" {
+							case "MigrationLast3h":
 								minTime = int64(samples-360) * 30000
 							}
 							e, err := OpenEngineWithMigration(work, "tenant", opts, *src, minTime, nil, func() ([]byte, error) { return []byte("{}"), nil })
