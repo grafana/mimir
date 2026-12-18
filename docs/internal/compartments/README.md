@@ -138,6 +138,8 @@ components (both write and read compartments) across availability zones.
 - [Sharding](./sharding.md) — how series are sharded to compartments and partitions, and why the
   metric name is used as the segmentation label.
 - [Write compartments](./write-compartments.md) — the write-compartment design.
+- [Adding write compartments](./adding-write-compartments.md) — the procedure to increase the number of
+  write compartments while the cell serves traffic.
 - [Read compartments](./read-compartments.md) — the read-compartment design.
 - [Ruler](./ruler.md) — how global rulers evaluate rules and write generated series with compartments.
 - [Naming conventions](./naming.md) — the names used for compartments and their per-compartment
