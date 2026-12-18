@@ -927,9 +927,9 @@ func (i *Ingester) enforceReadConsistency(ctx context.Context, tenantID string) 
 		// Check if request already contains the minimum offset we have to guarantee being queried
 		// for our partition.
 		//
-		// WaitReadConsistencyUntilOffsets validates that the offsets cover exactly the Kafka clusters the
-		// reader consumes from, returning an error on mismatch: that is an invariant violation (e.g. a
-		// query-frontend and ingester disagreeing on the number of write compartments) we want surfaced.
+		// The query-frontend and the ingester can disagree on the number of write compartments while it
+		// increases. WaitReadConsistencyUntilOffsets handles that, and only returns an error when the
+		// offsets show records in a Kafka cluster that the reader doesn't consume.
 		if encoded, ok := api.ReadConsistencyEncodedOffsetsFromContext(ctx); ok {
 			if offsets, ok := encoded.Lookup(i.cfg.ReadCompartmentID, i.ingestPartitionID); ok {
 				spanLog.DebugLog("msg", "enforcing strong read consistency", "offsets", offsets)
