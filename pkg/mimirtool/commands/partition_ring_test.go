@@ -1232,3 +1232,76 @@ func startMemberlistKV(t *testing.T) (*memberlist.KV, *memberlist.Client) {
 
 	return mkv, client
 }
+
+func TestResolveRingKey(t *testing.T) {
+	tests := map[string]struct {
+		ringKey                   string
+		compartment               string
+		compartment0WithoutSuffix bool
+		expected                  string
+		expectedErr               string
+	}{
+		"no compartment keeps the default key": {
+			ringKey:  ingester.PartitionRingKey,
+			expected: ingester.PartitionRingKey,
+		},
+		"no compartment keeps a custom key": {
+			ringKey:  "custom",
+			expected: "custom",
+		},
+		"compartment derives the suffixed key": {
+			ringKey:     ingester.PartitionRingKey,
+			compartment: "3",
+			expected:    ingester.PartitionRingKey + "-rc-3",
+		},
+		"compartment 0 is suffixed by default": {
+			ringKey:     ingester.PartitionRingKey,
+			compartment: "0",
+			expected:    ingester.PartitionRingKey + "-rc-0",
+		},
+		"compartment 0 without suffix": {
+			ringKey:                   ingester.PartitionRingKey,
+			compartment:               "0",
+			compartment0WithoutSuffix: true,
+			expected:                  ingester.PartitionRingKey,
+		},
+		"compartment 1 is suffixed even with compartment-0-without-suffix": {
+			ringKey:                   ingester.PartitionRingKey,
+			compartment:               "1",
+			compartment0WithoutSuffix: true,
+			expected:                  ingester.PartitionRingKey + "-rc-1",
+		},
+		"compartment with custom ring key is rejected": {
+			ringKey:     "custom",
+			compartment: "1",
+			expectedErr: "can't be combined",
+		},
+		"negative compartment is rejected": {
+			ringKey:     ingester.PartitionRingKey,
+			compartment: "-1",
+			expectedErr: "invalid --compartment",
+		},
+		"non-numeric compartment is rejected": {
+			ringKey:     ingester.PartitionRingKey,
+			compartment: "abc",
+			expectedErr: "invalid --compartment",
+		},
+		"compartment-0-without-suffix requires compartment": {
+			ringKey:                   ingester.PartitionRingKey,
+			compartment0WithoutSuffix: true,
+			expectedErr:               "requires --compartment",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			key, err := resolveRingKey(tc.ringKey, tc.compartment, tc.compartment0WithoutSuffix)
+			if tc.expectedErr != "" {
+				require.ErrorContains(t, err, tc.expectedErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, key)
+		})
+	}
+}
