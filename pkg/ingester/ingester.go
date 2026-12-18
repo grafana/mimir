@@ -290,6 +290,18 @@ func (cfg *Config) Validate(compartmentsCfg compartments.Config) error {
 		return fmt.Errorf("-ingester.compute-workers must be >= 0")
 	}
 
+	if cfg.RateUpdatePeriod <= 0 {
+		return fmt.Errorf("-ingester.rate-update-period must be greater than 0")
+	}
+
+	if cfg.TSDBConfigUpdatePeriod <= 0 {
+		return fmt.Errorf("-ingester.tsdb-config-update-period must be greater than 0")
+	}
+
+	if cfg.ActiveSeriesMetrics.Enabled && cfg.ActiveSeriesMetrics.UpdatePeriod <= 0 {
+		return fmt.Errorf("-ingester.active-series-metrics-update-period must be greater than 0 when active series metrics are enabled")
+	}
+
 	if err := cfg.LabelValuesCount.Validate(); err != nil {
 		return err
 	}
