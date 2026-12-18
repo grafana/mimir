@@ -252,6 +252,8 @@ The following features are currently experimental:
     - `-ingest-storage.kafka.api-versions-max-version`
   - Largest decompressed size of a fetched Kafka record batch
     - `-ingest-storage.kafka.max-decompress-batch-bytes`
+  - Retry Kafka topic auto-creation at startup
+    - `-ingest-storage.kafka.auto-create-topic-max-retry-duration`
 - Querier
   - [Query cost estimation HTTP endpoints](../../references/http-api/#query-cost) `/api/v1/query_cost` and `/api/v1/query_range_cost`
     - `-querier.experimental-query-cost-api-enabled`
