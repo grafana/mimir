@@ -134,6 +134,13 @@ func sameLabels(l labels.Labels, series *floatSeries, keys []byte, pairs [][2]st
 }
 
 func (e *Engine) appendFloats(source floatSource, indices, deferred []int, minTimestampMs, maxTimestampMs, ingestedAtMs int64, otlp bool, sink FloatSink) (leftover []int, ingested int, err error) {
+	buffers := floatBuffers.Get().(*floatScratch)
+	defer floatBuffers.Put(buffers)
+	return e.appendFloatsWithScratch(buffers, source, indices, deferred, minTimestampMs, maxTimestampMs, ingestedAtMs, otlp, sink)
+}
+
+func (e *Engine) appendFloatsWithScratch(buffers *floatScratch, source floatSource, indices, deferred []int, minTimestampMs, maxTimestampMs, ingestedAtMs int64, otlp bool, sink FloatSink) (leftover []int, ingested int, err error) {
+	defer buffers.reset()
 	minTime, maxTime, minValid := e.headTimes()
 	if minTime == math.MaxInt64 {
 		return indices, 0, nil
@@ -147,11 +154,6 @@ func (e *Engine) appendFloats(source floatSource, indices, deferred []int, minTi
 
 	// Group the series by their store shard, which the labels' hash decides, before taking any lock.
 	shards := len(e.store.shards)
-	buffers := floatBuffers.Get().(*floatScratch)
-	defer func() {
-		buffers.reset()
-		floatBuffers.Put(buffers)
-	}()
 	var (
 		builder  promlabels.ScratchBuilder
 		scratch  promlabels.Labels

@@ -517,12 +517,20 @@ func rw2MetadataRecord(t *testing.T, from, count int, ts int64) []byte {
 func TestAppendRW2PoolsNoStringsOfTheRecord(t *testing.T) {
 	const existing = 1000
 	engine := rw2Engine(t, existing)
+	// A sync.Pool may discard a scratch on Put, so inspect the one used by the append directly.
+	var buffers floatScratch
 	for _, content := range rw2Records(t, 0, existing+100, 500, 1000) {
-		appendRW2(t, engine, content, &rw2Sink{})
+		record, err := ReadRW2(content, ingest.V2CommonSymbols.GetSlice(), ingest.V2RecordSymbolOffset)
+		require.NoError(t, err)
+		indices := make([]int, record.Len())
+		for i := range indices {
+			indices[i] = i
+		}
+		_, _, err = engine.appendFloatsWithScratch(&buffers, record.source, indices, nil, 0, 1<<62, 0, false, &rw2Sink{})
+		record.Release()
+		require.NoError(t, err)
+		require.NotEmpty(t, buffers.prepared)
 	}
-	buffers := floatBuffers.Get().(*floatScratch)
-	defer floatBuffers.Put(buffers)
-	require.NotZero(t, cap(buffers.prepared), "the pool gave another scratch")
 	for _, series := range buffers.prepared[:cap(buffers.prepared)] {
 		require.Empty(t, series.name)
 	}
