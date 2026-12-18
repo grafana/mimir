@@ -107,6 +107,12 @@ func TestWriteError_RetryAfterHeader(t *testing.T) {
 			expectedRetryAfter: "",
 		},
 		{
+			name:               "429 marked with an exact wait with header disabled omits Retry-After",
+			err:                apierror.New(apierror.TypeTooManyRequests, "query limited").WithRetryAfter(90 * time.Second),
+			retryCfg:           retryafter.Config{},
+			expectedRetryAfter: "",
+		},
+		{
 			name:               "429 marked with an exact wait sets Retry-After to that wait rounded up",
 			err:                apierror.New(apierror.TypeTooManyRequests, "query limited").WithRetryAfter(90*time.Second + 500*time.Millisecond),
 			retryCfg:           retryCfg,
@@ -156,7 +162,7 @@ func TestWriteError_RetryAfterHeader(t *testing.T) {
 			r.Header.Set("Retry-Attempt", "3")
 			writeError(w, r, test.err, test.retryCfg)
 
-			require.Equal(t, test.expectedRetryAfter, w.Header().Get("Retry-After"))
+			require.Equal(t, test.expectedRetryAfter, w.Result().Header.Get("Retry-After"))
 		})
 	}
 }
@@ -466,6 +472,31 @@ func TestHandler_ServeHTTP(t *testing.T) {
 				// Attempt 1 gives 1s.
 				assert.GreaterOrEqual(t, seconds, 8)
 				assert.LessOrEqual(t, seconds, 24)
+			},
+		},
+		{
+			name: "downstream returns a successful response with a 429 status code and the header disabled, no Retry-After header",
+			cfg: HandlerConfig{
+				QueryStatsEnabled: true,
+				RetryAfterHeader:  retryafter.Config{Enabled: false, MinBackoff: time.Second, MaxBackoff: 100 * time.Second},
+			},
+			request: func() *http.Request {
+				return httptest.NewRequest("GET", "/api/v1/query?query=some_metric&time=42", nil)
+			},
+			downstreamResponse: &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Body:       io.NopCloser(strings.NewReader("too many outstanding requests")),
+			},
+			expectedStatusCode: 429,
+			expectedParams: url.Values{
+				"query": []string{"some_metric"},
+				"time":  []string{"42"},
+			},
+			expectedMetrics:              8,
+			expectedActivity:             "user:12345 UA: req:GET /api/v1/query query=some_metric&time=42",
+			expectedReadConsistencyLevel: "",
+			assertHeaders: func(t *testing.T, headers http.Header) {
+				assert.Empty(t, headers.Get("Retry-After"))
 			},
 		},
 		{
