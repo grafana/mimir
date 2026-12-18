@@ -18,12 +18,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
-	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunks"
-	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/prometheus/prometheus/util/zeropool"
 
-	"github.com/grafana/mimir/pkg/ingester/activeseries"
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/querier/api"
@@ -415,31 +412,15 @@ func (i *Ingester) LabelNamesAndValues(request *client.LabelNamesAndValuesReques
 	if db == nil {
 		return nil
 	}
-	index, err := db.Head().Index()
-	if err != nil {
-		return err
-	}
-	defer index.Close()
 	matchers, err := client.FromLabelMatchers(request.GetMatchers())
 	if err != nil {
 		return err
 	}
 
-	var valueFilter func(name, value string) (bool, error)
-	switch request.GetCountMethod() {
-	case client.IN_MEMORY:
-		valueFilter = func(string, string) (bool, error) {
-			return true, nil
-		}
-	case client.ACTIVE:
-		valueFilter = func(name, value string) (bool, error) {
-			return activeseries.IsLabelValueActive(stream.Context(), index, db.db.activeRefs(time.Now()), name, value)
-		}
-	default:
+	if request.GetCountMethod() != client.IN_MEMORY && request.GetCountMethod() != client.ACTIVE {
 		return fmt.Errorf("unknown count method %q", request.GetCountMethod())
 	}
-
-	return labelNamesAndValues(index, matchers, labelNamesAndValuesTargetSizeBytes, stream, valueFilter)
+	return db.engine().queryLabelNamesAndValues(matchers, request.GetCountMethod() == client.ACTIVE, stream)
 }
 
 // labelValuesCardinalityTargetSizeBytes is the maximum allowed size in bytes for label cardinality response.
@@ -464,44 +445,15 @@ func (i *Ingester) LabelValuesCardinality(req *client.LabelValuesCardinalityRequ
 	if db == nil {
 		return nil
 	}
-	idx, err := db.Head().Index()
-	if err != nil {
-		return err
-	}
-	defer idx.Close()
-
 	matchers, err := client.FromLabelMatchers(req.GetMatchers())
 	if err != nil {
 		return err
 	}
 
-	var postingsForMatchersFn func(context.Context, tsdb.IndexPostingsReader, ...*labels.Matcher) (index.Postings, error)
-	switch req.GetCountMethod() {
-	case client.IN_MEMORY:
-		postingsForMatchersFn = tsdb.PostingsForMatchers
-	case client.ACTIVE:
-		postingsForMatchersFn = func(ctx context.Context, ix tsdb.IndexPostingsReader, ms ...*labels.Matcher) (index.Postings, error) {
-			postings, err := tsdb.PostingsForMatchers(ctx, ix, ms...)
-			if err != nil {
-				return nil, err
-			}
-			return activeseries.NewPostings(db.db.activeRefs(time.Now()), postings), nil
-		}
-	default:
+	if req.GetCountMethod() != client.IN_MEMORY && req.GetCountMethod() != client.ACTIVE {
 		return fmt.Errorf("unknown count method %q", req.GetCountMethod())
 	}
-
-	return labelValuesCardinality(
-		req.GetLabelNames(),
-		matchers,
-		idx,
-		postingsForMatchersFn,
-		labelValuesCardinalityTargetSizeBytes,
-		i.computeWorkerPool,
-		userID,
-		i.cfg.LabelValuesCount.ChunkSize,
-		srv,
-	)
+	return db.engine().queryLabelValuesCardinality(req.GetLabelNames(), matchers, req.GetCountMethod() == client.ACTIVE, srv)
 }
 
 func createUserStats(db *userTSDB, req *client.UserStatsRequest) (*client.UserStatsResponse, error) {
@@ -579,51 +531,15 @@ func (i *Ingester) QueryStream(req *client.QueryRequest, stream client.Ingester_
 	// the requested from/through range. PromQL engine can handle it.
 	selectHints = configSelectHintsWithDisabledTrimming(selectHints)
 
-	numSamples := 0
-	numSeries := 0
-
-	spanlog.DebugLog("msg", "using executeStreamingQuery")
-	numSeries, numSamples, err = i.executeStreamingQuery(ctx, db, selectHints, matchers, stream, req.StreamingChunksBatchSize, spanlog)
+	unordered := i.limits.OutOfOrderTimeWindow(db.userID) > 0
+	stats, err := db.engine().queryStream(selectHints, matchers, unordered, req.StreamingChunksBatchSize, stream)
 	if err != nil {
 		return err
 	}
-
-	i.metrics.queriedSeries.WithLabelValues("merged_blocks").Observe(float64(numSeries))
-	i.metrics.queriedSamples.Observe(float64(numSamples))
-	spanlog.DebugLog("series", numSeries, "samples", numSamples)
+	i.metrics.queriedSeries.WithLabelValues("merged_blocks").Observe(float64(stats.Series))
+	i.metrics.queriedSamples.Observe(float64(stats.Samples))
+	spanlog.DebugLog("series", stats.Series, "samples", stats.Samples, "chunks", stats.Chunks, "batches", stats.Batches)
 	return nil
-}
-
-func (i *Ingester) executeStreamingQuery(ctx context.Context, db *userTSDB, hints *storage.SelectHints, matchers []*labels.Matcher, stream client.Ingester_QueryStreamServer, batchSize uint64, spanlog *spanlogger.SpanLogger) (numSeries, numSamples int, _ error) {
-	var q storage.ChunkQuerier
-	var err error
-	if i.limits.OutOfOrderTimeWindow(db.userID) > 0 {
-		q, err = db.UnorderedChunkQuerier(hints.Start, hints.End)
-	} else {
-		q, err = db.ChunkQuerier(hints.Start, hints.End)
-	}
-	if err != nil {
-		return 0, 0, err
-	}
-
-	// The querier must remain open until we've finished streaming chunks.
-	defer q.Close()
-
-	allSeries, numSeries, err := i.sendStreamingQuerySeries(ctx, q, hints, matchers, stream)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	spanlog.DebugLog("msg", "finished sending series", "series", numSeries)
-
-	numSamples, numChunks, numBatches, err := i.sendStreamingQueryChunks(allSeries, stream, batchSize)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	spanlog.DebugLog("msg", "finished sending chunks", "chunks", numChunks, "batches", numBatches)
-
-	return numSeries, numSamples, nil
 }
 
 // chunkSeriesNode is used a build a linked list of slices of series.
@@ -659,7 +575,7 @@ func putChunkSeriesNode(sn *chunkSeriesNode) {
 	chunkSeriesNodePool.Put(sn)
 }
 
-func (i *Ingester) sendStreamingQuerySeries(ctx context.Context, q storage.ChunkQuerier, hints *storage.SelectHints, matchers []*labels.Matcher, stream client.Ingester_QueryStreamServer) (*chunkSeriesNode, int, error) {
+func sendStreamingQuerySeries(ctx context.Context, q storage.ChunkQuerier, hints *storage.SelectHints, matchers []*labels.Matcher, stream client.Ingester_QueryStreamServer) (*chunkSeriesNode, int, error) {
 	// Series must be sorted so that they can be read by the querier in the order the PromQL engine expects.
 	ss := q.Select(ctx, true, hints, matchers...)
 	if ss.Err() != nil {
@@ -731,7 +647,7 @@ func (i *Ingester) sendStreamingQuerySeries(ctx context.Context, q storage.Chunk
 	return allSeriesList, seriesCount, nil
 }
 
-func (i *Ingester) sendStreamingQueryChunks(allSeries *chunkSeriesNode, stream client.Ingester_QueryStreamServer, batchSize uint64) (int, int, int, error) {
+func sendStreamingQueryChunks(allSeries *chunkSeriesNode, stream client.Ingester_QueryStreamServer, batchSize uint64) (int, int, int, error) {
 	var (
 		it             chunks.Iterator
 		seriesIdx      = -1
