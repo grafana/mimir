@@ -236,6 +236,14 @@ func (c *Config) ValidateForUsageTracker() error {
 		return fmt.Errorf("invalid usage-tracker snapshot interval jitter %f, should be between 0 and 1", c.SnapshotIntervalJitter)
 	}
 
+	if c.SnapshotCleanupInterval <= 0 {
+		return fmt.Errorf("invalid usage-tracker snapshot cleanup interval %q, should be greater than 0", c.SnapshotCleanupInterval)
+	}
+
+	if c.SnapshotCleanupIntervalJitter < 0 || c.SnapshotCleanupIntervalJitter > 1 {
+		return fmt.Errorf("invalid usage-tracker snapshot cleanup interval jitter %f, should be between 0 and 1", c.SnapshotCleanupIntervalJitter)
+	}
+
 	if c.ReceivedSeriesEstimationEnabled {
 		if p := c.ReceivedSeriesEstimationHLLPrecision; p < hll.MinPrecision || p > hll.MaxPrecision {
 			return fmt.Errorf("invalid usage-tracker received series estimation HLL precision %d, should be between %d and %d", p, hll.MinPrecision, hll.MaxPrecision)
