@@ -18,6 +18,7 @@ import (
 	"github.com/go-kit/log"
 	"github.com/gogo/protobuf/proto"
 	prototypes "github.com/gogo/protobuf/types"
+	"github.com/grafana/dskit/server"
 	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
@@ -28,6 +29,7 @@ import (
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/promql/parser/posrange"
+	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/prometheus/prometheus/util/annotations"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -41,6 +43,7 @@ import (
 	frontendsubqueryspinoff "github.com/grafana/mimir/pkg/frontend/querymiddleware/subqueryspinoff"
 	"github.com/grafana/mimir/pkg/frontend/v2/frontendv2pb"
 	"github.com/grafana/mimir/pkg/mimirpb"
+	"github.com/grafana/mimir/pkg/querier"
 	"github.com/grafana/mimir/pkg/querier/querierpb"
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/scheduler/schedulerpb"
@@ -56,6 +59,7 @@ import (
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
 	"github.com/grafana/mimir/pkg/util/limiter"
 	"github.com/grafana/mimir/pkg/util/promqlext"
+	"github.com/grafana/mimir/pkg/util/propagation"
 	"github.com/grafana/mimir/pkg/util/rootqueryid"
 	"github.com/grafana/mimir/pkg/util/test"
 )
@@ -900,7 +904,7 @@ func TestDecodeEvaluationCompletedMessage(t *testing.T) {
 		},
 	}
 
-	annos, overallStats, perNodeStats, perNodeAnnotations := decodeEvaluationCompletedMessage(msg)
+	annos, overallStats, perNodeStats, perNodeAnnotations := decodeEvaluationCompletedMessage(msg, log.NewNopLogger())
 	require.Equal(t, msg.Stats, overallStats)
 	require.Equal(t, msg.PerNodeStats, perNodeStats)
 
@@ -2716,6 +2720,190 @@ func TestMQEFannedOutQuerySharesOneRootQueryID(t *testing.T) {
 		"splitting should add sub-requests on top of sharding (got %v)", subRequestCounts)
 	require.Greater(t, subRequestCounts["sharding, subquery spin-off and splitting"], subRequestCounts["sharding and subquery spin-off"],
 		"splitting should add sub-requests on top of spin-off and sharding (got %v)", subRequestCounts)
+}
+
+func TestMQEFannedOutQueryMergesTypedAnnotationsFromQueriers(t *testing.T) {
+	ctx := user.InjectOrgID(context.Background(), "the-user")
+	ctx = querymiddleware.ContextWithParallelismLimiter(ctx, querymiddleware.NewParallelismLimiter(256))
+	ctx, cancel := context.WithTimeoutCause(ctx, 60*time.Second, errors.New("test timed out: this may indicate a deadlock somewhere"))
+	defer cancel()
+
+	logger := log.NewNopLogger()
+	opts := streamingpromql.NewTestEngineOpts()
+	planner, err := streamingpromql.NewQueryPlannerWithoutOptimizationPasses(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+	require.NoError(t, err)
+	planner.RegisterASTOptimizationPass(sharding.NewOptimizationPass(&mockLimitedParallelismLimits{maxQueryParallelism: 4}, 0, nil, nil, logger))
+	planner.RegisterQueryPlanOptimizationPass(remoteexec.NewOptimizationPass())
+	engine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(nil), planner)
+	require.NoError(t, err)
+
+	// Each querier sends the same info annotation, with the details of its own shard. Shard i has one sample at
+	// i minutes, from bucket 1 to bucket i, with a max diff of i.
+	var shards atomic.Int64
+	frontend, _ := setupFrontend(t, nil, func(f *Frontend, msg *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend {
+		if msg.Type != schedulerpb.ENQUEUE {
+			return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.ERROR, Error: fmt.Sprintf("scheduler received unexpected message type: %v", msg.Type)}
+		}
+
+		nodeIdx := requestedNodeIndex(t, msg)
+		shard := shards.Inc()
+		var annos annotations.Annotations
+		annos.Add(annotations.NewHistogramQuantileForcedMonotonicityInfo("foo", posrange.PositionRange{Start: -1, End: -1}, shard*time.Minute.Milliseconds(), 1, float64(shard), float64(shard)))
+		completed := newEvaluationCompleted(0, nil, nil)
+		completed.GetEvaluateQueryResponse().GetEvaluationCompleted().Annotations = querierpb.EncodeAnnotations(annos, "")
+
+		go func() {
+			err := sendStreamingResponseWithErrorCapture(f, msg.UserID, msg.QueryID, nil, newSeriesMetadata(nodeIdx, false), completed)
+			require.NoError(t, err)
+		}()
+
+		return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.OK}
+	})
+	require.NoError(t, RegisterRemoteExecutionMaterializers(engine, frontend, Config{LookBackDelta: 7 * time.Minute}))
+
+	expr, err := promqlext.NewPromQLParser().ParseExpr("sum(foo)")
+	require.NoError(t, err)
+	end := time.Now()
+	request := querymiddleware.NewPrometheusRangeQueryRequest("/api/v1/query_range", nil, timestamp.FromTime(end.Add(-time.Hour)), timestamp.FromTime(end), time.Minute.Milliseconds(), 5*time.Minute, expr, requestoptions.Options{}, nil, "", nil)
+	resp, err := querymiddleware.NewEngineQueryRequestRoundTripperHandler(engine, newTestCodec(), false, logger).Do(ctx, request)
+	require.NoError(t, err)
+
+	n := shards.Load()
+	require.Greater(t, n, int64(1), "expected the query to be sharded, otherwise this test proves nothing")
+	promResp, ok := resp.GetPrometheusResponse()
+	require.True(t, ok)
+	require.Equal(t, []string{
+		fmt.Sprintf(`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) for metric name "foo", from buckets 1 to %d, with a max diff of %d, over %d samples from 1970-01-01T00:01:00Z to 1970-01-01T00:%02d:00Z`, n, n, n, n),
+	}, promResp.GetInfos())
+}
+
+func TestMQERemoteExecutionWithSplittingAnnotationsFromQueriers(t *testing.T) {
+	storage := promqltest.LoadedStorage(t, `
+		load 1h
+			nonmonotonic_bucket{le="1"} 2+0x48
+			nonmonotonic_bucket{le="+Inf"} 1+0x48
+	`)
+	t.Cleanup(func() { require.NoError(t, storage.Close()) })
+
+	const infoWithoutDetails = `PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) (1:25)`
+
+	for name, testCase := range map[string]struct {
+		expr                 string
+		start, end           time.Duration
+		expectedRequestCount int64
+		expectedInfos        []string
+	}{
+		"expression that is not step-invariant, in several split time ranges": {
+			// Each step is counted once, also across split time ranges evaluated by different requests.
+			expr:                 "histogram_quantile(0.5, nonmonotonic_bucket)",
+			start:                0,
+			end:                  48 * time.Hour,
+			expectedRequestCount: 3,
+			expectedInfos:        []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile), from buckets +Inf to +Inf, with a max diff of 1, over 5 samples from 1970-01-01T00:00:00Z to 1970-01-03T00:00:00Z (1:25)`},
+		},
+		"step-invariant expression, in several split time ranges": {
+			// Each request evaluates the step-invariant expression, so details would be counted once for each split
+			// time range.
+			expr:                 "histogram_quantile(0.5, nonmonotonic_bucket @ end())",
+			start:                0,
+			end:                  48 * time.Hour,
+			expectedRequestCount: 3,
+			expectedInfos:        []string{infoWithoutDetails},
+		},
+		"step-invariant expression, in a single split time range": {
+			// The step-invariant expression is evaluated at T=0, so details would have the wrong time range.
+			expr:                 "histogram_quantile(0.5, nonmonotonic_bucket @ end())",
+			start:                24 * time.Hour,
+			end:                  36 * time.Hour,
+			expectedRequestCount: 1,
+			expectedInfos:        []string{infoWithoutDetails},
+		},
+		"step-invariant subquery, in several split time ranges": {
+			expr:                 "max_over_time(histogram_quantile(0.5, nonmonotonic_bucket)[24h:12h] @ end())",
+			start:                0,
+			end:                  48 * time.Hour,
+			expectedRequestCount: 3,
+			expectedInfos:        []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) (1:39)`},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := user.InjectOrgID(t.Context(), "the-user")
+			ctx = querymiddleware.ContextWithParallelismLimiter(ctx, querymiddleware.NewParallelismLimiter(256))
+			ctx, cancel := context.WithTimeoutCause(ctx, 60*time.Second, errors.New("test timed out: this may indicate a deadlock somewhere"))
+			defer cancel()
+
+			logger := log.NewNopLogger()
+
+			// The querier evaluates each request with its own engine, as in production.
+			querierOpts := streamingpromql.NewTestEngineOpts()
+			querierPlanner, err := streamingpromql.NewQueryPlanner(querierOpts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+			require.NoError(t, err)
+			querierEngine, err := streamingpromql.NewEngine(querierOpts, stats.NewQueryMetrics(nil), querierPlanner)
+			require.NoError(t, err)
+			reg := prometheus.NewPedanticRegistry()
+			dispatcher := querier.NewDispatcher(querierEngine, storage, querier.NewRequestMetrics(reg), server.NewServerMetrics(server.Config{Registerer: reg, MetricsNamespace: "cortex"}), &propagation.NoopExtractor{}, logger)
+
+			opts := streamingpromql.NewTestEngineOpts()
+			opts.RangeQuerySplittingAndCaching.SplitEnabled = true
+			planner, err := streamingpromql.NewQueryPlannerWithoutOptimizationPasses(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+			require.NoError(t, err)
+			planner.RegisterQueryPlanOptimizationPass(splitandcache.NewOptimizationPass(true, 24*time.Hour, false, streamingpromql.NewStaticQueryLimitsProvider(), nil, logger))
+			planner.RegisterQueryPlanOptimizationPass(remoteexec.NewOptimizationPass())
+			engine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(nil), planner)
+			require.NoError(t, err)
+
+			var requests atomic.Int64
+			frontend, _ := setupFrontend(t, nil, func(f *Frontend, msg *schedulerpb.FrontendToScheduler) *schedulerpb.SchedulerToFrontend {
+				if msg.Type != schedulerpb.ENQUEUE {
+					return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.ERROR, Error: fmt.Sprintf("scheduler received unexpected message type: %v", msg.Type)}
+				}
+
+				requests.Inc()
+
+				go func() {
+					stream := &collectingQueryResultStream{}
+					dispatcher.HandleProtobuf(user.InjectOrgID(context.Background(), msg.UserID), msg.GetProtobufRequest().Payload, &propagation.MapCarrier{}, stream)
+					err := sendStreamingResponseWithErrorCapture(f, msg.UserID, msg.QueryID, nil, stream.messages...)
+					require.NoError(t, err)
+				}()
+
+				return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.OK}
+			})
+			require.NoError(t, RegisterRemoteExecutionMaterializers(engine, frontend, Config{LookBackDelta: 7 * time.Minute, RemoteExecutionBatchSize: 128, RemoteExecutionSeriesMetadataBatchSize: 128}))
+
+			expr, err := promqlext.NewPromQLParser().ParseExpr(testCase.expr)
+			require.NoError(t, err)
+			request := querymiddleware.NewPrometheusRangeQueryRequest("/api/v1/query_range", nil, testCase.start.Milliseconds(), testCase.end.Milliseconds(), (12 * time.Hour).Milliseconds(), 5*time.Minute, expr, requestoptions.Options{}, nil, "", nil)
+			resp, err := querymiddleware.NewEngineQueryRequestRoundTripperHandler(engine, newTestCodec(), false, logger).Do(ctx, request)
+			require.NoError(t, err)
+
+			require.Equal(t, testCase.expectedRequestCount, requests.Load(), "expected one remote execution request per split time range")
+			promResp, ok := resp.GetPrometheusResponse()
+			require.True(t, ok)
+			require.Equal(t, testCase.expectedInfos, promResp.GetInfos())
+		})
+	}
+}
+
+// collectingQueryResultStream keeps the messages a querier writes, so that they can be sent to the query-frontend.
+type collectingQueryResultStream struct {
+	messages []*frontendv2pb.QueryResultStreamRequest
+}
+
+func (s *collectingQueryResultStream) Write(_ context.Context, request *frontendv2pb.QueryResultStreamRequest) error {
+	// Copy the message, because the querier returns slices in the message to pools after Write returns.
+	encoded, err := proto.Marshal(request)
+	if err != nil {
+		return err
+	}
+
+	decoded := &frontendv2pb.QueryResultStreamRequest{}
+	if err := proto.Unmarshal(encoded, decoded); err != nil {
+		return err
+	}
+
+	s.messages = append(s.messages, decoded)
+	return nil
 }
 
 func TestMQEQueueReservation_OneReservationPerEvaluation(t *testing.T) {

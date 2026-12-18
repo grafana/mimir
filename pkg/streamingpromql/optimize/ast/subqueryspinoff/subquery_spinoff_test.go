@@ -5,6 +5,7 @@ package subqueryspinoff
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -37,6 +38,8 @@ func TestSubquerySpinOff_Correctness(t *testing.T) {
 			metric_b{env="prod", instance="a"}   0+3x300
 			metric_b{env="prod", instance="b"}   0+2x300
 			metric_b{env="dev", instance="a"}    0+4x300
+			nonmonotonic_bucket{le="1"}   0+2x300
+			nonmonotonic_bucket{le="+Inf"} 0+1x300
 	`
 
 	storage := promqltest.LoadedStorage(t, data)
@@ -47,6 +50,7 @@ func TestSubquerySpinOff_Correctness(t *testing.T) {
 	queries := []struct {
 		expr                 string
 		expectSpinOffSuccess bool
+		expectedInfos        []string
 	}{
 		// Eligible for spin-off.
 		{expr: `max_over_time(rate(metric_a[1m])[2h:1m])`, expectSpinOffSuccess: true},
@@ -56,6 +60,14 @@ func TestSubquerySpinOff_Correctness(t *testing.T) {
 		{expr: `min_over_time((metric_b + metric_b)[2h:1m])`, expectSpinOffSuccess: true},
 		// A spun-off subquery alongside a downstream query.
 		{expr: `max_over_time(rate(metric_a[1m])[2h:1m]) + on (env, instance) avg_over_time(metric_b[1h])`, expectSpinOffSuccess: true},
+		// The annotation of the spun-off subquery has the same details, such as sample counts, as without spin-off.
+		{
+			expr:                 `max_over_time(histogram_quantile(0.5, rate(nonmonotonic_bucket[5m]))[2h:1m])`,
+			expectSpinOffSuccess: true,
+			expectedInfos: []string{
+				`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile), from buckets +Inf to +Inf, with a max diff of 0.017, over 120 samples from 1970-01-01T02:11:00Z to 1970-01-01T04:10:00Z (1:39)`,
+			},
+		},
 
 		// Not eligible for spin-off; results must still match.
 		{expr: `min_over_time((metric_b * 2)[2h:1m])`, expectSpinOffSuccess: false}, // Subquery has a single selector, so it's too simple to spin off.
@@ -74,9 +86,14 @@ func TestSubquerySpinOff_Correctness(t *testing.T) {
 
 			ctx := user.InjectOrgID(context.Background(), "tenant-1")
 
-			expected := execInstantQuery(t, ctx, baselineEngine, storage, q.expr, evalTime)
-			actual := execInstantQuery(t, ctx, spinOffEngine, storage, q.expr, evalTime)
+			expected, expectedWarnings, expectedInfos := execInstantQueryWithAnnotations(t, ctx, baselineEngine, storage, q.expr, evalTime)
+			actual, actualWarnings, actualInfos := execInstantQueryWithAnnotations(t, ctx, spinOffEngine, storage, q.expr, evalTime)
 			require.Equal(t, expected, actual)
+			require.Equal(t, expectedWarnings, actualWarnings)
+			require.Equal(t, expectedInfos, actualInfos)
+			if q.expectedInfos != nil {
+				require.Equal(t, q.expectedInfos, actualInfos)
+			}
 
 			successCount := 0
 			noSubqueriesCount := 1
@@ -246,6 +263,22 @@ func execInstantQuery(t *testing.T, ctx context.Context, engine *streamingpromql
 	require.NoError(t, res.Err)
 
 	return res.String()
+}
+
+// execInstantQueryWithAnnotations is like execInstantQuery, but also returns the annotations as rendered for the
+// user, so that they can be compared too.
+func execInstantQueryWithAnnotations(t *testing.T, ctx context.Context, engine *streamingpromql.Engine, queryable storage.Queryable, expr string, ts time.Time) (result string, warnings, infos []string) {
+	q, err := engine.NewInstantQuery(ctx, queryable, nil, expr, ts)
+	require.NoError(t, err)
+	t.Cleanup(q.Close)
+
+	res := q.Exec(ctx)
+	require.NoError(t, res.Err)
+
+	warnings, infos = res.Warnings.AsStrings(expr, 0, 0)
+	slices.Sort(warnings)
+	slices.Sort(infos)
+	return res.String(), warnings, infos
 }
 
 type spinOffEnabledLimits struct{}

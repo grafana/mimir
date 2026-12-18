@@ -108,6 +108,46 @@ message EvaluateQueryResponseEvaluationCompleted {
 }
 
 message Annotations {
+  // warnings and infos are the annotations rendered as strings. Queriers from before typed
+  // annotations only send these, and query-frontends from before typed annotations only read
+  // them, so they are still sent alongside typed. Strings can't be merged, so they are only
+  // used when typed is empty.
   repeated string warnings = 1;
   repeated string infos = 2;
+  repeated Annotation typed = 3 [(gogoproto.nullable) = false];
+}
+
+// Annotation is an annotation in a form that keeps what it needs to be merged with other
+// annotations of the same kind after it is decoded.
+message Annotation {
+  // kind is the name of the AnnotationKind that encoded state, or empty if no registered
+  // kind matched the annotation. Annotations with an empty or unknown kind are decoded from
+  // message, info and position only, and are not merged with other annotations.
+  string kind = 1;
+  // message is the annotation's raw message, as returned by Error().
+  string message = 2;
+  bool info = 3;
+  // position is not set if the position is unknown, or if it can't be used because there is
+  // no single query expression it refers to.
+  AnnotationPosition position = 4;
+  bytes state = 5;
+}
+
+message AnnotationPosition {
+  int64 start = 1;
+  int64 end = 2;
+}
+
+// HistogramQuantileForcedMonotonicityState is the state of the histogram_quantile forced
+// monotonicity AnnotationKind.
+message HistogramQuantileForcedMonotonicityState {
+  int64 minTs = 1;
+  int64 maxTs = 2;
+  double minBucket = 3;
+  double maxBucket = 4;
+  double maxDiff = 5;
+  int64 count = 6;
+  // detailsStripped is true if the annotation is shown without the other fields, because they
+  // were merged from parts that can overlap, such as cached results.
+  bool detailsStripped = 7;
 }

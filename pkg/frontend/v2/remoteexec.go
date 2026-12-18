@@ -399,7 +399,7 @@ func (g *RemoteExecutionGroupEvaluator) tryToReadEvaluationCompleted(ctx context
 		return false, stats.Stats{}, nil
 	}
 
-	combinedAnnotations, overallStats, perNodeStats, perNodeAnnotations := decodeEvaluationCompletedMessage(completion)
+	combinedAnnotations, overallStats, perNodeStats, perNodeAnnotations := decodeEvaluationCompletedMessage(completion, g.logger)
 	g.combinedAnnotations = combinedAnnotations
 	g.perNodeStats = perNodeStats
 	g.perNodeAnnotations = perNodeAnnotations
@@ -864,11 +864,11 @@ func readSeriesMetadata(ctx context.Context, group *RemoteExecutionGroupEvaluato
 	}
 }
 
-func decodeEvaluationCompletedMessage(msg *querierpb.EvaluateQueryResponseEvaluationCompleted) (annotations.Annotations, stats.Stats, map[int64]types.EncodedOperatorEvaluationStats, map[int64]annotations.Annotations) {
-	combinedAnnotations := msg.Annotations.Decode()
+func decodeEvaluationCompletedMessage(msg *querierpb.EvaluateQueryResponseEvaluationCompleted, logger log.Logger) (annotations.Annotations, stats.Stats, map[int64]types.EncodedOperatorEvaluationStats, map[int64]annotations.Annotations) {
+	combinedAnnotations := msg.Annotations.Decode(logger)
 	perNodeAnnotations := make(map[int64]annotations.Annotations, len(msg.PerNodeAnnotations))
 	for nodeIdx, a := range msg.PerNodeAnnotations {
-		perNodeAnnotations[nodeIdx] = a.Decode()
+		perNodeAnnotations[nodeIdx] = a.Decode(logger)
 	}
 
 	return combinedAnnotations, msg.Stats, msg.PerNodeStats, perNodeAnnotations

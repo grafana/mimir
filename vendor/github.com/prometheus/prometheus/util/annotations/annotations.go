@@ -216,7 +216,7 @@ func (e *annoErr) Merge(_ error) error {
 // renderPosition returns the " (line:col)" suffix for an annotation, or an empty
 // string when there is no query to compute it from.
 func renderPosition(pos posrange.PositionRange, query string) string {
-	if query == "" {
+	if query == "" || pos.Start < 0 {
 		return ""
 	}
 	return fmt.Sprintf(" (%s)", pos.StartPosInput(query, 0))
@@ -336,6 +336,8 @@ type histogramQuantileForcedMonotonicityErr struct {
 	minTs, maxTs                  int64
 	minBucket, maxBucket, maxDiff float64
 	count                         int
+
+	detailsStripped bool // See WithoutDetails in annotations_mimir.go.
 }
 
 func (e *histogramQuantileForcedMonotonicityErr) Error() string {
@@ -346,10 +348,7 @@ func (e *histogramQuantileForcedMonotonicityErr) Render(query string) string {
 	if query == "" {
 		return e.Err.Error()
 	}
-	// Allow setting all configurable fields (except count since that is not configurable
-	// by user) to 0 to keep the original message until merging annotations is fully
-	// supported in MQE.
-	if e.minTs == 0 && e.maxTs == 0 && e.minBucket == 0 && e.maxBucket == 0 && e.maxDiff == 0 {
+	if e.detailsStripped {
 		return e.Err.Error() + renderPosition(e.PositionRange, query)
 	}
 	startTime := time.Unix(e.minTs/1000, 0).UTC().Format(time.RFC3339)
@@ -365,10 +364,15 @@ func (e *histogramQuantileForcedMonotonicityErr) Merge(other error) error {
 	o := &histogramQuantileForcedMonotonicityErr{}
 	ok := errors.As(other, &o)
 	if !ok {
-		return e
+		return e.WithoutDetails() // See Error in annotations_mimir.go.
 	}
 	if e.Err.Error() != o.Err.Error() {
 		return e
+	}
+	o = o.clone() // Merge must not change other, see Error in annotations_mimir.go.
+	o.PositionRange = mergedPosition(o.PositionRange, e.PositionRange)
+	if e.detailsStripped || o.detailsStripped {
+		return o.WithoutDetails()
 	}
 	if e.minTs < o.minTs {
 		o.minTs = e.minTs
@@ -509,6 +513,8 @@ type startTimeOverlapErr struct {
 	Err           error
 	metricName    string
 	count         int
+
+	detailsStripped bool // See WithoutDetails in annotations_mimir.go.
 }
 
 func (e *startTimeOverlapErr) Error() string {
@@ -520,7 +526,7 @@ func (e *startTimeOverlapErr) Render(query string) string {
 	if query == "" {
 		return e.Error()
 	}
-	if e.count > 1 {
+	if e.count > 1 && !e.detailsStripped {
 		return fmt.Sprintf("%s (%d occurrences)", e.Error(), e.count) + renderPosition(e.PositionRange, query)
 	}
 	return e.Error() + renderPosition(e.PositionRange, query)
@@ -534,10 +540,15 @@ func (e *startTimeOverlapErr) Merge(other error) error {
 	var o *startTimeOverlapErr
 	ok := errors.As(other, &o)
 	if !ok {
-		return e
+		return e.WithoutDetails() // See Error in annotations_mimir.go.
 	}
 	if e.Err.Error() != o.Err.Error() || e.metricName != o.metricName {
 		return e
+	}
+	o = o.clone() // Merge must not change other, see Error in annotations_mimir.go.
+	o.PositionRange = mergedPosition(o.PositionRange, e.PositionRange)
+	if e.detailsStripped || o.detailsStripped {
+		return o.WithoutDetails()
 	}
 	o.count += e.count
 	return o

@@ -96,5 +96,5 @@ func (s *StepInvariantScalarOperator) Finalize(ctx context.Context) (*types.Oper
 
 	defer inner.Close()
 	stats, err := inner.ExtendStepInvariantToFullRange(s.originalTimeRange)
-	return stats, annos, err
+	return stats, annos.WithoutDetails(), err // See StepInvariantInstantVectorOperator.Finalize.
 }

@@ -609,8 +609,14 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 							},
 						},
 					},
-					[]string{`PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "my_series" (1:20)`},
-					[]string{`PromQL warning: quantile value should be between 0 and 1, got 2 (1:79)`},
+					querierpb.Annotations{
+						Infos:    []string{`PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "my_series" (1:20)`},
+						Warnings: []string{`PromQL warning: quantile value should be between 0 and 1, got 2 (1:79)`},
+						Typed: []querierpb.Annotation{
+							{Message: `PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "my_series"`, Info: true, Position: &querierpb.AnnotationPosition{Start: 19, End: 54}},
+							{Message: `PromQL warning: quantile value should be between 0 and 1, got 2`, Position: &querierpb.AnnotationPosition{Start: 78, End: 79}},
+						},
+					},
 				),
 			},
 			expectedStatusCode:                           "OK",
@@ -660,6 +666,10 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						6: {
 							Infos:    []string{`PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "my_series" (1:20)`},
 							Warnings: []string{`PromQL warning: quantile value should be between 0 and 1, got 2 (1:79)`},
+							Typed: []querierpb.Annotation{
+								{Message: `PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "my_series"`, Info: true, Position: &querierpb.AnnotationPosition{Start: 19, End: 54}},
+								{Message: `PromQL warning: quantile value should be between 0 and 1, got 2`, Position: &querierpb.AnnotationPosition{Start: 78, End: 79}},
+							},
 						},
 					},
 				),
@@ -2183,10 +2193,10 @@ func newBatchedSeriesMetadataMessage(nodeIndex int64, totalSeriesCount int64, se
 }
 
 func newEvaluationCompletedMessage(stats stats.Stats, perNodeStats map[int64]types.EncodedOperatorEvaluationStats) *frontendv2pb.QueryResultStreamRequest {
-	return newEvaluationCompletedMessageWithAnnotations(stats, perNodeStats, nil, nil)
+	return newEvaluationCompletedMessageWithAnnotations(stats, perNodeStats, querierpb.Annotations{})
 }
 
-func newEvaluationCompletedMessageWithAnnotations(stats stats.Stats, perNodeStats map[int64]types.EncodedOperatorEvaluationStats, infos []string, warnings []string) *frontendv2pb.QueryResultStreamRequest {
+func newEvaluationCompletedMessageWithAnnotations(stats stats.Stats, perNodeStats map[int64]types.EncodedOperatorEvaluationStats, annotations querierpb.Annotations) *frontendv2pb.QueryResultStreamRequest {
 	return &frontendv2pb.QueryResultStreamRequest{
 		Data: &frontendv2pb.QueryResultStreamRequest_EvaluateQueryResponse{
 			EvaluateQueryResponse: &querierpb.EvaluateQueryResponse{
@@ -2194,10 +2204,7 @@ func newEvaluationCompletedMessageWithAnnotations(stats stats.Stats, perNodeStat
 					EvaluationCompleted: &querierpb.EvaluateQueryResponseEvaluationCompleted{
 						Stats:        stats,
 						PerNodeStats: perNodeStats,
-						Annotations: querierpb.Annotations{
-							Infos:    infos,
-							Warnings: warnings,
-						},
+						Annotations:  annotations,
 					},
 				},
 			},

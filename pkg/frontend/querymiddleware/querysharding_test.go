@@ -1159,6 +1159,21 @@ func TestQuerySharding_Annotations(t *testing.T) {
 		})
 		storageSeries = append(storageSeries, nss)
 	}
+	// The le="1" bucket grows faster than the le="+Inf" bucket, so histogram_quantile forces
+	// monotonicity at each step.
+	histogramSeriesName := `test_histogram_bucket`
+	doubledFloats := make([]promql.FPoint, 0, len(floats))
+	for _, p := range floats {
+		doubledFloats = append(doubledFloats, promql.FPoint{T: p.T, F: 2 * p.F})
+	}
+	for i := 0; i < numSeries; i++ {
+		for le, points := range map[string][]promql.FPoint{"1": doubledFloats, "+Inf": floats} {
+			storageSeries = append(storageSeries, promql.NewStorageSeries(promql.Series{
+				Metric: labels.FromStrings("__name__", histogramSeriesName, "series", fmt.Sprint(i), "le", le),
+				Floats: points,
+			}))
+		}
+	}
 	queryable := testdatagen.StorageSeriesQueryable(storageSeries)
 
 	const numShards = 8
@@ -1169,6 +1184,8 @@ func TestQuerySharding_Annotations(t *testing.T) {
 		query     string
 		isWarning bool
 		isSharded bool
+		// seriesName is the series that query selects, test_float if empty.
+		seriesName string
 	}
 
 	templates := []template{
@@ -1193,6 +1210,15 @@ func TestQuerySharding_Annotations(t *testing.T) {
 			query:     "sum(rate(%s[1m]))",
 			isWarning: false,
 			isSharded: true,
+		},
+		{
+			// histogram_quantile runs in the query-frontend's engine, and its info has details,
+			// such as the number of samples. The details are different for each split time range,
+			// so the info must not include them, and the info of each split must be the same.
+			query:      "histogram_quantile(0.5, sum by (le) (rate(%s[1m])))",
+			isWarning:  false,
+			isSharded:  true,
+			seriesName: histogramSeriesName,
 		},
 	}
 	for _, template := range templates {
@@ -1222,7 +1248,11 @@ func TestQuerySharding_Annotations(t *testing.T) {
 					includePositionInformationInAnnotations: true,
 				}
 
-				query := fmt.Sprintf(template.query, seriesName)
+				querySeriesName := seriesName
+				if template.seriesName != "" {
+					querySeriesName = template.seriesName
+				}
+				query := fmt.Sprintf(template.query, querySeriesName)
 				req := &PrometheusRangeQueryRequest{
 					path:      "/query_range",
 					start:     0,
@@ -1782,7 +1812,9 @@ func (h *downstreamHandler) Do(ctx context.Context, r MetricsQueryRequest) (Resp
 		qs = r.GetQuery()
 	}
 
-	warnings, infos := res.Warnings.AsStrings(qs, 0, 0)
+	// Like the querier's HTTP API, return annotations without details, so that the middlewares can
+	// merge the responses of several queries by removing copies of the same string.
+	warnings, infos := res.Warnings.WithoutDetails().AsStrings(qs, 0, 0)
 	if len(warnings) > 0 {
 		resp.Warnings = warnings
 	}

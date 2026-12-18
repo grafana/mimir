@@ -129,5 +129,8 @@ func (s *StepInvariantInstantVectorOperator) Finalize(ctx context.Context) (*typ
 
 	defer inner.Close()
 	stats, err := inner.ExtendStepInvariantToFullRange(s.originalTimeRange)
-	return stats, annos, err
+
+	// Details such as sample counts and timestamps would be wrong: the inner expression is evaluated at T=0, and each
+	// split time range (also in separate remote execution requests) uses the same result again.
+	return stats, annos.WithoutDetails(), err
 }
