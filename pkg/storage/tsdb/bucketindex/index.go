@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -66,6 +67,12 @@ func (idx *Index) RemoveBlock(id ulid.ULID) {
 			break
 		}
 	}
+}
+
+// RemoveBlockFunc removes blocks, and their deletion marks (if any), for which fn returns true.
+func (idx *Index) RemoveBlockFunc(fn func(id ulid.ULID) bool) {
+	idx.Blocks = slices.DeleteFunc(idx.Blocks, func(b *Block) bool { return fn(b.ID) })
+	idx.BlockDeletionMarks = slices.DeleteFunc(idx.BlockDeletionMarks, func(m *BlockDeletionMark) bool { return fn(m.ID) })
 }
 
 // Metadata contains metadata about the bucket index.

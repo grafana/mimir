@@ -570,9 +570,8 @@ func computeSplitAndMergeJobs(jobs []*Job) (splitJobs int, mergeJobs int) {
 
 // Concurrently deletes blocks marked for deletion, and removes blocks from index.
 func (c *BlocksCleaner) deleteBlocksMarkedForDeletion(ctx context.Context, idx *bucketindex.Index, userBucket objstore.Bucket, userLogger log.Logger) {
-	blocksToDelete := make([]ulid.ULID, 0, len(idx.BlockDeletionMarks))
-
 	// Collect blocks marked for deletion into buffered channel.
+	blocksToDelete := make([]ulid.ULID, 0, len(idx.BlockDeletionMarks))
 	for _, mark := range idx.BlockDeletionMarks {
 		if time.Since(mark.GetDeletionTime()).Seconds() <= c.cfg.DeletionDelay.Seconds() {
 			continue
@@ -580,7 +579,11 @@ func (c *BlocksCleaner) deleteBlocksMarkedForDeletion(ctx context.Context, idx *
 		blocksToDelete = append(blocksToDelete, mark.ID)
 	}
 
-	var mu sync.Mutex
+	var (
+		mu sync.Mutex
+		// Keeps the set of blocks that were deleted from the bucket.
+		deletedBlocks = make(map[ulid.ULID]struct{}, len(blocksToDelete))
+	)
 
 	// We don't want to return errors from our function, as that would stop ForEach loop early.
 	_ = concurrency.ForEachJob(ctx, len(blocksToDelete), c.cfg.DeleteBlocksConcurrency, func(ctx context.Context, jobIdx int) error {
@@ -592,14 +595,19 @@ func (c *BlocksCleaner) deleteBlocksMarkedForDeletion(ctx context.Context, idx *
 			return nil
 		}
 
-		// Remove the block from the bucket index too.
 		mu.Lock()
-		idx.RemoveBlock(blockID)
+		deletedBlocks[blockID] = struct{}{}
 		mu.Unlock()
 
 		c.blocksCleanedTotal.Inc()
 		level.Info(userLogger).Log("msg", "deleted block marked for deletion", "block", blockID)
 		return nil
+	})
+
+	// Removing blocks from the index in a single pass after all deletions.
+	idx.RemoveBlockFunc(func(id ulid.ULID) bool {
+		_, ok := deletedBlocks[id]
+		return ok
 	})
 }
 
@@ -608,7 +616,6 @@ func (c *BlocksCleaner) deleteBlocksMarkedForDeletion(ctx context.Context, idx *
 func (c *BlocksCleaner) cleanUserPartialBlocks(ctx context.Context, partials map[ulid.ULID]error, idx *bucketindex.Index, partialDeletionCutoffTime time.Time, userBucket objstore.InstrumentedBucket, userLogger log.Logger) {
 	// Collect all blocks with missing meta.json or inconsistent deletion markers.
 	blocks := make([]ulid.ULID, 0, len(partials))
-
 	for blockID, blockErr := range partials {
 		// We can safely delete blocks which are partial because the meta.json is missing. Blocks that are missing deletion-mark.json can
 		// be deleted if they exceed the delay period.
@@ -617,8 +624,12 @@ func (c *BlocksCleaner) cleanUserPartialBlocks(ctx context.Context, partials map
 		}
 	}
 
-	var mu sync.Mutex
-	var partialBlocksWithoutDeletionMarker []ulid.ULID
+	var (
+		mu                                 sync.Mutex
+		partialBlocksWithoutDeletionMarker []ulid.ULID
+		// Keeps the set of blocks that were deleted from the bucket.
+		deletedBlocks = make(map[ulid.ULID]struct{}, len(blocks))
+	)
 
 	// We don't want to return errors from our function, as that would stop ForEach loop early.
 	_ = concurrency.ForEachJob(ctx, len(blocks), c.cfg.DeleteBlocksConcurrency, func(ctx context.Context, jobIdx int) error {
@@ -645,15 +656,20 @@ func (c *BlocksCleaner) cleanUserPartialBlocks(ctx context.Context, partials map
 			return nil
 		}
 
-		// Remove the block from the bucket index too.
 		mu.Lock()
-		idx.RemoveBlock(blockID)
+		deletedBlocks[blockID] = struct{}{}
 		delete(partials, blockID)
 		mu.Unlock()
 
 		c.blocksCleanedTotal.Inc()
 		level.Info(userLogger).Log("msg", "deleted partial block marked for deletion", "block", blockID)
 		return nil
+	})
+
+	// Removing blocks from the index in a single pass after all deletions.
+	idx.RemoveBlockFunc(func(id ulid.ULID) bool {
+		_, ok := deletedBlocks[id]
+		return ok
 	})
 
 	// Check if partial blocks are older than delay period, and mark for deletion
