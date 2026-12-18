@@ -976,7 +976,10 @@ func TestIngester_MimirEngineMigratesPrometheusAtStartup(t *testing.T) {
 	db, err := tsdb.Open(filepath.Join(dir, userID), nil, nil, tsdb.DefaultOptions(), nil)
 	require.NoError(t, err)
 	a := db.Appender(t.Context())
-	_, err = a.Append(0, labels.FromStrings("__name__", "up"), 1000, 1)
+	now := time.Now()
+	_, err = a.Append(0, labels.FromStrings("__name__", "old"), now.Add(-2*time.Hour).UnixMilli(), 1)
+	require.NoError(t, err)
+	_, err = a.Append(0, labels.FromStrings("__name__", "up"), now.UnixMilli(), 1)
 	require.NoError(t, err)
 	require.NoError(t, a.Commit())
 	require.NoError(t, db.Close())
@@ -984,6 +987,7 @@ func TestIngester_MimirEngineMigratesPrometheusAtStartup(t *testing.T) {
 	require.NoError(t, os.WriteFile(offset, []byte(`{"version":1,"partition_id":0,"offset":42}`), 0644))
 	cfg := defaultIngesterTestConfig(t)
 	cfg.BlocksStorageConfig.TSDB.Engine = mimir_tsdb.EngineMimirEngine
+	cfg.BlocksStorageConfig.TSDB.MimirEngineMigrationLookback = time.Hour
 	i, r, err := prepareIngesterWithBlocksStorageAndLimits(t, cfg, defaultLimitsTestConfig(), nil, dir, nil)
 	require.NoError(t, err)
 	startAndWaitHealthy(t, i, r)

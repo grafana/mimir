@@ -5,6 +5,7 @@ package mimirengine
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,10 +20,13 @@ import (
 )
 
 // Count sparse files by allocated bytes and hard links only once.
-func allocated(dir string) int64 {
+func allocated(b *testing.B, dir string) int64 {
 	seen := map[uint64]bool{}
 	var n int64
-	filepath.Walk(dir, func(_ string, f os.FileInfo, err error) error {
+	err := filepath.Walk(dir, func(_ string, f os.FileInfo, err error) error {
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
 		if err == nil && f.Mode().IsRegular() {
 			s := f.Sys().(*syscall.Stat_t)
 			if !seen[s.Ino] {
@@ -32,12 +36,15 @@ func allocated(dir string) int64 {
 		}
 		return nil
 	})
+	if err != nil {
+		b.Errorf("measure migration disk usage: %v", err)
+	}
 	return n
 }
 
 // Sampling can miss peaks shorter than 100ms.
-func trackDisk(dir string) func(*testing.B) {
-	start := allocated(dir)
+func trackDisk(b *testing.B, dir string) func() {
+	start := allocated(b, dir)
 	done := make(chan struct{})
 	result := make(chan int64)
 	go func() {
@@ -47,17 +54,17 @@ func trackDisk(dir string) func(*testing.B) {
 		for {
 			select {
 			case <-t.C:
-				peak = max(peak, allocated(dir))
+				peak = max(peak, allocated(b, dir))
 			case <-done:
 				result <- peak
 				return
 			}
 		}
 	}()
-	return func(b *testing.B) {
+	return func() {
 		close(done)
 		peak := <-result
-		end := allocated(dir)
+		end := allocated(b, dir)
 		b.ReportMetric(float64(start)/1048576, "source-MiB")
 		b.ReportMetric(float64(max(peak, end))/1048576, "peak-MiB")
 		b.ReportMetric(float64(end-start)/1048576, "extra-MiB")
@@ -94,13 +101,17 @@ func BenchmarkMigratePrometheus(b *testing.B) {
 				}
 			}
 			require.NoError(b, db.Close())
-			for _, name := range []string{"TSDB", "Migration"} {
+			cases := []string{"TSDB", "Migration"}
+			if samples == 1560 {
+				cases = append(cases, "MigrationLast3h")
+			}
+			for _, name := range cases {
 				b.Run(name, func(b *testing.B) {
 					for b.Loop() {
 						b.StopTimer()
 						work := b.TempDir()
 						require.NoError(b, os.CopyFS(work, os.DirFS(dir)))
-						stop := trackDisk(work)
+						stop := trackDisk(b, work)
 						b.StartTimer()
 						if name == "TSDB" {
 							db, err := tsdb.Open(work, nil, nil, src, nil)
@@ -108,17 +119,21 @@ func BenchmarkMigratePrometheus(b *testing.B) {
 							db.DisableCompactions()
 							require.NoError(b, db.Compact(b.Context()))
 							b.StopTimer()
-							stop(b)
+							stop()
 							require.EqualValues(b, series, db.Head().NumSeries())
 							require.NoError(b, db.Close())
 						} else {
 							opts := EngineOptions{Checkpoints: true}
-							require.NoError(b, MigratePrometheus(work, "tenant", opts, *src, nil, func() ([]byte, error) { return []byte("{}"), nil }))
+							minTime := int64(math.MinInt64)
+							if name == "MigrationLast3h" {
+								minTime = int64(samples-360) * 30000
+							}
+							require.NoError(b, MigratePrometheus(work, "tenant", opts, *src, minTime, nil, func() ([]byte, error) { return []byte("{}"), nil }))
 							e, err := OpenEngine(work, "tenant", opts)
 							require.NoError(b, err)
 							require.NoError(b, e.Compact(b.Context()))
 							b.StopTimer()
-							stop(b)
+							stop()
 							require.EqualValues(b, series, e.NumSeries())
 							require.NoError(b, e.Abandon())
 						}

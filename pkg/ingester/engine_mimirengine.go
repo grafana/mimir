@@ -58,6 +58,7 @@ func idleEvictionMs(activeIdleTimeout time.Duration) int64 {
 }
 
 type mimirEngineFactory struct {
+	migrationMinTime      int64
 	committedKafkaOffsets func() ([]byte, error)
 }
 
@@ -101,7 +102,7 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 		SecondaryHashFunction:   opts.SecondaryHashFunction,
 	}
 	if !options.checkpointOnCreate {
-		if err := mimirengine.MigratePrometheus(options.dir, userDB.userID, engineOpts, *opts, util_log.SlogFromGoKit(options.logger), f.committedKafkaOffsets); err != nil {
+		if err := mimirengine.MigratePrometheus(options.dir, userDB.userID, engineOpts, *opts, f.migrationMinTime, util_log.SlogFromGoKit(options.logger), f.committedKafkaOffsets); err != nil {
 			return nil, fmt.Errorf("migrate Prometheus TSDB %s: %w", options.dir, err)
 		}
 	}

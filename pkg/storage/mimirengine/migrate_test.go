@@ -3,6 +3,8 @@
 package mimirengine
 
 import (
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,6 +14,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/stretchr/testify/require"
 )
 
@@ -57,14 +60,14 @@ func TestMigratePrometheus(t *testing.T) {
 	opts := EngineOptions{Checkpoints: true, MaxExemplars: 10, OutOfOrderTimeWindowMs: 10000}
 	stale := filepath.Join(dir, ".mimirengine-migration.tmp")
 	require.NoError(t, os.Mkdir(stale, 0700))
-	require.NoError(t, os.WriteFile(filepath.Join(stale, ".migration-owned"), nil, 0600))
+	require.NoError(t, os.WriteFile(stale+".owned", nil, 0600))
 	fail := func() ([]byte, error) { return nil, os.ErrPermission }
-	require.ErrorIs(t, MigratePrometheus(dir, "tenant", opts, *src, nil, fail), os.ErrPermission)
+	require.ErrorIs(t, MigratePrometheus(dir, "tenant", opts, *src, math.MinInt64, nil, fail), os.ErrPermission)
 	require.NoDirExists(t, stale)
 	require.NoDirExists(t, filepath.Join(dir, storeDirName))
 	checkpoint := []byte(`{"kafka-offset.json":42}`)
-	require.NoError(t, MigratePrometheus(dir, "tenant", opts, *src, nil, func() ([]byte, error) { return checkpoint, nil }))
-	require.NoError(t, MigratePrometheus(dir, "tenant", opts, *src, nil, fail))
+	require.NoError(t, MigratePrometheus(dir, "tenant", opts, *src, math.MinInt64, nil, func() ([]byte, error) { return checkpoint, nil }))
+	require.NoError(t, MigratePrometheus(dir, "tenant", opts, *src, math.MinInt64, nil, fail))
 	require.DirExists(t, filepath.Join(dir, "wal"))
 	e, err := OpenEngine(dir, "tenant", opts)
 	require.NoError(t, err)
@@ -91,9 +94,88 @@ func TestMigratePrometheusCorruptWAL(t *testing.T) {
 	require.NoError(t, err)
 	data[7] ^= 1
 	require.NoError(t, os.WriteFile(segment, data, 0600))
-	require.Error(t, MigratePrometheus(dir, "tenant", EngineOptions{}, *tsdb.DefaultOptions(), nil, func() ([]byte, error) { return []byte("{}"), nil }))
+	require.Error(t, MigratePrometheus(dir, "tenant", EngineOptions{}, *tsdb.DefaultOptions(), math.MinInt64, nil, func() ([]byte, error) { return []byte("{}"), nil }))
 	require.NoDirExists(t, filepath.Join(dir, storeDirName))
 	unchanged, err := os.ReadFile(segment)
 	require.NoError(t, err)
 	require.Equal(t, data, unchanged)
+}
+
+func TestMigratePrometheusLookback(t *testing.T) {
+	for _, compact := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compact=%t", compact), func(t *testing.T) {
+			dir := t.TempDir()
+			p := openPrometheus(t, dir, differentialOptions{maxExemplars: 10}, nil)
+			ls := labels.FromStrings("__name__", "up", "job", "test")
+			a := p.Appender(t.Context())
+			for _, ts := range []int64{999, 1000, 1001} {
+				ref, err := a.Append(0, ls, 0, ts, float64(ts), nil, nil, storage.AppendV2Options{})
+				require.NoError(t, err)
+				_, err = a.AppendExemplars(ref, ls, []exemplar.Exemplar{{Labels: labels.FromStrings("trace_id", "abc"), Ts: ts, HasTs: true, Value: float64(ts)}})
+				require.NoError(t, err)
+			}
+			_, err := a.Append(0, labels.FromStrings("__name__", "expired", "old", "only"), 0, 999, 1, nil, nil, storage.AppendV2Options{})
+			require.NoError(t, err)
+			require.NoError(t, a.Commit())
+			if compact {
+				require.NoError(t, p.db.CompactHead(tsdb.NewRangeHead(p.db.Head(), 0, 1000)))
+			}
+			m := labels.MustNewMatcher(labels.MatchRegexp, "__name__", ".+")
+			want := querySamples(t, p, 1000, 2000, nil, m)
+			require.Len(t, want, 1)
+			require.NoError(t, p.Close())
+			src := tsdb.DefaultOptions()
+			src.EnableExemplarStorage = true
+			src.MaxExemplars = 10
+			opts := EngineOptions{MaxExemplars: 10, Checkpoints: true}
+			require.NoError(t, MigratePrometheus(dir, "tenant", opts, *src, 1000, nil, func() ([]byte, error) { return []byte("{}"), nil }))
+			e, err := OpenEngine(dir, "tenant", opts)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, e.Abandon()) })
+			require.Equal(t, want, querySamples(t, e, 0, 2000, nil, m))
+			eq, err := e.ExemplarQuerier(t.Context())
+			require.NoError(t, err)
+			got, err := eq.Select(0, 2000, []*labels.Matcher{m})
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			if compact {
+				// Prometheus skips exemplars below the WAL replay cutoff.
+				require.Len(t, got[0].Exemplars, 1)
+				require.Equal(t, int64(1001), got[0].Exemplars[0].Ts)
+			} else {
+				require.Len(t, got[0].Exemplars, 2)
+				require.Equal(t, int64(1000), got[0].Exemplars[0].Ts)
+			}
+			check := migrationCheck{names: map[string]struct{}{metricNameLabel: {}, "job": {}}, metrics: map[string]struct{}{"up": {}}, series: ls, timestamp: 1000, minTime: 1000, maxTime: 1001, typ: chunkenc.ValFloat, f: 999}
+			require.ErrorContains(t, check.verify(e), "sample mismatch")
+			check.metrics = map[string]struct{}{"wrong": {}}
+			require.ErrorContains(t, check.verify(e), "metric names differ")
+			delete(check.names, "job")
+			require.ErrorContains(t, check.verify(e), "label names differ")
+		})
+	}
+}
+
+func TestMigratePrometheusEmptyWindow(t *testing.T) {
+	dir := t.TempDir()
+	p := openPrometheus(t, dir, differentialOptions{}, nil)
+	a := p.Appender(t.Context())
+	_, err := a.Append(0, labels.FromStrings("__name__", "expired"), 0, 999, 1, nil, nil, storage.AppendV2Options{})
+	require.NoError(t, err)
+	require.NoError(t, a.Commit())
+	require.NoError(t, p.Close())
+	opts := EngineOptions{}
+	require.NoError(t, MigratePrometheus(dir, "tenant", opts, *tsdb.DefaultOptions(), 1000, nil, func() ([]byte, error) { return []byte("{}"), nil }))
+	e, err := OpenEngine(dir, "tenant", opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, e.Abandon()) })
+	require.Zero(t, e.NumSeries())
+	require.True(t, e.Restored())
+}
+
+func TestMigratePrometheusAmbiguousDirectory(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "wal"), 0700))
+	require.NoError(t, os.Mkdir(filepath.Join(dir, storeDirName), 0700))
+	require.ErrorContains(t, MigratePrometheus(dir, "tenant", EngineOptions{}, *tsdb.DefaultOptions(), 0, nil, nil), "empty engine directory")
 }

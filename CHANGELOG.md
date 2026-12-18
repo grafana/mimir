@@ -289,7 +289,7 @@
 * [BUGFIX] Usage-tracker: Don't fail start-up when Kafka reports lost records while loading the snapshot or events. The usage-tracker logs a warning, loads the newest remaining snapshot record if it's recent enough, and stops waiting for events that Kafka lost. #17564
 * [BUGFIX] Querier: Return the same value for a series every time when two samples of the series have the same timestamp but different values and come from different store-gateways, or from ingesters and store-gateways. Previously, the value depended on which response arrived first. #17249
 * [BUGFIX] MQE: Return the input series unchanged from the experimental `info()` function on the query-frontend when the first argument has no metric selectors after optimization and produces no `job` or `instance` labels, as in `info(vector(1))` or `info(metric{a="1", a="2"} or vector(1))`. #17643
-* [FEATURE] Ingester: Add the experimental MimirEngine ingester storage engine with direct Kafka ingestion and snapshot recovery. On first startup, MimirEngine imports existing Prometheus blocks and WAL from a temporary copy and retains the original files. MimirEngine checkpoints tenant heads after startup replay before reporting ready. #17526
+* [FEATURE] Ingester: Add the experimental MimirEngine ingester storage engine with direct Kafka ingestion and snapshot recovery. On first startup, MimirEngine imports existing Prometheus blocks and WAL and retains the original files. Set `-blocks-storage.tsdb.mimirengine-migration-lookback` to limit the imported history. Before reporting ready, the ingester checks the migrated checkpoint and snapshots tenant heads after Kafka replay. #17526
 
 ### Mixin
 

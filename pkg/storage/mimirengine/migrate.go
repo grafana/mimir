@@ -33,33 +33,40 @@ var migrationLimiter = rate.NewLimiter(16<<20, 1<<20)
 
 // MigratePrometheus publishes a complete checkpoint before the first MimirEngine open.
 // An existing engine without a valid snapshot needs Kafka recovery, never the stale TSDB.
-func MigratePrometheus(dir, tenantID string, opts EngineOptions, src tsdb.Options, logger *slog.Logger, offsets func() ([]byte, error)) (err error) {
+func MigratePrometheus(dir, tenantID string, opts EngineOptions, src tsdb.Options, minTime int64, logger *slog.Logger, offsets func() ([]byte, error)) (err error) {
+	// A killed migration may leave its scratch copy behind, including after publishing.
+	const stagingName = ".mimirengine-migration.tmp"
+	tmp := filepath.Join(dir, stagingName)
+	// Keep the marker outside the scratch tree so interrupted cleanup can be retried.
+	marker := tmp + ".owned"
+	cleanup := func() error {
+		if err := os.RemoveAll(tmp); err != nil {
+			return err
+		}
+		return os.Remove(marker)
+	}
+	if info, err := os.Lstat(marker); err == nil {
+		if !info.Mode().IsRegular() || info.Size() != 0 {
+			return errors.New("invalid migration marker")
+		}
+		if err := cleanup(); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
-	// A killed migration may leave its scratch copy behind, including after publishing.
-	const stagingName = ".mimirengine-migration.tmp"
-	tmp := filepath.Join(dir, stagingName)
 	var dirs []string
+	var engineDir string
 	for _, entry := range entries {
 		name := entry.Name()
-		if name == stagingName {
-			if !entry.IsDir() {
-				return fmt.Errorf("expected migration directory %s", name)
-			}
-			if _, err := os.Stat(filepath.Join(tmp, ".migration-owned")); err != nil {
-				return fmt.Errorf("unrecognized migration directory: %w", err)
-			}
-			if err := os.RemoveAll(tmp); err != nil {
-				return err
-			}
-			continue
+		if name == storeDirName || (name == legacyStoreDirName && engineDir == "") {
+			engineDir = name
 		}
-		if name == storeDirName || name == legacyStoreDirName {
-			return nil
-		}
-		if _, err := ulid.Parse(name); err == nil || name == "wal" || name == "wbl" || name == "chunks_head" {
+		if _, err := ulid.ParseStrict(name); err == nil || name == "wal" || name == "wbl" || name == "chunks_head" {
 			if !entry.IsDir() {
 				return fmt.Errorf("expected TSDB directory %s", name)
 			}
@@ -67,6 +74,16 @@ func MigratePrometheus(dir, tenantID string, opts EngineOptions, src tsdb.Option
 		}
 	}
 	if len(dirs) == 0 {
+		return nil
+	}
+	if engineDir != "" {
+		entries, err := os.ReadDir(filepath.Join(dir, engineDir))
+		if err != nil {
+			return err
+		}
+		if len(entries) == 0 {
+			return errors.New("empty engine directory alongside Prometheus data: cannot determine which state to restore")
+		}
 		return nil
 	}
 	migrationMu.Lock()
@@ -90,7 +107,7 @@ func MigratePrometheus(dir, tenantID string, opts EngineOptions, src tsdb.Option
 			return err
 		}
 		source += size
-		if _, err := ulid.Parse(name); err != nil {
+		if _, err := ulid.ParseStrict(name); err != nil {
 			scratch += size
 		}
 	}
@@ -98,15 +115,18 @@ func MigratePrometheus(dir, tenantID string, opts EngineOptions, src tsdb.Option
 	if err != nil {
 		return err
 	}
-	logger.Info("Checking migration space", "write_bytes_per_second", migrationLimiter.Limit(), "source_bytes", source, "scratch_bytes", scratch, "available_bytes", available, "capacity_bytes", capacity)
+	logger.Info("Checking migration space", "min_time_ms", minTime, "write_bytes_per_second", migrationLimiter.Limit(), "source_bytes", source, "scratch_bytes", scratch, "available_bytes", available, "capacity_bytes", capacity)
 	if err := checkMigrationSpace(available, capacity, uint64(source+scratch)); err != nil {
 		return err
 	}
-	if err := os.Mkdir(tmp, 0700); err != nil {
+	if _, err := os.Lstat(tmp); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("cannot use migration scratch directory %s", tmp)
+	}
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, os.RemoveAll(tmp)) }()
-	if err := os.WriteFile(filepath.Join(tmp, ".migration-owned"), nil, 0600); err != nil {
+	defer func() { err = errors.Join(err, cleanup()) }()
+	if err := os.Mkdir(tmp, 0700); err != nil {
 		return err
 	}
 	// Normal recovery can repair WAL and head files. Only immutable block contents can share storage.
@@ -134,11 +154,14 @@ func MigratePrometheus(dir, tenantID string, opts EngineOptions, src tsdb.Option
 	if err != nil {
 		return errors.Join(err, db.Close())
 	}
-	if err := errors.Join(dst.importTSDB(db, reg, budget), db.Close()); err != nil {
+	check := migrationCheck{names: map[string]struct{}{}, metrics: map[string]struct{}{}}
+	if err := errors.Join(dst.importTSDB(db, reg, budget, minTime, &check), db.Close()); err != nil {
 		return errors.Join(err, dst.Abandon())
 	}
 	logger.Info("Compacting imported series", "series", dst.NumSeries(), "elapsed", time.Since(start))
-	if err := dst.Compact(context.Background()); err != nil {
+	// Compaction can log a failed chunk write and continue. Never publish after a failed reservation.
+	compactErr := dst.Compact(context.Background())
+	if err := errors.Join(compactErr, budget.chunkErr); err != nil {
 		return errors.Join(err, dst.Abandon())
 	}
 	checkpoint, err := offsets()
@@ -159,14 +182,24 @@ func MigratePrometheus(dir, tenantID string, opts EngineOptions, src tsdb.Option
 	if err := errors.Join(err, dst.Abandon()); err != nil {
 		return err
 	}
-	logger.Info("Publishing migration checkpoint", "elapsed", time.Since(start), "paced_bytes", budget.bytes)
+	// Keep the checkpoint available for the real open even when periodic snapshots are disabled.
+	opts.Checkpoints = true
+	logger.Info("Checking migration checkpoint", "elapsed", time.Since(start))
+	restored, err := OpenEngine(tmp, tenantID, opts)
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(check.verify(restored), restored.Abandon()); err != nil {
+		return fmt.Errorf("verify migration checkpoint: %w", err)
+	}
+	logger.Info("Publishing migration checkpoint", "label_names", len(check.names), "metric_names", len(check.metrics), "elapsed", time.Since(start), "paced_bytes", budget.bytes)
 	if err = os.Rename(filepath.Join(tmp, storeDirName), filepath.Join(dir, storeDirName)); err != nil {
 		return err
 	}
 	return syncDirectory(dir)
 }
 
-func (e *Engine) importTSDB(db *tsdb.DB, reg *prometheus.Registry, budget *migrationIO) (err error) {
+func (e *Engine) importTSDB(db *tsdb.DB, reg *prometheus.Registry, budget *migrationIO, minTime int64, check *migrationCheck) (err error) {
 	// TSDB can repair a corrupt WAL and still return success. Advancing Kafka offsets would lose the repaired tail.
 	metrics, err := reg.Gather()
 	if err != nil {
@@ -183,7 +216,7 @@ func (e *Engine) importTSDB(db *tsdb.DB, reg *prometheus.Registry, budget *migra
 		}
 	}
 	ctx := context.Background()
-	q, err := db.Querier(math.MinInt64, math.MaxInt64)
+	q, err := db.Querier(minTime, math.MaxInt64)
 	if err != nil {
 		return err
 	}
@@ -192,18 +225,26 @@ func (e *Engine) importTSDB(db *tsdb.DB, reg *prometheus.Registry, budget *migra
 	set := q.Select(ctx, true, nil, all)
 	var pairs [][2]string
 	var it chunkenc.Iterator
-	var written uint64
-	paceChunks := func() error {
-		var total uint64
-		for _, shard := range e.store.shards {
-			files, _ := shard.disk.State()
-			for _, f := range files {
-				total += f.Written
-			}
+	// Reserve in batches so small chunks don't need a filesystem call each.
+	var credit, written int
+	beforeWrite := func(n int) error {
+		if budget.chunkErr != nil {
+			return budget.chunkErr
 		}
-		err := budget.wait(total - written)
-		written = total
-		return err
+		if n > credit {
+			reserve := max(n-credit, 256<<10)
+			if err := budget.wait(uint64(reserve)); err != nil {
+				budget.chunkErr = err
+				return err
+			}
+			credit += reserve
+		}
+		credit -= n
+		written += n
+		return nil
+	}
+	for _, shard := range e.store.shards {
+		shard.disk.BeforeWrite = beforeWrite
 	}
 	for set.Next() {
 		s := set.At()
@@ -217,6 +258,7 @@ func (e *Engine) importTSDB(db *tsdb.DB, reg *prometheus.Registry, budget *migra
 		}
 		// The merged query yields each series in timestamp order, including samples outside the live append window.
 		ls := s.Labels()
+		check.observe(ls, typ, it)
 		ref, created := e.create(ls, ls.Hash(), &pairs, math.MinInt64, false)
 		if !created {
 			return errors.New("duplicate series during TSDB migration")
@@ -258,17 +300,15 @@ func (e *Engine) importTSDB(db *tsdb.DB, reg *prometheus.Registry, budget *migra
 			return err
 		}
 		e.commitTimes(mint, maxt)
-		budget.series++
-		if budget.series%1024 == 0 {
-			if err := paceChunks(); err != nil {
-				return err
-			}
+		if budget.series == 0 {
+			check.minTime, check.maxTime = mint, maxt
+		} else {
+			check.minTime = min(check.minTime, mint)
+			check.maxTime = max(check.maxTime, maxt)
 		}
+		budget.series++
 	}
 	if err := set.Err(); err != nil {
-		return err
-	}
-	if err := paceChunks(); err != nil {
 		return err
 	}
 	budget.logger.Info("Imported TSDB samples", "series", budget.series, "samples", budget.samples, "chunk_bytes", written)
@@ -279,12 +319,18 @@ func (e *Engine) importTSDB(db *tsdb.DB, reg *prometheus.Registry, budget *migra
 	if err != nil {
 		return err
 	}
-	results, err := eq.Select(math.MinInt64, math.MaxInt64, []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, "__name__", ".*")})
+	results, err := eq.Select(minTime, math.MaxInt64, []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, "__name__", ".*")})
 	if err != nil {
 		return err
 	}
 	a := e.Appender(ctx)
 	for _, r := range results {
+		// A recent exemplar can refer to a series whose last sample predates the cutoff.
+		if minTime != math.MinInt64 {
+			if _, ok := e.refOf(r.SeriesLabels, r.SeriesLabels.Hash(), &pairs); !ok {
+				continue
+			}
+		}
 		if _, err := a.AppendExemplars(0, r.SeriesLabels, r.Exemplars); err != nil {
 			return errors.Join(err, a.Rollback())
 		}
@@ -302,6 +348,7 @@ func checkMigrationSpace(available, capacity, needed uint64) error {
 }
 
 type migrationIO struct {
+	chunkErr               error
 	dir                    string
 	logger                 *slog.Logger
 	lastLog                time.Time
@@ -345,7 +392,7 @@ func (w migrationWriter) Write(p []byte) (int, error) {
 
 func (m *migrationIO) stage(tmp, name string, buf []byte) error {
 	dir := m.dir
-	_, blockErr := ulid.Parse(name)
+	_, blockErr := ulid.ParseStrict(name)
 	return filepath.WalkDir(filepath.Join(dir, name), func(path string, d os.DirEntry, err error) (retErr error) {
 		if err != nil {
 			return err

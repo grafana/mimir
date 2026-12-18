@@ -6804,6 +6804,13 @@ tsdb:
   # CLI flag: -blocks-storage.tsdb.engine
   [engine: <string> | default = "prometheus"]
 
+  # (experimental) On first migration from Prometheus to MimirEngine, only
+  # import samples and exemplars from this duration before ingester startup
+  # onward. 0 imports all available history. Changing this setting does not
+  # reimport older data.
+  # CLI flag: -blocks-storage.tsdb.mimirengine-migration-lookback
+  [mimirengine_migration_lookback: <duration> | default = 0s]
+
   # (experimental) How often the mimir engine snapshots each tenant's head while
   # ingesting, paced to use little CPU and disk. After an unclean shutdown, the
   # ingester replays Kafka from the oldest snapshot instead of from the

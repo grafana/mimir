@@ -51,6 +51,12 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expectedErr: bucket.ErrUnsupportedStorageBackend,
 		},
+		"negative MimirEngine migration lookback": {
+			setup: func(cfg *BlocksStorageConfig, _ *activeseries.Config) {
+				cfg.TSDB.MimirEngineMigrationLookback = -time.Hour
+			},
+			expectedErr: errInvalidMigrationLookback,
+		},
 		"should pass with MimirEngine": {
 			setup: func(cfg *BlocksStorageConfig, _ *activeseries.Config) {
 				cfg.TSDB.Engine = "mimir"
