@@ -405,9 +405,9 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		hs.Set(ServiceTimingHeaderName, strings.Join(parts, ", "))
 	}
 
-	// A raw response holds no APIError, so no source can mark it for retry.
-	// Of the raw responses, only a 429 gets the header.
-	if f.cfg.RetryAfterHeader.Enabled && resp.StatusCode == http.StatusTooManyRequests {
+	// A raw response holds no APIError. It has no RetryHint.
+	// The querymiddleware codec reads a 429 with no Content-Type as a full queue. This branch uses the same rule.
+	if f.cfg.RetryAfterHeader.Enabled && resp.StatusCode == http.StatusTooManyRequests && resp.Header.Get("Content-Type") == "" {
 		hs.Set("Retry-After", f.cfg.RetryAfterHeader.Seconds(r.Header.Get("Retry-Attempt")))
 	}
 
