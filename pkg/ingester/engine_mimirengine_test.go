@@ -25,6 +25,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -968,4 +969,27 @@ func TestMimirEngineActiveSeriesCutoff(t *testing.T) {
 			require.Equal(t, []string{"api"}, db.reloadActiveSeriesConfig(asmodel.CustomTrackersConfig{}, nil))
 		})
 	}
+}
+
+func TestIngester_MimirEngineMigratesPrometheusAtStartup(t *testing.T) {
+	dir := t.TempDir()
+	db, err := tsdb.Open(filepath.Join(dir, userID), nil, nil, tsdb.DefaultOptions(), nil)
+	require.NoError(t, err)
+	a := db.Appender(t.Context())
+	_, err = a.Append(0, labels.FromStrings("__name__", "up"), 1000, 1)
+	require.NoError(t, err)
+	require.NoError(t, a.Commit())
+	require.NoError(t, db.Close())
+	offset := filepath.Join(dir, "kafka-offset.json")
+	require.NoError(t, os.WriteFile(offset, []byte(`{"version":1,"partition_id":0,"offset":42}`), 0644))
+	cfg := defaultIngesterTestConfig(t)
+	cfg.BlocksStorageConfig.TSDB.Engine = mimir_tsdb.EngineMimirEngine
+	i, r, err := prepareIngesterWithBlocksStorageAndLimits(t, cfg, defaultLimitsTestConfig(), nil, dir, nil)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+	t.Cleanup(func() { require.NoError(t, services.StopAndAwaitTerminated(context.Background(), i)) })
+	require.EqualValues(t, 1, i.getTSDB(userID).Head().NumSeries())
+	got, ok := ingest.ReadOffsetFile(offset, 0, i.logger)
+	require.True(t, ok)
+	require.EqualValues(t, 42, got)
 }

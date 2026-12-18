@@ -28,6 +28,7 @@ import (
 	"github.com/grafana/mimir/pkg/storage/ingest"
 	"github.com/grafana/mimir/pkg/storage/mimirengine"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
+	util_log "github.com/grafana/mimir/pkg/util/log"
 )
 
 // mimirengineEngine is pkg/storage/mimirengine as a tenantEngine. It writes no Prometheus blocks:
@@ -86,7 +87,7 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 			Help: "Total number of series removed in the head",
 		}),
 	}
-	engine, err := mimirengine.OpenEngine(options.dir, userDB.userID, mimirengine.EngineOptions{
+	engineOpts := mimirengine.EngineOptions{
 		Shards:                  mimirengine.ShardsForSeriesLimit(options.limits.MaxGlobalSeriesPerUser(userDB.userID)),
 		RetentionMs:             opts.RetentionDuration,
 		BlockRangeMs:            opts.MinBlockDuration,
@@ -98,7 +99,13 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 		InitialCheckpoint:       initialCheckpoint,
 		SeriesLifecycleCallback: callback,
 		SecondaryHashFunction:   opts.SecondaryHashFunction,
-	})
+	}
+	if !options.checkpointOnCreate {
+		if err := mimirengine.MigratePrometheus(options.dir, userDB.userID, engineOpts, *opts, util_log.SlogFromGoKit(options.logger), f.committedKafkaOffsets); err != nil {
+			return nil, fmt.Errorf("migrate Prometheus TSDB %s: %w", options.dir, err)
+		}
+	}
+	engine, err := mimirengine.OpenEngine(options.dir, userDB.userID, engineOpts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open MimirEngine: %s: %w", options.dir, err)
 	}
