@@ -51,9 +51,15 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expectedErr: bucket.ErrUnsupportedStorageBackend,
 		},
-		"should fail on unsupported TSDB engine": {
+		"should pass with MimirEngine": {
 			setup: func(cfg *BlocksStorageConfig, _ *activeseries.Config) {
 				cfg.TSDB.Engine = "mimir"
+			},
+			expectedErr: nil,
+		},
+		"should fail on unsupported TSDB engine": {
+			setup: func(cfg *BlocksStorageConfig, _ *activeseries.Config) {
+				cfg.TSDB.Engine = "unknown"
 			},
 			expectedErr: errInvalidEngine,
 		},

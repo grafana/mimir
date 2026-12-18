@@ -347,7 +347,7 @@ func (s *seriesStripe) getTotalAndUpdateMatching(matching []int, matchingNativeH
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	// len(matching) == len(s.activeMatching) by design, and it could be nil
+	// Unused stripes have no counters.
 	for i, a := range s.activeMatching {
 		matching[i] += int(a)
 	}
@@ -442,6 +442,11 @@ func (s *seriesStripe) findAndUpdateOrCreateEntryForSeries(ref storage.SeriesRef
 		return entry.nanos, false
 	}
 
+	// Engines with native active series tracking never insert into these stripes.
+	if s.refs == nil {
+		s.refs = map[storage.SeriesRef]seriesEntry{}
+		s.resetMatchingCounters()
+	}
 	matches := s.matchers.Matches(series)
 	matchesLen := matches.Len()
 
@@ -481,34 +486,27 @@ func (s *seriesStripe) clear() {
 	defer s.mu.Unlock()
 
 	s.oldestEntryTs.Store(0)
-	s.refs = map[storage.SeriesRef]seriesEntry{}
+	s.refs = nil
 	s.active = 0
 	s.activeOTLP = 0
 	s.activeNativeHistograms = 0
 	s.activeNativeHistogramBuckets = 0
-	for i := range s.activeMatching {
-		s.activeMatching[i] = 0
-		s.activeMatchingNativeHistograms[i] = 0
-		s.activeMatchingNativeHistogramBuckets[i] = 0
-	}
+	s.activeMatching = nil
+	s.activeMatchingNativeHistograms = nil
+	s.activeMatchingNativeHistogramBuckets = nil
 }
 
-// initialize assigns matchers and corresponding size activeMatching slices.
 func (s *seriesStripe) initialize(asm *asmodel.Matchers, deleted *deletedSeries, cat *costattribution.ActiveSeriesTracker) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.deleted = deleted
-	s.oldestEntryTs.Store(0)
-	s.refs = map[storage.SeriesRef]seriesEntry{}
-	s.active = 0
-	s.activeOTLP = 0
-	s.activeNativeHistograms = 0
-	s.activeNativeHistogramBuckets = 0
 	s.matchers = asm
-	s.activeMatching = resizeAndClear(len(asm.MatcherNames()), s.activeMatching)
-	s.activeMatchingNativeHistograms = resizeAndClear(len(asm.MatcherNames()), s.activeMatchingNativeHistograms)
-	s.activeMatchingNativeHistogramBuckets = resizeAndClear(len(asm.MatcherNames()), s.activeMatchingNativeHistogramBuckets)
 	s.cat = cat
+}
+
+func (s *seriesStripe) resetMatchingCounters() {
+	n := len(s.matchers.MatcherNames())
+	s.activeMatching = resizeAndClear(n, s.activeMatching)
+	s.activeMatchingNativeHistograms = resizeAndClear(n, s.activeMatchingNativeHistograms)
+	s.activeMatchingNativeHistogramBuckets = resizeAndClear(n, s.activeMatchingNativeHistogramBuckets)
 }
 
 func (s *seriesStripe) incrementMatchingCounters(entry seriesEntry) {
@@ -566,9 +564,9 @@ func (s *seriesStripe) reloadConfig(asm *asmodel.Matchers, cat *costattribution.
 	defer s.mu.Unlock()
 	if matchersChanged {
 		s.matchers = asm
-		s.activeMatching = resizeAndClear(len(asm.MatcherNames()), s.activeMatching)
-		s.activeMatchingNativeHistograms = resizeAndClear(len(asm.MatcherNames()), s.activeMatchingNativeHistograms)
-		s.activeMatchingNativeHistogramBuckets = resizeAndClear(len(asm.MatcherNames()), s.activeMatchingNativeHistogramBuckets)
+		if s.refs != nil {
+			s.resetMatchingCounters()
+		}
 	}
 
 	updateEntryIfMatchersChanged := func(ref storage.SeriesRef, entry seriesEntry, lazyMatches func() asmodel.PreAllocDynamicSlice) {

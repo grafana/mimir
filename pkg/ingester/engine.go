@@ -34,15 +34,16 @@ type tenantEngineFactory interface {
 }
 
 type tenantEngineOpenOptions struct {
-	computeWorkerPool *workerpool.Pool
-	costTracker       *costattribution.ActiveSeriesTracker
-	userDB            *userTSDB
-	dir               string
-	logger            log.Logger
-	registry          prometheus.Registerer
-	tsdb              *tsdb.Options
-	bucket            objstore.Bucket
-	limits            *validation.Overrides
+	computeWorkerPool  *workerpool.Pool
+	costTracker        *costattribution.ActiveSeriesTracker
+	userDB             *userTSDB
+	dir                string
+	logger             log.Logger
+	registry           prometheus.Registerer
+	tsdb               *tsdb.Options
+	bucket             objstore.Bucket
+	limits             *validation.Overrides
+	checkpointOnCreate bool
 }
 
 type tenantEngine interface {
