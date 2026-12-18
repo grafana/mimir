@@ -525,6 +525,31 @@ func TestHandler_ServeHTTP(t *testing.T) {
 			},
 		},
 		{
+			name: "downstream returns a successful response with a 400 status code, no Retry-After header",
+			cfg: HandlerConfig{
+				QueryStatsEnabled: true,
+				RetryAfterHeader:  retryafter.Config{Enabled: true, MinBackoff: 3 * time.Second, MaxBackoff: 8 * time.Second},
+			},
+			request: func() *http.Request {
+				return httptest.NewRequest("GET", "/api/v1/query?query=some_metric&time=42", nil)
+			},
+			downstreamResponse: &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Body:       io.NopCloser(strings.NewReader("bad request")),
+			},
+			expectedStatusCode: 400,
+			expectedParams: url.Values{
+				"query": []string{"some_metric"},
+				"time":  []string{"42"},
+			},
+			expectedMetrics:              8,
+			expectedActivity:             "user:12345 UA: req:GET /api/v1/query query=some_metric&time=42",
+			expectedReadConsistencyLevel: "",
+			assertHeaders: func(t *testing.T, headers http.Header) {
+				assert.Empty(t, headers.Get("Retry-After"))
+			},
+		},
+		{
 			name: "handler with stats enabled, check ServiceTimingHeader",
 			cfg:  HandlerConfig{QueryStatsEnabled: true, MaxBodySize: 1024},
 			request: func() *http.Request {
