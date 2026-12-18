@@ -7610,41 +7610,29 @@ The `memcached` block configures the Memcached-based caching backend. The suppor
 # CLI flag: -<prefix>.memcached.max-idle-connections
 [max_idle_connections: <int> | default = 100]
 
-# (advanced) The maximum number of concurrent asynchronous operations can occur.
+# (advanced) The maximum number of concurrent asynchronous set operations can
+# occur.
 # CLI flag: -<prefix>.memcached.max-async-concurrency
-[max_async_concurrency: <int> | default = 50]
+[max_async_concurrency: <int> | default = 16]
 
-# (advanced) The maximum number of enqueued asynchronous operations allowed.
+# (advanced) The maximum number of batches of multiple items that can be queued.
 # CLI flag: -<prefix>.memcached.max-async-buffer-size
-[max_async_buffer_size: <int> | default = 25000]
+[max_async_buffer_size: <int> | default = 128]
 
-# (experimental) Enable the use of an alternate async queue for writes that
-# batches them for efficiency.
-# CLI flag: -<prefix>.memcached.async-buffer-batch-enabled
-[async_buffer_batch_enabled: <boolean> | default = false]
-
-# (experimental) The maximum number of batches of multiple items that can be
-# queued if the alternate async queue for writes is in use.
-# CLI flag: -<prefix>.memcached.max-queued-batches
-[max_queued_batches: <int> | default = 128]
-
-# (experimental) Number of items within a batch to write to a server in a single
-# network operation if the alternate async queue for writes is in use.
+# (advanced) Number of items within a batch to write to a server in a single
+# network operation.
 # CLI flag: -<prefix>.memcached.max-async-buffer-server-batch-size
-[max_async_buffer_server_batch_size: <int> | default = 64]
+[max_async_buffer_server_batch_size: <int> | default = 32]
 
-# (experimental) Number of items to batch before flushing if the alternate async
-# queue for writes is in use.
+# (advanced) Number of items to batch before flushing.
 # CLI flag: -<prefix>.memcached.max-async-buffer-batch-items
 [max_async_buffer_batch_items: <int> | default = 1024]
 
-# (experimental) Size of items to batch before flushing if the alternate async
-# queue for writes is in use.
+# (advanced) Size of items to batch before flushing.
 # CLI flag: -<prefix>.memcached.max-async-buffer-batch-size
 [max_async_buffer_batch_size: <int> | default = 16777216]
 
-# (experimental) Max age of items to batch before flushing if the alternate
-# async queue for writes is in use.
+# (advanced) Max age of items to batch before flushing.
 # CLI flag: -<prefix>.memcached.max-async-buffer-batch-age
 [max_async_buffer_batch_age: <duration> | default = 1s]
 
