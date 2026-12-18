@@ -190,6 +190,7 @@
 * [ENHANCEMENT] Store-gateway: Reduce the memory usage and garbage collection pressure of loaded sparse index-headers. #16266
 * [ENHANCEMENT] Compactor: Use the last tenant list for blocks cleanup when listing the bucket is slow or fails. #17335
 * [ENHANCEMENT] Mimirtool: `mimirtool runtime-config validate` now accepts Mimir flags after `--`. #17439
+* [ENHANCEMENT] kafkatool: Add the `--read-compartment` and `--write-compartment` flags, which resolve the compartment ID placeholders in the topic and in the Kafka address and SASL credentials the same way Mimir does.
 * [ENHANCEMENT] Ruler: Leave the ring before stopping rule evaluation on shutdown, and add the experimental `-ruler.shutdown-handover-period` flag to keep evaluating for a while after leaving the ring, so no evaluation is skipped while other rulers take over the rule groups. Disabled (`0`) by default. #17284
 * [ENHANCEMENT] Ingester: Add the experimental `-ingester.log-series-with-floats-and-histograms` flag. When enabled, the ingester logs at info level the tenant and labels of series in write requests that have both float samples and native histograms, sampled according to `-ingester.error-sample-rate`. #17504
 * [ENHANCEMENT] All: Reduce the CPU time that YAML encoding uses, for example in the ruler list rules API. #17522

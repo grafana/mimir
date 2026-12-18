@@ -6,6 +6,15 @@ Build it with `go build .` in this directory.
 
 Every command needs `--kafka-address` (e.g. `localhost:9092`). For authenticated clusters, also pass `--kafka-sasl-username` and `--kafka-sasl-password`. Run any command with `--help` to see its flags.
 
+## Compartments
+
+With compartments, pass the same templated `--topic`, `--kafka-address` and SASL values as Mimir, and select the compartment with `--read-compartment` (replaces `<read-compartment-id>` in the topic) and `--write-compartment` (replaces `<write-compartment-id>` in the address and SASL flags):
+
+```bash
+./kafkatool --kafka-address 'agent-wc-<write-compartment-id>:9092' --write-compartment 1 \
+  offsets list --topic 'ingest-rc-<read-compartment-id>' --read-compartment 2
+```
+
 ## Examples
 
 List topics and a topic's partition leaders:

@@ -13,6 +13,8 @@ import (
 
 // ConsumerGroupCommand manages Kafka consumer groups.
 type ConsumerGroupCommand struct {
+	topicResolver
+
 	getKafkaClient func() *kgo.Client
 	printer        Printer
 
@@ -69,6 +71,10 @@ func (c *ConsumerGroupCommand) listOffsets(_ *kingpin.ParseContext) error {
 }
 
 func (c *ConsumerGroupCommand) commitOffset(_ *kingpin.ParseContext) error {
+	if err := c.resolveTopic(&c.topic); err != nil {
+		return err
+	}
+
 	client := c.getKafkaClient()
 	adm := kadm.NewClient(client)
 
@@ -77,6 +83,10 @@ func (c *ConsumerGroupCommand) commitOffset(_ *kingpin.ParseContext) error {
 }
 
 func (c *ConsumerGroupCommand) copyOffset(_ *kingpin.ParseContext) error {
+	if err := c.resolveTopic(&c.topic); err != nil {
+		return err
+	}
+
 	client := c.getKafkaClient()
 	adm := kadm.NewClient(client)
 
@@ -96,6 +106,10 @@ func (c *ConsumerGroupCommand) copyOffset(_ *kingpin.ParseContext) error {
 }
 
 func (c *ConsumerGroupCommand) deleteOffset(_ *kingpin.ParseContext) error {
+	if err := c.resolveTopic(&c.topic); err != nil {
+		return err
+	}
+
 	client := c.getKafkaClient()
 	adm := kadm.NewClient(client)
 
