@@ -483,6 +483,32 @@ func TestHandler_ServeHTTP(t *testing.T) {
 			},
 		},
 		{
+			name: "downstream returns a successful response with a JSON 429, no Retry-After header",
+			cfg: HandlerConfig{
+				QueryStatsEnabled: true,
+				RetryAfterHeader:  retryafter.Config{Enabled: true, MinBackoff: 3 * time.Second, MaxBackoff: 8 * time.Second},
+			},
+			request: func() *http.Request {
+				return httptest.NewRequest("GET", "/api/v1/query?query=some_metric&time=42", nil)
+			},
+			downstreamResponse: &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"status":"error","errorType":"too_many_requests","error":"limit reached"}`)),
+			},
+			expectedStatusCode: 429,
+			expectedParams: url.Values{
+				"query": []string{"some_metric"},
+				"time":  []string{"42"},
+			},
+			expectedMetrics:              8,
+			expectedActivity:             "user:12345 UA: req:GET /api/v1/query query=some_metric&time=42",
+			expectedReadConsistencyLevel: "",
+			assertHeaders: func(t *testing.T, headers http.Header) {
+				assert.Empty(t, headers.Get("Retry-After"))
+			},
+		},
+		{
 			name: "downstream returns a successful response with a 503 status code, no Retry-After header",
 			cfg: HandlerConfig{
 				QueryStatsEnabled: true,
