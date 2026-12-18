@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -100,23 +101,20 @@ func MigratePrometheus(dir, tenantID string, opts EngineOptions, src tsdb.Option
 			logger.Info("TSDB migration finished", "duration", time.Since(start))
 		}
 	}()
-	var source, scratch int64
+	var source int64
 	for _, name := range dirs {
 		size, err := fileutil.DirSize(filepath.Join(dir, name))
 		if err != nil {
 			return err
 		}
 		source += size
-		if _, err := ulid.ParseStrict(name); err != nil {
-			scratch += size
-		}
 	}
 	available, capacity, err := migrationSpace(dir)
 	if err != nil {
 		return err
 	}
-	logger.Info("Checking migration space", "min_time_ms", minTime, "write_bytes_per_second", migrationLimiter.Limit(), "source_bytes", source, "scratch_bytes", scratch, "available_bytes", available, "capacity_bytes", capacity)
-	if err := checkMigrationSpace(available, capacity, uint64(source+scratch)); err != nil {
+	logger.Info("Checking migration space", "min_time_ms", minTime, "write_bytes_per_second", migrationLimiter.Limit(), "source_bytes", source, "available_bytes", available, "capacity_bytes", capacity)
+	if err := checkMigrationSpace(available, capacity, uint64(source)); err != nil {
 		return err
 	}
 	if _, err := os.Lstat(tmp); !errors.Is(err, os.ErrNotExist) {
@@ -129,12 +127,10 @@ func MigratePrometheus(dir, tenantID string, opts EngineOptions, src tsdb.Option
 	if err := os.Mkdir(tmp, 0700); err != nil {
 		return err
 	}
-	// Normal recovery can repair WAL and head files. Only immutable block contents can share storage.
 	budget := &migrationIO{dir: dir, logger: logger, lastLog: time.Now()}
-	buf := make([]byte, migrationLimiter.Burst())
 	for _, name := range dirs {
 		logger.Info("Staging TSDB directory", "directory", name)
-		if err := budget.stage(tmp, name, buf); err != nil {
+		if err := budget.stage(tmp, name); err != nil {
 			return err
 		}
 	}
@@ -390,7 +386,7 @@ func (w migrationWriter) Write(p []byte) (int, error) {
 	return w.out.Write(p)
 }
 
-func (m *migrationIO) stage(tmp, name string, buf []byte) error {
+func (m *migrationIO) stage(tmp, name string) error {
 	dir := m.dir
 	_, blockErr := ulid.ParseStrict(name)
 	return filepath.WalkDir(filepath.Join(dir, name), func(path string, d os.DirEntry, err error) (retErr error) {
@@ -408,7 +404,10 @@ func (m *migrationIO) stage(tmp, name string, buf []byte) error {
 		if !d.Type().IsRegular() {
 			return fmt.Errorf("unexpected file in TSDB: %s", rel)
 		}
-		if blockErr == nil && (d.Name() == "index" || filepath.Base(filepath.Dir(path)) == "chunks") {
+		// Prometheus appends to new WAL, WBL and head chunk segments. Repair replaces
+		// or unlinks entries in the staging directory without modifying existing segments.
+		_, segmentErr := strconv.ParseUint(d.Name(), 10, 64)
+		if segmentErr == nil || (blockErr == nil && d.Name() == "index") {
 			return os.Link(path, dst)
 		}
 		in, err := os.Open(path)
@@ -421,7 +420,7 @@ func (m *migrationIO) stage(tmp, name string, buf []byte) error {
 			return err
 		}
 		defer func() { retErr = errors.Join(retErr, out.Close()) }()
-		_, err = io.CopyBuffer(migrationWriter{out, m}, struct{ io.Reader }{in}, buf)
+		_, err = io.Copy(migrationWriter{out, m}, in)
 		return err
 	})
 }

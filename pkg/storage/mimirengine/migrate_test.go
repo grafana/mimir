@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -81,6 +82,31 @@ func TestMigratePrometheus(t *testing.T) {
 	require.Equal(t, []exemplar.QueryResult{{SeriesLabels: ls, Exemplars: []exemplar.Exemplar{ex}}}, got)
 }
 
+func TestMigrationStagesSegmentsWithoutCopying(t *testing.T) {
+	dir := t.TempDir()
+	tmp := t.TempDir()
+	budget := migrationIO{dir: dir, lastLog: time.Now()}
+	for _, name := range []string{"wal", "wbl", "chunks_head"} {
+		paths := []string{filepath.Join(name, "00000001")}
+		if name == "wal" {
+			paths = append(paths, filepath.Join(name, "checkpoint.00000000", "00000000"))
+		}
+		for _, path := range paths {
+			require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, path)), 0700))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, path), []byte("segment"), 0600))
+		}
+		require.NoError(t, budget.stage(tmp, name))
+		for _, path := range paths {
+			src, err := os.Stat(filepath.Join(dir, path))
+			require.NoError(t, err)
+			dst, err := os.Stat(filepath.Join(tmp, path))
+			require.NoError(t, err)
+			require.True(t, os.SameFile(src, dst))
+		}
+	}
+	require.Zero(t, budget.bytes)
+}
+
 func TestMigratePrometheusCorruptWAL(t *testing.T) {
 	dir := t.TempDir()
 	p := openPrometheus(t, dir, differentialOptions{}, nil)
@@ -92,11 +118,18 @@ func TestMigratePrometheusCorruptWAL(t *testing.T) {
 	segment := filepath.Join(dir, "wal", "00000000")
 	data, err := os.ReadFile(segment)
 	require.NoError(t, err)
+	// Repair deletes subsequent segments and replaces the damaged segment.
+	next := filepath.Join(dir, "wal", "00000001")
+	require.NoError(t, os.WriteFile(next, data, 0600))
 	data[7] ^= 1
 	require.NoError(t, os.WriteFile(segment, data, 0600))
-	require.Error(t, MigratePrometheus(dir, "tenant", EngineOptions{}, *tsdb.DefaultOptions(), math.MinInt64, nil, func() ([]byte, error) { return []byte("{}"), nil }))
+	require.ErrorContains(t, MigratePrometheus(dir, "tenant", EngineOptions{}, *tsdb.DefaultOptions(), math.MinInt64, nil, func() ([]byte, error) { return []byte("{}"), nil }), "refusing to migrate repaired TSDB")
 	require.NoDirExists(t, filepath.Join(dir, storeDirName))
 	unchanged, err := os.ReadFile(segment)
+	require.NoError(t, err)
+	require.Equal(t, data, unchanged)
+	data[7] ^= 1
+	unchanged, err = os.ReadFile(next)
 	require.NoError(t, err)
 	require.Equal(t, data, unchanged)
 }
@@ -164,6 +197,9 @@ func TestMigratePrometheusEmptyWindow(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, a.Commit())
 	require.NoError(t, p.Close())
+	segment := filepath.Join(dir, "wal", "00000000")
+	original, err := os.ReadFile(segment)
+	require.NoError(t, err)
 	opts := EngineOptions{}
 	require.NoError(t, MigratePrometheus(dir, "tenant", opts, *tsdb.DefaultOptions(), 1000, nil, func() ([]byte, error) { return []byte("{}"), nil }))
 	e, err := OpenEngine(dir, "tenant", opts)
@@ -171,6 +207,10 @@ func TestMigratePrometheusEmptyWindow(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, e.Abandon()) })
 	require.Zero(t, e.NumSeries())
 	require.True(t, e.Restored())
+	unchanged, err := os.ReadFile(segment)
+	require.NoError(t, err)
+	require.Equal(t, original, unchanged)
+	require.NoFileExists(t, filepath.Join(dir, "wal", "00000001"))
 }
 
 func TestMigratePrometheusAmbiguousDirectory(t *testing.T) {
