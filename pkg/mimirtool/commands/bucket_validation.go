@@ -105,7 +105,7 @@ func (b *BucketValidationCommand) Register(app *kingpin.Application, _ EnvVarNam
 	bvCmd.Flag("prefix", "Path prefix to use for test objects in object store").Default("tenant").StringVar(&b.prefix)
 	bvCmd.Flag("retries-on-error", "Number of times we want to retry if object store returns error").Default("3").IntVar(&b.retriesOnError)
 	bvCmd.Flag("bucket-config", "The CLI args to configure a storage bucket").StringVar(&b.bucketConfig)
-	b.compartment.RegisterKingpin(bvCmd, compartment.FlagUsage)
+	b.compartment.RegisterBucketKingpin(bvCmd)
 	bvCmd.Flag("bucket-config-help", "Help text explaining how to use the -bucket-config parameter").BoolVar(&b.bucketConfigHelp)
 }
 

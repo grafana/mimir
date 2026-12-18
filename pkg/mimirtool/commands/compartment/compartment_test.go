@@ -58,3 +58,35 @@ func TestFlag_ResolveBucket(t *testing.T) {
 		}
 	})
 }
+
+func TestFlag_ResolveBucket_Mappings(t *testing.T) {
+	const bucketArgs = "-s3.bucket-name=blocks-<read-compartment-id>"
+
+	t.Run("maps the generated name", func(t *testing.T) {
+		c, cfg := parse(t, "-backend=s3", bucketArgs, "-compartment=0", "-bucket-name-mappings=blocks-0:blocks,blocks-9:other")
+		got, err := c.ResolveBucket(cfg)
+		require.NoError(t, err)
+		require.Equal(t, "blocks", got.BucketName())
+	})
+
+	t.Run("compartments without a mapping keep the generated name", func(t *testing.T) {
+		c, cfg := parse(t, "-backend=s3", bucketArgs, "-compartment=1", "-bucket-name-mappings=blocks-0:blocks")
+		got, err := c.ResolveBucket(cfg)
+		require.NoError(t, err)
+		require.Equal(t, "blocks-1", got.BucketName())
+	})
+
+	t.Run("requires compartment", func(t *testing.T) {
+		c, cfg := parse(t, "-backend=s3", bucketArgs, "-bucket-name-mappings=blocks-0:blocks")
+		_, err := c.ResolveBucket(cfg)
+		require.ErrorContains(t, err, "requires --compartment")
+	})
+
+	t.Run("rejects invalid entries", func(t *testing.T) {
+		for _, m := range []string{"blocks-0", "blocks-0:", ":blocks", "blocks-0:a,blocks-0:b"} {
+			c, cfg := parse(t, "-backend=s3", bucketArgs, "-compartment=0", "-bucket-name-mappings="+m)
+			_, err := c.ResolveBucket(cfg)
+			require.ErrorContains(t, err, "invalid --bucket-name-mappings entry", m)
+		}
+	})
+}
