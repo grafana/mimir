@@ -29,7 +29,7 @@ Entries should include a reference to the Pull Request that introduced the chang
 
 ## main / unreleased
 
-
+* [ENHANCEMENT] KEDA autoscaling: add `kedaAutoscaling.authentication.kind` and `kedaAutoscaling.authentication.name` so that the triggers can reference an existing `ClusterTriggerAuthentication`, which shares one credential across Mimir namespaces. With `kind: ClusterTriggerAuthentication`, the chart does not render its `TriggerAuthentication`. The defaults keep the current output. #16927
 
 ## 6.3.0
 
