@@ -65,3 +65,24 @@ eval range from 0m to 2m step 1m histogram_quantiles(histogram, "q", scalar(quan
   expect fail
 
 clear
+
+# Matcher propagation must not narrow selectors on the le label or on the destination label through
+# histogram_quantiles, as it removes le and sets the destination label to the quantile.
+load 5m
+  propagate_bucket{job="a", le="0.5"}  1
+  propagate_bucket{job="a", le="1"}    4
+  propagate_bucket{job="a", le="+Inf"} 5
+  propagate_cap{job="a"}               1
+  propagate_quantile{job="a", q="0.5"} 1
+
+eval instant at 0 histogram_quantiles(propagate_bucket, "q", 0.1) * on(job, le) propagate_cap{job="a", le!="0.5"}
+  {job="a"} 0.25
+
+eval instant at 0 histogram_quantiles(propagate_bucket, "q", 0.5) * on(job, q) propagate_quantile{job="a", q="0.5"}
+  {job="a", q="0.5"} 0.75
+
+eval instant at 0 propagate_quantile{job="a", q="0.5"} / on(job, q) histogram_quantiles(propagate_bucket, "q", 0.5)
+  {job="a", q="0.5"} 1.3333333333333333
+
+eval instant at 0 histogram_quantiles(propagate_bucket{job="a", q=""}, "q", 0.5) * on(job, q) propagate_quantile
+  {job="a", q="0.5"} 0.75
