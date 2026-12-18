@@ -1047,49 +1047,82 @@ func TestRingBuffer_CountUntil(t *testing.T) {
 	}
 }
 
-func TestRingBuffer_CountBetween(t *testing.T) {
-
-	fbuff := &fPointRingBufferWrapper{NewFPointRingBuffer(limiter.NewUnlimitedMemoryConsumptionTracker(context.Background()))}
-	hbuff := &hPointRingBufferWrapper{NewHPointRingBuffer(limiter.NewUnlimitedMemoryConsumptionTracker(context.Background()))}
-
-	// Should work with empty buffer.
-	for _, tc := range []struct{ minT, maxT int64 }{{0, 0}, {0, 100}} {
-		require.Zero(t, fbuff.CountBetween(tc.minT, tc.maxT))
-		require.Zero(t, hbuff.CountBetween(tc.minT, tc.maxT))
-	}
-
-	// append dummy points at these timestamps
+// appendPointsForCountTests appends points at timestamps 10, 20, 30 and 40 to both buffers.
+// If wrapped is true, the points wrap around the end of each buffer's underlying slice, so that
+// searches must handle points that are not stored in order in the underlying slice.
+func appendPointsForCountTests(t *testing.T, fbuff *FPointRingBuffer, hbuff *HPointRingBuffer, wrapped bool) {
 	h := &histogram.FloatHistogram{}
-	for _, ts := range []int64{10, 20, 30, 40} {
-		mustAppend(t, fbuff, promql.FPoint{T: ts})
-		mustAppend(t, hbuff, promql.HPoint{T: ts, H: h})
+	timestamps := []int64{10, 20, 30, 40}
+
+	if wrapped {
+		// Fill a buffer of capacity 4, discard the first two points, then append the last two points into the
+		// freed space at the start of the underlying slice.
+		for _, ts := range []int64{1, 2, 10, 20} {
+			require.NoError(t, fbuff.Append(promql.FPoint{T: ts}))
+			require.NoError(t, hbuff.Append(promql.HPoint{T: ts, H: h}))
+		}
+
+		fbuff.DiscardPointsAtOrBefore(2)
+		hbuff.DiscardPointsAtOrBefore(2)
+		timestamps = []int64{30, 40}
 	}
 
-	// Test input/output on populated ring buffers
-	tcs := []struct {
-		minT, maxT int64
-		expected   int
-	}{
-		{0, 0, 0},
-		{0, 100, 4},
-		{0, 40, 4},
-		{9, 40, 4},
-		{10, 40, 3},
-		{5, 10, 1},
-		{5, 20, 2},
-		{15, 20, 1},
-		{31, 40, 1},
-		{40, 40, 0},
-		{41, 100, 0},
+	for _, ts := range timestamps {
+		require.NoError(t, fbuff.Append(promql.FPoint{T: ts}))
+		require.NoError(t, hbuff.Append(promql.HPoint{T: ts, H: h}))
 	}
 
-	for _, tc := range tcs {
-		t.Run(fmt.Sprintf("fpoint %v-%v", tc.minT, tc.maxT), func(t *testing.T) {
-			require.Equal(t, tc.expected, fbuff.CountBetween(tc.minT, tc.maxT))
-		})
+	if wrapped {
+		require.Greater(t, fbuff.firstIndex+fbuff.size, len(fbuff.points), "expected points to wrap around the end of the underlying slice")
+		require.Greater(t, hbuff.firstIndex+hbuff.size, len(hbuff.points), "expected points to wrap around the end of the underlying slice")
+	}
+}
 
-		t.Run(fmt.Sprintf("hpoint %v-%v", tc.minT, tc.maxT), func(t *testing.T) {
-			require.Equal(t, tc.expected, hbuff.CountBetween(tc.minT, tc.maxT))
+func TestRingBuffer_CountBetween(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wrapped=%v", wrapped), func(t *testing.T) {
+			fbuff := &fPointRingBufferWrapper{NewFPointRingBuffer(limiter.NewUnlimitedMemoryConsumptionTracker(context.Background()))}
+			hbuff := &hPointRingBufferWrapper{NewHPointRingBuffer(limiter.NewUnlimitedMemoryConsumptionTracker(context.Background()))}
+
+			// Should work with empty buffer.
+			for _, tc := range []struct{ minT, maxT int64 }{{0, 0}, {0, 100}} {
+				require.Zero(t, fbuff.CountBetween(tc.minT, tc.maxT))
+				require.Zero(t, hbuff.CountBetween(tc.minT, tc.maxT))
+			}
+
+			appendPointsForCountTests(t, fbuff.FPointRingBuffer, hbuff.HPointRingBuffer, wrapped)
+
+			// Test input/output on populated ring buffers
+			tcs := []struct {
+				minT, maxT int64
+				expected   int
+			}{
+				{0, 0, 0},
+				{0, 100, 4},
+				{0, 40, 4},
+				{9, 40, 4},
+				{10, 40, 3},
+				{5, 10, 1},
+				{5, 20, 2},
+				{15, 20, 1},
+				{20, 30, 1},
+				{25, 35, 1},
+				{31, 40, 1},
+				{39, 100, 1},
+				{40, 40, 0},
+				{41, 100, 0},
+				{50, 20, 0}, // minT after maxT.
+			}
+
+			for _, tc := range tcs {
+				t.Run(fmt.Sprintf("fpoint %v-%v", tc.minT, tc.maxT), func(t *testing.T) {
+					require.Equal(t, tc.expected, fbuff.CountBetween(tc.minT, tc.maxT))
+				})
+
+				t.Run(fmt.Sprintf("hpoint %v-%v", tc.minT, tc.maxT), func(t *testing.T) {
+					require.Equal(t, tc.expected, hbuff.CountBetween(tc.minT, tc.maxT))
+				})
+			}
 		})
 	}
 }
@@ -1122,31 +1155,37 @@ func TestHPointRingBuffer_EquivalentFloatSampleCountUntil(t *testing.T) {
 }
 
 func TestHPointRingBuffer_EquivalentFloatSampleCountBetween(t *testing.T) {
-	buff := &hPointRingBufferWrapper{NewHPointRingBuffer(limiter.NewUnlimitedMemoryConsumptionTracker(context.Background()))}
+	for _, wrapped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wrapped=%v", wrapped), func(t *testing.T) {
+			// Only buff is checked: fbuff is filled because appendPointsForCountTests fills both kinds of buffer.
+			fbuff := NewFPointRingBuffer(limiter.NewUnlimitedMemoryConsumptionTracker(context.Background()))
+			buff := &hPointRingBufferWrapper{NewHPointRingBuffer(limiter.NewUnlimitedMemoryConsumptionTracker(context.Background()))}
 
-	// Should work with empty buffer.
-	require.Zero(t, buff.EquivalentFloatSampleCountBetween(0, 0))
-	require.Zero(t, buff.EquivalentFloatSampleCountBetween(0, 100))
+			// Should work with empty buffer.
+			require.Zero(t, buff.EquivalentFloatSampleCountBetween(0, 0))
+			require.Zero(t, buff.EquivalentFloatSampleCountBetween(0, 100))
 
-	h := &histogram.FloatHistogram{}
-	mustAppend(t, buff, promql.HPoint{T: 10, H: h})
-	mustAppend(t, buff, promql.HPoint{T: 20, H: h})
-	mustAppend(t, buff, promql.HPoint{T: 30, H: h})
-	mustAppend(t, buff, promql.HPoint{T: 40, H: h})
+			appendPointsForCountTests(t, fbuff, buff.HPointRingBuffer, wrapped)
 
-	equivalentSampleCount := EquivalentFloatSampleCount(h)
+			equivalentSampleCount := EquivalentFloatSampleCount(&histogram.FloatHistogram{})
 
-	require.Equal(t, 0*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(0, 0))
-	require.Equal(t, 4*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(0, 100))
-	require.Equal(t, 4*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(0, 40))
-	require.Equal(t, 4*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(9, 40))
-	require.Equal(t, 3*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(10, 40))
-	require.Equal(t, 1*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(5, 10))
-	require.Equal(t, 2*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(5, 20))
-	require.Equal(t, 1*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(15, 20))
-	require.Equal(t, 1*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(31, 40))
-	require.Equal(t, 0*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(40, 40))
-	require.Equal(t, 0*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(41, 100))
+			require.Equal(t, 0*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(0, 0))
+			require.Equal(t, 4*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(0, 100))
+			require.Equal(t, 4*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(0, 40))
+			require.Equal(t, 4*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(9, 40))
+			require.Equal(t, 3*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(10, 40))
+			require.Equal(t, 1*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(5, 10))
+			require.Equal(t, 2*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(5, 20))
+			require.Equal(t, 1*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(15, 20))
+			require.Equal(t, 1*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(20, 30))
+			require.Equal(t, 1*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(25, 35))
+			require.Equal(t, 1*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(31, 40))
+			require.Equal(t, 1*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(39, 100))
+			require.Equal(t, 0*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(40, 40))
+			require.Equal(t, 0*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(41, 100))
+			require.Equal(t, 0*equivalentSampleCount, buff.EquivalentFloatSampleCountBetween(50, 20)) // minT after maxT.
+		})
+	}
 }
 
 func TestRingBuffer_CountAndLast(t *testing.T) {

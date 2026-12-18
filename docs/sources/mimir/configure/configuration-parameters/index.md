@@ -1035,15 +1035,19 @@ retry_after_header:
   [enabled: <boolean> | default = true]
 
   # (advanced) Minimum duration of the Retry-After HTTP header in responses to
-  # 429/5xx errors. Must be greater than or equal to 1s. Backoff is calculated
-  # as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either
-  # direction. RetryAttempt is the value of the Retry-Attempt HTTP header.
+  # 429/5xx errors. Must be a whole number of seconds, greater than or equal to
+  # 1s, and less than or equal to -distributor.retry-after-header.max-backoff.
+  # Backoff is calculated as MinBackoff*2^(RetryAttempt-1) seconds with random
+  # jitter of 50% in either direction. RetryAttempt is the value of the
+  # Retry-Attempt HTTP header.
   # CLI flag: -distributor.retry-after-header.min-backoff
   [min_backoff: <duration> | default = 6s]
 
   # (advanced) Maximum duration of the Retry-After HTTP header in responses to
-  # 429/5xx errors. Must be greater than or equal to 1s. Backoff is calculated
-  # as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either
+  # 429/5xx errors. Must be a whole number of seconds, greater than or equal to
+  # 1s, and greater than or equal to
+  # -distributor.retry-after-header.min-backoff. Backoff is calculated as
+  # MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either
   # direction. RetryAttempt is the value of the Retry-Attempt HTTP header.
   # CLI flag: -distributor.retry-after-header.max-backoff
   [max_backoff: <duration> | default = 1m36s]
@@ -1602,6 +1606,17 @@ instance_limits:
   # restarting the ingester. 0 = use the value of
   # -blocks-storage.tsdb.early-head-compaction-min-in-memory-series.
   [early_head_compaction_min_in_memory_series: <int> | default = 0]
+
+  # (experimental) The total size, in bytes, of the distinct values of a single
+  # label name held in memory per tenant, across the cluster before replication,
+  # at which ingesters start reporting the label name through the
+  # cortex_ingester_label_value_bytes_over_threshold metric. Unlike the other
+  # instance limits, the value is global per tenant and ingesters divide it by
+  # the tenant's shard size. Set it in the runtime configuration to change the
+  # threshold without restarting the ingester. The per-tenant
+  # label_value_bytes_metric_threshold limit overrides it when greater than 0. 0
+  # = disabled, unless set per tenant.
+  [label_value_bytes_metric_threshold: <int> | default = 0]
 
 # (advanced) Comma-separated list of metric names, for which the
 # -ingester.max-global-series-per-metric limit will be ignored. Does not affect
@@ -4797,8 +4812,8 @@ The `limits` block configures default and per-tenant limits imposed by component
 [label_value_length_over_limit_strategy: <string> | default = "error"]
 
 # (experimental) Label names for which the distinct label value bytes tracked by
-# -ingester.label-value-bytes-metric-threshold have exceeded the threshold.
-# Series carrying a value for one of these label names are rejected.
+# label_value_bytes_metric_threshold have exceeded the threshold. Series
+# carrying a value for one of these label names are rejected.
 # CLI flag: -validation.blocked-label-names-for-label-value-bytes
 [blocked_label_names_for_label_value_bytes: <string> | default = ""]
 
@@ -4880,14 +4895,16 @@ The `limits` block configures default and per-tenant limits imposed by component
 # CLI flag: -ingester.max-global-series-per-metric
 [max_global_series_per_metric: <int> | default = 0]
 
-# (experimental) The total size, in bytes, of the distinct values of a single
+# (experimental) Per-tenant override of
+# ingester_limits.label_value_bytes_metric_threshold in the runtime
+# configuration. The total size, in bytes, of the distinct values of a single
 # label name held in memory per tenant, across the cluster before replication,
 # at which ingesters start reporting the label name through the
 # cortex_ingester_label_value_bytes_over_threshold metric. Mimir doesn't reject
 # series for label names over the threshold: to block a label name, add it to
 # -validation.blocked-label-names-for-label-value-bytes. Only values longer than
-# 128 bytes are counted, and each distinct value is counted once. 0 to disable.
-# CLI flag: -ingester.label-value-bytes-metric-threshold
+# 128 bytes are counted, and each distinct value is counted once. 0 = use
+# ingester_limits.label_value_bytes_metric_threshold.
 [label_value_bytes_metric_threshold: <int> | default = 0]
 
 # The maximum number of in-memory metrics with metadata per tenant, across the
@@ -6779,6 +6796,11 @@ tsdb:
   # CLI flag: -blocks-storage.tsdb.dir
   [dir: <string> | default = "./tsdb/"]
 
+  # (experimental) Storage engine of the ingesters' per-tenant TSDBs. Supported
+  # value: prometheus.
+  # CLI flag: -blocks-storage.tsdb.engine
+  [engine: <string> | default = "prometheus"]
+
   # TSDB blocks retention before a block is removed. If shipping is enabled, the
   # retention will be relative to the time when the block was uploaded to
   # storage. If shipping is disabled then it's relative to the creation time of
@@ -7643,12 +7665,11 @@ The `memcached` block configures the Memcached-based caching backend. The suppor
 # CLI flag: -<prefix>.memcached.max-item-size
 [max_item_size: <int> | default = 1048576]
 
-# (experimental) The number of shards to stripe the free list used for
-# connections in the cache client over. Must be a power of 2. Increasing the
-# number of shards reduces lock contention at the cost of higher or wasted
-# memory.
-# CLI flag: -<prefix>.memcached.free-list-shards
-[free_list_shards: <int> | default = 1]
+# (advanced) The number of stripes to split the free list used for connections
+# in the cache client over. Must be a power of 2. Increasing the number of
+# stripes reduces lock contention at the cost of marginally higher memory.
+# CLI flag: -<prefix>.memcached.free-list-stripes
+[free_list_stripes: <int> | default = 16]
 
 # (advanced) Enable connecting to Memcached with TLS.
 # CLI flag: -<prefix>.memcached.tls-enabled

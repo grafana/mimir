@@ -5710,6 +5710,60 @@ func Test_Ingester_Query(t *testing.T) {
 	}
 }
 
+func TestIngester_ActiveSeriesDisabled(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.ActiveSeriesMetrics.Enabled = false
+	i := requireActiveIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), "test")
+	_, err := i.Push(ctx, mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "requests"), 1, 100000))
+	require.NoError(t, err)
+
+	db := i.getTSDB("test")
+	require.Equal(t, uint64(1), db.Head().NumSeries())
+	require.Zero(t, db.db.purgeAndCountActiveSeries(time.Now()))
+	stats, err := i.UserStats(ctx, &client.UserStatsRequest{CountMethod: client.ACTIVE})
+	require.NoError(t, err)
+	require.Zero(t, stats.NumSeries)
+}
+
+func TestIngester_ActiveSeriesQueriesAfterPurge(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.ActiveSeriesMetrics.Enabled = true
+	i := requireActiveIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), "test")
+	push := func(job string) {
+		t.Helper()
+		_, err := i.Push(ctx, mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "requests", "job", job), 1, 100000))
+		require.NoError(t, err)
+	}
+
+	push("expired")
+	db := i.getTSDB("test")
+	require.Zero(t, db.db.purgeAndCountActiveSeries(time.Now().Add(cfg.ActiveSeriesMetrics.IdleTimeout+time.Minute)))
+	push("active")
+	require.Equal(t, uint64(2), db.Head().NumSeries())
+
+	stats, err := i.UserStats(ctx, &client.UserStatsRequest{CountMethod: client.ACTIVE})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), stats.NumSeries)
+
+	values := &mockLabelNamesAndValuesServer{context: ctx}
+	require.NoError(t, i.LabelNamesAndValues(&client.LabelNamesAndValuesRequest{CountMethod: client.ACTIVE}, values))
+	require.ElementsMatch(t, []*client.LabelValues{
+		{LabelName: model.MetricNameLabel, Values: []string{"requests"}},
+		{LabelName: "job", Values: []string{"active"}},
+	}, extractItemsWithSortedValues(values.SentResponses))
+
+	counts := &mockLabelValuesCardinalityServer{context: ctx}
+	require.NoError(t, i.LabelValuesCardinality(&client.LabelValuesCardinalityRequest{
+		CountMethod: client.ACTIVE, LabelNames: []string{"job"},
+	}, counts))
+	require.Len(t, counts.SentResponses, 1)
+	require.Equal(t, []*client.LabelValueSeriesCount{
+		{LabelName: "job", LabelValueSeries: map[string]uint64{"active": 1}},
+	}, counts.SentResponses[0].Items)
+}
+
 func TestIngester_LabelNamesAndValues(t *testing.T) {
 	series := []util_test.Series{
 		{
@@ -8911,6 +8965,51 @@ func TestIngester_closeAllTSDB_waitsForInFlightAppends(t *testing.T) {
 	require.Nil(t, i.getTSDB(userID))
 }
 
+func TestIngesterOldestUnshippedBlockMetricIgnoresFullyShippedTenants(t *testing.T) {
+	chunkRange := 2 * time.Hour
+	chunkRangeMilliSec := chunkRange.Milliseconds()
+	cfg := defaultIngesterTestConfig(t)
+	cfg.BlocksStorageConfig.TSDB.BlockRanges = []time.Duration{chunkRange}
+
+	reg := prometheus.NewPedanticRegistry()
+	i, r, err := prepareIngesterWithBlocksStorage(t, cfg, nil, reg)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+
+	pushAndCompact := func(tenant string) *userTSDB {
+		ctx := user.InjectOrgID(context.Background(), tenant)
+		for j := int64(0); j < 3; j++ {
+			req := mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "test"), 0, j*chunkRangeMilliSec)
+			_, err := i.Push(ctx, req)
+			require.NoError(t, err)
+		}
+		db := i.getTSDB(tenant)
+		require.NotNil(t, db)
+		require.NoError(t, db.Compact())
+		require.NotEmpty(t, db.Blocks())
+		return db
+	}
+
+	// The first tenant has unshipped blocks.
+	unshipped := pushAndCompact("user-1")
+	expected := unshipped.Blocks()[0].Meta().ULID.Time() / 1000
+
+	// The second tenant has shipped all of its blocks.
+	shipped := pushAndCompact("user-2")
+	shippedMeta := shipperMeta{Version: shipperMetaVersion1, Shipped: map[ulid.ULID]model.Time{}}
+	for _, b := range shipped.Blocks() {
+		shippedMeta.Shipped[b.Meta().ULID] = model.TimeFromUnixNano(time.Now().UnixNano())
+	}
+	require.NoError(t, writeShipperMetaFile(nil, shipped.prometheusDB().Dir(), shippedMeta))
+	require.NoError(t, shipped.prometheus().updateCachedShippedBlocks())
+	require.Zero(t, shipped.engine().OldestUnshippedBlockTime())
+
+	// Tenants are stored in a map, so check several times to cover different iteration orders.
+	for n := 0; n < 50; n++ {
+		require.Equal(t, float64(expected), i.getOldestUnshippedBlockMetric())
+	}
+}
+
 func TestIngesterNotDeleteUnshippedBlocks(t *testing.T) {
 	chunkRange := 2 * time.Hour
 	chunkRangeMilliSec := chunkRange.Milliseconds()
@@ -11265,7 +11364,7 @@ func testIngesterOutOfOrderCompactHeadStillActive(t *testing.T,
 	// Head should have 3 series, all 3 active
 	db := i.getTSDB(userID)
 	require.Equal(t, uint64(3), db.Head().NumSeries())
-	active, _, _, _ := db.activeSeries.Active()
+	active := db.db.activeSeriesTotal(time.Now())
 	require.Equal(t, 3, active)
 
 	// Run a regular compaction.
@@ -11277,7 +11376,7 @@ func testIngesterOutOfOrderCompactHeadStillActive(t *testing.T,
 	require.Equal(t, uint64(1), db.Head().NumSeries())
 
 	// There should be still 3 active series.
-	active, _, _, _ = db.activeSeries.Active()
+	active = db.db.activeSeriesTotal(time.Now())
 	require.Equal(t, 3, active)
 
 	// Send more samples to both series.
@@ -11291,7 +11390,7 @@ func testIngesterOutOfOrderCompactHeadStillActive(t *testing.T,
 	require.Equal(t, uint64(1), db.Head().NumSeries())
 
 	// There should be still 3 active series.
-	active, _, _, _ = db.activeSeries.Active()
+	active = db.db.activeSeriesTotal(time.Now())
 	require.Equal(t, 3, active)
 }
 

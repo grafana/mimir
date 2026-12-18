@@ -89,6 +89,7 @@ var (
 
 func TestConfig_Validate(t *testing.T) {
 	tests := map[string]struct {
+		initConfig func(*Config)
 		initLimits func(*validation.Limits)
 		expected   error
 	}{
@@ -108,6 +109,23 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expected: nil,
 		},
+		"should fail if the retry-after min backoff is greater than the max backoff": {
+			initConfig: func(cfg *Config) {
+				cfg.RetryConfig.MinBackoff = 10 * time.Second
+				cfg.RetryConfig.MaxBackoff = 5 * time.Second
+			},
+			initLimits: func(_ *validation.Limits) {},
+			expected:   errMinBackoffAboveMaxBackoff,
+		},
+		"should fail if the retry-after min backoff is greater than the max backoff with the header disabled": {
+			initConfig: func(cfg *Config) {
+				cfg.RetryConfig.Enabled = false
+				cfg.RetryConfig.MinBackoff = 10 * time.Second
+				cfg.RetryConfig.MaxBackoff = 5 * time.Second
+			},
+			initLimits: func(_ *validation.Limits) {},
+			expected:   errMinBackoffAboveMaxBackoff,
+		},
 	}
 
 	for testName, testData := range tests {
@@ -116,6 +134,9 @@ func TestConfig_Validate(t *testing.T) {
 			limits := validation.Limits{}
 			flagext.DefaultValues(&cfg, &limits)
 
+			if testData.initConfig != nil {
+				testData.initConfig(&cfg)
+			}
 			testData.initLimits(&limits)
 
 			assert.Equal(t, testData.expected, cfg.Validate(limits, compartments.Config{}))
@@ -1747,10 +1768,10 @@ func TestDistributor_ValidateSeries(t *testing.T) {
 			require.Len(t, regs, 1)
 
 			cfg := newValidationConfig("user", "user", ds[0].limits)
-			now := mtime.Now()
+			validator := ds[0].newWriteRequestValidator("user", mtime.Now(), cfg, true, true, 0, 0)
 			for _, ts := range tc.req.Timeseries {
 				var res validationResult
-				ds[0].validateSeries(&res, now, &ts, "user", cfg, true, true, 0, 0, nil, ds[0].sampleDelay.WithLabelValues("user"))
+				validator.validateSeries(&res, &ts)
 				require.NoError(t, res.Error())
 				ds[0].sampleValidationMetrics.update(res.discardedSamplesByReason, "user", "test-group")
 			}
@@ -1927,9 +1948,10 @@ func BenchmarkDistributor_SampleDuplicateTimestamp(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for n := 0; n < b.N; n++ {
+				validator := ds[0].newWriteRequestValidator("user", now, cfg, true, true, 0, 0)
 				for _, ts := range timeseries[n] {
 					var res validationResult
-					ds[0].validateSeries(&res, now, &ts, "user", cfg, true, true, 0, 0, nil, ds[0].sampleDelay.WithLabelValues("user"))
+					validator.validateSeries(&res, &ts)
 					if err := res.Error(); err != nil {
 						b.Fatal(err)
 					}
@@ -2172,9 +2194,10 @@ func TestDistributor_ExemplarValidation(t *testing.T) {
 			require.Len(t, regs, 1)
 
 			cfg := newValidationConfig("user", "user", ds[0].limits)
+			validator := ds[0].newWriteRequestValidator("user", now, cfg, false, false, tc.minExemplarTS, tc.maxExemplarTS)
 			for _, ts := range tc.req.Timeseries {
 				var res validationResult
-				ds[0].validateSeries(&res, now, &ts, "user", cfg, false, false, tc.minExemplarTS, tc.maxExemplarTS, nil, ds[0].sampleDelay.WithLabelValues("user"))
+				validator.validateSeries(&res, &ts)
 				assert.NoError(t, res.Error())
 			}
 
@@ -2281,9 +2304,10 @@ func TestDistributor_HistogramReduction(t *testing.T) {
 			require.Len(t, regs, 1)
 
 			cfg := newValidationConfig("user", "user", ds[0].limits)
+			validator := ds[0].newWriteRequestValidator("user", now, cfg, false, false, 0, 0)
 			for _, ts := range tc.req.Timeseries {
 				var res validationResult
-				ds[0].validateSeries(&res, now, &ts, "user", cfg, false, false, 0, 0, nil, ds[0].sampleDelay.WithLabelValues("user"))
+				validator.validateSeries(&res, &ts)
 				if tc.expectedError != nil {
 					require.ErrorAs(t, res.Error(), &tc.expectedError)
 				} else {

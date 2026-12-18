@@ -18,6 +18,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"golang.org/x/crypto/blake2b"
 
@@ -46,6 +47,7 @@ var (
 	reasonLabelValueBytesBlocked       = globalerror.SeriesBlockedLabelValueBytes.LabelValue()
 	reasonMaxNativeHistogramBuckets    = globalerror.MaxNativeHistogramBuckets.LabelValue()
 	reasonInvalidNativeHistogramSchema = globalerror.InvalidSchemaNativeHistogram.LabelValue()
+	reasonInvalidNativeHistogram       = globalerror.InvalidNativeHistogram.LabelValue()
 	reasonDuplicateLabelNames          = globalerror.SeriesWithDuplicateLabelNames.LabelValue()
 	reasonTooFarInFuture               = globalerror.SampleTooFarInFuture.LabelValue()
 	reasonTooFarInPast                 = globalerror.SampleTooFarInPast.LabelValue()
@@ -175,10 +177,41 @@ type labelValueTooLongSummaries struct {
 	summaries   []labelValueTooLongSummary
 }
 
-func (s *labelValueTooLongSummaries) measure(unsafeMetric, unsafeLabel, unsafeValue mimirpb.UnsafeMutableString) {
-	if s == nil {
-		return
+// replaceTooLongValue returns the value that should replace unsafeValue: up to its first prefixLen bytes,
+// cut at a UTF-8 character boundary, followed by its hash.
+//
+// It doesn't modify unsafeValue, because in a RW v2 request its bytes are shared by every reference to the
+// same symbol: label values and names of other series, exemplar labels and metadata. The replacement is
+// memoized, so the series that share the value don't recompute it.
+func (v *writeRequestValidator) replaceTooLongValue(unsafeValue mimirpb.UnsafeMutableString, prefixLen int) string {
+	if r, ok := v.valueTooLongReplacements[unsafeValue]; ok {
+		return r
 	}
+
+	for i := 0; i < utf8.UTFMax-1 && prefixLen > 0 && !utf8.RuneStart(unsafeValue[prefixLen]); i++ {
+		prefixLen--
+	}
+
+	h := blake2b.Sum256(unsafeMutableStringToBytes(unsafeValue))
+	var hexHash [2 * blake2b.Size256]byte
+	hex.Encode(hexHash[:], h[:])
+
+	var sb strings.Builder
+	sb.Grow(prefixLen + validation.LabelValueHashLen)
+	sb.WriteString(unsafeValue[:prefixLen])
+	sb.WriteString("(hash:")
+	sb.Write(hexHash[:])
+	sb.WriteByte(')')
+	r := sb.String()
+
+	if v.valueTooLongReplacements == nil {
+		v.valueTooLongReplacements = map[mimirpb.UnsafeMutableString]string{}
+	}
+	v.valueTooLongReplacements[unsafeValue] = r
+	return r
+}
+
+func (s *labelValueTooLongSummaries) measure(unsafeMetric, unsafeLabel, unsafeValue mimirpb.UnsafeMutableString) {
 	s.globalCount++
 	if s.summaries == nil {
 		s.summaries = make([]labelValueTooLongSummary, 0, labelValueTooLongSummariesLimit)
@@ -332,6 +365,7 @@ func newSampleValidationMetrics(r prometheus.Registerer) *sampleValidationMetric
 		reasonLabelValueBytesBlocked,
 		reasonMaxNativeHistogramBuckets,
 		reasonInvalidNativeHistogramSchema,
+		reasonInvalidNativeHistogram,
 		reasonDuplicateLabelNames,
 		reasonTooFarInFuture,
 		reasonTooFarInPast,
@@ -504,6 +538,17 @@ func validateSampleHistogram(res *validationResult, now model.Time, cfg sampleVa
 		return false, false
 	}
 
+	if err := validateNativeHistogramStructure(s); err != nil {
+		if res.increment(reasonInvalidNativeHistogram) {
+			id, ok := globalerror.MapNativeHistogramErr(err)
+			if !ok {
+				id = globalerror.InvalidNativeHistogram
+			}
+			res.firstErr = errors.New(id.Message(fmt.Sprintf("received an invalid native histogram sample: %v, timestamp: %d series: %s", err, s.Timestamp, mimirpb.FromLabelAdaptersToString(ls))))
+		}
+		return false, false
+	}
+
 	if bucketLimit := cfg.maxNativeHistogramBuckets; bucketLimit > 0 {
 		bucketCount := s.BucketCount()
 		if bucketCount > bucketLimit {
@@ -539,6 +584,17 @@ func validateSampleHistogram(res *validationResult, now model.Time, cfg sampleVa
 	}
 
 	return false, true
+}
+
+func validateNativeHistogramStructure(s *mimirpb.Histogram) error {
+	if s.IsFloatHistogram() {
+		var fh histogram.FloatHistogram
+		mimirpb.FromFloatHistogramProtoToFloatHistogramInto(s, &fh)
+		return fh.Validate()
+	}
+	var h histogram.Histogram
+	mimirpb.FromHistogramProtoToHistogramInto(s, &h)
+	return h.Validate()
 }
 
 // validateExemplar returns an error if the exemplar is invalid.
@@ -621,8 +677,11 @@ func removeNonASCIIChars(in string) (out string) {
 // and returns true if the labels are valid. All totalSamplesAndHistograms samples
 // and histograms of a rejected series are counted for the reason of the first
 // label failure found.
-// It may mutate ls and the underlying UnsafeMutableLabel/Strings.
-func validateLabels(res *validationResult, cfg labelValidationConfig, ls []mimirpb.UnsafeMutableLabel, skipLabelValidation, skipLabelCountValidation bool, valueTooLongSummaries *labelValueTooLongSummaries, totalSamplesAndHistograms int) bool {
+// It may replace label values in ls, but it never modifies the bytes they reference.
+func (v *writeRequestValidator) validateLabels(res *validationResult, ls []mimirpb.UnsafeMutableLabel, totalSamplesAndHistograms int) bool {
+	cfg := v.cfg.labels
+	skipLabelValidation, skipLabelCountValidation := v.skipLabelValidation, v.skipLabelCountValidation
+
 	unsafeMetricName, err := extract.UnsafeMetricNameFromLabelAdapters(ls)
 	if err != nil {
 		if res.add(reasonMissingMetricName, totalSamplesAndHistograms) {
@@ -699,12 +758,11 @@ func validateLabels(res *validationResult, cfg labelValidationConfig, ls []mimir
 				}
 				return false
 			case validation.LabelValueLengthOverLimitStrategyTruncate:
-				valueTooLongSummaries.measure(unsafeMetricName, l.Name, l.Value)
-				_ = hashLabelValueInto(l.Value[maxLabelValueLength-validation.LabelValueHashLen:], l.Value)
-				ls[i].Value = ls[i].Value[:maxLabelValueLength]
+				v.valueTooLongSummaries.measure(unsafeMetricName, l.Name, l.Value)
+				ls[i].Value = v.replaceTooLongValue(l.Value, maxLabelValueLength-validation.LabelValueHashLen)
 			case validation.LabelValueLengthOverLimitStrategyDrop:
-				valueTooLongSummaries.measure(unsafeMetricName, l.Name, l.Value)
-				ls[i].Value = hashLabelValueInto(l.Value[:validation.LabelValueHashLen], l.Value)
+				v.valueTooLongSummaries.measure(unsafeMetricName, l.Name, l.Value)
+				ls[i].Value = v.replaceTooLongValue(l.Value, 0)
 			default:
 				panic(fmt.Errorf("unexpected value: %v", labelValueLengthOverLimitStrategy))
 			}
@@ -722,16 +780,6 @@ func validateLabels(res *validationResult, cfg labelValidationConfig, ls []mimir
 	}
 
 	return true
-}
-
-func hashLabelValueInto(dst, src mimirpb.UnsafeMutableString) mimirpb.UnsafeMutableString {
-	h := blake2b.Sum256(unsafeMutableStringToBytes(src))
-
-	buf := unsafeMutableStringToBytes(dst)
-	buf = buf[copy(buf, "(hash:"):]
-	buf = buf[hex.Encode(buf, h[:]):]
-	buf[0] = ')'
-	return dst[:validation.LabelValueHashLen]
 }
 
 func unsafeMutableStringToBytes(s mimirpb.UnsafeMutableString) []byte {
