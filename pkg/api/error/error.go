@@ -110,14 +110,15 @@ type APIError struct {
 	retry RetryHint
 }
 
-// RetryHint tells a client how long to wait before it retries an error.
+// RetryHint tells the query-frontend which Retry-After value to send with an error.
 // The values are RetryAfterFromConfig and RetryAfterWait.
+// EncodeJSON and the protobuf error conversion keep only the Type and the Message, so a RetryHint does not cross a process boundary.
 type RetryHint interface{ isRetryHint() }
 
-// RetryAfterFromConfig tells a client to wait for the Retry-After value that the query-frontend calculates from its Retry-After header config.
+// RetryAfterFromConfig sets the Retry-After value to the backoff that the query-frontend calculates from its Retry-After header config and the request's Retry-Attempt header.
 type RetryAfterFromConfig struct{}
 
-// RetryAfterWait tells a client to wait for Wait.
+// RetryAfterWait sets the Retry-After value to Wait.
 type RetryAfterWait struct{ Wait time.Duration }
 
 func (RetryAfterFromConfig) isRetryHint() {}
@@ -213,7 +214,7 @@ func (e *APIError) WithRetryAfter(wait time.Duration) *APIError {
 }
 
 // WithRetryAfterFromConfig returns a copy of e, marked as an error that a client can retry after the Retry-After wait.
-// The query-frontend calculates that wait from its Retry-After header config.
+// The query-frontend calculates that wait from its Retry-After header config and the request's Retry-Attempt header.
 func (e *APIError) WithRetryAfterFromConfig() *APIError {
 	return e.withRetry(RetryAfterFromConfig{})
 }
