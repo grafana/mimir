@@ -26,6 +26,7 @@ import (
 
 	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/ingester"
+	compartmentflag "github.com/grafana/mimir/pkg/mimirtool/commands/compartment"
 )
 
 // PartitionRingCommand is the kingpin command for partition ring operations.
@@ -37,7 +38,7 @@ type AddPartitionCommand struct {
 	memberlistClusterLabel    string
 	memberlistBindPort        int
 	ringKey                   string
-	compartment               string
+	compartment               compartmentflag.Flag
 	compartment0WithoutSuffix bool
 	partitionIDs              string
 	partitionState            string
@@ -53,7 +54,7 @@ type RemovePartitionCommand struct {
 	memberlistClusterLabel    string
 	memberlistBindPort        int
 	ringKey                   string
-	compartment               string
+	compartment               compartmentflag.Flag
 	compartment0WithoutSuffix bool
 	partitionIDs              string
 	verbose                   bool
@@ -67,7 +68,7 @@ type AddOwnerCommand struct {
 	memberlistClusterLabel    string
 	memberlistBindPort        int
 	ringKey                   string
-	compartment               string
+	compartment               compartmentflag.Flag
 	compartment0WithoutSuffix bool
 	ownerIDs                  string
 	partitionID               string
@@ -82,7 +83,7 @@ type RemoveOwnerCommand struct {
 	memberlistClusterLabel    string
 	memberlistBindPort        int
 	ringKey                   string
-	compartment               string
+	compartment               compartmentflag.Flag
 	compartment0WithoutSuffix bool
 	ownerIDs                  string
 	verbose                   bool
@@ -96,7 +97,7 @@ type RemoveAllOwnersAndPartitionsCommand struct {
 	memberlistClusterLabel    string
 	memberlistBindPort        int
 	ringKey                   string
-	compartment               string
+	compartment               compartmentflag.Flag
 	compartment0WithoutSuffix bool
 	verbose                   bool
 	logger                    log.Logger
@@ -207,7 +208,7 @@ func (c *PartitionRingCommand) Register(app *kingpin.Application, _ EnvVarNames,
 		memberlistClusterLabel    *string
 		memberlistBindPort        *int
 		ringKey                   *string
-		compartment               *string
+		compartment               *compartmentflag.Flag
 		compartment0WithoutSuffix *bool
 		verbose                   *bool
 	}{
@@ -235,9 +236,7 @@ func (c *PartitionRingCommand) Register(app *kingpin.Application, _ EnvVarNames,
 			Default(ingester.PartitionRingKey).
 			StringVar(cfg.ringKey)
 
-		cfg.cmd.Flag("compartment", "The read compartment ID whose partition ring to modify. The ring key is derived from the compartment ID, so it can't be combined with --partition-ring.key.").
-			Default("").
-			StringVar(cfg.compartment)
+		cfg.compartment.RegisterKingpin(cfg.cmd, "The read compartment ID whose partition ring to modify. The ring key is derived from the compartment ID, so it can't be combined with --partition-ring.key.")
 
 		cfg.cmd.Flag("compartments.compartment-0-without-suffix", "Set this if the cluster runs with -compartments.compartment-0-without-suffix, so that read compartment 0 uses the ring key without the compartment suffix. Only valid with --compartment.").
 			Hidden().
@@ -251,7 +250,7 @@ func (c *PartitionRingCommand) Register(app *kingpin.Application, _ EnvVarNames,
 }
 
 func (c *AddPartitionCommand) run() error {
-	ringKey, err := resolveRingKey(c.ringKey, c.compartment, c.compartment0WithoutSuffix)
+	ringKey, err := resolveRingKey(c.ringKey, &c.compartment, c.compartment0WithoutSuffix)
 	if err != nil {
 		return err
 	}
@@ -300,7 +299,7 @@ About to add partition(s) %v with state '%s' to the ring.`, partitionIDs, state.
 }
 
 func (c *RemovePartitionCommand) run() error {
-	ringKey, err := resolveRingKey(c.ringKey, c.compartment, c.compartment0WithoutSuffix)
+	ringKey, err := resolveRingKey(c.ringKey, &c.compartment, c.compartment0WithoutSuffix)
 	if err != nil {
 		return err
 	}
@@ -399,7 +398,7 @@ func (c *RemovePartitionCommand) getStdin() io.Reader {
 }
 
 func (c *AddOwnerCommand) run() error {
-	ringKey, err := resolveRingKey(c.ringKey, c.compartment, c.compartment0WithoutSuffix)
+	ringKey, err := resolveRingKey(c.ringKey, &c.compartment, c.compartment0WithoutSuffix)
 	if err != nil {
 		return err
 	}
@@ -458,7 +457,7 @@ func (c *AddOwnerCommand) getStdin() io.Reader {
 }
 
 func (c *RemoveOwnerCommand) run() error {
-	ringKey, err := resolveRingKey(c.ringKey, c.compartment, c.compartment0WithoutSuffix)
+	ringKey, err := resolveRingKey(c.ringKey, &c.compartment, c.compartment0WithoutSuffix)
 	if err != nil {
 		return err
 	}
@@ -508,7 +507,7 @@ func (c *RemoveOwnerCommand) getStdin() io.Reader {
 }
 
 func (c *RemoveAllOwnersAndPartitionsCommand) run() error {
-	ringKey, err := resolveRingKey(c.ringKey, c.compartment, c.compartment0WithoutSuffix)
+	ringKey, err := resolveRingKey(c.ringKey, &c.compartment, c.compartment0WithoutSuffix)
 	if err != nil {
 		return err
 	}
@@ -793,8 +792,12 @@ func parseOwnerIDs(input string) ([]string, error) {
 // resolveRingKey returns the KV store key of the partition ring to modify. If compartment is empty,
 // ringKey is returned as is. Otherwise the key is derived from the ingester partition ring key and
 // the read compartment ID, the same way the ingesters derive it.
-func resolveRingKey(ringKey, compartment string, compartment0WithoutSuffix bool) (string, error) {
-	if compartment == "" {
+func resolveRingKey(ringKey string, compartment *compartmentflag.Flag, compartment0WithoutSuffix bool) (string, error) {
+	id, set, err := compartment.ID()
+	if err != nil {
+		return "", err
+	}
+	if !set {
 		if compartment0WithoutSuffix {
 			return "", errors.New("--compartments.compartment-0-without-suffix requires --compartment")
 		}
@@ -802,10 +805,6 @@ func resolveRingKey(ringKey, compartment string, compartment0WithoutSuffix bool)
 	}
 	if ringKey != ingester.PartitionRingKey {
 		return "", errors.New("--compartment can't be combined with --partition-ring.key")
-	}
-	id, err := strconv.Atoi(compartment)
-	if err != nil || id < 0 {
-		return "", fmt.Errorf("invalid --compartment %q: must be a non-negative integer", compartment)
 	}
 	return compartments.Config{Compartment0WithoutSuffix: compartment0WithoutSuffix}.ReadCompartmentName(ingester.PartitionRingKey, id), nil
 }

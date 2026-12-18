@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/ingester"
+	compartmentflag "github.com/grafana/mimir/pkg/mimirtool/commands/compartment"
 )
 
 func TestAddPartitionCommand(t *testing.T) {
@@ -1295,7 +1296,9 @@ func TestResolveRingKey(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			key, err := resolveRingKey(tc.ringKey, tc.compartment, tc.compartment0WithoutSuffix)
+			compartment := &compartmentflag.Flag{}
+			require.NoError(t, compartment.Set(tc.compartment))
+			key, err := resolveRingKey(tc.ringKey, compartment, tc.compartment0WithoutSuffix)
 			if tc.expectedErr != "" {
 				require.ErrorContains(t, err, tc.expectedErr)
 				return
