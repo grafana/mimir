@@ -15,6 +15,7 @@ const (
 	NotCachableReasonUnalignedTimeRange   = "unaligned-time-range"
 	NotCachableReasonTooNew               = "too-new"
 	NotCachableReasonModifiersNotCachable = "has-modifiers"
+	NotCachableReasonExplainCost          = "explain-cost"
 )
 
 func NewQueryResultCacheSkippedCounter(reg prometheus.Registerer) *prometheus.CounterVec {
