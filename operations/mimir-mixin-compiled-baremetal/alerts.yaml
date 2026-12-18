@@ -1174,6 +1174,17 @@ groups:
             cortex_bucket_stores_blocks_last_successful_sync_timestamp_seconds{component="store-gateway"} > 0
           for: 5m
           labels:
+            severity: warning
+        - alert: MimirStoreGatewayHasNotSyncTheBucket
+          annotations:
+            message: Mimir store-gateway {{ $labels.instance }} in {{ $labels.cluster }}/{{ $labels.namespace }} has not successfully synched the bucket since {{ $value | humanizeDuration }}.
+            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirstoregatewayhasnotsyncthebucket
+          expr: |
+            (time() - cortex_bucket_stores_blocks_last_successful_sync_timestamp_seconds{component="store-gateway"} > 60 * 35)
+            and
+            cortex_bucket_stores_blocks_last_successful_sync_timestamp_seconds{component="store-gateway"} > 0
+          for: 5m
+          labels:
             severity: critical
         - alert: MimirStoreGatewayNoSyncedTenants
           annotations:
