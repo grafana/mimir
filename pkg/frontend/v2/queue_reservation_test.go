@@ -189,18 +189,18 @@ func setupReservationFrontend(t *testing.T, reg prometheus.Registerer, mutateCfg
 
 // newReservationTestContext returns the context of one evaluation and its scope. The parallelism
 // limit holds every sub-request above maxParallelism until an earlier one finishes.
-func newReservationTestContext(t *testing.T, maxParallelism int) (context.Context, *querymiddleware.RemoteExecutionReservationScope) {
+func newReservationTestContext(t *testing.T, maxParallelism int) (context.Context, *querymiddleware.RemoteExecutionEvaluationScope) {
 	ctx := user.InjectOrgID(t.Context(), reservationTestUserID)
 	ctx = querymiddleware.ContextWithParallelismLimiter(ctx, querymiddleware.NewParallelismLimiter(maxParallelism))
-	scope := querymiddleware.NewRemoteExecutionReservationScope()
-	return querymiddleware.ContextWithRemoteExecutionReservationScope(ctx, scope), scope
+	scope := querymiddleware.NewRemoteExecutionEvaluationScope()
+	return querymiddleware.ContextWithRemoteExecutionEvaluationScope(ctx, scope), scope
 }
 
 // doGroupRequests registers n groups in the scope of ctx, then sends one sub-request per group,
 // as an MQE evaluation does.
 func doGroupRequests(t *testing.T, f *Frontend, ctx context.Context, n int) []ResponseStream {
-	scope := querymiddleware.RemoteExecutionReservationScopeFromContext(ctx)
-	groups := make([]*querymiddleware.RemoteExecutionReservationMember, n)
+	scope := querymiddleware.RemoteExecutionEvaluationScopeFromContext(ctx)
+	groups := make([]*querymiddleware.RemoteExecutionEvaluationMember, n)
 	for i := range groups {
 		var err error
 		groups[i], err = scope.Register()
@@ -209,7 +209,7 @@ func doGroupRequests(t *testing.T, f *Frontend, ctx context.Context, n int) []Re
 
 	streams := make([]ResponseStream, 0, n)
 	for _, g := range groups {
-		resp, err := f.DoProtobufRequest(querymiddleware.ContextWithRemoteExecutionReservationMember(ctx, g), &querierpb.EvaluateQueryRequest{}, time.Now(), time.Now())
+		resp, err := f.DoProtobufRequest(querymiddleware.ContextWithRemoteExecutionEvaluationMember(ctx, g), &querierpb.EvaluateQueryRequest{}, time.Now(), time.Now())
 		require.NoError(t, err)
 		t.Cleanup(resp.Close)
 		streams = append(streams, resp)
@@ -227,7 +227,7 @@ func doGroupRequests(t *testing.T, f *Frontend, ctx context.Context, n int) []Re
 // Tests use it to check one reservation with exactly one sub-request. A second real sub-request
 // would add its own ENQUEUE and enqueue outcome, and the tests would need to account for them.
 func forceReservedSubRequest(t *testing.T, f *Frontend, ctx context.Context) []ResponseStream {
-	_, err := querymiddleware.RemoteExecutionReservationScopeFromContext(ctx).Register()
+	_, err := querymiddleware.RemoteExecutionEvaluationScopeFromContext(ctx).Register()
 	require.NoError(t, err)
 	return doGroupRequests(t, f, ctx, 1)
 }
@@ -1311,32 +1311,32 @@ func TestQueueReservation_CloseIsDroppedWhenCancelChannelIsFull(t *testing.T) {
 
 func TestQueueReservation_ClosesGrantAfterTheEvaluationEnded(t *testing.T) {
 	tests := map[string]struct {
-		endEvaluation func(cancel context.CancelFunc, scope *querymiddleware.RemoteExecutionReservationScope, streams []ResponseStream)
+		endEvaluation func(cancel context.CancelFunc, scope *querymiddleware.RemoteExecutionEvaluationScope, streams []ResponseStream)
 		breakStream   bool
 		expectAbort   bool
 	}{
 		"query context cancelled while the reservation waits for its reply": {
-			endEvaluation: func(cancel context.CancelFunc, _ *querymiddleware.RemoteExecutionReservationScope, _ []ResponseStream) {
+			endEvaluation: func(cancel context.CancelFunc, _ *querymiddleware.RemoteExecutionEvaluationScope, _ []ResponseStream) {
 				cancel()
 			},
 			expectAbort: true,
 		},
 		"query context cancelled, then the stream breaks before the reply": {
-			endEvaluation: func(cancel context.CancelFunc, _ *querymiddleware.RemoteExecutionReservationScope, _ []ResponseStream) {
+			endEvaluation: func(cancel context.CancelFunc, _ *querymiddleware.RemoteExecutionEvaluationScope, _ []ResponseStream) {
 				cancel()
 			},
 			breakStream: true,
 			expectAbort: true,
 		},
 		"scope aborted while the reservation waits for its reply": {
-			endEvaluation: func(_ context.CancelFunc, scope *querymiddleware.RemoteExecutionReservationScope, streams []ResponseStream) {
+			endEvaluation: func(_ context.CancelFunc, scope *querymiddleware.RemoteExecutionEvaluationScope, streams []ResponseStream) {
 				streams[0].Close()
 				scope.Close(true)
 			},
 			expectAbort: true,
 		},
 		"scope completed while the reservation waits for its reply": {
-			endEvaluation: func(_ context.CancelFunc, scope *querymiddleware.RemoteExecutionReservationScope, streams []ResponseStream) {
+			endEvaluation: func(_ context.CancelFunc, scope *querymiddleware.RemoteExecutionEvaluationScope, streams []ResponseStream) {
 				streams[0].Close()
 				scope.Close(false)
 			},
@@ -1423,7 +1423,7 @@ func TestQueueReservation_ScopeCloseClosesReservation(t *testing.T) {
 			_, err = scope.Register()
 			require.NoError(t, err, "the second group registers but never sends its sub-request")
 
-			resp, err := f.DoProtobufRequest(querymiddleware.ContextWithRemoteExecutionReservationMember(ctx, sending), &querierpb.EvaluateQueryRequest{}, time.Now(), time.Now())
+			resp, err := f.DoProtobufRequest(querymiddleware.ContextWithRemoteExecutionEvaluationMember(ctx, sending), &querierpb.EvaluateQueryRequest{}, time.Now(), time.Now())
 			require.NoError(t, err)
 			t.Cleanup(resp.Close)
 			test.Poll(t, time.Second, 1, func() interface{} {
@@ -1809,16 +1809,16 @@ func BenchmarkQueueReservation_Evaluation(b *testing.B) {
 				ctx := user.InjectOrgID(b.Context(), reservationTestUserID)
 				ctx = querymiddleware.ContextWithParallelismLimiter(ctx, querymiddleware.NewParallelismLimiter(math.MaxInt))
 				req := &querierpb.EvaluateQueryRequest{}
-				members := make([]*querymiddleware.RemoteExecutionReservationMember, groups)
+				members := make([]*querymiddleware.RemoteExecutionEvaluationMember, groups)
 				streams := make([]ResponseStream, groups)
 
 				for b.Loop() {
 					// Like the query-frontend, only an enabled frontend creates a scope.
-					var scope *querymiddleware.RemoteExecutionReservationScope
+					var scope *querymiddleware.RemoteExecutionEvaluationScope
 					evalCtx := ctx
 					if mode.enabled {
-						scope = querymiddleware.NewRemoteExecutionReservationScope()
-						evalCtx = querymiddleware.ContextWithRemoteExecutionReservationScope(ctx, scope)
+						scope = querymiddleware.NewRemoteExecutionEvaluationScope()
+						evalCtx = querymiddleware.ContextWithRemoteExecutionEvaluationScope(ctx, scope)
 						// MQE registers every group before it sends the first sub-request.
 						for i := range members {
 							var err error
@@ -1830,7 +1830,7 @@ func BenchmarkQueueReservation_Evaluation(b *testing.B) {
 					for i := range streams {
 						reqCtx := evalCtx
 						if scope != nil {
-							reqCtx = querymiddleware.ContextWithRemoteExecutionReservationMember(evalCtx, members[i])
+							reqCtx = querymiddleware.ContextWithRemoteExecutionEvaluationMember(evalCtx, members[i])
 						}
 						resp, err := f.DoProtobufRequest(reqCtx, req, time.Now(), time.Now())
 						if err != nil {

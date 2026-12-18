@@ -2087,7 +2087,7 @@ func TestEagerLoadingResponseStream_ShouldBufferAllMessagesEvenIfNoNextCallWaiti
 	}
 
 	ctx := context.Background()
-	stream := newEagerLoadingResponseStream(ctx, inner, limiter.NewUnlimitedMemoryConsumptionTracker(ctx))
+	stream := newEagerLoadingResponseStream(ctx, inner, limiter.NewUnlimitedMemoryConsumptionTracker(ctx), nil)
 
 	require.Eventually(t, func() bool {
 		stream.mtx.Lock()
@@ -2124,7 +2124,7 @@ func TestEagerLoadingResponseStream_ShouldWaitForDataIfBufferEmpty(t *testing.T)
 	}
 
 	ctx := context.Background()
-	stream := newEagerLoadingResponseStream(ctx, inner, limiter.NewUnlimitedMemoryConsumptionTracker(ctx))
+	stream := newEagerLoadingResponseStream(ctx, inner, limiter.NewUnlimitedMemoryConsumptionTracker(ctx), nil)
 	go func() {
 		<-time.After(100 * time.Millisecond)
 		close(release)
@@ -2150,7 +2150,7 @@ func TestEagerLoadingResponseStream_ErrorReturnedByInnerStream(t *testing.T) {
 		},
 	}
 	ctx := context.Background()
-	stream := newEagerLoadingResponseStream(ctx, inner, limiter.NewUnlimitedMemoryConsumptionTracker(ctx))
+	stream := newEagerLoadingResponseStream(ctx, inner, limiter.NewUnlimitedMemoryConsumptionTracker(ctx), nil)
 
 	msg, err := stream.Next(context.Background())
 	require.EqualError(t, err, "something went wrong")
@@ -2164,7 +2164,7 @@ func TestEagerLoadingResponseStream_ErrorReturnedByInnerStream(t *testing.T) {
 func TestEagerLoadingResponseStream_AbortsNextCallOnContextCancellation(t *testing.T) {
 	inner := &mockResponseStreamThatNeverReturns{release: make(chan struct{})}
 	ctx := context.Background()
-	stream := newEagerLoadingResponseStream(ctx, inner, limiter.NewUnlimitedMemoryConsumptionTracker(ctx))
+	stream := newEagerLoadingResponseStream(ctx, inner, limiter.NewUnlimitedMemoryConsumptionTracker(ctx), nil)
 
 	ctx, cancel := context.WithTimeoutCause(context.Background(), 20*time.Millisecond, errors.New("something has timed out"))
 	defer cancel()
@@ -2197,7 +2197,7 @@ func (m *mockResponseStreamThatNeverReturns) Close() {
 func TestEagerLoadingResponseStream_ClosesInnerStreamWhenClosed(t *testing.T) {
 	inner := &mockResponseStream{}
 	ctx := context.Background()
-	stream := newEagerLoadingResponseStream(ctx, inner, limiter.NewUnlimitedMemoryConsumptionTracker(ctx))
+	stream := newEagerLoadingResponseStream(ctx, inner, limiter.NewUnlimitedMemoryConsumptionTracker(ctx), nil)
 	stream.Close()
 	require.True(t, inner.closed.Load())
 }
@@ -2209,7 +2209,7 @@ func TestEagerLoadingResponseStream_ClosedWhileBuffering(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	stream := newEagerLoadingResponseStream(ctx, inner, limiter.NewUnlimitedMemoryConsumptionTracker(ctx))
+	stream := newEagerLoadingResponseStream(ctx, inner, limiter.NewUnlimitedMemoryConsumptionTracker(ctx), nil)
 
 	// Wait for the stream to start buffering.
 	<-inner.nextCalled
@@ -2224,6 +2224,412 @@ func TestEagerLoadingResponseStream_ClosedWhileBuffering(t *testing.T) {
 	msg, err := stream.Next(context.Background())
 	require.Nil(t, msg)
 	require.ErrorContains(t, err, "stream closed")
+}
+
+type channelResponseStream struct {
+	responses chan mockResponse
+	nextCalls atomic.Int64
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newChannelResponseStream() *channelResponseStream {
+	return &channelResponseStream{
+		responses: make(chan mockResponse, 10),
+		closed:    make(chan struct{}),
+	}
+}
+
+func (m *channelResponseStream) Next(ctx context.Context) (*frontendv2pb.QueryResultStreamRequest, error) {
+	m.nextCalls.Inc()
+
+	select {
+	case resp := <-m.responses:
+		return resp.msg, resp.err
+	case <-m.closed:
+		return nil, errors.New("mock response stream is closed")
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+}
+
+func (m *channelResponseStream) Close() {
+	m.closeOnce.Do(func() { close(m.closed) })
+}
+
+func newSealedEvaluationMembers(t *testing.T, count int) []*querymiddleware.RemoteExecutionEvaluationMember {
+	scope := querymiddleware.NewRemoteExecutionEvaluationScope()
+	members := make([]*querymiddleware.RemoteExecutionEvaluationMember, 0, count)
+
+	for range count {
+		member, err := scope.Register()
+		require.NoError(t, err)
+		members = append(members, member)
+	}
+
+	members[0].Seal()
+	return members
+}
+
+func requireAllGroupsStarted(t *testing.T, member *querymiddleware.RemoteExecutionEvaluationMember, expected bool) {
+	t.Helper()
+
+	select {
+	case <-member.AllStarted():
+		require.True(t, expected, "every group has started, but expected a group to be pending")
+	default:
+		require.False(t, expected, "a group is pending, but expected every group to have started")
+	}
+}
+
+func TestEagerLoadingResponseStream_StopsBufferingWhenEveryGroupHasStarted(t *testing.T) {
+	ctx := t.Context()
+	members := newSealedEvaluationMembers(t, 2)
+	inner := newChannelResponseStream()
+	stream := newEagerLoadingResponseStream(ctx, inner, limiter.NewUnlimitedMemoryConsumptionTracker(ctx), members[0])
+	t.Cleanup(stream.Close)
+
+	msgs := []*frontendv2pb.QueryResultStreamRequest{
+		newStringMessage("first message"),
+		newStringMessage("second message"),
+		newStringMessage("third message"),
+		newStringMessage("fourth message"),
+	}
+
+	// The other group has not started, so the stream buffers every message.
+	inner.responses <- mockResponse{msg: msgs[0]}
+	inner.responses <- mockResponse{msg: msgs[1]}
+	require.Eventually(t, func() bool { return inner.nextCalls.Load() == 3 }, time.Second, time.Millisecond, "buffering goroutine should wait for the third message")
+	requireAllGroupsStarted(t, members[0], false)
+
+	// The buffering goroutine waits in inner.Next, so it buffers the third message before it observes the latch.
+	members[1].Started()
+	requireAllGroupsStarted(t, members[0], true)
+	inner.responses <- mockResponse{msg: msgs[2]}
+
+	require.Eventually(t, func() bool {
+		stream.mtx.Lock()
+		defer stream.mtx.Unlock()
+
+		return stream.bufferingStopped
+	}, time.Second, time.Millisecond, "buffering goroutine should stop once every group has started")
+
+	stream.mtx.Lock()
+	require.Equal(t, 3, stream.buffer.length)
+	stream.mtx.Unlock()
+
+	inner.responses <- mockResponse{msg: msgs[3]}
+	require.Equal(t, int64(3), inner.nextCalls.Load(), "the stream should not read from the inner stream until the buffer is empty")
+
+	for _, expected := range msgs {
+		msg, err := stream.Next(ctx)
+		require.NoError(t, err)
+		require.Same(t, expected, msg)
+	}
+
+	require.Empty(t, inner.responses)
+}
+
+func TestEagerLoadingResponseStream_PendingNextCallReadsInnerStreamWhenBufferingStops(t *testing.T) {
+	ctx := t.Context()
+	inner := newChannelResponseStream()
+	t.Cleanup(inner.Close)
+
+	// Create the stream without its buffering goroutine, so that the test can stop buffering while a Next call waits.
+	stream := &eagerLoadingResponseStream{
+		inner:  inner,
+		mtx:    &sync.Mutex{},
+		buffer: newResponseStreamBuffer(limiter.NewUnlimitedMemoryConsumptionTracker(ctx)),
+	}
+
+	expected := newStringMessage("first message")
+	inner.responses <- mockResponse{msg: expected}
+
+	type result struct {
+		msg *frontendv2pb.QueryResultStreamRequest
+		err error
+	}
+
+	results := make(chan result, 1)
+	go func() {
+		msg, err := stream.Next(ctx)
+		results <- result{msg, err}
+	}()
+
+	require.Eventually(t, func() bool {
+		stream.mtx.Lock()
+		defer stream.mtx.Unlock()
+
+		return stream.newDataAvailable != nil
+	}, time.Second, time.Millisecond, "Next call should wait for data")
+
+	stream.stopBuffering()
+
+	r := <-results
+	require.NoError(t, r.err)
+	require.Same(t, expected, r.msg)
+}
+
+// newStoppedEagerLoadingResponseStream returns a stream with no buffering goroutine, in the state
+// after the buffering goroutine stopped with an empty buffer.
+func newStoppedEagerLoadingResponseStream(t *testing.T, inner ResponseStream) *eagerLoadingResponseStream {
+	return &eagerLoadingResponseStream{
+		inner:            inner,
+		mtx:              &sync.Mutex{},
+		buffer:           newResponseStreamBuffer(limiter.NewUnlimitedMemoryConsumptionTracker(t.Context())),
+		bufferingStopped: true,
+	}
+}
+
+func TestEagerLoadingResponseStream_ConcurrentNextCallFailsWhileReadingInnerStream(t *testing.T) {
+	ctx := t.Context()
+	inner := newChannelResponseStream()
+	t.Cleanup(inner.Close)
+	stream := newStoppedEagerLoadingResponseStream(t, inner)
+
+	type result struct {
+		msg *frontendv2pb.QueryResultStreamRequest
+		err error
+	}
+
+	results := make(chan result, 1)
+	go func() {
+		msg, err := stream.Next(ctx)
+		results <- result{msg, err}
+	}()
+
+	require.Eventually(t, func() bool { return inner.nextCalls.Load() == 1 }, time.Second, time.Millisecond, "Next call should read from the inner stream")
+
+	// Without the guard, this call would wait in inner.Next until its deadline.
+	concurrentCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	msg, err := stream.Next(concurrentCtx)
+	require.ErrorIs(t, err, errMultipleEagerLoadingNextCalls)
+	require.Nil(t, msg)
+
+	first := newStringMessage("first message")
+	inner.responses <- mockResponse{msg: first}
+	r := <-results
+	require.NoError(t, r.err)
+	require.Same(t, first, r.msg)
+
+	second := newStringMessage("second message")
+	inner.responses <- mockResponse{msg: second}
+	msg, err = stream.Next(ctx)
+	require.NoError(t, err)
+	require.Same(t, second, msg, "Next call should read from the inner stream after the earlier read returned")
+}
+
+func TestEagerLoadingResponseStream_CancelledReadOfInnerStreamDoesNotFailLaterCalls(t *testing.T) {
+	inner := newChannelResponseStream()
+	t.Cleanup(inner.Close)
+	stream := newStoppedEagerLoadingResponseStream(t, inner)
+
+	cancelledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	msg, err := stream.Next(cancelledCtx)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, msg)
+
+	expected := newStringMessage("first message")
+	inner.responses <- mockResponse{msg: expected}
+	msg, err = stream.Next(t.Context())
+	require.NoError(t, err)
+	require.Same(t, expected, msg)
+}
+
+func TestEagerLoadingResponseStream_ErrorFromInnerStreamAfterBufferingStopped(t *testing.T) {
+	ctx := t.Context()
+	members := newSealedEvaluationMembers(t, 1)
+	inner := newChannelResponseStream()
+	stream := newEagerLoadingResponseStream(ctx, inner, limiter.NewUnlimitedMemoryConsumptionTracker(ctx), members[0])
+	t.Cleanup(stream.Close)
+
+	first := newStringMessage("first message")
+	inner.responses <- mockResponse{msg: first}
+
+	msg, err := stream.Next(ctx)
+	require.NoError(t, err)
+	require.Same(t, first, msg)
+
+	require.Eventually(t, func() bool {
+		stream.mtx.Lock()
+		defer stream.mtx.Unlock()
+
+		return stream.bufferingStopped
+	}, time.Second, time.Millisecond, "buffering goroutine should stop once the only group has started")
+
+	inner.responses <- mockResponse{err: errors.New("something went wrong")}
+	inner.responses <- mockResponse{msg: newStringMessage("message after the error")}
+
+	msg, err = stream.Next(ctx)
+	require.EqualError(t, err, "something went wrong")
+	require.Nil(t, msg)
+
+	msg, err = stream.Next(ctx)
+	require.EqualError(t, err, "something went wrong", "error should be returned on subsequent Next() calls")
+	require.Nil(t, msg)
+}
+
+func TestEagerLoadingResponseStream_ReportsStartWhenFirstResponseIsAnError(t *testing.T) {
+	ctx := t.Context()
+	members := newSealedEvaluationMembers(t, 1)
+	inner := &mockResponseStream{
+		responses: []mockResponse{
+			{err: errors.New("something went wrong")},
+		},
+	}
+	stream := newEagerLoadingResponseStream(ctx, inner, limiter.NewUnlimitedMemoryConsumptionTracker(ctx), members[0])
+	t.Cleanup(stream.Close)
+
+	select {
+	case <-members[0].AllStarted():
+	case <-time.After(time.Second):
+		require.FailNow(t, "the group should report its start when the first response is an error")
+	}
+
+	msg, err := stream.Next(ctx)
+	require.EqualError(t, err, "something went wrong")
+	require.Nil(t, msg)
+}
+
+type failingFrontendMock struct{}
+
+func (m *failingFrontendMock) DoProtobufRequest(context.Context, proto.Message, time.Time, time.Time) (ResponseStream, error) {
+	return nil, errors.New("failed to send request")
+}
+
+func TestRemoteExecutionGroupEvaluator_StopEagerLoadingAfterStart(t *testing.T) {
+	enabled := Config{RemoteExecutionStopEagerLoadingAfterStart: true}
+
+	newContextWithScope := func(t *testing.T) (context.Context, *querymiddleware.RemoteExecutionEvaluationMember) {
+		scope := querymiddleware.NewRemoteExecutionEvaluationScope()
+		ctx := querymiddleware.ContextWithRemoteExecutionEvaluationScope(t.Context(), scope)
+
+		// Register another group that has already started, so that only the group under test can keep a group pending.
+		other, err := scope.Register()
+		require.NoError(t, err)
+		other.Started()
+
+		return ctx, other
+	}
+
+	t.Run("disabled", func(t *testing.T) {
+		ctx, _ := newContextWithScope(t)
+		stream := newChannelResponseStream()
+		group := NewRemoteExecutionGroupEvaluator(&mockFrontend{stream: stream}, Config{}, log.NewNopLogger(), true, &planning.QueryParameters{}, limiter.NewUnlimitedMemoryConsumptionTracker(ctx))
+		resp, err := group.CreateInstantVectorExecution(ctx, createDummyNode(), types.NewInstantQueryTimeRange(time.Now()))
+		require.NoError(t, err)
+		t.Cleanup(resp.Close)
+
+		require.NoError(t, resp.Start(ctx))
+		require.Nil(t, group.stream.(*eagerLoadingResponseStream).startMember, "the stream should buffer the whole response")
+	})
+
+	t.Run("no scope in context", func(t *testing.T) {
+		ctx := t.Context()
+		group := NewRemoteExecutionGroupEvaluator(&mockFrontend{}, enabled, log.NewNopLogger(), true, &planning.QueryParameters{}, limiter.NewUnlimitedMemoryConsumptionTracker(ctx))
+		_, err := group.CreateScalarExecution(ctx, createDummyNode(), types.NewInstantQueryTimeRange(time.Now()))
+		require.NoError(t, err)
+		require.Nil(t, group.scopeMember)
+	})
+
+	t.Run("all nodes closed before the request is sent", func(t *testing.T) {
+		ctx, other := newContextWithScope(t)
+		frontend := &mockFrontend{}
+		group := NewRemoteExecutionGroupEvaluator(frontend, enabled, log.NewNopLogger(), true, &planning.QueryParameters{}, limiter.NewUnlimitedMemoryConsumptionTracker(ctx))
+		resp, err := group.CreateInstantVectorExecution(ctx, createDummyNode(), types.NewInstantQueryTimeRange(time.Now()))
+		require.NoError(t, err)
+
+		resp.Close()
+		requireAllGroupsStarted(t, other, false)
+		require.NoError(t, resp.Start(ctx))
+		require.Equal(t, 0, frontend.requestCount)
+		requireAllGroupsStarted(t, other, true)
+	})
+
+	t.Run("all nodes closed after the request is sent and before the first read", func(t *testing.T) {
+		ctx, other := newContextWithScope(t)
+		stream := &mockResponseStream{
+			responses: []mockResponse{
+				{msg: newSeriesMetadata(0, false, labels.FromStrings("series", "1"))},
+			},
+		}
+		group := NewRemoteExecutionGroupEvaluator(&mockFrontend{stream: stream}, enabled, log.NewNopLogger(), false, &planning.QueryParameters{}, limiter.NewUnlimitedMemoryConsumptionTracker(ctx))
+		resp, err := group.CreateInstantVectorExecution(ctx, createDummyNode(), types.NewInstantQueryTimeRange(time.Now()))
+		require.NoError(t, err)
+
+		require.NoError(t, resp.Start(ctx))
+		requireAllGroupsStarted(t, other, false)
+
+		resp.Close()
+		requireAllGroupsStarted(t, other, true)
+	})
+
+	t.Run("request fails", func(t *testing.T) {
+		ctx, other := newContextWithScope(t)
+		group := NewRemoteExecutionGroupEvaluator(&failingFrontendMock{}, enabled, log.NewNopLogger(), true, &planning.QueryParameters{}, limiter.NewUnlimitedMemoryConsumptionTracker(ctx))
+		resp, err := group.CreateInstantVectorExecution(ctx, createDummyNode(), types.NewInstantQueryTimeRange(time.Now()))
+		require.NoError(t, err)
+
+		requireAllGroupsStarted(t, other, false)
+		require.EqualError(t, resp.Start(ctx), "failed to send request")
+		requireAllGroupsStarted(t, other, true)
+	})
+
+	t.Run("group that is not eagerly loaded reports its start when the evaluation reads its first message", func(t *testing.T) {
+		ctx, other := newContextWithScope(t)
+		stream := &mockResponseStream{
+			responses: []mockResponse{
+				{msg: newSeriesMetadata(0, false, labels.FromStrings("series", "1"))},
+			},
+		}
+		group := NewRemoteExecutionGroupEvaluator(&mockFrontend{stream: stream}, enabled, log.NewNopLogger(), false, &planning.QueryParameters{}, limiter.NewUnlimitedMemoryConsumptionTracker(ctx))
+		resp, err := group.CreateInstantVectorExecution(ctx, createDummyNode(), types.NewInstantQueryTimeRange(time.Now()))
+		require.NoError(t, err)
+		t.Cleanup(resp.Close)
+
+		require.NoError(t, resp.Start(ctx))
+		requireAllGroupsStarted(t, other, false)
+
+		_, err = resp.GetSeriesMetadata(ctx)
+		require.NoError(t, err)
+		requireAllGroupsStarted(t, other, true)
+	})
+
+	t.Run("eagerly loaded group reports its start when the first message arrives", func(t *testing.T) {
+		ctx, other := newContextWithScope(t)
+		stream := newChannelResponseStream()
+		group := NewRemoteExecutionGroupEvaluator(&mockFrontend{stream: stream}, enabled, log.NewNopLogger(), true, &planning.QueryParameters{}, limiter.NewUnlimitedMemoryConsumptionTracker(ctx))
+		resp, err := group.CreateInstantVectorExecution(ctx, createDummyNode(), types.NewInstantQueryTimeRange(time.Now()))
+		require.NoError(t, err)
+		t.Cleanup(resp.Close)
+
+		require.NoError(t, resp.Start(ctx))
+		requireAllGroupsStarted(t, other, false)
+
+		stream.responses <- mockResponse{msg: newSeriesMetadata(0, false, labels.FromStrings("series", "1"))}
+		require.Eventually(t, func() bool {
+			select {
+			case <-other.AllStarted():
+				return true
+			default:
+				return false
+			}
+		}, time.Second, time.Millisecond, "the group should report its start without the evaluation reading the message")
+	})
+
+	t.Run("register after seal fails", func(t *testing.T) {
+		scope := querymiddleware.NewRemoteExecutionEvaluationScope()
+		ctx := querymiddleware.ContextWithRemoteExecutionEvaluationScope(t.Context(), scope)
+		member, err := scope.Register()
+		require.NoError(t, err)
+		member.Seal()
+
+		group := NewRemoteExecutionGroupEvaluator(&mockFrontend{}, enabled, log.NewNopLogger(), true, &planning.QueryParameters{}, limiter.NewUnlimitedMemoryConsumptionTracker(ctx))
+		_, err = group.CreateScalarExecution(ctx, createDummyNode(), types.NewInstantQueryTimeRange(time.Now()))
+		require.EqualError(t, err, "remote execution group registered after the evaluation scope was sealed")
+	})
 }
 
 func TestResponseStreamBuffer(t *testing.T) {
@@ -2297,16 +2703,20 @@ func TestResponseStreamBuffer(t *testing.T) {
 }
 
 func TestMaxQueryParallelismWithRemoteExecution(t *testing.T) {
-	t.Run("with sharding running outside MQE", func(t *testing.T) {
-		runQueryParallelismTestCase(t, false)
-	})
+	for _, stopEagerLoadingAfterStart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stop eager loading after start=%v", stopEagerLoadingAfterStart), func(t *testing.T) {
+			t.Run("with sharding running outside MQE", func(t *testing.T) {
+				runQueryParallelismTestCase(t, false, stopEagerLoadingAfterStart)
+			})
 
-	t.Run("with sharding running inside MQE", func(t *testing.T) {
-		runQueryParallelismTestCase(t, true)
-	})
+			t.Run("with sharding running inside MQE", func(t *testing.T) {
+				runQueryParallelismTestCase(t, true, stopEagerLoadingAfterStart)
+			})
+		})
+	}
 }
 
-func runQueryParallelismTestCase(t *testing.T, enableMQESharding bool) {
+func runQueryParallelismTestCase(t *testing.T, enableMQESharding bool, stopEagerLoadingAfterStart bool) {
 	const maxQueryParallelism = int64(2)
 	count := atomic.NewInt64(0)
 	maxMtx := &sync.Mutex{}
@@ -2361,7 +2771,7 @@ func runQueryParallelismTestCase(t *testing.T, enableMQESharding bool) {
 		return &schedulerpb.SchedulerToFrontend{Status: schedulerpb.OK}
 	})
 
-	cfg := Config{LookBackDelta: 7 * time.Minute}
+	cfg := Config{LookBackDelta: 7 * time.Minute, RemoteExecutionStopEagerLoadingAfterStart: stopEagerLoadingAfterStart}
 	require.NoError(t, RegisterRemoteExecutionMaterializers(engine, frontend, cfg))
 
 	expr, err := promqlext.NewPromQLParser().ParseExpr("sum(foo)")
@@ -2387,7 +2797,7 @@ func runQueryParallelismTestCase(t *testing.T, enableMQESharding bool) {
 		})
 	})
 
-	handler := querymiddleware.NewEngineQueryRequestRoundTripperHandler(engine, codec, false, logger)
+	handler := querymiddleware.NewEngineQueryRequestRoundTripperHandler(engine, codec, querymiddleware.RemoteExecutionOptions{StopEagerLoadingAfterStart: stopEagerLoadingAfterStart}, logger)
 	resp, err := querymiddleware.NewLimitedParallelismRoundTripper(handler, codec, limits, true, middleware).RoundTrip(httpRequest)
 	require.NoError(t, err)
 	_, _ = io.Copy(io.Discard, resp.Body)
@@ -2683,7 +3093,7 @@ func TestMQEFannedOutQuerySharesOneRootQueryID(t *testing.T) {
 
 			// Do is called with ctx directly, so the root query ID reaches the engine the same way it
 			// does in production, where the transport handler puts it in the request context.
-			handler := querymiddleware.NewEngineQueryRequestRoundTripperHandler(engine, codec, false, logger)
+			handler := querymiddleware.NewEngineQueryRequestRoundTripperHandler(engine, codec, querymiddleware.RemoteExecutionOptions{}, logger)
 			_, err = handler.Do(ctx, request)
 			require.NoError(t, err)
 
@@ -2808,7 +3218,7 @@ func TestMQEQueueReservation_OneReservationPerEvaluation(t *testing.T) {
 				request = querymiddleware.NewPrometheusRangeQueryRequest("/api/v1/query_range", nil, timestamp.FromTime(end.Add(-queryRange)), timestamp.FromTime(end), time.Hour.Milliseconds(), 5*time.Minute, expr, requestoptions.Options{}, nil, "", nil)
 			}
 
-			handler := querymiddleware.NewEngineQueryRequestRoundTripperHandler(engine, codec, true, logger)
+			handler := querymiddleware.NewEngineQueryRequestRoundTripperHandler(engine, codec, querymiddleware.RemoteExecutionOptions{QueueReservationEnabled: true}, logger)
 			_, err = handler.Do(ctx, request)
 			if testCase.oneGroup {
 				require.NoError(t, err)
@@ -3011,7 +3421,7 @@ func TestRemoteExecution_ManyQuerierFailuresFailRootQueryOnce(t *testing.T) {
 			expr, err := promqlext.NewPromQLParser().ParseExpr("sum(foo)")
 			require.NoError(t, err)
 			request := querymiddleware.NewPrometheusInstantQueryRequest("/api/v1/query", nil, timestamp.FromTime(time.Now()), 5*time.Minute, expr, requestoptions.Options{}, nil, "", nil)
-			handler := querymiddleware.NewEngineQueryRequestRoundTripperHandler(engine, newTestCodec(), false, logger)
+			handler := querymiddleware.NewEngineQueryRequestRoundTripperHandler(engine, newTestCodec(), querymiddleware.RemoteExecutionOptions{}, logger)
 
 			_, err = handler.Do(ctx, request)
 			require.Error(t, err)
@@ -3065,9 +3475,9 @@ func TestRemoteExecution_ManyQuerierFailuresFailRootQueryOnce(t *testing.T) {
 
 func TestRemoteExecutionGroupEvaluator_RegisterAfterSealFails(t *testing.T) {
 	ctx := t.Context()
-	scope := querymiddleware.NewRemoteExecutionReservationScope()
+	scope := querymiddleware.NewRemoteExecutionEvaluationScope()
 	defer scope.Close(false)
-	ctx = querymiddleware.ContextWithRemoteExecutionReservationScope(ctx, scope)
+	ctx = querymiddleware.ContextWithRemoteExecutionEvaluationScope(ctx, scope)
 
 	member, err := scope.Register()
 	require.NoError(t, err)
@@ -3076,5 +3486,265 @@ func TestRemoteExecutionGroupEvaluator_RegisterAfterSealFails(t *testing.T) {
 	memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
 	group := NewRemoteExecutionGroupEvaluator(&mockFrontend{}, Config{QueueReservationEnabled: true}, log.NewNopLogger(), true, &planning.QueryParameters{}, memoryConsumptionTracker)
 	_, err = group.CreateScalarExecution(ctx, createDummyNode(), types.NewInstantQueryTimeRange(time.Now()))
-	require.EqualError(t, err, "remote execution group registered after the reservation scope was sealed")
+	require.EqualError(t, err, "remote execution group registered after the evaluation scope was sealed")
+}
+
+// newShardResponseMessages returns the response of one shard of sum(foo): seriesPerShard series
+// with the value 1, then the completion of the evaluation.
+func newShardResponseMessages(evaluateRequest *querierpb.EvaluateQueryRequest, seriesPerShard int, timestamp int64) ([]*frontendv2pb.QueryResultStreamRequest, error) {
+	if len(evaluateRequest.Nodes) != 1 {
+		return nil, fmt.Errorf("expected one node in the request, got %d", len(evaluateRequest.Nodes))
+	}
+	nodeIndex := evaluateRequest.Nodes[0].NodeIndex
+
+	series := make([]labels.Labels, 0, seriesPerShard)
+	msgs := make([]*frontendv2pb.QueryResultStreamRequest, 0, seriesPerShard+2)
+	for i := range seriesPerShard {
+		series = append(series, labels.FromStrings("node", strconv.FormatInt(nodeIndex, 10), "series", strconv.Itoa(i)))
+	}
+	msgs = append(msgs, newSeriesMetadata(nodeIndex, false, series...))
+	for range seriesPerShard {
+		msgs = append(msgs, newInstantVectorSeriesData(nodeIndex, []promql.FPoint{{T: timestamp, F: 1}}, nil))
+	}
+	msgs = append(msgs, newEvaluationCompleted(0, nil, nil))
+
+	return msgs, nil
+}
+
+// newShardingTestEngine returns an engine that shards sum(foo), and sends each shard to frontend.
+func newShardingTestEngine(t *testing.T, frontend ProtobufFrontend, cfg Config, maxQueryParallelism int) *streamingpromql.Engine {
+	limits := &mockLimitedParallelismLimits{maxQueryParallelism: maxQueryParallelism}
+	opts := streamingpromql.NewTestEngineOpts()
+	planner, err := streamingpromql.NewQueryPlannerWithoutOptimizationPasses(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+	require.NoError(t, err)
+	planner.RegisterQueryPlanOptimizationPass(remoteexec.NewOptimizationPass())
+	planner.RegisterASTOptimizationPass(sharding.NewOptimizationPass(limits, 0, nil, nil, log.NewNopLogger()))
+
+	engine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(nil), planner)
+	require.NoError(t, err)
+	require.NoError(t, RegisterRemoteExecutionMaterializers(engine, frontend, cfg))
+
+	return engine
+}
+
+// slotLimitedFrontend models queriers with a fixed number of slots, and no buffering between the
+// querier and the query-frontend: a sub-request holds its slot until the query-frontend has read
+// the last message of its response.
+type slotLimitedFrontend struct {
+	slots        chan struct{}
+	seriesPerLeg int
+	timestamp    int64
+	requestCount atomic.Int64
+}
+
+func (f *slotLimitedFrontend) DoProtobufRequest(ctx context.Context, req proto.Message, _, _ time.Time) (ResponseStream, error) {
+	msgs, err := newShardResponseMessages(req.(*querierpb.EvaluateQueryRequest), f.seriesPerLeg, f.timestamp)
+	if err != nil {
+		return nil, err
+	}
+	f.requestCount.Inc()
+
+	stream := &slotLimitedResponseStream{frontend: f, msgs: msgs, acquired: make(chan struct{}), closed: make(chan struct{})}
+	go func() {
+		select {
+		case f.slots <- struct{}{}:
+			close(stream.acquired)
+		case <-stream.closed:
+		case <-ctx.Done():
+		}
+	}()
+
+	return stream, nil
+}
+
+type slotLimitedResponseStream struct {
+	frontend    *slotLimitedFrontend
+	msgs        []*frontendv2pb.QueryResultStreamRequest
+	acquired    chan struct{}
+	closed      chan struct{}
+	closeOnce   sync.Once
+	releaseOnce sync.Once
+}
+
+func (s *slotLimitedResponseStream) Next(ctx context.Context) (*frontendv2pb.QueryResultStreamRequest, error) {
+	select {
+	case <-s.acquired:
+	case <-s.closed:
+		return nil, errStreamClosed
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+
+	if len(s.msgs) == 0 {
+		return nil, errEndOfStream
+	}
+
+	msg := s.msgs[0]
+	s.msgs = s.msgs[1:]
+
+	if len(s.msgs) == 0 {
+		s.release()
+	}
+
+	return msg, nil
+}
+
+func (s *slotLimitedResponseStream) release() {
+	s.releaseOnce.Do(func() { <-s.frontend.slots })
+}
+
+func (s *slotLimitedResponseStream) Close() {
+	s.closeOnce.Do(func() { close(s.closed) })
+
+	select {
+	case <-s.acquired:
+		s.release()
+	default:
+	}
+}
+
+func TestRemoteExecution_ShardedQueryWithMoreShardsThanQuerierSlots(t *testing.T) {
+	const querierSlots = 2
+	const seriesPerLeg = 4
+
+	for _, stopEagerLoadingAfterStart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stop eager loading after start=%v", stopEagerLoadingAfterStart), func(t *testing.T) {
+			ts := time.Now().Truncate(time.Second)
+			frontend := &slotLimitedFrontend{slots: make(chan struct{}, querierSlots), seriesPerLeg: seriesPerLeg, timestamp: timestamp.FromTime(ts)}
+			cfg := Config{LookBackDelta: 7 * time.Minute, RemoteExecutionStopEagerLoadingAfterStart: stopEagerLoadingAfterStart}
+			engine := newShardingTestEngine(t, frontend, cfg, querierSlots)
+
+			ctx := user.InjectOrgID(t.Context(), "the-user")
+			ctx, cancel := context.WithTimeoutCause(ctx, 20*time.Second, errors.New("test timed out: this may indicate a deadlock somewhere"))
+			defer cancel()
+			ctx = querymiddleware.ContextWithRemoteExecutionEvaluationScope(ctx, querymiddleware.NewRemoteExecutionEvaluationScope())
+
+			q, err := engine.NewInstantQuery(ctx, nil, nil, "sum(foo)", ts)
+			require.NoError(t, err)
+			defer q.Close()
+
+			res := q.Exec(ctx)
+			require.NoError(t, res.Err)
+
+			vector, err := res.Vector()
+			require.NoError(t, err)
+			require.Len(t, vector, 1)
+
+			// Every shard of sum(foo) returns seriesPerLeg series with the value 1.
+			shards := frontend.requestCount.Load()
+			require.Greater(t, shards, int64(querierSlots), "the query must have more shards than querier slots to exercise the deadlock")
+			require.Equal(t, float64(shards*seriesPerLeg), vector[0].F)
+		})
+	}
+}
+
+// startGatedFrontend returns the first message of each response at once. It returns the second
+// message only when every group of the evaluation has started, and the later messages only when
+// the test closes release. It counts the calls to Next that wait for release.
+type startGatedFrontend struct {
+	allStarted     <-chan struct{}
+	release        chan struct{}
+	seriesPerShard int
+	timestamp      int64
+	requestCount   atomic.Int64
+	heldReads      atomic.Int64
+}
+
+func (f *startGatedFrontend) DoProtobufRequest(_ context.Context, req proto.Message, _, _ time.Time) (ResponseStream, error) {
+	msgs, err := newShardResponseMessages(req.(*querierpb.EvaluateQueryRequest), f.seriesPerShard, f.timestamp)
+	if err != nil {
+		return nil, err
+	}
+	f.requestCount.Inc()
+
+	return &startGatedResponseStream{frontend: f, msgs: msgs, closed: make(chan struct{})}, nil
+}
+
+type startGatedResponseStream struct {
+	frontend  *startGatedFrontend
+	msgs      []*frontendv2pb.QueryResultStreamRequest
+	read      int
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (s *startGatedResponseStream) Next(ctx context.Context) (*frontendv2pb.QueryResultStreamRequest, error) {
+	var gate <-chan struct{}
+	switch {
+	case s.read == 1:
+		gate = s.frontend.allStarted
+	case s.read >= 2:
+		gate = s.frontend.release
+		select {
+		case <-gate:
+		default:
+			s.frontend.heldReads.Inc()
+		}
+	}
+
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-s.closed:
+			return nil, errStreamClosed
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
+	}
+
+	if s.read >= len(s.msgs) {
+		return nil, errEndOfStream
+	}
+
+	msg := s.msgs[s.read]
+	s.read++
+	return msg, nil
+}
+
+func (s *startGatedResponseStream) Close() {
+	s.closeOnce.Do(func() { close(s.closed) })
+}
+
+func TestRemoteExecution_ShardedQueryStopsEagerLoadingWhenEveryShardHasStarted(t *testing.T) {
+	const maxQueryParallelism = 4
+	const seriesPerShard = 4
+
+	ctx := user.InjectOrgID(t.Context(), "the-user")
+	ctx, cancel := context.WithTimeoutCause(ctx, 20*time.Second, errors.New("test timed out: this may indicate a deadlock somewhere"))
+	defer cancel()
+
+	// The test registers its own group, which has already started, to observe when every shard has started.
+	scope := querymiddleware.NewRemoteExecutionEvaluationScope()
+	observer, err := scope.Register()
+	require.NoError(t, err)
+	observer.Started()
+	ctx = querymiddleware.ContextWithRemoteExecutionEvaluationScope(ctx, scope)
+
+	ts := time.Now().Truncate(time.Second)
+	frontend := &startGatedFrontend{allStarted: observer.AllStarted(), release: make(chan struct{}), seriesPerShard: seriesPerShard, timestamp: timestamp.FromTime(ts)}
+	cfg := Config{LookBackDelta: 7 * time.Minute, RemoteExecutionStopEagerLoadingAfterStart: true}
+	engine := newShardingTestEngine(t, frontend, cfg, maxQueryParallelism)
+
+	q, err := engine.NewInstantQuery(ctx, nil, nil, "sum(foo)", ts)
+	require.NoError(t, err)
+	defer q.Close()
+
+	results := make(chan *promql.Result, 1)
+	go func() { results <- q.Exec(ctx) }()
+
+	// The evaluation reads the shards one after the other, so it waits for release in the first shard
+	// that it reads. A shard that still eagerly loads its response also waits for release.
+	require.Eventually(t, func() bool { return frontend.heldReads.Load() >= 1 }, 10*time.Second, time.Millisecond, "the evaluation should wait for the third message of a shard")
+	require.Never(t, func() bool { return frontend.heldReads.Load() > 1 }, 100*time.Millisecond, time.Millisecond, "only the evaluation should read a shard after every shard has started")
+	close(frontend.release)
+
+	res := <-results
+	require.NoError(t, res.Err)
+	vector, err := res.Vector()
+	require.NoError(t, err)
+	require.Len(t, vector, 1)
+
+	shards := frontend.requestCount.Load()
+	require.Greater(t, shards, int64(1), "the query must have more than one shard to have more than one eagerly loaded group")
+	require.Equal(t, float64(shards*seriesPerShard), vector[0].F)
 }
