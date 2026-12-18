@@ -1026,6 +1026,7 @@
   "compactor.first-level-compaction-skip-future-max-time": true,
   "compactor.cleanup-interval": 900000000000,
   "compactor.cleanup-concurrency": 20,
+  "compactor.cleanup-shutdown-grace-period": 0,
   "compactor.deletion-delay": 43200000000000,
   "compactor.tenant-cleanup-delay": 21600000000000,
   "compactor.max-compaction-time": 3600000000000,

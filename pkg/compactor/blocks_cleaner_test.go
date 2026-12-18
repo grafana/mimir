@@ -322,6 +322,86 @@ func TestBlocksCleaner_ShouldContinueOnBlockDeletionFailure(t *testing.T) {
 	assert.ElementsMatch(t, []ulid.ULID{block3}, idx.BlockDeletionMarks.GetULIDs())
 }
 
+func TestBlocksCleaner_ShutdownGracePeriod(t *testing.T) {
+	const (
+		userID              = "user-1"
+		shutdownGracePeriod = time.Minute
+	)
+
+	for name, tc := range map[string]struct {
+		shutdownGracePeriod time.Duration
+		holdAfterStop       time.Duration
+		expectIndexWritten  bool
+	}{
+		"disabled": {
+			shutdownGracePeriod: 0,
+			expectIndexWritten:  false,
+		},
+		"cleanup completes within the grace period": {
+			shutdownGracePeriod: shutdownGracePeriod,
+			holdAfterStop:       shutdownGracePeriod - time.Second,
+			expectIndexWritten:  true,
+		},
+		"grace period expires": {
+			shutdownGracePeriod: shutdownGracePeriod,
+			holdAfterStop:       shutdownGracePeriod,
+			expectIndexWritten:  false,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// Create blocks outside the bubble, because TSDB leaves background goroutines until the test cleanup.
+			bkt, _ := mimir_testutil.PrepareFilesystemBucket(t)
+			bkt = block.BucketWithGlobalMarkers(bkt)
+			block1 := createTSDBBlock(t, bkt, userID, 10, 20, 2, nil)
+			block2 := createTSDBBlock(t, bkt, userID, 20, 30, 2, nil)
+
+			synctest.Test(t, func(t *testing.T) {
+				deletionDelay := 12 * time.Hour
+				createDeletionMark(t, bkt, userID, block2, time.Now().Add(-deletionDelay).Add(-time.Hour))
+
+				// Hold the cleanup in the middle of deleting the marked block, and stop the cleaner meanwhile.
+				releaseDelete := make(chan struct{})
+				var once sync.Once
+				hooked := &hookBucket{
+					Bucket: bkt,
+					preDeleteHook: func(context.Context, string) {
+						once.Do(func() { <-releaseDelete })
+					},
+				}
+
+				cfg := BlocksCleanerConfig{
+					DeletionDelay:                 deletionDelay,
+					CleanupInterval:               time.Hour,
+					CleanupConcurrency:            1,
+					ShutdownGracePeriod:           tc.shutdownGracePeriod,
+					DeleteBlocksConcurrency:       1,
+					GetDeletionMarkersConcurrency: 1,
+				}
+				logger := log.NewNopLogger()
+				cleaner := NewBlocksCleaner(cfg, hooked, tsdb.AllUsers, newMockConfigProvider(), logger, nil)
+
+				require.NoError(t, cleaner.StartAsync(t.Context()))
+				synctest.Wait()
+
+				cleaner.StopAsync()
+				time.Sleep(tc.holdAfterStop)
+				synctest.Wait()
+
+				close(releaseDelete)
+				require.NoError(t, cleaner.AwaitTerminated(t.Context()))
+
+				idx, err := bucketindex.ReadIndex(t.Context(), bkt, userID, nil, logger)
+				if !tc.expectIndexWritten {
+					require.ErrorIs(t, err, bucketindex.ErrIndexNotFound)
+					return
+				}
+				require.NoError(t, err)
+				assert.ElementsMatch(t, []ulid.ULID{block1}, idx.Blocks.GetULIDs())
+			})
+		})
+	}
+}
+
 func TestBlocksCleaner_ShouldRebuildBucketIndexOnCorruptedOne(t *testing.T) {
 	const userID = "user-1"
 

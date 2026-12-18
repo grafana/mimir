@@ -43,10 +43,13 @@ const (
 	scanUsersMaxWait                     = 5 * time.Minute
 )
 
+var errCleanupShutdownGracePeriodExpired = errors.New("blocks cleanup shutdown grace period expired")
+
 type BlocksCleanerConfig struct {
 	DeletionDelay                 time.Duration
 	CleanupInterval               time.Duration
 	CleanupConcurrency            int
+	ShutdownGracePeriod           time.Duration // How long in-progress tenant cleanups may continue after shutdown begins.
 	TenantCleanupDelay            time.Duration // Delay before removing tenant deletion mark and "debug".
 	DeleteBlocksConcurrency       int
 	GetDeletionMarkersConcurrency int
@@ -304,6 +307,27 @@ func (c *BlocksCleaner) refreshOwnedUsers(ctx context.Context) (*ownedUsers, err
 
 // cleanUsers must be concurrency-safe because some invocations may take longer and overlap with the next periodic invocation.
 func (c *BlocksCleaner) cleanUsers(ctx context.Context, users *ownedUsers, logger log.Logger) error {
+	workCtx := ctx
+	if c.cfg.ShutdownGracePeriod > 0 {
+		// Let in-progress tenant cleanups upload the updated bucket index during shutdown,
+		// so the next owner of the tenant doesn't start from a stale index.
+		var cancel context.CancelCauseFunc
+		workCtx, cancel = context.WithCancelCause(context.WithoutCancel(ctx))
+		defer cancel(nil)
+
+		stop := context.AfterFunc(ctx, func() {
+			t := time.NewTimer(c.cfg.ShutdownGracePeriod)
+			defer t.Stop()
+			select {
+			case <-t.C:
+				cancel(errCleanupShutdownGracePeriodExpired)
+			case <-workCtx.Done():
+			}
+		})
+		defer stop()
+	}
+
+	// Dispatch on ctx, so that no new tenants are started once shutdown begins.
 	return c.singleFlight.ForEachNotInFlight(ctx, users.all, func(ctx context.Context, userID string) error {
 		userLogger := util_log.WithUserID(userID, logger)
 		if users.deleted[userID] {
@@ -314,7 +338,8 @@ func (c *BlocksCleaner) cleanUsers(ctx context.Context, users *ownedUsers, logge
 			return nil
 		}
 
-		if err := c.cleanUser(ctx, userID, userLogger); err != nil {
+		// We pass workCtx here because we want each cleanUser in-flight to shut down gracefully.
+		if err := c.cleanUser(workCtx, userID, userLogger); err != nil {
 			return fmt.Errorf("failed to delete blocks for user %s: %w", userID, err)
 		}
 

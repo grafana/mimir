@@ -7142,6 +7142,13 @@ The `compactor` block configures the compactor component.
 # CLI flag: -compactor.cleanup-concurrency
 [cleanup_concurrency: <int> | default = 20]
 
+# (experimental) How long the compactor waits on shutdown for in-progress blocks
+# cleanup and maintenance to complete, before it cancels them. The compactor
+# stays in the ring until the cleanup completes or the grace period expires. 0 =
+# cancel immediately.
+# CLI flag: -compactor.cleanup-shutdown-grace-period
+[cleanup_shutdown_grace_period: <duration> | default = 0s]
+
 # (advanced) Time before a block marked for deletion is deleted from bucket. If
 # not 0, blocks will be marked for deletion and the compactor component will
 # permanently delete blocks marked for deletion from the bucket. If 0, blocks
