@@ -18,12 +18,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
-	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunks"
-	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/prometheus/prometheus/util/zeropool"
 
-	"github.com/grafana/mimir/pkg/ingester/activeseries"
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/querier/api"
@@ -426,22 +423,6 @@ func (i *Ingester) LabelNamesAndValues(request *client.LabelNamesAndValuesReques
 	return db.engine().queryLabelNamesAndValues(matchers, request.GetCountMethod() == client.ACTIVE, stream)
 }
 
-func (e *prometheusEngine) queryLabelNamesAndValues(matchers []*labels.Matcher, activeOnly bool, stream client.Ingester_LabelNamesAndValuesServer) error {
-	index, err := e.Head().Index()
-	if err != nil {
-		return err
-	}
-	defer index.Close()
-
-	valueFilter := func(name, value string) (bool, error) {
-		if !activeOnly {
-			return true, nil
-		}
-		return activeseries.IsLabelValueActive(stream.Context(), index, e.activeSeries, name, value)
-	}
-	return labelNamesAndValues(index, matchers, labelNamesAndValuesTargetSizeBytes, stream, valueFilter)
-}
-
 // labelValuesCardinalityTargetSizeBytes is the maximum allowed size in bytes for label cardinality response.
 // We arbitrarily set it to 1mb to avoid reaching the actual gRPC default limit (4mb).
 const labelValuesCardinalityTargetSizeBytes = 1 * 1024 * 1024
@@ -473,26 +454,6 @@ func (i *Ingester) LabelValuesCardinality(req *client.LabelValuesCardinalityRequ
 		return fmt.Errorf("unknown count method %q", req.GetCountMethod())
 	}
 	return db.engine().queryLabelValuesCardinality(req.GetLabelNames(), matchers, req.GetCountMethod() == client.ACTIVE, srv)
-}
-
-func (e *prometheusEngine) queryLabelValuesCardinality(names []string, matchers []*labels.Matcher, activeOnly bool, srv client.Ingester_LabelValuesCardinalityServer) error {
-	idx, err := e.Head().Index()
-	if err != nil {
-		return err
-	}
-	defer idx.Close()
-
-	postingsForMatchersFn := tsdb.PostingsForMatchers
-	if activeOnly {
-		postingsForMatchersFn = func(ctx context.Context, ix tsdb.IndexPostingsReader, ms ...*labels.Matcher) (index.Postings, error) {
-			postings, err := tsdb.PostingsForMatchers(ctx, ix, ms...)
-			if err != nil {
-				return nil, err
-			}
-			return activeseries.NewPostings(e.activeSeries, postings), nil
-		}
-	}
-	return labelValuesCardinality(names, matchers, idx, postingsForMatchersFn, labelValuesCardinalityTargetSizeBytes, e.computeWorkerPool, e.userID, e.labelValuesChunkSize, srv)
 }
 
 func createUserStats(db *userTSDB, req *client.UserStatsRequest) (*client.UserStatsResponse, error) {
@@ -579,21 +540,6 @@ func (i *Ingester) QueryStream(req *client.QueryRequest, stream client.Ingester_
 	i.metrics.queriedSamples.Observe(float64(stats.Samples))
 	spanlog.DebugLog("series", stats.Series, "samples", stats.Samples, "chunks", stats.Chunks, "batches", stats.Batches)
 	return nil
-}
-
-func (e *prometheusEngine) queryStream(hints *storage.SelectHints, matchers []*labels.Matcher, unordered bool, batchSize uint64, stream client.Ingester_QueryStreamServer) (streamStats, error) {
-	q, err := e.ChunkQuerier(hints.Start, hints.End, unordered)
-	if err != nil {
-		return streamStats{}, err
-	}
-	// The querier must remain open until we've finished streaming chunks.
-	defer q.Close()
-	allSeries, count, err := sendStreamingQuerySeries(stream.Context(), q, hints, matchers, stream)
-	if err != nil {
-		return streamStats{}, err
-	}
-	samples, chunks, batches, err := sendStreamingQueryChunks(allSeries, stream, batchSize)
-	return streamStats{Series: count, Samples: samples, Chunks: chunks, Batches: batches}, err
 }
 
 // chunkSeriesNode is used a build a linked list of slices of series.
