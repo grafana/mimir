@@ -1,0 +1,86 @@
+---
+# Source: mimir-distributed/charts/minio/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: test-distributor-zone-aware-values-minio
+  labels:
+    app: minio
+    chart: minio-5.4.0
+    release: test-distributor-zone-aware-values
+    heritage: Helm
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 100%
+      maxUnavailable: 0
+  replicas: 1
+  selector:
+    matchLabels:
+      app: minio
+      release: test-distributor-zone-aware-values
+  template:
+    metadata:
+      name: test-distributor-zone-aware-values-minio
+      labels:
+        app: minio
+        release: test-distributor-zone-aware-values
+      annotations:
+        checksum/secrets: 99c03bacbbbdc273e6911239c1109d520366a5757284c8e6971ea0c20916d33b
+        checksum/config: 3088f2deffe1884efa938840935f20d46bf3bed3adb95b3261c907daec459a77
+    spec:
+      securityContext:
+        
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 1000
+        runAsUser: 1000
+      
+      serviceAccountName: minio-sa
+      containers:
+        - name: minio
+          image: "pgsty/silo:RELEASE.2026-09-03T13-18-01Z"
+          imagePullPolicy: IfNotPresent
+          command:
+            - "/bin/sh"
+            - "-ce"
+            - "/usr/bin/docker-entrypoint.sh minio server /export -S /etc/minio/certs/ --address :9000 --console-address :9001"
+          volumeMounts:
+            - name: minio-user
+              mountPath: "/tmp/credentials"
+              readOnly: true
+            - name: export
+              mountPath: /export            
+          ports:
+            - name: http
+              containerPort: 9000
+            - name: http-console
+              containerPort: 9001
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: test-distributor-zone-aware-values-minio
+                  key: rootUser
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: test-distributor-zone-aware-values-minio
+                  key: rootPassword
+            - name: MINIO_PROMETHEUS_AUTH_TYPE
+              value: "public"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          securityContext: 
+            readOnlyRootFilesystem: false      
+      volumes:
+        - name: export
+          persistentVolumeClaim:
+            claimName: test-distributor-zone-aware-values-minio
+        - name: minio-user
+          secret:
+            secretName: test-distributor-zone-aware-values-minio        
+

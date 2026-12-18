@@ -1,18 +1,30 @@
 {{- if .Values.distributor.enabled }}
+{{- $args := dict "ctx" . "component" "distributor" "memberlist" true -}}
+{{- $zonesMap := include "mimir.zoneAwareReplicationMap" $args | fromYaml -}}
+{{- $first := true }}
+{{- range $zoneName, $rolloutZone := $zonesMap }}
+{{- if not $first }}
+---
+{{ end }}
+{{- $first = false }}
+{{- with $ -}}
+{{- $_ := set $args "rolloutZoneName" $zoneName -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "mimir.resourceName" (dict "ctx" . "component" "distributor") }}
+  name: {{ include "mimir.resourceName" $args }}
   labels:
-    {{- include "mimir.labels" (dict "ctx" . "component" "distributor" "memberlist" true) | nindent 4 }}
+    {{- include "mimir.labels" $args | nindent 4 }}
   annotations:
     {{- toYaml .Values.distributor.annotations | nindent 4 }}
   namespace: {{ .Release.Namespace | quote }}
 spec:
-  {{- if or (not .Values.distributor.kedaAutoscaling.enabled) (.Values.distributor.kedaAutoscaling.preserveReplicas) }}
+  {{- if and (not $zoneName) .Values.distributor.zoneAwareReplication.enabled .Values.distributor.zoneAwareReplication.migration.enabled .Values.distributor.zoneAwareReplication.migration.scaleDownDefaultZone }}
+  replicas: 0
+  {{- else if or (not .Values.distributor.kedaAutoscaling.enabled) (.Values.distributor.kedaAutoscaling.preserveReplicas) }}
   # If replicas is not number (when using values file it's float64, when using --set arg it's int64) and is false (i.e. null) don't set it
   {{- if or (or (kindIs "int64" .Values.distributor.replicas) (kindIs "float64" .Values.distributor.replicas)) (.Values.distributor.replicas) }}
-  replicas: {{ .Values.distributor.replicas }}
+  replicas: {{ $rolloutZone.replicas }}
   {{- end }}
   {{- end }}
   {{- with .Values.distributor.revisionHistoryLimit }}
@@ -20,13 +32,13 @@ spec:
   {{- end }}
   selector:
     matchLabels:
-      {{- include "mimir.selectorLabels" (dict "ctx" . "component" "distributor" "memberlist" true) | nindent 6 }}
+      {{- include "mimir.selectorLabels" $args | nindent 6 }}
   strategy:
     {{- toYaml .Values.distributor.strategy | nindent 4 }}
   template:
     metadata:
       labels:
-        {{- include "mimir.podLabels" (dict "ctx" . "component" "distributor" "memberlist" true) | nindent 8 }}
+        {{- include "mimir.podLabels" $args | nindent 8 }}
       annotations:
         {{- include "mimir.podAnnotations" (dict "ctx" . "component" "distributor") | nindent 8 }}
       namespace: {{ .Release.Namespace | quote }}
@@ -119,11 +131,11 @@ spec:
 {{- if .Values.distributor.extraContainers }}
 {{ toYaml .Values.distributor.extraContainers | indent 8}}
 {{- end }}
-      {{- with .Values.distributor.nodeSelector }}
+      {{- with $rolloutZone.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.distributor.affinity }}
+      {{- with $rolloutZone.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -153,4 +165,6 @@ spec:
           emptyDir: {}
         - name: active-queries
           emptyDir: {}
+{{- end }}
+{{- end }}
 {{- end }}

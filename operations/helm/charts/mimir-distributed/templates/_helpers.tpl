@@ -592,7 +592,11 @@ which allows us to keep generating everything for the default zone.
 {{- $numberOfZones := len $componentSection.zoneAwareReplication.zones -}}
 {{- $ingestStorageEnabled := ((include "mimir.calculatedConfig" .ctx | fromYaml).ingest_storage).enabled -}}
 {{- /* Allow a minimum of 2 ingester zones with ingest storage enabled */ -}}
-{{- if and (lt $numberOfZones 3) (or (not $ingestStorageEnabled) (ne .component "ingester")) -}}
+{{- /* Distributors do not replicate data, so they can run in any number of zones */ -}}
+{{- if and (eq .component "distributor") (lt $numberOfZones 1) -}}
+{{- fail "When zone-awareness is enabled for distributors, you must have at least 1 zone defined." -}}
+{{- end -}}
+{{- if and (ne .component "distributor") (lt $numberOfZones 3) (or (not $ingestStorageEnabled) (ne .component "ingester")) -}}
 {{- fail "When zone-awareness is enabled, you must have at least 3 zones defined." -}}
 {{- end -}}
 {{- if and (lt $numberOfZones 2) (eq .component "ingester") $ingestStorageEnabled -}}
