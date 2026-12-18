@@ -5042,7 +5042,7 @@ The `limits` block configures default and per-tenant limits imposed by component
 
 # (experimental) The maximum estimated memory a single query can consume at
 # once, in bytes. This limit is only enforced when Mimir's query engine is in
-# use. This limit is enforced in the querier. 0 to disable.
+# use. This limit is enforced in the querier and query-frontend. 0 to disable.
 # CLI flag: -querier.max-estimated-memory-consumption-per-query
 [max_estimated_memory_consumption_per_query: <int> | default = 0]
 
