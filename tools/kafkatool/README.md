@@ -15,6 +15,8 @@ With compartments, pass the same templated `--topic`, `--kafka-address` and SASL
   offsets list --topic 'ingest-rc-<read-compartment-id>' --read-compartment 2
 ```
 
+Consumer group names aren't resolved: pass `--group` as is. Ingesters use the group `<instance-id>-wc-<write compartment ID>` (for example `ingester-zone-a-rc-1-0-wc-1`) on the Kafka cluster of that write compartment.
+
 ## Examples
 
 List topics and a topic's partition leaders:
