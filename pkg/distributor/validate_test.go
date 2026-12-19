@@ -8,11 +8,14 @@ package distributor
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -30,11 +33,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
+	"golang.org/x/crypto/blake2b"
 	grpcstatus "google.golang.org/grpc/status"
 	golangproto "google.golang.org/protobuf/proto"
 
@@ -43,6 +48,7 @@ import (
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/globalerror"
+	"github.com/grafana/mimir/pkg/util/rw2util"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
 
@@ -985,8 +991,13 @@ func TestValidateMetadata(t *testing.T) {
 
 // validateLabelsErr runs validateLabels and returns the error it recorded.
 func validateLabelsErr(cfg labelValidationConfig, ls []mimirpb.UnsafeMutableLabel, skipLabelValidation, skipLabelCountValidation bool) error {
+	validator := writeRequestValidator{
+		cfg:                      validationConfig{labels: cfg},
+		skipLabelValidation:      skipLabelValidation,
+		skipLabelCountValidation: skipLabelCountValidation,
+	}
 	var res validationResult
-	validateLabels(&res, cfg, ls, skipLabelValidation, skipLabelCountValidation, nil, 1)
+	validator.validateLabels(&res, ls, 1)
 	return res.Error()
 }
 
@@ -1084,8 +1095,9 @@ func TestValidateLabels_BlockedLabelNamesForLabelValueBytes(t *testing.T) {
 			{Name: "logs", Value: "some log line"},
 		}
 
+		validator := writeRequestValidator{cfg: validationConfig{labels: cfg}}
 		var res validationResult
-		validateLabels(&res, cfg, ls, false, false, nil, 1)
+		validator.validateLabels(&res, ls, 1)
 		m.update(res.discardedSamplesByReason, userID, "")
 		require.Equal(t, blockedLabelValueBytesError{
 			LabelName: "logs",
@@ -1182,8 +1194,9 @@ func TestValidateLabel_UseAfterRelease(t *testing.T) {
 	careg := prometheus.NewRegistry()
 	manager, err := costattribution.NewManager(5*time.Second, 10*time.Second, log.NewNopLogger(), limits, reg, careg)
 	require.NoError(t, err)
+	validator := writeRequestValidator{cfg: validationConfig{labels: cfg}, skipLabelValidation: true, skipLabelCountValidation: true}
 	var res validationResult
-	validateLabels(&res, cfg, ts.Labels, true, true, nil, 1)
+	validator.validateLabels(&res, ts.Labels, 1)
 	s.update(res.discardedSamplesByReason, userID, "custom label")
 	for reason, count := range res.discardedSamplesByReason {
 		manager.SampleTracker(userID).IncrementDiscardedSamples(ts.Labels, float64(count), reason, time.Now())
@@ -1460,10 +1473,24 @@ func TestNativeHistogramDownScaling(t *testing.T) {
 			registry := prometheus.NewRegistry()
 			metrics := newSampleValidationMetrics(registry)
 			labels := []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "h"}, {Name: "a", Value: "a"}}
+			var count uint64
+			var running int64
+			for _, d := range tc.deltas {
+				running += d
+				count += uint64(running)
+			}
 			hist := &mimirpb.Histogram{
 				Schema:         tc.schema,
+				Count:          &mimirpb.Histogram_CountInt{CountInt: count},
 				PositiveSpans:  []mimirpb.BucketSpan{{Offset: tc.offset, Length: uint32(len(tc.deltas))}},
 				PositiveDeltas: tc.deltas,
+			}
+			if tc.schema == mimirpb.NativeHistogramsWithCustomBucketsSchema {
+				numBounds := int(tc.offset) + len(tc.deltas)
+				hist.CustomValues = make([]float64, numBounds)
+				for i := range numBounds {
+					hist.CustomValues[i] = float64(i + 1)
+				}
 			}
 			var res validationResult
 			updated, _ := validateSampleHistogram(&res, model.Now(), tc.cfg, labels, hist)
@@ -1479,6 +1506,202 @@ func TestNativeHistogramDownScaling(t *testing.T) {
 			require.Equal(t, tc.expectedDeltas, hist.PositiveDeltas)
 		})
 	}
+}
+
+func TestValidateSampleHistogramStructure(t *testing.T) {
+	now := model.Now()
+	ts := int64(now)
+
+	testCases := []struct {
+		name      string
+		histogram mimirpb.Histogram
+		wantErrID globalerror.ID
+	}{
+		{
+			name: "count mismatch",
+			histogram: mimirpb.Histogram{
+				Timestamp:      ts,
+				Schema:         0,
+				Count:          &mimirpb.Histogram_CountInt{CountInt: 1},
+				PositiveSpans:  []mimirpb.BucketSpan{{Offset: 0, Length: 1}},
+				PositiveDeltas: []int64{2},
+			},
+			wantErrID: globalerror.NativeHistogramCountMismatch,
+		},
+		{
+			name: "count not big enough with NaN sum",
+			histogram: mimirpb.Histogram{
+				Timestamp:      ts,
+				Schema:         0,
+				Sum:            math.NaN(),
+				Count:          &mimirpb.Histogram_CountInt{CountInt: 1},
+				PositiveSpans:  []mimirpb.BucketSpan{{Offset: 0, Length: 1}},
+				PositiveDeltas: []int64{2},
+			},
+			wantErrID: globalerror.NativeHistogramCountNotBigEnough,
+		},
+		{
+			name: "negative float count",
+			histogram: mimirpb.Histogram{
+				Timestamp: ts,
+				Schema:    0,
+				Count:     &mimirpb.Histogram_CountFloat{CountFloat: -1},
+			},
+			wantErrID: globalerror.NativeHistogramNegativeCount,
+		},
+		{
+			name: "negative bucket count",
+			histogram: mimirpb.Histogram{
+				Timestamp:      ts,
+				Schema:         0,
+				Count:          &mimirpb.Histogram_CountFloat{CountFloat: 1},
+				PositiveSpans:  []mimirpb.BucketSpan{{Offset: 0, Length: 1}},
+				PositiveCounts: []float64{-1},
+			},
+			wantErrID: globalerror.NativeHistogramNegativeBucketCount,
+		},
+		{
+			name: "span negative offset",
+			histogram: mimirpb.Histogram{
+				Timestamp:      ts,
+				Schema:         0,
+				Count:          &mimirpb.Histogram_CountInt{CountInt: 2},
+				PositiveSpans:  []mimirpb.BucketSpan{{Offset: 0, Length: 1}, {Offset: -1, Length: 1}},
+				PositiveDeltas: []int64{1, 0},
+			},
+			wantErrID: globalerror.NativeHistogramSpanNegativeOffset,
+		},
+		{
+			name: "spans buckets mismatch",
+			histogram: mimirpb.Histogram{
+				Timestamp:      ts,
+				Schema:         0,
+				Count:          &mimirpb.Histogram_CountInt{CountInt: 1},
+				PositiveSpans:  []mimirpb.BucketSpan{{Offset: 0, Length: 2}},
+				PositiveDeltas: []int64{1},
+			},
+			wantErrID: globalerror.NativeHistogramSpansBucketsMismatch,
+		},
+		{
+			name: "span index out of int32 range",
+			histogram: mimirpb.Histogram{
+				Timestamp:      ts,
+				Schema:         0,
+				Count:          &mimirpb.Histogram_CountInt{CountInt: 1},
+				PositiveSpans:  []mimirpb.BucketSpan{{Offset: math.MinInt32, Length: 1}},
+				PositiveDeltas: []int64{1},
+			},
+			wantErrID: globalerror.NativeHistogramSpanIndexOutOfRange,
+		},
+		{
+			name: "exponential schema with custom bounds",
+			histogram: mimirpb.Histogram{
+				Timestamp:    ts,
+				Schema:       0,
+				CustomValues: []float64{1.0},
+			},
+			wantErrID: globalerror.NativeHistogramExpSchemaCustomBounds,
+		},
+		{
+			name: "NHCB custom bounds mismatch",
+			histogram: mimirpb.Histogram{
+				Timestamp:      ts,
+				Schema:         histogram.CustomBucketsSchema,
+				Count:          &mimirpb.Histogram_CountInt{CountInt: 2},
+				PositiveSpans:  []mimirpb.BucketSpan{{Offset: 0, Length: 2}},
+				PositiveDeltas: []int64{1, 0},
+			},
+			wantErrID: globalerror.NativeHistogramCustomBucketsMismatch,
+		},
+		{
+			name: "NHCB non-increasing custom bounds",
+			histogram: mimirpb.Histogram{
+				Timestamp:    ts,
+				Schema:       histogram.CustomBucketsSchema,
+				CustomValues: []float64{2.0, 1.0},
+			},
+			wantErrID: globalerror.NativeHistogramCustomBucketsInvalid,
+		},
+		{
+			name: "NHCB infinite custom bound",
+			histogram: mimirpb.Histogram{
+				Timestamp:    ts,
+				Schema:       histogram.CustomBucketsSchema,
+				CustomValues: []float64{1.0, math.Inf(1)},
+			},
+			wantErrID: globalerror.NativeHistogramCustomBucketsInfinite,
+		},
+		{
+			name: "NHCB NaN custom bound",
+			histogram: mimirpb.Histogram{
+				Timestamp:    ts,
+				Schema:       histogram.CustomBucketsSchema,
+				CustomValues: []float64{math.NaN()},
+			},
+			wantErrID: globalerror.NativeHistogramCustomBucketsNaN,
+		},
+		{
+			name: "NHCB non-zero zero count",
+			histogram: mimirpb.Histogram{
+				Timestamp: ts,
+				Schema:    histogram.CustomBucketsSchema,
+				Count:     &mimirpb.Histogram_CountInt{CountInt: 1},
+				ZeroCount: &mimirpb.Histogram_ZeroCountInt{ZeroCountInt: 1},
+			},
+			wantErrID: globalerror.NativeHistogramCustomBucketsZeroCount,
+		},
+		{
+			name: "NHCB non-zero zero threshold",
+			histogram: mimirpb.Histogram{
+				Timestamp:     ts,
+				Schema:        histogram.CustomBucketsSchema,
+				ZeroThreshold: 0.001,
+			},
+			wantErrID: globalerror.NativeHistogramCustomBucketsZeroThreshold,
+		},
+		{
+			name: "NHCB negative spans",
+			histogram: mimirpb.Histogram{
+				Timestamp:     ts,
+				Schema:        histogram.CustomBucketsSchema,
+				NegativeSpans: []mimirpb.BucketSpan{{Offset: 0, Length: 1}},
+			},
+			wantErrID: globalerror.NativeHistogramCustomBucketsNegativeSpans,
+		},
+		{
+			name: "NHCB negative buckets",
+			histogram: mimirpb.Histogram{
+				Timestamp:      ts,
+				Schema:         histogram.CustomBucketsSchema,
+				NegativeDeltas: []int64{1},
+			},
+			wantErrID: globalerror.NativeHistogramCustomBucketsNegativeBuckets,
+		},
+	}
+
+	registry := prometheus.NewRegistry()
+	metrics := newSampleValidationMetrics(registry)
+	ls := []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "test_hist"}}
+	cfg := sampleValidationConfig{}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var res validationResult
+			h := tc.histogram
+			updated, valid := validateSampleHistogram(&res, now, cfg, ls, &h)
+			metrics.update(res.discardedSamplesByReason, "user-1", "group-1")
+			require.False(t, updated)
+			require.False(t, valid)
+			require.Error(t, res.Error())
+			require.ErrorContains(t, res.Error(), fmt.Sprintf("(err-mimir-%s)", tc.wantErrID))
+		})
+	}
+
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(fmt.Sprintf(`
+		# HELP cortex_discarded_samples_total The total number of samples that were discarded.
+		# TYPE cortex_discarded_samples_total counter
+		cortex_discarded_samples_total{group="group-1",reason="invalid_native_histogram",user="user-1"} %d
+	`, len(testCases))), "cortex_discarded_samples_total"))
 }
 
 func tooManyLabelsArgs(series []mimirpb.LabelAdapter, limit int) []any {
@@ -1550,15 +1773,32 @@ func TestValidUTF8Message(t *testing.T) {
 	}
 }
 
-func TestHashLabelValueInto(t *testing.T) {
+func TestWriteRequestValidator_ReplaceTooLongValue(t *testing.T) {
 	t.Parallel()
 
-	input := strings.Repeat("x", 100)
-	result := hashLabelValueInto(input, input)
-	require.Equal(t, "(hash:58f49f86224fc9467549c0954fb0b9dc706e6728023bb7bd88b7958cf2115ac8)", result)
-	require.Len(t, result, validation.LabelValueHashLen)
-	// Check that input's underlying array was kept.
-	require.Equal(t, unsafe.StringData(input), unsafe.StringData(result))
+	const wantHash = "(hash:58f49f86224fc9467549c0954fb0b9dc706e6728023bb7bd88b7958cf2115ac8)"
+	for _, tc := range []struct {
+		name      string
+		prefixLen int
+		want      string
+	}{
+		{name: "drop", prefixLen: 0, want: wantHash},
+		{name: "truncate", prefixLen: 9, want: "xxxxxxxxx" + wantHash},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var validator writeRequestValidator
+			input := strings.Repeat("x", 100)
+
+			result := validator.replaceTooLongValue(input, tc.prefixLen)
+			require.Equal(t, tc.want, result)
+			// The input must be left untouched, and the result must not reference its bytes.
+			require.Equal(t, strings.Repeat("x", 100), input)
+			require.NotSame(t, unsafe.StringData(input), unsafe.StringData(result))
+
+			// Replacing the same value again returns the memoized replacement.
+			require.Same(t, unsafe.StringData(result), unsafe.StringData(validator.replaceTooLongValue(input, tc.prefixLen)))
+		})
+	}
 }
 
 type logRecorder struct {
@@ -1704,6 +1944,125 @@ func TestValidateSample_EnforceOOOWindowOnDistributor(t *testing.T) {
 			herr := hres.Error()
 			require.Error(t, herr)
 			require.Contains(t, herr.Error(), string(tc.wantErrID))
+		})
+	}
+}
+
+func TestValidateLabels_RW2SharedOverLengthLabelValues(t *testing.T) {
+	t.Parallel()
+
+	const maxLabelValueLength = 80 // Must be >= validation.LabelValueHashLen (71).
+	shared := strings.Repeat("s", 120)
+	unshared := strings.Repeat("u", 100)
+	// Made of 2-byte characters, so that the truncation point (9) would split a character.
+	sharedMultiByte := strings.Repeat("é", 60)
+	sharedMetricName := strings.Repeat("m", 120)
+
+	// In a Remote Write 2.0 request, all series that reference the same symbol
+	// get label values that point to the same bytes of the request buffer.
+	syms := rw2util.NewSymbolTableBuilder(nil)
+	series := [][]string{
+		{model.MetricNameLabel, "metric_a", "value", shared},
+		{model.MetricNameLabel, "metric_b", "value", shared},
+		{model.MetricNameLabel, "metric_c", "other", shared, "value", unshared},
+		{model.MetricNameLabel, "metric_d", "other", shared, "value", shared},
+		{model.MetricNameLabel, "metric_e", "value", shared},
+		{model.MetricNameLabel, "metric_f", "value", sharedMultiByte},
+		{model.MetricNameLabel, "metric_g", "value", sharedMultiByte},
+		{model.MetricNameLabel, sharedMetricName, "value", "h"},
+		{model.MetricNameLabel, sharedMetricName, "value", "i"},
+	}
+	rw2Req := &mimirpb.WriteRequest{}
+	for _, ls := range series {
+		refs := make([]uint32, 0, len(ls))
+		for _, s := range ls {
+			refs = append(refs, syms.GetSymbol(s))
+		}
+		rw2Req.TimeseriesRW2 = append(rw2Req.TimeseriesRW2, mimirpb.TimeSeriesRW2{
+			LabelsRefs: refs,
+			Samples:    []mimirpb.Sample{{Value: 1, TimestampMs: 1}},
+		})
+	}
+	rw2Req.SymbolsRW2 = syms.GetSymbols()
+	data, err := rw2Req.Marshal()
+	require.NoError(t, err)
+
+	hashOf := func(v string) string {
+		h := blake2b.Sum256([]byte(v))
+		return "(hash:" + hex.EncodeToString(h[:]) + ")"
+	}
+
+	for _, tc := range []struct {
+		name     string
+		strategy validation.LabelValueLengthOverLimitStrategy
+		want     func(string) string
+	}{
+		{
+			name:     "truncate",
+			strategy: validation.LabelValueLengthOverLimitStrategyTruncate,
+			want: func(v string) string {
+				prefixLen := maxLabelValueLength - validation.LabelValueHashLen
+				for !utf8.RuneStart(v[prefixLen]) {
+					prefixLen--
+				}
+				return v[:prefixLen] + hashOf(v)
+			},
+		},
+		{
+			name:     "drop",
+			strategy: validation.LabelValueLengthOverLimitStrategyDrop,
+			want:     hashOf,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Unmarshaling makes label values point into the buffer, so each subtest needs its own copy.
+			req := &mimirpb.PreallocWriteRequest{UnmarshalFromRW2: true}
+			require.NoError(t, req.Unmarshal(slices.Clone(data)))
+			t.Cleanup(func() { mimirpb.ReuseSlice(req.Timeseries) })
+			require.Len(t, req.Timeseries, len(series))
+
+			// Precondition: the shared value is the same symbol, so all series point to the same bytes.
+			sharedValue := req.Timeseries[0].Labels[1].Value
+			require.Equal(t, shared, sharedValue)
+			require.Same(t, unsafe.StringData(sharedValue), unsafe.StringData(req.Timeseries[1].Labels[1].Value))
+
+			cfg := labelValidationConfig{
+				maxLabelNameLength:                100,
+				maxLabelNamesPerSeries:            10,
+				maxLabelValueLength:               maxLabelValueLength,
+				nameValidationScheme:              model.LegacyValidation,
+				labelValueLengthOverLimitStrategy: tc.strategy,
+			}
+			validator := writeRequestValidator{cfg: validationConfig{labels: cfg}}
+			for i := range req.Timeseries {
+				var res validationResult
+				require.True(t, validator.validateLabels(&res, req.Timeseries[i].Labels, 1))
+				require.NoError(t, res.Error())
+			}
+			// One replacement per distinct over-length value.
+			require.Len(t, validator.valueTooLongReplacements, 4)
+			require.Equal(t, 11, validator.valueTooLongSummaries.globalCount)
+
+			for i, ls := range series {
+				want := make([]mimirpb.LabelAdapter, 0, len(ls)/2)
+				for j := 0; j < len(ls); j += 2 {
+					v := ls[j+1]
+					if len(v) > maxLabelValueLength {
+						v = tc.want(v)
+					}
+					want = append(want, mimirpb.LabelAdapter{Name: ls[j], Value: v})
+				}
+				require.Equal(t, want, req.Timeseries[i].Labels, "series %d", i)
+				for _, l := range req.Timeseries[i].Labels {
+					require.True(t, utf8.ValidString(l.Value), "series %d label %s", i, l.Name)
+				}
+			}
+
+			// The request buffer must not be modified, because other references to the
+			// same symbol (for example, in metadata or exemplars) would change too.
+			require.Equal(t, shared, sharedValue)
 		})
 	}
 }

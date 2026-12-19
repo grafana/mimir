@@ -24,7 +24,6 @@ import (
 	"github.com/prometheus/prometheus/tsdb/index"
 	"go.uber.org/atomic"
 
-	"github.com/grafana/mimir/pkg/ingester/activeseries"
 	"github.com/grafana/mimir/pkg/ingester/lookupplan"
 	"github.com/grafana/mimir/pkg/util/extract"
 	"github.com/grafana/mimir/pkg/util/globalerror"
@@ -96,7 +95,6 @@ type userTSDB struct {
 	cfg            *Config
 	db             tenantEngine
 	userID         string
-	activeSeries   *activeseries.ActiveSeries
 	seriesInMetric *metricCounter
 	limiter        *Limiter
 
@@ -424,8 +422,6 @@ func (u *userTSDB) PostDeletion(metrics map[chunks.HeadSeriesRef]labels.Labels) 
 
 	// We cannot update ownedSeriesCount here, as we don't know whether deleted series were owned by this ingester or not.
 	// Instead, we recompute owned series after each compaction.
-
-	u.activeSeries.PostDeletion(metrics)
 }
 
 func (u *userTSDB) isIdle(now time.Time, idle time.Duration) bool {
@@ -670,7 +666,7 @@ func (u *userTSDB) computeOwnedSeries() int {
 	trackNonOwned := u.cfg.EarlyCompactionNonOwnedSeriesEnabled
 	if len(u.ownedTokenRanges) == 0 {
 		// Clearing all active series needs no per-series deactivation.
-		u.activeSeries.Clear()
+		u.db.deactivateAllSeries()
 		if trackNonOwned {
 			head := u.Head()
 			nonOwnedRefs := make(map[storage.SeriesRef]struct{}, head.NumSeries())
@@ -682,21 +678,13 @@ func (u *userTSDB) computeOwnedSeries() int {
 		return 0
 	}
 
-	head := u.Head()
-	idx := mustIndex(head)
-	defer idx.Close()
-
 	// Build the non-owned snapshot as a map so reconciliation need not re-hash a slice under the lock.
 	var nonOwnedRefs map[storage.SeriesRef]struct{}
 	if trackNonOwned {
 		nonOwnedRefs = make(map[storage.SeriesRef]struct{})
 	}
-	count := head.Ownership(u.ownedTokenRanges, func(ref storage.SeriesRef) {
-		u.activeSeries.Delete(chunks.HeadSeriesRef(ref), idx)
-		if trackNonOwned {
-			nonOwnedRefs[ref] = struct{}{}
-		}
-	})
+
+	count := u.db.deactivateNonOwnedSeries(u.ownedTokenRanges, nonOwnedRefs)
 	if trackNonOwned {
 		u.addPendingNonOwnedRefs(nonOwnedRefs)
 	}

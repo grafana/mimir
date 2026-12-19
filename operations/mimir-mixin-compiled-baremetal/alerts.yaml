@@ -105,18 +105,18 @@ groups:
           for: 5m
           labels:
             severity: critical
-        - alert: MimirInconsistentCompEpochs
+        - alert: MimirInconsistentCompartmentEpochs
           annotations:
             message: |
-                Mimir instances in {{ $labels.cluster }}/{{ $labels.namespace }} use {{ $value }} different comp epochs configs.
-            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirinconsistentcompepochs
+                Mimir instances in {{ $labels.cluster }}/{{ $labels.namespace }} use {{ $value }} different compartment epochs configs.
+            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirinconsistentcompartmentepochs
           expr: |
-            # All components are compared, also the components that don't use the comp epochs.
+            # All components are compared, also the components that don't use the compartment epochs.
             count by (cluster, namespace) (
                 count by (cluster, namespace, sha256) (cortex_compartments_epochs_hash)
                 unless on (cluster, namespace, sha256)
                 # Don't include hashes that are still being rolled out.
-                # The number of instances that export a hash changes while the comp epochs propagate.
+                # The number of instances that export a hash changes while the compartment epochs propagate.
                 (changes((count by (cluster, namespace, sha256) (cortex_compartments_epochs_hash))[10m:1m]) > 0)
                 # Don't include hashes that didn't exist one minute ago.
                 # changes() == 0 for metrics appearing for the first time.
@@ -159,26 +159,12 @@ groups:
         - alert: MimirSchedulerQueriesStuck
           annotations:
             message: |
-                There are {{ $value }} queued up queries in {{ $labels.cluster }}/{{ $labels.namespace }} {{ $labels.job }}.
+                The oldest query queued in {{ $labels.cluster }}/{{ $labels.namespace }} {{ $labels.job }} has been waiting for {{ printf "%.0f" $value }} seconds.
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirschedulerqueriesstuck
           expr: |
-            # There are some queries in the queue.
-            (sum by (cluster, namespace, job) (cortex_query_scheduler_queue_length) > 0)
-
-            # And the queue size doesn't decrease.
-            # We use a hardcoded 5s subquery step rather than a dynamic step interval. Prometheus aligns subquery
-            # evaluation times to the Unix epoch modulo the step, so a larger step can miss brief decreases in
-            # queue length that fall between evaluation points, causing delta() to appear non-negative even when
-            # the queue is slowly draining. With 5s we get dense sampling to detect any short-term downward trend.
-            and (
-              min_over_time(
-                delta(
-                  sum by (cluster, namespace, job) (cortex_query_scheduler_queue_length)
-                  [4m:5s]
-                )
-                [4m:5s]
-              ) >= 0
-            )
+            max by (cluster, namespace, job) (
+              cortex_query_scheduler_queue_max_wait_seconds
+            ) > 60
           for: 7m
           labels:
             severity: critical
@@ -1204,6 +1190,15 @@ groups:
             runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirbucketindexnotupdated
           expr: |
             min by(cluster, namespace, user, read_compartment) (time() - (label_replace(max_over_time(cortex_bucket_index_last_successful_update_timestamp_seconds[15m]), "read_compartment", "$1", "job", ".*-rc-([0-9]+)"))) > 2100
+          for: 2m
+          labels:
+            severity: warning
+        - alert: MimirBucketIndexNotUpdated
+          annotations:
+            message: Mimir bucket index for tenant {{ $labels.user }} in {{ $labels.cluster }}/{{ $labels.namespace }}{{ if $labels.read_compartment }}/rc-{{ $labels.read_compartment }}{{ end }} has not been updated since {{ $value | humanizeDuration }}.
+            runbook_url: https://grafana.com/docs/mimir/latest/manage/mimir-runbooks/#mimirbucketindexnotupdated
+          expr: |
+            min by(cluster, namespace, user, read_compartment) (time() - (label_replace(max_over_time(cortex_bucket_index_last_successful_update_timestamp_seconds[15m]), "read_compartment", "$1", "job", ".*-rc-([0-9]+)"))) > 2700
           for: 2m
           labels:
             severity: critical

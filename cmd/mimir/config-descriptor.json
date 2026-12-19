@@ -1020,7 +1020,7 @@
               "kind": "field",
               "name": "min_backoff",
               "required": false,
-              "desc": "Minimum duration of the Retry-After HTTP header in responses to 429/5xx errors. Must be greater than or equal to 1s. Backoff is calculated as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either direction. RetryAttempt is the value of the Retry-Attempt HTTP header.",
+              "desc": "Minimum duration of the Retry-After HTTP header in responses to 429/5xx errors. Must be a whole number of seconds, greater than or equal to 1s, and less than or equal to -distributor.retry-after-header.max-backoff. Backoff is calculated as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either direction. RetryAttempt is the value of the Retry-Attempt HTTP header.",
               "fieldValue": null,
               "fieldDefaultValue": 6000000000,
               "fieldFlag": "distributor.retry-after-header.min-backoff",
@@ -1031,7 +1031,7 @@
               "kind": "field",
               "name": "max_backoff",
               "required": false,
-              "desc": "Maximum duration of the Retry-After HTTP header in responses to 429/5xx errors. Must be greater than or equal to 1s. Backoff is calculated as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either direction. RetryAttempt is the value of the Retry-Attempt HTTP header.",
+              "desc": "Maximum duration of the Retry-After HTTP header in responses to 429/5xx errors. Must be a whole number of seconds, greater than or equal to 1s, and greater than or equal to -distributor.retry-after-header.min-backoff. Backoff is calculated as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either direction. RetryAttempt is the value of the Retry-Attempt HTTP header.",
               "fieldValue": null,
               "fieldDefaultValue": 96000000000,
               "fieldFlag": "distributor.retry-after-header.max-backoff",
@@ -2990,14 +2990,14 @@
                         },
                         {
                           "kind": "field",
-                          "name": "free_list_shards",
+                          "name": "free_list_stripes",
                           "required": false,
-                          "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                          "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                           "fieldValue": null,
-                          "fieldDefaultValue": 1,
-                          "fieldFlag": "querier.mimir-query-engine.range-vector-splitting.memcached.free-list-shards",
+                          "fieldDefaultValue": 16,
+                          "fieldFlag": "querier.mimir-query-engine.range-vector-splitting.memcached.free-list-stripes",
                           "fieldType": "int",
-                          "fieldCategory": "experimental"
+                          "fieldCategory": "advanced"
                         },
                         {
                           "kind": "field",
@@ -5020,6 +5020,16 @@
               "fieldDefaultValue": 0,
               "fieldType": "int",
               "fieldCategory": "experimental"
+            },
+            {
+              "kind": "field",
+              "name": "label_value_bytes_metric_threshold",
+              "required": false,
+              "desc": "The total size, in bytes, of the distinct values of a single label name held in memory per tenant, across the cluster before replication, at which ingesters start reporting the label name through the cortex_ingester_label_value_bytes_over_threshold metric. Unlike the other instance limits, the value is global per tenant and ingesters divide it by the tenant's shard size. Set it in the runtime configuration to change the threshold without restarting the ingester. The per-tenant label_value_bytes_metric_threshold limit overrides it when greater than 0. 0 = disabled, unless set per tenant.",
+              "fieldValue": null,
+              "fieldDefaultValue": 0,
+              "fieldType": "int",
+              "fieldCategory": "experimental"
             }
           ],
           "fieldValue": null,
@@ -5947,7 +5957,7 @@
           "kind": "field",
           "name": "blocked_label_names_for_label_value_bytes",
           "required": false,
-          "desc": "Label names for which the distinct label value bytes tracked by -ingester.label-value-bytes-metric-threshold have exceeded the threshold. Series carrying a value for one of these label names are rejected.",
+          "desc": "Label names for which the distinct label value bytes tracked by label_value_bytes_metric_threshold have exceeded the threshold. Series carrying a value for one of these label names are rejected.",
           "fieldValue": null,
           "fieldDefaultValue": "",
           "fieldFlag": "validation.blocked-label-names-for-label-value-bytes",
@@ -6103,10 +6113,9 @@
           "kind": "field",
           "name": "label_value_bytes_metric_threshold",
           "required": false,
-          "desc": "The total size, in bytes, of the distinct values of a single label name held in memory per tenant, across the cluster before replication, at which ingesters start reporting the label name through the cortex_ingester_label_value_bytes_over_threshold metric. Mimir doesn't reject series for label names over the threshold: to block a label name, add it to -validation.blocked-label-names-for-label-value-bytes. Only values longer than 128 bytes are counted, and each distinct value is counted once. 0 to disable.",
+          "desc": "Per-tenant override of ingester_limits.label_value_bytes_metric_threshold in the runtime configuration. The total size, in bytes, of the distinct values of a single label name held in memory per tenant, across the cluster before replication, at which ingesters start reporting the label name through the cortex_ingester_label_value_bytes_over_threshold metric. Mimir doesn't reject series for label names over the threshold: to block a label name, add it to -validation.blocked-label-names-for-label-value-bytes. Only values longer than 128 bytes are counted, and each distinct value is counted once. 0 = use ingester_limits.label_value_bytes_metric_threshold.",
           "fieldValue": null,
           "fieldDefaultValue": 0,
-          "fieldFlag": "ingester.label-value-bytes-metric-threshold",
           "fieldType": "int",
           "fieldCategory": "experimental"
         },
@@ -9383,14 +9392,14 @@
                 },
                 {
                   "kind": "field",
-                  "name": "free_list_shards",
+                  "name": "free_list_stripes",
                   "required": false,
-                  "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                  "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                   "fieldValue": null,
-                  "fieldDefaultValue": 1,
-                  "fieldFlag": "query-frontend.results-cache.memcached.free-list-shards",
+                  "fieldDefaultValue": 16,
+                  "fieldFlag": "query-frontend.results-cache.memcached.free-list-stripes",
                   "fieldType": "int",
-                  "fieldCategory": "experimental"
+                  "fieldCategory": "advanced"
                 },
                 {
                   "kind": "field",
@@ -9717,14 +9726,14 @@
                 },
                 {
                   "kind": "field",
-                  "name": "free_list_shards",
+                  "name": "free_list_stripes",
                   "required": false,
-                  "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                  "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                   "fieldValue": null,
-                  "fieldDefaultValue": 1,
-                  "fieldFlag": "query-frontend.cardinality-estimation-cache.memcached.free-list-shards",
+                  "fieldDefaultValue": 16,
+                  "fieldFlag": "query-frontend.cardinality-estimation-cache.memcached.free-list-stripes",
                   "fieldType": "int",
-                  "fieldCategory": "experimental"
+                  "fieldCategory": "advanced"
                 },
                 {
                   "kind": "field",
@@ -12302,14 +12311,14 @@
                     },
                     {
                       "kind": "field",
-                      "name": "free_list_shards",
+                      "name": "free_list_stripes",
                       "required": false,
-                      "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                      "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                       "fieldValue": null,
-                      "fieldDefaultValue": 1,
-                      "fieldFlag": "blocks-storage.bucket-store.index-cache.memcached.free-list-shards",
+                      "fieldDefaultValue": 16,
+                      "fieldFlag": "blocks-storage.bucket-store.index-cache.memcached.free-list-stripes",
                       "fieldType": "int",
-                      "fieldCategory": "experimental"
+                      "fieldCategory": "advanced"
                     },
                     {
                       "kind": "field",
@@ -12646,14 +12655,14 @@
                     },
                     {
                       "kind": "field",
-                      "name": "free_list_shards",
+                      "name": "free_list_stripes",
                       "required": false,
-                      "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                      "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                       "fieldValue": null,
-                      "fieldDefaultValue": 1,
-                      "fieldFlag": "blocks-storage.bucket-store.index-header-cache.memcached.free-list-shards",
+                      "fieldDefaultValue": 16,
+                      "fieldFlag": "blocks-storage.bucket-store.index-header-cache.memcached.free-list-stripes",
                       "fieldType": "int",
-                      "fieldCategory": "experimental"
+                      "fieldCategory": "advanced"
                     },
                     {
                       "kind": "field",
@@ -13025,14 +13034,14 @@
                     },
                     {
                       "kind": "field",
-                      "name": "free_list_shards",
+                      "name": "free_list_stripes",
                       "required": false,
-                      "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                      "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                       "fieldValue": null,
-                      "fieldDefaultValue": 1,
-                      "fieldFlag": "blocks-storage.bucket-store.chunks-cache.memcached.free-list-shards",
+                      "fieldDefaultValue": 16,
+                      "fieldFlag": "blocks-storage.bucket-store.chunks-cache.memcached.free-list-stripes",
                       "fieldType": "int",
-                      "fieldCategory": "experimental"
+                      "fieldCategory": "advanced"
                     },
                     {
                       "kind": "field",
@@ -13393,14 +13402,14 @@
                     },
                     {
                       "kind": "field",
-                      "name": "free_list_shards",
+                      "name": "free_list_stripes",
                       "required": false,
-                      "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                      "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                       "fieldValue": null,
-                      "fieldDefaultValue": 1,
-                      "fieldFlag": "blocks-storage.bucket-store.metadata-cache.memcached.free-list-shards",
+                      "fieldDefaultValue": 16,
+                      "fieldFlag": "blocks-storage.bucket-store.metadata-cache.memcached.free-list-stripes",
                       "fieldType": "int",
-                      "fieldCategory": "experimental"
+                      "fieldCategory": "advanced"
                     },
                     {
                       "kind": "field",
@@ -13878,6 +13887,17 @@
               "fieldDefaultValue": "./tsdb/",
               "fieldFlag": "blocks-storage.tsdb.dir",
               "fieldType": "string"
+            },
+            {
+              "kind": "field",
+              "name": "engine",
+              "required": false,
+              "desc": "Storage engine of the ingesters' per-tenant TSDBs. Supported value: prometheus.",
+              "fieldValue": null,
+              "fieldDefaultValue": "prometheus",
+              "fieldFlag": "blocks-storage.tsdb.engine",
+              "fieldType": "string",
+              "fieldCategory": "experimental"
             },
             {
               "kind": "field",
@@ -15769,14 +15789,14 @@
                     },
                     {
                       "kind": "field",
-                      "name": "free_list_shards",
+                      "name": "free_list_stripes",
                       "required": false,
-                      "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                      "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                       "fieldValue": null,
-                      "fieldDefaultValue": 1,
-                      "fieldFlag": "compactor.scheduler-client.metadata-cache.memcached.free-list-shards",
+                      "fieldDefaultValue": 16,
+                      "fieldFlag": "compactor.scheduler-client.metadata-cache.memcached.free-list-stripes",
                       "fieldType": "int",
-                      "fieldCategory": "experimental"
+                      "fieldCategory": "advanced"
                     },
                     {
                       "kind": "field",
@@ -20324,14 +20344,14 @@
                 },
                 {
                   "kind": "field",
-                  "name": "free_list_shards",
+                  "name": "free_list_stripes",
                   "required": false,
-                  "desc": "The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory.",
+                  "desc": "The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory.",
                   "fieldValue": null,
-                  "fieldDefaultValue": 1,
-                  "fieldFlag": "ruler-storage.cache.memcached.free-list-shards",
+                  "fieldDefaultValue": 16,
+                  "fieldFlag": "ruler-storage.cache.memcached.free-list-stripes",
                   "fieldType": "int",
-                  "fieldCategory": "experimental"
+                  "fieldCategory": "advanced"
                 },
                 {
                   "kind": "field",

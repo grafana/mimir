@@ -236,6 +236,9 @@ type Distributor struct {
 
 	// compartmentRouter shards series to read compartments. Nil when compartments are disabled.
 	compartmentRouter *compartments.TopicRouter
+	// compartmentQueryRouters returns the routers that find the read compartments of a query. Nil when
+	// compartments are disabled.
+	compartmentQueryRouters func() *compartments.EpochRouters
 	// maxReadCompartmentTenantMetadataLength is the maximum length of the tenant metadata of a push
 	// when compartments are enabled. It leaves room for the read compartment key-value pair.
 	maxReadCompartmentTenantMetadataLength int
@@ -851,6 +854,7 @@ func New(cfg Config, clientConfig ingester_client.Config, limits *validation.Ove
 			writerKafkaCfg = writerKafkaCfg.WriteCompartmentConfig(cfg.WriteCompartmentID)
 
 			d.compartmentRouter = compartments.NewTopicRouter(cfg.Compartments.Read.NumCompartments, cfg.IngestStorageConfig.KafkaConfig.ReadCompartmentTopic)
+			d.compartmentQueryRouters = cfg.Compartments.QueryRouters()
 			d.maxReadCompartmentTenantMetadataLength = compartments.MaxTenantMetadataLength(cfg.Compartments.Read.NumCompartments)
 
 			d.queryIngesterCompartmentsHit = promauto.With(reg).NewHistogram(prometheus.HistogramOpts{
@@ -1054,7 +1058,7 @@ func (d *Distributor) stopping(_ error) error {
 // series, and records the removals in res. If res.Error() holds an error
 // afterwards, it explains the first invalid finding.
 // May alter timeseries data in-place.
-func (d *Distributor) validateSamples(res *validationResult, now model.Time, ts *mimirpb.PreallocTimeseries, cfg sampleValidationConfig, sampleDelay prometheus.Observer) {
+func (v *writeRequestValidator) validateSamples(res *validationResult, now model.Time, ts *mimirpb.PreallocTimeseries) {
 	if len(ts.Samples) == 0 {
 		return
 	}
@@ -1080,9 +1084,9 @@ func (d *Distributor) validateSamples(res *validationResult, now model.Time, ts 
 			timestamps[s.TimestampMs] = struct{}{}
 		}
 		delta := now - model.Time(s.TimestampMs)
-		sampleDelay.Observe(float64(delta) / 1000)
+		v.sampleDelay.Observe(float64(delta) / 1000)
 
-		if !validateSample(res, now, cfg, ts.Labels, s) {
+		if !validateSample(res, now, v.cfg.samples, ts.Labels, s) {
 			continue
 		}
 
@@ -1100,7 +1104,7 @@ func (d *Distributor) validateSamples(res *validationResult, now model.Time, ts 
 // series, and records the removals in res. If res.Error() holds an error
 // afterwards, it explains the first invalid finding.
 // May alter timeseries data in-place.
-func (d *Distributor) validateHistograms(res *validationResult, now model.Time, ts *mimirpb.PreallocTimeseries, cfg sampleValidationConfig, sampleDelay prometheus.Observer) {
+func (v *writeRequestValidator) validateHistograms(res *validationResult, now model.Time, ts *mimirpb.PreallocTimeseries) {
 	if len(ts.Histograms) == 0 {
 		return
 	}
@@ -1130,9 +1134,9 @@ func (d *Distributor) validateHistograms(res *validationResult, now model.Time, 
 		}
 
 		delta := now - model.Time(ts.Histograms[idx].Timestamp)
-		sampleDelay.Observe(float64(delta) / 1000)
+		v.sampleDelay.Observe(float64(delta) / 1000)
 
-		updated, valid := validateSampleHistogram(res, now, cfg, ts.Labels, &ts.Histograms[idx])
+		updated, valid := validateSampleHistogram(res, now, v.cfg.samples, ts.Labels, &ts.Histograms[idx])
 		if !valid {
 			histogramsUpdated = true
 			continue
@@ -1151,14 +1155,14 @@ func (d *Distributor) validateHistograms(res *validationResult, now model.Time, 
 
 // validateExemplars validates exemplars of a single timeseries.
 // May alter timeseries data in-place.
-func (d *Distributor) validateExemplars(ts *mimirpb.PreallocTimeseries, userID string, minExemplarTS, maxExemplarTS int64) {
-	if d.limits.MaxGlobalExemplarsPerUser(userID) == 0 {
+func (v *writeRequestValidator) validateExemplars(ts *mimirpb.PreallocTimeseries) {
+	if v.maxGlobalExemplarsPerUser == 0 {
 		ts.ClearExemplars()
 		return
 	}
-	allowedExemplars := d.limits.MaxExemplarsPerSeriesPerRequest(userID)
+	allowedExemplars := v.maxExemplarsPerSeriesPerRequest
 	if allowedExemplars > 0 && len(ts.Exemplars) > allowedExemplars {
-		d.exemplarValidationMetrics.tooManyExemplars.WithLabelValues(userID).Add(float64(len(ts.Exemplars) - allowedExemplars))
+		v.exemplarMetrics.tooManyExemplars.WithLabelValues(v.userID).Add(float64(len(ts.Exemplars) - allowedExemplars))
 		ts.ResizeExemplars(allowedExemplars)
 	}
 
@@ -1166,13 +1170,13 @@ func (d *Distributor) validateExemplars(ts *mimirpb.PreallocTimeseries, userID s
 	isInOrder := true
 	for i := 0; i < len(ts.Exemplars); {
 		e := ts.Exemplars[i]
-		if err := validateExemplar(d.exemplarValidationMetrics, userID, ts.Labels, e); err != nil {
+		if err := validateExemplar(v.exemplarMetrics, v.userID, ts.Labels, e); err != nil {
 			// OTel sends empty exemplars by default which aren't useful and are discarded by TSDB, so let's just skip invalid ones and ingest the data we can instead of returning an error.
 			ts.DeleteExemplarByMovingLast(i)
 			// Don't increase index i. After moving the last exemplar to this index, we want to check it again.
 			continue
 		}
-		if !validateExemplarTimestamp(d.exemplarValidationMetrics, userID, minExemplarTS, maxExemplarTS, e) {
+		if !validateExemplarTimestamp(v.exemplarMetrics, v.userID, v.minExemplarTS, v.maxExemplarTS, e) {
 			ts.DeleteExemplarByMovingLast(i)
 			// Don't increase index i. After moving the last exemplar to this index, we want to check it again.
 			continue
@@ -1189,29 +1193,69 @@ func (d *Distributor) validateExemplars(ts *mimirpb.PreallocTimeseries, userID s
 	}
 }
 
+// writeRequestValidator validates the series of a single write request.
+//
+// Series can't be validated in isolation, only in the context of their whole write request:
+// validation may replace label values, and in a RW v2 request the series that reference
+// the same symbol share its bytes, so they must all get the same replacement.
+// Use a new writeRequestValidator for each request, and validate all its series with it.
+type writeRequestValidator struct {
+	userID                          string
+	now                             time.Time
+	cfg                             validationConfig
+	skipLabelValidation             bool
+	skipLabelCountValidation        bool
+	minExemplarTS                   int64
+	maxExemplarTS                   int64
+	maxGlobalExemplarsPerUser       int
+	maxExemplarsPerSeriesPerRequest int
+	sampleDelay                     prometheus.Observer
+	exemplarMetrics                 *exemplarValidationMetrics
+
+	valueTooLongSummaries labelValueTooLongSummaries
+	// valueTooLongReplacements keys reference the request buffer, so the validator must not outlive the request.
+	valueTooLongReplacements map[mimirpb.UnsafeMutableString]string
+}
+
+func (d *Distributor) newWriteRequestValidator(userID string, now time.Time, cfg validationConfig, skipLabelValidation, skipLabelCountValidation bool, minExemplarTS, maxExemplarTS int64) *writeRequestValidator {
+	return &writeRequestValidator{
+		userID:                          userID,
+		now:                             now,
+		cfg:                             cfg,
+		skipLabelValidation:             skipLabelValidation,
+		skipLabelCountValidation:        skipLabelCountValidation,
+		minExemplarTS:                   minExemplarTS,
+		maxExemplarTS:                   maxExemplarTS,
+		maxGlobalExemplarsPerUser:       d.limits.MaxGlobalExemplarsPerUser(userID),
+		maxExemplarsPerSeriesPerRequest: d.limits.MaxExemplarsPerSeriesPerRequest(userID),
+		sampleDelay:                     d.sampleDelay.WithLabelValues(userID),
+		exemplarMetrics:                 d.exemplarValidationMetrics,
+	}
+}
+
 // validateSeries removes invalid or duplicated samples and histograms from a
 // single time series, and records the removals in res. If res.Error() holds an
 // error afterwards, it explains the first validation finding. Returns true if
 // the entire series is considered valid. May alter timeseries data in-place.
-func (d *Distributor) validateSeries(res *validationResult, nowt time.Time, ts *mimirpb.PreallocTimeseries, userID string, cfg validationConfig, skipLabelValidation, skipLabelCountValidation bool, minExemplarTS, maxExemplarTS int64, valueTooLongSummaries *labelValueTooLongSummaries, sampleDelay prometheus.Observer) (valid bool) {
+func (v *writeRequestValidator) validateSeries(res *validationResult, ts *mimirpb.PreallocTimeseries) (valid bool) {
 	totalSamplesAndHistograms := len(ts.Samples) + len(ts.Histograms)
-	if !validateLabels(res, cfg.labels, ts.Labels, skipLabelValidation, skipLabelCountValidation, valueTooLongSummaries, totalSamplesAndHistograms) {
+	if !v.validateLabels(res, ts.Labels, totalSamplesAndHistograms) {
 		// The whole timeseries is invalid, all of its samples are rejected: drop them.
 		ts.Samples = ts.Samples[:0]
 		ts.Histograms = ts.Histograms[:0]
 		return false
 	}
 
-	now := model.TimeFromUnixNano(nowt.UnixNano())
-	d.validateSamples(res, now, ts, cfg.samples, sampleDelay)
-	d.validateHistograms(res, now, ts, cfg.samples, sampleDelay)
+	now := model.TimeFromUnixNano(v.now.UnixNano())
+	v.validateSamples(res, now, ts)
+	v.validateHistograms(res, now, ts)
 	if res.rejectedSamples > 0 && len(ts.Samples)+len(ts.Histograms) == 0 {
 		// The series is empty, as a result of validation. The
 		// prePushValidationMiddleware will remove it from the push request, hence, there
 		// is no point in validating its exemplars.
 		return false
 	}
-	d.validateExemplars(ts, userID, minExemplarTS, maxExemplarTS)
+	v.validateExemplars(ts)
 	return true
 }
 
@@ -1642,12 +1686,13 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 
 		var rejectedSamplesCount int64
 		var seriesRes validationResult
-		sampleDelay := d.sampleDelay.WithLabelValues(userID)
 		var removeIndexes []int
 		totalSamples, totalExemplars := 0, 0
 		const maxMetricsWithDeduplicatedSamplesToTrace = 10
 		var dedupedPerUnsafeMetricName map[string]int
-		var valueTooLongSummaries labelValueTooLongSummaries
+		skipLabelValidation := d.cfg.SkipLabelValidation || req.GetSkipLabelValidation()
+		skipLabelCountValidation := d.cfg.SkipLabelCountValidation || req.GetSkipLabelCountValidation()
+		validator := d.newWriteRequestValidator(userID, now, cfg, skipLabelValidation, skipLabelCountValidation, minExemplarTS, maxExemplarTS)
 
 		for tsIdx, ts := range req.Timeseries {
 			totalSamples += len(ts.Samples)
@@ -1659,12 +1704,9 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 
 			d.labelsHistogram.Observe(float64(len(ts.Labels)))
 
-			skipLabelValidation := d.cfg.SkipLabelValidation || req.GetSkipLabelValidation()
-			skipLabelCountValidation := d.cfg.SkipLabelCountValidation || req.GetSkipLabelCountValidation()
-
 			// Note that validateSeries may drop some data in ts.
 			seriesRes.resetCounters()
-			valid := d.validateSeries(&seriesRes, now, &req.Timeseries[tsIdx], userID, cfg, skipLabelValidation, skipLabelCountValidation, minExemplarTS, maxExemplarTS, &valueTooLongSummaries, sampleDelay)
+			valid := validator.validateSeries(&seriesRes, &req.Timeseries[tsIdx])
 			d.sampleValidationMetrics.update(seriesRes.discardedSamplesByReason, userID, pushReq.group)
 			d.updateCostAttribution(ts.Labels, userID, seriesRes.discardedSamplesByReason, now)
 			rejectedSamplesCount += int64(seriesRes.rejectedSamples)
@@ -1721,7 +1763,7 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 			d.droppedNativeHistograms.WithLabelValues(userID).Add(float64(droppedNativeHistograms))
 		}
 
-		d.logLabelValueTooLongSummaries(userID, valueTooLongSummaries)
+		d.logLabelValueTooLongSummaries(userID, validator.valueTooLongSummaries)
 
 		d.incomingSamplesPerRequest.WithLabelValues(userID).Observe(float64(totalSamples))
 		d.incomingExemplarsPerRequest.WithLabelValues(userID).Observe(float64(totalExemplars))
@@ -2918,7 +2960,7 @@ func queryIngesterPartitionsRingZoneSorter(preferredZones []string) ring.ZoneSor
 // LabelValuesForLabelName returns the label values associated with the given labelName, among all series with samples
 // timestamp between from and to, and series labels matching the optional matchers.
 func (d *Distributor) LabelValuesForLabelName(ctx context.Context, from, to model.Time, labelName model.LabelName, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, error) {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -2963,7 +3005,8 @@ func (d *Distributor) LabelValuesForLabelName(ctx context.Context, from, to mode
 //   - inmemory: in-memory series in ingesters.
 //   - active: in-memory series in ingesters which are also tracked as active ones.
 func (d *Distributor) LabelNamesAndValues(ctx context.Context, matchers []*labels.Matcher, countMethod cardinality.CountMethod) (*ingester_client.LabelNamesAndValuesResponse, error) {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3119,7 +3162,8 @@ func (d *Distributor) LabelValuesCardinality(ctx context.Context, labelNames []m
 // labelValuesCardinality queries ingesters for label values cardinality of a set of labelNames
 // Returns a LabelValuesCardinalityResponse where each item contains an exclusive label name and associated label values
 func (d *Distributor) labelValuesCardinality(ctx context.Context, labelNames []model.LabelName, matchers []*labels.Matcher, countMethod cardinality.CountMethod) (*ingester_client.LabelValuesCardinalityResponse, error) {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3393,7 +3437,8 @@ func (d *Distributor) ActiveNativeHistogramMetrics(ctx context.Context, matchers
 }
 
 func (d *Distributor) deduplicateActiveSeries(ctx context.Context, matchers []*labels.Matcher, nativeHistograms bool) (*activeSeriesResponse, error) {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3696,7 +3741,7 @@ func maxFromZones[T ~float64 | ~uint64](seriesCountByZone map[string]T) (val T) 
 // LabelNames returns the names of all labels from series with samples timestamp between from and to, and matching
 // the input optional series label matchers. The returned label names are sorted.
 func (d *Distributor) LabelNames(ctx context.Context, from, to model.Time, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, error) {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3737,7 +3782,10 @@ func (d *Distributor) LabelNames(ctx context.Context, from, to model.Time, hints
 // MetricsForLabelMatchers returns a list of series with samples timestamps between from and through, and series labels
 // matching the optional label matchers. The returned series are not sorted.
 func (d *Distributor) MetricsForLabelMatchers(ctx context.Context, from, through model.Time, hints *storage.SelectHints, matchers ...*labels.Matcher) ([]labels.Labels, error) {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+	// The replication sets and the limit use the same time, so that the limit is divided across the read
+	// compartments that the query reads.
+	now := time.Now()
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, through, now, matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3757,7 +3805,7 @@ func (d *Distributor) MetricsForLabelMatchers(ctx context.Context, from, through
 		}
 
 		// Adjust the limit passed with the downstream request to ingesters with respect to how series are sharded.
-		req.Limit = int64(d.adjustQueryRequestLimit(ctx, userID, matchers, resultLimit))
+		req.Limit = int64(d.adjustQueryRequestLimit(ctx, userID, from, through, now, matchers, resultLimit))
 	}
 
 	resps, err := forReplicationSets(ctx, d, replicationSets, func(ctx context.Context, client ingester_client.IngesterClient) (*ingester_client.MetricsForLabelMatchersResponse, error) {
@@ -3811,7 +3859,7 @@ respsLoop:
 
 // adjustQueryRequestLimit recalculated the query request limit.
 // The returned value is the approximation, a query to an individual shard needs to be limited with.
-func (d *Distributor) adjustQueryRequestLimit(ctx context.Context, userID string, matchers []*labels.Matcher, limit int) int {
+func (d *Distributor) adjustQueryRequestLimit(ctx context.Context, userID string, from, to model.Time, now time.Time, matchers []*labels.Matcher, limit int) int {
 	if limit == 0 {
 		return limit
 	}
@@ -3819,9 +3867,10 @@ func (d *Distributor) adjustQueryRequestLimit(ctx context.Context, userID string
 	var shardSize int
 	if d.cfg.Compartments.Enabled {
 		// Sum the active partitions only across the compartments this query actually targets (the same set
-		// getIngesterReplicationSetsForQuery queries), otherwise a query pinned to a subset of compartments
-		// would divide its limit by the whole cluster's partitions and cap results below the requested limit.
-		for _, c := range d.compartmentRouter.CompartmentsForMatchers(userID, matchers) {
+		// getIngesterReplicationSetsForQuery queries for the same now), otherwise a query pinned to a subset of
+		// compartments would divide its limit by the whole cluster's partitions and cap results below the
+		// requested limit.
+		for _, c := range d.readCompartmentsForQuery(userID, from, to, d.partitionsLookbackPeriod(userID), now, matchers) {
 			// ShuffleShardSize handles cases when a tenant has 0 or negative number of shards, or more shards than
 			// the number of active partitions in the ring.
 			shardSize += d.partitionInstanceRings.Get(c).PartitionRing().ShuffleShardSize(d.limits.IngestionPartitionsTenantShardSize(userID))
@@ -3866,7 +3915,8 @@ func (d *Distributor) MetricsMetadata(ctx context.Context, req *ingester_client.
 		matchers = []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metric)}
 	}
 
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3904,7 +3954,8 @@ func (d *Distributor) MetricsMetadata(ctx context.Context, req *ingester_client.
 // UserStats returns statistics about the current user.
 func (d *Distributor) UserStats(ctx context.Context, countMethod cardinality.CountMethod) (*UserStats, error) {
 	// UserStats counts all of a tenant's series, so there are no matchers to pass.
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, nil)
+	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), nil)
 	if err != nil {
 		return nil, err
 	}

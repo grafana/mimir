@@ -45,7 +45,7 @@ func TestEpochs_UnmarshalYAML(t *testing.T) {
 	}
 	require.Len(t, epochs, len(expected))
 	for i := range expected {
-		assert.True(t, expected[i].Start.Equal(epochs[i].Start), "comp epoch %d start: expected %s, got %s", i, expected[i].Start, epochs[i].Start)
+		assert.True(t, expected[i].Start.Equal(epochs[i].Start), "compartment epoch %d start: expected %s, got %s", i, expected[i].Start, epochs[i].Start)
 		expectedEpoch, actualEpoch := expected[i], epochs[i]
 		expectedEpoch.Start, actualEpoch.Start = time.Time{}, time.Time{}
 		assert.Equal(t, expectedEpoch, actualEpoch)

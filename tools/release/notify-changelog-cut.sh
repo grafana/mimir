@@ -18,8 +18,8 @@ OPEN_PR_IDS=$(gh pr list --repo grafana/mimir --limit 1000 --state open --json n
 
 for PR_ID in ${OPEN_PR_IDS}; do
   # Get PR details
-  PR_TITLE=$(gh pr view --comments "${PR_ID}" --json title --jq '.title')
-  PR_LABELS=$(gh pr view --comments "${PR_ID}" --json labels --jq '.labels[].name')
+  PR_TITLE=$(gh pr view "${PR_ID}" --json title --jq '.title')
+  PR_LABELS=$(gh pr view "${PR_ID}" --json labels --jq '.labels[].name')
 
   # Log the PR we're currently processing.
   echo "- ${PR_ID}: ${PR_TITLE}"

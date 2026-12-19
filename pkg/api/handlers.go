@@ -280,6 +280,7 @@ func NewQuerierHandler(
 			otlpEnabled,
 			false,
 			false,
+			false,
 			querierCfg.EngineConfig.LookbackDelta,
 			false,
 			appendMetadata,
