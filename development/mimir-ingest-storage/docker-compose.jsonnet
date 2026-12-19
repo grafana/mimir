@@ -309,7 +309,7 @@ std.manifestYamlDoc({
 
   memcached:: {
     memcached: {
-      image: 'memcached:1.6.45-alpine',
+      image: 'memcached:1.6.47-alpine',
     },
   },
 
