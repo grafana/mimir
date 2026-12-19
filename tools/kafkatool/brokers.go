@@ -12,6 +12,8 @@ import (
 )
 
 type BrokersCommand struct {
+	topicResolver
+
 	getKafkaClient func() *kgo.Client
 	printer        Printer
 
@@ -34,6 +36,10 @@ func (c *BrokersCommand) Register(app *kingpin.Application, getKafkaClient func(
 }
 
 func (c *BrokersCommand) listLeadersByPartition(_ *kingpin.ParseContext) error {
+	if err := c.resolveTopic(&c.topic); err != nil {
+		return err
+	}
+
 	client := c.getKafkaClient()
 	adm := kadm.NewClient(client)
 

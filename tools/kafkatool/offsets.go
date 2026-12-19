@@ -20,6 +20,8 @@ const (
 
 // OffsetsCommand allows inspecting offsets for a given topic.
 type OffsetsCommand struct {
+	topicResolver
+
 	getKafkaClient func() *kgo.Client
 	printer        Printer
 
@@ -41,6 +43,10 @@ func (c *OffsetsCommand) Register(app *kingpin.Application, getKafkaClient func(
 }
 
 func (c *OffsetsCommand) listOffsets(_ *kingpin.ParseContext) error {
+	if err := c.resolveTopic(&c.topic); err != nil {
+		return err
+	}
+
 	if c.offsetType == offsetTypeAfterMs && c.millis == 0 {
 		return fmt.Errorf("--millis is required when --type=" + offsetTypeAfterMs)
 	}

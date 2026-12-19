@@ -16,6 +16,8 @@ import (
 
 // CreatePartitionsCommand creates Kafka partitions.
 type CreatePartitionsCommand struct {
+	topicResolver
+
 	getKafkaClient func() *kgo.Client
 	printer        Printer
 
@@ -34,6 +36,10 @@ func (c *CreatePartitionsCommand) Register(app *kingpin.Application, getKafkaCli
 }
 
 func (c *CreatePartitionsCommand) createPartitions(_ *kingpin.ParseContext) error {
+	if err := c.resolveTopic(&c.topic); err != nil {
+		return err
+	}
+
 	client := c.getKafkaClient()
 	adm := kadm.NewClient(client)
 
