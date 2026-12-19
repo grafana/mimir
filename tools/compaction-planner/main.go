@@ -21,6 +21,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 
 	"github.com/grafana/mimir/pkg/compactor"
+	"github.com/grafana/mimir/pkg/mimirtool/commands/compartment"
 	"github.com/grafana/mimir/pkg/storage/bucket"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
@@ -35,6 +36,7 @@ func main() {
 
 	cfg := struct {
 		bucket        bucket.Config
+		compartment   compartment.Flag
 		userID        string
 		blockRanges   mimir_tsdb.DurationList
 		shardCount    int
@@ -47,6 +49,7 @@ func main() {
 
 	// Loads bucket index, and plans compaction for all loaded meta files.
 	cfg.bucket.RegisterFlags(flag.CommandLine)
+	cfg.compartment.RegisterFlags(flag.CommandLine)
 	cfg.blockRanges = mimir_tsdb.DurationList{2 * time.Hour, 12 * time.Hour, 24 * time.Hour}
 	flag.Var(&cfg.blockRanges, "block-ranges", "List of compaction time ranges.")
 	flag.StringVar(&cfg.userID, "user", "", "User (tenant)")
@@ -67,7 +70,11 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT)
 	defer cancel()
 
-	bkt, err := bucket.NewClient(ctx, cfg.bucket, "bucket", logger, nil)
+	bucketCfg, err := cfg.compartment.ResolveBucket(cfg.bucket)
+	if err != nil {
+		log.Fatalln(err)
+	}
+	bkt, err := bucket.NewClient(ctx, bucketCfg, "bucket", logger, nil)
 	if err != nil {
 		log.Fatalln("failed to create bucket:", err)
 	}

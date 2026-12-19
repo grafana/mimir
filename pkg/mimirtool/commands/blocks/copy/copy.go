@@ -34,12 +34,15 @@ import (
 	"github.com/thanos-io/objstore"
 
 	"github.com/grafana/mimir/pkg/mimirtool/client"
+	"github.com/grafana/mimir/pkg/mimirtool/commands/compartment"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 	"github.com/grafana/mimir/pkg/util/objtools" //lint:ignore faillint Tools may use objtools.
 )
 
 type config struct {
 	copyConfig                      objtools.CopyBucketConfig
+	sourceCompartment               compartment.Flag
+	destinationCompartment          compartment.Flag
 	backfill                        backfillConfig
 	minBlockDuration                time.Duration
 	minTime                         flagext.Time
@@ -58,6 +61,8 @@ type config struct {
 
 func (c *config) registerFlags(f *flag.FlagSet) {
 	c.copyConfig.RegisterFlags(f, []string{backfillBackend})
+	c.sourceCompartment.RegisterFlagsWithPrefix("source.", f)
+	c.destinationCompartment.RegisterFlagsWithPrefix("destination.", f)
 	c.backfill.RegisterFlags(f)
 	f.DurationVar(&c.minBlockDuration, "min-block-duration", 0, "If non-zero, ignore blocks that cover block range smaller than this.")
 	f.Var(&c.minTime, "min-time", fmt.Sprintf("If set, only blocks with MinTime >= this value are copied. The supported time format is %q.", time.RFC3339))
@@ -72,6 +77,21 @@ func (c *config) registerFlags(f *flag.FlagSet) {
 	f.BoolVar(&c.skipNoCompactBlockDurationCheck, "skip-no-compact-block-duration-check", false, "If set, blocks marked as no-compact are not checked against min-block-duration.")
 	f.BoolVar(&c.clearCopyMarkers, "clear-copy-markers", false, "If set, delete copy markers from the source bucket instead of copying blocks, allowing blocks to be re-copied. Respects -enabled-users and -disabled-users.")
 	f.StringVar(&c.httpListen, "http-listen-address", ":8080", "HTTP listen address.")
+}
+
+// resolveCompartments replaces the read compartment ID placeholder in the source and destination bucket names.
+// The compartments can differ, for example to move the blocks of a tenant to another compartment.
+func (c *config) resolveCompartments() error {
+	if err := c.copyConfig.MapSourceBucketName(c.sourceCompartment.ResolveBucketName); err != nil {
+		return err
+	}
+	if c.clearCopyMarkers || c.isBackfill() {
+		if c.destinationCompartment.String() != "" {
+			return fmt.Errorf("--destination.compartment can only be used when copying to a bucket")
+		}
+		return nil
+	}
+	return c.copyConfig.MapDestinationBucketName(c.destinationCompartment.ResolveBucketName)
 }
 
 func (c *config) validate() error {
@@ -221,6 +241,9 @@ func (c *Command) Register(parent *kingpin.CmdClause, getLogger func() log.Logge
 func (c *Command) Run(logger log.Logger) error {
 	cfg := c.cfg
 	if err := cfg.validate(); err != nil {
+		return err
+	}
+	if err := cfg.resolveCompartments(); err != nil {
 		return err
 	}
 

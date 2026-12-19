@@ -26,12 +26,14 @@ import (
 	"github.com/oklog/ulid/v2"
 	"github.com/thanos-io/objstore"
 
+	"github.com/grafana/mimir/pkg/mimirtool/commands/compartment"
 	"github.com/grafana/mimir/pkg/storage/bucket"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 )
 
 type Command struct {
 	bucket             bucket.Config
+	compartment        compartment.Flag
 	tenantID           string
 	markType           string
 	details            string
@@ -46,6 +48,7 @@ type Command struct {
 
 func (c *Command) RegisterFlags(f *flag.FlagSet) {
 	c.bucket.RegisterFlags(f)
+	c.compartment.RegisterFlags(f)
 	f.StringVar(&c.markType, "mark-type", "", "Mark type to create or remove, valid options: deletion, no-compact. Required.")
 	f.StringVar(&c.tenantID, "tenant", "", "Tenant ID of the owner of the block(s). If empty then each block is assumed to be of the form tenantID/blockID, blockID otherwise.")
 	f.StringVar(&c.details, "details", "", "Details to include in an added mark.")
@@ -108,7 +111,11 @@ func (c *Command) Run(logger log.Logger) error {
 	}
 
 	ctx := context.Background()
-	bkt, err := bucket.NewClient(ctx, c.bucket, "bucket", logger, nil)
+	bucketCfg, err := c.compartment.ResolveBucket(c.bucket)
+	if err != nil {
+		return err
+	}
+	bkt, err := bucket.NewClient(ctx, bucketCfg, "bucket", logger, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create bucket: %w", err)
 	}

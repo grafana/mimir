@@ -47,3 +47,5 @@ cat objects-to-delete.txt | ./delete-objects \
     -azure.account-name <AZURE_ACCOUNT_NAME> \
     -azure.account-key <AZURE_ACCOUNT_KEY>
 ```
+
+When compartments are enabled, the blocks bucket name contains the `<read-compartment-id>` placeholder. Use `-compartment=<read compartment ID>` to replace it, and `-bucket-name-mappings` to apply the cluster's `-blocks-storage.bucket-name-mappings`.

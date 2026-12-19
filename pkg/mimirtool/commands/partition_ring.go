@@ -24,7 +24,9 @@ import (
 	"github.com/grafana/dskit/services"
 	"github.com/pkg/errors"
 
+	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/ingester"
+	compartmentflag "github.com/grafana/mimir/pkg/mimirtool/commands/compartment"
 )
 
 // PartitionRingCommand is the kingpin command for partition ring operations.
@@ -32,64 +34,74 @@ type PartitionRingCommand struct{}
 
 // AddPartitionCommand handles the add-partition subcommand.
 type AddPartitionCommand struct {
-	memberlistJoin         []string
-	memberlistClusterLabel string
-	memberlistBindPort     int
-	ringKey                string
-	partitionIDs           string
-	partitionState         string
-	derivedTokens          bool
-	verbose                bool
-	logger                 log.Logger
-	stdin                  io.Reader // For testing; defaults to os.Stdin if nil.
+	memberlistJoin            []string
+	memberlistClusterLabel    string
+	memberlistBindPort        int
+	ringKey                   string
+	compartment               compartmentflag.Flag
+	compartment0WithoutSuffix bool
+	partitionIDs              string
+	partitionState            string
+	derivedTokens             bool
+	verbose                   bool
+	logger                    log.Logger
+	stdin                     io.Reader // For testing; defaults to os.Stdin if nil.
 }
 
 // RemovePartitionCommand handles the remove-partition subcommand.
 type RemovePartitionCommand struct {
-	memberlistJoin         []string
-	memberlistClusterLabel string
-	memberlistBindPort     int
-	ringKey                string
-	partitionIDs           string
-	verbose                bool
-	logger                 log.Logger
-	stdin                  io.Reader // For testing; defaults to os.Stdin if nil.
+	memberlistJoin            []string
+	memberlistClusterLabel    string
+	memberlistBindPort        int
+	ringKey                   string
+	compartment               compartmentflag.Flag
+	compartment0WithoutSuffix bool
+	partitionIDs              string
+	verbose                   bool
+	logger                    log.Logger
+	stdin                     io.Reader // For testing; defaults to os.Stdin if nil.
 }
 
 // AddOwnerCommand handles the add-owner subcommand.
 type AddOwnerCommand struct {
-	memberlistJoin         []string
-	memberlistClusterLabel string
-	memberlistBindPort     int
-	ringKey                string
-	ownerIDs               string
-	partitionID            string
-	verbose                bool
-	logger                 log.Logger
-	stdin                  io.Reader // For testing; defaults to os.Stdin if nil.
+	memberlistJoin            []string
+	memberlistClusterLabel    string
+	memberlistBindPort        int
+	ringKey                   string
+	compartment               compartmentflag.Flag
+	compartment0WithoutSuffix bool
+	ownerIDs                  string
+	partitionID               string
+	verbose                   bool
+	logger                    log.Logger
+	stdin                     io.Reader // For testing; defaults to os.Stdin if nil.
 }
 
 // RemoveOwnerCommand handles the remove-owner subcommand.
 type RemoveOwnerCommand struct {
-	memberlistJoin         []string
-	memberlistClusterLabel string
-	memberlistBindPort     int
-	ringKey                string
-	ownerIDs               string
-	verbose                bool
-	logger                 log.Logger
-	stdin                  io.Reader // For testing; defaults to os.Stdin if nil.
+	memberlistJoin            []string
+	memberlistClusterLabel    string
+	memberlistBindPort        int
+	ringKey                   string
+	compartment               compartmentflag.Flag
+	compartment0WithoutSuffix bool
+	ownerIDs                  string
+	verbose                   bool
+	logger                    log.Logger
+	stdin                     io.Reader // For testing; defaults to os.Stdin if nil.
 }
 
 // RemoveAllOwnersAndPartitionsCommand handles the remove-all-owners-and-partitions subcommand.
 type RemoveAllOwnersAndPartitionsCommand struct {
-	memberlistJoin         []string
-	memberlistClusterLabel string
-	memberlistBindPort     int
-	ringKey                string
-	verbose                bool
-	logger                 log.Logger
-	stdin                  io.Reader // For testing; defaults to os.Stdin if nil.
+	memberlistJoin            []string
+	memberlistClusterLabel    string
+	memberlistBindPort        int
+	ringKey                   string
+	compartment               compartmentflag.Flag
+	compartment0WithoutSuffix bool
+	verbose                   bool
+	logger                    log.Logger
+	stdin                     io.Reader // For testing; defaults to os.Stdin if nil.
 }
 
 // Register is used to register the command to a parent command.
@@ -191,18 +203,20 @@ func (c *PartitionRingCommand) Register(app *kingpin.Application, _ EnvVarNames,
 
 	// Register memberlist and verbose flags on all subcommands.
 	for _, cfg := range []struct {
-		cmd                    *kingpin.CmdClause
-		memberlistJoin         *[]string
-		memberlistClusterLabel *string
-		memberlistBindPort     *int
-		ringKey                *string
-		verbose                *bool
+		cmd                       *kingpin.CmdClause
+		memberlistJoin            *[]string
+		memberlistClusterLabel    *string
+		memberlistBindPort        *int
+		ringKey                   *string
+		compartment               *compartmentflag.Flag
+		compartment0WithoutSuffix *bool
+		verbose                   *bool
 	}{
-		{addPartitionCmd, &addCmd.memberlistJoin, &addCmd.memberlistClusterLabel, &addCmd.memberlistBindPort, &addCmd.ringKey, &addCmd.verbose},
-		{removePartitionCmd, &removeCmd.memberlistJoin, &removeCmd.memberlistClusterLabel, &removeCmd.memberlistBindPort, &removeCmd.ringKey, &removeCmd.verbose},
-		{addOwnerCmdClause, &addOwnerCmd.memberlistJoin, &addOwnerCmd.memberlistClusterLabel, &addOwnerCmd.memberlistBindPort, &addOwnerCmd.ringKey, &addOwnerCmd.verbose},
-		{removeOwnerCmdClause, &removeOwnerCmd.memberlistJoin, &removeOwnerCmd.memberlistClusterLabel, &removeOwnerCmd.memberlistBindPort, &removeOwnerCmd.ringKey, &removeOwnerCmd.verbose},
-		{removeAllCmdClause, &removeAllCmd.memberlistJoin, &removeAllCmd.memberlistClusterLabel, &removeAllCmd.memberlistBindPort, &removeAllCmd.ringKey, &removeAllCmd.verbose},
+		{addPartitionCmd, &addCmd.memberlistJoin, &addCmd.memberlistClusterLabel, &addCmd.memberlistBindPort, &addCmd.ringKey, &addCmd.compartment, &addCmd.compartment0WithoutSuffix, &addCmd.verbose},
+		{removePartitionCmd, &removeCmd.memberlistJoin, &removeCmd.memberlistClusterLabel, &removeCmd.memberlistBindPort, &removeCmd.ringKey, &removeCmd.compartment, &removeCmd.compartment0WithoutSuffix, &removeCmd.verbose},
+		{addOwnerCmdClause, &addOwnerCmd.memberlistJoin, &addOwnerCmd.memberlistClusterLabel, &addOwnerCmd.memberlistBindPort, &addOwnerCmd.ringKey, &addOwnerCmd.compartment, &addOwnerCmd.compartment0WithoutSuffix, &addOwnerCmd.verbose},
+		{removeOwnerCmdClause, &removeOwnerCmd.memberlistJoin, &removeOwnerCmd.memberlistClusterLabel, &removeOwnerCmd.memberlistBindPort, &removeOwnerCmd.ringKey, &removeOwnerCmd.compartment, &removeOwnerCmd.compartment0WithoutSuffix, &removeOwnerCmd.verbose},
+		{removeAllCmdClause, &removeAllCmd.memberlistJoin, &removeAllCmd.memberlistClusterLabel, &removeAllCmd.memberlistBindPort, &removeAllCmd.ringKey, &removeAllCmd.compartment, &removeAllCmd.compartment0WithoutSuffix, &removeAllCmd.verbose},
 	} {
 		cfg.cmd.Flag("memberlist.join", "Address of a memberlist node to join. Can be specified multiple times.").
 			Required().
@@ -222,6 +236,13 @@ func (c *PartitionRingCommand) Register(app *kingpin.Application, _ EnvVarNames,
 			Default(ingester.PartitionRingKey).
 			StringVar(cfg.ringKey)
 
+		cfg.compartment.RegisterKingpin(cfg.cmd, "The read compartment ID whose partition ring to modify. The ring key is derived from the compartment ID, so it can't be combined with --partition-ring.key.")
+
+		cfg.cmd.Flag("compartments.compartment-0-without-suffix", "Set this if the cluster runs with -compartments.compartment-0-without-suffix, so that read compartment 0 uses the ring key without the compartment suffix. Only valid with --compartment.").
+			Hidden().
+			Default("false").
+			BoolVar(cfg.compartment0WithoutSuffix)
+
 		cfg.cmd.Flag("verbose", "Enable verbose logging.").
 			Default("false").
 			BoolVar(cfg.verbose)
@@ -229,6 +250,12 @@ func (c *PartitionRingCommand) Register(app *kingpin.Application, _ EnvVarNames,
 }
 
 func (c *AddPartitionCommand) run() error {
+	ringKey, err := resolveRingKey(c.ringKey, &c.compartment, c.compartment0WithoutSuffix)
+	if err != nil {
+		return err
+	}
+	c.ringKey = ringKey
+
 	// Parse partition IDs.
 	partitionIDs, err := parsePartitionIDs(c.partitionIDs)
 	if err != nil {
@@ -272,6 +299,12 @@ About to add partition(s) %v with state '%s' to the ring.`, partitionIDs, state.
 }
 
 func (c *RemovePartitionCommand) run() error {
+	ringKey, err := resolveRingKey(c.ringKey, &c.compartment, c.compartment0WithoutSuffix)
+	if err != nil {
+		return err
+	}
+	c.ringKey = ringKey
+
 	// Parse partition IDs.
 	partitionIDs, err := parsePartitionIDs(c.partitionIDs)
 	if err != nil {
@@ -365,6 +398,12 @@ func (c *RemovePartitionCommand) getStdin() io.Reader {
 }
 
 func (c *AddOwnerCommand) run() error {
+	ringKey, err := resolveRingKey(c.ringKey, &c.compartment, c.compartment0WithoutSuffix)
+	if err != nil {
+		return err
+	}
+	c.ringKey = ringKey
+
 	// Parse owner IDs.
 	ownerIDs, err := parseOwnerIDs(c.ownerIDs)
 	if err != nil {
@@ -418,6 +457,12 @@ func (c *AddOwnerCommand) getStdin() io.Reader {
 }
 
 func (c *RemoveOwnerCommand) run() error {
+	ringKey, err := resolveRingKey(c.ringKey, &c.compartment, c.compartment0WithoutSuffix)
+	if err != nil {
+		return err
+	}
+	c.ringKey = ringKey
+
 	// Parse owner IDs.
 	ownerIDs, err := parseOwnerIDs(c.ownerIDs)
 	if err != nil {
@@ -462,6 +507,12 @@ func (c *RemoveOwnerCommand) getStdin() io.Reader {
 }
 
 func (c *RemoveAllOwnersAndPartitionsCommand) run() error {
+	ringKey, err := resolveRingKey(c.ringKey, &c.compartment, c.compartment0WithoutSuffix)
+	if err != nil {
+		return err
+	}
+	c.ringKey = ringKey
+
 	message := fmt.Sprintf(`WARNING: This is a dangerous operation NOT intended for production systems.
 Removing owners and partitions directly from the ring bypasses normal ingester lifecycle.
 About to remove ALL partitions and owners from ring %q.`, c.ringKey)
@@ -736,4 +787,24 @@ func parseOwnerIDs(input string) ([]string, error) {
 		return nil, errors.New("at least one owner ID is required")
 	}
 	return ids, nil
+}
+
+// resolveRingKey returns the KV store key of the partition ring to modify. If compartment is empty,
+// ringKey is returned as is. Otherwise the key is derived from the ingester partition ring key and
+// the read compartment ID, the same way the ingesters derive it.
+func resolveRingKey(ringKey string, compartment *compartmentflag.Flag, compartment0WithoutSuffix bool) (string, error) {
+	id, set, err := compartment.ID()
+	if err != nil {
+		return "", err
+	}
+	if !set {
+		if compartment0WithoutSuffix {
+			return "", errors.New("--compartments.compartment-0-without-suffix requires --compartment")
+		}
+		return ringKey, nil
+	}
+	if ringKey != ingester.PartitionRingKey {
+		return "", errors.New("--compartment can't be combined with --partition-ring.key")
+	}
+	return compartments.Config{Compartment0WithoutSuffix: compartment0WithoutSuffix}.ReadCompartmentName(ingester.PartitionRingKey, id), nil
 }
