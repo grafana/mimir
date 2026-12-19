@@ -343,6 +343,10 @@ type MemoryConsumptionTracker struct {
 
 	parent *MemoryConsumptionTracker
 
+	// delegate, when non-nil, forwards all tracking operations to the underlying tracker while
+	// suppressing rejection metric increments on limit errors (used for recoverable speculative probes).
+	delegate *MemoryConsumptionTracker
+
 	// startTime is the time at which this tracker became in-flight. It is only set on managed
 	// trackers (those created via InflightMemoryConsumptionTracker.NewMemoryConsumptionTracker)
 	// and is read by InflightMemoryConsumptionTracker.Collect to compute the max in-flight age.
@@ -367,12 +371,30 @@ func NewMemoryConsumptionTracker(ctx context.Context, maxEstimatedMemoryConsumpt
 	}
 }
 
+// NewSpeculativeTracker returns a forwarding view over l that shares its memory accounting and
+// limits, but does not increment rejection metrics or latch rejection state when limits are exceeded.
+// Intended for recoverable speculative probes that fall back to a non-speculative path on limit errors.
+func (l *MemoryConsumptionTracker) NewSpeculativeTracker() *MemoryConsumptionTracker {
+	if l == nil || l.delegate != nil {
+		return l
+	}
+	return &MemoryConsumptionTracker{delegate: l}
+}
+
 // IncreaseMemoryConsumption attempts to increase the current memory consumption by b bytes.
 //
 // It returns an error if the query would exceed the maximum memory consumption limit.
 func (l *MemoryConsumptionTracker) IncreaseMemoryConsumption(b uint64, source MemoryConsumptionSource) error {
+	return l.increaseMemoryConsumption(b, source, true)
+}
+
+func (l *MemoryConsumptionTracker) increaseMemoryConsumption(b uint64, source MemoryConsumptionSource, recordRejection bool) error {
+	if l.delegate != nil {
+		return l.delegate.increaseMemoryConsumption(b, source, false)
+	}
+
 	if l.parent != nil {
-		if err := l.parent.IncreaseMemoryConsumption(b, source); err != nil {
+		if err := l.parent.increaseMemoryConsumption(b, source, recordRejection); err != nil {
 			return err
 		}
 	}
@@ -381,7 +403,7 @@ func (l *MemoryConsumptionTracker) IncreaseMemoryConsumption(b uint64, source Me
 	defer l.mtx.Unlock()
 
 	if l.maxEstimatedMemoryConsumptionBytes > 0 && l.currentEstimatedMemoryConsumptionBytes+b > l.maxEstimatedMemoryConsumptionBytes {
-		if !l.haveRecordedRejection {
+		if recordRejection && !l.haveRecordedRejection && l.rejectionCount != nil {
 			l.haveRecordedRejection = true
 			l.rejectionCount.Inc()
 		}
@@ -398,6 +420,11 @@ func (l *MemoryConsumptionTracker) IncreaseMemoryConsumption(b uint64, source Me
 
 // DecreaseMemoryConsumption decreases the current memory consumption by b bytes.
 func (l *MemoryConsumptionTracker) DecreaseMemoryConsumption(b uint64, source MemoryConsumptionSource) {
+	if l.delegate != nil {
+		l.delegate.DecreaseMemoryConsumption(b, source)
+		return
+	}
+
 	if l.parent != nil {
 		l.parent.DecreaseMemoryConsumption(b, source)
 	}
@@ -435,6 +462,10 @@ func (l *MemoryConsumptionTracker) DecreaseMemoryConsumption(b uint64, source Me
 
 // PeakEstimatedMemoryConsumptionBytes returns the peak memory consumption in bytes.
 func (l *MemoryConsumptionTracker) PeakEstimatedMemoryConsumptionBytes() uint64 {
+	if l.delegate != nil {
+		return l.delegate.PeakEstimatedMemoryConsumptionBytes()
+	}
+
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
 
@@ -443,6 +474,10 @@ func (l *MemoryConsumptionTracker) PeakEstimatedMemoryConsumptionBytes() uint64 
 
 // CurrentEstimatedMemoryConsumptionBytes returns the current memory consumption in bytes.
 func (l *MemoryConsumptionTracker) CurrentEstimatedMemoryConsumptionBytes() uint64 {
+	if l.delegate != nil {
+		return l.delegate.CurrentEstimatedMemoryConsumptionBytes()
+	}
+
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
 
@@ -451,6 +486,10 @@ func (l *MemoryConsumptionTracker) CurrentEstimatedMemoryConsumptionBytes() uint
 
 // CurrentEstimatedMemoryConsumptionBytesBySource returns the current memory consumption for a source in bytes.
 func (l *MemoryConsumptionTracker) CurrentEstimatedMemoryConsumptionBytesBySource(s MemoryConsumptionSource) uint64 {
+	if l.delegate != nil {
+		return l.delegate.CurrentEstimatedMemoryConsumptionBytesBySource(s)
+	}
+
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
 
@@ -468,6 +507,10 @@ func (l *MemoryConsumptionTracker) DecreaseMemoryConsumptionForLabels(lbls label
 }
 
 func (l *MemoryConsumptionTracker) DescribeCurrentMemoryConsumption() string {
+	if l.delegate != nil {
+		return l.delegate.DescribeCurrentMemoryConsumption()
+	}
+
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
 
@@ -490,6 +533,10 @@ func (l *MemoryConsumptionTracker) DescribeCurrentMemoryConsumption() string {
 // Note that the accumulated metrics reported by the InflightMemoryConsumptionTracker will not include the nested MemoryConsumptionTracker. Only
 // the metrics on the parent trackers are included in the InflightMemoryConsumptionTracker accumulations.
 func (l *MemoryConsumptionTracker) NewNestedMemoryConsumptionTracker(ctx context.Context, queryDescription string) *MemoryConsumptionTracker {
+	if l.delegate != nil {
+		return l.delegate.NewNestedMemoryConsumptionTracker(ctx, queryDescription).NewSpeculativeTracker()
+	}
+
 	if l.producer == nil {
 		panic("cannot nest a tracker not created via a InflightMemoryConsumptionTracker")
 	}

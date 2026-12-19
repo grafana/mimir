@@ -593,3 +593,81 @@ func TestInflightMemoryConsumptionTracker_MaxAge(t *testing.T) {
 		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(expected), maxAgeMetric))
 	})
 }
+
+func TestMemoryConsumptionTracker_NewSpeculativeTracker(t *testing.T) {
+	t.Run("nil receiver returns nil", func(t *testing.T) {
+		var tracker *MemoryConsumptionTracker
+		require.Nil(t, tracker.NewSpeculativeTracker())
+	})
+
+	t.Run("shares accounting without recording rejections or latching state", func(t *testing.T) {
+		reg, rejected := createRejectedMetric()
+		tracker := NewMemoryConsumptionTracker(t.Context(), 100, rejected, "test query")
+		spec := tracker.NewSpeculativeTracker()
+		// Calling NewSpeculativeTracker on an already-speculative tracker returns itself.
+		require.Same(t, spec, spec.NewSpeculativeTracker())
+
+		require.NoError(t, spec.IncreaseMemoryConsumption(60, Labels))
+		require.Equal(t, uint64(60), tracker.CurrentEstimatedMemoryConsumptionBytes())
+		require.Equal(t, uint64(60), spec.CurrentEstimatedMemoryConsumptionBytes())
+		require.Equal(t, uint64(60), spec.CurrentEstimatedMemoryConsumptionBytesBySource(Labels))
+
+		// Exceeding the limit via the speculative view returns the limit error without
+		// incrementing rejected_queries or latching haveRecordedRejection.
+		require.Error(t, spec.IncreaseMemoryConsumption(50, Labels))
+		assertRejectedQueriesCount(t, reg, 0)
+
+		// Decreasing on the underlying tracker balances charges made through spec.
+		tracker.DecreaseMemoryConsumption(60, Labels)
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+		require.Equal(t, uint64(60), spec.PeakEstimatedMemoryConsumptionBytes())
+
+		// A subsequent real limit breach on the underlying tracker must still record the rejection once.
+		require.Error(t, tracker.IncreaseMemoryConsumption(101, Labels))
+		assertRejectedQueriesCount(t, reg, 1)
+	})
+
+	t.Run("nested tracker suppresses parent rejection metric too", func(t *testing.T) {
+		reg, rejected := createRejectedMetric()
+		factory := NewInflightMemoryConsumptionTracker(prometheus.NewPedanticRegistry(), rejected)
+		parent := factory.NewMemoryConsumptionTracker(t.Context(), 100, "parent")
+		defer factory.Deregister(parent)
+		nested := parent.NewNestedMemoryConsumptionTracker(t.Context(), "nested")
+		spec := nested.NewSpeculativeTracker()
+
+		require.NoError(t, parent.IncreaseMemoryConsumption(80, FPointSlices))
+		// Exceeding the shared parent budget through nested's speculative view must not increment rejected.
+		require.Error(t, spec.IncreaseMemoryConsumption(30, Labels))
+		assertRejectedQueriesCount(t, reg, 0)
+
+		// Real breach on nested still records rejection on parent once.
+		require.Error(t, nested.IncreaseMemoryConsumption(30, Labels))
+		assertRejectedQueriesCount(t, reg, 1)
+	})
+
+	t.Run("nested tracker created from speculative parent preserves suppression", func(t *testing.T) {
+		reg, rejected := createRejectedMetric()
+		factory := NewInflightMemoryConsumptionTracker(prometheus.NewPedanticRegistry(), rejected)
+		parent := factory.NewMemoryConsumptionTracker(t.Context(), 100, "parent")
+		defer factory.Deregister(parent)
+
+		specParent := parent.NewSpeculativeTracker()
+		nestedFromSpec := specParent.NewNestedMemoryConsumptionTracker(t.Context(), "nested")
+
+		require.NoError(t, nestedFromSpec.IncreaseMemoryConsumption(60, Labels))
+		require.Equal(t, uint64(60), nestedFromSpec.CurrentEstimatedMemoryConsumptionBytes())
+		require.Equal(t, uint64(60), parent.CurrentEstimatedMemoryConsumptionBytes())
+
+		// Exceeding the shared parent budget through a nested tracker derived from a speculative
+		// parent must keep rejection metrics suppressed without latching parent.haveRecordedRejection.
+		require.Error(t, nestedFromSpec.IncreaseMemoryConsumption(50, Labels))
+		assertRejectedQueriesCount(t, reg, 0)
+
+		nestedFromSpec.DecreaseMemoryConsumption(60, Labels)
+		require.Equal(t, uint64(0), parent.CurrentEstimatedMemoryConsumptionBytes())
+
+		// A subsequent real breach on the parent must still record the rejection once.
+		require.Error(t, parent.IncreaseMemoryConsumption(101, Labels))
+		assertRejectedQueriesCount(t, reg, 1)
+	})
+}

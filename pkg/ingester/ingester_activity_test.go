@@ -72,6 +72,14 @@ func TestQueryRequest_CustomStringer(t *testing.T) {
 				},
 			},
 		},
+		"with limit": {
+			request: &client.QueryRequest{
+				StartTimestampMs:         rand.Int63(),
+				EndTimestampMs:           rand.Int63(),
+				StreamingChunksBatchSize: 64,
+				Limit:                    256,
+			},
+		},
 	}
 	for tn, tc := range tcs {
 		t.Run(tn, func(t *testing.T) {
