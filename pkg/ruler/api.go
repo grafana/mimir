@@ -6,6 +6,7 @@
 package ruler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -413,8 +414,25 @@ var (
 	ErrBadRuleGroup = errors.New("unable to decode rule group")
 )
 
+// marshalYAML is yaml.Marshal with an indent of 2. With a wider indent the YAML encoder
+// writes a block scalar that starts with whitespace (like a multi-line rule expression)
+// with an indentation indicator that does not match its content when nested in a list,
+// so a client reading the response gets a value with different leading whitespace.
+func marshalYAML(v interface{}) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 func marshalAndSend(output interface{}, w http.ResponseWriter, logger log.Logger, headers ...http.Header) {
-	d, err := yaml.Marshal(&output)
+	d, err := marshalYAML(&output)
 	if err != nil {
 		level.Error(logger).Log("msg", "error marshalling yaml rule groups", "err", err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -442,7 +460,7 @@ func sendYAML(w http.ResponseWriter, logger log.Logger, parts [][]byte, headers 
 }
 
 // marshalNamespacesAndSend writes the same bytes as marshalAndSend(formatted, ...).
-// If concurrency is more than 1 and formatted has 2 or more namespaces, it encodes each namespace with a separate yaml.Marshal call.
+// If concurrency is more than 1 and formatted has 2 or more namespaces, it encodes each namespace with a separate marshalYAML call.
 // Up to concurrency goroutines take the namespaces in turn.
 // Each goroutine encodes many namespaces, so its stack grows only once.
 // Otherwise it calls marshalAndSend.
@@ -464,7 +482,7 @@ func marshalNamespacesAndSend[V any](formatted map[string]V, concurrency int, w 
 				err = fmt.Errorf("namespace %q: panic while marshalling yaml: %v", ns, r)
 			}
 		}()
-		d, err := yaml.Marshal(map[string]V{ns: formatted[ns]})
+		d, err := marshalYAML(map[string]V{ns: formatted[ns]})
 		if err != nil {
 			return fmt.Errorf("namespace %q: %w", ns, err)
 		}
