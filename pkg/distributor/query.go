@@ -147,6 +147,7 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, fr
 		if d.cfg.Compartments.Enabled {
 			targets := d.readCompartmentsForQuery(userID, from, to, lookbackPeriod, now, matchers)
 			var replicationSets []ring.ReplicationSet
+			queriedCompartments := 0
 
 			for _, c := range targets {
 				r, err := d.partitionInstanceRings.Get(c).ShuffleShardWithLookback(userID, shardSize, lookbackPeriod, now)
@@ -154,17 +155,26 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, fr
 					return nil, errors.Wrapf(err, "read compartment %d", c)
 				}
 
-				// If the lookback cap filters out every partition in a targeted compartment,
-				// GetReplicationSetsForOperation returns ring.ErrEmptyRing and the query fails. Skipping
-				// empty compartments (serving that data from storage instead) is left to a follow-up.
 				sets, err := r.GetReplicationSetsForOperation(readNoExtend)
+				// Skip a compartment whose partitions are all inactive and filtered out by the lookback period, for
+				// example a drained one: the store-gateways have its data. Any other empty ring fails the query,
+				// because this distributor may lag behind the ring and the new partitions of a compartment may
+				// already receive writes that only the ingesters have. The ring is read after the shuffle shard, so
+				// its state is never older than the shard's.
+				if errors.Is(err, ring.ErrEmptyRing) {
+					partitionRing := d.partitionInstanceRings.Get(c).PartitionRing()
+					if partitionRing.PartitionsCount() > 0 && len(partitionRing.InactivePartitionIDs()) == partitionRing.PartitionsCount() {
+						continue
+					}
+				}
 				if err != nil {
 					return nil, errors.Wrapf(err, "read compartment %d", c)
 				}
 				replicationSets = append(replicationSets, sets...)
+				queriedCompartments++
 			}
 
-			d.queryIngesterCompartmentsHit.Observe(float64(len(targets)))
+			d.queryIngesterCompartmentsHit.Observe(float64(queriedCompartments))
 			return replicationSets, nil
 		}
 
