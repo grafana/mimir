@@ -3530,6 +3530,8 @@ gateway:
       serverSnippet: ""
       # -- Allows appending custom configuration to the http block
       httpSnippet: ""
+      # -- Allows adding custom configuration to the main block of the NGINX configuration
+      mainSnippet: ""
       # -- Allow to set client_max_body_size in the nginx configuration
       clientMaxBodySize: 540M
       # -- Allows to set a custom resolver
@@ -3539,6 +3541,9 @@ gateway:
       # -- Config file contents for Nginx. Passed through the `tpl` function to allow templating.
       file: |
         worker_processes  5;  ## Default: 1
+        {{- with .Values.gateway.nginx.config.mainSnippet }}
+        {{- . | trimSuffix "\n" | nindent 0 }}
+        {{- end }}
         error_log  /dev/stderr {{ .Values.gateway.nginx.config.errorLogLevel }};
         pid        /tmp/nginx.pid;
         worker_rlimit_nofile 8192;

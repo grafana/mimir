@@ -31,6 +31,8 @@ Entries should include a reference to the Pull Request that introduced the chang
 
 
 
+* [ENHANCEMENT] Gateway: add `gateway.nginx.config.mainSnippet` to inject custom directives into the main block of the bundled NGINX configuration. #17544
+
 ## 6.3.0
 
 * [CHANGE] Upgrade Mimir to [3.3.0](https://github.com/grafana/mimir/blob/release-3.3/CHANGELOG.md). #17731
