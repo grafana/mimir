@@ -29,7 +29,7 @@ Entries should include a reference to the Pull Request that introduced the chang
 
 ## main / unreleased
 
-
+* [ENHANCEMENT] Allow configuring component `active-queries` and ephemeral `storage` volumes through `activeQueriesEmptyDir` and `storageEmptyDir`. #17648
 
 ## 6.3.0
 

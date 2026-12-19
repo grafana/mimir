@@ -29,14 +29,20 @@ mimir:
         secret_access_key: "${MINIO_ROOT_PASSWORD}"
 
 alertmanager:
+  storageEmptyDir:
+    sizeLimit: 16Mi
   persistentVolume:
     enabled: false
 
 compactor:
+  storageEmptyDir:
+    sizeLimit: 16Mi
   persistentVolume:
     enabled: false
 
 ingester:
+  storageEmptyDir:
+    sizeLimit: 16Mi
   resources:
     <<: *ci_resources
   persistentVolume:
