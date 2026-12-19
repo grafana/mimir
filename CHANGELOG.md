@@ -49,6 +49,7 @@
 ### Tools
 
 * [ENHANCEMENT] query-tee: Proxy the experimental `/api/v1/search/metadata` endpoint to all backends. #17613
+* [BUGFIX] tsdb-gaps: Fix automatic scrape interval detection, used when `-scrape-interval` is `0`, picking an interval other than the most common one. Depending on the run, gaps were missed or regular samples were reported as gaps. Also fix a division by zero for series with samples less than 500ms apart. #17641
 * [BUGFIX] query-tee: Avoid buffering response bodies when a preferred backend is configured and no comparison is needed, and restore mirroring of `/api/v1/cardinality/*` endpoints only when a preferred backend is configured. #17341
 
 

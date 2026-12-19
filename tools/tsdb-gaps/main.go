@@ -283,12 +283,7 @@ func analyzeBlockForGaps(ctx context.Context, cfg config, blockDir string, match
 		maxSingleMissedSamples := int64(cfg.maxSingleMissedSamples)
 		minTotalMissedSamples := int64(cfg.minTotalMissedSamples)
 		maxTotalMissedSamples := int64(cfg.maxTotalMissedSamples)
-		var mostCommonInterval int64
-		for interval, count := range intervalCounts {
-			if count > mostCommonInterval {
-				mostCommonInterval = interval
-			}
-		}
+		mostCommonInterval := findMostCommonInterval(intervalCounts)
 		var gapsPresent bool
 		// an interval difference should be more than 1.5x the expected interval difference to be a gap
 		gapThreshold := int64(3*cfg.scrapeInterval/2) * 1000
@@ -296,10 +291,10 @@ func analyzeBlockForGaps(ctx context.Context, cfg config, blockDir string, match
 			if maxDiff >= 2*minDiff {
 				gapsPresent = true
 			}
-			gapThreshold = 3 * mostCommonInterval * 1000 / 2
+			gapThreshold = gapThresholdForInterval(mostCommonInterval)
 		} else {
 			// this accounts for if the set scrape interval is lower than the observed interval
-			if len(intervalCounts) == 1 {
+			if len(intervalCounts) == 1 && mostCommonInterval > 0 {
 				gapThreshold = mostCommonInterval * 1000
 			}
 			if maxDiff > gapThreshold {
@@ -349,6 +344,30 @@ func analyzeBlockForGaps(ctx context.Context, cfg config, blockDir string, match
 		return blockStats, p.Err()
 	}
 	return blockStats, nil
+}
+
+// gapThresholdForInterval returns the gap threshold, in milliseconds, of a series whose most common interval between
+// consecutive samples is intervalSeconds: 1.5x that interval. Intervals are rounded to seconds, so samples that are
+// less than 500ms apart have an interval of 0. It's treated as 1s, the smallest interval the tool can tell apart,
+// because a threshold of 0 can't be used to count the missed samples of a gap.
+func gapThresholdForInterval(intervalSeconds int64) int64 {
+	if intervalSeconds < 1 {
+		intervalSeconds = 1
+	}
+	return 3 * intervalSeconds * 1000 / 2
+}
+
+// findMostCommonInterval returns the interval, in seconds, that was observed most often between consecutive samples.
+// If several intervals are equally common, it returns the smallest one, so that the result doesn't depend on the
+// map iteration order.
+func findMostCommonInterval(intervalCounts map[int64]int64) int64 {
+	var mostCommon, maxCount int64
+	for interval, count := range intervalCounts {
+		if count > maxCount || (count == maxCount && interval < mostCommon) {
+			mostCommon, maxCount = interval, count
+		}
+	}
+	return mostCommon
 }
 
 // roundToNearestSecond rounds a unix timestamp in milliseconds to nearest second
