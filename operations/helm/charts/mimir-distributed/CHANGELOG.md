@@ -29,7 +29,7 @@ Entries should include a reference to the Pull Request that introduced the chang
 
 ## main / unreleased
 
-
+* [ENHANCEMENT] Allow configuring the gateway's `/tmp` and `/docker-entrypoint.d` volumes with `gateway.nginx.tmpEmptyDir` and `gateway.nginx.dockerEntrypointEmptyDir`. #17646
 
 ## 6.3.0
 

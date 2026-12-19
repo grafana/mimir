@@ -97,6 +97,9 @@ spec:
           configMap:
             name: gateway-nginx-values-mimir-gateway-nginx
         - name: docker-entrypoint-d-override
-          emptyDir: {}
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 64Mi

@@ -3488,6 +3488,11 @@ gateway:
     timeoutSeconds: 1
 
   nginx:
+    # -- emptyDir settings for the gateway's /tmp volume (for example, sizeLimit or medium).
+    tmpEmptyDir: {}
+    # -- emptyDir settings for the volume mounted over /docker-entrypoint.d.
+    dockerEntrypointEmptyDir: {}
+
     # -- Enable logging of 2xx and 3xx HTTP requests
     verboseLogging: true
 
