@@ -1261,7 +1261,7 @@ The `blocks` command provides subcommands to manage TSDB blocks in object storag
 
 Each subcommand accepts the object storage bucket configuration flags (for example `--backend`, `--s3.bucket-name`, and `--s3.endpoint`). Run `mimirtool blocks <subcommand> --help` to see all available options.
 
-When compartments are enabled, the blocks bucket name of the cluster contains the `<read-compartment-id>` placeholder. Use `--compartment=<read compartment ID>` to replace the placeholder, and set `--bucket-name-mappings` to the cluster's `-blocks-storage.bucket-name-mappings` value if the cluster maps any generated bucket names. `bucket-validation` accepts the same flags.
+When compartments are enabled, the blocks bucket name of the cluster contains the `<read-compartment-id>` placeholder. Use `--compartment=<read compartment ID>` to replace the placeholder, and set `--bucket-name-mappings` to the cluster's `-blocks-storage.bucket-name-mappings` value if the cluster maps any generated bucket names. `bucket-validation` and `blocks undelete` accept the same flags. `blocks copy` has a bucket on each side, so it uses `--source.compartment` and `--destination.compartment`, with `--source.bucket-name-mappings` and `--destination.bucket-name-mappings`. The two compartments can differ, for example to move the blocks of a tenant from one compartment to another; use `--user-mapping` if the tenant ID differs.
 
 {{< admonition type="note" >}}
 Use caution when using the `blocks` subcommands, as they affect data management within your Mimir storage.

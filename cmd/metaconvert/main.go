@@ -23,6 +23,7 @@ import (
 	dslog "github.com/grafana/dskit/log"
 	"github.com/thanos-io/objstore"
 
+	"github.com/grafana/mimir/pkg/mimirtool/commands/compartment"
 	"github.com/grafana/mimir/pkg/storage/bucket"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 	"github.com/grafana/mimir/pkg/util/log"
@@ -32,6 +33,7 @@ type config struct {
 	LogLevel     dslog.Level
 	LogFormat    string
 	BucketConfig bucket.Config
+	Compartment  compartment.Flag
 	DryRun       bool
 	Tenant       string
 }
@@ -41,6 +43,7 @@ func main() {
 
 	cfg.LogLevel.RegisterFlags(flag.CommandLine)
 	cfg.BucketConfig.RegisterFlags(flag.CommandLine)
+	cfg.Compartment.RegisterFlags(flag.CommandLine)
 
 	flag.StringVar(&cfg.LogFormat, "log.format", dslog.LogfmtFormat, "Output log messages in the given format. Valid formats: [logfmt, json]")
 	flag.BoolVar(&cfg.DryRun, "dry-run", false, "Don't make changes; only report what needs to be done")
@@ -69,7 +72,11 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT)
 	defer cancel()
 
-	bkt, err := bucket.NewClient(ctx, cfg.BucketConfig, "metaconvert", logger, nil)
+	bucketCfg, err := cfg.Compartment.ResolveBucket(cfg.BucketConfig)
+	if err != nil {
+		exitWithMessage("Bucket config is invalid: %v", err)
+	}
+	bkt, err := bucket.NewClient(ctx, bucketCfg, "metaconvert", logger, nil)
 	if err != nil {
 		exitWithMessage("Failed to create bucket client: %v", err)
 	}

@@ -33,8 +33,16 @@ const FlagUsage = "The read compartment ID whose blocks bucket to access. Replac
 // Flag holds the value of the --compartment flag. The zero value means the flag is unset, which is
 // distinct from compartment 0.
 type Flag struct {
+	// prefix is prepended to the flag names, for commands with more than one bucket. For example,
+	// "source." gives --source.compartment.
+	prefix   string
 	value    string
 	mappings flagext.StringSliceCSV
+}
+
+// name returns the name of the flag with the given base name, including the prefix.
+func (c *Flag) name(base string) string {
+	return c.prefix + base
 }
 
 // Set implements flag.Value. The value is validated when it is used, see ID.
@@ -53,8 +61,15 @@ func (c *Flag) String() string {
 
 // RegisterFlags registers the --compartment and --bucket-name-mappings flags on a standard library flag set.
 func (c *Flag) RegisterFlags(f *flag.FlagSet) {
-	f.Var(c, FlagName, FlagUsage)
-	f.Var(&c.mappings, BucketNameMappingsFlagName, BucketNameMappingsFlagUsage)
+	c.RegisterFlagsWithPrefix("", f)
+}
+
+// RegisterFlagsWithPrefix is like RegisterFlags, but prepends prefix to the flag names. It is meant for
+// commands that access more than one bucket, for example "source." and "destination.".
+func (c *Flag) RegisterFlagsWithPrefix(prefix string, f *flag.FlagSet) {
+	c.prefix = prefix
+	f.Var(c, c.name(FlagName), FlagUsage)
+	f.Var(&c.mappings, c.name(BucketNameMappingsFlagName), strings.ReplaceAll(BucketNameMappingsFlagUsage, "--"+FlagName, "--"+c.name(FlagName)))
 }
 
 // RegisterKingpin registers the --compartment flag on a kingpin command, with a command-specific usage text.
@@ -77,7 +92,7 @@ func (c *Flag) ID() (id int, set bool, err error) {
 	}
 	id, err = strconv.Atoi(c.value)
 	if err != nil || id < 0 {
-		return 0, false, fmt.Errorf("invalid --%s %q: must be a non-negative integer", FlagName, c.value)
+		return 0, false, fmt.Errorf("invalid --%s %q: must be a non-negative integer", c.name(FlagName), c.value)
 	}
 	return id, true, nil
 }
@@ -92,22 +107,35 @@ func (c *Flag) ResolveBucket(cfg bucket.Config) (bucket.Config, error) {
 	}
 	if !set {
 		if len(c.mappings) > 0 {
-			return cfg, fmt.Errorf("--%s requires --%s", BucketNameMappingsFlagName, FlagName)
+			return cfg, fmt.Errorf("--%s requires --%s", c.name(BucketNameMappingsFlagName), c.name(FlagName))
 		}
 		return cfg, nil
 	}
 	if !strings.Contains(cfg.BucketName(), compartments.ReadCompartmentIDPlaceholder) {
-		return cfg, fmt.Errorf("--%s requires the bucket name %q to contain the %s placeholder", FlagName, cfg.BucketName(), compartments.ReadCompartmentIDPlaceholder)
+		return cfg, fmt.Errorf("--%s requires the bucket name %q to contain the %s placeholder", c.name(FlagName), cfg.BucketName(), compartments.ReadCompartmentIDPlaceholder)
 	}
 	seen := make(map[string]struct{}, len(c.mappings))
 	for _, mapping := range c.mappings {
 		generatedName, name, ok := strings.Cut(mapping, ":")
 		if _, dup := seen[generatedName]; !ok || generatedName == "" || name == "" || dup {
-			return cfg, fmt.Errorf("invalid --%s entry %q: each entry must have the format <generated-name>:<name>, and each generated name must appear only once", BucketNameMappingsFlagName, mapping)
+			return cfg, fmt.Errorf("invalid --%s entry %q: each entry must have the format <generated-name>:<name>, and each generated name must appear only once", c.name(BucketNameMappingsFlagName), mapping)
 		}
 		seen[generatedName] = struct{}{}
 	}
 	// Use the cluster's own logic, so the tool can't drift from it.
 	storageCfg := tsdb.BlocksStorageConfig{Bucket: cfg, BucketNameMappings: c.mappings}
 	return storageCfg.ReadCompartmentBucketConfig(id), nil
+}
+
+// ResolveBucketName is like ResolveBucket for commands that only have the bucket name, for example because
+// they use their own bucket config type. It returns name unchanged if the flag is unset.
+func (c *Flag) ResolveBucketName(name string) (string, error) {
+	// Resolve a throwaway config, so that the logic stays the same as in ResolveBucket.
+	cfg := bucket.Config{Backend: bucket.S3}
+	cfg.S3.BucketName = name
+	resolved, err := c.ResolveBucket(cfg)
+	if err != nil {
+		return "", err
+	}
+	return resolved.BucketName(), nil
 }

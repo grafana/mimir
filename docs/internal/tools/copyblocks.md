@@ -118,3 +118,7 @@ mimirtool blocks copy \
 `--backfill.id` sets the user ID (X-Scope-OrgID header). Use `--backfill.auth-token` for bearer token auth or `--backfill.key` for basic auth. TLS is configurable with `--backfill.tls-*`.
 
 Note that `--user-mapping` cannot be used with the backfill destination.
+
+## Compartments
+
+When compartments are enabled, the blocks bucket names contain the `<read-compartment-id>` placeholder. Use `--source.compartment=<read compartment ID>` and `--destination.compartment=<read compartment ID>` to replace it in the source and destination bucket names. The compartments can differ, for example to move the blocks of a tenant from one compartment to another. Use `--source.bucket-name-mappings` and `--destination.bucket-name-mappings` to apply the cluster's `-blocks-storage.bucket-name-mappings`.

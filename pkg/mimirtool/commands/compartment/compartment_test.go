@@ -90,3 +90,62 @@ func TestFlag_ResolveBucket_Mappings(t *testing.T) {
 		}
 	})
 }
+
+func TestFlag_ResolveBucketName(t *testing.T) {
+	t.Run("unset leaves the name as is", func(t *testing.T) {
+		c, _ := parse(t)
+		got, err := c.ResolveBucketName("blocks-<read-compartment-id>")
+		require.NoError(t, err)
+		require.Equal(t, "blocks-<read-compartment-id>", got)
+	})
+
+	t.Run("replaces the placeholder and applies the mappings", func(t *testing.T) {
+		c, _ := parse(t, "-compartment=0", "-bucket-name-mappings=blocks-0:blocks")
+		got, err := c.ResolveBucketName("blocks-<read-compartment-id>")
+		require.NoError(t, err)
+		require.Equal(t, "blocks", got)
+
+		c, _ = parse(t, "-compartment=2", "-bucket-name-mappings=blocks-0:blocks")
+		got, err = c.ResolveBucketName("blocks-<read-compartment-id>")
+		require.NoError(t, err)
+		require.Equal(t, "blocks-2", got)
+	})
+
+	t.Run("fails without the placeholder", func(t *testing.T) {
+		c, _ := parse(t, "-compartment=1")
+		_, err := c.ResolveBucketName("blocks")
+		require.ErrorContains(t, err, "placeholder")
+	})
+}
+
+func TestFlag_RegisterFlagsWithPrefix(t *testing.T) {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	var source, destination Flag
+	source.RegisterFlagsWithPrefix("source.", fs)
+	destination.RegisterFlagsWithPrefix("destination.", fs)
+	require.NoError(t, fs.Parse([]string{"-source.compartment=1", "-destination.compartment=2"}))
+
+	got, err := source.ResolveBucketName("blocks-<read-compartment-id>")
+	require.NoError(t, err)
+	require.Equal(t, "blocks-1", got)
+
+	got, err = destination.ResolveBucketName("blocks-<read-compartment-id>")
+	require.NoError(t, err)
+	require.Equal(t, "blocks-2", got)
+
+	t.Run("errors name the prefixed flags", func(t *testing.T) {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		var c Flag
+		c.RegisterFlagsWithPrefix("source.", fs)
+		require.NoError(t, fs.Parse([]string{"-source.compartment=abc"}))
+		_, err := c.ResolveBucketName("blocks-<read-compartment-id>")
+		require.ErrorContains(t, err, "--source.compartment")
+
+		fs = flag.NewFlagSet("test", flag.ContinueOnError)
+		c = Flag{}
+		c.RegisterFlagsWithPrefix("source.", fs)
+		require.NoError(t, fs.Parse([]string{"-source.bucket-name-mappings=blocks-0:blocks"}))
+		_, err = c.ResolveBucketName("blocks-<read-compartment-id>")
+		require.ErrorContains(t, err, "--source.bucket-name-mappings requires --source.compartment")
+	})
+}
