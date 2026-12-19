@@ -854,4 +854,8 @@ accessModes:
 resources:
   requests:
     storage: "{{ index $pv $storageSizeKey }}"
+{{- with $pv.selector }}
+selector:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
 {{- end -}}

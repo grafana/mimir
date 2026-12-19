@@ -29,7 +29,7 @@ Entries should include a reference to the Pull Request that introduced the chang
 
 ## main / unreleased
 
-
+* [ENHANCEMENT] Alertmanager, compactor, ingester, store-gateway: add `persistentVolume.selector` to set a label selector on the PersistentVolumeClaim templates. Claims then bind only to matching PersistentVolumes. The value is a Kubernetes `LabelSelector` and accepts `matchLabels`, `matchExpressions` or both. #17617
 
 ## 6.3.0
 

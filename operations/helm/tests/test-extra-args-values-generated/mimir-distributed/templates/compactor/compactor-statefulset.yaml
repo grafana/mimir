@@ -35,6 +35,9 @@ spec:
         resources:
           requests:
             storage: "2Gi"
+        selector:
+          matchLabels:
+            example.com/pv-pool: mimir-compactor
   template:
     metadata:
       labels:

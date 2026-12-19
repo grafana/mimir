@@ -44,6 +44,14 @@ spec:
         resources:
           requests:
             storage: "2Gi"
+        selector:
+          matchExpressions:
+          - key: example.com/disk-type
+            operator: NotIn
+            values:
+            - hdd
+          matchLabels:
+            example.com/pv-pool: mimir-store-gateway
   template:
     metadata:
       labels:
@@ -192,6 +200,14 @@ spec:
         resources:
           requests:
             storage: "2Gi"
+        selector:
+          matchExpressions:
+          - key: example.com/disk-type
+            operator: NotIn
+            values:
+            - hdd
+          matchLabels:
+            example.com/pv-pool: mimir-store-gateway
   template:
     metadata:
       labels:
@@ -340,6 +356,14 @@ spec:
         resources:
           requests:
             storage: "2Gi"
+        selector:
+          matchExpressions:
+          - key: example.com/disk-type
+            operator: NotIn
+            values:
+            - hdd
+          matchLabels:
+            example.com/pv-pool: mimir-store-gateway
   template:
     metadata:
       labels:

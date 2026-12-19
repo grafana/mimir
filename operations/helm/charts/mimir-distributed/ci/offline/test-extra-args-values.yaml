@@ -13,9 +13,17 @@ test_extra_args: &test_extra_args
 
 alertmanager:
   <<: *test_extra_args
+  persistentVolume:
+    selector:
+      matchLabels:
+        example.com/pv-pool: mimir-alertmanager
 
 compactor:
   <<: *test_extra_args
+  persistentVolume:
+    selector:
+      matchLabels:
+        example.com/pv-pool: mimir-compactor
 
 continuous_test:
   <<: *test_extra_args
@@ -25,6 +33,15 @@ distributor:
 
 gateway:
   <<: *test_extra_args
+
+ingester:
+  persistentVolume:
+    selector:
+      matchExpressions:
+        - key: example.com/pv-pool
+          operator: In
+          values:
+            - mimir-ingester
 
 overrides_exporter:
   <<: *test_extra_args
@@ -49,3 +66,12 @@ smoke_test:
 
 store_gateway:
   <<: *test_extra_args
+  persistentVolume:
+    selector:
+      matchLabels:
+        example.com/pv-pool: mimir-store-gateway
+      matchExpressions:
+        - key: example.com/disk-type
+          operator: NotIn
+          values:
+            - hdd
