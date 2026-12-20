@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
+	"github.com/prometheus/prometheus/tsdb/fileutil"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/grafana/mimir/pkg/ingester/lookupplan"
@@ -356,7 +358,7 @@ func (i *Ingester) openExistingTSDB(ctx context.Context) error {
 	queue := make(chan string)
 	group, groupCtx := errgroup.WithContext(ctx)
 
-	userIDs, err := i.findUserIDsWithTSDBOnFilesystem()
+	userIDs, err := i.findUserIDsAndFinishInterruptedDeletions()
 	if err != nil {
 		level.Error(i.logger).Log("msg", "error while finding existing TSDBs", "err", err)
 		return err
@@ -441,10 +443,11 @@ func getOpenTSDBsConcurrencyConfig(tsdbConfig mimir_tsdb.TSDBConfig, userCount i
 	return
 }
 
-// findUserIDsWithTSDBOnFilesystem finds all users with a TSDB on the filesystem.
-func (i *Ingester) findUserIDsWithTSDBOnFilesystem() ([]string, error) {
+// findUserIDsAndFinishInterruptedDeletions returns user IDs for non-empty TSDB directories.
+// It retries interrupted deletions and skips those directories even if cleanup fails.
+func (i *Ingester) findUserIDsAndFinishInterruptedDeletions() ([]string, error) {
 	var userIDs []string
-	walkErr := filepath.Walk(i.cfg.BlocksStorageConfig.TSDB.Dir, func(path string, info os.FileInfo, err error) error {
+	walkErr := filepath.WalkDir(i.cfg.BlocksStorageConfig.TSDB.Dir, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
 			// If the root directory doesn't exist, we're OK (not needed to be created upfront).
 			if os.IsNotExist(err) && path == i.cfg.BlocksStorageConfig.TSDB.Dir {
@@ -455,13 +458,21 @@ func (i *Ingester) findUserIDsWithTSDBOnFilesystem() ([]string, error) {
 			return errors.Wrapf(err, "an error occurred while iterating the filesystem storing TSDBs at %s", path)
 		}
 
-		// Skip root dir and all other files
-		if path == i.cfg.BlocksStorageConfig.TSDB.Dir || !info.IsDir() {
+		if path == i.cfg.BlocksStorageConfig.TSDB.Dir || !entry.IsDir() {
 			return nil
 		}
 
-		// Top level directories are assumed to be user TSDBs
-		userID := info.Name()
+		// WalkDir lets us skip a pending deletion even if the directory is unreadable.
+		if strings.HasSuffix(entry.Name(), deletingTSDBDirSuffix) {
+			if err := os.RemoveAll(path); err != nil {
+				level.Warn(i.logger).Log("msg", "failed to finish interrupted TSDB deletion", "path", path, "err", err)
+			} else {
+				level.Info(i.logger).Log("msg", "finished interrupted TSDB deletion", "path", path)
+			}
+			return filepath.SkipDir
+		}
+
+		userID := entry.Name()
 		f, err := os.Open(path)
 		if err != nil {
 			level.Error(i.logger).Log("msg", "unable to open TSDB dir", "err", err, "user", userID, "path", path)
@@ -624,7 +635,7 @@ func (i *Ingester) closeAndDeleteUserTSDBIfIdle(userID string) tsdbCloseCheckRes
 	i.computeWorkerPool.RemoveTenant(userID)
 
 	// And delete local data.
-	if err := os.RemoveAll(dir); err != nil {
+	if err := deleteTSDBDir(dir); err != nil {
 		level.Error(i.logger).Log("msg", "failed to delete local TSDB", "user", userID, "err", err)
 		return tsdbDataRemovalFailed
 	}
@@ -636,6 +647,23 @@ func (i *Ingester) closeAndDeleteUserTSDBIfIdle(userID string) tsdbCloseCheckRes
 
 	level.Info(i.logger).Log("msg", "deleted local TSDB, due to being idle", "user", userID, "dir", dir)
 	return tsdbIdleClosed
+}
+
+// deletingTSDBDirSuffix marks directories pending deletion. Tenant IDs cannot contain '~'.
+const deletingTSDBDirSuffix = "~deleting"
+
+// deleteTSDBDir renames a closed TSDB before removing its contents so that
+// the ingester won't reopen a partially deleted TSDB after a crash.
+// A missing checkpoint or a gap between WAL segments can block ingester startup.
+func deleteTSDBDir(dir string) error {
+	deleting := dir + deletingTSDBDirSuffix
+
+	// Replace removes any stale destination and syncs the parent after renaming.
+	if err := fileutil.Replace(dir, deleting); err != nil {
+		return err
+	}
+
+	return os.RemoveAll(deleting)
 }
 
 func (i *Ingester) RemoveGroupMetricsForUser(userID, group string) {

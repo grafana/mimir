@@ -7664,6 +7664,46 @@ func TestIngester_OpenExistingTSDBOnStartup(t *testing.T) {
 				require.Nil(t, i.getTSDB("user2"))
 			},
 		},
+		"should finish interrupted deletions and open the tenant's current TSDB": {
+			walReplayConcurrency: 10,
+			setup: func(t *testing.T, dir string) {
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "user0", "dummy"), 0o700))
+
+				// The missing WAL segment would prevent the old TSDB from opening.
+				walDir := filepath.Join(dir, "user0"+deletingTSDBDirSuffix, "wal")
+				require.NoError(t, os.MkdirAll(walDir, 0o700))
+				require.NoError(t, os.WriteFile(filepath.Join(walDir, "00000001"), nil, 0o600))
+				require.NoError(t, os.WriteFile(filepath.Join(walDir, "00000003"), nil, 0o600))
+				require.NoError(t, os.Mkdir(filepath.Join(dir, "user1"+deletingTSDBDirSuffix), 0o700))
+			},
+			check: func(t *testing.T, i *Ingester) {
+				require.Equal(t, []string{"user0"}, i.getTSDBUsers())
+				require.NoDirExists(t, i.cfg.BlocksStorageConfig.TSDB.BlocksDir("user0")+deletingTSDBDirSuffix)
+				require.NoDirExists(t, i.cfg.BlocksStorageConfig.TSDB.BlocksDir("user1")+deletingTSDBDirSuffix)
+			},
+		},
+		"should skip an unreadable TSDB directory pending deletion": {
+			walReplayConcurrency: 10,
+			setup: func(t *testing.T, dir string) {
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "user1", "dummy"), 0o700))
+
+				// An empty directory can be removed without reading it.
+				deletingDir := filepath.Join(dir, "user0"+deletingTSDBDirSuffix)
+				require.NoError(t, os.MkdirAll(filepath.Join(deletingDir, "wal"), 0o700))
+				require.NoError(t, os.Chmod(deletingDir, 0o000))
+				t.Cleanup(func() { require.NoError(t, os.Chmod(deletingDir, 0o700)) })
+
+				_, err := os.ReadDir(deletingDir)
+				if err == nil {
+					t.Skip("process can read directories with mode 0000")
+				}
+				require.ErrorIs(t, err, os.ErrPermission)
+			},
+			check: func(t *testing.T, i *Ingester) {
+				require.Equal(t, []string{"user1"}, i.getTSDBUsers())
+				require.DirExists(t, i.cfg.BlocksStorageConfig.TSDB.BlocksDir("user0")+deletingTSDBDirSuffix)
+			},
+		},
 		"should load all TSDBs on walReplayConcurrency < number of TSDBs": {
 			walReplayConcurrency: 2,
 			setup: func(t *testing.T, dir string) {
