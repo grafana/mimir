@@ -234,7 +234,7 @@ func EncodeSymbolsDirectory(w io.Writer, s SparseSymbols) (uint64, error) {
 	}
 
 	var (
-		out io.Writer = w
+		out = w
 		bw  *bufio.Writer
 	)
 	if _, ok := w.(*bufio.Writer); !ok && expectedSamples > 0 {

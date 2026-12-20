@@ -126,3 +126,34 @@ func TestOpenIndexHeader_V4BinaryFormatV2WithoutLocalIndex(t *testing.T) {
 	require.Contains(t, dirOut.String(), fmt.Sprintf("%d encoded page bytes", dirLabelStats.Labels[0].EncodedPageBytes))
 	require.NotContains(t, dirOut.String(), "800 bytes")
 }
+
+func TestOpenIndexHeader_UnsupportedVersion(t *testing.T) {
+	// Exercise the IndexHeadersOnDisk -> openIndexHeader path with a version number
+	// whose low byte would truncate to BinaryFormatV1 (257 & 0xff == 1).
+	id := ulid.MustNew(2, nil)
+	blockDir := filepath.Join(t.TempDir(), id.String())
+	require.NoError(t, os.MkdirAll(blockDir, 0755))
+
+	headerPath := filepath.Join(blockDir, "index-header-v257")
+	origContent := []byte("unsupported future header")
+	require.NoError(t, os.WriteFile(headerPath, origContent, 0644))
+
+	headers, err := indexheader.IndexHeadersOnDisk(blockDir)
+	require.NoError(t, err)
+	require.Len(t, headers, 1)
+	require.Equal(t, 257, headers[0].Version)
+
+	analyzer, info, err := openIndexHeader(blockDir, headers[0])
+	require.Error(t, err)
+	require.ErrorContains(t, err, "unsupported index-header")
+	require.Nil(t, analyzer)
+	require.Nil(t, info)
+
+	// Rejecting early must not invoke reader rebuild or modify files on disk.
+	gotContent, err := os.ReadFile(headerPath)
+	require.NoError(t, err)
+	require.Equal(t, origContent, gotContent)
+	entries, err := os.ReadDir(blockDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+}

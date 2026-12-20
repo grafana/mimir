@@ -9,6 +9,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -591,6 +592,36 @@ func TestConfig_Validate(t *testing.T) {
 			} else {
 				require.ErrorIs(t, actualErr, testData.expectedErr)
 			}
+		})
+	}
+}
+
+func TestWriteBinary_UnsupportedVersion(t *testing.T) {
+	cases := []struct {
+		name    string
+		version int
+	}{
+		{name: "below_min", version: 0},
+		{name: "above_max", version: 3},
+		// 257 & 0xff == 1 would silently truncate to BinaryFormatV1 without bounds validation.
+		{name: "truncates_to_v1", version: 257},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			blockDir := t.TempDir()
+
+			// Passing a nil bucket verifies WriteBinary fails fast before any object-storage calls.
+			err := WriteBinary(t.Context(), nil, ulid.MustNew(1, nil), blockDir, tc.version)
+			require.ErrorIs(t, err, errInvalidIndexHeaderVersion)
+
+			// Exercise writeIndexHeaderFile directly to verify the internal sink guard independently.
+			err = writeIndexHeaderFile(t.Context(), blockDir, tc.version, index.FormatV4, 0, make([]byte, 64), nil, nil)
+			require.ErrorIs(t, err, errInvalidIndexHeaderVersion)
+
+			entries, err := os.ReadDir(blockDir)
+			require.NoError(t, err)
+			require.Empty(t, entries)
 		})
 	}
 }

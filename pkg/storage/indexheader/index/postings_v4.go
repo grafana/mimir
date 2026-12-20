@@ -518,8 +518,9 @@ func (r *pagedPostingsTable) scanSpanLabelValues(
 	return false, nil
 }
 
-// v4SpanScanner streams pages [0 .. totalPages) of a single span with <= 1 MiB chunked reads,
-// hardware CRC32C verification on every page, and a 1-page lookahead slot for boundary entries.
+// v4SpanScanner streams pages [0 .. totalPages) of a single span in v4TargetBatchBytes (1 MiB)
+// read windows for multi-page spans (or one read if a single page exceeds 1 MiB),
+// with hardware CRC32C verification on every page and a 1-page lookahead slot for boundary entries.
 type v4SpanScanner struct {
 	ctx            context.Context
 	r              *pagedPostingsTable
@@ -594,9 +595,11 @@ func (s *v4SpanScanner) ensureBytes(need uint64) error {
 		return encoding.ErrInvalidSize
 	}
 
+	// Fetch a single oversized page (> v4TargetBatchBytes) in one read because
+	// the entire page must sit contiguously in s.buf for CRC32C verification anyway.
 	toRead := missing
 	if missing <= v4TargetBatchBytes {
-		toRead = min(unreadInSpan, v4TargetBatchBytes)
+		toRead = min(unreadInSpan, v4TargetBatchBytes, uint64(math.MaxInt-remInBuf))
 	}
 	newLen := remInBuf + int(toRead)
 

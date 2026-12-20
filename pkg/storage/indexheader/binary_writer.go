@@ -84,6 +84,9 @@ type BinaryTOC struct {
 
 // WriteBinary builds an index-header file of the given format version from the pieces of the index in object storage.
 func WriteBinary(ctx context.Context, bkt objstore.BucketReader, id ulid.ULID, blockDir string, version int) error {
+	if version < BinaryFormatV1 || version > BinaryFormatV2 {
+		return fmt.Errorf("%w: %d", errInvalidIndexHeaderVersion, version)
+	}
 	ir, indexVersion, err := newChunkedIndexReader(ctx, bkt, id, version)
 	if err != nil {
 		return errors.Wrap(err, "new index reader")
@@ -193,6 +196,10 @@ func writeIndexHeaderFile(
 	openSymbols sectionSourceFunc,
 	copyPostingsOffsets sectionCopyFunc,
 ) error {
+	if version < BinaryFormatV1 || version > BinaryFormatV2 {
+		return fmt.Errorf("%w: %d", errInvalidIndexHeaderVersion, version)
+	}
+	versionByte := byte(version)
 	filename := indexHeaderPath(blockDir, version)
 	return publishIndexHeader(filename, func(f *os.File) error {
 		bw := &binaryWriter{
@@ -201,7 +208,7 @@ func writeIndexHeaderFile(
 			crc32: newCRC32(),
 		}
 		bw.buf.PutBE32(MagicIndex)
-		bw.buf.PutByte(byte(version))
+		bw.buf.PutByte(versionByte)
 		if err := bw.f.Write(bw.buf.Get()); err != nil {
 			return err
 		}

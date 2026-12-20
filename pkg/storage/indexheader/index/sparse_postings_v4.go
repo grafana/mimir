@@ -473,7 +473,8 @@ func EncodePostingsV4PagedFromPPOT(ctx context.Context, w io.Writer, opts Postin
 			ps, err2 := sc.readBE32()
 			count, err3 := sc.readBE32()
 			firstPosting, err4 := sc.readBE64()
-			curFenceBuf, err5 := sc.readUvarintBytes(curFenceBuf[:0])
+			var err5 error
+			curFenceBuf, err5 = sc.readUvarintBytes(curFenceBuf[:0])
 			if err1 != nil || err2 != nil || err3 != nil || err4 != nil || err5 != nil ||
 				po != nextPageAbs || po > opts.DirOffsetInTSDB || uint64(ps) > opts.DirOffsetInTSDB-po ||
 				ps < postingsV4MinPageBytes || count == 0 || count > postingsV4MaxPageEntries ||

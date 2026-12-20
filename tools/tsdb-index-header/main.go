@@ -209,6 +209,10 @@ func openIndexHeader(blockDir string, hdr indexheader.OnDiskIndexHeader) (IndexA
 	// The index-header file is expected to be at <dir>/<block-id>/index-header[-v2].
 	// We need to extract the block ID from the path.
 	indexHeaderPath := hdr.Path
+	indexHeaderCfg := indexheader.Config{Version: hdr.Version}
+	if err := indexHeaderCfg.Validate(); err != nil {
+		return nil, nil, fmt.Errorf("unsupported index-header %q: %w", indexHeaderPath, err)
+	}
 	size := hdr.Info.Size()
 
 	blockIDStr := filepath.Base(blockDir)
@@ -233,7 +237,6 @@ func openIndexHeader(blockDir string, hdr indexheader.OnDiskIndexHeader) (IndexA
 
 	// Parse the index-header using the detected format version.
 	ctx := context.Background()
-	indexHeaderCfg := indexheader.Config{Version: hdr.Version}
 	reader, err := indexheader.NewStreamBinaryReader(
 		ctx,
 		blockID,
