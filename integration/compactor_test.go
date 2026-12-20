@@ -187,9 +187,7 @@ func TestCompactBlocksContainingNativeHistograms(t *testing.T) {
 
 // TestCompactVerticallyOverlappingBlocks verifies that the compactor vertically
 // compacts multiple blocks that cover the same time range and contain the same
-// series, merging their samples into a single block. This exercises the
-// deduplicating vertical compaction path, which is distinct from the horizontal
-// compaction of adjacent time ranges covered by other tests.
+// series, merging their samples into a single block.
 func TestCompactVerticallyOverlappingBlocks(t *testing.T) {
 	// Each source block carries the same single series, with samples at
 	// different timestamps within the same 2h compaction range, so the
