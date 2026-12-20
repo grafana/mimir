@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -230,4 +231,67 @@ func headSeriesRefsForTest(t *testing.T, db *userTSDB) []storage.SeriesRef {
 	}
 	require.NoError(t, p.Err())
 	return refs
+}
+
+// TestIngester_PartiallyDeletedIdleTSDBIsNotReopened verifies that the ingester
+// skips partially deleted TSDBs on restart. Missing WAL segments can prevent startup.
+func TestIngester_PartiallyDeletedIdleTSDBIsNotReopened(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("file permissions don't apply to root")
+	}
+
+	dataDir := t.TempDir()
+	limits := defaultLimitsTestConfig()
+	newConfig := func() Config {
+		cfg := defaultIngesterTestConfig(t)
+		cfg.BlocksStorageConfig.TSDB.Dir = dataDir
+		cfg.BlocksStorageConfig.TSDB.ShipInterval = 0
+		cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBWhenShippingDisabled = true
+		cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBTimeout = time.Hour
+		// The test triggers idle checks and compaction explicitly.
+		cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBInterval = time.Hour
+		cfg.BlocksStorageConfig.TSDB.HeadCompactionInterval = time.Hour
+		return cfg
+	}
+	ctx := user.InjectOrgID(t.Context(), userID)
+
+	i, r, err := prepareIngesterWithBlocksStorageAndLimits(t, newConfig(), limits, nil, dataDir, prometheus.NewRegistry())
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+
+	_, err = i.Push(ctx, mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "test"), 1, time.Now().Add(-time.Hour).UnixMilli()))
+	require.NoError(t, err)
+	db := i.getTSDB(userID)
+	require.NotNil(t, db)
+	dir := i.cfg.BlocksStorageConfig.TSDB.BlocksDir(userID)
+	walDir := filepath.Join(dir, "wal")
+
+	i.compactBlocks(ctx, true, math.MaxInt64, nil)
+	db.setLastUpdate(time.Now().Add(-2 * time.Hour))
+
+	// Simulate an interrupted deletion by making the WAL directory read-only.
+	func() {
+		wal, err := os.Open(walDir)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, wal.Close()) }()
+
+		walEntries, err := wal.ReadDir(-1)
+		require.NoError(t, err)
+		require.NotEmpty(t, walEntries, "the TSDB should have a WAL")
+
+		// The open handle lets us restore permissions even if the TSDB is renamed.
+		info, err := wal.Stat()
+		require.NoError(t, err)
+		require.NoError(t, wal.Chmod(0o555))
+		defer func() { require.NoError(t, wal.Chmod(info.Mode().Perm())) }()
+
+		require.Equal(t, tsdbDataRemovalFailed, i.closeAndDeleteUserTSDBIfIdle(userID))
+		require.NoError(t, services.StopAndAwaitTerminated(context.Background(), i))
+	}()
+
+	i, r, err = prepareIngesterWithBlocksStorageAndLimits(t, newConfig(), limits, nil, dataDir, prometheus.NewRegistry())
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+
+	require.Empty(t, i.getTSDBUsers(), "no TSDB should be opened from what's left of a deleted TSDB")
 }
