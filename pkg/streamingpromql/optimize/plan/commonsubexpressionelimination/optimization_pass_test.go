@@ -2119,6 +2119,31 @@ var (
 		},
 	}
 
+	// __type__ and __unit__ are dropped together with __name__, so filters on them behave like filters on __name__.
+	groupWithFilterOnMetricType = commonsubexpressionelimination.SharedSelectorGroup{
+		Filters: [][]core.LabelMatcher{
+			{
+				core.LabelMatcher{
+					Name:  "__type__",
+					Type:  labels.MatchEqual,
+					Value: "gauge",
+				},
+			},
+		},
+	}
+
+	groupWithFilterOnMetricUnit = commonsubexpressionelimination.SharedSelectorGroup{
+		Filters: [][]core.LabelMatcher{
+			{
+				core.LabelMatcher{
+					Name:  "__unit__",
+					Type:  labels.MatchEqual,
+					Value: "bytes",
+				},
+			},
+		},
+	}
+
 	groupWithFilterOnMetricName = commonsubexpressionelimination.SharedSelectorGroup{
 		Filters: [][]core.LabelMatcher{
 			{
@@ -2180,6 +2205,26 @@ func TestIsSafeToApplyFilteringAfter(t *testing.T) {
 				},
 			},
 			group: groupWithFilterOnMetricName,
+			expectedSafeWithDelayedNameRemovalDisabled: false,
+			expectedSafeWithDelayedNameRemovalEnabled:  true,
+		},
+		"unary expression with filter on __type__": {
+			node: &core.UnaryExpression{
+				UnaryExpressionDetails: &core.UnaryExpressionDetails{
+					Op: core.UNARY_SUB,
+				},
+			},
+			group: groupWithFilterOnMetricType,
+			expectedSafeWithDelayedNameRemovalDisabled: false,
+			expectedSafeWithDelayedNameRemovalEnabled:  true,
+		},
+		"unary expression with filter on __unit__": {
+			node: &core.UnaryExpression{
+				UnaryExpressionDetails: &core.UnaryExpressionDetails{
+					Op: core.UNARY_SUB,
+				},
+			},
+			group: groupWithFilterOnMetricUnit,
 			expectedSafeWithDelayedNameRemovalDisabled: false,
 			expectedSafeWithDelayedNameRemovalEnabled:  true,
 		},
@@ -2333,6 +2378,30 @@ func TestIsSafeToApplyFilteringAfter(t *testing.T) {
 			expectedSafeWithDelayedNameRemovalEnabled:  false,
 		},
 
+		"aggregation with 'without' and filtering on __type__": {
+			// __type__ is dropped together with __name__, even if not given in the grouping labels.
+			node: &core.AggregateExpression{
+				AggregateExpressionDetails: &core.AggregateExpressionDetails{
+					Op:      core.AGGREGATION_SUM,
+					Without: true,
+				},
+			},
+			group: groupWithFilterOnMetricType,
+			expectedSafeWithDelayedNameRemovalDisabled: false,
+			expectedSafeWithDelayedNameRemovalEnabled:  false,
+		},
+		"aggregation with 'without' and filtering on __unit__": {
+			node: &core.AggregateExpression{
+				AggregateExpressionDetails: &core.AggregateExpressionDetails{
+					Op:      core.AGGREGATION_SUM,
+					Without: true,
+				},
+			},
+			group: groupWithFilterOnMetricUnit,
+			expectedSafeWithDelayedNameRemovalDisabled: false,
+			expectedSafeWithDelayedNameRemovalEnabled:  false,
+		},
+
 		"deduplicate and merge node": {
 			node:  &core.DeduplicateAndMerge{},
 			group: groupWithNoFilters,
@@ -2421,6 +2490,18 @@ func TestIsSafeToApplyFilteringAfterFunction(t *testing.T) {
 		"rate() with some filters, some for __name__": {
 			function: functions.FUNCTION_RATE,
 			group:    groupWithFilterOnMetricName,
+			expectedSafeWithDelayedNameRemovalDisabled: false,
+			expectedSafeWithDelayedNameRemovalEnabled:  true,
+		},
+		"rate() with filter on __type__": {
+			function: functions.FUNCTION_RATE,
+			group:    groupWithFilterOnMetricType,
+			expectedSafeWithDelayedNameRemovalDisabled: false,
+			expectedSafeWithDelayedNameRemovalEnabled:  true,
+		},
+		"rate() with filter on __unit__": {
+			function: functions.FUNCTION_RATE,
+			group:    groupWithFilterOnMetricUnit,
 			expectedSafeWithDelayedNameRemovalDisabled: false,
 			expectedSafeWithDelayedNameRemovalEnabled:  true,
 		},
@@ -2547,6 +2628,18 @@ func TestIsSafeToApplyFilteringAfterFunction(t *testing.T) {
 			expectedSafeWithDelayedNameRemovalDisabled: false,
 			expectedSafeWithDelayedNameRemovalEnabled:  true,
 		},
+		"histogram_fraction() with filter on __type__": {
+			function: functions.FUNCTION_HISTOGRAM_FRACTION,
+			group:    groupWithFilterOnMetricType,
+			expectedSafeWithDelayedNameRemovalDisabled: false,
+			expectedSafeWithDelayedNameRemovalEnabled:  true,
+		},
+		"histogram_fraction() with filter on __unit__": {
+			function: functions.FUNCTION_HISTOGRAM_FRACTION,
+			group:    groupWithFilterOnMetricUnit,
+			expectedSafeWithDelayedNameRemovalDisabled: false,
+			expectedSafeWithDelayedNameRemovalEnabled:  true,
+		},
 		"histogram_fraction() with filtering on neither le nor __name__": {
 			function: functions.FUNCTION_HISTOGRAM_FRACTION,
 			group:    groupWithFilterOnEnvLabel,
@@ -2563,6 +2656,46 @@ func TestIsSafeToApplyFilteringAfterFunction(t *testing.T) {
 			function: functions.FUNCTION_HISTOGRAM_QUANTILE,
 			group:    groupWithFilterOnMetricName,
 			expectedSafeWithDelayedNameRemovalDisabled: false,
+			expectedSafeWithDelayedNameRemovalEnabled:  true,
+		},
+		"histogram_quantile() with filter on __type__": {
+			function: functions.FUNCTION_HISTOGRAM_QUANTILE,
+			group:    groupWithFilterOnMetricType,
+			expectedSafeWithDelayedNameRemovalDisabled: false,
+			expectedSafeWithDelayedNameRemovalEnabled:  true,
+		},
+		"histogram_quantile() with filter on __unit__": {
+			function: functions.FUNCTION_HISTOGRAM_QUANTILE,
+			group:    groupWithFilterOnMetricUnit,
+			expectedSafeWithDelayedNameRemovalDisabled: false,
+			expectedSafeWithDelayedNameRemovalEnabled:  true,
+		},
+		"histogram_quantiles() with filter on __name__": {
+			function: functions.FUNCTION_HISTOGRAM_QUANTILES,
+			args:     []string{"quantile"},
+			group:    groupWithFilterOnMetricName,
+			expectedSafeWithDelayedNameRemovalDisabled: false,
+			expectedSafeWithDelayedNameRemovalEnabled:  true,
+		},
+		"histogram_quantiles() with filter on __type__": {
+			function: functions.FUNCTION_HISTOGRAM_QUANTILES,
+			args:     []string{"quantile"},
+			group:    groupWithFilterOnMetricType,
+			expectedSafeWithDelayedNameRemovalDisabled: false,
+			expectedSafeWithDelayedNameRemovalEnabled:  true,
+		},
+		"histogram_quantiles() with filter on __unit__": {
+			function: functions.FUNCTION_HISTOGRAM_QUANTILES,
+			args:     []string{"quantile"},
+			group:    groupWithFilterOnMetricUnit,
+			expectedSafeWithDelayedNameRemovalDisabled: false,
+			expectedSafeWithDelayedNameRemovalEnabled:  true,
+		},
+		"histogram_quantiles() with filter on neither metadata label": {
+			function: functions.FUNCTION_HISTOGRAM_QUANTILES,
+			args:     []string{"quantile"},
+			group:    groupWithFilterOnEnvLabel,
+			expectedSafeWithDelayedNameRemovalDisabled: true,
 			expectedSafeWithDelayedNameRemovalEnabled:  true,
 		},
 		"histogram_quantile() with filtering on neither le nor __name__": {

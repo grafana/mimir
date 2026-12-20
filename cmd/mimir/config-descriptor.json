@@ -9897,7 +9897,7 @@
           "kind": "field",
           "name": "rewrite_histogram_queries",
           "required": false,
-          "desc": "Set to true to enable rewriting histogram queries for a more efficient order of execution.",
+          "desc": "Set to true to enable rewriting histogram queries for a more efficient order of execution. The rewrite assumes that series with the same metric name don't differ in their __type__ or __unit__ labels.",
           "fieldValue": null,
           "fieldDefaultValue": false,
           "fieldFlag": "query-frontend.rewrite-histogram-queries",
