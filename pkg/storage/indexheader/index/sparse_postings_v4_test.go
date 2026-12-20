@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"hash/maphash"
 	"io"
 	"math"
 	"os"
@@ -1534,4 +1535,40 @@ func TestEncodeSymbolsDirectory_BufferingAndFlushErrors(t *testing.T) {
 		require.Equal(t, 1, dst.writes)
 		require.Equal(t, append([]byte("prefix"), referenceEncode(sparse)...), dst.buf.Bytes())
 	})
+}
+
+func TestSparsePostingsDirectoryV4_BuildGroupHash_RandomizedSeed(t *testing.T) {
+	newDir := func(names []string) *SparsePostingsDirectoryV4 {
+		d := &SparsePostingsDirectoryV4{
+			groups: make([]labelGroupV4, len(names)),
+		}
+		for _, name := range names {
+			// Each group occupies 3 base string slots (Name, CommonPrefix, MinKeySuffix) with 0 spans.
+			d.stringBlob = append(d.stringBlob, name...)
+			end := uint32(len(d.stringBlob))
+			d.blobEnds = append(d.blobEnds, end, end, end)
+		}
+		d.buildGroupHash()
+		return d
+	}
+
+	empty := newDir(nil)
+	require.Nil(t, empty.groupHash)
+	require.Equal(t, -1, empty.lookupGroup("__name__"))
+
+	names := []string{"", "__name__", "cluster", "env", "instance", "job", "namespace", "pod"}
+	d1 := newDir(names)
+	d2 := newDir(names)
+
+	// Per-directory randomized seeds prevent fixed-hash collision flooding.
+	require.NotEqual(t, maphash.Seed{}, d1.groupHashSeed)
+	require.NotEqual(t, maphash.Seed{}, d2.groupHashSeed)
+	require.NotEqual(t, d1.groupHashSeed, d2.groupHashSeed)
+
+	for _, d := range []*SparsePostingsDirectoryV4{d1, d2} {
+		for wantIdx, name := range names {
+			require.Equal(t, wantIdx, d.lookupGroup(name))
+		}
+		require.Equal(t, -1, d.lookupGroup("missing"))
+	}
 }

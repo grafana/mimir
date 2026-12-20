@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"hash/maphash"
 	"io"
 	"math"
 	"slices"
@@ -74,8 +75,10 @@ type V4LabelStat struct {
 // SparsePostingsDirectoryV4 is a pointer-free block-wide columnar postings directory for TSDB index v4.
 type SparsePostingsDirectoryV4 struct {
 	groups []labelGroupV4
-	// groupHash maps hash(name) -> uint32(groupIdx+1) using open addressing over a power-of-2 table.
-	groupHash []uint32
+	// groupHash maps hash(name) -> uint32(groupIdx+1) using open addressing over a power-of-2 table
+	// keyed by a per-directory randomized maphash seed to prevent collision-based CPU exhaustion.
+	groupHash     []uint32
+	groupHashSeed maphash.Seed
 
 	// stringBlob stores Name, CommonPrefix, MinKeySuffix, and retained SpanMaxKeySuffixes consecutively.
 	// Group g starts at slot base = 3*g + int(groups[g].spanStart):
@@ -232,12 +235,33 @@ func (d *SparsePostingsDirectoryV4) spanPageCount(g int, i int) uint32 {
 	return d.spanPageCounts[int(d.groups[g].spanStart)+i]
 }
 
+func (d *SparsePostingsDirectoryV4) buildGroupHash() {
+	if len(d.groups) == 0 {
+		d.groupHash = nil
+		return
+	}
+	d.groupHashSeed = maphash.MakeSeed()
+	hashCap := 1
+	for hashCap < len(d.groups)*2 {
+		hashCap <<= 1
+	}
+	d.groupHash = make([]uint32, hashCap)
+	mask := uint64(hashCap - 1)
+	for g := range d.groups {
+		idx := maphash.String(d.groupHashSeed, d.groupName(g)) & mask
+		for d.groupHash[idx] != 0 {
+			idx = (idx + 1) & mask
+		}
+		d.groupHash[idx] = uint32(g + 1)
+	}
+}
+
 func (d *SparsePostingsDirectoryV4) lookupGroup(name string) int {
 	if len(d.groupHash) == 0 {
 		return -1
 	}
 	mask := uint64(len(d.groupHash) - 1)
-	idx := hashLabelName(name) & mask
+	idx := maphash.String(d.groupHashSeed, name) & mask
 	for {
 		entry := d.groupHash[idx]
 		if entry == 0 {
@@ -249,19 +273,6 @@ func (d *SparsePostingsDirectoryV4) lookupGroup(name string) int {
 		}
 		idx = (idx + 1) & mask
 	}
-}
-
-func hashLabelName(s string) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h := uint64(offset64)
-	for i := range len(s) {
-		h ^= uint64(s[i])
-		h *= prime64
-	}
-	return h
 }
 
 // valueSpan returns the candidate span index for an exact value lookup on group g (with SpanCount >= 1),
@@ -1497,19 +1508,7 @@ func DecodePostingsV4Paged(
 	}
 
 	// Build open-addressed power-of-2 group lookup table (load factor <= 0.5).
-	hashCap := 1
-	for hashCap < len(dir.groups)*2 {
-		hashCap <<= 1
-	}
-	dir.groupHash = make([]uint32, hashCap)
-	mask := uint64(hashCap - 1)
-	for g := range dir.groups {
-		idx := hashLabelName(dir.groupName(g)) & mask
-		for dir.groupHash[idx] != 0 {
-			idx = (idx + 1) & mask
-		}
-		dir.groupHash[idx] = uint32(g + 1)
-	}
+	dir.buildGroupHash()
 
 	// Slice label names and NameSymbols from a single dedicated arena so neither retains stringBlob.
 	arena := labelNameArena.String()

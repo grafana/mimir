@@ -1021,21 +1021,7 @@ func buildDirectoryFromPPOT0002(ctx context.Context, source *pagedSource, start,
 		return nil, errors.New("invalid postings directory")
 	}
 
-	if len(dir.groups) > 0 {
-		hashCap := 1
-		for hashCap < len(dir.groups)*2 {
-			hashCap <<= 1
-		}
-		dir.groupHash = make([]uint32, hashCap)
-		mask := uint64(hashCap - 1)
-		for g := range dir.groups {
-			idx := hashLabelName(dir.groupName(g)) & mask
-			for dir.groupHash[idx] != 0 {
-				idx = (idx + 1) & mask
-			}
-			dir.groupHash[idx] = uint32(g + 1)
-		}
-	}
+	dir.buildGroupHash()
 
 	arena := labelNameArena.String()
 	dir.labelNames = make([]string, len(nameSlices))
