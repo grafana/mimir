@@ -12,6 +12,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/schema"
 
 	"github.com/grafana/mimir/pkg/streamingpromql/operators/functions"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize"
@@ -113,8 +114,8 @@ func (n *NarrowSelectorsOptimizationPass) Apply(ctx context.Context, plan *plann
 
 // hintsForOn handles "on (labels)" matching: it uses the matching labels as Include
 // hints, without any labels synthesised by label_replace/label_join and without the metric
-// name, because many operations remove the metric name before the binary operation, so a
-// matcher for it would often select no series. It also removes the labels that the narrowed
+// name, type and unit labels, because operations remove the metric name (and Prometheus' engine also removes the
+// type and unit) before the binary operation, so a matcher for them could select no series. It also removes the labels that the narrowed
 // side doesn't keep. Returns true if a hint was set.
 func (n *NarrowSelectorsOptimizationPass) hintsForOn(ctx context.Context, e *core.BinaryExpression, created map[string]struct{}, kept keptLabels) bool {
 	if len(e.VectorMatching.MatchingLabels) == 0 {
@@ -218,7 +219,7 @@ func includeFromLHS(node planning.Node, created map[string]struct{}) []string {
 			return nil
 		}
 
-		// A by clause provides safe matching labels, except created labels and the metric name.
+		// A by clause provides safe matching labels, except created labels and the metric name, type and unit labels.
 		return filterLabelsForDefaultMatching(e.Grouping, created)
 	// These three wrappers preserve labels that default matching uses.
 	case *core.DeduplicateAndMerge:
@@ -233,11 +234,11 @@ func includeFromLHS(node planning.Node, created map[string]struct{}) []string {
 	return nil
 }
 
-// filterLabelsForDefaultMatching removes created labels and the metric name.
+// filterLabelsForDefaultMatching removes created labels, __name__, __type__ and __unit__.
 func filterLabelsForDefaultMatching(lbls []string, created map[string]struct{}) []string {
 	out := make([]string, 0, len(lbls))
 	for _, lbl := range lbls {
-		if lbl == model.MetricNameLabel {
+		if schema.IsMetadataLabel(lbl) {
 			continue
 		}
 		if _, ok := created[lbl]; !ok {

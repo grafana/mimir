@@ -3154,7 +3154,7 @@ Usage of ./cmd/mimir/mimir:
   -query-frontend.retry-after-header.min-backoff duration
     	[experimental] Minimum duration of the Retry-After HTTP header in responses to 429 errors when the tenant's query-scheduler queue is full. Must be a whole number of seconds, greater than or equal to 1s, and less than or equal to -query-frontend.retry-after-header.max-backoff. Backoff is calculated as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either direction. RetryAttempt is the value of the Retry-Attempt HTTP header. (default 6s)
   -query-frontend.rewrite-histogram-queries
-    	[experimental] Set to true to enable rewriting histogram queries for a more efficient order of execution.
+    	[experimental] Set to true to enable rewriting histogram queries for a more efficient order of execution. The rewrite assumes that series with the same metric name don't differ in their __type__ or __unit__ labels.
   -query-frontend.scheduler-address string
     	Address of the query-scheduler component, in host:port format. The host should resolve to all query-scheduler instances. This option should be set only when query-scheduler component is in use and -query-scheduler.service-discovery-mode is set to 'dns'.
   -query-frontend.scheduler-dns-lookup-period duration

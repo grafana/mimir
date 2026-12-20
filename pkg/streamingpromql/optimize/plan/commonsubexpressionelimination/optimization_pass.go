@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/schema"
 
 	"github.com/grafana/mimir/pkg/streamingpromql/operators/functions"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize/plan/rangevectorsplitting"
@@ -267,6 +268,21 @@ func (g *SharedSelectorGroup) haveAnyFiltersForLabel(name string) bool {
 	for _, filters := range g.Filters {
 		for _, filter := range filters {
 			if filter.Name == name {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+// haveAnyFiltersForMetadataLabels returns true if any filter applies to __name__, __type__ or __unit__, the metadata labels.
+// Prometheus' engine drops __type__ and __unit__ together with __name__, and MQE is meant to match it, so a filter
+// on any of them can change the result of an operation that drops the metric name.
+func (g *SharedSelectorGroup) haveAnyFiltersForMetadataLabels() bool {
+	for _, filters := range g.Filters {
+		for _, filter := range filters {
+			if schema.IsMetadataLabel(filter.Name) {
 				return true
 			}
 		}
@@ -680,7 +696,7 @@ func IsSafeToApplyFilteringAfter(node planning.Node, group SharedSelectorGroup, 
 			return true, nil
 		}
 
-		return !group.haveAnyFiltersForLabel(model.MetricNameLabel), nil
+		return !group.haveAnyFiltersForMetadataLabels(), nil
 
 	case *core.AggregateExpression:
 		if node.Without {
@@ -691,9 +707,9 @@ func IsSafeToApplyFilteringAfter(node planning.Node, group SharedSelectorGroup, 
 				}
 			}
 
-			if group.haveAnyFiltersForLabel(model.MetricNameLabel) {
-				// The __name__ label is always implicitly dropped, even if not given in the grouping labels,
-				// so we have to apply any filters on __name__ before the aggregation.
+			if group.haveAnyFiltersForMetadataLabels() {
+				// __name__ (and __type__ and __unit__, like Prometheus' engine) is always implicitly dropped, even if not given
+				// in the grouping labels, so we have to apply any filters on them before the aggregation.
 				return false, nil
 			}
 
@@ -792,10 +808,10 @@ func IsSafeToApplyFilteringAfterFunction(functionCall *core.FunctionCall, group 
 		functions.FUNCTION_TS_OF_MAX_OVER_TIME,
 		functions.FUNCTION_TS_OF_MIN_OVER_TIME,
 		functions.FUNCTION_YEAR:
-		// Functions that remove __name__ label if delayed name removal is disabled:
+		// Functions that remove __name__ (and __type__ and __unit__, like Prometheus' engine) if delayed name removal is disabled:
 		// - if delayed name removal is enabled: safe to apply filtering after the function call (as the function call will pass through all labels as-is)
-		// - if delayed name removal is disabled: safe if no filters on __name__
-		return delayedNameRemovalEnabled || !group.haveAnyFiltersForLabel(model.MetricNameLabel), nil
+		// - if delayed name removal is disabled: safe if no filters on the metadata labels
+		return delayedNameRemovalEnabled || !group.haveAnyFiltersForMetadataLabels(), nil
 
 	case
 		functions.FUNCTION_ADAPTIVE_METRICS_RESERVED_1,
@@ -842,13 +858,13 @@ func IsSafeToApplyFilteringAfterFunction(functionCall *core.FunctionCall, group 
 			return false, nil
 		}
 
-		// These functions drop the __name__ label if delayed name removal is not enabled, so it's only safe to apply
-		// filtering after these functions if delayed name removal is enabled, or there is no filtering by __name__.
+		// These functions drop __name__ (and __type__ and __unit__, like Prometheus' engine) if delayed name removal is not enabled, so it's only safe to apply
+		// filtering after these functions if delayed name removal is enabled, or there is no filtering by them.
 		if delayedNameRemovalEnabled {
 			return true, nil
 		}
 
-		return !group.haveAnyFiltersForLabel(model.MetricNameLabel), nil
+		return !group.haveAnyFiltersForMetadataLabels(), nil
 
 	case functions.FUNCTION_HISTOGRAM_QUANTILES:
 		// Like histogram_quantile, this drops the 'le' label on native histograms, so we can never apply filtering
@@ -868,13 +884,13 @@ func IsSafeToApplyFilteringAfterFunction(functionCall *core.FunctionCall, group 
 			return false, nil
 		}
 
-		// It drops the __name__ label if delayed name removal is not enabled, so it's only safe to apply filtering
-		// after the function if delayed name removal is enabled, or there is no filtering by __name__.
+		// It drops __name__ (and __type__ and __unit__, like Prometheus' engine) if delayed name removal is not enabled, so it's only safe to apply filtering
+		// after the function if delayed name removal is enabled, or there is no filtering by them.
 		if delayedNameRemovalEnabled {
 			return true, nil
 		}
 
-		return !group.haveAnyFiltersForLabel(model.MetricNameLabel), nil
+		return !group.haveAnyFiltersForMetadataLabels(), nil
 
 	case functions.FUNCTION_MAX_OF,
 		functions.FUNCTION_MIN_OF,

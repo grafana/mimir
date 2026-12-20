@@ -1229,7 +1229,7 @@ func TestOneToOneVectorVectorBinaryOperation_FillLeft_FilledLabelsCollisionIsAnE
 	// choice matters. The operator must report the collision for a name-retaining operator too.
 	//
 	// The planner rejects this query shape today. It returns a "not supported" error for a 'fill'
-	// modifier with __name__ in the 'on' clause (see pkg/streamingpromql/planning.go). This test
+	// modifier with __name__, __type__ or __unit__ in the 'on' clause (see pkg/streamingpromql/planning.go). This test
 	// builds the operator directly, so it drives the operator invariant on its own.
 	fillZero := 0.0
 	ctx := context.Background()
@@ -1293,7 +1293,7 @@ func TestOneToOneVectorVectorBinaryOperation_FillRight_FilledLabelsCollisionIsAn
 	// The test runs both iteration orders. The operator must report the collision in both.
 	//
 	// The planner rejects this query shape today. It returns a "not supported" error for a 'fill'
-	// modifier with __name__ in the 'on' clause (see pkg/streamingpromql/planning.go). This test
+	// modifier with __name__, __type__ or __unit__ in the 'on' clause (see pkg/streamingpromql/planning.go). This test
 	// builds the operator directly, so it drives the operator invariant on its own.
 	fillZero := 0.0
 

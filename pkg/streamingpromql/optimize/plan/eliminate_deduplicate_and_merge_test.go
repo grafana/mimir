@@ -36,20 +36,127 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 		nodesEliminatedWithoutDelayedNameRemoval int
 		nodesEliminatedWithDelayedNameRemoval    int
 	}{
-		"function where selector has exact name matcher": {
-			// DeduplicateAndMerge is eliminated in both plans, exact name matcher guarantees unique series.
-			expr: `rate(foo[5m])`,
+		"function where selector has exact name, type and unit matchers": {
+			// DeduplicateAndMerge is eliminated in both plans: exact name, type and unit matchers guarantee unique series
+			// after those three labels are dropped.
+			expr: `rate(foo{__type__="gauge", __unit__="bytes"}[5m])`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- FunctionCall: rate(...)
-					- MatrixSelector: {__name__="foo"}[5m0s]
+					- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 			`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DropName
 					- FunctionCall: rate(...)
-						- MatrixSelector: {__name__="foo"}[5m0s]
+						- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 			`,
 			nodesEliminatedWithoutDelayedNameRemoval: 1,
 			nodesEliminatedWithDelayedNameRemoval:    1,
+		},
+		"function where selector has only an exact name matcher": {
+			// DeduplicateAndMerge is kept in both plans: dropping the name also drops the type and unit, so series
+			// that only differ in a label that is not pinned by an exact matcher would collide.
+			expr: `rate(foo[5m])`,
+			expectedPlanWithoutDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- FunctionCall: rate(...)
+						- MatrixSelector: {__name__="foo"}[5m0s]
+			`,
+			expectedPlanWithDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- DropName
+						- FunctionCall: rate(...)
+							- MatrixSelector: {__name__="foo"}[5m0s]
+			`,
+			nodesEliminatedWithoutDelayedNameRemoval: 0,
+			nodesEliminatedWithDelayedNameRemoval:    0,
+		},
+		"function where selector has exact name and type matchers but no unit matcher": {
+			// DeduplicateAndMerge is kept in both plans: dropping the name also drops the type and unit, so series
+			// that only differ in a label that is not pinned by an exact matcher would collide.
+			expr: `rate(foo{__type__="gauge"}[5m])`,
+			expectedPlanWithoutDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- FunctionCall: rate(...)
+						- MatrixSelector: {__type__="gauge", __name__="foo"}[5m0s]
+			`,
+			expectedPlanWithDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- DropName
+						- FunctionCall: rate(...)
+							- MatrixSelector: {__type__="gauge", __name__="foo"}[5m0s]
+			`,
+			nodesEliminatedWithoutDelayedNameRemoval: 0,
+			nodesEliminatedWithDelayedNameRemoval:    0,
+		},
+		"function where selector has exact name and unit matchers but no type matcher": {
+			// DeduplicateAndMerge is kept in both plans: dropping the name also drops the type and unit, so series
+			// that only differ in a label that is not pinned by an exact matcher would collide.
+			expr: `rate(foo{__unit__="bytes"}[5m])`,
+			expectedPlanWithoutDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- FunctionCall: rate(...)
+						- MatrixSelector: {__unit__="bytes", __name__="foo"}[5m0s]
+			`,
+			expectedPlanWithDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- DropName
+						- FunctionCall: rate(...)
+							- MatrixSelector: {__unit__="bytes", __name__="foo"}[5m0s]
+			`,
+			nodesEliminatedWithoutDelayedNameRemoval: 0,
+			nodesEliminatedWithDelayedNameRemoval:    0,
+		},
+		"function where selector has a regex type matcher": {
+			// DeduplicateAndMerge is kept in both plans: dropping the name also drops the type and unit, so series
+			// that only differ in a label that is not pinned by an exact matcher would collide.
+			expr: `rate(foo{__type__=~"gauge|counter", __unit__="bytes"}[5m])`,
+			expectedPlanWithoutDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- FunctionCall: rate(...)
+						- MatrixSelector: {__type__=~"gauge|counter", __unit__="bytes", __name__="foo"}[5m0s]
+			`,
+			expectedPlanWithDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- DropName
+						- FunctionCall: rate(...)
+							- MatrixSelector: {__type__=~"gauge|counter", __unit__="bytes", __name__="foo"}[5m0s]
+			`,
+			nodesEliminatedWithoutDelayedNameRemoval: 0,
+			nodesEliminatedWithDelayedNameRemoval:    0,
+		},
+		"function over sharded query sentinel selector": {
+			// The sentinel selector used by query sharding only pins the name, not the type and unit, so DeduplicateAndMerge is kept.
+			expr: `abs(__embedded_queries__{__queries__="x"})`,
+			expectedPlanWithoutDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- FunctionCall: abs(...)
+						- VectorSelector: {__queries__="x", __name__="__embedded_queries__"}
+			`,
+			expectedPlanWithDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- DropName
+						- FunctionCall: abs(...)
+							- VectorSelector: {__queries__="x", __name__="__embedded_queries__"}
+			`,
+			nodesEliminatedWithoutDelayedNameRemoval: 0,
+			nodesEliminatedWithDelayedNameRemoval:    0,
+		},
+		"function over subquery spin-off sentinel selector": {
+			// The sentinel selector used by subquery spin-off only pins the name, not the type and unit, so DeduplicateAndMerge is kept.
+			expr: `rate(__subquery_spinoff__{__query__="x",__range__="1h",__step__="1m"}[5m])`,
+			expectedPlanWithoutDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- FunctionCall: rate(...)
+						- MatrixSelector: {__query__="x", __range__="1h", __step__="1m", __name__="__subquery_spinoff__"}[5m0s]
+			`,
+			expectedPlanWithDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- DropName
+						- FunctionCall: rate(...)
+							- MatrixSelector: {__query__="x", __range__="1h", __step__="1m", __name__="__subquery_spinoff__"}[5m0s]
+			`,
+			nodesEliminatedWithoutDelayedNameRemoval: 0,
+			nodesEliminatedWithDelayedNameRemoval:    0,
 		},
 		"function where selector has no name matcher": {
 			// DeduplicateAndMerge is kept in both plans, matcher without exact name might produce non-unique series.
@@ -87,17 +194,17 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 		},
 		"nested functions where selector has exact name matcher": {
 			// DeduplicateAndMerge is eliminated for both of the functions in both plans, exact name matcher guarantees unique series.
-			expr: `abs(rate(foo[5m]))`,
+			expr: `abs(rate(foo{__type__="gauge", __unit__="bytes"}[5m]))`,
 			expectedPlanWithoutDelayedNameRemoval: `	
 				- FunctionCall: abs(...)
 					- FunctionCall: rate(...)
-						- MatrixSelector: {__name__="foo"}[5m0s]
+						- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 			`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DropName
 					- FunctionCall: abs(...)
 						- FunctionCall: rate(...)
-							- MatrixSelector: {__name__="foo"}[5m0s]
+							- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 			`,
 			nodesEliminatedWithoutDelayedNameRemoval: 2,
 			nodesEliminatedWithDelayedNameRemoval:    2,
@@ -171,17 +278,17 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 			nodesEliminatedWithDelayedNameRemoval:    2,
 		},
 		"function over subquery with exact name matcher": {
-			expr: `max_over_time(foo[5m:1m])`,
+			expr: `max_over_time(foo{__type__="gauge", __unit__="bytes"}[5m:1m])`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- FunctionCall: max_over_time(...)
 					- Subquery: [5m0s:1m0s]
-						- VectorSelector: {__name__="foo"}
+						- VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 			`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DropName
 					- FunctionCall: max_over_time(...)
 						- Subquery: [5m0s:1m0s]
-							- VectorSelector: {__name__="foo"}
+							- VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 			`,
 			nodesEliminatedWithoutDelayedNameRemoval: 1,
 			nodesEliminatedWithDelayedNameRemoval:    1,
@@ -205,13 +312,13 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 			nodesEliminatedWithDelayedNameRemoval:    0,
 		},
 		"function call with exact and non-exact name matcher": {
-			expr: `abs({__name__=~"bar.+"} + foo)`,
+			expr: `abs({__name__=~"bar.+"} + foo{__type__="gauge", __unit__="bytes"})`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- FunctionCall: abs(...)
 						- BinaryExpression: LHS + RHS
 							- LHS: VectorSelector: {__name__=~"bar.+"}
-							- RHS: VectorSelector: {__name__="foo"}
+							- RHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 			`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DeduplicateAndMerge
@@ -219,41 +326,61 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 						- FunctionCall: abs(...)
 							- BinaryExpression: LHS + RHS
 								- LHS: VectorSelector: {__name__=~"bar.+"}
-								- RHS: VectorSelector: {__name__="foo"}
+								- RHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 			`,
 			nodesEliminatedWithoutDelayedNameRemoval: 0,
 			nodesEliminatedWithDelayedNameRemoval:    0,
 		},
-		"function call with two exact name matchers": {
-			expr: `abs(foo + bar)`,
+		"function call with a fully pinned selector and a selector with only an exact name matcher": {
+			expr: `abs(foo{__type__="gauge", __unit__="bytes"} + bar)`,
 			expectedPlanWithoutDelayedNameRemoval: `
-				- FunctionCall: abs(...)
-					- BinaryExpression: LHS + RHS
-						- LHS: VectorSelector: {__name__="foo"}
-						- RHS: VectorSelector: {__name__="bar"}
+				- DeduplicateAndMerge
+					- FunctionCall: abs(...)
+						- BinaryExpression: LHS + RHS
+							- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
+							- RHS: VectorSelector: {__name__="bar"}
 			`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- DropName
 						- FunctionCall: abs(...)
 							- BinaryExpression: LHS + RHS
-								- LHS: VectorSelector: {__name__="foo"}
+								- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 								- RHS: VectorSelector: {__name__="bar"}
+			`,
+			nodesEliminatedWithoutDelayedNameRemoval: 0,
+			nodesEliminatedWithDelayedNameRemoval:    0,
+		},
+		"function call with two exact name matchers": {
+			expr: `abs(foo{__type__="gauge", __unit__="bytes"} + bar{__type__="gauge", __unit__="bytes"})`,
+			expectedPlanWithoutDelayedNameRemoval: `
+				- FunctionCall: abs(...)
+					- BinaryExpression: LHS + RHS
+						- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
+						- RHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}
+			`,
+			expectedPlanWithDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- DropName
+						- FunctionCall: abs(...)
+							- BinaryExpression: LHS + RHS
+								- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
+								- RHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}
 			`,
 			nodesEliminatedWithoutDelayedNameRemoval: 1,
 			nodesEliminatedWithDelayedNameRemoval:    0,
 		},
 		"unary negation with exact name matcher": {
 			// DeduplicateAndMerge is eliminated in both plans, exact name matcher guarantees unique series.
-			expr: `-foo`,
+			expr: `-foo{__type__="gauge", __unit__="bytes"}`,
 			expectedPlanWithoutDelayedNameRemoval: `
 					- UnaryExpression: -
-						- VectorSelector: {__name__="foo"}
+						- VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 				`,
 			expectedPlanWithDelayedNameRemoval: `
 					- DropName
 						- UnaryExpression: -
-							- VectorSelector: {__name__="foo"}
+							- VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 				`,
 			nodesEliminatedWithoutDelayedNameRemoval: 1,
 			nodesEliminatedWithDelayedNameRemoval:    1,
@@ -316,11 +443,11 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 		},
 		"label_replace": {
 			// DeduplicateAndMerge is kept around label_replace in both plans.
-			expr: `label_replace(foo, "dst", "$1", "src", "(.*)")`,
+			expr: `label_replace(foo{__type__="gauge", __unit__="bytes"}, "dst", "$1", "src", "(.*)")`,
 			expectedPlanWithoutDelayedNameRemoval: `
 						- DeduplicateAndMerge
 							- FunctionCall: label_replace(...)
-								- param 0: VectorSelector: {__name__="foo"}
+								- param 0: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 								- param 1: StringLiteral: "dst"
 								- param 2: StringLiteral: "$1"
 								- param 3: StringLiteral: "src"
@@ -330,7 +457,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 						- DeduplicateAndMerge
 							- DropName
 								- FunctionCall: label_replace(...)
-									- param 0: VectorSelector: {__name__="foo"}
+									- param 0: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 									- param 1: StringLiteral: "dst"
 									- param 2: StringLiteral: "$1"
 									- param 3: StringLiteral: "src"
@@ -341,11 +468,11 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 		},
 		"label_join": {
 			// DeduplicateAndMerge is kept around label_join in both plans.
-			expr: `label_join(foo, "dst", ",", "a", "b")`,
+			expr: `label_join(foo{__type__="gauge", __unit__="bytes"}, "dst", ",", "a", "b")`,
 			expectedPlanWithoutDelayedNameRemoval: `
 						- DeduplicateAndMerge
 							- FunctionCall: label_join(...)
-								- param 0: VectorSelector: {__name__="foo"}
+								- param 0: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 								- param 1: StringLiteral: "dst"
 								- param 2: StringLiteral: ","
 								- param 3: StringLiteral: "a"
@@ -355,7 +482,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 						- DeduplicateAndMerge
 							- DropName
 								- FunctionCall: label_join(...)
-									- param 0: VectorSelector: {__name__="foo"}
+									- param 0: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 									- param 1: StringLiteral: "dst"
 									- param 2: StringLiteral: ","
 									- param 3: StringLiteral: "a"
@@ -368,11 +495,11 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 			// DeduplicateAndMerge is kept around histogram_quantiles in both plans, because it sets a
 			// configurable quantile label that may collide with an existing label (or with another
 			// quantile in the same call) and therefore can produce duplicate series.
-			expr: `histogram_quantiles(foo, "q", 0.5)`,
+			expr: `histogram_quantiles(foo{__type__="gauge", __unit__="bytes"}, "q", 0.5)`,
 			expectedPlanWithoutDelayedNameRemoval: `
 						- DeduplicateAndMerge
 							- FunctionCall: histogram_quantiles(...)
-								- param 0: VectorSelector: {__name__="foo"}
+								- param 0: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 								- param 1: StringLiteral: "q"
 								- param 2: NumberLiteral: 0.5
 					`,
@@ -380,7 +507,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 						- DeduplicateAndMerge
 							- DropName
 								- FunctionCall: histogram_quantiles(...)
-									- param 0: VectorSelector: {__name__="foo"}
+									- param 0: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 									- param 1: StringLiteral: "q"
 									- param 2: NumberLiteral: 0.5
 					`,
@@ -429,14 +556,14 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 			// - DeduplicateAndMerge wrapping closest to label_replace __name__ dropping operation - to deduplicate in case __name__ is reintroduced by label_replace and operation's result should be deduplicated.
 			// drops:
 			// - DeduplicateAndMerge wrapping rate is dropped, because selector has exact name matcher.
-			expr: `abs(label_replace(rate(foo[5m]), "dst", "$1", "src", "(.*)"))`,
+			expr: `abs(label_replace(rate(foo{__type__="gauge", __unit__="bytes"}[5m]), "dst", "$1", "src", "(.*)"))`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- FunctionCall: abs(...)
 						- DeduplicateAndMerge
 							- FunctionCall: label_replace(...)
 								- param 0: FunctionCall: rate(...)
-									- MatrixSelector: {__name__="foo"}[5m0s]
+									- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 								- param 1: StringLiteral: "dst"
 								- param 2: StringLiteral: "$1"
 								- param 3: StringLiteral: "src"
@@ -453,7 +580,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 						- DeduplicateAndMerge
 							- FunctionCall: label_replace(...)
 								- param 0: FunctionCall: rate(...)
-									- MatrixSelector: {__name__="foo"}[5m0s]
+									- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 								- param 1: StringLiteral: "dst"
 								- param 2: StringLiteral: "$1"
 								- param 3: StringLiteral: "src"
@@ -503,7 +630,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 			nodesEliminatedWithDelayedNameRemoval:    1,
 		},
 		"nested function calls enclosing label_replace": {
-			expr: `abs(ceil(label_replace(rate(foo[5m]), "dst", "$1", "src", "(.*)")))`,
+			expr: `abs(ceil(label_replace(rate(foo{__type__="gauge", __unit__="bytes"}[5m]), "dst", "$1", "src", "(.*)")))`,
 			// keeps:
 			// - DeduplicateAndMerge closest to the selector - to deduplicate after rate drops __name__ label.
 			// - DeduplicateAndMerge around label_replace - to deduplicate after label_replace might modify labels and therefore potentially introduce duplicates.
@@ -515,7 +642,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 							- DeduplicateAndMerge
 								- FunctionCall: label_replace(...)
 									- param 0: FunctionCall: rate(...)
-										- MatrixSelector: {__name__="foo"}[5m0s]
+										- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 									- param 1: StringLiteral: "dst"
 									- param 2: StringLiteral: "$1"
 									- param 3: StringLiteral: "src"
@@ -533,7 +660,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 								- DeduplicateAndMerge
 									- FunctionCall: label_replace(...)
 										- param 0: FunctionCall: rate(...)
-											- MatrixSelector: {__name__="foo"}[5m0s]
+											- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 										- param 1: StringLiteral: "dst"
 										- param 2: StringLiteral: "$1"
 										- param 3: StringLiteral: "src"
@@ -543,7 +670,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 			nodesEliminatedWithDelayedNameRemoval:    3,
 		},
 		"function which does not drop name after label_replace": {
-			expr: `sort(label_replace(rate(foo[5m]), "dst", "$1", "src", "(.*)"))`,
+			expr: `sort(label_replace(rate(foo{__type__="gauge", __unit__="bytes"}[5m]), "dst", "$1", "src", "(.*)"))`,
 			// keeps:
 			// - DeduplicateAndMerge around label_replace - to deduplicate after label_replace might modify labels and therefore potentially introduce duplicates.
 			// drops:
@@ -553,7 +680,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 									- DeduplicateAndMerge
 										- FunctionCall: label_replace(...)
 											- param 0: FunctionCall: rate(...)
-												- MatrixSelector: {__name__="foo"}[5m0s]
+												- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 											- param 1: StringLiteral: "dst"
 											- param 2: StringLiteral: "$1"
 											- param 3: StringLiteral: "src"
@@ -571,7 +698,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 											- DeduplicateAndMerge
 												- FunctionCall: label_replace(...)
 													- param 0: FunctionCall: rate(...)
-														- MatrixSelector: {__name__="foo"}[5m0s]
+														- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 													- param 1: StringLiteral: "dst"
 													- param 2: StringLiteral: "$1"
 													- param 3: StringLiteral: "src"
@@ -581,7 +708,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 			nodesEliminatedWithDelayedNameRemoval:    2,
 		},
 		"nested function calls enclosing label_replace, function in between doesn't drop __name__": {
-			expr: `abs(sort(label_replace(rate(foo[5m]), "dst", "$1", "src", "(.*)")))`,
+			expr: `abs(sort(label_replace(rate(foo{__type__="gauge", __unit__="bytes"}[5m]), "dst", "$1", "src", "(.*)")))`,
 			// keeps:
 			// - DeduplicateAndMerge around label_replace - to deduplicate after label_replace might modify labels and therefore potentially introduce duplicates.
 			// - DeduplicateAndMerge around enclosing function call which drops name after label_replace.
@@ -594,7 +721,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 							- DeduplicateAndMerge
 								- FunctionCall: label_replace(...)
 									- param 0: FunctionCall: rate(...)
-										- MatrixSelector: {__name__="foo"}[5m0s]
+										- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 									- param 1: StringLiteral: "dst"
 									- param 2: StringLiteral: "$1"
 									- param 3: StringLiteral: "src"
@@ -613,7 +740,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 							- DeduplicateAndMerge
 								- FunctionCall: label_replace(...)
 									- param 0: FunctionCall: rate(...)
-										- MatrixSelector: {__name__="foo"}[5m0s]
+										- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 									- param 1: StringLiteral: "dst"
 									- param 2: StringLiteral: "$1"
 									- param 3: StringLiteral: "src"
@@ -629,7 +756,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 			// drops:
 			// - DeduplicateAndMerge wrapping rate is dropped because selector has exact name matcher.
 			// - DeduplicateAndMerge wrapping abs function is dropped because selector has exact name matcher and series deduplicated previously.
-			expr: `abs(ceil(label_replace(label_replace(rate(foo[5m]), "dst1", "$1", "src1", "(.*)"), "dst2", "$1", "dst1", "(.*)")))`,
+			expr: `abs(ceil(label_replace(label_replace(rate(foo{__type__="gauge", __unit__="bytes"}[5m]), "dst1", "$1", "src1", "(.*)"), "dst2", "$1", "dst1", "(.*)")))`,
 			expectedPlanWithoutDelayedNameRemoval: `
 					- FunctionCall: abs(...)
 						- DeduplicateAndMerge
@@ -639,7 +766,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 										- param 0: DeduplicateAndMerge
 											- FunctionCall: label_replace(...)
 												- param 0: FunctionCall: rate(...)
-													- MatrixSelector: {__name__="foo"}[5m0s]
+													- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 												- param 1: StringLiteral: "dst1"
 												- param 2: StringLiteral: "$1"
 												- param 3: StringLiteral: "src1"
@@ -664,7 +791,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 								- param 0: DeduplicateAndMerge
 									- FunctionCall: label_replace(...)
 										- param 0: FunctionCall: rate(...)
-											- MatrixSelector: {__name__="foo"}[5m0s]
+											- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 										- param 1: StringLiteral: "dst1"
 										- param 2: StringLiteral: "$1"
 										- param 3: StringLiteral: "src1"
@@ -680,19 +807,19 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 
 		// Test cases to confirm we're skipping optimization when expression has a binary operation.
 		"or operator - should keep DeduplicateAndMerge": {
-			expr: `foo or bar`,
+			expr: `foo{__type__="gauge", __unit__="bytes"} or bar{__type__="gauge", __unit__="bytes"}`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- BinaryExpression: LHS or RHS
-						- LHS: VectorSelector: {__name__="foo"}
-						- RHS: VectorSelector: {__name__="bar"}
+						- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
+						- RHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}
 				`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- DropName
 						- BinaryExpression: LHS or RHS
-							- LHS: VectorSelector: {__name__="foo"}
-							- RHS: VectorSelector: {__name__="bar"}
+							- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
+							- RHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}
 				`,
 			nodesEliminatedWithoutDelayedNameRemoval: 0,
 			nodesEliminatedWithDelayedNameRemoval:    0,
@@ -700,94 +827,94 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 		"or operator with functions - should keep top-level DeduplicateAndMerge": {
 			// Note: we could remove the DeduplicateAndMerge nodes on each side of the binary operation,
 			// but we currently don't for simplicity.
-			expr: `rate(foo[5m]) or rate(bar[5m])`,
+			expr: `rate(foo{__type__="gauge", __unit__="bytes"}[5m]) or rate(bar{__type__="gauge", __unit__="bytes"}[5m])`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- BinaryExpression: LHS or RHS
 						- LHS: FunctionCall: rate(...)
-							- MatrixSelector: {__name__="foo"}[5m0s]
+							- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 						- RHS: FunctionCall: rate(...)
-							- MatrixSelector: {__name__="bar"}[5m0s]
+							- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}[5m0s]
 				`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- DropName
 						- BinaryExpression: LHS or RHS
 							- LHS: FunctionCall: rate(...)
-								- MatrixSelector: {__name__="foo"}[5m0s]
+								- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 							- RHS: FunctionCall: rate(...)
-								- MatrixSelector: {__name__="bar"}[5m0s]
+								- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}[5m0s]
 				`,
 			nodesEliminatedWithoutDelayedNameRemoval: 2,
 			nodesEliminatedWithDelayedNameRemoval:    2,
 		},
 		"vector-scalar comparison with bool modifier should keep DeduplicateAndMerge": {
-			expr: `foo == bool 6`,
+			expr: `foo{__type__="gauge", __unit__="bytes"} == bool 6`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- BinaryExpression: LHS == bool RHS
-						- LHS: VectorSelector: {__name__="foo"}
+						- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 						- RHS: NumberLiteral: 6
 				`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- DropName
 						- BinaryExpression: LHS == bool RHS
-							- LHS: VectorSelector: {__name__="foo"}
+							- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 							- RHS: NumberLiteral: 6
 				`,
 			nodesEliminatedWithoutDelayedNameRemoval: 0,
 			nodesEliminatedWithDelayedNameRemoval:    0,
 		},
 		"vector-scalar arithmetic with exact name matcher should keep DeduplicateAndMerge": {
-			expr: `foo * 2`,
+			expr: `foo{__type__="gauge", __unit__="bytes"} * 2`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- BinaryExpression: LHS * RHS
-						- LHS: VectorSelector: {__name__="foo"}
+						- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 						- RHS: NumberLiteral: 2
 				`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- DropName
 						- BinaryExpression: LHS * RHS
-							- LHS: VectorSelector: {__name__="foo"}
+							- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 							- RHS: NumberLiteral: 2
 				`,
 			nodesEliminatedWithoutDelayedNameRemoval: 0,
 			nodesEliminatedWithDelayedNameRemoval:    0,
 		},
 		"binary operation with nested rate functions": {
-			expr: `rate(foo[5m]) + rate(bar[5m])`,
+			expr: `rate(foo{__type__="gauge", __unit__="bytes"}[5m]) + rate(bar{__type__="gauge", __unit__="bytes"}[5m])`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- BinaryExpression: LHS + RHS
 					- LHS: FunctionCall: rate(...)
-						- MatrixSelector: {__name__="foo"}[5m0s]
+						- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 					- RHS: FunctionCall: rate(...)
-						- MatrixSelector: {__name__="bar"}[5m0s]
+						- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}[5m0s]
 				`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- DropName
 						- BinaryExpression: LHS + RHS
 							- LHS: FunctionCall: rate(...)
-								- MatrixSelector: {__name__="foo"}[5m0s]
+								- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 							- RHS: FunctionCall: rate(...)
-								- MatrixSelector: {__name__="bar"}[5m0s]
+								- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}[5m0s]
 				`,
 			nodesEliminatedWithoutDelayedNameRemoval: 2,
 			nodesEliminatedWithDelayedNameRemoval:    2,
 		},
 		"binary operation with aggregations": {
-			expr: `sum(rate(foo[5m])) / sum(rate(bar[5m]))`,
+			expr: `sum(rate(foo{__type__="gauge", __unit__="bytes"}[5m])) / sum(rate(bar{__type__="gauge", __unit__="bytes"}[5m]))`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- BinaryExpression: LHS / RHS
 					- LHS: AggregateExpression: sum
 						- FunctionCall: rate(...)
-							- MatrixSelector: {__name__="foo"}[5m0s]
+							- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 					- RHS: AggregateExpression: sum
 						- FunctionCall: rate(...)
-							- MatrixSelector: {__name__="bar"}[5m0s]
+							- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}[5m0s]
 				`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DeduplicateAndMerge
@@ -795,62 +922,62 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 						- BinaryExpression: LHS / RHS
 							- LHS: AggregateExpression: sum
 								- FunctionCall: rate(...)
-									- MatrixSelector: {__name__="foo"}[5m0s]
+									- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 							- RHS: AggregateExpression: sum
 								- FunctionCall: rate(...)
-									- MatrixSelector: {__name__="bar"}[5m0s]
+									- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}[5m0s]
 				`,
 			nodesEliminatedWithoutDelayedNameRemoval: 2,
 			nodesEliminatedWithDelayedNameRemoval:    2,
 		},
 		"binary operation and expression": {
-			expr: `rate(foo[5m]) and rate(bar[5m])`,
+			expr: `rate(foo{__type__="gauge", __unit__="bytes"}[5m]) and rate(bar{__type__="gauge", __unit__="bytes"}[5m])`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- BinaryExpression: LHS and RHS
 					- LHS: FunctionCall: rate(...)
-						- MatrixSelector: {__name__="foo"}[5m0s]
+						- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 					- RHS: FunctionCall: rate(...)
-						- MatrixSelector: {__name__="bar"}[5m0s]
+						- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}[5m0s]
 				`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- DropName
 						- BinaryExpression: LHS and RHS
 							- LHS: FunctionCall: rate(...)
-								- MatrixSelector: {__name__="foo"}[5m0s]
+								- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 							- RHS: FunctionCall: rate(...)
-								- MatrixSelector: {__name__="bar"}[5m0s]
+								- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}[5m0s]
 				`,
 			nodesEliminatedWithoutDelayedNameRemoval: 2,
 			nodesEliminatedWithDelayedNameRemoval:    2,
 		},
 		"binary operation * expression": {
-			expr: `rate(foo[5m]) * rate(bar[5m])`,
+			expr: `rate(foo{__type__="gauge", __unit__="bytes"}[5m]) * rate(bar{__type__="gauge", __unit__="bytes"}[5m])`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- BinaryExpression: LHS * RHS
 					- LHS: FunctionCall: rate(...)
-						- MatrixSelector: {__name__="foo"}[5m0s]
+						- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 					- RHS: FunctionCall: rate(...)
-						- MatrixSelector: {__name__="bar"}[5m0s]
+						- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}[5m0s]
 				`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- DropName
 						- BinaryExpression: LHS * RHS
 							- LHS: FunctionCall: rate(...)
-								- MatrixSelector: {__name__="foo"}[5m0s]
+								- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 							- RHS: FunctionCall: rate(...)
-								- MatrixSelector: {__name__="bar"}[5m0s]
+								- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}[5m0s]
 				`,
 			nodesEliminatedWithoutDelayedNameRemoval: 2,
 			nodesEliminatedWithDelayedNameRemoval:    2,
 		},
 		"binary operation with nested rate functions and non-name equal matcher": {
-			expr: `rate(foo[5m]) + rate({__name__=~"bar.*"}[5m])`,
+			expr: `rate(foo{__type__="gauge", __unit__="bytes"}[5m]) + rate({__name__=~"bar.*"}[5m])`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- BinaryExpression: LHS + RHS
 					- LHS: FunctionCall: rate(...)
-						- MatrixSelector: {__name__="foo"}[5m0s]
+						- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 					- RHS: DeduplicateAndMerge
 						- FunctionCall: rate(...)
 							- MatrixSelector: {__name__=~"bar.*"}[5m0s]
@@ -860,7 +987,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 					- DropName
 						- BinaryExpression: LHS + RHS
 							- LHS: FunctionCall: rate(...)
-								- MatrixSelector: {__name__="foo"}[5m0s]
+								- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 							- RHS: FunctionCall: rate(...)
 								- MatrixSelector: {__name__=~"bar.*"}[5m0s]
 				`,
@@ -868,15 +995,15 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 			nodesEliminatedWithDelayedNameRemoval:    2,
 		},
 		"nested binary operations with only name selectors": {
-			expr: `foo or bar or baz`,
+			expr: `foo{__type__="gauge", __unit__="bytes"} or bar{__type__="gauge", __unit__="bytes"} or baz{__type__="gauge", __unit__="bytes"}`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- BinaryExpression: LHS or RHS
 						- LHS: DeduplicateAndMerge
 							- BinaryExpression: LHS or RHS
-								- LHS: VectorSelector: {__name__="foo"}
-								- RHS: VectorSelector: {__name__="bar"}
-						- RHS: VectorSelector: {__name__="baz"}
+								- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
+								- RHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}
+						- RHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="baz"}
 				`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DeduplicateAndMerge
@@ -884,26 +1011,26 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 						- BinaryExpression: LHS or RHS
 							- LHS: DeduplicateAndMerge
 								- BinaryExpression: LHS or RHS
-									- LHS: VectorSelector: {__name__="foo"}
-									- RHS: VectorSelector: {__name__="bar"}
-							- RHS: VectorSelector: {__name__="baz"}
+									- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
+									- RHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}
+							- RHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="baz"}
 				`,
 			nodesEliminatedWithoutDelayedNameRemoval: 0,
 			nodesEliminatedWithDelayedNameRemoval:    0,
 		},
 		"nested binary operations with rate functions": {
-			expr: `rate(foo[5m]) or rate(bar[5m]) or rate(baz[5m])`,
+			expr: `rate(foo{__type__="gauge", __unit__="bytes"}[5m]) or rate(bar{__type__="gauge", __unit__="bytes"}[5m]) or rate(baz{__type__="gauge", __unit__="bytes"}[5m])`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- BinaryExpression: LHS or RHS
 						- LHS: DeduplicateAndMerge
 							- BinaryExpression: LHS or RHS
 								- LHS: FunctionCall: rate(...)
-									- MatrixSelector: {__name__="foo"}[5m0s]
+									- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 								- RHS: FunctionCall: rate(...)
-									- MatrixSelector: {__name__="bar"}[5m0s]
+									- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}[5m0s]
 						- RHS: FunctionCall: rate(...)
-							- MatrixSelector: {__name__="baz"}[5m0s]
+							- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="baz"}[5m0s]
 				`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DeduplicateAndMerge
@@ -912,60 +1039,60 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 							- LHS: DeduplicateAndMerge
 								- BinaryExpression: LHS or RHS
 									- LHS: FunctionCall: rate(...)
-										- MatrixSelector: {__name__="foo"}[5m0s]
+										- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}[5m0s]
 									- RHS: FunctionCall: rate(...)
-										- MatrixSelector: {__name__="bar"}[5m0s]
+										- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}[5m0s]
 							- RHS: FunctionCall: rate(...)
-								- MatrixSelector: {__name__="baz"}[5m0s]
+								- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="baz"}[5m0s]
 				`,
 			nodesEliminatedWithoutDelayedNameRemoval: 3,
 			nodesEliminatedWithDelayedNameRemoval:    3,
 		},
 		"nested binary operations not wrapped in DeduplicateAndMerge, with one eligible for elimination": {
-			expr: `rate(bar[5m]) / (baz * foo)`,
+			expr: `rate(bar{__type__="gauge", __unit__="bytes"}[5m]) / (baz{__type__="gauge", __unit__="bytes"} * foo{__type__="gauge", __unit__="bytes"})`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- BinaryExpression: LHS / RHS
 					- LHS: FunctionCall: rate(...)
-						- MatrixSelector: {__name__="bar"}[5m0s]
+						- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}[5m0s]
 					- RHS: BinaryExpression: LHS * RHS
-						- LHS: VectorSelector: {__name__="baz"}
-						- RHS: VectorSelector: {__name__="foo"}
+						- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="baz"}
+						- RHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 				`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- DropName
 						- BinaryExpression: LHS / RHS
 							- LHS: FunctionCall: rate(...)
-								- MatrixSelector: {__name__="bar"}[5m0s]
+								- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}[5m0s]
 							- RHS: BinaryExpression: LHS * RHS
-								- LHS: VectorSelector: {__name__="baz"}
-								- RHS: VectorSelector: {__name__="foo"}
+								- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="baz"}
+								- RHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 				`,
 			nodesEliminatedWithoutDelayedNameRemoval: 1,
 			nodesEliminatedWithDelayedNameRemoval:    1,
 		},
 		"nested binary operations wrapped in DeduplicateAndMerge, with one eligible for elimination": {
-			expr: `rate(bar[5m]) or (baz or foo)`,
+			expr: `rate(bar{__type__="gauge", __unit__="bytes"}[5m]) or (baz{__type__="gauge", __unit__="bytes"} or foo{__type__="gauge", __unit__="bytes"})`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- BinaryExpression: LHS or RHS
 						- LHS: FunctionCall: rate(...)
-							- MatrixSelector: {__name__="bar"}[5m0s]
+							- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}[5m0s]
 						- RHS: DeduplicateAndMerge
 							- BinaryExpression: LHS or RHS
-								- LHS: VectorSelector: {__name__="baz"}
-								- RHS: VectorSelector: {__name__="foo"}
+								- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="baz"}
+								- RHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 				`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- DropName
 						- BinaryExpression: LHS or RHS
 							- LHS: FunctionCall: rate(...)
-								- MatrixSelector: {__name__="bar"}[5m0s]
+								- MatrixSelector: {__type__="gauge", __unit__="bytes", __name__="bar"}[5m0s]
 							- RHS: DeduplicateAndMerge
 								- BinaryExpression: LHS or RHS
-									- LHS: VectorSelector: {__name__="baz"}
-									- RHS: VectorSelector: {__name__="foo"}
+									- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="baz"}
+									- RHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 				`,
 			nodesEliminatedWithoutDelayedNameRemoval: 1,
 			nodesEliminatedWithDelayedNameRemoval:    1,
@@ -996,18 +1123,18 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 			nodesEliminatedWithDelayedNameRemoval:    2,
 		},
 		"or between expressions with no selectors and selectors": {
-			expr: `foo or day_of_week()`,
+			expr: `foo{__type__="gauge", __unit__="bytes"} or day_of_week()`,
 			expectedPlanWithoutDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- BinaryExpression: LHS or RHS
-						- LHS: VectorSelector: {__name__="foo"}
+						- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 						- RHS: FunctionCall: day_of_week(...)
 			`,
 			expectedPlanWithDelayedNameRemoval: `
 				- DeduplicateAndMerge
 					- DropName
 						- BinaryExpression: LHS or RHS
-							- LHS: VectorSelector: {__name__="foo"}
+							- LHS: VectorSelector: {__type__="gauge", __unit__="bytes", __name__="foo"}
 							- RHS: FunctionCall: day_of_week(...)
 			`,
 			nodesEliminatedWithoutDelayedNameRemoval: 1,

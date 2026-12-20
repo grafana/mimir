@@ -58,6 +58,18 @@ var testCasesReorderHistogramAggregation = map[string]string{
 	`histogram_sum(sum({__name__=~"foo.*"}))`:                       `histogram_sum(sum({__name__=~"foo.*"}))`,
 	`histogram_sum(sum(rate({__name__=~"foo.*"}[2m])))`:             `histogram_sum(sum(rate({__name__=~"foo.*"}[2m])))`,
 	`histogram_sum(sum(sort_by_label({__name__=~"foo.*"}, "job")))`: `histogram_sum(sum(sort_by_label({__name__=~"foo.*"}, "job")))`,
+
+	// __type__ and __unit__ are dropped together with __name__, so the same rules apply to them.
+	`histogram_sum(sum by (__type__) (foo))`:                       `histogram_sum(sum by (__type__) (foo))`,
+	`histogram_sum(sum by (job, __unit__) (foo))`:                  `histogram_sum(sum by (job, __unit__) (foo))`,
+	`histogram_sum(sum({__type__=~"gauge.*"}))`:                    `histogram_sum(sum({__type__=~"gauge.*"}))`,
+	`histogram_count(avg(rate({__unit__!="bytes", job="a"}[2m])))`: `histogram_count(avg(rate({__unit__!="bytes", job="a"}[2m])))`,
+	`histogram_sum(sum(sort_by_label({__unit__=~".+"}, "job")))`:   `histogram_sum(sum(sort_by_label({__unit__=~".+"}, "job")))`,
+	// Known limitation: series with the same name that differ only in __type__ or __unit__ collide after the reorder, because the mapper can't see the data.
+	// This is accepted, because the rewrite is experimental and disabled by default.
+	`histogram_sum(sum(foo{__type__="histogram"}))`: `sum(histogram_sum(foo{__type__="histogram"}))`,
+	// Exact matchers on them are fine.
+	`histogram_sum(sum(foo{__type__="histogram", __unit__="seconds"}))`: `sum(histogram_sum(foo{__type__="histogram", __unit__="seconds"}))`,
 }
 
 func TestReorderHistogramAggregation(t *testing.T) {
