@@ -399,3 +399,27 @@ func TestHashCollisionResistance(t *testing.T) {
 
 	require.Equal(t, len(hashes), instanceCount)
 }
+
+func TestHashDistinguishesPolicyGrouping(t *testing.T) {
+	teamA := &labels.Matcher{Type: labels.MatchEqual, Name: "team", Value: "a"}
+	envProd := &labels.Matcher{Type: labels.MatchEqual, Name: "env", Value: "prod"}
+
+	// team="a" OR env="prod": two policies, one matcher each.
+	orPolicies := LabelPolicySet{
+		"acme": {
+			{Selector: []*labels.Matcher{teamA}},
+			{Selector: []*labels.Matcher{envProd}},
+		},
+	}
+	// team="a" AND env="prod": a single policy with two matchers. This is a
+	// strictly narrower access than the OR above, but both used to serialize
+	// to the same bytes and therefore shared a results-cache key.
+	andPolicy := LabelPolicySet{
+		"acme": {
+			{Selector: []*labels.Matcher{teamA, envProd}},
+		},
+	}
+
+	require.NotEqual(t, orPolicies.Hash(), andPolicy.Hash(),
+		"policy sets with different matcher grouping must not share a cache key")
+}
