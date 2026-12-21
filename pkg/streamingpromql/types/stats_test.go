@@ -4,6 +4,9 @@ package types
 
 import (
 	"context"
+	"fmt"
+	"math/rand/v2"
+	"runtime"
 	"testing"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 	"github.com/prometheus/prometheus/util/annotations"
 	promstats "github.com/prometheus/prometheus/util/stats"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/util/limiter"
@@ -2369,4 +2373,267 @@ func BenchmarkOperatorEvaluationStats_TrackSampleForInstantVectorSelector(b *tes
 			return 0
 		})
 	})
+}
+
+// encodedSubsetStatsWire holds the values of an EncodedSubsetStats message. Tests use protowire for its wire form.
+// The wire form then does not depend on the generated code.
+type encodedSubsetStatsWire struct {
+	samplesProcessedPerStep     []int64
+	samplesReadIfSubsequentStep []int64
+	samplesReadIfFirstStep      []int64
+	nodes                       []encodedSamplesPerNodeWire
+}
+
+type encodedSamplesPerNodeWire struct {
+	nodeID                      int64
+	samplesProcessedPerStep     []int64
+	samplesReadIfSubsequentStep []int64
+	samplesReadIfFirstStep      []int64
+}
+
+// appendEncodedOperatorEvaluationStatsWire appends the wire form of an EncodedOperatorEvaluationStats message.
+// It writes each array as packed varints, which is the form that the generated marshaler writes.
+func appendEncodedOperatorEvaluationStatsWire(b []byte, timeRange QueryTimeRange, allSeries encodedSubsetStatsWire, subsets ...encodedSubsetStatsWire) []byte {
+	b = appendBytesField(b, 1, appendEncodedSubsetStatsWire(nil, allSeries))
+
+	for _, subset := range subsets {
+		b = appendBytesField(b, 2, appendEncodedSubsetStatsWire(nil, subset))
+	}
+
+	var encodedTimeRange []byte
+	encodedTimeRange = appendVarintField(encodedTimeRange, 1, uint64(timeRange.StartT))
+	encodedTimeRange = appendVarintField(encodedTimeRange, 2, uint64(timeRange.EndT))
+	encodedTimeRange = appendVarintField(encodedTimeRange, 3, uint64(timeRange.IntervalMilliseconds))
+	if timeRange.IsInstant {
+		encodedTimeRange = appendVarintField(encodedTimeRange, 4, 1)
+	}
+
+	return appendBytesField(b, 3, encodedTimeRange)
+}
+
+func appendEncodedSubsetStatsWire(b []byte, s encodedSubsetStatsWire) []byte {
+	b = appendPackedInt64sField(b, 1, s.samplesProcessedPerStep)
+	b = appendPackedInt64sField(b, 2, s.samplesReadIfSubsequentStep)
+	b = appendPackedInt64sField(b, 3, s.samplesReadIfFirstStep)
+
+	for _, node := range s.nodes {
+		var encodedNode []byte
+		encodedNode = appendVarintField(encodedNode, 1, uint64(node.nodeID))
+		encodedNode = appendPackedInt64sField(encodedNode, 2, node.samplesProcessedPerStep)
+		encodedNode = appendPackedInt64sField(encodedNode, 3, node.samplesReadIfSubsequentStep)
+		encodedNode = appendPackedInt64sField(encodedNode, 4, node.samplesReadIfFirstStep)
+		b = appendBytesField(b, 4, encodedNode)
+	}
+
+	return b
+}
+
+func appendPackedInt64sField(b []byte, num protowire.Number, values []int64) []byte {
+	if len(values) == 0 {
+		return b
+	}
+
+	var packed []byte
+	for _, v := range values {
+		packed = protowire.AppendVarint(packed, uint64(v))
+	}
+
+	return appendBytesField(b, num, packed)
+}
+
+func appendBytesField(b []byte, num protowire.Number, v []byte) []byte {
+	b = protowire.AppendTag(b, num, protowire.BytesType)
+	return protowire.AppendBytes(b, v)
+}
+
+func appendVarintField(b []byte, num protowire.Number, v uint64) []byte {
+	if v == 0 {
+		return b
+	}
+
+	b = protowire.AppendTag(b, num, protowire.VarintType)
+	return protowire.AppendVarint(b, v)
+}
+
+var encodedStatsBenchmarkValues = []struct {
+	name  string
+	value func(r *rand.Rand) int64
+}{
+	{
+		// Most steps of a remote request read no samples or one sample.
+		name: "small",
+		value: func(r *rand.Rand) int64 {
+			if r.IntN(10) < 9 {
+				return r.Int64N(3)
+			}
+
+			return r.Int64N(101)
+		},
+	},
+	{
+		name: "large",
+		value: func(r *rand.Rand) int64 {
+			return r.Int64N(1<<20 + 1)
+		},
+	},
+}
+
+func encodedStatsBenchmarkMessage(steps, nodes int, value func(r *rand.Rand) int64) []byte {
+	r := rand.New(rand.NewPCG(1, 2))
+	values := func() []int64 {
+		v := make([]int64, steps)
+		for i := range v {
+			v[i] = value(r)
+		}
+		return v
+	}
+
+	allSeries := encodedSubsetStatsWire{
+		samplesProcessedPerStep:     values(),
+		samplesReadIfSubsequentStep: values(),
+		samplesReadIfFirstStep:      values(),
+	}
+
+	for i := range nodes {
+		allSeries.nodes = append(allSeries.nodes, encodedSamplesPerNodeWire{
+			nodeID:                      int64(i + 1),
+			samplesProcessedPerStep:     values(),
+			samplesReadIfSubsequentStep: values(),
+			samplesReadIfFirstStep:      values(),
+		})
+	}
+
+	const interval = int64(time.Minute / time.Millisecond)
+	timeRange := NewRangeQueryTimeRangeFromMilliseconds(0, int64(steps-1)*interval, interval)
+	return appendEncodedOperatorEvaluationStatsWire(nil, timeRange, allSeries)
+}
+
+func runEncodedStatsBenchmarks(b *testing.B, run func(b *testing.B, msg []byte)) {
+	for _, steps := range []int{60, 1440, 10080} {
+		for _, nodes := range []int{0, 4} {
+			for _, values := range encodedStatsBenchmarkValues {
+				msg := encodedStatsBenchmarkMessage(steps, nodes, values.value)
+
+				b.Run(fmt.Sprintf("steps=%d/nodes=%d/values=%s", steps, nodes, values.name), func(b *testing.B) {
+					run(b, msg)
+					b.ReportMetric(float64(len(msg)), "wire-B/msg")
+				})
+			}
+		}
+	}
+}
+
+func BenchmarkEncodedStats_Unmarshal(b *testing.B) {
+	runEncodedStatsBenchmarks(b, func(b *testing.B, msg []byte) {
+		b.ReportAllocs()
+
+		for b.Loop() {
+			var encoded EncodedOperatorEvaluationStats
+			require.NoError(b, encoded.Unmarshal(msg))
+		}
+	})
+}
+
+func BenchmarkEncodedStats_UnmarshalDecodeClose(b *testing.B) {
+	runEncodedStatsBenchmarks(b, func(b *testing.B, msg []byte) {
+		memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(b.Context())
+		b.ReportAllocs()
+
+		for b.Loop() {
+			var encoded EncodedOperatorEvaluationStats
+			require.NoError(b, encoded.Unmarshal(msg))
+
+			decoded, err := encoded.Decode(b.Context(), memoryConsumptionTracker)
+			require.NoError(b, err)
+			decoded.Close()
+		}
+
+		require.Zero(b, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes())
+	})
+}
+
+// BenchmarkEncodedStats_Held reports the heap that unmarshalled messages hold. The query-frontend holds
+// the stats of each remote request in this form until the end of the query.
+func BenchmarkEncodedStats_Held(b *testing.B) {
+	const messageCount = 10_000
+
+	for _, values := range encodedStatsBenchmarkValues {
+		msg := encodedStatsBenchmarkMessage(1440, 0, values.value)
+
+		b.Run("steps=1440/nodes=0/values="+values.name, func(b *testing.B) {
+			held := make([]EncodedOperatorEvaluationStats, messageCount)
+			var heldBytes int64
+
+			for b.Loop() {
+				before := heapAllocAfterGC()
+				for i := range held {
+					require.NoError(b, held[i].Unmarshal(msg))
+				}
+				heldBytes += heapAllocAfterGC() - before
+				clear(held)
+			}
+
+			b.ReportMetric(float64(heldBytes)/float64(b.N*messageCount), "held-B/msg")
+			b.ReportMetric(float64(len(msg)), "wire-B/msg")
+		})
+	}
+}
+
+func heapAllocAfterGC() int64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.HeapAlloc)
+}
+
+// BenchmarkEncodedStats_EncodeMarshal reports the cost to encode and marshal the stats of a remote request on the querier.
+func BenchmarkEncodedStats_EncodeMarshal(b *testing.B) {
+	for _, steps := range []int{60, 1440, 10080} {
+		for _, nodes := range []int{0, 4} {
+			for _, values := range encodedStatsBenchmarkValues {
+				b.Run(fmt.Sprintf("steps=%d/nodes=%d/values=%s", steps, nodes, values.name), func(b *testing.B) {
+					memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(b.Context())
+					stats := encodedStatsBenchmarkStats(b, steps, nodes, values.value, memoryConsumptionTracker)
+					b.ReportAllocs()
+
+					for b.Loop() {
+						encoded := stats.Encode()
+						_, err := encoded.Marshal()
+						require.NoError(b, err)
+					}
+
+					stats.Close()
+					require.Zero(b, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes())
+				})
+			}
+		}
+	}
+}
+
+func encodedStatsBenchmarkStats(b *testing.B, steps, nodes int, value func(r *rand.Rand) int64, memoryConsumptionTracker *limiter.MemoryConsumptionTracker) *OperatorEvaluationStats {
+	r := rand.New(rand.NewPCG(1, 2))
+	fill := func(values []int64) {
+		for i := range values {
+			values[i] = value(r)
+		}
+	}
+
+	const interval = int64(time.Minute / time.Millisecond)
+	timeRange := NewRangeQueryTimeRangeFromMilliseconds(0, int64(steps-1)*interval, interval)
+	stats, err := NewOperatorEvaluationStats(b.Context(), timeRange, memoryConsumptionTracker, 0)
+	require.NoError(b, err)
+
+	fill(stats.allSeries.samplesProcessedPerStep)
+	fill(stats.allSeries.samplesReadIfSubsequentStep)
+	fill(stats.allSeries.samplesReadIfFirstStep)
+
+	for i := range nodes {
+		node, err := stats.allSeries.getOrCreateForNode(int64(i + 1))
+		require.NoError(b, err)
+		fill(node.samplesProcessedPerStep)
+		fill(node.samplesReadIfSubsequentStep)
+		fill(node.samplesReadIfFirstStep)
+	}
+
+	return stats
 }
