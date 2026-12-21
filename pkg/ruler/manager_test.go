@@ -586,10 +586,11 @@ func managerMockFactory(_ context.Context, _ string, n *notifier.Manager, _ log.
 }
 
 type managerMock struct {
-	running  atomic.Bool
-	done     chan struct{}
-	notifier *notifier.Manager
-	onStop   func()
+	running        atomic.Bool
+	done           chan struct{}
+	notifier       *notifier.Manager
+	onStop         func()
+	externalLabels labels.Labels
 }
 
 func (m *managerMock) Run() {
@@ -606,10 +607,75 @@ func (m *managerMock) Stop() {
 	close(m.done)
 }
 
-func (m *managerMock) Update(time.Duration, []string, labels.Labels, string, promRules.GroupEvalIterationFunc) error {
+func (m *managerMock) Update(_ time.Duration, _ []string, externalLabels labels.Labels, _ string, _ promRules.GroupEvalIterationFunc) error {
+	m.externalLabels = externalLabels
 	return nil
 }
 
 func (m *managerMock) RuleGroups() []*promRules.Group {
 	return nil
+}
+
+func TestDefaultMultiTenantManager_ExternalLabelsAndAlertRelabelConfigs(t *testing.T) {
+	receivedAlerts := make(chan []*Alert, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var alerts []*Alert
+		b, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		defer func() { _ = r.Body.Close() }()
+		require.NoError(t, json.Unmarshal(b, &alerts))
+		receivedAlerts <- alerts
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	const user = "user-1"
+	var cfg Config
+	yamlCfg := `
+external_labels:
+  cluster: prod-eu
+alert_relabel_configs:
+  - source_labels: [env]
+    target_label: environment
+    replacement: $1
+  - regex: env
+    action: labeldrop
+`
+	require.NoError(t, yaml.Unmarshal([]byte(yamlCfg), &cfg))
+	cfg.RulePath = t.TempDir()
+	cfg.NotificationQueueCapacity = 1000
+	cfg.NotificationTimeout = 10 * time.Second
+
+	limits := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
+		*defaults = *validation.MockDefaultLimits()
+		defaults.RulerAlertmanagerClientConfig.AlertmanagerURL = server.URL
+	})
+
+	m, err := NewDefaultMultiTenantManager(cfg, managerMockFactory, nil, testutil.NewTestingLogger(t), nil, limits, afero.NewMemMapFs())
+	require.NoError(t, err)
+	defer m.Stop()
+
+	group := createRuleGroup("group-1", user, createRecordingRule("count:metric_1", "count(metric_1)"))
+	m.SyncFullRuleGroups(context.Background(), map[string]rulespb.RuleGroupList{user: {group}})
+	m.Start()
+
+	userManager := assertManagerMockRunningForUser(t, m, user)
+	require.Equal(t, labels.FromStrings("cluster", "prod-eu"), userManager.externalLabels)
+
+	waitForAlertmanagerToBeDiscovered(t, userManager.notifier)
+	userManager.notifier.Send(&notifier.Alert{
+		Labels: labels.FromStrings(labels.AlertName, "test-alert", "env", "staging"),
+	})
+
+	select {
+	case alerts := <-receivedAlerts:
+		require.Len(t, alerts, 1)
+		require.Equal(t, labels.FromStrings(
+			"alertname", "test-alert",
+			"cluster", "prod-eu",
+			"environment", "staging",
+		), alerts[0].Labels)
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "timed out waiting for alertmanager notification")
+	}
 }
