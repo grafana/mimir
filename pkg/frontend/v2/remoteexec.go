@@ -91,6 +91,7 @@ type remoteExecutionNodeStreamState struct {
 	node      planning.Node
 	timeRange types.QueryTimeRange
 	finished  bool
+	closed    bool
 	buffer    *responseStreamBuffer
 
 	// The following field is only populated once the request is sent:
@@ -400,8 +401,31 @@ func (g *RemoteExecutionGroupEvaluator) tryToReadEvaluationCompleted(ctx context
 	}
 
 	combinedAnnotations, overallStats, perNodeStats, perNodeAnnotations := decodeEvaluationCompletedMessage(completion)
+
+	// Hold the stats only for nodes that can still call Finalize. The memory consumption estimate includes
+	// the wire size of the held stats until statsForStream decodes them or closeStream drops them.
+	var heldStats map[int64]types.EncodedOperatorEvaluationStats
+	var heldStatsSize uint64
+	if perNodeStats != nil {
+		heldStats = make(map[int64]types.EncodedOperatorEvaluationStats, len(perNodeStats))
+	}
+
+	for nodeIndex, nodeStats := range perNodeStats {
+		nodeState, ok := g.nodeStreams.nodeStreamForRequestNodeIndex(nodeIndex)
+		if !ok || nodeState.closed {
+			continue
+		}
+
+		heldStats[nodeIndex] = nodeStats
+		heldStatsSize += uint64(nodeStats.Size())
+	}
+
+	if err := g.memoryConsumptionTracker.IncreaseMemoryConsumption(heldStatsSize, limiter.BufferedQuerierResponses); err != nil {
+		return false, stats.Stats{}, err
+	}
+
 	g.combinedAnnotations = combinedAnnotations
-	g.perNodeStats = perNodeStats
+	g.perNodeStats = heldStats
 	g.perNodeAnnotations = perNodeAnnotations
 	return true, overallStats, nil
 }
@@ -428,8 +452,10 @@ func (g *RemoteExecutionGroupEvaluator) statsForStream(ctx context.Context, node
 		annos = g.perNodeAnnotations[nodeState.nodeIndex]
 	}
 
-	if len(g.perNodeStats) == 0 {
+	if g.perNodeStats == nil {
 		// We're talking to an old querier that doesn't support per-node evaluation stats. Log a warning and return an empty set of stats.
+		// Check for nil, not for an empty map. The held map can be empty for a querier that sends per-node stats.
+		// tryToReadEvaluationCompleted skips closed and unknown nodes, and dropNodeStats removes entries.
 		level.Warn(g.logger).Log("msg", "RemoteExecutionGroupEvaluator expected node statistics, but none were present, so returning empty set of statistics. This is expected during an upgrade from queriers without stats support to those with stats support, but a bug otherwise.")
 		stats, err := types.NewOperatorEvaluationStats(ctx, nodeState.timeRange, g.memoryConsumptionTracker, 0)
 		if err != nil {
@@ -443,6 +469,7 @@ func (g *RemoteExecutionGroupEvaluator) statsForStream(ctx context.Context, node
 		return nil, nil, fmt.Errorf("attempted to get stats for node %v, but the querier did not return any stats for that node", nodeState.nodeIndex)
 	}
 
+	g.dropNodeStats(nodeState.nodeIndex)
 	decodedStats, err := stats.Decode(ctx, g.memoryConsumptionTracker)
 	if err != nil {
 		return nil, nil, err
@@ -450,7 +477,21 @@ func (g *RemoteExecutionGroupEvaluator) statsForStream(ctx context.Context, node
 	return decodedStats, annos, nil
 }
 
+// dropNodeStats drops the held stats of a node, and removes them from the memory consumption estimate.
+func (g *RemoteExecutionGroupEvaluator) dropNodeStats(nodeIndex int64) {
+	nodeStats, ok := g.perNodeStats[nodeIndex]
+	if !ok {
+		return
+	}
+
+	delete(g.perNodeStats, nodeIndex)
+	g.memoryConsumptionTracker.DecreaseMemoryConsumption(uint64(nodeStats.Size()), limiter.BufferedQuerierResponses)
+}
+
 func (g *RemoteExecutionGroupEvaluator) closeStream(nodeStreamIndex remoteExecutionNodeStreamIndex) {
+	nodeState := g.nodeStreams.streams[nodeStreamIndex]
+	nodeState.closed = true
+	g.dropNodeStats(nodeState.nodeIndex)
 	g.markStreamAsFinished(nodeStreamIndex)
 
 	if g.nodeStreams.allFinished() {
