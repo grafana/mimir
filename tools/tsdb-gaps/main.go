@@ -359,12 +359,16 @@ func gapThresholdForInterval(intervalSeconds int64) int64 {
 
 // findMostCommonInterval returns the interval, in seconds, that was observed most often between consecutive samples.
 // If several intervals are equally common, it returns the smallest one, so that the result doesn't depend on the
-// map iteration order.
+// map iteration order. An interval of 0 (samples less than 500ms apart) only wins a tie against no other interval,
+// because it isn't a scrape interval and its threshold would report the other, equally common interval as a gap.
 func findMostCommonInterval(intervalCounts map[int64]int64) int64 {
 	var mostCommon, maxCount int64
 	for interval, count := range intervalCounts {
-		if count > maxCount || (count == maxCount && interval < mostCommon) {
+		switch {
+		case count > maxCount:
 			mostCommon, maxCount = interval, count
+		case count == maxCount && interval > 0 && (mostCommon == 0 || interval < mostCommon):
+			mostCommon = interval
 		}
 	}
 	return mostCommon

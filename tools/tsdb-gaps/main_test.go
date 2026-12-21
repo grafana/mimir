@@ -37,6 +37,18 @@ func TestFindMostCommonInterval(t *testing.T) {
 			intervalCounts: map[int64]int64{60: 5, 30: 5, 120: 5},
 			expected:       30,
 		},
+		"zero interval is as common as other intervals": {
+			intervalCounts: map[int64]int64{0: 5, 30: 5, 15: 5},
+			expected:       15,
+		},
+		"zero interval is the most common": {
+			intervalCounts: map[int64]int64{0: 6, 15: 5},
+			expected:       0,
+		},
+		"only a zero interval": {
+			intervalCounts: map[int64]int64{0: 3},
+			expected:       0,
+		},
 	}
 
 	for name, tc := range tests {
