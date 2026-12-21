@@ -33,7 +33,7 @@
 * [BUGFIX] Ingester: Fix ingester "too busy" read rejections (CPU/memory utilization limits) losing their cause: they were returned to the querier as `Unavailable` and ended up as HTTP 500 errors, which the query-frontend retried, adding load to ingesters that were already overloaded. They now keep their `ResourceExhausted` status and cause, so the querier reports them as an HTTP 503 and the query-frontend doesn't retry them. #17796
 * [BUGFIX] Distributor: Fix label values over the length limit getting a different, inconsistent value when they are shared by multiple series in a Remote Write 2.0 request and `-validation.label-value-length-over-limit-strategy` is set to `truncate` or `drop`. With `truncate`, label values are now truncated at a UTF-8 character boundary. #17673
 * [BUGFIX] Ingester: Fix `cortex_ingester_oldest_unshipped_block_timestamp_seconds` reading 0 when some tenants have shipped all of their blocks while other tenants still have unshipped blocks. #17360
-* [BUGFIX] Ingester: Fix the ingester failing to start, or opening a partial TSDB for a tenant, after a crash during the deletion of an idle TSDB. The TSDB directory is now renamed, durably, before it is deleted, and what's left of an interrupted deletion is deleted at startup. #17837
+* [BUGFIX] Ingester: Fix the ingester failing to start, or opening a partial TSDB for a tenant, after a crash during the deletion of an idle TSDB. The TSDB directory is now renamed, durably, before it is deleted, and what's left of an interrupted deletion is deleted at startup. #17843
 
 ### Mixin
 
