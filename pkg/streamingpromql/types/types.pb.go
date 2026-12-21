@@ -4,6 +4,7 @@
 package types
 
 import (
+	bytes "bytes"
 	fmt "fmt"
 	_ "github.com/gogo/protobuf/gogoproto"
 	proto "github.com/gogo/protobuf/proto"
@@ -107,9 +108,9 @@ func (m *EncodedOperatorEvaluationStats) GetTimeRange() EncodedQueryTimeRange {
 }
 
 type EncodedSubsetStats struct {
-	SamplesProcessedPerStep     []int64                 `protobuf:"varint,1,rep,packed,name=samplesProcessedPerStep,proto3" json:"samplesProcessedPerStep,omitempty"`
-	SamplesReadIfSubsequentStep []int64                 `protobuf:"varint,2,rep,packed,name=samplesReadIfSubsequentStep,proto3" json:"samplesReadIfSubsequentStep,omitempty"`
-	SamplesReadIfFirstStep      []int64                 `protobuf:"varint,3,rep,packed,name=samplesReadIfFirstStep,proto3" json:"samplesReadIfFirstStep,omitempty"`
+	SamplesProcessedPerStep     PackedInt64s            `protobuf:"bytes,1,opt,name=samplesProcessedPerStep,proto3,casttype=PackedInt64s" json:"samplesProcessedPerStep,omitempty"`
+	SamplesReadIfSubsequentStep PackedInt64s            `protobuf:"bytes,2,opt,name=samplesReadIfSubsequentStep,proto3,casttype=PackedInt64s" json:"samplesReadIfSubsequentStep,omitempty"`
+	SamplesReadIfFirstStep      PackedInt64s            `protobuf:"bytes,3,opt,name=samplesReadIfFirstStep,proto3,casttype=PackedInt64s" json:"samplesReadIfFirstStep,omitempty"`
 	SamplesPerNode              []EncodedSamplesPerNode `protobuf:"bytes,4,rep,name=samplesPerNode,proto3" json:"samplesPerNode"`
 }
 
@@ -145,21 +146,21 @@ func (m *EncodedSubsetStats) XXX_DiscardUnknown() {
 
 var xxx_messageInfo_EncodedSubsetStats proto.InternalMessageInfo
 
-func (m *EncodedSubsetStats) GetSamplesProcessedPerStep() []int64 {
+func (m *EncodedSubsetStats) GetSamplesProcessedPerStep() PackedInt64s {
 	if m != nil {
 		return m.SamplesProcessedPerStep
 	}
 	return nil
 }
 
-func (m *EncodedSubsetStats) GetSamplesReadIfSubsequentStep() []int64 {
+func (m *EncodedSubsetStats) GetSamplesReadIfSubsequentStep() PackedInt64s {
 	if m != nil {
 		return m.SamplesReadIfSubsequentStep
 	}
 	return nil
 }
 
-func (m *EncodedSubsetStats) GetSamplesReadIfFirstStep() []int64 {
+func (m *EncodedSubsetStats) GetSamplesReadIfFirstStep() PackedInt64s {
 	if m != nil {
 		return m.SamplesReadIfFirstStep
 	}
@@ -174,10 +175,10 @@ func (m *EncodedSubsetStats) GetSamplesPerNode() []EncodedSamplesPerNode {
 }
 
 type EncodedSamplesPerNode struct {
-	NodeId                      int64   `protobuf:"varint,1,opt,name=nodeId,proto3" json:"nodeId,omitempty"`
-	SamplesProcessedPerStep     []int64 `protobuf:"varint,2,rep,packed,name=samplesProcessedPerStep,proto3" json:"samplesProcessedPerStep,omitempty"`
-	SamplesReadIfSubsequentStep []int64 `protobuf:"varint,3,rep,packed,name=samplesReadIfSubsequentStep,proto3" json:"samplesReadIfSubsequentStep,omitempty"`
-	SamplesReadIfFirstStep      []int64 `protobuf:"varint,4,rep,packed,name=samplesReadIfFirstStep,proto3" json:"samplesReadIfFirstStep,omitempty"`
+	NodeId                      int64        `protobuf:"varint,1,opt,name=nodeId,proto3" json:"nodeId,omitempty"`
+	SamplesProcessedPerStep     PackedInt64s `protobuf:"bytes,2,opt,name=samplesProcessedPerStep,proto3,casttype=PackedInt64s" json:"samplesProcessedPerStep,omitempty"`
+	SamplesReadIfSubsequentStep PackedInt64s `protobuf:"bytes,3,opt,name=samplesReadIfSubsequentStep,proto3,casttype=PackedInt64s" json:"samplesReadIfSubsequentStep,omitempty"`
+	SamplesReadIfFirstStep      PackedInt64s `protobuf:"bytes,4,opt,name=samplesReadIfFirstStep,proto3,casttype=PackedInt64s" json:"samplesReadIfFirstStep,omitempty"`
 }
 
 func (m *EncodedSamplesPerNode) Reset()      { *m = EncodedSamplesPerNode{} }
@@ -219,21 +220,21 @@ func (m *EncodedSamplesPerNode) GetNodeId() int64 {
 	return 0
 }
 
-func (m *EncodedSamplesPerNode) GetSamplesProcessedPerStep() []int64 {
+func (m *EncodedSamplesPerNode) GetSamplesProcessedPerStep() PackedInt64s {
 	if m != nil {
 		return m.SamplesProcessedPerStep
 	}
 	return nil
 }
 
-func (m *EncodedSamplesPerNode) GetSamplesReadIfSubsequentStep() []int64 {
+func (m *EncodedSamplesPerNode) GetSamplesReadIfSubsequentStep() PackedInt64s {
 	if m != nil {
 		return m.SamplesReadIfSubsequentStep
 	}
 	return nil
 }
 
-func (m *EncodedSamplesPerNode) GetSamplesReadIfFirstStep() []int64 {
+func (m *EncodedSamplesPerNode) GetSamplesReadIfFirstStep() PackedInt64s {
 	if m != nil {
 		return m.SamplesReadIfFirstStep
 	}
@@ -318,39 +319,41 @@ func init() {
 func init() { proto.RegisterFile("types.proto", fileDescriptor_d938547f84707355) }
 
 var fileDescriptor_d938547f84707355 = []byte{
-	// 511 bytes of a gzipped FileDescriptorProto
-	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xa4, 0x94, 0x41, 0x6b, 0x13, 0x41,
-	0x14, 0xc7, 0x77, 0xb2, 0xb1, 0x9a, 0xa9, 0x48, 0x19, 0xda, 0xb8, 0xd5, 0x32, 0x86, 0x9c, 0x82,
-	0x87, 0x0a, 0x15, 0x44, 0x11, 0xa1, 0xa9, 0xac, 0x10, 0xad, 0x9b, 0xb8, 0x9b, 0x56, 0xf1, 0x52,
-	0xa6, 0xd9, 0x67, 0x58, 0xd8, 0xce, 0xac, 0x33, 0xb3, 0xc5, 0xde, 0xfc, 0x08, 0x1e, 0xf4, 0x3b,
-	0xf8, 0x51, 0x7a, 0xcc, 0xb1, 0x07, 0x11, 0xb3, 0xb9, 0x78, 0xec, 0x47, 0x90, 0xce, 0x66, 0x0d,
-	0x6b, 0xdb, 0x20, 0xf4, 0x36, 0xef, 0xfd, 0xff, 0xbf, 0xbc, 0xbc, 0xff, 0xce, 0x2e, 0x5e, 0xd4,
-	0x47, 0x09, 0xa8, 0xf5, 0x44, 0x0a, 0x2d, 0xc8, 0x35, 0x53, 0xdc, 0x59, 0x1e, 0x8a, 0xa1, 0x30,
-	0x9d, 0x07, 0x67, 0xa7, 0x5c, 0x6c, 0xfe, 0x40, 0x98, 0xba, 0x7c, 0x20, 0x42, 0x08, 0xbb, 0x09,
-	0x48, 0xa6, 0x85, 0x74, 0x0f, 0x59, 0x9c, 0x32, 0x1d, 0x09, 0x1e, 0x68, 0xa6, 0x15, 0x79, 0x86,
-	0x6b, 0x2c, 0x8e, 0x03, 0x90, 0x11, 0x28, 0x07, 0x35, 0x50, 0x6b, 0x71, 0x63, 0x75, 0x3d, 0x1f,
-	0x30, 0x25, 0x83, 0x74, 0x5f, 0x81, 0x36, 0xee, 0xad, 0xea, 0xf1, 0xcf, 0x7b, 0x96, 0x3f, 0x23,
-	0xc8, 0x13, 0x7c, 0x5d, 0x19, 0x5d, 0x39, 0x95, 0x86, 0xfd, 0x3f, 0x70, 0xe1, 0x27, 0x9b, 0xb8,
-	0xa6, 0xa3, 0x03, 0xf0, 0x19, 0x1f, 0x82, 0x63, 0x9b, 0xc9, 0x6b, 0x65, 0xf8, 0x4d, 0x0a, 0xf2,
-	0xa8, 0x5f, 0x78, 0x8a, 0xe1, 0x7f, 0xa1, 0xe6, 0xd7, 0x0a, 0x26, 0xe7, 0xe7, 0x90, 0xc7, 0xf8,
-	0xb6, 0x62, 0x07, 0x49, 0x0c, 0xaa, 0x27, 0xc5, 0x00, 0x94, 0x82, 0xb0, 0x07, 0x32, 0xd0, 0x90,
-	0x38, 0xa8, 0x61, 0xb7, 0x6c, 0xff, 0x32, 0x99, 0x6c, 0xe2, 0xbb, 0x53, 0xc9, 0x07, 0x16, 0x76,
-	0x3e, 0x98, 0x5f, 0xfd, 0x98, 0x02, 0xd7, 0x86, 0xae, 0x18, 0x7a, 0x9e, 0x85, 0x3c, 0xc2, 0xf5,
-	0x92, 0xfc, 0x22, 0x92, 0x2a, 0x87, 0x6d, 0x03, 0x5f, 0xa2, 0x92, 0x97, 0xf8, 0x56, 0xf1, 0xa7,
-	0x40, 0x7a, 0x22, 0x04, 0xa7, 0xda, 0xb0, 0xcf, 0x27, 0x12, 0x94, 0x3c, 0xd3, 0x44, 0xfe, 0x21,
-	0x9b, 0x13, 0x84, 0x57, 0x2e, 0xf4, 0x93, 0x3a, 0x5e, 0xe0, 0x22, 0x84, 0x4e, 0x68, 0x9e, 0xb4,
-	0xed, 0x4f, 0xab, 0x79, 0x89, 0x55, 0xae, 0x94, 0x98, 0x7d, 0x95, 0xc4, 0xaa, 0xf3, 0x12, 0x6b,
-	0x7e, 0x9b, 0x6d, 0x59, 0xbe, 0x27, 0x67, 0x5b, 0x2a, 0xcd, 0xa4, 0xee, 0x17, 0x5b, 0xe6, 0x15,
-	0x21, 0xb8, 0x0a, 0x3c, 0xec, 0x3b, 0x15, 0xd3, 0x35, 0x67, 0xb2, 0x81, 0x97, 0x23, 0xae, 0x41,
-	0x1e, 0xb2, 0xf8, 0x75, 0x14, 0xc7, 0x91, 0x82, 0x81, 0xe0, 0xa1, 0x32, 0xf7, 0xd1, 0xf6, 0x2f,
-	0xd4, 0xc8, 0x1a, 0xae, 0x45, 0xaa, 0xc3, 0x95, 0x66, 0x5c, 0x3b, 0xd5, 0x06, 0x6a, 0xdd, 0xf0,
-	0x67, 0x8d, 0xfb, 0x6d, 0x7c, 0xd3, 0xfd, 0x94, 0xc4, 0x2c, 0xe2, 0xbb, 0x2c, 0x4e, 0x81, 0xac,
-	0xe2, 0x15, 0xf7, 0x5d, 0x6f, 0xbb, 0xdd, 0xf1, 0xf6, 0x76, 0xdb, 0xdb, 0x3b, 0xee, 0xde, 0x8e,
-	0xf7, 0xca, 0xeb, 0xbe, 0xf5, 0x96, 0x2c, 0x52, 0xc7, 0xa4, 0x2c, 0x3d, 0xef, 0x06, 0xfd, 0x25,
-	0xb4, 0xf5, 0x74, 0x34, 0xa6, 0xd6, 0xc9, 0x98, 0x5a, 0xa7, 0x63, 0x8a, 0x3e, 0x67, 0x14, 0x7d,
-	0xcf, 0x28, 0x3a, 0xce, 0x28, 0x1a, 0x65, 0x14, 0xfd, 0xca, 0x28, 0xfa, 0x9d, 0x51, 0xeb, 0x34,
-	0xa3, 0xe8, 0xcb, 0x84, 0x5a, 0xa3, 0x09, 0xb5, 0x4e, 0x26, 0xd4, 0x7a, 0x9f, 0x7f, 0x09, 0xf6,
-	0x17, 0xcc, 0xab, 0xff, 0xf0, 0xcf, 0x00, 0x2b, 0xb6, 0x39, 0x58, 0x26, 0x04, 0x00, 0x00,
+	// 529 bytes of a gzipped FileDescriptorProto
+	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xac, 0x94, 0x41, 0x6b, 0x13, 0x4f,
+	0x18, 0xc6, 0x77, 0xb2, 0xf9, 0xf7, 0x6f, 0xa6, 0x41, 0xc2, 0xd0, 0xc4, 0x54, 0xcb, 0x34, 0xe4,
+	0x24, 0x1e, 0x2a, 0x54, 0x11, 0x44, 0x04, 0x13, 0x89, 0x98, 0x5a, 0x93, 0xb8, 0x9b, 0x56, 0xf1,
+	0x52, 0xa6, 0x99, 0xd7, 0xb0, 0xb8, 0x9d, 0x59, 0x67, 0x26, 0xc5, 0xde, 0xfc, 0x08, 0x5e, 0x3c,
+	0xf8, 0x0d, 0xfc, 0x28, 0xc5, 0x53, 0x8e, 0x3d, 0x48, 0x31, 0x9b, 0x8b, 0xc7, 0x9e, 0x3d, 0x49,
+	0x67, 0xb3, 0x96, 0xd8, 0xa4, 0x28, 0xf4, 0x36, 0xef, 0x3c, 0xcf, 0xf3, 0xbe, 0x33, 0x3f, 0x86,
+	0xc1, 0x8b, 0xe6, 0x20, 0x02, 0xbd, 0x16, 0x29, 0x69, 0x24, 0xf9, 0xcf, 0x16, 0xd7, 0x97, 0xfa,
+	0xb2, 0x2f, 0xed, 0xce, 0xed, 0xd3, 0x55, 0x22, 0x56, 0xbf, 0x21, 0x4c, 0x1b, 0xa2, 0x27, 0x39,
+	0xf0, 0x76, 0x04, 0x8a, 0x19, 0xa9, 0x1a, 0xfb, 0x2c, 0x1c, 0x30, 0x13, 0x48, 0xe1, 0x1b, 0x66,
+	0x34, 0x79, 0x88, 0x73, 0x2c, 0x0c, 0x7d, 0x50, 0x01, 0xe8, 0x32, 0xaa, 0xa0, 0x9b, 0x8b, 0xeb,
+	0xcb, 0x6b, 0xc9, 0x80, 0x49, 0xd2, 0x1f, 0xec, 0x6a, 0x30, 0xd6, 0x5d, 0xcf, 0x1e, 0x1e, 0xaf,
+	0x3a, 0xde, 0x59, 0x82, 0xdc, 0xc7, 0xff, 0x6b, 0xab, 0xeb, 0x72, 0xa6, 0xe2, 0xfe, 0x4d, 0x38,
+	0xf5, 0x93, 0x47, 0x38, 0x67, 0x82, 0x3d, 0xf0, 0x98, 0xe8, 0x43, 0xd9, 0xb5, 0x93, 0x57, 0xa6,
+	0xc3, 0x2f, 0x06, 0xa0, 0x0e, 0xba, 0xa9, 0x27, 0x1d, 0xfe, 0x3b, 0x54, 0xfd, 0x9a, 0xc1, 0xe4,
+	0xfc, 0x1c, 0xb2, 0x81, 0xaf, 0x69, 0xb6, 0x17, 0x85, 0xa0, 0x3b, 0x4a, 0xf6, 0x40, 0x6b, 0xe0,
+	0x1d, 0x50, 0xbe, 0x81, 0xc8, 0x5e, 0x30, 0x5f, 0x2f, 0xfc, 0x3c, 0x5e, 0xcd, 0x77, 0x58, 0xef,
+	0x2d, 0xf0, 0xa6, 0x30, 0xf7, 0xee, 0x6a, 0x6f, 0x5e, 0x80, 0x78, 0xf8, 0xc6, 0x44, 0xf2, 0x80,
+	0xf1, 0xe6, 0x1b, 0x3b, 0xe7, 0xdd, 0x00, 0x84, 0xb1, 0xfd, 0x32, 0x73, 0xfa, 0x5d, 0x14, 0x22,
+	0x4f, 0x71, 0x69, 0x4a, 0x7e, 0x12, 0x28, 0x9d, 0xb4, 0x73, 0xe7, 0xb4, 0x9b, 0xe3, 0x27, 0x1b,
+	0xf8, 0x6a, 0x7a, 0x70, 0x50, 0x2d, 0xc9, 0xa1, 0x9c, 0xad, 0xb8, 0xe7, 0x39, 0xfa, 0x53, 0x9e,
+	0x09, 0xc7, 0x3f, 0x92, 0xd5, 0xcf, 0x19, 0x5c, 0x9c, 0xe9, 0x27, 0x25, 0xbc, 0x20, 0x24, 0x87,
+	0x26, 0xb7, 0xf8, 0x5c, 0x6f, 0x52, 0x5d, 0xc4, 0x39, 0x73, 0xc9, 0x9c, 0xdd, 0xcb, 0xe5, 0x9c,
+	0xfd, 0x37, 0xce, 0xd5, 0x4f, 0x08, 0x17, 0x67, 0xbe, 0xc9, 0x53, 0x36, 0xda, 0x30, 0x65, 0xba,
+	0x29, 0x9b, 0xa4, 0x22, 0x04, 0x67, 0x41, 0xf0, 0xae, 0x05, 0xe1, 0x7a, 0x76, 0x4d, 0xd6, 0xf1,
+	0x52, 0x20, 0x0c, 0xa8, 0x7d, 0x16, 0x3e, 0x0f, 0xc2, 0x30, 0xd0, 0xd0, 0x93, 0x82, 0x6b, 0x7b,
+	0x39, 0xd7, 0x9b, 0xa9, 0x91, 0x15, 0x9c, 0x0b, 0x74, 0x53, 0x68, 0xc3, 0x84, 0xb1, 0xc7, 0xbe,
+	0xe2, 0x9d, 0x6d, 0xdc, 0xaa, 0xe1, 0x7c, 0xe3, 0x7d, 0x14, 0xb2, 0x40, 0x6c, 0xb3, 0x70, 0x00,
+	0x64, 0x19, 0x17, 0x1b, 0xaf, 0x3a, 0x9b, 0xb5, 0x66, 0x6b, 0x67, 0xbb, 0xb6, 0xb9, 0xd5, 0xd8,
+	0xd9, 0x6a, 0x3d, 0x6b, 0xb5, 0x5f, 0xb6, 0x0a, 0x0e, 0x29, 0x61, 0x32, 0x2d, 0x3d, 0x6e, 0xfb,
+	0xdd, 0x02, 0xaa, 0x3f, 0x18, 0x8e, 0xa8, 0x73, 0x34, 0xa2, 0xce, 0xc9, 0x88, 0xa2, 0x0f, 0x31,
+	0x45, 0x5f, 0x62, 0x8a, 0x0e, 0x63, 0x8a, 0x86, 0x31, 0x45, 0xdf, 0x63, 0x8a, 0x7e, 0xc4, 0xd4,
+	0x39, 0x89, 0x29, 0xfa, 0x38, 0xa6, 0xce, 0x70, 0x4c, 0x9d, 0xa3, 0x31, 0x75, 0x5e, 0x27, 0xbf,
+	0xce, 0xee, 0x82, 0xfd, 0x66, 0xee, 0xfc, 0x1a, 0x00, 0x73, 0x48, 0x5f, 0x3a, 0x92, 0x04, 0x00,
+	0x00,
 }
 
 func (x ExplainValue) String() string {
@@ -414,29 +417,14 @@ func (this *EncodedSubsetStats) Equal(that interface{}) bool {
 	} else if this == nil {
 		return false
 	}
-	if len(this.SamplesProcessedPerStep) != len(that1.SamplesProcessedPerStep) {
+	if !bytes.Equal(this.SamplesProcessedPerStep, that1.SamplesProcessedPerStep) {
 		return false
 	}
-	for i := range this.SamplesProcessedPerStep {
-		if this.SamplesProcessedPerStep[i] != that1.SamplesProcessedPerStep[i] {
-			return false
-		}
-	}
-	if len(this.SamplesReadIfSubsequentStep) != len(that1.SamplesReadIfSubsequentStep) {
+	if !bytes.Equal(this.SamplesReadIfSubsequentStep, that1.SamplesReadIfSubsequentStep) {
 		return false
 	}
-	for i := range this.SamplesReadIfSubsequentStep {
-		if this.SamplesReadIfSubsequentStep[i] != that1.SamplesReadIfSubsequentStep[i] {
-			return false
-		}
-	}
-	if len(this.SamplesReadIfFirstStep) != len(that1.SamplesReadIfFirstStep) {
+	if !bytes.Equal(this.SamplesReadIfFirstStep, that1.SamplesReadIfFirstStep) {
 		return false
-	}
-	for i := range this.SamplesReadIfFirstStep {
-		if this.SamplesReadIfFirstStep[i] != that1.SamplesReadIfFirstStep[i] {
-			return false
-		}
 	}
 	if len(this.SamplesPerNode) != len(that1.SamplesPerNode) {
 		return false
@@ -470,29 +458,14 @@ func (this *EncodedSamplesPerNode) Equal(that interface{}) bool {
 	if this.NodeId != that1.NodeId {
 		return false
 	}
-	if len(this.SamplesProcessedPerStep) != len(that1.SamplesProcessedPerStep) {
+	if !bytes.Equal(this.SamplesProcessedPerStep, that1.SamplesProcessedPerStep) {
 		return false
 	}
-	for i := range this.SamplesProcessedPerStep {
-		if this.SamplesProcessedPerStep[i] != that1.SamplesProcessedPerStep[i] {
-			return false
-		}
-	}
-	if len(this.SamplesReadIfSubsequentStep) != len(that1.SamplesReadIfSubsequentStep) {
+	if !bytes.Equal(this.SamplesReadIfSubsequentStep, that1.SamplesReadIfSubsequentStep) {
 		return false
 	}
-	for i := range this.SamplesReadIfSubsequentStep {
-		if this.SamplesReadIfSubsequentStep[i] != that1.SamplesReadIfSubsequentStep[i] {
-			return false
-		}
-	}
-	if len(this.SamplesReadIfFirstStep) != len(that1.SamplesReadIfFirstStep) {
+	if !bytes.Equal(this.SamplesReadIfFirstStep, that1.SamplesReadIfFirstStep) {
 		return false
-	}
-	for i := range this.SamplesReadIfFirstStep {
-		if this.SamplesReadIfFirstStep[i] != that1.SamplesReadIfFirstStep[i] {
-			return false
-		}
 	}
 	return true
 }
@@ -692,59 +665,23 @@ func (m *EncodedSubsetStats) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 		}
 	}
 	if len(m.SamplesReadIfFirstStep) > 0 {
-		dAtA4 := make([]byte, len(m.SamplesReadIfFirstStep)*10)
-		var j3 int
-		for _, num1 := range m.SamplesReadIfFirstStep {
-			num := uint64(num1)
-			for num >= 1<<7 {
-				dAtA4[j3] = uint8(uint64(num)&0x7f | 0x80)
-				num >>= 7
-				j3++
-			}
-			dAtA4[j3] = uint8(num)
-			j3++
-		}
-		i -= j3
-		copy(dAtA[i:], dAtA4[:j3])
-		i = encodeVarintTypes(dAtA, i, uint64(j3))
+		i -= len(m.SamplesReadIfFirstStep)
+		copy(dAtA[i:], m.SamplesReadIfFirstStep)
+		i = encodeVarintTypes(dAtA, i, uint64(len(m.SamplesReadIfFirstStep)))
 		i--
 		dAtA[i] = 0x1a
 	}
 	if len(m.SamplesReadIfSubsequentStep) > 0 {
-		dAtA6 := make([]byte, len(m.SamplesReadIfSubsequentStep)*10)
-		var j5 int
-		for _, num1 := range m.SamplesReadIfSubsequentStep {
-			num := uint64(num1)
-			for num >= 1<<7 {
-				dAtA6[j5] = uint8(uint64(num)&0x7f | 0x80)
-				num >>= 7
-				j5++
-			}
-			dAtA6[j5] = uint8(num)
-			j5++
-		}
-		i -= j5
-		copy(dAtA[i:], dAtA6[:j5])
-		i = encodeVarintTypes(dAtA, i, uint64(j5))
+		i -= len(m.SamplesReadIfSubsequentStep)
+		copy(dAtA[i:], m.SamplesReadIfSubsequentStep)
+		i = encodeVarintTypes(dAtA, i, uint64(len(m.SamplesReadIfSubsequentStep)))
 		i--
 		dAtA[i] = 0x12
 	}
 	if len(m.SamplesProcessedPerStep) > 0 {
-		dAtA8 := make([]byte, len(m.SamplesProcessedPerStep)*10)
-		var j7 int
-		for _, num1 := range m.SamplesProcessedPerStep {
-			num := uint64(num1)
-			for num >= 1<<7 {
-				dAtA8[j7] = uint8(uint64(num)&0x7f | 0x80)
-				num >>= 7
-				j7++
-			}
-			dAtA8[j7] = uint8(num)
-			j7++
-		}
-		i -= j7
-		copy(dAtA[i:], dAtA8[:j7])
-		i = encodeVarintTypes(dAtA, i, uint64(j7))
+		i -= len(m.SamplesProcessedPerStep)
+		copy(dAtA[i:], m.SamplesProcessedPerStep)
+		i = encodeVarintTypes(dAtA, i, uint64(len(m.SamplesProcessedPerStep)))
 		i--
 		dAtA[i] = 0xa
 	}
@@ -772,59 +709,23 @@ func (m *EncodedSamplesPerNode) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	var l int
 	_ = l
 	if len(m.SamplesReadIfFirstStep) > 0 {
-		dAtA10 := make([]byte, len(m.SamplesReadIfFirstStep)*10)
-		var j9 int
-		for _, num1 := range m.SamplesReadIfFirstStep {
-			num := uint64(num1)
-			for num >= 1<<7 {
-				dAtA10[j9] = uint8(uint64(num)&0x7f | 0x80)
-				num >>= 7
-				j9++
-			}
-			dAtA10[j9] = uint8(num)
-			j9++
-		}
-		i -= j9
-		copy(dAtA[i:], dAtA10[:j9])
-		i = encodeVarintTypes(dAtA, i, uint64(j9))
+		i -= len(m.SamplesReadIfFirstStep)
+		copy(dAtA[i:], m.SamplesReadIfFirstStep)
+		i = encodeVarintTypes(dAtA, i, uint64(len(m.SamplesReadIfFirstStep)))
 		i--
 		dAtA[i] = 0x22
 	}
 	if len(m.SamplesReadIfSubsequentStep) > 0 {
-		dAtA12 := make([]byte, len(m.SamplesReadIfSubsequentStep)*10)
-		var j11 int
-		for _, num1 := range m.SamplesReadIfSubsequentStep {
-			num := uint64(num1)
-			for num >= 1<<7 {
-				dAtA12[j11] = uint8(uint64(num)&0x7f | 0x80)
-				num >>= 7
-				j11++
-			}
-			dAtA12[j11] = uint8(num)
-			j11++
-		}
-		i -= j11
-		copy(dAtA[i:], dAtA12[:j11])
-		i = encodeVarintTypes(dAtA, i, uint64(j11))
+		i -= len(m.SamplesReadIfSubsequentStep)
+		copy(dAtA[i:], m.SamplesReadIfSubsequentStep)
+		i = encodeVarintTypes(dAtA, i, uint64(len(m.SamplesReadIfSubsequentStep)))
 		i--
 		dAtA[i] = 0x1a
 	}
 	if len(m.SamplesProcessedPerStep) > 0 {
-		dAtA14 := make([]byte, len(m.SamplesProcessedPerStep)*10)
-		var j13 int
-		for _, num1 := range m.SamplesProcessedPerStep {
-			num := uint64(num1)
-			for num >= 1<<7 {
-				dAtA14[j13] = uint8(uint64(num)&0x7f | 0x80)
-				num >>= 7
-				j13++
-			}
-			dAtA14[j13] = uint8(num)
-			j13++
-		}
-		i -= j13
-		copy(dAtA[i:], dAtA14[:j13])
-		i = encodeVarintTypes(dAtA, i, uint64(j13))
+		i -= len(m.SamplesProcessedPerStep)
+		copy(dAtA[i:], m.SamplesProcessedPerStep)
+		i = encodeVarintTypes(dAtA, i, uint64(len(m.SamplesProcessedPerStep)))
 		i--
 		dAtA[i] = 0x12
 	}
@@ -920,26 +821,17 @@ func (m *EncodedSubsetStats) Size() (n int) {
 	}
 	var l int
 	_ = l
-	if len(m.SamplesProcessedPerStep) > 0 {
-		l = 0
-		for _, e := range m.SamplesProcessedPerStep {
-			l += sovTypes(uint64(e))
-		}
-		n += 1 + sovTypes(uint64(l)) + l
+	l = len(m.SamplesProcessedPerStep)
+	if l > 0 {
+		n += 1 + l + sovTypes(uint64(l))
 	}
-	if len(m.SamplesReadIfSubsequentStep) > 0 {
-		l = 0
-		for _, e := range m.SamplesReadIfSubsequentStep {
-			l += sovTypes(uint64(e))
-		}
-		n += 1 + sovTypes(uint64(l)) + l
+	l = len(m.SamplesReadIfSubsequentStep)
+	if l > 0 {
+		n += 1 + l + sovTypes(uint64(l))
 	}
-	if len(m.SamplesReadIfFirstStep) > 0 {
-		l = 0
-		for _, e := range m.SamplesReadIfFirstStep {
-			l += sovTypes(uint64(e))
-		}
-		n += 1 + sovTypes(uint64(l)) + l
+	l = len(m.SamplesReadIfFirstStep)
+	if l > 0 {
+		n += 1 + l + sovTypes(uint64(l))
 	}
 	if len(m.SamplesPerNode) > 0 {
 		for _, e := range m.SamplesPerNode {
@@ -959,26 +851,17 @@ func (m *EncodedSamplesPerNode) Size() (n int) {
 	if m.NodeId != 0 {
 		n += 1 + sovTypes(uint64(m.NodeId))
 	}
-	if len(m.SamplesProcessedPerStep) > 0 {
-		l = 0
-		for _, e := range m.SamplesProcessedPerStep {
-			l += sovTypes(uint64(e))
-		}
-		n += 1 + sovTypes(uint64(l)) + l
+	l = len(m.SamplesProcessedPerStep)
+	if l > 0 {
+		n += 1 + l + sovTypes(uint64(l))
 	}
-	if len(m.SamplesReadIfSubsequentStep) > 0 {
-		l = 0
-		for _, e := range m.SamplesReadIfSubsequentStep {
-			l += sovTypes(uint64(e))
-		}
-		n += 1 + sovTypes(uint64(l)) + l
+	l = len(m.SamplesReadIfSubsequentStep)
+	if l > 0 {
+		n += 1 + l + sovTypes(uint64(l))
 	}
-	if len(m.SamplesReadIfFirstStep) > 0 {
-		l = 0
-		for _, e := range m.SamplesReadIfFirstStep {
-			l += sovTypes(uint64(e))
-		}
-		n += 1 + sovTypes(uint64(l)) + l
+	l = len(m.SamplesReadIfFirstStep)
+	if l > 0 {
+		n += 1 + l + sovTypes(uint64(l))
 	}
 	return n
 }
@@ -1259,233 +1142,107 @@ func (m *EncodedSubsetStats) Unmarshal(dAtA []byte) error {
 		}
 		switch fieldNum {
 		case 1:
-			if wireType == 0 {
-				var v int64
-				for shift := uint(0); ; shift += 7 {
-					if shift >= 64 {
-						return ErrIntOverflowTypes
-					}
-					if iNdEx >= l {
-						return io.ErrUnexpectedEOF
-					}
-					b := dAtA[iNdEx]
-					iNdEx++
-					v |= int64(b&0x7F) << shift
-					if b < 0x80 {
-						break
-					}
-				}
-				m.SamplesProcessedPerStep = append(m.SamplesProcessedPerStep, v)
-			} else if wireType == 2 {
-				var packedLen int
-				for shift := uint(0); ; shift += 7 {
-					if shift >= 64 {
-						return ErrIntOverflowTypes
-					}
-					if iNdEx >= l {
-						return io.ErrUnexpectedEOF
-					}
-					b := dAtA[iNdEx]
-					iNdEx++
-					packedLen |= int(b&0x7F) << shift
-					if b < 0x80 {
-						break
-					}
-				}
-				if packedLen < 0 {
-					return ErrInvalidLengthTypes
-				}
-				postIndex := iNdEx + packedLen
-				if postIndex < 0 {
-					return ErrInvalidLengthTypes
-				}
-				if postIndex > l {
-					return io.ErrUnexpectedEOF
-				}
-				var elementCount int
-				var count int
-				for _, integer := range dAtA[iNdEx:postIndex] {
-					if integer < 128 {
-						count++
-					}
-				}
-				elementCount = count
-				if elementCount != 0 && len(m.SamplesProcessedPerStep) == 0 {
-					m.SamplesProcessedPerStep = make([]int64, 0, elementCount)
-				}
-				for iNdEx < postIndex {
-					var v int64
-					for shift := uint(0); ; shift += 7 {
-						if shift >= 64 {
-							return ErrIntOverflowTypes
-						}
-						if iNdEx >= l {
-							return io.ErrUnexpectedEOF
-						}
-						b := dAtA[iNdEx]
-						iNdEx++
-						v |= int64(b&0x7F) << shift
-						if b < 0x80 {
-							break
-						}
-					}
-					m.SamplesProcessedPerStep = append(m.SamplesProcessedPerStep, v)
-				}
-			} else {
+			if wireType != 2 {
 				return fmt.Errorf("proto: wrong wireType = %d for field SamplesProcessedPerStep", wireType)
 			}
-		case 2:
-			if wireType == 0 {
-				var v int64
-				for shift := uint(0); ; shift += 7 {
-					if shift >= 64 {
-						return ErrIntOverflowTypes
-					}
-					if iNdEx >= l {
-						return io.ErrUnexpectedEOF
-					}
-					b := dAtA[iNdEx]
-					iNdEx++
-					v |= int64(b&0x7F) << shift
-					if b < 0x80 {
-						break
-					}
+			var byteLen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTypes
 				}
-				m.SamplesReadIfSubsequentStep = append(m.SamplesReadIfSubsequentStep, v)
-			} else if wireType == 2 {
-				var packedLen int
-				for shift := uint(0); ; shift += 7 {
-					if shift >= 64 {
-						return ErrIntOverflowTypes
-					}
-					if iNdEx >= l {
-						return io.ErrUnexpectedEOF
-					}
-					b := dAtA[iNdEx]
-					iNdEx++
-					packedLen |= int(b&0x7F) << shift
-					if b < 0x80 {
-						break
-					}
-				}
-				if packedLen < 0 {
-					return ErrInvalidLengthTypes
-				}
-				postIndex := iNdEx + packedLen
-				if postIndex < 0 {
-					return ErrInvalidLengthTypes
-				}
-				if postIndex > l {
+				if iNdEx >= l {
 					return io.ErrUnexpectedEOF
 				}
-				var elementCount int
-				var count int
-				for _, integer := range dAtA[iNdEx:postIndex] {
-					if integer < 128 {
-						count++
-					}
+				b := dAtA[iNdEx]
+				iNdEx++
+				byteLen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
 				}
-				elementCount = count
-				if elementCount != 0 && len(m.SamplesReadIfSubsequentStep) == 0 {
-					m.SamplesReadIfSubsequentStep = make([]int64, 0, elementCount)
-				}
-				for iNdEx < postIndex {
-					var v int64
-					for shift := uint(0); ; shift += 7 {
-						if shift >= 64 {
-							return ErrIntOverflowTypes
-						}
-						if iNdEx >= l {
-							return io.ErrUnexpectedEOF
-						}
-						b := dAtA[iNdEx]
-						iNdEx++
-						v |= int64(b&0x7F) << shift
-						if b < 0x80 {
-							break
-						}
-					}
-					m.SamplesReadIfSubsequentStep = append(m.SamplesReadIfSubsequentStep, v)
-				}
-			} else {
+			}
+			if byteLen < 0 {
+				return ErrInvalidLengthTypes
+			}
+			postIndex := iNdEx + byteLen
+			if postIndex < 0 {
+				return ErrInvalidLengthTypes
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.SamplesProcessedPerStep = append(m.SamplesProcessedPerStep[:0], dAtA[iNdEx:postIndex]...)
+			if m.SamplesProcessedPerStep == nil {
+				m.SamplesProcessedPerStep = []byte{}
+			}
+			iNdEx = postIndex
+		case 2:
+			if wireType != 2 {
 				return fmt.Errorf("proto: wrong wireType = %d for field SamplesReadIfSubsequentStep", wireType)
 			}
-		case 3:
-			if wireType == 0 {
-				var v int64
-				for shift := uint(0); ; shift += 7 {
-					if shift >= 64 {
-						return ErrIntOverflowTypes
-					}
-					if iNdEx >= l {
-						return io.ErrUnexpectedEOF
-					}
-					b := dAtA[iNdEx]
-					iNdEx++
-					v |= int64(b&0x7F) << shift
-					if b < 0x80 {
-						break
-					}
+			var byteLen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTypes
 				}
-				m.SamplesReadIfFirstStep = append(m.SamplesReadIfFirstStep, v)
-			} else if wireType == 2 {
-				var packedLen int
-				for shift := uint(0); ; shift += 7 {
-					if shift >= 64 {
-						return ErrIntOverflowTypes
-					}
-					if iNdEx >= l {
-						return io.ErrUnexpectedEOF
-					}
-					b := dAtA[iNdEx]
-					iNdEx++
-					packedLen |= int(b&0x7F) << shift
-					if b < 0x80 {
-						break
-					}
-				}
-				if packedLen < 0 {
-					return ErrInvalidLengthTypes
-				}
-				postIndex := iNdEx + packedLen
-				if postIndex < 0 {
-					return ErrInvalidLengthTypes
-				}
-				if postIndex > l {
+				if iNdEx >= l {
 					return io.ErrUnexpectedEOF
 				}
-				var elementCount int
-				var count int
-				for _, integer := range dAtA[iNdEx:postIndex] {
-					if integer < 128 {
-						count++
-					}
+				b := dAtA[iNdEx]
+				iNdEx++
+				byteLen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
 				}
-				elementCount = count
-				if elementCount != 0 && len(m.SamplesReadIfFirstStep) == 0 {
-					m.SamplesReadIfFirstStep = make([]int64, 0, elementCount)
-				}
-				for iNdEx < postIndex {
-					var v int64
-					for shift := uint(0); ; shift += 7 {
-						if shift >= 64 {
-							return ErrIntOverflowTypes
-						}
-						if iNdEx >= l {
-							return io.ErrUnexpectedEOF
-						}
-						b := dAtA[iNdEx]
-						iNdEx++
-						v |= int64(b&0x7F) << shift
-						if b < 0x80 {
-							break
-						}
-					}
-					m.SamplesReadIfFirstStep = append(m.SamplesReadIfFirstStep, v)
-				}
-			} else {
+			}
+			if byteLen < 0 {
+				return ErrInvalidLengthTypes
+			}
+			postIndex := iNdEx + byteLen
+			if postIndex < 0 {
+				return ErrInvalidLengthTypes
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.SamplesReadIfSubsequentStep = append(m.SamplesReadIfSubsequentStep[:0], dAtA[iNdEx:postIndex]...)
+			if m.SamplesReadIfSubsequentStep == nil {
+				m.SamplesReadIfSubsequentStep = []byte{}
+			}
+			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
 				return fmt.Errorf("proto: wrong wireType = %d for field SamplesReadIfFirstStep", wireType)
 			}
+			var byteLen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTypes
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				byteLen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if byteLen < 0 {
+				return ErrInvalidLengthTypes
+			}
+			postIndex := iNdEx + byteLen
+			if postIndex < 0 {
+				return ErrInvalidLengthTypes
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.SamplesReadIfFirstStep = append(m.SamplesReadIfFirstStep[:0], dAtA[iNdEx:postIndex]...)
+			if m.SamplesReadIfFirstStep == nil {
+				m.SamplesReadIfFirstStep = []byte{}
+			}
+			iNdEx = postIndex
 		case 4:
 			if wireType != 2 {
 				return fmt.Errorf("proto: wrong wireType = %d for field SamplesPerNode", wireType)
@@ -1590,233 +1347,107 @@ func (m *EncodedSamplesPerNode) Unmarshal(dAtA []byte) error {
 				}
 			}
 		case 2:
-			if wireType == 0 {
-				var v int64
-				for shift := uint(0); ; shift += 7 {
-					if shift >= 64 {
-						return ErrIntOverflowTypes
-					}
-					if iNdEx >= l {
-						return io.ErrUnexpectedEOF
-					}
-					b := dAtA[iNdEx]
-					iNdEx++
-					v |= int64(b&0x7F) << shift
-					if b < 0x80 {
-						break
-					}
-				}
-				m.SamplesProcessedPerStep = append(m.SamplesProcessedPerStep, v)
-			} else if wireType == 2 {
-				var packedLen int
-				for shift := uint(0); ; shift += 7 {
-					if shift >= 64 {
-						return ErrIntOverflowTypes
-					}
-					if iNdEx >= l {
-						return io.ErrUnexpectedEOF
-					}
-					b := dAtA[iNdEx]
-					iNdEx++
-					packedLen |= int(b&0x7F) << shift
-					if b < 0x80 {
-						break
-					}
-				}
-				if packedLen < 0 {
-					return ErrInvalidLengthTypes
-				}
-				postIndex := iNdEx + packedLen
-				if postIndex < 0 {
-					return ErrInvalidLengthTypes
-				}
-				if postIndex > l {
-					return io.ErrUnexpectedEOF
-				}
-				var elementCount int
-				var count int
-				for _, integer := range dAtA[iNdEx:postIndex] {
-					if integer < 128 {
-						count++
-					}
-				}
-				elementCount = count
-				if elementCount != 0 && len(m.SamplesProcessedPerStep) == 0 {
-					m.SamplesProcessedPerStep = make([]int64, 0, elementCount)
-				}
-				for iNdEx < postIndex {
-					var v int64
-					for shift := uint(0); ; shift += 7 {
-						if shift >= 64 {
-							return ErrIntOverflowTypes
-						}
-						if iNdEx >= l {
-							return io.ErrUnexpectedEOF
-						}
-						b := dAtA[iNdEx]
-						iNdEx++
-						v |= int64(b&0x7F) << shift
-						if b < 0x80 {
-							break
-						}
-					}
-					m.SamplesProcessedPerStep = append(m.SamplesProcessedPerStep, v)
-				}
-			} else {
+			if wireType != 2 {
 				return fmt.Errorf("proto: wrong wireType = %d for field SamplesProcessedPerStep", wireType)
 			}
-		case 3:
-			if wireType == 0 {
-				var v int64
-				for shift := uint(0); ; shift += 7 {
-					if shift >= 64 {
-						return ErrIntOverflowTypes
-					}
-					if iNdEx >= l {
-						return io.ErrUnexpectedEOF
-					}
-					b := dAtA[iNdEx]
-					iNdEx++
-					v |= int64(b&0x7F) << shift
-					if b < 0x80 {
-						break
-					}
+			var byteLen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTypes
 				}
-				m.SamplesReadIfSubsequentStep = append(m.SamplesReadIfSubsequentStep, v)
-			} else if wireType == 2 {
-				var packedLen int
-				for shift := uint(0); ; shift += 7 {
-					if shift >= 64 {
-						return ErrIntOverflowTypes
-					}
-					if iNdEx >= l {
-						return io.ErrUnexpectedEOF
-					}
-					b := dAtA[iNdEx]
-					iNdEx++
-					packedLen |= int(b&0x7F) << shift
-					if b < 0x80 {
-						break
-					}
-				}
-				if packedLen < 0 {
-					return ErrInvalidLengthTypes
-				}
-				postIndex := iNdEx + packedLen
-				if postIndex < 0 {
-					return ErrInvalidLengthTypes
-				}
-				if postIndex > l {
+				if iNdEx >= l {
 					return io.ErrUnexpectedEOF
 				}
-				var elementCount int
-				var count int
-				for _, integer := range dAtA[iNdEx:postIndex] {
-					if integer < 128 {
-						count++
-					}
+				b := dAtA[iNdEx]
+				iNdEx++
+				byteLen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
 				}
-				elementCount = count
-				if elementCount != 0 && len(m.SamplesReadIfSubsequentStep) == 0 {
-					m.SamplesReadIfSubsequentStep = make([]int64, 0, elementCount)
-				}
-				for iNdEx < postIndex {
-					var v int64
-					for shift := uint(0); ; shift += 7 {
-						if shift >= 64 {
-							return ErrIntOverflowTypes
-						}
-						if iNdEx >= l {
-							return io.ErrUnexpectedEOF
-						}
-						b := dAtA[iNdEx]
-						iNdEx++
-						v |= int64(b&0x7F) << shift
-						if b < 0x80 {
-							break
-						}
-					}
-					m.SamplesReadIfSubsequentStep = append(m.SamplesReadIfSubsequentStep, v)
-				}
-			} else {
+			}
+			if byteLen < 0 {
+				return ErrInvalidLengthTypes
+			}
+			postIndex := iNdEx + byteLen
+			if postIndex < 0 {
+				return ErrInvalidLengthTypes
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.SamplesProcessedPerStep = append(m.SamplesProcessedPerStep[:0], dAtA[iNdEx:postIndex]...)
+			if m.SamplesProcessedPerStep == nil {
+				m.SamplesProcessedPerStep = []byte{}
+			}
+			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
 				return fmt.Errorf("proto: wrong wireType = %d for field SamplesReadIfSubsequentStep", wireType)
 			}
-		case 4:
-			if wireType == 0 {
-				var v int64
-				for shift := uint(0); ; shift += 7 {
-					if shift >= 64 {
-						return ErrIntOverflowTypes
-					}
-					if iNdEx >= l {
-						return io.ErrUnexpectedEOF
-					}
-					b := dAtA[iNdEx]
-					iNdEx++
-					v |= int64(b&0x7F) << shift
-					if b < 0x80 {
-						break
-					}
+			var byteLen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTypes
 				}
-				m.SamplesReadIfFirstStep = append(m.SamplesReadIfFirstStep, v)
-			} else if wireType == 2 {
-				var packedLen int
-				for shift := uint(0); ; shift += 7 {
-					if shift >= 64 {
-						return ErrIntOverflowTypes
-					}
-					if iNdEx >= l {
-						return io.ErrUnexpectedEOF
-					}
-					b := dAtA[iNdEx]
-					iNdEx++
-					packedLen |= int(b&0x7F) << shift
-					if b < 0x80 {
-						break
-					}
-				}
-				if packedLen < 0 {
-					return ErrInvalidLengthTypes
-				}
-				postIndex := iNdEx + packedLen
-				if postIndex < 0 {
-					return ErrInvalidLengthTypes
-				}
-				if postIndex > l {
+				if iNdEx >= l {
 					return io.ErrUnexpectedEOF
 				}
-				var elementCount int
-				var count int
-				for _, integer := range dAtA[iNdEx:postIndex] {
-					if integer < 128 {
-						count++
-					}
+				b := dAtA[iNdEx]
+				iNdEx++
+				byteLen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
 				}
-				elementCount = count
-				if elementCount != 0 && len(m.SamplesReadIfFirstStep) == 0 {
-					m.SamplesReadIfFirstStep = make([]int64, 0, elementCount)
-				}
-				for iNdEx < postIndex {
-					var v int64
-					for shift := uint(0); ; shift += 7 {
-						if shift >= 64 {
-							return ErrIntOverflowTypes
-						}
-						if iNdEx >= l {
-							return io.ErrUnexpectedEOF
-						}
-						b := dAtA[iNdEx]
-						iNdEx++
-						v |= int64(b&0x7F) << shift
-						if b < 0x80 {
-							break
-						}
-					}
-					m.SamplesReadIfFirstStep = append(m.SamplesReadIfFirstStep, v)
-				}
-			} else {
+			}
+			if byteLen < 0 {
+				return ErrInvalidLengthTypes
+			}
+			postIndex := iNdEx + byteLen
+			if postIndex < 0 {
+				return ErrInvalidLengthTypes
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.SamplesReadIfSubsequentStep = append(m.SamplesReadIfSubsequentStep[:0], dAtA[iNdEx:postIndex]...)
+			if m.SamplesReadIfSubsequentStep == nil {
+				m.SamplesReadIfSubsequentStep = []byte{}
+			}
+			iNdEx = postIndex
+		case 4:
+			if wireType != 2 {
 				return fmt.Errorf("proto: wrong wireType = %d for field SamplesReadIfFirstStep", wireType)
 			}
+			var byteLen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowTypes
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				byteLen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if byteLen < 0 {
+				return ErrInvalidLengthTypes
+			}
+			postIndex := iNdEx + byteLen
+			if postIndex < 0 {
+				return ErrInvalidLengthTypes
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.SamplesReadIfFirstStep = append(m.SamplesReadIfFirstStep[:0], dAtA[iNdEx:postIndex]...)
+			if m.SamplesReadIfFirstStep == nil {
+				m.SamplesReadIfFirstStep = []byte{}
+			}
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := skipTypes(dAtA[iNdEx:])

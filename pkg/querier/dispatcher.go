@@ -623,8 +623,8 @@ func (o *evaluationObserver) EvaluationCompleted(ctx context.Context, evaluator 
 	}
 
 	defer func() {
-		// The EncodedOperatorEvaluationStats instances may share pooled memory with the original OperatorEvaluationStats
-		// instances, so we can't close them until the message below is marshalled.
+		// populateStats reads the OperatorEvaluationStats instances while the message below is built.
+		// Close them only after populateStats returns.
 		for _, s := range nodeInfo {
 			s.Stats.Close()
 		}

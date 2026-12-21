@@ -9,12 +9,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"math/bits"
 	"slices"
 	"unsafe"
 
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/util/annotations"
 	promstats "github.com/prometheus/prometheus/util/stats"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/util/limiter"
@@ -532,9 +535,82 @@ func sum(s []int64) int64 {
 	return sum
 }
 
+// PackedInt64s holds int64 values as varints. It is the payload of a packed `repeated int64` protobuf field, without the tag and the length.
+// A varint takes 1 byte for a value from 0 to 127, and 10 bytes for a negative value. An []int64 takes 8 bytes for each value.
+// len, range and index give bytes, not values. PackInt64s always returns complete varints. Unmarshal copies the bytes and does not check them.
+// Only decode checks them: it rejects a varint count that is not the step count of the time range, a truncated last varint, and a varint that overflows 64 bits.
+type PackedInt64s []byte
+
+// PackInt64s returns values as varints.
+func PackInt64s(values ...int64) PackedInt64s {
+	if len(values) == 0 {
+		return nil
+	}
+
+	size := 0
+	for _, v := range values {
+		size += (bits.Len64(uint64(v)|1) + 6) / 7
+	}
+
+	packed := make(PackedInt64s, size)
+	i := 0
+	for _, v := range values {
+		u := uint64(v)
+		for u >= 0x80 {
+			packed[i] = byte(u) | 0x80
+			u >>= 7
+			i++
+		}
+		packed[i] = byte(u)
+		i++
+	}
+
+	return packed
+}
+
+// decode unpacks p into a slice of stepCount values from Int64SlicePool.
+// name identifies the values in errors.
+func (p PackedInt64s) decode(name string, stepCount int, memoryConsumptionTracker *limiter.MemoryConsumptionTracker) ([]int64, error) {
+	// The last byte of each varint is the only byte with the most significant bit clear.
+	count := 0
+	for _, b := range p {
+		if b < 0x80 {
+			count++
+		}
+	}
+
+	if count != stepCount {
+		return nil, fmt.Errorf("number of '%s' steps in encoded form (%d) does not match expected (%d)", name, count, stepCount)
+	}
+
+	if len(p) > 0 && p[len(p)-1] >= 0x80 {
+		// The last bytes are the start of a varint that has no last byte.
+		return nil, fmt.Errorf("could not read '%s' steps in encoded form: %w", name, io.ErrUnexpectedEOF)
+	}
+
+	values, err := Int64SlicePool.Get(stepCount, memoryConsumptionTracker)
+	if err != nil {
+		return nil, err
+	}
+
+	values = values[:stepCount]
+	for i := range values {
+		v, n := protowire.ConsumeVarint(p)
+		if n < 0 {
+			// After the checks above, the only failure is a varint that overflows 64 bits.
+			Int64SlicePool.Put(&values, memoryConsumptionTracker)
+			return nil, fmt.Errorf("could not read '%s' steps in encoded form: varint overflows 64 bits", name)
+		}
+
+		values[i] = int64(v)
+		p = p[n:]
+	}
+
+	return values, nil
+}
+
 // Encode returns the encoded form of this instance, suitable for serialization.
-// The encoded form may share memory with this instance, and so may be modified
-// if this instance is modified, and becomes invalid when this instance is closed.
+// The encoded form is a copy, and does not share memory with this instance.
 func (s *OperatorEvaluationStats) Encode() EncodedOperatorEvaluationStats {
 	encoded := EncodedOperatorEvaluationStats{
 		TimeRange: s.timeRange.Encode(),
@@ -573,6 +649,7 @@ func (e *EncodedOperatorEvaluationStats) Decode(ctx context.Context, memoryConsu
 		for _, encodedSubset := range e.Subsets {
 			decodedSubset, err := encodedSubset.decode(timeRange, memoryConsumptionTracker)
 			if err != nil {
+				decoded.Close()
 				return nil, err
 			}
 
@@ -860,75 +937,71 @@ func (s *subsetStats) Encode() EncodedSubsetStats {
 		for nodeId, values := range s.samplesPerNode {
 			samplesPerNode = append(samplesPerNode, EncodedSamplesPerNode{
 				NodeId:                      nodeId,
-				SamplesProcessedPerStep:     values.samplesProcessedPerStep,
-				SamplesReadIfSubsequentStep: values.samplesReadIfSubsequentStep,
-				SamplesReadIfFirstStep:      values.samplesReadIfFirstStep,
+				SamplesProcessedPerStep:     PackInt64s(values.samplesProcessedPerStep...),
+				SamplesReadIfSubsequentStep: PackInt64s(values.samplesReadIfSubsequentStep...),
+				SamplesReadIfFirstStep:      PackInt64s(values.samplesReadIfFirstStep...),
 			})
 		}
 	}
 
 	return EncodedSubsetStats{
-		SamplesProcessedPerStep:     s.samplesProcessedPerStep,
-		SamplesReadIfSubsequentStep: s.samplesReadIfSubsequentStep,
-		SamplesReadIfFirstStep:      s.samplesReadIfFirstStep,
+		SamplesProcessedPerStep:     PackInt64s(s.samplesProcessedPerStep...),
+		SamplesReadIfSubsequentStep: PackInt64s(s.samplesReadIfSubsequentStep...),
+		SamplesReadIfFirstStep:      PackInt64s(s.samplesReadIfFirstStep...),
 		SamplesPerNode:              samplesPerNode,
 	}
 }
 
 func (e *EncodedSubsetStats) decode(timeRange QueryTimeRange, memoryConsumptionTracker *limiter.MemoryConsumptionTracker) (*subsetStats, error) {
-	if len(e.SamplesProcessedPerStep) != timeRange.StepCount {
-		return nil, fmt.Errorf("number of 'samples processed' steps in encoded form (%d) does not match expected (%d)", len(e.SamplesProcessedPerStep), timeRange.StepCount)
+	s := &subsetStats{
+		samplesPerNode:           make(map[int64]*nodeSamples, len(e.SamplesPerNode)),
+		stepCount:                timeRange.StepCount,
+		memoryConsumptionTracker: memoryConsumptionTracker,
 	}
 
-	if len(e.SamplesReadIfSubsequentStep) != timeRange.StepCount {
-		return nil, fmt.Errorf("number of 'samples read if subsequent step' steps in encoded form (%d) does not match expected (%d)", len(e.SamplesReadIfSubsequentStep), timeRange.StepCount)
-	}
-
-	if len(e.SamplesReadIfFirstStep) != timeRange.StepCount {
-		return nil, fmt.Errorf("number of 'samples read if first step' steps in encoded form (%d) does not match expected (%d)", len(e.SamplesReadIfFirstStep), timeRange.StepCount)
-	}
-
-	if err := memoryConsumptionTracker.IncreaseMemoryConsumption(uint64(cap(e.SamplesProcessedPerStep)+cap(e.SamplesReadIfSubsequentStep)+cap(e.SamplesReadIfFirstStep))*Int64Size, limiter.Int64Slices); err != nil {
+	samples, err := decodeNodeSamples(e.SamplesProcessedPerStep, e.SamplesReadIfSubsequentStep, e.SamplesReadIfFirstStep, s.stepCount, memoryConsumptionTracker)
+	s.samplesProcessedPerStep = samples.samplesProcessedPerStep
+	s.samplesReadIfSubsequentStep = samples.samplesReadIfSubsequentStep
+	s.samplesReadIfFirstStep = samples.samplesReadIfFirstStep
+	if err != nil {
+		s.Close()
 		return nil, err
 	}
 
-	samplesPerNode := make(map[int64]*nodeSamples, len(e.SamplesPerNode))
 	for _, node := range e.SamplesPerNode {
-		if len(node.SamplesProcessedPerStep) != timeRange.StepCount {
-			return nil, fmt.Errorf("number of 'samples processed' steps in encoded form (%d) does not match expected (%d)", len(node.SamplesProcessedPerStep), timeRange.StepCount)
-		}
-
-		if len(node.SamplesReadIfSubsequentStep) != timeRange.StepCount {
-			return nil, fmt.Errorf("number of 'samples read if subsequent step' steps in encoded form (%d) does not match expected (%d)", len(node.SamplesReadIfSubsequentStep), timeRange.StepCount)
-		}
-
-		if len(node.SamplesReadIfFirstStep) != timeRange.StepCount {
-			return nil, fmt.Errorf("number of 'samples read if first step' steps in encoded form (%d) does not match expected (%d)", len(node.SamplesReadIfFirstStep), timeRange.StepCount)
-		}
-
-		if _, ok := samplesPerNode[node.NodeId]; ok {
+		if _, ok := s.samplesPerNode[node.NodeId]; ok {
+			s.Close()
 			return nil, fmt.Errorf("duplicate entry for per-node stats in encoded form for node ID %d", node.NodeId)
 		}
 
-		if err := memoryConsumptionTracker.IncreaseMemoryConsumption(uint64(cap(node.SamplesProcessedPerStep)+cap(node.SamplesReadIfSubsequentStep)+cap(node.SamplesReadIfFirstStep))*Int64Size, limiter.Int64Slices); err != nil {
+		// Add the node before the error check. Close then returns the slices that decodeNodeSamples took from the pool.
+		samples, err := decodeNodeSamples(node.SamplesProcessedPerStep, node.SamplesReadIfSubsequentStep, node.SamplesReadIfFirstStep, s.stepCount, memoryConsumptionTracker)
+		s.samplesPerNode[node.NodeId] = samples
+		if err != nil {
+			s.Close()
 			return nil, err
-		}
-
-		samplesPerNode[node.NodeId] = &nodeSamples{
-			samplesProcessedPerStep:     node.SamplesProcessedPerStep,
-			samplesReadIfSubsequentStep: node.SamplesReadIfSubsequentStep,
-			samplesReadIfFirstStep:      node.SamplesReadIfFirstStep,
 		}
 	}
 
-	return &subsetStats{
-		samplesProcessedPerStep:     e.SamplesProcessedPerStep,
-		samplesReadIfSubsequentStep: e.SamplesReadIfSubsequentStep,
-		samplesReadIfFirstStep:      e.SamplesReadIfFirstStep,
-		samplesPerNode:              samplesPerNode,
-		stepCount:                   timeRange.StepCount,
-		memoryConsumptionTracker:    memoryConsumptionTracker,
-	}, nil
+	return s, nil
+}
+
+// decodeNodeSamples unpacks the three arrays of a subset or a node into slices from Int64SlicePool.
+// If it returns an error, the returned instance holds the slices that it unpacked, for the caller to return to the pool.
+func decodeNodeSamples(samplesProcessedPerStep, samplesReadIfSubsequentStep, samplesReadIfFirstStep PackedInt64s, stepCount int, memoryConsumptionTracker *limiter.MemoryConsumptionTracker) (*nodeSamples, error) {
+	samples := &nodeSamples{}
+	var err error
+
+	if samples.samplesProcessedPerStep, err = samplesProcessedPerStep.decode("samples processed", stepCount, memoryConsumptionTracker); err != nil {
+		return samples, err
+	}
+
+	if samples.samplesReadIfSubsequentStep, err = samplesReadIfSubsequentStep.decode("samples read if subsequent step", stepCount, memoryConsumptionTracker); err != nil {
+		return samples, err
+	}
+
+	samples.samplesReadIfFirstStep, err = samplesReadIfFirstStep.decode("samples read if first step", stepCount, memoryConsumptionTracker)
+	return samples, err
 }
 
 func (s *subsetStats) Close() {

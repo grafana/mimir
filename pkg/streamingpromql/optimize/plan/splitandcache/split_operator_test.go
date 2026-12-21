@@ -43,9 +43,9 @@ func TestSplitOperator(t *testing.T) {
 				{
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{0, 0, 0},
-							SamplesReadIfSubsequentStep: []int64{0, 0, 0},
-							SamplesReadIfFirstStep:      []int64{0, 0, 0},
+							SamplesProcessedPerStep:     types.PackInt64s(0, 0, 0),
+							SamplesReadIfSubsequentStep: types.PackInt64s(0, 0, 0),
+							SamplesReadIfFirstStep:      types.PackInt64s(0, 0, 0),
 						},
 						TimeRange: firstRangeTimeRange.Encode(),
 					},
@@ -53,9 +53,9 @@ func TestSplitOperator(t *testing.T) {
 				{
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{0, 0, 0},
-							SamplesReadIfSubsequentStep: []int64{0, 0, 0},
-							SamplesReadIfFirstStep:      []int64{0, 0, 0},
+							SamplesProcessedPerStep:     types.PackInt64s(0, 0, 0),
+							SamplesReadIfSubsequentStep: types.PackInt64s(0, 0, 0),
+							SamplesReadIfFirstStep:      types.PackInt64s(0, 0, 0),
 						},
 						TimeRange: secondRangeTimeRange.Encode(),
 					},
@@ -63,9 +63,9 @@ func TestSplitOperator(t *testing.T) {
 				{
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{0, 0, 0},
-							SamplesReadIfSubsequentStep: []int64{0, 0, 0},
-							SamplesReadIfFirstStep:      []int64{0, 0, 0},
+							SamplesProcessedPerStep:     types.PackInt64s(0, 0, 0),
+							SamplesReadIfSubsequentStep: types.PackInt64s(0, 0, 0),
+							SamplesReadIfFirstStep:      types.PackInt64s(0, 0, 0),
 						},
 						TimeRange: thirdRangeTimeRange.Encode(),
 					},
@@ -74,9 +74,9 @@ func TestSplitOperator(t *testing.T) {
 			expectedData: testSeriesSet{},
 			expectedStats: types.EncodedOperatorEvaluationStats{
 				AllSeries: types.EncodedSubsetStats{
-					SamplesProcessedPerStep:     []int64{0, 0, 0, 0, 0, 0, 0, 0, 0},
-					SamplesReadIfSubsequentStep: []int64{0, 0, 0, 0, 0, 0, 0, 0, 0},
-					SamplesReadIfFirstStep:      []int64{0, 0, 0, 0, 0, 0, 0, 0, 0},
+					SamplesProcessedPerStep:     types.PackInt64s(0, 0, 0, 0, 0, 0, 0, 0, 0),
+					SamplesReadIfSubsequentStep: types.PackInt64s(0, 0, 0, 0, 0, 0, 0, 0, 0),
+					SamplesReadIfFirstStep:      types.PackInt64s(0, 0, 0, 0, 0, 0, 0, 0, 0),
 				},
 				TimeRange: threeRangeCaseOverallTimeRange.Encode(),
 			},
@@ -100,9 +100,9 @@ func TestSplitOperator(t *testing.T) {
 					},
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{1, 2, 3},
-							SamplesReadIfSubsequentStep: []int64{4, 5, 6},
-							SamplesReadIfFirstStep:      []int64{7, 8, 9},
+							SamplesProcessedPerStep:     types.PackInt64s(1, 2, 3),
+							SamplesReadIfSubsequentStep: types.PackInt64s(4, 5, 6),
+							SamplesReadIfFirstStep:      types.PackInt64s(7, 8, 9),
 						},
 						TimeRange: firstRangeTimeRange.Encode(),
 					},
@@ -124,9 +124,9 @@ func TestSplitOperator(t *testing.T) {
 					},
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{11, 12, 13},
-							SamplesReadIfSubsequentStep: []int64{14, 15, 16},
-							SamplesReadIfFirstStep:      []int64{17, 18, 19},
+							SamplesProcessedPerStep:     types.PackInt64s(11, 12, 13),
+							SamplesReadIfSubsequentStep: types.PackInt64s(14, 15, 16),
+							SamplesReadIfFirstStep:      types.PackInt64s(17, 18, 19),
 						},
 						TimeRange: secondRangeTimeRange.Encode(),
 					},
@@ -148,9 +148,9 @@ func TestSplitOperator(t *testing.T) {
 					},
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{21, 22, 23},
-							SamplesReadIfSubsequentStep: []int64{24, 25, 26},
-							SamplesReadIfFirstStep:      []int64{27, 28, 29},
+							SamplesProcessedPerStep:     types.PackInt64s(21, 22, 23),
+							SamplesReadIfSubsequentStep: types.PackInt64s(24, 25, 26),
+							SamplesReadIfFirstStep:      types.PackInt64s(27, 28, 29),
 						},
 						TimeRange: thirdRangeTimeRange.Encode(),
 					},
@@ -172,9 +172,9 @@ func TestSplitOperator(t *testing.T) {
 			},
 			expectedStats: types.EncodedOperatorEvaluationStats{
 				AllSeries: types.EncodedSubsetStats{
-					SamplesProcessedPerStep:     []int64{1, 2, 3, 11, 12, 13, 21, 22, 23},
-					SamplesReadIfSubsequentStep: []int64{4, 5, 6, 14, 15, 16, 24, 25, 26},
-					SamplesReadIfFirstStep:      []int64{7, 8, 9, 17, 18, 19, 27, 28, 29},
+					SamplesProcessedPerStep:     types.PackInt64s(1, 2, 3, 11, 12, 13, 21, 22, 23),
+					SamplesReadIfSubsequentStep: types.PackInt64s(4, 5, 6, 14, 15, 16, 24, 25, 26),
+					SamplesReadIfFirstStep:      types.PackInt64s(7, 8, 9, 17, 18, 19, 27, 28, 29),
 				},
 				TimeRange: threeRangeCaseOverallTimeRange.Encode(),
 			},
@@ -198,9 +198,9 @@ func TestSplitOperator(t *testing.T) {
 					},
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{1, 2, 3},
-							SamplesReadIfSubsequentStep: []int64{4, 5, 6},
-							SamplesReadIfFirstStep:      []int64{7, 8, 9},
+							SamplesProcessedPerStep:     types.PackInt64s(1, 2, 3),
+							SamplesReadIfSubsequentStep: types.PackInt64s(4, 5, 6),
+							SamplesReadIfFirstStep:      types.PackInt64s(7, 8, 9),
 						},
 						TimeRange: firstRangeTimeRange.Encode(),
 					},
@@ -222,9 +222,9 @@ func TestSplitOperator(t *testing.T) {
 					},
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{11, 12, 13},
-							SamplesReadIfSubsequentStep: []int64{14, 15, 16},
-							SamplesReadIfFirstStep:      []int64{17, 18, 19},
+							SamplesProcessedPerStep:     types.PackInt64s(11, 12, 13),
+							SamplesReadIfSubsequentStep: types.PackInt64s(14, 15, 16),
+							SamplesReadIfFirstStep:      types.PackInt64s(17, 18, 19),
 						},
 						TimeRange: secondRangeTimeRange.Encode(),
 					},
@@ -246,9 +246,9 @@ func TestSplitOperator(t *testing.T) {
 					},
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{21, 22, 23},
-							SamplesReadIfSubsequentStep: []int64{24, 25, 26},
-							SamplesReadIfFirstStep:      []int64{27, 28, 29},
+							SamplesProcessedPerStep:     types.PackInt64s(21, 22, 23),
+							SamplesReadIfSubsequentStep: types.PackInt64s(24, 25, 26),
+							SamplesReadIfFirstStep:      types.PackInt64s(27, 28, 29),
 						},
 						TimeRange: thirdRangeTimeRange.Encode(),
 					},
@@ -294,9 +294,9 @@ func TestSplitOperator(t *testing.T) {
 			},
 			expectedStats: types.EncodedOperatorEvaluationStats{
 				AllSeries: types.EncodedSubsetStats{
-					SamplesProcessedPerStep:     []int64{1, 2, 3, 11, 12, 13, 21, 22, 23},
-					SamplesReadIfSubsequentStep: []int64{4, 5, 6, 14, 15, 16, 24, 25, 26},
-					SamplesReadIfFirstStep:      []int64{7, 8, 9, 17, 18, 19, 27, 28, 29},
+					SamplesProcessedPerStep:     types.PackInt64s(1, 2, 3, 11, 12, 13, 21, 22, 23),
+					SamplesReadIfSubsequentStep: types.PackInt64s(4, 5, 6, 14, 15, 16, 24, 25, 26),
+					SamplesReadIfFirstStep:      types.PackInt64s(7, 8, 9, 17, 18, 19, 27, 28, 29),
 				},
 				TimeRange: threeRangeCaseOverallTimeRange.Encode(),
 			},
@@ -320,9 +320,9 @@ func TestSplitOperator(t *testing.T) {
 					},
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{1, 2, 3},
-							SamplesReadIfSubsequentStep: []int64{4, 5, 6},
-							SamplesReadIfFirstStep:      []int64{7, 8, 9},
+							SamplesProcessedPerStep:     types.PackInt64s(1, 2, 3),
+							SamplesReadIfSubsequentStep: types.PackInt64s(4, 5, 6),
+							SamplesReadIfFirstStep:      types.PackInt64s(7, 8, 9),
 						},
 						TimeRange: firstRangeTimeRange.Encode(),
 					},
@@ -340,9 +340,9 @@ func TestSplitOperator(t *testing.T) {
 					},
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{11, 12, 13},
-							SamplesReadIfSubsequentStep: []int64{14, 15, 16},
-							SamplesReadIfFirstStep:      []int64{17, 18, 19},
+							SamplesProcessedPerStep:     types.PackInt64s(11, 12, 13),
+							SamplesReadIfSubsequentStep: types.PackInt64s(14, 15, 16),
+							SamplesReadIfFirstStep:      types.PackInt64s(17, 18, 19),
 						},
 						TimeRange: secondRangeTimeRange.Encode(),
 					},
@@ -364,9 +364,9 @@ func TestSplitOperator(t *testing.T) {
 					},
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{21, 22, 23},
-							SamplesReadIfSubsequentStep: []int64{24, 25, 26},
-							SamplesReadIfFirstStep:      []int64{27, 28, 29},
+							SamplesProcessedPerStep:     types.PackInt64s(21, 22, 23),
+							SamplesReadIfSubsequentStep: types.PackInt64s(24, 25, 26),
+							SamplesReadIfFirstStep:      types.PackInt64s(27, 28, 29),
 						},
 						TimeRange: thirdRangeTimeRange.Encode(),
 					},
@@ -396,9 +396,9 @@ func TestSplitOperator(t *testing.T) {
 			},
 			expectedStats: types.EncodedOperatorEvaluationStats{
 				AllSeries: types.EncodedSubsetStats{
-					SamplesProcessedPerStep:     []int64{1, 2, 3, 11, 12, 13, 21, 22, 23},
-					SamplesReadIfSubsequentStep: []int64{4, 5, 6, 14, 15, 16, 24, 25, 26},
-					SamplesReadIfFirstStep:      []int64{7, 8, 9, 17, 18, 19, 27, 28, 29},
+					SamplesProcessedPerStep:     types.PackInt64s(1, 2, 3, 11, 12, 13, 21, 22, 23),
+					SamplesReadIfSubsequentStep: types.PackInt64s(4, 5, 6, 14, 15, 16, 24, 25, 26),
+					SamplesReadIfFirstStep:      types.PackInt64s(7, 8, 9, 17, 18, 19, 27, 28, 29),
 				},
 				TimeRange: threeRangeCaseOverallTimeRange.Encode(),
 			},
@@ -422,9 +422,9 @@ func TestSplitOperator(t *testing.T) {
 					},
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{1, 2, 3},
-							SamplesReadIfSubsequentStep: []int64{4, 5, 6},
-							SamplesReadIfFirstStep:      []int64{7, 8, 9},
+							SamplesProcessedPerStep:     types.PackInt64s(1, 2, 3),
+							SamplesReadIfSubsequentStep: types.PackInt64s(4, 5, 6),
+							SamplesReadIfFirstStep:      types.PackInt64s(7, 8, 9),
 						},
 						TimeRange: firstRangeTimeRange.Encode(),
 					},
@@ -446,9 +446,9 @@ func TestSplitOperator(t *testing.T) {
 					},
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{10},
-							SamplesReadIfSubsequentStep: []int64{11},
-							SamplesReadIfFirstStep:      []int64{12},
+							SamplesProcessedPerStep:     types.PackInt64s(10),
+							SamplesReadIfSubsequentStep: types.PackInt64s(11),
+							SamplesReadIfFirstStep:      types.PackInt64s(12),
 						},
 						TimeRange: singleStepRangeTimeRange.Encode(),
 					},
@@ -474,9 +474,9 @@ func TestSplitOperator(t *testing.T) {
 			},
 			expectedStats: types.EncodedOperatorEvaluationStats{
 				AllSeries: types.EncodedSubsetStats{
-					SamplesProcessedPerStep:     []int64{1, 2, 3, 10},
-					SamplesReadIfSubsequentStep: []int64{4, 5, 6, 11},
-					SamplesReadIfFirstStep:      []int64{7, 8, 9, 12},
+					SamplesProcessedPerStep:     types.PackInt64s(1, 2, 3, 10),
+					SamplesReadIfSubsequentStep: types.PackInt64s(4, 5, 6, 11),
+					SamplesReadIfFirstStep:      types.PackInt64s(7, 8, 9, 12),
 				},
 				TimeRange: overallTimeRangeForSingleStepCase.Encode(),
 			},
@@ -501,9 +501,9 @@ func TestSplitOperator(t *testing.T) {
 					},
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{1, 2, 3},
-							SamplesReadIfSubsequentStep: []int64{4, 5, 6},
-							SamplesReadIfFirstStep:      []int64{7, 8, 9},
+							SamplesProcessedPerStep:     types.PackInt64s(1, 2, 3),
+							SamplesReadIfSubsequentStep: types.PackInt64s(4, 5, 6),
+							SamplesReadIfFirstStep:      types.PackInt64s(7, 8, 9),
 						},
 						TimeRange: firstRangeTimeRange.Encode(),
 					},
@@ -526,9 +526,9 @@ func TestSplitOperator(t *testing.T) {
 					},
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{11, 12, 13},
-							SamplesReadIfSubsequentStep: []int64{14, 15, 16},
-							SamplesReadIfFirstStep:      []int64{17, 18, 19},
+							SamplesProcessedPerStep:     types.PackInt64s(11, 12, 13),
+							SamplesReadIfSubsequentStep: types.PackInt64s(14, 15, 16),
+							SamplesReadIfFirstStep:      types.PackInt64s(17, 18, 19),
 						},
 						TimeRange: secondRangeTimeRange.Encode(),
 					},
@@ -551,9 +551,9 @@ func TestSplitOperator(t *testing.T) {
 			},
 			expectedStats: types.EncodedOperatorEvaluationStats{
 				AllSeries: types.EncodedSubsetStats{
-					SamplesProcessedPerStep:     []int64{1, 2, 3, 11, 12, 13},
-					SamplesReadIfSubsequentStep: []int64{4, 5, 6, 14, 15, 16},
-					SamplesReadIfFirstStep:      []int64{7, 8, 9, 17, 18, 19},
+					SamplesProcessedPerStep:     types.PackInt64s(1, 2, 3, 11, 12, 13),
+					SamplesReadIfSubsequentStep: types.PackInt64s(4, 5, 6, 14, 15, 16),
+					SamplesReadIfFirstStep:      types.PackInt64s(7, 8, 9, 17, 18, 19),
 				},
 				TimeRange: twoRangeCaseOverallTimeRange.Encode(),
 			},
@@ -563,9 +563,9 @@ func TestSplitOperator(t *testing.T) {
 				{
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{0, 0, 0},
-							SamplesReadIfSubsequentStep: []int64{0, 0, 0},
-							SamplesReadIfFirstStep:      []int64{0, 0, 0},
+							SamplesProcessedPerStep:     types.PackInt64s(0, 0, 0),
+							SamplesReadIfSubsequentStep: types.PackInt64s(0, 0, 0),
+							SamplesReadIfFirstStep:      types.PackInt64s(0, 0, 0),
 						},
 						TimeRange: firstRangeTimeRange.Encode(),
 					},
@@ -574,9 +574,9 @@ func TestSplitOperator(t *testing.T) {
 				{
 					stats: types.EncodedOperatorEvaluationStats{
 						AllSeries: types.EncodedSubsetStats{
-							SamplesProcessedPerStep:     []int64{0, 0, 0},
-							SamplesReadIfSubsequentStep: []int64{0, 0, 0},
-							SamplesReadIfFirstStep:      []int64{0, 0, 0},
+							SamplesProcessedPerStep:     types.PackInt64s(0, 0, 0),
+							SamplesReadIfSubsequentStep: types.PackInt64s(0, 0, 0),
+							SamplesReadIfFirstStep:      types.PackInt64s(0, 0, 0),
 						},
 						TimeRange: secondRangeTimeRange.Encode(),
 					},
@@ -586,9 +586,9 @@ func TestSplitOperator(t *testing.T) {
 			expectedData: testSeriesSet{},
 			expectedStats: types.EncodedOperatorEvaluationStats{
 				AllSeries: types.EncodedSubsetStats{
-					SamplesProcessedPerStep:     []int64{0, 0, 0, 0, 0, 0},
-					SamplesReadIfSubsequentStep: []int64{0, 0, 0, 0, 0, 0},
-					SamplesReadIfFirstStep:      []int64{0, 0, 0, 0, 0, 0},
+					SamplesProcessedPerStep:     types.PackInt64s(0, 0, 0, 0, 0, 0),
+					SamplesReadIfSubsequentStep: types.PackInt64s(0, 0, 0, 0, 0, 0),
+					SamplesReadIfFirstStep:      types.PackInt64s(0, 0, 0, 0, 0, 0),
 				},
 				TimeRange: twoRangeCaseOverallTimeRange.Encode(),
 			},

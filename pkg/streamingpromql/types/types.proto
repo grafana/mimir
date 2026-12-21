@@ -17,17 +17,17 @@ message EncodedOperatorEvaluationStats {
 }
 
 message EncodedSubsetStats {
-  repeated int64 samplesProcessedPerStep = 1;
-  repeated int64 samplesReadIfSubsequentStep = 2;
-  repeated int64 samplesReadIfFirstStep = 3;
+  bytes samplesProcessedPerStep = 1 [(gogoproto.casttype) = "PackedInt64s"];
+  bytes samplesReadIfSubsequentStep = 2 [(gogoproto.casttype) = "PackedInt64s"];
+  bytes samplesReadIfFirstStep = 3 [(gogoproto.casttype) = "PackedInt64s"];
   repeated EncodedSamplesPerNode samplesPerNode = 4 [(gogoproto.nullable) = false];
 }
 
 message EncodedSamplesPerNode {
   int64 nodeId = 1;
-  repeated int64 samplesProcessedPerStep = 2;
-  repeated int64 samplesReadIfSubsequentStep = 3;
-  repeated int64 samplesReadIfFirstStep = 4;
+  bytes samplesProcessedPerStep = 2 [(gogoproto.casttype) = "PackedInt64s"];
+  bytes samplesReadIfSubsequentStep = 3 [(gogoproto.casttype) = "PackedInt64s"];
+  bytes samplesReadIfFirstStep = 4 [(gogoproto.casttype) = "PackedInt64s"];
 }
 
 message EncodedQueryTimeRange {

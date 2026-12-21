@@ -1242,9 +1242,9 @@ func statsForTimeRange(timeRange types.QueryTimeRange) types.EncodedOperatorEval
 
 	return types.EncodedOperatorEvaluationStats{
 		AllSeries: types.EncodedSubsetStats{
-			SamplesProcessedPerStep:     samplesProcessed,
-			SamplesReadIfSubsequentStep: samplesReadIfSubsequentStep,
-			SamplesReadIfFirstStep:      samplesReadIfFirstStep,
+			SamplesProcessedPerStep:     types.PackInt64s(samplesProcessed...),
+			SamplesReadIfSubsequentStep: types.PackInt64s(samplesReadIfSubsequentStep...),
+			SamplesReadIfFirstStep:      types.PackInt64s(samplesReadIfFirstStep...),
 		},
 		TimeRange: timeRange.Encode(),
 	}

@@ -1959,9 +1959,9 @@ func TestOperatorEvaluationStats_DecodingInvalidValues(t *testing.T) {
 			encoded: &EncodedOperatorEvaluationStats{
 				TimeRange: timeRange.Encode(),
 				AllSeries: EncodedSubsetStats{
-					SamplesProcessedPerStep:     []int64{1, 2},
-					SamplesReadIfSubsequentStep: []int64{4, 5, 6},
-					SamplesReadIfFirstStep:      []int64{7, 8, 9},
+					SamplesProcessedPerStep:     PackInt64s(1, 2),
+					SamplesReadIfSubsequentStep: PackInt64s(4, 5, 6),
+					SamplesReadIfFirstStep:      PackInt64s(7, 8, 9),
 				},
 			},
 			expectedError: "number of 'samples processed' steps in encoded form (2) does not match expected (3)",
@@ -1970,9 +1970,9 @@ func TestOperatorEvaluationStats_DecodingInvalidValues(t *testing.T) {
 			encoded: &EncodedOperatorEvaluationStats{
 				TimeRange: timeRange.Encode(),
 				AllSeries: EncodedSubsetStats{
-					SamplesProcessedPerStep:     []int64{1, 2, 3},
-					SamplesReadIfSubsequentStep: []int64{4, 5},
-					SamplesReadIfFirstStep:      []int64{7, 8, 9},
+					SamplesProcessedPerStep:     PackInt64s(1, 2, 3),
+					SamplesReadIfSubsequentStep: PackInt64s(4, 5),
+					SamplesReadIfFirstStep:      PackInt64s(7, 8, 9),
 				},
 			},
 			expectedError: "number of 'samples read if subsequent step' steps in encoded form (2) does not match expected (3)",
@@ -1981,9 +1981,9 @@ func TestOperatorEvaluationStats_DecodingInvalidValues(t *testing.T) {
 			encoded: &EncodedOperatorEvaluationStats{
 				TimeRange: timeRange.Encode(),
 				AllSeries: EncodedSubsetStats{
-					SamplesProcessedPerStep:     []int64{1, 2, 3},
-					SamplesReadIfSubsequentStep: []int64{4, 5, 6},
-					SamplesReadIfFirstStep:      []int64{7, 8},
+					SamplesProcessedPerStep:     PackInt64s(1, 2, 3),
+					SamplesReadIfSubsequentStep: PackInt64s(4, 5, 6),
+					SamplesReadIfFirstStep:      PackInt64s(7, 8),
 				},
 			},
 			expectedError: "number of 'samples read if first step' steps in encoded form (2) does not match expected (3)",
@@ -1992,15 +1992,15 @@ func TestOperatorEvaluationStats_DecodingInvalidValues(t *testing.T) {
 			encoded: &EncodedOperatorEvaluationStats{
 				TimeRange: timeRange.Encode(),
 				AllSeries: EncodedSubsetStats{
-					SamplesProcessedPerStep:     []int64{1, 2, 3},
-					SamplesReadIfSubsequentStep: []int64{4, 5, 6},
-					SamplesReadIfFirstStep:      []int64{7, 8, 9},
+					SamplesProcessedPerStep:     PackInt64s(1, 2, 3),
+					SamplesReadIfSubsequentStep: PackInt64s(4, 5, 6),
+					SamplesReadIfFirstStep:      PackInt64s(7, 8, 9),
 				},
 				Subsets: []EncodedSubsetStats{
 					{
-						SamplesProcessedPerStep:     []int64{7, 8},
-						SamplesReadIfSubsequentStep: []int64{10, 11, 12},
-						SamplesReadIfFirstStep:      []int64{13, 14, 15},
+						SamplesProcessedPerStep:     PackInt64s(7, 8),
+						SamplesReadIfSubsequentStep: PackInt64s(10, 11, 12),
+						SamplesReadIfFirstStep:      PackInt64s(13, 14, 15),
 					},
 				},
 			},
@@ -2010,15 +2010,15 @@ func TestOperatorEvaluationStats_DecodingInvalidValues(t *testing.T) {
 			encoded: &EncodedOperatorEvaluationStats{
 				TimeRange: timeRange.Encode(),
 				AllSeries: EncodedSubsetStats{
-					SamplesProcessedPerStep:     []int64{1, 2, 3},
-					SamplesReadIfSubsequentStep: []int64{4, 5, 6},
-					SamplesReadIfFirstStep:      []int64{7, 8, 9},
+					SamplesProcessedPerStep:     PackInt64s(1, 2, 3),
+					SamplesReadIfSubsequentStep: PackInt64s(4, 5, 6),
+					SamplesReadIfFirstStep:      PackInt64s(7, 8, 9),
 				},
 				Subsets: []EncodedSubsetStats{
 					{
-						SamplesProcessedPerStep:     []int64{7, 8, 9},
-						SamplesReadIfSubsequentStep: []int64{10, 11},
-						SamplesReadIfFirstStep:      []int64{13, 14, 15},
+						SamplesProcessedPerStep:     PackInt64s(7, 8, 9),
+						SamplesReadIfSubsequentStep: PackInt64s(10, 11),
+						SamplesReadIfFirstStep:      PackInt64s(13, 14, 15),
 					},
 				},
 			},
@@ -2028,15 +2028,15 @@ func TestOperatorEvaluationStats_DecodingInvalidValues(t *testing.T) {
 			encoded: &EncodedOperatorEvaluationStats{
 				TimeRange: timeRange.Encode(),
 				AllSeries: EncodedSubsetStats{
-					SamplesProcessedPerStep:     []int64{1, 2, 3},
-					SamplesReadIfSubsequentStep: []int64{4, 5, 6},
-					SamplesReadIfFirstStep:      []int64{7, 8, 9},
+					SamplesProcessedPerStep:     PackInt64s(1, 2, 3),
+					SamplesReadIfSubsequentStep: PackInt64s(4, 5, 6),
+					SamplesReadIfFirstStep:      PackInt64s(7, 8, 9),
 				},
 				Subsets: []EncodedSubsetStats{
 					{
-						SamplesProcessedPerStep:     []int64{7, 8, 9},
-						SamplesReadIfSubsequentStep: []int64{10, 11, 12},
-						SamplesReadIfFirstStep:      []int64{13, 14},
+						SamplesProcessedPerStep:     PackInt64s(7, 8, 9),
+						SamplesReadIfSubsequentStep: PackInt64s(10, 11, 12),
+						SamplesReadIfFirstStep:      PackInt64s(13, 14),
 					},
 				},
 			},

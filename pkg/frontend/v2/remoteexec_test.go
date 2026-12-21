@@ -725,9 +725,9 @@ func TestExecutionResponses_FinishedReadingAndFinalize(t *testing.T) {
 		0: {
 			TimeRange: timeRange.Encode(),
 			AllSeries: types.EncodedSubsetStats{
-				SamplesProcessedPerStep:     []int64{123},
-				SamplesReadIfSubsequentStep: []int64{123},
-				SamplesReadIfFirstStep:      []int64{123},
+				SamplesProcessedPerStep:     types.PackInt64s(123),
+				SamplesReadIfSubsequentStep: types.PackInt64s(123),
+				SamplesReadIfFirstStep:      types.PackInt64s(123),
 			},
 		},
 	}
@@ -834,10 +834,11 @@ func TestExecutionResponses_FinishedReadingAndFinalize(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, expectedEncodedNodeStatsSize, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.BufferedQuerierResponses))
 
-				_, _, err = response.Finalize(ctx)
+				decoded, _, err := response.Finalize(ctx)
 				require.NoError(t, err)
+				decoded.Close()
 				response.Close()
-				require.Zero(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.BufferedQuerierResponses))
+				require.Zerof(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes(), "buffers should be released when closing response, have: %v", memoryConsumptionTracker.DescribeCurrentMemoryConsumption())
 			})
 		}
 	})
@@ -961,9 +962,9 @@ func TestDecodeEvaluationCompletedMessage(t *testing.T) {
 		PerNodeStats: map[int64]types.EncodedOperatorEvaluationStats{
 			123: {
 				AllSeries: types.EncodedSubsetStats{
-					SamplesProcessedPerStep:     []int64{100},
-					SamplesReadIfSubsequentStep: []int64{200},
-					SamplesReadIfFirstStep:      []int64{300},
+					SamplesProcessedPerStep:     types.PackInt64s(100),
+					SamplesReadIfSubsequentStep: types.PackInt64s(200),
+					SamplesReadIfFirstStep:      types.PackInt64s(300),
 				},
 			},
 		},
@@ -1912,9 +1913,9 @@ func TestRemoteExecutionGroupEvaluator_StatsDecodeErrorInFinalize(t *testing.T) 
 	malformedStats := types.EncodedOperatorEvaluationStats{
 		TimeRange: timeRange.Encode(),
 		AllSeries: types.EncodedSubsetStats{
-			SamplesProcessedPerStep:     []int64{1, 2},
-			SamplesReadIfSubsequentStep: []int64{1},
-			SamplesReadIfFirstStep:      []int64{1},
+			SamplesProcessedPerStep:     types.PackInt64s(1, 2),
+			SamplesReadIfSubsequentStep: types.PackInt64s(1),
+			SamplesReadIfFirstStep:      types.PackInt64s(1),
 		},
 	}
 
@@ -1947,9 +1948,9 @@ func newTestEncodedStats(timeRange types.QueryTimeRange, samples int64) types.En
 	return types.EncodedOperatorEvaluationStats{
 		TimeRange: timeRange.Encode(),
 		AllSeries: types.EncodedSubsetStats{
-			SamplesProcessedPerStep:     []int64{samples},
-			SamplesReadIfSubsequentStep: []int64{samples},
-			SamplesReadIfFirstStep:      []int64{samples},
+			SamplesProcessedPerStep:     types.PackInt64s(samples),
+			SamplesReadIfSubsequentStep: types.PackInt64s(samples),
+			SamplesReadIfFirstStep:      types.PackInt64s(samples),
 		},
 	}
 }

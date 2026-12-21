@@ -201,9 +201,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						3: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{2, 2, 2},
-								SamplesReadIfSubsequentStep: []int64{2, 2, 2},
-								SamplesReadIfFirstStep:      []int64{2, 2, 2},
+								SamplesProcessedPerStep:     types.PackInt64s(2, 2, 2),
+								SamplesReadIfSubsequentStep: types.PackInt64s(2, 2, 2),
+								SamplesReadIfFirstStep:      types.PackInt64s(2, 2, 2),
 							},
 						},
 					},
@@ -263,9 +263,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						3: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{3, 3, 3},
-								SamplesReadIfSubsequentStep: []int64{3, 3, 3},
-								SamplesReadIfFirstStep:      []int64{3, 3, 3},
+								SamplesProcessedPerStep:     types.PackInt64s(3, 3, 3),
+								SamplesReadIfSubsequentStep: types.PackInt64s(3, 3, 3),
+								SamplesReadIfFirstStep:      types.PackInt64s(3, 3, 3),
 							},
 						},
 					},
@@ -325,9 +325,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						3: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{3, 3, 3},
-								SamplesReadIfSubsequentStep: []int64{3, 3, 3},
-								SamplesReadIfFirstStep:      []int64{3, 3, 3},
+								SamplesProcessedPerStep:     types.PackInt64s(3, 3, 3),
+								SamplesReadIfSubsequentStep: types.PackInt64s(3, 3, 3),
+								SamplesReadIfFirstStep:      types.PackInt64s(3, 3, 3),
 							},
 						},
 					},
@@ -390,9 +390,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						3: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{3, 3, 3},
-								SamplesReadIfSubsequentStep: []int64{3, 3, 3},
-								SamplesReadIfFirstStep:      []int64{3, 3, 3},
+								SamplesProcessedPerStep:     types.PackInt64s(3, 3, 3),
+								SamplesReadIfSubsequentStep: types.PackInt64s(3, 3, 3),
+								SamplesReadIfFirstStep:      types.PackInt64s(3, 3, 3),
 							},
 						},
 					},
@@ -499,9 +499,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						1: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{2, 4, 4},
-								SamplesReadIfSubsequentStep: []int64{2, 2, 2},
-								SamplesReadIfFirstStep:      []int64{2, 4, 4},
+								SamplesProcessedPerStep:     types.PackInt64s(2, 4, 4),
+								SamplesReadIfSubsequentStep: types.PackInt64s(2, 2, 2),
+								SamplesReadIfFirstStep:      types.PackInt64s(2, 4, 4),
 							},
 						},
 					},
@@ -532,9 +532,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						2: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{0, 0, 0},
-								SamplesReadIfSubsequentStep: []int64{0, 0, 0},
-								SamplesReadIfFirstStep:      []int64{0, 0, 0},
+								SamplesProcessedPerStep:     types.PackInt64s(0, 0, 0),
+								SamplesReadIfSubsequentStep: types.PackInt64s(0, 0, 0),
+								SamplesReadIfFirstStep:      types.PackInt64s(0, 0, 0),
 							},
 						},
 					},
@@ -559,9 +559,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						0: {
 							TimeRange: instantQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{0},
-								SamplesReadIfSubsequentStep: []int64{0},
-								SamplesReadIfFirstStep:      []int64{0},
+								SamplesProcessedPerStep:     types.PackInt64s(0),
+								SamplesReadIfSubsequentStep: types.PackInt64s(0),
+								SamplesReadIfFirstStep:      types.PackInt64s(0),
 							},
 						},
 					},
@@ -603,9 +603,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						6: {
 							TimeRange: instantQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{3},
-								SamplesReadIfSubsequentStep: []int64{3},
-								SamplesReadIfFirstStep:      []int64{3},
+								SamplesProcessedPerStep:     types.PackInt64s(3),
+								SamplesReadIfSubsequentStep: types.PackInt64s(3),
+								SamplesReadIfFirstStep:      types.PackInt64s(3),
 							},
 						},
 					},
@@ -650,9 +650,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						6: {
 							TimeRange: instantQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{3},
-								SamplesReadIfSubsequentStep: []int64{3},
-								SamplesReadIfFirstStep:      []int64{3},
+								SamplesProcessedPerStep:     types.PackInt64s(3),
+								SamplesReadIfSubsequentStep: types.PackInt64s(3),
+								SamplesReadIfFirstStep:      types.PackInt64s(3),
 							},
 						},
 					},
@@ -751,17 +751,17 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						0: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{2, 2, 2},
-								SamplesReadIfSubsequentStep: []int64{2, 2, 2},
-								SamplesReadIfFirstStep:      []int64{2, 2, 2},
+								SamplesProcessedPerStep:     types.PackInt64s(2, 2, 2),
+								SamplesReadIfSubsequentStep: types.PackInt64s(2, 2, 2),
+								SamplesReadIfFirstStep:      types.PackInt64s(2, 2, 2),
 							},
 						},
 						1: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{1, 1, 1},
-								SamplesReadIfSubsequentStep: []int64{1, 1, 1},
-								SamplesReadIfFirstStep:      []int64{1, 1, 1},
+								SamplesProcessedPerStep:     types.PackInt64s(1, 1, 1),
+								SamplesReadIfSubsequentStep: types.PackInt64s(1, 1, 1),
+								SamplesReadIfFirstStep:      types.PackInt64s(1, 1, 1),
 							},
 						},
 					},
@@ -870,17 +870,17 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						2: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{3, 3, 3},
-								SamplesReadIfSubsequentStep: []int64{3, 3, 3},
-								SamplesReadIfFirstStep:      []int64{3, 3, 3},
+								SamplesProcessedPerStep:     types.PackInt64s(3, 3, 3),
+								SamplesReadIfSubsequentStep: types.PackInt64s(3, 3, 3),
+								SamplesReadIfFirstStep:      types.PackInt64s(3, 3, 3),
 							},
 						},
 						3: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{3, 3, 3},
-								SamplesReadIfSubsequentStep: []int64{3, 3, 3},
-								SamplesReadIfFirstStep:      []int64{3, 3, 3},
+								SamplesProcessedPerStep:     types.PackInt64s(3, 3, 3),
+								SamplesReadIfSubsequentStep: types.PackInt64s(3, 3, 3),
+								SamplesReadIfFirstStep:      types.PackInt64s(3, 3, 3),
 							},
 						},
 					},
@@ -1025,17 +1025,17 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						1: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{2, 4, 4},
-								SamplesReadIfSubsequentStep: []int64{2, 2, 2},
-								SamplesReadIfFirstStep:      []int64{2, 4, 4},
+								SamplesProcessedPerStep:     types.PackInt64s(2, 4, 4),
+								SamplesReadIfSubsequentStep: types.PackInt64s(2, 2, 2),
+								SamplesReadIfFirstStep:      types.PackInt64s(2, 4, 4),
 							},
 						},
 						3: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{1, 2, 2},
-								SamplesReadIfSubsequentStep: []int64{1, 1, 1},
-								SamplesReadIfFirstStep:      []int64{1, 2, 2},
+								SamplesProcessedPerStep:     types.PackInt64s(1, 2, 2),
+								SamplesReadIfSubsequentStep: types.PackInt64s(1, 1, 1),
+								SamplesReadIfFirstStep:      types.PackInt64s(1, 2, 2),
 							},
 						},
 					},
@@ -1079,17 +1079,17 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						0: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{0, 0, 0},
-								SamplesReadIfSubsequentStep: []int64{0, 0, 0},
-								SamplesReadIfFirstStep:      []int64{0, 0, 0},
+								SamplesProcessedPerStep:     types.PackInt64s(0, 0, 0),
+								SamplesReadIfSubsequentStep: types.PackInt64s(0, 0, 0),
+								SamplesReadIfFirstStep:      types.PackInt64s(0, 0, 0),
 							},
 						},
 						1: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{0, 0, 0},
-								SamplesReadIfSubsequentStep: []int64{0, 0, 0},
-								SamplesReadIfFirstStep:      []int64{0, 0, 0},
+								SamplesProcessedPerStep:     types.PackInt64s(0, 0, 0),
+								SamplesReadIfSubsequentStep: types.PackInt64s(0, 0, 0),
+								SamplesReadIfFirstStep:      types.PackInt64s(0, 0, 0),
 							},
 						},
 					},
@@ -1195,25 +1195,25 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						0: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{0, 0, 0},
-								SamplesReadIfSubsequentStep: []int64{0, 0, 0},
-								SamplesReadIfFirstStep:      []int64{0, 0, 0},
+								SamplesProcessedPerStep:     types.PackInt64s(0, 0, 0),
+								SamplesReadIfSubsequentStep: types.PackInt64s(0, 0, 0),
+								SamplesReadIfFirstStep:      types.PackInt64s(0, 0, 0),
 							},
 						},
 						1: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{2, 2, 2},
-								SamplesReadIfSubsequentStep: []int64{2, 2, 2},
-								SamplesReadIfFirstStep:      []int64{2, 2, 2},
+								SamplesProcessedPerStep:     types.PackInt64s(2, 2, 2),
+								SamplesReadIfSubsequentStep: types.PackInt64s(2, 2, 2),
+								SamplesReadIfFirstStep:      types.PackInt64s(2, 2, 2),
 							},
 						},
 						3: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{1, 2, 2},
-								SamplesReadIfSubsequentStep: []int64{1, 1, 1},
-								SamplesReadIfFirstStep:      []int64{1, 2, 2},
+								SamplesProcessedPerStep:     types.PackInt64s(1, 2, 2),
+								SamplesReadIfSubsequentStep: types.PackInt64s(1, 1, 1),
+								SamplesReadIfFirstStep:      types.PackInt64s(1, 2, 2),
 							},
 						},
 					},
@@ -1273,9 +1273,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						3: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{3, 3, 3},
-								SamplesReadIfSubsequentStep: []int64{3, 3, 3},
-								SamplesReadIfFirstStep:      []int64{3, 3, 3},
+								SamplesProcessedPerStep:     types.PackInt64s(3, 3, 3),
+								SamplesReadIfSubsequentStep: types.PackInt64s(3, 3, 3),
+								SamplesReadIfFirstStep:      types.PackInt64s(3, 3, 3),
 							},
 						},
 					},
@@ -1335,9 +1335,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						3: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{3, 3, 3},
-								SamplesReadIfSubsequentStep: []int64{3, 3, 3},
-								SamplesReadIfFirstStep:      []int64{3, 3, 3},
+								SamplesProcessedPerStep:     types.PackInt64s(3, 3, 3),
+								SamplesReadIfSubsequentStep: types.PackInt64s(3, 3, 3),
+								SamplesReadIfFirstStep:      types.PackInt64s(3, 3, 3),
 							},
 						},
 					},
@@ -1400,9 +1400,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						3: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{3, 3, 3},
-								SamplesReadIfSubsequentStep: []int64{3, 3, 3},
-								SamplesReadIfFirstStep:      []int64{3, 3, 3},
+								SamplesProcessedPerStep:     types.PackInt64s(3, 3, 3),
+								SamplesReadIfSubsequentStep: types.PackInt64s(3, 3, 3),
+								SamplesReadIfFirstStep:      types.PackInt64s(3, 3, 3),
 							},
 						},
 					},
@@ -1468,9 +1468,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						3: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{3, 3, 3},
-								SamplesReadIfSubsequentStep: []int64{3, 3, 3},
-								SamplesReadIfFirstStep:      []int64{3, 3, 3},
+								SamplesProcessedPerStep:     types.PackInt64s(3, 3, 3),
+								SamplesReadIfSubsequentStep: types.PackInt64s(3, 3, 3),
+								SamplesReadIfFirstStep:      types.PackInt64s(3, 3, 3),
 							},
 						},
 					},
@@ -1500,9 +1500,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						3: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{0, 0, 0},
-								SamplesReadIfSubsequentStep: []int64{0, 0, 0},
-								SamplesReadIfFirstStep:      []int64{0, 0, 0},
+								SamplesProcessedPerStep:     types.PackInt64s(0, 0, 0),
+								SamplesReadIfSubsequentStep: types.PackInt64s(0, 0, 0),
+								SamplesReadIfFirstStep:      types.PackInt64s(0, 0, 0),
 							},
 						},
 					},
@@ -1532,9 +1532,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						3: {
 							TimeRange: rangeQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{0, 0, 0},
-								SamplesReadIfSubsequentStep: []int64{0, 0, 0},
-								SamplesReadIfFirstStep:      []int64{0, 0, 0},
+								SamplesProcessedPerStep:     types.PackInt64s(0, 0, 0),
+								SamplesReadIfSubsequentStep: types.PackInt64s(0, 0, 0),
+								SamplesReadIfFirstStep:      types.PackInt64s(0, 0, 0),
 							},
 						},
 					},
@@ -1564,9 +1564,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						0: {
 							TimeRange: instantQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{0},
-								SamplesReadIfSubsequentStep: []int64{0},
-								SamplesReadIfFirstStep:      []int64{0},
+								SamplesProcessedPerStep:     types.PackInt64s(0),
+								SamplesReadIfSubsequentStep: types.PackInt64s(0),
+								SamplesReadIfFirstStep:      types.PackInt64s(0),
 							},
 						},
 					},
@@ -1596,9 +1596,9 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						0: {
 							TimeRange: instantQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{0},
-								SamplesReadIfSubsequentStep: []int64{0},
-								SamplesReadIfFirstStep:      []int64{0},
+								SamplesProcessedPerStep:     types.PackInt64s(0),
+								SamplesReadIfSubsequentStep: types.PackInt64s(0),
+								SamplesReadIfFirstStep:      types.PackInt64s(0),
 							},
 						},
 					},
@@ -1884,9 +1884,9 @@ func TestDispatcher_HandleProtobuf_WithDelayedNameRemovalEnabled(t *testing.T) {
 						1: {
 							TimeRange: timeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{5},
-								SamplesReadIfSubsequentStep: []int64{5},
-								SamplesReadIfFirstStep:      []int64{5},
+								SamplesProcessedPerStep:     types.PackInt64s(5),
+								SamplesReadIfSubsequentStep: types.PackInt64s(5),
+								SamplesReadIfFirstStep:      types.PackInt64s(5),
 							},
 						},
 					},
@@ -1929,9 +1929,9 @@ func TestDispatcher_HandleProtobuf_WithDelayedNameRemovalEnabled(t *testing.T) {
 						3: {
 							TimeRange: timeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
-								SamplesProcessedPerStep:     []int64{5},
-								SamplesReadIfSubsequentStep: []int64{5},
-								SamplesReadIfFirstStep:      []int64{5},
+								SamplesProcessedPerStep:     types.PackInt64s(5),
+								SamplesReadIfSubsequentStep: types.PackInt64s(5),
+								SamplesReadIfFirstStep:      types.PackInt64s(5),
 							},
 						},
 					},
