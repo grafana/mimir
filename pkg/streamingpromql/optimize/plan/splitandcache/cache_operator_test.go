@@ -4,6 +4,7 @@ package splitandcache
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"math/rand/v2"
@@ -1404,4 +1405,48 @@ func createTestNode() planning.Node {
 			Value: 123,
 		},
 	}
+}
+
+// TestCachedExtent_StatsWireForm checks that old and new versions read and write the stats in a cache entry in
+// the same wire form. During a rollout, both versions use the same results cache.
+func TestCachedExtent_StatsWireForm(t *testing.T) {
+	// oldEncoderWireForm holds a cached extent with stats arrays in the packed `repeated int64` wire form.
+	// Every Mimir version that writes these stats uses this wire form.
+	const oldEncoderWireForm = "10c0a9072a0032400a340a0601ac02808040120601ac028080401a0601ac02808040221a0801120601ac028080401a0601ac02808040220601ac028080401a0810c0a90718e0d403"
+
+	ctx := t.Context()
+	memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
+	timeRange := types.NewRangeQueryTimeRange(timestamp.Time(0), timestamp.Time(0).Add(2*time.Minute), time.Minute)
+
+	original, err := types.NewOperatorEvaluationStats(ctx, timeRange, memoryConsumptionTracker, 0)
+	require.NoError(t, err)
+	require.NoError(t, original.TrackSampleForInstantVectorSelector(timeRange.StartT, 1, nil, 1))
+	require.NoError(t, original.TrackSampleForInstantVectorSelector(timeRange.StartT+time.Minute.Milliseconds(), 300, nil, 1))
+	require.NoError(t, original.TrackSampleForInstantVectorSelector(timeRange.EndT, 1<<20, nil, 1))
+
+	t.Run("new encoder writes the bytes of the old encoder", func(t *testing.T) {
+		extent := CachedExtent{StartT: timeRange.StartT, EndT: timeRange.EndT, Stats: original.Encode()}
+		b, err := extent.Marshal()
+		require.NoError(t, err)
+		require.Equal(t, oldEncoderWireForm, hex.EncodeToString(b))
+	})
+
+	t.Run("new decoder reads the bytes of the old encoder", func(t *testing.T) {
+		b, err := hex.DecodeString(oldEncoderWireForm)
+		require.NoError(t, err)
+
+		var extent CachedExtent
+		require.NoError(t, extent.Unmarshal(b))
+		decoded, err := extent.Stats.Decode(ctx, memoryConsumptionTracker)
+		require.NoError(t, err)
+
+		querySamples, nodeCosts, err := decoded.FinalizeAndComputePrometheusStats()
+		require.NoError(t, err)
+		require.Equal(t, []int64{1, 300, 1 << 20}, querySamples.TotalSamplesPerStep)
+		require.Equal(t, []types.NodeQueryCost{{NodeId: 1, SamplesRead: 1 + 300 + 1<<20}}, nodeCosts)
+		decoded.Close()
+	})
+
+	original.Close()
+	require.Zerof(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes(), "expected all instances to be returned to pool, current memory consumption is:\n%v", memoryConsumptionTracker.DescribeCurrentMemoryConsumption())
 }

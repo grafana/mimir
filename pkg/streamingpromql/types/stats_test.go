@@ -5,6 +5,7 @@ package types
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"runtime"
 	"testing"
@@ -2050,6 +2051,7 @@ func TestOperatorEvaluationStats_DecodingInvalidValues(t *testing.T) {
 
 			_, err := testCase.encoded.Decode(ctx, memoryConsumptionTracker)
 			require.EqualError(t, err, testCase.expectedError)
+			require.Zerof(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes(), "expected all instances to be returned to pool, current memory consumption is:\n%v", memoryConsumptionTracker.DescribeCurrentMemoryConsumption())
 		})
 	}
 }
@@ -2375,6 +2377,500 @@ func BenchmarkOperatorEvaluationStats_TrackSampleForInstantVectorSelector(b *tes
 	})
 }
 
+func TestEncodedOperatorEvaluationStats_DecodePackedWireForm(t *testing.T) {
+	testCases := map[string]struct {
+		timeRange     QueryTimeRange
+		allSeries     encodedSubsetStatsWire
+		subsets       []encodedSubsetStatsWire
+		expectedError string
+	}{
+		"empty arrays": {
+			timeRange:     NewInstantQueryTimeRange(timestamp.Time(1000)),
+			expectedError: "number of 'samples processed' steps in encoded form (0) does not match expected (1)",
+		},
+		"1 step": {
+			timeRange: NewInstantQueryTimeRange(timestamp.Time(1000)),
+			allSeries: encodedSubsetStatsWire{
+				samplesProcessedPerStep:     []int64{1},
+				samplesReadIfSubsequentStep: []int64{2},
+				samplesReadIfFirstStep:      []int64{3},
+			},
+		},
+		"1,440 steps": {
+			timeRange: testStepsTimeRange(1440),
+			allSeries: encodedSubsetStatsWire{
+				samplesProcessedPerStep:     testStepValues(1440, 0),
+				samplesReadIfSubsequentStep: testStepValues(1440, 100),
+				samplesReadIfFirstStep:      testStepValues(1440, 200),
+			},
+		},
+		"10,080 steps": {
+			timeRange: testStepsTimeRange(10080),
+			allSeries: encodedSubsetStatsWire{
+				samplesProcessedPerStep:     testStepValues(10080, 0),
+				samplesReadIfSubsequentStep: testStepValues(10080, 100),
+				samplesReadIfFirstStep:      testStepValues(10080, 200),
+			},
+		},
+		"values up to 1<<62": {
+			timeRange: testStepsTimeRange(3),
+			allSeries: encodedSubsetStatsWire{
+				samplesProcessedPerStep:     []int64{0, 1 << 31, 1 << 62},
+				samplesReadIfSubsequentStep: []int64{127, 128, 1<<62 - 1},
+				samplesReadIfFirstStep:      []int64{1 << 62, 16383, 16384},
+			},
+		},
+		"negative values": {
+			timeRange: testStepsTimeRange(3),
+			allSeries: encodedSubsetStatsWire{
+				samplesProcessedPerStep:     []int64{-1, -128, math.MinInt64},
+				samplesReadIfSubsequentStep: []int64{-2, 0, 2},
+				samplesReadIfFirstStep:      []int64{math.MinInt64, 1, -1},
+			},
+		},
+		"per-node entries": {
+			timeRange: testStepsTimeRange(3),
+			allSeries: encodedSubsetStatsWire{
+				samplesProcessedPerStep:     []int64{1, 2, 3},
+				samplesReadIfSubsequentStep: []int64{4, 5, 6},
+				samplesReadIfFirstStep:      []int64{7, 8, 9},
+				nodes: []encodedSamplesPerNodeWire{
+					{nodeID: 1, samplesProcessedPerStep: []int64{10, 11, 12}, samplesReadIfSubsequentStep: []int64{13, 14, 15}, samplesReadIfFirstStep: []int64{16, 17, 18}},
+					{nodeID: 2, samplesProcessedPerStep: []int64{19, 20, 21}, samplesReadIfSubsequentStep: []int64{22, 23, 24}, samplesReadIfFirstStep: []int64{25, 26, 27}},
+				},
+			},
+		},
+		"subsets": {
+			timeRange: testStepsTimeRange(3),
+			allSeries: encodedSubsetStatsWire{
+				samplesProcessedPerStep:     []int64{1, 2, 3},
+				samplesReadIfSubsequentStep: []int64{4, 5, 6},
+				samplesReadIfFirstStep:      []int64{7, 8, 9},
+			},
+			subsets: []encodedSubsetStatsWire{
+				{samplesProcessedPerStep: []int64{10, 11, 12}, samplesReadIfSubsequentStep: []int64{13, 14, 15}, samplesReadIfFirstStep: []int64{16, 17, 18}},
+				{samplesProcessedPerStep: []int64{19, 20, 21}, samplesReadIfSubsequentStep: []int64{22, 23, 24}, samplesReadIfFirstStep: []int64{25, 26, 27}},
+			},
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
+			msg := appendEncodedOperatorEvaluationStatsWire(nil, testCase.timeRange, testCase.allSeries, testCase.subsets...)
+
+			var encoded EncodedOperatorEvaluationStats
+			require.NoError(t, encoded.Unmarshal(msg))
+			decoded, err := encoded.Decode(ctx, memoryConsumptionTracker)
+
+			if testCase.expectedError != "" {
+				require.EqualError(t, err, testCase.expectedError)
+			} else {
+				require.NoError(t, err)
+				requireSubsetStatsValues(t, testCase.allSeries, decoded.allSeries)
+				require.Len(t, decoded.subsets, len(testCase.subsets))
+				for i, subset := range testCase.subsets {
+					requireSubsetStatsValues(t, subset, decoded.subsets[i])
+				}
+
+				decoded.Close()
+			}
+
+			require.Zerof(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes(), "expected all instances to be returned to pool, current memory consumption is:\n%v", memoryConsumptionTracker.DescribeCurrentMemoryConsumption())
+		})
+	}
+}
+
+func TestOperatorEvaluationStats_EncodePackedWireForm(t *testing.T) {
+	testCases := map[string]struct {
+		timeRange QueryTimeRange
+		allSeries encodedSubsetStatsWire
+		subsets   []encodedSubsetStatsWire
+	}{
+		"1 step": {
+			timeRange: NewInstantQueryTimeRange(timestamp.Time(1000)),
+			allSeries: encodedSubsetStatsWire{
+				samplesProcessedPerStep:     []int64{1},
+				samplesReadIfSubsequentStep: []int64{2},
+				samplesReadIfFirstStep:      []int64{3},
+			},
+		},
+		"1,440 steps with per-node entries": {
+			timeRange: testStepsTimeRange(1440),
+			allSeries: encodedSubsetStatsWire{
+				samplesProcessedPerStep:     testStepValues(1440, 0),
+				samplesReadIfSubsequentStep: testStepValues(1440, 100),
+				samplesReadIfFirstStep:      testStepValues(1440, 200),
+				nodes: []encodedSamplesPerNodeWire{
+					{nodeID: 1, samplesProcessedPerStep: testStepValues(1440, 300), samplesReadIfSubsequentStep: testStepValues(1440, 400), samplesReadIfFirstStep: testStepValues(1440, 500)},
+					{nodeID: 2, samplesProcessedPerStep: testStepValues(1440, 600), samplesReadIfSubsequentStep: testStepValues(1440, 700), samplesReadIfFirstStep: testStepValues(1440, 800)},
+				},
+			},
+		},
+		"values up to 1<<62 and negative values": {
+			timeRange: testStepsTimeRange(3),
+			allSeries: encodedSubsetStatsWire{
+				samplesProcessedPerStep:     []int64{0, 1 << 31, 1 << 62},
+				samplesReadIfSubsequentStep: []int64{127, 128, 1<<62 - 1},
+				samplesReadIfFirstStep:      []int64{-1, -128, math.MinInt64},
+			},
+		},
+		"subsets": {
+			timeRange: testStepsTimeRange(3),
+			allSeries: encodedSubsetStatsWire{
+				samplesProcessedPerStep:     []int64{1, 2, 3},
+				samplesReadIfSubsequentStep: []int64{4, 5, 6},
+				samplesReadIfFirstStep:      []int64{7, 8, 9},
+			},
+			subsets: []encodedSubsetStatsWire{
+				{samplesProcessedPerStep: []int64{10, 11, 12}, samplesReadIfSubsequentStep: []int64{13, 14, 15}, samplesReadIfFirstStep: []int64{16, 17, 18}},
+			},
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
+			original, err := NewOperatorEvaluationStats(ctx, testCase.timeRange, memoryConsumptionTracker, len(testCase.subsets))
+			require.NoError(t, err)
+
+			setSubsetStatsValues(t, original.allSeries, testCase.allSeries)
+			for i, subset := range testCase.subsets {
+				setSubsetStatsValues(t, original.subsets[i], subset)
+			}
+
+			encoded := original.Encode()
+			msg, err := encoded.Marshal()
+			require.NoError(t, err)
+
+			allSeries, subsets := parseEncodedOperatorEvaluationStatsWire(t, msg)
+			requireEncodedSubsetStatsWire(t, testCase.allSeries, allSeries)
+			require.Len(t, subsets, len(testCase.subsets))
+			for i, subset := range testCase.subsets {
+				requireEncodedSubsetStatsWire(t, subset, subsets[i])
+			}
+
+			original.Close()
+			require.Zero(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes())
+		})
+	}
+}
+
+func TestEncodedOperatorEvaluationStats_UnmarshalUnpackedArrays(t *testing.T) {
+	// Every Mimir version writes the arrays as packed varints (wire type 2).
+	// Unmarshal returns an error for an array that is not packed (wire type 0).
+	var allSeries []byte
+	for _, v := range []int64{1, 2, 3} {
+		allSeries = protowire.AppendTag(allSeries, 1, protowire.VarintType)
+		allSeries = protowire.AppendVarint(allSeries, uint64(v))
+	}
+
+	msg := appendQueryTimeRangeField(appendBytesField(nil, 1, allSeries), testStepsTimeRange(3))
+
+	var encoded EncodedOperatorEvaluationStats
+	require.EqualError(t, encoded.Unmarshal(msg), "proto: wrong wireType = 0 for field SamplesProcessedPerStep")
+}
+
+func TestEncodedOperatorEvaluationStats_DecodeMalformedWireForm(t *testing.T) {
+	timeRange := testStepsTimeRange(3)
+	valid := []int64{1, 2, 3}
+
+	// subset returns the wire form of an EncodedSubsetStats message. It writes field 1 from samplesProcessedPerStep
+	// with no change, fields 2 and 3 with valid values, and a field 4 for each node.
+	subset := func(samplesProcessedPerStep []byte, nodes ...[]byte) []byte {
+		b := append([]byte(nil), samplesProcessedPerStep...)
+		b = appendPackedInt64sField(b, 2, valid)
+		b = appendPackedInt64sField(b, 3, valid)
+		for _, node := range nodes {
+			b = appendBytesField(b, 4, node)
+		}
+		return b
+	}
+
+	node := func(samplesProcessedPerStep []byte) []byte {
+		b := appendVarintField(nil, 1, 1)
+		b = append(b, samplesProcessedPerStep...)
+		b = appendPackedInt64sField(b, 3, valid)
+		return appendPackedInt64sField(b, 4, valid)
+	}
+
+	message := func(subsets ...[]byte) []byte {
+		b := appendBytesField(nil, 1, subsets[0])
+		for _, s := range subsets[1:] {
+			b = appendBytesField(b, 2, s)
+		}
+		return appendQueryTimeRangeField(b, timeRange)
+	}
+
+	lengthPastEnd := protowire.AppendTag(nil, 1, protowire.BytesType)
+	lengthPastEnd = protowire.AppendVarint(lengthPastEnd, 10)
+	lengthPastEnd = append(lengthPastEnd, 1, 2, 3)
+
+	testCases := map[string]struct {
+		msg                    []byte
+		expectedUnmarshalError string
+		expectedDecodeError    string
+	}{
+		"truncated varint": {
+			msg:                 message(subset(appendBytesField(nil, 1, []byte{1, 2, 3, 0x80}))),
+			expectedDecodeError: "could not read 'samples processed' steps in encoded form: unexpected EOF",
+		},
+		"truncated varint for a node": {
+			msg:                 message(subset(appendPackedInt64sField(nil, 1, valid), node(appendBytesField(nil, 2, []byte{1, 2, 3, 0x80})))),
+			expectedDecodeError: "could not read 'samples processed' steps in encoded form: unexpected EOF",
+		},
+		"length past the end": {
+			msg:                    message(lengthPastEnd),
+			expectedUnmarshalError: "unexpected EOF",
+		},
+		"too few steps": {
+			msg:                 message(subset(appendPackedInt64sField(nil, 1, []int64{1, 2}))),
+			expectedDecodeError: "number of 'samples processed' steps in encoded form (2) does not match expected (3)",
+		},
+		"too few steps for a node": {
+			msg:                 message(subset(appendPackedInt64sField(nil, 1, valid), node(appendPackedInt64sField(nil, 2, []int64{1, 2})))),
+			expectedDecodeError: "number of 'samples processed' steps in encoded form (2) does not match expected (3)",
+		},
+		"too many steps": {
+			msg:                 message(subset(appendPackedInt64sField(nil, 1, []int64{1, 2, 3, 4}))),
+			expectedDecodeError: "number of 'samples processed' steps in encoded form (4) does not match expected (3)",
+		},
+		"too many steps for a node": {
+			msg:                 message(subset(appendPackedInt64sField(nil, 1, valid), node(appendPackedInt64sField(nil, 2, []int64{1, 2, 3, 4})))),
+			expectedDecodeError: "number of 'samples processed' steps in encoded form (4) does not match expected (3)",
+		},
+		"too few steps in a subset": {
+			msg:                 message(subset(appendPackedInt64sField(nil, 1, valid)), subset(appendPackedInt64sField(nil, 1, []int64{1, 2}))),
+			expectedDecodeError: "number of 'samples processed' steps in encoded form (2) does not match expected (3)",
+		},
+		"varint overflow": {
+			msg:                 message(subset(appendBytesField(nil, 1, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 1, 2}))),
+			expectedDecodeError: "could not read 'samples processed' steps in encoded form: varint overflows 64 bits",
+		},
+		"too few steps in the last array": {
+			msg:                 message(appendPackedInt64sField(appendPackedInt64sField(appendPackedInt64sField(nil, 1, valid), 2, valid), 3, []int64{1, 2})),
+			expectedDecodeError: "number of 'samples read if first step' steps in encoded form (2) does not match expected (3)",
+		},
+		"too few steps in the last array for a node": {
+			msg:                 message(subset(appendPackedInt64sField(nil, 1, valid), appendPackedInt64sField(appendPackedInt64sField(appendPackedInt64sField(appendVarintField(nil, 1, 1), 2, valid), 3, valid), 4, []int64{1, 2}))),
+			expectedDecodeError: "number of 'samples read if first step' steps in encoded form (2) does not match expected (3)",
+		},
+		"duplicate node ID": {
+			msg:                 message(subset(appendPackedInt64sField(nil, 1, valid), node(appendPackedInt64sField(nil, 2, valid)), node(appendPackedInt64sField(nil, 2, valid)))),
+			expectedDecodeError: "duplicate entry for per-node stats in encoded form for node ID 1",
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
+
+			var encoded EncodedOperatorEvaluationStats
+			err := encoded.Unmarshal(testCase.msg)
+			if testCase.expectedUnmarshalError != "" {
+				require.EqualError(t, err, testCase.expectedUnmarshalError)
+				return
+			}
+			require.NoError(t, err)
+
+			_, err = encoded.Decode(ctx, memoryConsumptionTracker)
+			require.EqualError(t, err, testCase.expectedDecodeError)
+			require.Zerof(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes(), "expected all instances to be returned to pool, current memory consumption is:\n%v", memoryConsumptionTracker.DescribeCurrentMemoryConsumption())
+		})
+	}
+}
+
+func TestEncodedOperatorEvaluationStats_UnmarshalCopiesInput(t *testing.T) {
+	// The query-frontend holds the unmarshalled stats after it returns the message buffer to its pool.
+	ctx := t.Context()
+	memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
+	allSeries := encodedSubsetStatsWire{
+		samplesProcessedPerStep:     []int64{1, 2, 3},
+		samplesReadIfSubsequentStep: []int64{4, 5, 6},
+		samplesReadIfFirstStep:      []int64{7, 8, 9},
+	}
+	msg := appendEncodedOperatorEvaluationStatsWire(nil, testStepsTimeRange(3), allSeries)
+
+	var encoded EncodedOperatorEvaluationStats
+	require.NoError(t, encoded.Unmarshal(msg))
+	clear(msg)
+
+	decoded, err := encoded.Decode(ctx, memoryConsumptionTracker)
+	require.NoError(t, err)
+	requireSubsetStatsValues(t, allSeries, decoded.allSeries)
+
+	decoded.Close()
+	require.Zero(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes())
+}
+
+func TestEncodedOperatorEvaluationStats_UnmarshalHeldMemory(t *testing.T) {
+	// The query-frontend holds the unmarshalled stats of each remote request until the end-of-query Finalize loop.
+	// The heap measurement is for the whole process. A large message count makes other allocations small per message.
+	const messageCount = 10_000
+	msg := encodedStatsBenchmarkMessage(1440, 0, smallEncodedStatsValue)
+	held := make([]EncodedOperatorEvaluationStats, messageCount)
+
+	before := heapAllocAfterGC()
+	for i := range held {
+		require.NoError(t, held[i].Unmarshal(msg))
+	}
+	heldPerMessage := (heapAllocAfterGC() - before) / messageCount
+	runtime.KeepAlive(held)
+
+	require.Lessf(t, heldPerMessage, int64(2*len(msg)), "each unmarshalled message holds %d bytes, but its wire form is %d bytes", heldPerMessage, len(msg))
+}
+
+func testStepsTimeRange(steps int) QueryTimeRange {
+	return NewRangeQueryTimeRangeFromMilliseconds(0, int64(steps-1)*1000, 1000)
+}
+
+func testStepValues(steps int, offset int64) []int64 {
+	values := make([]int64, steps)
+	for i := range values {
+		values[i] = offset + int64(i%7)
+	}
+	return values
+}
+
+func requireSubsetStatsValues(t *testing.T, expected encodedSubsetStatsWire, actual *subsetStats) {
+	require.Equal(t, expected.samplesProcessedPerStep, actual.samplesProcessedPerStep)
+	require.Equal(t, expected.samplesReadIfSubsequentStep, actual.samplesReadIfSubsequentStep)
+	require.Equal(t, expected.samplesReadIfFirstStep, actual.samplesReadIfFirstStep)
+	require.Len(t, actual.samplesPerNode, len(expected.nodes))
+
+	for _, node := range expected.nodes {
+		actualNode, ok := actual.samplesPerNode[node.nodeID]
+		require.Truef(t, ok, "no stats for node %d", node.nodeID)
+		require.Equal(t, node.samplesProcessedPerStep, actualNode.samplesProcessedPerStep)
+		require.Equal(t, node.samplesReadIfSubsequentStep, actualNode.samplesReadIfSubsequentStep)
+		require.Equal(t, node.samplesReadIfFirstStep, actualNode.samplesReadIfFirstStep)
+	}
+}
+
+func setSubsetStatsValues(t *testing.T, s *subsetStats, values encodedSubsetStatsWire) {
+	setStepValues(t, s.samplesProcessedPerStep, values.samplesProcessedPerStep)
+	setStepValues(t, s.samplesReadIfSubsequentStep, values.samplesReadIfSubsequentStep)
+	setStepValues(t, s.samplesReadIfFirstStep, values.samplesReadIfFirstStep)
+
+	for _, node := range values.nodes {
+		nodeSamples, err := s.getOrCreateForNode(node.nodeID)
+		require.NoError(t, err)
+		setStepValues(t, nodeSamples.samplesProcessedPerStep, node.samplesProcessedPerStep)
+		setStepValues(t, nodeSamples.samplesReadIfSubsequentStep, node.samplesReadIfSubsequentStep)
+		setStepValues(t, nodeSamples.samplesReadIfFirstStep, node.samplesReadIfFirstStep)
+	}
+}
+
+func setStepValues(t *testing.T, dst, values []int64) {
+	require.Len(t, values, len(dst))
+	copy(dst, values)
+}
+
+func requireEncodedSubsetStatsWire(t *testing.T, expected, actual encodedSubsetStatsWire) {
+	require.Equal(t, expected.samplesProcessedPerStep, actual.samplesProcessedPerStep)
+	require.Equal(t, expected.samplesReadIfSubsequentStep, actual.samplesReadIfSubsequentStep)
+	require.Equal(t, expected.samplesReadIfFirstStep, actual.samplesReadIfFirstStep)
+	require.ElementsMatch(t, expected.nodes, actual.nodes)
+}
+
+// parseEncodedOperatorEvaluationStatsWire reads the wire form of an EncodedOperatorEvaluationStats message with protowire.
+// It fails the test if an array is not packed.
+func parseEncodedOperatorEvaluationStatsWire(t *testing.T, b []byte) (allSeries encodedSubsetStatsWire, subsets []encodedSubsetStatsWire) {
+	consumeWireFields(t, b, func(num protowire.Number, v []byte) {
+		switch num {
+		case 1:
+			allSeries = parseEncodedSubsetStatsWire(t, v)
+		case 2:
+			subsets = append(subsets, parseEncodedSubsetStatsWire(t, v))
+		}
+	}, nil)
+
+	return allSeries, subsets
+}
+
+func parseEncodedSubsetStatsWire(t *testing.T, b []byte) encodedSubsetStatsWire {
+	var s encodedSubsetStatsWire
+
+	consumeWireFields(t, b, func(num protowire.Number, v []byte) {
+		switch num {
+		case 1:
+			s.samplesProcessedPerStep = unpackInt64sWire(t, v)
+		case 2:
+			s.samplesReadIfSubsequentStep = unpackInt64sWire(t, v)
+		case 3:
+			s.samplesReadIfFirstStep = unpackInt64sWire(t, v)
+		case 4:
+			s.nodes = append(s.nodes, parseEncodedSamplesPerNodeWire(t, v))
+		default:
+			require.Failf(t, "unexpected field", "field %d in EncodedSubsetStats", num)
+		}
+	}, nil)
+
+	return s
+}
+
+func parseEncodedSamplesPerNodeWire(t *testing.T, b []byte) encodedSamplesPerNodeWire {
+	var n encodedSamplesPerNodeWire
+
+	consumeWireFields(t, b, func(num protowire.Number, v []byte) {
+		switch num {
+		case 2:
+			n.samplesProcessedPerStep = unpackInt64sWire(t, v)
+		case 3:
+			n.samplesReadIfSubsequentStep = unpackInt64sWire(t, v)
+		case 4:
+			n.samplesReadIfFirstStep = unpackInt64sWire(t, v)
+		default:
+			require.Failf(t, "unexpected field", "field %d in EncodedSamplesPerNode", num)
+		}
+	}, func(num protowire.Number, v uint64) {
+		require.Equal(t, protowire.Number(1), num, "only the node ID is a varint field in EncodedSamplesPerNode")
+		n.nodeID = int64(v)
+	})
+
+	return n
+}
+
+// consumeWireFields calls onBytes for each length-delimited field and onVarint for each varint field.
+// A varint field fails the test if onVarint is nil. So an array that is not packed fails the test.
+func consumeWireFields(t *testing.T, b []byte, onBytes func(num protowire.Number, v []byte), onVarint func(num protowire.Number, v uint64)) {
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		require.GreaterOrEqual(t, n, 0, "invalid tag")
+		b = b[n:]
+
+		switch typ {
+		case protowire.BytesType:
+			v, n := protowire.ConsumeBytes(b)
+			require.GreaterOrEqual(t, n, 0, "invalid length-delimited field")
+			onBytes(num, v)
+			b = b[n:]
+		case protowire.VarintType:
+			require.NotNilf(t, onVarint, "field %d is a varint field, expected a length-delimited field", num)
+			v, n := protowire.ConsumeVarint(b)
+			require.GreaterOrEqual(t, n, 0, "invalid varint field")
+			onVarint(num, v)
+			b = b[n:]
+		default:
+			require.Failf(t, "unexpected wire type", "field %d has wire type %d", num, typ)
+		}
+	}
+}
+
+func unpackInt64sWire(t *testing.T, b []byte) []int64 {
+	var values []int64
+	for len(b) > 0 {
+		v, n := protowire.ConsumeVarint(b)
+		require.GreaterOrEqual(t, n, 0, "invalid packed varint")
+		values = append(values, int64(v))
+		b = b[n:]
+	}
+	return values
+}
+
 // encodedSubsetStatsWire holds the values of an EncodedSubsetStats message. Tests use protowire for its wire form.
 // The wire form then does not depend on the generated code.
 type encodedSubsetStatsWire struct {
@@ -2400,6 +2896,10 @@ func appendEncodedOperatorEvaluationStatsWire(b []byte, timeRange QueryTimeRange
 		b = appendBytesField(b, 2, appendEncodedSubsetStatsWire(nil, subset))
 	}
 
+	return appendQueryTimeRangeField(b, timeRange)
+}
+
+func appendQueryTimeRangeField(b []byte, timeRange QueryTimeRange) []byte {
 	var encodedTimeRange []byte
 	encodedTimeRange = appendVarintField(encodedTimeRange, 1, uint64(timeRange.StartT))
 	encodedTimeRange = appendVarintField(encodedTimeRange, 2, uint64(timeRange.EndT))
@@ -2455,21 +2955,21 @@ func appendVarintField(b []byte, num protowire.Number, v uint64) []byte {
 	return protowire.AppendVarint(b, v)
 }
 
+// smallEncodedStatsValue returns a value for one step of a remote request.
+// It returns a value from 0 to 2 with probability 0.9, and a value from 0 to 100 otherwise.
+func smallEncodedStatsValue(r *rand.Rand) int64 {
+	if r.IntN(10) < 9 {
+		return r.Int64N(3)
+	}
+
+	return r.Int64N(101)
+}
+
 var encodedStatsBenchmarkValues = []struct {
 	name  string
 	value func(r *rand.Rand) int64
 }{
-	{
-		// Most steps of a remote request read no samples or one sample.
-		name: "small",
-		value: func(r *rand.Rand) int64 {
-			if r.IntN(10) < 9 {
-				return r.Int64N(3)
-			}
-
-			return r.Int64N(101)
-		},
-	},
+	{name: "small", value: smallEncodedStatsValue},
 	{
 		name: "large",
 		value: func(r *rand.Rand) int64 {

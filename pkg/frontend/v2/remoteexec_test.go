@@ -748,6 +748,9 @@ func TestExecutionResponses_FinishedReadingAndFinalize(t *testing.T) {
 				overallStats, err := response.FinishedReading(ctx)
 				if !expectSuccess {
 					require.Equal(t, expectedError, err)
+
+					response.Close()
+					require.Zerof(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes(), "buffers should be released when closing response, have: %v", memoryConsumptionTracker.DescribeCurrentMemoryConsumption())
 					return
 				}
 
@@ -780,6 +783,11 @@ func TestExecutionResponses_FinishedReadingAndFinalize(t *testing.T) {
 				require.ElementsMatch(t, expectedInfos, infos)
 
 				// TODO: test per-node annotations
+
+				operatorStats.Close()
+				expectedOperatorStats.Close()
+				response.Close()
+				require.Zerof(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes(), "buffers should be released when closing response, have: %v", memoryConsumptionTracker.DescribeCurrentMemoryConsumption())
 			})
 		}
 	}
