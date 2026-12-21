@@ -935,6 +935,36 @@ func TestConfig_ValidateNumShards(t *testing.T) {
 	}
 }
 
+func TestConfig_ValidateSnapshotCleanup(t *testing.T) {
+	cluster := fakeKafkaCluster(t)
+	for name, tc := range map[string]struct {
+		interval    time.Duration
+		jitter      float64
+		expectedErr string
+	}{
+		"defaults":              {interval: time.Hour, jitter: 0.25},
+		"no jitter":             {interval: time.Minute, jitter: 0},
+		"max jitter":            {interval: time.Minute, jitter: 1},
+		"zero interval":         {interval: 0, jitter: 0.25, expectedErr: `invalid usage-tracker snapshot cleanup interval "0s", should be greater than 0`},
+		"negative interval":     {interval: -time.Minute, jitter: 0.25, expectedErr: `invalid usage-tracker snapshot cleanup interval "-1m0s", should be greater than 0`},
+		"negative jitter":       {interval: time.Hour, jitter: -0.1, expectedErr: "invalid usage-tracker snapshot cleanup interval jitter -0.100000, should be between 0 and 1"},
+		"jitter greater than 1": {interval: time.Hour, jitter: 1.5, expectedErr: "invalid usage-tracker snapshot cleanup interval jitter 1.500000, should be between 0 and 1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := newTestUsageTrackerConfig(t, "usage-tracker-zone-a-0", "zone-a", nil, nil, cluster)
+			cfg.SnapshotCleanupInterval = tc.interval
+			cfg.SnapshotCleanupIntervalJitter = tc.jitter
+
+			err := cfg.ValidateForUsageTracker()
+			if tc.expectedErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tc.expectedErr)
+		})
+	}
+}
+
 func TestConfig_ValidateReceivedSeriesEstimation(t *testing.T) {
 	cluster := fakeKafkaCluster(t)
 	for name, tc := range map[string]struct {
