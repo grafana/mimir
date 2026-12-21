@@ -337,27 +337,20 @@ func (p *partitionOffsetClient) fetchPartitionsEndOffsets(ctx context.Context, p
 //
 // The Kafka client reads partition leaders from metadata it caches for MetadataMinAge, and fails the request of a
 // partition that has no leader in it without sending it or retrying it. So while a partition in req has no leader,
-// listOffsets refreshes that metadata and issues req again.
-//
-// The Kafka client's retry timeout limits the time all the attempts take together. A retry timeout of 0 sets no
-// limit, as it does in the Kafka client.
+// listOffsets refreshes that metadata and issues req again, for as long as the Kafka client's retry timeout. A retry
+// timeout of 0 sets no limit, as it does in the Kafka client.
 func (p *partitionOffsetClient) listOffsets(ctx context.Context, req *kmsg.ListOffsetsRequest) []kgo.ResponseShard {
-	retryCtx := ctx
-	if retryTimeout := p.client.OptValue(kgo.RetryTimeoutFn).(func(int16) time.Duration)(req.Key()); retryTimeout > 0 {
-		var cancel context.CancelFunc
-		retryCtx, cancel = context.WithTimeout(ctx, retryTimeout)
-		defer cancel()
-	}
-
-	retry := backoff.New(retryCtx, backoff.Config{MinBackoff: 100 * time.Millisecond, MaxBackoff: time.Second})
+	retryTimeout := p.client.OptValue(kgo.RetryTimeoutFn).(func(int16) time.Duration)(req.Key())
+	retry := backoff.New(ctx, backoff.Config{MinBackoff: 100 * time.Millisecond, MaxBackoff: time.Second})
+	startTime := time.Now()
 
 	for {
-		shards := p.client.RequestSharded(retryCtx, req)
+		shards := p.client.RequestSharded(ctx, req)
 
 		hasLeaderlessPartition := slices.ContainsFunc(shards, func(shard kgo.ResponseShard) bool {
 			return errors.Is(shard.Err, kerr.LeaderNotAvailable)
 		})
-		if !hasLeaderlessPartition {
+		if !hasLeaderlessPartition || (retryTimeout > 0 && time.Since(startTime) >= retryTimeout) {
 			return shards
 		}
 
@@ -370,13 +363,13 @@ func (p *partitionOffsetClient) listOffsets(ctx context.Context, req *kmsg.ListO
 
 		// The smallest limit, so that the cached metadata is always replaced. A failed refresh keeps the cached
 		// metadata, so req fails the same way and the refresh is attempted again.
-		if _, err := p.client.RequestCachedMetadata(retryCtx, metadataReq, time.Nanosecond); err != nil && retryCtx.Err() == nil {
+		if _, err := p.client.RequestCachedMetadata(ctx, metadataReq, time.Nanosecond); err != nil && ctx.Err() == nil {
 			level.Warn(p.logger).Log("msg", "failed to refresh the metadata of a partition with no leader", "err", err)
 		}
 
 		retry.Wait()
-		if !retry.Ongoing() {
-			return shards
+		if err := ctx.Err(); err != nil {
+			return []kgo.ResponseShard{{Req: req, Err: err}}
 		}
 	}
 }

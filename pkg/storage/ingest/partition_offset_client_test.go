@@ -663,6 +663,50 @@ func TestPartitionOffsetClient_FetchPartitionsLastProducedOffsets(t *testing.T) 
 		assert.Equal(t, map[int32]int64{0: -1, 1: -1, 2: -1}, offsets[topicName])
 		assert.Negative(t, leaderlessResponses.Load())
 	})
+
+	t.Run("should return the context error if the context is done while a partition has no leader", func(t *testing.T) {
+		t.Parallel()
+
+		cluster, clusterAddr := testkafka.CreateCluster(t, numPartitions, topicName)
+		kafkaCfg := createTestKafkaConfig(clusterAddr, topicName)
+
+		respondWithLeaderlessMetadata(ctx, t, cluster, kafkaCfg, topicName, 0, math.MaxInt64)
+
+		reader := newPartitionOffsetClient(createTestKafkaClient(t, kafkaCfg), prometheus.NewPedanticRegistry(), logger)
+
+		// The context is done before the retry timeout elapses.
+		reqCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+
+		_, err := reader.FetchPartitionsLastProducedOffsets(reqCtx, map[string][]int32{topicName: allPartitionIDs})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+
+	t.Run("should not interrupt a retried request when the retry timeout elapses", func(t *testing.T) {
+		t.Parallel()
+
+		cluster, clusterAddr := testkafka.CreateCluster(t, numPartitions, topicName)
+
+		kafkaCfg := createTestKafkaConfig(clusterAddr, topicName)
+		kafkaCfg.LastProducedOffsetRetryTimeout = time.Second
+
+		leaderlessResponses := respondWithLeaderlessMetadata(ctx, t, cluster, kafkaCfg, topicName, 0, 2)
+
+		// Once the partition has a leader, the response to the request takes as long as the retry timeout.
+		cluster.ControlKey(int16(kmsg.ListOffsets), func(kmsg.Request) (kmsg.Response, error, bool) {
+			cluster.KeepControl()
+			time.Sleep(kafkaCfg.LastProducedOffsetRetryTimeout)
+			return nil, nil, false
+		})
+
+		reader := newPartitionOffsetClient(createTestKafkaClient(t, kafkaCfg), prometheus.NewPedanticRegistry(), logger)
+
+		// Only the partition with no leader is requested, so that no request is sent until it has a leader.
+		offsets, err := reader.FetchPartitionsLastProducedOffsets(ctx, map[string][]int32{topicName: {0}})
+		require.NoError(t, err)
+		assert.Equal(t, map[int32]int64{0: -1}, offsets[topicName])
+		assert.Negative(t, leaderlessResponses.Load())
+	})
 }
 
 // respondWithLeaderlessMetadata makes cluster respond to the next numResponses Metadata requests for topicName
