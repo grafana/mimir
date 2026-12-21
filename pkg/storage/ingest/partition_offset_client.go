@@ -337,21 +337,27 @@ func (p *partitionOffsetClient) fetchPartitionsEndOffsets(ctx context.Context, p
 //
 // The Kafka client reads partition leaders from metadata it caches for MetadataMinAge, and fails the request of a
 // partition that has no leader in it without sending it or retrying it. So while a partition in req has no leader,
-// listOffsets refreshes that metadata and issues req again, until the Kafka client's retry timeout elapses.
+// listOffsets refreshes that metadata and issues req again.
+//
+// The Kafka client's retry timeout limits the time all the attempts take together. A retry timeout of 0 sets no
+// limit, as it does in the Kafka client.
 func (p *partitionOffsetClient) listOffsets(ctx context.Context, req *kmsg.ListOffsetsRequest) []kgo.ResponseShard {
-	retryTimeout := p.client.OptValue(kgo.RetryTimeoutFn).(func(int16) time.Duration)(req.Key())
-	retryCtx, cancel := context.WithTimeout(ctx, retryTimeout)
-	defer cancel()
+	retryCtx := ctx
+	if retryTimeout := p.client.OptValue(kgo.RetryTimeoutFn).(func(int16) time.Duration)(req.Key()); retryTimeout > 0 {
+		var cancel context.CancelFunc
+		retryCtx, cancel = context.WithTimeout(ctx, retryTimeout)
+		defer cancel()
+	}
 
 	retry := backoff.New(retryCtx, backoff.Config{MinBackoff: 100 * time.Millisecond, MaxBackoff: time.Second})
 
 	for {
-		shards := p.client.RequestSharded(ctx, req)
+		shards := p.client.RequestSharded(retryCtx, req)
 
 		hasLeaderlessPartition := slices.ContainsFunc(shards, func(shard kgo.ResponseShard) bool {
 			return errors.Is(shard.Err, kerr.LeaderNotAvailable)
 		})
-		if !hasLeaderlessPartition || !retry.Ongoing() {
+		if !hasLeaderlessPartition {
 			return shards
 		}
 
@@ -369,6 +375,9 @@ func (p *partitionOffsetClient) listOffsets(ctx context.Context, req *kmsg.ListO
 		}
 
 		retry.Wait()
+		if !retry.Ongoing() {
+			return shards
+		}
 	}
 }
 

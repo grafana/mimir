@@ -645,6 +645,24 @@ func TestPartitionOffsetClient_FetchPartitionsLastProducedOffsets(t *testing.T) 
 		// The client under test got the metadata more than once.
 		assert.Less(t, leaderlessResponses.Load(), int64(math.MaxInt64-1))
 	})
+
+	t.Run("should retry the request with no time limit if the retry timeout is 0", func(t *testing.T) {
+		t.Parallel()
+
+		cluster, clusterAddr := testkafka.CreateCluster(t, numPartitions, topicName)
+
+		kafkaCfg := createTestKafkaConfig(clusterAddr, topicName)
+		kafkaCfg.LastProducedOffsetRetryTimeout = 0
+
+		leaderlessResponses := respondWithLeaderlessMetadata(ctx, t, cluster, kafkaCfg, topicName, 0, 2)
+
+		reader := newPartitionOffsetClient(createTestKafkaClient(t, kafkaCfg), prometheus.NewPedanticRegistry(), logger)
+
+		offsets, err := reader.FetchPartitionsLastProducedOffsets(ctx, map[string][]int32{topicName: allPartitionIDs})
+		require.NoError(t, err)
+		assert.Equal(t, map[int32]int64{0: -1, 1: -1, 2: -1}, offsets[topicName])
+		assert.Negative(t, leaderlessResponses.Load())
+	})
 }
 
 // respondWithLeaderlessMetadata makes cluster respond to the next numResponses Metadata requests for topicName
