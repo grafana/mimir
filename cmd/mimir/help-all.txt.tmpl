@@ -463,8 +463,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -blocks-storage.bucket-store.chunks-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
-  -blocks-storage.bucket-store.chunks-cache.memcached.free-list-shards int
-    	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -blocks-storage.bucket-store.chunks-cache.memcached.free-list-stripes int
+    	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -blocks-storage.bucket-store.chunks-cache.memcached.max-async-buffer-batch-age duration
     	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
   -blocks-storage.bucket-store.chunks-cache.memcached.max-async-buffer-batch-items int
@@ -529,8 +529,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -blocks-storage.bucket-store.index-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
-  -blocks-storage.bucket-store.index-cache.memcached.free-list-shards int
-    	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -blocks-storage.bucket-store.index-cache.memcached.free-list-stripes int
+    	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-batch-age duration
     	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
   -blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-batch-items int
@@ -591,8 +591,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -blocks-storage.bucket-store.index-header-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
-  -blocks-storage.bucket-store.index-header-cache.memcached.free-list-shards int
-    	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -blocks-storage.bucket-store.index-header-cache.memcached.free-list-stripes int
+    	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-batch-age duration
     	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
   -blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-batch-items int
@@ -679,8 +679,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -blocks-storage.bucket-store.metadata-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
-  -blocks-storage.bucket-store.metadata-cache.memcached.free-list-shards int
-    	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -blocks-storage.bucket-store.metadata-cache.memcached.free-list-stripes int
+    	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-batch-age duration
     	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
   -blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-batch-items int
@@ -1433,8 +1433,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -compactor.scheduler-client.metadata-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
-  -compactor.scheduler-client.metadata-cache.memcached.free-list-shards int
-    	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -compactor.scheduler-client.metadata-cache.memcached.free-list-stripes int
+    	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-batch-age duration
     	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
   -compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-batch-items int
@@ -1678,9 +1678,9 @@ Usage of ./cmd/mimir/mimir:
   -distributor.retry-after-header.enabled
     	Enables inclusion of the Retry-After header in the response: true includes it for client retry guidance, false omits it. (default true)
   -distributor.retry-after-header.max-backoff duration
-    	Maximum duration of the Retry-After HTTP header in responses to 429/5xx errors. Must be greater than or equal to 1s. Backoff is calculated as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either direction. RetryAttempt is the value of the Retry-Attempt HTTP header. (default 1m36s)
+    	Maximum duration of the Retry-After HTTP header in responses to 429/5xx errors. Must be a whole number of seconds, greater than or equal to 1s, and greater than or equal to -distributor.retry-after-header.min-backoff. Backoff is calculated as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either direction. RetryAttempt is the value of the Retry-Attempt HTTP header. (default 1m36s)
   -distributor.retry-after-header.min-backoff duration
-    	Minimum duration of the Retry-After HTTP header in responses to 429/5xx errors. Must be greater than or equal to 1s. Backoff is calculated as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either direction. RetryAttempt is the value of the Retry-Attempt HTTP header. (default 6s)
+    	Minimum duration of the Retry-After HTTP header in responses to 429/5xx errors. Must be a whole number of seconds, greater than or equal to 1s, and less than or equal to -distributor.retry-after-header.max-backoff. Backoff is calculated as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either direction. RetryAttempt is the value of the Retry-Attempt HTTP header. (default 6s)
   -distributor.reusable-ingester-push-workers int
     	Number of pre-allocated workers used to forward push requests to the ingesters. If 0, no workers will be used and a new goroutine will be spawned for each ingester push request. If not enough workers available, new goroutine will be spawned. (Note: this is a performance optimization, not a limiting feature.) (default 2000)
   -distributor.ring.auto-forget-unhealthy-periods int
@@ -2675,8 +2675,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -querier.mimir-query-engine.range-vector-splitting.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
-  -querier.mimir-query-engine.range-vector-splitting.memcached.free-list-shards int
-    	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -querier.mimir-query-engine.range-vector-splitting.memcached.free-list-stripes int
+    	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-batch-age duration
     	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
   -querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-batch-items int
@@ -2945,8 +2945,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -query-frontend.cardinality-estimation-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
-  -query-frontend.cardinality-estimation-cache.memcached.free-list-shards int
-    	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -query-frontend.cardinality-estimation-cache.memcached.free-list-stripes int
+    	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-batch-age duration
     	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
   -query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-batch-items int
@@ -3135,8 +3135,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -query-frontend.results-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
-  -query-frontend.results-cache.memcached.free-list-shards int
-    	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -query-frontend.results-cache.memcached.free-list-stripes int
+    	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -query-frontend.results-cache.memcached.max-async-buffer-batch-age duration
     	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
   -query-frontend.results-cache.memcached.max-async-buffer-batch-items int
@@ -3395,8 +3395,8 @@ Usage of ./cmd/mimir/mimir:
     	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -ruler-storage.cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
-  -ruler-storage.cache.memcached.free-list-shards int
-    	[experimental] The number of shards to stripe the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of shards reduces lock contention at the cost of higher or wasted memory. (default 1)
+  -ruler-storage.cache.memcached.free-list-stripes int
+    	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -ruler-storage.cache.memcached.max-async-buffer-batch-age duration
     	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
   -ruler-storage.cache.memcached.max-async-buffer-batch-items int

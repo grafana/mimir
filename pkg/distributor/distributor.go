@@ -1058,7 +1058,7 @@ func (d *Distributor) stopping(_ error) error {
 // series, and records the removals in res. If res.Error() holds an error
 // afterwards, it explains the first invalid finding.
 // May alter timeseries data in-place.
-func (d *Distributor) validateSamples(res *validationResult, now model.Time, ts *mimirpb.PreallocTimeseries, cfg sampleValidationConfig, sampleDelay prometheus.Observer) {
+func (v *writeRequestValidator) validateSamples(res *validationResult, now model.Time, ts *mimirpb.PreallocTimeseries) {
 	if len(ts.Samples) == 0 {
 		return
 	}
@@ -1084,9 +1084,9 @@ func (d *Distributor) validateSamples(res *validationResult, now model.Time, ts 
 			timestamps[s.TimestampMs] = struct{}{}
 		}
 		delta := now - model.Time(s.TimestampMs)
-		sampleDelay.Observe(float64(delta) / 1000)
+		v.sampleDelay.Observe(float64(delta) / 1000)
 
-		if !validateSample(res, now, cfg, ts.Labels, s) {
+		if !validateSample(res, now, v.cfg.samples, ts.Labels, s) {
 			continue
 		}
 
@@ -1104,7 +1104,7 @@ func (d *Distributor) validateSamples(res *validationResult, now model.Time, ts 
 // series, and records the removals in res. If res.Error() holds an error
 // afterwards, it explains the first invalid finding.
 // May alter timeseries data in-place.
-func (d *Distributor) validateHistograms(res *validationResult, now model.Time, ts *mimirpb.PreallocTimeseries, cfg sampleValidationConfig, sampleDelay prometheus.Observer) {
+func (v *writeRequestValidator) validateHistograms(res *validationResult, now model.Time, ts *mimirpb.PreallocTimeseries) {
 	if len(ts.Histograms) == 0 {
 		return
 	}
@@ -1134,9 +1134,9 @@ func (d *Distributor) validateHistograms(res *validationResult, now model.Time, 
 		}
 
 		delta := now - model.Time(ts.Histograms[idx].Timestamp)
-		sampleDelay.Observe(float64(delta) / 1000)
+		v.sampleDelay.Observe(float64(delta) / 1000)
 
-		updated, valid := validateSampleHistogram(res, now, cfg, ts.Labels, &ts.Histograms[idx])
+		updated, valid := validateSampleHistogram(res, now, v.cfg.samples, ts.Labels, &ts.Histograms[idx])
 		if !valid {
 			histogramsUpdated = true
 			continue
@@ -1155,14 +1155,14 @@ func (d *Distributor) validateHistograms(res *validationResult, now model.Time, 
 
 // validateExemplars validates exemplars of a single timeseries.
 // May alter timeseries data in-place.
-func (d *Distributor) validateExemplars(ts *mimirpb.PreallocTimeseries, userID string, minExemplarTS, maxExemplarTS int64) {
-	if d.limits.MaxGlobalExemplarsPerUser(userID) == 0 {
+func (v *writeRequestValidator) validateExemplars(ts *mimirpb.PreallocTimeseries) {
+	if v.maxGlobalExemplarsPerUser == 0 {
 		ts.ClearExemplars()
 		return
 	}
-	allowedExemplars := d.limits.MaxExemplarsPerSeriesPerRequest(userID)
+	allowedExemplars := v.maxExemplarsPerSeriesPerRequest
 	if allowedExemplars > 0 && len(ts.Exemplars) > allowedExemplars {
-		d.exemplarValidationMetrics.tooManyExemplars.WithLabelValues(userID).Add(float64(len(ts.Exemplars) - allowedExemplars))
+		v.exemplarMetrics.tooManyExemplars.WithLabelValues(v.userID).Add(float64(len(ts.Exemplars) - allowedExemplars))
 		ts.ResizeExemplars(allowedExemplars)
 	}
 
@@ -1170,13 +1170,13 @@ func (d *Distributor) validateExemplars(ts *mimirpb.PreallocTimeseries, userID s
 	isInOrder := true
 	for i := 0; i < len(ts.Exemplars); {
 		e := ts.Exemplars[i]
-		if err := validateExemplar(d.exemplarValidationMetrics, userID, ts.Labels, e); err != nil {
+		if err := validateExemplar(v.exemplarMetrics, v.userID, ts.Labels, e); err != nil {
 			// OTel sends empty exemplars by default which aren't useful and are discarded by TSDB, so let's just skip invalid ones and ingest the data we can instead of returning an error.
 			ts.DeleteExemplarByMovingLast(i)
 			// Don't increase index i. After moving the last exemplar to this index, we want to check it again.
 			continue
 		}
-		if !validateExemplarTimestamp(d.exemplarValidationMetrics, userID, minExemplarTS, maxExemplarTS, e) {
+		if !validateExemplarTimestamp(v.exemplarMetrics, v.userID, v.minExemplarTS, v.maxExemplarTS, e) {
 			ts.DeleteExemplarByMovingLast(i)
 			// Don't increase index i. After moving the last exemplar to this index, we want to check it again.
 			continue
@@ -1193,29 +1193,69 @@ func (d *Distributor) validateExemplars(ts *mimirpb.PreallocTimeseries, userID s
 	}
 }
 
+// writeRequestValidator validates the series of a single write request.
+//
+// Series can't be validated in isolation, only in the context of their whole write request:
+// validation may replace label values, and in a RW v2 request the series that reference
+// the same symbol share its bytes, so they must all get the same replacement.
+// Use a new writeRequestValidator for each request, and validate all its series with it.
+type writeRequestValidator struct {
+	userID                          string
+	now                             time.Time
+	cfg                             validationConfig
+	skipLabelValidation             bool
+	skipLabelCountValidation        bool
+	minExemplarTS                   int64
+	maxExemplarTS                   int64
+	maxGlobalExemplarsPerUser       int
+	maxExemplarsPerSeriesPerRequest int
+	sampleDelay                     prometheus.Observer
+	exemplarMetrics                 *exemplarValidationMetrics
+
+	valueTooLongSummaries labelValueTooLongSummaries
+	// valueTooLongReplacements keys reference the request buffer, so the validator must not outlive the request.
+	valueTooLongReplacements map[mimirpb.UnsafeMutableString]string
+}
+
+func (d *Distributor) newWriteRequestValidator(userID string, now time.Time, cfg validationConfig, skipLabelValidation, skipLabelCountValidation bool, minExemplarTS, maxExemplarTS int64) *writeRequestValidator {
+	return &writeRequestValidator{
+		userID:                          userID,
+		now:                             now,
+		cfg:                             cfg,
+		skipLabelValidation:             skipLabelValidation,
+		skipLabelCountValidation:        skipLabelCountValidation,
+		minExemplarTS:                   minExemplarTS,
+		maxExemplarTS:                   maxExemplarTS,
+		maxGlobalExemplarsPerUser:       d.limits.MaxGlobalExemplarsPerUser(userID),
+		maxExemplarsPerSeriesPerRequest: d.limits.MaxExemplarsPerSeriesPerRequest(userID),
+		sampleDelay:                     d.sampleDelay.WithLabelValues(userID),
+		exemplarMetrics:                 d.exemplarValidationMetrics,
+	}
+}
+
 // validateSeries removes invalid or duplicated samples and histograms from a
 // single time series, and records the removals in res. If res.Error() holds an
 // error afterwards, it explains the first validation finding. Returns true if
 // the entire series is considered valid. May alter timeseries data in-place.
-func (d *Distributor) validateSeries(res *validationResult, nowt time.Time, ts *mimirpb.PreallocTimeseries, userID string, cfg validationConfig, skipLabelValidation, skipLabelCountValidation bool, minExemplarTS, maxExemplarTS int64, valueTooLongSummaries *labelValueTooLongSummaries, sampleDelay prometheus.Observer) (valid bool) {
+func (v *writeRequestValidator) validateSeries(res *validationResult, ts *mimirpb.PreallocTimeseries) (valid bool) {
 	totalSamplesAndHistograms := len(ts.Samples) + len(ts.Histograms)
-	if !validateLabels(res, cfg.labels, ts.Labels, skipLabelValidation, skipLabelCountValidation, valueTooLongSummaries, totalSamplesAndHistograms) {
+	if !v.validateLabels(res, ts.Labels, totalSamplesAndHistograms) {
 		// The whole timeseries is invalid, all of its samples are rejected: drop them.
 		ts.Samples = ts.Samples[:0]
 		ts.Histograms = ts.Histograms[:0]
 		return false
 	}
 
-	now := model.TimeFromUnixNano(nowt.UnixNano())
-	d.validateSamples(res, now, ts, cfg.samples, sampleDelay)
-	d.validateHistograms(res, now, ts, cfg.samples, sampleDelay)
+	now := model.TimeFromUnixNano(v.now.UnixNano())
+	v.validateSamples(res, now, ts)
+	v.validateHistograms(res, now, ts)
 	if res.rejectedSamples > 0 && len(ts.Samples)+len(ts.Histograms) == 0 {
 		// The series is empty, as a result of validation. The
 		// prePushValidationMiddleware will remove it from the push request, hence, there
 		// is no point in validating its exemplars.
 		return false
 	}
-	d.validateExemplars(ts, userID, minExemplarTS, maxExemplarTS)
+	v.validateExemplars(ts)
 	return true
 }
 
@@ -1646,12 +1686,13 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 
 		var rejectedSamplesCount int64
 		var seriesRes validationResult
-		sampleDelay := d.sampleDelay.WithLabelValues(userID)
 		var removeIndexes []int
 		totalSamples, totalExemplars := 0, 0
 		const maxMetricsWithDeduplicatedSamplesToTrace = 10
 		var dedupedPerUnsafeMetricName map[string]int
-		var valueTooLongSummaries labelValueTooLongSummaries
+		skipLabelValidation := d.cfg.SkipLabelValidation || req.GetSkipLabelValidation()
+		skipLabelCountValidation := d.cfg.SkipLabelCountValidation || req.GetSkipLabelCountValidation()
+		validator := d.newWriteRequestValidator(userID, now, cfg, skipLabelValidation, skipLabelCountValidation, minExemplarTS, maxExemplarTS)
 
 		for tsIdx, ts := range req.Timeseries {
 			totalSamples += len(ts.Samples)
@@ -1663,12 +1704,9 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 
 			d.labelsHistogram.Observe(float64(len(ts.Labels)))
 
-			skipLabelValidation := d.cfg.SkipLabelValidation || req.GetSkipLabelValidation()
-			skipLabelCountValidation := d.cfg.SkipLabelCountValidation || req.GetSkipLabelCountValidation()
-
 			// Note that validateSeries may drop some data in ts.
 			seriesRes.resetCounters()
-			valid := d.validateSeries(&seriesRes, now, &req.Timeseries[tsIdx], userID, cfg, skipLabelValidation, skipLabelCountValidation, minExemplarTS, maxExemplarTS, &valueTooLongSummaries, sampleDelay)
+			valid := validator.validateSeries(&seriesRes, &req.Timeseries[tsIdx])
 			d.sampleValidationMetrics.update(seriesRes.discardedSamplesByReason, userID, pushReq.group)
 			d.updateCostAttribution(ts.Labels, userID, seriesRes.discardedSamplesByReason, now)
 			rejectedSamplesCount += int64(seriesRes.rejectedSamples)
@@ -1725,7 +1763,7 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 			d.droppedNativeHistograms.WithLabelValues(userID).Add(float64(droppedNativeHistograms))
 		}
 
-		d.logLabelValueTooLongSummaries(userID, valueTooLongSummaries)
+		d.logLabelValueTooLongSummaries(userID, validator.valueTooLongSummaries)
 
 		d.incomingSamplesPerRequest.WithLabelValues(userID).Observe(float64(totalSamples))
 		d.incomingExemplarsPerRequest.WithLabelValues(userID).Observe(float64(totalExemplars))

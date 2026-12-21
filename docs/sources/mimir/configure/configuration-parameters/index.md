@@ -1035,15 +1035,19 @@ retry_after_header:
   [enabled: <boolean> | default = true]
 
   # (advanced) Minimum duration of the Retry-After HTTP header in responses to
-  # 429/5xx errors. Must be greater than or equal to 1s. Backoff is calculated
-  # as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either
-  # direction. RetryAttempt is the value of the Retry-Attempt HTTP header.
+  # 429/5xx errors. Must be a whole number of seconds, greater than or equal to
+  # 1s, and less than or equal to -distributor.retry-after-header.max-backoff.
+  # Backoff is calculated as MinBackoff*2^(RetryAttempt-1) seconds with random
+  # jitter of 50% in either direction. RetryAttempt is the value of the
+  # Retry-Attempt HTTP header.
   # CLI flag: -distributor.retry-after-header.min-backoff
   [min_backoff: <duration> | default = 6s]
 
   # (advanced) Maximum duration of the Retry-After HTTP header in responses to
-  # 429/5xx errors. Must be greater than or equal to 1s. Backoff is calculated
-  # as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either
+  # 429/5xx errors. Must be a whole number of seconds, greater than or equal to
+  # 1s, and greater than or equal to
+  # -distributor.retry-after-header.min-backoff. Backoff is calculated as
+  # MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either
   # direction. RetryAttempt is the value of the Retry-Attempt HTTP header.
   # CLI flag: -distributor.retry-after-header.max-backoff
   [max_backoff: <duration> | default = 1m36s]
@@ -7661,12 +7665,11 @@ The `memcached` block configures the Memcached-based caching backend. The suppor
 # CLI flag: -<prefix>.memcached.max-item-size
 [max_item_size: <int> | default = 1048576]
 
-# (experimental) The number of shards to stripe the free list used for
-# connections in the cache client over. Must be a power of 2. Increasing the
-# number of shards reduces lock contention at the cost of higher or wasted
-# memory.
-# CLI flag: -<prefix>.memcached.free-list-shards
-[free_list_shards: <int> | default = 1]
+# (advanced) The number of stripes to split the free list used for connections
+# in the cache client over. Must be a power of 2. Increasing the number of
+# stripes reduces lock contention at the cost of marginally higher memory.
+# CLI flag: -<prefix>.memcached.free-list-stripes
+[free_list_stripes: <int> | default = 16]
 
 # (advanced) Enable connecting to Memcached with TLS.
 # CLI flag: -<prefix>.memcached.tls-enabled
