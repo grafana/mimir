@@ -1866,6 +1866,78 @@ func TestRemoteExecutionGroupEvaluator_StatsMemoryConsumptionLimit(t *testing.T)
 	require.Zerof(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes(), "buffers should be released when closing response, have: %v", memoryConsumptionTracker.DescribeCurrentMemoryConsumption())
 }
 
+func TestRemoteExecutionGroupEvaluator_StatsMissingForOneNode(t *testing.T) {
+	ctx := t.Context()
+	timeRange := types.NewInstantQueryTimeRange(time.Now())
+
+	stream := &mockResponseStream{
+		responses: []mockResponse{
+			{msg: newEvaluationCompletedWithPerNodeStats(1234, nil, nil, map[int64]types.EncodedOperatorEvaluationStats{0: newTestEncodedStats(timeRange)})},
+		},
+	}
+
+	memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
+	evaluator := NewRemoteExecutionGroupEvaluator(&mockFrontend{stream: stream}, Config{}, log.NewNopLogger(), false, &planning.QueryParameters{}, memoryConsumptionTracker)
+
+	resp1, err := evaluator.CreateInstantVectorExecution(ctx, createDummyNode(), timeRange)
+	require.NoError(t, err)
+	resp2, err := evaluator.CreateInstantVectorExecution(ctx, createDummyNode(), timeRange)
+	require.NoError(t, err)
+	require.NoError(t, resp1.Start(ctx))
+
+	_, err = resp1.FinishedReading(ctx)
+	require.NoError(t, err)
+	_, err = resp2.FinishedReading(ctx)
+	require.NoError(t, err)
+
+	// The querier sent stats for the first node only. The second node must get an error, not empty stats.
+	decoded, _, err := resp1.Finalize(ctx)
+	require.NoError(t, err)
+	_, _, err = resp2.Finalize(ctx)
+	require.EqualError(t, err, "attempted to get stats for node 1, but the querier did not return any stats for that node")
+
+	decoded.Close()
+	resp1.Close()
+	resp2.Close()
+	require.Zerof(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes(), "buffers should be released when closing response, have: %v", memoryConsumptionTracker.DescribeCurrentMemoryConsumption())
+}
+
+func TestRemoteExecutionGroupEvaluator_StatsDecodeErrorInFinalize(t *testing.T) {
+	ctx := t.Context()
+	timeRange := types.NewInstantQueryTimeRange(time.Now())
+	malformedStats := types.EncodedOperatorEvaluationStats{
+		TimeRange: timeRange.Encode(),
+		AllSeries: types.EncodedSubsetStats{
+			SamplesProcessedPerStep:     []int64{1, 2},
+			SamplesReadIfSubsequentStep: []int64{1},
+			SamplesReadIfFirstStep:      []int64{1},
+		},
+	}
+
+	stream := &mockResponseStream{
+		responses: []mockResponse{
+			{msg: newEvaluationCompletedWithPerNodeStats(1234, nil, nil, map[int64]types.EncodedOperatorEvaluationStats{0: malformedStats})},
+		},
+	}
+
+	memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
+	evaluator := NewRemoteExecutionGroupEvaluator(&mockFrontend{stream: stream}, Config{}, log.NewNopLogger(), false, &planning.QueryParameters{}, memoryConsumptionTracker)
+
+	resp, err := evaluator.CreateInstantVectorExecution(ctx, createDummyNode(), timeRange)
+	require.NoError(t, err)
+	require.NoError(t, resp.Start(ctx))
+	_, err = resp.FinishedReading(ctx)
+	require.NoError(t, err)
+
+	// Finalize drops the held stats before Decode, so a decode error leaves nothing in the estimate.
+	_, _, err = resp.Finalize(ctx)
+	require.EqualError(t, err, "number of 'samples processed' steps in encoded form (2) does not match expected (1)")
+	require.Zero(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.BufferedQuerierResponses))
+
+	resp.Close()
+	require.Zerof(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes(), "have: %v", memoryConsumptionTracker.DescribeCurrentMemoryConsumption())
+}
+
 // newTestEncodedStats returns stats with three []int64 slices that have one value for each step of timeRange.
 func newTestEncodedStats(timeRange types.QueryTimeRange) types.EncodedOperatorEvaluationStats {
 	return types.EncodedOperatorEvaluationStats{
