@@ -234,7 +234,7 @@ func headSeriesRefsForTest(t *testing.T, db *userTSDB) []storage.SeriesRef {
 }
 
 // TestIngester_PartiallyDeletedIdleTSDBIsNotReopened verifies that the ingester
-// skips partially deleted TSDBs on restart. Missing WAL segments can prevent startup.
+// restarts without reopening an idle TSDB whose deletion was interrupted.
 func TestIngester_PartiallyDeletedIdleTSDBIsNotReopened(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("file permissions don't apply to root")
