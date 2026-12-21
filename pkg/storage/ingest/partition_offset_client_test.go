@@ -4,6 +4,8 @@ package ingest
 
 import (
 	"context"
+	"math"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kmsg"
 	"go.uber.org/atomic"
 
@@ -125,6 +128,23 @@ func TestPartitionOffsetClient_FetchPartitionLastProducedOffset(t *testing.T) {
 		})
 
 		wg.Wait()
+	})
+
+	t.Run("should refresh the metadata and retry the request while the partition has no leader in it", func(t *testing.T) {
+		t.Parallel()
+
+		cluster, clusterAddr := testkafka.CreateCluster(t, numPartitions, topicName)
+		kafkaCfg := createTestKafkaConfig(clusterAddr, topicName)
+
+		// The partition has no leader in the first metadata the client under test gets, nor in the first it refreshes.
+		leaderlessResponses := respondWithLeaderlessMetadata(ctx, t, cluster, kafkaCfg, topicName, partitionID, 2)
+
+		reader := newPartitionOffsetClient(createTestKafkaClient(t, kafkaCfg), prometheus.NewPedanticRegistry(), logger)
+
+		offset, err := reader.FetchPartitionLastProducedOffset(ctx, topicName, partitionID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(-1), offset)
+		assert.Negative(t, leaderlessResponses.Load())
 	})
 }
 
@@ -587,6 +607,88 @@ func TestPartitionOffsetClient_FetchPartitionsLastProducedOffsets(t *testing.T) 
 		_, err := reader.FetchPartitionsLastProducedOffsets(ctx, map[string][]int32{topicName: allPartitionIDs})
 		require.ErrorContains(t, err, "missing in the response")
 	})
+
+	t.Run("should refresh the metadata and retry the request while a partition has no leader in it", func(t *testing.T) {
+		t.Parallel()
+
+		cluster, clusterAddr := testkafka.CreateCluster(t, numPartitions, topicName)
+		kafkaCfg := createTestKafkaConfig(clusterAddr, topicName)
+
+		// Partition 0 has no leader in the first metadata the client under test gets, nor in the first it refreshes.
+		leaderlessResponses := respondWithLeaderlessMetadata(ctx, t, cluster, kafkaCfg, topicName, 0, 2)
+
+		reader := newPartitionOffsetClient(createTestKafkaClient(t, kafkaCfg), prometheus.NewPedanticRegistry(), logger)
+
+		offsets, err := reader.FetchPartitionsLastProducedOffsets(ctx, map[string][]int32{topicName: allPartitionIDs})
+		require.NoError(t, err)
+		assert.Equal(t, map[int32]int64{0: -1, 1: -1, 2: -1}, offsets[topicName])
+		assert.Negative(t, leaderlessResponses.Load())
+	})
+
+	t.Run("should return the error if a partition has no leader for longer than the retry timeout", func(t *testing.T) {
+		t.Parallel()
+
+		cluster, clusterAddr := testkafka.CreateCluster(t, numPartitions, topicName)
+
+		kafkaCfg := createTestKafkaConfig(clusterAddr, topicName)
+		kafkaCfg.LastProducedOffsetRetryTimeout = time.Second
+
+		leaderlessResponses := respondWithLeaderlessMetadata(ctx, t, cluster, kafkaCfg, topicName, 0, math.MaxInt64)
+
+		reader := newPartitionOffsetClient(createTestKafkaClient(t, kafkaCfg), prometheus.NewPedanticRegistry(), logger)
+
+		startTime := time.Now()
+		_, err := reader.FetchPartitionsLastProducedOffsets(ctx, map[string][]int32{topicName: allPartitionIDs})
+		require.ErrorIs(t, err, kerr.LeaderNotAvailable)
+		assert.GreaterOrEqual(t, time.Since(startTime), kafkaCfg.LastProducedOffsetRetryTimeout)
+
+		// The client under test got the metadata more than once.
+		assert.Less(t, leaderlessResponses.Load(), int64(math.MaxInt64-1))
+	})
+}
+
+// respondWithLeaderlessMetadata makes cluster respond to the next numResponses Metadata requests for topicName
+// with partitionID having no leader. It returns the number of such responses left, which is negative once
+// cluster has responded with the actual metadata.
+func respondWithLeaderlessMetadata(ctx context.Context, t *testing.T, cluster *kfake.Cluster, kafkaCfg KafkaConfig, topicName string, partitionID int32, numResponses int64) *atomic.Int64 {
+	t.Helper()
+
+	metadataTopic := kmsg.NewMetadataRequestTopic()
+	metadataTopic.Topic = kmsg.StringPtr(topicName)
+	metadataReq := kmsg.NewPtrMetadataRequest()
+	metadataReq.Topics = []kmsg.MetadataRequestTopic{metadataTopic}
+	metadataRes, err := metadataReq.RequestWith(ctx, createTestKafkaClient(t, kafkaCfg))
+	require.NoError(t, err)
+	require.Len(t, metadataRes.Topics, 1)
+
+	leaderlessMetadata := *metadataRes
+	leaderlessMetadata.Topics = slices.Clone(metadataRes.Topics)
+	leaderlessMetadata.Topics[0].Partitions = slices.Clone(metadataRes.Topics[0].Partitions)
+	for idx, partition := range leaderlessMetadata.Topics[0].Partitions {
+		if partition.Partition == partitionID {
+			leaderlessMetadata.Topics[0].Partitions[idx].Leader = -1
+			leaderlessMetadata.Topics[0].Partitions[idx].ErrorCode = kerr.LeaderNotAvailable.Code
+		}
+	}
+
+	leaderlessResponses := atomic.NewInt64(numResponses)
+	cluster.ControlKey(int16(kmsg.Metadata), func(kreq kmsg.Request) (kmsg.Response, error, bool) {
+		cluster.KeepControl()
+
+		req := kreq.(*kmsg.MetadataRequest)
+		if len(req.Topics) != 1 || req.Topics[0].Topic == nil || *req.Topics[0].Topic != topicName {
+			return nil, nil, false
+		}
+		if leaderlessResponses.Dec() < 0 {
+			return nil, nil, false
+		}
+
+		res := leaderlessMetadata
+		res.SetVersion(req.GetVersion())
+		return &res, nil, true
+	})
+
+	return leaderlessResponses
 }
 
 func TestPartitionOffsetClient_ListTopicPartitionIDs(t *testing.T) {

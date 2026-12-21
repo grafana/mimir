@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
+	"github.com/grafana/dskit/backoff"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -157,7 +159,7 @@ func (p *partitionOffsetClient) fetchPartitionOffset(ctx context.Context, topic 
 
 	// Even if we share the same client, other in-flight requests are not canceled once this context is canceled
 	// (or its deadline is exceeded). We've verified it with a unit test.
-	resps := p.client.RequestSharded(ctx, req)
+	resps := p.listOffsets(ctx, req)
 
 	// Since we issued a request for only 1 partition, we expect exactly 1 response.
 	if expected := 1; len(resps) != expected {
@@ -288,7 +290,7 @@ func (p *partitionOffsetClient) fetchPartitionsEndOffsets(ctx context.Context, p
 
 	// Execute the request. The Kafka client shards it per broker (a request may touch partitions led by
 	// different brokers), so a single response shard may carry a subset of the requested topics/partitions.
-	shards := p.client.RequestSharded(ctx, req)
+	shards := p.listOffsets(ctx, req)
 
 	for _, shard := range shards {
 		if shard.Err != nil {
@@ -329,6 +331,45 @@ func (p *partitionOffsetClient) fetchPartitionsEndOffsets(ctx context.Context, p
 	}
 
 	return list, nil
+}
+
+// listOffsets issues req and returns its response shards.
+//
+// The Kafka client reads partition leaders from metadata it caches for MetadataMinAge, and fails the request of a
+// partition that has no leader in it without sending it or retrying it. So while a partition in req has no leader,
+// listOffsets refreshes that metadata and issues req again, until the Kafka client's retry timeout elapses.
+func (p *partitionOffsetClient) listOffsets(ctx context.Context, req *kmsg.ListOffsetsRequest) []kgo.ResponseShard {
+	retryTimeout := p.client.OptValue(kgo.RetryTimeoutFn).(func(int16) time.Duration)(req.Key())
+	retryCtx, cancel := context.WithTimeout(ctx, retryTimeout)
+	defer cancel()
+
+	retry := backoff.New(retryCtx, backoff.Config{MinBackoff: 100 * time.Millisecond, MaxBackoff: time.Second})
+
+	for {
+		shards := p.client.RequestSharded(ctx, req)
+
+		hasLeaderlessPartition := slices.ContainsFunc(shards, func(shard kgo.ResponseShard) bool {
+			return errors.Is(shard.Err, kerr.LeaderNotAvailable)
+		})
+		if !hasLeaderlessPartition || !retry.Ongoing() {
+			return shards
+		}
+
+		metadataReq := kmsg.NewPtrMetadataRequest()
+		for _, topic := range req.Topics {
+			metadataTopic := kmsg.NewMetadataRequestTopic()
+			metadataTopic.Topic = kmsg.StringPtr(topic.Topic)
+			metadataReq.Topics = append(metadataReq.Topics, metadataTopic)
+		}
+
+		// The smallest limit, so that the cached metadata is always replaced. A failed refresh keeps the cached
+		// metadata, so req fails the same way and the refresh is attempted again.
+		if _, err := p.client.RequestCachedMetadata(retryCtx, metadataReq, time.Nanosecond); err != nil && retryCtx.Err() == nil {
+			level.Warn(p.logger).Log("msg", "failed to refresh the metadata of a partition with no leader", "err", err)
+		}
+
+		retry.Wait()
+	}
 }
 
 // ListTopicPartitionIDs returns a list of all partition IDs in the input topic.
