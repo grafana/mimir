@@ -953,16 +953,15 @@ func (s *subsetStats) Encode() EncodedSubsetStats {
 }
 
 func (e *EncodedSubsetStats) decode(timeRange QueryTimeRange, memoryConsumptionTracker *limiter.MemoryConsumptionTracker) (*subsetStats, error) {
+	samples, err := decodeNodeSamples(e.SamplesProcessedPerStep, e.SamplesReadIfSubsequentStep, e.SamplesReadIfFirstStep, timeRange.StepCount, memoryConsumptionTracker)
 	s := &subsetStats{
-		samplesPerNode:           make(map[int64]*nodeSamples, len(e.SamplesPerNode)),
-		stepCount:                timeRange.StepCount,
-		memoryConsumptionTracker: memoryConsumptionTracker,
+		samplesProcessedPerStep:     samples.samplesProcessedPerStep,
+		samplesReadIfSubsequentStep: samples.samplesReadIfSubsequentStep,
+		samplesReadIfFirstStep:      samples.samplesReadIfFirstStep,
+		samplesPerNode:              make(map[int64]*nodeSamples, len(e.SamplesPerNode)),
+		stepCount:                   timeRange.StepCount,
+		memoryConsumptionTracker:    memoryConsumptionTracker,
 	}
-
-	samples, err := decodeNodeSamples(e.SamplesProcessedPerStep, e.SamplesReadIfSubsequentStep, e.SamplesReadIfFirstStep, s.stepCount, memoryConsumptionTracker)
-	s.samplesProcessedPerStep = samples.samplesProcessedPerStep
-	s.samplesReadIfSubsequentStep = samples.samplesReadIfSubsequentStep
-	s.samplesReadIfFirstStep = samples.samplesReadIfFirstStep
 	if err != nil {
 		s.Close()
 		return nil, err
@@ -976,7 +975,7 @@ func (e *EncodedSubsetStats) decode(timeRange QueryTimeRange, memoryConsumptionT
 
 		// Add the node before the error check. Close then returns the slices that decodeNodeSamples took from the pool.
 		samples, err := decodeNodeSamples(node.SamplesProcessedPerStep, node.SamplesReadIfSubsequentStep, node.SamplesReadIfFirstStep, s.stepCount, memoryConsumptionTracker)
-		s.samplesPerNode[node.NodeId] = samples
+		s.samplesPerNode[node.NodeId] = &samples
 		if err != nil {
 			s.Close()
 			return nil, err
@@ -988,8 +987,8 @@ func (e *EncodedSubsetStats) decode(timeRange QueryTimeRange, memoryConsumptionT
 
 // decodeNodeSamples unpacks the three arrays of a subset or a node into slices from Int64SlicePool.
 // If it returns an error, the returned instance holds the slices that it unpacked, for the caller to return to the pool.
-func decodeNodeSamples(samplesProcessedPerStep, samplesReadIfSubsequentStep, samplesReadIfFirstStep PackedInt64s, stepCount int, memoryConsumptionTracker *limiter.MemoryConsumptionTracker) (*nodeSamples, error) {
-	samples := &nodeSamples{}
+func decodeNodeSamples(samplesProcessedPerStep, samplesReadIfSubsequentStep, samplesReadIfFirstStep PackedInt64s, stepCount int, memoryConsumptionTracker *limiter.MemoryConsumptionTracker) (nodeSamples, error) {
+	var samples nodeSamples
 	var err error
 
 	if samples.samplesProcessedPerStep, err = samplesProcessedPerStep.decode("samples processed", stepCount, memoryConsumptionTracker); err != nil {
