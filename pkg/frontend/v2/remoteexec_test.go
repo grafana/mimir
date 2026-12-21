@@ -20,6 +20,7 @@ import (
 	prototypes "github.com/gogo/protobuf/types"
 	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -730,6 +731,8 @@ func TestExecutionResponses_FinishedReadingAndFinalize(t *testing.T) {
 			},
 		},
 	}
+	encodedNodeStats := expectedNodeStats[0]
+	expectedEncodedNodeStatsSize := uint64(encodedNodeStats.Size())
 
 	runScenario := func(t *testing.T, expectSuccess bool, expectPerNodeStats bool, responses ...mockResponse) {
 		for name, responseCreator := range responseCreators {
@@ -738,7 +741,7 @@ func TestExecutionResponses_FinishedReadingAndFinalize(t *testing.T) {
 					responses: responses,
 				}
 
-				ctx := context.Background()
+				ctx := t.Context()
 				memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
 				response := responseCreator(t, ctx, stream, memoryConsumptionTracker)
 
@@ -750,6 +753,13 @@ func TestExecutionResponses_FinishedReadingAndFinalize(t *testing.T) {
 
 				require.NoError(t, err)
 				require.Equal(t, expectedTotalSamples, overallStats.SamplesProcessed)
+
+				// The memory consumption estimate includes the encoded stats from FinishedReading until Finalize decodes them.
+				var expectedEncodedStatsSize uint64
+				if expectPerNodeStats {
+					expectedEncodedStatsSize = expectedEncodedNodeStatsSize
+				}
+				require.Equal(t, expectedEncodedStatsSize, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.BufferedQuerierResponses))
 
 				expectedOperatorStats, err := types.NewOperatorEvaluationStats(ctx, timeRange, memoryConsumptionTracker, 0)
 				require.NoError(t, err)
@@ -763,6 +773,7 @@ func TestExecutionResponses_FinishedReadingAndFinalize(t *testing.T) {
 				operatorStats, annos, err := response.Finalize(ctx)
 				require.NoError(t, err)
 				require.Equal(t, expectedOperatorStats, operatorStats)
+				require.Zero(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.BufferedQuerierResponses))
 
 				warnings, infos := annos.AsStrings("", 0, 0)
 				require.ElementsMatch(t, expectedWarnings, warnings)
@@ -772,6 +783,56 @@ func TestExecutionResponses_FinishedReadingAndFinalize(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("query cancelled after FinishedReading and before Finalize", func(t *testing.T) {
+		for name, responseCreator := range responseCreators {
+			t.Run(name, func(t *testing.T) {
+				stream := &mockResponseStream{
+					responses: []mockResponse{{msg: newEvaluationCompletedWithPerNodeStats(expectedTotalSamples, expectedWarnings, expectedInfos, expectedNodeStats)}},
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
+				response := responseCreator(t, ctx, stream, memoryConsumptionTracker)
+
+				_, err := response.FinishedReading(ctx)
+				require.NoError(t, err)
+				require.Equal(t, expectedEncodedNodeStatsSize, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.BufferedQuerierResponses))
+
+				cancel()
+				response.Close()
+				require.Zerof(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes(), "buffers should be released when closing response, have: %v", memoryConsumptionTracker.DescribeCurrentMemoryConsumption())
+			})
+		}
+	})
+
+	t.Run("querier returns stats for a node that is not in the request", func(t *testing.T) {
+		nodeStats := map[int64]types.EncodedOperatorEvaluationStats{
+			0:  expectedNodeStats[0],
+			99: expectedNodeStats[0],
+		}
+
+		for name, responseCreator := range responseCreators {
+			t.Run(name, func(t *testing.T) {
+				stream := &mockResponseStream{
+					responses: []mockResponse{{msg: newEvaluationCompletedWithPerNodeStats(expectedTotalSamples, expectedWarnings, expectedInfos, nodeStats)}},
+				}
+
+				ctx := t.Context()
+				memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
+				response := responseCreator(t, ctx, stream, memoryConsumptionTracker)
+
+				_, err := response.FinishedReading(ctx)
+				require.NoError(t, err)
+				require.Equal(t, expectedEncodedNodeStatsSize, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.BufferedQuerierResponses))
+
+				_, _, err = response.Finalize(ctx)
+				require.NoError(t, err)
+				response.Close()
+				require.Zero(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.BufferedQuerierResponses))
+			})
+		}
+	})
 
 	t.Run("next message to read is an error", func(t *testing.T) {
 		runScenario(t, false, false, mockResponse{err: expectedError})
@@ -1691,6 +1752,126 @@ func TestRemoteExecutionGroupEvaluator_BufferingBehaviourWithEarlyCloseOfOneNode
 	expectedAnnos.Add(querierpb.NewInfoAnnotation("an info annotation"))
 	expectedAnnos.Add(querierpb.NewWarningAnnotation("a warning annotation"))
 	require.Equal(t, expectedAnnos, annos)
+}
+
+func TestRemoteExecutionGroupEvaluator_StatsMemoryConsumptionWithEarlyCloseOfOneNode(t *testing.T) {
+	ctx := t.Context()
+	timeRange := types.NewInstantQueryTimeRange(time.Now())
+	firstNodeStats := newTestEncodedStats(timeRange, 1)
+	secondNodeStats := newTestEncodedStats(timeRange, 300)
+	require.NotEqual(t, firstNodeStats.Size(), secondNodeStats.Size())
+
+	stream := &mockResponseStream{
+		responses: []mockResponse{
+			{msg: newEvaluationCompletedWithPerNodeStats(1234, nil, nil, map[int64]types.EncodedOperatorEvaluationStats{0: firstNodeStats, 1: secondNodeStats})},
+		},
+	}
+
+	frontend := &mockFrontend{stream: stream}
+	memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
+	evaluator := NewRemoteExecutionGroupEvaluator(frontend, Config{}, log.NewNopLogger(), false, &planning.QueryParameters{}, memoryConsumptionTracker)
+
+	resp1, err := evaluator.CreateInstantVectorExecution(ctx, createDummyNode(), timeRange)
+	require.NoError(t, err)
+	resp2, err := evaluator.CreateInstantVectorExecution(ctx, createDummyNode(), timeRange)
+	require.NoError(t, err)
+	require.NoError(t, resp1.Start(ctx))
+
+	// The first node closes before the stats arrive. The group holds only the stats of the second node.
+	resp1.Close()
+	_, err = resp2.FinishedReading(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(secondNodeStats.Size()), memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.BufferedQuerierResponses))
+
+	decoded, _, err := resp2.Finalize(ctx)
+	require.NoError(t, err)
+	decoded.Close()
+	resp2.Close()
+	require.Zerof(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes(), "buffers should be released when closing response, have: %v", memoryConsumptionTracker.DescribeCurrentMemoryConsumption())
+}
+
+func TestRemoteExecutionGroupEvaluator_StatsMemoryConsumptionWithRequestNodeIndices(t *testing.T) {
+	ctx := t.Context()
+	timeRange := types.NewInstantQueryTimeRange(time.Now())
+	firstNodeStats := newTestEncodedStats(timeRange, 1)
+	secondNodeStats := newTestEncodedStats(timeRange, 300)
+	require.NotEqual(t, firstNodeStats.Size(), secondNodeStats.Size())
+	nodeWithChild := func() planning.Node {
+		return &core.UnaryExpression{UnaryExpressionDetails: &core.UnaryExpressionDetails{}, Inner: createDummyNode()}
+	}
+
+	// Each node has one child, so the request node indices are 1 and 3, and the node stream indices are 0 and 1.
+	stream := &mockResponseStream{
+		responses: []mockResponse{
+			{msg: newEvaluationCompletedWithPerNodeStats(1234, nil, nil, map[int64]types.EncodedOperatorEvaluationStats{1: firstNodeStats, 3: secondNodeStats})},
+		},
+	}
+
+	memoryConsumptionTracker := limiter.NewUnlimitedMemoryConsumptionTracker(ctx)
+	evaluator := NewRemoteExecutionGroupEvaluator(&mockFrontend{stream: stream}, Config{}, log.NewNopLogger(), false, &planning.QueryParameters{}, memoryConsumptionTracker)
+
+	resp1, err := evaluator.CreateInstantVectorExecution(ctx, nodeWithChild(), timeRange)
+	require.NoError(t, err)
+	resp2, err := evaluator.CreateInstantVectorExecution(ctx, nodeWithChild(), timeRange)
+	require.NoError(t, err)
+	require.NoError(t, resp1.Start(ctx))
+
+	_, err = resp1.FinishedReading(ctx)
+	require.NoError(t, err)
+	_, err = resp2.FinishedReading(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(firstNodeStats.Size()+secondNodeStats.Size()), memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.BufferedQuerierResponses))
+
+	// Finalize of the first node drops only the stats at request node index 1.
+	decoded, _, err := resp1.Finalize(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(secondNodeStats.Size()), memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytesBySource(limiter.BufferedQuerierResponses))
+
+	// Close of the second node drops the stats at request node index 3.
+	decoded.Close()
+	resp1.Close()
+	resp2.Close()
+	require.Zerof(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes(), "have: %v", memoryConsumptionTracker.DescribeCurrentMemoryConsumption())
+}
+
+func TestRemoteExecutionGroupEvaluator_StatsMemoryConsumptionLimit(t *testing.T) {
+	ctx := t.Context()
+	timeRange := types.NewInstantQueryTimeRange(time.Now())
+	nodeStats := newTestEncodedStats(timeRange, 123)
+
+	stream := &mockResponseStream{
+		responses: []mockResponse{
+			{msg: newEvaluationCompletedWithPerNodeStats(1234, nil, nil, map[int64]types.EncodedOperatorEvaluationStats{0: nodeStats})},
+		},
+	}
+
+	limit := uint64(nodeStats.Size()) - 1
+	rejections := promauto.With(nil).NewCounter(prometheus.CounterOpts{Name: "rejections"})
+	memoryConsumptionTracker := limiter.NewMemoryConsumptionTracker(ctx, limit, rejections, "")
+	evaluator := NewRemoteExecutionGroupEvaluator(&mockFrontend{stream: stream}, Config{}, log.NewNopLogger(), false, &planning.QueryParameters{}, memoryConsumptionTracker)
+
+	resp, err := evaluator.CreateInstantVectorExecution(ctx, createDummyNode(), timeRange)
+	require.NoError(t, err)
+	require.NoError(t, resp.Start(ctx))
+
+	// The held stats are larger than the limit. FinishedReading returns the limit error.
+	_, err = resp.FinishedReading(ctx)
+	require.EqualError(t, err, limiter.NewMaxEstimatedMemoryConsumptionPerQueryLimitError(limit).Error())
+
+	resp.Close()
+	require.Zerof(t, memoryConsumptionTracker.CurrentEstimatedMemoryConsumptionBytes(), "buffers should be released when closing response, have: %v", memoryConsumptionTracker.DescribeCurrentMemoryConsumption())
+}
+
+// newTestEncodedStats returns stats for one step, with samples in each array. timeRange must be an instant query time range.
+func newTestEncodedStats(timeRange types.QueryTimeRange, samples int64) types.EncodedOperatorEvaluationStats {
+	return types.EncodedOperatorEvaluationStats{
+		TimeRange: timeRange.Encode(),
+		AllSeries: types.EncodedSubsetStats{
+			SamplesProcessedPerStep:     []int64{samples},
+			SamplesReadIfSubsequentStep: []int64{samples},
+			SamplesReadIfFirstStep:      []int64{samples},
+		},
+	}
 }
 
 func TestRemoteExecutionGroupEvaluator_BufferingBehaviourWithCloseCalls(t *testing.T) {
