@@ -669,6 +669,9 @@ func (i *Ingester) pushSamplesToAppender(
 		// A zero sample is only appended if its start timestamp is after the previous sample of the series in
 		// this request, otherwise it would duplicate the zero sample of a repeated start timestamp, or conflict
 		// with the previous sample, which is only detected and counted as discarded on commit.
+		// TODO(krajorama): Series mixing float and histogram samples are intentionally not handled, because they
+		// are not compliant with the Remote Write 2.0 specification. We are considering rejecting such input.
+		// See https://github.com/grafana/mimir/pull/17777.
 		var previousTimestamp int64
 
 		for _, s := range ts.Samples {
