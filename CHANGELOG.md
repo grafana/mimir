@@ -33,6 +33,7 @@
 * [BUGFIX] Ingester: Fix ingester "too busy" read rejections (CPU/memory utilization limits) losing their cause: they were returned to the querier as `Unavailable` and ended up as HTTP 500 errors, which the query-frontend retried, adding load to ingesters that were already overloaded. They now keep their `ResourceExhausted` status and cause, so the querier reports them as an HTTP 503 and the query-frontend doesn't retry them. #17796
 * [BUGFIX] Distributor: Fix label values over the length limit getting a different, inconsistent value when they are shared by multiple series in a Remote Write 2.0 request and `-validation.label-value-length-over-limit-strategy` is set to `truncate` or `drop`. With `truncate`, label values are now truncated at a UTF-8 character boundary. #17673
 * [BUGFIX] Ingester: Fix `cortex_ingester_oldest_unshipped_block_timestamp_seconds` reading 0 when some tenants have shipped all of their blocks while other tenants still have unshipped blocks. #17360
+* [BUGFIX] Ingest storage: Fix queries with strong read consistency failing with `LEADER_NOT_AVAILABLE` while a Kafka partition has no leader. The request for the partition offsets is now retried until `-ingest-storage.kafka.last-produced-offset-retry-timeout` is hit. #17838
 
 ### Mixin
 
