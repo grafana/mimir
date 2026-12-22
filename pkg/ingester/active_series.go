@@ -176,11 +176,7 @@ func getPostings(ctx context.Context, db tenantEngine, idx tsdb.IndexReader, mat
 	if shard != nil && matchAllSeries(matchers) {
 		postings = db.Head().ShardSeries(shard.ShardIndex, shard.ShardCount)
 	} else {
-		if fast, ok := idx.(nativeMatchersIndex); ok {
-			postings, err = fast.PostingsForMatchersNative(ctx, matchers...)
-		} else {
-			postings, err = tsdb.PostingsForMatchers(ctx, idx, matchers...)
-		}
+		postings, err = tsdb.PostingsForMatchers(ctx, idx, matchers...)
 		if err != nil {
 			return nil, fmt.Errorf("error getting postings: %w", err)
 		}
@@ -196,27 +192,8 @@ func getPostings(ctx context.Context, db tenantEngine, idx tsdb.IndexReader, mat
 	return &ZeroBucketCountPostings{*activeseries.NewPostings(db.activeRefs(time.Now()), postings)}, nil
 }
 
-// The index applies the same activity cutoff as the engine's membership lookups.
-type activeSeriesIndex interface {
-	ActiveSeriesMatching(ctx context.Context, matchers []*labels.Matcher, nativeHistograms bool, visit func(lbls []mimirpb.LabelAdapter, buckets int) error) error
-}
-
-func hasShardMatcher(matchers []*labels.Matcher) bool {
-	for _, m := range matchers {
-		if m.Name == sharding.ShardLabel {
-			return true
-		}
-	}
-	return false
-}
-
 type activeLabelValueIndex interface {
 	IsLabelValueActive(ctx context.Context, name, value string) (bool, error)
-}
-
-// nativeMatchersIndex is an index that has its own selection by matchers, better than assembling one from its postings.
-type nativeMatchersIndex interface {
-	PostingsForMatchersNative(ctx context.Context, matchers ...*labels.Matcher) (index.Postings, error)
 }
 
 // Check if matchers will match every series. Not an exhaustive check; just some common examples seen in the wild.

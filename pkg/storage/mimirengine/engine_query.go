@@ -26,6 +26,7 @@ import (
 	"github.com/grafana/mimir/pkg/storage/mimirengine/internal/chunks"
 	"github.com/grafana/mimir/pkg/storage/mimirengine/internal/exemplars"
 	"github.com/grafana/mimir/pkg/storage/mimirengine/internal/labels"
+	"github.com/grafana/mimir/pkg/storage/sharding"
 )
 
 // compilePromMatchers compiles Prometheus matchers, adding a query shard from hints.
@@ -1965,7 +1966,15 @@ const checkContextEvery = 1 << 14
 // point into the series' own, which are their own allocations, from a slice that is reused once visit returns; visit
 // isn't called with a shard locked.
 func (ix *engineIndex) ActiveSeriesMatching(ctx context.Context, matchers []*promlabels.Matcher, nativeHistograms bool, visit func(lbls []mimirpb.LabelAdapter, buckets int) error) error {
-	compiled, err := compilePromMatchers(nil, matchers)
+	shard, matchers, err := sharding.RemoveShardFromMatchers(matchers)
+	if err != nil {
+		return fmt.Errorf("error removing shard matcher: %w", err)
+	}
+	var hints storage.SelectHints
+	if shard != nil {
+		hints.ShardIndex, hints.ShardCount = shard.ShardIndex, shard.ShardCount
+	}
+	compiled, err := compilePromMatchers(&hints, matchers)
 	if err != nil {
 		return err
 	}
@@ -2232,13 +2241,6 @@ func (ix *engineIndex) PostingsForMatchers(_ context.Context, _ bool, matchers .
 	var refs []storage.SeriesRef
 	ix.forEachMatching(compiled, func(entry *seriesEntry) { refs = append(refs, storage.SeriesRef(entry.series.ref)) })
 	return postingsOf(refs), nil
-}
-
-// PostingsForMatchersNative is PostingsForMatchers by the store's matching, for callers that would otherwise assemble
-// the postings from one list for each matcher with the index's per-label methods: those read every series that has the
-// label, to find the values that a regex or a negation accepts.
-func (ix *engineIndex) PostingsForMatchersNative(ctx context.Context, matchers ...*promlabels.Matcher) (index.Postings, error) {
-	return ix.PostingsForMatchers(ctx, false, matchers...)
 }
 
 // SortedPostings orders postings by their series' labels, like the head's.

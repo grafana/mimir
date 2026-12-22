@@ -323,7 +323,7 @@ func TestNativePostingsMatchTheAssembledOnes(t *testing.T) {
 	for _, shape := range plannerShapes() {
 		assembled, err := tsdb.PostingsForMatchers(context.Background(), ix, shape.matchers...)
 		require.NoError(t, err)
-		native, err := ix.PostingsForMatchersNative(context.Background(), shape.matchers...)
+		native, err := ix.PostingsForMatchers(context.Background(), false, shape.matchers...)
 		require.NoError(t, err)
 		want := postingRefs(t, assembled)
 		slices.Sort(want)
@@ -353,7 +353,7 @@ func TestNativePostingsTimes(t *testing.T) {
 			postingRefs(t, p)
 		})
 		native := timeIt(func() {
-			p, err := ix.PostingsForMatchersNative(context.Background(), shape.matchers...)
+			p, err := ix.PostingsForMatchers(context.Background(), false, shape.matchers...)
 			require.NoError(t, err)
 			postingRefs(t, p)
 		})

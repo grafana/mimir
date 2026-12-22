@@ -114,9 +114,7 @@ func (h *mimirengineHead) activeRefs(now time.Time) activeseries.ActiveRefs {
 
 func (h *mimirengineHead) Index() (tsdb.IndexReader, error) {
 	idx := h.IndexAt(h.activeCutoffMs(time.Now()))
-	var _ activeSeriesIndex = idx
 	var _ activeLabelValueIndex = idx
-	var _ nativeMatchersIndex = idx
 	return idx, nil
 }
 
@@ -163,15 +161,12 @@ func (a activeRefs) NativeHistogramBuckets(ref storage.SeriesRef) (int, bool) {
 func (e mimirengineEngine) queryActiveSeries(ctx context.Context, matchers []*labels.Matcher, histograms bool, stream client.Ingester_ActiveSeriesServer) error {
 	idx := e.IndexAt(e.activeCutoffMs(time.Now()))
 	defer idx.Close()
-	if !hasShardMatcher(matchers) {
-		batch := newActiveSeriesBatch(stream, histograms)
-		defer batch.release()
-		if err := idx.ActiveSeriesMatching(ctx, matchers, histograms, batch.add); err != nil {
-			return fmt.Errorf("error listing active series: %w", err)
-		}
-		return batch.flush()
+	batch := newActiveSeriesBatch(stream, histograms)
+	defer batch.release()
+	if err := idx.ActiveSeriesMatching(ctx, matchers, histograms, batch.add); err != nil {
+		return fmt.Errorf("error listing active series: %w", err)
 	}
-	return queryActiveSeriesFromIndex(ctx, e, idx, matchers, histograms, stream)
+	return batch.flush()
 }
 
 func (e mimirengineEngine) queryLabelNamesAndValues(matchers []*labels.Matcher, activeOnly bool, stream client.Ingester_LabelNamesAndValuesServer) error {
