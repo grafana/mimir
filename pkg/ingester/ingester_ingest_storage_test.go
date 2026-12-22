@@ -172,7 +172,7 @@ func TestIngester_ShouldReplayPartitionAtStartupAndThenJoinTheRings(t *testing.T
 		}}
 		series2 = mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{
 			Labels:  mimirpb.FromLabelsToLabelAdapters(labels.FromStrings(model.MetricNameLabel, "series_2")),
-			Samples: []mimirpb.Sample{{TimestampMs: 1000, Value: 10}},
+			Samples: []mimirpb.Sample{{TimestampMs: 999, Value: 10}},
 		}}
 	)
 
@@ -327,8 +327,13 @@ func TestIngester_ShouldReplayPartitionAtStartupAndThenJoinTheRings(t *testing.T
 	assert.Equal(t, headCompactionIntervalWhileStarting, firstInterval)
 	assert.Equal(t, headCompactionIntervalWhileStarting, standardInterval)
 
-	assert.Eventually(t, func() bool {
-		return testutil.ToFloat64(ingester.metrics.compactionsTriggered) > 0
+	// Simulate an idle head restored from the WAL. Flushing it would reject the older sample still in Kafka.
+	db := ingester.getTSDB(userID)
+	require.NotNil(t, db)
+	db.setLastUpdate(time.Now().Add(-2 * ingester.compactionIdleTimeout))
+	before := testutil.ToFloat64(ingester.metrics.compactionsTriggered)
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(ingester.metrics.compactionsTriggered) > before && ingester.numCompactionsInProgress.Load() == 0
 	}, 5*time.Second, 10*time.Millisecond)
 
 	// Since the ingester it still replaying the partition we expect it to be in starting state.
@@ -344,6 +349,7 @@ func TestIngester_ShouldReplayPartitionAtStartupAndThenJoinTheRings(t *testing.T
 		return ingester.State()
 	})
 	assert.Equal(t, services.Running, ingester.lifecycler.State())
+	require.Equal(t, uint64(expectedSeriesToReplay), db.Head().NumSeries())
 
 	assert.Eventually(t, func() bool {
 		// Use the ring to check the instance state instead of the lifecycler interface.

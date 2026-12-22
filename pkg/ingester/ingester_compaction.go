@@ -333,6 +333,12 @@ func (i *Ingester) timeToNextZoneAwareCompaction(now time.Time, zones []string) 
 func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompactionMaxTime int64, allowed *util.AllowList) {
 	defer i.metrics.resetForcedCompactions()
 
+	idleTimeout := i.compactionIdleTimeout
+	// Flushing an idle head can advance the minimum accepted timestamp past samples still waiting in Kafka.
+	if i.ingestReader != nil && i.State() == services.Starting {
+		idleTimeout = 0
+	}
+
 	_ = concurrency.ForEachUser(ctx, i.getTSDBUsers(), i.cfg.BlocksStorageConfig.TSDB.HeadCompactionConcurrency, func(_ context.Context, userID string) error {
 		if !allowed.IsAllowed(userID) {
 			return nil
@@ -363,7 +369,7 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 			err = userDB.compactHead(forcedCompactionMaxTime)
 			i.metrics.decreaseForcedCompactions()
 
-		case i.compactionIdleTimeout > 0 && userDB.isIdle(time.Now(), i.compactionIdleTimeout):
+		case idleTimeout > 0 && userDB.isIdle(time.Now(), idleTimeout):
 			reason = "idle"
 			level.Info(i.logger).Log("msg", "TSDB is idle, forcing compaction", "user", userID)
 
@@ -392,7 +398,7 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 			reason = "regular"
 			err = userDB.Compact()
 		}
-		userDB.updateLastSeriesRemoval()
+		removed := userDB.updateLastSeriesRemoval()
 
 		if err != nil {
 			i.metrics.compactionsFailed.Inc()
@@ -403,9 +409,8 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 
 		minTimeAfter := userDB.Head().TimeBounds().MinTime
 
-		// If head was compacted, its MinTime has changed. We need to recalculate series owned by this ingester,
-		// because in-memory series are removed during compaction.
-		if minTimeBefore != minTimeAfter {
+		// Compacting only out-of-order series can leave the in-order head's minimum timestamp unchanged.
+		if removed || minTimeBefore != minTimeAfter {
 			r := recomputeOwnedSeriesReasonCompaction
 			if force && forcedCompactionMaxTime != math.MaxInt64 {
 				r = recomputeOwnedSeriesReasonEarlyCompaction
