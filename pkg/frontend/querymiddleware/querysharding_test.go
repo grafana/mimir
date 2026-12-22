@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-kit/log"
@@ -39,7 +40,10 @@ import (
 	"github.com/grafana/mimir/pkg/frontend/querymiddleware/testdatagen"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/querier"
+	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/storage/sharding"
+	"github.com/grafana/mimir/pkg/streamingpromql"
+	"github.com/grafana/mimir/pkg/streamingpromql/planning"
 	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
 	"github.com/grafana/mimir/pkg/util"
@@ -2096,4 +2100,125 @@ func TestExecuteQueryOnQueryable_ClosesQueryOnError(t *testing.T) {
 			require.GreaterOrEqual(t, engine.totalCloseCalls(), 1, "expected Close to be called at least once on the underlying query")
 		})
 	}
+}
+
+// failingPlanningEngine is a promql.QueryEngine that fails to create every query with err.
+type failingPlanningEngine struct{ err error }
+
+func (e failingPlanningEngine) NewInstantQuery(context.Context, storage.Queryable, promql.QueryOpts, string, time.Time) (promql.Query, error) {
+	return nil, e.err
+}
+
+func (e failingPlanningEngine) NewRangeQuery(context.Context, storage.Queryable, promql.QueryOpts, string, time.Time, time.Time, time.Duration) (promql.Query, error) {
+	return nil, e.err
+}
+
+// TestExecuteQueryOnQueryable_ClassifiesQueryCreationErrors verifies that a query that times out or is cancelled while
+// the engine is planning it is not reported as bad data.
+func TestExecuteQueryOnQueryable_ClassifiesQueryCreationErrors(t *testing.T) {
+	testCases := map[string]struct {
+		err      error
+		expected error
+	}{
+		"query timed out while being planned": {
+			err:      fmt.Errorf("%w: query timed out", context.DeadlineExceeded),
+			expected: apierror.New(apierror.TypeTimeout, "context deadline exceeded: query timed out"),
+		},
+		"query cancelled while being planned": {
+			err:      context.Canceled,
+			expected: apierror.New(apierror.TypeCanceled, "context canceled"),
+		},
+		"query that can't be created": {
+			err:      errors.New("unsupported expression"),
+			expected: apierror.New(apierror.TypeBadData, "unsupported expression"),
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			req := &PrometheusRangeQueryRequest{
+				path:      "/query_range",
+				start:     util.TimeToMillis(start),
+				end:       util.TimeToMillis(end),
+				step:      step.Milliseconds(),
+				queryExpr: parseQuery(t, "sum(bar1)"),
+			}
+
+			ctx := user.InjectOrgID(t.Context(), "test")
+			resp, err := ExecuteQueryOnQueryable(ctx, req, failingPlanningEngine{testCase.err}, storage.QueryableFunc(func(int64, int64) (storage.Querier, error) {
+				return nil, errors.New("the queryable should not be used")
+			}), NewAnnotationAccumulator())
+
+			require.Equal(t, testCase.expected, err)
+			require.Nil(t, resp)
+		})
+	}
+}
+
+// TestExecuteQueryOnQueryable_CancelledWhileBeingPlanned verifies the error returned for a query that is cancelled
+// before the Mimir query engine has planned it.
+func TestExecuteQueryOnQueryable_CancelledWhileBeingPlanned(t *testing.T) {
+	_, engine := newEngineForTesting(t, querier.MimirEngine)
+
+	req := &PrometheusRangeQueryRequest{
+		path:      "/query_range",
+		start:     util.TimeToMillis(start),
+		end:       util.TimeToMillis(end),
+		step:      step.Milliseconds(),
+		queryExpr: parseQuery(t, "sum(bar1)"),
+	}
+
+	ctx, cancel := context.WithCancel(user.InjectOrgID(t.Context(), "test"))
+	cancel()
+
+	resp, err := ExecuteQueryOnQueryable(ctx, req, engine, storage.QueryableFunc(func(int64, int64) (storage.Querier, error) {
+		return nil, errors.New("the queryable should not be used")
+	}), NewAnnotationAccumulator())
+
+	require.Equal(t, apierror.New(apierror.TypeCanceled, "context canceled"), err)
+	require.Nil(t, resp)
+}
+
+// sleepingASTPass is an AST optimization pass that takes a fixed time and ignores its context.
+type sleepingASTPass struct{ duration time.Duration }
+
+func (sleepingASTPass) Name() string { return "sleeping pass" }
+
+func (p sleepingASTPass) Apply(_ context.Context, expr parser.Expr, _ *planning.QueryParameters) (parser.Expr, error) {
+	time.Sleep(p.duration)
+
+	return expr, nil
+}
+
+// TestExecuteQueryOnQueryable_TimedOutWhileBeingPlanned verifies the error returned for a query that times out
+// while the Mimir query engine plans it. It uses a fake clock, so the simulated delay takes no real time.
+func TestExecuteQueryOnQueryable_TimedOutWhileBeingPlanned(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		opts := streamingpromql.NewTestEngineOpts()
+		opts.CommonOpts.Reg = prometheus.NewPedanticRegistry()
+		opts.CommonOpts.Timeout = time.Second
+
+		planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+		require.NoError(t, err)
+		planner.RegisterASTOptimizationPass(sleepingASTPass{duration: 3 * time.Second})
+
+		engine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(opts.CommonOpts.Reg), planner)
+		require.NoError(t, err)
+
+		req := &PrometheusRangeQueryRequest{
+			path:      "/query_range",
+			start:     util.TimeToMillis(start),
+			end:       util.TimeToMillis(end),
+			step:      step.Milliseconds(),
+			queryExpr: parseQuery(t, "sum(bar1)"),
+		}
+
+		ctx := user.InjectOrgID(t.Context(), "test")
+		resp, err := ExecuteQueryOnQueryable(ctx, req, engine, storage.QueryableFunc(func(int64, int64) (storage.Querier, error) {
+			return nil, errors.New("the queryable should not be used")
+		}), NewAnnotationAccumulator())
+
+		require.Equal(t, apierror.New(apierror.TypeTimeout, "context deadline exceeded: query timed out"), err)
+		require.Nil(t, resp)
+	})
 }

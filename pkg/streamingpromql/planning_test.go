@@ -4,6 +4,7 @@ package streamingpromql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -2578,4 +2579,169 @@ func TestPlanningAssignsNodeIds(t *testing.T) {
 	require.Equal(t, int64(3), lhsSelector.GetNodeId())
 	rhsSelector := rhsDuplicate.Child(0)
 	require.Equal(t, int64(3), rhsSelector.GetNodeId())
+}
+
+// callbackASTPass is an AST optimization pass that runs a function, and counts how many times it ran.
+type callbackASTPass struct {
+	name  string
+	apply func(ctx context.Context, expr parser.Expr) (parser.Expr, error)
+	calls int
+}
+
+func (p *callbackASTPass) Name() string { return p.name }
+
+func (p *callbackASTPass) Apply(ctx context.Context, expr parser.Expr, _ *planning.QueryParameters) (parser.Expr, error) {
+	p.calls++
+
+	if p.apply == nil {
+		return expr, nil
+	}
+
+	return p.apply(ctx, expr)
+}
+
+// sleepingASTPass returns a pass that takes d to run and ignores its context, like a pass stuck in work that can't be interrupted.
+func sleepingASTPass(name string, d time.Duration) *callbackASTPass {
+	return &callbackASTPass{name: name, apply: func(_ context.Context, expr parser.Expr) (parser.Expr, error) {
+		time.Sleep(d)
+		return expr, nil
+	}}
+}
+
+// contextAwareSlowASTPass returns a pass that takes d to run, unless its context is done first.
+func contextAwareSlowASTPass(name string, d time.Duration) *callbackASTPass {
+	return &callbackASTPass{name: name, apply: func(ctx context.Context, expr parser.Expr) (parser.Expr, error) {
+		select {
+		case <-time.After(d):
+			return expr, nil
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
+	}}
+}
+
+func TestQueryPlanner_StopsPlanningWhenContextIsDone(t *testing.T) {
+	errCustomCause := errors.New("custom cancellation cause")
+	instantTimeRange := types.NewInstantQueryTimeRange(time.Unix(0, 0))
+
+	testCases := map[string]struct {
+		// setup returns the context to plan with, and a function that cancels it.
+		setup func(t *testing.T) (ctx context.Context, cancel context.CancelCauseFunc)
+
+		// firstPass runs during planning, before the second pass.
+		firstPass func(cancel context.CancelCauseFunc) func(context.Context, parser.Expr) (parser.Expr, error)
+
+		expectedErr         string
+		expectedErrIs       error
+		expectedFirstCalls  int
+		expectedSecondCalls int
+	}{
+		"context cancelled before planning starts": {
+			setup: func(t *testing.T) (context.Context, context.CancelCauseFunc) {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(nil)
+				return ctx, cancel
+			},
+			expectedErrIs: context.Canceled,
+			expectedErr:   "context canceled",
+		},
+		"context cancelled with a cause before planning starts": {
+			setup: func(t *testing.T) (context.Context, context.CancelCauseFunc) {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				cancel(errCustomCause)
+				return ctx, cancel
+			},
+			expectedErrIs: errCustomCause,
+			expectedErr:   "custom cancellation cause",
+		},
+		"deadline already exceeded before planning starts": {
+			setup: func(t *testing.T) (context.Context, context.CancelCauseFunc) {
+				ctx, cancelDeadline := context.WithDeadlineCause(t.Context(), time.Now().Add(-time.Second), newQueryTimeoutCause())
+				t.Cleanup(cancelDeadline)
+				return ctx, func(error) {}
+			},
+			expectedErrIs: context.DeadlineExceeded,
+			expectedErr:   "context deadline exceeded: query timed out",
+		},
+		"context cancelled while a pass is running skips the remaining passes": {
+			setup: func(t *testing.T) (context.Context, context.CancelCauseFunc) {
+				return context.WithCancelCause(t.Context())
+			},
+			firstPass: func(cancel context.CancelCauseFunc) func(context.Context, parser.Expr) (parser.Expr, error) {
+				return func(_ context.Context, expr parser.Expr) (parser.Expr, error) {
+					// The pass itself finishes normally, as a pass that doesn't check the context would.
+					cancel(nil)
+					return expr, nil
+				}
+			},
+			expectedErrIs:      context.Canceled,
+			expectedErr:        "context canceled",
+			expectedFirstCalls: 1,
+		},
+		"context not done": {
+			setup: func(t *testing.T) (context.Context, context.CancelCauseFunc) {
+				return context.WithCancelCause(t.Context())
+			},
+			expectedFirstCalls:  1,
+			expectedSecondCalls: 1,
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			opts := NewTestEngineOpts()
+			opts.CommonOpts.Reg = prometheus.NewPedanticRegistry()
+
+			planner, err := NewQueryPlannerWithoutOptimizationPasses(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
+			require.NoError(t, err)
+
+			ctx, cancel := testCase.setup(t)
+
+			first := &callbackASTPass{name: "first"}
+			if testCase.firstPass != nil {
+				first.apply = testCase.firstPass(cancel)
+			}
+			second := &callbackASTPass{name: "second"}
+			planner.RegisterASTOptimizationPass(first)
+			planner.RegisterASTOptimizationPass(second)
+
+			plan, err := planner.NewQueryPlan(ctx, "up", instantTimeRange, 5*time.Minute, false, nil, NoopPlanningObserver{})
+
+			if testCase.expectedErrIs == nil {
+				require.NoError(t, err)
+				require.NotNil(t, plan)
+			} else {
+				require.ErrorIs(t, err, testCase.expectedErrIs)
+				require.EqualError(t, err, testCase.expectedErr)
+				require.Nil(t, plan)
+			}
+
+			require.Equal(t, testCase.expectedFirstCalls, first.calls, "unexpected number of calls to first pass")
+			require.Equal(t, testCase.expectedSecondCalls, second.calls, "unexpected number of calls to second pass")
+		})
+	}
+}
+
+func TestQueryPlanner_StopsBeforeSlowVersionLookupWhenContextIsDone(t *testing.T) {
+	opts := NewTestEngineOpts()
+	opts.CommonOpts.Reg = prometheus.NewPedanticRegistry()
+
+	versionProvider := &countingVersionProvider{}
+	planner, err := NewQueryPlannerWithoutOptimizationPasses(opts, versionProvider)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(nil)
+
+	_, err = planner.NewQueryPlan(ctx, "up", types.NewInstantQueryTimeRange(time.Unix(0, 0)), 5*time.Minute, false, nil, NoopPlanningObserver{})
+	require.ErrorIs(t, err, context.Canceled)
+	require.EqualError(t, err, "context canceled")
+	require.Zero(t, versionProvider.calls, "the plan version lookup should not run for a query that is already cancelled")
+}
+
+type countingVersionProvider struct{ calls int }
+
+func (c *countingVersionProvider) GetMaximumSupportedQueryPlanVersion(context.Context) (planning.QueryPlanVersion, error) {
+	c.calls++
+	return planning.MaximumSupportedQueryPlanVersion, nil
 }
