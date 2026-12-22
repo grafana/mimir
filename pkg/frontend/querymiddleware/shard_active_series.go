@@ -18,6 +18,7 @@ import (
 	"github.com/klauspost/compress/s2"
 	"github.com/pkg/errors"
 	"go.opentelemetry.io/otel/attribute"
+	"go.uber.org/atomic"
 
 	querierapi "github.com/grafana/mimir/pkg/querier/api"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
@@ -82,7 +83,7 @@ func (s *shardActiveSeriesMiddleware) mergeResponses(ctx context.Context, reqs [
 	streamCh := make(chan *bytes.Buffer)
 	firstShardOK := make(chan struct{})
 	processDone := make(chan struct{})
-	var processErr error
+	var processErr atomic.Error
 	var firstShardOKOnce sync.Once
 
 	// Dispatch and decode the shards from a separate goroutine so that
@@ -93,7 +94,7 @@ func (s *shardActiveSeriesMiddleware) mergeResponses(ctx context.Context, reqs [
 	// consumer. Dispatch is bounded together with decoding, so a large shard
 	// count is fanned out to the queriers only as decode slots free up.
 	go func() {
-		processErr = s.processShardedRequests(ctx, reqs, func(reqCtx context.Context, resp *http.Response) error {
+		err := s.processShardedRequests(ctx, reqs, func(reqCtx context.Context, resp *http.Response) error {
 			// A failed shard cancels reqCtx. A shard that returns 200 OK after that
 			// must not commit the response, so the client gets the failed shard's
 			// status.
@@ -112,6 +113,7 @@ func (s *shardActiveSeriesMiddleware) mergeResponses(ctx context.Context, reqs [
 
 			return dec.stream(responseIsActiveSeriesFramed(resp))
 		})
+		processErr.Store(err)
 		close(streamCh)
 		close(processDone)
 	}()
@@ -130,8 +132,8 @@ func (s *shardActiveSeriesMiddleware) mergeResponses(ctx context.Context, reqs [
 		select {
 		case <-firstShardOK:
 		default:
-			if processErr != nil {
-				return nil, processErr
+			if err := processErr.Load(); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -145,7 +147,7 @@ func (s *shardActiveSeriesMiddleware) mergeResponses(ctx context.Context, reqs [
 
 	go s.writeMergedResponse(ctx, func() error {
 		<-processDone
-		return processErr
+		return processErr.Load()
 	}, writer, streamCh, encoding)
 
 	return resp, nil
