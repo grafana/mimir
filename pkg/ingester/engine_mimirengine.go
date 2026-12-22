@@ -59,6 +59,8 @@ func idleEvictionMs(activeIdleTimeout time.Duration) int64 {
 func (i *Ingester) initMimirEngine() {
 	i.engineFactory = mimirEngineFactory{committedKafkaOffsets: i.committedKafkaOffsets}
 	observeMimirEngineLocks(i.metrics)
+	// MimirEngine plans its own lookups and doesn't need Prometheus head statistics.
+	i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled = false
 }
 
 // Pace snapshots across tenants so their writes don't compete for disk bandwidth.

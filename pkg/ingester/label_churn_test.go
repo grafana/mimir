@@ -63,7 +63,7 @@ func TestIngester_LabelChurnUnsupportedEngine(t *testing.T) {
 	}
 
 	require.NotPanics(t, func() { i.recordLabelChurnSeriesRefs(time.Now()) })
-	require.NotPanics(t, func() { i.refreshHeadStatisticsForAllUsers(t.Context(), false) })
+	require.NoError(t, db.generateHeadStatistics())
 
 	req := httptest.NewRequest(http.MethodGet, "/ingester/tsdb/"+userID+"/label_churn.json", nil)
 	req = mux.SetURLVars(req, map[string]string{"tenant": userID})

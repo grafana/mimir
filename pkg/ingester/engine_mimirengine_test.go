@@ -920,8 +920,11 @@ func TestMimirEngineSkipsPrometheusLookupPlanning(t *testing.T) {
 	cfg.BlocksStorageConfig.TSDB.Engine = mimir_tsdb.EngineMimirEngine
 	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled = true
 	i := requireActiveIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
-	require.True(t, i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled)
+	require.False(t, i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled)
 	require.Nil(t, i.statisticsService)
+	db, err := i.getOrCreateTSDB(userID)
+	require.NoError(t, err)
+	require.Nil(t, db.plannerProvider)
 }
 
 func TestMimirEngineActiveSeriesCutoff(t *testing.T) {

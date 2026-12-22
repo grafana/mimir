@@ -34,7 +34,7 @@ func (i *Ingester) initEngine(registerer prometheus.Registerer) {
 	if i.cfg.BlocksStorageConfig.TSDB.Engine == mimir_tsdb.EngineMimirEngine {
 		i.initMimirEngine()
 	} else {
-		i.initPrometheusEngine(registerer)
+		i.engineFactory = prometheusEngineFactory{shipperMetrics: newShipperMetrics(registerer)}
 	}
 }
 
