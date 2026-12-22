@@ -5,10 +5,12 @@ package ingester
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/tenant"
+	"github.com/pkg/errors"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
 	"github.com/grafana/mimir/pkg/ingester/client"
+	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/sharding"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 )
@@ -54,6 +57,109 @@ func (i *Ingester) ActiveSeries(request *client.ActiveSeriesRequest, stream clie
 	}
 
 	return db.engine().queryActiveSeries(ctx, matchers, request.GetType() == client.NATIVE_HISTOGRAM_SERIES, stream)
+}
+
+func queryActiveSeriesFromIndex(ctx context.Context, e tenantEngine, idx tsdb.IndexReader, matchers []*labels.Matcher, isNativeHistogram bool, stream client.Ingester_ActiveSeriesServer) error {
+	postings, err := getPostings(ctx, e, idx, matchers, isNativeHistogram)
+	if err != nil {
+		return fmt.Errorf("error listing active series: %w", err)
+	}
+
+	buf := labels.NewScratchBuilder(10)
+	batch := newActiveSeriesBatch(stream, isNativeHistogram)
+	defer batch.release()
+	for postings.Next() {
+		seriesRef, count := postings.AtBucketCount()
+		err = idx.Series(seriesRef, &buf, nil)
+		if err != nil {
+			// Postings may be stale. Skip if no underlying series exists.
+			if errors.Is(err, storage.ErrNotFound) {
+				continue
+			}
+			return fmt.Errorf("error getting series: %w", err)
+		}
+		if err := batch.add(mimirpb.FromLabelsToLabelAdapters(buf.Labels()), count); err != nil {
+			return err
+		}
+	}
+	if err := postings.Err(); err != nil {
+		return fmt.Errorf("error iterating over series: %w", err)
+	}
+
+	return batch.flush()
+}
+
+var activeSeriesBatchPool = sync.Pool{New: func() any { return &activeSeriesBatch{} }}
+
+type activeSeriesBatch struct {
+	stream     client.Ingester_ActiveSeriesServer
+	histograms bool
+	size       int
+	resp       client.ActiveSeriesResponse
+	labels     []mimirpb.LabelAdapter
+	metrics    []mimirpb.Metric
+}
+
+func newActiveSeriesBatch(stream client.Ingester_ActiveSeriesServer, histograms bool) *activeSeriesBatch {
+	b := activeSeriesBatchPool.Get().(*activeSeriesBatch)
+	b.stream = stream
+	b.histograms = histograms
+	return b
+}
+
+func (b *activeSeriesBatch) add(labels []mimirpb.LabelAdapter, buckets int) error {
+	size := (&mimirpb.Metric{Labels: labels}).Size()
+	if b.histograms {
+		size += 8
+	}
+	if b.size+size > activeSeriesMaxSizeBytes {
+		if err := b.flush(); err != nil {
+			return err
+		}
+	}
+
+	// The caller may reuse the label slice as soon as add returns.
+	start := len(b.labels)
+	b.labels = append(b.labels, labels...)
+	b.metrics = append(b.metrics, mimirpb.Metric{Labels: b.labels[start:len(b.labels):len(b.labels)]})
+	b.resp.Metric = append(b.resp.Metric, &b.metrics[len(b.metrics)-1])
+	if b.histograms {
+		b.resp.BucketCount = append(b.resp.BucketCount, uint64(buckets))
+	}
+	b.size += size
+	return nil
+}
+
+func (b *activeSeriesBatch) flush() error {
+	if len(b.resp.Metric) == 0 {
+		return nil
+	}
+	if err := client.SendActiveSeriesResponse(b.stream, &b.resp); err != nil {
+		return fmt.Errorf("error sending response: %w", err)
+	}
+	b.reset()
+	return nil
+}
+
+func (b *activeSeriesBatch) reset() {
+	// A shorter next batch must not keep the previous tenant's labels alive.
+	clear(b.resp.Metric)
+	clear(b.metrics)
+	clear(b.labels)
+	b.resp.Metric = b.resp.Metric[:0]
+	b.resp.BucketCount = b.resp.BucketCount[:0]
+	b.metrics = b.metrics[:0]
+	b.labels = b.labels[:0]
+	b.size = 0
+}
+
+func (b *activeSeriesBatch) release() {
+	if cap(b.labels) > activeSeriesMaxSizeBytes/8 {
+		return
+	}
+	b.reset()
+	b.stream = nil
+	activeSeriesBatchPool.Put(b)
 }
 
 func getPostings(ctx context.Context, db tenantEngine, idx tsdb.IndexReader, matchers []*labels.Matcher, isNativeHistogram bool) (activeseries.BucketCountPostings, error) {
