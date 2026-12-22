@@ -3,6 +3,7 @@
 package index
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"hash/crc32"
@@ -70,6 +71,25 @@ func TestPostingsOffsetsTableV2_PostingsOffset(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestSparseValuesFromPostingsOffsetsTable_Cardinality(t *testing.T) {
+	encBuf, postingsListEnd, tableStart := setupPostingsOffsetsTableEncbuf()
+	factories := setupFactoriesWithPostingsOffsetsTable(t, encBuf)
+	sparseSampleFactor := 2
+
+	for factoryName, factory := range factories {
+		t.Run(factoryName, func(t *testing.T) {
+			sparseOffsets, err := SparseValuesFromPostingsOffsetsTable(t.Context(), factory, tableStart, postingsListEnd, sparseSampleFactor, true)
+			require.NoError(t, err)
+
+			// The table keeps 3 entries for the 4 values of __name__, but the cardinality counts every value.
+			require.Equal(t, 3, sparseOffsets["__name__"].numSparseOffsets())
+			require.Equal(t, 4, sparseOffsets["__name__"].cardinalityBound)
+			require.Equal(t, 1, sparseOffsets["job"].cardinalityBound)
+			require.Equal(t, 1, sparseOffsets[""].cardinalityBound) // index.AllPostingsKey
+		})
 	}
 }
 
@@ -166,6 +186,158 @@ func TestPostingsOffsetsTableV2_LabelValuesOffsets(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestPostingsOffsetsTableV2_ForEachLabelValueOffset(t *testing.T) {
+	encBuf, postingsListEnd, tableStart := setupPostingsOffsetsTableEncbuf()
+	factories := setupFactoriesWithPostingsOffsetsTable(t, encBuf)
+	sparseSampleFactor := 2
+
+	tests := []struct {
+		testName  string
+		labelName string
+		prefix    string
+		filter    func(string) bool
+		// expectedSizeHint is 0 when SizeHint must not be called.
+		expectedSizeHint int
+		expected         []PostingListOffset
+	}{
+		{
+			testName:         "visit all values without prefix or filter",
+			labelName:        "__name__",
+			expectedSizeHint: 4,
+			expected: []PostingListOffset{
+				{LabelValue: "bar", Off: index.Range{Start: 104, End: 196}},
+				{LabelValue: "baz", Off: index.Range{Start: 204, End: 296}},
+				{LabelValue: "foo", Off: index.Range{Start: 304, End: 396}},
+				{LabelValue: "zip", Off: index.Range{Start: 404, End: 496}},
+			},
+		},
+		{
+			testName:         "visit values with prefix",
+			labelName:        "__name__",
+			prefix:           "b",
+			expectedSizeHint: 2,
+			expected: []PostingListOffset{
+				{LabelValue: "bar", Off: index.Range{Start: 104, End: 196}},
+				{LabelValue: "baz", Off: index.Range{Start: 204, End: 296}},
+			},
+		},
+		{
+			testName:         "prefix matches last value for name",
+			labelName:        "__name__",
+			prefix:           "z",
+			expectedSizeHint: 3,
+			expected: []PostingListOffset{
+				{LabelValue: "zip", Off: index.Range{Start: 404, End: 496}},
+			},
+		},
+		{
+			testName:         "filter matches every other value",
+			labelName:        "__name__",
+			filter:           func(v string) bool { return v == "bar" || v == "foo" },
+			expectedSizeHint: 4,
+			expected: []PostingListOffset{
+				{LabelValue: "bar", Off: index.Range{Start: 104, End: 196}},
+				{LabelValue: "foo", Off: index.Range{Start: 304, End: 396}},
+			},
+		},
+		{
+			testName:         "prefix matches no value for name",
+			labelName:        "__name__",
+			prefix:           "q",
+			expectedSizeHint: 2,
+		},
+		{
+			testName:         "last label with a single value",
+			labelName:        "job",
+			expectedSizeHint: 1,
+			expected: []PostingListOffset{
+				{LabelValue: "foo", Off: index.Range{Start: 504, End: 596}},
+			},
+		},
+		{
+			testName:  "prefix sorts before the first value",
+			labelName: "__name__",
+			prefix:    "a",
+		},
+		{
+			testName:  "nonexistent label",
+			labelName: "pod",
+		},
+	}
+
+	for factoryName, factory := range factories {
+		sparseOffsets, err := SparseValuesFromPostingsOffsetsTable(t.Context(), factory, tableStart, postingsListEnd, sparseSampleFactor, true)
+		require.NoError(t, err)
+
+		tbl, err := NewPostingsOffsetsTableReader(index.FormatV2, factory, tableStart, sparseOffsets, sparseSampleFactor)
+		require.NoError(t, err)
+
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("DecbufFactory=%s/%s", factoryName, tt.testName), func(t *testing.T) {
+				var (
+					sizeHintCalls int
+					sizeHint      int
+					visited       []PostingListOffset
+				)
+				err := tbl.ForEachLabelValueOffset(t.Context(), tt.labelName, tt.prefix, tt.filter, LabelValueCollector{
+					SizeHint: func(estimatedValues int) {
+						require.Empty(t, visited, "SizeHint must be called before Visit")
+						sizeHintCalls++
+						sizeHint = estimatedValues
+					},
+					Visit: func(value []byte, off index.Range) {
+						visited = append(visited, PostingListOffset{LabelValue: string(value), Off: off})
+					},
+				})
+				require.NoError(t, err)
+				if tt.expectedSizeHint == 0 {
+					require.Zero(t, sizeHintCalls, "SizeHint must not be called")
+				} else {
+					require.Equal(t, 1, sizeHintCalls, "SizeHint must be called once")
+					require.Equal(t, tt.expectedSizeHint, sizeHint)
+				}
+				require.Equal(t, tt.expected, visited)
+			})
+		}
+	}
+}
+
+func TestPostingsOffsetsTableV2_ForEachLabelValueOffset_ReadError(t *testing.T) {
+	encBuf, postingsListEnd, tableStart := setupPostingsOffsetsTableEncbuf()
+	factories := setupFactoriesWithPostingsOffsetsTable(t, encBuf)
+	sparseSampleFactor := 2
+	sparseOffsets, err := SparseValuesFromPostingsOffsetsTable(t.Context(), factories["disk"], tableStart, postingsListEnd, sparseSampleFactor, true)
+	require.NoError(t, err)
+
+	// Cut the file after the first byte of the posting list offset of "zip".
+	// The scan needs the posting list offset of "zip" to find where the posting list of "foo" ends.
+	var zipEntry encoding.Encbuf
+	zipEntry.PutUvarint(2)
+	zipEntry.PutUvarintStr("__name__")
+	zipEntry.PutUvarintStr("zip")
+	cut := bytes.Index(encBuf.Get(), zipEntry.Get()) + zipEntry.Len() + 1
+	filePath := path.Join(t.TempDir(), "index")
+	require.NoError(t, os.WriteFile(filePath, encBuf.Get()[:cut], 0700))
+	factory := streamencoding.NewFileDecbufFactory(filePath)
+	t.Cleanup(func() { require.NoError(t, factory.Close()) })
+
+	tbl, err := NewPostingsOffsetsTableReader(index.FormatV2, factory, tableStart, sparseOffsets, sparseSampleFactor)
+	require.NoError(t, err)
+
+	var visited []PostingListOffset
+	err = tbl.ForEachLabelValueOffset(t.Context(), "__name__", "", nil, LabelValueCollector{
+		Visit: func(value []byte, off index.Range) {
+			visited = append(visited, PostingListOffset{LabelValue: string(value), Off: off})
+		},
+	})
+	require.ErrorIs(t, err, streamencoding.ErrInvalidSize)
+	// The end of the posting list of "foo" is unknown, so the scan returns the error and does not visit "foo".
+	require.Equal(t, []PostingListOffset{
+		{LabelValue: "bar", Off: index.Range{Start: 104, End: 196}},
+		{LabelValue: "baz", Off: index.Range{Start: 204, End: 296}},
+	}, visited)
 }
 
 func setupFactoriesWithPostingsOffsetsTable(t *testing.T, postingsOffsetsEncbuf encoding.Encbuf) map[string]streamencoding.DecbufFactory {

@@ -26,6 +26,10 @@ import (
 	"github.com/grafana/mimir/pkg/storage/tsdb"
 )
 
+// lazyPostingGroupInitialCapacity limits the initial capacity of the keys and offsets of a lazy posting group,
+// unless toPostingGroup knows that every label value becomes a key.
+const lazyPostingGroupInitialCapacity = 1024
+
 // rawPostingGroup keeps posting keys for single matcher. It is raw because there is no guarantee
 // that the keys in the group have a corresponding postings list in the index.
 // Logical result of the group is:
@@ -90,20 +94,50 @@ func (g rawPostingGroup) toPostingGroup(ctx context.Context, r indexheader.Reade
 		totalSize int64
 	)
 	if g.isLazy {
-		filter := g.matcher.Matches
+		m := g.matcher
+		// These checks compare the text of m.Value, so they are false for an equivalent regular expression, such as pod=~"^.+$".
+		// For such a matcher, the keys are still correct, but the keys and offsets start with a small capacity.
+		matchesEveryNonEmptyValue := (m.Value == "" && (m.Type == labels.MatchNotEqual || m.Type == labels.MatchNotRegexp)) ||
+			(m.Value == ".+" && m.Type == labels.MatchRegexp)
+		matchesOnlyEmptyValue := (m.Value == "" && (m.Type == labels.MatchEqual || m.Type == labels.MatchRegexp)) ||
+			(m.Value == ".+" && m.Type == labels.MatchNotRegexp)
+
+		// The keys are the label values that start with g.prefix and for which filter returns true.
+		filter := m.Matches
+		filterAcceptsEveryNonEmptyValue := matchesEveryNonEmptyValue
 		if g.isSubtract {
 			filter = not(filter)
+			filterAcceptsEveryNonEmptyValue = matchesOnlyEmptyValue
 		}
-		vals, err := r.LabelValuesOffsets(ctx, g.labelName, g.prefix, filter)
+
+		// Build the keys and offsets during the scan, without an intermediate slice of the label values and offsets.
+		var estimatedValues int
+		err := r.ForEachLabelValueOffset(ctx, g.labelName, g.prefix, filter, streamindex.LabelValueCollector{
+			SizeHint: func(estimate int) {
+				estimatedValues = estimate
+				initialCapacity := estimate
+				if !filterAcceptsEveryNonEmptyValue {
+					// Often only a few label values become keys, for example with pod=~".*-canary".
+					initialCapacity = min(estimate, lazyPostingGroupInitialCapacity)
+				}
+				keys = make([]labels.Label, 0, initialCapacity)
+				offsets = make([]index.Range, 0, initialCapacity)
+			},
+			Visit: func(value []byte, off index.Range) {
+				if len(keys) == cap(keys) && len(keys) < estimatedValues {
+					// Double the capacity up to the estimate, because append grows large slices by only about 25% and copies more often.
+					newCapacity := min(2*cap(keys), estimatedValues)
+					keys = append(make([]labels.Label, 0, newCapacity), keys...)
+					offsets = append(make([]index.Range, 0, newCapacity), offsets...)
+				}
+				// Go string conversion copies byte slice; value is invalid after Visit returns.
+				keys = append(keys, labels.Label{Name: g.labelName, Value: string(value)})
+				offsets = append(offsets, off)
+				totalSize += off.End - off.Start
+			},
+		})
 		if err != nil {
 			return postingGroup{}, err
-		}
-		keys = make([]labels.Label, len(vals))
-		offsets = make([]index.Range, len(vals))
-		for i := range vals {
-			keys[i] = labels.Label{Name: g.labelName, Value: vals[i].LabelValue}
-			offsets[i] = vals[i].Off
-			totalSize += vals[i].Off.End - vals[i].Off.Start
 		}
 	} else {
 		var err error

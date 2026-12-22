@@ -36,6 +36,20 @@ type PostingListOffset struct {
 	Off        index.Range
 }
 
+// LabelValueCollector holds the functions that ForEachLabelValueOffset calls.
+// TODO possibly remove sizehint (see other TODO.) and fold in filter.
+type LabelValueCollector struct {
+	// SizeHint is optional. If set, it is called at most once, before the first call to Visit.
+	// It can be called even if Visit is never called.
+	// The argument is an upper bound for the number of label values that have the prefix,
+	// so it is not less than the number of calls to Visit.
+	SizeHint func(estimatedValues int)
+
+	// Visit is called for each label value that has the prefix and matches the filter, in lexicographic order.
+	// The value is valid only until Visit returns. Copy it to retain it.
+	Visit func(value []byte, off index.Range)
+}
+
 type PostingsOffsetsTable interface {
 	// IsRemote flags if the Postings Offset table is accessed via a bucket reader
 	// or other remote storage which may introduce extra read latency;
@@ -52,6 +66,10 @@ type PostingsOffsetsTable interface {
 	// The ranges of each posting list are the same as returned by PostingsOffset.
 	// The returned label values are sorted lexicographically (which the same as sorted by posting offset).
 	LabelValuesOffsets(ctx context.Context, name, prefix string, filter func(string) bool) ([]PostingListOffset, error)
+
+	// ForEachLabelValueOffset calls visitor.Visit for each posting list that LabelValuesOffsets would return, in the same order.
+	// Unlike LabelValuesOffsets, it does not collect the label values in a slice.
+	ForEachLabelValueOffset(ctx context.Context, name, prefix string, filter func(string) bool, visitor LabelValueCollector) error
 
 	// LabelNames returns a sorted list of all label names in this table.
 	LabelNames() ([]string, error)
@@ -111,9 +129,9 @@ func (t *PostingsOffsetsTableV2) PostingsOffset(ctx context.Context, name string
 		return index.Range{}, false, nil
 	}
 
-	i := sort.Search(e.numOffsets(), func(i int) bool { return e.value(i) >= value })
+	i := sort.Search(e.numSparseOffsets(), func(i int) bool { return e.value(i) >= value })
 
-	if i == e.numOffsets() {
+	if i == e.numSparseOffsets() {
 		// The desired value sorts after the last known value.
 		return index.Range{}, false, nil
 	}
@@ -129,7 +147,7 @@ func (t *PostingsOffsetsTableV2) PostingsOffset(ctx context.Context, name string
 		// In order to correctly set Range.End, we need to read the next entry beyond the one we are looking for.
 		// In the worst case where the value is found right before the next (i+1'th) sparse table offset,
 		// we need to read the entry that starts at the i+1'th offset. To account for this, we create the reader up to the i+2'th sparse table offset.
-		if i+2 < e.numOffsets() {
+		if i+2 < e.numSparseOffsets() {
 			sectionEndOffset = e.tableOffset(i + 2)
 		} else {
 			// Set this to something that will always be greater than the length of the table
@@ -172,7 +190,7 @@ func (t *PostingsOffsetsTableV2) PostingsOffset(ctx context.Context, name string
 		if currentValue == value {
 			rng := index.Range{Start: postingOffset + postingLengthFieldSize}
 
-			if i+1 == e.numOffsets() {
+			if i+1 == e.numSparseOffsets() {
 				// No more sampled offsets for this name.
 				rng.End = e.LastValOffset
 			} else {
@@ -199,62 +217,86 @@ func (t *PostingsOffsetsTableV2) PostingsOffset(ctx context.Context, name string
 	return index.Range{}, false, nil
 }
 
-func (t *PostingsOffsetsTableV2) LabelValuesOffsets(ctx context.Context, name, prefix string, filter func(string) bool) (_ []PostingListOffset, err error) {
+func (t *PostingsOffsetsTableV2) LabelValuesOffsets(ctx context.Context, name, prefix string, filter func(string) bool) ([]PostingListOffset, error) {
+	var offsets []PostingListOffset
+	err := t.ForEachLabelValueOffset(ctx, name, prefix, filter, LabelValueCollector{
+		SizeHint: func(estimatedValues int) {
+			offsets = make([]PostingListOffset, 0, estimatedValues)
+		},
+		Visit: func(value []byte, off index.Range) {
+			offsets = append(offsets, PostingListOffset{LabelValue: string(value), Off: off})
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return offsets, nil
+}
+
+func (t *PostingsOffsetsTableV2) ForEachLabelValueOffset(
+	ctx context.Context, name, prefix string, filter func(string) bool, visitor LabelValueCollector,
+) (err error) {
 	e, ok := t.SparsePostingsOffsets[name]
 	if !ok {
-		return nil, nil
+		return nil
 	}
-	if e.numOffsets() == 0 {
-		return nil, nil
+	if e.numSparseOffsets() == 0 {
+		return nil
 	}
 
-	offsetsStart, offsetsEnd := 0, e.numOffsets()
-	if prefix != "" {
-		offsetsStart, offsetsEnd, ok = e.labelValuePrefixOffsets(prefix)
-		if !ok {
-			return nil, nil
-		}
+	offsetsStartIdx, offsetsEndIdx, cardinalityBound, ok := e.labelValueOffsetsBounds(prefix)
+	if !ok {
+		return nil
 	}
-	offsets := make([]PostingListOffset, 0, (offsetsEnd-offsetsStart)*t.SparseSampleFactor)
+	// TODO should this be separated out? It is awkward to make it part of the visitor/collector,
+	//   since SizeHInt is called once and the Visit/Collect func is called for each match.
+	if visitor.SizeHint != nil {
+		visitor.SizeHint(cardinalityBound)
+	}
 
 	var d streamencoding.Decbuf
 	if t.IsRemote() {
 		var sectionEndOffset int
-		if offsetsEnd+1 < e.numOffsets() {
+		if offsetsEndIdx+1 < e.numSparseOffsets() {
 			// We buffer the end with the distance to one more sparse offset in case the last matching entry is right at the end of the section.
-			sectionEndOffset = e.tableOffset(offsetsEnd + 1)
+			sectionEndOffset = e.tableOffset(offsetsEndIdx + 1)
 		} else {
 			sectionEndOffset = math.MaxInt
 		}
 		// For the BucketDecbufFactory, we only read the section we care about to optimize
 		// the size of cached GetRange bucket ops.
-		d = t.decbufFactory.NewDecbufInSection(ctx, t.tableOffset, e.tableOffset(offsetsStart), sectionEndOffset)
+		d = t.decbufFactory.NewDecbufInSection(ctx, t.tableOffset, e.tableOffset(offsetsStartIdx), sectionEndOffset)
 	} else {
 		// Don't Crc32 the entire postings offset table, this is very slow
 		// so hope any issues were caught at startup.
 		d = t.decbufFactory.NewDecbufAtUnchecked(ctx, t.tableOffset)
-		d.ResetAt(e.tableOffset(offsetsStart))
+		d.ResetAt(e.tableOffset(offsetsStartIdx))
 	}
 	defer runutil.CloseWithErrCapture(&err, &d, "get label values")
 
 	// The last value of a label gets its own sampled offset.
 	// If that value matches, then later we should use e.LastValOffset
 	// as the end offset of the value instead of reading the next value (because there will be no next value).
-	lastValMatches := offsetsEnd == e.numOffsets()
+	lastValMatches := offsetsEndIdx == e.numSparseOffsets()
 	// noMoreMatchesMarkerVal is the value after which we know there are no more matching values.
 	// noMoreMatchesMarkerVal itself may or may not match.
-	noMoreMatchesMarkerVal := e.value(e.numOffsets() - 1)
+	noMoreMatchesMarkerVal := e.value(e.numSparseOffsets() - 1)
 	if !lastValMatches {
-		noMoreMatchesMarkerVal = e.value(offsetsEnd)
+		noMoreMatchesMarkerVal = e.value(offsetsEndIdx)
 	}
 
 	type pEntry struct {
-		PostingListOffset
+		labelValue      []byte
+		off             index.Range
 		isLast, matches bool
 	}
 
 	var skip int
-	readNextList := func() (e pEntry) {
+	// readNextList reads the next posting list into e, copying the value only if it matches filter.
+	// It re-uses an existing pEntry in order to not re-allocate its byte slice.
+	readNextList := func(e *pEntry) error {
+		*e = pEntry{labelValue: e.labelValue[:0]} // Reset e as a fresh pEntry but retain the byte slice.
+
 		if skip == 0 {
 			// These are always the same number of bytes, since it's the same label name each time.
 			// It's faster to skip than parse.
@@ -271,37 +313,38 @@ func (t *PostingsOffsetsTableV2) LabelValuesOffsets(ctx context.Context, name, p
 		prefixMatches := prefix == "" || strings.HasPrefix(unsafeValue, prefix)
 		e.matches = prefixMatches && (filter == nil || filter(unsafeValue))
 		e.isLast = unsafeValue == noMoreMatchesMarkerVal || (!prefixMatches && prefix < unsafeValue)
-		// Clone the yolo string since its bytes will be invalidated as soon as
-		// any other reads against the decoding buffer are performed.
-		// We'll only need the string if it matches our filter.
+
 		if e.matches {
-			e.LabelValue = strings.Clone(unsafeValue)
+			e.labelValue = append(e.labelValue, unsafeValue...) // unsafeValue will be invalidated; copy into e.value.
 		}
 		// In the postings section of the index the information in each posting list for length and number
 		// of entries is redundant, because every entry in the list is a fixed number of bytes (4).
 		// So we can omit the first one - length - and return
 		// the offset of the number_of_entries field.
-		e.Off.Start = int64(d.Uvarint64()) + postingLengthFieldSize
-		return
+		e.off.Start = int64(d.Uvarint64()) + postingLengthFieldSize
+		return d.Err()
 	}
 
 	var (
 		currEntry pEntry
 		nextEntry pEntry
+		hasNext   bool
 	)
 
 	count := 1
-	for d.Err() == nil && !currEntry.isLast {
+	for !currEntry.isLast {
 		if count%CheckContextEveryNIterations == 0 && ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 		count++
 		// Populate the current list either reading it from the pre-populated "next" or reading it from the index.
-		if nextEntry != (pEntry{}) {
-			currEntry = nextEntry
-			nextEntry = pEntry{}
+		if hasNext {
+			currEntry, nextEntry = nextEntry, currEntry // Swap entry vars to re-use without slice re-alloc.
+			hasNext = false
 		} else {
-			currEntry = readNextList()
+			if err := readNextList(&currEntry); err != nil {
+				return err
+			}
 		}
 
 		// If the current value matches, we need to also populate its end offset and then call the visitor.
@@ -309,20 +352,23 @@ func (t *PostingsOffsetsTableV2) LabelValuesOffsets(ctx context.Context, name, p
 			continue
 		}
 		// We peek at the next list, so we can use its offset as the end offset of the current one.
-		if currEntry.LabelValue == noMoreMatchesMarkerVal && lastValMatches {
+		if string(currEntry.labelValue) == noMoreMatchesMarkerVal && lastValMatches {
 			// There is no next value though. Since we only need the offset, we can use what we have in the sampled postings.
-			currEntry.Off.End = e.LastValOffset
+			currEntry.off.End = e.LastValOffset
 		} else {
-			nextEntry = readNextList()
+			if err := readNextList(&nextEntry); err != nil {
+				return err
+			}
+			hasNext = true
 
 			// The end we want for the current posting list should be the byte offset of the CRC32 field.
 			// The start of the next posting list is the byte offset of the number_of_entries field.
 			// Between these two there is the posting list length field of the next list, and the CRC32 of the current list.
-			currEntry.Off.End = nextEntry.Off.Start - crc32.Size - postingLengthFieldSize
+			currEntry.off.End = nextEntry.off.Start - crc32.Size - postingLengthFieldSize
 		}
-		offsets = append(offsets, currEntry.PostingListOffset)
+		visitor.Visit(currEntry.labelValue, currEntry.off)
 	}
-	return offsets, d.Err()
+	return d.Err()
 }
 
 func (t *PostingsOffsetsTableV2) LabelNames() ([]string, error) {

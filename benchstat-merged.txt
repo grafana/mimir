@@ -1,0 +1,105 @@
+goos: linux
+goarch: amd64
+pkg: github.com/grafana/mimir/pkg/storegateway
+cpu: AMD Ryzen AI 9 HX PRO 470 w/ Radeon 890M        
+                                                                                                   │      old      │               capped                │               merged                │
+                                                                                                   │    sec/op     │    sec/op     vs base               │    sec/op     vs base               │
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod!=""-24                                        57.51m ± 14%   58.31m ±  4%        ~ (p=0.818 n=6)   56.79m ± 21%        ~ (p=0.699 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod=~"pod-.+"-24                                  114.1m ±  9%   112.2m ±  9%        ~ (p=0.589 n=6)   110.8m ± 12%        ~ (p=0.485 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod=~".*5.*"-24                                   79.30m ± 10%   75.28m ±  6%        ~ (p=0.180 n=6)   72.61m ±  9%   -8.43% (p=0.041 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod=~".*-0000042-.*"-24                           45.37m ± 12%   46.01m ±  6%        ~ (p=0.818 n=6)   47.99m ± 21%        ~ (p=0.394 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod!=""-24                                        74.33m ±  5%   77.85m ± 11%        ~ (p=0.310 n=6)   70.66m ±  6%        ~ (p=0.132 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod=~"pod-.+"-24                                  108.3m ± 21%   103.4m ± 19%        ~ (p=0.240 n=6)   113.7m ± 12%        ~ (p=0.394 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod=~".*5.*"-24                                   68.24m ± 14%   65.39m ±  8%        ~ (p=0.093 n=6)   67.92m ± 21%        ~ (p=0.699 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod=~".*-0000042-.*"-24                           42.17m ±  6%   38.01m ± 24%        ~ (p=0.180 n=6)   41.20m ± 13%        ~ (p=0.589 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod!=""-24                119.45m ± 13%   81.87m ±  6%  -31.46% (p=0.002 n=6)   81.81m ±  6%  -31.51% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod=~"pod-.+"-24           130.3m ± 14%   120.6m ±  9%        ~ (p=0.394 n=6)   111.1m ± 18%  -14.73% (p=0.026 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod=~".*5.*"-24            88.26m ± 10%   86.54m ± 11%        ~ (p=1.000 n=6)   81.24m ±  8%        ~ (p=0.065 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod=~".*-0000042-.*"-24    47.14m ± 16%   51.89m ± 18%        ~ (p=0.589 n=6)   48.94m ± 13%        ~ (p=0.589 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod!=""-24                111.13m ± 18%   70.08m ± 10%  -36.94% (p=0.002 n=6)   73.17m ± 31%  -34.15% (p=0.004 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod=~"pod-.+"-24           115.1m ± 16%   105.7m ±  3%        ~ (p=0.093 n=6)   105.0m ±  7%        ~ (p=0.093 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod=~".*5.*"-24            82.95m ± 11%   76.76m ±  8%   -7.47% (p=0.041 n=6)   73.64m ± 26%        ~ (p=0.132 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod=~".*-0000042-.*"-24    44.24m ± 25%   38.50m ± 15%        ~ (p=0.132 n=6)   42.32m ± 14%        ~ (p=0.818 n=6)
+geomean                                                                                               77.41m         71.24m         -7.97%                 71.10m         -8.15%
+
+                                                                                                   │      old       │                capped                 │                merged                 │
+                                                                                                   │ peak-live-B/op │ peak-live-B/op  vs base               │ peak-live-B/op  vs base               │
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod!=""-24                                        106.8Mi ±  0%    106.8Mi ±  0%        ~ (p=0.197 n=6)    106.8Mi ±  0%        ~ (p=0.310 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod=~"pod-.+"-24                                  106.8Mi ±  0%    106.8Mi ±  0%        ~ (p=0.485 n=6)    106.8Mi ±  0%        ~ (p=0.310 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod=~".*5.*"-24                                   52.61Mi ±  0%    52.61Mi ±  0%        ~ (p=0.143 n=6)    52.61Mi ±  0%        ~ (p=0.937 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod=~".*-0000042-.*"-24                           55.62Ki ±  2%    56.09Ki ± 29%        ~ (p=0.784 n=6)    55.62Ki ±  1%        ~ (p=0.727 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod!=""-24                                        107.8Mi ±  0%    107.8Mi ±  0%        ~ (p=0.853 n=6)    107.8Mi ±  0%        ~ (p=0.563 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod=~"pod-.+"-24                                  107.8Mi ±  0%    107.8Mi ±  0%        ~ (p=0.310 n=6)    107.8Mi ±  0%        ~ (p=0.667 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod=~".*5.*"-24                                   53.60Mi ±  0%    53.60Mi ±  0%        ~ (p=0.699 n=6)    53.60Mi ±  0%        ~ (p=0.974 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod=~".*-0000042-.*"-24                           1.052Mi ±  0%    1.052Mi ±  2%        ~ (p=0.673 n=6)    1.052Mi ±  2%        ~ (p=0.333 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod!=""-24                 117.2Mi ± 13%    106.8Mi ±  0%   -8.87% (p=0.002 n=6)    106.8Mi ±  0%   -8.87% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod=~"pod-.+"-24           117.2Mi ± 13%    106.8Mi ±  0%   -8.86% (p=0.002 n=6)    106.8Mi ±  0%   -8.87% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod=~".*5.*"-24            59.91Mi ±  0%    52.61Mi ±  0%  -12.19% (p=0.002 n=6)    52.61Mi ±  0%  -12.19% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod=~".*-0000042-.*"-24    56.05Ki ±  2%    55.62Ki ± 43%        ~ (p=0.145 n=6)    56.02Ki ± 18%        ~ (p=0.662 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod!=""-24                 118.2Mi ± 13%    107.8Mi ±  0%   -8.79% (p=0.002 n=6)    107.8Mi ±  0%   -8.79% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod=~"pod-.+"-24           118.2Mi ± 13%    107.8Mi ±  0%   -8.77% (p=0.002 n=6)    107.8Mi ±  0%   -8.77% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod=~".*5.*"-24            60.91Mi ±  0%    53.60Mi ±  0%  -11.99% (p=0.002 n=6)    53.60Mi ±  0%  -11.99% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod=~".*-0000042-.*"-24    1.052Mi ±  0%    1.052Mi ±  2%        ~ (p=0.961 n=6)    1.052Mi ±  0%        ~ (p=0.864 n=6)
+geomean                                                                                               20.35Mi          19.57Mi         -3.84%                  19.56Mi         -3.85%
+
+                                                                                                   │      old      │               capped                │               merged                │
+                                                                                                   │ retained-B/op │ retained-B/op  vs base              │ retained-B/op  vs base              │
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod!=""-24                                        106.8Mi ± 0%   106.8Mi ±  0%       ~ (p=0.329 n=6)   106.8Mi ±  0%       ~ (p=0.701 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod=~"pod-.+"-24                                  106.8Mi ± 0%   106.8Mi ±  0%       ~ (p=0.472 n=6)   106.8Mi ±  0%       ~ (p=0.258 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod=~".*5.*"-24                                   52.60Mi ± 0%   52.60Mi ±  0%       ~ (p=0.372 n=6)   52.60Mi ±  0%       ~ (p=0.965 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod=~".*-0000042-.*"-24                           48.31Ki ± 1%   48.78Ki ± 33%       ~ (p=0.578 n=6)   48.55Ki ±  4%       ~ (p=0.838 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod!=""-24                                        106.8Mi ± 0%   106.8Mi ±  0%       ~ (p=0.310 n=6)   106.8Mi ±  0%       ~ (p=0.058 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod=~"pod-.+"-24                                  106.8Mi ± 0%   106.8Mi ±  0%       ~ (p=0.942 n=6)   106.8Mi ±  0%       ~ (p=0.554 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod=~".*5.*"-24                                   52.60Mi ± 0%   52.60Mi ±  0%       ~ (p=0.589 n=6)   52.60Mi ±  0%       ~ (p=0.792 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod=~".*-0000042-.*"-24                           48.78Ki ± 1%   48.58Ki ±  5%       ~ (p=0.387 n=6)   48.56Ki ± 49%       ~ (p=1.000 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod!=""-24                 107.3Mi ± 0%   106.8Mi ±  0%  -0.45% (p=0.002 n=6)   106.8Mi ±  0%  -0.45% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod=~"pod-.+"-24           107.3Mi ± 0%   106.8Mi ±  0%  -0.45% (p=0.002 n=6)   106.8Mi ±  0%  -0.45% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod=~".*5.*"-24            52.26Mi ± 0%   52.60Mi ±  0%  +0.64% (p=0.002 n=6)   52.60Mi ±  0%  +0.64% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod=~".*-0000042-.*"-24    48.74Ki ± 3%   48.31Ki ± 50%       ~ (p=0.175 n=6)   48.71Ki ±  5%       ~ (p=0.554 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod!=""-24                 107.3Mi ± 0%   106.8Mi ±  0%  -0.45% (p=0.002 n=6)   106.8Mi ±  0%  -0.45% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod=~"pod-.+"-24           107.3Mi ± 0%   106.8Mi ±  0%  -0.45% (p=0.002 n=6)   106.8Mi ±  0%  -0.45% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod=~".*5.*"-24            52.26Mi ± 0%   52.60Mi ±  0%  +0.64% (p=0.002 n=6)   52.60Mi ±  0%  +0.64% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod=~".*-0000042-.*"-24    48.78Ki ± 4%   48.37Ki ± 16%       ~ (p=0.935 n=6)   48.55Ki ±  9%       ~ (p=1.000 n=6)
+geomean                                                                                               13.00Mi        12.99Mi        -0.11%                 12.99Mi        -0.06%
+
+                                                                                                   │      old      │                capped                 │                merged                 │
+                                                                                                   │     B/op      │     B/op      vs base                 │     B/op      vs base                 │
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod!=""-24                                        106.8Mi ± 0%   106.8Mi ± 0%        ~ (p=1.000 n=6) ¹   106.8Mi ± 0%        ~ (p=1.000 n=6) ¹
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod=~"pod-.+"-24                                  154.8Mi ± 0%   154.8Mi ± 0%        ~ (p=1.000 n=6) ¹   154.8Mi ± 0%        ~ (p=1.000 n=6) ¹
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod=~".*5.*"-24                                   76.56Mi ± 0%   76.56Mi ± 0%        ~ (p=1.000 n=6) ¹   76.56Mi ± 0%        ~ (p=1.000 n=6) ¹
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod=~".*-0000042-.*"-24                           55.70Ki ± 0%   55.70Ki ± 0%        ~ (p=1.000 n=6) ¹   55.70Ki ± 0%        ~ (p=1.000 n=6) ¹
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod!=""-24                                        107.9Mi ± 0%   107.9Mi ± 0%        ~ (p=1.000 n=6)     107.9Mi ± 0%        ~ (p=1.000 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod=~"pod-.+"-24                                  155.8Mi ± 0%   155.8Mi ± 0%        ~ (p=1.000 n=6) ¹   155.8Mi ± 0%        ~ (p=1.000 n=6) ¹
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod=~".*5.*"-24                                   77.60Mi ± 0%   77.60Mi ± 0%        ~ (p=1.000 n=6)     77.60Mi ± 0%        ~ (p=1.000 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod=~".*-0000042-.*"-24                           1.094Mi ± 0%   1.094Mi ± 0%        ~ (p=1.000 n=6) ¹   1.094Mi ± 0%        ~ (p=1.000 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod!=""-24                 231.6Mi ± 0%   106.8Mi ± 0%  -53.88% (p=0.002 n=6)     106.8Mi ± 0%  -53.88% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod=~"pod-.+"-24           255.6Mi ± 0%   154.8Mi ± 0%  -39.43% (p=0.002 n=6)     154.8Mi ± 0%  -39.43% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod=~".*5.*"-24           110.26Mi ± 0%   76.56Mi ± 0%  -30.56% (p=0.002 n=6)     76.56Mi ± 0%  -30.56% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod=~".*-0000042-.*"-24    55.70Ki ± 0%   55.70Ki ± 0%        ~ (p=1.000 n=6) ¹   55.70Ki ± 0%        ~ (p=1.000 n=6) ¹
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod!=""-24                 232.7Mi ± 0%   107.9Mi ± 0%  -53.63% (p=0.002 n=6)     107.9Mi ± 0%  -53.63% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod=~"pod-.+"-24           256.6Mi ± 0%   155.8Mi ± 0%  -39.27% (p=0.002 n=6)     155.8Mi ± 0%  -39.27% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod=~".*5.*"-24           111.30Mi ± 0%   77.60Mi ± 0%  -30.28% (p=0.002 n=6)     77.60Mi ± 0%  -30.28% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod=~".*-0000042-.*"-24    1.094Mi ± 0%   1.094Mi ± 0%        ~ (p=1.000 n=6) ¹   1.094Mi ± 0%        ~ (p=1.000 n=6) ¹
+geomean                                                                                               29.02Mi        23.66Mi       -18.47%                   23.66Mi       -18.47%
+¹ all samples are equal
+
+                                                                                                   │     old     │               capped                │               merged                │
+                                                                                                   │  allocs/op  │  allocs/op   vs base                │  allocs/op   vs base                │
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod!=""-24                                       1.000M ± 0%   1.000M ± 0%       ~ (p=1.000 n=6) ¹   1.000M ± 0%       ~ (p=1.000 n=6) ¹
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod=~"pod-.+"-24                                 1.000M ± 0%   1.000M ± 0%       ~ (p=1.000 n=6) ¹   1.000M ± 0%       ~ (p=1.000 n=6) ¹
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod=~".*5.*"-24                                  468.6k ± 0%   468.6k ± 0%       ~ (p=1.000 n=6) ¹   468.6k ± 0%       ~ (p=1.000 n=6) ¹
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1/pod=~".*-0000042-.*"-24                           17.00 ± 0%    17.00 ± 0%       ~ (p=1.000 n=6) ¹    17.00 ± 0%       ~ (p=1.000 n=6) ¹
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod!=""-24                                       1.001M ± 0%   1.001M ± 0%       ~ (p=1.000 n=6)     1.001M ± 0%       ~ (p=1.000 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod=~"pod-.+"-24                                 1.001M ± 0%   1.001M ± 0%       ~ (p=1.000 n=6) ¹   1.001M ± 0%       ~ (p=1.000 n=6) ¹
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod=~".*5.*"-24                                  469.2k ± 0%   469.2k ± 0%       ~ (p=1.000 n=6)     469.2k ± 0%       ~ (p=1.000 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2/pod=~".*-0000042-.*"-24                           622.0 ± 0%    622.0 ± 0%       ~ (p=1.000 n=6) ¹    622.0 ± 0%       ~ (p=1.000 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod!=""-24                1.000M ± 0%   1.000M ± 0%  -0.00% (p=0.002 n=6)     1.000M ± 0%  -0.00% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod=~"pod-.+"-24          1.000M ± 0%   1.000M ± 0%  -0.00% (p=0.002 n=6)     1.000M ± 0%  -0.00% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod=~".*5.*"-24           468.6k ± 0%   468.6k ± 0%  -0.00% (p=0.002 n=6)     468.6k ± 0%  -0.00% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v1,_cardinality_threshold/pod=~".*-0000042-.*"-24    17.00 ± 0%    17.00 ± 0%       ~ (p=1.000 n=6) ¹    17.00 ± 0%       ~ (p=1.000 n=6) ¹
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod!=""-24                1.001M ± 0%   1.001M ± 0%  -0.00% (p=0.002 n=6)     1.001M ± 0%  -0.00% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod=~"pod-.+"-24          1.001M ± 0%   1.001M ± 0%  -0.00% (p=0.002 n=6)     1.001M ± 0%  -0.00% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod=~".*5.*"-24           469.2k ± 0%   469.2k ± 0%  -0.00% (p=0.002 n=6)     469.2k ± 0%  -0.00% (p=0.002 n=6)
+RawPostingGroup_ToPostingGroup_Lazy/index-header_v2,_cardinality_threshold/pod=~".*-0000042-.*"-24    622.0 ± 0%    622.0 ± 0%       ~ (p=1.000 n=6) ¹    622.0 ± 0%       ~ (p=1.000 n=6) ¹
+geomean                                                                                              83.34k        83.34k       -0.00%                   83.34k       -0.00%
+¹ all samples are equal
