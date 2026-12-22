@@ -22,8 +22,13 @@ import (
 )
 
 type recordingFloatSink struct {
+	dropped  storage.DiscardedSampleStats
 	errors   []string
 	ingested []int
+}
+
+func (s *recordingFloatSink) DiscardedSamples(dropped storage.DiscardedSampleStats) {
+	s.dropped = dropped
 }
 
 func (s *recordingFloatSink) Error(series int, err error, timestampMs int64) bool {
@@ -35,6 +40,34 @@ func (s *recordingFloatSink) NeedsLabels() bool { return true }
 
 func (s *recordingFloatSink) Ingested(series int, _ promlabels.Labels, _ storage.SeriesRef) {
 	s.ingested = append(s.ingested, series)
+}
+
+func TestEngineCommitStats(t *testing.T) {
+	e := rw2Engine(t, 2)
+	app := e.Appender(t.Context())
+	require.Empty(t, app.CommitStats())
+	for i := range 2 {
+		for _, v := range []float64{float64(i), float64(i), float64(i), -1} {
+			_, err := app.Append(0, rw2Labels(i), 0, 1000, v, nil, nil, storage.AppendV2Options{})
+			require.NoError(t, err)
+		}
+	}
+	require.NoError(t, app.Commit())
+	want := []storage.DiscardedSeriesSamples{{Labels: rw2Labels(0), Count: 1}, {Labels: rw2Labels(1), Count: 1}}
+	dropped := app.CommitStats().DiscardedSamples
+	require.ElementsMatch(t, want, dropped.SameTimestampDifferentValue)
+	require.ElementsMatch(t, []storage.DiscardedSeriesSamples{{Labels: rw2Labels(0), Count: 2}, {Labels: rw2Labels(1), Count: 2}}, dropped.SameTimestampSameValue)
+
+	content := rw2Records(t, 0, 2, 2, 1000)[0]
+	for _, write := range []func(testing.TB, *Engine, []byte, FloatSink) ([]int, int){appendDecoded, appendRW2} {
+		sink := &recordingFloatSink{}
+		leftover, accepted := write(t, e, content, sink)
+		require.Empty(t, leftover)
+		require.Equal(t, 2, accepted)
+		require.Empty(t, sink.errors)
+		require.Empty(t, sink.dropped.SameTimestampDifferentValue)
+		require.ElementsMatch(t, want, sink.dropped.SameTimestampSameValue)
+	}
 }
 
 // TestEngineAppendFloatsMatchesAppender checks the floats ingested by shard against an appender's: the errors, the
@@ -268,6 +301,7 @@ func BenchmarkEngineIngestBatch(b *testing.B) {
 
 type countingFloatSink struct{ errors int }
 
+func (*countingFloatSink) DiscardedSamples(storage.DiscardedSampleStats)      {}
 func (s *countingFloatSink) Error(int, error, int64) bool                     { s.errors++; return true }
 func (*countingFloatSink) NeedsLabels() bool                                  { return false }
 func (*countingFloatSink) Ingested(int, promlabels.Labels, storage.SeriesRef) {}

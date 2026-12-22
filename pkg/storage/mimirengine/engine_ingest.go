@@ -21,6 +21,7 @@ import (
 // FloatSink is told what happens to the series AppendFloats ingests, which are identified by their index in the
 // slice it was given.
 type FloatSink interface {
+	DiscardedSamples(storage.DiscardedSampleStats)
 	// Error reports a sample that wasn't ingested. It returns whether the error is soft: the ingestion goes on
 	// after a soft error, and stops after another.
 	Error(series int, err error, timestampMs int64) (soft bool)
@@ -470,7 +471,7 @@ func (e *Engine) appendFloatsWithScratch(buffers *floatScratch, source floatSour
 					}
 					for _, sample := range accepted {
 						pending := pendingSample{ref: entry.series.ref, t: sample.TimestampMs, v: sample.Value, kind: sampleFloat}
-						inOrder, ooo, commitErr := appender.commitSample(&entry.series, state, &pending)
+						inOrder, ooo, commitErr := appender.commitSample(entry, state, &pending)
 						if commitErr != nil {
 							stop, err = true, commitErr
 							break
@@ -509,6 +510,10 @@ func (e *Engine) appendFloatsWithScratch(buffers *floatScratch, source floatSour
 	slices.Sort(leftover)
 	if err != nil {
 		return leftover, ingested, err
+	}
+
+	if appender.sameValue != nil || appender.differentValue != nil {
+		sink.DiscardedSamples(appender.CommitStats().DiscardedSamples)
 	}
 
 	// The sink may look the series up, which it can't while a shard is locked. It hears of the failures in the

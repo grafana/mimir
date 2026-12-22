@@ -37,6 +37,9 @@ type extendedAppender interface {
 	storage.AppenderV2
 	storage.GetRef
 	storage.ExemplarAppenderV2
+	// Part of extendedAppender so a wrapper that fails to forward it breaks loudly
+	// at appender creation instead of silently zeroing the duplicate accounting.
+	storage.CommitStatsReporter
 }
 
 type pushStats struct {

@@ -224,11 +224,7 @@ func (e *prometheusEngine) ReadRecord([]byte, int) directIngestRecord { return n
 func (e *prometheusEngine) Ingest(ctx *ingestContext, timeseries []mimirpb.PreallocTimeseries) error {
 	i, userID, startAppend, stats := ctx.i, ctx.userID, ctx.startAppend, ctx.stats
 	spanlog := spanlogger.FromContext(ctx, i.logger)
-	// Require commit stats here so an appender wrapper cannot silently drop duplicate accounting.
-	app := e.db.AppenderV2(ctx).(interface {
-		extendedAppender
-		storage.CommitStatsReporter
-	})
+	app := e.db.AppenderV2(ctx).(extendedAppender)
 	spanlog.DebugLog("event", "got appender for timeseries", "series", len(timeseries))
 
 	minAppendTime, minAppendTimeAvailable := e.db.Head().AppendableMinValidTime()

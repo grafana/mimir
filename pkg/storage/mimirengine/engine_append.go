@@ -29,6 +29,7 @@ import (
 type EngineAppender interface {
 	storage.ExemplarAppenderV2
 	storage.GetRef
+	storage.CommitStatsReporter
 }
 
 type sampleKind uint8
@@ -81,6 +82,8 @@ type engineAppender struct {
 	// whether it joined the store's samplePins for them.
 	pinnedRefs [][]uint64
 	pinning    bool
+
+	sameValue, differentValue droppedSamples
 }
 
 // appendBuffers are an appender's buffers, which appenders reuse: the ingester opens one per
@@ -757,7 +760,7 @@ func (a *engineAppender) Commit() error {
 			if !ok {
 				continue
 			}
-			inOrder, ooo, err := a.commitSample(&entry.series, state, sample)
+			inOrder, ooo, err := a.commitSample(entry, state, sample)
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -784,9 +787,39 @@ func (a *engineAppender) Commit() error {
 	return errors.Join(errs...)
 }
 
+// Keep the store's immutable labels until after the shards are unlocked.
+type droppedSamples map[labels.Labels]int
+
+func (d *droppedSamples) add(lset labels.Labels) {
+	if *d == nil {
+		*d = make(droppedSamples)
+	}
+	(*d)[lset]++
+}
+
+func (d droppedSamples) stats() []storage.DiscardedSeriesSamples {
+	if len(d) == 0 {
+		return nil
+	}
+	result := make([]storage.DiscardedSeriesSamples, 0, len(d))
+	builder := promlabels.NewScratchBuilder(16)
+	for lset, count := range d {
+		result = append(result, storage.DiscardedSeriesSamples{Labels: toPromLabels(lset, &builder), Count: count})
+	}
+	return result
+}
+
+func (a *engineAppender) CommitStats() storage.CommitStats {
+	return storage.CommitStats{DiscardedSamples: storage.DiscardedSampleStats{
+		SameTimestampSameValue:      a.sameValue.stats(),
+		SameTimestampDifferentValue: a.differentValue.stats(),
+	}}
+}
+
 // commitSample applies one sample, reporting whether it went in order or out of order. A storage
 // failure is the only error.
-func (a *engineAppender) commitSample(series *Series, state *shardState, sample *pendingSample) (bool, bool, error) {
+func (a *engineAppender) commitSample(entry *seriesEntry, state *shardState, sample *pendingSample) (bool, bool, error) {
+	series := &entry.series
 	last := lastOf(series, a.e.store)
 	switch sample.kind {
 	case sampleFloat:
@@ -797,19 +830,21 @@ func (a *engineAppender) commitSample(series *Series, state *shardState, sample 
 			} else {
 				sample.kind, sample.h = sampleHistogram, &histogram.Histogram{Sum: sample.v}
 			}
-			return a.commitSample(series, state, sample)
+			return a.commitSample(entry, state, sample)
 		}
 		isOOO, err := appendableFloat(last, sample.t, sample.v, a.headMaxt, a.minValidTime, a.oooWindow)
 		switch {
 		case err != nil:
+			if errors.Is(err, storage.ErrDuplicateSampleForTimestamp) {
+				a.differentValue.add(entry.labels)
+			}
 			return false, false, nil
 		case isOOO && math.Float64bits(sample.v) == value.QuietZeroNaN:
 			return false, false, nil
 		case isOOO:
-			result, err := insertOutOfOrder(series, state.disk, oooSample{T: sample.t, F: sample.v})
-			return false, err == nil && !result.noop, err
+			return a.commitOutOfOrder(entry, state, sample, oooSample{T: sample.t, F: sample.v})
 		case last.ok && sample.t == last.t:
-			// The last sample again, which a series without an open chunk would otherwise store again.
+			a.sameValue.add(entry.labels)
 			return false, false, nil
 		}
 		v := sample.v
@@ -821,6 +856,9 @@ func (a *engineAppender) commitSample(series *Series, state *shardState, sample 
 	default:
 		isOOO, err := appendableHistogram(last, sample.t, sample.h, sample.fh, a.headMaxt, a.minValidTime, a.oooWindow)
 		if err != nil {
+			if errors.Is(err, storage.ErrDuplicateSampleForTimestamp) {
+				a.differentValue.add(entry.labels)
+			}
 			return false, false, nil
 		}
 		var proto mimirpb.Histogram
@@ -831,16 +869,33 @@ func (a *engineAppender) commitSample(series *Series, state *shardState, sample 
 		}
 		if isOOO {
 			detached := detachedHistogram(&proto)
-			result, err := insertOutOfOrder(series, state.disk, oooSample{T: sample.t, H: &detached})
-			return false, err == nil && !result.noop, err
+			return a.commitOutOfOrder(entry, state, sample, oooSample{T: sample.t, H: &detached})
 		}
 		// An exact duplicate of the last histogram is accepted without storing it again.
 		if last.ok && sample.t == last.t {
+			a.sameValue.add(entry.labels)
 			return false, false, nil
 		}
 		result, err := appendHistogramInOrder(series, state.disk, &proto, true, a.e.store.blockRangeMs)
 		return err == nil && !result.noop, false, err
 	}
+}
+
+func (a *engineAppender) commitOutOfOrder(entry *seriesEntry, state *shardState, sample *pendingSample, incoming oooSample) (bool, bool, error) {
+	existing, err := insertOutOfOrder(&entry.series, state.disk, incoming)
+	if existing == nil {
+		return false, err == nil, err
+	}
+	same := existing.H == nil && incoming.H == nil && math.Float64bits(existing.F) == math.Float64bits(incoming.F)
+	if existing.H != nil && incoming.H != nil {
+		same = equalLastHistogram(lastInOrder{isHist: true, h: existing.H}, sample.h, sample.fh)
+	}
+	if same {
+		a.sameValue.add(entry.labels)
+	} else {
+		a.differentValue.add(entry.labels)
+	}
+	return false, false, nil
 }
 
 func (a *engineAppender) commitExemplars() {

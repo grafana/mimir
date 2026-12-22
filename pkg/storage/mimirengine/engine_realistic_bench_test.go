@@ -194,6 +194,7 @@ func (f *realisticFixture) appendRound(round int, series int) int {
 
 type discardSink struct{}
 
+func (discardSink) DiscardedSamples(storage.DiscardedSampleStats)      {}
 func (discardSink) Error(int, error, int64) bool                       { return true }
 func (discardSink) NeedsLabels() bool                                  { return false }
 func (discardSink) Ingested(int, promlabels.Labels, storage.SeriesRef) {}

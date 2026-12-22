@@ -73,6 +73,7 @@ func rw2Engine(t testing.TB, series int) *Engine {
 
 type rw2Sink struct{ ingested, errors int }
 
+func (*rw2Sink) DiscardedSamples(storage.DiscardedSampleStats)        {}
 func (s *rw2Sink) Error(int, error, int64) bool                       { s.errors++; return true }
 func (s *rw2Sink) Ingested(int, promlabels.Labels, storage.SeriesRef) { s.ingested++ }
 func (s *rw2Sink) NeedsLabels() bool                                  { return false }

@@ -164,6 +164,15 @@ func (e mimirengineEngine) ingestThroughAppender(ctx *ingestContext, timeseries 
 		return err
 	}
 	ctx.i.metrics.appenderCommitDuration.Observe(time.Since(startCommit).Seconds())
+	// The same request may already have drops from the float path.
+	dropped := app.CommitStats().DiscardedSamples
+	total := &ctx.stats.commitDroppedSamples
+	if total.SameTimestampSameValue == nil && total.SameTimestampDifferentValue == nil {
+		*total = dropped
+	} else {
+		total.SameTimestampSameValue = append(total.SameTimestampSameValue, dropped.SameTimestampSameValue...)
+		total.SameTimestampDifferentValue = append(total.SameTimestampDifferentValue, dropped.SameTimestampDifferentValue...)
+	}
 	e.MarkIngested(ingested, ctx.startAppend.UnixMilli(), ctx.isOTLP)
 	return nil
 }
@@ -182,6 +191,10 @@ func (s mimirengineFloatSink) Error(index int, err error, timestampMs int64) boo
 	// Like pushSamplesToAppender, drop a sample older than the past grace period without failing the push, though the
 	// processor has no case for it: as a server error, the partition would retry the record forever.
 	return soft || errors.Is(err, globalerror.SampleTooFarInPast)
+}
+
+func (s mimirengineFloatSink) DiscardedSamples(dropped storage.DiscardedSampleStats) {
+	s.ctx.stats.commitDroppedSamples = dropped
 }
 
 func (s mimirengineFloatSink) NeedsLabels() bool                              { return false }

@@ -23,6 +23,7 @@ import (
 	"github.com/grafana/mimir/pkg/costattribution/costattributionmodel"
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
+	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 	"github.com/grafana/mimir/pkg/util/globalerror"
 	util_test "github.com/grafana/mimir/pkg/util/test"
 	"github.com/grafana/mimir/pkg/util/validation"
@@ -470,6 +471,12 @@ func TestIngester_Push_DuplicateTimestampHistograms(t *testing.T) {
 // attributed to the series they were dropped from, with each series' own drop count,
 // in cortex_discarded_attributed_samples_total.
 func TestIngester_Push_DuplicateTimestampCostAttribution(t *testing.T) {
+	for _, engine := range []string{mimir_tsdb.EnginePrometheus, mimir_tsdb.EngineMimirEngine} {
+		t.Run(engine, func(t *testing.T) { testDuplicateTimestampCostAttribution(t, engine) })
+	}
+}
+
+func testDuplicateTimestampCostAttribution(t *testing.T, engine string) {
 	const userID = "test"
 	fooLabels := labels.FromStrings(model.MetricNameLabel, "test", "team", "foo")
 	barLabels := labels.FromStrings(model.MetricNameLabel, "test", "team", "bar")
@@ -489,6 +496,7 @@ func TestIngester_Push_DuplicateTimestampCostAttribution(t *testing.T) {
 			require.NoError(t, err)
 
 			cfg := defaultIngesterTestConfig(t)
+			cfg.BlocksStorageConfig.TSDB.Engine = engine
 			cfg.IngesterRing.ReplicationFactor = 1
 			i, r, err := prepareIngesterWithBlockStorageOverridesAndCostAttribution(t, cfg, overrides, nil, "", "", registry, cam)
 			require.NoError(t, err)

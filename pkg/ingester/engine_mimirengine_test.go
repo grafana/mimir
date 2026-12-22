@@ -996,3 +996,66 @@ func TestMimirEngineActiveSeriesCutoff(t *testing.T) {
 		})
 	}
 }
+
+func TestIngester_MimirEngineCommitStats(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.BlocksStorageConfig.TSDB.Engine = mimir_tsdb.EngineMimirEngine
+	limits := defaultLimitsTestConfig()
+	limits.NativeHistogramsIngestionEnabled = true
+	limits.OutOfOrderTimeWindow = model.Duration(time.Hour)
+	i, ring, err := prepareIngesterWithBlocksStorageAndLimits(t, cfg, limits, nil, t.TempDir(), prometheus.NewRegistry())
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, ring)
+
+	for _, path := range []string{"appender", "floats", "rw2"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := user.InjectOrgID(t.Context(), path)
+			metric := labels.FromStrings("__name__", "temperature")
+			if path != "appender" {
+				// Only existing series can take the float and direct RW2 paths.
+				_, err := i.Push(ctx, writeRequestForSeries(singleTimeseries, metric, []mimirpb.Sample{{TimestampMs: 100, Value: 1}}))
+				require.NoError(t, err)
+			}
+			push := func(req *mimirpb.WriteRequest) {
+				t.Helper()
+				if path != "rw2" {
+					_, err := i.Push(ctx, req)
+					require.NoError(t, err)
+					return
+				}
+				rw2, err := mimirpb.FromWriteRequestToRW2Request(req, ingest.V2CommonSymbols, ingest.V2RecordSymbolOffset)
+				require.NoError(t, err)
+				content, err := rw2.Marshal()
+				require.NoError(t, err)
+				record := i.getTSDB(path).engine().ReadRecord(content, 2)
+				require.NotNil(t, record)
+				record.Release()
+				require.NoError(t, i.IngestRecord(ctx, content, 2))
+			}
+			req := writeRequestForSeries(singleTimeseries, metric, []mimirpb.Sample{
+				{TimestampMs: 300, Value: 1}, {TimestampMs: 300, Value: 1}, {TimestampMs: 300, Value: 2},
+				{TimestampMs: 200, Value: 3}, {TimestampMs: 200, Value: 3}, {TimestampMs: 200, Value: 4},
+			})
+			push(req)
+			check := func(stored, same, different float64) {
+				t.Helper()
+				require.Equal(t, stored, testutil.ToFloat64(i.metrics.ingestedSamples.WithLabelValues(path)))
+				require.Equal(t, same, testutil.ToFloat64(i.metrics.discarded.sameValueForTimestamp.WithLabelValues(path, "")))
+				require.Equal(t, different, testutil.ToFloat64(i.metrics.discarded.newValueForTimestamp.WithLabelValues(path, "")))
+				require.Zero(t, testutil.ToFloat64(i.metrics.ingestedSamplesFail.WithLabelValues(path)))
+			}
+			stored := 3.0
+			if path == "appender" {
+				stored = 2
+			}
+			check(stored, 2, 2)
+
+			// The histogram takes the appender path after the float path has recorded a drop.
+			mixed := writeRequestForSeries(singleTimeseries, metric, []mimirpb.Sample{{TimestampMs: 300, Value: 1}})
+			hist := histogramWriteRequestForSeries(singleTimeseries, labels.FromStrings("__name__", "latency"), []histogramPoint{{400, 1}, {400, 1}, {400, 2}, {350, 1}, {350, 1}, {350, 2}})
+			mixed.Timeseries = append(mixed.Timeseries, hist.Timeseries...)
+			push(mixed)
+			check(stored+2, 5, 4)
+		})
+	}
+}

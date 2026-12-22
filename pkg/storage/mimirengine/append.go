@@ -11,13 +11,12 @@ import (
 	"github.com/grafana/mimir/pkg/storage/mimirengine/internal/chunks"
 )
 
-// appended is what an append did: whether the sample went in order or to the out-of-order chunk,
+// appended is what an in-order append did: whether it stored a sample,
 // and whether it opened a chunk, for `cortex_ingester_tsdb_head_chunks_created_total`. A duplicate
 // of a stored sample is accepted without storing it again.
 type appended struct {
-	noop       bool
-	outOfOrder bool
-	opened     bool
+	noop   bool
+	opened bool
 }
 
 // appendFloatInOrder appends a sample the head appender accepted in order, cutting the open chunk
@@ -161,10 +160,8 @@ func cutHistogramHead(series *Series, disk *chunks.DiskMapper) error {
 	return writeChunk(series, disk, encoded.Encoding, encoded.Data, hh.FirstTimestamp(), hh.Last().Timestamp, false)
 }
 
-// insertOutOfOrder is the OOO head chunk's `Insert`: a timestamp already in the open out-of-order
-// chunk is dropped; once it holds outOfOrderCapacity samples it is written out like a
-// memory-mapped OOO chunk.
-func insertOutOfOrder(series *Series, disk *chunks.DiskMapper, sample oooSample) (appended, error) {
+// Return the existing sample so commit can distinguish exact duplicates from conflicts.
+func insertOutOfOrder(series *Series, disk *chunks.DiskMapper, sample oooSample) (*oooSample, error) {
 	index, found := slices.BinarySearchFunc(series.ooo(), sample.T, func(stored oooSample, timestamp int64) int {
 		switch {
 		case stored.T < timestamp:
@@ -176,16 +173,16 @@ func insertOutOfOrder(series *Series, disk *chunks.DiskMapper, sample oooSample)
 		}
 	})
 	if found {
-		return appended{noop: true}, nil
+		return &series.ooo()[index], nil
 	}
 	series.setOutOfOrder(slices.Insert(series.ooo(), index, sample))
-	opened := len(series.ooo()) == 1
+
 	if len(series.ooo()) >= outOfOrderCapacity {
 		if err := flushOutOfOrder(series, disk); err != nil {
-			return appended{}, err
+			return nil, err
 		}
 	}
-	return appended{outOfOrder: true, opened: opened}, nil
+	return nil, nil
 }
 
 func flushOutOfOrder(series *Series, disk *chunks.DiskMapper) error {
