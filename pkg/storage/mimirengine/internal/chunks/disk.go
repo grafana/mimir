@@ -249,8 +249,7 @@ func (m *DiskMapper) TruncateBefore(cutoff int64) error {
 // retention keeps whatever their samples' times.
 func (m *DiskMapper) TruncateRetained(cutoff int64, outOfOrderFrom Ref) error {
 	var errs []error
-	for index := 0; index < len(m.files)-1; index++ {
-		file := m.files[index]
+	for index, file := range m.files {
 		if file == nil || file.maxTime >= cutoff || file.outOfOrderEnd > outOfOrderFrom {
 			continue
 		}
@@ -272,7 +271,7 @@ func (m *DiskMapper) TruncateRetained(cutoff int64, outOfOrderFrom Ref) error {
 		}
 	}
 	// Files leave from the front as they age, so the slice doesn't grow with the process lifetime.
-	for len(m.files) > 1 && m.files[0] == nil {
+	for len(m.files) > 0 && m.files[0] == nil {
 		m.files = m.files[1:]
 		m.first++
 	}
@@ -292,7 +291,8 @@ func (m *DiskMapper) Close() error {
 }
 
 func (m *DiskMapper) current() *chunkFile {
-	if len(m.files) == 0 {
+	// A snapshot can omit the last file after retention removed it. Keep older files closed to appends.
+	if len(m.files) == 0 || m.first+uint32(len(m.files)) != m.nextSequence {
 		return nil
 	}
 	return m.files[len(m.files)-1]

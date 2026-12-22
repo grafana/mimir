@@ -56,7 +56,7 @@ func TestReadsWrittenChunksAndDeletesExpiredFiles(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(directory, fileName(0)))
 	require.Equal(t, []byte{7, 7, 7}, mapper.Read(third, 3))
 	require.NoError(t, mapper.TruncateBefore(1<<62))
-	require.FileExists(t, filepath.Join(directory, fileName(1)), "current file is kept")
+	require.NoFileExists(t, filepath.Join(directory, fileName(1)))
 
 	require.NoError(t, mapper.Close())
 	reopened, err := OpenDiskMapper(directory)
@@ -65,6 +65,54 @@ func TestReadsWrittenChunksAndDeletesExpiredFiles(t *testing.T) {
 	entries, err := os.ReadDir(directory)
 	require.NoError(t, err)
 	require.Empty(t, entries)
+}
+
+func TestTruncateRetainedReclaimsCurrentFile(t *testing.T) {
+	directory := filepath.Join(t.TempDir(), "chunks")
+	mapper, err := OpenDiskMapper(directory)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, mapper.Close()) })
+
+	expired, err := mapper.Write([]byte("expired"), 10)
+	require.NoError(t, err)
+	require.NoError(t, mapper.TruncateBefore(11))
+	require.NoFileExists(t, filepath.Join(directory, fileName(uint32(expired>>32))))
+
+	fresh, err := mapper.Write([]byte("fresh"), 20)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1)<<32, fresh)
+	require.Equal(t, []byte("fresh"), mapper.Read(fresh, 5))
+}
+
+func TestReopenAfterReclaimingCurrentFile(t *testing.T) {
+	oldSize := FileSize
+	FileSize = 16
+	t.Cleanup(func() { FileSize = oldSize })
+	directory := filepath.Join(t.TempDir(), "chunks")
+	mapper, err := OpenDiskMapper(directory)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, mapper.Close()) })
+
+	retained, err := mapper.Write([]byte("retained"), 5)
+	require.NoError(t, err)
+	mapper.NoteOutOfOrder(retained)
+	expired, err := mapper.Write([]byte("older data"), 10)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1)<<32, expired)
+	require.NoError(t, mapper.TruncateRetained(11, retained))
+	require.NoFileExists(t, filepath.Join(directory, fileName(1)))
+	require.NoError(t, mapper.Sync())
+	files, next := mapper.State()
+	require.NoError(t, mapper.Close())
+	require.Equal(t, uint32(2), next)
+
+	reopened, err := ReopenDiskMapper(directory, files, next)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+	require.Equal(t, []byte("retained"), reopened.Read(retained, 8))
+	fresh, err := reopened.Write([]byte("fresh"), 20)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2)<<32, fresh)
 }
 
 func TestReopensTheFilesOfAHeadSnapshot(t *testing.T) {
