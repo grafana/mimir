@@ -12,7 +12,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,11 +24,9 @@ import (
 	"github.com/grafana/dskit/kv"
 	"github.com/grafana/dskit/ring"
 	"github.com/grafana/dskit/services"
-	"github.com/grafana/dskit/tenant"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
-	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/hashcache"
 	"github.com/thanos-io/objstore"
 	"go.opentelemetry.io/otel"
@@ -38,7 +35,6 @@ import (
 	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/costattribution"
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
-	"github.com/grafana/mimir/pkg/ingester/lookupplan"
 	"github.com/grafana/mimir/pkg/storage/bucket"
 	"github.com/grafana/mimir/pkg/storage/ingest"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
@@ -353,9 +349,6 @@ type Ingester struct {
 	statisticsService     services.Service
 	computeWorkerPool     *workerpool.Pool
 
-	// Index lookup planning
-	lookupPlanMetrics lookupplan.Metrics
-
 	// Mimir blocks storage.
 	tsdbsMtx sync.RWMutex
 	tsdbs    map[string]*userTSDB // tsdb sharded by userID
@@ -396,10 +389,6 @@ type Ingester struct {
 	usersMetadataMtx sync.RWMutex
 	usersMetadata    map[string]*userMetricsMetadata
 
-	// For producing postings caches
-	headPostingsForMatchersCacheFactory  tsdb.PostingsForMatchersCacheFactory
-	blockPostingsForMatchersCacheFactory tsdb.PostingsForMatchersCacheFactory
-
 	// Rate of pushed samples. Used to limit global samples push rate.
 	ingestionRate             *util_math.EwmaRate
 	inflightPushRequests      atomic.Int64
@@ -435,13 +424,9 @@ func newIngester(cfg Config, limits *validation.Overrides, ingestersRing ring.Re
 	metrics := mimir_tsdb.NewTSDBMetrics(prometheus.WrapRegistererWithPrefix("cortex_ingester_", registerer), logger)
 
 	return &Ingester{
-		cfg:    cfg,
-		limits: limits,
-		logger: logger,
-		engineFactory: prometheusEngineFactory{
-			shipperMetrics: newShipperMetrics(registerer),
-		},
-
+		cfg:          cfg,
+		limits:       limits,
+		logger:       logger,
 		instanceRing: ingestersRing,
 
 		tsdbs:                  make(map[string]*userTSDB),
@@ -452,35 +437,7 @@ func newIngester(cfg Config, limits *validation.Overrides, ingestersRing ring.Re
 		forceCompactTrigger:    make(chan requestWithUsersAndCallback),
 		shipTrigger:            make(chan requestWithUsersAndCallback),
 		seriesHashCache:        hashcache.NewSeriesHashCache(cfg.BlocksStorageConfig.TSDB.SeriesHashCacheMaxBytes),
-		headPostingsForMatchersCacheFactory: tsdb.NewPostingsForMatchersCacheFactory(
-			tsdb.PostingsForMatchersCacheConfig{
-				Shared:                cfg.BlocksStorageConfig.TSDB.SharedPostingsForMatchersCache,
-				KeyFunc:               tenant.TenantID,
-				Invalidation:          cfg.BlocksStorageConfig.TSDB.HeadPostingsForMatchersCacheInvalidation,
-				CacheVersions:         cfg.BlocksStorageConfig.TSDB.HeadPostingsForMatchersCacheVersions,
-				TTL:                   cfg.BlocksStorageConfig.TSDB.HeadPostingsForMatchersCacheTTL,
-				MaxItems:              math.MaxInt,
-				MaxBytes:              cfg.BlocksStorageConfig.TSDB.HeadPostingsForMatchersCacheMaxBytes,
-				Force:                 cfg.BlocksStorageConfig.TSDB.HeadPostingsForMatchersCacheForce,
-				Metrics:               tsdb.NewPostingsForMatchersCacheMetrics(prometheus.WrapRegistererWithPrefix("cortex_ingester_tsdb_head_", registerer)),
-				PostingsClonerFactory: lookupplan.ActualSelectedPostingsClonerFactory{},
-			},
-		),
-		blockPostingsForMatchersCacheFactory: tsdb.NewPostingsForMatchersCacheFactory(
-			tsdb.PostingsForMatchersCacheConfig{
-				Shared:                cfg.BlocksStorageConfig.TSDB.SharedPostingsForMatchersCache,
-				KeyFunc:               tenant.TenantID,
-				Invalidation:          false,
-				CacheVersions:         0,
-				TTL:                   cfg.BlocksStorageConfig.TSDB.BlockPostingsForMatchersCacheTTL,
-				MaxItems:              math.MaxInt,
-				MaxBytes:              cfg.BlocksStorageConfig.TSDB.BlockPostingsForMatchersCacheMaxBytes,
-				Force:                 cfg.BlocksStorageConfig.TSDB.BlockPostingsForMatchersCacheForce,
-				Metrics:               tsdb.NewPostingsForMatchersCacheMetrics(prometheus.WrapRegistererWithPrefix("cortex_ingester_tsdb_block_", registerer)),
-				PostingsClonerFactory: lookupplan.ActualSelectedPostingsClonerFactory{},
-			},
-		),
-		errorSamplers: newIngesterErrSamplers(cfg.ErrorSampleRate),
+		errorSamplers:          newIngesterErrSamplers(cfg.ErrorSampleRate),
 	}, nil
 }
 
@@ -499,8 +456,6 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 	i.circuitBreaker = newIngesterCircuitBreaker(i.cfg.PushCircuitBreaker, i.cfg.ReadCircuitBreaker, logger, registerer)
 
 	i.reactiveLimiter = newIngesterReactiveLimiter(&i.cfg.RejectionPrioritizer, &i.cfg.PushReactiveLimiter, &i.cfg.ReadReactiveLimiter, logger, registerer)
-
-	i.lookupPlanMetrics = lookupplan.NewMetrics(registerer)
 
 	if registerer != nil {
 		promauto.With(registerer).NewGaugeFunc(prometheus.GaugeOpts{
@@ -564,6 +519,7 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 
 	i.subservicesWatcher = services.NewFailureWatcher()
 	i.subservicesWatcher.WatchService(i.lifecycler)
+	i.initPrometheusEngine(registerer)
 
 	if cfg.ReadPathCPUUtilizationLimit > 0 || cfg.ReadPathMemoryUtilizationLimit > 0 {
 		i.utilizationBasedLimiter = limiter.NewUtilizationBasedLimiter(cfg.ReadPathCPUUtilizationLimit,
@@ -689,12 +645,6 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 	}, nil).WithName("ingester-metadata-purger")
 	i.subservicesWatcher.WatchService(i.metadataPurgerService)
 
-	// Init head statistics generation service if enabled
-	if cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled {
-		i.statisticsService = services.NewBasicService(nil, i.statisticsServiceRunning, nil).WithName("ingester-statistics")
-		i.subservicesWatcher.WatchService(i.statisticsService)
-	}
-
 	// Verify and init kafka offset catalogue.
 	if cfg.BlocksStorageConfig.TSDB.OffsetCatalogue.Enabled {
 		// This check is here instead of Config.Validate() because Config.IngestStorageConfig is injected after validation.
@@ -711,93 +661,6 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 
 	i.BasicService = services.NewBasicService(i.starting, i.ingesterRunning, i.stopping).WithName("ingester")
 	return i, nil
-}
-
-// statisticsServiceRunning generates head statistics for all user TSDBs every collection frequency, and for user TSDBs
-// whose head series count changed enough every change check frequency. It is the only goroutine that generates
-// statistics for a published TSDB.
-func (i *Ingester) statisticsServiceRunning(ctx context.Context) error {
-	cfg := i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning
-
-	collectionTicker := time.NewTicker(cfg.StatisticsCollectionFrequency)
-	defer collectionTicker.Stop()
-
-	var changeCheck <-chan time.Time
-	if cfg.StatisticsChangeCheckFrequency > 0 {
-		changeCheckTicker := time.NewTicker(cfg.StatisticsChangeCheckFrequency)
-		defer changeCheckTicker.Stop()
-		changeCheck = changeCheckTicker.C
-	}
-
-	for {
-		select {
-		case <-collectionTicker.C:
-			i.refreshHeadStatisticsForAllUsers(ctx, false)
-		case <-changeCheck:
-			i.refreshHeadStatisticsForAllUsers(ctx, true)
-		case <-ctx.Done():
-			return nil
-		}
-	}
-}
-
-// refreshHeadStatisticsForAllUsers generates head statistics for each user TSDB. With onlyChanged, it skips user TSDBs
-// whose head series count did not grow enough since the last generation.
-func (i *Ingester) refreshHeadStatisticsForAllUsers(ctx context.Context, onlyChanged bool) {
-	cfg := i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning
-
-	for _, userID := range i.getTSDBUsers() {
-		if ctx.Err() != nil {
-			return
-		}
-
-		userDB := i.getTSDB(userID)
-		if userDB == nil {
-			// A race with a user TSDB being removed, just skip it.
-			continue
-		}
-
-		if !onlyChanged {
-			i.generateHeadStatisticsForUser(userID, userDB)
-			continue
-		}
-
-		// Both counts are the head series count, which the planner factory compares with the minimum series count. The
-		// statistics can count slightly more or fewer series, because the index walk reads a head that keeps changing.
-		previousSeries := userDB.headSeriesAtLastStatsCollection
-		currentSeries := userDB.Head().NumSeries()
-		if !shouldRefreshHeadStatistics(currentSeries, previousSeries, cfg.MinSeriesPerBlockForQueryPlanning, cfg.StatisticsChangeMinSeries, cfg.StatisticsChangeRatio) {
-			continue
-		}
-		if i.generateHeadStatisticsForUser(userID, userDB) {
-			i.metrics.headStatisticsChangeRefreshes.Inc()
-			level.Debug(i.logger).Log("msg", "head series count grew, regenerated head statistics", "user", userID, "previous_series", previousSeries, "current_series", currentSeries)
-		}
-	}
-}
-
-// generateHeadStatisticsForUser returns whether the head statistics were generated.
-func (i *Ingester) generateHeadStatisticsForUser(userID string, userDB *userTSDB) bool {
-	if err := userDB.generateHeadStatistics(); err != nil {
-		level.Warn(i.logger).Log("msg", "failed to generate head statistics; previous statistics will be used for queries if they have been computed since startup", "user", userID, "err", err)
-		return false
-	}
-	return true
-}
-
-// shouldRefreshHeadStatistics returns whether the head series count is at least minSeriesForPlanning and grew since the
-// last statistics collection by at least minSeriesChange and by at least ratio.
-func shouldRefreshHeadStatistics(currentSeries, previousSeries, minSeriesForPlanning, minSeriesChange uint64, ratio float64) bool {
-	if currentSeries < minSeriesForPlanning || currentSeries <= previousSeries {
-		return false
-	}
-	growth := currentSeries - previousSeries
-	if growth < minSeriesChange {
-		return false
-	}
-	// If the previous count is 0, the division gives +Inf, so growth from an empty head passes the ratio if the checks
-	// above pass.
-	return float64(growth)/float64(previousSeries) >= ratio
 }
 
 func (i *Ingester) starting(ctx context.Context) (err error) {
@@ -892,7 +755,7 @@ func (i *Ingester) starting(ctx context.Context) (err error) {
 		servs = append(servs, i.shippingService)
 	}
 
-	if i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled {
+	if i.statisticsService != nil {
 		servs = append(servs, i.statisticsService)
 	}
 

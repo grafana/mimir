@@ -11,13 +11,17 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"math"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
+	"github.com/grafana/dskit/services"
+	"github.com/grafana/dskit/tenant"
 	"github.com/oklog/ulid/v2"
+	"github.com/prometheus/client_golang/prometheus"
 	promcfg "github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
@@ -25,6 +29,7 @@ import (
 
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
 	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
+	"github.com/grafana/mimir/pkg/ingester/lookupplan"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/bucket"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
@@ -35,13 +40,58 @@ import (
 )
 
 type prometheusEngineFactory struct {
+	metrics                              *ingesterMetrics
+	lookupPlanMetrics                    lookupplan.Metrics
+	headPostingsForMatchersCacheFactory  tsdb.PostingsForMatchersCacheFactory
+	blockPostingsForMatchersCacheFactory tsdb.PostingsForMatchersCacheFactory
 	// Shippers share metrics across tenants.
 	shipperMetrics *shipperMetrics
 }
 
-func (prometheusEngineFactory) SupportsDirectIngest() bool { return false }
+func (i *Ingester) initPrometheusEngine(registerer prometheus.Registerer) {
+	cfg := &i.cfg.BlocksStorageConfig.TSDB
+	i.engineFactory = &prometheusEngineFactory{
+		metrics:           i.metrics,
+		lookupPlanMetrics: lookupplan.NewMetrics(registerer),
+		shipperMetrics:    newShipperMetrics(registerer),
+		headPostingsForMatchersCacheFactory: tsdb.NewPostingsForMatchersCacheFactory(
+			tsdb.PostingsForMatchersCacheConfig{
+				Shared:                cfg.SharedPostingsForMatchersCache,
+				KeyFunc:               tenant.TenantID,
+				Invalidation:          cfg.HeadPostingsForMatchersCacheInvalidation,
+				CacheVersions:         cfg.HeadPostingsForMatchersCacheVersions,
+				TTL:                   cfg.HeadPostingsForMatchersCacheTTL,
+				MaxItems:              math.MaxInt,
+				MaxBytes:              cfg.HeadPostingsForMatchersCacheMaxBytes,
+				Force:                 cfg.HeadPostingsForMatchersCacheForce,
+				Metrics:               tsdb.NewPostingsForMatchersCacheMetrics(prometheus.WrapRegistererWithPrefix("cortex_ingester_tsdb_head_", registerer)),
+				PostingsClonerFactory: lookupplan.ActualSelectedPostingsClonerFactory{},
+			},
+		),
+		blockPostingsForMatchersCacheFactory: tsdb.NewPostingsForMatchersCacheFactory(
+			tsdb.PostingsForMatchersCacheConfig{
+				Shared:                cfg.SharedPostingsForMatchersCache,
+				KeyFunc:               tenant.TenantID,
+				Invalidation:          false,
+				CacheVersions:         0,
+				TTL:                   cfg.BlockPostingsForMatchersCacheTTL,
+				MaxItems:              math.MaxInt,
+				MaxBytes:              cfg.BlockPostingsForMatchersCacheMaxBytes,
+				Force:                 cfg.BlockPostingsForMatchersCacheForce,
+				Metrics:               tsdb.NewPostingsForMatchersCacheMetrics(prometheus.WrapRegistererWithPrefix("cortex_ingester_tsdb_block_", registerer)),
+				PostingsClonerFactory: lookupplan.ActualSelectedPostingsClonerFactory{},
+			},
+		),
+	}
+	if cfg.IndexLookupPlanning.Enabled {
+		i.statisticsService = services.NewBasicService(nil, i.statisticsServiceRunning, nil).WithName("ingester-statistics")
+		i.subservicesWatcher.WatchService(i.statisticsService)
+	}
+}
 
-func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngine, error) {
+func (*prometheusEngineFactory) SupportsDirectIngest() bool { return false }
+
+func (f *prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngine, error) {
 	userDB := opts.userDB
 	cfg := &userDB.cfg.BlocksStorageConfig.TSDB
 	engine := &prometheusEngine{
@@ -59,6 +109,7 @@ func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngin
 	}
 	opts.tsdb.SeriesLifecycleCallback = prometheusSeriesLifecycle{opts.tsdb.SeriesLifecycleCallback, engine.activeSeries}
 	opts.tsdb.BlocksToDelete = engine.blocksToDelete
+	f.configureIndexLookup(engine, opts)
 	db, err := tsdb.Open(opts.dir, util_log.SlogFromGoKit(opts.logger), opts.registry, opts.tsdb, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open TSDB: %s: %w", opts.dir, err)
@@ -88,10 +139,19 @@ func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngin
 
 	// TSDB can call blocksToDelete in the background. Wait until the shipper and its cache are ready.
 	engine.blockDeletionReady.Store(true)
+	if engine.plannerProvider != nil {
+		if err := engine.generateHeadStatistics(); err != nil {
+			level.Error(opts.logger).Log("msg", "failed to generate initial TSDB head statistics", "err", err)
+		}
+	}
 	return engine, nil
 }
 
 type prometheusEngine struct {
+	plannerProvider *plannerProvider
+	// Only the statistics loop updates this count once the tenant is published.
+	headSeriesAtLastStatsCollection uint64
+
 	userID               string
 	computeWorkerPool    *workerpool.Pool
 	labelValuesChunkSize int
