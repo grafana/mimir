@@ -368,6 +368,7 @@ type Ingester struct {
 	// Metrics shared across all per-tenant offset catalogues.
 	offsetCatalogueMetrics *offsetCatalogueMetrics
 
+	engineServices                         []services.Service
 	subservicesForPartitionReplay          *services.Manager
 	subservicesAfterIngesterRingLifecycler *services.Manager
 
@@ -798,6 +799,10 @@ func shouldRefreshHeadStatistics(currentSeries, previousSeries, minSeriesForPlan
 	return float64(growth)/float64(previousSeries) >= ratio
 }
 
+func (i *Ingester) startPartitionReader(ctx context.Context) error {
+	return errors.Wrap(services.StartAndAwaitRunning(ctx, i.ingestReader), "failed to start partition reader")
+}
+
 func (i *Ingester) starting(ctx context.Context) (err error) {
 
 	defer func() {
@@ -837,15 +842,7 @@ func (i *Ingester) starting(ctx context.Context) (err error) {
 		i.setPrepareShutdown()
 	}
 
-	replay, _ := i.engineFactory.(checkpointReplay)
-	err = i.openExistingTSDB(ctx)
-	if err == nil && replay != nil {
-		err = replay.prepareReplay(i)
-	}
-	if err != nil {
-		if replay != nil {
-			replay.abandonUnreplayedHeads(i)
-		}
+	if err := i.engineFactory.openExistingTSDBs(ctx, i); err != nil {
 		return errors.Wrap(err, "opening existing TSDBs")
 	}
 
@@ -868,16 +865,10 @@ func (i *Ingester) starting(ctx context.Context) (err error) {
 
 	// Start the following services before starting the ingest storage reader, in order to have them
 	// running while replaying the partition (if ingest storage is enabled).
-	replayServices := []services.Service{i.compactionService, i.metricsUpdaterService, i.metadataPurgerService}
-	var afterReplay func(context.Context) error
-	if replay != nil {
-		svc, done := replay.newReplayService(i)
-		if svc != nil {
-			i.subservicesWatcher.WatchService(svc)
-			replayServices = append(replayServices, svc)
-		}
-		afterReplay = done
+	for _, svc := range i.engineServices {
+		i.subservicesWatcher.WatchService(svc)
 	}
+	replayServices := append([]services.Service{i.compactionService, i.metricsUpdaterService, i.metadataPurgerService}, i.engineServices...)
 	i.subservicesForPartitionReplay, err = createManagerThenStartAndAwaitHealthy(ctx, replayServices...)
 	if err != nil {
 		return errors.Wrap(err, "failed to start ingester subservices before partition reader")
@@ -887,13 +878,8 @@ func (i *Ingester) starting(ctx context.Context) (err error) {
 	// BEFORE the ingester ring lifecycler is started, because once the ingester ring lifecycler will start
 	// it will switch the ingester state in the ring to ACTIVE.
 	if i.ingestReader != nil {
-		if err := services.StartAndAwaitRunning(ctx, i.ingestReader); err != nil {
-			return errors.Wrap(err, "failed to start partition reader")
-		}
-		if afterReplay != nil {
-			if err := afterReplay(ctx); err != nil {
-				return err
-			}
+		if err := i.engineFactory.startPartitionReader(ctx, i); err != nil {
+			return err
 		}
 	}
 

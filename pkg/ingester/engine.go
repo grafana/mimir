@@ -9,7 +9,6 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/ring"
-	"github.com/grafana/dskit/services"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -38,14 +37,10 @@ func (i *Ingester) initEngine(registerer prometheus.Registerer) {
 	}
 }
 
-// Engines that rewind Kafka offsets must recover all tenants before starting the reader.
-type checkpointReplay interface {
-	prepareReplay(*Ingester) error
-	abandonUnreplayedHeads(*Ingester)
-	newReplayService(*Ingester) (service services.Service, afterReplay func(context.Context) error)
-}
-
 type tenantEngineFactory interface {
+	openExistingTSDBs(context.Context, *Ingester) error
+	startPartitionReader(context.Context, *Ingester) error
+	idleCompactionTimeout(*Ingester) time.Duration
 	// SupportsDirectIngest lets the Kafka reader select record delivery before opening tenant databases.
 	SupportsDirectIngest() bool
 	open(tenantEngineOpenOptions) (tenantEngine, error)

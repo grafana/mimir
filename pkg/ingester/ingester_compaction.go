@@ -333,11 +333,7 @@ func (i *Ingester) timeToNextZoneAwareCompaction(now time.Time, zones []string) 
 func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompactionMaxTime int64, allowed *util.AllowList) {
 	defer i.metrics.resetForcedCompactions()
 
-	// A full flush can advance the minimum accepted timestamp past samples still waiting in Kafka.
-	idleTimeout := i.compactionIdleTimeout
-	if _, rewinds := i.engineFactory.(checkpointReplay); rewinds && i.State() == services.Starting {
-		idleTimeout = 0
-	}
+	idleTimeout := i.engineFactory.idleCompactionTimeout(i)
 
 	_ = concurrency.ForEachUser(ctx, i.getTSDBUsers(), i.cfg.BlocksStorageConfig.TSDB.HeadCompactionConcurrency, func(_ context.Context, userID string) error {
 		if !allowed.IsAllowed(userID) {

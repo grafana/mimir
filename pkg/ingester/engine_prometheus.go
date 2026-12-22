@@ -39,6 +39,18 @@ type prometheusEngineFactory struct {
 	shipperMetrics *shipperMetrics
 }
 
+func (prometheusEngineFactory) openExistingTSDBs(ctx context.Context, i *Ingester) error {
+	return i.openExistingTSDB(ctx)
+}
+
+func (prometheusEngineFactory) startPartitionReader(ctx context.Context, i *Ingester) error {
+	return i.startPartitionReader(ctx)
+}
+
+func (prometheusEngineFactory) idleCompactionTimeout(i *Ingester) time.Duration {
+	return i.compactionIdleTimeout
+}
+
 func (prometheusEngineFactory) SupportsDirectIngest() bool { return false }
 
 func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngine, error) {

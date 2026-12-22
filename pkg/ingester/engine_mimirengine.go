@@ -61,20 +61,9 @@ func (i *Ingester) initMimirEngine() {
 	observeMimirEngineLocks(i.metrics)
 	// MimirEngine plans its own lookups and doesn't need Prometheus head statistics.
 	i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled = false
-}
-
-// Pace snapshots across tenants so their writes don't compete for disk bandwidth.
-func (mimirEngineFactory) newReplayService(i *Ingester) (services.Service, func(context.Context) error) {
-	if i.cfg.BlocksStorageConfig.TSDB.MimirEngineSnapshotInterval <= 0 {
-		return nil, nil
-	}
-	svc := services.NewBasicService(nil, i.mimirengineSnapshotsRunning, nil).WithName("ingester-mimirengine-snapshots")
-	return svc, func(ctx context.Context) error {
-		// Restore consumes a clean shutdown snapshot. Replace it before accepting traffic.
-		if err := i.snapshotMimirEngineHeads(ctx, 0); err != nil {
-			return fmt.Errorf("failed to checkpoint MimirEngine after Kafka replay: %w", err)
-		}
-		return nil
+	if i.cfg.BlocksStorageConfig.TSDB.MimirEngineSnapshotInterval > 0 {
+		svc := services.NewBasicService(nil, i.mimirengineSnapshotsRunning, nil).WithName("ingester-mimirengine-snapshots")
+		i.engineServices = append(i.engineServices, svc)
 	}
 }
 
@@ -305,6 +294,38 @@ func (i *Ingester) resetKafkaOffsetsAfterUncleanShutdown(unclean []string) error
 	}
 	level.Warn(i.logger).Log("msg", "tenants weren't restored from a snapshot, replaying Kafka from the retention period", "tenants", len(unclean), "example_tenant", unclean[0], "removed_offset_files", len(files))
 	return nil
+}
+
+func (mimirEngineFactory) idleCompactionTimeout(i *Ingester) time.Duration {
+	// A full flush can advance the minimum accepted timestamp past samples still waiting in Kafka.
+	if i.State() == services.Starting {
+		return 0
+	}
+	return i.compactionIdleTimeout
+}
+
+func (mimirEngineFactory) startPartitionReader(ctx context.Context, i *Ingester) error {
+	if err := i.startPartitionReader(ctx); err != nil {
+		return err
+	}
+	// Restore consumes a clean shutdown snapshot. Replace it before accepting traffic.
+	if i.cfg.BlocksStorageConfig.TSDB.MimirEngineSnapshotInterval > 0 {
+		if err := i.snapshotMimirEngineHeads(ctx, 0); err != nil {
+			return fmt.Errorf("failed to checkpoint MimirEngine after Kafka replay: %w", err)
+		}
+	}
+	return nil
+}
+
+func (f mimirEngineFactory) openExistingTSDBs(ctx context.Context, i *Ingester) error {
+	err := i.openExistingTSDB(ctx)
+	if err == nil {
+		err = f.prepareReplay(i)
+	}
+	if err != nil {
+		f.abandonUnreplayedHeads(i)
+	}
+	return err
 }
 
 func (mimirEngineFactory) prepareReplay(i *Ingester) error {
