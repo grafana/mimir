@@ -34,21 +34,21 @@ data:
           backend: memcached
           memcached:
             addresses: dnssrvnoa+test-revisionhistorylimit-values-mimir-chunks-cache.citestns.svc.cluster.local.:11211
-            max_idle_connections: 150
+            max_idle_connections: 116
             max_item_size: 1048576
             timeout: 750ms
         index_cache:
           backend: memcached
           memcached:
             addresses: dnssrvnoa+test-revisionhistorylimit-values-mimir-index-cache.citestns.svc.cluster.local.:11211
-            max_idle_connections: 150
+            max_idle_connections: 116
             max_item_size: 5242880
             timeout: 750ms
         metadata_cache:
           backend: memcached
           memcached:
             addresses: dnssrvnoa+test-revisionhistorylimit-values-mimir-metadata-cache.citestns.svc.cluster.local.:11211
-            max_idle_connections: 150
+            max_idle_connections: 116
             max_item_size: 1048576
         sync_dir: /data/tsdb-sync
       s3:
