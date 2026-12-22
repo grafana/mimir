@@ -192,14 +192,12 @@ func (e mimirengineEngine) queryLabelValuesCardinality(names []string, matchers 
 	if err != nil {
 		return err
 	}
-	batch := labelValuesCountBatch{stream: stream, threshold: labelValuesCardinalityTargetSizeBytes}
-	for _, name := range names {
-		add := batch.forLabel(name)
+	return sendLabelValuesCardinality(names, labelValuesCardinalityTargetSizeBytes, stream, func(name string, emit func(string, uint64) error) error {
 		for value, count := range counts[name] {
-			if err := add(value, count); err != nil {
+			if err := emit(value, count); err != nil {
 				return err
 			}
 		}
-	}
-	return batch.flush()
+		return nil
+	})
 }
