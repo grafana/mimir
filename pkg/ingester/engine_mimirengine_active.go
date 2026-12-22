@@ -116,7 +116,6 @@ func (h *mimirengineHead) Index() (tsdb.IndexReader, error) {
 	idx := h.IndexAt(h.activeCutoffMs(time.Now()))
 	var _ activeSeriesIndex = idx
 	var _ activeLabelValueIndex = idx
-	var _ labelValuesCountIndex = idx
 	var _ nativeMatchersIndex = idx
 	return idx, nil
 }

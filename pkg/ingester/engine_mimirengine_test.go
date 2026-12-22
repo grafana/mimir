@@ -955,13 +955,14 @@ func TestMimirEngineActiveSeriesCutoff(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, want > 0, active)
 				for _, activeOnly := range []bool{false, true} {
-					values, err := idx.(labelValuesCountIndex).LabelValuesCounts(ctx, []string{"job"}, nil, activeOnly)
-					require.NoError(t, err)
-					if activeOnly {
-						require.Equal(t, uint64(want), values["job"]["api"])
-					} else {
-						require.Equal(t, uint64(1), values["job"]["api"])
+					srv := &mockLabelValuesCardinalityServer{context: ctx}
+					require.NoError(t, db.queryLabelValuesCardinality([]string{"job"}, nil, activeOnly, srv))
+					if activeOnly && want == 0 {
+						require.Empty(t, srv.SentResponses)
+						continue
 					}
+					require.Len(t, srv.SentResponses, 1)
+					require.Equal(t, []*client.LabelValueSeriesCount{{LabelName: "job", LabelValueSeries: map[string]uint64{"api": 1}}}, srv.SentResponses[0].Items)
 				}
 				srv := &mockActiveSeriesServer{ctx: ctx}
 				require.NoError(t, i.ActiveSeries(&client.ActiveSeriesRequest{Matchers: []*client.LabelMatcher{{Name: "job", Value: "api", Type: client.EQUAL}}}, srv))

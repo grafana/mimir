@@ -315,7 +315,3 @@ func countLabelValueSeries(
 	}
 	return count, nil
 }
-
-type labelValuesCountIndex interface {
-	LabelValuesCounts(ctx context.Context, names []string, matchers []*labels.Matcher, activeOnly bool) (map[string]map[string]uint64, error)
-}
