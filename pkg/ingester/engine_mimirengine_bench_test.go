@@ -175,16 +175,12 @@ func BenchmarkMimirEngineDenseStreamOutOfOrder(b *testing.B) {
 
 func benchmarkDenseStream(b *testing.B, e *mimirengine.Engine, series, samples int, end int64) {
 	matchers := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "__name__", "dense")}
-	batching := streamBatching{SeriesBatchSize: queryStreamBatchSize, ChunksBatchSize: 64, ChunksBatchMessageBytes: queryStreamBatchMessageSize}
+	engine := mimirengineEngine{mimirengineHead: &mimirengineHead{Engine: e}}
+	hints := initSelectHints(0, end)
+	stream := &failingQueryStream{mockQueryStreamServer: mockQueryStreamServer{ctx: b.Context()}}
 	run := func(send func(*client.QueryStreamResponse) error) {
-		q, err := e.ChunkQuerier(0, end)
-		if err != nil {
-			b.Fatal(err)
-		}
-		stats, err := wrapStreaming(q).(streamingQuerier).QueryStream(b.Context(), nil, matchers, batching, send)
-		if closeErr := q.Close(); closeErr != nil {
-			b.Fatal(closeErr)
-		}
+		stream.send = send
+		stats, err := engine.queryStream(hints, matchers, false, 64, stream)
 		if err != nil || stats.Series != series || stats.Chunks != series*samples || stats.Samples != stats.Chunks {
 			b.Fatalf("unexpected stream stats %+v, err %v", stats, err)
 		}

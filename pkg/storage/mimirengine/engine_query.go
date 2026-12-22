@@ -69,6 +69,15 @@ func storeMatchers(matchers []*promlabels.Matcher) []LabelMatcher {
 // TSDB's. Out-of-order samples are always merged into the chunks they overlap, so the ordered and
 // unordered queriers are the same.
 func (e *Engine) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
+	q, err := e.StreamQuerier(mint, maxt)
+	if err != nil {
+		return nil, err
+	}
+	return q, nil
+}
+
+// StreamQuerier exposes SelectStreamed without going through Prometheus chunk iterators.
+func (e *Engine) StreamQuerier(mint, maxt int64) (*engineChunkQuerier, error) {
 	epoch := e.store.reads.enter()
 	// Close only waits for the queriers that entered the read guard before it.
 	if e.closed.Load() {
@@ -966,7 +975,6 @@ type engineChunkSeriesSet struct {
 	series  []rawSeries
 	index   int
 	builder promlabels.ScratchBuilder
-	slab    adapterSlab
 	current engineChunkSeries
 }
 
@@ -976,8 +984,7 @@ func (s *engineChunkSeriesSet) Next() bool {
 		return false
 	}
 	raw := &s.series[s.index]
-	s.slab.remaining = len(s.series) - s.index
-	s.current = engineChunkSeries{stored: raw.stored, chunks: raw.chunks, builder: &s.builder, slab: &s.slab}
+	s.current = engineChunkSeries{stored: raw.stored, chunks: raw.chunks, builder: &s.builder}
 	return true
 }
 
@@ -991,36 +998,10 @@ type engineChunkSeries struct {
 	chunks []chunks.Chunk
 	// What labels are built with, which the series' set keeps from series to series.
 	builder *promlabels.ScratchBuilder
-	slab    *adapterSlab
 }
 
 // Labels builds the Prometheus labels of the series, which the ingester doesn't need for the series it streams.
 func (s *engineChunkSeries) Labels() promlabels.Labels { return toPromLabels(s.stored, s.builder) }
-
-// LabelAdapters returns the labels as the ingester sends them, which point into the stored labels and share arrays
-// between series: the Prometheus labels it would convert were two allocations a series.
-func (s *engineChunkSeries) LabelAdapters() []mimirpb.LabelAdapter { return s.slab.adapters(s.stored) }
-
-// adapterSlab hands out label adapters from arrays that hold many series' labels.
-type adapterSlab struct {
-	free []mimirpb.LabelAdapter
-	// How many series are left, to size an array that a short result doesn't waste.
-	remaining int
-}
-
-func (a *adapterSlab) adapters(stored labels.Labels) []mimirpb.LabelAdapter {
-	n := stored.Len()
-	if len(a.free) < n {
-		a.free = make([]mimirpb.LabelAdapter, max(n, min(4096, a.remaining*n)))
-	}
-	out := a.free[:0:n]
-	it := stored.Iter()
-	for name, value, ok := it.Next(); ok; name, value, ok = it.Next() {
-		out = append(out, mimirpb.LabelAdapter{Name: name, Value: value})
-	}
-	a.free = a.free[n:]
-	return out
-}
 
 func (s *engineChunkSeries) ChunkCount() (int, error) { return len(s.chunks), nil }
 

@@ -156,17 +156,10 @@ func (c *countingSeriesCallback) PostDeletion(deleted map[chunks.HeadSeriesRef]l
 }
 
 func (e mimirengineEngine) ChunkQuerier(mint, maxt int64, unordered bool) (storage.ChunkQuerier, error) {
-	var q storage.ChunkQuerier
-	var err error
 	if unordered {
-		q, err = e.UnorderedChunkQuerier(mint, maxt)
-	} else {
-		q, err = e.Engine.ChunkQuerier(mint, maxt)
+		return e.UnorderedChunkQuerier(mint, maxt)
 	}
-	if err != nil {
-		return nil, err
-	}
-	return wrapStreaming(q), nil
+	return e.Engine.ChunkQuerier(mint, maxt)
 }
 
 // MimirEngine persists its own cold blocks, which the Prometheus block shipper cannot upload.

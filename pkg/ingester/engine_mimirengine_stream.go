@@ -3,7 +3,6 @@
 package ingester
 
 import (
-	"context"
 	"encoding/binary"
 	"fmt"
 	"sync"
@@ -18,31 +17,15 @@ import (
 	"github.com/grafana/mimir/pkg/storage/mimirengine"
 )
 
-// streamedSelector is what the store's chunk querier gives for a streamed response.
-type streamedSelector interface {
-	SelectStreamed(hints *storage.SelectHints, matchers ...*labels.Matcher) ([]mimirengine.StreamedSeries, error)
-}
-
-// streamingChunkQuerier is the mimirengine's chunk querier, which builds the query response from what it selected, as
-// the store has it: the series are sent with their labels as adapters and their chunks without chunk iterators, which
-// the generic path builds for each chunk of each series.
-type streamingChunkQuerier struct {
-	storage.ChunkQuerier
-	selector streamedSelector
-}
-
-// wrapStreaming returns the querier with the response streaming, when it can.
-func wrapStreaming(q storage.ChunkQuerier) storage.ChunkQuerier {
-	if selector, ok := q.(streamedSelector); ok {
-		return streamingChunkQuerier{ChunkQuerier: q, selector: selector}
-	}
-	return q
-}
-
-// QueryStream sends the response as sendStreamingQuerySeries and sendStreamingQueryChunks do.
-func (q streamingChunkQuerier) QueryStream(_ context.Context, hints *storage.SelectHints, matchers []*labels.Matcher, batching streamBatching, send func(*client.QueryStreamResponse) error) (streamStats, error) {
+func (e mimirengineEngine) queryStream(hints *storage.SelectHints, matchers []*labels.Matcher, _ bool, batchSize uint64, stream client.Ingester_QueryStreamServer) (streamStats, error) {
 	var stats streamStats
-	selected, err := q.selector.SelectStreamed(hints, matchers...)
+	// MimirEngine always merges out-of-order samples into the chunks they overlap.
+	q, err := e.StreamQuerier(hints.Start, hints.End)
+	if err != nil {
+		return stats, err
+	}
+	defer q.Close()
+	selected, err := q.SelectStreamed(hints, matchers...)
 	if err != nil {
 		return stats, errors.Wrap(err, "selecting series from ChunkQuerier")
 	}
@@ -63,8 +46,8 @@ func (q streamingChunkQuerier) QueryStream(_ context.Context, hints *storage.Sel
 		count := selected[index].ChunkCount()
 		remaining += count
 		seriesInBatch = append(seriesInBatch, client.QueryStreamSeries{Labels: adapters[start:len(adapters):len(adapters)], ChunkCount: int64(count)})
-		if len(seriesInBatch) >= batching.SeriesBatchSize {
-			if err := send(&client.QueryStreamResponse{StreamingSeries: seriesInBatch}); err != nil {
+		if len(seriesInBatch) >= queryStreamBatchSize {
+			if err := client.SendQueryStream(stream, &client.QueryStreamResponse{StreamingSeries: seriesInBatch}); err != nil {
 				return stats, err
 			}
 			scratch.series, scratch.adapters = held(scratch.series, seriesInBatch), held(scratch.adapters, adapters)
@@ -72,7 +55,7 @@ func (q streamingChunkQuerier) QueryStream(_ context.Context, hints *storage.Sel
 		}
 	}
 	// Send any remaining series, and signal that there are no more.
-	if err := send(&client.QueryStreamResponse{StreamingSeries: seriesInBatch, IsEndOfSeriesStream: true}); err != nil {
+	if err := client.SendQueryStream(stream, &client.QueryStreamResponse{StreamingSeries: seriesInBatch, IsEndOfSeriesStream: true}); err != nil {
 		return stats, err
 	}
 
@@ -106,9 +89,9 @@ func (q streamingChunkQuerier) QueryStream(_ context.Context, hints *storage.Sel
 		stats.Chunks += len(seriesChunks.Chunks)
 		msgSize := seriesChunks.Size()
 
-		if (batchSizeBytes > 0 && batchSizeBytes+msgSize > batching.ChunksBatchMessageBytes) || len(chunksInBatch) >= int(batching.ChunksBatchSize) {
+		if (batchSizeBytes > 0 && batchSizeBytes+msgSize > queryStreamBatchMessageSize) || len(chunksInBatch) >= int(batchSize) {
 			// Adding this series to the batch would make it too big, flush the data and add it to new batch instead.
-			if err := send(&client.QueryStreamResponse{StreamingSeriesChunks: chunksInBatch}); err != nil {
+			if err := client.SendQueryStream(stream, &client.QueryStreamResponse{StreamingSeriesChunks: chunksInBatch}); err != nil {
 				return stats, err
 			}
 			scratch.chunks, scratch.arena = held(scratch.chunks, chunksInBatch), held(scratch.arena, arena)
@@ -124,7 +107,7 @@ func (q streamingChunkQuerier) QueryStream(_ context.Context, hints *storage.Sel
 	}
 	// Send any remaining series.
 	if batchSizeBytes != 0 {
-		if err := send(&client.QueryStreamResponse{StreamingSeriesChunks: chunksInBatch}); err != nil {
+		if err := client.SendQueryStream(stream, &client.QueryStreamResponse{StreamingSeriesChunks: chunksInBatch}); err != nil {
 			return stats, err
 		}
 		stats.Batches++
@@ -183,27 +166,6 @@ func clientChunk(minTime, maxTime int64, encoding int32, data []byte) (client.Ch
 		return client.Chunk{}, 0, fmt.Errorf("chunk of the mimirengine chunk querier too short: %d bytes", len(data))
 	}
 	return ch, int(binary.BigEndian.Uint16(data)), nil
-}
-
-func (e mimirengineEngine) queryStream(hints *storage.SelectHints, matchers []*labels.Matcher, unordered bool, batchSize uint64, stream client.Ingester_QueryStreamServer) (streamStats, error) {
-	q, err := e.ChunkQuerier(hints.Start, hints.End, unordered)
-	if err != nil {
-		return streamStats{}, err
-	}
-	defer q.Close()
-	if streaming, ok := q.(streamingQuerier); ok {
-		return streaming.QueryStream(stream.Context(), hints, matchers, streamBatching{
-			SeriesBatchSize:         queryStreamBatchSize,
-			ChunksBatchSize:         batchSize,
-			ChunksBatchMessageBytes: queryStreamBatchMessageSize,
-		}, func(response *client.QueryStreamResponse) error { return client.SendQueryStream(stream, response) })
-	}
-	all, count, err := sendStreamingQuerySeries(stream.Context(), q, hints, matchers, stream)
-	if err != nil {
-		return streamStats{}, err
-	}
-	samples, chunks, batches, err := sendStreamingQueryChunks(all, stream, batchSize)
-	return streamStats{Series: count, Samples: samples, Chunks: chunks, Batches: batches}, err
 }
 
 // held is the slice a response keeps of kept, which used is cut from or grown out of: as long as all the elements the

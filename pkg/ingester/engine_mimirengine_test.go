@@ -408,8 +408,6 @@ func TestIngester_MimirEngineStreamsTheSameResponseAsTheGenericPath(t *testing.T
 	q, err := db.ChunkQuerier(hints.Start, hints.End)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = q.Close() })
-	streaming, ok := q.(streamingQuerier)
-	require.True(t, ok, "the mimirengine's querier builds the response itself")
 
 	const chunksBatchSize = 7
 	viaEngine := &recordingStream{ctx: ctx}
@@ -417,8 +415,7 @@ func TestIngester_MimirEngineStreamsTheSameResponseAsTheGenericPath(t *testing.T
 	require.NoError(t, err)
 
 	generic := &recordingStream{ctx: ctx}
-	underlying := q.(streamingChunkQuerier).ChunkQuerier
-	allSeries, count, err := sendStreamingQuerySeries(ctx, underlying, hints, matchers, generic)
+	allSeries, count, err := sendStreamingQuerySeries(ctx, q, hints, matchers, generic)
 	require.NoError(t, err)
 	samples, chunks, batches, err := sendStreamingQueryChunks(allSeries, generic, chunksBatchSize)
 	require.NoError(t, err)
@@ -432,7 +429,7 @@ func TestIngester_MimirEngineStreamsTheSameResponseAsTheGenericPath(t *testing.T
 
 	// Again, with the slices the first response kept.
 	again := &recordingStream{ctx: ctx}
-	_, err = streaming.QueryStream(ctx, hints, matchers, streamBatching{SeriesBatchSize: queryStreamBatchSize, ChunksBatchSize: chunksBatchSize, ChunksBatchMessageBytes: queryStreamBatchMessageSize}, func(response *client.QueryStreamResponse) error { return client.SendQueryStream(again, response) })
+	_, err = db.engine().queryStream(hints, matchers, true, chunksBatchSize, again)
 	require.NoError(t, err)
 	require.Equal(t, generic.messages, again.messages)
 }
@@ -464,19 +461,20 @@ func TestMimirEngineDenseStream(t *testing.T) {
 			require.Equal(t, 9, count)
 			require.Equal(t, int(tc.end-tc.start+1)*count, chunks)
 
-			stream := wrapStreaming(q).(streamingQuerier)
-			batching := streamBatching{SeriesBatchSize: queryStreamBatchSize, ChunksBatchSize: batchSize, ChunksBatchMessageBytes: queryStreamBatchMessageSize}
+			engine := mimirengineEngine{mimirengineHead: &mimirengineHead{Engine: e}}
 			// A failed send must leave the next request's scratch clean.
-			_, err = stream.QueryStream(ctx, hints, matchers, batching, func(r *client.QueryStreamResponse) error {
+			failed := &failingQueryStream{mockQueryStreamServer: mockQueryStreamServer{ctx: ctx}}
+			failed.send = func(r *client.QueryStreamResponse) error {
 				if len(r.StreamingSeriesChunks) > 0 {
 					return context.Canceled
 				}
 				return nil
-			})
+			}
+			_, err = engine.queryStream(hints, matchers, false, batchSize, failed)
 			require.ErrorIs(t, err, context.Canceled)
 
 			got := &recordingStream{ctx: ctx}
-			stats, err := stream.QueryStream(ctx, hints, matchers, batching, got.Send)
+			stats, err := engine.queryStream(hints, matchers, false, batchSize, got)
 			require.NoError(t, err)
 			require.Equal(t, streamStats{Series: count, Chunks: chunks, Samples: n, Batches: batches}, stats)
 			require.Equal(t, want.messages, got.messages)
