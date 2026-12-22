@@ -927,6 +927,22 @@ func TestMimirEngineSkipsPrometheusLookupPlanning(t *testing.T) {
 	require.Nil(t, db.plannerProvider)
 }
 
+func TestMimirEngineLabelValuesCardinalityBatches(t *testing.T) {
+	srv := &mockLabelValuesCardinalityServer{context: t.Context()}
+	counts := map[string]map[string]uint64{
+		"unused": {"skip": 0},
+		"job":    {"api": 2, "web": 1},
+		"zone":   {"a": 3},
+	}
+	require.NoError(t, sendLabelValuesCounts([]string{"unused", "job", "zone"}, counts, 3, srv))
+	require.Len(t, srv.SentResponses, 3)
+	require.ElementsMatch(t, []client.LabelValuesCardinalityResponse{
+		{Items: []*client.LabelValueSeriesCount{{LabelName: "job", LabelValueSeries: map[string]uint64{"api": 2}}}},
+		{Items: []*client.LabelValueSeriesCount{{LabelName: "job", LabelValueSeries: map[string]uint64{"web": 1}}}},
+	}, srv.SentResponses[:2])
+	require.Equal(t, []*client.LabelValueSeriesCount{{LabelName: "zone", LabelValueSeries: counts["zone"]}}, srv.SentResponses[2].Items)
+}
+
 func TestMimirEngineActiveSeriesCutoff(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {

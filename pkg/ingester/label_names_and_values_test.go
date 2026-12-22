@@ -3,7 +3,9 @@
 package ingester
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -672,29 +674,18 @@ type mockLabelValuesCardinalityServer struct {
 }
 
 func (m *mockLabelValuesCardinalityServer) Send(resp *client.LabelValuesCardinalityResponse) error {
-	m.SentResponses = append(m.SentResponses, *resp)
+	var sentResp client.LabelValuesCardinalityResponse
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	if err := json.NewDecoder(bytes.NewReader(b)).Decode(&sentResp); err != nil {
+		return err
+	}
+	m.SentResponses = append(m.SentResponses, sentResp)
 	return nil
 }
 
 func (m *mockLabelValuesCardinalityServer) Context() context.Context {
 	return m.context
-}
-
-func TestSendLabelValuesCardinality(t *testing.T) {
-	srv := &mockLabelValuesCardinalityServer{context: t.Context()}
-	err := sendLabelValuesCardinality([]string{"unused", "job"}, 3, srv, func(name string, emit func(string, uint64) error) error {
-		if name == "unused" {
-			return emit("skip", 0)
-		}
-		if err := emit("api", 2); err != nil {
-			return err
-		}
-		require.Len(t, srv.SentResponses, 1)
-		return emit("db", 1)
-	})
-	require.NoError(t, err)
-	require.Equal(t, []client.LabelValuesCardinalityResponse{
-		{Items: []*client.LabelValueSeriesCount{{LabelName: "job", LabelValueSeries: map[string]uint64{"api": 2}}}},
-		{Items: []*client.LabelValueSeriesCount{{LabelName: "job", LabelValueSeries: map[string]uint64{"db": 1}}}},
-	}, srv.SentResponses)
 }

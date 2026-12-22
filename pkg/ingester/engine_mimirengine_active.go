@@ -192,12 +192,38 @@ func (e mimirengineEngine) queryLabelValuesCardinality(names []string, matchers 
 	if err != nil {
 		return err
 	}
-	return sendLabelValuesCardinality(names, labelValuesCardinalityTargetSizeBytes, stream, func(name string, emit func(string, uint64) error) error {
+	return sendLabelValuesCounts(names, counts, labelValuesCardinalityTargetSizeBytes, stream)
+}
+
+func sendLabelValuesCounts(names []string, counts map[string]map[string]uint64, threshold int, stream client.Ingester_LabelValuesCardinalityServer) error {
+	var items []*client.LabelValueSeriesCount
+	size := 0
+	for _, name := range names {
+		if err := stream.Context().Err(); err != nil {
+			return err
+		}
+		var item *client.LabelValueSeriesCount
 		for value, count := range counts[name] {
-			if err := emit(value, count); err != nil {
+			if count == 0 {
+				continue
+			}
+			if item == nil {
+				item = &client.LabelValueSeriesCount{LabelName: name, LabelValueSeries: make(map[string]uint64)}
+				items = append(items, item)
+			}
+			item.LabelValueSeries[value] = count
+			size += len(value)
+			if size < threshold {
+				continue
+			}
+			if err := client.SendLabelValuesCardinalityResponse(stream, &client.LabelValuesCardinalityResponse{Items: items}); err != nil {
 				return err
 			}
+			items, item, size = nil, nil, 0
 		}
-		return nil
-	})
+	}
+	if len(items) > 0 {
+		return client.SendLabelValuesCardinalityResponse(stream, &client.LabelValuesCardinalityResponse{Items: items})
+	}
+	return nil
 }
