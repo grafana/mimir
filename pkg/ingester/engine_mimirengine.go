@@ -296,14 +296,6 @@ func (i *Ingester) resetKafkaOffsetsAfterUncleanShutdown(unclean []string) error
 	return nil
 }
 
-func (mimirEngineFactory) idleCompactionTimeout(i *Ingester) time.Duration {
-	// A full flush can advance the minimum accepted timestamp past samples still waiting in Kafka.
-	if i.State() == services.Starting {
-		return 0
-	}
-	return i.compactionIdleTimeout
-}
-
 func (mimirEngineFactory) startPartitionReader(ctx context.Context, i *Ingester) error {
 	if err := i.startPartitionReader(ctx); err != nil {
 		return err

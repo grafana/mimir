@@ -333,7 +333,11 @@ func (i *Ingester) timeToNextZoneAwareCompaction(now time.Time, zones []string) 
 func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompactionMaxTime int64, allowed *util.AllowList) {
 	defer i.metrics.resetForcedCompactions()
 
-	idleTimeout := i.engineFactory.idleCompactionTimeout(i)
+	idleTimeout := i.compactionIdleTimeout
+	// Flushing an idle head can advance the minimum accepted timestamp past samples still waiting in Kafka.
+	if i.ingestReader != nil && i.State() == services.Starting {
+		idleTimeout = 0
+	}
 
 	_ = concurrency.ForEachUser(ctx, i.getTSDBUsers(), i.cfg.BlocksStorageConfig.TSDB.HeadCompactionConcurrency, func(_ context.Context, userID string) error {
 		if !allowed.IsAllowed(userID) {
@@ -405,7 +409,7 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 
 		minTimeAfter := userDB.Head().TimeBounds().MinTime
 
-		// Idle eviction can remove series without advancing the head's minimum timestamp.
+		// Compacting only out-of-order series can leave the in-order head's minimum timestamp unchanged.
 		if removed || minTimeBefore != minTimeAfter {
 			r := recomputeOwnedSeriesReasonCompaction
 			if force && forcedCompactionMaxTime != math.MaxInt64 {

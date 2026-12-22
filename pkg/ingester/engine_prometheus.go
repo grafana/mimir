@@ -47,10 +47,6 @@ func (prometheusEngineFactory) startPartitionReader(ctx context.Context, i *Inge
 	return i.startPartitionReader(ctx)
 }
 
-func (prometheusEngineFactory) idleCompactionTimeout(i *Ingester) time.Duration {
-	return i.compactionIdleTimeout
-}
-
 func (prometheusEngineFactory) SupportsDirectIngest() bool { return false }
 
 func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngine, error) {

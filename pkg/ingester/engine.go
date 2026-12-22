@@ -40,7 +40,6 @@ func (i *Ingester) initEngine(registerer prometheus.Registerer) {
 type tenantEngineFactory interface {
 	openExistingTSDBs(context.Context, *Ingester) error
 	startPartitionReader(context.Context, *Ingester) error
-	idleCompactionTimeout(*Ingester) time.Duration
 	// SupportsDirectIngest lets the Kafka reader select record delivery before opening tenant databases.
 	SupportsDirectIngest() bool
 	open(tenantEngineOpenOptions) (tenantEngine, error)
