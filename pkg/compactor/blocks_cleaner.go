@@ -40,6 +40,7 @@ const (
 	defaultUpdateBlocksConcurrency       = 1
 	cleanUsersServiceStarting            = "clean_up_users_during_startup"
 	cleanUsersServiceTick                = "clean_up_users"
+	scanUsersMaxWait                     = 5 * time.Minute
 )
 
 type BlocksCleanerConfig struct {
@@ -83,6 +84,7 @@ type BlocksCleaner struct {
 	tenantMarkedBlocks                  *prometheus.GaugeVec
 	tenantPartialBlocks                 *prometheus.GaugeVec
 	tenantBucketIndexLastUpdate         *prometheus.GaugeVec
+	tenantBucketIndexSize               *prometheus.GaugeVec
 	bucketIndexCompactionJobs           *prometheus.GaugeVec
 	bucketIndexCompactionPlanningErrors prometheus.Counter
 }
@@ -91,7 +93,7 @@ func NewBlocksCleaner(cfg BlocksCleanerConfig, bucketClient objstore.Bucket, own
 	c := &BlocksCleaner{
 		cfg:                   cfg,
 		bucketClient:          bucketClient,
-		usersScanner:          mimir_tsdb.NewUsersScanner(bucketClient, ownUser, logger),
+		usersScanner:          mimir_tsdb.NewUsersScanner(bucketClient, ownUser, scanUsersMaxWait, logger, prometheus.WrapRegistererWithPrefix("cortex_compactor_block_cleanup_", reg)),
 		cfgProvider:           cfgProvider,
 		singleFlight:          concurrency.NewLimitedConcurrencySingleFlight(cfg.CleanupConcurrency),
 		logger:                log.With(logger, "component", "cleaner"),
@@ -150,6 +152,10 @@ func NewBlocksCleaner(cfg BlocksCleanerConfig, bucketClient objstore.Bucket, own
 			Name: "cortex_bucket_index_last_successful_update_timestamp_seconds",
 			Help: "Timestamp of the last successful update of a tenant's bucket index.",
 		}, []string{"user"}),
+		tenantBucketIndexSize: promauto.With(reg).NewGaugeVec(prometheus.GaugeOpts{
+			Name: "cortex_bucket_index_size_bytes",
+			Help: "Uncompressed size in bytes of a tenant's bucket index, as of its last successful update by this compactor.",
+		}, []string{"user"}),
 	}
 
 	if cfg.EstimateCompactionJobs {
@@ -169,6 +175,7 @@ func NewBlocksCleaner(cfg BlocksCleanerConfig, bucketClient objstore.Bucket, own
 }
 
 func (c *BlocksCleaner) stopping(error) error {
+	c.usersScanner.Stop()
 	c.singleFlight.Wait()
 	return nil
 }
@@ -284,6 +291,7 @@ func (c *BlocksCleaner) refreshOwnedUsers(ctx context.Context) (*ownedUsers, err
 			c.tenantMarkedBlocks.DeleteLabelValues(userID)
 			c.tenantPartialBlocks.DeleteLabelValues(userID)
 			c.tenantBucketIndexLastUpdate.DeleteLabelValues(userID)
+			c.tenantBucketIndexSize.DeleteLabelValues(userID)
 			if c.cfg.EstimateCompactionJobs {
 				c.bucketIndexCompactionJobs.DeleteLabelValues(userID, string(stageSplit))
 				c.bucketIndexCompactionJobs.DeleteLabelValues(userID, string(stageMerge))
@@ -352,6 +360,7 @@ func (c *BlocksCleaner) deleteUserMarkedForDeletion(ctx context.Context, userID 
 		return err
 	}
 	c.tenantBucketIndexLastUpdate.DeleteLabelValues(userID)
+	c.tenantBucketIndexSize.DeleteLabelValues(userID)
 
 	var deletedBlocks, failed int
 	err := userBucket.Iter(ctx, "", func(name string) error {
@@ -513,10 +522,13 @@ func (c *BlocksCleaner) cleanUser(ctx context.Context, userID string, userLogger
 		if err := c.deleteRemainingData(ctx, userBucket, userID, userLogger); err != nil {
 			return err
 		}
+		c.tenantBucketIndexSize.DeleteLabelValues(userID)
 	} else {
-		if err := bucketindex.WriteIndex(ctx, c.bucketClient, userID, c.cfgProvider, idx); err != nil {
+		size, err := bucketindex.WriteIndexReturningSize(ctx, c.bucketClient, userID, c.cfgProvider, idx)
+		if err != nil {
 			return err
 		}
+		c.tenantBucketIndexSize.WithLabelValues(userID).Set(float64(size))
 	}
 
 	c.tenantBlocks.WithLabelValues(userID).Set(float64(len(idx.Blocks)))

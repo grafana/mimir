@@ -99,6 +99,7 @@ func TestCodec_EncodeMetricsQueryRequest_Roundtrip(t *testing.T) {
 
 	for _, tc := range []struct {
 		url                string
+		headers            http.Header
 		expectedEncodedUrl string
 		expected           MetricsQueryRequest
 		expectedErr        error
@@ -207,6 +208,26 @@ func TestCodec_EncodeMetricsQueryRequest_Roundtrip(t *testing.T) {
 			expectedErr: apierror.New(apierror.TypeBadData, `invalid parameter "end": cannot parse "bar" to a valid timestamp`),
 		},
 		{
+			url:         "/api/v1/query_range?start=NaN&end=456&step=2m",
+			expectedErr: apierror.New(apierror.TypeBadData, `invalid parameter "start": cannot parse "NaN" to a valid timestamp. It overflows int64`),
+		},
+		{
+			url:         "/api/v1/query_range?start=123&end=Inf&step=2m",
+			expectedErr: apierror.New(apierror.TypeBadData, `invalid parameter "end": cannot parse "Inf" to a valid timestamp. It overflows int64`),
+		},
+		{
+			url:         "/api/v1/query_range?start=123&end=456&step=NaN",
+			expectedErr: apierror.New(apierror.TypeBadData, `invalid parameter "step": cannot parse "NaN" to a valid duration. It overflows int64`),
+		},
+		{
+			url:         "/api/v1/query?time=NaN",
+			expectedErr: apierror.New(apierror.TypeBadData, `invalid parameter "time": invalid parameter "time": cannot parse "NaN" to a valid timestamp. It overflows int64`),
+		},
+		{
+			url:         "/api/v1/query?time=123&lookback_delta=NaN",
+			expectedErr: apierror.New(apierror.TypeBadData, `invalid parameter "lookback_delta": cannot parse "NaN" to a valid duration. It overflows int64`),
+		},
+		{
 			url:         "/api/v1/query_range?start=123&end=0",
 			expectedErr: errEndBeforeStart,
 		},
@@ -238,6 +259,16 @@ func TestCodec_EncodeMetricsQueryRequest_Roundtrip(t *testing.T) {
 			url:         "/api/v1/query?time=123&lookback_delta=-1",
 			expectedErr: apierror.New(apierror.TypeBadData, `invalid parameter "lookback_delta": must be greater than 0, got -1`),
 		},
+		{
+			url:         "/api/v1/query_range?end=456&query=up&start=123&step=2m",
+			headers:     http.Header{requestoptions.TotalShardsControlHeader: []string{"foo"}},
+			expectedErr: apierror.New(apierror.TypeBadData, `invalid Sharding-Control header: strconv.ParseInt: parsing "foo": invalid syntax`),
+		},
+		{
+			url:         "/api/v1/query?query=up&time=123",
+			headers:     http.Header{requestoptions.TotalShardsControlHeader: []string{"foo"}},
+			expectedErr: apierror.New(apierror.TypeBadData, `invalid Sharding-Control header: strconv.ParseInt: parsing "foo": invalid syntax`),
+		},
 	} {
 		t.Run(tc.url, func(t *testing.T) {
 			if tc.expectedEncodedUrl == "" {
@@ -248,6 +279,9 @@ func TestCodec_EncodeMetricsQueryRequest_Roundtrip(t *testing.T) {
 
 			r, err := http.NewRequest("GET", tc.url, nil)
 			require.NoError(t, err)
+			for name, values := range tc.headers {
+				r.Header[name] = values
+			}
 
 			ctx := user.InjectOrgID(context.Background(), userID)
 			r = r.WithContext(ctx)
@@ -1213,6 +1247,40 @@ func TestCodec_DecodeResponse_Errors(t *testing.T) {
 			resp, ok := apierror.HTTPResponseFromError(err)
 			require.True(t, ok, "Error should be able to represent HTTPResponse")
 			require.Equal(t, int32(testCase.expectedResponseStatusCode), resp.Code)
+		})
+	}
+}
+
+func TestCodec_DecodeResponse_RetryAfterMark(t *testing.T) {
+	scenarios := map[string]struct {
+		response     func() *http.Response
+		expectedHint apierror.RetryHint
+	}{
+		"too many requests - no content type": {
+			response: func() *http.Response {
+				return stringErrorResponse(http.StatusTooManyRequests, "too many outstanding requests")
+			},
+			expectedHint: apierror.RetryAfterFromConfig{},
+		},
+		"service unavailable - no content type": {
+			response: func() *http.Response { return stringErrorResponse(http.StatusServiceUnavailable, "something failed") },
+		},
+		"too many requests - JSON content type": {
+			response: func() *http.Response { return jsonErrorResponse(t, apierror.TypeTooManyRequests, "something failed") },
+		},
+	}
+
+	for name, testCase := range scenarios {
+		t.Run(name, func(t *testing.T) {
+			codec := newTestCodec()
+
+			_, err := codec.DecodeMetricsQueryResponse(t.Context(), testCase.response(), nil, testutil.NewTestingLogger(t))
+			require.True(t, apierror.IsAPIError(err))
+			require.Equal(t, testCase.expectedHint, apierror.RetryHintFromError(err), "metrics query response")
+
+			_, err = codec.DecodeLabelsSeriesQueryResponse(t.Context(), testCase.response(), &PrometheusLabelNamesQueryRequest{}, testutil.NewTestingLogger(t))
+			require.True(t, apierror.IsAPIError(err))
+			require.Equal(t, testCase.expectedHint, apierror.RetryHintFromError(err), "labels and series query response")
 		})
 	}
 }

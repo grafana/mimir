@@ -255,7 +255,7 @@ std.manifestYamlDoc({
 
   kafka_1:: {
     kafka_1: {
-      image: 'confluentinc/cp-kafka:8.3.2',
+      image: 'confluentinc/cp-kafka:8.4.1@sha256:aacc720b6b59b90ca1e27676dc4524e45e1cf60ae23fe6a149c7958eac2af3f5',
       environment: commonKafkaEnvVars + [
         'KAFKA_BROKER_ID=1',
         'KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:29092',
@@ -269,7 +269,7 @@ std.manifestYamlDoc({
   },
   kafka_2:: {
     kafka_2: {
-      image: 'confluentinc/cp-kafka:8.3.2',
+      image: 'confluentinc/cp-kafka:8.4.1@sha256:aacc720b6b59b90ca1e27676dc4524e45e1cf60ae23fe6a149c7958eac2af3f5',
       environment: commonKafkaEnvVars + [
         'KAFKA_BROKER_ID=2',
         'KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:29093',
@@ -283,7 +283,7 @@ std.manifestYamlDoc({
   },
   kafka_3:: {
     kafka_3: {
-      image: 'confluentinc/cp-kafka:8.3.2',
+      image: 'confluentinc/cp-kafka:8.4.1@sha256:aacc720b6b59b90ca1e27676dc4524e45e1cf60ae23fe6a149c7958eac2af3f5',
       environment: commonKafkaEnvVars + [
         'KAFKA_BROKER_ID=3',
         'KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:29094',
@@ -309,13 +309,13 @@ std.manifestYamlDoc({
 
   memcached:: {
     memcached: {
-      image: 'memcached:1.6.45-alpine',
+      image: 'memcached:1.6.47-alpine@sha256:6cddaa7796e9322de7ca2778b48ed7878c51b6514acaa68773f3282a75c76f32',
     },
   },
 
   grafana:: {
     grafana: {
-      image: 'grafana/grafana:13.1.3',
+      image: 'grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2',
       environment: [
         'GF_AUTH_ANONYMOUS_ENABLED=true',
         'GF_AUTH_ANONYMOUS_ORG_ROLE=Admin',

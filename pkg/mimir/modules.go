@@ -45,7 +45,6 @@ import (
 	"github.com/grafana/mimir/pkg/compactor"
 	"github.com/grafana/mimir/pkg/compactor/backfill"
 	compactorscheduler "github.com/grafana/mimir/pkg/compactor/scheduler"
-	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/continuoustest"
 	"github.com/grafana/mimir/pkg/costattribution"
 	"github.com/grafana/mimir/pkg/distributor"
@@ -417,7 +416,7 @@ func (t *Mimir) initIngesterPartitionRing() (services.Service, error) {
 		return nil, errors.Wrap(err, "creating ingester partition token table")
 	}
 
-	t.IngesterPartitionRingWatchers, err = ingest.NewPartitionRingWatchers(t.Cfg.Compartments.Enabled, t.Cfg.Compartments.Read.NumCompartments, ingester.PartitionRingName, ingester.PartitionRingKey, kvClient, tokenTable, util_log.Logger, prometheus.WrapRegistererWithPrefix("cortex_", t.Registerer))
+	t.IngesterPartitionRingWatchers, err = ingest.NewPartitionRingWatchers(t.Cfg.Compartments, ingester.PartitionRingName, ingester.PartitionRingKey, kvClient, tokenTable, util_log.Logger, prometheus.WrapRegistererWithPrefix("cortex_", t.Registerer))
 	if err != nil {
 		return nil, errors.Wrap(err, "creating ingester partition rings watcher")
 	}
@@ -428,7 +427,7 @@ func (t *Mimir) initIngesterPartitionRing() (services.Service, error) {
 
 	// Expose a web page to view the partition ring state. With compartments enabled there's one page
 	// per read compartment, linked from an index page.
-	t.API.RegisterIngesterPartitionRings(t.Cfg.Compartments.Enabled, t.IngesterPartitionRingWatchers, ingester.PartitionRingKey, kvClient)
+	t.API.RegisterIngesterPartitionRings(t.Cfg.Compartments, t.IngesterPartitionRingWatchers, ingester.PartitionRingKey, kvClient)
 
 	// Track anonymous usage statistics.
 	usagestats.SetMode(usagestats.ModeIngestStorage)
@@ -474,6 +473,7 @@ func (t *Mimir) initRuntimeConfig() (services.Service, error) {
 	t.TenantLimits = newTenantLimits(serv)
 
 	t.RuntimeConfig = serv
+	t.Cfg.Compartments.EpochRoutersFn = compartmentEpochRouters(t.RuntimeConfig)
 	t.API.RegisterRuntimeConfig(runtimeConfigHandler(t.RuntimeConfig, t.Cfg.LimitsConfig), validation.UserLimitsHandler(t.Cfg.LimitsConfig, t.TenantLimits))
 
 	// Update config fields using runtime config. Only if multiKV is used for given ring these returned functions will be
@@ -920,7 +920,7 @@ func (t *Mimir) initQueryFrontendTopicOffsetsReaders() (services.Service, error)
 		topics := make([]string, t.Cfg.Compartments.Read.NumCompartments)
 		getPartitionIDsByCompartment := make([]ingest.GetPartitionIDsFunc, t.Cfg.Compartments.Read.NumCompartments)
 		for readCompartmentID := range topics {
-			topics[readCompartmentID] = compartments.ReplaceReadCompartment(t.Cfg.IngestStorage.KafkaConfig.Topic, readCompartmentID)
+			topics[readCompartmentID] = t.Cfg.IngestStorage.KafkaConfig.ReadCompartmentTopic(readCompartmentID)
 			getPartitionIDsByCompartment[readCompartmentID] = getPartitionIDs(readCompartmentID)
 		}
 
@@ -1227,12 +1227,12 @@ func (t *Mimir) createQueryFrontendQueryPlanner(opts streamingpromql.EngineOpts)
 		// When splitting and caching run inside MQE, the cardinality-estimation middleware is not in
 		// the chain, so estimate cardinality from the per-selector cardinality cache. Otherwise, use
 		// the estimate provided by the cardinality-estimation middleware via the request hints.
-		var estimator sharding.CardinalityEstimator
+		var estimator querymiddleware.CardinalityEstimator
 		if t.Cfg.Frontend.QueryMiddleware.CardinalityBasedShardingEnabled() {
 			if t.Cfg.Frontend.QueryMiddleware.UseMQEForSplittingAndCachingResults {
 				estimator = sharding.NewCacheCardinalityEstimator(opts.CardinalityEstimation, util_log.Logger)
 			} else {
-				estimator = sharding.NewRequestHintsCardinalityEstimator()
+				estimator = querymiddleware.NewRequestHintsCardinalityEstimator()
 			}
 		}
 
@@ -1345,7 +1345,11 @@ func (t *Mimir) initRuler() (serv services.Service, err error) {
 		if err != nil {
 			return nil, err
 		}
-		remoteQuerier := ruler.NewRemoteQuerier(queryFrontendClient, t.Cfg.Querier.EngineConfig.Timeout, t.Cfg.Ruler.QueryFrontend.MaxRetriesRate, t.Cfg.Ruler.QueryFrontend.QueryResultResponseFormat, queryFrontendURL, util_log.Logger, ruler.WithOrgIDMiddleware)
+		middlewares := []ruler.Middleware{ruler.WithOrgIDMiddleware}
+		if t.Cfg.Ruler.QueryFrontend.EnableRuleDetailHeaders {
+			middlewares = append(middlewares, ruler.WithRuleDetailMiddleware)
+		}
+		remoteQuerier := ruler.NewRemoteQuerier(queryFrontendClient, t.Cfg.Querier.EngineConfig.Timeout, t.Cfg.Ruler.QueryFrontend.MaxRetriesRate, t.Cfg.Ruler.QueryFrontend.QueryResultResponseFormat, queryFrontendURL, util_log.Logger, middlewares...)
 
 		embeddedQueryable = prom_remote.NewSampleAndChunkQueryableClient(
 			remoteQuerier,

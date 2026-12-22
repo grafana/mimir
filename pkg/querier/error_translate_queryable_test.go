@@ -27,7 +27,11 @@ import (
 	"github.com/prometheus/prometheus/util/annotations"
 	v1 "github.com/prometheus/prometheus/web/api/v1"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
+	"github.com/grafana/mimir/pkg/mimirpb"
+	"github.com/grafana/mimir/pkg/util/globalerror"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
 
@@ -111,6 +115,20 @@ func TestApiStatusCodes(t *testing.T) {
 			expectedString: "timeout",
 			expectedCode:   http.StatusServiceUnavailable,
 		},
+
+		// Ingester "too busy" rejections keep their ResourceExhausted status and cause, and are reported as a 503
+		// (a timeout), which the query-frontend doesn't retry.
+		{
+			err:            globalerror.WrapErrorWithGRPCStatus(errors.New("ingester is too busy"), codes.ResourceExhausted, &mimirpb.ErrorDetails{Cause: mimirpb.ERROR_CAUSE_TOO_BUSY}),
+			expectedString: "ingester is too busy",
+			expectedCode:   http.StatusServiceUnavailable,
+		},
+		// The same rejection reported as Unavailable (previous behavior) ends up as a 500, which the query-frontend retries.
+		{
+			err:            status.Error(codes.Unavailable, "ingester is too busy"),
+			expectedString: "ingester is too busy",
+			expectedCode:   http.StatusInternalServerError,
+		},
 	} {
 		for k, q := range map[string]storage.SampleAndChunkQueryable{
 			"error from queryable": errorTestQueryable{err: tc.err},
@@ -176,6 +194,7 @@ func createPrometheusAPI(q storage.SampleAndChunkQueryable) *route.Router {
 		false,
 		false,
 		false,
+		false,
 		5*time.Minute,
 		false,
 		false,
@@ -184,6 +203,7 @@ func createPrometheusAPI(q storage.SampleAndChunkQueryable) *route.Router {
 		v1.OpenAPIOptions{},
 		nil,
 		false,
+		0,
 		0,
 	)
 

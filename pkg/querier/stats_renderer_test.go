@@ -106,6 +106,7 @@ func TestStatsRenderer(t *testing.T) {
 		false,
 		false,
 		false,
+		false,
 		5*time.Minute,
 		false,
 		false,
@@ -114,6 +115,7 @@ func TestStatsRenderer(t *testing.T) {
 		v1.OpenAPIOptions{},
 		nil,
 		false,
+		0,
 		0,
 	)
 	promRouter := route.New().WithPrefix("/api/v1")

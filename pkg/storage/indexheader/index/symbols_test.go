@@ -9,11 +9,11 @@ import (
 	"context"
 	"fmt"
 	"hash/crc32"
+	"math"
 	"os"
 	"path"
 	"testing"
 
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/tsdb/encoding"
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/stretchr/testify/require"
@@ -21,7 +21,7 @@ import (
 	"github.com/thanos-io/objstore/providers/filesystem"
 
 	streamencoding "github.com/grafana/mimir/pkg/storage/indexheader/encoding"
-	"github.com/grafana/mimir/pkg/util/filepool"
+	"github.com/grafana/mimir/pkg/storage/indexheader/indexheaderpb"
 	"github.com/grafana/mimir/pkg/util/test"
 )
 
@@ -56,8 +56,7 @@ func TestSymbolsV2(t *testing.T) {
 		require.NoError(t, bkt.Close())
 	})
 
-	reg := prometheus.WrapRegistererWithPrefix("indexheader_", prometheus.NewPedanticRegistry())
-	diskDecbufFactory := streamencoding.NewFilePoolDecbufFactory(filePath, 0, filepool.NewFilePoolMetrics(reg))
+	diskDecbufFactory := streamencoding.NewFileDecbufFactory(filePath)
 	bucketDecbufFactory := streamencoding.NewBucketDecbufFactory(instBkt, "index")
 
 	factories := map[string]streamencoding.DecbufFactory{
@@ -156,4 +155,15 @@ func TestSymbolsV2(t *testing.T) {
 		})
 	}
 
+}
+
+func TestSparseSymbolsFromProto(t *testing.T) {
+	sparseSymbols, err := SparseSymbolsFromProto(&indexheaderpb.Symbols{Offsets: []int64{8, 100}, SymbolsCount: 64})
+	require.NoError(t, err)
+	require.Equal(t, 64, sparseSymbols.Count())
+	require.Equal(t, 2, sparseSymbols.NumOffsets())
+	require.Equal(t, 100, sparseSymbols.tableOffset(1))
+
+	_, err = SparseSymbolsFromProto(&indexheaderpb.Symbols{Offsets: []int64{8, math.MaxUint32 + 5}, SymbolsCount: 64})
+	require.EqualError(t, err, "sparse index-header symbols table offset 4294967300 out of bounds")
 }

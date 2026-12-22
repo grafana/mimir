@@ -45,8 +45,10 @@ import (
 	apierror "github.com/grafana/mimir/pkg/api/error"
 	"github.com/grafana/mimir/pkg/frontend/querymiddleware/querydetails"
 	"github.com/grafana/mimir/pkg/querier/api"
+	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/util/activitytracker"
 	"github.com/grafana/mimir/pkg/util/promqlext"
+	"github.com/grafana/mimir/pkg/util/retryafter"
 	"github.com/grafana/mimir/pkg/util/rootqueryid"
 )
 
@@ -75,8 +77,80 @@ func TestWriteError(t *testing.T) {
 	} {
 		t.Run(test.err.Error(), func(t *testing.T) {
 			w := httptest.NewRecorder()
-			require.Equal(t, test.status, writeError(w, test.err))
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			require.Equal(t, test.status, writeError(w, r, test.err, retryafter.Config{}))
 			require.Equal(t, test.status, w.Result().StatusCode)
+		})
+	}
+}
+
+func TestWriteError_RetryAfterHeader(t *testing.T) {
+	// MinBackoff is equal to MaxBackoff, so the backoff value has no jitter.
+	retryCfg := retryafter.Config{Enabled: true, MinBackoff: 3 * time.Second, MaxBackoff: 3 * time.Second}
+
+	for _, test := range []struct {
+		name               string
+		err                error
+		retryCfg           retryafter.Config
+		expectedRetryAfter string
+	}{
+		{
+			name:               "429 marked for retry with header enabled sets Retry-After",
+			err:                apierror.New(apierror.TypeTooManyRequests, "too many requests").WithRetryAfterFromConfig(),
+			retryCfg:           retryCfg,
+			expectedRetryAfter: "3",
+		},
+		{
+			name:               "429 marked for retry with header disabled omits Retry-After",
+			err:                apierror.New(apierror.TypeTooManyRequests, "too many requests").WithRetryAfterFromConfig(),
+			retryCfg:           retryafter.Config{},
+			expectedRetryAfter: "",
+		},
+		{
+			name:               "429 marked with an exact wait with header disabled omits Retry-After",
+			err:                apierror.New(apierror.TypeTooManyRequests, "query limited").WithRetryAfter(90 * time.Second),
+			retryCfg:           retryafter.Config{},
+			expectedRetryAfter: "",
+		},
+		{
+			name:               "429 marked with an exact wait sets Retry-After to that wait rounded up",
+			err:                apierror.New(apierror.TypeTooManyRequests, "query limited").WithRetryAfter(90*time.Second + 500*time.Millisecond),
+			retryCfg:           retryCfg,
+			expectedRetryAfter: "91",
+		},
+		{
+			name:               "429 marked with a sub-second wait sets Retry-After to 1",
+			err:                apierror.New(apierror.TypeTooManyRequests, "query limited").WithRetryAfter(400 * time.Millisecond),
+			retryCfg:           retryCfg,
+			expectedRetryAfter: "1",
+		},
+		{
+			name:               "429 not marked for retry with header enabled omits Retry-After",
+			err:                apierror.New(apierror.TypeTooManyRequests, "too many requests"),
+			retryCfg:           retryCfg,
+			expectedRetryAfter: "",
+		},
+		{
+			name:               "503 not marked for retry with header enabled omits Retry-After",
+			err:                apierror.New(apierror.TypeUnavailable, "unavailable"),
+			retryCfg:           retryCfg,
+			expectedRetryAfter: "",
+		},
+		{
+			name:               "unknown error (500) with header enabled omits Retry-After",
+			err:                errors.New("unknown"),
+			retryCfg:           retryCfg,
+			expectedRetryAfter: "",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			// The exact wait does not depend on the retry attempt.
+			r.Header.Set("Retry-Attempt", "3")
+			writeError(w, r, test.err, test.retryCfg)
+
+			require.Equal(t, test.expectedRetryAfter, w.Result().Header.Get("Retry-After"))
 		})
 	}
 }
@@ -89,6 +163,15 @@ func TestHandler_ServeHTTP(t *testing.T) {
 			StatusCode: http.StatusOK,
 			Body:       io.NopCloser(strings.NewReader("{}")),
 		}
+	}
+
+	// Attempt 5 gives 16s with 50% jitter.
+	// Attempt 1 gives 1s.
+	assertRetryAfterForAttempt5 := func(t *testing.T, headers http.Header) {
+		seconds, err := strconv.Atoi(headers.Get("Retry-After"))
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, seconds, 8)
+		assert.LessOrEqual(t, seconds, 24)
 	}
 
 	for _, tt := range []struct {
@@ -319,6 +402,161 @@ func TestHandler_ServeHTTP(t *testing.T) {
 			expectedMetrics:              8,
 			expectedActivity:             "user:12345 UA: req:GET /api/v1/query query=some_metric&time=42",
 			expectedReadConsistencyLevel: "",
+		},
+		{
+			name: "downstream returns a too-many-requests apierror marked for retry, Retry-After header grows with the Retry-Attempt header",
+			cfg: HandlerConfig{
+				QueryStatsEnabled: true,
+				RetryAfterHeader:  retryafter.Config{Enabled: true, MinBackoff: time.Second, MaxBackoff: 100 * time.Second},
+			},
+			request: func() *http.Request {
+				req := httptest.NewRequest("GET", "/api/v1/query?query=some_metric&time=42", nil)
+				req.Header.Set("Retry-Attempt", "5")
+				return req
+			},
+			downstreamErr:      apierror.New(apierror.TypeTooManyRequests, "too many requests").WithRetryAfterFromConfig(),
+			expectedStatusCode: 429,
+			expectedParams: url.Values{
+				"query": []string{"some_metric"},
+				"time":  []string{"42"},
+			},
+			expectedMetrics:              8,
+			expectedActivity:             "user:12345 UA: req:GET /api/v1/query query=some_metric&time=42",
+			expectedReadConsistencyLevel: "",
+			assertHeaders:                assertRetryAfterForAttempt5,
+		},
+		{
+			// This exercises the success-path branch of ServeHTTP.
+			// The mock RoundTripper returns the query-scheduler queue-full case as a successful
+			// *http.Response with a 429 status code.
+			// In production, a request on a path that the query middlewares pass through gets this
+			// raw response.
+			// For /api/v1/query, the codec makes the 429 into an APIError.
+			// That error goes through writeError.
+			name: "downstream returns a successful response with a 429 status code, Retry-After header grows with the Retry-Attempt header",
+			cfg: HandlerConfig{
+				QueryStatsEnabled: true,
+				RetryAfterHeader:  retryafter.Config{Enabled: true, MinBackoff: time.Second, MaxBackoff: 100 * time.Second},
+			},
+			request: func() *http.Request {
+				req := httptest.NewRequest("GET", "/api/v1/query?query=some_metric&time=42", nil)
+				req.Header.Set("Retry-Attempt", "5")
+				return req
+			},
+			downstreamResponse: &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Body:       io.NopCloser(strings.NewReader("too many outstanding requests")),
+			},
+			expectedStatusCode: 429,
+			expectedParams: url.Values{
+				"query": []string{"some_metric"},
+				"time":  []string{"42"},
+			},
+			expectedMetrics:              8,
+			expectedActivity:             "user:12345 UA: req:GET /api/v1/query query=some_metric&time=42",
+			expectedReadConsistencyLevel: "",
+			assertHeaders:                assertRetryAfterForAttempt5,
+		},
+		{
+			name: "downstream returns a successful response with a 429 status code and the header disabled, no Retry-After header",
+			cfg: HandlerConfig{
+				QueryStatsEnabled: true,
+				RetryAfterHeader:  retryafter.Config{Enabled: false, MinBackoff: time.Second, MaxBackoff: 100 * time.Second},
+			},
+			request: func() *http.Request {
+				return httptest.NewRequest("GET", "/api/v1/query?query=some_metric&time=42", nil)
+			},
+			downstreamResponse: &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Body:       io.NopCloser(strings.NewReader("too many outstanding requests")),
+			},
+			expectedStatusCode: 429,
+			expectedParams: url.Values{
+				"query": []string{"some_metric"},
+				"time":  []string{"42"},
+			},
+			expectedMetrics:              8,
+			expectedActivity:             "user:12345 UA: req:GET /api/v1/query query=some_metric&time=42",
+			expectedReadConsistencyLevel: "",
+			assertHeaders: func(t *testing.T, headers http.Header) {
+				assert.Empty(t, headers.Get("Retry-After"))
+			},
+		},
+		{
+			name: "downstream returns a successful response with a JSON 429, no Retry-After header",
+			cfg: HandlerConfig{
+				QueryStatsEnabled: true,
+				RetryAfterHeader:  retryafter.Config{Enabled: true, MinBackoff: 3 * time.Second, MaxBackoff: 8 * time.Second},
+			},
+			request: func() *http.Request {
+				return httptest.NewRequest("GET", "/api/v1/query?query=some_metric&time=42", nil)
+			},
+			downstreamResponse: &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"status":"error","errorType":"too_many_requests","error":"limit reached"}`)),
+			},
+			expectedStatusCode: 429,
+			expectedParams: url.Values{
+				"query": []string{"some_metric"},
+				"time":  []string{"42"},
+			},
+			expectedMetrics:              8,
+			expectedActivity:             "user:12345 UA: req:GET /api/v1/query query=some_metric&time=42",
+			expectedReadConsistencyLevel: "",
+			assertHeaders: func(t *testing.T, headers http.Header) {
+				assert.Empty(t, headers.Get("Retry-After"))
+			},
+		},
+		{
+			name: "downstream returns a successful response with a 503 status code, no Retry-After header",
+			cfg: HandlerConfig{
+				QueryStatsEnabled: true,
+				RetryAfterHeader:  retryafter.Config{Enabled: true, MinBackoff: 3 * time.Second, MaxBackoff: 8 * time.Second},
+			},
+			request: func() *http.Request {
+				return httptest.NewRequest("GET", "/api/v1/query?query=some_metric&time=42", nil)
+			},
+			downstreamResponse: &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Body:       io.NopCloser(strings.NewReader("unavailable")),
+			},
+			expectedStatusCode: 503,
+			expectedParams: url.Values{
+				"query": []string{"some_metric"},
+				"time":  []string{"42"},
+			},
+			expectedMetrics:              8,
+			expectedActivity:             "user:12345 UA: req:GET /api/v1/query query=some_metric&time=42",
+			expectedReadConsistencyLevel: "",
+			assertHeaders: func(t *testing.T, headers http.Header) {
+				assert.Empty(t, headers.Get("Retry-After"))
+			},
+		},
+		{
+			name: "downstream returns a successful response with a 400 status code, no Retry-After header",
+			cfg: HandlerConfig{
+				QueryStatsEnabled: true,
+				RetryAfterHeader:  retryafter.Config{Enabled: true, MinBackoff: 3 * time.Second, MaxBackoff: 8 * time.Second},
+			},
+			request: func() *http.Request {
+				return httptest.NewRequest("GET", "/api/v1/query?query=some_metric&time=42", nil)
+			},
+			downstreamResponse: &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Body:       io.NopCloser(strings.NewReader("bad request")),
+			},
+			expectedStatusCode: 400,
+			expectedParams: url.Values{
+				"query": []string{"some_metric"},
+				"time":  []string{"42"},
+			},
+			expectedMetrics:              8,
+			expectedActivity:             "user:12345 UA: req:GET /api/v1/query query=some_metric&time=42",
+			expectedReadConsistencyLevel: "",
+			assertHeaders: func(t *testing.T, headers http.Header) {
+				assert.Empty(t, headers.Get("Retry-After"))
+			},
 		},
 		{
 			name: "handler with stats enabled, check ServiceTimingHeader",
@@ -748,6 +986,56 @@ func TestHandler_Stop(t *testing.T) {
 	})
 }
 
+func TestHandler_LogsRemoteResponseStats(t *testing.T) {
+	var rootQueryID string
+	roundTripper := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		rootQueryID = rootqueryid.IDFromContext(req.Context())
+		queryStats := stats.FromContext(req.Context())
+		for _, remoteStats := range []stats.Stats{
+			{
+				RemoteResponseSeriesCount:  1,
+				RemoteResponseSamplesCount: 2,
+				RemoteResponseSeriesBytes:  3,
+				RemoteResponseSamplesBytes: 4,
+			},
+			{
+				RemoteResponseSeriesCount:  10,
+				RemoteResponseSamplesCount: 20,
+				RemoteResponseSeriesBytes:  30,
+				RemoteResponseSamplesBytes: 40,
+			},
+		} {
+			queryStats.Merge(&stats.SafeStats{Stats: remoteStats})
+		}
+		details := querydetails.QueryDetailsFromContext(req.Context())
+		details.ResponseSeriesCount = 1
+		details.ResponseSamplesCount = 5
+
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	logger := &testLogger{}
+	handler := NewHandler(HandlerConfig{QueryStatsEnabled: true}, roundTripper, logger, prometheus.NewPedanticRegistry())
+	req := httptest.NewRequest(http.MethodGet, "/prometheus/api/v1/query", nil)
+	req = req.WithContext(user.InjectOrgID(t.Context(), "test"))
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	require.Len(t, logger.logMessages, 1)
+	msg := logger.logMessages[0]
+	require.Equal(t, "query stats", msg["msg"])
+	require.NotEmpty(t, rootQueryID)
+	require.Equal(t, rootQueryID, msg["root_query_id"])
+	for field, expected := range map[string]string{
+		"remoteResponseSeriesCount":  "11",
+		"remoteResponseSamplesCount": "22",
+		"remoteResponseSeriesBytes":  "33",
+		"remoteResponseSamplesBytes": "44",
+		"response_series_count":      "1",
+		"response_samples_count":     "5",
+	} {
+		require.Equal(t, expected, fmt.Sprint(msg[field]), field)
+	}
+}
+
 func TestHandler_LogsFormattedQueryDetails(t *testing.T) {
 	t1 := time.UnixMilli(1698421429219)
 	t2 := t1.Add(time.Hour)
@@ -957,6 +1245,7 @@ func TestHandler_ActiveSeriesWriteTimeout(t *testing.T) {
 		requestDuration time.Duration
 		wantError       bool
 		wantCtxCancel   bool
+		ignoreCtxCancel bool
 	}{
 		{
 			name:            "deadline exceeded for non-streaming endpoint",
@@ -976,10 +1265,25 @@ func TestHandler_ActiveSeriesWriteTimeout(t *testing.T) {
 			wantError:       true,
 			wantCtxCancel:   true,
 		},
+		{
+			// The request ignores the context cancellation and its response is written after the deadline, so only the
+			// write deadline can make the request fail. This checks the write deadline itself, which the case above can't
+			// do, because there the handler can write its error response before the write deadline takes effect.
+			name:            "write deadline exceeded for active series endpoint when the request ignores the context cancellation",
+			path:            "/api/v1/cardinality/active_series",
+			requestDuration: 200 * time.Millisecond,
+			wantError:       true,
+			ignoreCtxCancel: true,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 
 			roundTripper := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				if tt.ignoreCtxCancel {
+					time.Sleep(tt.requestDuration)
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				}
+
 				// Simulate a request that takes longer than the server write timeout.
 				select {
 				case <-req.Context().Done():
@@ -1008,6 +1312,14 @@ func TestHandler_ActiveSeriesWriteTimeout(t *testing.T) {
 			require.NoError(t, err)
 			resp, err := http.DefaultClient.Do(req)
 			if tt.wantError {
+				if err == nil && tt.wantCtxCancel {
+					// The request context and the response write deadline expire at the same time. The handler can
+					// write its error response before the write deadline takes effect, so the client can get that
+					// response instead of a connection error.
+					defer func() { _ = resp.Body.Close() }()
+					require.Equal(t, http.StatusGatewayTimeout, resp.StatusCode)
+					return
+				}
 				require.Error(t, err)
 				return
 			}
@@ -1074,7 +1386,7 @@ func TestQueryStatsLogFieldsDocumentedInRunbook(t *testing.T) {
 	ctx = api.ContextWithReadConsistencyMaxDelay(ctx, time.Minute)
 
 	logger := &testLogger{}
-	handler := NewHandler(HandlerConfig{QueryStatsEnabled: true, MaxBodySize: 1024}, roundTripper, logger, prometheus.NewRegistry())
+	handler := NewHandler(HandlerConfig{QueryStatsEnabled: true, QueryStatsMemoryTrackingEnabled: true, MaxBodySize: 1024}, roundTripper, logger, prometheus.NewRegistry())
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/query?query=up&start=1&end=2&step=1", nil)
 	req = req.WithContext(ctx)
@@ -1133,6 +1445,7 @@ func TestHandler_QueryStatsLogFieldsPerEndpoint(t *testing.T) {
 		splitQueries, "spun_off_subqueries", "split_range_vectors", estimatedSeriesCount, encodeTimeSeconds,
 		remoteExecutionRequestCount, "samples_processed", "results_cache_hit_count", "results_cache_miss_count",
 		"results_cache_set_count", "response_series_count", "response_samples_count",
+		"remoteResponseSeriesCount", "remoteResponseSamplesCount", "remoteResponseSeriesBytes", "remoteResponseSamplesBytes",
 	}
 	allOptionalFields := slices.Concat(fetchedSeries, fetchedIndex, fetchedChunks, samplesRead, sharded, resultsCacheBytes, metricsQueryOnly)
 
@@ -1501,7 +1814,10 @@ func TestHandlerConfig_Validate(t *testing.T) {
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			cfg := HandlerConfig{LogQueryRequestHeaders: flagext.StringSliceCSV(tc.headers)}
+			cfg := HandlerConfig{
+				LogQueryRequestHeaders: flagext.StringSliceCSV(tc.headers),
+				RetryAfterHeader:       retryafter.Config{MinBackoff: time.Second, MaxBackoff: time.Second},
+			}
 			err := cfg.Validate()
 			if !tc.expectErr {
 				require.NoError(t, err)
@@ -1513,6 +1829,11 @@ func TestHandlerConfig_Validate(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("invalid Retry-After config is rejected", func(t *testing.T) {
+		cfg := HandlerConfig{RetryAfterHeader: retryafter.Config{MinBackoff: 2 * time.Second, MaxBackoff: time.Second}}
+		require.ErrorIs(t, cfg.Validate(), retryafter.ErrMinBackoffAboveMaxBackoff)
+	})
 }
 
 func TestFormatQueryString_KeepsQueriesWithLineBreaksParseable(t *testing.T) {

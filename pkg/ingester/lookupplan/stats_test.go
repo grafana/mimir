@@ -63,11 +63,11 @@ func (p *mockIndexReader) PostingsForMatchers(context.Context, bool, ...*labels.
 	panic("mockIndexReader doesn't implement PostingsForMatchers()")
 }
 
-func (p *mockIndexReader) SortedPostings(index.Postings) index.Postings {
+func (p *mockIndexReader) SortedPostings(context.Context, index.Postings) index.Postings {
 	panic("mockIndexReader doesn't implement SortedPostings()")
 }
 
-func (p *mockIndexReader) ShardedPostings(postings index.Postings, shardIndex, shardCount uint64) index.Postings {
+func (p *mockIndexReader) ShardedPostings(_ context.Context, postings index.Postings, shardIndex, shardCount uint64) index.Postings {
 	var shardedRefs []storage.SeriesRef
 	bufLbls := labels.ScratchBuilder{}
 

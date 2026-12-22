@@ -45,10 +45,9 @@ func unpromise[W routedBatch[W]](parts []promised[W]) []W {
 	return out
 }
 
-// splitPromisedRoutedBatchByBatchMaxBytes splits in's item so each returned chunk's
-// standalone wire batch fits within batchMaxBytes, returning in unchanged when
-// it already fits. When split, the chunks share a fan-in done that fires in's
-// done once, after all chunks have resolved.
+// splitPromisedRoutedBatchByBatchMaxBytes splits unencoded items by standalone
+// estimates; encoded items stay whole even when oversized. Split chunks share
+// a fan-in done that fires in's done once, after all chunks have resolved.
 func splitPromisedRoutedBatchByBatchMaxBytes[W routedBatch[W]](in promised[W], batchMaxBytes int32) []promised[W] {
 	chunks := in.item.splitByMaxBytes(batchMaxBytes)
 	if len(chunks) <= 1 {

@@ -60,7 +60,7 @@ echo ""
 while true; do
   # Print some instructions on how to proceed.
   echo "The '${LAST_RELEASE_BRANCH}' branch has been merged to main. Please do the following:"
-  echo "1. Ensure VERSION is not changed (keep the same version as in main)."
+  echo "1. Ensure VERSION has the release branch's version, so that main reports the latest release."
   echo "2. Fix any conflict."
   echo "3. Clean up CHANGELOG.md: incoming entries from release branch should be under proper release version. There may be duplicate entries already."
   echo "4. Run 'git commit'."

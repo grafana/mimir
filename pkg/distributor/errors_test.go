@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/gogo/status"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/ingest"
+	"github.com/grafana/mimir/pkg/util/globalerror"
 )
 
 func TestNewReplicasNotMatchError(t *testing.T) {
@@ -84,6 +86,13 @@ func TestNewValidationError(t *testing.T) {
 	checkDistributorError(t, wrappedErr, mimirpb.ERROR_CAUSE_BAD_DATA)
 }
 
+func TestNewTenantMetadataTooLongError(t *testing.T) {
+	err := newTenantMetadataTooLongError(60, 59)
+	assert.EqualError(t, err, "the request has been rejected because the tenant metadata is 60 bytes long, but it can be at most 59 bytes long when read compartments are enabled (err-mimir-tenant-metadata-too-long)")
+	checkDistributorError(t, err, mimirpb.ERROR_CAUSE_BAD_DATA)
+	assert.True(t, errors.As(err, &validationError{}))
+}
+
 func TestNewIngestionRateError(t *testing.T) {
 	limit := 10.0
 	burst := 10
@@ -113,6 +122,9 @@ func TestNewRequestRateError(t *testing.T) {
 	assert.Error(t, err)
 	assert.EqualError(t, err, expectedErrorMsg)
 	checkDistributorError(t, err, mimirpb.ERROR_CAUSE_REQUEST_RATE_LIMITED)
+	// Ingester overload shares this cause, so the ruler relies on this error ID to classify
+	// tenant request-rate rejections as client errors.
+	assert.Contains(t, err.Error(), strings.TrimSpace(globalerror.RequestRateLimited.Message("")))
 
 	anotherErr := newRequestRateLimitedError(20, 20)
 	assert.NotErrorIs(t, err, anotherErr)

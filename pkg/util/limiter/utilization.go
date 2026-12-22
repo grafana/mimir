@@ -206,19 +206,22 @@ func (l *UtilizationBasedLimiter) compute(nowFn func() time.Time) (currCPUUtil f
 		reason = "cpu"
 	}
 
-	enable := reason != ""
-	prevEnable := l.limitingReason.Load() != ""
-	if enable == prevEnable {
-		// No change
+	prevReason := l.limitingReason.Load()
+	if reason == prevReason {
 		return
 	}
+	enable := reason != ""
 
 	logger := l.logger
 	if l.cpuSamples != nil {
 		// Log also the CPU samples the CPU load EWMA is based on
 		logger = log.WithSuffix(logger, "source_samples", l.cpuSamples.String())
 	}
-	if enable {
+	if enable && prevReason != "" {
+		level.Info(logger).Log("msg", "changing resource utilization based limiting reason",
+			"reason", reason, "previous_reason", prevReason, "memory_limit", formatMemoryLimit(l.memoryLimit), "memory_utilization", formatMemory(currHeapSize),
+			"cpu_limit", formatCPULimit(l.cpuLimit), "cpu_utilization", formatCPU(currCPUUtil))
+	} else if enable {
 		level.Info(logger).Log("msg", "enabling resource utilization based limiting",
 			"reason", reason, "memory_limit", formatMemoryLimit(l.memoryLimit), "memory_utilization", formatMemory(currHeapSize),
 			"cpu_limit", formatCPULimit(l.cpuLimit), "cpu_utilization", formatCPU(currCPUUtil))

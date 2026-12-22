@@ -426,7 +426,8 @@ type lockCountingMap struct {
 	locks int
 }
 
-func (m *lockCountingMap) Lock() {
+// Checklocks models Map.Lock but does not accept tenantshard.Map as an annotated guard.
+func (m *lockCountingMap) Lock() { // +checklocksignore
 	m.locks++
 	m.Map.Lock()
 }

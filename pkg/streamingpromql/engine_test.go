@@ -1570,6 +1570,7 @@ func TestInfoFunction_FetchMatchers(t *testing.T) {
 
 // matcherCapturingQueryable records the matchers of each Select call, sorted, as strings.
 type matcherCapturingQueryable struct {
+	mtx              sync.Mutex
 	capturedMatchers [][]string
 	inner            storage.Queryable
 }
@@ -1602,13 +1603,87 @@ func (q *matcherCapturingQuerier) Select(ctx context.Context, sortSeries bool, h
 		captured = append(captured, m.String())
 	}
 	slices.Sort(captured)
+	q.queryable.mtx.Lock()
 	q.queryable.capturedMatchers = append(q.queryable.capturedMatchers, captured)
+	q.queryable.mtx.Unlock()
 
 	return q.inner.Select(ctx, sortSeries, hints, matchers...)
 }
 
 func (q *matcherCapturingQuerier) Close() error {
 	return q.inner.Close()
+}
+
+func TestInfoFunction_EagerLoadSelectors(t *testing.T) {
+	// Include a non-info metric on the same (job, instance) so a negative-only __name__ info
+	// selector would falsely enrich from it if DataLabelSelector eagerly loaded without the
+	// synthetic __name__=~".+_info" matcher.
+	storage := promqltest.LoadedStorage(t, `
+		load 1m
+			metric{job="a", instance="x"} 1
+			other_metric{job="a", instance="x", extra="not_info"} 1
+			target_info{job="a", instance="x", data="1"} 1
+			target_info{job="b", instance="y", data="2"} 1
+			build_info{job="a", instance="x", version="v1"} 1
+	`)
+	t.Cleanup(func() { require.NoError(t, storage.Close()) })
+
+	opts := NewTestEngineOpts()
+	opts.EagerLoadSelectors = true
+	planner, err := NewQueryPlanner(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
+	require.NoError(t, err)
+	engine, err := NewEngine(opts, stats.NewQueryMetrics(nil), planner)
+	require.NoError(t, err)
+
+	testCases := map[string]struct {
+		expr               string
+		expectedInfoSelect []string
+		expectedLabels     []labels.Labels
+	}{
+		"negative __name__ info selector keeps synthetic info name matcher and ignores non-info metrics": {
+			expr:               `info(metric{job="a"}, {__name__!="target_info"})`,
+			expectedInfoSelect: []string{`__name__!="target_info"`, `__name__=~".+_info"`, `instance="x"`, `job="a"`},
+			expectedLabels:     []labels.Labels{labels.FromStrings("__name__", "metric", "instance", "x", "job", "a", "version", "v1")},
+		},
+		"default target_info selector still narrows by inner identifying labels": {
+			expr:               `info(metric{job="a"})`,
+			expectedInfoSelect: []string{`__name__="target_info"`, `instance="x"`, `job="a"`},
+			expectedLabels:     []labels.Labels{labels.FromStrings("__name__", "metric", "data", "1", "instance", "x", "job", "a")},
+		},
+		"skips querying info series when first argument matches nothing": {
+			expr:               `info(metric{job="nonexistent"})`,
+			expectedInfoSelect: nil,
+			expectedLabels:     []labels.Labels{},
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			queryable := &matcherCapturingQueryable{inner: storage}
+			q, err := engine.NewInstantQuery(t.Context(), lazyquery.NewLazyQueryable(queryable), nil, testCase.expr, timestamp.Time(0))
+			require.NoError(t, err)
+			defer q.Close()
+
+			res := q.Exec(t.Context())
+			require.NoError(t, res.Err)
+
+			vec, err := res.Vector()
+			require.NoError(t, err)
+			actualLabels := make([]labels.Labels, 0, len(vec))
+			for _, sample := range vec {
+				actualLabels = append(actualLabels, sample.Metric)
+			}
+			require.Equal(t, testCase.expectedLabels, actualLabels)
+
+			require.NotEmpty(t, queryable.capturedMatchers, "expected a select for the first argument")
+			infoSelects := queryable.capturedMatchers[1:]
+			if testCase.expectedInfoSelect == nil {
+				require.Empty(t, infoSelects, "expected no select for info series")
+			} else {
+				require.Equal(t, [][]string{testCase.expectedInfoSelect}, infoSelects, "select for info series")
+			}
+		})
+	}
 }
 
 func TestMemoryConsumptionLimit_SingleQueries(t *testing.T) {
@@ -2238,6 +2313,22 @@ func getHistogram(t *testing.T, reg *prometheus.Registry, name string) *dto.Hist
 	require.Len(t, m, 1)
 
 	return m[0].Histogram
+}
+
+func TestEngine_AcquireQuerySlot(t *testing.T) {
+	opts := NewTestEngineOpts()
+	tracker := &testQueryTracker{}
+	opts.ActiveQueryTracker = tracker
+	planner, err := NewQueryPlanner(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
+	require.NoError(t, err)
+	engine, err := NewEngine(opts, stats.NewQueryMetrics(nil), planner)
+	require.NoError(t, err)
+
+	release, err := engine.AcquireQuerySlot(t.Context(), "up")
+	require.NoError(t, err)
+	require.Equal(t, []trackedQuery{{expr: "up", stage: "cost-estimation"}}, tracker.queries)
+	release()
+	require.Equal(t, []trackedQuery{{expr: "up", stage: "cost-estimation", deleted: true}}, tracker.queries)
 }
 
 func TestActiveQueryTracker_SuccessfulQuery(t *testing.T) {
@@ -3519,9 +3610,9 @@ func TestHistogramAnnotations(t *testing.T) {
 			expectedInfoAnnotations: []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) (1:25)`},
 			expectedInfoAnnotationsDelayedNameRemovalEnabled:                []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) for metric name "series" (1:25)`},
 			expectedInfoAnnotationsPrometheus:                               []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile), from buckets 1 to +Inf, with a max diff of 1, over 1 samples from 1970-01-01T00:01:00Z to 1970-01-01T00:01:00Z (1:25)`},
-			expectedInfoAnnotationsPrometheusRange:                          []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile), from buckets 1 to +Inf, with a max diff of 1, over 10 samples from 1970-01-01T00:01:00Z to 1970-01-01T00:03:00Z (1:25)`},
+			expectedInfoAnnotationsPrometheusRange:                          []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile), from buckets 1 to +Inf, with a max diff of 1, over 3 samples from 1970-01-01T00:01:00Z to 1970-01-01T00:03:00Z (1:25)`},
 			expectedInfoAnnotationsDelayedNameRemovalEnabledPrometheus:      []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) for metric name "series", from buckets 1 to +Inf, with a max diff of 1, over 1 samples from 1970-01-01T00:01:00Z to 1970-01-01T00:01:00Z (1:25)`},
-			expectedInfoAnnotationsDelayedNameRemovalEnabledPrometheusRange: []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) for metric name "series", from buckets 1 to +Inf, with a max diff of 1, over 10 samples from 1970-01-01T00:01:00Z to 1970-01-01T00:03:00Z (1:25)`},
+			expectedInfoAnnotationsDelayedNameRemovalEnabledPrometheusRange: []string{`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) for metric name "series", from buckets 1 to +Inf, with a max diff of 1, over 3 samples from 1970-01-01T00:01:00Z to 1970-01-01T00:03:00Z (1:25)`},
 			skipComparingAnnotationsWithPrometheus:                          true,
 		},
 		"both mixed classic+native histogram and invalid quantile warnings": {
@@ -6416,6 +6507,7 @@ func TestEvaluationStatsReportsRootQueryID(t *testing.T) {
 			require.NoError(t, res.Err)
 
 			require.Contains(t, logs.String(), `msg="evaluation stats"`)
+			require.NotContains(t, logs.String(), "remoteResponse")
 
 			if withRootQueryID {
 				require.Contains(t, logs.String(), "root_query_id="+rootQueryID)

@@ -315,18 +315,17 @@ func (c *Config) Validate(log log.Logger) error {
 				return fmt.Errorf("when compartments are enabled, -ingest-storage.kafka.topic must contain the %q placeholder for the distributor and query-frontend", compartments.ReadCompartmentIDPlaceholder)
 			}
 		}
-		// The ingester consumes its partition from every write compartment's Kafka cluster, and the
-		// query-frontend monitors the last produced offsets of every write compartment's Kafka cluster,
-		// both resolving each configured address per write compartment. With more than one write
-		// compartment and an address without the placeholder, every compartment resolves to the same
-		// cluster: the ingester would consume each partition once per write compartment and duplicate
-		// samples, and the query-frontend would monitor the same cluster repeatedly. A single write
-		// compartment (or other components, like the distributor, that target just one cluster) doesn't
-		// need the placeholder.
-		if (c.isIngesterEnabled() || c.isQueryFrontendEnabled()) && c.Compartments.Write.NumCompartments > 1 {
+		// The ingester, the block-builder and the block-builder-scheduler consume each partition from every write
+		// compartment's Kafka cluster, and the query-frontend monitors the last produced offsets of every write
+		// compartment's Kafka cluster, all resolving each configured address per write compartment. With more
+		// than one write compartment and an address without the placeholder, every compartment resolves to the
+		// same cluster: the consumers would consume each partition once per write compartment and duplicate
+		// samples, and the query-frontend would monitor the same cluster repeatedly. A single write compartment
+		// (or other components, like the distributor, that target just one cluster) doesn't need the placeholder.
+		if (c.isIngesterEnabled() || c.isQueryFrontendEnabled() || c.isModuleExplicitlyTargeted(BlockBuilder) || c.isModuleExplicitlyTargeted(BlockBuilderScheduler)) && c.Compartments.Write.NumCompartments > 1 {
 			for _, addr := range c.IngestStorage.KafkaConfig.Address {
 				if !strings.Contains(addr, compartments.WriteCompartmentIDPlaceholder) {
-					return fmt.Errorf("when compartments are enabled with more than one write compartment, every -ingest-storage.kafka.address must contain the %q placeholder for the ingester and query-frontend", compartments.WriteCompartmentIDPlaceholder)
+					return fmt.Errorf("when compartments are enabled with more than one write compartment, every -ingest-storage.kafka.address must contain the %q placeholder for the ingester, query-frontend, block-builder and block-builder-scheduler", compartments.WriteCompartmentIDPlaceholder)
 				}
 			}
 		}
@@ -340,6 +339,14 @@ func (c *Config) Validate(log log.Logger) error {
 				return fmt.Errorf("when compartments are enabled, the blocks storage bucket name must end with the %q placeholder for the querier", compartments.ReadCompartmentIDPlaceholder)
 			}
 		}
+		if c.isRulerEnabled() && c.Ruler.QueryFrontend.Address == "" {
+			return errors.New("when compartments are enabled, the ruler requires remote rule evaluation: set -ruler.query-frontend.address")
+		}
+		if c.isRulerEnabled() && c.rulerLocalWritesEnabled() {
+			return errors.New("when compartments are enabled, the ruler requires remote rule result writes: set -ruler.distributor.address")
+		}
+	} else if c.IngestStorage.KafkaConfig.Overrides.Configured() {
+		return errors.New("the -ingest-storage.kafka.overrides.* settings require compartments to be enabled")
 	}
 	if c.isIngesterEnabled() {
 		if !c.IngestStorage.Enabled && !c.Ingester.PushGrpcMethodEnabled {
@@ -349,7 +356,7 @@ func (c *Config) Validate(log log.Logger) error {
 	if err := c.MemberlistKV.Validate(); err != nil {
 		return errors.Wrap(err, "invalid memberlist config")
 	}
-	if err := c.BlocksStorage.Validate(c.Ingester.ActiveSeriesMetrics); err != nil {
+	if err := c.BlocksStorage.Validate(c.Ingester.ActiveSeriesMetrics, c.Compartments); err != nil {
 		return errors.Wrap(err, "invalid TSDB config")
 	}
 	if err := c.Distributor.Validate(c.LimitsConfig, c.Compartments); err != nil {
@@ -519,19 +526,38 @@ func (c *Config) isUsageTrackerEnabled() bool {
 func (c *Config) validateBucketConfigs() error {
 	errs := multierror.New()
 
+	// With compartments, the blocks bucket name is a template: each read compartment uses its own bucket, after
+	// the placeholder is replaced and the bucket name mappings are applied. Validate against each of them.
+	blocksBucketCfgs := []bucket.Config{c.BlocksStorage.Bucket}
+	if c.Compartments.Enabled && c.Compartments.Validate() == nil && strings.Contains(c.BlocksStorage.Bucket.BucketName(), compartments.ReadCompartmentIDPlaceholder) {
+		blocksBucketCfgs = blocksBucketCfgs[:0]
+		for readCompartmentID := range c.Compartments.Read.NumCompartments {
+			blocksBucketCfgs = append(blocksBucketCfgs, c.BlocksStorage.ReadCompartmentBucketConfig(readCompartmentID))
+		}
+	}
+
+	validateAgainstBlocksBuckets := func(cfg bucket.Config) error {
+		for _, blocksBucketCfg := range blocksBucketCfgs {
+			if err := validateBucketConfig(cfg, blocksBucketCfg); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	// Validate alertmanager bucket config.
 	if c.isAlertManagerEnabled() && c.AlertmanagerStorage.Backend != alertstorelocal.Name {
-		errs.Add(errors.Wrap(validateBucketConfig(c.AlertmanagerStorage.Config, c.BlocksStorage.Bucket), "alertmanager storage"))
+		errs.Add(errors.Wrap(validateAgainstBlocksBuckets(c.AlertmanagerStorage.Config), "alertmanager storage"))
 	}
 
 	// Validate ruler bucket config.
 	if c.isRulerEnabled() && c.RulerStorage.Backend != rulestore.BackendLocal {
-		errs.Add(errors.Wrap(validateBucketConfig(c.RulerStorage.Config, c.BlocksStorage.Bucket), "ruler storage"))
+		errs.Add(errors.Wrap(validateAgainstBlocksBuckets(c.RulerStorage.Config), "ruler storage"))
 	}
 
 	// Validate usage tracker snapshots bucket config.
 	if c.isUsageTrackerEnabled() && c.UsageTracker.SnapshotsStorage.Backend != bucket.Filesystem {
-		errs.Add(errors.Wrap(validateBucketConfig(c.UsageTracker.SnapshotsStorage, c.BlocksStorage.Bucket), "usage-tracker snapshots storage"))
+		errs.Add(errors.Wrap(validateAgainstBlocksBuckets(c.UsageTracker.SnapshotsStorage), "usage-tracker snapshots storage"))
 	}
 
 	return errs.Err()

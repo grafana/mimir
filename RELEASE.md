@@ -51,16 +51,44 @@ The process formally starts with the initial pre-release, but some preparations 
   This is typically done at Grafana Labs.
 - If regressions or critical bugs are detected, they need to get fixed before cutting a new pre-release (called `-rc.1`, `-rc.2`, etc.).
 
-See the next section for details on cutting an individual release.
+See [How to cut an individual minor release](#how-to-cut-an-individual-minor-release).
 
-## How to cut an individual release
+Patch releases are done on an ad-hoc basis as required for bug and CVE fixes
+and are not necessarily handled by the release shepherd.
+The patch release process is simpler -
+see [How to cut an individual patch release](#how-to-cut-an-individual-patch-release)
 
-### Release issue template
+## Branch management and versioning strategy
 
-The quick and easy way to create a GitHub issue using the following template and follow the instructions from the issue itself.
-If something is not clear, you can get back to this document to learn more about the process.
+We use [Semantic Versioning](https://semver.org/).
 
-> **Note:** Branches with `release-` prefix in the name are protected, use some different branch name for making your PRs, for example `my/release-notes`.
+We maintain a separate branch for each minor release, named `release-<major>.<minor>`, e.g. `release-1.1`, `release-2.0`.
+
+The preferred flow is to merge new features and changes into the `main` branch
+and to merge bug fixes into the latest release branch.
+Bug fixes are then merged into `main` from the latest release branch.
+The `main` branch should always contain all commits from the latest release branch.
+
+In practice, bug fixes may end up in `main` first.
+Big fixes which also affect a current release must also be backported to the release branch.
+This process can be assisted by a GitHub action - see [Cherry-picking changes into release branch](#cherry-picking-changes-into-release-branch).
+
+> **Note:** Branches with the `release-` prefix in the name are protected.
+> Use an unprotected branch name pattern for making your PRs, e.g. `mygithubuser/release-notes` or `patch-release-<major>.<minor>.<patch>`.
+
+## How to cut an individual minor release
+
+### Minor release issue template
+
+<details>
+<summary>
+Expand here to view the markdown for the minor release checklist template.
+
+Create a Github Issue using the template and follow the steps.
+
+Refer back to this document if further in-depth information is desired.
+
+</summary>
 
 ````markdown
 ### Publish the release candidate
@@ -99,7 +127,7 @@ If something is not clear, you can get back to this document to learn more about
     ./tools/release/tag-release.sh
     ```
   - [ ] Wait until the CI pipeline succeeds
-    - [ ] Review the GitHub pre-release published by CI
+    - [ ] Verify that the GitHub release has been created with the binaries, the DEB and RPM packages, and the changelog section.
   - [ ] [Merge the release branch release-<version> into main](https://github.com/grafana/mimir/blob/main/RELEASE.md#merging-release-branch-into-main)
     ```bash
     ./tools/release/create-pr-to-merge-release-branch-to-main.sh
@@ -148,18 +176,7 @@ If something is not clear, you can get back to this document to learn more about
   - [ ] Publish the `mimir-distributed` Helm chart. Follow the instructions in [Release process for a final release](https://github.com/grafana/mimir/blob/main/operations/helm/charts/mimir-distributed/RELEASE.md#release-process-for-a-final-release)
 ````
 
-### Branch management and versioning strategy
-
-We use [Semantic Versioning](https://semver.org/).
-
-We maintain a separate branch for each minor release, named `release-<major>.<minor>`, e.g. `release-1.1`, `release-2.0`.
-
-The usual flow is to merge new features and changes into the `main` branch and to merge bug fixes into the latest release branch.
-Bug fixes are then merged into `main` from the latest release branch.
-The `main` branch should always contain all commits from the latest release branch.
-As long as `main` hasn't deviated significantly from the release branch, new commits can also go to `main`, followed by cherry-picking them back into the release branch. See [Cherry-picking changes into release branch](#cherry-picking-changes-into-release-branch).
-
-Maintaining the release branches for older minor releases happens on a best effort basis.
+</details>
 
 ### Show that a release is in progress
 
@@ -260,7 +277,7 @@ To publish a stable release:
 1. Do not change the release branch directly; make a PR to the `release-X.Y` branch with VERSION and any CHANGELOG changes.
    1. Ensure the `VERSION` file has **no** `-rc.X` suffix
    1. Update the Mimir version in the following locations:
-      - `operations/mimir/images.libsonnet` (`_images.mimir` and `_images.query_tee` fields)
+      - `operations/mimir/images.libsonnet` (`_images.mimir`, `_images.query_tee` and `_images.mimirtool` fields)
       - `operations/mimir-rules-action/Dockerfile` (`grafana/mimirtool` image tag)
    1. Update Jsonnet tests: `make build-jsonnet-tests`
    1. Commit updated tests
@@ -288,7 +305,80 @@ To publish a stable release:
       1. Click "Revisions" tab
       1. Click "Upload new revision" and upload the updated `.json`
 
-### How to tag a release
+## How to cut an individual patch release
+
+Patch releases typically contain only dependency version bumps, Go version updates, or minor fixes in Mimir
+to address bugs or CVEs.
+The patch release process is be simplified in order to expedite the release fixes for CVEs.
+
+### Patch release issue template
+
+<details>
+<summary>
+Expand here to view the markdown for the patch release checklist template.
+
+Create a Github Issue using the template and follow the steps.
+
+Refer back to [How to cut an individual minor release](#how-to-cut-an-individual-patch-release)
+in this document if further in-depth information is desired;
+this patch process is a subset of the steps for the minor release process.
+
+</summary>
+
+````markdown
+**Prepare**
+
+- [ ] Update `CHANGELOG.md`. It is important to keep the changelog updated across all current release branches.
+      This is typically done with a PR to `main`, which is then backported to the release branches,
+      but any order is acceptable as long as `main` and all current release branches receive the changes.
+  - [ ] Run `./tools/release/check-changelog.sh LAST-RELEASE-TAG...main` and add missing PRs to CHANGELOG
+  - [ ] Ensure CHANGELOG entries are [sorted by type](https://github.com/grafana/mimir/blob/main/docs/internal/contributing/README.md#changelog)
+  - [ ] Add a new section for the new patch release titled `## <major>.<minor>.<patch>`.
+        The `## main / unreleased` section at the top will be blank after moving the change list to the patch release.
+  - [ ] Merge the PR after approval and ensure changes are applied to all current release branches.
+- [ ] Run `./tools/release/notify-changelog-cut.sh CHANGELOG.md`
+- [ ] Create a branch from the current minor release branch (`release-<major>.<minor>`).
+      The `release-` branch prefix is reserved, but patterns such as `patch-release-<major>.<minor>.<patch>` work.
+- [ ] Update all version tags in the `release-<version>` branch with a find and replace.
+      Some files to check:
+  - [ ] VERSION
+  - [ ] CHANGELOG
+  - [ ] `operations/mimir/images.libsonnet` (`_images.mimir`, `_images.query_tee` and `_images.mimirtool` fields)
+  - [ ] `operations/mimir-rules-action/Dockerfile` (`grafana/mimirtool` image tag)
+- [ ] Run `make build-jsonnet-tests`
+- [ ] Commit changes and merge the PR after approval
+
+**Publish**
+
+- [ ] [Tag the release](https://github.com/grafana/mimir/blob/main/RELEASE.md#how-to-tag-a-release)
+  ```bash
+  git checkout release-<version>
+  ./tools/release/tag-release.sh
+  ```
+- [ ] Wait until the CI pipeline succeeds
+- [ ] Verify that the GitHub release has been created with the binaries, the DEB and RPM packages, and the changelog section.
+- [ ] Verify that Docker Hub has `<major>.<minor>.<patch>` tags for `grafana/mimir`, `grafana/mimirtool` and `grafana/query-tee`, with amd64 and arm64 images.
+- [ ] Verify that `docker run --rm grafana/mimir:<major>.<minor>.<patch> -version` shows all correct versions: the Go version, Mimir version, and git revision.
+
+**Follow up**
+This cleanup is only required if the `main` branch has not already been updated
+with the latest CHANGELOG, version, and bug/security fix updates from the patched release branches.
+
+- [ ] [Merge the release branch release-<version> into main](https://github.com/grafana/mimir/blob/main/RELEASE.md#merging-release-branch-into-main)
+  ```bash
+  ./tools/release/create-pr-to-merge-release-branch-to-main.sh
+  ```
+  This prepares a PR into `main` branch.
+  On approval, merge with the `merge-approved-pr-branch-to-main.sh` script,
+  following the [instruction](https://github.com/grafana/mimir/blob/main/RELEASE.md#merging-release-branch-into-main)
+  to **merge the PR with a merge commit** (i.e. we DO NOT "Squash and merge" this one).
+````
+
+</details>
+
+## Git tools and workflows
+
+### How to Tag a Release
 
 **How to tag a release:**
 
@@ -318,24 +408,31 @@ In case the automated backport failed, follow the steps from grafanabot's commen
 
 ### Merging release branch into main
 
-To merge a release branch `release-X.Y` into `main`:
+Create a PR to merge the release branch `release-X.Y` into main. via a **PR with a merge commit**.
+This PR **must be merged with a merge commit**.
+Do not use the "Squash and merge" option.
 
-1. Create a PR to merge `release-X.Y` into `main` (_see below_)
-2. Once approved, merge the PR with a **Merge** commit through one of the following strategies:
-   - Temporarily enable "Allow merge commits" option in "Settings > Options"
-   - Locally merge the `merge-release-X.Y-to-main` branch into `main`, and push the changes to `main` back to GitHub. This doesn't break `main` branch protection, since the PR has been approved already, and it also doesn't require removing the protection.
-   - Using `tools/release/merge-approved-pr-branch-to-main.sh` script, which will do the merge and push automatically (in a safe way).
+This can be done with the scripts under `tools/release` in this repo (preferred), or manually.
 
-**How to create the PR using the script:**
+#### Option 1: release tools scripts
 
-```bash
-# Run the following script and follow the instructions:
-./tools/release/create-pr-to-merge-release-branch-to-main.sh
-```
+1. Run the script below and follow its instructions to create the PR:
+   ```bash
+   ./tools/release/create-pr-to-merge-release-branch-to-main.sh
+   ```
+   The script creates the `merge-release-X.Y-to-main` branch from `main` and merges `release-X.Y` into it.
+   Resolve any conflicts and ensure that the `VERSION` file has the version of the latest release branch.
+1. Run the script below with the branch name to merge the PR:
+   ```bash
+   ./tools/release/merge-approved-pr-branch-to-main.sh <merge-release-X.Y-to-main>
+   ```
+   The script merges the branch into `main` with a merge commit and pushes `main` to GitHub.
 
-**How to create the PR manually:**
+#### Option 2: manual merge
 
-- Create `merge-release-X.Y-to-main` branch **from the upstream `main` branch** locally
-- Merge the `release-X.Y` branch into your `merge-release-X.Y-to-main` branch and resolve conflicts
-  - Keep the `main`'s `VERSION` file contents
-- Make a PR for merging your `merge-release-X.Y-to-main` branch into `main`
+1. Create the `merge-release-X.Y-to-main` branch from the upstream `main` branch.
+1. Merge `release-X.Y` into it and resolve any conflicts.
+   Ensure that the `VERSION` file has the version of the latest release branch.
+1. Open a PR to merge `merge-release-X.Y-to-main` into `main`.
+1. After approval, merge `merge-release-X.Y-to-main` into `main` locally and push `main` to GitHub.
+   The branch protection on `main` allows this push because the PR is approved.

@@ -82,7 +82,7 @@ func (s *BlockBuilderScheduler) starting(_ context.Context) error {
 		if err != nil {
 			return fmt.Errorf("creating kafka reader: %w", err)
 		}
-		s.adminClients = []*kadm.Client{kadm.NewClient(kc)}
+		s.adminClients = []*kadm.Client{ingest.NewOffsetsAdminClient(kc)}
 		return nil
 	}
 
@@ -100,7 +100,7 @@ func (s *BlockBuilderScheduler) starting(_ context.Context) error {
 		if err != nil {
 			return fmt.Errorf("creating kafka reader for write compartment %d: %w", clusterID, err)
 		}
-		clients[clusterID] = kadm.NewClient(kc)
+		clients[clusterID] = ingest.NewOffsetsAdminClient(kc)
 	}
 	s.adminClients = clients
 	return nil

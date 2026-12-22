@@ -165,7 +165,7 @@ func TestRewrite(t *testing.T) {
 	require.NoError(t, err)
 
 	resultChunks := 0
-	for p := ir2.SortedPostings(all); p.Next(); {
+	for p := ir2.SortedPostings(ctx, all); p.Next(); {
 		var builder labels.ScratchBuilder
 		var chks []chunks.Meta
 

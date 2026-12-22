@@ -364,9 +364,9 @@ func (Codec) MergeResponse(responses ...Response) (Response, error) {
 // DecodeMetricsQueryRequest decodes a MetricsQueryRequest from an http request.
 func (c Codec) DecodeMetricsQueryRequest(_ context.Context, r *http.Request) (MetricsQueryRequest, error) {
 	switch {
-	case IsRangeQuery(r.URL.Path):
+	case IsRangeQuery(r.URL.Path), IsRangeQueryCost(r.URL.Path):
 		return c.decodeRangeQueryRequest(r)
-	case IsInstantQuery(r.URL.Path):
+	case IsInstantQuery(r.URL.Path), IsInstantQueryCost(r.URL.Path):
 		return c.decodeInstantQueryRequest(r)
 	default:
 		return nil, fmt.Errorf("unknown metrics query API endpoint %s", dskitlog.DropUnsafeChars(r.URL.Path))
@@ -395,7 +395,10 @@ func (c Codec) decodeRangeQueryRequest(r *http.Request) (MetricsQueryRequest, er
 		return nil, DecorateWithParamName(err, "query")
 	}
 
-	options := c.optionDecoder.DecodeOptions(r)
+	options, err := c.optionDecoder.DecodeOptions(r)
+	if err != nil {
+		return nil, apierror.New(apierror.TypeBadData, err.Error())
+	}
 
 	stats := reqValues.Get("stats")
 	explain := reqValues["explain"]
@@ -428,7 +431,10 @@ func (c Codec) decodeInstantQueryRequest(r *http.Request) (MetricsQueryRequest, 
 		return nil, DecorateWithParamName(err, "query")
 	}
 
-	options := c.optionDecoder.DecodeOptions(r)
+	options, err := c.optionDecoder.DecodeOptions(r)
+	if err != nil {
+		return nil, apierror.New(apierror.TypeBadData, err.Error())
+	}
 
 	stats := reqValues.Get("stats")
 	explain := reqValues["explain"]
@@ -948,7 +954,7 @@ func (c Codec) DecodeMetricsQueryResponse(ctx context.Context, r *http.Response,
 		case http.StatusServiceUnavailable:
 			return nil, apierror.New(apierror.TypeUnavailable, string(buf))
 		case http.StatusTooManyRequests:
-			return nil, apierror.New(apierror.TypeTooManyRequests, string(buf))
+			return nil, apierror.New(apierror.TypeTooManyRequests, string(buf)).WithRetryAfterFromConfig()
 		case http.StatusRequestEntityTooLarge:
 			return nil, apierror.New(apierror.TypeTooLargeEntry, string(buf))
 		default:
@@ -1009,7 +1015,7 @@ func (c Codec) DecodeLabelsSeriesQueryResponse(ctx context.Context, r *http.Resp
 		case http.StatusServiceUnavailable:
 			return nil, apierror.New(apierror.TypeUnavailable, string(buf))
 		case http.StatusTooManyRequests:
-			return nil, apierror.New(apierror.TypeTooManyRequests, string(buf))
+			return nil, apierror.New(apierror.TypeTooManyRequests, string(buf)).WithRetryAfterFromConfig()
 		case http.StatusRequestEntityTooLarge:
 			return nil, apierror.New(apierror.TypeTooLargeEntry, string(buf))
 		default:

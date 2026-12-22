@@ -40,6 +40,7 @@ import (
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/streamingpromql"
 	"github.com/grafana/mimir/pkg/streamingpromql/compat"
+	"github.com/grafana/mimir/pkg/streamingpromql/optimize/plan/remoteexec"
 	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
 	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/chunkinfologger"
@@ -742,6 +743,10 @@ func (m multiTenantMockLimits) ResultsCacheTTLForLabelsQuery(userID string) time
 	return m.byTenant[userID].resultsCacheTTLForLabelsQuery
 }
 
+func (m multiTenantMockLimits) MetadataDefaultTimeRange(userID string) time.Duration {
+	return m.byTenant[userID].metadataDefaultTimeRange
+}
+
 func (m multiTenantMockLimits) ResultsCacheTTLForErrors(userID string) time.Duration {
 	return m.byTenant[userID].resultsCacheTTLForErrors
 }
@@ -823,6 +828,7 @@ type mockLimits struct {
 	resultsCacheOutOfOrderWindowTTL       time.Duration
 	resultsCacheTTLForCardinalityQuery    time.Duration
 	resultsCacheTTLForLabelsQuery         time.Duration
+	metadataDefaultTimeRange              time.Duration
 	resultsCacheTTLForErrors              time.Duration
 	resultsCacheForUnalignedQueryEnabled  bool
 	enabledPromQLExperimentalFunctions    []string
@@ -922,6 +928,10 @@ func (m mockLimits) LimitedQueries(userID string) []validation.LimitedQuery {
 
 func (m mockLimits) ResultsCacheTTLForLabelsQuery(string) time.Duration {
 	return m.resultsCacheTTLForLabelsQuery
+}
+
+func (m mockLimits) MetadataDefaultTimeRange(string) time.Duration {
+	return m.metadataDefaultTimeRange
 }
 
 func (m mockLimits) ResultsCacheForUnalignedQueryEnabled(string) bool {
@@ -1677,6 +1687,75 @@ func TestEngineQueryRequestRoundTripperHandler_ClosesQueryOnError(t *testing.T) 
 	}
 }
 
+// TestEngineQueryRequestRoundTripperHandler_SelectorFreeInfoQuery verifies that info() queries
+// whose first argument has no metric selectors after optimization and produces no job/instance
+// labels succeed when evaluated locally on the query-frontend with eager selector loading enabled.
+func TestEngineQueryRequestRoundTripperHandler_SelectorFreeInfoQuery(t *testing.T) {
+	opts := streamingpromql.NewTestEngineOpts()
+	// Mirror the production query-frontend engine: selectors are eagerly loaded and statically
+	// empty expressions are removed before remote execution planning runs.
+	opts.EagerLoadSelectors = true
+	opts.EnableRemoveStaticallyEmptyExpressions = true
+
+	planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+	require.NoError(t, err)
+	planner.RegisterQueryPlanOptimizationPass(remoteexec.NewOptimizationPass())
+
+	// Intentionally omit RegisterRemoteExecutionMaterializers: if remoteexec wrapped a case in a
+	// RemoteExecutionGroup instead of leaving it to evaluate locally, execution would fail here
+	// instead of silently bypassing the local path under test.
+	engine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(nil), planner)
+	require.NoError(t, err)
+
+	// Keep the handler's default unqueryableQueryable so any attempt by DataLabelSelector.Prepare()
+	// to query storage eagerly fails with errShouldNeverBeQueried.
+	handler := NewEngineQueryRequestRoundTripperHandler(engine, newTestCodec(), false, log.NewNopLogger())
+
+	queryTimeMs := util.TimeToMillis(end)
+	expectedResp := &PrometheusResponse{
+		Status: statusSuccess,
+		Data: &PrometheusData{
+			ResultType: model.ValVector.String(),
+			Result: []SampleStream{
+				{
+					Labels: []mimirpb.LabelAdapter{},
+					Samples: []mimirpb.FloatSample{
+						{TimestampMs: queryTimeMs, Value: 1},
+					},
+				},
+			},
+		},
+		Warnings: []string{},
+		Infos:    []string{},
+	}
+
+	testCases := map[string]struct {
+		expr string
+	}{
+		"selector-free first argument": {
+			expr: `info(vector(1))`,
+		},
+		"first argument simplified to selector-free by optimization": {
+			expr: `info(metric{a="1", a="2"} or vector(1))`,
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			t.Logf("query: %s", tc.expr)
+			req := NewPrometheusInstantQueryRequest("/", nil, queryTimeMs, lookbackDelta, parseQuery(t, tc.expr), requestoptions.Options{}, nil, "", nil)
+
+			resp, err := handler.Do(t.Context(), req)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			defer resp.Close()
+
+			promResp, ok := resp.GetPrometheusResponse()
+			require.True(t, ok)
+			require.Equal(t, expectedResp, promResp)
+		})
+	}
+}
+
 type contextCapturingStorage struct {
 	inner storage.Storage
 	ctx   context.Context
@@ -1733,6 +1812,7 @@ func TestConvertToAPIError(t *testing.T) {
 		expectedType      apierror.Type
 		expectedStatus    int
 		expectedErrorText string
+		expectedHint      apierror.RetryHint
 	}{
 		"limit error with internal fallback is classified as an execution error": {
 			// engine.NewRangeQuery() failures use apierror.TypeInternal as their fallback, but a
@@ -1757,6 +1837,14 @@ func TestConvertToAPIError(t *testing.T) {
 			expectedStatus:    http.StatusBadRequest,
 			expectedErrorText: "invalid request",
 		},
+		"wrapped API error keeps its retry hint": {
+			err:               fmt.Errorf("expanding series: %w", apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfterFromConfig()),
+			fallbackType:      apierror.TypeInternal,
+			expectedType:      apierror.TypeTooManyRequests,
+			expectedStatus:    http.StatusTooManyRequests,
+			expectedErrorText: "too many outstanding requests",
+			expectedHint:      apierror.RetryAfterFromConfig{},
+		},
 		"unclassifiable error falls back to the caller's type": {
 			err:               errors.New("something went wrong"),
 			fallbackType:      apierror.TypeInternal,
@@ -1775,6 +1863,7 @@ func TestConvertToAPIError(t *testing.T) {
 			require.Equal(t, testCase.expectedType, apiErr.Type)
 			require.Equal(t, testCase.expectedStatus, apiErr.StatusCode())
 			require.Equal(t, testCase.expectedErrorText, apiErr.Message)
+			require.Equal(t, testCase.expectedHint, apierror.RetryHintFromError(err))
 		})
 	}
 }

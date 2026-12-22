@@ -47,6 +47,32 @@ func TestSeriesRefHistory(t *testing.T) {
 	require.False(t, found)
 }
 
+type nonPrometheusTestEngine struct {
+	tenantEngine
+}
+
+func (nonPrometheusTestEngine) Head() engineHead {
+	return struct{ engineHead }{}
+}
+
+func TestIngester_LabelChurnUnsupportedEngine(t *testing.T) {
+	db := &userTSDB{db: nonPrometheusTestEngine{}}
+	i := &Ingester{
+		cfg:   Config{LabelChurnEnabled: true},
+		tsdbs: map[string]*userTSDB{userID: db},
+	}
+
+	require.NotPanics(t, func() { i.recordLabelChurnSeriesRefs(time.Now()) })
+	require.NoError(t, db.generateHeadStatistics())
+
+	req := httptest.NewRequest(http.MethodGet, "/ingester/tsdb/"+userID+"/label_churn.json", nil)
+	req = mux.SetURLVars(req, map[string]string{"tenant": userID})
+	rec := httptest.NewRecorder()
+	i.LabelChurnHandler(rec, req)
+	require.Equal(t, http.StatusNotImplemented, rec.Code)
+	require.Contains(t, rec.Body.String(), errLabelChurnUnsupportedEngine.Error())
+}
+
 func TestIngester_LabelChurn(t *testing.T) {
 	const userID = "test"
 	ctx := user.InjectOrgID(context.Background(), userID)
@@ -96,7 +122,7 @@ func TestIngester_LabelChurn(t *testing.T) {
 	db := i.getTSDB(userID)
 
 	router := mux.NewRouter()
-	router.HandleFunc("/ingester/label_churn/{tenant}", i.LabelChurnHandler)
+	router.HandleFunc("/ingester/tsdb/{tenant}/label_churn.json", i.LabelChurnHandler)
 	serveLabelChurn := func(path string) *httptest.ResponseRecorder {
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
@@ -117,8 +143,9 @@ func TestIngester_LabelChurn(t *testing.T) {
 	})
 
 	t.Run("the handler returns the scores as JSON", func(t *testing.T) {
-		recorder := serveLabelChurn("/ingester/label_churn/test?lookback=30m&limit=1")
+		recorder := serveLabelChurn("/ingester/tsdb/test/label_churn.json?lookback=30m&limit=1")
 		require.Equal(t, http.StatusOK, recorder.Code)
+		require.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
 
 		var handlerResponse labelChurnResponse
 		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &handlerResponse))
@@ -127,10 +154,10 @@ func TestIngester_LabelChurn(t *testing.T) {
 
 	t.Run("the handler rejects invalid requests", func(t *testing.T) {
 		for path, expectedStatus := range map[string]int{
-			"/ingester/label_churn/test?lookback=abc": http.StatusBadRequest,
-			"/ingester/label_churn/test?limit=-1":     http.StatusBadRequest,
-			"/ingester/label_churn/other-tenant":      http.StatusNotFound,
-			"/ingester/label_churn/test?lookback=1s":  http.StatusServiceUnavailable,
+			"/ingester/tsdb/test/label_churn.json?lookback=abc": http.StatusBadRequest,
+			"/ingester/tsdb/test/label_churn.json?limit=-1":     http.StatusBadRequest,
+			"/ingester/tsdb/other-tenant/label_churn.json":      http.StatusNotFound,
+			"/ingester/tsdb/test/label_churn.json?lookback=1s":  http.StatusServiceUnavailable,
 		} {
 			require.Equal(t, expectedStatus, serveLabelChurn(path).Code, path)
 		}
@@ -157,7 +184,7 @@ func TestIngester_LabelChurn(t *testing.T) {
 
 	t.Run("the handler rejects requests when label churn detection is disabled", func(t *testing.T) {
 		recorder := httptest.NewRecorder()
-		(&Ingester{}).LabelChurnHandler(recorder, httptest.NewRequest(http.MethodGet, "/ingester/label_churn/test", nil))
+		(&Ingester{}).LabelChurnHandler(recorder, httptest.NewRequest(http.MethodGet, "/ingester/tsdb/test/label_churn.json", nil))
 		require.Equal(t, http.StatusNotFound, recorder.Code)
 		require.Contains(t, recorder.Body.String(), errLabelChurnDisabled.Error())
 	})

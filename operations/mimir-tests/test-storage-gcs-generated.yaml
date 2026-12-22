@@ -533,7 +533,7 @@ spec:
         env:
         - name: GOMAXPROCS
           value: "8"
-        image: grafana/mimir:3.2.4
+        image: grafana/mimir:3.2.7
         imagePullPolicy: IfNotPresent
         name: distributor
         ports:
@@ -554,7 +554,7 @@ spec:
             memory: 4Gi
           requests:
             cpu: "2"
-            ephemeral-storage: 50Mi
+            ephemeral-storage: 128Mi
             memory: 2Gi
         volumeMounts:
         - mountPath: /etc/mimir
@@ -599,7 +599,7 @@ spec:
         - -activity-tracker.filepath=/active-query-tracker/activity.log
         - -blocks-storage.bucket-store.metadata-cache.backend=memcached
         - -blocks-storage.bucket-store.metadata-cache.memcached.addresses=dnssrvnoa+memcached-metadata.default.svc.cluster.local.:11211
-        - -blocks-storage.bucket-store.metadata-cache.memcached.max-async-concurrency=50
+        - -blocks-storage.bucket-store.metadata-cache.memcached.max-async-concurrency=16
         - -blocks-storage.bucket-store.metadata-cache.memcached.max-item-size=1048576
         - -blocks-storage.bucket-store.sync-dir=/data/tsdb
         - -blocks-storage.bucket-store.sync-interval=15m
@@ -632,7 +632,7 @@ spec:
         env:
         - name: GOMAXPROCS
           value: "5"
-        image: grafana/mimir:3.2.4
+        image: grafana/mimir:3.2.7
         imagePullPolicy: IfNotPresent
         name: querier
         ports:
@@ -653,7 +653,7 @@ spec:
             memory: 24Gi
           requests:
             cpu: "1"
-            ephemeral-storage: 50Mi
+            ephemeral-storage: 128Mi
             memory: 12Gi
         volumeMounts:
         - mountPath: /etc/mimir
@@ -721,7 +721,7 @@ spec:
         - -shutdown-delay=90s
         - -target=query-frontend
         - -usage-stats.installation-mode=jsonnet
-        image: grafana/mimir:3.2.4
+        image: grafana/mimir:3.2.7
         imagePullPolicy: IfNotPresent
         name: query-frontend
         ports:
@@ -740,7 +740,7 @@ spec:
             memory: 4Gi
           requests:
             cpu: "2"
-            ephemeral-storage: 50Mi
+            ephemeral-storage: 128Mi
             memory: 2Gi
         volumeMounts:
         - mountPath: /etc/mimir
@@ -798,7 +798,7 @@ spec:
         - -server.http-listen-port=8080
         - -target=query-scheduler
         - -usage-stats.installation-mode=jsonnet
-        image: grafana/mimir:3.2.4
+        image: grafana/mimir:3.2.7
         imagePullPolicy: IfNotPresent
         name: query-scheduler
         ports:
@@ -817,7 +817,7 @@ spec:
             memory: 2Gi
           requests:
             cpu: "2"
-            ephemeral-storage: 50Mi
+            ephemeral-storage: 128Mi
             memory: 1Gi
         volumeMounts:
         - mountPath: /etc/mimir
@@ -855,7 +855,7 @@ spec:
         - -activity-tracker.filepath=/active-query-tracker/activity.log
         - -blocks-storage.bucket-store.metadata-cache.backend=memcached
         - -blocks-storage.bucket-store.metadata-cache.memcached.addresses=dnssrvnoa+memcached-metadata.default.svc.cluster.local.:11211
-        - -blocks-storage.bucket-store.metadata-cache.memcached.max-async-concurrency=50
+        - -blocks-storage.bucket-store.metadata-cache.memcached.max-async-concurrency=16
         - -blocks-storage.bucket-store.metadata-cache.memcached.max-item-size=1048576
         - -blocks-storage.bucket-store.sync-dir=/data/tsdb
         - -blocks-storage.bucket-store.sync-interval=15m
@@ -874,7 +874,7 @@ spec:
         - -querier.max-partial-query-length=768h
         - -ruler-storage.cache.backend=memcached
         - -ruler-storage.cache.memcached.addresses=dnssrvnoa+memcached-metadata.default.svc.cluster.local.:11211
-        - -ruler-storage.cache.memcached.max-async-concurrency=50
+        - -ruler-storage.cache.memcached.max-async-concurrency=16
         - -ruler-storage.cache.memcached.max-item-size=1048576
         - -ruler-storage.cache.memcached.timeout=500ms
         - -ruler-storage.gcs.bucket-name=rules-bucket
@@ -893,7 +893,7 @@ spec:
         - -store-gateway.sharding-ring.store=memberlist
         - -target=ruler
         - -usage-stats.installation-mode=jsonnet
-        image: grafana/mimir:3.2.4
+        image: grafana/mimir:3.2.7
         imagePullPolicy: IfNotPresent
         name: ruler
         ports:
@@ -976,7 +976,7 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: status.podIP
-        image: grafana/mimir:3.2.4
+        image: grafana/mimir:3.2.7
         imagePullPolicy: IfNotPresent
         name: alertmanager
         ports:
@@ -1076,7 +1076,7 @@ spec:
         - -server.http-listen-port=8080
         - -target=compactor
         - -usage-stats.installation-mode=jsonnet
-        image: grafana/mimir:3.2.4
+        image: grafana/mimir:3.2.7
         imagePullPolicy: IfNotPresent
         name: compactor
         ports:
@@ -1097,7 +1097,7 @@ spec:
             memory: 6Gi
           requests:
             cpu: 1
-            ephemeral-storage: 50Mi
+            ephemeral-storage: 128Mi
             memory: 6Gi
         volumeMounts:
         - mountPath: /data
@@ -1188,7 +1188,7 @@ spec:
         env:
         - name: GOMAXPROCS
           value: "9"
-        image: grafana/mimir:3.2.4
+        image: grafana/mimir:3.2.7
         imagePullPolicy: IfNotPresent
         name: ingester
         ports:
@@ -1209,7 +1209,7 @@ spec:
             memory: 25Gi
           requests:
             cpu: "4"
-            ephemeral-storage: 50Mi
+            ephemeral-storage: 128Mi
             memory: 15Gi
         volumeMounts:
         - mountPath: /data
@@ -1510,23 +1510,23 @@ spec:
         - -activity-tracker.filepath=/active-query-tracker/activity.log
         - -blocks-storage.bucket-store.chunks-cache.backend=memcached
         - -blocks-storage.bucket-store.chunks-cache.memcached.addresses=dnssrvnoa+memcached.default.svc.cluster.local.:11211
-        - -blocks-storage.bucket-store.chunks-cache.memcached.max-async-concurrency=50
+        - -blocks-storage.bucket-store.chunks-cache.memcached.max-async-concurrency=16
         - -blocks-storage.bucket-store.chunks-cache.memcached.max-get-multi-concurrency=100
-        - -blocks-storage.bucket-store.chunks-cache.memcached.max-idle-connections=150
+        - -blocks-storage.bucket-store.chunks-cache.memcached.max-idle-connections=116
         - -blocks-storage.bucket-store.chunks-cache.memcached.max-item-size=1048576
         - -blocks-storage.bucket-store.chunks-cache.memcached.timeout=750ms
         - -blocks-storage.bucket-store.index-cache.backend=memcached
         - -blocks-storage.bucket-store.index-cache.memcached.addresses=dnssrvnoa+memcached-index-queries.default.svc.cluster.local.:11211
-        - -blocks-storage.bucket-store.index-cache.memcached.max-async-concurrency=50
+        - -blocks-storage.bucket-store.index-cache.memcached.max-async-concurrency=16
         - -blocks-storage.bucket-store.index-cache.memcached.max-get-multi-concurrency=100
-        - -blocks-storage.bucket-store.index-cache.memcached.max-idle-connections=150
+        - -blocks-storage.bucket-store.index-cache.memcached.max-idle-connections=116
         - -blocks-storage.bucket-store.index-cache.memcached.max-item-size=5242880
         - -blocks-storage.bucket-store.index-cache.memcached.timeout=750ms
         - -blocks-storage.bucket-store.metadata-cache.backend=memcached
         - -blocks-storage.bucket-store.metadata-cache.memcached.addresses=dnssrvnoa+memcached-metadata.default.svc.cluster.local.:11211
-        - -blocks-storage.bucket-store.metadata-cache.memcached.max-async-concurrency=50
+        - -blocks-storage.bucket-store.metadata-cache.memcached.max-async-concurrency=16
         - -blocks-storage.bucket-store.metadata-cache.memcached.max-get-multi-concurrency=100
-        - -blocks-storage.bucket-store.metadata-cache.memcached.max-idle-connections=150
+        - -blocks-storage.bucket-store.metadata-cache.memcached.max-idle-connections=116
         - -blocks-storage.bucket-store.metadata-cache.memcached.max-item-size=1048576
         - -blocks-storage.bucket-store.sync-dir=/data/tsdb
         - -blocks-storage.bucket-store.sync-interval=15m
@@ -1556,7 +1556,7 @@ spec:
           value: "5"
         - name: GOMEMLIMIT
           value: "12884901888"
-        image: grafana/mimir:3.2.4
+        image: grafana/mimir:3.2.7
         imagePullPolicy: IfNotPresent
         name: store-gateway
         ports:
@@ -1577,7 +1577,7 @@ spec:
             memory: 18Gi
           requests:
             cpu: "1"
-            ephemeral-storage: 50Mi
+            ephemeral-storage: 128Mi
             memory: 12Gi
         volumeMounts:
         - mountPath: /data
