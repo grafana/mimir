@@ -21,7 +21,7 @@ compartments, **every write compartment writes to every read compartment's topic
 read-compartment topic exists in every write compartment's Kafka cluster.
 
 The number of write compartments can increase while the cell serves traffic. See
-[Adding write compartments](./adding-write-compartments.md).
+[Add write compartments](./adding-write-compartments.md).
 
 ## Distributors share a single global ring
 

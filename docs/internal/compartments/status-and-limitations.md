@@ -36,7 +36,7 @@ the other files is implemented today; this page tracks the gap.
 - **Adding write compartments**: the consumers of the write compartments' Kafka clusters can be
   configured with more write compartments than there are distributor pools, and strong read consistency
   tolerates components that run with a different number of write compartments (see
-  [Adding write compartments](./adding-write-compartments.md)).
+  [Add write compartments](./adding-write-compartments.md)).
 - A local development environment (`development/mimir-compartments`).
 - The compartment epochs configuration: every component loads and validates the compartment epochs
   from the runtime configuration, and exports a hash of them.
