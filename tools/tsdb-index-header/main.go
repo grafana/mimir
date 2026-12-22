@@ -56,8 +56,7 @@ func main() {
 			log.Fatalf("Failed to open full index: %v\n", err)
 		}
 	} else if headers, err := indexheader.IndexHeadersOnDisk(blockDir); err == nil && len(headers) > 0 {
-		indexHeaderPath := headers[0].Path
-		analyzer, info, err = openIndexHeader(blockDir, indexHeaderPath, headers[0].Info.Size())
+		analyzer, info, err = openIndexHeader(blockDir, headers[0])
 		if err != nil {
 			log.Fatalf("Failed to open index-header: %v\n", err)
 		}
@@ -88,7 +87,17 @@ func main() {
 
 	fmt.Println()
 	fmt.Println("=== Label Cardinality Analysis ===")
-	labelStats := analyzeLabelCardinality(ctx, analyzer)
+	var labelStats *LabelStats
+	if info.IsIndexHeader && info.IndexHeaderVersion == indexheader.BinaryFormatV2 {
+		if v4Analyzer, ok := analyzer.(*indexHeaderAnalyzer); ok {
+			if stats, ok := v4Analyzer.V4LabelStats(); ok {
+				labelStats = labelStatsFromV4Directory(stats)
+			}
+		}
+	}
+	if labelStats == nil {
+		labelStats = analyzeLabelCardinality(ctx, analyzer)
+	}
 	printLabelStats(ctx, os.Stdout, labelStats)
 
 	// Analyze chunks if requested.
@@ -107,6 +116,9 @@ func main() {
 
 	// Analyze specific labels if requested.
 	if *analyzeLabels != "" {
+		if info.IsIndexHeader && info.IndexHeaderVersion == indexheader.BinaryFormatV2 {
+			log.Fatalln("Label value distribution analysis (-analyze-labels) requires a full index or BinaryFormatV1 index-header (local value pages are not present in index-header-v2)")
+		}
 		labelNames := strings.Split(*analyzeLabels, ",")
 		for _, labelName := range labelNames {
 			labelName = strings.TrimSpace(labelName)
@@ -192,10 +204,16 @@ func (b realByteSlice) Len() int                     { return len(b) }
 func (b realByteSlice) Range(s, e int) []byte        { return b[s:e] }
 func (b realByteSlice) Sub(s, e int) index.ByteSlice { return b[s:e] }
 
-// openIndexHeader opens an index-header file and returns an analyzer.
-func openIndexHeader(blockDir, indexHeaderPath string, size int64) (IndexAnalyzer, *IndexInfo, error) {
-	// The index-header file is expected to be at <dir>/<block-id>/index-header
+// openIndexHeader opens an index-header file (BinaryFormatV1 or BinaryFormatV2) and returns an analyzer.
+func openIndexHeader(blockDir string, hdr indexheader.OnDiskIndexHeader) (IndexAnalyzer, *IndexInfo, error) {
+	// The index-header file is expected to be at <dir>/<block-id>/index-header[-v2].
 	// We need to extract the block ID from the path.
+	indexHeaderPath := hdr.Path
+	indexHeaderCfg := indexheader.Config{Version: hdr.Version}
+	if err := indexHeaderCfg.Validate(); err != nil {
+		return nil, nil, fmt.Errorf("unsupported index-header %q: %w", indexHeaderPath, err)
+	}
+	size := hdr.Info.Size()
 
 	blockIDStr := filepath.Base(blockDir)
 	blockID, err := ulid.Parse(blockIDStr)
@@ -217,9 +235,8 @@ func openIndexHeader(blockDir, indexHeaderPath string, size int64) (IndexAnalyze
 	// Create a no-op logger.
 	logger := gokitlog.NewNopLogger()
 
-	// Parse the index-header.
+	// Parse the index-header using the detected format version.
 	ctx := context.Background()
-	indexHeaderCfg := indexheader.Config{Version: indexheader.BinaryFormatV1} // Default config creates a file-based reader.
 	reader, err := indexheader.NewStreamBinaryReader(
 		ctx,
 		blockID,
@@ -238,14 +255,29 @@ func openIndexHeader(blockDir, indexHeaderPath string, size int64) (IndexAnalyze
 	// Get TOC info for index-header specific details.
 	adapter := newIndexHeaderAnalyzer(reader, ubkt).(*indexHeaderAnalyzer)
 	toc := adapter.TOC()
+	hdrVersion := adapter.IndexHeaderVersion()
+
+	var symbolsSize, postingsTableSize uint64
+	if hdrVersion == indexheader.BinaryFormatV2 {
+		// BinaryFormatV2 stores only the symbols section on disk (valid for both TSDB V2 and V4).
+		symbolsSize = uint64(size) - indexheader.BinaryTOCLen - toc.Symbols
+		postingsTableSize = 0
+	} else {
+		if toc.SymbolsEnd > 0 {
+			symbolsSize = toc.SymbolsEnd - toc.Symbols
+		} else {
+			symbolsSize = toc.PostingsOffsetTable - toc.Symbols
+		}
+		postingsTableSize = uint64(size) - indexheader.BinaryTOCLen - toc.PostingsOffsetTable
+	}
 
 	info := &IndexInfo{
 		Path:               indexHeaderPath,
 		Size:               size,
 		IsIndexHeader:      true,
-		IndexHeaderVersion: adapter.IndexHeaderVersion(),
-		SymbolsSize:        toc.PostingsOffsetTable - toc.Symbols,
-		PostingsTableSize:  uint64(size) - indexheader.BinaryTOCLen - toc.PostingsOffsetTable,
+		IndexHeaderVersion: hdrVersion,
+		SymbolsSize:        symbolsSize,
+		PostingsTableSize:  postingsTableSize,
 	}
 
 	return adapter, info, nil

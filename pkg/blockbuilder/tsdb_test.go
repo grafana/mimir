@@ -608,7 +608,7 @@ func validateSparseIndexHeadersInDir(t *testing.T, ctx context.Context, dbDir st
 			blockIDs = append(blockIDs, blockID)
 			sparseHeadersPath := path.Join(blockID.String(), block.SparseIndexHeaderFilename)
 
-			sparseSymbols, sparsePostingsOffsets, err := indexheader.LoadSparseIndexHeaderFromDisk(
+			loaded, err := indexheader.LoadSparseIndexHeaderFromDisk(
 				ctx, blockID, dbDir, streamindex.SamplingConfig{Factor: cfg.BlocksStorage.BucketStore.PostingOffsetsInMemSampling}, ll,
 			)
 
@@ -618,11 +618,15 @@ func validateSparseIndexHeadersInDir(t *testing.T, ctx context.Context, dbDir st
 			// 1. At least one symbol is sampled
 			// 2. The total symbol count recorded for the block is greater than the sampled symbols;
 			//   this is always true even with only one symbol written because the block includes the empty string symbol.
-			require.NotZero(t, sparseSymbols.NumOffsets())
-			require.Greater(t, sparseSymbols.Count(), sparseSymbols.NumOffsets())
+			require.NotZero(t, loaded.Symbols.NumOffsets())
+			require.Greater(t, loaded.Symbols.Count(), loaded.Symbols.NumOffsets())
 
-			require.NoError(t, err)
-			require.NotZero(t, len(sparsePostingsOffsets))
+			if loaded.SparseFormatVersion == indexheader.SparseFormatV2 {
+				require.NotNil(t, loaded.V4Postings)
+				require.NotZero(t, loaded.V4Postings.GroupCount())
+			} else {
+				require.NotZero(t, len(loaded.V2Postings))
+			}
 		}
 	}
 

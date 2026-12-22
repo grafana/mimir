@@ -166,9 +166,9 @@ type unloadRequest struct {
 // NewLazyBinaryReader makes a new LazyBinaryReader. If the index-header does not exist
 // on the local disk at dir location, this function will build it downloading required
 // sections from the full index stored in the bucket. However, this function doesn't load
-// (mmap or streaming read) the index-header; it will be loaded at first Reader function call.
-// NewLazyBinaryReader tries to download the sparse index header from the bucket and save it on disk.
-// It does not try to parse the sparse index header.
+// NewLazyBinaryReader creates a new LazyBinaryReader and ensures the index-header exists on disk,
+// downloading the sparse index-header concurrently if available.
+// It does not parse or load the index-header into memory until the first Reader method call.
 func NewLazyBinaryReader(
 	ctx context.Context,
 	cfg Config,
@@ -196,10 +196,8 @@ func NewLazyBinaryReader(
 	g.Go(func() error {
 		return ensureIndexHeaderOnDisk(ctx, id, bkt, localDir, cfg, logger)
 	})
-
 	g.Go(func() error {
-		err := downloadSparseHeaderToDisk(ctx, id, bkt, localDir, logger)
-		if err != nil {
+		if err := downloadSparseHeaderToDisk(ctx, id, bkt, localDir, logger); err != nil {
 			level.Info(logger).Log("msg", "could not download sparse index-header from bucket; will reconstruct when the block is queried", "err", err)
 		}
 		return nil
@@ -544,4 +542,30 @@ func (l *lazySymbolsReader) Close() error {
 	err := l.sr.Close()
 	l.once.Do(l.shared.release)
 	return err
+}
+
+// EstimatePostings loads the directory if needed, then estimates without reading value pages.
+func (r *LazyBinaryReader) EstimatePostings(ctx context.Context, name, prefix string, values []string) (streamindex.PostingsEstimate, bool, error) {
+	shared, err := r.getOrLoadReader(ctx)
+	if err != nil {
+		return streamindex.PostingsEstimate{}, false, err
+	}
+	defer shared.release()
+	if estimator, ok := shared.reader.(streamindex.PostingsEstimator); ok {
+		return estimator.EstimatePostings(ctx, name, prefix, values)
+	}
+	return streamindex.PostingsEstimate{}, false, ctx.Err()
+}
+
+// PostingsOffsetsForValues holds the reader open for the entire batch.
+func (r *LazyBinaryReader) PostingsOffsetsForValues(ctx context.Context, name string, values []string) ([]streamindex.PostingListOffset, bool, error) {
+	shared, err := r.getOrLoadReader(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	defer shared.release()
+	if batch, ok := shared.reader.(streamindex.PostingsBatchReader); ok {
+		return batch.PostingsOffsetsForValues(ctx, name, values)
+	}
+	return nil, false, ctx.Err()
 }

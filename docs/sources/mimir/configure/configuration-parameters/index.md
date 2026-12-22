@@ -4944,6 +4944,14 @@ The `limits` block configures default and per-tenant limits imposed by component
 # CLI flag: -ingester.native-histograms-ingestion-enabled
 [native_histograms_ingestion_enabled: <boolean> | default = true]
 
+# (experimental) Write V4 indexes for this tenant instead of V2. Upgrade all
+# block readers before enabling. The ingester and block-builder read this
+# setting when they open the tenant TSDB. The compactor reads it at the start of
+# each tenant compaction pass, or for each job when using the compactor
+# scheduler.
+# CLI flag: -blocks-storage.tsdb.index-v4-enabled
+[tsdb_index_v4_enabled: <boolean> | default = false]
+
 # (experimental) Encoding used for float chunks written for this tenant by the
 # ingester and block-builder, and by the compactor when it re-encodes
 # overlapping chunks. Supported values are: xor, xor2.
@@ -7188,9 +7196,9 @@ The `compactor` block configures the compactor component.
 # CLI flag: -compactor.update-blocks-concurrency
 [update_blocks_concurrency: <int> | default = 1]
 
-# (experimental) Maximum symbol table size in bytes for a compacted block. When
-# the symbol table of a just-compacted block exceeds this threshold, the block
-# is proactively marked as no-compact. 0 = disabled.
+# (experimental) Mark a newly compacted block as no-compact if its V2 index
+# symbol table exceeds this size in bytes. This threshold does not apply to V4
+# indexes. Set to 0 to disable.
 # CLI flag: -compactor.block-symbol-table-size-threshold
 [block_symbol_table_size_threshold: <int> | default = 3800000000]
 
