@@ -86,16 +86,17 @@ const (
 	instanceIngestionRateTickInterval = time.Second
 
 	// Reasons for discarding samples
-	reasonSampleOutOfOrder       = "sample-out-of-order"
-	reasonSampleTooOld           = "sample-too-old"
-	reasonSampleTooFarInFuture   = "sample-too-far-in-future"
-	reasonNewValueForTimestamp   = "new-value-for-timestamp"
-	reasonSameValueForTimestamp  = "same-value-for-timestamp"
-	reasonSampleTimestampTooOld  = "sample-timestamp-too-old"
-	reasonPerUserSeriesLimit     = "per_user_series_limit"
-	reasonPerMetricSeriesLimit   = "per_metric_series_limit"
-	reasonInvalidNativeHistogram = "invalid-native-histogram"
-	reasonLabelsNotSorted        = "labels-not-sorted"
+	reasonSampleOutOfOrder            = "sample-out-of-order"
+	reasonSampleOutOfOrderStaleMarker = "sample-out-of-order-stale-marker"
+	reasonSampleTooOld                = "sample-too-old"
+	reasonSampleTooFarInFuture        = "sample-too-far-in-future"
+	reasonNewValueForTimestamp        = "new-value-for-timestamp"
+	reasonSameValueForTimestamp       = "same-value-for-timestamp"
+	reasonSampleTimestampTooOld       = "sample-timestamp-too-old"
+	reasonPerUserSeriesLimit          = "per_user_series_limit"
+	reasonPerMetricSeriesLimit        = "per_metric_series_limit"
+	reasonInvalidNativeHistogram      = "invalid-native-histogram"
+	reasonLabelsNotSorted             = "labels-not-sorted"
 
 	replicationFactorStatsName             = "ingester_replication_factor"
 	ringStoreStatsName                     = "ingester_ring_store"

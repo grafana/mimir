@@ -43,20 +43,21 @@ type extendedAppender interface {
 }
 
 type pushStats struct {
-	succeededSamplesCount       int
-	failedSamplesCount          int
-	succeededExemplarsCount     int
-	failedExemplarsCount        int
-	sampleTimestampTooOldCount  int
-	sampleOutOfOrderCount       int
-	sampleTooOldCount           int
-	sampleTooFarInFutureCount   int
-	newValueForTimestampCount   int
-	sameValueForTimestampCount  int
-	perUserSeriesLimitCount     int
-	perMetricSeriesLimitCount   int
-	invalidNativeHistogramCount int
-	labelsNotSortedCount        int
+	succeededSamplesCount            int
+	failedSamplesCount               int
+	succeededExemplarsCount          int
+	failedExemplarsCount             int
+	sampleTimestampTooOldCount       int
+	sampleOutOfOrderCount            int
+	sampleOutOfOrderStaleMarkerCount int
+	sampleTooOldCount                int
+	sampleTooFarInFutureCount        int
+	newValueForTimestampCount        int
+	sameValueForTimestampCount       int
+	perUserSeriesLimitCount          int
+	perMetricSeriesLimitCount        int
+	invalidNativeHistogramCount      int
+	labelsNotSortedCount             int
 
 	seriesWithFloatsAndHistogramsCount int
 
@@ -376,6 +377,13 @@ func (i *Ingester) pushWithCleanup(ctx context.Context, db *userTSDB, req pushRe
 				})
 			},
 			func(timestamp int64, labels []mimirpb.LabelAdapter) {
+				stats.sampleOutOfOrderStaleMarkerCount++
+				cast.IncrementDiscardedSamples(labels, 1, reasonSampleOutOfOrderStaleMarker, startAppend)
+				updateFirstPartial(i.errorSamplers.sampleOutOfOrder, func() softError {
+					return newSampleOutOfOrderError(model.Time(timestamp), labels)
+				})
+			},
+			func(timestamp int64, labels []mimirpb.LabelAdapter) {
 				stats.sampleTooOldCount++
 				cast.IncrementDiscardedSamples(labels, 1, reasonSampleTooOld, startAppend)
 				updateFirstPartial(i.errorSamplers.sampleTimestampTooOldOOOEnabled, func() softError {
@@ -514,6 +522,9 @@ func (i *Ingester) updateMetricsFromPushStats(userID string, group string, stats
 	}
 	if stats.sampleOutOfOrderCount > 0 {
 		discarded.sampleOutOfOrder.WithLabelValues(userID, group).Add(float64(stats.sampleOutOfOrderCount))
+	}
+	if stats.sampleOutOfOrderStaleMarkerCount > 0 {
+		discarded.sampleOutOfOrderStaleMarker.WithLabelValues(userID, group).Add(float64(stats.sampleOutOfOrderStaleMarkerCount))
 	}
 	if stats.sampleTooOldCount > 0 {
 		discarded.sampleTooOld.WithLabelValues(userID, group).Add(float64(stats.sampleTooOldCount))
@@ -720,7 +731,7 @@ func (i *Ingester) pushSamplesToAppender(
 			}
 
 			// If it's a soft error it will be returned back to the distributor later as a 400.
-			if errProcessor.ProcessErr(err, s.TimestampMs, ts.Labels) {
+			if errProcessor.ProcessSampleErr(err, s.TimestampMs, s.Value, ts.Labels) {
 				continue
 			}
 
@@ -791,7 +802,7 @@ func (i *Ingester) pushSamplesToAppender(
 					}
 				}
 
-				if errProcessor.ProcessErr(err, h.Timestamp, ts.Labels) {
+				if errProcessor.ProcessSampleErr(err, h.Timestamp, h.Sum, ts.Labels) {
 					continue
 				}
 
