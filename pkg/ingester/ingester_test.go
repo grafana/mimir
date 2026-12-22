@@ -67,6 +67,7 @@ import (
 	"github.com/grafana/mimir/pkg/costattribution/costattributionmodel"
 	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
 	"github.com/grafana/mimir/pkg/ingester/client"
+	"github.com/grafana/mimir/pkg/ingester/lookupplan"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	mimir_storage "github.com/grafana/mimir/pkg/storage"
 	"github.com/grafana/mimir/pkg/storage/chunk"
@@ -7375,6 +7376,30 @@ func mockWriteRequest(t testing.TB, lbls labels.Labels, value float64, timestamp
 	return req
 }
 
+func TestPrometheusEngineIndexLookupPlanning(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			cfg := defaultIngesterTestConfig(t)
+			cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled = enabled
+			cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.MinSeriesPerBlockForQueryPlanning = 1
+			i := requireActiveIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+			pushHeadStatisticsSeries(t, i, "user-1", 0, 1)
+			db := i.getTSDB("user-1")
+			idx := mustIndex(db.Head())
+			defer idx.Close()
+
+			if enabled {
+				require.NotNil(t, i.statisticsService)
+				i.refreshHeadStatisticsForAllUsers(t.Context(), false)
+				require.IsType(t, &lookupplan.CostBasedPlanner{}, idx.IndexLookupPlanner())
+			} else {
+				require.Nil(t, i.statisticsService)
+				require.IsType(t, lookupplan.NoopPlanner{}, idx.IndexLookupPlanner())
+			}
+		})
+	}
+}
+
 func TestIngester_refreshHeadStatisticsForAllUsers(t *testing.T) {
 	const (
 		minSeriesForPlanning = 10
@@ -7389,32 +7414,32 @@ func TestIngester_refreshHeadStatisticsForAllUsers(t *testing.T) {
 		pushHeadStatisticsSeries(t, i, "user-1", 0, 10)
 		db := i.getTSDB("user-1")
 		require.NotNil(t, db)
-		require.NoError(t, db.generateHeadStatistics())
-		require.Equal(t, uint64(10), db.headSeriesAtLastStatsCollection)
+		require.NoError(t, db.prometheus().generateHeadStatistics())
+		require.Equal(t, uint64(10), db.prometheus().headSeriesAtLastStatsCollection)
 
 		// 15 series, 5 more than at the last collection (0.5): reaches the ratio but not the minimum change, so no collection.
 		pushHeadStatisticsSeries(t, i, "user-1", 10, 15)
 		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
 		assertHeadStatisticsChangeRefreshes(t, registry, 0)
-		require.Equal(t, uint64(10), db.headSeriesAtLastStatsCollection)
+		require.Equal(t, uint64(10), db.prometheus().headSeriesAtLastStatsCollection)
 
 		// 16 series, 6 more than at the last collection (0.6): reaches both, so the statistics are collected again.
 		pushHeadStatisticsSeries(t, i, "user-1", 15, 16)
 		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
 		assertHeadStatisticsChangeRefreshes(t, registry, 1)
-		require.Equal(t, uint64(16), db.headSeriesAtLastStatsCollection)
+		require.Equal(t, uint64(16), db.prometheus().headSeriesAtLastStatsCollection)
 
 		// 23 series, 7 more than at the last collection (0.44): reaches the minimum change but not the ratio, so no collection.
 		pushHeadStatisticsSeries(t, i, "user-1", 16, 23)
 		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
 		assertHeadStatisticsChangeRefreshes(t, registry, 1)
-		require.Equal(t, uint64(16), db.headSeriesAtLastStatsCollection)
+		require.Equal(t, uint64(16), db.prometheus().headSeriesAtLastStatsCollection)
 
 		// 24 series, 8 more than at the last collection (0.5): reaches both, so the statistics are collected again.
 		pushHeadStatisticsSeries(t, i, "user-1", 23, 24)
 		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
 		assertHeadStatisticsChangeRefreshes(t, registry, 2)
-		require.Equal(t, uint64(24), db.headSeriesAtLastStatsCollection)
+		require.Equal(t, uint64(24), db.prometheus().headSeriesAtLastStatsCollection)
 	})
 
 	t.Run("periodic collection ignores the change check", func(t *testing.T) {
@@ -7423,13 +7448,13 @@ func TestIngester_refreshHeadStatisticsForAllUsers(t *testing.T) {
 		pushHeadStatisticsSeries(t, i, "user-1", 0, 10)
 		db := i.getTSDB("user-1")
 		require.NotNil(t, db)
-		require.NoError(t, db.generateHeadStatistics())
-		require.Equal(t, uint64(10), db.headSeriesAtLastStatsCollection)
+		require.NoError(t, db.prometheus().generateHeadStatistics())
+		require.Equal(t, uint64(10), db.prometheus().headSeriesAtLastStatsCollection)
 
 		pushHeadStatisticsSeries(t, i, "user-1", 10, 11)
 		i.refreshHeadStatisticsForAllUsers(t.Context(), !onlyChanged)
 		assertHeadStatisticsChangeRefreshes(t, registry, 0)
-		require.Equal(t, uint64(11), db.headSeriesAtLastStatsCollection)
+		require.Equal(t, uint64(11), db.prometheus().headSeriesAtLastStatsCollection)
 	})
 }
 
@@ -7494,7 +7519,7 @@ func TestIngester_periodicHeadStatisticsCollection(t *testing.T) {
 				require.NoError(t, services.StopAndAwaitTerminated(t.Context(), i))
 
 				assertHeadStatisticsChangeRefreshes(t, registry, tc.expectedChangeRefreshes)
-				require.Equal(t, uint64(6), db.headSeriesAtLastStatsCollection)
+				require.Equal(t, uint64(6), db.prometheus().headSeriesAtLastStatsCollection)
 			})
 		})
 	}

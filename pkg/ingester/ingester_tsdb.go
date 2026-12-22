@@ -9,25 +9,20 @@ import (
 	"context"
 	"io"
 	"math"
-	"math/rand"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/concurrency"
-	"github.com/grafana/dskit/tenant"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/fileutil"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/grafana/mimir/pkg/ingester/lookupplan"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 	util_log "github.com/grafana/mimir/pkg/util/log"
 	util_math "github.com/grafana/mimir/pkg/util/math"
@@ -153,57 +148,40 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 	}
 	userDB.triggerRecomputeOwnedSeries(recomputeOwnedSeriesReasonNewUser)
 
-	if i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled {
-		plannerFactory := lookupplan.NewPlannerFactory(i.lookupPlanMetrics.ForUser(userID), userLogger, lookupplan.NewStatisticsGenerator(userLogger), i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.CostConfig)
-		userDB.plannerProvider = newPlannerProvider(plannerFactory)
-	}
-
-	blockGeneration := blockGenerationCalculator(userDB, blockRanges[0])
-
 	if i.cfg.BlocksStorageConfig.TSDB.OffsetCatalogue.Enabled {
 		userDB.offsetCatalogue = newOffsetCatalogue(userLogger, i.offsetCatalogueMetrics, udir, userID, i.ingestPartitionID)
 	}
 
 	oooTW := i.limits.OutOfOrderTimeWindow(userID)
 	tsdbOpts := &tsdb.Options{
-		RetentionDuration:                    i.cfg.BlocksStorageConfig.TSDB.Retention.Milliseconds(),
-		MinBlockDuration:                     blockRanges[0],
-		MaxBlockDuration:                     blockRanges[len(blockRanges)-1],
-		BlockReloadInterval:                  time.Minute, // Set explicitly, since some TSDB versions raise an unset interval to 1s instead of defaulting to 1m.
-		NoLockfile:                           true,
-		StripeSize:                           i.cfg.BlocksStorageConfig.TSDB.StripeSize,
-		HeadChunksWriteBufferSize:            i.cfg.BlocksStorageConfig.TSDB.HeadChunksWriteBufferSize,
-		HeadChunksEndTimeVariance:            i.cfg.BlocksStorageConfig.TSDB.HeadChunksEndTimeVariance,
-		WALCompression:                       i.cfg.BlocksStorageConfig.TSDB.WALCompressionType(),
-		WALSegmentSize:                       i.cfg.BlocksStorageConfig.TSDB.WALSegmentSizeBytes,
-		WALReplayConcurrency:                 walReplayConcurrency,
-		SeriesLifecycleCallback:              userDB,
-		EnableExemplarStorage:                true, // enable for everyone so we can raise the limit later
-		MaxExemplars:                         int64(i.limiter.maxExemplarsPerUser(userID)),
-		SeriesHashCache:                      i.seriesHashCache,
-		EnableMemorySnapshotOnShutdown:       i.cfg.BlocksStorageConfig.TSDB.MemorySnapshotOnShutdown,
-		EnableCommitStats:                    true,
-		EnableBiggerOOOBlockForOldSamples:    i.cfg.BlocksStorageConfig.TSDB.BiggerOutOfOrderBlocksForOldSamples,
-		IsolationDisabled:                    true,
-		HeadChunksWriteQueueSize:             i.cfg.BlocksStorageConfig.TSDB.HeadChunksWriteQueueSize,
-		EnableOverlappingCompaction:          false,                               // always false since Mimir only uploads lvl 1 compacted blocks
-		EnableSharding:                       true,                                // Always enable query sharding support.
-		OutOfOrderTimeWindow:                 oooTW.Milliseconds(),                // The unit must be same as our timestamps.
-		FloatChunkEncoding:                   i.limits.FloatChunkEncoding(userID), // Seeds the encoding at open; updated per tenant via applyTSDBSettings.
-		EnableHistogramSTEncoding:            i.limits.HistogramSTEncodingEnabled(userID),
-		OutOfOrderCapMax:                     int64(i.cfg.BlocksStorageConfig.TSDB.OutOfOrderCapacityMax),
-		TimelyCompaction:                     i.cfg.BlocksStorageConfig.TSDB.TimelyHeadCompaction,
-		SharedPostingsForMatchersCache:       i.cfg.BlocksStorageConfig.TSDB.SharedPostingsForMatchersCache,
-		PostingsForMatchersCacheKeyFunc:      tenant.TenantID,
-		HeadPostingsForMatchersCacheFactory:  i.headPostingsForMatchersCacheFactory,
-		BlockPostingsForMatchersCacheFactory: i.blockPostingsForMatchersCacheFactory,
-		PostingsClonerFactory:                lookupplan.ActualSelectedPostingsClonerFactory{},
-		SecondaryHashFunction:                secondaryTSDBHashFunctionForUser(userID),
-		IndexLookupPlannerFunc:               userDB.getIndexLookupPlannerFunc(),
-		BlockChunkQuerierFunc: func(b tsdb.BlockReader, mint, maxt int64) (storage.ChunkQuerier, error) {
-			i.metrics.queriedBlocks.WithLabelValues(blockGeneration(b)).Inc()
-			return i.createBlockChunkQuerier(userID, b, mint, maxt)
-		},
+		RetentionDuration:                 i.cfg.BlocksStorageConfig.TSDB.Retention.Milliseconds(),
+		MinBlockDuration:                  blockRanges[0],
+		MaxBlockDuration:                  blockRanges[len(blockRanges)-1],
+		BlockReloadInterval:               time.Minute, // Set explicitly, since some TSDB versions raise an unset interval to 1s instead of defaulting to 1m.
+		NoLockfile:                        true,
+		StripeSize:                        i.cfg.BlocksStorageConfig.TSDB.StripeSize,
+		HeadChunksWriteBufferSize:         i.cfg.BlocksStorageConfig.TSDB.HeadChunksWriteBufferSize,
+		HeadChunksEndTimeVariance:         i.cfg.BlocksStorageConfig.TSDB.HeadChunksEndTimeVariance,
+		WALCompression:                    i.cfg.BlocksStorageConfig.TSDB.WALCompressionType(),
+		WALSegmentSize:                    i.cfg.BlocksStorageConfig.TSDB.WALSegmentSizeBytes,
+		WALReplayConcurrency:              walReplayConcurrency,
+		SeriesLifecycleCallback:           userDB,
+		EnableExemplarStorage:             true, // enable for everyone so we can raise the limit later
+		MaxExemplars:                      int64(i.limiter.maxExemplarsPerUser(userID)),
+		SeriesHashCache:                   i.seriesHashCache,
+		EnableMemorySnapshotOnShutdown:    i.cfg.BlocksStorageConfig.TSDB.MemorySnapshotOnShutdown,
+		EnableCommitStats:                 true,
+		EnableBiggerOOOBlockForOldSamples: i.cfg.BlocksStorageConfig.TSDB.BiggerOutOfOrderBlocksForOldSamples,
+		IsolationDisabled:                 true,
+		HeadChunksWriteQueueSize:          i.cfg.BlocksStorageConfig.TSDB.HeadChunksWriteQueueSize,
+		EnableOverlappingCompaction:       false,                               // always false since Mimir only uploads lvl 1 compacted blocks
+		EnableSharding:                    true,                                // Always enable query sharding support.
+		OutOfOrderTimeWindow:              oooTW.Milliseconds(),                // The unit must be same as our timestamps.
+		FloatChunkEncoding:                i.limits.FloatChunkEncoding(userID), // Seeds the encoding at open; updated per tenant via applyTSDBSettings.
+		EnableHistogramSTEncoding:         i.limits.HistogramSTEncodingEnabled(userID),
+		OutOfOrderCapMax:                  int64(i.cfg.BlocksStorageConfig.TSDB.OutOfOrderCapacityMax),
+		TimelyCompaction:                  i.cfg.BlocksStorageConfig.TSDB.TimelyHeadCompaction,
+		SecondaryHashFunction:             secondaryTSDBHashFunctionForUser(userID),
 	}
 	engine, err := i.engineFactory.open(tenantEngineOpenOptions{
 		computeWorkerPool: i.computeWorkerPool,
@@ -246,61 +224,7 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSD
 
 	i.tsdbMetrics.SetRegistryForTenant(userID, tsdbPromReg)
 
-	if i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled {
-		// Generate initial statistics only after the TSDB has been opened and initialized.
-		if err := userDB.generateHeadStatistics(); err != nil {
-			level.Error(userLogger).Log("msg", "failed to generate initial TSDB head statistics", "err", err)
-		}
-	}
-
 	return userDB, nil
-}
-
-// createBlockChunkQuerier creates a BlockChunkQuerier that wraps the default querier with stats tracking
-// and optionally with mirroring for comparison.
-func (i *Ingester) createBlockChunkQuerier(userID string, b tsdb.BlockReader, mint, maxt int64) (storage.ChunkQuerier, error) {
-	defaultQuerier, err := tsdb.NewBlockChunkQuerier(b, mint, maxt)
-	if err != nil {
-		return nil, err
-	}
-
-	lookupStatsQuerier := newStatsTrackingChunkQuerier(b.Meta().ULID, defaultQuerier, i.metrics, i.lookupPlanMetrics.ForUser(userID))
-
-	if rand.Float64() > i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.ComparisonPortion {
-		return lookupStatsQuerier, nil
-	}
-
-	// If mirroring is enabled, wrap the stats querier with mirrored querier
-	mirroredQuerier := newMirroredChunkQuerierWithMeta(
-		userID,
-		i.metrics.indexLookupComparisonOutcomes,
-		mint, maxt,
-		b.Meta(),
-		i.logger,
-		lookupStatsQuerier,
-	)
-
-	return mirroredQuerier, nil
-}
-
-// returns a function that computes the generation label for a block relative to the TSDB head.
-// Generation 0 is the head block; persisted blocks get generation 1, 2, etc counting back in block-range units
-// from the head's MinTime.
-func blockGenerationCalculator(db *userTSDB, blockRange int64) func(b tsdb.BlockReader) string {
-	return func(b tsdb.BlockReader) string {
-		if _, ok := b.(*tsdb.RangeHead); ok {
-			return "0" // Special case: querying head block
-		}
-		headMinTime := db.Head().TimeBounds().MinTime
-		if headMinTime == math.MaxInt64 {
-			return "unknown" // Edge case: head is empty, and the query touches block generation >=1
-		}
-		gen := max(1, (headMinTime-b.Meta().MinTime)/blockRange)
-		if gen > 100 {
-			return "100+" // Bound generation's cardinality. A tenant with very large OOO window can query a very old block, but we don't need to be precise.
-		}
-		return strconv.FormatInt(gen, 10)
-	}
 }
 
 func (i *Ingester) closeAllTSDB() {
