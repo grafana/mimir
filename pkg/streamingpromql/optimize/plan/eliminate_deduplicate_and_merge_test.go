@@ -970,6 +970,49 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 			nodesEliminatedWithoutDelayedNameRemoval: 1,
 			nodesEliminatedWithDelayedNameRemoval:    1,
 		},
+		"or between expressions with no selectors": {
+			// Both sides of the `or` produce a series with no labels, so `or` emits two series with identical labels
+			// (at different steps). The outer DeduplicateAndMerge must be kept to merge them, even though there are no
+			// selectors for the optimization pass to inspect.
+			expr: `(day_of_week() == 0) or day_of_week()`,
+			expectedPlanWithoutDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- BinaryExpression: LHS or RHS
+						- LHS: BinaryExpression: LHS == RHS
+							- LHS: FunctionCall: day_of_week(...)
+							- RHS: NumberLiteral: 0
+						- RHS: FunctionCall: day_of_week(...)
+			`,
+			expectedPlanWithDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- DropName
+						- BinaryExpression: LHS or RHS
+							- LHS: BinaryExpression: LHS == RHS
+								- LHS: FunctionCall: day_of_week(...)
+								- RHS: NumberLiteral: 0
+							- RHS: FunctionCall: day_of_week(...)
+			`,
+			nodesEliminatedWithoutDelayedNameRemoval: 2,
+			nodesEliminatedWithDelayedNameRemoval:    2,
+		},
+		"or between expressions with no selectors and selectors": {
+			expr: `foo or day_of_week()`,
+			expectedPlanWithoutDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- BinaryExpression: LHS or RHS
+						- LHS: VectorSelector: {__name__="foo"}
+						- RHS: FunctionCall: day_of_week(...)
+			`,
+			expectedPlanWithDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- DropName
+						- BinaryExpression: LHS or RHS
+							- LHS: VectorSelector: {__name__="foo"}
+							- RHS: FunctionCall: day_of_week(...)
+			`,
+			nodesEliminatedWithoutDelayedNameRemoval: 1,
+			nodesEliminatedWithDelayedNameRemoval:    1,
+		},
 	}
 
 	ctx := context.Background()

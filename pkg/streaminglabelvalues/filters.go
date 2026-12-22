@@ -250,10 +250,9 @@ func (q *quantizingFilter) Accept(value string) (bool, float64) {
 // BuildSortedSearch.
 //
 // A cursor makes the filter non-nil, which turns off the no-filter fast paths
-// of storage.ApplySearchHints and the TSDB limit pushdown. So in a TSDB block,
-// every page after the first reads and sorts all values of the label, even for
-// a search without terms. Avoiding that needs a lower bound in
-// storage.LabelHints, which Prometheus does not have.
+// of storage.ApplySearchHints and the TSDB limit pushdown. So the ingester uses
+// BuildSearchFilter only for a score ordering, and passes the cursor of a value
+// ordering as storage.SearchHints.ResumeAfter.
 func BuildSearchFilter(p *Params, order storage.Ordering) (storage.Filter, error) {
 	filter, err := BuildFilter(p)
 	if err != nil {

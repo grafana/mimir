@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"testing"
 
@@ -231,31 +232,29 @@ func TestMultiQuerier_SearchLabelNames_TimeRangeShortCircuit(t *testing.T) {
 	assert.Empty(t, vals)
 }
 
-func TestMultiQuerier_SearchLabelNames_LimitClampTriggersWarning(t *testing.T) {
-	distQ := &mockSearchQuerier{namesResults: []storage.SearchResult{searchResult("a", 1.0), searchResult("b", 1.0), searchResult("c", 1.0)}}
+// TestMultiQuerier_Search_IgnoresLabelLimits pins that -querier.max-label-names-limit and
+// -querier.max-label-values-limit do not limit a search. The search handler applies -querier.max-search-limit.
+func TestMultiQuerier_Search_IgnoresLabelLimits(t *testing.T) {
+	results := []storage.SearchResult{searchResult("a", 1.0), searchResult("b", 1.0), searchResult("c", 1.0)}
+	distQ := &mockSearchQuerier{namesResults: results, valuesResults: results}
 	mq := buildSearchTestMultiQuerier(t, distQ, nil, func(l *validation.Limits) {
-		l.MaxLabelNamesLimit = 100
+		l.MaxLabelNamesLimit = 1
+		l.MaxLabelValuesLimit = 1
 	})
+	ctx := user.InjectOrgID(t.Context(), "user-1")
+	hints := &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: 10_000}
 
-	ctx := user.InjectOrgID(context.Background(), "user-1")
-	rs := mq.SearchLabelNames(ctx, nil, &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: 10_000})
-	_, _, warns, err := drainSearchResultSet(t, rs)
-	require.NoError(t, err)
-	require.Len(t, warns, 1, "expected one clamp warning")
-	assert.Contains(t, warns[0], validation.MaxLabelNamesLimitFlag)
-}
-
-func TestMultiQuerier_SearchLabelNames_LimitClampNotTriggered(t *testing.T) {
-	distQ := &mockSearchQuerier{namesResults: []storage.SearchResult{searchResult("a", 1.0)}}
-	mq := buildSearchTestMultiQuerier(t, distQ, nil, func(l *validation.Limits) {
-		l.MaxLabelNamesLimit = 100
-	})
-
-	ctx := user.InjectOrgID(context.Background(), "user-1")
-	rs := mq.SearchLabelNames(ctx, nil, &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: 50})
-	_, _, warns, err := drainSearchResultSet(t, rs)
-	require.NoError(t, err)
-	assert.Empty(t, warns)
+	for name, rs := range map[string]func() storage.SearchResultSet{
+		"label names":  func() storage.SearchResultSet { return mq.SearchLabelNames(ctx, nil, hints) },
+		"label values": func() storage.SearchResultSet { return mq.SearchLabelValues(ctx, "env", nil, hints) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			vals, _, warns, err := drainSearchResultSet(t, rs())
+			require.NoError(t, err)
+			assert.Equal(t, []string{"a", "b", "c"}, vals)
+			assert.Empty(t, warns)
+		})
+	}
 }
 
 func TestMultiQuerier_SearchLabelNames_DedupAcrossSourcesKeepsHighestScoreUnderValueOrder(t *testing.T) {
@@ -309,22 +308,6 @@ func TestMultiQuerier_SearchLabelValues_ForwardsLabelName(t *testing.T) {
 	vals, _, _, err := drainSearchResultSet(t, rs)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"dev", "prod", "staging"}, vals)
-}
-
-func TestMultiQuerier_SearchLabelValues_LimitClampUsesValuesLimit(t *testing.T) {
-	distQ := &mockSearchQuerier{valuesResults: []storage.SearchResult{searchResult("a", 1.0), searchResult("b", 1.0), searchResult("c", 1.0)}}
-	mq := buildSearchTestMultiQuerier(t, distQ, nil, func(l *validation.Limits) {
-		l.MaxLabelValuesLimit = 100
-		l.MaxLabelNamesLimit = 50 // distinct value so we can assert which one fired.
-	})
-
-	ctx := user.InjectOrgID(context.Background(), "user-1")
-	rs := mq.SearchLabelValues(ctx, "env", nil, &storage.SearchHints{OrderBy: storage.OrderByValueAsc, Limit: 10_000})
-	_, _, warns, err := drainSearchResultSet(t, rs)
-	require.NoError(t, err)
-	require.Len(t, warns, 1)
-	assert.Contains(t, warns[0], validation.MaxLabelValuesLimitFlag)
-	assert.NotContains(t, warns[0], validation.MaxLabelNamesLimitFlag)
 }
 
 // TestMultiQuerier_FetchMetricMetadata covers the delegation to the
@@ -386,6 +369,8 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		}
 		return storage.NewSearchResultSetFromSlice(results, warns)
 	}
+	// noLimit is larger than the number of results in each test.
+	const noLimit = math.MaxInt
 
 	t.Run("empty inner emits nothing, never fetches, and At() is the zero value", func(t *testing.T) {
 		fetched := false
@@ -393,7 +378,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 			fetched = true
 			return nil, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner(""), fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner(""), fetch, 10, noLimit, log.NewNopLogger())
 
 		assert.Equal(t, storage.SearchResult{}, rs.At(), "At() before Next() must be the zero value")
 		require.False(t, rs.Next())
@@ -404,7 +389,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		fetch := func(_ context.Context, _ []string) (map[string]metadata.Metadata, error) {
 			return map[string]metadata.Metadata{"a": md("help a")}, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, noLimit, log.NewNopLogger())
 
 		got := drain(t, rs)
 		require.Len(t, got, 2)
@@ -425,7 +410,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 			}
 			return out, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b", "c", "d", "e"), fetch, 2, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b", "c", "d", "e"), fetch, 2, noLimit, log.NewNopLogger())
 
 		got := drain(t, rs)
 		var vals []string
@@ -454,7 +439,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 					calls = append(calls, append([]string(nil), names...))
 					return nil, nil
 				}
-				rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", tc.vals...), fetch, 10, 0, log.NewNopLogger())
+				rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", tc.vals...), fetch, 10, noLimit, log.NewNopLogger())
 
 				drain(t, rs)
 				assert.Equal(t, [][]string{tc.want}, calls)
@@ -466,7 +451,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
 			return map[string]metadata.Metadata{"b": md("help b"), "c": md("help c"), "d": md("help d")}, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b", "c", "d"), fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b", "c", "d"), fetch, 10, noLimit, log.NewNopLogger())
 
 		got := drain(t, rs)
 		require.Len(t, got, 4)
@@ -492,7 +477,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
 			return fetched, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner(""), fetch, n, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner(""), fetch, n, noLimit, log.NewNopLogger())
 
 		allocs := testing.AllocsPerRun(10, func() { rs.enrich(batch) })
 		// The map allocation count grows with its capacity, so measure it
@@ -545,7 +530,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
 			return nil, errors.New("ingesters unavailable")
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, noLimit, log.NewNopLogger())
 
 		got := drain(t, rs)
 		require.Len(t, got, 2)
@@ -559,7 +544,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
 			return map[string]metadata.Metadata{"a": md("help a")}, errors.New("tenant t2: ingesters unavailable")
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, noLimit, log.NewNopLogger())
 
 		got := drain(t, rs)
 		require.Len(t, got, 2)
@@ -575,7 +560,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 			return nil, errors.New("ingesters unavailable")
 		}
 		inner := newInner("inner warn", "a", "b", "c")
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), inner, fetch, 1, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), inner, fetch, 1, noLimit, log.NewNopLogger())
 
 		require.Len(t, drain(t, rs), 3)
 		assert.ElementsMatch(t, []string{errSearchMetadataFetchFailed.Error(), "inner warn"}, slices.Collect(maps.Keys(rs.Warnings())))
@@ -593,7 +578,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 			}
 			return out, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b", "c", "d"), fetch, 2, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b", "c", "d"), fetch, 2, noLimit, log.NewNopLogger())
 
 		got := drain(t, rs)
 		require.Len(t, got, 4)
@@ -607,7 +592,7 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
 			return nil, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("inner warn", "a"), fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("inner warn", "a"), fetch, 10, noLimit, log.NewNopLogger())
 
 		_ = drain(t, rs)
 		var warns []string
@@ -627,13 +612,93 @@ func TestMetadataEnrichingSearchResultSet_Next(t *testing.T) {
 			}
 			return out, nil
 		}
-		rs := newMetadataEnrichingSearchResultSet(t.Context(), inner, fetch, 10, 0, log.NewNopLogger())
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), inner, fetch, 10, noLimit, log.NewNopLogger())
 
 		got := drain(t, rs)
 		require.Len(t, got, 1)
 		require.NotNil(t, got[0].Metadata, "partial results before the error are still enriched")
 		require.ErrorIs(t, rs.Err(), innerErr, "the wrapper must surface the inner source error via Err()")
 		require.NoError(t, rs.Close(), "Close delegates to the inner set")
+	})
+
+	t.Run("with requireMetadata, a fetch error fails the set and emits nothing of that batch", func(t *testing.T) {
+		fetchErr := errors.New("ingesters unavailable")
+		calls := 0
+		fetch := func(_ context.Context, names []string) (map[string]metadata.Metadata, error) {
+			calls++
+			if calls == 2 {
+				return map[string]metadata.Metadata{"c": md("help c")}, fetchErr
+			}
+			out := make(map[string]metadata.Metadata, len(names))
+			for _, n := range names {
+				out[n] = md("help " + n)
+			}
+			return out, nil
+		}
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("inner warn", "a", "b", "c", "d", "e"), fetch, 2, noLimit, log.NewNopLogger())
+		rs.requireMetadata = true
+
+		got := drain(t, rs)
+		require.Len(t, got, 2, "the set stops at the failed batch, even with partial metadata")
+		assert.Equal(t, []string{"a", "b"}, []string{got[0].Value, got[1].Value})
+		require.EqualError(t, rs.Err(), "failed to fetch metric metadata: ingesters unavailable")
+		require.ErrorIs(t, rs.Err(), fetchErr)
+		assert.Equal(t, 2, calls, "the set does not fetch after a failed fetch")
+		assert.Equal(t, []error{errors.New("inner warn")}, rs.Warnings().AsErrors(), "a failed fetch is an error, not a warning")
+		require.NoError(t, rs.Close())
+	})
+
+	t.Run("with requireMetadata, a result without a record adds a warning", func(t *testing.T) {
+		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
+			return map[string]metadata.Metadata{"a": md("help a")}, nil
+		}
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, noLimit, log.NewNopLogger())
+		rs.requireMetadata = true
+
+		got := drain(t, rs)
+		require.Len(t, got, 2)
+		require.NotNil(t, got[0].Metadata)
+		assert.Nil(t, got[1].Metadata)
+		require.NoError(t, rs.Err())
+		assert.Equal(t, []error{errSearchMetadataMissing}, rs.Warnings().AsErrors())
+	})
+
+	t.Run("with requireMetadata, the fetch and the lookup use only the exact family name", func(t *testing.T) {
+		var fetched []string
+		fetch := func(_ context.Context, names []string) (map[string]metadata.Metadata, error) {
+			fetched = names
+			return map[string]metadata.Metadata{"queue": {Type: model.MetricTypeCounter, Help: "help queue"}}, nil
+		}
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "queue_total"), fetch, 10, noLimit, log.NewNopLogger())
+		rs.requireMetadata = true
+
+		got := drain(t, rs)
+		require.Len(t, got, 1)
+		assert.Nil(t, got[0].Metadata, "the counter family queue must not give its record to the family queue_total")
+		assert.Equal(t, []string{"queue_total"}, fetched)
+		assert.Equal(t, []error{errSearchMetadataMissing}, rs.Warnings().AsErrors())
+	})
+
+	t.Run("with requireMetadata, the result past the limit is not checked for a record", func(t *testing.T) {
+		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
+			return map[string]metadata.Metadata{"a": md("help a")}, nil
+		}
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a", "b"), fetch, 10, 1, log.NewNopLogger())
+		rs.requireMetadata = true
+
+		require.Len(t, drain(t, rs), 2)
+		require.NoError(t, rs.Err())
+		assert.Empty(t, rs.Warnings())
+	})
+
+	t.Run("without requireMetadata, a result without a record adds no warning", func(t *testing.T) {
+		fetch := func(context.Context, []string) (map[string]metadata.Metadata, error) {
+			return nil, nil
+		}
+		rs := newMetadataEnrichingSearchResultSet(t.Context(), newInner("", "a"), fetch, 10, noLimit, log.NewNopLogger())
+
+		require.Len(t, drain(t, rs), 1)
+		assert.Empty(t, rs.Warnings())
 	})
 }
 

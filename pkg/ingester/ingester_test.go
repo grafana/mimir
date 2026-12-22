@@ -5880,6 +5880,72 @@ func Test_Ingester_Query(t *testing.T) {
 	}
 }
 
+func TestIngester_ActiveSeriesDisabled(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.ActiveSeriesMetrics.Enabled = false
+	i := requireActiveIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), "test")
+	_, err := i.Push(ctx, mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "requests"), 1, 100000))
+	require.NoError(t, err)
+
+	db := i.getTSDB("test")
+	require.Equal(t, uint64(1), db.Head().NumSeries())
+	require.Zero(t, db.db.purgeAndCountActiveSeries(time.Now()))
+	stats, err := i.UserStats(ctx, &client.UserStatsRequest{CountMethod: client.ACTIVE})
+	require.NoError(t, err)
+	require.Zero(t, stats.NumSeries)
+}
+
+func TestIngester_ActiveSeriesQueriesAfterPurge(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.ActiveSeriesMetrics.Enabled = true
+	i := requireActiveIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), "test")
+	push := func(job string) {
+		t.Helper()
+		_, err := i.Push(ctx, mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "requests", "job", job), 1, 100000))
+		require.NoError(t, err)
+	}
+
+	push("expired")
+	db := i.getTSDB("test")
+	require.Zero(t, db.db.purgeAndCountActiveSeries(time.Now().Add(cfg.ActiveSeriesMetrics.IdleTimeout+time.Minute)))
+	push("active")
+	require.Equal(t, uint64(2), db.Head().NumSeries())
+
+	stats, err := i.UserStats(ctx, &client.UserStatsRequest{CountMethod: client.ACTIVE})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), stats.NumSeries)
+
+	values := &mockLabelNamesAndValuesServer{context: ctx}
+	require.NoError(t, i.LabelNamesAndValues(&client.LabelNamesAndValuesRequest{CountMethod: client.ACTIVE}, values))
+	require.ElementsMatch(t, []*client.LabelValues{
+		{LabelName: model.MetricNameLabel, Values: []string{"requests"}},
+		{LabelName: "job", Values: []string{"active"}},
+	}, extractItemsWithSortedValues(values.SentResponses))
+
+	counts := &mockLabelValuesCardinalityServer{context: ctx}
+	require.NoError(t, i.LabelValuesCardinality(&client.LabelValuesCardinalityRequest{
+		CountMethod: client.ACTIVE, LabelNames: []string{"job"},
+	}, counts))
+	require.Len(t, counts.SentResponses, 1)
+	require.Equal(t, []*client.LabelValueSeriesCount{
+		{LabelName: "job", LabelValueSeries: map[string]uint64{"active": 1}},
+	}, counts.SentResponses[0].Items)
+}
+
+func TestIngester_LabelQueriesRejectUnknownCountMethod(t *testing.T) {
+	i := requireActiveIngesterWithBlocksStorage(t, defaultIngesterTestConfig(t), prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), userID)
+	_, err := i.Push(ctx, mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "requests"), 1, 100000))
+	require.NoError(t, err)
+	const unknown client.CountMethod = 99
+	err = i.LabelNamesAndValues(&client.LabelNamesAndValuesRequest{CountMethod: unknown}, &mockLabelNamesAndValuesServer{context: ctx})
+	require.ErrorContains(t, err, "unknown count method")
+	err = i.LabelValuesCardinality(&client.LabelValuesCardinalityRequest{CountMethod: unknown}, &mockLabelValuesCardinalityServer{context: ctx})
+	require.ErrorContains(t, err, "unknown count method")
+}
+
 func TestIngester_LabelNamesAndValues(t *testing.T) {
 	series := []util_test.Series{
 		{
@@ -7433,6 +7499,167 @@ func mockWriteRequest(t testing.TB, lbls labels.Labels, value float64, timestamp
 	return req
 }
 
+func TestIngester_refreshHeadStatisticsForAllUsers(t *testing.T) {
+	const (
+		minSeriesForPlanning = 10
+		minSeriesChange      = 6
+		changeRatio          = 0.5
+		onlyChanged          = true
+	)
+
+	t.Run("change check uses the configured ratio and minimum change", func(t *testing.T) {
+		i, registry := prepareIngesterForHeadStatistics(t, minSeriesForPlanning, minSeriesChange, changeRatio, time.Hour, time.Hour)
+
+		pushHeadStatisticsSeries(t, i, "user-1", 0, 10)
+		db := i.getTSDB("user-1")
+		require.NotNil(t, db)
+		require.NoError(t, db.generateHeadStatistics())
+		require.Equal(t, uint64(10), db.headSeriesAtLastStatsCollection)
+
+		// 15 series, 5 more than at the last collection (0.5): reaches the ratio but not the minimum change, so no collection.
+		pushHeadStatisticsSeries(t, i, "user-1", 10, 15)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
+		assertHeadStatisticsChangeRefreshes(t, registry, 0)
+		require.Equal(t, uint64(10), db.headSeriesAtLastStatsCollection)
+
+		// 16 series, 6 more than at the last collection (0.6): reaches both, so the statistics are collected again.
+		pushHeadStatisticsSeries(t, i, "user-1", 15, 16)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
+		assertHeadStatisticsChangeRefreshes(t, registry, 1)
+		require.Equal(t, uint64(16), db.headSeriesAtLastStatsCollection)
+
+		// 23 series, 7 more than at the last collection (0.44): reaches the minimum change but not the ratio, so no collection.
+		pushHeadStatisticsSeries(t, i, "user-1", 16, 23)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
+		assertHeadStatisticsChangeRefreshes(t, registry, 1)
+		require.Equal(t, uint64(16), db.headSeriesAtLastStatsCollection)
+
+		// 24 series, 8 more than at the last collection (0.5): reaches both, so the statistics are collected again.
+		pushHeadStatisticsSeries(t, i, "user-1", 23, 24)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
+		assertHeadStatisticsChangeRefreshes(t, registry, 2)
+		require.Equal(t, uint64(24), db.headSeriesAtLastStatsCollection)
+	})
+
+	t.Run("periodic collection ignores the change check", func(t *testing.T) {
+		i, registry := prepareIngesterForHeadStatistics(t, minSeriesForPlanning, minSeriesChange, changeRatio, time.Hour, time.Hour)
+
+		pushHeadStatisticsSeries(t, i, "user-1", 0, 10)
+		db := i.getTSDB("user-1")
+		require.NotNil(t, db)
+		require.NoError(t, db.generateHeadStatistics())
+		require.Equal(t, uint64(10), db.headSeriesAtLastStatsCollection)
+
+		pushHeadStatisticsSeries(t, i, "user-1", 10, 11)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), !onlyChanged)
+		assertHeadStatisticsChangeRefreshes(t, registry, 0)
+		require.Equal(t, uint64(11), db.headSeriesAtLastStatsCollection)
+	})
+}
+
+func TestShouldRefreshHeadStatistics(t *testing.T) {
+	tests := map[string]struct {
+		current              uint64
+		last                 uint64
+		minSeriesForPlanning uint64
+		minSeriesChange      uint64
+		ratio                float64
+		expected             bool
+	}{
+		"growth below ratio": {current: 29_999, last: 20_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+		"growth at ratio":    {current: 30_000, last: 20_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: true},
+		"no growth":          {current: 20_000, last: 20_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+		"shrink at ratio":    {current: 20_000, last: 30_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+
+		"growth from empty head, below min series for planning": {current: 9_999, last: 0, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+		"growth from empty head, at min series for planning":    {current: 10_000, last: 0, minSeriesForPlanning: 10_000, ratio: 0.5, expected: true},
+		"growth at ratio, below min series for planning":        {current: 9_999, last: 5_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+		"growth at ratio, at min series for planning":           {current: 10_000, last: 5_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: true},
+		"growth past min series for planning, below ratio":      {current: 10_099, last: 9_999, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+
+		"growth at ratio, below min series change": {current: 30_000, last: 20_000, minSeriesForPlanning: 10_000, minSeriesChange: 10_001, ratio: 0.5, expected: false},
+		"growth at ratio, at min series change":    {current: 30_000, last: 20_000, minSeriesForPlanning: 10_000, minSeriesChange: 10_000, ratio: 0.5, expected: true},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, shouldRefreshHeadStatistics(tc.current, tc.last, tc.minSeriesForPlanning, tc.minSeriesChange, tc.ratio))
+		})
+	}
+}
+
+func TestIngester_periodicHeadStatisticsCollection(t *testing.T) {
+	for name, tc := range map[string]struct {
+		changeCheckFrequency    time.Duration
+		expectedChangeRefreshes int
+	}{
+		"runs both on their own schedules":                           {changeCheckFrequency: 900 * time.Millisecond, expectedChangeRefreshes: 1},
+		"runs only the collection when the change check is disabled": {changeCheckFrequency: 0, expectedChangeRefreshes: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const (
+					minSeriesForPlanning = 5
+					changeRatio          = 0.5
+					collectionFrequency  = time.Second
+				)
+				i, registry := prepareIngesterForHeadStatistics(t, minSeriesForPlanning, 0, changeRatio, collectionFrequency, tc.changeCheckFrequency)
+
+				// 5 series cross the minimum, so the change check at 900ms collects the statistics again.
+				pushHeadStatisticsSeries(t, i, "user-1", 0, 5)
+				db := i.getTSDB("user-1")
+				require.NotNil(t, db)
+				time.Sleep(950 * time.Millisecond)
+				assertHeadStatisticsChangeRefreshes(t, registry, tc.expectedChangeRefreshes)
+
+				// 1 more series is below the ratio, so only the periodic collection at 1s sees 6 series.
+				pushHeadStatisticsSeries(t, i, "user-1", 5, 6)
+				time.Sleep(450 * time.Millisecond)
+				require.NoError(t, services.StopAndAwaitTerminated(t.Context(), i))
+
+				assertHeadStatisticsChangeRefreshes(t, registry, tc.expectedChangeRefreshes)
+				require.Equal(t, uint64(6), db.headSeriesAtLastStatsCollection)
+			})
+		})
+	}
+}
+
+func prepareIngesterForHeadStatistics(t *testing.T, minSeriesForPlanning, minSeriesChange uint64, changeRatio float64, collectionFrequency, changeCheckFrequency time.Duration) (*Ingester, *prometheus.Registry) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled = true
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.MinSeriesPerBlockForQueryPlanning = minSeriesForPlanning
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsCollectionFrequency = collectionFrequency
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsChangeCheckFrequency = changeCheckFrequency
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsChangeRatio = changeRatio
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsChangeMinSeries = minSeriesChange
+
+	registry := prometheus.NewPedanticRegistry()
+	i, r, err := prepareIngesterWithBlocksStorage(t, cfg, nil, registry)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+	return i, registry
+}
+
+func pushHeadStatisticsSeries(t testing.TB, i *Ingester, userID string, from, to int) {
+	ctx := user.InjectOrgID(t.Context(), userID)
+	for n := from; n < to; n++ {
+		lbls := labels.FromStrings(model.MetricNameLabel, "test_metric", "series", strconv.Itoa(n))
+		_, err := i.Push(ctx, mockWriteRequest(t, lbls, 1, int64(n)))
+		require.NoError(t, err)
+	}
+}
+
+func assertHeadStatisticsChangeRefreshes(t *testing.T, registry *prometheus.Registry, expected int) {
+	t.Helper()
+	const metricName = "cortex_ingester_head_statistics_change_refreshes_total"
+	expectedMetrics := fmt.Sprintf(`
+		# HELP %[1]s Total number of head statistics collections triggered by growth of the head series count.
+		# TYPE %[1]s counter
+		%[1]s %[2]d
+	`, metricName, expected)
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expectedMetrics), metricName))
+}
+
 func prepareHealthyIngester(b testing.TB, mutateLimits func(*validation.Limits)) *Ingester {
 	cfg := defaultIngesterTestConfig(b)
 	limits := defaultLimitsTestConfig()
@@ -7605,6 +7832,46 @@ func TestIngester_OpenExistingTSDBOnStartup(t *testing.T) {
 					require.NotNil(t, i.getTSDB(userID))
 				}
 				require.Nil(t, i.getTSDB("user2"))
+			},
+		},
+		"should finish interrupted deletions and open the tenant's current TSDB": {
+			walReplayConcurrency: 10,
+			setup: func(t *testing.T, dir string) {
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "user0", "dummy"), 0o700))
+
+				// The missing WAL segment would prevent the old TSDB from opening.
+				walDir := filepath.Join(dir, "user0"+deletingTSDBDirSuffix, "wal")
+				require.NoError(t, os.MkdirAll(walDir, 0o700))
+				require.NoError(t, os.WriteFile(filepath.Join(walDir, "00000001"), nil, 0o600))
+				require.NoError(t, os.WriteFile(filepath.Join(walDir, "00000003"), nil, 0o600))
+				require.NoError(t, os.Mkdir(filepath.Join(dir, "user1"+deletingTSDBDirSuffix), 0o700))
+			},
+			check: func(t *testing.T, i *Ingester) {
+				require.Equal(t, []string{"user0"}, i.getTSDBUsers())
+				require.NoDirExists(t, i.cfg.BlocksStorageConfig.TSDB.BlocksDir("user0")+deletingTSDBDirSuffix)
+				require.NoDirExists(t, i.cfg.BlocksStorageConfig.TSDB.BlocksDir("user1")+deletingTSDBDirSuffix)
+			},
+		},
+		"should skip an unreadable TSDB directory pending deletion": {
+			walReplayConcurrency: 10,
+			setup: func(t *testing.T, dir string) {
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "user1", "dummy"), 0o700))
+
+				// An empty directory can be removed without reading it.
+				deletingDir := filepath.Join(dir, "user0"+deletingTSDBDirSuffix)
+				require.NoError(t, os.MkdirAll(filepath.Join(deletingDir, "wal"), 0o700))
+				require.NoError(t, os.Chmod(deletingDir, 0o000))
+				t.Cleanup(func() { require.NoError(t, os.Chmod(deletingDir, 0o700)) })
+
+				_, err := os.ReadDir(deletingDir)
+				if err == nil {
+					t.Skip("process can read directories with mode 0000")
+				}
+				require.ErrorIs(t, err, os.ErrPermission)
+			},
+			check: func(t *testing.T, i *Ingester) {
+				require.Equal(t, []string{"user1"}, i.getTSDBUsers())
+				require.DirExists(t, i.cfg.BlocksStorageConfig.TSDB.BlocksDir("user0")+deletingTSDBDirSuffix)
 			},
 		},
 		"should load all TSDBs on walReplayConcurrency < number of TSDBs": {
@@ -8918,6 +9185,51 @@ func TestIngester_closeAllTSDB_waitsForInFlightAppends(t *testing.T) {
 
 	// Verify the TSDB was closed.
 	require.Nil(t, i.getTSDB(userID))
+}
+
+func TestIngesterOldestUnshippedBlockMetricIgnoresFullyShippedTenants(t *testing.T) {
+	chunkRange := 2 * time.Hour
+	chunkRangeMilliSec := chunkRange.Milliseconds()
+	cfg := defaultIngesterTestConfig(t)
+	cfg.BlocksStorageConfig.TSDB.BlockRanges = []time.Duration{chunkRange}
+
+	reg := prometheus.NewPedanticRegistry()
+	i, r, err := prepareIngesterWithBlocksStorage(t, cfg, nil, reg)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+
+	pushAndCompact := func(tenant string) *userTSDB {
+		ctx := user.InjectOrgID(context.Background(), tenant)
+		for j := int64(0); j < 3; j++ {
+			req := mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "test"), 0, j*chunkRangeMilliSec)
+			_, err := i.Push(ctx, req)
+			require.NoError(t, err)
+		}
+		db := i.getTSDB(tenant)
+		require.NotNil(t, db)
+		require.NoError(t, db.Compact())
+		require.NotEmpty(t, db.Blocks())
+		return db
+	}
+
+	// The first tenant has unshipped blocks.
+	unshipped := pushAndCompact("user-1")
+	expected := unshipped.Blocks()[0].Meta().ULID.Time() / 1000
+
+	// The second tenant has shipped all of its blocks.
+	shipped := pushAndCompact("user-2")
+	shippedMeta := shipperMeta{Version: shipperMetaVersion1, Shipped: map[ulid.ULID]model.Time{}}
+	for _, b := range shipped.Blocks() {
+		shippedMeta.Shipped[b.Meta().ULID] = model.TimeFromUnixNano(time.Now().UnixNano())
+	}
+	require.NoError(t, writeShipperMetaFile(nil, shipped.prometheusDB().Dir(), shippedMeta))
+	require.NoError(t, shipped.prometheus().updateCachedShippedBlocks())
+	require.Zero(t, shipped.engine().OldestUnshippedBlockTime())
+
+	// Tenants are stored in a map, so check several times to cover different iteration orders.
+	for n := 0; n < 50; n++ {
+		require.Equal(t, float64(expected), i.getOldestUnshippedBlockMetric())
+	}
 }
 
 func TestIngesterNotDeleteUnshippedBlocks(t *testing.T) {
@@ -11274,7 +11586,7 @@ func testIngesterOutOfOrderCompactHeadStillActive(t *testing.T,
 	// Head should have 3 series, all 3 active
 	db := i.getTSDB(userID)
 	require.Equal(t, uint64(3), db.Head().NumSeries())
-	active, _, _, _ := db.activeSeries.Active()
+	active := db.db.activeSeriesTotal(time.Now())
 	require.Equal(t, 3, active)
 
 	// Run a regular compaction.
@@ -11286,7 +11598,7 @@ func testIngesterOutOfOrderCompactHeadStillActive(t *testing.T,
 	require.Equal(t, uint64(1), db.Head().NumSeries())
 
 	// There should be still 3 active series.
-	active, _, _, _ = db.activeSeries.Active()
+	active = db.db.activeSeriesTotal(time.Now())
 	require.Equal(t, 3, active)
 
 	// Send more samples to both series.
@@ -11300,7 +11612,7 @@ func testIngesterOutOfOrderCompactHeadStillActive(t *testing.T,
 	require.Equal(t, uint64(1), db.Head().NumSeries())
 
 	// There should be still 3 active series.
-	active, _, _, _ = db.activeSeries.Active()
+	active = db.db.activeSeriesTotal(time.Now())
 	require.Equal(t, 3, active)
 }
 

@@ -1218,8 +1218,10 @@ func TestQueryFrontendCardinalityEstimation(t *testing.T) {
 	const defaultShardCount = 8
 
 	flags := map[string]string{
-		"-query-frontend.results-cache.backend":                                    "memcached",
-		"-query-frontend.results-cache.memcached.addresses":                        "dns+" + memcached.NetworkEndpoint(e2ecache.MemcachedPort),
+		"-query-frontend.results-cache.backend":             "memcached",
+		"-query-frontend.results-cache.memcached.addresses": "dns+" + memcached.NetworkEndpoint(e2ecache.MemcachedPort),
+		// Flush every item immediately so cardinality estimates can be used.
+		"-query-frontend.results-cache.memcached.max-async-buffer-batch-items":     "1",
 		"-query-frontend.parallelize-shardable-queries":                            "true",
 		"-query-frontend.enable-remote-execution":                                  "true",
 		"-query-frontend.use-mimir-query-engine-for-sharding":                      "true",

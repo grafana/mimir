@@ -26,7 +26,7 @@ var (
 // callerCache memoizes resolved caller strings keyed by record PC. A PC's
 // file:line mapping is fixed for the process lifetime and log call sites are
 // static, so the cache is write-once, read-many and bounded by the number of
-// distinct call sites. 
+// distinct call sites.
 //
 // Kubernetes's klog does something similar to cache per-call-site verbosity
 // levels by PC (`vmap` in
@@ -148,7 +148,7 @@ func (h *GoKitHandler) Handle(_ context.Context, record slog.Record) error {
 // WithAttrs formats the provided attributes and caches them in the handler to
 // attach to all future log calls. It implements slog.Handler.
 func (h *GoKitHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	// No attrs, return it untouched. 
+	// No attrs, return it untouched.
 	if len(attrs) == 0 {
 		return h
 	}
@@ -208,7 +208,8 @@ func appendPair(pairs []any, groupPrefix string, attr slog.Attr) []any {
 		return pairs
 	}
 
-	switch attr.Value.Kind() {
+	kind := attr.Value.Kind()
+	switch kind {
 	case slog.KindGroup:
 		attrs := attr.Value.Group()
 		if len(attrs) > 0 {
@@ -236,12 +237,24 @@ func appendPair(pairs []any, groupPrefix string, attr slog.Attr) []any {
 			key = groupPrefix + "." + key
 		}
 
-		// Append string values as raw strings rather than boxed
-		// slog.Values, lean on string path optimizations in slog and
-		// go-kit/log.
-		if attr.Value.Kind() == slog.KindString {
+		switch kind {
+		case slog.KindString:
+			// Append string values as raw strings rather than boxed
+			// slog.Values, lean on string path optimizations in slog and
+			// go-kit/log.
 			pairs = append(pairs, key, attr.Value.String())
-		} else {
+		case slog.KindAny:
+			if err, ok := attr.Value.Any().(error); ok {
+				pairs = append(pairs, key, err)
+			} else {
+				// Not safe to unbox: logfmt can't encode raw
+				// slices, maps, or structs.
+				pairs = append(pairs, key, attr.Value)
+			}
+		case slog.KindDuration:
+			// go-kit renders a time.Duration via String(), same as slog.
+			pairs = append(pairs, key, attr.Value.Duration())
+		default:
 			pairs = append(pairs, key, attr.Value)
 		}
 	}

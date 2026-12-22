@@ -92,6 +92,7 @@
   ],
   baseBranchPatterns: [
     'main',
+    'release-3.3',
     'release-3.2',
     'release-3.1',
     'release-2.17',
@@ -111,6 +112,7 @@
     },
     {
       matchBaseBranches: [
+        'release-3.3',
         'release-3.2',
         'release-3.1',
         'release-2.17',

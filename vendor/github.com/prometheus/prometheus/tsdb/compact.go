@@ -96,6 +96,7 @@ type LeveledCompactor struct {
 	mergeFunc                   storage.VerticalChunkSeriesMergeFunc
 	blockExcludeFunc            BlockExcludeFilterFunc
 	postingsEncoder             index.PostingsEncoder
+	indexFormatVersion          int
 	postingsDecoderFactory      PostingsDecoderFactory
 	enableOverlappingCompaction bool
 	concurrencyOpts             LeveledCompactorConcurrencyOptions
@@ -166,6 +167,9 @@ func NewCompactorMetrics(r prometheus.Registerer) *CompactorMetrics {
 }
 
 type LeveledCompactorOptions struct {
+	// IndexFormatVersion selects the output index format. Zero writes V2.
+	IndexFormatVersion int
+
 	// PE specifies the postings encoder. It is called when compactor is writing out the postings for a label name/value pair during compaction.
 	// If it is nil then the default encoder is used. At the moment that is the "raw" encoder. See index.EncodePostingsRaw for more.
 	PE index.PostingsEncoder
@@ -232,6 +236,9 @@ func NewLeveledCompactorWithOptions(ctx context.Context, r prometheus.Registerer
 	if maxBlockChunkSegmentSize == 0 {
 		maxBlockChunkSegmentSize = chunks.DefaultChunkSegmentSize
 	}
+	if opts.IndexFormatVersion != 0 && opts.IndexFormatVersion != index.FormatV2 && opts.IndexFormatVersion != index.FormatV4 {
+		return nil, fmt.Errorf("unsupported index write version %d", opts.IndexFormatVersion)
+	}
 	pe := opts.PE
 	if pe == nil {
 		pe = index.EncodePostingsRaw
@@ -249,6 +256,7 @@ func NewLeveledCompactorWithOptions(ctx context.Context, r prometheus.Registerer
 		useUncachedIO:               opts.UseUncachedIO,
 		mergeFunc:                   mergeFunc,
 		postingsEncoder:             pe,
+		indexFormatVersion:          opts.IndexFormatVersion,
 		postingsDecoderFactory:      opts.PD,
 		enableOverlappingCompaction: opts.EnableOverlappingCompaction,
 		concurrencyOpts:             DefaultLeveledCompactorConcurrencyOptions(),
@@ -939,9 +947,17 @@ func (w *instrumentedChunkWriter) WriteChunks(chunks ...chunks.Meta) error {
 // write creates new output blocks that are the union of the provided blocks into dir.
 func (c *LeveledCompactor) write(dest string, outBlocks []shardedBlock, blockPopulator BlockPopulator, blocks ...BlockReader) (err error) {
 	var closers []io.Closer
+	var indexWriters []*index.Writer
 
 	defer func(t time.Time) {
 		err = errors.Join(err, closeAll(closers))
+		// Abort before removing tmp dirs, so failed or empty compactions
+		// release mappings and files without building postings or syncing.
+		for _, indexw := range indexWriters {
+			if indexw != nil {
+				err = errors.Join(err, indexw.Abort())
+			}
+		}
 
 		for _, ob := range outBlocks {
 			if ob.tmpDir != "" {
@@ -1003,15 +1019,13 @@ func (c *LeveledCompactor) write(dest string, outBlocks []shardedBlock, blockPop
 
 		outBlocks[ix].chunkw = chunkw
 
-		var indexw IndexWriter
-		indexw, err = index.NewWriterWithEncoder(c.ctx, filepath.Join(tmp, indexFilename), c.postingsEncoder)
+		indexw, err := index.NewWriterWithOptions(c.ctx, filepath.Join(tmp, indexFilename), index.WriterOptions{FormatVersion: c.indexFormatVersion, PostingsEncoder: c.postingsEncoder})
 		if err != nil {
 			return fmt.Errorf("open index writer: %w", err)
 		}
-		indexw = newPreventDoubleCloseIndexWriter(indexw) // We now close indexWriter in populateBlock, but keep it in the closers here as well.
-		closers = append(closers, indexw)
+		indexWriters = append(indexWriters, indexw)
 
-		outBlocks[ix].indexw = indexw
+		outBlocks[ix].indexw = newPreventDoubleCloseIndexWriter(indexw) // We now close indexWriter in populateBlock, but keep it in indexWriters here as well.
 	}
 
 	// We use MinTime and MaxTime from first output block, because ALL output blocks have the same min/max times set.
@@ -1029,19 +1043,27 @@ func (c *LeveledCompactor) write(dest string, outBlocks []shardedBlock, blockPop
 	// though these are covered under defer. This is because in Windows,
 	// you cannot delete these unless they are closed and the defer is to
 	// make sure they are closed if the function exits due to an error above.
-	var errs []error
-	for _, w := range closers {
-		errs = append(errs, w.Close())
-	}
+	chunkErr := closeAll(closers)
 	closers = closers[:0] // Avoid closing the writers twice in the defer.
-	if err := errors.Join(errs...); err != nil {
-		return err
+	if chunkErr != nil {
+		return chunkErr
 	}
 
-	for _, ob := range outBlocks {
-		// Populated block is empty, don't write meta file for it.
+	for ix, ob := range outBlocks {
+		// Populated block is empty, abort index writer and don't write meta file for it.
 		if ob.meta.Stats.NumSamples == 0 {
+			abortErr := indexWriters[ix].Abort()
+			indexWriters[ix] = nil
+			if abortErr != nil {
+				return abortErr
+			}
 			continue
+		}
+
+		indexErr := ob.indexw.Close()
+		indexWriters[ix] = nil
+		if indexErr != nil {
+			return indexErr
 		}
 
 		if _, err = writeMetaFile(c.logger, ob.tmpDir, ob.meta); err != nil {

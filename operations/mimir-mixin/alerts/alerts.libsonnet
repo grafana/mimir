@@ -58,7 +58,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
       rate_interval=$.rateInterval('1m'),
       sum_by=[$._config.alert_aggregation_labels, $._config.per_job_label, 'route'],
       comment=|||
-        # The following 5xx errors considered as non-error:
+        # The following 5xx errors are considered as non-error:
         # - 529: used by distributor rate limiting (using 529 instead of 429 to let the client retry)
         # - 598: used by GEM gateway when the client is very slow to send the request and the gateway times out reading the request body
       |||,
@@ -230,6 +230,35 @@ local utils = import 'mixin-utils/utils.libsonnet';
           },
         },
         {
+          alert: $.alertName('InconsistentCompartmentEpochs'),
+          expr: |||
+            # All components are compared, also the components that don't use the compartment epochs.
+            count by (%(alert_aggregation_labels)s) (
+                count by (%(alert_aggregation_labels)s, sha256) (cortex_compartments_epochs_hash)
+                unless on (%(alert_aggregation_labels)s, sha256)
+                # Don't include hashes that are still being rolled out.
+                # The number of instances that export a hash changes while the compartment epochs propagate.
+                (changes((count by (%(alert_aggregation_labels)s, sha256) (cortex_compartments_epochs_hash))[%(rate_interval)s:%(step_interval)s]) > 0)
+                # Don't include hashes that didn't exist one minute ago.
+                # changes() == 0 for metrics appearing for the first time.
+                and on (%(alert_aggregation_labels)s, sha256)
+                group by (%(alert_aggregation_labels)s, sha256) (cortex_compartments_epochs_hash offset 1m)
+            ) > 1
+          ||| % $._config {
+            rate_interval: $.rateInterval('10m'),
+            step_interval: $.stepInterval('30s'),
+          },
+          'for': '5m',
+          labels: {
+            severity: 'critical',
+          },
+          annotations: {
+            message: |||
+              %(product)s instances in %(alert_aggregation_variables)s use {{ $value }} different compartment epochs configs.
+            ||| % $._config,
+          },
+        },
+        {
           alert: $.alertName('BlockedQueryRuleExpired'),
           expr: |||
             # min() picks the earliest expiry among the tenant's blocked_queries rules, so this fires as soon as
@@ -272,27 +301,12 @@ local utils = import 'mixin-utils/utils.libsonnet';
         {
           alert: $.alertName('SchedulerQueriesStuck'),
           expr: |||
-            # There are some queries in the queue.
-            (sum by (%(group_by)s, %(job_label)s) (cortex_query_scheduler_queue_length) > 0)
-
-            # And the queue size doesn't decrease.
-            # We use a hardcoded 5s subquery step rather than a dynamic step interval. Prometheus aligns subquery
-            # evaluation times to the Unix epoch modulo the step, so a larger step can miss brief decreases in
-            # queue length that fall between evaluation points, causing delta() to appear non-negative even when
-            # the queue is slowly draining. With 5s we get dense sampling to detect any short-term downward trend.
-            and (
-              min_over_time(
-                delta(
-                  sum by (%(group_by)s, %(job_label)s) (cortex_query_scheduler_queue_length)
-                  [%(rate_interval)s:5s]
-                )
-                [%(rate_interval)s:5s]
-              ) >= 0
-            )
+            max by (%(group_by)s, %(job_label)s) (
+              cortex_query_scheduler_queue_max_wait_seconds
+            ) > 60
           ||| % {
             group_by: $._config.alert_aggregation_labels,
             job_label: $._config.per_job_label,
-            rate_interval: $.rateInterval('1m'),
           },
           'for': '7m',  // We don't want to block for longer.
           labels: {
@@ -301,7 +315,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
           annotations: (
             {
               message: |||
-                There are {{ $value }} queued up queries in %(alert_aggregation_variables)s {{ $labels.%(per_job_label)s }}.
+                The oldest query queued in %(alert_aggregation_variables)s {{ $labels.%(per_job_label)s }} has been waiting for {{ printf "%%.0f" $value }} seconds.
               ||| % $._config,
             }
           ) + (

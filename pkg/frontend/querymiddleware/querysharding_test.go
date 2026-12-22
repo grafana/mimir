@@ -1835,6 +1835,14 @@ func TestMapEngineError(t *testing.T) {
 			err:      apierror.New(apierror.TypeNotFound, "not found"),
 			expected: apierror.New(apierror.TypeNotFound, "not found"),
 		},
+		"already APIError with a retry hint": {
+			err:      apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfterFromConfig(),
+			expected: apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfterFromConfig(),
+		},
+		"wrapped APIError with a retry hint": {
+			err:      fmt.Errorf("expanding series: %w", apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfterFromConfig()),
+			expected: fmt.Errorf("expanding series: %w", apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfterFromConfig()),
+		},
 		"context canceled": {
 			err:      context.Canceled,
 			expected: apierror.New(apierror.TypeCanceled, "context canceled"),

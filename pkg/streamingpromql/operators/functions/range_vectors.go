@@ -655,6 +655,15 @@ func resetsChanges(isReset bool) RangeVectorStepFunction {
 			return 0, false, nil, nil
 		}
 
+		if len(hHead) == 0 && !step.Anchored {
+			// Most windows only have floats. The loop below handles floats and histograms together and loads
+			// each point through a closure, which costs several times more per point than a plain loop over the
+			// float slices. This matters for long ranges, where this function reads the whole window at each step.
+			count, prevFloat := countFloatResetsOrChanges(fHead[1:], fHead[0].F, isReset)
+			tailCount, _ := countFloatResetsOrChanges(fTail, prevFloat, isReset)
+			return count + tailCount, true, nil, nil
+		}
+
 		count := 0.0
 		var prevFloat float64
 		var prevHist *histogram.FloatHistogram
@@ -778,6 +787,31 @@ func resetsChanges(isReset bool) RangeVectorStepFunction {
 
 		return count, true, nil, nil
 	}
+}
+
+// countFloatResetsOrChanges returns the number of counter resets (if isReset is true) or value changes in points,
+// where prev is the value of the point before points. It also returns the value of the last point in points, or
+// prev if points is empty.
+func countFloatResetsOrChanges(points []promql.FPoint, prev float64, isReset bool) (float64, float64) {
+	count := 0.0
+
+	if isReset {
+		for _, p := range points {
+			if p.F < prev {
+				count++
+			}
+			prev = p.F
+		}
+	} else {
+		for _, p := range points {
+			if p.F != prev && !(math.IsNaN(p.F) && math.IsNaN(prev)) {
+				count++
+			}
+			prev = p.F
+		}
+	}
+
+	return count, prev
 }
 
 var Deriv = FunctionOverRangeVectorDefinition{

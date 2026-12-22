@@ -246,7 +246,7 @@ mimir-build-image/$(UPTODATE): mimir-build-image/*
 # All the boiler plate for building golang follows:
 SUDO := $(shell docker info >/dev/null 2>&1 || echo "sudo -E")
 BUILD_IN_CONTAINER ?= true
-LATEST_BUILD_IMAGE_TAG ?= pr17604-6e672dbad9@sha256:ca8d47b3b22913a3270aa53c2bf96e79887336b552e21392538dc12dff3d9fce
+LATEST_BUILD_IMAGE_TAG ?= pr17846-9e3e8cca71@sha256:b911140114d8755d87e7b70d543fcccde9269771c3c51d0ea4516962202ec9c6
 
 # TTY is parameterized to allow CI and scripts to run builds,
 # as it currently disallows TTY devices.
@@ -351,7 +351,7 @@ LINT_GO_ENV := CGO_ENABLED=0 GOFLAGS="-tags=$(GO_TAGS)"
 .PHONY: lint-checklocks
 lint-checklocks: ## Check mutex contracts in the annotated packages.
 	@command -v checklocks >/dev/null || { echo "checklocks not found; run this target in mimir-build-image or install checklocks on PATH" >&2; exit 1; }
-	$(LINT_GO_ENV) go vet -vettool=$$(command -v checklocks) -inferred=false ./pkg/querier/worker ./pkg/usagetracker/hll ./pkg/usagetracker/usagetrackerclient
+	$(LINT_GO_ENV) go vet -vettool=$$(command -v checklocks) -inferred=false ./pkg/querier/worker ./pkg/usagetracker/...
 
 lint: ## Run lints to check for style issues.
 lint: check-makefiles check-merge-conflicts lint-checklocks
