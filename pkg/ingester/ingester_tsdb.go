@@ -105,7 +105,7 @@ func (i *Ingester) getOrCreateTSDB(userID string) (*userTSDB, error) {
 	}
 
 	// Create the database and a shipper for a user
-	db, err := i.createTSDB(userID, 0, true)
+	db, err := i.createTSDB(userID, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +118,7 @@ func (i *Ingester) getOrCreateTSDB(userID string) (*userTSDB, error) {
 }
 
 // createTSDB creates a TSDB for a given userID, and returns the created db.
-func (i *Ingester) createTSDB(userID string, walReplayConcurrency int, newTenant bool) (*userTSDB, error) {
+func (i *Ingester) createTSDB(userID string, walReplayConcurrency int) (*userTSDB, error) {
 	tsdbPromReg := prometheus.NewRegistry()
 	udir := i.cfg.BlocksStorageConfig.TSDB.BlocksDir(userID)
 	userLogger := util_log.WithUserID(userID, i.logger)
@@ -215,7 +215,6 @@ func (i *Ingester) createTSDB(userID string, walReplayConcurrency int, newTenant
 		tsdb:              tsdbOpts,
 		bucket:            i.bucket,
 		limits:            i.limits,
-		newTenant:         newTenant,
 	})
 	if err != nil {
 		return nil, err
@@ -375,7 +374,7 @@ func (i *Ingester) openExistingTSDB(ctx context.Context) error {
 	for n := 0; n < tsdbOpenConcurrency; n++ {
 		group.Go(func() error {
 			for userID := range queue {
-				db, err := i.createTSDB(userID, tsdbWALReplayConcurrency, false)
+				db, err := i.createTSDB(userID, tsdbWALReplayConcurrency)
 				if err != nil {
 					level.Error(i.logger).Log("msg", "unable to open TSDB", "err", err, "user", userID)
 					return errors.Wrapf(err, "unable to open TSDB for user %s", userID)

@@ -75,6 +75,21 @@ func TestEngineRestoresItsCheckpointAfterACrash(t *testing.T) {
 	require.False(t, crashed.Restored())
 }
 
+func TestEngineDoesNotSeedAnInitialCheckpointForAnExistingTenant(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "wal"), 0o755))
+	e, err := OpenEngine(dir, "user", EngineOptions{
+		Checkpoints: true,
+		InitialCheckpoint: func() ([]byte, error) {
+			t.Fatal("an existing tenant must replay from its own offsets")
+			return nil, nil
+		},
+	})
+	require.NoError(t, err)
+	require.Nil(t, e.RestoredCheckpoint())
+	require.NoError(t, e.Close())
+}
+
 func TestEngineDoesNotSeedAnInitialCheckpointForALostHead(t *testing.T) {
 	dir := t.TempDir()
 	original := openCheckpointedEngine(t, dir, 0)

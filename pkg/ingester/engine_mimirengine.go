@@ -89,11 +89,6 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 	opts := options.tsdb
 	reg := options.registry
 	checkpoints := userDB.cfg.BlocksStorageConfig.TSDB.MimirEngineSnapshotInterval > 0
-	var initialCheckpoint func() ([]byte, error)
-	// Startup restores older tenant heads, so only new tenants may start with the current offsets.
-	if checkpoints && options.newTenant {
-		initialCheckpoint = f.committedKafkaOffsets
-	}
 
 	// The ingester's memory series metrics are the TSDB head's, which the engine has to provide.
 	callback := &countingSeriesCallback{
@@ -116,7 +111,7 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 		TimelyCompaction:        opts.TimelyCompaction,
 		IdleEvictionMs:          idleEvictionMs(userDB.cfg.ActiveSeriesMetrics.IdleTimeout),
 		Checkpoints:             checkpoints,
-		InitialCheckpoint:       initialCheckpoint,
+		InitialCheckpoint:       f.committedKafkaOffsets,
 		SeriesLifecycleCallback: callback,
 		SecondaryHashFunction:   opts.SecondaryHashFunction,
 	})

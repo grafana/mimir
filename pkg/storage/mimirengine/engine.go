@@ -254,11 +254,17 @@ func OpenEngine(dir, tenantID string, opts EngineOptions) (*Engine, error) {
 		e.restored = true
 	}
 	var checkpoint []byte
-	if initialCheckpoint != nil && opts.Checkpoints && e.restored && storeDir != "" {
-		var err error
-		checkpoint, err = initialCheckpoint()
-		if err != nil {
-			return nil, fmt.Errorf("read initial checkpoint offsets: %w", err)
+	if initialCheckpoint != nil && opts.Checkpoints && e.restored && storeDir != "" && state == nil {
+		// A missing store in an existing tenant directory still needs Kafka replay.
+		entries, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if len(entries) == 0 {
+			checkpoint, err = initialCheckpoint()
+			if err != nil {
+				return nil, fmt.Errorf("read initial checkpoint offsets: %w", err)
+			}
 		}
 	}
 	s, err := newStore(storeDir, tenantID, opts.Shards)

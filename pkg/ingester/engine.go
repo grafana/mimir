@@ -61,7 +61,6 @@ type tenantEngineOpenOptions struct {
 	tsdb              *tsdb.Options
 	bucket            objstore.Bucket
 	limits            *validation.Overrides
-	newTenant         bool
 }
 
 type tenantEngine interface {
