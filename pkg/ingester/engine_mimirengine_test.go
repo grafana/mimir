@@ -886,6 +886,7 @@ func TestIngester_MimirEngineKeepsTheSamplesReplayedAfterACheckpointWhenTheResto
 	require.True(t, db.isIdle(time.Now(), ingester.compactionIdleTimeout), "the restored head is idle")
 	require.Equal(t, services.Starting, ingester.State())
 	ingester.compactBlocks(t.Context(), false, 0, nil)
+	ingester.compactBlocks(t.Context(), true, time.Now().Add(-cfg.ActiveSeriesMetrics.IdleTimeout).UnixMilli(), nil)
 
 	failFetch.Store(false)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)

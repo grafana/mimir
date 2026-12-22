@@ -335,7 +335,8 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 
 	idleTimeout := i.compactionIdleTimeout
 	// Flushing an idle head can advance the minimum accepted timestamp past samples still waiting in Kafka.
-	if i.ingestReader != nil && i.State() == services.Starting {
+	replaying := i.ingestReader != nil && i.State() == services.Starting
+	if replaying {
 		idleTimeout = 0
 	}
 
@@ -355,18 +356,26 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 			return nil
 		}
 
+		minTimeBefore := h.TimeBounds().MinTime
+		maxTime := forcedCompactionMaxTime
+		if replaying && force && maxTime != math.MaxInt64 {
+			// Early compaction uses wall time, but replay may still append at the tenant's in-order boundary.
+			minAppend, ok := h.MinInOrderAppendTime()
+			if !ok || minAppend <= minTimeBefore {
+				return nil
+			}
+			maxTime = min(maxTime, minAppend-1)
+		}
+
 		var err error
-
 		i.metrics.compactionsTriggered.Inc()
-
-		minTimeBefore := userDB.Head().TimeBounds().MinTime
 
 		reason := ""
 		switch {
 		case force:
 			reason = "forced"
 			i.metrics.increaseForcedCompactions()
-			err = userDB.compactHead(forcedCompactionMaxTime)
+			err = userDB.compactHead(maxTime)
 			i.metrics.decreaseForcedCompactions()
 
 		case idleTimeout > 0 && userDB.isIdle(time.Now(), idleTimeout):

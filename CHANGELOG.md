@@ -38,7 +38,7 @@
 * [BUGFIX] Distributor: Fix label values over the length limit getting a different, inconsistent value when they are shared by multiple series in a Remote Write 2.0 request and `-validation.label-value-length-over-limit-strategy` is set to `truncate` or `drop`. With `truncate`, label values are now truncated at a UTF-8 character boundary. #17673
 * [BUGFIX] Ingester: Fix `cortex_ingester_oldest_unshipped_block_timestamp_seconds` reading 0 when some tenants have shipped all of their blocks while other tenants still have unshipped blocks. #17360
 * [BUGFIX] Ingester: If a crash interrupts deletion of an idle TSDB, the ingester retries cleanup at startup and skips the TSDB if cleanup fails. #17843
-* [BUGFIX] Ingester: Prevent idle head compaction from causing the ingester to reject samples as too old during Kafka replay at startup. #17866
+* [BUGFIX] Ingester: Prevent idle and early head compaction from causing the ingester to reject samples as too old during Kafka replay at startup. #17866
 * [BUGFIX] Ingester: Fix inflated owned series counts after early compaction removes series with only out-of-order samples. This could cause the ingester to reject new series below the configured limit. #17866
 
 ### Mixin
