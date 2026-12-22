@@ -89,8 +89,7 @@ func (r mimirengineRecord) groupLabel(limits *validation.Overrides, userID strin
 	if groupLabel == "" {
 		return ""
 	}
-	labels, _ := r.Series(0)
-	return validation.GroupLabelFromLabels(groupLabel, labels)
+	return r.LabelValue(0, groupLabel)
 }
 
 var mimirengineSubsetBuffers = sync.Pool{New: func() any { return new([]byte) }}

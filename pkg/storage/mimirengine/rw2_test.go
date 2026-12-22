@@ -141,7 +141,9 @@ func TestAppendRW2AppendsWhatDecodingDoes(t *testing.T) {
 
 func TestRW2KeyIsTheSeriesEncodedLabels(t *testing.T) {
 	known := rw2Labels(1)
-	unseen := promlabels.NewBuilder(known).Set("rw2_key_test_unseen_name", "value").Labels()
+	// Interned names survive repeated runs in the same process.
+	name := fmt.Sprintf("rw2_key_test_unseen_name_%d", rand.Uint64())
+	unseen := promlabels.NewBuilder(known).Set(name, "value").Labels()
 	req := &mimirpb.WriteRequest{}
 	for _, series := range []promlabels.Labels{known, unseen} {
 		req.Timeseries = append(req.Timeseries, mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{
@@ -175,6 +177,23 @@ func TestRW2KeyIsTheSeriesEncodedLabels(t *testing.T) {
 	key, ok = read().source.key(1, nil)
 	require.True(t, ok)
 	require.Equal(t, string(want), string(key))
+}
+
+func TestRW2RecordLabelValue(t *testing.T) {
+	// The series references the second "api" by its wire index, after an empty symbol.
+	content := []byte{
+		0x2a, 4, 0x0a, 2, 1, 4,
+		0x22, 3, 'a', 'p', 'i',
+		0x22, 0,
+		0x22, 3, 'a', 'p', 'i',
+	}
+	record, err := ReadRW2(content, []string{"", "job"}, 2)
+	require.NoError(t, err)
+	value := record.LabelValue(0, "job")
+	require.Empty(t, record.LabelValue(0, "missing"))
+	record.Release()
+	clear(content)
+	require.Equal(t, "api", value)
 }
 
 func TestAppendRW2RejectsMalformedRecords(t *testing.T) {
@@ -449,8 +468,7 @@ func BenchmarkReadRW2RecordsOfVaryingSizes(b *testing.B) {
 	}
 }
 
-// A record's symbols refer to its content, which the ingester reuses after Release: nothing the engine keeps may
-// refer to it then, nor the metadata it was given.
+// Kafka may reuse the content as soon as the record is released.
 func TestAppendRW2KeepsNothingOfTheContent(t *testing.T) {
 	const existing, total = 3000, 3500
 	want, got := rw2Engine(t, existing), rw2Engine(t, existing)
@@ -512,8 +530,7 @@ func rw2MetadataRecord(t *testing.T, from, count int, ts int64) []byte {
 	return recs[0].Value
 }
 
-// The scratch AppendRW2 pools keeps no string of a record past it: one pins the whole fetched batch of records the
-// record's content is in.
+// A single string in pooled scratch can pin the entire symbol table.
 func TestAppendRW2PoolsNoStringsOfTheRecord(t *testing.T) {
 	const existing = 1000
 	engine := rw2Engine(t, existing)

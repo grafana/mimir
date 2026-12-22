@@ -39,7 +39,9 @@ type rw2Metadata struct {
 // rw2Source is the series of a remote write 2.0 record, read without decoding it into a request: the labels are
 // symbol references, which resolve against the common and per-record symbol tables.
 type rw2Source struct {
-	symbols mimirpb.RW2Symbols
+	symbols     []string
+	symbolBytes []byte
+	symbolEnds  []int
 	// The references below offset are to common, the ones from it to symbols.
 	common   []string
 	offset   uint32
@@ -82,11 +84,15 @@ func (s *rw2Source) symbol(ref uint32) (string, bool) {
 }
 
 func (s *rw2Source) metricName(index int) string {
+	return s.labelValue(index, metricNameLabel)
+}
+
+func (s *rw2Source) labelValue(index int, name string) string {
 	series := &s.series[index]
 	refs := s.refs[series.refsAt:series.refsTo]
 	for at := 0; at+1 < len(refs); at += 2 {
 		// References were checked when the record was read.
-		if labelName, _ := s.symbol(refs[at]); labelName == metricNameLabel {
+		if labelName, _ := s.symbol(refs[at]); labelName == name {
 			value, _ := s.symbol(refs[at+1])
 			return value
 		}
@@ -144,10 +150,8 @@ func (s *rw2Source) samples(index int) []mimirpb.Sample {
 func (s *rw2Source) read(content []byte, common []string, offset uint32) error {
 	s.symbols, s.refs, s.floats, s.series, s.metadata, s.bodies = s.symbols[:0], s.refs[:0], s.floats[:0], s.series[:0], s.metadata[:0], s.bodies[:0]
 	s.common, s.offset, s.content, s.source, s.partial, s.minTimestamp = common, offset, content, mimirpb.API, false, math.MaxInt64
-	// The series reference symbols, which a writer may put after them: they are read first. They refer to the content,
-	// which the ingester keeps until Release: what keeps one past the record copies it, as the metadata, the names of
-	// the index and the labels given to sinks do. Copying every record's symbols allocated more than anything else an
-	// ingester did.
+	s.symbolBytes, s.symbolEnds = s.symbolBytes[:0], s.symbolEnds[:0]
+	// Symbols can follow the series that reference them.
 	rest := content
 	for len(rest) > 0 {
 		field, wire, body, next, ok := protoField(rest)
@@ -157,7 +161,8 @@ func (s *rw2Source) read(content []byte, common []string, offset uint32) error {
 		rest = next
 		switch {
 		case field == 4 && wire == 2:
-			s.symbols.AppendBorrowed(body)
+			s.symbolBytes = append(s.symbolBytes, body...)
+			s.symbolEnds = append(s.symbolEnds, len(s.symbolBytes))
 		case field == 5 && wire == 2:
 			s.bodies = append(s.bodies, body)
 		case field == 2 && wire == 0:
@@ -171,6 +176,13 @@ func (s *rw2Source) read(content []byte, common []string, offset uint32) error {
 		default:
 			s.partial = true
 		}
+	}
+	// One immutable copy lets all symbols share storage without retaining the Kafka batch.
+	data := string(s.symbolBytes)
+	start := 0
+	for _, end := range s.symbolEnds {
+		s.symbols = append(s.symbols, data[start:end])
+		start = end
 	}
 	for _, body := range s.bodies {
 		if err := s.readSeries(body); err != nil {
@@ -363,7 +375,7 @@ func ReadRW2(content []byte, commonSymbols []string, symbolOffset uint32) (*RW2R
 }
 
 func releaseRW2Source(source *rw2Source) {
-	// The strings refer to the content.
+	// A single symbol can retain the entire symbol table.
 	clear(source.symbols)
 	clear(source.bodies)
 	clear(source.metadata)
@@ -415,7 +427,12 @@ func (r *RW2Record) Metadata() []*mimirpb.MetricMetadata {
 	return out
 }
 
-// Series returns the labels and floats of the series at index, which refer to the record's content.
+// LabelValue copies only the requested value so callers can keep it after Release.
+func (r *RW2Record) LabelValue(index int, name string) string {
+	return strings.Clone(r.source.labelValue(index, name))
+}
+
+// Series returns the labels and floats of the series at index for use until Release.
 func (r *RW2Record) Series(index int) ([]mimirpb.LabelAdapter, []mimirpb.Sample) {
 	pairs, _ := r.source.pairs(index, nil)
 	adapters := make([]mimirpb.LabelAdapter, len(pairs))
