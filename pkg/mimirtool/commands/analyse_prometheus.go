@@ -9,9 +9,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -122,7 +124,7 @@ func (cmd *PrometheusAnalyzeCommand) newAPI() (v1.API, error) {
 		return nil, err
 	}
 
-	return v1.NewAPI(client), nil
+	return v1.NewAPI(retryAfterClient{client}), nil
 }
 
 func queryMetricNames(api v1.API, readTimeout time.Duration, logger log.Logger) (model.LabelValues, error) {
@@ -323,11 +325,23 @@ func withBackoff(ctx context.Context, fn func() error) error {
 	})
 	var err error
 	for backoff.Ongoing() {
-		if err = fn(); err == nil {
-			return nil
+		if err = fn(); err == nil || isRejected(err) {
+			return err
 		}
 
-		backoff.Wait()
+		delay := backoff.NextDelay()
+		if !backoff.Ongoing() {
+			break
+		}
+
+		var retryAfter retryAfterError
+		if errors.As(err, &retryAfter) {
+			delay = max(delay, retryAfter.wait)
+		}
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+		}
 	}
 
 	if err != nil {
@@ -335,4 +349,57 @@ func withBackoff(ctx context.Context, fn func() error) error {
 	}
 
 	return backoff.Err()
+}
+
+// isRejected returns whether the server rejected the query with a 4xx status code other than 408 and 429.
+// Running the same query again is expected to fail the same way.
+func isRejected(err error) bool {
+	var apiErr *v1.Error
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+
+	switch apiErr.Type {
+	case v1.ErrBadData, v1.ErrExec:
+		return true
+	case v1.ErrClient:
+		// v1.Error has the status code only in its message.
+		return apiErr.Msg != "client error: 408" && apiErr.Msg != "client error: 429"
+	default:
+		return false
+	}
+}
+
+// retryAfterClient returns a retryAfterError for HTTP 429 and 503 responses,
+// because v1.API drops the status code and the Retry-After header.
+type retryAfterClient struct {
+	api.Client
+}
+
+func (c retryAfterClient) Do(ctx context.Context, req *http.Request) (*http.Response, []byte, error) {
+	resp, body, err := c.Client.Do(ctx, req)
+	if err == nil && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) {
+		err = retryAfterError{status: resp.Status, wait: parseRetryAfter(resp.Header.Get("Retry-After"))}
+	}
+	return resp, body, err
+}
+
+type retryAfterError struct {
+	status string
+	wait   time.Duration
+}
+
+func (e retryAfterError) Error() string {
+	return "server returned HTTP status " + e.status
+}
+
+// parseRetryAfter returns 0 if the header is missing or invalid.
+func parseRetryAfter(header string) time.Duration {
+	if seconds, err := strconv.Atoi(header); err == nil {
+		return time.Duration(seconds) * time.Second
+	}
+	if date, err := http.ParseTime(header); err == nil {
+		return time.Until(date)
+	}
+	return 0
 }
