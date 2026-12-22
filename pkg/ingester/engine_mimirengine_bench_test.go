@@ -208,3 +208,54 @@ func benchmarkDenseStream(b *testing.B, e *mimirengine.Engine, series, samples i
 	}
 	b.ReportMetric(float64(retained), "retained-B/stream")
 }
+
+func BenchmarkMimirEngineActiveAppend(b *testing.B) {
+	for _, mode := range []string{"float", "histogram", "mixed", "fast"} {
+		b.Run(mode, func(b *testing.B) {
+			cfg := defaultIngesterTestConfig(b)
+			cfg.BlocksStorageConfig.TSDB.Engine = mimir_tsdb.EngineMimirEngine
+			limits := defaultLimitsTestConfig()
+			limits.NativeHistogramsIngestionEnabled = true
+			limits.MaxGlobalSeriesPerMetric = 0
+			i, r, err := prepareIngesterWithBlocksStorageAndLimits(b, cfg, limits, nil, b.TempDir(), nil)
+			require.NoError(b, err)
+			startAndWaitHealthy(b, i, r)
+			ctx := user.InjectOrgID(b.Context(), userID)
+			const size = 2000
+			req := &mimirpb.WriteRequest{Timeseries: make([]mimirpb.PreallocTimeseries, size)}
+			for n := range req.Timeseries {
+				ts := &mimirpb.TimeSeries{Labels: []mimirpb.LabelAdapter{{Name: "__name__", Value: "metric"}, {Name: "pod", Value: fmt.Sprint(n)}}}
+				if mode == "histogram" || (mode == "mixed" && n%10 == 0) {
+					ts.Histograms = []mimirpb.Histogram{mimirpb.FromHistogramToHistogramProto(1, streamTestHistogram(1))}
+				} else {
+					ts.Samples = []mimirpb.Sample{{Value: 1}}
+				}
+				req.Timeseries[n].TimeSeries = ts
+			}
+			now := time.Now().Add(-time.Hour).UnixMilli()
+			push := func() {
+				now++
+				for _, ts := range req.Timeseries {
+					if len(ts.Samples) > 0 {
+						ts.Samples[0].TimestampMs = now
+						// A creation timestamp equal to the sample timestamp forces the appender without inserting a zero.
+						if mode == "float" {
+							ts.CreatedTimestamp = now
+						}
+					} else {
+						ts.Histograms[0].Timestamp = now
+					}
+				}
+				if err := i.PushWithCleanup(ctx, req, func() {}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			push()
+			b.ReportAllocs()
+			for b.Loop() {
+				push()
+			}
+			require.Equal(b, uint64(size), i.getTSDB(userID).engine().(mimirengineEngine).ActiveSeries(1).Total)
+		})
+	}
+}

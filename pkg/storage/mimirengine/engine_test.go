@@ -2015,7 +2015,7 @@ func (a engineActiveRefs) NativeHistogramBuckets(storage.SeriesRef) (int, bool) 
 
 func TestEngineIndexLabelValueActiveAsByItsPostings(t *testing.T) {
 	e := openEngine(t, t.TempDir(), differentialOptions{}, nil)
-	app := e.Appender(context.Background())
+	app := e.IngestionAppender(5000, false)
 	var refs []storage.SeriesRef
 	for n := range 300 {
 		ref, err := app.Append(0, promlabels.FromStrings("__name__", fmt.Sprintf("metric_%d", n%3), "job", fmt.Sprintf("job-%d", n%7), "pod", fmt.Sprintf("pod-%d", n)), 0, 1000, 1, nil, nil, storage.AppendV2Options{})
@@ -2023,11 +2023,6 @@ func TestEngineIndexLabelValueActiveAsByItsPostings(t *testing.T) {
 		refs = append(refs, ref)
 	}
 	require.NoError(t, app.Commit())
-	var ingested []IngestedSeries
-	for _, ref := range refs {
-		ingested = append(ingested, IngestedSeries{Ref: ref, HistogramBuckets: -1})
-	}
-	e.MarkIngested(ingested, 5000, false)
 	// Every series of job-2 and of metric_1, and some pods, inactive.
 	var inactive []storage.SeriesRef
 	for n, ref := range refs {

@@ -242,7 +242,6 @@ func (e *prometheusEngine) Ingest(ctx *ingestContext, timeseries []mimirpb.Preal
 		minAppendTimeAvailable,
 		minAppendTime,
 		ctx.isOTLP,
-		nil,
 	); pushSamplesToAppenderErr != nil {
 		if err := app.Rollback(); err != nil {
 			level.Warn(i.logger).Log("msg", "failed to rollback appender on error", "user", userID, "err", err)

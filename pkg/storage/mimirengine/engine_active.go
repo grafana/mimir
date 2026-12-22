@@ -46,59 +46,6 @@ func (e *Engine) SetActiveTrackers(trackers ActiveTrackers) {
 	e.activeTrackers.Store(&activeTrackerSet{ActiveTrackers: trackers, generation: e.activeGeneration.Add(1)})
 }
 
-// IngestedSeries is a series that got samples.
-type IngestedSeries struct {
-	Ref storage.SeriesRef
-	// The bucket count of its last native histogram, or -1 when it didn't end with one.
-	HistogramBuckets int
-}
-
-type markIngestedScratch struct{ groups [][]IngestedSeries }
-
-var markIngestedScratchPool = sync.Pool{New: func() any { return new(markIngestedScratch) }}
-
-// MarkIngested records, for series ingested another way than AppendFloats, when and how they were.
-func (e *Engine) MarkIngested(series []IngestedSeries, atMs int64, otlp bool) {
-	shards := len(e.store.shards)
-	scratch := markIngestedScratchPool.Get().(*markIngestedScratch)
-	if len(scratch.groups) != shards {
-		scratch.groups = make([][]IngestedSeries, shards)
-	}
-	byShard := scratch.groups
-	defer func() {
-		capacity := 0
-		for i, g := range byShard {
-			capacity += cap(g)
-			byShard[i] = g[:0]
-		}
-		// Keep an unusually large push from inflating scratch for ordinary batches.
-		if shards <= 256 && capacity <= 32768 {
-			markIngestedScratchPool.Put(scratch)
-		}
-	}()
-	for _, s := range series {
-		if shard := refShard(uint64(s.Ref)); shard < shards {
-			byShard[shard] = append(byShard[shard], s)
-		}
-	}
-	for index, group := range byShard {
-		if len(group) == 0 {
-			continue
-		}
-		state := e.store.shards[index]
-		state.Lock()
-		state.as(phaseActiveSeries)
-		if t := e.tenant(index); t != nil {
-			for _, s := range group {
-				if entry, ok := e.lookupLocked(t, uint64(s.Ref)); ok {
-					entry.series.markIngested(atMs, otlp, s.HistogramBuckets)
-				}
-			}
-		}
-		state.Unlock()
-	}
-}
-
 func (s *Series) markIngested(atMs int64, otlp bool, histogramBuckets int) {
 	s.lastIngestedMs = atMs
 	s.activeCleared = false

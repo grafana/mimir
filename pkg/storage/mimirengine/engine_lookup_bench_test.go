@@ -15,23 +15,6 @@ import (
 	"github.com/grafana/mimir/pkg/storage/ingest"
 )
 
-func BenchmarkMarkIngestedBatches(b *testing.B) {
-	e := rw2Engine(b, 20_000)
-	app := e.Appender(b.Context())
-	refs := make([]IngestedSeries, 2000)
-	for n := range refs {
-		l := rw2Labels(n * 7)
-		ref, _ := app.GetRef(l, l.Hash())
-		require.NotZero(b, ref)
-		refs[n] = IngestedSeries{Ref: ref, HistogramBuckets: -1}
-	}
-	require.NoError(b, app.Rollback())
-	b.ReportAllocs()
-	for b.Loop() {
-		e.MarkIngested(refs, 1, false)
-	}
-}
-
 func BenchmarkStreamedSelection(b *testing.B) {
 	e := benchHeads(b, 4, "mimirengine")["mimirengine"].(*Engine)
 	for _, tc := range []struct {

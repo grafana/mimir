@@ -943,6 +943,38 @@ func TestMimirEngineLabelValuesCardinalityBatches(t *testing.T) {
 	require.Equal(t, []*client.LabelValueSeriesCount{{LabelName: "zone", LabelValueSeries: counts["zone"]}}, srv.SentResponses[2].Items)
 }
 
+func TestIngester_MimirEngineAppenderActivity(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.BlocksStorageConfig.TSDB.Engine = mimir_tsdb.EngineMimirEngine
+	cfg.ActiveSeriesMetrics.Enabled = true
+	limits := defaultLimitsTestConfig()
+	limits.OutOfOrderTimeWindow = model.Duration(time.Hour)
+	limits.NativeHistogramsIngestionEnabled = true
+	i, ring, err := prepareIngesterWithBlocksStorageAndLimits(t, cfg, limits, nil, t.TempDir(), nil)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, ring)
+	ctx := user.InjectOrgID(t.Context(), userID)
+	series := func(name string, samples ...mimirpb.Sample) mimirpb.PreallocTimeseries {
+		return writeRequestForSeries(singleTimeseries, labels.FromStrings("__name__", name), samples).Timeseries[0]
+	}
+	mixed := series("mixed", mimirpb.Sample{TimestampMs: 300, Value: 1})
+	mixed.Histograms = []mimirpb.Histogram{mimirpb.FromHistogramToHistogramProto(200, streamTestHistogram(1))}
+	hist := series("histogram")
+	hist.Histograms = []mimirpb.Histogram{mimirpb.FromHistogramToHistogramProto(300, streamTestHistogram(1))}
+	req := &mimirpb.WriteRequest{Source: mimirpb.OTLP, Timeseries: []mimirpb.PreallocTimeseries{
+		mixed, hist,
+		series("floats", mimirpb.Sample{TimestampMs: 200, Value: 1}, mimirpb.Sample{TimestampMs: 300, Value: 2}),
+		series("rejected", mimirpb.Sample{TimestampMs: math.MaxInt64}),
+	}}
+	_, err = i.Push(ctx, req)
+	require.Error(t, err)
+	counts := i.getTSDB(userID).engine().activeSeriesCounts(time.Now())
+	require.Equal(t, 3, counts.Total)
+	require.Equal(t, 3, counts.OTLP)
+	require.Equal(t, 1, counts.NativeHistograms)
+	require.Equal(t, 2, counts.NativeHistogramBuckets)
+}
+
 func TestMimirEngineActiveSeriesCutoff(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {

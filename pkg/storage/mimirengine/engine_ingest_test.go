@@ -14,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/prometheus/model/histogram"
 	promlabels "github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/stretchr/testify/require"
 
@@ -487,6 +489,54 @@ func benchmarkSelectColdBlocks(b *testing.B, blocks, perBlock int) {
 	})
 }
 
+func appendActiveSample(t *testing.T, engine *Engine, ref storage.SeriesRef, at int64, buckets int) {
+	t.Helper()
+	app := engine.IngestionAppender(at, false)
+	var h *histogram.Histogram
+	if buckets >= 0 {
+		h = &histogram.Histogram{PositiveSpans: []histogram.Span{{Length: uint32(buckets)}}, PositiveBuckets: make([]int64, buckets)}
+	}
+	_, err := app.Append(ref, promlabels.EmptyLabels(), 0, 20_000+at, 1, h, nil, storage.AppendV2Options{})
+	require.NoError(t, err)
+	require.NoError(t, app.Commit())
+}
+
+func TestEngineIngestionAppenderActivity(t *testing.T) {
+	e := openEngine(t, t.TempDir(), differentialOptions{}, nil)
+	t.Cleanup(func() { require.NoError(t, e.Close()) })
+	lset := promlabels.FromStrings("__name__", "latency")
+	fh := &histogram.FloatHistogram{
+		Count: 3, Sum: 1,
+		PositiveSpans: []histogram.Span{{Length: 1}}, PositiveBuckets: []float64{2},
+		NegativeSpans: []histogram.Span{{Length: 1}}, NegativeBuckets: []float64{1},
+	}
+	app := e.IngestionAppender(10, true)
+	ref, err := app.Append(0, lset, 0, 300, 0, nil, fh, storage.AppendV2Options{})
+	require.NoError(t, err)
+	require.Zero(t, e.ActiveSeries(1).Total)
+	require.NoError(t, app.Commit())
+	counts := e.ActiveSeries(10)
+	require.Equal(t, uint64(1), counts.OTLP)
+	require.Equal(t, uint64(2), counts.NativeHistogramBuckets)
+	require.Zero(t, e.ActiveSeries(11).Total)
+
+	app = e.IngestionAppender(20, false)
+	_, err = app.Append(ref, lset, 0, 400, 1, nil, nil, storage.AppendV2Options{})
+	require.NoError(t, err)
+	require.NoError(t, app.Rollback())
+	require.Zero(t, e.ActiveSeries(11).Total)
+
+	// A stale float is stored as a histogram after a histogram, but arrived as a float.
+	app = e.IngestionAppender(30, false)
+	_, err = app.Append(ref, lset, 0, 400, math.Float64frombits(value.StaleNaN), nil, nil, storage.AppendV2Options{})
+	require.NoError(t, err)
+	require.NoError(t, app.Commit())
+	active, _, native := e.IsActive(ref, 30)
+	require.True(t, active)
+	require.False(t, native)
+	require.Zero(t, e.ActiveSeries(30).OTLP)
+}
+
 func TestEngineActiveSeries(t *testing.T) {
 	ctx := context.Background()
 	engine := openEngine(t, t.TempDir(), differentialOptions{}, nil)
@@ -521,7 +571,8 @@ func TestEngineActiveSeries(t *testing.T) {
 	leftover, _, err := engine.AppendFloats(request, indices, nil, 0, math.MaxInt64, 100, true, &recordingFloatSink{})
 	require.NoError(t, err)
 	require.Empty(t, leftover)
-	engine.MarkIngested([]IngestedSeries{{Ref: refs[6], HistogramBuckets: 7}, {Ref: refs[7], HistogramBuckets: -1}}, 200, false)
+	appendActiveSample(t, engine, refs[6], 200, 7)
+	appendActiveSample(t, engine, refs[7], 200, -1)
 
 	counts := engine.ActiveSeries(50)
 	require.Equal(t, uint64(8), counts.Total)
@@ -559,7 +610,7 @@ func TestEngineActiveSeries(t *testing.T) {
 	engine.DeactivateSeries([]storage.SeriesRef{refs[0], refs[6]})
 	require.Equal(t, uint64(6), engine.ActiveSeries(50).Total)
 	// A later ingest brings a series back.
-	engine.MarkIngested([]IngestedSeries{{Ref: refs[0], HistogramBuckets: -1}}, 300, false)
+	appendActiveSample(t, engine, refs[0], 300, -1)
 	require.Equal(t, uint64(7), engine.ActiveSeries(50).Total)
 	engine.DeactivateAll()
 	require.Zero(t, engine.ActiveSeries(0).Total)
@@ -609,7 +660,10 @@ func TestEngineCostAttribution(t *testing.T) {
 	require.Zero(t, engine.ActiveSeries(1).Total)
 	require.Empty(t, sink.counted)
 
-	engine.MarkIngested([]IngestedSeries{{Ref: refs[0], HistogramBuckets: -1}, {Ref: refs[1], HistogramBuckets: 4}, {Ref: refs[2], HistogramBuckets: -1}, {Ref: refs[3], HistogramBuckets: -1}}, 100, false)
+	appendActiveSample(t, engine, refs[0], 100, -1)
+	appendActiveSample(t, engine, refs[1], 100, 4)
+	appendActiveSample(t, engine, refs[2], 100, -1)
+	appendActiveSample(t, engine, refs[3], 100, -1)
 	require.Equal(t, uint64(4), engine.ActiveSeries(50).Total)
 	require.Equal(t, map[string]int{lsets[0].String(): -1, lsets[1].String(): 4, lsets[2].String(): -1, lsets[3].String(): -1}, sink.counted)
 	// Nothing changed: nothing is reported again.
@@ -617,13 +671,14 @@ func TestEngineCostAttribution(t *testing.T) {
 	require.Len(t, sink.counted, 4)
 
 	// A histogram that grew, one that went idle, and one that was deactivated.
-	engine.MarkIngested([]IngestedSeries{{Ref: refs[1], HistogramBuckets: 9}}, 200, false)
-	engine.MarkIngested([]IngestedSeries{{Ref: refs[0], HistogramBuckets: -1}, {Ref: refs[3], HistogramBuckets: -1}}, 200, false)
+	appendActiveSample(t, engine, refs[1], 200, 9)
+	appendActiveSample(t, engine, refs[0], 200, -1)
+	appendActiveSample(t, engine, refs[3], 200, -1)
 	engine.DeactivateSeries([]storage.SeriesRef{refs[3]})
 	engine.ActiveSeries(150)
 	require.Equal(t, map[string]int{lsets[0].String(): -1, lsets[1].String(): 9}, sink.counted)
 	// The one that came back is counted again.
-	engine.MarkIngested([]IngestedSeries{{Ref: refs[3], HistogramBuckets: -1}}, 300, false)
+	appendActiveSample(t, engine, refs[3], 300, -1)
 	engine.ActiveSeries(150)
 	require.Contains(t, sink.counted, lsets[3].String())
 
@@ -631,7 +686,7 @@ func TestEngineCostAttribution(t *testing.T) {
 	engine.DeactivateAll()
 	engine.ActiveSeries(150)
 	require.Len(t, sink.counted, 3)
-	engine.MarkIngested([]IngestedSeries{{Ref: refs[0], HistogramBuckets: -1}}, 400, false)
+	appendActiveSample(t, engine, refs[0], 400, -1)
 	engine.ActiveSeries(150)
 	require.Len(t, sink.counted, 3)
 
@@ -641,7 +696,7 @@ func TestEngineCostAttribution(t *testing.T) {
 	engine.ActiveSeries(150)
 	require.Equal(t, map[string]int{lsets[0].String(): -1}, next.counted)
 	engine.SetCostAttribution(nil)
-	engine.MarkIngested([]IngestedSeries{{Ref: refs[4], HistogramBuckets: -1}}, 500, false)
+	appendActiveSample(t, engine, refs[4], 500, -1)
 	engine.ActiveSeries(150)
 	require.Len(t, next.counted, 1)
 

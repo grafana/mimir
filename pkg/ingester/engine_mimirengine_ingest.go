@@ -141,15 +141,12 @@ func finishMimirEngineFastIngest(ctx *ingestContext) error {
 }
 
 func (e mimirengineEngine) ingestThroughAppender(ctx *ingestContext, timeseries []mimirpb.PreallocTimeseries) error {
-	app := e.Appender(ctx)
+	app := e.IngestionAppender(ctx.startAppend.UnixMilli(), ctx.isOTLP)
 	minTime, minTimeAvailable := e.Head().MinInOrderAppendTime()
-	var ingested []mimirengine.IngestedSeries
 	err := ctx.i.pushSamplesToAppender(
 		ctx.userID, timeseries, app, ctx.startAppend, ctx.stats, ctx.errProcessor,
 		ctx.updateFirstPartial, nil, ctx.i.limits.OutOfOrderTimeWindow(ctx.userID),
-		minTimeAvailable, minTime, ctx.isOTLP, func(ref storage.SeriesRef, buckets int) {
-			ingested = append(ingested, mimirengine.IngestedSeries{Ref: ref, HistogramBuckets: buckets})
-		},
+		minTimeAvailable, minTime, ctx.isOTLP,
 	)
 	if err != nil {
 		if rollbackErr := app.Rollback(); rollbackErr != nil {
@@ -173,7 +170,6 @@ func (e mimirengineEngine) ingestThroughAppender(ctx *ingestContext, timeseries 
 		total.SameTimestampSameValue = append(total.SameTimestampSameValue, dropped.SameTimestampSameValue...)
 		total.SameTimestampDifferentValue = append(total.SameTimestampDifferentValue, dropped.SameTimestampDifferentValue...)
 	}
-	e.MarkIngested(ingested, ctx.startAppend.UnixMilli(), ctx.isOTLP)
 	return nil
 }
 

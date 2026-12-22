@@ -3,7 +3,6 @@
 package mimirengine
 
 import (
-	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -31,17 +30,14 @@ func BenchmarkEngineActiveSeriesPass(b *testing.B) {
 			engine.SetActiveTrackers(ActiveTrackers{Count: 4, Match: func(lset promlabels.Labels) []uint16 {
 				return []uint16{uint16(len(lset.Get("namespace")) % 4)}
 			}})
-			app := engine.Appender(context.Background())
-			ingested := make([][]IngestedSeries, 100)
-			for n := range series {
-				ref, err := app.Append(0, realisticLabels(n), 0, 0, 1, nil, nil, storage.AppendV2Options{})
-				require.NoError(b, err)
-				ingested[n%100] = append(ingested[n%100], IngestedSeries{Ref: ref, HistogramBuckets: -1})
-			}
-			require.NoError(b, app.Commit())
-			// A hundredth of the series per second, so that moving the cutoff by one flips that many.
-			for at, refs := range ingested {
-				engine.MarkIngested(refs, int64(at+1)*1000, false)
+			// Stagger ingestion so moving the cutoff by one second expires one percent of the series.
+			for at := range 100 {
+				app := engine.IngestionAppender(int64(at+1)*1000, false)
+				for n := at; n < series; n += 100 {
+					_, err := app.Append(0, realisticLabels(n), 0, 0, 1, nil, nil, storage.AppendV2Options{})
+					require.NoError(b, err)
+				}
+				require.NoError(b, app.Commit())
 			}
 			engine.SetCostAttribution(discardCost{})
 			engine.ActiveSeries(2000)

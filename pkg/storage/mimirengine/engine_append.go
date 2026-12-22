@@ -44,12 +44,13 @@ const (
 type pendingSample struct {
 	ref uint64
 	// Where the series was at Append, which Commit checks before looking it up again.
-	location refLocation
-	t        int64
-	v        float64
-	kind     sampleKind
-	h        *histogram.Histogram
-	fh       *histogram.FloatHistogram
+	location       refLocation
+	t              int64
+	v              float64
+	kind           sampleKind
+	inputHistogram bool
+	h              *histogram.Histogram
+	fh             *histogram.FloatHistogram
 }
 
 type pendingExemplar struct {
@@ -83,6 +84,8 @@ type engineAppender struct {
 	pinnedRefs [][]uint64
 	pinning    bool
 
+	ingestedAtMs              int64
+	otlp                      bool
 	sameValue, differentValue droppedSamples
 }
 
@@ -99,8 +102,18 @@ var appendBufferPool = sync.Pool{New: func() any { return &appendBuffers{} }}
 
 // Appender returns an appender for the head, like the TSDB's.
 func (e *Engine) Appender(context.Context) EngineAppender {
+	return e.IngestionAppender(0, false)
+}
+
+// IngestionAppender uses the request time for activity, independent of sample timestamps.
+// A zero time leaves activity unchanged when loading historical data.
+func (e *Engine) IngestionAppender(ingestedAtMs int64, otlp bool) EngineAppender {
 	buffers := appendBufferPool.Get().(*appendBuffers)
-	a := &engineAppender{e: e, samples: buffers.samples[:0], exemplars: buffers.exemplars[:0], order: buffers.order[:0], pinnedRefs: buffers.pinnedRefs}
+	a := &engineAppender{
+		e: e, ingestedAtMs: ingestedAtMs, otlp: otlp,
+		samples: buffers.samples[:0], exemplars: buffers.exemplars[:0],
+		order: buffers.order[:0], pinnedRefs: buffers.pinnedRefs,
+	}
 	if minTime, _, _ := e.headTimes(); minTime != math.MaxInt64 {
 		a.start()
 	}
@@ -468,6 +481,10 @@ func (a *engineAppender) Append(ref storage.SeriesRef, lset promlabels.Labels, _
 	var err error
 	if h != nil || fh != nil {
 		ref, err = a.appendHistogram(ref, lset, t, h, fh, opts.RejectOutOfOrder)
+		// Storage can promote stale floats to histograms, but activity tracks the input type.
+		if err == nil {
+			a.samples[len(a.samples)-1].inputHistogram = true
+		}
 	} else {
 		ref, err = a.appendFloat(ref, lset, t, v, opts.RejectOutOfOrder)
 	}
@@ -751,6 +768,8 @@ func (a *engineAppender) Commit() error {
 			state.Unlock()
 			continue
 		}
+		var active *seriesEntry
+		var newest int64
 		for _, position := range positions {
 			sample := &a.samples[position]
 			entry, ok := a.e.locate(t, sample.ref, sample.location)
@@ -764,6 +783,17 @@ func (a *engineAppender) Commit() error {
 			if err != nil {
 				errs = append(errs, err)
 				continue
+			}
+			// Floats precede histograms in a write request, even when the newest sample is a float.
+			if a.ingestedAtMs != 0 && (active != entry || sample.t > newest) {
+				active, newest = entry, sample.t
+				buckets := -1
+				if sample.inputHistogram && sample.h != nil {
+					buckets = len(sample.h.PositiveBuckets) + len(sample.h.NegativeBuckets)
+				} else if sample.inputHistogram && sample.fh != nil {
+					buckets = len(sample.fh.PositiveBuckets) + len(sample.fh.NegativeBuckets)
+				}
+				entry.series.markIngested(a.ingestedAtMs, a.otlp, buckets)
 			}
 			if inOrder {
 				inOrderMin, inOrderMax = min(inOrderMin, sample.t), max(inOrderMax, sample.t)
