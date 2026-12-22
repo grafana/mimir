@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"net/http"
 	"os"
@@ -28,6 +29,7 @@ import (
 	"github.com/grafana/mimir/pkg/storage/ingest"
 	"github.com/grafana/mimir/pkg/storage/mimirengine"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
+	util_log "github.com/grafana/mimir/pkg/util/log"
 )
 
 // mimirengineEngine is pkg/storage/mimirengine as a tenantEngine. It writes no Prometheus blocks:
@@ -57,7 +59,12 @@ func idleEvictionMs(activeIdleTimeout time.Duration) int64 {
 }
 
 func (i *Ingester) initMimirEngine() {
-	i.engineFactory = mimirEngineFactory{committedKafkaOffsets: i.committedKafkaOffsets}
+	// All tenants share the cutoff even when migration takes several minutes.
+	mint := int64(math.MinInt64)
+	if lookback := i.cfg.BlocksStorageConfig.TSDB.MimirEngineMigrationLookback; lookback > 0 {
+		mint = time.Now().Add(-lookback).UnixMilli()
+	}
+	i.engineFactory = mimirEngineFactory{committedKafkaOffsets: i.committedKafkaOffsets, migrationMinTime: mint}
 	observeMimirEngineLocks(i.metrics)
 	// MimirEngine plans its own lookups and doesn't need Prometheus head statistics.
 	i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled = false
@@ -79,6 +86,7 @@ func (mimirEngineFactory) newReplayService(i *Ingester) (services.Service, func(
 }
 
 type mimirEngineFactory struct {
+	migrationMinTime      int64
 	committedKafkaOffsets func() ([]byte, error)
 }
 
@@ -102,7 +110,7 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 			Help: "Total number of series removed in the head",
 		}),
 	}
-	engine, err := mimirengine.OpenEngine(options.dir, userDB.userID, mimirengine.EngineOptions{
+	engineOpts := mimirengine.EngineOptions{
 		Shards:                  mimirengine.ShardsForSeriesLimit(options.limits.MaxGlobalSeriesPerUser(userDB.userID)),
 		RetentionMs:             opts.RetentionDuration,
 		BlockRangeMs:            opts.MinBlockDuration,
@@ -114,7 +122,8 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 		InitialCheckpoint:       f.committedKafkaOffsets,
 		SeriesLifecycleCallback: callback,
 		SecondaryHashFunction:   opts.SecondaryHashFunction,
-	})
+	}
+	engine, err := mimirengine.OpenEngineWithMigration(options.dir, userDB.userID, engineOpts, *opts, f.migrationMinTime, util_log.SlogFromGoKit(options.logger), f.committedKafkaOffsets)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open MimirEngine: %s: %w", options.dir, err)
 	}

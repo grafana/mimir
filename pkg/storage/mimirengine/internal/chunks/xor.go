@@ -273,8 +273,8 @@ func writeVarint(out *bitWriter, value int64) {
 }
 
 // DecodeXOR returns an XOR chunk's samples.
-func DecodeXOR(data []byte) ([]FloatSample, error) {
-	chunk, err := chunkenc.FromData(chunkenc.EncXOR, data)
+func DecodeXOR(enc chunkenc.Encoding, data []byte) ([]FloatSample, error) {
+	chunk, err := chunkenc.FromData(enc, data)
 	if err != nil {
 		return nil, fmt.Errorf("decode XOR chunk: %w", err)
 	}

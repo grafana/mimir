@@ -48,8 +48,11 @@ type Candidate struct {
 	Floats []Sample
 }
 
-func chunkencEncoding(encoding int32) (chunkenc.Encoding, error) {
+// ChunkEncoding maps stored chunks to the Prometheus decoder.
+func ChunkEncoding(encoding int32) (chunkenc.Encoding, error) {
 	switch encoding {
+	case EncodingXOR2:
+		return chunkenc.EncXOR2, nil
 	case EncodingXOR:
 		return chunkenc.EncXOR, nil
 	case EncodingHistogram:
@@ -63,8 +66,12 @@ func chunkencEncoding(encoding int32) (chunkenc.Encoding, error) {
 
 // Decode returns a chunk's samples.
 func Decode(encoding int32, data []byte) ([]Sample, error) {
-	if encoding == EncodingXOR {
-		floats, err := DecodeXOR(data)
+	enc, err := ChunkEncoding(encoding)
+	if err != nil {
+		return nil, err
+	}
+	if enc == chunkenc.EncXOR || enc == chunkenc.EncXOR2 {
+		floats, err := DecodeXOR(enc, data)
 		if err != nil {
 			return nil, err
 		}
@@ -97,7 +104,7 @@ func EncodeOutOfOrder(samples []Sample) ([]Chunk, error) {
 		prevEncoding = chunkenc.EncNone
 	)
 	finish := func() {
-		chunks = append(chunks, Chunk{MinTime: cmint, MaxTime: cmaxt, Encoding: wireEncoding(chunk.Encoding()), Data: chunk.Bytes()})
+		chunks = append(chunks, Chunk{MinTime: cmint, MaxTime: cmaxt, Encoding: WireEncoding(chunk.Encoding()), Data: chunk.Bytes()})
 	}
 	for _, sample := range samples {
 		encoding := chunkenc.EncXOR
@@ -226,7 +233,7 @@ func mergeGroup(group []Candidate) ([]Chunk, error) {
 		}
 		chunk := candidate.Chunk
 		groupBytes += len(chunk.Data)
-		encoding, err := chunkencEncoding(chunk.Encoding)
+		encoding, err := ChunkEncoding(chunk.Encoding)
 		if err != nil {
 			return nil, err
 		}
@@ -251,7 +258,7 @@ func mergeGroup(group []Candidate) ([]Chunk, error) {
 		case chunkenc.ValFloat:
 			output = append(output, Chunk{MinTime: cmint, MaxTime: cmaxt, Encoding: EncodingXOR, Data: floats.Bytes()})
 		case chunkenc.ValHistogram, chunkenc.ValFloatHistogram:
-			output = append(output, Chunk{MinTime: cmint, MaxTime: cmaxt, Encoding: wireEncoding(current.Encoding()), Data: current.Bytes()})
+			output = append(output, Chunk{MinTime: cmint, MaxTime: cmaxt, Encoding: WireEncoding(current.Encoding()), Data: current.Bytes()})
 		}
 	}
 	for valueType := chain.Next(); valueType != chunkenc.ValNone; valueType = chain.Next() {
@@ -323,14 +330,19 @@ func mergeGroup(group []Candidate) ([]Chunk, error) {
 	return output, nil
 }
 
-func wireEncoding(encoding chunkenc.Encoding) int32 {
+// WireEncoding returns zero for chunks that need transcoding.
+func WireEncoding(encoding chunkenc.Encoding) int32 {
 	switch encoding {
 	case chunkenc.EncHistogram:
 		return EncodingHistogram
 	case chunkenc.EncFloatHistogram:
 		return EncodingFloatHistogram
-	default:
+	case chunkenc.EncXOR2:
+		return EncodingXOR2
+	case chunkenc.EncXOR:
 		return EncodingXOR
+	default:
+		return 0
 	}
 }
 
