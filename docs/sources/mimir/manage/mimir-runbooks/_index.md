@@ -647,16 +647,28 @@ How to **fix** it:
 
 ### MimirStoreGatewayHasNotSyncTheBucket
 
-This alert fires when a Mimir store-gateway is not successfully scanning blocks in the storage (bucket). A store-gateway is expected to periodically iterate the bucket to find new and deleted blocks (defaults to every 5m) and if it's not successfully synching the bucket for a long time, it may end up querying only a subset of blocks, thus leading to potentially partial results.
+This alert fires when a Mimir store-gateway hasn't successfully synced its blocks with the bucket for an extended period.
+By default, each store-gateway checks the bucket for new and deleted blocks every 15 minutes (`-blocks-storage.bucket-store.sync-interval`).
+
+If a store-gateway falls behind, it might serve only a subset of the blocks a query needs.
+The querier retries missing blocks on other store-gateways.
+If it still can't fetch all required blocks, [the query fails the consistency check](#err-mimir-store-consistency-check-failed) rather than returning partial results.
+
+Both severity levels require the condition to hold for 5 minutes:
+
+- `warning`: More than 30 minutes have passed since the last successful sync.
+- `critical`: More than 35 minutes have passed since the last successful sync.
 
 How to **investigate**:
 
 **Step 1: Identify which store-gateway pods have stale syncs**
 
+Note the `pod` label for each result so you can check that store-gateway's object storage errors and logs in the next steps.
+
 ```promql
-# Seconds since each store-gateway last successfully synced the bucket.
-# Alert fires when this exceeds 1800s (30m). Note the pod label.
-time() - cortex_bucket_stores_blocks_last_successful_sync_timestamp_seconds{namespace="<namespace>", component="store-gateway"} > 1800
+# Seconds since the last successful sync for pods above the warning threshold.
+# Exclude pods that have never synced.
+time() - (cortex_bucket_stores_blocks_last_successful_sync_timestamp_seconds{namespace="<namespace>", component="store-gateway"} > 0) > 1800
 ```
 
 **Step 2: Check object storage error rate for store-gateways**

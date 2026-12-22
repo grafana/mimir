@@ -200,22 +200,28 @@
             message: '%(product)s Ingester %(alert_instance_variable)s in %(alert_aggregation_variables)s is failing to write to TSDB WAL.' % $._config,
           },
         },
+      ] + [
+        // Give a slow sync five more minutes to finish before paging.
         {
-          // Alert if the store-gateway is not successfully synching the bucket.
           alert: $.alertName('StoreGatewayHasNotSyncTheBucket'),
           'for': '5m',
           expr: |||
-            (time() - cortex_bucket_stores_blocks_last_successful_sync_timestamp_seconds{component="store-gateway"} > 60 * 30)
+            (time() - cortex_bucket_stores_blocks_last_successful_sync_timestamp_seconds{component="store-gateway"} > 60 * %(threshold_minutes)d)
             and
             cortex_bucket_stores_blocks_last_successful_sync_timestamp_seconds{component="store-gateway"} > 0
-          |||,
+          ||| % alert,
           labels: {
-            severity: 'critical',
+            severity: alert.severity,
           },
           annotations: {
             message: '%(product)s store-gateway %(alert_instance_variable)s in %(alert_aggregation_variables)s has not successfully synched the bucket since {{ $value | humanizeDuration }}.' % $._config,
           },
-        },
+        }
+        for alert in [
+          { severity: 'warning', threshold_minutes: 30 },
+          { severity: 'critical', threshold_minutes: 35 },
+        ]
+      ] + [
         {
           // Alert if the store-gateway is not owning any tenant.
           alert: $.alertName('StoreGatewayNoSyncedTenants'),
