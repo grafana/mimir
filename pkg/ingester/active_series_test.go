@@ -354,27 +354,3 @@ func TestMatchAllSeries(t *testing.T) {
 		})
 	}
 }
-
-func TestActiveSeriesBatch(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	srv := &mockActiveSeriesServer{ctx: ctx}
-	batch := newActiveSeriesBatch(srv, true)
-	defer batch.release()
-
-	lbls := []mimirpb.LabelAdapter{{Name: "job", Value: "api"}}
-	require.NoError(t, batch.add(lbls, 4))
-	lbls[0].Value = "db"
-	require.NoError(t, batch.add(lbls, 8))
-	require.NoError(t, batch.flush())
-	require.NoError(t, batch.flush())
-	require.Len(t, srv.responses, 1)
-	require.Len(t, srv.responses[0].Metric, 2)
-	require.Equal(t, "api", srv.responses[0].Metric[0].Labels[0].Value)
-	require.Equal(t, "db", srv.responses[0].Metric[1].Labels[0].Value)
-	require.Equal(t, []uint64{4, 8}, srv.responses[0].BucketCount)
-
-	require.NoError(t, batch.add(lbls, 2))
-	cancel()
-	require.ErrorIs(t, batch.flush(), context.Canceled)
-}
