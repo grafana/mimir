@@ -68,6 +68,7 @@ import (
 	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
+	mimir_storage "github.com/grafana/mimir/pkg/storage"
 	"github.com/grafana/mimir/pkg/storage/chunk"
 	"github.com/grafana/mimir/pkg/storage/sharding"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
@@ -499,6 +500,51 @@ func mustNewNativeHistogramValidationError(t *testing.T, originalErr error, time
 	res, ok := newNativeHistogramValidationError(originalErr, timestamp, seriesLabels)
 	require.True(t, ok)
 	return res
+}
+
+func TestIngester_PushSamplesToAppenderReportsIngestedSeries(t *testing.T) {
+	const userID = "test"
+	i := prepareHealthyIngester(t, func(l *validation.Limits) { l.NativeHistogramsIngestionEnabled = true })
+	db, err := i.getOrCreateTSDB(userID)
+	require.NoError(t, err)
+	app := db.prometheusDB().AppenderV2(t.Context()).(extendedAppender)
+	defer func() { require.NoError(t, app.Rollback()) }()
+
+	floats := labels.FromStrings(model.MetricNameLabel, "floats")
+	histograms := labels.FromStrings(model.MetricNameLabel, "histograms")
+	h := mimirpb.FromHistogramToHistogramProto(1000, util_test.GenerateTestHistogram(1))
+	series := []mimirpb.PreallocTimeseries{
+		{TimeSeries: &mimirpb.TimeSeries{
+			Labels:  mimirpb.FromLabelsToLabelAdapters(floats),
+			Samples: []mimirpb.Sample{{TimestampMs: 1000}, {TimestampMs: 1001}},
+		}},
+		{TimeSeries: &mimirpb.TimeSeries{
+			Labels:     mimirpb.FromLabelsToLabelAdapters(histograms),
+			Histograms: []mimirpb.Histogram{h},
+		}},
+		{TimeSeries: &mimirpb.TimeSeries{
+			Labels:  []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "rejected"}},
+			Samples: []mimirpb.Sample{{TimestampMs: math.MaxInt64}},
+		}},
+	}
+
+	var rejected int
+	processor := mimir_storage.NewSoftAppendErrorProcessor(func() {}, nil, nil, nil,
+		func(int64, []mimirpb.LabelAdapter) { rejected++ }, nil, nil, nil, nil, nil)
+	type ingested struct {
+		ref     storage.SeriesRef
+		buckets int
+	}
+	var got []ingested
+	err = i.pushSamplesToAppender(userID, series, app, time.Now(), &pushStats{}, &processor, nil, nil, 0, false, 0, false,
+		func(ref storage.SeriesRef, buckets int) { got = append(got, ingested{ref, buckets}) })
+	require.NoError(t, err)
+	require.Equal(t, 1, rejected)
+	floatRef, _ := app.GetRef(floats, floats.Hash())
+	histRef, _ := app.GetRef(histograms, histograms.Hash())
+	require.NotZero(t, floatRef)
+	require.NotZero(t, histRef)
+	require.Equal(t, []ingested{{floatRef, -1}, {histRef, h.BucketCount()}}, got)
 }
 
 func TestIngester_Push(t *testing.T) {
