@@ -689,3 +689,19 @@ func (m *mockLabelValuesCardinalityServer) Send(resp *client.LabelValuesCardinal
 func (m *mockLabelValuesCardinalityServer) Context() context.Context {
 	return m.context
 }
+
+func TestLabelValuesCountBatch(t *testing.T) {
+	srv := &mockLabelValuesCardinalityServer{context: t.Context()}
+	batch := labelValuesCountBatch{stream: srv, threshold: 3}
+	require.NoError(t, batch.forLabel("unused")("skip", 0))
+	add := batch.forLabel("job")
+	require.NoError(t, add("api", 2))
+	require.Len(t, srv.SentResponses, 1)
+	require.NoError(t, add("db", 1))
+	require.NoError(t, batch.flush())
+	require.NoError(t, batch.flush())
+	require.Equal(t, []client.LabelValuesCardinalityResponse{
+		{Items: []*client.LabelValueSeriesCount{{LabelName: "job", LabelValueSeries: map[string]uint64{"api": 2}}}},
+		{Items: []*client.LabelValueSeriesCount{{LabelName: "job", LabelValueSeries: map[string]uint64{"db": 1}}}},
+	}, srv.SentResponses)
+}
