@@ -156,69 +156,63 @@ func labelValuesCardinality(
 	ctx, cancel := context.WithCancelCause(srv.Context())
 	defer cancel(nil)
 
-	batch := labelValuesCountBatch{stream: srv, threshold: msgSizeThreshold}
-	for _, lblName := range lbNames {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		// Obtain all values for current label name.
+	return sendLabelValuesCardinality(lbNames, msgSizeThreshold, srv, func(lblName string, emit func(string, uint64) error) error {
 		lblValues, err := idxReader.LabelValues(ctx, lblName, nil, matchers...)
 		if err != nil {
 			return err
 		}
-
-		resultCh := computeLabelValuesSeriesCount(ctx, pool, tenantID, chunkSize, lblName, lblValues, matchers, idxReader, postingsForMatchersFn)
-
-		add := batch.forLabel(lblName)
-		for countRes := range resultCh {
-			if countRes.err != nil {
-				return countRes.err
+		results := computeLabelValuesSeriesCount(ctx, pool, tenantID, chunkSize, lblName, lblValues, matchers, idxReader, postingsForMatchersFn)
+		for result := range results {
+			if result.err != nil {
+				return result.err
 			}
-			if err := add(countRes.val, countRes.count); err != nil {
+			if err := emit(result.val, result.count); err != nil {
 				return err
 			}
 		}
-	}
-	return batch.flush()
-}
-
-type labelValuesCountBatch struct {
-	stream    client.Ingester_LabelValuesCardinalityServer
-	threshold int
-	size      int
-	resp      client.LabelValuesCardinalityResponse
-}
-
-func (b *labelValuesCountBatch) forLabel(name string) func(string, uint64) error {
-	var item *client.LabelValueSeriesCount
-	return func(value string, count uint64) error {
-		if count == 0 {
-			return nil
-		}
-		if item == nil {
-			item = &client.LabelValueSeriesCount{LabelName: name, LabelValueSeries: make(map[string]uint64)}
-			b.resp.Items = append(b.resp.Items, item)
-		}
-		item.LabelValueSeries[value] = count
-		b.size += len(value)
-		if b.size < b.threshold {
-			return nil
-		}
-		item = nil
-		return b.flush()
-	}
-}
-
-func (b *labelValuesCountBatch) flush() error {
-	if len(b.resp.Items) == 0 {
 		return nil
+	})
+}
+
+func sendLabelValuesCardinality(
+	names []string,
+	threshold int,
+	srv client.Ingester_LabelValuesCardinalityServer,
+	counts func(name string, emit func(string, uint64) error) error,
+) error {
+	var items []*client.LabelValueSeriesCount
+	size := 0
+	for _, name := range names {
+		if err := srv.Context().Err(); err != nil {
+			return err
+		}
+		var item *client.LabelValueSeriesCount
+		err := counts(name, func(value string, count uint64) error {
+			if count == 0 {
+				return nil
+			}
+			if item == nil {
+				item = &client.LabelValueSeriesCount{LabelName: name, LabelValueSeries: make(map[string]uint64)}
+				items = append(items, item)
+			}
+			item.LabelValueSeries[value] = count
+			size += len(value)
+			if size < threshold {
+				return nil
+			}
+			if err := client.SendLabelValuesCardinalityResponse(srv, &client.LabelValuesCardinalityResponse{Items: items}); err != nil {
+				return err
+			}
+			items, item, size = nil, nil, 0
+			return nil
+		})
+		if err != nil {
+			return err
+		}
 	}
-	if err := client.SendLabelValuesCardinalityResponse(b.stream, &b.resp); err != nil {
-		return err
+	if len(items) > 0 {
+		return client.SendLabelValuesCardinalityResponse(srv, &client.LabelValuesCardinalityResponse{Items: items})
 	}
-	b.resp.Items = b.resp.Items[:0]
-	b.size = 0
 	return nil
 }
 
