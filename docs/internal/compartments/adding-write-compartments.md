@@ -42,12 +42,14 @@ and then increases the second setting.
 - **Strong read consistency tolerates a different number of write compartments.**
   The ingesters restart one at a time,
   so the query-frontends and the ingesters do not agree on the number of write compartments during the rollout.
-  An ingester that gets no offset for a Kafka cluster
-  waits for the last produced offset of that cluster.
   An ingester that gets an offset for a Kafka cluster that it does not consume
   ignores it when the partition is empty there.
   It fails the query only when the offset shows that records exist that it can't see,
   which can only happen when the rule above is broken.
+  An ingester that gets no offset for a Kafka cluster
+  waits for the next poll of the last produced offset of that cluster,
+  which makes the query slower.
+  This only happens when the ingesters roll out before the query-frontends.
 - **The load balancer needs no change.**
   The zonal distributor service selects the distributor pods of all write compartments,
   and the load balancer spreads requests across pods.
@@ -100,8 +102,11 @@ Roll out the components in this order:
    so they must know the new Kafka cluster before the schedulers do.
 2. The block-builder-schedulers.
    They read the offsets of the new Kafka cluster when they start.
-3. The ingesters, with the usual zone-by-zone rollout.
-4. The query-frontends, including the ones that serve the rulers.
+3. The query-frontends, including the ones that serve the rulers.
+   They must roll out before the ingesters.
+   An ingester with the new number that gets offsets from a query-frontend with the old number
+   waits up to `-ingest-storage.kafka.last-produced-offset-poll-interval` in each query with strong read consistency.
+4. The ingesters, with the usual zone-by-zone rollout.
 
 The other components also get the new number.
 It changes nothing for them.
@@ -118,7 +123,7 @@ From this step on,
 each ingester divides its Kafka fetch and ingestion budgets across `N+1` Kafka clusters.
 
 To roll back, set the previous value.
-It is another rollout of the same components,
+It is another rollout of the same components, in the reverse order,
 and no data is lost because the Kafka cluster of `wc-N` is empty.
 
 ### Step 3: Deploy the distributors of `wc-N`
