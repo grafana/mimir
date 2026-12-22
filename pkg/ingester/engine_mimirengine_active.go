@@ -113,9 +113,7 @@ func (h *mimirengineHead) activeRefs(now time.Time) activeseries.ActiveRefs {
 }
 
 func (h *mimirengineHead) Index() (tsdb.IndexReader, error) {
-	idx := h.IndexAt(h.activeCutoffMs(time.Now()))
-	var _ activeLabelValueIndex = idx
-	return idx, nil
+	return h.IndexAt(h.activeCutoffMs(time.Now())), nil
 }
 
 func (h *mimirengineHead) countActiveSeries(cutoffMs int64) activeCounts {

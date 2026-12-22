@@ -192,10 +192,6 @@ func getPostings(ctx context.Context, db tenantEngine, idx tsdb.IndexReader, mat
 	return &ZeroBucketCountPostings{*activeseries.NewPostings(db.activeRefs(time.Now()), postings)}, nil
 }
 
-type activeLabelValueIndex interface {
-	IsLabelValueActive(ctx context.Context, name, value string) (bool, error)
-}
-
 // Check if matchers will match every series. Not an exhaustive check; just some common examples seen in the wild.
 func matchAllSeries(matchers []*labels.Matcher) bool {
 	if len(matchers) != 1 {
