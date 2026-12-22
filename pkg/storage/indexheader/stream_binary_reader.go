@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -179,50 +180,56 @@ func NewStreamBinaryReader(
 	initialTOCErr := func() error {
 		_, ctx, finish := newSetupSpan(ctx, l, cfg, "indexheader.initialTOCFromIndexHeader")
 		defer finish()
-		indexHeaderTOC, indexHeaderVersion, err = TOCFromIndexHeader(ctx, castagnoliTable, fileDecbufFactory, l)
-		return err
+		var tocErr error
+		indexHeaderTOC, indexHeaderVersion, tocErr = TOCFromIndexHeader(ctx, castagnoliTable, fileDecbufFactory, l)
+		return tocErr
 	}()
 
-	// If we can't read the index header, or it's an unsupported version for the current config, we need to rebuild it
+	// If we can't read the index header, or it's an unsupported version for the current config, we need to rebuild it.
 	if initialTOCErr != nil || indexHeaderVersion != cfg.Version {
 		rebuildErr := func() error {
 			spanLog, ctx, finish := newSetupSpan(ctx, l, cfg, "indexheader.rebuildIndexHeader")
 			defer finish()
 
-			if err = removeIndexHeaders(localBlockDir, headers...); err != nil {
-				return fmt.Errorf("failed to remove other index-header versions: %w", err)
-			}
-			// TOC read checks CRC32; assume a failure here is either due to a file corruption.
+			// TOC read checks CRC32; assume a failure here is due to file corruption or version mismatch.
 			level.Debug(spanLog).Log(
 				"msg", "failed to read table of contents from index-header on disk; will recreate from bucket block index",
-				"path", localIndexHeaderPath, "indexHeaderVersion", indexHeaderVersion, "err", err,
+				"path", localIndexHeaderPath, "indexHeaderVersion", indexHeaderVersion, "err", initialTOCErr,
 			)
 			start := time.Now()
-			if err = WriteBinary(ctx, bkt, blockID, localBlockDir, cfg.Version); err != nil {
+			if err := WriteBinary(ctx, bkt, blockID, localBlockDir, cfg.Version); err != nil {
 				return fmt.Errorf("failed to write index header: %w", err)
 			}
 			level.Info(spanLog).Log(
 				"msg", "created index-header on local disk from bucket block index",
 				"path", localIndexHeaderPath, "elapsed", time.Since(start),
 			)
+			otherHeaders := slices.DeleteFunc(headers, func(h OnDiskIndexHeader) bool { return h.Path == localIndexHeaderPath })
+			if err := removeIndexHeaders(localBlockDir, otherHeaders...); err != nil {
+				return fmt.Errorf("failed to remove other index-header versions: %w", err)
+			}
 
 			// fileDecbufFactory may be holding a stale version of the index header, so if we're rebuilding,
 			// we close it and open a new one.
-			if err = fileDecbufFactory.Close(); err != nil {
+			if err := fileDecbufFactory.Close(); err != nil {
 				return fmt.Errorf("failed to close index-header file after rebuilding index-header: %w", err)
 			}
 			fileDecbufFactory = streamencoding.NewFileDecbufFactory(localIndexHeaderPath)
 
-			indexHeaderTOC, indexHeaderVersion, err = TOCFromIndexHeader(ctx, castagnoliTable, fileDecbufFactory, l)
+			var tocErr error
+			indexHeaderTOC, indexHeaderVersion, tocErr = TOCFromIndexHeader(ctx, castagnoliTable, fileDecbufFactory, l)
+			if tocErr != nil {
+				// Failure after recreating index-header from bucket; assume this is unrecoverable.
+				return fmt.Errorf("failed to read table of contents from index-header on disk after recreate from bucket block index: %w", tocErr)
+			}
+			if indexHeaderVersion != cfg.Version {
+				return fmt.Errorf("unexpected index-header format version %d on disk (expected %d)", indexHeaderVersion, cfg.Version)
+			}
 			return nil
 		}()
 		if rebuildErr != nil {
 			return nil, rebuildErr
 		}
-	}
-	if err != nil {
-		// Failure after recreating index-header from bucket; assume this is unrecoverable.
-		return nil, fmt.Errorf("failed to read table of contents from index-header on disk after recreate from bucket block index: %w", err)
 	}
 
 	// Everything is now loaded from bucket or disk.

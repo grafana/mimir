@@ -120,6 +120,7 @@ func TestNewExpressionParamsAcceptsValid(t *testing.T) {
 			require.NotNil(t, got)
 			assert.Empty(t, got.Terms)
 			assert.NotNil(t, got.expressionExpr)
+			assert.Equal(t, tc.expression, got.Expression())
 			assert.Equal(t, tc.caseSensitive, got.CaseSensitive)
 			assert.Equal(t, tc.alg, got.FuzzAlg)
 			assert.Equal(t, tc.threshold, got.FuzzThreshold)
@@ -190,6 +191,21 @@ func TestWithCursor(t *testing.T) {
 	})
 }
 
+func TestParamsExpression(t *testing.T) {
+	assert.Empty(t, (*Params)(nil).Expression())
+
+	terms, err := NewParams([]string{"foo"}, true, FuzzAlgSubsequence, 0)
+	require.NoError(t, err)
+	assert.Empty(t, terms.Expression())
+
+	expr, err := NewExpressionParams("foo AND NOT bar", true, FuzzAlgSubstring, 0)
+	require.NoError(t, err)
+	withCursor, err := expr.WithCursor("foo_baz", 0)
+	require.NoError(t, err)
+	assert.Equal(t, "foo AND NOT bar", withCursor.Expression(), "WithCursor must keep the expression source")
+	assert.Equal(t, expr.expressionExpr, withCursor.expressionExpr)
+}
+
 func TestWithCursorRejectsInvalid(t *testing.T) {
 	p, err := NewParams([]string{"foo"}, true, FuzzAlgSubsequence, 0)
 	require.NoError(t, err)
@@ -233,6 +249,7 @@ func TestNewTermsOrExpressionParams(t *testing.T) {
 				require.NotNil(t, got)
 				assert.Equal(t, tc.wantTerms, got.Terms)
 				assert.Equal(t, tc.wantExpression, got.expressionExpr != nil)
+				assert.Equal(t, tc.expression, got.Expression())
 			})
 		}
 	})

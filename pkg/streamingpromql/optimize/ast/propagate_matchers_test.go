@@ -5,14 +5,21 @@ package ast_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/prometheus/model/timestamp"
+	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/pkg/querier/stats"
+	"github.com/grafana/mimir/pkg/streamingpromql"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize/ast"
 	"github.com/grafana/mimir/pkg/util/promqlext"
@@ -62,7 +69,7 @@ var testCasesPropagateMatchersWithData = map[string]string{
 	`left / ignoring(foo) up{foo!="bar2"} + on(foo) down`:                      `left / ignoring(foo) up{foo!="bar2"} + on(foo) down`,
 	`left + ignoring(foo) up{foo!="bar2"} / on(foo) down`:                      `left + ignoring(foo) up{foo!="bar2"} / on(foo) down{foo!="bar2"}`,
 	`up and vector(3) / down{foo=~"bar"}`:                                      `up{foo=~"bar"} and vector(3) / down{foo=~"bar"}`,
-	`up and vector(3) / ignoring(foo) down{foo=~"bar"}`:                        `up{foo=~"bar"} and vector(3) / ignoring(foo) down{foo=~"bar"}`,
+	`up and vector(3) / ignoring(foo) down{foo=~"bar"}`:                        `up and vector(3) / ignoring(foo) down{foo=~"bar"}`,
 	`(up and vector(3)) / ignoring(foo) down{foo=~"bar"}`:                      `(up and vector(3)) / ignoring(foo) down{foo=~"bar"}`,
 	`up and vector(3) or down{foo=~"bar"}`:                                     `up and vector(3) or down{foo=~"bar"}`,
 	`up{foo="bar"} or down`:                                                    `up{foo="bar"} or down`,
@@ -137,9 +144,15 @@ var testCasesPropagateMatchersWithData = map[string]string{
 	`absent_over_time(up{foo="bar99"}[5m]) + absent_over_time(down[5m])`: `absent_over_time(up{foo="bar99"}[5m]) + absent_over_time(down[5m])`,
 	`label_join(up{foo="bar"}, "joint", "-", "boo", "faf") + label_join(down{baz="fob"}, "joint", "-", "boo", "faf")`:       `label_join(up{foo="bar"}, "joint", "-", "boo", "faf") + label_join(down{baz="fob"}, "joint", "-", "boo", "faf")`,
 	`label_replace(up{foo="bar"}, "zoo", "$1", "faf", "(.*)") + label_replace(down{baz="fob"}, "zoo", "$1", "faf", "(.*)")`: `label_replace(up{foo="bar"}, "zoo", "$1", "faf", "(.*)") + label_replace(down{baz="fob"}, "zoo", "$1", "faf", "(.*)")`,
-	`info(up{foo="bar"}) + info(down{baz="fob"})`:                                 `info(up{foo="bar"}) + info(down{baz="fob"})`,
-	`sort(up{foo="bar"}) + sort(down{baz="fob"})`:                                 `sort(up{foo="bar"}) + sort(down{baz="fob"})`,
-	`sort_by_label(up{foo="bar"}, "boo") + sort_by_label(down{baz="fob"}, "faf")`: `sort_by_label(up{foo="bar"}, "boo") + sort_by_label(down{baz="fob"}, "faf")`,
+	`info(up{foo="bar"}) + info(down{baz="fob"})`: `info(up{foo="bar"}) + info(down{baz="fob"})`,
+
+	// sort_by_label() and sort_by_label_desc() keep all labels and give the same order to the series that are left, so matchers propagate through them.
+	`sort_by_label(up{foo="bar"}, "boo") + sort_by_label_desc(down{baz="fob"}, "faf")`: `sort_by_label(up{foo="bar", baz="fob"}, "boo") + sort_by_label_desc(down{baz="fob", foo="bar"}, "faf")`,
+	`sort_by_label(up{foo="bar"} * down, "boo") / left`:                                `sort_by_label(up{foo="bar"} * down{foo="bar"}, "boo") / left{foo="bar"}`,
+	`up{foo="bar"} + (sort_by_label(left, "boo") * on() group_left() threshold)`:       `up{foo="bar"} + (sort_by_label(left{foo="bar"}, "boo") * on() group_left() threshold)`,
+	// sort() and sort_desc() can give a different order to series with equal values when the input changes, so matchers don't propagate through them.
+	`sort(up{foo="bar"}) + sort_desc(down{baz="fob"})`: `sort(up{foo="bar"}) + sort_desc(down{baz="fob"})`,
+	`sort(up{foo="bar"} * down) / left`:                `sort(up{foo="bar"} * down{foo="bar"}) / left`,
 
 	// Ensure matchers are propagated across different kinds of nested expressions.
 
@@ -155,7 +168,46 @@ var testCasesPropagateMatchersWithData = map[string]string{
 	`up{foo="bar"} / ((left * down) or right{baz="fob"})`: `up{foo="bar"} / ((left * down) or right{baz="fob"})`,
 	// Propagation should work inside unsupported Call args when the Call is nested in a BinaryExpr.
 	`scalar(up{foo="bar"} * down) / left`: `scalar(up{foo="bar"} * down{foo="bar"}) / left`,
-	`sort(up{foo="bar"} * down) / left`:   `sort(up{foo="bar"} * down{foo="bar"}) / left`,
+	`info(up{foo="bar"} * down) / left`:   `info(up{foo="bar"} * down{foo="bar"}) / left`,
+	// Matchers from outside a binary expression with on() or ignoring() should only propagate into it on the labels whose values are kept in the result:
+	// the matching labels on the "one" side (here threshold has no foo label but still matches), and all labels except the included ones on the "many" side.
+	`up{foo="bar"} + (left * on() group_left() threshold)`:                 `up{foo="bar"} + (left{foo="bar"} * on() group_left() threshold)`,
+	`(left * on() group_left() threshold) + up{foo="bar"}`:                 `(left{foo="bar"} * on() group_left() threshold) + up{foo="bar"}`,
+	`up{foo="bar"} + (info(left) * on() group_left() threshold)`:           `up{foo="bar"} + (info(left) * on() group_left() threshold)`,
+	`up{foo="bar"} + (left * on(foo) group_left() down)`:                   `up{foo="bar"} + (left{foo="bar"} * on(foo) group_left() down{foo="bar"})`,
+	`up{foo="bar"} + (left * on(baz) group_left() down)`:                   `up{foo="bar"} + (left{foo="bar"} * on(baz) group_left() down)`,
+	`up{foo="bar"} + (down * on(baz) group_right() left)`:                  `up{foo="bar"} + (down * on(baz) group_right() left{foo="bar"})`,
+	`up{foo="bar"} + (left * on(baz) group_left(foo) down)`:                `up{foo="bar"} + (left * on(baz) group_left(foo) down{foo="bar"})`,
+	`up{boo="far"} + (left * on(baz) group_left(foo) down)`:                `up{boo="far"} + (left{boo="far"} * on(baz) group_left(foo) down)`,
+	`left{foo="bar"} + (up * ignoring(foo) group_left(foo) down)`:          `left{foo="bar"} + (up * ignoring(foo) group_left(foo) down{foo="bar"})`,
+	`up{foo="bar"} + (left * on(baz) down)`:                                `up{foo="bar"} + (left * on(baz) down)`,
+	`up{foo="bar", baz="fob"} + (left * ignoring(foo) group_left() down)`:  `up{foo="bar", baz="fob"} + (left{foo="bar", baz="fob"} * ignoring(foo) group_left() down{baz="fob"})`,
+	`up{foo="bar", baz="fob"} + (down * ignoring(foo) group_right() left)`: `up{foo="bar", baz="fob"} + (down{baz="fob"} * ignoring(foo) group_right() left{foo="bar", baz="fob"})`,
+	// `and` and `unless` keep all labels of the left-hand side, so only their right-hand side is limited to the matching labels.
+	`up{foo="bar"} + (left and on() threshold)`:                   `up{foo="bar"} + (left{foo="bar"} and on() threshold)`,
+	`up{foo="bar"} + (left and on(baz) down)`:                     `up{foo="bar"} + (left{foo="bar"} and on(baz) down)`,
+	`up{foo="bar", baz="fob"} + (left and ignoring(foo) down)`:    `up{foo="bar", baz="fob"} + (left{foo="bar", baz="fob"} and ignoring(foo) down{baz="fob"})`,
+	`up{foo="bar"} + (left unless on() threshold)`:                `up{foo="bar"} + (left{foo="bar"} unless on() threshold)`,
+	`up{foo="bar", baz="fob"} + (left unless ignoring(foo) down)`: `up{foo="bar", baz="fob"} + (left{foo="bar", baz="fob"} unless ignoring(foo) down{baz="fob"})`,
+	// Without on() or ignoring(), `and` and `unless` match on all labels, so matchers propagate into both sides.
+	`up{foo="bar"} + (left and down)`:    `up{foo="bar"} + (left{foo="bar"} and down{foo="bar"})`,
+	`(up{foo="bar"} and down) + left`:    `(up{foo="bar"} and down{foo="bar"}) + left{foo="bar"}`,
+	`up{foo="bar"} + (left unless down)`: `up{foo="bar"} + (left{foo="bar"} unless down{foo="bar"})`,
+	// Matchers from one side of a binary expression should only propagate outwards if they also hold for its result, including when the other side has no vector selectors.
+	`up{foo="bar"} + ignoring(foo) (info(left) * on() group_left() threshold{baz!~"fob.*"})`: `up{foo="bar"} + ignoring(foo) (info(left) * on() group_left() threshold{baz!~"fob.*"})`,
+	`up + (info(left) unless down{foo="bar"})`:                                               `up + (info(left) unless down{foo="bar"})`,
+	`(info(up) * on(foo) group_left() down{foo="bar"}) + left`:                               `(info(up) * on(foo) group_left() down{foo="bar"}) + left{foo="bar"}`,
+	`(up{foo="bar"} * on(baz) group_left() info(down)) + left`:                               `(up{foo="bar"} * on(baz) group_left() info(down)) + left{foo="bar"}`,
+	// Matchers from the side of a binary expression whose labels are kept in its result also propagate outwards.
+	`(up{foo="bar"} * on(baz) group_left() down) + left`:    `(up{foo="bar"} * on(baz) group_left() down) + left{foo="bar"}`,
+	`left + (down * on(baz) group_right() up{foo="bar"})`:   `left{foo="bar"} + (down * on(baz) group_right() up{foo="bar"})`,
+	`(up{foo="bar"} * on(baz) group_left(foo) down) + left`: `(up{foo="bar"} * on(baz) group_left(foo) down) + left`,
+	`(up * on(baz) group_left(boo) down{boo="far"}) + left`: `(up * on(baz) group_left(boo) down{boo="far"}) + left{boo="far"}`,
+	`(up * on(baz) group_left(boo) down{faf="bob"}) + left`: `(up * on(baz) group_left(boo) down{faf="bob"}) + left`,
+	`(up{foo="bar"} and on(baz) down) + left`:               `(up{foo="bar"} and on(baz) down) + left{foo="bar"}`,
+	`(up{foo="bar"} unless on(baz) down) + left`:            `(up{foo="bar"} unless on(baz) down) + left{foo="bar"}`,
+	`(up unless on(baz) down{foo="bar"}) + left`:            `(up unless on(baz) down{foo="bar"}) + left`,
+	`(up{foo="bar"} * on(baz) down) + left`:                 `(up{foo="bar"} * on(baz) down) + left`,
 }
 
 // These test cases are only used in TestPropagateMatchers, so the metrics and labels can be freely chosen independently of the data loaded in TestPropagateMatchersWithData. Running them in TestPropagateMatchersWithData would be pointless as the results would be empty anyway.
@@ -168,16 +220,38 @@ var testCasesPropagateMatchersWithoutData = map[string]string{
 	`count(kube_pod_container_info{pod=~"a|b|c", namespace="ns"} and on (cluster, namespace, pod, container) kube_pod_container_status_ready == 1)`:                                                                                                                                                 `count(kube_pod_container_info{pod=~"a|b|c", namespace="ns"} and on (cluster, namespace, pod, container) kube_pod_container_status_ready{pod=~"a|b|c", namespace="ns"} == 1)`,
 	`count(kube_pod_container_info{pod=~"a|b|c", namespace="ns"} and on (cluster, namespace, pod) kube_pod_status_phase{phase!~"x|y|z"} == 1)`:                                                                                                                                                      `count(kube_pod_container_info{pod=~"a|b|c", namespace="ns"} and on (cluster, namespace, pod) kube_pod_status_phase{phase!~"x|y|z", pod=~"a|b|c", namespace="ns"} == 1)`,
 	`count(kube_pod_container_info{pod=~"a|b|c", namespace="ns"} and on (cluster, namespace, pod, container) kube_pod_container_status_ready == 1) / count(kube_pod_container_info{pod=~"a|b|c", namespace="ns"} and on (cluster, namespace, pod) kube_pod_status_phase{phase!~"x|y|z"} == 1) == 1`: `count(kube_pod_container_info{pod=~"a|b|c", namespace="ns"} and on (cluster, namespace, pod, container) kube_pod_container_status_ready{pod=~"a|b|c", namespace="ns"} == 1) / count(kube_pod_container_info{pod=~"a|b|c", namespace="ns"} and on (cluster, namespace, pod) kube_pod_status_phase{phase!~"x|y|z", pod=~"a|b|c", namespace="ns"} == 1) == 1`,
+}
 
-	// Fill modifiers prevent matcher propagation that removes required series.
-	`up{foo="bar"} + fill_right(0) down`: `up{foo="bar"} + fill_right(0) down`,
-	`up + fill_right(0) down{foo="bar"}`: `up + fill_right(0) down{foo="bar"}`,
+// These test cases use binary operations with fill modifiers. They run in TestPropagateMatchersWithFillData on data where
+// some series exist on only one side, so that the fill value is used, and in TestPropagateMatchers.
+var testCasesPropagateMatchersWithFillData = map[string]string{
+	// fill_right uses the fill value in place of the missing RHS for every LHS series without a match, so RHS matchers must
+	// not narrow the LHS. LHS matchers must not narrow the RHS either, as that would hide the error for duplicate series in a
+	// right-side match group without a match, which is returned when a fill modifier is set.
+	`up{foo="bar"} + fill_right(0) down`:                          `up{foo="bar"} + fill_right(0) down`,
+	`up + fill_right(0) down{foo="bar"}`:                          `up + fill_right(0) down{foo="bar"}`,
+	`up{foo="bar", baz="fob"} + ignoring(foo) fill_right(0) down`: `up{foo="bar", baz="fob"} + ignoring(foo) fill_right(0) down`,
 	// fill_left preserves all right-side series because each series can produce output.
 	`up + fill_left(0) down{foo="bar"}`: `up{foo="bar"} + fill_left(0) down{foo="bar"}`,
 	`up{foo="bar"} + fill_left(0) down`: `up{foo="bar"} + fill_left(0) down`,
 	// fill preserves both sides because every series can produce output.
 	`up{foo="bar"} + fill(0) down`: `up{foo="bar"} + fill(0) down`,
 	`up + fill(0) down{foo="bar"}`: `up + fill(0) down{foo="bar"}`,
+	// fill_right uses the fill value in place of the missing RHS for LHS series without a match, so RHS matchers do not hold for the result and must not propagate outwards.
+	`up + (info(left) + fill_right(0) down{foo="bar"})`: `up + (info(left) + fill_right(0) down{foo="bar"})`,
+	// fill_right keeps the LHS labels of every result series, so LHS matchers still propagate outwards.
+	`(up{foo="bar"} + fill_right(0) down) + left`: `(up{foo="bar"} + fill_right(0) down) + left{foo="bar"}`,
+	// Series that exist on only one side: up{foo="bar4"} has no match, so fill_right uses the fill value for it, and
+	// down{foo="bar3"} has no match, so fill_left uses the fill value for it.
+	`(up{foo=~"bar|bar4"} + fill_right(0) down) + left`:                                `(up{foo=~"bar|bar4"} + fill_right(0) down) + left{foo=~"bar|bar4"}`,
+	`(up{foo=~"bar|bar4", baz=~"fob|fob4"} + ignoring(foo) fill_right(0) down) + left`: `(up{foo=~"bar|bar4", baz=~"fob|fob4"} + ignoring(foo) fill_right(0) down) + left{baz=~"fob|fob4"}`,
+	`(up{foo=~"bar|bar4"} > fill_right(0) down) + left`:                                `(up{foo=~"bar|bar4"} > fill_right(0) down) + left{foo=~"bar|bar4"}`,
+	`up + fill_left(0) down{foo=~"bar|bar3"}`:                                          `up{foo=~"bar|bar3"} + fill_left(0) down{foo=~"bar|bar3"}`,
+	`(up + fill_left(0) down{foo=~"bar|bar3"}) + left`:                                 `(up{foo=~"bar|bar3"} + fill_left(0) down{foo=~"bar|bar3"}) + left{foo=~"bar|bar3"}`,
+	// Matchers from outside a binary operation with a fill modifier must not change which series have a match, as that
+	// changes the series that the fill value is used for.
+	`(up + on(foo) fill_left(0) down) and on(baz) left{baz!="fob2"}`: `(up + on(foo) fill_left(0) down) and on(baz) left{baz!="fob2"}`,
+	`(up + fill_left(0) down) and left{foo!="bar2"}`:                 `(up{foo!="bar2"} + fill_left(0) down{foo!="bar2"}) and left{foo!="bar2"}`,
 }
 
 // TestPropagateMatchers tests that queries are rewritten as expected, without running it on sample data.
@@ -189,6 +263,9 @@ func TestPropagateMatchers(t *testing.T) {
 		testCasesPropagateMatchers[k] = v
 	}
 	for k, v := range testCasesPropagateMatchersWithoutData {
+		testCasesPropagateMatchers[k] = v
+	}
+	for k, v := range testCasesPropagateMatchersWithFillData {
 		testCasesPropagateMatchers[k] = v
 	}
 
@@ -237,7 +314,26 @@ func TestPropagateMatchersWithData(t *testing.T) {
 			down{foo="bar2",baz="fob2",boo="far2",faf="bob2"} 0+6x<num samples>
 			left{foo="bar2",baz="fob2",boo="far2",faf="bob2"} 0+7x<num samples>
 			right{foo="bar2",baz="fob2",boo="far2",faf="bob2"} 0+8x<num samples>
+			threshold 0+9x<num samples>
 	`, testCasesPropagateMatchersWithData)
+}
+
+// TestPropagateMatchersWithFillData tests that the rewritten query produces the same results as the original one for
+// binary operations with fill modifiers, on data where some series exist on only one side.
+func TestPropagateMatchersWithFillData(t *testing.T) {
+	testASTOptimizationPassWithData(t, `
+		load 1m
+			up{foo="bar",baz="fob"} 0+1x<num samples>
+			down{foo="bar",baz="fob"} 0+2x<num samples>
+			left{foo="bar",baz="fob"} 0+3x<num samples>
+			up{foo="bar2",baz="fob2"} 0+4x<num samples>
+			down{foo="bar2",baz="fob2"} 0+5x<num samples>
+			left{foo="bar2",baz="fob2"} 0+6x<num samples>
+			down{foo="bar3",baz="fob3"} 0+7x<num samples>
+			left{foo="bar3",baz="fob3"} 0+8x<num samples>
+			up{foo="bar4",baz="fob4"} 0+9x<num samples>
+			left{foo="bar4",baz="fob4"} 0+10x<num samples>
+	`, testCasesPropagateMatchersWithFillData)
 }
 
 func TestFunctionsForVectorSelectorArgumentIndex(t *testing.T) {
@@ -254,6 +350,125 @@ func TestFunctionsForVectorSelectorArgumentIndex(t *testing.T) {
 			}
 			require.Contains(t, allowedValueTypes, f.ArgTypes[i])
 			require.Contains(t, allowedValueTypes, f.ReturnType)
+		})
+	}
+}
+
+// TestPropagateMatchersWithEqualValues tests that the rewritten query produces the same results as the original one on
+// data where many series have the same value, so that functions that sort by value have to order series with equal
+// values. Each query runs on both engines, and the results of each engine must not change when matchers propagate.
+func TestPropagateMatchersWithEqualValues(t *testing.T) {
+	// Go's sort uses insertion sort, which is stable, for 12 or fewer elements, so the data needs more series than that.
+	queryable := promqltest.LoadedStorage(t, `
+		load 1m
+			left{i="00", env="x"} 0
+			left{i="01", env="y"} 1
+			left{i="02", env="x"} 0
+			left{i="03", env="y"} 1
+			left{i="04", env="x"} 0
+			left{i="05", env="y"} 1
+			left{i="06", env="x"} 0
+			left{i="07", env="y"} 1
+			left{i="08", env="x"} 0
+			left{i="09", env="y"} 1
+			left{i="10", env="x"} 0
+			left{i="11", env="y"} 1
+			left{i="12", env="x"} 0
+			right{i="00", env="x"} 1
+			right{i="01", env="y"} 1
+			right{i="02", env="x"} 1
+			right{i="03", env="y"} 1
+			right{i="04", env="x"} 1
+			right{i="05", env="y"} 1
+			right{i="06", env="x"} 1
+			right{i="07", env="y"} 1
+			right{i="08", env="x"} 1
+			right{i="09", env="y"} 1
+			right{i="10", env="x"} 1
+			right{i="11", env="y"} 1
+			right{i="12", env="x"} 1
+	`)
+
+	opts := streamingpromql.NewTestEngineOpts()
+	opts.EnablePropagateMatchers = false
+	planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+	require.NoError(t, err)
+	mimirEngine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(nil), planner)
+	require.NoError(t, err)
+	engines := map[string]promql.QueryEngine{
+		"Mimir's engine":     mimirEngine,
+		"Prometheus' engine": promql.NewEngine(streamingpromql.NewTestEngineOpts().CommonOpts),
+	}
+
+	testCases := map[string]struct {
+		query string
+		// ordered is true if the order of the results is part of the result, as the query is sorted.
+		ordered bool
+	}{
+		"limitk with sort on the left side": {
+			// limitk keeps the first series in the order of its input, and the binary operation returns series in the order of its left side.
+			query: `limitk(3, sort(left) * on(i, env) right{env="x"})`,
+		},
+		"limitk with sort_desc on the left side": {
+			query: `limitk(3, sort_desc(left) * on(i, env) right{env="x"})`,
+		},
+		"limitk with sort on the right side": {
+			query: `limitk(3, right{env="x"} * on(i, env) sort(left))`,
+		},
+		"limitk with sort_by_label on the left side": {
+			// sort_by_label compares the full label set when the given labels are equal, so no two series are equal.
+			query: `limitk(3, sort_by_label(left, "env") * on(i, env) right{env="x"})`,
+		},
+		"limitk with sort_by_label_desc on the left side": {
+			query: `limitk(3, sort_by_label_desc(left, "env") * on(i, env) right{env="x"})`,
+		},
+		"limit_ratio with sort on the left side": {
+			// limit_ratio selects each series from a hash of its own labels, so the order of its input doesn't matter.
+			query: `limit_ratio(0.5, sort(left) * on(i, env) right{env="x"})`,
+		},
+		"limit_ratio with sort_desc on the left side": {
+			query: `limit_ratio(0.5, sort_desc(left) * on(i, env) right{env="x"})`,
+		},
+		"topk with sort on the left side": {
+			query: `topk(3, sort(left) * on(i, env) right{env="x"})`,
+		},
+		"sort of a binary operation with sort on the left side": {
+			query:   `sort(sort(left) * on(i, env) right{env="x"})`,
+			ordered: true,
+		},
+	}
+
+	ctx := user.InjectOrgID(context.Background(), "test")
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			_, rewrittenExpr := runASTOptimizationPass(t, ctx, testCase.query, func(reg prometheus.Registerer) optimize.ASTOptimizationPass {
+				return ast.NewPropagateMatchers(reg)
+			})
+			rewritten := rewrittenExpr.String()
+
+			for engineName, engine := range engines {
+				t.Run(engineName, func(t *testing.T) {
+					run := func(query string) []string {
+						q, err := engine.NewInstantQuery(ctx, queryable, nil, query, timestamp.Time(0))
+						require.NoError(t, err)
+						defer q.Close()
+						res := q.Exec(ctx)
+						require.NoError(t, res.Err)
+						vector, err := res.Vector()
+						require.NoError(t, err)
+						series := make([]string, 0, len(vector))
+						for _, sample := range vector {
+							series = append(series, sample.Metric.String())
+						}
+						require.NotEmpty(t, series)
+						if !testCase.ordered {
+							slices.Sort(series)
+						}
+						return series
+					}
+					require.Equal(t, run(testCase.query), run(rewritten), "rewritten query: %s", rewritten)
+				})
+			}
 		})
 	}
 }

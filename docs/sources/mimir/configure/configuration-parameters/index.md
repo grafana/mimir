@@ -1035,15 +1035,19 @@ retry_after_header:
   [enabled: <boolean> | default = true]
 
   # (advanced) Minimum duration of the Retry-After HTTP header in responses to
-  # 429/5xx errors. Must be greater than or equal to 1s. Backoff is calculated
-  # as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either
-  # direction. RetryAttempt is the value of the Retry-Attempt HTTP header.
+  # 429/5xx errors. Must be a whole number of seconds, greater than or equal to
+  # 1s, and less than or equal to -distributor.retry-after-header.max-backoff.
+  # Backoff is calculated as MinBackoff*2^(RetryAttempt-1) seconds with random
+  # jitter of 50% in either direction. RetryAttempt is the value of the
+  # Retry-Attempt HTTP header.
   # CLI flag: -distributor.retry-after-header.min-backoff
   [min_backoff: <duration> | default = 6s]
 
   # (advanced) Maximum duration of the Retry-After HTTP header in responses to
-  # 429/5xx errors. Must be greater than or equal to 1s. Backoff is calculated
-  # as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either
+  # 429/5xx errors. Must be a whole number of seconds, greater than or equal to
+  # 1s, and greater than or equal to
+  # -distributor.retry-after-header.min-backoff. Backoff is calculated as
+  # MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either
   # direction. RetryAttempt is the value of the Retry-Attempt HTTP header.
   # CLI flag: -distributor.retry-after-header.max-backoff
   [max_backoff: <duration> | default = 1m36s]
@@ -1521,15 +1525,15 @@ partition_ring:
   # CLI flag: -ingester.partition-ring.delete-inactive-partition-after
   [delete_inactive_partition_after: <duration> | default = 13h]
 
-  # (experimental) When the ingester creates its partition, create it with
-  # tokens that are derived from the partition ID instead of storing the tokens
-  # in the partition ring. Only ingesters, which create partitions, read this
-  # flag. Before you enable it, ensure that
+  # (experimental) Use tokens that are derived from the partition ID instead of
+  # storing the tokens in the partition ring. At startup, the ingester switches
+  # its partition to the configured token scheme. Only ingesters, which manage
+  # partitions, read this flag. Before you enable it, ensure that
   # -ingester.partition-ring.max-derived-token-partitions is applied to all
   # partition ring readers and ingesters, with a value higher than the highest
   # partition ID.
-  # CLI flag: -ingester.partition-ring.create-partitions-with-derived-tokens
-  [create_partitions_with_derived_tokens: <boolean> | default = false]
+  # CLI flag: -ingester.partition-ring.use-derived-tokens
+  [use_derived_tokens: <boolean> | default = false]
 
   # (experimental) Partitions with an ID lower than this value can use derived
   # tokens. Set it on all partition ring readers and ingesters. Components that
@@ -1602,6 +1606,17 @@ instance_limits:
   # restarting the ingester. 0 = use the value of
   # -blocks-storage.tsdb.early-head-compaction-min-in-memory-series.
   [early_head_compaction_min_in_memory_series: <int> | default = 0]
+
+  # (experimental) The total size, in bytes, of the distinct values of a single
+  # label name held in memory per tenant, across the cluster before replication,
+  # at which ingesters start reporting the label name through the
+  # cortex_ingester_label_value_bytes_over_threshold metric. Unlike the other
+  # instance limits, the value is global per tenant and ingesters divide it by
+  # the tenant's shard size. Set it in the runtime configuration to change the
+  # threshold without restarting the ingester. The per-tenant
+  # label_value_bytes_metric_threshold limit overrides it when greater than 0. 0
+  # = disabled, unless set per tenant.
+  [label_value_bytes_metric_threshold: <int> | default = 0]
 
 # (advanced) Comma-separated list of metric names, for which the
 # -ingester.max-global-series-per-metric limit will be ignored. Does not affect
@@ -2136,8 +2151,8 @@ store_gateway_client:
 
 # (experimental) If set to true, enables the experimental streaming label/value
 # search HTTP endpoints
-# (/api/v1/search/{metric_names,label_names,label_values}). Mirrors Prometheus's
-# experimental.search-api feature gate.
+# (/api/v1/search/{metric_names,label_names,label_values,metadata}). Mirrors
+# Prometheus's experimental.search-api feature gate.
 # CLI flag: -querier.experimental-search-api-enabled
 [experimental_search_api_enabled: <boolean> | default = false]
 
@@ -2160,7 +2175,9 @@ store_gateway_client:
 
 # The number of workers running in each querier process. This setting limits the
 # maximum number of concurrent queries in each querier. The minimum value is
-# four; lower values are ignored and set to the minimum
+# four per in-use query-scheduler, or five when
+# -querier.strong-read-consistency-queue-enabled is true; lower values are
+# ignored and set to the minimum
 # CLI flag: -querier.max-concurrent
 [max_concurrent: <int> | default = 8]
 
@@ -2314,13 +2331,6 @@ mimir_query_engine:
     # CLI flag: -querier.mimir-query-engine.cardinality-estimation.estimate-update-threshold
     [estimate_update_threshold: <float> | default = 0.1]
 
-    # (experimental) If true, use a cryptographic hash function to generate hash
-    # keys, and don't store the unhashed version of the cache key in each entry.
-    # Only applies if running splitting and caching inside MQE is enabled with
-    # -query-frontend.use-mimir-query-engine-for-splitting-and-caching-results=true.
-    # CLI flag: -querier.mimir-query-engine.cardinality-estimation.use-cryptographic-hash
-    [use_cryptographic_hash: <boolean> | default = false]
-
 ring:
   # The key-value store used to share the hash ring across multiple instances.
   kvstore:
@@ -2421,10 +2431,42 @@ The `frontend` block configures the query-frontend.
 # CLI flag: -query-frontend.query-stats-enabled
 [query_stats_enabled: <boolean> | default = true]
 
+# (experimental) Include process-wide Go heap and runtime memory snapshots
+# before and after each query in query stats logs and histograms. Requires
+# -query-frontend.query-stats-enabled. These snapshots are not per-query
+# allocations or peak memory usage.
+# CLI flag: -query-frontend.query-stats-memory-tracking-enabled
+[query_stats_memory_tracking_enabled: <boolean> | default = false]
+
 # (experimental) Timeout for writing active series responses. 0 means the value
 # from `-server.http-write-timeout` is used.
 # CLI flag: -query-frontend.active-series-write-timeout
 [active_series_write_timeout: <duration> | default = 5m]
+
+retry_after_header:
+  # (experimental) Enables inclusion of the Retry-After header in the response:
+  # true includes it for client retry guidance, false omits it.
+  # CLI flag: -query-frontend.retry-after-header.enabled
+  [enabled: <boolean> | default = false]
+
+  # (experimental) Minimum duration of the Retry-After HTTP header in responses
+  # to 429 errors when the tenant's query-scheduler queue is full. Must be a
+  # whole number of seconds, greater than or equal to 1s, and less than or equal
+  # to -query-frontend.retry-after-header.max-backoff. Backoff is calculated as
+  # MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either
+  # direction. RetryAttempt is the value of the Retry-Attempt HTTP header.
+  # CLI flag: -query-frontend.retry-after-header.min-backoff
+  [min_backoff: <duration> | default = 6s]
+
+  # (experimental) Maximum duration of the Retry-After HTTP header in responses
+  # to 429 errors when the tenant's query-scheduler queue is full. Must be a
+  # whole number of seconds, greater than or equal to 1s, and greater than or
+  # equal to -query-frontend.retry-after-header.min-backoff. Backoff is
+  # calculated as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of
+  # 50% in either direction. RetryAttempt is the value of the Retry-Attempt HTTP
+  # header.
+  # CLI flag: -query-frontend.retry-after-header.max-backoff
+  [max_backoff: <duration> | default = 1m36s]
 
 # Address of the query-scheduler component, in host:port format. The host should
 # resolve to all query-scheduler instances. This option should be set only when
@@ -2494,6 +2536,16 @@ The `frontend` block configures the query-frontend.
 # -query-scheduler.queue-reservation-enabled receive reservations.
 # CLI flag: -query-frontend.queue-reservation-enabled
 [queue_reservation_enabled: <boolean> | default = false]
+
+# (experimental) Send range, instant, query cost, label names, label values and
+# MQE remote execution requests with strong read consistency to their own
+# query-scheduler queue, unless they query only store-gateways. Enable it only
+# after every querier runs with -querier.strong-read-consistency-queue-enabled.
+# With -query-scheduler.preferred-query-component-enabled, enable
+# -query-scheduler.strong-read-consistency-queue-enabled on every
+# query-scheduler before this flag.
+# CLI flag: -query-frontend.strong-read-consistency-queue-enabled
+[strong_read_consistency_queue_enabled: <boolean> | default = false]
 
 # (advanced) Split range queries by an interval and execute in parallel. You
 # should use a multiple of 24 hours to optimize querying blocks. 0 to disable
@@ -2703,6 +2755,33 @@ The `query_scheduler` block configures the query-scheduler.
 # when -query-scheduler.queue-reservation-enabled is true.
 # CLI flag: -query-scheduler.queue-reservation-timeout
 [queue_reservation_timeout: <duration> | default = 5s]
+
+# (experimental) Give each querier worker connection a preferred query component
+# to dequeue from first. The worker ID modulo 4 selects ingester, store-gateway,
+# ingester-and-store-gateway or unknown. When its query component has no request
+# for it, the worker tries the other query components in that order. It starts
+# at the one after its own, with wrap. When disabled, the query component of a
+# worker changes when a query component queue becomes empty or gets its first
+# request. With -query-scheduler.strong-read-consistency-queue-enabled, the
+# modulo is 5 and strong-read-consistency comes before unknown. If
+# -query-frontend.strong-read-consistency-queue-enabled is already on, enable
+# both query-scheduler flags together.
+# CLI flag: -query-scheduler.preferred-query-component-enabled
+[preferred_query_component_enabled: <boolean> | default = false]
+
+# (experimental) Add strong-read-consistency before unknown to the preferred
+# query components of -query-scheduler.preferred-query-component-enabled. The
+# worker ID modulo 5 then selects ingester, store-gateway,
+# ingester-and-store-gateway, strong-read-consistency or unknown. Enable it only
+# after every querier runs with -querier.strong-read-consistency-queue-enabled.
+# That flag raises the minimum to 5 connections to each query-scheduler. With 4
+# connections, no worker of the querier prefers unknown. Enable it before
+# -query-frontend.strong-read-consistency-queue-enabled. With
+# -query-scheduler.preferred-query-component-enabled and without this flag, the
+# query-scheduler files strong-read-consistency requests under unknown. Only
+# applies when -query-scheduler.preferred-query-component-enabled is true.
+# CLI flag: -query-scheduler.strong-read-consistency-queue-enabled
+[strong_read_consistency_queue_enabled: <boolean> | default = false]
 
 # This configures the gRPC client used to report errors back to the
 # query-frontend.
@@ -3321,6 +3400,12 @@ tenant_federation:
 # false.
 # CLI flag: -ruler.rule-evaluation-write-enabled
 [rule_evaluation_write_enabled: <boolean> | default = true]
+
+# (experimental) Maximum number of namespaces that one list rule groups API
+# request encodes at the same time. Each request that runs at the same time uses
+# its own workers. A value of 1 or less encodes all namespaces in one pass.
+# CLI flag: -ruler.list-rules-encode-concurrency
+[list_rules_encode_concurrency: <int> | default = 0]
 ```
 
 ### ruler_storage
@@ -4158,6 +4243,13 @@ grpc_client_config:
 # query-scheduler.
 # The CLI flags prefix for this block configuration is: querier.scheduler-client
 [query_scheduler_grpc_client_config: <grpc_client>]
+
+# (experimental) Open at least 5 querier-worker connections to each
+# query-scheduler, up from 4, so that the strong read consistency queue of each
+# query-scheduler has a prioritized querier-worker. Enable it on every querier
+# before you enable -query-frontend.strong-read-consistency-queue-enabled.
+# CLI flag: -querier.strong-read-consistency-queue-enabled
+[strong_read_consistency_queue_enabled: <boolean> | default = false]
 ```
 
 ### etcd
@@ -4745,8 +4837,8 @@ The `limits` block configures default and per-tenant limits imposed by component
 [label_value_length_over_limit_strategy: <string> | default = "error"]
 
 # (experimental) Label names for which the distinct label value bytes tracked by
-# -ingester.label-value-bytes-metric-threshold have exceeded the threshold.
-# Series carrying a value for one of these label names are rejected.
+# label_value_bytes_metric_threshold have exceeded the threshold. Series
+# carrying a value for one of these label names are rejected.
 # CLI flag: -validation.blocked-label-names-for-label-value-bytes
 [blocked_label_names_for_label_value_bytes: <string> | default = ""]
 
@@ -4828,14 +4920,16 @@ The `limits` block configures default and per-tenant limits imposed by component
 # CLI flag: -ingester.max-global-series-per-metric
 [max_global_series_per_metric: <int> | default = 0]
 
-# (experimental) The total size, in bytes, of the distinct values of a single
+# (experimental) Per-tenant override of
+# ingester_limits.label_value_bytes_metric_threshold in the runtime
+# configuration. The total size, in bytes, of the distinct values of a single
 # label name held in memory per tenant, across the cluster before replication,
 # at which ingesters start reporting the label name through the
 # cortex_ingester_label_value_bytes_over_threshold metric. Mimir doesn't reject
 # series for label names over the threshold: to block a label name, add it to
 # -validation.blocked-label-names-for-label-value-bytes. Only values longer than
-# 128 bytes are counted, and each distinct value is counted once. 0 to disable.
-# CLI flag: -ingester.label-value-bytes-metric-threshold
+# 128 bytes are counted, and each distinct value is counted once. 0 = use
+# ingester_limits.label_value_bytes_metric_threshold.
 [label_value_bytes_metric_threshold: <int> | default = 0]
 
 # The maximum number of in-memory metrics with metadata per tenant, across the
@@ -4868,9 +4962,9 @@ The `limits` block configures default and per-tenant limits imposed by component
 # CLI flag: -ingester.early-head-compaction-min-estimated-series-reduction-percentage
 [early_head_compaction_min_estimated_series_reduction_percentage: <int> | default = 15]
 
-# (experimental) Enable ingestion of native histogram samples. If false, native
-# histogram samples are ignored without an error. To query native histograms
-# with query-sharding enabled make sure to set
+# Enable ingestion of native histogram samples. If false, native histogram
+# samples are ignored without an error. To query native histograms with
+# query-sharding enabled make sure to set
 # -query-frontend.query-result-response-format to 'protobuf'.
 # CLI flag: -ingester.native-histograms-ingestion-enabled
 [native_histograms_ingestion_enabled: <boolean> | default = true]
@@ -5012,17 +5106,17 @@ The `limits` block configures default and per-tenant limits imposed by component
 [max_labels_query_length: <duration> | default = 0s]
 
 # (experimental) Default time range for series, label names, label values and
-# search requests that do not specify both start and end. A request with neither
-# start nor end queries from now minus this value to now. A request with only
-# end queries from end minus this value to end. A request with only start
-# queries from start to now. A request with both start and end does not change.
-# The response to a changed request includes a warning that shows the default
-# range. Other limits, such as -store.max-labels-query-length and
-# -querier.max-query-lookback, can make the queried range shorter. 0 to disable.
-# When disabled, the series, label names and label values endpoints use the
-# earliest possible time for a missing start, and the latest possible time for a
-# missing end. The search endpoints then use a default start of one hour before
-# now and a default end of now.
+# search requests, except /api/v1/search/metadata, that do not specify both
+# start and end. A request with neither start nor end queries from now minus
+# this value to now. A request with only end queries from end minus this value
+# to end. A request with only start queries from start to now. A request with
+# both start and end does not change. The response to a changed request includes
+# a warning that shows the default range. Other limits, such as
+# -store.max-labels-query-length and -querier.max-query-lookback, can make the
+# queried range shorter. 0 to disable. When disabled, the series, label names
+# and label values endpoints use the earliest possible time for a missing start,
+# and the latest possible time for a missing end. The search endpoints then use
+# a default start of one hour before now and a default end of now.
 # CLI flag: -querier.metadata-default-time-range
 [metadata_default_time_range: <duration> | default = 0s]
 
@@ -5046,6 +5140,16 @@ The `limits` block configures default and per-tenant limits imposed by component
 # the allowed limit. Set to 0 to disable.
 # CLI flag: -querier.max-label-values-limit
 [max_label_values_limit: <int> | default = 0]
+
+# (experimental) Maximum value of the limit parameter of the experimental search
+# API endpoints
+# (/api/v1/search/{metric_names,label_names,label_values,metadata}). The limit
+# parameter sets the maximum number of results in one page. A request with a
+# larger limit fails with HTTP 400. A request without a limit uses this value
+# when it is less than the default limit of 100. For a request with more than
+# one tenant, the smallest non-zero value applies. 0 to disable.
+# CLI flag: -querier.max-search-limit
+[max_search_limit: <int> | default = 0]
 
 # (advanced) Most recent allowed cacheable result per-tenant, to prevent caching
 # very recent results that might still be in flux.
@@ -5806,9 +5910,11 @@ ruler_alertmanager_client_config:
 # (experimental) Translation strategy to apply in OTLP endpoint for metric and
 # label names. If unspecified (the default), the strategy is derived from
 # -validation.name-validation-scheme and
-# -distributor.otel-metric-suffixes-enabled. Supported values: "",
-# UnderscoreEscapingWithSuffixes, UnderscoreEscapingWithoutSuffixes,
-# NoUTF8EscapingWithSuffixes, NoTranslation.
+# -distributor.otel-metric-suffixes-enabled. If specified, it determines whether
+# metric suffixes are added, and implies UTF-8 name validation if it doesn't
+# escape names; -distributor.otel-metric-suffixes-enabled is then ignored.
+# Supported values: "", UnderscoreEscapingWithSuffixes,
+# UnderscoreEscapingWithoutSuffixes, NoUTF8EscapingWithSuffixes, NoTranslation.
 # CLI flag: -distributor.otel-translation-strategy
 [otel_translation_strategy: <string> | default = ""]
 
@@ -5905,6 +6011,24 @@ kafka:
   # latency.
   # CLI flag: -ingest-storage.kafka.write-timeout-overhead
   [write_timeout_overhead: <duration> | default = 2s]
+
+  # (experimental) The highest ApiVersions request version the Kafka client
+  # sends, up to the highest version the client supports. The default of 4 keeps
+  # the client compatible with Kafka-compatible backends that close the
+  # connection on ApiVersions v5, such as WarpStream. 0 removes the cap, so the
+  # client sends the highest version it supports. All other requests stay capped
+  # at Kafka 3.9.
+  # CLI flag: -ingest-storage.kafka.api-versions-max-version
+  [api_versions_max_version: <int> | default = 4]
+
+  # (experimental) The largest size, in bytes, that one fetched Kafka record
+  # batch may decompress to. A bigger batch stops the client from reading its
+  # partition. The default of 2147483647 (2 GiB minus 1 byte) is the highest
+  # value allowed. 0 uses the Kafka client default of 1073741824 (1 GiB).
+  # Consumers that fetch concurrently use their own limit while
+  # ingest-storage.kafka.fetch-concurrency-max is greater than 0.
+  # CLI flag: -ingest-storage.kafka.max-decompress-batch-bytes
+  [max_decompress_batch_bytes: <int> | default = 2147483647]
 
   # (experimental) Mark an agent as slow when its window-average latency exceeds
   # this multiple of the cluster baseline. Only applies when
@@ -6177,12 +6301,25 @@ kafka:
   # CLI flag: -ingest-storage.kafka.auto-create-topic-default-partitions
   [auto_create_topic_default_partitions: <int> | default = -1]
 
-  # The maximum size of a Kafka record data that should be generated by the
-  # producer. An incoming write request larger than this size is split into
-  # multiple Kafka records. We strongly recommend to not change this setting
-  # unless for testing purposes.
+  # The target maximum size of Kafka record data generated by the producer.
+  # Larger write requests are split between timeseries and metadata items. An
+  # individual item cannot be split and may exceed this target. Reserve at least
+  # 16384 bytes below producer-max-batch-size-bytes for Kafka framing.
   # CLI flag: -ingest-storage.kafka.producer-max-record-size-bytes
   [producer_max_record_size_bytes: <int> | default = 15983616]
+
+  # (advanced) The maximum uncompressed size of a Kafka record batch for one
+  # topic-partition. Reserve at least 16384 bytes below
+  # producer-max-request-size-bytes for Kafka request framing.
+  # CLI flag: -ingest-storage.kafka.producer-max-batch-size-bytes
+  [producer_max_batch_size_bytes: <int> | default = 16000000]
+
+  # (advanced) The maximum size of a Kafka Produce request, including batches
+  # for multiple partitions. Configure this below the broker's request size
+  # limit. Only supported with the kafka backend; leave the default with
+  # warpstream.
+  # CLI flag: -ingest-storage.kafka.producer-max-request-size-bytes
+  [producer_max_request_size_bytes: <int> | default = 104857600]
 
   # The maximum size of (uncompressed) buffered and unacknowledged produced
   # records sent to Kafka. The produce request fails once this limit is reached.
@@ -6684,6 +6821,11 @@ tsdb:
   # CLI flag: -blocks-storage.tsdb.dir
   [dir: <string> | default = "./tsdb/"]
 
+  # (experimental) Storage engine of the ingesters' per-tenant TSDBs. Supported
+  # value: prometheus.
+  # CLI flag: -blocks-storage.tsdb.engine
+  [engine: <string> | default = "prometheus"]
+
   # TSDB blocks retention before a block is removed. If shipping is enabled, the
   # retention will be relative to the time when the block was uploaded to
   # storage. If shipping is disabled then it's relative to the creation time of
@@ -6922,6 +7064,24 @@ tsdb:
     # in query execution optimization. 0 to disable.
     # CLI flag: -blocks-storage.tsdb.index-lookup-planning.statistics-collection-frequency
     [statistics_collection_frequency: <duration> | default = 1h]
+
+    # (experimental) How frequently to check whether a tenant's head series
+    # count has grown enough since its statistics were last collected to collect
+    # them again. 0 to disable.
+    # CLI flag: -blocks-storage.tsdb.index-lookup-planning.statistics-change-check-frequency
+    [statistics_change_check_frequency: <duration> | default = 0s]
+
+    # (experimental) Growth of the head series count since the last statistics
+    # collection, as a ratio, at or above which statistics are collected again.
+    # For example, 0.5 collects again when the head grows to 1.5 times its size.
+    # CLI flag: -blocks-storage.tsdb.index-lookup-planning.statistics-change-ratio
+    [statistics_change_ratio: <float> | default = 0.5]
+
+    # (experimental) Minimum growth of the head series count since the last
+    # statistics collection for the change check to collect statistics. 0 for no
+    # minimum.
+    # CLI flag: -blocks-storage.tsdb.index-lookup-planning.statistics-change-min-series
+    [statistics_change_min_series: <int> | default = 0]
 
   offset_catalogue:
     # (experimental) Controls the maintaining of kafka offset catalogue per
@@ -7483,6 +7643,36 @@ The `memcached` block configures the Memcached-based caching backend. The suppor
 # CLI flag: -<prefix>.memcached.max-async-buffer-size
 [max_async_buffer_size: <int> | default = 25000]
 
+# (experimental) Enable the use of an alternate async queue for writes that
+# batches them for efficiency.
+# CLI flag: -<prefix>.memcached.async-buffer-batch-enabled
+[async_buffer_batch_enabled: <boolean> | default = false]
+
+# (experimental) The maximum number of batches of multiple items that can be
+# queued if the alternate async queue for writes is in use.
+# CLI flag: -<prefix>.memcached.max-queued-batches
+[max_queued_batches: <int> | default = 128]
+
+# (experimental) Number of items within a batch to write to a server in a single
+# network operation if the alternate async queue for writes is in use.
+# CLI flag: -<prefix>.memcached.max-async-buffer-server-batch-size
+[max_async_buffer_server_batch_size: <int> | default = 64]
+
+# (experimental) Number of items to batch before flushing if the alternate async
+# queue for writes is in use.
+# CLI flag: -<prefix>.memcached.max-async-buffer-batch-items
+[max_async_buffer_batch_items: <int> | default = 1024]
+
+# (experimental) Size of items to batch before flushing if the alternate async
+# queue for writes is in use.
+# CLI flag: -<prefix>.memcached.max-async-buffer-batch-size
+[max_async_buffer_batch_size: <int> | default = 16777216]
+
+# (experimental) Max age of items to batch before flushing if the alternate
+# async queue for writes is in use.
+# CLI flag: -<prefix>.memcached.max-async-buffer-batch-age
+[max_async_buffer_batch_age: <duration> | default = 1s]
+
 # (advanced) The maximum number of concurrent connections running get
 # operations. If set to 0, concurrency is unlimited.
 # CLI flag: -<prefix>.memcached.max-get-multi-concurrency
@@ -7500,12 +7690,11 @@ The `memcached` block configures the Memcached-based caching backend. The suppor
 # CLI flag: -<prefix>.memcached.max-item-size
 [max_item_size: <int> | default = 1048576]
 
-# (experimental) The number of shards to stripe the free list used for
-# connections in the cache client over. Must be a power of 2. Increasing the
-# number of shards reduces lock contention at the cost of higher or wasted
-# memory.
-# CLI flag: -<prefix>.memcached.free-list-shards
-[free_list_shards: <int> | default = 1]
+# (advanced) The number of stripes to split the free list used for connections
+# in the cache client over. Must be a power of 2. Increasing the number of
+# stripes reduces lock contention at the cost of marginally higher memory.
+# CLI flag: -<prefix>.memcached.free-list-stripes
+[free_list_stripes: <int> | default = 16]
 
 # (advanced) Enable connecting to Memcached with TLS.
 # CLI flag: -<prefix>.memcached.tls-enabled

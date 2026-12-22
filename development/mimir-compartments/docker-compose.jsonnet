@@ -166,9 +166,10 @@ std.manifestYamlDoc({
     for zoneIdx in std.range(0, std.length(zones) - 1)
   },
 
-  // The ruler evaluates rules via remote rule evaluation, so it never reads or writes blocks. It's not
-  // compartment-bound either, but the startup object-storage sanity check still requires a blocks bucket
-  // that exists, so point it at read compartment 0's bucket (the choice is arbitrary and unused).
+  // The ruler evaluates rules via remote rule evaluation (required with compartments), sending queries to
+  // the query-frontend, so it never reads blocks. It's not compartment-bound either, but the startup
+  // object-storage sanity check still requires a blocks bucket that exists, so point it at read
+  // compartment 0's bucket (the choice is arbitrary and unused).
   rulers(count):: if count <= 0 then {} else {
     ['ruler-%d' % id]: mimirService({
       name: 'ruler-' + id,
@@ -177,6 +178,7 @@ std.manifestYamlDoc({
       jaegerApp: 'ruler-%d' % id,
       // The ruler writes rule results through distributors, which own write-compartment routing.
       extraArguments: [
+        '-ruler.query-frontend.address=dns:///query-frontend:9095',
         '-ruler.distributor.address=dns:///distributor:9095',
         '-blocks-storage.s3.bucket-name=mimir-blocks-rc-0',
       ],
@@ -322,7 +324,7 @@ std.manifestYamlDoc({
   // of 1. The host port is 29092 + write compartment ID.
   kafka_clusters:: {
     ['kafka-wc-%d' % wc]: {
-      image: 'confluentinc/cp-kafka:8.3.2',
+      image: 'confluentinc/cp-kafka:8.4.1@sha256:aacc720b6b59b90ca1e27676dc4524e45e1cf60ae23fe6a149c7958eac2af3f5',
       hostname: 'kafka-wc-%d' % wc,
       environment: [
         'CLUSTER_ID=zH1GDqcNTzGMDCXm5VZQdg',  // Cluster ID is required in KRaft mode; the value is a random UUID.
@@ -385,7 +387,7 @@ std.manifestYamlDoc({
 
   grafana:: {
     grafana: {
-      image: 'grafana/grafana:13.1.3',
+      image: 'grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2',
       environment: [
         'GF_AUTH_ANONYMOUS_ENABLED=true',
         'GF_AUTH_ANONYMOUS_ORG_ROLE=Admin',

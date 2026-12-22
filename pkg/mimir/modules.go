@@ -471,6 +471,7 @@ func (t *Mimir) initRuntimeConfig() (services.Service, error) {
 	t.TenantLimits = newTenantLimits(serv)
 
 	t.RuntimeConfig = serv
+	t.Cfg.Compartments.EpochRoutersFn = compartmentEpochRouters(t.RuntimeConfig)
 	t.API.RegisterRuntimeConfig(runtimeConfigHandler(t.RuntimeConfig, t.Cfg.LimitsConfig), validation.UserLimitsHandler(t.Cfg.LimitsConfig, t.TenantLimits))
 
 	// Update config fields using runtime config. Only if multiKV is used for given ring these returned functions will be
@@ -1224,12 +1225,12 @@ func (t *Mimir) createQueryFrontendQueryPlanner(opts streamingpromql.EngineOpts)
 		// When splitting and caching run inside MQE, the cardinality-estimation middleware is not in
 		// the chain, so estimate cardinality from the per-selector cardinality cache. Otherwise, use
 		// the estimate provided by the cardinality-estimation middleware via the request hints.
-		var estimator sharding.CardinalityEstimator
+		var estimator querymiddleware.CardinalityEstimator
 		if t.Cfg.Frontend.QueryMiddleware.CardinalityBasedShardingEnabled() {
 			if t.Cfg.Frontend.QueryMiddleware.UseMQEForSplittingAndCachingResults {
 				estimator = sharding.NewCacheCardinalityEstimator(opts.CardinalityEstimation, util_log.Logger)
 			} else {
-				estimator = sharding.NewRequestHintsCardinalityEstimator()
+				estimator = querymiddleware.NewRequestHintsCardinalityEstimator()
 			}
 		}
 

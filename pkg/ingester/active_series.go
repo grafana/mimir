@@ -5,10 +5,10 @@ package ingester
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/tenant"
-	"github.com/pkg/errors"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -17,7 +17,6 @@ import (
 
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
 	"github.com/grafana/mimir/pkg/ingester/client"
-	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/sharding"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 )
@@ -54,64 +53,12 @@ func (i *Ingester) ActiveSeries(request *client.ActiveSeriesRequest, stream clie
 		return nil
 	}
 
-	idx, err := db.Head().Index()
-	if err != nil {
-		return fmt.Errorf("error getting index: %w", err)
-	}
-
-	isNativeHistogram := request.GetType() == client.NATIVE_HISTOGRAM_SERIES
-	postings, err := getPostings(ctx, db, idx, matchers, isNativeHistogram)
-	if err != nil {
-		return fmt.Errorf("error listing active series: %w", err)
-	}
-
-	buf := labels.NewScratchBuilder(10)
-	resp := &client.ActiveSeriesResponse{}
-	currentSize := 0
-	for postings.Next() {
-		seriesRef, count := postings.AtBucketCount()
-		err = idx.Series(seriesRef, &buf, nil)
-		if err != nil {
-			// Postings may be stale. Skip if no underlying series exists.
-			if errors.Is(err, storage.ErrNotFound) {
-				continue
-			}
-			return fmt.Errorf("error getting series: %w", err)
-		}
-		m := &mimirpb.Metric{Labels: mimirpb.FromLabelsToLabelAdapters(buf.Labels())}
-		mSize := m.Size()
-		if isNativeHistogram {
-			mSize += 8 // 8 bytes for the bucket count.
-		}
-		if currentSize+mSize > activeSeriesMaxSizeBytes {
-			if err := client.SendActiveSeriesResponse(stream, resp); err != nil {
-				return fmt.Errorf("error sending response: %w", err)
-			}
-			resp = &client.ActiveSeriesResponse{}
-			currentSize = 0
-		}
-		resp.Metric = append(resp.Metric, m)
-		if isNativeHistogram {
-			resp.BucketCount = append(resp.BucketCount, uint64(count))
-		}
-		currentSize += mSize
-	}
-	if err := postings.Err(); err != nil {
-		return fmt.Errorf("error iterating over series: %w", err)
-	}
-
-	if len(resp.Metric) > 0 {
-		if err := client.SendActiveSeriesResponse(stream, resp); err != nil {
-			return fmt.Errorf("error sending response: %w", err)
-		}
-	}
-
-	return nil
+	return db.engine().queryActiveSeries(ctx, matchers, request.GetType() == client.NATIVE_HISTOGRAM_SERIES, stream)
 }
 
-func getPostings(ctx context.Context, db *userTSDB, idx tsdb.IndexReader, matchers []*labels.Matcher, isNativeHistogram bool) (activeseries.BucketCountPostings, error) {
-	if db.activeSeries == nil {
-		return nil, fmt.Errorf("active series tracker is not initialized")
+func getPostings(ctx context.Context, db tenantEngine, idx tsdb.IndexReader, matchers []*labels.Matcher, isNativeHistogram bool) (activeseries.BucketCountPostings, error) {
+	if db == nil {
+		return nil, fmt.Errorf("tenant engine is not initialized")
 	}
 
 	shard, matchers, err := sharding.RemoveShardFromMatchers(matchers)
@@ -128,15 +75,15 @@ func getPostings(ctx context.Context, db *userTSDB, idx tsdb.IndexReader, matche
 			return nil, fmt.Errorf("error getting postings: %w", err)
 		}
 		if shard != nil {
-			postings = idx.ShardedPostings(postings, shard.ShardIndex, shard.ShardCount)
+			postings = idx.ShardedPostings(ctx, postings, shard.ShardIndex, shard.ShardCount)
 		}
 	}
 
 	if isNativeHistogram {
-		return activeseries.NewNativeHistogramPostings(db.activeSeries, postings), nil
+		return activeseries.NewNativeHistogramPostings(db.activeRefs(time.Now()), postings), nil
 	}
 
-	return &ZeroBucketCountPostings{*activeseries.NewPostings(db.activeSeries, postings)}, nil
+	return &ZeroBucketCountPostings{*activeseries.NewPostings(db.activeRefs(time.Now()), postings)}, nil
 }
 
 // Check if matchers will match every series. Not an exhaustive check; just some common examples seen in the wild.

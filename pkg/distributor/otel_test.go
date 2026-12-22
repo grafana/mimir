@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-kit/log"
@@ -31,6 +32,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/otlptranslator"
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/stretchr/testify/assert"
@@ -48,6 +50,7 @@ import (
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/mimirpb/testutil"
 	util_log "github.com/grafana/mimir/pkg/util/log"
+	"github.com/grafana/mimir/pkg/util/retryafter"
 	"github.com/grafana/mimir/pkg/util/test"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
@@ -1174,7 +1177,7 @@ func BenchmarkOTLPHandler(b *testing.B) {
 	limits := validation.MockDefaultOverrides()
 	handler := OTLPHandler(
 		10000000, nil, nil, false, limits, nil, nil,
-		RetryConfig{}, nil, pushFunc, nil, nil, log.NewNopLogger(),
+		retryafter.Config{}, nil, pushFunc, nil, nil, log.NewNopLogger(),
 	)
 
 	b.Run("protobuf", func(b *testing.B) {
@@ -1265,7 +1268,7 @@ func BenchmarkOTLPHandlerWithLargeMessage(b *testing.B) {
 	limits := validation.MockDefaultOverrides()
 	handler := OTLPHandler(
 		200000000, nil, nil, false, limits, nil, nil,
-		RetryConfig{}, nil, pushFunc, nil, nil, log.NewNopLogger(),
+		retryafter.Config{}, nil, pushFunc, nil, nil, log.NewNopLogger(),
 	)
 
 	b.Run("protobuf", func(b *testing.B) {
@@ -1968,7 +1971,7 @@ func TestHandlerOTLPPush(t *testing.T) {
 			}
 
 			logs := &concurrency.SyncBuffer{}
-			retryConfig := RetryConfig{Enabled: true, MinBackoff: 5 * time.Second, MaxBackoff: 5 * time.Second}
+			retryConfig := retryafter.Config{Enabled: true, MinBackoff: 5 * time.Second, MaxBackoff: 5 * time.Second}
 			handler := OTLPHandler(
 				tt.maxMsgSize, nil, nil, false, limits,
 				tt.resourceAttributePromotionConfig, tt.keepIdentifyingOTelResourceAttributesConfig,
@@ -2036,7 +2039,7 @@ func TestOTLPHandler_TooFarInPast(t *testing.T) {
 
 	handler := OTLPHandler(
 		100000, nil, nil, false, ds[0].limits,
-		nil, nil, RetryConfig{}, nil,
+		nil, nil, retryafter.Config{}, nil,
 		ds[0].PushWithMiddlewares,
 		nil, nil, log.NewNopLogger(),
 	)
@@ -2358,7 +2361,7 @@ func TestOTLPHandler_TranslationHeaders(t *testing.T) {
 			handler := OTLPHandler(
 				100000, nil, nil, tt.allowTranslationHeaders, limits,
 				nil, nil,
-				RetryConfig{}, nil, pusher, nil, nil,
+				retryafter.Config{}, nil, pusher, nil, nil,
 				log.NewNopLogger(),
 			)
 
@@ -2428,7 +2431,7 @@ func TestHandler_otlpDroppedMetricsPanic(t *testing.T) {
 	resp := httptest.NewRecorder()
 	handler := OTLPHandler(
 		100000, nil, nil, false, limits, nil, nil,
-		RetryConfig{}, nil, func(_ context.Context, pushReq *Request) error {
+		retryafter.Config{}, nil, func(_ context.Context, pushReq *Request) error {
 			request, err := pushReq.WriteRequest()
 			assert.NoError(t, err)
 			assert.Len(t, request.Timeseries, 3)
@@ -2475,7 +2478,7 @@ func TestHandler_otlpDroppedMetricsPanic2(t *testing.T) {
 	resp := httptest.NewRecorder()
 	handler := OTLPHandler(
 		100000, nil, nil, false, limits, nil, nil,
-		RetryConfig{}, nil, func(_ context.Context, pushReq *Request) error {
+		retryafter.Config{}, nil, func(_ context.Context, pushReq *Request) error {
 			request, err := pushReq.WriteRequest()
 			t.Cleanup(pushReq.CleanUp)
 			require.NoError(t, err)
@@ -2506,7 +2509,7 @@ func TestHandler_otlpDroppedMetricsPanic2(t *testing.T) {
 	resp = httptest.NewRecorder()
 	handler = OTLPHandler(
 		100000, nil, nil, false, limits, nil, nil,
-		RetryConfig{}, nil, func(_ context.Context, pushReq *Request) error {
+		retryafter.Config{}, nil, func(_ context.Context, pushReq *Request) error {
 			request, err := pushReq.WriteRequest()
 			t.Cleanup(pushReq.CleanUp)
 			require.NoError(t, err)
@@ -2539,7 +2542,7 @@ func TestHandler_otlpWriteRequestTooBigWithCompression(t *testing.T) {
 
 	handler := OTLPHandler(
 		200, nil, nil, false, nil, nil, nil,
-		RetryConfig{}, nil, readBodyPushFunc(t), nil, nil, log.NewNopLogger(),
+		retryafter.Config{}, nil, readBodyPushFunc(t), nil, nil, log.NewNopLogger(),
 	)
 	handler.ServeHTTP(resp, req)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, resp.Code)
@@ -2867,7 +2870,7 @@ func TestOTLPResponseContentType(t *testing.T) {
 					"test": {NameValidationScheme: model.LegacyValidation, OTelMetricSuffixesEnabled: boolPtr(false)},
 				}),
 			)
-			handler := OTLPHandler(100000, nil, nil, false, limits, nil, nil, RetryConfig{}, nil, func(_ context.Context, req *Request) error {
+			handler := OTLPHandler(100000, nil, nil, false, limits, nil, nil, retryafter.Config{}, nil, func(_ context.Context, req *Request) error {
 				_, err := req.WriteRequest()
 				return err
 			}, nil, nil, log.NewNopLogger())
@@ -2987,6 +2990,37 @@ func TestTruncatedErrorMessage(t *testing.T) {
 	}
 }
 
+func TestTimeseriesToOTLPRequest_DoesNotModifyHistograms(t *testing.T) {
+	series := []prompb.TimeSeries{{
+		Labels: []prompb.Label{{Name: model.MetricNameLabel, Value: "latency"}},
+		Histograms: []prompb.Histogram{prompb.FromIntHistogram(1000, &histogram.Histogram{
+			Schema:          0,
+			Count:           5,
+			Sum:             10,
+			PositiveSpans:   []histogram.Span{{Offset: 3, Length: 1}, {Offset: 2, Length: 1}},
+			PositiveBuckets: []int64{2, 1},
+			NegativeSpans:   []histogram.Span{{Offset: -2, Length: 1}},
+			NegativeBuckets: []int64{2},
+		})},
+	}}
+	original := series[0].Histograms[0]
+	original.PositiveSpans = slices.Clone(original.PositiveSpans)
+	original.NegativeSpans = slices.Clone(original.NegativeSpans)
+
+	first := TimeseriesToOTLPRequest(series, nil)
+	require.Equal(t, original, series[0].Histograms[0], "converting must not modify the input")
+	retry := TimeseriesToOTLPRequest(series, nil)
+
+	for _, req := range []pmetricotlp.ExportRequest{first, retry} {
+		dp := req.Metrics().ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).ExponentialHistogram().DataPoints().At(0)
+		// OTLP bucket i covers Prometheus bucket i+1 at the same scale.
+		require.Equal(t, int32(2), dp.Positive().Offset())
+		require.Equal(t, []uint64{2, 0, 0, 3}, dp.Positive().BucketCounts().AsRaw())
+		require.Equal(t, int32(-3), dp.Negative().Offset())
+		require.Equal(t, []uint64{2}, dp.Negative().BucketCounts().AsRaw())
+	}
+}
+
 func BenchmarkOTLPMimirConverterErr(b *testing.B) {
 	var errs error
 	for i := 0; i < 10000; i++ {
@@ -2998,4 +3032,31 @@ func BenchmarkOTLPMimirConverterErr(b *testing.B) {
 	for b.Loop() {
 		_ = c.Err()
 	}
+}
+
+func TestOTLPHandler_JSONZstdDoesNotLeakGoroutines(t *testing.T) {
+	// The request is larger than the limit, so decoding stops before the end of the zstd stream.
+	// The decoder owns background goroutines that are only released by closing it.
+	body := append([]byte(`{"resourceMetrics":[],"padding":"`), bytes.Repeat([]byte("a"), 8<<20)...)
+	body = append(body, `"}`...)
+	req := createOTLPRequest(t, body, "zstd", "application/json")
+
+	pushFunc := func(_ context.Context, pushReq *Request) error {
+		// The request is parsed lazily, when the write request is first read.
+		_, err := pushReq.WriteRequest()
+		pushReq.CleanUp()
+		return err
+	}
+	handler := OTLPHandler(
+		1024, nil, nil, false, validation.MockDefaultOverrides(), nil, nil,
+		retryafter.Config{}, nil, pushFunc, nil, nil, log.NewNopLogger(),
+	)
+
+	// synctest.Test fails if any goroutine started in the bubble is still blocked when the function returns,
+	// which is the case for a zstd decoder that was not closed.
+	synctest.Test(t, func(t *testing.T) {
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+		require.Equal(t, http.StatusRequestEntityTooLarge, resp.Code)
+	})
 }

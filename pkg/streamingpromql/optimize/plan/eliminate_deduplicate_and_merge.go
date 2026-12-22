@@ -249,10 +249,14 @@ func areSeriesUniqueDropName(node *core.DropName) bool {
 
 func walkToSelectors(n planning.Node, examine func(dedupeNeeded int, path []planning.Node) bool) bool {
 	unique := true
+	sawSelector := false
+	sawOr := false
 
 	_ = optimize.Walk(n, optimize.VisitorFunc(func(node planning.Node, path []planning.Node) (bool, error) {
 		switch e := node.(type) {
 		case *core.VectorSelector:
+			sawSelector = true
+
 			var dedupeNeeded int
 			if !hasExactNameMatcher(e.Matchers) {
 				dedupeNeeded = 1
@@ -260,16 +264,29 @@ func walkToSelectors(n planning.Node, examine func(dedupeNeeded int, path []plan
 
 			unique = unique && examine(dedupeNeeded, path)
 		case *core.MatrixSelector:
+			sawSelector = true
+
 			var dedupeNeeded int
 			if !hasExactNameMatcher(e.Matchers) {
 				dedupeNeeded = 1
 			}
 
 			unique = unique && examine(dedupeNeeded, path)
+		case *core.BinaryExpression:
+			if e.Op == core.BINARY_LOR {
+				sawOr = true
+			}
 		}
 
 		return true, nil
 	}))
+
+	// If there are no selectors, examine is never called, so nothing above has checked whether series are unique.
+	// Expressions without selectors (such as day_of_week() or vector(time())) produce at most one series with no labels,
+	// so they're unique unless combined with `or`, which can emit one series with the same (empty) labels from each side.
+	if !sawSelector && sawOr {
+		return false
+	}
 
 	return unique
 }

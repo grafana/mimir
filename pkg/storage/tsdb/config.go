@@ -103,10 +103,14 @@ const (
 
 	// BucketNameMappingsFlag is the flag of BlocksStorageConfig.BucketNameMappings.
 	BucketNameMappingsFlag = "blocks-storage.bucket-name-mappings"
+
+	// EnginePrometheus is the Prometheus TSDB.
+	EnginePrometheus = "prometheus"
 )
 
 // Validation errors
 var (
+	errInvalidEngine                                = errors.New("invalid TSDB engine")
 	errInvalidShipConcurrency                       = errors.New("invalid TSDB ship concurrency")
 	errInvalidCompactionInterval                    = errors.New("invalid TSDB compaction interval")
 	errInvalidCompactionConcurrency                 = errors.New("invalid TSDB compaction concurrency")
@@ -123,6 +127,8 @@ var (
 	errInvalidBucketNameMapping                     = fmt.Errorf("invalid -%s entry: each entry must have the format <generated-name>:<name>, and each generated name must appear only once", BucketNameMappingsFlag)
 	errBucketNameMappingsRequireCompartments        = fmt.Errorf("-%s requires compartments to be enabled", BucketNameMappingsFlag)
 	errReadCompartmentsShareBucket                  = fmt.Errorf("each read compartment must use a different blocks storage bucket, check -%s", BucketNameMappingsFlag)
+	errInvalidStatisticsChangeCheckFrequency        = errors.New("head statistics change check frequency must be a non-negative duration. 0 to disable")
+	errInvalidStatisticsChangeRatio                 = errors.New("head statistics change ratio must be greater than 0 when the change check is enabled")
 )
 
 // BlocksStorageConfig holds the config information for the blocks storage.
@@ -231,6 +237,7 @@ func (cfg *BlocksStorageConfig) Validate(activeSeriesCfg activeseries.Config, co
 //nolint:revive
 type TSDBConfig struct {
 	Dir                                 string        `yaml:"dir"`
+	Engine                              string        `yaml:"engine" category:"experimental"`
 	BlockRanges                         DurationList  `yaml:"block_ranges_period" category:"experimental" doc:"hidden"`
 	Retention                           time.Duration `yaml:"retention_period"`
 	ShipInterval                        time.Duration `yaml:"ship_interval" category:"advanced"`
@@ -323,6 +330,10 @@ type TSDBConfig struct {
 		ComparisonPortion float64 `yaml:"index_lookup_planning_comparison_portion" category:"experimental"`
 
 		StatisticsCollectionFrequency time.Duration `yaml:"statistics_collection_frequency" category:"experimental"`
+
+		StatisticsChangeCheckFrequency time.Duration `yaml:"statistics_change_check_frequency" category:"experimental"`
+		StatisticsChangeRatio          float64       `yaml:"statistics_change_ratio" category:"experimental"`
+		StatisticsChangeMinSeries      uint64        `yaml:"statistics_change_min_series" category:"experimental"`
 	} `yaml:"index_lookup_planning" category:"experimental"`
 
 	OffsetCatalogue struct {
@@ -339,6 +350,7 @@ func (cfg *TSDBConfig) RegisterFlags(f *flag.FlagSet) {
 	}
 
 	f.StringVar(&cfg.Dir, "blocks-storage.tsdb.dir", "./tsdb/", "Directory to store TSDBs (including WAL) in the ingesters. This directory is required to be persisted between restarts.")
+	f.StringVar(&cfg.Engine, "blocks-storage.tsdb.engine", EnginePrometheus, fmt.Sprintf("Storage engine of the ingesters' per-tenant TSDBs. Supported value: %s.", EnginePrometheus))
 	f.Var(&cfg.BlockRanges, "blocks-storage.tsdb.block-ranges-period", "TSDB blocks range period.")
 	f.DurationVar(&cfg.Retention, "blocks-storage.tsdb.retention-period", 13*time.Hour, "TSDB blocks retention before a block is removed. If shipping is enabled, the retention will be relative to the time when the block was uploaded to storage. If shipping is disabled then it's relative to the creation time of the block. The value must be larger than both TSDB block range period (default: 2h) and -querier.query-store-after, and large enough to give store-gateways and queriers time to discover newly uploaded blocks.")
 	f.DurationVar(&cfg.ShipInterval, "blocks-storage.tsdb.ship-interval", 1*time.Minute, "How frequently the TSDB blocks are scanned and new ones are shipped to the storage. 0 means shipping is disabled.")
@@ -380,6 +392,9 @@ func (cfg *TSDBConfig) RegisterFlags(f *flag.FlagSet) {
 	f.BoolVar(&cfg.BiggerOutOfOrderBlocksForOldSamples, "blocks-storage.tsdb.bigger-out-of-order-blocks-for-old-samples", false, "When enabled, ingester produces 24h blocks for out-of-order data that is before the current day, instead of the usual 2h blocks.")
 	f.BoolVar(&cfg.IndexLookupPlanning.Enabled, "blocks-storage.tsdb.index-lookup-planning.enabled", false, "Controls the collection of statistics and whether to defer some vector selector matchers to sequential scans. This leads to better performance.")
 	f.DurationVar(&cfg.IndexLookupPlanning.StatisticsCollectionFrequency, "blocks-storage.tsdb.index-lookup-planning.statistics-collection-frequency", time.Hour, "How frequently to collect block statistics, which are used in query execution optimization. 0 to disable.")
+	f.DurationVar(&cfg.IndexLookupPlanning.StatisticsChangeCheckFrequency, "blocks-storage.tsdb.index-lookup-planning.statistics-change-check-frequency", 0, "How frequently to check whether a tenant's head series count has grown enough since its statistics were last collected to collect them again. 0 to disable.")
+	f.Float64Var(&cfg.IndexLookupPlanning.StatisticsChangeRatio, "blocks-storage.tsdb.index-lookup-planning.statistics-change-ratio", 0.5, "Growth of the head series count since the last statistics collection, as a ratio, at or above which statistics are collected again. For example, 0.5 collects again when the head grows to 1.5 times its size.")
+	f.Uint64Var(&cfg.IndexLookupPlanning.StatisticsChangeMinSeries, "blocks-storage.tsdb.index-lookup-planning.statistics-change-min-series", 0, "Minimum growth of the head series count since the last statistics collection for the change check to collect statistics. 0 for no minimum.")
 	f.Float64Var(&cfg.IndexLookupPlanning.ComparisonPortion, "blocks-storage.tsdb.index-lookup-planning.comparison-portion", 0.0, "Portion of queries where a mirrored chunk querier compares results with and without index lookup planning. Value between 0 (disabled) and 1 (all queries).")
 	cfg.IndexLookupPlanning.RegisterFlags(f, "blocks-storage.tsdb.index-lookup-planning.")
 
@@ -392,6 +407,10 @@ func (cfg *TSDBConfig) RegisterFlags(f *flag.FlagSet) {
 
 // Validate the config.
 func (cfg *TSDBConfig) Validate(activeSeriesCfg activeseries.Config) error {
+	if cfg.Engine != EnginePrometheus {
+		return errInvalidEngine
+	}
+
 	if cfg.ShipInterval > 0 && cfg.ShipConcurrency <= 0 {
 		return errInvalidShipConcurrency
 	}
@@ -438,6 +457,12 @@ func (cfg *TSDBConfig) Validate(activeSeriesCfg activeseries.Config) error {
 		}
 		if cfg.IndexLookupPlanning.StatisticsCollectionFrequency <= 0 {
 			return errors.Errorf("head statistics collection frequency must be a non-negative duration. 0 to disable")
+		}
+		if cfg.IndexLookupPlanning.StatisticsChangeCheckFrequency < 0 {
+			return errInvalidStatisticsChangeCheckFrequency
+		}
+		if cfg.IndexLookupPlanning.StatisticsChangeCheckFrequency > 0 && cfg.IndexLookupPlanning.StatisticsChangeRatio <= 0 {
+			return errInvalidStatisticsChangeRatio
 		}
 	}
 

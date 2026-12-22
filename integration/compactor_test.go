@@ -141,7 +141,7 @@ func TestCompactBlocksContainingNativeHistograms(t *testing.T) {
 		all, err := ixReader.Postings(context.Background(), n, v)
 		require.NoError(t, err)
 
-		for p := ixReader.SortedPostings(all); p.Next(); {
+		for p := ixReader.SortedPostings(context.Background(), all); p.Next(); {
 			var lbls labels.ScratchBuilder
 			var chks []chunks.Meta
 
@@ -253,7 +253,7 @@ func TestCompactVerticallyOverlappingBlocks(t *testing.T) {
 		meta, err := block.GenerateBlockFromSpec(inDir, []*block.SeriesSpec{&spec})
 		require.NoError(t, err)
 
-		_, err = block.Upload(context.Background(), log.NewNopLogger(), bktClient, filepath.Join(inDir, meta.ULID.String()), meta)
+		_, err = block.Upload(t.Context(), log.NewNopLogger(), bktClient, filepath.Join(inDir, meta.ULID.String()), meta)
 		require.NoError(t, err)
 
 		metas = append(metas, meta)
@@ -268,7 +268,7 @@ func TestCompactVerticallyOverlappingBlocks(t *testing.T) {
 
 	// Collect the blocks currently in the bucket.
 	var blocks []string
-	require.NoError(t, bktClient.Iter(context.Background(), "", func(name string) error {
+	require.NoError(t, bktClient.Iter(t.Context(), "", func(name string) error {
 		baseName := filepath.Base(name)
 		if len(baseName) == ulid.EncodedSize {
 			blocks = append(blocks, filepath.Base(name))
@@ -283,7 +283,7 @@ func TestCompactVerticallyOverlappingBlocks(t *testing.T) {
 	compactedBlocks := 0
 
 	for _, blockID := range blocks {
-		require.NoError(t, block.Download(context.Background(), log.NewNopLogger(), bktClient, ulid.MustParseStrict(blockID), filepath.Join(outDir, blockID)))
+		require.NoError(t, block.Download(t.Context(), log.NewNopLogger(), bktClient, ulid.MustParseStrict(blockID), filepath.Join(outDir, blockID)))
 
 		if isMarkedForDeletionDueToCompaction(t, path.Join(outDir, blockID)) {
 			// The source blocks are marked for deletion but not deleted yet; skip them.
@@ -299,10 +299,10 @@ func TestCompactVerticallyOverlappingBlocks(t *testing.T) {
 		require.NoError(t, err)
 
 		n, v := index.AllPostingsKey()
-		all, err := ixReader.Postings(context.Background(), n, v)
+		all, err := ixReader.Postings(t.Context(), n, v)
 		require.NoError(t, err)
 
-		for p := ixReader.SortedPostings(all); p.Next(); {
+		for p := ixReader.SortedPostings(t.Context(), all); p.Next(); {
 			var lbls labels.ScratchBuilder
 			var chks []chunks.Meta
 			var samples []test.Sample

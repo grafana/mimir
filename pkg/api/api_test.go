@@ -20,6 +20,7 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/gorilla/mux"
+	"github.com/grafana/dskit/flagext"
 	"github.com/grafana/dskit/kv"
 	"github.com/grafana/dskit/kv/consul"
 	"github.com/grafana/dskit/ring"
@@ -572,4 +573,40 @@ func TestActivityTrackingNotAppliedToPushRoute(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, w.Code)
 	require.True(t, innerHandlerCalled, "activity tracking middleware must not run on routes registered without a max body size")
+}
+
+func TestSearchPublicRoutes(t *testing.T) {
+	var cfg Config
+	flagext.DefaultValues(&cfg)
+	srv := &server.Server{HTTP: mux.NewRouter()}
+	api, err := New(cfg, tenantfederation.Config{}, server.Config{}, srv, log.NewNopLogger(), nil)
+	require.NoError(t, err)
+	var paths []string
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		require.Equal(t, "tenant-a", mustTenant(t, r.Context()))
+		w.WriteHeader(http.StatusNoContent)
+	})
+	api.RegisterQueryAPI(handler, nil, 16)
+	endpoints := []string{"metric_names", "label_names", "label_values", "metadata"}
+	var wantPaths []string
+	for _, endpoint := range endpoints {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			for _, authenticated := range []bool{false, true} {
+				req := httptest.NewRequest(method, "/prometheus/api/v1/search/"+endpoint, nil)
+				if authenticated {
+					req.Header.Set("X-Scope-OrgID", "tenant-a")
+					wantPaths = append(wantPaths, req.URL.Path)
+				}
+				rec := httptest.NewRecorder()
+				srv.HTTP.ServeHTTP(rec, req)
+				if authenticated {
+					require.Equal(t, http.StatusNoContent, rec.Code, "%s %s", method, endpoint)
+				} else {
+					require.Equal(t, http.StatusUnauthorized, rec.Code, "%s %s", method, endpoint)
+				}
+			}
+		}
+	}
+	require.Equal(t, wantPaths, paths)
 }
