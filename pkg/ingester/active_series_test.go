@@ -210,7 +210,7 @@ func BenchmarkIngester_ActiveSeries(b *testing.B) {
 		b.Run(bc.name, func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				req := &client.ActiveSeriesRequest{Matchers: bc.matchers}
-				server := &mockActiveSeriesServer{ctx: ctx}
+				server := &mockActiveSeriesServer{ctx: ctx, discard: true}
 				require.NoError(b, in.ActiveSeries(req, server))
 			}
 		})
@@ -219,12 +219,25 @@ func BenchmarkIngester_ActiveSeries(b *testing.B) {
 
 type mockActiveSeriesServer struct {
 	client.Ingester_ActiveSeriesServer
+	discard   bool
 	responses []*client.ActiveSeriesResponse
 	ctx       context.Context
 }
 
 func (s *mockActiveSeriesServer) Send(resp *client.ActiveSeriesResponse) error {
-	s.responses = append(s.responses, resp)
+	if s.discard {
+		return nil
+	}
+	// Capture the wire response before the sender reuses its buffers.
+	data, err := resp.Marshal()
+	if err != nil {
+		return err
+	}
+	var sent client.ActiveSeriesResponse
+	if err := sent.Unmarshal(data); err != nil {
+		return err
+	}
+	s.responses = append(s.responses, &sent)
 	return nil
 }
 
@@ -287,4 +300,28 @@ func TestMatchAllSeries(t *testing.T) {
 			assert.Equal(t, tc.expected, result)
 		})
 	}
+}
+
+func TestActiveSeriesBatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srv := &mockActiveSeriesServer{ctx: ctx}
+	batch := newActiveSeriesBatch(srv, true)
+	defer batch.release()
+
+	lbls := []mimirpb.LabelAdapter{{Name: "job", Value: "api"}}
+	require.NoError(t, batch.add(lbls, 4))
+	lbls[0].Value = "db"
+	require.NoError(t, batch.add(lbls, 8))
+	require.NoError(t, batch.flush())
+	require.NoError(t, batch.flush())
+	require.Len(t, srv.responses, 1)
+	require.Len(t, srv.responses[0].Metric, 2)
+	require.Equal(t, "api", srv.responses[0].Metric[0].Labels[0].Value)
+	require.Equal(t, "db", srv.responses[0].Metric[1].Labels[0].Value)
+	require.Equal(t, []uint64{4, 8}, srv.responses[0].BucketCount)
+
+	require.NoError(t, batch.add(lbls, 2))
+	cancel()
+	require.ErrorIs(t, batch.flush(), context.Canceled)
 }

@@ -66,8 +66,8 @@ func queryActiveSeriesFromIndex(ctx context.Context, e tenantEngine, idx tsdb.In
 	}
 
 	buf := labels.NewScratchBuilder(10)
-	resp := &client.ActiveSeriesResponse{}
-	currentSize := 0
+	batch := newActiveSeriesBatch(stream, isNativeHistogram)
+	defer batch.release()
 	for postings.Next() {
 		seriesRef, count := postings.AtBucketCount()
 		err = idx.Series(seriesRef, &buf, nil)
@@ -78,35 +78,88 @@ func queryActiveSeriesFromIndex(ctx context.Context, e tenantEngine, idx tsdb.In
 			}
 			return fmt.Errorf("error getting series: %w", err)
 		}
-		m := &mimirpb.Metric{Labels: mimirpb.FromLabelsToLabelAdapters(buf.Labels())}
-		mSize := m.Size()
-		if isNativeHistogram {
-			mSize += 8 // 8 bytes for the bucket count.
+		if err := batch.add(mimirpb.FromLabelsToLabelAdapters(buf.Labels()), count); err != nil {
+			return err
 		}
-		if currentSize+mSize > activeSeriesMaxSizeBytes {
-			if err := client.SendActiveSeriesResponse(stream, resp); err != nil {
-				return fmt.Errorf("error sending response: %w", err)
-			}
-			resp = &client.ActiveSeriesResponse{}
-			currentSize = 0
-		}
-		resp.Metric = append(resp.Metric, m)
-		if isNativeHistogram {
-			resp.BucketCount = append(resp.BucketCount, uint64(count))
-		}
-		currentSize += mSize
 	}
 	if err := postings.Err(); err != nil {
 		return fmt.Errorf("error iterating over series: %w", err)
 	}
 
-	if len(resp.Metric) > 0 {
-		if err := client.SendActiveSeriesResponse(stream, resp); err != nil {
-			return fmt.Errorf("error sending response: %w", err)
+	return batch.flush()
+}
+
+var activeSeriesBatchPool = sync.Pool{New: func() any { return &activeSeriesBatch{} }}
+
+type activeSeriesBatch struct {
+	stream     client.Ingester_ActiveSeriesServer
+	histograms bool
+	size       int
+	resp       client.ActiveSeriesResponse
+	labels     []mimirpb.LabelAdapter
+	metrics    []mimirpb.Metric
+}
+
+func newActiveSeriesBatch(stream client.Ingester_ActiveSeriesServer, histograms bool) *activeSeriesBatch {
+	b := activeSeriesBatchPool.Get().(*activeSeriesBatch)
+	b.stream = stream
+	b.histograms = histograms
+	return b
+}
+
+func (b *activeSeriesBatch) add(labels []mimirpb.LabelAdapter, buckets int) error {
+	size := (&mimirpb.Metric{Labels: labels}).Size()
+	if b.histograms {
+		size += 8
+	}
+	if b.size+size > activeSeriesMaxSizeBytes {
+		if err := b.flush(); err != nil {
+			return err
 		}
 	}
 
+	// The caller may reuse the label slice as soon as add returns.
+	start := len(b.labels)
+	b.labels = append(b.labels, labels...)
+	b.metrics = append(b.metrics, mimirpb.Metric{Labels: b.labels[start:len(b.labels):len(b.labels)]})
+	b.resp.Metric = append(b.resp.Metric, &b.metrics[len(b.metrics)-1])
+	if b.histograms {
+		b.resp.BucketCount = append(b.resp.BucketCount, uint64(buckets))
+	}
+	b.size += size
 	return nil
+}
+
+func (b *activeSeriesBatch) flush() error {
+	if len(b.resp.Metric) == 0 {
+		return nil
+	}
+	if err := client.SendActiveSeriesResponse(b.stream, &b.resp); err != nil {
+		return fmt.Errorf("error sending response: %w", err)
+	}
+	b.reset()
+	return nil
+}
+
+func (b *activeSeriesBatch) reset() {
+	// A shorter next batch must not keep the previous tenant's labels alive.
+	clear(b.resp.Metric)
+	clear(b.metrics)
+	clear(b.labels)
+	b.resp.Metric = b.resp.Metric[:0]
+	b.resp.BucketCount = b.resp.BucketCount[:0]
+	b.metrics = b.metrics[:0]
+	b.labels = b.labels[:0]
+	b.size = 0
+}
+
+func (b *activeSeriesBatch) release() {
+	if cap(b.labels) > activeSeriesMaxSizeBytes/8 {
+		return
+	}
+	b.reset()
+	b.stream = nil
+	activeSeriesBatchPool.Put(b)
 }
 
 func getPostings(ctx context.Context, db tenantEngine, idx tsdb.IndexReader, matchers []*labels.Matcher, isNativeHistogram bool) (activeseries.BucketCountPostings, error) {
@@ -155,102 +208,6 @@ func hasShardMatcher(matchers []*labels.Matcher) bool {
 		}
 	}
 	return false
-}
-
-// sendActiveSeries sends the series list visits as the active series API does, in messages of at most
-// activeSeriesMaxSizeBytes.
-func sendActiveSeries(stream client.Ingester_ActiveSeriesServer, isNativeHistogram bool, list func(visit func([]mimirpb.LabelAdapter, int) error) error) error {
-	scratch := takeActiveSeriesScratch()
-	defer scratch.give()
-	// A response's metrics and labels are copied into the scratch's slices, which the next response reuses from the
-	// start once it is sent, which encodes it.
-	resp := &client.ActiveSeriesResponse{Metric: scratch.pointers[:0], BucketCount: scratch.buckets[:0]}
-	adapters, metrics := scratch.adapters[:0], scratch.metrics[:0]
-	keep := func() {
-		scratch.pointers, scratch.buckets = held(scratch.pointers, resp.Metric), held(scratch.buckets, resp.BucketCount)
-		scratch.adapters, scratch.metrics = held(scratch.adapters, adapters), held(scratch.metrics, metrics)
-	}
-	defer keep()
-	currentSize := 0
-	err := list(func(lbls []mimirpb.LabelAdapter, buckets int) error {
-		mSize := (&mimirpb.Metric{Labels: lbls}).Size()
-		if isNativeHistogram {
-			mSize += 8 // 8 bytes for the bucket count.
-		}
-		if currentSize+mSize > activeSeriesMaxSizeBytes {
-			if err := client.SendActiveSeriesResponse(stream, resp); err != nil {
-				return fmt.Errorf("error sending response: %w", err)
-			}
-			keep()
-			resp = &client.ActiveSeriesResponse{Metric: resp.Metric[:0], BucketCount: resp.BucketCount[:0]}
-			adapters, metrics = adapters[:0], metrics[:0]
-			currentSize = 0
-		}
-		// The labels are the engine's only until visit returns. Growing a slice leaves the metrics already in the
-		// response pointing into the one it had.
-		start := len(adapters)
-		adapters = append(adapters, lbls...)
-		metrics = append(metrics, mimirpb.Metric{Labels: adapters[start:len(adapters):len(adapters)]})
-		resp.Metric = append(resp.Metric, &metrics[len(metrics)-1])
-		if isNativeHistogram {
-			resp.BucketCount = append(resp.BucketCount, uint64(buckets))
-		}
-		currentSize += mSize
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("error listing active series: %w", err)
-	}
-	if len(resp.Metric) > 0 {
-		if err := client.SendActiveSeriesResponse(stream, resp); err != nil {
-			return fmt.Errorf("error sending response: %w", err)
-		}
-	}
-	return nil
-}
-
-// activeSeriesScratch holds the slices an active series response is built in, kept between responses: growing them
-// for each was most of what an engine's listing allocated.
-type activeSeriesScratch struct {
-	pointers []*mimirpb.Metric
-	buckets  []uint64
-	adapters []mimirpb.LabelAdapter
-	metrics  []mimirpb.Metric
-}
-
-var activeSeriesScratches sync.Pool
-
-// maxKeptActiveSeriesScratch is how many labels a kept scratch holds at most: what a response of a full size has of
-// series with short labels, which one of a large listing grows to as it is reused for each response.
-const maxKeptActiveSeriesScratch = activeSeriesMaxSizeBytes / 8
-
-func takeActiveSeriesScratch() *activeSeriesScratch {
-	if scratch, ok := activeSeriesScratches.Get().(*activeSeriesScratch); ok {
-		return scratch
-	}
-	return &activeSeriesScratch{}
-}
-
-// give keeps the slices for another response, unless they are large, cleared as far as a response wrote them: they
-// point into one tenant's labels.
-func (s *activeSeriesScratch) give() {
-	if cap(s.adapters) > maxKeptActiveSeriesScratch {
-		return
-	}
-	clear(s.pointers)
-	clear(s.adapters)
-	clear(s.metrics)
-	s.pointers, s.buckets, s.adapters, s.metrics = s.pointers[:0], s.buckets[:0], s.adapters[:0], s.metrics[:0]
-	activeSeriesScratches.Put(s)
-}
-
-// held is the slice a response keeps of kept, which used is cut from or grown out of: as long as all the elements the
-// response wrote, which give clears. A slice is reused from its start for each batch.
-func held[T any](kept, used []T) []T {
-	if len(kept) > len(used) && cap(used) > 0 && &kept[0] == &used[:1][0] {
-		return kept
-	}
-	return used
 }
 
 type activeLabelValueIndex interface {

@@ -902,3 +902,11 @@ func makeTestRW2WriteRequest(syms *rw2util.SymbolTableBuilder) *WriteRequest {
 
 	return req
 }
+
+func TestRW2SymbolsAppendBorrowed(t *testing.T) {
+	var symbols RW2Symbols
+	for _, symbol := range []string{"", "job", "api", "job"} {
+		symbols.AppendBorrowed([]byte(symbol))
+	}
+	require.Equal(t, RW2Symbols{"", "job", "api", "job"}, symbols)
+}

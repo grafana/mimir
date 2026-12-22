@@ -205,3 +205,12 @@ func (e mimirengineEngine) queryStream(hints *storage.SelectHints, matchers []*l
 	samples, chunks, batches, err := sendStreamingQueryChunks(all, stream, batchSize)
 	return streamStats{Series: count, Samples: samples, Chunks: chunks, Batches: batches}, err
 }
+
+// held is the slice a response keeps of kept, which used is cut from or grown out of: as long as all the elements the
+// response wrote, which give clears. A slice is reused from its start for each batch.
+func held[T any](kept, used []T) []T {
+	if len(kept) > len(used) && cap(used) > 0 && &kept[0] == &used[:1][0] {
+		return kept
+	}
+	return used
+}

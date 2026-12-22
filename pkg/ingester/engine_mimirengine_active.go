@@ -4,6 +4,7 @@ package ingester
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sync"
 	"time"
@@ -18,7 +19,6 @@ import (
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
 	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
 	"github.com/grafana/mimir/pkg/ingester/client"
-	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/mimirengine"
 )
 
@@ -165,9 +165,12 @@ func (e mimirengineEngine) queryActiveSeries(ctx context.Context, matchers []*la
 	idx := e.IndexAt(e.activeCutoffMs(time.Now()))
 	defer idx.Close()
 	if !hasShardMatcher(matchers) {
-		return sendActiveSeries(stream, histograms, func(visit func([]mimirpb.LabelAdapter, int) error) error {
-			return idx.ActiveSeriesMatching(ctx, matchers, histograms, visit)
-		})
+		batch := newActiveSeriesBatch(stream, histograms)
+		defer batch.release()
+		if err := idx.ActiveSeriesMatching(ctx, matchers, histograms, batch.add); err != nil {
+			return fmt.Errorf("error listing active series: %w", err)
+		}
+		return batch.flush()
 	}
 	return queryActiveSeriesFromIndex(ctx, e, idx, matchers, histograms, stream)
 }
@@ -190,5 +193,14 @@ func (e mimirengineEngine) queryLabelValuesCardinality(names []string, matchers 
 	if err != nil {
 		return err
 	}
-	return sendLabelValuesCounts(names, counts, labelValuesCardinalityTargetSizeBytes, stream)
+	batch := labelValuesCountBatch{stream: stream, threshold: labelValuesCardinalityTargetSizeBytes}
+	for _, name := range names {
+		add := batch.forLabel(name)
+		for value, count := range counts[name] {
+			if err := add(value, count); err != nil {
+				return err
+			}
+		}
+	}
+	return batch.flush()
 }

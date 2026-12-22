@@ -156,9 +156,7 @@ func labelValuesCardinality(
 	ctx, cancel := context.WithCancelCause(srv.Context())
 	defer cancel(nil)
 
-	resp := client.LabelValuesCardinalityResponse{}
-	respSize := 0
-
+	batch := labelValuesCountBatch{stream: srv, threshold: msgSizeThreshold}
 	for _, lblName := range lbNames {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -169,45 +167,58 @@ func labelValuesCardinality(
 		if err != nil {
 			return err
 		}
-		// For each value count total number of series storing the result into cardinality response item.
-		var respItem *client.LabelValueSeriesCount
 
 		resultCh := computeLabelValuesSeriesCount(ctx, pool, tenantID, chunkSize, lblName, lblValues, matchers, idxReader, postingsForMatchersFn)
 
+		add := batch.forLabel(lblName)
 		for countRes := range resultCh {
 			if countRes.err != nil {
 				return countRes.err
 			}
-			if countRes.count == 0 {
-				continue
-			}
-			if respItem == nil {
-				respItem = &client.LabelValueSeriesCount{
-					LabelName:        lblName,
-					LabelValueSeries: make(map[string]uint64),
-				}
-				resp.Items = append(resp.Items, respItem)
-			}
-
-			respItem.LabelValueSeries[countRes.val] = countRes.count
-
-			respSize += len(countRes.val)
-			if respSize < msgSizeThreshold {
-				continue
-			}
-			// Flush the response when reached message threshold.
-			if err := client.SendLabelValuesCardinalityResponse(srv, &resp); err != nil {
+			if err := add(countRes.val, countRes.count); err != nil {
 				return err
 			}
-			resp.Items = resp.Items[:0]
-			respSize = 0
-			respItem = nil
 		}
 	}
-	// Send response in case there are any pending items.
-	if len(resp.Items) > 0 {
-		return client.SendLabelValuesCardinalityResponse(srv, &resp)
+	return batch.flush()
+}
+
+type labelValuesCountBatch struct {
+	stream    client.Ingester_LabelValuesCardinalityServer
+	threshold int
+	size      int
+	resp      client.LabelValuesCardinalityResponse
+}
+
+func (b *labelValuesCountBatch) forLabel(name string) func(string, uint64) error {
+	var item *client.LabelValueSeriesCount
+	return func(value string, count uint64) error {
+		if count == 0 {
+			return nil
+		}
+		if item == nil {
+			item = &client.LabelValueSeriesCount{LabelName: name, LabelValueSeries: make(map[string]uint64)}
+			b.resp.Items = append(b.resp.Items, item)
+		}
+		item.LabelValueSeries[value] = count
+		b.size += len(value)
+		if b.size < b.threshold {
+			return nil
+		}
+		item = nil
+		return b.flush()
 	}
+}
+
+func (b *labelValuesCountBatch) flush() error {
+	if len(b.resp.Items) == 0 {
+		return nil
+	}
+	if err := client.SendLabelValuesCardinalityResponse(b.stream, &b.resp); err != nil {
+		return err
+	}
+	b.resp.Items = b.resp.Items[:0]
+	b.size = 0
 	return nil
 }
 
@@ -307,35 +318,4 @@ func countLabelValueSeries(
 
 type labelValuesCountIndex interface {
 	LabelValuesCounts(ctx context.Context, names []string, matchers []*labels.Matcher, activeOnly bool) (map[string]map[string]uint64, error)
-}
-
-// sendLabelValuesCounts sends the counts of the labels' values as labelValuesCardinality does: a label's values with
-// series, in messages of about msgSizeThreshold bytes of values.
-func sendLabelValuesCounts(names []string, counts map[string]map[string]uint64, msgSizeThreshold int, srv client.Ingester_LabelValuesCardinalityServer) error {
-	resp := client.LabelValuesCardinalityResponse{}
-	respSize := 0
-	for _, name := range names {
-		var item *client.LabelValueSeriesCount
-		for value, count := range counts[name] {
-			if count == 0 {
-				continue
-			}
-			if item == nil {
-				item = &client.LabelValueSeriesCount{LabelName: name, LabelValueSeries: map[string]uint64{}}
-				resp.Items = append(resp.Items, item)
-			}
-			item.LabelValueSeries[value] = count
-			if respSize += len(value); respSize < msgSizeThreshold {
-				continue
-			}
-			if err := client.SendLabelValuesCardinalityResponse(srv, &resp); err != nil {
-				return err
-			}
-			resp.Items, respSize, item = resp.Items[:0], 0, nil
-		}
-	}
-	if len(resp.Items) > 0 {
-		return client.SendLabelValuesCardinalityResponse(srv, &resp)
-	}
-	return nil
 }
