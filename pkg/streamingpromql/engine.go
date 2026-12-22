@@ -154,6 +154,45 @@ func NewEngineWithCache(opts EngineOpts, metrics *stats.QueryMetrics, planner *Q
 	}, nil
 }
 
+// planningStoppedError is the error returned when planning stops because the query was cancelled or timed out.
+//
+// It has the same message as the underlying error and wraps it, and it can also be recognised as a
+// promql.ErrQueryTimeout or promql.ErrQueryCanceled. Callers that create a query use those types to classify
+// errors: Prometheus' HTTP API reports any other error from creating a query as invalid input.
+type planningStoppedError struct {
+	err error
+
+	// classification is the promql.ErrQueryTimeout or promql.ErrQueryCanceled that err is reported as.
+	// Its text is never shown, because Error returns the text of err.
+	classification error
+}
+
+// newPlanningStoppedError returns err as a planningStoppedError if ctx is done and err is the reason why:
+// the context's cause, or a context error (which is what some planning passes return, and what a lower layer
+// can return when it translates the deadline into a cancellation).
+// Otherwise it returns err unchanged.
+func newPlanningStoppedError(ctx context.Context, err error) error {
+	ctxErr := ctx.Err()
+	if ctxErr == nil {
+		return err
+	}
+
+	// Planning failed for some other reason while the context was done.
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Cause(ctx)) {
+		return err
+	}
+
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
+		return planningStoppedError{err: err, classification: promql.ErrQueryTimeout("planning")}
+	}
+
+	return planningStoppedError{err: err, classification: promql.ErrQueryCanceled("planning")}
+}
+
+func (e planningStoppedError) Error() string { return e.err.Error() }
+
+func (e planningStoppedError) Unwrap() []error { return []error{e.err, e.classification} }
+
 func DetermineLookbackDelta(opts promql.EngineOpts) time.Duration {
 	lookbackDelta := opts.LookbackDelta
 	if lookbackDelta == 0 {
@@ -251,9 +290,30 @@ func (e *Engine) newQueryFromPlanner(ctx context.Context, queryable storage.Quer
 		lookbackDelta = e.lookbackDelta
 	}
 
-	plan, err := e.planner.NewQueryPlan(ctx, qs, timeRange, lookbackDelta, enableDelayedNameRemoval, explain, NoopPlanningObserver{})
+	// The query's timeout starts now, so that it covers planning as well as evaluation. Evaluation gets
+	// whatever time is left, through Evaluator.deadline.
+	//
+	// Only planning uses the context with the deadline. The operators created below can keep the context they
+	// are given for as long as the query runs, so that context must not be cancelled when this function returns.
+	var deadline time.Time
+	planningCtx := ctx
+
+	if e.timeout != 0 {
+		deadline = time.Now().Add(e.timeout)
+
+		var cancelPlanning context.CancelFunc
+		planningCtx, cancelPlanning = context.WithDeadlineCause(ctx, deadline, newQueryTimeoutCause())
+		defer cancelPlanning()
+	}
+
+	plan, err := e.planner.NewQueryPlan(planningCtx, qs, timeRange, lookbackDelta, enableDelayedNameRemoval, explain, NoopPlanningObserver{})
 	if err != nil {
-		return nil, err
+		return nil, newPlanningStoppedError(planningCtx, err)
+	}
+
+	// Materialization is skipped for a query that has already run out of time or been cancelled.
+	if err := context.Cause(planningCtx); err != nil {
+		return nil, newPlanningStoppedError(planningCtx, err)
 	}
 
 	nodeRequests := []NodeEvaluationRequest{
@@ -267,6 +327,8 @@ func (e *Engine) newQueryFromPlanner(ctx context.Context, queryable storage.Quer
 	if err != nil {
 		return nil, err
 	}
+
+	evaluator.deadline = deadline
 
 	statement := &parser.EvalStmt{
 		Expr:          nil, // Nothing seems to use this, and we don't have a good expression to use here anyway, so don't bother setting this.

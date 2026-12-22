@@ -21,6 +21,7 @@ import (
 	"github.com/go-kit/log"
 	"github.com/gogo/status"
 	"github.com/grafana/dskit/httpgrpc"
+	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -32,6 +33,7 @@ import (
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/notifier"
 	"github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/prometheus/prometheus/rules"
 	"github.com/prometheus/prometheus/storage"
@@ -48,6 +50,7 @@ import (
 	"github.com/grafana/mimir/pkg/ruler/rulespb"
 	"github.com/grafana/mimir/pkg/storage/series"
 	"github.com/grafana/mimir/pkg/streamingpromql"
+	"github.com/grafana/mimir/pkg/streamingpromql/planning"
 	"github.com/grafana/mimir/pkg/util/globalerror"
 	util_log "github.com/grafana/mimir/pkg/util/log"
 	"github.com/grafana/mimir/pkg/util/promqlext"
@@ -1555,4 +1558,56 @@ func TestCopyVector_DeepCopiesFloatHistogram(t *testing.T) {
 	require.Equal(t, float64(42), out[0].H.Sum)
 	require.Equal(t, float64(10), out[0].H.Count)
 	require.Equal(t, float64(5), out[0].H.PositiveBuckets[0])
+}
+
+// slowPlanningPass is an AST optimization pass that takes a fixed time and ignores its context, and counts how many times it ran.
+type slowPlanningPass struct {
+	duration time.Duration
+	calls    int
+}
+
+func (p *slowPlanningPass) Name() string { return "slow pass that ignores its context" }
+
+func (p *slowPlanningPass) Apply(_ context.Context, expr parser.Expr, _ *planning.QueryParameters) (parser.Expr, error) {
+	p.calls++
+	time.Sleep(p.duration)
+
+	return expr, nil
+}
+
+// TestEngineQueryFunc_PlanningCountsTowardsTheQueryTimeout verifies that a rule evaluated with the Mimir query
+// engine times out if planning alone takes longer than the query timeout. It uses a fake clock, so the
+// simulated delays take no real time.
+func TestEngineQueryFunc_PlanningCountsTowardsTheQueryTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = time.Second
+
+		opts := streamingpromql.NewTestEngineOpts()
+		opts.CommonOpts.Reg = prometheus.NewPedanticRegistry()
+		opts.CommonOpts.Timeout = timeout
+
+		planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+		require.NoError(t, err)
+
+		slowPass := &slowPlanningPass{duration: 3 * time.Second}
+		planner.RegisterASTOptimizationPass(slowPass)
+
+		engine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(opts.CommonOpts.Reg), planner)
+		require.NoError(t, err)
+
+		db := promqltest.LoadedStorage(t, `
+			load 1m
+				up 1 1 1
+		`)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+		ctx := user.InjectOrgID(t.Context(), "test")
+		start := time.Now()
+		_, err = EngineQueryFunc(engine, db)(ctx, "up", time.Unix(0, 0))
+
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.EqualError(t, err, "context deadline exceeded: query timed out")
+		require.Equal(t, 1, slowPass.calls)
+		require.Equal(t, 3*time.Second, time.Since(start), "a stage that has started can't be interrupted, so the slow pass runs to the end")
+	})
 }
