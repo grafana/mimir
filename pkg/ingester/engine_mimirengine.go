@@ -24,7 +24,6 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunks"
-	"go.uber.org/atomic"
 
 	"github.com/grafana/mimir/pkg/storage/ingest"
 	"github.com/grafana/mimir/pkg/storage/mimirengine"
@@ -60,9 +59,20 @@ func idleEvictionMs(activeIdleTimeout time.Duration) int64 {
 func (i *Ingester) initMimirEngine() {
 	i.engineFactory = mimirEngineFactory{committedKafkaOffsets: i.committedKafkaOffsets}
 	observeMimirEngineLocks(i.metrics)
-	if i.cfg.BlocksStorageConfig.TSDB.MimirEngineSnapshotInterval > 0 {
-		i.mimirengineSnapshotService = services.NewBasicService(nil, i.mimirengineSnapshotsRunning, nil).WithName("ingester-mimirengine-snapshots")
-		i.subservicesWatcher.WatchService(i.mimirengineSnapshotService)
+}
+
+// Pace snapshots across tenants so their writes don't compete for disk bandwidth.
+func (mimirEngineFactory) newReplayService(i *Ingester) (services.Service, func(context.Context) error) {
+	if i.cfg.BlocksStorageConfig.TSDB.MimirEngineSnapshotInterval <= 0 {
+		return nil, nil
+	}
+	svc := services.NewBasicService(nil, i.mimirengineSnapshotsRunning, nil).WithName("ingester-mimirengine-snapshots")
+	return svc, func(ctx context.Context) error {
+		// Restore consumes a clean shutdown snapshot. Replace it before accepting traffic.
+		if err := i.snapshotMimirEngineHeads(ctx, 0); err != nil {
+			return fmt.Errorf("failed to checkpoint MimirEngine after Kafka replay: %w", err)
+		}
+		return nil
 	}
 }
 
@@ -79,13 +89,12 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 	checkpoints := userDB.cfg.BlocksStorageConfig.TSDB.MimirEngineSnapshotInterval > 0
 	var initialCheckpoint func() ([]byte, error)
 	// Startup restores older tenant heads, so only new tenants may start with the current offsets.
-	if checkpoints && options.checkpointOnCreate {
+	if checkpoints && options.newTenant {
 		initialCheckpoint = f.committedKafkaOffsets
 	}
 
 	// The ingester's memory series metrics are the TSDB head's, which the engine has to provide.
 	callback := &countingSeriesCallback{
-		seriesDeleted:           &userDB.seriesDeleted,
 		SeriesLifecycleCallback: opts.SeriesLifecycleCallback,
 		created: promauto.With(reg).NewCounter(prometheus.CounterOpts{
 			Name: "prometheus_tsdb_head_series_created_total",
@@ -132,7 +141,6 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 
 // countingSeriesCallback counts the series the engine creates and removes, like the TSDB head's metrics.
 type countingSeriesCallback struct {
-	seriesDeleted *atomic.Bool
 	tsdb.SeriesLifecycleCallback
 	created, removed prometheus.Counter
 }
@@ -144,10 +152,6 @@ func (c *countingSeriesCallback) PostCreation(lset labels.Labels) {
 
 func (c *countingSeriesCallback) PostDeletion(deleted map[chunks.HeadSeriesRef]labels.Labels) {
 	c.removed.Add(float64(len(deleted)))
-	// Idle eviction can remove series without advancing the head's minimum timestamp.
-	if len(deleted) > 0 {
-		c.seriesDeleted.Store(true)
-	}
 	c.SeriesLifecycleCallback.PostDeletion(deleted)
 }
 
@@ -313,19 +317,46 @@ func (i *Ingester) resetKafkaOffsetsAfterUncleanShutdown(unclean []string) error
 	return nil
 }
 
-// uncleanlyRestored reports whether db is a MimirEngine that opened without a snapshot.
-func uncleanlyRestored(db tenantEngine) bool {
-	engine, ok := db.(mimirengineEngine)
-	return ok && !engine.Restored()
+func (mimirEngineFactory) prepareReplay(i *Ingester) error {
+	var unclean []string
+	var checkpoints [][]byte
+	for _, userID := range i.getTSDBUsers() {
+		engine, ok := i.mimirengineOf(userID)
+		if !ok {
+			continue
+		}
+		if !engine.Restored() {
+			unclean = append(unclean, userID)
+		} else if checkpoint := engine.RestoredCheckpoint(); checkpoint != nil {
+			checkpoints = append(checkpoints, checkpoint)
+		}
+	}
+	if len(unclean) > 0 {
+		if err := i.resetKafkaOffsetsAfterUncleanShutdown(unclean); err != nil {
+			return fmt.Errorf("resetting the Kafka offsets after an unclean shutdown: %w", err)
+		}
+	} else if err := i.rewindKafkaOffsetsToCheckpoints(checkpoints); err != nil {
+		return fmt.Errorf("rewinding the Kafka offsets to the MimirEngine snapshots: %w", err)
+	}
+
+	return nil
 }
 
-// restoredCheckpoint is the checkpoint db's MimirEngine restored its head from, nil when it restored a clean
-// shutdown's snapshot or isn't one.
-func restoredCheckpoint(db tenantEngine) []byte {
-	if engine, ok := db.(mimirengineEngine); ok {
-		return engine.RestoredCheckpoint()
+// Closing a partial head before rewinding Kafka offsets would mark it complete on the next start.
+func (mimirEngineFactory) abandonUnreplayedHeads(i *Ingester) {
+	i.tsdbsMtx.Lock()
+	defer i.tsdbsMtx.Unlock()
+	for userID, db := range i.tsdbs {
+		engine, ok := db.engine().(mimirengineEngine)
+		if !ok || (engine.Restored() && engine.RestoredCheckpoint() == nil) {
+			continue
+		}
+		if err := engine.Abandon(); err != nil {
+			level.Warn(i.logger).Log("msg", "unable to close TSDB", "err", err, "user", userID)
+		}
+		delete(i.tsdbs, userID)
+		i.metrics.memUsers.Dec()
 	}
-	return nil
 }
 
 // mimirengineSnapshotDuty is the share of a head snapshot's time it works between its batches of series: it takes ten

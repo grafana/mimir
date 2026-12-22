@@ -72,8 +72,6 @@ func TestIngester_MimirEngineReplaysWhatTheRestoredHeadsMissAfterAnotherTenantFa
 			overrides := validation.NewOverrides(defaultLimitsTestConfig(), nil)
 			ingestersRing := createAndStartRing(t, cfg.IngesterRing.ToRingConfig())
 			first, _, partitionRing := createTestIngesterWithIngestStorage(t, &cfg, overrides, ingestersRing, nil, nil)
-			// The ingester fails to start: nothing else stops the subservice it watches.
-			t.Cleanup(first.mimirengineSnapshotService.StopAsync)
 			writer := ingest.NewWriter(cfg.IngestStorageConfig.KafkaConfig, log.NewNopLogger(), nil)
 			require.NoError(t, services.StartAndAwaitRunning(t.Context(), writer))
 			t.Cleanup(func() { require.NoError(t, services.StopAndAwaitTerminated(context.Background(), writer)) })

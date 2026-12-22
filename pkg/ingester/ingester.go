@@ -349,8 +349,6 @@ type Ingester struct {
 	statisticsService     services.Service
 	computeWorkerPool     *workerpool.Pool
 
-	mimirengineSnapshotService services.Service
-
 	// Mimir blocks storage.
 	tsdbsMtx sync.RWMutex
 	tsdbs    map[string]*userTSDB // tsdb sharded by userID
@@ -521,11 +519,7 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 
 	i.subservicesWatcher = services.NewFailureWatcher()
 	i.subservicesWatcher.WatchService(i.lifecycler)
-	if cfg.BlocksStorageConfig.TSDB.Engine == mimir_tsdb.EngineMimirEngine {
-		i.initMimirEngine()
-	} else {
-		i.initPrometheusEngine(registerer)
-	}
+	i.initEngine(registerer)
 
 	if cfg.ReadPathCPUUtilizationLimit > 0 || cfg.ReadPathMemoryUtilizationLimit > 0 {
 		i.utilizationBasedLimiter = limiter.NewUtilizationBasedLimiter(cfg.ReadPathCPUUtilizationLimit,
@@ -680,16 +674,15 @@ func (i *Ingester) starting(ctx context.Context) (err error) {
 
 			_ = services.StopAndAwaitTerminated(shutdownCtx, i.lifecycler)
 
-			// A service that fails or stops while starting never runs stopping(), which is what
-			// closes the TSDBs. The MimirEngine keeps its head only through the snapshot it
-			// writes on close, so an ingester stopped while replaying Kafka would otherwise replay
-			// from the retention period again at its next start.
-			if i.cfg.BlocksStorageConfig.TSDB.Engine == mimir_tsdb.EngineMimirEngine {
-				if i.ingestReader != nil {
-					_ = services.StopAndAwaitTerminated(shutdownCtx, i.ingestReader)
-				}
-				i.closeAllTSDB()
+			// Failed startup skips stopping(). Drain writers before closing the tenant databases.
+			if i.ingestReader != nil {
+				_ = services.StopAndAwaitTerminated(shutdownCtx, i.ingestReader)
 			}
+			if i.subservicesForPartitionReplay != nil {
+				i.subservicesForPartitionReplay.StopAsync()
+				_ = i.subservicesForPartitionReplay.AwaitStopped(shutdownCtx)
+			}
+			i.closeAllTSDB()
 		}
 	}()
 
@@ -709,10 +702,15 @@ func (i *Ingester) starting(ctx context.Context) (err error) {
 		i.setPrepareShutdown()
 	}
 
-	if err := i.openExistingTSDB(ctx); err != nil {
-		// Try to rollback and close opened TSDBs before halting the ingester.
-		i.closeAllTSDB()
-
+	replay, _ := i.engineFactory.(checkpointReplay)
+	err = i.openExistingTSDB(ctx)
+	if err == nil && replay != nil {
+		err = replay.prepareReplay(i)
+	}
+	if err != nil {
+		if replay != nil {
+			replay.abandonUnreplayedHeads(i)
+		}
 		return errors.Wrap(err, "opening existing TSDBs")
 	}
 
@@ -736,9 +734,14 @@ func (i *Ingester) starting(ctx context.Context) (err error) {
 	// Start the following services before starting the ingest storage reader, in order to have them
 	// running while replaying the partition (if ingest storage is enabled).
 	replayServices := []services.Service{i.compactionService, i.metricsUpdaterService, i.metadataPurgerService}
-	// Snapshots during the replay too: an ingester that crashes while replaying then resumes from them.
-	if i.mimirengineSnapshotService != nil {
-		replayServices = append(replayServices, i.mimirengineSnapshotService)
+	var afterReplay func(context.Context) error
+	if replay != nil {
+		svc, done := replay.newReplayService(i)
+		if svc != nil {
+			i.subservicesWatcher.WatchService(svc)
+			replayServices = append(replayServices, svc)
+		}
+		afterReplay = done
 	}
 	i.subservicesForPartitionReplay, err = createManagerThenStartAndAwaitHealthy(ctx, replayServices...)
 	if err != nil {
@@ -752,11 +755,9 @@ func (i *Ingester) starting(ctx context.Context) (err error) {
 		if err := services.StartAndAwaitRunning(ctx, i.ingestReader); err != nil {
 			return errors.Wrap(err, "failed to start partition reader")
 		}
-		if i.mimirengineSnapshotService != nil {
-			// A clean-shutdown snapshot is consumed during restore. Write a reusable checkpoint
-			// before becoming active so a crash can recover even before the first periodic round.
-			if err := i.snapshotMimirEngineHeads(ctx, 0); err != nil {
-				return errors.Wrap(err, "failed to checkpoint MimirEngine after Kafka replay")
+		if afterReplay != nil {
+			if err := afterReplay(ctx); err != nil {
+				return err
 			}
 		}
 	}

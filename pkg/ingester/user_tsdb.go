@@ -146,8 +146,6 @@ type userTSDB struct {
 
 	requiresOwnedSeriesUpdate atomic.String // Non-empty string means that we need to recompute "owned series" for the user. Value will be used in the log message.
 
-	seriesDeleted atomic.Bool
-
 	pendingNonOwnedRefsMtx sync.Mutex
 	// pendingNonOwnedRefs maps each ref that the last computeOwnedSeries call(s) found to be
 	// non-owned to the timestamp at which it was first observed as non-owned. The compaction
@@ -235,12 +233,14 @@ func (u *userTSDB) setClosingState() {
 // updateLastSeriesRemoval sets the last series removal to now when the head removed series since the last call.
 // Call it after each compaction completes, because the head removes postings after it calls PostDeletion.
 // Only the compaction goroutine calls it, thus no PostDeletion call can occur between the load and the reset.
-func (u *userTSDB) updateLastSeriesRemoval() {
+func (u *userTSDB) updateLastSeriesRemoval() bool {
 	if u.pendingSeriesRemovals.Load() > 0 {
 		// Store the time before the reset. Thus labelChurn always sees a pending removal or a new time.
 		u.lastSeriesRemovalMs.Store(time.Now().UnixMilli())
 		u.pendingSeriesRemovals.Store(0)
+		return true
 	}
+	return false
 }
 
 // compactHead triggers a forced compaction of the TSDB Head. This function compacts the in-order Head
@@ -464,12 +464,7 @@ func (u *userTSDB) ownedSeriesState() ownedSeriesState {
 }
 
 func (u *userTSDB) getAndClearReasonForRecomputeOwnedSeries() string {
-	deleted := u.seriesDeleted.Swap(false)
-	reason := u.requiresOwnedSeriesUpdate.Swap("")
-	if reason == "" && deleted {
-		return recomputeOwnedSeriesReasonCompaction
-	}
-	return reason
+	return u.requiresOwnedSeriesUpdate.Swap("")
 }
 
 func (u *userTSDB) triggerRecomputeOwnedSeries(reason string) {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/ring"
+	"github.com/grafana/dskit/services"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -22,10 +23,27 @@ import (
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	mimir_storage "github.com/grafana/mimir/pkg/storage"
+	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 	util_log "github.com/grafana/mimir/pkg/util/log"
 	"github.com/grafana/mimir/pkg/util/validation"
 	"github.com/grafana/mimir/pkg/util/workerpool"
 )
+
+// The Kafka reader needs the factory before any tenant opens.
+func (i *Ingester) initEngine(registerer prometheus.Registerer) {
+	if i.cfg.BlocksStorageConfig.TSDB.Engine == mimir_tsdb.EngineMimirEngine {
+		i.initMimirEngine()
+	} else {
+		i.initPrometheusEngine(registerer)
+	}
+}
+
+// Engines that rewind Kafka offsets must recover all tenants before starting the reader.
+type checkpointReplay interface {
+	prepareReplay(*Ingester) error
+	abandonUnreplayedHeads(*Ingester)
+	newReplayService(*Ingester) (service services.Service, afterReplay func(context.Context) error)
+}
 
 type tenantEngineFactory interface {
 	// SupportsDirectIngest lets the Kafka reader select record delivery before opening tenant databases.
@@ -34,16 +52,16 @@ type tenantEngineFactory interface {
 }
 
 type tenantEngineOpenOptions struct {
-	computeWorkerPool  *workerpool.Pool
-	costTracker        *costattribution.ActiveSeriesTracker
-	userDB             *userTSDB
-	dir                string
-	logger             log.Logger
-	registry           prometheus.Registerer
-	tsdb               *tsdb.Options
-	bucket             objstore.Bucket
-	limits             *validation.Overrides
-	checkpointOnCreate bool
+	computeWorkerPool *workerpool.Pool
+	costTracker       *costattribution.ActiveSeriesTracker
+	userDB            *userTSDB
+	dir               string
+	logger            log.Logger
+	registry          prometheus.Registerer
+	tsdb              *tsdb.Options
+	bucket            objstore.Bucket
+	limits            *validation.Overrides
+	newTenant         bool
 }
 
 type tenantEngine interface {

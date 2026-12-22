@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/antithesishq/antithesis-sdk-go/assert"
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/concurrency"
 	"github.com/grafana/dskit/services"
@@ -334,6 +333,12 @@ func (i *Ingester) timeToNextZoneAwareCompaction(now time.Time, zones []string) 
 func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompactionMaxTime int64, allowed *util.AllowList) {
 	defer i.metrics.resetForcedCompactions()
 
+	// A full flush can advance the minimum accepted timestamp past samples still waiting in Kafka.
+	idleTimeout := i.compactionIdleTimeout
+	if _, rewinds := i.engineFactory.(checkpointReplay); rewinds && i.State() == services.Starting {
+		idleTimeout = 0
+	}
+
 	_ = concurrency.ForEachUser(ctx, i.getTSDBUsers(), i.cfg.BlocksStorageConfig.TSDB.HeadCompactionConcurrency, func(_ context.Context, userID string) error {
 		if !allowed.IsAllowed(userID) {
 			return nil
@@ -356,15 +361,6 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 
 		minTimeBefore := userDB.Head().TimeBounds().MinTime
 
-		idle := i.compactionIdleTimeout > 0 && userDB.isIdle(time.Now(), i.compactionIdleTimeout)
-		if _, ok := userDB.engine().(mimirengineEngine); ok && idle && !force && i.State() == services.Starting {
-			// A MimirEngine head restored from a checkpoint misses the records after the checkpoint's offset until
-			// the startup replay brings them back. Flushing it would make it reject the replayed samples older than
-			// its max time as out of bounds, even those in order for their series.
-			assert.Reachable("an ingester skipped the idle compaction of a MimirEngine head while starting", map[string]any{"user": userID})
-			idle = false
-		}
-
 		reason := ""
 		switch {
 		case force:
@@ -373,7 +369,7 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 			err = userDB.compactHead(forcedCompactionMaxTime)
 			i.metrics.decreaseForcedCompactions()
 
-		case idle:
+		case idleTimeout > 0 && userDB.isIdle(time.Now(), idleTimeout):
 			reason = "idle"
 			level.Info(i.logger).Log("msg", "TSDB is idle, forcing compaction", "user", userID)
 
@@ -402,7 +398,7 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 			reason = "regular"
 			err = userDB.Compact()
 		}
-		userDB.updateLastSeriesRemoval()
+		removed := userDB.updateLastSeriesRemoval()
 
 		if err != nil {
 			i.metrics.compactionsFailed.Inc()
@@ -413,9 +409,8 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 
 		minTimeAfter := userDB.Head().TimeBounds().MinTime
 
-		// If head was compacted, its MinTime has changed. We need to recalculate series owned by this ingester,
-		// because in-memory series are removed during compaction.
-		if minTimeBefore != minTimeAfter {
+		// Idle eviction can remove series without advancing the head's minimum timestamp.
+		if removed || minTimeBefore != minTimeAfter {
 			r := recomputeOwnedSeriesReasonCompaction
 			if force && forcedCompactionMaxTime != math.MaxInt64 {
 				r = recomputeOwnedSeriesReasonEarlyCompaction

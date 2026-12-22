@@ -170,7 +170,7 @@ func TestIngester_MimirEngineRestartsWithTenantOpenedAfterSnapshotRound(t *testi
 	require.Equal(t, int64(40), offset)
 	require.Equal(t, uint64(1), after.getTSDB("existing-tenant").Head().NumSeries())
 	fresh := after.getTSDB("new-tenant")
-	require.JSONEq(t, `{"kafka-offset.json":60}`, string(restoredCheckpoint(fresh.db)))
+	require.JSONEq(t, `{"kafka-offset.json":60}`, string(fresh.db.(mimirengineEngine).RestoredCheckpoint()))
 	require.Zero(t, fresh.Head().NumSeries())
 	push(after, "new-tenant") // Replay the write that followed the empty checkpoint.
 	require.Equal(t, uint64(1), fresh.Head().NumSeries())
@@ -251,7 +251,7 @@ func TestIngester_MimirEngineCheckpointsAfterStartupReplay(t *testing.T) {
 
 	db := restarted.getTSDB(userID)
 	require.NotNil(t, db)
-	require.JSONEq(t, `{"kafka-offset.json":1}`, string(restoredCheckpoint(db.db)), "the checkpoint records the offset the replay consumed to")
+	require.JSONEq(t, `{"kafka-offset.json":1}`, string(db.db.(mimirengineEngine).RestoredCheckpoint()), "the checkpoint records the offset the replay consumed to")
 	require.Equal(t, uint64(2), db.Head().NumSeries(), "the checkpoint includes the replayed series")
 	offset, ok := ingest.ReadOffsetFile(filepath.Join(crashDir, offsetFile), restarted.ingestPartitionID, restarted.logger)
 	require.True(t, ok, "the recovered head should keep a Kafka resume offset")
@@ -814,7 +814,7 @@ func TestIngester_MimirEngineCheckpointsTheReplayedOffsetAfterAnUncleanShutdown(
 
 	db := restarted.getTSDB(userID)
 	require.NotNil(t, db)
-	require.JSONEq(t, `{"kafka-offset.json":1}`, string(restoredCheckpoint(db.db)), "the checkpoint records the replayed offset")
+	require.JSONEq(t, `{"kafka-offset.json":1}`, string(db.db.(mimirengineEngine).RestoredCheckpoint()), "the checkpoint records the replayed offset")
 }
 
 // A head restored from a checkpoint misses the records after its offset until the startup replay brings them back, and
@@ -884,7 +884,7 @@ func TestIngester_MimirEngineKeepsTheSamplesReplayedAfterACheckpointWhenTheResto
 
 	db := ingester.getTSDB(userID)
 	require.NotNil(t, db)
-	require.JSONEq(t, `{"kafka-offset.json":0}`, string(restoredCheckpoint(db.db)))
+	require.JSONEq(t, `{"kafka-offset.json":0}`, string(db.db.(mimirengineEngine).RestoredCheckpoint()))
 	require.True(t, db.isIdle(time.Now(), ingester.compactionIdleTimeout), "the restored head is idle")
 	require.Equal(t, services.Starting, ingester.State())
 	ingester.compactBlocks(t.Context(), false, 0, nil)
