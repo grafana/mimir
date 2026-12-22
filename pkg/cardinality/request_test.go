@@ -72,6 +72,63 @@ func TestLabelNamesRequest_String(t *testing.T) {
 	}
 
 	assert.Equal(t, "first=\"1\"\x01second!=\"2\"\x00active\x00100", req.String())
+
+	readCompartment := 2
+	req.ReadCompartment = &readCompartment
+	assert.Equal(t, "first=\"1\"\x01second!=\"2\"\x00active\x00100\x002", req.String())
+}
+
+func TestDecodeReadCompartment(t *testing.T) {
+	readCompartment := 3
+
+	for name, tc := range map[string]struct {
+		params        url.Values
+		expected      *int
+		expectedError string
+	}{
+		"not set": {
+			params:   url.Values{},
+			expected: nil,
+		},
+		"valid": {
+			params:   url.Values{"read_compartment": []string{"3"}},
+			expected: &readCompartment,
+		},
+		"not a number": {
+			params:        url.Values{"read_compartment": []string{"foo"}},
+			expectedError: "invalid 'read_compartment' param 'foo'",
+		},
+		"negative": {
+			params:        url.Values{"read_compartment": []string{"-1"}},
+			expectedError: "'read_compartment' param cannot be less than '0'",
+		},
+		"multiple": {
+			params:        url.Values{"read_compartment": []string{"1", "2"}},
+			expectedError: "multiple 'read_compartment' params are not allowed",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			labelNamesReq, err := DecodeLabelNamesRequestFromValues(tc.params)
+			if tc.expectedError != "" {
+				require.EqualError(t, err, tc.expectedError)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tc.expected, labelNamesReq.ReadCompartment)
+			}
+
+			labelValuesParams := url.Values{"label_names[]": []string{"foo"}}
+			for k, v := range tc.params {
+				labelValuesParams[k] = v
+			}
+			labelValuesReq, err := DecodeLabelValuesRequestFromValues(labelValuesParams)
+			if tc.expectedError != "" {
+				require.EqualError(t, err, tc.expectedError)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tc.expected, labelValuesReq.ReadCompartment)
+			}
+		})
+	}
 }
 
 func TestDecodeLabelValuesRequest(t *testing.T) {
@@ -135,6 +192,10 @@ func TestLabelValuesRequest_String(t *testing.T) {
 	}
 
 	assert.Equal(t, "foo\x01bar\x00first=\"1\"\x01second!=\"2\"\x00active\x00100", req.String())
+
+	readCompartment := 2
+	req.ReadCompartment = &readCompartment
+	assert.Equal(t, "foo\x01bar\x00first=\"1\"\x01second!=\"2\"\x00active\x00100\x002", req.String())
 }
 
 func TestActiveSeriesRequest_String(t *testing.T) {

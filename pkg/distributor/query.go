@@ -10,11 +10,13 @@ package distributor
 import (
 	"context"
 	"io"
+	"net/http"
 	"slices"
 	"time"
 
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/cancellation"
+	"github.com/grafana/dskit/httpgrpc"
 	"github.com/grafana/dskit/instrument"
 	"github.com/grafana/dskit/ring"
 	"github.com/grafana/dskit/tenant"
@@ -24,6 +26,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/grafana/mimir/pkg/compartments"
 	ingester_client "github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/querier/stats"
@@ -125,11 +128,26 @@ func (d *Distributor) QueryStream(ctx context.Context, queryMetrics *stats.Query
 // that must be queried for a read operation. from and to are the time range of the query. A query without
 // a time range passes model.Earliest and model.Latest. now is the current time.
 //
+// If the context restricts the query to a read compartment (see compartments.ContextWithReadCompartment),
+// only that read compartment is queried.
+//
 // If multiple ring.ReplicationSets are returned, each must be queried separately, and results merged.
 func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, from, to model.Time, now time.Time, matchers []*labels.Matcher) ([]ring.ReplicationSet, error) {
 	userID, err := tenant.TenantID(ctx)
 	if err != nil {
 		return nil, err
+	}
+
+	readCompartment, querySingleCompartment := compartments.ReadCompartmentFromContext(ctx)
+	if querySingleCompartment {
+		// When compartments are disabled, all series are in the only read compartment, 0.
+		numCompartments := 1
+		if d.cfg.Compartments.Enabled {
+			numCompartments = d.cfg.Compartments.Read.NumCompartments
+		}
+		if readCompartment >= numCompartments {
+			return nil, httpgrpc.Errorf(http.StatusBadRequest, "read compartment %d is out of range [0, %d)", readCompartment, numCompartments)
+		}
 	}
 
 	if d.cfg.IngestStorageConfig.Enabled {
@@ -145,7 +163,12 @@ func (d *Distributor) getIngesterReplicationSetsForQuery(ctx context.Context, fr
 
 		// When compartments are enabled, try to restrict the pool of compartments that need to be queried.
 		if d.cfg.Compartments.Enabled {
-			targets := d.readCompartmentsForQuery(userID, from, to, lookbackPeriod, now, matchers)
+			var targets []int
+			if querySingleCompartment {
+				targets = []int{readCompartment}
+			} else {
+				targets = d.readCompartmentsForQuery(userID, from, to, lookbackPeriod, now, matchers)
+			}
 			var replicationSets []ring.ReplicationSet
 
 			for _, c := range targets {

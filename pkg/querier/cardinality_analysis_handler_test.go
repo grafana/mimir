@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/cardinality"
+	"github.com/grafana/mimir/pkg/compartments"
 	pkg_distributor "github.com/grafana/mimir/pkg/distributor"
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/querier/api"
@@ -123,6 +124,90 @@ func TestLabelNamesCardinalityHandler_MatchersTest(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, recorder.Result().StatusCode, "unexpected error %v", string(bodyContent))
 			distributor.AssertCalled(t, "LabelNamesAndValues", mock.Anything, data.expectedMatchers, cardinality.InMemoryMethod)
+		})
+	}
+}
+
+func TestCardinalityHandlers_ReadCompartment(t *testing.T) {
+	hasReadCompartment := func(expectedReadCompartment int, expectedSet bool) any {
+		return mock.MatchedBy(func(ctx context.Context) bool {
+			readCompartment, ok := compartments.ReadCompartmentFromContext(ctx)
+			return ok == expectedSet && readCompartment == expectedReadCompartment
+		})
+	}
+
+	for name, tc := range map[string]struct {
+		query                   string
+		header                  string
+		expectedStatus          int
+		expectedReadCompartment int
+		expectedSet             bool
+		expectedEcho            string
+	}{
+		"without read compartment": {
+			expectedStatus: http.StatusOK,
+		},
+		"read_compartment param without the header is ignored": {
+			query:          "&read_compartment=1",
+			expectedStatus: http.StatusOK,
+		},
+		"read compartment header": {
+			header:                  "1",
+			expectedStatus:          http.StatusOK,
+			expectedReadCompartment: 1,
+			expectedSet:             true,
+			expectedEcho:            "1",
+		},
+		"invalid read compartment header": {
+			header:         "foo",
+			expectedStatus: http.StatusBadRequest,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := user.InjectOrgID(t.Context(), "team-a")
+
+			for endpoint, setup := range map[string]struct {
+				handler func(Distributor, *validation.Overrides) http.Handler
+				query   string
+				mock    func(*mockDistributor)
+			}{
+				"label names": {
+					handler: LabelNamesCardinalityHandler,
+					query:   "limit=1",
+					mock: func(d *mockDistributor) {
+						d.On("LabelNamesAndValues", hasReadCompartment(tc.expectedReadCompartment, tc.expectedSet), mock.Anything, mock.Anything).Return(&client.LabelNamesAndValuesResponse{}, nil)
+					},
+				},
+				"label values": {
+					handler: LabelValuesCardinalityHandler,
+					query:   "label_names[]=foo",
+					mock: func(d *mockDistributor) {
+						d.On("LabelValuesCardinality", hasReadCompartment(tc.expectedReadCompartment, tc.expectedSet), mock.Anything, mock.Anything, mock.Anything).Return(uint64(0), &client.LabelValuesCardinalityResponse{}, nil)
+					},
+				},
+			} {
+				t.Run(endpoint, func(t *testing.T) {
+					distributor := &mockDistributor{}
+					if tc.expectedStatus == http.StatusOK {
+						setup.mock(distributor)
+					}
+					handler := createEnabledHandler(t, setup.handler, distributor)
+
+					request, err := http.NewRequestWithContext(ctx, "GET", "/ignored-url?"+setup.query+tc.query, http.NoBody)
+					require.NoError(t, err)
+					if tc.header != "" {
+						request.Header.Set(api.ReadCompartmentIDHeader, tc.header)
+					}
+					recorder := httptest.NewRecorder()
+					handler.ServeHTTP(recorder, request)
+
+					require.Equal(t, tc.expectedStatus, recorder.Result().StatusCode)
+					if tc.expectedStatus == http.StatusOK {
+						assert.Equal(t, tc.expectedEcho, recorder.Result().Header.Get(api.ReadCompartmentIDHeader))
+					}
+					distributor.AssertExpectations(t)
+				})
+			}
 		})
 	}
 }
