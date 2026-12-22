@@ -6,13 +6,16 @@ import (
 	"context"
 	"testing"
 
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/util/annotations"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/pkg/storage/series"
 	"github.com/grafana/mimir/pkg/streaminglabelvalues"
+	"github.com/grafana/mimir/pkg/util/limiter"
 )
 
 // passThroughQuerier satisfies storage.Querier and mimirSearcher. The search
@@ -62,6 +65,72 @@ func (n *nonSearcherQuerier) LabelNames(_ context.Context, _ *storage.LabelHints
 	return nil, nil, nil
 }
 func (n *nonSearcherQuerier) Close() error { return nil }
+
+// chargingQuerier charges the labels of every series it returns to the memory tracker in the context,
+// like the ingester and store-gateway clients do when series arrive.
+type chargingQuerier struct {
+	storage.Querier
+	series []storage.Series
+}
+
+func (c *chargingQuerier) Select(ctx context.Context, _ bool, _ *storage.SelectHints, _ ...*labels.Matcher) storage.SeriesSet {
+	tracker, err := limiter.MemoryConsumptionTrackerFromContext(ctx)
+	if err != nil {
+		return storage.ErrSeriesSet(err)
+	}
+	for _, s := range c.series {
+		if err := tracker.IncreaseMemoryConsumptionForLabels(s.Labels()); err != nil {
+			return storage.ErrSeriesSet(err)
+		}
+	}
+	return series.NewConcreteSeriesSetFromUnsortedSeries(c.series)
+}
+
+func TestMemoryTrackingQuerier_Select(t *testing.T) {
+	seriesLabels := []labels.Labels{
+		labels.FromStrings(model.MetricNameLabel, "metric_a", "job", "a"),
+		labels.FromStrings(model.MetricNameLabel, "metric_b", "job", "b"),
+	}
+	var inputSeries []storage.Series
+	var totalLabelsBytes uint64
+	for _, l := range seriesLabels {
+		inputSeries = append(inputSeries, series.NewConcreteSeries(l, nil, nil))
+		totalLabelsBytes += l.ByteSize()
+	}
+
+	tests := map[string]struct {
+		prepareCtx           func(context.Context) context.Context
+		expectedBytesAtClose uint64
+	}{
+		"should release the labels memory as each series is read": {
+			prepareCtx:           func(ctx context.Context) context.Context { return ctx },
+			expectedBytesAtClose: 0,
+		},
+		"should keep the labels memory charged when the caller retains the series labels": {
+			prepareCtx:           limiter.ContextWithCallerRetainsSeriesLabels,
+			expectedBytesAtClose: totalLabelsBytes,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			tracker := limiter.NewUnlimitedMemoryConsumptionTracker(t.Context())
+			ctx := limiter.AddMemoryTrackerToContext(tc.prepareCtx(t.Context()), tracker)
+			q := &memoryTrackingQuerier{inner: &chargingQuerier{series: inputSeries}, metrics: limiter.NewSeriesDeduplicatorMetrics(nil)}
+
+			set := q.Select(ctx, false, nil)
+			var got []labels.Labels
+			for set.Next() {
+				got = append(got, set.At().Labels())
+			}
+			require.NoError(t, set.Err())
+			require.Equal(t, seriesLabels, got)
+
+			require.Equal(t, tc.expectedBytesAtClose, tracker.CurrentEstimatedMemoryConsumptionBytes())
+			require.Equal(t, totalLabelsBytes, tracker.PeakEstimatedMemoryConsumptionBytes())
+		})
+	}
+}
 
 func TestMemoryTrackingQuerier_SearchLabelNames_PassesThrough(t *testing.T) {
 	inner := &passThroughQuerier{searchNamesResults: []storage.SearchResult{{Value: "foo", Score: 1.0}}}

@@ -576,7 +576,7 @@ func (t *Mimir) initQueryable() (serv services.Service, err error) {
 	registerer := prometheus.WrapRegistererWith(querierEngine, t.Registerer)
 
 	// Create a querier queryable and PromQL engine
-	t.QuerierQueryable, t.ExemplarQueryable, t.QuerierEngine, t.QuerierStreamingEngine, err = querier.New(
+	t.QuerierQueryable, t.ExemplarQueryable, t.QuerierEngine, t.QuerierStreamingEngine, t.QuerierMemoryTrackerFactory, err = querier.New(
 		t.Cfg.Querier,
 		t.Overrides,
 		t.Distributor,
@@ -745,6 +745,8 @@ func (t *Mimir) initQuerier() (serv services.Service, err error) {
 		util_log.Logger,
 		t.Overrides,
 		extractor,
+		t.QuerierMemoryTrackerFactory,
+		t.QueryLimitsProvider,
 	)
 
 	if t.Cfg.LabelAccessControlEnabled {
@@ -1363,7 +1365,7 @@ func (t *Mimir) initRuler() (serv services.Service, err error) {
 		// TODO: Consider wrapping logger to differentiate from querier module logger
 		rulerRegisterer := prometheus.WrapRegistererWith(rulerEngine, t.Registerer)
 
-		queryable, _, eng, _, err := querier.New(
+		queryable, _, eng, _, _, err := querier.New(
 			t.Cfg.Querier,
 			t.Overrides,
 			t.Distributor,
