@@ -146,6 +146,8 @@ type userTSDB struct {
 
 	requiresOwnedSeriesUpdate atomic.String // Non-empty string means that we need to recompute "owned series" for the user. Value will be used in the log message.
 
+	seriesDeleted atomic.Bool
+
 	pendingNonOwnedRefsMtx sync.Mutex
 	// pendingNonOwnedRefs maps each ref that the last computeOwnedSeries call(s) found to be
 	// non-owned to the timestamp at which it was first observed as non-owned. The compaction
@@ -462,7 +464,12 @@ func (u *userTSDB) ownedSeriesState() ownedSeriesState {
 }
 
 func (u *userTSDB) getAndClearReasonForRecomputeOwnedSeries() string {
-	return u.requiresOwnedSeriesUpdate.Swap("")
+	deleted := u.seriesDeleted.Swap(false)
+	reason := u.requiresOwnedSeriesUpdate.Swap("")
+	if reason == "" && deleted {
+		return recomputeOwnedSeriesReasonCompaction
+	}
+	return reason
 }
 
 func (u *userTSDB) triggerRecomputeOwnedSeries(reason string) {

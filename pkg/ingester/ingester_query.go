@@ -575,6 +575,28 @@ func putChunkSeriesNode(sn *chunkSeriesNode) {
 	chunkSeriesNodePool.Put(sn)
 }
 
+type streamingQuerier interface {
+	// QueryStream selects the series, in label order, and sends them as response messages through send: the series
+	// batches, ended by one that says so, and then the chunk batches, cut as batching says.
+	QueryStream(ctx context.Context, hints *storage.SelectHints, matchers []*labels.Matcher, batching streamBatching, send func(*client.QueryStreamResponse) error) (streamStats, error)
+}
+
+// streamBatching is how a streamed response is cut into messages.
+type streamBatching struct {
+	// How many series a message of series has.
+	SeriesBatchSize int
+	// How many series a message of chunks has at most, and how many bytes: a series whose chunks would take the message
+	// over starts the next one.
+	ChunksBatchSize         uint64
+	ChunksBatchMessageBytes int
+}
+
+// labelAdapterSeries is a series that gives its labels as they are sent, which an engine that stores them another way can
+// do without building Prometheus labels first.
+type labelAdapterSeries interface {
+	LabelAdapters() []mimirpb.LabelAdapter
+}
+
 func sendStreamingQuerySeries(ctx context.Context, q storage.ChunkQuerier, hints *storage.SelectHints, matchers []*labels.Matcher, stream client.Ingester_QueryStreamServer) (*chunkSeriesNode, int, error) {
 	// Series must be sorted so that they can be read by the querier in the order the PromQL engine expects.
 	ss := q.Select(ctx, true, hints, matchers...)
@@ -612,9 +634,15 @@ func sendStreamingQuerySeries(ctx context.Context, q storage.ChunkQuerier, hints
 			return nil, 0, errors.Wrap(err, "getting ChunkSeries chunk count")
 		}
 
-		lbls := cs.Labels()
+		// An engine may give the labels as they are sent, without building Prometheus labels to convert.
+		var adapters []mimirpb.LabelAdapter
+		if adapted, ok := cs.(labelAdapterSeries); ok {
+			adapters = adapted.LabelAdapters()
+		} else {
+			adapters = mimirpb.FromLabelsToLabelAdapters(cs.Labels())
+		}
 		seriesInBatch = append(seriesInBatch, client.QueryStreamSeries{
-			Labels:     mimirpb.FromLabelsToLabelAdapters(lbls),
+			Labels:     adapters,
 			ChunkCount: int64(chunkCount),
 		})
 
