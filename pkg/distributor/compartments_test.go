@@ -3,6 +3,7 @@
 package distributor
 
 import (
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -11,6 +12,9 @@ import (
 
 	"github.com/grafana/dskit/tenant"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
+	"github.com/prometheus/prometheus/util/teststorage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -234,25 +238,27 @@ func TestSplitSeriesByReadCompartment(t *testing.T) {
 			},
 			expectedSeries: []seriesItems{
 				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment}},
-				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment + 1}},
 				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo2}},
+				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment + 1}},
 				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo2 + 1}},
 				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo3}},
 			},
-			expectedCompartments: []int{0, 0, 1, 1, 2},
+			expectedCompartments: []int{0, 1, 0, 1, 2},
 			expectedSplitSeries:  2,
 		},
-		"the parts of a series are appended after the other series": {
+		"the parts of a series are directly after the series, between the other series": {
 			series: []seriesItems{
-				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment, migrationTo2}},
 				{metricName: stayingMetric, sampleTimestamps: []int64{with1ReadCompartment}},
+				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment, migrationTo2}},
+				{metricName: stayingMetric, sampleTimestamps: []int64{with1ReadCompartment + 1}},
 			},
 			expectedSeries: []seriesItems{
-				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment}},
 				{metricName: stayingMetric, sampleTimestamps: []int64{with1ReadCompartment}},
+				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment}},
 				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo2}},
+				{metricName: stayingMetric, sampleTimestamps: []int64{with1ReadCompartment + 1}},
 			},
-			expectedCompartments: []int{0, 0, 1},
+			expectedCompartments: []int{0, 0, 1, 0},
 			expectedSplitSeries:  1,
 		},
 	}
@@ -297,6 +303,70 @@ func TestSplitSeriesByReadCompartment(t *testing.T) {
 			}
 			assert.Equal(t, expectedSeries, actualSeries)
 		})
+	}
+}
+
+// The ingesters append the samples of a request in the order of the request. With the default out-of-order
+// time window of 0, TSDB silently drops a sample that is older than a previous sample of the same series.
+// So the split must keep the order of the samples of all the series with the same labels, also when it
+// splits only some of these series.
+func TestSplitSeriesByReadCompartment_KeepsSampleOrderOfSeriesWithSameLabels(t *testing.T) {
+	const userID = "user-1"
+	migrationTo2Start := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
+	routers := compartmentsTestEpochRouters(migrationTo2Start)
+	// The series moves from read compartment 0 to read compartment 1 at migrationTo2Start.
+	seriesLabels := []string{model.MetricNameLabel, compartmentsTestMetricName(t, userID, 1, 2)}
+
+	// A counter restarts 12 seconds after migrationTo2Start. The OTLP conversion makes one series for each
+	// created timestamp, so the request has two series with the same labels. Only the first series has
+	// samples in two compartment epochs, so only the first series is split.
+	var (
+		beforeMigration = mimirpb.Sample{TimestampMs: migrationTo2Start.Add(-5 * time.Second).UnixMilli(), Value: 100}
+		beforeRestart   = mimirpb.Sample{TimestampMs: migrationTo2Start.Add(10 * time.Second).UnixMilli(), Value: 110}
+		afterRestart    = mimirpb.Sample{TimestampMs: migrationTo2Start.Add(25 * time.Second).UnixMilli(), Value: 5}
+	)
+	req := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{
+		makeTimeseriesWithCT(seriesLabels, []mimirpb.Sample{beforeMigration, beforeRestart}, migrationTo2Start.Add(-time.Minute).UnixMilli()),
+		makeTimeseriesWithCT(seriesLabels, []mimirpb.Sample{afterRestart}, migrationTo2Start.Add(12*time.Second).UnixMilli()),
+	}}
+	require.Equal(t, 1, splitSeriesByReadCompartment(routers, userID, req))
+
+	expectedSamples := [][]mimirpb.Sample{
+		0: {beforeMigration},
+		1: {beforeRestart, afterRestart},
+	}
+	for compartment, expected := range expectedSamples {
+		// Like an ingester of the read compartment, append the samples in the order of the request. The test
+		// storage has an out-of-order time window of 0.
+		storage := teststorage.New(t)
+		app := storage.Appender(t.Context())
+		for _, ts := range req.Timeseries {
+			if seriesReadCompartment(routers, userID, ts.Labels, ts.Samples[0].TimestampMs) != compartment {
+				continue
+			}
+			for _, s := range ts.Samples {
+				_, err := app.Append(0, mimirpb.FromLabelAdaptersToLabels(ts.Labels), s.TimestampMs, s.Value)
+				require.NoError(t, err)
+			}
+		}
+		require.NoError(t, app.Commit())
+
+		querier, err := storage.Querier(math.MinInt64, math.MaxInt64)
+		require.NoError(t, err)
+		var actual []mimirpb.Sample
+		seriesSet := querier.Select(t.Context(), false, nil, labels.MustNewMatcher(labels.MatchEqual, seriesLabels[0], seriesLabels[1]))
+		for seriesSet.Next() {
+			it := seriesSet.At().Iterator(nil)
+			for it.Next() != chunkenc.ValNone {
+				timestamp, value := it.At()
+				actual = append(actual, mimirpb.Sample{TimestampMs: timestamp, Value: value})
+			}
+			require.NoError(t, it.Err())
+		}
+		require.NoError(t, seriesSet.Err())
+		require.NoError(t, querier.Close())
+
+		assert.Equal(t, expected, actual, "samples stored in read compartment %d", compartment)
 	}
 }
 
@@ -428,16 +498,20 @@ func BenchmarkSplitSeriesByReadCompartment(b *testing.B) {
 					continue
 				}
 
-				// Undo the split for the next iteration. Like the request cleanup, release the parts.
+				// Undo the split for the next iteration. Like the request cleanup, release the parts. Each
+				// part is directly after its original series.
 				b.StopTimer()
-				for i := numSeriesPerRequest; i < len(req.Timeseries); i++ {
-					mimirpb.ReusePreallocTimeseries(&req.Timeseries[i])
-				}
-				req.Timeseries = req.Timeseries[:numSeriesPerRequest]
-				for i := range req.Timeseries {
+				splitSeries := req.Timeseries
+				req.Timeseries = splitSeries[:0]
+				for i := range numSeriesPerRequest {
+					series := splitSeries[0]
+					splitSeries = splitSeries[1:]
 					if isCrossing(i) {
-						req.Timeseries[i].Samples = append(req.Timeseries[i].Samples[:0], crossingSamples...)
+						series.Samples = append(series.Samples[:0], crossingSamples...)
+						mimirpb.ReusePreallocTimeseries(&splitSeries[0])
+						splitSeries = splitSeries[1:]
 					}
+					req.Timeseries = append(req.Timeseries, series)
 				}
 				b.StartTimer()
 			}

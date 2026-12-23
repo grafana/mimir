@@ -40,8 +40,8 @@ func (ct *compartmentTokens) writeRequestIndexes(tokenIndexes []int) []int {
 // The original series keeps the items of the read compartment of its earliest timestamp, and its
 // created timestamp.
 // For each other read compartment, a copy of the series without the created timestamp gets the items
-// of that read compartment. The copies are appended to req.Timeseries. It returns the number of series
-// that it split.
+// of that read compartment. The copies are directly after the original series in req.Timeseries. It
+// returns the number of series that it split.
 //
 // TODO: A later optimization could route each series to its read compartment only once per request.
 // With compartments enabled, three steps currently route each series separately:
@@ -68,6 +68,16 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 		readCompartments      []int
 		readCompartmentsFound [compartments.MaxReadCompartments]bool
 		numSplitSeries        int
+	)
+
+	// timeseries is the new req.Timeseries, in which the parts of a split series are directly after that
+	// series. next is the index of the first series of req.Timeseries that is not in timeseries yet. parts
+	// has the parts of the current series. Inserting the parts into req.Timeseries instead would move all
+	// the later series again for each split series.
+	var (
+		timeseries []mimirpb.PreallocTimeseries
+		parts      []mimirpb.PreallocTimeseries
+		next       int
 	)
 
 	// Loop over the series that have timestamps in more than one compartment epochs.
@@ -131,9 +141,10 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 		}
 		numSplitSeries++
 
-		// For each other read compartment, append a copy of the series with only the items of that read
+		// For each other read compartment, make a copy of the series with only the items of that read
 		// compartment. Only the original series keeps the created timestamp, so only one read compartment
 		// gets it.
+		parts = parts[:0]
 		for _, c := range readCompartments {
 			if c == seriesCompartment {
 				continue
@@ -141,13 +152,27 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 			part := mimirpb.DeepCopyTimeseries(mimirpb.PreallocTimeseries{}, req.Timeseries[i], true, true)
 			part.CreatedTimestamp = 0
 			keepItemsOfReadCompartment(part.TimeSeries, c, compartmentAt)
-			req.Timeseries = append(req.Timeseries, part)
+			parts = append(parts, part)
 		}
 		// Keep only the items of the read compartment of the earliest timestamp in the original series.
 		// The removed items make the cached wire bytes of the original series incorrect, so clear them.
 		keepItemsOfReadCompartment(series, seriesCompartment, compartmentAt)
 		req.Timeseries[i].SamplesUpdated()
 		req.Timeseries[i].HistogramsUpdated()
+
+		// Put the parts directly after the original series. It would be simpler to append them to the end of
+		// the request, but that can lose samples. The request can have a later series with the same labels
+		// and newer samples, for example after a restart of an OTLP counter, and the parts would then be
+		// behind it. The ingesters append the samples in the order of the request. With the default
+		// out-of-order time window of 0, TSDB silently drops a sample that is older than a previous sample of
+		// the same series, so it would drop the samples of the parts.
+		// See TestSplitSeriesByReadCompartment_KeepsSampleOrderOfSeriesWithSameLabels.
+		timeseries = append(timeseries, req.Timeseries[next:i+1]...)
+		timeseries = append(timeseries, parts...)
+		next = i + 1
+	}
+	if numSplitSeries > 0 {
+		req.Timeseries = append(timeseries, req.Timeseries[next:]...)
 	}
 	return numSplitSeries
 }
