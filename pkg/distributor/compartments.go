@@ -39,7 +39,8 @@ func (ct *compartmentTokens) writeRequestIndexes(tokenIndexes []int) []int {
 // with timestamps in compartment epochs that route the series to different read compartments. The
 // series keeps the items of the read compartment of its earliest timestamp, and its created timestamp.
 // For each other read compartment, a copy of the series without the created timestamp gets the items
-// of that read compartment. The copies are appended to req.Timeseries.
+// of that read compartment. The copies are appended to req.Timeseries. It returns the number of series
+// that it split.
 //
 // TODO: A later optimization could route each series to its read compartment only once per request.
 // With compartments enabled, three steps currently route each series separately:
@@ -55,16 +56,17 @@ func (ct *compartmentTokens) writeRequestIndexes(tokenIndexes []int) []int {
 // compartments instead of routing the series. The Kafka grouping could also use the series count of
 // each read compartment to allocate its slices with the exact size. The optimization would remove the
 // repeated label scans, hashes and binary searches. All the steps would use the same routers snapshot.
-func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID string, req *mimirpb.WriteRequest) {
+func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID string, req *mimirpb.WriteRequest) int {
 	// With one compartment epoch, all the timestamps route a series to the same read compartment.
 	if routers.NumEpochs() <= 1 {
-		return
+		return 0
 	}
 
 	// readCompartments and readCompartmentsFound together form a set of the read compartments of a series.
 	var (
 		readCompartments      []int
 		readCompartmentsFound [compartments.MaxReadCompartments]bool
+		numSplitSeries        int
 	)
 
 	// Loop over the series that have timestamps in more than one compartment epochs.
@@ -126,6 +128,7 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 		if len(readCompartments) <= 1 {
 			continue
 		}
+		numSplitSeries++
 
 		// For each other read compartment, append a copy of the series with only the items of that read
 		// compartment. Only the original series keeps the created timestamp, so only one read compartment
@@ -145,6 +148,7 @@ func splitSeriesByReadCompartment(routers *compartments.EpochRouters, userID str
 		req.Timeseries[i].SamplesUpdated()
 		req.Timeseries[i].HistogramsUpdated()
 	}
+	return numSplitSeries
 }
 
 // seriesInMoreThanOneCompartmentEpoch returns the indexes of the series of req that have samples,

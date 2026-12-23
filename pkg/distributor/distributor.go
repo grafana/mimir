@@ -165,6 +165,7 @@ type Distributor struct {
 	// Metrics
 	queryDuration                    *instrument.HistogramCollector
 	queryIngesterCompartmentsHit     prometheus.Histogram
+	compartmentSplitSeries           prometheus.Counter
 	receivedRequests                 *prometheus.CounterVec
 	receivedSamples                  *prometheus.CounterVec
 	receivedExemplars                *prometheus.CounterVec
@@ -866,6 +867,10 @@ func New(cfg Config, clientConfig ingester_client.Config, limits *validation.Ove
 				// cortex_querier_queries_storage_type_total ("ingester" / "store-gateway").
 				ConstLabels: prometheus.Labels{"storage": "ingester"},
 				Buckets:     prometheus.LinearBuckets(1, 1, cfg.Compartments.Read.NumCompartments),
+			})
+			d.compartmentSplitSeries = promauto.With(reg).NewCounter(prometheus.CounterOpts{
+				Name: "cortex_distributor_compartment_split_series_total",
+				Help: "The total number of series split because their samples, histograms or exemplars are in compartment epochs that route the series to different read compartments.",
 			})
 
 			// The writer's configured topic is the read-compartment template, which is not a real topic
@@ -1887,7 +1892,9 @@ func (d *Distributor) prePushSplitSeriesByReadCompartmentMiddleware(next PushFun
 			return err
 		}
 
-		splitSeriesByReadCompartment(d.compartmentRouters(), userID, req)
+		if numSplitSeries := splitSeriesByReadCompartment(d.compartmentRouters(), userID, req); numSplitSeries > 0 {
+			d.compartmentSplitSeries.Add(float64(numSplitSeries))
+		}
 		return next(ctx, pushReq)
 	})
 }

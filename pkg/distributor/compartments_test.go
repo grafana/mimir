@@ -168,6 +168,7 @@ func TestSplitSeriesByReadCompartment(t *testing.T) {
 		// expectedSeries is series when it is nil.
 		expectedSeries       []seriesItems
 		expectedCompartments []int
+		expectedSplitSeries  int
 	}{
 		"a series with all its timestamps in one compartment epoch is not split": {
 			series:               []seriesItems{{metricName: movingMetric, sampleTimestamps: []int64{with2ReadCompartments, with2ReadCompartments + 1}}},
@@ -206,6 +207,7 @@ func TestSplitSeriesByReadCompartment(t *testing.T) {
 				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo3}, exemplarTimestamps: []int64{migrationTo3 + 1}},
 			},
 			expectedCompartments: []int{0, 1, 2},
+			expectedSplitSeries:  1,
 		},
 		"the series keeps the read compartment of its earliest timestamp and its created timestamp": {
 			series: []seriesItems{{metricName: movingMetric, createdTimestamp: with1ReadCompartment - 1000, sampleTimestamps: []int64{migrationTo2, with1ReadCompartment}}},
@@ -214,6 +216,7 @@ func TestSplitSeriesByReadCompartment(t *testing.T) {
 				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo2}},
 			},
 			expectedCompartments: []int{0, 1},
+			expectedSplitSeries:  1,
 		},
 		"a part of a series can have only exemplars": {
 			series: []seriesItems{{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment}, exemplarTimestamps: []int64{migrationTo2}}},
@@ -222,6 +225,7 @@ func TestSplitSeriesByReadCompartment(t *testing.T) {
 				{metricName: movingMetric, exemplarTimestamps: []int64{migrationTo2}},
 			},
 			expectedCompartments: []int{0, 1},
+			expectedSplitSeries:  1,
 		},
 		"each series is split into the read compartments of its own timestamps": {
 			series: []seriesItems{
@@ -236,6 +240,7 @@ func TestSplitSeriesByReadCompartment(t *testing.T) {
 				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo3}},
 			},
 			expectedCompartments: []int{0, 0, 1, 1, 2},
+			expectedSplitSeries:  2,
 		},
 		"the parts of a series are appended after the other series": {
 			series: []seriesItems{
@@ -248,6 +253,7 @@ func TestSplitSeriesByReadCompartment(t *testing.T) {
 				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo2}},
 			},
 			expectedCompartments: []int{0, 0, 1},
+			expectedSplitSeries:  1,
 		},
 	}
 
@@ -264,7 +270,7 @@ func TestSplitSeriesByReadCompartment(t *testing.T) {
 			var unmarshalled mimirpb.PreallocWriteRequest
 			require.NoError(t, unmarshalled.Unmarshal(marshalled))
 
-			splitSeriesByReadCompartment(routers, userID, &unmarshalled.WriteRequest)
+			assert.Equal(t, testData.expectedSplitSeries, splitSeriesByReadCompartment(routers, userID, &unmarshalled.WriteRequest))
 
 			expectedSeries := testData.expectedSeries
 			if expectedSeries == nil {

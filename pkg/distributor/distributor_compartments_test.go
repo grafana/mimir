@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/grafana/dskit/grpcutil"
 	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -89,7 +91,7 @@ func TestDistributor_Push_Compartments_ShouldSplitSeriesByCompartmentEpochs(t *t
 	ctx := user.InjectOrgID(context.Background(), userID)
 
 	const numCompartments = 3
-	d, kafkaCluster, compartmentTopics := prepareCompartmentsTestDistributor(t, numCompartments)
+	d, kafkaCluster, compartmentTopics, reg := prepareCompartmentsTestDistributorWithActivePartitions(t, numCompartments, map[int][]int32{0: {0}, 1: {1}, 2: {2}})
 
 	// The compartment epoch with 3 read compartments starts at the last full hour, so it contains the
 	// current time.
@@ -123,6 +125,13 @@ func TestDistributor_Push_Compartments_ShouldSplitSeriesByCompartmentEpochs(t *t
 		assert.Equal(t, expectedSeries[compartment], series, "read compartment %d", compartment)
 		assert.Equal(t, expectedMetadata[compartment], metadata, "read compartment %d", compartment)
 	}
+
+	// The series is split once, into 3 parts.
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP cortex_distributor_compartment_split_series_total The total number of series split because their samples, histograms or exemplars are in compartment epochs that route the series to different read compartments.
+		# TYPE cortex_distributor_compartment_split_series_total counter
+		cortex_distributor_compartment_split_series_total 1
+	`), "cortex_distributor_compartment_split_series_total"))
 }
 
 func TestDistributor_Push_Compartments_ShouldNotWriteToEmptyCompartments(t *testing.T) {
