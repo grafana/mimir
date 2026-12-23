@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	promlabels "github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -50,6 +52,8 @@ func ShardsForSeriesLimit(maxSeries int) int {
 
 // EngineOptions are the per-tenant TSDB options of Mimir's ingester that the engine honours.
 type EngineOptions struct {
+	// Logger identifies the tenant itself. Nil is slog.Default.
+	Logger *slog.Logger
 	// Store shards, each with its own lock and chunk files; the ingester appends to a tenant from
 	// several goroutines at once.
 	Shards int
@@ -85,6 +89,7 @@ type EngineOptions struct {
 // writes a head snapshot that the next Open restores, and a start without one begins empty. Checkpoint writes one
 // while ingestion goes on, which a replay of what came after completes.
 type Engine struct {
+	logger   *slog.Logger
 	store    *Store
 	tenantID string
 	dir      string
@@ -169,7 +174,10 @@ func OpenEngine(dir, tenantID string, opts EngineOptions) (*Engine, error) {
 	}
 	initialCheckpoint := opts.InitialCheckpoint
 	opts.InitialCheckpoint = nil
-	e := &Engine{tenantID: tenantID, dir: dir, opts: opts, callback: opts.SeriesLifecycleCallback, hurry: make(chan struct{}, 1)}
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	e := &Engine{logger: opts.Logger, tenantID: tenantID, dir: dir, opts: opts, callback: opts.SeriesLifecycleCallback, hurry: make(chan struct{}, 1)}
 	// A restored head may hold out-of-order data that was never compacted.
 	e.oooDirty.Store(true)
 	// No commit has seen the head's times yet.
@@ -196,7 +204,7 @@ func OpenEngine(dir, tenantID string, opts EngineOptions) (*Engine, error) {
 		}
 	}
 	if storeDir != "" {
-		restored, err := restore(storeDir, tenantID, opts.Checkpoints)
+		restored, err := restore(storeDir, tenantID, opts.Checkpoints, opts.Logger)
 		if err != nil {
 			return nil, err
 		}
@@ -249,7 +257,7 @@ func OpenEngine(dir, tenantID string, opts EngineOptions) (*Engine, error) {
 			}
 		}
 	}
-	s, err := newStore(storeDir, tenantID, opts.Shards)
+	s, err := newStore(storeDir, tenantID, opts.Shards, opts.Logger)
 	if err != nil {
 		return nil, err
 	}
@@ -666,11 +674,11 @@ func (e *Engine) retainLocked() error {
 	}
 	home.RUnlock()
 	if expired {
-		fmt.Fprintf(os.Stderr, "phase=retention tenant=%s cutoff_ms=%d previous_cutoff_ms=%d series_cutoffs=%d blocks=%d in_order_blocks=%d\n", e.tenantID, cutoff, previous.cutoff, len(bySeries), blocks, inOrder)
+		e.logger.Info("Applying retention", "cutoff_ms", cutoff, "previous_cutoff_ms", previous.cutoff, "series_cutoffs", len(bySeries), "blocks", blocks, "in_order_blocks", inOrder)
 		return e.prune(kept, deadline)
 	}
 	if cutoff == math.MinInt64 && inOrder > 0 {
-		fmt.Fprintf(os.Stderr, "phase=retention_cutoff_unknown tenant=%s blocks=%d in_order_blocks=%d oldest_in_order_created_ms=%d expires_in_s=%d\n", e.tenantID, blocks, inOrder, oldestInOrder, (oldestInOrder-deadline)/1000)
+		e.logger.Debug("No block has expired yet", "blocks", blocks, "in_order_blocks", inOrder, "oldest_in_order_created_ms", oldestInOrder, "expires_in", time.Duration(oldestInOrder-deadline)*time.Millisecond)
 	}
 	return nil
 }
@@ -741,7 +749,7 @@ func (e *Engine) compactOOOHead() {
 		visit := func(entry *seriesEntry) {
 			series := &entry.series
 			if err := flushOutOfOrder(series, shard.disk); err != nil {
-				fmt.Fprintf(os.Stderr, "phase=ooo_flush_error tenant=%s error=%v\n", e.tenantID, err)
+				e.logger.Error("Failed to flush out-of-order samples", "err", err)
 				failed = true
 			}
 			// Out-of-order blocks are aligned on block ranges.
@@ -751,7 +759,7 @@ func (e *Engine) compactOOOHead() {
 				}
 				return nil
 			}); err != nil {
-				fmt.Fprintf(os.Stderr, "phase=ooo_split_error tenant=%s error=%v\n", e.tenantID, err)
+				e.logger.Error("Failed to split out-of-order chunks", "err", err)
 				failed = true
 			}
 			it := series.chunks.iter()
@@ -890,7 +898,7 @@ func (e *Engine) shrinkEntries() {
 		}
 	}
 	if freed > 0 {
-		fmt.Fprintf(os.Stderr, "phase=entries_shrunk tenant=%s series=%d room_before=%d freed=%d freed_bytes=%d\n", e.tenantID, series, roomBefore, freed, freed*seriesEntrySize)
+		e.logger.Debug("Shrank series entries", "series", series, "room_before", roomBefore, "freed", freed, "freed_bytes", freed*seriesEntrySize)
 	}
 	e.shrinkPostings()
 }
@@ -967,7 +975,7 @@ func (e *Engine) headGC() {
 				}
 				return nil
 			}); err != nil {
-				fmt.Fprintf(os.Stderr, "phase=chunk_split_error tenant=%s error=%v\n", e.tenantID, err)
+				e.logger.Error("Failed to split chunks", "err", err)
 			}
 			if !classify(series) {
 				// Left in the head as it was until the shard is locked again: appends in between may bring it back.
@@ -1094,7 +1102,7 @@ func (e *Engine) freezeLeaving(shard *shardState, t *tenant, leaving map[uint64]
 	if freezeUnlockedHook != nil {
 		freezeUnlockedHook()
 	}
-	block := pending.build(shard.cold.directory)
+	block := pending.build(shard.cold.directory, e.logger)
 	if block != nil {
 		// The series' chunks are what retention left of them in memory: no rewrite needed until it moves on.
 		block.retainedTo = e.store.retained.Load().cutoff

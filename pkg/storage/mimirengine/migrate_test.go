@@ -63,19 +63,19 @@ func TestMigratePrometheus(t *testing.T) {
 	require.NoError(t, os.Mkdir(stale, 0700))
 	require.NoError(t, os.WriteFile(stale+".owned", nil, 0600))
 	fail := func() ([]byte, error) { return nil, os.ErrPermission }
-	_, err = OpenEngineWithMigration(dir, "tenant", opts, *src, math.MinInt64, nil, fail)
+	_, err = OpenEngineWithMigration(dir, "tenant", opts, *src, math.MinInt64, fail)
 	require.ErrorIs(t, err, os.ErrPermission)
 	require.NoDirExists(t, stale)
 	require.NoDirExists(t, filepath.Join(dir, storeDirName))
 	checkpoint := []byte(`{"kafka-offset.json":42}`)
-	e, err := OpenEngineWithMigration(dir, "tenant", opts, *src, math.MinInt64, nil, func() ([]byte, error) { return checkpoint, nil })
+	e, err := OpenEngineWithMigration(dir, "tenant", opts, *src, math.MinInt64, func() ([]byte, error) { return checkpoint, nil })
 	require.NoError(t, err)
 	require.Equal(t, dir, e.dir)
 	require.Equal(t, want, querySamples(t, e, 0, 3*chunkRangeMs, nil, m))
 	require.NoError(t, e.Checkpoint(ctx, checkpoint, 0))
 	require.NoError(t, e.Abandon())
 	require.DirExists(t, filepath.Join(dir, "wal"))
-	e, err = OpenEngineWithMigration(dir, "tenant", opts, *src, math.MinInt64, nil, fail)
+	e, err = OpenEngineWithMigration(dir, "tenant", opts, *src, math.MinInt64, fail)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, e.Abandon()) })
 	require.Equal(t, checkpoint, e.RestoredCheckpoint())
@@ -128,7 +128,7 @@ func TestMigratePrometheusCorruptWAL(t *testing.T) {
 	require.NoError(t, os.WriteFile(next, data, 0600))
 	data[7] ^= 1
 	require.NoError(t, os.WriteFile(segment, data, 0600))
-	_, openErr := OpenEngineWithMigration(dir, "tenant", EngineOptions{}, *tsdb.DefaultOptions(), math.MinInt64, nil, func() ([]byte, error) { return []byte("{}"), nil })
+	_, openErr := OpenEngineWithMigration(dir, "tenant", EngineOptions{}, *tsdb.DefaultOptions(), math.MinInt64, func() ([]byte, error) { return []byte("{}"), nil })
 	require.ErrorContains(t, openErr, "refusing to migrate repaired TSDB")
 	require.NoDirExists(t, filepath.Join(dir, storeDirName))
 	unchanged, err := os.ReadFile(segment)
@@ -167,7 +167,7 @@ func TestMigratePrometheusLookback(t *testing.T) {
 			src.EnableExemplarStorage = true
 			src.MaxExemplars = 10
 			opts := EngineOptions{MaxExemplars: 10, Checkpoints: true}
-			e, err := OpenEngineWithMigration(dir, "tenant", opts, *src, 1000, nil, func() ([]byte, error) { return []byte("{}"), nil })
+			e, err := OpenEngineWithMigration(dir, "tenant", opts, *src, 1000, func() ([]byte, error) { return []byte("{}"), nil })
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, e.Abandon()) })
 			require.Equal(t, want, querySamples(t, e, 0, 2000, nil, m))
@@ -206,7 +206,7 @@ func TestMigratePrometheusEmptyWindow(t *testing.T) {
 	original, err := os.ReadFile(segment)
 	require.NoError(t, err)
 	opts := EngineOptions{}
-	e, err := OpenEngineWithMigration(dir, "tenant", opts, *tsdb.DefaultOptions(), 1000, nil, func() ([]byte, error) { return []byte("{}"), nil })
+	e, err := OpenEngineWithMigration(dir, "tenant", opts, *tsdb.DefaultOptions(), 1000, func() ([]byte, error) { return []byte("{}"), nil })
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, e.Abandon()) })
 	require.Zero(t, e.NumSeries())
@@ -221,7 +221,7 @@ func TestMigratePrometheusAmbiguousDirectory(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(dir, "wal"), 0700))
 	require.NoError(t, os.Mkdir(filepath.Join(dir, storeDirName), 0700))
-	_, openErr := OpenEngineWithMigration(dir, "tenant", EngineOptions{}, *tsdb.DefaultOptions(), 0, nil, nil)
+	_, openErr := OpenEngineWithMigration(dir, "tenant", EngineOptions{}, *tsdb.DefaultOptions(), 0, nil)
 	require.ErrorContains(t, openErr, "empty engine directory")
 }
 
@@ -244,7 +244,7 @@ func TestMigrationXOR2(t *testing.T) {
 	}
 	require.NoError(t, db.Close())
 	opts := EngineOptions{Checkpoints: true}
-	e, err := OpenEngineWithMigration(dir, "tenant", opts, *src, 200, nil, func() ([]byte, error) { return []byte("{}"), nil })
+	e, err := OpenEngineWithMigration(dir, "tenant", opts, *src, 200, func() ([]byte, error) { return []byte("{}"), nil })
 	require.NoError(t, err)
 	m := labels.MustNewMatcher(labels.MatchEqual, "__name__", "up")
 	q, err := e.ChunkQuerier(0, math.MaxInt64)

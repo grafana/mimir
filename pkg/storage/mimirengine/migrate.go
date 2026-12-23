@@ -37,7 +37,7 @@ var migrationLimiter = rate.NewLimiter(32<<20, 1<<20)
 
 // OpenEngineWithMigration publishes a complete checkpoint before the first MimirEngine open.
 // An existing engine without a valid snapshot needs Kafka recovery, never the stale TSDB.
-func OpenEngineWithMigration(dir, tenantID string, opts EngineOptions, src tsdb.Options, minTime int64, logger *slog.Logger, offsets func() ([]byte, error)) (engine *Engine, err error) {
+func OpenEngineWithMigration(dir, tenantID string, opts EngineOptions, src tsdb.Options, minTime int64, offsets func() ([]byte, error)) (engine *Engine, err error) {
 	// A killed migration may leave its scratch copy behind, including after publishing.
 	const stagingName = ".mimirengine-migration.tmp"
 	tmp := filepath.Join(dir, stagingName)
@@ -95,10 +95,10 @@ func OpenEngineWithMigration(dir, tenantID string, opts EngineOptions, src tsdb.
 	}
 	migrationMu.Lock()
 	defer migrationMu.Unlock()
-	if logger == nil {
-		logger = slog.Default()
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
 	}
-	logger = logger.With("component", "mimirengine-migration", "tenant", tenantID)
+	logger := opts.Logger.With("component", "mimirengine-migration")
 	start := time.Now()
 	defer func() {
 		if err != nil {

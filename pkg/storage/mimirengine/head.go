@@ -4,8 +4,7 @@ package mimirengine
 
 import (
 	"bytes"
-	"fmt"
-	"os"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -74,7 +73,7 @@ func prepareFreeze(state *shardState, tenantID string, scope *freezeScope) *pend
 			err = flushOutOfOrder(series, state.disk)
 		}
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "phase=cold_freeze_error tenant=%s error=%v\n", tenantID, err)
+			state.cold.logger.Error("Failed to cut the chunks of a series leaving the head", "err", err)
 			return
 		}
 		// A copy: the series may take samples again before the block is installed.
@@ -95,13 +94,13 @@ func prepareFreeze(state *shardState, tenantID string, scope *freezeScope) *pend
 
 // build writes the block, which needs no shard lock: it only reads the series' copies and the
 // chunk files' immutable chunks. A nil block is one with no series to keep.
-func (p *pendingFreeze) build(directory string) *coldBlock {
+func (p *pendingFreeze) build(directory string, logger *slog.Logger) *coldBlock {
 	if len(p.frozen) == 0 {
 		return nil
 	}
 	block, err := buildColdBlock(directory, p.id, p.frozen)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "phase=cold_block_error id=%d error=%v\n", p.id, err)
+		logger.Error("Failed to write a cold block", "id", p.id, "err", err)
 		p.keys = nil
 		return block
 	}
@@ -130,9 +129,11 @@ func installFreeze(state *shardState, pending *pendingFreeze, block *coldBlock, 
 		}
 	})
 	if unchanged != len(pending.keys) {
-		fmt.Fprintf(os.Stderr, "phase=cold_block_discarded id=%d series=%d changed=%d\n", pending.id, len(pending.keys), len(pending.keys)-unchanged)
+		state.cold.logger.Debug("Discarded a cold block whose series changed", "id", pending.id, "series", len(pending.keys), "changed", len(pending.keys)-unchanged)
 		if block != nil {
-			discardColdBlock(block)
+			if err := discardColdBlock(block); err != nil {
+				state.cold.logger.Error("Failed to discard a cold block", "id", pending.id, "err", err)
+			}
 		}
 		return nil
 	}
@@ -161,6 +162,6 @@ func installFreeze(state *shardState, pending *pendingFreeze, block *coldBlock, 
 		})
 		reindexGroups(t, changed)
 	}
-	fmt.Fprintf(os.Stderr, "phase=cold_block_written id=%d series=%d duration_ms=%d\n", pending.id, len(pending.keys), time.Since(pending.started).Milliseconds())
+	state.cold.logger.Debug("Moved series to a cold block", "id", pending.id, "series", len(pending.keys), "duration", time.Since(pending.started))
 	return removed
 }

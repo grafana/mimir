@@ -11,6 +11,7 @@ package mimirengine
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -190,6 +191,7 @@ func (s *shardState) createTenant() *tenant {
 
 // Store holds one tenant's sharded series.
 type Store struct {
+	logger   *slog.Logger
 	tenantID string
 	// The labels of the block ranges before the head the lookups without matchers needed.
 	rangeLabels rangeLabelSets
@@ -226,7 +228,7 @@ type Store struct {
 }
 
 // newStore creates the shards and their chunk files.
-func newStore(chunkDir, tenantID string, shardCount int) (*Store, error) {
+func newStore(chunkDir, tenantID string, shardCount int, logger *slog.Logger) (*Store, error) {
 	if chunkDir != "" {
 		if err := os.RemoveAll(chunkDir); err != nil {
 			return nil, fmt.Errorf("remove chunk directory %s: %w", chunkDir, err)
@@ -239,18 +241,18 @@ func newStore(chunkDir, tenantID string, shardCount int) (*Store, error) {
 		if err != nil {
 			return nil, err
 		}
-		cold, err := newColdState(coldDir(chunkDir, index))
+		cold, err := newColdState(coldDir(chunkDir, index), logger)
 		if err != nil {
 			return nil, err
 		}
 		shards[index] = &shardState{disk: disk, cold: cold}
 	}
-	return fromShards(tenantID, shards), nil
+	return fromShards(tenantID, shards, logger), nil
 }
 
 var nextMetricStripe atomic.Uint64
 
-func fromShards(tenantID string, shards []*shardState) *Store {
+func fromShards(tenantID string, shards []*shardState, logger *slog.Logger) *Store {
 	// Spread different tenants' shard metrics over the counters even when they use the same shard index.
 	firstStripe := nextMetricStripe.Add(uint64(len(shards))) - uint64(len(shards))
 	for index, shard := range shards {
@@ -263,6 +265,7 @@ func fromShards(tenantID string, shards []*shardState) *Store {
 	}
 
 	s := &Store{
+		logger:       logger,
 		tenantID:     tenantID,
 		shards:       shards,
 		blockRangeMs: chunkRangeMs,
@@ -425,7 +428,7 @@ func (s *Store) removePending(count int) {
 	s.removalsLock.Unlock()
 	for _, path := range paths {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(os.Stderr, "phase=deferred_remove_error path=%s error=%v\n", path, err)
+			s.logger.Error("Failed to remove a file no snapshot references", "path", path, "err", err)
 		}
 	}
 }

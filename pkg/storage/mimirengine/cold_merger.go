@@ -3,8 +3,6 @@
 package mimirengine
 
 import (
-	"fmt"
-	"os"
 	"slices"
 	"sync"
 	"time"
@@ -207,7 +205,7 @@ func (e *Engine) mergeColdShard(index int, kept *retained) (time.Duration, bool)
 	started := time.Now()
 	block, err := buildMergedBlock(directory, id, run, kept, index)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "phase=cold_block_merge_error tenant=%s error=%v\n", e.tenantID, err)
+		e.logger.Error("Failed to merge cold blocks", "err", err)
 		return time.Since(started), false
 	}
 	shard.Lock()
@@ -216,6 +214,6 @@ func (e *Engine) mergeColdShard(index int, kept *retained) (time.Duration, bool)
 	blocks := len(shard.cold.blocks)
 	shard.Unlock()
 	took := time.Since(started)
-	fmt.Fprintf(os.Stderr, "phase=cold_blocks_merged tenant=%s merged=%d blocks=%d duration_ms=%d\n", e.tenantID, len(run), blocks, took.Milliseconds())
+	e.logger.Debug("Merged cold blocks", "merged", len(run), "blocks", blocks, "duration", took)
 	return took, true
 }

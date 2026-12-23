@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -245,14 +246,14 @@ func TestEngineCheckpointsWhileIngesting(t *testing.T) {
 // otherwise have.
 func TestSnapshotRestoresAnEngineStateOverTheFieldLimit(t *testing.T) {
 	dir := t.TempDir()
-	s, err := newStore(dir, "tenant", 1)
+	s, err := newStore(dir, "tenant", 1, slog.Default())
 	require.NoError(t, err)
 	state := make([]byte, 65<<20)
 	state[len(state)-1] = 7
 	require.NoError(t, s.writeSnapshot(snapshotPlan{engineState: state}))
 	require.NoError(t, s.Close())
 
-	restored, err := restore(dir, "tenant", false)
+	restored, err := restore(dir, "tenant", false, slog.Default())
 	require.NoError(t, err)
 	require.NotNil(t, restored, "the snapshot is valid")
 	t.Cleanup(func() { _ = restored.Store.Close() })

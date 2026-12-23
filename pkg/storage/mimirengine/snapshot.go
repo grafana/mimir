@@ -11,6 +11,7 @@ import (
 	"hash"
 	"hash/crc32"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -786,7 +787,7 @@ func (r *snapshotReader) labels() (labels.Labels, error) {
 }
 
 // Keep checkpoints while their referenced files remain available so a crash can replay from them again.
-func restore(chunkDir, tenantID string, keepCheckpoint bool) (*Restored, error) {
+func restore(chunkDir, tenantID string, keepCheckpoint bool, logger *slog.Logger) (*Restored, error) {
 	path := filepath.Join(chunkDir, snapshotFileName)
 	file, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -796,7 +797,7 @@ func restore(chunkDir, tenantID string, keepCheckpoint bool) (*Restored, error) 
 		return nil, err
 	}
 	defer file.Close()
-	restored, readErr := readSnapshot(file, chunkDir, tenantID)
+	restored, readErr := readSnapshot(file, chunkDir, tenantID, logger)
 	// A snapshot taken on shutdown is only valid once: the chunk files change as soon as ingestion resumes.
 	if readErr != nil || restored.Checkpoint == nil || !keepCheckpoint {
 		if err := os.Remove(path); err != nil {
@@ -813,7 +814,7 @@ func restore(chunkDir, tenantID string, keepCheckpoint bool) (*Restored, error) 
 		}
 	}
 	if readErr != nil {
-		fmt.Fprintf(os.Stderr, "phase=head_snapshot_invalid error=%v\n", readErr)
+		logger.Error("Dropped an invalid head snapshot", "err", readErr)
 		return nil, nil
 	}
 	return restored, nil
@@ -827,7 +828,7 @@ type shardImage struct {
 	coldIDs      []uint64
 }
 
-func readSnapshot(file *os.File, chunkDir, tenantID string) (restored *Restored, err error) {
+func readSnapshot(file *os.File, chunkDir, tenantID string, logger *slog.Logger) (restored *Restored, err error) {
 	// A corrupt snapshot can hold impossible values; it is rejected like a bad checksum.
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -919,22 +920,22 @@ func readSnapshot(file *os.File, chunkDir, tenantID string) (restored *Restored,
 		if err != nil {
 			return nil, err
 		}
-		cold, err := reopenCold(coldDir(chunkDir, index), image.nextColdID, image.coldIDs)
+		cold, err := reopenCold(coldDir(chunkDir, index), image.nextColdID, image.coldIDs, logger)
 		if err != nil {
 			return nil, err
 		}
 		shards[index] = &shardState{disk: disk, cold: cold}
 		shards[index].tenant.Store(image.tenants[tenantID])
 	}
-	store := fromShards(tenantID, shards)
+	store := fromShards(tenantID, shards, logger)
 	store.exemplars = restoredExemplars[tenantID]
 	return &Restored{Store: store, Checkpoint: checkpoint, EngineState: engineState}, nil
 }
 
 // reopenCold opens the cold blocks a snapshot lists and removes anything else, like the chunk
 // files.
-func reopenCold(directory string, nextID uint64, ids []uint64) (*coldState, error) {
-	cold, err := newColdState(directory)
+func reopenCold(directory string, nextID uint64, ids []uint64, logger *slog.Logger) (*coldState, error) {
+	cold, err := newColdState(directory, logger)
 	if err != nil {
 		return nil, err
 	}

@@ -5,6 +5,7 @@ package mimirengine
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"slices"
 	"sync"
@@ -284,7 +285,7 @@ func churnColdState(b *testing.B) *coldState {
 		}
 	}
 	directory := b.TempDir()
-	cold := &coldState{directory: directory}
+	cold := &coldState{logger: slog.Default(), directory: directory}
 	for id, rows := range [][]churnSeries{older, merged} {
 		block, err := buildColdBlock(directory, uint64(id), churnFrozen(b, rows, nil))
 		require.NoError(b, err)

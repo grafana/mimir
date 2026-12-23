@@ -100,6 +100,7 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 		}),
 	}
 	engineOpts := mimirengine.EngineOptions{
+		Logger:                  util_log.SlogFromGoKit(options.logger),
 		Shards:                  mimirengine.ShardsForSeriesLimit(options.limits.MaxGlobalSeriesPerUser(userDB.userID)),
 		RetentionMs:             opts.RetentionDuration,
 		BlockRangeMs:            opts.MinBlockDuration,
@@ -112,7 +113,7 @@ func (f mimirEngineFactory) open(options tenantEngineOpenOptions) (tenantEngine,
 		SeriesLifecycleCallback: callback,
 		SecondaryHashFunction:   opts.SecondaryHashFunction,
 	}
-	engine, err := mimirengine.OpenEngineWithMigration(options.dir, userDB.userID, engineOpts, *opts, f.migrationMinTime, util_log.SlogFromGoKit(options.logger), f.committedKafkaOffsets)
+	engine, err := mimirengine.OpenEngineWithMigration(options.dir, userDB.userID, engineOpts, *opts, f.migrationMinTime, f.committedKafkaOffsets)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open MimirEngine: %s: %w", options.dir, err)
 	}

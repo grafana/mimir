@@ -6,16 +6,13 @@ import (
 	"cmp"
 	"crypto/rand"
 	"encoding/binary"
-	"fmt"
 	"math"
-	"os"
 	"reflect"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/grafana/mimir/pkg/storage/mimirengine/internal/labels"
 )
@@ -1261,20 +1258,12 @@ func (b *seriesByName) matchingPaused(matchers []compiledMatcher, pause pauser, 
 		}
 		return true
 	}
-	var scanned, matched int
 	emit := func(entry *seriesEntry) bool {
-		scanned++
 		if !check(entry) {
 			return true
 		}
-		matched++
 		return visit(entry)
 	}
-	defer func() {
-		if scanned >= scanLogMinScanned {
-			logScan(matchers, scanned, matched, hasGroup, groupLimit, hasBest, bestLen, len(filters))
-		}
-	}()
 	switch {
 	case hasPresent || hasBest:
 		b.visitRefs(fromRefs, emit)
@@ -1407,31 +1396,4 @@ func (b *seriesByName) dictionaryMatches(matcher *compiledMatcher, candidates in
 		}
 	}
 	return matched, true
-}
-
-// scanLogMinScanned is how many series a lookup visits before it is logged.
-const scanLogMinScanned = 3000
-
-var lastScanLog atomic.Int64
-
-// logScan prints the shape of a lookup that visited many series, at most every five seconds: which matchers made
-// the engine read labels, to be found in the logs of a deployment.
-func logScan(matchers []compiledMatcher, scanned, matched int, hasGroup bool, groupLimit int, hasBest bool, bestLen, filters int) {
-	now := time.Now().UnixNano()
-	last := lastScanLog.Load()
-	if now-last < int64(5*time.Second) || !lastScanLog.CompareAndSwap(last, now) {
-		return
-	}
-	var shape strings.Builder
-	for _, m := range matchers {
-		value := m.value
-		if m.re != nil {
-			value = m.re.pattern
-		}
-		if len(value) > 40 {
-			value = value[:40]
-		}
-		fmt.Fprintf(&shape, " {kind=%d name=%s value=%q}", m.kind, m.name, value)
-	}
-	fmt.Fprintf(os.Stderr, "scanlog scanned=%d matched=%d hasGroup=%t group=%d hasBest=%t best=%d filters=%d matchers:%s\n", scanned, matched, hasGroup, groupLimit, hasBest, bestLen, filters, shape.String())
 }

@@ -239,7 +239,7 @@ func BenchmarkBuildColdBlock(b *testing.B) {
 	for b.Loop() {
 		block, err := buildColdBlock("", 1, series)
 		require.NoError(b, err)
-		discardColdBlock(block)
+		require.NoError(b, discardColdBlock(block))
 	}
 }
 
@@ -252,7 +252,7 @@ func TestColdCandidatesStayKeptThroughNewSelectors(t *testing.T) {
 	}
 	block, err := buildColdBlock("", 1, series)
 	require.NoError(t, err)
-	t.Cleanup(func() { discardColdBlock(block) })
+	t.Cleanup(func() { require.NoError(t, discardColdBlock(block)) })
 	compile := func(pod string) []compiledMatcher {
 		compiled, err := compileMatchers([]LabelMatcher{matcher(0, "__name__", "metric"), matcher(0, "pod", pod)})
 		require.NoError(t, err)
@@ -294,7 +294,7 @@ func TestColdPostingsByNameRange(t *testing.T) {
 	}
 	block, err := buildColdBlock("", 1, series)
 	require.NoError(t, err)
-	t.Cleanup(func() { discardColdBlock(block) })
+	t.Cleanup(func() { require.NoError(t, discardColdBlock(block)) })
 	table := block.tenant("tenant")
 	scan := func(name, value string) (uint32, int) {
 		local, ok := block.localIDs[name]
@@ -392,7 +392,7 @@ func TestColdMatchMask(t *testing.T) {
 	}
 	block, err := buildColdBlock("", 1, frozen)
 	require.NoError(t, err)
-	t.Cleanup(func() { discardColdBlock(block) })
+	t.Cleanup(func() { require.NoError(t, discardColdBlock(block)) })
 	table := block.tenant("tenant")
 	for _, extra := range []LabelMatcher{matcher(2, "pod", "[135].*"), matcher(1, "zone", "1"), matcher(0, "missing", ""), matcher(2, "pod", "nomatch.*")} {
 		compiled, err := compileMatchers([]LabelMatcher{matcher(0, "__name__", "metric"), extra})
@@ -486,7 +486,7 @@ func TestColdMatchMaskConcurrentEviction(t *testing.T) {
 	}
 	block, err := buildColdBlock("", 1, frozen)
 	require.NoError(t, err)
-	t.Cleanup(func() { discardColdBlock(block) })
+	t.Cleanup(func() { require.NoError(t, discardColdBlock(block)) })
 	table := block.tenant("tenant")
 	first, err := compileMatchers([]LabelMatcher{matcher(0, "x", "0"), matcher(0, "y", "0")})
 	require.NoError(t, err)

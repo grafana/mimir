@@ -4,6 +4,7 @@ package mimirengine
 
 import (
 	"fmt"
+	"log/slog"
 	"slices"
 	"testing"
 
@@ -16,7 +17,7 @@ import (
 // The selects that find the blocks of a name and their candidates in the shard's layout select what each block's own
 // lookups do, as freezes, merges and retention change the blocks.
 func TestColdLayoutSelectsAsBlocks(t *testing.T) {
-	cold := &coldState{directory: t.TempDir()}
+	cold := &coldState{logger: slog.Default(), directory: t.TempDir()}
 	t.Cleanup(func() { require.NoError(t, cold.close()) })
 	serial := 0
 	freeze := func(names, pods int, from, to int64) {

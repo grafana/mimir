@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -1185,6 +1186,7 @@ func (s *coldSeries) hasData(start, end int64) bool {
 // coldState is the cold blocks of a store shard: series that left the emulated head, like Go's
 // blocks.
 type coldState struct {
+	logger       *slog.Logger
 	directory    string
 	metricStripe uint8
 	blocks       []*coldBlock
@@ -1262,17 +1264,17 @@ func (c *coldState) removeFile(path string) {
 		return
 	}
 	if err := os.Remove(path); err != nil {
-		fmt.Fprintf(os.Stderr, "phase=cold_block_remove_error path=%s error=%v\n", path, err)
+		c.logger.Error("Failed to remove a cold block", "path", path, "err", err)
 	}
 }
 
-func newColdState(directory string) (*coldState, error) {
+func newColdState(directory string, logger *slog.Logger) (*coldState, error) {
 	if directory != "" {
 		if err := os.MkdirAll(directory, 0o755); err != nil {
 			return nil, fmt.Errorf("create cold directory %s: %w", directory, err)
 		}
 	}
-	return &coldState{directory: directory}, nil
+	return &coldState{logger: logger, directory: directory}, nil
 }
 
 // matching calls visit for the tenant's cold series that match matchers with data in
@@ -1367,7 +1369,7 @@ func (c *coldState) mergeSmallBlocks() {
 			return
 		}
 		if err := c.merge(start, start+coldMergeFanout); err != nil {
-			fmt.Fprintf(os.Stderr, "phase=cold_block_merge_error error=%v\n", err)
+			c.logger.Error("Failed to merge small cold blocks", "err", err)
 			return
 		}
 	}
@@ -1569,13 +1571,12 @@ func (c *coldState) smallestRun(excess int, within func(start, end int) bool) (f
 }
 
 // discardColdBlock removes a block no query has seen.
-func discardColdBlock(block *coldBlock) {
+func discardColdBlock(block *coldBlock) error {
+	var err error
 	if block.path != "" {
-		if err := os.Remove(block.path); err != nil {
-			fmt.Fprintf(os.Stderr, "phase=cold_block_remove_error path=%s error=%v\n", block.path, err)
-		}
+		err = os.Remove(block.path)
 	}
-	_ = block.close()
+	return errors.Join(err, block.close())
 }
 
 // prune removes the blocks of store shard shard with nothing the retention keeps.

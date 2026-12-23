@@ -3,6 +3,7 @@
 package mimirengine
 
 import (
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -84,7 +85,7 @@ func TestSnapshotRejectsAnotherTenant(t *testing.T) {
 	file, err := os.Open(filepath.Join("testdata", "snapshot-v8.bin"))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, file.Close()) }()
-	restored, err := readSnapshot(file, t.TempDir(), "other")
+	restored, err := readSnapshot(file, t.TempDir(), "other", slog.Default())
 	require.EqualError(t, err, `snapshot tenant "tenant" does not match "other"`)
 	require.Nil(t, restored)
 }

@@ -131,7 +131,7 @@ func BenchmarkMigratePrometheus(b *testing.B) {
 							case "MigrationLast3h":
 								minTime = int64(samples-360) * 30000
 							}
-							e, err := OpenEngineWithMigration(work, "tenant", opts, *src, minTime, nil, func() ([]byte, error) { return []byte("{}"), nil })
+							e, err := OpenEngineWithMigration(work, "tenant", opts, *src, minTime, func() ([]byte, error) { return []byte("{}"), nil })
 							require.NoError(b, err)
 							require.NoError(b, e.Compact(b.Context()))
 							b.StopTimer()
