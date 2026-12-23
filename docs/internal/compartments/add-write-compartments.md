@@ -49,7 +49,7 @@ and then increases `compartments_write_count`.
     It fails the query only when the offset shows records that it can't see.
     This only happens when the procedure isn't followed.
   - An ingester that gets no offset for a Kafka cluster
-    waits for the next poll of its last produced offset.
+    waits for its own next poll of the last produced offset of that cluster.
     This makes the query slower.
     This only happens when the ingesters roll out before the query-frontends.
 - **The load balancer needs no change.**
@@ -104,8 +104,8 @@ Nothing uses it.
    They read the offsets of the new Kafka cluster when they start.
 4. Roll out the query-frontends, including the ones that serve the rulers.
    Roll them out before the ingesters.
-   Otherwise, an ingester with the new number waits for the next poll of the last produced offset
-   in each query with strong read consistency.
+   Otherwise, an ingester with the new number gets no offset for the new Kafka cluster from the query-frontends.
+   In each query with strong read consistency, it then waits for its own next poll of the last produced offset of that cluster.
    The poll interval is `-ingest-storage.kafka.last-produced-offset-poll-interval`.
 5. Roll out the ingesters, with the usual zone-by-zone rollout.
 
