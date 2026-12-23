@@ -246,7 +246,7 @@ mimir-build-image/$(UPTODATE): mimir-build-image/*
 # All the boiler plate for building golang follows:
 SUDO := $(shell docker info >/dev/null 2>&1 || echo "sudo -E")
 BUILD_IN_CONTAINER ?= true
-LATEST_BUILD_IMAGE_TAG ?= pr17846-9e3e8cca71@sha256:b911140114d8755d87e7b70d543fcccde9269771c3c51d0ea4516962202ec9c6
+LATEST_BUILD_IMAGE_TAG ?= pr17871-e1229dad4c@sha256:11a5e4553f75d8e569bfd26fe2800ec283103df34b1bc869593623acb043ca3d
 
 # TTY is parameterized to allow CI and scripts to run builds,
 # as it currently disallows TTY devices.
