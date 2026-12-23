@@ -1523,7 +1523,7 @@ func TestStreamedChunksSurviveTruncation(t *testing.T) {
 	require.NotNil(t, series[0].lazy)
 	require.Equal(t, len(metas)-6, series[0].ChunkCount())
 
-	require.NoError(t, shard.disk.TruncateBefore(math.MaxInt64))
+	require.NoError(t, shard.disk.TruncateRetained(math.MaxInt64, math.MaxUint64))
 	files, _ := shard.disk.State()
 	require.Empty(t, files)
 	var scratch []chunks.Chunk

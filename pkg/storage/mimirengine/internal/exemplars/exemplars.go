@@ -110,29 +110,8 @@ func New[L any](capacity int) *TenantExemplars[L] {
 	return &TenantExemplars[L]{capacity: capacity, series: map[uint64]*seriesExemplars[L]{}}
 }
 
-func (t *TenantExemplars[L]) Len() int         { return len(t.order) - t.head }
-func (t *TenantExemplars[L]) IsEmpty() bool    { return t.Len() == 0 }
-func (t *TenantExemplars[L]) SeriesCount() int { return len(t.series) }
-func (t *TenantExemplars[L]) Capacity() int    { return t.capacity }
-
-// OldestTimestamp returns the timestamp of the exemplar that will be evicted next, as Prometheus
-// reports it.
-func (t *TenantExemplars[L]) OldestTimestamp() (int64, bool) {
-	if t.Len() == 0 {
-		return 0, false
-	}
-	front := t.order[t.head]
-	series, ok := t.series[front.seriesID]
-	if !ok {
-		return 0, false
-	}
-	for _, s := range series.exemplars {
-		if s.sequence == front.sequence {
-			return s.exemplar.TimestampMs, true
-		}
-	}
-	return 0, false
-}
+func (t *TenantExemplars[L]) Len() int      { return len(t.order) - t.head }
+func (t *TenantExemplars[L]) Capacity() int { return t.capacity }
 
 // Resize changes the capacity, keeping the newest exemplars like Prometheus's `Resize`.
 func (t *TenantExemplars[L]) Resize(capacity int) {

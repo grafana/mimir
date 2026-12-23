@@ -14,7 +14,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/oklog/ulid/v2"
 	promlabels "github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
@@ -24,9 +23,6 @@ import (
 	"github.com/grafana/mimir/pkg/storage/mimirengine/internal/labels"
 	"github.com/grafana/mimir/pkg/storage/mimirengine/internal/mmap"
 )
-
-// headULID is the ULID Prometheus gives its head block, which callers use as its cache key.
-var headULID = ulid.MustParse("0000000000XXXXXXXXXXXXHEAD")
 
 // Series references keep their store shard in their low bits, so a reference finds its series
 // without a global map.
@@ -130,9 +126,6 @@ type Engine struct {
 	// Whether out-of-order samples came in since the out-of-order head was last compacted: it has nothing to compact
 	// otherwise, and walking every series to find out is most of what a compaction holds the shards' locks for.
 	oooDirty atomic.Bool
-	// How many series AppendFloats left for the appender, by why: unknown, without a reference, and with a staleness
-	// marker. Temporary, for finding what the appender path is for.
-	leftovers [3]atomic.Uint64
 	// What the selectors that come in again match.
 	selectors selectorCache
 	// Whether Open restored the head as it was at the last Close or Checkpoint, or started without any data.
@@ -228,8 +221,8 @@ func OpenEngine(dir, tenantID string, opts EngineOptions) (*Engine, error) {
 			if restored.EngineState != nil {
 				state = restored.EngineState
 			}
-			err := e.adoptRestored()
-			if err == nil && state != nil {
+			e.adoptRestored()
+			if state != nil {
 				err = e.restoreState(state)
 			}
 			// Until the first compaction, the restored cold blocks would serve again what retention dropped from them.
@@ -292,7 +285,7 @@ func (e *Engine) tenant(index int) *tenant { return e.store.shards[index].tenant
 
 // adoptRestored gives the restored series references and their owned series tokens, and reports
 // them created, like a head replaying its WAL.
-func (e *Engine) adoptRestored() error {
+func (e *Engine) adoptRestored() {
 	var builder promlabels.ScratchBuilder
 	for index, shard := range e.store.shards {
 		shard.Lock()
@@ -352,7 +345,6 @@ func (e *Engine) adoptRestored() error {
 	if minOOOTime <= maxOOOTime {
 		e.observeOOO(minOOOTime, maxOOOTime)
 	}
-	return nil
 }
 
 func (e *Engine) newRef(shard int) uint64 {
@@ -373,11 +365,6 @@ func (e *Engine) Restored() bool {
 // nothing: the head lacks what was ingested after it.
 func (e *Engine) RestoredCheckpoint() []byte {
 	return e.checkpoint
-}
-
-// Dir is the engine's directory.
-func (e *Engine) Dir() string {
-	return e.dir
 }
 
 // Close writes the head snapshot the next Open restores, and releases the engine's files. A Checkpoint in progress
@@ -568,12 +555,6 @@ func (e *Engine) AppendableMinValidTime() (int64, bool) {
 // NumSeries is the head's series count.
 func (e *Engine) NumSeries() uint64 {
 	return e.store.NumSeries()
-}
-
-// Meta is the head's block meta, like Prometheus's head block.
-func (e *Engine) Meta() tsdb.BlockMeta {
-	minTime, maxTime, _ := e.headTimes()
-	return tsdb.BlockMeta{MinTime: minTime, MaxTime: maxTime, ULID: headULID, Stats: tsdb.BlockStats{NumSeries: e.NumSeries()}}
 }
 
 // initTime sets the head's time bounds from its first sample, like Prometheus's initAppender.
@@ -1486,12 +1467,6 @@ func (e *Engine) tenantExemplars() *exemplars.TenantExemplars[labels.Labels] {
 // what a crash loses comes back from Kafka instead.
 func (e *Engine) FsyncWLSegments() error {
 	return nil
-}
-
-// FloatLeftovers is how many series AppendFloats left for the appender: unknown to the engine, without a reference, and
-// with a staleness marker.
-func (e *Engine) FloatLeftovers() [3]uint64 {
-	return [3]uint64{e.leftovers[0].Load(), e.leftovers[1].Load(), e.leftovers[2].Load()}
 }
 
 // freezeScopeOf is the name groups of the series leaving.

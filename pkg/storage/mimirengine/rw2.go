@@ -22,8 +22,6 @@ var errMalformedRW2 = errors.New("malformed remote write 2.0 record")
 type rw2Series struct {
 	refsAt, refsTo       int32
 	samplesAt, samplesTo int32
-	// The position of the series' metadata in the source's, or -1.
-	metadata int32
 	// Whether the series has more than floats, which only decoding it reads: histograms, exemplars or a created
 	// timestamp.
 	other bool
@@ -200,7 +198,7 @@ func (s *rw2Source) read(content []byte, common []string, offset uint32) error {
 }
 
 func (s *rw2Source) readSeries(body []byte) error {
-	series := rw2Series{refsAt: int32(len(s.refs)), samplesAt: int32(len(s.floats)), metadata: -1}
+	series := rw2Series{refsAt: int32(len(s.refs)), samplesAt: int32(len(s.floats))}
 	for len(body) > 0 {
 		field, wire, value, next, ok := protoField(body)
 		if !ok {
@@ -248,7 +246,6 @@ func (s *rw2Source) readSeries(body []byte) error {
 				return err
 			}
 			metadata.series = int32(len(s.series))
-			series.metadata = int32(len(s.metadata))
 			s.metadata = append(s.metadata, metadata)
 		case field == 3 && wire == 2:
 			// A histogram, whose timestamp is its field 15.

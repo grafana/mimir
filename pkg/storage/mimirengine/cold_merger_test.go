@@ -78,7 +78,7 @@ func TestCompactionsMergeColdBlocksInTheBackground(t *testing.T) {
 	require.LessOrEqual(t, high, coldTargetBlocks)
 	require.Positive(t, low)
 	require.Equal(t, want, readEverything(t, engine))
-	dir := engine.Dir()
+	dir := engine.dir
 	require.NoError(t, engine.Close())
 	reopened, err := OpenEngine(dir, "tenant", EngineOptions{Shards: 16, SecondaryHashFunction: secondaryHash})
 	require.NoError(t, err)
@@ -167,10 +167,22 @@ func TestColdMergesRunWithCompactionsAndCheckpoints(t *testing.T) {
 	require.LessOrEqual(t, high, coldTargetBlocks)
 	require.Equal(t, want, readEverything(t, engine))
 	require.NoError(t, engine.Checkpoint(ctx, []byte("offsets"), 0))
-	dir := engine.Dir()
+	dir := engine.dir
 	require.NoError(t, engine.Close())
 	reopened, err := OpenEngine(dir, "tenant", EngineOptions{Shards: 8, SecondaryHashFunction: secondaryHash})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = reopened.Close() })
 	require.Equal(t, want, readEverything(t, reopened))
+}
+
+// waitIdle waits until no engine has merges queued, for tests and benchmarks.
+func (q *coldMergeQueue) waitIdle() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.idle == nil {
+		q.idle = sync.NewCond(&q.mu)
+	}
+	for q.running {
+		q.idle.Wait()
+	}
 }

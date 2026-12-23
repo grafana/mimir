@@ -183,18 +183,6 @@ func (q *coldMergeQueue) pause(e *Engine, d time.Duration) bool {
 	}
 }
 
-// waitIdle waits until no engine has merges queued, for tests and benchmarks.
-func (q *coldMergeQueue) waitIdle() {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.idle == nil {
-		q.idle = sync.NewCond(&q.mu)
-	}
-	for q.running {
-		q.idle.Wait()
-	}
-}
-
 // mergeColdShard merges the blocks pickMerge picks of a shard, with the compaction lock held: every change of the
 // blocks holds it, so the blocks a merge reads with the shard unlocked stay as they are. The shard is locked to pick
 // the blocks and to put the merged one in their place only. It returns how long the merge took, and false if there

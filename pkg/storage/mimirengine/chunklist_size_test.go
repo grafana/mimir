@@ -133,7 +133,7 @@ func TestChunkListOverlappingIsTheDecodedChunksInTheRange(t *testing.T) {
 					expected = append(expected, meta)
 				}
 			}
-			require.Equal(t, expected, encoded.appendOverlapping(nil, window[0], window[1]), "list %d, window %v", list, window)
+			require.Equal(t, expected, encoded.appendOverlappingFrom(nil, chunkSkip{}, window[0], window[1]), "list %d, window %v", list, window)
 		}
 	}
 }

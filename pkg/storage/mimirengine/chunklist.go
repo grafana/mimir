@@ -122,14 +122,9 @@ func (l chunkList) appendTo(metas []ChunkMeta) []ChunkMeta {
 	return metas
 }
 
-// appendOverlapping appends the chunks overlapping [start, end] to metas, like appendTo of what overlaps. A query of the
-// last minutes of a series with hours of chunks keeps one or two: each chunk's deltas are still read, but the others
-// are no longer decoded, copied and classified only to be dropped.
-func (l chunkList) appendOverlapping(metas []ChunkMeta, start, end int64) []ChunkMeta {
-	return l.appendOverlappingFrom(metas, chunkSkip{}, start, end)
-}
-
-// appendOverlappingFrom is appendOverlapping of the chunks from skip on.
+// appendOverlappingFrom appends the chunks from skip on overlapping [start, end] to metas, like appendTo of what overlaps.
+// A query of the last minutes of a series with hours of chunks keeps one or two: each chunk's deltas are still read, but
+// the others are no longer decoded, copied and classified only to be dropped.
 func (l chunkList) appendOverlappingFrom(metas []ChunkMeta, skip chunkSkip, start, end int64) []ChunkMeta {
 	if countersEnabled {
 		chunkListDecodes.Add(1)
@@ -160,7 +155,7 @@ func (l chunkList) appendOverlappingFrom(metas []ChunkMeta, skip chunkSkip, star
 	return metas
 }
 
-// appendOverlappingFromEnd is appendOverlapping of a list without out-of-order chunks, whose chunks end no sooner
+// appendOverlappingFromEnd is appendOverlappingFrom of a list without out-of-order chunks, whose chunks end no sooner
 // than the ones before them, and whose last chunk has reference lastReference and min time lastMinTime. It reads the
 // list back from its end, and stops at the first chunk that ends before start, as all those before it do: a query of
 // the last minutes reads the newest chunk or two of hours of them.

@@ -4,6 +4,7 @@ package chunks
 
 import (
 	"bytes"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -52,10 +53,10 @@ func TestReadsWrittenChunksAndDeletesExpiredFiles(t *testing.T) {
 	require.Equal(t, uint64(1), third>>32)
 	require.FileExists(t, filepath.Join(directory, fileName(1)))
 
-	require.NoError(t, mapper.TruncateBefore(25))
+	require.NoError(t, mapper.TruncateRetained(25, math.MaxUint64))
 	require.NoFileExists(t, filepath.Join(directory, fileName(0)))
 	require.Equal(t, []byte{7, 7, 7}, mapper.Read(third, 3))
-	require.NoError(t, mapper.TruncateBefore(1<<62))
+	require.NoError(t, mapper.TruncateRetained(1<<62, math.MaxUint64))
 	require.NoFileExists(t, filepath.Join(directory, fileName(1)))
 
 	require.NoError(t, mapper.Close())
@@ -75,7 +76,7 @@ func TestTruncateRetainedReclaimsCurrentFile(t *testing.T) {
 
 	expired, err := mapper.Write([]byte("expired"), 10)
 	require.NoError(t, err)
-	require.NoError(t, mapper.TruncateBefore(11))
+	require.NoError(t, mapper.TruncateRetained(11, math.MaxUint64))
 	require.NoFileExists(t, filepath.Join(directory, fileName(uint32(expired>>32))))
 
 	fresh, err := mapper.Write([]byte("fresh"), 20)
@@ -101,7 +102,7 @@ func TestReopenAfterReclaimingCurrentFile(t *testing.T) {
 	require.Equal(t, uint64(1)<<32, expired)
 	require.NoError(t, mapper.TruncateRetained(11, retained))
 	require.NoFileExists(t, filepath.Join(directory, fileName(1)))
-	require.NoError(t, mapper.Sync())
+	require.NoError(t, mapper.Syncer()())
 	files, next := mapper.State()
 	require.NoError(t, mapper.Close())
 	require.Equal(t, uint32(2), next)
@@ -121,7 +122,7 @@ func TestReopensTheFilesOfAHeadSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	ref, err := mapper.Write([]byte("kept"), 10)
 	require.NoError(t, err)
-	require.NoError(t, mapper.Sync())
+	require.NoError(t, mapper.Syncer()())
 	files, next := mapper.State()
 	require.Equal(t, []FileState{{Sequence: 0, Written: 4, MaxTime: 10}}, files)
 	require.NoError(t, mapper.Close())
@@ -156,7 +157,7 @@ func TestSyncerSyncsWhatWasWrittenSince(t *testing.T) {
 	require.NoError(t, err)
 	_, err = mapper.Write([]byte("second"), 20)
 	require.NoError(t, err)
-	require.NoError(t, mapper.Sync())
+	require.NoError(t, mapper.Syncer()())
 	for _, file := range mapper.files {
 		require.Equal(t, int64(file.written), file.synced.Load())
 	}
@@ -166,7 +167,7 @@ func TestSyncerSyncsWhatWasWrittenSince(t *testing.T) {
 	current := mapper.current()
 	require.Less(t, current.synced.Load(), int64(current.written))
 	require.Equal(t, int64(FileSize-3), mapper.files[0].synced.Load(), "the full file stays synced")
-	require.NoError(t, mapper.Sync())
+	require.NoError(t, mapper.Syncer()())
 	require.Equal(t, int64(current.written), current.synced.Load())
 
 	// A restore maps files the snapshot synced before it was written.

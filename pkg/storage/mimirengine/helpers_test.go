@@ -117,3 +117,19 @@ func (s *Store) perShardIndexed(tenantID string, query func(index int, t *tenant
 		shard.RUnlock()
 	}
 }
+
+func (b *coldBlock) lookupCandidatesIn(table *coldTenantIndex, tenant string, selector *coldSelector, matchers []compiledMatcher) ([]uint32, bool, uint64, bool) {
+	list, kept := b.keptCandidatesIn(table, tenant, selector, matchers)
+	if kept == nil {
+		return list, false, 0, false
+	}
+	// The bits are set before they are said to be.
+	ready := kept.matchedSet.Load()
+	return list, true, kept.matched.Load(), ready
+}
+
+// candidates are the block's series the matchers' postings leave to check.
+func (b *coldBlock) candidates(tenant string, matchers []compiledMatcher) []uint32 {
+	list, _ := b.candidatesSatisfying(tenant, matchers)
+	return list
+}

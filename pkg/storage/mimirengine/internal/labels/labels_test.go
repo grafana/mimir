@@ -70,7 +70,7 @@ func TestLabelsRoundTripAndCompareByNameThenValue(t *testing.T) {
 	for i := 0; i < 19; i++ {
 		many = append(many, [2]string{fmt.Sprintf("label_%02d", i), fmt.Sprintf("value_%04d", i)})
 	}
-	require.Less(t, FromSorted(many).HeapSize(), 19*14)
+	require.Less(t, 16+len(FromSorted(many)), 19*14)
 }
 
 func TestNameIdsAreStableAcrossGoroutines(t *testing.T) {
@@ -321,4 +321,20 @@ func (p Pairs) Range(visit func(name, value string)) {
 	for _, pair := range p {
 		visit(pair[0], pair[1])
 	}
+}
+
+// Pairs returns the labels as pairs.
+func (l Labels) Pairs() [][2]string {
+	var pairs [][2]string
+	l.Range(func(name, value string) { pairs = append(pairs, [2]string{name, value}) })
+	return pairs
+}
+
+func (l Labels) Len() int {
+	n := 0
+	it := l.Iter()
+	for _, _, ok := it.Next(); ok; _, _, ok = it.Next() {
+		n++
+	}
+	return n
 }

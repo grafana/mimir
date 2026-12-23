@@ -71,12 +71,10 @@ func rw2Engine(t testing.TB, series int) *Engine {
 	return engine
 }
 
-type rw2Sink struct{ ingested, errors int }
+type rw2Sink struct{ errors int }
 
-func (*rw2Sink) DiscardedSamples(storage.DiscardedSampleStats)        {}
-func (s *rw2Sink) Error(int, error, int64) bool                       { s.errors++; return true }
-func (s *rw2Sink) Ingested(int, promlabels.Labels, storage.SeriesRef) { s.ingested++ }
-func (s *rw2Sink) NeedsLabels() bool                                  { return false }
+func (*rw2Sink) DiscardedSamples(storage.DiscardedSampleStats) {}
+func (s *rw2Sink) Error(int, error, int64) bool                { s.errors++; return true }
 
 // appendDecoded is what the ingester does with a record today: decode it into a request, and append its floats.
 func appendDecoded(t testing.TB, engine *Engine, content []byte, sink FloatSink) ([]int, int) {

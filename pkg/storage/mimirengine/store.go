@@ -50,7 +50,6 @@ type tenant struct {
 	// Where the last compaction truncated the head, Prometheus's minValidTime.
 	truncatedTo int64
 
-	trackerGeneration uint64
 	// Where the engine reports the series that are active, guarded by the shard's lock.
 	cost CostAttribution
 	// An engine's series of this shard by reference.
@@ -169,7 +168,6 @@ func newTenant() *tenant {
 		minOOOTime:  math.MaxInt64,
 		maxOOOTime:  math.MinInt64,
 		// Series start at generation 0, so they match the trackers on the first report.
-		trackerGeneration: 1,
 	}
 }
 

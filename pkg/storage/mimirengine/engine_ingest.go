@@ -25,17 +25,6 @@ type FloatSink interface {
 	// Error reports a sample that wasn't ingested. It returns whether the error is soft: the ingestion goes on
 	// after a soft error, and stops after another.
 	Error(series int, err error, timestampMs int64) (soft bool)
-	// Ingested reports a series that got a sample, with its labels, which are valid only during the call, and
-	// only built if NeedsLabels says so.
-	Ingested(series int, lbls promlabels.Labels, ref storage.SeriesRef)
-	// NeedsLabels reports whether Ingested wants the labels of a series, which cost building.
-	NeedsLabels() bool
-}
-
-// RefSink is a FloatSink that may know a series by its ref already: Ingested is then called, with the series' labels
-// built, only for the series IngestedRef doesn't know.
-type RefSink interface {
-	IngestedRef(series int, ref storage.SeriesRef) bool
 }
 
 type floatSeries struct {
@@ -53,12 +42,6 @@ type floatError struct {
 	series      int
 	err         error
 	timestampMs int64
-}
-
-// floatIngested is a series that got a sample.
-type floatIngested struct {
-	series int
-	ref    storage.SeriesRef
 }
 
 // AppendFloats appends the float samples of the series at indices to the series the engine already has, and
@@ -248,7 +231,6 @@ func (e *Engine) appendFloatsWithScratch(buffers *floatScratch, source floatSour
 		stop                   bool
 		failures               = buffers.failures[:0]
 		accepted               = buffers.accepted[:0]
-		touched                = buffers.touched[:0]
 	)
 	// Appenders walk the shards from different ones, and one that finds a shard locked comes back to it after the
 	// others: they would otherwise queue up on each shard in turn.
@@ -417,13 +399,7 @@ func (e *Engine) appendFloatsWithScratch(buffers *floatScratch, source floatSour
 						continue
 					}
 					if entry == nil || entry.series.ref == 0 || hasStaleMarker(seriesSamples) {
-						switch {
-						case entry == nil:
-							e.leftovers[0].Add(1)
-						case entry.series.ref == 0:
-							e.leftovers[1].Add(1)
-						default:
-							e.leftovers[2].Add(1)
+						if entry != nil && entry.series.ref != 0 {
 							// A series' later entries are unknown or without a reference too, but may have no marker.
 							if after == nil {
 								after = make(map[uint64]int)
@@ -461,10 +437,10 @@ func (e *Engine) appendFloatsWithScratch(buffers *floatScratch, source floatSour
 						// The usual scrape: one in-order float, which the series' state still allows, so it is
 						// appended without checking it again.
 						sample := accepted[0]
-						result, appendErr := appendFloatInOrder(&entry.series, state.disk, sample.TimestampMs, sample.Value, true, e.store.blockRangeMs)
+						stored, appendErr := appendFloatInOrder(&entry.series, state.disk, sample.TimestampMs, sample.Value, e.store.blockRangeMs)
 						if appendErr != nil {
 							stop, err = true, appendErr
-						} else if !result.noop {
+						} else if stored {
 							inOrderMin, inOrderMax = min(inOrderMin, sample.TimestampMs), max(inOrderMax, sample.TimestampMs)
 						}
 						accepted = accepted[:0]
@@ -486,7 +462,6 @@ func (e *Engine) appendFloatsWithScratch(buffers *floatScratch, source floatSour
 					if ingested > oldIngested {
 						// The series are active, as the active series counts tell, and not by a histogram.
 						entry.series.markIngested(ingestedAtMs, otlp, -1)
-						touched = append(touched, floatIngested{int(position), storage.SeriesRef(entry.series.ref)})
 					}
 					if stop {
 						break
@@ -505,7 +480,7 @@ func (e *Engine) appendFloatsWithScratch(buffers *floatScratch, source floatSour
 		e.observeOOO(oooMin, oooMax)
 	}
 	buffers.prepared, buffers.counts, buffers.ordered, buffers.next = prepared, counts, ordered, next
-	buffers.pairs, buffers.keys, buffers.failures, buffers.accepted, buffers.touched = pairs, keys, failures, accepted, touched
+	buffers.pairs, buffers.keys, buffers.failures, buffers.accepted = pairs, keys, failures, accepted
 	buffers.hashBytes = hashBytes
 	slices.Sort(leftover)
 	if err != nil {
@@ -523,36 +498,6 @@ func (e *Engine) appendFloatsWithScratch(buffers *floatScratch, source floatSour
 		if !sink.Error(failure.series, failure.err, failure.timestampMs) {
 			return leftover, ingested, failure.err
 		}
-	}
-	// In the order of the request, which the prepared series are in: placed by position, a series ref never being 0,
-	// rather than sorted.
-	refs := slices.Grow(buffers.refs[:0], len(prepared))[:len(prepared)]
-	clear(refs)
-	for _, series := range touched {
-		refs[series.series] = series.ref
-	}
-	buffers.refs = refs
-	needsLabels := sink.NeedsLabels()
-	refSink, byRef := sink.(RefSink)
-	for position, ref := range refs {
-		if ref == 0 {
-			continue
-		}
-		prep := prepared[position]
-		if byRef {
-			if refSink.IngestedRef(prep.index, ref) {
-				continue
-			}
-		}
-		if byRef || needsLabels {
-			if prep.pairsAt < 0 {
-				buffers.labelPairs, _ = source.pairs(prep.index, buffers.labelPairs[:0])
-				scratch = pairsLabels(&builder, buffers.labelPairs)
-			} else {
-				scratch = pairsLabels(&builder, pairs[prep.pairsAt:prep.pairsTo])
-			}
-		}
-		sink.Ingested(prep.index, scratch, ref)
 	}
 	return leftover, ingested, nil
 }
@@ -585,7 +530,6 @@ func adapterHashMatches() bool {
 type floatScratch struct {
 	prepared      []floatSeries
 	candidates    []locationCandidate
-	refs          []storage.SeriesRef
 	counts, next  []int
 	ordered       []int32
 	pairs         [][2]string
@@ -594,7 +538,6 @@ type floatScratch struct {
 	labelPairs    [][2]string
 	failures      []floatError
 	accepted      []mimirpb.Sample
-	touched       []floatIngested
 	pending, busy []int
 	deferredNames nameFilter
 }

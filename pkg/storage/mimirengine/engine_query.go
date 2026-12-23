@@ -1770,10 +1770,10 @@ func promSelectorKey(matchers []*promlabels.Matcher) string {
 	return key.String()
 }
 
-// askedForSelector counts a lookup of the names or values of the selector's series, and returns its key.
-func (ix *engineIndex) askedForSelector(matchers []*promlabels.Matcher) (string, int) {
+// askedForSelector counts a lookup of the names or values of the selector's series, and returns how many there were.
+func (ix *engineIndex) askedForSelector(matchers []*promlabels.Matcher) int {
 	if len(matchers) == 0 {
-		return "", 0
+		return 0
 	}
 	key := promSelectorKey(matchers)
 	ix.mu.Lock()
@@ -1782,7 +1782,7 @@ func (ix *engineIndex) askedForSelector(matchers []*promlabels.Matcher) (string,
 		ix.selectorAsked = map[string]int{}
 	}
 	ix.selectorAsked[key]++
-	return key, ix.selectorAsked[key]
+	return ix.selectorAsked[key]
 }
 
 // selectorLabelValues returns the values of each label of the series matching the selector, once the reader was asked
@@ -1798,7 +1798,7 @@ func (ix *engineIndex) selectorLabelValues(compiled []compiledMatcher, matchers 
 	if ok {
 		return values, true
 	}
-	if _, asked := ix.askedForSelector(matchers); asked < 2 {
+	if asked := ix.askedForSelector(matchers); asked < 2 {
 		return nil, false
 	}
 	// Keep one candidate reference per value. Checking that series directly

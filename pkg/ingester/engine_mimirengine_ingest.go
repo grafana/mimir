@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 
 	"github.com/grafana/mimir/pkg/mimirpb"
@@ -192,9 +191,6 @@ func (s mimirengineFloatSink) Error(index int, err error, timestampMs int64) boo
 func (s mimirengineFloatSink) DiscardedSamples(dropped storage.DiscardedSampleStats) {
 	s.ctx.stats.commitDroppedSamples = dropped
 }
-
-func (s mimirengineFloatSink) NeedsLabels() bool                              { return false }
-func (s mimirengineFloatSink) Ingested(int, labels.Labels, storage.SeriesRef) {}
 
 var _ tenantEngine = mimirengineEngine{}
 var _ directIngestRecord = mimirengineRecord{}

@@ -168,7 +168,7 @@ func (e *Engine) ActiveSeries(cutoffMs int64) ActiveCounts {
 			}
 			perShard[index] = counts
 			if index == 0 {
-				ages.log(cutoffMs)
+				ages.log()
 			}
 		}()
 	}
@@ -274,7 +274,7 @@ func (a *activeAges) observe(series *Series, cutoffMs int64) {
 
 var lastActiveLog atomic.Int64
 
-func (a *activeAges) log(cutoffMs int64) {
+func (a *activeAges) log() {
 	now := time.Now().UnixNano()
 	last := lastActiveLog.Load()
 	if now-last < int64(3*time.Minute) || !lastActiveLog.CompareAndSwap(last, now) {

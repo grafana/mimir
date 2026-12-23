@@ -54,9 +54,9 @@ type DiskMapper struct {
 	files        []*chunkFile
 	first        uint32
 	nextSequence uint32
-	// What runs the unmaps of the files TruncateBefore removes, when they wait for their readers.
+	// What runs the unmaps of the files TruncateRetained removes, when they wait for their readers.
 	deferUnmap func(unmap func())
-	// What removes the files TruncateBefore drops, when a head snapshot written earlier may still reference them.
+	// What removes the files TruncateRetained drops, when a head snapshot written earlier may still reference them.
 	remove func(path string)
 }
 
@@ -138,13 +138,8 @@ func (m *DiskMapper) State() ([]FileState, uint32) {
 	return files, m.nextSequence
 }
 
-// Sync writes dirty mapped pages so a head snapshot never references chunk bytes that are not on
-// disk.
-func (m *DiskMapper) Sync() error {
-	return m.Syncer()()
-}
-
-// Syncer is Sync for the chunks written now, which can run without the caller's lock as long as no
+// Syncer returns what writes the dirty mapped pages of the chunks written now, so a head snapshot never references
+// chunk bytes that are not on disk. It can run without the caller's lock as long as no
 // file is removed or unmapped meanwhile: a paced head snapshot syncs while appends go on. It syncs
 // the pages written since the last sync only: syncing every mapped file whole each snapshot, even
 // those full and synced long before, was most of a snapshot's system time.
@@ -200,7 +195,7 @@ func (m *DiskMapper) Write(data []byte, maxTime int64) (Ref, error) {
 	return uint64(sequence)<<32 | uint64(offset), nil
 }
 
-// Read returns a chunk's bytes, which stay valid until TruncateBefore removes its file.
+// Read returns a chunk's bytes, which stay valid until TruncateRetained removes its file.
 func (m *DiskMapper) Read(ref Ref, length uint32) []byte {
 	return m.files[uint32(ref>>32)-m.first].read(ref, length)
 }
@@ -227,13 +222,13 @@ func (file *chunkFile) read(ref Ref, length uint32) []byte {
 	return file.data[offset : offset+int(length) : offset+int(length)]
 }
 
-// DeferUnmaps makes the files TruncateBefore removes stay mapped until release runs what it is given: the slices Read
+// DeferUnmaps makes the files TruncateRetained removes stay mapped until release runs what it is given: the slices Read
 // returned for them stay valid for the readers that have them, which then don't copy them.
 func (m *DiskMapper) DeferUnmaps(release func(unmap func())) {
 	m.deferUnmap = release
 }
 
-// DeferRemovals makes TruncateBefore hand the paths of the files it drops to remove instead of removing them: the
+// DeferRemovals makes TruncateRetained hand the paths of the files it drops to remove instead of removing them: the
 // last head snapshot may reference them, until the next one is written.
 func (m *DiskMapper) DeferRemovals(remove func(path string)) {
 	m.remove = remove
@@ -249,14 +244,9 @@ func (m *DiskMapper) NoteOutOfOrder(ref Ref) {
 	file.outOfOrderEnd = max(file.outOfOrderEnd, ref+1)
 }
 
-// TruncateBefore deletes files whose chunks all end before cutoff; callers must drop references
-// to them first, unless DeferUnmaps keeps them mapped for them.
-func (m *DiskMapper) TruncateBefore(cutoff int64) error {
-	return m.TruncateRetained(cutoff, math.MaxUint64)
-}
-
-// TruncateRetained is TruncateBefore for files without out-of-order chunks from outOfOrderFrom on, which the
-// retention keeps whatever their samples' times.
+// TruncateRetained deletes files whose chunks all end before cutoff, but those with out-of-order chunks from
+// outOfOrderFrom on, which the retention keeps whatever their samples' times. Callers must drop references to the files
+// first, unless DeferUnmaps keeps them mapped for them.
 func (m *DiskMapper) TruncateRetained(cutoff int64, outOfOrderFrom Ref) error {
 	var errs []error
 	for index, file := range m.files {

@@ -206,7 +206,7 @@ func TestColumnarLabelsPrototype(t *testing.T) {
 	encoded := liveHeapBytes() - before
 	var encodedBytes int
 	for _, l := range stored {
-		encodedBytes += l.HeapSize()
+		encodedBytes += 16 + len(l) // The string header and what it references.
 	}
 
 	before = liveHeapBytes()

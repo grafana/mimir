@@ -369,8 +369,7 @@ type headView struct {
 // once the range overlaps the head, and, like the TSDB's blocks overlapping the range, every series with data in the
 // range widened to block range boundaries.
 type labelWindow struct {
-	head             bool
-	rangeStart, rEnd int64
+	head bool
 	// The range widened to block range boundaries, which a series' data overlaps for the window to see it.
 	dataStart, dataEnd int64
 	// The blocks of the series the engine evicted idle that the TSDB's head still has, which a window overlapping the
@@ -387,7 +386,7 @@ type labelWindow struct {
 
 // The head's index is included when the range overlaps its in-order bounds, even for out-of-order queries.
 func (h headView) labelWindow(start, end int64) labelWindow {
-	w := labelWindow{head: h.minTime != math.MaxInt64 && end >= h.minTime && start <= h.maxTime, rangeStart: start, rEnd: end, headMin: max(h.headMin, h.minTime)}
+	w := labelWindow{head: h.minTime != math.MaxInt64 && end >= h.minTime && start <= h.maxTime, headMin: max(h.headMin, h.minTime)}
 	w.dataStart, w.dataEnd = rangeStart(start, h.rangeMs), satSub(rangeEnd(end, h.rangeMs), 1)
 	w.scanStart, w.scanEnd = w.dataStart, w.dataEnd
 	w.outOfOrder = outOfOrderRanges(h.blocks, w.dataStart, w.dataEnd)
@@ -1369,12 +1368,6 @@ func withLabelID(ids []uint64, id uint32) []uint64 {
 // labelValuesHook runs with the sets of values found in each shard, once the shards are unlocked, for tests.
 var labelValuesHook func(sets []map[string]struct{})
 
-// LabelValues returns the values of name of the matching series the label window of [start, end]
-// sees, sorted.
-func (s *Store) LabelValues(name string, start, end int64, matchers []LabelMatcher) ([]string, error) {
-	return s.LabelValuesLimited(name, start, end, matchers, 0)
-}
-
 // valueLimit is a lookup's limit on how many values each shard finds, 0 for none.
 type valueLimit int
 
@@ -1393,9 +1386,9 @@ func (p limitedPauser) pause() bool {
 	return !p.limit.reached(p.values) && p.read.pause()
 }
 
-// LabelValuesLimited is LabelValues returning at least limit of the values when it has that many, sorted, as the
-// TSDB's ingester does when the caller doesn't ask for the smallest: any limit of them, so each shard stops looking
-// once it found that many, where a limited lookup of a label of many values found them all. 0 for no limit.
+// LabelValuesLimited returns the values of name of the matching series the label window of [start, end] sees, sorted:
+// at least limit of them when it has that many, as the TSDB's ingester does when the caller doesn't ask for the
+// smallest: any limit of them, so each shard stops looking once it found that many, where a limited lookup of a label of many values found them all. 0 for no limit.
 func (s *Store) LabelValuesLimited(name string, start, end int64, matchers []LabelMatcher, limit int) ([]string, error) {
 	compiled, err := compileMatchers(matchers)
 	if err != nil {

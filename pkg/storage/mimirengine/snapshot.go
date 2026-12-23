@@ -46,17 +46,9 @@ var (
 
 const snapshotFileName = "snapshot"
 
-// SnapshotOffset is the Kafka position a head snapshot covers for one cluster.
-type SnapshotOffset struct {
-	Offset      int64
-	HasOffset   bool
-	TimestampMs int64
-}
-
-// Restored is a store restored from a head snapshot, with the positions it covers.
+// Restored is a store restored from a head snapshot.
 type Restored struct {
-	Store   *Store
-	Offsets []SnapshotOffset
+	Store *Store
 	// Set when the snapshot was written while ingestion went on: what to replay from for the head to be whole again.
 	Checkpoint []byte
 	// The engine's state the snapshot was written with, nil when it was written without one.
@@ -66,7 +58,6 @@ type Restored struct {
 // snapshotPlan is what a head snapshot holds beside the store, and how it is written.
 type snapshotPlan struct {
 	migration   *migrationIO
-	offsets     []SnapshotOffset
 	checkpoint  []byte
 	engineState []byte
 	// Called between batches of series and after each shard, with no shard locked, with how many series were written
@@ -332,20 +323,9 @@ func syncDirectory(directory string) error {
 }
 
 func (s *Store) writeSnapshotBody(w *snapshotWriter, plan snapshotPlan) error {
-	if err := w.length(len(plan.offsets)); err != nil {
+	// The format has a list of Kafka offsets here, which the checkpoint replaced.
+	if err := w.length(0); err != nil {
 		return err
-	}
-	for _, offset := range plan.offsets {
-		value := int64(math.MinInt64)
-		if offset.HasOffset {
-			value = offset.Offset
-		}
-		if err := w.i64(value); err != nil {
-			return err
-		}
-		if err := w.i64(offset.TimestampMs); err != nil {
-			return err
-		}
 	}
 	if err := errors.Join(w.optionalBytes(plan.checkpoint), w.optionalBytes(plan.engineState)); err != nil {
 		return err
@@ -929,19 +909,10 @@ func readSnapshot(file *os.File, chunkDir, tenantID string) (restored *Restored,
 	if err != nil {
 		return nil, err
 	}
-	offsets := make([]SnapshotOffset, offsetCount)
-	for index := range offsets {
-		offset, err := r.i64()
-		if err != nil {
+	// Older snapshots may list Kafka offsets, two integers each, which the checkpoint replaced.
+	for range 2 * offsetCount {
+		if _, err := r.i64(); err != nil {
 			return nil, err
-		}
-		timestamp, err := r.i64()
-		if err != nil {
-			return nil, err
-		}
-		offsets[index] = SnapshotOffset{Offset: offset, HasOffset: offset != math.MinInt64, TimestampMs: timestamp}
-		if !offsets[index].HasOffset {
-			offsets[index].Offset = 0
 		}
 	}
 	var checkpoint, engineState []byte
@@ -1028,7 +999,7 @@ func readSnapshot(file *os.File, chunkDir, tenantID string) (restored *Restored,
 	}
 	store := fromShards(tenantID, shards)
 	store.exemplars = restoredExemplars[tenantID]
-	return &Restored{Store: store, Offsets: offsets, Checkpoint: checkpoint, EngineState: engineState}, nil
+	return &Restored{Store: store, Checkpoint: checkpoint, EngineState: engineState}, nil
 }
 
 // reopenCold opens the cold blocks a snapshot lists and removes anything else, like the chunk

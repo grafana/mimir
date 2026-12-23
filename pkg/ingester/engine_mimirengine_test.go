@@ -846,7 +846,8 @@ func TestIngester_MimirEngineKeepsTheSamplesReplayedAfterACheckpointWhenTheResto
 	afterCheckpoint := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{series("a", base)}}
 
 	// The head of the crashed ingester, checkpointed with the first record.
-	crashed, err := mimirengine.OpenEngine(t.TempDir(), userID, mimirengine.EngineOptions{Shards: 2, Checkpoints: true})
+	crashedDir := t.TempDir()
+	crashed, err := mimirengine.OpenEngine(crashedDir, userID, mimirengine.EngineOptions{Shards: 2, Checkpoints: true})
 	require.NoError(t, err)
 	app := crashed.Appender(t.Context())
 	for _, s := range checkpointed.Timeseries {
@@ -855,7 +856,7 @@ func TestIngester_MimirEngineKeepsTheSamplesReplayedAfterACheckpointWhenTheResto
 	}
 	require.NoError(t, app.Commit())
 	require.NoError(t, crashed.Checkpoint(t.Context(), []byte(`{"kafka-offset.json":0}`), 0))
-	require.NoError(t, os.CopyFS(filepath.Join(cfg.BlocksStorageConfig.TSDB.Dir, userID), os.DirFS(crashed.Dir())))
+	require.NoError(t, os.CopyFS(filepath.Join(cfg.BlocksStorageConfig.TSDB.Dir, userID), os.DirFS(crashedDir)))
 	require.NoError(t, crashed.Close())
 
 	ingester, kafkaCluster, _ := createTestIngesterWithIngestStorage(t, &cfg, validation.NewOverrides(limits, nil), nil, nil, nil)

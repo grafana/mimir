@@ -11,27 +11,20 @@ import (
 	"github.com/grafana/mimir/pkg/storage/mimirengine/internal/chunks"
 )
 
-// appended is what an in-order append did: whether it stored a sample,
-// and whether it opened a chunk, for `cortex_ingester_tsdb_head_chunks_created_total`. A duplicate
-// of a stored sample is accepted without storing it again.
-type appended struct {
-	noop   bool
-	opened bool
-}
-
 // appendFloatInOrder appends a sample the head appender accepted in order, cutting the open chunk
-// on its size, then its estimated end time or sample count, like Prometheus's head.
-func appendFloatInOrder(series *Series, disk *chunks.DiskMapper, timestamp int64, value float64, oneOpenChunk bool, rangeMs int64) (appended, error) {
+// on its size, then its estimated end time or sample count, like Prometheus's head. A duplicate of a stored sample is
+// accepted without storing it again.
+func appendFloatInOrder(series *Series, disk *chunks.DiskMapper, timestamp int64, value float64, rangeMs int64) (stored bool, err error) {
 	// A float after histograms starts a new chunk, as the head keeps one open chunk.
-	if oneOpenChunk && series.histogram() != nil {
+	if series.histogram() != nil {
 		if err := cutHistogramHead(series, disk); err != nil {
-			return appended{}, err
+			return false, err
 		}
 	}
 	// Like Prometheus's head appender, the chunk's size is checked before its sample count.
 	if series.floatHead != nil && len(series.floatHead.appender.Bytes()) > maxXORBytesBeforeAppend {
 		if err := cutFloatHead(series, disk); err != nil {
-			return appended{}, err
+			return false, err
 		}
 	}
 	if fh := series.floatHead; fh != nil {
@@ -41,31 +34,30 @@ func appendFloatInOrder(series *Series, disk *chunks.DiskMapper, timestamp int64
 		}
 		if timestamp >= fh.nextAt || samples >= samplesPerChunk*2 {
 			if err := cutFloatHead(series, disk); err != nil {
-				return appended{}, err
+				return false, err
 			}
 		}
 	}
-	opened := series.floatHead == nil
-	if opened {
+	if series.floatHead == nil {
 		series.floatHead = &floatHead{appender: chunks.NewXORAppender(), minTime: timestamp, nextAt: rangeEnd(timestamp, rangeMs)}
 	}
 	fh := series.floatHead
 	// A float after an older float in the head can only follow a histogram at a later time, which
 	// the in-order check above rules out.
 	if last, ok := fh.appender.LastTimestamp(); ok && timestamp <= last {
-		return appended{noop: true}, nil
+		return false, nil
 	}
 	fh.appender.Append(timestamp, value)
 	series.dropColdLast()
-	return appended{opened: opened}, nil
+	return true, nil
 }
 
 // appendHistogramInOrder appends a histogram the head appender accepted in order.
-func appendHistogramInOrder(series *Series, disk *chunks.DiskMapper, h *mimirpb.Histogram, oneOpenChunk bool, rangeMs int64) (appended, error) {
+func appendHistogramInOrder(series *Series, disk *chunks.DiskMapper, h *mimirpb.Histogram, rangeMs int64) (stored bool, err error) {
 	// A histogram after floats starts a new chunk, like the head's one open chunk.
-	if oneOpenChunk && series.floatHead != nil {
+	if series.floatHead != nil {
 		if err := cutFloatHead(series, disk); err != nil {
-			return appended{}, err
+			return false, err
 		}
 	}
 	timestamp := h.Timestamp
@@ -87,34 +79,34 @@ func appendHistogramInOrder(series *Series, disk *chunks.DiskMapper, h *mimirpb.
 			(samples >= minSamplesPerHistogramChunk || timestamp >= nextRangeStart) {
 			next := chunks.NewHistogramAppender(h, hh)
 			if err := cutHistogramHead(series, disk); err != nil {
-				return appended{}, err
+				return false, err
 			}
 			series.setHistogram(next)
 			series.setHistogramNextAt(rangeEnd(timestamp, rangeMs))
 			series.setHistogramEndComputed(false)
-			return appended{opened: true}, nil
+			return true, nil
 		}
 	}
 	if series.histogram() == nil {
 		series.setHistogram(chunks.NewHistogramAppender(h, nil))
 		series.setHistogramNextAt(rangeEnd(timestamp, rangeMs))
 		series.setHistogramEndComputed(false)
-		return appended{opened: true}, nil
+		return true, nil
 	}
 	result, next, err := series.histogram().Append(h)
 	if err != nil {
-		return appended{}, err
+		return false, err
 	}
 	if result != chunks.AppendedNewChunk {
-		return appended{}, nil
+		return true, nil
 	}
 	if err := cutHistogramHead(series, disk); err != nil {
-		return appended{}, err
+		return false, err
 	}
 	series.setHistogram(next)
 	series.setHistogramNextAt(rangeEnd(timestamp, rangeMs))
 	series.setHistogramEndComputed(false)
-	return appended{opened: true}, nil
+	return true, nil
 }
 
 // newestInOrder is the in-order chunk ending last of those it lists that end at or after from.

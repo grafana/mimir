@@ -70,7 +70,7 @@ func TestMigratePrometheus(t *testing.T) {
 	checkpoint := []byte(`{"kafka-offset.json":42}`)
 	e, err := OpenEngineWithMigration(dir, "tenant", opts, *src, math.MinInt64, nil, func() ([]byte, error) { return checkpoint, nil })
 	require.NoError(t, err)
-	require.Equal(t, dir, e.Dir())
+	require.Equal(t, dir, e.dir)
 	require.Equal(t, want, querySamples(t, e, 0, 3*chunkRangeMs, nil, m))
 	require.NoError(t, e.Checkpoint(ctx, checkpoint, 0))
 	require.NoError(t, e.Abandon())

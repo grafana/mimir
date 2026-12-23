@@ -24,9 +24,8 @@ import (
 )
 
 type recordingFloatSink struct {
-	dropped  storage.DiscardedSampleStats
-	errors   []string
-	ingested []int
+	dropped storage.DiscardedSampleStats
+	errors  []string
 }
 
 func (s *recordingFloatSink) DiscardedSamples(dropped storage.DiscardedSampleStats) {
@@ -36,12 +35,6 @@ func (s *recordingFloatSink) DiscardedSamples(dropped storage.DiscardedSampleSta
 func (s *recordingFloatSink) Error(series int, err error, timestampMs int64) bool {
 	s.errors = append(s.errors, fmt.Sprintf("%d@%d: %v", series, timestampMs, err))
 	return true
-}
-
-func (s *recordingFloatSink) NeedsLabels() bool { return true }
-
-func (s *recordingFloatSink) Ingested(series int, _ promlabels.Labels, _ storage.SeriesRef) {
-	s.ingested = append(s.ingested, series)
 }
 
 func TestEngineCommitStats(t *testing.T) {
@@ -125,7 +118,6 @@ func TestEngineAppendFloatsMatchesAppender(t *testing.T) {
 	app := viaAppender.Appender(ctx)
 	for n, lset := range lsets {
 		ref, _ := app.GetRef(lset, lset.Hash())
-		touched := false
 		for _, sample := range request[n].Samples {
 			if sample.TimestampMs > 50_000_000 {
 				appenderSink.Error(n, fmt.Errorf("too-far-in-future"), sample.TimestampMs)
@@ -137,10 +129,6 @@ func TestEngineAppendFloatsMatchesAppender(t *testing.T) {
 				appenderSink.Error(n, err, sample.TimestampMs)
 				continue
 			}
-			touched = true
-		}
-		if touched {
-			appenderSink.Ingested(n, lset, ref)
 		}
 	}
 	require.NoError(t, app.Commit())
@@ -194,13 +182,6 @@ func TestEngineAppendFloatsMatchesAppender(t *testing.T) {
 	}
 	require.NotEmpty(t, appenderErrors)
 	require.Equal(t, appenderErrors, floatErrors)
-	var appenderTouched []int
-	for _, n := range appenderSink.ingested {
-		if n < 30 {
-			appenderTouched = append(appenderTouched, n)
-		}
-	}
-	require.Equal(t, appenderTouched, floatsSink.ingested)
 
 	query := func(engine *Engine) map[string][]decodedSample {
 		q, err := engine.ChunkQuerier(0, 200_000_000)
@@ -303,10 +284,8 @@ func BenchmarkEngineIngestBatch(b *testing.B) {
 
 type countingFloatSink struct{ errors int }
 
-func (*countingFloatSink) DiscardedSamples(storage.DiscardedSampleStats)      {}
-func (s *countingFloatSink) Error(int, error, int64) bool                     { s.errors++; return true }
-func (*countingFloatSink) NeedsLabels() bool                                  { return false }
-func (*countingFloatSink) Ingested(int, promlabels.Labels, storage.SeriesRef) {}
+func (*countingFloatSink) DiscardedSamples(storage.DiscardedSampleStats) {}
+func (s *countingFloatSink) Error(int, error, int64) bool                { s.errors++; return true }
 
 // BenchmarkEngineSelectBigGroup selects nothing from a name group of 50k series by an equality matcher on a label
 // that more series than the group have, so the engine reads the label of each series of the group to find out.

@@ -232,3 +232,17 @@ func requireRangesSamples(t *testing.T, appender *HistogramAppender, want []mimi
 		require.Equal(t, wantEncoded, gotEncoded, "sample %d", index)
 	}
 }
+
+// Samples returns the open chunk's samples for NewHistogramAppenderFromSamples: the first one
+// carries the chunk header as its reset hint.
+func (a *HistogramAppender) Samples() ([]mimirpb.Histogram, error) {
+	encoded := a.Encoded()
+	samples, err := DecodeHistograms(encoded.Encoding, encoded.Data)
+	if err != nil {
+		return nil, err
+	}
+	if len(samples) > 0 {
+		samples[0].ResetHint = HintOf(a.Header())
+	}
+	return samples, nil
+}

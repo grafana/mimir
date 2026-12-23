@@ -132,7 +132,7 @@ func TestMergingColdBlocksAnswersTheSame(t *testing.T) {
 	require.Positive(t, low)
 	require.Equal(t, want, readEverything(t, engine))
 	// And after the engine opens them again.
-	dir := engine.Dir()
+	dir := engine.dir
 	require.NoError(t, engine.Close())
 	reopened, err := OpenEngine(dir, "tenant", EngineOptions{Shards: 16, SecondaryHashFunction: secondaryHash})
 	require.NoError(t, err)

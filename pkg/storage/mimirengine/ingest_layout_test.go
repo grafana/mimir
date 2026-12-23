@@ -55,42 +55,17 @@ func TestRW2PreparedIdentityWithLongLabels(t *testing.T) {
 	}
 }
 
-type layoutLabelSink struct {
-	rw2Sink
-	labels map[int]string
-}
-
-func (s *layoutLabelSink) NeedsLabels() bool { return true }
-func (s *layoutLabelSink) Ingested(index int, lset promlabels.Labels, _ storage.SeriesRef) {
-	s.labels[index] = lset.String()
-}
-
-type layoutRefSink struct{ layoutLabelSink }
-
-func (s *layoutRefSink) NeedsLabels() bool { return false }
-func (s *layoutRefSink) IngestedRef(index int, _ storage.SeriesRef) bool {
-	return index == 0
-}
-
 func TestRW2PreparedLabelsWithFallbackSeries(t *testing.T) {
 	engine := rw2Engine(t, 2)
 	lsets := []promlabels.Labels{rw2Labels(0), promlabels.FromStrings("__name__", "new", "unknown_layout_label", "value"), rw2Labels(1)}
 	record := layoutRecord(t, lsets, 1000)
 	defer record.Release()
-	sink := &layoutLabelSink{labels: map[int]string{}}
+	sink := &rw2Sink{}
 	leftover, ingested, err := engine.AppendRW2(record, 0, 1<<62, 1000, false, sink)
 	require.NoError(t, err)
 	require.Equal(t, []int{1}, leftover)
 	require.Equal(t, 2, ingested)
 	require.Zero(t, sink.errors)
-	require.Equal(t, map[int]string{0: lsets[0].String(), 2: lsets[2].String()}, sink.labels)
-	refSink := &layoutRefSink{layoutLabelSink: layoutLabelSink{labels: map[int]string{}}}
-	leftover, ingested, err = engine.AppendRW2(record, 0, 1<<62, 1000, false, refSink)
-	require.NoError(t, err)
-	require.Equal(t, []int{1}, leftover)
-	require.Equal(t, 2, ingested)
-	require.Zero(t, refSink.errors)
-	require.Equal(t, map[int]string{2: lsets[2].String()}, refSink.labels)
 }
 
 func layoutEngine(t *testing.T) *Engine {

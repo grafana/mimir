@@ -262,20 +262,6 @@ func (a *HistogramAppender) RangeSamples(fn func(count int, sample *mimirpb.Hist
 	})
 }
 
-// Samples returns the open chunk's samples for NewHistogramAppenderFromSamples: the first one
-// carries the chunk header as its reset hint.
-func (a *HistogramAppender) Samples() ([]mimirpb.Histogram, error) {
-	encoded := a.Encoded()
-	samples, err := DecodeHistograms(encoded.Encoding, encoded.Data)
-	if err != nil {
-		return nil, err
-	}
-	if len(samples) > 0 {
-		samples[0].ResetHint = HintOf(a.Header())
-	}
-	return samples, nil
-}
-
 // DecodeHistograms decodes a histogram (encoding 5) or float histogram (6) chunk, with the reset
 // hints and stale markers the Prometheus iterator reports: gauge chunks mark every sample as a
 // gauge, other chunks leave the first sample's hint unknown and mark the others as not a counter

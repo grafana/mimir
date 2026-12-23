@@ -103,9 +103,7 @@ func TestXORAppenderMatchesBatchEncodingAndRoundTrips(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, int64(1_000_015), last)
 	require.Equal(t, EncodeXOR(samples), appender.Bytes())
-	var state bytes.Buffer
-	require.NoError(t, appender.WriteState(&state))
-	restored, err := ReadXORAppenderState(&state)
+	restored, err := ReadXORAppenderState(bytes.NewReader(appender.AppendState(nil)))
 	require.NoError(t, err)
 	restored.Append(1_000_030, 2.0)
 	appender.Append(1_000_030, 2.0)

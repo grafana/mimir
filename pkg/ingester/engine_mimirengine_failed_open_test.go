@@ -53,7 +53,8 @@ func TestIngester_MimirEngineReplaysWhatTheRestoredHeadsMissAfterAnotherTenantFa
 			}
 			// The crashed ingester consumed both records; its head was checkpointed after the first, or never.
 			records := []*mimirpb.WriteRequest{record(base - 10_000), record(base)}
-			crashed, err := mimirengine.OpenEngine(t.TempDir(), restoredTenant, mimirengine.EngineOptions{Shards: 2, Checkpoints: true})
+			crashedDir := t.TempDir()
+			crashed, err := mimirengine.OpenEngine(crashedDir, restoredTenant, mimirengine.EngineOptions{Shards: 2, Checkpoints: true})
 			require.NoError(t, err)
 			app := crashed.Appender(t.Context())
 			_, err = app.Append(0, labels.FromStrings(model.MetricNameLabel, "a"), 0, base-10_000, 1, nil, nil, storage.AppendV2Options{})
@@ -62,7 +63,7 @@ func TestIngester_MimirEngineReplaysWhatTheRestoredHeadsMissAfterAnotherTenantFa
 			if checkpointed {
 				require.NoError(t, crashed.Checkpoint(t.Context(), []byte(`{"kafka-offset.json":0}`), 0))
 			}
-			require.NoError(t, os.CopyFS(filepath.Join(dataDir, restoredTenant), os.DirFS(crashed.Dir())))
+			require.NoError(t, os.CopyFS(filepath.Join(dataDir, restoredTenant), os.DirFS(crashedDir)))
 			require.NoError(t, crashed.Close())
 
 			// The other tenant's engine directory can't be read, like after a disk error.

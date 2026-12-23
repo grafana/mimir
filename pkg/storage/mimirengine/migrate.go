@@ -373,7 +373,7 @@ func (e *Engine) importTSDB(db *tsdb.DB, reg *prometheus.Registry, budget *migra
 					switch typ {
 					case chunkenc.ValFloat:
 						_, v := it.At()
-						_, err = appendFloatInOrder(&entry.series, shard.disk, maxt, v, true, e.store.blockRangeMs)
+						_, err = appendFloatInOrder(&entry.series, shard.disk, maxt, v, e.store.blockRangeMs)
 					case chunkenc.ValHistogram, chunkenc.ValFloatHistogram:
 						var h mimirpb.Histogram
 						if typ == chunkenc.ValHistogram {
@@ -383,7 +383,7 @@ func (e *Engine) importTSDB(db *tsdb.DB, reg *prometheus.Registry, budget *migra
 							_, v := it.AtFloatHistogram(nil)
 							h = mimirpb.FromFloatHistogramToHistogramProto(maxt, v)
 						}
-						_, err = appendHistogramInOrder(&entry.series, shard.disk, &h, true, e.store.blockRangeMs)
+						_, err = appendHistogramInOrder(&entry.series, shard.disk, &h, e.store.blockRangeMs)
 					default:
 						return fmt.Errorf("unsupported sample type %v", typ)
 					}

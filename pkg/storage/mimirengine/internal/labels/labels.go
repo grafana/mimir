@@ -200,13 +200,6 @@ func (l Labels) Range(visit func(name, value string)) {
 	}
 }
 
-// Pairs returns the labels as pairs.
-func (l Labels) Pairs() [][2]string {
-	var pairs [][2]string
-	l.Range(func(name, value string) { pairs = append(pairs, [2]string{name, value}) })
-	return pairs
-}
-
 // EqPairs reports whether these are pairs, in order. The store checks this for every series it
 // appends to, on short names and values, where a full comparison per string cost more.
 func (l Labels) EqPairs(pairs [][2]string) bool {
@@ -220,17 +213,6 @@ func (l Labels) EqPairs(pairs [][2]string) bool {
 	_, _, more := it.Next()
 	return !more
 }
-
-func (l Labels) Len() int {
-	n := 0
-	it := l.Iter()
-	for _, _, ok := it.Next(); ok; _, _, ok = it.Next() {
-		n++
-	}
-	return n
-}
-
-func (l Labels) IsEmpty() bool { return len(l) == 0 }
 
 // Get returns the value of name, empty when absent like Prometheus.
 func (l Labels) Get(name string) string {
@@ -440,11 +422,6 @@ func (l Labels) Lookup(id uint32) (string, bool) {
 		}
 	}
 	return "", false
-}
-
-// HeapSize returns the heap bytes of the buffer, with the string header that references it.
-func (l Labels) HeapSize() int {
-	return 16 + len(l)
 }
 
 // Compare orders labels by name then value, pair by pair, like Prometheus.

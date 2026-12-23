@@ -127,7 +127,7 @@ func TestCompareLabelsOrdersLikePrometheus(t *testing.T) {
 	names := labels.TakeSnapshot()
 	for _, a := range all {
 		for _, b := range all {
-			want := promlabels.Compare(promlabels.FromStrings(flattenPairs(a.Pairs())...), promlabels.FromStrings(flattenPairs(b.Pairs())...))
+			want := promlabels.Compare(promlabels.FromStrings(flattenPairs(a)...), promlabels.FromStrings(flattenPairs(b)...))
 			got := compareLabels(names, a, b)
 			require.Equal(t, want < 0, got < 0, "%v vs %v", a, b)
 			require.Equal(t, want == 0, got == 0, "%v vs %v", a, b)
@@ -135,11 +135,9 @@ func TestCompareLabelsOrdersLikePrometheus(t *testing.T) {
 	}
 }
 
-func flattenPairs(pairs [][2]string) []string {
+func flattenPairs(l labels.Labels) []string {
 	var out []string
-	for _, pair := range pairs {
-		out = append(out, pair[0], pair[1])
-	}
+	l.Range(func(name, value string) { out = append(out, name, value) })
 	return out
 }
 

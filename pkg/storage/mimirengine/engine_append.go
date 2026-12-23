@@ -881,8 +881,8 @@ func (a *engineAppender) commitSample(entry *seriesEntry, state *shardState, sam
 		if math.Float64bits(v) == value.QuietZeroNaN {
 			v = 0
 		}
-		result, err := appendFloatInOrder(series, state.disk, sample.t, v, true, a.e.store.blockRangeMs)
-		return err == nil && !result.noop, false, err
+		stored, err := appendFloatInOrder(series, state.disk, sample.t, v, a.e.store.blockRangeMs)
+		return stored, false, err
 	default:
 		isOOO, err := appendableHistogram(last, sample.t, sample.h, sample.fh, a.headMaxt, a.minValidTime, a.oooWindow)
 		if err != nil {
@@ -906,8 +906,8 @@ func (a *engineAppender) commitSample(entry *seriesEntry, state *shardState, sam
 			a.sameValue.add(entry.labels)
 			return false, false, nil
 		}
-		result, err := appendHistogramInOrder(series, state.disk, &proto, true, a.e.store.blockRangeMs)
-		return err == nil && !result.noop, false, err
+		stored, err := appendHistogramInOrder(series, state.disk, &proto, a.e.store.blockRangeMs)
+		return stored, false, err
 	}
 }
 

@@ -778,16 +778,6 @@ func (s *coldSelector) keptParts() []selectorPart {
 	return s.parts
 }
 
-func (b *coldBlock) lookupCandidatesIn(table *coldTenantIndex, tenant string, selector *coldSelector, matchers []compiledMatcher) ([]uint32, bool, uint64, bool) {
-	list, kept := b.keptCandidatesIn(table, tenant, selector, matchers)
-	if kept == nil {
-		return list, false, 0, false
-	}
-	// The bits are set before they are said to be.
-	ready := kept.matchedSet.Load()
-	return list, true, kept.matched.Load(), ready
-}
-
 // keptCandidatesIn returns the selector's candidates in the table, with what is kept of them, or nil when they were not.
 func (b *coldBlock) keptCandidatesIn(table *coldTenantIndex, tenant string, selector *coldSelector, matchers []compiledMatcher) ([]uint32, *cachedCandidates) {
 	table.candidatesLock.RLock()
@@ -965,11 +955,6 @@ func hasPostingsMatcher(matchers []compiledMatcher) bool {
 		}
 	}
 	return false
-}
-
-func (b *coldBlock) candidates(tenant string, matchers []compiledMatcher) []uint32 {
-	list, _ := b.candidatesSatisfying(tenant, matchers)
-	return list
 }
 
 // candidatesSatisfying is candidates, with the index of a matcher every candidate is known to satisfy, or -1: a name

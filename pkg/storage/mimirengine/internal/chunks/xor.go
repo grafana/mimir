@@ -118,15 +118,6 @@ func (a *XORAppender) Len() int {
 	return int(a.count)
 }
 
-func (a *XORAppender) IsEmpty() bool {
-	return a.count == 0
-}
-
-// ByteCapacity is the heap bytes the open chunk holds.
-func (a *XORAppender) ByteCapacity() int {
-	return cap(a.out.bytes)
-}
-
 // LastTimestamp is the newest sample's timestamp, false without samples.
 func (a *XORAppender) LastTimestamp() (int64, bool) {
 	return a.previousTime, a.count > 0
@@ -187,13 +178,8 @@ func (a *XORAppender) Bytes() []byte {
 
 const xorStateFixed = 2 + 8 + 8 + 8 + 3 + 4
 
-// WriteState writes the appender for ReadXORAppenderState.
-func (a *XORAppender) WriteState(w io.Writer) error {
-	_, err := w.Write(a.AppendState(nil))
-	return err
-}
-
-// AppendState appends what WriteState writes to dst, which a caller that writes the states of many appenders reuses.
+// AppendState appends the state ReadXORAppenderState reads to dst, which a caller that writes the states of many
+// appenders reuses.
 func (a *XORAppender) AppendState(dst []byte) []byte {
 	var fixed [xorStateFixed]byte
 	binary.LittleEndian.PutUint16(fixed[0:], a.count)
@@ -205,7 +191,7 @@ func (a *XORAppender) AppendState(dst []byte) []byte {
 	return append(append(dst, fixed[:]...), a.out.bytes...)
 }
 
-// ReadXORAppenderState reads what WriteState wrote.
+// ReadXORAppenderState reads what AppendState appended.
 func ReadXORAppenderState(r io.Reader) (XORAppender, error) {
 	var fixed [xorStateFixed]byte
 	if _, err := io.ReadFull(r, fixed[:]); err != nil {

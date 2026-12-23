@@ -201,7 +201,7 @@ func (w labelWindow) withoutClosed(closedEnd int64) labelWindow {
 // block of it has them.
 func (h headView) rangeWindow(start int64) labelWindow {
 	end := start + h.rangeMs - 1
-	return labelWindow{rangeStart: start, rEnd: end, dataStart: start, dataEnd: end, scanStart: start, scanEnd: end, headMin: max(h.headMin, h.minTime), outOfOrder: outOfOrderRanges(h.blocks, start, end)}
+	return labelWindow{dataStart: start, dataEnd: end, scanStart: start, scanEnd: end, headMin: max(h.headMin, h.minTime), outOfOrder: outOfOrderRanges(h.blocks, start, end)}
 }
 
 // rangeNames returns the label names of the ranges, finding those of the ranges no lookup found them of yet.

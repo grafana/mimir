@@ -113,8 +113,8 @@ func searchHash(sorted []uint64, hash uint64) bool {
 }
 
 // writeBlock records the block over [minTime, maxTime) of the head series holds picks, unless it
-// picks none: Prometheus writes no empty block, and reports whether it did. No shard lock is held.
-func (e *Engine) writeBlock(minTime, maxTime, dataEnd int64, kind byte, holds func(shard int, series *Series) bool) bool {
+// picks none: Prometheus writes no empty block. No shard lock is held.
+func (e *Engine) writeBlock(minTime, maxTime, dataEnd int64, kind byte, holds func(shard int, series *Series) bool) {
 	var hashes []uint64
 	// An in-order block keeps no series, so one says it isn't empty.
 	oneDoes := kind == blockInOrder
@@ -133,7 +133,7 @@ func (e *Engine) writeBlock(minTime, maxTime, dataEnd int64, kind byte, holds fu
 		}
 		shard.RUnlock()
 	}
-	return e.recordBlock(minTime, maxTime, dataEnd, kind, hashes)
+	e.recordBlock(minTime, maxTime, dataEnd, kind, hashes)
 }
 
 // recordBlock records the block over [minTime, maxTime) of the series with hashes, in any order and repeated, of their

@@ -156,5 +156,5 @@ func BenchmarkLabelPostingsRequests(b *testing.B) {
 
 // dataWindow is the window of a lookup that sees the series with data in [start, end], the head's aside.
 func dataWindow(start, end int64) labelWindow {
-	return labelWindow{rangeStart: start, rEnd: end, dataStart: start, dataEnd: end, scanStart: start, scanEnd: end}
+	return labelWindow{dataStart: start, dataEnd: end, scanStart: start, scanEnd: end}
 }
