@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-kit/log"
@@ -17,6 +18,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/stretchr/testify/assert"
@@ -26,6 +28,8 @@ import (
 	"github.com/grafana/mimir/pkg/frontend/querymiddleware/subqueryspinoff"
 	"github.com/grafana/mimir/pkg/frontend/querymiddleware/testdatagen"
 	"github.com/grafana/mimir/pkg/querier"
+	"github.com/grafana/mimir/pkg/querier/stats"
+	"github.com/grafana/mimir/pkg/streamingpromql"
 	"github.com/grafana/mimir/pkg/util"
 )
 
@@ -556,6 +560,73 @@ func TestSubquerySpinOff_ClassifiesQueryCreationErrors(t *testing.T) {
 			require.Equal(t, testCase.expected, err)
 			require.Nil(t, resp)
 			require.Equal(t, testCase.expectedWarned, strings.Contains(logs.String(), "failed to create new query from subquery spin request"), "logs: %s", logs.String())
+		})
+	}
+}
+
+// TestSubquerySpinOff_QueryStoppedWhileBeingPlannedByTheMimirQueryEngine verifies that the middleware reports, and
+// does not log as a warning, a query that the Mimir query engine stopped while planning it, according to why it was stopped
+// and not according to the context error that the planning pass returned.
+func TestSubquerySpinOff_QueryStoppedWhileBeingPlannedByTheMimirQueryEngine(t *testing.T) {
+	testCases := map[string]struct {
+		timeout  time.Duration
+		pass     func(cancel context.CancelFunc) error
+		expected error
+	}{
+		"timed out, and the pass returns a cancellation from a lower layer": {
+			timeout: time.Second,
+			pass: func(context.CancelFunc) error {
+				time.Sleep(3 * time.Second)
+				return fmt.Errorf("lower layer: %w", context.Canceled)
+			},
+			expected: apierror.New(apierror.TypeTimeout, "lower layer: context canceled"),
+		},
+		"cancelled, and the pass returns a timeout from a lower layer": {
+			timeout: time.Minute,
+			pass: func(cancel context.CancelFunc) error {
+				cancel()
+				return fmt.Errorf("lower layer: %w", context.DeadlineExceeded)
+			},
+			expected: apierror.New(apierror.TypeCanceled, "lower layer: context deadline exceeded"),
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(user.InjectOrgID(t.Context(), "test"))
+				defer cancel()
+
+				opts := streamingpromql.NewTestEngineOpts()
+				opts.CommonOpts.Reg = prometheus.NewPedanticRegistry()
+				opts.CommonOpts.Timeout = testCase.timeout
+
+				planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+				require.NoError(t, err)
+				planner.RegisterASTOptimizationPass(callbackASTPass{apply: func(context.Context, parser.Expr) (parser.Expr, error) {
+					return nil, testCase.pass(cancel)
+				}})
+
+				engine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(opts.CommonOpts.Reg), planner)
+				require.NoError(t, err)
+
+				req := &PrometheusInstantQueryRequest{
+					path:      "/query",
+					time:      util.TimeToMillis(end),
+					queryExpr: parseQuery(t, `min_over_time((changes(metric_counter[5m]))[1h:1m])`),
+				}
+
+				var logs bytes.Buffer
+				logger := log.NewLogfmtLogger(&logs)
+
+				spinoffMiddleware := newSpinOffSubqueriesMiddleware(mockLimits{subquerySpinOffEnabled: true}, logger, engine, prometheus.NewPedanticRegistry(), nil, defaultStepFunc, subqueryspinoff.Options{})
+
+				resp, err := spinoffMiddleware.Wrap(mockHandlerWith(nil, nil)).Do(ctx, req)
+
+				require.Equal(t, testCase.expected, err)
+				require.Nil(t, resp)
+				require.NotContains(t, logs.String(), "failed to create new query from subquery spin request")
+			})
 		})
 	}
 }
