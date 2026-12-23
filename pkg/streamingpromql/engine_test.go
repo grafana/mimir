@@ -6927,7 +6927,7 @@ func TestEngine_QueryStoppedWhileBeingPlannedCanBeClassified(t *testing.T) {
 
 			require.EqualError(t, err, "lower layer: context canceled")
 
-			// The query timed out, so every way of reading the error reports a timeout, whatever the lower layer returned.
+			// The query timed out, so every way of reading the wrapped errors reports a timeout, whatever the lower layer returned.
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.NotErrorIs(t, err, context.Canceled)
 
@@ -6951,7 +6951,7 @@ func TestEngine_QueryStoppedWhileBeingPlannedCanBeClassified(t *testing.T) {
 
 		require.EqualError(t, err, "lower layer: context deadline exceeded")
 
-		// The query was cancelled, so every way of reading the error reports a cancellation, whatever the lower layer returned.
+		// The query was cancelled, so every way of reading the wrapped errors reports a cancellation, whatever the lower layer returned.
 		require.ErrorIs(t, err, context.Canceled)
 		require.NotErrorIs(t, err, context.DeadlineExceeded)
 
