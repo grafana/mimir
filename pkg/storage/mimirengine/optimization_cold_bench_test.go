@@ -113,7 +113,7 @@ func BenchmarkOptimizationColdWrite(b *testing.B) {
 					if stream {
 						block, err = benchmarkStreamColdBlock(dir, uint64(i), rows)
 					} else {
-						block, err = buildMemoryColdBlock(dir, uint64(i), rows)
+						block, err = writeMemoryColdBlock(dir, uint64(i), rows)
 					}
 					if err != nil {
 						b.Fatal(err)
@@ -132,7 +132,7 @@ func BenchmarkOptimizationColdWrite(b *testing.B) {
 }
 func TestOptimizationColdWriterEquivalent(t *testing.T) {
 	rows := benchFrozen(1000, 12)
-	a, err := buildMemoryColdBlock(t.TempDir(), 1, slices.Clone(rows))
+	a, err := writeMemoryColdBlock(t.TempDir(), 1, slices.Clone(rows))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +162,7 @@ func TestColdWriterWithDifferentTenantLabels(t *testing.T) {
 		frozen("a", [][2]string{{"__name__", "up"}, {"job", "api"}}, [2]int64{1, 2}),
 		frozen("c", [][2]string{{"__name__", "up"}, {"service", "agent"}}, [2]int64{30, 40}),
 	}
-	want, err := buildMemoryColdBlock("", 1, slices.Clone(rows))
+	want, err := buildMemoryColdBlock(1, slices.Clone(rows))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -419,7 +419,7 @@ func BenchmarkOptimizationColdMerge(b *testing.B) {
 				for i := 2500; i < len(rows); i++ {
 					rows[i].labels = labels.FromSorted([][2]string{{"__name__", "unique"}, {"pod", fmt.Sprintf("pod-%d-%d", r, i)}})
 				}
-				block, err := buildMemoryColdBlock(source, uint64(r), rows)
+				block, err := writeMemoryColdBlock(source, uint64(r), rows)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -475,7 +475,7 @@ func TestOptimizationColdMergeEquivalent(t *testing.T) {
 			}
 			rows[i].chunks = chunkListFromMetas(metas)
 		}
-		block, err := buildMemoryColdBlock(t.TempDir(), uint64(r), rows)
+		block, err := writeMemoryColdBlock(t.TempDir(), uint64(r), rows)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -550,7 +550,7 @@ func BenchmarkOptimizationColdMergeShapes(b *testing.B) {
 						}
 						rows[i].chunks = chunkListFromMetas(metas)
 					}
-					block, err := buildMemoryColdBlock(source, uint64(r), rows)
+					block, err := writeMemoryColdBlock(source, uint64(r), rows)
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -639,9 +639,41 @@ func baselineMergedBlock(directory string, id uint64, blocks []*coldBlock, kept 
 	if len(frozen) == 0 {
 		return nil, nil
 	}
-	block, err := buildMemoryColdBlock(directory, id, frozen)
+	block, err := writeMemoryColdBlock(directory, id, frozen)
 	if err == nil && kept != nil {
 		block.retainedTo = kept.cutoff
 	}
 	return block, err
+}
+
+// writeMemoryColdBlock writes the block built in memory to directory, which the streamed blocks are compared with.
+func writeMemoryColdBlock(directory string, id uint64, series []frozenSeries) (*coldBlock, error) {
+	block, err := buildMemoryColdBlock(id, series)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		return nil, err
+	}
+	path := coldBlockPath(directory, id)
+	if err := writeSynced(path, block.data); err != nil {
+		return nil, err
+	}
+	return openColdBlock(path, id, false)
+}
+
+func writeSynced(path string, data []byte) error {
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
 }

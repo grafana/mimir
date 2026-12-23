@@ -116,12 +116,12 @@ func coldBlockPath(directory string, id uint64) string {
 // buildColdBlock writes series to a new block in directory, or keeps it in memory without one.
 func buildColdBlock(directory string, id uint64, series []frozenSeries) (*coldBlock, error) {
 	if directory == "" {
-		return buildMemoryColdBlock(directory, id, series)
+		return buildMemoryColdBlock(id, series)
 	}
 	return writeColdBlock(directory, id, series)
 }
 
-func buildMemoryColdBlock(directory string, id uint64, series []frozenSeries) (*coldBlock, error) {
+func buildMemoryColdBlock(id uint64, series []frozenSeries) (*coldBlock, error) {
 	sort.SliceStable(series, func(a, b int) bool {
 		if series[a].tenant != series[b].tenant {
 			return series[a].tenant < series[b].tenant
@@ -282,28 +282,7 @@ func buildMemoryColdBlock(directory string, id uint64, series []frozenSeries) (*
 		blockMax = max(blockMax, maxTime)
 	}
 	out = binary.LittleEndian.AppendUint32(out, crc32.ChecksumIEEE(out))
-	var (
-		block *coldBlock
-		err   error
-	)
-	if directory == "" {
-		block, err = parseColdBlock(id, out, false, "", false)
-	} else {
-		if err := os.MkdirAll(directory, 0o755); err != nil {
-			return nil, fmt.Errorf("create cold block directory %s: %w", directory, err)
-		}
-		path := coldBlockPath(directory, id)
-		temporary := path + ".tmp"
-		if err := writeSynced(temporary, out); err != nil {
-			return nil, fmt.Errorf("create cold block %s: %w", temporary, err)
-		}
-		if err := os.Rename(temporary, path); err != nil {
-			return nil, err
-		}
-		// Not checksummed: out was, and reading the file back would read every page of it a second time, which also
-		// makes the kernel count them as the container's active working set.
-		block, err = openColdBlock(path, id, false)
-	}
+	block, err := parseColdBlock(id, out, false, "", false)
 	if err != nil {
 		return nil, err
 	}
@@ -311,22 +290,6 @@ func buildMemoryColdBlock(directory string, id uint64, series []frozenSeries) (*
 		return nil, fmt.Errorf("cold block %d time range mismatch", id)
 	}
 	return block, nil
-}
-
-func writeSynced(path string, data []byte) error {
-	file, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	if _, err := file.Write(data); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return err
-	}
-	return file.Close()
 }
 
 // openColdBlock maps the block at path, checking its checksum when verify says to.

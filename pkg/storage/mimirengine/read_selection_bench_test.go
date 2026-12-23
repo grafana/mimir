@@ -89,7 +89,7 @@ func BenchmarkStreamedColdTimeWindow(b *testing.B) {
 // A merged block can hold hours of chunks when the query only reads a few minutes.
 func BenchmarkColdSelectionTimeWindow(b *testing.B) {
 	rows := benchFrozen(1000, 360)
-	block, err := buildMemoryColdBlock(b.TempDir(), 1, rows)
+	block, err := writeMemoryColdBlock(b.TempDir(), 1, rows)
 	require.NoError(b, err)
 	b.Cleanup(func() { require.NoError(b, block.close()) })
 	cold := &coldState{blocks: []*coldBlock{block}}
