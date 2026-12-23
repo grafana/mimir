@@ -247,6 +247,9 @@ func (p *PreallocTimeseries) DeleteExemplarByMovingLast(ix int) {
 	if ix < last {
 		p.Exemplars[ix] = p.Exemplars[last]
 	}
+	// Clear the removed slot. Otherwise two slots share the same slice of labels after the move, and when the
+	// timeseries is reused from the pool, DeepCopyTimeseries writes the labels of two exemplars into that slice.
+	p.Exemplars[last] = Exemplar{}
 	p.Exemplars = p.Exemplars[:last]
 	p.clearUnmarshalData()
 }
