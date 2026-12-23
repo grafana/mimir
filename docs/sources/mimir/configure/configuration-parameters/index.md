@@ -2443,6 +2443,31 @@ The `frontend` block configures the query-frontend.
 # CLI flag: -query-frontend.active-series-write-timeout
 [active_series_write_timeout: <duration> | default = 5m]
 
+retry_after_header:
+  # (experimental) Enables inclusion of the Retry-After header in the response:
+  # true includes it for client retry guidance, false omits it.
+  # CLI flag: -query-frontend.retry-after-header.enabled
+  [enabled: <boolean> | default = false]
+
+  # (experimental) Minimum duration of the Retry-After HTTP header in responses
+  # to 429 errors when the tenant's query-scheduler queue is full. Must be a
+  # whole number of seconds, greater than or equal to 1s, and less than or equal
+  # to -query-frontend.retry-after-header.max-backoff. Backoff is calculated as
+  # MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either
+  # direction. RetryAttempt is the value of the Retry-Attempt HTTP header.
+  # CLI flag: -query-frontend.retry-after-header.min-backoff
+  [min_backoff: <duration> | default = 6s]
+
+  # (experimental) Maximum duration of the Retry-After HTTP header in responses
+  # to 429 errors when the tenant's query-scheduler queue is full. Must be a
+  # whole number of seconds, greater than or equal to 1s, and greater than or
+  # equal to -query-frontend.retry-after-header.min-backoff. Backoff is
+  # calculated as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of
+  # 50% in either direction. RetryAttempt is the value of the Retry-Attempt HTTP
+  # header.
+  # CLI flag: -query-frontend.retry-after-header.max-backoff
+  [max_backoff: <duration> | default = 1m36s]
+
 # Address of the query-scheduler component, in host:port format. The host should
 # resolve to all query-scheduler instances. This option should be set only when
 # query-scheduler component is in use and
@@ -7610,41 +7635,29 @@ The `memcached` block configures the Memcached-based caching backend. The suppor
 # CLI flag: -<prefix>.memcached.max-idle-connections
 [max_idle_connections: <int> | default = 100]
 
-# (advanced) The maximum number of concurrent asynchronous operations can occur.
+# (advanced) The maximum number of concurrent asynchronous set operations can
+# occur.
 # CLI flag: -<prefix>.memcached.max-async-concurrency
-[max_async_concurrency: <int> | default = 50]
+[max_async_concurrency: <int> | default = 16]
 
-# (advanced) The maximum number of enqueued asynchronous operations allowed.
+# (advanced) The maximum number of batches of multiple items that can be queued.
 # CLI flag: -<prefix>.memcached.max-async-buffer-size
-[max_async_buffer_size: <int> | default = 25000]
+[max_async_buffer_size: <int> | default = 128]
 
-# (experimental) Enable the use of an alternate async queue for writes that
-# batches them for efficiency.
-# CLI flag: -<prefix>.memcached.async-buffer-batch-enabled
-[async_buffer_batch_enabled: <boolean> | default = false]
-
-# (experimental) The maximum number of batches of multiple items that can be
-# queued if the alternate async queue for writes is in use.
-# CLI flag: -<prefix>.memcached.max-queued-batches
-[max_queued_batches: <int> | default = 128]
-
-# (experimental) Number of items within a batch to write to a server in a single
-# network operation if the alternate async queue for writes is in use.
+# (advanced) Number of items within a batch to write to a server in a single
+# network operation.
 # CLI flag: -<prefix>.memcached.max-async-buffer-server-batch-size
-[max_async_buffer_server_batch_size: <int> | default = 64]
+[max_async_buffer_server_batch_size: <int> | default = 32]
 
-# (experimental) Number of items to batch before flushing if the alternate async
-# queue for writes is in use.
+# (advanced) Number of items to batch before flushing.
 # CLI flag: -<prefix>.memcached.max-async-buffer-batch-items
 [max_async_buffer_batch_items: <int> | default = 1024]
 
-# (experimental) Size of items to batch before flushing if the alternate async
-# queue for writes is in use.
+# (advanced) Size of items to batch before flushing.
 # CLI flag: -<prefix>.memcached.max-async-buffer-batch-size
 [max_async_buffer_batch_size: <int> | default = 16777216]
 
-# (experimental) Max age of items to batch before flushing if the alternate
-# async queue for writes is in use.
+# (advanced) Max age of items to batch before flushing.
 # CLI flag: -<prefix>.memcached.max-async-buffer-batch-age
 [max_async_buffer_batch_age: <duration> | default = 1s]
 

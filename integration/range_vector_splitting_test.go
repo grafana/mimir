@@ -102,10 +102,12 @@ func setupRangeVectorSplittingTest(t *testing.T, tenantID string, extraFlags map
 
 	flags := mergeFlags(BlocksStorageFlags(), BlocksStorageS3Flags(), map[string]string{
 		"-querier.query-engine": "mimir",
-		"-querier.mimir-query-engine.range-vector-splitting.enabled":                                   "true",
-		"-querier.mimir-query-engine.range-vector-splitting.split-interval":                            "5m",
-		"-querier.mimir-query-engine.range-vector-splitting.backend":                                   "memcached",
-		"-querier.mimir-query-engine.range-vector-splitting.memcached.addresses":                       "dns+" + memcached.NetworkEndpoint(e2ecache.MemcachedPort),
+		"-querier.mimir-query-engine.range-vector-splitting.enabled":             "true",
+		"-querier.mimir-query-engine.range-vector-splitting.split-interval":      "5m",
+		"-querier.mimir-query-engine.range-vector-splitting.backend":             "memcached",
+		"-querier.mimir-query-engine.range-vector-splitting.memcached.addresses": "dns+" + memcached.NetworkEndpoint(e2ecache.MemcachedPort),
+		// Flush every item immediately so we have a predictable number of operations to assert on.
+		"-querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-batch-items":    "1",
 		"-querier.mimir-query-engine.enable-range-query-range-vector-common-subexpression-elimination": "true",
 	}, extraFlags)
 
