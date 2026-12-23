@@ -18,6 +18,7 @@ import (
 	"unsafe"
 
 	"github.com/go-kit/log"
+	"github.com/grafana/dskit/cancellation"
 	"github.com/grafana/dskit/concurrency"
 	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
@@ -6887,6 +6888,8 @@ func TestEngine_QueryStoppedWhileBeingPlannedCanBeClassified(t *testing.T) {
 
 		require.EqualError(t, err, "client went away")
 		require.ErrorIs(t, err, cause)
+		require.ErrorIs(t, err, context.Canceled)
+		require.NotErrorIs(t, err, context.DeadlineExceeded)
 
 		cancelledErr, ok := errors.AsType[promql.ErrQueryCanceled](err)
 		require.True(t, ok, "expected the error to be recognised as promql.ErrQueryCanceled")
@@ -6958,6 +6961,53 @@ func TestEngine_QueryStoppedWhileBeingPlannedCanBeClassified(t *testing.T) {
 
 		_, ok = errors.AsType[promql.ErrQueryTimeout](err)
 		require.False(t, ok)
+	})
+
+	// A query is cancelled with a cause that matches context.Canceled when it is cancelled in the way most of Mimir does it,
+	// and with an arbitrary error when a sibling request failed.
+	causes := map[string]error{
+		"a cause that matches context.Canceled": cancellation.NewErrorf("client went away"),
+		"a cause that is any other error":       errors.New("client went away"),
+	}
+	for name, cause := range causes {
+		t.Run("cancelled with "+name+", with a pass that returns a timeout from a lower layer", func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(user.InjectOrgID(t.Context(), "test"))
+			engine := newEngine(t, time.Minute, &callbackASTPass{name: "pass that notices the cancellation", apply: func(_ context.Context, _ parser.Expr) (parser.Expr, error) {
+				cancel(cause)
+				return nil, fmt.Errorf("lower layer: %w", context.DeadlineExceeded)
+			}})
+
+			_, err := engine.NewInstantQuery(ctx, nil, nil, "up", time.Unix(0, 0))
+
+			// The message is the one of the pass, but what the error wraps follows the context: its cause and its error.
+			require.EqualError(t, err, "lower layer: context deadline exceeded")
+			require.ErrorIs(t, err, cause)
+			require.ErrorIs(t, err, context.Canceled)
+			require.NotErrorIs(t, err, context.DeadlineExceeded)
+
+			cancelledErr, ok := errors.AsType[promql.ErrQueryCanceled](err)
+			require.True(t, ok, "expected the error to be recognised as promql.ErrQueryCanceled")
+			require.Equal(t, promql.ErrQueryCanceled("planning"), cancelledErr)
+
+			_, ok = errors.AsType[promql.ErrQueryTimeout](err)
+			require.False(t, ok)
+		})
+	}
+
+	t.Run("the error returned by the pass is only kept in the message", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			errFromPass := errors.New("error from the pass")
+			engine := newEngine(t, time.Second, &callbackASTPass{name: "slow pass", apply: func(_ context.Context, _ parser.Expr) (parser.Expr, error) {
+				time.Sleep(3 * time.Second)
+				return nil, fmt.Errorf("%w: %w", errFromPass, context.Canceled)
+			}})
+
+			_, err := engine.NewInstantQuery(user.InjectOrgID(t.Context(), "test"), nil, nil, "up", time.Unix(0, 0))
+
+			require.EqualError(t, err, "error from the pass: context canceled")
+			require.NotErrorIs(t, err, errFromPass)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		})
 	})
 
 	t.Run("a pass that fails for another reason after the timeout is not recognised as stopped", func(t *testing.T) {
