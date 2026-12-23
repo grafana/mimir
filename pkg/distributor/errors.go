@@ -114,9 +114,12 @@ var _ ErrorWithHTTPStatusCode = requestBodyError{}
 //
 //   - errors that already carry an HTTP status code (httpgrpc) are returned
 //     unchanged;
-//   - a canceled request (context.Canceled) maps to 499 Client Closed
-//     Request, matching how the handlers already treat cancellation after
-//     parsing;
+//   - a canceled request maps to 499 Client Closed Request, matching how
+//     the handlers already treat cancellation after parsing. Cancellation is
+//     detected from the error chain (context.Canceled) or from the request
+//     context: a client disconnect during a body read often surfaces only as
+//     a connection error or unexpected EOF in the chain, while the request
+//     context is already canceled;
 //   - a request body that could not be read in time (context deadline, OS
 //     deadline or a network timeout) maps to 408 Request Timeout: the client
 //     did not finish sending the request within the time the server was
@@ -126,7 +129,7 @@ var _ ErrorWithHTTPStatusCode = requestBodyError{}
 //
 // Cancellation and timeout errors keep their error chain (see
 // requestBodyError) instead of being flattened into an httpgrpc error.
-func wrapParserError(err error) error {
+func wrapParserError(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -134,9 +137,9 @@ func wrapParserError(err error) error {
 		return err
 	}
 	switch {
-	case errors.Is(err, context.Canceled):
+	case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
 		return requestBodyError{err: err, statusCode: statusClientClosedRequest}
-	case isRequestTimeoutError(err):
+	case isRequestTimeoutError(err) || errors.Is(ctx.Err(), context.DeadlineExceeded):
 		return requestBodyError{err: err, statusCode: http.StatusRequestTimeout}
 	default:
 		return httpgrpc.Error(http.StatusBadRequest, err.Error())

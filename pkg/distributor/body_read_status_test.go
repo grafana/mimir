@@ -39,9 +39,16 @@ func (timeoutNetError) Error() string   { return "read tcp: i/o timeout" }
 func (timeoutNetError) Timeout() bool   { return true }
 func (timeoutNetError) Temporary() bool { return true }
 
+func canceledContext() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
 func TestWrapParserError(t *testing.T) {
 	tests := []struct {
 		name           string
+		ctx            context.Context
 		err            error
 		expectedStatus int
 		// expectedIs, when set, must remain matchable via errors.Is on the
@@ -72,6 +79,13 @@ func TestWrapParserError(t *testing.T) {
 			expectedStatus: http.StatusRequestTimeout,
 		},
 		{
+			name:           "client disconnect surfacing as unexpected EOF with canceled request context maps to 499",
+			ctx:            canceledContext(),
+			err:            fmt.Errorf("read body: %w", io.ErrUnexpectedEOF),
+			expectedStatus: statusClientClosedRequest,
+			expectedIs:     io.ErrUnexpectedEOF,
+		},
+		{
 			name:           "malformed payload maps to 400",
 			err:            errors.New("decompress snappy: corrupt input"),
 			expectedStatus: http.StatusBadRequest,
@@ -90,7 +104,11 @@ func TestWrapParserError(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			wrapped := wrapParserError(tt.err)
+			ctx := tt.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			wrapped := wrapParserError(ctx, tt.err)
 			require.Error(t, wrapped)
 
 			if resp, ok := httpgrpc.HTTPResponseFromError(wrapped); ok {
@@ -107,7 +125,7 @@ func TestWrapParserError(t *testing.T) {
 		})
 	}
 
-	assert.NoError(t, wrapParserError(nil))
+	assert.NoError(t, wrapParserError(context.Background(), nil))
 }
 
 // TestHandlers_BodyReadErrorStatus checks that the remote-write, OTLP and

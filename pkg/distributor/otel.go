@@ -126,7 +126,7 @@ func OTLPHandler(
 			var req mimirpb.PreallocWriteRequest
 			uncompressedSize, err := parser(ctx, r, maxRecvMsgSize, rb, &req, logger)
 			if err != nil {
-				err = wrapParserError(err)
+				err = wrapParserError(ctx, err)
 
 				rb.CleanUp()
 				return nil, nil, 0, err

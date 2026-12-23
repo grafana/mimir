@@ -83,7 +83,7 @@ func InfluxHandler(
 				// Keep the read-limit error unwrapped so the handler below can
 				// reply 413; wrapParserError would flatten it into a 400.
 				if !errors.Is(err, influxio.ErrReadLimitExceeded) {
-					err = wrapParserError(err)
+					err = wrapParserError(ctx, err)
 				}
 				rb.CleanUp()
 				return nil, nil, 0, err
