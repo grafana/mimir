@@ -201,7 +201,13 @@ func (s *shardBySeriesBase) processShardedRequests(ctx context.Context, reqs []*
 					return errShardCountTooLow
 				}
 				body, _ := io.ReadAll(resp.Body)
-				return apierror.Newf(apiErrorTypeForShardStatus(resp.StatusCode), "received unexpected response from upstream: status %d, body: %s", resp.StatusCode, string(body))
+				apiErr := apierror.Newf(apiErrorTypeForShardStatus(resp.StatusCode), "received unexpected response from upstream: status %d, body: %s", resp.StatusCode, string(body))
+				// A 429 with no Content-Type means that the query-scheduler queue is full.
+				// Codec.DecodeMetricsQueryResponse uses the same rule.
+				if resp.StatusCode == http.StatusTooManyRequests && resp.Header.Get("Content-Type") == "" {
+					apiErr = apiErr.WithRetryAfterFromConfig()
+				}
+				return apiErr
 			}
 
 			if err := handle(childCtx, resp); err != nil {

@@ -63,6 +63,13 @@ func Test_shardActiveNativeHistogramMetricsMiddleware_RoundTrip(t *testing.T) {
 		}
 	}
 
+	errorIs := func(target error) func(t *testing.T, err error) bool {
+		return func(t *testing.T, err error) bool {
+			require.ErrorIs(t, err, target)
+			return false
+		}
+	}
+
 	errTooManyOutstandingRequests := apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests")
 
 	tests := map[string]struct {
@@ -176,6 +183,18 @@ func Test_shardActiveNativeHistogramMetricsMiddleware_RoundTrip(t *testing.T) {
 
 			errorResponse:    errors.New("upstream error"),
 			checkResponseErr: apiErrorOfType(apierror.TypeInternal, "upstream error"),
+		},
+		"upstream response: context canceled": {
+			request: validReq,
+
+			errorResponse:    context.Canceled,
+			checkResponseErr: errorIs(context.Canceled),
+		},
+		"upstream response: context deadline exceeded": {
+			request: validReq,
+
+			errorResponse:    context.DeadlineExceeded,
+			checkResponseErr: errorIs(context.DeadlineExceeded),
 		},
 		"upstream response: API error": {
 			request: validReq,

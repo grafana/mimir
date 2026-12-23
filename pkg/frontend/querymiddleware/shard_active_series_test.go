@@ -17,8 +17,10 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/go-kit/log"
+	"github.com/grafana/dskit/cancellation"
 	"github.com/grafana/dskit/user"
 	"github.com/klauspost/compress/s2"
 	"github.com/pkg/errors"
@@ -64,6 +66,13 @@ func Test_shardActiveSeriesMiddleware_RoundTrip(t *testing.T) {
 			require.ErrorAs(t, err, &apiErr)
 			assert.Equal(t, typ, apiErr.Type)
 			assert.Contains(t, apiErr.Message, msg)
+			return false
+		}
+	}
+
+	errorIs := func(target error) func(t *testing.T, err error) bool {
+		return func(t *testing.T, err error) bool {
+			require.ErrorIs(t, err, target)
 			return false
 		}
 	}
@@ -209,6 +218,20 @@ func Test_shardActiveSeriesMiddleware_RoundTrip(t *testing.T) {
 				require.Same(t, errTooManyOutstandingRequests, err)
 				return false
 			},
+		},
+		{
+			name:    "upstream response: context canceled",
+			request: validReq,
+
+			errorResponse:    context.Canceled,
+			checkResponseErr: errorIs(context.Canceled),
+		},
+		{
+			name:    "upstream response: context deadline exceeded",
+			request: validReq,
+
+			errorResponse:    context.DeadlineExceeded,
+			checkResponseErr: errorIs(context.DeadlineExceeded),
 		},
 		{
 			name:    "honours shard count from request header",
@@ -511,6 +534,66 @@ func Test_shardActiveSeriesMiddleware_RoundTrip_ShardFailureOrder(t *testing.T) 
 			assert.Equal(t, "error", res.Status)
 			assert.Contains(t, res.Error, tt.expectedBodyErr)
 		})
+	}
+}
+
+func Test_shardActiveSeriesMiddleware_RoundTrip_ContextCause(t *testing.T) {
+	upstream := RoundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":[]}`))}, nil
+	})
+	s := newShardActiveSeriesMiddleware(upstream, 0, false, mockLimits{totalShards: 2}, log.NewNopLogger())
+
+	// This is the cause that transport.Handler sets for the active series write timeout.
+	// It matches context.Canceled, but the error of the expired context is context.DeadlineExceeded.
+	cause := cancellation.NewErrorf("write deadline exceeded")
+	ctx, cancel := context.WithDeadlineCause(user.InjectOrgID(t.Context(), "test"), time.Now().Add(-time.Second), cause)
+	defer cancel()
+
+	r := httptest.NewRequest("GET", "/active_series?selector=metric", nil)
+	resp, err := s.RoundTrip(r.WithContext(ctx))
+	require.Nil(t, resp)
+	require.ErrorIs(t, err, cause)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func Test_shardBySeriesBase_tooManyRequestsRetryHint(t *testing.T) {
+	middlewares := map[string]func(upstream http.RoundTripper) http.RoundTripper{
+		"active series": func(upstream http.RoundTripper) http.RoundTripper {
+			return newShardActiveSeriesMiddleware(upstream, 0, false, mockLimits{totalShards: 2}, log.NewNopLogger())
+		},
+		"active native histogram metrics": func(upstream http.RoundTripper) http.RoundTripper {
+			return newShardActiveNativeHistogramMetricsMiddleware(upstream, 0, mockLimits{totalShards: 2}, log.NewNopLogger())
+		},
+	}
+
+	tests := map[string]struct {
+		statusCode   int
+		contentType  string
+		expectedHint apierror.RetryHint
+	}{
+		"429 with no Content-Type": {statusCode: http.StatusTooManyRequests, expectedHint: apierror.RetryAfterFromConfig{}},
+		"429 with a Content-Type":  {statusCode: http.StatusTooManyRequests, contentType: "application/json"},
+		"503 with no Content-Type": {statusCode: http.StatusServiceUnavailable},
+	}
+
+	for middlewareName, newMiddleware := range middlewares {
+		for name, tt := range tests {
+			t.Run(middlewareName+"/"+name, func(t *testing.T) {
+				upstream := RoundTripFunc(func(*http.Request) (*http.Response, error) {
+					header := http.Header{}
+					if tt.contentType != "" {
+						header.Set("Content-Type", tt.contentType)
+					}
+					return &http.Response{StatusCode: tt.statusCode, Header: header, Body: io.NopCloser(strings.NewReader("shard error"))}, nil
+				})
+
+				r := httptest.NewRequest("GET", "/active_series?selector=metric", nil)
+				_, err := newMiddleware(upstream).RoundTrip(r.WithContext(user.InjectOrgID(t.Context(), "test")))
+				require.Error(t, err)
+				require.Equal(t, tt.expectedHint, apierror.RetryHintFromError(err))
+			})
+		}
 	}
 }
 

@@ -98,7 +98,7 @@ func (s *shardActiveSeriesMiddleware) mergeResponses(ctx context.Context, reqs [
 			// A failed shard cancels reqCtx. A shard that returns 200 OK after that
 			// must not commit the response, so the client gets the failed shard's
 			// status.
-			if err := reqCtx.Err(); err != nil {
+			if err := context.Cause(reqCtx); err != nil {
 				_, _ = io.Copy(io.Discard, resp.Body)
 				_ = resp.Body.Close()
 				return err
