@@ -42,7 +42,7 @@ func appendBenchSeries(b *testing.B, e *Engine, count int, ts int64, lset func(n
 
 // Lookups of one metric, from ones of a few series to ones worth a goroutine per shard.
 func BenchmarkMetricLabelLookups(b *testing.B) {
-	for _, series := range []int{10, 100, 1000, 10_000, 100_000} {
+	for _, series := range []int{10, 100, 500, 1000, 10_000, 100_000} {
 		e, err := OpenEngine("", "synthetic", EngineOptions{Shards: defaultTenantShards})
 		require.NoError(b, err)
 		b.Cleanup(func() { require.NoError(b, e.Close()) })
@@ -71,6 +71,56 @@ func BenchmarkMetricLabelLookups(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// Lookups of small metrics over the blocks of past hours, whose series are looked up after the head's.
+func BenchmarkMetricLabelLookupsWithHistory(b *testing.B) {
+	const hour, metrics = int64(3_600_000), 100
+	for _, series := range []int{10, 100, 500} {
+		e, err := OpenEngine("", "synthetic", EngineOptions{Shards: defaultTenantShards, TimelyCompaction: true, IdleEvictionMs: hour / 2})
+		require.NoError(b, err)
+		b.Cleanup(func() { require.NoError(b, e.Close()) })
+		for generation := range int64(12) {
+			appendBenchSeries(b, e, series*metrics, generation*hour, func(n int) promlabels.Labels {
+				return promlabels.FromStrings("__name__", fmt.Sprintf("metric_%d", n%metrics), "job", fmt.Sprintf("job-%d", n/metrics%20), "namespace", fmt.Sprintf("namespace-%d", n/metrics%50), "pod", fmt.Sprintf("pod-%d-%d", generation, n))
+			})
+			require.NoError(b, e.Compact(b.Context()))
+		}
+		for _, window := range []struct {
+			name  string
+			start int64
+		}{{"recent", 11*hour - 300_000}, {"history", 0}} {
+			q, err := e.Querier(window.start, 11*hour)
+			require.NoError(b, err)
+			b.Cleanup(func() { require.NoError(b, q.Close()) })
+			for _, label := range []string{"", "job"} {
+				kind := "names"
+				if label != "" {
+					kind = "values"
+				}
+				b.Run(fmt.Sprintf("%s/%s/series=%d", kind, window.name, series), func(b *testing.B) {
+					b.ReportAllocs()
+					defer reportCPU(b)()
+					n := 0
+					for b.Loop() {
+						matcher := eq("__name__", fmt.Sprintf("metric_%d", n%metrics))
+						n++
+						var got []string
+						want := 4
+						if label == "" {
+							got, _, err = q.LabelNames(b.Context(), nil, matcher)
+						} else {
+							got, _, err = q.LabelValues(b.Context(), label, nil, matcher)
+							want = min(20, series)
+						}
+						if err != nil || len(got) != want {
+							b.Fatal(len(got), err)
+						}
+					}
+				})
+			}
+		}
 	}
 }
 

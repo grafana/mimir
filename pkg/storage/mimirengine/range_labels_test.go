@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 	"unsafe"
 
 	promlabels "github.com/prometheus/prometheus/model/labels"
@@ -600,5 +601,41 @@ func TestHeadLabelNamesFollowNewNames(t *testing.T) {
 			require.Equal(t, want, got)
 			got[0] = "modified by the caller"
 		}
+	}
+}
+
+func TestShardWalksVisitEveryShardOnce(t *testing.T) {
+	e, err := OpenEngine("", "synthetic", EngineOptions{Shards: 16})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, e.Close()) })
+	app := e.Appender(t.Context())
+	for n := range 3000 {
+		metric := "large"
+		if n%100 == 0 {
+			metric = "small"
+		}
+		_, err := app.Append(0, promlabels.FromStrings("__name__", metric, "pod", fmt.Sprint(n)), 0, 1000, 1, nil, nil, storage.AppendV2Options{})
+		require.NoError(t, err)
+	}
+	require.NoError(t, app.Commit())
+	for _, budget := range []time.Duration{0, 1, time.Microsecond, 5 * time.Microsecond, time.Hour} {
+		visits := make([]int, 16)
+		e.store.perShardWithColdWithin(budget, func(shard int, _ *tenant, _ *shardRead) { visits[shard]++ })
+		require.Equal(t, slices.Repeat([]int{1}, 16), visits, "budget %s", budget)
+	}
+	q, err := e.Querier(0, 2000)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, q.Close()) })
+	for metric, count := range map[string]int{"small": 30, "large": 2970, "absent": 0} {
+		names, _, err := q.LabelNames(t.Context(), nil, eq("__name__", metric))
+		require.NoError(t, err)
+		values, _, err := q.LabelValues(t.Context(), "pod", nil, eq("__name__", metric))
+		require.NoError(t, err)
+		require.Len(t, values, count, metric)
+		if count == 0 {
+			require.Empty(t, names)
+			continue
+		}
+		require.Equal(t, []string{"__name__", "pod"}, names, metric)
 	}
 }

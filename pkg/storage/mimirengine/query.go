@@ -949,15 +949,59 @@ func (s *Store) headView() headView {
 	return headView{headMin: t.headMin, minTime: t.minTime, maxTime: t.maxTime, truncatedTo: t.truncatedTo, blocks: t.blocks, rangeMs: s.blockRangeMs}
 }
 
-// perShardWithColdParallel is perShardWithCold with a goroutine per shard, for lookups that scan
-// every series: each query is given its shard's index and writes only to its own results.
-func (s *Store) perShardWithColdParallel(query func(shard int, t *tenant, read *shardRead)) {
-	s.perShardWithColdMaybeParallel(true, query)
+const (
+	// maxSerialSeries is about how many series of a metric a lookup visits one shard after the other: up to there, waking
+	// a goroutine per shard takes longer than it saves, and several times the CPU time.
+	maxSerialSeries = 512
+	// maxSerialSeriesWithCold is maxSerialSeries of the lookups that read cold blocks too, where a metric has more series
+	// than in memory, each slower to look up.
+	maxSerialSeriesWithCold = 32
+	// maxSerialTime is how long such a lookup may take over all shards: as soon as those done say that it takes longer,
+	// the shards left get a goroutine each. The estimate of its series is from one shard, and doesn't have the cold
+	// blocks', which most of a lookup of past hours is.
+	maxSerialTime = 40 * time.Microsecond
+)
+
+// perShardOfMatchers runs the query with a goroutine per shard, starting with the shards one after the other when the matchers select
+// a metric of few series.
+func (s *Store) perShardOfMatchers(window labelWindow, matchers []compiledMatcher, query func(shard int, t *tenant, read *shardRead)) {
+	budget := time.Duration(0)
+	for index := range matchers {
+		if matcher := &matchers[index]; matcher.kind == kindEqual && matcher.name == metricNameLabel {
+			// A metric's series are spread over the shards by their labels' hash: one shard tells about how many it has.
+			series, cold := s.shards[0].seriesOfName(matcher.value, window)
+			limit := maxSerialSeries
+			if cold {
+				limit = maxSerialSeriesWithCold
+			}
+			if series*len(s.shards) <= limit {
+				budget = maxSerialTime
+			}
+			break
+		}
+	}
+	s.perShardWithColdWithin(budget, query)
 }
 
-// perShardWithColdMaybeParallel is perShardWithColdParallel, or with the shards one after the other, for lookups the
-// head's index answers: waking a goroutine per shard took longer than their work.
-func (s *Store) perShardWithColdMaybeParallel(parallel bool, query func(shard int, t *tenant, read *shardRead)) {
+// seriesOfName returns how many series in memory the shard has of the metric, and whether the window reads its cold blocks.
+func (s *shardState) seriesOfName(name string, window labelWindow) (series int, cold bool) {
+	s.RLock()
+	defer s.RUnlock()
+	cold = window.scans() && s.cold.overlaps(window.dataStart, window.dataEnd)
+	t := s.tenant.Load()
+	if t == nil {
+		return 0, cold
+	}
+	id, ok := t.series.names[name]
+	if !ok {
+		return 0, cold
+	}
+	return len(t.series.groups[id].entries), cold
+}
+
+// perShardWithColdWithin runs the query on the shards one after the other while all of them would take no longer than
+// the budget, then on those left with a goroutine each. Each query is given its shard's index and writes only to its own results.
+func (s *Store) perShardWithColdWithin(budget time.Duration, query func(shard int, t *tenant, read *shardRead)) {
 	timer := startReadTimer(phaseLabels)
 	run := func(index int, shard *shardState) {
 		shard.RLock()
@@ -974,18 +1018,24 @@ func (s *Store) perShardWithColdMaybeParallel(parallel bool, query func(shard in
 		defer read.headDone()
 		query(index, t, &read)
 	}
-	if !parallel {
-		for index, shard := range s.shards {
-			run(index, shard)
+	next := 0
+	if budget > 0 {
+		started := time.Now()
+		for next < len(s.shards) {
+			run(next, s.shards[next])
+			next++
+			// Using up the budget first would add it to the lookups that need the goroutines.
+			if time.Since(started) > budget/time.Duration(len(s.shards))*time.Duration(next) {
+				break
+			}
 		}
-		return
 	}
 	var wg sync.WaitGroup
-	for index, shard := range s.shards {
+	for index := next; index < len(s.shards); index++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			run(index, shard)
+			run(index, s.shards[index])
 		}()
 	}
 	wg.Wait()
@@ -1102,7 +1152,7 @@ func (s *Store) LabelNames(start, end int64, matchers []LabelMatcher) ([]string,
 	view := s.headView()
 	window := view.labelWindow(start, end)
 	if len(compiled) > 0 {
-		return sortedNameKeys(s.labelNamesIn(window, compiled)), nil
+		return s.labelNamesIn(window, compiled), nil
 	}
 	closed, window := s.closedLabels(view, window)
 	names := []string{}
@@ -1110,7 +1160,7 @@ func (s *Store) LabelNames(start, end int64, matchers []LabelMatcher) ([]string,
 	case window.head:
 		names = s.headWindowNames(window)
 	case window.scans() || len(window.headIdle) > 0:
-		names = sortedNameKeys(s.labelNamesIn(window, nil))
+		names = s.labelNamesIn(window, nil)
 	}
 	return s.rangeNames(view, closed, names), nil
 }
@@ -1125,7 +1175,7 @@ func (s *Store) headWindowNames(window labelWindow) []string {
 	if !cached {
 		missing = make(map[string]struct{})
 	}
-	s.perShardWithColdMaybeParallel(false, func(_ int, t *tenant, read *shardRead) {
+	s.perShardWithColdWithin(math.MaxInt64, func(_ int, t *tenant, read *shardRead) {
 		var filter entryFilter
 		if t.series.headEvicted > 0 {
 			sees := window
@@ -1190,12 +1240,35 @@ func sortedLabelNames(seen []bool) []string {
 	return names
 }
 
-// labelNamesIn scans windows that cannot be answered from head counts.
-func (s *Store) labelNamesIn(window labelWindow, compiled []compiledMatcher) map[string]struct{} {
-	perShard := make([]map[string]struct{}, len(s.shards))
-	s.perShardWithColdMaybeParallel(true, func(shard int, t *tenant, read *shardRead) {
-		names := map[string]struct{}{}
-		perShard[shard] = names
+// labelNamesIn scans windows that cannot be answered from head counts. The names are sorted.
+func (s *Store) labelNamesIn(window labelWindow, compiled []compiledMatcher) []string {
+	// By id over the shards, which mostly have the same names: a set of names for each took most of a small lookup.
+	var (
+		found     []uint64
+		foundLock sync.Mutex
+	)
+	add := func(ids []uint64) {
+		foundLock.Lock()
+		defer foundLock.Unlock()
+		if len(ids) > len(found) {
+			found = append(found, make([]uint64, len(ids)-len(found))...)
+		}
+		for i, word := range ids {
+			found[i] |= word
+		}
+	}
+	addCold := func(names []string, has func(id int) bool) {
+		var words [16]uint64
+		ids := words[:0]
+		for i, name := range names {
+			if has(i) {
+				// Blocks' names are interned when they are opened.
+				ids = withLabelID(ids, labels.Intern(name))
+			}
+		}
+		add(ids)
+	}
+	s.perShardOfMatchers(window, compiled, func(_ int, t *tenant, read *shardRead) {
 		// Keep small lookups on the stack even when the IDs span several words.
 		var words [16]uint64
 		headIDs := words[:0]
@@ -1216,10 +1289,12 @@ func (s *Store) labelNamesIn(window labelWindow, compiled []compiledMatcher) map
 			}
 			if window.includes(entry) {
 				forEachLabelID(entry.labels, func(id uint32) {
-					if word := int(id / 64); word >= len(headIDs) {
-						headIDs = append(headIDs, make([]uint64, word+1-len(headIDs))...)
+					// Inlined for every label of every series, unlike withLabelID.
+					if word := int(id / 64); word < len(headIDs) {
+						headIDs[word] |= 1 << (id % 64)
+						return
 					}
-					headIDs[id/64] |= 1 << (id % 64)
+					headIDs = withLabelID(headIDs, id)
 				})
 			}
 			return true
@@ -1232,22 +1307,28 @@ func (s *Store) labelNamesIn(window labelWindow, compiled []compiledMatcher) map
 			}
 		}
 		read.headDone()
-		for i, word := range headIDs {
-			for ; word != 0; word &= word - 1 {
-				names[labels.Name(uint32(i*64+bits.TrailingZeros64(word)))] = struct{}{}
-			}
-		}
+		add(headIDs)
 		cold := read.cold
 		if len(compiled) == 0 {
+			names := make(map[string]struct{}, len(headIDs))
+			for i, word := range headIDs {
+				for ; word != 0; word &= word - 1 {
+					names[labels.Name(uint32(i*64+bits.TrailingZeros64(word)))] = struct{}{}
+				}
+			}
 			window.coldLabelNames(cold, s.tenantID, names)
+			addCold(slices.Collect(maps.Keys(names)), func(int) bool { return true })
 			return
 		}
 		// Names are collected by block-local id, without decoding the values or inserting every
 		// series' names: a block's names are the same few for most of its series.
-		seen := map[*coldBlock][]bool{}
+		var seen map[*coldBlock][]bool
 		idsOf := func(block *coldBlock) []bool {
 			ids, ok := seen[block]
 			if !ok {
+				if seen == nil {
+					seen = map[*coldBlock][]bool{}
+				}
 				ids = make([]bool, len(block.names))
 				seen[block] = ids
 			}
@@ -1262,14 +1343,27 @@ func (s *Store) labelNamesIn(window labelWindow, compiled []compiledMatcher) map
 			series.rangeNameIDs(func(id uint64) { ids[id] = true })
 		})
 		for block, ids := range seen {
-			for id, ok := range ids {
-				if ok {
-					names[block.names[id]] = struct{}{}
-				}
-			}
+			addCold(block.names, func(id int) bool { return ids[id] })
 		}
 	})
-	return mergeSets(perShard)
+	names := []string{}
+	table := labels.TakeSnapshot()
+	for i, word := range found {
+		for ; word != 0; word &= word - 1 {
+			names = append(names, table.Name(uint32(i*64+bits.TrailingZeros64(word))))
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// withLabelID adds the label name id to a set of them, a bit for each.
+func withLabelID(ids []uint64, id uint32) []uint64 {
+	if word := int(id / 64); word >= len(ids) {
+		ids = append(ids, make([]uint64, word+1-len(ids))...)
+	}
+	ids[id/64] |= 1 << (id % 64)
+	return ids
 }
 
 // labelValuesHook runs with the sets of values found in each shard, once the shards are unlocked, for tests.
@@ -1368,7 +1462,7 @@ func (s *Store) labelValuesIn(window labelWindow, name string, id uint32, known 
 		}
 		coldPerShard[shard] = lists
 	}
-	s.perShardWithColdParallel(func(shard int, t *tenant, read *shardRead) {
+	s.perShardOfMatchers(window, compiled, func(shard int, t *tenant, read *shardRead) {
 		if len(compiled) == 0 && window.head && name == metricNameLabel {
 			groups := t.series.headMetricNameGroups()
 			headNames[shard] = groups

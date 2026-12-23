@@ -211,7 +211,7 @@ func (s *Store) rangeNames(view headView, sets []*rangeLabels, names []string) [
 		if found == nil {
 			finding := set.lockFinding(namesKey)
 			if found = set.names.Load(); found == nil {
-				sorted := sortedNameKeys(s.labelNamesIn(view.rangeWindow(set.start), nil))
+				sorted := s.labelNamesIn(view.rangeWindow(set.start), nil)
 				found = &sorted
 				set.names.Store(found)
 			}
