@@ -18,6 +18,7 @@ import (
 	"github.com/klauspost/compress/s2"
 	"github.com/pkg/errors"
 	"go.opentelemetry.io/otel/attribute"
+	"go.uber.org/atomic"
 
 	querierapi "github.com/grafana/mimir/pkg/querier/api"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
@@ -79,10 +80,11 @@ func responseIsActiveSeriesFramed(r *http.Response) bool {
 }
 
 func (s *shardActiveSeriesMiddleware) mergeResponses(ctx context.Context, reqs []*http.Request, encoding string) (*http.Response, error) {
-	reader, writer := io.Pipe()
-
 	streamCh := make(chan *bytes.Buffer)
-	errCh := make(chan error, 1)
+	firstShardOK := make(chan struct{})
+	processDone := make(chan struct{})
+	var processErr atomic.Error
+	var firstShardOKOnce sync.Once
 
 	// Dispatch and decode the shards from a separate goroutine so that
 	// mergeResponses can return and writeMergedResponse can start draining
@@ -92,7 +94,17 @@ func (s *shardActiveSeriesMiddleware) mergeResponses(ctx context.Context, reqs [
 	// consumer. Dispatch is bounded together with decoding, so a large shard
 	// count is fanned out to the queriers only as decode slots free up.
 	go func() {
-		errCh <- s.processShardedRequests(ctx, reqs, func(reqCtx context.Context, resp *http.Response) error {
+		err := s.processShardedRequests(ctx, reqs, func(reqCtx context.Context, resp *http.Response) error {
+			// A failed shard cancels reqCtx. A shard that returns 200 OK after that
+			// must not commit the response, so the client gets the failed shard's
+			// status.
+			if err := context.Cause(reqCtx); err != nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				return err
+			}
+			firstShardOKOnce.Do(func() { close(firstShardOK) })
+
 			dec := borrowShardActiveSeriesResponseDecoder(reqCtx, resp.Body, streamCh)
 			defer func() {
 				dec.close()
@@ -101,19 +113,42 @@ func (s *shardActiveSeriesMiddleware) mergeResponses(ctx context.Context, reqs [
 
 			return dec.stream(responseIsActiveSeriesFramed(resp))
 		})
+		processErr.Store(err)
 		close(streamCh)
+		close(processDone)
 	}()
 
+	// An error before any shard returns 200 OK fails the whole request, so
+	// shardBySeriesSelector can map it to an HTTP status. The decoders block on
+	// streamCh until writeMergedResponse runs, so the response is committed as
+	// 200 OK when the first shard returns 200 OK. A later error, including
+	// errShardCountTooLow from a shard returning 413, surfaces as an error object
+	// embedded in the streamed body.
+	select {
+	case <-firstShardOK:
+	case <-processDone:
+		// Both channels are closed when a shard returns 200 OK and then fails
+		// without sending to streamCh, for example with a malformed body.
+		select {
+		case <-firstShardOK:
+		default:
+			if err := processErr.Load(); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	reader, writer := io.Pipe()
 	resp := &http.Response{Body: reader, StatusCode: http.StatusOK, Header: http.Header{}}
 	resp.Header.Set("Content-Type", "application/json")
 	if encoding == encodingTypeSnappyFramed {
 		resp.Header.Set("Content-Encoding", encodingTypeSnappyFramed)
 	}
 
-	// The response is already committed as 200 OK by the time any shard fails, so
-	// errors (including errShardCountTooLow from a shard returning 413) surface as
-	// an error object embedded in the streamed body rather than an HTTP status.
-	go s.writeMergedResponse(ctx, func() error { return <-errCh }, writer, streamCh, encoding)
+	go s.writeMergedResponse(ctx, func() error {
+		<-processDone
+		return processErr.Load()
+	}, writer, streamCh, encoding)
 
 	return resp, nil
 }
