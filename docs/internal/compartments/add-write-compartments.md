@@ -176,6 +176,10 @@ Don't decrease `compartments_write_consumers_count`
 while the Kafka cluster of `wc-N` holds records that an ingester can still replay,
 or that the block-builders didn't put into blocks.
 
+If you decrease it later, and then recreate the Kafka cluster or the topics of `wc-N`,
+delete the ingesters' offset files of `wc-N` before you increase it again.
+Otherwise, an ingester can resume from its old offset and skip records of the new topics.
+
 ## Add more than one write compartment
 
 The procedure is the same for more than one new write compartment.
