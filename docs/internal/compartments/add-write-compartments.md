@@ -82,8 +82,9 @@ Make sure that:
 2. Create one topic for each read compartment,
    with the same number of partitions as in the Kafka clusters of the other write compartments.
    Don't rely on topic auto-creation.
-   It uses the default number of partitions of the Kafka cluster,
-   and the block-builder-scheduler can't handle partitions that appear after it starts.
+   Only the ingesters and the distributors create missing topics,
+   and in step 2 the query-frontends roll out before them.
+   A query-frontend fails the queries with strong read consistency while a topic of any Kafka cluster is missing.
 3. Size the Kafka cluster for its share of the write requests,
    and for the fetches of the ingesters and block-builders of all read compartments.
 4. Don't produce test records to the topics.
