@@ -77,6 +77,17 @@ read compartments of all the compartment epochs of that period.
 Every distributor and querier must load the same compartment epochs. Each component exports a hash of
 the compartment epochs that it loaded, so that a difference is visible.
 
+## Tenant shard size
+
+The tenant shard size is applied in its entirety to each read compartment's ring (partitions, store-gateways
+and compactors), clamped to the ring's size. It isn't divided across the compartments, and `0` means the
+whole ring. So a tenant uses up to the shard size in every compartment it has series in, and at least one
+partition in each of them.
+
+Adding a read compartment doesn't change the existing shards. Changing the shard size follows the usual
+procedure: increasing is safe, and decreasing means lowering the write shard size, waiting for the TSDB
+retention, and then lowering the read shard size.
+
 ## Why the metric name is the segmentation label
 
 The purpose of a segmentation label is that a query can be served from only the compartments that hold

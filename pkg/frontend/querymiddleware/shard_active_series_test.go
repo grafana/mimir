@@ -17,8 +17,10 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/go-kit/log"
+	"github.com/grafana/dskit/cancellation"
 	"github.com/grafana/dskit/user"
 	"github.com/klauspost/compress/s2"
 	"github.com/pkg/errors"
@@ -57,6 +59,25 @@ func Test_shardActiveSeriesMiddleware_RoundTrip(t *testing.T) {
 	noError := func(t *testing.T, err error) bool {
 		return assert.NoError(t, err)
 	}
+
+	apiErrorOfType := func(typ apierror.Type, msg string) func(t *testing.T, err error) bool {
+		return func(t *testing.T, err error) bool {
+			var apiErr *apierror.APIError
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, typ, apiErr.Type)
+			assert.Contains(t, apiErr.Message, msg)
+			return false
+		}
+	}
+
+	errorIs := func(target error) func(t *testing.T, err error) bool {
+		return func(t *testing.T, err error) bool {
+			require.ErrorIs(t, err, target)
+			return false
+		}
+	}
+
+	errTooManyOutstandingRequests := apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests")
 
 	tests := []struct {
 		// Request parameters
@@ -147,22 +168,70 @@ func Test_shardActiveSeriesMiddleware_RoundTrip(t *testing.T) {
 			responseStatus: http.StatusRequestEntityTooLarge,
 			responseBody:   "",
 
-			// With the request lifecycle bounded, dispatch is interleaved with
-			// streaming, so a shard's 413 surfaces as an error embedded in the
-			// streamed body rather than as an HTTP status.
-			checkResponseErr:   func(t *testing.T, err error) (continueTest bool) { return assert.NoError(t, err) },
-			expectedShardCount: tenantShardCount,
-			expect:             result{Status: "error", Error: errShardCountTooLow.Error()},
+			checkResponseErr: apiErrorOfType(apierror.TypeTooLargeEntry, errShardCountTooLow.Error()),
+		},
+		{
+			name:           "upstream response: too many requests",
+			request:        validReq,
+			responseStatus: http.StatusTooManyRequests,
+			responseBody:   "too many outstanding requests",
+
+			checkResponseErr: apiErrorOfType(apierror.TypeTooManyRequests, "status 429, body: too many outstanding requests"),
+		},
+		{
+			name:           "upstream response: bad request",
+			request:        validReq,
+			responseStatus: http.StatusBadRequest,
+			responseBody:   "bad request",
+
+			checkResponseErr: apiErrorOfType(apierror.TypeBadData, "status 400, body: bad request"),
+		},
+		{
+			name:           "upstream response: service unavailable",
+			request:        validReq,
+			responseStatus: http.StatusServiceUnavailable,
+			responseBody:   "unavailable",
+
+			checkResponseErr: apiErrorOfType(apierror.TypeUnavailable, "status 503, body: unavailable"),
+		},
+		{
+			name:           "upstream response: internal server error",
+			request:        validReq,
+			responseStatus: http.StatusInternalServerError,
+			responseBody:   "internal error",
+
+			checkResponseErr: apiErrorOfType(apierror.TypeInternal, "status 500, body: internal error"),
 		},
 		{
 			name:    "upstream response: error",
 			request: validReq,
 
-			errorResponse: errors.New("upstream error"),
-			// As above, a shard dispatch error surfaces in the streamed body.
-			checkResponseErr:   func(t *testing.T, err error) (continueTest bool) { return assert.NoError(t, err) },
-			expectedShardCount: tenantShardCount,
-			expect:             result{Status: "error", Error: "upstream error"},
+			errorResponse:    errors.New("upstream error"),
+			checkResponseErr: apiErrorOfType(apierror.TypeInternal, "upstream error"),
+		},
+		{
+			name:    "upstream response: API error",
+			request: validReq,
+
+			errorResponse: errTooManyOutstandingRequests,
+			checkResponseErr: func(t *testing.T, err error) (continueTest bool) {
+				require.Same(t, errTooManyOutstandingRequests, err)
+				return false
+			},
+		},
+		{
+			name:    "upstream response: context canceled",
+			request: validReq,
+
+			errorResponse:    context.Canceled,
+			checkResponseErr: errorIs(context.Canceled),
+		},
+		{
+			name:    "upstream response: context deadline exceeded",
+			request: validReq,
+
+			errorResponse:    context.DeadlineExceeded,
+			checkResponseErr: errorIs(context.DeadlineExceeded),
 		},
 		{
 			name:    "honours shard count from request header",
@@ -279,10 +348,12 @@ func Test_shardActiveSeriesMiddleware_RoundTrip(t *testing.T) {
 			// Stub upstream with valid or invalid responses.
 			var requestCount atomic.Int32
 			upstream := RoundTripFunc(func(r *http.Request) (*http.Response, error) {
-				_, _, err := user.ExtractOrgIDFromHTTPRequest(r)
-				require.NoError(t, err)
-				_, err = user.ExtractOrgID(r.Context())
-				require.NoError(t, err)
+				if _, _, err := user.ExtractOrgIDFromHTTPRequest(r); !assert.NoError(t, err) {
+					return nil, err
+				}
+				if _, err := user.ExtractOrgID(r.Context()); !assert.NoError(t, err) {
+					return nil, err
+				}
 
 				requestCount.Inc()
 
@@ -294,23 +365,23 @@ func Test_shardActiveSeriesMiddleware_RoundTrip(t *testing.T) {
 					return &http.Response{StatusCode: tt.responseStatus, Body: io.NopCloser(strings.NewReader(tt.responseBody))}, nil
 				}
 
-				require.NoError(t, r.ParseForm())
-
-				req, err := cardinality.DecodeActiveSeriesRequestFromValues(r.Form)
-				require.NoError(t, err)
-
 				// Return requested shard.
-				shard, _, err := sharding.ShardFromMatchers(req.Matchers)
-				require.NoError(t, err)
+				shard, err := requestedShard(r)
+				if !assert.NoError(t, err) {
+					return nil, err
+				}
 				// If no shard is requested, return the first response element
 				if shard == nil {
 					shard = &sharding.ShardSelector{ShardIndex: 0}
 				}
-				require.NotNil(t, tt.validResponses)
-				require.Greater(t, len(tt.validResponses), int(shard.ShardIndex))
+				if !assert.Greater(t, len(tt.validResponses), int(shard.ShardIndex)) {
+					return nil, errors.New("no response for the requested shard")
+				}
 
 				resp, err := json.Marshal(result{Data: tt.validResponses[shard.ShardIndex]})
-				require.NoError(t, err)
+				if !assert.NoError(t, err) {
+					return nil, err
+				}
 
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(resp))}, nil
 			})
@@ -360,6 +431,169 @@ func Test_shardActiveSeriesMiddleware_RoundTrip(t *testing.T) {
 			}
 			assert.Equal(t, int32(expectedCount), requestCount.Load())
 		})
+	}
+}
+
+func Test_shardActiveSeriesMiddleware_RoundTrip_ShardFailureOrder(t *testing.T) {
+	shard0Series := labels.FromStrings(model.MetricNameLabel, "metric", "shard", "1")
+
+	okBody, err := json.Marshal(result{Data: []labels.Labels{shard0Series}})
+	require.NoError(t, err)
+
+	okResponse := func(r *http.Request) (*http.Response, error) {
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(okBody))}, nil
+	}
+	// okAfterCancelResponse returns 200 OK only after another shard has failed
+	// and cancelled the request context.
+	okAfterCancelResponse := func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(okBody))}, nil
+	}
+	malformedResponse := func(r *http.Request) (*http.Response, error) {
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data": "unexpected"}`))}, nil
+	}
+	tooManyRequestsResponse := func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader("too many outstanding requests"))}, nil
+	}
+
+	tests := map[string]struct {
+		// A concurrency of 1 dispatches the shards one at a time, in shard order.
+		maxConcurrency int
+		shardResponses []func(r *http.Request) (*http.Response, error)
+
+		expectedErr     string
+		expectedData    []labels.Labels
+		expectedBodyErr string
+	}{
+		"shard fails before any shard returns 200 OK": {
+			maxConcurrency: 1,
+			shardResponses: []func(r *http.Request) (*http.Response, error){tooManyRequestsResponse, okResponse},
+			expectedErr:    "status 429, body: too many outstanding requests",
+		},
+		"shard returns 200 OK after another shard fails": {
+			maxConcurrency: 2,
+			shardResponses: []func(r *http.Request) (*http.Response, error){tooManyRequestsResponse, okAfterCancelResponse},
+			expectedErr:    "status 429, body: too many outstanding requests",
+		},
+		"shard fails after a shard returns 200 OK": {
+			maxConcurrency:  1,
+			shardResponses:  []func(r *http.Request) (*http.Response, error){okResponse, tooManyRequestsResponse},
+			expectedData:    []labels.Labels{shard0Series},
+			expectedBodyErr: "status 429, body: too many outstanding requests",
+		},
+		"shard returns a malformed 200 OK response": {
+			maxConcurrency:  1,
+			shardResponses:  []func(r *http.Request) (*http.Response, error){malformedResponse, okResponse},
+			expectedBodyErr: "expected data field to contain an array",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			upstream := RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				shard, err := requestedShard(r)
+				if !assert.NoError(t, err) {
+					return nil, err
+				}
+				if !assert.NotNil(t, shard) {
+					return nil, errors.New("request is not sharded")
+				}
+
+				return tt.shardResponses[shard.ShardIndex](r)
+			})
+
+			s := newShardActiveSeriesMiddleware(upstream, tt.maxConcurrency, false, mockLimits{totalShards: len(tt.shardResponses)}, log.NewNopLogger())
+
+			r := httptest.NewRequest("GET", "/active_series?selector=metric", nil)
+			resp, err := s.RoundTrip(r.WithContext(user.InjectOrgID(t.Context(), "test")))
+
+			if tt.expectedErr != "" {
+				require.Nil(t, resp)
+				var apiErr *apierror.APIError
+				require.ErrorAs(t, err, &apiErr)
+				assert.Equal(t, apierror.TypeTooManyRequests, apiErr.Type)
+				assert.Contains(t, apiErr.Message, tt.expectedErr)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+
+			var res result
+			require.NoError(t, json.Unmarshal(body, &res))
+			assert.ElementsMatch(t, tt.expectedData, res.Data)
+			assert.Equal(t, "error", res.Status)
+			assert.Contains(t, res.Error, tt.expectedBodyErr)
+		})
+	}
+}
+
+func Test_shardActiveSeriesMiddleware_RoundTrip_ContextCause(t *testing.T) {
+	upstream := RoundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":[]}`))}, nil
+	})
+	s := newShardActiveSeriesMiddleware(upstream, 0, false, mockLimits{totalShards: 2}, log.NewNopLogger())
+
+	// This is the cause that transport.Handler sets for the active series write timeout.
+	// It matches context.Canceled, but the error of the expired context is context.DeadlineExceeded.
+	cause := cancellation.NewErrorf("write deadline exceeded")
+	ctx, cancel := context.WithDeadlineCause(user.InjectOrgID(t.Context(), "test"), time.Now().Add(-time.Second), cause)
+	defer cancel()
+
+	r := httptest.NewRequest("GET", "/active_series?selector=metric", nil)
+	resp, err := s.RoundTrip(r.WithContext(ctx))
+	require.Nil(t, resp)
+	require.ErrorIs(t, err, cause)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func Test_shardBySeriesBase_tooManyRequestsRetryHint(t *testing.T) {
+	middlewares := map[string]func(upstream http.RoundTripper) http.RoundTripper{
+		"active series": func(upstream http.RoundTripper) http.RoundTripper {
+			return newShardActiveSeriesMiddleware(upstream, 0, false, mockLimits{totalShards: 2}, log.NewNopLogger())
+		},
+		"active native histogram metrics": func(upstream http.RoundTripper) http.RoundTripper {
+			return newShardActiveNativeHistogramMetricsMiddleware(upstream, 0, mockLimits{totalShards: 2}, log.NewNopLogger())
+		},
+	}
+
+	tests := map[string]struct {
+		statusCode   int
+		contentType  string
+		expectedHint apierror.RetryHint
+	}{
+		"429 with no Content-Type": {statusCode: http.StatusTooManyRequests, expectedHint: apierror.RetryAfterFromConfig{}},
+		"429 with a Content-Type":  {statusCode: http.StatusTooManyRequests, contentType: "application/json"},
+		"503 with no Content-Type": {statusCode: http.StatusServiceUnavailable},
+	}
+
+	for middlewareName, newMiddleware := range middlewares {
+		for name, tt := range tests {
+			t.Run(middlewareName+"/"+name, func(t *testing.T) {
+				upstream := RoundTripFunc(func(*http.Request) (*http.Response, error) {
+					header := http.Header{}
+					if tt.contentType != "" {
+						header.Set("Content-Type", tt.contentType)
+					}
+					return &http.Response{StatusCode: tt.statusCode, Header: header, Body: io.NopCloser(strings.NewReader("shard error"))}, nil
+				})
+
+				r := httptest.NewRequest("GET", "/active_series?selector=metric", nil)
+				_, err := newMiddleware(upstream).RoundTrip(r.WithContext(user.InjectOrgID(t.Context(), "test")))
+				require.Error(t, err)
+				require.Equal(t, tt.expectedHint, apierror.RetryHintFromError(err))
+			})
+		}
 	}
 }
 
@@ -843,6 +1077,21 @@ func encodeFramedActiveSeriesBench(series []labels.Labels) []byte {
 		buf.Write(obj)
 	}
 	return buf.Bytes()
+}
+
+// requestedShard returns nil when the request has no shard selector.
+// It returns an error and does not fail the test, because upstream stubs run on
+// the shard goroutines, where t.FailNow must not be called.
+func requestedShard(r *http.Request) (*sharding.ShardSelector, error) {
+	if err := r.ParseForm(); err != nil {
+		return nil, err
+	}
+	req, err := cardinality.DecodeActiveSeriesRequestFromValues(r.Form)
+	if err != nil {
+		return nil, err
+	}
+	shard, _, err := sharding.ShardFromMatchers(req.Matchers)
+	return shard, err
 }
 
 type result struct {

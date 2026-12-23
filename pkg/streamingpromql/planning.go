@@ -65,16 +65,17 @@ func (e ErrSmoothedIncompatibleFunction) Error() string {
 }
 
 type QueryPlanner struct {
-	activeQueryTracker       QueryTracker
-	noStepSubqueryIntervalFn func(rangeMillis int64) int64
-	astOptimizationPasses    []optimize.ASTOptimizationPass
-	planOptimizationPasses   []optimize.QueryPlanOptimizationPass
-	planStageLatency         *prometheus.HistogramVec
-	generatedPlans           *prometheus.CounterVec
-	versionProvider          QueryPlanVersionProvider
-	planningMetricsTracker   *planningmetrics.MetricsTracker
-	logger                   log.Logger
-	parser                   parser.Parser
+	activeQueryTracker         QueryTracker
+	noStepSubqueryIntervalFn   func(rangeMillis int64) int64
+	astOptimizationPasses      []optimize.ASTOptimizationPass
+	planOptimizationPasses     []optimize.QueryPlanOptimizationPass
+	planStageLatency           *prometheus.HistogramVec
+	generatedPlans             *prometheus.CounterVec
+	versionProvider            QueryPlanVersionProvider
+	planningMetricsTracker     *planningmetrics.MetricsTracker
+	logger                     log.Logger
+	parser                     parser.Parser
+	captureCanonicalExpression bool
 
 	// Replaced during testing to ensure timing produces consistent results.
 	TimeSince func(time.Time) time.Duration
@@ -203,9 +204,10 @@ func NewQueryPlannerWithoutOptimizationPasses(opts EngineOpts, versionProvider Q
 			Name: "cortex_mimir_query_engine_plans_generated_total",
 			Help: "Total number of query plans generated.",
 		}, []string{"version"}),
-		planningMetricsTracker: planningmetrics.NewMetricsTracker(opts.CommonOpts.Reg),
-		versionProvider:        versionProvider,
-		parser:                 promqlParser,
+		planningMetricsTracker:     planningmetrics.NewMetricsTracker(opts.CommonOpts.Reg),
+		versionProvider:            versionProvider,
+		parser:                     promqlParser,
+		captureCanonicalExpression: opts.RangeQuerySplittingAndCaching.CaptureCanonicalExpression,
 
 		logger:    opts.Logger,
 		TimeSince: time.Since,
@@ -263,6 +265,15 @@ func (p *QueryPlanner) ParseAndApplyASTOptimizationPasses(ctx context.Context, p
 
 	if err != nil {
 		return nil, err
+	}
+
+	params.CanonicalExpression = ""
+	if p.captureCanonicalExpression && !params.TimeRange.IsInstant && expr.Type() == parser.ValueTypeVector &&
+		!params.CacheDisabled && !slices.Contains(params.Explain, types.EXPLAIN_VALUE_COST) {
+		// Capture after preprocessing resolves time-dependent syntax, but before
+		// sharding or other optimizations rewrite the expression. If it cannot
+		// be represented faithfully, leave it empty and continue planning.
+		params.CanonicalExpression, _ = canonicalExpression(expr)
 	}
 
 	for _, o := range p.astOptimizationPasses {

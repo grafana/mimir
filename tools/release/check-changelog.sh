@@ -18,6 +18,7 @@ if [ $# -ne 1 ]; then
 fi
 
 # Find all merged PRs.
+# Release ranges can still include the Helm chart's history from before its removal.
 GIT_LOG=$(git log --pretty=format:"%s" $1 -- . ':!integration' ':!operations/helm' ':!CHANGELOG.md')
 PR_LIST=$(echo "$GIT_LOG" | grep -Eo '#[0-9]+')
 PR_LIST_COUNT=$(echo "$PR_LIST" | wc -l | grep -Eo '[0-9]+')

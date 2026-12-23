@@ -91,6 +91,9 @@ func (s *shardBySeriesBase) shardBySeriesSelector(ctx context.Context, spanLog *
 		if errors.Is(err, errShardCountTooLow) {
 			return nil, apierror.New(apierror.TypeTooLargeEntry, fmt.Errorf("%w: try increasing the requested shard count", err).Error())
 		}
+		if apierror.IsAPIError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		return nil, apierror.New(apierror.TypeInternal, err.Error())
 	}
 
@@ -198,7 +201,13 @@ func (s *shardBySeriesBase) processShardedRequests(ctx context.Context, reqs []*
 					return errShardCountTooLow
 				}
 				body, _ := io.ReadAll(resp.Body)
-				return fmt.Errorf("received unexpected response from upstream: status %d, body: %s", resp.StatusCode, string(body))
+				apiErr := apierror.Newf(apiErrorTypeForShardStatus(resp.StatusCode), "received unexpected response from upstream: status %d, body: %s", resp.StatusCode, string(body))
+				// A 429 with no Content-Type means that the query-scheduler queue is full.
+				// Codec.DecodeMetricsQueryResponse uses the same rule.
+				if resp.StatusCode == http.StatusTooManyRequests && resp.Header.Get("Content-Type") == "" {
+					apiErr = apiErr.WithRetryAfterFromConfig()
+				}
+				return apiErr
 			}
 
 			if err := handle(childCtx, resp); err != nil {
@@ -213,6 +222,30 @@ func (s *shardBySeriesBase) processShardedRequests(ctx context.Context, reqs []*
 	}
 
 	return g.Wait()
+}
+
+// apiErrorTypeForShardStatus returns the Type that APIError.StatusCode maps back
+// to statusCode, so that the client gets the shard's status. A status with no
+// matching Type maps to TypeInternal.
+func apiErrorTypeForShardStatus(statusCode int) apierror.Type {
+	switch statusCode {
+	case http.StatusBadRequest:
+		return apierror.TypeBadData
+	case http.StatusNotFound:
+		return apierror.TypeNotFound
+	case http.StatusNotAcceptable:
+		return apierror.TypeNotAcceptable
+	case http.StatusUnprocessableEntity:
+		return apierror.TypeExec
+	case http.StatusTooManyRequests:
+		return apierror.TypeTooManyRequests
+	case 499:
+		return apierror.TypeCanceled
+	case http.StatusServiceUnavailable:
+		return apierror.TypeUnavailable
+	default:
+		return apierror.TypeInternal
+	}
 }
 
 type mergeShardResponseError struct{ err error }

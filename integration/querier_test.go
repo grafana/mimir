@@ -143,11 +143,13 @@ func testQuerierWithBlocksStorageRunningInMicroservicesMode(t *testing.T, series
 
 			flags := mergeFlags(commonFlags, map[string]string{
 				"-blocks-storage.bucket-store.index-cache.memcached.addresses": "dns+" + memcached.NetworkEndpoint(e2ecache.MemcachedPort),
-				"-blocks-storage.bucket-store.sync-interval":                   "1s",
-				"-blocks-storage.bucket-store.index-cache.backend":             testCfg.indexCacheBackend,
-				"-store-gateway.tenant-shard-size":                             fmt.Sprintf("%d", testCfg.tenantShardSize),
-				"-query-frontend.query-stats-enabled":                          "true",
-				"-query-frontend.parallelize-shardable-queries":                strconv.FormatBool(testCfg.queryShardingEnabled),
+				// Flush every item immediately so we have a predictable number of operations to assert on.
+				"-blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-batch-items": "1",
+				"-blocks-storage.bucket-store.sync-interval":                                      "1s",
+				"-blocks-storage.bucket-store.index-cache.backend":                                testCfg.indexCacheBackend,
+				"-store-gateway.tenant-shard-size":                                                fmt.Sprintf("%d", testCfg.tenantShardSize),
+				"-query-frontend.query-stats-enabled":                                             "true",
+				"-query-frontend.parallelize-shardable-queries":                                   strconv.FormatBool(testCfg.queryShardingEnabled),
 			})
 
 			// Start store-gateways.
@@ -352,6 +354,8 @@ func TestQuerierWithBlocksStorageRunningInSingleBinaryMode(t *testing.T) {
 				"-blocks-storage.tsdb.retention-period":                        ((blockRangePeriod * 2) - 1).String(),
 				"-blocks-storage.bucket-store.index-cache.backend":             testCfg.indexCacheBackend,
 				"-blocks-storage.bucket-store.index-cache.memcached.addresses": "dns+" + memcached.NetworkEndpoint(e2ecache.MemcachedPort),
+				// Flush every item immediately so we have a predictable number of operations to assert on.
+				"-blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-batch-items": "1",
 
 				// Ingester.
 				"-ingester.ring.store":                     "consul",
@@ -929,6 +933,8 @@ func TestQueryLimitsWithBlocksStorageRunningInMicroServices(t *testing.T) {
 
 	// Add the memcached address to the flags.
 	flags["-blocks-storage.bucket-store.index-cache.memcached.addresses"] = "dns+" + memcached.NetworkEndpoint(e2ecache.MemcachedPort)
+	// Flush every item immediately so we have a predictable number of operations to assert on.
+	flags["-blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-batch-items"] = "1"
 
 	// Start Mimir components.
 	distributor := e2emimir.NewDistributor("distributor", consul.NetworkHTTPEndpoint(), flags)

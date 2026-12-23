@@ -1044,6 +1044,11 @@ How to **fix** it:
 
 This alert fires when the bucket index, for a given tenant, is not updated since a long time. The bucket index is expected to be periodically updated by the compactor and is used by queriers and store-gateways to get an almost-updated view over the bucket store.
 
+The alert has two severities:
+
+- `warning`: the bucket index hasn't been updated for more than 35 minutes, which is two missed updates with the default `-compactor.cleanup-interval=15m`. This often recovers on the next cleanup run. A single failed object storage request fails the whole bucket index update for the tenant until the next run. A compactor restart or scaling event moves tenants to other compactors, which only update them on their next run.
+- `critical`: the bucket index hasn't been updated for more than 45 minutes, which is three missed updates. Queriers start failing queries for the tenant once the bucket index is older than `-blocks-storage.bucket-store.bucket-index.max-stale-period` (1 hour by default).
+
 How to **investigate**:
 
 - Ensure the compactor is successfully running
@@ -2888,7 +2893,7 @@ Invalid series are skipped during ingestion. Valid series in the same request ar
 
 This non-critical error occurs when Mimir receives a write request that contains a series with a value for a label name that is blocked for the tenant.
 Mimir doesn't block label names on its own.
-The ingesters report label names whose distinct values held in memory reach `-ingester.label-value-bytes-metric-threshold` through the `cortex_ingester_label_value_bytes_over_threshold` metric.
+The ingesters report label names whose distinct values held in memory reach `label_value_bytes_metric_threshold` in the runtime configuration through the `cortex_ingester_label_value_bytes_over_threshold` metric.
 A label name over the threshold usually carries large payloads, such as log lines, instead of identifying information.
 An operator or automation then blocks it with the per-tenant `blocked_label_names_for_label_value_bytes` option in the runtime configuration file, or with `-validation.blocked-label-names-for-label-value-bytes` for all tenants.
 The overrides-exporter reports the label names currently blocked for each tenant through the `cortex_limits_blocked_label_names_for_label_value_bytes` metric.
@@ -3609,6 +3614,7 @@ How it **works**:
 
 - The query-frontend implements a middleware responsible for assessing whether the query should be limited and whether it has been run within the last allowed frequency.
 - To configure the limit, set the block `limited_queries` in the `limits`. Refer to [Rate limit queries](../../configure/configure-blocked-queries/#rate-limit-queries).
+- If you enable `-query-frontend.retry-after-header.enabled`, the response includes a `Retry-After` header. The header value is `allowed_frequency` in whole seconds, rounded up.
 
 How to **fix** it:
 
@@ -4244,15 +4250,16 @@ When looking at `msg="query stats"` consider the following attributes;
 - time_since_max_time — how long ago the query end was relative to now (the most recent data point requested)
 - user_agent — the HTTP User-Agent header value
 - header_cache_control — the HTTP Cache-Control header value
+- `header_<name>` — the value of a request header that `-query-frontend.log-query-request-headers` lists. The name is the header name in lower case, with `-` replaced by `_`. Grafana sends `X-Dashboard-Uid`, `X-Dashboard-Title`, `X-Panel-Id`, and `X-Panel-Title` with dashboard queries. Log these headers to find the dashboard panel that sent a query.
 - status_code — the http response status code
 - response_time — total wall-clock time from request received to response sent
 - response_size_bytes — size of the HTTP response body
 - response_series_count — total number of series in the response
 - response_samples_count — total number of samples in the response
-- remoteResponseSeriesCount — series metadata entries sent by queriers to the query-frontend, summed from received remote evaluation completion stats. Each scalar or string result counts as one series.
-- remoteResponseSamplesCount — float and native histogram samples sent by queriers, summed from received remote evaluation completion stats. Each histogram or string result counts as one sample, and each scalar value counts as one sample.
-- remoteResponseSeriesBytes — uncompressed protobuf payload bytes in querier series metadata messages, summed from received remote evaluation completion stats.
-- remoteResponseSamplesBytes — uncompressed protobuf payload bytes in querier instant-vector, range-vector, scalar, and string messages, summed from received remote evaluation completion stats.
+- remote_response_series_count — series metadata entries sent by queriers to the query-frontend, summed from received remote evaluation completion stats. Each scalar or string result counts as one series.
+- remote_response_samples_count — float and native histogram samples sent by queriers, summed from received remote evaluation completion stats. Each histogram or string result counts as one sample, and each scalar value counts as one sample.
+- remote_response_series_bytes — uncompressed protobuf payload bytes in querier series metadata messages, summed from received remote evaluation completion stats.
+- remote_response_samples_bytes — uncompressed protobuf payload bytes in querier instant-vector, range-vector, scalar, and string messages, summed from received remote evaluation completion stats.
 - process_go_heap_bytes_before — process Go heap bytes at handler entry, when memory tracking is enabled
 - process_go_heap_bytes_after — process Go heap bytes when reporting query stats, when memory tracking is enabled
 - process_go_runtime_bytes_before — bytes mapped by the Go runtime at handler entry, when memory tracking is enabled
