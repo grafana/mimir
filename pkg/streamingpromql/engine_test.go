@@ -6924,7 +6924,10 @@ func TestEngine_QueryStoppedWhileBeingPlannedCanBeClassified(t *testing.T) {
 
 			require.EqualError(t, err, "lower layer: context canceled")
 
-			// The query timed out, so that is how it is reported, whatever the lower layer returned.
+			// The query timed out, so every way of reading the error reports a timeout, whatever the lower layer returned.
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.NotErrorIs(t, err, context.Canceled)
+
 			timeoutErr, ok := errors.AsType[promql.ErrQueryTimeout](err)
 			require.True(t, ok, "expected the error to be recognised as promql.ErrQueryTimeout")
 			require.Equal(t, promql.ErrQueryTimeout("planning"), timeoutErr)
@@ -6932,6 +6935,29 @@ func TestEngine_QueryStoppedWhileBeingPlannedCanBeClassified(t *testing.T) {
 			_, ok = errors.AsType[promql.ErrQueryCanceled](err)
 			require.False(t, ok)
 		})
+	})
+
+	t.Run("cancelled, with a pass that returns a timeout from a lower layer", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(user.InjectOrgID(t.Context(), "test"))
+		engine := newEngine(t, time.Minute, &callbackASTPass{name: "pass that notices the cancellation", apply: func(_ context.Context, _ parser.Expr) (parser.Expr, error) {
+			cancel()
+			return nil, fmt.Errorf("lower layer: %w", context.DeadlineExceeded)
+		}})
+
+		_, err := engine.NewInstantQuery(ctx, nil, nil, "up", time.Unix(0, 0))
+
+		require.EqualError(t, err, "lower layer: context deadline exceeded")
+
+		// The query was cancelled, so every way of reading the error reports a cancellation, whatever the lower layer returned.
+		require.ErrorIs(t, err, context.Canceled)
+		require.NotErrorIs(t, err, context.DeadlineExceeded)
+
+		cancelledErr, ok := errors.AsType[promql.ErrQueryCanceled](err)
+		require.True(t, ok, "expected the error to be recognised as promql.ErrQueryCanceled")
+		require.Equal(t, promql.ErrQueryCanceled("planning"), cancelledErr)
+
+		_, ok = errors.AsType[promql.ErrQueryTimeout](err)
+		require.False(t, ok)
 	})
 
 	t.Run("a pass that fails for another reason after the timeout is not recognised as stopped", func(t *testing.T) {

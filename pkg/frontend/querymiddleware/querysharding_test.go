@@ -2222,3 +2222,81 @@ func TestExecuteQueryOnQueryable_TimedOutWhileBeingPlanned(t *testing.T) {
 		require.Nil(t, resp)
 	})
 }
+
+// callbackASTPass is an AST optimization pass that calls a function.
+type callbackASTPass struct {
+	apply func(ctx context.Context, expr parser.Expr) (parser.Expr, error)
+}
+
+func (callbackASTPass) Name() string { return "callback pass" }
+
+func (p callbackASTPass) Apply(ctx context.Context, expr parser.Expr, _ *planning.QueryParameters) (parser.Expr, error) {
+	return p.apply(ctx, expr)
+}
+
+// TestExecuteQueryOnQueryable_StoppedWhileBeingPlannedByAPassReturningADifferentContextError verifies that a query
+// that is stopped while the Mimir query engine plans it is reported according to why it was stopped, and not
+// according to the context error that the planning pass returned.
+func TestExecuteQueryOnQueryable_StoppedWhileBeingPlannedByAPassReturningADifferentContextError(t *testing.T) {
+	testCases := map[string]struct {
+		timeout  time.Duration
+		pass     func(cancel context.CancelFunc) func(context.Context, parser.Expr) (parser.Expr, error)
+		expected error
+	}{
+		"timed out, and the pass returns a cancellation from a lower layer": {
+			timeout: time.Second,
+			pass: func(context.CancelFunc) func(context.Context, parser.Expr) (parser.Expr, error) {
+				return func(context.Context, parser.Expr) (parser.Expr, error) {
+					time.Sleep(3 * time.Second)
+					return nil, fmt.Errorf("lower layer: %w", context.Canceled)
+				}
+			},
+			expected: apierror.New(apierror.TypeTimeout, "lower layer: context canceled"),
+		},
+		"cancelled, and the pass returns a timeout from a lower layer": {
+			timeout: time.Minute,
+			pass: func(cancel context.CancelFunc) func(context.Context, parser.Expr) (parser.Expr, error) {
+				return func(context.Context, parser.Expr) (parser.Expr, error) {
+					cancel()
+					return nil, fmt.Errorf("lower layer: %w", context.DeadlineExceeded)
+				}
+			},
+			expected: apierror.New(apierror.TypeCanceled, "lower layer: context deadline exceeded"),
+		},
+	}
+
+	for name, testCase := range testCases {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(user.InjectOrgID(t.Context(), "test"))
+				defer cancel()
+
+				opts := streamingpromql.NewTestEngineOpts()
+				opts.CommonOpts.Reg = prometheus.NewPedanticRegistry()
+				opts.CommonOpts.Timeout = testCase.timeout
+
+				planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
+				require.NoError(t, err)
+				planner.RegisterASTOptimizationPass(callbackASTPass{apply: testCase.pass(cancel)})
+
+				engine, err := streamingpromql.NewEngine(opts, stats.NewQueryMetrics(opts.CommonOpts.Reg), planner)
+				require.NoError(t, err)
+
+				req := &PrometheusRangeQueryRequest{
+					path:      "/query_range",
+					start:     util.TimeToMillis(start),
+					end:       util.TimeToMillis(end),
+					step:      step.Milliseconds(),
+					queryExpr: parseQuery(t, "sum(bar1)"),
+				}
+
+				resp, err := ExecuteQueryOnQueryable(ctx, req, engine, storage.QueryableFunc(func(int64, int64) (storage.Querier, error) {
+					return nil, errors.New("the queryable should not be used")
+				}), NewAnnotationAccumulator())
+
+				require.Equal(t, testCase.expected, err)
+				require.Nil(t, resp)
+			})
+		})
+	}
+}
