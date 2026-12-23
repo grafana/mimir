@@ -58,10 +58,14 @@ compartment epochs put the series into different read compartments, the distribu
 into one part for each read compartment. Each sample goes to the read compartment of its own compartment
 epoch. If the distributor routed all the samples of the series by one timestamp, some samples could go to
 a read compartment that the queries of their time range do not read. Histograms and exemplars are routed
-by their own timestamps in the same way. Only the part with the earliest timestamp keeps the created
-timestamp of the series. The max series limit counts the series once in each read compartment that it
-goes to. When the max series limit of one read compartment rejects the series, only the part in that
-read compartment is dropped.
+by their own timestamps in the same way.
+
+Only one part keeps the created timestamp of the series. The ingesters and the block-builders use the
+created timestamp only with the first sample or histogram after it, never with an exemplar. So the part
+with the earliest sample or histogram that is not older than the created timestamp keeps it.
+
+The max series limit counts the series once in each read compartment that it goes to. When the max series
+limit of one read compartment rejects the series, only the part in that read compartment is dropped.
 
 Metadata has no timestamp, so the distributor routes it with the compartment epoch of the current time.
 A series without samples, histograms and exemplars has no timestamp and nothing to write. The distributor

@@ -213,11 +213,56 @@ func TestSplitSeriesByReadCompartment(t *testing.T) {
 			expectedCompartments: []int{0, 1, 2},
 			expectedSplitSeries:  1,
 		},
-		"the series keeps the read compartment of its earliest timestamp and its created timestamp": {
+		"the part with the earliest sample keeps the created timestamp": {
 			series: []seriesItems{{metricName: movingMetric, createdTimestamp: with1ReadCompartment - 1000, sampleTimestamps: []int64{migrationTo2, with1ReadCompartment}}},
 			expectedSeries: []seriesItems{
 				{metricName: movingMetric, createdTimestamp: with1ReadCompartment - 1000, sampleTimestamps: []int64{with1ReadCompartment}},
 				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo2}},
+			},
+			expectedCompartments: []int{0, 1},
+			expectedSplitSeries:  1,
+		},
+		"an exemplar does not take the created timestamp from the samples": {
+			series: []seriesItems{{metricName: movingMetric, createdTimestamp: with1ReadCompartment - 1000, sampleTimestamps: []int64{migrationTo2}, exemplarTimestamps: []int64{with1ReadCompartment}}},
+			expectedSeries: []seriesItems{
+				{metricName: movingMetric, createdTimestamp: with1ReadCompartment - 1000, sampleTimestamps: []int64{migrationTo2}},
+				{metricName: movingMetric, exemplarTimestamps: []int64{with1ReadCompartment}},
+			},
+			expectedCompartments: []int{1, 0},
+			expectedSplitSeries:  1,
+		},
+		"an exemplar does not take the created timestamp from the histograms": {
+			series: []seriesItems{{metricName: movingMetric, createdTimestamp: with1ReadCompartment - 1000, histogramTimestamps: []int64{migrationTo2}, exemplarTimestamps: []int64{with1ReadCompartment}}},
+			expectedSeries: []seriesItems{
+				{metricName: movingMetric, createdTimestamp: with1ReadCompartment - 1000, histogramTimestamps: []int64{migrationTo2}},
+				{metricName: movingMetric, exemplarTimestamps: []int64{with1ReadCompartment}},
+			},
+			expectedCompartments: []int{1, 0},
+			expectedSplitSeries:  1,
+		},
+		"a sample that is older than the created timestamp does not keep the created timestamp": {
+			series: []seriesItems{{metricName: movingMetric, createdTimestamp: with1ReadCompartment + 1000, sampleTimestamps: []int64{with1ReadCompartment, migrationTo2}}},
+			expectedSeries: []seriesItems{
+				{metricName: movingMetric, createdTimestamp: with1ReadCompartment + 1000, sampleTimestamps: []int64{migrationTo2}},
+				{metricName: movingMetric, sampleTimestamps: []int64{with1ReadCompartment}},
+			},
+			expectedCompartments: []int{1, 0},
+			expectedSplitSeries:  1,
+		},
+		"a sample at the created timestamp keeps the created timestamp": {
+			series: []seriesItems{{metricName: movingMetric, createdTimestamp: with1ReadCompartment, sampleTimestamps: []int64{with1ReadCompartment, migrationTo2}}},
+			expectedSeries: []seriesItems{
+				{metricName: movingMetric, createdTimestamp: with1ReadCompartment, sampleTimestamps: []int64{with1ReadCompartment}},
+				{metricName: movingMetric, sampleTimestamps: []int64{migrationTo2}},
+			},
+			expectedCompartments: []int{0, 1},
+			expectedSplitSeries:  1,
+		},
+		"a series with only exemplars is split": {
+			series: []seriesItems{{metricName: movingMetric, createdTimestamp: with1ReadCompartment - 1000, exemplarTimestamps: []int64{with1ReadCompartment, migrationTo2}}},
+			expectedSeries: []seriesItems{
+				{metricName: movingMetric, createdTimestamp: with1ReadCompartment - 1000, exemplarTimestamps: []int64{with1ReadCompartment}},
+				{metricName: movingMetric, exemplarTimestamps: []int64{migrationTo2}},
 			},
 			expectedCompartments: []int{0, 1},
 			expectedSplitSeries:  1,
