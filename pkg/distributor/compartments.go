@@ -36,8 +36,9 @@ func (ct *compartmentTokens) writeRequestIndexes(tokenIndexes []int) []int {
 }
 
 // splitSeriesByReadCompartment splits each series of req that has samples, histograms or exemplars
-// with timestamps in compartment epochs that route the series to different read compartments. The
-// series keeps the items of the read compartment of its earliest timestamp, and its created timestamp.
+// with timestamps in compartment epochs that route the series to different read compartments.
+// The original series keeps the items of the read compartment of its earliest timestamp, and its
+// created timestamp.
 // For each other read compartment, a copy of the series without the created timestamp gets the items
 // of that read compartment. The copies are appended to req.Timeseries. It returns the number of series
 // that it split.
