@@ -1,0 +1,20 @@
+# Pin kube version so results are the same for running in CI and locally where the installed kube version may be different.
+kubeVersionOverride: "1.32"
+
+distributor:
+  kedaAutoscaling:
+    enabled: true
+    minReplicaCount: 2
+    maxReplicaCount: 10
+  zoneAwareReplication:
+    enabled: true
+    migration:
+      enabled: true
+      scaleDownDefaultZone: true
+    zones:
+      - name: zone-a
+        nodeSelector:
+          topology.kubernetes.io/zone: zone-a
+      - name: zone-b
+        nodeSelector:
+          topology.kubernetes.io/zone: zone-b
