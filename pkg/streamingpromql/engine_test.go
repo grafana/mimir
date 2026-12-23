@@ -7032,7 +7032,7 @@ func TestEngine_QueryStoppedWhileBeingPlannedCanBeClassified(t *testing.T) {
 		engine := newEngine(t, time.Minute, &callbackASTPass{name: "fast pass"})
 
 		_, err := engine.NewInstantQuery(user.InjectOrgID(t.Context(), "test"), nil, nil, "this is not valid PromQL (", time.Unix(0, 0))
-		require.Error(t, err)
+		require.EqualError(t, err, `1:6: parse error: unexpected identifier "is"`)
 
 		_, ok := errors.AsType[promql.ErrQueryTimeout](err)
 		require.False(t, ok)
