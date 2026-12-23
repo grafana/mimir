@@ -11,7 +11,6 @@ import (
 	"github.com/prometheus/prometheus/promql/parser/posrange"
 	"github.com/prometheus/prometheus/util/annotations"
 
-	"github.com/grafana/mimir/pkg/streamingpromql/operators"
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
 	"github.com/grafana/mimir/pkg/util/limiter"
 )
@@ -23,9 +22,8 @@ type SortByLabel struct {
 	memoryConsumptionTracker *limiter.MemoryConsumptionTracker
 	expressionPosition       posrange.PositionRange
 
-	seriesIndex     int
-	originalIndexes []int
-	buffer          *operators.InstantVectorOperatorBuffer
+	allData        []types.InstantVectorSeriesData // Series data, in the order to be returned
+	seriesReturned int                             // Number of series already returned by NextSeries
 }
 
 var _ types.InstantVectorOperator = &SortByLabel{}
@@ -53,61 +51,54 @@ func (s *SortByLabel) SeriesMetadata(ctx context.Context, matchers types.Matcher
 		return nil, err
 	}
 
-	// Store the original indexes of each piece of metadata and then sort them alongside
-	// the metadata. This allows us to return series in sorted order when requesting them
-	// from the inner operator by their original index.
-	indexes, err := types.IntSlicePool.Get(len(innerMetadata), s.memoryConsumptionTracker)
-	if err != nil {
-		return nil, err
+	// Read the data of every series, so that we can remove series with no points before sorting. A series with
+	// no points isn't in the result, but it can still change the order of the result: with delayed name removal,
+	// it can have the same labels as another series once the name is dropped, and then DeduplicateAndMerge can
+	// move the merged series to the position of this series.
+	s.allData = make([]types.InstantVectorSeriesData, 0, len(innerMetadata))
+	nextOutputSeriesIndex := 0
+
+	for idx := range innerMetadata {
+		d, err := s.inner.NextSeries(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		if len(d.Floats) == 0 && len(d.Histograms) == 0 {
+			types.PutInstantVectorSeriesData(d, s.memoryConsumptionTracker)
+			s.memoryConsumptionTracker.DecreaseMemoryConsumptionForLabels(innerMetadata[idx].Labels)
+			continue
+		}
+
+		innerMetadata[nextOutputSeriesIndex] = innerMetadata[idx]
+		s.allData = append(s.allData, d)
+		nextOutputSeriesIndex++
 	}
 
-	for i := 0; i < len(innerMetadata); i++ {
-		indexes = append(indexes, i)
-	}
+	clear(innerMetadata[nextOutputSeriesIndex:])
+	innerMetadata = innerMetadata[:nextOutputSeriesIndex]
 
-	sort.Sort(&sortableMetadata{
-		metadata:   innerMetadata,
-		indexes:    indexes,
-		labels:     s.labels,
-		descending: s.descending,
+	sort.Sort(sortSeriesAndData{
+		data:   s.allData,
+		series: innerMetadata,
+		less:   s.less,
 	})
-
-	s.originalIndexes = indexes
-	s.buffer = operators.NewInstantVectorOperatorBuffer(s.inner, nil, len(innerMetadata)-1, s.memoryConsumptionTracker)
 
 	return innerMetadata, nil
 }
 
-type sortableMetadata struct {
-	metadata   []types.SeriesMetadata
-	indexes    []int
-	labels     []string
-	descending bool
-}
-
-func (s *sortableMetadata) Len() int {
-	return len(s.metadata)
-}
-
-func (s *sortableMetadata) Swap(i, j int) {
-	s.metadata[i], s.metadata[j] = s.metadata[j], s.metadata[i]
-	s.indexes[i], s.indexes[j] = s.indexes[j], s.indexes[i]
-}
-
-func (s *sortableMetadata) Less(i, j int) bool {
-	res := s.lessInner(i, j)
+func (s *SortByLabel) less(series []types.SeriesMetadata, _ []types.InstantVectorSeriesData, i, j int) bool {
+	res := s.lessInner(series[i].Labels, series[j].Labels)
 	if s.descending {
 		return !res
 	}
 	return res
 }
 
-func (s *sortableMetadata) lessInner(i, j int) bool {
-	a := s.metadata[i]
-	b := s.metadata[j]
+func (s *SortByLabel) lessInner(a, b labels.Labels) bool {
 	for _, lbl := range s.labels {
-		val1 := a.Labels.Get(lbl)
-		val2 := b.Labels.Get(lbl)
+		val1 := a.Get(lbl)
+		val2 := b.Get(lbl)
 		if val1 == val2 {
 			continue
 		}
@@ -121,25 +112,19 @@ func (s *sortableMetadata) lessInner(i, j int) bool {
 
 	// If all labels provided as arguments were equal, sort by the full label set. This ensures a
 	// consistent ordering and matches the behavior of the Prometheus engine.
-	return labels.Compare(a.Labels, b.Labels) < 0
+	return labels.Compare(a, b) < 0
 }
 
-func (s *SortByLabel) NextSeries(ctx context.Context) (types.InstantVectorSeriesData, error) {
-	if s.seriesIndex >= len(s.originalIndexes) {
+func (s *SortByLabel) NextSeries(_ context.Context) (types.InstantVectorSeriesData, error) {
+	if s.seriesReturned >= len(s.allData) {
 		return types.InstantVectorSeriesData{}, types.EOS
 	}
 
-	// Get the original position in the stream of series so that we can request it from
-	// the buffer which buffers series from the inner operator while they aren't needed.
-	originalIndex := s.originalIndexes[s.seriesIndex]
+	data := s.allData[s.seriesReturned]
+	s.allData[s.seriesReturned] = types.InstantVectorSeriesData{} // Clear our reference to the data, so it can be garbage collected.
+	s.seriesReturned++
 
-	data, err := s.buffer.GetSeries(ctx, []int{originalIndex})
-	if err != nil {
-		return types.InstantVectorSeriesData{}, err
-	}
-
-	s.seriesIndex++
-	return data[0], nil
+	return data, nil
 }
 
 func (s *SortByLabel) ExpressionPosition() posrange.PositionRange {
@@ -155,12 +140,15 @@ func (s *SortByLabel) AfterPrepare(ctx context.Context) error {
 }
 
 func (s *SortByLabel) FinishedReading(ctx context.Context) error {
-	if s.buffer != nil {
-		s.buffer.FinishedReading()
-		s.buffer = nil
+	// Return any remaining data to the pool.
+	// Any data in allData that was previously passed to the calling operator by NextSeries does not need to be returned to the pool,
+	// as the calling operator is responsible for returning it to the pool.
+	for s.seriesReturned < len(s.allData) {
+		types.PutInstantVectorSeriesData(s.allData[s.seriesReturned], s.memoryConsumptionTracker)
+		s.seriesReturned++
 	}
 
-	types.IntSlicePool.Put(&s.originalIndexes, s.memoryConsumptionTracker)
+	s.allData = nil
 
 	return s.inner.FinishedReading(ctx)
 }

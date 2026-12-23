@@ -4,6 +4,7 @@ package splitandcache
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/go-kit/log"
@@ -32,13 +33,16 @@ type OptimizationPass struct {
 }
 
 func NewOptimizationPass(splitEnabled bool, splitInterval time.Duration, cacheEnabled bool, limits LimitsProvider, reg prometheus.Registerer, logger log.Logger) *OptimizationPass {
+	cacheSkippedCounter := NewQueryResultCacheSkippedCounter(reg)
+	cacheSkippedCounter.WithLabelValues(NotCachableReasonExplainCost)
+
 	return &OptimizationPass{
 		splitEnabled:        splitEnabled,
 		splitInterval:       splitInterval,
 		cacheEnabled:        cacheEnabled,
 		limits:              limits,
 		cacheAttemptCounter: NewQueryResultCacheAttemptedCounter(reg),
-		cacheSkippedCounter: NewQueryResultCacheSkippedCounter(reg),
+		cacheSkippedCounter: cacheSkippedCounter,
 		timeNow:             time.Now,
 		logger:              logger,
 	}
@@ -65,6 +69,7 @@ func (o *OptimizationPass) Apply(ctx context.Context, plan *planning.QueryPlan, 
 		return nil, err
 	}
 	freshnessThreshold := now.Add(-maxFreshness)
+	explainCost := slices.Contains(plan.Parameters.Explain, types.EXPLAIN_VALUE_COST)
 
 	// When a query has been rewritten to spin off subqueries, each __vector_evaluation_root__ and __scalar_evaluation_root__ subtree is a
 	// separate query, and the spun-off subqueries are range queries. Inject splitting and caching nodes
@@ -72,14 +77,14 @@ func (o *OptimizationPass) Apply(ctx context.Context, plan *planning.QueryPlan, 
 	// (which is the overall instant query, and so is left unchanged just like an instant query without
 	// any spun-off subqueries).
 	if containsEvaluationRoot(plan.Root) {
-		if err := o.applyToEvaluationRoots(ctx, plan.Root, plan.Parameters.TimeRange, freshnessThreshold, spanLogger); err != nil {
+		if err := o.applyToEvaluationRoots(ctx, plan.Root, plan.Parameters.TimeRange, freshnessThreshold, explainCost, spanLogger); err != nil {
 			return nil, err
 		}
 
 		return plan, nil
 	}
 
-	plan.Root, err = o.applySplittingAndCaching(ctx, plan.Root, plan.Parameters.TimeRange, freshnessThreshold, spanLogger)
+	plan.Root, err = o.applySplittingAndCaching(ctx, plan.Root, plan.Parameters.TimeRange, freshnessThreshold, explainCost, spanLogger)
 	if err != nil {
 		return nil, err
 	}
@@ -104,10 +109,10 @@ func containsEvaluationRoot(node planning.Node) bool {
 // applyToEvaluationRoots descends the plan, tracking the time range at which each node is evaluated,
 // and injects splitting and caching nodes beneath each EvaluationRoot that evaluates a range query
 // producing an instant vector.
-func (o *OptimizationPass) applyToEvaluationRoots(ctx context.Context, node planning.Node, timeRange types.QueryTimeRange, freshnessThreshold time.Time, spanLogger *spanlogger.SpanLogger) error {
+func (o *OptimizationPass) applyToEvaluationRoots(ctx context.Context, node planning.Node, timeRange types.QueryTimeRange, freshnessThreshold time.Time, explainCost bool, spanLogger *spanlogger.SpanLogger) error {
 	if evaluationRoot, ok := node.(*core.EvaluationRoot); ok {
 		var err error
-		evaluationRoot.Inner, err = o.applySplittingAndCaching(ctx, evaluationRoot.Inner, timeRange, freshnessThreshold, spanLogger)
+		evaluationRoot.Inner, err = o.applySplittingAndCaching(ctx, evaluationRoot.Inner, timeRange, freshnessThreshold, explainCost, spanLogger)
 		if err != nil {
 			return err
 		}
@@ -118,7 +123,7 @@ func (o *OptimizationPass) applyToEvaluationRoots(ctx context.Context, node plan
 
 	childrenTimeRange := node.ChildrenTimeRange(timeRange)
 	for child := range planning.ChildrenIter(node) {
-		if err := o.applyToEvaluationRoots(ctx, child, childrenTimeRange, freshnessThreshold, spanLogger); err != nil {
+		if err := o.applyToEvaluationRoots(ctx, child, childrenTimeRange, freshnessThreshold, explainCost, spanLogger); err != nil {
 			return err
 		}
 	}
@@ -126,7 +131,7 @@ func (o *OptimizationPass) applyToEvaluationRoots(ctx context.Context, node plan
 	return nil
 }
 
-func (o *OptimizationPass) applySplittingAndCaching(ctx context.Context, node planning.Node, timeRange types.QueryTimeRange, freshnessThreshold time.Time, spanLogger *spanlogger.SpanLogger) (planning.Node, error) {
+func (o *OptimizationPass) applySplittingAndCaching(ctx context.Context, node planning.Node, timeRange types.QueryTimeRange, freshnessThreshold time.Time, explainCost bool, spanLogger *spanlogger.SpanLogger) (planning.Node, error) {
 	if timeRange.IsInstant {
 		return node, nil
 	}
@@ -142,7 +147,7 @@ func (o *OptimizationPass) applySplittingAndCaching(ctx context.Context, node pl
 		return node, nil
 	}
 
-	node, err := o.applyCaching(ctx, node, timeRange, freshnessThreshold, spanLogger)
+	node, err := o.applyCaching(ctx, node, timeRange, freshnessThreshold, explainCost, spanLogger)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +169,7 @@ func isSplittingOrCachingNode(node planning.Node) bool {
 	}
 }
 
-func (o *OptimizationPass) applyCaching(ctx context.Context, node planning.Node, timeRange types.QueryTimeRange, freshnessThreshold time.Time, spanLogger *spanlogger.SpanLogger) (planning.Node, error) {
+func (o *OptimizationPass) applyCaching(ctx context.Context, node planning.Node, timeRange types.QueryTimeRange, freshnessThreshold time.Time, explainCost bool, spanLogger *spanlogger.SpanLogger) (planning.Node, error) {
 	if !o.cacheEnabled {
 		spanLogger.DebugLog("msg", "range query caching disabled by config")
 		return node, nil
@@ -176,6 +181,13 @@ func (o *OptimizationPass) applyCaching(ctx context.Context, node planning.Node,
 	}
 
 	o.cacheAttemptCounter.Inc()
+
+	if explainCost {
+		// Per-node cost statistics are keyed by plan node ID and should be computed for the current plan.
+		spanLogger.DebugLog("msg", "range query not cacheable: per-node cost statistics requested")
+		o.cacheSkippedCounter.WithLabelValues(NotCachableReasonExplainCost).Inc()
+		return node, nil
+	}
 
 	if !isStepAligned(timeRange) {
 		if allowed, err := o.limits.AllowCachingUnalignedQueries(ctx); err != nil {

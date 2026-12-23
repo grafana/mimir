@@ -872,6 +872,9 @@ func (f *Frontend) enqueueRequestWithRetries(ctx context.Context, freq *frontend
 			case tooManyRequests:
 				outcome = "too_many_requests"
 				if freq.httpRequest != nil {
+					// This 429 has no Content-Type. The querymiddleware codec and the raw-response branch of
+					// transport.Handler.ServeHTTP read a 429 with no Content-Type as a full queue.
+					// Check both before another component returns a 429 with no Content-Type.
 					freq.httpResponse <- queryResultWithBody{
 						queryResult: &frontendv2pb.QueryResultRequest{
 							HttpResponse: &httpgrpc.HTTPResponse{
@@ -882,7 +885,7 @@ func (f *Frontend) enqueueRequestWithRetries(ctx context.Context, freq *frontend
 					return nil, nil
 				}
 
-				return nil, apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests")
+				return nil, apierror.New(apierror.TypeTooManyRequests, "too many outstanding requests").WithRetryAfterFromConfig()
 			}
 
 			// If we get to here, then the enqueue failed, so loop around and start another attempt if we can.

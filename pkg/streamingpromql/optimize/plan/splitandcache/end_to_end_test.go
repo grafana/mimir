@@ -3,7 +3,6 @@
 package splitandcache_test
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -19,6 +18,7 @@ import (
 	"github.com/grafana/mimir/pkg/querier/stats"
 	"github.com/grafana/mimir/pkg/streamingpromql"
 	"github.com/grafana/mimir/pkg/streamingpromql/optimize/plan/splitandcache"
+	"github.com/grafana/mimir/pkg/streamingpromql/types"
 )
 
 func TestEndToEnd(t *testing.T) {
@@ -137,7 +137,7 @@ func TestEndToEnd(t *testing.T) {
 			opts.RangeQuerySplittingAndCaching.SplitInterval = 24 * time.Hour
 			opts.RangeQuerySplittingAndCaching.CacheEnabled = true
 			opts.RangeQuerySplittingAndCaching.CacheMetrics = splitandcache.NewResultsCacheMetrics("query_range", opts.CommonOpts.Reg)
-			cache := newRequestCountingCache()
+			cache := cache.NewInstrumentedMockCache()
 			opts.RangeQuerySplittingAndCaching.CacheClient = cache
 
 			planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
@@ -147,10 +147,10 @@ func TestEndToEnd(t *testing.T) {
 			engine, err := streamingpromql.NewEngine(opts, metrics, planner)
 			require.NoError(t, err)
 
-			ctx := user.InjectOrgID(context.Background(), "some-user")
+			ctx := user.InjectOrgID(t.Context(), "some-user")
 
-			runQuery := func(msg string) {
-				q, err := engine.NewRangeQuery(ctx, storage, nil, testCase.expr, testCase.start, testCase.end, testCase.step)
+			runQuery := func(msg string, queryOpts promql.QueryOpts) {
+				q, err := engine.NewRangeQuery(ctx, storage, queryOpts, testCase.expr, testCase.start, testCase.end, testCase.step)
 				require.NoError(t, err)
 				t.Cleanup(q.Close)
 
@@ -159,39 +159,23 @@ func TestEndToEnd(t *testing.T) {
 				require.Equal(t, testCase.expectedResult, *result, "expected result "+msg+" to match expected")
 			}
 
+			// A cost explanation should evaluate without reading or populating the cache.
+			costOpts := types.NewMimirQueryOpts(false, 0, nil, []types.ExplainValue{types.EXPLAIN_VALUE_COST})
+			runQuery("with cost explanation", costOpts)
+			require.Zero(t, cache.CountFetchCalls())
+			require.Zero(t, cache.CountStoreCalls())
+
 			// Run query once with an empty cache, confirm we get the expected result.
-			runQuery("not from cache")
+			runQuery("not from cache", nil)
 			require.NotEmpty(t, cache.GetItems(), "expected cache to be populated")
 			require.Lenf(t, cache.GetItems(), testCase.expectedCacheEntries, "expected %d cache entries, but got %d", testCase.expectedCacheEntries, len(cache.GetItems()))
-			require.Equal(t, 1, cache.getCount, "expected cache to be queried exactly once overall, not once per cache entry")
-			cache.ResetCounter()
+			require.Equal(t, 1, cache.CountFetchCalls(), "expected cache to be queried exactly once overall, not once per cache entry")
 
 			// Run it again with a populated cache, confirm we still get the expected result.
-			runQuery("from cache")
-			require.Equal(t, 1, cache.getCount, "expected cache to be queried exactly once overall, not once per cache entry")
+			stores := cache.CountStoreCalls()
+			runQuery("from cache", nil)
+			require.Equal(t, 2, cache.CountFetchCalls(), "expected one more cache lookup")
+			require.Equal(t, stores, cache.CountStoreCalls(), "expected no writes on a cache hit")
 		})
 	}
-}
-
-type requestCountingCache struct {
-	*cache.MockCache
-	getCount int
-}
-
-func newRequestCountingCache() *requestCountingCache {
-	return &requestCountingCache{MockCache: cache.NewMockCache()}
-}
-
-func (r *requestCountingCache) GetMulti(ctx context.Context, keys []string, opts ...cache.Option) map[string][]byte {
-	r.getCount++
-	return r.MockCache.GetMulti(ctx, keys, opts...)
-}
-
-func (r *requestCountingCache) GetMultiWithError(ctx context.Context, keys []string, opts ...cache.Option) (map[string][]byte, error) {
-	r.getCount++
-	return r.MockCache.GetMultiWithError(ctx, keys, opts...)
-}
-
-func (r *requestCountingCache) ResetCounter() {
-	r.getCount = 0
 }

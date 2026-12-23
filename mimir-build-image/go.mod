@@ -1,6 +1,6 @@
 module github.com/grafana/mimir/mimir-build-image
 
-go 1.26.10
+go 1.27.0
 
 tool (
 	// All of the tools listed below are automatically installed in the build image with "go install".
@@ -204,7 +204,7 @@ require (
 	github.com/jinzhu/copier v0.4.0 // indirect
 	github.com/jpillora/backoff v1.0.0 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
-	github.com/jsonnet-bundler/jsonnet-bundler v0.6.0 // indirect
+	github.com/jsonnet-bundler/jsonnet-bundler v0.6.1 // indirect
 	github.com/jstemmer/go-junit-report v1.0.0 // indirect
 	github.com/klauspost/compress v1.20.3 // indirect
 	github.com/klauspost/pgzip v1.3.0 // indirect
