@@ -8,7 +8,7 @@ The Mimir team is deprecating this chart and moving it to the community-maintain
 
 For the full documentation, visit [Grafana mimir-distributed Helm chart documentation](https://grafana.com/docs/helm-charts/mimir-distributed/latest/).
 
-> **Note:** The documentation version is derived from the Helm chart version which is 6.4.0-weekly.425.
+> **Note:** The documentation version is derived from the Helm chart version which is 6.4.0-weekly.426.
 
 When upgrading from Helm chart version 4.X, please see [Migrate the Helm chart from version 4.x to 5.0](https://grafana.com/docs/helm-charts/mimir-distributed/latest/migration-guides/migrate-helm-chart-4.x-to-5.0/).
 When upgrading from Helm chart version 3.x, please see [Migrate from single zone to zone-aware replication with Helm](https://grafana.com/docs/helm-charts/mimir-distributed/latest/migration-guides/migrate-from-single-zone-with-helm/).
@@ -18,7 +18,7 @@ When upgrading from Helm chart version 2.1, please see [Upgrade the Grafana Mimi
 
 # mimir-distributed
 
-![Version: 6.4.0-weekly.425](https://img.shields.io/badge/Version-6.4.0--weekly.425-informational?style=flat-square) ![AppVersion: r425-862a4e17](https://img.shields.io/badge/AppVersion-r425--862a4e17-informational?style=flat-square)
+![Version: 6.4.0-weekly.426](https://img.shields.io/badge/Version-6.4.0--weekly.426-informational?style=flat-square) ![AppVersion: r426-3644748d](https://img.shields.io/badge/AppVersion-r426--3644748d-informational?style=flat-square)
 
 Grafana Mimir
 
