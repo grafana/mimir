@@ -29,6 +29,7 @@ Entries should include a reference to the Pull Request that introduced the chang
 
 ## main / unreleased
 
+* [BUGFIX] Fix zone-aware migration replica calculation: use `migration.replicas` throughout the migration phase regardless of `writePath` status to prevent unintended downscaling. #15780
 
 
 ## 6.3.0
