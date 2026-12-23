@@ -4256,10 +4256,10 @@ When looking at `msg="query stats"` consider the following attributes;
 - response_size_bytes — size of the HTTP response body
 - response_series_count — total number of series in the response
 - response_samples_count — total number of samples in the response
-- remoteResponseSeriesCount — series metadata entries sent by queriers to the query-frontend, summed from received remote evaluation completion stats. Each scalar or string result counts as one series.
-- remoteResponseSamplesCount — float and native histogram samples sent by queriers, summed from received remote evaluation completion stats. Each histogram or string result counts as one sample, and each scalar value counts as one sample.
-- remoteResponseSeriesBytes — uncompressed protobuf payload bytes in querier series metadata messages, summed from received remote evaluation completion stats.
-- remoteResponseSamplesBytes — uncompressed protobuf payload bytes in querier instant-vector, range-vector, scalar, and string messages, summed from received remote evaluation completion stats.
+- remote_response_series_count — series metadata entries sent by queriers to the query-frontend, summed from received remote evaluation completion stats. Each scalar or string result counts as one series.
+- remote_response_samples_count — float and native histogram samples sent by queriers, summed from received remote evaluation completion stats. Each histogram or string result counts as one sample, and each scalar value counts as one sample.
+- remote_response_series_bytes — uncompressed protobuf payload bytes in querier series metadata messages, summed from received remote evaluation completion stats.
+- remote_response_samples_bytes — uncompressed protobuf payload bytes in querier instant-vector, range-vector, scalar, and string messages, summed from received remote evaluation completion stats.
 - process_go_heap_bytes_before — process Go heap bytes at handler entry, when memory tracking is enabled
 - process_go_heap_bytes_after — process Go heap bytes when reporting query stats, when memory tracking is enabled
 - process_go_runtime_bytes_before — bytes mapped by the Go runtime at handler entry, when memory tracking is enabled
