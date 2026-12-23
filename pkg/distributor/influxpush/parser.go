@@ -45,17 +45,17 @@ func ParseInfluxLineReader(_ context.Context, r *http.Request, maxSize int) ([]m
 	data, err := io.ReadAll(reader)
 	dataLen := len(data) // In case if something is read despite an error.
 	if err != nil {
-		return nil, dataLen, fmt.Errorf("can't read body: %s", err)
+		return nil, dataLen, fmt.Errorf("can't read body: %w", err)
 	}
 
 	err = reader.Close()
 	if err != nil {
-		return nil, dataLen, fmt.Errorf("problem reading body: %s", err)
+		return nil, dataLen, fmt.Errorf("problem reading body: %w", err)
 	}
 
 	points, err := models.ParsePointsWithPrecision(data, time.Now().UTC(), precision)
 	if err != nil {
-		return nil, dataLen, fmt.Errorf("can't parse points: %s", err)
+		return nil, dataLen, fmt.Errorf("can't parse points: %w", err)
 	}
 	ts, err := writeRequestFromInfluxPoints(points)
 	return ts, dataLen, err

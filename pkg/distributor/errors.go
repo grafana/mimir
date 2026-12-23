@@ -5,7 +5,9 @@ package distributor
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
+	"os"
 
 	"github.com/gogo/status"
 	"github.com/grafana/dskit/grpcutil"
@@ -80,6 +82,77 @@ type Error interface {
 // to override the default HTTP status code derived from the error cause.
 type ErrorWithHTTPStatusCode interface {
 	HTTPStatusCode() int
+}
+
+// requestBodyError wraps an error encountered while reading or parsing the
+// request body, carrying the HTTP status code the handler should reply with.
+// Unlike httpgrpc.Error it preserves the wrapped error chain, so callers can
+// still match the underlying cause (for example context.Canceled) with
+// errors.Is/errors.As.
+type requestBodyError struct {
+	err        error
+	statusCode int
+}
+
+func (e requestBodyError) Error() string {
+	return e.err.Error()
+}
+
+func (e requestBodyError) Unwrap() error {
+	return e.err
+}
+
+func (e requestBodyError) HTTPStatusCode() int {
+	return e.statusCode
+}
+
+var _ ErrorWithHTTPStatusCode = requestBodyError{}
+
+// wrapParserError classifies an error returned by a request parser (remote
+// write, OTLP or Influx) into the HTTP status code the handler should reply
+// with:
+//
+//   - errors that already carry an HTTP status code (httpgrpc) are returned
+//     unchanged;
+//   - a canceled request (context.Canceled) maps to 499 Client Closed
+//     Request, matching how the handlers already treat cancellation after
+//     parsing;
+//   - a request body that could not be read in time (context deadline, OS
+//     deadline or a network timeout) maps to 408 Request Timeout: the client
+//     did not finish sending the request within the time the server was
+//     willing to wait, which is distinct from a malformed payload;
+//   - everything else (malformed payload, decompression or decoding errors)
+//     maps to 400 Bad Request, as before.
+//
+// Cancellation and timeout errors keep their error chain (see
+// requestBodyError) instead of being flattened into an httpgrpc error.
+func wrapParserError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := httpgrpc.HTTPResponseFromError(err); ok {
+		return err
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return requestBodyError{err: err, statusCode: statusClientClosedRequest}
+	case isRequestTimeoutError(err):
+		return requestBodyError{err: err, statusCode: http.StatusRequestTimeout}
+	default:
+		return httpgrpc.Error(http.StatusBadRequest, err.Error())
+	}
+}
+
+// isRequestTimeoutError reports whether err was caused by a deadline or
+// timeout while reading the request body. This covers the request context
+// deadline, the connection read deadline surfaced by the HTTP server
+// (os.ErrDeadlineExceeded) and any network error reporting a timeout.
+func isRequestTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // replicasDidNotMatchError is an error stating that replicas do not match.
