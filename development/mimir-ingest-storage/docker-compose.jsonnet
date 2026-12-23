@@ -344,7 +344,7 @@ std.manifestYamlDoc({
 
   tempo:: {
     tempo: {
-      image: 'grafana/tempo:2.10.11',
+      image: 'grafana/tempo:2.10.11@sha256:e9b87299373f864bcab2ec24e7c65a02569128587f7db375fd2f6d7a0cd2a745',
       command: ['-config.file=/etc/config/tempo.yaml'],
       volumes: ['./config:/etc/config'],
       ports: [
