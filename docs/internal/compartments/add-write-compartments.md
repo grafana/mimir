@@ -37,7 +37,8 @@ and then increases `compartments_write_count`.
 ## Safety rules
 
 - **A distributor accepts a larger number of write compartments.**
-  It only uses the number to check its own write compartment ID.
+  It only uses the number at startup,
+  to check that `-distributor.write-compartment-id` is lower than it.
 - **A new Kafka cluster is empty until a distributor writes to it.**
   An ingester that starts to consume it has nothing to replay.
 - **Strong read consistency tolerates a different number of write compartments.**
