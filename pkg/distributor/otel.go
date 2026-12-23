@@ -126,10 +126,7 @@ func OTLPHandler(
 			var req mimirpb.PreallocWriteRequest
 			uncompressedSize, err := parser(ctx, r, maxRecvMsgSize, rb, &req, logger)
 			if err != nil {
-				// Check for httpgrpc error, default to client error if parsing failed
-				if _, ok := httpgrpc.HTTPResponseFromError(err); !ok {
-					err = httpgrpc.Error(http.StatusBadRequest, err.Error())
-				}
+				err = wrapParserError(err)
 
 				rb.CleanUp()
 				return nil, nil, 0, err
@@ -550,6 +547,13 @@ func applyTranslationHeaders(strategyHeader, suffixesHeader string, limits OTLPH
 
 // toOtlpGRPCHTTPStatus is utilized by the OTLP endpoint.
 func toOtlpGRPCHTTPStatus(pushErr error) (codes.Code, int, bool) {
+	// A body-read timeout classified by wrapParserError is a 408, not a 503:
+	// it must take precedence over the generic deadline handling below.
+	var bodyErr requestBodyError
+	if errors.As(pushErr, &bodyErr) {
+		return codes.DeadlineExceeded, bodyErr.HTTPStatusCode(), false
+	}
+
 	var distributorErr Error
 	if errors.Is(pushErr, context.DeadlineExceeded) || !errors.As(pushErr, &distributorErr) {
 		return codes.Internal, http.StatusServiceUnavailable, false

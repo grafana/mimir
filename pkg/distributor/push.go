@@ -206,10 +206,7 @@ func handler(
 
 			uncompressedSize, err := parser(ctx, r, maxRecvMsgSize, rb, &req, logger)
 			if err != nil {
-				// Check for httpgrpc error, default to client error if parsing failed
-				if _, ok := httpgrpc.HTTPResponseFromError(err); !ok {
-					err = httpgrpc.Error(http.StatusBadRequest, err.Error())
-				}
+				err = wrapParserError(err)
 
 				rb.CleanUp()
 				return nil, nil, 0, err
@@ -384,6 +381,13 @@ func calculateRetryAfter(retryAttemptHeader string, minBackoff, maxBackoff time.
 // to that error, if the error is one of the errors from this package. Otherwise, an
 // http.StatusInternalServerError is returned.
 func toHTTPStatus(pushErr error) int {
+	// A body-read timeout classified by wrapParserError is a 408, not a 500:
+	// it must take precedence over the generic deadline handling below.
+	var bodyErr requestBodyError
+	if errors.As(pushErr, &bodyErr) {
+		return bodyErr.HTTPStatusCode()
+	}
+
 	if errors.Is(pushErr, context.DeadlineExceeded) {
 		return http.StatusInternalServerError
 	}
