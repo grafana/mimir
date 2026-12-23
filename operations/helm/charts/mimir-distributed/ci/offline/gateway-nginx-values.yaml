@@ -3,6 +3,10 @@ kubeVersionOverride: "1.32"
 
 gateway:
   enabledNonEnterprise: true
+  nginx:
+    config:
+      mainSnippet: |
+        variables_hash_max_size 1024;
   resources:
     requests:
       memory: 10Mi
