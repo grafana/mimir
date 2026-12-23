@@ -36,20 +36,6 @@ type PostingListOffset struct {
 	Off        index.Range
 }
 
-// LabelValueCollector holds the functions that ForEachLabelValueOffset calls.
-// TODO possibly remove sizehint (see other TODO.) and fold in filter.
-type LabelValueCollector struct {
-	// SizeHint is optional. If set, it is called at most once, before the first call to Visit.
-	// It can be called even if Visit is never called.
-	// The argument is an upper bound for the number of label values that have the prefix,
-	// so it is not less than the number of calls to Visit.
-	SizeHint func(estimatedValues int)
-
-	// Visit is called for each label value that has the prefix and matches the filter, in lexicographic order.
-	// The value is valid only until Visit returns. Copy it to retain it.
-	Visit func(value []byte, off index.Range)
-}
-
 type PostingsOffsetsTable interface {
 	// IsRemote flags if the Postings Offset table is accessed via a bucket reader
 	// or other remote storage which may introduce extra read latency;
@@ -67,9 +53,9 @@ type PostingsOffsetsTable interface {
 	// The returned label values are sorted lexicographically (which the same as sorted by posting offset).
 	LabelValuesOffsets(ctx context.Context, name, prefix string, filter func(string) bool) ([]PostingListOffset, error)
 
-	// ForEachLabelValueOffset calls visitor.Visit for each posting list that LabelValuesOffsets would return, in the same order.
+	// ForEachLabelValueOffset calls collector.Collect for each posting list that LabelValuesOffsets would return, in the same order.
 	// Unlike LabelValuesOffsets, it does not collect the label values in a slice.
-	ForEachLabelValueOffset(ctx context.Context, name, prefix string, filter func(string) bool, visitor LabelValueCollector) error
+	ForEachLabelValueOffset(ctx context.Context, name, prefix string, filter func(string) bool, collector LabelValueCollector) error
 
 	// LabelNames returns a sorted list of all label names in this table.
 	LabelNames() ([]string, error)
@@ -77,6 +63,24 @@ type PostingsOffsetsTable interface {
 	// PostingsOffsetsInMemSampling returns the inverse of the fraction of postings held in memory.
 	// A lower value indicates postings are sampled more frequently.
 	PostingsOffsetsInMemSampling() int
+}
+
+// LabelValueCollector holds the functions that ForEachLabelValueOffset calls.
+type LabelValueCollector struct {
+	// MaxValuesHint is called first and only once, with the max possible count of label values
+	// which can match the prefix and filter in ForEachLabelValueOffset.
+	// This provides the caller an inclusive upper bound for pre-allocation of the data structure
+	// which Collect will be used to copy matching values into.
+	//
+	// The value is estimated from the in-memory sparse header label values without reading the index.
+	// If ForEachLabelValueOffset is called with a non-empty prefix,
+	// the max value count will be narrowed down with a binary search through the sparse header values.
+	// If no prefix is provided, the max value count is the max count of all values for the label.
+	MaxValuesHint func(maxValues int)
+
+	// Collect is called for each label value that matches the filter in ForEachLabelValueOffset.
+	// Callers must copy the value to retain it; it will be invalidated after Collect returns.
+	Collect func(value []byte, off index.Range)
 }
 
 func NewPostingsOffsetsTableReader(
@@ -220,10 +224,10 @@ func (t *PostingsOffsetsTableV2) PostingsOffset(ctx context.Context, name string
 func (t *PostingsOffsetsTableV2) LabelValuesOffsets(ctx context.Context, name, prefix string, filter func(string) bool) ([]PostingListOffset, error) {
 	var offsets []PostingListOffset
 	err := t.ForEachLabelValueOffset(ctx, name, prefix, filter, LabelValueCollector{
-		SizeHint: func(estimatedValues int) {
-			offsets = make([]PostingListOffset, 0, estimatedValues)
+		MaxValuesHint: func(maxValues int) {
+			offsets = make([]PostingListOffset, 0, maxValues)
 		},
-		Visit: func(value []byte, off index.Range) {
+		Collect: func(value []byte, off index.Range) {
 			offsets = append(offsets, PostingListOffset{LabelValue: string(value), Off: off})
 		},
 	})
@@ -234,7 +238,7 @@ func (t *PostingsOffsetsTableV2) LabelValuesOffsets(ctx context.Context, name, p
 }
 
 func (t *PostingsOffsetsTableV2) ForEachLabelValueOffset(
-	ctx context.Context, name, prefix string, filter func(string) bool, visitor LabelValueCollector,
+	ctx context.Context, name, prefix string, filter func(string) bool, collector LabelValueCollector,
 ) (err error) {
 	e, ok := t.SparsePostingsOffsets[name]
 	if !ok {
@@ -244,14 +248,19 @@ func (t *PostingsOffsetsTableV2) ForEachLabelValueOffset(
 		return nil
 	}
 
-	offsetsStartIdx, offsetsEndIdx, cardinalityBound, ok := e.labelValueOffsetsBounds(prefix)
-	if !ok {
-		return nil
+	offsetsStartIdx, offsetsEndIdx := 0, e.numSparseOffsets()
+	if prefix != "" {
+		offsetsStartIdx, offsetsEndIdx, ok = e.labelValuePrefixOffsets(prefix)
+		if !ok {
+			return nil
+		}
 	}
-	// TODO should this be separated out? It is awkward to make it part of the visitor/collector,
-	//   since SizeHInt is called once and the Visit/Collect func is called for each match.
-	if visitor.SizeHint != nil {
-		visitor.SizeHint(cardinalityBound)
+	if collector.MaxValuesHint != nil {
+		// Each sampled entry from offsetsStartIdx up to offsetsEndIdx starts a group of at most
+		// e.maxValuesBetweenOffsets label values, so the scan calls Collect at most
+		// (offsetsEndIdx-offsetsStartIdx)*e.maxValuesBetweenOffsets values.
+		// e.MaxValues() is an upper bound for all values of the label, so it also caps that number.
+		collector.MaxValuesHint(min((offsetsEndIdx-offsetsStartIdx)*e.maxValuesBetweenOffsets, e.MaxValues()))
 	}
 
 	var d streamencoding.Decbuf
@@ -347,7 +356,7 @@ func (t *PostingsOffsetsTableV2) ForEachLabelValueOffset(
 			}
 		}
 
-		// If the current value matches, we need to also populate its end offset and then call the visitor.
+		// If the current value matches, we need to also populate its end offset and then call collector.Collect.
 		if !currEntry.matches {
 			continue
 		}
@@ -366,7 +375,7 @@ func (t *PostingsOffsetsTableV2) ForEachLabelValueOffset(
 			// Between these two there is the posting list length field of the next list, and the CRC32 of the current list.
 			currEntry.off.End = nextEntry.off.Start - crc32.Size - postingLengthFieldSize
 		}
-		visitor.Visit(currEntry.labelValue, currEntry.off)
+		collector.Collect(currEntry.labelValue, currEntry.off)
 	}
 	return d.Err()
 }

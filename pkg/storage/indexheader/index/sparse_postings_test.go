@@ -24,7 +24,7 @@ func TestSparsePostingsOffsetsTableFromProto(t *testing.T) {
 		protoSamplingRate               int64
 		cardinalityThreshold            int
 		expectedLen                     int
-		expectedCardinality             int
+		expectedMaxValues               int
 		expectErr                       bool
 		firstTableOff                   int64
 		expectedErr                     string
@@ -34,49 +34,49 @@ func TestSparsePostingsOffsetsTableFromProto(t *testing.T) {
 			postingOffsetsInMemSamplingRate: 32,
 			protoSamplingRate:               32,
 			expectedLen:                     100,
-			expectedCardinality:             3169,
+			expectedMaxValues:               3169,
 		},
 		"downsample_noop_preserve": {
 			existingOffsetsLen:              1,
 			postingOffsetsInMemSamplingRate: 32,
 			protoSamplingRate:               16,
 			expectedLen:                     1,
-			expectedCardinality:             1,
+			expectedMaxValues:               1,
 		},
 		"downsample_noop_retain_first_and_last_posting": {
 			existingOffsetsLen:              2,
 			postingOffsetsInMemSamplingRate: 32,
 			protoSamplingRate:               16,
 			expectedLen:                     2,
-			expectedCardinality:             17,
+			expectedMaxValues:               17,
 		},
 		"downsample_noop_retain_first_and_last_posting_larger_sampling_rates_ratio": {
 			existingOffsetsLen:              2,
 			postingOffsetsInMemSamplingRate: 32,
 			protoSamplingRate:               8,
 			expectedLen:                     2,
-			expectedCardinality:             9,
+			expectedMaxValues:               9,
 		},
 		"downsample_short_offsets": {
 			existingOffsetsLen:              2,
 			postingOffsetsInMemSamplingRate: 32,
 			protoSamplingRate:               16,
 			expectedLen:                     2,
-			expectedCardinality:             17,
+			expectedMaxValues:               17,
 		},
 		"downsample_noop_short_offsets": {
 			existingOffsetsLen:              1,
 			postingOffsetsInMemSamplingRate: 32,
 			protoSamplingRate:               16,
 			expectedLen:                     1,
-			expectedCardinality:             1,
+			expectedMaxValues:               1,
 		},
 		"downsample_proto_has_divisible_sampling_rate": {
 			existingOffsetsLen:              100,
 			postingOffsetsInMemSamplingRate: 32,
 			protoSamplingRate:               16,
 			expectedLen:                     50,
-			expectedCardinality:             1585,
+			expectedMaxValues:               1585,
 		},
 		"cannot_downsample_proto_has_no_sampling_rate": {
 			existingOffsetsLen:              100,
@@ -101,14 +101,14 @@ func TestSparsePostingsOffsetsTableFromProto(t *testing.T) {
 			postingOffsetsInMemSamplingRate: 32,
 			protoSamplingRate:               16,
 			expectedLen:                     17,
-			expectedCardinality:             513,
+			expectedMaxValues:               513,
 		},
 		"downsample_sampling_rates_ratio_exceeds_offset_len": {
 			existingOffsetsLen:              10,
 			postingOffsetsInMemSamplingRate: 1024,
 			protoSamplingRate:               8,
 			expectedLen:                     2,
-			expectedCardinality:             73,
+			expectedMaxValues:               73,
 		},
 		"table_offset_before_table_content": {
 			existingOffsetsLen:              1,
@@ -129,7 +129,7 @@ func TestSparsePostingsOffsetsTableFromProto(t *testing.T) {
 			postingOffsetsInMemSamplingRate: 100,
 			protoSamplingRate:               1,
 			expectedLen:                     2,
-			expectedCardinality:             100,
+			expectedMaxValues:               100,
 		},
 		"cardinality_threshold_noop_at_threshold": {
 			existingOffsetsLen:              100,
@@ -137,7 +137,7 @@ func TestSparsePostingsOffsetsTableFromProto(t *testing.T) {
 			protoSamplingRate:               32,
 			cardinalityThreshold:            3200,
 			expectedLen:                     100,
-			expectedCardinality:             3169,
+			expectedMaxValues:               3169,
 		},
 		"cardinality_threshold_exceeded": {
 			existingOffsetsLen:              1000,
@@ -145,7 +145,7 @@ func TestSparsePostingsOffsetsTableFromProto(t *testing.T) {
 			protoSamplingRate:               32,
 			cardinalityThreshold:            3200,
 			expectedLen:                     330, // 100 * (1 + ln(1000/100))
-			expectedCardinality:             31969,
+			expectedMaxValues:               31969,
 		},
 		"cardinality_threshold_exceeded_after_downsample": {
 			existingOffsetsLen:              2000,
@@ -153,7 +153,7 @@ func TestSparsePostingsOffsetsTableFromProto(t *testing.T) {
 			protoSamplingRate:               16,
 			cardinalityThreshold:            3200,
 			expectedLen:                     330, // downsampled 2000/2 = 1000, then 100 * (1 + ln(1000/100))
-			expectedCardinality:             31985,
+			expectedMaxValues:               31985,
 		},
 	}
 
@@ -187,8 +187,8 @@ func TestSparsePostingsOffsetsTableFromProto(t *testing.T) {
 				assert.NoError(t, err)
 				offsets := sparseTable["__name__"]
 				assert.Equal(t, testCase.expectedLen, offsets.numSparseOffsets())
-				// The cardinality does not depend on the downsampling or the cardinality threshold.
-				assert.Equal(t, testCase.expectedCardinality, offsets.cardinalityBound)
+				// maxValues does not depend on the downsampling or the cardinality threshold.
+				assert.Equal(t, testCase.expectedMaxValues, offsets.maxValues)
 				assert.Equal(t, int64(12345), offsets.LastValOffset)
 				assert.Equal(t, "0", offsets.value(0))
 				assert.Equal(t, fmt.Sprintf("%d", testCase.existingOffsetsLen-1), offsets.value(offsets.numSparseOffsets()-1))
@@ -294,7 +294,7 @@ func TestSparsePostingsOffsetsForLabelValuePrefix(t *testing.T) {
 			for _, value := range testCase.existingOffsets {
 				require.NoError(t, offsets.appendOffset(value, 8))
 			}
-			start, end, _, found := offsets.labelValueOffsetsBounds(testCase.prefix)
+			start, end, found := offsets.labelValuePrefixOffsets(testCase.prefix)
 			assert.Equal(t, testCase.expectedStart, start)
 			assert.Equal(t, testCase.expectedEnd, end)
 			assert.Equal(t, testCase.expectedFound, found)
@@ -302,7 +302,7 @@ func TestSparsePostingsOffsetsForLabelValuePrefix(t *testing.T) {
 	}
 }
 
-func TestSparseTableOffsetsForLabel_LabelValueOffsetsBounds(t *testing.T) {
+func TestSparseTableOffsetsForLabel_MaxValuesBetweenOffsets(t *testing.T) {
 	// The label values are the numbers from 0 to 54,320, with 5 digits, so that they sort like the numbers.
 	values := make([]string, 54_321)
 	for i := range values {
@@ -343,27 +343,29 @@ func TestSparseTableOffsetsForLabel_LabelValueOffsetsBounds(t *testing.T) {
 				first := sort.SearchStrings(values, prefix)
 				count := sort.Search(len(values)-first, func(i int) bool { return !strings.HasPrefix(values[first+i], prefix) })
 
-				_, _, bound, found := table.labelValueOffsetsBounds(prefix)
-				if !found {
-					require.Zero(t, count, "prefix %q", prefix)
-					continue
+				start, end := 0, table.numSparseOffsets()
+				if prefix != "" {
+					var found bool
+					start, end, found = table.labelValuePrefixOffsets(prefix)
+					if !found {
+						require.Zero(t, count, "prefix %q", prefix)
+						continue
+					}
 				}
-				require.LessOrEqual(t, count, bound, "prefix %q", prefix)
+				require.LessOrEqual(t, count, (end-start)*table.maxValuesBetweenOffsets, "prefix %q", prefix)
+				require.LessOrEqual(t, count, table.maxValues, "prefix %q", prefix)
 			}
 		})
 	}
 
 	// With the cardinality threshold, the retained entries are farther apart than the in-memory sample factor.
-	// So (end-start)*Factor is too low for some prefixes, and labelValueOffsetsBounds must account for the distance.
+	// So (end-start)*Factor is too low for some prefixes, and maxValuesBetweenOffsets must be larger than Factor.
 	capped := sparseTableFromProto(t, values, 32, SamplingConfig{Factor: 32, CardinalityThreshold: 1000})
-	start, end, bound, found := capped.labelValueOffsetsBounds("")
-	require.True(t, found)
-	require.Less(t, (end-start)*32, len(values))
-	require.Equal(t, capped.cardinalityBound, bound)
-	start, end, bound, found = capped.labelValueOffsetsBounds("1")
+	require.Less(t, capped.numSparseOffsets()*32, len(values))
+	start, end, found := capped.labelValuePrefixOffsets("1")
 	require.True(t, found)
 	require.Less(t, (end-start)*32, 10_000, "the values with prefix 1 are 10000 to 19999")
-	require.GreaterOrEqual(t, bound, 10_000)
+	require.GreaterOrEqual(t, (end-start)*capped.maxValuesBetweenOffsets, 10_000)
 }
 
 // sparseTableFromFullTable writes a postings offsets table for the label pod with values,

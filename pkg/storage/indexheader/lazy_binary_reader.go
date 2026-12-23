@@ -350,14 +350,14 @@ func (r *LazyBinaryReader) LabelValuesOffsets(ctx context.Context, name string, 
 }
 
 // ForEachLabelValueOffset implements Reader.
-func (r *LazyBinaryReader) ForEachLabelValueOffset(ctx context.Context, name string, prefix string, filter func(string) bool, visitor streamindex.LabelValueCollector) error {
+func (r *LazyBinaryReader) ForEachLabelValueOffset(ctx context.Context, name string, prefix string, filter func(string) bool, collector streamindex.LabelValueCollector) error {
 	shared, err := r.getOrLoadReader(ctx)
 	if err != nil {
 		return err
 	}
 	defer shared.release()
 
-	return shared.reader.ForEachLabelValueOffset(ctx, name, prefix, filter, visitor)
+	return shared.reader.ForEachLabelValueOffset(ctx, name, prefix, filter, collector)
 }
 
 // LabelNames implements Reader.

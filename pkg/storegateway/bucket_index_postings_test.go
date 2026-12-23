@@ -402,28 +402,28 @@ func TestRawPostingGroup_ToPostingGroup_LazyCapacity(t *testing.T) {
 
 	type testCase struct {
 		matcher     *labels.Matcher
-		estimate    int
+		maxValues   int
 		values      int
 		expectedCap int
 	}
 	var tests []testCase
 	for _, m := range everyLabelValueIsAKey {
 		// For these matchers, toPostingGroup knows before the scan that every label value is a key.
-		// So the keys and offsets start with the estimated capacity.
-		tests = append(tests, testCase{matcher: m, estimate: 5000, values: 2048, expectedCap: 5000})
+		// So the keys and offsets start with a capacity of maxValues.
+		tests = append(tests, testCase{matcher: m, maxValues: 5000, values: 2048, expectedCap: 5000})
 	}
 	tests = append(tests,
-		// The capacity of the keys and offsets starts at the lower of the estimate and lazyPostingGroupInitialCapacity.
-		// When the keys and offsets are full, the capacity doubles, up to the estimate.
-		testCase{matcher: canRejectLabelValues, estimate: 5000, values: 10, expectedCap: lazyPostingGroupInitialCapacity},
-		testCase{matcher: canRejectLabelValues, estimate: 5000, values: 3000, expectedCap: 4096},
-		testCase{matcher: canRejectLabelValues, estimate: 3000, values: 3000, expectedCap: 3000},
-		testCase{matcher: canRejectLabelValues, estimate: 500, values: 10, expectedCap: 500},
+		// The capacity of the keys and offsets starts at the lower of maxValues and lazyPostingGroupInitialCapacity.
+		// When the keys and offsets are full, the capacity doubles, up to maxValues.
+		testCase{matcher: canRejectLabelValues, maxValues: 5000, values: 10, expectedCap: lazyPostingGroupInitialCapacity},
+		testCase{matcher: canRejectLabelValues, maxValues: 5000, values: 3000, expectedCap: 4096},
+		testCase{matcher: canRejectLabelValues, maxValues: 3000, values: 3000, expectedCap: 3000},
+		testCase{matcher: canRejectLabelValues, maxValues: 500, values: 10, expectedCap: 500},
 	)
 
 	for _, tc := range tests {
-		t.Run(fmt.Sprintf("%s/estimate=%d/values=%d", tc.matcher, tc.estimate, tc.values), func(t *testing.T) {
-			actual, err := toRawPostingGroup(tc.matcher).toPostingGroup(t.Context(), fixedScanReader{estimate: tc.estimate, values: tc.values})
+		t.Run(fmt.Sprintf("%s/maxValues=%d/values=%d", tc.matcher, tc.maxValues, tc.values), func(t *testing.T) {
+			actual, err := toRawPostingGroup(tc.matcher).toPostingGroup(t.Context(), fixedScanReader{maxValues: tc.maxValues, values: tc.values})
 			require.NoError(t, err)
 			require.Len(t, actual.keys, tc.values)
 			require.Len(t, actual.offsets, tc.values)
@@ -434,32 +434,32 @@ func TestRawPostingGroup_ToPostingGroup_LazyCapacity(t *testing.T) {
 	}
 
 	for _, m := range []*labels.Matcher{everyLabelValueIsAKey[0], canRejectLabelValues} {
-		t.Run(fmt.Sprintf("%s/estimate is too low", m), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/maxValues is too low", m), func(t *testing.T) {
 			const values = 2001
-			actual, err := toRawPostingGroup(m).toPostingGroup(t.Context(), fixedScanReader{estimate: 1000, values: values})
+			actual, err := toRawPostingGroup(m).toPostingGroup(t.Context(), fixedScanReader{maxValues: 1000, values: values})
 			require.NoError(t, err)
 			require.Len(t, actual.keys, values)
 			require.Len(t, actual.offsets, values)
 			require.Equal(t, int64(values), actual.totalSize)
 
-			// Beyond the estimate, append grows the slices in smaller steps. If the capacity doubled, it would be 4000.
+			// Beyond maxValues, append grows the slices in smaller steps. If the capacity doubled, it would be 4000.
 			require.LessOrEqual(t, cap(actual.keys), 3*values/2)
 			require.LessOrEqual(t, cap(actual.offsets), 3*values/2)
 		})
 	}
 }
 
-// fixedScanReader is an indexheader.Reader whose ForEachLabelValueOffset passes a fixed estimate to SizeHint,
-// and then visits a fixed number of label values.
+// fixedScanReader is an indexheader.Reader whose ForEachLabelValueOffset passes a fixed maxValues to MaxValuesHint,
+// and then calls Collect for a fixed number of label values.
 type fixedScanReader struct {
 	indexheader.Reader
-	estimate, values int
+	maxValues, values int
 }
 
-func (r fixedScanReader) ForEachLabelValueOffset(_ context.Context, _ string, _ string, _ func(string) bool, visitor streamindex.LabelValueCollector) error {
-	visitor.SizeHint(r.estimate)
+func (r fixedScanReader) ForEachLabelValueOffset(_ context.Context, _ string, _ string, _ func(string) bool, collector streamindex.LabelValueCollector) error {
+	collector.MaxValuesHint(r.maxValues)
 	for i := range r.values {
-		visitor.Visit(fmt.Appendf(nil, "pod-%05d", i), index.Range{Start: int64(i), End: int64(i + 1)})
+		collector.Collect(fmt.Appendf(nil, "pod-%05d", i), index.Range{Start: int64(i), End: int64(i + 1)})
 	}
 	return nil
 }

@@ -1303,13 +1303,13 @@ func (iir *interceptedIndexReader) LabelValuesOffsets(ctx context.Context, name 
 }
 
 // ForEachLabelValueOffset calls onLabelValuesOffsetsCalled too, because it reads the same label values as LabelValuesOffsets.
-func (iir *interceptedIndexReader) ForEachLabelValueOffset(ctx context.Context, name string, prefix string, filter func(string) bool, visitor streamindex.LabelValueCollector) error {
+func (iir *interceptedIndexReader) ForEachLabelValueOffset(ctx context.Context, name string, prefix string, filter func(string) bool, collector streamindex.LabelValueCollector) error {
 	if iir.onLabelValuesOffsetsCalled != nil {
 		if err := iir.onLabelValuesOffsetsCalled(name); err != nil {
 			return err
 		}
 	}
-	return iir.Reader.ForEachLabelValueOffset(ctx, name, prefix, filter, visitor)
+	return iir.Reader.ForEachLabelValueOffset(ctx, name, prefix, filter, collector)
 }
 
 func (iir *interceptedIndexReader) IndexVersion(ctx context.Context) (int, error) {

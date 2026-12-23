@@ -55,45 +55,28 @@ type SparseTableOffsetsForLabel struct {
 	valueEnds []uint32
 	// tableOffsets holds, for each sampled entry, its encoded offset within the postings offset table.
 	tableOffsets []uint32
-	// cardinalityBound is an upper bound for the number of values of the label.
-	// It is exact if the table was built from the full postings offsets table.
-	cardinalityBound int
-	// maxValuesBetweenOffsets is an upper bound for the number of label values
+	// maxValues is an inclusive upper bound for the number of values of the label.
+	// If the table was built from the full postings offsets table, the value count
+	// If the table was loaded from a sparse header, the count is an upper bound.
+	maxValues int
+	// maxValuesBetweenOffsets is an inclusive upper bound for the number of label values
 	// from one sampled entry up to, but not including, the next sampled entry.
 	maxValuesBetweenOffsets int
 
 	LastValOffset int64
 }
 
-// CardinalityBound returns an upper bound for the actual number of values of the label.
+// MaxValues returns an upper bound for the actual number of values of the label.
 //
 // The count is exact if the table was built from the full postings offsets table.
-//
-// If the table was loaded from a sparse header, the count is an upper bound.
-// The sparse header samples values where index % sample factor == 0, and MUST retain the last value.
-// Example: Sparse sample factor of 8.
-// * With 8 actual label values: |0|1|2|3|4|5|6|7|
-//   - Value index 0 is sampled. Next sampled would be index 8, which does not exist.
-//   - Last value must be sampled, so index 7 is included. Sparse header has 2 sampled values.
-//   - ((sampled values-1) * sample factor) + 1 = ((2-1) * 8) + 1 = 9. Over-estimated by 1.
-//
-// * With 9 actual label values: |0|1|2|3|4|5|6|7|8|
-//   - Value index 0 is sampled, then index 8 is sampled.
-//   - Last value must be sampled, index 8 is already included. Sparse header has 2 sampled values.
-//   - ((sampled values-1) * sample factor) + 1 = ((2-1) * 8) + 1 = 9. Estimate is exact.
-//
-// * With 10 actual label values: |0|1|2|3|4|5|6|7|8|9|
-//   - Value index 0 is sampled, then index 8 is sampled. Next sampled would be index 16, which does not exist.
-//   - Last value must be sampled, so index 9 is included. Sparse header has 3 sampled values.
-//   - ((sampled values-1) * sample factor) + 1 = ((3-1) * 8) + 1 = 17. Over-estimated by 7.
-//
-// * Pattern continues: actual=11, estimate=17, over-estimated by 6.
-// * ...
-// * Until: actual=17, estimate=17, estimate is exact.
-// * Pattern repeats: actual=18, estimate=25. Over-estimated by 7. Etc.
-//func (e *SparseTableOffsetsForLabel) CardinalityBound() int {
-//	return e.cardinalityBound
-//}
+// If the table was loaded from a sparse header proto, the count is an inclusive upper bound.
+// In this case the MaxValues bound can be higher than the actual count
+// by no more than (the sparse header's PostingOffsetInMemorySampling factor) - 1.
+// E.g. With sampling factor 32, 1/32 of header values are sampled,
+// and MaxValues may over-estimate the actual values by no more than 31.
+func (e *SparseTableOffsetsForLabel) MaxValues() int {
+	return e.maxValues
+}
 
 func (e *SparseTableOffsetsForLabel) numSparseOffsets() int {
 	return len(e.tableOffsets)
@@ -188,63 +171,44 @@ func clipExact[E any](s []E) []E {
 	return slices.Clone(s)
 }
 
-// labelValueOffsetsBounds returns the sampled entries to scan for the label values with prefix,
-// and an upper bound for the number of label values with prefix.
-// start is the index of the first sampled entry to scan, and end is the index of the first sampled entry that does not match.
-// If the range runs to the last sampled entry, end is the number of sampled entries.
-// With an empty prefix, the range is all sampled entries.
-// The upper bound is at most e.cardinalityBound.
-// labelValueOffsetsBounds returns false when no label values have prefix.
-func (e *SparseTableOffsetsForLabel) labelValueOffsetsBounds(prefix string) (start, end, cardinalityBound int, found bool) {
-	start, end = 0, e.numSparseOffsets()
-	if end == 0 {
-		return 0, 0, 0, false
+// labelValuePrefixOffsets returns the index of the first matching offset (start) and the index of the first non-matching (end).
+// If all sampled offsets match the prefix, then end will equal the number of sampled offsets.
+// labelValuePrefixOffsets returns false when no sampled offsets match this prefix.
+func (e *SparseTableOffsetsForLabel) labelValuePrefixOffsets(prefix string) (start, end int, found bool) {
+	// Find the first offset that is greater or equal to the value.
+	start = sort.Search(e.numSparseOffsets(), func(i int) bool {
+		return prefix <= e.value(i)
+	})
+
+	// We always include the last value in the sampled offsets,
+	// and given that prefix is always less or equal than the value,
+	// we can conclude that there are no values with this prefix.
+	if start == e.numSparseOffsets() {
+		return 0, 0, false
 	}
 
-	// Every value has the empty prefix, so with an empty prefix, the range is all sampled entries.
-	if prefix != "" {
-		// Find the first offset that is greater or equal to the value.
-		start = sort.Search(e.numSparseOffsets(), func(i int) bool {
-			return prefix <= e.value(i)
-		})
-
-		// We always include the last value in the sampled offsets,
-		// and given that prefix is always less or equal than the value,
-		// we can conclude that there are no values with this prefix.
-		if start == e.numSparseOffsets() {
-			return 0, 0, 0, false
-		}
-
-		// Prefix is lower than the first value in the sampled offsets, and that first value doesn't have this prefix.
-		// Next values won't have the prefix, so we can return early.
-		if first := e.value(0); start == 0 && prefix < first && !strings.HasPrefix(first, prefix) {
-			return 0, 0, 0, false
-		}
-
-		// If the value is not equal to the prefix, this value might have the prefix.
-		// But maybe the values in the previous offset also had the prefix,
-		// so we need to step back one offset to find all values with this prefix.
-		// Unless, of course, we are at the first offset.
-		if start > 0 && e.value(start) != prefix {
-			start--
-		}
-
-		// Find the first offset which is larger than the prefix and doesn't have the prefix.
-		// All values at and after that offset will not match the prefix.
-		end = sort.Search(e.numSparseOffsets()-start, func(i int) bool {
-			v := e.value(i + start)
-			return prefix < v && !strings.HasPrefix(v, prefix)
-		})
-		end += start
+	// Prefix is lower than the first value in the sampled offsets, and that first value doesn't have this prefix.
+	// Next values won't have the prefix, so we can return early.
+	if first := e.value(0); start == 0 && prefix < first && !strings.HasPrefix(first, prefix) {
+		return 0, 0, false
 	}
 
-	if end == e.numSparseOffsets() {
-		// The range ends at the last sampled entry, which is the last value of the label.
-		// So the values are in the end-1-start intervals from start to the last value, plus the last value.
-		return start, end, min((end-1-start)*e.maxValuesBetweenOffsets+1, e.cardinalityBound), true
+	// If the value is not equal to the prefix, this value might have the prefix.
+	// But maybe the values in the previous offset also had the prefix,
+	// so we need to step back one offset to find all values with this prefix.
+	// Unless, of course, we are at the first offset.
+	if start > 0 && e.value(start) != prefix {
+		start--
 	}
-	// The value at end does not have prefix, so the values with prefix are in the end-start intervals from start to end.
-	return start, end, min((end-start)*e.maxValuesBetweenOffsets, e.cardinalityBound), true
+
+	// Find the first offset which is larger than the prefix and doesn't have the prefix.
+	// All values at and after that offset will not match the prefix.
+	end = sort.Search(e.numSparseOffsets()-start, func(i int) bool {
+		v := e.value(i + start)
+		return prefix < v && !strings.HasPrefix(v, prefix)
+	})
+	end += start
+	return start, end, true
 }
 
 func SparseValuesFromPostingsOffsetsTable(
@@ -352,7 +316,7 @@ func SparseValuesFromPostingsOffsetsTable(
 			decbuf.Uvarint64()
 		}
 
-		sparsePostingsOffsets[currentName].cardinalityBound++
+		sparsePostingsOffsets[currentName].maxValues++
 		valuesForCurrentKey++
 		remainingCount--
 	}
@@ -452,9 +416,31 @@ func SparsePostingsOffsetsTableFromProto(proto *indexheaderpb.PostingOffsetTable
 
 		// The sparse header keeps every protoSampleFactor-th value and the last value.
 		// So the values before the last entry are at most protoSampleFactor for each entry, plus the last value.
-		offsets.cardinalityBound = protoOffsetsLen
+
+		// The sparse header samples values where index % sample factor == 0, and MUST retain the last value.
+		// Example: Sparse sample factor of 8.
+		// * With 8 actual label values: |0|1|2|3|4|5|6|7|
+		//   - Value index 0 is sampled. Next sampled would be index 8, which does not exist.
+		//   - Last value must be sampled, so index 7 is included. Sparse header has 2 sampled values.
+		//   - ((sampled values-1) * sample factor) + 1 = ((2-1) * 8) + 1 = 9. Over-estimated by 1.
+		//
+		// * With 9 actual label values: |0|1|2|3|4|5|6|7|8|
+		//   - Value index 0 is sampled, then index 8 is sampled.
+		//   - Last value must be sampled, index 8 is already included. Sparse header has 2 sampled values.
+		//   - ((sampled values-1) * sample factor) + 1 = ((2-1) * 8) + 1 = 9. Estimate is exact.
+		//
+		// * With 10 actual label values: |0|1|2|3|4|5|6|7|8|9|
+		//   - Value index 0 is sampled, then index 8 is sampled. Next sampled would be index 16, which does not exist.
+		//   - Last value must be sampled, so index 9 is included. Sparse header has 3 sampled values.
+		//   - ((sampled values-1) * sample factor) + 1 = ((3-1) * 8) + 1 = 17. Over-estimated by 7.
+		//
+		// * Pattern continues: actual=11, estimate=17, over-estimated by 6.
+		// * ...
+		// * Until: actual=17, estimate=17, estimate is exact.
+		// * Pattern repeats: actual=18, estimate=25. Over-estimated by 7. Etc.
+		offsets.maxValues = protoOffsetsLen
 		if protoOffsetsLen > 1 {
-			offsets.cardinalityBound = (protoOffsetsLen-1)*protoSampleFactor + 1
+			offsets.maxValues = (protoOffsetsLen-1)*protoSampleFactor + 1
 		}
 
 		// The downsampled entries are every step-th entry, except the last one,

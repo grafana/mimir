@@ -460,7 +460,7 @@ func (r *StreamBinaryReader) LabelValuesOffsets(ctx context.Context, name string
 	return r.postingsOffsetTable.LabelValuesOffsets(ctx, name, prefix, filter)
 }
 
-func (r *StreamBinaryReader) ForEachLabelValueOffset(ctx context.Context, name string, prefix string, filter func(string) bool, visitor streamindex.LabelValueCollector) (returnErr error) {
+func (r *StreamBinaryReader) ForEachLabelValueOffset(ctx context.Context, name string, prefix string, filter func(string) bool, collector streamindex.LabelValueCollector) (returnErr error) {
 	if r.postingsOffsetTable.IsRemote() {
 		// Only create span if we need to track latency to remote storage.
 		var span trace.Span
@@ -476,7 +476,7 @@ func (r *StreamBinaryReader) ForEachLabelValueOffset(ctx context.Context, name s
 			span.End()
 		}()
 	}
-	return r.postingsOffsetTable.ForEachLabelValueOffset(ctx, name, prefix, filter, visitor)
+	return r.postingsOffsetTable.ForEachLabelValueOffset(ctx, name, prefix, filter, collector)
 }
 
 func (r *StreamBinaryReader) LabelNames(context.Context) ([]string, error) {

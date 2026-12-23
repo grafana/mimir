@@ -111,26 +111,26 @@ func (g rawPostingGroup) toPostingGroup(ctx context.Context, r indexheader.Reade
 		}
 
 		// Build the keys and offsets during the scan, without an intermediate slice of the label values and offsets.
-		var estimatedValues int
+		var maxValues int
 		err := r.ForEachLabelValueOffset(ctx, g.labelName, g.prefix, filter, streamindex.LabelValueCollector{
-			SizeHint: func(estimate int) {
-				estimatedValues = estimate
-				initialCapacity := estimate
+			MaxValuesHint: func(n int) {
+				maxValues = n
+				initialCapacity := n
 				if !filterAcceptsEveryNonEmptyValue {
 					// Often only a few label values become keys, for example with pod=~".*-canary".
-					initialCapacity = min(estimate, lazyPostingGroupInitialCapacity)
+					initialCapacity = min(n, lazyPostingGroupInitialCapacity)
 				}
 				keys = make([]labels.Label, 0, initialCapacity)
 				offsets = make([]index.Range, 0, initialCapacity)
 			},
-			Visit: func(value []byte, off index.Range) {
-				if len(keys) == cap(keys) && len(keys) < estimatedValues {
-					// Double the capacity up to the estimate, because append grows large slices by only about 25% and copies more often.
-					newCapacity := min(2*cap(keys), estimatedValues)
+			Collect: func(value []byte, off index.Range) {
+				if len(keys) == cap(keys) && len(keys) < maxValues {
+					// Double the capacity up to maxValues, because append grows large slices by only about 25% and copies more often.
+					newCapacity := min(2*cap(keys), maxValues)
 					keys = append(make([]labels.Label, 0, newCapacity), keys...)
 					offsets = append(make([]index.Range, 0, newCapacity), offsets...)
 				}
-				// Go string conversion copies byte slice; value is invalid after Visit returns.
+				// Go string conversion copies byte slice; value is invalid after Collect returns.
 				keys = append(keys, labels.Label{Name: g.labelName, Value: string(value)})
 				offsets = append(offsets, off)
 				totalSize += off.End - off.Start
