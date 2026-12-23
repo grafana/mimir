@@ -77,18 +77,6 @@
         "# renovate: datasource=(?<datasource>[^\\s]+) depName=(?<depName>[^\\s]+) digestVersion=(?<currentValue>.*)\\s+ENV [A-Z0-9_]+=(\\s|\"|)(?<currentDigest>[^\"\\s]*)(\"|)"
       ],
     },
-    {
-      customType: 'regex',
-      description: 'Update helm_version in helm-ci.yml to track Helm releases',
-      managerFilePatterns: [
-        '.github/workflows/helm-ci.yml',
-      ],
-      matchStrings: [
-        'helm_version:\\s+(?<currentValue>v[\\d.]+)',
-      ],
-      depNameTemplate: 'helm/helm',
-      datasourceTemplate: 'github-releases',
-    }
   ],
   baseBranchPatterns: [
     'main',
@@ -282,8 +270,8 @@
     }
   ],
   branchPrefix: 'deps-update/',
-  // CI pushes commits to Renovate PRs as mimir-github-bot, such as the new build image reference and regenerated
-  // docs and Helm tests. Ignore them when checking whether a PR was modified, so Renovate keeps rebasing it.
+  // CI pushes commits to Renovate PRs as mimir-github-bot, such as the new build image reference.
+  // Ignore them when checking whether a PR was modified, so Renovate keeps rebasing it.
   // Renovate only reads this option from the top level, before it applies package rules.
   gitIgnoredAuthors: ['199097951+mimir-github-bot[bot]@users.noreply.github.com'],
   labels: [

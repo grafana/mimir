@@ -54,15 +54,15 @@ Meet all the following prerequisites:
   The [ingest storage](https://grafana.com/docs/mimir/<MIMIR_VERSION>/get-started/about-grafana-mimir-architecture/) is the next generation architecture of Grafana Mimir. With this architecture, the Mimir read and write paths are decoupled using an Apache Kafka or Kafka-compatible backend. To run Grafana Mimir in production you must configure Mimir with the credentials of a production-grade Kafka cluster.
 
   {{% admonition type="note" %}}
-  For backwards compatibility with the existing Mimir installations, the `mimir-distributed` Helm chart includes a [`classic-architecture`](https://github.com/grafana/mimir/blob/main/operations/helm/charts/mimir-distributed/classic-architecture.yaml) preset, that deploys Grafana Mimir with ingest storage disabled.
+  For backwards compatibility with the existing Mimir installations, the `mimir-distributed` Helm chart includes a [`classic-architecture`](https://github.com/grafana/mimir/blob/mimir-distributed-release-6.3/operations/helm/charts/mimir-distributed/classic-architecture.yaml) preset, that deploys Grafana Mimir with ingest storage disabled.
   {{% /admonition %}}
 
 ## Plan capacity
 
 The `mimir-distributed` Helm chart comes with two sizing plans:
 
-- For 1M series: [`small.yaml`](https://github.com/grafana/mimir/blob/main/operations/helm/charts/mimir-distributed/small.yaml)
-- For 10M series: [`large.yaml`](https://github.com/grafana/mimir/blob/main/operations/helm/charts/mimir-distributed/large.yaml)
+- For 1M series: [`small.yaml`](https://github.com/grafana/mimir/blob/mimir-distributed-release-6.3/operations/helm/charts/mimir-distributed/small.yaml)
+- For 10M series: [`large.yaml`](https://github.com/grafana/mimir/blob/mimir-distributed-release-6.3/operations/helm/charts/mimir-distributed/large.yaml)
 
 These sizing plans are estimated based on experience from operating Grafana
 Mimir at Grafana Labs. The ideal size for your cluster depends on your
@@ -72,7 +72,7 @@ To get a better idea of how to plan capacity, refer to the YAML comments at
 the beginning of `small.yaml` and `large.yaml` files, which relate to read and write workloads.
 See also [Planning Grafana Mimir capacity](https://grafana.com/docs/mimir/<MIMIR_VERSION>/manage/run-production-environment/planning-capacity/).
 
-To use a sizing plan, copy it from the [mimir](https://github.com/grafana/mimir/blob/main/operations/helm/charts/mimir-distributed)
+To use a sizing plan, copy it from the [mimir](https://github.com/grafana/mimir/blob/mimir-distributed-release-6.3/operations/helm/charts/mimir-distributed)
 GitHub repository, and pass it as a values file to the `helm` command. Note that sizing plans may change with new
 versions of the `mimir-distributed` chart. Make sure to use a sizing plan from a version close to the version of the
 Helm chart that you are installing.
