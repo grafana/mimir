@@ -156,13 +156,22 @@ func NewEngineWithCache(opts EngineOpts, metrics *stats.QueryMetrics, planner *Q
 
 // planningStoppedError is the error returned when planning stops because the query was cancelled or timed out.
 //
-// It has the same message as the underlying error and wraps it, and it can also be recognised as a
-// promql.ErrQueryTimeout or promql.ErrQueryCanceled. Callers that create a query use those types to classify
-// errors: Prometheus' HTTP API reports any other error from creating a query as invalid input.
+// Its message is the one of the error that stopped planning. What it wraps, and so how callers classify it,
+// depends only on the state of the context that planning ran with, and not on the error that stopped
+// planning: callers read the wrapped errors in different orders (Prometheus' HTTP API looks for
+// promql.ErrQueryTimeout and promql.ErrQueryCanceled first, and apierror.TypeForError for the context errors first),
+// and they must reach the same result. Prometheus' HTTP API reports any other error from creating a query as invalid input.
 type planningStoppedError struct {
+	// err is the error that stopped planning. Only its message is used.
 	err error
 
-	// classification is the promql.ErrQueryTimeout or promql.ErrQueryCanceled that err is reported as.
+	// cause is the cause of the context's cancellation.
+	cause error
+
+	// ctxErr is the context's error: context.Canceled or context.DeadlineExceeded.
+	ctxErr error
+
+	// classification is the promql.ErrQueryTimeout or promql.ErrQueryCanceled that matches ctxErr.
 	// Its text is never shown, because Error returns the text of err.
 	classification error
 }
@@ -177,21 +186,26 @@ func newPlanningStoppedError(ctx context.Context, err error) error {
 		return err
 	}
 
+	cause := context.Cause(ctx)
+
 	// Planning failed for some other reason while the context was done.
-	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Cause(ctx)) {
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, cause) {
 		return err
 	}
 
+	stopped := planningStoppedError{err: err, cause: cause, ctxErr: ctxErr}
 	if errors.Is(ctxErr, context.DeadlineExceeded) {
-		return planningStoppedError{err: err, classification: promql.ErrQueryTimeout("planning")}
+		stopped.classification = promql.ErrQueryTimeout("planning")
+	} else {
+		stopped.classification = promql.ErrQueryCanceled("planning")
 	}
 
-	return planningStoppedError{err: err, classification: promql.ErrQueryCanceled("planning")}
+	return stopped
 }
 
 func (e planningStoppedError) Error() string { return e.err.Error() }
 
-func (e planningStoppedError) Unwrap() []error { return []error{e.err, e.classification} }
+func (e planningStoppedError) Unwrap() []error { return []error{e.cause, e.ctxErr, e.classification} }
 
 func DetermineLookbackDelta(opts promql.EngineOpts) time.Duration {
 	lookbackDelta := opts.LookbackDelta
