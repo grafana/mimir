@@ -197,6 +197,8 @@ type Store struct {
 	rangeLabels rangeLabelSets
 	// The shards' metric names of the groups with a series in the head, merged as of their last change.
 	headMetricNames atomic.Pointer[mergedHeadMetricNames]
+	// The label names the last lookup without matchers found in the head, sorted.
+	headLabelNames atomic.Pointer[sortedHeadNames]
 	// The cold values of the lookups without matchers whose window has the head, by lookup, replaced whole under
 	// coldValuesMu.
 	coldValues   atomic.Pointer[map[coldValuesKey]*coldValues]

@@ -578,3 +578,27 @@ func TestMergeAny(t *testing.T) {
 	}
 	require.Equal(t, []string{"c", "h", "i"}, mergeAny(disjoint, 3), "one list has enough")
 }
+
+func TestHeadLabelNamesFollowNewNames(t *testing.T) {
+	e, err := OpenEngine("", "synthetic", EngineOptions{Shards: 4})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, e.Close()) })
+	want := []string{"__name__"}
+	for _, name := range []string{"zone", "cluster", "pod"} {
+		app := e.Appender(t.Context())
+		_, err := app.Append(0, promlabels.FromStrings("__name__", "metric", name, "value"), 0, 1000, 1, nil, nil, storage.AppendV2Options{})
+		require.NoError(t, err)
+		require.NoError(t, app.Commit())
+		want = append(want, name)
+		slices.Sort(want)
+		for range 2 {
+			q, err := e.Querier(0, 2000)
+			require.NoError(t, err)
+			got, _, err := q.LabelNames(t.Context(), nil)
+			require.NoError(t, err)
+			require.NoError(t, q.Close())
+			require.Equal(t, want, got)
+			got[0] = "modified by the caller"
+		}
+	}
+}

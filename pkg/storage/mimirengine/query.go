@@ -1141,7 +1141,24 @@ func (s *Store) headWindowNames(window labelWindow) []string {
 		cold = sortedNameKeys(missing)
 		s.keepColdValues(key, changes, cold, 0, cold)
 	}
-	return mergeLabelNames(sortedLabelNames(seen), cold)
+	return mergeLabelNames(slices.Clone(s.sortedHeadNames(seen)), cold)
+}
+
+// sortedHeadNames are the names of a set of label name ids, sorted.
+type sortedHeadNames struct {
+	seen  []bool
+	names []string
+}
+
+// sortedHeadNames is sortedLabelNames, sorting them only when they aren't the last lookup's: a tenant's names rarely
+// change, and sorting them took most of a lookup. The result is shared and must not be changed.
+func (s *Store) sortedHeadNames(seen []bool) []string {
+	if last := s.headLabelNames.Load(); last != nil && slices.Equal(last.seen, seen) {
+		return last.names
+	}
+	sorted := &sortedHeadNames{seen: seen, names: sortedLabelNames(seen)}
+	s.headLabelNames.Store(sorted)
+	return sorted.names
 }
 
 // Both head and cold block names are interned, so unlike label values
