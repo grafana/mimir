@@ -125,7 +125,7 @@ func (cfg *SchedulerClientConfig) RegisterFlags(f *flag.FlagSet) {
 	f.DurationVar(&cfg.TerminatingFinalStatusTimeout, flagPrefix+"terminating-final-status-timeout", 30*time.Second, "Timeout for sending a final job status update to the scheduler when the parent context is canceled (e.g. during shutdown).")
 	f.BoolVar(&cfg.EnableInterruptedReassign, flagPrefix+"enable-interrupted-reassign", true, "Report a distinct job update status to the scheduler when a job is interrupted (e.g., clean shutdown).")
 	cfg.Lanes = flagext.StringSliceCSV{"compact+plan", "plan"}
-	f.Var(&cfg.Lanes, flagPrefix+"lanes", "Lanes to request for each worker goroutine. Each entry is a '+'-separated list of lanes in priority order.")
+	f.Var(&cfg.Lanes, flagPrefix+"lanes", "Lanes to request for each worker goroutine. Each entry is a '+'-separated list of lanes in priority order. Valid values: plan, compact, backfill_phase_plan, backfill_work. backfill_phase_plan and backfill_work require -compactor-scheduler.lane-policy.policy=backfill.")
 	cfg.GRPCClientConfig.RegisterFlagsWithPrefix(flagPrefix+"grpc-client-config", f)
 	cfg.MetadataCacheConfig.RegisterFlagsWithPrefix(f, flagPrefix+"metadata-cache.")
 }
@@ -185,10 +185,11 @@ func (cfg *MetadataCacheConfig) Validate() error {
 }
 
 const (
-	jobTypePlan         = "plan"
-	jobTypeCompaction   = "compaction"
-	compactionTypeSplit = "split"
-	compactionTypeMerge = "merge"
+	jobTypePlan              = "plan"
+	jobTypeBackfillPhasePlan = "backfill_phase_plan"
+	jobTypeCompaction        = "compaction"
+	compactionTypeSplit      = "split"
+	compactionTypeMerge      = "merge"
 )
 
 // schedulerExecutor requests compaction jobs from an external scheduler.
@@ -279,6 +280,10 @@ func parseLaneRequests(configuredLanes flagext.StringSliceCSV) ([][]*compactorsc
 				requests = append(requests, &compactorschedulerpb.LaneRequest{Lane: compactorschedulerpb.LANE_PLAN})
 			case "compact":
 				requests = append(requests, &compactorschedulerpb.LaneRequest{Lane: compactorschedulerpb.LANE_COMPACTION})
+			case "backfill_phase_plan":
+				requests = append(requests, &compactorschedulerpb.LaneRequest{Lane: compactorschedulerpb.LANE_BACKFILL_PHASE_PLAN})
+			case "backfill_work":
+				requests = append(requests, &compactorschedulerpb.LaneRequest{Lane: compactorschedulerpb.LANE_BACKFILL_WORK})
 			default:
 				return nil, fmt.Errorf("unknown lane in lane configuration: %q", lane)
 			}
@@ -335,9 +340,9 @@ func (e *schedulerExecutor) run(ctx context.Context, c *MultitenantCompactor) er
 		}
 		// Each worker compacts into its own subdirectory so that they can independently perform periodic cleanup
 		workerCompactDir := filepath.Join(compactDir, fmt.Sprintf("compact-%d", i))
-		// Only compaction workers write to the compaction directory, so only they perform cleanup
+		// Only workers on lanes that write to the compaction directory perform cleanup
 		cleanup := slices.ContainsFunc(lanes, func(lr *compactorschedulerpb.LaneRequest) bool {
-			return lr.Lane == compactorschedulerpb.LANE_COMPACTION
+			return lr.Lane == compactorschedulerpb.LANE_COMPACTION || lr.Lane == compactorschedulerpb.LANE_BACKFILL_WORK
 		})
 		req := &compactorschedulerpb.LeaseJobRequest{
 			WorkerId:     workerID,
@@ -448,7 +453,7 @@ func (e *schedulerExecutor) startJobStatusUpdater(ctx context.Context, c *Multit
 }
 
 // sendFinalJobStatus sends a final status update to the scheduler with a retry policy.
-// Compaction jobs send final statuses on completion, planning jobs only on failure for reassignment.
+// Work jobs send final statuses on completion, planning jobs only on failure for reassignment.
 // If ctx is canceled (e.g. during shutdown), attempting to send a final status can continue for up to TerminatingFinalStatusTimeout.
 func (e *schedulerExecutor) sendFinalJobStatus(ctx context.Context, key *compactorschedulerpb.JobKey, spec *compactorschedulerpb.JobSpec, status compactorschedulerpb.UpdateType) {
 	if e.cfg.EnableInterruptedReassign && status == compactorschedulerpb.UPDATE_TYPE_REASSIGN && ctx.Err() != nil {
@@ -468,29 +473,11 @@ func (e *schedulerExecutor) sendFinalJobStatus(ctx context.Context, key *compact
 	})
 	defer stop()
 
-	jobId := key.Id
-	jobTenant := spec.Tenant
-
-	var err error
-	switch spec.JobType {
-	case compactorschedulerpb.JOB_TYPE_COMPACTION:
-		req := &compactorschedulerpb.UpdateCompactionJobRequest{Key: key, Tenant: spec.Tenant, Update: status}
-		err = e.retryable.WithContext(graceCtx).Run(func() error {
-			_, err := e.schedulerClient.UpdateCompactionJob(graceCtx, req)
-			return err
-		})
-	case compactorschedulerpb.JOB_TYPE_PLANNING:
-		req := &compactorschedulerpb.UpdatePlanJobRequest{Key: key, Tenant: spec.Tenant, Update: status}
-		err = e.retryable.WithContext(graceCtx).Run(func() error {
-			_, err := e.schedulerClient.UpdatePlanJob(graceCtx, req)
-			return err
-		})
-	default:
-		err = fmt.Errorf("unsupported job type %q, only COMPACTION and PLANNING are supported", spec.JobType.String())
-	}
-
+	err := e.retryable.WithContext(graceCtx).Run(func() error {
+		return e.updateJobStatus(graceCtx, key, spec, status)
+	})
 	if err != nil {
-		level.Error(e.logger).Log("msg", "failed to send final status update", "job_id", jobId, "tenant", jobTenant, "status", status, "err", err)
+		level.Error(e.logger).Log("msg", "failed to send final status update", "job_id", key.Id, "tenant", spec.Tenant, "status", status, "err", err)
 	}
 }
 
@@ -525,84 +512,107 @@ func (e *schedulerExecutor) leaseAndExecuteJob(ctx context.Context, c *Multitena
 		return false, nil
 	}
 
-	jobID := resp.Key.Id
-	jobTenant := resp.Spec.Tenant
-	jobType := resp.Spec.JobType
-
-	if !jobTypeValid(jobType) {
-		return false, fmt.Errorf("unsupported job type %q, only COMPACTION and PLANNING are supported", jobType.String())
-	}
-
-	// Create a cancellable context for this job that can be canceled if the scheduler cancels the job
-	jobCtx, cancelJob := context.WithCancelCause(ctx)
-	wg := sync.WaitGroup{}
-	// Start async keep-alive updater for periodic IN_PROGRESS messages
-	wg.Go(func() {
-		e.startJobStatusUpdater(jobCtx, c, resp.Key, resp.Spec, cancelJob)
-	})
-
-	switch jobType {
+	switch resp.Spec.JobType {
 	case compactorschedulerpb.JOB_TYPE_COMPACTION:
-		status, err := e.executeCompactionJob(jobCtx, c, compactDir, resp.Key, resp.Spec)
-		cancelJob(err)
-		wg.Wait()
-		if err != nil {
-			level.Warn(e.logger).Log("msg", "failed to execute job", "job_id", jobID, "tenant", jobTenant, "job_type", jobType, "err", err)
-			if !errors.Is(context.Cause(jobCtx), errJobCanceledByScheduler) {
-				e.sendFinalJobStatus(ctx, resp.Key, resp.Spec, status)
-			}
-			return true, err
-		}
-		e.sendFinalJobStatus(ctx, resp.Key, resp.Spec, status)
-		return true, nil
+		return e.runWorkJob(ctx, c, compactDir, resp, e.executeCompactionJob)
+	case compactorschedulerpb.JOB_TYPE_BACKFILL_COMPACTION:
+		return e.runWorkJob(ctx, c, compactDir, resp, e.executeBackfillCompactionJob)
+	case compactorschedulerpb.JOB_TYPE_BACKFILL_VALIDATE:
+		return e.runWorkJob(ctx, c, compactDir, resp, e.executeBackfillValidateJob)
+	case compactorschedulerpb.JOB_TYPE_BACKFILL_COPY:
+		return e.runWorkJob(ctx, c, compactDir, resp, e.executeBackfillCopyJob)
 	case compactorschedulerpb.JOB_TYPE_PLANNING:
-		planStartTime := time.Now()
-		plannedJobs, planErr := e.executePlanningJob(jobCtx, c, compactDir, jobTenant)
-		cancelJob(planErr)
-		wg.Wait()
-		if planErr != nil {
-			level.Warn(e.logger).Log("msg", "failed to execute planning job", "job_id", jobID, "tenant", jobTenant, "job_type", jobType, "err", planErr)
-			if !errors.Is(context.Cause(jobCtx), errJobCanceledByScheduler) {
-				// Only send an update on failure if the scheduler still thinks we own the job.
-				e.sendFinalJobStatus(ctx, resp.Key, resp.Spec, compactorschedulerpb.UPDATE_TYPE_REASSIGN)
-			}
-			return true, planErr
-		}
-
-		// For planning jobs, no final status update is sent on success. Completion is communicated via PlannedJobs.
-		if err := e.sendPlannedJobs(ctx, resp.Key, resp.Spec, plannedJobs); err != nil {
-			level.Warn(e.logger).Log("msg", "failed to send planned jobs", "job_id", jobID, "tenant", jobTenant, "num_jobs", len(plannedJobs), "err", err)
-			return true, err
-		}
-		c.jobDuration.WithLabelValues(jobTypePlan, "").Observe(time.Since(planStartTime).Seconds())
-		return true, nil
+		return e.runPlanJob(ctx, c, compactDir, resp, jobTypePlan, func(ctx context.Context, c *MultitenantCompactor, compactDir string, spec *compactorschedulerpb.JobSpec) (plannedWork, error) {
+			jobs, err := e.executePlanningJob(ctx, c, compactDir, spec.Tenant)
+			return plannedWork{jobs: jobs}, err
+		})
+	case compactorschedulerpb.JOB_TYPE_BACKFILL_PHASE_PLANNING:
+		return e.runPlanJob(ctx, c, compactDir, resp, jobTypeBackfillPhasePlan, e.executeBackfillPhasePlanningJob)
 	default:
-		// Should not happen because this case is caught above.
-		return false, fmt.Errorf("unsupported job type %q, only COMPACTION and PLANNING are supported", jobType.String())
+		return false, fmt.Errorf("unsupported job type %q", resp.Spec.JobType.String())
 	}
 }
 
-func jobTypeValid(jobType compactorschedulerpb.JobType) bool {
-	switch jobType {
-	case compactorschedulerpb.JOB_TYPE_COMPACTION, compactorschedulerpb.JOB_TYPE_PLANNING:
-		return true
-	default:
-		return false
+// startHeartbeat sends periodic IN_PROGRESS updates for a leased job until stop is called.
+// The returned context is canceled if the scheduler cancels the job. stop waits for any in-flight update to finish.
+func (e *schedulerExecutor) startHeartbeat(ctx context.Context, c *MultitenantCompactor, key *compactorschedulerpb.JobKey, spec *compactorschedulerpb.JobSpec) (jobCtx context.Context, stop func(error)) {
+	jobCtx, cancelJob := context.WithCancelCause(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		e.startJobStatusUpdater(jobCtx, c, key, spec, cancelJob)
+	})
+	return jobCtx, func(err error) {
+		cancelJob(err)
+		wg.Wait()
 	}
+}
+
+// executeWorkFunc executes a work job and returns the final status to report for it.
+type executeWorkFunc func(ctx context.Context, c *MultitenantCompactor, compactDir string, key *compactorschedulerpb.JobKey, spec *compactorschedulerpb.JobSpec) (compactorschedulerpb.UpdateType, error)
+
+// executePlanFunc executes a plan job and returns the work it planned.
+type executePlanFunc func(ctx context.Context, c *MultitenantCompactor, compactDir string, spec *compactorschedulerpb.JobSpec) (plannedWork, error)
+
+// runWorkJob executes a leased job that reports its outcome to the scheduler as a final status update.
+func (e *schedulerExecutor) runWorkJob(ctx context.Context, c *MultitenantCompactor, compactDir string, lease *compactorschedulerpb.LeaseJobResponse, execute executeWorkFunc) (bool, error) {
+	key, spec := lease.Key, lease.Spec
+
+	jobCtx, stopHeartbeat := e.startHeartbeat(ctx, c, key, spec)
+	status, err := execute(jobCtx, c, compactDir, key, spec)
+	stopHeartbeat(err)
+	if err != nil {
+		level.Warn(e.logger).Log("msg", "failed to execute job", "job_id", key.Id, "tenant", spec.Tenant, "job_type", spec.JobType, "err", err)
+		if !errors.Is(context.Cause(jobCtx), errJobCanceledByScheduler) {
+			e.sendFinalJobStatus(ctx, key, spec, status)
+		}
+		return true, err
+	}
+	e.sendFinalJobStatus(ctx, key, spec, status)
+	return true, nil
+}
+
+// runPlanJob executes a leased plan job and sends the resulting plan to the scheduler.
+func (e *schedulerExecutor) runPlanJob(ctx context.Context, c *MultitenantCompactor, compactDir string, lease *compactorschedulerpb.LeaseJobResponse, durationLabel string, execute executePlanFunc) (bool, error) {
+	key, spec := lease.Key, lease.Spec
+
+	jobCtx, stopHeartbeat := e.startHeartbeat(ctx, c, key, spec)
+	planStartTime := time.Now()
+	plan, err := execute(jobCtx, c, compactDir, spec)
+	stopHeartbeat(err)
+	if err != nil {
+		level.Warn(e.logger).Log("msg", "failed to execute planning job", "job_id", key.Id, "tenant", spec.Tenant, "job_type", spec.JobType, "err", err)
+		if !errors.Is(context.Cause(jobCtx), errJobCanceledByScheduler) {
+			// Only send an update on failure if the scheduler still thinks we own the job.
+			e.sendFinalJobStatus(ctx, key, spec, compactorschedulerpb.UPDATE_TYPE_REASSIGN)
+		}
+		return true, err
+	}
+
+	// For planning jobs, no final status update is sent on success. Completion is communicated via PlannedJobs.
+	if err := e.sendPlannedJobs(ctx, key, spec, plan); err != nil {
+		level.Warn(e.logger).Log("msg", "failed to send planned jobs", "job_id", key.Id, "tenant", spec.Tenant, "job_type", spec.JobType, "num_jobs", len(plan.jobs)+len(plan.backfill.GetBlockIds()), "err", err)
+		return true, err
+	}
+	c.jobDuration.WithLabelValues(durationLabel, "").Observe(time.Since(planStartTime).Seconds())
+	return true, nil
 }
 
 func (e *schedulerExecutor) updateJobStatus(ctx context.Context, key *compactorschedulerpb.JobKey, spec *compactorschedulerpb.JobSpec, updType compactorschedulerpb.UpdateType) error {
 	switch spec.JobType {
-	case compactorschedulerpb.JOB_TYPE_COMPACTION:
+	case compactorschedulerpb.JOB_TYPE_COMPACTION, compactorschedulerpb.JOB_TYPE_BACKFILL_COMPACTION:
 		req := &compactorschedulerpb.UpdateCompactionJobRequest{Key: key, Tenant: spec.Tenant, Update: updType}
 		_, err := e.schedulerClient.UpdateCompactionJob(ctx, req)
 		return err
-	case compactorschedulerpb.JOB_TYPE_PLANNING:
+	case compactorschedulerpb.JOB_TYPE_PLANNING, compactorschedulerpb.JOB_TYPE_BACKFILL_PHASE_PLANNING:
 		req := &compactorschedulerpb.UpdatePlanJobRequest{Key: key, Tenant: spec.Tenant, Update: updType}
 		_, err := e.schedulerClient.UpdatePlanJob(ctx, req)
 		return err
+	case compactorschedulerpb.JOB_TYPE_BACKFILL_VALIDATE, compactorschedulerpb.JOB_TYPE_BACKFILL_COPY:
+		req := &compactorschedulerpb.UpdateBackfillJobRequest{Key: key, Tenant: spec.Tenant, Update: updType}
+		_, err := e.schedulerClient.UpdateBackfillJob(ctx, req)
+		return err
 	default:
-		return fmt.Errorf("unsupported job type %q, only COMPACTION and PLANNING are supported", spec.JobType.String())
+		return fmt.Errorf("unsupported job type %q", spec.JobType.String())
 	}
 }
 
@@ -810,12 +820,18 @@ func sumBlockBytes(metas []*block.Meta) uint64 {
 	return total
 }
 
-// sendPlannedJobs sends the planned compaction jobs back to the scheduler with retries.
-func (e *schedulerExecutor) sendPlannedJobs(ctx context.Context, key *compactorschedulerpb.JobKey, spec *compactorschedulerpb.JobSpec, plannedJobs []*compactorschedulerpb.PlannedCompactionJob) error {
+type plannedWork struct {
+	jobs     []*compactorschedulerpb.PlannedCompactionJob
+	backfill *compactorschedulerpb.PlannedBackfillJobs
+}
+
+// sendPlannedJobs sends the planned jobs back to the scheduler with retries.
+func (e *schedulerExecutor) sendPlannedJobs(ctx context.Context, key *compactorschedulerpb.JobKey, spec *compactorschedulerpb.JobSpec, plan plannedWork) error {
 	req := &compactorschedulerpb.PlannedJobsRequest{
-		Key:    key,
-		Tenant: spec.Tenant,
-		Jobs:   plannedJobs,
+		Key:      key,
+		Tenant:   spec.Tenant,
+		Jobs:     plan.jobs,
+		Backfill: plan.backfill,
 	}
 
 	return e.retryable.WithContext(ctx).Run(func() error {
