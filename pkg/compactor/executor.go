@@ -45,7 +45,6 @@ var (
 	errNoBlockMetadataProvided       = errors.New("no block metadata provided")
 	errJobCanceledByScheduler        = errors.New("job canceled by scheduler")
 	errFinalStatusGracePeriodTimeout = errors.New("final status grace period timed out")
-	errBackfillJobNotImplemented     = errors.New("backfill job is not implemented")
 )
 
 // compactionExecutor defines how compaction work is executed.
@@ -341,7 +340,7 @@ func (e *schedulerExecutor) run(ctx context.Context, c *MultitenantCompactor) er
 		}
 		// Each worker compacts into its own subdirectory so that they can independently perform periodic cleanup
 		workerCompactDir := filepath.Join(compactDir, fmt.Sprintf("compact-%d", i))
-		// Only compaction, backfill compaction and backfill validation workers write to the compaction directory, so only they perform cleanup
+		// Only workers on lanes that write to the compaction directory perform cleanup
 		cleanup := slices.ContainsFunc(lanes, func(lr *compactorschedulerpb.LaneRequest) bool {
 			return lr.Lane == compactorschedulerpb.LANE_COMPACTION || lr.Lane == compactorschedulerpb.LANE_BACKFILL_WORK
 		})
@@ -454,7 +453,7 @@ func (e *schedulerExecutor) startJobStatusUpdater(ctx context.Context, c *Multit
 }
 
 // sendFinalJobStatus sends a final status update to the scheduler with a retry policy.
-// Compaction jobs send final statuses on completion, planning jobs only on failure for reassignment.
+// Work jobs send final statuses on completion, planning jobs only on failure for reassignment.
 // If ctx is canceled (e.g. during shutdown), attempting to send a final status can continue for up to TerminatingFinalStatusTimeout.
 func (e *schedulerExecutor) sendFinalJobStatus(ctx context.Context, key *compactorschedulerpb.JobKey, spec *compactorschedulerpb.JobSpec, status compactorschedulerpb.UpdateType) {
 	if e.cfg.EnableInterruptedReassign && status == compactorschedulerpb.UPDATE_TYPE_REASSIGN && ctx.Err() != nil {
@@ -474,14 +473,11 @@ func (e *schedulerExecutor) sendFinalJobStatus(ctx context.Context, key *compact
 	})
 	defer stop()
 
-	jobId := key.Id
-	jobTenant := spec.Tenant
-
 	err := e.retryable.WithContext(graceCtx).Run(func() error {
 		return e.updateJobStatus(graceCtx, key, spec, status)
 	})
 	if err != nil {
-		level.Error(e.logger).Log("msg", "failed to send final status update", "job_id", jobId, "tenant", jobTenant, "status", status, "err", err)
+		level.Error(e.logger).Log("msg", "failed to send final status update", "job_id", key.Id, "tenant", spec.Tenant, "status", status, "err", err)
 	}
 }
 
@@ -594,7 +590,7 @@ func (e *schedulerExecutor) runPlanJob(ctx context.Context, c *MultitenantCompac
 
 	// For planning jobs, no final status update is sent on success. Completion is communicated via PlannedJobs.
 	if err := e.sendPlannedJobs(ctx, key, spec, plan); err != nil {
-		level.Warn(e.logger).Log("msg", "failed to send planned jobs", "job_id", key.Id, "tenant", spec.Tenant, "job_type", spec.JobType, "num_jobs", len(plan.jobs), "err", err)
+		level.Warn(e.logger).Log("msg", "failed to send planned jobs", "job_id", key.Id, "tenant", spec.Tenant, "job_type", spec.JobType, "num_jobs", len(plan.jobs)+len(plan.backfill.GetBlockIds()), "err", err)
 		return true, err
 	}
 	c.jobDuration.WithLabelValues(durationLabel, "").Observe(time.Since(planStartTime).Seconds())
