@@ -195,13 +195,6 @@ func OpenEngine(dir, tenantID string, opts EngineOptions) (*Engine, error) {
 			return nil, err
 		}
 	}
-	var state []byte
-	if dir != "" {
-		var err error
-		if state, err = takeState(dir); err != nil {
-			return nil, err
-		}
-	}
 	if storeDir != "" {
 		restored, err := restore(storeDir, tenantID, opts.Checkpoints)
 		if err != nil {
@@ -217,13 +210,9 @@ func OpenEngine(dir, tenantID string, opts EngineOptions) (*Engine, error) {
 			e.oooWatermarks = make([]uint64, len(e.store.shards))
 			e.restored = true
 			e.checkpoint = restored.Checkpoint
-			// Since the state is in the snapshot, a state file is from an older snapshot.
-			if restored.EngineState != nil {
-				state = restored.EngineState
-			}
 			e.adoptRestored()
-			if state != nil {
-				err = e.restoreState(state)
+			if restored.EngineState != nil {
+				err = e.restoreState(restored.EngineState)
 			}
 			// Until the first compaction, the restored cold blocks would serve again what retention dropped from them.
 			if err == nil {
@@ -247,7 +236,7 @@ func OpenEngine(dir, tenantID string, opts EngineOptions) (*Engine, error) {
 		e.restored = true
 	}
 	var checkpoint []byte
-	if initialCheckpoint != nil && opts.Checkpoints && e.restored && storeDir != "" && state == nil {
+	if initialCheckpoint != nil && opts.Checkpoints && e.restored && storeDir != "" {
 		// A missing store in an existing tenant directory still needs Kafka replay.
 		entries, err := os.ReadDir(dir)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {

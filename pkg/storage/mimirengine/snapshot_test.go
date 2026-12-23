@@ -99,7 +99,7 @@ func TestSnapshotLabelsWriteEachNameOnce(t *testing.T) {
 	require.NoError(t, w.flush())
 	require.Equal(t, 1, bytes.Count(file.Bytes(), []byte("job")), "a name is written by the first labels to use it")
 
-	r := &snapshotReader{r: bufio.NewReader(bytes.NewReader(file.Bytes())), hasher: crc32.NewIEEE(), version: 8}
+	r := &snapshotReader{r: bufio.NewReader(bytes.NewReader(file.Bytes())), hasher: crc32.NewIEEE()}
 	for _, expected := range written {
 		read, err := r.labels()
 		require.NoError(t, err)
@@ -112,7 +112,7 @@ func TestSnapshotLabelsWriteEachNameOnce(t *testing.T) {
 	stored := labelsFromStrings("job", "a")
 	require.NoError(t, errors.Join(w.uvarint(0), w.uvarint(uint64(len(stored))), w.write([]byte(stored))))
 	require.NoError(t, w.flush())
-	r = &snapshotReader{r: bufio.NewReader(bytes.NewReader(corrupt.Bytes())), hasher: crc32.NewIEEE(), version: 8}
+	r = &snapshotReader{r: bufio.NewReader(bytes.NewReader(corrupt.Bytes())), hasher: crc32.NewIEEE()}
 	_, err := r.labels()
 	require.EqualError(t, err, "head snapshot labels have an unknown name")
 }

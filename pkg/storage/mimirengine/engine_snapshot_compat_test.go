@@ -63,6 +63,23 @@ func TestEngineRestoresPreviousSnapshotLayout(t *testing.T) {
 	}
 }
 
+// A snapshot of a layout this version doesn't read is dropped, and the head reported lost, so Kafka is replayed.
+func TestEngineDropsUnsupportedSnapshotLayout(t *testing.T) {
+	dir := t.TempDir()
+	data, err := os.ReadFile(filepath.Join("testdata", "snapshot-v8.bin"))
+	require.NoError(t, err)
+	copy(data, "MIMIRHS7")
+	path := filepath.Join(dir, storeDirName, snapshotFileName)
+	require.NoError(t, os.MkdirAll(shardDir(filepath.Dir(path), 0), 0755))
+	require.NoError(t, os.WriteFile(path, data, 0644))
+	e, err := OpenEngine(dir, "tenant", EngineOptions{Shards: 4, Checkpoints: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, e.Close()) })
+	require.False(t, e.Restored())
+	require.Zero(t, e.NumSeries())
+	require.NoFileExists(t, path)
+}
+
 func TestSnapshotRejectsAnotherTenant(t *testing.T) {
 	file, err := os.Open(filepath.Join("testdata", "snapshot-v8.bin"))
 	require.NoError(t, err)

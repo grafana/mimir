@@ -25,24 +25,8 @@ import (
 	"github.com/grafana/mimir/pkg/storage/mimirengine/internal/labels"
 )
 
-// Head snapshot magics, one per layout version.
-var (
-	snapshotMagic = []byte("MIMIRHS8")
-	// With each label's name and value as strings, instead of the stored labels and the names they first use.
-	snapshotV7Magic = []byte("MIMIRHS7")
-	// With each shard's chunk files before its series, a series count instead of a stream, the tenants' times before
-	// their series, and without a checkpoint or the engine's state.
-	snapshotV6Magic = []byte("MIMIRHS6")
-	// Without cold blocks.
-	snapshotV5Magic = []byte("MIMIRHS5")
-	// Without the emulated Go head's truncations and non-owned evictions.
-	snapshotV4Magic = []byte("MIMIRHS4")
-	// Without chunk out-of-order flags, the native histogram flag, or histograms in the open
-	// out-of-order chunk.
-	snapshotV3Magic = []byte("MIMIRHS3")
-	// Also without the head max time and metadata timestamps, and with exemplars kept per series.
-	snapshotLegacyMagic = []byte("MIMIRHS2")
-)
+// snapshotMagic starts head snapshots, with their layout version.
+var snapshotMagic = []byte("MIMIRHS8")
 
 const snapshotFileName = "snapshot"
 
@@ -633,7 +617,6 @@ type snapshotReader struct {
 	r       *bufio.Reader
 	hasher  hash.Hash32
 	scratch [8]byte
-	version int
 	// The names of the ids the snapshot's labels use, by the ids of the process that wrote it.
 	names []string
 }
@@ -754,9 +737,6 @@ func (r *snapshotReader) str() (string, error) {
 }
 
 func (r *snapshotReader) labels() (labels.Labels, error) {
-	if r.version < 8 {
-		return r.labelStrings()
-	}
 	unnamed, err := r.uvarint(10_000)
 	if err != nil {
 		return "", err
@@ -805,23 +785,6 @@ func (r *snapshotReader) labels() (labels.Labels, error) {
 	return labels.FromSorted(pairs), nil
 }
 
-func (r *snapshotReader) labelStrings() (labels.Labels, error) {
-	count, err := r.count(10_000)
-	if err != nil {
-		return "", err
-	}
-	pairs := make([][2]string, count)
-	for index := range pairs {
-		if pairs[index][0], err = r.str(); err != nil {
-			return "", err
-		}
-		if pairs[index][1], err = r.str(); err != nil {
-			return "", err
-		}
-	}
-	return labels.FromSorted(pairs), nil
-}
-
 // Keep checkpoints while their referenced files remain available so a crash can replay from them again.
 func restore(chunkDir, tenantID string, keepCheckpoint bool) (*Restored, error) {
 	path := filepath.Join(chunkDir, snapshotFileName)
@@ -860,16 +823,8 @@ type shardImage struct {
 	files        []chunks.FileState
 	nextSequence uint32
 	tenants      map[string]*tenant
-	legacy       []legacyExemplar
 	nextColdID   uint64
 	coldIDs      []uint64
-}
-
-type legacyExemplar struct {
-	tenant   string
-	seriesID uint64
-	labels   labels.Labels
-	exemplar mimirpb.Exemplar
 }
 
 func readSnapshot(file *os.File, chunkDir, tenantID string) (restored *Restored, err error) {
@@ -884,27 +839,9 @@ func readSnapshot(file *os.File, chunkDir, tenantID string) (restored *Restored,
 	if _, err := io.ReadFull(r.r, magic[:]); err != nil {
 		return nil, err
 	}
-	var version int
-	switch string(magic[:]) {
-	case string(snapshotMagic):
-		version = 8
-	case string(snapshotV7Magic):
-		version = 7
-	case string(snapshotV6Magic):
-		version = 6
-	case string(snapshotV5Magic):
-		version = 5
-	case string(snapshotV4Magic):
-		version = 4
-	case string(snapshotV3Magic):
-		version = 3
-	case string(snapshotLegacyMagic):
-		version = 2
-	default:
+	if !bytes.Equal(magic[:], snapshotMagic) {
 		return nil, errors.New("head snapshot has invalid magic")
 	}
-	r.version = version
-	legacy := version == 2
 	offsetCount, err := r.count(1_000)
 	if err != nil {
 		return nil, err
@@ -915,14 +852,13 @@ func readSnapshot(file *os.File, chunkDir, tenantID string) (restored *Restored,
 			return nil, err
 		}
 	}
-	var checkpoint, engineState []byte
-	if version >= 7 {
-		if checkpoint, err = r.optionalBytes(); err != nil {
-			return nil, err
-		}
-		if engineState, err = r.optionalBytes(); err != nil {
-			return nil, err
-		}
+	checkpoint, err := r.optionalBytes()
+	if err != nil {
+		return nil, err
+	}
+	engineState, err := r.optionalBytes()
+	if err != nil {
+		return nil, err
 	}
 	shardCount, err := r.count(4096)
 	if err != nil {
@@ -930,33 +866,29 @@ func readSnapshot(file *os.File, chunkDir, tenantID string) (restored *Restored,
 	}
 	images := make([]shardImage, shardCount)
 	for index := range images {
-		image, err := readShard(r, version)
+		image, err := readShard(r)
 		if err != nil {
 			return nil, err
 		}
 		// The shard's cold blocks: the next id, then the ids of the blocks to keep.
-		if version >= 6 {
-			if image.nextColdID, err = r.u64(); err != nil {
+		if image.nextColdID, err = r.u64(); err != nil {
+			return nil, err
+		}
+		count, err := r.count(1_000_000)
+		if err != nil {
+			return nil, err
+		}
+		image.coldIDs = make([]uint64, count)
+		for id := range image.coldIDs {
+			if image.coldIDs[id], err = r.u64(); err != nil {
 				return nil, err
-			}
-			count, err := r.count(1_000_000)
-			if err != nil {
-				return nil, err
-			}
-			image.coldIDs = make([]uint64, count)
-			for id := range image.coldIDs {
-				if image.coldIDs[id], err = r.u64(); err != nil {
-					return nil, err
-				}
 			}
 		}
 		images[index] = image
 	}
-	var restoredExemplars map[string]*exemplars.TenantExemplars[labels.Labels]
-	if !legacy {
-		if restoredExemplars, err = readExemplars(r); err != nil {
-			return nil, err
-		}
+	restoredExemplars, err := readExemplars(r)
+	if err != nil {
+		return nil, err
 	}
 	expected := r.hasher.Sum32()
 	var checksum [4]byte
@@ -968,9 +900,6 @@ func readSnapshot(file *os.File, chunkDir, tenantID string) (restored *Restored,
 	}
 	if _, err := r.r.ReadByte(); err == nil {
 		return nil, errors.New("trailing bytes in head snapshot")
-	}
-	if legacy {
-		restoredExemplars = upgradeLegacy(images)
 	}
 	for _, image := range images {
 		for id := range image.tenants {
@@ -1089,97 +1018,8 @@ func readExemplars(r *snapshotReader) (map[string]*exemplars.TenantExemplars[lab
 	return all, nil
 }
 
-// upgradeLegacy derives what legacy snapshots lack: each tenant's head max time from its series,
-// and tenant exemplar storage from the per-series exemplars in timestamp order.
-func upgradeLegacy(images []shardImage) map[string]*exemplars.TenantExemplars[labels.Labels] {
-	maxTimes := map[string]int64{}
-	var all []legacyExemplar
-	for index := range images {
-		for tenantID, t := range images[index].tenants {
-			newest := int64(math.MinInt64)
-			t.series.forEach(func(entry *seriesEntry) {
-				if last, ok := entry.series.maxTime(); ok {
-					newest = max(newest, last)
-				}
-			})
-			if current, ok := maxTimes[tenantID]; !ok || newest > current {
-				maxTimes[tenantID] = newest
-			}
-		}
-		all = append(all, images[index].legacy...)
-	}
-	if len(images) > 0 {
-		for tenantID, maxTime := range maxTimes {
-			home := images[0].tenants[tenantID]
-			if home == nil {
-				home = newTenant()
-				images[0].tenants[tenantID] = home
-			}
-			home.maxTime = maxTime
-		}
-	}
-	slices.SortStableFunc(all, func(a, b legacyExemplar) int {
-		switch {
-		case a.exemplar.TimestampMs < b.exemplar.TimestampMs:
-			return -1
-		case a.exemplar.TimestampMs > b.exemplar.TimestampMs:
-			return 1
-		}
-		return 0
-	})
-	storage := map[string]*exemplars.TenantExemplars[labels.Labels]{}
-	for _, e := range all {
-		tenantStorage, ok := storage[e.tenant]
-		if !ok {
-			// Sized to fit; the first ingest resizes to the tenant's limit.
-			tenantStorage = exemplars.New[labels.Labels](math.MaxInt)
-			storage[e.tenant] = tenantStorage
-		}
-		tenantStorage.Add(e.seriesID, func() labels.Labels { return e.labels }, toExemplar(&e.exemplar), math.MaxInt64)
-	}
-	return storage
-}
-
-// inferPreV4Flags recovers what older snapshots did not record: which chunks hold out-of-order
-// samples, since a chunk that starts at or before the in-order data written before it, or ends in
-// an open chunk's range, can only be one, as in-order chunks are only cut before the open ones.
-// The native histogram flag follows the newest open chunk.
-func inferPreV4Flags(series *Series) {
-	openMin := int64(math.MaxInt64)
-	if series.floatHead != nil {
-		openMin = series.floatHead.minTime
-	}
-	if series.histogram() != nil {
-		openMin = min(openMin, series.histogram().FirstTimestamp())
-	}
-	inOrderMax := int64(math.MinInt64)
-	metas := series.chunks.toSlice()
-	for index := range metas {
-		chunk := &metas[index]
-		chunk.OutOfOrder = chunk.MinTime <= inOrderMax || chunk.MaxTime >= openMin
-		if !chunk.OutOfOrder {
-			inOrderMax = chunk.MaxTime
-		}
-	}
-	series.setChunks(metas)
-	var (
-		float    int64
-		hasFloat bool
-	)
-	if series.floatHead != nil {
-		float, hasFloat = series.floatHead.lastTimestamp(), true
-	}
-	series.nativeHistogram = series.histogram() != nil && (!hasFloat || series.histogram().Last().Timestamp > float)
-}
-
-func readShard(r *snapshotReader, version int) (shardImage, error) {
+func readShard(r *snapshotReader) (shardImage, error) {
 	var image shardImage
-	// Since version 7, the files come after the series that reference them.
-	if version < 7 {
-		if err := readShardFiles(r, &image); err != nil {
-			return image, err
-		}
-	}
 	image.tenants = map[string]*tenant{}
 	tenantCount, err := r.count(1_000_000)
 	if err != nil {
@@ -1191,45 +1031,29 @@ func readShard(r *snapshotReader, version int) (shardImage, error) {
 			return image, err
 		}
 		t := newTenant()
-		if version < 7 {
-			if err := readTenantState(r, version, t); err != nil {
-				return image, err
-			}
-			seriesCount, err := r.count(100_000_000)
+		for {
+			more, err := r.u8()
 			if err != nil {
 				return image, err
 			}
-			for range seriesCount {
-				if err := readSeries(r, version, tenantID, t, &image); err != nil {
-					return image, err
-				}
+			if more == 0 {
+				break
 			}
-		} else {
-			for {
-				more, err := r.u8()
-				if err != nil {
-					return image, err
-				}
-				if more == 0 {
-					break
-				}
-				if err := readSeries(r, version, tenantID, t, &image); err != nil {
-					return image, err
-				}
-			}
-			if err := readTenantState(r, version, t); err != nil {
+			if err := readSeries(r, tenantID, t); err != nil {
 				return image, err
 			}
+		}
+		if err := readTenantState(r, t); err != nil {
+			return image, err
 		}
 		if _, exists := image.tenants[tenantID]; exists {
 			return image, errors.New("duplicate tenant in head snapshot")
 		}
 		image.tenants[tenantID] = t
 	}
-	if version >= 7 {
-		if err := readShardFiles(r, &image); err != nil {
-			return image, err
-		}
+	// The files come after the series that reference them.
+	if err := readShardFiles(r, &image); err != nil {
+		return image, err
 	}
 	return image, nil
 }
@@ -1261,26 +1085,19 @@ func readShardFiles(r *snapshotReader, image *shardImage) error {
 }
 
 // readTenantState reads a tenant's times and metadata.
-func readTenantState(r *snapshotReader, version int, t *tenant) error {
-	legacy := version == 2
+func readTenantState(r *snapshotReader, t *tenant) error {
 	var err error
-	if !legacy {
-		if t.maxTime, err = r.i64(); err != nil {
-			return err
-		}
+	if t.maxTime, err = r.i64(); err != nil {
+		return err
 	}
-	if version >= 5 {
-		if t.headMin, err = r.i64(); err != nil {
-			return err
-		}
-		if t.truncatedTo, err = r.i64(); err != nil {
-			return err
-		}
+	if t.headMin, err = r.i64(); err != nil {
+		return err
 	}
-	if version >= 6 {
-		if t.minTime, err = r.i64(); err != nil {
-			return err
-		}
+	if t.truncatedTo, err = r.i64(); err != nil {
+		return err
+	}
+	if t.minTime, err = r.i64(); err != nil {
+		return err
 	}
 	metadataCount, err := r.count(10_000_000)
 	if err != nil {
@@ -1295,11 +1112,9 @@ func readTenantState(r *snapshotReader, version int, t *tenant) error {
 		if err := metadata.Unmarshal(encoded); err != nil {
 			return err
 		}
-		seen := nowMs()
-		if !legacy {
-			if seen, err = r.i64(); err != nil {
-				return err
-			}
+		seen, err := r.i64()
+		if err != nil {
+			return err
 		}
 		set, ok := t.metadata[metadata.MetricFamilyName]
 		if !ok {
@@ -1312,8 +1127,7 @@ func readTenantState(r *snapshotReader, version int, t *tenant) error {
 }
 
 // readSeries reads one of the tenant's series into it.
-func readSeries(r *snapshotReader, version int, tenantID string, t *tenant, image *shardImage) error {
-	legacy := version == 2
+func readSeries(r *snapshotReader, tenantID string, t *tenant) error {
 	stored, err := r.labels()
 	if err != nil {
 		return err
@@ -1325,22 +1139,18 @@ func readSeries(r *snapshotReader, version int, tenantID string, t *tenant, imag
 	if series.lastBucketCount, err = r.u32(); err != nil {
 		return err
 	}
-	if version >= 4 {
-		flag, err := r.u8()
-		if err != nil {
-			return err
-		}
-		series.nativeHistogram = flag == 1
+	nativeHistogram, err := r.u8()
+	if err != nil {
+		return err
 	}
-	if version >= 5 {
-		flag, err := r.u8()
-		if err != nil {
-			return err
-		}
-		series.headEvicted = flag == 1
-		if series.nonOwnedSinceS, err = r.u32(); err != nil {
-			return err
-		}
+	series.nativeHistogram = nativeHistogram == 1
+	headEvicted, err := r.u8()
+	if err != nil {
+		return err
+	}
+	series.headEvicted = headEvicted == 1
+	if series.nonOwnedSinceS, err = r.u32(); err != nil {
+		return err
 	}
 	chunkCount, err := r.count(1_000_000)
 	if err != nil {
@@ -1364,13 +1174,11 @@ func readSeries(r *snapshotReader, version int, tenantID string, t *tenant, imag
 		if meta.Encoding, err = r.u8(); err != nil {
 			return err
 		}
-		if version >= 4 {
-			flag, err := r.u8()
-			if err != nil {
-				return err
-			}
-			meta.OutOfOrder = flag == 1
+		outOfOrder, err := r.u8()
+		if err != nil {
+			return err
 		}
+		meta.OutOfOrder = outOfOrder == 1
 	}
 	series.setChunks(metas)
 	hasFloat, err := r.u8()
@@ -1428,11 +1236,9 @@ func readSeries(r *snapshotReader, version int, tenantID string, t *tenant, imag
 		if sample.T, err = r.i64(); err != nil {
 			return err
 		}
-		kind := uint8(0)
-		if version >= 4 {
-			if kind, err = r.u8(); err != nil {
-				return err
-			}
+		kind, err := r.u8()
+		if err != nil {
+			return err
 		}
 		if kind == 0 {
 			bits, err := r.u64()
@@ -1454,30 +1260,9 @@ func readSeries(r *snapshotReader, version int, tenantID string, t *tenant, imag
 	}
 	// Counted once the samples are read.
 	series.setOutOfOrder(series.ooo())
-	if version < 4 {
-		inferPreV4Flags(&series)
-	}
 	series.ownedHash = ShardByAllLabels(tenantID, stored)
 	series.shardHash = labels.StableHash(stored)
-	seriesHash := stored.Hash()
-	if legacy {
-		exemplarCount, err := r.count(10_000_000)
-		if err != nil {
-			return err
-		}
-		for range exemplarCount {
-			encoded, err := r.readBytes()
-			if err != nil {
-				return err
-			}
-			var exemplar mimirpb.Exemplar
-			if err := exemplar.Unmarshal(encoded); err != nil {
-				return err
-			}
-			image.legacy = append(image.legacy, legacyExemplar{tenantID, seriesHash, stored, exemplar})
-		}
-	}
-	if !t.series.insert(seriesHash, stored, series) {
+	if !t.series.insert(stored.Hash(), stored, series) {
 		return errors.New("duplicate series in head snapshot")
 	}
 	return nil

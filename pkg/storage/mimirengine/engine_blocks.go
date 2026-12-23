@@ -11,8 +11,6 @@ import (
 	"hash/crc32"
 	"math"
 	"math/bits"
-	"os"
-	"path/filepath"
 	"slices"
 
 	"github.com/grafana/mimir/pkg/storage/mimirengine/internal/chunks"
@@ -282,8 +280,7 @@ func inOrderIn(series *Series, start, end, headMin int64) bool {
 // The engine's own state beside the store's snapshot: what Prometheus keeps in its blocks and
 // out-of-order head.
 const (
-	engineStateFileName = "engine-state"
-	engineStateMagic    = "SSENGINE4"
+	engineStateMagic = "SSENGINE4"
 	// Without the blocks' data ends, which a restore then takes as their ranges' ends.
 	engineStateMagicV3 = "SSENGINE3"
 	// Without the out-of-order compactions, which a restore then has keep every out-of-order chunk until the
@@ -344,24 +341,7 @@ func (e *Engine) encodeState() []byte {
 	return binary.LittleEndian.AppendUint32(buf, crc32.ChecksumIEEE(buf))
 }
 
-// takeState reads and removes the state file older engines wrote beside the store's snapshot: like the snapshot, it
-// only describes the head once.
-func takeState(dir string) ([]byte, error) {
-	path := filepath.Join(dir, engineStateFileName)
-	buf, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Remove(path); err != nil {
-		return nil, err
-	}
-	return buf, nil
-}
-
-// restoreState applies a state takeState read; the head was restored with it.
+// restoreState applies the state a snapshot was written with, once the head is restored from it.
 func (e *Engine) restoreState(buf []byte) error {
 	withDataEnds := bytes.HasPrefix(buf, []byte(engineStateMagic))
 	withCompactions := withDataEnds || bytes.HasPrefix(buf, []byte(engineStateMagicV3))
