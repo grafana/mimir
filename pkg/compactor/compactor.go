@@ -186,7 +186,7 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 	f.BoolVar(&cfg.CompactionSkipFutureMaxTime, "compactor.first-level-compaction-skip-future-max-time", true, "When enabled, the compactor skips first-level compaction jobs if any source block has a MaxTime more recent than the wait period threshold. This prevents premature compaction of blocks that may still receive late-arriving data.")
 	f.DurationVar(&cfg.CleanupInterval, "compactor.cleanup-interval", 15*time.Minute, "How frequently the compactor should run blocks cleanup and maintenance, as well as update the bucket index.")
 	f.IntVar(&cfg.CleanupConcurrency, "compactor.cleanup-concurrency", 20, "Max number of tenants for which blocks cleanup and maintenance should run concurrently.")
-	f.DurationVar(&cfg.CleanupShutdownGracePeriod, "compactor.cleanup-shutdown-grace-period", 0, "How long the compactor waits on shutdown for in-progress blocks cleanup and maintenance to complete, before it cancels them. The compactor stays in the ring until the cleanup completes or the grace period expires. 0 = cancel immediately.")
+	f.DurationVar(&cfg.CleanupShutdownGracePeriod, "compactor.cleanup-shutdown-grace-period", 0, "How long the compactor waits on shutdown for in-progress blocks cleanup and maintenance to complete, before it cancels them. 0 = cancel immediately.")
 	f.StringVar(&cfg.CompactionJobsOrder, "compactor.compaction-jobs-order", CompactionOrderOldestFirst, fmt.Sprintf("The sorting to use when deciding which compaction jobs should run first for a given tenant. Supported values are: %s.", strings.Join(CompactionOrders, ", ")))
 	f.DurationVar(&cfg.DeletionDelay, "compactor.deletion-delay", 12*time.Hour, "Time before a block marked for deletion is deleted from bucket. "+
 		"If not 0, blocks will be marked for deletion and the compactor component will permanently delete blocks marked for deletion from the bucket. "+
@@ -626,7 +626,7 @@ func (c *MultitenantCompactor) starting(ctx context.Context) error {
 
 		// Start blocks cleaner asynchronously, don't wait until initial cleanup is finished.
 		if err := c.blocksCleaner.StartAsync(ctx); err != nil {
-			_ = services.StopManagerAndAwaitStopped(context.Background(), c.ringSubservices)
+			c.ringSubservices.StopAsync()
 			return fmt.Errorf("failed to start the blocks cleaner: %w", err)
 		}
 	}
@@ -639,7 +639,8 @@ func (c *MultitenantCompactor) starting(ctx context.Context) error {
 
 // startRing initializes the compactor ring, starts its subservices, waits until this instance is ACTIVE,
 // and builds the ring-backed sharding strategy.
-func (c *MultitenantCompactor) startRing(ctx context.Context) (err error) {
+func (c *MultitenantCompactor) startRing(ctx context.Context) error {
+	var err error
 	// With compartments enabled the compactor registers into its read compartment's own ring.
 	name, key := ringName, ringKey
 	if c.compactorCfg.Compartments.Enabled {
@@ -658,17 +659,9 @@ func (c *MultitenantCompactor) startRing(ctx context.Context) (err error) {
 
 	c.ringSubservicesWatcher = services.NewFailureWatcher()
 	c.ringSubservicesWatcher.WatchManager(c.ringSubservices)
-	// Unbind the context's cancellation to keep the instance in the ring until stopping() removed it.
-	// This allows blocks cleaner to finish gracefully before other compactor picks up tenants mid-cleanup.
-	if err = c.ringSubservices.StartAsync(context.WithoutCancel(ctx)); err != nil {
+	if err = c.ringSubservices.StartAsync(ctx); err != nil {
 		return fmt.Errorf("unable to start compactor ring dependencies: %w", err)
 	}
-	defer func() {
-		if err != nil {
-			// Ignore the error here: we are already in the failure mode scenario.
-			_ = services.StopManagerAndAwaitStopped(context.Background(), c.ringSubservices)
-		}
-	}()
 
 	ctxTimeout, cancel := context.WithTimeout(ctx, c.compactorCfg.ShardingRing.WaitActiveInstanceTimeout)
 	defer cancel()

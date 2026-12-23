@@ -14470,7 +14470,7 @@
           "kind": "field",
           "name": "cleanup_shutdown_grace_period",
           "required": false,
-          "desc": "How long the compactor waits on shutdown for in-progress blocks cleanup and maintenance to complete, before it cancels them. The compactor stays in the ring until the cleanup completes or the grace period expires. 0 = cancel immediately.",
+          "desc": "How long the compactor waits on shutdown for in-progress blocks cleanup and maintenance to complete, before it cancels them. 0 = cancel immediately.",
           "fieldValue": null,
           "fieldDefaultValue": 0,
           "fieldFlag": "compactor.cleanup-shutdown-grace-period",

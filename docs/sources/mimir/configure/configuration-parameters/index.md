@@ -7168,9 +7168,8 @@ The `compactor` block configures the compactor component.
 [cleanup_concurrency: <int> | default = 20]
 
 # (experimental) How long the compactor waits on shutdown for in-progress blocks
-# cleanup and maintenance to complete, before it cancels them. The compactor
-# stays in the ring until the cleanup completes or the grace period expires. 0 =
-# cancel immediately.
+# cleanup and maintenance to complete, before it cancels them. 0 = cancel
+# immediately.
 # CLI flag: -compactor.cleanup-shutdown-grace-period
 [cleanup_shutdown_grace_period: <duration> | default = 0s]
 
