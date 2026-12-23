@@ -13790,6 +13790,17 @@
             },
             {
               "kind": "field",
+              "name": "mimirengine_migration_lookback",
+              "required": false,
+              "desc": "On first migration from Prometheus to MimirEngine, only import samples and exemplars from this duration before ingester startup onward. 0 imports all available history. Changing this setting does not reimport older data.",
+              "fieldValue": null,
+              "fieldDefaultValue": 0,
+              "fieldFlag": "blocks-storage.tsdb.mimirengine-migration-lookback",
+              "fieldType": "duration",
+              "fieldCategory": "experimental"
+            },
+            {
+              "kind": "field",
               "name": "mimirengine_snapshot_interval",
               "required": false,
               "desc": "How often the mimir engine snapshots each tenant's head while ingesting, paced to use little CPU and disk. After an unclean shutdown, the ingester replays Kafka from the oldest snapshot instead of from the retention period. 0 disables the snapshots.",

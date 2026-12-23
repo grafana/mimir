@@ -180,3 +180,14 @@ func TestSyncerSyncsWhatWasWrittenSince(t *testing.T) {
 	}
 	require.Equal(t, []byte("third"), reopened.Read(uint64(1)<<32|6, 5))
 }
+
+func TestChunkWriteReservationFailure(t *testing.T) {
+	m, err := OpenDiskMapper(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, m.Close()) })
+	m.BeforeWrite = func(int) error { return os.ErrPermission }
+	_, err = m.Write([]byte{1}, 10)
+	require.ErrorIs(t, err, os.ErrPermission)
+	files, _ := m.State()
+	require.Empty(t, files)
+}
