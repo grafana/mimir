@@ -60,6 +60,10 @@ type CacheOperator struct {
 	// the consuming operator, then the cache entry will not be written.
 	cacheUnconsumedResults bool
 
+	// requireNoSubsets is for logical keys: positional subset statistics are
+	// tied to a plan layout and cannot be shared across plans.
+	requireNoSubsets bool
+
 	// minCacheExtent is the minimum length of a cached extent for it to be used.
 	// Extents smaller than this are ignored and re-evaluated, to avoid freshly evaluating many small extents.
 	// If the desired time range is smaller than minCacheExtent, then minCacheExtent is ignored and all cache extents are used.
@@ -264,6 +268,15 @@ func (c *CacheOperator) decodeAndFilterCacheEntry(cacheHit []byte, spanLogger *s
 			"desired_time_range", c.DesiredTimeRange,
 		)
 		return nil, nil
+	}
+
+	if c.requireNoSubsets {
+		for _, extent := range cacheEntry.Extents {
+			if len(extent.Stats.Subsets) > 0 {
+				spanLogger.DebugLog("msg", "ignoring cache entry with positional subset statistics", "hashed_key", c.hashedKey)
+				return nil, nil
+			}
+		}
 	}
 
 	cacheEntry.Extents = slices.DeleteFunc(cacheEntry.Extents, func(extent CachedExtent) bool {
@@ -968,6 +981,11 @@ func (c *CacheOperator) writeCacheEntry(ctx context.Context, stats *types.Operat
 
 	if !c.finishedReading {
 		return errors.New("CacheOperator.writeCacheEntry() called (via Finalize()) before FinishedReading(), this should never happen")
+	}
+
+	if c.requireNoSubsets && stats.HasSubsets() {
+		spanLogger.DebugLog("msg", "skipping storing entry with positional subset statistics", "hashed_key", c.hashedKey)
+		return nil
 	}
 
 	extents := make([]CachedExtent, 0, len(c.extents.cacheableExtentsBeforeDesiredTimeRange)+len(c.extents.cacheableExtentsAfterDesiredTimeRange)+1)
