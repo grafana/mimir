@@ -139,15 +139,6 @@ func TestReopensTheFilesOfAHeadSnapshot(t *testing.T) {
 	require.Equal(t, uint64(4), next2)
 }
 
-func TestAnonymousChunkFiles(t *testing.T) {
-	mapper, err := OpenDiskMapper("")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = mapper.Close() })
-	ref, err := mapper.Write([]byte("anonymous"), 1)
-	require.NoError(t, err)
-	require.Equal(t, []byte("anonymous"), mapper.Read(ref, 9))
-}
-
 // A sync writes what was written since the last one: full files synced before are not synced again.
 func TestSyncerSyncsWhatWasWrittenSince(t *testing.T) {
 	directory := filepath.Join(t.TempDir(), "chunks")

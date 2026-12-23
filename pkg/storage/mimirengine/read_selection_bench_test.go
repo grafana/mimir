@@ -39,7 +39,7 @@ func BenchmarkLabelLookupsAfterInvalidation(b *testing.B) {
 }
 
 func BenchmarkStreamedColdTimeWindow(b *testing.B) {
-	e, err := OpenEngine("", "synthetic", EngineOptions{Shards: 1})
+	e, err := OpenEngine(b.TempDir(), "synthetic", EngineOptions{Shards: 1})
 	require.NoError(b, err)
 	b.Cleanup(func() { require.NoError(b, e.Close()) })
 	shard := e.store.shards[0]
@@ -58,7 +58,7 @@ func BenchmarkStreamedColdTimeWindow(b *testing.B) {
 	for n := range rows {
 		rows[n].chunks = chunkListFromMetas(metas)
 	}
-	block, err := buildColdBlock("", 1, rows)
+	block, err := writeColdBlock(b.TempDir(), 1, rows)
 	require.NoError(b, err)
 	shard.cold.blocks = []*coldBlock{block}
 	matcher := eq("__name__", "metric_07")

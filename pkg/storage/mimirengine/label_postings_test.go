@@ -63,7 +63,7 @@ func TestSelectiveColdLabelRequestDoesNotBuildValueIndex(t *testing.T) {
 	for i := range 2000 {
 		rows = append(rows, frozen("tenant", [][2]string{{"__name__", "metric"}, {"key", fmt.Sprint(i)}, {"result", fmt.Sprint(i % 20)}}, [2]int64{1, 2}))
 	}
-	block, err := buildColdBlock(t.TempDir(), 1, rows)
+	block, err := writeColdBlock(t.TempDir(), 1, rows)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, block.close()) })
 	table := block.tenant("tenant")

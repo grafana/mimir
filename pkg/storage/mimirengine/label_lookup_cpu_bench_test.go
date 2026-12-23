@@ -43,7 +43,7 @@ func appendBenchSeries(b *testing.B, e *Engine, count int, ts int64, lset func(n
 // Lookups of one metric, from ones of a few series to ones worth a goroutine per shard.
 func BenchmarkMetricLabelLookups(b *testing.B) {
 	for _, series := range []int{10, 100, 500, 1000, 10_000, 100_000} {
-		e, err := OpenEngine("", "synthetic", EngineOptions{Shards: defaultTenantShards})
+		e, err := OpenEngine(b.TempDir(), "synthetic", EngineOptions{Shards: defaultTenantShards})
 		require.NoError(b, err)
 		b.Cleanup(func() { require.NoError(b, e.Close()) })
 		appendBenchSeries(b, e, series, 1000, func(n int) promlabels.Labels {
@@ -78,7 +78,7 @@ func BenchmarkMetricLabelLookups(b *testing.B) {
 func BenchmarkMetricLabelLookupsWithHistory(b *testing.B) {
 	const hour, metrics = int64(3_600_000), 100
 	for _, series := range []int{10, 100, 500} {
-		e, err := OpenEngine("", "synthetic", EngineOptions{Shards: defaultTenantShards, TimelyCompaction: true, IdleEvictionMs: hour / 2})
+		e, err := OpenEngine(b.TempDir(), "synthetic", EngineOptions{Shards: defaultTenantShards, TimelyCompaction: true, IdleEvictionMs: hour / 2})
 		require.NoError(b, err)
 		b.Cleanup(func() { require.NoError(b, e.Close()) })
 		for generation := range int64(12) {
@@ -129,7 +129,7 @@ func BenchmarkLimitedLabelValues(b *testing.B) {
 	const limit = 8192
 	for _, series := range []int{4000, 40_000, 200_000} {
 		b.Run(fmt.Sprintf("series=%d", series), func(b *testing.B) {
-			e, err := OpenEngine("", "synthetic", EngineOptions{Shards: defaultTenantShards})
+			e, err := OpenEngine(b.TempDir(), "synthetic", EngineOptions{Shards: defaultTenantShards})
 			require.NoError(b, err)
 			b.Cleanup(func() { require.NoError(b, e.Close()) })
 			appendBenchSeries(b, e, series, 1000, func(n int) promlabels.Labels {
@@ -151,7 +151,7 @@ func BenchmarkLimitedLabelValues(b *testing.B) {
 
 // Lookups across metrics, by matchers no posting list is short for.
 func BenchmarkCrossMetricLookups(b *testing.B) {
-	e, err := OpenEngine("", "synthetic", EngineOptions{Shards: defaultTenantShards})
+	e, err := OpenEngine(b.TempDir(), "synthetic", EngineOptions{Shards: defaultTenantShards})
 	require.NoError(b, err)
 	b.Cleanup(func() { require.NoError(b, e.Close()) })
 	appendBenchSeries(b, e, 200_000, 1000, func(n int) promlabels.Labels {

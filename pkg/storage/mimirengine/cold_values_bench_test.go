@@ -18,7 +18,7 @@ func BenchmarkColdLabelValues(b *testing.B) {
 	for n := range series {
 		series[n] = frozen("tenant", [][2]string{{"__name__", "metric"}, {"group", fmt.Sprintf("group-%d", n%100)}, {"series", fmt.Sprintf("value-%06d", n)}}, [2]int64{10, 20}, [2]int64{100, 110})
 	}
-	block, err := buildColdBlock(b.TempDir(), 1, series)
+	block, err := writeColdBlock(b.TempDir(), 1, series)
 	require.NoError(b, err)
 	b.Cleanup(func() { require.NoError(b, block.close()) })
 	table := block.tenant("tenant")
@@ -77,7 +77,7 @@ func BenchmarkColdLabelValuesColdIndex(b *testing.B) {
 	for n := range series {
 		series[n] = frozen("tenant", [][2]string{{"__name__", "metric"}, {"series", fmt.Sprintf("value-%06d", n)}}, [2]int64{10, 20})
 	}
-	block, err := buildColdBlock(b.TempDir(), 1, series)
+	block, err := writeColdBlock(b.TempDir(), 1, series)
 	require.NoError(b, err)
 	b.Cleanup(func() { require.NoError(b, block.close()) })
 	table := block.tenant("tenant")
@@ -123,7 +123,7 @@ func BenchmarkColdLabelValuesFiniteSets(b *testing.B) {
 		for n := range series {
 			series[n] = frozen("tenant", [][2]string{{"__name__", "metric"}, {"id", fmt.Sprint(n)}, {"value", fmt.Sprintf("value-%04d", n%cardinality)}}, [2]int64{10, 20})
 		}
-		block, err := buildColdBlock(b.TempDir(), 1, series)
+		block, err := writeColdBlock(b.TempDir(), 1, series)
 		require.NoError(b, err)
 		b.Cleanup(func() { require.NoError(b, block.close()) })
 		table := block.tenant("tenant")
@@ -181,7 +181,7 @@ func BenchmarkColdLabelValuesPastIndexBudget(b *testing.B) {
 	for n := range series {
 		series[n] = frozen("tenant", [][2]string{{"__name__", "metric"}, {"group", fmt.Sprintf("group-%d", n%100)}, {"series", fmt.Sprintf("value-%06d", n)}}, [2]int64{10, 20}, [2]int64{100, 110})
 	}
-	block, err := buildColdBlock(b.TempDir(), 1, series)
+	block, err := writeColdBlock(b.TempDir(), 1, series)
 	require.NoError(b, err)
 	b.Cleanup(func() { require.NoError(b, block.close()) })
 	table := block.tenant("tenant")

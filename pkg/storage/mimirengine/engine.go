@@ -166,6 +166,9 @@ func OpenEngine(dir, tenantID string, opts EngineOptions) (*Engine, error) {
 	if !Supported {
 		return nil, fmt.Errorf("MimirEngine on this platform: %w", errors.ErrUnsupported)
 	}
+	if dir == "" {
+		return nil, errors.New("MimirEngine requires a directory")
+	}
 	if opts.Shards <= 0 {
 		opts.Shards = 4
 	}
@@ -189,62 +192,55 @@ func OpenEngine(dir, tenantID string, opts EngineOptions) (*Engine, error) {
 	e.oooWindow.Store(opts.OutOfOrderTimeWindowMs)
 	e.oooWasEnabled.Store(opts.OutOfOrderTimeWindowMs > 0)
 	e.maxExemplars.Store(opts.MaxExemplars)
-	storeDir := ""
-	if dir != "" {
-		storeDir = filepath.Join(dir, storeDirName)
-		if _, err := os.Stat(storeDir); errors.Is(err, os.ErrNotExist) {
-			legacyDir := filepath.Join(dir, legacyStoreDirName)
-			if _, legacyErr := os.Stat(legacyDir); legacyErr == nil {
-				storeDir = legacyDir
-			} else if !errors.Is(legacyErr, os.ErrNotExist) {
-				return nil, legacyErr
-			}
-		} else if err != nil {
-			return nil, err
+	storeDir := filepath.Join(dir, storeDirName)
+	if _, err := os.Stat(storeDir); errors.Is(err, os.ErrNotExist) {
+		legacyDir := filepath.Join(dir, legacyStoreDirName)
+		if _, legacyErr := os.Stat(legacyDir); legacyErr == nil {
+			storeDir = legacyDir
+		} else if !errors.Is(legacyErr, os.ErrNotExist) {
+			return nil, legacyErr
 		}
+	} else if err != nil {
+		return nil, err
 	}
-	if storeDir != "" {
-		restored, err := restore(storeDir, tenantID, opts.Checkpoints, opts.Logger)
-		if err != nil {
-			return nil, err
+	restored, err := restore(storeDir, tenantID, opts.Checkpoints, opts.Logger)
+	if err != nil {
+		return nil, err
+	}
+	if restored != nil && len(restored.Store.shards) <= maxShards {
+		e.store = restored.Store
+		e.store.blockRangeMs = blockRangeOf(opts)
+		e.store.guardChunkFiles()
+		if opts.Checkpoints {
+			e.store.DeferRemovals()
 		}
-		if restored != nil && len(restored.Store.shards) <= maxShards {
-			e.store = restored.Store
-			e.store.blockRangeMs = blockRangeOf(opts)
-			e.store.guardChunkFiles()
-			if opts.Checkpoints {
-				e.store.DeferRemovals()
-			}
-			e.oooWatermarks = make([]uint64, len(e.store.shards))
-			e.restored = true
-			e.checkpoint = restored.Checkpoint
-			e.adoptRestored()
-			if restored.EngineState != nil {
-				err = e.restoreState(restored.EngineState)
-			}
-			// Until the first compaction, the restored cold blocks would serve again what retention dropped from them.
-			if err == nil {
-				e.compactionLock.Lock()
-				err = e.retainLocked()
-				e.compactionLock.Unlock()
-			}
-			if err != nil {
-				_ = e.store.Close()
-				return nil, err
-			}
-			return e, nil
-		}
-		if restored != nil {
-			_ = restored.Store.Close()
-		}
-		// Nothing to restore: the directory is new, or its data can't be read back.
-		entries, err := os.ReadDir(storeDir)
-		e.restored = errors.Is(err, os.ErrNotExist) || (err == nil && len(entries) == 0)
-	} else {
+		e.oooWatermarks = make([]uint64, len(e.store.shards))
 		e.restored = true
+		e.checkpoint = restored.Checkpoint
+		e.adoptRestored()
+		if restored.EngineState != nil {
+			err = e.restoreState(restored.EngineState)
+		}
+		// Until the first compaction, the restored cold blocks would serve again what retention dropped from them.
+		if err == nil {
+			e.compactionLock.Lock()
+			err = e.retainLocked()
+			e.compactionLock.Unlock()
+		}
+		if err != nil {
+			_ = e.store.Close()
+			return nil, err
+		}
+		return e, nil
 	}
+	if restored != nil {
+		_ = restored.Store.Close()
+	}
+	// Nothing to restore: the directory is new, or its data can't be read back.
+	entries, err := os.ReadDir(storeDir)
+	e.restored = errors.Is(err, os.ErrNotExist) || (err == nil && len(entries) == 0)
 	var checkpoint []byte
-	if initialCheckpoint != nil && opts.Checkpoints && e.restored && storeDir != "" {
+	if initialCheckpoint != nil && opts.Checkpoints && e.restored {
 		// A missing store in an existing tenant directory still needs Kafka replay.
 		entries, err := os.ReadDir(dir)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -373,10 +369,7 @@ func (e *Engine) Close() error {
 	coldMerges.remove(e)
 	e.lockCompaction(nil)
 	defer e.compactionLock.Unlock()
-	var err error
-	if e.dir != "" {
-		err = e.store.writeSnapshot(snapshotPlan{engineState: e.encodeState()})
-	}
+	err := e.store.writeSnapshot(snapshotPlan{engineState: e.encodeState()})
 	return errors.Join(err, e.store.Close())
 }
 
@@ -406,9 +399,6 @@ func (e *Engine) Checkpoint(ctx context.Context, checkpoint []byte, duty float64
 
 // CheckpointPaced is Checkpoint as one of a round of snapshots that pacer paces.
 func (e *Engine) CheckpointPaced(ctx context.Context, checkpoint []byte, pacer *SnapshotPacer) error {
-	if e.dir == "" {
-		return nil
-	}
 	if checkpoint == nil {
 		checkpoint = []byte{}
 	}

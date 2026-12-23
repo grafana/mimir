@@ -14,7 +14,7 @@ import (
 // Each metric has few labels, but their union is wide and repeated across shards.
 func BenchmarkLabelNamesWide(b *testing.B) {
 	const hour = int64(3600000)
-	e, err := OpenEngine("", "synthetic", EngineOptions{Shards: 32, TimelyCompaction: true})
+	e, err := OpenEngine(b.TempDir(), "synthetic", EngineOptions{Shards: 32, TimelyCompaction: true})
 	require.NoError(b, err)
 	b.Cleanup(func() { require.NoError(b, e.Close()) })
 	const metrics = 256

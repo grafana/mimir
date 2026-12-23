@@ -3,6 +3,7 @@
 package mimirengine
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"testing"
@@ -11,7 +12,7 @@ import (
 )
 
 func TestColdLabelValuesRespectTenantTimeAndBlockMembership(t *testing.T) {
-	block, err := buildColdBlock("", 1, []frozenSeries{
+	block, err := writeColdBlock(t.TempDir(), 1, []frozenSeries{
 		frozen("a", [][2]string{{"__name__", "up"}, {"id", "alpha_old"}, {"pod", "alpha"}}, [2]int64{1, 2}),
 		frozen("a", [][2]string{{"__name__", "up"}, {"id", "alpha_new"}, {"pod", "alpha"}}, [2]int64{50, 60}),
 		frozen("a", [][2]string{{"__name__", "up"}, {"id", "beta"}, {"pod", "beta"}}, [2]int64{1, 2}),
@@ -79,9 +80,12 @@ func TestColdLabelValuesVerifyPostingHashCollisions(t *testing.T) {
 	for n := range 16 {
 		series = append(series, frozen("tenant", [][2]string{{"__name__", "up"}, {"pod", fmt.Sprintf("filler-%d", n)}}, [2]int64{1, 2}))
 	}
-	block, err := buildColdBlock("", 1, series)
+	written, err := writeColdBlock(t.TempDir(), 1, series)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, block.close()) })
+	t.Cleanup(func() { require.NoError(t, written.close()) })
+	// A copy, because the block's file is mapped read-only. It is never closed: it has no mapping to release.
+	block, err := parseColdBlock(1, bytes.Clone(written.data), "", false)
+	require.NoError(t, err)
 	table := block.tenant("tenant")
 	offset, count := block.postingRef(table, "__name__", "up")
 	require.Equal(t, len(series), count)

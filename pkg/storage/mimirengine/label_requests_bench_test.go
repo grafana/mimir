@@ -190,7 +190,7 @@ func TestColdLabelNamesRespectTenantTimeAndBlockMembership(t *testing.T) {
 	for n := range 300 {
 		series = append(series, frozen("a", [][2]string{{"__name__", "up"}, {"pod", fmt.Sprint(n)}}, [2]int64{1, 2}))
 	}
-	block, err := buildColdBlock(t.TempDir(), 1, series)
+	block, err := writeColdBlock(t.TempDir(), 1, series)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, block.close()) })
 	var alphaHash uint64

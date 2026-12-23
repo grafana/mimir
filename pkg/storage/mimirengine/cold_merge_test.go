@@ -212,7 +212,7 @@ func TestColdBlockHashesAreTheSeriesHashes(t *testing.T) {
 		rw2Labels(n).Range(func(l promlabels.Label) { pairs = append(pairs, [2]string{l.Name, l.Value}) })
 		frozen = append(frozen, frozenSeries{tenant: fmt.Sprintf("tenant-%d", n%2), labels: labels.FromSorted(pairs)})
 	}
-	block, err := buildColdBlock(t.TempDir(), 1, frozen)
+	block, err := writeColdBlock(t.TempDir(), 1, frozen)
 	require.NoError(t, err)
 	for _, tenant := range []string{"tenant-0", "tenant-1"} {
 		table := block.tenant(tenant)
@@ -235,9 +235,10 @@ func BenchmarkBuildColdBlock(b *testing.B) {
 		lset.Range(func(l promlabels.Label) { pairs = append(pairs, [2]string{l.Name, l.Value}) })
 		series[n] = frozenSeries{tenant: "tenant", labels: labels.FromSorted(pairs)}
 	}
+	directory := b.TempDir()
 	b.ReportAllocs()
 	for b.Loop() {
-		block, err := buildColdBlock("", 1, series)
+		block, err := writeColdBlock(directory, 1, series)
 		require.NoError(b, err)
 		require.NoError(b, discardColdBlock(block))
 	}
@@ -250,7 +251,7 @@ func TestColdCandidatesStayKeptThroughNewSelectors(t *testing.T) {
 	for n := range series {
 		series[n] = frozenSeries{tenant: "tenant", labels: labelsFromStrings("__name__", "metric", "pod", fmt.Sprint(n))}
 	}
-	block, err := buildColdBlock("", 1, series)
+	block, err := writeColdBlock(t.TempDir(), 1, series)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, discardColdBlock(block)) })
 	compile := func(pod string) []compiledMatcher {
@@ -292,7 +293,7 @@ func TestColdPostingsByNameRange(t *testing.T) {
 	for n := range series {
 		series[n] = frozenSeries{tenant: "tenant", labels: labelsFromStrings("__name__", fmt.Sprintf("metric_%d", n%7), "job", fmt.Sprintf("job-%d", n%13), "pod", fmt.Sprint(n), "zone", fmt.Sprintf("z%d", n%3))}
 	}
-	block, err := buildColdBlock("", 1, series)
+	block, err := writeColdBlock(t.TempDir(), 1, series)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, discardColdBlock(block)) })
 	table := block.tenant("tenant")
@@ -390,7 +391,7 @@ func TestColdMatchMask(t *testing.T) {
 	for n := range frozen {
 		frozen[n] = frozenSeries{tenant: "tenant", labels: labelsFromStrings("__name__", "metric", "pod", fmt.Sprint(n), "zone", fmt.Sprint(n%3))}
 	}
-	block, err := buildColdBlock("", 1, frozen)
+	block, err := writeColdBlock(t.TempDir(), 1, frozen)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, discardColdBlock(block)) })
 	table := block.tenant("tenant")
@@ -484,7 +485,7 @@ func TestColdMatchMaskConcurrentEviction(t *testing.T) {
 		}
 		frozen[n] = frozenSeries{tenant: "tenant", labels: labelsFromStrings("__name__", "metric", "pod", fmt.Sprintf("%02d", n), "x", x, "y", fmt.Sprint(n%2))}
 	}
-	block, err := buildColdBlock("", 1, frozen)
+	block, err := writeColdBlock(t.TempDir(), 1, frozen)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, discardColdBlock(block)) })
 	table := block.tenant("tenant")

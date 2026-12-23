@@ -40,7 +40,7 @@ func headHistoryLabels(n int) promlabels.Labels {
 // headHistoryEngine opens an engine whose series are all in memory with headHistoryHours of 15s scrapes, as an
 // ingester's series are through the retention, compacted every half hour like the ingester's head: most of each
 // series' completed chunks end before the head's min time. It returns the newest sample's timestamp. The engine is in
-// dir, or in memory only without one.
+// dir.
 func headHistoryEngine(b *testing.B, dir string) (*Engine, int64) {
 	e, err := OpenEngine(dir, "synthetic", EngineOptions{Shards: 4, SecondaryHashFunction: secondaryHash})
 	require.NoError(b, err)
@@ -91,7 +91,7 @@ func headHistoryEngine(b *testing.B, dir string) (*Engine, int64) {
 // of the last hour, of a day and of everything. The series API's lookups of the same ranges only need to find whether
 // a series has a chunk in them.
 func BenchmarkEngineSelectHeadHistory(b *testing.B) {
-	e, now := headHistoryEngine(b, "")
+	e, now := headHistoryEngine(b, b.TempDir())
 	b.Cleanup(func() { require.NoError(b, e.Close()) })
 	windows := []struct {
 		name  string
@@ -190,7 +190,7 @@ func BenchmarkEngineRestoreHeadHistory(b *testing.B) {
 // hour of them: every chunk the series cut is pushed to their lists, which the compactions then go over.
 func BenchmarkEngineIngestHeadHistory(b *testing.B) {
 	for range b.N {
-		e, _ := headHistoryEngine(b, "")
+		e, _ := headHistoryEngine(b, b.TempDir())
 		b.StopTimer()
 		if err := e.Close(); err != nil {
 			b.Fatal(err)

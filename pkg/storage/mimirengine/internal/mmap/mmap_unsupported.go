@@ -11,6 +11,5 @@ import (
 const Supported = false
 
 func Map(_ *os.File, _ int, _ bool) ([]byte, error) { return nil, errors.ErrUnsupported }
-func Anonymous(_ int) ([]byte, error)               { return nil, errors.ErrUnsupported }
 func Flush(_ []byte) error                          { return errors.ErrUnsupported }
 func Unmap(_ []byte) error                          { return errors.ErrUnsupported }

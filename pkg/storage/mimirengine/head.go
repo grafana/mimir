@@ -98,7 +98,7 @@ func (p *pendingFreeze) build(directory string, logger *slog.Logger) *coldBlock 
 	if len(p.frozen) == 0 {
 		return nil
 	}
-	block, err := buildColdBlock(directory, p.id, p.frozen)
+	block, err := writeColdBlock(directory, p.id, p.frozen)
 	if err != nil {
 		logger.Error("Failed to write a cold block", "id", p.id, "err", err)
 		p.keys = nil

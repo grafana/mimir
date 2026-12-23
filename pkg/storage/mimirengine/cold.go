@@ -114,185 +114,6 @@ func coldBlockPath(directory string, id uint64) string {
 	return filepath.Join(directory, fmt.Sprintf("cold-%016x", id))
 }
 
-// buildColdBlock writes series to a new block in directory, or keeps it in memory without one.
-func buildColdBlock(directory string, id uint64, series []frozenSeries) (*coldBlock, error) {
-	if directory == "" {
-		return buildMemoryColdBlock(id, series)
-	}
-	return writeColdBlock(directory, id, series)
-}
-
-func buildMemoryColdBlock(id uint64, series []frozenSeries) (*coldBlock, error) {
-	sort.SliceStable(series, func(a, b int) bool {
-		if series[a].tenant != series[b].tenant {
-			return series[a].tenant < series[b].tenant
-		}
-		return labels.Compare(series[a].labels, series[b].labels) < 0
-	})
-	var names []string
-	local := map[string]uint32{}
-	pairs := 0
-	for index := range series {
-		series[index].labels.Range(func(name, _ string) {
-			pairs++
-			if _, ok := local[name]; !ok {
-				local[name] = uint32(len(names))
-				names = append(names, name)
-			}
-		})
-	}
-	// Preallocate the block to avoid repeatedly copying labels and chunks as it grows.
-	// Each posting needs at most 16 bytes for its entry and four each for the list
-	// and index. Each series needs an offset and two hashes.
-	size := len(coldMagic) + binary.MaxVarintLen64 + 24*pairs + 24*len(series)
-	for _, name := range names {
-		size += binary.MaxVarintLen64 + len(name)
-	}
-	for index := range series {
-		size += len(series[index].labels) + len(series[index].chunks) + 2*binary.MaxVarintLen64 + 1
-	}
-	out := make([]byte, 0, size)
-	out = append(out, coldMagic...)
-	out = putUvarint(out, uint64(len(names)))
-	for _, name := range names {
-		out = putUvarint(out, uint64(len(name)))
-		out = append(out, name...)
-	}
-	// Tenants: id, time range and where their tables are, patched once written.
-	type tenantRange struct{ start, end int }
-	var ranges []tenantRange
-	for start := 0; start < len(series); {
-		end := start
-		for end < len(series) && series[end].tenant == series[start].tenant {
-			end++
-		}
-		ranges = append(ranges, tenantRange{start, end})
-		start = end
-	}
-	out = putUvarint(out, uint64(len(ranges)))
-	headers := make([]int, len(ranges))
-	for index, r := range ranges {
-		tenant := series[r.start].tenant
-		out = putUvarint(out, uint64(len(tenant)))
-		out = append(out, tenant...)
-		headers[index] = len(out)
-		// min, max, series table, series count, postings table, postings count, hashes table.
-		out = append(out, make([]byte, 56)...)
-	}
-	blockMin, blockMax := int64(math.MaxInt64), int64(math.MinInt64)
-	type posting struct {
-		name  uint32
-		hash  uint64
-		index uint32
-	}
-	var labelBuffer []byte
-	postings := make([]posting, 0, pairs)
-	for rangeIndex, r := range ranges {
-		offsets := make([]uint64, 0, r.end-r.start)
-		postings = postings[:0]
-		minTime, maxTime := int64(math.MaxInt64), int64(math.MinInt64)
-		for index, frozen := range series[r.start:r.end] {
-			offsets = append(offsets, uint64(len(out)))
-			labelBuffer = labelBuffer[:0]
-			frozen.labels.Range(func(name, value string) {
-				labelBuffer = putUvarint(labelBuffer, uint64(local[name]))
-				labelBuffer = putUvarint(labelBuffer, uint64(len(value)))
-				labelBuffer = append(labelBuffer, value...)
-				postings = append(postings, posting{local[name], labels.ValueHash(value), uint32(index)})
-			})
-			out = putUvarint(out, uint64(len(labelBuffer)))
-			out = append(out, labelBuffer...)
-			out = putUvarint(out, uint64(len(frozen.chunks)))
-			out = append(out, frozen.chunks...)
-			histogram := byte(0)
-			if frozen.nativeHistogram {
-				histogram = 1
-			}
-			out = append(out, histogram)
-			it := frozen.chunks.iter()
-			for chunk, more := it.next(); more; chunk, more = it.next() {
-				minTime = min(minTime, chunk.MinTime)
-				maxTime = max(maxTime, chunk.MaxTime)
-			}
-		}
-		seriesTable := len(out)
-		out = slices.Grow(out, 8*len(offsets)+16*(r.end-r.start))
-		for _, offset := range offsets {
-			out = binary.LittleEndian.AppendUint64(out, offset)
-		}
-		// Each series' labels hash and query shard hash, which queries need of every series they look at.
-		hashesTable := len(out)
-		for _, frozen := range series[r.start:r.end] {
-			out = binary.LittleEndian.AppendUint64(out, frozen.labels.Hash())
-			out = binary.LittleEndian.AppendUint64(out, labels.StableHash(frozen.labels))
-		}
-		slices.SortFunc(postings, func(a, b posting) int {
-			switch {
-			case a.name != b.name:
-				if a.name < b.name {
-					return -1
-				}
-				return 1
-			case a.hash != b.hash:
-				if a.hash < b.hash {
-					return -1
-				}
-				return 1
-			case a.index != b.index:
-				if a.index < b.index {
-					return -1
-				}
-				return 1
-			}
-			return 0
-		})
-		// Entries of (name, value hash, list offset), then the lists of series indexes: each entry is a run of the sorted
-		// postings, its list their indexes.
-		var entries []int
-		for at, p := range postings {
-			if at == 0 || postings[at-1].name != p.name || postings[at-1].hash != p.hash {
-				entries = append(entries, at)
-			}
-		}
-		runEnd := func(entry int) int {
-			if entry+1 < len(entries) {
-				return entries[entry+1]
-			}
-			return len(postings)
-		}
-		postingsTable := len(out)
-		out = slices.Grow(out, 16*len(entries)+4*len(entries)+4*len(postings))
-		var listOffset uint32
-		for entry, at := range entries {
-			out = binary.LittleEndian.AppendUint32(out, postings[at].name)
-			out = binary.LittleEndian.AppendUint64(out, postings[at].hash)
-			out = binary.LittleEndian.AppendUint32(out, listOffset)
-			listOffset += 4 + 4*uint32(runEnd(entry)-at)
-		}
-		for entry, at := range entries {
-			out = binary.LittleEndian.AppendUint32(out, uint32(runEnd(entry)-at))
-			for _, p := range postings[at:runEnd(entry)] {
-				out = binary.LittleEndian.AppendUint32(out, p.index)
-			}
-		}
-		fields := [7]uint64{uint64(minTime), uint64(maxTime), uint64(seriesTable), uint64(len(offsets)), uint64(postingsTable), uint64(len(entries)), uint64(hashesTable)}
-		for slot, field := range fields {
-			binary.LittleEndian.PutUint64(out[headers[rangeIndex]+slot*8:], field)
-		}
-		blockMin = min(blockMin, minTime)
-		blockMax = max(blockMax, maxTime)
-	}
-	out = binary.LittleEndian.AppendUint32(out, crc32.ChecksumIEEE(out))
-	block, err := parseColdBlock(id, out, false, "", false)
-	if err != nil {
-		return nil, err
-	}
-	if block.minTime != blockMin || block.maxTime != blockMax {
-		return nil, fmt.Errorf("cold block %d time range mismatch", id)
-	}
-	return block, nil
-}
-
 // openColdBlock maps the block at path, checking its checksum when verify says to.
 func openColdBlock(path string, id uint64, verify bool) (*coldBlock, error) {
 	file, err := os.Open(path)
@@ -312,7 +133,7 @@ func openColdBlock(path string, id uint64, verify bool) (*coldBlock, error) {
 	if err != nil {
 		return nil, fmt.Errorf("map %s: %w", path, err)
 	}
-	block, err := parseColdBlock(id, data, true, path, verify)
+	block, err := parseColdBlock(id, data, path, verify)
 	if err != nil {
 		_ = mmap.Unmap(data)
 		return nil, fmt.Errorf("open cold block %s: %w", path, err)
@@ -320,7 +141,7 @@ func openColdBlock(path string, id uint64, verify bool) (*coldBlock, error) {
 	return block, nil
 }
 
-func parseColdBlock(id uint64, data []byte, mapped bool, path string, verify bool) (block *coldBlock, err error) {
+func parseColdBlock(id uint64, data []byte, path string, verify bool) (block *coldBlock, err error) {
 	if len(data) < len(coldMagic)+4 {
 		return nil, errors.New("cold block too short")
 	}
@@ -371,7 +192,7 @@ func parseColdBlock(id uint64, data []byte, mapped bool, path string, verify boo
 		maxTime = max(maxTime, index.maxTime)
 		tenants[tenant] = index
 	}
-	block = &coldBlock{id: id, minTime: minTime, maxTime: maxTime, path: path, data: data, mapped: mapped, names: names, localIDs: localIDs, tenants: tenants}
+	block = &coldBlock{id: id, minTime: minTime, maxTime: maxTime, path: path, data: data, mapped: true, names: names, localIDs: localIDs, tenants: tenants}
 	for name, table := range tenants {
 		if len(tenants) == 1 {
 			block.onlyName, block.only = name, table
@@ -1269,10 +1090,8 @@ func (c *coldState) removeFile(path string) {
 }
 
 func newColdState(directory string, logger *slog.Logger) (*coldState, error) {
-	if directory != "" {
-		if err := os.MkdirAll(directory, 0o755); err != nil {
-			return nil, fmt.Errorf("create cold directory %s: %w", directory, err)
-		}
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		return nil, fmt.Errorf("create cold directory %s: %w", directory, err)
 	}
 	return &coldState{logger: logger, directory: directory}, nil
 }
@@ -1489,7 +1308,7 @@ func buildMergedBlock(directory string, id uint64, blocks []*coldBlock, kept *re
 	if len(frozen) == 0 {
 		return nil, nil
 	}
-	block, err := buildColdBlock(directory, id, frozen)
+	block, err := writeColdBlock(directory, id, frozen)
 	if err == nil && kept != nil {
 		block.retainedTo = kept.cutoff
 	}
@@ -1509,9 +1328,7 @@ func (c *coldState) replace(from, to int, block *coldBlock) {
 	c.changed()
 	layoutChanges.Add(1)
 	for _, old := range removed {
-		if old.path != "" {
-			c.removeFile(old.path)
-		}
+		c.removeFile(old.path)
 		c.retire(old)
 	}
 }
@@ -1572,11 +1389,7 @@ func (c *coldState) smallestRun(excess int, within func(start, end int) bool) (f
 
 // discardColdBlock removes a block no query has seen.
 func discardColdBlock(block *coldBlock) error {
-	var err error
-	if block.path != "" {
-		err = os.Remove(block.path)
-	}
-	return errors.Join(err, block.close())
+	return errors.Join(os.Remove(block.path), block.close())
 }
 
 // prune removes the blocks of store shard shard with nothing the retention keeps.
@@ -1597,9 +1410,7 @@ func (c *coldState) prune(r *retained, shard int) {
 	c.changed()
 	layoutChanges.Add(1)
 	for _, block := range removed {
-		if block.path != "" {
-			c.removeFile(block.path)
-		}
+		c.removeFile(block.path)
 		c.retire(block)
 	}
 }

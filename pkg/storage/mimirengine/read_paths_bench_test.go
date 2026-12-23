@@ -35,7 +35,7 @@ func BenchmarkReadPaths(b *testing.B) {
 	})
 	b.Run("exemplars", func(b *testing.B) {
 		const n = 65536
-		e, err := OpenEngine("", "synthetic", EngineOptions{Shards: 4, MaxExemplars: n})
+		e, err := OpenEngine(b.TempDir(), "synthetic", EngineOptions{Shards: 4, MaxExemplars: n})
 		require.NoError(b, err)
 		b.Cleanup(func() { require.NoError(b, e.Close()) })
 		ex := e.tenantExemplars()
@@ -64,7 +64,7 @@ func BenchmarkReadPaths(b *testing.B) {
 		})
 	})
 	b.Run("active", func(b *testing.B) {
-		e, err := OpenEngine("", "synthetic", EngineOptions{Shards: 16})
+		e, err := OpenEngine(b.TempDir(), "synthetic", EngineOptions{Shards: 16})
 		require.NoError(b, err)
 		b.Cleanup(func() { require.NoError(b, e.Close()) })
 		app := e.Appender(b.Context())

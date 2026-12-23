@@ -142,7 +142,7 @@ func openChurnedCold(b testing.TB, shards, historical, recent int) (*Engine, []c
 		shard.Lock()
 		shard.createTenant()
 		for id, rows := range [][]churnSeries{older, merged} {
-			block, err := buildColdBlock(shard.cold.directory, uint64(id), churnFrozen(b, rows, shard.disk))
+			block, err := writeColdBlock(shard.cold.directory, uint64(id), churnFrozen(b, rows, shard.disk))
 			require.NoError(b, err)
 			shard.cold.blocks = append(shard.cold.blocks, block)
 		}
@@ -287,7 +287,7 @@ func churnColdState(b *testing.B) *coldState {
 	directory := b.TempDir()
 	cold := &coldState{logger: slog.Default(), directory: directory}
 	for id, rows := range [][]churnSeries{older, merged} {
-		block, err := buildColdBlock(directory, uint64(id), churnFrozen(b, rows, nil))
+		block, err := writeColdBlock(directory, uint64(id), churnFrozen(b, rows, nil))
 		require.NoError(b, err)
 		cold.blocks = append(cold.blocks, block)
 	}

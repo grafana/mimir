@@ -111,7 +111,7 @@ func denseStreamEngine(t testing.TB, series, samples int) *mimirengine.Engine {
 
 func denseStreamEngineWithInterval(t testing.TB, series, samples int, interval, window int64) *mimirengine.Engine {
 	t.Helper()
-	e, err := mimirengine.OpenEngine("", "synthetic", mimirengine.EngineOptions{Shards: 4, OutOfOrderTimeWindowMs: window})
+	e, err := mimirengine.OpenEngine(t.TempDir(), "synthetic", mimirengine.EngineOptions{Shards: 4, OutOfOrderTimeWindowMs: window})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, e.Close()) })
 	h := streamTestHistogram(1)

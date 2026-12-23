@@ -209,7 +209,7 @@ func BenchmarkEngineIngestBatch(b *testing.B) {
 	for _, shards := range []int{16, 64} {
 		for _, mode := range []string{"appender", "floats"} {
 			b.Run(fmt.Sprintf("shards=%d/%s", shards, mode), func(b *testing.B) {
-				engine, err := OpenEngine("", "tenant", EngineOptions{Shards: shards, SecondaryHashFunction: secondaryHash})
+				engine, err := OpenEngine(b.TempDir(), "tenant", EngineOptions{Shards: shards, SecondaryHashFunction: secondaryHash})
 				require.NoError(b, err)
 				b.Cleanup(func() { _ = engine.Close() })
 				const series = 100_000
@@ -297,7 +297,7 @@ func BenchmarkEngineSelectBigGroup(b *testing.B) {
 
 func benchmarkSelectBigGroup(b *testing.B, shards int) {
 	ctx := context.Background()
-	engine, err := OpenEngine("", "tenant", EngineOptions{Shards: shards, SecondaryHashFunction: secondaryHash})
+	engine, err := OpenEngine(b.TempDir(), "tenant", EngineOptions{Shards: shards, SecondaryHashFunction: secondaryHash})
 	require.NoError(b, err)
 	b.Cleanup(func() { _ = engine.Close() })
 	app := engine.Appender(ctx)
@@ -389,7 +389,7 @@ func BenchmarkEngineSelectColdBlocks(b *testing.B) {
 
 func benchmarkSelectColdBlocks(b *testing.B, blocks, perBlock int) {
 	ctx := context.Background()
-	engine, err := OpenEngine("", "tenant", EngineOptions{Shards: 16, SecondaryHashFunction: secondaryHash})
+	engine, err := OpenEngine(b.TempDir(), "tenant", EngineOptions{Shards: 16, SecondaryHashFunction: secondaryHash})
 	require.NoError(b, err)
 	b.Cleanup(func() { _ = engine.Close() })
 	for round := range blocks {
@@ -767,7 +767,7 @@ func BenchmarkEngineIngestScattered(b *testing.B) {
 		batchSize = 2000
 	)
 	ctx := context.Background()
-	engine, err := OpenEngine("", "tenant", EngineOptions{Shards: 64, SecondaryHashFunction: secondaryHash})
+	engine, err := OpenEngine(b.TempDir(), "tenant", EngineOptions{Shards: 64, SecondaryHashFunction: secondaryHash})
 	require.NoError(b, err)
 	b.Cleanup(func() { _ = engine.Close() })
 	request := make([]mimirpb.PreallocTimeseries, series)
@@ -831,7 +831,7 @@ func BenchmarkEngineSelectRepeated(b *testing.B) {
 
 func benchmarkSelectRepeated(b *testing.B, names, perName int) {
 	ctx := context.Background()
-	engine, err := OpenEngine("", "tenant", EngineOptions{Shards: 64, SecondaryHashFunction: secondaryHash})
+	engine, err := OpenEngine(b.TempDir(), "tenant", EngineOptions{Shards: 64, SecondaryHashFunction: secondaryHash})
 	require.NoError(b, err)
 	b.Cleanup(func() { _ = engine.Close() })
 	app := engine.Appender(ctx)
@@ -1066,7 +1066,7 @@ var burstPatterns atomic.Uint64
 
 func BenchmarkEngineSelectNamelessRegexBurst(b *testing.B) {
 	ctx := context.Background()
-	engine, err := OpenEngine("", "tenant", EngineOptions{Shards: 16, SecondaryHashFunction: secondaryHash})
+	engine, err := OpenEngine(b.TempDir(), "tenant", EngineOptions{Shards: 16, SecondaryHashFunction: secondaryHash})
 	require.NoError(b, err)
 	b.Cleanup(func() { _ = engine.Close() })
 	words := []string{"vault", "tenet", "testament", "aurora", "beacon", "cinder", "delta", "ember", "falcon", "glacier", "harbor", "ivory"}

@@ -28,7 +28,7 @@ func TestColdLayoutSelectsAsBlocks(t *testing.T) {
 				series = append(series, tinyColdSeries(tinyName(name), fmt.Sprintf("pod-%d", serial), serial, from, to, uint64(serial), 10))
 			}
 		}
-		block, err := buildColdBlock(cold.directory, cold.nextID, series)
+		block, err := writeColdBlock(cold.directory, cold.nextID, series)
 		require.NoError(t, err)
 		cold.nextID++
 		cold.blocks = append(cold.blocks, block)
@@ -98,7 +98,7 @@ func TestColdLayoutNames(t *testing.T) {
 		for _, name := range names {
 			series = append(series, tinyColdSeries(tinyName(name), "pod", name, 0, 1000, uint64(name), 10))
 		}
-		block, err := buildColdBlock("", uint64(id), series)
+		block, err := writeColdBlock(t.TempDir(), uint64(id), series)
 		require.NoError(t, err)
 		cold.blocks = append(cold.blocks, block)
 	}

@@ -33,13 +33,11 @@ func TestColdBlocksFindSeriesByPostingsAndSurviveReopening(t *testing.T) {
 			frozen("a", [][2]string{{"__name__", "down"}, {"job", "api"}}, [2]int64{50, 60}),
 		}
 	}
-	inMemory, err := buildColdBlock("", 1, fixture())
-	require.NoError(t, err)
-	written, err := buildColdBlock(directory, 2, fixture())
+	written, err := writeColdBlock(directory, 2, fixture())
 	require.NoError(t, err)
 	reopened, err := openColdBlock(coldBlockPath(directory, 2), 2, true)
 	require.NoError(t, err)
-	for _, block := range []*coldBlock{inMemory, written, reopened} {
+	for _, block := range []*coldBlock{written, reopened} {
 		require.Equal(t, [2]int64{1, 60}, [2]int64{block.minTime, block.maxTime})
 		require.Equal(t, 3, block.seriesCount("a"))
 		require.True(t, block.overlaps("a", 35, 45) && !block.overlaps("b", 35, 45))

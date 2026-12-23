@@ -28,7 +28,7 @@ func TestColdSpansAgreeWithTheChunks(t *testing.T) {
 				}
 				rows = append(rows, frozen("synthetic", [][2]string{{"__name__", "up"}, {"pod", fmt.Sprint(n)}}, bounds...))
 			}
-			block, err := buildColdBlock("", 1, rows)
+			block, err := writeColdBlock(t.TempDir(), 1, rows)
 			require.NoError(t, err)
 			table := block.tenant("synthetic")
 			spans := table.seriesSpans()
@@ -84,7 +84,7 @@ func TestColdSpansAgreeWithTheChunks(t *testing.T) {
 
 // A series without chunks, or outside its table's range, keeps no span, and is decoded again.
 func TestColdSpansOfSeriesTheyCannotTell(t *testing.T) {
-	block, err := buildColdBlock("", 1, []frozenSeries{
+	block, err := writeColdBlock(t.TempDir(), 1, []frozenSeries{
 		frozen("synthetic", [][2]string{{"__name__", "up"}, {"pod", "a"}}, [2]int64{10, 20}),
 		frozen("synthetic", [][2]string{{"__name__", "up"}, {"pod", "b"}}, [2]int64{30, 40}),
 	})

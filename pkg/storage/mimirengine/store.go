@@ -229,10 +229,8 @@ type Store struct {
 
 // newStore creates the shards and their chunk files.
 func newStore(chunkDir, tenantID string, shardCount int, logger *slog.Logger) (*Store, error) {
-	if chunkDir != "" {
-		if err := os.RemoveAll(chunkDir); err != nil {
-			return nil, fmt.Errorf("remove chunk directory %s: %w", chunkDir, err)
-		}
+	if err := os.RemoveAll(chunkDir); err != nil {
+		return nil, fmt.Errorf("remove chunk directory %s: %w", chunkDir, err)
 	}
 	shardCount = max(shardCount, 1)
 	shards := make([]*shardState, shardCount)
@@ -276,16 +274,10 @@ func fromShards(tenantID string, shards []*shardState, logger *slog.Logger) *Sto
 }
 
 func shardDir(directory string, shard int) string {
-	if directory == "" {
-		return ""
-	}
 	return filepath.Join(directory, fmt.Sprintf("shard-%03d", shard))
 }
 
 func coldDir(directory string, shard int) string {
-	if directory == "" {
-		return ""
-	}
 	return filepath.Join(directory, "cold", fmt.Sprintf("shard-%03d", shard))
 }
 

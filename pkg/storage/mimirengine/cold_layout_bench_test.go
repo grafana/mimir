@@ -88,7 +88,7 @@ func openTinySelects(b testing.TB, blocks int) *Engine {
 		shard.Lock()
 		shard.createTenant()
 		for id, block := range rows {
-			built, err := buildColdBlock(shard.cold.directory, uint64(id), block)
+			built, err := writeColdBlock(shard.cold.directory, uint64(id), block)
 			require.NoError(b, err)
 			shard.cold.blocks = append(shard.cold.blocks, built)
 		}

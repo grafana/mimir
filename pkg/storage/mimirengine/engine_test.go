@@ -1354,7 +1354,7 @@ func TestEngineHeadGCLocksShardsAgainstTheQueryOrder(t *testing.T) {
 }
 
 func TestStreamedChunksSnapshotBeforeAppend(t *testing.T) {
-	e, err := OpenEngine("", "synthetic", EngineOptions{Shards: 1, OutOfOrderTimeWindowMs: 60_000})
+	e, err := OpenEngine(t.TempDir(), "synthetic", EngineOptions{Shards: 1, OutOfOrderTimeWindowMs: 60_000})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, e.Close()) })
 
@@ -1411,7 +1411,7 @@ func TestStreamedChunksSnapshotBeforeAppend(t *testing.T) {
 }
 
 func TestStreamedChunksOutOfOrder(t *testing.T) {
-	e, err := OpenEngine("", "synthetic", EngineOptions{Shards: 1, OutOfOrderTimeWindowMs: 60_000})
+	e, err := OpenEngine(t.TempDir(), "synthetic", EngineOptions{Shards: 1, OutOfOrderTimeWindowMs: 60_000})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, e.Close()) })
 
@@ -1492,7 +1492,7 @@ func TestStreamedChunksOutOfOrder(t *testing.T) {
 func TestStreamedChunksSurviveTruncation(t *testing.T) {
 	defer func(size int) { chunks.FileSize = size }(chunks.FileSize)
 	chunks.FileSize = 1024
-	e, err := OpenEngine("", "synthetic", EngineOptions{Shards: 1})
+	e, err := OpenEngine(t.TempDir(), "synthetic", EngineOptions{Shards: 1})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, e.Close()) })
 
@@ -1510,7 +1510,7 @@ func TestStreamedChunksSurviveTruncation(t *testing.T) {
 	}
 	rows := benchFrozen(1, 0)
 	rows[0].chunks = chunkListFromMetas(metas)
-	block, err := buildColdBlock("", 1, rows)
+	block, err := writeColdBlock(t.TempDir(), 1, rows)
 	require.NoError(t, err)
 	shard.cold.blocks = []*coldBlock{block}
 

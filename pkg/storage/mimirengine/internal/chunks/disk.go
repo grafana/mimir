@@ -60,16 +60,13 @@ type DiskMapper struct {
 	remove func(path string)
 }
 
-// OpenDiskMapper removes any previous files in directory. Without a directory, chunks use
-// anonymous mappings.
+// OpenDiskMapper removes any previous files in directory.
 func OpenDiskMapper(directory string) (*DiskMapper, error) {
-	if directory != "" {
-		if err := os.RemoveAll(directory); err != nil {
-			return nil, fmt.Errorf("remove chunk directory %s: %w", directory, err)
-		}
-		if err := os.MkdirAll(directory, 0o755); err != nil {
-			return nil, fmt.Errorf("create chunk directory %s: %w", directory, err)
-		}
+	if err := os.RemoveAll(directory); err != nil {
+		return nil, fmt.Errorf("remove chunk directory %s: %w", directory, err)
+	}
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		return nil, fmt.Errorf("create chunk directory %s: %w", directory, err)
 	}
 	return &DiskMapper{directory: directory}, nil
 }
@@ -115,7 +112,7 @@ func ReopenDiskMapper(directory string, files []FileState, nextSequence uint32) 
 	return m, nil
 }
 
-// Directory is where the files are, empty for anonymous mappings.
+// Directory is where the files are.
 func (m *DiskMapper) Directory() string {
 	return m.directory
 }
@@ -261,13 +258,11 @@ func (m *DiskMapper) TruncateRetained(cutoff int64, outOfOrderFrom Ref) error {
 		} else {
 			errs = append(errs, mmap.Unmap(file.data))
 		}
-		if m.directory != "" {
-			path := filepath.Join(m.directory, fileName(m.first+uint32(index)))
-			if m.remove != nil {
-				m.remove(path)
-			} else if err := os.Remove(path); err != nil {
-				errs = append(errs, fmt.Errorf("remove chunk file %s: %w", path, err))
-			}
+		path := filepath.Join(m.directory, fileName(m.first+uint32(index)))
+		if m.remove != nil {
+			m.remove(path)
+		} else if err := os.Remove(path); err != nil {
+			errs = append(errs, fmt.Errorf("remove chunk file %s: %w", path, err))
 		}
 	}
 	// Files leave from the front as they age, so the slice doesn't grow with the process lifetime.
@@ -310,16 +305,7 @@ func (m *DiskMapper) put(sequence uint32, file *chunkFile) {
 
 func (m *DiskMapper) createFile() error {
 	sequence := m.nextSequence
-	var data []byte
-	var err error
-	if m.directory != "" {
-		data, err = mapFile(filepath.Join(m.directory, fileName(sequence)), true)
-	} else {
-		data, err = mmap.Anonymous(FileSize)
-		if err != nil {
-			err = fmt.Errorf("map anonymous chunk file: %w", err)
-		}
-	}
+	data, err := mapFile(filepath.Join(m.directory, fileName(sequence)), true)
 	if err != nil {
 		return err
 	}

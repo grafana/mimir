@@ -581,7 +581,7 @@ func TestMergeAny(t *testing.T) {
 }
 
 func TestHeadLabelNamesFollowNewNames(t *testing.T) {
-	e, err := OpenEngine("", "synthetic", EngineOptions{Shards: 4})
+	e, err := OpenEngine(t.TempDir(), "synthetic", EngineOptions{Shards: 4})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, e.Close()) })
 	want := []string{"__name__"}
@@ -605,7 +605,7 @@ func TestHeadLabelNamesFollowNewNames(t *testing.T) {
 }
 
 func TestShardWalksVisitEveryShardOnce(t *testing.T) {
-	e, err := OpenEngine("", "synthetic", EngineOptions{Shards: 16})
+	e, err := OpenEngine(t.TempDir(), "synthetic", EngineOptions{Shards: 16})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, e.Close()) })
 	app := e.Appender(t.Context())
