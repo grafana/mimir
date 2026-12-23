@@ -3,6 +3,7 @@
 package mimirengine
 
 import (
+	"cmp"
 	"maps"
 	"math"
 	"math/bits"
@@ -304,6 +305,27 @@ func mergeSorted(lists [][]string, limit int) []string {
 		return slices.Clone(result.values)
 	}
 	return result.values
+}
+
+// mergeAny is mergeSorted when any limit of the lists' values will do: it merges only the longest lists it takes to have
+// as many, where the smallest limit values took merging every shard's.
+func mergeAny(lists [][]string, limit int) []string {
+	if limit <= 0 || len(lists) < 2 {
+		return mergeSorted(lists, limit)
+	}
+	lists = slices.Clone(lists)
+	slices.SortStableFunc(lists, func(a, b []string) int { return cmp.Compare(len(b), len(a)) })
+	total, needed := 0, 0
+	for needed < len(lists) && total < limit {
+		total += len(lists[needed])
+		needed++
+	}
+	merged := mergeSorted(lists[:needed], limit)
+	if len(merged) >= limit || needed == len(lists) {
+		return merged
+	}
+	// The lists shared values.
+	return mergeSorted(append(lists[needed:], merged), limit)
 }
 
 // Intermediate unions live only until their parent is merged. Size classes keep

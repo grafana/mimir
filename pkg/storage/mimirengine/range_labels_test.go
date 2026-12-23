@@ -553,3 +553,28 @@ func TestMergeSortedScratch(t *testing.T) {
 	got[0] = "modified"
 	require.NotEqual(t, got[0], want[0])
 }
+
+func TestMergeAny(t *testing.T) {
+	disjoint := [][]string{{"a", "e"}, {"b", "f", "g"}, {}, {"c", "h", "i", "j"}, {"d"}}
+	same := [][]string{{"a", "b", "c"}, {"a", "b", "c"}, {"a", "b", "d"}, {"e"}}
+	for _, lists := range [][][]string{disjoint, same, {{"a", "b"}}, {nil, {}}, {}} {
+		all := mergeSorted(lists, 0)
+		require.Equal(t, all, mergeAny(lists, 0))
+		for limit := 1; limit <= len(all)+1; limit++ {
+			before := make([][]string, len(lists))
+			for i := range lists {
+				before[i] = slices.Clone(lists[i])
+			}
+			got := mergeAny(lists, limit)
+			require.Len(t, got, min(limit, len(all)))
+			require.Subset(t, all, got)
+			require.True(t, slices.IsSorted(got))
+			require.Len(t, slices.Compact(slices.Clone(got)), len(got), "no value twice")
+			if len(got) > 0 {
+				got[0] = "modified"
+			}
+			require.Equal(t, before, lists, "the lists may be cached ones")
+		}
+	}
+	require.Equal(t, []string{"c", "h", "i"}, mergeAny(disjoint, 3), "one list has enough")
+}

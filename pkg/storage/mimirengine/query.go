@@ -1301,10 +1301,10 @@ func (s *Store) LabelValuesLimited(name string, start, end int64, matchers []Lab
 			closed = s.rangeValues(view, sets, name, id, limit)
 		}
 		if !window.head && !window.scans() && len(window.headIdle) == 0 {
-			return mergeSorted(closed, limit), nil
+			return mergeAny(closed, limit), nil
 		}
 	}
-	return mergeSorted(append(s.labelValuesIn(window, name, id, known, compiled, limit), closed...), limit), nil
+	return mergeAny(append(s.labelValuesIn(window, name, id, known, compiled, limit), closed...), limit), nil
 }
 
 // labelValuesIn returns the values of label name, of id when known, of the matching series the window sees, in sorted
