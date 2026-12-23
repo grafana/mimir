@@ -156,19 +156,28 @@ func NewEngineWithCache(opts EngineOpts, metrics *stats.QueryMetrics, planner *Q
 
 // planningStoppedError is the error returned when planning stops because the query was cancelled or timed out.
 //
-// Its message is the one of the error that stopped planning. What it wraps, and so how callers classify it,
-// depends only on the state of the context that planning ran with, and not on the error that stopped
-// planning: callers read the wrapped errors in different orders (Prometheus' HTTP API looks for
+// Prometheus' HTTP API reports any other error from creating a query as invalid input, so the error must be
+// recognisable as a promql.ErrQueryTimeout or a promql.ErrQueryCanceled. Its message is the message of the error
+// that stopped planning.
+//
+// What it wraps depends only on the state of the context that planning ran with, and not on the error that stopped
+// planning. The callers that classify it read the wrapped errors in different orders (Prometheus' HTTP API looks for
 // promql.ErrQueryTimeout and promql.ErrQueryCanceled first, and apierror.TypeForError for the context errors first),
-// and they must reach the same result. Prometheus' HTTP API reports any other error from creating a query as invalid input.
+// and they must reach the same result. They do as long as the context's cause agrees with its error: a cause that
+// matches context.Canceled on a context that timed out would be read differently by the two callers.
+// The causes that Mimir sets on a query's context agree with it.
+//
+// A typed error that the planning pass wrapped together with a context error, such as an *apierror.APIError, is
+// intentionally not reachable with errors.As, because only the message of that error is kept.
 type planningStoppedError struct {
 	// err is the error that stopped planning. Only its message is used.
 	err error
 
-	// cause is the cause of the context's cancellation.
+	// cause is context.Cause of the context. It is the same as ctxErr unless the context was cancelled with a cause.
 	cause error
 
 	// ctxErr is the context's error: context.Canceled or context.DeadlineExceeded.
+	// It is the only field that classification follows.
 	ctxErr error
 
 	// classification is the promql.ErrQueryTimeout or promql.ErrQueryCanceled that matches ctxErr.
@@ -176,9 +185,10 @@ type planningStoppedError struct {
 	classification error
 }
 
-// newPlanningStoppedError returns err as a planningStoppedError if ctx is done and err is the reason why:
-// the context's cause, or a context error (which is what some planning passes return, and what a lower layer
-// can return when it translates the deadline into a cancellation).
+// newPlanningStoppedError returns a planningStoppedError with the message of err if ctx is done and err is the
+// reason why: the context's cause, or a context error (which is what some planning passes return, and what a lower
+// layer can return when it translates the deadline into a cancellation).
+// Whether the planningStoppedError is a timeout or a cancellation depends on ctx.Err(), and not on err.
 // Otherwise it returns err unchanged.
 func newPlanningStoppedError(ctx context.Context, err error) error {
 	ctxErr := ctx.Err()
@@ -193,14 +203,12 @@ func newPlanningStoppedError(ctx context.Context, err error) error {
 		return err
 	}
 
-	stopped := planningStoppedError{err: err, cause: cause, ctxErr: ctxErr}
+	var classification error = promql.ErrQueryCanceled("planning")
 	if errors.Is(ctxErr, context.DeadlineExceeded) {
-		stopped.classification = promql.ErrQueryTimeout("planning")
-	} else {
-		stopped.classification = promql.ErrQueryCanceled("planning")
+		classification = promql.ErrQueryTimeout("planning")
 	}
 
-	return stopped
+	return planningStoppedError{err: err, cause: cause, ctxErr: ctxErr, classification: classification}
 }
 
 func (e planningStoppedError) Error() string { return e.err.Error() }
