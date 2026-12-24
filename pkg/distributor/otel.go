@@ -547,11 +547,19 @@ func applyTranslationHeaders(strategyHeader, suffixesHeader string, limits OTLPH
 
 // toOtlpGRPCHTTPStatus is utilized by the OTLP endpoint.
 func toOtlpGRPCHTTPStatus(pushErr error) (codes.Code, int, bool) {
-	// A body-read timeout classified by wrapParserError is a 408, not a 503:
-	// it must take precedence over the generic deadline handling below.
+	// A body-read failure classified by wrapParserError keeps its HTTP
+	// status (499 or 408), not a 503: it must take precedence over the
+	// generic deadline handling below. The gRPC code must match the HTTP
+	// status: cancellation inferred only from the request context does not
+	// put context.Canceled in the error chain, so it cannot be detected
+	// from pushErr here.
 	var bodyErr requestBodyError
 	if errors.As(pushErr, &bodyErr) {
-		return codes.DeadlineExceeded, bodyErr.HTTPStatusCode(), false
+		grpcCode := codes.DeadlineExceeded
+		if bodyErr.HTTPStatusCode() == statusClientClosedRequest {
+			grpcCode = codes.Canceled
+		}
+		return grpcCode, bodyErr.HTTPStatusCode(), false
 	}
 
 	var distributorErr Error

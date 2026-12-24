@@ -2588,6 +2588,18 @@ func TestHandler_toOtlpGRPCHTTPStatus(t *testing.T) {
 			expectedGRPCStatus: codes.Internal,
 			expectedSoft:       false,
 		},
+		"a canceled body read gets translated into gRPC codes.Canceled and HTTP 499 statuses": {
+			err:                requestBodyError{err: errors.New("read body: unexpected EOF"), statusCode: statusClientClosedRequest},
+			expectedHTTPStatus: statusClientClosedRequest,
+			expectedGRPCStatus: codes.Canceled,
+			expectedSoft:       false,
+		},
+		"a timed out body read gets translated into gRPC codes.DeadlineExceeded and HTTP 408 statuses": {
+			err:                requestBodyError{err: errors.New("read body: i/o timeout"), statusCode: http.StatusRequestTimeout},
+			expectedHTTPStatus: http.StatusRequestTimeout,
+			expectedGRPCStatus: codes.DeadlineExceeded,
+			expectedSoft:       false,
+		},
 		"a replicasDidNotMatchError gets translated into gRPC codes.AlreadyExists and HTTP 202 statuses": {
 			err:                replicasNotMatchErr,
 			expectedHTTPStatus: http.StatusAccepted,
