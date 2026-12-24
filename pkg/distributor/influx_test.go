@@ -163,12 +163,12 @@ func TestInfluxHandleSeriesPush(t *testing.T) {
 			name:         "max batch size violated",
 			url:          "/write",
 			data:         "measurement,t1=v1 f1=2 0123456789",
-			expectedCode: http.StatusBadRequest,
+			expectedCode: http.StatusRequestEntityTooLarge,
 			push: func(t *testing.T) PushFunc {
 				return func(_ context.Context, pushReq *Request) error {
 					req, err := pushReq.WriteRequest()
 					assert.Nil(t, req)
-					assert.Error(t, influxio.ErrReadLimitExceeded)
+					assert.ErrorIs(t, err, influxio.ErrReadLimitExceeded)
 					assert.Equal(t, 0, pushReq.UncompressedBodySize())
 					return err
 				}

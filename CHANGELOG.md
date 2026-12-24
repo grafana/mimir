@@ -39,6 +39,7 @@
 * [BUGFIX] Distributor: Fix label values over the length limit getting a different, inconsistent value when they are shared by multiple series in a Remote Write 2.0 request and `-validation.label-value-length-over-limit-strategy` is set to `truncate` or `drop`. With `truncate`, label values are now truncated at a UTF-8 character boundary. #17673
 * [BUGFIX] Ingester: Fix `cortex_ingester_oldest_unshipped_block_timestamp_seconds` reading 0 when some tenants have shipped all of their blocks while other tenants still have unshipped blocks. #17360
 * [BUGFIX] Ingester: If a crash interrupts deletion of an idle TSDB, the ingester retries cleanup at startup and skips the TSDB if cleanup fails. #17843
+* [BUGFIX] Distributor: Fix remote-write, OTLP and Influx push requests whose body could not be read in time being reported as HTTP 400 Bad Request. A canceled request now returns HTTP 499 and a request body read timeout returns HTTP 408, while malformed payloads still return HTTP 400. #17848
 
 ### Mixin
 

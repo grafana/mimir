@@ -127,10 +127,7 @@ func OTLPHandler(
 			var req mimirpb.PreallocWriteRequest
 			uncompressedSize, err := parser(ctx, r, maxRecvMsgSize, rb, &req, logger)
 			if err != nil {
-				// Check for httpgrpc error, default to client error if parsing failed
-				if _, ok := httpgrpc.HTTPResponseFromError(err); !ok {
-					err = httpgrpc.Error(http.StatusBadRequest, err.Error())
-				}
+				err = wrapParserError(ctx, err)
 
 				rb.CleanUp()
 				return nil, nil, 0, err
@@ -551,6 +548,21 @@ func applyTranslationHeaders(strategyHeader, suffixesHeader string, limits OTLPH
 
 // toOtlpGRPCHTTPStatus is utilized by the OTLP endpoint.
 func toOtlpGRPCHTTPStatus(pushErr error) (codes.Code, int, bool) {
+	// A body-read failure classified by wrapParserError keeps its HTTP
+	// status (499 or 408), not a 503: it must take precedence over the
+	// generic deadline handling below. The gRPC code must match the HTTP
+	// status: cancellation inferred only from the request context does not
+	// put context.Canceled in the error chain, so it cannot be detected
+	// from pushErr here.
+	var bodyErr requestBodyError
+	if errors.As(pushErr, &bodyErr) {
+		grpcCode := codes.DeadlineExceeded
+		if bodyErr.HTTPStatusCode() == statusClientClosedRequest {
+			grpcCode = codes.Canceled
+		}
+		return grpcCode, bodyErr.HTTPStatusCode(), false
+	}
+
 	var distributorErr Error
 	if errors.Is(pushErr, context.DeadlineExceeded) || !errors.As(pushErr, &distributorErr) {
 		return codes.Internal, http.StatusServiceUnavailable, false
