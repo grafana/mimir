@@ -205,27 +205,45 @@ func multiClusterTestOffsetFilePath(t *testing.T) string {
 	return filepath.Join(t.TempDir(), "kafka-offset.json")
 }
 
-func TestMultiClusterPartitionReader_WaitReadConsistencyUntilOffsets_RejectsKafkaClusterCountMismatch(t *testing.T) {
+func TestMultiClusterPartitionReader_WaitReadConsistencyUntilOffsets_KafkaClusterCountMismatch(t *testing.T) {
 	const (
 		readTopic   = "ingest-rc-0"
 		partitionID = int32(0)
+		tenantID    = "user-1"
 	)
 
-	// A reader consuming from 2 Kafka clusters. The clusters don't need to be running: the cluster count
-	// invariant is checked before any cluster interaction.
-	_, clusterAddr := testkafka.CreateCluster(t, partitionID+1, readTopic)
-	clusterConfigs := []KafkaConfig{createTestKafkaConfig(clusterAddr, readTopic), createTestKafkaConfig(clusterAddr, readTopic)}
+	ctx := t.Context()
 
-	reader, err := NewMultiClusterPartitionReader(clusterConfigs, OrderedConsumptionConfig{}, partitionID, "ingester-0", multiClusterTestOffsetFilePath(t), compartments.Config{}, pusherFunc(func(context.Context, *mimirpb.WriteRequest) error { return nil }), log.NewNopLogger(), prometheus.NewPedanticRegistry())
+	// Cluster 0 is empty, and cluster 1 has one record (offset 0).
+	_, addr0 := testkafka.CreateCluster(t, partitionID+1, readTopic)
+	_, addr1 := testkafka.CreateCluster(t, partitionID+1, readTopic)
+	cfg0 := createTestKafkaConfig(addr0, readTopic)
+	cfg1 := createTestKafkaConfig(addr1, readTopic)
+
+	writer1, _ := createTestWriter(t, cfg1)
+	writeReq := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{mockPreallocTimeseries("c1_0")}, Source: mimirpb.API}
+	require.NoError(t, writer1.WriteSync(ctx, readTopic, partitionID, tenantID, writeReq))
+
+	pusher := pusherFunc(func(context.Context, *mimirpb.WriteRequest) error { return nil })
+	reader, err := NewMultiClusterPartitionReader([]KafkaConfig{cfg0, cfg1}, OrderedConsumptionConfig{}, partitionID, "ingester-0", multiClusterTestOffsetFilePath(t), compartments.Config{}, pusher, log.NewNopLogger(), prometheus.NewPedanticRegistry())
 	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(ctx, reader))
+	t.Cleanup(func() { require.NoError(t, services.StopAndAwaitTerminated(context.Background(), reader)) })
 
-	// Fewer offsets than Kafka clusters is an invariant violation.
-	err = reader.WaitReadConsistencyUntilOffsets(context.Background(), kmeta.NewSingleClusterPartitionOffsets(10))
-	require.ErrorContains(t, err, "consumes from 2 Kafka clusters but was given read consistency offsets for 1")
+	t.Run("an offset of a Kafka cluster that the reader doesn't consume is ignored when the partition is empty there", func(t *testing.T) {
+		require.NoError(t, reader.WaitReadConsistencyUntilOffsets(ctx, kmeta.NewMultiClusterPartitionOffsets([]int64{-1, 0, -1})))
+	})
 
-	// More offsets than Kafka clusters is an invariant violation too.
-	err = reader.WaitReadConsistencyUntilOffsets(context.Background(), kmeta.NewMultiClusterPartitionOffsets([]int64{1, 2, 3}))
-	require.ErrorContains(t, err, "consumes from 2 Kafka clusters but was given read consistency offsets for 3")
+	t.Run("an offset of a Kafka cluster that the reader doesn't consume is an error when records were produced there", func(t *testing.T) {
+		err := reader.WaitReadConsistencyUntilOffsets(ctx, kmeta.NewMultiClusterPartitionOffsets([]int64{-1, 0, 5}))
+		require.EqualError(t, err, "the multi-cluster partition reader consumes from 2 Kafka clusters but was given the read consistency offset 5 for write compartment 2")
+	})
+
+	t.Run("a reader without an offset waits for the last produced offset of its Kafka cluster", func(t *testing.T) {
+		// Cluster 1 gets no offset, and its record is consumed, so this returns.
+		require.NoError(t, reader.WaitReadConsistencyUntilOffsets(ctx, kmeta.NewSingleClusterPartitionOffsets(-1)))
+		require.Equal(t, kmeta.NewMultiClusterPartitionOffsets([]int64{-1, 0}), reader.LastSeenOffsets())
+	})
 }
 
 func TestMultiClusterPartitionReader_WaitReadConsistencyUntilOffsets_RoutesOffsetsPerCluster(t *testing.T) {

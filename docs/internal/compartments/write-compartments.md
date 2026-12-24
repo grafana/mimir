@@ -20,6 +20,9 @@ Because series are sharded by read compartment but write requests are spread ran
 compartments, **every write compartment writes to every read compartment's topic**: each
 read-compartment topic exists in every write compartment's Kafka cluster.
 
+The number of write compartments can increase while the cell serves traffic. See
+[Add write compartments](./add-write-compartments.md).
+
 ## Distributors share a single global ring
 
 Distributors do not have a per-write-compartment ring; every distributor in every write compartment
