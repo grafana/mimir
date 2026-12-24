@@ -165,7 +165,9 @@ jobs:
       # Vendoring often changes the upstream PromQL test cases, which then makes the PR fail
       # TestOurUpstreamTestCasesAreInSyncWithUpstream until our copies are re-synced. This re-syncs them before
       # the PR is created, so its first CI run sees them in sync. Disabling cases that then fail is left to
-      # the MQE team, who do it locally (see tools/sync-upstream-promql-tests/README.md).
+      # the MQE team. On main's vendoring PRs they can add a label to have the bot do it (see
+      # disable-failing-upstream-promql-tests.yml), otherwise they do it locally (see
+      # tools/sync-upstream-promql-tests/README.md).
       #
       # This job holds the app token, so the tool is built from this workflow's own commit, with that commit's
       # vendored dependencies. It then runs no code that isn't as trusted as this workflow file: not the target
@@ -174,6 +176,7 @@ jobs:
       - name: Re-sync upstream PromQL test cases
         id: sync
         env:
+          MIMIR_BRANCH: ${{ steps.branch-names.outputs.mimir_branch }}
           MIMIR_SYNC_REPORT: ${{ runner.temp }}/sync-report.md
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           GOTOOLCHAIN: local
@@ -223,7 +226,15 @@ jobs:
             {
               printf "### Upstream PromQL test cases\n\nRe-synced our copies in \`%s\` with the vendored upstream test cases, in a separate commit.\n\n" "$testdata"
               if [ -s "$MIMIR_SYNC_REPORT" ]; then cat "$MIMIR_SYNC_REPORT"; echo; fi
-              printf "If \`TestUpstreamTestCases\` now fails, see [Fixing a failing mimir-prometheus vendoring PR](%s).\n" "$readme"
+              # Only the main branch's vendoring PRs can have failing cases disabled by the bot.
+              if [ "$MIMIR_BRANCH" = main ]; then
+                cat <<'EOF'
+          If `TestUpstreamTestCases` now fails, someone on the MQE team can preview which cases would be disabled with `make disable-failing-upstream-promql-tests MIMIR_SYNC_BASELINE_REF=$(git merge-base HEAD origin/main)` on this branch, and if that is acceptable, add the `run-disable-failing-upstream-promql-tests` label to this PR to have the bot disable them.
+          EOF
+                printf "See [Fixing a failing mimir-prometheus vendoring PR](%s).\n" "$readme"
+              else
+                printf "If \`TestUpstreamTestCases\` now fails, see [Fixing a failing mimir-prometheus vendoring PR](%s).\n" "$readme"
+              fi
             } > "$summary"
           fi
           finish
