@@ -140,26 +140,26 @@ jobs:
         run: |
           mkdir -p /go/src/github.com/grafana/mimir
           ln -s $GITHUB_WORKSPACE/* /go/src/github.com/grafana/mimir
-      - name: Check Mixin
-        run: make BUILD_IN_CONTAINER=false check-mixin
-      - name: Check Mixin Tests
-        run: make BUILD_IN_CONTAINER=false check-mixin-tests
-      - name: Check Mixin with Mimirtool rules check
-        run: make BUILD_IN_CONTAINER=false check-mixin-mimirtool-rules
-      - name: Check Jsonnet Manifests
-        run: make BUILD_IN_CONTAINER=false check-jsonnet-manifests
-      - name: Check Jsonnet Getting Started
-        env:
-          TANKA_BIN: rtk
-          # The runner captures stdout, so enable rendering without a terminal.
-          TANKA_DANGEROUS_ALLOW_REDIRECT: "true"
-        run: make BUILD_IN_CONTAINER=false check-jsonnet-getting-started
-      - name: Check Jsonnet Tests
-        env:
-          TANKA_BIN: rtk
-        run: |
-          make BUILD_IN_CONTAINER=false jsonnet-conftest-test
-          python3 operations/mimir-tests/check-generated.py
+      # Keep checks that write the same generated files in one sequential group.
+      - parallel:
+          - name: Check Mixin
+            run: |
+              make BUILD_IN_CONTAINER=false check-mixin
+              make BUILD_IN_CONTAINER=false check-mixin-tests
+              make BUILD_IN_CONTAINER=false check-mixin-mimirtool-rules
+          - name: Check Jsonnet Manifests and Tests
+            env:
+              TANKA_BIN: rtk
+            run: |
+              make BUILD_IN_CONTAINER=false check-jsonnet-manifests
+              make BUILD_IN_CONTAINER=false jsonnet-conftest-test
+              python3 operations/mimir-tests/check-generated.py
+          - name: Check Jsonnet Getting Started
+            env:
+              TANKA_BIN: rtk
+              # The runner captures stdout, so enable rendering without a terminal.
+              TANKA_DANGEROUS_ALLOW_REDIRECT: "true"
+            run: make BUILD_IN_CONTAINER=false check-jsonnet-getting-started
       - name: Check Rego Policies
         run: |
           make BUILD_IN_CONTAINER=false check-conftest-fmt
