@@ -68,6 +68,12 @@ const (
 	OutOfOrderExternalLabel = "__out_of_order__"
 	// OutOfOrderExternalLabelValue is the value to be used for the OutOfOrderExternalLabel label
 	OutOfOrderExternalLabelValue = "true"
+
+	// BackfillExternalLabel is the external label used to mark blocks uploaded through the block upload API.
+	// Blocks with this label are only compacted with other blocks that have it.
+	BackfillExternalLabel = "__backfill__"
+	// BackfillExternalLabelValue is the value to be used for the BackfillExternalLabel label.
+	BackfillExternalLabelValue = "true"
 )
 
 // Meta describes the a block's meta. It wraps the known TSDB meta structure and

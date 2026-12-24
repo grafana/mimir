@@ -151,6 +151,7 @@ func (c *staticConfigProvider) CompactorBlockUploadVerifyChunks(_ string) bool  
 func (c *staticConfigProvider) CompactorBlockUploadMaxBlockSizeBytes(_ string) int64 {
 	return 0
 }
+func (c *staticConfigProvider) CompactorBlockUploadIsolateBackfill(_ string) bool  { return false }
 func (c *staticConfigProvider) CompactorMaxLookback(_ string) time.Duration        { return 0 }
 func (c *staticConfigProvider) CompactorMaxPerBlockUploadConcurrency(_ string) int { return 0 }
 func (c *staticConfigProvider) S3SSEType(_ string) string                          { return "" }
