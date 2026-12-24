@@ -1620,7 +1620,7 @@ func TestEngineQueryRequestRoundTripperHandler_EvaluationScope(t *testing.T) {
 		load 1s
 			some_metric 0+1x5
 	`)
-	t.Cleanup(func() { storage.Close() })
+	t.Cleanup(func() { require.NoError(t, storage.Close()) })
 
 	opts := streamingpromql.NewTestEngineOpts()
 	planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
