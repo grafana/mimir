@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"go.yaml.in/yaml/v3"
 
+	"github.com/grafana/mimir/pkg/mimirtool/commands/compartment"
 	"github.com/grafana/mimir/pkg/storage/bucket"
 	"github.com/grafana/mimir/pkg/storage/tsdb"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
@@ -32,6 +33,7 @@ import (
 
 type Command struct {
 	bucket              bucket.Config
+	compartment         compartment.Flag
 	userID              string
 	format              string
 	showDeleted         bool
@@ -52,6 +54,7 @@ type Command struct {
 
 func (c *Command) RegisterFlags(f *flag.FlagSet) {
 	c.bucket.RegisterFlags(f)
+	c.compartment.RegisterFlags(f)
 	f.StringVar(&c.userID, "user", "", "The user (tenant) that owns the blocks to be listed")
 	f.StringVar(&c.format, "format", "tabbed", "The format of the output. Must be one of \"tabbed\", \"json\", or \"yaml\"")
 	f.BoolVar(&c.showDeleted, "show-deleted", false, "Show blocks marked for deletion")
@@ -100,7 +103,11 @@ func (c *Command) Run(logger log.Logger) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT)
 	defer cancel()
 
-	bkt, err := bucket.NewClient(ctx, c.bucket, "bucket", logger, nil)
+	bucketCfg, err := c.compartment.ResolveBucket(c.bucket)
+	if err != nil {
+		return err
+	}
+	bkt, err := bucket.NewClient(ctx, bucketCfg, "bucket", logger, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create bucket: %w", err)
 	}
