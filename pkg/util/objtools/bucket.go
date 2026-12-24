@@ -158,6 +158,27 @@ func (c *BucketConfig) validate(descriptor string) error {
 	}
 }
 
+// MapBucketName replaces the bucket (or container) name of the configured backend with the result of fn.
+func (c *BucketConfig) MapBucketName(fn func(name string) (string, error)) error {
+	var name *string
+	switch c.backend {
+	case bucket.Azure:
+		name = &c.azure.ContainerName
+	case bucket.GCS:
+		name = &c.gcs.BucketName
+	case bucket.S3:
+		name = &c.s3.BucketName
+	default:
+		return fmt.Errorf("unknown backend: %v", c.backend)
+	}
+	mapped, err := fn(*name)
+	if err != nil {
+		return err
+	}
+	*name = mapped
+	return nil
+}
+
 func (c *BucketConfig) ToBucket(ctx context.Context) (Bucket, error) {
 	switch c.backend {
 	case bucket.Azure:
@@ -220,6 +241,16 @@ func (c *CopyBucketConfig) Validate() error {
 		return err
 	}
 	return c.destination.validate("destination")
+}
+
+// MapSourceBucketName is like BucketConfig.MapBucketName for the source bucket.
+func (c *CopyBucketConfig) MapSourceBucketName(fn func(name string) (string, error)) error {
+	return c.source.MapBucketName(fn)
+}
+
+// MapDestinationBucketName is like BucketConfig.MapBucketName for the destination bucket.
+func (c *CopyBucketConfig) MapDestinationBucketName(fn func(name string) (string, error)) error {
+	return c.destination.MapBucketName(fn)
 }
 
 // SourceBucket creates and returns only the source bucket.

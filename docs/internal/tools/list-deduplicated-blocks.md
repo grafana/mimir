@@ -22,3 +22,5 @@ And then run:
 ```
 list-deduplicated-blocks -backend=filesystem -filesystem.dir=/tmp/test-bucket -user=tenant
 ```
+
+When compartments are enabled, the blocks bucket name contains the `<read-compartment-id>` placeholder. Use `-compartment=<read compartment ID>` to replace it, and `-bucket-name-mappings` to apply the cluster's `-blocks-storage.bucket-name-mappings`.

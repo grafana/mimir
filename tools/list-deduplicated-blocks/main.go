@@ -27,6 +27,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/grafana/mimir/pkg/compactor"
+	"github.com/grafana/mimir/pkg/mimirtool/commands/compartment"
 	"github.com/grafana/mimir/pkg/storage/bucket"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 	"github.com/grafana/mimir/pkg/util"
@@ -39,6 +40,7 @@ func main() {
 
 	cfg := struct {
 		bucket           bucket.Config
+		compartment      compartment.Flag
 		userID           string
 		showDeleted      bool
 		showLabels       bool
@@ -47,6 +49,7 @@ func main() {
 
 	logger := gokitlog.NewNopLogger()
 	cfg.bucket.RegisterFlags(flag.CommandLine)
+	cfg.compartment.RegisterFlags(flag.CommandLine)
 	flag.StringVar(&cfg.userID, "user", "", "User (tenant)")
 
 	// Parse CLI arguments.
@@ -61,7 +64,11 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT)
 	defer cancel()
 
-	bkt, err := bucket.NewClient(ctx, cfg.bucket, "bucket", logger, nil)
+	bucketCfg, err := cfg.compartment.ResolveBucket(cfg.bucket)
+	if err != nil {
+		log.Fatalln(err)
+	}
+	bkt, err := bucket.NewClient(ctx, bucketCfg, "bucket", logger, nil)
 	if err != nil {
 		log.Fatalln("failed to create bucket:", err)
 	}
