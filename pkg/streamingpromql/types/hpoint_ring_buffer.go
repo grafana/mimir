@@ -28,6 +28,14 @@ type HPointRingBuffer struct {
 	firstIndex               int // Index into 'points' of first point in this buffer.
 	size                     int // Number of points in this buffer.
 	generation               int // Incremented when views of this buffer are invalidated.
+
+	// The range vector selector stats need the equivalent float sample count of all points up to the end of the range
+	// at every step. For a long range, adding up all points at every step costs a lot, so we keep a sum of the first
+	// summedPoints points. The sum is extended lazily, because the caller fills in a point returned by NextPoint after
+	// NextPoint returns. Code must not change the bucket layout of a histogram in place while it is in the buffer,
+	// because the sum would then not match the points in the buffer.
+	summedPoints                    int
+	equivalentFloatSampleCountTotal int64
 }
 
 func NewHPointRingBuffer(memoryConsumptionTracker *limiter.MemoryConsumptionTracker) *HPointRingBuffer {
@@ -37,6 +45,7 @@ func NewHPointRingBuffer(memoryConsumptionTracker *limiter.MemoryConsumptionTrac
 // DiscardPointsAtOrBefore discards all points in this buffer with timestamp less than or equal to t.
 func (b *HPointRingBuffer) DiscardPointsAtOrBefore(t int64) {
 	for b.size > 0 && b.points[b.firstIndex].T <= t {
+		b.removeFirstFromSum()
 		b.generation++
 		b.firstIndex++
 		b.size--
@@ -53,6 +62,7 @@ func (b *HPointRingBuffer) DiscardPointsAtOrBefore(t int64) {
 
 func (b *HPointRingBuffer) RemoveFirst() {
 	if b.size > 0 {
+		b.removeFirstFromSum()
 		b.generation++
 		b.firstIndex++
 		b.size--
@@ -211,6 +221,9 @@ func (b *HPointRingBuffer) Count() int {
 // to the timestamp of the last point in the buffer before further methods
 // are called on this buffer (with the exception of RemoveLastPoint, Reset or Close).
 //
+// The returned point's histogram (HPoint.H) must have its final value before EquivalentFloatSampleCountUntil is
+// called, because EquivalentFloatSampleCountUntil adds the size of each point to a sum only once.
+//
 // This method allows reusing an existing HPoint in this buffer where possible,
 // reducing the number of FloatHistograms allocated.
 func (b *HPointRingBuffer) NextPoint() (*promql.HPoint, error) {
@@ -265,6 +278,11 @@ func (b *HPointRingBuffer) RemoveLastPoint() {
 		panic("There are no points to remove")
 	}
 
+	if b.summedPoints == b.size {
+		b.summedPoints--
+		b.equivalentFloatSampleCountTotal -= EquivalentFloatSampleCount(b.Last().H)
+	}
+
 	b.generation++
 	b.size--
 	if b.size == 0 {
@@ -300,6 +318,8 @@ func (b *HPointRingBuffer) Reset() {
 	b.generation++
 	b.firstIndex = 0
 	b.size = 0
+	b.summedPoints = 0
+	b.equivalentFloatSampleCountTotal = 0
 }
 
 // Release clears the contents of this buffer and releases the underlying point slice.
@@ -329,6 +349,8 @@ func (b *HPointRingBuffer) Use(s []promql.HPoint) error {
 	b.firstIndex = 0
 	b.size = len(s)
 	b.pointsIndexMask = cap(s) - 1
+	b.summedPoints = 0
+	b.equivalentFloatSampleCountTotal = 0
 	return nil
 }
 
@@ -489,20 +511,27 @@ func (v *HPointRingBufferView) EquivalentFloatSampleCount() int64 {
 
 // EquivalentFloatSampleCountUntil returns the number of samples in this buffer with timestamp up to and including maxT.
 func (b *HPointRingBuffer) EquivalentFloatSampleCountUntil(maxT int64) int64 {
-	count := int64(0)
+	for ; b.summedPoints < b.size; b.summedPoints++ {
+		b.equivalentFloatSampleCountTotal += EquivalentFloatSampleCount(b.PointAt(b.summedPoints).H)
+	}
 
-	for i := range b.size {
-		p := b.PointAt(i)
+	// Usually few points are after maxT, so start from the total and remove them.
+	count := b.equivalentFloatSampleCountTotal
 
-		if p.T > maxT {
-			// We've reached the end of the range we need to search.
-			break
-		}
-
-		count += EquivalentFloatSampleCount(p.H)
+	for i := b.size - 1; i >= 0 && b.PointAt(i).T > maxT; i-- {
+		count -= EquivalentFloatSampleCount(b.PointAt(i).H)
 	}
 
 	return count
+}
+
+// removeFirstFromSum removes the first point from the sum used by EquivalentFloatSampleCountUntil.
+// Call it before the first point is removed from the buffer.
+func (b *HPointRingBuffer) removeFirstFromSum() {
+	if b.summedPoints > 0 {
+		b.summedPoints--
+		b.equivalentFloatSampleCountTotal -= EquivalentFloatSampleCount(b.points[b.firstIndex].H)
+	}
 }
 
 // EquivalentFloatSampleCountBetween returns the number of samples in this buffer with timestamp after minT and up to and including maxT.
