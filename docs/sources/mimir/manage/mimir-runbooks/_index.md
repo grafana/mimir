@@ -3470,6 +3470,7 @@ Common **causes**:
 - Prometheus relabelling has been configured and it causes series to clash after the relabelling. Check the error message for information about which series has received a sample out of order.
 - A Prometheus instance was restarted, and it pushed all data from its Write-Ahead Log to remote write upon restart, some of which has already been pushed and ingested. This is normal and can be ignored.
 - Prometheus and Mimir have the same recording rule, which generates the exact same series in both places and causes either the remote write or the rule evaluation to fail randomly, depending on timing.
+- A pod restarted, for example during a rollout, and its scrape target came back within a couple of scrape intervals. Prometheus and Alloy then send a staleness marker with an older timestamp than the samples from the new scrape. These rejected markers are counted with the reason `sample-out-of-order-stale-marker` instead of `sample-out-of-order`. Refer to [Samples discarded with reason sample-out-of-order-stale-marker](#samples-discarded-with-reason-sample-out-of-order-stale-marker).
 
 {{< admonition type="note" >}}
 You can learn more about out of order samples in Prometheus, in the blog post [Debugging out of order samples](https://www.robustperception.io/debugging-out-of-order-samples/).
@@ -4172,6 +4173,12 @@ Possible reasons for this are:
 - With OTLP start times or created timestamps, Mimir writes a synthetic zero sample at a series' start timestamp. If the series already has a sample there, the zero is dropped and can be counted with this reason even though the client never sent it, so a small reconciliation gap against received samples is expected for such tenants.
 
 These discards are harmless because the sample's value is already stored. A sustained high rate indicates duplicated client traffic that is wasting write-path resources.
+
+## Samples discarded with reason sample-out-of-order-stale-marker
+
+This means a staleness marker was rejected because a sample with a more recent timestamp was already ingested for the same series. The client receives the same `err-mimir-sample-out-of-order` error as for other out-of-order samples, but the number of occurrences is recorded in the `cortex_discarded_samples_total` metric with the label `reason="sample-out-of-order-stale-marker"`.
+
+Prometheus and Alloy scrape loops send these markers out of order when a target disappears and comes back within a couple of scrape intervals, for example during a pod restart or a readiness flap. Rejecting them is harmless: the series already has newer samples, so no measurement is lost. You can leave this reason out of alerts on discarded samples.
 
 ## Investigating query evaluation issues
 

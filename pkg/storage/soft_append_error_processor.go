@@ -5,6 +5,7 @@ package storage
 import (
 	"github.com/pkg/errors"
 	"github.com/prometheus/prometheus/model/histogram"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/storage"
 
 	"github.com/grafana/mimir/pkg/mimirpb"
@@ -19,6 +20,7 @@ type SoftAppendErrorProcessor struct {
 	commonCallback                 func()
 	errOutOfBounds                 func(int64, []mimirpb.LabelAdapter)
 	errOutOfOrderSample            func(int64, []mimirpb.LabelAdapter)
+	errOutOfOrderStaleMarker       func(int64, []mimirpb.LabelAdapter)
 	errTooOldSample                func(int64, []mimirpb.LabelAdapter)
 	sampleTooFarInFuture           func(int64, []mimirpb.LabelAdapter)
 	errDuplicateSampleForTimestamp func(string, int64, []mimirpb.LabelAdapter)
@@ -33,6 +35,7 @@ func NewSoftAppendErrorProcessor(
 	commonCallback func(),
 	errOutOfBounds func(int64, []mimirpb.LabelAdapter),
 	errOutOfOrderSample func(int64, []mimirpb.LabelAdapter),
+	errOutOfOrderStaleMarker func(int64, []mimirpb.LabelAdapter),
 	errTooOldSample func(int64, []mimirpb.LabelAdapter),
 	sampleTooFarInFuture func(int64, []mimirpb.LabelAdapter),
 	errDuplicateSampleForTimestamp func(string, int64, []mimirpb.LabelAdapter),
@@ -45,6 +48,7 @@ func NewSoftAppendErrorProcessor(
 		commonCallback:                 commonCallback,
 		errOutOfBounds:                 errOutOfBounds,
 		errOutOfOrderSample:            errOutOfOrderSample,
+		errOutOfOrderStaleMarker:       errOutOfOrderStaleMarker,
 		errTooOldSample:                errTooOldSample,
 		sampleTooFarInFuture:           sampleTooFarInFuture,
 		errDuplicateSampleForTimestamp: errDuplicateSampleForTimestamp,
@@ -53,6 +57,18 @@ func NewSoftAppendErrorProcessor(
 		errHistogram:                   errHistogram,
 		errLabelsNotSorted:             errLabelsNotSorted,
 	}
+}
+
+// ProcessSampleErr is like ProcessErr, for a sample whose value (the sum for a native histogram) is v.
+// A stale marker rejected as out of order goes to its own callback, because scrape loops send them
+// out of order when a target goes away and comes back quickly.
+func (e *SoftAppendErrorProcessor) ProcessSampleErr(err error, ts int64, v float64, labels []mimirpb.LabelAdapter) bool {
+	if value.IsStaleNaN(v) && errors.Is(err, storage.ErrOutOfOrderSample) {
+		e.commonCallback()
+		e.errOutOfOrderStaleMarker(ts, labels)
+		return true
+	}
+	return e.ProcessErr(err, ts, labels)
 }
 
 // ProcessErr returns true if the err is a soft append error and calls appropriate callback function.

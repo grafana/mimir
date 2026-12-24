@@ -523,36 +523,39 @@ func (m *ingesterMetrics) resetForcedCompactions() {
 }
 
 type discardedMetrics struct {
-	sampleTimestampTooOld  *prometheus.CounterVec
-	sampleOutOfOrder       *prometheus.CounterVec
-	sampleTooOld           *prometheus.CounterVec
-	sampleTooFarInFuture   *prometheus.CounterVec
-	newValueForTimestamp   *prometheus.CounterVec
-	sameValueForTimestamp  *prometheus.CounterVec
-	perUserSeriesLimit     *prometheus.CounterVec
-	perMetricSeriesLimit   *prometheus.CounterVec
-	invalidNativeHistogram *prometheus.CounterVec
-	labelsNotSorted        *prometheus.CounterVec
+	sampleTimestampTooOld       *prometheus.CounterVec
+	sampleOutOfOrder            *prometheus.CounterVec
+	sampleOutOfOrderStaleMarker *prometheus.CounterVec
+	sampleTooOld                *prometheus.CounterVec
+	sampleTooFarInFuture        *prometheus.CounterVec
+	newValueForTimestamp        *prometheus.CounterVec
+	sameValueForTimestamp       *prometheus.CounterVec
+	perUserSeriesLimit          *prometheus.CounterVec
+	perMetricSeriesLimit        *prometheus.CounterVec
+	invalidNativeHistogram      *prometheus.CounterVec
+	labelsNotSorted             *prometheus.CounterVec
 }
 
 func newDiscardedMetrics(r prometheus.Registerer) *discardedMetrics {
 	return &discardedMetrics{
-		sampleTimestampTooOld:  validation.DiscardedSamplesCounter(r, reasonSampleTimestampTooOld),
-		sampleOutOfOrder:       validation.DiscardedSamplesCounter(r, reasonSampleOutOfOrder),
-		sampleTooOld:           validation.DiscardedSamplesCounter(r, reasonSampleTooOld),
-		sampleTooFarInFuture:   validation.DiscardedSamplesCounter(r, reasonSampleTooFarInFuture),
-		newValueForTimestamp:   validation.DiscardedSamplesCounter(r, reasonNewValueForTimestamp),
-		sameValueForTimestamp:  validation.DiscardedSamplesCounter(r, reasonSameValueForTimestamp),
-		perUserSeriesLimit:     validation.DiscardedSamplesCounter(r, reasonPerUserSeriesLimit),
-		perMetricSeriesLimit:   validation.DiscardedSamplesCounter(r, reasonPerMetricSeriesLimit),
-		invalidNativeHistogram: validation.DiscardedSamplesCounter(r, reasonInvalidNativeHistogram),
-		labelsNotSorted:        validation.DiscardedSamplesCounter(r, reasonLabelsNotSorted),
+		sampleTimestampTooOld:       validation.DiscardedSamplesCounter(r, reasonSampleTimestampTooOld),
+		sampleOutOfOrder:            validation.DiscardedSamplesCounter(r, reasonSampleOutOfOrder),
+		sampleOutOfOrderStaleMarker: validation.DiscardedSamplesCounter(r, reasonSampleOutOfOrderStaleMarker),
+		sampleTooOld:                validation.DiscardedSamplesCounter(r, reasonSampleTooOld),
+		sampleTooFarInFuture:        validation.DiscardedSamplesCounter(r, reasonSampleTooFarInFuture),
+		newValueForTimestamp:        validation.DiscardedSamplesCounter(r, reasonNewValueForTimestamp),
+		sameValueForTimestamp:       validation.DiscardedSamplesCounter(r, reasonSameValueForTimestamp),
+		perUserSeriesLimit:          validation.DiscardedSamplesCounter(r, reasonPerUserSeriesLimit),
+		perMetricSeriesLimit:        validation.DiscardedSamplesCounter(r, reasonPerMetricSeriesLimit),
+		invalidNativeHistogram:      validation.DiscardedSamplesCounter(r, reasonInvalidNativeHistogram),
+		labelsNotSorted:             validation.DiscardedSamplesCounter(r, reasonLabelsNotSorted),
 	}
 }
 
 func (m *discardedMetrics) DeletePartialMatch(filter prometheus.Labels) {
 	m.sampleTimestampTooOld.DeletePartialMatch(filter)
 	m.sampleOutOfOrder.DeletePartialMatch(filter)
+	m.sampleOutOfOrderStaleMarker.DeletePartialMatch(filter)
 	m.sampleTooOld.DeletePartialMatch(filter)
 	m.sampleTooFarInFuture.DeletePartialMatch(filter)
 	m.newValueForTimestamp.DeletePartialMatch(filter)
@@ -566,6 +569,7 @@ func (m *discardedMetrics) DeletePartialMatch(filter prometheus.Labels) {
 func (m *discardedMetrics) DeleteLabelValues(userID string, group string) {
 	m.sampleTimestampTooOld.DeleteLabelValues(userID, group)
 	m.sampleOutOfOrder.DeleteLabelValues(userID, group)
+	m.sampleOutOfOrderStaleMarker.DeleteLabelValues(userID, group)
 	m.sampleTooOld.DeleteLabelValues(userID, group)
 	m.sampleTooFarInFuture.DeleteLabelValues(userID, group)
 	m.newValueForTimestamp.DeleteLabelValues(userID, group)
