@@ -259,7 +259,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
                 ) / 4)
                   /
                 avg by (%(alert_aggregation_labels)s) (
-                  memcached_limit_bytes{job=~".+/memcached"}
+                  memcached_limit_bytes{job=~"%(scaling_memcached_job_regex)s"}
                 )
               )
             ||| % _config,

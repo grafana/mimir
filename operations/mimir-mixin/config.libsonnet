@@ -289,6 +289,9 @@
       ingester: 'ingester',
       memcached: 'memcached',
     },
+    // Job label regex of the memcached instances in the memcached scaling rule. The Helm chart sets the
+    // job label to '<namespace>/chunks-cache', so use '.+/chunks-cache' there.
+    scaling_memcached_job_regex: '.+/memcached',
 
     // Whether alerts for experimental ingest storage are enabled.
     ingest_storage_enabled: true,

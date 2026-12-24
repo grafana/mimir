@@ -44,7 +44,7 @@
 * [FEATURE] Alerts: Add `MimirInconsistentCompartmentEpochs`, firing when Mimir instances in the same cluster export different `cortex_compartments_epochs_hash` values after a change of the compartment epochs has propagated. #17691 #17739
 * [ENHANCEMENT] Dashboards: Add the "Slab 2 age per pod" panel to the "Query-frontend – memcached-cardinality" row of the "Mimir / Queries" dashboard. The panel shows the age in seconds of the oldest item in slab class 2 of each memcached-cardinality instance. Use it to monitor how long the cache keeps cardinality estimates. #17677
 * [ENHANCEMENT] Dashboards: Add the experimental `/api/v1/search/metadata` endpoint to the "Overview" per-endpoint query breakdown. #17613
-* [ENHANCEMENT] Recording rules: Add `scaling_deployment_names` to set the `deployment` label of the `required_replicas` scaling rules, so the "Mimir / Scaling" dashboard shows all scaling reasons when workloads have non-default names, such as with the Helm chart. #17850
+* [ENHANCEMENT] Recording rules: Add `scaling_deployment_names` and `scaling_memcached_job_regex` to set the `deployment` label and the memcached job matcher of the `required_replicas` scaling rules, so the "Mimir / Scaling" dashboard shows all scaling reasons when workloads have non-default names, such as with the Helm chart. The Helm chart option `metaMonitoring.prometheusRule.mimirRules` loads the precompiled rules, which use the default names, so to use other names build the mixin from source with your config. #17850
 
 ### Jsonnet
 
