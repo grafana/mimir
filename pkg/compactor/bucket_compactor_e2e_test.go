@@ -485,6 +485,14 @@ func TestGroupCompactE2E(t *testing.T) {
 }
 
 func TestGroupCompactE2E_PreemptiveNoCompactMarker(t *testing.T) {
+	for _, version := range []int{index.FormatV2, index.FormatV4} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			testPreemptiveNoCompactMarker(t, version)
+		})
+	}
+}
+
+func testPreemptiveNoCompactMarker(t *testing.T, version int) {
 	foreachStore(t, func(t *testing.T, bkt objstore.Bucket) {
 		// Use bucket with global markers to make sure that our custom filters work correctly.
 		bkt = block.BucketWithGlobalMarkers(bkt)
@@ -507,7 +515,7 @@ func TestGroupCompactE2E_PreemptiveNoCompactMarker(t *testing.T) {
 		sy, err := newMetaSyncer(nil, nil, bkt, metaFetcher, duplicateBlocksFilter, blocksMarkedForDeletion)
 		require.NoError(t, err)
 
-		comp, err := tsdb.NewLeveledCompactor(ctx, nil, promslog.NewNopLogger(), []int64{1000, 3000}, nil, nil)
+		comp, err := tsdb.NewLeveledCompactorWithOptions(ctx, nil, promslog.NewNopLogger(), []int64{1000, 3000}, nil, tsdb.LeveledCompactorOptions{IndexFormatVersion: version})
 		require.NoError(t, err)
 
 		extLabels := labels.FromStrings("e1", "1")
@@ -540,10 +548,15 @@ func TestGroupCompactE2E_PreemptiveNoCompactMarker(t *testing.T) {
 			},
 		})
 
-		// First compaction produces a merged L2 block [0, 3000), preemptively marked as no-compact.
+		// First compaction produces a merged L2 block [0, 3000).
 		require.NoError(t, bComp.Compact(ctx, sy, 0))
 
-		assert.Equal(t, 1.0, promtest.ToFloat64(metrics.groupCompactionRunsCompleted))
+		require.Equal(t, 1.0, promtest.ToFloat64(metrics.groupCompactionRunsCompleted))
+		if version == index.FormatV4 {
+			// The V2 symbol table limit does not apply to a V4 output block.
+			require.Zero(t, promtest.ToFloat64(metrics.blocksMarkedForNoCompact.WithLabelValues(string(block.PreemptiveNoCompactReason))))
+			return
+		}
 		assert.Equal(t, 1.0, promtest.ToFloat64(metrics.blocksMarkedForNoCompact.WithLabelValues(string(block.PreemptiveNoCompactReason))))
 		assert.Equal(t, 1.0, promtest.ToFloat64(metrics.blocksMarkedForNoCompactByLevel.WithLabelValues(string(block.PreemptiveNoCompactReason), "2")))
 

@@ -35,7 +35,7 @@ import (
 )
 
 var (
-	SupportedIndexFormats = []int{index.FormatV2}
+	SupportedIndexFormats = []int{index.FormatV2, index.FormatV4}
 )
 
 // VerifyBlock does a full run over a block index and chunk data and verifies that they fulfill the order invariants.
@@ -81,7 +81,7 @@ type HealthStats struct {
 
 // UnsupportedIndexFormat returns an error if the stats indicate this TSDB block uses
 // an index format that isn't supported by the read path (store-gateways use a custom
-// implementation of TSDB index parsing code, to avoid mmap, which only supports v2).
+// implementation of TSDB index parsing code to avoid mmap).
 func (i HealthStats) UnsupportedIndexFormat() error {
 	if !slices.Contains(SupportedIndexFormats, i.IndexFormat) {
 		return fmt.Errorf("index uses format %d which is not supported (%v are supported)", i.IndexFormat, SupportedIndexFormats)
@@ -189,9 +189,25 @@ func GatherBlockHealthStats(ctx context.Context, logger log.Logger, blockDir str
 	defer runutil.CloseWithErrCapture(&err, r, "gather index issue file reader")
 
 	stats.IndexFormat = r.Version()
+	if stats.IndexFormat == index.FormatV4 {
+		// V4 checks each postings-offset page on first use. The all-postings lookup
+		// below only visits its own page. Walk every label's pages without decoding
+		// or retaining the individual postings lists.
+		names, err := r.LabelNames(ctx)
+		if err != nil {
+			return stats, errors.Wrap(err, "get label names")
+		}
+		for _, name := range names {
+			p := r.PostingsForLabelMatching(ctx, name, func(string) bool { return false })
+			p.Next()
+			if err := p.Err(); err != nil {
+				return stats, errors.Wrapf(err, "verify postings offsets for label %q", name)
+			}
+		}
+	}
 
 	// NOTE: we can't use Reader.SymbolTableSize() here because it returns in-memory sampled offsets table size.
-	// For the HealthStats use-cases we need the on-disk symbol table size, which is limited to 4 GiB (MaxUint32).
+	// For the HealthStats use-cases we need the on-disk symbol table size.
 	stats.SymbolTableSize, err = readIndexSymbolTableSize(indexFn)
 	if err != nil {
 		return stats, errors.Wrap(err, "read symbol table size")

@@ -349,6 +349,7 @@ func (b *TSDBBuilder) newTSDB(tenant tsdbTenant) (*userTSDB, error) {
 		IsolationDisabled:                    true,
 		EnableOverlappingCompaction:          false,                                                // Always false since Mimir only uploads lvl 1 compacted blocks
 		OutOfOrderTimeWindow:                 b.limits.OutOfOrderTimeWindow(userID).Milliseconds(), // The unit must be same as our timestamps.
+		IndexFormatVersion:                   b.limits.IndexFormatVersion(userID),                  // Evaluated when the tenant TSDB opens.
 		FloatChunkEncoding:                   b.limits.FloatChunkEncoding(userID),                  // Evaluated once at creation; no dynamic reload unlike the ingester.
 		EnableHistogramSTEncoding:            b.limits.HistogramSTEncodingEnabled(userID),
 		OutOfOrderCapMax:                     int64(b.cfg.BlocksStorage.TSDB.OutOfOrderCapacityMax),
@@ -705,7 +706,7 @@ func (b *TSDBBuilder) buildSparseIndexHeader(ctx context.Context, dbDir string, 
 		return fmt.Errorf("failed to build and write to disk in protobuf format: %w", err)
 	}
 
-	level.Info(ll).Log("msg", "built and wrote sparse index-header to disk in protobuf format",
+	level.Info(ll).Log("msg", "prepared index metadata for upload",
 		"elapsed", time.Since(start),
 	)
 	return nil
