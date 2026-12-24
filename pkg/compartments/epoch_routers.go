@@ -9,8 +9,9 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-// EpochRouters holds a Router for each compartment epoch, to find the read compartments of the
-// compartment epochs that the time range of a query overlaps.
+// EpochRouters holds a Router for each compartment epoch. It finds the read compartments of the
+// compartment epochs that the time range of a query overlaps, and the Router and the time range of the
+// compartment epoch of a sample timestamp.
 type EpochRouters struct {
 	epochs []routerWithStart
 }
@@ -59,6 +60,29 @@ func (r *EpochRouters) CompartmentsForMatchers(userID string, minT, maxT int64, 
 		}
 	}
 	return compartments
+}
+
+// RouterAt returns the Router of the compartment epoch that contains the timestamp t, in
+// milliseconds. It returns the same Router for all the timestamps of a compartment epoch.
+func (r *EpochRouters) RouterAt(t int64) *Router {
+	return r.epochs[r.epochAt(t)].router
+}
+
+// EpochTimeRangeAt returns the earliest and the latest timestamp, in milliseconds, of the compartment
+// epoch that contains the timestamp t. The first compartment epoch starts at math.MinInt64, and the
+// last compartment epoch ends at math.MaxInt64.
+func (r *EpochRouters) EpochTimeRangeAt(t int64) (minT, maxT int64) {
+	i := r.epochAt(t)
+	minT, maxT = r.epochs[i].start, math.MaxInt64
+	if i+1 < len(r.epochs) {
+		maxT = r.epochs[i+1].start - 1
+	}
+	return minT, maxT
+}
+
+// NumEpochs returns the number of compartment epochs. It is at least 1.
+func (r *EpochRouters) NumEpochs() int {
+	return len(r.epochs)
 }
 
 // epochAt returns the index of the compartment epoch that contains the timestamp t, in milliseconds.

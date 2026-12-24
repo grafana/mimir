@@ -242,7 +242,7 @@ func NewBlocksStoreQueryable(
 		if compartmentsCfg.Read.NumCompartments != len(stores) {
 			return nil, errors.Errorf("blocks storage queryable has %d compartments but compartments read.num-compartments is %d", len(stores), compartmentsCfg.Read.NumCompartments)
 		}
-		routers = compartmentsCfg.QueryRouters()
+		routers = compartmentsCfg.Routers()
 	}
 
 	subservices := make([]services.Service, 0, len(stores)*2+1)

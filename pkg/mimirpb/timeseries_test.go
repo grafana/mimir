@@ -673,6 +673,56 @@ func TestPreallocTimeseries_ResizeExemplars(t *testing.T) {
 	})
 }
 
+func TestPreallocTimeseries_DeleteExemplarByMovingLast(t *testing.T) {
+	newExemplar := func(traceID string, timestampMs int64) Exemplar {
+		return Exemplar{Labels: []LabelAdapter{{Name: "trace_id", Value: traceID}}, Value: 1, TimestampMs: timestampMs}
+	}
+	newTimeseries := func() PreallocTimeseries {
+		return PreallocTimeseries{
+			TimeSeries:     &TimeSeries{Exemplars: []Exemplar{newExemplar("1", 1), newExemplar("2", 2), newExemplar("3", 3)}},
+			marshalledData: []byte{1, 2, 3},
+		}
+	}
+
+	testCases := map[string]struct {
+		index             int
+		expectedExemplars []Exemplar
+	}{
+		"should move the last exemplar when another exemplar is deleted": {
+			index:             0,
+			expectedExemplars: []Exemplar{newExemplar("3", 3), newExemplar("2", 2)},
+		},
+		"should only shorten the slice when the last exemplar is deleted": {
+			index:             2,
+			expectedExemplars: []Exemplar{newExemplar("1", 1), newExemplar("2", 2)},
+		},
+	}
+	for testName, testData := range testCases {
+		t.Run(testName, func(t *testing.T) {
+			p := newTimeseries()
+			p.DeleteExemplarByMovingLast(testData.index)
+
+			assert.Equal(t, testData.expectedExemplars, p.Exemplars)
+			assert.Nil(t, p.marshalledData)
+
+			// The removed slot must not keep a reference to the labels of an exemplar.
+			assert.Equal(t, Exemplar{}, p.Exemplars[:3][2])
+		})
+	}
+
+	t.Run("should not mix up the exemplar labels of a later deep copy into the same timeseries", func(t *testing.T) {
+		// Clear the timeseries like when it returns to the pool, which keeps the slice of exemplars.
+		dst := newTimeseries()
+		dst.DeleteExemplarByMovingLast(0)
+		dst.ClearExemplars()
+
+		src := PreallocTimeseries{TimeSeries: &TimeSeries{Exemplars: []Exemplar{newExemplar("4", 4), newExemplar("5", 5), newExemplar("6", 6)}}}
+		dst = DeepCopyTimeseries(dst, src, true, true)
+
+		assert.Equal(t, src.Exemplars, dst.Exemplars)
+	})
+}
+
 func BenchmarkPreallocTimeseries_SortLabelsIfNeeded(b *testing.B) {
 	bcs := []int{10, 40, 100}
 

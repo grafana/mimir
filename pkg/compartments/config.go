@@ -45,10 +45,10 @@ type Config struct {
 	EpochRoutersFn func() *EpochRouters `yaml:"-"`
 }
 
-// QueryRouters returns a function that returns the routers for queries: the routers of the
+// Routers returns a function that returns the routers for writes and queries: the routers of the
 // compartment epochs, or when there are no compartment epochs, a router for read.num-compartments at
 // all times.
-func (cfg Config) QueryRouters() func() *EpochRouters {
+func (cfg Config) Routers() func() *EpochRouters {
 	epochRoutersFn := cfg.EpochRoutersFn
 	static := NewEpochRouters(Epochs{{Type: EpochTypeStatic, ReadCompartments: cfg.Read.NumCompartments}})
 	return func() *EpochRouters {
