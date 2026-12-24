@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/ring"
+	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -79,6 +80,9 @@ type tenantEngine interface {
 	// Evict persists selected series before removing them from the head.
 	Evict(ctx context.Context, refs []storage.SeriesRef) error
 
+	// BlockIDs returns the ULIDs of persisted local blocks in sorted order.
+	BlockIDs() []ulid.ULID
+
 	BlockShippingEnabled() bool
 	// The caller must prevent idle close while ShipBlocks uses the local data.
 	ShipBlocks(ctx context.Context)
@@ -112,6 +116,7 @@ type ingestContext struct {
 	stats              *pushStats
 	errProcessor       *mimir_storage.SoftAppendErrorProcessor
 	updateFirstPartial func(sampler *util_log.Sampler, errFn softErrorFunction)
+	idleState          *idleTSDBStateTracker
 	isOTLP             bool
 }
 

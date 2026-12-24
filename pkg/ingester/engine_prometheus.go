@@ -66,6 +66,9 @@ func (f prometheusEngineFactory) open(opts tenantEngineOpenOptions) (tenantEngin
 
 	db.DisableCompactions() // The ingester schedules compaction across tenants.
 	engine.db = db
+	if userDB.idleState != nil {
+		userDB.idleState.recover(db)
+	}
 
 	level.Info(opts.logger).Log("msg", "Running compaction after WAL replay")
 	// Finish initialization even if the request that opened the tenant is canceled.
@@ -261,6 +264,15 @@ func (e *prometheusEngine) Ingest(ctx *ingestContext, timeseries []mimirpb.Preal
 		"failedExemplarsCount", stats.failedExemplarsCount,
 	)
 
+	if ctx.idleState != nil && (stats.succeededSamplesCount > 0 || stats.succeededExemplarsCount > 0) {
+		if err := ctx.idleState.activate(); err != nil {
+			if rollbackErr := app.Rollback(); rollbackErr != nil {
+				level.Warn(i.logger).Log("msg", "failed to rollback appender on idle state persistence error", "user", userID, "err", rollbackErr)
+			}
+			return err
+		}
+	}
+
 	startCommit := time.Now()
 	if err := app.Commit(); err != nil {
 		return err
@@ -356,6 +368,10 @@ func (e *prometheusEngine) blocksToDelete(blocks []*tsdb.Block) map[ulid.ULID]st
 	}
 
 	return result
+}
+
+func (e *prometheusEngine) BlockIDs() []ulid.ULID {
+	return idleTSDBBlockIDs(e.db)
 }
 
 func (e *prometheusEngine) BlockShippingEnabled() bool {
