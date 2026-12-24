@@ -459,24 +459,22 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -blocks-storage.bucket-store.chunks-cache.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
-  -blocks-storage.bucket-store.chunks-cache.memcached.async-buffer-batch-enabled
-    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -blocks-storage.bucket-store.chunks-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -blocks-storage.bucket-store.chunks-cache.memcached.free-list-stripes int
     	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -blocks-storage.bucket-store.chunks-cache.memcached.max-async-buffer-batch-age duration
-    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+    	Max age of items to batch before flushing. (default 1s)
   -blocks-storage.bucket-store.chunks-cache.memcached.max-async-buffer-batch-items int
-    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+    	Number of items to batch before flushing. (default 1024)
   -blocks-storage.bucket-store.chunks-cache.memcached.max-async-buffer-batch-size int
-    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+    	Size of items to batch before flushing. (default 16777216)
   -blocks-storage.bucket-store.chunks-cache.memcached.max-async-buffer-server-batch-size int
-    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
+    	Number of items within a batch to write to a server in a single network operation. (default 32)
   -blocks-storage.bucket-store.chunks-cache.memcached.max-async-buffer-size int
-    	The maximum number of enqueued asynchronous operations allowed. (default 25000)
+    	The maximum number of batches of multiple items that can be queued. (default 128)
   -blocks-storage.bucket-store.chunks-cache.memcached.max-async-concurrency int
-    	The maximum number of concurrent asynchronous operations can occur. (default 50)
+    	The maximum number of concurrent asynchronous set operations can occur. (default 16)
   -blocks-storage.bucket-store.chunks-cache.memcached.max-get-multi-batch-size int
     	The maximum number of keys a single underlying get operation should run. If more keys are specified, internally keys are split into multiple batches and fetched concurrently, honoring the max concurrency. If set to 0, the max batch size is unlimited. (default 100)
   -blocks-storage.bucket-store.chunks-cache.memcached.max-get-multi-concurrency int
@@ -485,8 +483,6 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -blocks-storage.bucket-store.chunks-cache.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
-  -blocks-storage.bucket-store.chunks-cache.memcached.max-queued-batches int
-    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -blocks-storage.bucket-store.chunks-cache.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -blocks-storage.bucket-store.chunks-cache.memcached.timeout duration
@@ -525,24 +521,22 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -blocks-storage.bucket-store.index-cache.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
-  -blocks-storage.bucket-store.index-cache.memcached.async-buffer-batch-enabled
-    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -blocks-storage.bucket-store.index-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -blocks-storage.bucket-store.index-cache.memcached.free-list-stripes int
     	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-batch-age duration
-    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+    	Max age of items to batch before flushing. (default 1s)
   -blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-batch-items int
-    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+    	Number of items to batch before flushing. (default 1024)
   -blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-batch-size int
-    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+    	Size of items to batch before flushing. (default 16777216)
   -blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-server-batch-size int
-    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
+    	Number of items within a batch to write to a server in a single network operation. (default 32)
   -blocks-storage.bucket-store.index-cache.memcached.max-async-buffer-size int
-    	The maximum number of enqueued asynchronous operations allowed. (default 25000)
+    	The maximum number of batches of multiple items that can be queued. (default 128)
   -blocks-storage.bucket-store.index-cache.memcached.max-async-concurrency int
-    	The maximum number of concurrent asynchronous operations can occur. (default 50)
+    	The maximum number of concurrent asynchronous set operations can occur. (default 16)
   -blocks-storage.bucket-store.index-cache.memcached.max-get-multi-batch-size int
     	The maximum number of keys a single underlying get operation should run. If more keys are specified, internally keys are split into multiple batches and fetched concurrently, honoring the max concurrency. If set to 0, the max batch size is unlimited. (default 100)
   -blocks-storage.bucket-store.index-cache.memcached.max-get-multi-concurrency int
@@ -551,8 +545,6 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -blocks-storage.bucket-store.index-cache.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
-  -blocks-storage.bucket-store.index-cache.memcached.max-queued-batches int
-    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -blocks-storage.bucket-store.index-cache.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -blocks-storage.bucket-store.index-cache.memcached.timeout duration
@@ -587,24 +579,22 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -blocks-storage.bucket-store.index-header-cache.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
-  -blocks-storage.bucket-store.index-header-cache.memcached.async-buffer-batch-enabled
-    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -blocks-storage.bucket-store.index-header-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -blocks-storage.bucket-store.index-header-cache.memcached.free-list-stripes int
     	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-batch-age duration
-    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+    	Max age of items to batch before flushing. (default 1s)
   -blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-batch-items int
-    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+    	Number of items to batch before flushing. (default 1024)
   -blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-batch-size int
-    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+    	Size of items to batch before flushing. (default 16777216)
   -blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-server-batch-size int
-    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
+    	Number of items within a batch to write to a server in a single network operation. (default 32)
   -blocks-storage.bucket-store.index-header-cache.memcached.max-async-buffer-size int
-    	The maximum number of enqueued asynchronous operations allowed. (default 25000)
+    	The maximum number of batches of multiple items that can be queued. (default 128)
   -blocks-storage.bucket-store.index-header-cache.memcached.max-async-concurrency int
-    	The maximum number of concurrent asynchronous operations can occur. (default 50)
+    	The maximum number of concurrent asynchronous set operations can occur. (default 16)
   -blocks-storage.bucket-store.index-header-cache.memcached.max-get-multi-batch-size int
     	The maximum number of keys a single underlying get operation should run. If more keys are specified, internally keys are split into multiple batches and fetched concurrently, honoring the max concurrency. If set to 0, the max batch size is unlimited. (default 100)
   -blocks-storage.bucket-store.index-header-cache.memcached.max-get-multi-concurrency int
@@ -613,8 +603,6 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -blocks-storage.bucket-store.index-header-cache.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
-  -blocks-storage.bucket-store.index-header-cache.memcached.max-queued-batches int
-    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -blocks-storage.bucket-store.index-header-cache.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -blocks-storage.bucket-store.index-header-cache.memcached.timeout duration
@@ -675,24 +663,22 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -blocks-storage.bucket-store.metadata-cache.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
-  -blocks-storage.bucket-store.metadata-cache.memcached.async-buffer-batch-enabled
-    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -blocks-storage.bucket-store.metadata-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -blocks-storage.bucket-store.metadata-cache.memcached.free-list-stripes int
     	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-batch-age duration
-    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+    	Max age of items to batch before flushing. (default 1s)
   -blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-batch-items int
-    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+    	Number of items to batch before flushing. (default 1024)
   -blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-batch-size int
-    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+    	Size of items to batch before flushing. (default 16777216)
   -blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-server-batch-size int
-    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
+    	Number of items within a batch to write to a server in a single network operation. (default 32)
   -blocks-storage.bucket-store.metadata-cache.memcached.max-async-buffer-size int
-    	The maximum number of enqueued asynchronous operations allowed. (default 25000)
+    	The maximum number of batches of multiple items that can be queued. (default 128)
   -blocks-storage.bucket-store.metadata-cache.memcached.max-async-concurrency int
-    	The maximum number of concurrent asynchronous operations can occur. (default 50)
+    	The maximum number of concurrent asynchronous set operations can occur. (default 16)
   -blocks-storage.bucket-store.metadata-cache.memcached.max-get-multi-batch-size int
     	The maximum number of keys a single underlying get operation should run. If more keys are specified, internally keys are split into multiple batches and fetched concurrently, honoring the max concurrency. If set to 0, the max batch size is unlimited. (default 100)
   -blocks-storage.bucket-store.metadata-cache.memcached.max-get-multi-concurrency int
@@ -701,8 +687,6 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -blocks-storage.bucket-store.metadata-cache.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
-  -blocks-storage.bucket-store.metadata-cache.memcached.max-queued-batches int
-    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -blocks-storage.bucket-store.metadata-cache.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -blocks-storage.bucket-store.metadata-cache.memcached.timeout duration
@@ -1429,24 +1413,22 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -compactor.scheduler-client.metadata-cache.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
-  -compactor.scheduler-client.metadata-cache.memcached.async-buffer-batch-enabled
-    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -compactor.scheduler-client.metadata-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -compactor.scheduler-client.metadata-cache.memcached.free-list-stripes int
     	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-batch-age duration
-    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+    	Max age of items to batch before flushing. (default 1s)
   -compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-batch-items int
-    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+    	Number of items to batch before flushing. (default 1024)
   -compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-batch-size int
-    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+    	Size of items to batch before flushing. (default 16777216)
   -compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-server-batch-size int
-    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
+    	Number of items within a batch to write to a server in a single network operation. (default 32)
   -compactor.scheduler-client.metadata-cache.memcached.max-async-buffer-size int
-    	The maximum number of enqueued asynchronous operations allowed. (default 25000)
+    	The maximum number of batches of multiple items that can be queued. (default 128)
   -compactor.scheduler-client.metadata-cache.memcached.max-async-concurrency int
-    	The maximum number of concurrent asynchronous operations can occur. (default 50)
+    	The maximum number of concurrent asynchronous set operations can occur. (default 16)
   -compactor.scheduler-client.metadata-cache.memcached.max-get-multi-batch-size int
     	The maximum number of keys a single underlying get operation should run. If more keys are specified, internally keys are split into multiple batches and fetched concurrently, honoring the max concurrency. If set to 0, the max batch size is unlimited. (default 100)
   -compactor.scheduler-client.metadata-cache.memcached.max-get-multi-concurrency int
@@ -1455,8 +1437,6 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -compactor.scheduler-client.metadata-cache.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
-  -compactor.scheduler-client.metadata-cache.memcached.max-queued-batches int
-    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -compactor.scheduler-client.metadata-cache.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -compactor.scheduler-client.metadata-cache.memcached.timeout duration
@@ -2671,24 +2651,22 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -querier.mimir-query-engine.range-vector-splitting.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
-  -querier.mimir-query-engine.range-vector-splitting.memcached.async-buffer-batch-enabled
-    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -querier.mimir-query-engine.range-vector-splitting.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -querier.mimir-query-engine.range-vector-splitting.memcached.free-list-stripes int
     	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-batch-age duration
-    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+    	Max age of items to batch before flushing. (default 1s)
   -querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-batch-items int
-    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+    	Number of items to batch before flushing. (default 1024)
   -querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-batch-size int
-    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+    	Size of items to batch before flushing. (default 16777216)
   -querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-server-batch-size int
-    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
+    	Number of items within a batch to write to a server in a single network operation. (default 32)
   -querier.mimir-query-engine.range-vector-splitting.memcached.max-async-buffer-size int
-    	The maximum number of enqueued asynchronous operations allowed. (default 25000)
+    	The maximum number of batches of multiple items that can be queued. (default 128)
   -querier.mimir-query-engine.range-vector-splitting.memcached.max-async-concurrency int
-    	The maximum number of concurrent asynchronous operations can occur. (default 50)
+    	The maximum number of concurrent asynchronous set operations can occur. (default 16)
   -querier.mimir-query-engine.range-vector-splitting.memcached.max-get-multi-batch-size int
     	The maximum number of keys a single underlying get operation should run. If more keys are specified, internally keys are split into multiple batches and fetched concurrently, honoring the max concurrency. If set to 0, the max batch size is unlimited. (default 100)
   -querier.mimir-query-engine.range-vector-splitting.memcached.max-get-multi-concurrency int
@@ -2697,8 +2675,6 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -querier.mimir-query-engine.range-vector-splitting.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
-  -querier.mimir-query-engine.range-vector-splitting.memcached.max-queued-batches int
-    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -querier.mimir-query-engine.range-vector-splitting.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -querier.mimir-query-engine.range-vector-splitting.memcached.timeout duration
@@ -2941,24 +2917,22 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -query-frontend.cardinality-estimation-cache.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
-  -query-frontend.cardinality-estimation-cache.memcached.async-buffer-batch-enabled
-    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -query-frontend.cardinality-estimation-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -query-frontend.cardinality-estimation-cache.memcached.free-list-stripes int
     	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-batch-age duration
-    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+    	Max age of items to batch before flushing. (default 1s)
   -query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-batch-items int
-    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+    	Number of items to batch before flushing. (default 1024)
   -query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-batch-size int
-    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+    	Size of items to batch before flushing. (default 16777216)
   -query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-server-batch-size int
-    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
+    	Number of items within a batch to write to a server in a single network operation. (default 32)
   -query-frontend.cardinality-estimation-cache.memcached.max-async-buffer-size int
-    	The maximum number of enqueued asynchronous operations allowed. (default 25000)
+    	The maximum number of batches of multiple items that can be queued. (default 128)
   -query-frontend.cardinality-estimation-cache.memcached.max-async-concurrency int
-    	The maximum number of concurrent asynchronous operations can occur. (default 50)
+    	The maximum number of concurrent asynchronous set operations can occur. (default 16)
   -query-frontend.cardinality-estimation-cache.memcached.max-get-multi-batch-size int
     	The maximum number of keys a single underlying get operation should run. If more keys are specified, internally keys are split into multiple batches and fetched concurrently, honoring the max concurrency. If set to 0, the max batch size is unlimited. (default 100)
   -query-frontend.cardinality-estimation-cache.memcached.max-get-multi-concurrency int
@@ -2967,8 +2941,6 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -query-frontend.cardinality-estimation-cache.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
-  -query-frontend.cardinality-estimation-cache.memcached.max-queued-batches int
-    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -query-frontend.cardinality-estimation-cache.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -query-frontend.cardinality-estimation-cache.memcached.timeout duration
@@ -3131,24 +3103,22 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -query-frontend.results-cache.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
-  -query-frontend.results-cache.memcached.async-buffer-batch-enabled
-    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -query-frontend.results-cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -query-frontend.results-cache.memcached.free-list-stripes int
     	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -query-frontend.results-cache.memcached.max-async-buffer-batch-age duration
-    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+    	Max age of items to batch before flushing. (default 1s)
   -query-frontend.results-cache.memcached.max-async-buffer-batch-items int
-    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+    	Number of items to batch before flushing. (default 1024)
   -query-frontend.results-cache.memcached.max-async-buffer-batch-size int
-    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+    	Size of items to batch before flushing. (default 16777216)
   -query-frontend.results-cache.memcached.max-async-buffer-server-batch-size int
-    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
+    	Number of items within a batch to write to a server in a single network operation. (default 32)
   -query-frontend.results-cache.memcached.max-async-buffer-size int
-    	The maximum number of enqueued asynchronous operations allowed. (default 25000)
+    	The maximum number of batches of multiple items that can be queued. (default 128)
   -query-frontend.results-cache.memcached.max-async-concurrency int
-    	The maximum number of concurrent asynchronous operations can occur. (default 50)
+    	The maximum number of concurrent asynchronous set operations can occur. (default 16)
   -query-frontend.results-cache.memcached.max-get-multi-batch-size int
     	The maximum number of keys a single underlying get operation should run. If more keys are specified, internally keys are split into multiple batches and fetched concurrently, honoring the max concurrency. If set to 0, the max batch size is unlimited. (default 100)
   -query-frontend.results-cache.memcached.max-get-multi-concurrency int
@@ -3157,8 +3127,6 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -query-frontend.results-cache.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
-  -query-frontend.results-cache.memcached.max-queued-batches int
-    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -query-frontend.results-cache.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -query-frontend.results-cache.memcached.timeout duration
@@ -3179,6 +3147,12 @@ Usage of ./cmd/mimir/mimir:
     	Override the default minimum TLS version. Allowed values: VersionTLS10, VersionTLS11, VersionTLS12, VersionTLS13
   -query-frontend.results-cache.memcached.tls-server-name string
     	Override the expected name on the server certificate.
+  -query-frontend.retry-after-header.enabled
+    	[experimental] Enables inclusion of the Retry-After header in the response: true includes it for client retry guidance, false omits it.
+  -query-frontend.retry-after-header.max-backoff duration
+    	[experimental] Maximum duration of the Retry-After HTTP header in responses to 429 errors when the tenant's query-scheduler queue is full. Must be a whole number of seconds, greater than or equal to 1s, and greater than or equal to -query-frontend.retry-after-header.min-backoff. Backoff is calculated as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either direction. RetryAttempt is the value of the Retry-Attempt HTTP header. (default 1m36s)
+  -query-frontend.retry-after-header.min-backoff duration
+    	[experimental] Minimum duration of the Retry-After HTTP header in responses to 429 errors when the tenant's query-scheduler queue is full. Must be a whole number of seconds, greater than or equal to 1s, and less than or equal to -query-frontend.retry-after-header.max-backoff. Backoff is calculated as MinBackoff*2^(RetryAttempt-1) seconds with random jitter of 50% in either direction. RetryAttempt is the value of the Retry-Attempt HTTP header. (default 6s)
   -query-frontend.rewrite-histogram-queries
     	[experimental] Set to true to enable rewriting histogram queries for a more efficient order of execution.
   -query-frontend.scheduler-address string
@@ -3391,24 +3365,22 @@ Usage of ./cmd/mimir/mimir:
     	How often each address is resolved to an IP address or list of host names. (default 30s)
   -ruler-storage.cache.memcached.addresses-lookup-pool-size uint
     	How many idle connections to the DNS resolver are kept open. 0 disables keeping any idle connections open.
-  -ruler-storage.cache.memcached.async-buffer-batch-enabled
-    	[experimental] Enable the use of an alternate async queue for writes that batches them for efficiency.
   -ruler-storage.cache.memcached.connect-timeout duration
     	The connection timeout. (default 200ms)
   -ruler-storage.cache.memcached.free-list-stripes int
     	The number of stripes to split the free list used for connections in the cache client over. Must be a power of 2. Increasing the number of stripes reduces lock contention at the cost of marginally higher memory. (default 16)
   -ruler-storage.cache.memcached.max-async-buffer-batch-age duration
-    	[experimental] Max age of items to batch before flushing if the alternate async queue for writes is in use. (default 1s)
+    	Max age of items to batch before flushing. (default 1s)
   -ruler-storage.cache.memcached.max-async-buffer-batch-items int
-    	[experimental] Number of items to batch before flushing if the alternate async queue for writes is in use. (default 1024)
+    	Number of items to batch before flushing. (default 1024)
   -ruler-storage.cache.memcached.max-async-buffer-batch-size int
-    	[experimental] Size of items to batch before flushing if the alternate async queue for writes is in use. (default 16777216)
+    	Size of items to batch before flushing. (default 16777216)
   -ruler-storage.cache.memcached.max-async-buffer-server-batch-size int
-    	[experimental] Number of items within a batch to write to a server in a single network operation if the alternate async queue for writes is in use. (default 64)
+    	Number of items within a batch to write to a server in a single network operation. (default 32)
   -ruler-storage.cache.memcached.max-async-buffer-size int
-    	The maximum number of enqueued asynchronous operations allowed. (default 25000)
+    	The maximum number of batches of multiple items that can be queued. (default 128)
   -ruler-storage.cache.memcached.max-async-concurrency int
-    	The maximum number of concurrent asynchronous operations can occur. (default 50)
+    	The maximum number of concurrent asynchronous set operations can occur. (default 16)
   -ruler-storage.cache.memcached.max-get-multi-batch-size int
     	The maximum number of keys a single underlying get operation should run. If more keys are specified, internally keys are split into multiple batches and fetched concurrently, honoring the max concurrency. If set to 0, the max batch size is unlimited. (default 100)
   -ruler-storage.cache.memcached.max-get-multi-concurrency int
@@ -3417,8 +3389,6 @@ Usage of ./cmd/mimir/mimir:
     	The maximum number of idle connections that will be maintained per address. (default 100)
   -ruler-storage.cache.memcached.max-item-size int
     	The maximum size of an item stored in memcached, in bytes. Bigger items are not stored. If set to 0, no maximum size is enforced. (default 1048576)
-  -ruler-storage.cache.memcached.max-queued-batches int
-    	[experimental] The maximum number of batches of multiple items that can be queued if the alternate async queue for writes is in use. (default 128)
   -ruler-storage.cache.memcached.min-idle-connections-headroom-percentage float
     	The minimum number of idle connections to keep open as a percentage (0-100) of the number of recently used idle connections. If negative, idle connections are kept open indefinitely. (default -1)
   -ruler-storage.cache.memcached.timeout duration

@@ -1251,6 +1251,40 @@ func TestCodec_DecodeResponse_Errors(t *testing.T) {
 	}
 }
 
+func TestCodec_DecodeResponse_RetryAfterMark(t *testing.T) {
+	scenarios := map[string]struct {
+		response     func() *http.Response
+		expectedHint apierror.RetryHint
+	}{
+		"too many requests - no content type": {
+			response: func() *http.Response {
+				return stringErrorResponse(http.StatusTooManyRequests, "too many outstanding requests")
+			},
+			expectedHint: apierror.RetryAfterFromConfig{},
+		},
+		"service unavailable - no content type": {
+			response: func() *http.Response { return stringErrorResponse(http.StatusServiceUnavailable, "something failed") },
+		},
+		"too many requests - JSON content type": {
+			response: func() *http.Response { return jsonErrorResponse(t, apierror.TypeTooManyRequests, "something failed") },
+		},
+	}
+
+	for name, testCase := range scenarios {
+		t.Run(name, func(t *testing.T) {
+			codec := newTestCodec()
+
+			_, err := codec.DecodeMetricsQueryResponse(t.Context(), testCase.response(), nil, testutil.NewTestingLogger(t))
+			require.True(t, apierror.IsAPIError(err))
+			require.Equal(t, testCase.expectedHint, apierror.RetryHintFromError(err), "metrics query response")
+
+			_, err = codec.DecodeLabelsSeriesQueryResponse(t.Context(), testCase.response(), &PrometheusLabelNamesQueryRequest{}, testutil.NewTestingLogger(t))
+			require.True(t, apierror.IsAPIError(err))
+			require.Equal(t, testCase.expectedHint, apierror.RetryHintFromError(err), "labels and series query response")
+		})
+	}
+}
+
 func TestCodec_DecodeResponse_ContentTypeHandling(t *testing.T) {
 	for _, tc := range []struct {
 		name            string

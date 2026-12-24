@@ -272,7 +272,7 @@ services:
     ports:
       - "29094:29094"
   memcached:
-    image: "memcached:1.6.45-alpine"
+    image: "memcached:1.6.47-alpine@sha256:6cddaa7796e9322de7ca2778b48ed7878c51b6514acaa68773f3282a75c76f32"
   minio:
     entrypoint:
       - "sh"
@@ -467,7 +467,7 @@ services:
   tempo:
     command:
       - "-config.file=/etc/config/tempo.yaml"
-    image: "grafana/tempo:2.10.3"
+    image: "grafana/tempo:2.10.11@sha256:e9b87299373f864bcab2ec24e7c65a02569128587f7db375fd2f6d7a0cd2a745"
     ports:
       - "3200"
       - "9095"

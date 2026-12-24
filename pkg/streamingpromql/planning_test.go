@@ -1835,6 +1835,93 @@ func TestPlanEncoding_CacheDisabledPropagatesToQuerier(t *testing.T) {
 	require.True(t, decoded.DecodeParameters().CacheDisabled)
 }
 
+func TestPlannerCapturesCanonicalExpressionBeforeOptimization(t *testing.T) {
+	opts := NewTestEngineOpts()
+	opts.RangeQuerySplittingAndCaching.CaptureCanonicalExpression = true
+	versionProvider := NewMaximumSupportedVersionQueryPlanVersionProvider()
+	unoptimized, err := NewQueryPlannerWithoutOptimizationPasses(opts, versionProvider)
+	require.NoError(t, err)
+
+	// The planners must use separate registries.
+	opts.CommonOpts.Reg = prometheus.NewPedanticRegistry()
+	optimized, err := NewQueryPlanner(opts, versionProvider)
+	require.NoError(t, err)
+
+	const query = "max_over_time(foo[5m:] @ end() offset range()) + (1 + 2)"
+	timeRange := types.NewRangeQueryTimeRange(timestamp.Time(0), timestamp.Time(3600000), time.Minute)
+	originalPlan, err := unoptimized.NewQueryPlan(t.Context(), query, timeRange, DefaultLookbackDelta, false, nil, NoopPlanningObserver{})
+	require.NoError(t, err)
+	optimizedPlan, err := optimized.NewQueryPlan(t.Context(), query, timeRange, DefaultLookbackDelta, false, nil, NoopPlanningObserver{})
+	require.NoError(t, err)
+
+	require.NotEqual(t, originalPlan.String(), optimizedPlan.String())
+	const canonical = "max_over_time(foo[5m:1m] @ 3600.000 offset 1h) + (1 + 2)"
+	require.Equal(t, canonical, originalPlan.Parameters.CanonicalExpression)
+	require.Equal(t, canonical, optimizedPlan.Parameters.CanonicalExpression)
+}
+
+func TestPlannerLeavesCanonicalExpressionUnsetForIneligibleQueries(t *testing.T) {
+	opts := NewTestEngineOpts()
+	opts.RangeQuerySplittingAndCaching.CaptureCanonicalExpression = true
+	planner, err := NewQueryPlannerWithoutOptimizationPasses(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
+	require.NoError(t, err)
+
+	instant := types.NewInstantQueryTimeRange(timestamp.Time(3600000))
+	rangeQuery := types.NewRangeQueryTimeRange(timestamp.Time(0), timestamp.Time(3600000), time.Minute)
+	for _, tc := range []struct {
+		name          string
+		expr          string
+		timeRange     types.QueryTimeRange
+		cacheDisabled bool
+		explain       []types.ExplainValue
+	}{
+		{name: "instant", expr: "foo", timeRange: instant},
+		{name: "spun-off subquery", expr: "max_over_time(__vector_evaluation_root__(foo)[5m:1m])", timeRange: instant},
+		{name: "scalar range query", expr: "1", timeRange: rangeQuery},
+		{name: "no-store", expr: "foo", timeRange: rangeQuery, cacheDisabled: true},
+		{name: "explain cost", expr: "foo", timeRange: rangeQuery, explain: []types.ExplainValue{types.EXPLAIN_VALUE_COST}},
+		{name: "unresolved timestamp in aggregation parameter", expr: "topk(scalar(foo @ start()), bar)", timeRange: rangeQuery},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := requestoptions.ContextWithOptions(t.Context(), requestoptions.Options{CacheDisabled: tc.cacheDisabled})
+			plan, err := planner.NewQueryPlan(ctx, tc.expr, tc.timeRange, DefaultLookbackDelta, false, tc.explain, NoopPlanningObserver{})
+			require.NoError(t, err)
+			require.Empty(t, plan.Parameters.CanonicalExpression)
+		})
+	}
+}
+
+func TestPlanEncoding_DoesNotEncodeCanonicalExpression(t *testing.T) {
+	timeRange := types.NewRangeQueryTimeRange(timestamp.Time(0), timestamp.Time(3600000), time.Minute)
+	plan := func(capture bool) *planning.QueryPlan {
+		opts := NewTestEngineOpts()
+		opts.RangeQuerySplittingAndCaching.CaptureCanonicalExpression = capture
+		planner, err := NewQueryPlanner(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
+		require.NoError(t, err)
+		p, err := planner.NewQueryPlan(t.Context(), "foo offset range()", timeRange, DefaultLookbackDelta, false, nil, NoopPlanningObserver{})
+		require.NoError(t, err)
+		return p
+	}
+
+	withoutCapture, withCapture := plan(false), plan(true)
+	require.Empty(t, withoutCapture.Parameters.CanonicalExpression)
+	require.Equal(t, "foo offset 1h", withCapture.Parameters.CanonicalExpression)
+
+	encode := func(plan *planning.QueryPlan) []byte {
+		encoded, _, err := plan.ToEncodedPlan(planning.DefaultQueryPlanEncodingOptions())
+		require.NoError(t, err)
+		bytes, err := proto.Marshal(encoded)
+		require.NoError(t, err)
+		return bytes
+	}
+
+	wire := encode(withCapture)
+	require.Equal(t, encode(withoutCapture), wire)
+	var decoded planning.EncodedQueryPlan
+	require.NoError(t, proto.Unmarshal(wire, &decoded))
+	require.Empty(t, decoded.DecodeParameters().CanonicalExpression)
+}
+
 func TestToEncodedPlan_SpecificNodesRequested(t *testing.T) {
 	opts := NewTestEngineOpts()
 	planner, err := NewQueryPlannerWithoutOptimizationPasses(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
