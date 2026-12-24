@@ -38,6 +38,7 @@ import (
 	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/relabel"
 	"github.com/prometheus/prometheus/model/rulefmt"
 	"github.com/prometheus/prometheus/notifier"
 	"github.com/prometheus/prometheus/promql"
@@ -3295,5 +3296,38 @@ func TestConfig_Validate(t *testing.T) {
 		limits := validation.MockDefaultLimits()
 
 		require.NoError(t, cfg.Validate(*limits))
+	})
+
+	t.Run("valid external labels and alert relabel configs", func(t *testing.T) {
+		cfg := defaultRulerConfig(t)
+		cfg.ExternalLabels = labels.FromStrings("cluster", "prod", "region", "us-east-1")
+		cfg.AlertRelabelConfigs = []*relabel.Config{
+			{
+				SourceLabels: model.LabelNames{"env"},
+				Regex:        relabel.MustNewRegexp("dev"),
+				Action:       relabel.Drop,
+			},
+		}
+		limits := validation.MockDefaultLimits()
+
+		require.NoError(t, cfg.Validate(*limits))
+	})
+
+	t.Run("invalid external label name", func(t *testing.T) {
+		cfg := defaultRulerConfig(t)
+		cfg.ExternalLabels = labels.FromStrings("", "prod")
+		limits := validation.MockDefaultLimits()
+
+		err := cfg.Validate(*limits)
+		require.ErrorContains(t, err, "invalid ruler external_labels")
+	})
+
+	t.Run("invalid alert relabel config", func(t *testing.T) {
+		cfg := defaultRulerConfig(t)
+		cfg.AlertRelabelConfigs = []*relabel.Config{nil}
+		limits := validation.MockDefaultLimits()
+
+		err := cfg.Validate(*limits)
+		require.ErrorContains(t, err, "invalid alert_relabel_configs")
 	})
 }

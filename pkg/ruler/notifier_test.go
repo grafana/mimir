@@ -20,6 +20,8 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/discovery"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/relabel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -35,6 +37,8 @@ func TestBuildNotifierConfig(t *testing.T) {
 		notifier                    notifier.Config
 		alertmanagerRefreshInterval time.Duration
 		notificationTimeout         time.Duration
+		externalLabels              labels.Labels
+		alertRelabelConfigs         []*relabel.Config
 
 		ncfg *config.Config
 		err  error
@@ -500,11 +504,53 @@ func TestBuildNotifierConfig(t *testing.T) {
 			},
 			err: errRulerSimultaneousBasicAuthAndOAuth,
 		},
+		{
+			name:            "with external labels and alert relabel configs",
+			alertmanagerURL: "http://alertmanager.default.svc.cluster.local/alertmanager",
+			externalLabels:  labels.FromStrings("cluster", "prod-us-east"),
+			alertRelabelConfigs: []*relabel.Config{
+				{
+					SourceLabels: model.LabelNames{"severity"},
+					Action:       relabel.Replace,
+					TargetLabel:  "priority",
+					Replacement:  "$1",
+				},
+			},
+			ncfg: &config.Config{
+				GlobalConfig: config.GlobalConfig{
+					ExternalLabels: labels.FromStrings("cluster", "prod-us-east"),
+				},
+				AlertingConfig: config.AlertingConfig{
+					AlertRelabelConfigs: []*relabel.Config{
+						{
+							SourceLabels: model.LabelNames{"severity"},
+							Action:       relabel.Replace,
+							TargetLabel:  "priority",
+							Replacement:  "$1",
+						},
+					},
+					AlertmanagerConfigs: []*config.AlertmanagerConfig{
+						{
+							APIVersion: "v2",
+							Scheme:     "http",
+							PathPrefix: "/alertmanager",
+							ServiceDiscoveryConfigs: discovery.Configs{
+								discovery.StaticConfig{
+									{
+										Targets: []model.LabelSet{{"__address__": "alertmanager.default.svc.cluster.local"}},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ncfg, err := buildNotifierConfig(tt.alertmanagerURL, tt.notifier, nil, tt.notificationTimeout, tt.alertmanagerRefreshInterval, nil)
+			ncfg, err := buildNotifierConfig(tt.alertmanagerURL, tt.notifier, nil, tt.notificationTimeout, tt.alertmanagerRefreshInterval, nil, tt.externalLabels, tt.alertRelabelConfigs)
 			if tt.err == nil {
 				require.NoError(t, err)
 				require.Equal(t, tt.ncfg, ncfg)
