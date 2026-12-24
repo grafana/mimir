@@ -14,12 +14,19 @@ This page doesn't cover how to remove a write compartment.
 Every consumer of the write compartments' Kafka clusters
 must read the new Kafka cluster _before_ a distributor writes to it.
 The consumers are the ingesters, the block-builders, the block-builder-schedulers, and the query-frontends.
+If the cell runs aggregators that consume the Kafka clusters of all write compartments,
+the aggregators are consumers too.
 
 An ingester that doesn't consume the new Kafka cluster
 can't return the samples that were written through it.
 The samples aren't lost,
 because the ingester consumes them when it restarts with the new number of write compartments.
 Until then, queries miss them.
+
+An aggregator that doesn't consume the new Kafka cluster
+computes its aggregates without the samples that were written through it.
+These aggregates are too low,
+and the aggregator doesn't compute them again when it restarts with the new number of write compartments.
 
 For this reason, two settings control the number of write compartments:
 
@@ -52,6 +59,12 @@ and then increases `compartments_write_count`.
     waits for its own next poll of the last produced offset of that cluster.
     This makes the query slower.
     This only happens when the ingesters roll out before the query-frontends.
+- **An aggregator tolerates an empty Kafka cluster.**
+  An aggregator consumes each of its partitions from every Kafka cluster, or from none of them.
+  It holds the records of a partition until every Kafka cluster has delivered the same time range.
+  A Kafka cluster that is consumed to the end counts as delivered up to a short margin for clock skew,
+  so the empty Kafka cluster of `wc-N` doesn't hold back the aggregates.
+  When the distributors of `wc-N` start to write, the aggregator consumes the new records with no restart.
 - **The load balancer needs no change.**
   The zonal distributor service selects the distributor Pods of all write compartments,
   and the load balancer spreads requests across Pods.
@@ -89,6 +102,9 @@ Make sure that:
    and for the fetches of the ingesters and block-builders of all read compartments.
 4. Don't produce test records to the topics.
    The ingesters ingest them.
+5. If the cell runs aggregators, make sure that they can connect to the Kafka cluster.
+   An aggregator creates its own topic in every Kafka cluster when it starts.
+   It doesn't start to consume a partition until it can read that partition from every Kafka cluster.
 
 To roll back, delete the Kafka cluster.
 Nothing uses it.
@@ -108,6 +124,11 @@ Nothing uses it.
    In each query with strong read consistency, it then waits for its own next poll of the last produced offset of that cluster.
    The poll interval is `-ingest-storage.kafka.last-produced-offset-poll-interval`.
 5. Roll out the ingesters, with the usual zone-by-zone rollout.
+6. If the cell runs aggregators, roll them out.
+   The order relative to the other consumers doesn't matter.
+   The Mimir Jsonnet library doesn't deploy the aggregators,
+   so give them the same number of write compartments as `compartments_write_consumers_count`, not `compartments_write_count`.
+   Otherwise, they get the new number only in step 3, together with the distributors of `wc-N`.
 
 The other components also get the new number.
 It changes nothing for them.
@@ -119,6 +140,8 @@ Don't continue to the next step until all of these are true:
 - Every block-builder, block-builder-scheduler, and query-frontend runs with the new number,
   and fetches the offsets of the new Kafka cluster without errors.
 - No query with strong read consistency failed during the rollout.
+- If the cell runs aggregators, every aggregator runs with the new number,
+  and consumes every partition that it owns from the Kafka cluster of `wc-N`.
 
 From this step on,
 each ingester divides its Kafka fetch and ingestion budgets across `N+1` Kafka clusters.
@@ -160,6 +183,7 @@ While the new pool scales up, check that:
 - The latency of the queries with strong read consistency doesn't change.
 - The rate of requests rejected by the rate limits doesn't change.
 - The block-builder jobs include the Kafka cluster of `wc-N` and succeed.
+- If the cell runs aggregators, their consumption lag for the write compartment `N` stays low.
 
 ## Step 4: Clean up
 
@@ -174,7 +198,8 @@ To do this, decrease `compartments_write_count`.
 
 Don't decrease `compartments_write_consumers_count`
 while the Kafka cluster of `wc-N` holds records that an ingester can still replay,
-or that the block-builders didn't put into blocks.
+that the block-builders didn't put into blocks,
+or that the aggregators didn't consume.
 
 If you decrease it later, and then recreate the Kafka cluster or the topics of `wc-N`,
 delete the ingesters' offset files of `wc-N` before you increase it again.
