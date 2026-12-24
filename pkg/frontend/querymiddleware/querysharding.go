@@ -157,7 +157,9 @@ func (s *querySharding) Do(ctx context.Context, r MetricsQueryRequest) (Response
 func ExecuteQueryOnQueryable(ctx context.Context, r MetricsQueryRequest, engine promql.QueryEngine, queryable storage.Queryable, annotationAccumulator *AnnotationAccumulator) (Response, error) {
 	qry, err := newQuery(ctx, r, engine, lazyquery.NewLazyQueryable(queryable))
 	if err != nil {
-		return nil, apierror.New(apierror.TypeBadData, err.Error())
+		// Query creation can fail because the request is invalid, but also because the query timed out
+		// or was cancelled while it was being planned, which must not be reported as bad data.
+		return nil, convertToAPIError(err, apierror.TypeBadData)
 	}
 
 	// Ownership of qry is transferred to the response finalizer on success. On

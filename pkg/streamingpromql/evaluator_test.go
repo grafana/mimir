@@ -9,8 +9,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/timestamp"
@@ -227,4 +229,40 @@ func (l *loggingEvaluationObserver) EvaluationCompleted(ctx context.Context, eva
 
 	l.events = append(l.events, evaluationObserverEvent{event: "EvaluationCompleted", details: strings.TrimSpace(details.String())})
 	return nil
+}
+
+// TestEvaluator_TimeoutStartsWhenEvaluationStartsForRemoteExecution checks that a query received from a
+// query-frontend, which sends no deadline, gets its own full timeout starting when it is evaluated, no matter
+// how long the evaluator existed before that.
+func TestEvaluator_TimeoutStartsWhenEvaluationStartsForRemoteExecution(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 500 * time.Millisecond
+
+		opts := NewTestEngineOpts()
+		opts.CommonOpts.Reg = prometheus.NewPedanticRegistry()
+		opts.CommonOpts.Timeout = timeout
+
+		planner, err := NewQueryPlanner(opts, NewMaximumSupportedVersionQueryPlanVersionProvider())
+		require.NoError(t, err)
+		engine, err := NewEngine(opts, stats.NewQueryMetrics(opts.CommonOpts.Reg), planner)
+		require.NoError(t, err)
+
+		ctx := user.InjectOrgID(t.Context(), "test")
+		plan, err := planner.NewQueryPlan(ctx, "some_metric", types.NewInstantQueryTimeRange(time.Unix(0, 0)), DefaultLookbackDelta, false, nil, NoopPlanningObserver{})
+		require.NoError(t, err)
+
+		// The queryable waits until the query is cancelled, and fails if that takes more than a second.
+		evaluator, err := engine.NewEvaluator(ctx, cancellationQueryable{func() {}}, plan.Parameters, []NodeEvaluationRequest{{Node: plan.Root, TimeRange: plan.Parameters.TimeRange}})
+		require.NoError(t, err)
+
+		// Time passes between creating the evaluator and evaluating, for example while the request waits to be handled.
+		time.Sleep(300 * time.Millisecond)
+
+		start := time.Now()
+		err = evaluator.Evaluate(ctx, noopEvaluationObserver{})
+
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.EqualError(t, err, "context deadline exceeded: query timed out")
+		require.Equal(t, timeout, time.Since(start), "the timeout should start when evaluation starts, not when the evaluator was created")
+	})
 }
