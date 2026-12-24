@@ -828,6 +828,7 @@ func TestSingleClusterPartitionReader_ConsumeAtStartup(t *testing.T) {
 					logs := &concurrency.SyncBuffer{}
 					readerOpts := append([]readerTestCfgOpt{
 						withTargetAndMaxConsumerLagAtStartup(time.Second, 2*time.Second),
+						withCommitInterval(time.Hour),
 						withRegistry(reg),
 						withLogger(log.NewLogfmtLogger(logs)),
 						withVirtualNetwork(&vnet),
@@ -861,6 +862,7 @@ func TestSingleClusterPartitionReader_ConsumeAtStartup(t *testing.T) {
 					assert.Contains(t, logs.String(), "partition reader consumed partition and current lag is lower than configured target consumer lag")
 
 					assert.Equal(t, int64(2), consumedRecordsCount.Load())
+					assert.Equal(t, int64(1), reader.LastCommittedOffset())
 
 					// We expect the last consumed offset to be tracked in a metric.
 					test.Poll(t, time.Second, nil, func() interface{} {

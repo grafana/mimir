@@ -22,12 +22,24 @@ import (
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	mimir_storage "github.com/grafana/mimir/pkg/storage"
+	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 	util_log "github.com/grafana/mimir/pkg/util/log"
 	"github.com/grafana/mimir/pkg/util/validation"
 	"github.com/grafana/mimir/pkg/util/workerpool"
 )
 
+// The Kafka reader needs the factory before any tenant opens.
+func (i *Ingester) initEngine(registerer prometheus.Registerer) {
+	if i.cfg.BlocksStorageConfig.TSDB.Engine == mimir_tsdb.EngineMimirEngine {
+		i.initMimirEngine()
+	} else {
+		i.engineFactory = prometheusEngineFactory{shipperMetrics: newShipperMetrics(registerer)}
+	}
+}
+
 type tenantEngineFactory interface {
+	openExistingTSDBs(context.Context, *Ingester) error
+	startPartitionReader(context.Context, *Ingester) error
 	// SupportsDirectIngest lets the Kafka reader select record delivery before opening tenant databases.
 	SupportsDirectIngest() bool
 	open(tenantEngineOpenOptions) (tenantEngine, error)

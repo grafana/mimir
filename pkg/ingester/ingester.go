@@ -368,6 +368,7 @@ type Ingester struct {
 	// Metrics shared across all per-tenant offset catalogues.
 	offsetCatalogueMetrics *offsetCatalogueMetrics
 
+	engineServices                         []services.Service
 	subservicesForPartitionReplay          *services.Manager
 	subservicesAfterIngesterRingLifecycler *services.Manager
 
@@ -438,9 +439,6 @@ func newIngester(cfg Config, limits *validation.Overrides, ingestersRing ring.Re
 		cfg:    cfg,
 		limits: limits,
 		logger: logger,
-		engineFactory: prometheusEngineFactory{
-			shipperMetrics: newShipperMetrics(registerer),
-		},
 
 		instanceRing: ingestersRing,
 
@@ -564,6 +562,7 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 
 	i.subservicesWatcher = services.NewFailureWatcher()
 	i.subservicesWatcher.WatchService(i.lifecycler)
+	i.initEngine(registerer)
 
 	if cfg.ReadPathCPUUtilizationLimit > 0 || cfg.ReadPathMemoryUtilizationLimit > 0 {
 		i.utilizationBasedLimiter = limiter.NewUtilizationBasedLimiter(cfg.ReadPathCPUUtilizationLimit,
@@ -690,7 +689,7 @@ func New(cfg Config, limits *validation.Overrides, ingestersRing ring.ReadRing, 
 	i.subservicesWatcher.WatchService(i.metadataPurgerService)
 
 	// Init head statistics generation service if enabled
-	if cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled {
+	if i.cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled {
 		i.statisticsService = services.NewBasicService(nil, i.statisticsServiceRunning, nil).WithName("ingester-statistics")
 		i.subservicesWatcher.WatchService(i.statisticsService)
 	}
@@ -800,6 +799,10 @@ func shouldRefreshHeadStatistics(currentSeries, previousSeries, minSeriesForPlan
 	return float64(growth)/float64(previousSeries) >= ratio
 }
 
+func (i *Ingester) startPartitionReader(ctx context.Context) error {
+	return errors.Wrap(services.StartAndAwaitRunning(ctx, i.ingestReader), "failed to start partition reader")
+}
+
 func (i *Ingester) starting(ctx context.Context) (err error) {
 
 	defer func() {
@@ -810,6 +813,16 @@ func (i *Ingester) starting(ctx context.Context) (err error) {
 			defer shutdownCancel()
 
 			_ = services.StopAndAwaitTerminated(shutdownCtx, i.lifecycler)
+
+			// Failed startup skips stopping(). Drain writers before closing the tenant databases.
+			if i.ingestReader != nil {
+				_ = services.StopAndAwaitTerminated(shutdownCtx, i.ingestReader)
+			}
+			if i.subservicesForPartitionReplay != nil {
+				i.subservicesForPartitionReplay.StopAsync()
+				_ = i.subservicesForPartitionReplay.AwaitStopped(shutdownCtx)
+			}
+			i.closeAllTSDB()
 		}
 	}()
 
@@ -829,10 +842,7 @@ func (i *Ingester) starting(ctx context.Context) (err error) {
 		i.setPrepareShutdown()
 	}
 
-	if err := i.openExistingTSDB(ctx); err != nil {
-		// Try to rollback and close opened TSDBs before halting the ingester.
-		i.closeAllTSDB()
-
+	if err := i.engineFactory.openExistingTSDBs(ctx, i); err != nil {
 		return errors.Wrap(err, "opening existing TSDBs")
 	}
 
@@ -855,7 +865,11 @@ func (i *Ingester) starting(ctx context.Context) (err error) {
 
 	// Start the following services before starting the ingest storage reader, in order to have them
 	// running while replaying the partition (if ingest storage is enabled).
-	i.subservicesForPartitionReplay, err = createManagerThenStartAndAwaitHealthy(ctx, i.compactionService, i.metricsUpdaterService, i.metadataPurgerService)
+	for _, svc := range i.engineServices {
+		i.subservicesWatcher.WatchService(svc)
+	}
+	replayServices := append([]services.Service{i.compactionService, i.metricsUpdaterService, i.metadataPurgerService}, i.engineServices...)
+	i.subservicesForPartitionReplay, err = createManagerThenStartAndAwaitHealthy(ctx, replayServices...)
 	if err != nil {
 		return errors.Wrap(err, "failed to start ingester subservices before partition reader")
 	}
@@ -864,8 +878,8 @@ func (i *Ingester) starting(ctx context.Context) (err error) {
 	// BEFORE the ingester ring lifecycler is started, because once the ingester ring lifecycler will start
 	// it will switch the ingester state in the ring to ACTIVE.
 	if i.ingestReader != nil {
-		if err := services.StartAndAwaitRunning(ctx, i.ingestReader); err != nil {
-			return errors.Wrap(err, "failed to start partition reader")
+		if err := i.engineFactory.startPartitionReader(ctx, i); err != nil {
+			return err
 		}
 	}
 
