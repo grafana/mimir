@@ -64,6 +64,15 @@ type Reader interface {
 	// If non-nil filter is provided, then only posting lists for which filter returns true are returned.
 	LabelValuesOffsets(ctx context.Context, name string, prefix string, filter func(string) bool) ([]streamindex.PostingListOffset, error)
 
+	// ForEachLabelValueOffset calls collector.Collect for each label value that LabelValuesOffsets would return,
+	// with the same posting list offsets and in the same order.
+	// Unlike LabelValuesOffsets, it does not collect the label values in a slice.
+	// If no values are found for label name, or label name does not exist, then collector.Collect is not called and no error is returned.
+	// The collector and the filter must not call this Reader.
+	// During a LazyBinaryReader unload, a call from the collector or the filter waits for the unload,
+	// which waits for ForEachLabelValueOffset to return. So the call blocks until its context is done.
+	ForEachLabelValueOffset(ctx context.Context, name string, prefix string, filter func(string) bool, collector streamindex.LabelValueCollector) error
+
 	// LabelNames returns all label names in sorted order.
 	LabelNames(ctx context.Context) ([]string, error)
 }
