@@ -22,8 +22,8 @@ import (
 // EliminateDeduplicateAndMergeOptimizationPass removes redundant DeduplicateAndMerge nodes from the plan.
 // DeduplicateAndMerge by default are wrapped around operations which manipulate labels (name-dropping functions, some binary operations, etc) and therefore could produce duplicate series.
 // These nodes are unnecessary if it can be proven that each input series produces a unique output series.
-// For example, the expression `rate(foo[5m])` produces only unique series because each input series has the same metric name `foo`,
-// and each series with the name 'foo' must have a unique set of labels.
+// For example, the expression `rate(foo{__type__="gauge", __unit__="bytes"}[5m])` produces only unique series because
+// each input series has the same metric name `foo`, type and unit, and each such series must have a unique set of labels.
 // Thus, when rate() function drops the name label, the output is still guaranteed to be unique.
 // Primary goal of this optimization is to unlock "labels projection" - ability to load only needed labels into memory.
 type EliminateDeduplicateAndMergeOptimizationPass struct {
@@ -143,9 +143,9 @@ func canEliminateDeduplicateAndMergeDelayedNameRemoval(node planning.Node) bool 
 func canEliminateDeduplicateAndMerge(node planning.Node) (bool, error) {
 	switch node := node.(type) {
 	case *core.VectorSelector:
-		return hasExactNameMatcher(node.Matchers), nil
+		return hasExactNameTypeAndUnitMatchers(node.Matchers), nil
 	case *core.MatrixSelector:
-		return hasExactNameMatcher(node.Matchers), nil
+		return hasExactNameTypeAndUnitMatchers(node.Matchers), nil
 	case *core.FunctionCall:
 		if isLabelModifyingFunction(node) {
 			return false, nil
@@ -258,7 +258,7 @@ func walkToSelectors(n planning.Node, examine func(dedupeNeeded int, path []plan
 			sawSelector = true
 
 			var dedupeNeeded int
-			if !hasExactNameMatcher(e.Matchers) {
+			if !hasExactNameTypeAndUnitMatchers(e.Matchers) {
 				dedupeNeeded = 1
 			}
 
@@ -267,7 +267,7 @@ func walkToSelectors(n planning.Node, examine func(dedupeNeeded int, path []plan
 			sawSelector = true
 
 			var dedupeNeeded int
-			if !hasExactNameMatcher(e.Matchers) {
+			if !hasExactNameTypeAndUnitMatchers(e.Matchers) {
 				dedupeNeeded = 1
 			}
 
@@ -303,12 +303,28 @@ func isLabelModifyingFunction(node planning.Node) bool {
 	return false
 }
 
-func hasExactNameMatcher(matchers []core.LabelMatcher) bool {
+// hasExactNameTypeAndUnitMatchers returns true if matchers pin the metric name, type and unit labels with exact matchers.
+//
+// Prometheus' engine drops __type__ and __unit__ together with __name__, so series with the same name that differ
+// only in their type or unit become identical. Only pinning all three labels proves that the remaining labels
+// distinguish the series.
+func hasExactNameTypeAndUnitMatchers(matchers []core.LabelMatcher) bool {
+	var hasName, hasType, hasUnit bool
+
 	for _, matcher := range matchers {
-		if matcher.Name == model.MetricNameLabel && matcher.Type == labels.MatchEqual {
-			return true
+		if matcher.Type != labels.MatchEqual {
+			continue
+		}
+
+		switch matcher.Name {
+		case model.MetricNameLabel:
+			hasName = true
+		case model.MetricTypeLabel:
+			hasType = true
+		case model.MetricUnitLabel:
+			hasUnit = true
 		}
 	}
 
-	return false
+	return hasName && hasType && hasUnit
 }

@@ -18,10 +18,10 @@ import (
 	"github.com/go-kit/log/level"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
-	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/timestamp"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/schema"
 
 	apierror "github.com/grafana/mimir/pkg/api/error"
 	"github.com/grafana/mimir/pkg/mimirpb"
@@ -612,12 +612,12 @@ func (p *QueryPlanner) nodeFromExpr(expr parser.Expr, timeRange types.QueryTimeR
 				return nil, compat.NewNotSupportedError("'fill' modifier with many-to-one/one-to-many matching (group_left/group_right)")
 			}
 
-			// The match group key keeps __name__ when the query lists it in on(...), but the output
-			// labels of a filled series always drop __name__. So two match groups that differ only
-			// by __name__ produce the same output labels. The engine then needs one output series
+			// The match group key keeps __name__, __type__ and __unit__ when the query lists them in on(...),
+			// but the output labels of a filled series drop __name__, and Prometheus' engine also drops __type__ and
+			// __unit__. So two match groups that differ only by one of them produce the same output labels. The engine then needs one output series
 			// that draws from several match groups. MQE does not support that yet.
-			if expr.VectorMatching.On && slices.Contains(expr.VectorMatching.MatchingLabels, model.MetricNameLabel) {
-				return nil, compat.NewNotSupportedError("'fill' modifier with __name__ in the 'on' clause")
+			if expr.VectorMatching.On && slices.ContainsFunc(expr.VectorMatching.MatchingLabels, schema.IsMetadataLabel) {
+				return nil, compat.NewNotSupportedError("'fill' modifier with __name__, __type__ or __unit__ in the 'on' clause")
 			}
 		}
 

@@ -410,7 +410,7 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 				enableDelayedNameRemoval,
 				true,
 				1,
-				[]string{"FunctionCall: max_over_time(...)", "Subquery: [11s:10s]"},
+				[]string{"DeduplicateAndMerge", "FunctionCall: max_over_time(...)", "Subquery: [11s:10s]"},
 			),
 			expectedResponseMessages: []*frontendv2pb.QueryResultStreamRequest{
 				newSeriesMetadataMessage(
@@ -574,11 +574,11 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 			req: createQueryRequestWithPerNodeAnnotationsDisabled(`sum by (idx) (rate(my_series{idx="0"}[11s] offset -30s)) + quantile by (idx) (2, my_series{idx="0"})`, instantQueryTimeRange),
 			expectedResponseMessages: []*frontendv2pb.QueryResultStreamRequest{
 				newSeriesMetadataMessage(
-					6,
+					7,
 					querierpb.SeriesMetadata{Labels: mimirpb.FromLabelsToLabelAdapters(labels.FromStrings("idx", "0"))},
 				),
 				newInstantVectorSeriesDataMessage(
-					6,
+					7,
 					querierpb.InstantVectorSeriesData{
 						Floats: []mimirpb.FloatSample{
 							{TimestampMs: 0, Value: math.Inf(1)},
@@ -600,7 +600,7 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						},
 					},
 					map[int64]types.EncodedOperatorEvaluationStats{
-						6: {
+						7: {
 							TimeRange: instantQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
 								SamplesProcessedPerStep:     []int64{3},
@@ -621,11 +621,11 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 			req: createQueryRequest(`sum by (idx) (rate(my_series{idx="0"}[11s] offset -30s)) + quantile by (idx) (2, my_series{idx="0"})`, instantQueryTimeRange),
 			expectedResponseMessages: []*frontendv2pb.QueryResultStreamRequest{
 				newSeriesMetadataMessage(
-					6,
+					7,
 					querierpb.SeriesMetadata{Labels: mimirpb.FromLabelsToLabelAdapters(labels.FromStrings("idx", "0"))},
 				),
 				newInstantVectorSeriesDataMessage(
-					6,
+					7,
 					querierpb.InstantVectorSeriesData{
 						Floats: []mimirpb.FloatSample{
 							{TimestampMs: 0, Value: math.Inf(1)},
@@ -647,7 +647,7 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						},
 					},
 					map[int64]types.EncodedOperatorEvaluationStats{
-						6: {
+						7: {
 							TimeRange: instantQueryTimeRange.Encode(),
 							AllSeries: types.EncodedSubsetStats{
 								SamplesProcessedPerStep:     []int64{3},
@@ -657,7 +657,7 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 						},
 					},
 					map[int64]querierpb.Annotations{
-						6: {
+						7: {
 							Infos:    []string{`PromQL info: metric might not be a counter, name does not end in _total/_sum/_count/_bucket: "my_series" (1:20)`},
 							Warnings: []string{`PromQL warning: quantile value should be between 0 and 1, got 2 (1:79)`},
 						},
@@ -779,8 +779,8 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 				enableDelayedNameRemoval,
 				true,
 				2,
-				[]string{"BinaryExpression: LHS + RHS, hints exclude ()", "LHS: FunctionCall: abs(...)"},
-				[]string{"BinaryExpression: LHS + RHS, hints exclude ()", "RHS: FunctionCall: ceil(...)"},
+				[]string{"BinaryExpression: LHS + RHS, hints exclude ()", "LHS: DeduplicateAndMerge", "FunctionCall: abs(...)"},
+				[]string{"BinaryExpression: LHS + RHS, hints exclude ()", "RHS: DeduplicateAndMerge", "FunctionCall: ceil(...)"},
 			),
 			expectedResponseMessages: []*frontendv2pb.QueryResultStreamRequest{
 				newSeriesMetadataMessage(
@@ -898,8 +898,8 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 				enableDelayedNameRemoval,
 				true,
 				1,
-				[]string{"BinaryExpression: LHS + RHS, hints exclude ()", "LHS: FunctionCall: max_over_time(...)", "Subquery: [11s:10s]"},
-				[]string{"BinaryExpression: LHS + RHS, hints exclude ()", "RHS: FunctionCall: min_over_time(...)", "Subquery: [11s:10s]"},
+				[]string{"BinaryExpression: LHS + RHS, hints exclude ()", "LHS: DeduplicateAndMerge", "FunctionCall: max_over_time(...)", "Subquery: [11s:10s]"},
+				[]string{"BinaryExpression: LHS + RHS, hints exclude ()", "RHS: DeduplicateAndMerge", "FunctionCall: min_over_time(...)", "Subquery: [11s:10s]"},
 			),
 			expectedResponseMessages: []*frontendv2pb.QueryResultStreamRequest{
 				newSeriesMetadataMessage(
@@ -1108,7 +1108,7 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 				1,
 				[]string{"BinaryExpression: LHS + RHS, hints exclude ()", "LHS: DeduplicateAndMerge", "BinaryExpression: LHS + RHS", "LHS: NumberLiteral: 12"},
 				[]string{"BinaryExpression: LHS + RHS, hints exclude ()", "LHS: DeduplicateAndMerge", "BinaryExpression: LHS + RHS", `RHS: VectorSelector: {__name__="my_series"}`},
-				[]string{"BinaryExpression: LHS + RHS, hints exclude ()", "RHS: FunctionCall: min_over_time(...)", "Subquery: [11s:10s]"},
+				[]string{"BinaryExpression: LHS + RHS, hints exclude ()", "RHS: DeduplicateAndMerge", "FunctionCall: min_over_time(...)", "Subquery: [11s:10s]"},
 			),
 			expectedResponseMessages: []*frontendv2pb.QueryResultStreamRequest{
 				newScalarMessage(0,

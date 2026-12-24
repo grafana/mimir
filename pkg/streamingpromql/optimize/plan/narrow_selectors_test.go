@@ -98,6 +98,27 @@ func TestNarrowSelectorsOptimizationPass(t *testing.T) {
 			expectedAttempts: 1,
 			expectedModified: 0,
 		},
+		"binary expression on metric type, unit and other label": {
+			// __type__ and __unit__ are never useful as narrowing matchers, like __name__.
+			expr: `some_metric + on (__type__, __unit__, cluster) some_other_metric`,
+			expectedPlan: `
+				- BinaryExpression: LHS + on (__type__, __unit__, cluster) RHS, hints include (cluster)
+					- LHS: VectorSelector: {__name__="some_metric"}
+					- RHS: VectorSelector: {__name__="some_other_metric"}
+			`,
+			expectedAttempts: 1,
+			expectedModified: 1,
+		},
+		"binary expression on metric type and unit only": {
+			expr: `some_metric + on (__type__, __unit__) some_other_metric`,
+			expectedPlan: `
+				- BinaryExpression: LHS + on (__type__, __unit__) RHS
+					- LHS: VectorSelector: {__name__="some_metric"}
+					- RHS: VectorSelector: {__name__="some_other_metric"}
+			`,
+			expectedAttempts: 1,
+			expectedModified: 0,
+		},
 		"nested binary expression on raw vector selectors": {
 			// The output series of the RHS only have the cluster label.
 			expr: `some_metric + (some_other_metric / on (cluster) some_third_metric)`,
@@ -127,6 +148,17 @@ func TestNarrowSelectorsOptimizationPass(t *testing.T) {
 			expectedPlan: `
 				- BinaryExpression: LHS / RHS, hints include (region)
 					- LHS: AggregateExpression: sum by (__name__, region)
+						- VectorSelector: {__name__="some_metric"}
+					- RHS: VectorSelector: {__name__="some_other_metric"}
+			`,
+			expectedAttempts: 1,
+			expectedModified: 1,
+		},
+		"binary expression aggregation with metric type and unit grouping": {
+			expr: `sum by (__type__, __unit__, region) (some_metric) / some_other_metric`,
+			expectedPlan: `
+				- BinaryExpression: LHS / RHS, hints include (region)
+					- LHS: AggregateExpression: sum by (__type__, __unit__, region)
 						- VectorSelector: {__name__="some_metric"}
 					- RHS: VectorSelector: {__name__="some_other_metric"}
 			`,
