@@ -1023,7 +1023,7 @@ func TestOTelCTZeroIngestion(t *testing.T) {
 			}(),
 			expected: mimirpb.TimeSeries{
 				Labels:           []mimirpb.LabelAdapter{{Name: "__name__", Value: "test_metric"}, {Name: "metric_attr", Value: "metric value"}},
-				Samples:          []mimirpb.Sample{{TimestampMs: ts.UnixMilli(), Value: 5}},
+				Samples:          []mimirpb.Sample{{TimestampMs: ts.UnixMilli(), Value: 5, StartTimestamp: ts.Add(-time.Minute).UnixMilli()}},
 				CreatedTimestamp: ts.Add(-time.Minute).UnixMilli(),
 			},
 		},
