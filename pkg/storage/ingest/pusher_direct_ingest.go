@@ -40,10 +40,10 @@ func WithRecordIngester(ingester RecordIngester) PusherConsumerOption {
 
 // consumeDirectIngest sends each tenant's records to one worker to preserve Kafka order.
 // The workers must finish before the caller can release their records.
-func (c PusherConsumer) consumeDirectIngest(ctx context.Context, records iter.Seq[*kgo.Record]) error {
+func (c PusherConsumer) consumeDirectIngest(ctx context.Context, records iter.Seq[*kgo.Record], skipped *skippedRecordCounts) error {
 	workers := c.kafkaConfig.IngestionConcurrencyMax
 	if workers <= 1 {
-		return c.ingestRecords(ctx, records)
+		return c.ingestRecords(ctx, records, skipped)
 	}
 
 	group, workerCtx := errgroup.WithContext(ctx)
@@ -58,7 +58,7 @@ func (c PusherConsumer) consumeDirectIngest(ctx context.Context, records iter.Se
 						return
 					}
 				}
-			})
+			}, skipped)
 		})
 	}
 dispatch:
@@ -89,20 +89,20 @@ func directIngestWorker(tenantID []byte, workers int) int {
 }
 
 // ingestRecords pushes the records in order, stopping at the first server error.
-func (c PusherConsumer) ingestRecords(ctx context.Context, records iter.Seq[*kgo.Record]) error {
+func (c PusherConsumer) ingestRecords(ctx context.Context, records iter.Seq[*kgo.Record], skipped *skippedRecordCounts) error {
 	errorHandler := newPushErrorHandler(c.metrics.storagePusherMetrics, util_log.NewSampler(c.kafkaConfig.FallbackClientErrorSampleRate), c.logger)
 	for rec := range records {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := c.ingestRecord(rec, errorHandler); err != nil {
+		if err := c.ingestRecord(rec, errorHandler, skipped); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (c PusherConsumer) ingestRecord(rec *kgo.Record, errorHandler *pushErrorHandler) error {
+func (c PusherConsumer) ingestRecord(rec *kgo.Record, errorHandler *pushErrorHandler, skipped *skippedRecordCounts) error {
 	tenantID := string(rec.Key)
 	spanLog, ctx := spanlogger.New(user.InjectOrgID(rec.Context, tenantID), c.logger, tracer, "PusherConsumer.ingestRecord")
 	defer spanLog.Finish()
@@ -111,6 +111,7 @@ func (c PusherConsumer) ingestRecord(rec *kgo.Record, errorHandler *pushErrorHan
 	err := c.recordIngester.IngestRecord(ctx, rec.Value, ParseRecordVersion(rec))
 	c.metrics.storagePusherMetrics.processingTime.WithLabelValues("record").Observe(time.Since(start).Seconds())
 	if errors.Is(err, ErrMalformedRecord) {
+		skipped.add(err)
 		level.Error(spanLog).Log("msg", "failed to parse write request; skipping", "err", err)
 		return nil
 	}

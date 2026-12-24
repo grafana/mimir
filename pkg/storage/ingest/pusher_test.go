@@ -80,7 +80,9 @@ func TestPusherConsumer(t *testing.T) {
 		expectedWRs []*mimirpb.WriteRequest
 		expErr      string
 
-		expectedLogLines []string
+		expectedLogLines           []string
+		expectedSkippedInvalid     int
+		expectedSkippedUnsupported int
 	}{
 		"single record": {
 			records: []testRecord{
@@ -119,6 +121,7 @@ func TestPusherConsumer(t *testing.T) {
 			expectedLogLines: []string{
 				"level=error msg=\"failed to parse write request; skipping\" err=\"parsing ingest consumer write request: proto: WriteRequest: illegal tag 0 (wire type 0)\"",
 			},
+			expectedSkippedInvalid: 1,
 		},
 		"mixed record versions": {
 			records: []testRecord{
@@ -148,6 +151,7 @@ func TestPusherConsumer(t *testing.T) {
 			expectedLogLines: []string{
 				"level=error msg=\"failed to parse write request; skipping\" err=\"parsing ingest consumer write request: received a record with an unsupported version: 101, max supported version: 2\"",
 			},
+			expectedSkippedUnsupported: 1,
 		},
 		"failed processing of record": {
 			records: []testRecord{
@@ -173,6 +177,23 @@ func TestPusherConsumer(t *testing.T) {
 			},
 			expectedWRs: writeReqs[0:2],
 			expErr:      assert.AnError.Error(),
+		},
+		"failed processing after a skipped record": {
+			// The batch is consumed again after the error, so its skipped record is not counted yet.
+			records: []testRecord{
+				{content: []byte{0}, tenantID: tenantID},
+				{content: wrBytes[0], tenantID: tenantID},
+				{content: wrBytes[1], tenantID: tenantID},
+			},
+			responses: []response{
+				okResponse,
+				{err: assert.AnError},
+			},
+			expectedWRs: writeReqs[0:2],
+			expErr:      assert.AnError.Error(),
+			expectedLogLines: []string{
+				"level=error msg=\"failed to parse write request; skipping\" err=\"parsing ingest consumer write request: proto: WriteRequest: illegal tag 0 (wire type 0)\"",
+			},
 		},
 		"failed processing & failed unmarshalling": {
 			records: []testRecord{
@@ -246,7 +267,8 @@ func TestPusherConsumer(t *testing.T) {
 			})
 
 			logs := &concurrency.SyncBuffer{}
-			metrics := NewPusherConsumerMetrics(prometheus.NewPedanticRegistry())
+			reg := prometheus.NewPedanticRegistry()
+			metrics := NewPusherConsumerMetrics(reg)
 			c := NewPusherConsumer(pusher, KafkaConfig{}, metrics, log.NewLogfmtLogger(logs))
 			err := c.Consume(context.Background(), kafkaRecordsAll(t, tc.records))
 			if tc.expErr == "" {
@@ -254,6 +276,13 @@ func TestPusherConsumer(t *testing.T) {
 			} else {
 				assert.ErrorContains(t, err, tc.expErr)
 			}
+
+			assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(fmt.Sprintf(`
+				# HELP cortex_ingest_storage_reader_records_skipped_total Number of records fetched from Kafka that were skipped without being ingested, so their samples are lost. The reason is 'unsupported_version' when the record was written in a version newer than this build can read, and 'invalid' when its content couldn't be parsed.
+				# TYPE cortex_ingest_storage_reader_records_skipped_total counter
+				cortex_ingest_storage_reader_records_skipped_total{reason="invalid"} %d
+				cortex_ingest_storage_reader_records_skipped_total{reason="unsupported_version"} %d
+			`, tc.expectedSkippedInvalid, tc.expectedSkippedUnsupported)), "cortex_ingest_storage_reader_records_skipped_total"))
 
 			var logLines []string
 			if logsStr := logs.String(); logsStr != "" {

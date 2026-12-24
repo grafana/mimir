@@ -168,7 +168,8 @@ Refer back to this document if further in-depth information is desired.
         `main`, `release-3.2`, `release-3.1`, and `release-2.10`.
   - [ ] Announce the release on socials
   - [ ] Open a PR to add the new version to the backward compatibility integration test (`integration/backward_compatibility.go`)
-    - Keep the last 3 minor releases
+    - Keep the last 3 minor releases in `DefaultPreviousVersionImages` for upgrades.
+    - Set `stableReleaseImage` to the new release for downgrades and keep it in the upgrade list.
   - [ ] Ensure the workflow to sync linux packages (RPM, deb) runs successfully within the next N hours or trigger it manually
   - [ ] [Publish dashboards to grafana.com](https://github.com/grafana/mimir/blob/main/RELEASE.md#publish-a-stable-release)
     - _This is addressed by Grafana Labs_
