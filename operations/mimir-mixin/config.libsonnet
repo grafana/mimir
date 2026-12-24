@@ -282,6 +282,17 @@
     workload_group_regex: '(.*?)(?:-zone-[a-z])?((?:-rc|-wc)-[0-9]+)?',
     workload_group_replacement: '$1$2',
 
+    // Workload names used in the deployment label of the scaling rules. Set them to match
+    // your deployment, for example 'mimir-ingester' when installed with the Helm chart.
+    scaling_deployment_names: {
+      distributor: 'distributor',
+      ingester: 'ingester',
+      memcached: 'memcached',
+    },
+    // Job label regex of the memcached instances in the memcached scaling rule. The Helm chart sets the
+    // job label to '<namespace>/chunks-cache', so use '.+/chunks-cache' there.
+    scaling_memcached_job_regex: '.+/memcached',
+
     // Whether alerts for experimental ingest storage are enabled.
     ingest_storage_enabled: true,
 

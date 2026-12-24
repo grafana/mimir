@@ -149,7 +149,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
             // Distributors should be able to deal with 240k samples/s.
             record: '%(alert_aggregation_rule_prefix)s_deployment_reason:required_replicas:count' % _config,
             labels: {
-              deployment: 'distributor',
+              deployment: _config.scaling_deployment_names.distributor,
               reason: 'sample_rate',
             },
             expr: |||
@@ -168,7 +168,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
             // and ingester can have 80k samples/s.
             record: '%(alert_aggregation_rule_prefix)s_deployment_reason:required_replicas:count' % _config,
             labels: {
-              deployment: 'distributor',
+              deployment: _config.scaling_deployment_names.distributor,
               reason: 'sample_rate_limits',
             },
             expr: |||
@@ -183,7 +183,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
             // NB we measure this at the distributors and multiple by RF (3).
             record: '%(alert_aggregation_rule_prefix)s_deployment_reason:required_replicas:count' % _config,
             labels: {
-              deployment: 'ingester',
+              deployment: _config.scaling_deployment_names.ingester,
               reason: 'sample_rate',
             },
             expr: |||
@@ -201,7 +201,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
             // Ingester should have 1.5M series in memory
             record: '%(alert_aggregation_rule_prefix)s_deployment_reason:required_replicas:count' % _config,
             labels: {
-              deployment: 'ingester',
+              deployment: _config.scaling_deployment_names.ingester,
               reason: 'active_series',
             },
             expr: |||
@@ -220,7 +220,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
             // and ingester can have 1.5M series in memory
             record: '%(alert_aggregation_rule_prefix)s_deployment_reason:required_replicas:count' % _config,
             labels: {
-              deployment: 'ingester',
+              deployment: _config.scaling_deployment_names.ingester,
               reason: 'active_series_limits',
             },
             expr: |||
@@ -235,7 +235,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
             // and ingester can have 80k samples/s.
             record: '%(alert_aggregation_rule_prefix)s_deployment_reason:required_replicas:count' % _config,
             labels: {
-              deployment: 'ingester',
+              deployment: _config.scaling_deployment_names.ingester,
               reason: 'sample_rate_limits',
             },
             expr: |||
@@ -249,7 +249,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
             // Ingesters store 96h of data on disk - we want memcached to store 1/4 of that.
             record: '%(alert_aggregation_rule_prefix)s_deployment_reason:required_replicas:count' % _config,
             labels: {
-              deployment: 'memcached',
+              deployment: _config.scaling_deployment_names.memcached,
               reason: 'active_series',
             },
             expr: |||
@@ -259,7 +259,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
                 ) / 4)
                   /
                 avg by (%(alert_aggregation_labels)s) (
-                  memcached_limit_bytes{job=~".+/memcached"}
+                  memcached_limit_bytes{job=~"%(scaling_memcached_job_regex)s"}
                 )
               )
             ||| % _config,
