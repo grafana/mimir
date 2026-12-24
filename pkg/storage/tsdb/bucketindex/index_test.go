@@ -6,6 +6,7 @@
 package bucketindex
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/oklog/ulid/v2"
@@ -27,6 +28,57 @@ func TestIndex_RemoveBlock(t *testing.T) {
 	idx.RemoveBlock(block2)
 	assert.ElementsMatch(t, []ulid.ULID{block1, block3}, idx.Blocks.GetULIDs())
 	assert.ElementsMatch(t, []ulid.ULID{block3}, idx.BlockDeletionMarks.GetULIDs())
+}
+
+func TestIndex_RemoveBlockFunc(t *testing.T) {
+	block1 := ulid.MustNew(1, nil)
+	block2 := ulid.MustNew(2, nil)
+	block3 := ulid.MustNew(3, nil)
+	block4 := ulid.MustNew(4, nil)
+	unknown := ulid.MustNew(5, nil)
+
+	newIndex := func() *Index {
+		return &Index{
+			Blocks:             Blocks{{ID: block1}, {ID: block2}, {ID: block3}, {ID: block4}},
+			BlockDeletionMarks: BlockDeletionMarks{{ID: block2}, {ID: block3}, {ID: block4}},
+		}
+	}
+
+	tests := map[string]struct {
+		remove             []ulid.ULID
+		expectedBlocks     []ulid.ULID
+		expectedDelMarkIDs []ulid.ULID
+	}{
+		"remove nothing": {
+			remove:             nil,
+			expectedBlocks:     []ulid.ULID{block1, block2, block3, block4},
+			expectedDelMarkIDs: []ulid.ULID{block2, block3, block4},
+		},
+		"remove single block": {
+			remove:             []ulid.ULID{block2},
+			expectedBlocks:     []ulid.ULID{block1, block3, block4},
+			expectedDelMarkIDs: []ulid.ULID{block3, block4},
+		},
+		"remove multiple blocks": {
+			remove:             []ulid.ULID{block1, block3, unknown},
+			expectedBlocks:     []ulid.ULID{block2, block4},
+			expectedDelMarkIDs: []ulid.ULID{block2, block4},
+		},
+		"remove all blocks": {
+			remove:             []ulid.ULID{block1, block2, block3, block4},
+			expectedBlocks:     []ulid.ULID{},
+			expectedDelMarkIDs: []ulid.ULID{},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			idx := newIndex()
+			idx.RemoveBlockFunc(func(id ulid.ULID) bool { return slices.Contains(tc.remove, id) })
+			assert.Equal(t, tc.expectedBlocks, idx.Blocks.GetULIDs())
+			assert.Equal(t, tc.expectedDelMarkIDs, idx.BlockDeletionMarks.GetULIDs())
+		})
+	}
 }
 
 func TestDetectBlockSegmentsFormat(t *testing.T) {
