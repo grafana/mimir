@@ -432,10 +432,10 @@ func TestDistributor_prePushValidationMiddleware(t *testing.T) {
 				if seriesLbls == nil {
 					seriesLbls = validLabels
 				}
-				writeReq.Timeseries = append(
-					writeReq.Timeseries,
-					makeTimeseries(seriesLbls, s.samples, s.histograms, s.exemplars),
-				)
+				ts := makeTimeseries(seriesLbls, s.samples, s.histograms, s.exemplars)
+				// Every sample stands for one source data point.
+				ts.SourceDataPoints = len(s.samples) + len(s.histograms)
+				writeReq.Timeseries = append(writeReq.Timeseries, ts)
 			}
 
 			writeReq.Metadata = tc.metadata
@@ -479,7 +479,7 @@ func TestDistributor_prePushValidationMiddleware(t *testing.T) {
 					}
 				}
 				if tc.wantSoftErr {
-					assert.Equal(t, wantRejectedSamples, vErr.rejectedSamples)
+					assert.Equal(t, wantRejectedSamples, vErr.rejectedDataPoints)
 				}
 			}
 
