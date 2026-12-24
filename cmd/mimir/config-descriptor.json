@@ -6720,7 +6720,7 @@
                 "kind": "field",
                 "name": "allowed_frequency",
                 "required": false,
-                "desc": "Minimum duration between matching queries. If a matching query arrives more often than this, it is rejected.",
+                "desc": "Minimum duration between matching queries. If a matching query arrives more often than this, it is rejected. The value must be between 1s and 720h. The query limiter ignores fractions of a second.",
                 "fieldValue": null,
                 "fieldDefaultValue": null,
                 "fieldType": "duration"

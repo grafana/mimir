@@ -98,6 +98,7 @@ var (
 	errNegativeMaxBlocksPerStoreRequest            = fmt.Errorf("-%s must be 0 or greater", MaxBlocksPerStoreRequestFlag)
 	errInvalidFloatChunkEncoding                   = fmt.Errorf("invalid float chunk encoding (supported values: %s)", strings.Join(FloatChunkEncodingValues, ", "))
 	errInvalidHistogramChunkEncoding               = fmt.Errorf("invalid histogram chunk encoding (supported values: %s)", strings.Join(HistogramChunkEncodingValues, ", "))
+	errInvalidLimitedQueryAllowedFrequency         = fmt.Errorf("allowed_frequency must be between %s and %s", minLimitedQueryAllowedFrequency, maxLimitedQueryAllowedFrequency)
 )
 
 const (
@@ -810,6 +811,12 @@ func (l *Limits) Validate() error {
 
 	if l.EarlyHeadCompactionMinEstimatedSeriesReductionPercentage < 0 || l.EarlyHeadCompactionMinEstimatedSeriesReductionPercentage > 100 {
 		return fmt.Errorf("early_head_compaction_min_estimated_series_reduction_percentage must be between 0 and 100")
+	}
+
+	for i, q := range l.LimitedQueries {
+		if q.AllowedFrequency < minLimitedQueryAllowedFrequency || q.AllowedFrequency > maxLimitedQueryAllowedFrequency {
+			return fmt.Errorf("limited_queries[%d]: %w, got %s", i, errInvalidLimitedQueryAllowedFrequency, q.AllowedFrequency)
+		}
 	}
 
 	// Validate additional custom tracker config doesn't exceed the limit.
