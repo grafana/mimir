@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/httpgrpc"
@@ -19,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/mimir/pkg/util"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
 
@@ -42,6 +45,12 @@ func (timeoutNetError) Temporary() bool { return true }
 func canceledContext() context.Context {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
+	return ctx
+}
+
+func expiredContext() context.Context {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
 	return ctx
 }
 
@@ -86,13 +95,51 @@ func TestWrapParserError(t *testing.T) {
 			expectedIs:     io.ErrUnexpectedEOF,
 		},
 		{
+			name:           "connection reset with canceled request context maps to 499",
+			ctx:            canceledContext(),
+			err:            fmt.Errorf("read body: %w", syscall.ECONNRESET),
+			expectedStatus: statusClientClosedRequest,
+			expectedIs:     syscall.ECONNRESET,
+		},
+		{
+			name:           "unexpected EOF with expired request context maps to 408",
+			ctx:            expiredContext(),
+			err:            fmt.Errorf("read body: %w", io.ErrUnexpectedEOF),
+			expectedStatus: http.StatusRequestTimeout,
+			expectedIs:     io.ErrUnexpectedEOF,
+		},
+		{
 			name:           "malformed payload maps to 400",
 			err:            errors.New("decompress snappy: corrupt input"),
 			expectedStatus: http.StatusBadRequest,
 		},
 		{
+			name:           "malformed payload with canceled request context still maps to 400",
+			ctx:            canceledContext(),
+			err:            errors.New("decompress snappy: corrupt input"),
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "malformed payload with expired request context still maps to 400",
+			ctx:            expiredContext(),
+			err:            errors.New("proto: cannot parse invalid wire-format data"),
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
 			name:           "unexpected EOF from decoding maps to 400, not 408",
 			err:            io.ErrUnexpectedEOF,
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "truncated proto message with canceled request context still maps to 400",
+			ctx:            canceledContext(),
+			err:            util.UnmarshalError{Err: io.ErrUnexpectedEOF},
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "truncated proto message with expired request context still maps to 400",
+			ctx:            expiredContext(),
+			err:            util.UnmarshalError{Err: io.ErrUnexpectedEOF},
 			expectedStatus: http.StatusBadRequest,
 		},
 		{
@@ -194,6 +241,33 @@ func TestHandlers_BodyReadErrorStatus(t *testing.T) {
 				resp := httptest.NewRecorder()
 				h.handler.ServeHTTP(resp, newRequest(io.NopCloser(bytes.NewReader(h.malformed)), h.contentType))
 				assert.Equal(t, http.StatusBadRequest, resp.Code)
+			})
+
+			t.Run("malformed payload with canceled request context returns 400", func(t *testing.T) {
+				req := newRequest(io.NopCloser(bytes.NewReader(h.malformed)), h.contentType)
+				ctx, cancel := context.WithCancel(req.Context())
+				cancel()
+				resp := httptest.NewRecorder()
+				h.handler.ServeHTTP(resp, req.WithContext(ctx))
+				assert.Equal(t, http.StatusBadRequest, resp.Code)
+			})
+
+			t.Run("malformed payload with expired request context returns 400", func(t *testing.T) {
+				req := newRequest(io.NopCloser(bytes.NewReader(h.malformed)), h.contentType)
+				ctx, cancel := context.WithDeadline(req.Context(), time.Now().Add(-time.Second))
+				defer cancel()
+				resp := httptest.NewRecorder()
+				h.handler.ServeHTTP(resp, req.WithContext(ctx))
+				assert.Equal(t, http.StatusBadRequest, resp.Code)
+			})
+
+			t.Run("disconnect during body read with canceled request context returns 499", func(t *testing.T) {
+				req := newRequest(errReader{err: fmt.Errorf("read body: %w", io.ErrUnexpectedEOF)}, h.contentType)
+				ctx, cancel := context.WithCancel(req.Context())
+				cancel()
+				resp := httptest.NewRecorder()
+				h.handler.ServeHTTP(resp, req.WithContext(ctx))
+				assert.Equal(t, statusClientClosedRequest, resp.Code)
 			})
 		})
 	}

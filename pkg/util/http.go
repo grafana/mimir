@@ -147,6 +147,24 @@ const (
 	Zstd
 )
 
+// UnmarshalError wraps a proto unmarshal failure in ParseProtoReader: the
+// body was fully read and decompressed, but its contents are not a valid
+// proto message. Callers can match it with errors.As to tell a malformed
+// payload apart from a body-read failure, which may surface as the same
+// underlying error (for example io.ErrUnexpectedEOF for both a truncated
+// stream and a truncated message).
+type UnmarshalError struct {
+	Err error
+}
+
+func (e UnmarshalError) Error() string {
+	return e.Err.Error()
+}
+
+func (e UnmarshalError) Unwrap() error {
+	return e.Err
+}
+
 // ParseProtoReader parses a compressed proto from an io.Reader.
 // You can pass in an optional RequestBuffers.
 // If no error is returned, the returned actualSize is the size of the uncompressed proto.
@@ -170,7 +188,7 @@ func ParseProtoReader(ctx context.Context, reader io.Reader, expectedSize, maxSi
 	if err != nil {
 		sp.AddEvent("util.ParseProtoReader[unmarshal failed]")
 		sp.RecordError(err)
-		return 0, err
+		return 0, UnmarshalError{Err: err}
 	}
 
 	sp.AddEvent("util.ParseProtoReader[unmarshal done]")
