@@ -167,12 +167,15 @@ func TestIngester_ShouldReplayPartitionAtStartupAndThenJoinTheRings(t *testing.T
 		reg                = prometheus.NewRegistry()
 		fetchRequestsCount = atomic.NewInt64(0)
 		series1            = mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{
-			Labels:  mimirpb.FromLabelsToLabelAdapters(labels.FromStrings(model.MetricNameLabel, "series_1")),
-			Samples: []mimirpb.Sample{{TimestampMs: 1000, Value: 10}},
+			Labels: mimirpb.FromLabelsToLabelAdapters(labels.FromStrings(model.MetricNameLabel, "series_1")),
+			Samples: []mimirpb.Sample{
+				{TimestampMs: 0, Value: 10},
+				{TimestampMs: (90 * time.Minute).Milliseconds(), Value: 11},
+			},
 		}}
 		series2 = mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{
 			Labels:  mimirpb.FromLabelsToLabelAdapters(labels.FromStrings(model.MetricNameLabel, "series_2")),
-			Samples: []mimirpb.Sample{{TimestampMs: 1000, Value: 10}},
+			Samples: []mimirpb.Sample{{TimestampMs: (30 * time.Minute).Milliseconds(), Value: 10}},
 		}}
 	)
 
@@ -327,13 +330,25 @@ func TestIngester_ShouldReplayPartitionAtStartupAndThenJoinTheRings(t *testing.T
 	assert.Equal(t, headCompactionIntervalWhileStarting, firstInterval)
 	assert.Equal(t, headCompactionIntervalWhileStarting, standardInterval)
 
-	assert.Eventually(t, func() bool {
-		return testutil.ToFloat64(ingester.metrics.compactionsTriggered) > 0
+	// Simulate an idle head restored from the WAL. Flushing it would reject the older sample still in Kafka.
+	db := ingester.getTSDB(userID)
+	require.NotNil(t, db)
+	db.setLastUpdate(time.Now().Add(-2 * ingester.compactionIdleTimeout))
+	before := testutil.ToFloat64(ingester.metrics.compactionsTriggered)
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(ingester.metrics.compactionsTriggered) > before && ingester.numCompactionsInProgress.Load() == 0
 	}, 5*time.Second, 10*time.Millisecond)
 
 	// Since the ingester it still replaying the partition we expect it to be in starting state.
 	assert.Equal(t, services.Starting, ingester.State())
 	assert.Equal(t, services.New, ingester.lifecycler.State())
+
+	// Early compaction may reclaim old data, but the next record is exactly at the append boundary.
+	minTime, ok := db.Head().MinInOrderAppendTime()
+	require.True(t, ok)
+	require.Equal(t, series2.Samples[0].TimestampMs, minTime)
+	ingester.compactBlocks(ctx, true, time.Now().Add(-cfg.ActiveSeriesMetrics.IdleTimeout).UnixMilli(), nil)
+	require.Equal(t, minTime, db.Head().TimeBounds().MinTime)
 
 	// Write one more request to Kafka. This will cause the ingester to consume up until the
 	// "last produced offset" returned by the mocked Kafka, and so consider the catch up complete.
@@ -344,6 +359,7 @@ func TestIngester_ShouldReplayPartitionAtStartupAndThenJoinTheRings(t *testing.T
 		return ingester.State()
 	})
 	assert.Equal(t, services.Running, ingester.lifecycler.State())
+	require.Equal(t, uint64(expectedSeriesToReplay), db.Head().NumSeries())
 
 	assert.Eventually(t, func() bool {
 		// Use the ring to check the instance state instead of the lifecycler interface.
