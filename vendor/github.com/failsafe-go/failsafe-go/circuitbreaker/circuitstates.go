@@ -25,6 +25,9 @@ type circuitState[R any] interface {
 	remainingDelay() time.Duration
 	tryAcquirePermit() bool
 	checkThresholdAndReleasePermit(exec failsafe.Execution[R])
+
+	// releasePermit returns a permit that was acquired but will never be recorded, without recording a result.
+	releasePermit()
 }
 
 type closedState[R any] struct {
@@ -55,6 +58,9 @@ func (s *closedState[R]) remainingDelay() time.Duration {
 
 func (s *closedState[R]) tryAcquirePermit() bool {
 	return true
+}
+
+func (s *closedState[R]) releasePermit() {
 }
 
 // Checks to see if the executions and failure thresholds have been exceeded, opening the circuit if so.
@@ -105,6 +111,9 @@ func (s *openState[R]) tryAcquirePermit() bool {
 func (s *openState[R]) checkThresholdAndReleasePermit(_ failsafe.Execution[R]) {
 }
 
+func (s *openState[R]) releasePermit() {
+}
+
 type halfOpenState[R any] struct {
 	breaker *circuitBreaker[R]
 	util.ExecutionStats
@@ -140,6 +149,10 @@ func (s *halfOpenState[R]) tryAcquirePermit() bool {
 		return true
 	}
 	return false
+}
+
+func (s *halfOpenState[R]) releasePermit() {
+	s.permittedExecutions++
 }
 
 /*
