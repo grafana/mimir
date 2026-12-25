@@ -8,6 +8,7 @@ import (
 	"github.com/failsafe-go/failsafe-go"
 	"github.com/failsafe-go/failsafe-go/common"
 	"github.com/failsafe-go/failsafe-go/internal"
+	"github.com/failsafe-go/failsafe-go/internal/util"
 	"github.com/failsafe-go/failsafe-go/policy"
 )
 
@@ -61,7 +62,14 @@ func (e *executor[R]) Apply(innerFn func(failsafe.Execution[R]) *common.PolicyRe
 			return internal.FailureResult[R](err)
 		}
 
-		result := innerFn(exec)
+		result := util.ReleaseOnPanic(func() *common.PolicyResult[R] {
+			return innerFn(exec)
+		}, func() {
+			if permit != nil {
+				permit.Drop()
+			}
+		})
+
 		if permit != nil {
 			// Check for cancellation during execution
 			if canceled, _ := execInternal.IsCanceledWithResult(); canceled {

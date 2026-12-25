@@ -96,6 +96,9 @@ type CircuitBreaker[R any] interface {
 
 	// TryAcquirePermit tries to acquire a permit to use the circuit breaker and returns whether a permit was acquired.
 	// Permission will be automatically released when a result or failure is recorded.
+	//
+	// Results recorded directly are applied to the circuit breaker's current state, so callers should only record
+	// results for permits they acquired in that state. Executions run through failsafe.With handle this automatically.
 	TryAcquirePermit() bool
 
 	// RecordResult records an execution result as a success or failure based on the failure handling configuration.
@@ -357,6 +360,48 @@ func (m *eventMetrics) SuccessRate() float64 {
 // Requires external locking.
 func (cb *circuitBreaker[R]) tryAcquirePermit() bool {
 	return cb.state.tryAcquirePermit()
+}
+
+// acquirePermit tries to acquire a permit and returns the state that granted it, else nil. The state is used later to
+// verify that the breaker hasn't changed state before recording an execution result.
+func (cb *circuitBreaker[R]) acquirePermit() circuitState[R] {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if !cb.tryAcquirePermit() {
+		return nil
+	}
+	// Read after acquiring, since acquiring may transition from an open to a half-open state
+	return cb.state
+}
+
+// recordSuccessInState records a success if the breaker is still in the admitted state. Otherwise the result is
+// dropped, since the current state did not admit the execution and has no permit for it.
+func (cb *circuitBreaker[R]) recordSuccessInState(admitted circuitState[R]) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.state == admitted {
+		cb.recordSuccess()
+	}
+}
+
+// recordFailureInState records a failure if the breaker is still in the admitted state. Otherwise the result is
+// dropped, since the current state did not admit the execution and has no permit for it.
+func (cb *circuitBreaker[R]) recordFailureInState(admitted circuitState[R], exec failsafe.Execution[R]) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.state == admitted {
+		cb.recordFailure(exec)
+	}
+}
+
+// releasePermitInState returns a permit without recording a result, if the breaker is still in the admitted state.
+// Otherwise there's nothing to release, since the current state did not admit the execution.
+func (cb *circuitBreaker[R]) releasePermitInState(admitted circuitState[R]) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.state == admitted {
+		cb.state.releasePermit()
+	}
 }
 
 // getDelay returns the delay to wait in the OpenState before transitioning to HalfOpenState. It resolves the base

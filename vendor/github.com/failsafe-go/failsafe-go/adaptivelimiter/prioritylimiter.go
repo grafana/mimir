@@ -94,13 +94,9 @@ func (l *priorityLimiter[R]) AcquirePermit(ctx context.Context) (Permit, error) 
 
 func (l *priorityLimiter[R]) AcquirePermitWithMaxWait(ctx context.Context, maxWaitTime time.Duration) (Permit, error) {
 	level := l.prioritizer.LevelFromContext(ctx)
+	l.recordLevelWhenOverloaded(level)
 	if !l.CanAcquirePermitWithLevel(level) {
 		return nil, ErrExceeded
-	}
-
-	// Record levels when overloaded
-	if l.adaptiveLimiter.semaphore.IsFull() {
-		l.prioritizer.LevelTracker.RecordLevel(level)
 	}
 
 	// Acquire, blocking if necessary
@@ -117,13 +113,9 @@ func (l *priorityLimiter[R]) AcquirePermitWithPriority(ctx context.Context, prio
 }
 
 func (l *priorityLimiter[R]) AcquirePermitWithLevel(ctx context.Context, level int) (Permit, error) {
+	l.recordLevelWhenOverloaded(level)
 	if !l.CanAcquirePermitWithLevel(level) {
 		return nil, ErrExceeded
-	}
-
-	// Record levels when overloaded
-	if l.adaptiveLimiter.semaphore.IsFull() {
-		l.prioritizer.LevelTracker.RecordLevel(level)
 	}
 
 	// Acquire, blocking if necessary
@@ -133,6 +125,14 @@ func (l *priorityLimiter[R]) AcquirePermitWithLevel(ctx context.Context, level i
 	}
 
 	return l.enhancedPermit(ctx, permit), nil
+}
+
+// recordLevelWhenOverloaded records the level when the limiter is full, whether or not the request is admitted, so
+// the Prioritizer's threshold reflects offered traffic rather than just what survived.
+func (l *priorityLimiter[R]) recordLevelWhenOverloaded(level int) {
+	if l.adaptiveLimiter.semaphore.IsFull() {
+		l.prioritizer.LevelTracker.RecordLevel(level)
+	}
 }
 
 func (l *priorityLimiter[R]) CanAcquirePermit(ctx context.Context) bool {

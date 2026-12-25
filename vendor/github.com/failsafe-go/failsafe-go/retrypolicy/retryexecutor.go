@@ -35,16 +35,24 @@ func (e *executor[R]) Apply(innerFn func(failsafe.Execution[R]) *common.PolicyRe
 			defer e.budget.ReleaseExecution()
 		}
 
-		for {
-			// Perform the execution
-			result := innerFn(exec)
-
+		releaseBudgetPermit := func() {
 			if isRetry && e.budget != nil {
 				e.budget.ReleasePermit()
 			}
+		}
+
+		for {
+			// Perform the execution
+			result := util.ReleaseOnPanic(func() *common.PolicyResult[R] {
+				return innerFn(exec)
+			}, releaseBudgetPermit)
+
+			// Release budget permit if needed
+			releaseBudgetPermit()
 
 			// Check for cancellation during execution
 			if canceled, cancelResult := execInternal.IsCanceledWithResult(); canceled {
+				internal.Discard(result)
 				return cancelResult
 			}
 			if e.retriesExceeded {
@@ -58,10 +66,10 @@ func (e *executor[R]) Apply(innerFn func(failsafe.Execution[R]) *common.PolicyRe
 
 			// Record result and check for cancellation during PostExecute
 			if cancelResult := execInternal.RecordResult(result); cancelResult != nil {
+				internal.Discard(result)
 				return cancelResult
 			}
 
-			// Delay
 			delay := e.getDelay(exec)
 			if e.onRetryScheduled != nil {
 				e.onRetryScheduled(failsafe.ExecutionScheduledEvent[R]{
@@ -69,6 +77,11 @@ func (e *executor[R]) Apply(innerFn func(failsafe.Execution[R]) *common.PolicyRe
 					Delay:            delay,
 				})
 			}
+
+			// Discard the result, since it will be retried
+			internal.Discard(result)
+
+			// Delay
 			timer := time.NewTimer(delay)
 			select {
 			case <-timer.C:
@@ -117,6 +130,8 @@ func (e *executor[R]) OnFailure(exec policy.ExecutionInternal[R], result *common
 			e.onRetriesExceeded(failsafe.ExecutionEvent[R]{ExecutionAttempt: exec.CopyWithResult(result)})
 		}
 		if !e.returnLastFailure {
+			// The result won't be returned, so release its resources
+			internal.Discard(result)
 			return internal.FailureResult[R](ExceededError{
 				LastResult: result.Result,
 				LastError:  result.Error,
