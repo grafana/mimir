@@ -219,6 +219,9 @@ func IdentifyMetricsInPrometheus(metricsUsed model.LabelValues, v1api v1.API, jo
 	level.Debug(logger).Log("msg", "starting to analyze metrics in use")
 	var metricsInPrometheus analyze.MetricsInPrometheus
 
+	// A metric can be used by both dashboards and rules, count it once.
+	metricsUsed = slices.Compact(slices.Sorted(slices.Values(metricsUsed)))
+
 	inUseMetricsAnalysisResult, err := AnalyzePrometheus(v1api, metricsUsed, func(model.LabelValue) bool { return false }, jobConcurrency, readTimeout, logger)
 	if err != nil {
 		return metricsInPrometheus, err
