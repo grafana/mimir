@@ -581,6 +581,69 @@ func TestCreateTopics(t *testing.T) {
 		assert.Less(t, time.Since(start), time.Second)
 	})
 
+	t.Run("should retry on invalid replication factor until enough brokers are registered", func(t *testing.T) {
+		var (
+			addr, cluster = createKafkaCluster(t)
+			cfg           = KafkaConfig{
+				Topic:                            "topic-name",
+				AutoCreateTopicDefaultPartitions: 100,
+				AutoCreateTopicMaxRetryDuration:  time.Minute,
+			}
+			requests = atomic.NewInt32(0)
+		)
+		require.NoError(t, cfg.Address.Set(addr))
+
+		cluster.ControlKey(kmsg.CreateTopics.Int16(), func(request kmsg.Request) (kmsg.Response, error, bool) {
+			cluster.KeepControl()
+			r := request.(*kmsg.CreateTopicsRequest)
+
+			// Fail the first two requests like a forming cluster, then let the cluster handle the request.
+			if requests.Inc() > 2 {
+				return nil, nil, false
+			}
+			return &kmsg.CreateTopicsResponse{
+				Version: r.Version,
+				Topics: []kmsg.CreateTopicsResponseTopic{
+					{Topic: cfg.Topic, ErrorCode: kerr.InvalidReplicationFactor.Code},
+				},
+			}, nil, true
+		})
+
+		require.NoError(t, CreateTopics(t.Context(), cfg, log.NewNopLogger(), cfg.Topic))
+		assert.Equal(t, int32(3), requests.Load())
+	})
+
+	t.Run("should return the invalid replication factor error once the max retry duration has passed", func(t *testing.T) {
+		var (
+			addr, cluster = createKafkaCluster(t)
+			cfg           = KafkaConfig{
+				Topic:                            "topic-name",
+				AutoCreateTopicDefaultPartitions: 100,
+				AutoCreateTopicMaxRetryDuration:  2 * time.Second,
+			}
+			requests = atomic.NewInt32(0)
+		)
+		require.NoError(t, cfg.Address.Set(addr))
+
+		cluster.ControlKey(kmsg.CreateTopics.Int16(), func(request kmsg.Request) (kmsg.Response, error, bool) {
+			cluster.KeepControl()
+			requests.Inc()
+			r := request.(*kmsg.CreateTopicsRequest)
+			return &kmsg.CreateTopicsResponse{
+				Version: r.Version,
+				Topics: []kmsg.CreateTopicsResponseTopic{
+					{Topic: cfg.Topic, ErrorCode: kerr.InvalidReplicationFactor.Code},
+				},
+			}, nil, true
+		})
+
+		start := time.Now()
+		err := CreateTopics(t.Context(), cfg, log.NewNopLogger(), cfg.Topic)
+		require.ErrorIs(t, err, kerr.InvalidReplicationFactor)
+		assert.Greater(t, requests.Load(), int32(1))
+		assert.GreaterOrEqual(t, time.Since(start), cfg.AutoCreateTopicMaxRetryDuration)
+	})
+
 	t.Run("should not retry if max retry duration is 0", func(t *testing.T) {
 		var (
 			addr, cluster = createKafkaCluster(t)

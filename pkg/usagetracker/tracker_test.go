@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -28,7 +29,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kfake"
+	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/grafana/mimir/pkg/storage/bucket"
 	"github.com/grafana/mimir/pkg/usagetracker/hll"
@@ -778,6 +781,81 @@ func reconcileAllTrackersPartitionCountTimes(t require.TestingT, trackers map[st
 			require.NoError(t, ut.reconcilePartitions(context.Background()), "Tracker %q could not reconcile", key)
 		}
 	}
+}
+
+func TestUsageTracker_CreatesKafkaTopicsWhileStarting(t *testing.T) {
+	newUnstartedUsageTracker := func(t *testing.T, cfg Config) *UsageTracker {
+		logger := utiltest.NewTestingLogger(t)
+		reg := prometheus.NewPedanticRegistry()
+
+		instanceRing, err := NewInstanceRingClient(cfg.InstanceRing, logger, reg)
+		require.NoError(t, err)
+		startServiceAndStopOnCleanup(t, instanceRing)
+
+		partitionRingWatcher := NewPartitionRingWatcher(cfg.PartitionRing.KVStore.Mock, logger, reg)
+		partitionRing := ring.NewMultiPartitionInstanceRing(partitionRingWatcher, instanceRing, cfg.InstanceRing.HeartbeatTimeout)
+		startServiceAndStopOnCleanup(t, partitionRingWatcher)
+
+		ut, err := NewUsageTracker(cfg, instanceRing, partitionRing, validation.NewOverrides(validation.Limits{}, nil), logger, reg)
+		require.NoError(t, err)
+		return ut
+	}
+
+	t.Run("should create the topics in starting, not in the constructor", func(t *testing.T) {
+		ikv, pkv, cluster := prepareKVStoreAndKafkaMocks(t)
+		cfg := newTestUsageTrackerConfig(t, "usage-tracker-zone-a-0", "zone-a", ikv, pkv, cluster)
+
+		// listTopics uses a new client for each call, because the client caches metadata.
+		listTopics := func() kadm.TopicDetails {
+			cl, err := kgo.NewClient(kgo.SeedBrokers(cluster.ListenAddrs()...))
+			require.NoError(t, err)
+			adm := kadm.NewClient(cl)
+			defer adm.Close()
+
+			topics, err := adm.ListTopics(t.Context())
+			require.NoError(t, err)
+			return topics
+		}
+
+		ut := newUnstartedUsageTracker(t, cfg)
+
+		topics := listTopics()
+		assert.False(t, topics.Has(eventsTopic))
+		assert.False(t, topics.Has(snapshotsMetadataTopic))
+
+		startServiceAndStopOnCleanup(t, ut)
+
+		topics = listTopics()
+		assert.True(t, topics.Has(eventsTopic))
+		assert.True(t, topics.Has(snapshotsMetadataTopic))
+	})
+
+	t.Run("should stop retrying the topic creation when stopped while starting", func(t *testing.T) {
+		ikv, pkv, cluster := prepareKVStoreAndKafkaMocks(t)
+		cfg := newTestUsageTrackerConfig(t, "usage-tracker-zone-a-0", "zone-a", ikv, pkv, cluster)
+
+		// Point the events writer to an address where no Kafka broker is listening.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		unreachableAddr := ln.Addr().String()
+		require.NoError(t, ln.Close())
+		cfg.EventsStorageWriter.Address = flagext.StringSliceCSV{unreachableAddr}
+		cfg.EventsStorageWriter.AutoCreateTopicMaxRetryDuration = time.Minute
+
+		ut := newUnstartedUsageTracker(t, cfg)
+		require.NoError(t, ut.StartAsync(context.Background()))
+
+		// The tracker keeps retrying the topic creation in the starting state.
+		time.Sleep(time.Second)
+		require.Equal(t, services.Starting, ut.State())
+
+		start := time.Now()
+		ut.StopAsync()
+		err = ut.AwaitTerminated(context.Background())
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, services.Failed, ut.State())
+		assert.Less(t, time.Since(start), cfg.EventsStorageWriter.AutoCreateTopicMaxRetryDuration)
+	})
 }
 
 func prepareKVStoreAndKafkaMocks(tb testing.TB) (*consul.Client, *consul.Client, *kfake.Cluster) {

@@ -346,12 +346,6 @@ func NewUsageTracker(cfg Config, instanceRing *ring.Ring, partitionRing *ring.Mu
 	t.snapshotsBucket = bkt
 
 	// Create Kafka writer for events storage.
-	if t.cfg.EventsStorageWriter.AutoCreateTopicEnabled {
-		if err := ingest.CreateTopics(context.Background(), t.cfg.EventsStorageWriter, t.logger, t.cfg.EventsStorageWriter.Topic); err != nil {
-			return nil, errors.Wrap(err, "failed to create Kafka topic for usage-tracker events")
-		}
-	}
-
 	eventsWriterReg := prometheus.WrapRegistererWithPrefix(writerMetricsPrefix, prometheus.WrapRegistererWith(prometheus.Labels{"component": eventsKafkaWriterComponent}, t.registerer))
 	t.eventsKafkaWriter, err = ingest.NewKafkaWriterClient(t.cfg.EventsStorageWriter, 20, t.logger, eventsWriterReg)
 	if err != nil {
@@ -359,11 +353,6 @@ func NewUsageTracker(cfg Config, instanceRing *ring.Ring, partitionRing *ring.Mu
 	}
 
 	// Create Kafka writer for snapshots metadata storage.
-	if t.cfg.SnapshotsMetadataWriter.AutoCreateTopicEnabled {
-		if err := ingest.CreateTopics(context.Background(), t.cfg.SnapshotsMetadataWriter, t.logger, t.cfg.SnapshotsMetadataWriter.Topic); err != nil {
-			return nil, errors.Wrap(err, "failed to create Kafka topic for usage-tracker snapshots metadata")
-		}
-	}
 	snapshotsWriterReg := prometheus.WrapRegistererWithPrefix(writerMetricsPrefix, prometheus.WrapRegistererWith(prometheus.Labels{"component": snapshotsKafkaWriterComponent}, t.registerer))
 	t.snapshotsMetadataKafkaWriter, err = ingest.NewKafkaWriterClient(t.cfg.SnapshotsMetadataWriter, 20, t.logger, snapshotsWriterReg)
 	if err != nil {
@@ -404,7 +393,28 @@ func (t *UsageTracker) shouldPerformCleanups() bool {
 }
 
 // start implements services.StartingFn.
-func (t *UsageTracker) start(ctx context.Context) error {
+func (t *UsageTracker) start(ctx context.Context) (err error) {
+	// The stopping function doesn't run when starting fails, so close the Kafka clients here.
+	defer func() {
+		if err != nil {
+			t.eventsKafkaWriter.Close()
+			t.snapshotsMetadataKafkaWriter.Close()
+		}
+	}()
+
+	// Create the Kafka topics while starting rather than in NewUsageTracker, so that the readiness
+	// endpoint is served while the topic creation is retried.
+	if t.cfg.EventsStorageWriter.AutoCreateTopicEnabled {
+		if err := ingest.CreateTopics(ctx, t.cfg.EventsStorageWriter, t.logger, t.cfg.EventsStorageWriter.Topic); err != nil {
+			return errors.Wrap(err, "failed to create Kafka topic for usage-tracker events")
+		}
+	}
+	if t.cfg.SnapshotsMetadataWriter.AutoCreateTopicEnabled {
+		if err := ingest.CreateTopics(ctx, t.cfg.SnapshotsMetadataWriter, t.logger, t.cfg.SnapshotsMetadataWriter.Topic); err != nil {
+			return errors.Wrap(err, "failed to create Kafka topic for usage-tracker snapshots metadata")
+		}
+	}
+
 	// Start dependencies.
 	t.subservicesWatcher = services.NewFailureWatcher()
 	t.subservicesWatcher.WatchService(t.instanceLifecycler)

@@ -461,6 +461,11 @@ func isRetriableCreateTopicsError(err error) bool {
 	if opErr, ok := errors.AsType[*net.OpError](err); ok && opErr.Op == "dial" {
 		return true
 	}
+	// Kafka rejects the replication factor until enough brokers have registered, so it's expected while a
+	// multi-broker cluster is forming. A factor that can't be met fails once the max retry duration has passed.
+	if errors.Is(err, kerr.InvalidReplicationFactor) {
+		return true
+	}
 	return kgo.IsRetryableBrokerErr(err) || kerr.IsRetriable(err)
 }
 

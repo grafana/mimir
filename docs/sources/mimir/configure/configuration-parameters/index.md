@@ -6303,8 +6303,8 @@ kafka:
 
   # (experimental) When auto-creation of Kafka topic is enabled, how long to
   # retry creating the topic on startup when it fails with a retriable error,
-  # for example because the Kafka broker is not reachable yet. 0 to disable
-  # retries.
+  # for example because the Kafka broker is not reachable yet or not enough
+  # brokers are registered for the replication factor. 0 to disable retries.
   # CLI flag: -ingest-storage.kafka.auto-create-topic-max-retry-duration
   [auto_create_topic_max_retry_duration: <duration> | default = 0s]
 
