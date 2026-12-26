@@ -45,10 +45,11 @@ const (
 // cluster baseline, which drifts as load redistributes; and error-based
 // demotion doesn't cascade, whereas latency does (demote slow agent → load
 // redistributes → next slowest deteriorates → demote that one → …).
-// Recovery is window-based either way — a demoted agent clears once its bad
-// observations age out of the stats window and probes refill it — but once
-// demoted the per-agent sample gate relaxes to a single request, so sparse
-// probe traffic is enough to re-evaluate and restore it.
+// Recovery is window-based either way: a demoted agent is restored when its
+// windowed error rate is at or below the threshold, or when its stats no longer
+// qualify. Old errors need not expire first, since good probe traffic can bring
+// the rate down. Once demoted, the per-agent sample gate relaxes to a single
+// request, so sparse probe traffic is enough to re-evaluate and restore it.
 type DemoterConfig struct {
 	// ProbeInterval is the minimum wall-clock gap between probes to the
 	// same demoted agent. Within an interval, the first routing decision
@@ -144,8 +145,16 @@ func NewDemoter(inner PartitionAssignmentStrategy, tracker AgentStatsReader, hea
 // demoted and none is due for a probe, the natural primary is surfaced as a
 // forced probe so we never refuse to route.
 func (d *Demoter) Candidates(topic string, partition int32, maxCandidates int) []Agent {
+	agents, _ := d.candidatesWithRoute(topic, partition, maxCandidates)
+	return agents
+}
+
+// candidatesWithRoute is Candidates plus the inner strategy's classification of
+// the lookup that produced the returned agents. Demotion only reorders or elides
+// agents, so a demoted leader replaced here keeps that classification.
+func (d *Demoter) candidatesWithRoute(topic string, partition int32, maxCandidates int) ([]Agent, routeOutcome) {
 	if maxCandidates <= 0 {
-		return nil
+		return nil, routeUnclassified
 	}
 	// Use the shared HealthCheckConfig parameters so the Demoter and the
 	// Hedger hit the same ClusterStats cache entry. cluster.SlowThreshold
@@ -155,7 +164,7 @@ func (d *Demoter) Candidates(topic string, partition int32, maxCandidates int) [
 	now := d.now()
 	clusterStats, hasClusterStats := d.tracker.ClusterStats(now, d.healthCfg.SlowMultiplier, d.healthCfg.FaultyThreshold)
 	if suppressed, _ := d.isDemotionSuppressed(clusterStats, hasClusterStats); suppressed {
-		return d.inner.Candidates(topic, partition, maxCandidates)
+		return candidatesOf(d.inner, topic, partition, maxCandidates)
 	}
 
 	// The returned list holds up to maxCandidates entries total
@@ -170,6 +179,7 @@ func (d *Demoter) Candidates(topic string, partition int32, maxCandidates int) [
 	const maxRetries = 6
 	var (
 		agents          []Agent
+		route           routeOutcome
 		noDemotedAgents bool
 	)
 	for retry, extra := 0, 2; retry < maxRetries; retry, extra = retry+1, extra*2 {
@@ -178,7 +188,7 @@ func (d *Demoter) Candidates(topic string, partition int32, maxCandidates int) [
 			nonDemoted = 0
 		)
 
-		agents = d.inner.Candidates(topic, partition, asked)
+		agents, route = candidatesOf(d.inner, topic, partition, asked)
 		noDemotedAgents = true
 
 		for _, c := range agents {
@@ -199,10 +209,10 @@ func (d *Demoter) Candidates(topic string, partition int32, maxCandidates int) [
 		}
 	}
 	if len(agents) == 0 {
-		return nil
+		return nil, route
 	}
 	if noDemotedAgents {
-		return agents[:min(len(agents), maxCandidates)]
+		return agents[:min(len(agents), maxCandidates)], route
 	}
 
 	candidates := make([]Agent, 0, maxCandidates)
@@ -239,7 +249,7 @@ func (d *Demoter) Candidates(topic string, partition int32, maxCandidates int) [
 		candidates = append(candidates, forced)
 	}
 
-	return candidates
+	return candidates, route
 }
 
 // isDemoted reports whether agent nodeID currently meets the demotion criteria.
@@ -250,10 +260,10 @@ func (d *Demoter) isDemoted(now time.Time, nodeID int32, clusterStats ClusterSta
 	if !hasClusterStats {
 		return false
 	}
-	stats, ok := d.tracker.AgentStats(now, nodeID)
-	if !ok {
-		return false
-	}
+	// Without enough data to qualify, the agent fails open. A demoted one is
+	// restored below, so it is neither counted as demoted nor left on the
+	// relaxed gate while it is routed as healthy.
+	stats, hasAgentStats := d.tracker.AgentStats(now, nodeID)
 
 	// Hysteresis on the error-rate gate: a never-demoted agent must
 	// accumulate at least errorRateMinRequests observations before its
@@ -278,7 +288,7 @@ func (d *Demoter) isDemoted(now time.Time, nodeID int32, clusterStats ClusterSta
 			minRequests = 1
 		}
 
-		isFaulty = stats.RequestCount >= minRequests && stats.ErrorRate > clusterStats.FaultyThreshold
+		isFaulty = hasAgentStats && stats.RequestCount >= minRequests && stats.ErrorRate > clusterStats.FaultyThreshold
 
 		switch {
 		case isFaulty && !wasDemoted:

@@ -63,7 +63,11 @@ func (i *Ingester) shipBlocks(ctx context.Context, allowed *util.AllowList) {
 
 		// Get the user's DB. If the user doesn't exist, we skip it.
 		userDB := i.getTSDB(userID)
-		if userDB == nil || userDB.shipper == nil {
+		if userDB == nil {
+			return nil
+		}
+		engine := userDB.engine()
+		if !engine.BlockShippingEnabled() {
 			return nil
 		}
 
@@ -96,23 +100,7 @@ func (i *Ingester) shipBlocks(ctx context.Context, allowed *util.AllowList) {
 		}
 		defer userDB.changeState(activeShipping, active)
 
-		uploaded, err := userDB.shipper.Sync(ctx)
-		if err != nil {
-			level.Warn(i.logger).Log("msg", "shipper failed to synchronize TSDB blocks with the storage", "user", userID, "uploaded", uploaded, "err", err)
-		} else {
-			level.Debug(i.logger).Log("msg", "shipper successfully synchronized TSDB blocks with storage", "user", userID, "uploaded", uploaded)
-		}
-
-		// The shipper meta file could be updated even if the Sync() returned an error,
-		// so it's safer to update it each time at least a block has been uploaded.
-		// Moreover, the shipper meta file could be updated even if no blocks are uploaded
-		// (eg. blocks removed due to retention) but doesn't cause any harm not updating
-		// the cached list of blocks in such case, so we're not handling it.
-		if uploaded > 0 {
-			if err := userDB.updateCachedShippedBlocks(); err != nil {
-				level.Error(i.logger).Log("msg", "failed to update cached shipped blocks after shipper synchronisation", "user", userID, "err", err)
-			}
-		}
+		engine.ShipBlocks(ctx)
 
 		return nil
 	})
@@ -229,10 +217,8 @@ func (i *Ingester) offsetCataloguesSync(ctx context.Context) {
 	// Note: for normal compaction cycle, that cuts head at "chunkRange * 3/2",
 	// this offset overshoots by ~1h. This is technically correct, but very conservative.
 	//
-	// The offset catalogue currently only tracks Kafka cluster 0; it is mutually exclusive with more
-	// than one write compartment (enforced by config validation), so cluster 0 is the only cluster, and
-	// in the non-compartments case it is the single Kafka cluster.
-	offsetHW := i.ingestReader.LastSeenOffsets().ForKafkaCluster(0)
+	// Each Kafka cluster has an independent offset space.
+	offsetHW := i.ingestReader.LastSeenOffsets()
 
 	level.Info(i.logger).Log("msg", "syncing offset catalogues for tenants", "last_seen_offset", offsetHW)
 
@@ -367,14 +353,14 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 
 		i.metrics.compactionsTriggered.Inc()
 
-		minTimeBefore := userDB.Head().MinTime()
+		minTimeBefore := userDB.Head().TimeBounds().MinTime
 
 		reason := ""
 		switch {
 		case force:
 			reason = "forced"
 			i.metrics.increaseForcedCompactions()
-			err = userDB.compactHead(i.cfg.BlocksStorageConfig.TSDB.BlockRanges[0].Milliseconds(), forcedCompactionMaxTime)
+			err = userDB.compactHead(forcedCompactionMaxTime)
 			i.metrics.decreaseForcedCompactions()
 
 		case i.compactionIdleTimeout > 0 && userDB.isIdle(time.Now(), i.compactionIdleTimeout):
@@ -394,10 +380,11 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 			// maximum compacted timestamp is roughly HeadCompactionIdleTimeout old (1h by default).
 			// As a result, it’s unlikely that Kafka consumption will be paused, since newly
 			// ingested samples are expected to be much newer.
-			userMaxTime := max(userDB.db.Head().MaxTime(), userDB.db.Head().MaxOOOTime())
+			bounds := userDB.Head().TimeBounds()
+			userMaxTime := max(bounds.MaxTime, bounds.MaxOOOTime)
 			if userMaxTime > math.MinInt64 {
 				i.metrics.increaseForcedCompactions()
-				err = userDB.compactHead(i.cfg.BlocksStorageConfig.TSDB.BlockRanges[0].Milliseconds(), userMaxTime)
+				err = userDB.compactHead(userMaxTime)
 				i.metrics.decreaseForcedCompactions()
 			}
 
@@ -405,6 +392,7 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 			reason = "regular"
 			err = userDB.Compact()
 		}
+		userDB.updateLastSeriesRemoval()
 
 		if err != nil {
 			i.metrics.compactionsFailed.Inc()
@@ -413,7 +401,7 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 			level.Debug(i.logger).Log("msg", "TSDB blocks compaction completed successfully", "user", userID, "compactReason", reason)
 		}
 
-		minTimeAfter := userDB.Head().MinTime()
+		minTimeAfter := userDB.Head().TimeBounds().MinTime
 
 		// If head was compacted, its MinTime has changed. We need to recalculate series owned by this ingester,
 		// because in-memory series are removed during compaction.
@@ -431,18 +419,23 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, forcedCompacti
 
 // compactBlocksToReduceInMemorySeries compacts the TSDB Head of the eligible tenants to reduce the in-memory series.
 func (i *Ingester) compactBlocksToReduceInMemorySeries(ctx context.Context, now time.Time) {
+	minInMemorySeries := i.cfg.BlocksStorageConfig.TSDB.EarlyHeadCompactionMinInMemorySeries
+	if l := i.getInstanceLimits(); l != nil && l.EarlyHeadCompactionMinInMemorySeries > 0 {
+		minInMemorySeries = l.EarlyHeadCompactionMinInMemorySeries
+	}
+
 	// Skip if disabled.
-	if i.cfg.BlocksStorageConfig.TSDB.EarlyHeadCompactionMinInMemorySeries <= 0 || !i.cfg.ActiveSeriesMetrics.Enabled {
+	if minInMemorySeries <= 0 || !i.cfg.ActiveSeriesMetrics.Enabled {
 		return
 	}
 
 	// No need to prematurely compact TSDB heads if the number of in-memory series is below a critical threshold.
 	totalMemorySeries := i.seriesCount.Load()
-	if totalMemorySeries < i.cfg.BlocksStorageConfig.TSDB.EarlyHeadCompactionMinInMemorySeries {
+	if totalMemorySeries < minInMemorySeries {
 		return
 	}
 
-	level.Info(i.logger).Log("msg", "the number of in-memory series is higher than the configured early compaction threshold", "in_memory_series", totalMemorySeries, "early_compaction_threshold", i.cfg.BlocksStorageConfig.TSDB.EarlyHeadCompactionMinInMemorySeries)
+	level.Info(i.logger).Log("msg", "the number of in-memory series is higher than the configured early compaction threshold", "in_memory_series", totalMemorySeries, "early_compaction_threshold", minInMemorySeries)
 
 	// Estimates the series reduction opportunity for each tenant.
 	var (
@@ -461,14 +454,9 @@ func (i *Ingester) compactBlocksToReduceInMemorySeries(ctx context.Context, now 
 			continue
 		}
 
-		// Purge the active series so that the next call to Active() will return the up-to-date count.
-		idx := db.Head().MustIndex()
-		db.activeSeries.Purge(now, idx)
-		idx.Close()
-
 		// Estimate the number of series that would be dropped from the TSDB Head if we would
 		// compact the head up until "now - active series idle timeout".
-		totalActiveSeries, _, _, _ := db.activeSeries.Active()
+		totalActiveSeries := db.db.purgeAndCountActiveSeries(now)
 		estimatedSeriesReduction := max(0, int64(userMemorySeries)-int64(totalActiveSeries))
 		estimations = append(estimations, seriesReductionEstimation{
 			userID:              userID,
@@ -477,7 +465,7 @@ func (i *Ingester) compactBlocksToReduceInMemorySeries(ctx context.Context, now 
 		})
 	}
 
-	usersToCompact := filterUsersToCompactToReduceInMemorySeries(totalMemorySeries, i.cfg.BlocksStorageConfig.TSDB.EarlyHeadCompactionMinInMemorySeries, i.cfg.BlocksStorageConfig.TSDB.EarlyHeadCompactionMinEstimatedSeriesReductionPercentage, estimations)
+	usersToCompact := filterUsersToCompactToReduceInMemorySeries(totalMemorySeries, minInMemorySeries, i.cfg.BlocksStorageConfig.TSDB.EarlyHeadCompactionMinEstimatedSeriesReductionPercentage, estimations)
 	if len(usersToCompact) == 0 {
 		level.Info(i.logger).Log("msg", "no viable per-tenant TSDB found to early compact in order to reduce in-memory series")
 		return
@@ -558,12 +546,7 @@ func (i *Ingester) compactBlocksToReducePerTenantOwnedSeries(ctx context.Context
 			continue
 		}
 
-		// Purge active series to get accurate count
-		idx := db.Head().MustIndex()
-		db.activeSeries.Purge(now, idx)
-		_ = idx.Close()
-
-		totalActiveSeries, _, _, _ := db.activeSeries.Active()
+		totalActiveSeries := db.db.purgeAndCountActiveSeries(now)
 		estimatedSeriesReduction := max(0, int64(userMemorySeries)-int64(totalActiveSeries))
 		estimatedPercentage := int((uint64(estimatedSeriesReduction) * 100) / userMemorySeries)
 
@@ -657,33 +640,23 @@ func (i *Ingester) compactBlocksDueToNonOwnedSeries(ctx context.Context, jitter 
 		seriesBefore := db.Head().NumSeries()
 		level.Info(i.logger).Log("msg", "triggering per-tenant early head compaction of non-owned series", "user", userID, "trigger", trigger, "before_in_memory_series", seriesBefore, "num_refs", len(refs))
 
-		// Step 1: compact the OOO head to persist all out-of-order data before any
-		// series are evicted in step 2. CompactOOOHead is a no-op for tenants that
-		// have never ingested out-of-order samples.
-		if err := db.db.CompactOOOHead(ctx); err != nil {
-			level.Warn(i.logger).Log("msg", "OOO head compaction failed during per-tenant early compaction of non-owned series", "user", userID, "err", err)
-			// Fall through: CompactSelectedSeries still helps for non-owned series without OOO data.
-		}
-
-		// Step 2: persist the queued non-owned series in a block and evict them from
-		// the head.
-		if err := db.db.CompactSelectedSeries(refs); err != nil {
+		err := db.engine().Evict(ctx, refs)
+		db.updateLastSeriesRemoval()
+		if err != nil {
 			level.Warn(i.logger).Log("msg", "selected series compaction failed during per-tenant early compaction of non-owned series", "user", userID, "err", err)
 			continue
 		}
 
 		seriesAfter := db.Head().NumSeries()
-		// CompactSelectedSeries returns nil when no series were compacted (e.g., all
-		// series have OOO state). Verify that series were actually evicted before
-		// treating this as success.
+		// Evict can return nil without removing any series (e.g. when they all still
+		// have out-of-order data). Verify that series were actually evicted.
 		if seriesBefore == seriesAfter {
 			level.Warn(i.logger).Log("msg", "selected series compaction returned success during per-tenant early compaction of non-owned series but no series were evicted; this may indicate that OOO state was not cleared before eviction", "user", userID, "in_memory_series", seriesBefore, "num_refs", len(refs))
 			continue
 		}
 
 		// Note: lastEarlyCompaction is intentionally not updated here. It is only
-		// updated by compactions that advance HeadMinTime. The compactions performed
-		// here (CompactOOOHead + CompactSelectedSeries) do not advance HeadMinTime.
+		// updated by compactions that advance HeadMinTime. Eviction does not advance it.
 		db.triggerRecomputeOwnedSeries(recomputeOwnedSeriesReasonEarlyCompaction)
 
 		i.metrics.earlyCompactionNonOwnedSeriesTriggered.WithLabelValues(userID).Inc()

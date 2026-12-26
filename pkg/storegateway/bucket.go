@@ -120,8 +120,7 @@ type BucketStore struct {
 	seriesLimiterFactory SeriesLimiterFactory
 	partitioners         blockPartitioners
 
-	// Every how many posting offset entry we pool in heap memory. Default in Prometheus is 32.
-	postingOffsetsInMemSampling int
+	postingOffsetsSampling streamindex.SamplingConfig
 
 	// Additional configuration for experimental indexheader.BinaryReader behaviour.
 	indexHeaderCfg indexheader.Config
@@ -216,26 +215,26 @@ func NewBucketStore(
 	options ...BucketStoreOption,
 ) (*BucketStore, error) {
 	s := &BucketStore{
-		logger:                      log.NewNopLogger(),
-		bkt:                         bkt,
-		bucketIndexMeta:             bucketIndexMeta,
-		fetcher:                     fetcher,
-		dir:                         dir,
-		indexCache:                  noopCache{},
-		blockSet:                    newBucketBlockSet(),
-		blockSyncConcurrency:        bucketStoreConfig.BlockSyncConcurrency,
-		queryGate:                   gate.NewNoop(),
-		lazyLoadingGate:             gate.NewNoop(),
-		chunksLimiterFactory:        chunksLimiterFactory,
-		seriesLimiterFactory:        seriesLimiterFactory,
-		partitioners:                partitioners,
-		postingOffsetsInMemSampling: bucketStoreConfig.PostingOffsetsInMemSampling,
-		indexHeaderCfg:              bucketStoreConfig.IndexHeader,
-		seriesHashCache:             seriesHashCache,
-		metrics:                     metrics,
-		userID:                      userID,
-		maxSeriesPerBatch:           bucketStoreConfig.StreamingBatchSize,
-		postingsStrategy:            postingsStrategy,
+		logger:                 log.NewNopLogger(),
+		bkt:                    bkt,
+		bucketIndexMeta:        bucketIndexMeta,
+		fetcher:                fetcher,
+		dir:                    dir,
+		indexCache:             noopCache{},
+		blockSet:               newBucketBlockSet(),
+		blockSyncConcurrency:   bucketStoreConfig.BlockSyncConcurrency,
+		queryGate:              gate.NewNoop(),
+		lazyLoadingGate:        gate.NewNoop(),
+		chunksLimiterFactory:   chunksLimiterFactory,
+		seriesLimiterFactory:   seriesLimiterFactory,
+		partitioners:           partitioners,
+		postingOffsetsSampling: streamindex.SamplingConfig{Factor: bucketStoreConfig.PostingOffsetsInMemSampling, CardinalityThreshold: bucketStoreConfig.PostingOffsetsInMemSamplingCardinalityThreshold},
+		indexHeaderCfg:         bucketStoreConfig.IndexHeader,
+		seriesHashCache:        seriesHashCache,
+		metrics:                metrics,
+		userID:                 userID,
+		maxSeriesPerBatch:      bucketStoreConfig.StreamingBatchSize,
+		postingsStrategy:       postingsStrategy,
 	}
 
 	for _, option := range options {
@@ -446,10 +445,16 @@ func (s *BucketStore) addBlock(ctx context.Context, meta *block.Meta) (err error
 	dir := filepath.Join(s.dir, meta.ULID.String())
 	start := time.Now()
 
+	// If we create the index-header and addBlock fails, we need to record the removal of the block's index-header.
+	var indexHeaderCreated bool
+
 	level.Debug(s.logger).Log("msg", "loading new block", "id", meta.ULID)
 	defer func() {
 		if err != nil {
 			s.metrics.blockLoadFailures.Inc()
+			if indexHeaderCreated {
+				s.indexReaderPool.RecordOnDiskIndexHeaderRemoval(dir)
+			}
 			if err2 := os.RemoveAll(dir); err2 != nil {
 				level.Warn(s.logger).Log("msg", "failed to remove block we cannot load", "err", err2)
 			}
@@ -471,12 +476,13 @@ func (s *BucketStore) addBlock(ctx context.Context, meta *block.Meta) (err error
 		s.bkt,
 		s.dir,
 		meta.ULID,
-		s.postingOffsetsInMemSampling,
+		s.postingOffsetsSampling,
 		s.indexHeaderCfg,
 	)
 	if err != nil {
 		return errors.Wrap(err, "create index header reader")
 	}
+	indexHeaderCreated = true
 
 	defer func() {
 		if err != nil {
@@ -531,6 +537,8 @@ func (s *BucketStore) removeBlock(id ulid.ULID) (returnErr error) {
 	if err := b.Close(); err != nil {
 		return errors.Wrap(err, "close block")
 	}
+
+	s.indexReaderPool.RecordOnDiskIndexHeaderRemoval(b.dir)
 	if err := os.RemoveAll(b.dir); err != nil {
 		return errors.Wrap(err, "delete block")
 	}
@@ -2113,7 +2121,7 @@ func (b *bucketBlock) overlapsClosedInterval(mint, maxt int64) bool {
 
 // ensureIndexHeaderLoaded lazy-loads block's index header and record the loading time.
 func (b *bucketBlock) ensureIndexHeaderLoaded(ctx context.Context, stats *safeQueryStats) {
-	_, span := tracer.Start(ctx, "bucketBlock.ensureIndexHeaderLoaded")
+	ctx, span := tracer.Start(ctx, "bucketBlock.ensureIndexHeaderLoaded")
 	defer span.End()
 	span.SetAttributes(attribute.Stringer("blockID", b.meta.ULID))
 
@@ -2139,15 +2147,16 @@ func (b *bucketBlock) Close() error {
 
 // collectBucketBlockFileStats collects the files of the on-disk block representation.
 func collectBucketBlockFileStats(blockDir string) (res []block.File, _ error) {
-	indexHeaderInfo, err := os.Stat(filepath.Join(blockDir, block.IndexHeaderFilename))
+	headers, err := indexheader.IndexHeadersOnDisk(blockDir)
 	if err != nil {
-		return nil, fmt.Errorf("stat %v: %w", filepath.Join(blockDir, block.IndexHeaderFilename), err)
+		return nil, fmt.Errorf("list index-headers in %v: %w", blockDir, err)
 	}
-	mf := block.File{
-		RelPath:   indexHeaderInfo.Name(),
-		SizeBytes: indexHeaderInfo.Size(),
+	if len(headers) == 0 {
+		return nil, fmt.Errorf("no index-header present in %v", blockDir)
 	}
-	res = append(res, mf)
+	for _, h := range headers {
+		res = append(res, block.File{RelPath: h.Info.Name(), SizeBytes: h.Info.Size()})
+	}
 
 	// Sparse index headers are optional and may not exist on disk.
 	sparseHeaderInfo, err := os.Stat(filepath.Join(blockDir, block.SparseIndexHeaderFilename))

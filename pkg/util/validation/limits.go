@@ -56,6 +56,7 @@ const (
 	MaxLabelNameLengthFlag                      = "validation.max-length-label-name"
 	MaxLabelValueLengthFlag                     = "validation.max-length-label-value"
 	LabelValueLengthOverLimitStrategyFlag       = "validation.label-value-length-over-limit-strategy"
+	BlockedLabelNamesForLabelValueBytesFlag     = "validation.blocked-label-names-for-label-value-bytes"
 	MaxMetadataLengthFlag                       = "validation.max-metadata-length"
 	maxNativeHistogramBucketsFlag               = "validation.max-native-histogram-buckets"
 	ReduceNativeHistogramOverMaxBucketsFlag     = "validation.reduce-native-histogram-over-max-buckets"
@@ -68,6 +69,7 @@ const (
 	MaxSeriesQueryLimitFlag                     = "querier.max-series-query-limit"
 	MaxLabelNamesLimitFlag                      = "querier.max-label-names-limit"
 	MaxLabelValuesLimitFlag                     = "querier.max-label-values-limit"
+	MaxSearchLimitFlag                          = "querier.max-search-limit"
 	MaxTotalQueryLengthFlag                     = "query-frontend.max-total-query-length"
 	MaxQueryExpressionSizeBytesFlag             = "query-frontend.max-query-expression-size-bytes"
 	MaxActiveSeriesPerUserFlag                  = "distributor.max-active-series-per-user"
@@ -95,6 +97,7 @@ var (
 	errNegativeUpdateTimeoutJitterMax              = errors.New("HA tracker max update timeout jitter shouldn't be negative")
 	errNegativeMaxBlocksPerStoreRequest            = fmt.Errorf("-%s must be 0 or greater", MaxBlocksPerStoreRequestFlag)
 	errInvalidFloatChunkEncoding                   = fmt.Errorf("invalid float chunk encoding (supported values: %s)", strings.Join(FloatChunkEncodingValues, ", "))
+	errInvalidHistogramChunkEncoding               = fmt.Errorf("invalid histogram chunk encoding (supported values: %s)", strings.Join(HistogramChunkEncodingValues, ", "))
 )
 
 const (
@@ -125,6 +128,37 @@ func ParseFloatChunkEncoding(value string) chunkenc.Encoding {
 		return enc
 	}
 	return floatChunkEncodings[DefaultFloatChunkEncodingValue]
+}
+
+// DefaultHistogramChunkEncodingValue is the value of the -blocks-storage.tsdb.histogram-chunk-encoding limit used
+// when the limit is unset, or holds a value this version does not support. It selects the EncHistogram and
+// EncFloatHistogram chunk encodings.
+const DefaultHistogramChunkEncodingValue = "histogram"
+
+// HistogramChunkEncodingST is the value of the -blocks-storage.tsdb.histogram-chunk-encoding limit that selects the
+// start-timestamp-capable EncHistogramST and EncFloatHistogramST chunk encodings.
+const HistogramChunkEncodingST = "histogram_st"
+
+// histogramChunkEncodings maps every value the -blocks-storage.tsdb.histogram-chunk-encoding limit accepts to
+// whether it selects the start-timestamp-capable histogram chunk encodings.
+var histogramChunkEncodings = map[string]bool{
+	DefaultHistogramChunkEncodingValue: false,
+	HistogramChunkEncodingST:           true,
+}
+
+// HistogramChunkEncodingValues holds the values the -blocks-storage.tsdb.histogram-chunk-encoding limit accepts,
+// sorted, so that the flag help and the validation error list them in a stable order.
+var HistogramChunkEncodingValues = slices.Sorted(maps.Keys(histogramChunkEncodings))
+
+// ParseHistogramSTEncodingEnabled returns whether the given value of the
+// -blocks-storage.tsdb.histogram-chunk-encoding limit selects the start-timestamp-capable histogram chunk
+// encodings. A value the limit does not accept, the empty string included, selects the encodings of
+// DefaultHistogramChunkEncodingValue.
+func ParseHistogramSTEncodingEnabled(value string) bool {
+	if enabled, ok := histogramChunkEncodings[value]; ok {
+		return enabled
+	}
+	return histogramChunkEncodings[DefaultHistogramChunkEncodingValue]
 }
 
 // LimitError is a marker interface for the errors that do not comply with the specified limits.
@@ -191,6 +225,7 @@ type Limits struct {
 	MaxLabelNameLength                  int                               `yaml:"max_label_name_length" json:"max_label_name_length"`
 	MaxLabelValueLength                 int                               `yaml:"max_label_value_length" json:"max_label_value_length"`
 	LabelValueLengthOverLimitStrategy   LabelValueLengthOverLimitStrategy `yaml:"label_value_length_over_limit_strategy" json:"label_value_length_over_limit_strategy" category:"experimental" doc:"description=What to do for label values over the length limit. Options are: 'error', 'truncate', 'drop'. For 'truncate', the hash of the full value replaces the end portion of the value. For 'drop', the hash fully replaces the value."`
+	BlockedLabelNamesForLabelValueBytes flagext.StringSliceCSV            `yaml:"blocked_label_names_for_label_value_bytes" json:"blocked_label_names_for_label_value_bytes" category:"experimental"`
 	MaxLabelNamesPerSeries              int                               `yaml:"max_label_names_per_series" json:"max_label_names_per_series"`
 	MaxLabelNamesPerInfoSeries          int                               `yaml:"max_label_names_per_info_series" json:"max_label_names_per_info_series"`
 	MaxMetadataLength                   int                               `yaml:"max_metadata_length" json:"max_metadata_length"`
@@ -210,6 +245,8 @@ type Limits struct {
 	// Series
 	MaxGlobalSeriesPerUser   int `yaml:"max_global_series_per_user" json:"max_global_series_per_user"`
 	MaxGlobalSeriesPerMetric int `yaml:"max_global_series_per_metric" json:"max_global_series_per_metric"`
+	// Label values
+	LabelValueBytesMetricThreshold int `yaml:"label_value_bytes_metric_threshold" json:"label_value_bytes_metric_threshold" category:"experimental" doc:"nocli|description=Per-tenant override of ingester_limits.label_value_bytes_metric_threshold in the runtime configuration. The total size, in bytes, of the distinct values of a single label name held in memory per tenant, across the cluster before replication, at which ingesters start reporting the label name through the cortex_ingester_label_value_bytes_over_threshold metric. Mimir doesn't reject series for label names over the threshold: to block a label name, add it to -validation.blocked-label-names-for-label-value-bytes. Only values longer than 128 bytes are counted, and each distinct value is counted once. 0 = use ingester_limits.label_value_bytes_metric_threshold.|default=0"`
 	// Metadata
 	MaxGlobalMetricsWithMetadataPerUser int `yaml:"max_global_metadata_per_user" json:"max_global_metadata_per_user"`
 	MaxGlobalMetadataPerMetric          int `yaml:"max_global_metadata_per_metric" json:"max_global_metadata_per_metric"`
@@ -220,16 +257,21 @@ type Limits struct {
 	EarlyHeadCompactionOwnedSeriesThreshold                  int `yaml:"early_head_compaction_owned_series_threshold" json:"early_head_compaction_owned_series_threshold" category:"experimental"`
 	EarlyHeadCompactionMinEstimatedSeriesReductionPercentage int `yaml:"early_head_compaction_min_estimated_series_reduction_percentage" json:"early_head_compaction_min_estimated_series_reduction_percentage" category:"experimental"`
 	// Native histograms.
-	NativeHistogramsIngestionEnabled bool `yaml:"native_histograms_ingestion_enabled" json:"native_histograms_ingestion_enabled" category:"experimental"`
+	NativeHistogramsIngestionEnabled bool `yaml:"native_histograms_ingestion_enabled" json:"native_histograms_ingestion_enabled"`
 
 	// Float chunk encoding.
 	FloatChunkEncoding string `yaml:"float_chunk_encoding" json:"float_chunk_encoding" category:"experimental"`
+
+	// Histogram chunk encoding. Resolved when a tenant TSDB opens.
+	HistogramChunkEncoding string `yaml:"histogram_chunk_encoding" json:"histogram_chunk_encoding" category:"experimental"`
 
 	// Active series custom trackers
 	ActiveSeriesBaseCustomTrackersConfig       asmodel.CustomTrackersConfig                  `yaml:"active_series_custom_trackers" json:"active_series_custom_trackers" doc:"description=Custom trackers for active metrics. If there are active series matching a provided matcher (map value), the count is exposed in the custom trackers metric labeled using the tracker name (map key). Zero-valued counts are not exposed and are removed when they go back to zero." category:"advanced"`
 	ActiveSeriesAdditionalCustomTrackersConfig asmodel.CustomTrackersConfig                  `yaml:"active_series_additional_custom_trackers" json:"active_series_additional_custom_trackers" doc:"description=Additional custom trackers for active metrics merged on top of the base custom trackers. You can use this configuration option to define the base custom trackers globally for all tenants, and then use the additional trackers to add extra trackers on a per-tenant basis." category:"advanced"`
 	activeSeriesMergedCustomTrackersConfig     *atomic.Pointer[asmodel.CustomTrackersConfig] `yaml:"-" json:"-"`
 	MaxActiveSeriesAdditionalCustomTrackers    int                                           `yaml:"max_active_series_additional_custom_trackers" json:"max_active_series_additional_custom_trackers" category:"experimental"`
+	// UsageTrackerReceivedSeriesEstimationEnabled is not merged from the overrides of tenant metadata: the tenant's value applies to all its metadata. Read compartments use their own overrides.
+	UsageTrackerReceivedSeriesEstimationEnabled bool `yaml:"usage_tracker_received_series_estimation_enabled" json:"usage_tracker_received_series_estimation_enabled" category:"experimental" doc:"hidden"`
 
 	// Max allowed time window for out-of-order samples.
 	OutOfOrderTimeWindow                 model.Duration `yaml:"out_of_order_time_window" json:"out_of_order_time_window"`
@@ -249,9 +291,11 @@ type Limits struct {
 	MaxPartialQueryLength                 model.Duration `yaml:"max_partial_query_length" json:"max_partial_query_length"`
 	MaxQueryParallelism                   int            `yaml:"max_query_parallelism" json:"max_query_parallelism"`
 	MaxLabelsQueryLength                  model.Duration `yaml:"max_labels_query_length" json:"max_labels_query_length"`
+	MetadataDefaultTimeRange              model.Duration `yaml:"metadata_default_time_range" json:"metadata_default_time_range" category:"experimental"`
 	MaxSeriesQueryLimit                   int            `yaml:"max_series_query_limit" json:"max_series_query_limit"`
 	MaxLabelNamesLimit                    int            `yaml:"max_label_names_limit" json:"max_label_names_limit"`
 	MaxLabelValuesLimit                   int            `yaml:"max_label_values_limit" json:"max_label_values_limit"`
+	MaxSearchLimit                        int            `yaml:"max_search_limit" json:"max_search_limit" category:"experimental"`
 	MaxCacheFreshness                     model.Duration `yaml:"max_cache_freshness" json:"max_cache_freshness" category:"advanced"`
 	MaxQueriersPerTenant                  int            `yaml:"max_queriers_per_tenant" json:"max_queriers_per_tenant"`
 	QueryShardingTotalShards              int            `yaml:"query_sharding_total_shards" json:"query_sharding_total_shards"`
@@ -383,6 +427,7 @@ type Limits struct {
 func (l *Limits) RegisterFlags(f *flag.FlagSet) {
 	f.IntVar(&l.MaxActiveSeriesPerUser, MaxActiveSeriesPerUserFlag, 0, "Maximum number of active series per user. 0 means no limit. This limit only applies with ingest storage enabled.")
 	f.IntVar(&l.ActiveSeriesLimitResponseCode, ActiveSeriesLimitResponseCodeFlag, 429, "HTTP response code to use when rejecting series due to the active series limit.")
+	f.BoolVar(&l.UsageTrackerReceivedSeriesEstimationEnabled, "usage-tracker.tenant-received-series-estimation-enabled", true, "Set to false to disable the usage-tracker received series estimation for a tenant. It only applies when the received series estimation is enabled with -usage-tracker.received-series-estimation-enabled.")
 	f.IntVar(&l.IngestionTenantShardSize, "distributor.ingestion-tenant-shard-size", 0, "The tenant's shard size used by shuffle-sharding. This value is the total size of the shard (ie. it is not the number of ingesters in the shard per zone, but the number of ingesters in the shard across all zones, if zone-awareness is enabled). Must be set both on ingesters and distributors. 0 disables shuffle sharding.")
 	f.Float64Var(&l.RequestRate, RequestRateFlag, 0, "Per-tenant push request rate limit in requests per second. 0 to disable.")
 	f.IntVar(&l.RequestBurstSize, RequestBurstSizeFlag, 0, "Per-tenant allowed push request burst size. 0 to disable.")
@@ -408,6 +453,7 @@ func (l *Limits) RegisterFlags(f *flag.FlagSet) {
 	f.IntVar(&l.MaxLabelValueLength, MaxLabelValueLengthFlag, 2048, "Maximum length accepted for label value. This setting also applies to the metric name")
 	l.LabelValueLengthOverLimitStrategy = LabelValueLengthOverLimitStrategyError
 	f.Var(&l.LabelValueLengthOverLimitStrategy, LabelValueLengthOverLimitStrategyFlag, "What to do for label values over the length limit. Options are: 'error', 'truncate', 'drop'. For 'truncate', the hash of the full value replaces the end portion of the value. For 'drop', the hash fully replaces the value.")
+	f.Var(&l.BlockedLabelNamesForLabelValueBytes, BlockedLabelNamesForLabelValueBytesFlag, "Label names for which the distinct label value bytes tracked by label_value_bytes_metric_threshold have exceeded the threshold. Series carrying a value for one of these label names are rejected.")
 	f.IntVar(&l.MaxLabelNamesPerSeries, MaxLabelNamesPerSeriesFlag, 30, "Maximum number of label names per series.")
 	f.IntVar(&l.MaxLabelNamesPerInfoSeries, MaxLabelNamesPerInfoSeriesFlag, 80, "Maximum number of label names per info series. Has no effect if less than the value of the maximum number of label names per series option (-"+MaxLabelNamesPerSeriesFlag+")")
 	f.IntVar(&l.MaxMetadataLength, MaxMetadataLengthFlag, 1024, "Maximum length accepted for metric metadata. Metadata refers to Metric Name, HELP and UNIT. Longer metadata is dropped except for HELP which is truncated.")
@@ -427,7 +473,7 @@ func (l *Limits) RegisterFlags(f *flag.FlagSet) {
 	f.BoolVar(&l.OTelConvertHistogramsToNHCB, "distributor.otel-convert-histograms-to-nhcb", false, "Whether to convert OTel explicit histograms into native histograms with custom buckets.")
 	f.BoolVar(&l.OTelPromoteScopeMetadata, "distributor.otel-promote-scope-metadata", false, "Whether to promote OTel scope metadata (scope name, version, schema URL, attributes) to corresponding metric labels, prefixed with otel_scope_.")
 	f.BoolVar(&l.OTelNativeDeltaIngestion, "distributor.otel-native-delta-ingestion", false, "Whether to enable native ingestion of delta OTLP metrics, which will store the raw delta sample values without conversion. If disabled, delta metrics will be rejected. Delta support is in an early stage of development. The ingestion and querying process is likely to change over time.")
-	f.Var(&l.OTelTranslationStrategy, "distributor.otel-translation-strategy", fmt.Sprintf("Translation strategy to apply in OTLP endpoint for metric and label names. If unspecified (the default), the strategy is derived from -validation.name-validation-scheme and -distributor.otel-metric-suffixes-enabled. Supported values: %s.", strings.Join([]string{`""`, string(otlptranslator.UnderscoreEscapingWithSuffixes), string(otlptranslator.UnderscoreEscapingWithoutSuffixes), string(otlptranslator.NoUTF8EscapingWithSuffixes), string(otlptranslator.NoTranslation)}, ", ")))
+	f.Var(&l.OTelTranslationStrategy, "distributor.otel-translation-strategy", fmt.Sprintf("Translation strategy to apply in OTLP endpoint for metric and label names. If unspecified (the default), the strategy is derived from -validation.name-validation-scheme and -distributor.otel-metric-suffixes-enabled. If specified, it determines whether metric suffixes are added, and implies UTF-8 name validation if it doesn't escape names; -distributor.otel-metric-suffixes-enabled is then ignored. Supported values: %s.", strings.Join([]string{`""`, string(otlptranslator.UnderscoreEscapingWithSuffixes), string(otlptranslator.UnderscoreEscapingWithoutSuffixes), string(otlptranslator.NoUTF8EscapingWithSuffixes), string(otlptranslator.NoTranslation)}, ", ")))
 	f.BoolVar(&l.OTelLabelNameUnderscoreSanitization, "distributor.otel-label-name-underscore-sanitization", true, "If enabled, prefixes label names starting with a single underscore with `key_` when translating OTel attribute names. Defaults to true.")
 	f.BoolVar(&l.OTelLabelNamePreserveMultipleUnderscores, "distributor.otel-label-name-preserve-underscores", true, "If enabled, keeps multiple consecutive underscores in label names when translating OTel attribute names. Defaults to true.")
 
@@ -447,6 +493,7 @@ func (l *Limits) RegisterFlags(f *flag.FlagSet) {
 	f.Var(&l.OutOfOrderTimeWindow, OutOfOrderTimeWindowFlag, fmt.Sprintf("Non-zero value enables out-of-order support for most recent samples that are within the time window in relation to the TSDB's maximum time, i.e., within [db.maxTime-timeWindow, db.maxTime]). The ingester will need more memory as a factor of rate of out-of-order samples being ingested and the number of series that are getting out-of-order samples. If query falls into this window, cached results will use value from -%s option to specify TTL for resulting cache entry.", resultsCacheTTLForOutOfOrderWindowFlag))
 	f.BoolVar(&l.NativeHistogramsIngestionEnabled, "ingester.native-histograms-ingestion-enabled", true, "Enable ingestion of native histogram samples. If false, native histogram samples are ignored without an error. To query native histograms with query-sharding enabled make sure to set -query-frontend.query-result-response-format to 'protobuf'.")
 	f.StringVar(&l.FloatChunkEncoding, "blocks-storage.tsdb.float-chunk-encoding", DefaultFloatChunkEncodingValue, fmt.Sprintf("Encoding used for float chunks written for this tenant by the ingester and block-builder, and by the compactor when it re-encodes overlapping chunks. Supported values are: %s.", strings.Join(FloatChunkEncodingValues, ", ")))
+	f.StringVar(&l.HistogramChunkEncoding, "blocks-storage.tsdb.histogram-chunk-encoding", DefaultHistogramChunkEncodingValue, fmt.Sprintf("Encoding used for integer and float native histogram chunks written for this tenant by the ingester and block-builder. Supported values are: %s.", strings.Join(HistogramChunkEncodingValues, ", ")))
 	f.BoolVar(&l.OutOfOrderBlocksExternalLabelEnabled, "ingester.out-of-order-blocks-external-label-enabled", false, "Whether the shipper should label out-of-order blocks with an external label before uploading them. Setting this label will compact out-of-order blocks separately from non-out-of-order blocks")
 	f.IntVar(&l.EarlyHeadCompactionOwnedSeriesThreshold, "ingester.early-head-compaction-owned-series-threshold", 0, "When the number of owned series for a tenant across the cluster exceeds this threshold, trigger early head compaction. 0 to disable.")
 	f.IntVar(&l.EarlyHeadCompactionMinEstimatedSeriesReductionPercentage, "ingester.early-head-compaction-min-estimated-series-reduction-percentage", 15, "Minimum estimated series reduction percentage (0-100) required to trigger per-tenant early compaction.")
@@ -463,15 +510,17 @@ func (l *Limits) RegisterFlags(f *flag.FlagSet) {
 	f.IntVar(&l.MaxFetchedSeriesPerQuery, MaxSeriesPerQueryFlag, 0, "The maximum number of unique series for which a query can fetch samples from ingesters and store-gateways. This limit is enforced in the querier, ruler and store-gateway. 0 to disable")
 	f.IntVar(&l.MaxFetchedChunkBytesPerQuery, MaxChunkBytesPerQueryFlag, 0, "The maximum size of all chunks in bytes that a query can fetch from ingesters and store-gateways. This limit is enforced in the querier and ruler. 0 to disable.")
 	f.Uint64Var(&l.MaxEstimatedMemoryConsumptionPerQuery, MaxEstimatedMemoryConsumptionPerQueryFlag, 0, "The maximum estimated memory a single query can consume at once, in bytes. This limit is only enforced when Mimir's query engine is in use. This limit is enforced in the querier. 0 to disable.")
-	f.IntVar(&l.MaxBlocksPerStoreRequest, MaxBlocksPerStoreRequestFlag, 0, "Maximum number of blocks that a querier will reference in a single request to a store-gateway. When a request would exceed this, it is split into multiple requests to the same store-gateway. 0 disables the limit.")
+	f.IntVar(&l.MaxBlocksPerStoreRequest, MaxBlocksPerStoreRequestFlag, 20, "Maximum number of blocks that a querier will reference in a single request to a store-gateway. When a request would exceed this, it is split into multiple requests to the same store-gateway. 0 disables the limit.")
 	f.Var(&l.MaxPartialQueryLength, MaxPartialQueryLengthFlag, "Limit the time range for partial queries at the querier level.")
 	f.Var(&l.MaxQueryLookback, "querier.max-query-lookback", "Limit how long back data (series and metadata) can be queried, up until <lookback> duration ago. This limit is enforced in the query-frontend, querier and ruler for instant, range and remote read queries. For metadata queries like series, label names, label values queries the limit is enforced in the querier and ruler. If the requested time range is outside the allowed range, the request will not fail but will be manipulated to only query data within the allowed time range. 0 to disable.")
 	f.IntVar(&l.MaxQueryParallelism, "querier.max-query-parallelism", 14, "Maximum number of split (by time) or partial (by shard) queries that will be scheduled in parallel by the query-frontend for a single input query. This limit is introduced to have a fairer query scheduling and avoid a single query over a large time range saturating all available queriers.")
 	f.Var(&l.MaxLabelsQueryLength, "store.max-labels-query-length", "Limit the time range (end - start time) of series, label names and values queries. This limit is enforced in the querier. If the requested time range is outside the allowed range, the request will not fail but will be manipulated to only query data within the allowed time range. 0 to disable.")
+	f.Var(&l.MetadataDefaultTimeRange, "querier.metadata-default-time-range", "Default time range for series, label names, label values and search requests, except /api/v1/search/metadata, that do not specify both start and end. A request with neither start nor end queries from now minus this value to now. A request with only end queries from end minus this value to end. A request with only start queries from start to now. A request with both start and end does not change. The response to a changed request includes a warning that shows the default range. Other limits, such as -store.max-labels-query-length and -querier.max-query-lookback, can make the queried range shorter. 0 to disable. When disabled, the series, label names and label values endpoints use the earliest possible time for a missing start, and the latest possible time for a missing end. The search endpoints then use a default start of one hour before now and a default end of now.")
 
 	f.IntVar(&l.MaxSeriesQueryLimit, MaxSeriesQueryLimitFlag, 0, "Maximum number of series, the series endpoint queries. This limit is enforced in the querier. If the requested limit is outside of the allowed value, the request doesn't fail, but is manipulated to only query data up to the allowed limit. Set to 0 to disable.")
 	f.IntVar(&l.MaxLabelNamesLimit, MaxLabelNamesLimitFlag, 0, "Maximum number of names the label names endpoint returns. This limit is enforced in the querier. If the requested limit is outside of the allowed value, the request doesn't fail, but is manipulated to only query data up to the allowed limit. Set to 0 to disable.")
 	f.IntVar(&l.MaxLabelValuesLimit, MaxLabelValuesLimitFlag, 0, "Maximum number of values the label values endpoint returns. This limit is enforced in the querier. If the requested limit is outside of the allowed value, the request doesn't fail, but is manipulated to only query data up to the allowed limit. Set to 0 to disable.")
+	f.IntVar(&l.MaxSearchLimit, MaxSearchLimitFlag, 0, "Maximum value of the limit parameter of the experimental search API endpoints (/api/v1/search/{metric_names,label_names,label_values,metadata}). The limit parameter sets the maximum number of results in one page. A request with a larger limit fails with HTTP 400. A request without a limit uses this value when it is less than the default limit of 100. For a request with more than one tenant, the smallest non-zero value applies. 0 to disable.")
 
 	f.IntVar(&l.LabelNamesAndValuesResultsMaxSizeBytes, "querier.label-names-and-values-results-max-size-bytes", 400*1024*1024, "Maximum size in bytes of distinct label names and values. When querier receives response from ingester, it merges the response with responses from other ingesters. This maximum size limit is applied to the merged(distinct) results. If the limit is reached, an error is returned.")
 	f.IntVar(&l.ActiveSeriesResultsMaxSizeBytes, "querier.active-series-results-max-size-bytes", 400*1024*1024, "Maximum size of an active series or active native histogram series request result shard in bytes. 0 to disable.")
@@ -616,6 +665,8 @@ func (l *Limits) unmarshal(decode func(any) error) error {
 		l.NotificationRateLimitPerIntegration = defaultLimits.NotificationRateLimitPerIntegration.Clone()
 		l.RulerMaxRulesPerRuleGroupByNamespace = defaultLimits.RulerMaxRulesPerRuleGroupByNamespace.Clone()
 		l.RulerMaxRuleGroupsPerTenantByNamespace = defaultLimits.RulerMaxRuleGroupsPerTenantByNamespace.Clone()
+		l.CostAttributionBaseTrackers = maps.Clone(defaultLimits.CostAttributionBaseTrackers)
+		l.AdditionalCostAttributionTrackers = maps.Clone(defaultLimits.AdditionalCostAttributionTrackers)
 
 		// Reset the merged trackers configs, to not interfere with the default limits.
 		l.activeSeriesMergedCustomTrackersConfig = atomic.NewPointer[asmodel.CustomTrackersConfig](nil)
@@ -693,47 +744,12 @@ func (l *Limits) Validate() error {
 		return fmt.Errorf("unrecognized name validation scheme: %s", l.NameValidationScheme)
 	}
 
-	switch otlptranslator.TranslationStrategyOption(l.OTelTranslationStrategy) {
-	case otlptranslator.UnderscoreEscapingWithoutSuffixes:
-		if validationScheme != model.LegacyValidation {
-			return fmt.Errorf(
-				"OTLP translation strategy %s is not allowed unless validation scheme is %s",
-				l.OTelTranslationStrategy, model.LegacyValidation,
-			)
-		}
-		if l.OTelMetricSuffixesEnabled != nil && *l.OTelMetricSuffixesEnabled {
-			return fmt.Errorf("OTLP translation strategy %s is not allowed unless metric suffixes are disabled", l.OTelTranslationStrategy)
-		}
-	case otlptranslator.UnderscoreEscapingWithSuffixes:
-		if validationScheme != model.LegacyValidation {
-			return fmt.Errorf(
-				"OTLP translation strategy %s is not allowed unless validation scheme is %s",
-				l.OTelTranslationStrategy, model.LegacyValidation,
-			)
-		}
-		if l.OTelMetricSuffixesEnabled == nil || !*l.OTelMetricSuffixesEnabled {
-			return fmt.Errorf("OTLP translation strategy %s is not allowed unless metric suffixes are enabled", l.OTelTranslationStrategy)
-		}
-	case otlptranslator.NoUTF8EscapingWithSuffixes:
-		if validationScheme != model.UTF8Validation {
-			return fmt.Errorf(
-				"OTLP translation strategy %s is not allowed unless validation scheme is %s",
-				l.OTelTranslationStrategy, model.UTF8Validation,
-			)
-		}
-		if l.OTelMetricSuffixesEnabled == nil || !*l.OTelMetricSuffixesEnabled {
-			return fmt.Errorf("OTLP translation strategy %s is not allowed unless metric suffixes are enabled", l.OTelTranslationStrategy)
-		}
-	case otlptranslator.NoTranslation:
-		if validationScheme != model.UTF8Validation {
-			return fmt.Errorf(
-				"OTLP translation strategy %s is not allowed unless validation scheme is %s",
-				l.OTelTranslationStrategy, model.UTF8Validation,
-			)
-		}
-		if l.OTelMetricSuffixesEnabled != nil && *l.OTelMetricSuffixesEnabled {
-			return fmt.Errorf("OTLP translation strategy %s is not allowed unless metric suffixes are disabled", l.OTelTranslationStrategy)
-		}
+	// The translation strategy implicitly determines whether metric suffixes are added,
+	// and whether names are validated as UTF-8, so it doesn't conflict with those settings.
+	switch strategy := otlptranslator.TranslationStrategyOption(l.OTelTranslationStrategy); strategy {
+	case otlptranslator.UnderscoreEscapingWithoutSuffixes, otlptranslator.UnderscoreEscapingWithSuffixes:
+	case otlptranslator.NoUTF8EscapingWithSuffixes, otlptranslator.NoTranslation:
+		validationScheme = model.UTF8Validation
 	case "":
 	default:
 		return fmt.Errorf("unsupported OTLP translation strategy %q", l.OTelTranslationStrategy)
@@ -761,8 +777,11 @@ func (l *Limits) Validate() error {
 		return errNegativeMaxBlocksPerStoreRequest
 	}
 
-	if l.FloatChunkEncoding != "" && !slices.Contains(FloatChunkEncodingValues, l.FloatChunkEncoding) {
+	if !slices.Contains(FloatChunkEncodingValues, l.FloatChunkEncoding) {
 		return errInvalidFloatChunkEncoding
+	}
+	if l.HistogramChunkEncoding != "" && !slices.Contains(HistogramChunkEncodingValues, l.HistogramChunkEncoding) {
+		return errInvalidHistogramChunkEncoding
 	}
 
 	if l.HATrackerUpdateTimeout > 0 || l.HATrackerFailoverTimeout > 0 {
@@ -812,7 +831,24 @@ func (l *Limits) Validate() error {
 		l.CompactorOOOSplitAndMergeShards = util_math.NextPowerTwo(l.CompactorOOOSplitAndMergeShards)
 	}
 
+	l.BlockedLabelNamesForLabelValueBytes = normalizeBlockedLabelNames(l.BlockedLabelNamesForLabelValueBytes)
+
 	return nil
+}
+
+// normalizeBlockedLabelNames drops empty and duplicate label names, and __name__.
+func normalizeBlockedLabelNames(names flagext.StringSliceCSV) flagext.StringSliceCSV {
+	if len(names) == 0 {
+		return names
+	}
+	normalized := make(flagext.StringSliceCSV, 0, len(names))
+	for _, name := range names {
+		if name == "" || name == model.MetricNameLabel || slices.Contains(normalized, name) {
+			continue
+		}
+		normalized = append(normalized, name)
+	}
+	return normalized
 }
 
 // ComputeCostAttributionConfigHash computes and caches the hash of cost attribution config fields.
@@ -994,6 +1030,12 @@ func (o *Overrides) LabelValueLengthOverLimitStrategy(userID string) LabelValueL
 	return o.getOverridesForUser(userID).LabelValueLengthOverLimitStrategy
 }
 
+// BlockedLabelNamesForLabelValueBytes returns the label names for which series are rejected
+// because their distinct label value bytes have exceeded the limit.
+func (o *Overrides) BlockedLabelNamesForLabelValueBytes(userID string) []string {
+	return o.getOverridesForUser(userID).BlockedLabelNamesForLabelValueBytes
+}
+
 // MaxLabelNamesPerSeries returns maximum number of label/value pairs timeseries.
 func (o *Overrides) MaxLabelNamesPerSeries(userID string) int {
 	return o.getOverridesForUser(userID).MaxLabelNamesPerSeries
@@ -1058,6 +1100,13 @@ func (o *Overrides) MaxActiveOrGlobalSeriesPerUser(limitsKey string) int {
 	return overrides.MaxGlobalSeriesPerUser
 }
 
+// UsageTrackerReceivedSeriesEstimationEnabled returns whether the usage-tracker estimates the number of distinct
+// series received from the tenant, including the rejected ones. The value of the tenant applies to its tenant
+// metadata, but not to its read compartments, which use their own overrides.
+func (o *Overrides) UsageTrackerReceivedSeriesEstimationEnabled(limitsKey string) bool {
+	return o.getOverridesForLimitsKey(limitsKey).UsageTrackerReceivedSeriesEstimationEnabled
+}
+
 // ActiveSeriesLimitResponseCode returns the HTTP status code to use when rejecting series due to the active series limit.
 func (o *Overrides) ActiveSeriesLimitResponseCode(limitsKey string) int {
 	return o.getOverridesForLimitsKey(limitsKey).ActiveSeriesLimitResponseCode
@@ -1066,6 +1115,12 @@ func (o *Overrides) ActiveSeriesLimitResponseCode(limitsKey string) int {
 // MaxGlobalSeriesPerUser returns the maximum number of series a user is allowed to store across the cluster.
 func (o *Overrides) MaxGlobalSeriesPerUser(userID string) int {
 	return o.getOverridesForUser(userID).MaxGlobalSeriesPerUser
+}
+
+// LabelValueBytesMetricThreshold returns the total size in bytes of the distinct values of a
+// single label name, per tenant, across the cluster, at which ingesters start reporting the label name.
+func (o *Overrides) LabelValueBytesMetricThreshold(userID string) int {
+	return o.getOverridesForUser(userID).LabelValueBytesMetricThreshold
 }
 
 // MaxGlobalSeriesPerMetric returns the maximum number of series allowed per metric across the cluster.
@@ -1153,6 +1208,12 @@ func (o *Overrides) MaxLabelsQueryLength(userID string) time.Duration {
 	return time.Duration(o.getOverridesForUser(userID).MaxLabelsQueryLength)
 }
 
+// MetadataDefaultTimeRange returns the default time range for series, label names, label values and search requests
+// that do not specify both start and end. A missing end becomes now, and a missing start becomes end minus this range.
+func (o *Overrides) MetadataDefaultTimeRange(userID string) time.Duration {
+	return time.Duration(o.getOverridesForUser(userID).MetadataDefaultTimeRange)
+}
+
 // MaxSeriesQueryLimit returns the query limit of a series request.
 func (o *Overrides) MaxSeriesQueryLimit(userID string) int {
 	return o.getOverridesForUser(userID).MaxSeriesQueryLimit
@@ -1166,6 +1227,11 @@ func (o *Overrides) MaxLabelNamesLimit(userID string) int {
 // MaxLabelValuesLimit returns the query limit of a label values request.
 func (o *Overrides) MaxLabelValuesLimit(userID string) int {
 	return o.getOverridesForUser(userID).MaxLabelValuesLimit
+}
+
+// MaxSearchLimit returns the largest limit parameter that a search API request can have.
+func (o *Overrides) MaxSearchLimit(userID string) int {
+	return o.getOverridesForUser(userID).MaxSearchLimit
 }
 
 // MaxCacheFreshness returns the period after which results are cacheable,
@@ -1460,10 +1526,15 @@ func (o *Overrides) FloatChunkEncoding(userID string) chunkenc.Encoding {
 	return ParseFloatChunkEncoding(o.getOverridesForUser(userID).FloatChunkEncoding)
 }
 
+// HistogramSTEncodingEnabled returns whether new integer and float histogram chunks for this tenant use the
+// start-timestamp-capable encodings (EncHistogramST and EncFloatHistogramST).
+func (o *Overrides) HistogramSTEncodingEnabled(userID string) bool {
+	return ParseHistogramSTEncodingEnabled(o.getOverridesForUser(userID).HistogramChunkEncoding)
+}
+
 // FloatChunkEncodingValue returns the float chunk encoding for this tenant as a value of the
-// -blocks-storage.tsdb.float-chunk-encoding limit, which is never empty: tsdb.DB.ApplyConfig() reads an empty
-// chunk encoding as "keep the encoding resolved at startup", so a tenant that clears the limit has
-// to be handed DefaultFloatChunkEncodingValue explicitly to fall back to it.
+// -blocks-storage.tsdb.float-chunk-encoding limit. It falls back to DefaultFloatChunkEncodingValue
+// for invalid values, so tsdb.DB.ApplyConfig() always receives a concrete encoding.
 func (o *Overrides) FloatChunkEncodingValue(userID string) string {
 	value := o.getOverridesForUser(userID).FloatChunkEncoding
 	if _, ok := floatChunkEncodings[value]; ok {
@@ -1751,7 +1822,12 @@ func (o *Overrides) Prom2RangeCompat(userID string) bool {
 	return o.getOverridesForUser(userID).Prom2RangeCompat
 }
 
+// OTelMetricSuffixesEnabled returns whether metric suffixes are added to metric names ingested through OTLP.
+// If an OTLP translation strategy is configured, it implicitly determines the result.
 func (o *Overrides) OTelMetricSuffixesEnabled(limitsKey string) bool {
+	if strategy := otlptranslator.TranslationStrategyOption(o.getOverridesForLimitsKey(limitsKey).OTelTranslationStrategy); strategy != "" {
+		return strategy.ShouldAddSuffixes()
+	}
 	v := o.getOverridesForLimitsKey(limitsKey).OTelMetricSuffixesEnabled
 	if v != nil {
 		return *v
@@ -1868,7 +1944,11 @@ func (o *Overrides) LabelsQueryOptimizerEnabled(userID string) bool {
 }
 
 // NameValidationScheme returns the name validation scheme to use for a particular tenant.
+// If a configured OTLP translation strategy doesn't escape names, UTF-8 validation is implied.
 func (o *Overrides) NameValidationScheme(limitsKey string) model.ValidationScheme {
+	if strategy := otlptranslator.TranslationStrategyOption(o.getOverridesForLimitsKey(limitsKey).OTelTranslationStrategy); strategy != "" && !strategy.ShouldEscape() {
+		return model.UTF8Validation
+	}
 	scheme := o.getOverridesForLimitsKey(limitsKey).NameValidationScheme
 	if scheme != model.UnsetValidation {
 		return scheme

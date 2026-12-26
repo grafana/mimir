@@ -29,35 +29,6 @@ import (
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 )
 
-// CardinalityEstimator estimates the number of series that will be selected by a query, so that the
-// sharding optimization pass can limit the number of shards accordingly.
-type CardinalityEstimator interface {
-	// EstimateSeriesCount returns an estimate of the number of series selected by expr over timeRange
-	// with the given lookback delta, or nil if no estimate is available.
-	// originalExpression must be the original expression provided in the request. This is used to
-	// ensure that requests containing selectors narrowed due to binop narrowing use accurate
-	// estimates.
-	EstimateSeriesCount(ctx context.Context, originalExpression string, expr parser.Expr, timeRange types.QueryTimeRange, lookbackDelta time.Duration) (*querymiddleware.EstimatedSeriesCount, error)
-}
-
-// requestHintsCardinalityEstimator returns the cardinality estimate carried on the request hints,
-// which are populated by the cardinality-estimation middleware.
-type requestHintsCardinalityEstimator struct{}
-
-// NewRequestHintsCardinalityEstimator returns a CardinalityEstimator that reads the estimate from
-// the request hints (as populated by the cardinality-estimation middleware).
-func NewRequestHintsCardinalityEstimator() CardinalityEstimator {
-	return requestHintsCardinalityEstimator{}
-}
-
-func (requestHintsCardinalityEstimator) EstimateSeriesCount(ctx context.Context, _ string, _ parser.Expr, _ types.QueryTimeRange, _ time.Duration) (*querymiddleware.EstimatedSeriesCount, error) {
-	if hints := querymiddleware.RequestHintsFromContext(ctx); hints != nil {
-		return hints.GetCardinalityEstimate(), nil
-	}
-
-	return nil, nil
-}
-
 // cacheCardinalityEstimator estimates a query's cardinality from the per-selector cardinality cache
 // entries written by the cardinality-storing query post-processor.
 type cacheCardinalityEstimator struct {
@@ -67,7 +38,7 @@ type cacheCardinalityEstimator struct {
 
 // NewCacheCardinalityEstimator returns a CardinalityEstimator that estimates a query's cardinality
 // from the per-selector cardinality cache.
-func NewCacheCardinalityEstimator(cfg streamingpromql.CardinalityEstimationConfig, logger log.Logger) CardinalityEstimator {
+func NewCacheCardinalityEstimator(cfg streamingpromql.CardinalityEstimationConfig, logger log.Logger) querymiddleware.CardinalityEstimator {
 	return &cacheCardinalityEstimator{
 		cfg:    cfg,
 		logger: logger,
@@ -82,6 +53,9 @@ func (e *cacheCardinalityEstimator) EstimateSeriesCount(ctx context.Context, ori
 	spanLogger.SetTag("originalExpression", originalExpression)
 
 	queryStats := stats.FromContext(ctx)
+	// The cardinality-storing post-processor writes estimates only for queries that get here.
+	queryStats.SetCardinalityEstimationAttempted()
+
 	selectors, keys, err := e.determineSelectorsToUseForEstimation(ctx, originalExpression, expr, timeRange, lookbackDelta, spanLogger)
 	if err != nil {
 		return nil, err
@@ -97,6 +71,7 @@ func (e *cacheCardinalityEstimator) EstimateSeriesCount(ctx context.Context, ori
 		return nil, err
 	}
 	if len(res) == 0 {
+		e.cfg.Metrics.LookupsTotalMiss.Inc()
 		spanLogger.DebugLog("msg", "got no cache hits, returning no estimate")
 		return nil, nil
 	}
@@ -116,6 +91,7 @@ func (e *cacheCardinalityEstimator) EstimateSeriesCount(ctx context.Context, ori
 	// If there is no information available for a selector, then we return no estimate at all.
 	var overallEstimate uint64
 	sawAllSelectors := true
+	sawAnySelectors := false
 
 	for _, s := range selectors {
 		hitCount := 0
@@ -126,14 +102,7 @@ func (e *cacheCardinalityEstimator) EstimateSeriesCount(ctx context.Context, ori
 			if !hit {
 				continue
 			}
-			// Guard against hashed key collisions.
-			if !bytes.Equal(entry.Key, k.plain) {
-				level.Warn(spanLogger).Log(
-					"msg", "possible cache key collision: raw key in entry does not match desired key, ignoring value",
-					"key", k,
-				)
-				continue
-			}
+
 			hitCount++
 			selectorEstimate = max(selectorEstimate, entry.Cardinality)
 
@@ -158,6 +127,7 @@ func (e *cacheCardinalityEstimator) EstimateSeriesCount(ctx context.Context, ori
 			continue
 		}
 
+		sawAnySelectors = true
 		spanLogger.DebugLog(
 			"msg", "computed cardinality estimate for selector",
 			"selector", s.selector,
@@ -170,10 +140,16 @@ func (e *cacheCardinalityEstimator) EstimateSeriesCount(ctx context.Context, ori
 	}
 
 	if !sawAllSelectors {
+		if sawAnySelectors {
+			e.cfg.Metrics.LookupsPartialMiss.Inc()
+		} else {
+			e.cfg.Metrics.LookupsTotalMiss.Inc()
+		}
 		spanLogger.DebugLog("msg", "could not get cached cardinality estimates for all selectors, returning no estimate")
 		return nil, nil
 	}
 
+	e.cfg.Metrics.LookupsHit.Inc()
 	spanLogger.DebugLog("msg", "computed estimated cardinality for entire expression", "estimate", overallEstimate)
 	queryStats.AddEstimatedSeriesCount(overallEstimate)
 
@@ -193,6 +169,7 @@ func (e *cacheCardinalityEstimator) determineSelectorsToUseForEstimation(ctx con
 
 	// Only return each unique selector once, so we don't over-count selectors that will be deduplicated by CSE.
 	seenSelectors := make(map[selectorTimeRangeDeduplicationKey]struct{}, len(selectorRanges))
+	generatedKeys, generatedKeyBytes := 0, 0
 
 	for _, sr := range selectorRanges {
 		selector := selectorString(sr.matchers)
@@ -213,13 +190,19 @@ func (e *cacheCardinalityEstimator) determineSelectorsToUseForEstimation(ctx con
 			cacheKeys: cacheKeys,
 		})
 
+		generatedKeys += len(cacheKeys)
 		for _, k := range cacheKeys {
+			generatedKeyBytes += k.size()
+			e.cfg.Metrics.ReadCacheKeySize.Observe(float64(k.size()))
 			if _, ok := keysToLookUp[k.hashed]; ok {
 				continue
 			}
 			keysToLookUp[k.hashed] = struct{}{}
 		}
 	}
+
+	e.cfg.Metrics.ReadCacheKeysPerQuery.Observe(float64(generatedKeys))
+	e.cfg.Metrics.ReadCacheKeysPerQueryBytes.Observe(float64(generatedKeyBytes))
 
 	return selectorsToLookUp, slices.Collect(maps.Keys(keysToLookUp)), nil
 }
@@ -320,6 +303,13 @@ func (p *cardinalityStoringPostProcessor) PostProcess(ctx context.Context, origi
 	spanLogger.SetTag("originalExpression", originalExpression)
 
 	queryStats := stats.FromContext(ctx)
+	if !queryStats.LoadCardinalityEstimationAttempted() {
+		// The sharding pass skips the estimate when the query can't be sharded or sharding is disabled for this
+		// query or tenant. A later run of the same query skips it too unless those conditions change, so skip the write.
+		spanLogger.DebugLog("msg", "query did not look up a cardinality estimate, not storing selector cardinalities")
+		return nil
+	}
+
 	seenCardinalities := queryStats.LoadSeenSelectorCardinalities()
 	if len(seenCardinalities) == 0 {
 		spanLogger.DebugLog("msg", "query stats reports no seen selector cardinalities")
@@ -374,6 +364,7 @@ func (p *cardinalityStoringPostProcessor) summariseSeenCardinality(ctx context.C
 	// Multiple instances of the same selector that contribute to the same bucket (eg. in a split range query where the
 	// split time ranges don't align with bucket boundaries) are counted once, using the maximum reported value.
 	seenGroups := make(map[bucketedSelector]*bucketedSelectorCardinality)
+	uniqueKeyBytes := 0
 
 	for _, c := range seenCardinalities {
 		selector, shard := selectorStringWithoutShardingMatcher(c.Matchers)
@@ -394,6 +385,8 @@ func (p *cardinalityStoringPostProcessor) summariseSeenCardinality(ctx context.C
 					cardinalityByShardingFactor: make(map[uint64][]uint64),
 				}
 				seenGroups[gk] = group
+				uniqueKeyBytes += k.size()
+				p.cfg.Metrics.SeenCacheKeySize.Observe(float64(k.size()))
 			}
 
 			if shard == "" {
@@ -416,6 +409,9 @@ func (p *cardinalityStoringPostProcessor) summariseSeenCardinality(ctx context.C
 		}
 	}
 
+	p.cfg.Metrics.SeenCacheKeysPerQuery.Observe(float64(len(seenGroups)))
+	p.cfg.Metrics.SeenCacheKeysPerQueryBytes.Observe(float64(uniqueKeyBytes))
+
 	return seenGroups, nil
 }
 
@@ -434,6 +430,7 @@ func (p *cardinalityStoringPostProcessor) summariseExistingEstimates(estimatedCa
 func (p *cardinalityStoringPostProcessor) writeUpdatedCacheEntries(ctx context.Context, seenGroups map[bucketedSelector]*bucketedSelectorCardinality, existingEstimates map[bucketedSelector]uint64, spanLogger *spanlogger.SpanLogger) error {
 	entries := make(map[string][]byte)
 	ignoredUpdates := 0
+	writtenKeyBytes := 0
 
 	for gk, group := range seenGroups {
 		seenCardinality := group.unshardedCardinality
@@ -476,14 +473,19 @@ func (p *cardinalityStoringPostProcessor) writeUpdatedCacheEntries(ctx context.C
 			"seen_cardinality", seenCardinality,
 		)
 
-		entry := &SelectorCardinalityStatistics{Key: group.cacheKey.plain, Cardinality: seenCardinality}
+		entry := &SelectorCardinalityStatistics{Cardinality: seenCardinality}
 		data, err := entry.Marshal()
 		if err != nil {
 			return err
 		}
 
 		entries[group.cacheKey.hashed] = data
+		writtenKeyBytes += group.cacheKey.size()
+		p.cfg.Metrics.WriteCacheKeySize.Observe(float64(group.cacheKey.size()))
 	}
+
+	p.cfg.Metrics.WriteCacheKeysPerQuery.Observe(float64(len(entries)))
+	p.cfg.Metrics.WriteCacheKeysPerQueryBytes.Observe(float64(writtenKeyBytes))
 
 	spanLogger.DebugLog(
 		"msg", "writing updated cardinality estimates (if any)",
@@ -620,13 +622,15 @@ func selectorCardinalityCacheKey(ctx context.Context, cfg streamingpromql.Cardin
 		[]byte(strconv.FormatInt(bucketIndex, 10)),
 	}, []byte(":"))
 
-	plain, hashed, err := cfg.CacheKeyGenerator.ComputeCacheKey(ctx, suffix)
+	// We're using a cryptographic hash, so we don't store the plain text key, as the likelihood of a hash collision is very low.
+	// This has the benefit of vastly reducing the memory consumption of cache keys, and reducing the volume of data stored in the cache,
+	// as the plain text key can be quite large given it contains the original expression.
+	_, hashed, err := cfg.CacheKeyGenerator.ComputeCacheKey(ctx, suffix)
 	if err != nil {
 		return cacheKey{}, err
 	}
 
 	return cacheKey{
-		plain:      plain,
 		hashed:     hashed,
 		bucketMinT: bucketMinT,
 		bucketMaxT: bucketMaxT,
@@ -634,8 +638,12 @@ func selectorCardinalityCacheKey(ctx context.Context, cfg streamingpromql.Cardin
 }
 
 type cacheKey struct {
-	plain      []byte
 	hashed     string
 	bucketMinT int64
 	bucketMaxT int64
+}
+
+// size returns the number of bytes held by the hashed key.
+func (k cacheKey) size() int {
+	return len(k.hashed)
 }

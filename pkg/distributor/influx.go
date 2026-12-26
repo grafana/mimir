@@ -25,6 +25,7 @@ import (
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/util"
 	utillog "github.com/grafana/mimir/pkg/util/log"
+	"github.com/grafana/mimir/pkg/util/retryafter"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 )
 
@@ -52,7 +53,7 @@ func InfluxHandler(
 	maxRecvMsgSize int,
 	requestBufferPool util.Pool,
 	sourceIPs *middleware.SourceIPExtractor,
-	retryCfg RetryConfig,
+	retryCfg retryafter.Config,
 	push PushFunc,
 	pushMetrics *PushMetrics,
 	logger log.Logger,
@@ -116,8 +117,13 @@ func InfluxHandler(
 
 			if st, ok := grpcutil.ErrorToStatus(err); ok {
 				// This code is needed for a correct handling of errors returned by the supplier function.
-				// These errors are created by using the httpgrpc package.
-				httpCode = int(st.Code())
+				// These errors are created by using the httpgrpc package. Plain gRPC
+				// errors might carry non-HTTP codes and are mapped to ServiceUnavailable (503).
+				if util.IsHTTPStatusCode(st.Code()) {
+					httpCode = int(st.Code())
+				} else {
+					httpCode = http.StatusServiceUnavailable
+				}
 				errorMsg = st.Message()
 			} else {
 				errorMsg = err.Error()

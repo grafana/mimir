@@ -73,6 +73,8 @@
 (import 'compartments-query-frontend.libsonnet') +
 (import 'compartments-compactor.libsonnet') +
 (import 'compartments-compactor-scheduler.libsonnet') +
+(import 'compartments-block-builder.libsonnet') +
+(import 'compartments-block-builder-scheduler.libsonnet') +
 (import 'compartments-store-gateway.libsonnet') +
 (import 'compartments-memcached.libsonnet') +
 
@@ -83,6 +85,12 @@
 // Automatic cleanup of unused PVCs after scaling down. Keep it after compartments so it can patch the
 // per-compartment StatefulSet maps.
 (import 'pvc-auto-deletion.libsonnet') +
+
+// Experimental usage-tracker. Keep it after multi-zone, because it adds zone-specific args to the distributors and
+// rulers, and before memberlist, because memberlist adds the gossip config to the usage-tracker.
+(import 'usage-tracker.libsonnet') +
+(import 'usage-tracker-autoscaling.libsonnet') +
+(import 'multi-zone-usage-tracker.libsonnet') +
 
 // Add memberlist support. Keep it at the end because it overrides all Mimir components.
 (import 'memberlist.libsonnet') +

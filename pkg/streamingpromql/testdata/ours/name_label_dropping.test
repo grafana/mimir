@@ -138,3 +138,75 @@ eval instant at 5m ({foo=~"w|x|z"} * 1)[5m1s:1m]
 # Colliding series with samples at the same timestamps must fail, matching Prometheus.
 eval_fail instant at 5m ({foo="bar"} * 1)[3m1s:1m]
   expect fail msg: vector cannot contain metrics with the same labelset
+
+# A series that comes from a different side of "or" at different times, and only one side drops the name.
+# The series has no __name__ label, so dropping the name has no effect, and the result is one series.
+load 1h
+  role_info{pod="p", role="leader"}   1x23
+  role_info{pod="p", role="follower"} _x24 1x24
+
+eval instant at 47h changes((max by (pod) (role_info{role="leader"}) or (0 * max by (pod) (role_info{role="follower"})))[2d:1h])
+  {pod="p"} 1
+
+eval instant at 47h changes(((0 * max by (pod) (role_info{role="follower"})) or max by (pod) (role_info{role="leader"}))[2d:1h])
+  {pod="p"} 1
+
+# The sorting functions must return series in sorted order when "or" combines two sides that both drop the name.
+# The series with i="1" on the right side has the same labels as a series on the left side after the name is
+# dropped, so it isn't in the result, and it must not change the order of the other series.
+clear
+load 1m
+  sort_left{i="1", env="x"}     1
+  sort_left{i="2", env="x"}     2
+  sort_negative{i="1", env="x"} -5
+  sort_negative{i="2", env="x"} -1
+  sort_right{i="1", env="x"}    3
+  sort_right{i="3", env="x"}    4
+
+# The names are dropped at the end of the query, so sort_by_label() sorts by the names, including the names that are
+# dropped later.
+eval_ordered instant at 0m sort_by_label(sort_left * 1 or sort_right * 1, "__name__")
+  {i="1", env="x"} 1
+  {i="2", env="x"} 2
+  {i="3", env="x"} 4
+
+eval_ordered instant at 0m sort_by_label_desc(sort_left * 1 or sort_right * 1, "__name__")
+  {i="3", env="x"} 4
+  {i="2", env="x"} 2
+  {i="1", env="x"} 1
+
+# If only one side drops the name, sort_by_label() also sorts by the names of both sides.
+eval_ordered instant at 0m sort_by_label(sort_right or sort_left * 1, "__name__")
+  {i="2", env="x"} 2
+  sort_right{i="1", env="x"} 3
+  sort_right{i="3", env="x"} 4
+
+eval_ordered instant at 0m sort_by_label(sort_left or sort_right * 1, "__name__")
+  sort_left{i="1", env="x"} 1
+  sort_left{i="2", env="x"} 2
+  {i="3", env="x"} 4
+
+eval_ordered instant at 0m sort_by_label(sort_left * 1 or sort_right * 1, "env")
+  {i="1", env="x"} 1
+  {i="2", env="x"} 2
+  {i="3", env="x"} 4
+
+eval_ordered instant at 0m sort_by_label(sort_left * 1 or sort_right * 1)
+  {i="1", env="x"} 1
+  {i="2", env="x"} 2
+  {i="3", env="x"} 4
+
+eval_ordered instant at 0m sort_by_label_desc(sort_left * 1 or sort_right * 1, "i")
+  {i="3", env="x"} 4
+  {i="2", env="x"} 2
+  {i="1", env="x"} 1
+
+eval_ordered instant at 0m sort(sort_negative * 1 or sort_right * 1)
+  {i="1", env="x"} -5
+  {i="2", env="x"} -1
+  {i="3", env="x"} 4
+
+eval_ordered instant at 0m sort_desc(sort_negative * 1 or sort_right * 1)
+  {i="3", env="x"} 4
+  {i="2", env="x"} -1
+  {i="1", env="x"} -5

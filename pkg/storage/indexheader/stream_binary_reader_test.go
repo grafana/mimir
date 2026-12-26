@@ -5,6 +5,7 @@ package indexheader
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/go-kit/log"
+	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/prometheus/model/labels"
@@ -53,15 +55,15 @@ func TestStreamBinaryReader_ShouldBuildSparseHeadersFromFileSimple(t *testing.T)
 	require.NoError(t, err)
 
 	// Write sparse index headers to disk on first build.
-	_, err = NewStreamBinaryReader(ctx, blockID, bkt, tmpDir, Config{}, 3, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+	_, err = NewStreamBinaryReader(ctx, blockID, bkt, tmpDir, testIndexHeaderV1Config(), streamindex.SamplingConfig{Factor: 3}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
 	require.NoError(t, err)
 
 	// Confirm sparse index headers can be read from disk on subsequent builds.
-	_, _, _, err = DownloadAndLoadSparseHeader(ctx, blockID, bkt, tmpDir, 3, log.NewNopLogger())
+	_, _, err = DownloadAndLoadSparseHeader(ctx, blockID, bkt, tmpDir, streamindex.SamplingConfig{Factor: 3}, log.NewNopLogger())
 	require.NoError(t, err)
 
 	// Confirm end-to-end success of second build.
-	_, err = NewStreamBinaryReader(ctx, blockID, bkt, tmpDir, Config{}, 3, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+	_, err = NewStreamBinaryReader(ctx, blockID, bkt, tmpDir, testIndexHeaderV1Config(), streamindex.SamplingConfig{Factor: 3}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
 	require.NoError(t, err)
 }
 
@@ -100,15 +102,41 @@ func TestStreamBinaryReader_CheckSparseHeadersCorrectnessExtensive(t *testing.T)
 				b := realByteSlice(indexFile.Bytes())
 
 				// Write sparse index headers to disk on first build.
-				_, err = NewStreamBinaryReader(ctx, blockID, bkt, tmpDir, Config{}, 3, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+				r1, err := NewStreamBinaryReader(ctx, blockID, bkt, tmpDir, testIndexHeaderV1Config(), streamindex.SamplingConfig{Factor: 3}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
 				require.NoError(t, err)
+				requireCleanup(t, r1.Close)
 				// Read sparse index headers to disk on second build.
-				r2, err := NewStreamBinaryReader(ctx, blockID, bkt, tmpDir, Config{}, 3, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+				r2, err := NewStreamBinaryReader(ctx, blockID, bkt, tmpDir, testIndexHeaderV1Config(), streamindex.SamplingConfig{Factor: 3}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
 				require.NoError(t, err)
+				requireCleanup(t, r2.Close)
 
 				// Check correctness of sparse index headers.
 				compareIndexToHeader(t, b, r2)
 				compareIndexToHeaderPostings(t, b, r2)
+				require.False(t, r2.postingsOffsetTable.IsRemote(),
+					"postings offsets should be read from local disk when the bucket reader is disabled")
+
+				// Build the sparse index-header by reading the postings offset table from object storage,
+				// with only the symbols table kept on local disk.
+				bucketDir := filepath.Join(tmpDir, "bucket-reader")
+				bucketCfg := Config{Version: BinaryFormatV2}
+				require.NoError(t, bucketCfg.Validate())
+				r3, err := NewStreamBinaryReader(ctx, blockID, bkt, bucketDir, bucketCfg, streamindex.SamplingConfig{Factor: 3}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+				require.NoError(t, err)
+				requireCleanup(t, r3.Close)
+				require.True(t, r3.postingsOffsetTable.IsRemote(),
+					"postings offsets should be read from object storage when the bucket reader is enabled")
+
+				// Check correctness of sparse index headers built from the bucket.
+				compareIndexToHeader(t, b, r3)
+				compareIndexToHeaderPostings(t, b, r3)
+
+				// The v2 index-header holds the symbols table only, and should be smaller than the full one written by r1.
+				v1Header := readIndexHeaderFromDisk(t, tmpDir, blockID, BinaryFormatV1)
+				v2Header := readIndexHeaderFromDisk(t, bucketDir, blockID, BinaryFormatV2)
+				require.Equal(t, byte(BinaryFormatV1), v1Header[4])
+				require.Equal(t, byte(BinaryFormatV2), v2Header[4])
+				require.Less(t, len(v2Header), len(v1Header))
 			})
 		}
 	}
@@ -139,7 +167,7 @@ func TestStreamBinaryReader_LabelValuesOffsetsHonorsContextCancel(t *testing.T) 
 	require.NoError(t, err)
 
 	// Write sparse index headers to disk on first build.
-	r, err := NewStreamBinaryReader(ctx, blockID, bkt, tmpDir, Config{}, 3, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+	r, err := NewStreamBinaryReader(ctx, blockID, bkt, tmpDir, testIndexHeaderV1Config(), streamindex.SamplingConfig{Factor: 3}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
 	require.NoError(t, err)
 
 	// LabelValuesOffsets will read all series and check for cancelation every CheckContextEveryNIterations,
@@ -175,7 +203,7 @@ func TestStreamBinaryReader_FailedSparseHeaderGetOpsAreNotTracked(t *testing.T) 
 	})
 
 	// Create a new StreamBinaryReader - no sparse index header in object storage to use, will return 4XX on GET.
-	newReader, err := NewStreamBinaryReader(ctx, blockID, bkt, tmpDir, Config{}, 32, logger, NewStreamBinaryReaderMetrics(nil))
+	newReader, err := NewStreamBinaryReader(ctx, blockID, bkt, tmpDir, testIndexHeaderV1Config(), streamindex.SamplingConfig{Factor: 32}, logger, NewStreamBinaryReaderMetrics(nil))
 	require.NoError(t, err)
 	defer newReader.Close()
 
@@ -235,7 +263,7 @@ func TestStreamBinaryReader_UsesSparseHeaderFromObjectStore(t *testing.T) {
 	require.NoError(t, err)
 
 	// First, create a StreamBinaryReader to generate the sparse header file
-	origReader, err := NewStreamBinaryReader(ctx, blockID, bkt, tmpDir, Config{}, samplingRate, logger, NewStreamBinaryReaderMetrics(nil))
+	origReader, err := NewStreamBinaryReader(ctx, blockID, bkt, tmpDir, testIndexHeaderV1Config(), streamindex.SamplingConfig{Factor: samplingRate}, logger, NewStreamBinaryReaderMetrics(nil))
 	require.NoError(t, err)
 	require.NoError(t, origReader.Close())
 
@@ -264,7 +292,7 @@ func TestStreamBinaryReader_UsesSparseHeaderFromObjectStore(t *testing.T) {
 	}
 
 	// Create a new StreamBinaryReader - it should use the sparse header from the object store
-	newReader, err := NewStreamBinaryReader(ctx, blockID, trackedBkt, tmpDir, Config{}, samplingRate, logger, NewStreamBinaryReaderMetrics(nil))
+	newReader, err := NewStreamBinaryReader(ctx, blockID, trackedBkt, tmpDir, testIndexHeaderV1Config(), streamindex.SamplingConfig{Factor: samplingRate}, logger, NewStreamBinaryReaderMetrics(nil))
 	require.NoError(t, err)
 	defer newReader.Close()
 
@@ -285,11 +313,136 @@ func TestStreamBinaryReader_UsesSparseHeaderFromObjectStore(t *testing.T) {
 	require.ElementsMatch(t, []string{"a", "b"}, labelNames)
 }
 
+// TestStreamBinaryReader_IndexHeaderVersionOnDisk tests which index-header format StreamBinaryReader
+// ends up with on local disk, for each combination of V2 writing being enabled and of which format
+// (if any) an earlier configuration already left on disk.
+func TestStreamBinaryReader_IndexHeaderVersionOnDisk(t *testing.T) {
+	const samplingRate = 3
+
+	ctx := context.Background()
+	logger := log.NewNopLogger()
+
+	tmpDir := t.TempDir()
+
+	ubkt, err := filesystem.NewBucket(filepath.Join(tmpDir, "bkt"))
+	require.NoError(t, err)
+	bkt := objstore.WithNoopInstr(ubkt)
+
+	t.Cleanup(func() {
+		require.NoError(t, bkt.Close())
+		require.NoError(t, ubkt.Close())
+	})
+
+	blockID, err := block.CreateBlock(
+		ctx, tmpDir,
+		generateLabels(generateSymbols("name", 5), generateSymbols("value", 50)),
+		100, 0, 1000, labels.FromStrings("ext1", "1"),
+	)
+	require.NoError(t, err)
+	_, err = block.Upload(ctx, logger, bkt, filepath.Join(tmpDir, blockID.String()), nil)
+	require.NoError(t, err)
+
+	indexFile, err := fileutil.OpenMmapFile(filepath.Join(tmpDir, blockID.String(), block.IndexFilename))
+	require.NoError(t, err)
+	requireCleanup(t, indexFile.Close)
+	indexBytes := realByteSlice(indexFile.Bytes())
+
+	// Writing V2 is only coherent alongside the bucket reader, since the postings offsets it omits
+	// have to come from somewhere; config validation rejects the other combination.
+	writeV2Cfg := Config{Version: BinaryFormatV2}
+	require.NoError(t, writeV2Cfg.Validate())
+
+	for _, tc := range []struct {
+		name                     string
+		extantIndexHeaderVersion string
+		cfg                      Config
+		expectVersion            int
+		expectRemote             bool
+	}{
+		{
+			name: "write-v2 disabled, nothing on disk", extantIndexHeaderVersion: "", cfg: testIndexHeaderV1Config(),
+			expectVersion: BinaryFormatV1, expectRemote: false,
+		},
+		{
+			name: "write-v2 enabled, nothing on disk", extantIndexHeaderVersion: "", cfg: writeV2Cfg,
+			expectVersion: BinaryFormatV2, expectRemote: true,
+		},
+		{
+			name: "write-v2 disabled, v1 on disk", extantIndexHeaderVersion: "v1", cfg: testIndexHeaderV1Config(),
+			expectVersion: BinaryFormatV1, expectRemote: false,
+		},
+		{
+			name: "write-v2 enabled, v1 on disk", extantIndexHeaderVersion: "v1", cfg: writeV2Cfg,
+			expectVersion: BinaryFormatV2, expectRemote: true,
+		},
+		{
+			name: "write-v2 disabled, v2 on disk", extantIndexHeaderVersion: "v2", cfg: testIndexHeaderV1Config(),
+			expectVersion: BinaryFormatV1, expectRemote: false,
+		},
+		{
+			name: "write-v2 enabled, v2 on disk", extantIndexHeaderVersion: "v2", cfg: writeV2Cfg,
+			expectVersion: BinaryFormatV2, expectRemote: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readerDir := filepath.Join(tmpDir, tc.name)
+
+			if tc.extantIndexHeaderVersion != "" {
+				seedIndexHeaderOnDisk(t, ctx, bkt, blockID, readerDir, tc.extantIndexHeaderVersion == "v2")
+			}
+
+			reader, err := NewStreamBinaryReader(ctx, blockID, bkt, readerDir, tc.cfg, streamindex.SamplingConfig{Factor: samplingRate}, logger, NewStreamBinaryReaderMetrics(nil))
+			require.NoError(t, err)
+			requireCleanup(t, reader.Close)
+
+			require.Equal(t, tc.expectVersion, reader.IndexHeaderVersion())
+			// Assert the format on disk too, not just what the reader reports,
+			// so this still fails if the reader and the file ever disagree.
+			require.Equal(t, byte(tc.expectVersion), readIndexHeaderFromDisk(t, readerDir, blockID, tc.expectVersion)[4])
+
+			require.Equal(t, tc.expectRemote, reader.postingsOffsetTable.IsRemote())
+
+			// The reader must resolve symbols, label values, and postings correctly against the block index.
+			compareIndexToHeader(t, indexBytes, reader)
+			compareIndexToHeaderPostings(t, indexBytes, reader)
+		})
+	}
+}
+
+// seedIndexHeaderOnDisk writes an index-header of the given format under dir, standing in for one
+// left behind by an earlier configuration.
+func seedIndexHeaderOnDisk(t *testing.T, ctx context.Context, bkt objstore.InstrumentedBucketReader, blockID ulid.ULID, dir string, writeV2 bool) {
+	t.Helper()
+
+	version := BinaryFormatV1
+	if writeV2 {
+		version = BinaryFormatV2
+	}
+
+	blockDir := filepath.Join(dir, blockID.String())
+	require.NoError(t, os.MkdirAll(blockDir, os.ModePerm))
+	require.NoError(t, WriteBinary(ctx, bkt, blockID, blockDir, version))
+}
+
+// readIndexHeaderFromDisk reads the raw index-header bytes a StreamBinaryReader wrote under dir,
+// at the canonical name for the given format version.
+func readIndexHeaderFromDisk(t *testing.T, dir string, blockID ulid.ULID, version int) []byte {
+	t.Helper()
+
+	raw, err := os.ReadFile(indexHeaderPath(filepath.Join(dir, blockID.String()), version))
+	require.NoError(t, err)
+	require.Greater(t, len(raw), HeaderLen, "index-header on disk is too short to contain its header")
+
+	return raw
+}
+
 // trackedBucket wraps a BucketReader and tracks details about downloaded files
 type trackedBucket struct {
 	objstore.InstrumentedBucketReader
-	getWasCalled   bool
-	downloadedPath string
+	getWasCalled        bool
+	downloadedPath      string
+	getRangeWasCalled   bool
+	attributesWasCalled bool
 }
 
 func (b *trackedBucket) ReaderWithExpectedErrs(objstore.IsOpFailureExpectedFunc) objstore.BucketReader {
@@ -300,4 +453,154 @@ func (b *trackedBucket) Get(ctx context.Context, name string) (io.ReadCloser, er
 	b.getWasCalled = true
 	b.downloadedPath = name
 	return b.InstrumentedBucketReader.Get(ctx, name)
+}
+
+func (b *trackedBucket) GetRange(ctx context.Context, name string, off, length int64) (io.ReadCloser, error) {
+	b.getRangeWasCalled = true
+	return b.InstrumentedBucketReader.GetRange(ctx, name, off, length)
+}
+
+func (b *trackedBucket) Attributes(ctx context.Context, name string) (objstore.ObjectAttributes, error) {
+	b.attributesWasCalled = true
+	return b.InstrumentedBucketReader.Attributes(ctx, name)
+}
+
+type failingBucket struct {
+	objstore.InstrumentedBucketReader
+	err error
+}
+
+func (b *failingBucket) ReaderWithExpectedErrs(objstore.IsOpFailureExpectedFunc) objstore.BucketReader {
+	return b
+}
+
+func (b *failingBucket) Get(context.Context, string) (io.ReadCloser, error) {
+	return nil, b.err
+}
+
+func (b *failingBucket) GetRange(context.Context, string, int64, int64) (io.ReadCloser, error) {
+	return nil, b.err
+}
+
+func (b *failingBucket) Attributes(context.Context, string) (objstore.ObjectAttributes, error) {
+	return objstore.ObjectAttributes{}, b.err
+}
+
+func TestStreamBinaryReader_RebuildIndexHeader(t *testing.T) {
+	const samplingRate = 3
+
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+
+	ubkt, err := filesystem.NewBucket(filepath.Join(tmpDir, "bkt"))
+	require.NoError(t, err)
+	bkt := objstore.WithNoopInstr(ubkt)
+	t.Cleanup(func() {
+		require.NoError(t, bkt.Close())
+		require.NoError(t, ubkt.Close())
+	})
+
+	blockID, err := block.CreateBlock(
+		ctx, tmpDir,
+		generateLabels(generateSymbols("name", 5), generateSymbols("value", 20)),
+		100, 0, 1000, labels.FromStrings("ext1", "1"),
+	)
+	require.NoError(t, err)
+	_, err = block.Upload(ctx, log.NewNopLogger(), bkt, filepath.Join(tmpDir, blockID.String()), nil)
+	require.NoError(t, err)
+
+	indexFile, err := fileutil.OpenMmapFile(filepath.Join(tmpDir, blockID.String(), block.IndexFilename))
+	require.NoError(t, err)
+	requireCleanup(t, indexFile.Close)
+	indexBytes := realByteSlice(indexFile.Bytes())
+
+	writeV2Cfg := Config{Version: BinaryFormatV2}
+	require.NoError(t, writeV2Cfg.Validate())
+
+	t.Run("failed rebuild preserves on-disk headers and logs initial TOC error", func(t *testing.T) {
+		readerDir := t.TempDir()
+		seedIndexHeaderOnDisk(t, ctx, bkt, blockID, readerDir, false)
+		blockDir := filepath.Join(readerDir, blockID.String())
+		v1Path := indexHeaderPath(blockDir, BinaryFormatV1)
+		v2Path := indexHeaderPath(blockDir, BinaryFormatV2)
+
+		v1Before, err := os.ReadFile(v1Path)
+		require.NoError(t, err)
+		corruptV2 := []byte("corrupt")
+		require.NoError(t, os.WriteFile(v2Path, corruptV2, 0600))
+
+		var loggedTOCErr error
+		captureLogger := log.LoggerFunc(func(keyvals ...any) error {
+			var msg any
+			var errVal any
+			for i := 0; i+1 < len(keyvals); i += 2 {
+				switch keyvals[i] {
+				case "msg":
+					msg = keyvals[i+1]
+				case "err":
+					errVal = keyvals[i+1]
+				}
+			}
+			if msg == "failed to read table of contents from index-header on disk; will recreate from bucket block index" {
+				if e, ok := errVal.(error); ok {
+					loggedTOCErr = e
+				}
+			}
+			return nil
+		})
+
+		errBucketFailure := errors.New("bucket unavailable")
+		failBkt := &failingBucket{InstrumentedBucketReader: bkt, err: errBucketFailure}
+
+		_, err = NewStreamBinaryReader(ctx, blockID, failBkt, readerDir, writeV2Cfg, streamindex.SamplingConfig{Factor: samplingRate}, captureLogger, NewStreamBinaryReaderMetrics(nil))
+		require.ErrorIs(t, err, errBucketFailure)
+		require.ErrorContains(t, loggedTOCErr, "invalid magic number")
+
+		v1After, err := os.ReadFile(v1Path)
+		require.NoError(t, err)
+		require.Equal(t, v1Before, v1After)
+		v2After, err := os.ReadFile(v2Path)
+		require.NoError(t, err)
+		require.Equal(t, corruptV2, v2After)
+	})
+
+	t.Run("successful rebuild from corrupt target header replaces target and removes other versions", func(t *testing.T) {
+		readerDir := t.TempDir()
+		seedIndexHeaderOnDisk(t, ctx, bkt, blockID, readerDir, false)
+		blockDir := filepath.Join(readerDir, blockID.String())
+		v1Path := indexHeaderPath(blockDir, BinaryFormatV1)
+		v2Path := indexHeaderPath(blockDir, BinaryFormatV2)
+		require.NoError(t, os.WriteFile(v2Path, []byte("corrupt"), 0600))
+
+		reader, err := NewStreamBinaryReader(ctx, blockID, bkt, readerDir, writeV2Cfg, streamindex.SamplingConfig{Factor: samplingRate}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+		require.NoError(t, err)
+		requireCleanup(t, reader.Close)
+
+		require.Equal(t, BinaryFormatV2, reader.IndexHeaderVersion())
+		require.Equal(t, byte(BinaryFormatV2), readIndexHeaderFromDisk(t, readerDir, blockID, BinaryFormatV2)[4])
+		require.NoFileExists(t, v1Path)
+		compareIndexToHeader(t, indexBytes, reader)
+		compareIndexToHeaderPostings(t, indexBytes, reader)
+	})
+
+	t.Run("successful rebuild from mismatched version byte replaces target and removes other versions", func(t *testing.T) {
+		readerDir := t.TempDir()
+		seedIndexHeaderOnDisk(t, ctx, bkt, blockID, readerDir, false)
+		blockDir := filepath.Join(readerDir, blockID.String())
+		v1Path := indexHeaderPath(blockDir, BinaryFormatV1)
+		v2Path := indexHeaderPath(blockDir, BinaryFormatV2)
+		v1Bytes, err := os.ReadFile(v1Path)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(v2Path, v1Bytes, 0600))
+
+		reader, err := NewStreamBinaryReader(ctx, blockID, bkt, readerDir, writeV2Cfg, streamindex.SamplingConfig{Factor: samplingRate}, log.NewNopLogger(), NewStreamBinaryReaderMetrics(nil))
+		require.NoError(t, err)
+		requireCleanup(t, reader.Close)
+
+		require.Equal(t, BinaryFormatV2, reader.IndexHeaderVersion())
+		require.Equal(t, byte(BinaryFormatV2), readIndexHeaderFromDisk(t, readerDir, blockID, BinaryFormatV2)[4])
+		require.NoFileExists(t, v1Path)
+		compareIndexToHeader(t, indexBytes, reader)
+		compareIndexToHeaderPostings(t, indexBytes, reader)
+	})
 }

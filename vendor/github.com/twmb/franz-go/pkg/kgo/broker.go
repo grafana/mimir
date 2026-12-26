@@ -1,6 +1,7 @@
 package kgo
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -11,6 +12,8 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,6 +55,12 @@ type promisedReq struct {
 	req     kmsg.Request
 	promise func(kmsg.Response, error)
 	enqueue time.Time // used to calculate writeWait
+
+	// Set by whichever of `handleReq` and `respWaiter.wait` claims the
+	// request first. `handleReq` releases its claim to retry on a new
+	// connection. Nil from `do`, which has no `respWaiter`: only the
+	// promise ends the request.
+	claimed *atomic.Bool
 }
 
 type promisedResp struct {
@@ -156,6 +165,12 @@ type broker struct {
 	// opening a connection.
 	versions atomic.Value // *brokerVersions
 
+	// saslIdx is the index into cfg.sasls of the mechanism each
+	// connection handshakes with. If the broker rejects that mechanism,
+	// we set saslIdx to the index of the first configured mechanism the
+	// broker lists.
+	saslIdx atomic.Int32
+
 	// The cxn fields each manage a single tcp connection to one broker.
 	// Each field is managed serially in handleReqs. This means that only
 	// one write can happen at a time, regardless of which connection the
@@ -164,7 +179,9 @@ type broker struct {
 	//
 	// Produce requests go to cxnProduce, fetch to cxnFetch, join/sync go
 	// to cxnGroup, anything with TimeoutMillis goes to cxnSlow, and
-	// everything else goes to cxnNormal.
+	// everything else goes to cxnNormal. ListOffsets v10+ has
+	// TimeoutMillis, but Kafka answers it late only when it reads tiered
+	// storage, so ListOffsets stays on cxnNormal.
 	cxnNormal  *brokerCxn
 	cxnProduce *brokerCxn
 	cxnFetch   *brokerCxn
@@ -179,14 +196,26 @@ type broker struct {
 	dead atomic.Bool
 }
 
-// brokerVersions is loaded once (and potentially a few times concurrently if
-// multiple connections are opening at once) and then forever stored for a
+// brokerVersions is loaded on every connection (and potentially a few times
+// concurrently if multiple connections are opening at once) and stored for a
 // broker.
 type brokerVersions struct {
 	maxVers  map[int16]int16
 	minVers  map[int16]int16
 	features map[string]int16
+
+	// learnedAt is when we last began ApiVersions at our own max version
+	// and learned this broker's from the reply. A connection that begins
+	// at the cached version instead carries the time over, so that we ask
+	// at our own max again once the cache is relearnVersionsAfter old.
+	learnedAt time.Time
 }
+
+// relearnVersionsAfter is how long a connection begins ApiVersions at the
+// max version a broker previously told us before we ask at our own max
+// again. A broker upgraded in place is asked to check the cluster and node
+// we expect (KIP-1242) within this long.
+const relearnVersionsAfter = time.Hour
 
 func (v *brokerVersions) maxVersion(key int16) int16 {
 	if version, ok := v.maxVers[key]; ok {
@@ -217,6 +246,129 @@ func (b *broker) loadVersions() *brokerVersions {
 		return nil
 	}
 	return loaded.(*brokerVersions)
+}
+
+// byNameMax returns the highest version of req that identifies topics by
+// name, if req must use it. OffsetFetch and OffsetCommit v10, and
+// TxnOffsetCommit v6, identify topics only by ID, which we cannot send for a
+// topic with no ID (see #1312). An OffsetFetch for all of a group's topics
+// must also identify topics by name if we cannot name the IDs that the
+// response returns, which needs Metadata v10.
+func (b *broker) byNameMax(v *brokerVersions, req kmsg.Request) (int16, bool) {
+	switch req := req.(type) {
+	case *kmsg.OffsetFetchRequest:
+		metaMax := v.maxVersion(int16(kmsg.Metadata))
+		if mv := b.cl.cfg.maxVersions; mv != nil {
+			if userMax, _ := mv.LookupMaxKeyVersion(int16(kmsg.Metadata)); userMax < metaMax {
+				metaMax = userMax
+			}
+		}
+		for _, g := range req.Groups {
+			if g.Topics == nil && metaMax < 10 {
+				return 9, true
+			}
+			for _, t := range g.Topics {
+				if t.TopicID == noID {
+					return 9, true
+				}
+			}
+		}
+	case *kmsg.OffsetCommitRequest:
+		for _, t := range req.Topics {
+			if t.TopicID == noID {
+				return 9, true
+			}
+		}
+	case *kmsg.TxnOffsetCommitRequest:
+		for _, t := range req.Topics {
+			if t.TopicID == noID {
+				return 5, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// Returns the version to send req at: the highest version that we, the
+// broker, and the user's MaxVersions all have, capped by a version pinned in
+// ctx and by byNameMax. We return an error if no version of req can be sent.
+func (b *broker) reqVersion(ctx context.Context, req kmsg.Request) (int16, error) {
+	v := b.loadVersions()
+
+	if b.cl.cfg.maxVersions != nil && !b.cl.cfg.maxVersions.HasKey(req.Key()) {
+		return 0, errUnknownRequestKey
+	}
+
+	// If v.maxVersion(0) is non-negative, then we loaded API
+	// versions. If the version for this request is negative, we
+	// know the broker cannot handle this request.
+	if v.maxVersion(0) >= 0 && v.maxVersion(req.Key()) < 0 {
+		return 0, errBrokerTooOld
+	}
+
+	ourMax := req.MaxVersion()
+	ourMin := int16(-1)
+	if pr, ok := ctx.Value(ctxPinReq).(*pinReq); ok {
+		if pr.pinMax && pr.max < ourMax {
+			ourMax = pr.max
+		}
+		if pr.pinMin {
+			ourMin = pr.min
+		}
+	}
+
+	// If we have no broker versions, we are pinned pre 0.10.0 and did not
+	// issue ApiVersions.
+	if brokerMax := v.maxVersion(req.Key()); brokerMax >= 0 && brokerMax < ourMax {
+		ourMax = brokerMax
+	}
+	if brokerMin := v.minVersion(req.Key()); brokerMin >= 0 && brokerMin > ourMin {
+		ourMin = brokerMin
+	}
+
+	if b.cl.cfg.maxVersions != nil {
+		userMax, _ := b.cl.cfg.maxVersions.LookupMaxKeyVersion(req.Key()) // we validated HasKey above
+		if userMax < ourMax {
+			ourMax = userMax
+		}
+	}
+	if byName, ok := b.byNameMax(v, req); ok && byName < ourMax {
+		ourMax = byName
+	}
+	if b.cl.cfg.minVersions != nil {
+		userMin, _ := b.cl.cfg.minVersions.LookupMaxKeyVersion(req.Key())
+		if userMin > ourMax {
+			return 0, fmt.Errorf("request key %d version returned has max version %d below the user defined min of %d", req.Key(), ourMax, userMin)
+		}
+		if userMin > ourMin {
+			ourMin = userMin
+		}
+	}
+
+	// * If we pinned the min high, higher than the broker's max version or
+	//   the user max version, we fail early with errBrokerTooOld. Resharding
+	//   relies on this error.
+	//
+	// * If the user set min too high, we already handle that and return a
+	//   targeted non-retryable error just above. We only pin max if we
+	//   cannot reissue with a higher version, so no matter what, if the
+	//   user min is higher than pinned max or broker max, we cannot retry.
+	//
+	// * Pinned max is lower than broker's min: We should not get here from
+	//   sharded requests because those *start* high and then downgrade,
+	//   except for AddPartitionsToTxn which outright should not be issued on
+	//   newer brokers (and newer brokers support older requests). Worst
+	//   case, after three spins, the request will stop retrying and fail.
+	//
+	// * If the user pinned max lower than the broker min AND there is no
+	//   pinning, this error should be "errBrokerTooNew". This is quite
+	//   unlikely and requires more logic above to differentiate pinned maxes
+	//   vs broker maxes. Technically the broker isn't too old, but we keep
+	//   it simple here.
+	if ourMin > -1 && ourMin > ourMax {
+		return 0, errBrokerTooOld // this error is relied on for sharding
+	}
+	return ourMax, nil
 }
 
 func (b *broker) storeVersions(v *brokerVersions) { b.versions.Store(v) }
@@ -292,12 +444,14 @@ func (b *broker) do(
 	req kmsg.Request,
 	promise func(kmsg.Response, error),
 ) {
-	pr := promisedReq{ctx, req, promise, time.Now()}
+	b.push(promisedReq{ctx: ctx, req: req, promise: promise, enqueue: time.Now()})
+}
 
+func (b *broker) push(pr promisedReq) {
 	first, dead := b.reqs.push(pr)
 
 	if dead {
-		promise(nil, errChosenBrokerDead)
+		pr.promise(nil, errChosenBrokerDead)
 	} else if first {
 		go b.handleReqs(pr)
 	}
@@ -305,19 +459,75 @@ func (b *broker) do(
 
 // waitResp runs a req, waits for the resp and returns the resp and err.
 func (b *broker) waitResp(ctx context.Context, req kmsg.Request) (kmsg.Response, error) {
-	var resp kmsg.Response
-	var err error
-	done := make(chan struct{})
-	wait := func(kresp kmsg.Response, kerr error) {
-		resp, err = kresp, kerr
-		close(done)
+	return b.issue(ctx, req).wait()
+}
+
+// respWaiter waits for the response to a request from issue.
+type respWaiter struct {
+	ctx     context.Context
+	cl      *Client
+	claimed atomic.Bool
+	done    chan struct{}
+	resp    kmsg.Response
+	err     error
+}
+
+// issue issues req and returns without waiting for its response, so that a
+// caller can issue several requests before waiting on any.
+func (b *broker) issue(ctx context.Context, req kmsg.Request) *respWaiter {
+	w := &respWaiter{ctx: ctx, cl: b.cl, done: make(chan struct{})}
+	b.push(promisedReq{
+		ctx: ctx,
+		req: req,
+		promise: func(resp kmsg.Response, err error) {
+			w.resp, w.err = resp, err
+			close(w.done)
+		},
+		enqueue: time.Now(),
+		claimed: &w.claimed,
+	})
+	return w
+}
+
+// wait returns the request's resp and err, or the ctx error if ctx ends
+// before handleReq claims the request. If the client has closed, a failed
+// request returns ErrClientClosed.
+//
+// handleReq claims the request just before first touching req. Before the
+// claim, handleReqs may spend a long time on earlier requests or on opening or
+// reauthenticating our connection. After the claim, handleReq may modify req,
+// which the caller may reuse once we return, so we wait for the promise.
+func (w *respWaiter) wait() (kmsg.Response, error) {
+	select {
+	case <-w.done:
+	case <-w.ctx.Done():
+		if w.claimed.CompareAndSwap(false, true) {
+			return nil, w.cl.ctxErr(w.ctx)
+		}
+		<-w.done
 	}
-	b.do(ctx, req, wait)
-	<-done
-	return resp, err
+	if w.err != nil && w.cl.ctx.Err() != nil {
+		return nil, ErrClientClosed
+	}
+	return w.resp, w.err
+}
+
+// growStack grows a goroutine's stack while it has one frame. Our request
+// and response workers exit when idle, so each new one starts with the
+// minimum stack and would otherwise grow it midway through serializing or
+// compressing, copying every frame above it. CockroachDB's growstack package
+// does the same.
+//
+//go:noinline
+func growStack() {
+	const size = 4 << 10
+	var b [size]byte
+	b[0] = 1
+	runtime.KeepAlive(&b)
 }
 
 func (b *broker) handleReqs(pr promisedReq) {
+	growStack()
 	var more, dead bool
 start:
 	if dead {
@@ -340,11 +550,27 @@ func (b *broker) handleReq(pr promisedReq) {
 		return
 	}
 	var cxn *brokerCxn
-	var retriedOnNewConnection bool
+	var retriedOnNewConnection, claimed bool
 start:
+	if claimed {
+		// We are retrying on a new connection: we release our claim so
+		// that wait can return on ctx. If ctx already ended, wait may be
+		// waiting for the promise, so we fail the request now, unless
+		// wait claims the request first.
+		pr.claimed.Store(false)
+		claimed = false
+		if err := pr.ctx.Err(); err != nil {
+			if pr.claimed.CompareAndSwap(false, true) {
+				pr.promise(nil, err)
+			}
+			return
+		}
+	}
 	{
 		var err error
-		if cxn, err = b.loadConnection(pr.ctx, req); err != nil {
+		// pr.req, not req: a force-open replaces req with ApiVersions
+		// below, and a retry must still open the produce connection.
+		if cxn, err = b.loadConnection(pr.ctx, pr.req); err != nil {
 			// It is rare, but it is possible that the broker has
 			// an immediate issue on a new connection. We retry
 			// once.
@@ -356,84 +582,6 @@ start:
 			return
 		}
 	}
-
-	v := b.loadVersions()
-
-	if b.cl.cfg.maxVersions != nil && !b.cl.cfg.maxVersions.HasKey(req.Key()) {
-		pr.promise(nil, errUnknownRequestKey)
-		return
-	}
-
-	// If v.maxVersion(0) is non-negative, then we loaded API
-	// versions. If the version for this request is negative, we
-	// know the broker cannot handle this request.
-	if v.maxVersion(0) >= 0 && v.maxVersion(req.Key()) < 0 {
-		pr.promise(nil, errBrokerTooOld)
-		return
-	}
-
-	ourMax := req.MaxVersion()
-	ourMin := int16(-1)
-	if pr, ok := pr.ctx.Value(ctxPinReq).(*pinReq); ok {
-		if pr.pinMax && pr.max < ourMax {
-			ourMax = pr.max
-		}
-		if pr.pinMin {
-			ourMin = pr.min
-		}
-	}
-
-	// If we have no broker versions, we are pinned pre 0.10.0 and did not
-	// issue ApiVersions.
-	if brokerMax := v.maxVersion(req.Key()); brokerMax >= 0 && brokerMax < ourMax {
-		ourMax = brokerMax
-	}
-	if brokerMin := v.minVersion(req.Key()); brokerMin >= 0 && brokerMin > ourMin {
-		ourMin = brokerMin
-	}
-
-	if b.cl.cfg.maxVersions != nil {
-		userMax, _ := b.cl.cfg.maxVersions.LookupMaxKeyVersion(req.Key()) // we validated HasKey above
-		if userMax < ourMax {
-			ourMax = userMax
-		}
-	}
-	if b.cl.cfg.minVersions != nil {
-		userMin, _ := b.cl.cfg.minVersions.LookupMaxKeyVersion(req.Key())
-		if userMin > ourMax {
-			pr.promise(nil, fmt.Errorf("request key %d version returned has max version %d below the user defined min of %d", req.Key(), ourMax, userMin))
-			return
-		}
-		if userMin > ourMin {
-			ourMin = userMin
-		}
-	}
-
-	// * If we pinned the min high, higher than the broker's max version or
-	//   the user max version, we fail early with errBrokerTooOld. Resharding
-	//   relies on this error.
-	//
-	// * If the user set min too high, we already handle that and return a
-	//   targeted non-retryable error just above. We only pin max if we
-	//   cannot reissue with a higher version, so no matter what, if the
-	//   user min is higher than pinned max or broker max, we cannot retry.
-	//
-	// * Pinned max is lower than broker's min: We should not get here from
-	//   sharded requests because those *start* high and then downgrade,
-	//   except for AddPartitionsToTxn which outright should not be issued on
-	//   newer brokers (and newer brokers support older requests). Worst
-	//   case, after three spins, the request will stop retrying and fail.
-	//
-	// * If the user pinned max lower than the broker min AND there is no
-	//   pinning, this error should be "errBrokerTooNew". This is quite
-	//   unlikely and requires more logic above to differentiate pinned maxes
-	//   vs broker maxes. Technically the broker isn't too old, but we keep
-	//   it simple here.
-	if ourMin > -1 && ourMin > ourMax {
-		pr.promise(nil, errBrokerTooOld) // this error is relied on for sharding
-		return
-	}
-	req.SetVersion(ourMax)
 
 	if !cxn.expiry.IsZero() && time.Now().After(cxn.expiry) && !cxn.hasDiscard {
 		// If we are after the reauth time, reauthenticate, for KIP-368.
@@ -489,12 +637,58 @@ start:
 		// Some implementations (AWS) occasionally fail for
 		// unclear reasons (principals change, somehow). If
 		// we receive SASL_AUTHENTICATION_FAILED, we retry
-		// once on a new connection. See #249.
+		// once on a new connection. See #249. We do the same
+		// if the broker stopped supporting our mechanism, and
+		// for ILLEGAL_SASL_STATE: Kafka refuses to reauthenticate
+		// less than a second after the previous reauthentication
+		// began, which a session lifetime under 2s causes.
 		cxn.cl.cfg.logger.Log(LogLevelDebug, "sasl expiry limit reached, reauthenticating", "broker", logID(cxn.b.meta.NodeID))
 		if err := cxn.sasl(); err != nil {
 			cxn.die()
-			if errors.Is(err, kerr.SaslAuthenticationFailed) && !retriedOnNewConnection {
+			if (errors.Is(err, kerr.SaslAuthenticationFailed) || errors.Is(err, errSASLFallback) || errors.Is(err, kerr.IllegalSaslState)) && !retriedOnNewConnection {
 				cxn.cl.cfg.logger.Log(LogLevelDebug, "sasl reauth failed, retrying once on new connection", "broker", logID(cxn.b.meta.NodeID), "err", err)
+				retriedOnNewConnection = true
+				goto start
+			}
+			pr.promise(nil, err)
+			return
+		}
+	}
+
+	if pr.claimed != nil {
+		if !pr.claimed.CompareAndSwap(false, true) {
+			return // respWaiter.wait returned on its ctx
+		}
+		claimed = true
+	}
+
+	version, err := b.reqVersion(pr.ctx, req)
+	if err != nil {
+		pr.promise(nil, err)
+		return
+	}
+	req.SetVersion(version)
+
+	// Wait out a throttle (KIP-219) before writing. Nothing is written if
+	// ctx ends or the client closes while we wait, so we fail only this
+	// request and keep the connection.
+	if sleep := time.Until(time.Unix(0, cxn.throttleUntil.Load())); sleep > 0 {
+		after := time.NewTimer(sleep)
+		var err error
+		select {
+		case <-after.C:
+		case <-pr.ctx.Done():
+			err = pr.ctx.Err()
+			maybeUpdateCtxErr(cxn.cl.ctx, pr.ctx, &err)
+		case <-cxn.cl.ctx.Done():
+			err = ErrClientClosed
+		case <-cxn.deadCh:
+			err = errChosenBrokerDead
+		}
+		after.Stop()
+		if err != nil {
+			cxn.hookWriteE2E(req.Key(), 0, time.Since(pr.enqueue), 0, err)
+			if err == errChosenBrokerDead && !retriedOnNewConnection {
 				retriedOnNewConnection = true
 				goto start
 			}
@@ -570,38 +764,51 @@ start:
 		noResp.Version = req.GetVersion()
 	}
 
-	corrID, bytesWritten, writeWait, timeToWrite, readEnqueue, writeErr := cxn.writeRequest(pr.ctx, pr.enqueue, req)
+	// Everything we read from req, before abandonOnCancel: once a cancel
+	// fails the request, the caller may reuse req.
+	a, err := cxn.appendReq(req)
+	if err != nil {
+		pr.promise(nil, err)
+		return
+	}
+	var resp kmsg.Response
+	if !isNoResp {
+		resp = req.ResponseKind()
+	}
+
+	// From here on, a cancel fails the request; see abandonOnCancel.
+	ioCtx, promise, stop := cxn.abandonOnCancel(pr)
+	corrID, bytesWritten, writeWait, timeToWrite, readEnqueue, writeErr := cxn.writeRequest(ioCtx, pr.enqueue, a)
 
 	if writeErr != nil {
 		cxn.die()
-		cxn.hookWriteE2E(req.Key(), bytesWritten, writeWait, timeToWrite, writeErr)
+		cxn.hookWriteE2E(a.key, bytesWritten, writeWait, timeToWrite, writeErr)
 		// If we wrote 0 bytes, the broker never saw the request.
 		// Safe to retry once on a new connection, same as the
-		// loadConnection retry above. Does not count against the
-		// client's retry budget.
-		if bytesWritten == 0 && !retriedOnNewConnection {
+		// loadConnection retry above, unless a cancel already failed
+		// the request: the caller may be reusing req. Does not count
+		// against the client's retry budget.
+		if bytesWritten == 0 && !retriedOnNewConnection && stop() {
 			retriedOnNewConnection = true
 			goto start
 		}
-		pr.promise(nil, writeErr)
+		promise(nil, writeErr)
 		return
 	}
 
 	if isNoResp {
-		pr.promise(noResp, nil)
-		cxn.hookWriteE2E(req.Key(), bytesWritten, writeWait, timeToWrite, writeErr)
+		promise(noResp, nil)
+		cxn.hookWriteE2E(a.key, bytesWritten, writeWait, timeToWrite, writeErr)
 		return
 	}
 
-	rt, _ := cxn.cl.connTimeouter.timeouts(req)
-
 	cxn.waitResp(promisedResp{
-		pr.ctx,
+		ioCtx,
 		corrID,
-		req.IsFlexible() && req.Key() != 18, // response header not flexible if ApiVersions; see promisedResp doc
-		req.ResponseKind(),
-		pr.promise,
-		rt,
+		a.flexibleHeader,
+		resp,
+		promise,
+		a.rt,
 		bytesWritten,
 		writeWait,
 		timeToWrite,
@@ -649,11 +856,17 @@ func (b *broker) loadConnection(ctx context.Context, req kmsg.Request) (*brokerC
 	case reqKey == 0:
 		pcxn = &b.cxnProduce
 		isProduceCxn = true
-	case reqKey == 1 || reqKey == 78: // Fetch or ShareFetch (both long-poll)
+	case reqKey == 1 || reqKey == 78 || reqKey == 79:
+		// Fetch and ShareFetch long-poll. ShareAcknowledge shares the
+		// ShareFetch connection: the broker ties a share session to it
+		// and releases the member's records when it closes, so acks
+		// and renews keep it from going idle. The share source sends
+		// one of the two at a time.
 		pcxn = &b.cxnFetch
 		isFetchCxn = true
 	case reqKey == 11 || reqKey == 14: // join || sync
 		pcxn = &b.cxnGroup
+	case reqKey == 2: // list offsets stays on cxnNormal
 	case isTimeout:
 		pcxn = &b.cxnSlow
 	}
@@ -677,7 +890,22 @@ func (b *broker) loadConnection(ctx context.Context, req kmsg.Request) (*brokerC
 		return *pcxn, nil
 	}
 
+	// A stopped broker never comes back (stopForever is final): a metadata
+	// update or rebootstrap removed it. Fail fast rather than dial an
+	// address we no longer trust; the request retries on a live broker.
+	if b.dead.Load() {
+		return nil, errChosenBrokerDead
+	}
+
+	// Do not dial for a request whose ctx ended; respWaiter.wait may
+	// have returned already.
+	if err := ctx.Err(); err != nil {
+		maybeUpdateCtxErr(b.cl.ctx, ctx, &err)
+		return nil, err
+	}
+
 	var tries int
+	var saslRedialed bool
 doConnect:
 	tries++
 	// start, conn, and err are declared per attempt so that each attempt's
@@ -704,14 +932,23 @@ doConnect:
 
 		addr:   b.addr,
 		conn:   conn,
+		br:     bufio.NewReaderSize(conn, 4<<10),
 		deadCh: make(chan struct{}),
+
+		isNormalCxn: pcxn == &b.cxnNormal,
 	}
+	cxn.unwatchClientCtx = context.AfterFunc(b.cl.ctx, func() { conn.SetDeadline(time.Now()) })
 	if err = cxn.init(isProduceCxn, tries); err != nil {
 		// EventHubs does not handle v4 and resets the connection. We
 		// retry twice. On the first and second attempt, we try our max
 		// version possible (as should be allowed). On the third try,
 		// we downgrade to v0 (see requestAPIVersions).
-		if er := (*errApiVersionsReset)(nil); errors.As(err, &er) && tries < 3 {
+		if _, ok := errors.AsType[*errApiVersionsReset](err); ok && tries < 3 {
+			cxn.die()
+			goto doConnect
+		}
+		if errors.Is(err, errSASLFallback) && !saslRedialed {
+			saslRedialed = true
 			cxn.die()
 			goto doConnect
 		}
@@ -832,6 +1069,12 @@ func (b *broker) reapConnections(idleTimeout time.Duration) (total int) {
 
 // connect connects to the broker's addr, returning the new connection.
 func (b *broker) connect(ctx context.Context) (net.Conn, error) {
+	// Close ends the dial.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(b.cl.ctx, cancel)
+	defer stop()
+
 	b.cl.cfg.logger.Log(LogLevelDebug, "opening connection to broker", "addr", b.addr, "broker", logID(b.meta.NodeID))
 	conn, err := b.cl.cfg.dialFn(ctx, "tcp", b.addr)
 	if err != nil {
@@ -851,6 +1094,10 @@ func (b *broker) connect(ctx context.Context) (net.Conn, error) {
 // brokerCxn manages an actual connection to a Kafka broker. This is separate
 // the broker struct to allow lazy connection (re)creation.
 type brokerCxn struct {
+	br *bufio.Reader // wraps conn for more efficient size + body reading; read br, not conn
+
+	unwatchClientCtx func() bool // unhooks the client context (canceled on Close) from killing the conn
+
 	throttleUntil atomic.Int64 // atomic nanosec
 
 	conn net.Conn
@@ -889,6 +1136,8 @@ type brokerCxn struct {
 	// reauthentication can never happen in place; see handleReq and
 	// loadConnection.
 	hasDiscard bool
+
+	isNormalCxn bool // see abandonOnCancel
 
 	// reauthPending is set by the broker worker when the sasl expiry has
 	// passed but responses are still in flight (handleResps owns reads,
@@ -975,7 +1224,7 @@ func (cxn *brokerCxn) init(isProduceCxn bool, tries int) error {
 	}
 
 	if err := cxn.sasl(); err != nil {
-		if !errors.Is(err, ErrClientClosed) && !isRetryableBrokerErr(err) {
+		if !errors.Is(err, ErrClientClosed) && !errors.Is(err, errSASLFallback) && !isRetryableBrokerErr(err) {
 			cxn.cl.cfg.logger.Log(LogLevelError, "unable to initialize sasl", "broker", logID(cxn.b.meta.NodeID), "err", err)
 		}
 		return err
@@ -989,7 +1238,7 @@ func (cxn *brokerCxn) init(isProduceCxn bool, tries int) error {
 }
 
 func (cxn *brokerCxn) requestAPIVersions(tries int) error {
-	maxVersion := int16(4)
+	maxVersion := int16(5)
 	if tries >= 3 { // on the third try, we pin to v0; see above in cxn initialization
 		maxVersion = 0
 	} else if cxn.cl.cfg.maxVersions != nil {
@@ -1003,24 +1252,46 @@ func (cxn *brokerCxn) requestAPIVersions(tries int) error {
 		}
 	}
 
+	// A broker we connected to before told us its ApiVersions max. If it
+	// is below ours, begin there: a request above the broker's max is
+	// answered UNSUPPORTED_VERSION and retried, one extra round trip per
+	// connection. Once the cache is old enough, we ask at our own max
+	// again in case the broker was upgraded.
+	learnedAt := time.Now()
+	if v := cxn.b.loadVersions(); v != nil && time.Since(v.learnedAt) < relearnVersionsAfter {
+		if cached := v.maxVersion(18); cached >= 0 && cached < maxVersion {
+			maxVersion = cached
+			learnedAt = v.learnedAt
+		}
+	}
+
 start:
 	req := kmsg.NewPtrApiVersionsRequest()
 	req.Version = maxVersion
 	req.ClientSoftwareName = cxn.cl.cfg.softwareName
 	req.ClientSoftwareVersion = cxn.cl.cfg.softwareVersion
+	// KIP-1242: name the cluster and node we expect to reach. Seeds have
+	// no node ID and get neither.
+	if maxVersion >= 5 && cxn.b.meta.NodeID >= 0 {
+		if clusterID := cxn.cl.clusterID.Load(); clusterID != nil {
+			req.ClusterID = clusterID
+			req.NodeID = cxn.b.meta.NodeID
+		}
+	}
 	cxn.cl.cfg.logger.Log(LogLevelDebug, "issuing api versions request", "broker", logID(cxn.b.meta.NodeID), "version", maxVersion)
-	corrID, bytesWritten, writeWait, timeToWrite, readEnqueue, writeErr := cxn.writeRequest(nil, time.Now(), req)
+	a, err := cxn.appendReq(req)
+	if err != nil {
+		return err
+	}
+	corrID, bytesWritten, writeWait, timeToWrite, readEnqueue, writeErr := cxn.writeRequest(nil, time.Now(), a)
 	if writeErr != nil {
-		cxn.hookWriteE2E(req.Key(), bytesWritten, writeWait, timeToWrite, writeErr)
+		cxn.hookWriteE2E(a.key, bytesWritten, writeWait, timeToWrite, writeErr)
 		return writeErr
 	}
 
-	rt, _ := cxn.cl.connTimeouter.timeouts(req)
-	// api versions does *not* use flexible response headers; see comment in promisedResp
-	rawResp, err := cxn.readResponse(nil, req.Key(), req.GetVersion(), corrID, false, rt, bytesWritten, writeWait, timeToWrite, readEnqueue)
+	rawResp, err := cxn.readResponse(nil, a.key, a.version, corrID, a.flexibleHeader, a.rt, bytesWritten, writeWait, timeToWrite, readEnqueue)
 	if err != nil {
-		var errno syscall.Errno
-		if errors.As(err, &errno) && isConnReset(errno) {
+		if errno, ok := errors.AsType[syscall.Errno](err); ok && isConnReset(errno) {
 			return &errApiVersionsReset{err}
 		} else if errors.Is(err, io.EOF) {
 			cxn.b.cl.cfg.logger.Log(LogLevelWarn, "read from broker received EOF during api versions discovery, which often happens when the broker requires TLS and the client is not using it (is TLS misconfigured?)", "addr", cxn.b.addr, "broker", logID(cxn.b.meta.NodeID), "err", err)
@@ -1082,6 +1353,14 @@ start:
 	// Checked before ApiKeys below: an error can come with an empty key table.
 	if !sawUnsupportedVersion {
 		if err := kerr.ErrorForCode(resp.ErrorCode); err != nil {
+			// The broker is not who our metadata says it is. Drop
+			// every discovered broker and rediscover the cluster
+			// from the seeds; the request that opened this
+			// connection retries once metadata has refreshed.
+			if errors.Is(err, kerr.RebootstrapRequired) && req.ClusterID != nil {
+				cxn.cl.rebootstrapMisrouted(cxn.b, *req.ClusterID)
+				return errChosenBrokerDead
+			}
 			return err
 		}
 	}
@@ -1090,6 +1369,7 @@ start:
 	}
 
 	v := newBrokerVersions(len(resp.ApiKeys))
+	v.learnedAt = learnedAt
 	for _, key := range resp.ApiKeys {
 		v.maxVers[key.ApiKey] = key.MaxVersion
 		v.minVers[key.ApiKey] = key.MinVersion
@@ -1105,17 +1385,16 @@ start:
 }
 
 func (cxn *brokerCxn) sasl() error {
-	if len(cxn.cl.cfg.sasls) == 0 {
+	sasls := cxn.cl.cfg.sasls
+	if len(sasls) == 0 {
 		return nil
 	}
-	mechanism := cxn.cl.cfg.sasls[0]
-	retried := false
+	idx := int(cxn.b.saslIdx.Load())
+	mechanism := sasls[idx]
 	authenticate := false
 
-	v := cxn.b.loadVersions()
 	req := kmsg.NewPtrSASLHandshakeRequest()
 
-start:
 	// KIP-152 establishes the modern SASL flow: ApiVersions, then
 	// SaslHandshake, then SaslAuthenticate for all mechanisms. The
 	// legacy raw GSSAPI flow (where GSSAPI clients could skip the
@@ -1123,18 +1402,24 @@ start:
 	// on the connection. Since we send ApiVersions first, we must send
 	// SaslHandshake for all mechanisms including GSSAPI. KIP-896 removed
 	// support for the legacy raw GSSAPI protocol entirely in Kafka 4.0.
-	if v.maxVersion(req.Key()) >= 0 {
+	if cxn.b.loadVersions().maxVersion(req.Key()) >= 0 {
 		req.Mechanism = mechanism.Name()
-		req.Version = v.maxVersion(req.Key())
+		var err error
+		if req.Version, err = cxn.b.reqVersion(context.Background(), req); err != nil {
+			return fmt.Errorf("%s: %w", kmsg.NameForKey(req.Key()), err)
+		}
 		cxn.cl.cfg.logger.Log(LogLevelDebug, "issuing SASLHandshakeRequest", "broker", logID(cxn.b.meta.NodeID))
-		corrID, bytesWritten, writeWait, timeToWrite, readEnqueue, writeErr := cxn.writeRequest(nil, time.Now(), req)
+		a, err := cxn.appendReq(req)
+		if err != nil {
+			return err
+		}
+		corrID, bytesWritten, writeWait, timeToWrite, readEnqueue, writeErr := cxn.writeRequest(nil, time.Now(), a)
 		if writeErr != nil {
-			cxn.hookWriteE2E(req.Key(), bytesWritten, writeWait, timeToWrite, writeErr)
+			cxn.hookWriteE2E(a.key, bytesWritten, writeWait, timeToWrite, writeErr)
 			return writeErr
 		}
 
-		rt, _ := cxn.cl.connTimeouter.timeouts(req)
-		rawResp, err := cxn.readResponse(nil, req.Key(), req.GetVersion(), corrID, req.IsFlexible(), rt, bytesWritten, writeWait, timeToWrite, readEnqueue)
+		rawResp, err := cxn.readResponse(nil, a.key, a.version, corrID, a.flexibleHeader, a.rt, bytesWritten, writeWait, timeToWrite, readEnqueue)
 		if err != nil {
 			return err
 		}
@@ -1145,14 +1430,16 @@ start:
 
 		err = kerr.ErrorForCode(resp.ErrorCode)
 		if err != nil {
-			if !retried && err == kerr.UnsupportedSaslMechanism {
-				for _, ours := range cxn.cl.cfg.sasls[1:] {
-					for _, supported := range resp.SupportedMechanisms {
-						if supported == ours.Name() {
-							mechanism = ours
-							retried = true
-							goto start
-						}
+			if err == kerr.UnsupportedSaslMechanism {
+				for i, next := range sasls {
+					if i != idx && slices.Contains(resp.SupportedMechanisms, next.Name()) {
+						cxn.cl.cfg.logger.Log(LogLevelInfo, "broker does not support our SASL mechanism, retrying with another on a new connection",
+							"broker", logID(cxn.b.meta.NodeID),
+							"rejected", mechanism.Name(),
+							"next", next.Name(),
+						)
+						cxn.b.saslIdx.Store(int32(i))
+						return errSASLFallback
 					}
 				}
 			}
@@ -1190,6 +1477,9 @@ func (cxn *brokerCxn) doSasl(authenticate bool) error {
 		var challenge []byte
 
 		if !authenticate {
+			if len(clientWrite) > int(cxn.cl.cfg.maxBrokerWriteBytes) {
+				return fmt.Errorf("%w: SASL payload of %d bytes", errRequestTooLarge, len(clientWrite))
+			}
 			buf := cxn.cl.bufPool.get()
 
 			buf = append(buf[:0], 0, 0, 0, 0)
@@ -1212,15 +1502,21 @@ func (cxn *brokerCxn) doSasl(authenticate bool) error {
 		} else {
 			req := kmsg.NewPtrSASLAuthenticateRequest()
 			req.SASLAuthBytes = clientWrite
-			req.Version = cxn.b.loadVersions().maxVersion(req.Key())
+			if req.Version, err = cxn.b.reqVersion(context.Background(), req); err != nil {
+				return fmt.Errorf("%s: %w", kmsg.NameForKey(req.Key()), err)
+			}
 			cxn.cl.cfg.logger.Log(LogLevelDebug, "issuing SASLAuthenticate", "broker", logID(cxn.b.meta.NodeID), "version", req.Version, "step", step)
 
 			// Lifetime: we take the timestamp before we write our
 			// request; see usage below for why.
 			prereq = time.Now()
-			corrID, bytesWritten, writeWait, timeToWrite, readEnqueue, writeErr := cxn.writeRequest(nil, time.Now(), req)
+			a, err := cxn.appendReq(req)
+			if err != nil {
+				return err
+			}
+			corrID, bytesWritten, writeWait, timeToWrite, readEnqueue, writeErr := cxn.writeRequest(nil, time.Now(), a)
 			if writeErr != nil {
-				cxn.hookWriteE2E(req.Key(), bytesWritten, writeWait, timeToWrite, writeErr)
+				cxn.hookWriteE2E(a.key, bytesWritten, writeWait, timeToWrite, writeErr)
 				return writeErr
 			}
 
@@ -1230,7 +1526,7 @@ func (cxn *brokerCxn) doSasl(authenticate bool) error {
 			// request". We must read this response even when the
 			// SASL session is complete to avoid leaving data in the
 			// connection buffer.
-			rawResp, err := cxn.readResponse(nil, req.Key(), req.GetVersion(), corrID, req.IsFlexible(), rt, bytesWritten, writeWait, timeToWrite, readEnqueue)
+			rawResp, err := cxn.readResponse(nil, a.key, a.version, corrID, a.flexibleHeader, a.rt, bytesWritten, writeWait, timeToWrite, readEnqueue)
 			if err != nil {
 				return err
 			}
@@ -1328,50 +1624,57 @@ func maybeUpdateCtxErr(clientCtx, reqCtx context.Context, err *error) {
 	}
 }
 
+// appendedReq is a request appended to a pooled buffer, with everything else
+// we read from the request to write it and read its response.
+type appendedReq struct {
+	key, version   int16
+	buf            []byte
+	rt, wt         time.Duration
+	flexibleHeader bool
+}
+
+// appendReq appends req for writeRequest, which returns the buffer to the
+// pool. Every request we write is encoded here, so the two checks cover
+// every request: we return an error, and write nothing, if kmsg refuses a
+// field that is too long or if the request is larger than
+// BrokerMaxWriteBytes.
+func (cxn *brokerCxn) appendReq(req kmsg.Request) (appendedReq, error) {
+	key := req.Key()
+	pooled := cxn.cl.bufPool.get()
+	buf := cxn.cl.reqFormatter.AppendRequest(pooled[:0], req, cxn.corrID)
+	if buf == nil {
+		cxn.cl.bufPool.put(pooled)
+		return appendedReq{}, fmt.Errorf("%s: %w", kmsg.NameForKey(key), errRequestFieldTooLong)
+	}
+	if n := len(buf) - 4; n > int(cxn.cl.cfg.maxBrokerWriteBytes) {
+		cxn.cl.bufPool.put(buf)
+		return appendedReq{}, fmt.Errorf("%w: %s of %d bytes", errRequestTooLarge, kmsg.NameForKey(key), n)
+	}
+	rt, wt := cxn.cl.connTimeouter.timeouts(req)
+	return appendedReq{
+		key:            key,
+		version:        req.GetVersion(),
+		buf:            buf,
+		rt:             rt,
+		wt:             wt,
+		flexibleHeader: req.IsFlexible() && key != 18, // response header not flexible if ApiVersions; see promisedResp doc
+	}, nil
+}
+
 // writeRequest writes a message request to the broker connection, bumping the
 // connection's correlation ID as appropriate for the next write.
-func (cxn *brokerCxn) writeRequest(ctx context.Context, enqueuedForWritingAt time.Time, req kmsg.Request) (corrID int32, bytesWritten int, writeWait, timeToWrite time.Duration, readEnqueue time.Time, writeErr error) {
-	// A nil ctx means we cannot be throttled.
-	if ctx != nil {
-		throttleUntil := time.Unix(0, cxn.throttleUntil.Load())
-		if sleep := time.Until(throttleUntil); sleep > 0 {
-			after := time.NewTimer(sleep)
-			select {
-			case <-after.C:
-			case <-ctx.Done():
-				writeErr = ctx.Err()
-				maybeUpdateCtxErr(cxn.cl.ctx, ctx, &writeErr)
-			case <-cxn.cl.ctx.Done():
-				writeErr = ErrClientClosed
-			case <-cxn.deadCh:
-				writeErr = errChosenBrokerDead
-			}
-			if writeErr != nil {
-				after.Stop()
-				writeWait = time.Since(enqueuedForWritingAt)
-				return corrID, bytesWritten, writeWait, timeToWrite, readEnqueue, writeErr
-			}
-		}
-	}
+func (cxn *brokerCxn) writeRequest(ctx context.Context, enqueuedForWritingAt time.Time, a appendedReq) (corrID int32, bytesWritten int, writeWait, timeToWrite time.Duration, readEnqueue time.Time, writeErr error) {
+	bytesWritten, writeWait, timeToWrite, readEnqueue, writeErr = cxn.writeConn(ctx, a.buf, a.wt, enqueuedForWritingAt)
 
-	buf := cxn.cl.reqFormatter.AppendRequest(
-		cxn.cl.bufPool.get()[:0],
-		req,
-		cxn.corrID,
-	)
-
-	_, wt := cxn.cl.connTimeouter.timeouts(req)
-	bytesWritten, writeWait, timeToWrite, readEnqueue, writeErr = cxn.writeConn(ctx, buf, wt, enqueuedForWritingAt)
-
-	cxn.cl.bufPool.put(buf)
+	cxn.cl.bufPool.put(a.buf)
 
 	cxn.cl.cfg.hooks.each(func(h Hook) {
 		if h, ok := h.(HookBrokerWrite); ok {
-			h.OnBrokerWrite(cxn.b.meta, req.Key(), bytesWritten, writeWait, timeToWrite, writeErr)
+			h.OnBrokerWrite(cxn.b.meta, a.key, bytesWritten, writeWait, timeToWrite, writeErr)
 		}
 	})
 	if logger := cxn.cl.cfg.logger; logger.Level() >= LogLevelDebug {
-		logger.Log(LogLevelDebug, fmt.Sprintf("wrote %s v%d", kmsg.NameForKey(req.Key()), req.GetVersion()), "broker", logID(cxn.b.meta.NodeID), "bytes_written", bytesWritten, "write_wait", writeWait, "time_to_write", timeToWrite, "err", writeErr)
+		logger.Log(LogLevelDebug, fmt.Sprintf("wrote %s v%d", kmsg.NameForKey(a.key), a.version), "broker", logID(cxn.b.meta.NodeID), "bytes_written", bytesWritten, "write_wait", writeWait, "time_to_write", timeToWrite, "err", writeErr)
 	}
 
 	if writeErr != nil {
@@ -1400,38 +1703,55 @@ func (cxn *brokerCxn) writeConn(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if cxn.cl.ctx.Err() != nil {
+		return 0, 0, 0, time.Time{}, ErrClientClosed
+	}
 	if timeout > 0 {
 		cxn.conn.SetWriteDeadline(time.Now().Add(timeout))
 	}
 	defer cxn.conn.SetWriteDeadline(time.Time{})
-	writeDone := make(chan struct{})
-	go func() {
-		defer close(writeDone)
-		writeStart := time.Now()
-		bytesWritten, writeErr = cxn.conn.Write(buf)
-		// As soon as we are done writing, we track that we have now
-		// enqueued this request for reading.
-		readEnqueue = time.Now()
-		writeWait = writeStart.Sub(enqueuedForWritingAt)
-		timeToWrite = readEnqueue.Sub(writeStart)
-	}()
-	select {
-	case <-writeDone:
-	case <-cxn.cl.ctx.Done():
-		cxn.conn.SetWriteDeadline(time.Now())
-		<-writeDone
-		if writeErr != nil {
+	stop := cxn.watchCtxCancel(ctx, net.Conn.SetWriteDeadline)
+	writeStart := time.Now()
+	bytesWritten, writeErr = cxn.conn.Write(buf)
+	// As soon as we are done writing, we track that we have now
+	// enqueued this request for reading.
+	readEnqueue = time.Now()
+	writeWait = writeStart.Sub(enqueuedForWritingAt)
+	timeToWrite = readEnqueue.Sub(writeStart)
+	ctxInterrupted := stop()
+	if writeErr != nil {
+		if cxn.cl.ctx.Err() != nil {
 			writeErr = ErrClientClosed
-		}
-	case <-ctx.Done():
-		cxn.conn.SetWriteDeadline(time.Now())
-		<-writeDone
-		if writeErr != nil && ctx.Err() != nil {
+		} else if ctxInterrupted && ctx.Err() != nil {
 			writeErr = ctx.Err()
 			maybeUpdateCtxErr(cxn.cl.ctx, ctx, &writeErr)
 		}
 	}
 	return bytesWritten, writeWait, timeToWrite, readEnqueue, writeErr
+}
+
+// watchCtxCancel watches ctx in a context.AfterFunc. If ctx is canceled,
+// deadlineFn is called on the connection. The returned func stops watching
+// ctx and returns whether deadlineFn was called.
+//
+// deadlineFn is a method expression (net.Conn.SetReadDeadline): a method
+// value (cxn.conn.SetReadDeadline) allocates on every call.
+func (cxn *brokerCxn) watchCtxCancel(ctx context.Context, deadlineFn func(net.Conn, time.Time) error) func() bool {
+	if ctx.Done() == nil || ctx == cxn.cl.ctx {
+		return func() bool { return false }
+	}
+	fired := make(chan struct{})
+	stopFn := context.AfterFunc(ctx, func() {
+		deadlineFn(cxn.conn, time.Now())
+		close(fired)
+	})
+	return func() bool {
+		if stopFn() {
+			return false
+		}
+		<-fired
+		return true
+	}
 }
 
 func (cxn *brokerCxn) readConn(
@@ -1448,51 +1768,45 @@ func (cxn *brokerCxn) readConn(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if cxn.cl.ctx.Err() != nil {
+		return 0, nil, 0, 0, ErrClientClosed
+	}
 	if timeout > 0 {
 		cxn.conn.SetReadDeadline(time.Now().Add(timeout))
 	}
 	defer cxn.conn.SetReadDeadline(time.Time{})
-	readDone := make(chan struct{})
-	go func() {
-		defer close(readDone)
-		readStart := time.Now()
-		defer func() {
-			timeToRead = time.Since(readStart)
-			readWait = readStart.Sub(enqueuedForReadingAt)
-		}()
-		if nread, err = io.ReadFull(cxn.conn, cxn.sizeBuf[:]); err != nil {
-			return
-		}
-		var size int32
-		if size, err = cxn.parseReadSize(cxn.sizeBuf[:]); err != nil {
-			return
-		}
-		buf = make([]byte, size)
-		var nread2 int
-		nread2, err = io.ReadFull(cxn.conn, buf)
-		nread += nread2
-		buf = buf[:nread2]
-		if err != nil {
-			return
-		}
-	}()
-	select {
-	case <-readDone:
-	case <-cxn.cl.ctx.Done():
-		cxn.conn.SetReadDeadline(time.Now())
-		<-readDone
-		if err != nil {
+	stop := cxn.watchCtxCancel(ctx, net.Conn.SetReadDeadline)
+	readStart := time.Now()
+	nread, buf, err = cxn.readSizeAndBody()
+	timeToRead = time.Since(readStart)
+	readWait = readStart.Sub(enqueuedForReadingAt)
+	ctxInterrupted := stop()
+	if err != nil {
+		if cxn.cl.ctx.Err() != nil {
 			err = ErrClientClosed
-		}
-	case <-ctx.Done():
-		cxn.conn.SetReadDeadline(time.Now())
-		<-readDone
-		if err != nil && ctx.Err() != nil {
+		} else if ctxInterrupted && ctx.Err() != nil {
 			err = ctx.Err()
 			maybeUpdateCtxErr(cxn.cl.ctx, ctx, &err)
 		}
 	}
 	return nread, buf, readWait, timeToRead, err
+}
+
+func (cxn *brokerCxn) readSizeAndBody() (int, []byte, error) {
+	nread, err := io.ReadFull(cxn.br, cxn.sizeBuf[:])
+	if err != nil {
+		return nread, nil, err
+	}
+	size, err := cxn.parseReadSize(cxn.sizeBuf[:])
+	if err != nil {
+		return nread, nil, err
+	}
+	buf := make([]byte, size)
+	// Past what br already holds, bufio reads a body larger than its 4KiB
+	// buffer straight into buf, so, on a large body, at most 4KiB is copied
+	// twice.
+	nread2, err := io.ReadFull(cxn.br, buf)
+	return nread + nread2, buf[:nread2], err
 }
 
 // Parses a length 4 slice and enforces the min / max read size based off the
@@ -1529,7 +1843,7 @@ func (cxn *brokerCxn) parseReadSize(sizeBuf []byte) (int32, error) {
 			}
 			return 0, fmt.Errorf("invalid large response size %d > limit %d; the first three bytes received appear to be a tls alert record for %s; is this a plaintext connection speaking to a tls endpoint?", size, maxSize, versionGuess)
 		}
-		return 0, fmt.Errorf("invalid large response size %d > limit %d", size, maxSize)
+		return 0, fmt.Errorf("invalid large response size %d > limit %d: %w", size, maxSize, errResponseTooLarge)
 	}
 	return size, nil
 }
@@ -1627,10 +1941,56 @@ func (cxn *brokerCxn) die() {
 			h.OnBrokerDisconnect(cxn.b.meta, cxn.conn)
 		}
 	})
+	cxn.unwatchClientCtx()
 	cxn.conn.Close()
 	close(cxn.deadCh)
 	cxn.resps.die()
 	cxn.failParked()
+}
+
+// abandonOnCancel fails the request as soon as ctx ends, rather than when the
+// request's response is read.
+//
+// On cxnNormal, the write and the read do not watch ctx: a canceled request is
+// still written in full, and its response is dropped when it arrives. Kafka
+// handles the request regardless, and killing the connection would fail every
+// request in flight on it. On the other connections, Kafka can hold a request
+// for a long time, so the write and the read watch ctx and kill the connection
+// on cancel.
+//
+// This returns the ctx for the write and the read to watch (nil on
+// cxnNormal), the promise to call, and stop, which ends the watch and returns
+// false if the cancel already failed the request.
+func (cxn *brokerCxn) abandonOnCancel(pr promisedReq) (context.Context, func(kmsg.Response, error), func() bool) {
+	ctx, promise := pr.ctx, pr.promise
+	ioCtx := ctx
+	if cxn.isNormalCxn {
+		ioCtx = nil
+	}
+	if ctx.Done() == nil || ctx == cxn.cl.ctx {
+		return ioCtx, promise, func() bool { return true }
+	}
+	// Only we push to resps, so if resps is empty, our response is next,
+	// and the read of our response watches ctx. A request from `do` (the
+	// sink's produce) fails only when the write or the read kills the
+	// connection: once a produce fails, the sink frees the produce's
+	// in-flight slot and retries the produce's batches, so the produce
+	// must be off the connection first.
+	if !cxn.isNormalCxn && (cxn.resps.empty() || pr.claimed == nil) {
+		return ioCtx, promise, func() bool { return true }
+	}
+	stop := context.AfterFunc(ctx, func() {
+		err := ctx.Err()
+		if cxn.cl.ctx.Err() != nil {
+			err = ErrClientClosed
+		}
+		promise(nil, err)
+	})
+	return ioCtx, func(resp kmsg.Response, err error) {
+		if stop() { // false: the cancel already failed the promise
+			promise(resp, err)
+		}
+	}, stop
 }
 
 // waitResp, called serially by a broker's handleReqs, manages handling a
@@ -1722,7 +2082,7 @@ func (cxn *brokerCxn) discard() {
 
 		go func() {
 			defer close(readDone)
-			if nread, err = io.ReadFull(cxn.conn, discardBuf[:4]); err != nil {
+			if nread, err = io.ReadFull(cxn.br, discardBuf[:4]); err != nil {
 				if i == 0 && errors.Is(err, os.ErrDeadlineExceeded) {
 					firstTimeout = true
 				}
@@ -1753,7 +2113,7 @@ func (cxn *brokerCxn) discard() {
 				if int(size) < len(discard) {
 					discard = discard[:size]
 				}
-				nread2, err = cxn.conn.Read(discard)
+				nread2, err = cxn.br.Read(discard)
 				nread += nread2
 				size -= int32(nread2) // nread2 max is len(discardBuf), 256
 			}
@@ -1783,6 +2143,7 @@ func (cxn *brokerCxn) discard() {
 
 // handleResps serially handles all broker responses for an single connection.
 func (cxn *brokerCxn) handleResps(pr promisedResp) {
+	growStack()
 	var more, dead bool
 start:
 	if dead {
@@ -1908,7 +2269,7 @@ func (cxn *brokerCxn) handleResp(pr promisedResp) {
 			// A throttle is honored in full with NO upper cap (KIP-219),
 			// matching Java's NetworkClient. millis <= 0 is ignored; a
 			// positive value - even a hostile near-MaxInt32 (~24.8 days) -
-			// delays the next write on this connection (writeRequest), which
+			// delays the next write on this connection (handleReq), which
 			// selects on the request ctx and client Close, so the wait is
 			// always interruptible and holds no lock. Capping it would break
 			// the quota mechanism; an absurd throttle is equivalent to a slow

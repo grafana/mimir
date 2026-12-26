@@ -6,6 +6,7 @@ package process
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -809,8 +810,35 @@ func (*Process) SendSignalWithContext(_ context.Context, _ syscall.Signal) error
 	return common.ErrNotImplementedError
 }
 
+// openProcess opens the process with the given access rights. When the create
+// time of p is known, it also checks that the handle refers to the process p
+// was created for: Windows reuses PIDs quickly, so a Process kept after its
+// process exited can otherwise act on an unrelated process. The handle keeps
+// the PID from being reused until it is closed.
+func (p *Process) openProcess(access uint32) (windows.Handle, error) {
+	if p.createTime != 0 {
+		access |= processQueryInformation
+	}
+	h, err := windows.OpenProcess(access, false, uint32(p.Pid))
+	if err != nil {
+		return 0, err
+	}
+	if p.createTime != 0 {
+		var creation, exit, kernel, user windows.Filetime
+		if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err != nil {
+			windows.CloseHandle(h)
+			return 0, err
+		}
+		if creation.Nanoseconds()/1000000 != p.createTime {
+			windows.CloseHandle(h)
+			return 0, ErrorProcessNotRunning
+		}
+	}
+	return h, nil
+}
+
 func (p *Process) SuspendWithContext(_ context.Context) error {
-	c, err := windows.OpenProcess(windows.PROCESS_SUSPEND_RESUME, false, uint32(p.Pid))
+	c, err := p.openProcess(windows.PROCESS_SUSPEND_RESUME)
 	if err != nil {
 		return err
 	}
@@ -826,7 +854,7 @@ func (p *Process) SuspendWithContext(_ context.Context) error {
 }
 
 func (p *Process) ResumeWithContext(_ context.Context) error {
-	c, err := windows.OpenProcess(windows.PROCESS_SUSPEND_RESUME, false, uint32(p.Pid))
+	c, err := p.openProcess(windows.PROCESS_SUSPEND_RESUME)
 	if err != nil {
 		return err
 	}
@@ -842,7 +870,7 @@ func (p *Process) ResumeWithContext(_ context.Context) error {
 }
 
 func (p *Process) TerminateWithContext(_ context.Context) error {
-	proc, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, uint32(p.Pid))
+	proc, err := p.openProcess(windows.PROCESS_TERMINATE)
 	if err != nil {
 		return err
 	}
@@ -852,12 +880,12 @@ func (p *Process) TerminateWithContext(_ context.Context) error {
 }
 
 func (p *Process) KillWithContext(_ context.Context) error {
-	process, err := os.FindProcess(int(p.Pid))
+	proc, err := p.openProcess(windows.PROCESS_TERMINATE)
 	if err != nil {
 		return err
 	}
-	defer process.Release()
-	return process.Kill()
+	defer windows.CloseHandle(proc)
+	return windows.TerminateProcess(proc, 1)
 }
 
 func (p *Process) EnvironWithContext(ctx context.Context) ([]string, error) {
@@ -1204,14 +1232,89 @@ func (p *processReader) Read(buf []byte) (int, error) {
 
 func getProcessCommandLine(pid int32) (string, error) {
 	h, err := windows.OpenProcess(processQueryInformation|windows.PROCESS_VM_READ, false, uint32(pid))
-	if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+	if err == nil {
+		defer syscall.CloseHandle(syscall.Handle(h))
+
+		cmdLine, pebErr := getProcessCommandLinePEB(h)
+		if pebErr == nil {
+			return cmdLine, nil
+		}
+
+		// PEB read failed even though the handle opened. VM_READ may
+		// have been granted but ineffective against this process's
+		// protection driver. Fall back to the native query on the same handle.
+		if cmdLine, err := getProcessCommandLineNative(h, pid); err == nil {
+			return cmdLine, nil
+		}
+		return "", pebErr
+	}
+
+	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
 		return "", nil
 	}
-	if err != nil {
+	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		return "", err
 	}
-	defer syscall.CloseHandle(syscall.Handle(h))
 
+	// fallback in case it's a genuine PPL process, where
+	// PROCESS_VM_READ itself is denied at OpenProcess time. Retry with
+	// just PROCESS_QUERY_LIMITED_INFORMATION, which PPL still grants.
+	lh, lerr := windows.OpenProcess(processQueryInformation, false, uint32(pid))
+	if lerr != nil {
+		return "", nil
+	}
+	defer syscall.CloseHandle(syscall.Handle(lh))
+
+	// A failure here is not an error for the caller: before this fallback
+	// existed, every ACCESS_DENIED process returned ("", nil), so the
+	// fallback can only add command lines, never take one away.
+	cmdLine, err := getProcessCommandLineNative(lh, pid)
+	if err != nil {
+		return "", nil
+	}
+	return cmdLine, nil
+}
+
+func getProcessCommandLineNative(handle windows.Handle, pid int32) (string, error) {
+	var returnLength uint32
+	// first call is to get the actual returnLength
+	err := windows.NtQueryInformationProcess(
+		handle,
+		windows.ProcessCommandLineInformation,
+		nil,
+		0,
+		&returnLength,
+	)
+	if err != nil &&
+		!errors.Is(err, windows.STATUS_INFO_LENGTH_MISMATCH) &&
+		!errors.Is(err, windows.STATUS_BUFFER_OVERFLOW) &&
+		!errors.Is(err, windows.STATUS_BUFFER_TOO_SMALL) {
+		return "", fmt.Errorf("querying command line size for pid %d: %w", pid, err)
+	}
+	if returnLength == 0 {
+		return "", fmt.Errorf("process %d returned zero-length command line info", pid)
+	}
+
+	// second call: actually fetch it into a correctly-sized buffer
+	buf := make([]byte, returnLength)
+	err = windows.NtQueryInformationProcess(
+		handle,
+		windows.ProcessCommandLineInformation,
+		unsafe.Pointer(&buf[0]),
+		returnLength,
+		&returnLength,
+	)
+	if err != nil {
+		return "", fmt.Errorf("reading command line for pid %d: %w", pid, err)
+	}
+	cmdLine, err := parseCommandLineInformation(buf)
+	if err != nil {
+		return "", fmt.Errorf("parsing command line for pid %d: %w", pid, err)
+	}
+	return cmdLine, nil
+}
+
+func getProcessCommandLinePEB(h windows.Handle) (string, error) {
 	procIs32Bits := is32BitProcess(h)
 
 	if procIs32Bits {
@@ -1257,4 +1360,20 @@ func convertUTF16ToString(src []byte) string {
 		srcIdx += 2
 	}
 	return syscall.UTF16ToString(codePoints)
+}
+
+func parseCommandLineInformation(buf []byte) (string, error) {
+	if len(buf) < 2 {
+		return "", errors.New("command line buffer too small to read length")
+	}
+	length := binary.LittleEndian.Uint16(buf[0:2])
+	if length == 0 {
+		return "", nil
+	}
+	strOffset := int(unsafe.Sizeof(windows.NTUnicodeString{}))
+	strEnd := strOffset + int(length)
+	if strEnd > len(buf) {
+		return "", errors.New("command line length exceeds buffer size")
+	}
+	return convertUTF16ToString(buf[strOffset:strEnd]), nil
 }

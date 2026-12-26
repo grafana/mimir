@@ -6,16 +6,18 @@ See [https://github.com/prometheus/proposals/pull/74](https://github.com/prometh
 
 ## What this feature is
 
-Three experimental HTTP endpoints, gated by
+Four experimental HTTP endpoints, gated by
 `-querier.experimental-search-api-enabled` (default `false`), that let
 clients perform substring / fuzzy filtering over label names and label
-values without materialising the full result set:
+values without materialising the full result set. Only Mimir provides
+`/api/v1/search/metadata`:
 
-| HTTP method  | Path                          | Returns                                |
-| ------------ | ----------------------------- | -------------------------------------- |
-| `GET`/`POST` | `/api/v1/search/metric_names` | Filtered, ordered list of metric names |
-| `GET`/`POST` | `/api/v1/search/label_names`  | Filtered, ordered list of label names  |
-| `GET`/`POST` | `/api/v1/search/label_values` | Filtered, ordered list of label values |
+| HTTP method  | Path                          | Returns                                                                                        |
+| ------------ | ----------------------------- | ---------------------------------------------------------------------------------------------- |
+| `GET`/`POST` | `/api/v1/search/metric_names` | Filtered, ordered list of metric names                                                         |
+| `GET`/`POST` | `/api/v1/search/label_names`  | Filtered, ordered list of label names                                                          |
+| `GET`/`POST` | `/api/v1/search/label_values` | Filtered, ordered list of label values                                                         |
+| `GET`/`POST` | `/api/v1/search/metadata`     | Metric family names whose name and help text match, with their type, help and unit information |
 
 Responses are batched with **NDJSON** (`application/x-ndjson`): one JSON object per line, flushed
 incrementally, terminated by a status trailer.
@@ -49,8 +51,8 @@ incrementally, terminated by a status trailer.
   │ Distributor querier      │                │ Blocks-store querier            │
   │   (runs in querier proc) │                │   (runs in querier proc)        │
   │ fan out to quorum-many   │                │ fan out to store-gateways       │
-  │ ingesters                │                │ k-way merge across SGs          │
-  │ per-ingester prefetch    │                │                                 │
+  │ ingesters                │                │ k-way merge across              │
+  │ per-ingester prefetch    │                │ store-gateways                  │
   │ k-way merge per-ingester │                │                                 │
   └────────┬─────────────────┘                └────────┬────────────────────────┘
            │ gRPC server-streaming                     │ gRPC server-streaming
@@ -68,6 +70,9 @@ incrementally, terminated by a status trailer.
   │                          │                │ (header batch first)            │
   └──────────────────────────┘                └─────────────────────────────────┘
 ```
+
+The `/api/v1/search/metadata` handler does not open a Querier, and skips tenant federation and the store-gateways. It calls
+`Distributor.SearchMetricsMetadata`, which streams from the ingesters, and then fetches the metadata of each batch.
 
 ### Code locations
 
@@ -97,16 +102,16 @@ There are **two distinct layers** where these operations are applied:
    at the multi-searcher (over distributor+blocks-store sources), and at
    the tenant-federation layer (over per-tenant sources).
 
-| Layer                           | Filter? | Order? | Limit?                      | K-way merge?            |
-| ------------------------------- | ------- | ------ | --------------------------- | ----------------------- |
-| Ingester                        | ✓       | ✓      | ✓                           | n/a (one source)        |
-| Store-gateway per-block         | ✓       | ✓      | ✓ (per-block cap)           | n/a (one block)         |
-| Store-gateway (across blocks)   |         |        | enforced by merge           | `MergeSearchResultSets` |
-| Distributor (over ingesters)    |         |        | enforced by merge           | `MergeSearchResultSets` |
-| Blocks-store querier (over SGs) |         |        | enforced by merge           | `MergeSearchResultSets` |
-| Multi-searcher (querier fan)    |         |        | enforced by merge           | `MergeSearchResultSets` |
-| Tenant federation               |         |        | enforced by merge           | `MergeSearchResultSets` |
-| HTTP handler                    |         |        | enforced by `limit+1` probe | n/a                     |
+| Layer                                      | Filter? | Order? | Limit?                      | K-way merge?            |
+| ------------------------------------------ | ------- | ------ | --------------------------- | ----------------------- |
+| Ingester                                   | ✓       | ✓      | ✓                           | n/a (one source)        |
+| Store-gateway per-block                    | ✓       | ✓      | ✓ (per-block cap)           | n/a (one block)         |
+| Store-gateway (across blocks)              |         |        | enforced by merge           | `MergeSearchResultSets` |
+| Distributor (over ingesters)               |         |        | enforced by merge           | `MergeSearchResultSets` |
+| Blocks-store querier (over store-gateways) |         |        | enforced by merge           | `MergeSearchResultSets` |
+| Multi-searcher (querier fan)               |         |        | enforced by merge           | `MergeSearchResultSets` |
+| Tenant federation                          |         |        | enforced by merge           | `MergeSearchResultSets` |
+| HTTP handler                               |         |        | enforced by `limit+1` probe | n/a                     |
 
 The filter / ordering parameters (`Params` from `pkg/streaminglabelvalues` and
 `*storage.SearchHints` from Prometheus) propagate through every layer
@@ -160,10 +165,11 @@ return.
 
 The `include_metadata=true` URL param on `/api/v1/search/metric_names` asks for
 per-metric `Type/Help/Unit` metadata to be inlined on each result. It is honoured
-only by the metric-names endpoint — that is the only response shape with
-`Type/Help/Unit` fields — so the param is ignored (no metadata fetch) on
+only by the metric-names endpoint, so the param is ignored (no metadata fetch) on
 `/api/v1/search/label_names` and `/api/v1/search/label_values`, including
-`label_values?label=__name__`.
+`label_values?label=__name__`. `/api/v1/search/metadata` does not parse the param:
+it uses the same enrichment for every request. On that endpoint, a failed fetch fails the request, and a
+result without a metadata record adds a trailer warning.
 
 Enrichment is applied in the querier's metric-names HTTP handler, not in
 the ingesters. Metric metadata is sharded by metric name independently of series
@@ -174,6 +180,21 @@ The handler wraps the fully-merged result set with a buffering enricher: it
 batches the streamed metric names, fetches their metadata via
 `FetchMetricMetadata` on the opened querier, and joins by name. The handler
 stays tenant-federation-agnostic, but the fetcher it obtains is federation-aware.
+
+Metadata is keyed by metric family name (e.g. `http_request_duration_seconds`),
+but the search returns series names, which for classic histograms and summaries
+are the `_bucket`/`_count`/`_sum` sub-series. So for each name with a suffix that
+a metric type allows (`_total`, `_bucket`, `_sum`, `_count`, `_gsum`, `_gcount`,
+`_info`), the enricher also fetches the name without that suffix. The exception
+is a name such as `x_total_total` or `x_info_info`, where the name without the
+suffix still ends with that same suffix: Prometheus doesn't treat it as a series
+of the `x_total` or `x_info` family, so it isn't fetched. The join
+uses the exact name first, then the family name if the family's type allows
+the suffix. This follows Prometheus `metadataForMetric`/`typeAllowsSuffix` in
+`web/api/v1/search.go`.
+
+The enricher does not fetch metadata for the extra result the handler reads
+past `limit` to detect `has_more`, because that result is not emitted.
 
 `FetchMetricMetadata` is implemented by:
 
@@ -187,18 +208,25 @@ Metadata is fetched from the ingesters (keyed by metric name, independent of the
 query time range), so it is always current rather than tied to the searched
 window. It is **best-effort**: metadata is optional per result, so a fetch
 failure, or a metric that no ingester currently holds metadata for, simply leaves
-results un-enriched, exactly like a metric that has no metadata.
+results un-enriched. A fetch failure also adds a warning to the response
+trailer, so the client knows that a fetch failed and that some results can have
+no metadata. With tenant federation, a failed tenant fetch adds the warning, and
+the results keep the metadata of the other tenants.
 
 The store-gateway has no metric metadata and is not consulted for it.
 
 ### Known limitations
 
-- **Classic histograms and summaries are not enriched.** Metadata is keyed by
-  metric family name (e.g. `http_request_duration_seconds`), but the search
-  returns the actual `__name__` series values, which for classic
-  histograms/summaries are the `_bucket`/`_count`/`_sum` sub-series. Those names
-  don't match the family key, so the join misses. Native histograms and plain
-  counters/gauges enrich fine.
+- **One metadata record per family.** The fetch asks each ingester for one
+  record per family. When a family has metadata of more than one type (e.g. a
+  counter on one target and a gauge on another), only one is used. If that type
+  doesn't allow the suffix, a suffixed name such as `requests_total` isn't
+  enriched. Prometheus keeps one record per type and doesn't have this
+  limitation.
+- **Federated metadata is joined by name across tenants.** With tenant
+  federation, a family's metadata from one tenant can enrich a suffixed name
+  from another tenant, in the same way as exact names (first tenant by sorted ID
+  wins).
 
 ## Per-source notes
 
@@ -209,9 +237,10 @@ gateway sees multiple blocks for a tenant and fans out internally.
 
 ### Ingester (single TSDB head, leaf)
 
-The ingester exposes two gRPC server-streaming RPCs (`stream SearchResultBatch`) over its existing gRPC server. Each RPC reads from the
-per-tenant TSDB head — a **single in-memory source** — and streams batches
-of results back to the gRPC client.
+The ingester exposes three gRPC server-streaming RPCs (`stream SearchResultBatch`) over its existing gRPC server.
+`SearchLabelNames` and `SearchLabelValues` read from the per-tenant TSDB head — a **single in-memory source** — and stream batches
+of results back to the gRPC client. `SearchMetricsMetadata` reads the per-tenant metric metadata that the ingester holds in memory,
+and streams the matching metric names in the same way. The querier's `/api/v1/search/metadata` handler calls it.
 
 **Who is the gRPC client?** Despite the file location `pkg/distributor/`,
 the search RPC's fan-out code is the **read-path client wrapper** that runs
@@ -219,7 +248,8 @@ inside the **querier** process (and any other component that embeds the
 querier, e.g. ruler). The querier's distributor-querier wrapper holds a
 `*Distributor` reference and calls into `Distributor.SearchLabel{Names,Values}`
 in `pkg/distributor/distributor_search.go`, which is what opens the gRPC
-stream to the ingester. The distributor _service_ (write path) is not on
+stream to the ingester. The metadata handler calls `Distributor.SearchMetricsMetadata`
+directly, without the distributor-querier wrapper or tenant federation. The distributor _service_ (write path) is not on
 the read-path call chain — the `Distributor` type is shared code, not a
 network hop.
 

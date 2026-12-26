@@ -10,8 +10,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,6 +40,7 @@ import (
 	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
 	"github.com/grafana/mimir/pkg/util"
 	util_log "github.com/grafana/mimir/pkg/util/log"
+	"github.com/grafana/mimir/pkg/util/retryafter"
 	"github.com/grafana/mimir/pkg/util/rootqueryid"
 )
 
@@ -98,11 +101,13 @@ var (
 // HandlerConfig is a config for the handler.
 type HandlerConfig struct {
 	// Deprecated, remove in Mimir 3.5 or 4.0
-	DeprecatedLogQueriesLongerThan time.Duration          `yaml:"log_queries_longer_than" category:"deprecated"`
-	LogQueryRequestHeaders         flagext.StringSliceCSV `yaml:"log_query_request_headers" category:"advanced"`
-	MaxBodySize                    int64                  `yaml:"max_body_size" category:"advanced"`
-	QueryStatsEnabled              bool                   `yaml:"query_stats_enabled" category:"advanced"`
-	ActiveSeriesWriteTimeout       time.Duration          `yaml:"active_series_write_timeout" category:"experimental"`
+	DeprecatedLogQueriesLongerThan  time.Duration          `yaml:"log_queries_longer_than" category:"deprecated"`
+	LogQueryRequestHeaders          flagext.StringSliceCSV `yaml:"log_query_request_headers" category:"advanced"`
+	MaxBodySize                     int64                  `yaml:"max_body_size" category:"advanced"`
+	QueryStatsEnabled               bool                   `yaml:"query_stats_enabled" category:"advanced"`
+	QueryStatsMemoryTrackingEnabled bool                   `yaml:"query_stats_memory_tracking_enabled" category:"experimental"`
+	ActiveSeriesWriteTimeout        time.Duration          `yaml:"active_series_write_timeout" category:"experimental"`
+	RetryAfterHeader                retryafter.Config      `yaml:"retry_after_header" category:"experimental"`
 
 	// MaxInflightMetricsEnabled is injected internally from the query-frontend config.
 	MaxInflightMetricsEnabled bool `yaml:"-"`
@@ -113,11 +118,17 @@ func (cfg *HandlerConfig) RegisterFlags(f *flag.FlagSet) {
 	f.Var(&cfg.LogQueryRequestHeaders, "query-frontend.log-query-request-headers", "Comma-separated list of request header names to include in query logs. Applies to both query stats and slow queries logs.")
 	f.Int64Var(&cfg.MaxBodySize, "query-frontend.max-body-size", 10*1024*1024, "Max body size for downstream prometheus.")
 	f.BoolVar(&cfg.QueryStatsEnabled, "query-frontend.query-stats-enabled", true, "False to disable query statistics tracking. When enabled, a message with some statistics is logged for every query.")
+	f.BoolVar(&cfg.QueryStatsMemoryTrackingEnabled, "query-frontend.query-stats-memory-tracking-enabled", false, "Include process-wide Go heap and runtime memory snapshots before and after each query in query stats logs and histograms. Requires -query-frontend.query-stats-enabled. These snapshots are not per-query allocations or peak memory usage.")
 	f.DurationVar(&cfg.ActiveSeriesWriteTimeout, "query-frontend.active-series-write-timeout", 5*time.Minute, "Timeout for writing active series responses. 0 means the value from `-server.http-write-timeout` is used.")
+	cfg.RetryAfterHeader.RegisterFlagsWithPrefix("query-frontend.retry-after-header.", f, false, "429 errors when the tenant's query-scheduler queue is full")
 }
 
 // Validate the HandlerConfig.
 func (cfg *HandlerConfig) Validate() error {
+	if cfg.QueryStatsMemoryTrackingEnabled && !cfg.QueryStatsEnabled {
+		return fmt.Errorf("-query-frontend.query-stats-memory-tracking-enabled requires -query-frontend.query-stats-enabled")
+	}
+
 	var rejected []string
 	for _, h := range cfg.LogQueryRequestHeaders {
 		if isSensitiveHeaderName(h) {
@@ -127,16 +138,17 @@ func (cfg *HandlerConfig) Validate() error {
 	if len(rejected) > 0 {
 		return fmt.Errorf("-query-frontend.log-query-request-headers must not contain headers that carry credentials or session material: %s", strings.Join(rejected, ", "))
 	}
-	return nil
+	return cfg.RetryAfterHeader.Validate()
 }
 
 // Handler accepts queries and forwards them to RoundTripper. It can wait on in-flight requests and log slow queries,
 // all other logic is inside the RoundTripper.
 type Handler struct {
-	cfg              HandlerConfig
-	safeHeadersToLog []safeHeader
-	log              log.Logger
-	roundTripper     http.RoundTripper
+	cfg                HandlerConfig
+	safeHeadersToLog   []safeHeader
+	log                log.Logger
+	roundTripper       http.RoundTripper
+	readMemorySnapshot func() processMemorySnapshot
 
 	// Metrics.
 	querySeconds               *prometheus.CounterVec
@@ -148,6 +160,8 @@ type Handler struct {
 	queryPhysicalSamplesRead   *prometheus.CounterVec
 	queryEquivalentSamplesRead *prometheus.CounterVec
 	activeUsers                *util.ActiveUsersCleanupService
+	processHeapBytes           *prometheus.HistogramVec
+	processRuntimeBytes        *prometheus.HistogramVec
 
 	// maxInflight is nil when -query-frontend.max-inflight-http-metrics-enabled is false.
 	maxInflight *inflight.MaxInflightCollector
@@ -173,6 +187,25 @@ func NewHandler(cfg HandlerConfig, roundTripper http.RoundTripper, log log.Logge
 		if reg != nil {
 			reg.MustRegister(h.maxInflight)
 		}
+	}
+
+	if cfg.QueryStatsEnabled && cfg.QueryStatsMemoryTrackingEnabled {
+		h.readMemorySnapshot = readProcessMemorySnapshot
+		h.processHeapBytes = promauto.With(reg).NewHistogramVec(prometheus.HistogramOpts{
+			Name:                            "cortex_query_frontend_process_go_heap_bytes",
+			Help:                            "Process-wide Go heap bytes sampled before request processing and when reporting query stats, by phase (before or after). This is not per-query memory usage.",
+			NativeHistogramBucketFactor:     1.1,
+			NativeHistogramMaxBucketNumber:  100,
+			NativeHistogramMinResetDuration: time.Hour,
+		}, []string{"phase"})
+
+		h.processRuntimeBytes = promauto.With(reg).NewHistogramVec(prometheus.HistogramOpts{
+			Name:                            "cortex_query_frontend_process_go_runtime_bytes",
+			Help:                            "Process-wide memory mapped by the Go runtime in bytes, sampled before request processing and when reporting query stats, by phase (before or after). This is not RSS or per-query memory usage.",
+			NativeHistogramBucketFactor:     1.1,
+			NativeHistogramMaxBucketNumber:  100,
+			NativeHistogramMinResetDuration: time.Hour,
+		}, []string{"phase"})
 	}
 
 	if cfg.QueryStatsEnabled {
@@ -255,6 +288,7 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.inflightRequests++
+	inflightRequestsBefore := f.inflightRequests
 	f.mtx.Unlock()
 
 	// Arm the cleanup before tracking below, not after. Anything that panics between the
@@ -272,6 +306,14 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.cond.Broadcast()
 		f.mtx.Unlock()
 	}()
+
+	// Keep each request's initial snapshot separate while other requests run concurrently.
+	var memoryBefore processMemorySnapshot
+	if f.readMemorySnapshot != nil {
+		memoryBefore = f.readMemorySnapshot()
+		f.processHeapBytes.WithLabelValues("before").Observe(float64(memoryBefore.heapBytes))
+		f.processRuntimeBytes.WithLabelValues("before").Observe(float64(memoryBefore.runtimeBytes))
+	}
 
 	// The auth middleware wraps this handler, so the tenant is already in the request
 	// context. Requests without a resolvable tenant are rejected further down the chain;
@@ -308,7 +350,7 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-		writeError(w, apierror.New(apierror.TypeBadData, err.Error()))
+		writeError(w, r, apierror.New(apierror.TypeBadData, err.Error()), f.cfg.RetryAfterHeader)
 		return
 	}
 
@@ -317,7 +359,7 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		err = http.NewResponseController(w).SetWriteDeadline(deadline)
 		if err != nil {
 			err := fmt.Errorf("failed to set write deadline for response writer: %w", err)
-			writeError(w, apierror.New(apierror.TypeInternal, err.Error()))
+			writeError(w, r, apierror.New(apierror.TypeInternal, err.Error()), f.cfg.RetryAfterHeader)
 			return
 		}
 		ctx, cancel := context.WithDeadlineCause(r.Context(), deadline,
@@ -331,8 +373,8 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	queryResponseTime := time.Since(startTime)
 
 	if err != nil {
-		statusCode := writeError(w, err)
-		f.reportQueryStats(r, params, startTime, queryResponseTime, 0, queryDetails, statusCode, err)
+		statusCode := writeError(w, r, err, f.cfg.RetryAfterHeader)
+		f.reportQueryStats(r, params, startTime, queryResponseTime, 0, queryDetails, statusCode, err, memoryBefore, inflightRequestsBefore)
 		return
 	}
 
@@ -363,6 +405,12 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		hs.Set(ServiceTimingHeaderName, strings.Join(parts, ", "))
 	}
 
+	// A raw response holds no APIError. It has no RetryHint.
+	// The querymiddleware codec reads a 429 with no Content-Type as a full queue. This branch uses the same rule.
+	if f.cfg.RetryAfterHeader.Enabled && resp.StatusCode == http.StatusTooManyRequests && resp.Header.Get("Content-Type") == "" {
+		hs.Set("Retry-After", f.cfg.RetryAfterHeader.Seconds(r.Header.Get("Retry-Attempt")))
+	}
+
 	w.WriteHeader(resp.StatusCode)
 	queryResponseSize, err := io.Copy(w, resp.Body)
 
@@ -370,7 +418,7 @@ func (f *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.reportSlowQuery(r, params, queryResponseTime, queryDetails)
 	}
 	if f.cfg.QueryStatsEnabled {
-		f.reportQueryStats(r, params, startTime, queryResponseTime, queryResponseSize, queryDetails, resp.StatusCode, err)
+		f.reportQueryStats(r, params, startTime, queryResponseTime, queryResponseSize, queryDetails, resp.StatusCode, err, memoryBefore, inflightRequestsBefore)
 	}
 
 	if err != nil {
@@ -411,7 +459,23 @@ func (f *Handler) reportQueryStats(
 	details *querydetails.QueryDetails,
 	queryResponseStatusCode int,
 	queryErr error,
+	memoryBefore processMemorySnapshot,
+	inflightRequestsBefore int,
 ) {
+	// Sample before assembling the log line. Response writing has finished or failed,
+	// but deferred response cleanup has not run yet.
+	var memoryAfter processMemorySnapshot
+	var inflightRequestsAfter int
+	if f.readMemorySnapshot != nil {
+		f.mtx.Lock()
+		inflightRequestsAfter = f.inflightRequests
+		f.mtx.Unlock()
+
+		memoryAfter = f.readMemorySnapshot()
+		f.processHeapBytes.WithLabelValues("after").Observe(float64(memoryAfter.heapBytes))
+		f.processRuntimeBytes.WithLabelValues("after").Observe(float64(memoryAfter.runtimeBytes))
+	}
+
 	tenantIDs, err := tenant.TenantIDs(r.Context())
 	if err != nil {
 		return
@@ -444,6 +508,7 @@ func (f *Handler) reportQueryStats(
 	}
 
 	// Log stats.
+	fields := queryStatsFieldsForPath(r.URL.Path)
 	logMessage := []any{
 		"msg", "query stats",
 		"component", "query-frontend",
@@ -455,22 +520,56 @@ func (f *Handler) reportQueryStats(
 		responseTime, queryResponseTime,
 		responseSizeBytes, queryResponseSizeBytes,
 		queryWallTimeSeconds, wallTime.Seconds(),
-		fetchedSeriesCount, numSeries,
-		fetchedChunkBytes, numBytes,
-		fetchedChunksCount, numChunks,
-		fetchedIndexBytes, numIndexBytes,
-		shardedQueries, stats.LoadShardedQueries(),
-		splitQueries, stats.LoadSplitQueries(),
-		"spun_off_subqueries", stats.LoadSpunOffSubqueries(),
-		"split_range_vectors", stats.LoadSplitRangeVectors(),
-		estimatedSeriesCount, stats.LoadEstimatedSeriesCount(),
 		queueTimeSeconds, stats.LoadQueueTime().Seconds(),
-		encodeTimeSeconds, stats.LoadEncodeTime().Seconds(),
-		remoteExecutionRequestCount, stats.LoadRemoteExecutionRequestCount(),
 		"retries", stats.LoadRetries(),
-		"samples_processed", samplesProcessed,
-		"equivalent_samples_read", equivalentSamplesRead,
-		"physical_samples_read", physicalSamplesRead,
+	}
+	if f.readMemorySnapshot != nil {
+		logMessage = append(logMessage,
+			"process_go_heap_bytes_before", memoryBefore.heapBytes,
+			"process_go_heap_bytes_after", memoryAfter.heapBytes,
+			"process_go_runtime_bytes_before", memoryBefore.runtimeBytes,
+			"process_go_runtime_bytes_after", memoryAfter.runtimeBytes,
+			// The current request is included until deferred cleanup removes it.
+			"inflight_requests_before", inflightRequestsBefore,
+			"inflight_requests_after", inflightRequestsAfter,
+		)
+	}
+
+	if fields.fetchedSeries {
+		logMessage = append(logMessage, fetchedSeriesCount, numSeries)
+	}
+	if fields.fetchedChunks {
+		logMessage = append(logMessage,
+			fetchedChunkBytes, numBytes,
+			fetchedChunksCount, numChunks,
+		)
+	}
+	if fields.fetchedIndex {
+		logMessage = append(logMessage, fetchedIndexBytes, numIndexBytes)
+	}
+	if fields.shardedQueries {
+		logMessage = append(logMessage, shardedQueries, stats.LoadShardedQueries())
+	}
+	if fields.metricsQuery {
+		logMessage = append(logMessage,
+			splitQueries, stats.LoadSplitQueries(),
+			"spun_off_subqueries", stats.LoadSpunOffSubqueries(),
+			"split_range_vectors", stats.LoadSplitRangeVectors(),
+			estimatedSeriesCount, stats.LoadEstimatedSeriesCount(),
+			encodeTimeSeconds, stats.LoadEncodeTime().Seconds(),
+			remoteExecutionRequestCount, stats.LoadRemoteExecutionRequestCount(),
+			"remote_response_series_count", stats.LoadRemoteResponseSeriesCount(),
+			"remote_response_samples_count", stats.LoadRemoteResponseSamplesCount(),
+			"remote_response_series_bytes", stats.LoadRemoteResponseSeriesBytes(),
+			"remote_response_samples_bytes", stats.LoadRemoteResponseSamplesBytes(),
+			"samples_processed", samplesProcessed,
+		)
+	}
+	if fields.samplesRead {
+		logMessage = append(logMessage,
+			"equivalent_samples_read", equivalentSamplesRead,
+			"physical_samples_read", physicalSamplesRead,
+		)
 	}
 
 	logMessage = rootqueryid.AppendLogFields(logMessage, rootqueryid.IDFromContext(r.Context()))
@@ -487,15 +586,21 @@ func (f *Handler) reportQueryStats(
 		if !details.MaxT.IsZero() {
 			logMessage = append(logMessage, "time_since_max_time", queryStartTime.Sub(details.MaxT))
 		}
-		logMessage = append(logMessage,
-			resultsCacheHitBytes, details.ResultsCacheHitBytes,
-			resultsCacheMissBytes, details.ResultsCacheMissBytes,
-			"results_cache_hit_count", details.ResultsCacheHitCount,
-			"results_cache_miss_count", details.ResultsCacheMissCount,
-			"results_cache_set_count", details.ResultsCacheSetCount,
-			"response_series_count", details.ResponseSeriesCount,
-			"response_samples_count", details.ResponseSamplesCount,
-		)
+		if fields.resultsCacheBytes {
+			logMessage = append(logMessage,
+				resultsCacheHitBytes, details.ResultsCacheHitBytes,
+				resultsCacheMissBytes, details.ResultsCacheMissBytes,
+			)
+		}
+		if fields.metricsQuery {
+			logMessage = append(logMessage,
+				"results_cache_hit_count", details.ResultsCacheHitCount,
+				"results_cache_miss_count", details.ResultsCacheMissCount,
+				"results_cache_set_count", details.ResultsCacheSetCount,
+				"response_series_count", details.ResponseSeriesCount,
+				"response_samples_count", details.ResponseSamplesCount,
+			)
+		}
 	}
 
 	// Log the read consistency only when explicitly defined.
@@ -534,6 +639,72 @@ func (f *Handler) reportQueryStats(
 	logMessage = append(logMessage, formatQueryString(details, queryString)...)
 
 	level.Info(util_log.WithContext(r.Context(), f.log)).Log(logMessage...)
+}
+
+type processMemorySnapshot struct {
+	heapBytes    uint64
+	runtimeBytes uint64
+}
+
+func readProcessMemorySnapshot() processMemorySnapshot {
+	// metrics.Read mutates the samples, so each call uses its own slice.
+	samples := []metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/total:bytes"},
+	}
+	metrics.Read(samples)
+
+	return processMemorySnapshot{
+		heapBytes:    samples[0].Value.Uint64(),
+		runtimeBytes: samples[1].Value.Uint64(),
+	}
+}
+
+// queryStatsFields is a set of optional field groups in the "query stats" log line.
+// Each group holds stats that only some endpoints can set. A group is not logged for an
+// endpoint that never sets it, because there its value is always zero.
+type queryStatsFields struct {
+	fetchedSeries     bool
+	fetchedIndex      bool
+	fetchedChunks     bool
+	samplesRead       bool
+	shardedQueries    bool
+	resultsCacheBytes bool
+	metricsQuery      bool
+}
+
+func allQueryStatsFields() queryStatsFields {
+	return queryStatsFields{
+		fetchedSeries:     true,
+		fetchedIndex:      true,
+		fetchedChunks:     true,
+		samplesRead:       true,
+		shardedQueries:    true,
+		resultsCacheBytes: true,
+		metricsQuery:      true,
+	}
+}
+
+// queryStatsFieldsForPath returns the field groups that the code which serves path can set.
+// A path that is not known here gets all groups, so that its log line does not lose a stat.
+// Update this function when a stat starts to be set for one more endpoint.
+func queryStatsFieldsForPath(path string) queryStatsFields {
+	switch {
+	// Range and instant queries are the most frequent requests. Check them first, so that they
+	// do not run the regular expression in IsLabelValuesQuery.
+	case querymiddleware.IsRangeQuery(path), querymiddleware.IsInstantQuery(path):
+		return allQueryStatsFields()
+	case querymiddleware.IsRemoteReadQuery(path):
+		return queryStatsFields{fetchedSeries: true, fetchedIndex: true, fetchedChunks: true, samplesRead: true}
+	case querymiddleware.IsSeriesQuery(path):
+		return queryStatsFields{fetchedSeries: true, fetchedIndex: true}
+	case querymiddleware.IsActiveSeriesQuery(path), querymiddleware.IsActiveNativeHistogramMetricsQuery(path):
+		return queryStatsFields{fetchedSeries: true, shardedQueries: true}
+	case querymiddleware.IsCardinalityQuery(path), querymiddleware.IsLabelsQuery(path):
+		return queryStatsFields{resultsCacheBytes: true}
+	default:
+		return allQueryStatsFields()
+	}
 }
 
 // formatQueryString prefers printing start, end, and step from details if they are not nil.
@@ -655,7 +826,8 @@ func (f *Handler) formatRequestHeaders(header *http.Header) (fields []any) {
 }
 
 // writeError writes the error response to http.ResponseWriter, and returns the response HTTP status code.
-func writeError(w http.ResponseWriter, err error) int {
+// If retryCfg.Enabled is true and err has a RetryHint, writeError also sets the Retry-After header.
+func writeError(w http.ResponseWriter, r *http.Request, err error, retryCfg retryafter.Config) int {
 	switch {
 	case errors.Is(err, context.Canceled):
 		err = errCanceled
@@ -682,6 +854,14 @@ func writeError(w http.ResponseWriter, err error) int {
 	// If we've been able to get the HTTP response from the error, then we send
 	// it with the right status code and response body content.
 	if resFound {
+		if retryCfg.Enabled {
+			switch hint := apierror.RetryHintFromError(err).(type) {
+			case apierror.RetryAfterWait:
+				w.Header().Set("Retry-After", strconv.FormatInt(int64(math.Ceil(hint.Wait.Seconds())), 10))
+			case apierror.RetryAfterFromConfig:
+				w.Header().Set("Retry-After", retryCfg.Seconds(r.Header.Get("Retry-Attempt")))
+			}
+		}
 		_ = httpgrpc.WriteResponse(w, res)
 		return int(res.Code)
 	}

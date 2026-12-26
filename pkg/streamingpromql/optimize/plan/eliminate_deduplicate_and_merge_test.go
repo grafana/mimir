@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/grafana/regexp"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/prometheus/model/timestamp"
@@ -969,6 +970,49 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 			nodesEliminatedWithoutDelayedNameRemoval: 1,
 			nodesEliminatedWithDelayedNameRemoval:    1,
 		},
+		"or between expressions with no selectors": {
+			// Both sides of the `or` produce a series with no labels, so `or` emits two series with identical labels
+			// (at different steps). The outer DeduplicateAndMerge must be kept to merge them, even though there are no
+			// selectors for the optimization pass to inspect.
+			expr: `(day_of_week() == 0) or day_of_week()`,
+			expectedPlanWithoutDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- BinaryExpression: LHS or RHS
+						- LHS: BinaryExpression: LHS == RHS
+							- LHS: FunctionCall: day_of_week(...)
+							- RHS: NumberLiteral: 0
+						- RHS: FunctionCall: day_of_week(...)
+			`,
+			expectedPlanWithDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- DropName
+						- BinaryExpression: LHS or RHS
+							- LHS: BinaryExpression: LHS == RHS
+								- LHS: FunctionCall: day_of_week(...)
+								- RHS: NumberLiteral: 0
+							- RHS: FunctionCall: day_of_week(...)
+			`,
+			nodesEliminatedWithoutDelayedNameRemoval: 2,
+			nodesEliminatedWithDelayedNameRemoval:    2,
+		},
+		"or between expressions with no selectors and selectors": {
+			expr: `foo or day_of_week()`,
+			expectedPlanWithoutDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- BinaryExpression: LHS or RHS
+						- LHS: VectorSelector: {__name__="foo"}
+						- RHS: FunctionCall: day_of_week(...)
+			`,
+			expectedPlanWithDelayedNameRemoval: `
+				- DeduplicateAndMerge
+					- DropName
+						- BinaryExpression: LHS or RHS
+							- LHS: VectorSelector: {__name__="foo"}
+							- RHS: FunctionCall: day_of_week(...)
+			`,
+			nodesEliminatedWithoutDelayedNameRemoval: 1,
+			nodesEliminatedWithDelayedNameRemoval:    1,
+		},
 	}
 
 	ctx := context.Background()
@@ -982,7 +1026,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 				opts1 := streamingpromql.NewTestEngineOpts()
 				plannerNoOpt, err := streamingpromql.NewQueryPlannerWithoutOptimizationPasses(opts1, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
 				require.NoError(t, err)
-				planBefore, err := plannerNoOpt.NewQueryPlan(ctx, testCase.expr, timeRange, streamingpromql.DefaultLookbackDelta, enableDelayedNameRemoval, observer)
+				planBefore, err := plannerNoOpt.NewQueryPlan(ctx, testCase.expr, timeRange, streamingpromql.DefaultLookbackDelta, enableDelayedNameRemoval, nil, observer)
 				require.NoError(t, err)
 				nodesBefore := countDeduplicateAndMergeNodes(planBefore.Root)
 
@@ -991,7 +1035,7 @@ func TestEliminateDeduplicateAndMergeOptimizationPassPlan(t *testing.T) {
 				plannerWithOpt, err := streamingpromql.NewQueryPlannerWithoutOptimizationPasses(opts2, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
 				require.NoError(t, err)
 				plannerWithOpt.RegisterQueryPlanOptimizationPass(plan.NewEliminateDeduplicateAndMergeOptimizationPass(opts2.CommonOpts.Reg, opts2.Logger))
-				planAfter, err := plannerWithOpt.NewQueryPlan(ctx, testCase.expr, timeRange, streamingpromql.DefaultLookbackDelta, enableDelayedNameRemoval, observer)
+				planAfter, err := plannerWithOpt.NewQueryPlan(ctx, testCase.expr, timeRange, streamingpromql.DefaultLookbackDelta, enableDelayedNameRemoval, nil, observer)
 				require.NoError(t, err)
 				nodesAfter := countDeduplicateAndMergeNodes(planAfter.Root)
 
@@ -1250,6 +1294,11 @@ func runTestCasesWithDelayedNameRemovalDisabled(t *testing.T, globPattern string
 	testFiles, err := fs.Glob(testdataFS, globPattern)
 	require.NoError(t, err)
 
+	// Upstream runs its test cases with delayed name removal enabled, so it expects the metric name in this warning.
+	// With delayed name removal disabled, the warning has no metric name, as in Prometheus' engine.
+	// Only this warning is affected, so we change its expected text rather than skip the file as for upstream/native_histograms.test, so that the other test cases in the file still run with delayed name removal disabled.
+	badBucketLabelMetricName := regexp.MustCompile(`(bucket label "le" is missing or has a malformed value of "[^"]*") for metric name "[^"]*"`)
+
 	for _, testFile := range testFiles {
 		t.Run(testFile, func(t *testing.T) {
 			if strings.Contains(testFile, "name_label_dropping") {
@@ -1267,7 +1316,7 @@ func runTestCasesWithDelayedNameRemovalDisabled(t *testing.T, globPattern string
 			b, err := io.ReadAll(f)
 			require.NoError(t, err)
 
-			testScript := string(b)
+			testScript := badBucketLabelMetricName.ReplaceAllString(string(b), "$1")
 			opts := streamingpromql.NewTestEngineOpts()
 			planner, err := streamingpromql.NewQueryPlanner(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
 			require.NoError(t, err)

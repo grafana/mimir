@@ -64,6 +64,7 @@ import (
 	util_math "github.com/grafana/mimir/pkg/util/math"
 	"github.com/grafana/mimir/pkg/util/pool"
 	"github.com/grafana/mimir/pkg/util/reactivelimiter"
+	"github.com/grafana/mimir/pkg/util/retryafter"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
@@ -109,6 +110,7 @@ const (
 type usageTrackerGenericClient interface {
 	services.Service
 	TrackSeries(ctx context.Context, userID string, series []uint64) ([]uint64, error)
+	TrackSeriesMulti(ctx context.Context, users []usagetrackerclient.UserSeries) ([][]uint64, error)
 	TrackSeriesAsync(ctx context.Context, userID string, series []uint64) error
 	CanTrackAsync(userID string) bool
 }
@@ -235,6 +237,12 @@ type Distributor struct {
 
 	// compartmentRouter shards series to read compartments. Nil when compartments are disabled.
 	compartmentRouter *compartments.TopicRouter
+	// compartmentQueryRouters returns the routers that find the read compartments of a query. Nil when
+	// compartments are disabled.
+	compartmentQueryRouters func() *compartments.EpochRouters
+	// maxReadCompartmentTenantMetadataLength is the maximum length of the tenant metadata of a push
+	// when compartments are enabled. It leaves room for the read compartment key-value pair.
+	maxReadCompartmentTenantMetadataLength int
 
 	// usageTrackerClient is the client that should be used to track per-tenant series and
 	// enforce max series limit in the distributor. This field is nil if usage-tracker
@@ -268,8 +276,8 @@ type KeepIdentifyingOTelResourceAttributesConfig interface {
 type Config struct {
 	PoolConfig PoolConfig `yaml:"pool"`
 
-	RetryConfig     RetryConfig     `yaml:"retry_after_header"`
-	HATrackerConfig HATrackerConfig `yaml:"ha_tracker"`
+	RetryConfig     retryafter.Config `yaml:"retry_after_header"`
+	HATrackerConfig HATrackerConfig   `yaml:"ha_tracker"`
 
 	MaxRecvMsgSize           int           `yaml:"max_recv_msg_size" category:"advanced"`
 	MaxOTLPRequestSize       int           `yaml:"max_otlp_request_size" category:"experimental"`
@@ -313,8 +321,8 @@ type Config struct {
 	DefaultLimits    InstanceLimits         `yaml:"instance_limits"`
 	InstanceLimitsFn func() *InstanceLimits `yaml:"-"`
 
-	// This allows downstream projects to wrap the distributor push function
-	// and access the deserialized write requests before/after they are pushed.
+	// PushWrappers allows downstream projects to wrap the distributor push function.
+	// Decoded data is valid only before calling next; copy any values needed afterwards.
 	// These functions will only receive samples that don't get dropped by HA deduplication.
 	PushWrappers []PushWrapper `yaml:"-"`
 
@@ -344,6 +352,8 @@ type Config struct {
 }
 
 // PushWrapper wraps around a push. It is similar to middleware.Interface.
+// Decoded request data may be released during next(). Copy any data needed after
+// next() returns, including strings backed by request buffers, before calling it.
 type PushWrapper func(next PushFunc) PushFunc
 
 // WithCleanup wraps the given pushWrapper function with automatic resource cleanup handling.
@@ -369,7 +379,7 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 	cfg.PoolConfig.RegisterFlags(f)
 	cfg.HATrackerConfig.RegisterFlags(f)
 	cfg.DistributorRing.RegisterFlags(f, logger)
-	cfg.RetryConfig.RegisterFlags(f)
+	cfg.RetryConfig.RegisterFlagsWithPrefix("distributor.retry-after-header.", f, true, "429/5xx errors")
 	cfg.UsageTrackerClient.RegisterFlagsWithPrefix("distributor.usage-tracker-client.", f)
 	cfg.ReactiveLimiter.RegisterFlagsWithPrefixAndRejectionFactors("distributor.reactive-limiter.", f, 1.0, 2.0)
 
@@ -844,7 +854,9 @@ func New(cfg Config, clientConfig ingester_client.Config, limits *validation.Ove
 			// Resolve the writer's Kafka address and credentials for this distributor's write compartment.
 			writerKafkaCfg = writerKafkaCfg.WriteCompartmentConfig(cfg.WriteCompartmentID)
 
-			d.compartmentRouter = compartments.NewTopicRouter(cfg.Compartments.Read.NumCompartments, cfg.IngestStorageConfig.KafkaConfig.Topic)
+			d.compartmentRouter = compartments.NewTopicRouter(cfg.Compartments.Read.NumCompartments, cfg.IngestStorageConfig.KafkaConfig.ReadCompartmentTopic)
+			d.compartmentQueryRouters = cfg.Compartments.QueryRouters()
+			d.maxReadCompartmentTenantMetadataLength = compartments.MaxTenantMetadataLength(cfg.Compartments.Read.NumCompartments)
 
 			d.queryIngesterCompartmentsHit = promauto.With(reg).NewHistogram(prometheus.HistogramOpts{
 				Name: "cortex_querier_compartments_hit_per_query",
@@ -1043,95 +1055,92 @@ func (d *Distributor) stopping(_ error) error {
 	return services.StopManagerAndAwaitStopped(context.Background(), d.subservices)
 }
 
-// validateSamples validates samples of a single timeseries and removes the ones with duplicated timestamps.
-// Returns an error explaining the first validation finding.
+// validateSamples removes invalid or duplicated samples from a single time
+// series, and records the removals in res. If res.Error() holds an error
+// afterwards, it explains the first invalid finding.
 // May alter timeseries data in-place.
-// The returned error MUST NOT retain label strings - they point into a gRPC buffer which is re-used.
-func (d *Distributor) validateSamples(now model.Time, ts *mimirpb.PreallocTimeseries, userID, group string, cfg sampleValidationConfig) error {
+func (v *writeRequestValidator) validateSamples(res *validationResult, now model.Time, ts *mimirpb.PreallocTimeseries) {
 	if len(ts.Samples) == 0 {
-		return nil
+		return
 	}
 
-	cat := d.costAttributionMgr.SampleTracker(userID)
-	if len(ts.Samples) == 1 {
-		delta := now - model.Time(ts.Samples[0].TimestampMs)
-		d.sampleDelay.WithLabelValues(userID).Observe(float64(delta) / 1000)
-		return validateSample(d.sampleValidationMetrics, now, cfg, userID, group, ts.Labels, ts.Samples[0], cat)
+	// Linear scan to assert whether the sample's timestamps are strictly ascending.
+	// We only have to check for duplicates if they aren't.
+	isAscending := true
+	for i := 0; i < len(ts.Samples)-1 && isAscending; i++ {
+		isAscending = ts.Samples[i+1].TimestampMs > ts.Samples[i].TimestampMs
 	}
 
-	timestamps := make(map[int64]struct{}, min(len(ts.Samples), 100))
 	currPos := 0
-	duplicatesFound := false
+	var timestamps map[int64]struct{}
+	if !isAscending {
+		timestamps = make(map[int64]struct{}, min(len(ts.Samples), 100))
+	}
 	for _, s := range ts.Samples {
-		if _, ok := timestamps[s.TimestampMs]; ok {
-			// A sample with the same timestamp has already been validated, so we skip it.
-			duplicatesFound = true
-			continue
+		if !isAscending {
+			if _, ok := timestamps[s.TimestampMs]; ok {
+				res.increment(reasonDuplicateTimestamp)
+				continue
+			}
+			timestamps[s.TimestampMs] = struct{}{}
 		}
-
-		timestamps[s.TimestampMs] = struct{}{}
-
 		delta := now - model.Time(s.TimestampMs)
-		d.sampleDelay.WithLabelValues(userID).Observe(float64(delta) / 1000)
+		v.sampleDelay.Observe(float64(delta) / 1000)
 
-		if err := validateSample(d.sampleValidationMetrics, now, cfg, userID, group, ts.Labels, s, cat); err != nil {
-			return err
+		if !validateSample(res, now, v.cfg.samples, ts.Labels, s) {
+			continue
 		}
 
 		ts.Samples[currPos] = s
 		currPos++
 	}
 
-	if duplicatesFound {
+	if currPos < len(ts.Samples) {
 		ts.Samples = ts.Samples[:currPos]
 		ts.SamplesUpdated()
 	}
-
-	return nil
 }
 
-// validateHistograms validates histograms of a single timeseries and removes the ones with duplicated timestamps.
-// Returns an error explaining the first validation finding.
+// validateHistograms removes invalid or duplicated histograms from a single time
+// series, and records the removals in res. If res.Error() holds an error
+// afterwards, it explains the first invalid finding.
 // May alter timeseries data in-place.
-// The returned error MUST NOT retain label strings - they point into a gRPC buffer which is re-used.
-func (d *Distributor) validateHistograms(now model.Time, ts *mimirpb.PreallocTimeseries, userID, group string, cfg sampleValidationConfig) error {
+func (v *writeRequestValidator) validateHistograms(res *validationResult, now model.Time, ts *mimirpb.PreallocTimeseries) {
 	if len(ts.Histograms) == 0 {
-		return nil
+		return
 	}
 
-	cat := d.costAttributionMgr.SampleTracker(userID)
-	if len(ts.Histograms) == 1 {
-		delta := now - model.Time(ts.Histograms[0].Timestamp)
-		d.sampleDelay.WithLabelValues(userID).Observe(float64(delta) / 1000)
-
-		updated, err := validateSampleHistogram(d.sampleValidationMetrics, now, cfg, userID, group, ts.Labels, &ts.Histograms[0], cat)
-		if err != nil {
-			return err
-		}
-		if updated {
-			ts.HistogramsUpdated()
-		}
-		return nil
+	// Linear scan to assert whether the histograms' timestamps are strictly ascending.
+	// We only have to check for duplicates if they aren't.
+	isAscending := true
+	for i := 0; i < len(ts.Histograms)-1 && isAscending; i++ {
+		isAscending = ts.Histograms[i+1].Timestamp > ts.Histograms[i].Timestamp
 	}
 
-	timestamps := make(map[int64]struct{}, min(len(ts.Histograms), 100))
 	currPos := 0
 	histogramsUpdated := false
+	var timestamps map[int64]struct{}
+	if !isAscending {
+		timestamps = make(map[int64]struct{}, min(len(ts.Histograms), 100))
+	}
 	for idx := range ts.Histograms {
-		if _, ok := timestamps[ts.Histograms[idx].Timestamp]; ok {
-			// A sample with the same timestamp has already been validated, so we skip it.
-			histogramsUpdated = true
-			continue
+		if !isAscending {
+			if _, ok := timestamps[ts.Histograms[idx].Timestamp]; ok {
+				// A sample with the same timestamp has already been validated, so we skip it.
+				res.increment(reasonDuplicateTimestamp)
+				histogramsUpdated = true
+				continue
+			}
+			timestamps[ts.Histograms[idx].Timestamp] = struct{}{}
 		}
 
-		timestamps[ts.Histograms[idx].Timestamp] = struct{}{}
-
 		delta := now - model.Time(ts.Histograms[idx].Timestamp)
-		d.sampleDelay.WithLabelValues(userID).Observe(float64(delta) / 1000)
+		v.sampleDelay.Observe(float64(delta) / 1000)
 
-		updated, err := validateSampleHistogram(d.sampleValidationMetrics, now, cfg, userID, group, ts.Labels, &ts.Histograms[idx], cat)
-		if err != nil {
-			return err
+		updated, valid := validateSampleHistogram(res, now, v.cfg.samples, ts.Labels, &ts.Histograms[idx])
+		if !valid {
+			histogramsUpdated = true
+			continue
 		}
 		histogramsUpdated = histogramsUpdated || updated
 
@@ -1143,20 +1152,18 @@ func (d *Distributor) validateHistograms(now model.Time, ts *mimirpb.PreallocTim
 		ts.Histograms = ts.Histograms[:currPos]
 		ts.HistogramsUpdated()
 	}
-
-	return nil
 }
 
 // validateExemplars validates exemplars of a single timeseries.
 // May alter timeseries data in-place.
-func (d *Distributor) validateExemplars(ts *mimirpb.PreallocTimeseries, userID string, minExemplarTS, maxExemplarTS int64) {
-	if d.limits.MaxGlobalExemplarsPerUser(userID) == 0 {
+func (v *writeRequestValidator) validateExemplars(ts *mimirpb.PreallocTimeseries) {
+	if v.maxGlobalExemplarsPerUser == 0 {
 		ts.ClearExemplars()
 		return
 	}
-	allowedExemplars := d.limits.MaxExemplarsPerSeriesPerRequest(userID)
+	allowedExemplars := v.maxExemplarsPerSeriesPerRequest
 	if allowedExemplars > 0 && len(ts.Exemplars) > allowedExemplars {
-		d.exemplarValidationMetrics.tooManyExemplars.WithLabelValues(userID).Add(float64(len(ts.Exemplars) - allowedExemplars))
+		v.exemplarMetrics.tooManyExemplars.WithLabelValues(v.userID).Add(float64(len(ts.Exemplars) - allowedExemplars))
 		ts.ResizeExemplars(allowedExemplars)
 	}
 
@@ -1164,13 +1171,13 @@ func (d *Distributor) validateExemplars(ts *mimirpb.PreallocTimeseries, userID s
 	isInOrder := true
 	for i := 0; i < len(ts.Exemplars); {
 		e := ts.Exemplars[i]
-		if err := validateExemplar(d.exemplarValidationMetrics, userID, ts.Labels, e); err != nil {
+		if err := validateExemplar(v.exemplarMetrics, v.userID, ts.Labels, e); err != nil {
 			// OTel sends empty exemplars by default which aren't useful and are discarded by TSDB, so let's just skip invalid ones and ingest the data we can instead of returning an error.
 			ts.DeleteExemplarByMovingLast(i)
 			// Don't increase index i. After moving the last exemplar to this index, we want to check it again.
 			continue
 		}
-		if !validateExemplarTimestamp(d.exemplarValidationMetrics, userID, minExemplarTS, maxExemplarTS, e) {
+		if !validateExemplarTimestamp(v.exemplarMetrics, v.userID, v.minExemplarTS, v.maxExemplarTS, e) {
 			ts.DeleteExemplarByMovingLast(i)
 			// Don't increase index i. After moving the last exemplar to this index, we want to check it again.
 			continue
@@ -1187,37 +1194,70 @@ func (d *Distributor) validateExemplars(ts *mimirpb.PreallocTimeseries, userID s
 	}
 }
 
-// Validates a single series from a write request.
-// May alter timeseries data in-place.
-// Returns an error explaining the first validation finding. Non-nil error means the timeseries should be removed from the request.
-// The returned error MUST NOT retain label strings - they point into a gRPC buffer which is re-used.
-// It uses the passed nowt time to observe the delay of sample timestamps.
-func (d *Distributor) validateSeries(nowt time.Time, ts *mimirpb.PreallocTimeseries, userID, group string, cfg validationConfig, skipLabelValidation, skipLabelCountValidation bool, minExemplarTS, maxExemplarTS int64, valueTooLongSummaries *labelValueTooLongSummaries) error {
-	cat := d.costAttributionMgr.SampleTracker(userID)
+// writeRequestValidator validates the series of a single write request.
+//
+// Series can't be validated in isolation, only in the context of their whole write request:
+// validation may replace label values, and in a RW v2 request the series that reference
+// the same symbol share its bytes, so they must all get the same replacement.
+// Use a new writeRequestValidator for each request, and validate all its series with it.
+type writeRequestValidator struct {
+	userID                          string
+	now                             time.Time
+	cfg                             validationConfig
+	skipLabelValidation             bool
+	skipLabelCountValidation        bool
+	minExemplarTS                   int64
+	maxExemplarTS                   int64
+	maxGlobalExemplarsPerUser       int
+	maxExemplarsPerSeriesPerRequest int
+	sampleDelay                     prometheus.Observer
+	exemplarMetrics                 *exemplarValidationMetrics
 
-	if err := validateLabels(d.sampleValidationMetrics, cfg.labels, userID, group, ts.Labels, skipLabelValidation, skipLabelCountValidation, cat, nowt, valueTooLongSummaries); err != nil {
-		return err
+	valueTooLongSummaries labelValueTooLongSummaries
+	// valueTooLongReplacements keys reference the request buffer, so the validator must not outlive the request.
+	valueTooLongReplacements map[mimirpb.UnsafeMutableString]string
+}
+
+func (d *Distributor) newWriteRequestValidator(userID string, now time.Time, cfg validationConfig, skipLabelValidation, skipLabelCountValidation bool, minExemplarTS, maxExemplarTS int64) *writeRequestValidator {
+	return &writeRequestValidator{
+		userID:                          userID,
+		now:                             now,
+		cfg:                             cfg,
+		skipLabelValidation:             skipLabelValidation,
+		skipLabelCountValidation:        skipLabelCountValidation,
+		minExemplarTS:                   minExemplarTS,
+		maxExemplarTS:                   maxExemplarTS,
+		maxGlobalExemplarsPerUser:       d.limits.MaxGlobalExemplarsPerUser(userID),
+		maxExemplarsPerSeriesPerRequest: d.limits.MaxExemplarsPerSeriesPerRequest(userID),
+		sampleDelay:                     d.sampleDelay.WithLabelValues(userID),
+		exemplarMetrics:                 d.exemplarValidationMetrics,
 	}
+}
 
-	now := model.TimeFromUnixNano(nowt.UnixNano())
+// validateSeries removes invalid or duplicated samples and histograms from a
+// single time series, and records the removals in res. If res.Error() holds an
+// error afterwards, it explains the first validation finding. Returns true if
+// the entire series is considered valid. May alter timeseries data in-place.
+func (v *writeRequestValidator) validateSeries(res *validationResult, ts *mimirpb.PreallocTimeseries) (valid bool) {
 	totalSamplesAndHistograms := len(ts.Samples) + len(ts.Histograms)
-
-	if err := d.validateSamples(now, ts, userID, group, cfg.samples); err != nil {
-		return err
+	if !v.validateLabels(res, ts.Labels, totalSamplesAndHistograms) {
+		// The whole timeseries is invalid, all of its samples are rejected: drop them.
+		ts.Samples = ts.Samples[:0]
+		ts.Histograms = ts.Histograms[:0]
+		return false
 	}
 
-	if err := d.validateHistograms(now, ts, userID, group, cfg.samples); err != nil {
-		return err
+	now := model.TimeFromUnixNano(v.now.UnixNano())
+	v.validateSamples(res, now, ts)
+	v.validateHistograms(res, now, ts)
+	if res.rejectedSamples > 0 && len(ts.Samples)+len(ts.Histograms) == 0 {
+		// The series is empty, as a result of validation. The
+		// prePushValidationMiddleware will remove it from the push request, hence, there
+		// is no point in validating its exemplars.
+		return false
 	}
-
-	d.validateExemplars(ts, userID, minExemplarTS, maxExemplarTS)
-
-	deduplicatedSamplesAndHistograms := totalSamplesAndHistograms - len(ts.Samples) - len(ts.Histograms)
-	if deduplicatedSamplesAndHistograms > 0 {
-		d.sampleValidationMetrics.duplicateTimestamp.WithLabelValues(userID, group).Add(float64(deduplicatedSamplesAndHistograms))
-	}
-
-	return nil
+	v.validateExemplars(ts)
+	return true
 }
 
 // wrapPushWithMiddlewares returns push function wrapped in all Distributor's middlewares.
@@ -1346,19 +1386,9 @@ func (d *Distributor) prePushSortAndFilterMiddleware(next PushFunc) PushFunc {
 	})
 }
 
-// prePushMergeSeenKey identifies a merge candidate by label-set hash and created
-// timestamp. The created timestamp is part of the key, not just of the equality
-// check, because a client can send many objects that share a label set but carry
-// distinct created timestamps: keying on the hash alone would funnel all of them
-// into one bucket and make the overflow scan below quadratic in their count.
-type prePushMergeSeenKey struct {
-	labelsHash       uint64
-	createdTimestamp int64
-}
-
-// prePushMergeSeenEntry tracks, for one prePushMergeSeenKey, the indexes of the
-// already-kept timeseries with that key. more is nil on the happy path and grows
-// only on a NonStableHash collision between different label sets.
+// prePushMergeSeenEntry tracks, for one label-set hash, the index of the latest
+// kept timeseries of each label set with that hash. more is nil on the happy path
+// and grows only on a NonStableHash collision between different label sets.
 type prePushMergeSeenEntry struct {
 	index int
 	more  []int
@@ -1366,7 +1396,7 @@ type prePushMergeSeenEntry struct {
 
 const (
 	// prePushMergeMaxCollisionCandidates bounds how many distinct label sets are
-	// tracked, and therefore compared, per prePushMergeSeenKey bucket. It counts
+	// tracked, and therefore compared, per label-set hash bucket. It counts
 	// the whole bucket: one primary index plus at most
 	// prePushMergeMaxCollisionCandidates-1 overflow indexes. NonStableHash is not
 	// collision resistant, and its name\xffvalue\xff encoding is ambiguous for
@@ -1396,14 +1426,14 @@ const (
 // prePushMergeMiddleware allocation-free on the no-duplicate happy path. It is a
 // pointer so that tests can substitute a pool they control.
 var prePushMergeSeenPool = &sync.Pool{
-	New: func() any { return make(map[prePushMergeSeenKey]prePushMergeSeenEntry) },
+	New: func() any { return make(map[uint64]prePushMergeSeenEntry) },
 }
 
 // reusePrePushMergeSeen returns seen to prePushMergeSeenPool, unless the request
 // that just used it grew it past prePushMergeMaxPooledSeenEntries. Maps in the
 // pool are always empty: this clears them on the way in rather than on the way
 // out, so no request ever pays to clear capacity that a larger one left behind.
-func reusePrePushMergeSeen(seen map[prePushMergeSeenKey]prePushMergeSeenEntry) {
+func reusePrePushMergeSeen(seen map[uint64]prePushMergeSeenEntry) {
 	if len(seen) > prePushMergeMaxPooledSeenEntries {
 		return
 	}
@@ -1420,13 +1450,21 @@ func reusePrePushMergeSeen(seen map[prePushMergeSeenKey]prePushMergeSeenEntry) {
 // silently dropped without incrementing cortex_discarded_samples_total (issue
 // #15550).
 //
-// The created timestamp is part of the merge identity because it drives
-// per-object created-timestamp zero-sample ingestion at the ingester: OTLP
-// created-timestamp handling emits one object per distinct created timestamp for
-// a label set, and each must reach the ingester separately to inject its own
-// zero sample. After this middleware, each (label set, created timestamp) pair
-// appears in at most one timeseries object, and the existing within-timeseries
-// dedup then handles any timestamp collisions that result from the merge.
+// The ingester appends samples in the order of the objects in the request, so a
+// timeseries object merges only into the latest kept object of its label set,
+// which never reorders the samples of the label set. The merge also requires:
+//   - The same created timestamp, because it drives per-object created-timestamp
+//     zero-sample ingestion at the ingester: OTLP created-timestamp handling emits
+//     one object per distinct created timestamp for a label set, and each must
+//     reach the ingester separately to inject its own zero sample.
+//   - Not having float samples in one object and histograms in the other. This
+//     follows the Remote-Write 2.0 specification, which requires a separate
+//     TimeSeries for float and histogram samples of the same series:
+//     https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/#samples-and-histogram-samples
+//
+// When an object can't be merged, it becomes the merge target of its label set
+// instead. The existing within-timeseries dedup then handles any timestamp
+// collisions that result from the merges.
 //
 // The merge is opt-in per tenant, gated behind the experimental
 // -distributor.merge-duplicate-timeseries flag. When it is disabled the
@@ -1447,19 +1485,21 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 			return next(ctx, pushReq)
 		}
 
-		// seen maps a (label-set hash, created timestamp) key to the indexes of the
-		// already-kept timeseries with that key. Almost always a key maps to a single
-		// index, so the happy path stores just that index and allocates nothing extra.
-		// When several kept series share a key (a NonStableHash collision between
-		// different label sets), the remaining indexes are tracked in more
-		// (allocated only then) up to prePushMergeMaxCollisionCandidates per key, so
-		// every distinct label set is still deduplicated independently.
+		// seen maps a label-set hash to the index of the latest kept timeseries of
+		// each label set with that hash. Almost always a hash maps to a single label
+		// set, so the happy path stores just that index and allocates nothing extra.
+		// When several label sets share a hash (a NonStableHash collision), the
+		// remaining indexes are tracked in more (allocated only then) up to
+		// prePushMergeMaxCollisionCandidates per hash, so every distinct label set
+		// is still deduplicated independently. A label set occupies one slot no
+		// matter how many objects or created timestamps it has, because a new kept
+		// object of the label set replaces the earlier one in its slot.
 		//
 		// The map is pooled and reused across requests because this runs on the
 		// distributor's hottest path: a fresh map per push would allocate one bucket
 		// (and its overflow buckets) for every series even when nothing is merged.
 		// Maps in the pool are always empty, so there is nothing to clear here.
-		seen := prePushMergeSeenPool.Get().(map[prePushMergeSeenKey]prePushMergeSeenEntry)
+		seen := prePushMergeSeenPool.Get().(map[uint64]prePushMergeSeenEntry)
 		defer reusePrePushMergeSeen(seen)
 
 		// Surviving timeseries are compacted towards the front of req.Timeseries as
@@ -1474,31 +1514,29 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 
 		for tsIdx := 0; tsIdx < len(req.Timeseries); tsIdx++ {
 			ts := req.Timeseries[tsIdx]
-			key := prePushMergeSeenKey{
-				labelsHash:       mimirpb.NonStableHash(ts.Labels),
-				createdTimestamp: ts.CreatedTimestamp,
-			}
+			key := mimirpb.NonStableHash(ts.Labels)
 
-			// A later timeseries merges into a kept one only when their label sets
-			// match. The created timestamp is part of the series' ingestion identity
-			// too, but it is already part of the key, so only the labels are compared
-			// here. Check the first index and then any collision overflow.
+			// Find the latest kept timeseries with the same label set. Check the
+			// first index and then any collision overflow. match points at the
+			// bucket slot of the matching kept timeseries, so that the slot can be
+			// redirected below.
 			e, exists := seen[key]
-			firstIdx := -1
+			var match *int
 			if exists {
 				if slices.Equal(req.Timeseries[e.index].Labels, ts.Labels) {
-					firstIdx = e.index
+					match = &e.index
 				} else {
-					for _, candidate := range e.more {
-						if slices.Equal(req.Timeseries[candidate].Labels, ts.Labels) {
-							firstIdx = candidate
+					for i := range e.more {
+						if slices.Equal(req.Timeseries[e.more[i]].Labels, ts.Labels) {
+							match = &e.more[i]
 							break
 						}
 					}
 				}
 			}
 
-			if firstIdx < 0 {
+			switch {
+			case match == nil:
 				// Keep this timeseries: either the key is new, or its label set
 				// collided under NonStableHash with kept ones without matching any of
 				// them. Record its compacted index so its own later duplicates still
@@ -1512,31 +1550,64 @@ func (d *Distributor) prePushMergeMiddleware(next PushFunc) PushFunc {
 					e.more = append(e.more, kept)
 					seen[key] = e
 				}
-				req.Timeseries[kept] = ts
-				kept++
+
+			// The created timestamp is part of the series' ingestion identity, so
+			// objects with different created timestamps are never merged.
+			//
+			// The ingester appends all float samples of a timeseries before its
+			// histograms, so merging a float timeseries with a histogram one could
+			// reorder the samples and make the ingester drop them as out of order.
+			// For example, a histogram followed by a float staleness marker would
+			// have the staleness marker appended first. A timeseries with only
+			// exemplars doesn't move any samples, so it still merges, even with a
+			// timeseries that has both floats and histograms.
+			case req.Timeseries[*match].CreatedTimestamp != ts.CreatedTimestamp ||
+				(len(req.Timeseries[*match].Samples) > 0 && len(ts.Histograms) > 0) ||
+				(len(req.Timeseries[*match].Histograms) > 0 && len(ts.Samples) > 0):
+				// Keep this timeseries as the client sent it, and make it the merge
+				// target for its later duplicates instead of the earlier one. Merging
+				// a later duplicate into the earlier one would move its samples before
+				// the samples of this one.
+				*match = kept
+				seen[key] = e
+
+			default:
+				// Merge samples, histograms and exemplars from the later timeseries into
+				// the kept one. The created timestamp is identical, so it needs no
+				// reconciliation.
+				targetIdx := *match
+				req.Timeseries[targetIdx].Samples = append(req.Timeseries[targetIdx].Samples, ts.Samples...)
+				req.Timeseries[targetIdx].Histograms = append(req.Timeseries[targetIdx].Histograms, ts.Histograms...)
+				req.Timeseries[targetIdx].Exemplars = append(req.Timeseries[targetIdx].Exemplars, ts.Exemplars...)
+				// Invalidate the marshal cache after merging — without this,
+				// Size()/Marshal() return stale pre-merge bytes and drop the
+				// merged histograms/exemplars.
+				req.Timeseries[targetIdx].SamplesUpdated()
+
+				// Nil out slices that were shallow-copied into the surviving timeseries
+				// BEFORE returning the source to the pool. Without this, the pool can
+				// reuse the source's backing arrays while the surviving timeseries still
+				// references them, corrupting histogram/exemplar data under concurrent
+				// pool reuse.
+				req.Timeseries[tsIdx].Samples = nil
+				req.Timeseries[tsIdx].Histograms = nil
+				req.Timeseries[tsIdx].Exemplars = nil
+				mimirpb.ReusePreallocTimeseries(&req.Timeseries[tsIdx])
+				// Clear the vacated slot, so the pooled slice doesn't keep references
+				// to its former contents.
+				req.Timeseries[tsIdx] = mimirpb.PreallocTimeseries{}
 				continue
 			}
 
-			// Merge samples, histograms and exemplars from the later timeseries into
-			// the first. The created timestamp is identical by construction, so it
-			// needs no reconciliation.
-			req.Timeseries[firstIdx].Samples = append(req.Timeseries[firstIdx].Samples, ts.Samples...)
-			req.Timeseries[firstIdx].Histograms = append(req.Timeseries[firstIdx].Histograms, ts.Histograms...)
-			req.Timeseries[firstIdx].Exemplars = append(req.Timeseries[firstIdx].Exemplars, ts.Exemplars...)
-			// Invalidate the marshal cache after merging — without this,
-			// Size()/Marshal() return stale pre-merge bytes and drop the
-			// merged histograms/exemplars.
-			req.Timeseries[firstIdx].SamplesUpdated()
-
-			// Nil out slices that were shallow-copied into the surviving timeseries
-			// BEFORE returning the source to the pool. Without this, the pool can
-			// reuse the source's backing arrays while the surviving timeseries still
-			// references them, corrupting histogram/exemplar data under concurrent
-			// pool reuse.
-			req.Timeseries[tsIdx].Samples = nil
-			req.Timeseries[tsIdx].Histograms = nil
-			req.Timeseries[tsIdx].Exemplars = nil
-			mimirpb.ReusePreallocTimeseries(&req.Timeseries[tsIdx])
+			req.Timeseries[kept] = ts
+			// Clear the vacated slot, so the pooled slice doesn't keep references
+			// to its former contents. The slot is only vacated if the timeseries
+			// moved, and its contents now belong to the kept slot, so they must not
+			// be returned to the pools.
+			if kept != tsIdx {
+				req.Timeseries[tsIdx] = mimirpb.PreallocTimeseries{}
+			}
+			kept++
 		}
 
 		req.Timeseries = req.Timeseries[:kept]
@@ -1555,6 +1626,10 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 		userID, md, err := tenant.ExtractWithMetadata(ctx)
 		if err != nil {
 			return err
+		}
+		// Reject the push if we exceed the metadata length limit.
+		if length := len(md.Encode()); d.compartmentRouter != nil && d.usageTrackerClient != nil && length > d.maxReadCompartmentTenantMetadataLength {
+			return newTenantMetadataTooLongError(length, d.maxReadCompartmentTenantMetadataLength)
 		}
 
 		limitsKey := md.WithTenant(userID)
@@ -1610,17 +1685,15 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 		countDroppedNativeHistograms := !d.limits.NativeHistogramsIngestionEnabled(userID)
 		var droppedNativeHistograms int
 
-		var firstPartialErr error
-		// firstValidationErr holds the first encountered series validation error.
-		// It is kept separately from firstPartialErr (which may also hold a metadata-validation error)
-		// so we can build a soft validationError when the request is partially accepted.
-		var firstValidationErr error
 		var rejectedSamplesCount int64
+		var seriesRes validationResult
 		var removeIndexes []int
 		totalSamples, totalExemplars := 0, 0
 		const maxMetricsWithDeduplicatedSamplesToTrace = 10
 		var dedupedPerUnsafeMetricName map[string]int
-		var valueTooLongSummaries labelValueTooLongSummaries
+		skipLabelValidation := d.cfg.SkipLabelValidation || req.GetSkipLabelValidation()
+		skipLabelCountValidation := d.cfg.SkipLabelCountValidation || req.GetSkipLabelCountValidation()
+		validator := d.newWriteRequestValidator(userID, now, cfg, skipLabelValidation, skipLabelCountValidation, minExemplarTS, maxExemplarTS)
 
 		for tsIdx, ts := range req.Timeseries {
 			totalSamples += len(ts.Samples)
@@ -1632,32 +1705,23 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 
 			d.labelsHistogram.Observe(float64(len(ts.Labels)))
 
-			skipLabelValidation := d.cfg.SkipLabelValidation || req.GetSkipLabelValidation()
-			skipLabelCountValidation := d.cfg.SkipLabelCountValidation || req.GetSkipLabelCountValidation()
-
 			// Note that validateSeries may drop some data in ts.
-			rawSamples := len(ts.Samples)
-			rawHistograms := len(ts.Histograms)
-			validationErr := d.validateSeries(now, &req.Timeseries[tsIdx], userID, pushReq.group, cfg, skipLabelValidation, skipLabelCountValidation, minExemplarTS, maxExemplarTS, &valueTooLongSummaries)
+			seriesRes.resetCounters()
+			valid := validator.validateSeries(&seriesRes, &req.Timeseries[tsIdx])
+			d.sampleValidationMetrics.update(seriesRes.discardedSamplesByReason, userID, pushReq.group)
+			d.updateCostAttribution(ts.Labels, userID, seriesRes.discardedSamplesByReason, now)
+			rejectedSamplesCount += int64(seriesRes.rejectedSamples)
 
 			if countDroppedNativeHistograms {
 				droppedNativeHistograms += len(ts.Histograms)
 			}
 
-			// Errors in validation are considered non-fatal, as one series in a request may contain
-			// invalid data but all the remaining series could be perfectly valid.
-			if validationErr != nil {
-				if firstPartialErr == nil {
-					// The series are never retained by validationErr. This is guaranteed by the way the latter is built.
-					firstPartialErr = newValidationError(validationErr)
-					firstValidationErr = validationErr
-				}
-				rejectedSamplesCount += int64(rawSamples + rawHistograms)
+			if !valid {
 				removeIndexes = append(removeIndexes, tsIdx)
 				continue
 			}
 
-			dedupedSamplesAndHistograms := (rawSamples - len(ts.Samples)) + (rawHistograms - len(ts.Histograms))
+			dedupedSamplesAndHistograms := int(seriesRes.discardedSamplesByReason[reasonDuplicateTimestamp])
 			if dedupedSamplesAndHistograms > 0 {
 				if dedupedPerUnsafeMetricName == nil {
 					dedupedPerUnsafeMetricName = make(map[string]int, maxMetricsWithDeduplicatedSamplesToTrace)
@@ -1700,7 +1764,7 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 			d.droppedNativeHistograms.WithLabelValues(userID).Add(float64(droppedNativeHistograms))
 		}
 
-		d.logLabelValueTooLongSummaries(userID, valueTooLongSummaries)
+		d.logLabelValueTooLongSummaries(userID, validator.valueTooLongSummaries)
 
 		d.incomingSamplesPerRequest.WithLabelValues(userID).Observe(float64(totalSamples))
 		d.incomingExemplarsPerRequest.WithLabelValues(userID).Observe(float64(totalExemplars))
@@ -1713,11 +1777,13 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 			removeIndexes = removeIndexes[:0]
 		}
 
+		// firstMetadataErr is the first metadata validation error of the request.
+		var firstMetadataErr error
 		for mIdx, m := range req.Metadata {
 			if validationErr := cleanAndValidateMetadata(d.metadataValidationMetrics, cfg.metadata, userID, m); validationErr != nil {
-				if firstPartialErr == nil {
+				if firstMetadataErr == nil {
 					// The series are never retained by validationErr. This is guaranteed by the way the latter is built.
-					firstPartialErr = newValidationError(validationErr)
+					firstMetadataErr = validationErr
 				}
 
 				removeIndexes = append(removeIndexes, mIdx)
@@ -1731,7 +1797,7 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 		}
 
 		if validatedSamples == 0 && validatedMetadata == 0 {
-			return firstPartialErr
+			return firstValidationError(seriesRes.Error(), firstMetadataErr)
 		}
 
 		totalN := validatedSamples + validatedExemplars + validatedMetadata
@@ -1784,12 +1850,22 @@ func (d *Distributor) prePushValidationMiddleware(next PushFunc) PushFunc {
 			return err
 		}
 
-		if firstValidationErr != nil && validatedSamples > 0 {
-			return newSoftValidationError(firstValidationErr, rejectedSamplesCount)
+		if seriesRes.Error() != nil && validatedSamples > 0 {
+			return newSoftValidationError(seriesRes.Error(), rejectedSamplesCount)
 		}
 
-		return firstPartialErr
+		return firstValidationError(seriesRes.Error(), firstMetadataErr)
 	})
+}
+
+// firstValidationError returns the first non-nil item of errs as a validation error.
+func firstValidationError(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return newValidationError(err)
+		}
+	}
+	return nil
 }
 
 func (d *Distributor) logLabelValueTooLongSummaries(userID string, valueTooLongSummaries labelValueTooLongSummaries) {
@@ -1869,39 +1945,46 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 
 		// Track the series and check if anyone should be rejected because over the limit.
 		// For users that are far from their limits, we can do this asynchronously.
-		if d.usageTrackerClient.CanTrackAsync(limitsKey) {
-			// User is far from limit.
-			// We can perform the track call in parallel with the metrics ingestion hoping that no series would be rejected.
-
-			d.asyncUsageTrackerCalls.WithLabelValues(userID).Inc()
-
-			if d.cfg.UsageTrackerClient.UseBatchedTracking {
-				if err := d.usageTrackerClient.TrackSeriesAsync(ctx, limitsKey, seriesHashes); err != nil {
-					level.Error(d.log).Log("msg", "failed to track series asynchronously", "err", err, "user", limitsKey, "series", len(seriesHashes))
-				}
-			} else {
-				cleanup := d.parallelUsageTrackerClientTrackSeriesCall(ctx, limitsKey, userID, seriesHashes)
-				pushReq.AddCleanup(cleanup)
-			}
-
-			return next(ctx, pushReq)
+		var (
+			trackedAsync   bool
+			rejectedHashes []uint64
+		)
+		if d.compartmentRouter == nil {
+			trackedAsync, rejectedHashes, err = d.trackTenantSeries(ctx, limitsKey, seriesHashes)
+		} else {
+			seriesHashesByReadCompartment := groupSeriesHashesByReadCompartment(d.compartmentRouter, d.cfg.Compartments, userID, metadata, req.Timeseries, seriesHashes)
+			trackedAsync, rejectedHashes, err = d.trackReadCompartmentSeries(ctx, seriesHashesByReadCompartment)
 		}
-
-		// User is close to limit, track synchronously.
-		rejectedHashes, err := d.usageTrackerClient.TrackSeries(ctx, limitsKey, seriesHashes)
 		if err != nil {
 			return errors.Wrap(err, "failed to enforce max series limit")
 		}
 
-		var discardedSamples int
+		if trackedAsync {
+			// User is far from limit.
+			// We can perform the track call in parallel with the metrics ingestion hoping that no series would be rejected.
+			d.asyncUsageTrackerCalls.WithLabelValues(userID).Inc()
+			return next(ctx, pushReq)
+		}
+
+		// User is close to limit, the series were tracked synchronously.
+		var (
+			discardedSamples       int
+			activeSeriesLimitedErr error
+		)
 		if len(rejectedHashes) > 0 {
 			discardedSamples = filterOutRejectedSeries(req, seriesHashes, rejectedHashes)
 			d.discardedSamplesPerUserSeriesLimit.WithLabelValues(userID, pushReq.group).Add(float64(discardedSamples))
+
+			if d.compartmentRouter != nil {
+				activeSeriesLimitedErr = newActiveSeriesLimitedInReadCompartmentsError(totalTimeseries, len(rejectedHashes), d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedSamples))
+			} else {
+				activeSeriesLimitedErr = newActiveSeriesLimitedError(totalTimeseries, len(rejectedHashes), d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedSamples))
+			}
 		}
 
 		if len(req.Timeseries) == 0 {
 			// All series have been rejected, no need to talk to ingesters.
-			return newActiveSeriesLimitedError(totalTimeseries, len(rejectedHashes), d.limits.MaxActiveOrGlobalSeriesPerUser(limitsKey), d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedSamples))
+			return activeSeriesLimitedErr
 		}
 
 		// If there's an error coming from the ingesters, prioritize that one.
@@ -1919,49 +2002,57 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 			return err
 		}
 
-		if len(rejectedHashes) > 0 {
-			return newActiveSeriesLimitedError(totalTimeseries, len(rejectedHashes), d.limits.MaxActiveOrGlobalSeriesPerUser(limitsKey), d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedSamples))
-		}
-
-		return nil
+		return activeSeriesLimitedErr
 	})
 }
 
-func (d *Distributor) parallelUsageTrackerClientTrackSeriesCall(ctx context.Context, limitsKey, userID string, seriesHashes []uint64) func() {
-	done := make(chan struct{}, 1)
-	t0 := time.Now()
-	asyncTrackingCtx, cancelAsyncTracking := context.WithCancelCause(ctx)
-	go func() {
-		defer close(done)
-		rejected, err := d.usageTrackerClient.TrackSeries(asyncTrackingCtx, limitsKey, seriesHashes)
-		if err != nil {
-			level.Error(d.log).Log("msg", "failed to track series asynchronously", "err", err, "user", limitsKey, "series", len(seriesHashes))
-		}
-		if len(rejected) > 0 {
-			level.Warn(d.log).Log("msg", "ingested some series that should have been rejected, because they were tracked asynchronously", "user", limitsKey, "rejected", len(rejected))
-			d.asyncUsageTrackerCallsWithRejectedSeries.WithLabelValues(userID).Inc()
-		}
-	}()
+// trackTenantSeries tracks seriesHashes for limitsKey. When the usage-tracker client allows
+// asynchronous tracking, it does not wait for the result and returns trackedAsync true. Otherwise it
+// returns the rejected hashes.
+func (d *Distributor) trackTenantSeries(ctx context.Context, limitsKey string, seriesHashes []uint64) (trackedAsync bool, rejectedHashes []uint64, err error) {
+	if d.usageTrackerClient.CanTrackAsync(limitsKey) {
+		d.trackSeriesAsync(ctx, limitsKey, seriesHashes)
+		return true, nil, nil
+	}
+	rejectedHashes, err = d.usageTrackerClient.TrackSeries(ctx, limitsKey, seriesHashes)
+	return false, rejectedHashes, err
+}
 
-	// Add a cleanup function that will wait for the async tracking to complete.
-	return func() {
-		defer cancelAsyncTracking(nil)
-
-		tCleanup := time.Now()
-		select {
-		case <-done:
-			// No need to wait.
-			return
-		default:
+// trackReadCompartmentSeries tracks the series of each read compartment in
+// seriesHashesByReadCompartment. When the usage-tracker client allows asynchronous tracking for all
+// read compartments, it does not wait for the results and returns trackedAsync true. Otherwise it
+// tracks all read compartments in one synchronous call so they share the same per-partition sync
+// batches. Then it returns the rejected hashes of all read compartments.
+func (d *Distributor) trackReadCompartmentSeries(ctx context.Context, seriesHashesByReadCompartment []usagetrackerclient.UserSeries) (trackedAsync bool, rejectedHashes []uint64, err error) {
+	canTrackAsync := true
+	for _, seriesHashes := range seriesHashesByReadCompartment {
+		if !d.usageTrackerClient.CanTrackAsync(seriesHashes.UserID) {
+			canTrackAsync = false
+			break
 		}
-
-		select {
-		case <-done:
-			level.Info(d.log).Log("msg", "async tracking call took longer than ingestion", "user", limitsKey, "series", len(seriesHashes), "tracking_time", time.Since(t0), "time_since_cleanup", time.Since(tCleanup))
-		case <-time.After(d.cfg.UsageTrackerClient.MaxTimeToWaitForAsyncTrackingResponseAfterIngestion):
-			level.Warn(d.log).Log("msg", "async tracking call took too long, canceling", "user", limitsKey, "series", len(seriesHashes), "tracking_time", time.Since(t0), "time_since_cleanup", time.Since(tCleanup))
-			cancelAsyncTracking(errors.New("async tracking call took too long"))
+	}
+	if canTrackAsync {
+		for _, seriesHashes := range seriesHashesByReadCompartment {
+			d.trackSeriesAsync(ctx, seriesHashes.UserID, seriesHashes.Series)
 		}
+		return true, nil, nil
+	}
+
+	rejected, err := d.usageTrackerClient.TrackSeriesMulti(ctx, seriesHashesByReadCompartment)
+	if err != nil {
+		return false, nil, err
+	}
+
+	for _, hashes := range rejected {
+		rejectedHashes = append(rejectedHashes, hashes...)
+	}
+	return false, rejectedHashes, nil
+}
+
+// trackSeriesAsync tracks seriesHashes for usageTrackerUserID. It does not wait for the result.
+func (d *Distributor) trackSeriesAsync(ctx context.Context, usageTrackerUserID string, seriesHashes []uint64) {
+	if err := d.usageTrackerClient.TrackSeriesAsync(ctx, usageTrackerUserID, seriesHashes); err != nil {
+		level.Error(d.log).Log("msg", "failed to track series asynchronously", "err", err, "user", usageTrackerUserID, "series", len(seriesHashes))
 	}
 }
 
@@ -2326,10 +2417,12 @@ func (d *Distributor) limitsMiddleware(next PushFunc) PushFunc {
 // Push is gRPC method registered as client.IngesterServer and distributor.DistributorServer.
 func (d *Distributor) Push(ctx context.Context, req *mimirpb.WriteRequest) (*mimirpb.WriteResponse, error) {
 	pushReq := NewParsedRequest(req, req.Size())
-	pushReq.AddCleanup(func() {
+	pushReq.requestCleanup = func() {
 		req.FreeBuffer()
 		mimirpb.ReuseSlice(req.Timeseries)
-	})
+		req.Timeseries = nil
+	}
+	pushReq.AddCleanup(pushReq.releaseWriteRequest)
 
 	pushErr := d.PushWithMiddlewares(ctx, pushReq)
 	if pushErr == nil {
@@ -2352,6 +2445,7 @@ func (d *Distributor) handlePushError(pushErr error) error {
 }
 
 // push takes a write request and distributes it to ingesters using the ring.
+// Wrappers must finish using decoded data before next(); backend writes may release it.
 // Strings in pushReq may be pointers into the gRPC buffer which will be reused, so must be copied if retained.
 // push does not check limits like ingestion rate and inflight requests.
 // These limits are checked either by Push gRPC method (when invoked via gRPC) or limitsMiddleware (when invoked via HTTP)
@@ -2410,12 +2504,11 @@ func (d *Distributor) push(ctx context.Context, pushReq *Request) error {
 		ingestersSubring = d.ingestersRing.ShuffleShard(userID, d.limits.IngestionTenantShardSize(userID))
 	}
 
-	// we must not re-use buffers now until all writes to backends (e.g. ingesters) have completed, which can happen
-	// even after this function returns. For this reason, it's unsafe to cleanup in the defer and we'll do the cleanup
-	// once all backend requests have completed (see cleanup function passed to sendWriteRequestToBackends()).
+	// Completion cleanup must wait for all backends, including ingester requests
+	// that may outlive this call. Ingest storage can release decoded data earlier.
 	cleanupInDefer = false
 
-	return d.sendWriteRequestToBackends(ctx, userID, req, ingestersSubring, partitionSubrings, pushReq.CleanUp)
+	return d.sendWriteRequestToBackends(ctx, userID, req, ingestersSubring, partitionSubrings, pushReq.releaseWriteRequest, pushReq.CleanUp)
 }
 
 // sendWriteRequestToBackends sends the input req data to backends. The backends could be:
@@ -2423,7 +2516,8 @@ func (d *Distributor) push(ctx context.Context, pushReq *Request) error {
 // - Ingest storage partitions, when partitionSubrings is not empty (one subring per read compartment)
 //
 // The input cleanup function is guaranteed to be called after all requests to all backends have completed.
-func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID string, req *mimirpb.WriteRequest, ingestersSubring ring.DoBatchRing, partitionSubrings []*ring.ActivePartitionBatchRing, cleanup func()) error {
+// When ingest storage is the only backend, releaseRequest is called once req has been serialized.
+func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID string, req *mimirpb.WriteRequest, ingestersSubring ring.DoBatchRing, partitionSubrings []*ring.ActivePartitionBatchRing, releaseRequest, cleanup func()) error {
 	var (
 		wg            = sync.WaitGroup{}
 		partitionsErr error
@@ -2494,12 +2588,12 @@ func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID s
 
 	if ingestersSubring == nil {
 		if d.cfg.Compartments.Enabled {
-			return d.sendWriteRequestToCompartments(ctx, tenantID, partitionSubrings, req, partitionsRequestContext, batchOptions.Cleanup)
+			return d.sendWriteRequestToCompartments(ctx, tenantID, partitionSubrings, req, partitionsRequestContext, releaseRequest, batchOptions.Cleanup)
 		}
 
 		// When compartments are disabled, New() guarantees there is exactly one partition ring.
 		keys, initialMetadataIndex := getSeriesAndMetadataTokens(tenantID, req)
-		return d.sendWriteRequestToPartitions(ctx, tenantID, partitionSubrings[0], req, keys, initialMetadataIndex, partitionsRequestContext, batchOptions.Cleanup)
+		return d.sendWriteRequestToPartitions(ctx, tenantID, partitionSubrings[0], req, keys, initialMetadataIndex, partitionsRequestContext, releaseRequest, batchOptions.Cleanup)
 	}
 
 	// Dual-write to ingesters and partitions. Compartments are never enabled here: config validation
@@ -2526,7 +2620,8 @@ func (d *Distributor) sendWriteRequestToBackends(ctx context.Context, tenantID s
 	go func() {
 		defer wg.Done()
 
-		partitionsErr = d.sendWriteRequestToPartitions(ctx, tenantID, partitionSubrings[0], req, keys, initialMetadataIndex, partitionsRequestContext, batchOptions.Cleanup)
+		// The ingester writes still read decoded data, so retain it until both backends finish.
+		partitionsErr = d.sendWriteRequestToPartitions(ctx, tenantID, partitionSubrings[0], req, keys, initialMetadataIndex, partitionsRequestContext, nil, batchOptions.Cleanup)
 	}()
 
 	// Wait until all backends have done.
@@ -2570,7 +2665,7 @@ func (d *Distributor) sendWriteRequestToIngesters(ctx context.Context, tenantRin
 	return errors.Wrap(err, "send data to ingesters")
 }
 
-func (d *Distributor) sendWriteRequestToPartitions(ctx context.Context, tenantID string, tenantRing *ring.ActivePartitionBatchRing, req *mimirpb.WriteRequest, keys []uint32, initialMetadataIndex int, remoteRequestContext func() context.Context, cleanup func()) error {
+func (d *Distributor) sendWriteRequestToPartitions(ctx context.Context, tenantID string, tenantRing *ring.ActivePartitionBatchRing, req *mimirpb.WriteRequest, keys []uint32, initialMetadataIndex int, remoteRequestContext func() context.Context, releaseRequest, cleanup func()) error {
 	defer cleanup()
 
 	// Group keys by partition.
@@ -2590,7 +2685,13 @@ func (d *Distributor) sendWriteRequestToPartitions(ctx context.Context, tenantID
 
 	// Write all partitions in a single ProduceSync call.
 	writeCtx := remoteRequestContext()
-	err = d.ingestStorageWriter.MultiWriteSync(writeCtx, d.cfg.IngestStorageConfig.KafkaConfig.Topic, tenantID, partitionRequests)
+	write, err := d.ingestStorageWriter.Serialize(d.cfg.IngestStorageConfig.KafkaConfig.Topic, tenantID, partitionRequests)
+	if err == nil {
+		if releaseRequest != nil {
+			releaseRequest()
+		}
+		err = d.ingestStorageWriter.Produce(writeCtx, write)
+	}
 	err = wrapPartitionsPushError(err)
 	err = wrapDeadlineExceededPushError(err)
 
@@ -2602,7 +2703,7 @@ func (d *Distributor) sendWriteRequestToPartitions(ctx context.Context, tenantID
 // partition ring and Kafka topic) and writes each compartment's partitions in a single ProduceSync
 // call. It is used only when compartments are enabled, where the distributor never also writes to
 // ingesters (config validation forbids combining compartments with distributor-send-to-ingesters).
-func (d *Distributor) sendWriteRequestToCompartments(ctx context.Context, tenantID string, partitionSubrings []*ring.ActivePartitionBatchRing, req *mimirpb.WriteRequest, remoteRequestContext func() context.Context, cleanup func()) error {
+func (d *Distributor) sendWriteRequestToCompartments(ctx context.Context, tenantID string, partitionSubrings []*ring.ActivePartitionBatchRing, req *mimirpb.WriteRequest, remoteRequestContext func() context.Context, releaseRequest, cleanup func()) error {
 	defer cleanup()
 
 	cts, initialMetadataIndex := getCompartmentTokensForWriteRequest(d.compartmentRouter, tenantID, req)
@@ -2612,31 +2713,42 @@ func (d *Distributor) sendWriteRequestToCompartments(ctx context.Context, tenant
 	// remote timeout.
 	g, writeCtx := errgroup.WithContext(remoteRequestContext())
 
+	// Every compartment reads the decoded request, so serialize all of them before releasing it.
+	writes := make([]ingest.SerializedWrite, 0, len(cts))
+	for _, ct := range cts {
+		// Group this compartment's keys by partition within its own partition ring.
+		partitionKeys, err := partitionSubrings[ct.compartmentID].GetKeysByPartition(ctx, ct.tokens)
+		if err != nil {
+			return errors.Wrap(err, "send data to partitions")
+		}
+
+		// Build per-partition write requests, remapping the per-compartment token indexes back to
+		// the original WriteRequest indexes.
+		partitionRequests := make([]ingest.PartitionWriteRequest, 0, len(partitionKeys))
+		for _, pk := range partitionKeys {
+			partitionRequests = append(partitionRequests, ingest.PartitionWriteRequest{
+				PartitionID:  pk.PartitionID,
+				WriteRequest: req.ForIndexes(ct.writeRequestIndexes(pk.Indexes), initialMetadataIndex),
+			})
+		}
+
+		write, err := d.ingestStorageWriter.Serialize(ct.topic, tenantID, partitionRequests)
+		if err != nil {
+			return errors.Wrap(wrapPartitionsPushError(err), "send data to partitions")
+		}
+		writes = append(writes, write)
+	}
+	releaseRequest()
+
 	var (
 		softErrsMu sync.Mutex
 		softErrs   []error
 	)
 
-	for _, ct := range cts {
+	for _, write := range writes {
 		g.Go(func() error {
-			// Group this compartment's keys by partition within its own partition ring.
-			partitionKeys, err := partitionSubrings[ct.compartmentID].GetKeysByPartition(ctx, ct.tokens)
-			if err != nil {
-				return err
-			}
-
-			// Build per-partition write requests, remapping the per-compartment token indexes back to
-			// the original WriteRequest indexes.
-			partitionRequests := make([]ingest.PartitionWriteRequest, 0, len(partitionKeys))
-			for _, pk := range partitionKeys {
-				partitionRequests = append(partitionRequests, ingest.PartitionWriteRequest{
-					PartitionID:  pk.PartitionID,
-					WriteRequest: req.ForIndexes(ct.writeRequestIndexes(pk.Indexes), initialMetadataIndex),
-				})
-			}
-
 			// Write all partitions of this compartment in a single ProduceSync call to its topic.
-			err = d.ingestStorageWriter.MultiWriteSync(writeCtx, ct.topic, tenantID, partitionRequests)
+			err := d.ingestStorageWriter.Produce(writeCtx, write)
 			err = wrapPartitionsPushError(err)
 			err = wrapDeadlineExceededPushError(err)
 			if err == nil {
@@ -2849,7 +2961,7 @@ func queryIngesterPartitionsRingZoneSorter(preferredZones []string) ring.ZoneSor
 // LabelValuesForLabelName returns the label values associated with the given labelName, among all series with samples
 // timestamp between from and to, and series labels matching the optional matchers.
 func (d *Distributor) LabelValuesForLabelName(ctx context.Context, from, to model.Time, labelName model.LabelName, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, error) {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -2894,7 +3006,8 @@ func (d *Distributor) LabelValuesForLabelName(ctx context.Context, from, to mode
 //   - inmemory: in-memory series in ingesters.
 //   - active: in-memory series in ingesters which are also tracked as active ones.
 func (d *Distributor) LabelNamesAndValues(ctx context.Context, matchers []*labels.Matcher, countMethod cardinality.CountMethod) (*ingester_client.LabelNamesAndValuesResponse, error) {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3050,7 +3163,8 @@ func (d *Distributor) LabelValuesCardinality(ctx context.Context, labelNames []m
 // labelValuesCardinality queries ingesters for label values cardinality of a set of labelNames
 // Returns a LabelValuesCardinalityResponse where each item contains an exclusive label name and associated label values
 func (d *Distributor) labelValuesCardinality(ctx context.Context, labelNames []model.LabelName, matchers []*labels.Matcher, countMethod cardinality.CountMethod) (*ingester_client.LabelValuesCardinalityResponse, error) {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3061,10 +3175,7 @@ func (d *Distributor) labelValuesCardinality(ctx context.Context, labelNames []m
 		replicationSets[0].MaxErrors = 0
 	}
 
-	cardinalityConcurrentMap := &labelValuesCardinalityConcurrentMap{
-		numReplicationSets:  len(replicationSets),
-		labelValuesCounters: make(map[string]map[string]countByReplicationSetAndZone, len(labelNames)),
-	}
+	cardinalityConcurrentMap := newLabelValuesCardinalityConcurrentMap(len(replicationSets))
 
 	labelValuesReq, err := toLabelValuesCardinalityRequest(labelNames, matchers, countMethod)
 	if err != nil {
@@ -3149,16 +3260,46 @@ func toIngesterCountMethod(countMethod cardinality.CountMethod) (ingester_client
 	}
 }
 
-// countByReplicationSetAndZone keeps track of a counter by replication set index and zone.
-type countByReplicationSetAndZone []map[string]uint64
-
+// labelValuesCardinalityConcurrentMap accumulates the LabelValuesCardinalityResponse messages received from
+// ingesters. Counts are kept by replication set and zone, and only for the label values each replication set
+// returned, so memory grows with the size of the responses rather than with label values x replication sets.
 type labelValuesCardinalityConcurrentMap struct {
-	numReplicationSets int
+	// countsByReplicationSet is indexed by replication set. Each replication set has its own lock, since the
+	// instances of different replication sets respond concurrently.
+	countsByReplicationSet []labelValuesCardinalityReplicationSetCounts
+}
 
-	// labelValuesCounters stores the count of label name-value pairs by replication set and zone.
-	// The map is: map[label_name]map[label_value]countByReplicationSetAndZone
-	labelValuesCountersMx sync.Mutex
-	labelValuesCounters   map[string]map[string]countByReplicationSetAndZone
+type labelValuesCardinalityReplicationSetCounts struct {
+	mx           sync.Mutex
+	countsByZone map[string]seriesCountByLabelName
+}
+
+// seriesCountByLabelValue is the number of series for each value of a label.
+type seriesCountByLabelValue map[string]uint64
+
+// seriesCountByLabelName is the number of series for each value of each label name.
+type seriesCountByLabelName map[string]seriesCountByLabelValue
+
+// valuesFor returns the counts for labelName's values, creating them with room for sizeHint values if needed.
+func (c seriesCountByLabelName) valuesFor(labelName string, sizeHint int) seriesCountByLabelValue {
+	values := c[labelName]
+	if values == nil {
+		values = make(seriesCountByLabelValue, sizeHint)
+		c[labelName] = values
+	}
+	return values
+}
+
+// get returns the number of series for labelName and labelValue, and whether there's a count for them.
+func (c seriesCountByLabelName) get(labelName, labelValue string) (uint64, bool) {
+	count, ok := c[labelName][labelValue]
+	return count, ok
+}
+
+func newLabelValuesCardinalityConcurrentMap(numReplicationSets int) *labelValuesCardinalityConcurrentMap {
+	return &labelValuesCardinalityConcurrentMap{
+		countsByReplicationSet: make([]labelValuesCardinalityReplicationSetCounts, numReplicationSets),
+	}
 }
 
 // processMessages reads and processes all LabelValuesCardinalityResponse messages received from an ingester
@@ -3179,30 +3320,24 @@ func (cm *labelValuesCardinalityConcurrentMap) processMessages(replicationSetIdx
 // processMessage processes a single LabelValuesCardinalityResponse message received from an ingester
 // via gRPC and increment the counters of each label name-value pair.
 func (cm *labelValuesCardinalityConcurrentMap) processMessage(replicationSetIdx int, zone string, message *ingester_client.LabelValuesCardinalityResponse) {
-	cm.labelValuesCountersMx.Lock()
-	defer cm.labelValuesCountersMx.Unlock()
+	set := &cm.countsByReplicationSet[replicationSetIdx]
+	set.mx.Lock()
+	defer set.mx.Unlock()
+
+	if set.countsByZone == nil {
+		set.countsByZone = make(map[string]seriesCountByLabelName, 1)
+	}
+	counts := set.countsByZone[zone]
+	if counts == nil {
+		counts = make(seriesCountByLabelName, len(message.Items))
+		set.countsByZone[zone] = counts
+	}
 
 	for _, item := range message.Items {
-
-		// Create a new map for the label name if it doesn't exist
-		if _, ok := cm.labelValuesCounters[item.LabelName]; !ok {
-			cm.labelValuesCounters[item.LabelName] = make(map[string]countByReplicationSetAndZone, len(item.LabelValueSeries))
-		}
-
+		values := counts.valuesFor(item.LabelName, len(item.LabelValueSeries))
 		for labelValue, seriesCount := range item.LabelValueSeries {
-			// Lazily init the label values counters.
-			if _, ok := cm.labelValuesCounters[item.LabelName][labelValue]; !ok {
-				cm.labelValuesCounters[item.LabelName][labelValue] = make(countByReplicationSetAndZone, cm.numReplicationSets)
-			}
-
-			countByZone := cm.labelValuesCounters[item.LabelName][labelValue][replicationSetIdx]
-			if countByZone == nil {
-				countByZone = map[string]uint64{}
-				cm.labelValuesCounters[item.LabelName][labelValue][replicationSetIdx] = countByZone
-			}
-
 			// Accumulate the series count.
-			countByZone[zone] += seriesCount
+			values[labelValue] += seriesCount
 		}
 	}
 }
@@ -3210,28 +3345,57 @@ func (cm *labelValuesCardinalityConcurrentMap) processMessage(replicationSetIdx 
 // toResponse adjust builds and returns LabelValuesCardinalityResponse containing the count of series by label name
 // and value.
 func (cm *labelValuesCardinalityConcurrentMap) toResponse(approximateFromZonesFunc func(countByZone map[string]uint64) uint64) *ingester_client.LabelValuesCardinalityResponse {
-	// we need to acquire the lock to prevent concurrent read/write to the map
-	cm.labelValuesCountersMx.Lock()
-	defer cm.labelValuesCountersMx.Unlock()
+	totals := seriesCountByLabelName{}
 
-	cardinalityItems := make([]*ingester_client.LabelValueSeriesCount, 0, len(cm.labelValuesCounters))
+	// countByZone is reused for every label value.
+	countByZone := make(map[string]uint64, 3)
+	var zones []string
 
-	for labelName, dataByLabelValues := range cm.labelValuesCounters {
-		countByLabelValue := make(map[string]uint64, len(dataByLabelValues))
+	// We accumulate the number of series tracked by label name-value pairs on a per replication set basis.
+	// For each replication set, we approximate the actual number of series counted by ingesters, taking in
+	// account the replication. A replication set that didn't return a label value contributes nothing to it.
+	for i := range cm.countsByReplicationSet {
+		set := &cm.countsByReplicationSet[i]
 
-		// We accumulate the number of series tracked by label name-value pairs on a per replication set basis.
-		// For each replication set, we approximate the actual number of series counted by ingesters, taking in
-		// account the replication.
-		for labelValue, dataByReplicationSet := range dataByLabelValues {
-			total := uint64(0)
+		// We need to acquire the lock, because responses from instances whose results are not required may
+		// still be processed after quorum is reached.
+		set.mx.Lock()
 
-			for _, countByZone := range dataByReplicationSet {
-				total += approximateFromZonesFunc(countByZone)
-			}
-
-			countByLabelValue[labelValue] = total
+		zones = zones[:0]
+		for zone := range set.countsByZone {
+			zones = append(zones, zone)
 		}
 
+		for zoneIdx, zone := range zones {
+			for labelName, values := range set.countsByZone[zone] {
+				totalsByLabelValue := totals.valuesFor(labelName, len(values))
+
+			labelValues:
+				for labelValue, seriesCount := range values {
+					// Each label value is approximated once per replication set, from the first zone that returned it.
+					for _, earlierZone := range zones[:zoneIdx] {
+						if _, ok := set.countsByZone[earlierZone].get(labelName, labelValue); ok {
+							continue labelValues
+						}
+					}
+
+					clear(countByZone)
+					countByZone[zone] = seriesCount
+					for _, laterZone := range zones[zoneIdx+1:] {
+						if count, ok := set.countsByZone[laterZone].get(labelName, labelValue); ok {
+							countByZone[laterZone] = count
+						}
+					}
+					totalsByLabelValue[labelValue] += approximateFromZonesFunc(countByZone)
+				}
+			}
+		}
+
+		set.mx.Unlock()
+	}
+
+	cardinalityItems := make([]*ingester_client.LabelValueSeriesCount, 0, len(totals))
+	for labelName, countByLabelValue := range totals {
 		cardinalityItems = append(cardinalityItems, &ingester_client.LabelValueSeriesCount{
 			LabelName:        labelName,
 			LabelValueSeries: countByLabelValue,
@@ -3274,7 +3438,8 @@ func (d *Distributor) ActiveNativeHistogramMetrics(ctx context.Context, matchers
 }
 
 func (d *Distributor) deduplicateActiveSeries(ctx context.Context, matchers []*labels.Matcher, nativeHistograms bool) (*activeSeriesResponse, error) {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3577,7 +3742,7 @@ func maxFromZones[T ~float64 | ~uint64](seriesCountByZone map[string]T) (val T) 
 // LabelNames returns the names of all labels from series with samples timestamp between from and to, and matching
 // the input optional series label matchers. The returned label names are sorted.
 func (d *Distributor) LabelNames(ctx context.Context, from, to model.Time, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, error) {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, to, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3618,7 +3783,10 @@ func (d *Distributor) LabelNames(ctx context.Context, from, to model.Time, hints
 // MetricsForLabelMatchers returns a list of series with samples timestamps between from and through, and series labels
 // matching the optional label matchers. The returned series are not sorted.
 func (d *Distributor) MetricsForLabelMatchers(ctx context.Context, from, through model.Time, hints *storage.SelectHints, matchers ...*labels.Matcher) ([]labels.Labels, error) {
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+	// The replication sets and the limit use the same time, so that the limit is divided across the read
+	// compartments that the query reads.
+	now := time.Now()
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, from, through, now, matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3638,7 +3806,7 @@ func (d *Distributor) MetricsForLabelMatchers(ctx context.Context, from, through
 		}
 
 		// Adjust the limit passed with the downstream request to ingesters with respect to how series are sharded.
-		req.Limit = int64(d.adjustQueryRequestLimit(ctx, userID, matchers, resultLimit))
+		req.Limit = int64(d.adjustQueryRequestLimit(ctx, userID, from, through, now, matchers, resultLimit))
 	}
 
 	resps, err := forReplicationSets(ctx, d, replicationSets, func(ctx context.Context, client ingester_client.IngesterClient) (*ingester_client.MetricsForLabelMatchersResponse, error) {
@@ -3692,7 +3860,7 @@ respsLoop:
 
 // adjustQueryRequestLimit recalculated the query request limit.
 // The returned value is the approximation, a query to an individual shard needs to be limited with.
-func (d *Distributor) adjustQueryRequestLimit(ctx context.Context, userID string, matchers []*labels.Matcher, limit int) int {
+func (d *Distributor) adjustQueryRequestLimit(ctx context.Context, userID string, from, to model.Time, now time.Time, matchers []*labels.Matcher, limit int) int {
 	if limit == 0 {
 		return limit
 	}
@@ -3700,9 +3868,10 @@ func (d *Distributor) adjustQueryRequestLimit(ctx context.Context, userID string
 	var shardSize int
 	if d.cfg.Compartments.Enabled {
 		// Sum the active partitions only across the compartments this query actually targets (the same set
-		// getIngesterReplicationSetsForQuery queries), otherwise a query pinned to a subset of compartments
-		// would divide its limit by the whole cluster's partitions and cap results below the requested limit.
-		for _, c := range d.compartmentRouter.CompartmentsForMatchers(userID, matchers) {
+		// getIngesterReplicationSetsForQuery queries for the same now), otherwise a query pinned to a subset of
+		// compartments would divide its limit by the whole cluster's partitions and cap results below the
+		// requested limit.
+		for _, c := range d.readCompartmentsForQuery(userID, from, to, d.partitionsLookbackPeriod(userID), now, matchers) {
 			// ShuffleShardSize handles cases when a tenant has 0 or negative number of shards, or more shards than
 			// the number of active partitions in the ring.
 			shardSize += d.partitionInstanceRings.Get(c).PartitionRing().ShuffleShardSize(d.limits.IngestionPartitionsTenantShardSize(userID))
@@ -3747,7 +3916,8 @@ func (d *Distributor) MetricsMetadata(ctx context.Context, req *ingester_client.
 		matchers = []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metric)}
 	}
 
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, matchers)
+	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), matchers)
 	if err != nil {
 		return nil, err
 	}
@@ -3785,7 +3955,8 @@ func (d *Distributor) MetricsMetadata(ctx context.Context, req *ingester_client.
 // UserStats returns statistics about the current user.
 func (d *Distributor) UserStats(ctx context.Context, countMethod cardinality.CountMethod) (*UserStats, error) {
 	// UserStats counts all of a tenant's series, so there are no matchers to pass.
-	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, nil)
+	// model.Earliest is clamped to the ingester lookback, so compartment epochs that ended before it are not queried.
+	replicationSets, err := d.getIngesterReplicationSetsForQuery(ctx, model.Earliest, model.Latest, time.Now(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -3991,6 +4162,18 @@ func (d *Distributor) HealthyInstancesInZoneCount() int {
 // ZonesCount implements the ReadLifecycler interface.
 func (d *Distributor) ZonesCount() int {
 	return int(d.ringZonesCount.Load())
+}
+
+// updateCostAttribution reports the rejected samples of the series with the given labels to a user's cost attribution tracker.
+func (d *Distributor) updateCostAttribution(ls []mimirpb.UnsafeMutableLabel, userID string, reasons map[string]int, now time.Time) {
+	cat := d.costAttributionMgr.SampleTracker(userID)
+	for reason, count := range reasons {
+		// track everything but duplicated samples.
+		if reason == reasonDuplicateTimestamp {
+			continue
+		}
+		cat.IncrementDiscardedSamples(ls, float64(count), reason, now)
+	}
 }
 
 func cleanupIngestionRateLimiter(l *limiter.RateLimiter) services.Service {

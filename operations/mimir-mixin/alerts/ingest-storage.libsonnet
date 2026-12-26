@@ -298,10 +298,17 @@ local utils = import 'mixin-utils/utils.libsonnet';
         },
 
         // Alert immediately if block-builder is failing to compact and upload any blocks.
+        // The counter has a partition label and is created on the first failure, so rate() alone misses
+        // the first failure on each pod and partition. The `unless present_over_time(...)` term catches series
+        // created in the last range. It checks presence over 1h, so a scrape gap doesn't make an old series look new.
         {
           alert: $.alertName('BlockBuilderCompactAndUploadFailed'),
           expr: |||
-            sum by (%(alert_aggregation_labels)s, %(per_instance_label)s) (rate(cortex_blockbuilder_tsdb_compact_and_upload_failed_total[%(range)s])) > 0
+            sum by (%(alert_aggregation_labels)s, %(per_instance_label)s) (
+              (cortex_blockbuilder_tsdb_compact_and_upload_failed_total unless present_over_time(cortex_blockbuilder_tsdb_compact_and_upload_failed_total[1h] offset %(range)s))
+              or
+              rate(cortex_blockbuilder_tsdb_compact_and_upload_failed_total[%(range)s])
+            ) > 0
           ||| % {
 
             alert_aggregation_labels: $._config.alert_aggregation_labels,
@@ -417,6 +424,32 @@ local utils = import 'mixin-utils/utils.libsonnet';
                        //   - Mimir / Reads (mimir-reads.json)
                        + $.dashboardURLAnnotation('mimir-writes.json'),
         },
+
+        // Alert if the IDs of partitions using derived tokens approach the derived tokens maximum.
+        // Components reading the partition ring fail when a partition with derived tokens has an ID at or above their maximum.
+      ] + [
+        {
+          alert: $.alertName('IngesterPartitionsNearDerivedTokensMax'),
+          expr: |||
+            max by (%(alert_aggregation_labels)s) (cortex_partition_ring_max_derived_partition_id{%(ring_name_matcher)s}) + 1
+              >
+            %(threshold)s * min by (%(alert_aggregation_labels)s) (cortex_partition_ring_max_derived_token_partitions)
+          ||| % $._config {
+            ring_name_matcher: 'name=~"ingester-partitions(-rc-[0-9]+)?"',
+            threshold: level.threshold,
+          },
+          'for': '5m',
+          labels: {
+            severity: level.severity,
+          },
+          annotations: {
+            message: '%(product)s ingester partition IDs using derived tokens in %(alert_aggregation_variables)s are close to the derived tokens maximum.' % $._config,
+          },
+        }
+        for level in [
+          { severity: 'warning', threshold: '0.85' },
+          { severity: 'critical', threshold: '0.95' },
+        ]
       ],
     },
   ],

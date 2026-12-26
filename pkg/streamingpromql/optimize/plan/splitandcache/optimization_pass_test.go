@@ -41,6 +41,7 @@ func TestOptimizationPass(t *testing.T) {
 		disableCaching                 bool
 		cachingDisabledByRequestOption bool
 		allowCachingUnalignedRequests  bool
+		explain                        []types.ExplainValue
 
 		expectUnchanged           bool
 		expectedPlan              string
@@ -74,6 +75,16 @@ func TestOptimizationPass(t *testing.T) {
 					- Cache: split interval 24h0m0s
 						- VectorSelector: {__name__="foo"}
 			`,
+		},
+		"simple range query with cost explanation": {
+			expr:      "foo{}",
+			timeRange: rangeQueryTimeRange,
+			explain:   []types.ExplainValue{types.EXPLAIN_VALUE_COST},
+			expectedPlan: `
+				- TimeRangeSplit: interval 24h0m0s
+					- VectorSelector: {__name__="foo"}
+			`,
+			expectedNotCachableReason: splitandcache.NotCachableReasonExplainCost,
 		},
 		"simple range query, caching disabled": {
 			expr:           "foo{}",
@@ -498,13 +509,14 @@ func TestOptimizationPass(t *testing.T) {
 			}
 
 			reg := prometheus.NewPedanticRegistry()
-			actual := runOptimizationPass(t, ctx, testCase.expr, testCase.timeRange, true, !testCase.disableSplitting, !testCase.disableCaching, limits, reg, timeNow)
+			actual := runOptimizationPass(t, ctx, testCase.expr, testCase.timeRange, true, !testCase.disableSplitting, !testCase.disableCaching, limits, reg, timeNow, testCase.explain...)
 			require.Equal(t, testutils.TrimIndent(testCase.expectedPlan), actual)
 
 			cachingAttempted := !testCase.disableCaching && !testCase.cachingDisabledByRequestOption && !testCase.expectCachingNotAttempted
 			expectedMetrics := fmt.Sprintf(`
 				# HELP cortex_frontend_query_result_cache_skipped_total Total number of times a query was not cacheable. This metric is tracked for each request when time-splitting is running inside MQE, and for each partial query otherwise.
 				# TYPE cortex_frontend_query_result_cache_skipped_total counter
+				cortex_frontend_query_result_cache_skipped_total{reason="explain-cost"} %d
 				cortex_frontend_query_result_cache_skipped_total{reason="unaligned-time-range"} %d
 				cortex_frontend_query_result_cache_skipped_total{reason="too-new"} %d
 				cortex_frontend_query_result_cache_skipped_total{reason="has-modifiers"} %d
@@ -512,6 +524,7 @@ func TestOptimizationPass(t *testing.T) {
 				# TYPE cortex_frontend_query_result_cache_attempted_total counter
 				cortex_frontend_query_result_cache_attempted_total %d
 			`,
+				countForSkipReason(splitandcache.NotCachableReasonExplainCost, testCase.expectedNotCachableReason),
 				countForSkipReason(splitandcache.NotCachableReasonUnalignedTimeRange, testCase.expectedNotCachableReason),
 				countForSkipReason(splitandcache.NotCachableReasonTooNew, testCase.expectedNotCachableReason),
 				countForSkipReason(splitandcache.NotCachableReasonModifiersNotCachable, testCase.expectedNotCachableReason),
@@ -539,6 +552,7 @@ func TestOptimizationPass_EvaluationRoots(t *testing.T) {
 
 	testCases := map[string]struct {
 		expr         string
+		explain      []types.ExplainValue
 		expectedPlan string
 	}{
 		"spun-off subquery is a range query, so splitting and caching are injected beneath the EvaluationRoot": {
@@ -552,6 +566,19 @@ func TestOptimizationPass_EvaluationRoots(t *testing.T) {
 									- Cache: split interval 24h0m0s
 										- AggregateExpression: sum
 											- VectorSelector: {__name__="foo"}
+			`,
+		},
+		"spun-off subquery with cost explanation is split but not cached": {
+			expr:    `max_over_time((__vector_evaluation_root__(sum(foo)))[2h:1m])`,
+			explain: []types.ExplainValue{types.EXPLAIN_VALUE_COST},
+			expectedPlan: `
+				- DeduplicateAndMerge
+					- FunctionCall: max_over_time(...)
+						- Subquery: [2h0m0s:1m0s]
+							- EvaluationRoot
+								- TimeRangeSplit: interval 24h0m0s
+									- AggregateExpression: sum
+										- VectorSelector: {__name__="foo"}
 			`,
 		},
 		"downstream EvaluationRoot is an instant query, so it is left unchanged while the spun-off subquery is split and cached": {
@@ -606,7 +633,7 @@ func TestOptimizationPass_EvaluationRoots(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := requestoptions.ContextWithOptions(context.Background(), requestoptions.Options{})
 			reg := prometheus.NewPedanticRegistry()
-			actual := runOptimizationPass(t, ctx, testCase.expr, instantQueryTimeRange, true, true, true, limits, reg, timeNow)
+			actual := runOptimizationPass(t, ctx, testCase.expr, instantQueryTimeRange, true, true, true, limits, reg, timeNow, testCase.explain...)
 			require.Equal(t, testutils.TrimIndent(testCase.expectedPlan), actual)
 		})
 	}
@@ -637,13 +664,14 @@ func runOptimizationPass(
 	limits splitandcache.LimitsProvider,
 	reg prometheus.Registerer,
 	timeNow time.Time,
+	explain ...types.ExplainValue,
 ) string {
 	opts := streamingpromql.NewTestEngineOpts()
 	planner, err := streamingpromql.NewQueryPlannerWithoutOptimizationPasses(opts, streamingpromql.NewMaximumSupportedVersionQueryPlanVersionProvider())
 	require.NoError(t, err)
 
 	logger := log.NewNopLogger()
-	planner.RegisterQueryPlanOptimizationPass(commonsubexpressionelimination.NewOptimizationPass(true, true, true, reg, logger))
+	planner.RegisterQueryPlanOptimizationPass(commonsubexpressionelimination.NewOptimizationPass(true, true, reg, logger))
 
 	if enableOptimizationPass {
 		optimizationPass := splitandcache.NewOptimizationPass(enableSplitting, 24*time.Hour, enableCaching, limits, reg, logger)
@@ -654,7 +682,7 @@ func runOptimizationPass(
 		planner.RegisterQueryPlanOptimizationPass(optimizationPass)
 	}
 
-	p, err := planner.NewQueryPlan(ctx, expr, timeRange, streamingpromql.DefaultLookbackDelta, false, streamingpromql.NoopPlanningObserver{})
+	p, err := planner.NewQueryPlan(ctx, expr, timeRange, streamingpromql.DefaultLookbackDelta, false, explain, streamingpromql.NoopPlanningObserver{})
 	require.NoError(t, err)
 
 	return p.String()

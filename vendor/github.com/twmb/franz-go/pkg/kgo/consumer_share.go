@@ -55,6 +55,13 @@ type (
 		lastSentSubscribedTopics []string
 		lastSentRack             bool
 
+		// resubscribe makes the next heartbeat send the subscribed
+		// topics even if they did not change. A purge sets it: the
+		// broker returns the assignment only to a full heartbeat, and a
+		// topic purged and added back before the next heartbeat needs
+		// its new cursors assigned.
+		resubscribe atomic.Bool
+
 		// ackMu/ackC/pendingAcks: used by FlushAcks to wait for
 		// all in-flight acks to drain. pendingAcks is an
 		// atomic counter (free reads/writes on the Record.Ack
@@ -69,7 +76,7 @@ type (
 		// callbackRing serializes shareAckCallback invocations
 		// via the same ring + spawn-on-empty pattern that
 		// producer.go uses for batchPromises. Each entry carries
-		// a pendingAcks count that is subtracted AFTER the user
+		// a pendingAcks count that is subtracted after the user
 		// callback returns, so FlushAcks blocks until callbacks
 		// have completed.
 		callbackRing ring[shareCallbackEntry]
@@ -112,6 +119,8 @@ type (
 		// was recreated and we surface it forever (stall loudly).
 		unknownIDFails atomic.Int32
 
+		fetchFails atomic.Int32 // as cursor.fetchFails
+
 		cursorsIdx int
 
 		// assigned is true when the cursor's partition is currently
@@ -126,17 +135,11 @@ type (
 		// a similar flow actually makes the code worse.
 		assigned atomic.Bool
 
-		// moving is true while a leader-move (applyMoves) is queued and
-		// in flight for this cursor. createShareReq skips a moving cursor
-		// (it then falls into the forget set, dropping it from the old
-		// broker's session like the classic strip), so the old source does
-		// not keep re-fetching the partition - getting NOT_LEADER and
-		// re-queuing the move - until the async migration lands. This is
-		// the share analog of the classic cursor going unusable for the
-		// duration of a move (source.go use() + strip, never re-enabled
-		// until the move replaces the cursor). applyMoves sets it before
-		// spawning the migration; applyMovesBlocking clears it and
-		// re-signals the cursor's source once the move has run.
+		// moving is cursor.moving for a share cursor: createShareReq
+		// skips a moving cursor, which forgets it from the old broker's
+		// session, so we do not refetch the old leader until the move
+		// runs. applyMoves sets it before spawning the migration, and
+		// doMove clears it.
 		moving atomic.Bool
 
 		ackMu       xsync.Mutex
@@ -168,15 +171,6 @@ type (
 	// broker omitted the partition from its response.
 	ShareAckResults []ShareAckResult
 
-	// shareMove records a partition that should be moved to a new leader,
-	// collected from CurrentLeader hints in ShareFetch responses.
-	shareMove struct {
-		topicID   [16]byte
-		partition int32
-		leaderID  int32
-		cursor    *shareCursor // cursor to re-enable (clear moving) after the migration runs; see shareCursor.moving
-	}
-
 	// shareAckRange is a contiguous offset range with a fixed ack
 	// type. Used for:
 	//   - wire format: merged ranges sent in ShareFetch/ShareAcknowledge
@@ -184,18 +178,23 @@ type (
 	//     pendingGaps queue); these have no status pointer because
 	//     the user never saw the records
 	//
-	// source and sessionEpoch are used by the staleness filter to
+	// source and sessionGen are used by the staleness filter to
 	// drop acks the broker would reject (session reset or cursor
 	// migration).
 	shareAckRange struct {
-		firstOffset  int64
-		lastOffset   int64
-		source       *source
-		sessionEpoch int32
-		ackType      int8 // uniform type for the entire range
+		firstOffset int64
+		lastOffset  int64
+		source      *source
+		sessionGen  uint32
+		ackType     int8 // uniform type for the entire range
+
+		// For a gap, the acquisition lock deadline of the gap's fetch:
+		// expire drops a gap past it. A range built from a record has
+		// none.
+		deadline int64
 	}
 
-	// shareAckState is per-record ack state (24 bytes), used as
+	// shareAckState is per-record ack state (32 bytes), used as
 	// the ack handle directly: pendingAcks, lastPolled, and the
 	// cursorsAcks accumulator all hold *shareAckState. offset and
 	// slab are populated only for ACQUIRED records (set at slab
@@ -211,36 +210,39 @@ type (
 	// The sc.pendingAcks counter still increments once per appended
 	// entry; subtraction at callback time uses the entry count.
 	//
-	// KNOWN WINDOW (2026-07 audit, deliberately unfixed): the
-	// offset-dedupe only covers duplicates within one build. If a
-	// drain snapshots a renew entry and the user's terminal ack
+	// The offset-dedupe only covers duplicates within one build. If
+	// a drain snapshots a renew entry and the user's terminal ack
 	// lands between the drain and the build's status read, the CAS
-	// re-appends the pointer to the (new) pending list while the
+	// re-appends the pointer to the new pending list while the
 	// drained copy also reads the terminal status: two requests
 	// carry the same terminal ack, and the broker rejects the
 	// second with INVALID_RECORD_STATE at partition granularity,
-	// erroring innocent co-batched acks (they redeliver via the
-	// acquisition-lock timeout; at-least-once holds and the error
-	// is surfaced via the ack callback). Closing this needs
-	// per-state sent tracking (+8 bytes per acquired record) or a
-	// synchronized consume point; the microsecond window and
-	// loud+recoverable outcome did not justify either.
+	// erroring innocent co-batched acks. Those redeliver via the
+	// acquisition-lock timeout and the error is surfaced via the
+	// ack callback, so we deliberately leave this window open
+	// rather than track per-state sent status on every acquired
+	// record.
 	shareAckState struct {
 		status        atomic.Int32  // CAS target for ack transitions
 		deliveryCount int32         // broker's delivery count for this record (>= 1)
 		offset        int64         // record's Kafka offset
-		slab          *shareAckSlab // back-ref: gives ackSource, sessionEpoch, cursor
+		slab          *shareAckSlab // back-ref: gives ackSource, sessionGen, cursor
+
+		// renewedDeadline is the record's acquisition lock deadline
+		// after a successful AckRenew, which renews one record and not
+		// its batch. It is 0 before the first renew; see deadline.
+		renewedDeadline atomic.Int64
 	}
 
 	// shareAckSlab holds the per-record shareAckState array for one
-	// ShareFetch batch. One slab per batch is attached to every
-	// record's Context under shareAckKey. Records within a batch
-	// are contiguous in memory (one []Record allocation), so
-	// pointer arithmetic from records0 gives the slab index for
-	// any *Record in the batch (see shareAckFromCtx).
+	// ShareFetch batch, or for one v0 or v1 record. One slab per batch
+	// is attached to every record's Context under shareAckKey. Records
+	// within a batch are contiguous in memory (one []Record
+	// allocation), so pointer arithmetic from records0 gives the slab
+	// index for any *Record in the batch (see shareAckFromCtx).
 	//
-	// ackSource, sessionEpoch are the source identity and session
-	// epoch at decode time; the staleness filter compares these
+	// ackSource, sessionGen are the source identity and session
+	// generation at decode time; the staleness filter compares these
 	// against the source actually sending the ack, dropping acks
 	// the broker would reject on cursor migration or session reset.
 	// cursor routes acks to the right partition. acqLockDeadlineNanos
@@ -252,7 +254,7 @@ type (
 		ackSource            *source
 		cursor               *shareCursor
 		acqLockDeadlineNanos int64
-		sessionEpoch         int32
+		sessionGen           uint32
 	}
 
 	// shareCallbackEntry is pushed onto the callbackRing. The drainer
@@ -267,13 +269,13 @@ type (
 	// shareFetchResult is returned by handleShareReqResp for
 	// shareFetch to act on at the request level.
 	shareFetchResult struct {
-		fetch           Fetch
-		moves           []shareMove
-		moveBrokers     []BrokerMetadata // NodeEndpoints from response; used by applyMoves to add unknown brokers
-		ackResults      ShareAckResults
-		ackRequeued     int64
-		discardErr      error // non-nil: response thrown away, error all pending acks
-		allErrsStripped bool  // every partition had errors, nothing buffered
+		fetch       Fetch
+		kmove       kip951move
+		ackResults  ShareAckResults
+		ackRequeued int64
+		discardErr  error          // non-nil: response thrown away, error all pending acks
+		errored     []*shareCursor // partitions that errored and are not moving
+		succeeded   []*shareCursor // partitions fetched without an error
 	}
 
 	// cursorAckDrain is a cursor + the entries/gaps drained from it.
@@ -422,7 +424,9 @@ func (sc *shareConsumer) poll(ctx context.Context, maxPollRecords int) Fetches {
 		sc.c.sourcesReadyMu.Lock()
 		if maxPollRecords < 0 {
 			for _, s := range sc.c.sourcesReadyForDraining {
-				fetches = append(fetches, s.share.takeBuffered(paused))
+				if f := s.share.takeBuffered(paused); len(f.Topics) > 0 {
+					fetches = append(fetches, f)
+				}
 			}
 			sc.c.sourcesReadyForDraining = nil
 		} else {
@@ -434,7 +438,9 @@ func (sc *shareConsumer) poll(ctx context.Context, maxPollRecords int) Fetches {
 					sc.c.sourcesReadyForDraining = sc.c.sourcesReadyForDraining[1:]
 				}
 				remaining -= taken
-				fetches = append(fetches, f)
+				if len(f.Topics) > 0 {
+					fetches = append(fetches, f)
+				}
 			}
 		}
 		fetches = append(fetches, sc.c.fakeReadyForDraining...)
@@ -446,46 +452,43 @@ func (sc *shareConsumer) poll(ctx context.Context, maxPollRecords int) Fetches {
 		}
 	}
 
-	fill()
-	sc.c.mu.Unlock()
-	sc.c.runDeferredFetchHooks()
-	if len(fetches) > 0 || ctx == nil {
-		return fetches
-	}
-
-	done := make(chan struct{})
-	quit := false
-	go func() {
-		sc.c.sourcesReadyMu.Lock()
-		defer sc.c.sourcesReadyMu.Unlock()
-		defer close(done)
-		for !quit && len(sc.c.sourcesReadyForDraining) == 0 && len(sc.c.fakeReadyForDraining) == 0 {
-			sc.c.sourcesReadyCond.Wait()
-		}
-	}()
-
-	exit := func() {
-		sc.c.sourcesReadyMu.Lock()
-		quit = true
-		sc.c.sourcesReadyMu.Unlock()
-		sc.c.sourcesReadyCond.Broadcast()
-	}
-
-	select {
-	case <-sc.fm.ctx.Done():
-		exit()
-		return NewErrFetch(ErrClientClosed)
-	case <-ctx.Done():
-		exit()
-		return NewErrFetch(ctx.Err())
-	case <-done:
-		sc.c.mu.Lock()
+	for {
 		fill()
 		sc.c.mu.Unlock()
 		sc.c.runDeferredFetchHooks()
-	}
+		if len(fetches) > 0 || ctx == nil {
+			return fetches
+		}
 
-	return fetches
+		done := make(chan struct{})
+		quit := false
+		go func() {
+			sc.c.sourcesReadyMu.Lock()
+			defer sc.c.sourcesReadyMu.Unlock()
+			defer close(done)
+			for !quit && len(sc.c.sourcesReadyForDraining) == 0 && len(sc.c.fakeReadyForDraining) == 0 {
+				sc.c.sourcesReadyCond.Wait()
+			}
+		}()
+
+		exit := func() {
+			sc.c.sourcesReadyMu.Lock()
+			quit = true
+			sc.c.sourcesReadyMu.Unlock()
+			sc.c.sourcesReadyCond.Broadcast()
+		}
+
+		select {
+		case <-sc.fm.ctx.Done():
+			exit()
+			return NewErrFetch(ErrClientClosed)
+		case <-ctx.Done():
+			exit()
+			return NewErrFetch(ctx.Err())
+		case <-done:
+			sc.c.mu.Lock()
+		}
+	}
 }
 
 // finalizePreviousPoll auto-accepts every record from the previous
@@ -591,7 +594,7 @@ func (cl *Client) FlushAcks(ctx context.Context) error {
 //  2. Cancel fm.ctx so manage + source loops exit.
 //  3. Wait for all workers (manage + source loops) to reach 0.
 //  4. Release lastPolled and buffered records, drain fetchManager slots.
-//  5. Per-source FINAL_EPOCH ShareFetch with remaining acks.
+//  5. Per-source FINAL_EPOCH ShareAcknowledge with remaining acks.
 //  6. Leave heartbeat (MemberEpoch=-1).
 //
 // Called from a fresh goroutine by LeaveGroupContext. The caller
@@ -621,13 +624,23 @@ func (sc *shareConsumer) leave(ctx context.Context) {
 	// A user PollRecords could still be in flight: even after
 	// fm.cancel, the non-deterministic select may wake on the
 	// sourcesReady channel instead of fm.ctx.Done. c.mu blocks
-	// poll entirely. Under it we clear the source queue (so any
-	// racing poll sees nothing -- the records are still on
-	// s.share.buffered; closeShareSession finds and releases them)
-	// and release unacked lastPolled records (AckRelease so another
-	// consumer gets them, not auto-accept).
+	// poll entirely. Under it we take every buffered fetch, as the
+	// classic consumer does when its session stops, and release the
+	// buffered records and the unacked lastPolled records (AckRelease
+	// so another consumer gets them, not auto-accept). The acks are
+	// queued on cursor.pendingAcks, and the FINAL_EPOCH requests
+	// below send them.
 	sc.c.mu.Lock()
 	sc.c.sourcesReadyMu.Lock()
+	for _, s := range sc.c.sourcesReadyForDraining {
+		f := s.share.takeBufferedFn(false)
+		for ti := range f.Topics {
+			t := &f.Topics[ti]
+			for pi := range t.Partitions {
+				batchAckRecords(sc, t.Partitions[pi].Records, AckRelease, true)
+			}
+		}
+	}
 	sc.c.sourcesReadyForDraining = nil
 	sc.c.sourcesReadyMu.Unlock()
 	if len(sc.lastPolled) > 0 {
@@ -636,8 +649,7 @@ func (sc *shareConsumer) leave(ctx context.Context) {
 	}
 	sc.c.mu.Unlock()
 
-	// Per-source: release buffered records, drain fetchManager
-	// slots, then close the share session (FINAL_EPOCH ShareAcknowledge
+	// Per-source: close the share session (FINAL_EPOCH ShareAcknowledge
 	// with all remaining acks piggybacked).
 	var wg sync.WaitGroup
 	sc.cl.allSources(func(s *source) {
@@ -648,6 +660,7 @@ func (sc *shareConsumer) leave(ctx context.Context) {
 		}()
 	})
 	wg.Wait()
+	sc.c.runDeferredFetchHooks() // for the buffered fetches released above
 
 	// Leave heartbeat.
 	memberID, _ := sc.memberGen.load()
@@ -671,33 +684,19 @@ func (sc *shareConsumer) leave(ctx context.Context) {
 	// As with the 848 leave: the leave is retried, so a retry can find
 	// the member already gone (prior attempt's response lost, or the
 	// session expired first). The member being out of the group is the
-	// goal state of leaving, not an error.
-	if errors.Is(err, kerr.UnknownMemberID) {
+	// goal state of leaving, not an error. The same holds if the group
+	// itself is gone.
+	if errors.Is(err, kerr.UnknownMemberID) || errors.Is(err, kerr.GroupIDNotFound) {
 		err = nil
 	}
 	sc.leaveErr = err
 }
 
-// closeShareSession releases any buffered records on this source,
-// drains fetchManager slots, then sends a FINAL_EPOCH ShareAcknowledge
-// (-1) with all remaining cursor.pendingAcks piggybacked. Called
-// from sc.leave after all workers have exited.
+// closeShareSession sends a FINAL_EPOCH ShareAcknowledge (-1) with all
+// remaining cursor.pendingAcks piggybacked. Called from sc.leave after
+// all workers have exited and every buffered fetch is released.
 func (s *source) closeShareSession(ctx context.Context) {
 	sc := s.share.sc
-	// Release buffered-but-never-polled records. Their acks land
-	// on cursor.pendingAcks and get piggybacked on the FINAL_EPOCH
-	// request below.
-	b := s.share.buffered
-	s.share.buffered = shareBufferedFetch{}
-	if b.doneFetch != nil { // source had a buffered fetch
-		b.doneFetch <- false
-		for ti := range b.fetch.Topics {
-			t := &b.fetch.Topics[ti]
-			for pi := range t.Partitions {
-				batchAckRecords(sc, t.Partitions[pi].Records, AckRelease, true)
-			}
-		}
-	}
 
 	// Drain all cursor acks. drainAcks(true) sets the closed flag
 	// atomically with the drain so post-leave Record.Ack gets a
@@ -709,6 +708,7 @@ func (s *source) closeShareSession(ctx context.Context) {
 	// waiting for the acquisition lock to expire.
 	s.share.mu.Lock()
 	epoch := s.share.sessionEpoch
+	gen := s.share.sessionGen
 	drains := s.drainAllShareAcks(true)
 	s.share.mu.Unlock()
 	var nAcks int64
@@ -723,7 +723,7 @@ func (s *source) closeShareSession(ctx context.Context) {
 	// The broker would reject them per-partition
 	// anyway (their original session is gone), and we notify the
 	// user via the shareAckCallback for consistency.
-	nLive, nStaleAcks, staleResults := filterStaleEntries(s, epoch, drains)
+	nLive, nStaleAcks, staleResults := filterStaleEntries(s, gen, drains)
 	sc.enqueueCallback(staleResults, nStaleAcks)
 	if nStaleAcks > 0 {
 		sc.cfg.logger.Log(LogLevelInfo, "share session close: dropped stale-epoch acks",
@@ -749,8 +749,12 @@ func (s *source) closeShareSession(ctx context.Context) {
 	// response handler doesn't flag partitions we never sent (e.g.
 	// a drain whose entries all have status=0 produces an empty
 	// range list from buildAckRanges and is skipped below).
+	// Gaps can survive the stale filter with no live user ack; send
+	// them too, else closing the session releases those offsets
+	// rather than archiving them (see shareAck).
+	liveGaps := slices.ContainsFunc(drains, func(d cursorAckDrain) bool { return len(d.gaps) > 0 })
 	var drainIdx map[tidp]int
-	if nLive > 0 {
+	if nLive > 0 || liveGaps {
 		drainIdx = make(map[tidp]int, len(drains))
 		topicIdx := make(map[[16]byte]int)
 		for i, d := range drains {
@@ -792,12 +796,12 @@ func (s *source) closeShareSession(ctx context.Context) {
 		"piggybacked_ack_records", nLive,
 	)
 
-	// nil ctx on brokerOrErr is intentional: this matches the
+	// nil ctx on shareBroker is intentional: this matches the
 	// classic killSessionOnClose idiom (source.go's
 	// killSessionOnClose). We want to find the broker without
 	// getting stuck waiting on a broker-lookup ctx; the actual
 	// request below uses the caller-supplied ctx for its timeout.
-	br, err := s.cl.brokerOrErr(nil, s.nodeID, errUnknownBroker)
+	br, err := s.shareBroker(nil)
 	if err != nil {
 		sc.cfg.logger.Log(LogLevelDebug, "share session close: unable to find broker",
 			"broker", logID(s.nodeID),
@@ -806,23 +810,13 @@ func (s *source) closeShareSession(ctx context.Context) {
 		sc.enqueueAckErrors(drains, err, nAcks-nStaleAcks) // piggybacked acks lost, decrement pendingAcks
 		return
 	}
-	done := make(chan struct{})
-	var respErr error
-	var resp *kmsg.ShareAcknowledgeResponse
-	br.do(ctx, req, func(k kmsg.Response, e error) {
-		respErr = e
-		if k != nil {
-			resp, _ = k.(*kmsg.ShareAcknowledgeResponse)
-		}
-		close(done)
-	})
-	select {
-	case <-done:
-	case <-ctx.Done():
+	kresp, respErr := br.waitResp(ctx, req)
+	if respErr != nil && ctx.Err() != nil {
 		sc.enqueueAckErrors(drains, ctx.Err(), nAcks-nStaleAcks) // ctx expired before response; acks lost, decrement pendingAcks
 		s.resetShareSession()
 		return
 	}
+	resp, _ := kresp.(*kmsg.ShareAcknowledgeResponse)
 
 	// Per-partition callback dispatch.
 	if respErr != nil {
@@ -916,16 +910,16 @@ func (s *source) closeShareSession(ctx context.Context) {
 //  1. Local (here): revoke cursors, drain-and-close them (so
 //     post-purge Record.Ack returns errShareConsumerLeft), remove
 //     from tps and reSeen.
-//  2. Server (async): the next heartbeat sends the updated
-//     SubscribedTopicNames; the coordinator revokes; the next
-//     heartbeat response drives assignPartitions to clean up
-//     nowAssigned.
+//  2. Server (async): the next heartbeat sends SubscribedTopicNames;
+//     the coordinator revokes, or assigns anew what was added back;
+//     the heartbeat response drives assignPartitions.
 func (sc *shareConsumer) purgeTopics(topics []string) {
 	sc.cfg.logger.Log(LogLevelDebug, "purging share group topics",
 		"group", sc.cfg.shareGroup,
 		"topics", topics,
 	)
 	tps := sc.tps.load()
+	var toSend map[*source][]cursorAckDrain
 	for _, topic := range topics {
 		tp, ok := tps[topic]
 		if !ok {
@@ -935,17 +929,49 @@ func (sc *shareConsumer) purgeTopics(topics []string) {
 		for i := range td.partitions {
 			cursor := td.partitions[i].shareCursor
 			cursor.assigned.Store(false)
-			cursor.source.Load().removeShareCursor(cursor)
-			entries, _ := cursor.drainAcks(true)
-			if n := int64(len(entries)); n > 0 {
-				sc.enqueueCallback(ShareAckResults{{cursor.topic, cursor.partition, errShareConsumerLeft}}, n)
+			src := cursor.source.Load()
+			src.removeShareCursor(cursor)
+			entries, gaps := cursor.drainAcks(true)
+			if len(entries) > 0 || len(gaps) > 0 {
+				if toSend == nil {
+					toSend = make(map[*source][]cursorAckDrain)
+				}
+				toSend[src] = append(toSend[src], cursorAckDrain{cursor: cursor, entries: entries, gaps: gaps})
 			}
 		}
+	}
+	// Acks made before the purge are still sent, as Java does: failing
+	// them would redeliver records the user already processed. The
+	// source loop sends them with its next request. Leaving sets dying
+	// under sc.mu before closing any session, so checking it under sc.mu
+	// means either the close drains these or we fail them here.
+	var left ShareAckResults
+	var nLeft int64
+	sc.mu.Lock()
+	for src, drains := range toSend {
+		if sc.dying {
+			for _, d := range drains {
+				if n := int64(len(d.entries)); n > 0 {
+					left = append(left, ShareAckResult{d.cursor.topic, d.cursor.partition, errShareConsumerLeft})
+					nLeft += n
+				}
+			}
+			continue
+		}
+		src.share.mu.Lock()
+		src.share.purgedAcks = append(src.share.purgedAcks, drains...)
+		src.share.mu.Unlock()
+		src.signalShareAcks()
+	}
+	sc.mu.Unlock()
+	if nLeft > 0 {
+		sc.enqueueCallback(left, nLeft)
 	}
 	for _, topic := range topics {
 		delete(sc.reSeen, topic)
 	}
 	sc.tps.purgeTopics(topics)
+	sc.resubscribe.Store(true)
 }
 
 ////////////
@@ -999,7 +1025,7 @@ func (sc *shareConsumer) manage() {
 		}
 
 		switch {
-		case errors.Is(err, context.Canceled):
+		case errors.Is(err, context.Canceled), sc.cl.ctx.Err() != nil:
 			return
 
 		case errors.Is(err, kerr.UnknownMemberID),
@@ -1098,8 +1124,21 @@ func (sc *shareConsumer) heartbeat() (time.Duration, error) {
 		req.RackID = &sc.cfg.rack
 	}
 
+	if sc.resubscribe.Swap(false) {
+		sc.lastSentSubscribedTopics = nil
+	}
 	tps := sc.tps.load()
 	subscribedTopics := slices.Sorted(maps.Keys(tps))
+	if len(subscribedTopics) == 0 {
+		// Every topic was purged. The broker reads a null list as
+		// unchanged and rejects an empty list when joining, so we
+		// send an empty list to drop our subscription, or wait to
+		// join until topics are added back.
+		if req.MemberEpoch == 0 {
+			return sc.cfg.heartbeatInterval, nil
+		}
+		subscribedTopics = []string{}
+	}
 	if sc.lastSentSubscribedTopics == nil || !slices.Equal(subscribedTopics, sc.lastSentSubscribedTopics) {
 		req.SubscribedTopicNames = subscribedTopics
 	}
@@ -1311,144 +1350,56 @@ func (sc *shareConsumer) assignPartitions(assignments map[string][]int32) {
 	sc.nowAssigned.store(assignments)
 }
 
-// applyMoves moves share cursors to new leaders based on CurrentLeader
-// hints from a ShareFetch response. When the response's NodeEndpoints
-// list includes brokers we do not yet know about, register them first
-// (via the kip951move pattern) so we can move the cursor without
-// waiting for a metadata refresh. The move runs asynchronously inside
-// blockingMetadataFn so it serializes with metadata updates and purge,
-// matching the kip951move pattern for producers.
-func (sc *shareConsumer) applyMoves(moves []shareMove, endpoints []BrokerMetadata) {
-	if len(moves) == 0 {
+// applyMoves moves share cursors to the leaders staged from CurrentLeader
+// hints in s's response, through the same kip951move as the classic
+// consumer. The move runs asynchronously inside blockingMetadataFn so it
+// serializes with metadata updates and purge.
+func (sc *shareConsumer) applyMoves(s *source, k kip951move) {
+	if len(k.shareCursors) == 0 {
 		return
 	}
 	// Mark each migrating cursor unusable BEFORE spawning, on this (the
 	// fetch) goroutine, so the very next createShareReq already skips it.
 	// Setting it inside the spawned goroutine would race the next fetch,
 	// which could rebuild a request that re-fetches the partition (getting
-	// NOT_LEADER again) before the goroutine runs. applyMovesBlocking clears
-	// the flag once the migration has run. See shareCursor.moving.
-	for i := range moves {
-		moves[i].cursor.moving.Store(true)
+	// NOT_LEADER again) before the goroutine runs. doMove clears the flag
+	// once the migration has run. See shareCursor.moving.
+	//
+	// A cursor that moved to another source while we handled the response
+	// is no longer on this source, so we drop its staged move. A move
+	// removes the cursor under s.share.mu.
+	s.share.mu.Lock()
+	for c := range k.shareCursors {
+		if c.source.Load() != s {
+			delete(k.shareCursors, c)
+			continue
+		}
+		c.moving.Store(true)
 	}
-	go sc.applyMovesBlocking(moves, endpoints)
+	s.share.mu.Unlock()
+	if len(k.shareCursors) == 0 {
+		return
+	}
+	go sc.applyMovesBlocking(k)
 }
 
 // applyMovesBlocking performs the cursor migration on the metadata loop.
 // It registers as a share-consumer worker (incWorker/decWorker) so leave's
-// barrier waits for an in-flight migration before it drains and closes the
-// per-source sessions: the move runs via blockingMetadataFn and can relocate
-// a cursor (or create a brand-new source) concurrently with leave. Without
-// the worker registration, a CurrentLeader-hint move racing LeaveGroup/Close
-// can land a cursor on a source whose closeShareSession already drained (or
-// on a source created after leave snapshotted the source list), stranding
-// that cursor's pending acks: sc.pendingAcks never returns to 0 (FlushAcks
-// hangs) and the held records release only via the broker's acquisition-lock
-// timeout. If the consumer is already dying, incWorker returns false and the
-// move is skipped; the cursor stays on its current source, which the leave's
-// closeShareSession drains.
-func (sc *shareConsumer) applyMovesBlocking(moves []shareMove, endpoints []BrokerMetadata) {
+// barrier waits for a queued move before it drains and closes the
+// per-source sessions. The relocation itself is in migrateShareCursorTo,
+// which registers again and explains the leave race. If the consumer is
+// already dying, incWorker returns false and the move is skipped; the cursor
+// stays on its current source, which the leave's closeShareSession drains.
+func (sc *shareConsumer) applyMovesBlocking(k kip951move) {
 	if !sc.incWorker() {
 		return
 	}
 	defer sc.decWorker()
-	sc.cl.blockingMetadataFn(func() {
-		// Seed any brokers from the response's NodeEndpoints that we
-		// do not yet know about. Same merge-without-remove invariant
-		// as kip951move.ensureBrokers.
-		if len(endpoints) > 0 {
-			k := kip951move{brokers: endpoints}
-			k.ensureBrokers(sc.cl)
-		}
-		// Ensure per-broker sink+source exist for every move target,
-		// and snapshot the sink+source pointer per leader to avoid
-		// repeated locks.
-		leaderSrcs := make(map[int32]*source, len(moves))
-		sc.cl.sinksAndSourcesMu.Lock()
-		for _, m := range moves {
-			if _, exists := leaderSrcs[m.leaderID]; exists {
-				continue
-			}
-			sns, ok := sc.cl.sinksAndSources[m.leaderID]
-			if !ok {
-				sns = sinkAndSource{
-					sink:   sc.cl.newSink(m.leaderID),
-					source: sc.cl.newSource(m.leaderID),
-				}
-				sc.cl.sinksAndSources[m.leaderID] = sns
-			}
-			leaderSrcs[m.leaderID] = sns.source
-		}
-		sc.cl.sinksAndSourcesMu.Unlock()
-
-		// Safety: Any leader whose endpoint we didn't see needs
-		// metadata to populate cl.brokers.
-		seenEndpoint := make(map[int32]struct{}, len(endpoints))
-		for _, ep := range endpoints {
-			seenEndpoint[ep.NodeID] = struct{}{}
-		}
-		needsMeta := false
-		for _, m := range moves {
-			if _, ok := seenEndpoint[m.leaderID]; !ok {
-				needsMeta = true
-				break
-			}
-		}
-		if needsMeta {
-			sc.cl.triggerUpdateMetadataNow("share cursor CurrentLeader hint points to broker not in NodeEndpoints")
-		}
-
-		id2t := sc.cl.id2tMap()
-		tps := sc.tps.load()
-
-		var moved int
-		for _, m := range moves {
-			topicName := id2t[m.topicID]
-			if topicName == "" {
-				continue
-			}
-			tp, ok := tps[topicName]
-			if !ok {
-				continue
-			}
-			td := tp.load()
-			if m.partition < 0 || int(m.partition) >= len(td.partitions) {
-				continue
-			}
-			cursor := td.partitions[m.partition].shareCursor
-			oldSource := cursor.source.Load()
-			if oldSource.nodeID == m.leaderID {
-				continue
-			}
-			newSource := leaderSrcs[m.leaderID]
-			oldSource.removeShareCursor(cursor)
-			cursor.source.Store(newSource)
-			newSource.addShareCursor(cursor)
-			moved++
-		}
-		if moved > 0 {
-			sc.cfg.logger.Log(LogLevelInfo, "migrated share cursors via CurrentLeader hints",
-				"total_hints", len(moves),
-				"applied", moved,
-			)
-		}
-
-		// Re-enable each cursor for fetching now that its move has run, and
-		// re-signal its (current) source. addShareCursor above woke the new
-		// source's loop while moving was still set, so that loop may have
-		// skipped this cursor and exited via maybeFinish before we got here;
-		// maybeShareConsume re-fetches it. Cursors whose move was skipped
-		// (topic unresolved, out of range, already on the leader) are
-		// re-enabled on their current source so they retry. This clear runs
-		// before decWorker, so it cannot race leave's barrier; the dying
-		// bail and the cl.ctx escape skip it, but those are shutdown paths
-		// where closeShareSession drains the cursor regardless of moving.
-		for i := range moves {
-			c := moves[i].cursor
-			c.moving.Store(false)
-			c.source.Load().maybeShareConsume()
-		}
-	})
+	// doMove clears moving before we decWorker, so the clear cannot race
+	// leave's barrier. If incWorker fails above, or blockingMetadataFn
+	// returns on cl.ctx, doMove never runs; both happen only at shutdown,
+	// where closeShareSession drains each cursor regardless of moving.
+	sc.cl.blockingMetadataFn(func() { k.doMove(sc.cl) })
 }
 
 ////////////
@@ -1502,7 +1453,12 @@ func (s *source) loopShareFetch() {
 		ackTimer  *time.Timer
 		ackTimerC <-chan time.Time // nil until acks are pending
 
-		resetAckTimer = func() {
+		// The timer bounds how long an ack waits, so a running timer is
+		// not pushed back by later acks.
+		startAckTimer = func() {
+			if ackTimerC != nil {
+				return
+			}
 			if ackTimer == nil {
 				ackTimer = time.NewTimer(time.Second)
 			} else {
@@ -1536,24 +1492,19 @@ func (s *source) loopShareFetch() {
 			select {
 			case <-sc.fm.ctx.Done():
 				return
+			case <-s.share.dead:
+				s.fetchState.hardFinish()
+				return
 			case <-s.share.ackCh:
-				resetAckTimer()
+				startAckTimer()
 			case <-s.share.ackFlushCh:
 				flushAcks()
 			case <-ackTimerC:
+				// Like the classic loop, we only exit through
+				// the request path below: exiting here could
+				// leave a fetch buffered with no loop to fetch
+				// after it is taken.
 				flushAcks()
-				// No more acks: We try finishing by doing a
-				// quick check of cursors, the check that is
-				// done when actually building a ShareFetch.
-				//
-				// If we DO loop back to the start (maybe two
-				// acks bumped workState to continueWorking),
-				// we will go through the full request flow and
-				// exit after creating an empty request, same
-				// as the normal consumer.
-				if again := s.fetchState.maybeFinish(false); !again {
-					return
-				}
 			case <-s.sem:
 				break unbuffered
 			}
@@ -1564,8 +1515,11 @@ func (s *source) loopShareFetch() {
 			select {
 			case <-sc.fm.ctx.Done():
 				return
+			case <-s.share.dead:
+				s.fetchState.hardFinish()
+				return
 			case <-s.share.ackCh:
-				resetAckTimer()
+				startAckTimer()
 			case <-s.share.ackFlushCh:
 				flushAcks()
 			case <-ackTimerC:
@@ -1581,8 +1535,12 @@ func (s *source) loopShareFetch() {
 			case <-sc.fm.ctx.Done():
 				sc.fm.cancelFetchCh <- canFetch
 				return
+			case <-s.share.dead:
+				sc.fm.cancelFetchCh <- canFetch
+				s.fetchState.hardFinish()
+				return
 			case <-s.share.ackCh:
-				resetAckTimer()
+				startAckTimer()
 			case <-s.share.ackFlushCh:
 				flushAcks()
 			case <-ackTimerC:
@@ -1592,13 +1550,15 @@ func (s *source) loopShareFetch() {
 					doneFetch <- false
 					return
 				}
-				fetched := s.shareFetch(doneFetch)
+				fetched, acked := s.shareFetch(doneFetch)
 				// If we fetched, any pending acks from this source's
-				// cursors were piggybacked on the request. Stop the
-				// ack timer; if more acks arrive between here and
-				// the next loop iteration, a signal is waiting in
-				// share.ackCh that will restart the timer.
-				if fetched {
+				// cursors were piggybacked on the request; with nothing
+				// to fetch, they were sent on their own. Stop the ack
+				// timer, else with nothing to fetch we loop until it
+				// fires; if more acks arrive between here and the next
+				// loop iteration, a signal is waiting in share.ackCh
+				// that will restart the timer.
+				if fetched || acked {
 					stopAckTimer()
 				}
 				if !s.fetchState.maybeFinish(fetched || ackTimerC != nil) {
@@ -1610,15 +1570,23 @@ func (s *source) loopShareFetch() {
 	}
 }
 
-func (s *sourceShare) takeBuffered(paused pausedTopics) Fetch {
-	sc := s.sc
+// Clears the buffered fetch, finishes the fetch for the fetch manager, and
+// counts the fetch's records as unbuffered. Every path that removes a
+// buffered fetch goes through here.
+//
+// Must be called with c.sourcesReadyMu held.
+func (s *sourceShare) takeBufferedFn(polled bool) Fetch {
 	b := s.buffered
 	s.buffered = shareBufferedFetch{}
 	b.doneFetch <- true
 	close(s.s.sem)
+	s.s.hookDeferUnbuffered(&b.fetch, polled) // callers strip or release only after this capture
+	return b.fetch
+}
 
-	f := b.fetch
-	s.s.hookDeferUnbuffered(&f, true) // unbuffered, polled; capture precedes the strip below
+func (s *sourceShare) takeBuffered(paused pausedTopics) Fetch {
+	sc := s.sc
+	f := s.takeBufferedFn(true)
 
 	// Strip paused partitions from the returned fetch and release
 	// their records back to the broker for redelivery.
@@ -1747,9 +1715,24 @@ func (s *sourceShare) takeNBuffered(paused pausedTopics, n int) (Fetch, int, boo
 func (s *source) shareAck(predrained []cursorAckDrain) {
 	sc := s.share.sc
 
+	// After a requeue below, we wait out a backoff before we send acks
+	// by themselves again. Without the wait, every flush, ack timer,
+	// and round of a source with nothing to fetch would send the
+	// requeued acks again before the backoff ends.
+	//
+	// shareFetch passes predrained when the acks it drained include a
+	// renew. A renew cannot go in a ShareFetch, so shareFetch has us send
+	// the drained acks first. We send predrained acks without waiting
+	// until ackRetryAt, which is fine; we don't want to block a fetch,
+	// the end result is we retry acks early.
+	if predrained == nil && time.Until(s.share.ackRetryAt) > 0 {
+		return
+	}
+
 	var drains []cursorAckDrain
 	s.share.mu.Lock() // guard concurrent cursor movement
 	epoch := s.share.sessionEpoch
+	gen := s.share.sessionGen
 	if predrained != nil {
 		drains = predrained
 	} else {
@@ -1758,10 +1741,11 @@ func (s *source) shareAck(predrained []cursorAckDrain) {
 	s.share.mu.Unlock()
 
 	if len(drains) == 0 {
+		s.share.ackRequeues = 0 // a fetch took the requeued acks along
 		return
 	}
 
-	nAcks, nStaleAcks, staleResults := filterStaleEntries(s, epoch, drains)
+	nAcks, nStaleAcks, staleResults := filterStaleEntries(s, gen, drains)
 
 	sc.enqueueCallback(staleResults, nStaleAcks)
 	// nAcks counts only user ack entries; gap/release ranges are filtered
@@ -1843,7 +1827,7 @@ func (s *source) shareAck(predrained []cursorAckDrain) {
 	// But, if the request did not leave the client, we benefit, and
 	// failing early if the req didn't is worse.
 	kresp, err := s.cl.retryableBrokerFn(func() (*broker, error) {
-		return s.cl.brokerOrErr(sc.cl.ctx, s.nodeID, errUnknownBroker)
+		return s.shareBroker(sc.cl.ctx)
 	}).Request(sc.cl.ctx, req)
 	if err != nil {
 		sc.cfg.logger.Log(LogLevelDebug, "share ack request failed",
@@ -1868,11 +1852,28 @@ func (s *source) shareAck(predrained []cursorAckDrain) {
 	s.bumpShareSessionEpochIfCurrent(epoch) // concurrent session reset / disconnect could have reset us
 
 	var (
-		seen     = make(map[tidp]struct{}, len(drains))
-		results  ShareAckResults
-		moves    []shareMove
-		requeued int64
+		seen      = make(map[tidp]struct{}, len(drains))
+		results   ShareAckResults
+		kmove     kip951move
+		brokers   []BrokerMetadata
+		requeued  int64
+		retry     bool // we requeued acks
+		now       = time.Now().UnixNano()
+		backoff   time.Duration // of the retry, set at the first retryable partition error
+		renewed   int64         // the lock deadline of the records this request renewed
+		leaderErr bool          // a leader error with no hint we can act on
 	)
+	if ms := resp.AcquisitionLockTimeoutMillis; req.IsRenewAck && ms > 0 {
+		renewed = now + int64(ms)*int64(time.Millisecond)
+	}
+	for _, ep := range resp.NodeEndpoints {
+		brokers = append(brokers, BrokerMetadata{
+			NodeID: ep.NodeID,
+			Host:   ep.Host,
+			Port:   ep.Port,
+			Rack:   ep.Rack,
+		})
+	}
 	for _, rt := range resp.Topics {
 		for _, rp := range rt.Partitions {
 			tpKey := tidp{rt.TopicID, rp.Partition}
@@ -1893,18 +1894,31 @@ func (s *source) shareAck(predrained []cursorAckDrain) {
 			var partErr error
 			if rp.ErrorCode != 0 {
 				partErr = kerr.ErrorForCode(rp.ErrorCode)
-				if rp.CurrentLeader.LeaderID >= 0 && rp.CurrentLeader.LeaderEpoch >= 0 {
-					moves = append(moves, shareMove{
-						topicID:   rt.TopicID,
-						partition: rp.Partition,
-						leaderID:  rp.CurrentLeader.LeaderID,
-						cursor:    drained.cursor,
-					})
+				if !kmove.maybeAddSharePartition(sc, drained.cursor, rp.ErrorCode, rp.CurrentLeader.LeaderID, rp.CurrentLeader.LeaderEpoch, brokers) &&
+					(rp.ErrorCode == kerr.NotLeaderForPartition.Code || rp.ErrorCode == kerr.FencedLeaderEpoch.Code) {
+					leaderErr = true
 				}
 				if isShareAckRetryable(partErr) {
-					drained.requeue(sc)
+					// The broker neither took nor refused the acks.
+					// We retry the acks of each record that can
+					// still be acked when the retry goes out. Past
+					// a record's acquisition lock deadline, the
+					// broker has released the record, and one such
+					// record in a request fails the acks of its
+					// whole partition, so those acks fail here.
+					// A gap past its deadline is dropped. The other
+					// gaps go back with the records, or alone.
+					if backoff == 0 {
+						backoff = sc.cfg.retryBackoff(s.share.ackRequeues + 1)
+					}
+					expired := drained.expire(now + backoff.Nanoseconds())
+					retry = drained.requeue(sc) || retry
 					requeued += int64(len(drained.entries))
-					continue
+					if len(expired) == 0 {
+						continue
+					}
+					drained.entries = expired // reported below
+					partErr = fmt.Errorf("%w: %w", errShareAckDeadline, partErr)
 				}
 			}
 
@@ -1915,10 +1929,20 @@ func (s *source) shareAck(predrained []cursorAckDrain) {
 			// no-op on every entry.
 			if req.IsRenewAck {
 				for _, e := range drained.entries {
-					e.status.CompareAndSwap(int32(AckRenew), 0)
+					if e.status.CompareAndSwap(int32(AckRenew), 0) && partErr == nil && renewed != 0 {
+						e.renewedDeadline.Store(renewed)
+					}
 				}
 			}
 
+			// NOTE: Kafka refuses a partition's acks together when
+			// one record is no longer acquired, so the ack of a
+			// record whose lock ended fails the acks sent with it
+			// for records that are still acquired, and those
+			// records are delivered again. We accept this: it is
+			// unlikely acks have different deadlines; AckRenew is
+			// meant for the case of processing one record at a
+			// time, and you need to renew that one specific record.
 			results = append(results, ShareAckResult{
 				Topic:     drained.cursor.topic,
 				Partition: rp.Partition,
@@ -1940,29 +1964,42 @@ func (s *source) shareAck(predrained []cursorAckDrain) {
 				Partition: tp.p,
 				Err:       errBrokerOmittedAckPartition,
 			})
-		}
-	}
-	if len(moves) > 0 {
-		var moveBrokers []BrokerMetadata
-		if len(resp.NodeEndpoints) > 0 {
-			moveBrokers = make([]BrokerMetadata, 0, len(resp.NodeEndpoints))
-			for _, ep := range resp.NodeEndpoints {
-				moveBrokers = append(moveBrokers, BrokerMetadata{
-					NodeID: ep.NodeID,
-					Host:   ep.Host,
-					Port:   ep.Port,
-					Rack:   ep.Rack,
-				})
+			if req.IsRenewAck { // as for an answered partition: the record can be renewed again
+				for _, e := range drained.entries {
+					e.status.CompareAndSwap(int32(AckRenew), 0)
+				}
 			}
 		}
-		sc.applyMoves(moves, moveBrokers)
 	}
+	// A standalone ack can be the last request for a cursor, with no fetch
+	// error after it to refresh metadata: do it here.
+	if leaderErr {
+		sc.cl.triggerUpdateMetadataNow("share ack leader error without a usable CurrentLeader hint")
+	}
+	sc.applyMoves(s, kmove)
 	sc.enqueueCallback(results, nAcks-requeued)
+
+	// Nothing else sends requeued acks again: with a fetch buffered or
+	// nothing to fetch, the loop sends no request. FlushAcks would wait
+	// for good, and a gap's offsets would stay locked on the broker
+	// until their lock ends. One timer per source signals a flush after
+	// the backoff.
+	if !retry {
+		s.share.ackRequeues = 0
+		return
+	}
+	s.share.ackRequeues++
+	s.share.ackRetryAt = time.Now().Add(backoff)
+	if s.share.ackRetryWake == nil {
+		s.share.ackRetryWake = time.AfterFunc(backoff, s.signalShareAckFlush)
+	} else {
+		s.share.ackRetryWake.Reset(backoff)
+	}
 }
 
 // releaseUndeliverable releases records that were "acquired" but for which the
 // broker gave us no record data (i.e. protocol violation).
-func (s *source) releaseUndeliverable(cursor *shareCursor, acquired []kmsg.ShareFetchResponseTopicPartitionAcquiredRecord, epoch int32) {
+func (s *source) releaseUndeliverable(cursor *shareCursor, acquired []kmsg.ShareFetchResponseTopicPartitionAcquiredRecord, gen uint32, deadline int64) {
 	if len(acquired) == 0 {
 		return
 	}
@@ -1972,11 +2009,12 @@ func (s *source) releaseUndeliverable(cursor *shareCursor, acquired []kmsg.Share
 			continue // inverted range, skip
 		}
 		releases = append(releases, shareAckRange{
-			firstOffset:  ar.FirstOffset,
-			lastOffset:   ar.LastOffset,
-			source:       s,
-			sessionEpoch: epoch,
-			ackType:      int8(AckRelease),
+			firstOffset: ar.FirstOffset,
+			lastOffset:  ar.LastOffset,
+			source:      s,
+			sessionGen:  gen,
+			ackType:     int8(AckRelease),
+			deadline:    deadline,
 		})
 	}
 	cursor.enqueueGaps(releases)
@@ -2061,11 +2099,43 @@ func (sc *shareConsumer) drainCallbacks(entry shareCallbackEntry) {
 	}
 }
 
+// Removes and returns the entries whose record's acquisition lock deadline
+// is not ahead of `at`, and drops the gaps whose deadline is not ahead of
+// `at`. The drain keeps the others.
+func (d *cursorAckDrain) expire(at int64) (expired []*shareAckState) {
+	var live []*shareAckState // a new slice: the caller's slice shares our backing array
+	for _, e := range d.entries {
+		if e.deadline() > at {
+			live = append(live, e)
+		} else {
+			expired = append(expired, e)
+		}
+	}
+	d.entries = live
+	// A clone, for the same reason live is a new slice.
+	d.gaps = slices.DeleteFunc(slices.Clone(d.gaps), func(g shareAckRange) bool { return g.deadline <= at })
+	return expired
+}
+
+// Returns the record's acquisition lock deadline: its batch's, or its own
+// after a renew.
+func (st *shareAckState) deadline() int64 {
+	if d := st.renewedDeadline.Load(); d != 0 {
+		return d
+	}
+	return st.slab.acqLockDeadlineNanos
+}
+
 // requeue puts a drain's entries and gaps back onto its cursor in
 // one mutex acquisition. If the cursor is closed (e.g. after
 // PurgeTopics), entries fire the left-group callback; gaps are
 // silently dropped.
-func (d *cursorAckDrain) requeue(sc *shareConsumer) {
+//
+// We signal the cursor's source when anything goes back, and return whether
+// anything did. The cursor can have moved to another source while the
+// request was in flight, and a source that has a fetch buffered, or nothing
+// to fetch, sends nothing until a poll or a signal.
+func (d *cursorAckDrain) requeue(sc *shareConsumer) (requeued bool) {
 	c := d.cursor
 	c.ackMu.Lock()
 	if c.closed {
@@ -2073,11 +2143,16 @@ func (d *cursorAckDrain) requeue(sc *shareConsumer) {
 		if len(d.entries) > 0 {
 			sc.enqueueCallback(ShareAckResults{{c.topic, c.partition, errShareConsumerLeft}}, int64(len(d.entries)))
 		}
-		return
+		return false
 	}
 	c.pendingAcks = append(c.pendingAcks, d.entries...)
 	c.pendingGaps = append(c.pendingGaps, d.gaps...)
 	c.ackMu.Unlock()
+	if len(d.entries) == 0 && len(d.gaps) == 0 {
+		return false
+	}
+	c.source.Load().signalShareAcks()
+	return true
 }
 
 // enqueueGaps appends gap/release ranges to the cursor's pendingGaps.
@@ -2121,6 +2196,25 @@ func (s *source) drainAllShareAcks(close bool) []cursorAckDrain {
 			drains = append(drains, cursorAckDrain{cursor: c, entries: entries, gaps: gaps})
 		}
 	}
+	// A purged partition can be consumed again before its acks are
+	// sent. Its acks then join the new cursor's drain, or go out under
+	// the new cursor, so the partition is listed once in the request and
+	// the response's records go to the live cursor, not the closed one.
+	for _, p := range s.share.purgedAcks {
+		same := func(c *shareCursor) bool {
+			return c.topicID == p.cursor.topicID && c.partition == p.cursor.partition
+		}
+		if i := slices.IndexFunc(drains, func(d cursorAckDrain) bool { return same(d.cursor) }); i >= 0 {
+			drains[i].entries = append(drains[i].entries, p.entries...)
+			drains[i].gaps = append(drains[i].gaps, p.gaps...)
+			continue
+		}
+		if i := slices.IndexFunc(s.share.cursors, same); i >= 0 {
+			p.cursor = s.share.cursors[i]
+		}
+		drains = append(drains, p)
+	}
+	s.share.purgedAcks = nil
 	return drains
 }
 
@@ -2226,25 +2320,24 @@ func (st *shareAckState) tryAck(status AckStatus, strictZero bool) bool {
 // filterStaleEntries mutates drains in-place to drop ack entries
 // (and gap ranges) that the broker cannot honor, reporting them via
 // the user callback as pre-filtered drops. Two categories, both
-// derived from the per-entry slab's ackSource and sessionEpoch:
+// derived from the per-entry slab's ackSource and sessionGen:
 //
-//  1. slab.ackSource == s && slab.sessionEpoch > epoch: same source,
-//     entry stamped with an epoch higher than the current session
-//     epoch: a session reset happened and the broker lost record state.
+//  1. slab.ackSource == s && slab.sessionGen != gen: same source,
+//     entry stamped in an earlier session: a session reset happened
+//     and the broker lost record state.
 //
 //  2. slab.ackSource != s: the cursor migrated from the original
 //     source to s after the acks were queued. Acquisition state is
 //     not transferred to the new broker.
 //
-// Edge cases: enough epoch bumps happen, or the leader transfer from
-// A to B then back; it's fine, we'll just have a wasted round trip
-// and the broker rejects the acks.
+// Edge case: the leader moves from A to B and back to A; it's fine,
+// we'll just have a wasted round trip and the broker rejects the acks.
 //
 // Returns:
 //   - nAcks: count of deliverable (non-stale, non-migrated) records
 //   - nStaleAcks: count of pre-filtered records (stale + migrated)
 //   - staleResults: per-cursor pre-filter results for the user callback
-func filterStaleEntries(s *source, epoch int32, drains []cursorAckDrain) (nUserAcks, nStaleUserAcks int64, staleResults ShareAckResults) {
+func filterStaleEntries(s *source, gen uint32, drains []cursorAckDrain) (nUserAcks, nStaleUserAcks int64, staleResults ShareAckResults) {
 	for i := range drains {
 		d := &drains[i]
 
@@ -2253,7 +2346,7 @@ func filterStaleEntries(s *source, epoch int32, drains []cursorAckDrain) (nUserA
 		var dropErr error
 		for _, e := range d.entries {
 			switch {
-			case e.slab.ackSource == s && e.slab.sessionEpoch > epoch:
+			case e.slab.ackSource == s && e.slab.sessionGen != gen:
 				nStaleUserAcks++
 				if dropErr == nil {
 					dropErr = kerr.InvalidShareSessionEpoch
@@ -2274,7 +2367,7 @@ func filterStaleEntries(s *source, epoch int32, drains []cursorAckDrain) (nUserA
 		filteredGaps := d.gaps[:0]
 		for _, g := range d.gaps {
 			switch {
-			case g.source == s && g.sessionEpoch > epoch:
+			case g.source == s && g.sessionGen != gen:
 				// stale gap; drop silently (not counted in pendingAcks)
 			case g.source != s:
 				// migrated gap; drop silently
@@ -2311,10 +2404,10 @@ func ackTypes(t int8) []int8 {
 // pointer; entries with status 0 (reset or unhandled) are skipped.
 // hasRenew is true if any entry has AckRenew status.
 //
-// Entries and gaps are sorted by offset before coalescing so that
-// contiguous same-type ranges merge regardless of insertion order.
-// The two are built separately (gaps are acked immediately so they
-// rarely coalesce with user entries).
+// Entries and gaps are sorted and merged by offset before coalescing.
+// The broker requires a partition's batches in ascending offset order
+// and rejects the partition with INVALID_REQUEST otherwise; a gap for a
+// transaction marker can sit between two user acks.
 func buildAckRanges(entries []*shareAckState, gaps []shareAckRange) (ranges []shareAckRange, hasRenew bool) {
 	slices.SortFunc(entries, func(a, b *shareAckState) int {
 		return cmp.Compare(a.offset, b.offset)
@@ -2322,35 +2415,47 @@ func buildAckRanges(entries []*shareAckState, gaps []shareAckRange) (ranges []sh
 	slices.SortFunc(gaps, func(a, b shareAckRange) int {
 		return cmp.Compare(a.firstOffset, b.firstOffset)
 	})
-	// Dedupe: a single record can have multiple entries for the same offset
-	// (e.g. Ack(AckRenew) then Ack(AckAccept) both append; the terminal
-	// CAS overwrites the renew but the renew entry remains in the slice).
-	// Both entries read the same final status, so emit only one. Without
-	// this, the request carries two adjacent [X,X,T] batches and the
-	// broker rejects with INVALID_RECORD_STATE.
-	var lastOffset int64 = -1
+	// Each offset goes out once: the broker rejects the whole partition
+	// if a batch starts before the previous one ends. A record can have
+	// several entries (Ack(AckRenew) then Ack(AckAccept) append twice
+	// and both read the final status), and a gap can cover an offset we
+	// also hold an entry or another gap for (the offset was redelivered,
+	// or a requeued gap was acquired again). The first to reach an offset
+	// wins.
+	end := int64(-1)
+	emit := func(r shareAckRange) {
+		if r.lastOffset <= end {
+			return
+		}
+		r.firstOffset = max(r.firstOffset, end+1)
+		ranges = coalesceAppendRange(ranges, r)
+		end = r.lastOffset
+	}
 	for _, e := range entries {
 		t := int8(e.status.Load())
 		if t == 0 {
 			continue // status was reset or not yet decided
 		}
-		if e.offset == lastOffset {
-			continue // duplicate from a renew-then-terminal sequence
+		for len(gaps) > 0 && gaps[0].firstOffset < e.offset {
+			emit(gaps[0])
+			gaps = gaps[1:]
 		}
-		lastOffset = e.offset
+		if e.offset <= end {
+			continue
+		}
 		if t == int8(AckRenew) {
 			hasRenew = true
 		}
-		ranges = coalesceAppendRange(ranges, shareAckRange{
-			firstOffset:  e.offset,
-			lastOffset:   e.offset,
-			source:       e.slab.ackSource,
-			sessionEpoch: e.slab.sessionEpoch,
-			ackType:      t,
+		emit(shareAckRange{
+			firstOffset: e.offset,
+			lastOffset:  e.offset,
+			source:      e.slab.ackSource,
+			sessionGen:  e.slab.sessionGen,
+			ackType:     t,
 		})
 	}
 	for _, g := range gaps {
-		ranges = coalesceAppendRange(ranges, g)
+		emit(g)
 	}
 	return
 }
@@ -2361,7 +2466,7 @@ func coalesceAppendRange(out []shareAckRange, r shareAckRange) []shareAckRange {
 	if n := len(out); n > 0 {
 		last := &out[n-1]
 		if last.ackType == r.ackType && last.source == r.source &&
-			last.sessionEpoch == r.sessionEpoch && last.lastOffset+1 == r.firstOffset {
+			last.sessionGen == r.sessionGen && last.lastOffset+1 == r.firstOffset {
 			last.lastOffset = r.lastOffset
 			return out
 		}
@@ -2373,20 +2478,32 @@ func coalesceAppendRange(out []shareAckRange, r shareAckRange) []shareAckRange {
 // FETCH // -- methods on source rather than shareSource b/c most need source fields
 ///////////
 
+// shareFetchAbandoned handles a ShareFetch given up on at its deadline and
+// returns whether the loop should keep going. With the client alive, the
+// fetch's connection was closed, which ended our broker session; nothing
+// else restarts the loop, so we reset and keep going.
+func (s *source) shareFetchAbandoned() bool {
+	if s.cl.ctx.Err() != nil {
+		return false
+	}
+	s.resetShareSession()
+	return true
+}
+
 // shareFetch orchestrates a share fetch: send the request, handle
 // errors and backoff, apply leader moves, dispatch ack callbacks,
 // and buffer the result. Per-partition handling lives in
 // handleShareReqResp.
-func (s *source) shareFetch(doneFetch chan<- bool) (fetched bool) {
+func (s *source) shareFetch(doneFetch chan<- bool) (fetched, acked bool) {
 	sc := s.share.sc
 	req, usable, piggybackAcks, sentPiggyback, nAcks, staleResults, nStaleAcks, hasRenew := s.createShareReq(false)
 
 	// Renew acks (type 4) cannot be piggybacked on a ShareFetch
 	// (the broker requires IsRenewAck + zero fetch params). If any
-	// are present, send ALL drained acks via standalone
+	// are present, send all drained acks via standalone
 	// ShareAcknowledge first, then rebuild the request without
-	// re-draining acks (they were already sent, new ones COULD
-	// have happened but we need forward progress...).
+	// re-draining acks: they were already sent, and any new ones
+	// wait for the next cycle.
 	if hasRenew {
 		sc.enqueueCallback(staleResults, nStaleAcks)
 		s.shareAck(piggybackAcks)
@@ -2419,7 +2536,7 @@ func (s *source) shareFetch(doneFetch chan<- bool) (fetched bool) {
 
 	if req == nil { // nothing to fetch or forget; fallback to a shareAck
 		s.shareAck(nil)
-		return false
+		return false, true
 	}
 
 	sc.cfg.logger.Log(LogLevelDebug, "sending share fetch",
@@ -2442,24 +2559,8 @@ func (s *source) shareFetch(doneFetch chan<- bool) (fetched bool) {
 	// the broker already processed, causing double-ack or stale-
 	// epoch errors on the FINAL_EPOCH resend path).
 	timeout := time.Duration(req.MaxWaitMillis)*time.Millisecond + 5*time.Second
-	var (
-		kresp       kmsg.Response
-		err         error
-		requested   = make(chan struct{})
-		ctx, cancel = context.WithTimeout(sc.cl.ctx, timeout)
-	)
+	ctx, cancel := context.WithTimeout(sc.cl.ctx, timeout)
 	defer cancel()
-
-	br, brerr := s.cl.brokerOrErr(ctx, s.nodeID, errUnknownBroker)
-	if brerr != nil {
-		close(requested)
-		err = brerr
-	} else {
-		br.do(ctx, req, func(k kmsg.Response, e error) {
-			kresp, err = k, e
-			close(requested)
-		})
-	}
 
 	// Wait for the response. ctx carries a MaxWait+5s deadline rather
 	// than fm.ctx cancellation: cancelling mid-fetch is lossy (the
@@ -2470,24 +2571,20 @@ func (s *source) shareFetch(doneFetch chan<- bool) (fetched bool) {
 	// hard-stuck case (broker unresponsive past the deadline) falls
 	// into the requeue path below, where closeShareSession re-sends
 	// the acks on the userCtx-bounded FINAL_EPOCH ShareAcknowledge.
-	select {
-	case <-requested:
-		if isContextErr(err) && ctx.Err() != nil {
-			// Deadline hit or cl.ctx cancelled. Requeue piggybacked
-			// acks so closeShareSession or a later fetch can retry.
-			for _, pa := range piggybackAcks {
-				pa.requeue(sc)
-			}
-			return false
-		}
-		fetched = true
-	case <-ctx.Done():
-		// cl.ctx cancelled or deadline. Requeue for closeShareSession.
+	var kresp kmsg.Response
+	br, err := s.shareBroker(ctx)
+	if err == nil {
+		kresp, err = br.waitResp(ctx, req)
+	}
+	if err != nil && ctx.Err() != nil {
+		// Deadline hit or cl.ctx cancelled. Requeue piggybacked
+		// acks so closeShareSession or a later fetch can retry.
 		for _, pa := range piggybackAcks {
 			pa.requeue(sc)
 		}
-		return false
+		return s.shareFetchAbandoned(), false
 	}
+	fetched = true
 
 	var didBackoff bool
 	backoff := func(why any) {
@@ -2499,15 +2596,16 @@ func (s *source) shareFetch(doneFetch chan<- bool) (fetched bool) {
 
 		// Like the classic source backoff: a fetch failure is the
 		// only signal we get when a broker dies (no response means no
-		// CurrentLeader hint), so opportunistically refresh metadata
-		// to migrate our cursors to the new leader.
-		s.cl.triggerUpdateMetadata(false, fmt.Sprintf("opportunistic load during share source backoff: %v", why))
+		// CurrentLeader hint), so we refresh metadata to migrate our
+		// cursors to the new leader.
+		s.cl.triggerUpdateMetadata(true, fmt.Sprintf("load during share source backoff: %v", why))
 		s.consecutiveFailures++
 		after := time.NewTimer(sc.cfg.retryBackoff(s.consecutiveFailures))
 		defer after.Stop()
 		select {
 		case <-after.C:
-		case <-ctx.Done():
+		case <-sc.fm.ctx.Done(): // not ctx, whose MaxWait+5s deadline can cut the backoff short
+		case <-s.share.dead:
 		}
 	}
 	defer func() {
@@ -2517,10 +2615,15 @@ func (s *source) shareFetch(doneFetch chan<- bool) (fetched bool) {
 	}()
 
 	if err != nil {
+		// As in fetch, a request or response over its size limit will
+		// likely be too large again, so we surface the error.
+		if errors.Is(err, errRequestTooLarge) || errors.Is(err, errResponseTooLarge) {
+			sc.c.addFakeReadyForDraining("", -1, err, "share fetch request or response is over its size limit")
+		}
 		s.resetShareSession()
 		backoff(err)
 		sc.enqueueAckErrors(piggybackAcks, err, nAcks)
-		return fetched
+		return fetched, false
 	}
 
 	resp := kresp.(*kmsg.ShareFetchResponse)
@@ -2530,16 +2633,37 @@ func (s *source) shareFetch(doneFetch chan<- bool) (fetched bool) {
 	if res.discardErr != nil {
 		// Top-level errors are not necessarily transient (e.g. group
 		// auth revoked mid-run answers GROUP_AUTHORIZATION_FAILED
-		// top-level on every fetch); without a backoff this loops at
-		// round-trip pace. Transport errors and all-errors-stripped
-		// responses already back off; treat top-level errors the same.
+		// top-level on every fetch); without a backoff this spin
+		// loops. Transport errors already back off; treat top-level
+		// errors the same.
 		sc.enqueueAckErrors(piggybackAcks, res.discardErr, nAcks)
 		backoff(res.discardErr)
-		return fetched
+		return fetched, false
 	}
 
-	if len(res.moves) > 0 {
-		sc.applyMoves(res.moves, res.moveBrokers)
+	sc.applyMoves(s, res.kmove)
+
+	// A leader move can take a cursor to another source while our request
+	// is in flight, and our response must not change a cursor we no
+	// longer own. The move removes the cursor under our share.mu, so we
+	// change counts under share.mu and only for cursors still on this
+	// source.
+	var fails int32
+	s.share.mu.Lock()
+	for _, c := range res.errored {
+		if c.source.Load() == s {
+			fails = max(fails, c.fetchFails.Add(1))
+		}
+	}
+	for _, c := range res.succeeded {
+		if c.source.Load() == s {
+			c.unknownIDFails.Store(0)
+			c.fetchFails.Store(0)
+		}
+	}
+	s.share.mu.Unlock()
+	if fails > 0 {
+		s.setRetryAt(sc.cfg.retryBackoff(int(fails)))
 	}
 
 	sc.enqueueCallback(res.ackResults, nAcks-res.ackRequeued)
@@ -2553,10 +2677,85 @@ func (s *source) shareFetch(doneFetch chan<- bool) (fetched bool) {
 		s.sem = make(chan struct{})
 		s.hookBuffered(&res.fetch)
 		sc.c.addSourceReadyForDraining(s)
-	} else if res.allErrsStripped {
-		backoff("empty share fetch response due to all partitions having retryable errors")
+		if s.share.isDead() {
+			s.discardShareBuffered() // kill ran while our request was in flight
+		}
 	}
-	return fetched
+	return fetched, false
+}
+
+// Stops a share source that the client is forgetting: the source's broker
+// left the cluster, and if the broker returns, the client creates a new
+// source for it. Kafka knows a share session by our group and member ID
+// alone, so a request from the old source would change the new source's
+// session.
+//
+// Closing dead ends the source's loop wherever the loop waits. After dead is
+// closed, createShareReq builds nothing and shareBroker finds no broker. We
+// drop the buffered fetch after closing dead: its records can no longer be
+// acked through this source.
+//
+// The loop can also be waiting on a response while we run. If the loop
+// buffers that fetch after we look, the loop sees dead and drops the fetch
+// itself: we close dead before we look, and the loop buffers before it
+// checks.
+func (s *source) kill() {
+	if s.share.sc == nil {
+		return
+	}
+	close(s.share.dead)
+	s.discardShareBuffered()
+}
+
+func (s *sourceShare) isDead() bool {
+	select {
+	case <-s.dead:
+		return true
+	default:
+		return false
+	}
+}
+
+// Returns the broker to send a share request to. After kill, a broker with
+// our node ID is one that returned to the cluster, and it belongs to that
+// broker's new source, so we return no broker. We check after the lookup:
+// the lookup can load metadata, and kill can run while it does.
+func (s *source) shareBroker(ctx context.Context) (*broker, error) {
+	br, err := s.cl.brokerOrErr(ctx, s.nodeID, errUnknownBroker)
+	if err == nil && s.share.isDead() {
+		return nil, errUnknownBroker
+	}
+	return br, err
+}
+
+// Drops a dead source's buffered fetch, if the source has one. We release
+// nothing: the records were acquired on a broker that left, and the cursors'
+// new leader delivers them again.
+//
+// The unbuffered hooks for the dropped records run now, so that what a hook
+// counts is not wrong until the next poll. They run async: kill runs with
+// sinksAndSourcesMu locked, and hook code can call back into the client. We
+// run only the calls our own take queued: a poll runs its own calls before
+// it returns.
+func (s *source) discardShareBuffered() {
+	c := s.share.sc.c
+	var hooks []func()
+	c.sourcesReadyMu.Lock()
+	if i := slices.Index(c.sourcesReadyForDraining, s); i >= 0 {
+		c.sourcesReadyForDraining = slices.Delete(c.sourcesReadyForDraining, i, i+1)
+		queued := len(c.deferredFetchHooks)
+		s.share.takeBufferedFn(false)
+		hooks = slices.Clone(c.deferredFetchHooks[queued:])
+		c.deferredFetchHooks = c.deferredFetchHooks[:queued]
+	}
+	c.sourcesReadyMu.Unlock()
+	if len(hooks) > 0 {
+		go func() {
+			for _, fn := range hooks {
+				fn()
+			}
+		}()
+	}
 }
 
 // handleShareReqResp decodes partitions, bumps the session epoch,
@@ -2583,9 +2782,9 @@ func (s *source) handleShareReqResp(req *kmsg.ShareFetchRequest, resp *kmsg.Shar
 	s.share.mu.Lock()
 	sessionStale := s.share.sessionEpoch != epoch
 	if !sessionStale {
-		s.share.sessionEpoch++
+		s.share.sessionEpoch = max(1, s.share.sessionEpoch+1) // MaxInt32 wraps to 1, as in Kafka
 		// Mirror the broker's session bookkeeping exactly: the broker
-		// adds EVERY partition we list in the request topics to its
+		// adds every partition we list in the request topics to its
 		// share session, whether the partition carries a fetch or only
 		// piggybacked acks (a cursor that was revoked, paused, or
 		// migrated after we drained its acks). It removes a partition
@@ -2603,6 +2802,7 @@ func (s *source) handleShareReqResp(req *kmsg.ShareFetchRequest, resp *kmsg.Shar
 		}
 	}
 	newEpoch := s.share.sessionEpoch
+	gen := s.share.sessionGen
 	s.share.mu.Unlock()
 	if sessionStale {
 		sc.cfg.logger.Log(LogLevelInfo, "share fetch session was reset mid-flight, extracting ack results only",
@@ -2627,22 +2827,39 @@ func (s *source) handleShareReqResp(req *kmsg.ShareFetchRequest, resp *kmsg.Shar
 	// cursorMap includes both usable and piggyback-only cursors so
 	// ack-only partitions in the response are not treated as unknown.
 	cursorMap := make(map[tidp]*shareCursor, len(usable)+len(piggybackAcks))
+	// fetching is the cursors we asked to fetch. A backed-off cursor can
+	// be in the request for its acks only, and Kafka answers it with no
+	// error and without reading it. Counting that answer as a successful
+	// fetch would end the cursor's backoff, so only a cursor in fetching
+	// changes its fetchFails.
+	fetching := make(map[*shareCursor]struct{}, len(usable))
 	for _, c := range usable {
 		cursorMap[tidp{c.topicID, c.partition}] = c
+		fetching[c] = struct{}{}
 	}
 	for _, d := range piggybackAcks {
 		cursorMap[tidp{d.cursor.topicID, d.cursor.partition}] = d.cursor
 	}
 
 	var (
-		fetch              Fetch
-		ackResults         ShareAckResults
-		moves              []shareMove
-		ackRequeued        int64
-		partitionsWithErrs int
-		seen               = make(map[tidp]struct{}, len(usable)+len(piggybackAcks))
-		updateWhy          multiUpdateWhy
+		fetch       Fetch
+		ackResults  ShareAckResults
+		kmove       kip951move
+		brokers     []BrokerMetadata
+		ackRequeued int64
+		errored     []*shareCursor
+		succeeded   []*shareCursor
+		seen        = make(map[tidp]struct{}, len(usable)+len(piggybackAcks))
+		updateWhy   multiUpdateWhy
 	)
+	for _, ep := range resp.NodeEndpoints {
+		brokers = append(brokers, BrokerMetadata{
+			NodeID: ep.NodeID,
+			Host:   ep.Host,
+			Port:   ep.Port,
+			Rack:   ep.Rack,
+		})
+	}
 
 	for i := range resp.Topics {
 		rt := &resp.Topics[i]
@@ -2684,12 +2901,18 @@ func (s *source) handleShareReqResp(req *kmsg.ShareFetchRequest, resp *kmsg.Shar
 						"partition", rp.Partition,
 						"err", ackErr,
 					)
-				} else if isShareAckRetryable(ackErr) {
+				} else if !isShareAckRetryable(ackErr) {
+					ackResults = append(ackResults, ShareAckResult{topicName, rp.Partition, ackErr})
+				} else {
+					// The acks of a record past its deadline fail,
+					// and the others go back onto the cursor.
 					pa := piggybackAcks[pi]
+					expired := pa.expire(time.Now().UnixNano())
 					pa.requeue(sc)
 					ackRequeued += int64(len(pa.entries))
-				} else {
-					ackResults = append(ackResults, ShareAckResult{topicName, rp.Partition, ackErr})
+					if len(expired) > 0 {
+						ackResults = append(ackResults, ShareAckResult{topicName, rp.Partition, fmt.Errorf("%w: %w", errShareAckDeadline, ackErr)})
+					}
 				}
 			} else if hadAcks {
 				ackResults = append(ackResults, ShareAckResult{topicName, rp.Partition, nil})
@@ -2700,19 +2923,16 @@ func (s *source) handleShareReqResp(req *kmsg.ShareFetchRequest, resp *kmsg.Shar
 			}
 
 			// then records.
+			_, fetched := fetching[cursor]
 			if rp.ErrorCode != 0 {
-				partitionsWithErrs++
-				if rp.CurrentLeader.LeaderID >= 0 && rp.CurrentLeader.LeaderEpoch >= 0 {
-					moves = append(moves, shareMove{
-						topicID:   rt.TopicID,
-						partition: rp.Partition,
-						leaderID:  rp.CurrentLeader.LeaderID,
-						cursor:    cursor,
-					})
-					continue
+				if kmove.maybeAddSharePartition(sc, cursor, rp.ErrorCode, rp.CurrentLeader.LeaderID, rp.CurrentLeader.LeaderEpoch, brokers) {
+					continue // handled: the move needs no backoff
 				}
-				// No leader hint: classify like the classic fetch
-				// path (source.go handleReqResp). Retriable errors
+				if fetched {
+					errored = append(errored, cursor)
+				}
+				// No hint we can act on: classify like the classic
+				// fetch path (source.go handleReqResp). Retryable errors
 				// are stripped and heal via the metadata update
 				// triggered below (the broker only fills
 				// CurrentLeader for NotLeader/FencedLeaderEpoch and
@@ -2748,7 +2968,9 @@ func (s *source) handleShareReqResp(req *kmsg.ShareFetchRequest, resp *kmsg.Shar
 				}
 				continue
 			}
-			cursor.unknownIDFails.Store(0)
+			if fetched {
+				succeeded = append(succeeded, cursor)
+			}
 
 			if len(rp.Records) == 0 && len(rp.AcquiredRecords) == 0 {
 				continue
@@ -2761,7 +2983,7 @@ func (s *source) handleShareReqResp(req *kmsg.ShareFetchRequest, resp *kmsg.Shar
 					"partition", rp.Partition,
 					"acquired_ranges", len(rp.AcquiredRecords),
 				)
-				s.releaseUndeliverable(cursor, rp.AcquiredRecords, newEpoch)
+				s.releaseUndeliverable(cursor, rp.AcquiredRecords, gen, acqLockDeadlineNanos)
 				continue
 			}
 
@@ -2771,7 +2993,7 @@ func (s *source) handleShareReqResp(req *kmsg.ShareFetchRequest, resp *kmsg.Shar
 			// The records are acquired for us on the broker,
 			// not auto-released.
 
-			fp, gapAcks := s.processSharePartition(topicName, cursor, newEpoch, rp, acqLockDeadlineNanos)
+			fp, gapAcks := s.processSharePartition(topicName, cursor, gen, rp, acqLockDeadlineNanos)
 			if len(gapAcks) > 0 {
 				cursor.enqueueGaps(gapAcks)
 			}
@@ -2817,26 +3039,13 @@ func (s *source) handleShareReqResp(req *kmsg.ShareFetchRequest, resp *kmsg.Shar
 		}
 	}
 
-	var moveBrokers []BrokerMetadata
-	if len(moves) > 0 && len(resp.NodeEndpoints) > 0 {
-		moveBrokers = make([]BrokerMetadata, 0, len(resp.NodeEndpoints))
-		for _, ep := range resp.NodeEndpoints {
-			moveBrokers = append(moveBrokers, BrokerMetadata{
-				NodeID: ep.NodeID,
-				Host:   ep.Host,
-				Port:   ep.Port,
-				Rack:   ep.Rack,
-			})
-		}
-	}
-
 	return shareFetchResult{
-		fetch:           fetch,
-		moves:           moves,
-		moveBrokers:     moveBrokers,
-		ackResults:      ackResults,
-		ackRequeued:     ackRequeued,
-		allErrsStripped: partitionsWithErrs > 0 && !fetch.hasErrorsOrRecords(),
+		fetch:       fetch,
+		kmove:       kmove,
+		ackResults:  ackResults,
+		ackRequeued: ackRequeued,
+		errored:     errored,
+		succeeded:   succeeded,
 	}
 }
 
@@ -2848,7 +3057,7 @@ func (s *source) handleShareReqResp(req *kmsg.ShareFetchRequest, resp *kmsg.Shar
 // The broker tracks acks in blocks - regardless of whether there are
 // actually underlying records. We ack the gaps immediately to free
 // up the acquired count on the broker.
-func (s *source) processSharePartition(topicName string, cursor *shareCursor, sessionEpoch int32, rp *kmsg.ShareFetchResponseTopicPartition, acqLockDeadlineNanos int64) (FetchPartition, []shareAckRange) {
+func (s *source) processSharePartition(topicName string, cursor *shareCursor, sessionGen uint32, rp *kmsg.ShareFetchResponseTopicPartition, acqLockDeadlineNanos int64) (FetchPartition, []shareAckRange) {
 	sc := s.share.sc
 	// Build a synthetic FetchResponseTopicPartition because ShareFetch
 	// uses the same wire format for records.
@@ -2872,7 +3081,7 @@ func (s *source) processSharePartition(topicName string, cursor *shareCursor, se
 				ackSource:            s,
 				cursor:               cursor,
 				acqLockDeadlineNanos: acqLockDeadlineNanos,
-				sessionEpoch:         sessionEpoch,
+				sessionGen:           sessionGen,
 			}
 		},
 	}, &fakePart, sc.cfg.decompressor, nil)
@@ -2945,27 +3154,16 @@ func (s *source) processSharePartition(topicName string, cursor *shareCursor, se
 	gapType := int8(0) // 0 = gap
 	if fp.Err != nil { // error codes are handled before entering; an error here is a decode error
 		// fp.Err here is a whole-batch decode failure: the batch
-		// header, CRC, or compressed payload could not be parsed. kgo
-		// does not have per-record deserializers, so there is no
-		// per-record decode error to surface -- any future
-		// per-record error (e.g. key/value decompression of an
-		// individual record inside a decoded batch) is not reported
-		// via fp.Err. Current enumeration of causes:
-		//   - batch CRC mismatch
-		//   - whole-batch decompression failure
-		//   - malformed batch header / length
-		// Because the entire batch failed to decode, we can't
-		// distinguish which acquired offsets belonged to the bad
-		// batch vs a successfully-decoded one. We RELEASE the
-		// unfilled offsets so the broker re-delivers them after
-		// acquisition-lock expiry; Reject would permanently archive
-		// records that could be fine on a redelivery from another
-		// consumer (e.g. transient corruption on the wire).
-		//
-		// If the underlying error indicates irrecoverable corruption
-		// (not a network/transport issue), reject would be more
-		// correct -- but kgo does not currently distinguish those
-		// classes, so RELEASE is the safe default.
+		// header, CRC, or compressed payload could not be parsed
+		// (kgo has no per-record deserializers, so there is no
+		// per-record decode error to surface). We cannot tell which
+		// acquired offsets belonged to the bad batch, so we release
+		// the unfilled offsets and the broker re-delivers them after
+		// acquisition-lock expiry. Reject would permanently archive
+		// records that could be fine on redelivery (e.g. transient
+		// corruption on the wire); kgo cannot distinguish
+		// irrecoverable corruption from transport issues, so release
+		// is the safe default.
 		gapType = int8(AckRelease)
 		sc.cl.cfg.logger.Log(LogLevelWarn, "share fetch decode error on batch; releasing affected offsets for broker redelivery",
 			"topic", topicName,
@@ -2989,11 +3187,12 @@ func (s *source) processSharePartition(topicName string, cursor *shareCursor, se
 			r := fp.Records[ri]
 			if r.Offset > nextExpected {
 				gapAcks = append(gapAcks, shareAckRange{
-					firstOffset:  nextExpected,
-					lastOffset:   r.Offset - 1,
-					source:       s,
-					sessionEpoch: sessionEpoch,
-					ackType:      gapType,
+					firstOffset: nextExpected,
+					lastOffset:  r.Offset - 1,
+					source:      s,
+					sessionGen:  sessionGen,
+					ackType:     gapType,
+					deadline:    acqLockDeadlineNanos,
 				})
 			}
 			slab := r.Context.Value(shareAckKey).(*shareAckSlab)
@@ -3014,11 +3213,12 @@ func (s *source) processSharePartition(topicName string, cursor *shareCursor, se
 		}
 		if nextExpected <= ar.LastOffset {
 			gapAcks = append(gapAcks, shareAckRange{
-				firstOffset:  nextExpected,
-				lastOffset:   ar.LastOffset,
-				source:       s,
-				sessionEpoch: sessionEpoch,
-				ackType:      gapType,
+				firstOffset: nextExpected,
+				lastOffset:  ar.LastOffset,
+				source:      s,
+				sessionGen:  sessionGen,
+				ackType:     gapType,
+				deadline:    acqLockDeadlineNanos,
 			})
 		}
 	}
@@ -3049,10 +3249,17 @@ func (s *source) createShareReq(skipAckDrain bool) (
 	s.share.mu.Lock()
 	defer s.share.mu.Unlock()
 
-	// Build the WANT set: cursors with assigned=true and not paused.
-	// usable (the returned slice) preserves round-robin fairness for
-	// req.Topics ordering. wantSet is the set form for the diff
-	// against sessionParts below.
+	if s.share.isDead() {
+		return // see kill
+	}
+
+	retryWait := s.retryWait()
+	var backedOff []*shareCursor
+
+	// Build the WANT set: assigned cursors that are not paused, moving,
+	// or backed off after an error. usable (the returned slice)
+	// preserves round-robin fairness for req.Topics ordering. wantSet is
+	// the set form for the diff against sessionParts below.
 	wantSet := make(map[tidp]struct{}, len(s.share.cursors))
 	usable = make([]*shareCursor, 0, len(s.share.cursors))
 	nShareCursors := len(s.share.cursors)
@@ -3065,8 +3272,14 @@ func (s *source) createShareReq(skipAckDrain bool) (
 		// getting NOT_LEADER and re-queuing the move until the migration
 		// lands. Skipping drops it into the forget set below, releasing it
 		// from the old broker's session (the share analog of the classic
-		// strip). applyMovesBlocking re-enables it once the move has run.
+		// strip). doMove re-enables it once the move has run.
 		if !c.assigned.Load() || c.moving.Load() || paused.has(c.topic, c.partition) {
+			continue
+		}
+		// Skipping a backed off cursor also forgets it from the session:
+		// the broker reads every partition in the session.
+		if retryWait > 0 && c.fetchFails.Load() > 0 {
+			backedOff = append(backedOff, c)
 			continue
 		}
 		wantSet[tidp{c.topicID, c.partition}] = struct{}{}
@@ -3075,6 +3288,14 @@ func (s *source) createShareReq(skipAckDrain bool) (
 	if nShareCursors > 0 {
 		s.share.cursorsStart = (s.share.cursorsStart + 1) % nShareCursors
 	}
+	// With nothing else to fetch, we keep backed off partitions in the
+	// session: we send no request until retryAt, and a request only to
+	// forget them would cost one request per backoff.
+	if len(usable) == 0 {
+		for _, c := range backedOff {
+			wantSet[tidp{c.topicID, c.partition}] = struct{}{}
+		}
+	}
 
 	// Compute toForget = sessionParts - wantSet. Anything currently
 	// in the broker session that we no longer want gets a
@@ -3082,6 +3303,7 @@ func (s *source) createShareReq(skipAckDrain bool) (
 	// (sessionParts is empty at epoch 0).
 	var toForget []tidp
 	epoch := s.share.sessionEpoch
+	gen := s.share.sessionGen
 	if epoch > 0 {
 		for sp := range s.share.sessionParts {
 			if _, want := wantSet[sp]; !want {
@@ -3094,12 +3316,18 @@ func (s *source) createShareReq(skipAckDrain bool) (
 	if len(usable) == 0 && len(toForget) == 0 {
 		return
 	}
+	// A request we send anyway, to forget a partition, fetches the backed
+	// off partitions too: the broker reads the ones left in the session,
+	// and we take its answer for them like any fetch.
+	if len(usable) == 0 {
+		usable = backedOff
+	}
 
-	// Drain acks from ALL cursors on this source (not just usable
+	// Drain acks from all cursors on this source (not just usable
 	// ones) to piggyback on the ShareFetch request.
 	if !skipAckDrain {
 		piggybackAcks = s.drainAllShareAcks(false)
-		nAcks, nStaleAcks, staleResults = filterStaleEntries(s, epoch, piggybackAcks)
+		nAcks, nStaleAcks, staleResults = filterStaleEntries(s, gen, piggybackAcks)
 		// Compute hasRenew once here so callers don't have to re-walk
 		// every entry's status atomic in a separate hasRenewAck pass.
 	scanRenew:
@@ -3175,6 +3403,17 @@ func (s *source) createShareReq(skipAckDrain bool) (
 			tid := d.cursor.topicID
 			partition := d.cursor.partition
 			sentPiggyback[tidp{tid, partition}] = i
+			// The broker adds every partition in Topics to the
+			// session before removing the forgotten ones. A
+			// partition here only for its acks is forgotten in
+			// the same request, else the broker acquires records
+			// for it that we discard. One already in the session
+			// is in toForget from above.
+			if _, want := wantSet[tidp{tid, partition}]; !want {
+				if _, inSession := s.share.sessionParts[tidp{tid, partition}]; !inSession {
+					toForget = append(toForget, tidp{tid, partition})
+				}
+			}
 			tidx, ok := topicIdx[tid]
 			if !ok {
 				tidx = len(req.Topics)

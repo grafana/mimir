@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-kit/log"
+	"github.com/gogo/status"
 	"github.com/grafana/dskit/cache"
 	"github.com/grafana/dskit/flagext"
 	"github.com/grafana/dskit/services"
@@ -23,6 +25,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 
 	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/querier/stats"
@@ -142,8 +145,8 @@ func TestBlocksStoreQuerier_Compartments_LabelNames(t *testing.T) {
 		block1 := ulid.MustNew(2, nil)
 
 		finders := []*blocksFinderMock{{}, {}}
-		finders[0].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks{{ID: block0}}, &bucketindex.Metadata{}, nil)
-		finders[1].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks{{ID: block1}}, &bucketindex.Metadata{}, nil)
+		finders[0].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks{{ID: block0}}, &bucketindex.Metadata{}, ulidSet(nil), nil)
+		finders[1].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks{{ID: block1}}, &bucketindex.Metadata{}, ulidSet(nil), nil)
 
 		// "shared_label" is returned by both compartments, so the merge must deduplicate it. Names are sorted
 		// within each response, as the store-gateways return them.
@@ -188,7 +191,7 @@ func TestBlocksStoreQuerier_Compartments_LabelNames(t *testing.T) {
 		finder := &blocksFinderMock{}
 		mockNoBlocks(finder, minT, maxT)
 
-		// router nil mirrors the compartments-disabled path: a single compartment and no hit metric.
+		// routers nil mirrors the compartments-disabled path: a single compartment and no hit metric.
 		q := &blocksStoreQuerier{
 			minT:               minT,
 			maxT:               maxT,
@@ -209,6 +212,54 @@ func TestBlocksStoreQuerier_Compartments_LabelNames(t *testing.T) {
 		assertStoreGatewayInstancesHit(t, reg, 1, 0)
 	})
 
+}
+
+func TestBlocksStoreQuerier_Compartments_Epochs(t *testing.T) {
+	ctx := user.InjectOrgID(context.Background(), compartmentsTestTenant)
+
+	// There is 1 read compartment before migrationStart, and 2 read compartments from migrationStart.
+	migrationStart := time.Date(2026, 12, 1, 4, 0, 0, 0, time.UTC)
+	routers := compartments.NewEpochRouters(compartments.Epochs{
+		{Type: compartments.EpochTypeStatic, ReadCompartments: 1},
+		{Start: migrationStart, Type: compartments.EpochTypeMigration, FromReadCompartments: 1, ToReadCompartments: 2, MigratedPercent: 50},
+	})
+	beforeStart, afterStart := migrationStart.Add(-time.Hour).UnixMilli(), migrationStart.Add(time.Hour).UnixMilli()
+
+	tests := map[string]struct {
+		minT, maxT int64
+		queried    []bool
+	}{
+		"a time range before the migration epoch":              {minT: beforeStart, maxT: migrationStart.UnixMilli() - 1, queried: []bool{true, false}},
+		"a time range across the start of the migration epoch": {minT: beforeStart, maxT: afterStart, queried: []bool{true, true}},
+		"a time range in the migration epoch":                  {minT: migrationStart.UnixMilli(), maxT: afterStart, queried: []bool{true, true}},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			reg := prometheus.NewPedanticRegistry()
+			finders := []*blocksFinderMock{{}, {}}
+			mockNoBlocks(finders[0], tc.minT, tc.maxT)
+			mockNoBlocks(finders[1], tc.minT, tc.maxT)
+
+			stores := []BlocksStoreSet{&blocksStoreSetMock{}, &blocksStoreSetMock{}}
+			q := newCompartmentsTestQuerier(finders, stores, reg, tc.minT, tc.maxT)
+			q.routers = func() *compartments.EpochRouters { return routers }
+
+			_, _, err := q.LabelNames(ctx, nil)
+			require.NoError(t, err)
+
+			numQueried := 0
+			for c, finder := range finders {
+				if tc.queried[c] {
+					numQueried++
+					finder.AssertCalled(t, "GetBlocks", mock.Anything, compartmentsTestTenant, tc.minT, tc.maxT)
+				} else {
+					finder.AssertNotCalled(t, "GetBlocks", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+				}
+			}
+			assertCompartmentsHit(t, reg, numQueried)
+		})
+	}
 }
 
 func TestBlocksStoreQuerier_Compartments_LabelValues(t *testing.T) {
@@ -318,8 +369,8 @@ func TestBlocksStoreQuerier_Compartments_LabelValues(t *testing.T) {
 		block1 := ulid.MustNew(2, nil)
 
 		finders := []*blocksFinderMock{{}, {}}
-		finders[0].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks{{ID: block0}}, &bucketindex.Metadata{}, nil)
-		finders[1].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks{{ID: block1}}, &bucketindex.Metadata{}, nil)
+		finders[0].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks{{ID: block0}}, &bucketindex.Metadata{}, ulidSet(nil), nil)
+		finders[1].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks{{ID: block1}}, &bucketindex.Metadata{}, ulidSet(nil), nil)
 
 		// "shared_value" is returned by both compartments, so the merge must deduplicate it. Values are sorted
 		// within each response, as the store-gateways return them.
@@ -363,7 +414,7 @@ func TestBlocksStoreQuerier_Compartments_LabelValues(t *testing.T) {
 		finder := &blocksFinderMock{}
 		mockNoBlocks(finder, minT, maxT)
 
-		// router nil mirrors the compartments-disabled path: a single compartment and no hit metric.
+		// routers nil mirrors the compartments-disabled path: a single compartment and no hit metric.
 		q := &blocksStoreQuerier{
 			minT:               minT,
 			maxT:               maxT,
@@ -529,8 +580,8 @@ func TestBlocksStoreQuerier_Compartments_Select(t *testing.T) {
 		// shared context was cancelled.
 		newFinders := func(failing int) []*blocksFinderMock {
 			finders := []*blocksFinderMock{{}, {}}
-			finders[failing].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks(nil), (*bucketindex.Metadata)(nil), errors.New("finder failed"))
-			finders[1-failing].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks(nil), &bucketindex.Metadata{}, nil).Maybe()
+			finders[failing].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks(nil), (*bucketindex.Metadata)(nil), ulidSet(nil), errors.New("finder failed"))
+			finders[1-failing].On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks(nil), &bucketindex.Metadata{}, ulidSet(nil), nil).Maybe()
 			return finders
 		}
 		stores := func() []BlocksStoreSet { return []BlocksStoreSet{&blocksStoreSetMock{}, &blocksStoreSetMock{}} }
@@ -572,6 +623,78 @@ func TestBlocksStoreQuerier_Compartments_Select(t *testing.T) {
 				})
 			}
 		}
+	})
+
+	t.Run("should return the cancel cause when the shared context is cancelled", func(t *testing.T) {
+		// A compartment that fails cancels the shared context with its error as the cause.
+		// A sibling then fails with a plain context.Canceled, and that error can reach the errgroup first.
+		// This test cancels the parent context with the cause, so that every compartment fails like that sibling.
+		cause := errors.New("the query exceeded a limit")
+		matcher := labels.MustNewMatcher(labels.MatchEqual, "job", "test") // Fans out to all compartments.
+		newQuerier := func() *blocksStoreQuerier {
+			finders := []BlocksFinder{contextErrBlocksFinder{}, contextErrBlocksFinder{}}
+			stores := []BlocksStoreSet{&blocksStoreSetMock{}, &blocksStoreSetMock{}}
+			return newCompartmentsTestQuerierWithFinders(finders, stores, prometheus.NewPedanticRegistry(), minT, maxT)
+		}
+		ctx, cancel := context.WithCancelCause(user.InjectOrgID(t.Context(), compartmentsTestTenant))
+		cancel(cause)
+
+		t.Run("via LabelNames", func(t *testing.T) {
+			_, _, err := newQuerier().LabelNames(ctx, nil, matcher)
+			require.EqualError(t, err, cause.Error())
+		})
+
+		t.Run("via Select", func(t *testing.T) {
+			sctx := limiter.AddQueryLimiterToContext(ctx, limiter.NewQueryLimiter(0, 0, 0, 0, nil))
+			sctx = limiter.ContextWithNewUnlimitedMemoryConsumptionTracker(sctx)
+			sctx = limiter.ContextWithNewSeriesLabelsDeduplicator(sctx, limiter.NewSeriesDeduplicatorMetrics(prometheus.NewPedanticRegistry()))
+
+			set := newQuerier().Select(sctx, true, &storage.SelectHints{Start: minT, End: maxT}, matcher)
+			require.EqualError(t, set.Err(), cause.Error())
+		})
+	})
+
+	t.Run("should return the cancel cause when a sibling fails with a gRPC Canceled status", func(t *testing.T) {
+		// After a cancel, a compartment error can come in any form.
+		// A gRPC Canceled status does not match context.Canceled.
+		// The query must still fail with the cause.
+		cause := errors.New("the query exceeded a limit")
+		finders := []BlocksFinder{grpcCanceledBlocksFinder{}, grpcCanceledBlocksFinder{}}
+		stores := []BlocksStoreSet{&blocksStoreSetMock{}, &blocksStoreSetMock{}}
+		q := newCompartmentsTestQuerierWithFinders(finders, stores, prometheus.NewPedanticRegistry(), minT, maxT)
+
+		ctx, cancel := context.WithCancelCause(user.InjectOrgID(t.Context(), compartmentsTestTenant))
+		cancel(cause)
+		_, _, err := q.LabelNames(ctx, nil, labels.MustNewMatcher(labels.MatchEqual, "job", "test")) // Fans out to all compartments.
+		require.EqualError(t, err, cause.Error())
+	})
+
+	t.Run("should return a real error that wraps context.Canceled while the query runs", func(t *testing.T) {
+		// The query is not cancelled, so this error is the first real error, although it wraps context.Canceled.
+		finders := []BlocksFinder{errBlocksFinder{err: fmt.Errorf("store-gateway stream: %w", context.Canceled)}, &stubBlocksFinder{meta: &bucketindex.Metadata{}}}
+		stores := []BlocksStoreSet{&blocksStoreSetMock{}, &blocksStoreSetMock{}}
+		q := newCompartmentsTestQuerierWithFinders(finders, stores, prometheus.NewPedanticRegistry(), minT, maxT)
+
+		ctx := user.InjectOrgID(t.Context(), compartmentsTestTenant)
+		_, _, err := q.LabelNames(ctx, nil, labels.MustNewMatcher(labels.MatchEqual, "job", "test")) // Fans out to all compartments.
+		require.EqualError(t, err, "read compartment 0: store-gateway stream: context canceled")
+	})
+
+	t.Run("should return the first real error when a sibling compartment sees the cancel", func(t *testing.T) {
+		// Compartment 0 fails with a real error and cancels the shared context with it.
+		// Compartment 1 waits for that cancel and then fails with a plain context.Canceled.
+		// This test checks the cause that the sibling sees.
+		// It does not reproduce the race, because nothing can pause compartment 0 between its cancel and its return.
+		waiting := &causeRecordingBlocksFinder{}
+		finders := []BlocksFinder{errBlocksFinder{err: errors.New("finder failed")}, waiting}
+		stores := []BlocksStoreSet{&blocksStoreSetMock{}, &blocksStoreSetMock{}}
+		q := newCompartmentsTestQuerierWithFinders(finders, stores, prometheus.NewPedanticRegistry(), minT, maxT)
+
+		ctx := user.InjectOrgID(t.Context(), compartmentsTestTenant)
+		_, _, err := q.LabelNames(ctx, nil, labels.MustNewMatcher(labels.MatchEqual, "job", "test")) // Fans out to all compartments.
+		require.EqualError(t, err, "read compartment 0: finder failed")
+		// The sibling sees the real error as the cause.
+		require.EqualError(t, waiting.cause, "read compartment 0: finder failed")
 	})
 }
 
@@ -803,7 +926,7 @@ func metricNameForCompartment(t *testing.T, router *compartments.Router, compart
 }
 
 // newCompartmentsTestQuerier builds a compartment-aware blocksStoreQuerier over the given per-compartment
-// finders and stores, wiring the read-compartment router and registering the hit metric like
+// finders and stores, wiring the read-compartment routers and registering the hit metric like
 // NewBlocksStoreQueryable does.
 func newCompartmentsTestQuerier(finders []*blocksFinderMock, stores []BlocksStoreSet, reg prometheus.Registerer, minT, maxT int64) *blocksStoreQuerier {
 	bf := make([]BlocksFinder, len(finders))
@@ -815,20 +938,18 @@ func newCompartmentsTestQuerier(finders []*blocksFinderMock, stores []BlocksStor
 
 func newCompartmentsTestQuerierWithFinders(finders []BlocksFinder, stores []BlocksStoreSet, reg prometheus.Registerer, minT, maxT int64) *blocksStoreQuerier {
 	compartmentsCfg := compartments.Config{Enabled: true, Read: compartments.ReadConfig{NumCompartments: len(finders)}}
-	router := compartments.NewRouter(len(finders))
-
 	metrics := newBlocksStoreQueryableMetrics(compartmentsCfg, reg)
 
-	comps := make([]blocksStoreCompartment, len(finders))
-	for i := range comps {
-		comps[i] = blocksStoreCompartment{finder: finders[i], stores: stores[i]}
+	blocksStoreCompartments := make([]blocksStoreCompartment, len(finders))
+	for i := range blocksStoreCompartments {
+		blocksStoreCompartments[i] = blocksStoreCompartment{finder: finders[i], stores: stores[i]}
 	}
 
 	return &blocksStoreQuerier{
 		minT:               minT,
 		maxT:               maxT,
-		compartments:       comps,
-		router:             router,
+		compartments:       blocksStoreCompartments,
+		routers:            compartmentsCfg.QueryRouters(),
 		dynamicReplication: newDynamicReplication(),
 		consistency:        NewBlocksConsistency(0, nil),
 		logger:             log.NewNopLogger(),
@@ -847,12 +968,60 @@ type stubBlocksFinder struct {
 	meta   *bucketindex.Metadata
 }
 
-func (f *stubBlocksFinder) GetBlocks(context.Context, string, int64, int64) (bucketindex.Blocks, *bucketindex.Metadata, error) {
-	return f.blocks, f.meta, nil
+func (f *stubBlocksFinder) GetBlocks(context.Context, string, int64, int64) (bucketindex.Blocks, *bucketindex.Metadata, ulidSet, error) {
+	return f.blocks, f.meta, nil, nil
+}
+
+// contextErrBlocksFinder is a BlocksFinder that returns ctx.Err() and no blocks.
+// It models a compartment that fails with context.Canceled, not with the cancel cause.
+type contextErrBlocksFinder struct {
+	services.Service
+}
+
+func (contextErrBlocksFinder) GetBlocks(ctx context.Context, _ string, _, _ int64) (bucketindex.Blocks, *bucketindex.Metadata, ulidSet, error) {
+	return nil, nil, nil, ctx.Err()
+}
+
+// errBlocksFinder is a BlocksFinder that fails with err.
+type errBlocksFinder struct {
+	services.Service
+	err error
+}
+
+func (f errBlocksFinder) GetBlocks(context.Context, string, int64, int64) (bucketindex.Blocks, *bucketindex.Metadata, ulidSet, error) {
+	return nil, nil, nil, f.err
+}
+
+// causeRecordingBlocksFinder is a BlocksFinder that waits until ctx is done.
+// It records the cancel cause, then returns ctx.Err() like contextErrBlocksFinder.
+// If ctx is not cancelled in time, it fails, so that a missing cancel does not hang the test.
+type causeRecordingBlocksFinder struct {
+	services.Service
+	cause error
+}
+
+func (f *causeRecordingBlocksFinder) GetBlocks(ctx context.Context, _ string, _, _ int64) (bucketindex.Blocks, *bucketindex.Metadata, ulidSet, error) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(10 * time.Second):
+		return nil, nil, nil, errors.New("the shared context was not cancelled")
+	}
+	f.cause = context.Cause(ctx)
+	return nil, nil, nil, ctx.Err()
+}
+
+// grpcCanceledBlocksFinder is a BlocksFinder that fails with a gRPC Canceled status once ctx is done.
+type grpcCanceledBlocksFinder struct {
+	services.Service
+}
+
+func (grpcCanceledBlocksFinder) GetBlocks(ctx context.Context, _ string, _, _ int64) (bucketindex.Blocks, *bucketindex.Metadata, ulidSet, error) {
+	<-ctx.Done()
+	return nil, nil, nil, status.Error(codes.Canceled, "context canceled")
 }
 
 func mockNoBlocks(finder *blocksFinderMock, minT, maxT int64) {
-	finder.On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks(nil), &bucketindex.Metadata{}, nil)
+	finder.On("GetBlocks", mock.Anything, compartmentsTestTenant, minT, maxT).Return(bucketindex.Blocks(nil), &bucketindex.Metadata{}, ulidSet(nil), nil)
 }
 
 func assertCompartmentsHit(t *testing.T, reg *prometheus.Registry, expected int) {

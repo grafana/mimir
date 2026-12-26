@@ -37,7 +37,9 @@ type ProxyBackendInterface interface {
 	MinDataQueriedAge() time.Duration
 	ShouldHandleQuery(minQueryTime time.Time) bool
 	ShouldHandleTenants(tenantIDs []string) bool
-	ForwardRequest(ctx context.Context, orig *http.Request, body io.ReadCloser) (time.Duration, int, []byte, *http.Response, error)
+	// ForwardRequest calls responseHandler before closing the response body and cancelling
+	// the timeout. The handler must be non-nil and consume the response body as needed.
+	ForwardRequest(ctx context.Context, orig *http.Request, body io.ReadCloser, responseHandler func(*http.Response) error) (time.Duration, error)
 }
 
 // ProxyBackend holds the information of a single backend.
@@ -60,6 +62,9 @@ type ProxyBackend struct {
 
 	// Set of tenant IDs whose requests must not be sent to this backend.
 	excludeTenants map[string]struct{}
+
+	// Set of tenant IDs whose requests are the only ones sent to this backend. Nil means all tenants.
+	includeTenants map[string]struct{}
 
 	// Cluster validation label to set in outgoing requests.
 	clusterLabel string
@@ -98,13 +103,8 @@ func NewProxyBackend(name string, endpoint *url.URL, timeout time.Duration, pref
 		}
 	}
 
-	var excludeTenants map[string]struct{}
-	if len(cfg.ExcludeTenants) > 0 {
-		excludeTenants = make(map[string]struct{}, len(cfg.ExcludeTenants))
-		for _, tenantID := range cfg.ExcludeTenants {
-			excludeTenants[tenantID] = struct{}{}
-		}
-	}
+	excludeTenants := tenantSet(cfg.ExcludeTenants)
+	includeTenants := tenantSet(cfg.IncludeTenants)
 
 	return &ProxyBackend{
 		name:              name,
@@ -115,6 +115,7 @@ func NewProxyBackend(name string, endpoint *url.URL, timeout time.Duration, pref
 		requestProportion: requestProportion,
 		minDataQueriedAge: minDataQueriedAge,
 		excludeTenants:    excludeTenants,
+		includeTenants:    includeTenants,
 		clusterLabel:      clusterLabel,
 		client: &http.Client{
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
@@ -167,10 +168,41 @@ func (b *ProxyBackend) ShouldHandleQuery(minQueryTime time.Time) bool {
 	return minQueryTime.Before(cutOffTs)
 }
 
+// tenantSet returns the given tenant IDs as a set, or nil if there are none.
+func tenantSet(tenantIDs []string) map[string]struct{} {
+	if len(tenantIDs) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(tenantIDs))
+	for _, tenantID := range tenantIDs {
+		set[tenantID] = struct{}{}
+	}
+	return set
+}
+
 // ShouldHandleTenants reports whether this backend should handle a request for the given tenant IDs.
-// The request is skipped only when all of its tenants are excluded, so a request that mixes excluded
-// and non-excluded tenants is still forwarded. Requests without any tenant are always handled.
+// Include and exclude tenants are mutually exclusive (enforced by config validation).
+//
+// When include tenants are configured, the request is handled only if it has at least one tenant and
+// all of its tenants are included, so a request that mixes included and non-included tenants is
+// skipped.
+//
+// When exclude tenants are configured, the request is skipped only when all of its tenants are
+// excluded, so a request that mixes excluded and non-excluded tenants is still forwarded.
+//
+// Requests without any tenant are handled unless include tenants are configured.
 func (b *ProxyBackend) ShouldHandleTenants(tenantIDs []string) bool {
+	if b.includeTenants != nil {
+		if len(tenantIDs) == 0 {
+			return false
+		}
+		for _, tenantID := range tenantIDs {
+			if _, included := b.includeTenants[tenantID]; !included {
+				return false
+			}
+		}
+		return true
+	}
 	if len(b.excludeTenants) == 0 || len(tenantIDs) == 0 {
 		return true
 	}
@@ -184,17 +216,24 @@ func (b *ProxyBackend) ShouldHandleTenants(tenantIDs []string) bool {
 	return false
 }
 
-func (b *ProxyBackend) ForwardRequest(ctx context.Context, orig *http.Request, body io.ReadCloser) (time.Duration, int, []byte, *http.Response, error) {
+func (b *ProxyBackend) ForwardRequest(ctx context.Context, orig *http.Request, body io.ReadCloser, responseHandler func(*http.Response) error) (time.Duration, error) {
 	req, err := b.createBackendRequest(ctx, orig, body)
 	if err != nil {
-		return 0, 0, nil, nil, err
+		return 0, err
 	}
 
 	start := time.Now()
-	status, responseBody, resp, err := b.doBackendRequest(req)
-	elapsed := time.Since(start)
+	// Keep the read timeout active while the handler consumes the response body.
+	ctx, cancel := context.WithTimeout(req.Context(), b.timeout)
+	defer cancel()
 
-	return elapsed, status, responseBody, resp, err
+	res, err := b.client.Do(req.WithContext(ctx))
+	if err != nil {
+		return time.Since(start), errors.Wrap(err, "executing backend request")
+	}
+	defer res.Body.Close()
+	err = responseHandler(res)
+	return time.Since(start), err
 }
 
 func (b *ProxyBackend) createBackendRequest(ctx context.Context, orig *http.Request, body io.ReadCloser) (*http.Request, error) {
@@ -248,25 +287,4 @@ func (b *ProxyBackend) createBackendRequest(ctx context.Context, orig *http.Requ
 	}
 
 	return req, nil
-}
-
-func (b *ProxyBackend) doBackendRequest(req *http.Request) (int, []byte, *http.Response, error) {
-	// Honor the read timeout.
-	ctx, cancel := context.WithTimeout(req.Context(), b.timeout)
-	defer cancel()
-
-	// Execute the request.
-	res, err := b.client.Do(req.WithContext(ctx))
-	if err != nil {
-		return 0, nil, nil, errors.Wrap(err, "executing backend request")
-	}
-
-	// Read the entire response body.
-	defer res.Body.Close()
-	body, err := io.ReadAll(res.Body)
-	if err != nil {
-		return 0, nil, nil, errors.Wrap(err, "reading backend response")
-	}
-
-	return res.StatusCode, body, res, nil
 }

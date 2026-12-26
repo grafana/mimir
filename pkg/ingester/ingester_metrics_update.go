@@ -9,9 +9,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/go-kit/log/level"
-
-	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // metricsUpdaterServiceRunning is the running function for the internal metrics updater service.
@@ -53,6 +51,13 @@ func (i *Ingester) metricsUpdaterServiceRunning(ctx context.Context) error {
 	limitMetricsUpdateTicker := time.NewTicker(i.cfg.limitMetricsUpdatePeriod)
 	defer limitMetricsUpdateTicker.Stop()
 
+	var labelChurnRecordTickerChan <-chan time.Time
+	if i.cfg.LabelChurnEnabled {
+		t := time.NewTicker(labelChurnRecordInterval)
+		labelChurnRecordTickerChan = t.C
+		defer t.Stop()
+	}
+
 	for {
 		select {
 		case <-ingestionRateTicker.C:
@@ -75,6 +80,8 @@ func (i *Ingester) metricsUpdaterServiceRunning(ctx context.Context) error {
 			i.updateUsageStats()
 		case <-limitMetricsUpdateTicker.C:
 			i.updateLimitMetrics()
+		case now := <-labelChurnRecordTickerChan:
+			i.recordLabelChurnSeriesRefs(now)
 		case <-ctx.Done():
 			return nil
 		}
@@ -88,32 +95,10 @@ func (i *Ingester) updateActiveSeries(now time.Time) {
 			continue
 		}
 
-		newMatchersConfig := i.limits.ActiveSeriesCustomTrackersConfig(userID)
-		newCostAttributionActiveSeriesTracker := i.costAttributionMgr.ActiveSeriesTracker(userID)
-		matchersChanged := userDB.activeSeries.MatchersDiffer(newMatchersConfig)
-		catChanged := userDB.activeSeries.CostAttributionDiffers(newCostAttributionActiveSeriesTracker)
-
-		idx := userDB.Head().MustIndex()
-
-		var oldMatcherNames []string
-		if matchersChanged || catChanged {
-			level.Debug(i.logger).Log("msg", "active series config changed, reloading", "user", userID, "matchers_changed", matchersChanged, "cost_attribution_changed", catChanged)
-			if matchersChanged {
-				// We shouldn't delete the metrics yet, just in case a metrics scrape happens while we're reloading,
-				// we don't want to trigger a staleness NaN in the metrics.
-				oldMatcherNames = userDB.activeSeries.CurrentMatcherNames()
-			}
-			userDB.activeSeries.ReloadSeriesConfig(
-				asmodel.NewMatchers(newMatchersConfig),
-				newCostAttributionActiveSeriesTracker,
-				matchersChanged, catChanged, idx,
-			)
-		}
-
-		userDB.activeSeries.Purge(now, idx)
-		idx.Close()
-
-		allActive, activeMatching, allActiveOTLP, allActiveHistograms, activeMatchingHistograms, allActiveBuckets, activeMatchingBuckets := userDB.activeSeries.ActiveWithMatchers()
+		oldMatcherNames := userDB.db.reloadActiveSeriesConfig(i.limits.ActiveSeriesCustomTrackersConfig(userID), i.costAttributionMgr.ActiveSeriesTracker(userID))
+		names := userDB.db.activeSeriesMatcherNames()
+		counts := userDB.db.activeSeriesCounts(now)
+		allActive, allActiveOTLP, allActiveHistograms, allActiveBuckets := counts.Total, counts.OTLP, counts.NativeHistograms, counts.NativeHistogramBuckets
 		if allActive > 0 {
 			i.metrics.activeSeriesPerUser.WithLabelValues(userID).Set(float64(allActive))
 		} else {
@@ -135,35 +120,34 @@ func (i *Ingester) updateActiveSeries(now time.Time) {
 			i.metrics.activeNativeHistogramBucketsPerUser.DeleteLabelValues(userID)
 		}
 
-		attributedActiveSeriesFailure := userDB.activeSeries.ActiveSeriesAttributionFailureCount()
+		attributedActiveSeriesFailure := userDB.db.activeSeriesAttributionFailures()
 		if attributedActiveSeriesFailure > 0 {
 			i.metrics.attributedActiveSeriesFailuresPerUser.WithLabelValues(userID).Add(attributedActiveSeriesFailure)
 		}
 
-		for idx, name := range userDB.activeSeries.CurrentMatcherNames() {
+		for idx, name := range names {
 			// We only set the metrics for matchers that actually exist, to avoid increasing cardinality with zero valued metrics.
-			if activeMatching[idx] > 0 {
-				i.metrics.activeSeriesCustomTrackersPerUser.WithLabelValues(userID, name).Set(float64(activeMatching[idx]))
+			if counts.Trackers[idx].Total > 0 {
+				i.metrics.activeSeriesCustomTrackersPerUser.WithLabelValues(userID, name).Set(float64(counts.Trackers[idx].Total))
 			} else {
 				i.metrics.activeSeriesCustomTrackersPerUser.DeleteLabelValues(userID, name)
 			}
-			if activeMatchingHistograms[idx] > 0 {
-				i.metrics.activeSeriesCustomTrackersPerUserNativeHistograms.WithLabelValues(userID, name).Set(float64(activeMatchingHistograms[idx]))
+			if counts.Trackers[idx].NativeHistograms > 0 {
+				i.metrics.activeSeriesCustomTrackersPerUserNativeHistograms.WithLabelValues(userID, name).Set(float64(counts.Trackers[idx].NativeHistograms))
 			} else {
 				i.metrics.activeSeriesCustomTrackersPerUserNativeHistograms.DeleteLabelValues(userID, name)
 			}
-			if activeMatchingBuckets[idx] > 0 {
-				i.metrics.activeNativeHistogramBucketsCustomTrackersPerUser.WithLabelValues(userID, name).Set(float64(activeMatchingBuckets[idx]))
+			if counts.Trackers[idx].NativeHistogramBuckets > 0 {
+				i.metrics.activeNativeHistogramBucketsCustomTrackersPerUser.WithLabelValues(userID, name).Set(float64(counts.Trackers[idx].NativeHistogramBuckets))
 			} else {
 				i.metrics.activeNativeHistogramBucketsCustomTrackersPerUser.DeleteLabelValues(userID, name)
 			}
 		}
 
 		// Remove the metrics belonging to old matchers now.
-		if matchersChanged {
-			newNames := userDB.activeSeries.CurrentMatcherNames()
-			newNamesSet := make(map[string]struct{}, len(newNames))
-			for _, name := range newNames {
+		if len(oldMatcherNames) > 0 {
+			newNamesSet := make(map[string]struct{}, len(names))
+			for _, name := range names {
 				newNamesSet[name] = struct{}{}
 			}
 			for _, oldName := range oldMatcherNames {
@@ -202,8 +186,7 @@ func (i *Ingester) updateUsageStats() {
 		memoryUsersCount++
 		memorySeriesCount += int64(numSeries)
 
-		activeSeries, _, _, _ := userDB.activeSeries.Active()
-		activeSeriesCount += int64(activeSeries)
+		activeSeriesCount += int64(userDB.db.activeSeriesTotal(time.Now()))
 
 		oooWindow := i.limits.OutOfOrderTimeWindow(userID)
 		if oooWindow > 0 {
@@ -228,6 +211,11 @@ func (i *Ingester) updateUsageStats() {
 }
 
 func (i *Ingester) updateLimitMetrics() {
+	labelValueBytesThresholdFallback := 0
+	if il := i.getInstanceLimits(); il != nil {
+		labelValueBytesThresholdFallback = il.LabelValueBytesMetricThreshold
+	}
+
 	for _, userID := range i.getTSDBUsers() {
 		db := i.getTSDB(userID)
 		if db == nil {
@@ -246,5 +234,32 @@ func (i *Ingester) updateLimitMetrics() {
 
 		localLimit := i.limiter.maxSeriesPerUser(userID, minLocalSeriesLimit)
 		i.metrics.maxLocalSeriesPerUser.WithLabelValues(userID).Set(float64(localLimit))
+
+		i.updateLabelValueBytesMetrics(userID, db, labelValueBytesThresholdFallback)
+	}
+}
+
+// updateLabelValueBytesMetrics reports the tenant's label names whose distinct value bytes have
+// reached the local label value bytes metric threshold. The fallback is the global threshold from
+// the instance limits, used when the tenant's own threshold is 0.
+func (i *Ingester) updateLabelValueBytesMetrics(userID string, db *userTSDB, fallback int) {
+	// Drop the previously reported label names, as the set changes over time and stale entries
+	// would otherwise linger.
+	i.metrics.labelValueBytesOverThreshold.DeletePartialMatch(prometheus.Labels{"user": userID})
+
+	// Reporting is driven by the threshold, so there is nothing to report while it is disabled.
+	threshold, enabled := i.limiter.labelValueBytesMetricThreshold(userID, fallback)
+	if !enabled {
+		return
+	}
+
+	for labelName, bytes := range db.Head().LabelValuesBytes() {
+		// A label name keeps its entry after its long values are gone if short ones remain.
+		if bytes == 0 {
+			continue
+		}
+		if bytes >= uint64(threshold) {
+			i.metrics.labelValueBytesOverThreshold.WithLabelValues(userID, labelName).Set(1)
+		}
 	}
 }

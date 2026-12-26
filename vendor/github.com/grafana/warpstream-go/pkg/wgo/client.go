@@ -23,6 +23,11 @@ import (
 // which we do not need today.
 const ProduceAPIVersion int16 = 11
 
+// apiVersionsMaxVersion caps the ApiVersions request, which franz-go sends
+// before any version negotiation. WarpStream agents close the connection on
+// v5 (sent from franz-go v1.22) instead of replying UNSUPPORTED_VERSION.
+const apiVersionsMaxVersion int16 = 4
+
 // WarpstreamClient is a produce-only Kafka client tailored to Warpstream's
 // stateless-agent architecture. It exists because franz-go's standard produce
 // path enforces vanilla Kafka's "Produce request must go to the partition
@@ -120,8 +125,10 @@ func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...O
 	}
 
 	m := newMetrics(reg)
+	m.bufferMaxBytes.Set(float64(cfg.BatchMaxBytes))
 	pool := NewAgentPool(kgoClient)
-	if _, err := pool.Refresh(context.Background()); err != nil {
+	_, dropped, err := pool.refresh(context.Background())
+	if err != nil {
 		kgoClient.Close()
 		return nil, fmt.Errorf("initial agent pool refresh: %w", err)
 	}
@@ -150,16 +157,17 @@ func NewWarpstreamClient(logger kgo.Logger, reg prometheus.Registerer, opts ...O
 		refreshCancel:  refreshCancel,
 		refreshNowCh:   make(chan struct{}, 1),
 	}
+	// Publish the excluded-leader count and do not nudge: the refresh goroutine starts below.
+	// The periodic tick fetches the next snapshot.
+	c.noteLeaderDrops(dropped, false)
+	c.noteAgentAddresses(addressStats{}, false)
 	// Demoter sits on top of the lazy pool strategy so refresh-driven
 	// agent-pool changes flow through transparently while the Demoter's
 	// per-agent probe-timing state persists across refreshes.
 	lazy := NewLazyPartitionAssignmentStrategy(pool.Strategy)
 	c.demoter = NewDemoter(lazy, tracker, cfg.HealthCheck, cfg.Demoter, logger, reg)
 	c.hedger = NewHedger(trackingProducer, tracker, c.demoter, cfg.HealthCheck, cfg.Hedger, cfg.Linger, cfg.BatchMaxBytes, m, logger)
-	// The cluster buffer's AgentFlushFunc is the Hedger, wrapped only to
-	// bound each flush by WriteTimeout. Hedger.ProduceSync still takes a
-	// nodeID so it composes directly with the buffer.
-	c.buffer = NewClusterBuffer[routedTopicPartitionRecords](cfg.Linger, cfg.BatchMaxBytes, c.flushBatch, m, reg)
+	c.buffer = NewClusterBuffer[routedTopicPartitionRecords](bufferPrimary, cfg.Linger, cfg.BatchMaxBytes, c.flushBatch, m, reg)
 	c.startBackgroundRefresh()
 	return c, nil
 }
@@ -178,16 +186,18 @@ func (c *WarpstreamClient) Produce(ctx context.Context, record *kgo.Record, prom
 	// Seed the record's parent context (like franz-go).
 	ensureRecordContext(record, ctx)
 
-	// Fire the buffered hook (which may inject a trace header) before any rejection,
-	// and wrap the promise so the unbuffered hook fires just before the caller sees
-	// the outcome on every path.
+	// Buffered hooks may add trace headers and must run even if the record is rejected.
 	if c.produceHooks.enabled() {
 		c.produceHooks.fireBuffered(record)
-		userPromise := promise
-		promise = func(r *kgo.Record, err error) {
-			c.produceHooks.fireUnbuffered(r, err)
-			userPromise(r, err)
-		}
+	}
+
+	// Match franz-go's completion order: fields, unbuffered hook, then promise.
+	// Wrapping every completion also covers rejections.
+	userPromise := promise
+	promise = func(r *kgo.Record, err error) {
+		setProducedRecordFields(r)
+		c.produceHooks.fireUnbuffered(r, err)
+		userPromise(r, err)
 	}
 
 	c.metrics.produceRecordsTotal.Inc()
@@ -199,10 +209,12 @@ func (c *WarpstreamClient) Produce(ctx context.Context, record *kgo.Record, prom
 	}
 
 	routed, err := c.routeRecord(record, func(res ProduceResult) {
-		// Post-dispatch failure counts on any non-nil error; the pre-dispatch
-		// rejections are counted by produceRecordsRejectedTotal.
 		resErr := recordErrFromResult(res, record.Topic, record.Partition)
-		if resErr != nil {
+		if resErr == nil {
+			record.Attrs = producedRecordAttrs(res, record.Topic, record.Partition)
+		} else {
+			// Failures after routing count here, including cancellation before a send.
+			// Size and routing rejections are counted separately.
 			c.metrics.produceRecordsFailedTotal.Inc()
 		}
 		promise(record, resErr)
@@ -213,8 +225,8 @@ func (c *WarpstreamClient) Produce(ctx context.Context, record *kgo.Record, prom
 		return
 	}
 
-	// Stamp the produce time only after routing succeeds, so a failed produce
-	// leaves the caller's record unchanged. Mirrors franz-go's bufferRecord.
+	// An unset timestamp must stay unset on routing failure so a retry can
+	// use a fresh produce time.
 	ensureRecordTimestamp(record, time.Now())
 	c.buffer.Add(ctx, routed)
 }
@@ -247,17 +259,16 @@ func (c *WarpstreamClient) ProduceSync(ctx context.Context, records []*kgo.Recor
 
 	results := make(kgo.ProduceResults, len(records))
 
-	// Fire the unbuffered hook for each record from this goroutine, in input order,
-	// just before returning. Every return path below fully populates results first
-	// (wg.Wait blocks until the async completions have run), so the terminal error
-	// is final here. Mirrors franz-go's "unbuffered hook, then the record's outcome".
-	if hasProduceHooks {
-		defer func() {
-			for i, r := range records {
+	// Every return path finishes writing results before this defer runs.
+	// Hooks see finalized fields and errors, in input order.
+	defer func() {
+		for i, r := range records {
+			setProducedRecordFields(r)
+			if hasProduceHooks {
 				c.produceHooks.fireUnbuffered(r, results[i].Err)
 			}
-		}()
-	}
+		}
+	}()
 
 	var (
 		okRecords []*kgo.Record
@@ -278,40 +289,57 @@ func (c *WarpstreamClient) ProduceSync(ctx context.Context, records []*kgo.Recor
 	}
 
 	wg.Add(len(okRecords))
+	// Last input index for each pointer. Completions write that slot only.
 	indexOf := make(map[*kgo.Record]int, len(okRecords))
 	for _, idx := range okIndices {
 		indexOf[records[idx]] = idx
 	}
+	// A repeated pointer shares that slot's outcome. Copy it to the other
+	// positions on return, before the unbuffered hooks above.
+	if len(indexOf) < len(okRecords) {
+		defer func() {
+			for _, idx := range okIndices {
+				canon := indexOf[records[idx]]
+				if idx != canon {
+					results[idx] = results[canon]
+				}
+			}
+		}()
+	}
+	write := func(recs []*kgo.Record, err error) {
+		for _, r := range recs {
+			results[indexOf[r]] = kgo.ProduceResult{Record: r, Err: err}
+			wg.Done()
+		}
+	}
 
-	routed, err := c.routeRecords(okRecords, func(groupRecords []*kgo.Record) func(ProduceResult) {
-		return perPartitionDone(groupRecords[0].Topic, groupRecords[0].Partition, func(err error) {
+	routed, rejected := c.routeRecords(okRecords, func(groupRecords []*kgo.Record) func(ProduceResult) {
+		return perPartitionDone(groupRecords[0].Topic, groupRecords[0].Partition, groupRecords, func(err error) {
 			if err != nil {
-				// Post-dispatch failure, resolved uniformly for the whole
-				// partition group; pre-dispatch rejections never reach here.
+				// Failures here apply to the whole routed partition group.
+				// Size and routing rejections are counted separately.
 				c.metrics.produceRecordsFailedTotal.Add(float64(len(groupRecords)))
 			}
-			for _, r := range groupRecords {
-				results[indexOf[r]] = kgo.ProduceResult{Record: r, Err: err}
-				wg.Done()
-			}
+			write(groupRecords, err)
 		})
 	})
-	if err != nil {
-		// One record had no known candidate. Fail the whole batch
-		// uniformly: every ok record gets the same error.
-		c.metrics.produceRecordsRejectedTotal.WithLabelValues(produceRejectedNoAgentAssigned).Add(float64(len(okIndices)))
-		for _, i := range okIndices {
-			results[i] = kgo.ProduceResult{Record: records[i], Err: err}
+
+	if len(rejected) > 0 {
+		for _, rg := range rejected {
+			c.metrics.produceRecordsRejectedTotal.WithLabelValues(produceRejectedNoAgentAssigned).Add(float64(len(rg.records)))
+			write(rg.records, rg.err)
 		}
+	}
+	if len(routed) == 0 {
 		return results
 	}
 
-	// Stamp each record's produce time only after routing succeeds, so a failed
-	// produce leaves the caller's records unchanged. A single now keeps records
-	// buffered together on one produce timestamp. Mirrors franz-go's bufferRecord.
+	// Stamp only accepted records with unset timestamps, using one shared now.
 	now := time.Now()
-	for _, r := range okRecords {
-		ensureRecordTimestamp(r, now)
+	for _, g := range routed {
+		for _, r := range g.item.records {
+			ensureRecordTimestamp(r, now)
+		}
 	}
 
 	c.buffer.MultiAdd(ctx, routed)
@@ -319,13 +347,10 @@ func (c *WarpstreamClient) ProduceSync(ctx context.Context, records []*kgo.Recor
 	return results
 }
 
-// flushBatch is the cluster buffer's AgentFlushFunc: it encodes each partition's
-// RecordBatch once, up front, then bounds the Hedger call to WriteTimeout.
+// flushBatch encodes the primary batches and runs the Hedger with WriteTimeout.
 func (c *WarpstreamClient) flushBatch(ctx context.Context, nodeID int32, partitions []routedTopicPartitionRecords) ProduceResult {
-	// Encode here — synchronously on the flush goroutine, before the Hedger runs
-	// and any completion promise can fire — so the primary and every hedge leg
-	// transmit the same immutable bytes and no leg reads a *kgo.Record afterward.
-	// This is the only records->encoded conversion point.
+	// Capture caller-owned records before starting the Hedger. Hedge merges
+	// decode these bytes into new records, so they never read the caller's records.
 	encoded := make([]routedEncodedTopicPartitionRecords, 0, len(partitions))
 	for _, p := range partitions {
 		if len(p.records) == 0 {
@@ -340,7 +365,18 @@ func (c *WarpstreamClient) flushBatch(ctx context.Context, nodeID int32, partiti
 
 	flushCtx, cancel := context.WithTimeout(ctx, c.cfg.WriteTimeout)
 	defer cancel()
-	return c.hedger.ProduceSync(flushCtx, nodeID, encoded)
+	res := c.hedger.ProduceSync(flushCtx, nodeID, encoded)
+
+	// Return metadata instead of modifying records here: cancellation may
+	// have already completed the caller while this flush is still running.
+	if len(encoded) > 0 {
+		res.compressionTypes = make(map[topicPartition]uint8, len(encoded))
+		for _, e := range encoded {
+			res.compressionTypes[topicPartition{topic: e.topic, partition: e.partition}] = e.compressionType
+		}
+	}
+
+	return res
 }
 
 // BufferedProduceBytes returns the bytes of all records awaiting ack.
@@ -373,6 +409,35 @@ func (c *WarpstreamClient) Close() {
 	})
 }
 
+// refreshBackoff paces on-demand Metadata fetches. The delay starts at floor,
+// grows after each on-demand fetch up to ceiling, and returns to floor when a
+// periodic fetch runs.
+type refreshBackoff struct {
+	floor   time.Duration
+	ceiling time.Duration
+	delay   time.Duration
+}
+
+func newRefreshBackoff(floor, ceiling time.Duration) refreshBackoff {
+	return refreshBackoff{floor: floor, ceiling: ceiling, delay: floor}
+}
+
+func (b *refreshBackoff) current() time.Duration { return b.delay }
+
+func (b *refreshBackoff) advance() {
+	// time.Duration is an int64. Doubling past MaxInt64 wraps negative.
+	// At or below half the ceiling, delay*2 still fits and stays within it.
+	if b.delay > b.ceiling/2 {
+		b.delay = b.ceiling
+		return
+	}
+	b.delay *= 2
+}
+
+func (b *refreshBackoff) reset() {
+	b.delay = b.floor
+}
+
 // startBackgroundRefresh owns every post-startup AgentPool.Refresh: the
 // periodic ticker and on-demand nudges from triggerRefresh. One owner means
 // Refresh is never concurrent. refreshCtx (cancelled by Close) stops the loop,
@@ -385,20 +450,42 @@ func (c *WarpstreamClient) startBackgroundRefresh() {
 		defer c.refreshWG.Done()
 		ticker := time.NewTicker(c.cfg.MetadataRefreshInterval)
 		defer ticker.Stop()
+		backoff := newRefreshBackoff(c.cfg.OnDemandMetadataRefreshInterval, c.cfg.MetadataRefreshInterval)
 		for {
+			periodic := false
 			select {
 			case <-c.refreshCtx.Done():
 				return
 			case <-c.refreshNowCh:
-				ticker.Reset(c.cfg.MetadataRefreshInterval)
-				startedAt := time.Now()
-				c.refreshPool(metadataRefreshTriggerOnDemand)
-				if !c.waitRefreshCooldown(time.Since(startedAt)) {
+			case <-ticker.C:
+				// A nudge queued at the same instant wins. At the ceiling the
+				// cooldown ends as the tick lands, and taking the tick would
+				// reset the delay.
+				select {
+				case <-c.refreshNowCh:
+				default:
+					periodic = true
+				}
+			}
+
+			if periodic {
+				c.refreshPool(metadataRefreshTriggerPeriodic)
+				// A nudge queued during this fetch must not start another after Close.
+				if c.refreshCtx.Err() != nil {
 					return
 				}
-			case <-ticker.C:
-				c.refreshPool(metadataRefreshTriggerPeriodic)
+				backoff.reset()
+				continue
 			}
+			ticker.Reset(c.cfg.MetadataRefreshInterval)
+			startedAt := time.Now()
+			c.refreshPool(metadataRefreshTriggerOnDemand)
+			c.waitRefreshCooldown(backoff.current(), time.Since(startedAt))
+			// Return before select can take the nudge the fetch just queued.
+			if c.refreshCtx.Err() != nil {
+				return
+			}
+			backoff.advance()
 		}
 	}()
 }
@@ -416,7 +503,8 @@ func (c *WarpstreamClient) triggerRefresh() {
 // and leave the previous snapshot in place.
 func (c *WarpstreamClient) refreshPool(trigger metadataRefreshTrigger) {
 	before := c.pool.Agents()
-	removed, err := c.pool.Refresh(c.refreshCtx)
+	beforeAddresses := c.pool.addresses()
+	removed, dropped, err := c.pool.refresh(c.refreshCtx)
 	c.metrics.observeMetadataRefresh(trigger, before, c.pool.Agents(), err)
 	if err != nil {
 		log(c.logger, kgo.LogLevelWarn, "warpstream client metadata refresh failed", "err", err)
@@ -426,73 +514,176 @@ func (c *WarpstreamClient) refreshPool(trigger metadataRefreshTrigger) {
 		c.tracker.PurgeAgents(removed)
 	}
 	c.demoter.Refresh(c.pool.Agents())
+	c.noteAgentAddresses(beforeAddresses, membershipChanged(before, c.pool.Agents()))
+	// Nudge so a stand-in does not wait for the next periodic tick. Produce does
+	// not block. The refresh loop paces the follow-up.
+	c.noteLeaderDrops(dropped, true)
 }
 
-// waitRefreshCooldown enforces the configured minimum between on-demand
-// refresh start times. Time spent fetching already counts toward the interval.
-// Returns false during close so the refresh loop exits without spinning.
-func (c *WarpstreamClient) waitRefreshCooldown(elapsed time.Duration) bool {
-	remaining := c.cfg.OnDemandMetadataRefreshInterval - elapsed
+// noteLeaderDrops publishes the excluded-leader count and logs it when it is
+// above zero. nudge asks for another fetch. The gauge is set even at zero so it
+// clears when the exclusion does.
+func (c *WarpstreamClient) noteLeaderDrops(dropped leaderDrops, nudge bool) {
+	c.metrics.agentPoolExcludedLeaders.Set(float64(dropped.Count))
+	if dropped.Count == 0 {
+		return
+	}
+	log(c.logger, kgo.LogLevelWarn, "warpstream agentpool: leaders excluded from map",
+		"count", dropped.Count,
+		"first_topic", dropped.Topic,
+		"first_partition", dropped.Partition,
+		"first_node_id", dropped.NodeID)
+	if nudge {
+		c.triggerRefresh()
+	}
+}
+
+// noteAgentAddresses publishes the unique/shared agent split and logs when some
+// agents share an address. It logs on a membership change or when the summary
+// moved, because a membership change only compares NodeIDs and misses agents
+// that keep their NodeID but change address. prev is the snapshot from before
+// this refresh; the zero value on the constructor refresh logs a shared state
+// at startup.
+func (c *WarpstreamClient) noteAgentAddresses(prev addressStats, agentsChanged bool) {
+	cur := c.pool.addresses()
+	c.metrics.observeAgentAddresses(cur)
+	if cur.shared == 0 || (!agentsChanged && cur == prev) {
+		return
+	}
+	log(c.logger, kgo.LogLevelWarn, "warpstream agentpool: agents share an address",
+		"agents", cur.agents,
+		"agents_sharing_address", cur.shared,
+		"distinct_addresses", cur.addresses,
+		"top_shared_address", cur.top.String(),
+		"top_shared_address_agents", cur.topAgents)
+}
+
+// waitRefreshCooldown sleeps out the rest of delay. Time already spent
+// fetching counts. Close cancels refreshCtx and the wait returns.
+func (c *WarpstreamClient) waitRefreshCooldown(delay, elapsed time.Duration) {
+	remaining := delay - elapsed
 	if remaining <= 0 {
-		return c.refreshCtx.Err() == nil
+		return
 	}
 	t := time.NewTimer(remaining)
 	defer t.Stop()
 	select {
 	case <-c.refreshCtx.Done():
-		return false
 	case <-t.C:
-		return true
 	}
 }
 
-// routeRecords groups records by (topic, partition), stamps each group with
-// its initial destination NodeID and mints the per-group done callback.
-// Returns an error if any record's partition has no known candidate.
-func (c *WarpstreamClient) routeRecords(records []*kgo.Record, doneFor func(groupRecords []*kgo.Record) func(ProduceResult)) ([]promised[routedTopicPartitionRecords], error) {
-	groups := make(map[topicPartition]*promised[routedTopicPartitionRecords])
+type rejectedTopicPartitionRecords struct {
+	topicPartitionRecords
+	err error
+	// miss is why the lookup found no agent, for the routing-miss counter.
+	miss routingMissReason
+}
+
+// routedGroup is a routed partition group plus how its agent was chosen.
+type routedGroup struct {
+	promised[routedTopicPartitionRecords]
+	outcome routeOutcome
+}
+
+// routeRecords routes each partition once. A partition with no candidate is
+// returned unsent. The first miss requests a metadata refresh.
+func (c *WarpstreamClient) routeRecords(records []*kgo.Record, doneFor func(groupRecords []*kgo.Record) func(ProduceResult)) ([]promised[routedTopicPartitionRecords], []rejectedTopicPartitionRecords) {
+	groups := make(map[topicPartition]*routedGroup)
 	order := make([]topicPartition, 0)
+	var rejectedByKey map[topicPartition]int
+	var rejected []rejectedTopicPartitionRecords
+
 	for _, r := range records {
 		key := topicPartition{topic: r.Topic, partition: r.Partition}
-		g, ok := groups[key]
-		if !ok {
-			cands := c.demoter.Candidates(r.Topic, r.Partition, 1)
-			if len(cands) == 0 {
-				c.triggerRefresh()
-				return nil, fmt.Errorf("no agent assigned for topic %q partition %d", r.Topic, r.Partition)
+		if g, ok := groups[key]; ok {
+			g.item.records = append(g.item.records, r)
+			continue
+		}
+		if rejectedByKey != nil {
+			if i, ok := rejectedByKey[key]; ok {
+				rejected[i].records = append(rejected[i].records, r)
+				continue
 			}
-			g = &promised[routedTopicPartitionRecords]{
+		}
+
+		cands, outcome := c.demoter.candidatesWithRoute(r.Topic, r.Partition, 1)
+		if len(cands) == 0 {
+			if rejectedByKey == nil {
+				rejectedByKey = make(map[topicPartition]int)
+				c.triggerRefresh()
+			}
+			rejectedByKey[key] = len(rejected)
+			rejected = append(rejected, rejectedTopicPartitionRecords{
+				topicPartitionRecords: topicPartitionRecords{
+					topic:     r.Topic,
+					partition: r.Partition,
+					records:   []*kgo.Record{r},
+				},
+				err:  fmt.Errorf("no agent assigned for topic %q partition %d", r.Topic, r.Partition),
+				miss: outcome.missReason(),
+			})
+			continue
+		}
+
+		groups[key] = &routedGroup{
+			promised: promised[routedTopicPartitionRecords]{
 				item: routedTopicPartitionRecords{
 					topicPartitionRecords: topicPartitionRecords{
 						topic:     r.Topic,
 						partition: r.Partition,
+						records:   []*kgo.Record{r},
 					},
 					nodeID:    cands[0].NodeID,
 					nodeState: cands[0].State,
 				},
-			}
-			groups[key] = g
-			order = append(order, key)
+			},
+			outcome: outcome,
 		}
-		g.item.records = append(g.item.records, r)
+		order = append(order, key)
 	}
+
+	var (
+		routes [routeSourceCount]int
+		misses [routingMissCount]int
+	)
 	out := make([]promised[routedTopicPartitionRecords], 0, len(order))
 	for _, key := range order {
 		g := groups[key]
 		g.done = doneFor(g.item.records)
-		out = append(out, *g)
+		out = append(out, g.promised)
+		if src, ok := g.outcome.routeSource(); ok {
+			routes[src] += len(g.item.records)
+		}
 	}
-	return out, nil
+	for i := range rejected {
+		misses[rejected[i].miss] += len(rejected[i].records)
+	}
+	for src, n := range routes {
+		if n > 0 {
+			c.metrics.partitionRoutes[src].Add(float64(n))
+		}
+	}
+	for reason, n := range misses {
+		if n > 0 {
+			c.metrics.routingMisses[reason].Add(float64(n))
+		}
+	}
+	return out, rejected
 }
 
 // routeRecord is the single-record specialisation of routeRecords: it
 // skips the per-partition map and avoids heap-allocating an intermediate
 // group. Returns an error if the record's partition has no known candidate.
 func (c *WarpstreamClient) routeRecord(record *kgo.Record, done func(ProduceResult)) (promised[routedTopicPartitionRecords], error) {
-	cands := c.demoter.Candidates(record.Topic, record.Partition, 1)
+	cands, outcome := c.demoter.candidatesWithRoute(record.Topic, record.Partition, 1)
 	if len(cands) == 0 {
+		c.metrics.routingMisses[outcome.missReason()].Inc()
 		c.triggerRefresh()
 		return promised[routedTopicPartitionRecords]{}, fmt.Errorf("no agent assigned for topic %q partition %d", record.Topic, record.Partition)
+	}
+	if src, ok := outcome.routeSource(); ok {
+		c.metrics.partitionRoutes[src].Inc()
 	}
 	return promised[routedTopicPartitionRecords]{
 		item: routedTopicPartitionRecords{
@@ -508,11 +699,20 @@ func (c *WarpstreamClient) routeRecord(record *kgo.Record, done func(ProduceResu
 	}, nil
 }
 
-// perPartitionDone adapts a batch-wide ProduceResult callback to a
-// per-partition outcome for one (topic, partition).
-func perPartitionDone(topic string, partition int32, user func(error)) func(ProduceResult) {
+// perPartitionDone reports one partition's outcome and sets its records'
+// Attrs on success.
+func perPartitionDone(topic string, partition int32, records []*kgo.Record, user func(error)) func(ProduceResult) {
 	return func(res ProduceResult) {
-		user(recordErrFromResult(res, topic, partition))
+		err := recordErrFromResult(res, topic, partition)
+		if err == nil {
+			// On success, all records in a split group get the first completed chunk's
+			// codec. Other chunks may have used a different codec; see the README.
+			attrs := producedRecordAttrs(res, topic, partition)
+			for _, r := range records {
+				r.Attrs = attrs
+			}
+		}
+		user(err)
 	}
 }
 
@@ -524,7 +724,10 @@ func recordErrFromResult(res ProduceResult, topic string, partition int32) error
 	// a partition that actually succeeded must report success even
 	// when res.err says some peer partition failed.
 	if res.resp == nil {
-		return res.err
+		if res.err != nil {
+			return res.err
+		}
+		return errEmptyProduceResult
 	}
 	err := partitionErrorFromResp(res.resp, topic, partition)
 	// A retriable kerr surfaced here means the Hedger exhausted its
@@ -548,6 +751,7 @@ func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer) (*kg
 		kgo.WithLogger(logger),
 		kgo.DialTimeout(cfg.DialTimeout),
 		kgo.RequestTimeoutOverhead(cfg.WriteTimeout),
+		kgo.MetadataMinAge(cfg.MetadataRefreshInterval),
 		kgo.MetadataMaxAge(cfg.MetadataRefreshInterval),
 
 		// Disable franz-go's own buffered-records / buffered-bytes caps. The
@@ -596,10 +800,12 @@ func newKgoClient(cfg Config, logger kgo.Logger, reg prometheus.Registerer) (*kg
 // produceMaxVersions returns a kversion.Versions snapshot identical to
 // kgo's default kversion.Stable() except Produce is capped at
 // ProduceAPIVersion so kgo's per-request version negotiation can't
-// promote us past the wire format we generate and parse.
+// promote us past the wire format we generate and parse, and ApiVersions
+// is capped at apiVersionsMaxVersion.
 func produceMaxVersions() *kversion.Versions {
 	v := kversion.Stable()
 	v.SetMaxKeyVersion(kmsg.Produce.Int16(), ProduceAPIVersion)
+	v.SetMaxKeyVersion(kmsg.ApiVersions.Int16(), apiVersionsMaxVersion)
 	return v
 }
 

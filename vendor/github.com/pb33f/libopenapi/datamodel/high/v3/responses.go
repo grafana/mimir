@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/pb33f/go-yaml"
 	"github.com/pb33f/libopenapi/datamodel"
 	"github.com/pb33f/libopenapi/datamodel/high"
 	lowbase "github.com/pb33f/libopenapi/datamodel/low"
 	low "github.com/pb33f/libopenapi/datamodel/low/v3"
 	"github.com/pb33f/libopenapi/orderedmap"
 	"github.com/pb33f/libopenapi/utils"
-	"go.yaml.in/yaml/v4"
 )
 
 // Responses represents a high-level OpenAPI 3+ Responses object that is backed by a low-level one.
@@ -109,7 +109,7 @@ func (r *Responses) MarshalYAML() (interface{}, error) {
 			for lk := range r.low.Codes.KeysFromOldest() {
 				if lk.Value == code {
 					ln = lk.KeyNode.Line
-					style = lk.KeyNode.Style
+					style = utils.NodeAlias(lk.KeyNode).Style
 				}
 			}
 		}
@@ -183,7 +183,7 @@ func (r *Responses) marshalYAMLInlineWithContext(ctx any) (interface{}, error) {
 			for lk := range r.low.Codes.KeysFromOldest() {
 				if lk.Value == code {
 					ln = lk.KeyNode.Line
-					style = lk.KeyNode.Style
+					style = utils.NodeAlias(lk.KeyNode).Style
 				}
 			}
 		}

@@ -5,7 +5,7 @@ package ingester
 import (
 	"context"
 	"fmt"
-	"slices"
+	"time"
 
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/tenant"
@@ -55,13 +55,11 @@ func (i *Ingester) ActiveSeries(request *client.ActiveSeriesRequest, stream clie
 		return nil
 	}
 
-	idx, err := db.Head().Index()
-	if err != nil {
-		return fmt.Errorf("error getting index: %w", err)
-	}
+	return db.engine().queryActiveSeries(ctx, matchers, request.GetType() == client.NATIVE_HISTOGRAM_SERIES, stream)
+}
 
-	isNativeHistogram := request.GetType() == client.NATIVE_HISTOGRAM_SERIES
-	postings, err := getPostings(ctx, db, idx, matchers, isNativeHistogram)
+func queryActiveSeriesFromIndex(ctx context.Context, e tenantEngine, idx tsdb.IndexReader, matchers []*labels.Matcher, isNativeHistogram bool, stream client.Ingester_ActiveSeriesServer) error {
+	postings, err := getPostings(ctx, e, idx, matchers, isNativeHistogram)
 	if err != nil {
 		return fmt.Errorf("error listing active series: %w", err)
 	}
@@ -110,9 +108,9 @@ func (i *Ingester) ActiveSeries(request *client.ActiveSeriesRequest, stream clie
 	return nil
 }
 
-func getPostings(ctx context.Context, db *userTSDB, idx tsdb.IndexReader, matchers []*labels.Matcher, isNativeHistogram bool) (activeseries.BucketCountPostings, error) {
-	if db.activeSeries == nil {
-		return nil, fmt.Errorf("active series tracker is not initialized")
+func getPostings(ctx context.Context, db tenantEngine, idx tsdb.IndexReader, matchers []*labels.Matcher, isNativeHistogram bool) (activeseries.BucketCountPostings, error) {
+	if db == nil {
+		return nil, fmt.Errorf("tenant engine is not initialized")
 	}
 
 	shard, matchers, err := sharding.RemoveShardFromMatchers(matchers)
@@ -122,22 +120,22 @@ func getPostings(ctx context.Context, db *userTSDB, idx tsdb.IndexReader, matche
 
 	var postings index.Postings
 	if shard != nil && matchAllSeries(matchers) {
-		postings = getShardedAllPostings(ctx, db.Head(), shard.ShardIndex, shard.ShardCount)
+		postings = db.Head().ShardSeries(shard.ShardIndex, shard.ShardCount)
 	} else {
 		postings, err = tsdb.PostingsForMatchers(ctx, idx, matchers...)
 		if err != nil {
 			return nil, fmt.Errorf("error getting postings: %w", err)
 		}
 		if shard != nil {
-			postings = idx.ShardedPostings(postings, shard.ShardIndex, shard.ShardCount)
+			postings = idx.ShardedPostings(ctx, postings, shard.ShardIndex, shard.ShardCount)
 		}
 	}
 
 	if isNativeHistogram {
-		return activeseries.NewNativeHistogramPostings(db.activeSeries, postings), nil
+		return activeseries.NewNativeHistogramPostings(db.activeRefs(time.Now()), postings), nil
 	}
 
-	return &ZeroBucketCountPostings{*activeseries.NewPostings(db.activeSeries, postings)}, nil
+	return &ZeroBucketCountPostings{*activeseries.NewPostings(db.activeRefs(time.Now()), postings)}, nil
 }
 
 // Check if matchers will match every series. Not an exhaustive check; just some common examples seen in the wild.
@@ -156,20 +154,6 @@ func matchAllSeries(matchers []*labels.Matcher) bool {
 		return true
 	}
 	return false
-}
-
-// Get postings for all series in one shard. idx must implement ForEachShardHash.
-func getShardedAllPostings(_ context.Context, head *tsdb.Head, shardIndex, shardCount uint64) index.Postings {
-	out := make([]storage.SeriesRef, 0, 128)
-	head.ForEachShardHash(func(ref []storage.SeriesRef, shardHash []uint64) {
-		for i := range ref {
-			if shardHash[i]%shardCount == shardIndex {
-				out = append(out, ref[i])
-			}
-		}
-	})
-	slices.Sort(out) // We don't really need this for usage inside this module, but it's safer to conform to Postings norms.
-	return index.NewListPostings(out)
 }
 
 type ZeroBucketCountPostings struct {

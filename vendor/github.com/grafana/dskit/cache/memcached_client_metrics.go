@@ -1,8 +1,12 @@
 package cache
 
 import (
+	"context"
+	"errors"
+	"net"
 	"time"
 
+	"github.com/grafana/gomemcache/memcache"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -10,6 +14,7 @@ import (
 const (
 	opAdd            = "add"
 	opSet            = "set"
+	opSetMulti       = "setmulti"
 	opGetMulti       = "getmulti"
 	opDelete         = "delete"
 	opDecrement      = "decrement"
@@ -23,6 +28,8 @@ const (
 	reasonMalformedKey    = "malformed-key"
 	reasonInvalidTTL      = "invalid-ttl"
 	reasonNotStored       = "not-stored"
+	reasonCASConflict     = "cas-conflict"
+	reasonCacheMiss       = "cache-miss"
 	reasonConnectTimeout  = "connect-timeout"
 	reasonTimeout         = "request-timeout"
 	reasonServerError     = "server-error"
@@ -41,6 +48,7 @@ const (
 type clientMetrics struct {
 	requests        prometheus.Counter
 	hits            prometheus.Counter
+	items           *prometheus.CounterVec
 	operations      *prometheus.CounterVec
 	failures        *prometheus.CounterVec
 	skipped         *prometheus.CounterVec
@@ -65,12 +73,21 @@ func newClientMetrics(reg prometheus.Registerer) *clientMetrics {
 		Name: "hits_total",
 		Help: "Total number of items requests to the cache that were a hit.",
 	})
+
+	cm.items = promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
+		Name: "operation_items_total",
+		Help: "Total number of item operations against the cache for operations that act on more than one item.",
+	}, []string{"operation"})
+	cm.items.WithLabelValues(opGetMulti)
+	cm.items.WithLabelValues(opSetMulti)
+
 	cm.operations = promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
 		Name: "operations_total",
 		Help: "Total number of operations against cache.",
 	}, []string{"operation"})
 	cm.operations.WithLabelValues(opGetMulti)
 	cm.operations.WithLabelValues(opAdd)
+	cm.operations.WithLabelValues(opSetMulti)
 	cm.operations.WithLabelValues(opSet)
 	cm.operations.WithLabelValues(opDelete)
 	cm.operations.WithLabelValues(opIncrement)
@@ -83,7 +100,7 @@ func newClientMetrics(reg prometheus.Registerer) *clientMetrics {
 		Name: "operation_failures_total",
 		Help: "Total number of operations against cache that failed.",
 	}, []string{"operation", "reason"})
-	for _, op := range []string{opGetMulti, opAdd, opSet, opDelete, opIncrement, opDecrement, opFlush, opTouch, opCompareAndSwap} {
+	for _, op := range []string{opGetMulti, opAdd, opSet, opSetMulti, opDelete, opIncrement, opDecrement, opFlush, opTouch, opCompareAndSwap} {
 		cm.failures.WithLabelValues(op, reasonConnectTimeout)
 		cm.failures.WithLabelValues(op, reasonTimeout)
 		cm.failures.WithLabelValues(op, reasonMalformedKey)
@@ -94,15 +111,20 @@ func newClientMetrics(reg prometheus.Registerer) *clientMetrics {
 		cm.failures.WithLabelValues(op, reasonCanceled)
 		cm.failures.WithLabelValues(op, reasonOther)
 	}
+	cm.failures.WithLabelValues(opTouch, reasonCacheMiss)
+	cm.failures.WithLabelValues(opCompareAndSwap, reasonCASConflict)
+	cm.failures.WithLabelValues(opCompareAndSwap, reasonCacheMiss)
 
 	cm.skipped = promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
 		Name: "operation_skipped_total",
 		Help: "Total number of operations against cache that have been skipped.",
 	}, []string{"operation", "reason"})
-	cm.skipped.WithLabelValues(opGetMulti, reasonMaxItemSize)
 	cm.skipped.WithLabelValues(opAdd, reasonMaxItemSize)
 	cm.skipped.WithLabelValues(opSet, reasonMaxItemSize)
+	cm.skipped.WithLabelValues(opSetMulti, reasonMaxItemSize)
 	cm.skipped.WithLabelValues(opSet, reasonAsyncBufferFull)
+	cm.skipped.WithLabelValues(opSetMulti, reasonAsyncBufferFull)
+	cm.skipped.WithLabelValues(opSetMulti, reasonInvalidTTL)
 
 	cm.duration = promauto.With(reg).NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "operation_duration_seconds",
@@ -116,6 +138,7 @@ func newClientMetrics(reg prometheus.Registerer) *clientMetrics {
 	cm.duration.WithLabelValues(opGetMulti)
 	cm.duration.WithLabelValues(opAdd)
 	cm.duration.WithLabelValues(opSet)
+	cm.duration.WithLabelValues(opSetMulti)
 	cm.duration.WithLabelValues(opDelete)
 	cm.duration.WithLabelValues(opIncrement)
 	cm.duration.WithLabelValues(opDecrement)
@@ -136,6 +159,7 @@ func newClientMetrics(reg prometheus.Registerer) *clientMetrics {
 	cm.dataSize.WithLabelValues(opGetMulti)
 	cm.dataSize.WithLabelValues(opAdd)
 	cm.dataSize.WithLabelValues(opSet)
+	cm.dataSize.WithLabelValues(opSetMulti)
 	cm.dataSize.WithLabelValues(opCompareAndSwap)
 
 	cm.skippedDataSize = promauto.With(reg).NewHistogramVec(prometheus.HistogramOpts{
@@ -150,6 +174,7 @@ func newClientMetrics(reg prometheus.Registerer) *clientMetrics {
 	)
 	cm.skippedDataSize.WithLabelValues(opAdd)
 	cm.skippedDataSize.WithLabelValues(opSet)
+	cm.skippedDataSize.WithLabelValues(opSetMulti)
 	cm.skippedDataSize.WithLabelValues(opCompareAndSwap)
 
 	cm.serversTouched = promauto.With(reg).NewHistogramVec(prometheus.HistogramOpts{
@@ -165,4 +190,36 @@ func newClientMetrics(reg prometheus.Registerer) *clientMetrics {
 	cm.serversTouched.WithLabelValues(opGetMulti)
 
 	return cm
+}
+
+func errorReason(err error) string {
+	var connErr *memcache.ConnectTimeoutError
+	var netErr net.Error
+
+	switch {
+	case errors.As(err, &connErr):
+		return reasonConnectTimeout
+	case errors.As(err, &netErr):
+		if netErr.Timeout() {
+			return reasonTimeout
+		}
+
+		return reasonNetworkError
+	case errors.Is(err, ErrNotStored):
+		return reasonNotStored
+	case errors.Is(err, ErrCASConflict):
+		return reasonCASConflict
+	case errors.Is(err, memcache.ErrCacheMiss):
+		return reasonCacheMiss
+	case errors.Is(err, ErrInvalidTTL):
+		return reasonInvalidTTL
+	case errors.Is(err, memcache.ErrMalformedKey):
+		return reasonMalformedKey
+	case errors.Is(err, memcache.ErrServerError):
+		return reasonServerError
+	case errors.Is(err, context.Canceled):
+		return reasonCanceled
+	default:
+		return reasonOther
+	}
 }

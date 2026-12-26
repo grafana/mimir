@@ -77,7 +77,6 @@ func TestStatsRenderer(t *testing.T) {
 		storage,
 		nil,
 		nil,
-		nil,
 		func(context.Context) v1.ScrapePoolsRetriever { return &DummyTargetRetriever{} },
 		func(context.Context) v1.TargetRetriever { return &DummyTargetRetriever{} },
 		func(context.Context) v1.AlertmanagerRetriever { return &DummyAlertmanagerRetriever{} },
@@ -115,6 +114,9 @@ func TestStatsRenderer(t *testing.T) {
 		nil,
 		v1.OpenAPIOptions{},
 		nil,
+		false,
+		0,
+		0,
 	)
 	promRouter := route.New().WithPrefix("/api/v1")
 

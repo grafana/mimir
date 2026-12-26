@@ -150,7 +150,7 @@ func BenchmarkIteratePostings(b *testing.B) {
 
 						p := allPostings
 						if sharded {
-							p = mockReader.ShardedPostings(allPostings, 0, 2)
+							p = mockReader.ShardedPostings(context.Background(), allPostings, 0, 2)
 						}
 
 						count = 0

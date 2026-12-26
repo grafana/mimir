@@ -1643,6 +1643,7 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 			metadata.Add(testExtractorHeaderName, "some-value-from-the-request")
 
 			dispatcher.HandleProtobuf(ctx, testCase.req, metadata, stream)
+			populateExpectedRemoteResponseStats(t, testCase.expectedResponseMessages)
 			require.Equal(t, testCase.expectedResponseMessages, stream.messages)
 
 			expectedMetrics := fmt.Sprintf(`
@@ -1735,7 +1736,7 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 func createQueryRequestForSpecificNodes(t *testing.T, ctx context.Context, planner *streamingpromql.QueryPlanner, expr string, timeRange types.QueryTimeRange, enableDelayedNameRemoval bool, enablePerNodeAnnotations bool, batchSize uint64, nodePaths ...[]string) *prototypes.Any {
 	require.NotEmpty(t, nodePaths, "invalid test case: must provide at least one node path to evaluate")
 
-	plan, err := planner.NewQueryPlan(ctx, expr, timeRange, streamingpromql.DefaultLookbackDelta, enableDelayedNameRemoval, streamingpromql.NoopPlanningObserver{})
+	plan, err := planner.NewQueryPlan(ctx, expr, timeRange, streamingpromql.DefaultLookbackDelta, enableDelayedNameRemoval, nil, streamingpromql.NoopPlanningObserver{})
 	require.NoError(t, err)
 
 	nodes := make([]planning.Node, 0, len(nodePaths))
@@ -1744,7 +1745,7 @@ func createQueryRequestForSpecificNodes(t *testing.T, ctx context.Context, plann
 		nodes = append(nodes, node)
 	}
 
-	encodedPlan, nodeIndices, err := plan.ToEncodedPlan(false, true, nodes...)
+	encodedPlan, nodeIndices, err := plan.ToEncodedPlan(planning.DefaultQueryPlanEncodingOptions(), nodes...)
 	require.NoError(t, err)
 
 	evaluationNodes := make([]querierpb.EvaluationNode, 0, len(nodeIndices))
@@ -1953,6 +1954,7 @@ func TestDispatcher_HandleProtobuf_WithDelayedNameRemovalEnabled(t *testing.T) {
 			dispatcher.timeNow = replaceTimeNow(timestamp.Time(4000), timestamp.Time(4000).Add(expectedQueryWallTime))
 
 			dispatcher.HandleProtobuf(ctx, testCase.req, propagation.MapCarrier{}, stream)
+			populateExpectedRemoteResponseStats(t, testCase.expectedResponseMessages)
 			require.Equal(t, testCase.expectedResponseMessages, stream.messages)
 		})
 	}
@@ -2063,10 +2065,6 @@ func (s *contextCapturingStorage) Querier(mint, maxt int64) (storage.Querier, er
 }
 
 func (s *contextCapturingStorage) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
-	panic("not supported")
-}
-
-func (s *contextCapturingStorage) Appender(ctx context.Context) storage.Appender {
 	panic("not supported")
 }
 
@@ -2319,10 +2317,10 @@ func TestDispatcher_RingErrorTranslation(t *testing.T) {
 
 			errorStorage := &errorReturningStorage{err: testCase.storageError}
 
-			plan, err := planner.NewQueryPlan(context.Background(), `my_series`, types.NewInstantQueryTimeRange(startT), streamingpromql.DefaultLookbackDelta, false, streamingpromql.NoopPlanningObserver{})
+			plan, err := planner.NewQueryPlan(context.Background(), `my_series`, types.NewInstantQueryTimeRange(startT), streamingpromql.DefaultLookbackDelta, false, nil, streamingpromql.NoopPlanningObserver{})
 			require.NoError(t, err)
 
-			encodedPlan, nodeIndices, err := plan.ToEncodedPlan(false, true, plan.Root)
+			encodedPlan, nodeIndices, err := plan.ToEncodedPlan(planning.DefaultQueryPlanEncodingOptions(), plan.Root)
 			require.NoError(t, err)
 
 			body := &querierpb.EvaluateQueryRequest{

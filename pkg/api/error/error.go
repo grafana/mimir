@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/grafana/dskit/grpcutil"
 	"github.com/grafana/dskit/httpgrpc"
@@ -34,6 +35,8 @@ const (
 	TypeTooManyRequests Type = "too_many_requests"
 	TypeTooLargeEntry   Type = "too_large_entry"
 	TypeNotAcceptable   Type = "not_acceptable"
+	// TypeCostLimit is used by Prometheus' experimental query cost feature, which Mimir does not enable.
+	TypeCostLimit Type = "cost_limit"
 )
 
 // TypeForError returns the appropriate Type for err, or fallback if no appropriate Type
@@ -103,7 +106,23 @@ func typeForCode(code codes.Code, err error, fallback Type) Type {
 type APIError struct {
 	Type    Type
 	Message string
+
+	retry RetryHint
 }
+
+// RetryHint tells the query-frontend which Retry-After value to send with an error.
+// The values are RetryAfterFromConfig and RetryAfterWait.
+// EncodeJSON and the protobuf error conversion keep only the Type and the Message, so a RetryHint does not cross a process boundary.
+type RetryHint interface{ isRetryHint() }
+
+// RetryAfterFromConfig sets the Retry-After value to the backoff that the query-frontend calculates from its Retry-After header config and the request's Retry-Attempt header.
+type RetryAfterFromConfig struct{}
+
+// RetryAfterWait sets the Retry-After value to Wait.
+type RetryAfterWait struct{ Wait time.Duration }
+
+func (RetryAfterFromConfig) isRetryHint() {}
+func (RetryAfterWait) isRetryHint()       {}
 
 func (e *APIError) Error() string {
 	return e.Message
@@ -114,7 +133,7 @@ func (e *APIError) StatusCode() int {
 	switch e.Type {
 	case TypeBadData:
 		return http.StatusBadRequest
-	case TypeExec:
+	case TypeExec, TypeCostLimit:
 		return http.StatusUnprocessableEntity
 	case TypeCanceled:
 		return 499
@@ -184,6 +203,38 @@ func Newf(typ Type, tmpl string, args ...interface{}) *APIError {
 	return New(typ, fmt.Sprintf(tmpl, args...))
 }
 
+// WithRetryAfter returns a copy of e, marked as an error that a client can retry after wait.
+// The query-frontend rounds wait up to whole seconds when it writes the Retry-After header.
+// A wait of 0 or less returns an unmarked copy.
+func (e *APIError) WithRetryAfter(wait time.Duration) *APIError {
+	if wait <= 0 {
+		return e.withRetry(nil)
+	}
+	return e.withRetry(RetryAfterWait{Wait: wait})
+}
+
+// WithRetryAfterFromConfig returns a copy of e, marked as an error that a client can retry after the Retry-After wait.
+// The query-frontend calculates that wait from its Retry-After header config and the request's Retry-Attempt header.
+func (e *APIError) WithRetryAfterFromConfig() *APIError {
+	return e.withRetry(RetryAfterFromConfig{})
+}
+
+func (e *APIError) withRetry(hint RetryHint) *APIError {
+	c := *e
+	c.retry = hint
+	return &c
+}
+
+// RetryHintFromError returns the RetryHint that WithRetryAfter or WithRetryAfterFromConfig set on the APIError in err.
+// It returns nil if err holds no APIError, or if the APIError has no RetryHint.
+func RetryHintFromError(err error) RetryHint {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return nil
+	}
+	return apiErr.retry
+}
+
 // IsAPIError returns true if the error provided is an apiError.
 // This implies that HTTPResponseFromError will succeed.
 func IsAPIError(err error) bool {
@@ -219,7 +270,7 @@ func IsRetryableAPIErrorType(typ Type) bool {
 	// TypeNone and TypeNotFound are not used anywhere in Mimir nor Prometheus;
 	// TypeTimeout, TypeTooManyRequests, TypeNotAcceptable, TypeUnavailable we presume a retry of the same request will fail in the same way.
 	// TypeCanceled means something wants us to stop.
-	// TypeExec, TypeBadData and TypeTooLargeEntry are caused by the input data.
+	// TypeExec, TypeBadData, TypeTooLargeEntry and TypeCostLimit are caused by the input data.
 	// TypeInternal can be a 500 error e.g. from querier failing to contact store-gateway.
 	return typ == TypeInternal
 }

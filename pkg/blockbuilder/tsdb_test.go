@@ -13,10 +13,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/flagext"
+	dskit_metrics "github.com/grafana/dskit/metrics"
 	"github.com/grafana/dskit/user"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/client_golang/prometheus"
@@ -31,6 +33,7 @@ import (
 
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/indexheader"
+	streamindex "github.com/grafana/mimir/pkg/storage/indexheader/index"
 	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 	"github.com/grafana/mimir/pkg/storage/tsdb/block"
 	"github.com/grafana/mimir/pkg/util/test"
@@ -485,6 +488,114 @@ func TestTSDBBuilder_CompactAndUpload_fail(t *testing.T) {
 	require.ErrorIs(t, err, errUploadFailed)
 }
 
+func TestTSDBBuilder_CompactAndUpload_verificationFail(t *testing.T) {
+	partitionID := int32(0)
+	userID := "user1"
+
+	config, overrides := blockBuilderConfig(t, "kafka:9092", nil)
+	config.VerifyBlocksBeforeUpload = true
+	logger := log.NewNopLogger()
+	registry := prometheus.NewPedanticRegistry()
+	tsdbBuilderMetrics := newTSDBBuilderMetrics(registry)
+	tsdbMetrics := mimir_tsdb.NewTSDBMetrics(prometheus.NewPedanticRegistry(), logger)
+	builder := NewTSDBBuilder(partitionID, config, overrides, logger, tsdbBuilderMetrics, tsdbMetrics)
+	t.Cleanup(func() {
+		require.NoError(t, builder.Close())
+	})
+
+	errVerificationFailed := fmt.Errorf("verification failed")
+	builder.verifyBlock = func(_ context.Context, _ log.Logger, _ string, _, _ int64, _ bool) error {
+		return errVerificationFailed
+	}
+
+	ctx := user.InjectOrgID(context.Background(), userID)
+	req := createWriteRequest(userID, floatSample(1000, 1), nil)
+	require.NoError(t, builder.PushToStorageAndReleaseRequest(ctx, &req))
+
+	uploaderCalled := false
+	_, err := builder.CompactAndUpload(ctx, func(_ context.Context, _, _ string, _ []tsdb.BlockMeta) error {
+		uploaderCalled = true
+		return nil
+	})
+	require.ErrorIs(t, err, errVerificationFailed)
+	require.False(t, uploaderCalled, "the uploader must not be called when block verification fails")
+
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(`
+		# HELP cortex_blockbuilder_tsdb_block_verification_failed_total Total number of blocks that failed verification before upload.
+		# TYPE cortex_blockbuilder_tsdb_block_verification_failed_total counter
+		cortex_blockbuilder_tsdb_block_verification_failed_total{partition="0"} 1
+	`), "cortex_blockbuilder_tsdb_block_verification_failed_total"))
+	require.Equal(t, 1, testutil.CollectAndCount(tsdbBuilderMetrics.blockVerificationDuration), "verification duration should still be observed on failure")
+}
+
+func TestTSDBBuilder_CompactAndUpload_verificationCanceled(t *testing.T) {
+	partitionID := int32(0)
+	userID := "user1"
+
+	config, overrides := blockBuilderConfig(t, "kafka:9092", nil)
+	config.VerifyBlocksBeforeUpload = true
+	logger := log.NewNopLogger()
+	registry := prometheus.NewPedanticRegistry()
+	tsdbBuilderMetrics := newTSDBBuilderMetrics(registry)
+	tsdbMetrics := mimir_tsdb.NewTSDBMetrics(prometheus.NewPedanticRegistry(), logger)
+	builder := NewTSDBBuilder(partitionID, config, overrides, logger, tsdbBuilderMetrics, tsdbMetrics)
+	t.Cleanup(func() {
+		require.NoError(t, builder.Close())
+	})
+
+	// The index reader wraps the context error, as happens when a sibling tenant fails and the errgroup cancels the job.
+	builder.verifyBlock = func(_ context.Context, _ log.Logger, _ string, _, _ int64, _ bool) error {
+		return fmt.Errorf("get postings offset entry: %w", context.Canceled)
+	}
+
+	ctx := user.InjectOrgID(context.Background(), userID)
+	req := createWriteRequest(userID, floatSample(1000, 1), nil)
+	require.NoError(t, builder.PushToStorageAndReleaseRequest(ctx, &req))
+
+	uploaderCalled := false
+	_, err := builder.CompactAndUpload(ctx, func(_ context.Context, _, _ string, _ []tsdb.BlockMeta) error {
+		uploaderCalled = true
+		return nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, uploaderCalled, "the uploader must not be called when block verification is cancelled")
+
+	require.Equal(t, 0, testutil.CollectAndCount(tsdbBuilderMetrics.blockVerificationFailed), "a cancelled verification must not be counted as a corrupt block")
+	require.Equal(t, 0, testutil.CollectAndCount(tsdbBuilderMetrics.blockVerificationDuration), "a cancelled verification must not observe a partial duration")
+}
+
+func TestTSDBBuilder_CompactAndUpload_verificationDisabled(t *testing.T) {
+	partitionID := int32(0)
+	userID := "user1"
+
+	config, overrides := blockBuilderConfig(t, "kafka:9092", nil)
+	config.VerifyBlocksBeforeUpload = false
+	logger := log.NewNopLogger()
+	registry := prometheus.NewPedanticRegistry()
+	tsdbBuilderMetrics := newTSDBBuilderMetrics(registry)
+	tsdbMetrics := mimir_tsdb.NewTSDBMetrics(prometheus.NewPedanticRegistry(), logger)
+	builder := NewTSDBBuilder(partitionID, config, overrides, logger, tsdbBuilderMetrics, tsdbMetrics)
+	t.Cleanup(func() {
+		require.NoError(t, builder.Close())
+	})
+
+	builder.verifyBlock = func(_ context.Context, _ log.Logger, _ string, _, _ int64, _ bool) error {
+		t.Fatal("verifyBlock must not be called when verification is disabled")
+		return nil
+	}
+
+	ctx := user.InjectOrgID(context.Background(), userID)
+	req := createWriteRequest(userID, floatSample(1000, 1), nil)
+	require.NoError(t, builder.PushToStorageAndReleaseRequest(ctx, &req))
+
+	shipperDir := t.TempDir()
+	_, err := builder.CompactAndUpload(ctx, mockUploaderFunc(t, shipperDir))
+	require.NoError(t, err)
+
+	require.Equal(t, 0, testutil.CollectAndCount(tsdbBuilderMetrics.blockVerificationFailed))
+	require.Equal(t, 0, testutil.CollectAndCount(tsdbBuilderMetrics.blockVerificationDuration))
+}
+
 func validateSparseIndexHeadersInDir(t *testing.T, ctx context.Context, dbDir string, cfg Config) []ulid.ULID {
 	ll := log.NewNopLogger()
 
@@ -497,8 +608,8 @@ func validateSparseIndexHeadersInDir(t *testing.T, ctx context.Context, dbDir st
 			blockIDs = append(blockIDs, blockID)
 			sparseHeadersPath := path.Join(blockID.String(), block.SparseIndexHeaderFilename)
 
-			allSymbolsCount, sparseSymbolsOffsets, sparsePostingsOffsets, err := indexheader.LoadSparseIndexHeaderFromDisk(
-				ctx, blockID, dbDir, cfg.BlocksStorage.BucketStore.PostingOffsetsInMemSampling, ll,
+			sparseSymbols, sparsePostingsOffsets, err := indexheader.LoadSparseIndexHeaderFromDisk(
+				ctx, blockID, dbDir, streamindex.SamplingConfig{Factor: cfg.BlocksStorage.BucketStore.PostingOffsetsInMemSampling}, ll,
 			)
 
 			require.NoErrorf(t, err, "expected sparse index headers not found %s", sparseHeadersPath)
@@ -507,8 +618,8 @@ func validateSparseIndexHeadersInDir(t *testing.T, ctx context.Context, dbDir st
 			// 1. At least one symbol is sampled
 			// 2. The total symbol count recorded for the block is greater than the sampled symbols;
 			//   this is always true even with only one symbol written because the block includes the empty string symbol.
-			require.NotEmpty(t, len(sparseSymbolsOffsets))
-			require.Greater(t, allSymbolsCount, len(sparseSymbolsOffsets))
+			require.NotZero(t, sparseSymbols.NumOffsets())
+			require.Greater(t, sparseSymbols.Count(), sparseSymbols.NumOffsets())
 
 			require.NoError(t, err)
 			require.NotZero(t, len(sparsePostingsOffsets))
@@ -1141,27 +1252,47 @@ func TestBuilderCreatedTimestamp(t *testing.T) {
 	}
 }
 
-// TestTSDBBuilderFloatChunkEncoding verifies that the block builder honors the
-// per-tenant float_chunk_encoding limit when building blocks: "xor2" produces
-// EncXOR2 chunks and the default ("" or "xor") produces EncXOR chunks.
-func TestTSDBBuilderFloatChunkEncoding(t *testing.T) {
+// TestTSDBBuilderChunkEncoding verifies that the block builder honors the
+// per-tenant float_chunk_encoding and histogram_chunk_encoding limits when
+// building blocks: "xor2" produces EncXOR2 float chunks and the default ("" or
+// "xor") produces EncXOR; "histogram_st" produces EncHistogramST and
+// EncFloatHistogramST histogram chunks and the default ("" or "histogram")
+// produces EncHistogram and EncFloatHistogram.
+// It also checks that created timestamps produce zero samples without storing start timestamps in float chunks,
+// which would switch XOR2 to the costlier per-sample start timestamp encoding.
+func TestTSDBBuilderChunkEncoding(t *testing.T) {
 	const (
 		partitionID = int32(0)
 		userID      = "user1"
 	)
 
 	for _, tc := range []struct {
-		name        string
-		encoding    string
-		expectedEnc chunkenc.Encoding
+		name                      string
+		floatEncoding             string
+		histogramEncoding         string
+		withCreatedTimestamp      bool
+		expectedFloatEnc          chunkenc.Encoding
+		expectedHistogramEnc      chunkenc.Encoding
+		expectedFloatHistogramEnc chunkenc.Encoding
 	}{
-		{name: "default is xor", encoding: "", expectedEnc: chunkenc.EncXOR},
-		{name: "xor", encoding: "xor", expectedEnc: chunkenc.EncXOR},
-		{name: "xor2", encoding: "xor2", expectedEnc: chunkenc.EncXOR2},
+		{name: "defaults", expectedFloatEnc: chunkenc.EncXOR, expectedHistogramEnc: chunkenc.EncHistogram, expectedFloatHistogramEnc: chunkenc.EncFloatHistogram},
+		{name: "xor", floatEncoding: "xor", expectedFloatEnc: chunkenc.EncXOR, expectedHistogramEnc: chunkenc.EncHistogram, expectedFloatHistogramEnc: chunkenc.EncFloatHistogram},
+		{name: "xor2", floatEncoding: "xor2", expectedFloatEnc: chunkenc.EncXOR2, expectedHistogramEnc: chunkenc.EncHistogram, expectedFloatHistogramEnc: chunkenc.EncFloatHistogram},
+		{name: "histogram", histogramEncoding: "histogram", expectedFloatEnc: chunkenc.EncXOR, expectedHistogramEnc: chunkenc.EncHistogram, expectedFloatHistogramEnc: chunkenc.EncFloatHistogram},
+		{name: "histogram_st", histogramEncoding: "histogram_st", expectedFloatEnc: chunkenc.EncXOR, expectedHistogramEnc: chunkenc.EncHistogramST, expectedFloatHistogramEnc: chunkenc.EncFloatHistogramST},
+		// The two limits are independent: both new encodings can be written side by side in one block.
+		{name: "xor2 and histogram_st", floatEncoding: "xor2", histogramEncoding: "histogram_st", expectedFloatEnc: chunkenc.EncXOR2, expectedHistogramEnc: chunkenc.EncHistogramST, expectedFloatHistogramEnc: chunkenc.EncFloatHistogramST},
+		{name: "xor with created timestamp", floatEncoding: "xor", withCreatedTimestamp: true, expectedFloatEnc: chunkenc.EncXOR, expectedHistogramEnc: chunkenc.EncHistogram, expectedFloatHistogramEnc: chunkenc.EncFloatHistogram},
+		{name: "xor2 with created timestamp", floatEncoding: "xor2", withCreatedTimestamp: true, expectedFloatEnc: chunkenc.EncXOR2, expectedHistogramEnc: chunkenc.EncHistogram, expectedFloatHistogramEnc: chunkenc.EncFloatHistogram},
+		{name: "xor2 and histogram_st with created timestamp", floatEncoding: "xor2", histogramEncoding: "histogram_st", withCreatedTimestamp: true, expectedFloatEnc: chunkenc.EncXOR2, expectedHistogramEnc: chunkenc.EncHistogramST, expectedFloatHistogramEnc: chunkenc.EncFloatHistogramST},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			limits := map[string]*validation.Limits{
-				userID: {FloatChunkEncoding: tc.encoding},
+				userID: {
+					FloatChunkEncoding:               tc.floatEncoding,
+					HistogramChunkEncoding:           tc.histogramEncoding,
+					NativeHistogramsIngestionEnabled: true,
+				},
 			}
 			config, overrides := blockBuilderConfig(t, "kafka:9092", validation.NewMockTenantLimits(limits))
 
@@ -1173,11 +1304,30 @@ func TestTSDBBuilderFloatChunkEncoding(t *testing.T) {
 				processingRange = time.Hour.Milliseconds()
 				lastEnd         = 2 * processingRange
 				ts              = lastEnd + (processingRange / 2)
+				createdTs       = ts - 500
 			)
+			var expectedSamples []sample
+			if tc.withCreatedTimestamp {
+				expectedSamples = append(expectedSamples, sample{t: createdTs, v: 0})
+			}
 			ctx := user.InjectOrgID(t.Context(), userID)
 			for i := 0; i < 5; i++ {
-				req := createWriteRequest("1", floatSample(ts+int64(i*1000), float64(i)), nil)
-				require.NoError(t, builder.PushToStorageAndReleaseRequest(ctx, &req))
+				sampleTS := ts + int64(i*1000)
+				h := test.GenerateTestHistogram(i)
+				cbh := test.GenerateTestCustomBucketsHistogram(i)
+				for _, req := range []mimirpb.WriteRequest{
+					createWriteRequest("", floatSample(sampleTS, float64(i)), nil),
+					createWriteRequest("_int", nil, []mimirpb.Histogram{mimirpb.FromHistogramToHistogramProto(sampleTS, h)}),
+					createWriteRequest("_int_custom", nil, []mimirpb.Histogram{mimirpb.FromHistogramToHistogramProto(sampleTS, cbh)}),
+					createWriteRequest("_float", nil, []mimirpb.Histogram{mimirpb.FromFloatHistogramToHistogramProto(sampleTS, h.ToFloat(nil))}),
+					createWriteRequest("_float_custom", nil, []mimirpb.Histogram{mimirpb.FromFloatHistogramToHistogramProto(sampleTS, cbh.ToFloat(nil))}),
+				} {
+					if tc.withCreatedTimestamp {
+						req.Timeseries[0].CreatedTimestamp = createdTs
+					}
+					require.NoError(t, builder.PushToStorageAndReleaseRequest(ctx, &req))
+				}
+				expectedSamples = append(expectedSamples, sample{t: sampleTS, v: float64(i)})
 			}
 
 			shipperDir := t.TempDir()
@@ -1189,32 +1339,58 @@ func TestTSDBBuilderFloatChunkEncoding(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			require.NotEmpty(t, db.Blocks())
 
-			encs := blockFloatChunkEncodings(t, db)
-			require.NotEmpty(t, encs)
-			for _, e := range encs {
-				require.Equal(t, tc.expectedEnc, e)
+			expected := map[string]chunkenc.Encoding{
+				"float":                  tc.expectedFloatEnc,
+				"histogram_int":          tc.expectedHistogramEnc,
+				"histogram_int_custom":   tc.expectedHistogramEnc,
+				"histogram_float":        tc.expectedFloatHistogramEnc,
+				"histogram_float_custom": tc.expectedFloatHistogramEnc,
 			}
+			encs, samples := blockChunks(t, db)
+			require.Len(t, encs, len(expected))
+			for series, expectedEnc := range expected {
+				require.NotEmpty(t, encs[series], "series %s", series)
+				for _, e := range encs[series] {
+					require.Equal(t, expectedEnc, e, "series %s", series)
+				}
+			}
+			require.Equal(t, expectedSamples, samples)
 		})
 	}
 }
 
-func blockFloatChunkEncodings(t *testing.T, db *tsdb.DB) []chunkenc.Encoding {
+type sample struct {
+	st, t int64
+	v     float64
+}
+
+// blockChunks returns chunk encodings by series and decoded float samples.
+func blockChunks(t *testing.T, db *tsdb.DB) (map[string][]chunkenc.Encoding, []sample) {
 	t.Helper()
 	q, err := db.ChunkQuerier(math.MinInt64, math.MaxInt64)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, q.Close()) })
 
 	ss := q.Select(context.Background(), true, nil, labels.MustNewMatcher(labels.MatchRegexp, "foo", ".*"))
-	var encs []chunkenc.Encoding
+	encs := map[string][]chunkenc.Encoding{}
+	var samples []sample
 	for ss.Next() {
+		series := ss.At().Labels().Get("foo")
 		it := ss.At().Iterator(nil)
 		for it.Next() {
-			encs = append(encs, it.At().Chunk.Encoding())
+			chk := it.At().Chunk
+			encs[series] = append(encs[series], chk.Encoding())
+			sit := chk.Iterator(nil)
+			for sit.Next() == chunkenc.ValFloat {
+				ts, v := sit.At()
+				samples = append(samples, sample{st: sit.AtST(), t: ts, v: v})
+			}
+			require.NoError(t, sit.Err())
 		}
 		require.NoError(t, it.Err())
 	}
 	require.NoError(t, ss.Err())
-	return encs
+	return encs, samples
 }
 
 // TestBuilderCreatedTimestampCustomBucketsHistogram covers the start timestamp zero sample for
@@ -1291,4 +1467,147 @@ func TestBuilderCreatedTimestampCustomBucketsHistogram(t *testing.T) {
 
 	require.Equal(t, chunkenc.ValNone, it.Next())
 	require.NoError(t, it.Err())
+}
+
+// TestTSDBBuilder_BlockReloadInterval protects the per-tenant TSDB from reloading blocks and m-mapping head chunks
+// every second. Some TSDB versions, such as those vendored by Mimir 3.1 and 3.2, raise an unset BlockReloadInterval
+// to its 1s minimum instead of the 1m default, which multiplies the CPU spent in its background loop by 60 for every
+// tenant in a job.
+func TestTSDBBuilder_BlockReloadInterval(t *testing.T) {
+	// The fake clock lets the TSDB background loop run for a full minute without the test waiting for it.
+	synctest.Test(t, func(t *testing.T) {
+		const userID = "user1"
+
+		config, overrides := blockBuilderConfig(t, "kafka:9092", nil)
+		logger := log.NewNopLogger()
+		reg := prometheus.NewPedanticRegistry()
+		builder := NewTSDBBuilder(0, config, overrides, logger, newTSDBBuilderMetrics(prometheus.NewPedanticRegistry()), mimir_tsdb.NewTSDBMetrics(reg, logger))
+		// Close inside the bubble, so the TSDB background loop exits before synctest.Test returns.
+		t.Cleanup(func() { require.NoError(t, builder.Close()) })
+
+		// The first push for a tenant opens its TSDB.
+		req := createWriteRequest("", floatSample(time.Now().UnixMilli(), 1), nil)
+		require.NoError(t, builder.PushToStorageAndReleaseRequest(user.InjectOrgID(t.Context(), userID), &req))
+
+		reloads := func() float64 {
+			metrics, err := dskit_metrics.NewMetricFamilyMapFromGatherer(reg)
+			require.NoError(t, err)
+			return metrics.SumCounters("tsdb_reloads_total")
+		}
+		// Opening the TSDB reloads its blocks, so only count reloads after that.
+		initial := reloads()
+
+		time.Sleep(time.Minute - time.Second)
+		synctest.Wait()
+		require.Equal(t, initial, reloads(), "blocks must not be reloaded before a minute has passed")
+
+		// Make sure the test observes the background loop's reloads, so that the assertion above can't pass vacuously.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.Equal(t, initial+1, reloads(), "blocks must be reloaded once a minute has passed")
+	})
+}
+
+func TestTSDBBuilder_InvalidNativeHistogramsDiscarded(t *testing.T) {
+	const userID = "user1"
+	const partitionID = int32(0)
+
+	limits := map[string]*validation.Limits{
+		userID: {
+			NativeHistogramsIngestionEnabled: true,
+		},
+	}
+	config, overrides := blockBuilderConfig(t, "kafka:9092", validation.NewMockTenantLimits(limits))
+
+	logger := log.NewNopLogger()
+	registry := prometheus.NewPedanticRegistry()
+	bbMetricsReg := prometheus.NewPedanticRegistry()
+	tsdbBuilderMetrics := newTSDBBuilderMetrics(bbMetricsReg)
+	tsdbMetrics := mimir_tsdb.NewTSDBMetrics(registry, logger)
+	builder := NewTSDBBuilder(partitionID, config, overrides, logger, tsdbBuilderMetrics, tsdbMetrics)
+	t.Cleanup(func() {
+		require.NoError(t, builder.Close())
+	})
+
+	ts := time.Now().UnixMilli()
+	invalidHistograms := []mimirpb.Histogram{
+		// Negative float count.
+		{
+			Timestamp: ts,
+			Schema:    0,
+			Count:     &mimirpb.Histogram_CountFloat{CountFloat: -1},
+		},
+		// NHCB with non-zero zero count.
+		{
+			Timestamp: ts,
+			Schema:    mimirpb.NativeHistogramsWithCustomBucketsSchema,
+			Count:     &mimirpb.Histogram_CountInt{CountInt: 1},
+			ZeroCount: &mimirpb.Histogram_ZeroCountInt{ZeroCountInt: 1},
+		},
+		// NHCB with non-zero zero threshold.
+		{
+			Timestamp:     ts,
+			Schema:        mimirpb.NativeHistogramsWithCustomBucketsSchema,
+			ZeroThreshold: 0.001,
+		},
+		// NHCB with negative spans.
+		{
+			Timestamp:     ts,
+			Schema:        mimirpb.NativeHistogramsWithCustomBucketsSchema,
+			NegativeSpans: []mimirpb.BucketSpan{{Offset: 0, Length: 1}},
+		},
+		// NHCB with negative buckets.
+		{
+			Timestamp:      ts,
+			Schema:         mimirpb.NativeHistogramsWithCustomBucketsSchema,
+			NegativeDeltas: []int64{1},
+		},
+		// NHCB with NaN custom bound.
+		{
+			Timestamp:    ts,
+			Schema:       mimirpb.NativeHistogramsWithCustomBucketsSchema,
+			CustomValues: []float64{math.NaN()},
+		},
+		// Exponential schema with custom bounds.
+		{
+			Timestamp:    ts,
+			Schema:       0,
+			CustomValues: []float64{1.0},
+		},
+		// Span index out of int32 range.
+		{
+			Timestamp:      ts,
+			Schema:         0,
+			Count:          &mimirpb.Histogram_CountInt{CountInt: 1},
+			PositiveSpans:  []mimirpb.BucketSpan{{Offset: math.MinInt32, Length: 1}},
+			PositiveDeltas: []int64{1},
+		},
+	}
+
+	ctx := user.InjectOrgID(t.Context(), userID)
+	req := mimirpb.WriteRequest{
+		Timeseries: []mimirpb.PreallocTimeseries{
+			{
+				TimeSeries: &mimirpb.TimeSeries{
+					Labels:     []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "bad_hist"}},
+					Histograms: invalidHistograms,
+				},
+			},
+			{
+				TimeSeries: &mimirpb.TimeSeries{
+					Labels:  []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "good_float"}},
+					Samples: floatSample(ts, 42),
+				},
+			},
+		},
+	}
+
+	require.NoError(t, builder.PushToStorageAndReleaseRequest(ctx, &req))
+
+	// Valid sample in the same request must still be ingested, while all invalid histograms are discarded.
+	db, err := builder.getOrCreateTSDB(tsdbTenant{partitionID: partitionID, tenantID: userID})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), db.Head().NumSeries())
+
+	require.Equal(t, float64(len(invalidHistograms)), testutil.ToFloat64(tsdbBuilderMetrics.processSamplesDiscarded.WithLabelValues("0")))
 }

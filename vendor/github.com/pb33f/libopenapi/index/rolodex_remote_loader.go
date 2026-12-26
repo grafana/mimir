@@ -21,9 +21,10 @@ import (
 	"time"
 
 	"github.com/pb33f/libopenapi/datamodel"
+	"github.com/pb33f/libopenapi/internal/jsonnode"
 	"github.com/pb33f/libopenapi/utils"
 
-	"go.yaml.in/yaml/v4"
+	"github.com/pb33f/go-yaml"
 )
 
 const (
@@ -307,7 +308,7 @@ func (f *RemoteFile) GetContentAsYAMLNode() (*yaml.Node, error) {
 		return nil, fmt.Errorf("no data to parse for file: %s", f.fullPath)
 	}
 	var root yaml.Node
-	err := yaml.Unmarshal(f.data, &root)
+	err := jsonnode.Unmarshal(f.data, &root)
 
 	if err != nil {
 		return nil, err
@@ -586,8 +587,9 @@ func (i *RemoteFS) OpenWithContext(ctx context.Context, remoteURL string) (fs.Fi
 	}
 
 	if remoteParsedURL.Scheme == "" {
-		i.releaseRemoteProcessingWaiter(processingWaiter, cacheKey, nil, nil)
-		return nil, nil // not a remote file — scheme is empty, skip processing.
+		schemeErr := fmt.Errorf("remote URL '%s' has no scheme, unable to fetch it", remoteURL)
+		i.releaseRemoteProcessingWaiter(processingWaiter, cacheKey, nil, schemeErr)
+		return nil, schemeErr
 	}
 
 	i.logger.Debug("[rolodex remote loader] loading remote file", "file", remoteURL, "remoteURL", remoteParsedURL.String())
@@ -595,7 +597,7 @@ func (i *RemoteFS) OpenWithContext(ctx context.Context, remoteURL string) (fs.Fi
 	response, clientErr := i.RemoteHandlerFunc(remoteParsedURL.String())
 	if clientErr != nil {
 		i.appendRemoteError(clientErr)
-		i.releaseRemoteProcessingWaiter(processingWaiter, cacheKey, nil, nil)
+		i.releaseRemoteProcessingWaiter(processingWaiter, cacheKey, nil, clientErr)
 		if response != nil && response.Body != nil {
 			_ = response.Body.Close()
 		}
@@ -607,8 +609,9 @@ func (i *RemoteFS) OpenWithContext(ctx context.Context, remoteURL string) (fs.Fi
 		return nil, clientErr
 	}
 	if response == nil {
-		i.releaseRemoteProcessingWaiter(processingWaiter, cacheKey, nil, nil)
-		return nil, fmt.Errorf("empty response from remote URL: %s", remoteParsedURL.String())
+		emptyErr := fmt.Errorf("empty response from remote URL: %s", remoteParsedURL.String())
+		i.releaseRemoteProcessingWaiter(processingWaiter, cacheKey, nil, emptyErr)
+		return nil, emptyErr
 	}
 	defer func() {
 		if response.Body != nil {
@@ -627,8 +630,8 @@ func (i *RemoteFS) OpenWithContext(ctx context.Context, remoteURL string) (fs.Fi
 		i.releaseRemoteProcessingWaiter(processingWaiter, cacheKey, nil, waitErr)
 		i.logger.Error("unable to fetch remote document",
 			"file", remoteParsedURL.Path, "status", response.StatusCode, "resp", string(responseBytes))
-		return nil, fmt.Errorf("unable to fetch remote document '%s' (error %d)", remoteParsedURL.String(),
-			response.StatusCode)
+		return nil, fmt.Errorf("unable to fetch remote document '%s' (error %d %s)", remoteParsedURL.String(),
+			response.StatusCode, http.StatusText(response.StatusCode))
 	}
 
 	remoteFile := i.createRemoteFile(remoteParsedURL, fileExt, responseBytes, response.Header)
@@ -641,13 +644,18 @@ func (i *RemoteFS) OpenWithContext(ctx context.Context, remoteURL string) (fs.Fi
 	i.Files.Store(cacheKey, remoteFile)
 	i.releaseRemoteProcessingWaiter(processingWaiter, cacheKey, remoteFile, nil)
 
-	i.indexRemoteFile(ctx, remoteFile, copiedCfg, remoteParsedURL, remoteParsedURLOriginal)
+	i.indexRemoteFile(ctx, remoteFile, copiedCfg, remoteParsedURL)
 
 	return remoteFile, errors.Join(i.remoteErrors...)
 }
 
 func (i *RemoteFS) normalizeRemoteURL(remoteParsedURL *url.URL) {
 	if i.rootURLParsed == nil || remoteParsedURL == nil {
+		return
+	}
+	// a base URL without a scheme or host (e.g. 'example.com/specs/') cannot be fetched from,
+	// rewriting with it would strip the scheme from every absolute remote reference.
+	if i.rootURLParsed.Scheme == "" || i.rootURLParsed.Host == "" {
 		return
 	}
 	remoteParsedURL.Host = i.rootURLParsed.Host
@@ -726,6 +734,13 @@ func (i *RemoteFS) acquireRemoteProcessingWaiter(cacheKey, legacyPath, remoteURL
 		return nil, file, err
 	}
 
+	// a completed fetch can publish and retire its waiter after our initial
+	// cache miss. Recheck under the new reservation to preserve its file/tree.
+	if cached := i.loadCachedRemoteFile(cacheKey, legacyPath); cached != nil {
+		i.releaseRemoteProcessingWaiter(processingWaiter, cacheKey, cached, nil)
+		return nil, cached, nil
+	}
+
 	return processingWaiter, nil, nil
 }
 
@@ -777,6 +792,8 @@ func (i *RemoteFS) createRemoteFile(remoteParsedURL *url.URL, fileExt FileExtens
 
 func (i *RemoteFS) createRemoteIndexConfig(remoteParsedURL, remoteParsedURLOriginal *url.URL) *SpecIndexConfig {
 	copiedCfg := *i.indexConfig
+	copiedCfg.Rolodex = i.rolodex
+	copiedCfg.SpecInfo = nil
 	newBase := fmt.Sprintf("%s://%s%s", remoteParsedURLOriginal.Scheme, remoteParsedURLOriginal.Host,
 		path.Dir(remoteParsedURL.Path))
 	newBaseURL, _ := url.Parse(newBase)
@@ -792,13 +809,9 @@ func (i *RemoteFS) indexRemoteFile(
 	ctx context.Context,
 	remoteFile *RemoteFile,
 	copiedCfg *SpecIndexConfig,
-	remoteParsedURL, remoteParsedURLOriginal *url.URL,
+	remoteParsedURL *url.URL,
 ) {
-	indexingCtx := AddIndexingFile(ctx, remoteParsedURL.Path)
-	indexingCtx = AddIndexingFile(indexingCtx, remoteParsedURL.String())
-	indexingCtx = AddIndexingFile(indexingCtx, remoteParsedURLOriginal.String())
-
-	idx, idxError := remoteFile.Index(indexingCtx, copiedCfg)
+	idx, idxError := remoteFile.Index(ctx, copiedCfg)
 	if idxError != nil && idx == nil {
 		i.appendRemoteError(idxError)
 		remoteFile.signalIndexingComplete()

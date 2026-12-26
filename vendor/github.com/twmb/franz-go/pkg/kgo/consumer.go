@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -27,13 +28,21 @@ type Offset struct {
 
 	noReset    bool
 	afterMilli bool
+	lookback   time.Duration // for atLookback and atRewind
 }
 
-// Random negative, only significant within this package.
-const atCommitted = -999
+// Random negatives, only significant within this package.
+const (
+	atCommitted = -999
+	atRewind    = -998 // RewindOffset: d before the last consumed record
+	atLookback  = -997 // LookbackOffset: d before the newest record
+)
 
 // MarshalJSON implements json.Marshaler.
 func (o Offset) MarshalJSON() ([]byte, error) {
+	if o.at == atRewind || o.at == atLookback {
+		return fmt.Appendf(nil, `{"At":%d,"Lookback":"%s","Epoch":%d,"CurrentEpoch":%d}`, o.at, o.lookback, o.epoch, o.currentEpoch), nil
+	}
 	if o.relative == 0 {
 		return fmt.Appendf(nil, `{"At":%d,"Epoch":%d,"CurrentEpoch":%d}`, o.at, o.epoch, o.currentEpoch), nil
 	}
@@ -42,6 +51,9 @@ func (o Offset) MarshalJSON() ([]byte, error) {
 
 // String returns the offset as a string; the purpose of this is for logs.
 func (o Offset) String() string {
+	if o.at == atRewind || o.at == atLookback {
+		return fmt.Sprintf("{%d lookback %s e%d ce%d}", o.at, o.lookback, o.epoch, o.currentEpoch)
+	}
 	if o.relative == 0 {
 		return fmt.Sprintf("{%d e%d ce%d}", o.at, o.epoch, o.currentEpoch)
 	} else if o.relative > 0 {
@@ -107,6 +119,29 @@ func (o Offset) AfterMilli(millisec int64) Offset {
 	o.epoch = -1
 	o.afterMilli = true
 	return o
+}
+
+// LookbackOffset returns an offset that begins a duration before the newest
+// record in a partition: the first record stamped at or after that record's
+// timestamp minus d. This is Kafka's auto.offset.reset "by_duration".
+//
+// The newest record's timestamp comes from ListOffsets v7, Kafka 3.0
+// (KIP-734). On brokers without it, the client uses the current time minus d
+// instead.
+//
+// As a reset offset, this keeps the last d of a partition after data loss. A
+// negative duration is treated as zero. Relative and WithEpoch have no effect
+// on this offset.
+func LookbackOffset(d time.Duration) Offset {
+	return Offset{at: atLookback, epoch: -1, afterMilli: true, lookback: max(d, 0)}
+}
+
+// RewindOffset returns an offset that resumes a duration before the last
+// record the client consumed. It is only valid as a [ConsumeResetOffset]; see
+// that option. A negative duration is treated as zero. Relative and WithEpoch
+// have no effect on this offset.
+func RewindOffset(d time.Duration) Offset {
+	return Offset{at: atRewind, epoch: -1, afterMilli: true, lookback: max(d, 0)}
 }
 
 // AtStart copies 'o' and returns an offset starting at the beginning of a
@@ -179,6 +214,23 @@ func (o Offset) At(at int64) Offset {
 	return o
 }
 
+// listMilli returns the timestamp a reset by this offset lists by, given the
+// millisecond of the last record consumed. Only a by-time offset lists at all.
+func (o Offset) listMilli(lastConsumedMilli int64) int64 {
+	if o.at == atRewind {
+		return lookbackMilli(lastConsumedMilli, o.lookback)
+	}
+	return max(o.at, 1)
+}
+
+func lookbackMilli(milli int64, d time.Duration) int64 {
+	back := d.Milliseconds()
+	if milli-back > milli { // avoid wraparound on massive durations
+		return 1
+	}
+	return max(milli-back, 1) // never a reserved timestamp (-1 end, -2 start)
+}
+
 type consumer struct {
 	bufferedRecords atomic.Int64
 	bufferedBytes   atomic.Int64
@@ -224,6 +276,10 @@ type consumer struct {
 
 	session atomic.Value // *consumerSession
 	kill    atomic.Bool
+
+	// leaving is set by the first LeaveGroupContext, which starts the
+	// leave with its context. Later calls, including Close's, only wait.
+	leaving atomic.Bool
 
 	usingCursors usedCursors
 
@@ -570,30 +626,49 @@ func (cl *Client) PollRecords(ctx context.Context, maxPollRecords int) Fetches {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 
-		c.sourcesReadyMu.Lock()
-		if maxPollRecords < 0 {
-			for _, ready := range c.sourcesReadyForDraining {
-				fetches = append(fetches, ready.takeBuffered(paused))
-			}
-			c.sourcesReadyForDraining = nil
-		} else {
-			for len(c.sourcesReadyForDraining) > 0 && maxPollRecords > 0 {
-				source := c.sourcesReadyForDraining[0]
-				fetch, taken, drained := source.takeNBuffered(paused, maxPollRecords)
-				if drained {
-					c.sourcesReadyForDraining = c.sourcesReadyForDraining[1:]
+		// A panic below must not leave sourcesReadyMu locked: Close
+		// would block on it, and the panic would never print.
+		var realFetches Fetches
+		func() {
+			c.sourcesReadyMu.Lock()
+			defer c.sourcesReadyMu.Unlock()
+			if maxPollRecords < 0 {
+				for _, ready := range c.sourcesReadyForDraining {
+					if f := ready.takeBuffered(paused); len(f.Topics) > 0 {
+						fetches = append(fetches, f)
+					}
 				}
-				maxPollRecords -= taken
-				fetches = append(fetches, fetch)
+				c.sourcesReadyForDraining = nil
+			} else {
+				var one *pollOne
+				if len(fetches) == 0 && len(c.sourcesReadyForDraining) > 0 && maxPollRecords > 0 {
+					one = new(pollOne)
+				}
+				for len(c.sourcesReadyForDraining) > 0 && maxPollRecords > 0 {
+					source := c.sourcesReadyForDraining[0]
+					fetch, taken, drained := source.takeNBuffered(paused, maxPollRecords, one)
+					if drained {
+						c.sourcesReadyForDraining = c.sourcesReadyForDraining[1:]
+					}
+					maxPollRecords -= taken
+					if len(fetch.Topics) == 0 {
+						continue // every partition was paused
+					}
+					if one != nil {
+						one.f[0] = fetch
+						fetches = one.f[:]
+						one = nil
+						continue
+					}
+					fetches = append(fetches, fetch)
+				}
 			}
-		}
 
-		realFetches := fetches
+			realFetches = fetches
 
-		fetches = append(fetches, c.fakeReadyForDraining...)
-		c.fakeReadyForDraining = nil
-
-		c.sourcesReadyMu.Unlock()
+			fetches = append(fetches, c.fakeReadyForDraining...)
+			c.fakeReadyForDraining = nil
+		}()
 
 		if len(realFetches) == 0 {
 			return
@@ -615,46 +690,44 @@ func (cl *Client) PollRecords(ctx context.Context, maxPollRecords int) Fetches {
 
 	// We try filling fetches once before waiting. If we have no context,
 	// we guarantee that we just drain anything available and return.
-	fill()
-	c.runDeferredFetchHooks()
-	if len(fetches) > 0 || ctx == nil {
-		return fetches
-	}
-
-	done := make(chan struct{})
-	quit := false
-	go func() {
-		c.sourcesReadyMu.Lock()
-		defer c.sourcesReadyMu.Unlock()
-		defer close(done)
-
-		for !quit && len(c.sourcesReadyForDraining) == 0 && len(c.fakeReadyForDraining) == 0 {
-			c.sourcesReadyCond.Wait()
+	for {
+		fill()
+		c.runDeferredFetchHooks()
+		if len(fetches) > 0 || ctx == nil {
+			return fetches
 		}
-	}()
 
-	exit := func() {
-		c.sourcesReadyMu.Lock()
-		quit = true
-		c.sourcesReadyMu.Unlock()
-		c.sourcesReadyCond.Broadcast()
+		done := make(chan struct{})
+		quit := false
+		go func() {
+			c.sourcesReadyMu.Lock()
+			defer c.sourcesReadyMu.Unlock()
+			defer close(done)
+
+			for !quit && len(c.sourcesReadyForDraining) == 0 && len(c.fakeReadyForDraining) == 0 {
+				c.sourcesReadyCond.Wait()
+			}
+		}()
+
+		exit := func() {
+			c.sourcesReadyMu.Lock()
+			quit = true
+			c.sourcesReadyMu.Unlock()
+			c.sourcesReadyCond.Broadcast()
+		}
+
+		select {
+		case <-cl.ctx.Done():
+			exit()
+			c.waitAndAddPoller()
+			return NewErrFetch(ErrClientClosed)
+		case <-ctx.Done():
+			exit()
+			c.waitAndAddPoller()
+			return NewErrFetch(ctx.Err())
+		case <-done:
+		}
 	}
-
-	select {
-	case <-cl.ctx.Done():
-		exit()
-		c.waitAndAddPoller()
-		return NewErrFetch(ErrClientClosed)
-	case <-ctx.Done():
-		exit()
-		c.waitAndAddPoller()
-		return NewErrFetch(ctx.Err())
-	case <-done:
-	}
-
-	fill()
-	c.runDeferredFetchHooks()
-	return fetches
 }
 
 // AllowRebalance allows a consumer group to rebalance if it was blocked by you
@@ -727,6 +800,12 @@ func (cl *Client) PauseFetchPartitions(topicPartitions map[string][]int32) map[s
 // ResumeFetchTopics resumes fetching the input topics if they were previously
 // paused. Resuming topics that are not currently paused is a per-topic no-op.
 // See the documentation on PauseFetchTopics for more details.
+//
+// Note that resuming does not interrupt a fetch already in flight: resumed
+// topics are included in the next fetch to each broker, after that broker's
+// in-flight fetch completes. A fetch with no new data waits up to
+// FetchMaxWait (default 5s). If you pause and resume often, consider
+// lowering FetchMaxWait.
 func (cl *Client) ResumeFetchTopics(topics ...string) {
 	defer cl.allSources(func(s *source) {
 		s.maybeConsume()
@@ -744,7 +823,8 @@ func (cl *Client) ResumeFetchTopics(topics ...string) {
 // ResumeFetchPartitions resumes fetching the input partitions if they were
 // previously paused. Resuming partitions that are not currently paused is a
 // per-topic no-op. See the documentation on PauseFetchPartitions for more
-// details.
+// details, and ResumeFetchTopics for how resuming interacts with an in-flight
+// fetch.
 func (cl *Client) ResumeFetchPartitions(topicPartitions map[string][]int32) {
 	defer cl.allSources(func(s *source) {
 		s.maybeConsume()
@@ -759,28 +839,21 @@ func (cl *Client) ResumeFetchPartitions(topicPartitions map[string][]int32) {
 	c.storePaused(paused)
 }
 
-// SetOffsets sets any matching offsets in setOffsets to the given
-// epoch/offset. Partitions that are not specified are not set. It is invalid
-// to set topics that were not yet returned from a PollFetches: this function
-// sets only partitions that were previously consumed, any extra partitions are
-// skipped.
-//
-// If directly consuming, this function operates as expected given the caveats
-// of the prior paragraph.
+// SetOffsets sets the partitions in setOffsets to the given offsets.
+// Fetching continues from the new offset. SetOffsets skips a partition that
+// is not being consumed and skips a negative offset.
 //
 // If using transactions, it is advised to just use a GroupTransactSession and
 // avoid this function entirely.
 //
-// If using group consuming, it is strongly recommended to use this function
-// outside of the context of a PollFetches loop and only when you know the
-// group is not revoked (i.e., block any concurrent revoke while issuing this
-// call) and to not use this concurrent with committing. Any other usage is
-// prone to odd interactions.
+// If using group consuming, it is strongly recommended to call SetOffsets
+// from the goroutine that polls, while no revoke can run: use
+// BlockRebalanceOnPoll and call SetOffsets before AllowRebalance.
 func (cl *Client) SetOffsets(setOffsets map[string]map[int32]EpochOffset) {
 	cl.setOffsets(setOffsets, true)
 }
 
-func (cl *Client) setOffsets(setOffsets map[string]map[int32]EpochOffset, log bool) {
+func (cl *Client) setOffsets(setOffsets map[string]map[int32]EpochOffset, user bool) {
 	if len(setOffsets) == 0 {
 		return
 	}
@@ -799,13 +872,13 @@ func (cl *Client) setOffsets(setOffsets map[string]map[int32]EpochOffset, log bo
 		assigns = c.d.applySetOffsets(setOffsets)
 		tps = c.d.tps
 	case c.g != nil:
-		assigns = c.g.applySetOffsets(setOffsets)
+		assigns = c.g.applySetOffsets(setOffsets, user)
 		tps = c.g.tps
 	}
 	if len(assigns) == 0 {
 		return
 	}
-	if log {
+	if user {
 		c.assignPartitions(assigns, assignSetMatching, tps, "from manual SetOffsets")
 	} else {
 		c.assignPartitions(assigns, assignSetMatching, tps, "")
@@ -847,12 +920,21 @@ func (c *consumer) purgeTopics(topics []string) {
 	if c.g != nil {
 		c.g.mu.Lock() // required when updating using
 		defer c.g.mu.Unlock()
+		// The rebalance this purge causes commits our uncommitted
+		// offsets. By then the topic is gone from tps and uncommittedFrom
+		// cannot tell it was recreated, so we drop its offsets now.
+		tps := c.g.tps.load()
+		for _, topic := range topics {
+			if _, recreated := c.g.uncommittedFrom(tps, topic); recreated {
+				delete(c.g.uncommitted, topic)
+			}
+		}
 		c.assignPartitions(purgeAssignments, assignPurgeMatching, c.g.tps, fmt.Sprintf("purge of %v requested", topics))
 		for _, topic := range topics {
 			delete(c.g.using, topic)
 			delete(c.g.reSeen, topic)
 		}
-		// Our subscription shrank; reconcile per protocol. This MUST NOT
+		// Our subscription shrank; reconcile per protocol. This must NOT
 		// feed rejoinCh in 848 mode (signalSubscriptionChange forces a
 		// heartbeat instead): a rejoinCh bounce there runs the session-end
 		// revoke's nowAssigned read-modify-write concurrently with live
@@ -877,9 +959,15 @@ func (c *consumer) purgeTopics(topics []string) {
 // topic has been previously purged. That is, if you directly consumed only one
 // of five partitions originally, this will not add the other four until the
 // entire topic is purged.
+//
+// A topic name that is empty or longer than 249 bytes is skipped and logged:
+// no topic can have such a name.
 func (cl *Client) AddConsumeTopics(topics ...string) {
 	c := &cl.consumer
 	if len(topics) == 0 || !c.consuming() || cl.cfg.regex {
+		return
+	}
+	if topics = slices.DeleteFunc(slices.Clone(topics), cl.invalidConsumeTopic); len(topics) == 0 {
 		return
 	}
 
@@ -899,6 +987,17 @@ func (cl *Client) AddConsumeTopics(topics ...string) {
 		}
 	}
 	cl.triggerUpdateMetadataNow("from AddConsumeTopics")
+}
+
+// Reports, and logs, a name that validate refuses in ConsumeTopics: an empty
+// name spins on UNKNOWN_TOPIC metadata forever, and a name long enough makes
+// our metadata request too long to encode.
+func (cl *Client) invalidConsumeTopic(topic string) bool {
+	if topic != "" && len(topic) <= maxTopicLen {
+		return false
+	}
+	cl.cfg.logger.Log(LogLevelWarn, "skipping a topic name that is empty or too long to consume", "len", len(topic))
+	return true
 }
 
 // GetConsumeTopics retrieves a list of current topics being consumed.
@@ -928,6 +1027,9 @@ func (cl *Client) GetConsumeTopics() []string {
 
 // AddConsumePartitions adds new partitions to be consumed at the given
 // offsets. This function works only for direct, non-regex consumers.
+//
+// A topic name that is empty or longer than 249 bytes is deleted from the
+// partitions map and logged: no topic can have such a name.
 func (cl *Client) AddConsumePartitions(partitions map[string]map[int32]Offset) {
 	c := &cl.consumer
 	if c.d == nil || cl.cfg.regex {
@@ -935,7 +1037,7 @@ func (cl *Client) AddConsumePartitions(partitions map[string]map[int32]Offset) {
 	}
 	var topics []string
 	for t, ps := range partitions {
-		if len(ps) == 0 {
+		if len(ps) == 0 || cl.invalidConsumeTopic(t) {
 			delete(partitions, t)
 			continue
 		}
@@ -1169,7 +1271,17 @@ func (c *consumer) assignPartitions(assignments map[string]map[int32]Offset, how
 							// re-enable the cursor ourselves. Safe here because
 							// the session is stopped (no source can use the
 							// cursor until the new session starts).
-							if loadOffsets.removeLoad(usedCursor.topic, usedCursor.partition) {
+							//
+							// A cursor stopped by a batch over
+							// MaxDecompressBatchBytes is re-enabled
+							// the same way: the set offset is how the
+							// user skips the batch. The stopped cursor
+							// can have a pending load too, so we clear
+							// `fatal` whether or not we dropped a load:
+							// allowUsable does nothing while `fatal` is
+							// set.
+							wasFatal := usedCursor.fatal.Swap(false)
+							if loadOffsets.removeLoad(usedCursor.topic, usedCursor.partition) || wasFatal {
 								usedCursor.allowUsable()
 							}
 						}
@@ -1197,21 +1309,28 @@ func (c *consumer) assignPartitions(assignments map[string]map[int32]Offset, how
 		case assignInvalidateAll:
 			loadOffsets = listOrEpochLoads{}
 		case assignSetMatching:
-			// Loads for partitions that were being consumed were
-			// handled in the cursor walk above (offset set directly,
-			// pending load dropped). Anything remaining is a load for
-			// a partition that never finished loading; SetOffsets
-			// documents those are skipped, so we keep their loads
-			// untouched.
-			//
-			// NOTE: the direct consumer's applySetOffsets translates
-			// ALL user input blindly (unlike the group path, which
-			// filters to g.uncommitted); the "extra partitions are
-			// skipped" contract holds only because this arm touches
-			// nothing beyond usingCursors and returns before the
-			// offset-loading section below. If setMatching ever gains
-			// load handling, filter never-consumed direct partitions
-			// first or they will silently start loading.
+			// The cursor walk above set every partition with a cursor
+			// in use. A partition still on its first offset load has
+			// no cursor in use, and the load would start the partition
+			// at the load's offset rather than the set offset: we drop
+			// the load and assign the set offset below like a new
+			// assignment. Any other partition has no cursor in use and
+			// no load: the partition is not being consumed, and we
+			// drop the partition.
+			loading := make(map[string]map[int32]Offset)
+			for t, ps := range assignments {
+				var loadingTopic map[int32]Offset
+				for p, o := range ps {
+					if loadOffsets.removeLoad(t, p) {
+						if loadingTopic == nil {
+							loadingTopic = make(map[int32]Offset)
+							loading[t] = loadingTopic
+						}
+						loadingTopic[p] = o
+					}
+				}
+			}
+			assignments = loading
 		case assignInvalidateMatching:
 			loadOffsets.keepFilter(func(t string, p int32) bool {
 				if assignTopic, ok := assignments[t]; ok {
@@ -1245,8 +1364,11 @@ func (c *consumer) assignPartitions(assignments map[string]map[int32]Offset, how
 	}
 
 	// This assignment could contain nothing (for the purposes of
-	// invalidating active fetches), so we only do this if needed.
-	if len(assignments) == 0 || how != assignWithoutInvalidating {
+	// invalidating active fetches), so we only do this if needed. With
+	// assignSetMatching, assignments now holds only the partitions on their
+	// first offset load: we dropped the loads above, and the loop below
+	// assigns the set offsets like a new assignment.
+	if len(assignments) == 0 || (how != assignWithoutInvalidating && how != assignSetMatching) {
 		return
 	}
 
@@ -1261,8 +1383,13 @@ func (c *consumer) assignPartitions(assignments map[string]map[int32]Offset, how
 	// there is no epoch to validate, so we immediately begin consuming
 	// at the offset. The epoch request returns and tries also using the
 	// cursor concurrently. We need to guard it.
-	session.listOrEpochMu.Lock()
-	defer session.listOrEpochMu.Unlock()
+	//
+	// If we stopped the session (assignSetMatching), no results can
+	// arrive until the new session starts.
+	if session != nil {
+		session.listOrEpochMu.Lock()
+		defer session.listOrEpochMu.Unlock()
+	}
 
 	topics := tps.load()
 	for topic, partitions := range assignments {
@@ -1278,8 +1405,7 @@ func (c *consumer) assignPartitions(assignments map[string]map[int32]Offset, how
 			// does not ever set afterMilli.
 			if offset.afterMilli {
 				loadOffsets.addLoad(topic, partition, loadTypeList, offsetLoad{
-					replica: -1,
-					Offset:  offset,
+					Offset: offset,
 				})
 				continue
 			}
@@ -1308,8 +1434,7 @@ func (c *consumer) assignPartitions(assignments map[string]map[int32]Offset, how
 			// an epoch.
 			if offset.at >= 0 && offset.epoch >= 0 {
 				loadOffsets.addLoad(topic, partition, loadTypeEpoch, offsetLoad{
-					replica: -1,
-					Offset:  offset,
+					Offset: offset,
 				})
 				continue
 			}
@@ -1347,21 +1472,25 @@ func (c *consumer) assignPartitions(assignments map[string]map[int32]Offset, how
 			}
 
 			loadOffsets.addLoad(topic, partition, loadTypeList, offsetLoad{
-				replica: -1,
-				Offset:  offset,
+				Offset: offset,
 			})
 		}
 	}
 }
 
 // filterMetadataAllTopics, called BEFORE doOnMetadataUpdate, evaluates
-// all topics received against the user provided regex.
-func (c *consumer) filterMetadataAllTopics(topics []string) []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
+// all topics received against the user provided regex and returns the
+// topics we will consume.
+//
+// We never match internal topics. The broker can still assign one to us
+// when it resolves the regex itself (KIP-848 with no excludes); see
+// adoptAssignedTopic.
+func (c *consumer) filterMetadataAllTopics(latest map[string]*metadataTopic) []string {
 	var rns reNews
 	defer rns.log(&c.cl.cfg)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	var reSeen map[string]bool
 	if c.g != nil {
@@ -1372,26 +1501,47 @@ func (c *consumer) filterMetadataAllTopics(topics []string) []string {
 		reSeen = c.d.reSeen
 	}
 
-	keep := topics[:0]
-	for _, topic := range topics {
+	// We evaluate regexes in sorted order so that the log is deterministic
+	// when a topic matches multiple regexes.
+	var includes []string
+	keep := make([]string, 0, len(latest))
+	for topic, mt := range latest {
+		// loadErr should only be non-nil when requesting all topics
+		// if this is with auto-topic-creation && the creation failed.
+		// That is, we should not consume the topic since we just
+		// tried creating it and creating it failed.
+		if mt.loadErr != nil {
+			continue
+		}
 		want, seen := reSeen[topic]
 		if !seen {
-			for rawRe, re := range c.cl.cfg.topics {
-				if want = re.MatchString(topic); want {
-					rns.add(rawRe, topic)
+			if includes == nil {
+				includes = slices.Sorted(maps.Keys(c.cl.cfg.topics))
+			}
+			var matchedRe string
+			for _, rawRe := range includes {
+				if want = c.cl.cfg.topics[rawRe].MatchString(topic); want {
+					matchedRe = rawRe
 					break
 				}
 			}
-			if want {
-				for _, re := range c.cl.cfg.excludeTopics {
+			switch {
+			case !want:
+				rns.skip(topic)
+			case mt.isInternal:
+				want = false
+				rns.skipInternal(topic)
+			default:
+				for rawEx, re := range c.cl.cfg.excludeTopics {
 					if re.MatchString(topic) {
 						want = false
+						rns.exclude(rawEx, topic)
 						break
 					}
 				}
-			}
-			if !want {
-				rns.skip(topic)
+				if want {
+					rns.add(matchedRe, topic)
+				}
 			}
 			reSeen[topic] = want
 		}
@@ -1461,21 +1611,11 @@ func (s *consumerSession) doOnMetadataUpdate() {
 
 type offsetLoadMap map[string]map[int32]offsetLoad
 
-// offsetLoad is effectively an Offset, but also includes a potential replica
-// to directly use if a cursor had a preferred replica.
+// offsetLoad is effectively an Offset, but also includes when we last
+// consumed.
 type offsetLoad struct {
-	replica int32 // -1 means leader
+	lastConsumedMilli int64 // for handling OffsetOutOfRange
 	Offset
-}
-
-func (o offsetLoad) MarshalJSON() ([]byte, error) {
-	if o.replica == -1 {
-		return o.Offset.MarshalJSON()
-	}
-	if o.relative == 0 {
-		return fmt.Appendf(nil, `{"Replica":%d,"At":%d,"Epoch":%d,"CurrentEpoch":%d}`, o.replica, o.at, o.epoch, o.currentEpoch), nil
-	}
-	return fmt.Appendf(nil, `{"Replica":%d,"At":%d,"Relative":%d,"Epoch":%d,"CurrentEpoch":%d}`, o.replica, o.at, o.relative, o.epoch, o.currentEpoch), nil
 }
 
 func (o offsetLoadMap) errToLoaded(err error) []loadedOffset {
@@ -2070,7 +2210,7 @@ func (s *consumerSession) listOrEpoch(waiting listOrEpochLoads, immediate bool, 
 		}
 	}
 
-	var reloads listOrEpochLoads
+	var reloads, followUps listOrEpochLoads
 	defer func() {
 		if !reloads.isEmpty() {
 			s.incWorker()
@@ -2104,8 +2244,12 @@ func (s *consumerSession) listOrEpoch(waiting listOrEpochLoads, immediate bool, 
 	for received != issued {
 		loaded := <-results
 		received++
-		reloads.mergeFrom(s.handleListOrEpochResults(loaded))
+		reload, followUp := s.handleListOrEpochResults(loaded)
+		reloads.mergeFrom(reload)
+		followUps.mergeFrom(followUp)
 	}
+
+	followUps.loadWithSession(s, "reset by time after an undefined epoch offset")
 }
 
 // Called within a consumer session, this function handles results from list
@@ -2126,7 +2270,7 @@ func (s *consumerSession) listOrEpoch(waiting listOrEpochLoads, immediate bool, 
 // is not much else we can do. RequestWith already retries, but returns when
 // the retry limit is hit. We will backoff 1s and then allow RequestWith to
 // continue requesting and backing off.
-func (s *consumerSession) handleListOrEpochResults(loaded loadedOffsets) (reloads listOrEpochLoads) {
+func (s *consumerSession) handleListOrEpochResults(loaded loadedOffsets) (reloads, followUps listOrEpochLoads) {
 	// This function can be running twice concurrently, so we need to guard
 	// listOrEpochLoadsLoading and usingCursors. For simplicity, we just
 	// guard this entire function.
@@ -2184,18 +2328,21 @@ func (s *consumerSession) handleListOrEpochResults(loaded loadedOffsets) (reload
 			s.c.usingCursors.use(load.cursor)
 		}
 
-		var edl *ErrDataLoss
+		_, isDataLoss := errors.AsType[*ErrDataLoss](load.err)
 		switch {
-		case errors.As(load.err, &edl):
+		case isDataLoss:
 			s.c.addFakeReadyForDraining(load.topic, load.partition, load.err, "notification of data loss") // signal we lost data, but set the cursor to what we can
 			use()
 
 		case load.err == nil:
 			use()
 
+		case errors.Is(load.err, errResetAfterUndefinedEpoch):
+			followUps.addLoad(load.topic, load.partition, loadTypeList, load.request)
+
 		default: // from ErrorCode in a response, or broker request err, or request is canceled as our session is ending
 			reloads.addLoad(load.topic, load.partition, loaded.loadType, load.request)
-			if !kerr.IsRetriable(load.err) && !isRetryableBrokerErr(load.err) && !isDialNonTimeoutErr(load.err) && !isContextErr(load.err) { // non-retryable response error; signal such in a response
+			if !kerr.IsRetriable(load.err) && !isRetryableBrokerErr(load.err) && !isDialNonTimeoutErr(load.err) && !isContextErr(load.err) && s.c.cl.ctx.Err() == nil { // non-retryable response error; signal such in a response
 				s.c.addFakeReadyForDraining(load.topic, load.partition, load.err, fmt.Sprintf("notification of non-retryable error from %s request", loaded.loadType))
 			}
 
@@ -2210,7 +2357,7 @@ func (s *consumerSession) handleListOrEpochResults(loaded loadedOffsets) (reload
 		}
 	}
 
-	return reloads
+	return reloads, followUps
 }
 
 // Splits the loads into per-broker loads, mapping each partition to the broker
@@ -2241,18 +2388,7 @@ func (s *consumerSession) mapLoadsToBrokers(loads listOrEpochLoads) map[*broker]
 				broker := seed
 				if partition >= 0 && partition < int32(len(topicPartitions.partitions)) {
 					topicPartition := topicPartitions.partitions[partition]
-					brokerID := topicPartition.leader
-					if offset.replica != -1 {
-						// If we are fetching from a follower, we can list
-						// offsets against the follower itself. The replica
-						// being non-negative signals that.
-						//
-						// Note this is not actually true (i.e. KIP-392 lies),
-						// but we keep this logic in case we can revert
-						// to using non-leaders someday.
-						brokerID = offset.replica
-					}
-					if tryBroker := findBroker(brokers, brokerID); tryBroker != nil {
+					if tryBroker := findBroker(brokers, topicPartition.leader); tryBroker != nil {
 						broker = tryBroker
 					}
 					offset.currentEpoch = topicPartition.leaderEpoch // ensure we set our latest epoch for the partition
@@ -2303,28 +2439,125 @@ func (l *loadedOffsets) addAll(as []loadedOffset) loadedOffsets {
 	return *l
 }
 
+// alignListResps prunes two ListOffsets responses to the topics and partitions
+// they have in common, sorted, so that the same index in either response is the
+// same partition. A partition erroring in one keeps that error in both.
+func alignListResps(a, b *kmsg.ListOffsetsResponse) {
+	for _, r := range []*kmsg.ListOffsetsResponse{
+		a,
+		b,
+	} {
+		ts := r.Topics
+		sort.Slice(ts, func(i, j int) bool {
+			return ts[i].Topic < ts[j].Topic
+		})
+		for i := range ts {
+			ps := ts[i].Partitions
+			sort.Slice(ps, func(i, j int) bool {
+				return ps[i].Partition < ps[j].Partition
+			})
+		}
+	}
+
+	lt := a.Topics
+	rt := b.Topics
+	lkeept := lt[:0]
+	rkeept := rt[:0]
+	// Over each response, we only keep the topic if the topics match.
+	for len(lt) > 0 && len(rt) > 0 {
+		if lt[0].Topic < rt[0].Topic {
+			lt = lt[1:]
+			continue
+		}
+		if rt[0].Topic < lt[0].Topic {
+			rt = rt[1:]
+			continue
+		}
+		// As well, for topics that match, we only keep partitions that
+		// match. In this case, we also want both partitions to be
+		// error free, otherwise we keep an error on both. If one has
+		// old style offsets, both must.
+		lp := lt[0].Partitions
+		rp := rt[0].Partitions
+		lkeepp := lp[:0]
+		rkeepp := rp[:0]
+		for len(lp) > 0 && len(rp) > 0 {
+			if lp[0].Partition < rp[0].Partition {
+				lp = lp[1:]
+				continue
+			}
+			if rp[0].Partition < lp[0].Partition {
+				rp = rp[1:]
+				continue
+			}
+			if len(lp[0].OldStyleOffsets) > 0 && len(rp[0].OldStyleOffsets) == 0 ||
+				len(lp[0].OldStyleOffsets) == 0 && len(rp[0].OldStyleOffsets) > 0 {
+				lp = lp[1:]
+				rp = rp[1:]
+				continue
+			}
+			if lp[0].ErrorCode != 0 {
+				rp[0].ErrorCode = lp[0].ErrorCode
+			} else if rp[0].ErrorCode != 0 {
+				lp[0].ErrorCode = rp[0].ErrorCode
+			}
+			lkeepp = append(lkeepp, lp[0])
+			rkeepp = append(rkeepp, rp[0])
+			lp = lp[1:]
+			rp = rp[1:]
+		}
+		// Now we update the partitions in the topic we are keeping,
+		// and keep our topic.
+		lt[0].Partitions = lkeepp
+		rt[0].Partitions = rkeepp
+		lkeept = append(lkeept, lt[0])
+		rkeept = append(rkeept, rt[0])
+		lt = lt[1:]
+		rt = rt[1:]
+	}
+	// Finally, update each response with the topics we kept. The shapes
+	// and indices are the same.
+	a.Topics = lkeept
+	b.Topics = rkeept
+}
+
 func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, load offsetLoadMap, tps *topicsPartitions, results chan<- loadedOffsets) {
 	loaded := loadedOffsets{broker: broker.meta.NodeID, loadType: loadTypeList}
 
-	req1, req2 := load.buildListReq(cl.cfg.isolationLevel)
+	lookbacks, err := cl.lookbackMillis(ctx, broker, load)
+	if err != nil {
+		results <- loaded.addAll(load.errToLoaded(err))
+		return
+	}
+	req1, req2, req3 := load.buildListReq(cl.cfg.isolationLevel, cl.cfg.resetOffset, lookbacks)
+	w1 := broker.issue(ctx, req1)
+	var w2, w3 *respWaiter
+	if req2 != nil {
+		w2 = broker.issue(ctx, req2)
+	}
+	if req3 != nil {
+		w3 = broker.issue(ctx, req3)
+	}
 	var (
-		wg     sync.WaitGroup
 		kresp2 kmsg.Response
 		err2   error
+		kresp3 kmsg.Response
+		err3   error
 	)
-	if req2 != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			kresp2, err2 = broker.waitResp(ctx, req2)
-		}()
+	kresp, err := w1.wait()
+	if w2 != nil {
+		kresp2, err2 = w2.wait()
 	}
-	kresp, err := broker.waitResp(ctx, req1)
-	wg.Wait()
-	if err != nil || err2 != nil {
-		if err == nil {
-			err = err2
-		}
+	if w3 != nil {
+		kresp3, err3 = w3.wait()
+	}
+	if err == nil {
+		err = err2
+	}
+	if err == nil {
+		err = err3
+	}
+	if err != nil {
 		results <- loaded.addAll(load.errToLoaded(err))
 		return
 	}
@@ -2337,86 +2570,18 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 	// shapes of both responses match, and the topic & partition at each
 	// index matches. Anything that does not match is skipped (and would be
 	// a bug from Kafka), and we at the end return UnknownTopicOrPartition.
-	var resp2 *kmsg.ListOffsetsResponse
+	// With a by-time req as well, three pairwise passes leave all three
+	// responses the same shape: the last pass prunes the first response
+	// down to whatever the by-time pass removed from the second.
+	var resp2, resp3 *kmsg.ListOffsetsResponse
 	if req2 != nil {
 		resp2 = kresp2.(*kmsg.ListOffsetsResponse)
-		for _, r := range []*kmsg.ListOffsetsResponse{
-			resp,
-			resp2,
-		} {
-			ts := r.Topics
-			sort.Slice(ts, func(i, j int) bool {
-				return ts[i].Topic < ts[j].Topic
-			})
-			for i := range ts {
-				ps := ts[i].Partitions
-				sort.Slice(ps, func(i, j int) bool {
-					return ps[i].Partition < ps[j].Partition
-				})
-			}
-		}
-
-		lt := resp.Topics
-		rt := resp2.Topics
-		lkeept := lt[:0]
-		rkeept := rt[:0]
-		// Over each response, we only keep the topic if the topics match.
-		for len(lt) > 0 && len(rt) > 0 {
-			if lt[0].Topic < rt[0].Topic {
-				lt = lt[1:]
-				continue
-			}
-			if rt[0].Topic < lt[0].Topic {
-				rt = rt[1:]
-				continue
-			}
-			// As well, for topics that match, we only keep
-			// partitions that match. In this case, we also want
-			// both partitions to be error free, otherwise we keep
-			// an error on both. If one has old style offsets,
-			// both must.
-			lp := lt[0].Partitions
-			rp := rt[0].Partitions
-			lkeepp := lp[:0]
-			rkeepp := rp[:0]
-			for len(lp) > 0 && len(rp) > 0 {
-				if lp[0].Partition < rp[0].Partition {
-					lp = lp[1:]
-					continue
-				}
-				if rp[0].Partition < lp[0].Partition {
-					rp = rp[1:]
-					continue
-				}
-				if len(lp[0].OldStyleOffsets) > 0 && len(rp[0].OldStyleOffsets) == 0 ||
-					len(lp[0].OldStyleOffsets) == 0 && len(rp[0].OldStyleOffsets) > 0 {
-					lp = lp[1:]
-					rp = rp[1:]
-					continue
-				}
-				if lp[0].ErrorCode != 0 {
-					rp[0].ErrorCode = lp[0].ErrorCode
-				} else if rp[0].ErrorCode != 0 {
-					lp[0].ErrorCode = rp[0].ErrorCode
-				}
-				lkeepp = append(lkeepp, lp[0])
-				rkeepp = append(rkeepp, rp[0])
-				lp = lp[1:]
-				rp = rp[1:]
-			}
-			// Now we update the partitions in the topic we are
-			// keeping, and keep our topic.
-			lt[0].Partitions = lkeepp
-			rt[0].Partitions = rkeepp
-			lkeept = append(lkeept, lt[0])
-			rkeept = append(rkeept, rt[0])
-			lt = lt[1:]
-			rt = rt[1:]
-		}
-		// Finally, update each response with the topics we kept. The
-		// shapes and indices are the same.
-		resp.Topics = lkeept
-		resp2.Topics = rkeept
+		alignListResps(resp, resp2)
+	}
+	if req3 != nil {
+		resp3 = kresp3.(*kmsg.ListOffsetsResponse)
+		alignListResps(resp2, resp3)
+		alignListResps(resp, resp2)
 	}
 
 	poffset := func(p *kmsg.ListOffsetsResponseTopicPartition) int64 {
@@ -2443,6 +2608,10 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 			}
 
 			if err := kerr.ErrorForCode(rPartition.ErrorCode); err != nil {
+				delete(loadParts, partition)
+				if len(loadParts) == 0 {
+					delete(load, topic)
+				}
 				loaded.add(loadedOffset{
 					topic:     topic,
 					partition: partition,
@@ -2463,52 +2632,113 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 			}
 
 			offset := poffset(&rPartition)
-			end := func() int64 { return poffset(&resp2.Topics[i].Partitions[j]) }
+			epoch := rPartition.LeaderEpoch
+			var err error
+			end := func() (int64, int32) {
+				p := &resp2.Topics[i].Partitions[j]
+				return poffset(p), p.LeaderEpoch
+			}
+			third := func() (int64, int32) {
+				p := &resp3.Topics[i].Partitions[j]
+				return poffset(p), p.LeaderEpoch
+			}
 
 			// We ensured the resp2 shape is as we want and has no
 			// error, so resp2 lookups are safe.
-			if loadPart.afterMilli {
+			if loadPart.lastConsumedMilli != 0 {
+				n := loadPart.at
+				start, startEpoch := offset, epoch
+				end, endEpoch := end()
+				if n < start {
+					// The broker deleted what we were consuming. Every record left is one we never
+					// consumed, so the start is exact: no policy, and no data loss to report beyond
+					// the warning we already logged.
+					offset, epoch = start, startEpoch
+				} else {
+					// The log shrank below us, at a point we cannot determine: the epoch path either
+					// did not run or could not answer. ConsumeResetOffset decides where we resume,
+					// and we never resume ahead of where we were. An offset we did not list, our own
+					// or one moved by a relative amount, has no epoch to validate against, so it
+					// gets -1.
+					r := cl.cfg.resetOffset
+					switch {
+					case r.at == atLookback:
+						// Keep the last d of the log, even if that is ahead of us.
+						if offset, epoch = third(); offset == -1 {
+							offset, epoch = end, endEpoch
+						}
+					case r.afterMilli || r.at == atRewind:
+						// If the by-time answer is ahead of us, the records between are
+						// stamped older than our last record and we never read them, so
+						// we keep our offset; no answer at all means the same thing.
+						offset, epoch = n, -1
+						if byTime, byTimeEpoch := third(); byTime >= 0 && byTime <= n {
+							offset, epoch = byTime, byTimeEpoch
+						}
+					case r.at == -2:
+						offset, epoch = start, startEpoch
+						if r.relative != 0 {
+							offset, epoch = offset+r.relative, -1
+						}
+					case r.at == -1:
+						offset, epoch = end, endEpoch
+						if r.relative != 0 {
+							offset, epoch = offset+r.relative, -1
+						}
+					default:
+						offset, epoch = r.at+r.relative, -1
+					}
+					if offset < start {
+						offset, epoch = start, startEpoch
+					}
+					if offset > end {
+						offset, epoch = end, endEpoch
+					}
+					err = &ErrDataLoss{topic, partition, n, loadPart.epoch, offset, epoch}
+				}
+			} else if loadPart.afterMilli || loadPart.at == atLookback {
 				// If after a milli, if the milli is after the
 				// end of a partition, the offset is -1. We use
 				// our end offset request: anything after the
 				// end offset *now* is after our milli.
 				if offset == -1 {
-					offset = end()
+					offset, epoch = end()
 				}
 			} else if loadPart.at >= 0 {
 				// If an exact offset, we listed start and end.
 				// We validate the offset is within bounds.
-				end := end()
+				end, endEpoch := end()
 				want := loadPart.at + loadPart.relative
 				if want >= offset {
-					offset = want
+					offset, epoch = want, -1
 				}
 				if want >= end {
-					offset = end
+					offset, epoch = end, endEpoch
 				}
 			} else if loadPart.at == -2 && loadPart.relative > 0 {
 				// Relative to the start: both start & end were
 				// issued, and we bound to the end.
-				offset += loadPart.relative
-				if end := end(); offset >= end {
-					offset = end
+				offset, epoch = offset+loadPart.relative, -1
+				if end, endEpoch := end(); offset >= end {
+					offset, epoch = end, endEpoch
 				}
 			} else if loadPart.at == -1 && loadPart.relative < 0 {
 				// Relative to the end: both start & end were
 				// issued, offset is currently the start, so we
 				// set to the end and then bound to the start.
-				start := offset
-				offset = end()
-				offset += loadPart.relative
+				start, startEpoch := offset, epoch
+				end, _ := end()
+				offset, epoch = end+loadPart.relative, -1
 				if offset <= start {
-					offset = start
+					offset, epoch = start, startEpoch
 				}
 			}
 			// Every arm above yields a non-negative offset from a
 			// well-behaved broker: by-time listings exist only for
-			// afterMilli, whose -1 is replaced by the end listing,
-			// and the start/end/exact arms bound within the
-			// responses. A negative offset here means the broker
+			// afterMilli and for a reset after consuming, whose -1
+			// is replaced by the end listing and by the offset we
+			// were at, and the start/end/exact arms bound within
+			// the responses. A negative offset here means the broker
 			// violated the protocol; clamping to 0 (the old
 			// behavior) would silently re-consume the partition
 			// from the start. Surface the misbehavior and retry
@@ -2528,7 +2758,8 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 				partition:   partition,
 				cursor:      topicPartition.cursor,
 				offset:      offset,
-				leaderEpoch: rPartition.LeaderEpoch,
+				leaderEpoch: epoch,
+				err:         err,
 				request:     loadPart,
 			})
 		}
@@ -2537,7 +2768,7 @@ func (cl *Client) listOffsetsForBrokerLoad(ctx context.Context, broker *broker, 
 	results <- loaded.addAll(load.errToLoaded(kerr.UnknownTopicOrPartition))
 }
 
-func (*Client) loadEpochsForBrokerLoad(ctx context.Context, broker *broker, load offsetLoadMap, tps *topicsPartitions, results chan<- loadedOffsets) {
+func (cl *Client) loadEpochsForBrokerLoad(ctx context.Context, broker *broker, load offsetLoadMap, tps *topicsPartitions, results chan<- loadedOffsets) {
 	loaded := loadedOffsets{broker: broker.meta.NodeID, loadType: loadTypeEpoch}
 
 	kresp, err := broker.waitResp(ctx, load.buildEpochReq())
@@ -2573,6 +2804,10 @@ func (*Client) loadEpochsForBrokerLoad(ctx context.Context, broker *broker, load
 			}
 
 			if err := kerr.ErrorForCode(rPartition.ErrorCode); err != nil {
+				delete(loadParts, partition)
+				if len(loadParts) == 0 {
+					delete(load, topic)
+				}
 				loaded.add(loadedOffset{
 					topic:     topic,
 					partition: partition,
@@ -2599,24 +2834,29 @@ func (*Client) loadEpochsForBrokerLoad(ctx context.Context, broker *broker, load
 			var err error
 			switch {
 			case rPartition.EndOffset < 0:
-				// KIP-320 UNDEFINED_EPOCH_OFFSET: a conformant broker
-				// answers endOffset -1 (and leaderEpoch -1) when its
-				// leader-epoch cache holds no record of the requested
-				// epoch - an empty or freshly-truncated cache, an unclean
-				// election to a replica with no epoch history, or an epoch
-				// newer than anything in the log. This is NOT data loss; the
-				// broker simply cannot tell us a truncation point. The old
-				// `EndOffset < offset` arm treated the -1 sentinel as
-				// "truncated to offset -1", surfacing a spurious ErrDataLoss
-				// and pinning the cursor at -1. Instead carry the sentinel
-				// through so the next fetch hits OFFSET_OUT_OF_RANGE and
-				// resets via the configured ConsumeResetOffset (or, under
-				// NoResetOffset, surfaces OOOR rather than a bogus data-loss
-				// error) - the same reset path the cursor already took,
-				// minus the false alarm. Matches the Java client, which
-				// resets per policy on this sentinel rather than comparing
-				// -1 against the validating position.
-				offset = rPartition.EndOffset
+				// KIP-320 UNDEFINED_EPOCH_OFFSET: the broker has no record of the epoch we asked about. Its epoch
+				// cache is empty, or ends before the epoch we consumed at: an unclean election to a replica
+				// without history, or a leader that diverged from the one we consumed from. Asking again gets
+				// the same answer, since a leader's cache only gains the epochs it writes itself. We cannot
+				// locate where the log diverged, so we reset exactly as an out of range fetch after consuming
+				// does; see handleReqResp.
+				//
+				// lastConsumedMilli is non-zero only if we consumed something. With nothing consumed there is
+				// no loss to reset from, and with NoResetOffset we never move, so in both cases we keep the
+				// offset we were validating rather than strand the cursor. If that offset is no longer in
+				// the log, the next fetch returns OFFSET_OUT_OF_RANGE and the fetch path handles it.
+				if loadPart.lastConsumedMilli != 0 && !cl.cfg.resetOffset.noReset {
+					loaded.add(loadedOffset{
+						topic:     topic,
+						partition: partition,
+						err:       errResetAfterUndefinedEpoch,
+						request: offsetLoad{
+							lastConsumedMilli: loadPart.lastConsumedMilli,
+							Offset:            NewOffset().At(offset).WithEpoch(loadPart.epoch),
+						},
+					})
+					continue
+				}
 			case rPartition.EndOffset < offset:
 				err = &ErrDataLoss{topic, partition, offset, loadPart.epoch, rPartition.EndOffset, rPartition.LeaderEpoch}
 				offset = rPartition.EndOffset
@@ -2637,15 +2877,94 @@ func (*Client) loadEpochsForBrokerLoad(ctx context.Context, broker *broker, load
 	results <- loaded.addAll(load.errToLoaded(kerr.UnknownTopicOrPartition))
 }
 
+// lookbackMillis returns the timestamp each LookbackOffset in the load lists
+// by: the newest record's timestamp minus the duration, from ListOffsets -3
+// (v7, KIP-734). A broker without v7 answers -3 as an ordinary timestamp, so
+// we only ask when the cluster advertises v7, and a broker that still answers
+// with an error keeps the current time instead. A load with no LookbackOffset
+// costs one pass over the map.
+func (cl *Client) lookbackMillis(ctx context.Context, broker *broker, load offsetLoadMap) (map[string]map[int32]int64, error) {
+	lookback := func(l offsetLoad) (Offset, bool) {
+		offset := l.Offset
+		if l.lastConsumedMilli != 0 {
+			offset = cl.cfg.resetOffset
+		}
+		return offset, offset.at == atLookback
+	}
+	var (
+		lookbacks map[string]map[int32]int64
+		req       *kmsg.ListOffsetsRequest
+		now       int64
+	)
+	for topic, partitions := range load {
+		for partition, l := range partitions {
+			offset, ok := lookback(l)
+			if !ok {
+				continue
+			}
+			if lookbacks == nil {
+				lookbacks = make(map[string]map[int32]int64)
+				now = time.Now().UnixMilli()
+				if cl.supportsKeyVersion(int16(kmsg.ListOffsets), 7) {
+					req = kmsg.NewPtrListOffsetsRequest()
+					req.ReplicaID = -1
+					req.IsolationLevel = cl.cfg.isolationLevel
+				}
+			}
+			if lookbacks[topic] == nil {
+				lookbacks[topic] = make(map[int32]int64)
+				if req != nil {
+					t := kmsg.NewListOffsetsRequestTopic()
+					t.Topic = topic
+					req.Topics = append(req.Topics, t)
+				}
+			}
+			lookbacks[topic][partition] = lookbackMilli(now, offset.lookback)
+			if req == nil {
+				continue
+			}
+			p := kmsg.NewListOffsetsRequestTopicPartition()
+			p.Partition = partition
+			p.CurrentLeaderEpoch = l.currentEpoch
+			p.Timestamp = -3
+			t := &req.Topics[len(req.Topics)-1]
+			t.Partitions = append(t.Partitions, p)
+		}
+	}
+	if req == nil {
+		return lookbacks, nil
+	}
+	kresp, err := broker.waitResp(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	// A version-capped client, or an older broker mid-roll, negotiates
+	// below v7 and the broker answered -3 as an ordinary timestamp.
+	resp := kresp.(*kmsg.ListOffsetsResponse)
+	if resp.Version < 7 {
+		return lookbacks, nil
+	}
+	for _, t := range resp.Topics {
+		for _, p := range t.Partitions {
+			if offset, ok := lookback(load[t.Topic][p.Partition]); ok && p.ErrorCode == 0 && p.Timestamp >= 0 {
+				lookbacks[t.Topic][p.Partition] = lookbackMilli(p.Timestamp, offset.lookback)
+			}
+		}
+	}
+	return lookbacks, nil
+}
+
 // In general this returns one request, but if the user is using exact offsets
 // rather than start/end, then we issue both the start and end requests to
-// ensure the user's requested offset is within bounds.
-func (o offsetLoadMap) buildListReq(isolationLevel int8) (r1, r2 *kmsg.ListOffsetsRequest) {
+// ensure the user's requested offset is within bounds. A load resetting after
+// an out of range fetch also issues a third request, listing by the
+// millisecond of the last record the cursor consumed.
+func (o offsetLoadMap) buildListReq(isolationLevel int8, reset Offset, lookbacks map[string]map[int32]int64) (r1, r2, r3 *kmsg.ListOffsetsRequest) {
 	r1 = kmsg.NewPtrListOffsetsRequest()
 	r1.ReplicaID = -1
 	r1.IsolationLevel = isolationLevel
 	r1.Topics = make([]kmsg.ListOffsetsRequestTopic, 0, len(o))
-	var createEnd bool
+	var createEnd, createByTime bool
 	for topic, partitions := range o {
 		parts := make([]kmsg.ListOffsetsRequestTopicPartition, 0, len(partitions))
 		for partition, offset := range partitions {
@@ -2661,12 +2980,27 @@ func (o offsetLoadMap) buildListReq(isolationLevel int8) (r1, r2 *kmsg.ListOffse
 			// If we are using a relative offset, we potentially
 			// issue the end request because relative may shift us
 			// too far in the other direction.
+			//
+			// If we are resetting after falling out of range while
+			// consuming, we issue the by-time list as well: we
+			// resume by time, bounded by the start and the end.
 			timestamp := offset.at
-			if offset.afterMilli {
+			switch {
+			case offset.at == atLookback:
+				timestamp = lookbacks[topic][partition]
 				createEnd = true
-			} else if timestamp >= 0 || timestamp == -2 && offset.relative > 0 || timestamp == -1 && offset.relative < 0 {
+			case offset.at == atRewind: // nothing consumed, so nothing to rewind from
+				timestamp = -2
+			case offset.afterMilli:
+				createEnd = true
+			case timestamp >= 0 || timestamp == -2 && offset.relative > 0 || timestamp == -1 && offset.relative < 0:
 				timestamp = -2
 				createEnd = true
+			}
+			// A reset lists by time only if the policy resuming it needs a
+			// timestamp; AtStart and AtEnd resolve from the other two lists.
+			if offset.lastConsumedMilli != 0 && (reset.afterMilli || reset.at == atRewind || reset.at == atLookback) {
+				createByTime = true
 			}
 			p := kmsg.NewListOffsetsRequestTopicPartition()
 			p.Partition = partition
@@ -2697,7 +3031,34 @@ func (o offsetLoadMap) buildListReq(isolationLevel int8) (r1, r2 *kmsg.ListOffse
 		}
 	}
 
-	return r1, r2
+	// A reset after consuming also lists by the last consumed timestamp.
+	// The request keeps every partition in the batch, because
+	// alignListResps prunes a partition that is missing from any one
+	// response. Partitions that are not resetting list the end again,
+	// which we ignore.
+	if createByTime {
+		r3 = kmsg.NewPtrListOffsetsRequest()
+		*r3 = *r1
+		r3.Topics = slices.Clone(r1.Topics)
+		for i := range r1.Topics {
+			l := &r3.Topics[i]
+			r := &r1.Topics[i]
+			*l = *r
+			l.Partitions = slices.Clone(r.Partitions)
+			for i := range l.Partitions {
+				p := &l.Partitions[i]
+				p.Timestamp = -1
+				if milli := o[r.Topic][p.Partition].lastConsumedMilli; milli != 0 {
+					p.Timestamp = reset.listMilli(milli)
+					if reset.at == atLookback {
+						p.Timestamp = lookbacks[r.Topic][p.Partition]
+					}
+				}
+			}
+		}
+	}
+
+	return r1, r2, r3
 }
 
 func (o offsetLoadMap) buildEpochReq() *kmsg.OffsetForLeaderEpochRequest {

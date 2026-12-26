@@ -20,6 +20,8 @@ import (
 	"github.com/shirou/gopsutil/v4/net"
 )
 
+type MemoryInfoExStat struct{}
+
 func pidsWithContext(ctx context.Context) ([]int32, error) {
 	var ret []int32
 	procs, err := ProcessesWithContext(ctx)
@@ -57,7 +59,7 @@ func (p *Process) NameWithContext(ctx context.Context) (string, error) {
 		}
 		if len(cmdlineSlice) > 0 {
 			extendedName := filepath.Base(cmdlineSlice[0])
-			if strings.HasPrefix(extendedName, p.name) {
+			if strings.HasPrefix(extendedName, name) {
 				name = extendedName
 			}
 		}
@@ -344,8 +346,16 @@ func ProcessesWithContext(ctx context.Context) ([]*Process, error) {
 	return results, nil
 }
 
+func (*Process) MemoryInfoExWithContext(_ context.Context) (*MemoryInfoExStat, error) {
+	return nil, common.ErrNotImplementedError
+}
+
 func (*Process) NumFDsWithContext(_ context.Context) (int32, error) {
 	return 0, common.ErrNotImplementedError
+}
+
+func (*Process) EnvironWithContext(_ context.Context) ([]string, error) {
+	return nil, common.ErrNotImplementedError
 }
 
 func (p *Process) getKProc() (*KinfoProc, error) {

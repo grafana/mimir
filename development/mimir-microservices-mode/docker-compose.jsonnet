@@ -14,8 +14,25 @@ std.manifestYamlDoc({
     // How long should Mimir docker containers sleep before Mimir is started.
     sleep_seconds: 3,
 
+    // If true, the query path is set up more like a production deployment: ruler remote execution, a second querier,
+    // subquery spin-off, and range vector splitting with short split intervals. Some of these features are experimental.
+    // To turn on only some of them, set the options below.
+    production_like_query_path: false,
+
     // Whether ruler should use the query-frontend and queriers to execute queries, rather than executing them in-process
-    ruler_use_remote_execution: false,
+    ruler_use_remote_execution: self.production_like_query_path,
+    // If true, a second querier (querier-2) is started, so that the query-frontend sends work to more than one querier.
+    enable_second_querier: self.production_like_query_path,
+    // If true, the query-frontend spins off subqueries from instant queries as range queries.
+    enable_subquery_spin_off: self.production_like_query_path,
+    // If true, range vector splitting runs in the query-frontend and the queriers. It also splits subqueries, and uses memcached.
+    enable_range_vector_splitting: self.production_like_query_path,
+    // Use split intervals that are shorter than the defaults, because this environment usually only has recent data.
+    short_split_intervals: self.production_like_query_path,
+
+    // If false, the query-frontend doesn't run queries in MQE with remote execution, but runs its own sharding, splitting
+    // and results cache, and sends queries to the queriers' HTTP API. Use it to test this query path.
+    query_frontend_remote_execution: true,
 
     enable_continuous_test: true,
 
@@ -69,6 +86,7 @@ std.manifestYamlDoc({
     'distributor-1': mimirService({
       name: 'distributor-1',
       target: 'distributor',
+      jaegerApp: 'distributor-1',
       httpPort: 8000,
       extraArguments: ['-distributor.ha-tracker.consul.hostname=consul:8500'],
     }),
@@ -76,6 +94,7 @@ std.manifestYamlDoc({
     'distributor-2': mimirService({
       name: 'distributor-2',
       target: 'distributor',
+      jaegerApp: 'distributor-2',
       httpPort: 8001,
       extraArguments: ['-distributor.ha-tracker.consul.hostname=consul:8500'],
     }),
@@ -107,13 +126,40 @@ std.manifestYamlDoc({
     }),
   },
 
+  // Range vector splitting runs in both the query-frontend and the queriers.
+  local rangeVectorSplittingArgs = if !$._config.enable_range_vector_splitting then [] else [
+    '-querier.mimir-query-engine.range-vector-splitting.enabled=true',
+    '-querier.mimir-query-engine.range-vector-splitting.backend=memcached',
+    '-querier.mimir-query-engine.range-vector-splitting.memcached.addresses=dns+memcached:11211',
+    '-querier.mimir-query-engine.range-vector-splitting.enable-subquery-splitting=true',
+  ] + (if $._config.short_split_intervals then ['-querier.mimir-query-engine.range-vector-splitting.split-interval=10m'] else []),
+
+  local queryFrontendArgs =
+    rangeVectorSplittingArgs +
+    (if $._config.enable_subquery_spin_off then ['-query-frontend.subquery-spin-off-enabled=true'] else []) +
+    (if $._config.short_split_intervals then ['-query-frontend.split-queries-by-interval=10m'] else []) +
+    (if $._config.query_frontend_remote_execution then [] else [
+       '-query-frontend.enable-remote-execution=false',
+       '-query-frontend.use-mimir-query-engine-for-sharding=false',
+       '-query-frontend.use-mimir-query-engine-for-splitting-and-caching-results=false',
+     ]),
+
   read_path(prefix='', portOffset=0, extraArgs=[]):: {
     [prefix + 'querier']: mimirService({
       name: prefix + 'querier',
       target: 'querier',
       httpPort: 8005 + portOffset,
       jaegerApp: prefix + 'querier',
-      extraArguments: extraArgs,
+      extraArguments: rangeVectorSplittingArgs + extraArgs,
+    }),
+
+    // Only the main query path gets a second querier.
+    [if prefix == '' && $._config.enable_second_querier then 'querier-2']: mimirService({
+      name: 'querier-2',
+      target: 'querier',
+      httpPort: 8009,
+      jaegerApp: 'querier-2',
+      extraArguments: rangeVectorSplittingArgs + extraArgs,
     }),
 
     [prefix + 'query-frontend']: mimirService({
@@ -121,7 +167,7 @@ std.manifestYamlDoc({
       target: 'query-frontend',
       httpPort: 8007 + portOffset,
       jaegerApp: prefix + 'query-frontend',
-      extraArguments: extraArgs,
+      extraArguments: queryFrontendArgs + extraArgs,
     }),
 
     [prefix + 'query-scheduler']: mimirService({
@@ -250,9 +296,7 @@ std.manifestYamlDoc({
       '-activity-tracker.filepath=/tmp/activity/%(target)s-%(httpPort)d' % options,
       '-memberlist.nodename=%(memberlistNodeName)s' % options,
       '-memberlist.bind-port=%(memberlistBindPort)d' % options,
-      // Mimir reads mimir_cluster_seed.json from object storage on startup and waits up to 5 minutes
-      // from its creation time before becoming ready. The file persists in the MinIO volume across
-      // restarts, so without this flag any component starting within 5 minutes of the previous run blocks.
+      // Do not send anonymous usage reports from a dev environment.
       '-usage-stats.enabled=false',
     ] + options.extraArguments,
 
@@ -340,7 +384,7 @@ std.manifestYamlDoc({
 
   memcached:: {
     memcached: {
-      image: 'memcached:1.6.34-alpine',
+      image: 'memcached:1.6.47-alpine@sha256:6cddaa7796e9322de7ca2778b48ed7878c51b6514acaa68773f3282a75c76f32',
       ports: [
         '11211:11211',
       ],
@@ -373,7 +417,7 @@ std.manifestYamlDoc({
 
   prompair1:: {
     prompair1: {
-      image: 'prom/prometheus:v3.9.1',
+      image: 'prom/prometheus:v3.12.0',
       hostname: 'prom-ha-pair-1',
       command: [
         '--config.file=/etc/prometheus/prom-ha-pair-1.yaml',
@@ -388,7 +432,7 @@ std.manifestYamlDoc({
 
   prompair2:: {
     prompair2: {
-      image: 'prom/prometheus:v3.9.1',
+      image: 'prom/prometheus:v3.12.0',
       hostname: 'prom-ha-pair-2',
       command: [
         '--config.file=/etc/prometheus/prom-ha-pair-2.yaml',
@@ -404,7 +448,7 @@ std.manifestYamlDoc({
 
   grafana:: {
     grafana: {
-      image: 'grafana/grafana:12.1.1',
+      image: 'grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2',
       environment: [
         'GF_AUTH_ANONYMOUS_ENABLED=true',
         'GF_AUTH_ANONYMOUS_ORG_ROLE=Admin',
@@ -412,7 +456,7 @@ std.manifestYamlDoc({
       volumes: [
         './config/datasources.yaml:/etc/grafana/provisioning/datasources/mimir.yaml',
         './config/dashboards-mimir.yaml:/etc/grafana/provisioning/dashboards/mimir.yaml',
-        '../../operations/mimir-mixin-compiled/dashboards:/var/lib/grafana/dashboards/Mimir',
+        '../../operations/mimir-mixin-compiled/dashboards:/var/lib/grafana/dashboards',
       ],
       ports: ['3000:3000'],
     },
@@ -422,7 +466,7 @@ std.manifestYamlDoc({
     // Scrape the metrics also with the Grafana agent (useful to test metadata ingestion
     // until metadata remote write is not supported by Prometheus).
     'grafana-agent': {
-      image: 'grafana/agent:v0.37.3',
+      image: 'grafana/agent:v0.44.8',
       command: ['-config.file=/etc/agent-config/grafana-agent.yaml', '-metrics.wal-directory=/tmp', '-server.http.address=127.0.0.1:9091'],
       volumes: ['./config:/etc/agent-config'],
       ports: ['9091:9091'],
@@ -439,7 +483,7 @@ std.manifestYamlDoc({
 
   otel_collector:: {
     otel_collector: {
-      image: 'otel/opentelemetry-collector-contrib:0.88.0',
+      image: 'otel/opentelemetry-collector-contrib:0.154.0',
       command: ['--config=/etc/otel-collector/otel-collector.yaml'],
       volumes: ['./config:/etc/otel-collector'],
       ports: ['8083:8083'],
@@ -480,4 +524,6 @@ std.manifestYamlDoc({
   },
 
   // "true" option for std.manifestYamlDoc indents arrays in objects.
-}, true)
+  // quote_keys=false quotes a key only when YAML needs quotes.
+  // The Renovate docker-compose manager reads only the docker-compose.yml lines that start with "image:".
+}, true, quote_keys=false)

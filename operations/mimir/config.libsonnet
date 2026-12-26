@@ -36,6 +36,11 @@
     querier_max_concurrency: 8,
     ruler_querier_max_concurrency: $._config.querier_max_concurrency,
 
+    // Path to file that currently executing queries are written to that is
+    // preserved between pod restarts. This allows operators to debug what
+    // queries were running when a process crashed.
+    activity_tracker_path: '/active-query-tracker/activity.log',
+
     test_exporter_enabled: false,
     test_exporter_start_time: error 'must specify test exporter start time',
     test_exporter_user_id: error 'must specify test exporter used id',
@@ -87,7 +92,7 @@
     // Ephemeral storage requested by Mimir component containers, reserving node-local scratch
     // space (logs, tmp) so pods aren't evicted first under node disk pressure. Set to null to
     // disable the request.
-    ephemeral_storage_request_size: '50Mi',
+    ephemeral_storage_request_size: '128Mi',
 
     // Enable the experimental compactor-scheduler. When enabled, compactors pull jobs from
     // the scheduler instead of planning them locally.
@@ -104,9 +109,6 @@
     // Maximum number of unavailable replicas during a compactor rollout when using cortex_compactor_concurrent_rollout_enabled feature.
     // Computed from compactor replicas by default, but can also be specified as percentage, for example "25%".
     cortex_compactor_max_unavailable: std.max(std.floor($.compactor_statefulset.spec.replicas / 2), 1),
-
-    // Enable use of bucket index by querier, ruler and store-gateway.
-    bucket_index_enabled: true,
 
     store_gateway_replication_factor: 3,
 
@@ -130,26 +132,37 @@
     memcached_chunks_replicas: 3,
     memcached_metadata_replicas: 3,
     memcached_range_vector_splitting_replicas: 3,
+    memcached_cardinality_replicas: 3,
 
     cache_frontend_enabled: true,
     cache_frontend_max_item_size_mb: 25,
     cache_frontend_connection_limit: 16384,
     cache_frontend_min_ready_seconds: 60,
+    cache_frontend_extended_options: [],
 
     cache_index_queries_enabled: true,
     cache_index_queries_max_item_size_mb: 5,
     cache_index_queries_connection_limit: 16384,
     cache_index_queries_min_ready_seconds: 60,
+    cache_index_queries_extended_options: [],
 
     cache_chunks_enabled: true,
     cache_chunks_max_item_size_mb: 1,
     cache_chunks_connection_limit: 16384,
     cache_chunks_min_ready_seconds: 60,
+    cache_chunks_extended_options: [],
 
     cache_metadata_enabled: true,
     cache_metadata_max_item_size_mb: 1,
     cache_metadata_connection_limit: 16384,
     cache_metadata_min_ready_seconds: 60,
+    cache_metadata_extended_options: [],
+
+    cache_cardinality_enabled: false,
+    cache_cardinality_max_item_size_mb: 1,
+    cache_cardinality_connection_limit: 16384,
+    cache_cardinality_min_ready_seconds: 60,
+    cache_cardinality_extended_options: [],
 
     query_engine_range_vector_splitting_enabled: false,
     // Per-path overrides for range vector splitting.
@@ -159,6 +172,7 @@
     cache_range_vector_splitting_max_item_size_mb: 5,
     cache_range_vector_splitting_connection_limit: 16384,
     cache_range_vector_splitting_min_ready_seconds: 60,
+    cache_range_vector_splitting_extended_options: [],
 
     // The query-tee is an optional service which can be used to send
     // the same input query to multiple backends and make them compete
@@ -218,12 +232,21 @@
 
     blocks_storage_bucket_name: error 'must specify blocks storage bucket name',
 
+    activityTrackerConfig: {
+      'activity-tracker.filepath': $._config.activity_tracker_path,
+    },
+
     blocksStorageConfig: {
       [
       if $._config.storage_backend == 'gcs' then 'blocks-storage.gcs.bucket-name'
       else if $._config.storage_backend == 's3' then 'blocks-storage.s3.bucket-name'
       else if $._config.storage_backend == 'azure' then 'blocks-storage.azure.container-name'
       ]: $._config.blocks_storage_bucket_name,
+    },
+
+    bucketIndexConfig:: {
+      // Bucket index is updated by compactor on each cleanup cycle.
+      'blocks-storage.bucket-store.sync-interval': $._config.compactor_cleanup_interval,
     },
 
     queryBlocksStorageConfig:: {
@@ -379,10 +402,16 @@
     // Configmaps mounted to all components. Maps config map name to mount point.
     configmaps: {
       [$._config.overrides_configmap]: $._config.overrides_configmap_mountpoint,
+    } + {
+      [name]: extraOverridesConfigmapMountpoint(name)
+      for name in std.objectFields($.extra_overrides_configs)
     },
 
     // Paths to runtime config files. Paths are passed to -runtime-config.files in specified order.
-    runtime_config_files: ['%s/overrides.yaml' % $._config.overrides_configmap_mountpoint],
+    runtime_config_files: ['%s/overrides.yaml' % $._config.overrides_configmap_mountpoint] + [
+      '%s/overrides.yaml' % extraOverridesConfigmapMountpoint(name)
+      for name in std.objectFields($.extra_overrides_configs)
+    ],
 
     overrides: {
       extra_small_user:: {
@@ -532,6 +561,11 @@
     // How query-schedulers are discovered by other components. Supported values: 'dns', 'ring'.
     query_scheduler_service_discovery_mode: 'dns',
 
+    // Set to true to enable queue reservations on the query-scheduler and the query-frontend.
+    // It also applies to the ruler variants, because their args extend query_scheduler_args and query_frontend_args.
+    // The query-frontend requires remote execution and MQE splitting and caching results, which are enabled by default.
+    queue_reservation_enabled: false,
+
     // Migrating a Mimir cluster from DNS to ring-based service discovery is a two steps process:
     // 1. Set `query_scheduler_service_discovery_mode: 'ring' and `query_scheduler_service_discovery_ring_read_path_enabled: false`,
     //    so that query-schedulers join a ring, but queriers and query-frontends will still discover the query-scheduler via DNS.
@@ -590,6 +624,31 @@
 
   local configMap = $.core.v1.configMap,
 
+  local extraOverridesConfigmapMountpoint(name) = '%s-%s' % [$._config.overrides_configmap_mountpoint, name],
+
+  local clashingExtraOverridesConfigmapErrors = [
+    'tenant "configmap" field "%s" clashes with configmaps (mounted at "%s", not "%s"): use another name'
+    % [name, $._config.configmaps[name], extraOverridesConfigmapMountpoint(name)]
+    for name in std.objectFields($.extra_overrides_configs)
+    if $._config.configmaps[name] != extraOverridesConfigmapMountpoint(name)
+  ],
+
+  // The hidden "configmap" field of a tenant sets its config map (default: overrides_configmap).
+  // A list of names puts the tenant in more than one config map, for migrations.
+  local overridesConfigmaps(tenantOverrides) =
+    if !std.isObject(tenantOverrides) || !std.objectHasAll(tenantOverrides, 'configmap') then [$._config.overrides_configmap]
+    else if std.isArray(tenantOverrides.configmap) then tenantOverrides.configmap
+    else [tenantOverrides.configmap],
+
+  overrides_by_configmap:: {
+    [name]: {
+      [tenant]: $._config.overrides[tenant]
+      for tenant in std.objectFields($._config.overrides)
+      if std.member(overridesConfigmaps($._config.overrides[tenant]), name)
+    }
+    for name in std.set([$._config.overrides_configmap] + std.flattenArrays([overridesConfigmaps($._config.overrides[tenant]) for tenant in std.objectFields($._config.overrides)]))
+  },
+
   overrides_config:
     configMap.new($._config.overrides_configmap) +
     configMap.withData({
@@ -597,13 +656,25 @@
         {
           // Recursively remove fields whose value has been explicitly set to "null". This technique allow us
           // us to easily remove fields using jsonnet overrides.
-          overrides: $.util.removeNulls($._config.overrides),
+          overrides: $.util.removeNulls($.overrides_by_configmap[$._config.overrides_configmap]),
         }
         + (if std.length($._config.multi_kv_config) > 0 then { multi_kv_config: $._config.multi_kv_config } else {})
         + (if $._config.ingester_instance_limits != null then { ingester_limits: $._config.ingester_instance_limits } else {})
         + (if $._config.distributor_instance_limits != null then { distributor_limits: $._config.distributor_instance_limits } else {}),
       ),
     }),
+
+  extra_overrides_configs: {
+    [name]:
+      configMap.new(name) +
+      configMap.withData({
+        'overrides.yaml': $.util.manifestYaml({ overrides: $.util.removeNulls($.overrides_by_configmap[name]) }),
+      })
+    for name in std.objectFields($.overrides_by_configmap)
+    if name != $._config.overrides_configmap
+  } + {
+    assert clashingExtraOverridesConfigmapErrors == [] : std.join('\n', clashingExtraOverridesConfigmapErrors),
+  },
 
   // This removed the CPU limit from the config.  NB won't show up in subset
   // diffs, but ks apply will do the right thing.
@@ -631,7 +702,14 @@
       'query-frontend.results-cache.memcached.addresses': 'dnssrvnoa+memcached-frontend.%(namespace)s.svc.%(cluster_domain)s:11211' % $._config,
       'query-frontend.results-cache.memcached.max-item-size': $._config.cache_frontend_max_item_size_mb * 1024 * 1024,
       'query-frontend.results-cache.memcached.timeout': '500ms',
-    } else {}
+    } + (
+      if $._config.cache_cardinality_enabled then {
+        'query-frontend.cardinality-estimation-cache.backend': 'memcached',
+        'query-frontend.cardinality-estimation-cache.memcached.addresses': 'dnssrvnoa+memcached-cardinality.%(namespace)s.svc.%(cluster_domain)s:11211' % $._config,
+        'query-frontend.cardinality-estimation-cache.memcached.max-item-size': $._config.cache_cardinality_max_item_size_mb * 1024 * 1024,
+        'query-frontend.cardinality-estimation-cache.memcached.timeout': '500ms',
+      } else {}
+    ) else {}
   ),
 
   blocks_chunks_concurrency_connection_config::
@@ -673,7 +751,7 @@
         'blocks-storage.bucket-store.index-cache.backend': 'memcached',
         'blocks-storage.bucket-store.index-cache.memcached.addresses': 'dnssrvnoa+memcached-index-queries.%(namespace)s.svc.%(cluster_domain)s:11211' % $._config,
         'blocks-storage.bucket-store.index-cache.memcached.max-item-size': $._config.cache_index_queries_max_item_size_mb * 1024 * 1024,
-        'blocks-storage.bucket-store.index-cache.memcached.max-async-concurrency': 50,
+        'blocks-storage.bucket-store.index-cache.memcached.max-async-concurrency': 16,  // Set explicitly so we can figure out required connections.
         'blocks-storage.bucket-store.index-cache.memcached.timeout': '750ms',
       } else {}
     ) + (
@@ -681,7 +759,7 @@
         'blocks-storage.bucket-store.chunks-cache.backend': 'memcached',
         'blocks-storage.bucket-store.chunks-cache.memcached.addresses': 'dnssrvnoa+memcached.%(namespace)s.svc.%(cluster_domain)s:11211' % $._config,
         'blocks-storage.bucket-store.chunks-cache.memcached.max-item-size': $._config.cache_chunks_max_item_size_mb * 1024 * 1024,
-        'blocks-storage.bucket-store.chunks-cache.memcached.max-async-concurrency': 50,
+        'blocks-storage.bucket-store.chunks-cache.memcached.max-async-concurrency': 16,  // Set explicitly so we can figure out required connections.
         'blocks-storage.bucket-store.chunks-cache.memcached.timeout': '750ms',
       } else {}
     ),
@@ -692,7 +770,7 @@
         'blocks-storage.bucket-store.metadata-cache.backend': 'memcached',
         'blocks-storage.bucket-store.metadata-cache.memcached.addresses': 'dnssrvnoa+memcached-metadata.%(namespace)s.svc.%(cluster_domain)s:11211' % $._config,
         'blocks-storage.bucket-store.metadata-cache.memcached.max-item-size': $._config.cache_metadata_max_item_size_mb * 1024 * 1024,
-        'blocks-storage.bucket-store.metadata-cache.memcached.max-async-concurrency': 50,
+        'blocks-storage.bucket-store.metadata-cache.memcached.max-async-concurrency': 16,  // Set explicitly so we can figure out required connections.
       } else {}
     ),
 
@@ -702,17 +780,11 @@
         'ruler-storage.cache.backend': 'memcached',
         'ruler-storage.cache.memcached.addresses': 'dnssrvnoa+memcached-metadata.%(namespace)s.svc.%(cluster_domain)s:11211' % $._config,
         'ruler-storage.cache.memcached.max-item-size': $._config.cache_metadata_max_item_size_mb * 1024 * 1024,
-        'ruler-storage.cache.memcached.max-async-concurrency': 50,
+        'ruler-storage.cache.memcached.max-async-concurrency': 16,  // Set explicitly so we can figure out required connections.
         'ruler-storage.cache.memcached.timeout': '500ms',
       } else {}
     ),
 
-  bucket_index_config:: if $._config.bucket_index_enabled then {
-    // Bucket index is updated by compactor on each cleanup cycle.
-    'blocks-storage.bucket-store.sync-interval': $._config.compactor_cleanup_interval,
-  } else {
-    'blocks-storage.bucket-store.bucket-index.enabled': false,
-  },
 
   base_range_vector_splitting_config:: {
     'querier.mimir-query-engine.range-vector-splitting.enabled': true,

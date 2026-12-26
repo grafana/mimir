@@ -1706,11 +1706,51 @@ func TestLimits_Validate(t *testing.T) {
 			}(),
 			expectedErr: nil,
 		},
-		"should pass if float_chunk_encoding is empty": {
+		"should fail if float_chunk_encoding is empty": {
 			cfg: func() Limits {
 				cfg := Limits{}
 				flagext.DefaultValues(&cfg)
 				cfg.FloatChunkEncoding = ""
+
+				return cfg
+			}(),
+			expectedErr: errInvalidFloatChunkEncoding,
+		},
+		"should fail if histogram_chunk_encoding is not a known encoding": {
+			cfg: func() Limits {
+				cfg := Limits{}
+				flagext.DefaultValues(&cfg)
+				cfg.HistogramChunkEncoding = "HISTOGRAM_ST"
+
+				return cfg
+			}(),
+			expectedErr: errInvalidHistogramChunkEncoding,
+		},
+		"should pass if histogram_chunk_encoding is histogram": {
+			cfg: func() Limits {
+				cfg := Limits{}
+				flagext.DefaultValues(&cfg)
+				cfg.HistogramChunkEncoding = "histogram"
+
+				return cfg
+			}(),
+			expectedErr: nil,
+		},
+		"should pass if histogram_chunk_encoding is histogram_st": {
+			cfg: func() Limits {
+				cfg := Limits{}
+				flagext.DefaultValues(&cfg)
+				cfg.HistogramChunkEncoding = "histogram_st"
+
+				return cfg
+			}(),
+			expectedErr: nil,
+		},
+		"should pass if histogram_chunk_encoding is empty": {
+			cfg: func() Limits {
+				cfg := Limits{}
+				flagext.DefaultValues(&cfg)
+				cfg.HistogramChunkEncoding = ""
 
 				return cfg
 			}(),
@@ -1820,93 +1860,25 @@ func TestLimits_Validate(t *testing.T) {
 			},
 			expectedErr: nil,
 		},
-		"should fail if otel_translation_strategy is UnderscoreEscapingWithoutSuffixes and name_validation_scheme is utf8 and metric name suffixes are disabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.UTF8Validation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(false)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithoutSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy UnderscoreEscapingWithoutSuffixes is not allowed unless validation scheme is legacy"),
-		},
-		"should fail if otel_translation_strategy is UnderscoreEscapingWithoutSuffixes and name_validation_scheme is legacy and metric name suffixes are enabled": {
+		"should pass if otel_translation_strategy conflicts with name_validation_scheme and metric name suffixes": {
 			cfg: func() Limits {
 				cfg := Limits{}
 				flagext.DefaultValues(&cfg)
 				cfg.NameValidationScheme = model.LegacyValidation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(true)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithoutSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy UnderscoreEscapingWithoutSuffixes is not allowed unless metric suffixes are disabled"),
-		},
-		"should fail if otel_translation_strategy is UnderscoreEscapingWithSuffixes and name_validation_scheme is utf8 and metric name suffixes are enabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.UTF8Validation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(true)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy UnderscoreEscapingWithSuffixes is not allowed unless validation scheme is legacy"),
-		},
-		"should fail if otel_translation_strategy is UnderscoreEscapingWithSuffixes and name_validation_scheme is legacy and metric name suffixes are disabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.LegacyValidation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(false)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy UnderscoreEscapingWithSuffixes is not allowed unless metric suffixes are enabled"),
-		},
-		"should fail if otel_translation_strategy is NoUTF8EscapingWithSuffixes and name_validation_scheme is legacy and metric name suffixes are enabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.LegacyValidation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(true)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.NoUTF8EscapingWithSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy NoUTF8EscapingWithSuffixes is not allowed unless validation scheme is utf8"),
-		},
-		"should fail if otel_translation_strategy is NoUTF8EscapingWithSuffixes and name_validation_scheme is utf8 and metric name suffixes are disabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.UTF8Validation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(false)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.NoUTF8EscapingWithSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy NoUTF8EscapingWithSuffixes is not allowed unless metric suffixes are enabled"),
-		},
-		"should fail if otel_translation_strategy is NoTranslation and name_validation_scheme is legacy and metric name suffixes are disabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.LegacyValidation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(false)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.NoTranslation)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy NoTranslation is not allowed unless validation scheme is utf8"),
-		},
-		"should fail if otel_translation_strategy is NoTranslation and name_validation_scheme is utf8 and metric name suffixes are enabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.UTF8Validation
 				cfg.OTelMetricSuffixesEnabled = boolPtr(true)
 				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.NoTranslation)
 				return cfg
 			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy NoTranslation is not allowed unless metric suffixes are disabled"),
+			expectedErr: nil,
+		},
+		"should fail if otel_translation_strategy is unsupported": {
+			cfg: func() Limits {
+				cfg := Limits{}
+				flagext.DefaultValues(&cfg)
+				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue("bogus")
+				return cfg
+			}(),
+			expectedErr: fmt.Errorf(`unsupported OTLP translation strategy "bogus"`),
 		},
 		"should fail if label_value_length_over_limit_strategy=truncate and hash suffix would be longer than max label value limit": {
 			cfg: func() Limits {
@@ -2143,6 +2115,30 @@ func TestCostAttributionTrackerLabelsAreSortedAfterFlagParsing(t *testing.T) {
 		{Input: "a_label"},
 		{Input: "z_label"},
 	}, labels, "tracker labels should be sorted after flag parsing")
+}
+
+func TestLimits_NormalizesBlockedLabelNamesForLabelValueBytes(t *testing.T) {
+	t.Cleanup(func() {
+		SetDefaultLimitsForYAMLUnmarshalling(getDefaultLimits())
+	})
+
+	defaults := getDefaultLimits()
+	defaults.BlockedLabelNamesForLabelValueBytes = flagext.StringSliceCSV{"logs", model.MetricNameLabel}
+	SetDefaultLimitsForYAMLUnmarshalling(defaults)
+
+	overrides := map[string]*Limits{}
+	require.NoError(t, yaml.Unmarshal([]byte(`
+explicit:
+  blocked_label_names_for_label_value_bytes: logs,logs,__name__,,message
+inherited: {}
+`), &overrides))
+
+	assert.Equal(t, flagext.StringSliceCSV{"logs", "message"}, overrides["explicit"].BlockedLabelNamesForLabelValueBytes)
+	assert.Equal(t, flagext.StringSliceCSV{"logs"}, overrides["inherited"].BlockedLabelNamesForLabelValueBytes)
+	assert.Equal(t, flagext.StringSliceCSV{"logs", model.MetricNameLabel}, defaults.BlockedLabelNamesForLabelValueBytes, "the default limits must not be modified")
+
+	require.NoError(t, defaults.Validate())
+	assert.Equal(t, flagext.StringSliceCSV{"logs"}, defaults.BlockedLabelNamesForLabelValueBytes)
 }
 
 func TestLimits_ValidateMaxActiveSeriesAdditionalCustomTrackers(t *testing.T) {
@@ -2954,6 +2950,44 @@ func TestGetOverridesForUserWithMetadata(t *testing.T) {
 			userID:              "tenant-a:source=test-run",
 			expectedBurstFactor: 5.0,
 		},
+		"read compartment key inherits the tenant overrides": {
+			tenantLimits: map[string]*Limits{
+				"tenant-a": {IngestionRate: 100, MaxActiveSeriesPerUser: 1000},
+			},
+			userID:         "tenant-a:rc=1",
+			expectedRate:   100,
+			expectedSeries: 1000,
+		},
+		"read compartment key merges the read compartment overrides of the tenant": {
+			tenantLimits: map[string]*Limits{
+				"tenant-a":      {IngestionRate: 100, MaxActiveSeriesPerUser: 1000},
+				"tenant-a:rc=1": {MaxActiveSeriesPerUser: 300},
+			},
+			userID:         "tenant-a:rc=1",
+			expectedRate:   100,
+			expectedSeries: 300,
+		},
+		"read compartment key merges global read compartment overrides": {
+			tenantLimits: map[string]*Limits{
+				":rc=1": {MaxActiveSeriesPerUser: 150},
+			},
+			userID:              "tenant-a:rc=1",
+			expectedRate:        500,
+			expectedSeries:      150,
+			expectedBurstSize:   50000,
+			expectedBurstFactor: 2.0,
+		},
+		"read compartment key with metadata merges the overrides of each key and the full key": {
+			tenantLimits: map[string]*Limits{
+				"tenant-a":                      {IngestionRate: 100, MaxActiveSeriesPerUser: 1000},
+				"tenant-a:source=test-run":      {IngestionRate: 200},
+				"tenant-a:rc=1":                 {MaxActiveSeriesPerUser: 300},
+				"tenant-a:rc=1:source=test-run": {MaxActiveSeriesPerUser: 40},
+			},
+			userID:         "tenant-a:rc=1:source=test-run",
+			expectedRate:   200,
+			expectedSeries: 40,
+		},
 		"OTelMetricSuffixesEnabled inherited from parent overlay when child omits it": {
 			tenantLimits: map[string]*Limits{
 				"tenant-a":                 {IngestionRate: 100},
@@ -3135,6 +3169,49 @@ func TestOverrides_FloatChunkEncoding(t *testing.T) {
 	assert.Equal(t, chunkenc.EncXOR, overrides.FloatChunkEncoding("user2"))
 }
 
+func TestLimitsLoading_FloatChunkEncoding(t *testing.T) {
+	defaults := getDefaultLimits()
+	defaults.FloatChunkEncoding = "xor2"
+	SetDefaultLimitsForYAMLUnmarshalling(defaults)
+	t.Cleanup(func() { SetDefaultLimitsForYAMLUnmarshalling(getDefaultLimits()) })
+
+	for name, unmarshal := range map[string]func([]byte, any) error{
+		"YAML": yaml.Unmarshal,
+		"JSON": json.Unmarshal,
+		"map": func(data []byte, out any) error {
+			var config map[string]any
+			if err := yaml.Unmarshal(data, &config); err != nil {
+				return err
+			}
+			return DecodeLimitsMap(config, out)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name     string
+				input    string
+				expected string
+			}{
+				{name: "omitted inherits global", input: `{}`, expected: "xor2"},
+				{name: "explicit xor", input: `{"float_chunk_encoding":"xor"}`, expected: "xor"},
+				{name: "explicit xor2", input: `{"float_chunk_encoding":"xor2"}`, expected: "xor2"},
+				{name: "empty is rejected", input: `{"float_chunk_encoding":""}`},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var limits Limits
+					err := unmarshal([]byte(tc.input), &limits)
+					if tc.expected == "" {
+						require.ErrorIs(t, err, errInvalidFloatChunkEncoding)
+						return
+					}
+					require.NoError(t, err)
+					assert.Equal(t, tc.expected, limits.FloatChunkEncoding)
+				})
+			}
+		})
+	}
+}
+
 func TestFloatChunkEncodingValues(t *testing.T) {
 	assert.Equal(t, []string{"xor", "xor2"}, FloatChunkEncodingValues)
 
@@ -3184,6 +3261,52 @@ func TestOverrides_FloatChunkEncodingValue(t *testing.T) {
 	assert.Equal(t, "xor", overrides.FloatChunkEncodingValue("user3"))
 }
 
+func TestOverrides_HistogramSTEncodingEnabled(t *testing.T) {
+	overrides := MockOverrides(func(_ *Limits, tenantLimits map[string]*Limits) {
+		tenantLimits["user1"] = &Limits{HistogramChunkEncoding: "histogram_st"}
+	})
+
+	assert.True(t, overrides.HistogramSTEncodingEnabled("user1"))
+
+	// A tenant without an override gets the default encoding.
+	assert.False(t, overrides.HistogramSTEncodingEnabled("user2"))
+}
+
+func TestHistogramChunkEncodingValues(t *testing.T) {
+	assert.Equal(t, []string{"histogram", "histogram_st"}, HistogramChunkEncodingValues)
+
+	seen := map[bool]string{}
+	for _, value := range HistogramChunkEncodingValues {
+		limits := Limits{}
+		flagext.DefaultValues(&limits)
+		limits.HistogramChunkEncoding = value
+		assert.NoError(t, limits.Validate())
+
+		enabled := ParseHistogramSTEncodingEnabled(value)
+		assert.NotContains(t, seen, enabled)
+		seen[enabled] = value
+	}
+}
+
+func TestParseHistogramSTEncodingEnabled(t *testing.T) {
+	tests := map[string]struct {
+		value    string
+		expected bool
+	}{
+		"empty selects the default":              {value: "", expected: false},
+		"histogram":                              {value: "histogram", expected: false},
+		"histogram_st":                           {value: "histogram_st", expected: true},
+		"uppercase is not accepted":              {value: "HISTOGRAM_ST", expected: false},
+		"xor2 is not a histogram chunk encoding": {value: "xor2", expected: false},
+	}
+
+	for name, testData := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, testData.expected, ParseHistogramSTEncodingEnabled(testData.value))
+		})
+	}
+}
+
 func boolPtr(b bool) *bool {
 	return &b
 }
@@ -3192,4 +3315,87 @@ func getDefaultLimits() Limits {
 	limits := Limits{}
 	flagext.DefaultValues(&limits)
 	return limits
+}
+
+func TestOverrides_UsageTrackerReceivedSeriesEstimationEnabled(t *testing.T) {
+	disabled := getDefaultLimits()
+	disabled.UsageTrackerReceivedSeriesEstimationEnabled = false
+	enabled := getDefaultLimits()
+
+	ov := NewOverrides(getDefaultLimits(), NewMockTenantLimits(map[string]*Limits{
+		"disabled": &disabled,
+		// The tenant's value applies to all its tenant metadata: an override of the metadata doesn't change it.
+		"disabled:source=test-run": &enabled,
+	}))
+
+	assert.True(t, ov.UsageTrackerReceivedSeriesEstimationEnabled("other"))
+	assert.True(t, ov.UsageTrackerReceivedSeriesEstimationEnabled("other:source=test-run"))
+	assert.False(t, ov.UsageTrackerReceivedSeriesEstimationEnabled("disabled"))
+	assert.False(t, ov.UsageTrackerReceivedSeriesEstimationEnabled("disabled:source=test-run"))
+}
+
+func TestOverrides_OTelTranslationStrategyImpliesSchemeAndSuffixes(t *testing.T) {
+	testCases := map[string]struct {
+		limits           Limits
+		expectedScheme   model.ValidationScheme
+		expectedSuffixes bool
+	}{
+		"UnderscoreEscapingWithSuffixes overrides suffixes setting and keeps scheme": {
+			limits: Limits{
+				OTelTranslationStrategy:   OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithSuffixes),
+				NameValidationScheme:      model.UTF8Validation,
+				OTelMetricSuffixesEnabled: boolPtr(false),
+			},
+			expectedScheme:   model.UTF8Validation,
+			expectedSuffixes: true,
+		},
+		"UnderscoreEscapingWithoutSuffixes with unset scheme and suffixes enabled": {
+			limits: Limits{
+				OTelTranslationStrategy:   OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithoutSuffixes),
+				OTelMetricSuffixesEnabled: boolPtr(true),
+			},
+			expectedScheme:   model.LegacyValidation,
+			expectedSuffixes: false,
+		},
+		"NoUTF8EscapingWithSuffixes implies UTF-8 validation": {
+			limits: Limits{
+				OTelTranslationStrategy: OTelTranslationStrategyValue(otlptranslator.NoUTF8EscapingWithSuffixes),
+				NameValidationScheme:    model.LegacyValidation,
+			},
+			expectedScheme:   model.UTF8Validation,
+			expectedSuffixes: true,
+		},
+		"NoTranslation implies UTF-8 validation without suffixes": {
+			limits: Limits{
+				OTelTranslationStrategy:   OTelTranslationStrategyValue(otlptranslator.NoTranslation),
+				NameValidationScheme:      model.LegacyValidation,
+				OTelMetricSuffixesEnabled: boolPtr(true),
+			},
+			expectedScheme:   model.UTF8Validation,
+			expectedSuffixes: false,
+		},
+		"unset strategy uses the other settings": {
+			limits: Limits{
+				NameValidationScheme:      model.UTF8Validation,
+				OTelMetricSuffixesEnabled: boolPtr(true),
+			},
+			expectedScheme:   model.UTF8Validation,
+			expectedSuffixes: true,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			limits := Limits{}
+			flagext.DefaultValues(&limits)
+			limits.OTelTranslationStrategy = tc.limits.OTelTranslationStrategy
+			limits.NameValidationScheme = tc.limits.NameValidationScheme
+			limits.OTelMetricSuffixesEnabled = tc.limits.OTelMetricSuffixesEnabled
+			require.NoError(t, limits.Validate())
+
+			overrides := NewOverrides(getDefaultLimits(), NewMockTenantLimits(map[string]*Limits{"tenant1": &limits}))
+			assert.Equal(t, tc.expectedScheme, overrides.NameValidationScheme("tenant1"))
+			assert.Equal(t, tc.expectedSuffixes, overrides.OTelMetricSuffixesEnabled("tenant1"))
+		})
+	}
 }

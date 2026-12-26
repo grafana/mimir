@@ -11,7 +11,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:generate go get -u modernc.org/golex
 //go:generate golex -o=openmetricslex.l.go openmetricslex.l
 
 package textparse
@@ -274,7 +273,7 @@ func (p *OpenMetricsParser) Exemplar(e *exemplar.Exemplar) bool {
 		c := p.eOffsets[i+2] - p.start
 		d := p.eOffsets[i+3] - p.start
 
-		p.builder.Add(s[a:b], s[c:d])
+		p.builder.Add(unreplace(s[a:b]), unreplace(s[c:d]))
 	}
 
 	p.builder.Sort()

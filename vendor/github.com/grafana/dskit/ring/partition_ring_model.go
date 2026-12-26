@@ -2,6 +2,7 @@ package ring
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -68,60 +69,6 @@ func NewPartitionRingDesc() *PartitionRingDesc {
 	}
 }
 
-// tokens returns a sort list of tokens registered by all partitions.
-func (m *PartitionRingDesc) tokens() Tokens {
-	allTokens := make(Tokens, 0, len(m.Partitions)*optimalTokensPerInstance)
-
-	for _, partition := range m.Partitions {
-		allTokens = append(allTokens, partition.Tokens...)
-	}
-
-	slices.Sort(allTokens)
-	return allTokens
-}
-
-// partitionByToken returns a map where the key is a registered token and the value is ID of the partition
-// that registered that token.
-func (m *PartitionRingDesc) partitionByToken() map[Token]int32 {
-	out := make(map[Token]int32, len(m.Partitions)*optimalTokensPerInstance)
-
-	for partitionID, partition := range m.Partitions {
-		for _, token := range partition.Tokens {
-			out[Token(token)] = partitionID
-		}
-	}
-
-	return out
-}
-
-// CountTokens returns the summed token distance of all tokens in each partition.
-func (m *PartitionRingDesc) countTokens() map[int32]int64 {
-	owned := make(map[int32]int64, len(m.Partitions))
-	sortedTokens := m.tokens()
-	tokensToPartitions := m.partitionByToken()
-
-	for i, token := range sortedTokens {
-		partition := tokensToPartitions[Token(token)]
-
-		var prevToken uint32
-		if i == 0 {
-			prevToken = sortedTokens[len(sortedTokens)-1]
-		} else {
-			prevToken = sortedTokens[i-1]
-		}
-		diff := tokenDistance(prevToken, token)
-		owned[partition] = owned[partition] + diff
-	}
-
-	// Partitions with 0 tokens should still exist in the result.
-	for id := range m.Partitions {
-		if _, ok := owned[id]; !ok {
-			owned[id] = 0
-		}
-	}
-	return owned
-}
-
 // ownersByPartition returns a map where the key is the partition ID and the value is a list of owner IDs.
 func (m *PartitionRingDesc) ownersByPartition() map[int32][]string {
 	out := make(map[int32][]string, len(m.Partitions))
@@ -166,6 +113,19 @@ func (m *PartitionRingDesc) activePartitionsCount() int {
 	return count
 }
 
+// nonPendingPartitionsCount counts every partition a shard can include. It excludes only Pending
+// partitions rather than counting Active and Inactive ones, because the shard walk treats a partition
+// in any other state like an Inactive one.
+func (m *PartitionRingDesc) nonPendingPartitionsCount() int {
+	count := 0
+	for _, partition := range m.Partitions {
+		if !partition.IsPending() {
+			count++
+		}
+	}
+	return count
+}
+
 func (m *PartitionRingDesc) maxPartitionID() int32 {
 	var max int32 = -1
 	for id := range m.Partitions {
@@ -202,15 +162,32 @@ func (m *PartitionRingDesc) WithPartitions(partitions map[int32]struct{}) Partit
 // AddPartition adds a new partition to the ring. Tokens are auto-generated using the spread minimizing strategy
 // which generates deterministic unique tokens.
 func (m *PartitionRingDesc) AddPartition(id int32, state PartitionState, now time.Time) {
+	m.Partitions[id] = PartitionDesc{
+		Id:                   id,
+		TokenScheme:          PartitionTokensStored,
+		TokenSchemeTimestamp: now.Unix(),
+		Tokens:               generateStoredPartitionTokens(id),
+		State:                state,
+		StateTimestamp:       now.Unix(),
+	}
+}
+
+func generateStoredPartitionTokens(id int32) []uint32 {
 	// Spread-minimizing token generator is deterministic unique-token generator for given id and zone.
 	// Partitions don't use zones.
 	spreadMinimizing := NewSpreadMinimizingTokenGeneratorForInstanceAndZoneID("", int(id), 0, false)
+	return spreadMinimizing.GenerateTokens(optimalTokensPerInstance, nil)
+}
 
+// AddPartitionWithDerivedTokens adds a partition using PartitionTokensSmt512.
+func (m *PartitionRingDesc) AddPartitionWithDerivedTokens(id int32, state PartitionState, now time.Time) {
 	m.Partitions[id] = PartitionDesc{
-		Id:             id,
-		Tokens:         spreadMinimizing.GenerateTokens(optimalTokensPerInstance, nil),
-		State:          state,
-		StateTimestamp: now.Unix(),
+		Id:                   id,
+		TokenScheme:          PartitionTokensSmt512,
+		TokenSchemeTimestamp: now.Unix(),
+		Tokens:               nil, // Tokens will be derived by readers
+		State:                state,
+		StateTimestamp:       now.Unix(),
 	}
 }
 
@@ -234,6 +211,63 @@ func (m *PartitionRingDesc) UpdatePartitionState(id int32, state PartitionState,
 	d.StateTimestamp = now.Unix()
 	m.Partitions[id] = d
 	return true, nil
+}
+
+// UpdatePartitionTokenScheme changes the token scheme of a partition. Returns true if the token scheme was changed,
+// or false if the update was a no-op or the current token scheme was changed at or after now. One member can make
+// the switch and the others pick it up through the regular memberlist merge mechanism, because both token schemes
+// give the partition the same tokens, so routing doesn't change while members disagree. If a token scheme gave
+// other tokens, switching to it would need a more involved migration, because the switch would move hash ranges to
+// other partitions, and members would route writes and reads differently until it reached all of them.
+func (m *PartitionRingDesc) UpdatePartitionTokenScheme(id int32, scheme PartitionTokenScheme, now time.Time) (bool, error) {
+	d, ok := m.Partitions[id]
+	if !ok {
+		return false, nil
+	}
+
+	if d.TokenScheme == scheme {
+		return false, nil
+	}
+
+	if scheme != PartitionTokensStored && scheme != PartitionTokensSmt512 {
+		return false, fmt.Errorf("cannot update token scheme for partition %d: unknown token scheme %d", id, scheme)
+	}
+
+	if !incomingTokenSchemeWins(scheme, now.Unix(), d.TokenScheme, d.TokenSchemeTimestamp, futureTimestampLimit(now)) {
+		return false, nil
+	}
+
+	// Switching only keeps the partition tokens if the current token scheme gives the same tokens.
+	if d.TokenScheme != PartitionTokensStored && d.TokenScheme != PartitionTokensSmt512 {
+		return false, fmt.Errorf("%w: partition %d has unknown token scheme %d", ErrPartitionTokenSchemeSwitchUnsafe, id, d.TokenScheme)
+	}
+	storedTokens := generateStoredPartitionTokens(id)
+	if scheme == PartitionTokensStored {
+		d.Tokens = storedTokens
+	} else {
+		if !slices.Equal(d.Tokens, storedTokens) {
+			return false, fmt.Errorf("%w: stored tokens of partition %d differ from the derived ones", ErrPartitionTokenSchemeSwitchUnsafe, id)
+		}
+		d.Tokens = nil // Tokens will be derived by readers
+	}
+
+	d.TokenScheme = scheme
+	d.TokenSchemeTimestamp = now.Unix()
+	m.Partitions[id] = d
+	return true, nil
+}
+
+// incomingTokenSchemeWins reports whether the merge replaces the local token scheme with the incoming one. In case the
+// timestamp is equal we give priority to the derived token scheme, so members converge. Both token schemes give the
+// same tokens, so either choice routes the same. We don't give priority to stored tokens, because members running a
+// version without token schemes drop the token scheme, and gossip derived partitions as stored ones without tokens and
+// token scheme timestamp.
+func incomingTokenSchemeWins(incoming PartitionTokenScheme, incomingTimestamp int64, local PartitionTokenScheme, localTimestamp, limit int64) bool {
+	if incomingTimestamp > limit {
+		return false
+	}
+	localTimestamp = localMergeTimestamp(localTimestamp, limit)
+	return incomingTimestamp > localTimestamp || (incomingTimestamp == localTimestamp && incoming == PartitionTokensSmt512 && local == PartitionTokensStored)
 }
 
 // UpdatePartitionStateChangeLock changes the state change lock of a partition. Returns true if the lock was changed,
@@ -331,6 +365,9 @@ func (m *PartitionRingDesc) PartitionOwnersCountUpdatedBefore(partitionID int32,
 }
 
 // Merge implements memberlist.Mergeable.
+//
+// Timestamps more than maxFutureTimestampSkew ahead of the local clock are handled
+// as described in Desc.Merge.
 func (m *PartitionRingDesc) Merge(mergeable memberlist.Mergeable, localCAS bool) (memberlist.Mergeable, error) {
 	return m.mergeWithTime(mergeable, localCAS, time.Now())
 }
@@ -350,6 +387,7 @@ func (m *PartitionRingDesc) mergeWithTime(mergeable memberlist.Mergeable, localC
 	}
 
 	change := NewPartitionRingDesc()
+	timestampLimit := futureTimestampLimit(now)
 
 	// Handle partitions.
 	for id, otherPart := range other.Partitions {
@@ -357,31 +395,47 @@ func (m *PartitionRingDesc) mergeWithTime(mergeable memberlist.Mergeable, localC
 
 		thisPart, exists := m.Partitions[id]
 		if !exists {
+			if otherPart.StateTimestamp > timestampLimit {
+				// Written by a node with a clock too far ahead. Accepting it would block all later updates.
+				// State change lock and token scheme timestamps too far ahead are kept, because any valid one replaces them.
+				continue
+			}
+
 			changed = true
 			thisPart = otherPart
 		} else {
-			// We don't merge changes to partition ID and tokens because we expect them to be immutable.
-			//
-			// If in the future we'll change the tokens generation algorithm and we'll have to handle migration to
-			// a different set of tokens then we'll add the support. For example, we could add "token generation version"
-			// to PartitionDesc and then preserve tokens generated by latest version only, or a timestamp for tokens
-			// update too.
+			// We don't merge changes to partition ID because we expect it to be immutable.
+
+			// Timestamps from a node with a clock too far ahead are ignored when incoming,
+			// and replaceable by any valid incoming timestamp when local.
+			thisStateTimestamp := localMergeTimestamp(thisPart.StateTimestamp, timestampLimit)
+			thisStateChangeLockedTimestamp := localMergeTimestamp(thisPart.StateChangeLockedTimestamp, timestampLimit)
 
 			// In case the timestamp is equal we give priority to the deleted state.
 			// Reason is that timestamp has second precision, so we cover the case an
 			// update and subsequent deletion occur within the same second.
-			if otherPart.StateTimestamp > thisPart.StateTimestamp || (otherPart.StateTimestamp == thisPart.StateTimestamp && otherPart.State == PartitionDeleted && thisPart.State != PartitionDeleted) {
+			if otherPart.StateTimestamp <= timestampLimit && (otherPart.StateTimestamp > thisStateTimestamp || (otherPart.StateTimestamp == thisStateTimestamp && otherPart.State == PartitionDeleted && thisPart.State != PartitionDeleted)) {
 				changed = true
 
 				thisPart.State = otherPart.State
 				thisPart.StateTimestamp = otherPart.StateTimestamp
 			}
 
-			if otherPart.StateChangeLockedTimestamp > thisPart.StateChangeLockedTimestamp {
+			if otherPart.StateChangeLockedTimestamp <= timestampLimit && otherPart.StateChangeLockedTimestamp > thisStateChangeLockedTimestamp {
 				changed = true
 
 				thisPart.StateChangeLocked = otherPart.StateChangeLocked
 				thisPart.StateChangeLockedTimestamp = otherPart.StateChangeLockedTimestamp
+			}
+
+			// Token scheme and tokens are merged together, because tokens currently only change when the token scheme
+			// changes.
+			if incomingTokenSchemeWins(otherPart.TokenScheme, otherPart.TokenSchemeTimestamp, thisPart.TokenScheme, thisPart.TokenSchemeTimestamp, timestampLimit) {
+				changed = true
+
+				thisPart.TokenScheme = otherPart.TokenScheme
+				thisPart.Tokens = otherPart.Tokens
+				thisPart.TokenSchemeTimestamp = otherPart.TokenSchemeTimestamp
 			}
 		}
 
@@ -407,12 +461,18 @@ func (m *PartitionRingDesc) mergeWithTime(mergeable memberlist.Mergeable, localC
 
 	// Now let's handle owners.
 	for id, otherOwner := range other.Owners {
+		if otherOwner.UpdatedTimestamp > timestampLimit {
+			// Written by a node with a clock too far ahead. Accepting it would block all later updates.
+			continue
+		}
+
 		thisOwner := m.Owners[id]
+		thisUpdatedTimestamp := localMergeTimestamp(thisOwner.UpdatedTimestamp, timestampLimit)
 
 		// In case the timestamp is equal we give priority to the deleted state.
 		// Reason is that timestamp has second precision, so we cover the case an
 		// update and subsequent deletion occur within the same second.
-		if otherOwner.UpdatedTimestamp > thisOwner.UpdatedTimestamp || (otherOwner.UpdatedTimestamp == thisOwner.UpdatedTimestamp && otherOwner.State == OwnerDeleted && thisOwner.State != OwnerDeleted) {
+		if otherOwner.UpdatedTimestamp > thisUpdatedTimestamp || (otherOwner.UpdatedTimestamp == thisUpdatedTimestamp && otherOwner.State == OwnerDeleted && thisOwner.State != OwnerDeleted) {
 			m.Owners[id] = otherOwner
 			change.Owners[id] = otherOwner
 		}
@@ -482,18 +542,21 @@ func (m *PartitionRingDesc) RemoveTombstones(limit time.Time) (total, removed in
 	return
 }
 
-// Clone implements memberlist.Mergeable.
+// Clone copies the ring description and its maps. Partition tokens remain shared
+// and must be treated as immutable.
 func (m *PartitionRingDesc) Clone() memberlist.Mergeable {
-	clone := proto.Clone(m).(*PartitionRingDesc)
-
-	// Ensure empty maps are preserved (easier to compare with a deep equal in tests).
-	if m.Partitions != nil && clone.Partitions == nil {
-		clone.Partitions = map[int32]PartitionDesc{}
+	// Non-nullable protobuf map values already share their token slices; typed
+	// copies preserve that ownership without reflection on every memberlist read.
+	clone := &PartitionRingDesc{}
+	// Size by live entries so removed partitions and owners don't retain capacity.
+	if m.Partitions != nil {
+		clone.Partitions = make(map[int32]PartitionDesc, len(m.Partitions))
+		maps.Copy(clone.Partitions, m.Partitions)
 	}
-	if m.Owners != nil && clone.Owners == nil {
-		clone.Owners = map[string]OwnerDesc{}
+	if m.Owners != nil {
+		clone.Owners = make(map[string]OwnerDesc, len(m.Owners))
+		maps.Copy(clone.Owners, m.Owners)
 	}
-
 	return clone
 }
 
@@ -524,4 +587,9 @@ func (m *PartitionDesc) Clone() PartitionDesc {
 // CleanName returns the PartitionState name without the "Partition" prefix.
 func (s PartitionState) CleanName() string {
 	return strings.TrimPrefix(s.String(), "Partition")
+}
+
+// CleanName returns the PartitionTokenScheme name without the "PartitionTokens" prefix.
+func (s PartitionTokenScheme) CleanName() string {
+	return strings.TrimPrefix(s.String(), "PartitionTokens")
 }

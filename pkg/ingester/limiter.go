@@ -17,6 +17,7 @@ import (
 type limiterTenantLimits interface {
 	MaxGlobalSeriesPerUser(userID string) int
 	MaxGlobalSeriesPerMetric(userID string) int
+	LabelValueBytesMetricThreshold(userID string) int
 	MaxGlobalMetadataPerMetric(userID string) int
 	MaxGlobalMetricsWithMetadataPerUser(userID string) int
 	MaxGlobalExemplarsPerUser(userID string) int
@@ -63,6 +64,19 @@ func (l *Limiter) IsWithinMaxSeriesPerUser(userID string, series int, minLocalLi
 func (l *Limiter) IsWithinMaxMetricsWithMetadataPerUser(userID string, metrics int) bool {
 	actualLimit := l.maxMetadataPerUser(userID)
 	return metrics < actualLimit
+}
+
+// labelValueBytesMetricThreshold returns the local label value bytes metric threshold, and false
+// if reporting is disabled for the tenant. A per-tenant override above 0 wins over the cell-wide value.
+func (l *Limiter) labelValueBytesMetricThreshold(userID string, fallback int) (int, bool) {
+	globalThreshold := l.limits.LabelValueBytesMetricThreshold(userID)
+	if globalThreshold <= 0 {
+		globalThreshold = fallback
+	}
+	if globalThreshold <= 0 {
+		return 0, false
+	}
+	return l.convertGlobalToLocalLimitOrUnlimited(userID, func(string) int { return globalThreshold }, 0), true
 }
 
 func (l *Limiter) maxSeriesPerMetric(userID string) int {

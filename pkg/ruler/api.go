@@ -6,14 +6,20 @@
 package ruler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"runtime/debug"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-kit/log"
@@ -25,6 +31,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/rulefmt"
 	"go.yaml.in/yaml/v3"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/api/googleapi"
 
 	"github.com/grafana/mimir/pkg/mimirpb"
@@ -32,6 +39,8 @@ import (
 	"github.com/grafana/mimir/pkg/ruler/rulestore"
 	"github.com/grafana/mimir/pkg/util/spanlogger"
 )
+
+const statusClientClosedRequest = 499
 
 var (
 	// errNoValidOrgIDFound is returned when no valid org id is found in the request context.
@@ -149,6 +158,17 @@ func respondServerError(logger log.Logger, w http.ResponseWriter, msg string) {
 	respondError(logger, w, http.StatusInternalServerError, v1.ErrServer, msg)
 }
 
+// respondIfClientClosedRequest responds with 499 if the client canceled the request, and reports whether it did.
+// It checks the request context rather than err, so internal cancellations are still reported as server errors.
+func respondIfClientClosedRequest(logger log.Logger, w http.ResponseWriter, req *http.Request) bool {
+	ctxErr := req.Context().Err()
+	if !errors.Is(ctxErr, context.Canceled) {
+		return false
+	}
+	respondError(logger, w, statusClientClosedRequest, v1.ErrCanceled, ctxErr.Error())
+	return true
+}
+
 // API is used to handle HTTP requests for the ruler service
 type API struct {
 	ruler *Ruler
@@ -232,6 +252,9 @@ func (a *API) PrometheusRules(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	rulesResp, token, err := a.ruler.GetRules(ctx, rulesReq)
 	if err != nil {
+		if respondIfClientClosedRequest(logger, w, req) {
+			return
+		}
 		if errors.Is(err, errTenantRuleEvaluationDisabled) {
 			respondUnprocessableRequest(logger, w, fmt.Sprintf("rule evaluation is disabled for tenant %s", userID))
 			return
@@ -339,6 +362,9 @@ func (a *API) PrometheusAlerts(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	rulesResp, _, err := a.ruler.GetRules(ctx, RulesRequest{Filter: AlertingRule})
 	if err != nil {
+		if respondIfClientClosedRequest(logger, w, req) {
+			return
+		}
 		if errors.Is(err, errTenantRuleEvaluationDisabled) {
 			respondUnprocessableRequest(logger, w, fmt.Sprintf("rule evaluation is disabled for tenant %s", userID))
 			return
@@ -395,19 +421,77 @@ func marshalAndSend(output interface{}, w http.ResponseWriter, logger log.Logger
 		return
 	}
 
+	sendYAML(w, logger, [][]byte{d}, headers)
+}
+
+// sendYAML writes parts in order as one YAML response with the given headers.
+func sendYAML(w http.ResponseWriter, logger log.Logger, parts [][]byte, headers []http.Header) {
 	w.Header().Set("Content-Type", "application/yaml")
-	if len(headers) > 0 {
-		for _, v := range headers {
-			for headerKey, headerValue := range v {
-				w.Header().Set(headerKey, strings.Join(headerValue, ","))
-			}
+	for _, v := range headers {
+		for headerKey, headerValue := range v {
+			w.Header().Set(headerKey, strings.Join(headerValue, ","))
 		}
 	}
 
-	if _, err := w.Write(d); err != nil {
-		level.Error(logger).Log("msg", "error writing yaml response", "err", err)
+	for _, d := range parts {
+		if _, err := w.Write(d); err != nil {
+			level.Error(logger).Log("msg", "error writing yaml response", "err", err)
+			return
+		}
+	}
+}
+
+// marshalNamespacesAndSend writes the same bytes as marshalAndSend(formatted, ...).
+// If concurrency is more than 1 and formatted has 2 or more namespaces, it encodes each namespace with a separate yaml.Marshal call.
+// Up to concurrency goroutines take the namespaces in turn.
+// Each goroutine encodes many namespaces, so its stack grows only once.
+// Otherwise it calls marshalAndSend.
+func marshalNamespacesAndSend[V any](formatted map[string]V, concurrency int, w http.ResponseWriter, logger log.Logger, headers ...http.Header) {
+	if concurrency <= 1 || len(formatted) < 2 {
+		marshalAndSend(formatted, w, logger, headers...)
 		return
 	}
+
+	namespaces := slices.Collect(maps.Keys(formatted))
+	sort.Slice(namespaces, func(i, j int) bool { return yamlKeyLess(namespaces[i], namespaces[j]) })
+
+	parts := make([][]byte, len(namespaces))
+	encode := func(i int) (err error) {
+		ns := namespaces[i]
+		defer func() {
+			if r := recover(); r != nil {
+				level.Error(logger).Log("msg", "panic while marshalling yaml rule groups", "namespace", ns, "panic", r, "stack", string(debug.Stack()))
+				err = fmt.Errorf("namespace %q: panic while marshalling yaml: %v", ns, r)
+			}
+		}()
+		d, err := yaml.Marshal(map[string]V{ns: formatted[ns]})
+		if err != nil {
+			return fmt.Errorf("namespace %q: %w", ns, err)
+		}
+		parts[i] = d
+		return nil
+	}
+
+	var next atomic.Int64
+	g := errgroup.Group{}
+	for range min(concurrency, len(namespaces)) {
+		g.Go(func() error {
+			for i := int(next.Add(1)) - 1; i < len(namespaces); i = int(next.Add(1)) - 1 {
+				if err := encode(i); err != nil {
+					next.Store(int64(len(namespaces)))
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		level.Error(logger).Log("msg", "error marshalling yaml rule groups", "err", err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	sendYAML(w, logger, parts, headers)
 }
 
 func respondAccepted(w http.ResponseWriter, logger log.Logger, headers ...http.Header) {
@@ -524,6 +608,9 @@ func (a *API) ListRules(w http.ResponseWriter, req *http.Request) {
 	// are cached and not invalidated and this API is expected to be strongly consistent.
 	rgs, err := a.store.ListRuleGroupsForUserAndNamespace(ctx, userID, namespace, rulestore.WithCacheDisabled())
 	if err != nil {
+		if respondIfClientClosedRequest(logger, w, req) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -538,6 +625,9 @@ func (a *API) ListRules(w http.ResponseWriter, req *http.Request) {
 	level.Debug(logger).Log("msg", "retrieved rule groups from rule store", "userID", userID, "num_groups", len(rgs))
 	missing, err := a.store.LoadRuleGroups(ctx, map[string]rulespb.RuleGroupList{userID: rgs})
 	if err != nil {
+		if respondIfClientClosedRequest(logger, w, req) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -592,7 +682,7 @@ func (a *API) ListRules(w http.ResponseWriter, req *http.Request) {
 	level.Debug(logger).Log("msg", "retrieved rules for rule groups from rule store", "userID", userID, "num_groups", len(rgs), "num_rules", numRules)
 
 	formatted := rgs.Formatted()
-	marshalAndSend(formatted, w, logger, ProtectedNamespacesHeaderFromSet(protectedNamespaces))
+	marshalNamespacesAndSend(formatted, a.ruler.cfg.ListRulesEncodeConcurrency, w, logger, ProtectedNamespacesHeaderFromSet(protectedNamespaces))
 }
 
 func (a *API) GetRuleGroup(w http.ResponseWriter, req *http.Request) {
@@ -611,6 +701,9 @@ func (a *API) GetRuleGroup(w http.ResponseWriter, req *http.Request) {
 
 	rg, err := a.store.GetRuleGroup(ctx, userID, namespace, groupName)
 	if err != nil {
+		if respondIfClientClosedRequest(logger, w, req) {
+			return
+		}
 		if errors.Is(err, rulestore.ErrGroupNotFound) {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
@@ -652,6 +745,9 @@ func (a *API) CreateRuleGroup(w http.ResponseWriter, req *http.Request) {
 
 	payload, err := io.ReadAll(req.Body)
 	if err != nil {
+		if respondIfClientClosedRequest(logger, w, req) {
+			return
+		}
 		level.Error(logger).Log("msg", "unable to read rule group payload", "err", err.Error())
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -713,6 +809,9 @@ func (a *API) CreateRuleGroup(w http.ResponseWriter, req *http.Request) {
 		}
 		rgs, err := a.store.ListRuleGroupsForUserAndNamespace(ctx, userID, namespaceToQuery, rulestore.WithCacheDisabled())
 		if err != nil {
+			if respondIfClientClosedRequest(logger, w, req) {
+				return
+			}
 			level.Error(logger).Log("msg", "unable to fetch current rule groups for validation", "err", err.Error(), "user", userID)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -730,6 +829,9 @@ func (a *API) CreateRuleGroup(w http.ResponseWriter, req *http.Request) {
 	level.Debug(logger).Log("msg", "attempting to store rulegroup", "userID", userID, "group", rgProto.String())
 	err = a.store.SetRuleGroup(ctx, userID, namespace, rgProto)
 	if err != nil {
+		if respondIfClientClosedRequest(logger, w, req) {
+			return
+		}
 		level.Error(logger).Log("msg", "unable to store rule group", "err", err.Error())
 
 		// If the error is an object mutation rate limit error from GCS, a 429 is returned instead of a 500. This is a
@@ -777,6 +879,9 @@ func (a *API) DeleteNamespace(w http.ResponseWriter, req *http.Request) {
 
 	err = a.store.DeleteNamespace(ctx, userID, namespace)
 	if err != nil {
+		if respondIfClientClosedRequest(logger, w, req) {
+			return
+		}
 		if errors.Is(err, rulestore.ErrGroupNamespaceNotFound) {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
@@ -814,6 +919,9 @@ func (a *API) DeleteRuleGroup(w http.ResponseWriter, req *http.Request) {
 
 	err = a.store.DeleteRuleGroup(ctx, userID, namespace, groupName)
 	if err != nil {
+		if respondIfClientClosedRequest(logger, w, req) {
+			return
+		}
 		if errors.Is(err, rulestore.ErrGroupNotFound) {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return

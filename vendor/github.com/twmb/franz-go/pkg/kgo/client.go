@@ -52,12 +52,13 @@ type Client struct {
 	anySeedIdx   int32
 	stopBrokers  bool // set to true on close to stop updateBrokers
 
-	// A sink and a source is created once per node ID and persists
-	// forever. We expect the list to be small.
+	// A sink and a source is created once per node ID and stays until
+	// pruneSinksAndSources deletes it. We expect the list to be small.
 	//
-	// The mutex only exists to allow consumer session stopping to read
-	// sources to notify when starting a session; all writes happen in the
-	// metadata loop.
+	// Consumer session stopping reads sources under the mutex, to notify
+	// when starting a session. Writes happen in the metadata loop, except
+	// that a cursor's move can recreate its leader's entry; a move also
+	// keeps the mutex locked to keep pruneSinksAndSources out.
 	sinksAndSourcesMu xsync.Mutex
 	sinksAndSources   map[int32]sinkAndSource
 
@@ -68,8 +69,9 @@ type Client struct {
 	prsPool prsPool // for sinks to reuse []promisedNumberedRecord
 
 	controllerIDMu xsync.Mutex
+	rebootstrapMu  xsync.Mutex // serializes rebootstrapMisrouted
 	controllerID   int32
-	clusterID      *string // we piggy back updating clusterID
+	clusterID      atomic.Pointer[string] // we piggy back updating clusterID
 
 	// The following two ensure that we only have one fetchBrokerMetadata
 	// at once. This avoids unnecessary broker metadata requests and
@@ -83,6 +85,10 @@ type Client struct {
 	producer producer
 	consumer consumer
 	id2t     atomic.Value // map[[16]byte]string
+
+	// sawPreferredReplica is set once any broker returns a preferred read
+	// replica, which only a rack aware replica selector does; see BalanceRacks.
+	sawPreferredReplica atomic.Bool
 
 	metrics metrics
 
@@ -99,7 +105,7 @@ type Client struct {
 		mu     xsync.Mutex
 		topics map[string]cachedMetaTopic
 		byID   map[[16]byte]string // TopicID => topic name
-		allAt  time.Time           // when last all-topics fetch completed
+		allAt  time.Time           // when the last all-topics fetch completed; zero makes the next all-topics request refetch
 	}
 }
 
@@ -108,15 +114,6 @@ func (cl *Client) idempotent() bool { return !cl.cfg.disableIdempotency }
 type sinkAndSource struct {
 	sink   *sink
 	source *source
-}
-
-func (cl *Client) allSinksAndSources(fn func(sns sinkAndSource)) {
-	cl.sinksAndSourcesMu.Lock()
-	defer cl.sinksAndSourcesMu.Unlock()
-
-	for _, sns := range cl.sinksAndSources {
-		fn(sns)
-	}
 }
 
 func (cl *Client) allSources(fn func(s *source)) {
@@ -177,8 +174,14 @@ func validateCfg(opts ...Opt) (cfg, []hostport, error) {
 			return cfg, nil, err
 		}
 	}
-	if cfg.decompressor == nil {
-		cfg.decompressor = DefaultDecompressor(cfg.pools...)
+	// Our own default is bounded at MaxDecompressBatchBytes. A default
+	// decompressor the user built is bounded at math.MaxInt32; rebuild it
+	// with our bound.
+	switch d := cfg.decompressor.(type) {
+	case nil:
+		cfg.decompressor = newDecompressor(cfg.maxDecompressBatchBytes, cfg.pools...)
+	case *decompressor:
+		cfg.decompressor = newDecompressor(cfg.maxDecompressBatchBytes, d.pools...)
 	}
 
 	return cfg, seeds, nil
@@ -207,7 +210,10 @@ func namefn(fn any) string {
 // Variadic option inputs are returned as a single slice.  Options that are
 // internally stored as a pointer (ClientID, TransactionalID, and InstanceID)
 // are returned as their string input; you can see if the option is internally
-// nil by looking at the second value returned from OptValues.
+// nil by looking at the second value returned from OptValues. Options that
+// take an int, or a type that wraps an int, may be returned at a different
+// width or as the inner value (e.g. RequestRetries returns an int64;
+// FetchIsolationLevel returns an int8). A time.Duration may be truncated.
 //
 //	var (
 //		cl, _ := NewClient(
@@ -246,7 +252,7 @@ func (cl *Client) OptValue(opt any) any {
 //		)
 //		idValues = cl.OptValues(InstanceID)           // idValues is []any{"foo", true}
 //		tValues  = cl.OptValues(SessionTimeout)       // tValues is []any{45 * time.Second}
-//		topics   = cl.OptValues(ConsumeTopics)        // topics is []any{[]string{"foo", "bar"}
+//		topics   = cl.OptValues(ConsumeTopics)        // topics is []any{[]string{"foo", "bar"}}
 //		bpoll    = cl.OptValues(BlockRebalanceOnPoll) // bpoll is []any{false}
 //		unknown  = cl.OptValues("Unknown")            // unknown is nil
 //	)
@@ -302,6 +308,8 @@ func (cl *Client) OptValues(opt any) []any {
 		return []any{cfg.maxBrokerWriteBytes}
 	case namefn(BrokerMaxReadBytes):
 		return []any{cfg.maxBrokerReadBytes}
+	case namefn(MaxDecompressBatchBytes):
+		return []any{cfg.maxDecompressBatchBytes}
 	case namefn(MetadataMaxAge):
 		return []any{cfg.metadataMaxAge}
 	case namefn(MetadataMinAge):
@@ -309,9 +317,9 @@ func (cl *Client) OptValues(opt any) []any {
 	case namefn(SASL):
 		return []any{cfg.sasls}
 	case namefn(WithHooks):
-		return []any{cfg.hooks}
+		return []any{[]Hook(cfg.hooks)}
 	case namefn(WithPools):
-		return []any{cfg.pools}
+		return []any{[]Pool(cfg.pools)}
 	case namefn(ConcurrentTransactionsBackoff):
 		return []any{cfg.txnBackoff}
 	case namefn(ConsiderMissingTopicDeletedAfter):
@@ -343,6 +351,8 @@ func (cl *Client) OptValues(opt any) []any {
 		return []any{cfg.compression}
 	case namefn(WithCompressor):
 		return []any{cfg.compressor}
+	case namefn(StreamingCompression):
+		return []any{cfg.streamCompression}
 	case namefn(ProducerBatchMaxBytes):
 		return []any{cfg.maxRecordBatchBytes("")}
 	case namefn(ProducerBatchMaxBytesFn):
@@ -353,6 +363,8 @@ func (cl *Client) OptValues(opt any) []any {
 		return []any{cfg.maxBufferedBytes}
 	case namefn(RecordPartitioner):
 		return []any{cfg.partitioner}
+	case namefn(RackAwarePartitioning):
+		return []any{cfg.rackAwarePartitioning}
 	case namefn(ProduceRequestTimeout):
 		return []any{cfg.produceTimeout}
 	case namefn(RecordRetries):
@@ -386,13 +398,13 @@ func (cl *Client) OptValues(opt any) []any {
 	case namefn(ConsumeRegex):
 		return []any{cfg.regex}
 	case namefn(ConsumeExcludeTopics):
-		return []any{slices.Collect(maps.Keys(cfg.excludeTopics))}
+		return []any{slices.Sorted(maps.Keys(cfg.excludeTopics))}
 	case namefn(ConsumeStartOffset):
 		return []any{cfg.startOffset}
 	case namefn(ConsumeResetOffset):
 		return []any{cfg.resetOffset}
 	case namefn(ConsumeTopics):
-		return []any{cfg.topics}
+		return []any{slices.Sorted(maps.Keys(cfg.topics))}
 	case namefn(DisableFetchSessions):
 		return []any{cfg.disableFetchSessions}
 	case namefn(FetchIsolationLevel):
@@ -411,6 +423,8 @@ func (cl *Client) OptValues(opt any) []any {
 		return []any{cfg.maxConcurrentFetches}
 	case namefn(Rack):
 		return []any{cfg.rack}
+	case namefn(BalanceRacks):
+		return []any{cfg.balanceRacks}
 	case namefn(KeepRetryableFetchErrors):
 		return []any{cfg.keepRetryableFetchErrors}
 	case namefn(DisableFetchCRCValidation):
@@ -428,6 +442,8 @@ func (cl *Client) OptValues(opt any) []any {
 		return []any{cfg.autocommitMarks}
 	case namefn(Balancers):
 		return []any{cfg.balancers}
+	case namefn(ServerSideBalancer):
+		return []any{cfg.serverSideBalancer}
 	case namefn(BlockRebalanceOnPoll):
 		return []any{cfg.blockRebalanceOnPoll}
 	case namefn(ConsumerGroup):
@@ -528,10 +544,15 @@ func NewClient(opts ...Opt) (*Client, error) {
 	}
 
 	if cfg.setResetOffset && !cfg.setStartOffset {
-		cfg.startOffset = cfg.resetOffset
+		if cfg.resetOffset.at != atRewind { // a rewind cannot start a partition
+			cfg.startOffset = cfg.resetOffset
+		}
 	} else if cfg.setStartOffset && !cfg.setResetOffset {
-		cfg.resetOffset = cfg.startOffset
-	} // else they are both set (keep) or both unset (defaults)
+		// Only the noReset flag carries: AtCommitted documents that it opts
+		// into NoResetOffset. The reset offset itself stays the default, so
+		// a start offset of AtStart does not re-read the log on every loss.
+		cfg.resetOffset.noReset = cfg.startOffset.noReset
+	}
 
 	ctx := context.Background()
 
@@ -597,6 +618,7 @@ func NewClient(opts ...Opt) (*Client, error) {
 		b := cl.newBroker(unknownSeedID(i), seed.host, seed.port, nil)
 		seedBrokers = append(seedBrokers, b)
 	}
+	cl.anySeedIdx = cl.randomSeedIdx(len(seedBrokers))
 	cl.seeds.Store(seedBrokers)
 	go cl.updateMetadataLoop()
 	go cl.reapConnectionsLoop()
@@ -623,6 +645,17 @@ func (cl *Client) Context() context.Context {
 
 func (cl *Client) loadSeeds() []*broker {
 	return cl.seeds.Load().([]*broker)
+}
+
+func (cl *Client) randomSeedIdx(n int) int32 {
+	if n <= 1 {
+		return 0
+	}
+	var idx int32
+	cl.rng(func(r *rand.Rand) {
+		idx = int32(r.Intn(n))
+	})
+	return idx
 }
 
 // Ping returns whether any broker is reachable and that the client can
@@ -675,6 +708,11 @@ func (cl *Client) Ping(ctx context.Context) error {
 // anymore. You may want to flush buffered records before purging if records
 // for a topic you are purging are currently in flight.
 //
+// Do not purge topics that are in active transactions. Doing so may result in
+// EndTransaction returning without ending the transaction or, against Kafka
+// 4.0+, in EndTransaction(TryCommit) aborting the transaction and returning
+// nil.
+//
 // For consuming, this removes all concept of the topic from being consumed.
 // This is different from PauseFetchTopics, which literally pauses the fetching
 // of topics but keeps the topic information around for resuming fetching
@@ -685,6 +723,9 @@ func (cl *Client) Ping(ctx context.Context) error {
 // will likely cause a rebalance. If you are consuming via regex and the topic
 // still exists on the broker, this function will at most only temporarily
 // remove the topic from the client and the topic will be re-discovered.
+//
+// Purging a topic and adding it back is also how to resume after a topic was
+// deleted and recreated; see the README for more details.
 //
 // For admin requests, this deletes the topic from the cached metadata map for
 // sharded requests. Metadata for sharded admin requests is only cached for
@@ -709,28 +750,25 @@ func (cl *Client) PurgeTopicsFromClient(topics ...string) {
 		wg.Wait()
 
 		cl.metaCache.mu.Lock()
-		var purgedIDs [][16]byte
 		for _, t := range topics {
 			if ct, ok := cl.metaCache.topics[t]; ok {
-				var zeroID [16]byte
-				if ct.id != zeroID {
+				if ct.id != noID {
 					delete(cl.metaCache.byID, ct.id)
-					purgedIDs = append(purgedIDs, ct.id)
 				}
 				delete(cl.metaCache.topics, t)
 			}
 		}
 		cl.metaCache.mu.Unlock()
 
-		if len(purgedIDs) > 0 {
-			old := cl.id2tMap()
-			merged := make(map[[16]byte]string, len(old))
-			maps.Copy(merged, old)
-			for _, id := range purgedIDs {
-				delete(merged, id)
+		// Drop the purged names from id2t.
+		old := cl.id2tMap()
+		merged := make(map[[16]byte]string, len(old))
+		for id, name := range old {
+			if !slices.Contains(topics, name) {
+				merged[id] = name
 			}
-			cl.id2t.Store(merged)
 		}
+		cl.id2t.Store(merged)
 	})
 }
 
@@ -828,7 +866,11 @@ func (c *connTimeouter) timeouts(req kmsg.Request) (r, w time.Duration) {
 		return def + millis(t.timeout), def
 	case *fetchRequest:
 		return def + millis(t.maxWait), def
+	case *kmsg.ListOffsetsRequest:
+		return def + millis(t.TimeoutMillis), def
 	case *kmsg.FetchRequest:
+		return def + millis(t.MaxWaitMillis), def
+	case *kmsg.ShareFetchRequest:
 		return def + millis(t.MaxWaitMillis), def
 
 	// Join and sync can take a long time. Sync has no notion of
@@ -895,6 +937,13 @@ func (cl *Client) broker() *broker {
 	return b
 }
 
+func (cl *Client) ctxErr(ctx context.Context) error {
+	if cl.ctx.Err() != nil {
+		return ErrClientClosed
+	}
+	return ctx.Err()
+}
+
 func (cl *Client) waitTries(ctx context.Context, backoff time.Duration) bool {
 	after := time.NewTimer(backoff)
 	defer after.Stop()
@@ -917,7 +966,7 @@ func (cl *Client) waitTries(ctx context.Context, backoff time.Duration) bool {
 // This function is always used *after* at least one request has been issued.
 //
 // NOTE: This is a weak check; we check if any broker in the cluster supports
-// the request. We use this function in three locations:
+// the request. We use this function in two locations:
 //
 //  1. When using the LeaderEpoch returned in a metadata response. This guards
 //     against buggy brokers that return 0 rather than -1 even if they do not
@@ -926,8 +975,6 @@ func (cl *Client) waitTries(ctx context.Context, backoff time.Duration) bool {
 //  2. When deciding whether to keep LeaderEpoch from fetched offsets.
 //     Realistically, clients should only commit epochs if the cluster supports
 //     them.
-//  3. When receiving OffsetOutOfRange when follower fetching and we fetched
-//     past the end.
 //
 // In any of these cases, if we OffsetForLeaderEpoch against a broker that does
 // not support (even though one in the cluster does), we will loop fail until
@@ -942,21 +989,7 @@ func (cl *Client) supportsOffsetForLeaderEpoch() bool {
 // v1 introduces support for regex and requires the client to generate
 // the member ID, and fully stabilizes KIP-848.
 func (cl *Client) supportsKIP848v1() bool {
-	if !cl.supportsKeyVersion(int16(kmsg.ConsumerGroupHeartbeat), 1) {
-		return false
-	}
-	// The 848 manage loop runs v1 semantics (client-generated member ID,
-	// regex subscriptions). If the user's MaxVersions caps the heartbeat
-	// below v1, the wire request would be v0 while we behave as v1: v0
-	// has no SubscribedTopicRegex field at all, so a regex consumer's
-	// join would carry no subscription and silently consume nothing.
-	// Only opt in if the cap allows v1, mirroring supportsKIP890p2.
-	if mv := cl.cfg.maxVersions; mv != nil {
-		if v, ok := mv.LookupMaxKeyVersion(int16(kmsg.ConsumerGroupHeartbeat)); !ok || v < 1 {
-			return false
-		}
-	}
-	return true
+	return cl.supportsKeyVersion(int16(kmsg.ConsumerGroupHeartbeat), 1)
 }
 
 // Called after the first metric observed, which is always after a response.
@@ -965,9 +998,18 @@ func (cl *Client) supportsClientMetrics() bool {
 		cl.supportsKeyVersion(int16(kmsg.PushTelemetry), 0)
 }
 
-// A broker may not support some requests we want to make. This function checks
-// support. This should only be used *after* at least one successful response.
+// A broker, or the user's MaxVersions, may not support some requests we want
+// to make. This function checks support. A request that MaxVersions caps
+// below version would go out at a lower version than we act on, or, if
+// MaxVersions lacks the key, fail before it is sent. This should only be used
+// *after* at least one successful response.
 func (cl *Client) supportsKeyVersion(key, version int16) bool {
+	if mv := cl.cfg.maxVersions; mv != nil {
+		if v, ok := mv.LookupMaxKeyVersion(key); !ok || v < version {
+			return false
+		}
+	}
+
 	cl.brokersMu.RLock()
 	defer cl.brokersMu.RUnlock()
 
@@ -1055,7 +1097,7 @@ func (cl *Client) fetchBrokerMetadata(ctx context.Context) error {
 			}()
 			req := kmsg.NewPtrMetadataRequest()
 			req.Topics = []kmsg.MetadataRequestTopic{}
-			_, _, wait.err = cl.fetchMetadata(cl.ctx, req, true, nil)
+			_, _, wait.err = cl.fetchMetadata(cl.ctx, req, true, false, nil) // prune: no; brokers only, no opinion on topics
 		}()
 	}
 	cl.fetchingBrokersMu.Unlock()
@@ -1068,7 +1110,7 @@ func (cl *Client) fetchBrokerMetadata(ctx context.Context) error {
 	}
 }
 
-func (cl *Client) fetchMetadataByName(ctx context.Context, all bool, topics []string, results map[string]cachedMetaTopic) (*broker, *kmsg.MetadataResponse, error) {
+func (cl *Client) fetchMetadataByName(ctx context.Context, all bool, topics []string, prune bool, results map[string]cachedMetaTopic) (*broker, *kmsg.MetadataResponse, error) {
 	req := kmsg.NewPtrMetadataRequest()
 	req.AllowAutoTopicCreation = cl.cfg.allowAutoTopicCreation
 	if all {
@@ -1082,7 +1124,7 @@ func (cl *Client) fetchMetadataByName(ctx context.Context, all bool, topics []st
 			req.Topics = append(req.Topics, reqTopic)
 		}
 	}
-	return cl.fetchMetadata(ctx, req, true, results)
+	return cl.fetchMetadata(ctx, req, true, prune, results)
 }
 
 // resolveTopicMetaByID fetches metadata by TopicID and caches the results.
@@ -1109,11 +1151,11 @@ func (cl *Client) resolveTopicMetaByID(ctx context.Context, ids [][16]byte) (map
 		req.Topics = append(req.Topics, reqTopic)
 	}
 	results := make(map[string]cachedMetaTopic)
-	_, _, err := cl.fetchMetadata(ctx, req, true, results)
+	_, _, err := cl.fetchMetadata(ctx, req, true, false, results) // prune: no; only the ids we could not resolve
 	return results, err
 }
 
-func (cl *Client) fetchMetadata(ctx context.Context, req *kmsg.MetadataRequest, limitRetries bool, results map[string]cachedMetaTopic) (*broker, *kmsg.MetadataResponse, error) {
+func (cl *Client) fetchMetadata(ctx context.Context, req *kmsg.MetadataRequest, limitRetries, prune bool, results map[string]cachedMetaTopic) (*broker, *kmsg.MetadataResponse, error) {
 	r := cl.retryable()
 
 	var rebootstrapped bool
@@ -1148,7 +1190,7 @@ start:
 		cl.updateMetadataBrokers(meta)
 
 		// Cache the metadata, and potentially store each topic in the results.
-		cl.storeCachedMeta(meta, req.Topics == nil, results)
+		cl.storeCachedMeta(req, meta, prune, results)
 	}
 	return r.last, meta, err
 }
@@ -1158,17 +1200,57 @@ func (cl *Client) updateMetadataBrokers(resp *kmsg.MetadataResponse) {
 	if resp.ControllerID >= 0 {
 		cl.controllerID = resp.ControllerID
 	}
+	cl.controllerIDMu.Unlock()
 	// Clone ClusterID so cl.clusterID owns its own *string, independent
 	// of the broker response. Readers (dups in RequestCachedMetadata)
 	// would otherwise race a user mutating *resp.ClusterID on a
 	// previously-returned cl.Request(MetadataRequest) response.
-	cl.clusterID = nil
+	var clusterID *string
 	if resp.ClusterID != nil {
 		s := *resp.ClusterID
-		cl.clusterID = &s
+		clusterID = &s
 	}
-	cl.controllerIDMu.Unlock()
+	cl.clusterID.Store(clusterID)
 	cl.updateBrokers(resp.Brokers)
+}
+
+// rebootstrapMisrouted is called when broker b answered REBOOTSTRAP_REQUIRED
+// to an ApiVersions request that named the cluster and node we expected
+// (KIP-1242): the address our metadata has for b belongs to a different
+// broker or cluster, so every discovered broker is suspect. We drop them all
+// so that the next metadata request goes to a seed, after giving
+// OnRebootstrapRequired a chance to replace the seeds, and refresh metadata
+// now. Requests in flight to discovered brokers fail with errChosenBrokerDead
+// and retry once metadata rediscovers the cluster.
+//
+// Unlike a REBOOTSTRAP_REQUIRED metadata response, this rebootstraps even
+// without OnRebootstrapRequired: the mapping we hold is actively wrong, and
+// going back to the seeds is the only way to repair it.
+func (cl *Client) rebootstrapMisrouted(b *broker, clusterID string) {
+	cl.rebootstrapMu.Lock()
+	defer cl.rebootstrapMu.Unlock()
+
+	// Every connection that was mid-init when the first one rebootstrapped
+	// is answered the same way; once the first wipe finishes, its broker
+	// is already dead.
+	if b.dead.Load() {
+		return
+	}
+	cl.cfg.logger.Log(LogLevelWarn, "broker rejected our connection with REBOOTSTRAP_REQUIRED: the address we have for this node belongs to a different broker or cluster; dropping all discovered brokers and rebootstrapping from the seeds",
+		"broker", logID(b.meta.NodeID),
+		"addr", b.addr,
+		"cluster_id", clusterID,
+	)
+	if fn := cl.cfg.onRebootstrapRequired; fn != nil {
+		seeds, err := fn()
+		if err != nil || len(seeds) == 0 {
+			cl.cfg.logger.Log(LogLevelError, "OnRebootstrapRequired returned an error or no seeds, keeping the current seeds", "err", err)
+		} else if err := cl.UpdateSeedBrokers(seeds...); err != nil {
+			cl.cfg.logger.Log(LogLevelError, "unable to use the seeds from OnRebootstrapRequired, keeping the current seeds", "err", err)
+		}
+	}
+	cl.updateBrokers(nil)
+	cl.triggerUpdateMetadataNow("rebootstrap required after a misrouted connection")
 }
 
 // updateBrokers is called with the broker portion of every metadata response.
@@ -1188,20 +1270,19 @@ func (cl *Client) updateBrokers(brokers []kmsg.MetadataResponseBroker) {
 	sort.Slice(brokers, func(i, j int) bool { return brokers[i].NodeID < brokers[j].NodeID })
 	newBrokers := make([]*broker, 0, len(brokers))
 
-	// Removed or replaced brokers are stopped AFTER brokersMu is released:
-	// stopForever dies each connection, which synchronously fires the
-	// user's OnBrokerDisconnect hook, and a hook that re-enters the client
-	// (issuing a request, DiscoveredBrokers, anything needing brokersMu)
-	// would deadlock this goroutine -- the metadata loop -- under the
-	// write lock, wedging every request path client-wide. Walkthrough: a
-	// rolling restart removes node 5 from metadata; we take brokersMu and
-	// stopForever(node 5) inline; the hook calls cl.Broker(5).Request;
-	// brokerOrErr blocks on brokersMu.RLock behind our write lock forever.
-	// Same hazard reapMu had (see stopForever), one lock up. Stopping
-	// late is safe: requests racing a removed broker already contend with
-	// stopForever via b.dead / errChosenBrokerDead, and the broker is out
-	// of cl.brokers the moment we unlock (UpdateSeedBrokers already stops
-	// its old seeds this way).
+	// Removed or replaced brokers are stopped after brokersMu is
+	// released: stopForever dies each connection, which synchronously
+	// fires the user's OnBrokerDisconnect hook, and a hook that re-enters
+	// the client (issuing a request, DiscoveredBrokers, anything needing
+	// brokersMu) would deadlock the metadata loop under the write lock,
+	// wedging every request path client-wide: a rolling restart removes
+	// node 5, we stopForever(node 5) inline, the hook calls
+	// cl.Broker(5).Request, and brokerOrErr blocks on brokersMu.RLock
+	// behind our write lock forever (the same hazard reapMu had; see
+	// stopForever). Stopping late is safe: requests racing a removed
+	// broker already contend with stopForever via b.dead /
+	// errChosenBrokerDead, and the broker is out of cl.brokers the moment
+	// we unlock (UpdateSeedBrokers already stops its old seeds this way).
 	var stopped []*broker
 	defer func() {
 		for _, b := range stopped {
@@ -1279,8 +1360,9 @@ func (cl *Client) brokerRacks() map[int32]string {
 // safe. The CloseAllowingRebalance function exists a shortcut to opt into
 // allowing rebalance while closing.
 //
-// If you are using static membership, CloseAllowingRebalance will NOT send a
-// leave group request. See InstanceID for more details.
+// If you are using static membership, CloseAllowingRebalance does not send a
+// leave group request, except for one specific case noted in the [InstanceID]
+// docs.
 func (cl *Client) CloseAllowingRebalance() {
 	cl.AllowRebalance()
 	cl.Close()
@@ -1288,8 +1370,8 @@ func (cl *Client) CloseAllowingRebalance() {
 
 // Close leaves any group and closes all connections and goroutines. This
 // function waits for the group to be left. If you want to force leave a group
-// immediately and ensure a speedy shutdown you can use LeaveGroupContext first
-// (and then Close will be immediate).
+// immediately and ensure a speedy shutdown you can use LeaveGroupContext with a
+// canceled context first (and then Close will be immediate).
 //
 // If you are group consuming and have overridden the default
 // OnPartitionsRevoked, you must manually commit offsets before closing the
@@ -1302,8 +1384,8 @@ func (cl *Client) CloseAllowingRebalance() {
 // notification of revoked partitions. If you want to automatically allow
 // rebalancing, use CloseAllowingRebalance.
 //
-// If you are using static membership, Close will NOT send a leave group
-// request. See InstanceID for more details.
+// If you are using static membership, Close does not send a leave group
+// request, except for one specific case noted in the [InstanceID] docs.
 func (cl *Client) Close() {
 	cl.close(cl.ctx)
 }
@@ -1340,26 +1422,24 @@ func (cl *Client) close(ctx context.Context) (rerr error) {
 	// assignPartitions above is synchronous.
 
 	sessCloseCtx, sessCloseCancel := context.WithTimeout(ctx, time.Second)
-	var wg sync.WaitGroup
-	cl.allSinksAndSources(func(sns sinkAndSource) {
-		if sns.source.session.id != 0 {
-			sns := sns
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				sns.source.killSessionOnClose(sessCloseCtx)
-			}()
+	var kills []*respWaiter
+	cl.allSources(func(s *source) {
+		if s.session.id != 0 {
+			if w := s.killSessionOnClose(sessCloseCtx); w != nil {
+				kills = append(kills, w)
+			}
 		}
 	})
-	wg.Wait()
+	for _, w := range kills {
+		w.wait()
+	}
 	sessCloseCancel()
 
 	// Tell the metrics loop to send its final Terminating=true push and
 	// give it 1s to do so. This must happen BEFORE we cancel the client
-	// context: the entire request path (shardedRequest's cancel watchdog,
-	// Broker.request's select, and the broker connection write/read
-	// loops) aborts requests once cl.ctx is dead, so a terminating push
-	// started after cancelation could never be delivered. The metrics
+	// context: the entire request path (the dial and the broker connection
+	// write/read loops) aborts requests once cl.ctx is dead, so a terminating
+	// push started after cancelation could never be delivered. The metrics
 	// loop cancels metrics.ctx when it exits; clients with metrics
 	// disabled, unsupported, or never observed pass through instantly.
 	cl.metrics.quit()
@@ -1494,9 +1574,9 @@ func (cl *Client) Request(ctx context.Context, req kmsg.Request) (kmsg.Response,
 }
 
 // RequestCachedMetadata returns a metadata response, using any cached topic
-// data possible. Any topic with data cached longer than 'limit' has its
-// metadata updated before being returned. If limit is zero or less,
-// MetadataMinAge is used (default 5s).
+// data possible. Any topic with data cached longer than 'limit', or whose
+// cached leader no longer exists, triggers a cache update. If limit is zero
+// or less, MetadataMinAge is used (default 5s).
 //
 // This function is useful if you run a lot of functions that internally
 // fetch metadata to execute. As an example, many functions in the kadm
@@ -1516,7 +1596,6 @@ func (cl *Client) RequestCachedMetadata(ctx context.Context, req *kmsg.MetadataR
 	// Resolve IDs from the cache and the main metadata loop's id2t
 	// map under one lock, then fall back to a broker fetch for any
 	// truly unresolved IDs.
-	var zeroID [16]byte
 	var unresolvedIDs [][16]byte
 	if len(req.Topics) > 0 {
 		id2t := cl.id2tMap()
@@ -1526,7 +1605,7 @@ func (cl *Client) RequestCachedMetadata(ctx context.Context, req *kmsg.MetadataR
 				topics = append(topics, *t.Topic)
 				continue
 			}
-			if t.TopicID == zeroID {
+			if t.TopicID == noID {
 				cl.metaCache.mu.Unlock()
 				return nil, errors.New("unable to request cached metadata with a missing topic name and zero topic ID")
 			}
@@ -1552,7 +1631,7 @@ func (cl *Client) RequestCachedMetadata(ctx context.Context, req *kmsg.MetadataR
 			rt.TopicID = id
 			idReq.Topics = append(idReq.Topics, rt)
 		}
-		_, meta, err := cl.fetchMetadata(ctx, idReq, true, nil)
+		_, meta, err := cl.fetchMetadata(ctx, idReq, true, false, nil) // prune: no; only the ids we could not resolve
 		if err != nil {
 			return nil, err
 		}
@@ -1618,12 +1697,29 @@ func (cl *Client) RequestCachedMetadata(ctx context.Context, req *kmsg.MetadataR
 	}
 	cl.brokersMu.RUnlock()
 
+	resp.ClusterID = dups(cl.clusterID.Load())
 	cl.controllerIDMu.Lock()
-	resp.ClusterID = dups(cl.clusterID)
 	resp.ControllerID = cl.controllerID
 	cl.controllerIDMu.Unlock()
 
+	// While we run, another metadata update (the metadata loop, a Ping) can
+	// remove a topic's leader from cl.brokers before the copy above. We add
+	// that leader from the brokers the topic was cached with.
+	known := make(map[int32]bool, len(resp.Brokers))
+	for _, b := range resp.Brokers {
+		known[b.NodeID] = true
+	}
 	for _, t := range cached {
+		for _, p := range t.t.Partitions {
+			if known[p.Leader] {
+				continue
+			}
+			if b, ok := t.brokers[p.Leader]; ok {
+				b.Rack = dups(b.Rack)
+				resp.Brokers = append(resp.Brokers, b)
+				known[p.Leader] = true
+			}
+		}
 		resp.Topics = append(resp.Topics, dupt(t.t))
 	}
 	for _, t := range idErrTopics {
@@ -1749,6 +1845,13 @@ start:
 			}
 		}
 	}
+	if err != nil {
+		// If ctx ends or the client closes during a retry backoff, err
+		// is the last request's error.
+		if ctxErr := r.cl.ctxErr(ctx); ctxErr != nil {
+			return nil, ctxErr
+		}
+	}
 	return resp, err
 }
 
@@ -1828,18 +1931,6 @@ func (cl *Client) RequestSharded(ctx context.Context, req kmsg.Request) []Respon
 type shardMerge func([]ResponseShard) (kmsg.Response, error)
 
 func (cl *Client) shardedRequest(ctx context.Context, req kmsg.Request) ([]ResponseShard, shardMerge) {
-	ctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		defer cancel()
-		select {
-		case <-done:
-		case <-ctx.Done():
-		case <-cl.ctx.Done():
-		}
-	}()
-
 	// First, handle any sharded request. This comes before the conditional
 	// below because this handles two group requests, which we do not want
 	// to fall into the handleCoordinatorReq logic.
@@ -1870,7 +1961,7 @@ func (cl *Client) shardedRequest(ctx context.Context, req kmsg.Request) ([]Respo
 	case *kmsg.MetadataRequest:
 		// We hijack any metadata request so as to populate our
 		// own brokers and controller ID.
-		br, resp, err := cl.fetchMetadata(ctx, t, false, nil)
+		br, resp, err := cl.fetchMetadata(ctx, t, false, true, nil) // prune: yes; the user says what they want cached
 		return shards(shard(br, req, resp, err)), nil
 
 	case kmsg.AdminRequest:
@@ -1881,12 +1972,22 @@ func (cl *Client) shardedRequest(ctx context.Context, req kmsg.Request) ([]Respo
 		return shards(cl.handleCoordinatorReq(ctx, t)), nil
 
 	case *kmsg.ApiVersionsRequest:
-		// As of v3, software name and version are required.
-		// If they are missing, we use the config options.
-		if t.ClientSoftwareName == "" && t.ClientSoftwareVersion == "" {
+		// As of v3, software name and version are required. If they are
+		// missing, we use the config options. As of v5, NodeID pairs
+		// with ClusterID and defaults to -1; a zero value literal has 0,
+		// which a broker rejects as a node named without a cluster. We
+		// unset NodeID whenever ClusterID is unset.
+		noSoftware := t.ClientSoftwareName == "" && t.ClientSoftwareVersion == ""
+		noCluster := t.ClusterID == nil && t.NodeID != -1
+		if noSoftware || noCluster {
 			dup := *t
-			dup.ClientSoftwareName = cl.cfg.softwareName
-			dup.ClientSoftwareVersion = cl.cfg.softwareVersion
+			if noSoftware {
+				dup.ClientSoftwareName = cl.cfg.softwareName
+				dup.ClientSoftwareVersion = cl.cfg.softwareVersion
+			}
+			if noCluster {
+				dup.NodeID = -1
+			}
 			req = &dup
 		}
 	}
@@ -1975,7 +2076,7 @@ func (cl *Client) controller(ctx context.Context) (b *broker, err error) {
 	}
 
 	defer func() {
-		if ec := (*errUnknownController)(nil); errors.As(err, &ec) {
+		if ec, ok := errors.AsType[*errUnknownController](err); ok {
 			cl.forgetControllerID(ec.id)
 		}
 	}()
@@ -2024,12 +2125,51 @@ type coordinatorLoad struct {
 	err      error
 }
 
+// Returns the coordinator's broker if the coordinator is loaded and its broker
+// is known, or nil. Most requests find every coordinator they need this way,
+// and skip the goroutine in loadCoordinators and the maps in
+// doLoadCoordinators.
+func (cl *Client) loadedCoordinator(typ int8, key string) *broker {
+	cl.coordinatorsMu.Lock()
+	c := cl.coordinators[coordinatorKey{key, typ}]
+	cl.coordinatorsMu.Unlock()
+	if c == nil {
+		return nil
+	}
+	select {
+	case <-c.loadWait: // publishes c.err and c.node
+		if c.err == nil {
+			if b, err := cl.brokerOrErr(nil, c.node, errUnknownBroker); err == nil {
+				return b
+			}
+		}
+	default:
+	}
+	return nil
+}
+
 func (cl *Client) loadCoordinator(ctx context.Context, typ int8, key string) (*broker, error) {
+	if b := cl.loadedCoordinator(typ, key); b != nil {
+		return b, nil
+	}
 	berr := cl.loadCoordinators(ctx, typ, key)[key]
 	return berr.b, berr.err
 }
 
 func (cl *Client) loadCoordinators(ctx context.Context, typ int8, keys ...string) map[string]brokerOrErr {
+	m := make(map[string]brokerOrErr, len(keys))
+	for _, key := range keys {
+		b := cl.loadedCoordinator(typ, key)
+		if b == nil {
+			m = nil
+			break
+		}
+		m[key] = brokerOrErr{b, nil}
+	}
+	if m != nil {
+		return m
+	}
+
 	mch := make(chan map[string]brokerOrErr, 1)
 	go func() { mch <- cl.doLoadCoordinators(ctx, typ, keys...) }()
 	select {
@@ -2296,18 +2436,6 @@ func (cl *Client) handleAdminReq(ctx context.Context, req kmsg.Request) Response
 		return cl.controller(ctx)
 	})
 
-	// The only request that can break cached metadata is CreatePartitions,
-	// because our mapping will still be "valid" but behind the scenes,
-	// more partitions exist. If CreatePartitions is going through this
-	// client, we preemptively delete any mapping for these topics.
-	if t, ok := req.(*kmsg.CreatePartitionsRequest); ok {
-		var topics []string
-		for i := range t.Topics {
-			topics = append(topics, t.Topics[i].Topic)
-		}
-		cl.maybeDeleteCachedMeta(false, topics...)
-	}
-
 	d := failDial{clearFn: func() {
 		cl.forgetControllerID(r.last.meta.NodeID)
 		cl.deleteStaleCoordinatorsByNode(r.last.meta.NodeID)
@@ -2367,6 +2495,58 @@ func (cl *Client) handleAdminReq(ctx context.Context, req kmsg.Request) Response
 	}
 
 	resp, err := r.Request(ctx, req)
+
+	// CreateTopics, CreatePartitions, and DeleteTopics break cached
+	// metadata: a cached all-topics response is missing a created topic, a
+	// topic requested before we created it remains cached as missing, a
+	// topic's cached mapping misses its new partitions, and a deleted topic
+	// remains cached. We update the cache after the request, so that a fetch
+	// that finishes while the request runs does not leave the old state
+	// cached. We update the cache even if the request failed, because the
+	// broker may have applied the request. We drop each topic the request
+	// names, and expire the cached all-topics response, which loses the
+	// dropped topics.
+	var (
+		topics []string
+		ids    [][16]byte
+	)
+	switch t := req.(type) {
+	case *kmsg.CreateTopicsRequest:
+		for i := range t.Topics {
+			topics = append(topics, t.Topics[i].Topic)
+		}
+	case *kmsg.CreatePartitionsRequest:
+		for i := range t.Topics {
+			topics = append(topics, t.Topics[i].Topic)
+		}
+	case *kmsg.DeleteTopicsRequest:
+		topics = append(topics, t.TopicNames...)
+		for _, dt := range t.Topics {
+			if dt.Topic != nil {
+				topics = append(topics, *dt.Topic)
+			} else {
+				ids = append(ids, dt.TopicID)
+			}
+		}
+	default:
+		return shard(r.last, req, resp, err)
+	}
+
+	cl.metaCache.mu.Lock()
+	cl.metaCache.allAt = time.Time{}
+	for _, id := range ids {
+		if topic, ok := cl.metaCache.byID[id]; ok {
+			topics = append(topics, topic)
+		}
+	}
+	for _, topic := range topics {
+		if ct, ok := cl.metaCache.topics[topic]; ok {
+			delete(cl.metaCache.topics, topic)
+			delete(cl.metaCache.byID, ct.id)
+		}
+	}
+	cl.metaCache.mu.Unlock()
+
 	return shard(r.last, req, resp, err)
 }
 
@@ -2598,10 +2778,10 @@ func (cl *Client) UpdateSeedBrokers(addrs ...string) error {
 		seedBrokers = append(seedBrokers, b)
 	}
 
-	// We lock to guard against concurrently updating seeds; we do not need
-	// the lock for what this usually guards.
+	// We lock to guard against concurrently updating seeds.
 	cl.brokersMu.Lock()
 	old := cl.loadSeeds()
+	cl.anySeedIdx = cl.randomSeedIdx(len(seedBrokers))
 	cl.seeds.Store(seedBrokers)
 	cl.brokersMu.Unlock()
 
@@ -2640,51 +2820,31 @@ func (b *Broker) RetriableRequest(ctx context.Context, req kmsg.Request) (kmsg.R
 }
 
 func (b *Broker) request(ctx context.Context, retry bool, req kmsg.Request) (kmsg.Response, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var resp kmsg.Response
-	var err error
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
-
-		if !retry {
-			var br *broker
-			br, err = b.cl.brokerOrErr(ctx, b.id, errUnknownBroker)
-			if err == nil {
-				resp, err = br.waitResp(ctx, req)
-			}
-		} else {
-			r := b.cl.retryableBrokerFn(func() (*broker, error) {
-				return b.cl.brokerOrErr(ctx, b.id, errUnknownBroker)
-			})
-			// Pinned by ID: on dial failure, retry with backoff to give
-			// the broker time to come back (e.g. rolling restart).
-			// Also clear cached controller/coordinator entries pointing
-			// at this broker so other code paths re-resolve.
-			d := failDial{clearFn: func() {
-				b.cl.forgetControllerID(b.id)
-				b.cl.deleteStaleCoordinatorsByNode(b.id)
-			}}
-			r.parseRetryErr = func(_ kmsg.Response, err error) error {
-				if err != nil {
-					return d.handleDialErr(err)
-				}
-				return nil
-			}
-			resp, err = r.Request(ctx, req)
+	if !retry {
+		br, err := b.cl.brokerOrErr(ctx, b.id, errUnknownBroker)
+		if err != nil {
+			return nil, err
 		}
-	}()
-
-	select {
-	case <-done:
-		return resp, err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-b.cl.ctx.Done():
-		return nil, b.cl.ctx.Err()
+		return br.waitResp(ctx, req)
 	}
+	r := b.cl.retryableBrokerFn(func() (*broker, error) {
+		return b.cl.brokerOrErr(ctx, b.id, errUnknownBroker)
+	})
+	// Pinned by ID: on dial failure, retry with backoff to give
+	// the broker time to come back (e.g. rolling restart).
+	// Also clear cached controller/coordinator entries pointing
+	// at this broker so other code paths re-resolve.
+	d := failDial{clearFn: func() {
+		b.cl.forgetControllerID(b.id)
+		b.cl.deleteStaleCoordinatorsByNode(b.id)
+	}}
+	r.parseRetryErr = func(_ kmsg.Response, err error) error {
+		if err != nil {
+			return d.handleDialErr(err)
+		}
+		return nil
+	}
+	return r.Request(ctx, req)
 }
 
 //////////////////////
@@ -2727,7 +2887,7 @@ type sharder interface {
 	// response and potentially perform cleanup, and potentially returns an
 	// error signifying to retry. See onShardRespErr below for more
 	// details.
-	onResp(kmsg.Request, kmsg.Response) error
+	onResp(context.Context, kmsg.Request, kmsg.Response) error
 
 	// merge is a function that can be used to merge sharded responses into
 	// one response. This is used by the client.Request method.
@@ -2859,12 +3019,12 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 			var (
 				myIssue     = issues[i]
 				isPinned    bool
-				ctx         = ctx         // loop local context, in case we override by pinning
-				avoidBroker = avoidBroker // same
+				reqCtx      = ctx         // loop local context for the shard's own request, in case we pin
+				avoidBroker = avoidBroker // loop local
 				tries       = try.tries   // same
 			)
 			if isPinned = myIssue.pin != nil; isPinned {
-				ctx = context.WithValue(ctx, ctxPinReq, myIssue.pin)
+				reqCtx = context.WithValue(ctx, ctxPinReq, myIssue.pin)
 			}
 
 			if myIssue.err != nil {
@@ -2897,11 +3057,11 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 					return
 				}
 
-				resp, err := br.waitResp(ctx, myIssue.req)
+				resp, err := br.waitResp(reqCtx, myIssue.req)
 				var errIsFromResp bool
 				if err == nil {
-					err = sharder.onResp(myIssue.req, resp) // perform some potential cleanup, and potentially receive an error to retry
-					if ke := (*kerr.Error)(nil); errors.As(err, &ke) {
+					err = sharder.onResp(ctx, myIssue.req, resp) // perform some potential cleanup, and potentially receive an error to retry
+					if _, ok := errors.AsType[*kerr.Error](err); ok {
 						errIsFromResp = true
 					}
 				}
@@ -2964,6 +3124,12 @@ func (cl *Client) handleShardedReq(ctx context.Context, req kmsg.Request) ([]Res
 				// The end user can parse the response ErrorCode.
 				if errIsFromResp {
 					err = nil
+				} else if err != nil {
+					// waitTries above can end the retries early; see
+					// retryable.Request.
+					if ctxErr := cl.ctxErr(ctx); ctxErr != nil {
+						err = ctxErr
+					}
 				}
 				addShard(shard(br, myIssue.req, resp, err)) // the error was not retryable
 			}()
@@ -3032,10 +3198,11 @@ func firstErrMerger(sresps []ResponseShard, merge func(kresp kmsg.Response)) err
 }
 
 type cachedMetaTopic struct {
-	id   [16]byte
-	t    kmsg.MetadataResponseTopic
-	ps   map[int32]kmsg.MetadataResponseTopicPartition
-	when time.Time
+	id      [16]byte
+	t       kmsg.MetadataResponseTopic
+	ps      map[int32]kmsg.MetadataResponseTopicPartition
+	when    time.Time
+	brokers map[int32]kmsg.MetadataResponseBroker // shared by all topics from one response
 }
 
 // For NOT_LEADER_FOR_PARTITION:
@@ -3066,13 +3233,12 @@ func (cl *Client) maybeDeleteCachedMeta(unknownTopic bool, ts ...string) (should
 	now := time.Now()
 	cl.metaCache.mu.Lock()
 	defer cl.metaCache.mu.Unlock()
-	var zeroID [16]byte
 	for _, t := range ts {
 		ct, exists := cl.metaCache.topics[t]
 		if exists && (min == 0 || now.Sub(ct.when) > min) {
 			shouldRetry = true
 			delete(cl.metaCache.topics, t)
-			if ct.id != zeroID {
+			if ct.id != noID {
 				delete(cl.metaCache.byID, ct.id)
 			}
 		}
@@ -3097,20 +3263,6 @@ func (cl *Client) resolveTopicMeta(ctx context.Context, topics []string, useCach
 
 	all := topics == nil
 
-	// All-topics: return a copy of the cache if fresh.
-	if all && useCache {
-		cl.metaCache.mu.Lock()
-		if cl.metaCache.topics != nil && time.Since(cl.metaCache.allAt) < limit {
-			cached := make(map[string]cachedMetaTopic, len(cl.metaCache.topics))
-			for k, v := range cl.metaCache.topics {
-				cached[k] = v
-			}
-			cl.metaCache.mu.Unlock()
-			return cached, nil
-		}
-		cl.metaCache.mu.Unlock()
-	}
-
 	// No-topics: just need brokers/controller. The main metadata loop
 	// maintains both; we only fetch if we have no broker info yet.
 	if !all && len(topics) == 0 {
@@ -3122,44 +3274,100 @@ func (cl *Client) resolveTopicMeta(ctx context.Context, topics []string, useCach
 		}
 	}
 
-	// Specific topics: check cache for individual topics.
-	var results map[string]cachedMetaTopic
-	needed := topics
-	if len(topics) > 0 && useCache {
+	var brokers map[int32]bool
+	if useCache {
+		cl.brokersMu.RLock()
+		brokers = make(map[int32]bool, len(cl.brokers))
+		for _, b := range cl.brokers {
+			brokers[b.meta.NodeID] = true
+		}
+		cl.brokersMu.RUnlock()
+	}
+
+	// All-topics: return a copy of the cache if fresh. We skip topics cached
+	// with an error: a request by name for a missing or unauthorized topic
+	// caches the topic with its error, and Kafka's all-topics response lists
+	// neither.
+	if all && useCache {
+		var cached map[string]cachedMetaTopic
 		cl.metaCache.mu.Lock()
-		if len(cl.metaCache.topics) > 0 {
-			results = make(map[string]cachedMetaTopic)
-			needed = topics[:0]
-			for _, t := range topics {
-				tcached, exists := cl.metaCache.topics[t]
-				if exists && time.Since(tcached.when) < limit {
-					results[t] = tcached
-				} else {
-					needed = append(needed, t)
+		if cl.metaCache.topics != nil && time.Since(cl.metaCache.allAt) < limit {
+			cached = make(map[string]cachedMetaTopic, len(cl.metaCache.topics))
+			for k, v := range cl.metaCache.topics {
+				if v.t.ErrorCode == 0 {
+					cached[k] = v
 				}
 			}
 		}
 		cl.metaCache.mu.Unlock()
-		if results != nil && len(needed) == 0 {
+		if cached != nil && !leaderGone(cached, brokers) {
+			return cached, nil
+		}
+	}
+
+	// Specific topics: return the cache if every topic is fresh. Otherwise,
+	// we fetch every topic asked for, so all come from one response.
+	if len(topics) > 0 && useCache {
+		results := make(map[string]cachedMetaTopic, len(topics))
+		cl.metaCache.mu.Lock()
+		for _, t := range topics {
+			tcached, exists := cl.metaCache.topics[t]
+			if !exists || time.Since(tcached.when) >= limit {
+				results = nil
+				break
+			}
+			results[t] = tcached
+		}
+		cl.metaCache.mu.Unlock()
+		if results != nil && !leaderGone(results, brokers) {
 			return results, nil
 		}
 	}
-	if results == nil {
-		results = make(map[string]cachedMetaTopic)
-	}
-	_, _, err := cl.fetchMetadataByName(ctx, all, needed, results)
+	results := make(map[string]cachedMetaTopic)
+	_, _, err := cl.fetchMetadataByName(ctx, all, topics, true, results) // prune: yes; our caller wants only these cached
 	return results, err
 }
 
+// Returns if any cached partition's leader no longer exists in the client.
+func leaderGone(cached map[string]cachedMetaTopic, brokers map[int32]bool) bool {
+	for _, ct := range cached {
+		for _, p := range ct.t.Partitions {
+			if brokers[p.Leader] {
+				continue
+			}
+			if _, listed := ct.brokers[p.Leader]; listed {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // storeCachedMeta caches the fetched metadata in the Client, and
-// optionally stores each topic in results. If all is true, this was an
-// all-topics fetch and stale entries not in the response are evicted.
+// optionally stores each topic in results.
+//
+// If prune is true, we evict entries older than MetadataMinAge that the
+// response does not contain. Only requests that say something about what we
+// want cached prune: the metadata loop, a user's own metadata request, and
+// resolveTopicMeta, which RequestCachedMetadata and the sharded requests use.
+// Internal targeted fetches say nothing about the topics they did not ask
+// for, so loading brokers, looking up topics with resolveTopicMetaByID,
+// creating unknown produce topics, and loading the group's topics to balance
+// all leave the rest of the cache alone.
+//
+// A request for no topics is a broker only request: the response cannot
+// contain topics and says nothing about the ones we have, so we neither
+// store nor evict.
 //
 // Topics with a nil name are skipped. Per the Kafka protocol, the broker
 // always populates the topic name for successfully resolved topics, even
 // for TopicID-only requests. A nil name only occurs for error responses
 // (e.g. UnknownTopicID), which cannot be meaningfully cached by name.
-func (cl *Client) storeCachedMeta(meta *kmsg.MetadataResponse, all bool, results map[string]cachedMetaTopic) {
+func (cl *Client) storeCachedMeta(req *kmsg.MetadataRequest, meta *kmsg.MetadataResponse, prune bool, results map[string]cachedMetaTopic) {
+	if req.Topics != nil && len(req.Topics) == 0 {
+		return
+	}
+	all := req.Topics == nil
 	cl.metaCache.mu.Lock()
 	defer cl.metaCache.mu.Unlock()
 	if cl.metaCache.topics == nil {
@@ -3169,7 +3377,18 @@ func (cl *Client) storeCachedMeta(meta *kmsg.MetadataResponse, all bool, results
 		cl.metaCache.byID = make(map[[16]byte]string)
 	}
 	when := time.Now()
-	var zeroID [16]byte
+
+	// RequestCachedMetadata may return a leader that left cl.brokers.
+	brokers := make(map[int32]kmsg.MetadataResponseBroker, len(meta.Brokers))
+	for _, b := range meta.Brokers {
+		if b.Rack != nil {
+			rack := *b.Rack
+			b.Rack = &rack
+		}
+		b.UnknownTags = kmsg.Tags{}
+		brokers[b.NodeID] = b
+	}
+
 	var stored int
 	for _, topic := range meta.Topics {
 		if topic.Topic == nil {
@@ -3200,22 +3419,23 @@ func (cl *Client) storeCachedMeta(meta *kmsg.MetadataResponse, all bool, results
 			p.OfflineReplicas = slices.Clone(p.OfflineReplicas)
 		}
 		t := cachedMetaTopic{
-			id:   topic.TopicID,
-			t:    topic,
-			ps:   make(map[int32]kmsg.MetadataResponseTopicPartition),
-			when: when,
+			id:      topic.TopicID,
+			t:       topic,
+			ps:      make(map[int32]kmsg.MetadataResponseTopicPartition),
+			when:    when,
+			brokers: brokers,
 		}
 		// A recreated topic comes back under a new ID. Delete the old
 		// ID's mapping when overwriting the entry, else byID accumulates
 		// stale IDs forever and resolves IDs that no longer exist.
-		if old, ok := cl.metaCache.topics[topicName]; ok && old.id != topic.TopicID && old.id != zeroID {
+		if old, ok := cl.metaCache.topics[topicName]; ok && old.id != topic.TopicID && old.id != noID {
 			delete(cl.metaCache.byID, old.id)
 		}
 		cl.metaCache.topics[topicName] = t
 		for _, partition := range topic.Partitions {
 			t.ps[partition.Partition] = partition
 		}
-		if topic.TopicID != zeroID {
+		if topic.TopicID != noID {
 			cl.metaCache.byID[topic.TopicID] = topicName
 		}
 
@@ -3231,14 +3451,14 @@ func (cl *Client) storeCachedMeta(meta *kmsg.MetadataResponse, all bool, results
 	// Prune entries older than metadataMinAge. If the number of
 	// topics we just stored equals the map size, every entry is
 	// fresh and there is nothing to prune.
-	if stored < len(cl.metaCache.topics) {
+	if prune && stored < len(cl.metaCache.topics) {
 		for topic, ct := range cl.metaCache.topics {
 			if ct.when.Equal(when) {
 				continue
 			}
 			if when.Sub(ct.when) > cl.cfg.metadataMinAge {
 				delete(cl.metaCache.topics, topic)
-				if ct.id != zeroID {
+				if ct.id != noID {
 					delete(cl.metaCache.byID, ct.id)
 				}
 			}
@@ -3395,6 +3615,7 @@ func (cl *listOffsetsSharder) shard(ctx context.Context, kreq kmsg.Request, _ er
 		r := kmsg.NewPtrListOffsetsRequest()
 		r.ReplicaID = req.ReplicaID
 		r.IsolationLevel = req.IsolationLevel
+		r.TimeoutMillis = req.TimeoutMillis
 		return r
 	}
 
@@ -3421,7 +3642,7 @@ func (cl *listOffsetsSharder) shard(ctx context.Context, kreq kmsg.Request, _ er
 	})...), true, nil // this is reshardable
 }
 
-func (cl *listOffsetsSharder) onResp(_ kmsg.Request, kresp kmsg.Response) error {
+func (cl *listOffsetsSharder) onResp(_ context.Context, _ kmsg.Request, kresp kmsg.Response) error {
 	var (
 		resp         = kresp.(*kmsg.ListOffsetsResponse)
 		del          []string
@@ -3484,6 +3705,8 @@ func offsetFetchReqToGroup(req *kmsg.OffsetFetchRequest) kmsg.OffsetFetchRequest
 	return g
 }
 
+// The request is valid at every version: v0-v7 send Group, and v8+ send
+// Groups.
 func offsetFetchGroupToReq(requireStable bool, group kmsg.OffsetFetchRequestGroup) *kmsg.OffsetFetchRequest {
 	req := kmsg.NewPtrOffsetFetchRequest()
 	req.RequireStable = requireStable
@@ -3494,6 +3717,7 @@ func offsetFetchGroupToReq(requireStable bool, group kmsg.OffsetFetchRequestGrou
 		reqTopic.Partitions = topic.Partitions
 		req.Topics = append(req.Topics, reqTopic)
 	}
+	req.Groups = []kmsg.OffsetFetchRequestGroup{group}
 	return req
 }
 
@@ -3570,21 +3794,22 @@ func (cl *offsetFetchSharder) shard(ctx context.Context, kreq kmsg.Request, last
 	var resolving bool
 	for _, g := range req.Groups {
 		for _, t := range g.Topics {
-			if t.Topic == "" && t.TopicID != ([16]byte{}) {
+			if t.Topic == "" && t.TopicID != noID {
 				unresolvedIDs = append(unresolvedIDs, t.TopicID)
 				resolving = true
 			}
-			if t.Topic != "" && t.TopicID == ([16]byte{}) {
+			if t.Topic != "" && t.TopicID == noID {
 				unresolvedNames = append(unresolvedNames, t.Topic)
 				resolving = true
 			}
 		}
 	}
+	ids := cl.supportsKeyVersion(int16(kmsg.Metadata), 10) // topic IDs need Metadata v10
 	if len(unresolvedIDs) > 0 {
 		cl.resolveTopicMetaByID(ctx, unresolvedIDs)
 	}
 	var nameMeta map[string]cachedMetaTopic
-	if len(unresolvedNames) > 0 {
+	if len(unresolvedNames) > 0 && ids {
 		nameMeta, _ = cl.resolveTopicMeta(ctx, unresolvedNames, true, 0)
 	}
 	if resolving {
@@ -3593,7 +3818,7 @@ func (cl *offsetFetchSharder) shard(ctx context.Context, kreq kmsg.Request, last
 		// nil when everything was already cached), while cl.id2t only
 		// ever holds topics this client produces or consumes -- an
 		// admin-style client fetching offsets by TopicID has the mapping
-		// ONLY in the cache. This mirrors the response-side resolution
+		// only in the cache. This mirrors the response-side resolution
 		// in the onResp below, which reads the cache for the same
 		// reason. id2t and the resolveTopicMeta return value remain as
 		// fallbacks. Names matter most below v10, where TopicID is
@@ -3605,13 +3830,13 @@ func (cl *offsetFetchSharder) shard(ctx context.Context, kreq kmsg.Request, last
 			g := &req.Groups[i]
 			for j := range g.Topics {
 				t := &g.Topics[j]
-				if t.Topic == "" && t.TopicID != ([16]byte{}) {
+				if t.Topic == "" && t.TopicID != noID {
 					t.Topic = cl.metaCache.byID[t.TopicID]
 					if t.Topic == "" {
 						t.Topic = id2t[t.TopicID]
 					}
 				}
-				if t.TopicID == ([16]byte{}) && t.Topic != "" {
+				if t.TopicID == noID && t.Topic != "" {
 					if ct, ok := cl.metaCache.topics[t.Topic]; ok {
 						t.TopicID = ct.id
 					} else if ct, ok := nameMeta[t.Topic]; ok {
@@ -3652,7 +3877,7 @@ func (cl *offsetFetchSharder) shard(ctx context.Context, kreq kmsg.Request, last
 
 	for _, group := range req.Groups {
 		berr := coordinators[group.Group]
-		var ke *kerr.Error
+		ke, isKerr := errors.AsType[*kerr.Error](berr.err)
 		switch {
 		case berr.err == nil:
 			brokerReq := brokerReqs[berr.b.meta.NodeID]
@@ -3661,7 +3886,7 @@ func (cl *offsetFetchSharder) shard(ctx context.Context, kreq kmsg.Request, last
 				brokerReqs[berr.b.meta.NodeID] = brokerReq
 			}
 			brokerReq.Groups = append(brokerReq.Groups, group)
-		case errors.As(berr.err, &ke):
+		case isKerr:
 			kerrs[ke] = append(kerrs[ke], group)
 		default:
 			unkerrs = append(unkerrs, unkerr{berr.err, group})
@@ -3683,7 +3908,6 @@ func (cl *offsetFetchSharder) shard(ctx context.Context, kreq kmsg.Request, last
 			}
 		} else if len(req.Groups) <= 1 {
 			single := offsetFetchGroupToReq(req.RequireStable, req.Groups[0])
-			single.Groups = req.Groups
 			issues = append(issues, issueShard{
 				req:    single,
 				broker: id,
@@ -3712,45 +3936,58 @@ func (cl *offsetFetchSharder) shard(ctx context.Context, kreq kmsg.Request, last
 	return issues, true, nil // reshardable to load correct coordinators
 }
 
-func (cl *offsetFetchSharder) onResp(kreq kmsg.Request, kresp kmsg.Response) error {
+func (cl *offsetFetchSharder) onResp(ctx context.Context, kreq kmsg.Request, kresp kmsg.Response) error {
 	req := kreq.(*kmsg.OffsetFetchRequest)
 	resp := kresp.(*kmsg.OffsetFetchResponse)
 
-	// All-topics fetches could leave topics nil, in which case we DONT
-	// bi-directionally resolve the name in shard. Thus, we have to handle
-	// here.
+	// A v0-v7 response has no groups, so we move the top level into Groups
+	// for v8+ forward compat. We move before resolving below, so that the
+	// moved topics are resolved as well.
+	moved := len(resp.Groups) == 0
+	if moved {
+		resp.Groups = append(resp.Groups, offsetFetchRespToGroup(req, resp))
+	}
+
+	// All-topics fetches could leave topics nil, in which case we do not
+	// bi-directionally resolve the name in shard, so we handle it here.
 	//
-	// We always run the resolution from cache (it lets clients use the
-	// "by ID" APIs against v9 brokers via name -> ID fallback). What we
-	// gate on resp.Version >= 10 is the safety-net error injection:
-	// below v10, TopicID is structurally absent from the wire, so a
-	// zero TopicID after cache lookup is expected, not an error. At v10+
-	// the broker should have sent the missing side; failing to resolve
-	// is a real surprise. See #1312 for the EH case where a v8/v9 OffsetFetch
-	// against a sub-v10 Metadata broker would synthesize a bogus
+	// We resolve names to IDs whenever the cluster has topic IDs, which lets
+	// clients use the "by ID" APIs against brokers before OffsetFetch v10.
+	// What we gate on resp.Version >= 10 is the safety-net error injection:
+	// below v10, TopicID is structurally absent from the wire, so a zero
+	// TopicID after cache lookup is expected, not an error. At v10+ the
+	// broker should have sent the missing side; failing to resolve is a real
+	// surprise. See #1312 for the EH case where a v8/v9 OffsetFetch against
+	// a sub-v10 Metadata broker would synthesize a bogus
 	// UNKNOWN_TOPIC_OR_PARTITION on every partition.
 	var unresolvedIDs [][16]byte
 	var unresolvedNames []string
 	for i := range resp.Groups {
 		for j := range resp.Groups[i].Topics {
 			t := &resp.Groups[i].Topics[j]
-			if t.Topic == "" && t.TopicID != ([16]byte{}) {
+			if t.Topic == "" && t.TopicID != noID {
 				unresolvedIDs = append(unresolvedIDs, t.TopicID)
 			}
-			if t.TopicID == ([16]byte{}) && t.Topic != "" {
+			if t.TopicID == noID && t.Topic != "" {
 				unresolvedNames = append(unresolvedNames, t.Topic)
 			}
 		}
 	}
 
-	// If anything is unresolved, resolve both, then do the walk again.
+	// If anything is unresolved, we resolve what we can, then do the walk
+	// again.
 	if len(unresolvedIDs) > 0 {
-		cl.resolveTopicMetaByID(cl.ctx, unresolvedIDs)
+		cl.resolveTopicMetaByID(ctx, unresolvedIDs)
 	}
-	if len(unresolvedNames) > 0 {
-		cl.resolveTopicMeta(cl.ctx, unresolvedNames, false, 0)
+	if len(unresolvedNames) > 0 && cl.supportsKeyVersion(int16(kmsg.Metadata), 10) { // topic IDs need Metadata v10
+		cl.resolveTopicMeta(ctx, unresolvedNames, false, 0)
 	}
 	if len(unresolvedIDs) > 0 || len(unresolvedNames) > 0 {
+		// If the request's context ended while we resolved, we return
+		// its error rather than inject unknown topic errors below.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// Use metaCache which was just populated by the resolve
 		// calls above. If we cannot map topic ID or topic name,
 		// we inject an error - but only at v10+, where TopicID is
@@ -3760,7 +3997,7 @@ func (cl *offsetFetchSharder) onResp(kreq kmsg.Request, kresp kmsg.Response) err
 		for i := range resp.Groups {
 			for j := range resp.Groups[i].Topics {
 				t := &resp.Groups[i].Topics[j]
-				if t.Topic == "" && t.TopicID != ([16]byte{}) {
+				if t.Topic == "" && t.TopicID != noID {
 					t.Topic = cl.metaCache.byID[t.TopicID]
 					if t.Topic == "" && resp.Version >= 10 {
 						for k := range t.Partitions {
@@ -3770,11 +4007,11 @@ func (cl *offsetFetchSharder) onResp(kreq kmsg.Request, kresp kmsg.Response) err
 						}
 					}
 				}
-				if t.TopicID == ([16]byte{}) && t.Topic != "" {
+				if t.TopicID == noID && t.Topic != "" {
 					if ct, ok := cl.metaCache.topics[t.Topic]; ok {
 						t.TopicID = ct.id
 					}
-					if t.TopicID == ([16]byte{}) && resp.Version >= 10 {
+					if t.TopicID == noID && resp.Version >= 10 {
 						for k := range t.Partitions {
 							if t.Partitions[k].ErrorCode == 0 {
 								t.Partitions[k].ErrorCode = kerr.UnknownTopicOrPartition.Code
@@ -3787,15 +4024,9 @@ func (cl *offsetFetchSharder) onResp(kreq kmsg.Request, kresp kmsg.Response) err
 		cl.metaCache.mu.Unlock()
 	}
 
-	switch len(resp.Groups) {
-	case 0:
-		// Requested no groups: move top level into batch for v0-v7 to
-		// v8 forward compat.
-		resp.Groups = append(resp.Groups, offsetFetchRespToGroup(req, resp))
-	case 1:
-		// Requested 1 group v8+: set top level for v0-v7 back-compat.
+	// Requested 1 group v8+: set top level for v0-v7 back-compat.
+	if !moved && len(resp.Groups) == 1 {
 		offsetFetchRespGroupIntoResp(resp.Groups[0], resp)
-	default:
 	}
 
 	var retErr error
@@ -3895,6 +4126,7 @@ func (*findCoordinatorSharder) shard(_ context.Context, kreq kmsg.Request, lastE
 		sreq := kmsg.NewPtrFindCoordinatorRequest()
 		sreq.CoordinatorType = req.CoordinatorType
 		sreq.CoordinatorKey = key
+		sreq.CoordinatorKeys = []string{key} // not sent below v4, but a caller reads a failed shard's keys from it
 		issues = append(issues, issueShard{
 			req: sreq,
 			pin: &pinReq{pinMax: true, max: 3},
@@ -3904,7 +4136,7 @@ func (*findCoordinatorSharder) shard(_ context.Context, kreq kmsg.Request, lastE
 	return issues, false, nil // not reshardable
 }
 
-func (*findCoordinatorSharder) onResp(kreq kmsg.Request, kresp kmsg.Response) error {
+func (*findCoordinatorSharder) onResp(_ context.Context, kreq kmsg.Request, kresp kmsg.Response) error {
 	req := kreq.(*kmsg.FindCoordinatorRequest)
 	resp := kresp.(*kmsg.FindCoordinatorResponse)
 
@@ -3967,7 +4199,7 @@ func (cl *describeGroupsSharder) shard(ctx context.Context, kreq kmsg.Request, _
 
 	for _, group := range req.Groups {
 		berr := coordinators[group]
-		var ke *kerr.Error
+		ke, isKerr := errors.AsType[*kerr.Error](berr.err)
 		switch {
 		case berr.err == nil:
 			brokerReq := brokerReqs[berr.b.meta.NodeID]
@@ -3976,7 +4208,7 @@ func (cl *describeGroupsSharder) shard(ctx context.Context, kreq kmsg.Request, _
 				brokerReqs[berr.b.meta.NodeID] = brokerReq
 			}
 			brokerReq.Groups = append(brokerReq.Groups, group)
-		case errors.As(berr.err, &ke):
+		case isKerr:
 			kerrs[ke] = append(kerrs[ke], group)
 		default:
 			unkerrs = append(unkerrs, unkerr{berr.err, group})
@@ -4006,7 +4238,7 @@ func (cl *describeGroupsSharder) shard(ctx context.Context, kreq kmsg.Request, _
 	return issues, true, nil // reshardable to load correct coordinators
 }
 
-func (cl *describeGroupsSharder) onResp(_ kmsg.Request, kresp kmsg.Response) error { // cleanup any stale groups
+func (cl *describeGroupsSharder) onResp(_ context.Context, _ kmsg.Request, kresp kmsg.Response) error { // cleanup any stale groups
 	resp := kresp.(*kmsg.DescribeGroupsResponse)
 	var retErr error
 	for i := range resp.Groups {
@@ -4039,7 +4271,7 @@ func (cl *listGroupsSharder) shard(ctx context.Context, kreq kmsg.Request, _ err
 	})
 }
 
-func (*listGroupsSharder) onResp(_ kmsg.Request, kresp kmsg.Response) error {
+func (*listGroupsSharder) onResp(_ context.Context, _ kmsg.Request, kresp kmsg.Response) error {
 	resp := kresp.(*kmsg.ListGroupsResponse)
 	return kerr.ErrorForCode(resp.ErrorCode)
 }
@@ -4142,7 +4374,7 @@ func (cl *deleteRecordsSharder) shard(ctx context.Context, kreq kmsg.Request, _ 
 	})...), true, nil // this is reshardable
 }
 
-func (cl *deleteRecordsSharder) onResp(_ kmsg.Request, kresp kmsg.Response) error {
+func (cl *deleteRecordsSharder) onResp(_ context.Context, _ kmsg.Request, kresp kmsg.Response) error {
 	var (
 		resp         = kresp.(*kmsg.DeleteRecordsResponse)
 		del          []string
@@ -4263,7 +4495,7 @@ func (cl *offsetForLeaderEpochSharder) shard(ctx context.Context, kreq kmsg.Requ
 	})...), true, nil // this is reshardable
 }
 
-func (cl *offsetForLeaderEpochSharder) onResp(_ kmsg.Request, kresp kmsg.Response) error {
+func (cl *offsetForLeaderEpochSharder) onResp(_ context.Context, _ kmsg.Request, kresp kmsg.Response) error {
 	var (
 		resp         = kresp.(*kmsg.OffsetForLeaderEpochResponse)
 		del          []string
@@ -4393,7 +4625,7 @@ func (cl *addPartitionsToTxnSharder) shard(ctx context.Context, kreq kmsg.Reques
 
 	for _, txn := range req.Transactions {
 		berr := coordinators[txn.TransactionalID]
-		var ke *kerr.Error
+		ke, isKerr := errors.AsType[*kerr.Error](berr.err)
 		switch {
 		case berr.err == nil:
 			brokerReq := brokerReqs[berr.b.meta.NodeID]
@@ -4403,7 +4635,7 @@ func (cl *addPartitionsToTxnSharder) shard(ctx context.Context, kreq kmsg.Reques
 			} else {
 				brokerReq.Transactions = append(brokerReq.Transactions, txn)
 			}
-		case errors.As(berr.err, &ke):
+		case isKerr:
 			kerrs[ke] = append(kerrs[ke], txn)
 		default:
 			unkerrs = append(unkerrs, unkerr{berr.err, txn})
@@ -4452,7 +4684,7 @@ func (cl *addPartitionsToTxnSharder) shard(ctx context.Context, kreq kmsg.Reques
 	return issues, true, nil // reshardable to load correct coordinators
 }
 
-func (cl *addPartitionsToTxnSharder) onResp(kreq kmsg.Request, kresp kmsg.Response) error {
+func (cl *addPartitionsToTxnSharder) onResp(_ context.Context, kreq kmsg.Request, kresp kmsg.Response) error {
 	req := kreq.(*kmsg.AddPartitionsToTxnRequest)
 	resp := kresp.(*kmsg.AddPartitionsToTxnResponse)
 
@@ -4656,7 +4888,7 @@ func (cl *writeTxnMarkersSharder) shard(ctx context.Context, kreq kmsg.Request, 
 	return issues, true, nil // this is reshardable
 }
 
-func (cl *writeTxnMarkersSharder) onResp(_ kmsg.Request, kresp kmsg.Response) error {
+func (cl *writeTxnMarkersSharder) onResp(_ context.Context, _ kmsg.Request, kresp kmsg.Response) error {
 	var (
 		resp         = kresp.(*kmsg.WriteTxnMarkersResponse)
 		del          []string
@@ -4769,7 +5001,7 @@ func (*describeConfigsSharder) shard(_ context.Context, kreq kmsg.Request, _ err
 	return issues, false, nil // this is not reshardable, but the any block can go anywhere
 }
 
-func (*describeConfigsSharder) onResp(kmsg.Request, kmsg.Response) error { return nil } // configs: topics not mapped, nothing retryable
+func (*describeConfigsSharder) onResp(context.Context, kmsg.Request, kmsg.Response) error { return nil } // configs: topics not mapped, nothing retryable
 
 func (*describeConfigsSharder) merge(sresps []ResponseShard) (kmsg.Response, error) {
 	merged := kmsg.NewPtrDescribeConfigsResponse()
@@ -4832,7 +5064,7 @@ func (*alterConfigsSharder) shard(_ context.Context, kreq kmsg.Request, _ error)
 	return issues, false, nil // this is not reshardable, but the any block can go anywhere
 }
 
-func (*alterConfigsSharder) onResp(kmsg.Request, kmsg.Response) error { return nil } // configs: topics not mapped, nothing retryable
+func (*alterConfigsSharder) onResp(context.Context, kmsg.Request, kmsg.Response) error { return nil } // configs: topics not mapped, nothing retryable
 
 func (*alterConfigsSharder) merge(sresps []ResponseShard) (kmsg.Response, error) {
 	merged := kmsg.NewPtrAlterConfigsResponse()
@@ -4964,7 +5196,9 @@ func (cl *alterReplicaLogDirsSharder) shard(ctx context.Context, kreq kmsg.Reque
 	return issues, true, nil // this is reshardable
 }
 
-func (*alterReplicaLogDirsSharder) onResp(kmsg.Request, kmsg.Response) error { return nil } // topic / partitions: not retried
+func (*alterReplicaLogDirsSharder) onResp(context.Context, kmsg.Request, kmsg.Response) error {
+	return nil // topic / partitions: not retried
+}
 
 // merge does not make sense for this function, but we provide a one anyway.
 func (*alterReplicaLogDirsSharder) merge(sresps []ResponseShard) (kmsg.Response, error) {
@@ -5066,42 +5300,23 @@ func (cl *describeLogDirsSharder) shard(ctx context.Context, kreq kmsg.Request, 
 	})...), true, nil // this is reshardable
 }
 
-func (*describeLogDirsSharder) onResp(kmsg.Request, kmsg.Response) error { return nil } // topic / configs: not retried
+func (*describeLogDirsSharder) onResp(context.Context, kmsg.Request, kmsg.Response) error { return nil } // topic / configs: not retried
 
-// merge does not make sense for this function, but we provide one anyway.
-// We lose the error code for directories.
+// Each broker describes its own dirs, and brokers often share dir paths. We
+// keep each broker's dirs as their own entries so that one broker's sizes and
+// errors do not mix with another's. The merged response cannot say which
+// broker a dir is on; use RequestSharded for that.
 func (*describeLogDirsSharder) merge(sresps []ResponseShard) (kmsg.Response, error) {
 	merged := kmsg.NewPtrDescribeLogDirsResponse()
-	dirs := make(map[string]map[string][]kmsg.DescribeLogDirsResponseDirTopicPartition)
-
-	firstErr := firstErrMerger(sresps, func(kresp kmsg.Response) {
+	return merged, firstErrMerger(sresps, func(kresp kmsg.Response) {
 		resp := kresp.(*kmsg.DescribeLogDirsResponse)
 		merged.Version = resp.Version
 		merged.ThrottleMillis = resp.ThrottleMillis
-
-		for _, dir := range resp.Dirs {
-			mergeDir := dirs[dir.Dir]
-			if mergeDir == nil {
-				mergeDir = make(map[string][]kmsg.DescribeLogDirsResponseDirTopicPartition)
-				dirs[dir.Dir] = mergeDir
-			}
-			for _, topic := range dir.Topics {
-				mergeDir[topic.Topic] = append(mergeDir[topic.Topic], topic.Partitions...)
-			}
+		if merged.ErrorCode == 0 {
+			merged.ErrorCode = resp.ErrorCode
 		}
+		merged.Dirs = append(merged.Dirs, resp.Dirs...)
 	})
-	for dir, topics := range dirs {
-		md := kmsg.NewDescribeLogDirsResponseDir()
-		md.Dir = dir
-		for topic, partitions := range topics {
-			mdTopic := kmsg.NewDescribeLogDirsResponseDirTopic()
-			mdTopic.Topic = topic
-			mdTopic.Partitions = partitions
-			md.Topics = append(md.Topics, mdTopic)
-		}
-		merged.Dirs = append(merged.Dirs, md)
-	}
-	return merged, firstErr
 }
 
 // handles sharding DeleteGroupsRequest
@@ -5129,7 +5344,7 @@ func (cl *deleteGroupsSharder) shard(ctx context.Context, kreq kmsg.Request, _ e
 
 	for _, group := range req.Groups {
 		berr := coordinators[group]
-		var ke *kerr.Error
+		ke, isKerr := errors.AsType[*kerr.Error](berr.err)
 		switch {
 		case berr.err == nil:
 			brokerReq := brokerReqs[berr.b.meta.NodeID]
@@ -5138,7 +5353,7 @@ func (cl *deleteGroupsSharder) shard(ctx context.Context, kreq kmsg.Request, _ e
 				brokerReqs[berr.b.meta.NodeID] = brokerReq
 			}
 			brokerReq.Groups = append(brokerReq.Groups, group)
-		case errors.As(berr.err, &ke):
+		case isKerr:
 			kerrs[ke] = append(kerrs[ke], group)
 		default:
 			unkerrs = append(unkerrs, unkerr{berr.err, group})
@@ -5168,7 +5383,7 @@ func (cl *deleteGroupsSharder) shard(ctx context.Context, kreq kmsg.Request, _ e
 	return issues, true, nil // reshardable to load correct coordinators
 }
 
-func (cl *deleteGroupsSharder) onResp(_ kmsg.Request, kresp kmsg.Response) error {
+func (cl *deleteGroupsSharder) onResp(_ context.Context, _ kmsg.Request, kresp kmsg.Response) error {
 	resp := kresp.(*kmsg.DeleteGroupsResponse)
 	var retErr error
 	for i := range resp.Groups {
@@ -5241,7 +5456,9 @@ func (*incrementalAlterConfigsSharder) shard(_ context.Context, kreq kmsg.Reques
 	return issues, false, nil // this is not reshardable, but the any block can go anywhere
 }
 
-func (*incrementalAlterConfigsSharder) onResp(kmsg.Request, kmsg.Response) error { return nil } // configs: topics not mapped, nothing retryable
+func (*incrementalAlterConfigsSharder) onResp(context.Context, kmsg.Request, kmsg.Response) error {
+	return nil // configs: topics not mapped, nothing retryable
+}
 
 func (*incrementalAlterConfigsSharder) merge(sresps []ResponseShard) (kmsg.Response, error) {
 	merged := kmsg.NewPtrIncrementalAlterConfigsResponse()
@@ -5319,7 +5536,7 @@ func (cl *describeProducersSharder) shard(ctx context.Context, kreq kmsg.Request
 	})...), true, nil // this is reshardable
 }
 
-func (cl *describeProducersSharder) onResp(_ kmsg.Request, kresp kmsg.Response) error {
+func (cl *describeProducersSharder) onResp(_ context.Context, _ kmsg.Request, kresp kmsg.Response) error {
 	var (
 		resp         = kresp.(*kmsg.DescribeProducersResponse)
 		del          []string
@@ -5390,7 +5607,7 @@ func (cl *describeTransactionsSharder) shard(ctx context.Context, kreq kmsg.Requ
 
 	for _, txnID := range req.TransactionalIDs {
 		berr := coordinators[txnID]
-		var ke *kerr.Error
+		ke, isKerr := errors.AsType[*kerr.Error](berr.err)
 		switch {
 		case berr.err == nil:
 			brokerReq := brokerReqs[berr.b.meta.NodeID]
@@ -5399,7 +5616,7 @@ func (cl *describeTransactionsSharder) shard(ctx context.Context, kreq kmsg.Requ
 				brokerReqs[berr.b.meta.NodeID] = brokerReq
 			}
 			brokerReq.TransactionalIDs = append(brokerReq.TransactionalIDs, txnID)
-		case errors.As(berr.err, &ke):
+		case isKerr:
 			kerrs[ke] = append(kerrs[ke], txnID)
 		default:
 			unkerrs = append(unkerrs, unkerr{berr.err, txnID})
@@ -5429,7 +5646,7 @@ func (cl *describeTransactionsSharder) shard(ctx context.Context, kreq kmsg.Requ
 	return issues, true, nil // reshardable to load correct coordinators
 }
 
-func (cl *describeTransactionsSharder) onResp(_ kmsg.Request, kresp kmsg.Response) error { // cleanup any stale coordinators
+func (cl *describeTransactionsSharder) onResp(_ context.Context, _ kmsg.Request, kresp kmsg.Response) error { // cleanup any stale coordinators
 	resp := kresp.(*kmsg.DescribeTransactionsResponse)
 	var retErr error
 	for i := range resp.TransactionStates {
@@ -5462,7 +5679,7 @@ func (cl *listTransactionsSharder) shard(ctx context.Context, kreq kmsg.Request,
 	})
 }
 
-func (*listTransactionsSharder) onResp(_ kmsg.Request, kresp kmsg.Response) error {
+func (*listTransactionsSharder) onResp(_ context.Context, _ kmsg.Request, kresp kmsg.Response) error {
 	resp := kresp.(*kmsg.ListTransactionsResponse)
 	return kerr.ErrorForCode(resp.ErrorCode)
 }
@@ -5525,7 +5742,7 @@ func (cl *consumerGroupDescribeSharder) shard(ctx context.Context, kreq kmsg.Req
 	}
 	for _, group := range req.Groups {
 		berr := coordinators[group]
-		var ke *kerr.Error
+		ke, isKerr := errors.AsType[*kerr.Error](berr.err)
 		switch {
 		case berr.err == nil:
 			brokerReq := brokerReqs[berr.b.meta.NodeID]
@@ -5534,7 +5751,7 @@ func (cl *consumerGroupDescribeSharder) shard(ctx context.Context, kreq kmsg.Req
 				brokerReqs[berr.b.meta.NodeID] = brokerReq
 			}
 			brokerReq.Groups = append(brokerReq.Groups, group)
-		case errors.As(berr.err, &ke):
+		case isKerr:
 			kerrs[ke] = append(kerrs[ke], group)
 		default:
 			unkerrs = append(unkerrs, unkerr{berr.err, group})
@@ -5562,7 +5779,7 @@ func (cl *consumerGroupDescribeSharder) shard(ctx context.Context, kreq kmsg.Req
 	return issues, true, nil // reshardable to load correct coordinators
 }
 
-func (cl *consumerGroupDescribeSharder) onResp(_ kmsg.Request, kresp kmsg.Response) error {
+func (cl *consumerGroupDescribeSharder) onResp(_ context.Context, _ kmsg.Request, kresp kmsg.Response) error {
 	resp := kresp.(*kmsg.ConsumerGroupDescribeResponse)
 	var retErr error
 	for i := range resp.Groups {
@@ -5607,7 +5824,7 @@ func (cl *shareGroupDescribeSharder) shard(ctx context.Context, kreq kmsg.Reques
 	}
 	for _, groupID := range req.GroupIDs {
 		berr := coordinators[groupID]
-		var ke *kerr.Error
+		ke, isKerr := errors.AsType[*kerr.Error](berr.err)
 		switch {
 		case berr.err == nil:
 			brokerReq := brokerReqs[berr.b.meta.NodeID]
@@ -5616,7 +5833,7 @@ func (cl *shareGroupDescribeSharder) shard(ctx context.Context, kreq kmsg.Reques
 				brokerReqs[berr.b.meta.NodeID] = brokerReq
 			}
 			brokerReq.GroupIDs = append(brokerReq.GroupIDs, groupID)
-		case errors.As(berr.err, &ke):
+		case isKerr:
 			kerrs[ke] = append(kerrs[ke], groupID)
 		default:
 			unkerrs = append(unkerrs, unkerr{berr.err, groupID})
@@ -5644,7 +5861,7 @@ func (cl *shareGroupDescribeSharder) shard(ctx context.Context, kreq kmsg.Reques
 	return issues, true, nil // reshardable to load correct coordinators
 }
 
-func (cl *shareGroupDescribeSharder) onResp(_ kmsg.Request, kresp kmsg.Response) error {
+func (cl *shareGroupDescribeSharder) onResp(_ context.Context, _ kmsg.Request, kresp kmsg.Response) error {
 	resp := kresp.(*kmsg.ShareGroupDescribeResponse)
 	var retErr error
 	for i := range resp.Groups {
@@ -5692,7 +5909,7 @@ func (cl *describeShareGroupOffsetsSharder) shard(ctx context.Context, kreq kmsg
 	}
 	for _, g := range req.Groups {
 		berr := coordinators[g.GroupID]
-		var ke *kerr.Error
+		ke, isKerr := errors.AsType[*kerr.Error](berr.err)
 		switch {
 		case berr.err == nil:
 			brokerReq := brokerReqs[berr.b.meta.NodeID]
@@ -5701,7 +5918,7 @@ func (cl *describeShareGroupOffsetsSharder) shard(ctx context.Context, kreq kmsg
 				brokerReqs[berr.b.meta.NodeID] = brokerReq
 			}
 			brokerReq.Groups = append(brokerReq.Groups, g)
-		case errors.As(berr.err, &ke):
+		case isKerr:
 			kerrs[ke] = append(kerrs[ke], g)
 		default:
 			unkerrs = append(unkerrs, unkerr{berr.err, g.GroupID})
@@ -5729,7 +5946,7 @@ func (cl *describeShareGroupOffsetsSharder) shard(ctx context.Context, kreq kmsg
 	return issues, true, nil // reshardable to load correct coordinators
 }
 
-func (cl *describeShareGroupOffsetsSharder) onResp(_ kmsg.Request, kresp kmsg.Response) error {
+func (cl *describeShareGroupOffsetsSharder) onResp(_ context.Context, _ kmsg.Request, kresp kmsg.Response) error {
 	resp := kresp.(*kmsg.DescribeShareGroupOffsetsResponse)
 	var retErr error
 	for i := range resp.Groups {

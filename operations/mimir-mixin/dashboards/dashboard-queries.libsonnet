@@ -122,7 +122,6 @@ local utils = import 'mixin-utils/utils.libsonnet';
       readGRPCIngesterRoute: $.queries.read_grpc_ingester_route,
       readGRPCStoreGatewayRoute: $.queries.read_grpc_store_gateway_route,
       rulerQueryFrontendRoutesRegex: $.queries.ruler_query_frontend_routes_regex,
-      usageTrackerTrackSeriesRoutesRegex: $.queries.usage_tracker_track_series_routes_regex,
       usageTrackerTrackSeriesBatchRoutesRegex: $.queries.usage_tracker_track_series_batch_routes_regex,
       usageTrackerGetUsersCloseToLimitRoutesRegex: $.queries.usage_tracker_get_users_close_to_limit_routes_regex,
       perClusterLabel: $._config.per_cluster_label,
@@ -148,7 +147,6 @@ local utils = import 'mixin-utils/utils.libsonnet';
     alertmanager_grpc_routes_regex: '/alertmanagerpb.Alertmanager/HandleRequest',
     // Both support gRPC and HTTP requests. HTTP request is used when rule evaluation query requests go through the query-tee.
     ruler_query_frontend_routes_regex: '/httpgrpc.HTTP/Handle|.*api_v1_query',
-    usage_tracker_track_series_routes_regex: '/usagetrackerpb.UsageTracker/TrackSeries',
     usage_tracker_track_series_batch_routes_regex: '/usagetrackerpb.UsageTracker/TrackSeriesBatch',
     usage_tracker_get_users_close_to_limit_routes_regex: '/usagetrackerpb.UsageTracker/GetUsersCloseToLimit',
 
@@ -184,8 +182,6 @@ local utils = import 'mixin-utils/utils.libsonnet';
       local p = self,
       clientRequestsPerSecondMetric: 'cortex_usage_tracker_client_track_series_duration_seconds',
       requestsPerSecondMetric: $.queries.requests_per_second_metric,
-      trackSeriesRequestsPerSecondRouteRegex: '%(usageTrackerTrackSeriesRoutesRegex)s' % variables,
-      trackSeriesRequestsPerSecondSelector: '%(usageTrackerMatcher)s, route=~"%(usageTrackerTrackSeriesRoutesRegex)s"' % variables,
       trackSeriesBatchRequestsPerSecondRouteRegex: '%(usageTrackerTrackSeriesBatchRoutesRegex)s' % variables,
       trackSeriesBatchRequestsPerSecondSelector: '%(usageTrackerMatcher)s, route=~"%(usageTrackerTrackSeriesBatchRoutesRegex)s"' % variables,
       getUsersCloseToLimitRequestsPerSecondRouteRegex: '%(usageTrackerGetUsersCloseToLimitRoutesRegex)s' % variables,
@@ -216,6 +212,7 @@ local utils = import 'mixin-utils/utils.libsonnet';
         { name: 'searchMetricNames', displayName: '"search metric names" queries', route: '/api/v1/search/metric_names', routeLabel: '_api_v1_search_metric_names' },
         { name: 'searchLabelNames', displayName: '"search label names" queries', route: '/api/v1/search/label_names', routeLabel: '_api_v1_search_label_names' },
         { name: 'searchLabelValues', displayName: '"search label values" queries', route: '/api/v1/search/label_values', routeLabel: '_api_v1_search_label_values' },
+        { name: 'searchMetadata', displayName: '"search metadata" queries', route: '/api/v1/search/metadata', routeLabel: '_api_v1_search_metadata' },
       ],
       local overviewRoutesRegex = '(prometheus|api_prom)(%s)' % std.join('|', [r.routeLabel for r in overviewRoutes]),
       overviewRoutesOverrides: [

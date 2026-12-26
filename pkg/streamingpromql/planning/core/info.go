@@ -4,6 +4,7 @@ package core
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
@@ -19,6 +20,7 @@ import (
 
 //node:generate
 type DataLabelSelector struct {
+	NodeIdentifier
 	*DataLabelSelectorDetails
 }
 
@@ -152,13 +154,24 @@ func (t *DataLabelSelector) MinimumRequiredPlanVersion(types.QueryTimeRange) (pl
 
 func MaterializeDataLabelSelector(_ context.Context, t *DataLabelSelector, _ *planning.Materializer, timeRange types.QueryTimeRange, params *planning.OperatorParameters) (planning.OperatorFactory, error) {
 	selector := &selectors.Selector{
-		Queryable:                params.Queryable,
-		TimeRange:                timeRange,
-		LookbackDelta:            params.QueryParameters.LookbackDelta,
-		Matchers:                 LabelMatchersToOperatorType(t.Matchers),
-		EagerLoad:                params.EagerLoadSelectors,
+		Queryable:     params.Queryable,
+		TimeRange:     timeRange,
+		LookbackDelta: params.QueryParameters.LookbackDelta,
+		Matchers:      LabelMatchersToOperatorType(t.Matchers),
+		// Never eagerly load the data label selector during Prepare(): InfoFunction.SeriesMetadata()
+		// supplies runtime matchers (identifying labels from the first argument and the synthetic
+		// __name__=~".+_info" matcher for negative-only __name__ selectors) and skips the query
+		// entirely when no inner series can be enriched.
+		EagerLoad:                false,
 		ExpressionPosition:       t.GetExpressionPosition().ToPrometheusType(),
 		MemoryConsumptionTracker: params.MemoryConsumptionTracker,
+	}
+
+	// Only collect per-node stats if we've been asked to explain the cost of the query,
+	// otherwise pass a node ID of 0 which disables collecting per-node stats.
+	var planningNodeId int64
+	if slices.Contains(params.QueryParameters.Explain, types.EXPLAIN_VALUE_COST) {
+		planningNodeId = t.GetNodeId()
 	}
 
 	vectorSelector := selectors.NewInstantVectorSelector(
@@ -166,6 +179,7 @@ func MaterializeDataLabelSelector(_ context.Context, t *DataLabelSelector, _ *pl
 		params.MemoryConsumptionTracker,
 		false, // returnSampleTimestamps
 		true,  // returnSampleTimestampsPreserveHistograms
+		planningNodeId,
 	)
 
 	return planning.NewSingleUseOperatorFactory(&functions.DataLabelSelector{InstantVectorSelector: vectorSelector}), nil

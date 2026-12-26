@@ -12,6 +12,7 @@ import (
 
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
+	"github.com/grafana/mimir/pkg/storage/cost"
 )
 
 // ProfilingWrapper is a wrapper around Ingester that adds tenant ID to pprof labels.
@@ -70,6 +71,15 @@ func (s searchLabelValuesStream) Context() context.Context {
 	return s.ctx
 }
 
+type searchMetricsMetadataStream struct {
+	ctx context.Context
+	client.Ingester_SearchMetricsMetadataServer
+}
+
+func (s searchMetricsMetadataStream) Context() context.Context {
+	return s.ctx
+}
+
 type queryStreamStream struct {
 	ctx context.Context
 	client.Ingester_QueryStreamServer
@@ -124,6 +134,17 @@ func (i *ProfilingWrapper) QueryStream(request *client.QueryRequest, server clie
 	}
 
 	return i.ing.QueryStream(request, server)
+}
+
+func (i *ProfilingWrapper) SampleQueryCost(ctx context.Context, req *cost.SamplingRequest) (*cost.SamplingResponse, error) {
+	if isTraceSampled(ctx) {
+		userID, _ := tenant.TenantID(ctx)
+		defer pprof.SetGoroutineLabels(ctx)
+		ctx = pprof.WithLabels(ctx, pprof.Labels("userID", userID))
+		pprof.SetGoroutineLabels(ctx)
+	}
+
+	return i.ing.SampleQueryCost(ctx, req)
 }
 
 func (i *ProfilingWrapper) QueryExemplars(ctx context.Context, request *client.ExemplarQueryRequest) (*client.ExemplarQueryResponse, error) {
@@ -280,6 +301,20 @@ func (i *ProfilingWrapper) SearchLabelValues(request *client.SearchLabelValuesRe
 	return i.ing.SearchLabelValues(request, server)
 }
 
+func (i *ProfilingWrapper) SearchMetricsMetadata(request *client.SearchMetricsMetadataRequest, server client.Ingester_SearchMetricsMetadataServer) error {
+	ctx := server.Context()
+	if isTraceSampled(ctx) {
+		userID, _ := tenant.TenantID(ctx)
+		labels := pprof.Labels("userID", userID)
+		defer pprof.SetGoroutineLabels(ctx)
+		ctx = pprof.WithLabels(ctx, labels)
+		pprof.SetGoroutineLabels(ctx)
+		server = searchMetricsMetadataStream{ctx, server}
+	}
+
+	return i.ing.SearchMetricsMetadata(request, server)
+}
+
 func (i *ProfilingWrapper) FlushHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if isTraceSampled(ctx) {
@@ -404,4 +439,32 @@ func (i *ProfilingWrapper) TenantTSDBHandler(w http.ResponseWriter, r *http.Requ
 	}
 
 	i.ing.TenantTSDBHandler(w, r)
+}
+
+func (i *ProfilingWrapper) LabelChurnHandler(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if isTraceSampled(ctx) {
+		userID, _ := tenant.TenantID(ctx)
+		labels := pprof.Labels("userID", userID)
+		defer pprof.SetGoroutineLabels(ctx)
+		ctx = pprof.WithLabels(ctx, labels)
+		pprof.SetGoroutineLabels(ctx)
+		r = r.WithContext(ctx)
+	}
+
+	i.ing.LabelChurnHandler(w, r)
+}
+
+func (i *ProfilingWrapper) LabelChurnPageHandler(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if isTraceSampled(ctx) {
+		userID, _ := tenant.TenantID(ctx)
+		labels := pprof.Labels("userID", userID)
+		defer pprof.SetGoroutineLabels(ctx)
+		ctx = pprof.WithLabels(ctx, labels)
+		pprof.SetGoroutineLabels(ctx)
+		r = r.WithContext(ctx)
+	}
+
+	i.ing.LabelChurnPageHandler(w, r)
 }

@@ -20,7 +20,6 @@ import (
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
-	"github.com/twmb/franz-go/pkg/kversion"
 	"github.com/twmb/franz-go/pkg/sasl"
 	awssasl "github.com/twmb/franz-go/pkg/sasl/aws"
 	"github.com/twmb/franz-go/pkg/sasl/oauth"
@@ -147,10 +146,7 @@ func commonKafkaClientOptions(cfg KafkaConfig, metrics *kprom.Metrics, logger lo
 		kgo.SeedBrokers(cfg.Address...),
 		kgo.DialTimeout(cfg.DialTimeout),
 
-		// Mimir 3.1 and earlier doesn't fully support the newest Kafka protocols, resulting in failures to commit the offsets.
-		// As a workaround, we cap the maximum Kafka protocol version to negotiate with the broker to the older one.
-		// Ref to https://github.com/grafana/mimir/issues/15319
-		kgo.MaxVersions(kversion.V3_9_0()),
+		kgo.MaxVersions(kafkaMaxVersions(cfg.APIVersionsMaxVersion)),
 
 		// A cluster metadata update is a request sent to a broker and getting back the map of partitions and
 		// the leader broker for each partition. The cluster metadata can be updated (a) periodically or
@@ -394,6 +390,17 @@ func (w *resultPromise[T]) wait(ctx context.Context) (T, error) {
 	case <-w.done:
 		return w.resultValue, w.resultErr
 	}
+}
+
+// NewOffsetsAdminClient returns a kadm client for listing offsets.
+// kadm puts its timeout (15s by default) in ListOffsets requests, and franz-go >= 1.22 waits
+// RequestTimeoutOverhead plus that timeout for the response. Kafka only reads it from ListOffsets v10,
+// above the versions we negotiate, so 0 keeps the pre-1.22 wait of RequestTimeoutOverhead.
+// Don't use it for requests that need that timeout, such as CreateTopics.
+func NewOffsetsAdminClient(cl *kgo.Client) *kadm.Client {
+	adm := kadm.NewClient(cl)
+	adm.SetTimeoutMillis(0)
+	return adm
 }
 
 // CreateTopics creates the given topics in the Kafka cluster. A topic that already exists is treated as

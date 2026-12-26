@@ -46,7 +46,8 @@ const (
 
 var (
 	// Validation errors.
-	errInvalidTenantShardSize = errors.New("invalid tenant shard size, the value must be greater or equal to 0")
+	errInvalidTenantShardSize              = errors.New("shard size value must be greater or equal to 0")
+	errTenantShardSizeWithShardSizePerZone = errors.New("tenant shard size must be 0 when tenant shard size per zone is set")
 )
 
 var tracer = otel.Tracer("pkg/storegateway")
@@ -79,7 +80,17 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 // Validate the Config.
 func (cfg *Config) Validate(limits validation.Limits, compartmentsCfg compartments.Config) error {
 	if limits.StoreGatewayTenantShardSize < 0 {
-		return errInvalidTenantShardSize
+		return fmt.Errorf("invalid tenant shard size: %w", errInvalidTenantShardSize)
+	}
+	if limits.StoreGatewayTenantShardSizePerZone < 0 {
+		return fmt.Errorf("invalid tenant shard size per zone: %w", errInvalidTenantShardSize)
+	}
+	// When shard size per-zone and shard size should not be set at the same time.
+	// This is to avoid a situation, when a tenant has an override that sets per-zone shard size set to 0, but, for backwards compatibility,
+	// store-gateway interpreters this as an unset value, and falls back to the global shard size.
+	// We can remove this logic, after we deprecate and remove global (non-per-zone) shard size.
+	if limits.StoreGatewayTenantShardSizePerZone > 0 && limits.StoreGatewayTenantShardSize > 0 {
+		return errTenantShardSizeWithShardSizePerZone
 	}
 
 	if err := cfg.DynamicReplication.Validate(); err != nil {
@@ -187,8 +198,8 @@ func newStoreGateway(gatewayCfg Config, storageCfg mimir_tsdb.BlocksStorageConfi
 	// With compartments enabled the store-gateway registers into its read compartment's own ring.
 	ringName, ringKey := RingNameForServer, RingKey
 	if gatewayCfg.Compartments.Enabled {
-		ringName = compartments.WithReadCompartmentSuffix(RingNameForServer, gatewayCfg.ReadCompartmentID)
-		ringKey = compartments.WithReadCompartmentSuffix(RingKey, gatewayCfg.ReadCompartmentID)
+		ringName = gatewayCfg.Compartments.ReadCompartmentName(RingNameForServer, gatewayCfg.ReadCompartmentID)
+		ringKey = gatewayCfg.Compartments.ReadCompartmentName(RingKey, gatewayCfg.ReadCompartmentID)
 	}
 
 	// Define lifecycler delegates in reverse order (last to be called defined first because they're
@@ -237,10 +248,7 @@ func newStoreGateway(gatewayCfg Config, storageCfg mimir_tsdb.BlocksStorageConfi
 	// unique ID. With compartments enabled the store-gateways of different read compartments read different
 	// buckets at identical object paths through a shared cache, so each is scoped to its read compartment or
 	// they collide.
-	cacheBucketID := ""
-	if gatewayCfg.Compartments.Enabled {
-		cacheBucketID = compartments.WithReadCompartmentSuffix("blocks", gatewayCfg.ReadCompartmentID)
-	}
+	cacheBucketID := gatewayCfg.Compartments.BlocksCacheBucketID(gatewayCfg.ReadCompartmentID)
 
 	g.stores, err = NewBucketStores(storageCfg, cacheBucketID, shardingStrategy, bucketClient, allowedTenants, limits, logger, prometheus.WrapRegistererWith(prometheus.Labels{"component": "store-gateway"}, reg))
 	if err != nil {

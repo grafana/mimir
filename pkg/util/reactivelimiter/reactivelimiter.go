@@ -45,6 +45,9 @@ func (cfg *Config) Validate() error {
 	if cfg.MinLimitFactor < 1 {
 		return fmt.Errorf("min_limit_factor must be >= 1")
 	}
+	if cfg.RecentQuantile <= 0 || cfg.RecentQuantile >= 1 {
+		return fmt.Errorf("recent_quantile must be > 0 and < 1")
+	}
 	return nil
 }
 

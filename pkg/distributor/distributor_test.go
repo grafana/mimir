@@ -12,6 +12,8 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -73,6 +75,7 @@ import (
 	"github.com/grafana/mimir/pkg/util/extract"
 	"github.com/grafana/mimir/pkg/util/globalerror"
 	"github.com/grafana/mimir/pkg/util/limiter"
+	"github.com/grafana/mimir/pkg/util/retryafter"
 	util_test "github.com/grafana/mimir/pkg/util/test"
 	"github.com/grafana/mimir/pkg/util/testkafka"
 	"github.com/grafana/mimir/pkg/util/validation"
@@ -87,6 +90,7 @@ var (
 
 func TestConfig_Validate(t *testing.T) {
 	tests := map[string]struct {
+		initConfig func(*Config)
 		initLimits func(*validation.Limits)
 		expected   error
 	}{
@@ -106,6 +110,23 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expected: nil,
 		},
+		"should fail if the retry-after min backoff is greater than the max backoff": {
+			initConfig: func(cfg *Config) {
+				cfg.RetryConfig.MinBackoff = 10 * time.Second
+				cfg.RetryConfig.MaxBackoff = 5 * time.Second
+			},
+			initLimits: func(_ *validation.Limits) {},
+			expected:   retryafter.ErrMinBackoffAboveMaxBackoff,
+		},
+		"should fail if the retry-after min backoff is greater than the max backoff with the header disabled": {
+			initConfig: func(cfg *Config) {
+				cfg.RetryConfig.Enabled = false
+				cfg.RetryConfig.MinBackoff = 10 * time.Second
+				cfg.RetryConfig.MaxBackoff = 5 * time.Second
+			},
+			initLimits: func(_ *validation.Limits) {},
+			expected:   retryafter.ErrMinBackoffAboveMaxBackoff,
+		},
 	}
 
 	for testName, testData := range tests {
@@ -114,6 +135,9 @@ func TestConfig_Validate(t *testing.T) {
 			limits := validation.Limits{}
 			flagext.DefaultValues(&cfg, &limits)
 
+			if testData.initConfig != nil {
+				testData.initConfig(&cfg)
+			}
 			testData.initLimits(&limits)
 
 			assert.Equal(t, testData.expected, cfg.Validate(limits, compartments.Config{}))
@@ -1016,6 +1040,82 @@ func TestDistributor_PushHAInstances(t *testing.T) {
 	}
 }
 
+func TestDistributor_Push_RulerHADedupe(t *testing.T) {
+	const tenantID = "test"
+	const cluster = "cluster"
+	const electedReplica = "replica-b"
+	const previousReplica = "replica-a"
+
+	for _, tc := range []struct {
+		name            string
+		perSampleDedupe bool
+	}{
+		{name: "per-request deduplication"},
+		{name: "per-sample deduplication", perSampleDedupe: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limits := prepareDefaultLimits()
+			limits.AcceptHASamples = true
+			limits.HATrackerPerSampleDedupe = tc.perSampleDedupe
+			distributors, ingesters, _, _ := prepare(t, prepConfig{
+				numIngesters:      1,
+				happyIngesters:    1,
+				numDistributors:   1,
+				limits:            limits,
+				enableTracker:     true,
+				replicationFactor: 1,
+			})
+			d := distributors[0]
+			ctx := user.InjectOrgID(t.Context(), tenantID)
+
+			// Establish the election state after failover. The rule can still return
+			// a series with the previous replica's label alongside the current one.
+			now := time.Now()
+			require.NoError(t, d.HATracker.checkReplica(ctx, tenantID, cluster, electedReplica, now, now))
+
+			previousLabels := labelSetGenWithReplicaAndCluster(previousReplica, cluster)(0)
+			electedLabels := labelSetGenWithReplicaAndCluster(electedReplica, cluster)(0)
+			ruleLabels := [][]mimirpb.LabelAdapter{previousLabels, electedLabels}
+			sample := mimirpb.Sample{Value: 1, TimestampMs: now.UnixMilli()}
+			ruleWrite := mimirpb.ToWriteRequest(ruleLabels, []mimirpb.Sample{sample, sample}, nil, nil, mimirpb.RULE)
+
+			rulerCtx := metadata.NewIncomingContext(ctx, metadata.Pairs("client-id", "ruler"))
+			_, err := d.Push(rulerCtx, ruleWrite)
+			require.NoError(t, err)
+
+			replicaMismatch := newReplicasDidNotMatchError(previousReplica, electedReplica).Error()
+
+			// A non-rule gRPC write must deduplicate even when it carries the ruler marker.
+			apiWrite := mimirpb.ToWriteRequest(ruleLabels[:1], []mimirpb.Sample{sample}, nil, nil, mimirpb.API)
+			_, err = d.Push(rulerCtx, apiWrite)
+			checkGRPCError(t, status.New(codes.AlreadyExists, replicaMismatch), &mimirpb.ErrorDetails{Cause: mimirpb.ERROR_CAUSE_REPLICAS_DID_NOT_MATCH}, err)
+
+			// The HTTP path must still deduplicate even when the request carries a
+			// rule source in its body and a client ID in its headers.
+			remoteWrite := mimirpb.ToWriteRequest(ruleLabels[:1], []mimirpb.Sample{sample}, nil, nil, mimirpb.RULE)
+			defer mimirpb.ReuseSlice(remoteWrite.Timeseries)
+			body, err := remoteWrite.Marshal()
+			require.NoError(t, err)
+			httpReq := createRequest(t, body).WithContext(ctx)
+			httpReq.Header.Set("client-id", "ruler")
+			response := httptest.NewRecorder()
+			handler := Handler(100000, nil, nil, false, false, d.limits, retryafter.Config{}, d.PushWithMiddlewares, nil, log.NewNopLogger())
+			handler.ServeHTTP(response, httpReq)
+			require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
+			require.Contains(t, response.Body.String(), replicaMismatch)
+
+			series := ingesters[0].series()
+			require.Len(t, series, 2)
+			for _, seriesLabels := range ruleLabels {
+				stored, ok := series[mimirpb.ShardByAllLabelAdapters(tenantID, seriesLabels)]
+				require.True(t, ok, "rule labels missing from stored series: %v", seriesLabels)
+				require.Equal(t, seriesLabels, stored.Labels)
+				require.Equal(t, []mimirpb.Sample{sample}, stored.Samples)
+			}
+		})
+	}
+}
+
 func TestDistributor_PushQuery(t *testing.T) {
 	const metricName = "foo"
 	ctx := user.InjectOrgID(context.Background(), "user")
@@ -1669,10 +1769,12 @@ func TestDistributor_ValidateSeries(t *testing.T) {
 			require.Len(t, regs, 1)
 
 			cfg := newValidationConfig("user", "user", ds[0].limits)
-			now := mtime.Now()
+			validator := ds[0].newWriteRequestValidator("user", mtime.Now(), cfg, true, true, 0, 0)
 			for _, ts := range tc.req.Timeseries {
-				err := ds[0].validateSeries(now, &ts, "user", "test-group", cfg, true, true, 0, 0, nil)
-				require.NoError(t, err)
+				var res validationResult
+				validator.validateSeries(&res, &ts)
+				require.NoError(t, res.Error())
+				ds[0].sampleValidationMetrics.update(res.discardedSamplesByReason, "user", "test-group")
 			}
 
 			assert.Equal(t, tc.expectedSamples, tc.req.Timeseries)
@@ -1847,9 +1949,11 @@ func BenchmarkDistributor_SampleDuplicateTimestamp(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for n := 0; n < b.N; n++ {
+				validator := ds[0].newWriteRequestValidator("user", now, cfg, true, true, 0, 0)
 				for _, ts := range timeseries[n] {
-					err := ds[0].validateSeries(now, &ts, "user", "test-group", cfg, true, true, 0, 0, nil)
-					if err != nil {
+					var res validationResult
+					validator.validateSeries(&res, &ts)
+					if err := res.Error(); err != nil {
 						b.Fatal(err)
 					}
 				}
@@ -2091,9 +2195,11 @@ func TestDistributor_ExemplarValidation(t *testing.T) {
 			require.Len(t, regs, 1)
 
 			cfg := newValidationConfig("user", "user", ds[0].limits)
+			validator := ds[0].newWriteRequestValidator("user", now, cfg, false, false, tc.minExemplarTS, tc.maxExemplarTS)
 			for _, ts := range tc.req.Timeseries {
-				err := ds[0].validateSeries(now, &ts, "user", "test-group", cfg, false, false, tc.minExemplarTS, tc.maxExemplarTS, nil)
-				assert.NoError(t, err)
+				var res validationResult
+				validator.validateSeries(&res, &ts)
+				assert.NoError(t, res.Error())
 			}
 
 			assert.Equal(t, tc.expectedExemplars, tc.req.Timeseries)
@@ -2199,12 +2305,14 @@ func TestDistributor_HistogramReduction(t *testing.T) {
 			require.Len(t, regs, 1)
 
 			cfg := newValidationConfig("user", "user", ds[0].limits)
+			validator := ds[0].newWriteRequestValidator("user", now, cfg, false, false, 0, 0)
 			for _, ts := range tc.req.Timeseries {
-				err := ds[0].validateSeries(now, &ts, "user", "test-group", cfg, false, false, 0, 0, nil)
+				var res validationResult
+				validator.validateSeries(&res, &ts)
 				if tc.expectedError != nil {
-					require.ErrorAs(t, err, &tc.expectedError)
+					require.ErrorAs(t, res.Error(), &tc.expectedError)
 				} else {
-					assert.NoError(t, err)
+					assert.NoError(t, res.Error())
 				}
 			}
 			if tc.expectedError == nil {
@@ -5202,6 +5310,113 @@ func TestDistributor_LabelValuesCardinality_Limit(t *testing.T) {
 	}
 }
 
+func TestLabelValuesCardinalityConcurrentMap(t *testing.T) {
+	type response struct {
+		set    int
+		zone   string
+		counts map[string]map[string]uint64
+	}
+
+	tests := map[string]struct {
+		sets        int
+		responses   []response
+		approximate func(map[string]uint64) uint64
+		expected    map[string]map[string]uint64
+	}{
+		"zones that disagree, values returned by only one zone, and partitions without a value": {
+			sets: 3,
+			responses: []response{
+				{set: 0, zone: "zone-a", counts: map[string]map[string]uint64{"pod": {"x": 10, "y": 5}}},
+				{set: 0, zone: "zone-b", counts: map[string]map[string]uint64{"pod": {"x": 12, "z": 7}}},
+				{set: 1, zone: "zone-a", counts: map[string]map[string]uint64{"pod": {"x": 4}, "job": {"api": 2}}},
+				// Partition 2 returns nothing.
+			},
+			approximate: maxFromZones[uint64],
+			expected:    map[string]map[string]uint64{"pod": {"x": 16, "y": 5, "z": 7}, "job": {"api": 2}},
+		},
+		"three zones answering for one partition": {
+			sets: 1,
+			responses: []response{
+				{set: 0, zone: "zone-a", counts: map[string]map[string]uint64{"pod": {"x": 1}}},
+				{set: 0, zone: "zone-b", counts: map[string]map[string]uint64{"pod": {"x": 3}}},
+				{set: 0, zone: "zone-c", counts: map[string]map[string]uint64{"pod": {"x": 2, "y": 1}}},
+			},
+			approximate: maxFromZones[uint64],
+			expected:    map[string]map[string]uint64{"pod": {"x": 3, "y": 1}},
+		},
+		"single zone without ingest storage, where every series is counted once per replica": {
+			sets: 1,
+			responses: []response{
+				{set: 0, zone: "zone-a", counts: map[string]map[string]uint64{"pod": {"x": 2}}},
+				{set: 0, zone: "zone-a", counts: map[string]map[string]uint64{"pod": {"x": 2}}},
+				{set: 0, zone: "zone-a", counts: map[string]map[string]uint64{"pod": {"x": 2, "y": 3}}},
+			},
+			approximate: func(countByZone map[string]uint64) uint64 { return approximateFromZones(1, 3, countByZone) },
+			expected:    map[string]map[string]uint64{"pod": {"x": 2, "y": 1}},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cm := newLabelValuesCardinalityConcurrentMap(tc.sets)
+			for _, r := range tc.responses {
+				message := &client.LabelValuesCardinalityResponse{}
+				for labelName, values := range r.counts {
+					message.Items = append(message.Items, &client.LabelValueSeriesCount{LabelName: labelName, LabelValueSeries: values})
+				}
+				cm.processMessage(r.set, r.zone, message)
+			}
+
+			actual := map[string]map[string]uint64{}
+			for _, item := range cm.toResponse(tc.approximate).Items {
+				actual[item.LabelName] = item.LabelValueSeries
+			}
+			require.Equal(t, tc.expected, actual)
+		})
+	}
+}
+
+// BenchmarkLabelValuesCardinalityConcurrentMap measures merging label values cardinality responses from
+// many replication sets, as with ingest storage, where each partition is its own replication set.
+// Label values either repeat across partitions (like "job") or are distinct to each partition (like "pod").
+func BenchmarkLabelValuesCardinalityConcurrentMap(b *testing.B) {
+	for _, replicationSets := range []int{350, 3500} {
+		for _, valuesPerSet := range []int{10, 100} {
+			for _, distinct := range []bool{false, true} {
+				b.Run(fmt.Sprintf("replication_sets=%d/values_per_set=%d/distinct=%t", replicationSets, valuesPerSet, distinct), func(b *testing.B) {
+					messages := make([]*client.LabelValuesCardinalityResponse, replicationSets)
+					for set := range messages {
+						counts := make(map[string]uint64, valuesPerSet)
+						for v := 0; v < valuesPerSet; v++ {
+							if distinct {
+								counts[fmt.Sprintf("value-%d-%d", set, v)] = 1
+							} else {
+								counts[fmt.Sprintf("value-%d", v)] = 1
+							}
+						}
+						messages[set] = &client.LabelValuesCardinalityResponse{
+							Items: []*client.LabelValueSeriesCount{{LabelName: "pod", LabelValueSeries: counts}},
+						}
+					}
+
+					b.ReportAllocs()
+					b.ResetTimer()
+					for n := 0; n < b.N; n++ {
+						cm := newLabelValuesCardinalityConcurrentMap(replicationSets)
+						for set, message := range messages {
+							cm.processMessage(set, "zone-a", message)
+						}
+						resp := cm.toResponse(maxFromZones[uint64])
+						if len(resp.Items) != 1 {
+							b.Fatalf("expected 1 label name, got %d", len(resp.Items))
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestDistributor_LabelValuesCardinality_Concurrency(t *testing.T) {
 	const numIngesters = 3
 
@@ -6161,6 +6376,9 @@ type prepConfig struct {
 	searchLabelNamesHook func(ingesterIdx int, req *client.SearchLabelNamesRequest) []*client.SearchResultBatch
 	// searchLabelValuesHook is the analogous hook for SearchLabelValues.
 	searchLabelValuesHook func(ingesterIdx int, req *client.SearchLabelValuesRequest) []*client.SearchResultBatch
+	// searchMetricsMetadataHook is the analogous hook for SearchMetricsMetadata.
+	// A non-nil error is returned by Recv after the batches, in place of io.EOF.
+	searchMetricsMetadataHook func(ingesterIdx int, req *client.SearchMetricsMetadataRequest) ([]*client.SearchResultBatch, error)
 
 	replicationFactor                  int
 	enableTracker                      bool
@@ -6338,6 +6556,13 @@ func prepareIngesterZone(t testing.TB, zone string, state ingesterZoneState, cfg
 			ingesterIdx := i
 			hook := cfg.searchLabelValuesHook
 			ingester.searchLabelValuesHook = func(req *client.SearchLabelValuesRequest) []*client.SearchResultBatch {
+				return hook(ingesterIdx, req)
+			}
+		}
+		if cfg.searchMetricsMetadataHook != nil {
+			ingesterIdx := i
+			hook := cfg.searchMetricsMetadataHook
+			ingester.searchMetricsMetadataHook = func(req *client.SearchMetricsMetadataRequest) ([]*client.SearchResultBatch, error) {
 				return hook(ingesterIdx, req)
 			}
 		}
@@ -6543,7 +6768,7 @@ func prepare(t testing.TB, cfg prepConfig) ([]*Distributor, []*mockIngester, []*
 		// Init the partition rings component used by the write path (1 ring when compartments are
 		// disabled, N when enabled).
 		var err error
-		partitionRings, err = ingest.NewPartitionRingWatchers(compartmentsEnabled, cfg.numCompartments, ingester.PartitionRingName, ingester.PartitionRingKey, partitionsStore, logger, nil)
+		partitionRings, err = ingest.NewPartitionRingWatchers(compartments.Config{Enabled: compartmentsEnabled, Read: compartments.ReadConfig{NumCompartments: cfg.numCompartments}}, ingester.PartitionRingName, ingester.PartitionRingKey, partitionsStore, nil, logger, nil)
 		require.NoError(t, err)
 		require.NoError(t, services.StartAndAwaitRunning(ctx, partitionRings))
 		t.Cleanup(func() {
@@ -7015,6 +7240,8 @@ type mockIngester struct {
 	searchLabelNamesHook func(req *client.SearchLabelNamesRequest) []*client.SearchResultBatch
 	// searchLabelValuesHook is the analogous hook for SearchLabelValues.
 	searchLabelValuesHook func(req *client.SearchLabelValuesRequest) []*client.SearchResultBatch
+	// searchMetricsMetadataHook is the analogous hook for SearchMetricsMetadata.
+	searchMetricsMetadataHook func(req *client.SearchMetricsMetadataRequest) ([]*client.SearchResultBatch, error)
 }
 
 func (i *mockIngester) registerBeforePushHook(fn func(ctx context.Context, req *mimirpb.WriteRequest) (*mimirpb.WriteResponse, error, bool)) {
@@ -7727,13 +7954,39 @@ func (i *mockIngester) SearchLabelValues(ctx context.Context, req *client.Search
 	return &mockSearchStream{batches: batches}, nil
 }
 
-// mockSearchStream satisfies both Ingester_SearchLabelNamesClient and
-// Ingester_SearchLabelValuesClient — both share the same Recv signature
-// and embed grpc.ClientStream.
+func (i *mockIngester) SearchMetricsMetadata(ctx context.Context, req *client.SearchMetricsMetadataRequest, _ ...grpc.CallOption) (client.Ingester_SearchMetricsMetadataClient, error) {
+	i.trackCall("SearchMetricsMetadata", ctx, req)
+
+	if err := i.enforceReadConsistency(ctx); err != nil {
+		return nil, err
+	}
+
+	i.Lock()
+	defer i.Unlock()
+
+	if !i.happy {
+		return nil, errFail
+	}
+
+	var (
+		batches []*client.SearchResultBatch
+		err     error
+	)
+	if i.searchMetricsMetadataHook != nil {
+		batches, err = i.searchMetricsMetadataHook(req)
+	}
+	return &mockSearchStream{batches: batches, err: err}, nil
+}
+
+// mockSearchStream satisfies Ingester_SearchLabelNamesClient,
+// Ingester_SearchLabelValuesClient and Ingester_SearchMetricsMetadataClient,
+// which share the same Recv signature and embed grpc.ClientStream.
 type mockSearchStream struct {
 	grpc.ClientStream
 	batches []*client.SearchResultBatch
 	i       int
+	// err is returned after the batches in place of io.EOF.
+	err error
 }
 
 func (*mockSearchStream) CloseSend() error {
@@ -7742,6 +7995,9 @@ func (*mockSearchStream) CloseSend() error {
 
 func (s *mockSearchStream) Recv() (*client.SearchResultBatch, error) {
 	if s.i >= len(s.batches) {
+		if s.err != nil {
+			return nil, s.err
+		}
 		return nil, io.EOF
 	}
 	batch := s.batches[s.i]
@@ -8279,17 +8535,17 @@ func TestDistributor_MetricsWithRequestModifications(t *testing.T) {
 				# TYPE cortex_distributor_received_native_histogram_buckets_total counter
 				cortex_distributor_received_native_histogram_buckets_total{user="%s"} %d
 	`, tenant, cfg.requestsIn, tenant, cfg.samplesIn, tenant, cfg.exemplarsIn, tenant, cfg.metadataIn, tenant, cfg.receivedRequests, tenant, cfg.receivedSamples, tenant, cfg.receivedExemplars, tenant, cfg.receivedMetadata, tenant, cfg.receivedNativeHistogramSamples, tenant, cfg.receivedNativeHistogramBuckets), []string{
-				"cortex_distributor_requests_in_total",
-				"cortex_distributor_samples_in_total",
-				"cortex_distributor_exemplars_in_total",
-				"cortex_distributor_metadata_in_total",
-				"cortex_distributor_received_requests_total",
-				"cortex_distributor_received_samples_total",
-				"cortex_distributor_received_exemplars_total",
-				"cortex_distributor_received_metadata_total",
-				"cortex_distributor_received_native_histogram_samples_total",
-				"cortex_distributor_received_native_histogram_buckets_total",
-			}
+			"cortex_distributor_requests_in_total",
+			"cortex_distributor_samples_in_total",
+			"cortex_distributor_exemplars_in_total",
+			"cortex_distributor_metadata_in_total",
+			"cortex_distributor_received_requests_total",
+			"cortex_distributor_received_samples_total",
+			"cortex_distributor_received_exemplars_total",
+			"cortex_distributor_received_metadata_total",
+			"cortex_distributor_received_native_histogram_samples_total",
+			"cortex_distributor_received_native_histogram_buckets_total",
+		}
 	}
 	uniqueMetricsGen := func(sampleIdx int) []mimirpb.LabelAdapter {
 		return []mimirpb.LabelAdapter{{Name: "__name__", Value: fmt.Sprintf("metric_%d", sampleIdx)}}

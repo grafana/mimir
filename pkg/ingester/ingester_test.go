@@ -28,9 +28,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/grafana/dskit/concurrency"
 	"github.com/grafana/dskit/flagext"
 	"github.com/grafana/dskit/grpcutil"
 	"github.com/grafana/dskit/kv"
@@ -185,6 +187,23 @@ func TestConfig_Validate(t *testing.T) {
 				cfg.ReadCompartmentID = 2
 			},
 			expectedError: "ingester read compartment ID 2 is out of range [0, 2)",
+		},
+		"positive max derived token partitions passes validation": {
+			setup: func(cfg *Config) {
+				cfg.IngesterPartitionRing.MaxDerivedTokenPartitions = 128
+			},
+		},
+		"negative max derived token partitions fails validation": {
+			setup: func(cfg *Config) {
+				cfg.IngesterPartitionRing.MaxDerivedTokenPartitions = -1
+			},
+			expectedError: "-ingester.partition-ring.max-derived-token-partitions must be between 0 and 2147483647, got -1",
+		},
+		"max derived token partitions above math.MaxInt32 fails validation": {
+			setup: func(cfg *Config) {
+				cfg.IngesterPartitionRing.MaxDerivedTokenPartitions = math.MaxInt32 + 1
+			},
+			expectedError: "-ingester.partition-ring.max-derived-token-partitions must be between 0 and 2147483647, got 2147483648",
 		},
 	}
 
@@ -498,6 +517,7 @@ func TestIngester_Push(t *testing.T) {
 		"cortex_ingester_active_native_histogram_buckets",
 		"cortex_ingester_tsdb_head_min_timestamp_seconds",
 		"cortex_ingester_tsdb_head_max_timestamp_seconds",
+		"cortex_ingester_series_with_floats_and_histograms_total",
 	}
 	userID := "test"
 	now := time.Now()
@@ -546,6 +566,10 @@ func TestIngester_Push(t *testing.T) {
 		nativeHistograms          bool
 		allowOOO                  bool
 		ignoreOOOExemplars        bool
+		pastGracePeriod           time.Duration
+		logMixedSeries            bool
+		errorSampleRate           int64
+		expectedLogs              []string
 	}{
 		"should succeed on valid series and metadata": {
 			reqs: []*mimirpb.WriteRequest{
@@ -2853,6 +2877,96 @@ func TestIngester_Push(t *testing.T) {
 				cortex_ingester_tsdb_head_max_timestamp_seconds 1575043.969
 			`,
 		},
+		"should count series that have both float samples and histograms": {
+			nativeHistograms: true,
+			logMixedSeries:   true,
+			errorSampleRate:  2,
+			// Only the first of the two series with both float samples and histograms is logged due to sampling.
+			expectedLogs: []string{
+				`level=info msg="series has both float samples and histograms" user=test series=test_1`,
+			},
+			reqs: []*mimirpb.WriteRequest{
+				{
+					Timeseries: []mimirpb.PreallocTimeseries{
+						{
+							TimeSeries: &mimirpb.TimeSeries{
+								Labels:     []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "test_1"}},
+								Samples:    []mimirpb.Sample{{Value: 1, TimestampMs: 1000}},
+								Histograms: []mimirpb.Histogram{mimirpb.FromHistogramToHistogramProto(2000, util_test.GenerateTestHistogram(1))},
+							},
+						},
+						{
+							TimeSeries: &mimirpb.TimeSeries{
+								Labels:  []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "test_2"}},
+								Samples: []mimirpb.Sample{{Value: 2, TimestampMs: 1000}},
+							},
+						},
+						{
+							TimeSeries: &mimirpb.TimeSeries{
+								Labels:     []mimirpb.LabelAdapter{{Name: model.MetricNameLabel, Value: "test_3"}},
+								Samples:    []mimirpb.Sample{{Value: 3, TimestampMs: 1000}},
+								Histograms: []mimirpb.Histogram{mimirpb.FromHistogramToHistogramProto(2000, util_test.GenerateTestHistogram(2))},
+							},
+						},
+					},
+				},
+			},
+			expectedErr: nil,
+			expectedIngested: model.Matrix{
+				&model.SampleStream{
+					Metric:     model.Metric{model.MetricNameLabel: "test_1"},
+					Values:     []model.SamplePair{{Value: 1, Timestamp: 1000}},
+					Histograms: []model.SampleHistogramPair{{Histogram: mimirpb.FromHistogramToPromHistogram(util_test.GenerateTestHistogram(1)), Timestamp: 2000}},
+				},
+				&model.SampleStream{
+					Metric: model.Metric{model.MetricNameLabel: "test_2"},
+					Values: []model.SamplePair{{Value: 2, Timestamp: 1000}},
+				},
+				&model.SampleStream{
+					Metric:     model.Metric{model.MetricNameLabel: "test_3"},
+					Values:     []model.SamplePair{{Value: 3, Timestamp: 1000}},
+					Histograms: []model.SampleHistogramPair{{Histogram: mimirpb.FromHistogramToPromHistogram(util_test.GenerateTestHistogram(2)), Timestamp: 2000}},
+				},
+			},
+			expectedMetrics: `
+				# HELP cortex_ingester_ingested_samples_total The total number of samples ingested per user.
+				# TYPE cortex_ingester_ingested_samples_total counter
+				cortex_ingester_ingested_samples_total{user="test"} 5
+				# HELP cortex_ingester_ingested_samples_failures_total The total number of samples that errored on ingestion per user.
+				# TYPE cortex_ingester_ingested_samples_failures_total counter
+				cortex_ingester_ingested_samples_failures_total{user="test"} 0
+				# HELP cortex_ingester_memory_users The current number of users in memory.
+				# TYPE cortex_ingester_memory_users gauge
+				cortex_ingester_memory_users 1
+				# HELP cortex_ingester_memory_series The current number of series in memory.
+				# TYPE cortex_ingester_memory_series gauge
+				cortex_ingester_memory_series 3
+				# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
+				# TYPE cortex_ingester_memory_series_created_total counter
+				cortex_ingester_memory_series_created_total{user="test"} 3
+				# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
+				# TYPE cortex_ingester_memory_series_removed_total counter
+				cortex_ingester_memory_series_removed_total{user="test"} 0
+				# HELP cortex_ingester_active_series Number of currently active series per user.
+				# TYPE cortex_ingester_active_series gauge
+				cortex_ingester_active_series{user="test"} 3
+				# HELP cortex_ingester_active_native_histogram_series Number of currently active native histogram series per user.
+				# TYPE cortex_ingester_active_native_histogram_series gauge
+				cortex_ingester_active_native_histogram_series{user="test"} 2
+				# HELP cortex_ingester_active_native_histogram_buckets Number of currently active native histogram buckets per user.
+				# TYPE cortex_ingester_active_native_histogram_buckets gauge
+				cortex_ingester_active_native_histogram_buckets{user="test"} 16
+				# HELP cortex_ingester_series_with_floats_and_histograms_total The total number of series in write requests that have both float samples and histograms per user.
+				# TYPE cortex_ingester_series_with_floats_and_histograms_total counter
+				cortex_ingester_series_with_floats_and_histograms_total{user="test"} 2
+				# HELP cortex_ingester_tsdb_head_min_timestamp_seconds Minimum timestamp of the head block across all tenants.
+				# TYPE cortex_ingester_tsdb_head_min_timestamp_seconds gauge
+				cortex_ingester_tsdb_head_min_timestamp_seconds 1
+				# HELP cortex_ingester_tsdb_head_max_timestamp_seconds Maximum timestamp of the head block across all tenants.
+				# TYPE cortex_ingester_tsdb_head_max_timestamp_seconds gauge
+				cortex_ingester_tsdb_head_max_timestamp_seconds 2
+			`,
+		},
 		"should soft fail on all samples with histograms out of bound in a write request": {
 			reqs: []*mimirpb.WriteRequest{
 				mimirpb.ToWriteRequest(
@@ -2907,6 +3021,9 @@ func TestIngester_Push(t *testing.T) {
 				# HELP cortex_ingester_tsdb_head_min_timestamp_seconds Minimum timestamp of the head block across all tenants.
 				# TYPE cortex_ingester_tsdb_head_min_timestamp_seconds gauge
 				cortex_ingester_tsdb_head_min_timestamp_seconds 1575043.969
+				# HELP cortex_ingester_series_with_floats_and_histograms_total The total number of series in write requests that have both float samples and histograms per user.
+				# TYPE cortex_ingester_series_with_floats_and_histograms_total counter
+				cortex_ingester_series_with_floats_and_histograms_total{user="test"} 1
 				# HELP cortex_ingester_tsdb_head_max_timestamp_seconds Maximum timestamp of the head block across all tenants.
 				# TYPE cortex_ingester_tsdb_head_max_timestamp_seconds gauge
 				cortex_ingester_tsdb_head_max_timestamp_seconds 1575043.969
@@ -2964,6 +3081,9 @@ func TestIngester_Push(t *testing.T) {
 				# HELP cortex_ingester_tsdb_head_min_timestamp_seconds Minimum timestamp of the head block across all tenants.
 				# TYPE cortex_ingester_tsdb_head_min_timestamp_seconds gauge
 				cortex_ingester_tsdb_head_min_timestamp_seconds 1575043.969
+				# HELP cortex_ingester_series_with_floats_and_histograms_total The total number of series in write requests that have both float samples and histograms per user.
+				# TYPE cortex_ingester_series_with_floats_and_histograms_total counter
+				cortex_ingester_series_with_floats_and_histograms_total{user="test"} 1
 				# HELP cortex_ingester_tsdb_head_max_timestamp_seconds Maximum timestamp of the head block across all tenants.
 				# TYPE cortex_ingester_tsdb_head_max_timestamp_seconds gauge
 				cortex_ingester_tsdb_head_max_timestamp_seconds 1575044.969
@@ -3222,6 +3342,167 @@ func TestIngester_Push(t *testing.T) {
 				# HELP cortex_ingester_ingested_exemplars_failures_total The total number of exemplars that errored on ingestion.
 				# TYPE cortex_ingester_ingested_exemplars_failures_total counter
 				cortex_ingester_ingested_exemplars_failures_total 1
+				# HELP cortex_ingester_tsdb_head_min_timestamp_seconds Minimum timestamp of the head block across all tenants.
+				# TYPE cortex_ingester_tsdb_head_min_timestamp_seconds gauge
+				cortex_ingester_tsdb_head_min_timestamp_seconds ` + fmt.Sprintf("%g", float64(now.UnixMilli())/1000) + `
+				# HELP cortex_ingester_tsdb_head_max_timestamp_seconds Maximum timestamp of the head block across all tenants.
+				# TYPE cortex_ingester_tsdb_head_max_timestamp_seconds gauge
+				cortex_ingester_tsdb_head_max_timestamp_seconds ` + fmt.Sprintf("%g", float64(now.UnixMilli())/1000) + `
+			`,
+		},
+		"should soft fail on the first failing exemplar of a series in request order": {
+			maxExemplars: 1,
+			reqs: []*mimirpb.WriteRequest{
+				{
+					Timeseries: []mimirpb.PreallocTimeseries{
+						{
+							TimeSeries: &mimirpb.TimeSeries{
+								Labels: metricLabelAdapters,
+								Samples: []mimirpb.Sample{
+									{Value: 1, TimestampMs: now.UnixMilli()}},
+								Exemplars: []mimirpb.Exemplar{
+									{Labels: []mimirpb.LabelAdapter{{Name: "traceID", Value: "111"}}, Value: 1, TimestampMs: now.UnixMilli()},
+									// Rejected by TSDB: the label set exceeds 128 runes.
+									{Labels: []mimirpb.LabelAdapter{{Name: "traceID", Value: strings.Repeat("a", 128)}}, Value: 2, TimestampMs: now.UnixMilli()},
+									{Labels: []mimirpb.LabelAdapter{{Name: "traceID", Value: "333"}}, Value: 3, TimestampMs: now.UnixMilli() + (86400 * 1000)},
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedErr: newErrorWithStatus(wrapOrAnnotateWithUser(newTSDBIngestExemplarErr(storage.ErrExemplarLabelLength, model.Time(now.UnixMilli()), metricLabelAdapters, []mimirpb.LabelAdapter{{Name: "traceID", Value: strings.Repeat("a", 128)}}), userID), codes.InvalidArgument),
+			expectedIngested: model.Matrix{
+				&model.SampleStream{
+					Metric: metricLabelSet,
+					Values: []model.SamplePair{
+						{Value: 1, Timestamp: model.Time(now.UnixMilli())},
+					},
+				},
+			},
+			expectedExemplarsIngested: []mimirpb.TimeSeries{
+				{
+					Labels: metricLabelAdapters,
+					Exemplars: []mimirpb.Exemplar{
+						{Labels: []mimirpb.LabelAdapter{{Name: "traceID", Value: "111"}}, TimestampMs: now.UnixMilli(), Value: 1},
+					},
+				},
+			},
+			additionalMetrics: []string{
+				"cortex_ingester_ingested_exemplars_total",
+				"cortex_ingester_ingested_exemplars_failures_total",
+			},
+			expectedMetrics: `
+				# HELP cortex_ingester_ingested_samples_total The total number of samples ingested per user.
+				# TYPE cortex_ingester_ingested_samples_total counter
+				cortex_ingester_ingested_samples_total{user="test"} 1
+				# HELP cortex_ingester_ingested_samples_failures_total The total number of samples that errored on ingestion per user.
+				# TYPE cortex_ingester_ingested_samples_failures_total counter
+				cortex_ingester_ingested_samples_failures_total{user="test"} 0
+				# HELP cortex_ingester_memory_users The current number of users in memory.
+				# TYPE cortex_ingester_memory_users gauge
+				cortex_ingester_memory_users 1
+				# HELP cortex_ingester_memory_series The current number of series in memory.
+				# TYPE cortex_ingester_memory_series gauge
+				cortex_ingester_memory_series 1
+				# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
+				# TYPE cortex_ingester_memory_series_created_total counter
+				cortex_ingester_memory_series_created_total{user="test"} 1
+				# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
+				# TYPE cortex_ingester_memory_series_removed_total counter
+				cortex_ingester_memory_series_removed_total{user="test"} 0
+				# HELP cortex_ingester_active_series Number of currently active series per user.
+				# TYPE cortex_ingester_active_series gauge
+				cortex_ingester_active_series{user="test"} 1
+				# HELP cortex_ingester_ingested_exemplars_total The total number of exemplars ingested.
+				# TYPE cortex_ingester_ingested_exemplars_total counter
+				cortex_ingester_ingested_exemplars_total 1
+				# HELP cortex_ingester_ingested_exemplars_failures_total The total number of exemplars that errored on ingestion.
+				# TYPE cortex_ingester_ingested_exemplars_failures_total counter
+				cortex_ingester_ingested_exemplars_failures_total 2
+				# HELP cortex_ingester_tsdb_head_min_timestamp_seconds Minimum timestamp of the head block across all tenants.
+				# TYPE cortex_ingester_tsdb_head_min_timestamp_seconds gauge
+				cortex_ingester_tsdb_head_min_timestamp_seconds ` + fmt.Sprintf("%g", float64(now.UnixMilli())/1000) + `
+				# HELP cortex_ingester_tsdb_head_max_timestamp_seconds Maximum timestamp of the head block across all tenants.
+				# TYPE cortex_ingester_tsdb_head_max_timestamp_seconds gauge
+				cortex_ingester_tsdb_head_max_timestamp_seconds ` + fmt.Sprintf("%g", float64(now.UnixMilli())/1000) + `
+			`,
+		},
+		// Only exemplars within the time range are appended, so the too-old one shifts every appended exemplar's
+		// position by one. Looking TSDB's errors up by request position would count the invalid exemplar as
+		// ingested and the valid one as failed. TSDB stores the same exemplars either way, so the counts catch it.
+		"should match TSDB's exemplar errors to their exemplars when an earlier exemplar is too far in the past": {
+			maxExemplars:    1,
+			pastGracePeriod: time.Hour,
+			reqs: []*mimirpb.WriteRequest{
+				{
+					Timeseries: []mimirpb.PreallocTimeseries{
+						{
+							TimeSeries: &mimirpb.TimeSeries{
+								Labels: metricLabelAdapters,
+								Samples: []mimirpb.Sample{
+									{Value: 1, TimestampMs: now.UnixMilli()}},
+								// Sorted by timestamp, as the distributor guarantees.
+								Exemplars: []mimirpb.Exemplar{
+									{Labels: []mimirpb.LabelAdapter{{Name: "traceID", Value: "111"}}, Value: 1, TimestampMs: now.Add(-2 * time.Hour).UnixMilli()},
+									// Rejected by TSDB: the label set exceeds 128 runes.
+									{Labels: []mimirpb.LabelAdapter{{Name: "traceID", Value: strings.Repeat("a", 128)}}, Value: 2, TimestampMs: now.UnixMilli()},
+									{Labels: []mimirpb.LabelAdapter{{Name: "traceID", Value: "333"}}, Value: 3, TimestampMs: now.UnixMilli()},
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedErr: newErrorWithStatus(wrapOrAnnotateWithUser(newExemplarTimestampTooFarInPastError(model.Time(now.Add(-2*time.Hour).UnixMilli()), metricLabelAdapters, []mimirpb.LabelAdapter{{Name: "traceID", Value: "111"}}), userID), codes.InvalidArgument),
+			expectedIngested: model.Matrix{
+				&model.SampleStream{
+					Metric: metricLabelSet,
+					Values: []model.SamplePair{
+						{Value: 1, Timestamp: model.Time(now.UnixMilli())},
+					},
+				},
+			},
+			expectedExemplarsIngested: []mimirpb.TimeSeries{
+				{
+					Labels: metricLabelAdapters,
+					Exemplars: []mimirpb.Exemplar{
+						{Labels: []mimirpb.LabelAdapter{{Name: "traceID", Value: "333"}}, TimestampMs: now.UnixMilli(), Value: 3},
+					},
+				},
+			},
+			additionalMetrics: []string{
+				"cortex_ingester_ingested_exemplars_total",
+				"cortex_ingester_ingested_exemplars_failures_total",
+			},
+			expectedMetrics: `
+				# HELP cortex_ingester_ingested_samples_total The total number of samples ingested per user.
+				# TYPE cortex_ingester_ingested_samples_total counter
+				cortex_ingester_ingested_samples_total{user="test"} 1
+				# HELP cortex_ingester_ingested_samples_failures_total The total number of samples that errored on ingestion per user.
+				# TYPE cortex_ingester_ingested_samples_failures_total counter
+				cortex_ingester_ingested_samples_failures_total{user="test"} 0
+				# HELP cortex_ingester_memory_users The current number of users in memory.
+				# TYPE cortex_ingester_memory_users gauge
+				cortex_ingester_memory_users 1
+				# HELP cortex_ingester_memory_series The current number of series in memory.
+				# TYPE cortex_ingester_memory_series gauge
+				cortex_ingester_memory_series 1
+				# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
+				# TYPE cortex_ingester_memory_series_created_total counter
+				cortex_ingester_memory_series_created_total{user="test"} 1
+				# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
+				# TYPE cortex_ingester_memory_series_removed_total counter
+				cortex_ingester_memory_series_removed_total{user="test"} 0
+				# HELP cortex_ingester_active_series Number of currently active series per user.
+				# TYPE cortex_ingester_active_series gauge
+				cortex_ingester_active_series{user="test"} 1
+				# HELP cortex_ingester_ingested_exemplars_total The total number of exemplars ingested.
+				# TYPE cortex_ingester_ingested_exemplars_total counter
+				cortex_ingester_ingested_exemplars_total 1
+				# HELP cortex_ingester_ingested_exemplars_failures_total The total number of exemplars that errored on ingestion.
+				# TYPE cortex_ingester_ingested_exemplars_failures_total counter
+				cortex_ingester_ingested_exemplars_failures_total 2
 				# HELP cortex_ingester_tsdb_head_min_timestamp_seconds Minimum timestamp of the head block across all tenants.
 				# TYPE cortex_ingester_tsdb_head_min_timestamp_seconds gauge
 				cortex_ingester_tsdb_head_min_timestamp_seconds ` + fmt.Sprintf("%g", float64(now.UnixMilli())/1000) + `
@@ -4346,12 +4627,17 @@ func TestIngester_Push(t *testing.T) {
 			cfg := defaultIngesterTestConfig(t)
 			cfg.IngesterRing.ReplicationFactor = 1
 			cfg.ActiveSeriesMetrics.Enabled = !testData.disableActiveSeries
+			cfg.LogSeriesWithFloatsAndHistograms = testData.logMixedSeries
+			if testData.errorSampleRate != 0 {
+				cfg.ErrorSampleRate = testData.errorSampleRate
+			}
 			limits := defaultLimitsTestConfig()
 			limits.MaxGlobalExemplarsPerUser = testData.maxExemplars
 			limits.MaxGlobalMetricsWithMetadataPerUser = testData.maxMetadataPerUser
 			limits.MaxGlobalMetadataPerMetric = testData.maxMetadataPerMetric
 			limits.NativeHistogramsIngestionEnabled = testData.nativeHistograms
 			limits.IgnoreOOOExemplars = testData.ignoreOOOExemplars
+			limits.PastGracePeriod = model.Duration(testData.pastGracePeriod)
 			var oooTimeWindow int64
 			if testData.allowOOO {
 				oooTimeWindow = int64(1 * time.Hour.Seconds())
@@ -4360,6 +4646,8 @@ func TestIngester_Push(t *testing.T) {
 
 			i, r, err := prepareIngesterWithBlocksStorageAndLimits(t, cfg, limits, nil, "", registry)
 			require.NoError(t, err)
+			logs := &concurrency.SyncBuffer{}
+			i.logger = util_log.MakeLeveledLogger(logs, "info")
 			startAndWaitHealthy(t, i, r)
 
 			ctx := user.InjectOrgID(context.Background(), userID)
@@ -4403,6 +4691,14 @@ func TestIngester_Push(t *testing.T) {
 				res = nil
 			}
 			require.Equal(t, testData.expectedIngested, res)
+
+			var mixedSeriesLogs []string
+			for _, line := range strings.Split(logs.String(), "\n") {
+				if strings.Contains(line, "series has both float samples and histograms") {
+					mixedSeriesLogs = append(mixedSeriesLogs, line)
+				}
+			}
+			require.Equal(t, testData.expectedLogs, mixedSeriesLogs)
 
 			// Read back samples to see what has been really ingested
 			exemplarRes, err := i.QueryExemplars(ctx, &client.ExemplarQueryRequest{
@@ -4753,6 +5049,51 @@ func BenchmarkIngesterPush(b *testing.B) {
 						}
 					}
 				})
+			}
+		})
+	}
+}
+
+// BenchmarkIngesterPushExemplars measures pushes where every series has exemplars.
+func BenchmarkIngesterPushExemplars(b *testing.B) {
+	for _, perSeries := range []int{1, 4} {
+		b.Run(fmt.Sprintf("exemplars per series=%d", perSeries), func(b *testing.B) {
+			ctx := user.InjectOrgID(b.Context(), userID)
+			limits := defaultLimitsTestConfig()
+			limits.MaxGlobalExemplarsPerUser = 1_000_000
+			overrides := validation.NewOverrides(limits, nil)
+			ingester, r, err := prepareIngesterWithBlockStorageOverridesAndCostAttribution(b, defaultIngesterTestConfig(b), overrides, nil, "", "", prometheus.NewRegistry(), nil)
+			require.NoError(b, err)
+			startAndWaitHealthy(b, ingester, r)
+
+			allLabels, _ := benchmarkData(1000)
+			req := &mimirpb.WriteRequest{Source: mimirpb.API}
+			for _, lbls := range allLabels {
+				exemplars := make([]mimirpb.Exemplar, perSeries)
+				for i := range exemplars {
+					exemplars[i] = mimirpb.Exemplar{Labels: []mimirpb.LabelAdapter{{Name: "traceID", Value: fmt.Sprintf("trace-%d", i)}}, Value: float64(i)}
+				}
+				req.Timeseries = append(req.Timeseries, mimirpb.PreallocTimeseries{TimeSeries: &mimirpb.TimeSeries{
+					Labels:    lbls,
+					Samples:   []mimirpb.Sample{{Value: 1}},
+					Exemplars: exemplars,
+				}})
+			}
+			startTime := util.TimeToMillis(time.Now())
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for iter := 0; iter < b.N; iter++ {
+				// Move samples and exemplars forward, so they're all accepted.
+				ts := startTime + int64(iter*perSeries)
+				for _, series := range req.Timeseries {
+					series.Samples[0].TimestampMs = ts
+					for i := range series.Exemplars {
+						series.Exemplars[i].TimestampMs = ts + int64(i)
+					}
+				}
+				// The no-op cleanup keeps the request, so it can be reused.
+				require.NoError(b, ingester.PushWithCleanup(ctx, req, func() {}))
 			}
 		})
 	}
@@ -5367,6 +5708,72 @@ func Test_Ingester_Query(t *testing.T) {
 			assert.ElementsMatch(t, testData.expected, res)
 		})
 	}
+}
+
+func TestIngester_ActiveSeriesDisabled(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.ActiveSeriesMetrics.Enabled = false
+	i := requireActiveIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), "test")
+	_, err := i.Push(ctx, mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "requests"), 1, 100000))
+	require.NoError(t, err)
+
+	db := i.getTSDB("test")
+	require.Equal(t, uint64(1), db.Head().NumSeries())
+	require.Zero(t, db.db.purgeAndCountActiveSeries(time.Now()))
+	stats, err := i.UserStats(ctx, &client.UserStatsRequest{CountMethod: client.ACTIVE})
+	require.NoError(t, err)
+	require.Zero(t, stats.NumSeries)
+}
+
+func TestIngester_ActiveSeriesQueriesAfterPurge(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.ActiveSeriesMetrics.Enabled = true
+	i := requireActiveIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), "test")
+	push := func(job string) {
+		t.Helper()
+		_, err := i.Push(ctx, mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "requests", "job", job), 1, 100000))
+		require.NoError(t, err)
+	}
+
+	push("expired")
+	db := i.getTSDB("test")
+	require.Zero(t, db.db.purgeAndCountActiveSeries(time.Now().Add(cfg.ActiveSeriesMetrics.IdleTimeout+time.Minute)))
+	push("active")
+	require.Equal(t, uint64(2), db.Head().NumSeries())
+
+	stats, err := i.UserStats(ctx, &client.UserStatsRequest{CountMethod: client.ACTIVE})
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), stats.NumSeries)
+
+	values := &mockLabelNamesAndValuesServer{context: ctx}
+	require.NoError(t, i.LabelNamesAndValues(&client.LabelNamesAndValuesRequest{CountMethod: client.ACTIVE}, values))
+	require.ElementsMatch(t, []*client.LabelValues{
+		{LabelName: model.MetricNameLabel, Values: []string{"requests"}},
+		{LabelName: "job", Values: []string{"active"}},
+	}, extractItemsWithSortedValues(values.SentResponses))
+
+	counts := &mockLabelValuesCardinalityServer{context: ctx}
+	require.NoError(t, i.LabelValuesCardinality(&client.LabelValuesCardinalityRequest{
+		CountMethod: client.ACTIVE, LabelNames: []string{"job"},
+	}, counts))
+	require.Len(t, counts.SentResponses, 1)
+	require.Equal(t, []*client.LabelValueSeriesCount{
+		{LabelName: "job", LabelValueSeries: map[string]uint64{"active": 1}},
+	}, counts.SentResponses[0].Items)
+}
+
+func TestIngester_LabelQueriesRejectUnknownCountMethod(t *testing.T) {
+	i := requireActiveIngesterWithBlocksStorage(t, defaultIngesterTestConfig(t), prometheus.NewRegistry())
+	ctx := user.InjectOrgID(t.Context(), userID)
+	_, err := i.Push(ctx, mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "requests"), 1, 100000))
+	require.NoError(t, err)
+	const unknown client.CountMethod = 99
+	err = i.LabelNamesAndValues(&client.LabelNamesAndValuesRequest{CountMethod: unknown}, &mockLabelNamesAndValuesServer{context: ctx})
+	require.ErrorContains(t, err, "unknown count method")
+	err = i.LabelValuesCardinality(&client.LabelValuesCardinalityRequest{CountMethod: unknown}, &mockLabelValuesCardinalityServer{context: ctx})
+	require.ErrorContains(t, err, "unknown count method")
 }
 
 func TestIngester_LabelNamesAndValues(t *testing.T) {
@@ -6290,13 +6697,15 @@ func TestIngester_QueryStream(t *testing.T) {
 		t.Cleanup(func() {
 			i.utilizationBasedLimiter = origLimiter
 		})
-		i.utilizationBasedLimiter = &fakeUtilizationBasedLimiter{limitingReason: "cpu"}
+		for _, reason := range []string{"cpu", "memory"} {
+			i.utilizationBasedLimiter = &fakeUtilizationBasedLimiter{limitingReason: reason}
 
-		_, err := i.StartReadRequest(context.Background())
-		stat, ok := grpcutil.ErrorToStatus(err)
-		require.True(t, ok)
-		require.Equal(t, codes.ResourceExhausted, stat.Code())
-		require.Equal(t, ingesterTooBusyMsg, stat.Message())
+			_, err := i.StartReadRequest(context.Background())
+			stat, ok := grpcutil.ErrorToStatus(err)
+			require.True(t, ok)
+			require.Equal(t, codes.ResourceExhausted, stat.Code())
+			require.Equal(t, ingesterTooBusyMsg, stat.Message())
+		}
 		verifyUtilizationLimitedRequestsMetric(t, registry)
 	})
 }
@@ -6739,7 +7148,9 @@ func writeRequestSingleSeries(lbls labels.Labels, samples []mimirpb.Sample) *mim
 
 	ts := mimirpb.TimeSeries{}
 	ts.Labels = mimirpb.FromLabelsToLabelAdapters(lbls)
-	ts.Samples = samples
+	// Clone the samples so that series built from the same input slice don't share a backing array:
+	// Push returns the series to a pool that keeps their slices for reuse.
+	ts.Samples = slices.Clone(samples)
 	req.Timeseries = append(req.Timeseries, mimirpb.PreallocTimeseries{TimeSeries: &ts})
 
 	return req
@@ -6918,6 +7329,167 @@ func mockWriteRequest(t testing.TB, lbls labels.Labels, value float64, timestamp
 	return req
 }
 
+func TestIngester_refreshHeadStatisticsForAllUsers(t *testing.T) {
+	const (
+		minSeriesForPlanning = 10
+		minSeriesChange      = 6
+		changeRatio          = 0.5
+		onlyChanged          = true
+	)
+
+	t.Run("change check uses the configured ratio and minimum change", func(t *testing.T) {
+		i, registry := prepareIngesterForHeadStatistics(t, minSeriesForPlanning, minSeriesChange, changeRatio, time.Hour, time.Hour)
+
+		pushHeadStatisticsSeries(t, i, "user-1", 0, 10)
+		db := i.getTSDB("user-1")
+		require.NotNil(t, db)
+		require.NoError(t, db.generateHeadStatistics())
+		require.Equal(t, uint64(10), db.headSeriesAtLastStatsCollection)
+
+		// 15 series, 5 more than at the last collection (0.5): reaches the ratio but not the minimum change, so no collection.
+		pushHeadStatisticsSeries(t, i, "user-1", 10, 15)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
+		assertHeadStatisticsChangeRefreshes(t, registry, 0)
+		require.Equal(t, uint64(10), db.headSeriesAtLastStatsCollection)
+
+		// 16 series, 6 more than at the last collection (0.6): reaches both, so the statistics are collected again.
+		pushHeadStatisticsSeries(t, i, "user-1", 15, 16)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
+		assertHeadStatisticsChangeRefreshes(t, registry, 1)
+		require.Equal(t, uint64(16), db.headSeriesAtLastStatsCollection)
+
+		// 23 series, 7 more than at the last collection (0.44): reaches the minimum change but not the ratio, so no collection.
+		pushHeadStatisticsSeries(t, i, "user-1", 16, 23)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
+		assertHeadStatisticsChangeRefreshes(t, registry, 1)
+		require.Equal(t, uint64(16), db.headSeriesAtLastStatsCollection)
+
+		// 24 series, 8 more than at the last collection (0.5): reaches both, so the statistics are collected again.
+		pushHeadStatisticsSeries(t, i, "user-1", 23, 24)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), onlyChanged)
+		assertHeadStatisticsChangeRefreshes(t, registry, 2)
+		require.Equal(t, uint64(24), db.headSeriesAtLastStatsCollection)
+	})
+
+	t.Run("periodic collection ignores the change check", func(t *testing.T) {
+		i, registry := prepareIngesterForHeadStatistics(t, minSeriesForPlanning, minSeriesChange, changeRatio, time.Hour, time.Hour)
+
+		pushHeadStatisticsSeries(t, i, "user-1", 0, 10)
+		db := i.getTSDB("user-1")
+		require.NotNil(t, db)
+		require.NoError(t, db.generateHeadStatistics())
+		require.Equal(t, uint64(10), db.headSeriesAtLastStatsCollection)
+
+		pushHeadStatisticsSeries(t, i, "user-1", 10, 11)
+		i.refreshHeadStatisticsForAllUsers(t.Context(), !onlyChanged)
+		assertHeadStatisticsChangeRefreshes(t, registry, 0)
+		require.Equal(t, uint64(11), db.headSeriesAtLastStatsCollection)
+	})
+}
+
+func TestShouldRefreshHeadStatistics(t *testing.T) {
+	tests := map[string]struct {
+		current              uint64
+		last                 uint64
+		minSeriesForPlanning uint64
+		minSeriesChange      uint64
+		ratio                float64
+		expected             bool
+	}{
+		"growth below ratio": {current: 29_999, last: 20_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+		"growth at ratio":    {current: 30_000, last: 20_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: true},
+		"no growth":          {current: 20_000, last: 20_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+		"shrink at ratio":    {current: 20_000, last: 30_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+
+		"growth from empty head, below min series for planning": {current: 9_999, last: 0, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+		"growth from empty head, at min series for planning":    {current: 10_000, last: 0, minSeriesForPlanning: 10_000, ratio: 0.5, expected: true},
+		"growth at ratio, below min series for planning":        {current: 9_999, last: 5_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+		"growth at ratio, at min series for planning":           {current: 10_000, last: 5_000, minSeriesForPlanning: 10_000, ratio: 0.5, expected: true},
+		"growth past min series for planning, below ratio":      {current: 10_099, last: 9_999, minSeriesForPlanning: 10_000, ratio: 0.5, expected: false},
+
+		"growth at ratio, below min series change": {current: 30_000, last: 20_000, minSeriesForPlanning: 10_000, minSeriesChange: 10_001, ratio: 0.5, expected: false},
+		"growth at ratio, at min series change":    {current: 30_000, last: 20_000, minSeriesForPlanning: 10_000, minSeriesChange: 10_000, ratio: 0.5, expected: true},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, shouldRefreshHeadStatistics(tc.current, tc.last, tc.minSeriesForPlanning, tc.minSeriesChange, tc.ratio))
+		})
+	}
+}
+
+func TestIngester_periodicHeadStatisticsCollection(t *testing.T) {
+	for name, tc := range map[string]struct {
+		changeCheckFrequency    time.Duration
+		expectedChangeRefreshes int
+	}{
+		"runs both on their own schedules":                           {changeCheckFrequency: 900 * time.Millisecond, expectedChangeRefreshes: 1},
+		"runs only the collection when the change check is disabled": {changeCheckFrequency: 0, expectedChangeRefreshes: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const (
+					minSeriesForPlanning = 5
+					changeRatio          = 0.5
+					collectionFrequency  = time.Second
+				)
+				i, registry := prepareIngesterForHeadStatistics(t, minSeriesForPlanning, 0, changeRatio, collectionFrequency, tc.changeCheckFrequency)
+
+				// 5 series cross the minimum, so the change check at 900ms collects the statistics again.
+				pushHeadStatisticsSeries(t, i, "user-1", 0, 5)
+				db := i.getTSDB("user-1")
+				require.NotNil(t, db)
+				time.Sleep(950 * time.Millisecond)
+				assertHeadStatisticsChangeRefreshes(t, registry, tc.expectedChangeRefreshes)
+
+				// 1 more series is below the ratio, so only the periodic collection at 1s sees 6 series.
+				pushHeadStatisticsSeries(t, i, "user-1", 5, 6)
+				time.Sleep(450 * time.Millisecond)
+				require.NoError(t, services.StopAndAwaitTerminated(t.Context(), i))
+
+				assertHeadStatisticsChangeRefreshes(t, registry, tc.expectedChangeRefreshes)
+				require.Equal(t, uint64(6), db.headSeriesAtLastStatsCollection)
+			})
+		})
+	}
+}
+
+func prepareIngesterForHeadStatistics(t *testing.T, minSeriesForPlanning, minSeriesChange uint64, changeRatio float64, collectionFrequency, changeCheckFrequency time.Duration) (*Ingester, *prometheus.Registry) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.Enabled = true
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.MinSeriesPerBlockForQueryPlanning = minSeriesForPlanning
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsCollectionFrequency = collectionFrequency
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsChangeCheckFrequency = changeCheckFrequency
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsChangeRatio = changeRatio
+	cfg.BlocksStorageConfig.TSDB.IndexLookupPlanning.StatisticsChangeMinSeries = minSeriesChange
+
+	registry := prometheus.NewPedanticRegistry()
+	i, r, err := prepareIngesterWithBlocksStorage(t, cfg, nil, registry)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+	return i, registry
+}
+
+func pushHeadStatisticsSeries(t testing.TB, i *Ingester, userID string, from, to int) {
+	ctx := user.InjectOrgID(t.Context(), userID)
+	for n := from; n < to; n++ {
+		lbls := labels.FromStrings(model.MetricNameLabel, "test_metric", "series", strconv.Itoa(n))
+		_, err := i.Push(ctx, mockWriteRequest(t, lbls, 1, int64(n)))
+		require.NoError(t, err)
+	}
+}
+
+func assertHeadStatisticsChangeRefreshes(t *testing.T, registry *prometheus.Registry, expected int) {
+	t.Helper()
+	const metricName = "cortex_ingester_head_statistics_change_refreshes_total"
+	expectedMetrics := fmt.Sprintf(`
+		# HELP %[1]s Total number of head statistics collections triggered by growth of the head series count.
+		# TYPE %[1]s counter
+		%[1]s %[2]d
+	`, metricName, expected)
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expectedMetrics), metricName))
+}
+
 func prepareHealthyIngester(b testing.TB, mutateLimits func(*validation.Limits)) *Ingester {
 	cfg := defaultIngesterTestConfig(b)
 	limits := defaultLimitsTestConfig()
@@ -7092,6 +7664,46 @@ func TestIngester_OpenExistingTSDBOnStartup(t *testing.T) {
 				require.Nil(t, i.getTSDB("user2"))
 			},
 		},
+		"should finish interrupted deletions and open the tenant's current TSDB": {
+			walReplayConcurrency: 10,
+			setup: func(t *testing.T, dir string) {
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "user0", "dummy"), 0o700))
+
+				// The missing WAL segment would prevent the old TSDB from opening.
+				walDir := filepath.Join(dir, "user0"+deletingTSDBDirSuffix, "wal")
+				require.NoError(t, os.MkdirAll(walDir, 0o700))
+				require.NoError(t, os.WriteFile(filepath.Join(walDir, "00000001"), nil, 0o600))
+				require.NoError(t, os.WriteFile(filepath.Join(walDir, "00000003"), nil, 0o600))
+				require.NoError(t, os.Mkdir(filepath.Join(dir, "user1"+deletingTSDBDirSuffix), 0o700))
+			},
+			check: func(t *testing.T, i *Ingester) {
+				require.Equal(t, []string{"user0"}, i.getTSDBUsers())
+				require.NoDirExists(t, i.cfg.BlocksStorageConfig.TSDB.BlocksDir("user0")+deletingTSDBDirSuffix)
+				require.NoDirExists(t, i.cfg.BlocksStorageConfig.TSDB.BlocksDir("user1")+deletingTSDBDirSuffix)
+			},
+		},
+		"should skip an unreadable TSDB directory pending deletion": {
+			walReplayConcurrency: 10,
+			setup: func(t *testing.T, dir string) {
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "user1", "dummy"), 0o700))
+
+				// An empty directory can be removed without reading it.
+				deletingDir := filepath.Join(dir, "user0"+deletingTSDBDirSuffix)
+				require.NoError(t, os.MkdirAll(filepath.Join(deletingDir, "wal"), 0o700))
+				require.NoError(t, os.Chmod(deletingDir, 0o000))
+				t.Cleanup(func() { require.NoError(t, os.Chmod(deletingDir, 0o700)) })
+
+				_, err := os.ReadDir(deletingDir)
+				if err == nil {
+					t.Skip("process can read directories with mode 0000")
+				}
+				require.ErrorIs(t, err, os.ErrPermission)
+			},
+			check: func(t *testing.T, i *Ingester) {
+				require.Equal(t, []string{"user1"}, i.getTSDBUsers())
+				require.DirExists(t, i.cfg.BlocksStorageConfig.TSDB.BlocksDir("user0")+deletingTSDBDirSuffix)
+			},
+		},
 		"should load all TSDBs on walReplayConcurrency < number of TSDBs": {
 			walReplayConcurrency: 2,
 			setup: func(t *testing.T, dir string) {
@@ -7242,7 +7854,7 @@ func TestIngester_OpenExistingTSDBOnStartup(t *testing.T) {
 }
 
 func getWALReplayConcurrencyFromTSDBHeadOptions(userTSDB *userTSDB) int {
-	head := reflect.ValueOf(userTSDB.db.Head()).Elem()
+	head := reflect.ValueOf(userTSDB.prometheusDB().Head()).Elem()
 	opts := head.FieldByName("opts").Elem()
 	walReplayConcurrency := opts.FieldByName("WALReplayConcurrency")
 	return int(walReplayConcurrency.Int())
@@ -7270,7 +7882,7 @@ func TestIngester_shipBlocks(t *testing.T) {
 		m.On("Sync", mock.Anything).Return(0, nil)
 		mocks = append(mocks, m)
 
-		userDB.shipper = m
+		userDB.prometheus().shipper = m
 	}
 
 	// Ship blocks and assert on the mocked shipper
@@ -7379,7 +7991,7 @@ func TestIngester_closeAndDeleteUserTSDBIfIdle_shouldNotCloseTSDBIfShippingIsInP
 
 	// Mock the shipper meta (no blocks).
 	db := i.getTSDB(userID)
-	require.NoError(t, writeShipperMetaFile(log.NewNopLogger(), db.db.Dir(), shipperMeta{
+	require.NoError(t, writeShipperMetaFile(log.NewNopLogger(), db.prometheusDB().Dir(), shipperMeta{
 		Version: shipperMetaVersion1,
 	}))
 
@@ -7477,6 +8089,44 @@ func TestIngester_idleCloseEmptyTSDB(t *testing.T) {
 	db, err = i.getOrCreateTSDB(userID)
 	require.NoError(t, err)
 	require.NotNil(t, db)
+}
+
+// TestIngester_createTSDB_BlockReloadInterval protects the per-tenant TSDB from reloading blocks and m-mapping
+// head chunks every second. Some TSDB versions, such as those vendored by Mimir 3.1 and 3.2, raise an unset
+// BlockReloadInterval to its 1s minimum instead of the 1m default, which multiplies the CPU spent in its
+// background loop by 60 for every tenant.
+func TestIngester_createTSDB_BlockReloadInterval(t *testing.T) {
+	// Run the ingester outside the synctest bubble, since its services' goroutines outlive the bubble.
+	// The bubble then holds only the goroutines of the TSDB under test.
+	reg := prometheus.NewPedanticRegistry()
+	i, r, err := prepareIngesterWithBlocksStorage(t, defaultIngesterTestConfig(t), nil, reg)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+
+	// The fake clock lets the TSDB background loop run for a full minute without the test waiting for it.
+	synctest.Test(t, func(t *testing.T) {
+		db, err := i.createTSDB(userID, 0)
+		require.NoError(t, err)
+		// Close inside the bubble, so the TSDB background loop exits before synctest.Test returns.
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+		reloads := func() float64 {
+			metrics, err := dskit_metrics.NewMetricFamilyMapFromGatherer(reg)
+			require.NoError(t, err)
+			return metrics.SumCounters("cortex_ingester_tsdb_reloads_total")
+		}
+		// Opening the TSDB reloads its blocks, so only count reloads after that.
+		initial := reloads()
+
+		time.Sleep(time.Minute - time.Second)
+		synctest.Wait()
+		require.Equal(t, initial, reloads(), "blocks must not be reloaded before a minute has passed")
+
+		// Make sure the test observes the background loop's reloads, so that the assertion above can't pass vacuously.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.Equal(t, initial+1, reloads(), "blocks must be reloaded once a minute has passed")
+	})
 }
 
 type uploaderMock struct {
@@ -7868,7 +8518,7 @@ func mockUserShipper(t *testing.T, i *Ingester) *uploaderMock {
 	require.NoError(t, err)
 	require.NotNil(t, userDB)
 
-	userDB.shipper = m
+	userDB.prometheus().shipper = m
 	return m
 }
 
@@ -8050,116 +8700,126 @@ func TestIngesterCompactIdleBlock(t *testing.T) {
 }
 
 func TestIngesterCompactAndCloseIdleTSDB(t *testing.T) {
-	cfg := defaultIngesterTestConfig(t)
-	cfg.BlocksStorageConfig.TSDB.ShipInterval = 1 * time.Second // Required to enable shipping.
-	cfg.BlocksStorageConfig.TSDB.ShipConcurrency = 1
-	cfg.BlocksStorageConfig.TSDB.HeadCompactionIdleTimeout = 1 * time.Second
-	cfg.BlocksStorageConfig.TSDB.HeadCompactionInterval = 100 * time.Millisecond
-	cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBTimeout = 1 * time.Second
-	cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBInterval = 100 * time.Millisecond
+	// The poll below waits for background loops that run on short intervals. Run in a synctest bubble, so that
+	// these loops run at exact times and the poll timeout is not affected by the load on the machine.
+	synctest.Test(t, func(t *testing.T) {
+		cfg := defaultIngesterTestConfig(t)
+		cfg.BlocksStorageConfig.TSDB.ShipInterval = 1 * time.Second // Required to enable shipping.
+		cfg.BlocksStorageConfig.TSDB.ShipConcurrency = 1
+		cfg.BlocksStorageConfig.TSDB.HeadCompactionIdleTimeout = 1 * time.Second
+		cfg.BlocksStorageConfig.TSDB.HeadCompactionInterval = 100 * time.Millisecond
+		cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBTimeout = 1 * time.Second
+		cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBInterval = 100 * time.Millisecond
 
-	reg := prometheus.NewRegistry()
+		// Disable the minimum delay between compaction iterations, otherwise it would dominate the small
+		// HeadCompactionInterval used above and the idle TSDB would be compacted only after at least 10s,
+		// leaving little margin before the poll below times out. The default 10s delay is only
+		// meaningful with production-sized intervals.
+		cfg.minCompactionLoopDelay = 0
 
-	// Create ingester
-	i, r, err := prepareIngesterWithBlocksStorage(t, cfg, nil, reg)
-	require.NoError(t, err)
-	startAndWaitHealthy(t, i, r)
+		reg := prometheus.NewRegistry()
 
-	pushSingleSampleWithMetadata(t, i)
-	i.updateActiveSeries(time.Now())
+		// Create ingester
+		i, r, err := prepareIngesterWithBlocksStorage(t, cfg, nil, reg)
+		require.NoError(t, err)
+		startAndWaitHealthy(t, i, r)
 
-	require.Equal(t, int64(1), i.seriesCount.Load())
+		pushSingleSampleWithMetadata(t, i)
+		i.updateActiveSeries(time.Now())
 
-	metricsToCheck := []string{"cortex_ingester_memory_series_created_total", "cortex_ingester_memory_series_removed_total", "cortex_ingester_memory_users", "cortex_ingester_active_series",
-		"cortex_ingester_memory_metadata", "cortex_ingester_memory_metadata_created_total", "cortex_ingester_memory_metadata_removed_total"}
+		require.Equal(t, int64(1), i.seriesCount.Load())
 
-	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
-		# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
-		# TYPE cortex_ingester_memory_series_created_total counter
-		cortex_ingester_memory_series_created_total{user="1"} 1
+		metricsToCheck := []string{"cortex_ingester_memory_series_created_total", "cortex_ingester_memory_series_removed_total", "cortex_ingester_memory_users", "cortex_ingester_active_series",
+			"cortex_ingester_memory_metadata", "cortex_ingester_memory_metadata_created_total", "cortex_ingester_memory_metadata_removed_total"}
 
-		# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
-		# TYPE cortex_ingester_memory_series_removed_total counter
-		cortex_ingester_memory_series_removed_total{user="1"} 0
+		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+			# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
+			# TYPE cortex_ingester_memory_series_created_total counter
+			cortex_ingester_memory_series_created_total{user="1"} 1
 
-		# HELP cortex_ingester_memory_users The current number of users in memory.
-		# TYPE cortex_ingester_memory_users gauge
-		cortex_ingester_memory_users 1
+			# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
+			# TYPE cortex_ingester_memory_series_removed_total counter
+			cortex_ingester_memory_series_removed_total{user="1"} 0
 
-		# HELP cortex_ingester_active_series Number of currently active series per user.
-		# TYPE cortex_ingester_active_series gauge
-		cortex_ingester_active_series{user="1"} 1
+			# HELP cortex_ingester_memory_users The current number of users in memory.
+			# TYPE cortex_ingester_memory_users gauge
+			cortex_ingester_memory_users 1
 
-		# HELP cortex_ingester_memory_metadata The current number of metadata in memory.
-		# TYPE cortex_ingester_memory_metadata gauge
-		cortex_ingester_memory_metadata 1
+			# HELP cortex_ingester_active_series Number of currently active series per user.
+			# TYPE cortex_ingester_active_series gauge
+			cortex_ingester_active_series{user="1"} 1
 
-		# HELP cortex_ingester_memory_metadata_created_total The total number of metadata that were created per user
-		# TYPE cortex_ingester_memory_metadata_created_total counter
-		cortex_ingester_memory_metadata_created_total{user="1"} 1
-    `), metricsToCheck...))
+			# HELP cortex_ingester_memory_metadata The current number of metadata in memory.
+			# TYPE cortex_ingester_memory_metadata gauge
+			cortex_ingester_memory_metadata 1
 
-	// Wait until TSDB has been closed and removed.
-	test.Poll(t, 20*time.Second, 0, func() interface{} {
-		i.tsdbsMtx.Lock()
-		defer i.tsdbsMtx.Unlock()
-		return len(i.tsdbs)
+			# HELP cortex_ingester_memory_metadata_created_total The total number of metadata that were created per user
+			# TYPE cortex_ingester_memory_metadata_created_total counter
+			cortex_ingester_memory_metadata_created_total{user="1"} 1
+	    `), metricsToCheck...))
+
+		// Wait until TSDB has been closed and removed.
+		test.Poll(t, 20*time.Second, 0, func() interface{} {
+			i.tsdbsMtx.Lock()
+			defer i.tsdbsMtx.Unlock()
+			return len(i.tsdbs)
+		})
+
+		require.Greater(t, testutil.ToFloat64(i.metrics.idleTsdbChecks.WithLabelValues(string(tsdbIdleClosed))), float64(0))
+		i.updateActiveSeries(time.Now())
+		require.Equal(t, int64(0), i.seriesCount.Load()) // Flushing removed all series from memory.
+
+		// Verify that user has disappeared from metrics.
+		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+			# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
+			# TYPE cortex_ingester_memory_series_created_total counter
+
+			# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
+			# TYPE cortex_ingester_memory_series_removed_total counter
+
+			# HELP cortex_ingester_memory_users The current number of users in memory.
+			# TYPE cortex_ingester_memory_users gauge
+			cortex_ingester_memory_users 0
+
+			# HELP cortex_ingester_active_series Number of currently active series per user.
+			# TYPE cortex_ingester_active_series gauge
+
+			# HELP cortex_ingester_memory_metadata The current number of metadata in memory.
+			# TYPE cortex_ingester_memory_metadata gauge
+			cortex_ingester_memory_metadata 0
+	    `), metricsToCheck...))
+
+		// Pushing another sample will recreate TSDB.
+		pushSingleSampleWithMetadata(t, i)
+		i.updateActiveSeries(time.Now())
+
+		// User is back.
+		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+			# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
+			# TYPE cortex_ingester_memory_series_created_total counter
+			cortex_ingester_memory_series_created_total{user="1"} 1
+
+			# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
+			# TYPE cortex_ingester_memory_series_removed_total counter
+			cortex_ingester_memory_series_removed_total{user="1"} 0
+
+			# HELP cortex_ingester_memory_users The current number of users in memory.
+			# TYPE cortex_ingester_memory_users gauge
+			cortex_ingester_memory_users 1
+
+			# HELP cortex_ingester_active_series Number of currently active series per user.
+			# TYPE cortex_ingester_active_series gauge
+			cortex_ingester_active_series{user="1"} 1
+
+			# HELP cortex_ingester_memory_metadata The current number of metadata in memory.
+			# TYPE cortex_ingester_memory_metadata gauge
+			cortex_ingester_memory_metadata 1
+
+			# HELP cortex_ingester_memory_metadata_created_total The total number of metadata that were created per user
+			# TYPE cortex_ingester_memory_metadata_created_total counter
+			cortex_ingester_memory_metadata_created_total{user="1"} 1
+	    `), metricsToCheck...))
 	})
-
-	require.Greater(t, testutil.ToFloat64(i.metrics.idleTsdbChecks.WithLabelValues(string(tsdbIdleClosed))), float64(0))
-	i.updateActiveSeries(time.Now())
-	require.Equal(t, int64(0), i.seriesCount.Load()) // Flushing removed all series from memory.
-
-	// Verify that user has disappeared from metrics.
-	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
-		# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
-		# TYPE cortex_ingester_memory_series_created_total counter
-
-		# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
-		# TYPE cortex_ingester_memory_series_removed_total counter
-
-		# HELP cortex_ingester_memory_users The current number of users in memory.
-		# TYPE cortex_ingester_memory_users gauge
-		cortex_ingester_memory_users 0
-
-		# HELP cortex_ingester_active_series Number of currently active series per user.
-		# TYPE cortex_ingester_active_series gauge
-
-		# HELP cortex_ingester_memory_metadata The current number of metadata in memory.
-		# TYPE cortex_ingester_memory_metadata gauge
-		cortex_ingester_memory_metadata 0
-    `), metricsToCheck...))
-
-	// Pushing another sample will recreate TSDB.
-	pushSingleSampleWithMetadata(t, i)
-	i.updateActiveSeries(time.Now())
-
-	// User is back.
-	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
-		# HELP cortex_ingester_memory_series_created_total The total number of series that were created per user.
-		# TYPE cortex_ingester_memory_series_created_total counter
-		cortex_ingester_memory_series_created_total{user="1"} 1
-
-		# HELP cortex_ingester_memory_series_removed_total The total number of series that were removed per user.
-		# TYPE cortex_ingester_memory_series_removed_total counter
-		cortex_ingester_memory_series_removed_total{user="1"} 0
-
-		# HELP cortex_ingester_memory_users The current number of users in memory.
-		# TYPE cortex_ingester_memory_users gauge
-		cortex_ingester_memory_users 1
-
-		# HELP cortex_ingester_active_series Number of currently active series per user.
-		# TYPE cortex_ingester_active_series gauge
-		cortex_ingester_active_series{user="1"} 1
-
-		# HELP cortex_ingester_memory_metadata The current number of metadata in memory.
-		# TYPE cortex_ingester_memory_metadata gauge
-		cortex_ingester_memory_metadata 1
-
-		# HELP cortex_ingester_memory_metadata_created_total The total number of metadata that were created per user
-		# TYPE cortex_ingester_memory_metadata_created_total counter
-		cortex_ingester_memory_metadata_created_total{user="1"} 1
-    `), metricsToCheck...))
 }
 
 func TestIngesterCloseIdleTSDBWhenShippingDisabled(t *testing.T) {
@@ -8240,11 +8900,11 @@ func TestHeadCompactionOnStartup(t *testing.T) {
 
 		l := labels.FromStrings("n", "v")
 		for i := 0; i < numFullChunks; i++ {
-			// Not using db.Appender() as it checks for compaction.
-			app := head.Appender(context.Background())
-			_, err := app.Append(0, l, int64(i)*chunkRange+1, 9.99)
+			// Not using db.AppenderV2() as it checks for compaction.
+			app := head.AppenderV2(context.Background())
+			_, err := app.Append(0, l, 0, int64(i)*chunkRange+1, 9.99, nil, nil, storage.AOptions{})
 			require.NoError(t, err)
-			_, err = app.Append(0, l, int64(i+1)*chunkRange, 9.99)
+			_, err = app.Append(0, l, 0, int64(i+1)*chunkRange, 9.99, nil, nil, storage.AOptions{})
 			require.NoError(t, err)
 			require.NoError(t, app.Commit())
 		}
@@ -8264,6 +8924,10 @@ func TestHeadCompactionOnStartup(t *testing.T) {
 	ingesterCfg.BlocksStorageConfig.Bucket.Backend = "s3"
 	ingesterCfg.BlocksStorageConfig.Bucket.S3.Endpoint = "localhost"
 	ingesterCfg.BlocksStorageConfig.TSDB.Retention = 2 * 24 * time.Hour // Make sure that no newly created blocks are deleted.
+	// The samples are far in the past, so the TSDB is idle as soon as it's opened. Disable idle compaction,
+	// otherwise a compaction tick before the assertions below could compact the rest of the head into more blocks.
+	// This test only checks the compaction done when the TSDB is opened.
+	ingesterCfg.BlocksStorageConfig.TSDB.HeadCompactionIdleTimeout = 0
 
 	ingester, err := New(ingesterCfg, overrides, createAndStartRing(t, ingesterCfg.IngesterRing.ToRingConfig()), nil, nil, nil, nil, log.NewNopLogger())
 	require.NoError(t, err)
@@ -8276,7 +8940,7 @@ func TestHeadCompactionOnStartup(t *testing.T) {
 
 	h := db.Head()
 
-	dur := time.Duration(h.MaxTime()-h.MinTime()) * time.Millisecond
+	dur := time.Duration(h.TimeBounds().MaxTime-h.TimeBounds().MinTime) * time.Millisecond
 	require.True(t, dur <= 2*time.Hour)
 	require.Equal(t, 11, len(db.Blocks()))
 }
@@ -8353,6 +9017,51 @@ func TestIngester_closeAllTSDB_waitsForInFlightAppends(t *testing.T) {
 	require.Nil(t, i.getTSDB(userID))
 }
 
+func TestIngesterOldestUnshippedBlockMetricIgnoresFullyShippedTenants(t *testing.T) {
+	chunkRange := 2 * time.Hour
+	chunkRangeMilliSec := chunkRange.Milliseconds()
+	cfg := defaultIngesterTestConfig(t)
+	cfg.BlocksStorageConfig.TSDB.BlockRanges = []time.Duration{chunkRange}
+
+	reg := prometheus.NewPedanticRegistry()
+	i, r, err := prepareIngesterWithBlocksStorage(t, cfg, nil, reg)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+
+	pushAndCompact := func(tenant string) *userTSDB {
+		ctx := user.InjectOrgID(context.Background(), tenant)
+		for j := int64(0); j < 3; j++ {
+			req := mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "test"), 0, j*chunkRangeMilliSec)
+			_, err := i.Push(ctx, req)
+			require.NoError(t, err)
+		}
+		db := i.getTSDB(tenant)
+		require.NotNil(t, db)
+		require.NoError(t, db.Compact())
+		require.NotEmpty(t, db.Blocks())
+		return db
+	}
+
+	// The first tenant has unshipped blocks.
+	unshipped := pushAndCompact("user-1")
+	expected := unshipped.Blocks()[0].Meta().ULID.Time() / 1000
+
+	// The second tenant has shipped all of its blocks.
+	shipped := pushAndCompact("user-2")
+	shippedMeta := shipperMeta{Version: shipperMetaVersion1, Shipped: map[ulid.ULID]model.Time{}}
+	for _, b := range shipped.Blocks() {
+		shippedMeta.Shipped[b.Meta().ULID] = model.TimeFromUnixNano(time.Now().UnixNano())
+	}
+	require.NoError(t, writeShipperMetaFile(nil, shipped.prometheusDB().Dir(), shippedMeta))
+	require.NoError(t, shipped.prometheus().updateCachedShippedBlocks())
+	require.Zero(t, shipped.engine().OldestUnshippedBlockTime())
+
+	// Tenants are stored in a map, so check several times to cover different iteration orders.
+	for n := 0; n < 50; n++ {
+		require.Equal(t, float64(expected), i.getOldestUnshippedBlockMetric())
+	}
+}
+
 func TestIngesterNotDeleteUnshippedBlocks(t *testing.T) {
 	chunkRange := 2 * time.Hour
 	chunkRangeMilliSec := chunkRange.Milliseconds()
@@ -8394,11 +9103,11 @@ func TestIngesterNotDeleteUnshippedBlocks(t *testing.T) {
 	`, oldBlocks[0].Meta().ULID.Time()/1000)), "cortex_ingester_oldest_unshipped_block_timestamp_seconds"))
 
 	// Saying that we have shipped the second block, so only that should get deleted.
-	require.Nil(t, writeShipperMetaFile(nil, db.db.Dir(), shipperMeta{
+	require.Nil(t, writeShipperMetaFile(nil, db.prometheusDB().Dir(), shipperMeta{
 		Version: shipperMetaVersion1,
 		Shipped: map[ulid.ULID]model.Time{oldBlocks[1].Meta().ULID: model.TimeFromUnixNano(time.Now().UnixNano())},
 	}))
-	require.NoError(t, db.updateCachedShippedBlocks())
+	require.NoError(t, db.prometheus().updateCachedShippedBlocks())
 
 	// Add more samples that could trigger another compaction and hence reload of blocks.
 	for j := int64(5); j < 6; j++ {
@@ -8422,7 +9131,7 @@ func TestIngesterNotDeleteUnshippedBlocks(t *testing.T) {
 	`, newBlocks[0].Meta().ULID.Time()/1000)), "cortex_ingester_oldest_unshipped_block_timestamp_seconds"))
 
 	// Shipping 2 more blocks, hence all the blocks from first round.
-	require.Nil(t, writeShipperMetaFile(nil, db.db.Dir(), shipperMeta{
+	require.Nil(t, writeShipperMetaFile(nil, db.prometheusDB().Dir(), shipperMeta{
 		Version: shipperMetaVersion1,
 		Shipped: map[ulid.ULID]model.Time{
 			oldBlocks[1].Meta().ULID: model.TimeFromUnixNano(time.Now().UnixNano()),
@@ -8430,7 +9139,7 @@ func TestIngesterNotDeleteUnshippedBlocks(t *testing.T) {
 			newBlocks[1].Meta().ULID: model.TimeFromUnixNano(time.Now().UnixNano()),
 		},
 	}))
-	require.NoError(t, db.updateCachedShippedBlocks())
+	require.NoError(t, db.prometheus().updateCachedShippedBlocks())
 
 	// Add more samples that could trigger another compaction and hence reload of blocks.
 	for j := int64(6); j < 7; j++ {
@@ -8498,14 +9207,14 @@ func TestIngesterNotDeleteShippedBlocksUntilRetentionExpires(t *testing.T) {
 	`, oldBlocks[0].Meta().ULID.Time()/1000)), "cortex_ingester_oldest_unshipped_block_timestamp_seconds"))
 
 	// Lets say that the first block was shipped 2 hours ago and the second block only 30 minutes ago.
-	require.Nil(t, writeShipperMetaFile(nil, db.db.Dir(), shipperMeta{
+	require.Nil(t, writeShipperMetaFile(nil, db.prometheusDB().Dir(), shipperMeta{
 		Version: shipperMetaVersion1,
 		Shipped: map[ulid.ULID]model.Time{
 			oldBlocks[0].Meta().ULID: model.TimeFromUnixNano(time.Now().Add(-2 * time.Hour).UnixNano()),
 			oldBlocks[1].Meta().ULID: model.TimeFromUnixNano(time.Now().Add(-30 * time.Minute).UnixNano()),
 		},
 	}))
-	require.NoError(t, db.updateCachedShippedBlocks())
+	require.NoError(t, db.prometheus().updateCachedShippedBlocks())
 
 	// Add more samples that could trigger another compaction and hence reload of blocks.
 	for j := int64(5); j < 6; j++ {
@@ -9138,7 +9847,7 @@ func TestIngesterNoRW2MetadataRefLeaks(t *testing.T) {
 	require.NoError(t, err)
 
 	meta, err := ing.MetricsMetadata(ctx, &client.MetricsMetadataRequest{
-		Metric: "test_metric_total",
+		Metric: "test_metric_total", //nolint:staticcheck // We want to intentionally access a deprecated field
 		Limit:  1, LimitPerMetric: 1,
 	})
 	require.NoError(t, err)
@@ -10707,7 +11416,7 @@ func testIngesterOutOfOrderCompactHeadStillActive(t *testing.T,
 	// Head should have 3 series, all 3 active
 	db := i.getTSDB(userID)
 	require.Equal(t, uint64(3), db.Head().NumSeries())
-	active, _, _, _ := db.activeSeries.Active()
+	active := db.db.activeSeriesTotal(time.Now())
 	require.Equal(t, 3, active)
 
 	// Run a regular compaction.
@@ -10719,7 +11428,7 @@ func testIngesterOutOfOrderCompactHeadStillActive(t *testing.T,
 	require.Equal(t, uint64(1), db.Head().NumSeries())
 
 	// There should be still 3 active series.
-	active, _, _, _ = db.activeSeries.Active()
+	active = db.db.activeSeriesTotal(time.Now())
 	require.Equal(t, 3, active)
 
 	// Send more samples to both series.
@@ -10733,7 +11442,7 @@ func testIngesterOutOfOrderCompactHeadStillActive(t *testing.T,
 	require.Equal(t, uint64(1), db.Head().NumSeries())
 
 	// There should be still 3 active series.
-	active, _, _, _ = db.activeSeries.Active()
+	active = db.db.activeSeriesTotal(time.Now())
 	require.Equal(t, 3, active)
 }
 
@@ -10800,11 +11509,11 @@ func Test_Ingester_ShipperLabelsOutOfOrderBlocksOnUpload(t *testing.T) {
 			require.NoError(t, err)
 
 			userTSDB := i.getTSDB(tenant)
-			require.Equal(t, 2, len(userTSDB.shippedBlocks), "there should be two uploaded blocks")
+			require.Equal(t, 2, len(userTSDB.prometheus().getCachedShippedBlocks()), "there should be two uploaded blocks")
 
 			var oooMeta []block.Meta
 			var inOrderMeta []block.Meta
-			for ulid := range userTSDB.shippedBlocks {
+			for ulid := range userTSDB.prometheus().getCachedShippedBlocks() {
 				meta, err := block.DownloadMeta(ctx, log.NewNopLogger(), bucket, ulid)
 				require.NoError(t, err)
 				if meta.Compaction.FromOutOfOrder() {
@@ -11036,6 +11745,10 @@ func TestIngester_PushWithSampledErrors(t *testing.T) {
 		expectedSampling bool
 		maxExemplars     int
 		nativeHistograms bool
+		// repushedValidTimestamp is the timestamp of the last request's valid sample or histogram.
+		// Each re-push moves it forward by the attempt number so it isn't re-sent as an exact
+		// duplicate, while the invalid samples and the errors they cause stay the same.
+		repushedValidTimestamp int64
 	}{
 		"should soft fail on sample out-of-order": {
 			reqs: []*mimirpb.WriteRequest{
@@ -11169,6 +11882,7 @@ func TestIngester_PushWithSampledErrors(t *testing.T) {
 			nativeHistograms: true,
 		},
 		"should soft fail on some samples out of bound in a write request": {
+			repushedValidTimestamp: 1575043969 + 1,
 			reqs: []*mimirpb.WriteRequest{
 				mimirpb.ToWriteRequest(
 					[][]mimirpb.LabelAdapter{metricLabelAdapters},
@@ -11205,6 +11919,7 @@ func TestIngester_PushWithSampledErrors(t *testing.T) {
 			`,
 		},
 		"should soft fail on some samples with timestamp too far in future in a write request": {
+			repushedValidTimestamp: now.UnixMilli() + 1,
 			reqs: []*mimirpb.WriteRequest{
 				mimirpb.ToWriteRequest(
 					[][]mimirpb.LabelAdapter{metricLabelAdapters},
@@ -11239,7 +11954,8 @@ func TestIngester_PushWithSampledErrors(t *testing.T) {
 			`,
 		},
 		"should soft fail on some histograms with timestamp too far in future in a write request": {
-			nativeHistograms: true,
+			repushedValidTimestamp: now.UnixMilli(),
+			nativeHistograms:       true,
 			reqs: []*mimirpb.WriteRequest{
 				{
 					Timeseries: []mimirpb.PreallocTimeseries{
@@ -11267,7 +11983,8 @@ func TestIngester_PushWithSampledErrors(t *testing.T) {
 			`,
 		},
 		"should soft fail on some exemplars with timestamp too far in future in a write request": {
-			maxExemplars: 1,
+			repushedValidTimestamp: now.UnixMilli(),
+			maxExemplars:           1,
 			reqs: []*mimirpb.WriteRequest{
 				{
 					Timeseries: []mimirpb.PreallocTimeseries{
@@ -11552,7 +12269,27 @@ func TestIngester_PushWithSampledErrors(t *testing.T) {
 					// - (errorSampleRate - 1) samples for users[0] and
 					// - 1 sample for users[1].
 					for i := 0; i < errorSampleRate-1; i++ {
-						_, err = client.Push(ctxs[0], req)
+						repush := req
+						if testData.repushedValidTimestamp != 0 {
+							repush = &mimirpb.WriteRequest{Source: req.Source}
+							for _, ts := range req.Timeseries {
+								shifted := *ts.TimeSeries
+								shifted.Samples = slices.Clone(ts.Samples)
+								for j := range shifted.Samples {
+									if shifted.Samples[j].TimestampMs == testData.repushedValidTimestamp {
+										shifted.Samples[j].TimestampMs += int64(i)
+									}
+								}
+								shifted.Histograms = slices.Clone(ts.Histograms)
+								for j := range shifted.Histograms {
+									if shifted.Histograms[j].Timestamp == testData.repushedValidTimestamp {
+										shifted.Histograms[j].Timestamp += int64(i)
+									}
+								}
+								repush.Timeseries = append(repush.Timeseries, mimirpb.PreallocTimeseries{TimeSeries: &shifted})
+							}
+						}
+						_, err = client.Push(ctxs[0], repush)
 						require.Error(t, err)
 						status, ok := grpcutil.ErrorToStatus(err)
 						require.True(t, ok)
@@ -11658,6 +12395,9 @@ func TestIngester_SampledUserLimitExceeded(t *testing.T) {
 	// - only 2 related log entries,
 	// - all 10 samples as discarded.
 	for i := 0; i < 2*errorSampleRate; i++ {
+		// Move the accepted series' sample forward so that re-pushes aren't exact duplicates.
+		sample2.TimestampMs = timestamp + 2 + int64(i)
+
 		// Append 2 series first, expect max-series-per-user error.
 		_, err = client.Push(ctx, mimirpb.ToWriteRequest([][]mimirpb.LabelAdapter{metricLabelAdapters1, metricLabelAdapters2}, []mimirpb.Sample{sample2, sample3}, nil, nil, mimirpb.API))
 		require.Error(t, err)
@@ -11756,6 +12496,9 @@ func TestIngester_SampledMetricLimitExceeded(t *testing.T) {
 	// - only 2 related log entries,
 	// - all 10 samples as discarded.
 	for i := 0; i < 2*errorSampleRate; i++ {
+		// Move the accepted series' sample forward so that re-pushes aren't exact duplicates.
+		sample2.TimestampMs = timestamp + 2 + int64(i)
+
 		// Append 2 series first, expect max-series-per-user error.
 		_, err = client.Push(ctx, mimirpb.ToWriteRequest([][]mimirpb.LabelAdapter{metricLabelAdapters1, metricLabelAdapters2}, []mimirpb.Sample{sample2, sample3}, nil, nil, mimirpb.API))
 		require.Error(t, err)
@@ -11819,6 +12562,7 @@ func verifyUtilizationLimitedRequestsMetric(t *testing.T, reg *prometheus.Regist
 				# HELP cortex_ingester_utilization_limited_read_requests_total Total number of times read requests have been rejected due to utilization based limiting.
 				# TYPE cortex_ingester_utilization_limited_read_requests_total counter
 				cortex_ingester_utilization_limited_read_requests_total{reason="cpu"} 1
+				cortex_ingester_utilization_limited_read_requests_total{reason="memory"} 1
 				`
 	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(expMetrics),
 		"cortex_ingester_utilization_limited_read_requests_total"))
@@ -11868,7 +12612,7 @@ func TestIngester_lastUpdatedTimeIsNotInTheFuture(t *testing.T) {
 	require.InDelta(t, time.Now().Unix(), db.getLastUpdate().Unix(), 5) // within 5 seconds of "now"
 
 	// Verify that maxTime of TSDB is actually our future sample.
-	require.Equal(t, futureTS, db.db.Head().MaxTime())
+	require.Equal(t, futureTS, db.Head().TimeBounds().MaxTime)
 }
 
 func checkErrorWithStatus(t *testing.T, err error, expectedErr error) {
@@ -12350,12 +13094,12 @@ func TestBlockGenerationCalculator(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 
 	headMinTime := int64((10 * time.Hour) / time.Millisecond)
-	app := db.Appender(t.Context())
-	_, err = app.Append(0, labels.FromStrings("foo", "bar"), headMinTime, 1)
+	app := db.AppenderV2(t.Context())
+	_, err = app.Append(0, labels.FromStrings("foo", "bar"), 0, headMinTime, 1, nil, nil, storage.AOptions{})
 	require.NoError(t, err)
 	require.NoError(t, app.Commit())
 
-	userDB := &userTSDB{db: db}
+	userDB := &userTSDB{db: &prometheusEngine{db: db}}
 	blockGen := blockGenerationCalculator(userDB, blockRange)
 
 	testCases := []struct {
@@ -12411,7 +13155,7 @@ func TestBlockGenerationCalculator_EmptyHead(t *testing.T) {
 
 	require.Equal(t, int64(math.MaxInt64), db.Head().MinTime())
 
-	userDB := &userTSDB{db: db}
+	userDB := &userTSDB{db: &prometheusEngine{db: db}}
 	blockGen := blockGenerationCalculator(userDB, blockRange)
 
 	testCases := []struct {
@@ -12511,6 +13255,58 @@ func testIngesterXOR2Encoding(t *testing.T, xor2Enabled bool) {
 	verifyChunkSample(t, expectedChunkEnc, chunks[0].Data, ts, 42)
 }
 
+// TestIngester_PushCreatedTimestampXOR2Encoding guards that ingesting a created timestamp as a zero sample doesn't
+// store start timestamps in XOR2 chunks, which would switch them to the costlier per-sample start timestamp encoding.
+func TestIngester_PushCreatedTimestampXOR2Encoding(t *testing.T) {
+	limits := defaultLimitsTestConfig()
+	limits.FloatChunkEncoding = "xor2"
+	override := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
+		*defaults = limits
+	})
+
+	cfg := defaultIngesterTestConfig(t)
+	i, r, err := prepareIngesterWithBlockStorageAndOverrides(t, cfg, override, nil, "", "", prometheus.NewRegistry())
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+
+	ctx := user.InjectOrgID(t.Context(), "user1")
+
+	const (
+		metricName       = "testmetric_xor2_created_timestamp"
+		createdTimestamp = int64(500)
+		ts               = int64(1000)
+	)
+	req := mimirpb.ToWriteRequest(
+		[][]mimirpb.LabelAdapter{{{Name: model.MetricNameLabel, Value: metricName}}},
+		[]mimirpb.Sample{{TimestampMs: ts, Value: 42}},
+		nil, nil, mimirpb.API,
+	)
+	req.Timeseries[0].CreatedTimestamp = createdTimestamp
+	_, err = i.Push(ctx, req)
+	require.NoError(t, err)
+
+	chunks := queryChunksForMetric(ctx, t, i, metricName)
+	require.Len(t, chunks, 1)
+	require.Equal(t, int32(chunk.PrometheusXor2Chunk), chunks[0].Encoding)
+
+	chk, err := chunkenc.FromData(chunkenc.EncXOR2, chunks[0].Data)
+	require.NoError(t, err)
+	it := chk.Iterator(nil)
+	expectedSamples := []struct {
+		t int64
+		v float64
+	}{{t: createdTimestamp, v: 0}, {t: ts, v: 42}}
+	for _, expected := range expectedSamples {
+		require.Equal(t, chunkenc.ValFloat, it.Next())
+		actualT, actualV := it.At()
+		assert.Equal(t, expected.t, actualT)
+		assert.Equal(t, expected.v, actualV)
+		assert.Zero(t, it.AtST(), "sample at %d has a start timestamp", actualT)
+	}
+	assert.Equal(t, chunkenc.ValNone, it.Next())
+	assert.NoError(t, it.Err())
+}
+
 // TestIngesterXOR2EncodingRuntimeToggle covers changing the float_chunk_encoding limit at runtime,
 // in both directions. Both directions already worked; this guards the normalisation in
 // applyTSDBSettings() that clearing the limit depends on.
@@ -12555,7 +13351,7 @@ func TestIngesterXOR2EncodingRuntimeToggle(t *testing.T) {
 			))
 			require.NoError(t, err)
 
-			chunks := queryXOR2ChunksForMetric(ctx, t, i, "testmetric_xor2_before")
+			chunks := queryChunksForMetric(ctx, t, i, "testmetric_xor2_before")
 			require.Len(t, chunks, 1)
 			assert.Equal(t, int32(testData.expectedBefore), chunks[0].Encoding)
 
@@ -12572,7 +13368,157 @@ func TestIngesterXOR2EncodingRuntimeToggle(t *testing.T) {
 			))
 			require.NoError(t, err)
 
-			chunks = queryXOR2ChunksForMetric(ctx, t, i, "testmetric_xor2_after")
+			chunks = queryChunksForMetric(ctx, t, i, "testmetric_xor2_after")
+			require.Len(t, chunks, 1)
+			assert.Equal(t, int32(testData.expectedAfter), chunks[0].Encoding)
+		})
+	}
+}
+
+func TestIngesterHistogramSTEncoding(t *testing.T) {
+	tests := map[string]struct {
+		encoding               string
+		expectedChunkEnc       chunkenc.Encoding
+		expectedClientEnc      chunk.Encoding
+		expectedFloatChunkEnc  chunkenc.Encoding
+		expectedFloatClientEnc chunk.Encoding
+	}{
+		"histogram": {
+			encoding:               "histogram",
+			expectedChunkEnc:       chunkenc.EncHistogram,
+			expectedClientEnc:      chunk.PrometheusHistogramChunk,
+			expectedFloatChunkEnc:  chunkenc.EncFloatHistogram,
+			expectedFloatClientEnc: chunk.PrometheusFloatHistogramChunk,
+		},
+		"histogram_st": {
+			encoding:               "histogram_st",
+			expectedChunkEnc:       chunkenc.EncHistogramST,
+			expectedClientEnc:      chunk.PrometheusHistogramSTChunk,
+			expectedFloatChunkEnc:  chunkenc.EncFloatHistogramST,
+			expectedFloatClientEnc: chunk.PrometheusFloatHistogramSTChunk,
+		},
+	}
+
+	for testName, testData := range tests {
+		t.Run(testName, func(t *testing.T) {
+			limits := defaultLimitsTestConfig()
+			limits.HistogramChunkEncoding = testData.encoding
+
+			override := validation.MockOverrides(func(defaults *validation.Limits, _ map[string]*validation.Limits) {
+				*defaults = limits
+			})
+
+			cfg := defaultIngesterTestConfig(t)
+			i, r, err := prepareIngesterWithBlockStorageAndOverrides(t, cfg, override, nil, "", "", prometheus.NewRegistry())
+			require.NoError(t, err)
+			startAndWaitHealthy(t, i, r)
+
+			ctx := user.InjectOrgID(t.Context(), "user1")
+
+			const ts = int64(1000)
+			h := util_test.GenerateTestHistogram(1)
+			fh := util_test.GenerateTestFloatHistogram(1)
+			_, err = i.Push(ctx, mimirpb.NewWriteRequest(nil, mimirpb.API).AddHistogramSeries(
+				[][]mimirpb.LabelAdapter{
+					{{Name: model.MetricNameLabel, Value: "testmetric_histogram"}},
+					{{Name: model.MetricNameLabel, Value: "testmetric_float_histogram"}},
+				},
+				[]mimirpb.Histogram{mimirpb.FromHistogramToHistogramProto(ts, h), mimirpb.FromFloatHistogramToHistogramProto(ts, fh)},
+				nil,
+			))
+			require.NoError(t, err)
+
+			chunks := queryChunksForMetric(ctx, t, i, "testmetric_histogram")
+			require.Len(t, chunks, 1)
+			assert.Equal(t, int32(testData.expectedClientEnc), chunks[0].Encoding)
+			verifyHistogramChunkSample(t, testData.expectedChunkEnc, chunks[0].Data, ts, h.ToFloat(nil))
+
+			chunks = queryChunksForMetric(ctx, t, i, "testmetric_float_histogram")
+			require.Len(t, chunks, 1)
+			assert.Equal(t, int32(testData.expectedFloatClientEnc), chunks[0].Encoding)
+			verifyHistogramChunkSample(t, testData.expectedFloatChunkEnc, chunks[0].Data, ts, fh)
+		})
+	}
+}
+
+// TestIngesterHistogramSTEncodingRuntimeToggle covers changing the histogram_chunk_encoding limit at runtime,
+// in both directions. It takes effect once the tenant's TSDB is reopened.
+func TestIngesterHistogramSTEncodingRuntimeToggle(t *testing.T) {
+	tests := map[string]struct {
+		initialLimit   string
+		updatedLimit   string
+		expectedBefore chunk.Encoding
+		expectedAfter  chunk.Encoding
+	}{
+		"enabling HistogramST": {
+			initialLimit: "", updatedLimit: "histogram_st",
+			expectedBefore: chunk.PrometheusHistogramChunk, expectedAfter: chunk.PrometheusHistogramSTChunk,
+		},
+		"clearing the limit falls back to Histogram": {
+			initialLimit: "histogram_st", updatedLimit: "",
+			expectedBefore: chunk.PrometheusHistogramSTChunk, expectedAfter: chunk.PrometheusHistogramChunk,
+		},
+	}
+
+	for testName, testData := range tests {
+		t.Run(testName, func(t *testing.T) {
+			userID := "user1"
+			tenantOverride := new(TenantLimitsMock)
+			tenantOverride.On("ByUserID", userID).Return(&validation.Limits{HistogramChunkEncoding: testData.initialLimit, NativeHistogramsIngestionEnabled: true})
+
+			override := validation.NewOverrides(defaultLimitsTestConfig(), tenantOverride)
+
+			cfg := defaultIngesterTestConfig(t)
+			cfg.TSDBConfigUpdatePeriod = 1 * time.Second
+			dataDir := t.TempDir()
+			i, r, err := prepareIngesterWithBlockStorageAndOverrides(t, cfg, override, nil, dataDir, "", prometheus.NewRegistry())
+			require.NoError(t, err)
+			startAndWaitHealthy(t, i, r)
+
+			ctx := user.InjectOrgID(t.Context(), userID)
+
+			_, err = i.Push(ctx, mimirpb.NewWriteRequest(nil, mimirpb.API).AddHistogramSeries(
+				[][]mimirpb.LabelAdapter{{{Name: model.MetricNameLabel, Value: "testmetric_histogram_before"}}},
+				[]mimirpb.Histogram{mimirpb.FromHistogramToHistogramProto(1000, util_test.GenerateTestHistogram(1))},
+				nil,
+			))
+			require.NoError(t, err)
+
+			chunks := queryChunksForMetric(ctx, t, i, "testmetric_histogram_before")
+			require.Len(t, chunks, 1)
+			assert.Equal(t, int32(testData.expectedBefore), chunks[0].Encoding)
+
+			// Change the limit at runtime.
+			tenantOverride.ExpectedCalls = nil
+			tenantOverride.On("ByUserID", userID).Return(&validation.Limits{HistogramChunkEncoding: testData.updatedLimit, NativeHistogramsIngestionEnabled: true})
+			<-time.After(1500 * time.Millisecond)
+
+			// A new series always starts a fresh chunk, but it keeps the encoding the open TSDB was seeded with.
+			_, err = i.Push(ctx, mimirpb.NewWriteRequest(nil, mimirpb.API).AddHistogramSeries(
+				[][]mimirpb.LabelAdapter{{{Name: model.MetricNameLabel, Value: "testmetric_histogram_after"}}},
+				[]mimirpb.Histogram{mimirpb.FromHistogramToHistogramProto(2000, util_test.GenerateTestHistogram(1))},
+				nil,
+			))
+			require.NoError(t, err)
+
+			chunks = queryChunksForMetric(ctx, t, i, "testmetric_histogram_after")
+			require.Len(t, chunks, 1)
+			assert.Equal(t, int32(testData.expectedBefore), chunks[0].Encoding)
+
+			// Restarting the ingester reopens the tenant's TSDB, which uses the updated setting.
+			require.NoError(t, services.StopAndAwaitTerminated(context.Background(), i))
+			i, r, err = prepareIngesterWithBlockStorageAndOverrides(t, cfg, override, r, dataDir, "", prometheus.NewRegistry())
+			require.NoError(t, err)
+			startAndWaitHealthy(t, i, r)
+
+			_, err = i.Push(ctx, mimirpb.NewWriteRequest(nil, mimirpb.API).AddHistogramSeries(
+				[][]mimirpb.LabelAdapter{{{Name: model.MetricNameLabel, Value: "testmetric_histogram_after_reopen"}}},
+				[]mimirpb.Histogram{mimirpb.FromHistogramToHistogramProto(3000, util_test.GenerateTestHistogram(1))},
+				nil,
+			))
+			require.NoError(t, err)
+
+			chunks = queryChunksForMetric(ctx, t, i, "testmetric_histogram_after_reopen")
 			require.Len(t, chunks, 1)
 			assert.Equal(t, int32(testData.expectedAfter), chunks[0].Encoding)
 		})
@@ -12581,10 +13527,10 @@ func TestIngesterXOR2EncodingRuntimeToggle(t *testing.T) {
 
 func queryXOR2Chunks(ctx context.Context, t *testing.T, i *Ingester) []client.Chunk {
 	t.Helper()
-	return queryXOR2ChunksForMetric(ctx, t, i, "testmetric_xor2")
+	return queryChunksForMetric(ctx, t, i, "testmetric_xor2")
 }
 
-func queryXOR2ChunksForMetric(ctx context.Context, t *testing.T, i *Ingester, metricName string) []client.Chunk {
+func queryChunksForMetric(ctx context.Context, t *testing.T, i *Ingester, metricName string) []client.Chunk {
 	t.Helper()
 	queryReq := &client.QueryRequest{
 		StartTimestampMs:         math.MinInt64,
@@ -12612,6 +13558,27 @@ func verifyChunkSample(t *testing.T, enc chunkenc.Encoding, data []byte, expecte
 	actualTs, actualVal := it.At()
 	assert.Equal(t, expectedTs, actualTs)
 	assert.Equal(t, expectedVal, actualVal)
+	assert.Equal(t, chunkenc.ValNone, it.Next())
+	assert.NoError(t, it.Err())
+}
+
+func verifyHistogramChunkSample(t *testing.T, enc chunkenc.Encoding, data []byte, expectedTs int64, expected *histogram.FloatHistogram) {
+	t.Helper()
+	chk, err := chunkenc.FromData(enc, data)
+	require.NoError(t, err)
+	it := chk.Iterator(nil)
+	expectedValType := chunkenc.ValFloatHistogram
+	if enc == chunkenc.EncHistogram || enc == chunkenc.EncHistogramST {
+		expectedValType = chunkenc.ValHistogram
+	}
+	require.Equal(t, expectedValType, it.Next())
+	// Integer histograms are read as float histograms too, so both kinds compare against a float histogram.
+	actualTs, actual := it.AtFloatHistogram(nil)
+	assert.Equal(t, expectedTs, actualTs)
+	// Equals() ignores the counter reset hint, which the chunk encoding sets independently of the pushed sample.
+	assert.True(t, expected.Equals(actual), "expected %s, got %s", expected, actual)
+	// The push path does not pass start timestamps to the TSDB yet.
+	assert.Zero(t, it.AtST())
 	assert.Equal(t, chunkenc.ValNone, it.Next())
 	assert.NoError(t, it.Err())
 }

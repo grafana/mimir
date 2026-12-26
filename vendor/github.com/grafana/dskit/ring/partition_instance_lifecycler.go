@@ -2,6 +2,7 @@ package ring
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/go-kit/log"
@@ -21,6 +22,10 @@ var (
 	ErrPartitionStateChangeNotAllowed = errors.New("partition state change not allowed")
 	ErrPartitionStateChangeLocked     = errors.New("partition state change is locked")
 
+	// ErrPartitionTokenSchemeSwitchUnsafe means a token scheme switch would change the tokens of the partition, so it
+	// was skipped. This should not happen, because all known token schemes give the same tokens.
+	ErrPartitionTokenSchemeSwitchUnsafe = errors.New("partition token scheme switch would change the partition tokens")
+
 	allowedPartitionStateChanges = map[PartitionState][]PartitionState{
 		PartitionPending:  {PartitionActive, PartitionInactive},
 		PartitionActive:   {PartitionInactive},
@@ -29,12 +34,19 @@ var (
 )
 
 type PartitionInstanceLifecyclerConfig struct {
-	// PartitionID is the ID of the partition managed by the lifecycler.
+	// PartitionID is the ID of the partition managed by the lifecycler. It must not be negative.
 	PartitionID int32
+
+	// UseDerivedTokens makes the partition use PartitionTokensSmt512, without stored tokens. At startup, the lifecycler
+	// creates the partition with this token scheme, or switches an existing partition to it.
+	// When enabled, PartitionID must be below MaxDerivedTokenPartitions.
+	UseDerivedTokens bool
+
+	// MaxDerivedTokenPartitions is the number of partition IDs, from 0, that can use derived tokens.
+	MaxDerivedTokenPartitions int32
 
 	// InstanceID is the ID of the instance managed by the lifecycler.
 	InstanceID string
-
 	// MultiPartitionOwnership is the flag that indicates whether the lifecycler should allow owning multiple partitions.
 	// This changes the InstanceID used to register the owner in the ring.
 	MultiPartitionOwnership bool
@@ -50,7 +62,15 @@ type PartitionInstanceLifecyclerConfig struct {
 	// DeleteInactivePartitionAfterDuration is how long the lifecycler should wait before
 	// deleting inactive partitions with no owners. Inactive partitions are never removed
 	// if this value is 0.
+	// If both this and DeleteInactivePartitionAfterDurationFunc are set, then the value returned
+	// from DeleteInactivePartitionAfterDurationFunc is used.
 	DeleteInactivePartitionAfterDuration time.Duration
+
+	// DeleteInactivePartitionAfterDurationFunc is like DeleteInactivePartitionAfterDuration,
+	// but allows for dynamically setting the duration (eg. in response to runtime limits).
+	// If both this and DeleteInactivePartitionAfterDuration are set, then the value returned
+	// from DeleteInactivePartitionAfterDurationFunc is used.
+	DeleteInactivePartitionAfterDurationFunc func() (time.Duration, error)
 
 	// PollingInterval is the internal polling interval. This setting is useful to let
 	// upstream projects to lower it in unit tests.
@@ -83,7 +103,15 @@ type PartitionInstanceLifecycler struct {
 	reconcilesFailedTotal *prometheus.CounterVec
 }
 
-func NewPartitionInstanceLifecycler(cfg PartitionInstanceLifecyclerConfig, ringName, ringKey string, store kv.Client, logger log.Logger, reg prometheus.Registerer) *PartitionInstanceLifecycler {
+func NewPartitionInstanceLifecycler(cfg PartitionInstanceLifecyclerConfig, ringName, ringKey string, store kv.Client, logger log.Logger, reg prometheus.Registerer) (*PartitionInstanceLifecycler, error) {
+	if cfg.PartitionID < 0 {
+		return nil, fmt.Errorf("invalid partition ID %d: must not be negative", cfg.PartitionID)
+	}
+
+	if cfg.UseDerivedTokens && cfg.PartitionID >= cfg.MaxDerivedTokenPartitions {
+		return nil, fmt.Errorf("invalid partition ID %d: must be below the maximum derived token partitions (%d) when creating partitions with derived tokens", cfg.PartitionID, cfg.MaxDerivedTokenPartitions)
+	}
+
 	if cfg.PollingInterval == 0 {
 		cfg.PollingInterval = 5 * time.Second
 	}
@@ -111,7 +139,7 @@ func NewPartitionInstanceLifecycler(cfg PartitionInstanceLifecyclerConfig, ringN
 
 	l.BasicService = services.NewBasicService(l.starting, l.running, l.stopping)
 
-	return l
+	return l, nil
 }
 
 // CreatePartitionOnStartup returns whether the lifecycle creates the partition on startup
@@ -276,13 +304,15 @@ func (l *PartitionInstanceLifecycler) partitionOwnerID() string {
 }
 
 func (l *PartitionInstanceLifecycler) createPartitionAndRegisterOwner(ctx context.Context) error {
-	return l.updateRing(ctx, func(ring *PartitionRingDesc) (bool, error) {
+	var update tokenSchemeUpdate
+	err := l.updateRing(ctx, func(ring *PartitionRingDesc) (bool, error) {
 		now := time.Now()
 		changed := false
+		update = tokenSchemeUpdate{}
 
 		partitionDesc, exists := ring.Partitions[l.cfg.PartitionID]
 		if exists {
-			level.Info(l.logger).Log("msg", "partition found in the ring", "partition", l.cfg.PartitionID, "state", partitionDesc.GetState(), "state_timestamp", partitionDesc.GetState().String(), "tokens", len(partitionDesc.GetTokens()))
+			level.Info(l.logger).Log("msg", "partition found in the ring", "partition", l.cfg.PartitionID, "state", partitionDesc.GetState(), "state_timestamp", partitionDesc.GetState().String(), "tokens", len(partitionDesc.GetTokens()), "token_scheme", partitionDesc.GetTokenScheme())
 		} else {
 			level.Info(l.logger).Log("msg", "partition not found in the ring", "partition", l.cfg.PartitionID)
 		}
@@ -290,8 +320,19 @@ func (l *PartitionInstanceLifecycler) createPartitionAndRegisterOwner(ctx contex
 		if !exists {
 			// The partition doesn't exist, so we create a new one. A new partition should always be created
 			// in PENDING state.
-			ring.AddPartition(l.cfg.PartitionID, PartitionPending, now)
+			if l.cfg.UseDerivedTokens {
+				ring.AddPartitionWithDerivedTokens(l.cfg.PartitionID, PartitionPending, now)
+			} else {
+				ring.AddPartition(l.cfg.PartitionID, PartitionPending, now)
+			}
 			changed = true
+		} else {
+			var err error
+			update, err = l.updatePartitionTokenScheme(ring, now)
+			if err != nil {
+				return false, err
+			}
+			changed = update.changed
 		}
 
 		// Ensure the instance is added as partition owner.
@@ -301,6 +342,11 @@ func (l *PartitionInstanceLifecycler) createPartitionAndRegisterOwner(ctx contex
 
 		return changed, nil
 	})
+	if err != nil {
+		return err
+	}
+	l.logPartitionTokenSchemeUpdate(update)
+	return nil
 }
 
 func (l *PartitionInstanceLifecycler) waitPartitionAndRegisterOwner(ctx context.Context) error {
@@ -342,9 +388,63 @@ func (l *PartitionInstanceLifecycler) waitPartitionAndRegisterOwner(ctx context.
 	}
 
 	// Ensure the instance is added as partition owner.
-	return l.updateRing(ctx, func(ring *PartitionRingDesc) (bool, error) {
-		return ring.AddOrUpdateOwner(l.partitionOwnerID(), OwnerActive, l.cfg.PartitionID, time.Now()), nil
+	var update tokenSchemeUpdate
+	err := l.updateRing(ctx, func(ring *PartitionRingDesc) (bool, error) {
+		now := time.Now()
+		var err error
+		update, err = l.updatePartitionTokenScheme(ring, now)
+		if err != nil {
+			return false, err
+		}
+		changed := update.changed
+		if ring.AddOrUpdateOwner(l.partitionOwnerID(), OwnerActive, l.cfg.PartitionID, now) {
+			changed = true
+		}
+		return changed, nil
 	})
+	if err != nil {
+		return err
+	}
+	l.logPartitionTokenSchemeUpdate(update)
+	return nil
+}
+
+// tokenSchemeUpdate is the result of switching the partition to the configured token scheme.
+type tokenSchemeUpdate struct {
+	from    PartitionTokenScheme
+	changed bool
+	// skipped is set if the switch was skipped because it would change the partition tokens.
+	skipped error
+}
+
+// updatePartitionTokenScheme switches the partition to the configured token scheme. A switch that would change the
+// partition tokens is skipped instead of failing the startup, because the partition keeps routing as it does now.
+func (l *PartitionInstanceLifecycler) updatePartitionTokenScheme(ring *PartitionRingDesc, now time.Time) (tokenSchemeUpdate, error) {
+	from := ring.Partitions[l.cfg.PartitionID].TokenScheme
+	changed, err := ring.UpdatePartitionTokenScheme(l.cfg.PartitionID, l.tokenScheme(), now)
+	if errors.Is(err, ErrPartitionTokenSchemeSwitchUnsafe) {
+		return tokenSchemeUpdate{from: from, skipped: err}, nil
+	}
+	if err != nil {
+		return tokenSchemeUpdate{}, err
+	}
+	return tokenSchemeUpdate{from: from, changed: changed}, nil
+}
+
+func (l *PartitionInstanceLifecycler) logPartitionTokenSchemeUpdate(update tokenSchemeUpdate) {
+	if update.changed {
+		level.Info(l.logger).Log("msg", "updated partition token scheme", "partition", l.cfg.PartitionID, "from_token_scheme", update.from, "to_token_scheme", l.tokenScheme())
+	} else if update.skipped != nil {
+		level.Warn(l.logger).Log("msg", "skipped partition token scheme switch, this should not happen", "partition", l.cfg.PartitionID, "from_token_scheme", update.from, "to_token_scheme", l.tokenScheme(), "err", update.skipped)
+	}
+}
+
+// tokenScheme returns the configured token scheme.
+func (l *PartitionInstanceLifecycler) tokenScheme() PartitionTokenScheme {
+	if l.cfg.UseDerivedTokens {
+		return PartitionTokensSmt512
+	}
+	return PartitionTokensStored
 }
 
 // reconcileOwnedPartition reconciles the owned partition.
@@ -385,9 +485,19 @@ func (l *PartitionInstanceLifecycler) reconcileOtherPartitions(ctx context.Conte
 
 	err := l.updateRing(ctx, func(ring *PartitionRingDesc) (bool, error) {
 		changed := false
+		deleteInactivePartitionAfter := l.cfg.DeleteInactivePartitionAfterDuration
 
-		if l.cfg.DeleteInactivePartitionAfterDuration > 0 {
-			deleteBefore := now.Add(-l.cfg.DeleteInactivePartitionAfterDuration)
+		if l.cfg.DeleteInactivePartitionAfterDurationFunc != nil {
+			var err error
+			deleteInactivePartitionAfter, err = l.cfg.DeleteInactivePartitionAfterDurationFunc()
+
+			if err != nil {
+				return false, err
+			}
+		}
+
+		if deleteInactivePartitionAfter > 0 {
+			deleteBefore := now.Add(-deleteInactivePartitionAfter)
 
 			for partitionID, partition := range ring.Partitions {
 				// Never delete the partition owned by this lifecycler, since it's expected to have at least

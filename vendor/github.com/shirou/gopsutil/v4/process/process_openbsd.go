@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
 	"sort"
@@ -22,6 +23,8 @@ import (
 	"github.com/shirou/gopsutil/v4/mem"
 	"github.com/shirou/gopsutil/v4/net"
 )
+
+type MemoryInfoExStat struct{}
 
 func pidsWithContext(ctx context.Context) ([]int32, error) {
 	var ret []int32
@@ -60,7 +63,7 @@ func (p *Process) NameWithContext(ctx context.Context) (string, error) {
 		}
 		if len(cmdlineSlice) > 0 {
 			extendedName := filepath.Base(cmdlineSlice[0])
-			if strings.HasPrefix(extendedName, p.name) {
+			if strings.HasPrefix(extendedName, name) {
 				name = extendedName
 			}
 		}
@@ -94,6 +97,9 @@ func (p *Process) CmdlineSliceWithContext(_ context.Context) ([]string, error) {
 	pointers followed by the strings themselves. The last char
 	pointer is a NULL pointer. */
 	var strParts []string
+	if len(buf) == 0 {
+		return strParts, nil
+	}
 	r := bytes.NewReader(buf)
 	baseAddr := uintptr(unsafe.Pointer(&buf[0]))
 	for {
@@ -105,7 +111,17 @@ func (p *Process) CmdlineSliceWithContext(_ context.Context) ([]string, error) {
 			break
 		}
 		offset := argvp - baseAddr
-		length := uintptr(bytes.IndexByte(buf[offset:], 0))
+		// Reject a malformed/truncated sysctl reply whose pointers fall
+		// outside buf or whose strings are not NUL-terminated, which would
+		// otherwise cause the slice operations below to panic.
+		if offset >= uintptr(len(buf)) {
+			return nil, fmt.Errorf("malformed KERN_PROC_ARGV reply for pid %d: argv pointer out of bounds", p.Pid)
+		}
+		idx := bytes.IndexByte(buf[offset:], 0)
+		if idx < 0 {
+			return nil, fmt.Errorf("malformed KERN_PROC_ARGV reply for pid %d: argv string not NUL-terminated", p.Pid)
+		}
+		length := uintptr(idx)
 		str := string(buf[offset : offset+length])
 		strParts = append(strParts, str)
 	}
@@ -305,6 +321,10 @@ func (p *Process) ChildrenWithContext(ctx context.Context) ([]*Process, error) {
 	return ret, nil
 }
 
+func (*Process) MemoryInfoExWithContext(_ context.Context) (*MemoryInfoExStat, error) {
+	return nil, common.ErrNotImplementedError
+}
+
 func (*Process) ConnectionsWithContext(_ context.Context) ([]net.ConnectionStat, error) {
 	return nil, common.ErrNotImplementedError
 }
@@ -346,6 +366,10 @@ func (*Process) NumFDsWithContext(_ context.Context) (int32, error) {
 	return 0, common.ErrNotImplementedError
 }
 
+func (*Process) EnvironWithContext(_ context.Context) ([]string, error) {
+	return nil, common.ErrNotImplementedError
+}
+
 func (p *Process) getKProc() (*KinfoProc, error) {
 	buf, length, err := callKernProcSyscall(KernProcPID, p.Pid)
 	if err != nil {
@@ -377,6 +401,9 @@ func callKernProcSyscall(op, arg int32) ([]byte, uint64, error) {
 		0)
 	if err != 0 {
 		return nil, length, err
+	}
+	if length == 0 {
+		return nil, 0, errors.New("empty KinfoProc")
 	}
 
 	count := int32(length / uint64(sizeOfKinfoProc))

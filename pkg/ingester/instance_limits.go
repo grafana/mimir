@@ -31,14 +31,17 @@ var (
 	errMaxInflightRequestsBytesReached = newInstanceLimitReachedError(globalerror.IngesterMaxInflightPushRequestsBytes.MessageWithPerInstanceLimitConfig("the write request has been rejected because the ingester exceeded the allowed total size in bytes of inflight push requests", maxInflightPushRequestsBytesFlag))
 )
 
-// InstanceLimits describes limits used by ingester. Reaching any of these will result in Push method to return
-// (internal) error.
+// InstanceLimits describes limits used by ingester.
 type InstanceLimits struct {
 	MaxIngestionRate             float64 `yaml:"max_ingestion_rate" category:"advanced"`
 	MaxInMemoryTenants           int64   `yaml:"max_tenants" category:"advanced"`
 	MaxInMemorySeries            int64   `yaml:"max_series" category:"advanced"`
 	MaxInflightPushRequests      int64   `yaml:"max_inflight_push_requests" category:"advanced"`
 	MaxInflightPushRequestsBytes int64   `yaml:"max_inflight_push_requests_bytes" category:"advanced"`
+
+	EarlyHeadCompactionMinInMemorySeries int64 `yaml:"early_head_compaction_min_in_memory_series" category:"experimental" doc:"description=When greater than 0, overrides -blocks-storage.tsdb.early-head-compaction-min-in-memory-series. Set it in the runtime configuration to change the early compaction threshold without restarting the ingester. 0 = use the value of -blocks-storage.tsdb.early-head-compaction-min-in-memory-series.|default=0"`
+
+	LabelValueBytesMetricThreshold int `yaml:"label_value_bytes_metric_threshold" category:"experimental" doc:"description=The total size, in bytes, of the distinct values of a single label name held in memory per tenant, across the cluster before replication, at which ingesters start reporting the label name through the cortex_ingester_label_value_bytes_over_threshold metric. Unlike the other instance limits, the value is global per tenant and ingesters divide it by the tenant's shard size. Set it in the runtime configuration to change the threshold without restarting the ingester. The per-tenant label_value_bytes_metric_threshold limit overrides it when greater than 0. 0 = disabled, unless set per tenant.|default=0"`
 }
 
 func (l *InstanceLimits) RegisterFlags(f *flag.FlagSet) {

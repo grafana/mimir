@@ -209,6 +209,16 @@ func (e *Engine) NewInstantQuery(ctx context.Context, q storage.Queryable, opts 
 	return e.newQueryFromPlanner(ctx, q, opts, qs, types.NewInstantQueryTimeRange(ts))
 }
 
+// AcquireQuerySlot implements promql.QuerySlotAcquirer. It records work that does not run a
+// query, such as query cost estimation, in the active query tracker.
+func (e *Engine) AcquireQuerySlot(ctx context.Context, qs string) (func(), error) {
+	queryID, err := e.activeQueryTracker.InsertWithDetails(ctx, qs, "cost-estimation", false, types.QueryTimeRange{})
+	if err != nil {
+		return func() {}, err
+	}
+	return func() { e.activeQueryTracker.Delete(queryID) }, nil
+}
+
 func (e *Engine) NewRangeQuery(ctx context.Context, q storage.Queryable, opts promql.QueryOpts, qs string, start, end time.Time, interval time.Duration) (promql.Query, error) {
 	if interval <= 0 {
 		return nil, apierror.Newf(apierror.TypeBadData, "%v is not a valid interval for a range query, must be greater than 0", interval)
@@ -228,7 +238,12 @@ func (e *Engine) newQueryFromPlanner(ctx context.Context, queryable storage.Quer
 	}
 
 	if opts == nil {
-		opts = promql.NewPrometheusQueryOpts(false, 0, nil)
+		opts = types.NewMimirQueryOpts(false, 0, nil, nil)
+	}
+
+	var explain []types.ExplainValue
+	if m, ok := opts.(*types.MimirQueryOpts); ok {
+		explain = m.Explain()
 	}
 
 	lookbackDelta := opts.LookbackDelta()
@@ -236,7 +251,7 @@ func (e *Engine) newQueryFromPlanner(ctx context.Context, queryable storage.Quer
 		lookbackDelta = e.lookbackDelta
 	}
 
-	plan, err := e.planner.NewQueryPlan(ctx, qs, timeRange, lookbackDelta, enableDelayedNameRemoval, NoopPlanningObserver{})
+	plan, err := e.planner.NewQueryPlan(ctx, qs, timeRange, lookbackDelta, enableDelayedNameRemoval, explain, NoopPlanningObserver{})
 	if err != nil {
 		return nil, err
 	}

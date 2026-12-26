@@ -109,10 +109,10 @@
     $.removeReplicasFromSpec +
     statefulSet.mixin.metadata.withLabelsMixin({
       'grafana.com/prepare-downscale': 'true',
-      'grafana.com/min-time-between-zones-downscale': '0',  // Follower zones should adjust their number of instances based on leader zone immediately.
     }) +
     statefulSet.mixin.metadata.withAnnotationsMixin(
       {
+        'grafana.com/min-time-between-zones-downscale': '0',  // Follower zones should adjust their number of instances based on leader zone immediately.
         'grafana.com/prepare-downscale-http-path': 'ingester/prepare-shutdown',  // We want to tell ingesters that they are shutting down.
         'grafana.com/prepare-downscale-http-port': '%(server_http_port)s' % $._config,
       } + (
@@ -216,6 +216,13 @@
          'the %s ScaledObject must have minReplicaCount > 0' % $._config.ingest_storage_ingester_autoscaling_primary_zone,
   assert $.ingest_storage_ingester_primary_zone_scaling == null || $.ingest_storage_ingester_primary_zone_scaling.spec.maxReplicaCount > 0 :
          'the %s ScaledObject must have maxReplicaCount > 0' % $._config.ingest_storage_ingester_autoscaling_primary_zone,
+
+  local maxDerivedTokenPartitionsError = if $.ingest_storage_ingester_primary_zone_scaling == null then null else $.validateMaxDerivedTokenPartitions(
+    'the %s ScaledObject' % $._config.ingest_storage_ingester_autoscaling_primary_zone,
+    [$.ingest_storage_ingester_primary_zone_scaling.spec.maxReplicaCount],
+    $._config.ingest_storage_partition_ring_max_derived_token_partitions,
+  ),
+  assert maxDerivedTokenPartitionsError == null : maxDerivedTokenPartitionsError,
 
   // Utility used to override a field only if exists in super.
   local overrideSuperIfExists(name, override) = if !( name in super) || super[name] == null || super[name] == {} then null else

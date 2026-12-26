@@ -38,12 +38,9 @@ type Config struct {
 	// produce before flushing it; zero flushes as soon as possible.
 	Linger time.Duration
 
-	// BatchMaxBytes caps the uncompressed wire size of a single per-partition
-	// RecordBatch. It must be set at or below the WarpStream agents'
-	// message.max.bytes: the client guarantees no per-partition batch exceeds
-	// this value (splitting oversized partition groups across batches), so as
-	// long as the cap is <= the agent limit the broker never rejects a flush
-	// with MessageTooLarge.
+	// BatchMaxBytes sets the uncompressed record-admission and batching budget.
+	// Merging and intact groups can exceed it; it is not a final wire-size cap.
+	// Keep it <= the effective WarpStream per-record limit for the target topics.
 	BatchMaxBytes int32
 
 	// DirectProducer holds the per-attempt timing enforced at the kgo
@@ -69,11 +66,16 @@ type Config struct {
 	// MetadataRefreshInterval is how often the AgentPool is refreshed in the
 	// background. Each refresh updates the partition assignment strategy and
 	// purges agent-stats entries for agents that have left the cluster.
+	//
+	// Also sets franz-go's MetadataMinAge and MetadataMaxAge. Must be between
+	// 10ms and 1h, inclusive. On-demand AgentPool refreshes use their own schedule.
 	MetadataRefreshInterval time.Duration
 
-	// OnDemandMetadataRefreshInterval is the minimum time between the start of
-	// Metadata refreshes triggered by routing misses. Must be > 0 and no
-	// greater than MetadataRefreshInterval.
+	// OnDemandMetadataRefreshInterval is the shortest gap between the start of
+	// on-demand Metadata refreshes. Repeated on-demand fetches double that gap
+	// up to MetadataRefreshInterval, and a periodic fetch puts it back. That
+	// includes a routing miss, and follow-ups while a refresh keeps excluding
+	// a leader. Must be > 0 and no greater than MetadataRefreshInterval.
 	OnDemandMetadataRefreshInterval time.Duration
 }
 
@@ -181,8 +183,8 @@ func (c *Config) Validate() error {
 	if c.ClusterStatsTTL <= 0 {
 		return errors.New("cluster stats TTL must be positive")
 	}
-	if c.MetadataRefreshInterval <= 0 {
-		return errors.New("metadata refresh interval must be positive")
+	if c.MetadataRefreshInterval < 10*time.Millisecond || c.MetadataRefreshInterval > time.Hour {
+		return errors.New("metadata refresh interval must be between 10ms and 1h")
 	}
 	if c.OnDemandMetadataRefreshInterval <= 0 {
 		return errors.New("on-demand metadata refresh interval must be positive")
@@ -264,8 +266,9 @@ func WithLinger(d time.Duration) Opt {
 	return opt{func(c *Config) { c.Linger = d }}
 }
 
-// WithBatchMaxBytes caps the uncompressed wire size of a single per-partition
-// RecordBatch. Set it at or below the agents' message.max.bytes.
+// WithBatchMaxBytes sets the uncompressed record-admission and batching budget.
+// It does not cap final merged batches or requests. Keep it <= the effective
+// WarpStream per-record limit for the target topics.
 func WithBatchMaxBytes(n int32) Opt {
 	return opt{func(c *Config) { c.BatchMaxBytes = n }}
 }
@@ -283,13 +286,18 @@ func WithProduceRequestTimeoutOverhead(d time.Duration) Opt {
 }
 
 // WithHealthCheckSlowMultiplier sets the factor over the cluster baseline
-// latency above which an agent is marked slow. Must be >= 1.
+// latency above which an agent is marked slow. Must be >= 1. Near 1, agents just
+// above the mean count as slow, so normal latency differences can trip
+// MaxSlowFraction and suppress proactive hedging; raise
+// WithHealthCheckMaxSlowFraction with it.
 func WithHealthCheckSlowMultiplier(v float64) Opt {
 	return opt{func(c *Config) { c.HealthCheck.SlowMultiplier = v }}
 }
 
-// WithHealthCheckMaxSlowFraction sets the fraction of slow agents at or above
-// which slow-based action is suppressed.
+// WithHealthCheckMaxSlowFraction sets the fraction of slow agents above which
+// slow-based action is suppressed. The effective threshold is max(v, 1/N) for
+// N agents with a measured latency, so in a small cluster one slow agent never
+// trips it.
 func WithHealthCheckMaxSlowFraction(v float64) Opt {
 	return opt{func(c *Config) { c.HealthCheck.MaxSlowFraction = v }}
 }
@@ -300,8 +308,10 @@ func WithHealthCheckFaultyThreshold(v float64) Opt {
 	return opt{func(c *Config) { c.HealthCheck.FaultyThreshold = v }}
 }
 
-// WithHealthCheckMaxFaultyFraction sets the fraction of faulty agents at or
-// above which faulty-based action is suppressed.
+// WithHealthCheckMaxFaultyFraction sets the fraction of faulty agents above
+// which faulty-based action is suppressed. The effective threshold is
+// max(v, 1/N) for N agents with a request in the window, so in a small cluster
+// one faulty agent never trips it.
 func WithHealthCheckMaxFaultyFraction(v float64) Opt {
 	return opt{func(c *Config) { c.HealthCheck.MaxFaultyFraction = v }}
 }
@@ -330,14 +340,16 @@ func WithClusterStatsTTL(d time.Duration) Opt {
 }
 
 // WithMetadataRefreshInterval sets how often the agent pool is refreshed in the
-// background.
+// background and sets franz-go's minimum and maximum metadata ages. Must be
+// between 10ms and 1h, inclusive.
 func WithMetadataRefreshInterval(d time.Duration) Opt {
 	return opt{func(c *Config) { c.MetadataRefreshInterval = d }}
 }
 
-// WithOnDemandMetadataRefreshInterval sets the minimum time between the start
-// of Metadata refreshes triggered by routing misses. It must be no greater
-// than the background MetadataRefreshInterval.
+// WithOnDemandMetadataRefreshInterval sets the shortest gap between the start
+// of on-demand Metadata refreshes. Repeated on-demand fetches double that gap
+// up to the background MetadataRefreshInterval, which puts the gap back when
+// it runs. The gap must be no greater than that interval.
 func WithOnDemandMetadataRefreshInterval(d time.Duration) Opt {
 	return opt{func(c *Config) { c.OnDemandMetadataRefreshInterval = d }}
 }

@@ -166,9 +166,10 @@ std.manifestYamlDoc({
     for zoneIdx in std.range(0, std.length(zones) - 1)
   },
 
-  // The ruler evaluates rules via remote rule evaluation, so it never reads or writes blocks. It's not
-  // compartment-bound either, but the startup object-storage sanity check still requires a blocks bucket
-  // that exists, so point it at read compartment 0's bucket (the choice is arbitrary and unused).
+  // The ruler evaluates rules via remote rule evaluation (required with compartments), sending queries to
+  // the query-frontend, so it never reads blocks. It's not compartment-bound either, but the startup
+  // object-storage sanity check still requires a blocks bucket that exists, so point it at read
+  // compartment 0's bucket (the choice is arbitrary and unused).
   rulers(count):: if count <= 0 then {} else {
     ['ruler-%d' % id]: mimirService({
       name: 'ruler-' + id,
@@ -177,6 +178,7 @@ std.manifestYamlDoc({
       jaegerApp: 'ruler-%d' % id,
       // The ruler writes rule results through distributors, which own write-compartment routing.
       extraArguments: [
+        '-ruler.query-frontend.address=dns:///query-frontend:9095',
         '-ruler.distributor.address=dns:///distributor:9095',
         '-blocks-storage.s3.bucket-name=mimir-blocks-rc-0',
       ],
@@ -322,7 +324,7 @@ std.manifestYamlDoc({
   // of 1. The host port is 29092 + write compartment ID.
   kafka_clusters:: {
     ['kafka-wc-%d' % wc]: {
-      image: 'confluentinc/cp-kafka:latest',
+      image: 'confluentinc/cp-kafka:8.4.1@sha256:aacc720b6b59b90ca1e27676dc4524e45e1cf60ae23fe6a149c7958eac2af3f5',
       hostname: 'kafka-wc-%d' % wc,
       environment: [
         'CLUSTER_ID=zH1GDqcNTzGMDCXm5VZQdg',  // Cluster ID is required in KRaft mode; the value is a random UUID.
@@ -366,7 +368,7 @@ std.manifestYamlDoc({
   // 8090 + write compartment ID.
   redpanda_console:: {
     ['redpanda-console-wc-%d' % wc]: {
-      image: 'docker.redpanda.com/redpandadata/console:latest',
+      image: 'docker.redpanda.com/redpandadata/console:v3.13.1',
       environment: [
         'KAFKA_BROKERS=kafka-wc-%d:9092' % wc,
       ],
@@ -379,20 +381,20 @@ std.manifestYamlDoc({
 
   memcached:: {
     memcached: {
-      image: 'memcached:1.6.19-alpine',
+      image: 'memcached:1.6.47-alpine@sha256:6cddaa7796e9322de7ca2778b48ed7878c51b6514acaa68773f3282a75c76f32',
     },
   },
 
   grafana:: {
     grafana: {
-      image: 'grafana/grafana:10.4.3',
+      image: 'grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2',
       environment: [
         'GF_AUTH_ANONYMOUS_ENABLED=true',
         'GF_AUTH_ANONYMOUS_ORG_ROLE=Admin',
       ],
       volumes: [
         './config/datasource-mimir.yaml:/etc/grafana/provisioning/datasources/mimir.yaml',
-        './config/grafana-provisioning.yaml:/etc/grafana/provisioning/dashboards/local.yml',
+        './config/dashboards-mimir.yaml:/etc/grafana/provisioning/dashboards/mimir.yaml',
         '../../operations/mimir-mixin-compiled/dashboards:/var/lib/grafana/dashboards',
       ],
       ports: ['3000:3000'],
@@ -403,7 +405,7 @@ std.manifestYamlDoc({
     // Scrape the metrics also with the Grafana agent (useful to test metadata ingestion
     // until metadata remote write is not supported by Prometheus).
     'grafana-agent': {
-      image: 'grafana/agent:v0.40.0',
+      image: 'grafana/agent:v0.44.8',
       command: ['run', '--storage.path=/tmp', '--server.http.listen-addr=127.0.0.1:9091', '/etc/agent-config/grafana-agent.flow'],
       volumes: ['./config:/etc/agent-config'],
       ports: ['9091:9091'],
@@ -415,7 +417,7 @@ std.manifestYamlDoc({
 
   tempo:: {
     tempo: {
-      image: 'grafana/tempo:2.10.3',
+      image: 'grafana/tempo:2.10.11@sha256:e9b87299373f864bcab2ec24e7c65a02569128587f7db375fd2f6d7a0cd2a745',
       command: ['-config.file=/etc/config/tempo.yaml'],
       volumes: ['./config:/etc/config'],
       ports: [
@@ -484,4 +486,6 @@ std.manifestYamlDoc({
   },
 
   // "true" option for std.manifestYamlDoc indents arrays in objects.
-}, true)
+  // quote_keys=false quotes a key only when YAML needs quotes.
+  // The Renovate docker-compose manager reads only the docker-compose.yml lines that start with "image:".
+}, true, quote_keys=false)

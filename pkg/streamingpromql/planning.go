@@ -65,16 +65,17 @@ func (e ErrSmoothedIncompatibleFunction) Error() string {
 }
 
 type QueryPlanner struct {
-	activeQueryTracker       QueryTracker
-	noStepSubqueryIntervalFn func(rangeMillis int64) int64
-	astOptimizationPasses    []optimize.ASTOptimizationPass
-	planOptimizationPasses   []optimize.QueryPlanOptimizationPass
-	planStageLatency         *prometheus.HistogramVec
-	generatedPlans           *prometheus.CounterVec
-	versionProvider          QueryPlanVersionProvider
-	planningMetricsTracker   *planningmetrics.MetricsTracker
-	logger                   log.Logger
-	parser                   parser.Parser
+	activeQueryTracker         QueryTracker
+	noStepSubqueryIntervalFn   func(rangeMillis int64) int64
+	astOptimizationPasses      []optimize.ASTOptimizationPass
+	planOptimizationPasses     []optimize.QueryPlanOptimizationPass
+	planStageLatency           *prometheus.HistogramVec
+	generatedPlans             *prometheus.CounterVec
+	versionProvider            QueryPlanVersionProvider
+	planningMetricsTracker     *planningmetrics.MetricsTracker
+	logger                     log.Logger
+	parser                     parser.Parser
+	captureCanonicalExpression bool
 
 	// Replaced during testing to ensure timing produces consistent results.
 	TimeSince func(time.Time) time.Duration
@@ -112,6 +113,12 @@ func NewQueryPlanner(opts EngineOpts, versionProvider QueryPlanVersionProvider) 
 		planner.RegisterQueryPlanOptimizationPass(plan.NewRemoveStaticallyEmptyExpressionsOptimizationPass(opts.CommonOpts.Reg, opts.Logger))
 	}
 
+	// Selector narrowing runs before range vector splitting, common subexpression elimination and
+	// multi-aggregation, so it doesn't need to know the nodes that these passes add.
+	if opts.EnableNarrowBinarySelectors {
+		planner.RegisterQueryPlanOptimizationPass(plan.NewNarrowSelectorsOptimizationPass(opts.CommonOpts.Reg, opts.Logger))
+	}
+
 	// Range vector splitting must run before projection pushdown and skip histogram decoding, if those are enabled.
 	if opts.RangeVectorSplitting.Enabled {
 		splitInterval := opts.RangeVectorSplitting.SplitInterval
@@ -141,12 +148,8 @@ func NewQueryPlanner(opts EngineOpts, versionProvider QueryPlanVersionProvider) 
 		return nil, errors.New("cannot enable range query range vector common subexpression elimination without common subexpression elimination")
 	}
 
-	if opts.EnableScalarCommonSubexpressionElimination && !opts.EnableCommonSubexpressionElimination {
-		return nil, errors.New("cannot enable scalar common subexpression elimination without common subexpression elimination")
-	}
-
 	if opts.EnableCommonSubexpressionElimination {
-		planner.RegisterQueryPlanOptimizationPass(commonsubexpressionelimination.NewOptimizationPass(opts.EnableSubsetSelectorElimination, opts.EnableRangeQueryRangeVectorCommonSubexpressionElimination, opts.EnableScalarCommonSubexpressionElimination, opts.CommonOpts.Reg, opts.Logger))
+		planner.RegisterQueryPlanOptimizationPass(commonsubexpressionelimination.NewOptimizationPass(opts.EnableSubsetSelectorElimination, opts.EnableRangeQueryRangeVectorCommonSubexpressionElimination, opts.CommonOpts.Reg, opts.Logger))
 	}
 
 	if opts.EnableMultiAggregation {
@@ -155,10 +158,6 @@ func NewQueryPlanner(opts EngineOpts, versionProvider QueryPlanVersionProvider) 
 		}
 
 		planner.RegisterQueryPlanOptimizationPass(multiaggregation.NewOptimizationPass(opts.CommonOpts.Reg))
-	}
-
-	if opts.EnableNarrowBinarySelectors {
-		planner.RegisterQueryPlanOptimizationPass(plan.NewNarrowSelectorsOptimizationPass(opts.CommonOpts.Reg, opts.Logger))
 	}
 
 	if opts.RangeQuerySplittingAndCaching.SplitEnabled || opts.RangeQuerySplittingAndCaching.CacheEnabled {
@@ -205,9 +204,10 @@ func NewQueryPlannerWithoutOptimizationPasses(opts EngineOpts, versionProvider Q
 			Name: "cortex_mimir_query_engine_plans_generated_total",
 			Help: "Total number of query plans generated.",
 		}, []string{"version"}),
-		planningMetricsTracker: planningmetrics.NewMetricsTracker(opts.CommonOpts.Reg),
-		versionProvider:        versionProvider,
-		parser:                 promqlParser,
+		planningMetricsTracker:     planningmetrics.NewMetricsTracker(opts.CommonOpts.Reg),
+		versionProvider:            versionProvider,
+		parser:                     promqlParser,
+		captureCanonicalExpression: opts.RangeQuerySplittingAndCaching.CaptureCanonicalExpression,
 
 		logger:    opts.Logger,
 		TimeSince: time.Since,
@@ -267,6 +267,15 @@ func (p *QueryPlanner) ParseAndApplyASTOptimizationPasses(ctx context.Context, p
 		return nil, err
 	}
 
+	params.CanonicalExpression = ""
+	if p.captureCanonicalExpression && !params.TimeRange.IsInstant && expr.Type() == parser.ValueTypeVector &&
+		!params.CacheDisabled && !slices.Contains(params.Explain, types.EXPLAIN_VALUE_COST) {
+		// Capture after preprocessing resolves time-dependent syntax, but before
+		// sharding or other optimizations rewrite the expression. If it cannot
+		// be represented faithfully, leave it empty and continue planning.
+		params.CanonicalExpression, _ = canonicalExpression(expr)
+	}
+
 	for _, o := range p.astOptimizationPasses {
 		expr, err = p.runASTStage(o.Name(), observer, func() (parser.Expr, error) { return o.Apply(ctx, expr, params) })
 
@@ -296,7 +305,7 @@ func (p *QueryPlanner) ensureSubqueryStepsPopulated(expr parser.Expr) {
 	})
 }
 
-func (p *QueryPlanner) NewQueryPlan(ctx context.Context, qs string, timeRange types.QueryTimeRange, lookbackDelta time.Duration, enableDelayedNameRemoval bool, observer PlanningObserver) (*planning.QueryPlan, error) {
+func (p *QueryPlanner) NewQueryPlan(ctx context.Context, qs string, timeRange types.QueryTimeRange, lookbackDelta time.Duration, enableDelayedNameRemoval bool, explain []types.ExplainValue, observer PlanningObserver) (*planning.QueryPlan, error) {
 	spanLogger, ctx := spanlogger.New(ctx, p.logger, tracer, "QueryPlanner.NewQueryPlan")
 	defer spanLogger.Finish()
 	spanLogger.SetTag("query", qs)
@@ -320,6 +329,7 @@ func (p *QueryPlanner) NewQueryPlan(ctx context.Context, qs string, timeRange ty
 		EnableDelayedNameRemoval: enableDelayedNameRemoval,
 		LookbackDelta:            lookbackDelta,
 		CacheDisabled:            requestoptions.OptionsFromContext(ctx).CacheDisabled,
+		Explain:                  explain,
 	}
 
 	expr, err := p.ParseAndApplyASTOptimizationPasses(ctx, params, observer)
@@ -378,6 +388,8 @@ func (p *QueryPlanner) NewQueryPlan(ctx context.Context, qs string, timeRange ty
 	}
 
 	p.generatedPlans.WithLabelValues(plan.Version.String()).Inc()
+
+	plan = p.assignNodeIdentifiers(plan)
 
 	if err := observer.OnAllPlanningStagesComplete(plan); err != nil {
 		return nil, err
@@ -503,6 +515,25 @@ func (p *QueryPlanner) runPlanningStage(stageName string, observer PlanningObser
 	}
 
 	return plan, nil
+}
+
+// assignNodeIdentifiers assigns a unique ID to each node in a query plan in a deterministic order
+// (depth first). The same IDs will be generated for the same nodes given the same query plan. This
+// must be run after all optimization passes have run and made all modifications to the plan that
+// they will make.
+func (p *QueryPlanner) assignNodeIdentifiers(plan *planning.QueryPlan) *planning.QueryPlan {
+	id := int64(1)
+
+	_ = optimize.Walk(plan.Root, optimize.VisitorFunc(func(node planning.Node, path []planning.Node) (bool, error) {
+		if node.GetNodeId() == 0 {
+			node.SetNodeId(id)
+			id++
+		}
+
+		return true, nil
+	}))
+
+	return plan
 }
 
 func (p *QueryPlanner) nodeFromExpr(expr parser.Expr, timeRange types.QueryTimeRange) (planning.Node, error) {
@@ -657,8 +688,8 @@ func (p *QueryPlanner) nodeFromExpr(expr parser.Expr, timeRange types.QueryTimeR
 			}
 
 			return &core.EvaluationRoot{
-				EvaluationRootDetails: &core.EvaluationRootDetails{},
 				Inner:                 inner,
+				EvaluationRootDetails: &core.EvaluationRootDetails{},
 			}, nil
 		}
 
