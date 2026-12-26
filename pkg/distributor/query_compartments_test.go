@@ -130,7 +130,7 @@ func TestDistributor_QueryStream_ShouldSupportCompartments(t *testing.T) {
 			}
 
 			queryMetrics := stats.NewQueryMetrics(distributorRegistries[0])
-			resp, err := d.QueryStream(ctx, queryMetrics, 0, 10, testData.matchers...)
+			resp, err := d.QueryStream(ctx, queryMetrics, 0, 10, nil, testData.matchers...)
 			require.NoError(t, err)
 
 			responseMatrix, err := ingester_client.StreamingSeriesToMatrixForTests(0, 5, resp.StreamingSeries)

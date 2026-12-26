@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/mimir/pkg/querier/stats"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 func TestQueryLimiter_AddSeries_ShouldReturnNoErrorOnLimitNotExceeded(t *testing.T) {
@@ -169,6 +170,35 @@ func TestQueryLimiter_AddEstimatedChunks_IgnoresDisabledLimit(t *testing.T) {
 	err := limiter.AddEstimatedChunks(100)
 	require.NoError(t, err)
 	assertRejectedQueriesMetricValue(t, reg, 0, 0, 0, 0)
+}
+
+func TestQueryLimiter_NilMetricsEnforcesLimits(t *testing.T) {
+	// Speculative probes pass nil queryMetrics to enforce limits without incrementing
+	// cortex_querier_queries_rejected_total.
+	ql := NewQueryLimiter(1, 10, 5, 5, nil)
+
+	require.NoError(t, ql.AddSeries(labels.FromStrings(model.MetricNameLabel, "m1")))
+	err := ql.AddSeries(labels.FromStrings(model.MetricNameLabel, "m2"))
+	require.Error(t, err)
+	require.True(t, validation.IsLimitError(err))
+
+	require.NoError(t, ql.AddChunkBytes(10))
+	err = ql.AddChunkBytes(1)
+	require.Error(t, err)
+	require.True(t, validation.IsLimitError(err))
+
+	require.NoError(t, ql.AddChunks(5))
+	err = ql.AddChunks(1)
+	require.Error(t, err)
+	require.True(t, validation.IsLimitError(err))
+
+	require.NoError(t, ql.AddEstimatedChunks(5))
+	err = ql.AddEstimatedChunks(1)
+	require.Error(t, err)
+	require.True(t, validation.IsLimitError(err))
+
+	require.False(t, RejectionMetricsSuppressed(t.Context()))
+	require.True(t, RejectionMetricsSuppressed(ContextWithSuppressedRejectionMetrics(t.Context())))
 }
 
 func BenchmarkQueryLimiter_AddSeries(b *testing.B) {

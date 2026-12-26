@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
@@ -36,7 +37,7 @@ func TestSeriesDeduplicator_Deduplicate_HashCollision(t *testing.T) {
 
 	deduplicator := &seriesDeduplicator{
 		uniqueSeriesMx: sync.Mutex{},
-		uniqueSeries:   make(map[uint64]labels.Labels),
+		uniqueSeries:   make(map[uint64]trackedSeriesLabels),
 		metrics:        NewSeriesDeduplicatorMetrics(prometheus.NewPedanticRegistry()),
 	}
 	memoryTracker := NewUnlimitedMemoryConsumptionTracker(context.Background())
@@ -105,7 +106,7 @@ func TestSeriesDeduplicator_Deduplicate_HashCollisionWithThreeCollidingSeries(t 
 
 	deduplicator := &seriesDeduplicator{
 		uniqueSeriesMx: sync.Mutex{},
-		uniqueSeries:   make(map[uint64]labels.Labels),
+		uniqueSeries:   make(map[uint64]trackedSeriesLabels),
 		metrics:        NewSeriesDeduplicatorMetrics(prometheus.NewPedanticRegistry()),
 	}
 	memoryTracker := NewUnlimitedMemoryConsumptionTracker(context.Background())
@@ -206,6 +207,139 @@ func TestSeriesDeduplicator_Deduplicate_MemoryTrackingWithDuplicates(t *testing.
 	require.NoError(t, err)
 	afterDuplicateB := memoryTracker.CurrentEstimatedMemoryConsumptionBytes()
 	require.Equal(t, afterSecondAdd, afterDuplicateB, "Memory should not increase for duplicate series")
+}
+
+func TestSeriesDeduplicator_MarkReleasedAndRelease(t *testing.T) {
+	seriesA := labels.FromStrings(model.MetricNameLabel, "metric_a", "label", "value_a")
+	seriesB := labels.FromStrings(model.MetricNameLabel, "metric_b", "label", "value_b")
+	seriesC := labels.FromStrings(model.MetricNameLabel, "metric_c", "label", "value_c")
+
+	t.Run("partial consumption releases remaining bytes on Release", func(t *testing.T) {
+		dedup := NewSeriesLabelsDeduplicator(NewSeriesDeduplicatorMetrics(prometheus.NewPedanticRegistry()))
+		tracker := NewMemoryConsumptionTracker(t.Context(), 1<<20, nil, "test")
+
+		for _, s := range []labels.Labels{seriesA, seriesB, seriesA, seriesC} {
+			_, err := dedup.Deduplicate(s, tracker)
+			require.NoError(t, err)
+		}
+		require.Equal(t, seriesA.ByteSize()+seriesB.ByteSize()+seriesC.ByteSize(), tracker.CurrentEstimatedMemoryConsumptionBytes())
+
+		// Simulate consuming only seriesA before stopping iteration early.
+		require.True(t, dedup.MarkReleased(seriesA))
+		tracker.DecreaseMemoryConsumptionForLabels(seriesA)
+		require.Equal(t, seriesB.ByteSize()+seriesC.ByteSize(), tracker.CurrentEstimatedMemoryConsumptionBytes())
+
+		// Release frees the unconsumed seriesB and seriesC bytes; a second call is a no-op.
+		dedup.Release(tracker)
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+		dedup.Release(tracker)
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+
+		// Late MarkReleased after Release must return false so callers do not double-decrease.
+		require.False(t, dedup.MarkReleased(seriesB))
+	})
+
+	t.Run("zero consumed releases all bytes and ignores subsequent Deduplicate", func(t *testing.T) {
+		dedup := NewSeriesLabelsDeduplicator(NewSeriesDeduplicatorMetrics(prometheus.NewPedanticRegistry()))
+		tracker := NewMemoryConsumptionTracker(t.Context(), 1<<20, nil, "test")
+
+		_, err := dedup.Deduplicate(seriesA, tracker)
+		require.NoError(t, err)
+		_, err = dedup.Deduplicate(seriesB, tracker)
+		require.NoError(t, err)
+
+		dedup.Release(tracker)
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+
+		// Deduplicating after Release must not charge the tracker again, and MarkReleased must
+		// return false because the deduplicator never charged seriesC.
+		_, err = dedup.Deduplicate(seriesC, tracker)
+		require.NoError(t, err)
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+		require.False(t, dedup.MarkReleased(seriesC))
+	})
+
+	t.Run("manual labels do not reduce deduplicator balance and stay releasable after Release", func(t *testing.T) {
+		dedup := NewSeriesLabelsDeduplicator(NewSeriesDeduplicatorMetrics(prometheus.NewPedanticRegistry()))
+		tracker := NewMemoryConsumptionTracker(t.Context(), 1<<20, nil, "test")
+
+		manualBefore := labels.FromStrings(model.MetricNameLabel, "manual_before", "label", "m1")
+		manualAfter := labels.FromStrings(model.MetricNameLabel, "manual_after", "label", "m2")
+
+		// Charge manual labels directly on tracker, and deduplicated labels via dedup.
+		require.NoError(t, tracker.IncreaseMemoryConsumptionForLabels(manualBefore))
+		require.NoError(t, tracker.IncreaseMemoryConsumptionForLabels(manualAfter))
+		_, err := dedup.Deduplicate(seriesA, tracker)
+		require.NoError(t, err)
+		_, err = dedup.Deduplicate(seriesB, tracker)
+		require.NoError(t, err)
+
+		// Consuming manualBefore must not reduce dedup's unreleasedBytes for seriesA/seriesB.
+		require.True(t, dedup.MarkReleased(manualBefore))
+		tracker.DecreaseMemoryConsumptionForLabels(manualBefore)
+
+		// Release must free both unconsumed deduplicated series, leaving only manualAfter.
+		dedup.Release(tracker)
+		require.Equal(t, manualAfter.ByteSize(), tracker.CurrentEstimatedMemoryConsumptionBytes())
+
+		// After Release, manualAfter must still be allowed to decrease tracker, whereas seriesA must not.
+		require.False(t, dedup.MarkReleased(seriesA))
+		require.True(t, dedup.MarkReleased(manualAfter))
+		tracker.DecreaseMemoryConsumptionForLabels(manualAfter)
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+	})
+
+	t.Run("duplicate MarkReleased and hash collision tracking", func(t *testing.T) {
+		const collisionHash = uint64(42)
+		dedup := &seriesDeduplicator{
+			uniqueSeriesMx: sync.Mutex{},
+			uniqueSeries:   make(map[uint64]trackedSeriesLabels),
+			hashFunc:       func(labels.Labels) uint64 { return collisionHash },
+			metrics:        NewSeriesDeduplicatorMetrics(prometheus.NewPedanticRegistry()),
+		}
+		tracker := NewMemoryConsumptionTracker(t.Context(), 1<<20, nil, "test")
+
+		// Force seriesA into uniqueSeries and seriesB into conflictSeries on the same hash,
+		// while seriesC collides on the same hash but is charged manually.
+		_, err := dedup.Deduplicate(seriesA, tracker)
+		require.NoError(t, err)
+		_, err = dedup.Deduplicate(seriesB, tracker)
+		require.NoError(t, err)
+		require.NoError(t, tracker.IncreaseMemoryConsumptionForLabels(seriesC))
+
+		// Releasing the colliding manual label must not affect uniqueSeries/conflictSeries balances.
+		require.True(t, dedup.MarkReleased(seriesC))
+		tracker.DecreaseMemoryConsumptionForLabels(seriesC)
+
+		// Releasing the conflictSeries entry works once; a duplicate MarkReleased returns false
+		// without eating into seriesA's balance.
+		require.True(t, dedup.MarkReleased(seriesB))
+		tracker.DecreaseMemoryConsumptionForLabels(seriesB)
+		require.False(t, dedup.MarkReleased(seriesB))
+
+		// Release must still free seriesA's full byte size.
+		dedup.Release(tracker)
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+	})
+
+	t.Run("failed Deduplicate does not cache entry or affect Release", func(t *testing.T) {
+		dedup := NewSeriesLabelsDeduplicator(NewSeriesDeduplicatorMetrics(prometheus.NewPedanticRegistry()))
+		// Cap tracker right at seriesA's size so charging seriesB fails with a memory limit error.
+		tracker := NewMemoryConsumptionTracker(t.Context(), seriesA.ByteSize(), promauto.With(nil).NewCounter(prometheus.CounterOpts{}), "test")
+
+		_, err := dedup.Deduplicate(seriesA, tracker)
+		require.NoError(t, err)
+		_, err = dedup.Deduplicate(seriesB, tracker)
+		require.Error(t, err)
+
+		// A retry of seriesB while still at the limit must also fail rather than deduplicating
+		// against a failed entry.
+		_, err = dedup.Deduplicate(seriesB, tracker)
+		require.Error(t, err)
+
+		dedup.Release(tracker)
+		require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+	})
 }
 
 func BenchmarkSeriesDeduplicator_Deduplicate_WithCallerDedup_NoDuplicates(b *testing.B) {

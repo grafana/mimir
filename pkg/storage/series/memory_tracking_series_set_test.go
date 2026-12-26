@@ -131,3 +131,37 @@ func TestMemoryTrackingSeriesSet_EmptySet(t *testing.T) {
 	require.False(t, memTrackingSet.Next())
 	require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
 }
+
+func TestMemoryTrackingSeriesSetWithDeduplicator_DoesNotDoubleDecreaseAfterRelease(t *testing.T) {
+	series1 := &ConcreteSeries{
+		labels:  labels.FromStrings("foo", "bar"),
+		samples: []model.SamplePair{{Timestamp: 1, Value: 2}},
+	}
+	series2 := &ConcreteSeries{
+		labels:  labels.FromStrings("foo", "baz"),
+		samples: []model.SamplePair{{Timestamp: 3, Value: 4}},
+	}
+
+	tracker := limiter.NewMemoryConsumptionTracker(t.Context(), 0, nil, "test query")
+	dedup := limiter.NewSeriesLabelsDeduplicator(limiter.NewSeriesDeduplicatorMetrics(nil))
+	for _, s := range []storage.Series{series1, series2} {
+		_, err := dedup.Deduplicate(s.Labels(), tracker)
+		require.NoError(t, err)
+	}
+
+	innerSet := NewConcreteSeriesSetFromUnsortedSeries([]storage.Series{series1, series2})
+	memTrackingSet := NewMemoryTrackingSeriesSetWithDeduplicator(innerSet, tracker, dedup)
+
+	// Consume only the first series, then release the deduplicator as querier.Close() does.
+	require.True(t, memTrackingSet.Next())
+	require.Equal(t, series1, memTrackingSet.At())
+	require.Equal(t, series2.Labels().ByteSize(), tracker.CurrentEstimatedMemoryConsumptionBytes())
+
+	dedup.Release(tracker)
+	require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+
+	// Reading another series after Release must not decrease the tracker below zero.
+	require.True(t, memTrackingSet.Next())
+	require.Equal(t, series2, memTrackingSet.At())
+	require.Equal(t, uint64(0), tracker.CurrentEstimatedMemoryConsumptionBytes())
+}
