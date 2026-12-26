@@ -46,6 +46,8 @@ Experimental configuration and flags are subject to change.
 
 The following features are currently experimental:
 
+- Ingester query-tee
+  - Deploy this standalone gRPC proxy to compare read responses from a primary ingester and one or more shadow ingesters that own the same Kafka partition. See [Ingester query-tee](/docs/mimir/<MIMIR_VERSION>/manage/tools/ingester-query-tee/).
 - Auth
   - Label-Based Access Control (LBAC) for metric read queries
     - `-auth.label-access-control-enabled`
