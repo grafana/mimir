@@ -39,6 +39,7 @@
 * [BUGFIX] Distributor: Fix label values over the length limit getting a different, inconsistent value when they are shared by multiple series in a Remote Write 2.0 request and `-validation.label-value-length-over-limit-strategy` is set to `truncate` or `drop`. With `truncate`, label values are now truncated at a UTF-8 character boundary. #17673
 * [BUGFIX] Ingester: Fix `cortex_ingester_oldest_unshipped_block_timestamp_seconds` reading 0 when some tenants have shipped all of their blocks while other tenants still have unshipped blocks. #17360
 * [BUGFIX] Ingester: If a crash interrupts deletion of an idle TSDB, the ingester retries cleanup at startup and skips the TSDB if cleanup fails. #17843
+* [BUGFIX] Mimirtool: Fix `mimirtool rules diff` and `mimirtool rules sync` ignoring changes to a rule's `keep_firing_for`, so a change to only that field was never uploaded. #16717
 
 ### Mixin
 
