@@ -1644,8 +1644,8 @@ rules:
 	router.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, ruleGroupVersion1, w.Body.String())
-	// Iter from initial sync, get, iter from sync
-	assert.Equal(t, 3, mockCache.CountFetchCalls())
+	// Get and iter from sync
+	assert.Equal(t, 2, mockCache.CountFetchCalls())
 
 	// Store a new version of the group that is slightly different
 	req = requestFor(t, http.MethodPost, "https://localhost:8080/prometheus/config/v1/rules/namespace1", strings.NewReader(ruleGroupVersion2), "user1")
@@ -1664,8 +1664,8 @@ rules:
 	router.ServeHTTP(w, req)
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, ruleGroupVersion2, w.Body.String())
-	// Iter from initial sync, get, iter from sync, another get, iter from sync
-	assert.Equal(t, 5, mockCache.CountFetchCalls())
+	// Previous get and iter from sync, another get, iter from sync
+	assert.Equal(t, 4, mockCache.CountFetchCalls())
 
 }
 
