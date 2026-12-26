@@ -43,6 +43,8 @@ Communication between ruler and query-frontend is established over gRPC, so you 
 
 ![Architecture of Grafana Mimir's ruler component in remote mode](ruler-remote.svg)
 
+The diagram shows only the query path. The ruler still writes the resulting series through the configured rule-result write path, which defaults to an internal distributor and ingesters. For details, refer to [Rule result writes](#rule-result-writes).
+
 ### Remote over HTTP/HTTPS
 
 When the query-frontend address set via the `-ruler.query-frontend.address` CLI flag or its respective YAML configuration parameter starts with `http://` or `https://`, the ruler delegates rule evaluation to a Prometheus-compatible server. One use case for this feature is to use a proxy to federate data from multiple Mimir instances.
