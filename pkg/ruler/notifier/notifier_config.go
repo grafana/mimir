@@ -118,9 +118,12 @@ type OAuth2Config struct {
 }
 
 func (cfg *OAuth2Config) RegisterFlagsWithPrefix(prefix string, f *flag.FlagSet) {
-	f.StringVar(&cfg.ClientID, prefix+"client_id", "", "OAuth2 client ID. Enables the use of OAuth2 for authenticating with Alertmanager.")
-	f.Var(&cfg.ClientSecret, prefix+"client_secret", "OAuth2 client secret.")
-	f.StringVar(&cfg.TokenURL, prefix+"token_url", "", "Endpoint used to fetch access token.")
+	f.StringVar(&cfg.ClientID, prefix+"client-id", "", "OAuth2 client ID. Enables the use of OAuth2 for authenticating with Alertmanager.")
+	f.StringVar(&cfg.ClientID, prefix+"client_id", "", fmt.Sprintf("Deprecated: use -%sclient-id instead.", prefix))
+	f.Var(&cfg.ClientSecret, prefix+"client-secret", "OAuth2 client secret.")
+	f.Var(&cfg.ClientSecret, prefix+"client_secret", fmt.Sprintf("Deprecated: use -%sclient-secret instead.", prefix))
+	f.StringVar(&cfg.TokenURL, prefix+"token-url", "", "Endpoint used to fetch access token.")
+	f.StringVar(&cfg.TokenURL, prefix+"token_url", "", fmt.Sprintf("Deprecated: use -%stoken-url instead.", prefix))
 	f.Var(&cfg.Scopes, prefix+"scopes", "Optional scopes to include with the token request.")
 	if !cfg.EndpointParams.IsInitialized() {
 		cfg.EndpointParams = flagext.NewLimitsMap[string](nil)

@@ -3563,16 +3563,22 @@ Usage of ./cmd/mimir/mimir:
     	HTTP Basic authentication password. It overrides the password set in the URL (if any).
   -ruler.alertmanager-client.basic-auth-username string
     	HTTP Basic authentication username. It overrides the username set in the URL (if any).
-  -ruler.alertmanager-client.oauth.client_id string
+  -ruler.alertmanager-client.oauth.client-id string
     	OAuth2 client ID. Enables the use of OAuth2 for authenticating with Alertmanager.
-  -ruler.alertmanager-client.oauth.client_secret string
+  -ruler.alertmanager-client.oauth.client-secret string
     	OAuth2 client secret.
+  -ruler.alertmanager-client.oauth.client_id string
+    	Deprecated: use -ruler.alertmanager-client.oauth.client-id instead.
+  -ruler.alertmanager-client.oauth.client_secret string
+    	Deprecated: use -ruler.alertmanager-client.oauth.client-secret instead.
   -ruler.alertmanager-client.oauth.endpoint-params value
     	Optional additional URL parameters to send to the token URL. (default {})
   -ruler.alertmanager-client.oauth.scopes comma-separated-list-of-strings
     	Optional scopes to include with the token request.
-  -ruler.alertmanager-client.oauth.token_url string
+  -ruler.alertmanager-client.oauth.token-url string
     	Endpoint used to fetch access token.
+  -ruler.alertmanager-client.oauth.token_url string
+    	Deprecated: use -ruler.alertmanager-client.oauth.token-url instead.
   -ruler.alertmanager-client.proxy-url string
     	Optional HTTP, HTTPS via CONNECT, or SOCKS5 proxy URL to route requests through. Applies to all requests, including auxiliary traffic, such as OAuth token requests.
   -ruler.alertmanager-client.tls-ca-path string
