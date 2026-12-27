@@ -325,3 +325,20 @@ eval_fail instant at 0 2 </ 3
 
 eval_fail instant at 0 2 >/ 3
   expected_fail_regexp operator ">\/" not allowed .* [Ss]calar
+
+# Scaling a histogram with custom buckets by 0, NaN or Inf must not give it a zero bucket: formatting it would panic.
+clear
+load 1m
+  nhcb {{schema:-53 sum:5 count:4 custom_values:[5 10] buckets:[1 2 1]}}x5
+
+eval instant at 0 count_values("v", nhcb / 0)
+  {v="{count:+Inf, sum:+Inf}"} 1
+
+eval instant at 0 count_values("v", nhcb * NaN)
+  {v="{count:NaN, sum:NaN, [-Inf,5]:NaN, (5,10]:NaN, (10,+Inf]:NaN}"} 1
+
+eval instant at 0 count_values("v", nhcb * Inf)
+  {v="{count:+Inf, sum:+Inf, [-Inf,5]:+Inf, (5,10]:+Inf, (10,+Inf]:+Inf}"} 1
+
+eval range from 0 to 2m step 1m count_values("v", sum(nhcb) / 0)
+  {v="{count:+Inf, sum:+Inf}"} 1 1 1
