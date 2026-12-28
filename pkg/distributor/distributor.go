@@ -1909,7 +1909,7 @@ func (d *Distributor) logLabelValueTooLongSummaries(userID string, valueTooLongS
 // each of these requests, so they handle the requests in the same way as when compartments are disabled.
 func (d *Distributor) prePushSplitByReadCompartmentMiddleware(next PushFunc) PushFunc {
 	return WithCleanup(next, func(next PushFunc, ctx context.Context, pushReq *Request) error {
-		if d.compartmentRouter == nil {
+		if !d.cfg.Compartments.Enabled {
 			return next(ctx, pushReq)
 		}
 
@@ -1943,8 +1943,8 @@ func (d *Distributor) prePushSplitByReadCompartmentMiddleware(next PushFunc) Pus
 }
 
 // pushReadCompartmentRequests calls next with one request for each of the readCompartments in parallel,
-// and waits for all of them. When the write of one read compartment fails, the client retries the whole
-// request. So it cancels the requests of the other read compartments and returns the error of that write.
+// and waits for all of them. When the write of one read compartment fails, the client must retry the whole
+// request, so we cancel the requests of the other read compartments and return the error of that write.
 func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next PushFunc, pushReq *Request, req *mimirpb.WriteRequest, indexes [][]int, initialMetadataIndex int, readCompartments []int) error {
 	var (
 		totalSeries = len(req.Timeseries)
@@ -2083,7 +2083,7 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 
 		// The usage-tracker tracks the series of each read compartment with a different tenant ID.
 		usageTrackerUserID := limitsKey
-		if d.compartmentRouter != nil {
+		if d.cfg.Compartments.Enabled {
 			usageTrackerUserID = d.cfg.Compartments.ReadCompartmentTenantID(userID, metadata, pushReq.readCompartment)
 		}
 
@@ -2596,7 +2596,7 @@ func (d *Distributor) push(ctx context.Context, pushReq *Request) error {
 		partitionSubring = ring.NewActivePartitionBatchRing(subring)
 	}
 
-	if d.compartmentRouter != nil {
+	if d.cfg.Compartments.Enabled {
 		topic = d.compartmentRouter.TopicForCompartment(pushReq.readCompartment)
 	}
 
