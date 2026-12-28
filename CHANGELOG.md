@@ -39,6 +39,7 @@
 * [BUGFIX] Distributor: Fix label values over the length limit getting a different, inconsistent value when they are shared by multiple series in a Remote Write 2.0 request and `-validation.label-value-length-over-limit-strategy` is set to `truncate` or `drop`. With `truncate`, label values are now truncated at a UTF-8 character boundary. #17673
 * [BUGFIX] Ingester: Fix `cortex_ingester_oldest_unshipped_block_timestamp_seconds` reading 0 when some tenants have shipped all of their blocks while other tenants still have unshipped blocks. #17360
 * [BUGFIX] Ingester: If a crash interrupts deletion of an idle TSDB, the ingester retries cleanup at startup and skips the TSDB if cleanup fails. #17843
+* [BUGFIX] MQE: Fix the querier exiting with a panic on queries that multiply or divide a native histogram with custom buckets by 0, NaN or Inf and format it, for example `count_values("v", nhcb / 0)`. #17889
 
 ### Mixin
 

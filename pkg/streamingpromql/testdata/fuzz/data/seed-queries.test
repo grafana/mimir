@@ -436,3 +436,10 @@ histogram_quantile(0.9, sum by (le) (rate(metric{env="4"}[1m])))
 
 # Time-shifted range vector
 increase(metric{env="2"}[5m] offset 30s)
+count_values("value", nhcb / 0)
+count_values("value", nhcb * NaN)
+count_values("value", nhcb * Inf)
+count_values("value", nhcb @ start() / 0)
+count_values("value", sum(nhcb) / 0)
+count_values("value", nhcb / (nhcb - nhcb))
+count_values("value", rate(nhcb[2m]) * -Inf)

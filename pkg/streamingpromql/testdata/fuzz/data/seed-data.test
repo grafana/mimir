@@ -28,3 +28,6 @@ load 10s
     other_metric{type="floats"} 0 4 3 6 -1 10
     other_metric{type="histograms"} {{count:0}} {{count:4}} {{count:3}} {{count:6}} {{count:1}} {{count:10}}
     other_metric{type="mixed"} 0 4 3 6 {{count:1}} {{count:10}}
+
+load 1m
+  nhcb {{schema:-53 sum:5 count:4 custom_values:[5 10] buckets:[1 2 1]}}+{{schema:-53 sum:5 count:4 custom_values:[5 10] buckets:[1 2 1]}}x5
