@@ -798,8 +798,8 @@ github.com/grafana/otel-profiling-go
 github.com/grafana/pyroscope-go/godeltaprof
 github.com/grafana/pyroscope-go/godeltaprof/http/pprof
 github.com/grafana/pyroscope-go/godeltaprof/internal/pprof
-# github.com/grafana/regexp v0.0.0-20261125153703-2a302228d4e4 => github.com/grafana/regexp v0.0.0-20250905101755-5eb4f3acbf71
-## explicit; go 1.21
+# github.com/grafana/regexp v0.0.0-20261125153703-2a302228d4e4 => github.com/grafana/regexp v0.0.0-20261126101604-92b3ad53b05f
+## explicit; go 1.26.0
 github.com/grafana/regexp
 github.com/grafana/regexp/syntax
 # github.com/grafana/warpstream-go v1.2.0
@@ -2198,6 +2198,6 @@ k8s.io/utils/clock
 # github.com/prometheus/prometheus => github.com/grafana/mimir-prometheus v1.8.2-0.20261220204703-89397bb8f94e
 # github.com/hashicorp/memberlist => github.com/grafana/memberlist v0.3.1-0.20260921102813-8c522db348af
 # go.yaml.in/yaml/v3 => github.com/grafana/go-yaml/v3 v3.0.0-20261126141444-ecd15baa1e52
-# github.com/grafana/regexp => github.com/grafana/regexp v0.0.0-20250905101755-5eb4f3acbf71
+# github.com/grafana/regexp => github.com/grafana/regexp v0.0.0-20261126101604-92b3ad53b05f
 # github.com/munnerz/goautoneg => github.com/grafana/goautoneg v0.0.0-20240607115440-f335c04c58ce
 # github.com/prometheus/otlptranslator => github.com/grafana/mimir-otlptranslator v0.0.0-20251017074411-ea1e8f863e1d
