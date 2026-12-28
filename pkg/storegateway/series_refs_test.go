@@ -2140,17 +2140,15 @@ func TestOpenBlockSeriesChunkRefsSetsIterator_SubsetLabelSharding(t *testing.T) 
 }
 
 func TestOpenBlockSeriesChunkRefsSetsIterator_SubsetLabelPostingsFiltering(t *testing.T) {
-	series := []labels.Labels{
-		labels.FromStrings("a", "1", "b", "1"),
-		labels.FromStrings("a", "1", "b", "2"),
-		labels.FromStrings("a", "2", "b", "1"),
-		labels.FromStrings("a", "3", "b", "1"),
-		labels.FromStrings("b", "1"),
-	}
-
 	testBlock := fixtures.SetupTestBlock(test.NewTB(t), func(tb testing.TB, appenderFactory func() storage.AppenderV2) {
 		appender := appenderFactory()
-		for _, s := range series {
+		for _, s := range []labels.Labels{
+			labels.FromStrings("a", "1", "b", "1"),
+			labels.FromStrings("a", "1", "b", "2"),
+			labels.FromStrings("a", "2", "b", "1"),
+			labels.FromStrings("a", "3", "b", "1"),
+			labels.FromStrings("b", "1"),
+		} {
 			_, err := appender.Append(0, s, 0, 0, 0, nil, nil, storage.AppendV2Options{})
 			require.NoError(tb, err)
 		}
@@ -2158,10 +2156,46 @@ func TestOpenBlockSeriesChunkRefsSetsIterator_SubsetLabelPostingsFiltering(t *te
 	})
 	newTestBlock := testBlockToBucketBlock(test.NewTB(t), testBlock)
 
-	for shardIndex := uint64(0); shardIndex < 4; shardIndex++ {
-		t.Run(fmt.Sprintf("shard %d", shardIndex), func(t *testing.T) {
+	// With 4 shards, hashing only label "a" puts a="1", a="2" and the series without "a" on shard 1, and a="3" on shard 3.
+	// The matcher b="1" excludes {a="1", b="2"}.
+	// If the hashing function changes, these tests may fail and need to be regenerated.
+	testCases := map[string]struct {
+		shardIndex            uint64
+		expectedSeries        []labels.Labels
+		expectedSeriesFetched int
+	}{
+		"shard 0 owns no series matching b=1": {
+			shardIndex:            0,
+			expectedSeries:        nil,
+			expectedSeriesFetched: 0,
+		},
+		"shard 1 owns series with a=1, a=2, and without a": {
+			shardIndex: 1,
+			expectedSeries: []labels.Labels{
+				labels.FromStrings("a", "1", "b", "1"),
+				labels.FromStrings("a", "2", "b", "1"),
+				labels.FromStrings("b", "1"),
+			},
+			expectedSeriesFetched: 3,
+		},
+		"shard 2 owns no series matching b=1": {
+			shardIndex:            2,
+			expectedSeries:        nil,
+			expectedSeriesFetched: 0,
+		},
+		"shard 3 owns the series with a=3": {
+			shardIndex: 3,
+			expectedSeries: []labels.Labels{
+				labels.FromStrings("a", "3", "b", "1"),
+			},
+			expectedSeriesFetched: 1,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
 			b := newTestBlock()
-			shard := &sharding.ShardSelector{ShardIndex: shardIndex, ShardCount: 4, ByLabels: []string{"a"}}
+			shard := &sharding.ShardSelector{ShardIndex: tc.shardIndex, ShardCount: 4, ByLabels: []string{"a"}}
 			stats := newSafeQueryStats()
 			it, err := openBlockSeriesChunkRefsSetsIterator(
 				t.Context(),
@@ -2185,17 +2219,8 @@ func TestOpenBlockSeriesChunkRefsSetsIterator_SubsetLabelPostingsFiltering(t *te
 			actual := extractLabelsFromSeriesChunkRefsSets(readAllSeriesChunkRefsSet(it))
 			require.NoError(t, it.Err())
 
-			var expected []labels.Labels
-			for _, s := range series {
-				hash, _ := s.HashForLabels(nil, "a")
-				if s.Get("b") == "1" && hash%shard.ShardCount == shard.ShardIndex {
-					expected = append(expected, s)
-				}
-			}
-			slices.SortFunc(expected, labels.Compare)
-
-			testutil.RequireEqual(t, expected, actual)
-			assert.Equal(t, len(expected), stats.export().seriesFetched)
+			testutil.RequireEqual(t, tc.expectedSeries, actual)
+			assert.Equal(t, tc.expectedSeriesFetched, stats.export().seriesFetched)
 		})
 	}
 }
