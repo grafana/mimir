@@ -65,7 +65,15 @@ func (c *retryingBucketClient) withRetries(f func() error) error {
 }
 
 func (c *retryingBucketClient) Upload(ctx context.Context, name string, r io.Reader, opts ...objstore.ObjectUploadOption) error {
-	return c.withRetries(func() error { return c.Bucket.Upload(ctx, name, r, opts...) })
+	return c.withRetries(func() error {
+		// A failed try may have read the reader, so start from the beginning again.
+		if s, ok := r.(io.Seeker); ok {
+			if _, err := s.Seek(0, io.SeekStart); err != nil {
+				return err
+			}
+		}
+		return c.Bucket.Upload(ctx, name, r, opts...)
+	})
 }
 
 func (c *retryingBucketClient) Exists(ctx context.Context, name string) (bool, error) {
@@ -268,7 +276,7 @@ func (b *BucketValidationCommand) validateTestObjects(ctx context.Context) error
 
 		_ = reader.Close()
 		if string(content) != b.objectContent {
-			return errors.Wrapf(err, "got invalid object content (%s)", objectPath)
+			return errors.Errorf("got invalid object content (%s): expected %q, got %q", objectPath, b.objectContent, string(content))
 		}
 	}
 	b.report("validating test objects", iteration)
