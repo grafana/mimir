@@ -17,6 +17,7 @@ import (
 	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/sharding"
+	mimir_tsdb "github.com/grafana/mimir/pkg/storage/tsdb"
 	util_test "github.com/grafana/mimir/pkg/util/test"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
@@ -96,6 +97,58 @@ func TestIngester_ActiveSeries(t *testing.T) {
 			}
 			assert.Equal(t, tc.expectedSeriesCount, returnedSeriesCount)
 			assert.Equal(t, tc.expectedMessageCount, len(server.responses))
+		})
+	}
+}
+
+func TestIngester_ActiveSeriesShardedMatchers(t *testing.T) {
+	for _, engine := range []string{mimir_tsdb.EnginePrometheus, mimir_tsdb.EngineMimirEngine} {
+		t.Run(engine, func(t *testing.T) {
+			cfg := defaultIngesterTestConfig(t)
+			cfg.BlocksStorageConfig.TSDB.Engine = engine
+			// Active series must include new writes even when queries force caching without invalidation.
+			cfg.BlocksStorageConfig.TSDB.HeadPostingsForMatchersCacheForce = true
+			cfg.BlocksStorageConfig.TSDB.HeadPostingsForMatchersCacheInvalidation = false
+			i := requireActiveIngesterWithBlocksStorage(t, cfg, nil)
+			ctx := user.InjectOrgID(t.Context(), userID)
+			var want [2][]string
+			for batch := range 2 {
+				req := &mimirpb.WriteRequest{}
+				for n := range 32 {
+					pod := fmt.Sprintf("pod-%d-%d", batch, n)
+					job := []string{"api", "api-canary", "other"}[n%3]
+					zone := strconv.Itoa(n % 2)
+					ls := labels.FromStrings("__name__", "requests", "job", job, "pod", pod, "zone", zone)
+					req.Timeseries = append(req.Timeseries, mockWriteRequest(t, ls, 1, 1000).Timeseries...)
+					if job != "other" && zone != "1" {
+						shard := labels.StableHash(ls) % 2
+						want[shard] = append(want[shard], pod)
+					}
+				}
+				_, err := i.Push(ctx, req)
+				require.NoError(t, err)
+				for shard, expected := range want {
+					query, err := client.ToActiveSeriesRequest([]*labels.Matcher{
+						labels.MustNewMatcher(labels.MatchEqual, "__name__", "requests"),
+						labels.MustNewMatcher(labels.MatchRegexp, "job", "api.*"),
+						labels.MustNewMatcher(labels.MatchNotEqual, "zone", "1"),
+						sharding.ShardSelector{ShardIndex: uint64(shard), ShardCount: 2}.Matcher(),
+					})
+					require.NoError(t, err)
+					srv := &mockActiveSeriesServer{ctx: ctx}
+					require.NoError(t, i.ActiveSeries(query, srv))
+					var got []string
+					for _, resp := range srv.responses {
+						for _, metric := range resp.Metric {
+							got = append(got, mimirpb.FromLabelAdaptersToLabels(metric.Labels).Get("pod"))
+						}
+					}
+					require.ElementsMatch(t, expected, got)
+				}
+			}
+			invalid, err := client.ToActiveSeriesRequest([]*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, sharding.ShardLabel, "3_of_2")})
+			require.NoError(t, err)
+			require.ErrorContains(t, i.ActiveSeries(invalid, &mockActiveSeriesServer{ctx: ctx}), "invalid shard ID")
 		})
 	}
 }
@@ -210,7 +263,7 @@ func BenchmarkIngester_ActiveSeries(b *testing.B) {
 		b.Run(bc.name, func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				req := &client.ActiveSeriesRequest{Matchers: bc.matchers}
-				server := &mockActiveSeriesServer{ctx: ctx}
+				server := &mockActiveSeriesServer{ctx: ctx, discard: true}
 				require.NoError(b, in.ActiveSeries(req, server))
 			}
 		})
@@ -219,12 +272,25 @@ func BenchmarkIngester_ActiveSeries(b *testing.B) {
 
 type mockActiveSeriesServer struct {
 	client.Ingester_ActiveSeriesServer
+	discard   bool
 	responses []*client.ActiveSeriesResponse
 	ctx       context.Context
 }
 
 func (s *mockActiveSeriesServer) Send(resp *client.ActiveSeriesResponse) error {
-	s.responses = append(s.responses, resp)
+	if s.discard {
+		return nil
+	}
+	// Capture the wire response before the sender reuses its buffers.
+	data, err := resp.Marshal()
+	if err != nil {
+		return err
+	}
+	var sent client.ActiveSeriesResponse
+	if err := sent.Unmarshal(data); err != nil {
+		return err
+	}
+	s.responses = append(s.responses, &sent)
 	return nil
 }
 

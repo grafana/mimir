@@ -93,6 +93,33 @@ func TestIngester_filterUsersToCompactToReduceInMemorySeries(t *testing.T) {
 	}
 }
 
+func TestIngester_EarlyCompactionRecomputesOwnedSeriesAfterOutOfOrderSeriesRemoval(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	limits := defaultLimitsTestConfig()
+	limits.OutOfOrderTimeWindow = model.Duration(6 * time.Hour)
+	i, r, err := prepareIngesterWithBlocksStorageAndLimits(t, cfg, limits, nil, t.TempDir(), nil)
+	require.NoError(t, err)
+	startAndWaitHealthy(t, i, r)
+
+	ctx := user.InjectOrgID(t.Context(), userID)
+	now := time.Now()
+	_, err = i.Push(ctx, mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "recent"), 1, now.UnixMilli()))
+	require.NoError(t, err)
+	_, err = i.Push(ctx, mockWriteRequest(t, labels.FromStrings(model.MetricNameLabel, "late"), 1, now.Add(-3*time.Hour).UnixMilli()))
+	require.NoError(t, err)
+
+	db := i.getTSDB(userID)
+	require.Equal(t, uint64(2), db.Head().NumSeries())
+	minTime := db.Head().TimeBounds().MinTime
+	db.getAndClearReasonForRecomputeOwnedSeries()
+
+	// Only the out-of-order series falls before the cutoff.
+	i.compactBlocks(ctx, true, now.Add(-time.Hour).UnixMilli(), nil)
+	require.Equal(t, uint64(1), db.Head().NumSeries())
+	require.Equal(t, minTime, db.Head().TimeBounds().MinTime)
+	require.Equal(t, recomputeOwnedSeriesReasonEarlyCompaction, db.getAndClearReasonForRecomputeOwnedSeries())
+}
+
 func TestIngester_compactBlocksToReduceInMemorySeries_ShouldTriggerCompactionOnlyIfEstimatedSeriesReductionIsGreaterThanConfiguredPercentage(t *testing.T) {
 	var (
 		ctx         = context.Background()

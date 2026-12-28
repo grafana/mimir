@@ -6822,9 +6822,26 @@ tsdb:
   [dir: <string> | default = "./tsdb/"]
 
   # (experimental) Storage engine of the ingesters' per-tenant TSDBs. Supported
-  # value: prometheus.
+  # values: prometheus, mimir. mimir keeps series in the mimirengine layout and
+  # requires ingest storage without block shipping; it has no WAL, so after an
+  # unclean shutdown the ingester replays Kafka from its oldest head snapshot,
+  # or from the retention period without one.
   # CLI flag: -blocks-storage.tsdb.engine
   [engine: <string> | default = "prometheus"]
+
+  # (experimental) On first migration from Prometheus to MimirEngine, only
+  # import samples and exemplars from this duration before ingester startup
+  # onward. 0 imports all available history. Changing this setting does not
+  # reimport older data.
+  # CLI flag: -blocks-storage.tsdb.mimirengine-migration-lookback
+  [mimirengine_migration_lookback: <duration> | default = 0s]
+
+  # (experimental) How often the mimir engine snapshots each tenant's head while
+  # ingesting, paced to use little CPU and disk. After an unclean shutdown, the
+  # ingester replays Kafka from the oldest snapshot instead of from the
+  # retention period. 0 disables the snapshots.
+  # CLI flag: -blocks-storage.tsdb.mimirengine-snapshot-interval
+  [mimirengine_snapshot_interval: <duration> | default = 15m]
 
   # TSDB blocks retention before a block is removed. If shipping is enabled, the
   # retention will be relative to the time when the block was uploaded to

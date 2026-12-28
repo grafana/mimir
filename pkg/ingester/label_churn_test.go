@@ -299,12 +299,12 @@ func TestIngester_LabelChurnAfterRestart(t *testing.T) {
 func TestUserTSDB_UpdateLastSeriesRemoval(t *testing.T) {
 	var db userTSDB
 
-	db.updateLastSeriesRemoval()
+	require.False(t, db.updateLastSeriesRemoval())
 	require.Zero(t, db.lastSeriesRemovalMs.Load())
 
 	db.pendingSeriesRemovals.Inc()
 	beforeUpdate := time.Now()
-	db.updateLastSeriesRemoval()
+	require.True(t, db.updateLastSeriesRemoval())
 	require.GreaterOrEqual(t, db.lastSeriesRemovalMs.Load(), beforeUpdate.UnixMilli())
 	require.Zero(t, db.pendingSeriesRemovals.Load())
 }
