@@ -1980,7 +1980,9 @@ func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next Push
 		}
 	}
 
-	// The writes to the backends don't stop when ctx is canceled, so abortWrites stops them separately.
+	// We need two contexts because the writes to the backends don't stop when their request context is
+	// canceled, so abortWrites stops them separately. The writes only have to outlive the request context
+	// in non-ingest-storage mode, where a push can return before all the ingesters have received the data.
 	compartmentsCtx, cancelCompartments := context.WithCancelCause(ctx)
 	defer cancelCompartments(nil)
 	abortWrites, cancelWrites := context.WithCancelCause(context.Background())
