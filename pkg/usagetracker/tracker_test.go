@@ -901,6 +901,19 @@ func newTestUsageTrackerConfig(tb testing.TB, instanceID, zone string, ikv, pkv 
 	return cfg
 }
 
+func TestNewUsageTracker_InstanceIDOutOfPartitionsRange(t *testing.T) {
+	cluster := fakeKafkaCluster(t)
+	for _, instance := range []int{testPartitionsCount, testPartitionsCount + 1} {
+		t.Run(strconv.Itoa(instance), func(t *testing.T) {
+			cfg := newTestUsageTrackerConfig(t, fmt.Sprintf("usage-tracker-zone-a-%d", instance), "zone-a", nil, nil, cluster)
+
+			ut, err := NewUsageTracker(cfg, nil, nil, nil, log.NewNopLogger(), prometheus.NewPedanticRegistry())
+			require.EqualError(t, err, fmt.Sprintf("instance ID %d must be lower than the number of partitions %d", instance, testPartitionsCount))
+			require.Nil(t, ut)
+		})
+	}
+}
+
 func TestConfig_ValidateNumShards(t *testing.T) {
 	for _, tc := range []struct {
 		numShards   int

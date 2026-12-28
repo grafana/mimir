@@ -325,7 +325,7 @@ func NewUsageTracker(cfg Config, instanceRing *ring.Ring, partitionRing *ring.Mu
 	}
 
 	if int(t.instanceID) >= t.cfg.Partitions {
-		return nil, errors.Wrap(err, "instance ID is greater than the number of partitions")
+		return nil, fmt.Errorf("instance ID %d must be lower than the number of partitions %d", t.instanceID, t.cfg.Partitions)
 	}
 
 	t.instanceLifecycler, err = NewInstanceRingLifecycler(cfg.InstanceRing, logger, registerer)
