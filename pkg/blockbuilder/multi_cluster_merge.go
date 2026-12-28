@@ -53,10 +53,11 @@ func (b *BlockBuilder) consumeMultiCluster(
 	builder *TSDBBuilder,
 	spec schedulerpb.JobSpec,
 ) error {
-	// activeRanges pairs each non-empty range with its cluster ID (the OffsetRanges
-	// map key). The map can't carry duplicate keys, so no de-duplication is needed.
-	activeRanges := make([]kafkaClusterOffsetRange, 0, len(spec.OffsetRanges))
-	for clusterID, rng := range spec.OffsetRanges {
+	// activeRanges pairs each non-empty range with its cluster ID (the Ranges map key). The map
+	// can't carry duplicate keys, so no de-duplication is needed.
+	ranges := spec.Ranges()
+	activeRanges := make([]kafkaClusterOffsetRange, 0, len(ranges))
+	for clusterID, rng := range ranges {
 		if int(clusterID) < 0 || int(clusterID) >= len(b.clusters) {
 			return fmt.Errorf("job spec references kafka cluster %d, but only %d clusters are configured", clusterID, len(b.clusters))
 		}

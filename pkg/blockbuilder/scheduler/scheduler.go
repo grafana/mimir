@@ -780,7 +780,7 @@ func (s *BlockBuilderScheduler) assignJob(workerID string) (jobKey, schedulerpb.
 
 // UpdateJob takes a job update from the client and records it, if necessary.
 func (s *BlockBuilderScheduler) UpdateJob(_ context.Context, req *schedulerpb.UpdateJobRequest) (*schedulerpb.UpdateJobResponse, error) {
-	if err := req.Spec.Validate(s.cfg.Compartments.Enabled, s.cfg.NumClusters()); err != nil {
+	if err := req.Spec.Validate(s.cfg.NumClusters()); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	k := jobKey{

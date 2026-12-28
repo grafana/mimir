@@ -36,6 +36,9 @@ type Config struct {
 
 // NumClusters returns the number of Kafka clusters the block-builder reads from.
 func (cfg *Config) NumClusters() int {
+	if !cfg.Compartments.Enabled {
+		return 1
+	}
 	return cfg.Compartments.Write.NumCompartments
 }
 

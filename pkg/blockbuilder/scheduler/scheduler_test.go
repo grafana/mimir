@@ -1825,7 +1825,7 @@ func TestUpdateJob_ValidatesSpec(t *testing.T) {
 			spec:         &schedulerpb.JobSpec{Topic: "ingest", Partition: 0, StartOffset: 5, EndOffset: 10},
 			expectedCode: codes.OK,
 		},
-		"disabled rejects offset ranges": {
+		"disabled rejects an out-of-range cluster ID": {
 			spec: &schedulerpb.JobSpec{Topic: "ingest", Partition: 0,
 				OffsetRanges: map[int32]schedulerpb.OffsetRange{1: {StartOffset: 5, EndOffset: 10}}},
 			expectedCode: codes.InvalidArgument,
@@ -1845,11 +1845,6 @@ func TestUpdateJob_ValidatesSpec(t *testing.T) {
 			numClusters: 2,
 			spec: &schedulerpb.JobSpec{Topic: "ingest", Partition: 0,
 				OffsetRanges: map[int32]schedulerpb.OffsetRange{5: {StartOffset: 5, EndOffset: 10}}},
-			expectedCode: codes.InvalidArgument,
-		},
-		"enabled rejects start/end offsets": {
-			numClusters:  2,
-			spec:         &schedulerpb.JobSpec{Topic: "ingest", Partition: 0, StartOffset: 5, EndOffset: 10},
 			expectedCode: codes.InvalidArgument,
 		},
 	}
