@@ -1953,7 +1953,6 @@ func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next Push
 		compartmentWriteRequests = make([]*mimirpb.WriteRequest, len(readCompartments))
 		compartmentRequests      = make([]*Request, len(readCompartments))
 		unreleasedRequests       = atomic.NewInt64(int64(len(readCompartments)))
-		uncleanedRequests        = atomic.NewInt64(int64(len(readCompartments)))
 	)
 
 	if bodySize == 0 {
@@ -1973,15 +1972,6 @@ func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next Push
 			req.Timeseries = append(req.Timeseries, compartmentWriteRequest.Timeseries...)
 		}
 		pushReq.releaseWriteRequest()
-	}
-
-	// The writes to the backends can continue after next returns, so pushReq is cleaned up after the
-	// requests of all the read compartments, and not when this middleware returns.
-	pushReq.needsCleanup = false
-	cleanUpCompartmentRequest := func() {
-		if uncleanedRequests.Dec() == 0 {
-			pushReq.CleanUp()
-		}
 	}
 
 	// We need two contexts because canceling compartmentsCtx doesn't stop writes that have started: the push
@@ -2005,9 +1995,7 @@ func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next Push
 		compartmentRequest.readCompartment = compartment
 		compartmentRequest.abortWrites = abortWrites
 		compartmentRequest.receivedBytesOnce = receivedBytesOnce
-		// The cleanups run in reverse order, so cleanUpCompartmentRequest runs after the release of the
-		// request. Initialize the request now, so that its cleanup releases it even if no middleware reads it.
-		compartmentRequest.AddCleanup(cleanUpCompartmentRequest)
+		// Initialize the request now, so that its cleanup releases it even if no middleware reads it.
 		compartmentRequest.initWriteRequest()
 		compartmentRequests[i] = compartmentRequest
 	}
