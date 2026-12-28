@@ -2100,8 +2100,8 @@ func (d *Distributor) prePushMaxSeriesLimitMiddleware(next PushFunc) PushFunc {
 			activeSeriesLimitedErr = newActiveSeriesLimitedError(totalTimeseries, len(rejectedHashes), d.limits.ActiveSeriesLimitResponseCode(limitsKey), int64(discardedSamples))
 		}
 
-		if len(req.Timeseries) == 0 {
-			// All series have been rejected, no need to talk to ingesters.
+		if len(req.Timeseries) == 0 && len(req.Metadata) == 0 {
+			// The usage-tracker rejected all the series and the request has no metadata to write.
 			return activeSeriesLimitedErr
 		}
 

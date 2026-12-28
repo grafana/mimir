@@ -23,11 +23,16 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kfake"
+	"github.com/twmb/franz-go/pkg/kmsg"
 	"google.golang.org/grpc/codes"
 
 	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/mimirpb"
+	"github.com/grafana/mimir/pkg/storage/ingest"
 	"github.com/grafana/mimir/pkg/usagetracker/usagetrackerclient"
+	"github.com/grafana/mimir/pkg/util/testkafka"
 	"github.com/grafana/mimir/pkg/util/validation"
 )
 
@@ -367,6 +372,82 @@ func TestDistributor_Push_Compartments_ShouldEnforceMaxSeriesLimitsPerCompartmen
 			require.Equal(t, testData.expectedAcceptedMetricsA, metricNamesFromRecords(t, recordsA))
 			require.Equal(t, testData.expectedAcceptedMetricsC, metricNamesFromRecords(t, recordsC))
 		})
+	}
+}
+
+func TestDistributor_Push_ShouldWriteMetadataWhenAllSeriesAreRejected(t *testing.T) {
+	const (
+		userID          = "user"
+		metricName      = "metric_a"
+		numCompartments = 3
+	)
+
+	for _, compartmentsEnabled := range []bool{false, true} {
+		for _, writeFails := range []bool{false, true} {
+			t.Run(fmt.Sprintf("compartments enabled: %t, write fails: %t", compartmentsEnabled, writeFails), func(t *testing.T) {
+				t.Parallel()
+
+				var (
+					d             *Distributor
+					kafkaCluster  *kfake.Cluster
+					topics        = []string{kafkaTopic}
+					numPartitions = int32(1)
+				)
+				if compartmentsEnabled {
+					d, kafkaCluster, topics = prepareCompartmentsTestDistributor(t, numCompartments)
+					numPartitions = numCompartments
+				} else {
+					var distributors []*Distributor
+					distributors, _, _, kafkaCluster = prepare(t, prepConfig{
+						numDistributors:         1,
+						ingestStorageEnabled:    true,
+						ingestStoragePartitions: numPartitions,
+						limits:                  prepareDefaultLimits(),
+					})
+					d = distributors[0]
+				}
+
+				if writeFails {
+					kafkaCluster.ControlKey(int16(kmsg.Produce), func(req kmsg.Request) (kmsg.Response, error, bool) {
+						kafkaCluster.KeepControl()
+						topic := req.(*kmsg.ProduceRequest).Topics[0]
+						return testkafka.CreateProduceResponseError(req.GetVersion(), topic.Topic, topic.Partitions[0].Partition, kerr.TopicAuthorizationFailed), nil, true
+					})
+				}
+
+				series := makeTimeseries([]string{model.MetricNameLabel, metricName}, makeSamples(time.Now().UnixMilli(), 1), nil, nil)
+				seriesHash := labels.StableHash(mimirpb.FromLabelAdaptersToLabels(series.Labels))
+				usageTracker := &usageTrackerClientMock{}
+				usageTracker.On("CanTrackAsync", mock.Anything).Return(false)
+				usageTracker.On("TrackSeries", mock.Anything, mock.Anything, mock.Anything).Return([]uint64{seriesHash}, nil)
+				d.cfg.UsageTrackerEnabled = true
+				d.usageTrackerClient = usageTracker
+
+				_, err := d.Push(user.InjectOrgID(context.Background(), userID), &mimirpb.WriteRequest{
+					Timeseries: []mimirpb.PreallocTimeseries{series},
+					Metadata:   []*mimirpb.MetricMetadata{{MetricFamilyName: metricName, Type: mimirpb.COUNTER, Help: "help"}},
+				})
+				if writeFails {
+					// The client must retry, so the write error takes precedence over the rejection of the series.
+					requirePushErrorWithCause(t, err, codes.Internal, mimirpb.ERROR_CAUSE_UNKNOWN)
+					return
+				}
+				requirePushErrorWithCause(t, err, codes.ResourceExhausted, mimirpb.ERROR_CAUSE_ACTIVE_SERIES_LIMITED)
+
+				var writtenMetadata []string
+				for _, record := range readAllRecordsFromKafkaTopics(t, kafkaCluster.ListenAddrs(), topics, numPartitions, time.Second) {
+					var written mimirpb.PreallocWriteRequest
+					require.NoError(t, ingest.DeserializeRecordContent(record.Value, &written, ingest.ParseRecordVersion(record)))
+					for _, metadata := range written.Metadata {
+						writtenMetadata = append(writtenMetadata, metadata.MetricFamilyName)
+					}
+					for _, ts := range written.Timeseries {
+						require.Empty(t, ts.Samples)
+					}
+				}
+				require.Equal(t, []string{metricName}, writtenMetadata)
+			})
+		}
 	}
 }
 

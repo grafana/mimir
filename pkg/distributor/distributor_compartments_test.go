@@ -312,18 +312,19 @@ func TestDistributor_Push_Compartments_ReceivedMetrics(t *testing.T) {
 				samplesByTeam: map[string]int{"one": 1, "two": 2, "three": 1},
 			},
 		},
-		"counts the whole body size when one read compartment rejects all its series": {
+		"counts the metadata and the whole body size when one read compartment rejects all its series": {
 			rejectedHashesD: hashesD,
 			expectedErr:     "3 series were rejected",
 			expected: receivedMetrics{
-				samples: 2, bytes: bodySize,
+				samples: 2, metadata: 1, bytes: bodySize,
 				samplesByTeam: map[string]int{"one": 1, "two": 1},
 			},
 		},
-		"counts nothing when all the read compartments reject all their series": {
+		"counts only the metadata and the whole body size when all the read compartments reject all their series": {
 			rejectedHashesA: hashesA,
 			rejectedHashesD: hashesD,
 			expectedErr:     "5 series were rejected",
+			expected:        receivedMetrics{metadata: 1, bytes: bodySize},
 		},
 		"counts the other read compartment when the limit check of one read compartment fails": {
 			trackErrA:   errors.New("usage-tracker service is unavailable"),
