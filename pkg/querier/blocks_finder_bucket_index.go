@@ -55,12 +55,12 @@ func NewBucketIndexBlocksFinder(cfg BucketIndexBlocksFinderConfig, bkt objstore.
 }
 
 // GetBlocks implements BlocksFinder.
-func (f *BucketIndexBlocksFinder) GetBlocks(ctx context.Context, userID string, minT, maxT int64) (bucketindex.Blocks, *bucketindex.Metadata, error) {
+func (f *BucketIndexBlocksFinder) GetBlocks(ctx context.Context, userID string, minT, maxT int64) (bucketindex.Blocks, *bucketindex.Metadata, ulidSet, error) {
 	if f.State() != services.Running {
-		return nil, nil, errBucketIndexBlocksFinderNotRunning
+		return nil, nil, nil, errBucketIndexBlocksFinderNotRunning
 	}
 	if maxT < minT {
-		return nil, nil, errInvalidBlocksRange
+		return nil, nil, nil, errInvalidBlocksRange
 	}
 
 	// Get the bucket index for this user.
@@ -68,15 +68,15 @@ func (f *BucketIndexBlocksFinder) GetBlocks(ctx context.Context, userID string, 
 	if errors.Is(err, bucketindex.ErrIndexNotFound) {
 		// This is a legit edge case, happening when a new tenant has not shipped blocks to the storage yet
 		// so the bucket index hasn't been created yet.
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// Ensure the bucket index is not too old.
 	if time.Since(idx.GetUpdatedAt()) > f.cfg.MaxStalePeriod {
-		return nil, nil, newBucketIndexTooOldError(idx.GetUpdatedAt(), f.cfg.MaxStalePeriod)
+		return nil, nil, nil, newBucketIndexTooOldError(idx.GetUpdatedAt(), f.cfg.MaxStalePeriod)
 	}
 
 	matchingBlocks := map[ulid.ULID]*bucketindex.Block{}
@@ -91,11 +91,20 @@ func (f *BucketIndexBlocksFinder) GetBlocks(ctx context.Context, userID string, 
 	}
 
 	excludeMarkedBefore := time.Now().Add(-f.cfg.IgnoreDeletionMarksDelay)
+	var deletionMarkedBlocks ulidSet // Allocated lazily, as most queries don't include any deletion-marked blocks.
 	for _, mark := range idx.BlockDeletionMarks {
 		// Exclude blocks marked for deletion. This is the same logic as Thanos IgnoreDeletionMarkFilter.
 		if time.Unix(mark.DeletionTime, 0).Before(excludeMarkedBefore) {
 			delete(matchingBlocks, mark.ID)
 			continue
+		}
+
+		// Track blocks that are marked for deletion but still returned, so the querier can report them.
+		if _, ok := matchingBlocks[mark.ID]; ok {
+			if deletionMarkedBlocks == nil {
+				deletionMarkedBlocks = make(ulidSet)
+			}
+			deletionMarkedBlocks[mark.ID] = struct{}{}
 		}
 	}
 
@@ -105,7 +114,7 @@ func (f *BucketIndexBlocksFinder) GetBlocks(ctx context.Context, userID string, 
 		blocks = append(blocks, b)
 	}
 
-	return blocks, idx.Metadata(), nil
+	return blocks, idx.Metadata(), deletionMarkedBlocks, nil
 }
 
 func newBucketIndexTooOldError(updatedAt time.Time, maxStalePeriod time.Duration) error {

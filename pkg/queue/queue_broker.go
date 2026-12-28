@@ -7,7 +7,11 @@ package queue
 
 import (
 	"fmt"
+	"slices"
+	"strconv"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/grafana/mimir/pkg/queue/tree"
 )
@@ -18,6 +22,7 @@ import (
 // exported so callers that need the same "no dimension" bucket the queue uses
 // (notably the scheduler's QueryComponentUtilization) can reference it directly
 // rather than redeclaring the literal.
+// With preferred queue dimensions, the queue also files a queue dimension outside the list under UnknownDimension.
 const UnknownDimension = "unknown"
 
 // tenantItem is the queue's internal wrapper for an enqueued Item.
@@ -49,19 +54,50 @@ type queueBroker struct {
 	// queueTenant field, because a reservation does not create the tenant. So the tenant lifecycle
 	// stays in step with the tree's tenant order.
 	idleSlotsByTenant map[string]int
+
+	dimensionMetrics *DimensionMetrics
+	// countersByDimension holds the counters of dimensionMetrics, resolved at the first dequeue of
+	// each pair of queue dimension and preferred queue dimension. newQueueBroker resolves the
+	// preferred series of each preferred queue dimension at once.
+	countersByDimension map[dimensionCountersKey]dimensionCounters
+	// preferredQueueDimensions is empty without preferred queue dimensions.
+	preferredQueueDimensions []string
 }
 
+// dimensionCountersKey holds the queue dimension of a dequeue, the preferred queue dimension of the
+// consumer-worker, and the number of walk steps before the dequeue.
+// The preferred queue dimension and the walk steps are empty without preferred queue dimensions.
+type dimensionCountersKey struct {
+	dimension          string
+	preferredDimension string
+	walks              string
+}
+
+type dimensionCounters struct {
+	dequeues      prometheus.Counter
+	nodeDeletions prometheus.Counter
+}
+
+// newQueueBroker returns a queueBroker. A nil dimensionMetrics turns the dimension counters off.
+// With empty preferredQueueDimensions, the root algorithm maps worker IDs to the queue dimensions that exist.
+// Otherwise each worker ID gets a preferred queue dimension from preferredQueueDimensions.
 func newQueueBroker(
 	maxTenantQueueSize int,
 	forgetDelay time.Duration,
+	dimensionMetrics *DimensionMetrics,
+	preferredQueueDimensions []string,
 ) *queueBroker {
-	qc := newConsumerConnections(forgetDelay)
+	qc := newConsumerConnections(forgetDelay, len(preferredQueueDimensions) > 0)
 	tqas := newTenantConsumerAssignments()
 	var treeQueue tree.Tree
 	var err error
+	var rootAlgo tree.QueuingAlgorithm = tree.NewConsumerWorkerQueuePriorityAlgo()
+	if len(preferredQueueDimensions) > 0 {
+		rootAlgo = tree.NewConsumerWorkerPreferredNodeAlgo(preferredQueueDimensions)
+	}
 	algos := []tree.QueuingAlgorithm{
-		tree.NewConsumerWorkerQueuePriorityAlgo(), // root; algorithm selects query component based on worker ID
-		tqas.queuingAlgorithm,                     // query components; algorithm selects tenants
+		rootAlgo,              // root; algorithm selects query component based on worker ID
+		tqas.queuingAlgorithm, // query components; algorithm selects tenants
 	}
 	treeQueue, err = tree.NewTree(algos...)
 
@@ -75,9 +111,31 @@ func newQueueBroker(
 		tenantConsumerAssignments: tqas,
 		maxTenantQueueSize:        maxTenantQueueSize,
 		idleSlotsByTenant:         map[string]int{},
+		dimensionMetrics:          dimensionMetrics,
+		countersByDimension:       map[dimensionCountersKey]dimensionCounters{},
+
+		preferredQueueDimensions: preferredQueueDimensions,
+	}
+	if dimensionMetrics != nil {
+		for _, dim := range preferredQueueDimensions {
+			qb.dimensionCounters(dimensionCountersKey{dimension: dim, preferredDimension: dim, walks: "0"})
+		}
 	}
 
 	return qb
+}
+
+// dimensionCounters returns the counters of key, and resolves them at the first call for key.
+func (qb *queueBroker) dimensionCounters(key dimensionCountersKey) dimensionCounters {
+	if counters, ok := qb.countersByDimension[key]; ok {
+		return counters
+	}
+	counters := dimensionCounters{
+		dequeues:      qb.dimensionMetrics.Dequeues.WithLabelValues(key.dimension, key.preferredDimension, key.walks),
+		nodeDeletions: qb.dimensionMetrics.NodeDeletions.WithLabelValues(key.dimension),
+	}
+	qb.countersByDimension[key] = counters
+	return counters
 }
 
 func (qb *queueBroker) isEmpty() bool {
@@ -199,9 +257,11 @@ func (qb *queueBroker) returnSlotForTenant(tenantID string) {
 // queuePath returns the two-level queue path for an enqueued tenantItem:
 // the first-layer queue dimension (typically a query component name)
 // supplied by the caller, followed by the tenantID.
+// An empty queue dimension goes under UnknownDimension. With preferred queue dimensions,
+// a queue dimension outside the list also goes under UnknownDimension, so every node is in the list.
 func (qb *queueBroker) queuePath(item *tenantItem) tree.QueuePath {
 	dim := item.queueDimension
-	if dim == "" {
+	if dim == "" || (len(qb.preferredQueueDimensions) > 0 && !slices.Contains(qb.preferredQueueDimensions, dim)) {
 		dim = UnknownDimension
 	}
 	return tree.QueuePath{dim, item.tenantID}
@@ -242,6 +302,21 @@ func (qb *queueBroker) dequeueItemForConsumer(
 	item := queueElement.(*tenantItem)
 	tenantID := item.tenantID
 
+	// queuePath[0] is the queue dimension. Without preferred queue dimensions, the tree deletes the
+	// dimension's node when the dequeue empties it.
+	if qb.dimensionMetrics != nil {
+		key := dimensionCountersKey{dimension: queuePath[0]}
+		if len(qb.preferredQueueDimensions) > 0 {
+			key.preferredDimension = tree.PreferredNode(qb.preferredQueueDimensions, dequeueReq.WorkerID)
+			key.walks = strconv.Itoa(tree.WalkSteps(qb.preferredQueueDimensions, dequeueReq.WorkerID, queuePath[0]))
+		}
+		counters := qb.dimensionCounters(key)
+		counters.dequeues.Inc()
+		if qb.tree.GetNode(queuePath[:1]) == nil {
+			counters.nodeDeletions.Inc()
+		}
+	}
+
 	var tenant *queueTenant
 	if tenantID != "" {
 		tenant = qb.tenantConsumerAssignments.tenantsByID[tenantID]
@@ -268,12 +343,13 @@ func (qb *queueBroker) addConsumerWorkerConn(conn *ConsumerWorkerConn) (resharde
 	return false
 }
 
-func (qb *queueBroker) removeConsumerWorkerConn(conn *ConsumerWorkerConn, now time.Time) (resharded bool) {
+func (qb *queueBroker) removeConsumerWorkerConn(conn *ConsumerWorkerConn, now time.Time) (resharded bool, freedWorkerID int) {
 	// if we're removing the last active connection for the consumer, the consumer may need to be removed
-	if removedConsumer := qb.consumerConnections.removeConsumerWorkerConn(conn, now); removedConsumer {
-		return qb.tenantConsumerAssignments.removeConsumers(conn.ConsumerID)
+	removedConsumer, freedWorkerID := qb.consumerConnections.removeConsumerWorkerConn(conn, now)
+	if removedConsumer {
+		return qb.tenantConsumerAssignments.removeConsumers(conn.ConsumerID), freedWorkerID
 	}
-	return false
+	return false, freedWorkerID
 }
 
 // notifyConsumerShutdown handles a graceful shutdown notification from a consumer.

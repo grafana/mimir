@@ -333,6 +333,9 @@ type Options struct {
 	// By default, DefaultPostingsDecoderFactory will be used to create raw posting decoder.
 	PostingsDecoderFactory PostingsDecoderFactory
 
+	// IndexFormatVersion selects the format written during compaction. Zero writes V2.
+	IndexFormatVersion int
+
 	// UseUncachedIO allows bypassing the page cache when appropriate.
 	UseUncachedIO bool
 
@@ -1046,6 +1049,7 @@ func Open(dir string, l *slog.Logger, r prometheus.Registerer, opts *Options, st
 		opts.FeatureRegistry.Set(features.TSDB, "delayed_compaction", opts.EnableDelayedCompaction)
 		opts.FeatureRegistry.Set(features.TSDB, "isolation", !opts.IsolationDisabled)
 		opts.FeatureRegistry.Set(features.TSDB, "use_uncached_io", opts.UseUncachedIO)
+		opts.FeatureRegistry.Set(features.TSDB, "index_v4", opts.IndexFormatVersion == index.FormatV4)
 		opts.FeatureRegistry.Enable(features.TSDB, "native_histograms")
 		opts.FeatureRegistry.Set(features.TSDB, "st_storage", opts.EnableSTStorage)
 		opts.FeatureRegistry.Enable(features.TSDB, "xor2_encoding")
@@ -1235,6 +1239,7 @@ func open(dir string, l *slog.Logger, r prometheus.Registerer, opts *Options, rn
 			EnableOverlappingCompaction: opts.EnableOverlappingCompaction,
 			PD:                          opts.PostingsDecoderFactory,
 			UseUncachedIO:               opts.UseUncachedIO,
+			IndexFormatVersion:          opts.IndexFormatVersion,
 			BlockExcludeFilter:          opts.BlockCompactionExcludeFunc,
 			FloatChunkEncoding:          db.floatChunkEncoding,
 		})
@@ -1506,7 +1511,11 @@ func (db *DB) run(ctx context.Context) {
 
 					if !nextCompactionIsSoon {
 						if err := db.CompactStaleHead(); err != nil {
-							db.logger.Error("immediate stale series compaction failed", "err", err)
+							if errors.Is(err, context.Canceled) {
+								db.logger.Info("immediate stale series compaction cancelled", "err", err)
+							} else {
+								db.logger.Error("immediate stale series compaction failed", "err", err)
+							}
 						}
 					}
 				}
@@ -1518,7 +1527,11 @@ func (db *DB) run(ctx context.Context) {
 			db.autoCompactMtx.Lock()
 			if db.autoCompact {
 				if err := db.Compact(ctx); err != nil {
-					db.logger.Error("compaction failed", "err", err)
+					if errors.Is(err, context.Canceled) {
+						db.logger.Info("compaction cancelled", "err", err)
+					} else {
+						db.logger.Error("compaction failed", "err", err)
+					}
 					backoff = exponential(backoff, 1*time.Second, 1*time.Minute)
 				} else {
 					backoff = 0
@@ -2915,8 +2928,8 @@ func (db *DB) Querier(mint, maxt int64) (_ storage.Querier, err error) {
 }
 
 // blockChunkQuerierForRange returns individual block chunk queriers from the persistent blocks, in-order head block, and the
-// out-of-order head block, overlapping with the given time range.
-func (db *DB) blockChunkQuerierForRange(mint, maxt int64) (_ []storage.ChunkQuerier, err error) {
+// out-of-order head block, overlapping with the given time range. newQuerier opens each block and head querier.
+func (db *DB) blockChunkQuerierForRange(mint, maxt int64, newQuerier BlockChunkQuerierFunc) (_ []storage.ChunkQuerier, err error) {
 	var blocks []BlockReader
 
 	db.mtx.RLock()
@@ -2948,7 +2961,7 @@ func (db *DB) blockChunkQuerierForRange(mint, maxt int64) (_ []storage.ChunkQuer
 		rh := NewRangeHead(db.head, mint, maxt)
 		// Skip the chunks of series evicted while the query runs, because the blocks have their samples.
 		rh.skipEvictedSeries = true
-		headQuerier, err = db.blockChunkQuerierFunc(rh, mint, maxt)
+		headQuerier, err = newQuerier(rh, mint, maxt)
 		if err != nil {
 			return nil, fmt.Errorf("open querier for head %s: %w", rh, err)
 		}
@@ -2968,7 +2981,7 @@ func (db *DB) blockChunkQuerierForRange(mint, maxt int64) (_ []storage.ChunkQuer
 			rh := NewRangeHead(db.head, newMint, maxt)
 			// Skip the chunks of series evicted while the query runs, because the blocks have their samples.
 			rh.skipEvictedSeries = true
-			headQuerier, err = db.blockChunkQuerierFunc(rh, newMint, maxt)
+			headQuerier, err = newQuerier(rh, newMint, maxt)
 			if err != nil {
 				return nil, fmt.Errorf("open querier for head while getting new querier %s: %w", rh, err)
 			}
@@ -2986,7 +2999,7 @@ func (db *DB) blockChunkQuerierForRange(mint, maxt int64) (_ []storage.ChunkQuer
 	}
 
 	for _, b := range blocks {
-		q, err := db.blockChunkQuerierFunc(b, mint, maxt)
+		q, err := newQuerier(b, mint, maxt)
 		if err != nil {
 			return nil, fmt.Errorf("open querier for block %s: %w", b, err)
 		}
@@ -3012,7 +3025,7 @@ func (db *DB) floatChunkEncoding() chunkenc.Encoding {
 // neither are the series sets and series obtained from it: different series
 // must not be iterated concurrently either.
 func (db *DB) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
-	blockQueriers, err := db.blockChunkQuerierForRange(mint, maxt)
+	blockQueriers, err := db.blockChunkQuerierForRange(mint, maxt, db.blockChunkQuerierFunc)
 	if err != nil {
 		return nil, err
 	}
@@ -3022,7 +3035,7 @@ func (db *DB) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
 // UnorderedChunkQuerier returns a new chunk querier over the data partition for the given time range.
 // The chunks can be overlapping and not sorted.
 func (db *DB) UnorderedChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
-	blockQueriers, err := db.blockChunkQuerierForRange(mint, maxt)
+	blockQueriers, err := db.blockChunkQuerierForRange(mint, maxt, db.blockChunkQuerierFunc)
 	if err != nil {
 		return nil, err
 	}

@@ -142,7 +142,7 @@ kubectl -n <mimir-namespace> get service | grep distributor
 Open `http://localhost:8080/distributor/ha_tracker` in a browser. You should see the output similar like the following.
 If the table is empty, it means there is something wrong with the configuration.
 
-![HA Tracker status](ha-tracker-status.png)
+![HA Tracker status](/media/inherited/content/docs/helm-charts/mimir-distributed/next/run-production-environment-with-helm/configure-helm-ha-deduplication/ha-tracker-status.png)
 
 ### Distributor metrics
 
@@ -155,7 +155,7 @@ exposes some metrics related to HA deduplication. The relevant metrics are those
 Go to Grafana explore page and select Mimir datasource. Then execute the following query: `up`. In the Options drop down,
 select Format = Table. In the result you can see the several time series with different labels.
 
-![Verify deduplication](verify-deduplication.png)
+![Verify deduplication](/media/inherited/content/docs/helm-charts/mimir-distributed/next/run-production-environment-with-helm/configure-helm-ha-deduplication/verify-deduplication.png)
 
 The most important thing is you will not find `__replica__` label (or any label that you set in `ha_replica_label`
 config) anymore. This means you have configured the deduplication successfully.

@@ -561,6 +561,28 @@ func TestPreallocTimeseries_RemoveLabel(t *testing.T) {
 		require.Equal(t, []LabelAdapter{{Name: "__name__", Value: "foo"}, {Name: "bar", Value: "baz"}}, p.Labels)
 		require.NotNil(t, p.marshalledData)
 	})
+
+	t.Run("clears the vacated slot", func(t *testing.T) {
+		for _, removed := range []string{"__name__", "bar", "baz"} {
+			t.Run(removed, func(t *testing.T) {
+				p := PreallocTimeseries{
+					TimeSeries: &TimeSeries{
+						Labels: []LabelAdapter{
+							{Name: "__name__", Value: "foo"},
+							{Name: "bar", Value: "baz"},
+							{Name: "baz", Value: "qux"},
+						},
+					},
+				}
+				p.RemoveLabel(removed)
+
+				require.Len(t, p.Labels, 2)
+				// The slot past the new length must not keep the removed label's strings: they may point into a
+				// large request buffer, which would stay reachable through the backing array.
+				require.Equal(t, LabelAdapter{}, p.Labels[:3][2])
+			})
+		}
+	})
 }
 
 func TestPreallocTimeseries_RemoveEmptyLabelValues(t *testing.T) {
@@ -596,6 +618,23 @@ func TestPreallocTimeseries_RemoveEmptyLabelValues(t *testing.T) {
 
 		require.Equal(t, []LabelAdapter{{Name: "__name__", Value: "foo"}, {Name: "bar", Value: "baz"}}, p.Labels)
 		require.NotNil(t, p.marshalledData)
+	})
+
+	t.Run("clears the vacated slots", func(t *testing.T) {
+		p := PreallocTimeseries{
+			TimeSeries: &TimeSeries{
+				Labels: []LabelAdapter{
+					{Name: "__name__", Value: "foo"},
+					{Name: "empty1", Value: ""},
+					{Name: "bar", Value: "baz"},
+					{Name: "empty2", Value: ""},
+				},
+			},
+		}
+		p.RemoveEmptyLabelValues()
+
+		require.Len(t, p.Labels, 2)
+		require.Equal(t, []LabelAdapter{{}, {}}, p.Labels[2:4])
 	})
 }
 

@@ -1860,93 +1860,25 @@ func TestLimits_Validate(t *testing.T) {
 			},
 			expectedErr: nil,
 		},
-		"should fail if otel_translation_strategy is UnderscoreEscapingWithoutSuffixes and name_validation_scheme is utf8 and metric name suffixes are disabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.UTF8Validation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(false)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithoutSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy UnderscoreEscapingWithoutSuffixes is not allowed unless validation scheme is legacy"),
-		},
-		"should fail if otel_translation_strategy is UnderscoreEscapingWithoutSuffixes and name_validation_scheme is legacy and metric name suffixes are enabled": {
+		"should pass if otel_translation_strategy conflicts with name_validation_scheme and metric name suffixes": {
 			cfg: func() Limits {
 				cfg := Limits{}
 				flagext.DefaultValues(&cfg)
 				cfg.NameValidationScheme = model.LegacyValidation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(true)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithoutSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy UnderscoreEscapingWithoutSuffixes is not allowed unless metric suffixes are disabled"),
-		},
-		"should fail if otel_translation_strategy is UnderscoreEscapingWithSuffixes and name_validation_scheme is utf8 and metric name suffixes are enabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.UTF8Validation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(true)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy UnderscoreEscapingWithSuffixes is not allowed unless validation scheme is legacy"),
-		},
-		"should fail if otel_translation_strategy is UnderscoreEscapingWithSuffixes and name_validation_scheme is legacy and metric name suffixes are disabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.LegacyValidation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(false)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy UnderscoreEscapingWithSuffixes is not allowed unless metric suffixes are enabled"),
-		},
-		"should fail if otel_translation_strategy is NoUTF8EscapingWithSuffixes and name_validation_scheme is legacy and metric name suffixes are enabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.LegacyValidation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(true)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.NoUTF8EscapingWithSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy NoUTF8EscapingWithSuffixes is not allowed unless validation scheme is utf8"),
-		},
-		"should fail if otel_translation_strategy is NoUTF8EscapingWithSuffixes and name_validation_scheme is utf8 and metric name suffixes are disabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.UTF8Validation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(false)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.NoUTF8EscapingWithSuffixes)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy NoUTF8EscapingWithSuffixes is not allowed unless metric suffixes are enabled"),
-		},
-		"should fail if otel_translation_strategy is NoTranslation and name_validation_scheme is legacy and metric name suffixes are disabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.LegacyValidation
-				cfg.OTelMetricSuffixesEnabled = boolPtr(false)
-				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.NoTranslation)
-				return cfg
-			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy NoTranslation is not allowed unless validation scheme is utf8"),
-		},
-		"should fail if otel_translation_strategy is NoTranslation and name_validation_scheme is utf8 and metric name suffixes are enabled": {
-			cfg: func() Limits {
-				cfg := Limits{}
-				flagext.DefaultValues(&cfg)
-				cfg.NameValidationScheme = model.UTF8Validation
 				cfg.OTelMetricSuffixesEnabled = boolPtr(true)
 				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue(otlptranslator.NoTranslation)
 				return cfg
 			}(),
-			expectedErr: fmt.Errorf("OTLP translation strategy NoTranslation is not allowed unless metric suffixes are disabled"),
+			expectedErr: nil,
+		},
+		"should fail if otel_translation_strategy is unsupported": {
+			cfg: func() Limits {
+				cfg := Limits{}
+				flagext.DefaultValues(&cfg)
+				cfg.OTelTranslationStrategy = OTelTranslationStrategyValue("bogus")
+				return cfg
+			}(),
+			expectedErr: fmt.Errorf(`unsupported OTLP translation strategy "bogus"`),
 		},
 		"should fail if label_value_length_over_limit_strategy=truncate and hash suffix would be longer than max label value limit": {
 			cfg: func() Limits {
@@ -3018,53 +2950,43 @@ func TestGetOverridesForUserWithMetadata(t *testing.T) {
 			userID:              "tenant-a:source=test-run",
 			expectedBurstFactor: 5.0,
 		},
-		"read compartment key without metadata uses its own overrides": {
+		"read compartment key inherits the tenant overrides": {
+			tenantLimits: map[string]*Limits{
+				"tenant-a": {IngestionRate: 100, MaxActiveSeriesPerUser: 1000},
+			},
+			userID:         "tenant-a:rc=1",
+			expectedRate:   100,
+			expectedSeries: 1000,
+		},
+		"read compartment key merges the read compartment overrides of the tenant": {
 			tenantLimits: map[string]*Limits{
 				"tenant-a":      {IngestionRate: 100, MaxActiveSeriesPerUser: 1000},
-				"tenant-a/rc/1": {IngestionRate: 200, MaxActiveSeriesPerUser: 300},
+				"tenant-a:rc=1": {MaxActiveSeriesPerUser: 300},
 			},
-			userID:         "tenant-a/rc/1",
-			expectedRate:   200,
+			userID:         "tenant-a:rc=1",
+			expectedRate:   100,
 			expectedSeries: 300,
 		},
-		"read compartment key with metadata merges the read compartment metadata overrides": {
+		"read compartment key merges global read compartment overrides": {
 			tenantLimits: map[string]*Limits{
-				"tenant-a/rc/1":                 {IngestionRate: 200, MaxActiveSeriesPerUser: 300},
-				"tenant-a/rc/1:source=test-run": {MaxActiveSeriesPerUser: 40},
+				":rc=1": {MaxActiveSeriesPerUser: 150},
 			},
-			userID:         "tenant-a/rc/1:source=test-run",
-			expectedRate:   200,
-			expectedSeries: 40,
-		},
-		"read compartment key with metadata merges global metadata overrides": {
-			tenantLimits: map[string]*Limits{
-				":source=test-run": {MaxActiveSeriesPerUser: 150},
-			},
-			userID:              "tenant-a/rc/1:source=test-run",
+			userID:              "tenant-a:rc=1",
 			expectedRate:        500,
 			expectedSeries:      150,
 			expectedBurstSize:   50000,
 			expectedBurstFactor: 2.0,
 		},
-		"read compartment key with metadata ignores metadata overrides of the whole tenant": {
+		"read compartment key with metadata merges the overrides of each key and the full key": {
 			tenantLimits: map[string]*Limits{
-				"tenant-a:source=test-run": {MaxActiveSeriesPerUser: 40},
+				"tenant-a":                      {IngestionRate: 100, MaxActiveSeriesPerUser: 1000},
+				"tenant-a:source=test-run":      {IngestionRate: 200},
+				"tenant-a:rc=1":                 {MaxActiveSeriesPerUser: 300},
+				"tenant-a:rc=1:source=test-run": {MaxActiveSeriesPerUser: 40},
 			},
-			userID:              "tenant-a/rc/1:source=test-run",
-			expectedRate:        500,
-			expectedSeries:      5000,
-			expectedBurstSize:   50000,
-			expectedBurstFactor: 2.0,
-		},
-		"malformed read compartment key falls back to defaults": {
-			tenantLimits: map[string]*Limits{
-				"tenant-a/rc/x:source=test-run": {MaxActiveSeriesPerUser: 40},
-			},
-			userID:              "tenant-a/rc/x:source=test-run",
-			expectedRate:        500,
-			expectedSeries:      5000,
-			expectedBurstSize:   50000,
-			expectedBurstFactor: 2.0,
+			userID:         "tenant-a:rc=1:source=test-run",
+			expectedRate:   200,
+			expectedSeries: 40,
 		},
 		"OTelMetricSuffixesEnabled inherited from parent overlay when child omits it": {
 			tenantLimits: map[string]*Limits{
@@ -3393,4 +3315,87 @@ func getDefaultLimits() Limits {
 	limits := Limits{}
 	flagext.DefaultValues(&limits)
 	return limits
+}
+
+func TestOverrides_UsageTrackerReceivedSeriesEstimationEnabled(t *testing.T) {
+	disabled := getDefaultLimits()
+	disabled.UsageTrackerReceivedSeriesEstimationEnabled = false
+	enabled := getDefaultLimits()
+
+	ov := NewOverrides(getDefaultLimits(), NewMockTenantLimits(map[string]*Limits{
+		"disabled": &disabled,
+		// The tenant's value applies to all its tenant metadata: an override of the metadata doesn't change it.
+		"disabled:source=test-run": &enabled,
+	}))
+
+	assert.True(t, ov.UsageTrackerReceivedSeriesEstimationEnabled("other"))
+	assert.True(t, ov.UsageTrackerReceivedSeriesEstimationEnabled("other:source=test-run"))
+	assert.False(t, ov.UsageTrackerReceivedSeriesEstimationEnabled("disabled"))
+	assert.False(t, ov.UsageTrackerReceivedSeriesEstimationEnabled("disabled:source=test-run"))
+}
+
+func TestOverrides_OTelTranslationStrategyImpliesSchemeAndSuffixes(t *testing.T) {
+	testCases := map[string]struct {
+		limits           Limits
+		expectedScheme   model.ValidationScheme
+		expectedSuffixes bool
+	}{
+		"UnderscoreEscapingWithSuffixes overrides suffixes setting and keeps scheme": {
+			limits: Limits{
+				OTelTranslationStrategy:   OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithSuffixes),
+				NameValidationScheme:      model.UTF8Validation,
+				OTelMetricSuffixesEnabled: boolPtr(false),
+			},
+			expectedScheme:   model.UTF8Validation,
+			expectedSuffixes: true,
+		},
+		"UnderscoreEscapingWithoutSuffixes with unset scheme and suffixes enabled": {
+			limits: Limits{
+				OTelTranslationStrategy:   OTelTranslationStrategyValue(otlptranslator.UnderscoreEscapingWithoutSuffixes),
+				OTelMetricSuffixesEnabled: boolPtr(true),
+			},
+			expectedScheme:   model.LegacyValidation,
+			expectedSuffixes: false,
+		},
+		"NoUTF8EscapingWithSuffixes implies UTF-8 validation": {
+			limits: Limits{
+				OTelTranslationStrategy: OTelTranslationStrategyValue(otlptranslator.NoUTF8EscapingWithSuffixes),
+				NameValidationScheme:    model.LegacyValidation,
+			},
+			expectedScheme:   model.UTF8Validation,
+			expectedSuffixes: true,
+		},
+		"NoTranslation implies UTF-8 validation without suffixes": {
+			limits: Limits{
+				OTelTranslationStrategy:   OTelTranslationStrategyValue(otlptranslator.NoTranslation),
+				NameValidationScheme:      model.LegacyValidation,
+				OTelMetricSuffixesEnabled: boolPtr(true),
+			},
+			expectedScheme:   model.UTF8Validation,
+			expectedSuffixes: false,
+		},
+		"unset strategy uses the other settings": {
+			limits: Limits{
+				NameValidationScheme:      model.UTF8Validation,
+				OTelMetricSuffixesEnabled: boolPtr(true),
+			},
+			expectedScheme:   model.UTF8Validation,
+			expectedSuffixes: true,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			limits := Limits{}
+			flagext.DefaultValues(&limits)
+			limits.OTelTranslationStrategy = tc.limits.OTelTranslationStrategy
+			limits.NameValidationScheme = tc.limits.NameValidationScheme
+			limits.OTelMetricSuffixesEnabled = tc.limits.OTelMetricSuffixesEnabled
+			require.NoError(t, limits.Validate())
+
+			overrides := NewOverrides(getDefaultLimits(), NewMockTenantLimits(map[string]*Limits{"tenant1": &limits}))
+			assert.Equal(t, tc.expectedScheme, overrides.NameValidationScheme("tenant1"))
+			assert.Equal(t, tc.expectedSuffixes, overrides.OTelMetricSuffixesEnabled("tenant1"))
+		})
+	}
 }

@@ -178,6 +178,8 @@ func (d *Dispatcher) evaluateQuery(ctx context.Context, body []byte, resp *query
 
 	defer e.Close()
 
+	e.RemoteResponseStats = &resp.responseStats
+
 	observer := &evaluationObserver{
 		w:                              resp,
 		nodeIndices:                    nodeToIndexMap,
@@ -217,6 +219,7 @@ type queryResponseWriter struct {
 	querierMetrics *RequestMetrics
 	serverMetrics  *server.Metrics
 	logger         *spanlogger.SpanLogger
+	responseStats  streamingpromql.RemoteEvaluationResponseStats
 
 	querierInflightRequests     prometheus.Gauge
 	serverInflightRequests      prometheus.Gauge
@@ -287,6 +290,28 @@ func (w *queryResponseWriter) Write(ctx context.Context, r querierpb.EvaluateQue
 		}
 
 		return err
+	}
+
+	switch m := r.Message.(type) {
+	case *querierpb.EvaluateQueryResponse_SeriesMetadata:
+		w.responseStats.SeriesCount += uint64(len(m.SeriesMetadata.Series))
+		w.responseStats.SeriesBytes += uint64(m.SeriesMetadata.Size())
+	case *querierpb.EvaluateQueryResponse_InstantVectorSeriesData:
+		for _, series := range m.InstantVectorSeriesData.Series {
+			w.responseStats.SamplesCount += uint64(len(series.Floats) + len(series.Histograms))
+		}
+		w.responseStats.SamplesBytes += uint64(m.InstantVectorSeriesData.Size())
+	case *querierpb.EvaluateQueryResponse_RangeVectorStepData:
+		w.responseStats.SamplesCount += uint64(len(m.RangeVectorStepData.Floats) + len(m.RangeVectorStepData.Histograms))
+		w.responseStats.SamplesBytes += uint64(m.RangeVectorStepData.Size())
+	case *querierpb.EvaluateQueryResponse_ScalarValue:
+		w.responseStats.SeriesCount++
+		w.responseStats.SamplesCount += uint64(len(m.ScalarValue.Values))
+		w.responseStats.SamplesBytes += uint64(m.ScalarValue.Size())
+	case *querierpb.EvaluateQueryResponse_StringValue:
+		w.responseStats.SeriesCount++
+		w.responseStats.SamplesCount++
+		w.responseStats.SamplesBytes += uint64(m.StringValue.Size())
 	}
 
 	return nil
@@ -633,6 +658,10 @@ func (o *evaluationObserver) populateStats(ctx context.Context, nodeInfo map[pla
 	}
 
 	querierStats.AddSamplesProcessed(uint64(totalSamplesProcessed))
+	querierStats.AddRemoteResponseSeriesCount(o.w.responseStats.SeriesCount)
+	querierStats.AddRemoteResponseSamplesCount(o.w.responseStats.SamplesCount)
+	querierStats.AddRemoteResponseSeriesBytes(o.w.responseStats.SeriesBytes)
+	querierStats.AddRemoteResponseSamplesBytes(o.w.responseStats.SamplesBytes)
 
 	// Return a copy of the stats to avoid race conditions if anything is still modifying the
 	// stats after we return them for serialization.

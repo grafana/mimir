@@ -15,7 +15,6 @@ import (
 
 	"github.com/grafana/dskit/flagext"
 	"github.com/prometheus/common/model"
-	"github.com/prometheus/otlptranslator"
 	"go.yaml.in/yaml/v3"
 
 	"github.com/grafana/mimir/pkg/costattribution/costattributionmodel"
@@ -621,41 +620,6 @@ func defaultFieldValueFuncs() map[string]FieldValueFunc {
 			return reflect.ValueOf(length)
 		},
 
-		// OTLP translation strategies require a name validation scheme, and metric suffixes to be enabled or disabled.
-		"OTelTranslationStrategy": func(r *rand.Rand, l *validation.Limits) reflect.Value {
-			choices := []validation.OTelTranslationStrategyValue{""} // Always valid.
-			for _, s := range otelTranslationStrategies {
-				scheme, suffixes := requirementsOfOTelStrategy(s)
-				if scheme == effectiveNameValidationScheme(l) && suffixes == otelMetricSuffixesEnabled(l) {
-					choices = append(choices, validation.OTelTranslationStrategyValue(s))
-				}
-			}
-			return reflect.ValueOf(choices[r.Intn(len(choices))])
-		},
-		"NameValidationScheme": func(r *rand.Rand, l *validation.Limits) reflect.Value {
-			choices := []model.ValidationScheme{model.UnsetValidation, model.LegacyValidation, model.UTF8Validation}
-			if l.OTelTranslationStrategy != "" {
-				scheme, _ := requirementsOfOTelStrategy(otlptranslator.TranslationStrategyOption(l.OTelTranslationStrategy))
-				// An unset scheme behaves as the legacy one.
-				choices = []model.ValidationScheme{scheme}
-				if scheme == model.LegacyValidation {
-					choices = append(choices, model.UnsetValidation)
-				}
-			}
-			return reflect.ValueOf(choices[r.Intn(len(choices))])
-		},
-		"OTelMetricSuffixesEnabled": func(r *rand.Rand, l *validation.Limits) reflect.Value {
-			choices := []*bool{nil, new(true), new(false)}
-			if l.OTelTranslationStrategy != "" {
-				_, suffixes := requirementsOfOTelStrategy(otlptranslator.TranslationStrategyOption(l.OTelTranslationStrategy))
-				choices = []*bool{new(true)}
-				if !suffixes {
-					choices = []*bool{nil, new(false)}
-				}
-			}
-			return reflect.ValueOf(choices[r.Intn(len(choices))])
-		},
-
 		// The deprecated cost attribution labels and the cost attribution trackers are mutually exclusive.
 		"CostAttributionLabelsStructured": func(r *rand.Rand, l *validation.Limits) reflect.Value {
 			if len(l.CostAttributionBaseTrackers) > 0 {
@@ -680,42 +644,6 @@ func randSeconds(r *rand.Rand, max model.Duration) model.Duration {
 		panic("limitstest: negative maximum duration")
 	}
 	return model.Duration(time.Duration(r.Int63n(seconds+1)) * time.Second)
-}
-
-var otelTranslationStrategies = []otlptranslator.TranslationStrategyOption{
-	otlptranslator.UnderscoreEscapingWithoutSuffixes,
-	otlptranslator.UnderscoreEscapingWithSuffixes,
-	otlptranslator.NoUTF8EscapingWithSuffixes,
-	otlptranslator.NoTranslation,
-}
-
-// requirementsOfOTelStrategy returns the name validation scheme that an OTLP translation strategy requires, and
-// whether it requires metric suffixes to be enabled (or disabled).
-func requirementsOfOTelStrategy(s otlptranslator.TranslationStrategyOption) (scheme model.ValidationScheme, suffixes bool) {
-	switch s {
-	case otlptranslator.UnderscoreEscapingWithoutSuffixes:
-		return model.LegacyValidation, false
-	case otlptranslator.UnderscoreEscapingWithSuffixes:
-		return model.LegacyValidation, true
-	case otlptranslator.NoUTF8EscapingWithSuffixes:
-		return model.UTF8Validation, true
-	case otlptranslator.NoTranslation:
-		return model.UTF8Validation, false
-	}
-	panic("limitstest: unknown OTLP translation strategy " + string(s))
-}
-
-// effectiveNameValidationScheme returns the name validation scheme that validation.Limits uses, in which an unset
-// scheme is the legacy one.
-func effectiveNameValidationScheme(l *validation.Limits) model.ValidationScheme {
-	if l.NameValidationScheme == model.UnsetValidation {
-		return model.LegacyValidation
-	}
-	return l.NameValidationScheme
-}
-
-func otelMetricSuffixesEnabled(l *validation.Limits) bool {
-	return l.OTelMetricSuffixesEnabled != nil && *l.OTelMetricSuffixesEnabled
 }
 
 // randCostAttributionLabels returns between min and max valid cost attribution labels.

@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package tree
+
+import (
+	"fmt"
+	"slices"
+
+	"github.com/antithesishq/antithesis-sdk-go/assert"
+)
+
+// ConsumerWorkerPreferredNodeAlgo implements QueuingAlgorithm with a preferred node per consumer-worker.
+// The integer WorkerID % len(nodeOrder) selects the preferred node of a consumer-worker.
+// The algorithm keeps a node when a dequeue empties it, so neither the mapping nor the walk changes.
+// Use it only as the root algorithm, because MultiAlgorithmTreeQueue.IsEmpty checks only the first layer.
+//
+// A consumer-worker dequeues from its preferred node first.
+// When its preferred node is missing or has nothing to dequeue for it, the consumer-worker walks over the other nodes.
+// The walk takes the entries of nodeOrder after the preferred one, with wrap.
+// It skips a node that the tree has not created yet.
+// WalkSteps counts the entries of nodeOrder from the preferred node to a node, including the entries that the walk skips.
+// The walk depends only on the preferred node and on nodeOrder, so consumer-workers share no walk state.
+//
+// Every child node must be in nodeOrder, because the walk takes only the nodes in nodeOrder.
+// addChildNode panics for any other child. The queue broker files other queue dimensions under unknown.
+type ConsumerWorkerPreferredNodeAlgo struct {
+	// nodeOrder holds the name of every child node. It does not change.
+	nodeOrder []string
+
+	currentWorkerID int
+	// dequeueOrder holds the node names for the current dequeue: the preferred node, then the walk.
+	dequeueOrder []string
+}
+
+// PreferredNode returns the preferred node of workerID, nodeOrder[workerID % len(nodeOrder)].
+// It returns an empty string when nodeOrder is empty.
+func PreferredNode(nodeOrder []string, workerID int) string {
+	if len(nodeOrder) == 0 {
+		return ""
+	}
+	return nodeOrder[workerID%len(nodeOrder)]
+}
+
+// WalkSteps returns the number of walk steps of workerID from its preferred node to node.
+// It is 0 for the preferred node of workerID, 1 for the next entry of nodeOrder, and so on, with wrap.
+// node must be in nodeOrder.
+func WalkSteps(nodeOrder []string, workerID int, node string) int {
+	n := len(nodeOrder)
+	return (slices.Index(nodeOrder, node) - workerID%n + n) % n
+}
+
+func NewConsumerWorkerPreferredNodeAlgo(nodeOrder []string) *ConsumerWorkerPreferredNodeAlgo {
+	return &ConsumerWorkerPreferredNodeAlgo{nodeOrder: nodeOrder}
+}
+
+func (qa *ConsumerWorkerPreferredNodeAlgo) setup(dequeueArgs *DequeueArgs) {
+	qa.currentWorkerID = dequeueArgs.WorkerID
+}
+
+func (qa *ConsumerWorkerPreferredNodeAlgo) addChildNode(parent, child *Node) {
+	if !slices.Contains(qa.nodeOrder, child.Name()) {
+		assert.Unreachable("child node is outside the node order", map[string]any{
+			"child":      child.Name(),
+			"node_order": qa.nodeOrder,
+		})
+		panic(fmt.Sprintf("child node %q is outside the node order %v", child.Name(), qa.nodeOrder))
+	}
+	parent.queueMap[child.Name()] = child
+}
+
+// dequeueSelectNode returns the node at position node.childrenChecked in dequeueOrder.
+// The tree increments node.childrenChecked after each node that has nothing to dequeue.
+// At the first check of a dequeue, it sets dequeueOrder to the preferred node, then the walk, without the nodes that do not exist.
+func (qa *ConsumerWorkerPreferredNodeAlgo) dequeueSelectNode(node *Node) *Node {
+	if node.childrenChecked == 0 {
+		qa.dequeueOrder = qa.dequeueOrder[:0]
+		n := len(qa.nodeOrder)
+		preferred := qa.currentWorkerID % n
+		for step := range n {
+			name := qa.nodeOrder[(preferred+step)%n]
+			if _, ok := node.queueMap[name]; ok {
+				qa.dequeueOrder = append(qa.dequeueOrder, name)
+			}
+		}
+	}
+	if node.childrenChecked < len(qa.dequeueOrder) {
+		return node.queueMap[qa.dequeueOrder[node.childrenChecked]]
+	}
+	return nil
+}
+
+// dequeueUpdateState keeps the dequeued-from node, also when it is empty.
+// The tree reports empty when every node of the first layer is empty.
+func (qa *ConsumerWorkerPreferredNodeAlgo) dequeueUpdateState(*Node, *Node) {}

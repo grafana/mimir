@@ -33,13 +33,22 @@ the other files is implemented today; this page tracks the gap.
   query path and send generated series through a zonal distributor endpoint pool that spans all write
   compartments. The selected distributor then applies the normal read-compartment sharding (see
   [Ruler](./ruler.md)).
+- **Adding write compartments**: the consumers of the write compartments' Kafka clusters can be
+  configured with more write compartments than there are distributor pools, and strong read consistency
+  tolerates components that run with a different number of write compartments (see
+  [Add write compartments](./add-write-compartments.md)).
 - A local development environment (`development/mimir-compartments`).
+- The compartment epochs configuration: every component loads and validates the compartment epochs
+  from the runtime configuration, and exports a hash of them.
+- Queries read the read compartments of each compartment epoch that their time range overlaps, from
+  the ingesters and from the store-gateways.
 
 ## Not yet addressed
 
-- Even on the write path, some things are not done yet — for example shuffle sharding and integration
-  tests. There is no changelog or experimental-feature documentation entry until compartments work
-  end-to-end.
+- The distributor doesn't route writes by the compartment epochs yet. It uses one fixed number of read
+  compartments, so the number of read compartments can't change yet.
+- Even on the write path, some things are not done yet — for example integration tests. There is no
+  changelog or experimental-feature documentation entry until compartments work end-to-end.
 
 ## Local development environment
 

@@ -35,7 +35,7 @@ fi
 # these metrics is missing. Each occurrence of a metric is checked on its own, as "<metric>{...}"
 # or the bare metric name followed by the next character, so that a selector dropped next to a
 # scoped one on the same line is caught too.
-for METRIC in memcached_commands_total memcached_items_evicted_total memcached_current_items memcached_current_bytes memcached_limit_bytes; do
+for METRIC in memcached_commands_total memcached_items_evicted_total memcached_current_items memcached_current_bytes memcached_limit_bytes memcached_slab_items_age_seconds; do
   OCCURRENCES=$(jq -r --arg row "${ROW}" '.rows[] | select(.title == $row) | .panels[].targets[].expr' "${QUERIES_DASHBOARD}" | grep -oE "${METRIC}(\{[^}]*\}|[^a-z_{]|$)" || true)
   if [ -z "$OCCURRENCES" ]; then
     assert_failed "The row '${ROW}' of the dashboard at ${QUERIES_DASHBOARD} contains no query on ${METRIC}"
@@ -55,6 +55,16 @@ for GROUPING in "count by (cluster, namespace, pod, uid)" "count by (cluster, na
     assert_failed "The 'Pod cycles' panel of the row '${ROW}' of the dashboard at ${QUERIES_DASHBOARD} does not aggregate with '${GROUPING}':\n$POD_CYCLES_EXPR"
   fi
 done
+
+SLAB_AGE_PANEL="Slab 2 age per pod"
+SLAB_AGE_UNIT=$(jq -r --arg row "${ROW}" --arg panel "${SLAB_AGE_PANEL}" '.rows[] | select(.title == $row) | .panels[] | select(.title == $panel) | .fieldConfig.defaults.unit' "${QUERIES_DASHBOARD}")
+if [ "$SLAB_AGE_UNIT" != "s" ]; then
+  assert_failed "The '${SLAB_AGE_PANEL}' panel of the row '${ROW}' of the dashboard at ${QUERIES_DASHBOARD} has unit '${SLAB_AGE_UNIT}', expected 's'"
+fi
+SLAB_AGE_EXPR=$(jq -r --arg row "${ROW}" --arg panel "${SLAB_AGE_PANEL}" '.rows[] | select(.title == $row) | .panels[] | select(.title == $panel) | .targets[].expr' "${QUERIES_DASHBOARD}")
+if ! echo "$SLAB_AGE_EXPR" | grep -qF 'slab="2"'; then
+  assert_failed "The '${SLAB_AGE_PANEL}' panel of the row '${ROW}' of the dashboard at ${QUERIES_DASHBOARD} does not select slab=\"2\":\n$SLAB_AGE_EXPR"
+fi
 
 echo "Checking ${DEFAULT_QUERIES_DASHBOARD}"
 

@@ -6,8 +6,10 @@
 package binops
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/go-kit/log"
@@ -759,8 +761,8 @@ func (b *OneToOneVectorVectorBinaryOperation) computeOutputSeries() ([]types.Ser
 			lastRightSeriesUsedIndex = max(lastRightSeriesUsedIndex, rightSide.latestRightSeriesIndex())
 		}
 
-		sort.Slice(b.rightValidationGroups, func(i, j int) bool {
-			return b.rightValidationGroups[i].rightSeriesIndices[0] < b.rightValidationGroups[j].rightSeriesIndices[0]
+		slices.SortFunc(b.rightValidationGroups, func(a, c *oneToOneBinaryOperationRightSide) int {
+			return cmp.Compare(a.rightSeriesIndices[0], c.rightSeriesIndices[0])
 		})
 	}
 

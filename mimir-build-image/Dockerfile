@@ -16,7 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgpgme-dev li
 ENV GOBIN=/out
 
 # renovate: datasource=github-releases depName=mvdan/sh
-ENV SHFMT_VERSION=v3.14.1
+ENV SHFMT_VERSION=v3.15.0
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go install mvdan.cc/sh/v3/cmd/shfmt@${SHFMT_VERSION}
 
@@ -34,16 +34,6 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 ENV CHECKLOCKS_VERSION=v0.0.0-20261112062828-1ac1e607b563
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go install gvisor.dev/gvisor/tools/checklocks/cmd/checklocks@${CHECKLOCKS_VERSION}
-
-# renovate: datasource=github-releases depName=helm/helm
-ENV HELM_VERSION=v4.2.3
-RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 go install -ldflags="-X helm.sh/helm/v4/internal/version.version=${HELM_VERSION} -X helm.sh/helm/v4/internal/version.metadata=" helm.sh/helm/v4/cmd/helm@${HELM_VERSION}
-
-# renovate: datasource=go depName=sigs.k8s.io/kustomize/kustomize/v5
-ENV KUSTOMIZE_VERSION=v5.4.3
-RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 go install -ldflags="-X sigs.k8s.io/kustomize/api/provenance.version=kustomize/${KUSTOMIZE_VERSION}" sigs.k8s.io/kustomize/kustomize/v5@${KUSTOMIZE_VERSION}
 
 # renovate: datasource=github-releases depName=containers/skopeo
 ENV SKOPEO_VERSION=v1.22.2
@@ -85,6 +75,22 @@ RUN \
 	rm -rf /go/pkg /go/src /root/.cache /tools/go.mod /tools/go.sum
 
 COPY --from=rebuilt-tools /out/ /usr/bin/
+
+ARG TARGETARCH
+RUN set -eu; \
+    rtk_version=v0.3.1; \
+    case "$TARGETARCH" in \
+      amd64) rtk_sha256=54d04f3b05e49a3707d0248868193e352b75e6deeba7cce4992bd2f2d0f0452e ;; \
+      arm64) rtk_sha256=3f20fdec8c8d793ff153298c091c0de6e2b9f7f5fd5d51f5ba5b08b2fedd449c ;; \
+      *) echo "Unsupported Rustanka architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    curl --fail --silent --show-error --location --retry 3 \
+      "https://github.com/grafana/rustanka/releases/download/${rtk_version}/rustanka-linux-${TARGETARCH}" \
+      --output /tmp/rtk; \
+    printf '%s  %s\n' "$rtk_sha256" /tmp/rtk | sha256sum --check --strict; \
+    install -m 0755 /tmp/rtk /usr/bin/rtk; \
+    rm /tmp/rtk; \
+    rtk --version
 
 COPY --from=skopeo /etc/containers /etc/containers
 COPY --from=skopeo /usr/share/containers /usr/share/containers

@@ -145,14 +145,14 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 	t.Run("merges histograms and exemplars and keeps exemplar labels valid after pooled reuse", func(t *testing.T) {
 		lbls := []string{model.MetricNameLabel, "series_1"}
 		req := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{
-			makeTimeseries(lbls, makeSamples(10, 1), makeHistograms(11, generateTestHistogram(1)), makeExemplars([]string{"trace_id", "a"}, 1, 1)),
-			makeTimeseries(lbls, makeSamples(20, 2), makeHistograms(21, generateTestHistogram(1)), makeExemplars([]string{"trace_id", "b"}, 1, 1)),
+			makeTimeseries(lbls, nil, makeHistograms(11, generateTestHistogram(1)), makeExemplars([]string{"trace_id", "a"}, 1, 1)),
+			makeTimeseries(lbls, nil, makeHistograms(21, generateTestHistogram(1)), makeExemplars([]string{"trace_id", "b"}, 1, 1)),
 		}}
 
 		got := runPrePushMerge(t, d, req)
 
 		require.Len(t, got.Timeseries, 1)
-		assert.Len(t, got.Timeseries[0].Samples, 2)
+		assert.Empty(t, got.Timeseries[0].Samples)
 		assert.Len(t, got.Timeseries[0].Histograms, 2)
 		require.Len(t, got.Timeseries[0].Exemplars, 2)
 
@@ -172,21 +172,144 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 		assert.ElementsMatch(t, []string{"a", "b"}, gotTraceIDs)
 	})
 
-	t.Run("merges a duplicate that carries only a native histogram", func(t *testing.T) {
-		// The duplicate has no float samples, exercising the len(ts.Samples) == 0
-		// branch of the merge: the histogram must still be folded in and the
-		// duplicate removed.
+	t.Run("merges only without reordering samples", func(t *testing.T) {
+		// The ingester appends the objects of a label set in order, and the float
+		// samples of an object before its histograms, so merging must not change
+		// the order of samples. Each object is described by its created timestamp,
+		// sample types and timestamps, for example "C5 F10 H20" is an object with
+		// created timestamp 5, a float at 10 and a histogram at 20.
 		lbls := []string{model.MetricNameLabel, "series_1"}
-		req := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{
-			makeTimeseries(lbls, makeSamples(10, 1), nil, nil),
-			makeTimeseries(lbls, nil, makeHistograms(21, generateTestHistogram(1)), nil),
-		}}
+		mkTS := func(desc string) mimirpb.PreallocTimeseries {
+			ts := makeTimeseries(lbls, nil, nil, nil)
+			for _, s := range strings.Fields(desc) {
+				var ms int64
+				_, err := fmt.Sscanf(s[1:], "%d", &ms)
+				require.NoError(t, err)
+				switch s[0] {
+				case 'C':
+					ts.CreatedTimestamp = ms
+				case 'F':
+					ts.Samples = append(ts.Samples, makeSamples(ms, 1)...)
+				case 'H':
+					ts.Histograms = append(ts.Histograms, makeHistograms(ms, generateTestHistogram(1))...)
+				case 'E':
+					ts.Exemplars = append(ts.Exemplars, makeExemplars([]string{"trace_id", "a"}, ms, 1)...)
+				}
+			}
+			return ts
+		}
+		describe := func(ts mimirpb.PreallocTimeseries) string {
+			var parts []string
+			if ts.CreatedTimestamp != 0 {
+				parts = append(parts, fmt.Sprintf("C%d", ts.CreatedTimestamp))
+			}
+			for _, s := range ts.Samples {
+				parts = append(parts, fmt.Sprintf("F%d", s.TimestampMs))
+			}
+			for _, h := range ts.Histograms {
+				parts = append(parts, fmt.Sprintf("H%d", h.Timestamp))
+			}
+			for _, e := range ts.Exemplars {
+				parts = append(parts, fmt.Sprintf("E%d", e.TimestampMs))
+			}
+			return strings.Join(parts, " ")
+		}
 
-		got := runPrePushMerge(t, d, req)
+		for _, tc := range []struct {
+			name     string
+			input    []string
+			expected []string
+		}{
+			{
+				name:     "float followed by histogram",
+				input:    []string{"F10", "H20"},
+				expected: []string{"F10", "H20"},
+			},
+			{
+				name:     "histogram followed by float",
+				input:    []string{"H10", "F20"},
+				expected: []string{"H10", "F20"},
+			},
+			{
+				name:     "later duplicates merge into the latest object of the same type",
+				input:    []string{"F10", "F20", "H30", "H40", "F50", "F60"},
+				expected: []string{"F10 F20", "H30 H40", "F50 F60"},
+			},
+			{
+				name:     "does not merge back into an earlier object of the same type",
+				input:    []string{"F10", "H20", "F30"},
+				expected: []string{"F10", "H20", "F30"},
+			},
+			{
+				name:     "does not merge into an object that already has both",
+				input:    []string{"F10 H20", "F30"},
+				expected: []string{"F10 H20", "F30"},
+			},
+			{
+				name:     "does not merge a histogram into an object that already has both",
+				input:    []string{"F10 H20", "H30"},
+				expected: []string{"F10 H20", "H30"},
+			},
+			{
+				name:     "merges exemplars into a histogram object",
+				input:    []string{"H10", "E20"},
+				expected: []string{"H10 E20"},
+			},
+			{
+				name:     "merges exemplars into an object that already has both",
+				input:    []string{"F10 H20", "E30"},
+				expected: []string{"F10 H20 E30"},
+			},
+			{
+				name:     "merges an object that already has both into exemplars",
+				input:    []string{"E10", "F20 H30"},
+				expected: []string{"F20 H30 E10"},
+			},
+			{
+				// OTLP created-timestamp handling emits one object per distinct
+				// created timestamp for a label set. They must stay separate, so
+				// that each triggers its own zero-sample ingestion downstream.
+				name:     "does not merge objects with different created timestamps",
+				input:    []string{"C5 F10", "C6 F20"},
+				expected: []string{"C5 F10", "C6 F20"},
+			},
+			{
+				name:     "does not merge back across a different created timestamp",
+				input:    []string{"C5 F10", "C6 F20", "C5 F30"},
+				expected: []string{"C5 F10", "C6 F20", "C5 F30"},
+			},
+			{
+				name:     "does not merge back across a histogram with a different created timestamp",
+				input:    []string{"F10", "C5 H20", "F30"},
+				expected: []string{"F10", "C5 H20", "F30"},
+			},
+			{
+				name:     "merges consecutive objects after a created timestamp change",
+				input:    []string{"C5 F10", "C5 F20", "C6 F30", "C6 F40"},
+				expected: []string{"C5 F10 F20", "C6 F30 F40"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := &mimirpb.WriteRequest{}
+				for _, desc := range tc.input {
+					req.Timeseries = append(req.Timeseries, mkTS(desc))
+				}
+				original := req.Timeseries
 
-		require.Len(t, got.Timeseries, 1)
-		assert.Equal(t, []int64{10}, sampleTimestamps(got.Timeseries[0]))
-		assert.Len(t, got.Timeseries[0].Histograms, 1)
+				got := runPrePushMerge(t, d, req)
+
+				var actual []string
+				for _, ts := range got.Timeseries {
+					actual = append(actual, describe(ts))
+				}
+				assert.Equal(t, tc.expected, actual)
+				// The slots vacated by merged or moved timeseries must not keep
+				// references to them, because the slice is returned to a pool.
+				for i, ts := range original[len(got.Timeseries):] {
+					assert.Zerof(t, ts, "vacated slot %d", len(got.Timeseries)+i)
+				}
+			})
+		}
 	})
 
 	t.Run("merges identical label sets sharing a created timestamp", func(t *testing.T) {
@@ -201,31 +324,6 @@ func TestDistributor_prePushMergeMiddleware(t *testing.T) {
 		require.Len(t, got.Timeseries, 1)
 		assert.Equal(t, int64(42), got.Timeseries[0].CreatedTimestamp)
 		assert.Equal(t, []int64{100, 200}, sampleTimestamps(got.Timeseries[0]))
-	})
-
-	t.Run("does not merge identical label sets with different created timestamps", func(t *testing.T) {
-		// The ingester injects a created-timestamp zero sample per object from
-		// ts.CreatedTimestamp, so the created timestamp is part of the merge
-		// identity. OTLP created-timestamp handling emits one object per distinct
-		// created timestamp for a label set; those objects must stay separate so
-		// each still triggers its own zero-sample ingestion downstream.
-		lbls := []string{model.MetricNameLabel, "series_1"}
-		req := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{
-			makeTimeseriesWithCT(lbls, makeSamples(100, 1), 10),
-			makeTimeseriesWithCT(lbls, makeSamples(200, 2), 20),
-			makeTimeseriesWithCT(lbls, makeSamples(300, 3), 10),
-		}}
-
-		got := runPrePushMerge(t, d, req)
-
-		// CT=10 objects merge together; the CT=20 object stays separate.
-		require.Len(t, got.Timeseries, 2)
-		byCT := map[int64][]int64{}
-		for _, ts := range got.Timeseries {
-			byCT[ts.CreatedTimestamp] = sampleTimestamps(ts)
-		}
-		assert.Equal(t, []int64{100, 300}, byCT[10])
-		assert.Equal(t, []int64{200}, byCT[20])
 	})
 
 	t.Run("folds multiple duplicate label sets into the first occurrence", func(t *testing.T) {
@@ -497,7 +595,7 @@ func TestDistributor_prePushMergeMiddleware_DoesNotPoolOversizedSeenMaps(t *test
 		{name: "past the bound", numSeries: prePushMergeMaxPooledSeenEntries + 1, wantPooled: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			seen := make(map[prePushMergeSeenKey]prePushMergeSeenEntry)
+			seen := make(map[uint64]prePushMergeSeenEntry)
 			newCalls := 0
 
 			original := prePushMergeSeenPool
@@ -541,35 +639,57 @@ func TestDistributor_prePushMergeMiddleware_InvalidatesMarshalCache(t *testing.T
 	d := newMergeTestDistributor(t, true)
 
 	lbls := []string{model.MetricNameLabel, "series_1"}
-	// The first series carries only a sample; the second additionally carries a
-	// histogram and an exemplar, so the merge exercises every slice type.
-	src := &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{
-		makeTimeseries(lbls, makeSamples(10, 1), nil, nil),
-		makeTimeseries(lbls, makeSamples(20, 2), makeHistograms(21, generateTestHistogram(1)), makeExemplars([]string{"trace_id", "b"}, 1, 1)),
-	}}
+	// The first series carries only a sample or histogram; the second
+	// additionally carries an exemplar, so the merge exercises every slice type.
+	// Floats and histograms are never merged together, hence two cases.
+	for _, tc := range []struct {
+		name               string
+		src                *mimirpb.WriteRequest
+		expectedSamples    int
+		expectedHistograms int
+	}{
+		{
+			name: "floats",
+			src: &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{
+				makeTimeseries(lbls, makeSamples(10, 1), nil, nil),
+				makeTimeseries(lbls, makeSamples(20, 2), nil, makeExemplars([]string{"trace_id", "b"}, 1, 1)),
+			}},
+			expectedSamples: 2,
+		},
+		{
+			name: "histograms",
+			src: &mimirpb.WriteRequest{Timeseries: []mimirpb.PreallocTimeseries{
+				makeTimeseries(lbls, nil, makeHistograms(11, generateTestHistogram(1)), nil),
+				makeTimeseries(lbls, nil, makeHistograms(21, generateTestHistogram(1)), makeExemplars([]string{"trace_id", "b"}, 1, 1)),
+			}},
+			expectedHistograms: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Prime the per-timeseries marshal cache: marshal, then unmarshal into a
+			// PreallocWriteRequest (which caches the original bytes on each timeseries).
+			data, err := tc.src.Marshal()
+			require.NoError(t, err)
+			parsed := mimirpb.PreallocWriteRequest{}
+			require.NoError(t, parsed.Unmarshal(data))
+			require.Len(t, parsed.Timeseries, 2)
 
-	// Prime the per-timeseries marshal cache: marshal, then unmarshal into a
-	// PreallocWriteRequest (which caches the original bytes on each timeseries).
-	data, err := src.Marshal()
-	require.NoError(t, err)
-	parsed := mimirpb.PreallocWriteRequest{}
-	require.NoError(t, parsed.Unmarshal(data))
-	require.Len(t, parsed.Timeseries, 2)
+			got := runPrePushMerge(t, d, &parsed.WriteRequest)
+			require.Len(t, got.Timeseries, 1)
 
-	got := runPrePushMerge(t, d, &parsed.WriteRequest)
-	require.Len(t, got.Timeseries, 1)
-
-	// The in-memory view is always merged; the bug is that stale cached bytes are
-	// returned by Marshal(). Assert on what actually goes on the wire: re-marshal
-	// and re-unmarshal, then confirm the merged data survived.
-	out, err := got.Marshal()
-	require.NoError(t, err)
-	verify := mimirpb.PreallocWriteRequest{}
-	require.NoError(t, verify.Unmarshal(out))
-	require.Len(t, verify.Timeseries, 1)
-	assert.Len(t, verify.Timeseries[0].Samples, 2, "merged samples must survive re-marshalling")
-	assert.Len(t, verify.Timeseries[0].Histograms, 1, "merged histogram must survive re-marshalling")
-	assert.Len(t, verify.Timeseries[0].Exemplars, 1, "merged exemplar must survive re-marshalling")
+			// The in-memory view is always merged; the bug is that stale cached bytes are
+			// returned by Marshal(). Assert on what actually goes on the wire: re-marshal
+			// and re-unmarshal, then confirm the merged data survived.
+			out, err := got.Marshal()
+			require.NoError(t, err)
+			verify := mimirpb.PreallocWriteRequest{}
+			require.NoError(t, verify.Unmarshal(out))
+			require.Len(t, verify.Timeseries, 1)
+			assert.Len(t, verify.Timeseries[0].Samples, tc.expectedSamples, "merged samples must survive re-marshalling")
+			assert.Len(t, verify.Timeseries[0].Histograms, tc.expectedHistograms, "merged histograms must survive re-marshalling")
+			assert.Len(t, verify.Timeseries[0].Exemplars, 1, "merged exemplar must survive re-marshalling")
+		})
+	}
 }
 
 // TestDistributor_prePushMergeMiddleware_CountsCrossObjectDuplicates is an

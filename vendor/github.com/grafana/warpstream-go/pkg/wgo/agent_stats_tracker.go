@@ -392,15 +392,21 @@ type averageAgentStats struct {
 // numStatsBuckets * bucketDuration. Buckets older than that range are
 // ignored; their stale data will be overwritten on the next
 // TrackAgentRequest that lands in the same ring slot.
+//
+// Buckets more than one bucket ahead of now are ignored too. They come from
+// before a backward wall-clock jump and would otherwise keep counting until
+// their slot is reused. One bucket of tolerance covers a request tracked with a
+// timestamp just past a boundary that this snapshot's now has not reached yet.
 func (s *averageAgentStats) snapshot(nowNs int64) averageAgentStatsSnapshot {
 	currentEpoch := (nowNs / bucketDurationNs) * bucketDurationNs
 	cutoff := currentEpoch - int64(numStatsBuckets-1)*bucketDurationNs
+	latest := currentEpoch + bucketDurationNs
 	var snap averageAgentStatsSnapshot
 
 	s.bucketsMu.Lock()
 	defer s.bucketsMu.Unlock()
 	for _, b := range s.buckets {
-		if b.successfulLatencyCount+b.faultyCount == 0 || b.epochStart < cutoff {
+		if b.successfulLatencyCount+b.faultyCount == 0 || b.epochStart < cutoff || b.epochStart > latest {
 			continue
 		}
 		snap.successfulRequestsLatencySumMs += b.successfulLatencySumMs

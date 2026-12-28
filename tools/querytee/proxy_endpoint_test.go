@@ -852,20 +852,20 @@ func (b *mockProxyBackend) ShouldHandleTenants(_ []string) bool {
 	return !b.excludeTenants
 }
 
-func (b *mockProxyBackend) ForwardRequest(_ context.Context, _ *http.Request, _ io.ReadCloser) (time.Duration, int, []byte, *http.Response, error) {
+func (b *mockProxyBackend) ForwardRequest(_ context.Context, _ *http.Request, _ io.ReadCloser, responseHandler func(*http.Response) error) (time.Duration, error) {
 	resp := &http.Response{
 		StatusCode: 200,
 		Header:     make(http.Header),
 		Body:       io.NopCloser(bytes.NewBufferString(`{}`)),
 	}
+	defer resp.Body.Close()
 	resp.Header.Set("Content-Type", "application/json")
 	if b.responseIndex >= len(b.fakeResponseLatencies) {
-		resp.StatusCode = 500
-		return 0, 500, []byte("{}"), resp, errors.New("no more latencies available")
+		return 0, errors.New("no more latencies available")
 	}
 	latency := b.fakeResponseLatencies[b.responseIndex]
 	b.responseIndex++
-	return latency, 200, []byte("{}"), resp, nil
+	return latency, responseHandler(resp)
 }
 
 func TestProxyEndpoint_BackendSelection(t *testing.T) {
@@ -1125,4 +1125,34 @@ func (m *multiCallComparator) Compare(_, secondaryResponse []byte, _ time.Time) 
 	}
 
 	return ComparisonFailed, fmt.Errorf("unexpected secondary response: %s", secondaryResponseStr)
+}
+
+func TestProxyEndpoint_ServeHTTP_ForwardsServerTiming(t *testing.T) {
+	newBackend := func(serverTiming ...string) *url.URL {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			for _, v := range serverTiming {
+				w.Header().Add("Server-Timing", v)
+			}
+			_, err := w.Write([]byte("ok"))
+			assert.NoError(t, err)
+		}))
+		t.Cleanup(srv.Close)
+		u, err := url.Parse(srv.URL)
+		require.NoError(t, err)
+		return u
+	}
+
+	backends := []ProxyBackendInterface{
+		NewProxyBackend("preferred", newBackend("querier_wall_time;dur=12.5, samples_processed;val=100", "cache;desc=hit"), time.Second, true, false, "", defaultBackendConfig()),
+		NewProxyBackend("secondary", newBackend("samples_processed;val=999"), time.Second, false, false, "", defaultBackendConfig()),
+	}
+	endpoint := NewProxyEndpoint(backends, Route{RouteName: "test"}, NewProxyMetrics(nil), log.NewNopLogger(), nil, 0, 1.0, false, newTestQueryDecoder())
+
+	req, err := http.NewRequest("GET", "http://test/api/v1/query", nil)
+	require.NoError(t, err)
+	w := httptest.NewRecorder()
+	endpoint.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, []string{"querier_wall_time;dur=12.5, samples_processed;val=100", "cache;desc=hit"}, w.Result().Header.Values("Server-Timing"))
 }

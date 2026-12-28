@@ -3,9 +3,9 @@
 
 set -e
 
-# Initialise the Tanka.
+# Initialise the Jsonnet project.
 mkdir jsonnet-example && cd jsonnet-example
-tk init --k8s=1.35
+"${TANKA_BIN:-tk}" init --k8s=1.35
 
 # Install Mimir jsonnet.
 jb install github.com/grafana/mimir/operations/mimir@main
@@ -15,4 +15,4 @@ cp vendor/mimir/mimir-manifests.jsonnet.example environments/default/main.jsonne
 
 # Generate the YAML manifests.
 export PAGER=cat
-tk show environments/default
+"${TANKA_BIN:-tk}" show environments/default

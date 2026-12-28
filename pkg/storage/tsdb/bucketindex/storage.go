@@ -72,12 +72,19 @@ func ReadIndex(ctx context.Context, bkt objstore.Bucket, userID string, cfgProvi
 
 // WriteIndex uploads the provided index to the storage.
 func WriteIndex(ctx context.Context, bkt objstore.Bucket, userID string, cfgProvider bucket.TenantConfigProvider, idx *Index) error {
+	_, err := WriteIndexReturningSize(ctx, bkt, userID, cfgProvider, idx)
+	return err
+}
+
+// WriteIndexReturningSize uploads the provided index to the storage, and returns
+// the size in bytes of the uncompressed (JSON-encoded) index.
+func WriteIndexReturningSize(ctx context.Context, bkt objstore.Bucket, userID string, cfgProvider bucket.TenantConfigProvider, idx *Index) (int, error) {
 	bkt = bucket.NewUserBucketClient(userID, bkt, cfgProvider)
 
 	// Marshal the index.
 	content, err := json.Marshal(idx)
 	if err != nil {
-		return errors.Wrap(err, "marshal bucket index")
+		return 0, errors.Wrap(err, "marshal bucket index")
 	}
 
 	// Compress it.
@@ -86,20 +93,20 @@ func WriteIndex(ctx context.Context, bkt objstore.Bucket, userID string, cfgProv
 	gzip.Name = IndexFilename
 
 	if _, err := gzip.Write(content); err != nil {
-		return errors.Wrap(err, "gzip bucket index")
+		return 0, errors.Wrap(err, "gzip bucket index")
 	}
 	if err := gzip.Close(); err != nil {
-		return errors.Wrap(err, "close gzip bucket index")
+		return 0, errors.Wrap(err, "close gzip bucket index")
 	}
 
 	gzipReader := bytes.NewReader(gzipContent.Bytes())
 
 	// Upload the index to the storage.
 	if err := bkt.Upload(ctx, IndexCompressedFilename, gzipReader); err != nil {
-		return errors.Wrap(err, "upload bucket index")
+		return 0, errors.Wrap(err, "upload bucket index")
 	}
 
-	return nil
+	return len(content), nil
 }
 
 // DeleteIndex deletes the bucket index from the storage. No error is returned if the index

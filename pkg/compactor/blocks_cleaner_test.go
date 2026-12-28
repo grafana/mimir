@@ -8,6 +8,7 @@ package compactor
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -223,6 +224,22 @@ func testBlocksCleanerWithOptions(t *testing.T, options testBlocksCleanerOptions
 		"cortex_bucket_blocks_marked_for_deletion_count",
 		"cortex_bucket_blocks_partials_count",
 		"cortex_bucket_index_estimated_compaction_jobs",
+	))
+
+	// The bucket index size metric should match the uncompressed size of each tenant's index.
+	expectedSizes := ""
+	for _, userID := range []string{"user-1", "user-2"} {
+		idx, err := bucketindex.ReadIndex(ctx, bucketClient, userID, cfgProvider, logger)
+		require.NoError(t, err)
+		content, err := json.Marshal(idx)
+		require.NoError(t, err)
+		expectedSizes += fmt.Sprintf("cortex_bucket_index_size_bytes{user=%q} %d\n", userID, len(content))
+	}
+	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP cortex_bucket_index_size_bytes Uncompressed size in bytes of a tenant's bucket index, as of its last successful update by this compactor.
+		# TYPE cortex_bucket_index_size_bytes gauge
+		`+expectedSizes),
+		"cortex_bucket_index_size_bytes",
 	))
 }
 

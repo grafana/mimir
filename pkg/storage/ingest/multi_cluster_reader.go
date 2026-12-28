@@ -5,6 +5,7 @@ package ingest
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -50,10 +51,9 @@ type MultiClusterPartitionReader struct {
 // from every configured Kafka cluster. clusterConfigs holds one KafkaConfig per Kafka cluster, already
 // resolved with that cluster's topic, address, and SASL credentials.
 //
-// offsetFilePath is the path of each cluster's offset file and must contain the
-// compartments.WriteCompartmentIDPlaceholder, which is replaced with the Kafka cluster ID so each cluster
-// tracks offsets in its own file. instanceID is the base for each reader's consumer group, suffixed per
-// Kafka cluster so each cluster tracks offsets independently.
+// offsetFilePath is the base path of the offset files, and instanceID is the base of the consumer groups.
+// Both get the write compartment name of each Kafka cluster (see compartments.Config.WriteCompartmentName),
+// so each cluster tracks offsets independently.
 //
 // When orderedCfg.Enabled is set, records from every cluster are consumed in best-effort Kafka-record-timestamp
 // order before being pushed; otherwise each cluster pushes independently, so there's no cross-cluster
@@ -64,15 +64,14 @@ func NewMultiClusterPartitionReader(
 	partitionID int32,
 	instanceID string,
 	offsetFilePath string,
+	compartmentsCfg compartments.Config,
 	pusher Pusher,
 	logger log.Logger,
 	reg prometheus.Registerer,
+	opts ...PusherConsumerOption,
 ) (*MultiClusterPartitionReader, error) {
 	if len(clusterConfigs) < 1 {
 		return nil, fmt.Errorf("at least one Kafka cluster must be configured, got %d", len(clusterConfigs))
-	}
-	if !strings.Contains(offsetFilePath, compartments.WriteCompartmentIDPlaceholder) {
-		return nil, fmt.Errorf("the offset file path %q must contain the %q placeholder", offsetFilePath, compartments.WriteCompartmentIDPlaceholder)
 	}
 
 	// When ordered consumption is enabled, all clusters feed a shared HeapMerger whose downstream consumer
@@ -92,7 +91,7 @@ func NewMultiClusterPartitionReader(
 		pusherFactory := consumerFactoryFunc(func() RecordConsumer {
 			// clusterConfigs[0] only carries the Kafka client tunables consulted by PusherConsumer
 			// (e.g. FallbackClientErrorSampleRate); those are identical across clusters.
-			return NewPusherConsumer(pusher, clusterConfigs[0], pusherMetrics, mergerLogger)
+			return NewPusherConsumer(pusher, clusterConfigs[0], pusherMetrics, mergerLogger, opts...)
 		})
 		merger = NewHeapMerger(orderedCfg, pusherFactory, reg, mergerLogger)
 	}
@@ -101,9 +100,10 @@ func NewMultiClusterPartitionReader(
 	// There is one Kafka cluster per write compartment, so the Kafka cluster ID is also the write
 	// compartment ID. The offset file name, consumer group suffix, and metric label keep the
 	// "write compartment" naming because that's the operator-facing concept.
+	offsetFileExt := filepath.Ext(offsetFilePath)
 	for kafkaClusterID, clusterCfg := range clusterConfigs {
-		clusterOffsetFilePath := compartments.ReplaceWriteCompartment(offsetFilePath, kafkaClusterID)
-		readerInstanceID := fmt.Sprintf("%s-wc-%d", instanceID, kafkaClusterID)
+		clusterOffsetFilePath := compartmentsCfg.WriteCompartmentName(strings.TrimSuffix(offsetFilePath, offsetFileExt), kafkaClusterID) + offsetFileExt
+		readerInstanceID := compartmentsCfg.WriteCompartmentName(instanceID, kafkaClusterID)
 		clusterReg := prometheus.WrapRegistererWith(prometheus.Labels{"write_compartment": strconv.Itoa(kafkaClusterID)}, reg)
 		clusterLogger := log.With(logger, "write_compartment", kafkaClusterID)
 
@@ -119,7 +119,7 @@ func NewMultiClusterPartitionReader(
 		} else {
 			pusherMetrics := NewPusherConsumerMetrics(clusterReg)
 			consumerFactory = consumerFactoryFunc(func() RecordConsumer {
-				return NewPusherConsumer(pusher, clusterCfg, pusherMetrics, clusterLogger)
+				return NewPusherConsumer(pusher, clusterCfg, pusherMetrics, clusterLogger, opts...)
 			})
 		}
 
@@ -236,13 +236,21 @@ func (r *MultiClusterPartitionReader) EnforceReadMaxDelay(maxDelay time.Duration
 }
 
 // WaitReadConsistencyUntilOffsets waits, for every Kafka cluster in parallel, until that cluster's reader
-// has consumed up to its own offset. The offsets must cover exactly one offset per Kafka cluster; a
-// mismatch is an invariant violation by the caller. Each per-cluster offset is forwarded to that cluster's
-// reader as-is, so a negative offset is handled identically to the single-cluster reader (an empty
-// partition returns immediately).
+// has consumed up to its own offset. Each per-cluster offset is forwarded to that cluster's reader as-is,
+// so a negative offset is handled identically to the single-cluster reader (an empty partition returns
+// immediately).
+//
+// The caller and the reader can disagree on the number of Kafka clusters while the number of write
+// compartments increases, because the components don't all restart at the same time:
+//   - A reader that got no offset waits for the last produced offset of its Kafka cluster.
+//   - An offset of a Kafka cluster that this reader doesn't consume is ignored when it is negative,
+//     because nothing was produced there. Otherwise it is an error: that Kafka cluster holds records
+//     that this reader can't see.
 func (r *MultiClusterPartitionReader) WaitReadConsistencyUntilOffsets(ctx context.Context, offsets kmeta.PartitionOffsets) error {
-	if offsets.NumKafkaClusters() != len(r.readers) {
-		return fmt.Errorf("the multi-cluster partition reader consumes from %d Kafka clusters but was given read consistency offsets for %d", len(r.readers), offsets.NumKafkaClusters())
+	for kafkaClusterID := len(r.readers); kafkaClusterID < offsets.NumKafkaClusters(); kafkaClusterID++ {
+		if offset := offsets.ForKafkaCluster(kafkaClusterID); offset >= 0 {
+			return fmt.Errorf("the multi-cluster partition reader consumes from %d Kafka clusters but was given the read consistency offset %d for write compartment %d", len(r.readers), offset, kafkaClusterID)
+		}
 	}
 
 	// errgroup.WithContext cancels gctx on the first error, and each per-cluster wait honors gctx, so a
@@ -251,6 +259,9 @@ func (r *MultiClusterPartitionReader) WaitReadConsistencyUntilOffsets(ctx contex
 	g, gctx := errgroup.WithContext(ctx)
 	for kafkaClusterID, reader := range r.readers {
 		g.Go(func() error {
+			if kafkaClusterID >= offsets.NumKafkaClusters() {
+				return errors.Wrapf(reader.WaitReadConsistencyUntilLastProducedOffset(gctx), "write compartment %d", kafkaClusterID)
+			}
 			offset := offsets.ForKafkaCluster(kafkaClusterID)
 			err := reader.WaitReadConsistencyUntilOffsets(gctx, kmeta.NewSingleClusterPartitionOffsets(offset))
 			return errors.Wrapf(err, "write compartment %d", kafkaClusterID)

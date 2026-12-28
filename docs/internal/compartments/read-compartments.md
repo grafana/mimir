@@ -21,8 +21,8 @@ store-gateways, block-builders and compactors, and is responsible for the series
 flowchart LR
     subgraph WCk["Write compartments (Kafka clusters)"]
         direction TB
-        K0["kafka-wc-0<br/>&quot;ingest-rc-1&quot; topic, partition 0"]
-        K1["kafka-wc-1<br/>&quot;ingest-rc-1&quot; topic, partition 0"]
+        K0["kafka-wc-0<br/>#quot;ingest-rc-1#quot; topic, partition#nbsp;0"]
+        K1["kafka-wc-1<br/>#quot;ingest-rc-1#quot; topic, partition#nbsp;0"]
     end
 
     ING["ingester-0 of rc-1<br/>owns partition 0"]
@@ -120,9 +120,11 @@ can hold the selected series:
 This targeting is what delivers the query blast-radius reduction: a problem in one compartment only
 affects queries whose metric name routes to it, while queries for other metric names are unaffected.
 
-Targeting relies on the read-compartment count being **static**: the metric-name-to-compartment mapping
-must match the one used on the write path, so a query reads from the same compartment the series were
-written to. Changing the number of compartments would shift that mapping and is out of scope.
+Targeting relies on the querier using the same metric-name-to-compartment mapping as the write path, so a
+query reads from the compartment that the series were written to. When the number of read compartments
+changes, the mapping depends on the compartment epoch, so a query reads the compartments of each
+compartment epoch that its time range overlaps. See
+[Changing the number of read compartments](./sharding.md#changing-the-number-of-read-compartments).
 
 ## Why a dedicated topic per read compartment
 

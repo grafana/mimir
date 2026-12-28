@@ -31,7 +31,7 @@ receivers:
                 container: 'ingester'
         - job_name: mimir-microservices-mode/querier
           static_configs:
-            - targets: ['querier:8005']
+            - targets: ['querier:8005', 'querier-2:8009']
               labels:
                 cluster: 'docker-compose'
                 namespace: 'mimir-microservices-mode'

@@ -227,9 +227,12 @@ func NewInstantQueryTimeRange(t time.Time) QueryTimeRange {
 }
 
 func NewRangeQueryTimeRange(start time.Time, end time.Time, interval time.Duration) QueryTimeRange {
-	startT := timestamp.FromTime(start)
-	endT := timestamp.FromTime(end)
-	intervalMilliseconds := interval.Milliseconds()
+	return NewRangeQueryTimeRangeFromMilliseconds(timestamp.FromTime(start), timestamp.FromTime(end), interval.Milliseconds())
+}
+
+// NewRangeQueryTimeRangeFromMilliseconds is like NewRangeQueryTimeRange, but takes milliseconds.
+// Use it for a request interval in milliseconds, because a large interval overflows time.Duration.
+func NewRangeQueryTimeRangeFromMilliseconds(startT, endT, intervalMilliseconds int64) QueryTimeRange {
 	stepCount := int((endT-startT)/intervalMilliseconds) + 1
 
 	if startT > endT {

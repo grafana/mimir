@@ -7,10 +7,18 @@ import (
 	"sync"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
+	"github.com/twmb/franz-go/pkg/kversion"
 	"github.com/twmb/franz-go/pkg/sasl"
+
+	"github.com/grafana/mimir/pkg/storage/ingest"
 )
 
 func CreateKafkaClient(kafkaAddress, kafkaClientID string, auth sasl.Mechanism) (*kgo.Client, error) {
+	// Cap only ApiVersions, so the tool also works against backends that close the connection on v5.
+	maxVersions := kversion.Stable()
+	maxVersions.SetMaxKeyVersion(kmsg.ApiVersions.Int16(), ingest.DefaultAPIVersionsMaxVersion)
+
 	options := []kgo.Opt{
 		kgo.SeedBrokers(kafkaAddress),
 		kgo.ClientID(kafkaClientID),
@@ -18,6 +26,7 @@ func CreateKafkaClient(kafkaAddress, kafkaClientID string, auth sasl.Mechanism) 
 		kgo.DisableIdempotentWrite(),
 		kgo.BrokerMaxWriteBytes(268_435_456),
 		kgo.MaxBufferedBytes(268_435_456),
+		kgo.MaxVersions(maxVersions),
 	}
 
 	if auth != nil {

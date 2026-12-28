@@ -7,6 +7,7 @@ package mimirpb
 
 import (
 	"bytes"
+	"cmp"
 	stdjson "encoding/json"
 	"fmt"
 	"math"
@@ -22,6 +23,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
+	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/util/jsonutil"
 )
@@ -253,10 +255,19 @@ func FromHistogramProtoToHistogram(hp *Histogram) *histogram.Histogram {
 	if hp == nil {
 		return nil
 	}
+	h := &histogram.Histogram{}
+	FromHistogramProtoToHistogramInto(hp, h)
+	return h
+}
+
+// FromHistogramProtoToHistogramInto is like FromHistogramProtoToHistogram, but
+// overwrites h instead of allocating a new histogram. The slices of h reference
+// the slices of hp.
+func FromHistogramProtoToHistogramInto(hp *Histogram, h *histogram.Histogram) {
 	if hp.IsFloatHistogram() {
 		panic("FromHistogramProtoToHistogram called on float histogram")
 	}
-	return &histogram.Histogram{
+	*h = histogram.Histogram{
 		CounterResetHint: histogram.CounterResetHint(hp.ResetHint),
 		Schema:           hp.Schema,
 		ZeroThreshold:    hp.ZeroThreshold,
@@ -307,10 +318,19 @@ func FromFloatHistogramProtoToFloatHistogram(hp *Histogram) *histogram.FloatHist
 	if hp == nil {
 		return nil
 	}
+	fh := &histogram.FloatHistogram{}
+	FromFloatHistogramProtoToFloatHistogramInto(hp, fh)
+	return fh
+}
+
+// FromFloatHistogramProtoToFloatHistogramInto is like
+// FromFloatHistogramProtoToFloatHistogram, but overwrites fh instead of
+// allocating a new histogram. The slices of fh reference the slices of hp.
+func FromFloatHistogramProtoToFloatHistogramInto(hp *Histogram, fh *histogram.FloatHistogram) {
 	if !hp.IsFloatHistogram() {
 		panic("FromFloatHistogramProtoToFloatHistogram called on integer histogram")
 	}
-	return &histogram.FloatHistogram{
+	*fh = histogram.FloatHistogram{
 		CounterResetHint: histogram.CounterResetHint(hp.ResetHint),
 		Schema:           hp.Schema,
 		ZeroThreshold:    hp.ZeroThreshold,
@@ -477,6 +497,53 @@ func MetricMetadataMetricTypeToMetricType(mt MetricMetadata_MetricType) model.Me
 		return model.MetricTypeStateset
 	default:
 		return model.MetricTypeUnknown
+	}
+}
+
+// MetricTypeHasSuffixes reports whether the series of a metric family with type typ can have a name suffix, such as
+// _total for a counter or _bucket for a histogram.
+func MetricTypeHasSuffixes(typ model.MetricType) bool {
+	switch typ {
+	case model.MetricTypeCounter, model.MetricTypeHistogram, model.MetricTypeGaugeHistogram, model.MetricTypeSummary, model.MetricTypeInfo:
+		return true
+	default:
+		return false
+	}
+}
+
+// CompareMetricMetadata orders a metadata record whose type allows a series name suffix first, then a record with a
+// Help, then a record with a Unit, then by Help, Type and Unit in byte order. The ingester and the querier use it to
+// pick the same record of a metric family for every request.
+//
+// A series name equal to the family name accepts a record of any type, but a suffixed name such as x_total accepts
+// only a record whose type allows the suffix. So a record with a suffix type gives metadata to every name that a
+// record without a suffix type would, and also to the suffixed names. When a family has conflicting records, for example a gauge
+// and a counter named x, the series x then shows the counter record. A record with a Help or a Unit comes before a
+// record without one, because an empty string sorts first in byte order.
+func CompareMetricMetadata(a, b metadata.Metadata) int {
+	if as, bs := MetricTypeHasSuffixes(a.Type), MetricTypeHasSuffixes(b.Type); as != bs {
+		if as {
+			return -1
+		}
+		return 1
+	}
+	return cmp.Or(
+		compareEmptyLast(a.Help, b.Help),
+		compareEmptyLast(a.Unit, b.Unit),
+		strings.Compare(a.Help, b.Help),
+		strings.Compare(string(a.Type), string(b.Type)),
+		strings.Compare(a.Unit, b.Unit),
+	)
+}
+
+func compareEmptyLast(a, b string) int {
+	switch {
+	case (a == "") == (b == ""):
+		return 0
+	case a == "":
+		return 1
+	default:
+		return -1
 	}
 }
 

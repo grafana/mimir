@@ -8,6 +8,7 @@ package stats
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,30 @@ func TestStats_WallTime(t *testing.T) {
 		stats.AddWallTime(time.Second)
 
 		assert.Equal(t, time.Duration(0), stats.LoadWallTime())
+	})
+}
+
+func TestStats_CardinalityEstimationAttempted(t *testing.T) {
+	t.Run("set and load", func(t *testing.T) {
+		stats, _ := ContextWithEmptyStats(context.Background())
+		assert.False(t, stats.LoadCardinalityEstimationAttempted())
+
+		stats.SetCardinalityEstimationAttempted()
+		assert.True(t, stats.LoadCardinalityEstimationAttempted())
+	})
+
+	t.Run("set and load nil receiver", func(t *testing.T) {
+		var stats *SafeStats
+		stats.SetCardinalityEstimationAttempted()
+
+		assert.False(t, stats.LoadCardinalityEstimationAttempted())
+	})
+
+	t.Run("merge does not copy it", func(t *testing.T) {
+		stats, _ := ContextWithEmptyStats(context.Background())
+		stats.SetCardinalityEstimationAttempted()
+
+		assert.False(t, stats.Copy().LoadCardinalityEstimationAttempted())
 	})
 }
 
@@ -287,6 +312,10 @@ func TestStats_Merge(t *testing.T) {
 		stats1.AddEquivalentSamplesRead(13)
 		stats1.AddPhysicalSamplesRead(14)
 		stats1.AddRetries(2)
+		stats1.AddRemoteResponseSeriesCount(1)
+		stats1.AddRemoteResponseSamplesCount(2)
+		stats1.AddRemoteResponseSeriesBytes(3)
+		stats1.AddRemoteResponseSamplesBytes(4)
 		sc1 := SelectorCardinality{Matchers: []LabelMatcher{{Name: "__name__", Value: "foo"}}, MinT: 1, MaxT: 2, SeriesCount: 10}
 		stats1.AddSeenSelectorCardinality(sc1)
 		esc1 := SelectorCardinality{Matchers: []LabelMatcher{{Name: "__name__", Value: "foo"}}, MinT: 1, MaxT: 2, SeriesCount: 100}
@@ -305,6 +334,10 @@ func TestStats_Merge(t *testing.T) {
 		stats2.AddEquivalentSamplesRead(15)
 		stats2.AddPhysicalSamplesRead(16)
 		stats2.AddRetries(3)
+		stats2.AddRemoteResponseSeriesCount(10)
+		stats2.AddRemoteResponseSamplesCount(20)
+		stats2.AddRemoteResponseSeriesBytes(30)
+		stats2.AddRemoteResponseSamplesBytes(40)
 		sc2 := SelectorCardinality{Matchers: []LabelMatcher{{Name: "__name__", Value: "bar"}}, MinT: 3, MaxT: 4, SeriesCount: 20}
 		stats2.AddSeenSelectorCardinality(sc2)
 		esc2 := SelectorCardinality{Matchers: []LabelMatcher{{Name: "__name__", Value: "bar"}}, MinT: 3, MaxT: 4, SeriesCount: 200}
@@ -324,6 +357,10 @@ func TestStats_Merge(t *testing.T) {
 		assert.Equal(t, uint64(28), stats1.LoadEquivalentSamplesRead())
 		assert.Equal(t, uint64(30), stats1.LoadPhysicalSamplesRead())
 		assert.Equal(t, uint32(5), stats1.LoadRetries())
+		assert.Equal(t, uint64(11), stats1.LoadRemoteResponseSeriesCount())
+		assert.Equal(t, uint64(22), stats1.LoadRemoteResponseSamplesCount())
+		assert.Equal(t, uint64(33), stats1.LoadRemoteResponseSeriesBytes())
+		assert.Equal(t, uint64(44), stats1.LoadRemoteResponseSamplesBytes())
 		assert.Equal(t, []SelectorCardinality{sc1, sc2}, stats1.LoadSeenSelectorCardinalities())
 		assert.Equal(t, []SelectorCardinality{esc1, esc2}, stats1.LoadEstimatedSelectorCardinalities())
 	})
@@ -335,6 +372,14 @@ func TestStats_Merge(t *testing.T) {
 		stats1.Merge(stats2)
 
 		assert.Equal(t, time.Duration(0), stats1.LoadWallTime())
+		stats1.AddRemoteResponseSeriesCount(1)
+		stats1.AddRemoteResponseSamplesCount(2)
+		stats1.AddRemoteResponseSeriesBytes(3)
+		stats1.AddRemoteResponseSamplesBytes(4)
+		assert.Zero(t, stats1.LoadRemoteResponseSeriesCount())
+		assert.Zero(t, stats1.LoadRemoteResponseSamplesCount())
+		assert.Zero(t, stats1.LoadRemoteResponseSeriesBytes())
+		assert.Zero(t, stats1.LoadRemoteResponseSamplesBytes())
 		assert.Equal(t, uint64(0), stats1.LoadFetchedSeries())
 		assert.Equal(t, uint64(0), stats1.LoadFetchedChunkBytes())
 		assert.Equal(t, uint64(0), stats1.LoadFetchedChunks())
@@ -372,6 +417,10 @@ func TestStats_Copy(t *testing.T) {
 			EquivalentSamplesRead:       15,
 			PhysicalSamplesRead:         16,
 			Retries:                     17,
+			RemoteResponseSeriesCount:   21,
+			RemoteResponseSamplesCount:  22,
+			RemoteResponseSeriesBytes:   23,
+			RemoteResponseSamplesBytes:  24,
 			SeenSelectorCardinalities: []SelectorCardinality{
 				{
 					Matchers:    []LabelMatcher{{Type: 0, Name: "__name__", Value: "foo"}},
@@ -390,7 +439,8 @@ func TestStats_Copy(t *testing.T) {
 			},
 		},
 
-		selectorCardinalitiesMtx: sync.Mutex{},
+		selectorCardinalitiesMtx:       sync.Mutex{},
+		cardinalityEstimationAttempted: atomic.Bool{},
 	}
 	s2 := s1.Copy()
 	assert.NotSame(t, s1, s2)
@@ -427,6 +477,10 @@ func TestStats_ConcurrentMerge(t *testing.T) {
 		child.AddEquivalentSamplesRead(13)
 		child.AddPhysicalSamplesRead(14)
 		child.AddRetries(2)
+		child.AddRemoteResponseSeriesCount(1)
+		child.AddRemoteResponseSamplesCount(2)
+		child.AddRemoteResponseSeriesBytes(3)
+		child.AddRemoteResponseSamplesBytes(4)
 		child.AddSeenSelectorCardinality(SelectorCardinality{SeriesCount: uint64(i)})
 		child.AddEstimatedSelectorCardinality(SelectorCardinality{SeriesCount: uint64(i)})
 
@@ -484,6 +538,10 @@ func TestStats_ConcurrentMerge(t *testing.T) {
 	assert.Equal(t, expectedEquivalentSamplesRead, parentStats.LoadEquivalentSamplesRead(), "EquivalentSamplesRead should be sum of all children")
 	assert.Equal(t, expectedPhysicalSamplesRead, parentStats.LoadPhysicalSamplesRead(), "PhysicalSamplesRead should be sum of all children")
 	assert.Equal(t, expectedRetries, parentStats.LoadRetries(), "Retries should be sum of all children")
+	assert.Equal(t, uint64(numChildren), parentStats.LoadRemoteResponseSeriesCount())
+	assert.Equal(t, uint64(numChildren*2), parentStats.LoadRemoteResponseSamplesCount())
+	assert.Equal(t, uint64(numChildren*3), parentStats.LoadRemoteResponseSeriesBytes())
+	assert.Equal(t, uint64(numChildren*4), parentStats.LoadRemoteResponseSamplesBytes())
 	assert.Len(t, parentStats.LoadSeenSelectorCardinalities(), numChildren, "SeenSelectorCardinalities should contain one entry per child")
 	assert.Len(t, parentStats.LoadEstimatedSelectorCardinalities(), numChildren, "EstimatedSelectorCardinalities should contain one entry per child")
 }

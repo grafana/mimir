@@ -584,7 +584,7 @@ func parseEncodings(s string) (codings, error) {
 	c := make(codings)
 	var e []string
 
-	for _, ss := range strings.Split(s, ",") {
+	for ss := range strings.SplitSeq(s, ",") {
 		coding, qvalue, err := parseCoding(ss)
 
 		if err != nil {
@@ -607,7 +607,9 @@ func parseEncodings(s string) (codings, error) {
 // as might appear in an Accept-Encoding header. It attempts to forgive minor
 // formatting errors.
 func parseCoding(s string) (coding string, qvalue float64, err error) {
-	for n, part := range strings.Split(s, ";") {
+	n := -1
+	for part := range strings.SplitSeq(s, ";") {
+		n++
 		part = strings.TrimSpace(part)
 		qvalue = DefaultQValue
 

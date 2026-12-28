@@ -9,6 +9,11 @@ local jsonpath = import 'github.com/jsonnet-libs/xtd/jsonpath.libsonnet';
     compartments_read_count: 1,
     compartments_write_count: 1,
 
+    // Number of write compartments whose Kafka cluster the consumers (ingesters, block-builders,
+    // block-builder-schedulers, query-frontends) read. To add a write compartment, first increase this
+    // setting and wait until every consumer runs with it, then increase compartments_write_count.
+    compartments_write_consumers_count: self.compartments_write_count,
+
     // Kafka topic produced/consumed per read compartment. Must contain the '<read-compartment-id>'
     // placeholder, which Mimir replaces with the read compartment index at runtime.
     compartments_ingest_storage_kafka_topic: 'ingest-rc-<read-compartment-id>',
@@ -27,6 +32,8 @@ local jsonpath = import 'github.com/jsonnet-libs/xtd/jsonpath.libsonnet';
 
   assert $._config.compartments_read_count >= 1 : 'compartments_read_count must be >= 1',
   assert $._config.compartments_write_count >= 1 : 'compartments_write_count must be >= 1',
+  assert $._config.compartments_write_consumers_count >= $._config.compartments_write_count
+         : 'compartments_write_consumers_count must be >= compartments_write_count',
 
   assert !$._config.compartments_enabled || $._config.ruler_remote_evaluation_enabled
          : 'compartments require ruler remote rule evaluation (ruler_remote_evaluation_enabled)',
@@ -53,7 +60,7 @@ local jsonpath = import 'github.com/jsonnet-libs/xtd/jsonpath.libsonnet';
   mimirCompartmentsCommonArgs:: {
     'compartments.enabled': true,
     'compartments.read.num-compartments': $._config.compartments_read_count,
-    'compartments.write.num-compartments': $._config.compartments_write_count,
+    'compartments.write.num-compartments': $._config.compartments_write_consumers_count,
     'ingest-storage.kafka.topic': $._config.compartments_ingest_storage_kafka_topic,
   },
 
@@ -122,26 +129,25 @@ local jsonpath = import 'github.com/jsonnet-libs/xtd/jsonpath.libsonnet';
         '%s has entry "%s", but that compartment is not listed in %s: static replicas apply only to compartments whose autoscaling is disabled; remove the entry or add the compartment to %s.' % [staticReplicasKnobName, key, disabledKnobName, disabledKnobName]
       else null;
 
-    // Checked in order, first failure wins; later checks may assume earlier ones passed
-    // (e.g. the pairing and stale-key checks format ids with %d, valid only for integer ids).
+    // Defer each check so the pairing and stale-key checks only format validated integer IDs.
     local checks =
-      [shapeError] +
+      [function() shapeError] +
       (
         if shapeError != null then [] else
-          [idError(id) for id in disabledCompartments] +
+          [function() idError(id) for id in disabledCompartments] +
           [
-            if std.length(std.set(disabledCompartments)) != std.length(disabledCompartments) then
+            function() if std.length(std.set(disabledCompartments)) != std.length(disabledCompartments) then
               '%s contains duplicate compartment indexes.' % disabledKnobName
             else null,
-            if std.length(disabledCompartments) > 0 && !autoscalingEnabled then
+            function() if std.length(disabledCompartments) > 0 && !autoscalingEnabled then
               '%s is set but %s is false: with the component-level autoscaling switch off, no compartment renders a ScaledObject, so a per-compartment disable list has no effect; remove the entries or enable %s.' % [disabledKnobName, autoscalingKnobName, autoscalingKnobName]
             else null,
           ] +
-          [pairingError(id) for id in disabledCompartments] +
-          [staleKeyError(key) for key in std.objectFields(staticReplicas)]
+          [function() pairingError(id) for id in disabledCompartments] +
+          [function() staleKeyError(key) for key in std.objectFields(staticReplicas)]
       );
 
-    std.foldl(function(firstError, err) if firstError != null then firstError else err, checks, null),
+    std.foldl(function(firstError, check) if firstError != null then firstError else check(), checks, null),
 
   // Base (empty) per-compartment caching config.
   blocks_chunks_zone_a_caching_configs:: $.mimirCompartmentsCreateIf(true, $._config.compartments_read_count, function(c) {}),

@@ -1643,6 +1643,7 @@ func TestDispatcher_HandleProtobuf(t *testing.T) {
 			metadata.Add(testExtractorHeaderName, "some-value-from-the-request")
 
 			dispatcher.HandleProtobuf(ctx, testCase.req, metadata, stream)
+			populateExpectedRemoteResponseStats(t, testCase.expectedResponseMessages)
 			require.Equal(t, testCase.expectedResponseMessages, stream.messages)
 
 			expectedMetrics := fmt.Sprintf(`
@@ -1953,6 +1954,7 @@ func TestDispatcher_HandleProtobuf_WithDelayedNameRemovalEnabled(t *testing.T) {
 			dispatcher.timeNow = replaceTimeNow(timestamp.Time(4000), timestamp.Time(4000).Add(expectedQueryWallTime))
 
 			dispatcher.HandleProtobuf(ctx, testCase.req, propagation.MapCarrier{}, stream)
+			populateExpectedRemoteResponseStats(t, testCase.expectedResponseMessages)
 			require.Equal(t, testCase.expectedResponseMessages, stream.messages)
 		})
 	}

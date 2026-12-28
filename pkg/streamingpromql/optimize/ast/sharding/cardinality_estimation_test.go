@@ -384,37 +384,6 @@ func TestCacheCardinalityEstimator(t *testing.T) {
 		requireCardinalityEstimationLookupOutcome(t, reg, "hit")
 	})
 
-	t.Run("ignores entries whose stored selector does not match (hash collision)", func(t *testing.T) {
-		c, cfg := setupCardinalityEstimationTest()
-		originalExpression := "foo"
-		expr, err := promqlext.NewPromQLParser().ParseExpr(originalExpression)
-		require.NoError(t, err)
-
-		canonical := `__name__="foo"`
-		minT, maxT := selectors.ComputeQueriedTimeRange(timeRange, nil, 0, 0, lookbackDelta, false, false)
-		keys, err := selectorCardinalityCacheKeys(ctx, cfg, originalExpression, canonical, minT, maxT, false, newNoOpSpanLogger(t))
-		require.NoError(t, err)
-		for _, k := range keys {
-			// Store an entry with a different selector at the same key.
-			k.plain = append(k.plain, []byte("-different")...)
-			writeSelectorCardinalityEntry(t, ctx, cfg, k, 4321, fooMatchers)
-		}
-
-		reg := prometheus.NewPedanticRegistry()
-		cfg.Metrics = streamingpromql.NewCardinalityEstimationMetrics(reg)
-		estimator := NewCacheCardinalityEstimator(cfg, log.NewNopLogger())
-		qs, ctx := stats.ContextWithEmptyStats(ctx)
-		result, err := estimator.EstimateSeriesCount(ctx, originalExpression, expr, timeRange, lookbackDelta)
-		require.NoError(t, err)
-		require.Nil(t, result)
-		require.Equal(t, 1, c.GetCount)
-		require.Equal(t, 1, c.KeysCount)
-
-		require.Empty(t, qs.LoadEstimatedSelectorCardinalities())
-		require.Zero(t, qs.LoadEstimatedSeriesCount())
-		requireCardinalityEstimationLookupOutcome(t, reg, "total_miss")
-	})
-
 	t.Run("queries no more than the maximum allowed number of buckets, even if the selector queries a longer time range", func(t *testing.T) {
 		c, cfg := setupCardinalityEstimationTest()
 		cfg.MaxBucketsReadPerSelector = 4
@@ -532,7 +501,7 @@ func TestSelectorCardinalityCacheKeys(t *testing.T) {
 
 func TestSelectorCardinalityCacheKey_DifferentOriginalExpressions(t *testing.T) {
 	ctx := context.Background()
-	cfg := createCardinalityEstimationTestOptions(false)
+	cfg := createCardinalityEstimationTestOptions()
 	keyForFoo, err := selectorCardinalityCacheKey(ctx, cfg, "foo", "foo", 0, 1000, 2000)
 	require.NoError(t, err)
 
@@ -540,36 +509,6 @@ func TestSelectorCardinalityCacheKey_DifferentOriginalExpressions(t *testing.T) 
 	require.NoError(t, err)
 
 	require.NotEqual(t, keyForFoo, keyForFooBar, "identical selectors with different expressions should result in different keys")
-}
-
-func TestSelectorCardinalityCacheKey_CryptographicHashingEnabled(t *testing.T) {
-	ctx := context.Background()
-	cfg := createCardinalityEstimationTestOptions(true)
-
-	key, err := selectorCardinalityCacheKey(ctx, cfg, "foo", "foo", 0, 1000, 2000)
-	require.NoError(t, err)
-	require.Nil(t, key.plain, "plaintext key should not be populated when cryptographic hashing is enabled")
-	require.NotEqual(t, "", key.hashed, "hashed key should be populated when cryptographic hashing is enabled")
-}
-
-func TestRequestHintsCardinalityEstimator(t *testing.T) {
-	estimator := NewRequestHintsCardinalityEstimator()
-	expr, err := promqlext.NewPromQLParser().ParseExpr("foo")
-	require.NoError(t, err)
-	timeRange := types.NewInstantQueryTimeRange(time.Now())
-
-	t.Run("no hints", func(t *testing.T) {
-		result, err := estimator.EstimateSeriesCount(context.Background(), "", expr, timeRange, 0)
-		require.NoError(t, err)
-		require.Nil(t, result)
-	})
-
-	t.Run("hints with estimate", func(t *testing.T) {
-		ctx := querymiddleware.ContextWithRequestHints(context.Background(), &querymiddleware.Hints{CardinalityEstimate: &querymiddleware.EstimatedSeriesCount{EstimatedSeriesCount: 100}})
-		result, err := estimator.EstimateSeriesCount(ctx, "", expr, timeRange, 0)
-		require.NoError(t, err)
-		require.Equal(t, uint64(100), result.EstimatedSeriesCount)
-	})
 }
 
 func TestCardinalityStoringPostProcessor(t *testing.T) {
@@ -604,8 +543,41 @@ func TestCardinalityStoringPostProcessor(t *testing.T) {
 	newCtxWithStats := func() (context.Context, *stats.SafeStats) {
 		ctx := user.InjectOrgID(context.Background(), userID)
 		qs, ctx := stats.ContextWithEmptyStats(ctx)
+		qs.SetCardinalityEstimationAttempted()
 		return ctx, qs
 	}
+
+	t.Run("writes nothing when the query did not look up an estimate", func(t *testing.T) {
+		c, cfg := setupCardinalityEstimationTest()
+		_, ctx := stats.ContextWithEmptyStats(user.InjectOrgID(context.Background(), userID))
+		qs := stats.FromContext(ctx)
+		qs.AddSeenSelectorCardinality(stats.SelectorCardinality{Matchers: fooMatchers(), MinT: minT, MaxT: maxT, SeriesCount: 1234})
+
+		require.NoError(t, NewCardinalityStoringPostProcessor(cfg, log.NewNopLogger()).PostProcess(ctx, originalExpression))
+		require.Zero(t, c.SetCount)
+
+		require.Nil(t, estimateFoo(t, cfg))
+	})
+
+	t.Run("writes after the estimator looked up an estimate in the same query", func(t *testing.T) {
+		c, cfg := setupCardinalityEstimationTest()
+		_, ctx := stats.ContextWithEmptyStats(user.InjectOrgID(context.Background(), userID))
+		expr, err := promqlext.NewPromQLParser().ParseExpr(originalExpression)
+		require.NoError(t, err)
+
+		result, err := NewCacheCardinalityEstimator(cfg, log.NewNopLogger()).EstimateSeriesCount(ctx, originalExpression, expr, timeRange, lookbackDelta)
+		require.NoError(t, err)
+		require.Nil(t, result)
+		require.True(t, stats.FromContext(ctx).LoadCardinalityEstimationAttempted())
+
+		stats.FromContext(ctx).AddSeenSelectorCardinality(stats.SelectorCardinality{Matchers: fooMatchers(), MinT: minT, MaxT: maxT, SeriesCount: 1234})
+		require.NoError(t, NewCardinalityStoringPostProcessor(cfg, log.NewNopLogger()).PostProcess(ctx, originalExpression))
+		require.Equal(t, 1, c.SetCount)
+
+		result = estimateFoo(t, cfg)
+		require.NotNil(t, result)
+		require.Equal(t, uint64(1234), result.EstimatedSeriesCount)
+	})
 
 	t.Run("writes nothing when there are no reported cardinalities", func(t *testing.T) {
 		c, cfg := setupCardinalityEstimationTest()
@@ -619,22 +591,6 @@ func TestCardinalityStoringPostProcessor(t *testing.T) {
 
 	t.Run("stores a single selector's cardinality", func(t *testing.T) {
 		c, cfg := setupCardinalityEstimationTest()
-		ctx, qs := newCtxWithStats()
-		qs.AddSeenSelectorCardinality(stats.SelectorCardinality{Matchers: fooMatchers(), MinT: minT, MaxT: maxT, SeriesCount: 1234})
-
-		require.NoError(t, NewCardinalityStoringPostProcessor(cfg, log.NewNopLogger()).PostProcess(ctx, originalExpression))
-		require.Equal(t, 1, c.SetCount)
-
-		result := estimateFoo(t, cfg)
-		require.NotNil(t, result)
-		require.Equal(t, uint64(1234), result.EstimatedSeriesCount)
-	})
-
-	t.Run("stores a single selector's cardinality with cryptographic hashing enabled", func(t *testing.T) {
-		cfg := createCardinalityEstimationTestOptions(true)
-		c := caching.NewInMemoryCache()
-		cfg.Backend = c
-
 		ctx, qs := newCtxWithStats()
 		qs.AddSeenSelectorCardinality(stats.SelectorCardinality{Matchers: fooMatchers(), MinT: minT, MaxT: maxT, SeriesCount: 1234})
 
@@ -859,8 +815,8 @@ func TestCardinalityEstimationCacheKeyMetrics(t *testing.T) {
 	lookbackDelta := 5 * time.Minute
 	start := time.Date(2024, 12, 11, 3, 0, 0, 0, time.UTC)
 
-	setup := func(useCryptographicHash bool) (streamingpromql.CardinalityEstimationConfig, *prometheus.Registry) {
-		cfg := createCardinalityEstimationTestOptions(useCryptographicHash)
+	setup := func() (streamingpromql.CardinalityEstimationConfig, *prometheus.Registry) {
+		cfg := createCardinalityEstimationTestOptions()
 		cfg.Backend = caching.NewInMemoryCache()
 		reg := prometheus.NewPedanticRegistry()
 		cfg.Metrics = streamingpromql.NewCardinalityEstimationMetrics(reg)
@@ -923,7 +879,7 @@ func TestCardinalityEstimationCacheKeyMetrics(t *testing.T) {
 	}
 
 	t.Run("read path counts the keys generated for every selector", func(t *testing.T) {
-		cfg, reg := setup(false)
+		cfg, reg := setup()
 		const expression = "foo + bar"
 		timeRange := types.NewRangeQueryTimeRange(start, start.Add(12*time.Hour), time.Minute)
 		minT, maxT := selectors.ComputeQueriedTimeRange(timeRange, nil, 0, 0, lookbackDelta, false, false)
@@ -939,7 +895,7 @@ func TestCardinalityEstimationCacheKeyMetrics(t *testing.T) {
 	})
 
 	t.Run("read path counts only the sampled keys when the range exceeds the bucket limit", func(t *testing.T) {
-		cfg, reg := setup(false)
+		cfg, reg := setup()
 		const expression = "foo + bar"
 		timeRange := types.NewRangeQueryTimeRange(start, start.Add(60*24*time.Hour), time.Hour)
 		minT, maxT := selectors.ComputeQueriedTimeRange(timeRange, nil, 0, 0, lookbackDelta, false, false)
@@ -954,7 +910,7 @@ func TestCardinalityEstimationCacheKeyMetrics(t *testing.T) {
 	})
 
 	t.Run("read path records nothing for an expression without selectors", func(t *testing.T) {
-		cfg, reg := setup(false)
+		cfg, reg := setup()
 		estimate(t, cfg, "vector(1)", types.NewInstantQueryTimeRange(start))
 
 		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(expectedMetrics(observation{}, observation{}, observation{})), metricNames...))
@@ -963,6 +919,7 @@ func TestCardinalityEstimationCacheKeyMetrics(t *testing.T) {
 	postProcess := func(t *testing.T, cfg streamingpromql.CardinalityEstimationConfig, expression string, minT, maxT int64, existingEstimates []stats.SelectorCardinality) {
 		ctx := user.InjectOrgID(context.Background(), userID)
 		qs, ctx := stats.ContextWithEmptyStats(ctx)
+		qs.SetCardinalityEstimationAttempted()
 		for _, shard := range []string{"1_of_2", "2_of_2"} {
 			qs.AddSeenSelectorCardinality(stats.SelectorCardinality{
 				Matchers: []stats.LabelMatcher{
@@ -982,7 +939,7 @@ func TestCardinalityEstimationCacheKeyMetrics(t *testing.T) {
 	}
 
 	t.Run("write path counts each unique key once across reported shards", func(t *testing.T) {
-		cfg, reg := setup(false)
+		cfg, reg := setup()
 		const expression = "foo"
 		timeRange := types.NewRangeQueryTimeRange(start, start.Add(12*time.Hour), time.Minute)
 		minT, maxT := selectors.ComputeQueriedTimeRange(timeRange, nil, 0, 0, lookbackDelta, false, false)
@@ -997,7 +954,7 @@ func TestCardinalityEstimationCacheKeyMetrics(t *testing.T) {
 	})
 
 	t.Run("write path counts only the keys written to the cache", func(t *testing.T) {
-		cfg, reg := setup(false)
+		cfg, reg := setup()
 		const expression = "foo"
 		timeRange := types.NewRangeQueryTimeRange(start, start.Add(12*time.Hour), time.Minute)
 		minT, maxT := selectors.ComputeQueriedTimeRange(timeRange, nil, 0, 0, lookbackDelta, false, false)
@@ -1009,6 +966,7 @@ func TestCardinalityEstimationCacheKeyMetrics(t *testing.T) {
 		for _, k := range keys {
 			bucketKeyBytes += k.size()
 		}
+		require.Positive(t, bucketKeyBytes)
 
 		// The existing estimate for the first bucket equals the seen cardinality, so the first bucket is not written.
 		skipped := keys[0]
@@ -1024,31 +982,8 @@ func TestCardinalityEstimationCacheKeyMetrics(t *testing.T) {
 		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(expectedMetrics(observation{}, seen, written)), metricNames...))
 	})
 
-	t.Run("hashed key bytes are counted when the plain key is not stored", func(t *testing.T) {
-		cfg, reg := setup(true)
-		const expression = "foo"
-		timeRange := types.NewRangeQueryTimeRange(start, start.Add(12*time.Hour), time.Minute)
-		minT, maxT := selectors.ComputeQueriedTimeRange(timeRange, nil, 0, 0, lookbackDelta, false, false)
-
-		keys, err := selectorCardinalityCacheKeys(context.Background(), cfg, expression, `__name__="foo"`, minT, maxT, false, newNoOpSpanLogger(t))
-		require.NoError(t, err)
-		require.GreaterOrEqual(t, len(keys), 3, "12h spans at least 3 buckets of 4h")
-		bucketKeyBytes := 0
-		for _, k := range keys {
-			require.Nil(t, k.plain, "the plain key is not stored when a cryptographic hash is used")
-			bucketKeyBytes += len(k.hashed)
-		}
-		require.Positive(t, bucketKeyBytes)
-
-		estimate(t, cfg, expression, timeRange)
-		postProcess(t, cfg, expression, minT, maxT, nil)
-
-		all := observation{count: 1, keys: len(keys), keyBytes: bucketKeyBytes}
-		require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(expectedMetrics(all, all, all)), metricNames...))
-	})
-
 	t.Run("write path records nothing when there are no reported cardinalities", func(t *testing.T) {
-		cfg, reg := setup(false)
+		cfg, reg := setup()
 		_, ctx := stats.ContextWithEmptyStats(user.InjectOrgID(context.Background(), userID))
 
 		require.NoError(t, NewCardinalityStoringPostProcessor(cfg, log.NewNopLogger()).PostProcess(ctx, "foo"))
@@ -1058,18 +993,17 @@ func TestCardinalityEstimationCacheKeyMetrics(t *testing.T) {
 }
 
 func setupCardinalityEstimationTest() (*caching.InMemoryCache, streamingpromql.CardinalityEstimationConfig) {
-	cfg := createCardinalityEstimationTestOptions(false)
+	cfg := createCardinalityEstimationTestOptions()
 	backend := caching.NewInMemoryCache()
 	cfg.Backend = backend
 
 	return backend, cfg
 }
 
-func createCardinalityEstimationTestOptions(useCryptographicHash bool) streamingpromql.CardinalityEstimationConfig {
+func createCardinalityEstimationTestOptions() streamingpromql.CardinalityEstimationConfig {
 	cfg := streamingpromql.CardinalityEstimationConfig{}
 	flagext.DefaultValues(&cfg)
-	cfg.UseCryptographicHash = useCryptographicHash
-	cfg.CacheKeyGenerator = caching.NewCacheKeyGenerator(caching.StaticPrefixGenerator("non-hashable-prefix:"), caching.StaticPrefixGenerator("hashable-prefix:"), useCryptographicHash)
+	cfg.CacheKeyGenerator = caching.NewCacheKeyGenerator(caching.StaticPrefixGenerator("non-hashable-prefix:"), caching.StaticPrefixGenerator("hashable-prefix:"), true)
 	cfg.Metrics = streamingpromql.NewCardinalityEstimationMetrics(prometheus.NewPedanticRegistry())
 
 	return cfg
@@ -1077,7 +1011,7 @@ func createCardinalityEstimationTestOptions(useCryptographicHash bool) streaming
 
 func writeSelectorCardinalityEntry(t *testing.T, ctx context.Context, cfg streamingpromql.CardinalityEstimationConfig, key cacheKey, cardinality uint64, matchers []stats.LabelMatcher) stats.SelectorCardinality {
 	t.Helper()
-	entry := &SelectorCardinalityStatistics{Key: key.plain, Cardinality: cardinality}
+	entry := &SelectorCardinalityStatistics{Cardinality: cardinality}
 	data, err := entry.Marshal()
 	require.NoError(t, err)
 	require.NoError(t, cfg.Backend.SetMultiAsync(ctx, map[string][]byte{key.hashed: data}, cfg.TTL))

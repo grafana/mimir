@@ -339,6 +339,7 @@ func (b *TSDBBuilder) newTSDB(tenant tsdbTenant) (*userTSDB, error) {
 		RetentionDuration:                    0,
 		MinBlockDuration:                     blockRanges[0],
 		MaxBlockDuration:                     blockRanges[0],
+		BlockReloadInterval:                  time.Minute, // Set explicitly, since some TSDB versions raise an unset interval to 1s instead of defaulting to 1m.
 		NoLockfile:                           true,
 		StripeSize:                           b.cfg.BlocksStorage.TSDB.StripeSize,
 		HeadChunksWriteBufferSize:            b.cfg.BlocksStorage.TSDB.HeadChunksWriteBufferSize,

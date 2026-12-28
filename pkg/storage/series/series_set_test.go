@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
@@ -150,4 +151,73 @@ func TestConcreteSeriesSetIterator(t *testing.T) {
 	require.Equal(t, generateTestHistogram(12), h)
 	require.Equal(t, chunkenc.ValNone, it.Seek(13)) // Seek to past end
 	require.Equal(t, chunkenc.ValNone, it.Seek(13)) // Ensure that seeking to same end still returns ValNone
+}
+
+func TestConcreteSeriesIterator_ReusesHistograms(t *testing.T) {
+	nhcb := &histogram.Histogram{
+		Schema:          histogram.CustomBucketsSchema,
+		Count:           5,
+		Sum:             10,
+		PositiveSpans:   []histogram.Span{{Offset: 0, Length: 3}},
+		PositiveBuckets: []int64{1, 1, 0},
+		CustomValues:    []float64{1, 5},
+	}
+
+	tests := map[string]struct {
+		proto           mimirpb.Histogram
+		expectedHist    *histogram.Histogram
+		expectedFloatFH *histogram.FloatHistogram
+	}{
+		"integer histogram": {
+			proto:           mimirpb.FromHistogramToHistogramProto(1, generateTestHistogram(1)),
+			expectedHist:    generateTestHistogram(1),
+			expectedFloatFH: generateTestHistogram(1).ToFloat(nil),
+		},
+		"integer NHCB": {
+			proto:           mimirpb.FromHistogramToHistogramProto(1, nhcb),
+			expectedHist:    nhcb,
+			expectedFloatFH: nhcb.ToFloat(nil),
+		},
+		"float histogram": {
+			proto:           mimirpb.FromFloatHistogramToHistogramProto(1, generateTestFloatHistogram(1)),
+			expectedFloatFH: generateTestFloatHistogram(1),
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			series := NewConcreteSeries(labels.FromStrings("foo", "bar"), nil, []mimirpb.Histogram{tc.proto})
+			it := series.Iterator(nil)
+			require.NotEqual(t, chunkenc.ValNone, it.Next())
+
+			if tc.expectedHist != nil {
+				// The destination holds a different histogram, so every field must be overwritten.
+				dst := generateTestHistogram(7)
+				_, h := it.AtHistogram(dst)
+				require.Same(t, dst, h)
+				// Reused slices may be empty instead of nil, so compare semantically.
+				require.True(t, tc.expectedHist.Equals(h), "expected %v, got %v", tc.expectedHist, h)
+
+				// The returned histogram must not share memory with the series.
+				h.PositiveBuckets[0] = 100
+				_, h = it.AtHistogram(nil)
+				require.Equal(t, tc.expectedHist, h)
+
+				allocs := testing.AllocsPerRun(100, func() { it.AtHistogram(dst) })
+				require.Zero(t, allocs)
+			}
+
+			dst := generateTestFloatHistogram(7)
+			_, fh := it.AtFloatHistogram(dst)
+			require.Same(t, dst, fh)
+			require.True(t, tc.expectedFloatFH.Equals(fh), "expected %v, got %v", tc.expectedFloatFH, fh)
+
+			fh.PositiveBuckets[0] = 100
+			_, fh = it.AtFloatHistogram(nil)
+			require.Equal(t, tc.expectedFloatFH, fh)
+
+			allocs := testing.AllocsPerRun(100, func() { it.AtFloatHistogram(dst) })
+			require.Zero(t, allocs)
+		})
+	}
 }

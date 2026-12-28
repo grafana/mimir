@@ -26,7 +26,7 @@ linters:
     - misspell
     - revive
     - staticcheck
-    - exhaustruct
+    - exhaustruct_v5
   settings:
     # path to a file containing a list of functions to exclude from checking
     # see https://github.com/kisielk/errcheck#excluding-functions for details
@@ -89,9 +89,8 @@ linters:
         - -ST1020
         - -ST1021
         - -ST1022
-    exhaustruct:
-      exclude:
-        - .*
+    exhaustruct_v5:
+      explicit-mode: true
   exclusions:
     presets:
       - comments

@@ -7,10 +7,12 @@
 package functions
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"unsafe"
@@ -975,11 +977,19 @@ func (h *HistogramQuantilesFunction) SeriesMetadata(ctx context.Context, matcher
 	}
 
 	// Sort groups by last input series index
-	sort.Slice(groupList, func(i, j int) bool {
-		if groupList[i].group.lastInputSeriesIdx != groupList[j].group.lastInputSeriesIdx {
-			return groupList[i].group.lastInputSeriesIdx < groupList[j].group.lastInputSeriesIdx
+	slices.SortFunc(groupList, func(a, b groupWithLabels) int {
+		if c := cmp.Compare(a.group.lastInputSeriesIdx, b.group.lastInputSeriesIdx); c != 0 {
+			return c
 		}
-		return groupList[i].group.isClassicHistogramGroup && !groupList[j].group.isClassicHistogramGroup
+		// Classic histogram groups sort before other groups with the same last input series index.
+		switch {
+		case a.group.isClassicHistogramGroup == b.group.isClassicHistogramGroup:
+			return 0
+		case a.group.isClassicHistogramGroup:
+			return -1
+		default:
+			return 1
+		}
 	})
 
 	// For each group, create output series for each distinct quantile label.

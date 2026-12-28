@@ -61,6 +61,11 @@ func canSkipHistogramBucketsBelow(node planning.Node, skipHistogramBuckets bool)
 			// These functions only need the count and sum of a histogram, and return floats.
 			// Only floats flow above them, so it does not matter what is above them.
 			return true
+		case functions.FUNCTION_TIMESTAMP, functions.FUNCTION_ABSENT:
+			// These functions do not look at sample values at all, and return floats.
+			// When MQE supports start_timestamp, add it here too, as Prometheus' engine does.
+			// Only floats flow above them, so it does not matter what is above them.
+			return true
 		}
 
 		return skipHistogramBuckets && isHistogramStatsSafeFunction(n.Function)

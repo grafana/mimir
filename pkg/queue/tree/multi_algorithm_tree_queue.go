@@ -68,8 +68,19 @@ func (t *MultiAlgorithmTreeQueue) ItemCount() int {
 	return t.rootNode.ItemCount()
 }
 
+// IsEmpty reports whether the tree holds no item. It checks the root and the nodes of the first layer.
+// The first layer can hold empty nodes, because ConsumerWorkerPreferredNodeAlgo keeps them.
+// The other algorithms delete a node when a dequeue empties it.
 func (t *MultiAlgorithmTreeQueue) IsEmpty() bool {
-	return t.rootNode.IsEmpty()
+	if t.rootNode.isLeaf() {
+		return t.rootNode.IsEmpty()
+	}
+	for _, child := range t.rootNode.queueMap {
+		if !child.IsEmpty() {
+			return false
+		}
+	}
+	return true
 }
 
 // Dequeue removes and returns an item from the front of the next appropriate Node in the MultiAlgorithmTreeQueue,
@@ -83,6 +94,8 @@ func (t *MultiAlgorithmTreeQueue) IsEmpty() bool {
 //
 // Nodes that satisfy IsEmpty after a dequeue operation are deleted as the recursion returns up the stack.
 // This maintains structural guarantees relied upon to make IsEmpty() non-recursive.
+// ConsumerWorkerPreferredNodeAlgo keeps the empty nodes of the first layer.
+// MultiAlgorithmTreeQueue.IsEmpty checks those nodes.
 func (t *MultiAlgorithmTreeQueue) Dequeue(dequeueArgs *DequeueArgs) (QueuePath, any) {
 	if dequeueArgs != nil {
 		for _, qa := range t.algosByDepth {
@@ -182,6 +195,9 @@ func (n *Node) IsEmpty() bool {
 	// In reality a package member could attach empty child queues with getOrAddNode
 	// in order to get a functionally-empty tree that would report false for IsEmpty.
 	// We assume this does not occur or is not relevant during normal operation.
+	//
+	// The exception is a node with ConsumerWorkerPreferredNodeAlgo, which keeps its empty child nodes.
+	// Such a node reports false when it holds only empty child nodes. MultiAlgorithmTreeQueue.IsEmpty checks its child nodes.
 	if n.isLeaf() {
 		return n.localQueue.Len() == 0
 	}

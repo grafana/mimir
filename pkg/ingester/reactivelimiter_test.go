@@ -20,6 +20,7 @@ func Test_ingesterReactiveLimiter(t *testing.T) {
 		cfg.MinLimitFactor = 1.2
 		cfg.InitialRejectionFactor = 1
 		cfg.MaxRejectionFactor = 2
+		cfg.RecentQuantile = 0.9
 		prioritizer := reactivelimiter.NewPrioritizer(log.NewNopLogger())
 		newReactiveLimiter(&cfg, "read", log.NewNopLogger(), nil, priority.High, prioritizer)
 	})

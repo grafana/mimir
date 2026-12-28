@@ -241,13 +241,12 @@ In the event a tenant sends a "query of death" which causes a querier to crash, 
 If the tenant repeatedly sends this query, the new querier assigned to the tenant's shard crashes as well, and yet another querier is assigned to the shard.
 This cascading failure can potentially result in all running queriers to crash, one by one, which invalidates the assumption that shuffle sharding contains the blast radius of queries of death.
 
-To mitigate this negative impact, there are experimental configuration options that enable you to configure a time delay between when a querier disconnects due to a crash and when the crashed querier is replaced by a healthy querier.
+To mitigate this negative impact, there is an experimental configuration option that enables you to configure a time delay between when a querier disconnects due to a crash and when the crashed querier is replaced by a healthy querier.
 When you configure a time delay, a tenant that repeatedly sends a "query of death" runs with reduced querier capacity after a querier has crashed.
 The tenant could end up having no available queriers, but this configuration reduces the likelihood that the crash impacts other tenants.
 
 A delay of 1 minute might be a reasonable trade-off:
 
-- Query-frontend: `-query-frontend.querier-forget-delay=1m`
 - Query-scheduler: `-query-scheduler.querier-forget-delay=1m`
 
 ### Store-gateway shuffle sharding

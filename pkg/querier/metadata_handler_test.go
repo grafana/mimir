@@ -189,6 +189,49 @@ func TestMetadataHandler_Success(t *testing.T) {
 	}
 }
 
+func TestMetadataHandler_LimitPerMetricOnePicksTheSameRecord(t *testing.T) {
+	gauge := scrape.MetricMetadata{MetricFamily: "x", Help: "a", Type: "gauge"}
+	counter := scrape.MetricMetadata{MetricFamily: "x", Help: "b", Type: "counter"}
+	y := scrape.MetricMetadata{MetricFamily: "y", Help: "a", Type: "gauge"}
+	z := scrape.MetricMetadata{MetricFamily: "z", Help: "a", Type: "gauge"}
+	for name, tc := range map[string]struct {
+		url  string
+		resp []scrape.MetricMetadata
+		want string
+	}{
+		"gauge first": {
+			url:  "/metadata?limit_per_metric=1",
+			resp: []scrape.MetricMetadata{gauge, counter},
+			want: `{"status":"success","data":{"x":[{"help":"b","type":"counter","unit":""}]}}`,
+		},
+		"counter first": {
+			url:  "/metadata?limit_per_metric=1",
+			resp: []scrape.MetricMetadata{counter, gauge},
+			want: `{"status":"success","data":{"x":[{"help":"b","type":"counter","unit":""}]}}`,
+		},
+		"better record after a new family past the limit": {
+			url:  "/metadata?limit=2&limit_per_metric=1",
+			resp: []scrape.MetricMetadata{gauge, y, z, counter},
+			want: `{"status":"success","data":{"x":[{"help":"b","type":"counter","unit":""}],"y":[{"help":"a","type":"gauge","unit":""}]}}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := &mockDistributor{}
+			d.On("MetricsMetadata", mock.Anything, mock.Anything).Return(tc.resp, nil)
+
+			request, err := http.NewRequest("GET", tc.url, nil)
+			require.NoError(t, err)
+			recorder := httptest.NewRecorder()
+			NewMetadataHandler(d).ServeHTTP(recorder, request)
+
+			require.Equal(t, http.StatusOK, recorder.Result().StatusCode)
+			responseBody, err := io.ReadAll(recorder.Result().Body)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.want, string(responseBody))
+		})
+	}
+}
+
 func TestMetadataHandler_Empty(t *testing.T) {
 	d := &mockDistributor{}
 	d.On("MetricsMetadata", mock.Anything, mock.Anything).Return(

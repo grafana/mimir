@@ -74,6 +74,12 @@ message Stats {
   // The selectors here will never contain __query_shard__, as the estimates are for the full
   // cardinality of the selector (i.e. summed across all shards).
   repeated SelectorCardinality estimated_selector_cardinalities = 20 [(gogoproto.nullable) = false];
+  // Series and samples sent by queriers to the query-frontend for remote evaluation sub-requests.
+  uint64 remote_response_series_count = 21;
+  uint64 remote_response_samples_count = 22;
+  // Uncompressed protobuf payload bytes sent by queriers, excluding response wrappers and transport overhead.
+  uint64 remote_response_series_bytes = 23;
+  uint64 remote_response_samples_bytes = 24;
 }
 
 // SelectorCardinality records the number of series selected by a single selector over a time range,

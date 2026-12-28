@@ -40,7 +40,7 @@ func (c *InMemoryCache) GetMulti(ctx context.Context, keys []string, opts ...cac
 	for _, key := range keys {
 		entry, ok := c.Entries[key]
 
-		if ok && len(entry.Value) > 0 {
+		if ok {
 			// Clone bytes to simulate network serialization
 			results[key] = slices.Clone(entry.Value)
 			c.HitCount++

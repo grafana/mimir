@@ -22,6 +22,9 @@ import (
 
 func TestProbeSingleClusterOffsets(t *testing.T) {
 	ctx := context.Background()
+	// The scanner precomputes a probe time every jobSize/4 across the whole scan window, so a
+	// window of days with a sub-second job size allocates tens of millions of them.
+	hourBeforeEnd := time.Date(2025, 3, 1, 9, 0, 0, 600*1000000, time.UTC)
 
 	tests := map[string]struct {
 		offsets     []*offsetTime
@@ -45,7 +48,7 @@ func TestProbeSingleClusterOffsets(t *testing.T) {
 			end:         2000,
 			jobSize:     200 * time.Millisecond,
 			endTime:     time.Date(2025, 3, 1, 10, 0, 0, 600*1000000, time.UTC),
-			minScanTime: time.Date(2025, 2, 20, 10, 0, 0, 600*1000000, time.UTC),
+			minScanTime: hourBeforeEnd,
 			expected:    []*offsetTime{{offset: 2000, time: time.Date(2025, 3, 1, 10, 0, 0, 600*1000000, time.UTC)}},
 		},
 		"record at or after end time is registered instead of the end offset": {
@@ -60,7 +63,7 @@ func TestProbeSingleClusterOffsets(t *testing.T) {
 			end:         2001,
 			jobSize:     200 * time.Millisecond,
 			endTime:     time.Date(2025, 3, 1, 10, 0, 0, 600*1000000, time.UTC),
-			minScanTime: time.Date(2025, 2, 20, 10, 0, 0, 600*1000000, time.UTC),
+			minScanTime: hourBeforeEnd,
 			expected: []*offsetTime{
 				{offset: 2000, time: time.Date(2025, 3, 1, 10, 0, 0, 700*1000000, time.UTC)},
 			},
@@ -74,7 +77,7 @@ func TestProbeSingleClusterOffsets(t *testing.T) {
 			end:         2001,
 			jobSize:     200 * time.Millisecond,
 			endTime:     time.Date(2025, 3, 1, 10, 0, 0, 600*1000000, time.UTC),
-			minScanTime: time.Date(2025, 2, 20, 10, 0, 0, 600*1000000, time.UTC),
+			minScanTime: hourBeforeEnd,
 			expected: []*offsetTime{
 				{offset: 2000, time: time.Date(2025, 3, 1, 10, 0, 0, 200*1000000, time.UTC)},
 				{offset: 2001, time: time.Date(2025, 3, 1, 10, 0, 0, 600*1000000, time.UTC)},
@@ -88,7 +91,7 @@ func TestProbeSingleClusterOffsets(t *testing.T) {
 			end:         2000,
 			jobSize:     200 * time.Millisecond,
 			endTime:     time.Date(2025, 3, 1, 10, 0, 0, 600*1000000, time.UTC),
-			minScanTime: time.Date(2025, 2, 20, 10, 0, 0, 600*1000000, time.UTC),
+			minScanTime: hourBeforeEnd,
 			expected:    []*offsetTime{{offset: 2000, time: time.Date(2025, 3, 1, 10, 0, 0, 600*1000000, time.UTC)}},
 		},
 		"empty partition: no data": {
@@ -97,7 +100,7 @@ func TestProbeSingleClusterOffsets(t *testing.T) {
 			end:         0,
 			jobSize:     200 * time.Millisecond,
 			endTime:     time.Date(2025, 3, 1, 10, 0, 0, 600*1000000, time.UTC),
-			minScanTime: time.Date(2025, 2, 20, 10, 0, 0, 600*1000000, time.UTC),
+			minScanTime: hourBeforeEnd,
 			expected:    []*offsetTime{{offset: 0, time: time.Date(2025, 3, 1, 10, 0, 0, 600*1000000, time.UTC)}},
 		},
 		"data gaps wider than job size": {
@@ -127,7 +130,7 @@ func TestProbeSingleClusterOffsets(t *testing.T) {
 			end:         1020,
 			jobSize:     100 * time.Millisecond,
 			endTime:     time.Date(2025, 3, 1, 10, 0, 0, 600*1000000, time.UTC),
-			minScanTime: time.Date(2025, 2, 20, 10, 0, 0, 600*1000000, time.UTC),
+			minScanTime: hourBeforeEnd,
 			expected: []*offsetTime{
 				{offset: 1000, time: time.Date(2025, 3, 1, 10, 0, 0, 99*1000000, time.UTC)},
 				{offset: 1001, time: time.Date(2025, 3, 1, 10, 0, 0, 101*1000000, time.UTC)},
@@ -153,7 +156,7 @@ func TestProbeSingleClusterOffsets(t *testing.T) {
 			end:         1009,
 			jobSize:     100 * time.Millisecond,
 			endTime:     time.Date(2025, 3, 1, 10, 0, 0, 600*1000000, time.UTC),
-			minScanTime: time.Date(2025, 2, 20, 10, 0, 0, 600*1000000, time.UTC),
+			minScanTime: hourBeforeEnd,
 			expected: []*offsetTime{
 				{offset: 1000, time: time.Date(2025, 3, 1, 10, 0, 0, 100*1000000, time.UTC)},
 				{offset: 1001, time: time.Date(2025, 3, 1, 10, 0, 0, 101*1000000, time.UTC)},

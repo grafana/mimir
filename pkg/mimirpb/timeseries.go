@@ -161,7 +161,9 @@ func (p *PreallocTimeseries) RemoveLabel(labelName string) {
 	for i := 0; i < len(p.Labels); i++ {
 		pair := p.Labels[i]
 		if pair.Name == labelName {
-			p.Labels = append(p.Labels[:i], p.Labels[i+1:]...)
+			// slices.Delete zeroes the vacated element, so the backing array doesn't keep a reference to the
+			// removed label's strings, which may point into a large request buffer.
+			p.Labels = slices.Delete(p.Labels, i, i+1)
 			p.clearUnmarshalData()
 			return
 		}
@@ -178,14 +180,11 @@ func (p *PreallocTimeseries) SetLabels(lbls []LabelAdapter) {
 
 // RemoveEmptyLabelValues remove labels with value=="" from this timeseries, updating the slice in-place.
 func (p *PreallocTimeseries) RemoveEmptyLabelValues() {
-	modified := false
-	for i := len(p.Labels) - 1; i >= 0; i-- {
-		if p.Labels[i].Value == "" {
-			p.Labels = append(p.Labels[:i], p.Labels[i+1:]...)
-			modified = true
-		}
-	}
-	if modified {
+	n := len(p.Labels)
+	// slices.DeleteFunc zeroes the vacated elements, so the backing array doesn't keep references to the
+	// removed labels' strings, which may point into a large request buffer.
+	p.Labels = slices.DeleteFunc(p.Labels, func(l LabelAdapter) bool { return l.Value == "" })
+	if len(p.Labels) != n {
 		p.clearUnmarshalData()
 	}
 }

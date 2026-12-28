@@ -939,22 +939,22 @@ func (c *mockedRemoteCacheClient) GetMultiWithError(ctx context.Context, keys []
 	return c.GetMulti(ctx, keys, opts...), c.mockedGetMultiErr
 }
 
-func (c *mockedRemoteCacheClient) SetAsync(key string, value []byte, _ time.Duration) {
+func (c *mockedRemoteCacheClient) SetAsync(key string, value []byte, _ time.Duration, _ ...cache.Option) {
 	c.cache[key] = value
 }
 
-func (c *mockedRemoteCacheClient) SetMultiAsync(data map[string][]byte, _ time.Duration) {
+func (c *mockedRemoteCacheClient) SetMultiAsync(data map[string][]byte, _ time.Duration, _ ...cache.Option) {
 	for key, value := range data {
 		c.cache[key] = value
 	}
 }
 
-func (c *mockedRemoteCacheClient) Set(_ context.Context, key string, value []byte, _ time.Duration) error {
+func (c *mockedRemoteCacheClient) Set(_ context.Context, key string, value []byte, _ time.Duration, _ ...cache.Option) error {
 	c.cache[key] = value
 	return nil
 }
 
-func (c *mockedRemoteCacheClient) Add(_ context.Context, key string, value []byte, _ time.Duration) error {
+func (c *mockedRemoteCacheClient) Add(_ context.Context, key string, value []byte, _ time.Duration, _ ...cache.Option) error {
 	if _, ok := c.cache[key]; ok {
 		return cache.ErrNotStored
 	}
@@ -963,7 +963,7 @@ func (c *mockedRemoteCacheClient) Add(_ context.Context, key string, value []byt
 	return nil
 }
 
-func (c *mockedRemoteCacheClient) Delete(_ context.Context, key string) error {
+func (c *mockedRemoteCacheClient) Delete(_ context.Context, key string, _ ...cache.Option) error {
 	delete(c.cache, key)
 
 	return nil

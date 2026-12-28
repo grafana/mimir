@@ -365,6 +365,12 @@ func TestMetricsQueryFuncErrors(t *testing.T) {
 			expectedFailedQueries: 0, // Not interesting.
 		},
 
+		"ingester too busy": {
+			returnedError:         WrapQueryableErrors(globalerror.WrapErrorWithGRPCStatus(errors.New("ingester is too busy"), codes.ResourceExhausted, &mimirpb.ErrorDetails{Cause: mimirpb.ERROR_CAUSE_TOO_BUSY})),
+			expectedError:         globalerror.WrapErrorWithGRPCStatus(errors.New("ingester is too busy"), codes.ResourceExhausted, &mimirpb.ErrorDetails{Cause: mimirpb.ERROR_CAUSE_TOO_BUSY}),
+			expectedQueries:       1,
+			expectedFailedQueries: 1, // Translated to a timeout by the querier, but still a server-side failure.
+		},
 		"promql.ErrTooManySamples": {
 			returnedError:         WrapQueryableErrors(promql.ErrTooManySamples("test error")),
 			expectedError:         promql.ErrTooManySamples("test error"),
