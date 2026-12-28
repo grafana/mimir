@@ -3,44 +3,19 @@
 package distributor
 
 import (
+	"errors"
+	"net/http"
 	"slices"
-	"strconv"
 	"testing"
 
-	"github.com/grafana/dskit/tenant"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/mimirpb"
-	"github.com/grafana/mimir/pkg/usagetracker/usagetrackerclient"
 )
 
-func TestCompartmentTokens_WriteRequestIndexes(t *testing.T) {
-	ct := &compartmentTokens{
-		indexes: []int{2, 5, 8, 11},
-		tokens:  []uint32{100, 200, 300, 400},
-	}
-
-	t.Run("remaps token-level indexes to WriteRequest indexes", func(t *testing.T) {
-		assert.Equal(t, []int{2, 8}, ct.writeRequestIndexes([]int{0, 2}))
-	})
-
-	t.Run("single index", func(t *testing.T) {
-		assert.Equal(t, []int{11}, ct.writeRequestIndexes([]int{3}))
-	})
-
-	t.Run("all indexes", func(t *testing.T) {
-		assert.Equal(t, []int{2, 5, 8, 11}, ct.writeRequestIndexes([]int{0, 1, 2, 3}))
-	})
-
-	t.Run("empty indexes", func(t *testing.T) {
-		assert.Empty(t, ct.writeRequestIndexes([]int{}))
-	})
-}
-
-func TestGetCompartmentTokensForWriteRequest(t *testing.T) {
+func TestIndexesByReadCompartment(t *testing.T) {
 	userID := "user-1"
 
 	req := &mimirpb.WriteRequest{
@@ -58,28 +33,22 @@ func TestGetCompartmentTokensForWriteRequest(t *testing.T) {
 	t.Run("groups items by compartment, keeping series+metadata of a metric together", func(t *testing.T) {
 		router := compartmentsTestRouter(3)
 
-		cts, initialMetadataIndex := getCompartmentTokensForWriteRequest(router, userID, req)
+		indexes, initialMetadataIndex := indexesByReadCompartment(router, userID, req)
 		assert.Equal(t, 3, initialMetadataIndex)
+		require.Len(t, indexes, 3)
 
-		seenIndexes := map[int]bool{}
-		for _, ct := range cts {
-			assert.NotEmpty(t, ct.indexes, "empty compartments must be filtered out")
-			assert.Equal(t, router.TopicForCompartment(ct.compartmentID), ct.topic)
-			assert.Len(t, ct.tokens, len(ct.indexes))
-			for _, idx := range ct.indexes {
-				assert.False(t, seenIndexes[idx], "index %d appears in multiple compartments", idx)
-				seenIndexes[idx] = true
-			}
-		}
-
-		// All 5 items are covered exactly once.
-		assert.Len(t, seenIndexes, 5)
-
-		// Series and metadata of the same metric land in the same compartment.
 		// metric_a: series index 0, metadata index 3. metric_b: series index 1, metadata index 4.
-		for _, ct := range cts {
-			assert.Equal(t, slices.Contains(ct.indexes, 0), slices.Contains(ct.indexes, 3), "metric_a series and metadata must share a compartment")
-			assert.Equal(t, slices.Contains(ct.indexes, 1), slices.Contains(ct.indexes, 4), "metric_b series and metadata must share a compartment")
+		itemMetricNames := []string{"metric_a", "metric_b", "metric_c", "metric_a", "metric_b"}
+		expectedIndexes := make([][]int, 3)
+		for idx, metricName := range itemMetricNames {
+			compartment := router.CompartmentForMetric(userID, metricName)
+			expectedIndexes[compartment] = append(expectedIndexes[compartment], idx)
+		}
+		assert.Equal(t, expectedIndexes, indexes)
+
+		for _, compartmentIndexes := range indexes {
+			assert.Equal(t, slices.Contains(compartmentIndexes, 0), slices.Contains(compartmentIndexes, 3), "metric_a series and metadata must share a compartment")
+			assert.Equal(t, slices.Contains(compartmentIndexes, 1), slices.Contains(compartmentIndexes, 4), "metric_b series and metadata must share a compartment")
 		}
 	})
 
@@ -90,50 +59,73 @@ func TestGetCompartmentTokensForWriteRequest(t *testing.T) {
 			},
 		}
 
-		cts, _ := getCompartmentTokensForWriteRequest(compartmentsTestRouter(3), userID, noNameReq)
+		indexes, _ := indexesByReadCompartment(compartmentsTestRouter(3), userID, noNameReq)
 
 		total := 0
-		for _, ct := range cts {
-			total += len(ct.indexes)
+		for _, compartmentIndexes := range indexes {
+			total += len(compartmentIndexes)
 		}
 		assert.Equal(t, 1, total)
 	})
 }
 
-func TestGroupSeriesHashesByReadCompartment(t *testing.T) {
-	const (
-		userID          = "user-1"
-		numCompartments = 5
-	)
-	metadata := tenant.NewMetadata(":source=test")
-	router := compartmentsTestRouter(numCompartments)
+func TestReadCompartmentRequestsError(t *testing.T) {
+	const totalSeries = 10
 
-	metricNames := []string{"metric_a", "metric_b", "metric_a", "metric_c", "metric_d", "metric_b"}
-	timeseries := make([]mimirpb.PreallocTimeseries, 0, len(metricNames))
-	seriesHashes := make([]uint64, 0, len(metricNames))
-	expectedHashes := map[int][]uint64{}
-	for i, metricName := range metricNames {
-		timeseries = append(timeseries, makeTimeseries([]string{model.MetricNameLabel, metricName}, makeSamples(1000, 1), nil, nil))
-		hash := uint64(100 + i)
-		seriesHashes = append(seriesHashes, hash)
-		compartment := router.CompartmentForMetric(userID, metricName)
-		expectedHashes[compartment] = append(expectedHashes[compartment], hash)
-	}
+	badDataErr := newPartitionPushError(errors.New("bad data"), mimirpb.ERROR_CAUSE_BAD_DATA)
+	otherBadDataErr := newPartitionPushError(errors.New("other bad data"), mimirpb.ERROR_CAUSE_BAD_DATA)
+	unknownErr := newPartitionPushError(errors.New("unknown"), mimirpb.ERROR_CAUSE_UNKNOWN)
 
-	var expectedGroups []usagetrackerclient.UserSeries
-	for compartment := range numCompartments {
-		if hashes, ok := expectedHashes[compartment]; ok {
-			expectedGroups = append(expectedGroups, usagetrackerclient.UserSeries{
-				UserID: userID + ":rc=" + strconv.Itoa(compartment) + ":source=test",
-				Series: hashes,
-			})
-		}
-	}
-	// The test needs more than one group and at least one empty compartment.
-	require.Greater(t, len(expectedGroups), 1)
-	require.Less(t, len(expectedGroups), numCompartments)
+	t.Run("write failures", func(t *testing.T) {
+		assert.False(t, isReadCompartmentWriteFailure(nil))
+		assert.False(t, isReadCompartmentWriteFailure(newActiveSeriesLimitedError(5, 5, http.StatusTooManyRequests, 5)))
+		assert.False(t, isReadCompartmentWriteFailure(badDataErr))
+		assert.True(t, isReadCompartmentWriteFailure(unknownErr))
+		assert.True(t, isReadCompartmentWriteFailure(errors.New("failed to enforce max series limit")))
+	})
 
-	assert.Equal(t, expectedGroups, groupSeriesHashesByReadCompartment(router, compartments.Config{}, userID, metadata, timeseries, seriesHashes))
-	// The second call can get the scratch buffers that the first call returned to the pool.
-	assert.Equal(t, expectedGroups, groupSeriesHashesByReadCompartment(router, compartments.Config{}, userID, metadata, timeseries, seriesHashes))
+	t.Run("no errors", func(t *testing.T) {
+		assert.NoError(t, readCompartmentRequestsError([]error{nil, nil}, totalSeries))
+	})
+
+	t.Run("adds up the max series limit rejections of all read compartments", func(t *testing.T) {
+		err := readCompartmentRequestsError([]error{
+			newActiveSeriesLimitedError(4, 2, http.StatusTooManyRequests, 3),
+			nil,
+			newActiveSeriesLimitedError(5, 5, http.StatusTooManyRequests, 7),
+		}, totalSeries)
+
+		assert.Equal(t, newActiveSeriesLimitedInReadCompartmentsError(totalSeries, 7, http.StatusTooManyRequests, 10), err)
+		var limitErr activeSeriesLimitedError
+		require.ErrorAs(t, err, &limitErr)
+		assert.True(t, limitErr.IsSoft(), "the request is partially accepted")
+	})
+
+	t.Run("rejects the whole request when all read compartments reject all their series", func(t *testing.T) {
+		err := readCompartmentRequestsError([]error{
+			newActiveSeriesLimitedError(4, 4, http.StatusTooManyRequests, 4),
+			newActiveSeriesLimitedError(6, 6, http.StatusTooManyRequests, 6),
+		}, totalSeries)
+
+		var limitErr activeSeriesLimitedError
+		require.ErrorAs(t, err, &limitErr)
+		assert.False(t, limitErr.IsSoft())
+	})
+
+	t.Run("a write error takes precedence over the max series limit rejections", func(t *testing.T) {
+		err := readCompartmentRequestsError([]error{
+			newActiveSeriesLimitedError(4, 2, http.StatusTooManyRequests, 3),
+			badDataErr,
+		}, totalSeries)
+
+		assert.Equal(t, badDataErr, err)
+	})
+
+	t.Run("joins the write errors of all read compartments", func(t *testing.T) {
+		err := readCompartmentRequestsError([]error{badDataErr, nil, otherBadDataErr}, totalSeries)
+
+		require.ErrorIs(t, err, badDataErr)
+		require.ErrorIs(t, err, otherBadDataErr)
+		assert.True(t, isIngestionClientError(err))
+	})
 }
