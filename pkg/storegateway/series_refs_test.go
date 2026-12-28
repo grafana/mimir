@@ -2053,63 +2053,89 @@ func TestOpenBlockSeriesChunkRefsSetsIterator_SubsetLabelSharding(t *testing.T) 
 	postings, _, err := indexr.ExpandedPostings(t.Context(), matchers, newSafeQueryStats())
 	require.NoError(t, err)
 
-	for _, warmHashCache := range []bool{false, true} {
-		for _, batchSize := range []int{1, 4} {
-			for _, strategy := range []seriesIteratorStrategy{defaultStrategy, noChunkRefs, noChunkRefs | overlapMintMaxt} {
-				t.Run(fmt.Sprintf("warmHashCache=%t/batchSize=%d/strategy=%d", warmHashCache, batchSize, strategy), func(t *testing.T) {
-					hashCache := hashcache.NewSeriesHashCache(1024 * 1024).GetBlockCache(b.meta.ULID.String())
-					if warmHashCache {
-						for _, id := range postings {
-							// Deliberately disagree with subset ownership: every cached hash selects shard 0.
-							hashCache.Store(id, 0)
-						}
-					}
-					indexCache := newInMemoryIndexCache(t)
-					for repeat := 0; repeat < 2; repeat++ {
-						for _, byLabels := range [][]string{{"group"}, {"group", "other"}, {"missing"}} {
-							var allSeries []labels.Labels
-							for shardIndex := uint64(0); shardIndex < 3; shardIndex++ {
-								shard := &sharding.ShardSelector{ShardIndex: shardIndex, ShardCount: 3, ByLabels: byLabels}
-								var expected []labels.Labels
-								for _, lset := range series {
-									hash, _ := lset.HashForLabels(nil, byLabels...)
-									if hash%shard.ShardCount == shardIndex {
-										expected = append(expected, lset)
-									}
-								}
-								stats := newSafeQueryStats()
-								it, err := openBlockSeriesChunkRefsSetsIterator(t.Context(), batchSize, "tenant", indexr, indexCache, b.meta, matchers, shard, cachedSeriesHasher{hashCache}, strategy, b.meta.MinTime, b.meta.MaxTime, stats, log.NewNopLogger(), nil)
-								require.NoError(t, err)
-								sets := readAllSeriesChunkRefsSet(it)
-								require.NoError(t, it.Err())
-								actual := extractLabelsFromSeriesChunkRefsSets(sets)
-								assert.Equal(t, expected, actual, "repeat=%d shard=%s", repeat, shard.LabelValue())
-								assert.Zero(t, stats.export().seriesHashCacheRequests)
-								if repeat > 0 && strategy.isNoChunkRefsOnEntireBlock() && len(expected) > 0 {
-									assert.Less(t, stats.export().seriesFetched, len(series), "warm series-for-postings cache must avoid loading cached series")
-								}
-								for _, set := range sets {
-									for _, s := range set.series {
-										if strategy.isNoChunkRefs() {
-											assert.Empty(t, s.refs)
-										} else {
-											assert.NotEmpty(t, s.refs)
-										}
-									}
-								}
-								allSeries = append(allSeries, actual...)
-							}
-							assert.ElementsMatch(t, series, allSeries)
-						}
-					}
-					for _, id := range postings {
-						hash, cached := hashCache.Fetch(id)
-						assert.Equal(t, warmHashCache, cached)
-						assert.Zero(t, hash)
-					}
-				})
+	const shardCount = 3
+
+	// Every row asserts that, for each shard, the iterator returns the series owning that shard's
+	// subset-label hash, that every series is returned by exactly one shard, and that the series hash cache
+	// is neither read nor written.
+	testCases := []struct {
+		name      string
+		byLabels  []string
+		batchSize int
+		strategy  seriesIteratorStrategy
+		// poisonHashCache stores hash 0 for every series: if the iterator used the cache, shard 0 would own everything.
+		poisonHashCache bool
+		// runs is how many times all shards are queried against the same index cache.
+		runs int
+	}{
+		{name: "one label, batch of 1", byLabels: []string{"group"}, batchSize: 1, strategy: defaultStrategy, runs: 1},
+		{name: "one label, batch of 4", byLabels: []string{"group"}, batchSize: 4, strategy: defaultStrategy, runs: 1},
+		{name: "two labels", byLabels: []string{"group", "other"}, batchSize: 4, strategy: defaultStrategy, runs: 1},
+		{name: "label that no series has", byLabels: []string{"missing"}, batchSize: 4, strategy: defaultStrategy, runs: 1},
+		{name: "no chunk refs", byLabels: []string{"group"}, batchSize: 4, strategy: noChunkRefs, runs: 1},
+		{name: "no chunk refs, overlapping min/max time", byLabels: []string{"group"}, batchSize: 4, strategy: noChunkRefs | overlapMintMaxt, runs: 1},
+		{name: "poisoned hash cache", byLabels: []string{"group"}, batchSize: 4, strategy: defaultStrategy, poisonHashCache: true, runs: 1},
+		{name: "poisoned hash cache, no chunk refs", byLabels: []string{"group"}, batchSize: 4, strategy: noChunkRefs, poisonHashCache: true, runs: 1},
+		{name: "second run hits the series-for-postings cache", byLabels: []string{"group"}, batchSize: 4, strategy: noChunkRefs, runs: 2},
+		{name: "second run hits the series-for-postings cache, overlapping min/max time", byLabels: []string{"group"}, batchSize: 4, strategy: noChunkRefs | overlapMintMaxt, runs: 2},
+		{name: "second run, default strategy", byLabels: []string{"group"}, batchSize: 4, strategy: defaultStrategy, runs: 2},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			hashCache := hashcache.NewSeriesHashCache(1024 * 1024).GetBlockCache(b.meta.ULID.String())
+			if tc.poisonHashCache {
+				for _, id := range postings {
+					hashCache.Store(id, 0)
+				}
 			}
-		}
+			indexCache := newInMemoryIndexCache(t)
+
+			for run := range tc.runs {
+				var allSeries []labels.Labels
+				for shardIndex := range uint64(shardCount) {
+					shard := &sharding.ShardSelector{ShardIndex: shardIndex, ShardCount: shardCount, ByLabels: tc.byLabels}
+
+					// Ownership is computed independently of the code under test, from the labels in the selector only.
+					var expected []labels.Labels
+					for _, lset := range series {
+						if hash, _ := lset.HashForLabels(nil, tc.byLabels...); hash%shardCount == shardIndex {
+							expected = append(expected, lset)
+						}
+					}
+
+					stats := newSafeQueryStats()
+					it, err := openBlockSeriesChunkRefsSetsIterator(t.Context(), tc.batchSize, "tenant", indexr, indexCache, b.meta, matchers, shard, cachedSeriesHasher{hashCache}, tc.strategy, b.meta.MinTime, b.meta.MaxTime, stats, log.NewNopLogger(), nil)
+					require.NoError(t, err)
+					sets := readAllSeriesChunkRefsSet(it)
+					require.NoError(t, it.Err())
+
+					actual := extractLabelsFromSeriesChunkRefsSets(sets)
+					assert.Equal(t, expected, actual, "run=%d shard=%s", run, shard.LabelValue())
+					assert.Zero(t, stats.export().seriesHashCacheRequests)
+					if run > 0 && tc.strategy.isNoChunkRefsOnEntireBlock() && len(expected) > 0 {
+						assert.Less(t, stats.export().seriesFetched, len(series), "run=%d shard=%s: cached series must not be loaded again", run, shard.LabelValue())
+					}
+					for _, set := range sets {
+						for _, s := range set.series {
+							if tc.strategy.isNoChunkRefs() {
+								assert.Empty(t, s.refs)
+							} else {
+								assert.NotEmpty(t, s.refs)
+							}
+						}
+					}
+					allSeries = append(allSeries, actual...)
+				}
+				assert.ElementsMatch(t, series, allSeries, "run=%d: shards must partition the series", run)
+			}
+
+			for _, id := range postings {
+				hash, cached := hashCache.Fetch(id)
+				assert.Equal(t, tc.poisonHashCache, cached)
+				assert.Zero(t, hash)
+			}
+		})
 	}
 }
 
