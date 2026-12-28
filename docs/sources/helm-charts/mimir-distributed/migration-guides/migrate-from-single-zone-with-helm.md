@@ -18,7 +18,7 @@ The migration path of Alertmanager and store-gateway is straight forward, howeve
 Depending on what version of the `mimir-distributed` Helm chart is installed currently, make sure to meet the following requirements.
 
 - If the current version of the `mimir-distributed` Helm chart is less than 4.0.0 (version < 4.0.0).
-  1.  Follow the upgrade instructions for 4.0.0 in the [CHANGELOG.md](https://github.com/grafana/mimir/blob/main/operations/helm/charts/mimir-distributed/CHANGELOG.md#400).
+  1.  Follow the upgrade instructions for 4.0.0 in the [CHANGELOG.md](https://github.com/grafana/mimir/blob/mimir-distributed-release-6.3/operations/helm/charts/mimir-distributed/CHANGELOG.md#400).
       In particular make sure to disable zone awareness before upgrading the chart:
 
       ```yaml

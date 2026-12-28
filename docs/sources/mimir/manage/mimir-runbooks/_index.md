@@ -2840,19 +2840,6 @@ that specifies negative buckets.
 Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
 {{< /admonition >}}
 
-### err-mimir-native-histogram-ooo-disabled
-
-This non-critical error occurs when Mimir receives a write request that contains a sample that is a native histogram
-where another sample with a more recent timestamp has already been ingested and `-ingester.ooo-native-histograms-ingestion-enabled` is set to `false`.
-
-{{< admonition type="note" >}}
-Series containing these samples are skipped during ingestion. Valid series in the same request are ingested.
-{{< /admonition >}}
-
-{{< admonition type="note" >}}
-When you configure `-ingester.error-sample-rate` to a value of `N` that is greater than `0`, only every `Nth` invalid native histogram error is logged.
-{{< /admonition >}}
-
 ### err-mimir-label-invalid
 
 This non-critical error occurs when Mimir receives a write request that contains a series with an invalid label name.
@@ -4256,10 +4243,10 @@ When looking at `msg="query stats"` consider the following attributes;
 - response_size_bytes — size of the HTTP response body
 - response_series_count — total number of series in the response
 - response_samples_count — total number of samples in the response
-- remoteResponseSeriesCount — series metadata entries sent by queriers to the query-frontend, summed from received remote evaluation completion stats. Each scalar or string result counts as one series.
-- remoteResponseSamplesCount — float and native histogram samples sent by queriers, summed from received remote evaluation completion stats. Each histogram or string result counts as one sample, and each scalar value counts as one sample.
-- remoteResponseSeriesBytes — uncompressed protobuf payload bytes in querier series metadata messages, summed from received remote evaluation completion stats.
-- remoteResponseSamplesBytes — uncompressed protobuf payload bytes in querier instant-vector, range-vector, scalar, and string messages, summed from received remote evaluation completion stats.
+- remote_response_series_count — series metadata entries sent by queriers to the query-frontend, summed from received remote evaluation completion stats. Each scalar or string result counts as one series.
+- remote_response_samples_count — float and native histogram samples sent by queriers, summed from received remote evaluation completion stats. Each histogram or string result counts as one sample, and each scalar value counts as one sample.
+- remote_response_series_bytes — uncompressed protobuf payload bytes in querier series metadata messages, summed from received remote evaluation completion stats.
+- remote_response_samples_bytes — uncompressed protobuf payload bytes in querier instant-vector, range-vector, scalar, and string messages, summed from received remote evaluation completion stats.
 - process_go_heap_bytes_before — process Go heap bytes at handler entry, when memory tracking is enabled
 - process_go_heap_bytes_after — process Go heap bytes when reporting query stats, when memory tracking is enabled
 - process_go_runtime_bytes_before — bytes mapped by the Go runtime at handler entry, when memory tracking is enabled

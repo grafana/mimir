@@ -107,7 +107,7 @@ Using a custom namespace solves problems later on because you do not have to ove
    helm repo update
    ```
 
-   > **Note:** The Helm chart at [https://grafana.github.io/helm-charts](https://grafana.github.io/helm-charts) is a publication of the source code at [**grafana/mimir**](https://github.com/grafana/mimir/tree/main/operations/helm/charts/mimir-distributed).
+   > **Note:** Versions 6.3 and earlier of the Helm chart at [https://grafana.github.io/helm-charts](https://grafana.github.io/helm-charts) are a publication of the source code at [**grafana/mimir**](https://github.com/grafana/mimir/tree/mimir-distributed-release-6.3/operations/helm/charts/mimir-distributed). Future development of the chart moves to [**grafana-community/helm-charts**](https://github.com/grafana-community/helm-charts).
 
 1. Install Grafana Mimir using the Helm chart:
 

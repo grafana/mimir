@@ -45,7 +45,7 @@
     $.compactor_args + compartmentBlocksBucketArg(compartmentIdx) {
       'compartments.enabled': true,
       'compartments.read.num-compartments': $._config.compartments_read_count,
-      'compartments.write.num-compartments': $._config.compartments_write_count,
+      'compartments.write.num-compartments': $._config.compartments_write_consumers_count,
       'compactor.read-compartment-id': compartmentIdx,
 
       // The compactor doesn't consume Kafka, but it inherits the ingest-storage args from the common config,

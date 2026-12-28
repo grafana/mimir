@@ -1025,12 +1025,12 @@ func TestHandler_LogsRemoteResponseStats(t *testing.T) {
 	require.NotEmpty(t, rootQueryID)
 	require.Equal(t, rootQueryID, msg["root_query_id"])
 	for field, expected := range map[string]string{
-		"remoteResponseSeriesCount":  "11",
-		"remoteResponseSamplesCount": "22",
-		"remoteResponseSeriesBytes":  "33",
-		"remoteResponseSamplesBytes": "44",
-		"response_series_count":      "1",
-		"response_samples_count":     "5",
+		"remote_response_series_count":  "11",
+		"remote_response_samples_count": "22",
+		"remote_response_series_bytes":  "33",
+		"remote_response_samples_bytes": "44",
+		"response_series_count":         "1",
+		"response_samples_count":        "5",
 	} {
 		require.Equal(t, expected, fmt.Sprint(msg[field]), field)
 	}
@@ -1445,7 +1445,7 @@ func TestHandler_QueryStatsLogFieldsPerEndpoint(t *testing.T) {
 		splitQueries, "spun_off_subqueries", "split_range_vectors", estimatedSeriesCount, encodeTimeSeconds,
 		remoteExecutionRequestCount, "samples_processed", "results_cache_hit_count", "results_cache_miss_count",
 		"results_cache_set_count", "response_series_count", "response_samples_count",
-		"remoteResponseSeriesCount", "remoteResponseSamplesCount", "remoteResponseSeriesBytes", "remoteResponseSamplesBytes",
+		"remote_response_series_count", "remote_response_samples_count", "remote_response_series_bytes", "remote_response_samples_bytes",
 	}
 	allOptionalFields := slices.Concat(fetchedSeries, fetchedIndex, fetchedChunks, samplesRead, sharded, resultsCacheBytes, metricsQueryOnly)
 

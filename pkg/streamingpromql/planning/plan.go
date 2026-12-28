@@ -128,6 +128,10 @@ type QueryParameters struct {
 	LookbackDelta            time.Duration
 	Explain                  []types.ExplainValue
 
+	// CanonicalExpression identifies the whole range query before optimization.
+	// It is empty when unavailable, does not describe any subquery, and is not encoded.
+	CanonicalExpression string
+
 	// CacheDisabled reflects the request's Cache-Control: no-store option, carried in the plan so the
 	// querier's splitting/caching passes can honour it.
 	CacheDisabled bool

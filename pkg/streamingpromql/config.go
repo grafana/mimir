@@ -102,6 +102,10 @@ type RangeQuerySplittingAndCachingConfig struct {
 	SplitInterval time.Duration `yaml:"-"`
 	CacheEnabled  bool          `yaml:"-"`
 
+	// CaptureCanonicalExpression enables recording the logical expression for range queries.
+	// It is not enabled by configuration until the logical results cache key is introduced.
+	CaptureCanonicalExpression bool `yaml:"-"`
+
 	// MinCacheExtent is the minimum length of a cached extent for it to be used.
 	// Extents smaller than this are ignored and re-evaluated, to avoid freshly evaluating many small extents.
 	// If the desired time range is smaller than MinCacheExtent, then MinCacheExtent is ignored and all cache extents are used.
