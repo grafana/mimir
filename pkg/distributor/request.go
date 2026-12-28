@@ -5,6 +5,7 @@ package distributor
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/prometheus/common/model"
@@ -65,6 +66,11 @@ type Request struct {
 	// fails, to stop the writes of this request to the backends. It is nil when the client request
 	// is not split by read compartment.
 	abortWrites context.Context
+
+	// receivedBytesOnce is shared by the requests of all the read compartments of the same client
+	// request, so that the received bytes count the body size only once. It is nil when the client
+	// request is not split by read compartment.
+	receivedBytesOnce *sync.Once
 }
 
 func newRequest(p supplierFunc) *Request {

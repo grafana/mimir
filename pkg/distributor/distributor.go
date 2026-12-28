@@ -1949,13 +1949,17 @@ func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next Push
 	var (
 		totalSeries = len(req.Timeseries)
 		bodySize    = pushReq.UncompressedBodySize()
-		numItems    = len(req.Timeseries) + len(req.Metadata)
 
 		compartmentWriteRequests = make([]*mimirpb.WriteRequest, len(readCompartments))
 		compartmentRequests      = make([]*Request, len(readCompartments))
 		unreleasedRequests       = atomic.NewInt64(int64(len(readCompartments)))
 		uncleanedRequests        = atomic.NewInt64(int64(len(readCompartments)))
 	)
+
+	if bodySize == 0 {
+		// Fallback if unknown.
+		bodySize = req.Size()
+	}
 
 	// The requests of the read compartments use the decoded data of pushReq, so pushReq releases it after
 	// all of them. The max series limit returns the series that it rejects to the pool, so pushReq
@@ -1988,25 +1992,18 @@ func (d *Distributor) pushReadCompartmentRequests(ctx context.Context, next Push
 	abortWrites, cancelWrites := context.WithCancelCause(context.Background())
 	defer cancelWrites(nil)
 
-	assignedBodySize := 0
+	receivedBytesOnce := &sync.Once{}
 	for i, compartment := range readCompartments {
 		compartmentWriteRequest := req.ForIndexes(indexes[compartment], initialMetadataIndex)
 		compartmentWriteRequests[i] = compartmentWriteRequest
 
-		// Each read compartment gets a share of the body size, so that the received bytes add up to the
-		// body size.
-		compartmentBodySize := bodySize * len(indexes[compartment]) / numItems
-		if i == len(readCompartments)-1 {
-			compartmentBodySize = bodySize - assignedBodySize
-		}
-		assignedBodySize += compartmentBodySize
-
 		compartmentRequest := newRequest(func() (*mimirpb.WriteRequest, func(), int, error) {
-			return compartmentWriteRequest, releaseCompartmentRequest, compartmentBodySize, nil
+			return compartmentWriteRequest, releaseCompartmentRequest, bodySize, nil
 		})
 		compartmentRequest.group = pushReq.group
 		compartmentRequest.readCompartment = compartment
 		compartmentRequest.abortWrites = abortWrites
+		compartmentRequest.receivedBytesOnce = receivedBytesOnce
 		// The cleanups run in reverse order, so cleanUpCompartmentRequest runs after the release of the
 		// request. Initialize the request now, so that its cleanup releases it even if no middleware reads it.
 		compartmentRequest.AddCleanup(cleanUpCompartmentRequest)
@@ -2882,7 +2879,12 @@ func (d *Distributor) updateReceivedMetrics(ctx context.Context, pushReq *Reques
 		// Fallback if unknown.
 		reqSize = req.Size()
 	}
-	d.receivedBytes.WithLabelValues(userID).Add(float64(reqSize))
+	updateReceivedBytes := func() { d.receivedBytes.WithLabelValues(userID).Add(float64(reqSize)) }
+	if pushReq.receivedBytesOnce != nil {
+		pushReq.receivedBytesOnce.Do(updateReceivedBytes)
+	} else {
+		updateReceivedBytes()
+	}
 }
 
 // forReplicationSets runs f, in parallel, for all ingesters in the input replicationSets.

@@ -9,10 +9,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-kit/log"
 	"github.com/grafana/dskit/grpcutil"
+	"github.com/grafana/dskit/ring"
+	"github.com/grafana/dskit/tenant"
 	"github.com/grafana/dskit/user"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kfake"
@@ -22,10 +29,14 @@ import (
 	"google.golang.org/grpc/codes"
 
 	"github.com/grafana/mimir/pkg/compartments"
+	"github.com/grafana/mimir/pkg/costattribution"
+	"github.com/grafana/mimir/pkg/costattribution/costattributionmodel"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	"github.com/grafana/mimir/pkg/storage/ingest"
 	"github.com/grafana/mimir/pkg/util/extract"
+	util_test "github.com/grafana/mimir/pkg/util/test"
 	"github.com/grafana/mimir/pkg/util/testkafka"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 const compartmentsTestTopicFormat = "compartment-<read-compartment-id>"
@@ -238,6 +249,172 @@ func TestDistributor_Push_Compartments_HardErrorCancelsOtherCompartments(t *test
 		t.Fatal("Push did not fail fast: it blocked waiting on the slow compartment")
 	}
 	close(unblockSlow)
+}
+
+func TestDistributor_Push_Compartments_ReceivedMetrics(t *testing.T) {
+	const (
+		userID          = "user"
+		numCompartments = 3
+		// Different from the size of the decoded request, to check that the received bytes use the body size.
+		bodySize = 12345
+	)
+
+	// metric_a and metric_d shard to two different read compartments (asserted below as a precondition).
+	const metricA, metricD = "metric_a", "metric_d"
+	router := compartmentsTestRouter(numCompartments)
+	compartmentA := router.CompartmentForMetric(userID, metricA)
+	compartmentD := router.CompartmentForMetric(userID, metricD)
+	require.NotEqual(t, compartmentA, compartmentD)
+
+	now := time.Now().UnixMilli()
+	source := &mimirpb.WriteRequest{
+		Timeseries: []mimirpb.PreallocTimeseries{
+			makeTimeseries([]string{model.MetricNameLabel, metricA, "team", "one"}, makeSamples(now, 1), nil, nil),
+			makeTimeseries([]string{model.MetricNameLabel, metricA, "team", "two"}, makeSamples(now, 2), nil, nil),
+			makeTimeseries([]string{model.MetricNameLabel, metricD, "team", "one"}, makeSamples(now, 3), nil, makeExemplars([]string{"trace_id", "xxx"}, now, 1)),
+			makeTimeseries([]string{model.MetricNameLabel, metricD, "team", "two"}, nil, makeHistograms(now, util_test.GenerateTestHistogram(1)), nil),
+			makeTimeseries([]string{model.MetricNameLabel, metricD, "team", "three"}, makeSamples(now, 4), nil, nil),
+		},
+		Metadata: []*mimirpb.MetricMetadata{{MetricFamilyName: metricD, Type: mimirpb.GAUGE}},
+	}
+	histogramBuckets := source.Timeseries[3].Histograms[0].BucketCount()
+	var hashes []uint64
+	for _, ts := range source.Timeseries {
+		hashes = append(hashes, labels.StableHash(mimirpb.FromLabelAdaptersToLabels(ts.Labels)))
+	}
+	hashesA, hashesD := hashes[:2], hashes[2:]
+
+	type receivedMetrics struct {
+		samples, histograms, histogramBuckets, exemplars, metadata, bytes int
+		samplesByTeam                                                     map[string]int
+	}
+	allReceived := receivedMetrics{
+		samples: 5, histograms: 1, histogramBuckets: histogramBuckets, exemplars: 1, metadata: 1, bytes: bodySize,
+		samplesByTeam: map[string]int{"one": 2, "two": 2, "three": 1},
+	}
+
+	testCases := map[string]struct {
+		rejectedHashesA []uint64
+		rejectedHashesD []uint64
+		trackErrA       error
+		writeFailsInA   bool
+		expectedErr     string
+		expected        receivedMetrics
+	}{
+		"counts everything when all the read compartments accept all their series": {
+			expected: allReceived,
+		},
+		"doesn't count the rejected series, but counts the whole body size": {
+			rejectedHashesD: hashesD[:1],
+			expectedErr:     "1 series were rejected",
+			expected: receivedMetrics{
+				samples: 4, histograms: 1, histogramBuckets: histogramBuckets, metadata: 1, bytes: bodySize,
+				samplesByTeam: map[string]int{"one": 1, "two": 2, "three": 1},
+			},
+		},
+		"counts the whole body size when one read compartment rejects all its series": {
+			rejectedHashesD: hashesD,
+			expectedErr:     "3 series were rejected",
+			expected: receivedMetrics{
+				samples: 2, bytes: bodySize,
+				samplesByTeam: map[string]int{"one": 1, "two": 1},
+			},
+		},
+		"counts nothing when all the read compartments reject all their series": {
+			rejectedHashesA: hashesA,
+			rejectedHashesD: hashesD,
+			expectedErr:     "5 series were rejected",
+		},
+		"counts the other read compartment when the limit check of one read compartment fails": {
+			trackErrA:   errors.New("usage-tracker service is unavailable"),
+			expectedErr: "failed to enforce max series limit",
+			expected: receivedMetrics{
+				samples: 3, histograms: 1, histogramBuckets: histogramBuckets, exemplars: 1, metadata: 1, bytes: bodySize,
+				samplesByTeam: map[string]int{"one": 1, "two": 1, "three": 1},
+			},
+		},
+		"counts everything when the write of one read compartment fails": {
+			writeFailsInA: true,
+			expectedErr:   ring.ErrNoActivePartitionFound.Error(),
+			expected:      allReceived,
+		},
+	}
+
+	for testName, testData := range testCases {
+		t.Run(testName, func(t *testing.T) {
+			activePartitions := map[int][]int32{}
+			for c := 0; c < numCompartments; c++ {
+				// The write to a read compartment without an active partition fails.
+				if c != compartmentA || !testData.writeFailsInA {
+					activePartitions[c] = []int32{int32(c)}
+				}
+			}
+			d, _, _ := prepareCompartmentsTestDistributorWithActivePartitions(t, numCompartments, activePartitions)
+
+			limits := prepareDefaultLimits()
+			limits.MaxGlobalExemplarsPerUser = 10
+			limits.MaxCostAttributionCardinality = 10
+			limits.CostAttributionBaseTrackers = costattributionmodel.TrackerConfigs{
+				costattributionmodel.DefaultTrackerName: {Labels: costattributionmodel.Labels{{Input: "team"}}},
+			}
+			d.limits = validation.NewOverrides(*limits, nil)
+			attributionReg := prometheus.NewRegistry()
+			var err error
+			d.costAttributionMgr, err = costattribution.NewManager(5*time.Second, 10*time.Second, log.NewNopLogger(), d.limits, prometheus.NewRegistry(), attributionReg)
+			require.NoError(t, err)
+
+			trackerUserA := compartments.TenantIDWithReadCompartment(userID, tenant.Metadata{}, compartmentA)
+			trackerUserD := compartments.TenantIDWithReadCompartment(userID, tenant.Metadata{}, compartmentD)
+			usageTracker := &usageTrackerClientMock{}
+			usageTracker.On("CanTrackAsync", mock.Anything).Return(false)
+			usageTracker.On("TrackSeries", mock.Anything, trackerUserA, hashesA).Return(testData.rejectedHashesA, testData.trackErrA)
+			usageTracker.On("TrackSeries", mock.Anything, trackerUserD, hashesD).Return(testData.rejectedHashesD, nil)
+			d.cfg.UsageTrackerEnabled = true
+			d.usageTrackerClient = usageTracker
+
+			// The push changes the request, so each test case decodes its own copy.
+			wire, err := source.Marshal()
+			require.NoError(t, err)
+			var decoded mimirpb.PreallocWriteRequest
+			require.NoError(t, decoded.Unmarshal(wire))
+			request := NewParsedRequest(&decoded.WriteRequest, bodySize)
+
+			err = d.PushWithMiddlewares(user.InjectOrgID(t.Context(), userID), request)
+			if testData.expectedErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, testData.expectedErr)
+			}
+
+			value := func(counter *prometheus.CounterVec) int {
+				return int(testutil.ToFloat64(counter.WithLabelValues(userID)))
+			}
+			actual := receivedMetrics{
+				samples:          value(d.receivedSamples),
+				histograms:       value(d.receivedNativeHistogramSamples),
+				histogramBuckets: value(d.receivedNativeHistogramBuckets),
+				exemplars:        value(d.receivedExemplars),
+				metadata:         value(d.receivedMetadata),
+				bytes:            value(d.receivedBytes),
+			}
+			families, err := attributionReg.Gather()
+			require.NoError(t, err)
+			for _, family := range families {
+				if family.GetName() != "cortex_distributor_received_attributed_samples_total" {
+					continue
+				}
+				actual.samplesByTeam = map[string]int{}
+				for _, metric := range family.GetMetric() {
+					for _, label := range metric.GetLabel() {
+						if label.GetName() == "team" {
+							actual.samplesByTeam[label.GetValue()] = int(metric.GetCounter().GetValue())
+						}
+					}
+				}
+			}
+			require.Equal(t, testData.expected, actual)
+		})
+	}
 }
 
 // requirePushErrorWithCause asserts that err is a gRPC status error with the given code and cause detail.
