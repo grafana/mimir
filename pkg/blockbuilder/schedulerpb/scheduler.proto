@@ -18,16 +18,20 @@ message JobSpec {
   string topic = 1;
   int32 partition = 2;
 
-  // Non-compartment mode: the single [start_offset, end_offset) range to
-  // consume. Used when compartments are disabled.
+  // The single [start_offset, end_offset) range to consume. The scheduler sets it
+  // when compartments are disabled. Block-builders and schedulers accept it in
+  // either mode and treat it as the range of cluster 0, which is write compartment 0
+  // when compartments are enabled. It can't be set together with offset_ranges.
   int64 start_offset = 3;
   int64 end_offset = 4;
 
-  // Compartment mode: one [start_offset, end_offset) range per cluster, keyed by
-  // cluster ID. When compartments are enabled, these are consumed instead of
-  // start_offset/end_offset. Only clusters with new data to consume are
-  // included; clusters with nothing to consume are omitted.
-  // There should be at least one offset range set if compartments are enabled.
+  // One [start_offset, end_offset) range per cluster, keyed by cluster ID, which
+  // is the write compartment ID. The scheduler sets it when compartments are
+  // enabled. Block-builders and schedulers accept it in either mode, if every
+  // cluster ID is below their number of write compartments (1 when compartments
+  // are disabled). Only clusters with new data to consume are included; clusters
+  // with nothing to consume are omitted.
+  // At least one offset range must be set if start_offset/end_offset are not.
   map<int32, OffsetRange> offset_ranges = 5 [(gogoproto.nullable) = false];
 }
 

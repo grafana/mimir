@@ -9,8 +9,8 @@ import (
 	"strings"
 )
 
-// Ranges returns the offset ranges to consume keyed by cluster ID. In non-compartment mode,
-// cluster ID is set to zero.
+// Ranges returns the offset ranges to consume keyed by cluster ID. Start/end offsets are the
+// range of cluster 0.
 func (m JobSpec) Ranges() map[int32]OffsetRange {
 	if len(m.OffsetRanges) > 0 {
 		return m.OffsetRanges
@@ -18,8 +18,8 @@ func (m JobSpec) Ranges() map[int32]OffsetRange {
 	return map[int32]OffsetRange{0: {StartOffset: m.StartOffset, EndOffset: m.EndOffset}}
 }
 
-// RangesString returns a compact, log-friendly rendering of the offset ranges. In non-compartment
-// mode it is "[start,end)"; in compartment mode it is "clusterID:[start,end)" per cluster, sorted
+// RangesString returns a compact, log-friendly rendering of the offset ranges. For start/end
+// offsets it is "[start,end)"; for offset ranges it is "clusterID:[start,end)" per cluster, sorted
 // by cluster ID (e.g. "0:[100,200) 1:[500,700)").
 func (m JobSpec) RangesString() string {
 	if len(m.OffsetRanges) == 0 {

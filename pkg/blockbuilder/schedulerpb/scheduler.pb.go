@@ -84,15 +84,19 @@ func (m *JobKey) GetEpoch() int64 {
 type JobSpec struct {
 	Topic     string `protobuf:"bytes,1,opt,name=topic,proto3" json:"topic,omitempty"`
 	Partition int32  `protobuf:"varint,2,opt,name=partition,proto3" json:"partition,omitempty"`
-	// Non-compartment mode: the single [start_offset, end_offset) range to
-	// consume. Used when compartments are disabled.
+	// The single [start_offset, end_offset) range to consume. The scheduler sets it
+	// when compartments are disabled. Block-builders and schedulers accept it in
+	// either mode and treat it as the range of cluster 0, which is write compartment 0
+	// when compartments are enabled. It can't be set together with offset_ranges.
 	StartOffset int64 `protobuf:"varint,3,opt,name=start_offset,json=startOffset,proto3" json:"start_offset,omitempty"`
 	EndOffset   int64 `protobuf:"varint,4,opt,name=end_offset,json=endOffset,proto3" json:"end_offset,omitempty"`
-	// Compartment mode: one [start_offset, end_offset) range per cluster, keyed by
-	// cluster ID. When compartments are enabled, these are consumed instead of
-	// start_offset/end_offset. Only clusters with new data to consume are
-	// included; clusters with nothing to consume are omitted.
-	// There should be at least one offset range set if compartments are enabled.
+	// One [start_offset, end_offset) range per cluster, keyed by cluster ID, which
+	// is the write compartment ID. The scheduler sets it when compartments are
+	// enabled. Block-builders and schedulers accept it in either mode, if every
+	// cluster ID is below their number of write compartments (1 when compartments
+	// are disabled). Only clusters with new data to consume are included; clusters
+	// with nothing to consume are omitted.
+	// At least one offset range must be set if start_offset/end_offset are not.
 	OffsetRanges map[int32]OffsetRange `protobuf:"bytes,5,rep,name=offset_ranges,json=offsetRanges,proto3" json:"offset_ranges" protobuf_key:"varint,1,opt,name=key,proto3" protobuf_val:"bytes,2,opt,name=value,proto3"`
 }
 
