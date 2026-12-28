@@ -34,6 +34,11 @@ type Config struct {
 	Compartments  compartments.Config      `yaml:"-"`
 }
 
+// NumClusters returns the number of Kafka clusters the block-builder reads from.
+func (cfg *Config) NumClusters() int {
+	return cfg.Compartments.Write.NumCompartments
+}
+
 // kafkaClientConfigs returns the Kafka client config for each write compartment the
 // block-builder reads from, indexed by write compartment ID. When compartments are
 // disabled it returns the single base config. When enabled it returns one config per

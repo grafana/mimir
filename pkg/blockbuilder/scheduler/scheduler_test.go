@@ -1830,6 +1830,11 @@ func TestUpdateJob_ValidatesSpec(t *testing.T) {
 				OffsetRanges: map[int32]schedulerpb.OffsetRange{1: {StartOffset: 5, EndOffset: 10}}},
 			expectedCode: codes.InvalidArgument,
 		},
+		"enabled accepts start/end offsets": {
+			numClusters:  2,
+			spec:         &schedulerpb.JobSpec{Topic: "ingest", Partition: 0, StartOffset: 5, EndOffset: 10},
+			expectedCode: codes.OK,
+		},
 		"enabled accepts valid offset ranges": {
 			numClusters: 2,
 			spec: &schedulerpb.JobSpec{Topic: "ingest", Partition: 0,

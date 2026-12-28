@@ -36,6 +36,33 @@ func TestConfig_Validate(t *testing.T) {
 	})
 }
 
+func TestConfig_NumClusters(t *testing.T) {
+	tests := map[string]struct {
+		compartments compartments.Config
+		expected     int
+	}{
+		"compartments disabled uses a single cluster": {
+			compartments: compartments.Config{Write: compartments.WriteConfig{NumCompartments: 3}},
+			expected:     1,
+		},
+		"compartments enabled with one write compartment": {
+			compartments: compartments.Config{Enabled: true, Write: compartments.WriteConfig{NumCompartments: 1}},
+			expected:     1,
+		},
+		"compartments enabled uses one cluster per write compartment": {
+			compartments: compartments.Config{Enabled: true, Write: compartments.WriteConfig{NumCompartments: 3}},
+			expected:     3,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg := Config{Compartments: tc.compartments}
+			require.Equal(t, tc.expected, cfg.NumClusters())
+		})
+	}
+}
+
 func TestConfig_kafkaClientConfigs(t *testing.T) {
 	t.Run("compartments disabled returns the single base config", func(t *testing.T) {
 		cfg, _ := blockBuilderConfig(t, "kafka:9092", nil)
