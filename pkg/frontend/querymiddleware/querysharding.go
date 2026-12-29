@@ -317,6 +317,7 @@ type ShardingLimits interface {
 	QueryShardingTotalShards(userID string) int
 	QueryShardingMaxRegexpSizeBytes(userID string) int
 	QueryShardingMaxShardedQueries(userID string) int
+	QueryShardingSubsetLabelsEnabled(userID string) bool
 }
 
 // QueryShardingOptions contains the per-query inputs used to select and size a rewrite.

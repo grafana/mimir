@@ -15,7 +15,6 @@ import (
 
 	"github.com/grafana/mimir/pkg/frontend/querymiddleware/shardingtest"
 	"github.com/grafana/mimir/pkg/frontend/querymiddleware/testdatagen"
-	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
 	"github.com/grafana/mimir/pkg/streamingpromql/testutils"
 )
 
@@ -142,11 +141,8 @@ func TestQuerySharding_SubsetLabelShardingCorrectness(t *testing.T) {
 
 			querier := &testdatagen.QuerierMock{Series: series}
 			queryable := storage.QueryableFunc(func(int64, int64) (storage.Querier, error) { return querier, nil })
-			shardedEngine, reg := createEngine(t, tc.numShards)
-			shardedCtx := requestoptions.ContextWithOptions(ctx, requestoptions.Options{
-				PropagatedHeaders: map[string][]string{"X-Mimir-Subset-Label-Sharding": {"true"}},
-			})
-			shardedResult := newQuery(shardedCtx, shardedEngine, queryable).Exec(shardedCtx)
+			shardedEngine, reg := createEngineWithLimits(t, &mockLimits{totalShards: tc.numShards, subsetLabelsEnabled: true})
+			shardedResult := newQuery(ctx, shardedEngine, queryable).Exec(ctx)
 			require.NoError(t, shardedResult.Err)
 			require.Empty(t, shardedResult.Warnings)
 			testutils.RequireEqualResults(t, expr, tc.expectedResult, shardedResult, false)

@@ -5,7 +5,6 @@ package sharding
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/go-kit/log"
@@ -24,18 +23,19 @@ import (
 	"github.com/grafana/mimir/pkg/streamingpromql/planning/core"
 	"github.com/grafana/mimir/pkg/streamingpromql/requestoptions"
 	"github.com/grafana/mimir/pkg/streamingpromql/types"
+	"github.com/grafana/mimir/pkg/util/validation"
 )
 
 var tracer = otel.Tracer("pkg/streamingpromql/optimize/ast/sharding")
 
-const experimentalSubsetShardingHeader = "X-Mimir-Subset-Label-Sharding"
-
 type OptimizationPass struct {
+	limits  querymiddleware.ShardingLimits
 	sharder *querymiddleware.QuerySharder
 }
 
 func NewOptimizationPass(limits querymiddleware.ShardingLimits, maxSeriesPerShard uint64, estimator querymiddleware.CardinalityEstimator, reg prometheus.Registerer, logger log.Logger) optimize.ASTOptimizationPass {
 	return &OptimizationPass{
+		limits:  limits,
 		sharder: querymiddleware.NewQuerySharder(ConcatSquasher, limits, maxSeriesPerShard, estimator, reg, logger),
 	}
 }
@@ -102,7 +102,7 @@ func (o *OptimizationPass) shard(ctx context.Context, tenantIDs []string, origin
 		LookbackDelta:       lookbackDelta,
 		RequestedShardCount: requestedShardCount,
 		TotalQueries:        totalQueries,
-		SubsetLabelSharding: strings.EqualFold(options.PropagatedHeaders.Get(experimentalSubsetShardingHeader), "true"),
+		SubsetLabelSharding: validation.AllTrueBooleansPerTenant(tenantIDs, o.limits.QueryShardingSubsetLabelsEnabled),
 	})
 	if err != nil {
 		return nil, err

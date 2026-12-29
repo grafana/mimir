@@ -3069,6 +3069,8 @@ Usage of ./cmd/mimir/mimir:
     	Disable query sharding for any query containing a regular expression matcher longer than the configured number of bytes. 0 to disable the limit. (default 4096)
   -query-frontend.query-sharding-max-sharded-queries int
     	The maximum number of sharded queries that can be run for a given received query or spun-off subquery. 0 to disable limit. When splitting and caching inside MQE is enabled, this value applies per time-split interval (including split intervals for spun-off subqueries). When it is disabled, this value applies to the entire time range (or entire spun-off subquery). (default 128)
+  -query-frontend.query-sharding-subset-labels-enabled
+    	[experimental] Enable sharding eligible queries by a subset of labels, such as the grouping labels of an aggregation, instead of by all labels of each series. Only applies when query sharding is performed inside the Mimir query engine (MQE).
   -query-frontend.query-sharding-target-series-per-shard uint
     	How many series a single sharded partial query should load at most. This is not a strict requirement guaranteed to be honoured by query sharding, but a hint given to the query sharding when the query execution is initially planned. 0 to disable cardinality-based hints.
   -query-frontend.query-sharding-total-shards int
