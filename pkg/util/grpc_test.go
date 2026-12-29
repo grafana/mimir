@@ -14,6 +14,22 @@ import (
 	"github.com/grafana/mimir/pkg/util/test"
 )
 
+func TestHalfClose(t *testing.T) {
+	t.Run("CloseSend succeeds", func(t *testing.T) {
+		stream := &mockStream{}
+
+		require.NoError(t, HalfClose(stream))
+		require.True(t, stream.closeSendCalled)
+	})
+
+	t.Run("CloseSend returns an error", func(t *testing.T) {
+		expectedErr := errors.New("something went wrong")
+		stream := &mockStream{closeSendError: expectedErr}
+
+		require.Equal(t, expectedErr, HalfClose(stream))
+	})
+}
+
 func TestCloseAndExhaust(t *testing.T) {
 	test.VerifyNoLeak(t)
 
@@ -58,12 +74,14 @@ func TestCloseAndExhaust(t *testing.T) {
 }
 
 type mockStream struct {
-	closeSendError error
-	recvCtx        context.Context
-	recvErrors     []error
+	closeSendCalled bool
+	closeSendError  error
+	recvCtx         context.Context
+	recvErrors      []error
 }
 
 func (m *mockStream) CloseSend() error {
+	m.closeSendCalled = true
 	return m.closeSendError
 }
 

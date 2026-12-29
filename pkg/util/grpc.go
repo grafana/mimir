@@ -16,6 +16,14 @@ type Stream[T any] interface {
 	Recv() (T, error)
 }
 
+// HalfClose signals that no more messages will be sent on stream, without receiving from it.
+//
+// Only use it if another goroutine already receives from the stream until it ends, as the gRPC library requires.
+// Otherwise, use CloseAndExhaust, or CloseAndRecv for a client-streaming call.
+func HalfClose(stream interface{ CloseSend() error }) error {
+	return stream.CloseSend() //nolint:forbidigo // This is the one place we want to call this method without exhausting the stream, as the caller does it.
+}
+
 // CloseAndExhaust closes and then tries to exhaust stream. This ensures:
 //   - the gRPC library can release any resources associated with the stream (see https://pkg.go.dev/google.golang.org/grpc#ClientConn.NewStream)
 //   - instrumentation middleware correctly observes the end of the stream, rather than reporting it as "context canceled"

@@ -1585,7 +1585,7 @@ func (m *mockFrontendClient) QueryResultStream(ctx context.Context, opts ...grpc
 		return nil, errors.New("calling QueryResultStream failed")
 	}
 
-	return &mockQueryResultStreamClient{ctx: ctx, pool: m.pool}, nil
+	return &mockQueryResultStreamClient{ctx: ctx, pool: m.pool, closeSendCalled: make(chan struct{})}, nil
 }
 
 type mockQueryResultStreamClient struct {
@@ -1593,6 +1593,9 @@ type mockQueryResultStreamClient struct {
 
 	ctx  context.Context
 	pool *mockFrontendClientPool
+
+	closeSendOnce   sync.Once
+	closeSendCalled chan struct{}
 }
 
 func (m *mockQueryResultStreamClient) Send(request *frontendv2pb.QueryResultStreamRequest) error {
@@ -1615,12 +1618,25 @@ func (m *mockQueryResultStreamClient) Send(request *frontendv2pb.QueryResultStre
 	return nil
 }
 
+func (m *mockQueryResultStreamClient) CloseSend() error {
+	m.closeSend()
+	return nil
+}
+
+func (m *mockQueryResultStreamClient) closeSend() {
+	m.pool.streamClosed = true
+	m.closeSendOnce.Do(func() { close(m.closeSendCalled) })
+}
+
 func (m *mockQueryResultStreamClient) RecvMsg(any) error {
-	<-m.pool.frontendClosedStream
+	select {
+	case <-m.closeSendCalled:
+	case <-m.pool.frontendClosedStream:
+	}
 	return nil
 }
 
 func (m *mockQueryResultStreamClient) CloseAndRecv() (*frontendv2pb.QueryResultResponse, error) {
-	m.pool.streamClosed = true
-	return nil, nil
+	m.closeSend()
+	return &frontendv2pb.QueryResultResponse{}, m.RecvMsg(nil)
 }
