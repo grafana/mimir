@@ -20,7 +20,7 @@ import (
 func BenchmarkScheduler_ObserveQueueMaxWait(b *testing.B) {
 	for _, n := range []int{100, 1_000, 10_000, 100_000, 1_000_000} {
 		b.Run(fmt.Sprintf("inflight=%d", n), func(b *testing.B) {
-			s := newBenchScheduler(b, true)
+			s := newBenchScheduler()
 			fillInflight(b, s, n)
 
 			b.ReportAllocs()
@@ -48,7 +48,7 @@ func BenchmarkScheduler_InflightChurn(b *testing.B) {
 		for _, observer := range []bool{false, true} {
 			name := fmt.Sprintf("inflight=%d/observer=%v", inflight, observer)
 			b.Run(name, func(b *testing.B) {
-				s := newBenchScheduler(b, observer)
+				s := newBenchScheduler()
 				fillInflight(b, s, inflight)
 
 				if observer {
@@ -93,17 +93,12 @@ func BenchmarkScheduler_InflightChurn(b *testing.B) {
 // benchmarked inflight-tracking methods touch. We avoid NewScheduler because
 // it spins up a services.Manager whose listener goroutines would leak unless
 // the service is started and stopped — overhead we don't want in benchmarks.
-func newBenchScheduler(_ *testing.B, observerEnabled bool) *Scheduler {
-	s := &Scheduler{
-		cfg:                           Config{QueueMaxWaitMetricEnabled: observerEnabled},
+func newBenchScheduler() *Scheduler {
+	return &Scheduler{
 		schedulerInflightRequests:     map[RequestKey]*SchedulerRequest{},
 		schedulerInflightRequestCount: atomic.NewInt64(0),
+		queueMaxWait:                  promauto.With(nil).NewGauge(prometheus.GaugeOpts{Name: "bench_queue_max_wait_seconds"}),
 	}
-	if observerEnabled {
-		r := prometheus.NewRegistry()
-		s.queueMaxWait = promauto.With(r).NewGauge(prometheus.GaugeOpts{Name: "bench_queue_max_wait_seconds"})
-	}
-	return s
 }
 
 func newBenchRequest(frontendAddr string, queryID uint64) *SchedulerRequest {

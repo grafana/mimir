@@ -7,6 +7,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	apierror "github.com/grafana/mimir/pkg/api/error"
 )
 
 func TestQueryMiddleware_Errors(t *testing.T) {
@@ -44,4 +47,9 @@ func TestQueryMiddleware_Errors(t *testing.T) {
 			assert.Equal(t, testData.expectedErrorMsg, testData.err.Error())
 		})
 	}
+}
+
+func TestNewQueryLimitedError_RetryAfter(t *testing.T) {
+	require.Equal(t, apierror.RetryAfterWait{Wait: 5 * time.Minute}, apierror.RetryHintFromError(newQueryLimitedError(5*time.Minute, "tenant-a", "")))
+	require.Nil(t, apierror.RetryHintFromError(newQueryLimitedError(0, "tenant-a", "")), "an allowed frequency of 0 gives no wait to send")
 }

@@ -126,7 +126,6 @@ type connectedFrontend struct {
 type Config struct {
 	MaxOutstandingPerTenant     int           `yaml:"max_outstanding_requests_per_tenant"`
 	QuerierForgetDelay          time.Duration `yaml:"querier_forget_delay" category:"experimental"`
-	QueueMaxWaitMetricEnabled   bool          `yaml:"queue_max_wait_metric_enabled" category:"experimental"`
 	MaxQueueLengthMetricEnabled bool          `yaml:"max_queue_length_metric_enabled" category:"experimental"`
 	QueueReservationEnabled     bool          `yaml:"queue_reservation_enabled" category:"experimental"`
 	QueueReservationTimeout     time.Duration `yaml:"queue_reservation_timeout" category:"experimental"`
@@ -141,7 +140,6 @@ type Config struct {
 func (cfg *Config) RegisterFlags(f *flag.FlagSet, logger log.Logger) {
 	f.IntVar(&cfg.MaxOutstandingPerTenant, "query-scheduler.max-outstanding-requests-per-tenant", 100, "Maximum number of outstanding requests per tenant per query-scheduler. In-flight requests above this limit will fail with HTTP response status code 429. When -query-scheduler.queue-reservation-enabled is true, the idle slots of each queue reservation also count against this limit.")
 	f.DurationVar(&cfg.QuerierForgetDelay, "query-scheduler.querier-forget-delay", 0, "If a querier disconnects without sending notification about graceful shutdown, the query-scheduler will keep the querier in the tenant's shard until the forget delay has passed. This feature is useful to reduce the blast radius when shuffle-sharding is enabled.")
-	f.BoolVar(&cfg.QueueMaxWaitMetricEnabled, "query-scheduler.queue-max-wait-metric-enabled", true, "Enable the cortex_query_scheduler_queue_max_wait_seconds metric, which reports how long the oldest request still waiting in the queue has been waiting. Disabling it skips the per-tick scan over inflight requests.")
 	f.BoolVar(&cfg.MaxQueueLengthMetricEnabled, "query-scheduler.max-queue-length-metric-enabled", false, "Enable the cortex_query_scheduler_max_queue_length metric, which reports the per-tenant peak queue length observed since the last scrape. Disabling it skips per-tenant peak tracking on enqueue and dequeue.")
 	f.BoolVar(&cfg.QueueReservationEnabled, "query-scheduler.queue-reservation-enabled", false, "Enable queue reservation: a query-frontend that supports it reserves queue slots for a group of sub-requests before it sends them. The query-scheduler admits or rejects each reservation as a whole. An admitted sub-request uses an idle slot of its reservation, so the per-tenant limit does not reject it. A dequeue returns the slot to the reservation. Requires a query-frontend that also supports queue reservation; has no effect otherwise.")
 	f.BoolVar(&cfg.PreferredQueryComponentEnabled, "query-scheduler.preferred-query-component-enabled", false, "Give each querier worker connection a preferred query component to dequeue from first. The worker ID modulo 4 selects ingester, store-gateway, ingester-and-store-gateway or unknown. When its query component has no request for it, the worker tries the other query components in that order. It starts at the one after its own, with wrap. When disabled, the query component of a worker changes when a query component queue becomes empty or gets its first request. With -query-scheduler.strong-read-consistency-queue-enabled, the modulo is 5 and strong-read-consistency comes before unknown. If -query-frontend.strong-read-consistency-queue-enabled is already on, enable both query-scheduler flags together.")
@@ -219,12 +217,10 @@ func NewScheduler(cfg Config, limits Limits, log log.Logger, registerer promethe
 		Name: "cortex_query_scheduler_enqueue_duration_seconds",
 		Help: "Time spent by requests waiting to join the queue or be rejected.",
 	})
-	if cfg.QueueMaxWaitMetricEnabled {
-		s.queueMaxWait = promauto.With(registerer).NewGauge(prometheus.GaugeOpts{
-			Name: "cortex_query_scheduler_queue_max_wait_seconds",
-			Help: "Time the oldest request still waiting in the queue has spent waiting since it was enqueued. Requests already dispatched to a querier for execution are excluded. 0 if no requests are waiting in the queue.",
-		})
-	}
+	s.queueMaxWait = promauto.With(registerer).NewGauge(prometheus.GaugeOpts{
+		Name: "cortex_query_scheduler_queue_max_wait_seconds",
+		Help: "Time the oldest request still waiting in the queue has spent waiting since it was enqueued. Requests already dispatched to a querier for execution are excluded. 0 if no requests are waiting in the queue.",
+	})
 	querierInflightRequestsMetric := promauto.With(registerer).NewSummaryVec(
 		prometheus.SummaryOpts{
 			Name:       "cortex_query_scheduler_querier_inflight_requests",
@@ -1094,9 +1090,7 @@ func (s *Scheduler) running(ctx context.Context) error {
 		select {
 		case <-inflightRequestsTicker.C:
 			s.inflightRequests.Observe(float64(s.schedulerInflightRequestCount.Load()))
-			if s.cfg.QueueMaxWaitMetricEnabled {
-				s.observeQueueMaxWait()
-			}
+			s.observeQueueMaxWait()
 		case <-ctx.Done():
 			return nil
 		case err := <-s.subservicesWatcher.Chan():

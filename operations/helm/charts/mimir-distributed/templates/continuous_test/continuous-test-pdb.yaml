@@ -1,3 +1,0 @@
-{{- if .Values.continuous_test.enabled -}}
-{{- include "mimir.lib.podDisruptionBudget" (dict "ctx" $ "component" "continuous-test") }}
-{{- end -}}

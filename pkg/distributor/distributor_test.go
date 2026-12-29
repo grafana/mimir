@@ -75,6 +75,7 @@ import (
 	"github.com/grafana/mimir/pkg/util/extract"
 	"github.com/grafana/mimir/pkg/util/globalerror"
 	"github.com/grafana/mimir/pkg/util/limiter"
+	"github.com/grafana/mimir/pkg/util/retryafter"
 	util_test "github.com/grafana/mimir/pkg/util/test"
 	"github.com/grafana/mimir/pkg/util/testkafka"
 	"github.com/grafana/mimir/pkg/util/validation"
@@ -115,7 +116,7 @@ func TestConfig_Validate(t *testing.T) {
 				cfg.RetryConfig.MaxBackoff = 5 * time.Second
 			},
 			initLimits: func(_ *validation.Limits) {},
-			expected:   errMinBackoffAboveMaxBackoff,
+			expected:   retryafter.ErrMinBackoffAboveMaxBackoff,
 		},
 		"should fail if the retry-after min backoff is greater than the max backoff with the header disabled": {
 			initConfig: func(cfg *Config) {
@@ -124,7 +125,7 @@ func TestConfig_Validate(t *testing.T) {
 				cfg.RetryConfig.MaxBackoff = 5 * time.Second
 			},
 			initLimits: func(_ *validation.Limits) {},
-			expected:   errMinBackoffAboveMaxBackoff,
+			expected:   retryafter.ErrMinBackoffAboveMaxBackoff,
 		},
 	}
 
@@ -1098,7 +1099,7 @@ func TestDistributor_Push_RulerHADedupe(t *testing.T) {
 			httpReq := createRequest(t, body).WithContext(ctx)
 			httpReq.Header.Set("client-id", "ruler")
 			response := httptest.NewRecorder()
-			handler := Handler(100000, nil, nil, false, false, d.limits, RetryConfig{}, d.PushWithMiddlewares, nil, log.NewNopLogger())
+			handler := Handler(100000, nil, nil, false, false, d.limits, retryafter.Config{}, d.PushWithMiddlewares, nil, log.NewNopLogger())
 			handler.ServeHTTP(response, httpReq)
 			require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
 			require.Contains(t, response.Body.String(), replicaMismatch)

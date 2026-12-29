@@ -10,6 +10,7 @@ import (
 	"github.com/go-kit/log"
 	"github.com/grafana/dskit/ring"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/index"
@@ -18,10 +19,12 @@ import (
 	"github.com/grafana/mimir/pkg/costattribution"
 	"github.com/grafana/mimir/pkg/ingester/activeseries"
 	asmodel "github.com/grafana/mimir/pkg/ingester/activeseries/model"
+	"github.com/grafana/mimir/pkg/ingester/client"
 	"github.com/grafana/mimir/pkg/mimirpb"
 	mimir_storage "github.com/grafana/mimir/pkg/storage"
 	util_log "github.com/grafana/mimir/pkg/util/log"
 	"github.com/grafana/mimir/pkg/util/validation"
+	"github.com/grafana/mimir/pkg/util/workerpool"
 )
 
 type tenantEngineFactory interface {
@@ -31,18 +34,20 @@ type tenantEngineFactory interface {
 }
 
 type tenantEngineOpenOptions struct {
-	costTracker *costattribution.ActiveSeriesTracker
-	userDB      *userTSDB
-	dir         string
-	logger      log.Logger
-	registry    prometheus.Registerer
-	tsdb        *tsdb.Options
-	bucket      objstore.Bucket
-	limits      *validation.Overrides
+	computeWorkerPool *workerpool.Pool
+	costTracker       *costattribution.ActiveSeriesTracker
+	userDB            *userTSDB
+	dir               string
+	logger            log.Logger
+	registry          prometheus.Registerer
+	tsdb              *tsdb.Options
+	bucket            objstore.Bucket
+	limits            *validation.Overrides
 }
 
 type tenantEngine interface {
 	activeSeriesTracking
+	engineQueries
 	Head() engineHead
 
 	// NewestDataTime returns the latest head or persisted-data time in milliseconds,
@@ -178,4 +183,16 @@ type activeSeriesTracking interface {
 	activeSeriesAttributionFailures() float64
 	deactivateAllSeries()
 	deactivateNonOwnedSeries(owned ring.TokenRanges, nonOwned map[storage.SeriesRef]struct{}) int
+}
+
+// Engines own the lifetime of their readers until the last response is sent.
+type engineQueries interface {
+	queryStream(hints *storage.SelectHints, matchers []*labels.Matcher, unordered bool, batchSize uint64, stream client.Ingester_QueryStreamServer) (streamStats, error)
+	queryActiveSeries(ctx context.Context, matchers []*labels.Matcher, histograms bool, stream client.Ingester_ActiveSeriesServer) error
+	queryLabelNamesAndValues(matchers []*labels.Matcher, activeOnly bool, stream client.Ingester_LabelNamesAndValuesServer) error
+	queryLabelValuesCardinality(names []string, matchers []*labels.Matcher, activeOnly bool, srv client.Ingester_LabelValuesCardinalityServer) error
+}
+
+type streamStats struct {
+	Series, Samples, Chunks, Batches int
 }
