@@ -5,6 +5,8 @@
 ### Grafana Mimir
 
 * [BUGFIX] Distributor: Validate structural properties of native histograms before ingesting them. #17767
+* [BUGFIX] Upgrade Go to 1.26.12 to address [CVE-2026-97044](https://pkg.go.dev/vuln/GO-2026-7051), [CVE-2026-97047](https://pkg.go.dev/vuln/GO-2026-7052), [CVE-2026-97048](https://pkg.go.dev/vuln/GO-2026-7037), [CVE-2026-97049](https://pkg.go.dev/vuln/GO-2026-7039), and [CVE-2026-97053](https://pkg.go.dev/vuln/GO-2026-7049). #17901
+* [BUGFIX] Update `golang.org/x/net` to v0.64.0 to address [CVE-2026-97044](https://pkg.go.dev/vuln/GO-2026-7051) and [CVE-2026-97047](https://pkg.go.dev/vuln/GO-2026-7052). #17722
 
 ## 3.2.7
 
