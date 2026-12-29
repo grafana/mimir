@@ -666,7 +666,13 @@ func (i *Ingester) pushSamplesToAppender(
 		// To find out if any sample was added to this series, we keep old value.
 		oldSucceededSamplesCount := stats.succeededSamplesCount
 
-		ingestCreatedTimestamp := ts.CreatedTimestamp > 0
+		// A zero sample is only appended if its start timestamp is after the previous sample of the series in
+		// this request, otherwise it would duplicate the zero sample of a repeated start timestamp, or conflict
+		// with the previous sample, which is only detected and counted as discarded on commit.
+		// TODO(krajorama): Series mixing float and histogram samples are intentionally not handled, because they
+		// are not compliant with the Remote Write 2.0 specification. We are considering rejecting such input.
+		// See https://github.com/grafana/mimir/pull/17777.
+		var previousTimestamp int64
 
 		for _, s := range ts.Samples {
 			var err error
@@ -680,13 +686,14 @@ func (i *Ingester) pushSamplesToAppender(
 				continue
 			}
 
-			if ingestCreatedTimestamp && ts.CreatedTimestamp < s.TimestampMs && (!nativeHistogramsIngestionEnabled || len(ts.Histograms) == 0 || ts.Histograms[0].Timestamp >= s.TimestampMs) {
+			startTimestamp := mimirpb.StartTimestamp(s.StartTimestamp, ts.CreatedTimestamp)
+			if startTimestamp > previousTimestamp && startTimestamp < s.TimestampMs {
 				if ref != 0 {
-					_, err = app.Append(ref, copiedLabels, 0, ts.CreatedTimestamp, 0, nil, nil, zeroSampleOptions)
+					_, err = app.Append(ref, copiedLabels, 0, startTimestamp, 0, nil, nil, zeroSampleOptions)
 				} else {
 					// Copy the label set because both TSDB and the active series tracker may retain it.
 					copiedLabels = mimirpb.CopyLabels(nonCopiedLabels)
-					ref, err = app.Append(0, copiedLabels, 0, ts.CreatedTimestamp, 0, nil, nil, zeroSampleOptions)
+					ref, err = app.Append(0, copiedLabels, 0, startTimestamp, 0, nil, nil, zeroSampleOptions)
 				}
 				if err == nil {
 					stats.succeededSamplesCount++
@@ -697,10 +704,10 @@ func (i *Ingester) pushSamplesToAppender(
 					// samples. Thus we ignore if zero sample would cause duplicate.
 					// We also ignore out of order sample as created timestamp is out of order most of the time,
 					// except when written before the first sample.
-					errProcessor.ProcessErr(err, ts.CreatedTimestamp, ts.Labels)
+					errProcessor.ProcessErr(err, startTimestamp, ts.Labels)
 				}
-				ingestCreatedTimestamp = false // Only try to append created timestamp once per series.
 			}
+			previousTimestamp = s.TimestampMs
 
 			// If the cached reference exists, we try to use it.
 			if ref != 0 {
@@ -751,14 +758,15 @@ func (i *Ingester) pushSamplesToAppender(
 					ih = mimirpb.FromHistogramProtoToHistogram(&h)
 				}
 
-				if ingestCreatedTimestamp && ts.CreatedTimestamp < h.Timestamp {
+				startTimestamp := mimirpb.StartTimestamp(h.StartTimestamp, ts.CreatedTimestamp)
+				if startTimestamp > previousTimestamp && startTimestamp < h.Timestamp {
 					zih, zfh := mimir_tsdb.ZeroHistogramFor(ih, fh)
 					if ref != 0 {
-						_, err = app.Append(ref, copiedLabels, 0, ts.CreatedTimestamp, 0, zih, zfh, zeroSampleOptions)
+						_, err = app.Append(ref, copiedLabels, 0, startTimestamp, 0, zih, zfh, zeroSampleOptions)
 					} else {
 						// Copy the label set because both TSDB and the active series tracker may retain it.
 						copiedLabels = mimirpb.CopyLabels(nonCopiedLabels)
-						ref, err = app.Append(0, copiedLabels, 0, ts.CreatedTimestamp, 0, zih, zfh, zeroSampleOptions)
+						ref, err = app.Append(0, copiedLabels, 0, startTimestamp, 0, zih, zfh, zeroSampleOptions)
 					}
 					if err == nil {
 						stats.succeededSamplesCount++
@@ -769,10 +777,10 @@ func (i *Ingester) pushSamplesToAppender(
 						// samples. Thus we ignore if zero sample would cause duplicate.
 						// We also ignore out of order sample as created timestamp is out of order most of the time,
 						// except when written before the first sample.
-						errProcessor.ProcessErr(err, ts.CreatedTimestamp, ts.Labels)
+						errProcessor.ProcessErr(err, startTimestamp, ts.Labels)
 					}
-					ingestCreatedTimestamp = false // Only try to append created timestamp once per series.
 				}
+				previousTimestamp = h.Timestamp
 
 				// If the cached reference exists, we try to use it.
 				if ref != 0 {
